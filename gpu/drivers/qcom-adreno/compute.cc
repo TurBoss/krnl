@@ -1,4 +1,4 @@
-// Adreno 7xx: compute shaders and dispatches of gpu-srv
+// Adreno 7xx: shaders of gpu-srv and compute dispatches
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -13,23 +13,20 @@ namespace {
 
 constexpr uint32_t kComputeStage = 2; // gpu::pipe::State constants and textures of compute
 
-struct HwShader {
-    ir3::Compiled code;
-    uint64_t off = 0, size = 0; // instructions in the gpu-srv address space
-};
-
-HwShader* hw(gpu::pipe::Shader* s) { return reinterpret_cast<HwShader*>(s); }
-
 } // namespace
 
 gpu::pipe::Shader* Driver::shader_create(const gpu::shader::Module& m) {
     if (!ready_) return fail("not ready"), nullptr;
-    if (m.stage != gpu::shader::Stage::kCompute) return fail("no graphics code generator"), nullptr;
+    if (m.stage != gpu::shader::Stage::kCompute && m.stage != gpu::shader::Stage::kVertex &&
+        m.stage != gpu::shader::Stage::kFragment)
+        return fail("no code generator for the stage"), nullptr;
     HwShader* s = usr::make<HwShader>();
     if (!s) return fail("no memory"), nullptr;
     const char* err = nullptr;
     uint8_t* cpu = nullptr;
-    if (ir3::compile(m, ir3::Gen::kA7xx, s->code, &err) && s->code.prog.constlen > cs_max_const_vec4(*chip_))
+    s->stage = m.stage;
+    if (ir3::compile(m, ir3::Gen::kA7xx, s->code, &err) && m.stage == gpu::shader::Stage::kCompute &&
+        s->code.prog.constlen > cs_max_const_vec4(*chip_))
         err = "too many constants", s->code.words.clear();
     if (!s->code.words.size() ||
         !space_.take(uint64_t(s->code.words.size()) * 4, s->off, cpu, s->size, true)) {
@@ -48,9 +45,36 @@ void Driver::shader_destroy(gpu::pipe::Shader* sh) {
     usr::destroy(s);
 }
 
+bool Driver::stage_consts(const ir3::Compiled& c, const gpu::pipe::State& st, uint32_t stage,
+                          const uint32_t groups[3], gpu::Vec<uint32_t>& out) {
+    // Constant buffers are copied into the constant upload when recorded
+    usr::Vec<const uint8_t*> cb_cpu;
+    usr::Vec<uint32_t> cb_bytes;
+    usr::Vec<uint64_t> sb_iova, sb_bytes;
+    for (const ir3::CbufRange& r : c.cbufs) {
+        if (r.binding >= gpu::pipe::kMaxCbufs) return fail("constant buffer");
+        const gpu::pipe::CBuf& b = st.cb[stage][r.binding];
+        const uint8_t* cpu = b.cpu ? b.cpu : cpu_of(b.mem.vram, b.bytes);
+        if (b.bytes && !cpu) return fail("constant buffer not CPU visible");
+        if (!cb_cpu.push(cpu) || !cb_bytes.push(b.bytes)) return fail("no memory");
+    }
+    const bool compute = stage == kComputeStage;
+    for (const ir3::SbufBinding& b : c.sbufs) {
+        if (b.binding >= (compute ? gpu::pipe::kMaxStorageBufs : gpu::pipe::kMaxGfxStorageBufs))
+            return fail("storage buffer");
+        const gpu::pipe::Mem& m = compute ? st.sbuf[b.binding] : st.gfx_sbuf[stage][b.binding];
+        if (!sb_iova.push(m.size ? mem::Space::iova(m.vram) : 0) || !sb_bytes.push(m.size)) return fail("no memory");
+    }
+    ir3::ConstInputs in;
+    in.cbuf = cb_cpu.data(), in.cbuf_bytes = cb_bytes.data();
+    in.sbuf_iova = sb_iova.data(), in.sbuf_bytes = sb_bytes.data();
+    for (uint32_t i = 0; i < 3; ++i) in.groups[i] = groups ? groups[i] : 1;
+    return ir3::fill_consts(c, in, out) || fail("constants");
+}
+
 bool Driver::dispatch_supported(const gpu::pipe::State& st, const gpu::pipe::Dispatch& d) {
     const HwShader* s = hw(st.cs);
-    if (!s) return fail("no compute shader");
+    if (!s || s->stage != gpu::shader::Stage::kCompute) return fail("no compute shader");
     if (d.indirect.size) return fail("indirect dispatch");
     if (s->code.prog.pvt_per_fiber || s->code.prog.pvt_per_sp) return fail("private memory");
     for (const ir3::CbufRange& c : s->code.cbufs) {
@@ -67,24 +91,8 @@ bool Driver::dispatch(const gpu::pipe::State& st, const gpu::pipe::Dispatch& d) 
     if (!dispatch_supported(st, d)) return false;
     const HwShader* s = hw(st.cs);
     const ir3::Compiled& c = s->code;
-    // Constant buffers are copied into the constant upload when recorded
-    usr::Vec<const uint8_t*> cb_cpu;
-    usr::Vec<uint32_t> cb_bytes;
-    usr::Vec<uint64_t> sb_iova, sb_bytes;
-    for (const ir3::CbufRange& r : c.cbufs) {
-        const gpu::pipe::CBuf& b = st.cb[kComputeStage][r.binding];
-        if (!cb_cpu.push(b.cpu ? b.cpu : cpu_of(b.mem.vram, b.bytes)) || !cb_bytes.push(b.bytes)) return fail("no memory");
-    }
-    for (const ir3::SbufBinding& b : c.sbufs) {
-        const gpu::pipe::Mem& m = st.sbuf[b.binding];
-        if (!sb_iova.push(m.size ? mem::Space::iova(m.vram) : 0) || !sb_bytes.push(m.size)) return fail("no memory");
-    }
-    ir3::ConstInputs in;
-    in.cbuf = cb_cpu.data(), in.cbuf_bytes = cb_bytes.data();
-    in.sbuf_iova = sb_iova.data(), in.sbuf_bytes = sb_bytes.data();
-    for (uint32_t i = 0; i < 3; ++i) in.groups[i] = d.groups[i];
     gpu::Vec<uint32_t> consts;
-    if (!ir3::fill_consts(c, in, consts)) return fail("constants");
+    if (!stage_consts(c, st, kComputeStage, d.groups, consts)) return false;
 
     cs::Dispatch dd;
     for (uint32_t i = 0; i < 3; ++i) dd.local[i] = c.local_size[i], dd.groups[i] = d.groups[i];

@@ -16,6 +16,13 @@ using P = abi::PipeFmt;
 
 uint32_t minify(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1; }
 
+constexpr uint32_t kVertexStage = 0, kFragmentStage = 1; // gpu::pipe::State constants and textures
+constexpr uint32_t kMaxPipelineConst = 640; // vec4 of VS and FS together (Mesa ir3_compiler.c max_const_pipeline)
+constexpr uint32_t kMaxUnits = 16;          // texture units of the code generator
+constexpr uint32_t kMaxVaryings = 31;       // 32 VPC vec4 locations, one taken by the position
+
+uint32_t fbits(float f) { return __builtin_bit_cast(uint32_t, f); }
+
 desc::Sampler sampler_of(const gpu::pipe::Sampler& s) {
     desc::Sampler d;
     d.min = s.min, d.mag = s.mag;
@@ -202,6 +209,92 @@ bool Driver::geometry(const gpu::pipe::State& st, const gpu::pipe::Draw& d, draw
     // Line strips of line loops are separated by restart indices
     in.restart = restart || cp == abi::PipePrim::kLineStrip;
     in.restart_index = cp == abi::PipePrim::kLineStrip ? ~0u : ib.restart_index;
+    return true;
+}
+
+void Driver::caps(abi::PipeCaps& c) const {
+    c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
+    c.features = abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture | abi::kPipeFeatInteger |
+                 abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
+                 abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
+                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatDepthClamp | abi::kPipeFeatShadow |
+                 abi::kPipeFeatDepthFloat | abi::kPipeFeatSrgb | abi::kPipeFeatFmtWide | abi::kPipeFeatTexRgtc |
+                 abi::kPipeFeatCubeFaces | abi::kPipeFeatTexOffset | abi::kPipeFeatDualSrc | abi::kPipeFeatTexMs;
+    c.max_tex_size = c.max_cube_size = rt::kMaxSize, c.max_tex3d_size = 2048, c.max_layers = rt::kMaxLayers;
+    c.max_fs_units = c.max_vs_units = c.max_tex_bindings = kMaxUnits;
+    c.max_targets = rt::kMaxColor, c.max_attribs = gpu::pipe::kMaxAttribs, c.max_varyings = kMaxVaryings;
+    c.max_cbuf_vec4s = kMaxPipelineConst / 2 - 64; // both stages' constants, immediates and buffer slots in one file
+    c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;
+    c.max_point_size = fbits(4092.0f), c.max_line_width = fbits(15.875f); // GRAS_SU point size, 4.4 half width
+    c.point_size_gran = fbits(1.0f / 16), c.line_width_gran = fbits(1.0f / 8);
+    c.max_texel_buffer = 1u << 27;
+    c.sample_counts = 1u << 1 | 1u << 2 | 1u << 4;
+    c.max_gather_comps = 4, c.max_aniso = 16;
+}
+
+bool Driver::draw_supported(const gpu::pipe::State& st, const gpu::pipe::Draw& d) {
+    const HwShader *vs = hw(st.vs), *fs = hw(st.fs);
+    if (!vs || !fs || vs->stage != gpu::shader::Stage::kVertex || fs->stage != gpu::shader::Stage::kFragment)
+        return fail("vertex and fragment shader");
+    if (st.gs || st.tcs || st.tes) return fail("geometry and tessellation shaders");
+    if (vs->code.prog.constlen + fs->code.prog.constlen > kMaxPipelineConst) return fail("constants of both stages");
+    constexpr uint32_t kUnhandled = abi::kPipeRsTwoSide | abi::kPipeRsLineStipple | abi::kPipeRsPolyStipple |
+                                    abi::kPipeRsLineSmooth;
+    if (st.rs.flags & kUnhandled) return fail("two-sided colour, stipple or smooth lines");
+    if (d.prim >= abi::PipePrim::kLinesAdj) return fail("adjacency and patches");
+    // FragCoord.y counted from another row needs a scale and offset in the shader
+    const bool rows = st.rs.flags & abi::kPipeRsFragCoordLowerLeft || st.rs.coord_row != abi::kPipeNone;
+    if (rows && fs->code.fs.frag_coord != prog::kNoReg) return fail("FragCoord from the lower left");
+    return true;
+}
+
+bool Driver::draw(const gpu::pipe::State& st, const gpu::pipe::Draw& d) {
+    if (!draw_supported(st, d)) return false;
+    if (!d.count || !d.instances) return true;
+    const HwShader &vs = *hw(st.vs), &fs = *hw(st.fs);
+    draw::Inputs in;
+    if (!begin_pass(st, in.targets)) return false;
+    const size_t mk = q_.mark();
+    usr::Vec<uint8_t> border;
+    if (!stage_textures(st, kVertexStage, vs.code.prog.ntex, in.vs_stage, border) ||
+        !stage_textures(st, kFragmentStage, fs.code.prog.ntex, in.fs_stage, border))
+        return undo(mk, reason);
+    if (border.size()) {
+        uint8_t* cpu = nullptr;
+        if (!q_.scratch(border.size(), border::kTableAlign, in.border, cpu)) return undo(mk, "no scratch memory");
+        __builtin_memcpy(cpu, border.data(), border.size());
+    }
+    gpu::Vec<uint32_t> vc, fc;
+    if (!stage_consts(vs.code, st, kVertexStage, nullptr, vc) || !stage_consts(fs.code, st, kFragmentStage, nullptr, fc))
+        return undo(mk, reason);
+    in.vs_stage.consts = vc.data(), in.vs_stage.const_vec4 = vs.code.const_vec4;
+    in.fs_stage.consts = fc.data(), in.fs_stage.const_vec4 = fs.code.const_vec4;
+    if (!geometry(st, d, in)) return undo(mk, reason);
+    if (!in.draw.count) return true;
+
+    const prog::Vs vsp = ir3::vs_program(vs.code);
+    prog::Fs fsp = ir3::fs_program(fs.code);
+    // Flat shading: the colour varyings take the provoking vertex
+    usr::Vec<prog::FsInput> inputs;
+    if (st.rs.flags & abi::kPipeRsFlatShade) {
+        const uint8_t c0 = ir3::varying_slot(gpu::shader::Sem::kColor, 0), b1 = ir3::varying_slot(gpu::shader::Sem::kBackColor, 1);
+        for (const prog::FsInput& i : fs.code.inputs) {
+            prog::FsInput f = i;
+            if (f.slot >= c0 && f.slot <= b1) f.flat = true;
+            if (!inputs.push(f)) return undo(mk, "no memory");
+        }
+        fsp.inputs = inputs.data();
+    }
+    in.vs = &vsp, in.fs = &fsp;
+    in.attribs = vs.code.attribs.data(), in.nattribs = uint32_t(vs.code.attribs.size());
+    for (uint32_t i = 0; i < rt::kMaxColor; ++i)
+        if (in.targets.color[i] != P::kNone) in.opt.targets |= uint8_t(1u << i);
+    in.opt.samples = in.targets.samples;
+    in.opt.clip_planes = uint8_t(st.rs.clip_mask);
+    in.opt.discard = st.rs.flags & abi::kPipeRsDiscard;
+    in.opt.point_sprite = st.rs.flags & abi::kPipeRsPointSprite;
+    in.opt.sprite_lower_left = st.rs.flags & abi::kPipeRsPointSpriteLowerLeft;
+    if (!draw::emit(q_.words(), *chip_, st, in)) return undo(mk, "draw state");
     return true;
 }
 

@@ -416,6 +416,13 @@ void Driver::hook(FbDev& d) {
         return g_driver->tex_write(t, level, layer, x, y, w, h, data) || (self->pipe_reason = g_driver->reason, false);
     };
     d.pipe_fmt_caps = [](FbDev*, abi::PipeFmt f) { return fmt::caps(f); };
+    d.pipe_caps = [](FbDev*, abi::PipeCaps& c) { g_driver->caps(c); };
+    d.pipe_draw_supported = [](FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Draw& dr) {
+        return g_driver->draw_supported(st, dr) || (self->pipe_reason = g_driver->reason, false);
+    };
+    d.pipe_draw = [](FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& dr) {
+        return g_driver->draw(st, dr) || (self->pipe_reason = g_driver->reason, false);
+    };
     d.pipe_shader_create = [](FbDev* self, const gpu::shader::Module& m) {
         gpu::pipe::Shader* sh = g_driver->shader_create(m);
         if (!sh) self->pipe_reason = g_driver->reason;

@@ -186,6 +186,11 @@ struct Model {
         uint32_t consts_vec4;
     };
     std::vector<Exec> execs;
+    struct DrawRec {
+        uint32_t initiator, instances, count;
+        uint64_t vs_base, fs_base, index_iova;
+    };
+    std::vector<DrawRec> draws;
     uint32_t last_consts = 0;
     bool smmu_fault_pending = false;
     uint64_t fault_iova = 0;
@@ -501,6 +506,11 @@ struct Model {
                         if (n != 4 || ring) return cp_fail("EXEC_CS"), false;
                         execs.push_back({{a(1), a(2), a(3)}, reg64(reg::kSpCsBase), last_consts});
                         break;
+                    case pm4::kDrawIndxOffset:
+                        if ((n != 3 && n != 7) || ring) return cp_fail("DRAW_INDX_OFFSET"), false;
+                        draws.push_back({a(0), a(1), a(2), reg64(reg::kSpVsBase), reg64(reg::kSpPsBase), n == 7 ? a64(4) : 0});
+                        break;
+                    case pm4::kLoadState6Geom:
                     case pm4::kLoadState6Frag:
                         if (n < 3 || ring) return cp_fail("LOAD_STATE6"), false;
                         if (((a(0) >> 14) & 3) == pm4::kStConstants) {
@@ -3097,13 +3107,13 @@ static void test_compute() {
         CHECK(m.execs.size() == 1 && m.execs[0].base > mem::kBase + (1u << 20) && m.execs[0].consts_vec4 > 0);
         if (m.cp_bad) std::printf("cp: %s\n", m.cp_error.c_str());
 
-        // Refused before anything is recorded: indirect dispatches, graphics stages
+        // Refused before anything is recorded: indirect dispatches, stages without a code generator
         dp.indirect = {0x100, 12};
         CHECK(!d.pipe_dispatch_supported(&d, st, dp));
         CHECK(d.pipe_reason && std::strstr(d.pipe_reason, "indirect"));
-        S::Module fsm;
-        fsm.stage = S::Stage::kFragment;
-        CHECK(!d.pipe_shader_create(&d, fsm));
+        S::Module gsm;
+        gsm.stage = S::Stage::kGeometry;
+        CHECK(!d.pipe_shader_create(&d, gsm));
         CHECK(d.pipe_reason != nullptr);
         d.pipe_shader_destroy(&d, sh);
         CHECK_EQ(drv.space().mappings(), maps);
@@ -3214,6 +3224,57 @@ static void test_render() {
         CHECK(in.draw.type == prim::hw_type(abi::PipePrim::kLineStrip, 0) && in.restart && in.restart_index == ~0u);
         dr.indexed = true, dr.prim = abi::PipePrim::kQuads, dr.count = 12; // past the index buffer
         CHECK(!drv.geometry(st, dr, in));
+
+        // Draws through the hooks: attribute 0 is the position, the colour comes from a constant buffer
+        namespace S = gpu::shader;
+        S::Module vsm, fsm;
+        vsm.stage = S::Stage::kVertex;
+        const uint32_t vpos = vsm.input(S::Sem::kGeneric, 0), opos = vsm.output(S::Sem::kPosition);
+        vsm.emit(S::Op::kMov, S::odst(opos), S::isrc(vpos));
+        fsm.stage = S::Stage::kFragment;
+        fsm.cbuf(0, 1);
+        fsm.emit(S::Op::kMov, S::odst(fsm.output(S::Sem::kColor, 0)), S::csrc(0, 0));
+        gpu::pipe::Shader* vsh = d.pipe_shader_create(&d, vsm);
+        gpu::pipe::Shader* fsh = d.pipe_shader_create(&d, fsm);
+        CHECK(vsh && fsh);
+        if (!vsh || !fsh) std::printf("shader: %s\n", d.pipe_reason ? d.pipe_reason : "?");
+        abi::PipeCaps caps{};
+        d.pipe_caps(&d, caps);
+        CHECK(caps.level == uint32_t(abi::PipeLevel::kSm4) && caps.max_targets == rt::kMaxColor);
+        st.vs = vsh, st.fs = fsh;
+        st.attrib[0] = {0, 0, P::kR32G32B32A32Float, 0};
+        st.nattrib = 1;
+        st.vb[0] = {{0x60000, 256}, 16, 0, 0};
+        st.vp = {0, 0, 64, 48, 0, 1};
+        const float color[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+        st.cb[1][0].cpu = reinterpret_cast<const uint8_t*>(color), st.cb[1][0].bytes = sizeof color;
+        st.tex[1][0] = st.tex[1][2] = {};
+        st.ib = {};
+        dr = gpu::pipe::Draw{};
+        dr.prim = abi::PipePrim::kTriangles, dr.count = 3, dr.instances = 1;
+        m.draws.clear();
+        CHECK(d.pipe_draw_supported(&d, st, dr));
+        CHECK(d.pipe_draw(&d, st, dr));
+        dr.prim = abi::PipePrim::kQuads, dr.count = 4; // converted, same pass
+        CHECK(d.pipe_draw(&d, st, dr));
+        d.hw_wait_idle(&d);
+        CHECK(!m.cp_bad);
+        if (m.cp_bad) std::printf("cp: %s\n", m.cp_error.c_str());
+        CHECK_EQ(m.draws.size(), 2u);
+        if (m.draws.size() == 2) {
+            CHECK(m.draws[0].count == 3 && m.draws[0].instances == 1 && !m.draws[0].index_iova);
+            CHECK(m.draws[1].count == 6 && m.draws[1].index_iova != 0);
+            CHECK(m.draws[0].vs_base != m.draws[0].fs_base && m.draws[0].vs_base > mem::kBase + (8u << 20));
+        }
+        // Refused before recording: missing fragment shader, geometry shaders
+        st.fs = nullptr;
+        CHECK(!d.pipe_draw_supported(&d, st, dr));
+        st.fs = fsh;
+        st.gs = vsh;
+        CHECK(!d.pipe_draw_supported(&d, st, dr));
+        st.gs = nullptr;
+        d.pipe_shader_destroy(&d, vsh);
+        d.pipe_shader_destroy(&d, fsh);
         drv.release();
     }
     m.phys.free(vram);

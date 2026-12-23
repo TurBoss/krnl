@@ -11,6 +11,7 @@
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/mem.h"
 #include "drivers/qcom-adreno/draw.h"
+#include "drivers/qcom-adreno/ir3_cg.h"
 #include "drivers/qcom-adreno/queue.h"
 #include "drivers/qcom-adreno/rt.h"
 #include "drivers/qcom-adreno/surf.h"
@@ -24,6 +25,14 @@ struct Target {
     rt::Surface rt;
 };
 bool target_of(const gpu::pipe::Surface& s, bool stencil_plane, Target& t);
+
+// The driver's gpu::pipe::Shader: compiled code in executable memory of the gpu-srv window
+struct HwShader {
+    gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
+    ir3::Compiled code;
+    uint64_t off = 0, size = 0;
+};
+inline HwShader* hw(gpu::pipe::Shader* s) { return reinterpret_cast<HwShader*>(s); }
 
 class Driver {
 public:
@@ -47,11 +56,18 @@ public:
     bool tex_copy(const gpu::pipe::Texture& t, uint32_t level, uint32_t layer, const gpu::pipe::Rect& r,
                   uint32_t aspect, uint64_t off, uint32_t pitch, bool to_mem);
     bool clear(const gpu::pipe::State& st, const gpu::pipe::Clear& c);
-    // Compute (compute.cc): shaders of the ir3 code generator, dispatches through cs::emit
+    // Shaders of the ir3 code generator (compute.cc) and dispatches through cs::emit
     gpu::pipe::Shader* shader_create(const gpu::shader::Module& m);
     void shader_destroy(gpu::pipe::Shader* s);
     bool dispatch_supported(const gpu::pipe::State& st, const gpu::pipe::Dispatch& d);
     bool dispatch(const gpu::pipe::State& st, const gpu::pipe::Dispatch& d);
+    // The constant upload of a compiled shader from the stage's constant and storage buffers
+    bool stage_consts(const ir3::Compiled& c, const gpu::pipe::State& st, uint32_t stage, const uint32_t groups[3],
+                      gpu::Vec<uint32_t>& out);
+    // Draws (render.cc)
+    void caps(abi::PipeCaps& c) const;
+    bool draw_supported(const gpu::pipe::State& st, const gpu::pipe::Draw& d);
+    bool draw(const gpu::pipe::State& st, const gpu::pipe::Draw& d);
 
     // Rendering (render.cc): the direct pass of the bound targets stays open across draws until another operation
     bool begin_pass(const gpu::pipe::State& st, gfx::Targets& t);
