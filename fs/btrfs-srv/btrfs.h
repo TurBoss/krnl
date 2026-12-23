@@ -1645,13 +1645,14 @@ struct BtrfsFs {
                                 size_t dec_len = 0;
                                 const bool dec_ok = (compression == 1)
                                     ? usr::inflate_zlib(csrc, csrc_len, raw_buf.data(), raw_buf.size(), &dec_len)
-                                    : usr::decompress_zstd(csrc, csrc_len, raw_buf.data(), raw_buf.size(), &dec_len);
+                                    : usr::decompress_zstd(csrc, csrc_len, raw_buf.data(), raw_buf.size(), &dec_len, true);
                                 const uint64_t src_off = disk_offset + (ov_start - ext_start);
-                                if (!dec_ok || src_off + ov_len > dec_len) {
+                                if (!dec_ok || src_off + ov_len > ram_bytes) {
                                     io_err = true;
                                     return false;
                                 }
-                                __builtin_memcpy(dst + dst_off, raw_buf.data() + src_off, ov_len);
+                                // Zeros follow where the compressed data ends before the last sector.
+                                if (src_off < dec_len) __builtin_memcpy(dst + dst_off, raw_buf.data() + src_off, src_off + ov_len < dec_len ? ov_len : dec_len - src_off);
                             }
                             return true;
                         })) {

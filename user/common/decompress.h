@@ -1137,8 +1137,9 @@ inline bool decompress_lz4_block(const uint8_t* src, size_t src_len,
 }
 
 // RFC 8878 Zstandard frame decompressor (supports skippable & concatenated frames).
+// With one_frame, what follows the first frame is ignored, as the padding of btrfs extents.
 inline bool decompress_zstd(const uint8_t* src, size_t src_len,
-                            uint8_t* dst, size_t dst_cap, size_t* out_len) {
+                            uint8_t* dst, size_t dst_cap, size_t* out_len, bool one_frame = false) {
     if (!src || (!dst && dst_cap > 0u) || src_len < 4u) return false;
 
     static constexpr uint32_t kZstdMagic          = 0xFD2FB528u;
@@ -1268,6 +1269,7 @@ inline bool decompress_zstd(const uint8_t* src, size_t src_len,
                 detail::xxh64(dst + frame_start_dst, frame_out_len) & 0xFFFFFFFFULL);
             if (actual != expected) return false;
         }
+        if (one_frame) break;
     }
 
     if (out_len) *out_len = dst_pos;
