@@ -143,7 +143,7 @@ static void validate_last(uint32_t ver) {
     CHECK(ok && r.errors == 0);
 }
 
-static uint32_t count_op(uint32_t ver, uint32_t start, uint32_t end, uint8_t op) {
+static uint32_t count_op(uint32_t ver, uint32_t start, uint32_t end, uint8_t op, uint32_t* last = nullptr) {
     uint32_t n = 0, at = start;
     while (at < end) {
         uint32_t avail = 0;
@@ -151,7 +151,7 @@ static uint32_t count_op(uint32_t ver, uint32_t start, uint32_t end, uint8_t op)
         if (!p) break;
         const uint32_t len = cl::length(ver, p[0]);
         if (!len) break;
-        if (p[0] == op) ++n;
+        if (p[0] == op && ++n && last) *last = cl::Bits{const_cast<uint8_t*>(p + 1)}.get(0, 32);
         if (p[0] == cl::kBranch) {
             cl::Bits bits{const_cast<uint8_t*>(p + 1)};
             at = bits.get(0, 32);
@@ -328,6 +328,20 @@ static void test_draw(uint32_t ver) {
     validate_last(ver);
     CHECK(g_pipe.batch.color_key[0].addr == cbo && g_pipe.batch.color_key[0].tiling != cl::kRaster);
     CHECK(g_pipe.batch.color[0].io.rb_swap);
+    // Bytes X, B, G, R: reversed channels, the X byte under A neither written nor cleared by the TLB
+    P::Surface xc = c0;
+    xc.fmt = abi::PipeFmt::kX8B8G8R8Unorm;
+    st.color[0] = xc;
+    CHECK(fb.pipe_draw(&fb, st, dr));
+    CHECK(g_pipe.batch.color[0].io.channel_reverse && !g_pipe.batch.color[0].io.rb_swap);
+    CHECK(batch_flush(d, g_pipe.queue, g_pipe.arena, g_pipe.batch));
+    validate_last(ver);
+    uint32_t wmask = 0;
+    CHECK(count_op(ver, g_jobs.back().bin_start, g_jobs.back().bin_end, cl::kColorWriteMasks, &wmask) && (wmask & 0xf) == 8);
+    P::Clear xclr;
+    xclr.mask = abi::kPipeClearColor;
+    CHECK(!batch_clear(d, g_pipe.queue, g_pipe.arena, g_pipe.batch, st, xclr));
+    st.color[0] = c0;
     // Blit of the tiled window BO to the linear target, scaled and mirrored
     P::Surface lin;
     lin.mem = {rt - kVaBase, 64 * 256}, lin.fmt = abi::PipeFmt::kR8G8B8A8Unorm, lin.width = lin.height = 64, lin.pitch = 256;

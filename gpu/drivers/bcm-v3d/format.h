@@ -28,13 +28,17 @@ struct RtFormat {
     uint8_t out = 0, type = 0, bpp = 0;
     Numeric num = kUnorm;
     bool rb_swap = false; // loads and stores swap R and B: the tile buffer holds RGBA (Mesa v3d_format_needs_tlb_rb_swap)
+    bool reverse = false; // loads and stores reverse the channel order
+    uint8_t keep = 0; // channels on bytes outside the format, never written
     bool ok() const { return type || out || bpp; }
 };
 
 constexpr RtFormat rt_format(abi::PipeFmt f) {
     using F = abi::PipeFmt;
     switch (f) {
-    case F::kB8G8R8A8Unorm: case F::kX8B8G8R8Unorm: return {out::kRgba8, k8, cl::kBpp32, kUnorm, f == F::kB8G8R8A8Unorm};
+    case F::kB8G8R8A8Unorm: return {out::kRgba8, k8, cl::kBpp32, kUnorm, true};
+    // Bytes X, B, G, R: reversed RGBA, A on the X byte
+    case F::kX8B8G8R8Unorm: return {out::kRgba8, k8, cl::kBpp32, kUnorm, false, true, 8};
     case F::kR8G8B8A8Unorm: return {out::kRgba8, k8, cl::kBpp32, kUnorm, false};
     case F::kB8G8R8A8Srgb: return {out::kSrgb8Alpha8, k16F, cl::kBpp64, kSrgb, true};
     case F::kR8G8B8A8Srgb: return {out::kSrgb8Alpha8, k16F, cl::kBpp64, kSrgb, false};

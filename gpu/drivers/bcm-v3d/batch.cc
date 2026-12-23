@@ -40,9 +40,9 @@ bool key_of(uint32_t ver, const P::Surface& s, TargetKey& k) {
 
 namespace {
 
-cl::TileIo raster_io(uint32_t buffer, const TargetKey& k, uint32_t out_fmt, bool rb_swap) {
+cl::TileIo raster_io(uint32_t buffer, const TargetKey& k, uint32_t out_fmt, bool rb_swap, bool reverse = false) {
     cl::TileIo io;
-    io.buffer = buffer, io.format = k.tiling, io.image_format = out_fmt, io.rb_swap = rb_swap;
+    io.buffer = buffer, io.format = k.tiling, io.image_format = out_fmt, io.rb_swap = rb_swap, io.channel_reverse = reverse;
     io.height_in_ub_or_stride = k.pitch, io.addr = k.addr;
     return io;
 }
@@ -63,7 +63,7 @@ bool begin(Device& d, Arena& a, Batch& b, const TargetKey* color, uint32_t rts, 
         Attachment& at = b.color[i];
         if (!color[i].addr) continue; // a hole: the render target exists, nothing is loaded or stored
         const RtFormat r = rt_format(color[i].fmt);
-        at.io = raster_io(cl::kRt0 + i, color[i], r.out, r.rb_swap);
+        at.io = raster_io(cl::kRt0 + i, color[i], r.out, r.rb_swap, r.reverse);
         at.rt = rt_cfg(ver, r);
         at.load = at.store = true;
     }
@@ -124,8 +124,8 @@ bool batch_clear(Device& d, Queue& q, Arena& a, Batch& b, const P::State& st, co
     // The tile buffer clear covers whole buffers: a part of them, or of their channels, is drawn
     if (st.scissor_en && (st.scissor.x || st.scissor.y || st.scissor.w < w || st.scissor.h < h)) return false;
     const bool clear_color = c.mask & abi::kPipeClearColor;
-    for (uint32_t i = 0; clear_color && masks && i < rts; ++i)
-        if (color[i].addr && st.blend[i].color_mask != 0xf) return false;
+    for (uint32_t i = 0; clear_color && i < rts; ++i)
+        if (color[i].addr && ((masks && st.blend[i].color_mask != 0xf) || rt_format(color[i].fmt).keep)) return false;
     const bool depth = c.mask & abi::kPipeClearDepth, stencil = c.mask & abi::kPipeClearStencil;
     const bool clear_zs = zs.addr && (depth || stencil);
     if (clear_zs) {
@@ -164,7 +164,7 @@ bool batch_copy(Device& d, Queue& q, Arena& a, Batch& b, const TargetKey& dst, c
     };
     if (!aligned(r.x, r.w, t.w * st.st_w, dst.w) || !aligned(r.y, r.h, t.h * st.st_h, dst.h)) return false;
     if (!batch_flush(d, q, a, b) || !begin(d, a, b, &k, 1, TargetKey{})) return false;
-    b.color[0].load_src = true, b.color[0].src = raster_io(cl::kRt0, src, rs.out, rs.rb_swap);
+    b.color[0].load_src = true, b.color[0].src = raster_io(cl::kRt0, src, rs.out, rs.rb_swap, rs.reverse);
     b.x0 = r.x, b.y0 = r.y, b.x1 = r.x + r.w, b.y1 = r.y + r.h;
     return batch_flush(d, q, a, b);
 }

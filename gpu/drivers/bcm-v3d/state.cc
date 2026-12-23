@@ -144,7 +144,7 @@ bool emit_state(ClStream& s, uint32_t ver, const P::State& st, const Batch& b, b
     uint32_t enables = 0, masks = 0;
     for (uint32_t i = 0; i < b.rts; ++i) {
         const P::Blend& bl = st.blend[i];
-        masks |= (~bl.color_mask & 0xfu) << (4 * i);
+        masks |= ((~bl.color_mask & 0xfu) | rt_format(b.color_key[i].fmt).keep) << (4 * i);
         if (!b.color_key[i].addr || !bl.enable) continue;
         enables |= 1u << i;
         const bool one = !has_alpha(b.color_key[i].fmt);

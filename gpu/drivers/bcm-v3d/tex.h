@@ -34,7 +34,7 @@ constexpr Format format(abi::PipeFmt p) {
     Format f;
     switch (p) {
     case F::kB8G8R8A8Unorm: return make(4, kB, kG, kR, kA);
-    case F::kX8B8G8R8Unorm: return make(4, kB, kG, kR, kOne);
+    case F::kX8B8G8R8Unorm: return make(4, kA, kB, kG, kOne); // bytes X, B, G, R
     case F::kR8G8B8A8Unorm: return make(4, kR, kG, kB, kA);
     case F::kB8G8R8A8Srgb: f = make(4, kB, kG, kR, kA), f.srgb = true; return f;
     case F::kR8G8B8A8Srgb: f = make(4, kR, kG, kB, kA), f.srgb = true; return f;

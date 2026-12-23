@@ -5,6 +5,7 @@
 #include "drivers/bcm-v3d/format.h"
 #include "drivers/bcm-v3d/records.h"
 #include "drivers/bcm-v3d/texture.h"
+#include "core/util/sw_fmt.h"
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -70,6 +71,30 @@ static void test_records() {
     const cl::Bits p{b};
     CHECK(p.get(0, 32) == 0x1000 && p.get(32, 2) == 0 && p.get(34, 3) == rec::kByte && p.get(38, 1) == 1);
     CHECK(p.get(40, 4) == 1 && p.get(44, 4) == 4 && p.get(64, 32) == 16 && p.get(96, 32) == 99);
+}
+
+// Formats of four bytes: the texture swizzle and the tile store reach the bytes the pipe format names
+static void test_byte_order() {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(abi::PipeFmt::kCount); ++i) {
+        const abi::PipeFmt f = static_cast<abi::PipeFmt>(i);
+        gpu::sw::ChanLayout l;
+        if (!gpu::sw::chan_layout(f, l) || l.bits[0] != 8 || l.bits[1] != 8 || l.bits[2] != 8 || P::fmt_info(f).bytes != 4) continue;
+        const tex::Format t = tex::format(f);
+        if (t.ok() && (t.type == 4 || t.type == 5 || t.type == 100 || t.type == 101))
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint8_t want = l.bits[c] ? static_cast<uint8_t>(tex::kR + l.off[c] / 8) : static_cast<uint8_t>(c == 3 ? tex::kOne : tex::kZero);
+                if (t.swz[c] != want) ++g_fail, std::fprintf(stderr, "tex fmt %u channel %u: swizzle %u, want %u\n", i, c, t.swz[c], want);
+            }
+        const RtFormat r = rt_format(f);
+        if (!r.ok()) continue;
+        // The tile buffer holds R, G, B, A; stores swap R and B, then reverse the channels
+        for (uint32_t c = 0; c < 4; ++c) {
+            uint32_t byte = r.rb_swap && c != 1 && c != 3 ? 2 - c : c;
+            if (r.reverse) byte = 3 - byte;
+            const bool ok = l.bits[c] ? byte * 8 == l.off[c] : (r.keep >> c & 1) != 0;
+            if (!ok) ++g_fail, std::fprintf(stderr, "rt fmt %u channel %u: byte %u\n", i, c, byte);
+        }
+    }
 }
 
 static void test_tex_state() {
@@ -145,6 +170,7 @@ int main() {
     test_tex_state();
     test_sampler();
     test_copy();
+    test_byte_order();
     if (g_fail) return std::fprintf(stderr, "tex_test: %d failures\n", g_fail), 1;
     std::printf("tex_test: all passed\n");
     return 0;
