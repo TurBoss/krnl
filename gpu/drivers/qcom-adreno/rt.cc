@@ -217,4 +217,10 @@ bool begin_sysmem(usr::Vec<uint32_t>& ib, const ChipInfo& chip, const Framebuffe
     return o.ok;
 }
 
+void end_sysmem(pm4::Writer& o) {
+    o.event(pm4::kCcuCleanColor), o.event(pm4::kCcuCleanDepth);
+    o.event(pm4::kCacheClean);
+    o.pkt(pm4::kWaitForIdle, 0);
+}
+
 } // namespace fb::adreno::rt

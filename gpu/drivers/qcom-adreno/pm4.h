@@ -112,6 +112,7 @@ enum StateType : uint8_t { kStShader = 0, kStConstants = 1, kStUbo = 2, kStUav =
 enum StateSrc : uint8_t { kSsDirect = 0, kSsBindless = 1, kSsIndirect = 2 };
 enum StateBlock : uint8_t {
     kSbVsTex = 0x0, kSbHsTex = 0x1, kSbDsTex = 0x2, kSbGsTex = 0x3, kSbFsTex = 0x4, kSbCsTex = 0x5,
+    kSbVsShader = 0x8, kSbHsShader = 0x9, kSbDsShader = 0xa, kSbGsShader = 0xb,
     kSbFsShader = 0xc, kSbCsShader = 0xd, kSbUav = 0xe, kSbCsUav = 0xf,
 };
 constexpr uint32_t load_state6(uint32_t dst_off, StateType t, StateSrc src, StateBlock b, uint32_t units) {

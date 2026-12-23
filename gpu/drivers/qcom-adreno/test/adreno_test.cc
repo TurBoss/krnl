@@ -26,6 +26,7 @@
 #include "drivers/qcom-adreno/surf.h"
 #include "drivers/qcom-adreno/queue.h"
 #include "drivers/qcom-adreno/hooks.h"
+#include "drivers/qcom-adreno/draw.h"
 #include "drivers/qcom-adreno/desc.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
@@ -2949,6 +2950,61 @@ static void test_hooks() {
     CHECK_EQ(m.phys.live, 0u);
 }
 
+static void test_draw() {
+    using P = abi::PipeFmt;
+    const ChipInfo* a740 = find_chip(0x43050a01);
+    CHECK(a740);
+    if (!a740) return;
+    static gpu::pipe::State st;
+    st = gpu::pipe::State{};
+    st.attrib[0] = {0, 0, P::kR32G32B32A32Float, 0};
+    st.nattrib = 1;
+    st.vb[0] = {{0x1000, 256}, 16, 0, 0};
+    st.vp = {0, 0, 64, 64, 0, 1};
+    prog::Vs vs;
+    vs.prog.iova = 0x10000, vs.prog.instrlen = 1, vs.prog.full_regs = 2, vs.prog.constlen = 4;
+    vs.position = 0;
+    prog::Fs fs;
+    fs.prog.iova = 0x20000, fs.prog.instrlen = 1, fs.prog.full_regs = 1, fs.prog.constlen = 4;
+    fs.color[0] = 0;
+    const vfd::Input attr[] = {{0, 0, 0xf}};
+    uint32_t vc[8] = {1, 2, 3, 4, 5, 6, 7, 8}, fc[4] = {9, 10, 11, 12};
+    draw::Inputs in;
+    in.vs = &vs, in.fs = &fs, in.opt.targets = 1;
+    in.attribs = attr, in.nattribs = 1, in.mem = {0x100000000ull, 0x200000000ull};
+    in.vs_stage.consts = vc, in.vs_stage.const_vec4 = 2;
+    in.fs_stage.consts = fc, in.fs_stage.const_vec4 = 1;
+    in.targets.width = in.targets.height = 64, in.targets.color[0] = P::kR8G8B8A8Unorm;
+    in.draw.type = prim::hw_type(abi::PipePrim::kTriangles, 0), in.draw.count = 3;
+    usr::Vec<uint32_t> ib;
+    CHECK(draw::emit(ib, *a740, st, in));
+    Regs r;
+    CHECK(r.parse(ib));
+    CHECK(!r.ops.empty() && r.ops.back() == pm4::kDrawIndxOffset);
+    // Constants of both stages, direct, at c0
+    uint32_t geom = 0, frag = 0;
+    for (size_t i = 0; i < ib.size();) {
+        const pm4::Header h = pm4::decode(ib[i]);
+        if (h.type == 7 && (h.op == pm4::kLoadState6Geom || h.op == pm4::kLoadState6Frag) &&
+            (ib[i + 1] >> 14 & 3) == pm4::kStConstants) {
+            const uint32_t blk = ib[i + 1] >> 18 & 0xf, units = ib[i + 1] >> 22;
+            if (h.op == pm4::kLoadState6Geom && blk == pm4::kSbVsShader && units == 2 && ib[i + 4] == 1 && ib[i + 11] == 8) ++geom;
+            if (h.op == pm4::kLoadState6Frag && blk == pm4::kSbFsShader && units == 1 && ib[i + 4] == 9) ++frag;
+        }
+        i += 1 + h.count;
+    }
+    CHECK(geom == 1 && frag == 1);
+    // Nothing appended for a draw that cannot run
+    const size_t n = ib.size();
+    in.vs_stage.const_vec4 = 8; // beyond constlen
+    CHECK(!draw::emit(ib, *a740, st, in));
+    CHECK_EQ(ib.size(), n);
+    in.vs_stage.const_vec4 = 2, in.draw.count = 0;
+    in.draw.index_iova = 0x5000, in.draw.index_bytes = 3;
+    CHECK(!draw::emit(ib, *a740, st, in));
+    CHECK_EQ(ib.size(), n);
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -2974,6 +3030,7 @@ int main() {
     test_surf();
     test_queue();
     test_hooks();
+    test_draw();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

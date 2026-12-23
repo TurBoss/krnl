@@ -39,5 +39,7 @@ void emit_ccu(pm4::Writer& o, const ChipInfo& chip);
 
 // Starts a direct render pass into fb; false for framebuffers the hardware cannot render to
 bool begin_sysmem(usr::Vec<uint32_t>& ib, const ChipInfo& chip, const Framebuffer& fb);
+// Ends it: the colour and depth caches written back for the following passes, the 2D engine and the CPU
+void end_sysmem(pm4::Writer& o);
 
 } // namespace fb::adreno::rt
