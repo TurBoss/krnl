@@ -430,6 +430,7 @@ g_mod_cursor_cur_start:
     .incbin "cursor.cur"
 g_mod_cursor_cur_end:
 
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(__i860__) && !defined(KRNL_COMPACT_BOOT_MODS)
 .balign 16
 .global g_mod_tri3d_start
 .global g_mod_tri3d_end
@@ -437,7 +438,6 @@ g_mod_tri3d_start:
     .incbin "tri3d.elf"
 g_mod_tri3d_end:
 
-#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(__i860__) && !defined(KRNL_COMPACT_BOOT_MODS)
 .balign 16
 .global g_mod_gldemo_start
 .global g_mod_gldemo_end

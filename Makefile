@@ -627,7 +627,7 @@ endif
 
 ifneq ($(filter sparc m68k i860 ppc:nubus ppc:prep,$(ARCH) $(ARCH):$(PLATFORM)),)
 # SPARC32 sun4m, m68k, NuBus PowerMac, and PReP omit PCI 3D GPU modules from the compact boot image.
-USER_ELFS := $(filter-out $(USER_DIR)/gpu-srv.elf $(USER_DIR)/gldemo.elf $(USER_DIR)/glgears.elf $(USER_DIR)/vkdemo.elf,$(USER_ELFS))
+USER_ELFS := $(filter-out $(USER_DIR)/gpu-srv.elf $(USER_DIR)/tri3d.elf $(USER_DIR)/gldemo.elf $(USER_DIR)/glgears.elf $(USER_DIR)/vkdemo.elf,$(USER_ELFS))
 endif
 
 # USB network functions: one shared engine (net/drivers/usb-net.cc), one framing each
@@ -3701,11 +3701,6 @@ $(USER_DIR)/term.elf: user/term/main.cc $(ABI_HDRS) user/common/ring_client.h us
 	$(CXX) $(USER_CXXFLAGS) $(RIVR_SHELL_FLAGS) -c user/term/main.cc -o $(USER_DIR)/term.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/term.o $(USER_LIB)
 
-$(USER_DIR)/tri3d.elf: user/tri3d/main.cc $(ABI_HDRS) user/common/math.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c user/tri3d/main.cc -o $(USER_DIR)/tri3d.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tri3d.o $(USER_LIB)
-
 USER_GL_LIB  := build/$(ARCH)/libGL.a
 USER_SDL_LIB := build/$(ARCH)/libSDL.a
 
@@ -3772,6 +3767,11 @@ $(USER_DIR)/gldemo.elf: user/gldemo/main.cc include/usr/usr.h gpu/gl/gl.h $(USER
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c user/gldemo/main.cc -o $(USER_DIR)/gldemo.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gldemo.o $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB)
+
+$(USER_DIR)/tri3d.elf: user/tri3d/main.cc include/GL/gl.h gpu/gl/gl.h user/common/math.h $(ABI_HDRS) $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c user/tri3d/main.cc -o $(USER_DIR)/tri3d.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/tri3d.o $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB)
 
 $(USER_DIR)/glgears.elf: user/glgears/main.cc user/glgears/reference.h include/GL/gl.h gpu/gl/gl.h user/common/math.h $(ABI_HDRS) $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

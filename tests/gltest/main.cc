@@ -529,7 +529,7 @@ extern "C" int main(int argc, char** argv) {
     glDisable(GL_BLEND);
     probe_pixel("tex16_rgba4", 112, 560, 136, 119, 136, 24);
 
-    // 18. Dedicated k3dStateBlendMul2x solid 0x808080 2x multiplicative blend (x=180..300, y=535..585)
+    // 18. Solid 0x808080 under a 2x multiplicative blend (GL_DST_COLOR, GL_SRC_COLOR) (x=180..300, y=535..585)
     glDisable(GL_TEXTURE_2D);
     glDisable(GL_BLEND);
     glColor4ub(0x80, 0x80, 0x80, 0xFF);

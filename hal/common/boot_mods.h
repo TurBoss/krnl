@@ -227,8 +227,8 @@ template <class Add> constexpr void each_boot_module(Add add) {
     add("font8x16.psf", g_mod_font8x16_start, g_mod_font8x16_end);
     add("font8x8.psf",  g_mod_font8x8_start,  g_mod_font8x8_end);
     add("cursor.cur",   g_mod_cursor_cur_start, g_mod_cursor_cur_end);
-    add("tri3d",        g_mod_tri3d_start,    g_mod_tri3d_end);
 #if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(__i860__) && !defined(KRNL_COMPACT_BOOT_MODS)
+    add("tri3d",        g_mod_tri3d_start,    g_mod_tri3d_end);
     add("gldemo",       g_mod_gldemo_start,   g_mod_gldemo_end);
     add("vkdemo",       g_mod_vkdemo_start,   g_mod_vkdemo_end);
     add("glgears",      g_mod_glgears_start,  g_mod_glgears_end);
