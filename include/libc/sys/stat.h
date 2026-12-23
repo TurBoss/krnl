@@ -61,6 +61,7 @@ struct stat {
 #define st_ctime st_ctim.tv_sec
 
 int fchmod(int fd, mode_t mode);
+mode_t umask(mode_t mask);
 int stat(const char* path, struct stat* st);
 int fstat(int fd, struct stat* st);
 int lstat(const char* path, struct stat* st);

@@ -120,15 +120,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 100));
-    const int32_t ep_kbd = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kKbdPath), sizeof(kKbdPath) - 1, abi::kServePoll | abi::kServeOpenNotify, 101));
-    const int32_t ep_mouse = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMousePath), sizeof(kMousePath) - 1, abi::kServePoll | abi::kServeOpenNotify, 102));
+    const int32_t ep_kbd = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kKbdPath), sizeof(kKbdPath) - 1, abi::kServePoll | abi::kServeOpenNotify, 101), 0660, abi::kGidInput));
+    const int32_t ep_mouse = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMousePath), sizeof(kMousePath) - 1, abi::kServePoll | abi::kServeOpenNotify, 102), 0660, abi::kGidInput));
     int32_t ep_js = -1;
     if (gp) {
         static constexpr char kJsPath[] = "/dev/js0";
-        ep_js = usr::ring_call(ring, usr::make_sqe(
-            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kJsPath), sizeof(kJsPath) - 1, 0, 103));
+        ep_js = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kJsPath), sizeof(kJsPath) - 1, 0, 103), 0660, abi::kGidInput));
     }
 
     usr::ReadyFiles polled;

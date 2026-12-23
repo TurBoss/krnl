@@ -1977,12 +1977,14 @@ struct BtrfsFs {
     }
 
     bool unlink_entry(const char* rel, size_t rlen) {
-        if (read_only) return false;
         BtrfsInode parent{};
         const char* leaf = nullptr;
         size_t llen = 0;
-        if (!resolve_parent(rel, rlen, &parent, &leaf, &llen)) return false;
+        return resolve_parent(rel, rlen, &parent, &leaf, &llen) && unlink_in(parent, leaf, llen);
+    }
 
+    bool unlink_in(const BtrfsInode& parent, const char* leaf, size_t llen) {
+        if (read_only) return false;
         uint64_t child_ino = 0, dir_idx = 0;
         if (!dir_lookup(parent.ino, leaf, llen, &child_ino, &dir_idx)) return false;
         BtrfsInode child{};
@@ -2005,13 +2007,15 @@ struct BtrfsFs {
     }
 
     bool rename_entry(const char* src, size_t slen, const char* dst, size_t dlen) {
-        if (read_only) return false;
         BtrfsInode sp{}, dp{};
         const char *sleaf = nullptr, *dleaf = nullptr;
         size_t sllen = 0, dllen = 0;
-        if (!resolve_parent(src, slen, &sp, &sleaf, &sllen)) return false;
-        if (!resolve_parent(dst, dlen, &dp, &dleaf, &dllen)) return false;
+        return resolve_parent(src, slen, &sp, &sleaf, &sllen) && resolve_parent(dst, dlen, &dp, &dleaf, &dllen) &&
+               rename_in(sp, sleaf, sllen, dp, dleaf, dllen);
+    }
 
+    bool rename_in(const BtrfsInode& sp, const char* sleaf, size_t sllen, const BtrfsInode& dp, const char* dleaf, size_t dllen) {
+        if (read_only) return false;
         uint64_t sino = 0, sidx = 0;
         if (!dir_lookup(sp.ino, sleaf, sllen, &sino, &sidx)) return false;
         BtrfsInode sent{};
@@ -2025,7 +2029,7 @@ struct BtrfsFs {
         uint64_t dino = 0;
         if (dir_lookup(dp.ino, dleaf, dllen, &dino)) {
             if (dino == sino) return true;
-            if (!unlink_entry(dst, dlen)) return false;
+            if (!unlink_in(dp, dleaf, dllen)) return false;
         }
 
         const uint8_t ft = sent.is_dir ? kFtDir : (sent.is_symlink ? kFtSymlink : kFtRegFile);

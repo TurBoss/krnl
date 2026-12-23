@@ -882,9 +882,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     g_uvc.usb_attached = usb::client_attach(ring, 0);
 
     static constexpr char kRootPath[] = "/dev/video";
-    (void)usr::ring_call(ring, usr::make_sqe(
+    (void)usr::ring_call(ring, usr::with_mode(usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kRootPath), sizeof(kRootPath) - 1,
-        abi::kServePrefix, 200));
+        abi::kServePrefix, 200), 0660, abi::kGidVideo));
 
     uint32_t last_gen = 0;
     abi::IpcMsg msg{};

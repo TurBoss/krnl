@@ -171,6 +171,7 @@ private:
                 while (*e && *e != ' ') ++e;
                 if (prefix(p, "rshd.password=")) set_password(p + 14, static_cast<size_t>(e - p - 14));
                 else if (prefix(p, "rshd.port=")) port_ = parse_port(p + 10, port_);
+                else if (prefix(p, "rshd.login")) login_ = true;
                 p = e;
             }
         }
@@ -308,8 +309,9 @@ private:
         (void)s->to_net.append(reinterpret_cast<const char*>(kNegotiate), sizeof(kNegotiate));
         load_banner();
         (void)s->to_net.append(banner_.data(), banner_.size());
-        (void)s->to_net.append("Password: ");
+        if (!login_) (void)s->to_net.append("Password: ");
         log_fmt("[rshd] connection from %s\n", s->peer);
+        if (login_) start_shell(*s);
         if (once_) stop_listening();
         return true;
     }
@@ -500,9 +502,9 @@ private:
             fail_session(s, "cannot open pseudo-terminal");
             return;
         }
-        static constexpr char kSh[] = "sh";
+        const char* const program = login_ ? "login" : "sh"; // login asks who it is
         // A requested mask of ~0 hands the login shell exactly rshd's own capabilities.
-        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, ~0u, reinterpret_cast<uintptr_t>(kSh), sizeof(kSh) - 1, 2u, 4);
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, ~0u, reinterpret_cast<uintptr_t>(program), usr::cstr_len(program), 2u, 4);
         make_path(path, "/dev/pts/", s.pty, "slave");
         const int32_t slave = open(path, abi::kOpenRead | abi::kOpenWrite);
         if (slave < 0) {
@@ -517,7 +519,7 @@ private:
         char args[64];
         const size_t n = usr::fmt_buf(args, "sh --pty /dev/pts/%u/slave", s.pty);
         sp.aux[0] = reinterpret_cast<uintptr_t>(args);
-        sp.aux[1] = n;
+        sp.aux[1] = login_ ? 0 : n;
 #endif
         const int32_t pid = usr::ring_call(ring_, sp);
         usr::close(ring_, slave);
@@ -749,6 +751,7 @@ private:
     char* shm_ = nullptr;
     uint16_t port_ = kDefaultPort;
     bool once_ = false;
+    bool login_ = false; // users of /etc/passwd instead of the one password
     gpu::Vec<char> password_;
     Bytes banner_;
     bool banner_ok_ = false;

@@ -17,6 +17,10 @@ In `krnl`, the kernel + HAL layer only **enumerates buses** and **enforces least
 - When the driver process of a function ends, the kernel clears the Bus Master bit. For devices that ignore it, the driver calls `kDevMap` op `kDevMapPciDmaKeep` with 1 once it has stopped what an earlier driver left running, and with 0 once it has stopped the device itself. If it ends in between, its DMA memory (`kDmaAlloc` buffers, pinned and contiguous SHM) stays allocated until the next driver of the function calls the op, so a series of crashes keeps the memory of one driver only. `/dev/pci` shows the amount as `kept_kib=`.
 - **Platform / Non-PCI Buses (`/dev/bus`):** Exports non-PCI hardware (e.g., VirtIO-MMIO on `riscv64`/`aarch64`, console UARTs, SGI MACE/IOC3) using the same uniform discovery model.
 
+### Who may open a device
+
+Only uid 0 may open a path in `/dev`, unless its server passes other permissions to `kServe` (`usr::with_mode()`): sensors, battery and `/dev/drivers` are readable for all, screens and cameras belong to the group `video`, sound to `audio`, and keyboard, mouse and joystick to `input`. The kernel checks this when the file is opened. A new driver is therefore closed to normal users until somebody decides otherwise. See [users.md](users.md).
+
 ## 2. User-Space Device Manager (`devmgr`)
 - Spawned by `init` at boot with server capabilities.
 - Reads `/dev/pci`, decodes each device's `vendor:device` and `class:subclass`, and matches it against a declarative driver table (exact `vendor:device` match first, then `class:subclass` fallback):

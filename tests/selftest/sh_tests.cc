@@ -445,62 +445,33 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
     sh_print(ring, cons_fd, shm_id, shm_buf, msg);
 }
 
-[[gnu::noinline]] bool lookup_passwd_user(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
-                                          const char* want_name, uint32_t want_uid, bool by_name,
-                                          char* out_name, size_t out_cap, uint32_t* out_uid, uint32_t* out_gid) {
-    shm_buf[2560] = '\0';
-    const int32_t fd = open_retry(ring, "/ext2/tmp/passwd", abi::kOpenRead);
-    if (fd < 0) return false;
-    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, 255, 0, 206);
-    rd.flags = abi::kSqeFlagShm;
-    rd.aux[0] = shm_id;
-    rd.offset = 2560;
-    (void)ring_call_retry(ring, rd);
-    usr::close(ring, fd);
-    const char* p = shm_buf + 2560;
-    while (*p) {
-        char nm[24]{};
-        size_t nl = 0;
-        while (*p && *p != ':' && *p != '\n' && nl + 1 < sizeof(nm)) nm[nl++] = *p++;
-        nm[nl] = '\0';
-        if (*p != ':') { while (*p && *p != '\n') ++p; if (*p == '\n') ++p; continue; }
-        ++p;
-        uint32_t u = 0, g = 0;
-        while (*p >= '0' && *p <= '9') { u = u * 10u + static_cast<uint32_t>(*p - '0'); ++p; }
-        if (*p == ':') ++p;
-        while (*p >= '0' && *p <= '9') { g = g * 10u + static_cast<uint32_t>(*p - '0'); ++p; }
-        while (*p && *p != '\n') ++p;
-        if (*p == '\n') ++p;
-        if ((by_name && cmd_eq(nm, want_name)) || (!by_name && u == want_uid)) {
-            if (out_name && out_cap > 0) {
-                size_t k = 0;
-                while (k + 1 < out_cap && nm[k] != '\0') { out_name[k] = nm[k]; ++k; }
-                out_name[k] = '\0';
-            }
-            if (out_uid) *out_uid = u;
-            if (out_gid) *out_gid = g;
-            return true;
-        }
-    }
-    return false;
+// Another user reads and writes only what the permissions allow, and does not become root again.
+int32_t uid_perm_child(abi::IoRing& ring) {
+    auto status = [&](const char* path, uint32_t flags) {
+        const int32_t fd = usr::p9_open(ring, path, flags);
+        if (fd >= 0) usr::close(ring, fd);
+        return fd < 0 ? fd : 0;
+    };
+    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 1000, 0, 0, 1000, 207)) != 0) return 1;
+    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, UINT32_MAX, 0, 0, 0, 208)) != (1000 << 16 | 1000)) return 2;
+    if (status("/tmp/uid_secret", abi::kOpenRead) != abi::kErrPerm) return 3;
+    if (status("/tmp/uid_public", abi::kOpenRead) != 0) return 4;
+    if (status("/tmp/uid_public", abi::kOpenWrite) != abi::kErrPerm) return 5;
+    return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 0, 0, 0, 0, 209)) == abi::kErrPerm ? 0 : 6;
 }
 
 [[gnu::noinline]] void run_svcdtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {
-    static constexpr char kPasswd[] = "root:0:0:/\nguest:1000:1000:/ext2/tmp\n";
-    write_path(ring, shm_id, shm_buf, "/ext2/tmp/passwd", kPasswd, false);
-
-    uint32_t u = 0, g = 0;
-    char resolved[24]{};
-    bool login_ok = lookup_passwd_user(ring, shm_id, shm_buf, "guest", 0, true, nullptr, 0, &u, &g) &&
-                    u == 1000u && g == 1000u;
-    if (login_ok) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, u, 0, 0, g, 207));
-        const int32_t cur = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 0xFFFFFFFFu, 0, 0, 0, 208));
-        login_ok = ((static_cast<uint32_t>(cur) & 0xFFFFu) == 1000u) &&
-                   lookup_passwd_user(ring, shm_id, shm_buf, nullptr, 1000u, false, resolved, sizeof(resolved), nullptr, nullptr) &&
-                   cmd_eq(resolved, "guest");
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 0, 0, 0, 0, 209));
-    }
+    auto create = [&](const char* path, uint32_t mode) {
+        const int32_t fd = usr::p9_open(ring, path, abi::kOpenWrite | abi::kOpenCreate | abi::kCreateMode | mode << abi::kCreateModeShift);
+        if (fd >= 0) usr::close(ring, fd);
+    };
+    create("/tmp/uid_secret", 0600);
+    create("/tmp/uid_public", 0644);
+    const int32_t child = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kFork, 0, 0, 0, 0, 206));
+    if (child == 0) usr::exit(ring, uid_perm_child(ring));
+    const int32_t failed = child > 0 ? wait_retry(ring, child) : 99;
+    usr::unlink(ring, "/tmp/uid_secret");
+    usr::unlink(ring, "/tmp/uid_public");
 
     auto read_svc = [&](char* dst, size_t cap) {
         dst[0] = '\0';
@@ -544,10 +515,11 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
     read_svc(sbuf, sizeof(sbuf));
     const bool stop_ok = !contains_str(sbuf, "syslogd:#");
 
-    sh_print(ring, cons_fd, shm_id, shm_buf,
-             (login_ok && start_ok && stop_ok)
-                 ? "[sh] multiuser_svc OK (login=guest/root svc_start=OK svc_stop=OK)\n"
-                 : "[sh] multiuser_svc FAIL\n");
+    char out[96];
+    (void)usr::fmt_buf(out, failed == 0 && start_ok && stop_ok ? "[sh] multiuser_svc OK (uid_perm=OK svc_start=OK svc_stop=OK)\n"
+                                                               : "[sh] multiuser_svc FAIL (uid_perm=%d svc_start=%u svc_stop=%u)\n",
+                       failed, start_ok ? 1u : 0u, stop_ok ? 1u : 0u);
+    sh_print(ring, cons_fd, shm_id, shm_buf, out);
 }
 
 [[gnu::noinline]] void run_nctest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf) {

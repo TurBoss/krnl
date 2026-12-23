@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/access.h"
 #include "common/fs_space.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
@@ -1051,7 +1052,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                            : op == static_cast<uint32_t>(abi::OpCode::kMkdir) || op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
                                  op == static_cast<uint32_t>(abi::OpCode::kRename) || op == static_cast<uint32_t>(abi::OpCode::kFtruncate);
         if (changes) fs.space_known = false;
-        if (changes && !args.rw) {
+        if (changes && (!args.rw || !usr::may_request(ring, msg))) {
             reply_status = abi::kErrPerm;
         } else if (fs.ex.fat && (op == static_cast<uint32_t>(abi::OpCode::kMkdir) ||
                                  op == static_cast<uint32_t>(abi::OpCode::kRename))) {

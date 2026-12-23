@@ -2041,40 +2041,36 @@ int dns_resolve(const char* host, uint32_t* ipv4_be_out) {
     return parse_dotted_ipv4(resp, ipv4_be_out) ? 0 : -1;
 }
 
-static int write_ctl_cmd(const char* ctl_path, const char* cmd) {
-    const int fd = open(ctl_path, O_WRONLY);
-    if (fd < 0) return -1;
-    const size_t n = strlen(cmd);
-    const ssize_t r = write(fd, cmd, n);
-    close(fd);
-    return (r > 0) ? 0 : -1;
-}
-
 int symlink(const char* target, const char* linkpath) {
-    if (!target || !linkpath) return -1;
-    if (strncmp(linkpath, "/ext2/", 6) == 0) {
-        char cmd[128]{};
-        const char* t = (strncmp(target, "/ext2/", 6) == 0) ? (target + 6) : target;
-        snprintf(cmd, sizeof(cmd), "symlink %s %s", linkpath + 6, t);
-        return write_ctl_cmd("/ext2/.ctl", cmd);
-    }
-    return -1;
+    if (!target || !linkpath) { errno = EINVAL; return -1; }
+    return static_cast<int>(io_result(krnl_libc::file_control(-1, linkpath, abi::FileControl::kSymlink, const_cast<char*>(target), strlen(target) + 1)));
 }
 
 int chmod(const char* path, uint32_t mode) {
-    if (!path) return -1;
-    char oct[8]{};
-    oct[0] = '0';
-    oct[1] = static_cast<char>('0' + ((mode >> 6) & 7u));
-    oct[2] = static_cast<char>('0' + ((mode >> 3) & 7u));
-    oct[3] = static_cast<char>('0' + (mode & 7u));
-    oct[4] = '\0';
-    if (strncmp(path, "/ext2/", 6) == 0) {
-        char cmd[128]{};
-        snprintf(cmd, sizeof(cmd), "chmod %s %s", oct, path + 6);
-        return write_ctl_cmd("/ext2/.ctl", cmd);
-    }
-    return -1;
+    if (!path) { errno = EINVAL; return -1; }
+    abi::FileAttributes a{};
+    a.mode = mode;
+    return static_cast<int>(io_result(krnl_libc::file_control(-1, path, abi::FileControl::kChmod, &a, sizeof(a))));
+}
+
+mode_t umask(mode_t mask) {
+    return static_cast<mode_t>(usr::ring_call(libc_ring(), usr::make_sqe(abi::OpCode::kUmask, mask & 0777u, 0, 0, 0, 2)));
+}
+
+int chown(const char* path, uid_t uid, gid_t gid) {
+    if (!path) { errno = EINVAL; return -1; }
+    abi::FileAttributes a{};
+    a.uid = uid;
+    a.gid = gid;
+    return static_cast<int>(io_result(krnl_libc::file_control(-1, path, abi::FileControl::kChown, &a, sizeof(a))));
+}
+
+static int write_ctl_cmd(const char* ctl_path, const char* cmd) {
+    const int fd = open(ctl_path, O_WRONLY);
+    if (fd < 0) return -1;
+    const ssize_t r = write(fd, cmd, strlen(cmd));
+    close(fd);
+    return r > 0 ? 0 : -1;
 }
 
 static constexpr const char* kSyncCtl[] = {"/ext2/.ctl", "/fat/.ctl"}; // those that are there

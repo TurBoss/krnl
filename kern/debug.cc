@@ -188,7 +188,7 @@ int32_t debug_copy(Task& p, const abi::Sqe& sqe, bool write) {
 int32_t debug_attach(Task* t, Task& p) {
     const Task& me = process_of(t);
     if (p.pid == 0 || &p == &me) return abi::kErrInval;
-    const bool child = p.parent_tid == me.pid && (p.caps & ~t->caps) == 0;
+    const bool child = p.parent_tid == me.pid && p.uid == me.uid && (p.caps & ~t->caps) == 0;
     if (!child && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
     if (p.exiting || p.state == TaskState::kExited) return abi::kErrNoEnt;
     if (p.debug != 0) return abi::kErrBusy;

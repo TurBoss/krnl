@@ -584,6 +584,11 @@ private:
         }
         if (msg.op == static_cast<uint32_t>(abi::OpCode::kTtyControl)) {
             if (role == kCtl) return abi::kErrNotTty;
+            if (msg.file_offset == static_cast<uint32_t>(abi::TtyControl::kSetOwner)) {
+                if (!client_page || msg.client_uid != 0) return static_cast<uint32_t>(abi::kErrPerm);
+                usr::memops::copy_up(&p.uid, client_page + msg.shm_offset, sizeof(p.uid));
+                return abi::kErrOk;
+            }
             bool resized = false;
             const int32_t status = tty_control(p.tty, p.m2s, msg, client_page, resized);
             if (resized) resize_pid = p.fg_pid;
@@ -630,7 +635,7 @@ private:
         LineQueue m2s{kInputLimit};
         ByteQueue s2m{kOutputLimit};
         ParkedReads readers; // of the slave
-        uint32_t idx = 0, fg_pid = 0, owner = 0;
+        uint32_t idx = 0, fg_pid = 0, owner = 0, uid = 0; // uid may open it besides root
         uint32_t opens[3]{};
         uint32_t generation = 1;
         Terminal tty{};
@@ -699,6 +704,7 @@ private:
             p->reset();
             p->used = true;
             p->owner = msg.client_id;
+            p->uid = msg.client_uid;
             p->opens[kCtl] = 1;
             return fid(idx, kCtl);
         }
@@ -712,6 +718,7 @@ private:
         const uint32_t role = is(pos, "master") ? kMaster : is(pos, "slave") ? kSlave : is(pos, "ctl") ? kCtl : 3u;
         if (role > kCtl) return static_cast<uint32_t>(abi::kErrNoEnt);
         Pty& p = *ptys_[idx];
+        if (msg.client_uid != 0 && msg.client_uid != p.uid) return static_cast<uint32_t>(abi::kErrPerm);
         // Only the allocating task may drive an allocated PTY's master side.
         if (role == kMaster && !p.fixed && p.owner != msg.client_id) return static_cast<uint32_t>(abi::kErrPerm);
         ++p.opens[role];
@@ -729,7 +736,7 @@ private:
             while (!p.readers.empty()) p.readers.answer_first(*ring_, [](char*, uint32_t) { return static_cast<int32_t>(abi::kErrReset); });
             p.reset();
             p.used = false;
-            p.owner = 0;
+            p.owner = p.uid = 0;
         }
     }
 
@@ -872,13 +879,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kCtlPath),
                                                               sizeof(kCtlPath) - 1, 0, 107));
-    const int32_t ep_pts = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+    const int32_t ep_pts = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kPtsPath),
                                                               sizeof(kPtsPath) - 1,
-                                                              abi::kServePrefix | abi::kServeTerminal | abi::kServeStreaming | abi::kServePoll, 108));
-    const int32_t ep_tty = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+                                                              abi::kServePrefix | abi::kServeTerminal | abi::kServeStreaming | abi::kServePoll, 108), 0666));
+    const int32_t ep_tty = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                               reinterpret_cast<uintptr_t>(kTtyPath),
-                                                              sizeof(kTtyPath) - 1, abi::kServeTerminal | abi::kServePoll, 114));
+                                                              sizeof(kTtyPath) - 1, abi::kServeTerminal | abi::kServePoll, 114), 0666));
 
     // Per-port UART driver instances (/dev/ttyS0..3 and /dev/ttyS0ctl..3ctl).
     // uarts[0] is backed by the primary console UART (/dev/cons; the VFS resolves /dev/tty per process).

@@ -179,6 +179,8 @@ constexpr uint32_t kRpcVersNfs4   = 4u;
 constexpr uint32_t kRpcProcComp   = 1u;
 
 constexpr uint32_t kNfs4Ok        = 0u;
+constexpr uint32_t kNfs4ErrPerm   = 1u;
+constexpr uint32_t kNfs4ErrAccess = 13u;
 constexpr uint32_t kNfs4ErrExist  = 17u;
 constexpr uint32_t kNfs4ErrDelay  = 10008u;
 
@@ -1598,7 +1600,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr) ||
                         !g_nfs.open_file(ring, dir_fh, leaf, leafl, msg.file_offset, fid, &f.fh, &f.sid)) {
                         f.used = false;
-                        reply_status = g_nfs.last_status == kNfs4ErrExist ? abi::kErrExists : abi::kErrNoEnt;
+                        reply_status = g_nfs.last_status == kNfs4ErrExist ? abi::kErrExists
+                                     : g_nfs.last_status == kNfs4ErrPerm || g_nfs.last_status == kNfs4ErrAccess ? abi::kErrPerm : abi::kErrNoEnt;
                     } else {
                         f.is_dir = false;
                         reply_status = static_cast<int32_t>(fid);

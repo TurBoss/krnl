@@ -493,13 +493,72 @@ int isatty(int fd) {
     return 0;
 }
 int rmdir(const char* path) { return unlink(path); }
-uid_t getuid(void) { return 0; }
-uid_t geteuid(void) { return 0; }
-gid_t getgid(void) { return 0; }
 
-int access(const char* path, int /*mode*/) {
+// The kernel has one pair of ids for each process.
+static uint32_t ids(void) {
+    return static_cast<uint32_t>(usr::ring_call(krnl_libc::ring(), usr::make_sqe(abi::OpCode::kSetUid, UINT32_MAX, 0, 0, 0, 2)));
+}
+static int set_ids(uint32_t uid, uint32_t gid) {
+    const int32_t r = uid > 0xFFFFu || gid > 0xFFFFu ? static_cast<int32_t>(abi::kErrInval)
+        : usr::ring_call(krnl_libc::ring(), usr::make_sqe(abi::OpCode::kSetUid, uid, 0, 0, gid, 2));
+    if (r == 0) return 0;
+    errno = r == abi::kErrPerm ? EPERM : EINVAL;
+    return -1;
+}
+uid_t getuid(void) { return ids() & 0xFFFFu; }
+uid_t geteuid(void) { return getuid(); }
+gid_t getgid(void) { return ids() >> 16; }
+gid_t getegid(void) { return getgid(); }
+int setuid(uid_t uid) { return uid == getuid() ? 0 : set_ids(uid, getgid()); }
+int setgid(gid_t gid) { return gid == getgid() ? 0 : set_ids(getuid(), gid); }
+
+static int32_t groups_call(uint32_t op, uint16_t* list, uint32_t n) {
+    return usr::ring_call(krnl_libc::ring(), usr::make_sqe(abi::OpCode::kGroups, 0, reinterpret_cast<uintptr_t>(list), n, op, 2));
+}
+
+int getgroups(int size, gid_t* list) {
+    const int32_t n = groups_call(abi::kGroupsGet, nullptr, 0);
+    if (size == 0 || n <= 0) return n;
+    if (size < n) { errno = EINVAL; return -1; }
+    auto* const ids16 = static_cast<uint16_t*>(malloc(static_cast<size_t>(n) * sizeof(uint16_t)));
+    if (!ids16) { errno = ENOMEM; return -1; }
+    const bool ok = groups_call(abi::kGroupsGet, ids16, static_cast<uint32_t>(n)) == n;
+    for (int32_t i = 0; ok && i < n; ++i) list[i] = ids16[i];
+    free(ids16);
+    if (!ok) errno = EINVAL;
+    return ok ? n : -1;
+}
+
+int setgroups(size_t size, const gid_t* list) {
+    if (size > 0x10000u) { errno = EINVAL; return -1; }
+    auto* const ids16 = static_cast<uint16_t*>(malloc(size * sizeof(uint16_t) + 1));
+    if (!ids16) { errno = ENOMEM; return -1; }
+    int32_t r = 0;
+    for (size_t i = 0; i < size; ++i) {
+        if (list[i] > 0xFFFFu) r = abi::kErrInval;
+        ids16[i] = static_cast<uint16_t>(list[i]);
+    }
+    if (r == 0) r = groups_call(abi::kGroupsSet, ids16, static_cast<uint32_t>(size));
+    free(ids16);
+    if (r == 0) return 0;
+    errno = r == abi::kErrPerm ? EPERM : r == abi::kErrNoMem ? ENOMEM : EINVAL;
+    return -1;
+}
+
+int access(const char* path, int mode) {
     struct stat st{};
-    return stat(path, &st);
+    if (!path) { errno = EFAULT; return -1; }
+    if (stat(path, &st) != 0) return -1;
+    abi::FileAttributes a{};
+    if (mode == F_OK || krnl_libc::file_control(-1, path, abi::FileControl::kStat, &a, sizeof(a)) < 0) return 0;
+    const uint32_t uid = getuid(), want = static_cast<uint32_t>(mode) & 7u;
+    uint32_t bits = a.mode;
+    if (uid == 0) bits = 6u | ((a.mode & 0111u) != 0 || S_ISDIR(st.st_mode) ? 1u : 0u);
+    else if (uid == a.uid) bits >>= 6;
+    else if (usr::ring_call(krnl_libc::ring(), usr::make_sqe(abi::OpCode::kGroups, static_cast<uint32_t>(getpid()), 0, a.gid, abi::kGroupsTest, 2)) > 0) bits >>= 3;
+    if ((bits & want) == want) return 0;
+    errno = EACCES;
+    return -1;
 }
 
 int gethostname(char* name, size_t len) {

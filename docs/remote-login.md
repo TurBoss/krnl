@@ -3,18 +3,19 @@
 `rshd` serves password-protected telnet logins to the interactive `sh`. Design notes:
 DESIGN.md §31.
 
-## 1. Enable it on the kernel command line
+## 1. Kernel command line
 
-rshd stays off unless the boot loader passes a password:
+init starts rshd at boot, with the password `test` unless the boot loader passes another one. Set a password of your own,
+or turn it off, on every network that others can reach:
 
 ```
-rshd.password=<secret> [rshd.port=<port>]
+rshd.password=<secret> [rshd.port=<port>] [rshd.login]
+rshd.disable
 ```
 
 - The default port is 2323. The password ends at the first space and must be shorter than 128 bytes.
-- init starts rshd only when `rshd.password=` is present. Without it, a manual start
-  (`echo start rshd > /proc/svc`) logs
-  `rshd: remote login disabled (no rshd.password= on kernel command line)` and exits.
+- `rshd.login` asks for a user and that user's own password instead of the shared one, see section 4.
+- With `rshd.disable` init does not start it.
 - All architectures but mips64 pass a command line to `/proc/cmdline`. Outside x86 it is `bootargs` in `/chosen`; on x86:
 
 | Boot path | How to pass it |
@@ -59,8 +60,10 @@ $ ls
 ## 4. Security
 
 - Telnet is clear text: password and session can be read on the wire. Use it on trusted networks only.
-- Any local task can read the password from `/proc/cmdline`.
-- A login shell has the same capabilities as the console sh (`kCapSuper | kCapSpawn | kCapBind`). A
+- Only uid 0 can read the password from `/proc/cmdline`.
+- With `rshd.login` on the kernel command line, `login` asks for a user of `/etc/passwd` and the password in `/etc/shadow`
+  instead, and users other than root get no capabilities ([users.md](users.md)).
+- A login shell with the shared password has the same capabilities as the console sh (`kCapSuper | kCapSpawn | kCapBind`). A
   remote login is therefore equivalent to console access.
 - `echo stop rshd > /proc/svc` turns remote login off until the next boot or `start rshd` and hangs up
   the open sessions.

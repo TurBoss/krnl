@@ -151,7 +151,7 @@ public:
 
     void run(Events& events) {
         using Need = power::FirmwarePerf::Need;
-        const int32_t ep = usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kFile), sizeof(kFile) - 1, 0, 3));
+        const int32_t ep = usr::ring_call(ring_, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kFile), sizeof(kFile) - 1, 0, 3), 0644));
         uint32_t seen = 0;
         uint64_t due = 0;
         bool lazy = false;

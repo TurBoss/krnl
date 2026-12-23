@@ -572,6 +572,9 @@ int32_t handle_serve(Task* t, const abi::Sqe& sqe) {
     svc.files = (sqe.op_flags & abi::kServeFiles) != 0;
     svc.fs_space = (sqe.op_flags & abi::kServeFsSpace) != 0;
     svc.read_only = (sqe.op_flags & abi::kServeReadOnly) != 0;
+    svc.mode = (sqe.offset & abi::kServeMode) != 0 ? static_cast<uint16_t>(sqe.offset & 0777u)
+             : str_starts_with(path.data(), path.size(), "/dev/") ? uint16_t{0600} : uint16_t{0666};
+    svc.gid = static_cast<uint16_t>(sqe.offset >> 16);
     svc.fs_type[0] = '\0';
     if (sqe.aux[0] != 0 && sqe.aux[1] > 0) {
         size_t flen = static_cast<size_t>(sqe.aux[1]);
