@@ -108,7 +108,7 @@ if sel vk_test; then
     # vk_fmt_test gives the caps to drop; built here when it was not selected
     if [ -n "$SEL" ] && ! echo " $SEL " | grep -q " vk_fmt_test "; then
         rm -f $B/vk_fmt_test
-        clang++ $F $VKFMT -o $B/vk_fmt_test 2> $B/vk_fmt_test.build.log || { echo "vk_fmt_test: BUILD FAILED"; head -20 $B/vk_fmt_test.build.log; rc=1; }
+        clang++ $F $VKFMT $LIBS -o $B/vk_fmt_test 2> $B/vk_fmt_test.build.log || { echo "vk_fmt_test: BUILD FAILED"; head -20 $B/vk_fmt_test.build.log; rc=1; }
     fi
     if VK_HOST_DROP_CAPS="$($B/vk_fmt_test s8):64" $B/vk_test > $B/vk_test_nostencil.log 2>&1; then echo "vk_test without stencil views: $(tail -1 $B/vk_test_nostencil.log)"
     else echo "vk_test without stencil views: FAILED"; tail -8 $B/vk_test_nostencil.log; rc=1; fi

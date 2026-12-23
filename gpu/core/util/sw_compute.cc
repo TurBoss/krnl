@@ -11,6 +11,8 @@
 #include "core/util/sw_pool.h"
 #include "core/util/sw_tex.h"
 
+#include <atomic>
+
 namespace gpu::sw {
 namespace {
 
@@ -90,6 +92,31 @@ uint32_t atom(AtomOp op, uint32_t old, uint32_t v, uint32_t cmp) {
     case AtomOp::kCmpXchg: return old == cmp ? v : old;
     }
     return old;
+}
+
+std::atomic_flag gUnalignedAtom = ATOMIC_FLAG_INIT;
+
+// Read-modify-write of a little-endian dword that workgroups on other threads may update at the same time
+uint32_t atom_rmw(uint8_t* p, AtomOp op, uint32_t v, uint32_t cmp) {
+    if (reinterpret_cast<uintptr_t>(p) & 3) {
+        while (gUnalignedAtom.test_and_set(std::memory_order_acquire)) {}
+        const uint32_t old = ld32(p);
+        st32(p, atom(op, old, v, cmp));
+        gUnalignedAtom.clear(std::memory_order_release);
+        return old;
+    }
+    auto* ap = reinterpret_cast<uint32_t*>(p);
+    uint32_t raw = __atomic_load_n(ap, __ATOMIC_RELAXED);
+    for (;;) {
+        const uint32_t old = abi::le32_to_cpu(raw);
+        if (__atomic_compare_exchange_n(ap, &raw, abi::cpu_to_le32(atom(op, old, v, cmp)), false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+            return old;
+    }
+}
+
+inline uint32_t atom_ld(const uint8_t* p) {
+    if (reinterpret_cast<uintptr_t>(p) & 3) return ld32(p);
+    return abi::le32_to_cpu(__atomic_load_n(reinterpret_cast<const uint32_t*>(p), __ATOMIC_RELAXED));
 }
 
 // One dword of a buffer, nullptr when it is not completely inside
@@ -289,18 +316,12 @@ void mem_access(void* user, const ip::MemReq& q) {
         case Op::kAtomS: {
             uint8_t* p = dword(q.op == Op::kAtomG ? cs.sb[q.unit] : cs.shared, a.v[0][l]);
             uint32_t old = 0;
-            if (p) {
-                if (w && q.op == Op::kAtomG && (reinterpret_cast<uintptr_t>(p) & 3) == 0) {
-                    auto* ap = reinterpret_cast<uint32_t*>(p);
-                    old = __atomic_load_n(ap, __ATOMIC_RELAXED);
-                    for (;;) {
-                        const uint32_t nv = atom(q.atom, old, s.v[0][l], q.src[2]->v[0][l]);
-                        if (__atomic_compare_exchange_n(ap, &old, nv, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) break;
-                    }
-                } else {
-                    old = ld32(p);
-                    if (w) st32(p, atom(q.atom, old, s.v[0][l], q.src[2]->v[0][l]));
-                }
+            if (p && q.op == Op::kAtomG) {
+                old = w ? atom_rmw(p, q.atom, s.v[0][l], q.src[2]->v[0][l]) : atom_ld(p);
+            } else if (p) {
+                // Shared memory belongs to one workgroup, whose invocation groups run on one thread
+                old = ld32(p);
+                if (w) st32(p, atom(q.atom, old, s.v[0][l], q.src[2]->v[0][l]));
             }
             d.v[0][l] = old;
             break;
@@ -312,8 +333,8 @@ void mem_access(void* user, const ip::MemReq& q) {
             uint8_t* p = texel(u, q.target, a, l);
             if (q.op == Op::kAtomImg) {
                 const bool w32 = u.fmt == PipeFmt::kR32Uint || u.fmt == PipeFmt::kR32Sint || (u.fmt == PipeFmt::kR32Float && q.atom == AtomOp::kXchg);
-                const uint32_t old = p && w32 ? ld32(p) : 0;
-                if (p && w32 && w) st32(p, atom(q.atom, old, s.v[0][l], q.src[2]->v[0][l]));
+                uint32_t old = 0;
+                if (p && w32) old = w ? atom_rmw(p, q.atom, s.v[0][l], q.src[2]->v[0][l]) : atom_ld(p);
                 d.v[0][l] = old;
             } else if (q.op == Op::kLdImg) {
                 uint32_t v[4] = {0, 0, 0, 0};
