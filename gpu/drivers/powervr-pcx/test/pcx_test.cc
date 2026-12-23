@@ -432,7 +432,7 @@ void test_levels_pcx() {
     };
     static constexpr Kind kKinds[] = {{PipeTexTarget::k2D, 128, 32}, {PipeTexTarget::k2D, 16, 64}, {PipeTexTarget::k2D, 1, 8}, {PipeTexTarget::k2D, 128, 128}, {PipeTexTarget::k1D, 64, 1}};
     for (const Kind& k : kKinds)
-        for (const PipeFmt fmt : {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kB4G4R4A4Unorm, PipeFmt::kB5G5R5A1Unorm}) {
+        for (const PipeFmt fmt : {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kB4G4R4A4Unorm, PipeFmt::kB5G5R5A1Unorm, PipeFmt::kB2G3R3Unorm}) {
             uint32_t levels = 1;
             while (std::max(k.w, k.h) >> levels) ++levels;
             if (!supported(k.target, k.w, k.h, fmt, levels)) continue;
