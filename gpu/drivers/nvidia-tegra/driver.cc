@@ -152,6 +152,7 @@ FbDev* probe_nvidia_tegra(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     fb.hw_scanout_pending = scanout_pending;
     fb.hw_status = status;
     attach_2d(fb, g_drv);
+    attach_gr3d(fb, g_drv);
     g_gpu.active = true;
     usr::KlogLine(ring).s("[nvidia-tegra] ").u(fb.width).s("x").u(fb.height).s(" on head ").u(g_gpu.disp.head)
         .s(g_gpu.disp.hdmi_sink ? " HDMI" : " DVI");
