@@ -331,45 +331,25 @@ int32_t handle_debug(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 }
 
 int32_t handle_chdir(Task* t, const abi::Sqe& sqe, bool* should_resched) {
-    kern::String raw;
-    const int32_t cerr = copy_user_path(static_cast<hal::VirtAddr>(sqe.addr), sqe.len, raw);
-    if (cerr != abi::kErrOk) {
-        if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kChdir)) {
-            release_pending_path_shm(t);
-            t->pending_ipc_done = false;
-            t->pending_ipc_op = 0;
-        }
-        return cerr;
+    const bool replied = t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kChdir);
+    const int32_t st = replied ? t->pending_ipc_status : static_cast<int32_t>(abi::kErrLink);
+    if (replied) {
+        release_pending_path_shm(t);
+        t->pending_ipc_done = false;
+        t->pending_ipc_op = 0;
+        const int32_t status = st == abi::kErrLink ? follow_link(t, sqe) : st < 0 ? st : static_cast<int32_t>(abi::kErrOk);
+        if (status != abi::kErrOk) return status;
     }
     kern::String cand_str;
-    if (!resolve_cwd_path(t, raw.c_str(), raw.size(), cand_str)) {
-        if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kChdir)) {
-            release_pending_path_shm(t);
-            t->pending_ipc_done = false;
-            t->pending_ipc_op = 0;
-        }
-        return abi::kErrInval;
-    }
-    if (cand_str.size() > 1 && cand_str[cand_str.size() - 1] == '/') {
-        cand_str.set_size(cand_str.size() - 1);
-    }
+    const int32_t cerr = call_path(t, sqe.addr, sqe.len, cand_str);
+    if (cerr != abi::kErrOk) return cerr;
     const char* cand = cand_str.c_str();
     const size_t cand_len = cand_str.size();
 
     auto commit_cwd = [&]() -> int32_t {
         return process_of(t).cwd.assign(cand, cand_len) ? abi::kErrOk : abi::kErrNoMem;
     };
-
-    if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kChdir)) {
-        release_pending_path_shm(t);
-        t->pending_ipc_done = false;
-        t->pending_ipc_op = 0;
-        const int32_t st = t->pending_ipc_status;
-        if (st < 0) return st;
-        const uint32_t kind = (static_cast<uint32_t>(st) >> 28) & 0xFu;
-        if (kind != 2u) return abi::kErrInval;
-        return commit_cwd();
-    }
+    if (st != abi::kErrLink) return (static_cast<uint32_t>(st) >> 28 & 0xFu) == 2u ? commit_cwd() : static_cast<int32_t>(abi::kErrInval);
 
     // 1. Exact non-prefix services are device/file endpoints, never directories.
     for (size_t i = 0; i < g_services.size(); ++i) {

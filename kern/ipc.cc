@@ -239,7 +239,8 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
     if (t.state != TaskState::kBlocked || (caller_owner != kReqOwnerAny && t.blocked_req_owner != caller_owner)) return false;
     for (uint8_t k = 0; k < t.batch_count; ++k) {
         if (t.batch_req_ids[k] != req_id) continue;
-        t.batch_results[k] = reply_status;
+        t.batch_results[k] = reply_status != abi::kErrLink || (k == 0 && take_link(t, static_cast<uint8_t>(abi::OpCode::kOpen), reply))
+            ? reply_status : static_cast<int32_t>(abi::kErrIo);
         t.batch_req_ids[k] = 0;
         if (++t.batch_done != t.batch_count) return true;
         t.set_state(TaskState::kRunnable);
@@ -262,7 +263,8 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
     if (t.blocked_needs_reply) {
         t.blocked_needs_reply = false;
         t.pending_ipc_done = true;
-        t.pending_ipc_status = reply_status;
+        t.pending_ipc_status = reply_status != abi::kErrLink || take_link(t, t.pending_ipc_op, reply)
+            ? reply_status : static_cast<int32_t>(abi::kErrIo);
         if (t.pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen))
             t.pending_tty_generation = reply && reply->aux[0] == abi::kReplyTerminal
                 ? static_cast<uint32_t>(reply->aux[1]) : 0;

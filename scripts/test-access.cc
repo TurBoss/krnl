@@ -166,6 +166,9 @@ void test_paths() {
     const int shadow = t.add(etc, "shadow", 'f', 0, 0, 0600);
     const int ann = t.add(root, "ann", 'd', 1000, 100, 0700);
     const int note = t.add(ann, "note", 'f', 1000, 100, 0666);
+    const int pub = t.add(root, "pub", 'd', 0, 0, 0755);
+    t.add(pub, "to-note", 'l', 1001, 100, 0777, "../ann/note");
+    t.add(pub, "new", 'l', 1001, 100, 0777, "/etc/new");
     const int tmp = t.add(root, "tmp", 'd', 0, 0, 01777);
     t.add(tmp, "a", 'f', 1000, 100, 0666);
     t.add(tmp, "to-note", 'l', 1001, 100, 0777, "../ann/note");
@@ -182,7 +185,7 @@ void test_paths() {
     auto walk = [&](const usr::Client& who, const std::string& path, bool follow = true) {
         // An exact copy lets the sanitizer see reads past the end.
         const std::vector<char> p(path.begin(), path.end());
-        return usr::walk(t, who, p.data(), p.size(), follow, w);
+        return usr::walk_inside(t, who, p.data(), p.size(), follow, w);
     };
     auto open = [&](const usr::Client& who, const char* path, uint32_t flags) {
         const int32_t found = walk(who, path);
@@ -214,13 +217,39 @@ void test_paths() {
 
     // A directory without search permission hides what is in it, on every way to it.
     CHECK(open(a, "ann/note", kRead) == kOk && w.node == note && open(b, "ann/note", kRead) == kPerm);
-    CHECK(open(b, "ann/none", kRead) == kPerm && open(b, "tmp/to-note", kRead) == kPerm && open(a, "tmp/to-note", kRead) == kOk);
+    CHECK(open(b, "ann/none", kRead) == kPerm && open(b, "tmp/to-note", kRead) == kPerm && open(a, "pub/to-note", kRead) == kOk);
     CHECK(open(b, "ann/../etc/motd", kRead) == kPerm);
 
     CHECK(open(b, "tmp/to-motd", kRead) == kOk && w.node == motd && open(b, "tmp/mounted", kRead) == kOk && w.node == motd);
     CHECK(open(b, "tmp/to-etc/motd", kRead) == kOk && open(b, "tmp/to-etc/new", kCreate) == kPerm);
-    CHECK(open(b, "tmp/new", kCreate) == kPerm && open(su, "tmp/new", kCreate) == kOk && w.dir == etc && std::string(w.name) == "new");
+    CHECK(open(b, "pub/new", kCreate) == kPerm && open(su, "pub/new", kCreate) == kOk && w.dir == etc && std::string(w.name) == "new");
     CHECK(walk(b, "tmp/loop") == kNone && !w.has_dir && walk(b, "tmp/loop", false) == kOk && w.has_dir);
+
+    // In a shared directory only the links of oneself and of its owner are followed, but anybody may look at one.
+    CHECK(open(a, "tmp/to-motd", kRead) == kPerm && open(su, "tmp/new", kCreate) == kPerm && walk(a, "tmp/to-etc/motd") == kPerm);
+    CHECK(walk(a, "tmp/to-motd", false) == kOk);
+    t.add(tmp, "of-root", 'l', 0, 0, 0777, "../etc//motd/");
+    CHECK(open(a, "tmp/of-root", kRead) == kOk && w.node == motd);
+
+    // What a server tells the kernel
+    const auto& link = usr::g_found_link;
+    auto once = [&](const std::string& path, bool follow) { return usr::walk(t, b, path.data(), path.size(), follow, w); };
+    CHECK(once("tmp/to-etc/motd", false) == abi::kErrLink && link.rest == 4 && std::string(link.target.data(), link.target.size()) == "/etc/");
+    CHECK(once("tmp/to-motd", true) == abi::kErrLink && link.rest == 0 && !link.second && once("tmp/to-motd", false) == kOk);
+    abi::Sqe reply{};
+    usr::reply_link(reply);
+    CHECK(reply.aux[0] == 0);
+    reply.op_flags = static_cast<uint32_t>(abi::kErrLink);
+    usr::reply_link(reply);
+    CHECK(reply.aux[0] == abi::kReplyLink && reply.len == 9 && reply.aux[1] == 0 && reply.aux[2] == 0);
+    auto both = [&](const std::string& from, const std::string& to) {
+        int32_t to_found = 0;
+        const int32_t found = usr::walk_rename(t, b, from.data(), from.size(), to.data(), to.size(), v, w, to_found);
+        return usr::may_rename(t, b, found, v, to_found, w);
+    };
+    CHECK(both("tmp/to-etc/x", "tmp/to-etc/yz") == abi::kErrLink && !link.second && link.rest == 1);
+    CHECK(both("tmp/mine", "tmp/to-etc/yz") == abi::kErrLink && link.second && link.rest == 2);
+    CHECK(both("tmp/to-motd", "tmp/to-moved") == kOk);
 
     // The sticky bit
     CHECK(remove(b, "tmp/a") == kPerm && remove(a, "tmp/a") == kOk && remove(b, "tmp/to-note") == kOk && remove(su, "tmp/a") == kOk);

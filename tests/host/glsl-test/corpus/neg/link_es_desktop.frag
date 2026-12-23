@@ -1,0 +1,7 @@
+// EXPECT: cannot link GLSL ES and desktop GLSL shaders
+// LINKFAIL
+#version 100
+precision mediump float;
+void main() { gl_FragColor = vec4(1.0); }
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only

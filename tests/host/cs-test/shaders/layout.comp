@@ -1,0 +1,23 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+#version 450
+layout(local_size_x_id = 3) in;
+struct S { vec3 a; float b; mat2 m; };
+layout(std430, binding = 0) buffer L { S s[4]; layout(row_major) mat3 r; vec3 t[]; } l;
+struct W { vec3 p; uint k; };
+shared W w[16];
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    w[i].p = vec3(i, 2 * i, 3 * i);
+    w[i].k = i * 10;
+    memoryBarrierShared();
+    barrier();
+    uint j = (i + 1) % gl_WorkGroupSize.x;
+    l.t[i] = w[j].p + vec3(w[j].k);
+    if (i < 4) {
+        l.s[i].a = l.s[i].a * 2.0;
+        l.s[i].m = l.s[i].m * mat2(2.0);
+        l.s[i].b = float(gl_WorkGroupSize.x);
+    }
+    if (i == 0) l.r = transpose(l.r) + mat3(1.0);
+}

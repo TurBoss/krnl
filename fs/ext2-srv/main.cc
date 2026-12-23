@@ -2646,13 +2646,13 @@ int32_t ctl_change(Ext2Fs& fs, abi::IoRing& ring, const usr::Client& who, const 
     if (first_len == 0) return abi::kErrInval;
     if (usr::str_eq(verb, verb_len, "symlink")) {
         if (rest == 0) return abi::kErrInval;
-        const int32_t status = usr::may_create(fs, who, usr::walk(fs, who, first, first_len, false, at), at);
+        const int32_t status = usr::may_create(fs, who, usr::walk_inside(fs, who, first, first_len, false, at), at);
         return status < 0 ? status : make_node(fs, ring, who, at, ext2::kSIflnk | 0777u, p, static_cast<uint32_t>(rest));
     }
     if (usr::str_eq(verb, verb_len, "link")) {
         Walked to;
-        int32_t status = usr::walk(fs, who, first, first_len, false, at);
-        if (status == abi::kErrOk) status = rest ? usr::may_create(fs, who, usr::walk(fs, who, p, rest, false, to), to) : abi::kErrInval;
+        int32_t status = usr::walk_inside(fs, who, first, first_len, false, at);
+        if (status == abi::kErrOk) status = rest ? usr::may_create(fs, who, usr::walk_inside(fs, who, p, rest, false, to), to) : abi::kErrInval;
         if (status < 0) return status;
         if (Ext2Fs::is_dir(at.node)) return abi::kErrInval;
         // A link keeps a file and its blocks alive, so it takes more than being able to name it.
@@ -2679,7 +2679,7 @@ int32_t ctl_change(Ext2Fs& fs, abi::IoRing& ring, const usr::Client& who, const 
         return abi::kErrInval;
     }
     const bool touch = op == abi::FileControl::kSetTimes;
-    const int32_t found = usr::walk(fs, who, touch ? first : p, touch ? static_cast<size_t>(end - first) : rest, true, at);
+    const int32_t found = usr::walk_inside(fs, who, touch ? first : p, touch ? static_cast<size_t>(end - first) : rest, true, at);
     if (touch && found == abi::kErrNoEnt) {
         const int32_t status = usr::may_create(fs, who, found, at);
         return status < 0 ? status : make_node(fs, ring, who, at, ext2::kSIfreg | 0644u);
@@ -2920,7 +2920,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     else ending = ok_ctl = fs.unmount(), io_error = !ok_ctl;
                 } else if (usr::starts_with(cmd, clen, "readlink ")) {
                     Walked at;
-                    if (usr::walk(fs, who, cmd + 9, clen - 9, false, at) == abi::kErrOk &&
+                    if (usr::walk_inside(fs, who, cmd + 9, clen - 9, false, at) == abi::kErrOk &&
                         rd_le32(at.node.raw + ext2::kInoSize) < sizeof(g_ctl_resp)) {
                         const int32_t n = fs.read_link(at.node.raw, g_ctl_resp, sizeof(g_ctl_resp) - 1);
                         if (n > 0) {
@@ -2932,7 +2932,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const char* p = cmd + 5;
                     while (*p == ' ') ++p;
                     Walked at;
-                    if (*p != '\0' && usr::walk(fs, who, p, usr::cstr_len(p), true, at) == abi::kErrOk) {
+                    if (*p != '\0' && usr::walk_inside(fs, who, p, usr::cstr_len(p), true, at) == abi::kErrOk) {
                         const uint8_t* const raw = at.node.raw;
                         const uint16_t mode = rd_le16(raw + ext2::kInoMode) & 0x0FFFu;
                         (void)usr::fmt_buf(g_ctl_resp, "mode=0%u%u%u%u ino=%u nlink=%u size=%u mtime=%u\n",
@@ -3083,8 +3083,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             const usr::Client who(ring, msg);
             Walked from, to;
-            const int32_t found = usr::walk(fs, who, rp.src(), rp.slen(), false, from);
-            const int32_t to_found = usr::walk(fs, who, rp.dst(), rp.dlen(), false, to);
+            int32_t to_found = 0;
+            const int32_t found = usr::walk_rename(fs, who, rp.src(), rp.slen(), rp.dst(), rp.dlen(), from, to, to_found);
             reply_status = usr::may_rename(fs, who, found, from, to_found, to);
             if (reply_status == abi::kErrOk) {
                 const uint32_t ino = from.node.ino, sp = from.dir.ino, dp = to.dir.ino;
@@ -3201,6 +3201,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             reply.aux[0] = abi::kReplyStat;
             reply.aux[1] = stat_high;
         }
+        usr::reply_link(reply);
         usr::ring_call(ring, reply);
         if (op == static_cast<uint32_t>(abi::OpCode::kMap) && reply_status < 0) fs.flush_pages(true);
         if (ending) usr::exit(ring, 0);

@@ -63,8 +63,7 @@ git worktree add -b <topic> ../krnl-<topic> main
 cd ../krnl-<topic> && git submodule update --init rivr
 ```
 
-Verify there, merge to `main`, then `git worktree remove ../krnl-<topic>`. A minor merge without conflicts needs a
-build, not the whole suite again.
+Verify there, rebase onto `main` (`git rebase main`), fast-forward `main` (`git merge --ff-only <topic>`) for a linear history without back-merges, then `git worktree remove ../krnl-<topic>` and `git branch -d <topic>`. A minor rebase without conflicts needs a build, not the whole suite again.
 
 ## 2. QEMU
 

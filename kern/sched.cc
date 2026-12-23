@@ -1800,6 +1800,7 @@ void deliver_signal(size_t task_idx, uint32_t sig) {
         t.saved_sleep_lazy = t.sleep_lazy;
         t.sleep_until = 0; // the handler may wait, too
         t.in_signal = true;
+        restart_links(t);
         if (t.poll_until != 0) t.poll_interrupted = true;
         t.poll_until = 0;
         Task* cur = current_task();

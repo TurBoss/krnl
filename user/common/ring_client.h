@@ -249,11 +249,8 @@ private:
 // Batched server Reply+Recv in a single sys_ring_enter (L4 ReplyWait equivalent):
 // submits optional kIpcReply + kIpcRecv together, cutting server traps per RPC in half
 // and enabling immediate direct IPC handoff when the receive queue is empty.
-inline int32_t ipc_reply_and_recv(abi::IoRing& ring, const abi::Sqe& recv, bool has_reply, uint32_t reply_req_id, uint32_t reply_status,
-                                  uintptr_t reply_addr = 0, uint32_t reply_len = 0) {
-    if (has_reply) {
-        ring_push(ring, make_sqe(abi::OpCode::kIpcReply, reply_req_id, reply_addr, reply_len, reply_status, 240));
-    }
+inline int32_t ipc_reply_and_recv(abi::IoRing& ring, const abi::Sqe& recv, const abi::Sqe* reply) {
+    if (reply) ring_push(ring, *reply);
     ring_push(ring, recv);
     abi::sys_ring_enter(&ring, 0);
     int32_t recv_res = abi::kErrAgain;
@@ -264,6 +261,16 @@ inline int32_t ipc_reply_and_recv(abi::IoRing& ring, const abi::Sqe& recv, bool 
         }
     }
     return recv_res;
+}
+
+inline int32_t ipc_reply_and_recv(abi::IoRing& ring, const abi::Sqe& recv, bool has_reply, uint32_t reply_req_id, uint32_t reply_status,
+                                  uintptr_t reply_addr = 0, uint32_t reply_len = 0) {
+    const abi::Sqe reply = make_sqe(abi::OpCode::kIpcReply, reply_req_id, reply_addr, reply_len, reply_status, 240);
+    return ipc_reply_and_recv(ring, recv, has_reply ? &reply : nullptr);
+}
+
+inline int32_t ipc_reply_and_recv(abi::IoRing& ring, uint32_t recv_ep, abi::IpcMsg* msg_out, const abi::Sqe* reply) {
+    return ipc_reply_and_recv(ring, make_sqe(abi::OpCode::kIpcRecv, recv_ep, reinterpret_cast<uintptr_t>(msg_out), sizeof(*msg_out), 0, 241), reply);
 }
 
 inline int32_t ipc_reply_and_recv(abi::IoRing& ring, uint32_t recv_ep, abi::IpcMsg* msg_out,

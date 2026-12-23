@@ -33,12 +33,13 @@ bool cs_flush(VkDevice_T& d) {
 #endif
     w.clear();
     d.cs.idle = false, ++d.cs.sent;
-    if (!win.submit_inline(bytes)) {
-        ++d.cs.errors;
-        d.cs.lost = true;
-        return false;
-    }
-    return true;
+    const int32_t r = win.submit_inline(bytes, d.cs.losses);
+    if (r >= 0) return true;
+    ++d.cs.errors;
+    // kErrReset: lost work, or the server is gone. Other codes refuse this call only, unless the server does not answer.
+    const uint32_t known = d.cs.losses;
+    d.cs.lost |= r == abi::kErrReset || r == abi::kErrTimedOut || !losses_read(d) || d.cs.losses != known;
+    return false;
 }
 
 bool losses_read(VkDevice_T& d) {
@@ -48,7 +49,8 @@ bool losses_read(VkDevice_T& d) {
     abi::DrmReq r{};
     r.op = static_cast<uint32_t>(abi::DrmOp::kResetStatus);
     r.cs_shm_id = win.id, r.cs_shm_off = sizeof(abi::DrmReq);
-    if (!win.call(r, nullptr)) return true; // a server that does not count them
+    abi::DrmResp resp{};
+    if (!win.call(r, &resp)) return resp.status && resp.status != abi::kErrReset; // lost: no answer, a file of an earlier server
     s.losses = abi::rd_le32(res + 4) + abi::rd_le32(res + 8) + abi::rd_le32(res + 12);
     return !(abi::rd_le32(res + 16) & abi::kResetGpuDown);
 }

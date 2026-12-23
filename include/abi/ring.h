@@ -417,6 +417,9 @@ inline constexpr uint32_t kReplyStatMtime = 1u << 4;
 // Terminal kOpen: aux[1] gives a nonzero generation for a controllable slave.
 // Reopen sends the original fid and generation in the high half of file_offset.
 inline constexpr uint64_t kReplyTerminal = 5u;
+// With status kErrLink: the path leads through a symbolic link, whose target is at addr/len. aux[1] = length of the path behind
+// the link, aux[2] = 1 for the second path of kRename. The kernel goes on with the new path, maybe at another server.
+inline constexpr uint64_t kReplyLink = 6u;
 inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNoEnt without any
 
 // The payload SHM id travels in the high half of IpcMsg::file_offset, leaving
@@ -562,6 +565,8 @@ enum ErrCode : int32_t {
     kErrNotTty   = -14,
     kErrNoXio    = -15, // no controlling terminal (ENXIO)
     kErrBusy     = -16, // resource held by another client (EBUSY), e.g. exclusive device open
+    kErrXDev     = -17, // both paths of a kRename are not on the same file system (EXDEV)
+    kErrLink     = -18, // only from a file server to the kernel, with kReplyLink
     kErrTimedOut = -110,
 };
 

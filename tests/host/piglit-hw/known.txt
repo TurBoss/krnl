@@ -1,0 +1,5 @@
+# Piglit tests with known problems
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+texturing-copyteximage	/nfs/TWO/x86/piglit/bin/texturing-copyteximage -auto
+texturing-tex3d-maxsize	/nfs/TWO/x86/piglit/bin/texturing-tex3d-maxsize -auto

@@ -23,7 +23,13 @@ GROUP = "root:x:0:\nusers:x:100:\naudio:x:17:bob\nproject:x:500:ann,bob\n"
 
 
 def tool(name):
-    return shutil.which(name) or f"/sbin/{name}"
+    return shutil.which(name) or shutil.which(name, path="/sbin:/usr/sbin") or name
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def make_disk(work, passwords):
@@ -57,12 +63,16 @@ def make_disk(work, passwords):
 
 
 class Guest:
-    def __init__(self, disk, port):
+    def __init__(self, disk, port, more_disks=()):
         args = ["qemu-system-x86_64", "-machine", "pc", "-smp", "2", "-m", "256M", "-display", "none", "-serial", "stdio",
                 "-monitor", "none", "-no-reboot", "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:2323",
-                "-device", "virtio-net-pci,netdev=net0", "-drive", f"file={disk},format=raw,if=none,id=hd0",
-                "-device", "virtio-blk-pci,drive=hd0,disable-modern=on", "-kernel", "build/x86_64-efi/krnl.bzImage",
+                "-device", "virtio-net-pci,netdev=net0", "-kernel", "build/x86_64-efi/krnl.bzImage",
                 "-append", "root=/dev/blk0 rshd.login"]
+        if more_disks:
+            args += ["-device", "ich9-ahci,id=ahci"]
+        for i, image in enumerate([disk, *more_disks]):
+            args += ["-drive", f"file={image},format=raw,if=none,id=hd{i}",
+                     "-device", f"ide-hd,drive=hd{i},bus=ahci.{i}" if more_disks else f"virtio-blk-pci,drive=hd{i},disable-modern=on"]
         if os.access("/dev/kvm", os.W_OK):
             args += ["-accel", "kvm", "-cpu", "host"]
         self.vm = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -143,7 +153,8 @@ def test_files(g):
     # Links do not lead around the check; the sticky bit
     g.user("bob", "usertest symlink /home/ann/private /var/tmp/way", True)
     g.user("bob", "cat /var/tmp/way", False)
-    g.user("ann", "cat /var/tmp/way", True, "of ann")
+    g.user("ann", "cat /var/tmp/way", False) # made by somebody else in a shared directory
+    g.user("ann", "readlink /var/tmp/way", True, "/home/ann/private")
     g.user("ann", "rm /var/tmp/way", False)
     g.user("ann", "echo a > /var/tmp/a", True)
     g.user("bob", "mv /var/tmp/a /var/tmp/b", False)
@@ -187,6 +198,7 @@ def test_files(g):
         g.user("ann", f"ln -s made {d}/gone; echo x > {d}/gone && cat {d}/made", True, "x")
         g.user("ann", f"rm -r {d}/all && cat {d}/links/f", True, "text")
         g.user("ann", f"rm {d}/in && cat {d}/links/f", True, "text")
+    test_links(g)
     # Devices and the system
     g.user("ann", "usertest /var/tmp/drop /etc/motd", True, "usertest: OK")
     g.user("ann", "cat /dev/blk0", False)
@@ -196,6 +208,52 @@ def test_files(g):
     g.user("ann", "echo stop ext2-srv > /proc/svc", False)
     g.user("ann", "su root -c id", False)
     g.user("ann", "passwd ann", False)
+
+
+def test_links(g):
+    """Symbolic links between the disk at / and the memory at /tmp"""
+    g.user("ann", "mkdir /home/ann/d && echo disk > /home/ann/d/f && mkdir /tmp/mem && echo memory > /tmp/mem/f", True)
+    g.user("ann", "ln -s /home/ann/d/f /tmp/abs && ln -s ../home/ann/d /tmp/rel && ln -s /tmp/mem /home/ann/abs && ln -s ../../tmp/mem/f /home/ann/rel", True)
+    g.user("ann", "cat /tmp/abs && cat /tmp/rel/f", True, "disk")
+    g.user("ann", "cat /home/ann/abs/f", True, "memory")
+    g.user("ann", "cat /home/ann/rel", True, "memory")
+    g.user("ann", "stat -L /tmp/abs", True, "egular file")
+    g.user("ann", "stat /tmp/abs", True, "ymbolic link")
+    g.user("ann", "ls /tmp/rel/", True, "f")
+    # Changes behind a link: at the place it leads to
+    g.user("ann", "echo new > /tmp/rel/new && cat /home/ann/d/new", True, "new")
+    g.user("ann", "ln -s /home/ann/d/made /tmp/dangling; echo made > /tmp/dangling && cat /home/ann/d/made", True, "made")
+    g.user("ann", "mkdir /tmp/rel/sub && touch /tmp/rel/sub/x && ls /home/ann/d/sub", True, "x")
+    g.user("ann", "chmod 640 /tmp/abs && stat /home/ann/d/f", True, "0640")
+    g.user("ann", "mv /tmp/rel/new /home/ann/d/renamed && cat /home/ann/d/renamed", True, "new")
+    g.user("ann", "mv /home/ann/d/renamed /tmp/rel/again && cat /home/ann/d/again", True, "new")
+    g.user("ann", "mv /tmp/rel/again /home/ann/abs/moved && cat /tmp/mem/moved && ls /home/ann/d", True, "new")
+    g.user("ann", "cat /home/ann/d/again", False)
+    g.user("ann", "echo r > /home/ann/r && usertest rename /home/ann/r /tmp/rel/r && usertest rename /tmp/rel/r /home/ann/r", True) # no copy
+    g.user("ann", "usertest rename /home/ann/r /home/ann/abs/r", False)
+    g.user("ann", "rm /tmp/rel/made && ls /home/ann/d/made", False)
+    g.user("ann", "rm /tmp/abs && cat /home/ann/d/f", True, "disk")
+    g.check("mv /tmp /elsewhere", False)
+    g.check("cd /home/ann/abs && cat f && cat ../../tmp/mem/f; cd /", True, "memory")
+    # The kernel's own files, a loop over both, and a long way
+    g.user("ann", "ln -s /dev/null /tmp/null && echo x > /tmp/null && ln -s /proc/version /home/ann/version && cat /home/ann/version", True, "rnl")
+    g.user("ann", "ln -s /home/ann/b /tmp/a2; ln -s /tmp/a2 /home/ann/b; cat /tmp/a2", False)
+    g.user("ann", "cd /home/ann; ln -s d/f l0; for i in 1 2 3 4 5 6 7 8 9; do ln -s l$((i-1)) l$i; done; cat l9", True, "disk")
+    # No way around the permissions
+    g.user("bob", "ln -s /home/ann/private /home/bob/p; cat /home/bob/p", False, "Permission denied")
+    g.user("bob", "mkdir /home/ann/no", False, "not permitted")
+    g.user("bob", "ln -s /etc/shadow /tmp/trap", True)
+    g.user("ann", "echo x > /tmp/trap", False)
+    g.check("echo x > /tmp/trap", False)
+    g.check("cat /etc/shadow", True, "$6$")
+    # Open, read and close in one call; binds keep the view of the process
+    g.user("ann", "usertest batch /home/ann/rel 1 && usertest batch /home/ann/l9 1 && usertest batch /home/ann/d/f 1", True)
+    g.user("ann", "usertest batch /tmp/a2 1", False)
+    g.check("usertest bind /jail /home/ann /jail/l1", True, "disk")
+    g.check("usertest bind /jail /home/ann /jail/abs/f", True, "memory")
+    g.check("usertest bind /one /home/ann/l1 /one", True, "disk")
+    g.check("ln -s ../etc/motd /home/ann/view; usertest bind /jail /home/ann /jail/view", True, "hello")
+    g.check("usertest bind /q /etc /home/ann/l9", True, "disk") # so many replies that the client sleeps in between
 
 
 def test_login(g, port):
@@ -265,9 +323,7 @@ def main():
     begin = time.monotonic()
     with tempfile.TemporaryDirectory(dir=Path("tmp").resolve() if Path("tmp").is_dir() else Path("build").resolve()) as work:
         disk = make_disk(Path(work), {"root": "secret-root", "ann": "secret-ann"})
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
+        port = free_port()
         g = Guest(disk, port)
         try:
             g.ready()

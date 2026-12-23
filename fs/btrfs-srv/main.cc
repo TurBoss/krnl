@@ -125,7 +125,6 @@ struct Tree {
     const char* at;
 
     Node root() const { return fs.root_inode; }
-    const char* mount_point() const { return at; }
     static bool same(const Node& a, const Node& b) { return a.ino == b.ino; }
     static bool is_dir(const Node& n) { return n.is_dir; }
     static bool is_link(const Node& n) { return n.is_symlink; }
@@ -320,8 +319,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const bool want_write = (msg.file_offset & abi::kOpenWrite) != 0;
                     const bool want_create = (msg.file_offset & abi::kOpenCreate) != 0;
                     const bool want_trunc = (msg.file_offset & abi::kOpenTrunc) != 0;
+                    btrfs::BtrfsInode unused;
                     if ((want_write || want_create || want_trunc) && fs.read_only) {
-                        reply_status = abi::kErrPerm;
+                        reply_status = usr::open_read_only(tree, usr::Client(ring, msg), sub, slen, msg.file_offset, unused);
+                        if (reply_status == abi::kErrOk) reply_status = abi::kErrPerm;
                     } else {
                         const usr::Client who(ring, msg);
                         const auto flags = static_cast<uint32_t>(msg.file_offset);
@@ -470,7 +471,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
             if (fs.read_only) {
-                reply_status = abi::kErrPerm;
+                reply_status = usr::refuse_change<btrfs::BtrfsInode>(tree, ring, msg);
             } else {
                 usr::IpcPathView pv(ring, msg);
                 if (!pv.ok()) {
@@ -491,7 +492,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
             if (fs.read_only) {
-                reply_status = abi::kErrPerm;
+                reply_status = usr::refuse_change<btrfs::BtrfsInode>(tree, ring, msg);
             } else {
                 usr::IpcPathView pv(ring, msg);
                 if (!pv.ok()) {
@@ -514,7 +515,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
             if (fs.read_only) {
-                reply_status = abi::kErrPerm;
+                reply_status = usr::refuse_change<btrfs::BtrfsInode>(tree, ring, msg);
             } else {
                 usr::IpcRenamePaths rp(ring, msg);
                 if (!rp.ok()) {
@@ -528,8 +529,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     skip_mount(at, dst, dlen);
                     const usr::Client who(ring, msg);
                     Walked from, to;
-                    const int32_t found = usr::walk(tree, who, src, slen, false, from);
-                    const int32_t to_found = usr::walk(tree, who, dst, dlen, false, to);
+                    int32_t to_found = 0;
+                    const int32_t found = usr::walk_rename(tree, who, src, slen, dst, dlen, from, to, to_found);
                     reply_status = usr::may_rename(tree, who, found, from, to_found, to);
                     if (reply_status == abi::kErrOk &&
                         (!fs.rename_in(from.dir, from.name, from.len, to.dir, to.name, to.len) || !fs.commit_transaction()))
@@ -614,6 +615,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
 
         reply_sq.op_flags = static_cast<uint32_t>(reply_status);
+        usr::reply_link(reply_sq);
         usr::ring_call(ring, reply_sq);
         if (ending) usr::exit(ring, 0);
     }

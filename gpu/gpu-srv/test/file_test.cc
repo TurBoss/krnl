@@ -64,6 +64,15 @@ struct File {
         return call(r);
     }
     int32_t copy(uint32_t to, uint32_t from) { return submit({to, 0, from, 0, 4}, GpuCmdOp::kPipeCopyBuffer); }
+    // A copy behind the request header, with the losses the client knows (libvk's inline submission)
+    int32_t copy_inline(uint32_t to, uint32_t from, uint32_t losses) {
+        const uint32_t cmd[] = {static_cast<uint32_t>(GpuCmdOp::kPipeCopyBuffer) | 6u << 16, to, 0, from, 0, 4};
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit), r.flags = abi::kCsSubmitLosses, r.handle = losses;
+        r.cs_bytes = sizeof(cmd);
+        memcpy(mem(), &r, sizeof(r)), memcpy(mem() + sizeof(r), cmd, sizeof(cmd));
+        return post(abi::OpCode::kWrite, sizeof(r) + sizeof(cmd));
+    }
     bool holds(uint32_t h, uint32_t value) {
         abi::DrmReq r{};
         r.op = static_cast<uint32_t>(abi::DrmOp::kBufRead), r.handle = h, r.width = 4, r.cs_shm_id = shm, r.cs_shm_off = 8192;
@@ -151,6 +160,10 @@ void guilty() {
     const uint32_t xa = a.buffer(1), xb = b.buffer(2), xc = c.buffer(3);
     idle(), check(a.copy(xa, xa) >= 0, "a"), hang();
     idle(), check(b.copy(xb, xb) >= 0, "b"), hang();
+    check(a.copy_inline(xa, xa, 0) == abi::kErrReset && b.copy_inline(xb, xb, 0) == abi::kErrReset && c.copy_inline(xc, xc, 0) >= 0,
+          "a submission with the losses known before the reset tells of it");
+    check(a.copy_inline(xa, xa, 1) >= 0 && b.copy_inline(xb, xb, 1) >= 0 && c.copy_inline(xc, xc, 1) == abi::kErrReset,
+          "with the current ones it succeeds");
     idle(), check(a.copy(xa, xa) >= 0, "a again"), hang();
     const auto la = a.losses(), lb = b.losses(), lc = c.losses();
     check(la.size() == 4 && la[0] == 2 && la[1] == 0 && la[2] == 0, "each file counts its own guilty resets");

@@ -102,6 +102,8 @@ struct DrmClientCtx {
     gpu::Vec<uint8_t> cs_rest;
     size_t       cs_off = 0; // into cs_rest
     uint32_t     cs_req = 0u, cs_len = 0u;
+    bool         cs_check_losses = false; // kCsSubmitLosses, with the sum the client knows
+    uint32_t     cs_known_losses = 0u;
     bool         cs_held = false; // before a command, for its unfinished GPU work
     gpu::Vec<abi::IpcMsg> waiting; // requests that came meanwhile
     gpusrv::Pace::Client pace;

@@ -44,7 +44,28 @@ int32_t read_in_batch(abi::IoRing& ring, uint32_t shm, const char* path, uint32_
 extern "C" int main(int argc, char** argv) {
     // By libc, whatever the tools of the shell do
     if (argc == 4 && !strcmp(argv[1], "chmod")) return chmod(argv[3], static_cast<uint32_t>(strtoul(argv[2], nullptr, 8))) != 0;
+    if (argc == 4 && !strcmp(argv[1], "rename")) return rename(argv[2], argv[3]) != 0;
     if (argc == 4 && !strcmp(argv[1], "symlink")) return symlink(argv[2], argv[3]) != 0;
+    if (argc == 5 && !strcmp(argv[1], "bind")) { // <alias> <target> <file to print then>
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        abi::Sqe s = usr::make_sqe(abi::OpCode::kBind, 0, reinterpret_cast<uintptr_t>(argv[2]), static_cast<uint32_t>(strlen(argv[2])), 0, 0);
+        s.aux[0] = reinterpret_cast<uintptr_t>(argv[3]);
+        s.aux[1] = strlen(argv[3]);
+        usr::SharedPage page(ring);
+        const int32_t rc = usr::ring_call(ring, s), fd = rc == 0 ? usr::p9_open(ring, argv[4], abi::kOpenRead) : rc;
+        const int32_t n = fd >= 0 ? page.read(fd, 0) : fd;
+        return printf("%.*s", n > 0 ? n : 0, page.data()), n <= 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "batch")) { // <path> <times>
+        static abi::IoRing ring;
+        usr::ring_init(ring);
+        usr::SharedPage page(ring);
+        const int32_t shm = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 0));
+        for (long i = strtol(argv[3], nullptr, 10); shm > 0 && i > 0; --i)
+            if (const int32_t n = read_in_batch(ring, static_cast<uint32_t>(shm), argv[2], abi::kOpenRead); n <= 0) return printf("batch: %d\n", n), 1;
+        return shm <= 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "umask")) {
         umask(static_cast<mode_t>(strtoul(argv[2], nullptr, 8)));
         return mkdir(argv[3], 0777) != 0;

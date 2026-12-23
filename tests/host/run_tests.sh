@@ -1,0 +1,141 @@
+#!/bin/sh
+# Builds and runs the GPU host tests from the repository root; usage: tests/host/run_tests.sh [name...]
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+cd "$(dirname "$0")/../.." || exit 1
+B=objs/host/bin
+mkdir -p $B objs/host/spirv-test/work objs/host/swpipe-test/out
+F="-std=c++20 -O1 -g -Wall -Wextra -Iinclude -Iuser -Igpu -isystem rivr -isystem rivr/comp"
+LIBS="-no-pie rivr/build/librivr.a -lpthread" # the JIT of the software pipe
+(. scripts/host-rivr.sh) > $B/librivr.build.log 2>&1 || echo "librivr: BUILD FAILED" # up to date with the rivr pin
+UB="-fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all" # JIT code has no function type signature
+GLSL="gpu/core/shader/glsl/*.cc gpu/core/shader/spirv.cc"
+CORE="gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc tests/host/shader-test/host_usr.cc" # interp sizes its registers by the JIT
+GL=$(ls gpu/gl/*.cc | grep -v -e /gl_drm.cc -e /gl_glut.cc) # libGL without its transport and GLUT
+SW="gpu/core/util/sw_pipe.cc gpu/core/util/sw_pipe_blit.cc gpu/core/util/sw_pipe_geom.cc gpu/core/util/sw_pipe_rast.cc gpu/core/util/sw_pipe_rast_jit.cc gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc gpu/core/util/sw_compute.cc gpu/core/pipe.cc"
+rc=0
+
+run() {
+    name=$1; shift
+    RUNARGS=""
+    case "$name" in spirv_test) RUNARGS="-f objs/host/spirv-test/spv/*.spv";; esac
+    sel $name || return
+    rm -f $B/$name
+    if ! clang++ $F "$@" $LIBS -o $B/$name 2> $B/$name.build.log; then
+        echo "$name: BUILD FAILED"; head -20 $B/$name.build.log; rc=1; return
+    fi
+    # stderr apart: Mesa's tgsi_sanity reports there without line ends
+    if $B/$name $RUNARGS > $B/$name.log 2> $B/$name.err; then echo "$name: $(tail -1 $B/$name.log)"
+    else echo "$name: FAILED ($?), stderr in $B/$name.err"; tail -8 $B/$name.log; rc=1; fi
+}
+
+SEL="$*"
+sel() { [ -z "$SEL" ] || echo " $SEL " | grep -q " $1 "; }
+# name script: builds a harness with its own build script
+built() {
+    sel $1 || return 1
+    sh $2 > $B/$1.build.log 2>&1 && return 0
+    echo "$1: BUILD FAILED"; tail -20 $B/$1.build.log; rc=1; return 1
+}
+# label command...: runs a test and prints its last line
+check() {
+    l=$1; shift; log=$B/$(echo "$l" | tr ' /' '__').log
+    if "$@" > $log 2>&1; then echo "$l: $(tail -1 $log)"; else echo "$l: FAILED ($?)"; tail -8 $log; rc=1; fi
+}
+run ir_test tests/host/shader-test/ir_test.cc gpu/core/shader/ir.cc tests/host/shader-test/host_usr.cc
+# Doubles in the interpreter and in both lowerings against the host
+run fp64_test -O2 $UB tests/host/fp64-test/fp64_test.cc gpu/core/shader/doubles.cc $CORE -lm
+run interp_test -O2 -ftrapv tests/host/swpipe-test/interp_test.cc $CORE
+run swpipe_test -O2 -ftrapv tests/host/swpipe-test/swpipe_test.cc $CORE $SW
+run glsl_test $UB tests/host/glsl-test/glsl_test.cc $GLSL $CORE
+# Constant folder math as built for i686 userland (x87 extended precision)
+run x87_eval -O2 -m32 -march=i686 -mno-sse -mno-sse2 tests/host/x87/x87_eval.cc gpu/core/shader/ir.cc tests/host/shader-test/host_usr.cc
+run gl_glsl_test $UB -DGL_STATE_VERIFY -ffunction-sections -Wl,--gc-sections tests/host/gl-glsl-test/gl_glsl_test.cc $GL \
+    gpu/core/util/bc.cc gpu/core/shader/arb.cc \
+    gpu/core/util/sw_tnl.cc $GLSL $CORE $SW \
+    gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/sw_backend.cc gpu/drivers/common/tnl.cc
+run sm20_test tests/host/sm20-test/sm20_test.cc gpu/drivers/nv-fermi/cg/*.cc $GLSL $CORE $SW
+run g80_test tests/host/g80-test/g80_test.cc gpu/drivers/nv-tesla/cg/*.cc gpu/core/util/prim_aa.cc gpu/core/pipe.cc $GLSL $CORE
+# Generated large programs (deep loops, many live temps, big temp/uniform arrays) through both NVIDIA backends
+run bigshader_test tests/host/bigshader-test/bigshader_test.cc gpu/drivers/nv-tesla/cg/*.cc gpu/drivers/nv-fermi/cg/*.cc $GLSL $CORE
+run nvf_pipe_test -ftrapv tests/host/nvf-pipe-test/pipe_test.cc gpu/drivers/nv-fermi/prog.cc gpu/drivers/nv-fermi/compute.cc \
+    gpu/drivers/nv-fermi/cg/*.cc gpu/core/pipe.cc $GLSL $CORE
+# The compute shaders of cs-test as SPIR-V arrays, for cs_test and gcn_pipe_test
+if sel cs_test || sel gcn_pipe_test; then mkdir -p objs/host/cs-test && sh tests/host/cs-test/gen.sh objs/host/cs-test/cs_blobs.inc || rc=1; fi
+# amd-gcn pipe hooks with the ring and DMA entry points stubbed
+run gcn_pipe_test -Iobjs/host/cs-test tests/host/gcn-test/gcn_pipe_test.cc gpu/drivers/amd-gcn/gcn_cg.cc gpu/drivers/amd-gcn/gcn_cg_isel.cc gpu/drivers/amd-gcn/gcn_cg_ra_enc.cc gpu/core/util/prim_aa.cc gpu/core/shader/doubles.cc gpu/core/shader/spirv.cc $SW $CORE
+run_args() { t=$1; n=$2; shift; $B/$t "$@" > $B/$t.$n.log 2>&1; echo "$t $*: $(tail -n 1 $B/$t.$n.log)"; }
+if [ -x $B/gl_glsl_test ] && sel gl_glsl_test; then for m in wide hw sw fixed spirv "scenes 1 100"; do run_args gl_glsl_test $m; done; fi
+# libGL on screens of every depth: the window in the screen's format, drawn by the software pipe and as on a GPU
+if [ -x $B/gl_glsl_test ] && sel gl_glsl_test; then for d in 32 24 16 15 8 xbgr rgbx stencil4; do for m in "" hw; do run_args gl_glsl_test depth $d $m; done; done; fi
+# libGL on nv-fermi's caps: the GL version step reached, GL images, storage buffers, compute and the 3.x features stay on
+if [ -x $B/gl_glsl_test ] && [ -x $B/nvf_pipe_test ] && { [ -z "$SEL" ] || echo " $SEL " | grep -qE ' (gl_glsl_test|nvf_pipe_test) '; }; then
+    if NVF_CAPS_OUT=$B/nvf.caps $B/nvf_pipe_test && $B/gl_glsl_test caps $B/nvf.caps -v31 GL_ARB_texture_buffer_object GL_ARB_shader_storage_buffer_object \
+        GL_ARB_shader_image_load_store GL_ARB_compute_shader GL_EXT_framebuffer_multisample GL_ARB_texture_multisample \
+        GL_EXT_transform_feedback GL_ARB_texture_compression_rgtc GL_ARB_depth_buffer_float GL_ARB_seamless_cube_map \
+        > $B/gl_glsl_test.nvf_caps.log 2>&1
+    then echo "gl_glsl_test nv-fermi caps: $(head -1 $B/gl_glsl_test.nvf_caps.log | cut -c 12-), $(tail -1 $B/gl_glsl_test.nvf_caps.log)"
+    else echo "gl_glsl_test nv-fermi caps: FAILED"; grep -E "missing|below|cannot|short" $B/gl_glsl_test.nvf_caps.log | head -8; rc=1; fi
+fi
+if [ -z "$SEL" ] || echo " $SEL " | grep -qE ' (spirv_test|f64_test|sem_test|tgsi_diff) '; then
+    [ -d objs/host/spirv-test/spv ] || sh tests/host/spirv-test/gen_spv.sh objs/host/spirv-test/spv || rc=1
+    [ -f objs/host/tgsi-test/libtgsirun.a ] || sh tests/host/tgsi-test/build.sh > $B/tgsirun.build.log 2>&1 || { echo "libtgsirun: BUILD FAILED"; rc=1; }
+fi
+run spirv_test tests/host/spirv-test/spirv_test.cc gpu/core/shader/spirv.cc \
+    gpu/core/shader/tgsi.cc $CORE
+run f64_test $UB tests/host/spirv-test/f64_test.cc gpu/core/shader/spirv.cc $CORE
+run sem_test -no-pie -Wno-implicit-fallthrough tests/host/spirv-test/sem_test.cc gpu/core/shader/spirv.cc gpu/core/shader/tgsi.cc \
+    $CORE objs/host/tgsi-test/libtgsirun.a -lm
+run tgsi_diff -no-pie tests/host/tgsi-test/tgsi_diff.cc gpu/core/shader/tgsi.cc $CORE objs/host/tgsi-test/libtgsirun.a -lm
+sel vkdemo_test && sed -n '/^constexpr uint32_t spv_op/,/^}/p;/^constexpr uint32_t kSpirv/,/^};/p' user/vkdemo/main.cc > $B/vkdemo_blobs.inc
+run cs_test $UB -Iobjs/host/cs-test tests/host/cs-test/cs_test.cc gpu/core/shader/spirv.cc $CORE $SW
+run vkdemo_test -I$B tests/host/spirv-test/vkdemo_test.cc gpu/core/shader/spirv.cc $CORE
+run vk_test $UB -Wno-missing-field-initializers -Itests/vksuite tests/host/vk-test/vk_host.cc tests/vksuite/*.cc \
+    gpu/vk/vk_cmd.cc gpu/vk/vk_device.cc gpu/vk/vk_exec.cc gpu/vk/vk_format.cc gpu/vk/vk_object.cc gpu/vk/vk_phys2.cc gpu/vk/vk_proc.cc \
+    gpu/vk/vk_wsi.cc gpu/core/shader/spirv.cc $CORE $SW gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/sw_backend.cc gpu/drivers/common/tnl.cc
+run vk_lost_test $UB -Wno-missing-field-initializers tests/host/vk-test/vk_host.cc tests/host/vk-test/lost_test.cc \
+    gpu/vk/vk_cmd.cc gpu/vk/vk_device.cc gpu/vk/vk_exec.cc gpu/vk/vk_format.cc gpu/vk/vk_object.cc gpu/vk/vk_phys2.cc gpu/vk/vk_proc.cc \
+    gpu/vk/vk_wsi.cc gpu/core/shader/spirv.cc $CORE $SW gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/sw_backend.cc gpu/drivers/common/tnl.cc
+VKFMT="$UB -Wno-missing-field-initializers tests/host/vk-test/vk_host.cc tests/host/vk-test/fmt_test.cc \
+    gpu/vk/vk_cmd.cc gpu/vk/vk_device.cc gpu/vk/vk_exec.cc gpu/vk/vk_format.cc gpu/vk/vk_object.cc gpu/vk/vk_phys2.cc gpu/vk/vk_proc.cc \
+    gpu/vk/vk_wsi.cc gpu/core/shader/spirv.cc $CORE $SW gpu/gpu-srv/pipe_srv.cc gpu/gpu-srv/sw_backend.cc gpu/drivers/common/tnl.cc"
+run vk_fmt_test $VKFMT
+run vk_caps $(echo "$VKFMT" | sed s,tests/host/vk-test/fmt_test.cc,tests/host/vk-test/vk_caps.cc,)
+# The whole suite on a device that cannot sample stencil views (kS8Uint without kFmtCapTexture)
+if sel vk_test; then
+    if VK_HOST_SHARED=1 $B/vk_test > $B/vk_test_shared.log 2>&1; then echo "vk_test with shared buffers: $(tail -1 $B/vk_test_shared.log)"
+    else echo "vk_test with shared buffers: FAILED"; tail -8 $B/vk_test_shared.log; rc=1; fi
+    # vk_fmt_test gives the caps to drop; built here when it was not selected
+    if [ -n "$SEL" ] && ! echo " $SEL " | grep -q " vk_fmt_test "; then
+        rm -f $B/vk_fmt_test
+        clang++ $F $VKFMT -o $B/vk_fmt_test 2> $B/vk_fmt_test.build.log || { echo "vk_fmt_test: BUILD FAILED"; head -20 $B/vk_fmt_test.build.log; rc=1; }
+    fi
+    if VK_HOST_DROP_CAPS="$($B/vk_fmt_test s8):64" $B/vk_test > $B/vk_test_nostencil.log 2>&1; then echo "vk_test without stencil views: $(tail -1 $B/vk_test_nostencil.log)"
+    else echo "vk_test without stencil views: FAILED"; tail -8 $B/vk_test_nostencil.log; rc=1; fi
+fi
+run sqrt_test -O2 -D__powerpc__ tests/host/fmath-test/sqrt_test.cc
+run ulp_test -O2 tests/host/fmath-test/ulp_test.cc
+# Display/driver tests with their own build scripts (mock MMIO, reference sources).
+for t in nvdisp nvt; do built ${t}_test tests/host/$t-test/build.sh && check ${t}_test objs/host/$t-test/${t}_test; done
+# JIT barriers in loops and branches, run per group and in sw_compute; a hang shows as HANG
+built jit_barrier_test tests/host/jit-barrier-test/build.sh && check jit_barrier_test $B/jit_barrier_test
+built vote_jit_test tests/host/vote-jit-test/build.sh && check vote_jit_test $B/vote_jit_test
+# Intel: device IDs, EU encoder and instruction layer against Mesa, shader compilers, the DG1 and Gen6/7.5 batch tests
+built intel_ids tests/host/intel-ids/build.sh && check intel_ids objs/host/intel-ids/ids_test
+built eu_test tests/host/eu-test/build.sh && check eu_test objs/host/eu-test/eu_test
+if built eu_isa tests/host/eu-isa/build.sh; then
+    for t in isa msg elk swsb mtl_cg flow msg_old; do check "eu_isa ${t}_test" objs/host/eu-isa/${t}_test; done
+fi
+if built xe_cg_test tests/host/xe-cg-test/build.sh; then
+    for t in cg opt cs; do check "xe_cg_test $t" objs/host/xe-cg-test/${t}_test; done
+fi
+if built xe_cg_test75 tests/host/xe-cg-test75/build.sh; then
+    for g in 75 60 70; do check "xe_cg_test75 cg$g" objs/host/xe-cg-test75/cg_test $g; done
+    check "xe_cg_test75 opt" objs/host/xe-cg-test75/opt_test
+    for g in 75 60 70; do check "xe_cg_test75 cs$g" objs/host/xe-cg-test75/cs_test $g; done
+fi
+built xe_test tests/host/xe-test/build.sh && check xe_test objs/host/xe-test/xe_test
+if built gen6_test tests/host/gen6-test/build.sh; then
+    for t in test hsw_test; do check "gen6_test $t" objs/host/gen6-test/$t; done
+fi
+exit $rc

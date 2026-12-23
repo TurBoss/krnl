@@ -108,15 +108,22 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     num("dvi", d->disp.out == Output::kDvi), num("dpms", d->disp.dpms), num("modesets", d->modesets), num("flips", d->flips);
     const RenderStats& r = d->rstats;
     num("scenes", r.scenes), num("input_tris", r.input), num("tris", r.tris), num("items", r.items), num("full_scenes", r.full), num("waits", r.waits);
-    num("timeouts", r.timeouts), num("clipped", r.clipped), num("upload_kib", r.upload_kib), num("dead", d->dead);
+    num("ccb", d->uc.on), num("timeouts", r.timeouts), num("clipped", r.clipped), num("upload_kib", r.upload_kib), num("dead", d->dead);
 }
 
 bool key_is(const char* key, size_t len, const char* want) { return len == __builtin_strlen(want) && !__builtin_memcmp(key, want, len); }
 
-// set dpms 0..3; set dvi 0|1 when the encoder is there
+// set dpms 0..3; set dvi 0|1 when the encoder is there; set ccb 0|1: scenes through the PMX2 firmware
 bool set(FbDev* self, const char* key, size_t len, uint32_t value) {
     KyroDev* d = dev_of(self);
     if (key_is(key, len, "dpms")) return set_dpms(d, value), true;
+    if (key_is(key, len, "ccb")) { // scenes through the BG3D firmware, else started directly
+        const char* why = nullptr;
+        if (!value) return ucode_stop(d), true;
+        if (d->uc.on) return true;
+        if (!ucode_load(d, why)) return log(d, "PMX2 firmware not started: ", ~0u, why), false;
+        return true;
+    }
     if (key_is(key, len, "dvi")) {
         if (value && !d->ch7009) return false;
         d->disp.out = value ? Output::kDvi : Output::kCrt;
@@ -188,13 +195,14 @@ uint32_t vram_detect(KyroDev* d, uint32_t mapped) {
 }
 
 // The driver's memory sits below 16 MiB, where the 21-bit cursor and scanout fields and the firmware reach it: the
-// heap is the screen's range below it and all memory above it
+// firmware's range at the top, the cursor slots below it; the heap is the screen's range below them and all memory
+// above 16 MiB
 bool attach(KyroDev* d) {
     FbDev& b = d->base;
-    d->reserved = 2 * kCursorSlot;
     const uint32_t top = d->vram < kVramMin ? d->vram : kVramMin;
-    if (top <= d->reserved + (4u << 20)) return false;
-    const uint32_t start = top - d->reserved;
+    if (top < kVramMin) return false;
+    const uint32_t start = kUcodeBase - 2 * kCursorSlot;
+    d->reserved = top - start;
     d->cursor_off = start;
     b.name = "powervr-kyro";
     b.hw_present = true, b.hw_cursor = true;
@@ -229,6 +237,8 @@ FbDev* probe_powervr_kyro_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
     (void)usr::pci_cfg_read32(ring, d.bdf, abi::kPciRegSubsys, &subsys);
     d.subsys_vendor = static_cast<uint16_t>(subsys), d.subsys = static_cast<uint16_t>(subsys >> 16);
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(fb_va);
+    if (p.bar[0].addr >> 32 == 0 && p.bar[1].addr >> 32 == 0) // the firmware's device addresses are 32 bits
+        d.uc.fb_phys = static_cast<uint32_t>(p.bar[0].addr), d.uc.reg_phys = static_cast<uint32_t>(p.bar[1].addr);
     if (!core_init(&d)) return nullptr;
     d.vram = vram_detect(&d, static_cast<uint32_t>(p.bar[0].map_size < kVramMax ? p.bar[0].map_size : kVramMax));
     usr::KlogLine(ring).s("[kyro] ").s(d.rev >= kPciRevKyro2 ? "KYRO II" : "KYRO").s(" rev ").u(d.rev).s(", ").u(d.vram >> 20).s(" MB, subsystem ")

@@ -52,7 +52,6 @@ struct OpenFid {
 class Tmpfs {
 public:
     using Node = ::Node*;
-    const char* at = "/"; // mount point
 
     bool init(abi::IoRing& ring) {
         // Half of the memory, like others do it
@@ -71,7 +70,6 @@ public:
     }
 
     Node root() const { return root_; }
-    const char* mount_point() const { return at; }
     bool is_dir(const Node& n) const { return n->is_dir(); }
     bool is_link(const Node& n) const { return n->is_link(); }
     bool read_link(const Node& n, usr::Vec<char>& out) const { return out.append(reinterpret_cast<const char*>(n->data), n->size); }
@@ -330,8 +328,8 @@ int32_t rename_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
     if (!rp.ok()) return abi::kErrInval;
     const usr::Client who(ring, msg);
     Walked from, to;
-    const int32_t found = usr::walk(g_fs, who, rp.src(), rp.slen(), false, from);
-    const int32_t to_found = usr::walk(g_fs, who, rp.dst(), rp.dlen(), false, to);
+    int32_t to_found = 0;
+    const int32_t found = usr::walk_rename(g_fs, who, rp.src(), rp.slen(), rp.dst(), rp.dlen(), from, to, to_found);
     const int32_t status = usr::may_rename(g_fs, who, found, from, to_found, to);
     if (status < 0) return status;
     Node* const old = to_found == abi::kErrOk ? to.node : nullptr;
@@ -420,7 +418,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     }
     if (!g_fs.init(ring) || !init_tree(usr::str_eq(mount_at, "/"), nfs)) usr::exit(ring, 1);
-    g_fs.at = mount_at;
 
     // All entries in the initial tree share the mount time.
     const auto mounted = now(ring);
@@ -526,6 +523,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             reply.offset = seen->mtime.sec;
             reply.len = seen->mtime.nsec;
         }
+        usr::reply_link(reply);
         usr::ring_call(ring, reply);
     }
 }

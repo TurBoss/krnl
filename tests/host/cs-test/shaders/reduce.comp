@@ -1,0 +1,17 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+#version 450
+layout(local_size_x = 128) in;
+layout(std430, binding = 0) buffer B { float v[]; } buf;
+layout(std430, binding = 1) buffer S { float sum[]; } res;
+shared float part[128];
+void main() {
+    uint l = gl_LocalInvocationIndex;
+    part[l] = buf.v[gl_GlobalInvocationID.x];
+    barrier();
+    for (uint s = 64; s > 0; s >>= 1) {
+        if (l < s) part[l] += part[l + s];
+        barrier();
+    }
+    if (l == 0) res.sum[gl_WorkGroupID.x] = part[0];
+}

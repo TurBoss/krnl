@@ -1,0 +1,19 @@
+; Copyright (C) 2026 René Rebe <rene@exactco.de>
+; SPDX-License-Identifier: GPL-2.0-only
+OpCapability Shader
+%glsl = OpExtInstImport "GLSL.std.450"
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main"
+OpExecutionMode %main OriginUpperLeft
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%main = OpFunction %void None %fn
+%e = OpLabel
+%r = OpFunctionCall %void %g
+OpReturn
+OpFunctionEnd
+%g = OpFunction %void None %fn
+%ge = OpLabel
+%r2 = OpFunctionCall %void %g
+OpReturn
+OpFunctionEnd
