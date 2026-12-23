@@ -12,6 +12,7 @@ namespace vrtl {
 constexpr int kEscape = 'a' & 0x1F;
 
 void Console::open() {
+    shared_ = isatty(1) && isatty(2);
     if (tcgetattr(0, &saved_) != 0) return;
     termios raw = saved_;
     cfmakeraw(&raw);
@@ -19,7 +20,26 @@ void Console::open() {
 }
 
 Console::~Console() {
+    flush();
     if (raw_) tcsetattr(0, TCSANOW, &saved_);
+}
+
+bool Console::waits(int ms) {
+    pollfd p{.fd = 0, .events = POLLIN, .revents = 0};
+    return !eof_ && poll(&p, 1, ms) > 0;
+}
+
+void Console::write(uint8_t c) {
+    constexpr size_t kEnough = 4096;
+    output_.push(c);
+    if (output_.size() >= kEnough) flush();
+}
+
+void Console::flush() {
+    const uint8_t* p = output_.data();
+    size_t n = output_.size();
+    for (ssize_t w = 0; n && (w = ::write(1, p, n)) > 0; n -= static_cast<size_t>(w)) p += w;
+    output_.clear();
 }
 
 int Console::read(int ms) {
@@ -27,8 +47,7 @@ int Console::read(int ms) {
         if (ms > 0) poll(nullptr, 0, ms);
         return -1;
     }
-    pollfd p{.fd = 0, .events = POLLIN, .revents = 0};
-    if (poll(&p, 1, ms) <= 0) return -1;
+    if (!waits(ms)) return -1;
     uint8_t c = 0;
     if (::read(0, &c, 1) != 1) {
         eof_ = true;

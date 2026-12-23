@@ -310,6 +310,12 @@ void Ps2::io(uint16_t port, bool in, uint8_t& v) {
     }
 }
 
+void Ps2::next_key() {
+    if (next_ == keys_.size() || (status_ & kPs2StatOutFull)) return;
+    answer(keys_[next_++]);
+    if (next_ == keys_.size()) keys_.clear(), next_ = 0;
+}
+
 void Rtc::io(uint16_t port, bool in, uint8_t& v) {
     if (port == kCmosIndex) {
         if (in) v = 0xFF;

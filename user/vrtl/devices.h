@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "common/vec.h"
 #include "hw/i8042.h"
 #include "hw/i8254.h"
 #include "hw/i8259.h"
@@ -22,6 +23,7 @@ class Pic {
 public:
     void set_line(uint32_t line, bool high);
     int32_t pending() const; // the line to deliver, or -1
+    bool in_service(uint32_t line) const { return isr_ >> line & 1u; }
     uint8_t ack(uint32_t line);
     uint8_t read_cmd() const { return read_isr_ ? isr_ : irr_; }
     uint8_t read_data() const { return imr_; }
@@ -42,6 +44,7 @@ public:
     void set_irq(uint32_t irq, bool high);
     void set_level(uint16_t irqs) { master_.level = static_cast<uint8_t>(irqs), slave_.level = static_cast<uint8_t>(irqs >> 8); }
     bool pending() const { return master_.pending() >= 0; }
+    bool in_service(uint32_t line) const { return master_.in_service(line); }
     uint8_t ack();
     bool io(uint16_t port, bool in, uint8_t& v);
 
@@ -101,13 +104,17 @@ private:
     int tx_fd_ = 1;
 };
 
-// The keyboard controller, without a keyboard or mouse
+// The keyboard controller with a keyboard, which is only heard: there is no mouse
 class Ps2 {
 public:
     void io(uint16_t port, bool in, uint8_t& v);
     bool irq() const { return (status_ & (hw::kPs2StatOutFull | hw::kPs2StatAux)) == hw::kPs2StatOutFull && (config_ & hw::kPs2ConfigKbdIrq); }
     bool aux_irq() const { return (status_ & hw::kPs2StatOutFull) && (status_ & hw::kPs2StatAux) && (config_ & hw::kPs2ConfigAuxIrq); }
     bool reset() const { return reset_; }
+    void enable() { config_ = hw::kPs2ConfigKbdIrq | hw::kPs2ConfigTranslate; } // as a BIOS does
+
+    void key(uint8_t scan) { keys_.push(scan); } // of set 1, with bit 7 for the release
+    void next_key(); // moves one to the output, if it is free
 
 private:
     void answer(uint8_t v, uint8_t status = 0);
@@ -115,6 +122,8 @@ private:
     static constexpr uint8_t kIdle = hw::kPs2StatSystem | hw::kPs2StatUnlocked;
     uint8_t status_ = kIdle, config_ = 0, data_ = 0, command_ = 0; // command_ waits for its data byte
     bool reset_ = false;
+    usr::Vec<uint8_t> keys_;
+    size_t next_ = 0;
 };
 
 class Rtc {

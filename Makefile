@@ -2209,9 +2209,9 @@ $(USER_DIR)/ext2_wg.elf $(USER_DIR)/ext2_luks.elf: private USER_CXXFLAGS += -Iin
 $(USER_DIR)/ext2_luks.elf: user/common/luks.h user/common/json.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 
 VRTL_OBJS := $(patsubst user/vrtl/%.cc,$(USER_DIR)/vrtl/%.o,$(wildcard user/vrtl/*.cc))
-$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h) $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/vec.h
+$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h) $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/vec.h $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+	$(CXX) $(LIBCXX_CXXFLAGS) -c $< -o $@
 
 $(USER_DIR)/ext2_vrtl.elf: $(VRTL_OBJS) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(VRTL_OBJS) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)

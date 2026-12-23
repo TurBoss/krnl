@@ -42,14 +42,18 @@ static uint32_t measure_tsc_khz() {
 }
 
 bool Machine::take_input(int ms) {
-    const bool typing = !console_.at_end() && uart_.room() != 0; // else the guest has not read what came before
+    // The UART's guest may not have read what came before; DOS reads a file or pipe itself.
+    const bool typing = !console_.at_end() && (firmware_ ? console_.is_terminal() : uart_.room() != 0);
     fds_.clear();
     if (typing) fds_.push({0, POLLIN, 0});
     for (size_t i = 0; i < pci_.size(); ++i) pci_[i].add_fds(fds_);
-    if (!typing && !console_.at_end() && (ms < 0 || ms > kFullMs)) ms = kFullMs;
+    if (!typing && !firmware_ && !console_.at_end() && (ms < 0 || ms > kFullMs)) ms = kFullMs;
     if (fds_.size() || ms) poll(fds_.data(), static_cast<nfds_t>(fds_.size()), ms);
     if (typing && fds_[0].revents) {
-        for (int c = 0; uart_.room() && (c = console_.read(0)) >= 0;) uart_.receive(static_cast<uint8_t>(c));
+        for (int c = 0; (firmware_ || uart_.room()) && (c = console_.read(0)) >= 0;) {
+            if (firmware_) firmware_->type(*this, static_cast<uint8_t>(c));
+            else uart_.receive(static_cast<uint8_t>(c));
+        }
         if (console_.quit()) stop_ = Stop::kQuit;
     }
     bool any = false;
@@ -64,6 +68,7 @@ void Machine::update_irqs(uint64_t now) {
         pics_.set_irq(kIrqTimer, false);
         pics_.set_irq(kIrqTimer, true);
     }
+    if (!pics_.in_service(kIrqKbd)) ps2_.next_key();
     pics_.set_irq(kIrqKbd, ps2_.irq());
     pics_.set_irq(kIrqUart, uart_.irq());
     pics_.set_irq(kIrqAux, ps2_.aux_irq());
@@ -82,9 +87,20 @@ uint64_t Machine::devices_due() const {
     return t;
 }
 
+void Machine::start_devices() {
+    auto out = [this](uint16_t port, uint8_t v) { port_byte(port, false, v); };
+    constexpr uint8_t kMasterBase = 0x08, kSlaveBase = 0x70;
+    out(kPic1Cmd, kPicIcw1 | kPicIcw1Icw4), out(kPic1Data, kMasterBase), out(kPic1Data, 1u << kPicCascadeIrq), out(kPic1Data, 1);
+    out(kPic2Cmd, kPicIcw1 | kPicIcw1Icw4), out(kPic2Data, kSlaveBase), out(kPic2Data, kPicCascadeIrq), out(kPic2Data, 1);
+    out(kPic1Data, static_cast<uint8_t>(~(1u << kIrqTimer | 1u << kIrqKbd | 1u << kPicCascadeIrq)));
+    out(kPitCmd, 0x36), out(kPitCh0, 0), out(kPitCh0, 0); // 18.2 Hz
+    ps2_.enable();
+}
+
 // HLT: until an interrupt comes.
 void Machine::wait() {
     uart_.flush(1);
+    console_.flush();
     for (uint64_t now = now_ns(); stop_ == Stop::kNone; now = now_ns()) {
         update_irqs(now);
         if (pics_.pending()) return;
@@ -102,6 +118,7 @@ Machine::Stop Machine::run() {
         const uint64_t now = now_ns();
         if (now >= next_input_ || now >= devices_due()) {
             uart_.flush(1);
+            console_.flush();
             input_ns_ = take_input(0) ? kBusyInputNs : input_ns_ < kInputNs / 2u ? input_ns_ * 2u : kInputNs;
             next_input_ = now + input_ns_;
         }
@@ -125,6 +142,7 @@ Machine::Stop Machine::run() {
         }
     }
     uart_.flush(1);
+    console_.flush();
     return stop_;
 }
 
@@ -133,7 +151,16 @@ bool Machine::handle(abi::VmRun& r) {
     switch (ex.reason) {
     case abi::kVmExitIntr:
         return true;
+    case abi::kVmExitInt: // VM86: the CPU leaves INT n to us
+        r.event = abi::kVmEventSoftInt | static_cast<uint32_t>(ex.mmio_gpa & 0xFFu);
+        return true;
     case abi::kVmExitIo: {
+        if (firmware_ && ex.io_port == kFirmwarePort && !ex.io_is_in) {
+            abi::VmRegs regs{};
+            if (!vm_.get_regs(regs)) return false;
+            firmware_->service(*this, regs);
+            return vm_.set_regs(regs);
+        }
         uint32_t v = ex.io_data;
         port_io(static_cast<uint16_t>(ex.io_port), ex.io_is_in, ex.io_size, v);
         if (!ex.io_is_in) return true;
@@ -307,6 +334,7 @@ bool Machine::msr(uint32_t index, bool read, uint64_t& v) {
 
 void Machine::report(const abi::VmRun& r) {
     uart_.flush(1);
+    console_.flush();
     const abi::VmExit& ex = r.exit;
     auto x = [](uint64_t v) { return static_cast<unsigned long long>(v); };
     if (ex.reason == abi::kVmExitMmio) fprintf(stderr, "\r\nvrtl: cannot emulate the guest's %s 0x%llx", ex.io_is_in ? "read of" : "write to", x(ex.mmio_gpa));

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "dos.h"
 #include "machine.h"
 #include "virtio.h"
 
@@ -15,8 +16,9 @@ namespace {
 
 int usage() {
     fputs("usage: vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]... [-net user]\n"
-          "       vrtl FILE.com [ARGS]\n"
-          "Runs a Linux bzImage or a Multiboot kernel with a serial console, or a DOS program.\n"
+          "       vrtl [-m MiB] FILE [ARGS]\n"
+          "Runs a Linux bzImage or a Multiboot kernel with a serial console, or a DOS program,\n"
+          "whose drive C is the current directory.\n"
           "Ctrl-A x ends it.\n",
           stderr);
     return 2;
@@ -85,11 +87,19 @@ extern "C" int main(int argc, char** argv) {
     Vm vm;
     Console console;
     if (!kernel) {
-        Image program;
-        if (!program.read(argv[i]) || !vm.create(kDosMemory)) return 1;
+        abi::VmCaps caps{};
+        const bool extended = Vm::query(caps) && (caps.caps & abi::kVmCapProtected32);
+        if (!vm.create(extended ? static_cast<uint64_t>(mib) << 20 : kRealMemory)) return 1;
+        PciBus none;
+        Dos dos(vm, console);
+        Machine machine(vm, console, none, &dos);
         console.open();
-        const int code = run_dos(vm, console, program, argc - i - 1, argv + i + 1);
-        return code < 0 ? 1 : code;
+        if (!dos.start(machine, argv[i], argc - i - 1, argv + i + 1)) return 1;
+        const Machine::Stop stop = machine.run();
+        if (stop == Machine::Stop::kPowerOff) return dos.exit_code();
+        console.flush();
+        fprintf(stderr, "\r\nvrtl: program %s\r\n", stop_name(stop));
+        return 1;
     }
     Image image, ramdisk;
     if (!image.read(kernel) || (initrd && !ramdisk.read(initrd)) || !vm.create(static_cast<uint64_t>(mib) << 20)) return 1;

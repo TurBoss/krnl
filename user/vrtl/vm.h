@@ -16,6 +16,7 @@ class Vm {
 public:
     ~Vm();
 
+    static bool query(abi::VmCaps& caps);
     // Creates the VM with bytes of RAM from address 0; prints why it cannot.
     bool create(uint64_t bytes);
 

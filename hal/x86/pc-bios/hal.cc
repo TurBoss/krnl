@@ -1802,7 +1802,7 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
         }
         ++len;
         const bool is_io = (op >= 0xE4u && op <= 0xE7u) || (op >= 0xECu && op <= 0xEFu);
-        if (op32 && !is_io) {
+        if (op32 && !is_io && op != 0x9Cu && op != 0x9Du && op != 0xCFu) {
             out->reason = abi::kVmExitVendor;
             out->vendor_info1 = op;
             out->vendor_info2 = cs_base + ip;
@@ -1812,45 +1812,33 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
         // In-kernel emulation of virtual IF & flag instructions
         if (op == 0xFAu) { vm.vif = false; vm.regs.eip = (ip + len) & 0xFFFFu; continue; } // CLI
         if (op == 0xFBu) { vm.vif = true;  vm.regs.eip = (ip + len) & 0xFFFFu; continue; } // STI
+        // PUSHF, POPF and IRET take words, or with an operand size prefix doublewords whose upper half is 0 or ignored.
+        const uint32_t ss_base = (vm.regs.ss & 0xFFFFu) << 4, sp = vm.regs.esp & 0xFFFFu, slot = op32 ? 4u : 2u;
         if (op == 0x9Cu) { // PUSHF
-            const uint16_t sp = static_cast<uint16_t>((vm.regs.esp - 2u) & 0xFFFFu);
             const uint16_t fl = static_cast<uint16_t>((vm.regs.eflags & 0x0DD5u) | (vm.vif ? 0x200u : 0u) | 0x2u);
-            if (!vm86_write_u16(vm, ((vm.regs.ss & 0xFFFFu) << 4) + sp, fl)) {
+            const uint32_t to = (sp - slot) & 0xFFFFu;
+            if ((op32 && !vm86_write_u16(vm, ss_base + ((to + 2u) & 0xFFFFu), 0)) || !vm86_write_u16(vm, ss_base + to, fl)) {
                 out->reason = abi::kVmExitMmio;
                 return true;
             }
-            vm.regs.esp = sp;
+            vm.regs.esp = to;
             vm.regs.eip = (ip + len) & 0xFFFFu;
             continue;
         }
-        if (op == 0x9Du) { // POPF
-            const uint16_t sp = static_cast<uint16_t>(vm.regs.esp & 0xFFFFu);
-            uint16_t fl = 0;
-            if (!vm86_read_u16(vm, ((vm.regs.ss & 0xFFFFu) << 4) + sp, &fl)) {
+        if (op == 0x9Du || op == 0xCFu) { // POPF, IRET
+            const uint32_t words = op == 0xCFu ? 3u : 1u;
+            uint16_t in[3]{};
+            for (uint32_t i = 0; i < words; ++i) {
+                if (vm86_read_u16(vm, ss_base + ((sp + i * slot) & 0xFFFFu), &in[i])) continue;
                 out->reason = abi::kVmExitMmio;
                 return true;
             }
-            vm.regs.esp = (sp + 2u) & 0xFFFFu;
+            const uint16_t fl = in[words - 1u];
+            vm.regs.esp = (sp + words * slot) & 0xFFFFu;
+            if (words == 3u) vm.regs.eip = in[0], vm.regs.cs = in[1];
+            else vm.regs.eip = (ip + len) & 0xFFFFu;
             vm.vif = (fl & 0x200u) != 0u;
             vm.regs.eflags = (static_cast<uint32_t>(fl) & 0x00000CD5u) | 0x00020202u;
-            vm.regs.eip = (ip + len) & 0xFFFFu;
-            continue;
-        }
-        if (op == 0xCFu) { // IRET
-            const uint32_t ss_base = (vm.regs.ss & 0xFFFFu) << 4;
-            const uint16_t sp = static_cast<uint16_t>(vm.regs.esp & 0xFFFFu);
-            uint16_t new_ip = 0, new_cs = 0, new_fl = 0;
-            if (!vm86_read_u16(vm, ss_base + sp, &new_ip) ||
-                !vm86_read_u16(vm, ss_base + ((sp + 2u) & 0xFFFFu), &new_cs) ||
-                !vm86_read_u16(vm, ss_base + ((sp + 4u) & 0xFFFFu), &new_fl)) {
-                out->reason = abi::kVmExitMmio;
-                return true;
-            }
-            vm.regs.esp = (sp + 6u) & 0xFFFFu;
-            vm.regs.eip = new_ip;
-            vm.regs.cs  = new_cs;
-            vm.vif = (new_fl & 0x200u) != 0u;
-            vm.regs.eflags = (static_cast<uint32_t>(new_fl) & 0x00000CD5u) | 0x00020202u;
             continue;
         }
 

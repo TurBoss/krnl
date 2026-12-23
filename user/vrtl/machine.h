@@ -13,14 +13,30 @@ namespace vrtl {
 
 uint64_t now_ns();
 
+// Services of a BIOS in the host: an OUT to this port calls it.
+class Machine;
+constexpr uint16_t kFirmwarePort = 0xE5;
+class Firmware {
+public:
+    virtual void service(Machine& machine, abi::VmRegs& regs) = 0;
+    virtual void type(Machine& machine, uint8_t c) = 0; // a byte of the terminal, which is the keyboard
+
+protected:
+    ~Firmware() = default;
+};
+
 class Machine {
 public:
     enum class Stop { kNone, kPowerOff, kReset, kHalted, kQuit, kError };
 
-    Machine(Vm& vm, Console& console, PciBus& pci) : vm_(vm), console_(console), pci_(pci) {}
+    Machine(Vm& vm, Console& console, PciBus& pci, Firmware* firmware = nullptr) : vm_(vm), console_(console), pci_(pci), firmware_(firmware) {}
 
     // Runs the guest until it stops; the registers have been set.
     Stop run();
+    void stop(Stop why) { stop_ = why; }
+
+    Ps2& ps2() { return ps2_; }
+    void start_devices(); // sets them up as a BIOS does
 
 private:
     // Input is polled for this often while the guest runs, and while some comes
@@ -41,6 +57,7 @@ private:
     Vm& vm_;
     Console& console_;
     PciBus& pci_;
+    Firmware* firmware_;
     Pics pics_;
     Pit pit_;
     Uart uart_;
@@ -66,8 +83,6 @@ struct Image {
 };
 bool load_kernel(Vm& vm, const Image& kernel, const Image& initrd, const char* cmdline);
 
-// Runs a DOS .COM program; returns its exit code or -1.
-int run_dos(Vm& vm, Console& console, const Image& program, int argc, char** argv);
-constexpr uint64_t kDosMemory = 0x110000; // with the HMA
+constexpr uint64_t kRealMemory = 0x110000; // what real mode can address
 
 } // namespace vrtl

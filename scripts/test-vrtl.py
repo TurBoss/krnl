@@ -22,6 +22,8 @@ HELLO = b"Hello, DOS world!\r\n$"
 HELLO_COM = b"\xb4\x09\xba\x0c\x01\xcd\x21\xb8\x07\x4c\xcd\x21" + HELLO
 # Exits with the length of its command line: mov al,[80h]; mov ah,4Ch; int 21h
 TAIL_COM = b"\xa0\x80\x00\xb4\x4c\xcd\x21"
+# Copies lines: mov ah,3Fh; xor bx,bx; mov cx,80; mov dx,200h; int 21h; or ax,ax; jz end; xchg cx,ax; mov bx,1; mov ah,40h; int 21h; jmp 100h; end: ret
+ECHO_COM = b"\xb4\x3f\x31\xdb\xb9\x50\x00\xba\x00\x02\xcd\x21\x09\xc0\x74\x0a\x91\xbb\x01\x00\xb4\x40\xcd\x21\xeb\xe6\xc3"
 # QEMU may hide that the TSC is invariant, and reading the HPET instead leaves the VM.
 CMDLINE = "root=/dev/blk0 tsc"
 DISK_TEXT = b"hello from the guest's disk"
@@ -95,6 +97,17 @@ def test_dos(console, _peer):
         console.run(line)
         if console.status() != status:
             raise RuntimeError(f"Wrong exit code: {line}")
+    if b"abc" not in console.run("echo abc | vrtl /echo.com"):
+        raise RuntimeError("The DOS program does not read a pipe")
+    console.run("cd /dos")
+    console.send(b"vrtl DOSTEST.EXE\r")
+    console.expect(b"dos: timer ok")
+    console.send(b"atyped line\r")
+    if b"typed line\ntyped line\ndos: keyboard ok" not in console.receive():
+        raise RuntimeError("The DOS test failed")
+    if console.status() != 42:
+        raise RuntimeError("Wrong exit code of the DOS test")
+    console.run("cd /")
 
 
 def test_linux(console, peer):
@@ -204,6 +217,10 @@ def test(options, directory):
         shutil.copy(Path("build") / arch / f"user/ext2_{tool}.elf", root / "bin" / tool)
     (root / "hello.com").write_bytes(HELLO_COM)
     (root / "tail.com").write_bytes(TAIL_COM)
+    (root / "echo.com").write_bytes(ECHO_COM)
+    (root / "dos").mkdir()
+    for name, define in (("DOSTEST.EXE", []), ("child.com", ["-DCHILD"])):
+        subprocess.run(["nasm", "-f", "bin", *define, "-o", root / "dos" / name, "tests/vrtl/dostest.asm"], check=True)
     kernel = build / ("krnl.bzImage" if protected else "krnl.elf")
     tests = [test_interface, test_dos]
     if protected:

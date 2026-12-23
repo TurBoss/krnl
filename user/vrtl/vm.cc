@@ -17,6 +17,12 @@ Vm::~Vm() {
     if (fd_ >= 0) usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd_), 0, 0, 0, 1));
 }
 
+bool Vm::query(abi::VmCaps& caps) {
+    Vm vm;
+    usr::ring_init(vm.ring_);
+    return vm.op(abi::kVmQuery, &caps) == 0;
+}
+
 bool Vm::create(uint64_t bytes) {
     usr::ring_init(ring_);
     if (op(abi::kVmQuery, &caps_) != 0 || caps_.backend == abi::kVmBackendNone) {
