@@ -161,7 +161,7 @@ Mem mem_alloc(Device& d, uint64_t bytes, bool cpu_visible); // from the driver's
 inline constexpr bool kWideAddr = true;  // 64-bit addresses in commands and state
 inline constexpr bool kStencilW = false; // stencil buffers are Y-tiled
 inline constexpr bool kCompute = true;  // whether the driver has emit_compute()
-inline uint32_t verx10(const Device&) { return 120; }
+inline uint32_t gfx_ip(const Device& d) { return d.gfx; } // graphics IP version x100
 inline FbDev& fbdev(Device& d) { return d.base; }
 inline const FbDev& fbdev(const Device& d) { return d.base; }
 inline uint64_t pool_gtt(const Device& d) { return d.scanout.gtt; }

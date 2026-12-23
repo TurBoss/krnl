@@ -222,7 +222,7 @@ inline constexpr bool kStencilW = true;
 inline constexpr bool kCompute = true; // whether the driver has emit_compute()
 inline constexpr uint32_t kBigPage = kPage; // the GTT has one page size
 inline constexpr uint32_t kMiBatchEnd = 0xau << 23;
-inline uint32_t verx10(const Device& d) { return d.chip->verx10; }
+inline uint32_t gfx_ip(const Device& d) { return d.chip->verx10 * 10u; } // graphics IP version x100
 inline FbDev& fbdev(Device& d) { return d; }
 inline const FbDev& fbdev(const Device& d) { return d; }
 inline uint64_t pool_gtt(const Device& d) { return d.pool; }

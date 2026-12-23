@@ -206,7 +206,7 @@ HwShader* shader_create(Device& d, const gpu::shader::Module& ir, const eu::CgOp
     if (!s) return no(d, "out of memory"), nullptr;
     const char* err = nullptr;
     eu::CgOptions o = options;
-    o.gen = eu::gen_for(verx10(d)), o.cs_threads = hw_caps(d).cs_threads;
+    o.gen = eu::gen_for_ip(gfx_ip(d)), o.cs_threads = hw_caps(d).cs_threads;
     bool lower = false;
     for (const gpu::shader::Inst& i : ir.code) lower |= i.op == gpu::shader::Op::kTg4 && !hw_caps(d).gather;
     gpu::shader::Module low;
