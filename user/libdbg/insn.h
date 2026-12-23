@@ -100,28 +100,6 @@ inline uint32_t break_length([[maybe_unused]] const uint8_t* code) {
     return (w & 0xFFE0001Fu) == 0xD4200000u ? 4u : 0u;
 #elif defined(__arm__)
     return (w & 0xFFF000F0u) == 0xE1200070u ? 4u : 0u;
-#elif defined(__arm__)
-
-inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
-    uint32_t w = 0;
-    __builtin_memcpy(&w, code, sizeof(w));
-    Flow f{pc + 4u};
-    const uint32_t cond = w >> 28;
-    if ((w & 0x0E000000u) == 0x0A000000u) { // b, bl
-        const int64_t off = sign_extend(w & 0xFFFFFFu, 24) * 4;
-        if (cond == 0xEu) f.next = 0;
-        f.target = static_cast<uint64_t>(static_cast<int64_t>(pc) + 8 + off);
-    } else if ((w & 0x0FFFFFF0u) == 0x012FFF10u || (w & 0x0FFFFFF0u) == 0x012FFF30u) { // bx, blx reg
-        if (cond == 0xEu) f.next = 0;
-        f.target = regs[w & 15u] & ~uint64_t{1};
-    } else if ((w & 0x0F900FF0u) == 0x01900F90u) { // ldrex*
-        f.locks = true;
-    } else if ((w & 0x0F900FF0u) == 0x01800F90u) { // strex*
-        f.stores = true;
-    }
-    return f;
-}
-
 #elif defined(__powerpc__)
     return w == 0x7FE00008u ? 4u : 0u;
 #elif defined(__mips__)
@@ -132,6 +110,8 @@ inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
     return w == 0x00000080u ? 4u : 0u;
 #elif defined(__hppa__)
     return w == 0x00000000u ? 4u : 0u;
+#elif defined(__i860__)
+    return w == 0x44010000u ? 4u : 0u;
 #else
     return w == 0x91D02001u ? 4u : 0u;
 #endif
@@ -219,6 +199,10 @@ inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
         f.target = near;
     } else if (op == 0x2D) { // bla
         f.next = pc + 8u, f.target = near;
+    } else if (w == 0x4C000001u) { // lock
+        f.locks = true;
+    } else if (w == 0x4C000007u) { // unlock: the sequence ends with the instruction behind it
+        f.stores = true, f.next = pc + 8u;
     }
     return f;
 }

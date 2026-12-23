@@ -231,6 +231,27 @@ bool Session::plan(uint32_t tid, uint64_t pc, usr::Vec<uint64_t>& stops) {
         return decode(at, code, numbers);
     };
     const Flow f = flow(pc);
+#if defined(__i860__)
+    // A trap inside a lock sequence restarts it: stop behind every unlock that the paths from here reach.
+    if (f.locks) {
+        constexpr int kLockLimit = 32;
+        usr::Vec<uint64_t> paths;
+        if (!paths.push(f.next)) return false;
+        for (size_t p = 0; p < paths.size() && p < kLockLimit; ++p) {
+            uint64_t at = paths[p];
+            for (int i = 0; i < kLockLimit && at != 0; ++i) {
+                const Flow g = flow(at);
+                if (g.stores) {
+                    if (!stops.push(g.next)) return false;
+                    break;
+                }
+                if (g.target != 0 && !paths.push(g.target)) return false;
+                at = g.next;
+            }
+        }
+        return !stops.empty();
+    }
+#endif
     if (f.locks) {
         uint64_t end = f.next;
         Flow g{};
