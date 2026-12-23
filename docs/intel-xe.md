@@ -932,6 +932,22 @@ clang++ -std=c++20 -O1 -o tmp/xegen gpu/drivers/intel-xe/gen/xegen.cc
 tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
 ```
 
+`gen/genxml.cc` writes the genxml state packers and the host test decode tables. Its targets are `gen120`
+(`xe_genxml.h`, namespace `fb::xe::gx`), `gen125` (`xe_genxml125.h`, `fb::xe::gx125`, Gfx12.5 DG2 and Meteor
+Lake, not used by the driver yet), `gen75` and `gen60` (`intel-gen6`). Each target packs the shared whitelist
+plus its own list. On Gfx12.5 that list adds `STATE_COMPUTE_MODE`, `CFE_STATE`, `COMPUTE_WALKER` and the
+mesh, task, BTD, CPS and slice hash state. The `MEDIA_*`, `GPGPU_WALKER` and `3DSTATE_PUSH_CONSTANT_ALLOC_PS`
+instructions are left out there, because `gen125.xml` excludes them. Struct fields declared one bit wider than
+their struct (`COMPUTE_WALKER` body `1216:0`) are clamped to the struct length, as Mesa packs them:
+
+```
+clang++ -std=c++20 -O1 -Wall -Wextra -o objs/genxml gpu/drivers/intel-xe/gen/genxml.cc
+objs/genxml /home/ai/src/mesa/src/intel/genxml gpu/drivers/intel-xe/xe_genxml125.h tmp/genxml/xe_genxml125_decode.h gen125
+```
+
+`tmp/genxml/build125.sh` regenerates it. It checks the header freestanding and compares all 144 packed items,
+with random field values, against Mesa's `gen125_pack.h` built from the same genxml tree.
+
 ## Open questions
 
 1. **Board / BIOS:** exact device ID, BAR2 size (ReBAR / Above-4G), and whether the host BIOS lets the card
