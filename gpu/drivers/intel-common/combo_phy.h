@@ -97,8 +97,8 @@ struct PllState {
 // The DPLL halves a 38.4 MHz reference itself (p.176)
 constexpr uint32_t pll_ref(uint32_t ref_khz) { return ref_khz == 38400 ? 19200 : ref_khz; }
 // The highest reference after that, 24 MHz: wrpll()'s (dco % ref) << 15 stays below 2^32 in kHz units
-inline constexpr uint32_t kPllRefMaxKhz = 24000;
-static_assert(uint64_t{kPllRefMaxKhz - 1} << 15 <= 0xffffffffu);
+inline constexpr uint32_t kDcoRefMaxKhz = 24000;
+static_assert(uint64_t{kDcoRefMaxKhz - 1} << 15 <= 0xffffffffu);
 
 // CFGCR0/1 of the fields; half_frac: display 12 halves the fraction at 38.4 MHz (i915 intel_dpll_mgr.c:2625-2636,
 // Display WA #22010492432)
@@ -147,7 +147,7 @@ inline bool wrpll(uint32_t port_clock, uint32_t ref_khz, bool half_frac, PllStat
     r.qdiv_mode = q != 1;
     // DCO / reference in 1/2^15 units, integer and fraction apart so 32 bits hold them
     const uint32_t ref = pll_ref(ref_khz);
-    if (!ref || ref > kPllRefMaxKhz) return false;
+    if (!ref || ref > kDcoRefMaxKhz) return false;
     r.dco_integer = best_dco / ref;
     r.dco_fraction = (best_dco % ref << 15) / ref;
     out = pll_encode(r, half_frac);
