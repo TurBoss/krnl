@@ -103,8 +103,8 @@ struct Key {
     bool two_side = false;
     // antialiased round points: alpha times the coverage from the point coordinate (kPipeRsPointSmooth)
     bool point_smooth = false;
-    // enabled clip distances: the program discards on the interpolated kClipDist inputs
-    uint8_t ucp_enables = 0;
+    // smooth lines drawn as quads: alpha times the coverage from generic varying aaline, -1 without (nir_lower_aaline_fs)
+    int16_t aaline = -1;
     // s and t wrap done in the program, the sampler clamps
     uint8_t tex_wrap[kNumSamplers][2] = {};
     float tex_lod_bias[kNumSamplers] = {}; // added in the TEX

@@ -5,7 +5,7 @@
 cd "$(dirname "$0")/../../../.." || exit 1
 out=objs/nvidia-tegra-gr3d
 d=gpu/drivers/nvidia-tegra
-gr3d="$d/gr3d_tex.cc $d/gr3d_job.cc $d/gr3d_prog.cc $d/gr3d_draw.cc $d/gr3d_pipe.cc"
+gr3d="$d/gr3d_tex.cc $d/gr3d_job.cc $d/gr3d_prog.cc $d/gr3d_draw.cc $d/gr3d_pipe.cc $d/gr3d_fallback.cc $d/fallback_geom.cc"
 mkdir -p $out/tmp || exit 1
 export TMPDIR=$PWD/$out/tmp
 # g++ -Wextra flags an enum conditional in user/common/ring_client.h (the clang builds take it)
