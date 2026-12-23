@@ -56,14 +56,10 @@ constexpr uint32_t kDrmCapVramBo     = 1u << 1; // VRAM-backed scanout/offscreen
 constexpr uint32_t kDrmCapPageFlip   = 1u << 2; // KMS page flip & damage present
 constexpr uint32_t kDrmCap2dAccel    = 1u << 3; // 2D command stream (fill, blit, text)
 constexpr uint32_t kDrmCap3dAccel    = 1u << 4; // 3D command stream (VirGL/Matrox)
-constexpr uint32_t kDrmCapDualTex    = 1u << 5; // Single-pass dual-TMU multitexture (Matrox G400/G450/G550)
-constexpr uint32_t kDrmCapWarp1      = 1u << 6; // Float-native single-TMU WARP (Matrox G200/G400/G450/G550)
-constexpr uint32_t kDrmCapTex16      = 1u << 7; // Hardware 16-bit textures (RGB565/ARGB4444/ARGB1555) + mipmaps
 constexpr uint32_t kDrmCapPipe       = 1u << 9;  // Programmable pipeline commands (0x0200+), software fallback included
 constexpr uint32_t kDrmCapPipeHw     = 1u << 10; // Programmable pipeline executed by the GPU
 constexpr uint32_t kDrmCapStencil    = 1u << 8; // Hardware 24-bit Z + 8-bit stencil (Matrox G400/G450/G550)
 constexpr uint32_t kDrmCapDepth24    = 1u << 11; // Hardware depth is 24-bit Z + 8-bit stencil only: 16-bit Z draws in software
-constexpr uint32_t kDrmCapTexAny     = 1u << 12; // Textured draws take any size (NPOT, below 8x8) and mirrored repeat
 constexpr uint32_t kDrmCapComposite  = 1u << 13; // 2D surfaces (kGemFlag2d), kComposite, kText and converting kBlit2d
 constexpr uint32_t kDrmCapCompositeHw= 1u << 14; // kComposite and kText execute on the GPU
 constexpr uint32_t kDrmCapHwScanout  = 1u << 15; // Can switch the displayed BO instead of copying to a fixed framebuffer
@@ -129,15 +125,6 @@ constexpr uint32_t kTexUseStorage = 1u << 3; // storage image (shader loads and 
 constexpr uint32_t kTexUseScanout = 1u << 4; // displayed
 constexpr uint32_t kTexUseAll     = (1u << 5) - 1;
 
-// kTexCopy flags
-constexpr uint32_t kTexCopyFlipY = 1u << 0; // destination row i takes source row sy + h - 1 - i (GL bottom-up reads)
-// Texel conversion to a GL texture base format (bits 8..10): RGB forces alpha 1, luminance and intensity replicate red
-constexpr uint32_t kTexCopyBaseShift = 8, kTexCopyBaseMask = 7u << kTexCopyBaseShift;
-enum : uint32_t {
-    kTexCopyBaseRgba, kTexCopyBaseRgb, kTexCopyBaseLum, kTexCopyBaseLumAlpha, kTexCopyBaseAlpha, kTexCopyBaseInt,
-    kTexCopyBaseRed, kTexCopyBaseRg,
-};
-
 // Page flip / Present flags (DrmReq::flags for kPageFlip, optional word 6 for GpuCmdOp::kPresent)
 constexpr uint32_t kPageFlipFlagVsync = 1u << 0; // Wait for VBLANK latch (tear/flicker-free double buffering)
 
@@ -161,44 +148,6 @@ constexpr uint32_t kReadPixelsRaw = 1u << 0;
 // kCsSubmit flags: DrmReq::handle holds the sum of DrmResetStatus counts the client knows. The answer is kErrReset when the
 // file's sum differs, so a submission whose answer is not read still tells of lost work.
 constexpr uint32_t kCsSubmitLosses = 1u << 0;
-
-// 3D pipeline state flags (GpuCmdOp::k3dSetState)
-constexpr uint32_t k3dStateDepthTest  = 1u << 0; // Enable Z depth test
-constexpr uint32_t k3dStateDepthWrite = 1u << 1; // Enable Z buffer write on pass
-constexpr uint32_t k3dStateBlend      = 1u << 2; // Enable alpha blending (SRC_ALPHA, 1-SRC_ALPHA)
-constexpr uint32_t k3dStateBlendAdd   = 1u << 3; // Additive blending (ONE, ONE) when k3dStateBlend is set
-constexpr uint32_t k3dStateScissor    = 1u << 4; // Enable scissor clip rectangle
-constexpr uint32_t k3dStateDepthLeq   = 1u << 5; // Use Z <= Zbuf (GL_LEQUAL) instead of Z < Zbuf (GL_LESS)
-constexpr uint32_t k3dStateAlphaTest    = 1u << 6;  // Discard fragments with alpha < 0.5 (GL_ALPHA_TEST)
-constexpr uint32_t k3dStateBlendMul     = 1u << 7;  // Multiplicative blend (DST_COLOR, ZERO) for lightmaps/multitexture
-constexpr uint32_t k3dStateTexFilterLin = 1u << 8;  // Bilinear texture filtering (GL_LINEAR vs GL_NEAREST)
-constexpr uint32_t k3dStateTexClampU    = 1u << 9;  // GL_CLAMP_TO_EDGE on U
-constexpr uint32_t k3dStateTexClampV    = 1u << 10; // GL_CLAMP_TO_EDGE on V
-constexpr uint32_t k3dStateTexMirrorU   = 1u << 11; // GL 1.4 GL_MIRRORED_REPEAT on U
-constexpr uint32_t k3dStateTexMirrorV   = 1u << 12; // GL 1.4 GL_MIRRORED_REPEAT on V
-constexpr uint32_t k3dStateBlendSrcCol  = 1u << 13; // Extended blend: (ONE_MINUS_DST_COLOR, ONE_MINUS_SRC_COLOR)
-constexpr uint32_t k3dStateBlendDstA    = 1u << 14; // Extended blend: (DST_ALPHA, ONE_MINUS_DST_ALPHA)
-constexpr uint32_t k3dStateDepthAlways  = 1u << 15; // GL_ALWAYS depth func
-constexpr uint32_t k3dStateDepthGeq     = 1u << 16; // GL_GEQUAL depth func
-constexpr uint32_t k3dStateDepthGt      = 1u << 17; // GL_GREATER depth func
-constexpr uint32_t k3dStateDepthEq      = 1u << 18; // GL_EQUAL depth func
-constexpr uint32_t k3dStateDepthNeq     = 1u << 19; // GL_NOTEQUAL depth func
-constexpr uint32_t k3dStateColorSum     = 1u << 20; // GL 1.4 GL_COLOR_SUM secondary specular color addition
-constexpr uint32_t k3dStateTexMod2x     = 1u << 21; // GL 1.3/1.4 GL_RGB_SCALE=2.0 (G400 TDualStage 2x modulate)
-constexpr uint32_t k3dStateTexAdd       = 1u << 22; // GL 1.3/1.4 GL_ADD texture env (G400 TDualStage add)
-constexpr uint32_t k3dStateTexMipmap    = 1u << 23; // Enable hardware mipmap minfilter on TMU0
-constexpr uint32_t k3dStateStencilTest  = 1u << 24; // Enable hardware 8-bit stencil test (GL_STENCIL_TEST)
-constexpr uint32_t k3dStateBlendMul2x   = 1u << 25; // Multiplicative 2x blend (DST_COLOR, SRC_COLOR)
-constexpr uint32_t k3dStateNoColorWrite = 1u << 26; // Disable color buffer writes (glColorMask(FALSE,...))
-
-// Stage-1 texture flags for GpuCmdOp::k3dDrawDualTexTrisZ / k3dDrawDualTexTrisF
-constexpr uint32_t kDualTex1Mod2x     = 1u << 0; // Stage 1 GL_RGB_SCALE=2.0 (2x overbright lightmap)
-constexpr uint32_t kDualTex1Add       = 1u << 1; // Stage 1 GL_ADD
-constexpr uint32_t kDualTex1Decal     = 1u << 2; // Stage 1 GL_DECAL (sky/fullbright alpha blend)
-constexpr uint32_t kDualTex1FilterLin = 1u << 3; // Stage 1 bilinear filtering
-constexpr uint32_t kDualTex1ClampU    = 1u << 4; // Stage 1 GL_CLAMP_TO_EDGE on U
-constexpr uint32_t kDualTex1ClampV    = 1u << 5; // Stage 1 GL_CLAMP_TO_EDGE on V
-constexpr uint32_t kDualTex1Mipmap    = 1u << 6; // Stage 1 hardware mipmap minfilter
 
 // Special GEM handle 0 always refers to the active CRTC scanout framebuffer.
 constexpr uint32_t kDrmHandleScanout = 0u;
@@ -283,30 +232,7 @@ enum class GpuCmdOp : uint16_t {
                             //  formats (fmts_2d), colour, clip x, y (i32), w, h, rectangles...], see "2D composition"
     kText         = 0x0006, // [hdr, dst, atlas, flags (kText*), formats (fmts_2d), clip x, y (i32), w, h,
                             //  cell size (w | h << 16), runs...], see "Batched text"
-    // 3D Engine (0x0100+, hardware Matrox G400 Gouraud / TMU textured / Z-buffer)
-    k3dClear        = 0x0100, // [hdr, dst_handle, rgb] (3 words)
-    k3dSetState     = 0x0101, // [hdr, zbuf_handle, state_flags] (3 words)
-    k3dDrawTris     = 0x0102, // [hdr, dst_handle, tri_count, GpuVertex3d[3*tri_count]...]
-    kTexUpload      = 0x0103, // [hdr, tex_handle, x, y, w, h, packed_argb8888_pixels...] (6+w*h words)
-    k3dDrawTexTris  = 0x0104, // [hdr, dst_handle, tex_handle, tri_count, GpuTexVertex3d[3*tri_count]...]
-    k3dClearDepth   = 0x0105, // [hdr, zbuf_handle, z16] (3 words)
-    k3dDrawTrisZ    = 0x0106, // [hdr, dst_handle, tri_count, GpuVertex3dZ[3*tri_count]...]
-    k3dDrawTexTrisZ = 0x0107, // [hdr, dst_handle, tex_handle, tri_count, GpuTexVertex3dZ[3*tri_count]...]
-    k3dSetScissor   = 0x0108, // [hdr, x, y, w, h] (5 words)
-    k3dCreateShader = 0x0109, // [hdr, shader_id, stage (0=VS,1=FS), tgsi_len, packed_tgsi...]
-    k3dBindShader       = 0x010A, // [hdr, stage (0=VS,1=FS), shader_id (0=default)] (3 words)
-    k3dDrawDualTexTrisZ = 0x010B, // [hdr, dst_h, tex0_h, tex1_h, tex1_flags, tri_cnt, GpuDualTexVertex3dZ[3*N]...]
-    k3dDrawTexTrisF     = 0x010C, // [hdr, dst_h, tex_h, tri_cnt, GpuWarpVtx1F[3*N]...] (float-native WARP)
-    k3dDrawDualTexTrisF = 0x010D, // [hdr, dst_h, tex0_h, tex1_h, tex1_flags, tri_cnt, GpuWarpVtx2F[3*N]...]
-    k3dSetAlphaFunc     = 0x010E, // [hdr, func (0=never..7=always), ref8 (0..255)] (3 words)
-    k3dSetFog           = 0x010F, // [hdr, enabled (0/1), rgb (0x00RRGGBB)] (3 words)
-    kTexUpload16        = 0x0110, // [hdr, tex_h, level, x, y, w, h, packed_u16_pixels...] (7 + ceil(w*h/2) words)
-    kTexUploadLevel     = 0x0111, // [hdr, tex_h, level, x, y, w, h, packed_argb8888...] (7 + w*h words)
-    k3dSetStencil       = 0x0112, // [hdr, func, ref, mask, writemask, sfail, zfail, zpass] (8 words)
-    k3dClearDepthStencil= 0x0113, // [hdr, zbuf_h, z24_s8, clear_mask (1=Z, 2=S, 3=both)] (4 words)
-    kTexCopy            = 0x0114, // [hdr, tex_h, level, dx, dy, src_h, sx, sy, w, h, flags (kTexCopy*)] (11 words)
-                                  // copies a colour surface rect (top-down rows) into a texture level
-    kTexGenMips         = 0x0115, // [hdr, tex_h] (2 words) rebuilds the texture's mip levels from level 0 (2x2 box)
+    // 0x0100-0x0115 were the removed triangle and texture commands
     // Programmable pipeline (0x0200+, kDrmCapPipe). Handles are GEM handles; shader ids are per client.
     // Floats are IEEE-754 single precision; state persists per client until changed.
     kPipeShaderCreate   = 0x0200, // [hdr, id, nbytes, gpu::shader wire module...]
@@ -917,69 +843,6 @@ struct PipeStreamDecl {
     uint32_t offset;
 };
 static_assert(sizeof(PipeStreamBuffer) == 16 && sizeof(PipeStreamDecl) == 12);
-
-struct alignas(4) GpuVertex3d {
-    int32_t  x;
-    int32_t  y;
-    uint32_t rgb; // 0x00RRGGBB
-};
-static_assert(sizeof(GpuVertex3d) == 12, "GpuVertex3d must be 12 bytes");
-
-struct alignas(4) GpuVertex3dZ {
-    int32_t  x;
-    int32_t  y;
-    int32_t  z;   // 16-bit depth 0..65535 (0 = near, 65535 = far)
-    uint32_t rgb; // 0x00RRGGBB
-};
-static_assert(sizeof(GpuVertex3dZ) == 16, "GpuVertex3dZ must be 16 bytes");
-
-struct alignas(4) GpuTexVertex3d {
-    int32_t  x;   // screen X (pixels)
-    int32_t  y;   // screen Y (pixels)
-    uint32_t rgb; // diffuse lighting modulation 0x00RRGGBB (0x00FFFFFF = unlit/full)
-    int32_t  u;   // normalized U in 16.16 fixed-point (65536 = 1.0)
-    int32_t  v;   // normalized V in 16.16 fixed-point (65536 = 1.0)
-    int32_t  q;   // perspective 1/w in 16.16 fixed-point (65536 = 1.0 affine)
-};
-static_assert(sizeof(GpuTexVertex3d) == 24, "GpuTexVertex3d must be 24 bytes");
-
-struct alignas(4) GpuTexVertex3dZ {
-    int32_t  x;   // screen X (pixels)
-    int32_t  y;   // screen Y (pixels)
-    int32_t  z;   // 16-bit depth 0..65535 (0 = near, 65535 = far)
-    uint32_t rgb; // diffuse lighting modulation 0x00RRGGBB (0x00FFFFFF = unlit/full)
-    int32_t  u;   // normalized U in 16.16 fixed-point (65536 = 1.0)
-    int32_t  v;   // normalized V in 16.16 fixed-point (65536 = 1.0)
-    int32_t  q;   // perspective 1/w in 16.16 fixed-point (65536 = 1.0 affine)
-};
-static_assert(sizeof(GpuTexVertex3dZ) == 28, "GpuTexVertex3dZ must be 28 bytes");
-
-struct alignas(4) GpuDualTexVertex3dZ {
-    int32_t  x;   // screen X (pixels)
-    int32_t  y;   // screen Y (pixels)
-    int32_t  z;   // 16-bit depth 0..65535 (0 = near, 65535 = far)
-    uint32_t rgb; // diffuse lighting modulation 0xAARRGGBB
-    int32_t  u0;  // TMU0 normalized U in 16.16 fixed-point
-    int32_t  v0;  // TMU0 normalized V in 16.16 fixed-point
-    int32_t  q;   // perspective 1/w in 16.16 fixed-point
-    int32_t  u1;  // TMU1 normalized U in 16.16 fixed-point
-    int32_t  v1;  // TMU1 normalized V in 16.16 fixed-point
-};
-static_assert(sizeof(GpuDualTexVertex3dZ) == 36, "GpuDualTexVertex3dZ must be 36 bytes");
-
-struct alignas(4) GpuWarpVtx1F {
-    float    x, y, z, rhw;
-    uint32_t color, specular;
-    float    u0, v0;
-};
-static_assert(sizeof(GpuWarpVtx1F) == 32, "GpuWarpVtx1F must be 32 bytes");
-
-struct alignas(4) GpuWarpVtx2F {
-    float    x, y, z, rhw;
-    uint32_t color, specular;
-    float    u0, v0, u1, v1;
-};
-static_assert(sizeof(GpuWarpVtx2F) == 40, "GpuWarpVtx2F must be 40 bytes");
 
 inline constexpr uint32_t gpu_cmd_hdr(GpuCmdOp op, uint16_t words) {
     return static_cast<uint32_t>(static_cast<uint16_t>(op)) |
