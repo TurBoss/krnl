@@ -1459,6 +1459,8 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_pata.o \
 	$(USER_DIR)/blk_f108_ata.o \
 	$(USER_DIR)/blk_floppy.o \
+	$(USER_DIR)/blk_floppy_isa.o \
+	$(USER_DIR)/blk_floppy_magicst2.o \
 	$(USER_DIR)/scsi_core.o \
 	$(USER_DIR)/scsi_virtio.o \
 	$(USER_DIR)/scsi_esp.o \
@@ -1534,7 +1536,15 @@ $(USER_DIR)/blk_f108_ata.o: blk/drivers/f108-ata/driver.cc blk/scsi/scsi.h $(BLK
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
-$(USER_DIR)/blk_floppy.o: blk/drivers/floppy/driver.cc $(BLK_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+$(USER_DIR)/blk_floppy.o: blk/drivers/floppy/driver.cc blk/drivers/floppy/fdc.h $(BLK_DRV_H) user/common/mem.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_floppy_isa.o: blk/drivers/floppy/isa.cc blk/drivers/floppy/fdc.h $(BLK_DRV_H) user/common/hwio.h user/common/mem.h user/common/read_all.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_floppy_magicst2.o: blk/drivers/floppy/magicst2.cc blk/drivers/floppy/fdc.h blk/drivers/magicst2_dma.h $(BLK_DRV_H) user/common/mem.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 

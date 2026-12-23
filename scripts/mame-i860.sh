@@ -4,6 +4,7 @@
 # I860_MAME: MAME binary; I860_MAME_DIR: directory with roms/ and the NVRAM that boots from disk
 # I860_RAM: 8M, 16M, 32M or 64M (default)
 # KRNL_SNAP="seconds ...": screen snapshots as PNG files in mame/snap/ next to the disk image
+# KRNL_FLOPPY="seconds:image;...": floppy disk inserted at that time, absolute path (see mame-i860.lua)
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 set -e

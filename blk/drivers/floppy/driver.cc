@@ -1,405 +1,473 @@
-// Legacy x86 ISA Floppy Disk Controller (82077AA / uPD765) block driver
+// Intel 82077 / NEC uPD765 floppy disk controller block driver
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/klog.h"
-#include "common/read_all.h"
-#include "drivers/blk_drv.h"
+#include "common/mem.h"
+#include "drivers/floppy/fdc.h"
 #include "usr/usr.h"
 
-// Supports standard PC primary FDC at 0x3F0 (IRQ 6, ISA DMA channel 2) with
-// CMOS drive type detection (360K, 720K, 1.2M, 1.44M, 2.88M).
+// The registers and the data transfer are those of the machine (FdcBus). The drive is a slot of the block
+// server: data rate, sector size, sides, sectors per track and double stepping are found out from each disk.
 
 namespace blk {
-
-#if defined(__x86_64__) || defined(__i386__)
 namespace {
 
-// Primary FDC I/O ports
-constexpr uint16_t kFdcDor  = 0x3F2u; // Digital Output Register
-constexpr uint16_t kFdcMsr  = 0x3F4u; // Main Status Register (R)
-constexpr uint16_t kFdcFifo = 0x3F5u; // Data FIFO (R/W)
-constexpr uint16_t kFdcCcr  = 0x3F7u; // Configuration Control Register (W)
+constexpr uint8_t kRegDor = 2u, kRegMsr = 4u, kRegFifo = 5u, kRegDir = 7u, kRegCcr = 7u;
 
-// MSR bits
-constexpr uint8_t kMsrRqm   = 0x80u; // Data register ready
-constexpr uint8_t kMsrDio   = 0x40u; // 1 = FDC->CPU, 0 = CPU->FDC
-constexpr uint8_t kMsrExm   = 0x20u; // Non-DMA execution phase
-constexpr uint8_t kMsrBusy  = 0x10u; // Command in progress
+constexpr uint8_t kMsrRqm = 0x80u, kMsrDio = 0x40u, kMsrExm = 0x20u;
+constexpr uint8_t kDorRun = 0x04u, kDorGate = 0x08u, kDorMotor0 = 0x10u;
+constexpr uint8_t kDirChanged = 0x80u;
 
-// DOR bits
-constexpr uint8_t kDorReset  = 0x04u; // 1 = normal, 0 = reset
-constexpr uint8_t kDorIrqDma = 0x08u; // Enable IRQ + DMA
-constexpr uint8_t kDorMotor0 = 0x10u; // Drive 0 motor on
+constexpr uint8_t kCmdSpecify = 0x03u, kCmdDriveStatus = 0x04u, kCmdWrite = 0x05u, kCmdRead = 0x06u;
+constexpr uint8_t kCmdRecalibrate = 0x07u, kCmdSenseInt = 0x08u, kCmdReadId = 0x0Au, kCmdSeek = 0x0Fu;
+constexpr uint8_t kCmdVersion = 0x10u, kCmdConfigure = 0x13u;
+constexpr uint8_t kCmdMfm = 0x40u, kCmdMultiTrack = 0x80u;
+constexpr uint8_t kVersionEnhanced = 0x90u;
+constexpr uint8_t kConfNoPoll = 0x10u; // FIFO on, no implied seek: the driver steps twice on 40 cylinder disks
 
-// FDC commands
-constexpr uint8_t kCmdSpecify     = 0x03u;
-constexpr uint8_t kCmdWriteData   = 0xC5u; // MT | MFM | Write
-constexpr uint8_t kCmdReadData    = 0xE6u; // MT | MFM | SK | Read
-constexpr uint8_t kCmdRecalibrate = 0x07u;
-constexpr uint8_t kCmdSenseInt    = 0x08u;
-constexpr uint8_t kCmdSeek        = 0x0Fu;
-constexpr uint8_t kCmdVersion     = 0x10u;
-constexpr uint8_t kCmdConfigure   = 0x13u;
+constexpr uint8_t kSt0Code = 0xC0u, kSt0Abnormal = 0x40u, kSt0Invalid = 0x80u, kSt0SeekEnd = 0x20u;
+constexpr uint8_t kSt1EndOfCyl = 0x80u, kSt1NotWritable = 0x02u;
+constexpr uint8_t kSt3Protected = 0x40u;
 
-// ISA 8-bit DMA controller ports (Channel 2 = Floppy)
-constexpr uint16_t kDmaCh2Addr  = 0x04u;
-constexpr uint16_t kDmaCh2Count = 0x05u;
-constexpr uint16_t kDmaMask     = 0x0Au;
-constexpr uint16_t kDmaMode     = 0x0Bu;
-constexpr uint16_t kDmaClearFf  = 0x0Cu;
-constexpr uint16_t kDmaCh2Page  = 0x81u;
+constexpr uint16_t kRateKbps[] = {500u, 300u, 250u, 1000u}; // by the value of CCR
+constexpr uint8_t  kRateOrder[] = {0u, 2u, 1u, 3u};
+constexpr uint8_t  kMinSizeCode = 2u, kMaxSizeCode = 5u; // 512 to 4096 bytes, as the block server takes
+constexpr uint32_t kIdOverhead = 62u; // bytes of ID field, gaps and marks around the data of an MFM sector
 
-constexpr uint64_t kIsaDmaLimit = 0x01000000ULL; // 16 MiB (24-bit ISA DMA)
+constexpr uint8_t  kNoCyl = 0xFFu;
+constexpr uint32_t kByteMs = 250u, kResetMs = 50u, kSeekMs = 3000u, kXferMs = 3000u;
+constexpr uint32_t kSpinUpMs = 400u;
+constexpr uint64_t kIdleUs = 3000000u, kPollUs = 2000000u;
+constexpr uint32_t kHeadUnloadMs = 240u, kHeadLoadMs = 20u; // at any data rate, as the firmware of the MAGIC Station II
 
-inline uint8_t inb(uint16_t port) {
-    uint8_t v = 0;
-    asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port));
-    return v;
-}
-inline void outb(uint16_t port, uint8_t v) {
-    asm volatile("outb %0, %1" : : "a"(v), "Nd"(port));
-}
-
-struct FloppyGeom {
-    uint16_t cyls;
-    uint8_t  heads;
-    uint8_t  spt;
-    uint8_t  gap3;
-    uint8_t  rate; // CCR value: 0=500kbps, 1=300kbps, 2=250kbps, 3=1Mbps
+struct Floppy {
+    BlkDev   base{};
+    FdcBus*  bus = nullptr;
+    uint8_t  drive = 0;
+    uint8_t  cur_cyl = kNoCyl; // of the drive
+    uint8_t  rate = 0;
+    uint8_t  size_code = 2u;
+    uint8_t  step = 1u; // steps of the drive per cylinder of the disk
+    uint8_t  heads = 0, spt = 0;
+    bool     motor_on = false;
+    bool     spin_due = false;
+    bool     changed = false;    // the disk was taken out
+    bool     unreadable = false; // the disk in the drive has no format that the driver reads
+    uint64_t last_use = 0, retry_at = 0;
 };
 
-bool geometry_for_cmos(uint8_t cmos_type, FloppyGeom* out) {
-    switch (cmos_type) {
-        case 1: *out = {40, 2, 9,  0x2Au, 2u}; return true; // 360 KB 5.25"
-        case 2: *out = {80, 2, 15, 0x1Bu, 0u}; return true; // 1.2 MB 5.25"
-        case 3: *out = {80, 2, 9,  0x2Au, 2u}; return true; // 720 KB 3.5"
-        case 4: *out = {80, 2, 18, 0x1Bu, 0u}; return true; // 1.44 MB 3.5"
-        case 5: *out = {80, 2, 36, 0x1Bu, 3u}; return true; // 2.88 MB 3.5"
-        default: return false;
+inline Floppy& of(BlkDev* dev) { return *reinterpret_cast<Floppy*>(dev); }
+inline uint8_t rd(Floppy& f, uint8_t reg) { return f.bus->rd(f.bus, reg); }
+inline void wr(Floppy& f, uint8_t reg, uint8_t v) { f.bus->wr(f.bus, reg, v); }
+
+bool put(Floppy& f, abi::IoRing& ring, uint8_t v) {
+    if (!wait_done(ring, nullptr, kByteMs, [&] { return (rd(f, kRegMsr) & (kMsrRqm | kMsrDio)) == kMsrRqm; })) return false;
+    wr(f, kRegFifo, v);
+    return true;
+}
+
+bool get(Floppy& f, abi::IoRing& ring, uint8_t* out) {
+    const uint8_t both = kMsrRqm | kMsrDio;
+    if (!wait_done(ring, nullptr, kByteMs, [&] { return (rd(f, kRegMsr) & both) == both; })) return false;
+    *out = rd(f, kRegFifo);
+    return true;
+}
+
+template <size_t N>
+bool command(Floppy& f, abi::IoRing& ring, const uint8_t (&bytes)[N]) {
+    for (uint8_t b : bytes) if (!put(f, ring, b)) return false;
+    return true;
+}
+
+template <size_t N>
+bool result(Floppy& f, abi::IoRing& ring, uint8_t (&out)[N]) {
+    for (uint8_t& b : out) if (!get(f, ring, &b)) return false;
+    return true;
+}
+
+void set_dor(Floppy& f) {
+    wr(f, kRegDor, static_cast<uint8_t>(kDorRun | (f.bus->dma_bytes ? kDorGate : 0u) | f.drive |
+                                        (f.motor_on ? kDorMotor0 << f.drive : 0u)));
+}
+
+void motor(Floppy& f, bool on) {
+    if (f.motor_on == on) return;
+    f.motor_on = on;
+    f.spin_due = on;
+    f.last_use = 0;
+    set_dor(f);
+}
+
+void spin_up(Floppy& f, abi::IoRing& ring) {
+    motor(f, true);
+    if (f.spin_due) usr::sleep_ms(ring, kSpinUpMs);
+    f.spin_due = false;
+}
+
+// The drive has to be selected, which the motor bit does.
+bool disk_changed(Floppy& f) {
+    if (rd(f, kRegDir) & kDirChanged) f.changed = true;
+    return f.changed;
+}
+
+// The times of SPECIFY count in units of the data rate.
+bool set_rate(Floppy& f, abi::IoRing& ring, uint8_t rate) {
+    const uint32_t kbps = kRateKbps[rate];
+    uint32_t steps = (f.bus->step_ms * kbps + 499u) / 500u;
+    if (steps > 16u) steps = 16u;
+    uint32_t unload = (kHeadUnloadMs * kbps / 500u + 15u) / 16u;
+    if (unload > 15u) unload = 15u;
+    uint32_t load = (kHeadLoadMs * kbps / 500u + 1u) / 2u;
+    if (load > 127u) load = 127u;
+    f.rate = rate;
+    wr(f, kRegCcr, rate);
+    const uint8_t cmd[] = {kCmdSpecify, static_cast<uint8_t>(((16u - steps) & 15u) << 4 | unload),
+                           static_cast<uint8_t>(load << 1 | (f.bus->dma_bytes ? 0u : 1u))};
+    return command(f, ring, cmd);
+}
+
+// Sleeps until the interrupt, or shortly without one; true if it came.
+bool pause(Floppy& f, abi::IoRing& ring) {
+    IrqLine& irq = f.base.irq;
+    if (!irq.usable()) {
+        usr::sleep_ms(ring, 1u);
+        return false;
     }
+    const abi::Sqe wait = usr::make_sqe(abi::OpCode::kIrqWait, irq.id, 0, 0, 20u, 0);
+    int32_t r;
+    while ((r = usr::ring_call(ring, wait)) == abi::kErrAgain) {}
+    if (r > 0) ++irq.wakeups;
+    if (r < 0) irq.missed = ~0u;
+    return r > 0;
 }
 
-struct FloppyDev {
-    BlkDev     base{};
-    FloppyGeom geom{};
-    uint32_t   total_sectors = 0;
-    uint8_t    drive = 0;
-    uint8_t    cur_cyl = 0xFFu;
-    bool       motor_on = false;
-    bool       use_dma = false;
-    DmaMem     dma{};
-};
-
-bool fdc_write_byte(abi::IoRing& ring, uint8_t val) {
-    const bool ready = wait_done(ring, nullptr, 250u, [&] {
-        return (inb(kFdcMsr) & (kMsrRqm | kMsrDio)) == kMsrRqm;
-    });
-    if (!ready) return false;
-    outb(kFdcFifo, val);
-    return true;
-}
-
-bool fdc_read_byte(abi::IoRing& ring, uint8_t* out) {
-    const bool ready = wait_done(ring, nullptr, 250u, [&] {
-        return (inb(kFdcMsr) & (kMsrRqm | kMsrDio)) == (kMsrRqm | kMsrDio);
-    });
-    if (!ready) return false;
-    *out = inb(kFdcFifo);
-    return true;
-}
-
-bool fdc_wait_irq(FloppyDev* f, abi::IoRing& ring, uint32_t ms) {
-    if (f->base.irq.usable()) {
-        const abi::Sqe wait = usr::make_sqe(abi::OpCode::kIrqWait, f->base.irq.id, 0, 0, ms, 0);
-        int32_t r;
-        while ((r = usr::ring_call(ring, wait)) == abi::kErrAgain) {}
-        if (r > 0) {
-            ++f->base.irq.wakeups;
-            f->base.irq.missed = 0;
-            return true;
+// SENSE INTERRUPT STATUS once a seek, a recalibration or the reset has ended; the controller answers
+// "invalid" as long as none has.
+bool sense(Floppy& f, abi::IoRing& ring, uint32_t ms, uint8_t* st0, uint8_t* pcn) {
+    Deadline limit(ring, ms);
+    for (;;) {
+        const bool woken = pause(f, ring);
+        if (!put(f, ring, kCmdSenseInt) || !get(f, ring, st0)) return false;
+        if (*st0 != kSt0Invalid) {
+            IrqLine& irq = f.base.irq;
+            if (irq.usable()) irq.missed = woken ? 0u : irq.missed + 1u;
+            return get(f, ring, pcn);
         }
-        if (r == 0) ++f->base.irq.missed;
-        if (r < 0) f->base.irq.missed = ~0u;
+        if (limit.passed()) return false;
+        usr::still_working(ring);
     }
-    // Polling fallback: wait for FDC to report RQM=1 (result ready) or not busy
-    return wait_done(ring, nullptr, ms, [&] {
-        const uint8_t msr = inb(kFdcMsr);
-        return (msr & kMsrRqm) != 0u && ((msr & kMsrDio) != 0u || (msr & kMsrBusy) == 0u);
-    });
 }
 
-bool fdc_sense_int(abi::IoRing& ring, uint8_t* st0, uint8_t* pcn) {
-    if (!fdc_write_byte(ring, kCmdSenseInt)) return false;
-    return fdc_read_byte(ring, st0) && fdc_read_byte(ring, pcn);
-}
-
-void fdc_motor(FloppyDev* f, abi::IoRing& ring, bool on) {
-    if (f->motor_on == on) return;
-    const uint8_t dor = static_cast<uint8_t>(kDorReset | (f->use_dma ? kDorIrqDma : 0u) | (f->drive & 3u) |
-                                             (on ? static_cast<uint8_t>(kDorMotor0 << (f->drive & 3u)) : 0u));
-    outb(kFdcDor, dor);
-    f->motor_on = on;
-    if (on) usr::sleep_ms(ring, 50u); // allow spindle spin-up
-}
-
-bool fdc_recalibrate(FloppyDev* f, abi::IoRing& ring) {
-    fdc_motor(f, ring, true);
+bool recalibrate(Floppy& f, abi::IoRing& ring) {
+    f.cur_cyl = kNoCyl;
+    // one command steps 77 or 79 times at most, a drive of 80 cylinders may need a second
     for (int attempt = 0; attempt < 2; ++attempt) {
-        if (!fdc_write_byte(ring, kCmdRecalibrate) || !fdc_write_byte(ring, f->drive)) return false;
-        (void)fdc_wait_irq(f, ring, 1500u);
+        const uint8_t cmd[] = {kCmdRecalibrate, f.drive};
         uint8_t st0 = 0, pcn = 0;
-        if (!fdc_sense_int(ring, &st0, &pcn)) return false;
-        if ((st0 & 0x20u) != 0u && pcn == 0u) {
-            f->cur_cyl = 0u;
+        if (!command(f, ring, cmd) || !sense(f, ring, kSeekMs, &st0, &pcn)) return false;
+        if ((st0 & (kSt0Code | kSt0SeekEnd)) == kSt0SeekEnd && pcn == 0u) {
+            f.cur_cyl = 0;
             return true;
         }
     }
     return false;
 }
 
-bool fdc_seek(FloppyDev* f, abi::IoRing& ring, uint8_t cyl, uint8_t head) {
-    if (f->cur_cyl == cyl) return true;
-    fdc_motor(f, ring, true);
-    if (!fdc_write_byte(ring, kCmdSeek) ||
-        !fdc_write_byte(ring, static_cast<uint8_t>((head << 2) | (f->drive & 3u))) ||
-        !fdc_write_byte(ring, cyl)) {
-        return false;
-    }
-    (void)fdc_wait_irq(f, ring, 1500u);
+bool seek(Floppy& f, abi::IoRing& ring, uint8_t cyl) {
+    if (f.cur_cyl == cyl) return true;
+    if (f.cur_cyl == kNoCyl && !recalibrate(f, ring)) return false;
+    const uint8_t cmd[] = {kCmdSeek, f.drive, cyl};
     uint8_t st0 = 0, pcn = 0;
-    if (!fdc_sense_int(ring, &st0, &pcn)) return false;
-    if ((st0 & 0x20u) == 0u || pcn != cyl) return false;
-    f->cur_cyl = cyl;
+    f.cur_cyl = kNoCyl;
+    if (!command(f, ring, cmd) || !sense(f, ring, kSeekMs, &st0, &pcn)) return false;
+    if ((st0 & (kSt0Code | kSt0SeekEnd)) != kSt0SeekEnd || pcn != cyl) return false;
+    f.cur_cyl = cyl;
     return true;
 }
 
-bool fdc_reset(FloppyDev* f, abi::IoRing& ring) {
-    outb(kFdcDor, 0x00u);
-    f->motor_on = false;
-    f->cur_cyl = 0xFFu;
-    usr::sleep_ms(ring, 5u);
-    outb(kFdcDor, static_cast<uint8_t>(kDorReset | (f->use_dma ? kDorIrqDma : 0u) | (f->drive & 3u)));
-    (void)fdc_wait_irq(f, ring, 1000u);
+// Leaves the motor on and the heads on cylinder 0; false without the controller or the drive.
+bool reset(Floppy& f, abi::IoRing& ring) {
+    wr(f, kRegDor, 0);
+    f.motor_on = false;
+    f.cur_cyl = kNoCyl;
+    usr::sleep_ms(ring, 2u);
+    set_dor(f);
+    // with drive polling on, the reset ends with an interrupt for each of the four drives
     for (int i = 0; i < 4; ++i) {
         uint8_t st0 = 0, pcn = 0;
-        (void)fdc_sense_int(ring, &st0, &pcn);
+        if (!sense(f, ring, kResetMs, &st0, &pcn)) break;
     }
-    outb(kFdcCcr, f->geom.rate);
-
-    // Check 82077AA version; enable implied seek + FIFO if supported
-    uint8_t ver = 0;
-    if (fdc_write_byte(ring, kCmdVersion) && fdc_read_byte(ring, &ver) && ver == 0x90u) {
-        (void)fdc_write_byte(ring, kCmdConfigure);
-        (void)fdc_write_byte(ring, 0x00u);
-        (void)fdc_write_byte(ring, 0x57u); // implied seek=1, FIFO enabled, poll disabled, threshold=8
-        (void)fdc_write_byte(ring, 0x00u);
+    uint8_t version = 0;
+    if (!put(f, ring, kCmdVersion) || !get(f, ring, &version)) return false;
+    if (version == kVersionEnhanced) {
+        const uint8_t threshold = f.bus->fifo_threshold ? f.bus->fifo_threshold : 1u;
+        const uint8_t cmd[] = {kCmdConfigure, 0, static_cast<uint8_t>(kConfNoPoll | ((threshold - 1u) & 15u)), 0};
+        if (!command(f, ring, cmd)) return false;
     }
+    if (!set_rate(f, ring, f.rate)) return false;
+    motor(f, true);
+    return recalibrate(f, ring);
+}
 
-    // SPECIFY: SRT=8ms (0x8), HUT=240ms (0xF), HLT=10ms (0x05), ND=0 (DMA) or ND=1 (PIO)
-    const uint8_t hlt_nd = static_cast<uint8_t>(0x0Au | (f->use_dma ? 0u : 1u));
-    if (!fdc_write_byte(ring, kCmdSpecify) || !fdc_write_byte(ring, 0x8Fu) || !fdc_write_byte(ring, hlt_nd)) {
+// Data phase without DMA: the bytes pass the FIFO until the controller enters the result phase.
+bool fifo_transfer(Floppy& f, abi::IoRing& ring, bool write, uint8_t* data, uint32_t bytes, uint32_t* moved) {
+    Deadline limit(ring, kXferMs);
+    uint32_t idle = 0;
+    for (;;) {
+        const uint8_t msr = rd(f, kRegMsr);
+        if (!(msr & kMsrRqm)) {
+            cpu_relax();
+            if ((++idle & 0xFFFu) == 0u && limit.passed()) return false;
+            continue;
+        }
+        if (!(msr & kMsrExm)) return true;
+        const bool room = data && *moved < bytes;
+        if (write) {
+            wr(f, kRegFifo, room ? data[*moved] : 0u);
+        } else {
+            const uint8_t v = rd(f, kRegFifo);
+            if (room) data[*moved] = v;
+        }
+        ++*moved;
+        idle = 0;
+    }
+}
+
+bool await_result(Floppy& f, abi::IoRing& ring) {
+    const uint8_t both = kMsrRqm | kMsrDio;
+    return wait_done(ring, &f.base.irq, kXferMs, [&] { return (rd(f, kRegMsr) & both) == both; });
+}
+
+struct Span {
+    uint8_t cyl, head, sec; // sec counts from 1
+    uint8_t last;           // sector that ends the transfer where no terminal count does
+    bool    both_sides;
+};
+
+// One READ DATA or WRITE DATA. `moved` counts the bytes that passed; a read without `data` drops them.
+// False if the controller did not complete the command: it has been reset then.
+bool transfer(Floppy& f, abi::IoRing& ring, bool write, const Span& at, uint8_t* data, uint32_t bytes,
+              uint32_t* moved, uint8_t (&st)[7]) {
+    FdcBus& bus = *f.bus;
+    *moved = 0;
+    if (!seek(f, ring, static_cast<uint8_t>(at.cyl * f.step))) {
+        (void)reset(f, ring);
         return false;
     }
-    return fdc_recalibrate(f, ring);
+    if (bus.dma_bytes) bus.dma_start(&bus, write, data, bytes);
+    const uint8_t gap = f.spt >= 15u ? 0x1Bu : 0x2Au;
+    const uint8_t cmd[] = {static_cast<uint8_t>((write ? kCmdWrite : kCmdRead) | kCmdMfm | (at.both_sides ? kCmdMultiTrack : 0u)),
+                           static_cast<uint8_t>(at.head << 2 | f.drive), at.cyl, at.head, at.sec, f.size_code, at.last, gap, 0xFFu};
+    bool done = command(f, ring, cmd);
+    if (done) done = bus.dma_bytes ? await_result(f, ring) : fifo_transfer(f, ring, write, data, bytes, moved);
+    if (bus.dma_bytes) *moved = bus.dma_end(&bus, write, data, bytes);
+    if (done) done = result(f, ring, st);
+    if (!done) (void)reset(f, ring);
+    return done;
 }
 
-void fdc_program_dma(uint32_t pa, uint16_t bytes, bool is_write) {
-    const uint16_t count = static_cast<uint16_t>(bytes - 1u);
-    outb(kDmaMask, 0x06u); // Mask channel 2 (0x04 | 2)
-    outb(kDmaClearFf, 0xFFu);
-    // Single transfer, address increment, non-auto-init: 0x46 = write-to-RAM (floppy read), 0x4A = read-from-RAM (floppy write)
-    outb(kDmaMode, is_write ? 0x4Au : 0x46u);
-    outb(kDmaCh2Page, static_cast<uint8_t>((pa >> 16) & 0xFFu));
-    outb(kDmaCh2Addr, static_cast<uint8_t>(pa & 0xFFu));
-    outb(kDmaCh2Addr, static_cast<uint8_t>((pa >> 8) & 0xFFu));
-    outb(kDmaClearFf, 0xFFu);
-    outb(kDmaCh2Count, static_cast<uint8_t>(count & 0xFFu));
-    outb(kDmaCh2Count, static_cast<uint8_t>((count >> 8) & 0xFFu));
-    outb(kDmaMask, 0x02u); // Unmask channel 2
+// Without a terminal count the command runs into the end of the track, which is its normal end then.
+bool completed(const Floppy& f, const uint8_t (&st)[7]) {
+    if ((st[0] & kSt0Code) == 0u) return true;
+    return !f.bus->dma_bytes && (st[0] & kSt0Code) == kSt0Abnormal && st[1] == kSt1EndOfCyl && st[2] == 0u;
 }
 
-bool fdc_rw_one(FloppyDev* f, abi::IoRing& ring, uint64_t lba, bool is_write, uint8_t* buf) {
-    if (lba >= f->total_sectors) return false;
-    const uint32_t spt = f->geom.spt;
-    const uint32_t heads = f->geom.heads;
-    const uint8_t cyl  = static_cast<uint8_t>(lba / (heads * spt));
-    const uint8_t head = static_cast<uint8_t>((lba / spt) % heads);
-    const uint8_t sec  = static_cast<uint8_t>((lba % spt) + 1u);
+bool read_id(Floppy& f, abi::IoRing& ring, uint8_t head, uint8_t (&id)[4]) {
+    const uint8_t cmd[] = {static_cast<uint8_t>(kCmdReadId | kCmdMfm), static_cast<uint8_t>(head << 2 | f.drive)};
+    uint8_t st[7]{};
+    if (!command(f, ring, cmd) || !await_result(f, ring) || !result(f, ring, st)) {
+        (void)reset(f, ring);
+        return false;
+    }
+    for (int i = 0; i < 4; ++i) id[i] = st[3 + i];
+    return (st[0] & kSt0Code) == 0u;
+}
 
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        if (attempt > 0) (void)fdc_recalibrate(f, ring);
-        fdc_motor(f, ring, true);
-        if (!fdc_seek(f, ring, cyl, head)) continue;
+bool sector_exists(Floppy& f, abi::IoRing& ring, uint8_t sec) {
+    uint32_t moved = 0;
+    uint8_t st[7]{};
+    const Span at{0, 0, sec, sec, false};
+    const uint32_t bytes = 128u << f.size_code;
+    return transfer(f, ring, false, at, nullptr, bytes, &moved, st) && completed(f, st) && moved >= bytes;
+}
 
-        if (f->use_dma) {
-            if (is_write && buf) __builtin_memcpy(reinterpret_cast<void*>(f->dma.va), buf, 512u);
-            fdc_program_dma(static_cast<uint32_t>(f->dma.pa), 512u, is_write);
-            blk_mb();
+bool rw(Floppy& f, abi::IoRing& ring, bool write, uint64_t lba, uint8_t* buf, size_t len) {
+    const uint32_t ss = f.base.sector_size;
+    if (!buf || !len || len % ss || f.changed || !f.spt) return false;
+    spin_up(f, ring);
+    if (disk_changed(f)) return false;
+    const uint32_t dma_bytes = f.bus->dma_bytes;
+    const uint32_t per_cyl = static_cast<uint32_t>(f.heads) * f.spt;
+    while (len) {
+        if (lba >= f.base.sectors) return false;
+        const uint32_t in_cyl = static_cast<uint32_t>(lba % per_cyl), sec0 = in_cyl % f.spt;
+        // DMA ends a transfer anywhere, also on the second side; the FIFO only at a sector named in the command
+        uint32_t n = dma_bytes ? per_cyl - in_cyl : f.spt - sec0;
+        if (n > len / ss) n = static_cast<uint32_t>(len / ss);
+        if (dma_bytes && n > dma_bytes / ss) n = dma_bytes / ss;
+        const uint32_t bytes = n * ss;
+        const Span at{static_cast<uint8_t>(lba / per_cyl), static_cast<uint8_t>(in_cyl / f.spt), static_cast<uint8_t>(sec0 + 1u),
+                      static_cast<uint8_t>(dma_bytes ? f.spt : sec0 + n), dma_bytes != 0u && f.heads == 2u};
+        bool ok = false;
+        for (int attempt = 0; attempt < 3 && !ok; ++attempt) {
+            if (attempt && (disk_changed(f) || !recalibrate(f, ring))) break;
+            uint32_t moved = 0;
+            uint8_t st[7]{};
+            if (!transfer(f, ring, write, at, buf, bytes, &moved, st)) continue;
+            if (st[1] & kSt1NotWritable) return false;
+            ok = completed(f, st) && moved >= bytes;
         }
+        if (!ok) return false;
+        lba += n;
+        buf += bytes;
+        len -= bytes;
+    }
+    f.last_use = usr::clock_us(ring);
+    return true;
+}
 
-        const uint8_t cmd = is_write ? kCmdWriteData : kCmdReadData;
-        const bool sent =
-            fdc_write_byte(ring, cmd) &&
-            fdc_write_byte(ring, static_cast<uint8_t>((head << 2) | (f->drive & 3u))) &&
-            fdc_write_byte(ring, cyl) &&
-            fdc_write_byte(ring, head) &&
-            fdc_write_byte(ring, sec) &&
-            fdc_write_byte(ring, 2u) && // 512 bytes/sector
-            fdc_write_byte(ring, f->geom.spt) &&
-            fdc_write_byte(ring, f->geom.gap3) &&
-            fdc_write_byte(ring, 0xFFu);
-        if (!sent) continue;
+bool floppy_read(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out, size_t len) {
+    return rw(of(self), ring, false, sector, reinterpret_cast<uint8_t*>(out), len);
+}
 
-        if (f->use_dma) {
-            (void)fdc_wait_irq(f, ring, 2000u);
-        } else {
-            // Non-DMA PIO transfer: transfer 512 bytes while MSR.EXM is set
-            bool pio_ok = true;
-            for (size_t b = 0; b < 512u; ++b) {
-                uint8_t msr = 0;
-                const bool ready = wait_done(ring, nullptr, 500u, [&] {
-                    msr = inb(kFdcMsr);
-                    return (msr & kMsrRqm) != 0u;
-                });
-                if (!ready || (msr & kMsrExm) == 0u) {
-                    pio_ok = false;
-                    break;
-                }
-                if (is_write) {
-                    outb(kFdcFifo, buf ? buf[b] : 0u);
-                } else {
-                    const uint8_t v = inb(kFdcFifo);
-                    if (buf) buf[b] = v;
-                }
-            }
-            if (!pio_ok) continue;
+bool floppy_write(BlkDev* self, abi::IoRing& ring, uint64_t sector, const char* in, size_t len) {
+    return rw(of(self), ring, true, sector, const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(in)), len);
+}
+
+// Examines the disk in the drive: the data rate and sector size of an ID field, then the layout.
+bool identify(Floppy& f, abi::IoRing& ring) {
+    spin_up(f, ring);
+    if (!recalibrate(f, ring)) return false;
+    f.step = 1u;
+    uint8_t id[4]{};
+    bool found = false;
+    for (uint8_t rate : kRateOrder) {
+        if (!set_rate(f, ring, rate)) return false;
+        if ((found = read_id(f, ring, 0, id))) break;
+    }
+    if (!found || id[3] < kMinSizeCode || id[3] > kMaxSizeCode) return false;
+    f.size_code = id[3];
+    const uint32_t ss = 128u << f.size_code;
+
+    // a disk of 40 cylinders in a drive of 80 has its cylinder 1 two steps in
+    uint8_t inner[4]{}, side[4]{};
+    if (seek(f, ring, 2u) && read_id(f, ring, 0, inner) && inner[0] == 1u) f.step = 2u;
+    if (!seek(f, ring, 0)) return false;
+    f.heads = read_id(f, ring, 1u, side) && side[1] == 1u ? 2u : 1u;
+
+    // the sectors of a track are numbered from 1: the last one that exists, searched below what fits at this rate
+    const uint32_t track_bytes = kRateKbps[f.rate] * 1000u / 8u / 5u;
+    uint32_t lo = 1u, hi = track_bytes / (ss + kIdOverhead) + 2u;
+    f.spt = 1u; // selects the gap length of the search
+    if (!sector_exists(f, ring, 1u)) return false;
+    while (hi - lo > 1u) {
+        const uint32_t mid = (lo + hi) / 2u;
+        if (sector_exists(f, ring, static_cast<uint8_t>(mid))) lo = mid;
+        else hi = mid;
+        if (disk_changed(f)) return false;
+    }
+    f.spt = static_cast<uint8_t>(lo);
+
+    const uint8_t cmd[] = {kCmdDriveStatus, f.drive};
+    uint8_t st3 = 0;
+    if (!command(f, ring, cmd) || !get(f, ring, &st3)) return false;
+    const bool read_only = (st3 & kSt3Protected) != 0u;
+
+    const uint32_t cyls = f.bus->cylinders / f.step, per_cyl = static_cast<uint32_t>(f.heads) * f.spt;
+    const uint32_t most = f.bus->dma_bytes ? f.bus->dma_bytes / ss : f.spt;
+    f.base.sector_size = ss;
+    f.base.sectors = static_cast<uint64_t>(cyls) * per_cyl;
+    f.base.max_copy_bytes = (most && most < per_cyl ? most : per_cyl) * ss;
+    f.base.max_dma_bytes = ss;
+    f.base.write_sector = read_only ? nullptr : floppy_write;
+    usr::KlogLine(ring).s("floppy: ").u(static_cast<uint32_t>(f.base.sectors * ss / 1024u)).s(" KB, ").u(cyls).s(" cylinders, ")
+        .u(f.heads).s(" heads, ").u(f.spt).s(" sectors of ").u(ss).s(" B, ").u(kRateKbps[f.rate]).s(" kbit/s")
+        .s(read_only ? ", write protected" : "");
+    return true;
+}
+
+// The signal is only seen with the drive selected, so a look starts the motor; media_ready() stops it.
+bool floppy_media_changed(BlkDev* self) {
+    Floppy& f = of(self);
+    motor(f, true);
+    return disk_changed(f);
+}
+
+bool floppy_media_ready(BlkDev* self, abi::IoRing& ring, bool online) {
+    Floppy& f = of(self);
+    const uint64_t now = usr::clock_us(ring);
+    if (online) {
+        if (f.motor_on) {
+            if (!f.last_use) f.last_use = now;
+            if (!disk_changed(f) && now - f.last_use >= kIdleUs) motor(f, false);
         }
-
-        uint8_t res[7]{};
-        bool got_res = true;
-        for (int i = 0; i < 7; ++i) {
-            if (!fdc_read_byte(ring, &res[i])) {
-                got_res = false;
-                break;
-            }
-        }
-        blk_mb();
-        if (got_res && (res[0] & 0xC0u) == 0u) {
-            if (f->use_dma && !is_write && buf) {
-                __builtin_memcpy(buf, reinterpret_cast<const void*>(f->dma.va), 512u);
-            }
+        if (!f.changed) return true;
+        motor(f, false);
+        f.retry_at = 0;
+        return false;
+    }
+    if (now < f.retry_at) return false;
+    f.retry_at = now + kPollUs;
+    motor(f, true);
+    bool present = !(rd(f, kRegDir) & kDirChanged);
+    if (!present) {
+        // the drive drops the signal at a step with a disk in it
+        f.unreadable = false;
+        if (seek(f, ring, f.cur_cyl == 0u ? 1u : 0u)) present = !(rd(f, kRegDir) & kDirChanged);
+        else (void)reset(f, ring);
+    }
+    if (present && !f.unreadable) {
+        f.changed = false;
+        if (identify(f, ring) && !disk_changed(f)) {
+            f.last_use = usr::clock_us(ring);
             return true;
         }
+        f.unreadable = !f.changed;
+        if (f.unreadable) usr::KlogLine(ring).s("floppy: no format found on the disk");
+        f.changed = true;
     }
+    motor(f, false);
     return false;
-}
-
-bool floppy_read(BlkDev* self, abi::IoRing& ring, uint64_t sector, char* out_buf, size_t len) {
-    auto* f = reinterpret_cast<FloppyDev*>(self);
-    if (!out_buf || len == 0 || (len & 511u) != 0) return false;
-    const size_t nsec = len / 512u;
-    for (size_t i = 0; i < nsec; ++i) {
-        if (!fdc_rw_one(f, ring, sector + i, false, reinterpret_cast<uint8_t*>(out_buf + i * 512u))) return false;
-    }
-    return true;
-}
-
-bool floppy_write(BlkDev* self, abi::IoRing& ring, uint64_t sector, const char* in_buf, size_t len) {
-    auto* f = reinterpret_cast<FloppyDev*>(self);
-    if (!in_buf || len == 0 || (len & 511u) != 0) return false;
-    const size_t nsec = len / 512u;
-    for (size_t i = 0; i < nsec; ++i) {
-        if (!fdc_rw_one(f, ring, sector + i, true, const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(in_buf + i * 512u)))) return false;
-    }
-    return true;
 }
 
 void floppy_release(BlkDev* self, abi::IoRing& ring) {
-    auto* f = reinterpret_cast<FloppyDev*>(self);
-    fdc_motor(f, ring, false);
-    f->dma.free(ring);
-    usr::free(f);
-}
-
-bool isa_has_fdc(abi::IoRing& ring) {
-    usr::Vec<char> isa;
-    if (!usr::read_all(ring, "/dev/isa", isa) || isa.size() < 9u) return false;
-    const char* p = isa.data();
-    const size_t n = isa.size();
-    for (size_t i = 0; i + 7u <= n; ++i) {
-        if (__builtin_memcmp(p + i, "PNP0700", 7) == 0) return true;
-        if (i + 9u <= n && __builtin_memcmp(p + i, "fdc-82077", 9) == 0) return true;
+    Floppy& f = of(self);
+    if (f.bus) {
+        if (f.bus->rd) motor(f, false);
+        if (f.bus->release) f.bus->release(f.bus, ring);
     }
-    return false;
+    usr::destroy(&f);
 }
 
 } // namespace
 
-BlkDev* probe_floppy_isa(abi::IoRing& ring) {
-    if (!isa_has_fdc(ring)) return nullptr;
-
-    // Request x86 I/O port privilege via TSS I/O bitmap
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, 5, 242)) != 0) return nullptr;
-
-    // Quick bus presence check before claiming IRQ or resetting controller
-    if (inb(kFdcMsr) == 0xFFu) return nullptr;
-
-    FloppyGeom geom{};
-    (void)geometry_for_cmos(4u, &geom); // Default 1.44 MB 3.5" (80x2x18)
-
+BlkDev* attach_floppy(abi::IoRing& ring, FdcBus* bus, uint8_t drive) {
     usr::init_heap(&ring);
-    auto* f = static_cast<FloppyDev*>(usr::malloc(sizeof(FloppyDev)));
-    if (!f) return nullptr;
-    new (f) FloppyDev{};
-    f->geom = geom;
-    f->drive = 0u;
-    f->total_sectors = static_cast<uint32_t>(geom.cyls) * geom.heads * geom.spt;
-
-    // Try to allocate a 24-bit (<16 MiB) ISA DMA buffer; fall back to FDC Non-DMA PIO if low RAM is full
-    uint64_t dma_va64 = 0, dma_pa64 = 0;
-    abi::Sqe dsq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, 4096u, abi::kDmaIsa, 101);
-    dsq.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa64);
-    dsq.aux[1] = reinterpret_cast<uintptr_t>(&dma_va64);
-    if (usr::ring_call(ring, dsq) == 0 && dma_pa64 != 0 && dma_va64 != 0 &&
-        dma_pa64 + 4096u <= kIsaDmaLimit &&
-        ((dma_pa64 ^ (dma_pa64 + 511u)) & ~0xFFFFULL) == 0ULL) {
-        f->dma.va = static_cast<uintptr_t>(dma_va64);
-        f->dma.pa = dma_pa64;
-        f->dma.bytes = 4096u;
-        f->use_dma = true;
-    } else if (dma_va64) {
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kUnmap, 0, static_cast<uintptr_t>(dma_va64), 4096u, 0, 101));
+    Floppy* f = usr::make<Floppy>();
+    if (!f) {
+        if (bus->release) bus->release(bus, ring);
+        return nullptr;
     }
-
-    f->base.name = "floppy-fdc";
-    f->base.max_dma_bytes = 512u;
-    f->base.max_copy_bytes = 512u;
+    f->bus = bus;
+    f->drive = drive & 3u;
+    f->changed = true;
+    f->base.name = "floppy";
     f->base.dma32 = true;
     f->base.read_sector = floppy_read;
-    f->base.write_sector = floppy_write;
+    f->base.media_changed = floppy_media_changed;
+    f->base.media_ready = floppy_media_ready;
     f->base.release = floppy_release;
-    if (f->use_dma) f->base.irq.claim(ring, 6u);
-
-    if (!fdc_reset(f, ring)) {
+    // without DMA the controller interrupts for every byte of the data phase
+    if (bus->dma_bytes) f->base.irq.claim(ring, bus->irq);
+    if (!reset(*f, ring)) {
         floppy_release(&f->base, ring);
         return nullptr;
     }
-    // Verify media is actually present by reading sector 0 (avoids attaching an empty drive)
-    uint8_t sec0[512]{};
-    if (!fdc_rw_one(f, ring, 0u, false, sec0)) {
-        floppy_release(&f->base, ring);
-        return nullptr;
-    }
-    // Keep motor off while idle after successful probe
-    fdc_motor(f, ring, false);
+    motor(*f, false);
+    usr::KlogLine(ring).s("floppy: drive ").u(f->drive).s(bus->dma_bytes ? ", DMA" : ", FIFO transfers")
+        .s(f->base.irq.id ? "" : ", polled");
     return &f->base;
 }
-
-#else
-
-BlkDev* probe_floppy_isa(abi::IoRing&) { return nullptr; }
-
-#endif
 
 } // namespace blk

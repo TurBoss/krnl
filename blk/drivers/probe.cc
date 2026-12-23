@@ -159,6 +159,7 @@ bool probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
             else if (dev.kind == abi::kPlatformM2Scsi) (void)f.add(scsi::probe_m2_scsi(ring, dev), kNoPci);
             else if (dev.kind == abi::kPlatformX68kSpc) (void)f.add(scsi::probe_x68k_spc(ring, dev), kNoPci);
             else if (dev.kind == abi::kPlatformMagicst2Scsi) (void)f.add(scsi::probe_magicst2_wd33c93(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformMagicst2Fdc) (void)f.add(probe_floppy_magicst2(ring, dev), kNoPci);
             else if (dev.kind == abi::kPlatformF108Ata) (void)f.add(probe_f108_ata(ring, dev), kNoPci);
             return true;
         });

@@ -210,6 +210,7 @@ void probe_ciss(abi::IoRing& ring, const abi::PciDevInfo& p, usr::Vec<BlkDev*>& 
 BlkDev* probe_pata_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_f108_ata(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 BlkDev* probe_floppy_isa(abi::IoRing& ring);
+BlkDev* probe_floppy_magicst2(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 
 // Disks of the USB service (USB Attached SCSI or Bulk-Only). Waits up to `wait_ms` for the service, false without it.
 bool usb_disks_attach(abi::IoRing& ring, uint32_t wait_ms);
