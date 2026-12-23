@@ -2470,6 +2470,7 @@ RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
 SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc impact_ge impact_ge_fw impact_3d impact_tex
 SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS))
 
+MALI_VALHALL_OBJS := $(patsubst %,$(USER_DIR)/fb_mali_valhall_%.o,driver device)
 SUN_FFB_OBJS := $(patsubst %,$(USER_DIR)/fb_sun_ffb_%.o,driver ffb_2d ffb_display ffb_3d ffb_fog afb)
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
@@ -2481,6 +2482,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_mali400.o \
 	$(USER_DIR)/fb_mali400_mali_render.o \
 	$(USER_DIR)/fb_mali_bifrost.o \
+	$(MALI_VALHALL_OBJS) \
 	$(USER_DIR)/fb_pvr_rogue.o \
 	$(USER_DIR)/fb_pvr_rogue_boot.o \
 	$(USER_DIR)/fb_pvr_rogue_rt.o \
@@ -2773,6 +2775,10 @@ $(USER_DIR)/fb_mali400_%.o: gpu/drivers/mali-400/%.cc $(MALI400_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_mali_bifrost.o: gpu/drivers/mali-bifrost/driver.cc gpu/drivers/mali-bifrost/bifrost_regs.h $(wildcard gpu/drivers/mali-common/*.h) gpu/drivers/common/raster.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_mali_valhall_%.o: gpu/drivers/mali-valhall/%.cc $(wildcard gpu/drivers/mali-valhall/*.h) $(wildcard gpu/drivers/mali-common/*.h) gpu/drivers/common/firmware.h gpu/core/util/range_heap.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

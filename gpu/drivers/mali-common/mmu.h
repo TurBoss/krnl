@@ -14,8 +14,11 @@ namespace fb::mali_common {
 constexpr uint64_t kPteValid      = 3u; // a table at levels 0 to 2, a page at level 3
 constexpr uint64_t pte_attr_index(uint32_t n) { return uint64_t(n & 7u) << 2; }
 constexpr uint64_t kPteUnpriv     = 1ull << 6;
+constexpr uint64_t kPteReadOnly   = 1ull << 7;
+constexpr uint64_t kPteShOuter    = 2ull << 8;
 constexpr uint64_t kPteShInner    = 3ull << 8;
 constexpr uint64_t kPteAccess     = 1ull << 10;
+constexpr uint64_t kPteNoExec     = 3ull << 53; // PXN and UXN
 constexpr uint64_t kPteAddrMask   = 0x0000FFFFFFFFF000ull;
 constexpr uint64_t kPageBytes     = 4096u;
 
@@ -53,6 +56,21 @@ public:
         for (uint64_t off = 0; off < bytes; off += kPageBytes)
             if (!set(va + off, ((pa + off) & kPteAddrMask) | attrs | kPteValid)) return false;
         return true;
+    }
+
+    // count pages, each from its own bus address, from va on
+    bool map_pages(uint64_t va, const uint64_t* pa, size_t count, uint64_t attrs) {
+        if ((va & (kPageBytes - 1)) || !in_range(va, uint64_t(count) * kPageBytes)) return false;
+        for (size_t i = 0; i < count; ++i)
+            if ((pa[i] & (kPageBytes - 1)) || !set(va + i * kPageBytes, (pa[i] & kPteAddrMask) | attrs | kPteValid))
+                return false;
+        return true;
+    }
+
+    // Clears the entries; the GPU sees it after a flush of the range (lock, FLUSH_PT or FLUSH_MEM, unlock).
+    void unmap(uint64_t va, uint64_t bytes) {
+        for (uint64_t off = 0; off < bytes; off += kPageBytes)
+            if (uint64_t* e = find(va + off)) *e = 0;
     }
 
     void destroy() {
@@ -103,6 +121,13 @@ private:
         usr::free(n);
     }
 
+    uint64_t* find(uint64_t va) const {
+        if (!root_ || va >> kVaBits) return nullptr;
+        const Node* n = root_;
+        for (uint32_t level = 0; level < 3 && n; ++level) n = n->child[index(va, level)];
+        return n ? n->page.cpu + index(va, 3) : nullptr;
+    }
+
     uint64_t* leaf(uint64_t va) {
         Node* n = root_;
         for (uint32_t level = 0; level < 3; ++level) {
@@ -131,6 +156,15 @@ private:
     void* ctx_ = nullptr;
     size_t pages_ = 0;
 };
+
+// AS_LOCKADDR: the naturally aligned power-of-two block of at least 32 KiB around [start, start + bytes)
+inline uint64_t lock_region(uint64_t start, uint64_t bytes) {
+    if (!bytes) return 0;
+    const uint64_t diff = start ^ (start + bytes - 1);
+    uint32_t log2 = diff ? 64u - uint32_t(__builtin_clzll(diff)) : 0u;
+    if (log2 < 15u) log2 = 15u;
+    return (start & ~((1ull << log2) - 1)) | (log2 - 1u);
+}
 
 // Translation registers of an address space; they take effect with AS_COMMAND_UPDATE.
 inline void as_setup(const Mmio& m, uint32_t as, uint64_t transtab, uint64_t memattr, uint64_t transcfg) {

@@ -1,4 +1,4 @@
-// Host test of the Mali page table builder against an independent table walk
+// Host test of the Mali page table builder against an independent table walk, and of the lock region encoding
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,6 +6,7 @@
 #include "drivers/mali-common/mmu.h"
 
 #include <map>
+#include <random>
 
 namespace mc = fb::mali_common;
 
@@ -87,6 +88,48 @@ void four_levels() {
     CHECK(pool.released == n && pool.pages.empty());
 }
 
+void pages_and_unmap() {
+    Pool pool;
+    mc::PageTable pt;
+    CHECK(pt.init(Pool::alloc, Pool::release, &pool));
+    const uint64_t va = 0x7FFFFFC000ull; // over a 512 GiB boundary
+    const uint64_t list[8] = {0x5000, 0x123456000ull, 0xFFFFF000ull, 0x7000, 0x1000, 0x2000, 0xABC000, 0x3000};
+    constexpr uint64_t ro = kAttrs | mc::kPteReadOnly | mc::kPteNoExec;
+    CHECK(pt.map_pages(va, list, 8, ro));
+    bool ok = true;
+    for (unsigned i = 0; i < 8; ++i) ok &= pool.walk(pt.root_bus(), va + i * 4096u) == (list[i] | ro | 3u);
+    CHECK(ok && pt.table_pages() == 7);
+    const uint64_t odd[1] = {0x1234};
+    CHECK(!pt.map_pages(0, odd, 1, kAttrs));
+    CHECK(!pt.map_pages((1ull << 48) - 4096u, list, 2, kAttrs));
+    pt.unmap(va + 4096, 8192);
+    CHECK(pool.walk(pt.root_bus(), va + 4096) == 0 && pool.walk(pt.root_bus(), va + 8192) == 0);
+    CHECK(pool.walk(pt.root_bus(), va) != 0 && pool.walk(pt.root_bus(), va + 12288) != 0);
+    pt.unmap(0x100000000000ull, 4096); // nothing mapped there
+}
+
+void lock_regions() {
+    CHECK(mc::lock_region(0x1000, 0x1000) == 14);                      // 32 KiB at 0
+    CHECK(mc::lock_region(0x12345000, 0x10000) == (0x12340000ull | 16)); // 128 KiB block
+    CHECK(mc::lock_region(0, 0) == 0);
+    std::mt19937_64 rng(7);
+    bool ok = true;
+    for (unsigned i = 0; i < 20000; ++i) {
+        const uint64_t start = rng() & 0xFFFFFFFFF000ull;
+        const uint64_t bytes = (1 + (rng() % (1u << (rng() % 30)))) * 4096u;
+        if (start + bytes > (1ull << 48)) continue;
+        const uint64_t v = mc::lock_region(start, bytes);
+        const uint32_t log2 = uint32_t(v & 0x3F) + 1;
+        const uint64_t base = v & ~0x3Full, size = 1ull << log2;
+        ok &= log2 >= 15 && (base & (size - 1)) == 0 && base <= start && start + bytes <= base + size;
+        if (log2 > 15) { // the aligned half cannot hold the range
+            const uint64_t half = size / 2, hb = start & ~(half - 1);
+            ok &= start + bytes > hb + half;
+        }
+    }
+    CHECK(ok);
+}
+
 void out_of_tables() {
     Pool pool;
     pool.budget = 4;
@@ -103,6 +146,8 @@ void out_of_tables() {
 
 int main() {
     four_levels();
+    pages_and_unmap();
+    lock_regions();
     out_of_tables();
     return fake::result("mali-common mmu");
 }
