@@ -4,6 +4,7 @@
 
 #include "drivers/nv-common/cg_isel.h"
 #include "drivers/nv-fermi/cg/lir.h"
+#include "drivers/nv-kepler/cg/sm30.h"
 
 namespace fb::nvf::cg {
 namespace {
@@ -89,6 +90,7 @@ private:
     uint32_t gs_h_ = kNoV, gs_cnt_ = kNoV, gs_vtx_[6] = {kNoV, kNoV, kNoV, kNoV, kNoV, kNoV};
     uint8_t gs_vtx_used_ = 0;
     uint8_t hw_unit(uint8_t u) const { return o_.unit_map && u < 32 ? o_.unit_map[u] : u; }
+    bool kepler() const { return o_.sm >= 30; }
 
     Vec<uint32_t> tv_;       // IR temp component -> vreg
     nv_cg::LocalArrays loc_; // IR temp arrays promoted to local memory l[]
@@ -146,6 +148,27 @@ private:
     }
 
     // --- operands ---
+    Val tuple(const Val* v, unsigned n, unsigned size = 0) {
+        if (!n) return kZ;
+        if (n == 1 && size <= 1) return reg(v[0], true);
+        const uint32_t tv = L_.vreg(static_cast<uint8_t>(size > n ? size : n));
+        for (unsigned k = 0; k < n; ++k) mov_to(vr(tv, static_cast<uint8_t>(k)), fmods(v[k]));
+        return vr(tv);
+    }
+    // Texture operand tuples; Kepler takes them as one list, the first four in s0 and the rest in s1 of at least
+    // three registers (RegAlloc texConstraintNVE0)
+    void tex_srcs(const Val* v0, unsigned n0, const Val* v1, unsigned n1, Val& a, Val& b) {
+        if (!kepler()) {
+            a = tuple(v0, n0), b = tuple(v1, n1);
+            return;
+        }
+        Val v[8];
+        unsigned n = 0;
+        for (unsigned k = 0; k < n0; ++k) v[n++] = v0[k];
+        for (unsigned k = 0; k < n1; ++k) v[n++] = v1[k];
+        a = tuple(v, n < 4 ? n : 4);
+        b = n > 4 ? tuple(v + 4, n - 4, 3) : kZ;
+    }
     uint32_t temp_vreg(uint32_t t, uint8_t c) {
         uint32_t& v = tv_[t * 4 + c];
         if (v == kNoV) v = L_.vreg();
@@ -1024,13 +1047,6 @@ void Isel::tex(const Inst& in) {
     auto finish = [&](uint32_t r, uint8_t hwmask, bool shadow) {
         finish_with([&](uint8_t k) { return vr(r, k); }, hwmask, shadow);
     };
-    auto tuple = [&](const Val* v, unsigned n) -> Val {
-        if (!n) return kZ;
-        if (n == 1) return reg(v[0], true);
-        const uint32_t tv = L_.vreg(static_cast<uint8_t>(n));
-        for (unsigned k = 0; k < n; ++k) mov_to(vr(tv, static_cast<uint8_t>(k)), fmods(v[k]));
-        return vr(tv);
-    };
     const bool offs = has_tex_offset(in);
     const Val offw = imm(tex_offset_word(in.offset));
     auto texinst = [&](Insn bits, const Val& d, const Val& a, const Val& b) {
@@ -1088,10 +1104,12 @@ void Isel::tex(const Inst& in) {
         const bool lz = ms || lod.k == kZero || in.target == TexTarget::kBuffer; // buffers have no levels
         Val s1v[3];
         unsigned n1 = 0;
+        if (ms && kepler()) s1v[n1++] = lod; // Kepler: the sample index follows the coordinates (handleTEX)
         if (!lz) s1v[n1++] = lod;
         if (offs) s1v[n1++] = offw;
-        if (ms) s1v[n1++] = lod;
-        const Val a = tuple(s0v, n0), b = tuple(s1v, n1);
+        if (ms && !kepler()) s1v[n1++] = lod;
+        Val a, b;
+        tex_srcs(s0v, n0, s1v, n1, a, b);
         const uint32_t r = L_.vreg(popcount4(mask));
         const Insn ti = texop(TexOp::kTld, kPh, R(a), R(b), unit, unit, mask, dim, false, lz ? TexLod::kZero : TexLod::kLod);
         texinst(ms ? tex_ms(ti) : ti, vr(r), a, b);
@@ -1225,12 +1243,22 @@ void Isel::tex(const Inst& in) {
     if (hw_txd) { // s1 = (dPdx.x, dPdy.x, dPdx.y, dPdy.y)
         op = TexOp::kTxd, lod = TexLod::kAuto;
         for (uint8_t k = 0; k < t.nc; ++k) s1v[n1++] = dx[k], s1v[n1++] = dy[k];
-        if (offs) s0v[n0++] = offw;
+        if (offs && !kepler()) {
+            s0v[n0++] = offw;
+        } else if (offs && t.array) { // Kepler: offsets in the upper half of the layer (handleTEX, TXD)
+            const Val l = vr(L_.vreg());
+            emit(lop(kPh, LogicOp::kOr, kPh, IImm{offw.v << 16}), l, s0v[0]);
+            s0v[0] = l;
+        } else if (offs) { // or a first operand of their own
+            for (unsigned k = n0++; k > 0; --k) s0v[k] = s0v[k - 1];
+            s0v[0] = imm(offw.v << 16);
+        }
     }
     if (offs && !hw_txd) s1v[n1++] = offw;
     if (t.shadow) s1v[n1++] = dc;
 
-    const Val a = tuple(s0v, n0), b = tuple(s1v, n1);
+    Val a, b;
+    tex_srcs(s0v, n0, s1v, n1, a, b);
     if (gather) { // TLD4: four texels, or four compare results, of the component (OP_TXG)
         const uint32_t r = L_.vreg(popcount4(mask));
         const uint8_t comp = t.shadow ? 0 : static_cast<uint8_t>(src(in, 1, 0).v & 3);
@@ -1311,20 +1339,12 @@ void Isel::tex_manual_txd(const Inst& in, const TexInfo& t, Val layer, const Val
         unsigned n0 = 0;
         if (t.array) s0v[n0++] = arr;
         for (uint8_t k = 0; k < t.nc; ++k) s0v[n0++] = crd[k];
-        Val a = s0v[0];
-        if (n0 > 1) {
-            const uint32_t tv = L_.vreg(static_cast<uint8_t>(n0));
-            for (unsigned k = 0; k < n0; ++k) mov_to(vr(tv, static_cast<uint8_t>(k)), s0v[k]);
-            a = vr(tv);
-        }
         // s1: constant texel offsets, then the reference
-        Val b = t.shadow ? ref : kZ;
-        if (has_tex_offset(in)) {
-            const uint32_t tv = L_.vreg(static_cast<uint8_t>(t.shadow ? 2 : 1));
-            mov_to(vr(tv, 0), imm(tex_offset_word(in.offset)));
-            if (t.shadow) mov_to(vr(tv, 1), ref);
-            b = vr(tv);
-        }
+        Val s1v[2], a, b;
+        unsigned n1 = 0;
+        if (has_tex_offset(in)) s1v[n1++] = imm(tex_offset_word(in.offset));
+        if (t.shadow) s1v[n1++] = ref;
+        tex_srcs(s0v, n0, s1v, n1, a, b);
         const uint32_t r = L_.vreg(n);
         const Insn bits = texop(TexOp::kTex, kPh, R(a), b.k == kVReg ? kPh : RZ, unit, unit, mask, t.dim, t.shadow, TexLod::kAuto, true);
         LInst& ti = emit(has_tex_offset(in) ? tex_offsets(bits) : bits, vr(r), a, b);
@@ -1574,7 +1594,8 @@ void Isel::mem(const Inst& in) {
 }
 
 // Shared atomics: lock the word (LDSLK), store the result and unlock (STSUL), retry while the lock was taken
-// (NVC0LoweringPass::handleSharedATOM); the lanes join after the loop
+// (NVC0LoweringPass::handleSharedATOM); the lanes join after the loop. Kepler's unlocking store reports whether it
+// was done, the loop runs until it was (handleSharedATOMNVE4).
 void Isel::atom_shared(const Inst& in) {
     using gpu::shader::AtomOp;
     auto operand = [&](int s) {
@@ -1586,10 +1607,12 @@ void Isel::atom_shared(const Inst& in) {
     const Val cmp = in.atom == AtomOp::kCmpXchg ? operand(2) : kZ;
     const Val old = vr(L_.vreg()), nw = vr(L_.vreg());
     const uint32_t l_loop = L_.label(), l_end = L_.label();
+    const Pred done = kepler() ? pnew() : PT;
+    if (kepler()) emit(isetp(done, Cmp::kNe, RZ, RZ, false), kZ, kZ, kZ, kZ, 0);
     L_.put(ssy(0), Kind::kSsy, l_end);
     L_.place(l_loop);
     const Pred p = pnew();
-    emit(ldslk(kPh, p, R(addr), 0), old, addr);
+    emit(kepler() ? kep::cg::ld_lock(kPh, p, R(addr), 0) : ldslk(kPh, p, R(addr), 0), old, addr);
     switch (in.atom) {
     case AtomOp::kAdd: emitp(iadd(kPh, kPh, R(v)), p, nw, old, v); break;
     case AtomOp::kIMin: emitp(imnmx(kPh, kPh, R(v), false, true), p, nw, old, v); break;
@@ -1607,8 +1630,9 @@ void Isel::atom_shared(const Inst& in) {
         break;
     }
     }
-    emit(with_pred(stsul(R(addr), 0, kPh), p), nw, addr, kZ, kZ, 0);
-    L_.put(with_pred(bra(0), Pred{p.n, true}), Kind::kBra, l_loop);
+    if (kepler()) emit(with_pred(kep::cg::st_unlock(done, R(addr), 0, kPh), p), nw, addr, kZ, kZ, 0);
+    else emit(with_pred(stsul(R(addr), 0, kPh), p), nw, addr, kZ, kZ, 0);
+    L_.put(with_pred(bra(0), Pred{kepler() ? done.n : p.n, true}), Kind::kBra, l_loop);
     L_.put(nop_sync(), Kind::kSync, l_end);
     L_.place(l_end);
     if (in.dst.mask & 1) commit(in, 0, old.v);
