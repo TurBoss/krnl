@@ -86,4 +86,17 @@ cl::Writer& ClStream::w(uint32_t n) {
     return w_;
 }
 
+const uint8_t* Arena::cpu_of(uint32_t gpu, uint32_t* avail) const {
+    auto in = [&](const Bo& b) -> const uint8_t* {
+        if (gpu < b.gpu || gpu - b.gpu >= b.bytes) return nullptr;
+        *avail = static_cast<uint32_t>(b.bytes - (gpu - b.gpu));
+        return b.cpu + (gpu - b.gpu);
+    };
+    for (uint32_t i = 0; i < live_.size(); ++i)
+        if (const uint8_t* c = in(live_[i])) return c;
+    for (uint32_t i = 0; i < held_.size(); ++i)
+        if (const uint8_t* c = in(held_[i].bo)) return c;
+    return nullptr;
+}
+
 } // namespace fb::v3d

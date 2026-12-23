@@ -2,9 +2,17 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "drivers/bcm-v3d/cl_decode.h"
 #include "drivers/bcm-v3d/frame.h"
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
+
+namespace usr {
+void* malloc(size_t n) { return ::malloc(n); }
+void free(void* p) { ::free(p); }
+void* realloc(void* p, size_t n) { return ::realloc(p, n); }
+} // namespace usr
 
 using namespace fb::v3d;
 
@@ -62,6 +70,32 @@ static std::vector<uint8_t> ops(uint32_t ver, const cl::Writer& w, bool& ok) {
     return v;
 }
 
+// GPU memory of the tests: the lists at 0x100000, targets and binner memory up to 0x800000
+struct Gpu {
+    const uint8_t* lists;
+    static bool mapped(void*, uint32_t addr, uint32_t bytes, bool) { return addr >= 0x100000 && addr + bytes <= 0x800000; }
+    static const uint8_t* read(void* ctx, uint32_t addr, uint32_t* avail) {
+        const Gpu& g = *static_cast<Gpu*>(ctx);
+        if (addr < 0x100000 || addr >= 0x110000) return nullptr;
+        *avail = 0x110000 - addr;
+        return g.lists + (addr - 0x100000);
+    }
+};
+
+static void validate(uint32_t ver, const cl::Writer& bin, const cl::Writer& render, const uint8_t* mem) {
+    Gpu g{mem};
+    cl::Memory m{&g, Gpu::mapped, Gpu::read};
+    cl::Report r;
+    const cl::List b{bin.data(), bin.start(), bin.used()}, rl{render.data(), render.start(), render.used()};
+    const bool ok = cl::validate_job(ver, b, rl, m, r);
+    CHECK(ok && r.errors == 0 && r.warnings == 0);
+    for (uint32_t i = 0; i < r.issues.size(); ++i) {
+        char line[256];
+        cl::format(r.issues[i], line, sizeof(line));
+        std::fprintf(stderr, "  v%u: %s\n", ver, line);
+    }
+}
+
 struct Lists {
     std::vector<uint8_t> mem = std::vector<uint8_t>(64 * 1024);
     cl::Writer bcl{mem.data(), 0x100000, 4096}, rcl{mem.data() + 4096, 0x101000, 16384},
@@ -81,6 +115,7 @@ static void test_clear_frame(uint32_t ver) {
     Lists s;
     CHECK(bcl_begin(s.bcl, ver, f, l) && bcl_end(s.bcl, ver));
     CHECK(rcl(s.rcl, s.tiles, ver, f, l));
+    validate(ver, s.bcl, s.rcl, s.mem.data());
     bool ok = false;
     const std::vector<uint8_t> bin = ops(ver, s.bcl, ok);
     CHECK(ok && bin == (std::vector<uint8_t>{cl::kNumberOfLayers, cl::kTileBinningModeCfg, cl::kFlushVcdCache,
@@ -119,8 +154,11 @@ static void test_no_color(uint32_t ver) {
     Frame f;
     f.width = 1920, f.height = 1080, f.draw_x1 = 1920, f.draw_y1 = 1080;
     const FrameLayout l = frame_layout(ver, f);
+    f.tile_alloc = 0x300000;
     Lists s;
+    CHECK(bcl_begin(s.bcl, ver, f, l) && bcl_end(s.bcl, ver));
     CHECK(rcl(s.rcl, s.tiles, ver, f, l));
+    validate(ver, s.bcl, s.rcl, s.mem.data());
     bool ok = false;
     const std::vector<uint8_t> r = ops(ver, s.rcl, ok);
     CHECK(ok);

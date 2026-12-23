@@ -7,5 +7,5 @@ cd "$(dirname "$0")/../../../.."
 out=objs/bcm-v3d-test
 mkdir -p "$out"
 ${CXX:-g++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -Iinclude -Iuser -Igpu \
-    gpu/drivers/bcm-v3d/test/frame_test.cc -o "$out/frame_test"
+    gpu/drivers/bcm-v3d/test/frame_test.cc gpu/drivers/bcm-v3d/cl_decode.cc gpu/drivers/bcm-v3d/tiling.cc -o "$out/frame_test"
 "$out/frame_test"

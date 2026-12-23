@@ -138,6 +138,8 @@ bool flush(Device& d) {
 
 void attach_memory(FbDev& fb, Device& d) {
     g_pipe.dev = &d;
+    g_pipe.queue.cl_ctx = &g_pipe.arena;
+    g_pipe.queue.cl_cpu = [](void* a, uint32_t gpu, uint32_t* avail) { return static_cast<Arena*>(a)->cpu_of(gpu, avail); };
     fb.hw_sys_take = take, fb.hw_sys_give = give, fb.hw_sys_cpu = sys_cpu;
     fb.sys_reach = d.va_bytes - (kVaBase + d.display_bytes);
     fb.hw_fence = fence, fb.hw_fence_passed = fence_passed;

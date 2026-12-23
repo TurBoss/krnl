@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/bcm-v3d/job.h"
+#include "drivers/bcm-v3d/cl_decode.h"
 #include "common/ring_client.h"
 #include "drivers/bcm-v3d/frame.h"
 #include "common/klog.h"
@@ -76,10 +77,29 @@ void feed_binner(Device& d, Queue& q) {
     d.core_wr(core::kPtbBpos, bo.bytes);
 }
 
+// The packets at the current address of the stuck control list
+void report_cl(Device& d, const Queue& q) {
+    if (q.stage != Queue::kBinning && q.stage != Queue::kRendering) return;
+    const uint32_t t = q.stage == Queue::kBinning ? 0 : 1;
+    const uint32_t ca = d.core_rd(core::ct_ca(t)), ea = d.core_rd(core::ct_ea(t));
+    usr::KlogLine(*d.ring).s("bcm-v3d: CL").u(t).s(" at ").x(ca, 8).s(" end ").x(ea, 8);
+    uint32_t avail = 0;
+    const uint8_t* at = q.cl_cpu ? q.cl_cpu(q.cl_ctx, ca, &avail) : nullptr;
+    for (uint32_t n = 0; at && n < 4 && avail; ++n) {
+        const uint32_t len = cl::length(d.ver(), at[0]);
+        if (!len || len > avail) break;
+        char line[160];
+        cl::dump_packet(d.ver(), at, line, sizeof(line));
+        usr::KlogLine(*d.ring).s("bcm-v3d:   ").s(line);
+        at += len, avail -= len;
+    }
+}
+
 // Reset and drop the running job; the jobs behind it start again
 void recover(Device& d, Queue& q, const char* why) {
     ++q.hangs;
     usr::KlogLine(*d.ring).s("bcm-v3d: ").s(why).s(" in stage ").u(q.stage).s(", reset");
+    report_cl(d, q);
     if (!reset(d)) {
         usr::KlogLine(*d.ring).s("bcm-v3d: reset failed, device lost");
         q.lost = true;

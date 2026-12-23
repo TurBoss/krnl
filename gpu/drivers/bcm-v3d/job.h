@@ -31,6 +31,9 @@ struct Queue {
     uint32_t seen_ca = 0, seen_ra = 0;
     uint32_t hangs = 0;
     bool lost = false; // the last reset failed
+    // CPU view of control list memory for hang reports, optional
+    const uint8_t* (*cl_cpu)(void* ctx, uint32_t gpu, uint32_t* avail) = nullptr;
+    void* cl_ctx = nullptr;
 };
 
 constexpr uint32_t kHangCheckUs = 500000;     // no progress in this time: hung (Linux v3d_sched.c)

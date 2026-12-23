@@ -20,6 +20,8 @@ public:
     // Chunks of passed jobs come back; keeps at most `keep` spare ones
     void reclaim(Device& d, const Queue& q, uint32_t keep = 8);
     void release(Device& d);
+    // CPU view of a GPU address in a chunk not yet given back, nullptr if none
+    const uint8_t* cpu_of(uint32_t gpu, uint32_t* avail) const;
 
 private:
     struct Held {

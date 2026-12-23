@@ -243,7 +243,7 @@ inline void initial_block_size(Writer& w, uint32_t ver, uint32_t size, bool chai
 }
 inline void tile_list_base(Writer& w, uint32_t ver, uint32_t addr, uint32_t set) {
     const Bits p = w.emit(ver, kMulticoreTileListBase);
-    p.addr(32, addr), p.put(0, 4, set);
+    p.addr(32, addr & ~63u), p.put(0, 4, set);
 }
 struct SupertileCfg {
     uint32_t st_w = 1, st_h = 1;           // supertile size in tiles
@@ -324,12 +324,22 @@ inline void cfg_bits(Writer& w, uint32_t ver, const CfgBits& c) {
 }
 // Translation in pixels; fine parts must be positive, coarse ones count 64 pixels
 inline void viewport_offset(Writer& w, uint32_t ver, float x, float y) {
+    // Negative parts move into the coarse field in whole 64-pixel blocks; fine is u14.8, rounded (as Mesa)
+    auto split = [](float v, int32_t& coarse) {
+        coarse = 0;
+        if (!(v >= -32768.0f)) v = 0.0f; // NaN and far left: nothing sensible to draw
+        if (v < 0.0f) {
+            coarse = -static_cast<int32_t>((-v + 63.999f) / 64.0f);
+            v -= 64.0f * static_cast<float>(coarse);
+        }
+        const float fine = v * 256.0f + 0.5f;
+        return fine >= 4194303.0f ? 4194303u : static_cast<uint32_t>(fine);
+    };
     int32_t cx = 0, cy = 0;
-    while (x < 0) x += 64.0f, --cx;
-    while (y < 0) y += 64.0f, --cy;
+    const uint32_t fx = split(x, cx), fy = split(y, cy);
     const Bits p = w.emit(ver, kViewportOffset);
-    p.put(0, 22, static_cast<uint32_t>(x * 256.0f)), p.put(22, 10, static_cast<uint32_t>(cx));
-    p.put(32, 22, static_cast<uint32_t>(y * 256.0f)), p.put(54, 10, static_cast<uint32_t>(cy));
+    p.put(0, 22, fx), p.put(22, 10, static_cast<uint32_t>(cx));
+    p.put(32, 22, fy), p.put(54, 10, static_cast<uint32_t>(cy));
 }
 // Half the viewport in pixels; the packet takes 1/256 (4.2) or 1/64 (7.1) pixels
 inline void clipper_xy(Writer& w, uint32_t ver, float half_w, float half_h) {
@@ -396,7 +406,7 @@ inline void vcm_cache_size(Writer& w, uint32_t ver, uint32_t bin, uint32_t rende
 // Shader state record at addr (32-byte aligned) with attrs attribute records behind it
 inline void gl_shader_state(Writer& w, uint32_t ver, uint32_t addr, uint32_t attrs) {
     const Bits p = w.emit(ver, kGlShaderState);
-    p.addr(32, addr), p.put(0, 5, attrs);
+    p.addr(32, addr & ~31u), p.put(0, 5, attrs);
 }
 inline void vertex_array_prims(Writer& w, uint32_t ver, uint32_t mode, uint32_t count, uint32_t first) {
     const Bits p = w.emit(ver, kVertexArrayPrims);
