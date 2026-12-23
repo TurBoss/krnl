@@ -2456,6 +2456,12 @@ GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/dri
 	gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h $(FB_DRV_H) $(ABI_HDRS) \
 	include/abi/pci.h user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
+# fb_intel_io.o comes with GEN6_OBJS
+GEN8_OBJS := $(patsubst %,$(USER_DIR)/fb_gen8_%.o,driver uncore topology gtt ppgtt lrc engine blt display)
+GEN8_HDRS := $(wildcard gpu/drivers/intel-gen8/*.h) gpu/drivers/intel-common/io.h gpu/drivers/intel-common/hang.h gpu/drivers/intel-common/devid.h \
+	gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h \
+	$(FB_DRV_H) $(ABI_HDRS) include/abi/pci.h user/common/ring_client.h
+
 XE_SRCS := driver uncore mem disp_core dpll ddi gmbus modeset display engine blt tiles rcs render_state render_depth render_compute layout $(INTEL_RENDER)
 XE_EU_SRCS := gen encode flow msg swsb isel fp64 stage geom geom60 tess tess75 compute compute60 opt sched ra spill legalize cg
 XE_OBJS := $(patsubst %,$(USER_DIR)/fb_xe_%.o,$(XE_SRCS)) $(patsubst %,$(USER_DIR)/fb_xe_eu_%.o,$(XE_EU_SRCS))
@@ -2655,6 +2661,7 @@ FB_DRV_OBJS := \
 	$(NVT_OBJS) \
 	$(XE_OBJS) \
 	$(GEN6_OBJS) \
+	$(GEN8_OBJS) \
 	$(USER_DIR)/fb_i915.o \
 	$(USER_DIR)/fb_i915_i915_display.o \
 	$(USER_DIR)/fb_i915_i915_2d.o \
@@ -3072,6 +3079,10 @@ $(USER_DIR)/fb_gen6_%.o: gpu/drivers/intel-gen6/%.cc $(GEN6_HDRS)
 $(USER_DIR)/fb_gen6_%.o: gpu/drivers/intel-common/%.cc $(GEN6_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -DINTEL_GEN6 -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_gen8_%.o: gpu/drivers/intel-gen8/%.cc $(GEN8_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_intel_%.o: gpu/drivers/intel-common/%.cc $(GEN6_HDRS)
 	@mkdir -p $(dir $@)

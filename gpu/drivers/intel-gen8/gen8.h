@@ -1,0 +1,195 @@
+// Intel Gen8 to Gen11 integrated graphics driver: device state and interfaces of its parts
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "core/util/range_heap.h"
+#include "core/vec.h"
+#include "drivers/fb_drv.h"
+#include "drivers/intel-common/hang.h"
+#include "drivers/intel-common/io.h"
+#include "core/mem.h"
+#include "ids.h"
+#include "ppgtt.h"
+#include "topology.h"
+
+namespace fb::gen8 {
+
+inline constexpr uint32_t kPage = 4096;
+
+struct Chip {
+    uint16_t device = 0;
+    Platform platform = Platform::kNone;
+    bool listed = false; // in a PRM, else from the ID range of its platform
+    const char* name = "";
+};
+
+// Driver memory: CPU-cached system pages, or a part of the pool. gtt is the GGTT address, also the PPGTT one.
+struct Mem {
+    uint8_t* cpu = nullptr;
+    uint64_t gtt = 0, size = 0;
+    uint32_t handle = 0;
+    bool pooled = false;
+    explicit operator bool() const { return size != 0; }
+};
+
+struct GttRange {
+    uint64_t at, end;
+};
+
+// Pages of a shared buffer or a BO that the pool had no room for: pool offset, PPGTT only
+struct SysMap {
+    uint64_t off, size;
+    uint8_t* cpu;
+    uint32_t handle; // of the driver's own pages, 0 = shared
+};
+
+struct Device;
+
+enum class EngineClass : uint8_t { kRender = 0, kCopy = 3 }; // ICL context ID engine class (vol 2d CONTEXT_DESCRIPTOR)
+
+// Where the commands of a fence start in the ring
+struct RingMark {
+    uint32_t seqno, at;
+};
+
+// An execlists engine running one context in element 0 of the submit port or queue
+struct Engine {
+    const char* name = "";
+    Device* d = nullptr;
+    EngineClass cls = EngineClass::kCopy;
+    uint32_t base = 0, reset = 0; // reset: its GDRST bit
+    Mem ring, lrc, hws;           // hws: global status page with the CSB and the fences
+    uint32_t tail = 0, space = 0; // bytes
+    uint32_t submitted = 0;       // tail in the context image of the last submission
+    uint32_t seqno = 0, fenced = 0;
+    gpu::Vec<RingMark> marks;     // of the fences since the space was counted, from first_mark on
+    size_t first_mark = 0;
+    uint32_t csb_head = 0;        // last CSB entry read
+    uint32_t ctx_id = 0;          // context descriptor, upper dword
+    uint32_t resets = 0;
+    bool pending = false;         // the engine has not taken the last submission yet
+    bool active = false;          // the context runs
+    bool restore = false;         // the image holds a saved context
+    bool dirty = false;           // commands behind the last fence
+    bool stale_tlb = false, ok = false, lost = false, setup_due = false;
+    bool (*setup)(Device&) = nullptr; // first commands of a new context
+    intel::HangWatch watch;
+    intel::ResetLog reset_log;
+    uint32_t work = 0; // GpuWork::count
+    bool render() const { return cls == EngineClass::kRender; }
+};
+
+struct Display {
+    uint32_t pipe = 0;      // offset of its register block from pipe A
+    uint32_t width = 0, height = 0;
+    uint32_t stride = 0;    // bytes
+    uint64_t shown = 0;     // pool offset on the screen
+};
+
+struct Device : FbDev, intel::Io {
+    Chip chip{};
+    Topology topo;
+    const PlatformInfo* info_hw = nullptr;
+    uint32_t bdf = 0;
+    uint32_t pte_base = 0;          // GGTT entries in BAR0
+    uint64_t gtt_size = 0;
+    uint64_t scratch_bus = 0;       // page behind every unused GGTT and PPGTT entry
+    uint32_t pool = 0;              // GGTT address of FbDev::pixels, inside the aperture
+    volatile uint8_t* aperture = nullptr;
+    uint64_t stolen = 0, stolen_size = 0;
+    gpu::RangeHeap gtt_heap;        // GGTT addresses behind the aperture, for the driver's memory
+    gpu::RangeHeap va_heap;         // PPGTT addresses above the GGTT, for client pages
+    gpu::Vec<SysMap> sys_maps;      // ascending offsets
+    Ppgtt ppgtt;
+    Engine* rcs = nullptr;
+    Engine* bcs = nullptr;
+    Display disp;
+    uint32_t fw_req = 0, fw_ack = 0, fw2_req = 0, fw2_ack = 0; // forcewake: GT (BDW, SKL+ GTI), render or CHV media
+    mutable bool awake = false;
+    uint32_t ctx_count = 0;         // context IDs handed out
+    uint32_t lrc_pages = 0;         // of the render context
+    char info[256]{};
+    size_t info_len = 0;
+
+    uint32_t verx10() const { return info_hw->verx10; }
+    bool gen9() const { return verx10() >= 90; }
+    bool icl() const { return verx10() >= 110; }
+
+    [[nodiscard]] uint32_t rd(uint32_t r) const {
+        if (r < kGtEndReg && !awake) (void)wake();
+        return intel::Io::rd(r);
+    }
+    void wr(uint32_t r, uint32_t v) const {
+        if (r < kGtEndReg && !awake) (void)wake();
+        intel::Io::wr(r, v);
+    }
+    void rmw(uint32_t r, uint32_t clr, uint32_t set) const { wr(r, (rd(r) & ~clr) | set); }
+    bool wait(uint32_t r, uint32_t mask, uint32_t val, uint32_t timeout_us) const {
+        return wait_for([&] { return (rd(r) & mask) == val; }, timeout_us);
+    }
+    bool wake() const;  // uncore.cc
+    void sleep() const; // lets the GT power down
+
+    static constexpr uint32_t kGtEndReg = 0x40000;
+};
+
+inline Device& dev(FbDev* f) { return static_cast<Device&>(*f); }
+inline void wmb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+
+// uncore.cc
+bool forcewake_init(Device& d);
+void status_hooks(Device& d);
+
+// gtt.cc
+uint64_t pte(uint64_t bus, bool cached);
+bool gtt_init(Device& d, uint32_t ggc, uint64_t bdsm);
+bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture, uint64_t ram);
+void pat_init(Device& d);
+void cache_flush(const uint8_t* p, size_t n);
+bool sysmem_alloc(Device& d, Mem& m, uint64_t bytes);
+void sysmem_free(Device& d, Mem& m);
+void sys_hooks(Device& d);
+const SysMap* sys_map_at(const Device& d, uint64_t off);
+bool ppgtt_init(Device& d); // mirrors the GGTT entries that exist so far
+uint64_t ppgtt_bytes(const Device& d);
+
+// engine.cc
+bool engines_stop(Device& d);
+bool engine_start(Device& d, Engine& e);
+bool ring_begin(Engine& e, uint32_t dwords);
+void ring_emit(Engine& e, uint32_t v);
+bool request_end(Engine& e);  // closes the commands since ring_begin() with a fence and submits them
+bool request_batch(Engine& e, uint64_t va);
+bool engines_return(Device& d);
+inline uint32_t request_seqno(const Engine& e) { return e.seqno + (e.dirty ? 1u : 0u); }
+bool seqno_passed(const Engine& e, uint32_t s);
+uint32_t seqno_done(const Engine& e);
+bool engine_wait(Engine& e, uint32_t s);
+bool engine_poll(Engine& e, uint32_t s);
+bool engine_idle(Engine& e);
+void engine_tlb_invalidate(Device& d); // before the next request of each engine
+void fence_hooks(Device& d);
+
+// blt.cc
+bool blt_init(Device& d);
+
+// display.cc
+bool display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used);
+void display_hooks(Device& d);
+
+// What drivers/intel-common asks for, see its device.h
+inline constexpr bool kWideAddr = true;
+inline constexpr uint32_t kMiBatchEnd = 0xau << 23;
+inline uint32_t verx10(const Device& d) { return d.verx10(); }
+inline FbDev& fbdev(Device& d) { return d; }
+inline const FbDev& fbdev(const Device& d) { return d; }
+inline uint64_t pool_gtt(const Device& d) { return d.pool; }
+inline bool pool_has(const Device& d, uint64_t off, uint64_t bytes) {
+    if (off <= d.vram_bytes) return bytes <= d.vram_bytes - off;
+    const SysMap* m = sys_map_at(d, off);
+    return m && bytes <= m->size - (off - m->off);
+}
+
+} // namespace fb::gen8

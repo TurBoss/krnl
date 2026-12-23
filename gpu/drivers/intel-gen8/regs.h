@@ -1,0 +1,90 @@
+// Intel Gen8 to Gen11 registers and commands used by the driver, from the PRMs
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Volume numbers are those of the Broadwell PRM unless a platform is named; SKL, KBL and ICL keep the offsets.
+
+#pragma once
+
+#include <stdint.h>
+
+namespace fb::gen8::reg {
+
+// PCI configuration space of 0:2.0 (vol 12): GGC (GMS 15:8, GGMS 7:6), BDSM; ICL has a 64-bit BDSM at 0xc0
+inline constexpr uint32_t kCfgRevision = 0x08, kCfgGgc = 0x50, kCfgBdsm = 0x5c, kCfgBdsmIcl = 0xc0;
+
+// Forcewake (vol 2c FORCE_WAKE, SKL/ICL vol 13 Force Wake Table, CHV RENFW_REQ / MEDFW_REQ)
+inline constexpr uint32_t kFwMt = 0xa188, kFwMtAck = 0x130044;      // BDW: the GT; SKL+: GTI and blitter
+inline constexpr uint32_t kFwRender = 0xa278, kFwRenderAck = 0x0d84; // SKL+
+inline constexpr uint32_t kFwChvRender = 0x1300b0, kFwChvRenderAck = 0x1300b4;
+inline constexpr uint32_t kFwChvMedia = 0x1300b8, kFwChvMediaAck = 0x1300bc;
+
+// GT: reset, page tables
+inline constexpr uint32_t kGdrst = 0x941c, kGdrstRender = 1u << 1, kGdrstBlt = 1u << 3; // vol 2c GDRST
+inline constexpr uint32_t kGdrstBltIcl = 1u << 2; // the ICL PRM text lacks GDRST, DG1 vol 2c has this layout
+inline constexpr uint32_t kGfxFlushCntl = 0x101008;                                  // GFX_FLSH_CNTL
+inline constexpr uint32_t kPatLo = 0x40e0, kPatHi = 0x40e4;                          // PAT_INDEX_L / _H
+inline constexpr uint32_t kGtModeHi = 0x7008;
+
+// Engines, relative to their base (vol 2c)
+inline constexpr uint32_t kRcsBase = 0x2000, kBcsBase = 0x22000;
+inline constexpr uint32_t kRingTail = 0x30, kRingHead = 0x34, kRingStart = 0x38, kRingCtl = 0x3c;
+inline constexpr uint32_t kIpeir = 0x64, kIpehr = 0x68, kInstdone = 0x6c, kActhd = 0x74, kHwsPga = 0x80;
+inline constexpr uint32_t kHwstam = 0x98, kMiMode = 0x9c, kImr = 0xa8, kEir = 0xb0, kEmr = 0xb4, kEsr = 0xb8;
+inline constexpr uint32_t kResetCtl = 0xd0, kResetRequest = 1u << 0, kResetReady = 1u << 1;
+inline constexpr uint32_t kElsp = 0x230;                                 // EXECLIST_SUBMITPORT, Gen8 to Gen10
+inline constexpr uint32_t kElStatus = 0x234, kCurLrca = 0x240;
+inline constexpr uint32_t kRingMode = 0x29c, kRunListEnable = 1u << 15;  // GFX_MODE: execlists
+inline constexpr uint32_t kDisableLegacyIcl = 1u << 3;                   // ICL GFX_MODE: execlists only
+inline constexpr uint32_t kRingValid = 1u << 0, kHeadAddr = 0x1ffffc;
+// CTXT_SR_CTL in the ring context: no bit table in the PRM text, the bits intel-xe uses on Gen12
+inline constexpr uint32_t kCtxRestoreInhibit = 1u << 0, kCtxInhibitSyncSwitch = 1u << 3;
+inline constexpr uint32_t kCsbBuf = 0x370, kCsbPtr = 0x3a0;              // CTXT_ST_BUF, CTXT_ST_PTR
+inline constexpr uint32_t kElsq = 0x510, kElCtrl = 0x550, kElLoad = 1;   // ICL EXECLIST_SQ_CONTENTS, EXECLIST_CONTROL
+inline constexpr uint32_t kStopRing = 1u << 8, kModeIdle = 1u << 9;
+
+// Hardware status page, dwords (vol 2d Hardware Status Page Layout): CSB from 16, index of its last write at 31 (47 on ICL)
+inline constexpr uint32_t kHwsCsb = 16, kHwsCsbWrite = 31, kHwsCsbWriteIcl = 47, kHwsSeqno = 64, kHwsScratch = 80;
+inline constexpr uint32_t kCsbEntries = 6, kCsbEntriesIcl = 12;
+
+// CONTEXT_STATUS bits (vol 2d Context Status)
+inline constexpr uint32_t kCsIdleToActive = 1u << 0, kCsPreempted = 1u << 1, kCsElementSwitch = 1u << 2;
+inline constexpr uint32_t kCsActiveToIdle = 1u << 3, kCsComplete = 1u << 4, kCsLiteRestore = 1u << 15;
+
+// CONTEXT_DESCRIPTOR (vol 2d): valid, force restore, legacy context with 64-bit (48-bit) addresses, PPGTT;
+// ICL context ID: engine class 63:61, engine instance 53:48, software context ID 47:37
+inline constexpr uint32_t kDescValid = 1u << 0, kDescForceRestore = 1u << 2, kDescLegacy64 = 3u << 3, kDescPpgtt = 1u << 8;
+inline constexpr uint32_t kIdClassShift = 29, kIdInstanceShift = 16, kIdSwShift = 5;
+
+// MI commands (vol 2a)
+inline constexpr uint32_t kMiNoop = 0, kMiUserInterrupt = 0x02u << 23, kMiBatchEnd = 0x0au << 23;
+inline constexpr uint32_t kMiArbOnOff = 0x08u << 23, kMiArbEnable = 1;
+inline constexpr uint32_t kMiLri = 0x22u << 23, kMiLriForcePosted = 1u << 12;
+inline constexpr uint32_t kMiStoreDataImm = 0x20u << 23, kSdiGgtt = 1u << 22;   // length 2: 32-bit value
+inline constexpr uint32_t kMiFlushDw = 0x26u << 23 | 2, kFlushStore = 1u << 14, kFlushTlb = 1u << 18, kFlushGgtt = 1u << 2;
+inline constexpr uint32_t kMiBatchStart = 0x31u << 23 | 1, kBatchPpgtt = 1u << 8;  // 48-bit address follows
+
+// PIPE_CONTROL, 6 dwords (vol 2a)
+inline constexpr uint32_t kPipeControl = 3u << 29 | 3u << 27 | 2u << 24 | 4;
+inline constexpr uint32_t kPcDepthCacheFlush = 1u << 0, kPcStallAtScoreboard = 1u << 1, kPcStateInvalidate = 1u << 2;
+inline constexpr uint32_t kPcConstInvalidate = 1u << 3, kPcVfInvalidate = 1u << 4, kPcDcFlush = 1u << 5;
+inline constexpr uint32_t kPcFlushEnable = 1u << 7, kPcTexInvalidate = 1u << 10, kPcInstInvalidate = 1u << 11;
+inline constexpr uint32_t kPcRtFlush = 1u << 12, kPcWriteImm = 1u << 14, kPcTlbInvalidate = 1u << 18;
+inline constexpr uint32_t kPcCsStall = 1u << 20, kPcGgtt = 1u << 24;
+
+// Blitter (BDW vol 10, SKL vol 11): opcodes with their DWord Length for 48-bit addresses
+inline constexpr uint32_t kXyColorBlt = 2u << 29 | 0x50u << 22 | 5, kXySrcCopyBlt = 2u << 29 | 0x53u << 22 | 8;
+inline constexpr uint32_t kXyMonoSrcCopyImm = 2u << 29 | 0x71u << 22 | 6; // plus the bitmap dwords
+inline constexpr uint32_t kBltWriteRgba = 3u << 20, kBltDstTiled = 1u << 11, kBltSrcTiled = 1u << 15;
+inline constexpr uint32_t kRopSrcCopy = 0xccu << 16, kRopPatCopy = 0xf0u << 16;
+
+// Display planes (BDW vol 11 DSPCNTR, SKL vol 12 PLANE_CTL), pipes 0x1000 apart
+inline constexpr uint32_t kPipeStride = 0x1000;
+inline constexpr uint32_t kPlaneCtl = 0x70180, kPlaneStride = 0x70188, kPlaneSurf = 0x7019c, kPlaneSurfLive = 0x701ac;
+inline constexpr uint32_t kPlaneOffset = 0x701a4, kPlaneSize = 0x70190, kPipeSrc = 0x6001c, kPipeConf = 0x70008;
+inline constexpr uint32_t kPlaneEnable = 1u << 31;
+inline constexpr uint32_t kDspTiledGen8 = 1u << 10, kDspFormatGen8 = 0xfu << 26;        // DSPCNTR
+inline constexpr uint32_t kPlaneTilingGen9 = 7u << 10, kPlaneFormatGen9 = 0xfu << 24;   // PLANE_CTL
+inline constexpr uint32_t kFmtXrgb8888Gen8 = 6u << 26, kFmtXrgb8888Gen9 = 4u << 24;
+
+} // namespace fb::gen8::reg
