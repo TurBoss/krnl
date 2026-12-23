@@ -13,6 +13,7 @@
 
 #ifndef KRNL_WIFI_HOST_TEST
 #include "common/klog.h"
+#include "common/random.h"
 #endif
 
 namespace net::wifi {
@@ -40,6 +41,7 @@ constexpr uint32_t kScanDwellMs     = 150;
 constexpr uint32_t kAuthTimeoutMs   = 600;
 constexpr uint32_t kAssocTimeoutMs  = 600;
 constexpr uint32_t kEapolTimeoutMs  = 5000;
+constexpr uint32_t kRandomRetryMs   = 20;
 constexpr uint8_t  kMaxMgmtRetries  = 3;
 
 inline uint16_t rd_le16(const uint8_t* p) { return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8); }
@@ -146,20 +148,7 @@ void build_wpa_ie(WifiCipher group, WifiCipher pairwise, uint8_t out[32], size_t
     *out_len = static_cast<size_t>(p - out);
 }
 
-void fill_random(WifiSta* s, uint8_t* dst, size_t len) {
-    static uint32_t fallback = 0x5A3C96A5u;
-    size_t i = 0;
-    while (i < len) {
-        uint32_t r = s->rng_fn ? s->rng_fn(s->rng_ctx) : 0;
-        if (!r) {
-            fallback ^= fallback << 13;
-            fallback ^= fallback >> 17;
-            fallback ^= fallback << 5;
-            r = fallback ^ s->last_now_ms;
-        }
-        for (int b = 0; b < 4 && i < len; ++b, ++i) dst[i] = static_cast<uint8_t>(r >> (b * 8));
-    }
-}
+bool fill_random(WifiSta* s, uint8_t* dst, size_t len) { return s->rng_fn && s->rng_fn(s->rng_ctx, dst, len); }
 
 void build_mgmt_hdr(WifiSta* s, uint8_t* hdr, uint16_t fc, const uint8_t da[6], const uint8_t bssid[6]) {
     wr_le16(hdr + 0, fc);
@@ -423,8 +412,8 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
     if (is_pairwise && !has_mic && !has_install) {
         if (!s->have_pmk) return;
         if (s->state == WifiState::kConnected && !was_encrypted) return;
+        if (!fill_random(s, s->snonce, 32)) return; // the AP repeats the message
         __builtin_memcpy(s->anonce, nonce, 32);
-        fill_random(s, s->snonce, 32);
         const size_t ptk_len = (s->pairwise_cipher == WifiCipher::kTkip) ? 64u : 48u;
         wpa_derive_ptk(s->pmk, s->bssid, s->radio.mac, s->anonce, s->snonce, s->ptk, ptk_len);
         if (s->state != WifiState::kConnected) s->ptk_valid = false; // install on Msg 3
@@ -581,6 +570,9 @@ void begin_connect_to_bss(WifiSta* s, const BssEntry& b, uint32_t now_ms) {
     s->state_deadline_ms = now_ms + kAuthTimeoutMs;
     send_auth(s, kAuthOpen, 1, nullptr, 0);
 }
+
+// The AP gives up soon when message 1 of the handshake is not answered.
+bool can_handshake(WifiSta* s) { return s->target_auth != TargetAuth::kWpa || fill_random(s, s->snonce, 32); }
 
 const BssEntry* find_best_bss(const WifiSta* s, const uint8_t* ssid, size_t ssid_len) {
     const BssEntry* best = nullptr;
@@ -862,7 +854,7 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
 
 // --- WifiSta public methods ---
 
-void WifiSta::init(const WifiRadio& r, uint32_t (*rng)(void*), void* rctx) {
+void WifiSta::init(const WifiRadio& r, bool (*rng)(void*, uint8_t*, size_t), void* rctx) {
     radio = r;
     if (!radio.freqs || !radio.freq_count) {
         if (radio.caps & kWifiCap5Ghz) {
@@ -964,7 +956,7 @@ int32_t WifiSta::connect_wpa(const uint8_t* ssid, size_t ssid_len, const char* p
     __builtin_memcpy(target_ssid, ssid, ssid_len);
     have_pmk = true;
     wep_key_len = 0;
-    if (const BssEntry* b = find_best_bss(this, ssid, ssid_len)) {
+    if (const BssEntry* b = find_best_bss(this, ssid, ssid_len); b && can_handshake(this)) {
         pending_connect = false;
         begin_connect_to_bss(this, *b, now_ms);
     } else {
@@ -1016,6 +1008,11 @@ uint32_t WifiSta::tick(uint32_t now_ms) {
             send_probe_req(this, pending_connect ? target_ssid : nullptr, pending_connect ? target_ssid_len : 0);
             scan_next_ms = now_ms + kScanDwellMs;
             return kScanDwellMs;
+        }
+        if (pending_connect && !can_handshake(this)) {
+            last_error = "waiting for random numbers";
+            scan_next_ms = now_ms + kRandomRetryMs;
+            return kRandomRetryMs;
         }
         // Scan complete: park on ch 6 (2437 MHz) when idle instead of edge ch 13
         if (radio.set_filter) radio.set_filter(radio.ctx, false);
@@ -1232,13 +1229,9 @@ uint32_t wifi_now_ms(abi::IoRing& ring) {
     return us ? static_cast<uint32_t>(us / 1000u) : 0u;
 }
 
-uint32_t wifi_rng(void* ctx) {
+bool wifi_rng(void* ctx, uint8_t* out, size_t len) {
     auto* w = static_cast<WifiNic*>(ctx);
-    if (!w || !w->ring) return 0;
-    if (w->rng_fd < 0) w->rng_fd = usr::p9_open(*w->ring, "/dev/urandom", abi::kOpenRead);
-    uint32_t v = 0;
-    if (w->rng_fd >= 0 && usr::p9_read(*w->ring, w->rng_fd, &v, sizeof(v)) == sizeof(v)) return v;
-    return static_cast<uint32_t>(usr::clock_us(*w->ring));
+    return w->ring && usr::try_random(*w->ring, w->rng_fd, out, len);
 }
 
 void wnic_tx_frame(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t len) {

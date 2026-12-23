@@ -352,7 +352,9 @@ peer <key> [remove] [preshared-key <key>] [endpoint <ip>:<port>] [persistent-kee
 
 - Only root can configure. Private and preshared keys are shown to nobody, root included: keep the files.
 - Keys come from `/dev/random`, which waits until the kernel has collected 256 bits, from the CPU's generator or the
-  timing of interrupts. No handshake begins before.
+  timing of interrupts. No handshake begins before. Without a generator the boot CPU takes a timer interrupt every
+  millisecond until then, for 10 s at most, which gives a seed about a second after boot. WPA connections wait for it
+  as well, SMB mounts and Bluetooth LE pairing up to 3 s (`user/common/random.h`).
 - The clock may not go back between boots: a peer ignores initiations with an older time than it has seen. A machine
   without a clock needs NTP outside the tunnel first.
 - The MTU is 1420 unless changed. The endpoint is reached without the tunnels, so `0.0.0.0/0` is a usable

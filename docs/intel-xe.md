@@ -394,7 +394,7 @@ Tested on the DG1: several replacements in a row, and a kill followed by a new g
   gateway and barrier, thread end, and LSC load, store, atomic, 2D block and fence.
 - SLM is the HDC with binding table index 254, scratch is index 253 (`Gen::scratch_bti`: 255 before Gfx7, a buffer at 240 on Gfx7.5) with the
   per-thread offset in the header.
-- **Verified:** `msg_old_test` compares Gfx7.5 to Gfx12 with Mesa 21.3.9 (18834 checks), `msg_test` compares
+- **Verified:** `msg_old_test` compares Gfx7 to Gfx12 with Mesa 21.3.9 (22412 checks), `msg_test` compares
   Gfx9 to Xe2 with Mesa 27 (536688 checks).
 - Not built because the references leave them open: gather4 with per-pixel offsets on Xe2 (a packed parameter),
   float add atomics through the HDC, URB messages before Gfx7 and sampler messages before Gfx7.
@@ -535,6 +535,28 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   memory is one area for each stage, with the thread numbers of a GT3 and what earlier threads left in it. Accesses to the part
   of another thread, outside of the area or before the thread wrote the place are errors.
 - **On hardware:** the results are in [intel-gen6.md](intel-gen6.md).
+
+### Gfx7.0 programs (`CgOptions::gen = gen_for(70)`)
+
+Ivy Bridge runs the code of Gfx7.5 with these differences (IVB PRM, volume 4):
+
+- **Data port** (part 1, p.229-230): untyped surface reads, writes and atomics are message types 5, 13 and 6 of data cache 0.
+  Typed messages are in the render cache, need a header (p.261) and have the slot group in bit 13 alone. Images are raw
+  buffers as on Haswell, so the compiler refuses typed messages on Gfx7.0.
+- **Shared memory:** sr0.1 bits 23:0 are reserved (part 3, p.45), there is no SLM index for the program to set.
+- **CMP:** WaCMPInstFlagDepClearedEarly (from Mesa, `elk_fs.cpp:4515`): a SIMD16 CMP or CMPN with a GRF destination runs as
+  two halves, one to the null register takes a D destination (`legalize.cc`).
+- **Doubles:** DF operands count in dwords with doubled regions and execution size (part 3, p.13 and p.71), and Mesa limits
+  them to four channels since both halves of a compressed instruction get the same channel enables. Until that is built and
+  measured on hardware, `native_doubles()` is empty and all doubles are 32-bit code.
+- **Gathers** use surfaces of their own as on Haswell. Without shader channel selects the compiler applies `tex_swizzle`.
+  `kGatherBlue` there marks R32G32 surfaces: gathers of green ask for blue, which these return, and gathers of blue are zero
+  (crocus_program.c).
+- **sample_d_c:** the PRM's message table also lists the LZ messages of Gfx9, so it does not settle this; as in Mesa,
+  shadow `textureGrad()` goes through the LOD.
+- Tessellation is not built for Gfx7.0.
+- **Test:** `cg_test 70` and `cs_test 70` with elk's validator for IVB GT2 (`0x0162`). The simulator rejects doubles, the CMP
+  forms above, data cache 1, SLM index writes and render cache messages other than render target writes.
 
 ### 3D pipe (`render*.cc`, phase 4)
 

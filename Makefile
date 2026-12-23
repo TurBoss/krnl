@@ -100,6 +100,10 @@ else ifeq ($(ARCH),arm)
   USER_LD     := user/user32.ld
   RIVR_TARGET := arm-krnl
   QEMU        := qemu-system-arm
+  # Reaches only start.o, hal.o and boot_mods.o: code built for all ARM platforms must stay ARMv6K-safe
+  ifeq ($(PLATFORM),tegra)
+    HAL_PLATFORM_FLAGS += -march=armv7-a -mtune=cortex-a9
+  endif
   ifeq ($(PLATFORM),raspi0)
     QEMUFLAGS := -machine raspi0 -nographic
   else
@@ -811,6 +815,16 @@ $(BUILD_DIR)/krnl.bin: $(TARGET) scripts/mk-arm64-image.py
 	rm -f $@.tmp
 endif
 
+ifeq ($(ARCH)-$(PLATFORM),arm-tegra)
+# zImage-compatible raw image (header in start.S); TEGRA_DTB appends a device tree as CONFIG_ARM_APPENDED_DTB does
+TEGRA_DTB ?=
+all: $(BUILD_DIR)/krnl.zImage $(if $(TEGRA_DTB),$(BUILD_DIR)/krnl-dtb.zImage)
+$(BUILD_DIR)/krnl.zImage: $(TARGET)
+	llvm-objcopy -O binary $< $@
+$(BUILD_DIR)/krnl-dtb.zImage: $(BUILD_DIR)/krnl.zImage $(TEGRA_DTB)
+	cat $^ > $@
+endif
+
 ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
 PINE_UBOOT ?= build/pine-firmware/u-boot
 PINE_DTB ?= $(PINE_UBOOT)/arch/arm/dts/sun50i-a64-pine64-plus.dtb
@@ -1501,8 +1515,10 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h user/common/mem.
 NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune ioc3-eth tg3 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
-NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
-NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h $(NET_WIFI_HDRS) $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h \
+INTEL_WIFI_SRCS := driver chips fw trans_pcie ipw2x00 legacy_dvm mvm_mld
+INTEL_WIFI_OBJS := $(INTEL_WIFI_SRCS:%=$(USER_DIR)/net_intel_wifi_%.o)
+NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(INTEL_WIFI_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
+NET_HDRS := user/common/random.h net/drivers/nic.h net/drivers/usb-net.h $(NET_WIFI_HDRS) $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h \
 	user/common/klog.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS) $(wildcard include/crypto/*.h)
 
@@ -1516,6 +1532,10 @@ $(USER_DIR)/net_wifi.o: net/wifi/wifi.cc $(NET_HDRS)
 
 $(USER_DIR)/net_ath9k.o: net/drivers/ath9k/regs.h net/drivers/ath9k/initvals.h
 $(USER_DIR)/net_orinoco.o: net/drivers/orinoco/hermes.h include/pcmcia/cis.h user/common/yenta.h
+
+$(INTEL_WIFI_OBJS): $(USER_DIR)/net_intel_wifi_%.o: net/drivers/intel-wifi/%.cc net/drivers/intel-wifi/common.h $(NET_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
 $(NET_DRVS:%=$(USER_DIR)/net_%.o): $(USER_DIR)/net_%.o: net/drivers/%/driver.cc $(NET_HDRS)
 	@mkdir -p $(dir $@)
@@ -2216,7 +2236,7 @@ $(USER_DIR)/btrfs-srv.elf: fs/btrfs-srv/main.cc fs/btrfs-srv/btrfs.h user/common
 	$(CXX) $(USER_CXXFLAGS) -c fs/btrfs-srv/main.cc -o $(USER_DIR)/btrfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/btrfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/smb-srv.elf: fs/smb-srv/main.cc $(wildcard include/crypto/*.h) user/common/mount_args.h user/common/open_files.h user/common/vec.h user/common/klog.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/smb-srv.elf: fs/smb-srv/main.cc $(wildcard include/crypto/*.h) user/common/mount_args.h user/common/open_files.h user/common/vec.h user/common/klog.h user/common/random.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/smb-srv/main.cc -o $(USER_DIR)/smb-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/smb-srv.o $(USER_LIB)
@@ -2435,7 +2455,7 @@ $(USER_DIR)/bt_uart_hci.o: bt/drivers/uart_hci.cc $(BT_HDRS) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
 
-$(USER_DIR)/bt-srv.elf: bt/bt-srv/main.cc $(BT_HDRS) $(BT_CORE_OBJS) $(BT_PROFILE_OBJS) $(BT_DRV_OBJS) $(USB_HDRS) $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/bt-srv.elf: bt/bt-srv/main.cc $(BT_HDRS) $(BT_CORE_OBJS) $(BT_PROFILE_OBJS) $(BT_DRV_OBJS) $(USB_HDRS) $(ABI_HDRS) user/common/klog.h user/common/random.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -Iusb -c bt/bt-srv/main.cc -o $(USER_DIR)/bt-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bt-srv.o $(BT_CORE_OBJS) $(BT_PROFILE_OBJS) $(BT_DRV_OBJS) $(USER_LIB)
@@ -3707,7 +3727,7 @@ $(KRNL_REV_STAMP): FORCE
 	@mkdir -p $(dir $@)
 	@echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' | cmp -s - $@ || echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' > $@
 
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/common/*.h include/hal/*.h include/abi/*.h) $(USER_DIR)/.interactive_mode
+$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/$(ARCH)/common/*.h hal/common/*.h include/hal/*.h include/abi/*.h) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 

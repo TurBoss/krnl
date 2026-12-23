@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// usage: genxml <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen125 | gen75 | gen60]
+// usage: genxml <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen125 | gen75 | gen70 | gen60]
 
 #include <algorithm>
 #include <cctype>
@@ -1078,6 +1078,8 @@ const Target kTargets[] = {
      "xe125_decode", {LIST(kSinceGfx125)}},
     {"gen75", "gen75.xml", "Intel Gen7.5 (Haswell)", "Intel Gen7.5 (Haswell)", "fb::gen6::gx75", "gen75_decode",
      {LIST(kBeforeGfx8)}},
+    {"gen70", "gen70.xml", "Intel Gen7 (Ivy Bridge)", "Intel Gen7 (Ivy Bridge)", "fb::gen6::gx70", "gen70_decode",
+     {LIST(kBeforeGfx8)}},
     {"gen60", "gen60.xml", "Intel Gen6 (Sandy Bridge)", "Intel Gen6 (Sandy Bridge)", "fb::gen6::gx60", "gen60_decode",
      {LIST(kBeforeGfx8), LIST(kOnlyGfx6)}},
 };
@@ -1088,7 +1090,7 @@ int main(int argc, char** argv) {
     for (const Target& k : kTargets)
         if (argc == 5 && std::string_view(argv[4]) == k.arg) t = &k;
     if (!t) {
-        std::fprintf(stderr, "usage: %s <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen125 | gen75 | gen60]\n",
+        std::fprintf(stderr, "usage: %s <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen125 | gen75 | gen70 | gen60]\n",
                      argv[0]);
         return 2;
     }

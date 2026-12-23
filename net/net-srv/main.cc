@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/modinfo.h"
+#include "common/random.h"
 #include "common/stop.h"
 #include "net.h"
 
@@ -96,11 +97,7 @@ uint32_t random32() {
 }
 
 bool secure_random(void* p, size_t n) {
-    if (g_secure_fd < 0) g_secure_fd = usr::p9_open(g_ring, "/dev/random", abi::kOpenRead);
-    if (g_secure_fd < 0) return false;
-    abi::Sqe read = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(g_secure_fd), reinterpret_cast<uintptr_t>(p), static_cast<uint32_t>(n), 0, 2);
-    read.flags |= abi::kSqeFlagNonBlock;
-    return usr::ring_call(g_ring, read) == static_cast<int32_t>(n);
+    return usr::try_random(g_ring, g_secure_fd, p, n);
 }
 
 bool utc_time(uint64_t* sec, uint32_t* nsec) {

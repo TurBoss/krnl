@@ -243,6 +243,7 @@ struct Scan {
     void pci(const usr::PciRow& row) {
         NicDev* (*probe_fn)(abi::IoRing&, const abi::PciDevInfo&) = nullptr;
         for (const auto& e : kPciNicDrivers) if (e.vendor == row.vendor && e.device == row.device) probe_fn = e.probe;
+        if (!probe_fn && intel_wifi_claims(row.vendor, row.device)) probe_fn = probe_intel_wifi_pci;
         if (!probe_fn) {
             // Check for generic Yenta PCI-to-CardBus bridge (cls=06:07) hosting a 16-bit PCMCIA Orinoco/Prism2 card.
             constexpr char kCbTag[] = "cls=06:07";

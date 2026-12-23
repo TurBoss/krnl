@@ -190,14 +190,19 @@ bool sampler_params(Sample op, uint32_t coords, bool array, bool min_lod, gpu::V
 
 // --- legacy data port ---------------------------------------------------------------------------------------------
 
+// Gfx7 has the untyped messages in data cache 0 and the typed ones in the render cache (IVB vol. 4 part 1 p.229-230)
 Msg hdc_untyped(bool write, uint8_t bti, uint32_t channels, uint32_t simd, const Gen& g) {
     if (!simd_ok(simd)) return fail(kBadSimd);
     if (!channels_ok(channels)) return fail(kBadSize);
-    return dp(kSfidDataCache1, write ? 9 : 1, skip_mask(channels) | simd_mode(simd) << 4, bti, g, 75);
+    const uint32_t ctrl = skip_mask(channels) | simd_mode(simd) << 4;
+    if (g.verx10 == 70) return dp(kSfidDataCache, write ? 13 : 5, ctrl, bti, g, 70);
+    return dp(kSfidDataCache1, write ? 9 : 1, ctrl, bti, g, 75);
 }
 Msg hdc_untyped_atomic(Atomic op, uint8_t bti, uint32_t simd, bool ret, const Gen& g) {
     if (!simd_ok(simd)) return fail(kBadSimd);
-    return dp(kSfidDataCache1, 2, static_cast<uint32_t>(op) | (simd == 8 ? 0x10u : 0) | (ret ? 0x20u : 0), bti, g, 75);
+    const uint32_t ctrl = static_cast<uint32_t>(op) | (simd == 8 ? 0x10u : 0) | (ret ? 0x20u : 0);
+    if (g.verx10 == 70) return dp(kSfidDataCache, 6, ctrl, bti, g, 70);
+    return dp(kSfidDataCache1, 2, ctrl, bti, g, 75);
 }
 Msg hdc_untyped_atomic(FloatAtomic op, uint8_t bti, uint32_t simd, bool ret, const Gen& g) {
     if (!simd_ok(simd)) return fail(kBadSimd);
@@ -206,22 +211,24 @@ Msg hdc_untyped_atomic(FloatAtomic op, uint8_t bti, uint32_t simd, bool ret, con
 }
 Msg hdc_typed(bool write, uint8_t bti, uint32_t channels, uint32_t group, const Gen& g) {
     if (!channels_ok(channels)) return fail(kBadSize);
+    if (g.verx10 == 70) return dp(kSfidRenderCache, write ? 13 : 5, skip_mask(channels) | (group / 8 % 2) << 5, bti, g, 70);
     return dp(kSfidDataCache1, write ? 13 : 5, skip_mask(channels) | (1 + group / 8 % 2) << 4, bti, g, 75);
 }
 Msg hdc_typed_atomic(Atomic op, uint8_t bti, uint32_t group, bool ret, const Gen& g) {
-    return dp(kSfidDataCache1, 6, static_cast<uint32_t>(op) | (group / 8 % 2) << 4 | (ret ? 0x20u : 0), bti, g, 75);
+    const uint32_t ctrl = static_cast<uint32_t>(op) | (group / 8 % 2) << 4 | (ret ? 0x20u : 0);
+    return dp(g.verx10 == 70 ? kSfidRenderCache : kSfidDataCache1, 6, ctrl, bti, g, 70);
 }
 Msg hdc_byte_scattered(bool write, uint8_t bti, uint32_t bits, uint32_t simd, const Gen& g) {
     if (!simd_ok(simd)) return fail(kBadSimd);
     if (bits != 8 && bits != 16 && bits != 32) return fail(kBadSize);
     const uint32_t size = static_cast<uint32_t>(log2_of(bits / 8));
-    return dp(kSfidDataCache, write ? 12 : 4, (simd == 16 ? 1u : 0) | size << 2, bti, g, 75);
+    return dp(kSfidDataCache, write ? 12 : 4, (simd == 16 ? 1u : 0) | size << 2, bti, g, 70);
 }
 Msg hdc_dword_scattered(bool write, uint8_t bti, uint32_t simd, const Gen& g) {
     if (!simd_ok(simd)) return fail(kBadSimd);
     const uint32_t ctrl = 2 | (simd == 16 ? 1u : 0);
     if (g.verx10 == 60) return dp6(write ? 11 : 6, ctrl, bti);
-    return dp(kSfidDataCache, write ? 11 : 3, ctrl, bti, g, 75);
+    return dp(kSfidDataCache, write ? 11 : 3, ctrl, bti, g, 70);
 }
 Msg hdc_dword_atomic(Atomic op, uint8_t bti, const Gen& g) {
     if (g.verx10 != 60) return fail(kNoMsg);
@@ -234,7 +241,7 @@ Msg hdc_oword_block(bool write, uint8_t bti, uint32_t owords, bool aligned, cons
     const int32_t n = block_code(owords, g);
     if (n < 0 || (write && !aligned)) return fail(kBadSize);
     if (g.verx10 == 60) return dp6(write ? 8 : aligned ? 0 : 5, static_cast<uint32_t>(n), bti);
-    return dp(kSfidDataCache, write ? 8 : aligned ? 0 : 1, static_cast<uint32_t>(n), bti, g, 75);
+    return dp(kSfidDataCache, write ? 8 : aligned ? 0 : 1, static_cast<uint32_t>(n), bti, g, 70);
 }
 Msg hdc_constant_block(uint8_t bti, uint32_t owords, bool aligned, const Gen& g) {
     Msg m = hdc_oword_block(false, bti, owords, aligned, g);

@@ -43,14 +43,17 @@ void wr_be64(uint8_t* p, uint64_t v) {
     for (int i = 7; i >= 0; --i) { p[i] = static_cast<uint8_t>(v); v >>= 8; }
 }
 
-uint32_t det_rng(void* ctx) {
-    auto* state = static_cast<uint32_t*>(ctx);
-    uint32_t x = *state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    *state = x;
-    return x;
+// A state of 0 stands for a kernel without a seed.
+bool det_rng(void* ctx, uint8_t* out, size_t len) {
+    uint32_t& x = *static_cast<uint32_t*>(ctx);
+    if (!x) return false;
+    while (len--) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *out++ = static_cast<uint8_t>(x >> 24);
+    }
+    return true;
 }
 
 // --- 1. Frame Protection (scripts/test-crypto.cc has the ciphers and hashes) ---
@@ -565,6 +568,58 @@ void test_wpa2_psk_ccmp() {
     CHECK(sta2.last_error && std::strcmp(sta2.last_error, "bad_psk") == 0);
 }
 
+// --- 5b. No connection to a WPA network and no answer to message 1 before there are random numbers ---
+
+void test_no_random() {
+    const uint8_t sta_mac[6] = {0x00, 0x24, 0x2b, 0xf2, 0xf2, 0x95};
+    const uint8_t bssid[6]   = {0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33};
+    const char* ssid = "HomeWPA2";
+    MockRadio mr;
+    uint32_t rng = 0;
+    WifiSta sta;
+    init_sta(sta, mr, rng, sta_mac);
+    auto bcn = make_beacon(bssid, ssid, 1, true, true);
+    sta.rx_80211_frame(bcn.data(), bcn.size(), -42, 100);
+    CHECK(sta.connect_wpa(reinterpret_cast<const uint8_t*>(ssid), 8, "SuperSecretPassphrase", 21, 200) == 0);
+    uint32_t now = 200;
+    for (int i = 0; i < 100; ++i) {
+        sta.rx_80211_frame(bcn.data(), bcn.size(), -42, now);
+        const uint32_t next = sta.tick(now);
+        CHECK(sta.state == WifiState::kScanning && next > 0 && next <= 150);
+        now += next;
+    }
+    CHECK(sta.last_error != nullptr);
+    rng = 0x13579BDFu;
+    now += sta.tick(now);
+    CHECK(sta.state == WifiState::kAuth && !sta.last_error);
+
+    auto ar = make_auth_resp(bssid, sta_mac, kAuthOpen, 2, 0);
+    sta.rx_80211_frame(ar.data(), ar.size(), -42, now);
+    auto asr = make_assoc_resp(bssid, sta_mac, 0, 12);
+    sta.rx_80211_frame(asr.data(), asr.size(), -42, now);
+    CHECK(sta.state == WifiState::kHandshake);
+    const uint8_t anonce[32] = {1, 2, 3};
+    auto llc = make_eapol_key_llc(kKeyInfoVerHmacSha1 | kKeyInfoPairwise | kKeyInfoAck, 16, 1, anonce, nullptr, 0, nullptr);
+    auto m1 = make_ap_data_plain(bssid, sta_mac, bssid, llc.data(), llc.size(), true, 0);
+    const size_t sent = mr.tx_log.size();
+    rng = 0;
+    sta.rx_80211_frame(m1.data(), m1.size(), -42, now);
+    CHECK(mr.tx_log.size() == sent);
+    rng = 0x2468ACE1u;
+    sta.rx_80211_frame(m1.data(), m1.size(), -42, now); // repeated by the AP
+    CHECK(mr.tx_log.size() == sent + 1);
+
+    // Networks without a key exchange do not wait.
+    rng = 0;
+    MockRadio mr2;
+    WifiSta open;
+    init_sta(open, mr2, rng, sta_mac);
+    auto cafe = make_beacon(bssid, "OpenCafe", 6, false, false);
+    open.rx_80211_frame(cafe.data(), cafe.size(), -48, 100);
+    CHECK(open.connect_open(reinterpret_cast<const uint8_t*>("OpenCafe"), 8, 200) == 0);
+    CHECK(open.state == WifiState::kAuth);
+}
+
 // --- 6. 5 GHz (802.11a/n HT20) Scan + OFDM Rates + Assoc ---
 
 void test_5ghz_ap() {
@@ -634,6 +689,7 @@ int main() {
     test_open_ap();
     test_wep_shared_key();
     test_wpa2_psk_ccmp();
+    test_no_random();
     test_5ghz_ap();
     std::printf("test-wifi: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

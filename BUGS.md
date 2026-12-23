@@ -17,11 +17,11 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 - **GPU Critical & High (`G-C1`–`G-C5`, `G-H1`–`G-H9`)**: **Fixed** — BO/Z size validation & scissor clamping (`G-C1`), i965 mono length cap (`G-C2`), virtio-gpu lazy backing buffer (`G-C3`), int64/NaN-safe `sw_rast` (`G-C4`), exclusive PCI device ownership (`G-C5`), DRM master scanout/readback/modeset gating (`G-H1`), per-client SHM allowlist (`G-H2`), `RangeHeap` reclamation + GPU idle wait + `kClose` cleanup + no slot-0 eviction (`G-H3`), per-client shader ID namespacing & restore (`G-H4`), 64B-rounded pitch bounds checks (`G-H5`), 2 KiB i965 shader slots + overflow guard (`G-H6`), r300/r600 CP microcode guards (`G-H7`), GCN per-batch ring commits (`G-H8`), and a real GLSL 1.10/1.20 implementation on the programmable pipe ABI (`G-H9`, see below).
 - **GPU Medium**: **Fixed** `G-M1`, `G-M2`, `G-M5`, `G-M7`, `G-M9`, `G-M14`. Partially fixed: `G-M10` (`GL_POSITION` eye transform, scissor / colour mask honoured by clears on the pipe path), `G-M11` (GLSL object tables, uniforms, VBO GPU copies and streaming are dynamically sized). Remaining: `G-M3` (GART), `G-M4` (big-endian wire format), `G-M6`, `G-M8`, `G-M12`, `G-M13`.
 
-### SMB client and boot image (2026-12-23, against Samba 4.23)
-- **Servers missing in the boot image**: `smb-srv`, `udf-srv`, `squashfs-srv` and `btrfs-srv` are built and known to
-  init, but not listed in `hal/common/boot_mods.{S,h}`, so `start smb-srv` and `smb=` do nothing.
-- **Large SMB writes**: `cp` of a 350 KB file to an SMB share hangs `smb-srv`: the WRITE request is never sent, and all
-  later requests time out. The small writes of `seq 1 14000 > /smb/file` arrive.
+### SMB client and boot image (2026-12-23)
+- **SMB at boot only without a login**: init passes `smb-srv` the target of `smb=` on the kernel command line, but no
+  `user=` and `pass=`. Mounts through `/dev/smb` take them.
+- **Small boot images**: m68k, sparc32, PReP and NuBus leave out `smb-srv`, `btrfs-srv`, `squashfs-srv` and `udf-srv`,
+  as they do `gpu-srv`.
 
 ### Open after the PR #14–#24 merge (2026-12-14)
 - **Rivr nc over loopback**: `printf 'GET ...' | /ext2/bin/nc 127.0.0.1 8082` exits 1 against the
