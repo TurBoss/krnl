@@ -76,7 +76,7 @@ void normalize_uuid(const char* in, size_t in_len, char (&out)[33]) {
 
 uint32_t pv_sector_size(const PvSource& pv) {
     uint32_t ss = pv.sector_size ? pv.sector_size : (pv.dev ? pv.dev->sector_size : 512u);
-    if (ss != 512u && ss != 2048u && ss != 4096u) ss = 512u;
+    if (ss != 512u && ss != 1024u && ss != 2048u && ss != 4096u) ss = 512u;
     return ss;
 }
 
@@ -1638,6 +1638,12 @@ size_t discover_lvm2(abi::IoRing& ring, const PvSource* pvs, size_t pv_count,
 
 bool is_lvm_dev(const BlkDev* dev) {
     return dev && dev->read_sector == lvm_read_sector;
+}
+
+bool lvm_uses(const BlkDev* dev, const BlkDev* pv) {
+    if (!is_lvm_dev(dev)) return false;
+    for (const BoundPv& p : reinterpret_cast<const LvmDev*>(dev)->pvs) if (p.present && p.src.dev == pv) return true;
+    return false;
 }
 
 bool resync_lvm_lv(BlkDev* dev, abi::IoRing& ring) {

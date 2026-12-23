@@ -239,6 +239,19 @@ struct BlkDiscardRange {
     uint64_t offset; // byte offset relative to disk or partition
     uint64_t length; // byte length to discard
 };
+// A write at this position (aux[1]) by uid 0 opens the disk or partition as an encrypted volume, /dev/mapper/<name>. The payload,
+// in shared memory only, is a BlkCryptMap, the key (AES-XTS, 32 or 64 bytes) and the name. "crypt close <name>" in /dev/blk0.ctl ends it.
+constexpr uint64_t kBlkCrypt = 1ull << 60;
+
+struct BlkCryptMap {
+    uint64_t offset;      // of the data in the disk or partition, in bytes
+    uint64_t size;        // in bytes, 0 = all that follows
+    uint64_t iv;          // number of the first sector, which always counts units of 512 bytes
+    uint32_t sector_size; // 512 to 4096: what is encrypted as one
+    uint32_t flags;       // kCryptDiscards
+    uint32_t key_len, name_len;
+};
+inline constexpr uint32_t kCryptDiscards = 1u << 0; // pass discards on, which shows what is unused
 
 enum SqeFlags : uint8_t {
     kSqeFlagShm       = 1u << 0, // Zero-copy read/write: aux[0] = shm_id, offset = byte offset
