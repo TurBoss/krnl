@@ -14,6 +14,7 @@
 #include "../../common/acpi.h"
 #include "../../common/fdt_cpus.h"
 #include "../../common/fdt_platform.h"
+#include "../../common/report.h"
 #include "../../common/direct_map.h"
 #include "../../common/percpu.h"
 #include "../../common/pl011.h"
@@ -79,6 +80,13 @@ void boot_report(void (*put)(const char*, size_t)) {
 }
 #else
 constexpr bool kPine = false;
+#if defined(KRNL_RASPI4B) || defined(KRNL_RK3326_R36S)
+void boot_report(void (*put)(const char*, size_t)) {
+    if (!hal::fdt::g_platform_dropped) return;
+    hal::Report{put}.s("[hal] WARNING: platform device table full, devices dropped: ").u(
+        static_cast<uint32_t>(hal::fdt::g_platform_dropped)).s("\n");
+}
+#endif
 #endif
 #ifdef KRNL_RASPI4B
 constexpr bool kRaspi4 = true;
@@ -1465,7 +1473,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .idle_state = idle_state,
         .idle_enter = idle_enter,
         .cpu_topology = cpu_topology,
-#ifdef KRNL_PINE_A64_PLUS
+#if defined(KRNL_PINE_A64_PLUS) || defined(KRNL_RASPI4B) || defined(KRNL_RK3326_R36S)
         .boot_report = boot_report,
 #endif
     };

@@ -164,6 +164,7 @@ inline void add_if_missing(const hal::PlatformDevice& dev) {
         if (g_devices[i].kind == dev.kind && g_devices[i].phys == dev.phys) return;
     }
     if (g_device_count < kMaxDevices) g_devices[g_device_count++] = dev;
+    else ++hal::fdt::g_platform_dropped;
 }
 
 inline void register_devices(const hal::fdt::FdtView* fdt, Mailbox& mbox, uintptr_t direct_base) {
