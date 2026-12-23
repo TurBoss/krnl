@@ -646,7 +646,7 @@ bool check_image(const std::string& path, std::string& why, bool replay = false)
     return (rc == 0 || rc == 1) && repairs == 0;
 }
 
-unsigned g_cuts = 0;
+unsigned g_cuts = 0, g_torn_commits = 0, g_refused_commits = 0;
 
 void report(const char* volume, size_t event, uint32_t op, const std::string& why) {
     if (fake::failed < 5) fprintf(stderr, "%s, cut after event %zu in request %u: %s\n", volume, event, op, why.c_str());
@@ -669,13 +669,27 @@ void cut_power(const Volume& v, const std::vector<Event>& trace, size_t first, s
             at += n;
         }
     }
+    bool torn_commit = false;
+    for (size_t i = first; i < end; ++i) {
+        const Bytes& d = trace[i].data;
+        if (trace[i].flush || d.size() < 1024 || abi::rd_be32(d.data()) != jbd2::kMagic || abi::rd_be32(d.data() + jbd2::kHdrType) != jbd2::kCommit) continue;
+        const uint8_t* now = g_disk.mem + trace[i].at;
+        torn_commit = torn_commit || (memcmp(now, d.data(), 512) == 0 && memcmp(now, d.data(), d.size()) != 0);
+    }
     ++g_cuts;
+    g_torn_commits += torn_commit;
     const uint32_t op = end ? trace[end - 1].op : 0, synced = end ? trace[end - 1].synced : 0;
     std::string why;
     if (pick(4) == 0) { // e2fsck replays what we wrote
         const std::string copy = path + ".copy";
         CHECK(run("cp --sparse=always " + path + " " + copy) == 0);
-        if (!check_image(copy, why, true)) report(v.name, end, op, "e2fsck repaired more than the journal: " + why);
+        bool usable = check_image(copy, why, true);
+        // e2fsck 1.47.4, unlike Linux and ext2-srv, rejects a commit block of which only the header is new. It has to repair the volume then.
+        if (!usable && torn_commit && why.find("was corrupt, replay was aborted") != std::string::npos) {
+            ++g_refused_commits;
+            usable = check_image(copy, why);
+        }
+        if (!usable) report(v.name, end, op, "e2fsck repaired more than the journal: " + why);
         else {
             const Disk before = g_disk;
             g_disk.mem = nullptr, g_disk.undo = nullptr;
@@ -923,7 +937,7 @@ void test_format(const Format& f) {
     m = changed(jsb + jbd2::kSbFeatureIncompat, 0x40);
     CHECK(!m.writable && m.reason == "its journal has unknown features");
     m = changed(jsb + jbd2::kSbErrno + 3, 5);
-    CHECK(!m.writable && m.reason == (csum ? "its journal is damaged" : "its journal has recorded an error"));
+    CHECK(!m.writable && m.reason == (csum ? "its journal is damaged" : "its journal has recorded an error") && m.data == (csum ? old : want));
     m = changed(jsb + jbd2::kSbBlockSize + 2, 1);
     CHECK(!m.writable && m.reason == "its journal is damaged" && m.data == old);
     if (log.incompat == 0) {
@@ -1204,7 +1218,7 @@ void test_volume(const Volume& v, uint32_t cuts) {
             cut_power(v, trace, flushed, x, c.states, path);
             if (fake::failed >= 5) break;
         }
-        printf("%s: %u power cuts\n", v.name, g_cuts);
+        printf("%s: %u power cuts, %u of them in a commit block, %u of these refused by e2fsck\n", v.name, g_cuts, g_torn_commits, g_refused_commits);
         for (size_t end = trace.size() / 2; flushed < end || trace[flushed].op == trace[flushed - 1].op; ++flushed)
             if (!trace[flushed].flush) g_disk.store(trace[flushed].at, trace[flushed].data.data(), trace[flushed].data.size());
         fuzz(cuts * 2);

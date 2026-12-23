@@ -99,6 +99,7 @@ public:
         const char* why = open(ino);
         if (!why && recover) why = scan();
         if (why) return why;
+        if (rd_be32(super_.data() + jbd2::kSbErrno)) return "its journal has recorded an error";
         if (version1_) return "its journal has the format of version 1";
         // A transaction ends between two requests. The largest request changes a bitmap in every group.
         if (static_cast<uint64_t>(fs.num_groups) + fs.gd_blocks + kRequestBlocks > capacity() / 2u) return "its journal is too small for it";
@@ -222,7 +223,7 @@ public:
     bool commit() {
         if (!active_) return false;
         fs_->free_blocks_count -= pending_;
-        for (const Range& r : freed_) fs_->clear_used(r.blk, r.n);
+        for (Range& r : freed_) if (!fs_->clear_used(r.blk, r.n)) r.n = 0; // nothing to trim, as some were free
         if (!fs_->flush_super_and_gd(true) || !active_) return abort(kWriteError);
         if (!fs_->flush_dirty_blocks_batched(true)) return abort(kWriteError); // ordered mode: data before the metadata that refers to it
 
@@ -337,7 +338,7 @@ private:
             if (!runs_.empty() && runs_.back().blk + runs_.back().n == blk) ++runs_.back().n;
             else if (!runs_.push(Run{pos, blk, 1})) return "no memory for its journal";
         }
-        return rd_be32(s + jbd2::kSbErrno) ? "its journal has recorded an error" : nullptr;
+        return nullptr;
     }
 
     uint32_t super_csum() const {
