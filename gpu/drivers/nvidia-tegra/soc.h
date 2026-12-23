@@ -37,8 +37,6 @@ enum Clk : uint32_t {
 
 void clk_enable(const Soc& s, uint32_t clk, bool on);
 void rst_assert(const Soc& s, uint32_t clk, bool on);
-// CLK_SOURCE_* register: parent in bits 31:30, 7.1 divider (divisor = div_x2 / 2 + 1) in bits 7:0
-void clk_source(const Soc& s, uint32_t reg, uint32_t parent, uint32_t div_x2);
 
 // PMC power partitions (Linux include/soc/tegra/pmc.h)
 enum Partition : uint32_t { kPart3d = 1, kPart3d1 = 13 };

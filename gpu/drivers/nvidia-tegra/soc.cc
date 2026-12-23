@@ -57,11 +57,6 @@ void rst_assert(const Soc& s, uint32_t clk, bool on) {
     wr(s.car + kRstSet[bank] + (on ? 0u : 4u), bit);
 }
 
-void clk_source(const Soc& s, uint32_t reg, uint32_t parent, uint32_t div_x2) {
-    if (!s.car) return;
-    wr(s.car + reg, (parent & 3u) << 30 | (div_x2 & 0xFFu));
-}
-
 bool partition_on(const Soc& s, uint32_t part) {
     return s.pmc && (rd(s.pmc + kPwrgateStatus) >> part & 1u);
 }
