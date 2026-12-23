@@ -3169,6 +3169,40 @@ static void test_render() {
         st.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClamp;
         CHECK(!drv.stage_textures(st, 1, 3, fs, border));
         CHECK(drv.reason && std::strstr(drv.reason, "GL_CLAMP"));
+
+        // Geometry: direct primitives, index buffers, converted quads and line loops
+        draw::Inputs in;
+        gpu::pipe::Draw dr;
+        dr.prim = abi::PipePrim::kTriangles, dr.first = 5, dr.count = 6, dr.instances = 2, dr.base_instance = 1;
+        CHECK(drv.geometry(st, dr, in));
+        CHECK(in.draw.type == prim::hw_type(abi::PipePrim::kTriangles, 0) && in.draw.count == 6 && !in.draw.index_iova);
+        CHECK(in.index_offset == 5 && in.first_instance == 1 && in.draw.instances == 2 && in.polygons);
+        CHECK(in.mem.values_iova % 16 == 0 && in.mem.vram_iova == mem::kBase);
+        const uint16_t qi[8] = {10, 11, 12, 13, 20, 21, 22, 23};
+        std::memcpy(vram.cpu + 0x50000, qi, sizeof qi);
+        st.ib.mem = {0x50000, sizeof qi}, st.ib.index_bytes = 2;
+        dr.indexed = true, dr.first = 0, dr.count = 8, dr.base_vertex = -3, dr.prim = abi::PipePrim::kLines;
+        CHECK(drv.geometry(st, dr, in));
+        CHECK(in.draw.index_iova == mem::kBase + 0x50000 && in.draw.index_bytes == 2 && in.index_offset == uint32_t(-3));
+        CHECK(!in.polygons);
+        dr.prim = abi::PipePrim::kQuads;
+        CHECK(drv.geometry(st, dr, in));
+        CHECK(in.draw.type == prim::hw_type(abi::PipePrim::kTriangles, 0) && in.draw.count == 12 && in.draw.index_bytes == 4);
+        const uint64_t ipa = walk(m.phys, g.global().root_pa(), 48, in.draw.index_iova & mmu::kVaMask);
+        const uint8_t* ic = ipa != ~0ull ? m.phys.cpu(ipa) : nullptr;
+        CHECK(ic != nullptr);
+        if (ic) {
+            uint32_t v[12];
+            std::memcpy(v, ic, sizeof v);
+            bool from_quads = true; // two triangles per quad, from its own indices
+            for (uint32_t i = 0; i < 12; ++i) from_quads &= i < 6 ? v[i] >= 10 && v[i] <= 13 : v[i] >= 20 && v[i] <= 23;
+            CHECK(from_quads);
+        }
+        dr.indexed = false, dr.prim = abi::PipePrim::kLineLoop, dr.count = 4;
+        CHECK(drv.geometry(st, dr, in));
+        CHECK(in.draw.type == prim::hw_type(abi::PipePrim::kLineStrip, 0) && in.restart && in.restart_index == ~0u);
+        dr.indexed = true, dr.prim = abi::PipePrim::kQuads, dr.count = 12; // past the index buffer
+        CHECK(!drv.geometry(st, dr, in));
         drv.release();
     }
     m.phys.free(vram);

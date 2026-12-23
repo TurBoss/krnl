@@ -61,6 +61,9 @@ public:
     // to border (entries of border::kEntryBytes)
     bool stage_textures(const gpu::pipe::State& st, uint32_t stage, uint32_t units, draw::Stage& out,
                         usr::Vec<uint8_t>& border);
+    // Primitive, indices, instances and the current attribute values of a draw; primitives the hardware lacks
+    // (line loops, quads, quad strips, polygons) are converted into an index list in scratch memory
+    bool geometry(const gpu::pipe::State& st, const gpu::pipe::Draw& d, draw::Inputs& in);
     bool blit(const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src, const gpu::pipe::Blit& b);
     bool wait_idle();
 
