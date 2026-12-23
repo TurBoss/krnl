@@ -1502,7 +1502,7 @@ NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x v
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
-NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h $(NET_WIFI_HDRS) $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h \
+NET_HDRS := user/common/random.h net/drivers/nic.h net/drivers/usb-net.h $(NET_WIFI_HDRS) $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h \
 	user/common/klog.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS) $(wildcard include/crypto/*.h)
 
@@ -2216,7 +2216,7 @@ $(USER_DIR)/btrfs-srv.elf: fs/btrfs-srv/main.cc fs/btrfs-srv/btrfs.h user/common
 	$(CXX) $(USER_CXXFLAGS) -c fs/btrfs-srv/main.cc -o $(USER_DIR)/btrfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/btrfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/smb-srv.elf: fs/smb-srv/main.cc $(wildcard include/crypto/*.h) user/common/mount_args.h user/common/open_files.h user/common/vec.h user/common/klog.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/smb-srv.elf: fs/smb-srv/main.cc $(wildcard include/crypto/*.h) user/common/mount_args.h user/common/open_files.h user/common/vec.h user/common/klog.h user/common/random.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/smb-srv/main.cc -o $(USER_DIR)/smb-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/smb-srv.o $(USER_LIB)
@@ -2435,7 +2435,7 @@ $(USER_DIR)/bt_uart_hci.o: bt/drivers/uart_hci.cc $(BT_HDRS) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
 
-$(USER_DIR)/bt-srv.elf: bt/bt-srv/main.cc $(BT_HDRS) $(BT_CORE_OBJS) $(BT_PROFILE_OBJS) $(BT_DRV_OBJS) $(USB_HDRS) $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/bt-srv.elf: bt/bt-srv/main.cc $(BT_HDRS) $(BT_CORE_OBJS) $(BT_PROFILE_OBJS) $(BT_DRV_OBJS) $(USB_HDRS) $(ABI_HDRS) user/common/klog.h user/common/random.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -Iusb -c bt/bt-srv/main.cc -o $(USER_DIR)/bt-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bt-srv.o $(BT_CORE_OBJS) $(BT_PROFILE_OBJS) $(BT_DRV_OBJS) $(USER_LIB)

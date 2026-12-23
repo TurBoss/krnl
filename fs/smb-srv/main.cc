@@ -4,6 +4,7 @@
 
 #include "abi/endian.h"
 #include "common/klog.h"
+#include "common/random.h"
 #include "common/open_files.h"
 #include "common/read_all.h"
 #include "common/ring_client.h"
@@ -232,6 +233,9 @@ struct SmbClient {
     bool     sign_active = false;
     bool     encrypt_active = false;
     uint64_t enc_nonce_ctr = 0;
+    struct { // drawn for each connection
+        uint8_t guid[16], challenge[8], nonce[3];
+    } random{};
     uint8_t  session_base_key[16]{};
     uint8_t  signing_key[16]{};
     uint8_t  encrypt_key[16]{};
@@ -250,18 +254,6 @@ struct SmbClient {
             }
         }
         return fd;
-    }
-
-    void read_random(abi::IoRing& ring, uint8_t* dst, size_t len) {
-        const int32_t ufd = open_retry(ring, "/dev/urandom", abi::kOpenRead);
-        if (ufd >= 0) {
-            (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(ufd),
-                                                     reinterpret_cast<uintptr_t>(dst),
-                                                     static_cast<uint32_t>(len), 0, 223));
-            usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(ufd), 0, 0, 0, 224));
-            return;
-        }
-        for (size_t i = 0; i < len; ++i) dst[i] = static_cast<uint8_t>(0xA5u ^ (i * 17u));
     }
 
     void close_tcp(abi::IoRing& ring) {
@@ -470,7 +462,7 @@ struct SmbClient {
             abi::wr_le32(th + 0u, kSmb3TransformMagic);
             // 11-byte CCM nonce (remaining 5 bytes zero-padded)
             uint8_t nonce11[11]{};
-            read_random(ring, nonce11, 3u);
+            __builtin_memcpy(nonce11, random.nonce, sizeof(random.nonce));
             abi::wr_le64(nonce11 + 3u, ++enc_nonce_ctr);
             __builtin_memcpy(th + 20u, nonce11, 11u);
             __builtin_memset(th + 31u, 0, 5u);
@@ -584,6 +576,10 @@ struct SmbClient {
         static constexpr uint16_t kDialects[4] = {0x0202u, 0x0210u, 0x0300u, 0x0302u};
         // Body: 36B fixed + 8B dialects = 44B
         constexpr size_t kBodyLen = 36u + 8u;
+        if (!usr::wait_random(ring, &random, sizeof(random))) {
+            last_err = "random";
+            return false;
+        }
         usr::Vec<uint8_t> req, resp;
         if (!begin_smb2(req, kCmdNegotiate, kBodyLen, 0u)) return false;
         uint8_t* b = req.data() + 4u + kSmb2HdrLen;
@@ -593,7 +589,7 @@ struct SmbClient {
         abi::wr_le16(b + 4u, 1u);           // SecurityMode: SIGNING_ENABLED
         abi::wr_le16(b + 6u, 0u);           // Reserved
         abi::wr_le32(b + 8u, kCapEncryption); // Capabilities: SMB2_GLOBAL_CAP_ENCRYPTION
-        read_random(ring, b + 12u, 16u);    // ClientGuid
+        __builtin_memcpy(b + 12u, random.guid, 16u);
         abi::wr_le64(b + 28u, 0u);          // ClientStartTime
 
         for (size_t i = 0; i < 4u; ++i) abi::wr_le16(b + 36u + i * 2u, kDialects[i]);
@@ -640,7 +636,7 @@ struct SmbClient {
     }
 
     // Build SPNEGO NegTokenResp wrapping NTLMSSP Type 3 (Authenticate)
-    void build_ntlm_type3_spnego(abi::IoRing& ring, const uint8_t challenge[8],
+    void build_ntlm_type3_spnego(const uint8_t challenge[8],
                                  const uint8_t* target_info, size_t target_info_len,
                                  usr::Vec<uint8_t>& out) {
         usr::Vec<uint8_t> lm_resp, nt_resp, dom_u16, user_u16, ws_u16;
@@ -677,9 +673,6 @@ struct SmbClient {
             }
 
             // NTLMv2 client blob (`temp`)
-            uint8_t client_chal[8]{};
-            read_random(ring, client_chal, sizeof(client_chal));
-
             usr::Vec<uint8_t> chal_and_blob;
             (void)chal_and_blob.append(challenge, 8u);
             const size_t blob_start = chal_and_blob.size();
@@ -687,7 +680,7 @@ struct SmbClient {
             blob_hdr[0] = 0x01u; // RespType
             blob_hdr[1] = 0x01u; // HiRespType
             abi::wr_le64(blob_hdr + 8u, ts);
-            __builtin_memcpy(blob_hdr + 16u, client_chal, 8u);
+            __builtin_memcpy(blob_hdr + 16u, random.challenge, 8u);
             (void)chal_and_blob.append(blob_hdr, sizeof(blob_hdr));
             if (target_info && target_info_len > 0u) {
                 (void)chal_and_blob.append(target_info, target_info_len);
@@ -796,7 +789,7 @@ struct SmbClient {
         }
 
         usr::Vec<uint8_t> tok3;
-        build_ntlm_type3_spnego(ring, challenge, tinfo, tinfo_len, tok3);
+        build_ntlm_type3_spnego(challenge, tinfo, tinfo_len, tok3);
 
         usr::Vec<uint8_t> req2, resp2;
         if (!begin_smb2(req2, kCmdSessionSetup, 24u + tok3.size())) return false;
