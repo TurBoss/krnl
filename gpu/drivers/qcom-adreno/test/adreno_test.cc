@@ -21,6 +21,7 @@
 #include "drivers/qcom-adreno/vfd.h"
 #include "drivers/qcom-adreno/blit.h"
 #include "drivers/qcom-adreno/tex.h"
+#include "drivers/qcom-adreno/mem.h"
 #include "drivers/qcom-adreno/desc.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
@@ -2335,6 +2336,76 @@ static void test_tex() {
     CHECK(!tex::emit(o2, tex::Stage::kCs, 0x40, 256, 0x10, 1));
 }
 
+static void test_mem() {
+    Model m;
+    g_model = &m;
+    uint32_t flushes = 0;
+    static uint32_t* s_flushes;
+    s_flushes = &flushes;
+    m.p.smmu_tlb_flush = [](void*, SmmuContext c, uint32_t asid) {
+        if (c == SmmuContext::kGpu && asid == 3) ++*s_flushes;
+    };
+    {
+        mmu::PageTable pt;
+        CHECK(pt.init(m.p));
+        DmaBuf vram{};
+        CHECK(m.phys.alloc(4u << 20, vram));
+        mem::Space sp;
+        CHECK(!sp.init(m.p, pt, 3, vram.pa + 1, 4u << 20, 64u << 20));
+        CHECK(sp.init(m.p, pt, 3, vram.pa, 4u << 20, 64u << 20));
+        CHECK_EQ(walk(m.phys, pt.root_pa(), 48, mem::Space::iova(0x123456)), vram.pa + 0x123456);
+        CHECK_EQ(walk(m.phys, pt.root_pa(), 48, mem::Space::iova(4u << 20)), ~0ull); // guard page
+        uint64_t off = 0, size = 0;
+        uint8_t* cpu = nullptr;
+        CHECK(sp.take(5000, off, cpu, size));
+        CHECK(off > (4u << 20) && size == 8192 && cpu);
+        CHECK(m.phys.cpu(walk(m.phys, pt.root_pa(), 48, mem::Space::iova(off + 4100))) == cpu + 4100);
+        CHECK(sp.cpu(off + 100, 8000) == cpu + 100);
+        CHECK(!sp.cpu(off + 100, 8100));
+        uint64_t off2 = 0, size2 = 0;
+        uint8_t* cpu2 = nullptr;
+        CHECK(sp.take(2u << 20, off2, cpu2, size2));
+        CHECK_EQ(off2 % (2u << 20), 0u);
+        uint64_t d = 0;
+        CHECK(m.phys.cpu(pt.translate(mem::Space::iova(off2) + 0x1ff000, &d)) == cpu2 + 0x1ff000);
+        CHECK_EQ(d & 3, 1u); // one block
+        CHECK(!sp.take(65u << 20, off, cpu, size));
+        // Shared buffers only with IO-coherent accesses
+        const uint64_t bus[3] = {0x900000000ull, 0x900010000ull, 0x900004000ull};
+        uint8_t host[3 * 4096];
+        uint64_t moff = 0;
+        CHECK(!sp.map(bus, 3, 4096, host, moff));
+        m.p.dma_coherent = true;
+        CHECK(!sp.map(bus, 3, 2048, host, moff));
+        CHECK(sp.map(bus, 3, 4096, host, moff));
+        CHECK_EQ(pt.translate(mem::Space::iova(moff + 4096 + 12), &d), 0x900010000ull + 12);
+        CHECK_EQ(pt.translate(mem::Space::iova(moff + 8192)), 0x900004000ull);
+        CHECK(sp.cpu(moff + 8192, 4096) == host + 8192);
+        CHECK_EQ(sp.mappings(), 3u);
+        // give only frees take memory, unmap only shared buffers
+        CHECK_EQ(sp.give(moff), 0u);
+        sp.unmap(off);
+        CHECK_EQ(sp.mappings(), 3u);
+        const uint32_t f0 = flushes;
+        sp.unmap(moff);
+        CHECK_EQ(pt.translate(mem::Space::iova(moff)), ~0ull);
+        CHECK_EQ(flushes, f0 + 1);
+        const size_t live = m.phys.live;
+        CHECK_EQ(sp.give(off), 8192u);
+        CHECK_EQ(m.phys.live, live - 1);
+        CHECK_EQ(pt.translate(mem::Space::iova(off)), ~0ull);
+        // Freed space is handed out again
+        uint64_t off3 = 0;
+        CHECK(sp.take(4096, off3, cpu, size));
+        CHECK_EQ(off3, off);
+        sp.release();
+        CHECK_EQ(pt.translate(mem::Space::iova(0)), ~0ull);
+        CHECK_EQ(sp.mappings(), 0u);
+        m.phys.free(vram);
+    }
+    CHECK_EQ(m.phys.live, 0u);
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -2355,6 +2426,7 @@ int main() {
     test_vfd();
     test_blit();
     test_tex();
+    test_mem();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
