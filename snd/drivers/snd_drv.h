@@ -44,6 +44,9 @@ struct SndDev {
     uint32_t (*set_rate)(SndDev* self, abi::IoRing& ring, uint32_t rate) = nullptr;
     // Optional: ends playback that has run dry; returns the ms until it wants to be called again, 0 = at the next write.
     uint32_t (*poll)(SndDev* self, abi::IoRing& ring) = nullptr;
+    // Optional: hardware-specific control commands and status lines exposed via /dev/snd/controlC*.
+    int32_t (*ctl_cmd)(SndDev* self, abi::IoRing& ring, const char* cmd, size_t len) = nullptr;
+    size_t  (*ctl_status)(SndDev* self, char* out, size_t cap) = nullptr;
 };
 
 struct Opl3Dev {
@@ -67,12 +70,12 @@ struct MidiDev {
     int32_t (*read)(MidiDev* self, uint8_t* out, size_t max_len) = nullptr;
 };
 
-constexpr size_t kMaxSndCards = 4;
+constexpr size_t kMaxSndCards = 8;
 
 size_t   probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards);
 SndDev*  probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 SndDev*  probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
-SndDev*  probe_rad1_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+size_t   probe_rad1_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, SndDev** out, size_t max_cards);
 SndDev*  probe_a64_audio(abi::IoRing& ring);
 SndDev*  probe_bcm_pwm_audio(abi::IoRing& ring);
 SndDev*  probe_rk817_audio(abi::IoRing& ring);

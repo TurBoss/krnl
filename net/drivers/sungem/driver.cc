@@ -1,11 +1,11 @@
-// Apple/Sun GEM (GMAC) PCI Gigabit Ethernet driver
+// Apple/Sun GEM (GMAC) and Sun RIO ERI 10/100 PCI Ethernet driver
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/nic.h"
 
-// Apple UniNorth / K2 SunGEM (106b:0021 / 0032 / 004c) Fast/Gigabit Ethernet PCI NIC driver.
-// Uses BAR0 MMIO (32 KiB) and 16-byte GEM Bus-Master DMA TX/RX descriptor rings (32 entries each).
+// Apple UniNorth/K2 SunGEM (106b:0021/0032/004c), Sun GEM (108e:2bad), and Sun RIO ERI (108e:1101)
+// Fast/Gigabit Ethernet PCI NIC driver. Uses BAR0 MMIO and 16-byte DMA TX/RX descriptor rings.
 
 namespace net {
 namespace {
@@ -13,6 +13,7 @@ namespace {
 // Global registers
 constexpr uintptr_t kGregStat       = 0x000C; // Interrupt Status
 constexpr uintptr_t kGregImask      = 0x0010; // Interrupt Mask (1 = masked)
+constexpr uintptr_t kGregBifCfg     = 0x1004; // BIF PCI Config
 constexpr uintptr_t kGregSwRst      = 0x1010; // Software Reset (bit 0=TX, bit 1=RX)
 
 // TX DMA registers
@@ -32,13 +33,23 @@ constexpr uintptr_t kRxDmaKick      = 0x4100; // RX descriptor kick (multiple of
 constexpr uintptr_t kMacTxReset     = 0x6000;
 constexpr uintptr_t kMacRxReset     = 0x6004;
 constexpr uintptr_t kMacTxCfg       = 0x6030;
+constexpr uint32_t  kTxEnable = 1u << 0, kTxIgnCarrier = 1u << 1, kTxIgnColl = 1u << 2;
 constexpr uintptr_t kMacRxCfg       = 0x6034;
 constexpr uint32_t kRxEnable = 1u << 0, kRxAllGroups = 1u << 4;
 constexpr uintptr_t kMacXifCfg      = 0x603C;
+constexpr uint32_t  kXifTxOe = 1u << 0, kXifDisEcho = 1u << 2, kXifMiiBufOe = 1u << 4;
+constexpr uintptr_t kMacIpG0        = 0x6040;
+constexpr uintptr_t kMacIpG1        = 0x6044;
+constexpr uintptr_t kMacIpG2        = 0x6048;
+constexpr uintptr_t kMacSlot        = 0x604C;
+constexpr uintptr_t kMacMinFsz      = 0x6050;
 constexpr uintptr_t kMacMaxFsz      = 0x6054;
 constexpr uintptr_t kMacAddr0       = 0x6080; // mac[4..5]
 constexpr uintptr_t kMacAddr1       = 0x6084; // mac[2..3]
 constexpr uintptr_t kMacAddr2       = 0x6088; // mac[0..1]
+constexpr uintptr_t kMifFrame       = 0x620C; // MIF MDIO Frame Output
+constexpr uintptr_t kMifCfg         = 0x6210; // MIF Config
+constexpr uint32_t  kMifCfgPhySel = 1u << 0, kMifCfgMdi1 = 1u << 9;
 
 // Descriptor flags
 constexpr uint64_t kTxdSop          = 1ULL << 29;
@@ -60,6 +71,10 @@ static_assert(sizeof(GemDesc) == 16, "SunGEM descriptor must be 16 bytes");
 struct SungemNic {
     NicDev base{};
     uintptr_t mmio = 0;
+    bool is_eri = false;
+    bool has_phy = false;
+    uint32_t phy_addr = 1u;
+    bool full_duplex = true;
     volatile GemDesc* tx_ring = nullptr;
     uint64_t tx_ring_pa = 0;
     volatile GemDesc* rx_ring = nullptr;
@@ -78,6 +93,39 @@ inline uint32_t r32(uintptr_t base, uintptr_t off) {
 }
 inline void w32(uintptr_t base, uintptr_t off, uint32_t v) {
     *reinterpret_cast<volatile uint32_t*>(base + off) = abi::cpu_to_le32(v);
+}
+
+bool mif_read(uintptr_t mmio, uint32_t phy, uint32_t reg, uint16_t* out) {
+    const uint32_t cmd = (1u << 30) | (2u << 28) | ((phy & 0x1Fu) << 23) | ((reg & 0x1Fu) << 18) | (2u << 16);
+    w32(mmio, kMifFrame, cmd);
+    for (uint32_t i = 0; i < 20000u; ++i) {
+        const uint32_t v = r32(mmio, kMifFrame);
+        if ((v & (1u << 16)) != 0u) {
+            *out = static_cast<uint16_t>(v & 0xFFFFu);
+            return true;
+        }
+    }
+    return false;
+}
+
+bool sungem_link_up(NicDev* self) {
+    auto* d = reinterpret_cast<SungemNic*>(self);
+    if (!d->has_phy) return true;
+    uint16_t bmsr = 0, adv = 0, lpa = 0;
+    (void)mif_read(d->mmio, d->phy_addr, 1u, &bmsr);
+    if (!mif_read(d->mmio, d->phy_addr, 1u, &bmsr) || bmsr == 0xFFFFu) return true;
+    if ((bmsr & (1u << 2)) == 0u) return false;
+    if (mif_read(d->mmio, d->phy_addr, 4u, &adv) && mif_read(d->mmio, d->phy_addr, 5u, &lpa)) {
+        const uint16_t common = adv & lpa;
+        const bool fd = (common & (1u << 8 | 1u << 6)) != 0u; // 100TX-FD or 10T-FD
+        if (fd != d->full_duplex) {
+            d->full_duplex = fd;
+            const uint32_t xif = kXifTxOe | (d->is_eri ? kXifMiiBufOe : 0u) | (fd ? kXifDisEcho : 0u);
+            w32(d->mmio, kMacXifCfg, xif);
+            w32(d->mmio, kMacTxCfg, kTxEnable | (fd ? (kTxIgnCarrier | kTxIgnColl) : 0u));
+        }
+    }
+    return true;
 }
 
 int32_t sungem_set_promisc(NicDev* self, abi::IoRing&, bool on) {
@@ -182,12 +230,15 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uint32_t a1 = r32(mmio, kMacAddr1);
     const uint32_t a2 = r32(mmio, kMacAddr2);
 
+    const bool is_eri = (pinfo.vendor == abi::kPciVendSun && pinfo.device == abi::kPciDevSunEri);
+
     // 2. Global software reset (TX + RX).
     w32(mmio, kGregImask, 0xFFFFFFFFu);
     w32(mmio, kGregSwRst, 0x03u);
     for (uint32_t i = 0; i < 100000u; ++i) {
         if ((r32(mmio, kGregSwRst) & 0x03u) == 0u) break;
     }
+    if (is_eri) w32(mmio, kGregBifCfg, 0u);
     w32(mmio, kMacTxCfg, 0);
     w32(mmio, kMacRxCfg, 0);
     usr::pci_dma_on(ring, pinfo);
@@ -196,10 +247,12 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     NicProbe<SungemNic> probe(ring);
     if (!probe.dev) return nullptr;
     SungemNic& d = *probe.dev;
+    d.is_eri = is_eri;
+    const uint64_t dma_limit = is_eri ? kDma32 : 0ull;
     uint64_t desc_pa = 0, pkt_pa = 0, tx_pa = 0;
-    const uintptr_t desc_va = nic_dma_alloc(&d.base, ring, 4096u, &desc_pa);
-    const uintptr_t pkt_va  = nic_dma_alloc(&d.base, ring, kRingEntries * kRxBufStride, &pkt_pa);
-    const uintptr_t tx_va   = nic_dma_alloc(&d.base, ring, kTxBufSlots * kTxBufStride, &tx_pa);
+    const uintptr_t desc_va = nic_dma_alloc(&d.base, ring, 4096u, &desc_pa, dma_limit);
+    const uintptr_t pkt_va  = nic_dma_alloc(&d.base, ring, kRingEntries * kRxBufStride, &pkt_pa, dma_limit);
+    const uintptr_t tx_va   = nic_dma_alloc(&d.base, ring, kTxBufSlots * kTxBufStride, &tx_pa, dma_limit);
     if (!desc_va || !pkt_va || !tx_va) return nullptr;
 
     d.mmio = mmio;
@@ -227,30 +280,51 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     nic_mb();
 
-    // 5. Program MAC address, max frame size, XIF, TX/RX DMA descriptor bases, and enable.
+    // 5. Detect MII PHY on Sun RIO ERI / Sun GEM (internal PHY 1 vs external PHY 0).
+    if (pinfo.vendor == abi::kPciVendSun) {
+        const uint32_t mcfg = r32(mmio, kMifCfg);
+        if ((mcfg & kMifCfgMdi1) != 0u) {
+            w32(mmio, kMifCfg, mcfg | kMifCfgPhySel);
+            d.phy_addr = 0u;
+        } else {
+            w32(mmio, kMifCfg, mcfg & ~kMifCfgPhySel);
+            d.phy_addr = 1u;
+        }
+        uint16_t bmsr = 0;
+        if (mif_read(mmio, d.phy_addr, 1u, &bmsr) && bmsr != 0u && bmsr != 0xFFFFu) {
+            d.has_phy = true;
+        }
+    }
+
+    // 6. Program MAC address, timing, max frame size, XIF, TX/RX DMA descriptor bases, and enable.
     w32(mmio, kMacTxReset, 1u);
     w32(mmio, kMacRxReset, 1u);
     w32(mmio, kMacAddr0, (static_cast<uint32_t>(d.base.mac[4]) << 8) | d.base.mac[5]);
     w32(mmio, kMacAddr1, (static_cast<uint32_t>(d.base.mac[2]) << 8) | d.base.mac[3]);
     w32(mmio, kMacAddr2, (static_cast<uint32_t>(d.base.mac[0]) << 8) | d.base.mac[1]);
+    w32(mmio, kMacIpG0, 0u);
+    w32(mmio, kMacIpG1, 8u);
+    w32(mmio, kMacIpG2, 4u);
+    w32(mmio, kMacSlot, 0x40u);
+    w32(mmio, kMacMinFsz, 0x40u);
     w32(mmio, kMacMaxFsz, 1518u | (2048u << 16));
-    w32(mmio, kMacXifCfg, 0x00000001u); // TX output enable
+    w32(mmio, kMacXifCfg, kXifTxOe | (is_eri ? (kXifMiiBufOe | kXifDisEcho) : 0u));
 
     w32(mmio, kTxDmaDbLow, static_cast<uint32_t>(d.tx_ring_pa & 0xFFFFFFFFULL));
     w32(mmio, kTxDmaDbHi,  static_cast<uint32_t>(d.tx_ring_pa >> 32));
-    w32(mmio, kTxDmaCfg,   0x00000001u); // Enable TX DMA, 32-entry ring
+    w32(mmio, kTxDmaCfg,   is_eri ? ((0x100u << 10) | 1u) : 0x00000001u); // Enable TX DMA, 32-entry ring
 
     w32(mmio, kRxDmaDbLow, static_cast<uint32_t>(d.rx_ring_pa & 0xFFFFFFFFULL));
     w32(mmio, kRxDmaDbHi,  static_cast<uint32_t>(d.rx_ring_pa >> 32));
     w32(mmio, kRxDmaKick,  d.rx_kick);
     w32(mmio, kRxDmaCfg,   0x00000001u); // Enable RX DMA, 32-entry ring
 
-    w32(mmio, kMacTxCfg,   0x00000001u); // Enable TX MAC
+    w32(mmio, kMacTxCfg,   kTxEnable | (is_eri ? (kTxIgnCarrier | kTxIgnColl) : 0u));
     w32(mmio, kMacRxCfg,   kRxEnable | kRxAllGroups);
     w32(mmio, kGregImask,  0xFFFFFFEEu); // Unmask TX/RX done
     nic_mb();
 
-    d.base.name = "sungem";
+    d.base.name = is_eri ? "suneri" : "sungem";
     d.base.needs_rx_poll_sleep = true;
     d.base.tx_frame = sungem_tx_frame;
     d.base.rx_has_pending = sungem_rx_has_pending;
@@ -258,6 +332,7 @@ NicDev* probe_sungem_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_repost = sungem_rx_repost;
     d.base.ack_irq = sungem_ack_irq;
     d.base.set_promisc = sungem_set_promisc;
+    if (d.has_phy) d.base.link_up = sungem_link_up;
 
     nic_claim_irq(&d.base, ring, pinfo.irq);
     return probe.done();

@@ -254,7 +254,7 @@ void lsi_release(ScsiHba* hba, abi::IoRing& ring) {
 BlkDev* probe_lsi53c8xx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // BAR0 = I/O, BAR1 = memory-mapped registers.
     const uintptr_t mmio = abi::pci_bar_va(pinfo, 1) ? abi::pci_bar_va(pinfo, 1) : abi::pci_bar_va(pinfo, 0);
-    if (pinfo.vendor != 0x1000u || mmio == 0) return nullptr;
+    if (pinfo.vendor != 0x1000u || pinfo.device > 0x0021u || mmio == 0) return nullptr;
     if (pinfo.cls != abi::kPciClassStorage || pinfo.sub != 0x00u) return nullptr;
 
     usr::init_heap(&ring);
