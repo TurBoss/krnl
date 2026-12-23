@@ -2653,6 +2653,15 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_lynx3d_lynx3d_display.o \
 	$(USER_DIR)/fb_lynx3d_lynx3d_2d.o \
 	$(USER_DIR)/fb_lynx3d_lynx3d_3d.o \
+	$(USER_DIR)/fb_pcx.o \
+	$(USER_DIR)/fb_pcx_pcx_hw.o \
+	$(USER_DIR)/fb_pcx_pcx_render.o \
+	$(USER_DIR)/fb_pcx_pcx_scene.o \
+	$(USER_DIR)/fb_pcx_pcx_tsp.o \
+	$(USER_DIR)/fb_pcx_pcx_tex.o \
+	$(USER_DIR)/fb_pcx_pcx_texfmt.o \
+	$(USER_DIR)/fb_pcx_pcx_tables.o \
+	$(USER_DIR)/fb_pcx_pcx_3d.o \
 	$(USER_DIR)/fb_common_agp.o \
 	$(USER_DIR)/fb_common_tnl.o \
 	$(NVC_OBJS) \
@@ -3157,6 +3166,14 @@ $(USER_DIR)/fb_lynx3d.o: gpu/drivers/smi-lynx3d/driver.cc $(LYNX3D_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 $(USER_DIR)/fb_lynx3d_%.o: gpu/drivers/smi-lynx3d/%.cc $(LYNX3D_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+PCX_HDRS := $(wildcard gpu/drivers/powervr-pcx/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h gpu/core/util/range_heap.h $(ABI_HDRS) user/common/ring_client.h user/common/pci_client.h user/common/klog.h
+$(USER_DIR)/fb_pcx.o: gpu/drivers/powervr-pcx/driver.cc $(PCX_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_pcx_%.o: gpu/drivers/powervr-pcx/%.cc $(PCX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
