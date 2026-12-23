@@ -1,0 +1,1362 @@
+// Model of an AMD R600/R700 (TeraScale 1) card for host tests of the amd-r600 driver: MMIO, command processor and
+// PM4, cache coherency, and the pipeline VGT, PA, SC, SPI, SQ (sq.h), SX, DB and CB
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Sources: R6xx/R7xx 3D programming guide rev 1.0 (2009), R6xx 3D registers (2009), RV630 register reference guide
+// 42589 rev 1.01 and the R600/R700 ISA. Rules found only in other sources are marked UNVERIFIED with that source.
+#pragma once
+
+#include "sq.h"
+#include "tiling.h"
+
+#include <array>
+#include <set>
+#include <unordered_map>
+
+namespace emu::r600 {
+
+enum class Chip : uint8_t { kR600, kRv610, kRv630, kRv670, kRv620, kRv635, kRs780, kRs880, kRv770, kRv730, kRv710, kRv740 };
+
+struct ChipInfo {
+    const char* name;
+    bool r700;
+    uint32_t wave;                   // UNVERIFIED: mesa r600_pipe_common.h:947 r600_wavefront_size
+    uint32_t pipes, simds, backends; // fused units; UNVERIFIED: linux radeon r600.c:2005, rv770.c:1192
+};
+
+inline const ChipInfo& chip_info(Chip c) {
+    static const ChipInfo k[] = {
+        {"R600", false, 64, 4, 4, 4},  {"RV610", false, 16, 1, 2, 1},  {"RV630", false, 32, 2, 3, 1},
+        {"RV670", false, 64, 4, 4, 4}, {"RV620", false, 16, 1, 2, 1},  {"RV635", false, 32, 2, 3, 1},
+        {"RS780", false, 16, 1, 2, 1}, {"RS880", false, 16, 1, 2, 1},  {"RV770", true, 64, 4, 10, 4},
+        {"RV730", true, 32, 2, 8, 2},  {"RV710", true, 32, 2, 2, 1},   {"RV740", true, 64, 4, 8, 4},
+    };
+    return k[static_cast<uint32_t>(c)];
+}
+
+// Register byte addresses
+namespace mm {
+constexpr uint32_t kR600McVmFbLocation = 0x2180, kR700McVmFbLocation = 0x2024; // UNVERIFIED: linux r600d.h, rv770d.h
+constexpr uint32_t kR600Ramcfg = 0x2408, kR700Ramcfg = 0x2760;                 // UNVERIFIED: linux r600d.h, rv770d.h
+constexpr uint32_t kConfigMemsize = 0x5428;                                    // RV630 RRG 2-52
+constexpr uint32_t kHdpDebug1 = 0x2f34, kHdpMemCoherencyFlushCntl = 0x5480;   // UNVERIFIED: linux r600.c:4378
+constexpr uint32_t kHdpTilingConfig = 0x2f3c;                                  // UNVERIFIED: linux r600d.h
+constexpr uint32_t kDcpTilingConfig = 0x6ca0;                                  // RV630 RRG 2-249
+constexpr uint32_t kGrbmStatus = 0x8010, kGrbmSoftReset = 0x8020;
+constexpr uint32_t kCpMeCntl = 0x86d8, kCpRbRptr = 0x8700;
+constexpr uint32_t kCpRbBase = 0xc100, kCpRbCntl = 0xc104, kCpRbRptrWr = 0xc108, kCpRbRptrAddr = 0xc10c,
+                   kCpRbRptrAddrHi = 0xc110, kCpRbWptr = 0xc114;
+constexpr uint32_t kCpPfpUcodeAddr = 0xc150, kCpPfpUcodeData = 0xc154, kCpMeRamRaddr = 0xc158,
+                   kCpMeRamWaddr = 0xc15c, kCpMeRamData = 0xc160;
+constexpr uint32_t kScratchReg0 = 0x8500, kScratchUmsk = 0x8540, kScratchAddr = 0x8544;
+constexpr uint32_t kCcGcShaderPipeConfig = 0x8950, kCcRbBackendDisable = 0x98f4, kGbTilingConfig = 0x98f0;
+constexpr uint32_t kVgtPrimitiveType = 0x8958, kVgtIndexType = 0x895c, kVgtNumInstances = 0x8974;
+constexpr uint32_t kSqConfig = 0x8c00, kSqGprResourceMgmt1 = 0x8c04, kSqStackResourceMgmt1 = 0x8c10;
+constexpr uint32_t kTdPsBorder = 0xa400, kTdVsBorder = 0xa600; // 16 bytes per sampler
+
+constexpr uint32_t kDbDepthSize = 0x28000, kDbDepthView = 0x28004, kDbDepthBase = 0x2800c, kDbDepthInfo = 0x28010;
+constexpr uint32_t kScreenScissorTl = 0x28030, kScreenScissorBr = 0x28034;
+constexpr uint32_t kCbColor0Base = 0x28040, kCbColor0Size = 0x28060, kCbColor0View = 0x28080,
+                   kCbColor0Info = 0x280a0;
+constexpr uint32_t kWindowOffset = 0x28200, kWindowScissorTl = 0x28204, kWindowScissorBr = 0x28208,
+                   kClipRectRule = 0x2820c;
+constexpr uint32_t kCbTargetMask = 0x28238, kCbShaderMask = 0x2823c;
+constexpr uint32_t kGenericScissorTl = 0x28240, kGenericScissorBr = 0x28244, kVportScissor0Tl = 0x28250,
+                   kVportScissor0Br = 0x28254;
+constexpr uint32_t kPaScVportZmin0 = 0x282d0, kPaScVportZmax0 = 0x282d4;
+constexpr uint32_t kSxMisc = 0x28350;
+constexpr uint32_t kVgtMaxVtxIndx = 0x28400, kVgtMinVtxIndx = 0x28404, kVgtIndxOffset = 0x28408;
+constexpr uint32_t kSxAlphaTestControl = 0x28410, kCbBlendRed = 0x28414, kDbStencilRefMask = 0x28430,
+                   kDbStencilRefMaskBf = 0x28434, kSxAlphaRef = 0x28438;
+constexpr uint32_t kPaClVportXscale = 0x2843c; // XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET
+constexpr uint32_t kSpiVsOutId0 = 0x28614, kSpiPsInputCntl0 = 0x28644, kSpiVsOutConfig = 0x286c4,
+                   kSpiPsInControl0 = 0x286cc, kSpiPsInControl1 = 0x286d0, kSpiInterpControl0 = 0x286d4,
+                   kSpiFogCntl = 0x286dc;
+constexpr uint32_t kCbBlend0Control = 0x28780;
+constexpr uint32_t kDbDepthControl = 0x28800, kCbBlendControl = 0x28804, kCbColorControl = 0x28808,
+                   kDbShaderControl = 0x2880c;
+constexpr uint32_t kPaClClipCntl = 0x28810, kPaSuScModeCntl = 0x28814, kPaClVteCntl = 0x28818;
+constexpr uint32_t kSqPgmStartPs = 0x28840, kSqPgmResourcesPs = 0x28850, kSqPgmExportsPs = 0x28854,
+                   kSqPgmStartVs = 0x28858, kSqPgmResourcesVs = 0x28868, kSqPgmStartFs = 0x28894,
+                   kSqPgmCfOffsetPs = 0x288cc, kSqPgmCfOffsetVs = 0x288d0;
+constexpr uint32_t kVgtGsMode = 0x28a40, kPaScModeCntl = 0x28a4c;
+constexpr uint32_t kDbRenderControl = 0x28d0c, kDbRenderOverride = 0x28d10;
+constexpr uint32_t kPaScAaConfig = 0x28c04, kPaSuVtxCntl = 0x28c08, kCbClrcmpControl = 0x28c30,
+                   kCbClrcmpSrc = 0x28c34, kCbClrcmpDst = 0x28c38, kCbClrcmpMsk = 0x28c3c, kPaScAaMask = 0x28c48;
+
+constexpr uint32_t kAluConst = 0x30000, kResource = 0x38000, kSampler = 0x3c000, kCtlConst = 0x3cff0,
+                   kLoopConst = 0x3e200, kBoolConst = 0x3e380, kRegEnd = 0x40000;
+} // namespace mm
+
+class Card {
+public:
+    std::vector<uint8_t> vram;
+    std::function<void(const std::string&)> error;
+    struct Counts {
+        uint64_t kicks = 0, packets = 0, draws = 0, triangles = 0, culled = 0, quads = 0, pixels = 0, syncs = 0,
+                 fences = 0;
+    } count;
+
+    // ramcfg: MC_ARB_RAMCFG (R700) or RAMCFG (R600) as the memory controller reports it
+    void reset(Chip c, size_t vram_bytes, uint64_t mc_base, uint32_t ramcfg) {
+        *this = Card{};
+        chip_ = c, mc_base_ = mc_base, ramcfg_ = ramcfg;
+        vram.assign(vram_bytes, 0);
+        regs_.assign(mm::kRegEnd / 4, 0);
+        for (auto& d : dirty_) d.assign((vram_bytes + kLine - 1) / kLine, 0);
+        order_.assign((vram_bytes + kLine - 1) / kLine, 0);
+        me_ram_.assign(r700() ? 1360 : 1792 * 3, 0), me_set_.assign(me_ram_.size(), 0);
+        pfp_ram_.assign(r700() ? 848 : 576, 0), pfp_set_.assign(pfp_ram_.size(), 0);
+        regs_[mm::kCpMeCntl / 4] = kMeHalt | kPfpHalt;
+        const ChipInfo& in = chip_info(c);
+        regs_[mm::kCcGcShaderPipeConfig / 4] = (~((1u << in.pipes) - 1) & 0xffu) << 8 | (~((1u << in.simds) - 1) & 0xffu) << 16;
+    }
+
+    Chip chip() const { return chip_; }
+    bool r700() const { return chip_info(chip_).r700; }
+    uint64_t mc_base() const { return mc_base_; }
+    uint32_t reg(uint32_t addr) const { return regs_[addr / 4]; }
+    const std::vector<uint32_t>& me_ram() const { return me_ram_; }
+    const std::vector<uint32_t>& pfp_ram() const { return pfp_ram_; }
+    uint64_t errors() const { return errors_; }
+
+    // What the CPU reads now is what the GPU wrote: caches flushed, a fence after, the HDP read path flushed
+    bool clean(std::string* why = nullptr) const {
+        const char* w = dirty_lines_ ? "CB/DB data not flushed" : unfenced_ ? "flush without a fence after it"
+                        : hdp_stale_ ? "HDP not flushed after GPU writes (R6xx/R7xx 3D guide 4.5.1.2)" : nullptr;
+        if (w && why) *why = w;
+        return !w;
+    }
+
+    // One pixel through the pixel shader at start (an MC address) with gprs registers: inputs in GPR 0.., the
+    // constant file cfile (256 x 4 dwords), texels by tex; false if the shader exported no colour 0
+    bool shade(uint64_t start, uint32_t gprs, const std::vector<std::array<float, 4>>& in, const std::vector<uint32_t>& cfile,
+               const std::function<bool(uint32_t res, float out[4])>& tex, float out[4]) {
+        Stage s = stage(true);
+        s.start = start, s.gprs = gprs, s.cfile = cfile.data(), s.mem.read = nullptr; // no cache traffic of a real draw
+        s.tex_override = [&](uint32_t res, uint32_t, uint32_t, float o[4]) { return tex(res, o); };
+        Lanes l;
+        l.resize(4);
+        l.active = {1, 0, 0, 0};
+        for (uint32_t i = 0; i < in.size(); ++i)
+            for (int c = 0; c < 4; ++c) l.reg(0, i)[c] = sqi::fu(in[i][c]);
+        bool got = false;
+        s.exp = [&](uint32_t type, uint32_t base, uint32_t lane, const uint32_t v[4], uint32_t) {
+            if (lane || type || base) return;
+            for (int c = 0; c < 4; ++c) out[c] = sqi::uf(v[c]);
+            got = true;
+        };
+        run(s, l);
+        return got;
+    }
+
+    // BAR2: the 64 KiB register aperture; MM_INDEX/MM_DATA reach the rest and VRAM (RV630 RRG 2-50)
+    uint32_t read(uint32_t off) {
+        if (off >= 0x10000 || off & 3) return fail("MMIO read at " + sqi::hex(off) + " beyond the 64 KiB register BAR"), 0;
+        if (off == kMmData) return indirect_read(regs_[kMmIndex / 4]);
+        return reg_read(off);
+    }
+
+    void write(uint32_t off, uint32_t v) {
+        if (off >= 0x10000 || off & 3) return fail("MMIO write at " + sqi::hex(off) + " beyond the 64 KiB register BAR");
+        if (off == kMmData) return indirect_write(regs_[kMmIndex / 4], v);
+        reg_mmio_write(off, v);
+    }
+
+private:
+    static constexpr uint32_t kMmIndex = 0, kMmData = 4;
+
+    uint32_t indirect_read(uint32_t index) {
+        const uint32_t a = index & 0x7ffffffc;
+        if (index >> 31) {
+            if (const uint8_t* p = at(mc_base_ + a, 4)) return abi::rd_le32(p);
+            return fail("MM_INDEX VRAM read at " + sqi::hex(a) + " outside VRAM"), 0;
+        }
+        if (a >= mm::kRegEnd) return fail("MM_INDEX register read at " + sqi::hex(a)), 0;
+        return reg_read(a);
+    }
+
+    void indirect_write(uint32_t index, uint32_t v) {
+        const uint32_t a = index & 0x7ffffffc;
+        if (index >> 31) {
+            if (uint8_t* p = at(mc_base_ + a, 4)) return abi::wr_le32(p, v);
+            return fail("MM_INDEX VRAM write at " + sqi::hex(a) + " outside VRAM");
+        }
+        if (a >= mm::kRegEnd) return fail("MM_INDEX register write at " + sqi::hex(a));
+        if (a < 0x10000) return reg_mmio_write(a, v);
+        reg_write(a, v);
+    }
+
+    uint32_t reg_read(uint32_t off) {
+        using namespace mm;
+        const uint32_t fb_loc = static_cast<uint32_t>(mc_base_ >> 24 & 0xffff) |
+                                static_cast<uint32_t>((mc_base_ + vram.size() - 1) >> 24 & 0xffff) << 16;
+        switch (off) {
+        case kR600McVmFbLocation: return r700() ? regs_[off / 4] : fb_loc;
+        case kR700McVmFbLocation: return r700() ? fb_loc : regs_[off / 4];
+        case kR600Ramcfg: return r700() ? regs_[off / 4] : ramcfg_;
+        case kR700Ramcfg: return r700() ? ramcfg_ : regs_[off / 4];
+        case kConfigMemsize: return static_cast<uint32_t>(vram.size());
+        case kGrbmStatus: return 0; // the model runs each submission to its end: idle
+        case kCpRbRptr: return rptr_;
+        case kCpRbWptr: return wptr_;
+        default: return regs_[off / 4];
+        }
+    }
+
+    void reg_mmio_write(uint32_t off, uint32_t v) {
+        using namespace mm;
+        regs_[off / 4] = v;
+        switch (off) {
+        case kHdpMemCoherencyFlushCntl:
+            if (!r700()) hdp_stale_ = false;
+            break;
+        case kHdpDebug1:
+            if (r700()) hdp_stale_ = false;
+            break;
+        case kGrbmSoftReset:
+            if (v & 1) me_init_ = false, rptr_ = wptr_ = 0, hung_ = false; // UNVERIFIED what a CP reset clears
+            break;
+        case kCpMeRamWaddr: me_addr_ = v; break;
+        case kCpMeRamData: ucode(me_ram_, me_set_, me_addr_, v, "ME"); break;
+        case kCpPfpUcodeAddr: pfp_addr_ = v; break;
+        case kCpPfpUcodeData: ucode(pfp_ram_, pfp_set_, pfp_addr_, v, "PFP"); break;
+        case kCpMeCntl:
+            if (!(v & (kMeHalt | kPfpHalt))) {
+                for (auto* set : {&me_set_, &pfp_set_})
+                    if (std::find(set->begin(), set->end(), 0) != set->end())
+                        fail("CP released before all " + std::to_string(set->size()) + " words of its " +
+                             (set == &me_set_ ? "ME" : "PFP") + " microcode were written");
+                run_ring();
+            }
+            break;
+        case kCpRbRptrWr:
+            if (!(regs_[kCpRbCntl / 4] & kRptrWrEna)) fail("CP_RB_RPTR_WR without RB_RPTR_WR_ENA");
+            else rptr_ = v;
+            break;
+        case kCpRbWptr:
+            ++count.kicks;
+            wptr_ = v;
+            run_ring();
+            break;
+        }
+    }
+
+    static constexpr uint32_t kMeHalt = 1u << 28, kPfpHalt = 1u << 26; // UNVERIFIED: linux r600d.h CP_ME_CNTL
+    static constexpr uint32_t kRbNoUpdate = 1u << 27, kRptrWrEna = 1u << 31; // UNVERIFIED: linux r600d.h CP_RB_CNTL
+    static constexpr uint64_t kLine = 64;
+    static constexpr uint8_t kCbDirty = 1, kDbDirty = 2; // bits of the dirty_ masks
+
+    Chip chip_ = Chip::kRv670;
+    uint64_t mc_base_ = 0;
+    uint32_t ramcfg_ = 0;
+    std::vector<uint32_t> regs_;
+    std::vector<uint32_t> me_ram_, pfp_ram_;
+    std::vector<uint8_t> me_set_, pfp_set_;
+    uint32_t me_addr_ = 0, pfp_addr_ = 0;
+    uint32_t rptr_ = 0, wptr_ = 0;
+    bool me_init_ = false, hung_ = false;
+    bool index_type_ = false, instances_ = false;
+    uint32_t num_instances_ = 1;
+    uint32_t base_pending_ = 0;        // RV6xx: surface bases written since their SURFACE_BASE_UPDATE
+    uint32_t cp_base_[9] = {};         // the CP's copy of DB_DEPTH_BASE and CB_COLOR0-7_BASE (dest base compare)
+    std::vector<uint64_t> dirty_[2];   // CB, DB: per 64 bytes of VRAM a mask of the bytes written, not flushed
+    uint64_t dirty_lines_ = 0;
+    bool unfenced_ = false, landing_ = false, hdp_stale_ = false; // landing: flushed, not yet behind a fence
+    using Line = std::array<uint8_t, kLine>;
+    std::unordered_map<uint64_t, Line> tc_, vc_, sh_; // lines the fetch caches hold, as they read them
+    std::unordered_map<uint64_t, Line> cbc_, dbc_;    // lines the CB and DB caches read
+    std::vector<uint8_t> order_; // per line the micro tile order of the last tiled write: 1 CB displayable, 2 DB
+    std::set<std::string> said_;      // errors reported in this packet
+    uint64_t errors_ = 0;
+
+    uint32_t& R(uint32_t addr) { return regs_[addr / 4]; }
+
+    void fail(const std::string& s) {
+        ++errors_;
+        if (said_.insert(s).second && error) error(s);
+    }
+
+    bool needs_base_update() const { return chip_ != Chip::kR600 && !r700(); }
+
+    uint8_t* at(uint64_t mc, uint64_t bytes) {
+        if (mc < mc_base_ || mc - mc_base_ > vram.size() || bytes > vram.size() - (mc - mc_base_)) return nullptr;
+        return vram.data() + (mc - mc_base_);
+    }
+
+    void ucode(std::vector<uint32_t>& ram, std::vector<uint8_t>& set, uint32_t& addr, uint32_t v, const char* what) {
+        if (addr >= ram.size())
+            return fail(std::string(what) + " microcode write beyond its " + std::to_string(ram.size()) +
+                        " words (UNVERIFIED: linux radeon_ucode.h:27, r600.c:2670, rv770.c:1112)");
+        ram[addr] = v, set[addr] = 1, ++addr;
+    }
+
+    // --- command processor ---
+
+    bool running() const { return !(regs_[mm::kCpMeCntl / 4] & (kMeHalt | kPfpHalt)) && !hung_; }
+
+    void run_ring() {
+        using namespace mm;
+        if (!running()) return;
+        said_.clear();
+        const uint32_t cntl = R(kCpRbCntl);
+        const uint32_t bufsz = cntl & 0x3f;
+        if (bufsz < 2 || bufsz > 22) return fail("CP_RB_CNTL RB_BUFSZ " + std::to_string(bufsz)), void(hung_ = true);
+        const uint32_t words = 2u << bufsz; // UNVERIFIED: linux r600.c:2716 RB_BUFSZ = order_base_2(bytes / 8)
+        if (cntl & 3u << 16) fail("CP_RB_CNTL BUF_SWAP is not modelled");
+        const uint64_t base = uint64_t{R(kCpRbBase)} << 8;
+        if (!at(base, uint64_t{words} * 4)) return fail("ring at " + sqi::hex(base) + " outside VRAM"), void(hung_ = true);
+        if (wptr_ >= words || rptr_ >= words) return fail("ring pointer beyond the ring size"), void(hung_ = true);
+        std::vector<uint32_t> body;
+        while (rptr_ != wptr_ && !hung_) {
+            const uint32_t avail = (wptr_ - rptr_) & (words - 1);
+            const uint32_t h = ring_word(base, rptr_);
+            const uint32_t type = h >> 30;
+            const uint32_t n = type == 2 ? 1 : ((h >> 16) & 0x3fff) + 2;
+            if (n > avail) {
+                fail("PM4 packet " + sqi::hex(h) + " of " + std::to_string(n) + " words crosses WPTR");
+                hung_ = true;
+                break;
+            }
+            body.resize(n - 1);
+            for (uint32_t i = 1; i < n; ++i) body[i - 1] = ring_word(base, (rptr_ + i) & (words - 1));
+            rptr_ = (rptr_ + n) & (words - 1);
+            ++count.packets;
+            said_.clear();
+            if (type == 3) packet3(h, body);
+            else if (type != 2) fail("PM4 type-" + std::to_string(type) + " packet " + sqi::hex(h));
+        }
+        if (!(cntl & kRbNoUpdate)) {
+            const uint64_t wb = (R(kCpRbRptrAddr) & ~3u) | uint64_t{R(kCpRbRptrAddrHi) & 0xff} << 32;
+            if (uint8_t* p = at(wb, 4)) abi::wr_le32(p, rptr_);
+            else fail("CP_RB_RPTR_ADDR " + sqi::hex(wb) + " outside VRAM");
+        }
+    }
+
+    uint32_t ring_word(uint64_t base, uint32_t i) { return abi::rd_le32(at(base + uint64_t{i} * 4, 4)); }
+
+    void packet3(uint32_t h, const std::vector<uint32_t>& b) {
+        const uint32_t op = h >> 8 & 0xff;
+        if (h & 1) return fail("PM4 PREDICATE is not modelled");
+        auto need = [&](size_t n, const char* name) {
+            if (b.size() == n) return true;
+            fail(std::string(name) + " with " + std::to_string(b.size()) + " words, needs " + std::to_string(n));
+            return false;
+        };
+        if (op != 0x44 && !me_init_) return fail("PM4 opcode " + sqi::hex(op) + " before ME_INITIALIZE");
+        switch (op) {
+        case 0x44: // ME_INITIALIZE; UNVERIFIED: linux r600.c:2686 r600_cp_start
+            if (need(6, "ME_INITIALIZE")) me_init_ = true;
+            break;
+        case 0x28: need(2, "CONTEXT_CONTROL"); break; // UNVERIFIED: linux r600.c:2330
+        case 0x68: set_regs("SET_CONFIG_REG", 0x8000, 0xac00, b); break; // ranges UNVERIFIED: linux r600d.h:1687
+        case 0x69: set_regs("SET_CONTEXT_REG", 0x28000, 0x29000, b); break;
+        case 0x6a: set_regs("SET_ALU_CONST", mm::kAluConst, 0x32000, b); break;
+        case 0x6b: set_regs("SET_BOOL_CONST", mm::kBoolConst, mm::kRegEnd, b); break;
+        case 0x6c: set_regs("SET_LOOP_CONST", mm::kLoopConst, mm::kBoolConst, b); break;
+        case 0x6d: set_regs("SET_RESOURCE", mm::kResource, mm::kSampler, b); break;
+        case 0x6e: set_regs("SET_SAMPLER", mm::kSampler, mm::kCtlConst, b); break;
+        case 0x6f: set_regs("SET_CTL_CONST", mm::kCtlConst, mm::kLoopConst, b); break;
+        case 0x43:
+            if (need(4, "SURFACE_SYNC")) surface_sync(b[0], b[1], b[2]);
+            break;
+        case 0x46:
+            if (!b.empty() && need((b[0] & 0x3f) == 21 ? 3 : 1, "EVENT_WRITE")) event(b[0] & 0x3f, false);
+            break;
+        case 0x47:
+            if (need(5, "EVENT_WRITE_EOP")) event_eop(b);
+            break;
+        case 0x2a:
+            if (need(1, "INDEX_TYPE")) R(mm::kVgtIndexType) = b[0] & 3, index_type_ = true;
+            break;
+        case 0x2f:
+            if (need(1, "NUM_INSTANCES")) num_instances_ = b[0] ? b[0] : 1, instances_ = true;
+            break;
+        case 0x2d:
+            if (need(2, "DRAW_INDEX_AUTO")) draw_auto(b[0], b[1]);
+            break;
+        case 0x73:
+            if (need(1, "SURFACE_BASE_UPDATE")) base_update(b[0]);
+            break;
+        default: fail("PM4 type-3 opcode " + sqi::hex(op) + " is not modelled"); break;
+        }
+    }
+
+    void set_regs(const char* name, uint32_t base, uint32_t end, const std::vector<uint32_t>& b) {
+        if (b.size() < 2) return fail(std::string(name) + " without data");
+        const uint32_t addr = base + (b[0] & 0xffff) * 4;
+        if (b[0] >> 16 || addr + (b.size() - 1) * 4 > end)
+            return fail(std::string(name) + " at " + sqi::hex(addr) + " for " + std::to_string(b.size() - 1) +
+                        " registers leaves its range up to " + sqi::hex(end));
+        for (size_t i = 1; i < b.size(); ++i) reg_write(addr + static_cast<uint32_t>(i - 1) * 4, b[i]);
+    }
+
+    void reg_write(uint32_t addr, uint32_t v) {
+        using namespace mm;
+        regs_[addr / 4] = v;
+        if (addr == kDbDepthBase || (addr >= kCbColor0Base && addr < kCbColor0Base + 32)) {
+            const uint32_t bit = addr == kDbDepthBase ? 0 : 1 + (addr - kCbColor0Base) / 4;
+            if (needs_base_update()) base_pending_ |= 1u << bit;
+            else cp_base_[bit] = v;
+        } else if (addr >= kScratchReg0 && addr < kScratchReg0 + 32) {
+            // UNVERIFIED: linux r600.c:2716 scratch write-back of CP writes to SCRATCH_ADDR when SCRATCH_UMSK allows
+            const uint32_t i = (addr - kScratchReg0) / 4;
+            if (R(kScratchUmsk) >> i & 1) {
+                const uint64_t wb = (uint64_t{R(kScratchAddr)} << 8) + i * 4;
+                if (uint8_t* p = at(wb, 4)) abi::wr_le32(p, v);
+                else fail("SCRATCH_ADDR " + sqi::hex(wb) + " outside VRAM");
+            }
+        }
+    }
+
+    // SURFACE_BASE_UPDATE bit 0 DB_DEPTH_BASE, bits 1-8 CB_COLOR0-7_BASE (3D guide 5.3.3.9)
+    void base_update(uint32_t bits) {
+        if (!needs_base_update()) return;
+        for (uint32_t i = 0; i < 9; ++i)
+            if (bits >> i & 1) cp_base_[i] = regs_[(i ? mm::kCbColor0Base + (i - 1) * 4 : mm::kDbDepthBase) / 4];
+        base_pending_ &= ~bits;
+    }
+
+    void check_base_updates(const char* at_what) {
+        if (!base_pending_) return;
+        for (uint32_t i = 0; i < 9; ++i)
+            if (base_pending_ >> i & 1)
+                fail(std::string(i ? "CB_COLOR" + std::to_string(i - 1) + "_BASE" : "DB_DEPTH_BASE") +
+                     " written without SURFACE_BASE_UPDATE before " + at_what + " (RV6xx, 3D guide 5.3.3.9)");
+        base_pending_ = 0;
+    }
+
+    // --- coherency ---
+
+    // CP_COHER_CNTL bits UNVERIFIED: linux r600d.h CP_COHER_CNTL. The destination actions only happen when no
+    // destination base is enabled or an enabled one lies in the range (3D guide 3.1.1).
+    void surface_sync(uint32_t cntl, uint32_t size, uint32_t base) {
+        ++count.syncs;
+        check_base_updates("SURFACE_SYNC");
+        const uint64_t lo = uint64_t{base} << 8;
+        const uint64_t hi = size == 0xffffffffu ? ~uint64_t{0} : lo + (uint64_t{size} << 8);
+        if (cntl & 0x3f) fail("CP_COHER_CNTL stream-out and COHER_DEST_BASE compares are not modelled");
+        bool dest = !(cntl & 0x7fc0);
+        for (uint32_t i = 0; i < 9; ++i) {
+            const uint32_t bit = i ? 6 + (i - 1) : 14;
+            const uint64_t at = uint64_t{cp_base_[i]} << 8;
+            if (cntl >> bit & 1 && at >= lo && at < hi) dest = true;
+        }
+        const bool vc = R(mm::kSqConfig) & 1;
+        // UNVERIFIED: CB_ACTION and DB_ACTION flush and invalidate (3D guide 3.1.1 "flush and invalidate caches")
+        if (dest && cntl & 1u << 25) flush(kCbDirty, lo, hi), invalidate(cbc_, lo, hi);
+        if (dest && cntl & 1u << 26) flush(kDbDirty, lo, hi), invalidate(dbc_, lo, hi);
+        if (cntl & 1u << 23 || (!vc && cntl & 1u << 24)) invalidate(tc_, lo, hi);
+        if (vc && cntl & 1u << 24) invalidate(vc_, lo, hi);
+        if (cntl & 1u << 27) invalidate(sh_, lo, hi);
+    }
+
+    // The whole 64 bytes of a line in the range: CB and DB caches write back at least this granularity (UNVERIFIED)
+    void flush(uint8_t what, uint64_t lo, uint64_t hi) {
+        const uint64_t lines = dirty_[0].size();
+        const uint64_t first = lo <= mc_base_ ? 0 : (lo - mc_base_) / kLine;
+        const uint64_t last = hi < mc_base_ || hi - mc_base_ > vram.size() ? lines : (hi - mc_base_ + kLine - 1) / kLine;
+        for (uint64_t i = first; i < last && i < lines; ++i) {
+            const bool was = dirty_[0][i] || dirty_[1][i];
+            for (uint32_t k = 0; k < 2; ++k)
+                if (what >> k & 1 && dirty_[k][i]) dirty_[k][i] = 0, unfenced_ = landing_ = true;
+            if (was && !dirty_[0][i] && !dirty_[1][i]) --dirty_lines_;
+        }
+    }
+
+    static void invalidate(std::unordered_map<uint64_t, Line>& c, uint64_t lo, uint64_t hi) {
+        if (!lo && hi == ~uint64_t{0}) return c.clear();
+        for (auto it = c.begin(); it != c.end();)
+            it = it->first * kLine + kLine > lo && it->first * kLine < hi ? c.erase(it) : std::next(it);
+    }
+
+    // Events of VGT_EVENT_INITIATOR: CACHE_FLUSH(_AND_INV) and their TS forms flush the CB and DB
+    void event(uint32_t ev, bool eop) {
+        const bool flushes = ev == 4 || ev == 20 || (!eop && (ev == 6 || ev == 22));
+        if (eop ? !flushes : !(flushes || ev == 15 || ev == 16))
+            return fail("event " + std::to_string(ev) + (eop ? " in EVENT_WRITE_EOP" : " in EVENT_WRITE") + " is not modelled");
+        if (flushes) flush(kCbDirty | kDbDirty, 0, ~uint64_t{0});
+        if (ev == 20 || ev == 22) cbc_.clear(), dbc_.clear(); // CACHE_FLUSH_AND_INV(_TS): 3D guide, EVENT_WRITE_EOP
+    }
+
+    void event_eop(const std::vector<uint32_t>& b) {
+        event(b[0] & 0x3f, true);
+        const uint32_t sel = b[2] >> 29;
+        const uint64_t addr = b[1] | uint64_t{b[2] & 0xff} << 32;
+        ++count.fences;
+        if (sel == 0) return;
+        if (sel > 2 || addr & (sel == 1 ? 3 : 7)) return fail("EVENT_WRITE_EOP DATA_SEL " + std::to_string(sel) + " at " + sqi::hex(addr));
+        uint8_t* p = at(addr, sel * 4);
+        if (!p) return fail("EVENT_WRITE_EOP address " + sqi::hex(addr) + " outside VRAM");
+        abi::wr_le32(p, b[3]);
+        if (sel == 2) abi::wr_le32(p + 4, b[4]);
+        // the CPU learns of the flushed data from this fence; its HDP read path is flushed after it (3D guide 4.5.1.2)
+        if (landing_) hdp_stale_ = true;
+        unfenced_ = landing_ = false;
+    }
+
+    // Every shader core read: no unflushed CB/DB output, no line that changed since its cache read it
+    void shader_read(Mem::Kind k, uint64_t addr, uint64_t bytes) {
+        if (!bytes || addr < mc_base_ || addr - mc_base_ + bytes > vram.size()) return; // a fault, sq.h reports it
+        const bool vc = R(mm::kSqConfig) & 1;
+        auto& cache = k == Mem::kInstruction ? sh_ : k == Mem::kVertex && vc ? vc_ : tc_;
+        const char* name = k == Mem::kInstruction ? "SH" : k == Mem::kVertex && vc ? "VC" : "TC";
+        cache_read(cache, name, -1, addr, bytes);
+        // UNVERIFIED: the CB has no tile type and writes the displayable order, the DB the non-displayable one
+        // (CB_COLOR*_INFO has no such field; mesa r600_texture.c:974 non_disp_tiling for depth only)
+        if (k == Mem::kTextureDisp || k == Mem::kTextureNonDisp) {
+            const uint8_t bad = k == Mem::kTextureDisp ? 2 : 1;
+            for (uint64_t l = (addr - mc_base_) / kLine; l * kLine < addr - mc_base_ + bytes; ++l)
+                if (order_[l] == bad)
+                    fail(std::string("TILE_TYPE ") + (bad == 2 ? "0 texture read of a surface the DB wrote in the non-displayable" :
+                         "1 texture read of a surface the CB wrote in the displayable") + " micro tile order at " +
+                         sqi::hex(mc_base_ + l * kLine));
+        }
+    }
+
+    // A read through a cache: no unflushed bytes of another writer, no used bytes changed since the cache read the
+    // line; self: the unit reading (0 CB, 1 DB), -1 for the fetch caches
+    void cache_read(std::unordered_map<uint64_t, Line>& cache, const char* name, int self, uint64_t addr, uint64_t bytes) {
+        const uint64_t a = addr - mc_base_;
+        for (uint64_t l = a / kLine; l * kLine < a + bytes; ++l) {
+            const uint64_t from = std::max(a, l * kLine) - l * kLine, to = std::min(a + bytes, (l + 1) * kLine) - l * kLine;
+            const uint64_t used = (to - from == 64 ? ~uint64_t{0} : ((uint64_t{1} << (to - from)) - 1)) << from;
+            for (int u = 0; u < 2; ++u)
+                if (u != self && dirty_[u][l] & used)
+                    fail(std::string(name) + " read of " + sqi::hex(mc_base_ + l * kLine) + " that the " + (u ? "DB" : "CB") +
+                         " wrote, without a SURFACE_SYNC or cache flush event flushing it");
+            const uint8_t* now = vram.data() + l * kLine;
+            auto [it, fresh] = cache.try_emplace(l);
+            if (fresh) {
+                std::copy(now, now + kLine, it->second.begin());
+            } else if (!std::equal(now + from, now + to, it->second.begin() + from)) {
+                fail(std::string(name) + " line at " + sqi::hex(mc_base_ + l * kLine) +
+                     " changed since the cache read it, without invalidating the " + name + " cache");
+                std::copy(now, now + kLine, it->second.begin());
+            }
+        }
+    }
+
+    // A CB (0) or DB (1) write of one element: dirty until flushed; a line the cache holds keeps its new bytes
+    void cache_wrote(int self, uint64_t mc, uint32_t bytes, uint8_t order) {
+        mark(mc, bytes, self ? kDbDirty : kCbDirty);
+        auto& cache = self ? dbc_ : cbc_;
+        const uint64_t a = mc - mc_base_;
+        for (uint64_t l = a / kLine; l * kLine < a + bytes; ++l) {
+            order_[l] = order;
+            if (auto it = cache.find(l); it != cache.end())
+                std::copy(vram.data() + l * kLine, vram.data() + (l + 1) * kLine, it->second.begin());
+        }
+    }
+
+    void mark(uint64_t mc, uint32_t bytes, uint8_t what) {
+        const uint32_t k = what == kDbDirty;
+        const uint64_t a = mc - mc_base_;
+        for (uint64_t l = a / kLine; l * kLine < a + bytes; ++l) {
+            const uint64_t from = std::max(a, l * kLine) - l * kLine, to = std::min(a + bytes, (l + 1) * kLine) - l * kLine;
+            if (!dirty_[0][l] && !dirty_[1][l]) ++dirty_lines_;
+            dirty_[k][l] |= (to - from == 64 ? ~uint64_t{0} : ((uint64_t{1} << (to - from)) - 1)) << from;
+        }
+    }
+
+    // GB_TILING_CONFIG; its copies must match (RV630 RRG DCP_TILING_CONFIG)
+    Tiling tiling() {
+        using namespace mm;
+        const uint32_t gb = R(kGbTilingConfig);
+        if ((gb >> 4 & 3) > 1 || (gb >> 6 & 3) > 1) fail("GB_TILING_CONFIG BANK_TILING or GROUP_SIZE has a reserved value");
+        if ((R(kDcpTilingConfig) & 0xffff) != (gb & 0xffff) || (R(kHdpTilingConfig) & 0xffff) != (gb & 0xffff))
+            fail("DCP_TILING_CONFIG or HDP_TILING_CONFIG differs from GB_TILING_CONFIG (RV630 RRG: all copies must match)");
+        return tiling_config(gb);
+    }
+
+    // --- draw ---
+
+    struct Vtx {
+        float pos[4] = {};
+        uint32_t param[32][4] = {};
+        uint32_t params = 0; // mask of exported parameters
+        bool has_pos = false;
+    };
+
+    Stage stage(bool pixel) {
+        using namespace mm;
+        Stage s;
+        s.family = r700() ? Family::kR700 : Family::kR600;
+        s.pixel = pixel;
+        s.wave = chip_info(chip_).wave;
+        const uint32_t res = R(pixel ? kSqPgmResourcesPs : kSqPgmResourcesVs), sq = R(kSqConfig);
+        s.start = (uint64_t{R(pixel ? kSqPgmStartPs : kSqPgmStartVs)} << 8) +
+                  (uint64_t{R(pixel ? kSqPgmCfOffsetPs : kSqPgmCfOffsetVs) & 0xfffff} << 3);
+        s.fetch_start = uint64_t{R(kSqPgmStartFs)} << 8;
+        s.gprs = res & 0xff, s.stack = res >> 8 & 0xff;
+        s.clause_temps = R(kSqGprResourceMgmt1) >> 28;
+        s.dx9_consts = sq >> 2 & 1, s.alu_prefer_vector = sq >> 3 & 1;
+        s.dx10_clamp = chip_ == Chip::kR600 ? sq >> 4 & 1 : res >> 21 & 1; // SQ_CONFIG: R600 only
+        s.tiling = tiling();
+        s.cfile = &regs_[(kAluConst + (pixel ? 0 : 256 * 16)) / 4];
+        // UNVERIFIED stage bases: mesa r600d.h:3823 (resources PS 0, VS 160), samplers PS 0, VS 18
+        s.res = &regs_[(kResource + (pixel ? 0 : 160 * 28)) / 4], s.nres = 160;
+        s.fetch_res = s.res, s.nfetch_res = s.nres;
+        s.samp = &regs_[(kSampler + (pixel ? 0 : 18 * 12)) / 4], s.nsamp = 18;
+        s.border = &regs_[(pixel ? kTdPsBorder : kTdVsBorder) / 4];
+        s.loop_const = &regs_[(kLoopConst + (pixel ? 0 : 32 * 4)) / 4];
+        s.bool_const = regs_[(kBoolConst + (pixel ? 0 : 4)) / 4];
+        s.base_vtx = R(kCtlConst), s.start_inst = R(kCtlConst + 4);
+        s.size_faults = true;
+        s.mem.at = [this](uint64_t a, uint64_t n) { return at(a, n); };
+        s.mem.read = [this](Mem::Kind k, uint64_t a, uint64_t n, bool helper) {
+            if (!helper) shader_read(k, a, n);
+        };
+        s.error = [this, pixel](const std::string& e) { fail(std::string(pixel ? "PS: " : "VS: ") + e); };
+        const uint32_t pool = R(kSqGprResourceMgmt1) >> (pixel ? 0 : 16) & 0xff;
+        if (s.gprs > pool)
+            fail(std::string(pixel ? "PS" : "VS") + " NUM_GPRS " + std::to_string(s.gprs) +
+                 " exceeds SQ_GPR_RESOURCE_MGMT_1 " + std::to_string(pool));
+        const uint32_t stack = R(kSqStackResourceMgmt1) >> (pixel ? 0 : 16) & 0xfff;
+        if (s.stack > stack)
+            fail(std::string(pixel ? "PS" : "VS") + " STACK_SIZE " + std::to_string(s.stack) +
+                 " exceeds SQ_STACK_RESOURCE_MGMT_1 " + std::to_string(stack));
+        if (pixel && chip_ == Chip::kR600 && !(res >> 28 & 1))
+            fail("SQ_PGM_RESOURCES_PS UNCACHED_FIRST_INST must be set on the R600 (R6xx registers)");
+        return s;
+    }
+
+    void draw_auto(uint32_t n, uint32_t init) {
+        using namespace mm;
+        ++count.draws;
+        check_base_updates("a draw");
+        if ((init & 3) != 2) return fail("DRAW_INDEX_AUTO SOURCE_SELECT " + std::to_string(init & 3));
+        if (init & 0x1c) return fail("DRAW_INITIATOR MAJOR_MODE 1 and SPRITE_EN are not modelled");
+        if (!index_type_ || !instances_)
+            fail("draw before INDEX_TYPE and NUM_INSTANCES (3D guide 5.3.2.2, 5.3.2.6)");
+        if (R(kVgtGsMode) & 3) return fail("VGT_GS_MODE is not modelled");
+        const uint32_t prim = R(kVgtPrimitiveType) & 0x3f;
+        if (prim != 4) return fail("VGT primitive type " + std::to_string(prim) + " is not modelled");
+        if (R(kSxMisc) & 1) return; // MULTIPASS: kill all primitives
+        for (uint32_t t = 0; t < 8; ++t) cb_surface(t, cb_[t]);
+        db_surface();
+        for (uint32_t inst = 0; inst < num_instances_; ++inst) {
+            std::vector<Vtx> v(n);
+            run_vs(v, inst);
+            for (uint32_t t = 0; t + 3 <= n; t += 3) {
+                const Vtx* tri[3] = {&v[t], &v[t + 1], &v[t + 2]};
+                triangle(tri);
+            }
+        }
+    }
+
+    void run_vs(std::vector<Vtx>& v, uint32_t inst) {
+        using namespace mm;
+        Stage s = stage(false);
+        const uint32_t exports = (R(kSpiVsOutConfig) >> 1 & 31) + 1;
+        if (R(kSpiVsOutConfig) & 1) fail("SPI_VS_OUT_CONFIG VS_PER_COMPONENT is not modelled");
+        const uint32_t wave = chip_info(chip_).wave;
+        Lanes l;
+        for (uint32_t first = 0; first < v.size(); first += wave) {
+            const uint32_t n = std::min<uint32_t>(wave, static_cast<uint32_t>(v.size()) - first);
+            l.resize(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                // auto index: offset, then the clamp (VGT_INDX_OFFSET, VGT_MIN/MAX_VTX_INDX)
+                uint32_t idx = first + i + R(kVgtIndxOffset);
+                idx = std::clamp(idx, R(kVgtMinVtxIndx), R(kVgtMaxVtxIndx));
+                l.reg(i, 0)[0] = idx; // 3D guide 2.5.3: R0 holds the vertex ID
+                l.reg(i, 0)[3] = inst; // UNVERIFIED: mesa sfn_shader_vs.cpp:520 instance ID in R0.w
+            }
+            s.exp = [&](uint32_t type, uint32_t base, uint32_t lane, const uint32_t c[4], uint32_t mask) {
+                Vtx& x = v[first + lane];
+                if (mask != 0xf) fail("VS export with a component mask");
+                if (type == 1 && base == 60) {
+                    for (int k = 0; k < 4; ++k) x.pos[k] = sqi::uf(c[k]);
+                    x.has_pos = true;
+                } else if (type == 2) {
+                    if (base >= exports) fail("VS exports parameter " + std::to_string(base) + " beyond VS_EXPORT_COUNT");
+                    std::copy(c, c + 4, x.param[base]);
+                    x.params |= 1u << base;
+                } else if (type == 0) {
+                    fail("VS pixel export");
+                }
+            };
+            run(s, l);
+        }
+        for (const Vtx& x : v)
+            if (!x.has_pos) return fail("VS without a position export");
+    }
+
+    // Scissors (R6xx registers PA_SC_*_SCISSOR): [x0, x1) x [y0, y1)
+    struct Rect {
+        int32_t x0 = 0, y0 = 0, x1 = 8192, y1 = 8192;
+        void cut(int32_t a, int32_t b, int32_t c, int32_t d) { x0 = std::max(x0, a), y0 = std::max(y0, b), x1 = std::min(x1, c), y1 = std::min(y1, d); }
+    };
+
+    static int32_t sext(uint32_t v, unsigned bits) { return static_cast<int32_t>(v << (32 - bits)) >> (32 - bits); }
+
+    Rect scissor() {
+        using namespace mm;
+        const uint32_t wo = R(kWindowOffset);
+        const int32_t ox = sext(wo & 0x7fff, 15), oy = sext(wo >> 16 & 0x7fff, 15);
+        Rect r;
+        auto offset_rect = [&](uint32_t tl, uint32_t br) {
+            const int32_t dx = tl >> 31 ? 0 : ox, dy = tl >> 31 ? 0 : oy;
+            r.cut((tl & 0x3fff) + dx, (tl >> 16 & 0x3fff) + dy, (br & 0x3fff) + dx, (br >> 16 & 0x3fff) + dy);
+        };
+        offset_rect(R(kWindowScissorTl), R(kWindowScissorBr));
+        offset_rect(R(kGenericScissorTl), R(kGenericScissorBr));
+        // UNVERIFIED: the viewport scissor 0 always applies (mesa r600_state.c programs it for every draw)
+        offset_rect(R(kVportScissor0Tl), R(kVportScissor0Br));
+        const uint32_t stl = R(kScreenScissorTl), sbr = R(kScreenScissorBr);
+        r.cut(std::max(0, sext(stl & 0x7fff, 15)), std::max(0, sext(stl >> 16 & 0x7fff, 15)),
+              std::max(0, sext(sbr & 0x7fff, 15)), std::max(0, sext(sbr >> 16 & 0x7fff, 15)));
+        return r;
+    }
+
+    // Float to the fixed-point grid of PA_SU_VTX_CNTL, in 1/256 pixel
+    static int64_t quantize(double v, uint32_t vtx) {
+        static const int32_t kSteps[8] = {16, 8, 4, 2, 1, 256, 256, 256};
+        const int32_t steps = kSteps[vtx >> 3 & 7];
+        const double s = v * steps;
+        double q;
+        switch (vtx >> 1 & 3) {
+        case 0: q = std::trunc(s); break; // UNVERIFIED: truncation toward zero
+        case 1: q = std::round(s); break;
+        case 2: q = std::nearbyint(s); break; // the default rounding mode: to nearest even
+        default:
+            q = std::floor(s);
+            if (q != s && std::fmod(q, 2.0) == 0) q += 1;
+            break;
+        }
+        return static_cast<int64_t>(q) * (256 / steps);
+    }
+
+    struct SVtx {
+        int64_t x, y; // 1/256 pixel
+        double z, rw; // window z, 1/W
+        const Vtx* v;
+    };
+
+    void triangle(const Vtx* const* in) {
+        using namespace mm;
+        ++count.triangles;
+        const uint32_t clip = R(kPaClClipCntl), vte = R(kPaClVteCntl), mode = R(kPaSuScModeCntl), vtx = R(kPaSuVtxCntl);
+        if (!(clip & 1u << 16) || clip & 0x3f) fail("PA_CL_CLIP_CNTL: clipping is not modelled");
+        if (mode & 0x18) fail("PA_SU_SC_MODE_CNTL POLY_MODE is not modelled");
+        if (R(kPaScModeCntl) & 1 || R(kPaScAaConfig) & 3) fail("multisampling is not modelled");
+        if ((R(kClipRectRule) & 0xffff) != 0xffff) fail("PA_SC_CLIPRECT_RULE: clip rectangles are not modelled");
+        float vp[6];
+        for (int i = 0; i < 6; ++i) vp[i] = sqi::uf(R(kPaClVportXscale + 4 * i));
+        const uint32_t wo = R(kWindowOffset);
+        SVtx s[3];
+        for (int i = 0; i < 3; ++i) {
+            const float* p = in[i]->pos;
+            // PA_CL_VTE_CNTL: VTX_W0_FMT 0 takes W as 1/W; VTX_XY_FMT, VTX_Z_FMT: already divided
+            const double rw = vte >> 10 & 1 ? 1.0 / p[3] : p[3];
+            double x = vte >> 8 & 1 ? p[0] : p[0] * rw, y = vte >> 8 & 1 ? p[1] : p[1] * rw;
+            double z = vte >> 9 & 1 ? p[2] : p[2] * rw;
+            if (vte & 1) x *= vp[0];
+            if (vte & 2) x += vp[1];
+            if (vte & 4) y *= vp[2];
+            if (vte & 8) y += vp[3];
+            if (vte & 16) z *= vp[4];
+            if (vte & 32) z += vp[5];
+            if (mode >> 16 & 1) x += sext(wo & 0x7fff, 15), y += sext(wo >> 16 & 0x7fff, 15);
+            if (!(vtx & 1)) x += 0.5, y += 0.5; // PIX_CENTER 0: centres at 0.0 move onto the grid of .5
+            s[i] = {quantize(x, vtx), quantize(y, vtx), z, rw, in[i]};
+        }
+        int64_t area = (s[1].x - s[0].x) * (s[2].y - s[0].y) - (s[2].x - s[0].x) * (s[1].y - s[0].y);
+        if (!area) return;
+        // UNVERIFIED reading of FACE "0 - positive cross product is front (CCW)": counter-clockwise as seen on the
+        // screen with y down, which is a negative cross product of the window coordinates (mesa r600_state.c
+        // S_028814_FACE(!front_ccw) for window surfaces)
+        const bool front = (area < 0) != static_cast<bool>(mode >> 2 & 1);
+        if ((front && mode & 1) || (!front && mode & 2)) return void(++count.culled);
+        const uint32_t pv = mode >> 19 & 1 ? 2 : 0; // PROVOKING_VTX_LAST
+        const Vtx* provoking = s[pv].v;
+        if (area < 0) std::swap(s[1], s[2]), area = -area;
+        raster(s, area, front, provoking);
+    }
+
+    // Top-left fill rule at pixel centres (UNVERIFIED: not in the documents; GL and D3D rule)
+    void raster(const SVtx* s, int64_t area, bool front, const Vtx* provoking) {
+        Rect r = scissor();
+        const int64_t minx = std::min({s[0].x, s[1].x, s[2].x}), maxx = std::max({s[0].x, s[1].x, s[2].x});
+        const int64_t miny = std::min({s[0].y, s[1].y, s[2].y}), maxy = std::max({s[0].y, s[1].y, s[2].y});
+        int32_t x0 = std::max<int64_t>(r.x0, (minx - 128 + 255) >> 8), x1 = std::min<int64_t>(r.x1 - 1, (maxx - 128) >> 8);
+        int32_t y0 = std::max<int64_t>(r.y0, (miny - 128 + 255) >> 8), y1 = std::min<int64_t>(r.y1 - 1, (maxy - 128) >> 8);
+        if (x0 > x1 || y0 > y1) return;
+        struct Edge {
+            int64_t ax, ay, dx, dy;
+            bool tl;
+            int64_t at(int64_t px, int64_t py) const { return dx * (py - ay) - dy * (px - ax); }
+        } e[3];
+        for (int i = 0; i < 3; ++i) {
+            const SVtx &a = s[i], &b = s[(i + 1) % 3];
+            e[i] = {a.x, a.y, b.x - a.x, b.y - a.y, false};
+            e[i].tl = e[i].dy < 0 || (e[i].dy == 0 && e[i].dx > 0);
+        }
+        const uint32_t aa = R(mm::kPaScAaMask);
+        auto covered = [&](int32_t x, int32_t y) {
+            if (x < x0 || x > x1 || y < y0 || y > y1) return false;
+            if (!(aa >> (8 * ((y & 1) * 2 + (x & 1))) & 1)) return false;
+            const int64_t px = int64_t{x} * 256 + 128, py = int64_t{y} * 256 + 128;
+            for (const Edge& g : e) {
+                const int64_t v = g.at(px, py);
+                if (v < 0 || (v == 0 && !g.tl)) return false;
+            }
+            return true;
+        };
+        std::vector<Quad> quads;
+        for (int32_t qy = y0 & ~1; qy <= y1; qy += 2)
+            for (int32_t qx = x0 & ~1; qx <= x1; qx += 2) {
+                uint8_t m = 0;
+                for (int k = 0; k < 4; ++k) m |= covered(qx + (k & 1), qy + (k >> 1)) << k;
+                if (m) quads.push_back({qx, qy, m});
+            }
+        if (quads.empty()) return;
+        count.quads += quads.size();
+        pixels(s, area, front, provoking, quads);
+    }
+
+    struct Quad {
+        int32_t x, y;
+        uint8_t mask;
+    };
+
+    struct Out {
+        uint32_t c[8][4];
+        uint32_t z = 0;
+        uint32_t colors = 0;
+        bool depth = false;
+        double zi = 0; // window z interpolated at the pixel centre
+        bool front = true;
+    };
+
+    void pixels(const SVtx* s, int64_t area, bool front, const Vtx* provoking, const std::vector<Quad>& quads) {
+        using namespace mm;
+        const uint32_t c0 = R(kSpiPsInControl0), c1 = R(kSpiPsInControl1);
+        const uint32_t ninterp = c0 & 0x3f;
+        if (c0 >> 15 & 0xf) fail("SPI_PS_IN_CONTROL_0 PARAM_GEN is not modelled");
+        if (c1 & 1 || c1 >> 24 & 1) fail("SPI_PS_IN_CONTROL_1 GEN_INDEX_PIX and FIXED_PT_POSITION are not modelled");
+        if (R(kSpiFogCntl) & 1) fail("SPI_FOG_CNTL PASS_FOG_THROUGH_PS is not modelled");
+        if (R(kSpiInterpControl0) & 2) fail("point sprites are not modelled");
+        const bool linear_ok = c0 >> 29 & 1, persp_ok = c0 >> 28 & 1 || !linear_ok;
+        const uint32_t vs_exports = (R(kSpiVsOutConfig) >> 1 & 31) + 1;
+        // Input i: GPR i (3D guide 3.7), the VS parameter of its SEMANTIC or DEFAULT_VAL
+        struct In {
+            int param;
+            bool flat, linear;
+            uint32_t def;
+        };
+        std::vector<In> ins(ninterp);
+        for (uint32_t i = 0; i < ninterp; ++i) {
+            const uint32_t c = R(kSpiPsInputCntl0 + 4 * i), sem = c & 0xff;
+            In& in = ins[i];
+            in.param = -1;
+            for (uint32_t k = 0; k < vs_exports; ++k)
+                if ((R(kSpiVsOutId0 + k / 4 * 4) >> (k % 4 * 8) & 0xff) == sem) in.param = static_cast<int>(k);
+            in.flat = R(kSpiInterpControl0) & 1 && c >> 10 & 1;
+            in.linear = c >> 12 & 1;
+            in.def = c >> 8 & 3;
+            if (c >> 11 & 1 || c >> 13 & 0xf || c >> 17 & 3) fail("SPI_PS_INPUT_CNTL centroid, cylindrical wrap, point sprite or sample selection is not modelled");
+            if (in.param >= 0)
+                for (int k = 0; k < 3; ++k)
+                    if (!(s[k].v->params >> in.param & 1))
+                        fail("PS input " + std::to_string(i) + " reads VS parameter " + std::to_string(in.param) + " that the VS did not export");
+            if (!in.flat && in.param >= 0 && (in.linear ? !linear_ok : !persp_ok))
+                fail("PS input " + std::to_string(i) + (in.linear ? " is linear without LINEAR_GRADIENT_ENA" : " is perspective without PERSP_GRADIENT_ENA"));
+        }
+        Stage st = stage(true);
+        const uint32_t exp_mode = R(kSqPgmExportsPs) & 31;
+        if (!exp_mode) fail("SQ_PGM_EXPORTS_PS EXPORT_MODE 0 is illegal");
+        const uint32_t colors = exp_mode >> 1;
+        const bool zexp = exp_mode & 1;
+        const uint32_t wave = chip_info(chip_).wave;
+        Lanes l;
+        std::vector<Out> out;
+        for (size_t first = 0; first < quads.size(); first += wave / 4) {
+            const uint32_t nq = static_cast<uint32_t>(std::min<size_t>(wave / 4, quads.size() - first));
+            l.resize(nq * 4);
+            out.assign(nq * 4, Out{});
+            for (uint32_t q = 0; q < nq; ++q)
+                for (uint32_t k = 0; k < 4; ++k) {
+                    const uint32_t lane = q * 4 + k;
+                    const Quad& qd = quads[first + q];
+                    l.active[lane] = qd.mask >> k & 1;
+                    const int64_t px = int64_t{qd.x + static_cast<int32_t>(k & 1)} * 256 + 128;
+                    const int64_t py = int64_t{qd.y + static_cast<int32_t>(k >> 1)} * 256 + 128;
+                    // barycentrics of the oriented vertices at the pixel centre
+                    double b[3];
+                    for (int i = 0; i < 3; ++i) {
+                        const SVtx &a = s[(i + 1) % 3], &c = s[(i + 2) % 3];
+                        b[i] = static_cast<double>((c.x - a.x) * (py - a.y) - (c.y - a.y) * (px - a.x)) / static_cast<double>(area);
+                    }
+                    out[lane].front = front;
+                    // relative to vertex 0, so that a constant attribute stays exact
+                    auto lerp = [](const double* w, double a0, double a1, double a2) { return a0 + w[1] * (a1 - a0) + w[2] * (a2 - a0); };
+                    out[lane].zi = lerp(b, s[0].z, s[1].z, s[2].z);
+                    double bp[3], sum = 0;
+                    for (int i = 0; i < 3; ++i) sum += bp[i] = b[i] * s[i].rw;
+                    for (int i = 0; i < 3; ++i) bp[i] = sum != 0 ? bp[i] / sum : b[i];
+                    for (uint32_t i = 0; i < ninterp; ++i) {
+                        uint32_t* g = l.reg(lane, i);
+                        const In& in = ins[i];
+                        if (in.param < 0) {
+                            static const uint32_t kDef[4][4] = {{0, 0, 0, 0}, {0, 0, 0, sqi::kOne}, {sqi::kOne, sqi::kOne, sqi::kOne, 0},
+                                                                {sqi::kOne, sqi::kOne, sqi::kOne, sqi::kOne}};
+                            std::copy(kDef[in.def], kDef[in.def] + 4, g);
+                            continue;
+                        }
+                        for (int c = 0; c < 4; ++c) {
+                            if (in.flat) {
+                                g[c] = provoking->param[in.param][c];
+                                continue;
+                            }
+                            const double* w = in.linear ? b : bp;
+                            const double v = lerp(w, sqi::uf(s[0].v->param[in.param][c]), sqi::uf(s[1].v->param[in.param][c]),
+                                                  sqi::uf(s[2].v->param[in.param][c]));
+                            g[c] = sqi::fu(static_cast<float>(v));
+                        }
+                    }
+                    if (c0 >> 8 & 1) { // POSITION_ENA; UNVERIFIED: x, y at the pixel centre, interpolated z and 1/W
+                        uint32_t* g = l.reg(lane, c0 >> 10 & 31);
+                        const double z = lerp(b, s[0].z, s[1].z, s[2].z), rw = lerp(b, s[0].rw, s[1].rw, s[2].rw);
+                        g[0] = sqi::fu(static_cast<float>(px) / 256), g[1] = sqi::fu(static_cast<float>(py) / 256);
+                        g[2] = sqi::fu(static_cast<float>(z)), g[3] = sqi::fu(static_cast<float>(rw));
+                    }
+                    if (c1 >> 8 & 1) { // FRONT_FACE_ENA
+                        uint32_t* g = l.reg(lane, c1 >> 12 & 31);
+                        g[c1 >> 9 & 3] = c1 >> 11 & 1 ? front : sqi::fu(front ? 1.0f : -1.0f);
+                    }
+                }
+            st.exp = [&](uint32_t type, uint32_t base, uint32_t lane, const uint32_t c[4], uint32_t mask) {
+                Out& o = out[lane];
+                if (type != 0) return fail("PS position or parameter export");
+                if (mask != 0xf) fail("PS export with a component mask");
+                if (base < 8) {
+                    if (base >= colors) fail("PS exports colour " + std::to_string(base) + " beyond SQ_PGM_EXPORTS_PS");
+                    std::copy(c, c + 4, o.c[base]);
+                    o.colors |= 1u << base;
+                } else if (base == 61) {
+                    if (!zexp) fail("PS exports Z without SQ_PGM_EXPORTS_PS Z");
+                    o.z = c[0], o.depth = true;
+                } else {
+                    fail("PS export ARRAY_BASE " + std::to_string(base) + " is not modelled");
+                }
+            };
+            run(st, l);
+            for (uint32_t lane = 0; lane < nq * 4; ++lane) {
+                if (!l.active[lane]) continue;
+                const Out& o = out[lane];
+                if (!o.colors && !o.depth) { // killed
+                    if (!(R(kDbShaderControl) >> 6 & 1)) fail("PS kills pixels without DB_SHADER_CONTROL KILL_ENABLE");
+                    continue;
+                }
+                if (o.colors != (1u << colors) - 1 || o.depth != zexp)
+                    fail("PS exports do not match SQ_PGM_EXPORTS_PS");
+                const Quad& qd = quads[first + lane / 4];
+                fragment(qd.x + static_cast<int32_t>(lane & 1), qd.y + static_cast<int32_t>(lane >> 1 & 1), o);
+            }
+        }
+    }
+
+    static bool compare(uint32_t fn, double a, double b) {
+        switch (fn & 7) {
+        case 0: return false;
+        case 1: return a < b;
+        case 2: return a == b;
+        case 3: return a <= b;
+        case 4: return a > b;
+        case 5: return a != b;
+        case 6: return a >= b;
+        default: return true;
+        }
+    }
+
+    void fragment(int32_t x, int32_t y, const Out& o) {
+        using namespace mm;
+        ++count.pixels;
+        const uint32_t at = R(kSxAlphaTestControl);
+        if (at & 8 && !(at >> 8 & 1) && o.colors & 1 &&
+            !compare(at, sqi::uf(o.c[0][3]), sqi::uf(R(kSxAlphaRef))))
+            return;
+        if (db_.ok && !db_test(x, y, o)) return;
+        const uint32_t cc = R(kCbColorControl);
+        const uint32_t special = cc >> 4 & 7;
+        if (special == 1) return;
+        if (special) return fail("CB_COLOR_CONTROL SPECIAL_OP " + std::to_string(special) + " is not modelled");
+        if (cc & 0xd) return fail("CB_COLOR_CONTROL fog, dither and degamma are not modelled");
+        for (uint32_t n = 0; n < 8; ++n) {
+            const uint32_t src = cc & 2 ? 0 : n;
+            if (!(o.colors >> src & 1)) continue;
+            cb_pixel(n, x, y, o.c[src]);
+        }
+    }
+
+    // --- CB ---
+
+    struct CbSurf {
+        Surf surf;
+        sqi::Fmt fmt;
+        uint32_t info = 0;
+        bool ok = false;
+    };
+
+    CbSurf cb_[8];
+
+    // CB_COLORn_* of the R6xx registers, checked at each draw
+    bool cb_surface(uint32_t n, CbSurf& cs) {
+        using namespace mm;
+        cs = CbSurf{};
+        if (!(R(kCbColor0Info + 4 * n) >> 2 & 0x3f) || !(R(kCbShaderMask) >> (4 * n) & 15)) return false;
+        const uint32_t info = R(kCbColor0Info + 4 * n), size = R(kCbColor0Size + 4 * n), view = R(kCbColor0View + 4 * n);
+        const uint32_t format = info >> 2 & 0x3f, mode = info >> 8 & 0xf, number = info >> 12 & 7;
+        const std::string name = "CB_COLOR" + std::to_string(n);
+        cs.info = info;
+        cs.fmt = sqi::fmt_info(format);
+        if (!cs.fmt.bytes || cs.fmt.bc || format == 17 || format == 19) return fail(name + "_INFO FORMAT " + std::to_string(format) + " is not modelled"), false;
+        if (number == 2 || number == 3 || number == 6) return fail(name + "_INFO NUMBER_TYPE " + std::to_string(number) + " is not modelled"), false;
+        if (info >> 18 & 3) return fail(name + "_INFO TILE_MODE (CMASK/FMASK) is not modelled"), false;
+        if (info >> 26 & 1) return fail(name + "_INFO TILE_COMPACT is not modelled"), false;
+        const bool integer = number == 4 || number == 5, flt = number == 7;
+        const bool bypass = info >> 22 & 1, clamp = info >> 20 & 1, f32 = info >> 23 & 1;
+        if (integer && !bypass) fail(name + "_INFO: UINT and SINT need BLEND_BYPASS");
+        if (clamp && (flt || bypass)) fail(name + "_INFO: BLEND_CLAMP must be zero for float and with BLEND_BYPASS");
+        uint32_t maxw = 0;
+        for (uint32_t i = 0; i < cs.fmt.nch; ++i) maxw = std::max<uint32_t>(maxw, cs.fmt.w[i]);
+        if (!integer && f32 != ((flt && maxw > 16) || (!flt && maxw > 12)))
+            fail(name + "_INFO BLEND_FLOAT32 must be set exactly for float components over 16 bits and others over 12");
+        if (info >> 27 & 1 && (!clamp || f32 || maxw > 11 || (number != 0 && number != 1)))
+            fail(name + "_INFO SOURCE_FORMAT EXPORT_NORM needs BLEND_CLAMP and UNORM/SNORM components of up to 11 bits");
+        Surf& s = cs.surf;
+        s.base = (uint64_t{R(kCbColor0Base + 4 * n)} << 8) + (mode == kLinearGeneral ? (view & 0xff) : 0);
+        s.array_mode = mode;
+        s.pitch = ((size & 0x3ff) + 1) * 8;
+        const uint64_t elems = (uint64_t{size >> 10 & 0xfffff} + 1) * 64;
+        s.bpe = cs.fmt.bytes;
+        s.height = static_cast<uint32_t>(elems / s.pitch);
+        if (elems % s.pitch) fail(name + "_SIZE SLICE_TILE_MAX does not give whole rows of PITCH_TILE_MAX");
+        if (mode != kLinearGeneral && view & 0x7ff) fail(name + "_VIEW slices are not modelled");
+        if (mode == kLinearGeneral && s.base % s.bpe) fail(name + " LINEAR_GENERAL start not element aligned (CB_COLOR*_VIEW)");
+        std::string why;
+        s.t = tiling();
+        if (!surf_check(s, why)) return fail(name + ": " + why), false;
+        return cs.ok = true;
+    }
+
+    static float trunc12(float f) { return sqi::uf(sqi::fu(f) & ~0x7ffu); }
+
+    // Shader channel of framebuffer component k: COMP_SWAP table of CB_COLOR*_INFO
+    static uint32_t swap_src(uint32_t nch, uint32_t swap, uint32_t k) {
+        static const uint8_t t[4][4][4] = {
+            {{0}, {1}, {2}, {3}},
+            {{0, 1}, {0, 3}, {1, 0}, {3, 0}},
+            {{0, 1, 2}, {0, 1, 3}, {2, 1, 0}, {3, 1, 0}},
+            {{0, 1, 2, 3}, {2, 1, 0, 3}, {3, 2, 1, 0}, {3, 0, 1, 2}},
+        };
+        return t[nch - 1][swap][k];
+    }
+
+    static uint64_t get_bits(const uint8_t* p, uint32_t off, uint32_t w) {
+        uint64_t v = 0;
+        for (uint32_t i = 0; i < w; ++i) v |= uint64_t{p[(off + i) / 8] >> ((off + i) % 8) & 1u} << i;
+        return v;
+    }
+    static void put_bits(uint8_t* p, uint32_t off, uint32_t w, uint64_t v) {
+        for (uint32_t i = 0; i < w; ++i) {
+            uint8_t& b = p[(off + i) / 8];
+            const uint8_t m = static_cast<uint8_t>(1u << ((off + i) % 8));
+            b = static_cast<uint8_t>(v >> i & 1 ? b | m : b & ~m);
+        }
+    }
+
+    static double to_float(uint64_t bits, uint32_t w, uint32_t number) {
+        switch (number) {
+        case 0: return static_cast<double>(bits) / static_cast<double>((uint64_t{1} << w) - 1);
+        case 1: {
+            const int64_t v = static_cast<int64_t>(bits << (64 - w)) >> (64 - w);
+            return std::max(-1.0, static_cast<double>(v) / static_cast<double>((uint64_t{1} << (w - 1)) - 1));
+        }
+        case 7: return w == 32 ? sqi::uf(static_cast<uint32_t>(bits)) : sqi::half_to_float(static_cast<uint32_t>(bits));
+        default: return static_cast<double>(bits);
+        }
+    }
+
+    static uint32_t float_to_half(float f) {
+        const uint32_t u = sqi::fu(f), sign = u >> 16 & 0x8000;
+        const int32_t e = static_cast<int32_t>(u >> 23 & 0xff) - 127 + 15;
+        if ((u & 0x7fffffff) > 0x7f800000) return sign | 0x7e00;
+        if (e >= 31) return sign | 0x7c00;
+        if (e <= 0) return sign; // UNVERIFIED: denormal halves flush to zero
+        uint32_t m = (u & 0x7fffff) >> 13;
+        const uint32_t rest = u & 0x1fff;
+        uint32_t h = sign | static_cast<uint32_t>(e) << 10 | m;
+        if (rest > 0x1000 || (rest == 0x1000 && (m & 1))) ++h;
+        return h;
+    }
+
+    // One component of a shader result in the number format of the target (R6xx registers NUMBER_TYPE, ROUND_MODE)
+    uint64_t from_shader(uint32_t raw, double v, uint32_t w, uint32_t number, bool truncate, uint32_t n) {
+        auto name = [n] { return "CB_COLOR" + std::to_string(n); };
+        switch (number) {
+        case 0: {
+            v = std::isnan(v) ? 0 : std::clamp(v, 0.0, 1.0) * static_cast<double>((uint64_t{1} << w) - 1);
+            return static_cast<uint64_t>(truncate ? std::floor(v) : std::floor(v + 0.5));
+        }
+        case 1: {
+            const double m = static_cast<double>((uint64_t{1} << (w - 1)) - 1);
+            v = std::isnan(v) ? 0 : std::clamp(v, -1.0, 1.0) * m;
+            const int64_t q = static_cast<int64_t>(truncate ? std::floor(v) : std::floor(v + 0.5));
+            return static_cast<uint64_t>(q) & ((uint64_t{1} << w) - 1);
+        }
+        case 4:
+            if (w < 32 && raw >> w) fail(name() + ": UINT export " + std::to_string(raw) + " beyond its " + std::to_string(w) + " bits (undocumented)");
+            return raw & ((uint64_t{1} << w) - 1);
+        case 5: {
+            const int32_t s = static_cast<int32_t>(raw);
+            if (w < 32 && (s < -(1 << (w - 1)) || s >= (1 << (w - 1))))
+                fail(name() + ": SINT export " + std::to_string(s) + " beyond its " + std::to_string(w) + " bits (undocumented)");
+            return raw & ((uint64_t{1} << w) - 1);
+        }
+        default:
+            if (w == 32) return sqi::fu(static_cast<float>(v));
+            if (w == 16) return float_to_half(static_cast<float>(v));
+            fail(name() + ": float components of " + std::to_string(w) + " bits are not modelled");
+            return 0;
+        }
+    }
+
+    static double blend_factor(uint32_t f, int c, const double* s, const double* d, const double* k) {
+        switch (f) {
+        case 0: return 0;
+        case 1: return 1;
+        case 2: return s[c];
+        case 3: return 1 - s[c];
+        case 4: return s[3];
+        case 5: return 1 - s[3];
+        case 6: return d[3];
+        case 7: return 1 - d[3];
+        case 8: return d[c];
+        case 9: return 1 - d[c];
+        case 10: return c == 3 ? 1 : std::min(s[3], 1 - d[3]);
+        case 13: return k[c];
+        case 14: return 1 - k[c];
+        case 19: return k[3];
+        case 20: return 1 - k[3];
+        default: return std::nan("");
+        }
+    }
+
+    void cb_pixel(uint32_t n, int32_t x, int32_t y, const uint32_t* exp) {
+        using namespace mm;
+        const CbSurf& cs = cb_[n];
+        if (!cs.ok) return; // COLOR_INVALID, no OUTPUTn_ENABLE or an error reported at the draw
+        const uint32_t info = cs.info;
+        const uint32_t smask = R(kCbShaderMask) >> (4 * n) & 15, tmask = R(kCbTargetMask) >> (4 * n) & 15;
+        auto name = [n] { return "CB_COLOR" + std::to_string(n); };
+        const Surf& s = cs.surf;
+        if (x < 0 || y < 0 || static_cast<uint32_t>(x) >= s.pitch || static_cast<uint32_t>(y) >= s.height)
+            return fail(name() + ": pixels beyond the surface of " + std::to_string(s.pitch) + "x" + std::to_string(s.height) +
+                        " (CB_COLOR*_SIZE PITCH_TILE_MAX, SLICE_TILE_MAX)");
+        const uint64_t addr = surf_offset(s, static_cast<uint32_t>(x), static_cast<uint32_t>(y), 0);
+        uint8_t* p = at(addr, s.bpe);
+        if (!p) return fail(name() + ": pixels outside VRAM");
+        const sqi::Fmt& f = cs.fmt;
+        const uint32_t number = info >> 12 & 7, swap = info >> 16 & 3, endian = info & 3;
+        const bool integer = number == 4 || number == 5, flt = number == 7;
+        const bool bypass = info >> 22 & 1, clamp = info >> 20 & 1, f32 = info >> 23 & 1, truncate = info >> 25 & 1;
+        const uint32_t cc = R(kCbColorControl);
+        // the CB reads the destination for blending, a ROP3 of D, kept components and destination colour keys
+        const uint32_t rop3 = cc >> 16 & 0xff, ck0 = R(kCbClrcmpControl);
+        bool reads = (cc >> (8 + n) & 1 && !bypass) || (rop3 & 0x55) != (rop3 >> 1 & 0x55) ||
+                     ((ck0 >> 24 & 3) != 1 && (ck0 >> 8 & 7) > 1);
+        for (uint32_t i = 0; i < cs.fmt.nch; ++i) reads |= !(tmask >> swap_src(cs.fmt.nch, swap, i) & 1);
+        if (reads) cache_read(cbc_, "CB", 0, addr, s.bpe);
+        uint8_t old[16];
+        std::memcpy(old, p, s.bpe);
+        sqi::byte_swap(old, s.bpe, endian);
+        // shader channels: masked by CB_SHADER_MASK, at 12 bits of mantissa without BLEND_FLOAT32
+        uint32_t raw[4];
+        double src[4];
+        for (int c = 0; c < 4; ++c) {
+            raw[c] = smask >> c & 1 ? exp[c] : (c == 3 ? (integer ? 1u : sqi::kOne) : 0u); // UNVERIFIED: integer 1 for alpha
+            float v = sqi::uf(raw[c]);
+            if (!integer && !f32) v = trunc12(v);
+            src[c] = v;
+            if (clamp) src[c] = std::clamp(src[c], number == 1 ? -1.0 : 0.0, 1.0);
+        }
+        uint32_t off[4] = {}, bit = 0;
+        for (uint32_t k = 0; k < f.nch; ++k) off[k] = bit, bit += f.w[k];
+        if (cc >> (8 + n) & 1 && !bypass) {
+            double dst[4] = {0, 0, 0, 1}, k[4];
+            for (uint32_t i = 0; i < f.nch; ++i) dst[swap_src(f.nch, swap, i)] = to_float(get_bits(old, off[i], f.w[i]), f.w[i], number);
+            for (int c = 0; c < 4; ++c) k[c] = sqi::uf(R(kCbBlendRed + 4 * c));
+            const uint32_t bc = R(cc >> 7 & 1 ? kCbBlend0Control + 4 * n : kCbBlendControl);
+            if (bc >> 13 & 1) fail("CB_BLEND_CONTROL OPACITY_WEIGHT is not modelled");
+            double out[4];
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t sh = c == 3 && bc >> 29 & 1 ? 16 : 0;
+                const uint32_t sf = bc >> sh & 31, fn = bc >> (sh + 5) & 7, df = bc >> (sh + 8) & 31;
+                const double a = src[c] * blend_factor(sf, c, src, dst, k), b = dst[c] * blend_factor(df, c, src, dst, k);
+                if (std::isnan(a) || std::isnan(b)) return fail("CB blend factor " + std::to_string(std::isnan(a) ? sf : df) + " is not modelled");
+                switch (fn) {
+                case 0: out[c] = a + b; break;
+                case 1: out[c] = a - b; break;
+                case 2: out[c] = std::min(src[c], dst[c]); break;
+                case 3: out[c] = std::max(src[c], dst[c]); break;
+                case 4: out[c] = b - a; break;
+                default: return fail("CB blend function " + std::to_string(fn));
+                }
+            }
+            std::copy(out, out + 4, src);
+        }
+        uint8_t px[16];
+        std::memcpy(px, old, s.bpe);
+        for (uint32_t i = 0; i < f.nch; ++i) {
+            const uint32_t c = swap_src(f.nch, swap, i);
+            put_bits(px, off[i], f.w[i], from_shader(raw[c], src[c], f.w[i], flt ? 7 : number, truncate, n));
+        }
+        const uint32_t rop = cc >> 16 & 0xff;
+        uint64_t key_src = 0, key_dst = 0;
+        if (s.bpe <= 4) key_src = get_bits(px, 0, s.bpe * 8), key_dst = get_bits(old, 0, s.bpe * 8);
+        if (rop != 0xcc) {
+            if ((rop >> 4) != (rop & 15) && ((rop >> 2) & 0x33) != (rop & 0x33))
+                return fail("ROP3 " + sqi::hex(rop) + " uses source and brush (emulated in software, R6xx registers)");
+            if (f32) fail("ROP3 must be 0xcc with BLEND_FLOAT32");
+            for (uint32_t b = 0; b < s.bpe * 8; ++b) {
+                const uint32_t sb = px[b / 8] >> (b % 8) & 1, db = old[b / 8] >> (b % 8) & 1;
+                const uint32_t r = rop >> (sb << 2 | sb << 1 | db) & 1;
+                px[b / 8] = static_cast<uint8_t>((px[b / 8] & ~(1u << (b % 8))) | r << (b % 8));
+            }
+        }
+        // CB_CLRCMP_CONTROL color keying of the pre-ROP source and the destination
+        const uint32_t ck = R(kCbClrcmpControl), msk = R(kCbClrcmpMsk);
+        auto keep = [&](uint32_t fn, uint64_t v, uint32_t ref) {
+            switch (fn) {
+            case 0: return true;
+            case 1: return false;
+            case 4: return (v & msk) != (ref & msk);
+            case 5: return (v & msk) == (ref & msk);
+            default: fail("CB_CLRCMP function " + std::to_string(fn) + " is reserved"); return true;
+            }
+        };
+        const uint32_t sel = ck >> 24 & 3;
+        if (sel == 3) fail("CB_CLRCMP_CONTROL CLRCMP_FCN_SEL 3 is reserved");
+        if ((sel == 1 || sel == 2) && (ck & 7) > 1 && s.bpe > 4) fail("source color keying with pixels over 32 bits");
+        const bool ks = keep(ck & 7, key_src, R(kCbClrcmpSrc)), kd = keep(ck >> 8 & 7, key_dst, R(kCbClrcmpDst));
+        if (!(sel == 0 ? kd : sel == 1 ? ks : ks && kd)) return;
+        for (uint32_t i = 0; i < f.nch; ++i)
+            if (!(tmask >> swap_src(f.nch, swap, i) & 1)) put_bits(px, off[i], f.w[i], get_bits(old, off[i], f.w[i]));
+        sqi::byte_swap(px, s.bpe, endian);
+        std::memcpy(p, px, s.bpe);
+        cache_wrote(0, addr, s.bpe, s.array_mode >= k1DTiledThin1 ? 1 : 0);
+    }
+
+    // --- DB ---
+
+    struct DbSurf {
+        Surf surf;
+        uint32_t format = 0;
+        bool ok = false, stencil = false;
+    } db_;
+
+    // DB_DEPTH_* and DB_SHADER_CONTROL of the R6xx registers, checked at each draw
+    void db_surface() {
+        using namespace mm;
+        db_ = DbSurf{};
+        const uint32_t dc = R(kDbDepthControl), info = R(kDbDepthInfo), sc = R(kDbShaderControl);
+        const uint32_t format = info & 7, mode = info >> 15 & 0xf;
+        if ((sc & 1) != (R(kSqPgmExportsPs) & 1))
+            fail("DB_SHADER_CONTROL Z_EXPORT_ENABLE does not match the Z export of SQ_PGM_EXPORTS_PS");
+        if (sc & (1u << 1 | 1u << 7 | 1u << 8)) fail("DB_SHADER_CONTROL stencil reference, coverage and mask exports are not modelled");
+        if (dc & 4 && !(dc & 2)) fail("DB_DEPTH_CONTROL Z_WRITE_ENABLE without Z_ENABLE: the documents leave open whether Z is written");
+        if (!format || !(dc & 3)) return; // DEPTH_INVALID: tests disabled (DB_DEPTH_CONTROL)
+        if (R(kDbRenderControl) & 0xf) fail("DB_RENDER_CONTROL depth/stencil clear and copy are not modelled");
+        const uint32_t at = R(kSxAlphaTestControl);
+        if (at & 8 && !(at >> 8 & 1) && (sc >> 4 & 3) && dc & 5)
+            fail("alpha test with DB_SHADER_CONTROL Z_ORDER other than LATE_Z (UNVERIFIED: mesa r600_state.c:2876 lockups)");
+        if (format == 4 || format == 5 || format == 7) return fail("DB_DEPTH_INFO FORMAT " + std::to_string(format) + " is not modelled");
+        if (0xa88bu >> mode & 1) return fail("DB_DEPTH_INFO ARRAY_MODE " + std::to_string(mode) + ": the DB does not support it (R6xx registers)");
+        if (mode != k1DTiledThin1 && mode != k2DTiledThin1) return fail("DB_DEPTH_INFO ARRAY_MODE " + std::to_string(mode) + " is not modelled");
+        if (info >> 25 & 1) return fail("DB_DEPTH_INFO TILE_SURFACE_ENABLE (HTILE) is not modelled");
+        if (info >> 26 & 1) return fail("DB_DEPTH_INFO TILE_COMPACT is not modelled");
+        if (R(kDbDepthView)) return fail("DB_DEPTH_VIEW slices are not modelled");
+        const uint32_t size = R(kDbDepthSize);
+        Surf& s = db_.surf;
+        s.base = uint64_t{R(kDbDepthBase)} << 8, s.array_mode = mode, s.tile_type = 1;
+        s.pitch = ((size & 0x3ff) + 1) * 8;
+        // SLICE_TILE_MAX may exceed the slice "to be able to rotate the tile pattern" (R6xx registers DB_DEPTH_SIZE)
+        s.height = static_cast<uint32_t>((uint64_t{size >> 10 & 0xfffff} + 1) * 64 / s.pitch);
+        s.height &= ~(s.array_mode == k2DTiledThin1 ? 8 * tiling().pipes - 1 : 7u);
+        s.bpe = format == 1 ? 2 : 4, s.t = tiling();
+        std::string why;
+        if (!surf_check(s, why)) return fail("DB: " + why);
+        db_.format = format, db_.stencil = format == 3, db_.ok = true;
+    }
+
+    // Late Z after the SX alpha test (R6xx registers DB_DEPTH_CONTROL, DB_STENCILREFMASK); false drops the pixel
+    bool db_test(int32_t x, int32_t y, const Out& o) {
+        using namespace mm;
+        const Surf& s = db_.surf;
+        if (x < 0 || y < 0 || static_cast<uint32_t>(x) >= s.pitch || static_cast<uint32_t>(y) >= s.height)
+            return fail("DB: pixels beyond the surface of " + std::to_string(s.pitch) + "x" + std::to_string(s.height) +
+                        " (DB_DEPTH_SIZE)"), false;
+        const uint64_t addr = surf_offset(s, static_cast<uint32_t>(x), static_cast<uint32_t>(y), 0);
+        uint8_t* p = at(addr, s.bpe);
+        if (!p) return fail("DB: pixels outside VRAM"), false;
+        cache_read(dbc_, "DB", 1, addr, s.bpe);
+        const uint32_t dc = R(kDbDepthControl);
+        const bool flt = db_.format == 6;
+        const uint32_t old = s.bpe == 2 ? abi::rd_le16(p) : abi::rd_le32(p);
+        // UNVERIFIED: DEPTH_8_24 holds depth in bits 23:0 and stencil in 31:24, as CB COLOR_8_24 names it
+        const uint32_t zmax = db_.format == 1 ? 0xffffu : 0xffffffu;
+        const uint32_t oz = flt ? old : old & zmax, os = db_.stencil ? old >> 24 : 0;
+        double z = o.depth ? sqi::uf(o.z) : o.zi;
+        if (!(R(kDbRenderOverride) >> 16 & 1)) // DISABLE_VIEWPORT_CLAMP
+            z = std::max<double>(sqi::uf(R(kPaScVportZmin0)), std::min<double>(z, sqi::uf(R(kPaScVportZmax0))));
+        uint32_t nz = oz;
+        bool zpass = true;
+        if (dc & 2) {
+            if (flt) {
+                nz = sqi::fu(static_cast<float>(z));
+                zpass = compare(dc >> 4, static_cast<float>(z), sqi::uf(oz));
+            } else {
+                nz = static_cast<uint32_t>(std::lround(std::clamp(z, 0.0, 1.0) * zmax)); // UNVERIFIED: round to nearest
+                zpass = compare(dc >> 4, nz, oz);
+            }
+        }
+        bool spass = true;
+        uint32_t ns = os;
+        const bool sen = dc & 1 && db_.stencil;
+        const bool back = !o.front && dc >> 7 & 1; // BACKFACE_ENABLE
+        const uint32_t rm = R(back ? kDbStencilRefMaskBf : kDbStencilRefMask);
+        if (sen) {
+            const uint32_t ref = rm & 255, mask = rm >> 8 & 255, wm = rm >> 16 & 255, sh = back ? 20 : 8;
+            spass = compare(dc >> sh, ref & mask, os & mask);
+            uint32_t v = os;
+            switch (dc >> (sh + (!spass ? 3 : !zpass ? 9 : 6)) & 7) {
+            case 0: break;
+            case 1: v = 0; break;
+            case 2: v = ref; break;
+            case 3: v = os < 255 ? os + 1 : 255; break;
+            case 4: v = os ? os - 1 : 0; break;
+            case 5: v = ~os & 255; break;
+            case 6: v = (os + 1) & 255; break;
+            default: v = (os - 1) & 255; break;
+            }
+            ns = (os & ~wm) | (v & wm);
+        }
+        // UNVERIFIED: a stencil fail keeps Z, as in GL and D3D
+        const bool zw = dc & 2 && dc & 4 && zpass && spass, sw = sen && rm >> 16 & 255;
+        if (zw || sw) {
+            const uint32_t z2 = zw ? nz : oz;
+            if (s.bpe == 2) {
+                abi::wr_le16(p, static_cast<uint16_t>(z2));
+            } else {
+                abi::wr_le32(p, flt ? z2 : z2 | (db_.stencil ? ns : old >> 24) << 24);
+            }
+            cache_wrote(1, addr, s.bpe, 2);
+        }
+        return zpass && spass;
+    }
+};
+
+} // namespace emu::r600
