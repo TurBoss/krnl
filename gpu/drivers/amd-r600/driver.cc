@@ -1,105 +1,14 @@
-// amd-r600: probe and core glue
+// AMD R600/R700: probe, firmware and hooks
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "r600_internal.h"
+#include "drivers/common/amd_fw.h"
 
 namespace fb::r600 {
 
 R600Dev g_r600{};
 
-bool r600_ring_init(R600Dev* d) {
-    if (!d->cp_ucode_loaded || d->ring_va == 0 || d->wb_va == 0) {
-        d->ring_ready = false;
-        return false;
-    }
-
-    // Halt ME and perform GRBM soft reset
-    w32(d, kRegCpMeCntl, 1u << 28);
-    w32(d, kRegGrbmSoftReset, kSoftResetAll);
-    (void)r32(d, kRegGrbmSoftReset);
-    spin_delay(5000u);
-    w32(d, kRegGrbmSoftReset, 0u);
-    (void)r32(d, kRegGrbmSoftReset);
-    spin_delay(5000u);
-
-    amd_common::cp_ring_clear(d->ring_va, kRingDwords, d->wb_va, 64u);
-
-    const uint64_t ring_mc = d->vram_mc_base + d->ring_vram_off;
-    const uint64_t rptr_mc = d->wb_mc + (kWbRptrIdx * 4u);
-
-    // CP_RB_CNTL: RB_BUFSZ = log2(8192/2)=12, RB_BLKSZ = log2(8192/8)=10
-    w32(d, kRegCpRbCntl, (12u << 0) | (10u << 8) | (1u << 31)); // RB_RPTR_WR_ENA
-    w32(d, kRegCpRbRptrWr, 0u);
-    w32(d, kRegCpRbWptr, 0u);
-    w32(d, kRegCpRbRptrAddr, static_cast<uint32_t>(rptr_mc & 0xFFFFFFFCu));
-    w32(d, kRegCpRbRptrAddrHi, static_cast<uint32_t>(rptr_mc >> 32));
-    w32(d, kRegCpRbBase, static_cast<uint32_t>(ring_mc >> 8));
-    w32(d, kRegCpRbCntl, (12u << 0) | (10u << 8));
-    w32(d, kRegCpQueueThresholds, (0x16u << 0) | (0x08u << 8));
-    w32(d, kRegCpIntCntl, kCpIntTimeStamp);
-    w32(d, kRegCpMeCntl, 0u); // Unhalt ME
-    (void)r32(d, kRegGrbmStatus);
-
-    d->ring_wptr = 0u;
-    d->fence_seq = 0u;
-    d->ring_ready = true;
-    d->pipeline_inited = false;
-    return true;
-}
-
-void r600_ring_reset(R600Dev* d) {
-    ++d->reset_count;
-    if (d->reset_count > 3u || !d->cp_ucode_loaded) {
-        d->ring_ready = false;
-        return;
-    }
-    (void)r600_ring_init(d);
-}
-
-bool r600_ring_wait_space(R600Dev* d, uint32_t dwords) {
-    if (!d->ring_ready) return false;
-    const uint32_t need = dwords + 16u;
-    for (uint32_t spin = 0; spin < 2000000u; ++spin) {
-        if (amd_common::cp_ring_has_space(d->wb_va, kWbRptrIdx, d->ring_wptr, kRingMaskDw, need)) return true;
-        if (spin == 4096u) {
-            // Also check MMIO RPTR in case WB is disabled on some boards
-            if (amd_common::cp_ring_has_space_mmio(d->mmio, kRegCpRbRptr, d->ring_wptr, kRingMaskDw, need)) return true;
-        }
-        asm volatile("" ::: "memory");
-    }
-    r600_ring_reset(d);
-    return d->ring_ready;
-}
-
-void r600_wait_idle(FbDev* self) {
-    auto* d = reinterpret_cast<R600Dev*>(self);
-    if (!d->ring_ready) return;
-
-    const uint32_t seq = ++d->fence_seq;
-    const uint64_t fence_mc = d->wb_mc + (kWbFenceIdx * 4u);
-    if (!r600_ring_wait_space(d, 16u)) return;
-
-    auto emit = [d](uint32_t dw) { r600_ring_emit(d, dw); };
-    pm4_surface_sync(emit, kCoherAll, 0xFFFFFFFFu, 0u);
-    pm4_event_write_eop(emit, kEventCacheFlushAndInv, kEventIdxEop,
-                        fence_mc, 1u, 2u, seq, 0u);
-    r600_ring_commit(d);
-
-    for (uint32_t spin = 0; spin < 2000000u; ++spin) {
-        if (amd_common::cp_ring_fence_done(d->wb_va, kWbFenceIdx, seq)) {
-            w32(d, kRegCpIntStatus, kCpIntTimeStamp);
-            return;
-        }
-        if (d->irq_claimed && spin == 4096u && d->ring) {
-            (void)usr::ring_call(*d->ring, usr::make_sqe(abi::OpCode::kIrqWait, d->irq, 0, 0, 2, 151));
-        }
-        asm volatile("" ::: "memory");
-    }
-    r600_ring_reset(d);
-}
-
-// --- AVIVO KMS Modesetting & HW Cursor ---
 bool r600_set_pll(R600Dev* d, uint32_t dotclk_khz) {
     // Reference clock = 27000 kHz; VCO = 27000 * fb_div / ref_div, dotclk = VCO / post_div
     uint32_t best_err = 0xFFFFFFFFu;
@@ -130,6 +39,39 @@ bool r600_set_pll(R600Dev* d, uint32_t dotclk_khz) {
     return true;
 }
 
+// Graphics init, microcode, ring and the engine's shaders; 2D stays with the CPU when one fails
+bool start(R600Dev* d, const uint8_t* pfp, size_t pfp_bytes, const uint8_t* me, size_t me_bytes) {
+    FbDev& b = d->base;
+    b.hw_2d_accel = false;
+    if (!gpu_init(d) || !cp_start(d, pfp, pfp_bytes, me, me_bytes) || !engine_init(d)) return false;
+    b.hw_2d_accel = true;
+    b.hw_fill_rect = hw_fill_rect, b.hw_blit_2d = hw_blit_2d, b.hw_blit_mono1bpp = hw_blit_mono1bpp;
+    b.hw_fill_area = hw_fill_area, b.hw_copy_area = hw_copy_area;
+    b.hw_wait_idle = wait_idle, b.hw_fence = hw_fence, b.hw_fence_passed = hw_fence_passed;
+    init_pipe(d);
+    return true;
+}
+
+namespace {
+
+uint64_t clock_now(R600Dev* d) { return usr::clock_us(*d->io); }
+
+void load_and_start(R600Dev* d) {
+    amd::FirmwareReader reader(*d->io);
+    uint8_t *pfp = nullptr, *me = nullptr;
+    size_t pfp_len = 0, me_len = 0;
+    bool legacy;
+    const char* fw = fw_name(d->family);
+    if (!reader.load(fw, "pfp", &pfp, &pfp_len, &legacy) || !reader.load(fw, "me", &me, &me_len, &legacy))
+        d->state = "no-firmware";
+    else
+        (void)start(d, pfp, pfp_len, me, me_len);
+    if (pfp) usr::free(pfp);
+    if (me) usr::free(me);
+}
+
+} // namespace
+
 } // namespace fb::r600
 
 namespace fb {
@@ -142,91 +84,47 @@ FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     R600Dev& d = g_r600;
     d = R600Dev{};
     d.mmio = abi::pci_bar_va(pinfo, 2);
-    d.ring = &ring;
+    d.io = &ring;
+    d.clock_us = clock_now;
     d.device_id = pinfo.device;
-    d.irq = pinfo.irq;
+    if (!family_of(pinfo.device, d.family)) return nullptr;
 
-    const char* name = r600_chip_name(pinfo.device, &d.gen);
+    // GPU address of VRAM from MC_VM_FB_LOCATION (FB_BASE in 16 MiB units, low half)
+    const uint32_t fb_loc = r32(&d, is_r700(d.family) ? reg::kR700McVmFbLocation : reg::kR600McVmFbLocation);
+    if (fb_loc == 0u || fb_loc == 0xFFFFFFFFu) return nullptr;
+    d.vram_mc_base = static_cast<uint64_t>(fb_loc & 0xFFFFu) << 24;
 
-    // Determine GPU MC VRAM base address from MC_VM_FB_LOCATION (fallback to BAR0)
-    const uint32_t fb_loc = r32(&d, (d.gen == R600Gen::kR700)
-                                        ? kRegR700McVmFbLocation
-                                        : kRegR600McVmFbLocation);
-    if (fb_loc != 0u && fb_loc != 0xFFFFFFFFu) {
-        d.vram_mc_base = static_cast<uint64_t>(fb_loc & 0xFFFFu) << 24;
-    } else {
-        d.vram_mc_base = pinfo.bar[0].addr;
-    }
+    // The aperture as far as VRAM reaches (CONFIG_MEMSIZE), the driver's own memory at its top
+    uint64_t mapped = pinfo.bar[0].map_size;
+    const uint32_t memsize = r32(&d, reg::kConfigMemsize);
+    if (memsize && memsize < mapped) mapped = memsize;
+    if (mapped < (16u << 20)) return nullptr;
+    d.area = static_cast<uint32_t>((mapped - kAreaBytes) & ~uint64_t{0xffff});
+    d.vram = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(pinfo, 0));
 
-    constexpr size_t kMappedVramBytes = 32u * 1024u * 1024u;
-    const size_t avail_vram = (pinfo.bar[0].map_size < kMappedVramBytes)
-                                  ? static_cast<size_t>(pinfo.bar[0].map_size)
-                                  : kMappedVramBytes;
-    if (avail_vram <= kTailReserveBytes) return nullptr;
+    d.base.name = chip_name(d.family);
+    d.base.hw_present = true;
+    d.base.hw_cursor = true;
+    d.base.pixels = reinterpret_cast<volatile uint32_t*>(d.vram);
+    d.base.vram_bytes = d.area;
+    d.cursor_vram_off = d.area + kAreaCursor;
+    d.cursor_va = reinterpret_cast<uintptr_t>(d.vram + d.cursor_vram_off);
+    d.base.hw_set_mode = r600_hw_set_mode;
+    d.base.hw_set_scanout = r600_hw_set_scanout;
+    d.base.hw_cursor_set = r600_hw_cursor_set;
+    d.base.hw_cursor_move = r600_hw_cursor_move;
 
-    const uint32_t tail_base = static_cast<uint32_t>(avail_vram - kTailReserveBytes);
-    const uintptr_t vram_va = abi::pci_bar_va(pinfo, 0);
-
-    d.base.name        = name;
-    d.base.hw_present  = true;
-    d.base.hw_2d_accel = true;
-    d.base.hw_3d_accel = false; // no pipe or draw_tris path yet
-    d.base.hw_cursor   = true;
-    d.base.pixels      = reinterpret_cast<volatile uint32_t*>(vram_va);
-    d.base.vram_bytes  = tail_base;
-
-    d.vb_vram_off     = tail_base + kVbPoolOffRel;
-    d.vb_va           = vram_va + d.vb_vram_off;
-    d.shader_vram_off = tail_base + kShaderPoolOffRel;
-    d.shader_va       = vram_va + d.shader_vram_off;
-    d.mono_vram_off   = tail_base + kMonoScratchRel;
-    d.mono_va         = vram_va + d.mono_vram_off;
-    d.ring_vram_off   = tail_base + kRingOffRel;
-    d.ring_va         = vram_va + d.ring_vram_off;
-    d.cursor_vram_off = tail_base + kCursorOffRel;
-    d.cursor_va       = vram_va + d.cursor_vram_off;
-
-    d.base.hw_fill_rect            = r600_hw_fill_rect;
-    d.base.hw_blit_2d              = r600_hw_blit_2d;
-    d.base.hw_blit_mono1bpp        = r600_hw_blit_mono1bpp;
-    d.base.hw_set_mode             = r600_hw_set_mode;
-    d.base.hw_set_scanout          = r600_hw_set_scanout;
-    d.base.hw_wait_idle            = r600_wait_idle;
-    d.base.hw_cursor_set           = r600_hw_cursor_set;
-    d.base.hw_cursor_move          = r600_hw_cursor_move;
-
-    if (pinfo.irq != 0u) {
-        if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 152)) == 0) {
-            d.irq_claimed = true;
-        }
-    }
-
-    // Allocate DMA page for CP writeback & EOP fence (fallback to VRAM tail scratch)
-    uint64_t dma_pa = 0, dma_va = 0;
-    abi::Sqe dma_sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kDmaWbBytes, 0, 153);
-    dma_sqe.aux[0] = reinterpret_cast<uintptr_t>(&dma_pa);
-    dma_sqe.aux[1] = reinterpret_cast<uintptr_t>(&dma_va);
-    if (usr::ring_call(ring, dma_sqe) == 0 && dma_pa != 0 && dma_va != 0 && dma_pa + kDmaWbBytes <= 0x100000000ULL) {
-        d.wb_va = static_cast<uintptr_t>(dma_va);
-        d.wb_mc = dma_pa;
-    } else {
-        d.wb_va = vram_va + tail_base + kWbFallbackRel;
-        d.wb_mc = d.vram_mc_base + tail_base + kWbFallbackRel;
-    }
-
-    (void)r600_ring_init(&d);
-    d.base.hw_2d_accel = d.ring_ready;
+    load_and_start(&d);
 
     // Adopt active BIOS VBE / UEFI GOP 32bpp mode if already configured
     abi::FbBootInfo binfo{};
-    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0,
-                                           reinterpret_cast<uintptr_t>(&binfo),
-                                           sizeof(binfo), 6, 111)) == 0 &&
+    if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&binfo), sizeof(binfo),
+                                           6, 111)) == 0 &&
         binfo.present && binfo.width > 0 && binfo.height > 0 && binfo.bpp == 32u) {
-        d.base.width    = binfo.width;
-        d.base.height   = binfo.height;
-        d.base.pitch    = binfo.pitch;
-        d.base.bpp      = binfo.bpp;
+        d.base.width = binfo.width;
+        d.base.height = binfo.height;
+        d.base.pitch = binfo.pitch;
+        d.base.bpp = binfo.bpp;
         d.base.fb_bytes = static_cast<size_t>(binfo.pitch) * binfo.height;
         return &d.base;
     }

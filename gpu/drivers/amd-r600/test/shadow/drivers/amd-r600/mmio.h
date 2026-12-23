@@ -1,0 +1,14 @@
+// Register access of AMD R600/R700 in the host test: the card model
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "drivers/common/gpu_util.h"
+
+namespace fb::r600 {
+
+uint32_t r32(uintptr_t mmio, uintptr_t off);
+void w32(uintptr_t mmio, uintptr_t off, uint32_t v);
+
+} // namespace fb::r600

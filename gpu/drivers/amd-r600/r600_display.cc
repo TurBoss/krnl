@@ -1,4 +1,4 @@
-// amd-r600: r600_display
+// AMD R600/R700: AVIVO mode setting and cursor
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -80,18 +80,6 @@ bool r600_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
 
     amd_common::avivo_cursor_move(d->mmio, amd_common::kAvivoRegs, x, y, visible);
     return true;
-}
-
-// --- Dynamic Vertex Buffer Pool Allocator ---
-uint64_t r600_alloc_vb(R600Dev* d, uint32_t bytes, volatile uint32_t** out_cpu) {
-    const uint32_t aligned = (bytes + 63u) & ~63u;
-    if (d->vb_write_off + aligned > kVbPoolBytes) {
-        d->vb_write_off = 0u;
-    }
-    const uint32_t off = d->vb_write_off;
-    d->vb_write_off += aligned;
-    *out_cpu = reinterpret_cast<volatile uint32_t*>(d->vb_va + off);
-    return d->vram_mc_base + d->vb_vram_off + off;
 }
 
 } // namespace fb::r600
