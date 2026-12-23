@@ -1211,10 +1211,10 @@ static void test_probe(const Case& c, bool gr_error = false, int sifc_order = 0)
 
 // 3D: self-test, depth draws through the block-linear colour and zeta copies, write-back, fallbacks, lost channel.
 static void test_3d(const Case& c) {
+    namespace P = gpu::pipe;
     Sim s(kVram);
     FbDev* b = boot(s, c);
-    CHECK(b && b->hw_3d_accel && b->hw_depth24 && b->hw_clear_z24s8 && !b->hw_clear_z16 &&
-              std::strstr(b->hw_info, ", 3d"),
+    CHECK(b && b->hw_3d_accel && b->hw_depth24 && std::strstr(b->hw_info, ", 3d"),
           "chipset %02x 3D hooks: %s (sim %s)", c.chipset, b ? b->hw_info : "null", s.why);
     if (!b || !b->hw_3d_accel) return;
     Device& d = dev(b);
@@ -1224,18 +1224,24 @@ static void test_3d(const Case& c) {
 
     constexpr uint32_t kW = 1024, kH = 768, kZ = 4u << 20;
     auto px = [&](uint64_t a) { return s.v32(a); };
-    b->hw_set_z_format(b, true);
-    b->hw_set_3d_state(b, abi::k3dStateDepthTest | abi::k3dStateDepthWrite, 0, 0, 0, 0);
+    // Depth-only pipe clears of a Z24S8 BO with the scanout as colour target: active colour and zeta copies
+    P::State st;
+    st.ncolor = 1;
+    st.color[0].fmt = abi::PipeFmt::kB8G8R8A8Unorm, st.color[0].width = kW, st.color[0].height = kH;
+    st.color[0].pitch = kW * 4, st.color[0].mem = {0, kW * kH * 4};
+    st.zs.fmt = abi::PipeFmt::kZ24UnormS8Uint, st.zs.width = kW, st.zs.height = kH, st.zs.pitch = kW * 4;
+    st.zs.mem = {kZ, kW * kH * 4};
+    st.vp = {0, 0, kW, kH, 0, 1};
+    st.ds.depth_write = true; // clears follow the depth write mask
+    P::Clear zc;
+    zc.mask = abi::kPipeClearDepth | abi::kPipeClearStencil, zc.depth = 1.0f, zc.stencil = 0x5a;
     bool ok = b->hw_fill_rect(b, 0, kW, 0, 0, kW, kH, 0x00112233);
-    ok &= b->hw_clear_z24s8(b, kZ, kW, kW, kH, 0x5a800000, 3);
-    const uint32_t draws = s.draws;
-    ok &= b->hw_draw_gouraud_tri(b, 0, kW, kZ, true, 10, 10, 100, 0xffff0000, 200, 10, 100, 0xff00ff00, 10, 200, 100,
-                                 0xff0000ff);
-    batch_flush(d); // Gouraud triangles are batched until a state change or flush
+    const uint32_t zclears = s.zclears;
+    ok &= b->pipe_clear(b, st, zc);
     (void)fence_wait(d, fence_emit(d)); // executes the copy into the block copy, which then stays active
     CHECK(ok && d.accel->cs.size() == 1 && d.accel->cs[0].active && d.accel->zs.size() == 1 &&
               d.accel->zs[0].active,
-          "depth draw accepted with active colour and zeta copies");
+          "depth clear accepted with active colour and zeta copies");
     // Rendering stands in for the GPU: a pixel written into the block copy must reach the pitch target.
     const uint64_t blk = d.accel->cs.size() ? d.accel->cs[0].mem.vram : 0;
     s.w32v(blk + Sim::blk_px(7, 5, kW), 0xffabcdef);
@@ -1277,154 +1283,39 @@ static void test_3d(const Case& c) {
         d.stage = {};
     }
     b->hw_flush(b);
-    CHECK(s.draws == draws + 1 && s.depth_draws >= 1 && s.bad == 0 && px((5 * kW + 7) * 4) == 0xffabcdef &&
-              px(0) == 0x00112233 && !d.accel->cs[0].active && d.accel->zs[0].active,
+    CHECK(s.zclears == zclears + 1 && s.bad == 0 && px((5 * kW + 7) * 4) == 0xffabcdef && px(0) == 0x00112233 &&
+              !d.accel->cs[0].active && d.accel->zs[0].active,
           "flush writes colour back and keeps zeta resident: %08x %08x %08x, %s", px((5 * kW + 7) * 4), px(0), px(kZ),
           s.why);
-    // The resolved copy still equals the pitch target: the next depth draw needs no load.
+    // The resolved copy still equals the pitch target: the next depth clear needs no load.
     const uint32_t bb = s.block_blits;
     ok = d.accel->cs[0].clean;
-    ok &= b->hw_draw_gouraud_tri(b, 0, kW, kZ, true, 10, 10, 100, 0xffff0000, 200, 10, 100, 0xff00ff00, 10, 200, 100,
-                                 0xff0000ff);
-    batch_flush(d);
+    ok &= b->pipe_clear(b, st, zc);
     (void)fence_wait(d, fence_emit(d));
     CHECK(ok && d.accel->cs[0].active && !d.accel->cs[0].clean && s.block_blits == bb && s.bad == 0,
-          "clean copy drawn again without a load: %u copies", s.block_blits - bb);
+          "clean copy used again without a load: %u copies", s.block_blits - bb);
     s.w32v(d.accel->zs[0].vram, 0x11223344);
     b->hw_wait_idle(b);
     CHECK(!d.accel->cs[0].active && !d.accel->cs[0].clean, "wait_idle leaves the colour copy to be reloaded");
-    CHECK(px(kZ) == 0x11223344 && px(kZ + (kW * kH - 1) * 4) == 0x5a800000 && !d.accel->zs[0].active && s.bad == 0,
+    CHECK(px(kZ) == 0x11223344 && px(kZ + (kW * kH - 1) * 4) == 0x5affffff && !d.accel->zs[0].active && s.bad == 0,
           "wait_idle writes depth back: %08x %08x, %s", px(kZ), px(kZ + (kW * kH - 1) * 4), s.why);
 
-    // Without depth an inactive copy is bypassed: the pitch target is drawn directly.
-    ok = b->hw_draw_gouraud_tri(b, 0, kW, 0xffffffffu, false, 0, 0, 0, 0xffffffff, 9, 0, 0, 0xffffffff, 0, 9, 0,
-                                0xffffffff);
-    b->hw_flush(b);
-    CHECK(ok && s.rt_linear() && s.draws == draws + 3 && s.bad == 0, "colour-only draw into the pitch target");
-
-    // A clean copy stays the target of colour-only draws: the pitch target is not drawn behind it.
-    ok = b->hw_draw_gouraud_tri(b, 0, kW, kZ, true, 10, 10, 100, 0xffff0000, 200, 10, 100, 0xff00ff00, 10, 200, 100,
-                                0xff0000ff);
-    b->hw_flush(b);
-    ok &= d.accel->cs[0].clean;
-    ok &= b->hw_draw_gouraud_tri(b, 0, kW, 0xffffffffu, false, 0, 0, 0, 0xffffffff, 9, 0, 0, 0xffffffff, 0, 9, 0,
-                                 0xffffffff);
-    batch_flush(d);
-    CHECK(ok && !s.rt_linear() && d.accel->cs[0].active && s.bad == 0, "colour-only draw onto a clean copy");
-    b->hw_wait_idle(b);
-
-    // A 2D fill after a depth draw resolves the copy first, so neither write is lost.
-    ok = b->hw_draw_gouraud_tri(b, 0, kW, kZ, true, 10, 10, 100, 0xffff0000, 200, 10, 100, 0xff00ff00, 10, 200, 100,
-                                0xff0000ff);
-    batch_flush(d);
+    // A 2D fill after a depth clear resolves the copy first, so neither write is lost.
+    ok = b->pipe_clear(b, st, zc);
     (void)fence_wait(d, fence_emit(d));
     s.w32v(blk + 8 * 4, 0xff445566);
     ok &= b->hw_fill_rect(b, 0, kW, 100, 0, 10, 1, 0x00778899);
     b->hw_wait_idle(b);
     CHECK(ok && px(8 * 4) == 0xff445566 && px(100 * 4) == 0x00778899 && !d.accel->cs[0].active && s.bad == 0 &&
               s.block_fills == 1,
-          "fill after a depth draw goes to the active copy: %08x %08x %u, %s", px(8 * 4), px(100 * 4), s.block_fills,
+          "fill after a depth clear goes to the active copy: %08x %08x %u, %s", px(8 * 4), px(100 * 4), s.block_fills,
           s.why);
-
-    // 16-bit texels through SIFC R16; odd widths go one row per transfer.
-    constexpr uint32_t kTex = 12u << 20, kTex32 = 13u << 20, kTex565 = 14u << 20;
-    auto p16 = [&](uint64_t a) {
-        uint16_t v;
-        std::memcpy(&v, &s.vram[a], 2);
-        return v;
-    };
-    const uint16_t t16[6] = {0x1111, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666};
-    ok = b->hw_upload_tex16(b, kTex, 8, 4, 1, 1, 3, 2, t16);
-    b->hw_wait_idle(b);
-    CHECK(ok && s.sifcs16 >= 2 && p16(kTex + 9 * 2) == 0x1111 && p16(kTex + 11 * 2) == 0x3333 &&
-              p16(kTex + 17 * 2) == 0x4444 && p16(kTex + 19 * 2) == 0x6666 && p16(kTex + 12 * 2) == 0 &&
-              p16(kTex + 8 * 2) == 0 && s.bad == 0,
-          "16-bit texel upload: %04x %04x %04x, %s", p16(kTex + 9 * 2), p16(kTex + 19 * 2), p16(kTex + 12 * 2), s.why);
-
-    // An 8x8 texture (32-byte rows) samples a padded copy with a 64-byte pitch; writes into it make the copy stale.
-    {
-        constexpr uint32_t kTex8 = 15u << 20;
-        for (uint32_t i = 0; i < 64; ++i) s.w32v(kTex8 + i * 4, 0xff000000u | i);
-        abi::GpuWarpVtx1F v[3] = {{0, 0, 0, 1, 0xffffffffu, 0, 0, 0}, {16, 0, 0, 1, 0xffffffffu, 0, 1, 0},
-                                  {0, 16, 0, 1, 0xffffffffu, 0, 0, 1}};
-        const uint32_t blits = s.blits;
-        ok = b->hw_draw_tex_tris_f(b, 0, kW, 0xffffffffu, false, kTex8, 8, 8, v, 1);
-        b->hw_flush(b);
-        const TexPad* pad = d.accel->pads.size() == 1 ? &d.accel->pads[0] : nullptr;
-        const uint32_t tic = s.st3[0x1448 + kStageFp * 8] >> 9;
-        const uint64_t tic_at = d.accel->txc.vram + uint64_t{tic} * 32;
-        bool rows = pad != nullptr;
-        for (uint32_t y = 0; pad && y < 8; ++y)
-            for (uint32_t x = 0; x < 8; ++x) rows &= s.v32(pad->mem.vram + y * 64 + x * 4) == (0xff000000u | (y * 8 + x));
-        CHECK(ok && pad && pad->pitch == 64 && pad->valid && rows && s.blits == blits + 8 && s.v32(tic_at + 12) == 64 &&
-                  s.v32(tic_at + 4) == lo(kVmBase + pad->mem.vram) && s.bad == 0,
-              "narrow texture through a 64-byte pitch copy: %u copies, TIC pitch %u, %s", s.blits - blits,
-              s.v32(tic_at + 12), s.why);
-        const uint32_t texel = 0xff123456u, two[4] = {0xff000101u, 0xff000102u, 0xff000201u, 0xff000202u};
-        ok = b->hw_upload_tex(b, kTex8, 8, 8, 1, 0, 1, 1, &texel);
-        CHECK(ok && b->hw_upload_tex(b, kTex8, 8, 8, 5, 3, 2, 2, two) && (b->hw_flush(b), true) &&
-                  s.v32(kTex8 + 3 * 32 + 20) == two[0] && s.v32(kTex8 + 3 * 32 + 24) == two[1] &&
-                  s.v32(kTex8 + 4 * 32 + 20) == two[2] && s.v32(kTex8 + 4 * 32 + 24) == two[3] &&
-                  s.v32(kTex8 + 3 * 32 + 16) == (0xff000000u | 28) && s.v32(kTex8 + 4 * 32 + 28) == (0xff000000u | 39),
-              "narrow upload row by row: %08x %08x / %08x %08x, %s", s.v32(kTex8 + 3 * 32 + 20), s.v32(kTex8 + 3 * 32 + 24),
-              s.v32(kTex8 + 4 * 32 + 20), s.v32(kTex8 + 4 * 32 + 24), s.why);
-        CHECK(ok && pad && !pad->valid, "texture upload makes the padded copy stale");
-        ok = b->hw_draw_tex_tris_f(b, 0, kW, 0xffffffffu, false, kTex8, 8, 8, v, 1);
-        b->hw_flush(b);
-        CHECK(ok && pad && pad->valid && s.blits == blits + 16 && s.v32(pad->mem.vram + 4) == texel &&
-                  s.v32(pad->mem.vram + 3 * 64 + 20) == two[0] && s.bad == 0,
-              "stale padded copy refreshed: %08x, %s", pad ? s.v32(pad->mem.vram + 4) : 0, s.why);
-    }
-
-    // Colour rect into textures: rows reversed for GL reads, BGRA8 and converted RGB565 targets, no 4444 in 2D.
-    auto src_px = [](uint32_t x, uint32_t y) { return 0xff000000u | (y * 0x40u) << 16 | (x * 0x40u) << 8 | 0x80u; };
-    auto to565 = [](uint32_t c) { return static_cast<uint16_t>((c >> 19 & 31u) << 11 | (c >> 10 & 63u) << 5 | (c >> 3 & 31u)); };
-    for (uint32_t y = 0; y < 4; ++y)
-        for (uint32_t x = 0; x < 4; ++x) s.w32v(((300 + y) * kW + 400 + x) * 4, src_px(x, y));
-    ok = b->hw_tex_copy(b, kTex32, 8, 8, 0, 2, 1, 0, kW, kH, 400, 300, 4, 4, true);
-    ok &= b->hw_tex_copy(b, kTex565, 8, 8, 1, 0, 0, 0, kW, kH, 400, 300, 4, 4, false);
-    ok &= !b->hw_tex_copy(b, kTex565, 8, 8, 2, 0, 0, 0, kW, kH, 400, 300, 4, 4, false);
-    ok &= !b->hw_tex_copy(b, kTex32, 8, 8, 0, 6, 0, 0, kW, kH, 400, 300, 4, 4, false); // past the texture
-    b->hw_wait_idle(b);
-    bool cp = true;
-    for (uint32_t y = 0; y < 4; ++y)
-        for (uint32_t x = 0; x < 4; ++x) {
-            cp &= s.v32(kTex32 + ((1 + y) * 8 + 2 + x) * 4) == src_px(x, 3 - y);
-            cp &= p16(kTex565 + (y * 8 + x) * 2) == to565(src_px(x, y));
-        }
-    CHECK(ok && cp && s.conv_blits >= 4 && s.v32(kTex32 + (1 * 8 + 1) * 4) == 0 && s.bad == 0,
-          "texture copies: %08x %04x, %s", s.v32(kTex32 + (1 * 8 + 2) * 4), p16(kTex565), s.why);
-
-    // An active colour copy is the copy source, not the stale pitch target.
-    ok = b->hw_draw_gouraud_tri(b, 0, kW, kZ, true, 10, 10, 100, 0xffff0000, 200, 10, 100, 0xff00ff00, 10, 200, 100,
-                                0xff0000ff);
-    batch_flush(d);
-    (void)fence_wait(d, fence_emit(d));
-    s.w32v(blk + Sim::blk_px(400, 300, kW), 0xff123456);
-    ok &= b->hw_tex_copy(b, kTex32, 8, 8, 0, 0, 0, 0, kW, kH, 400, 300, 1, 1, false);
-    b->hw_wait_idle(b);
-    CHECK(ok && s.v32(kTex32) == 0xff123456 && s.bad == 0, "texture copy from the active colour copy: %08x, %s",
-          s.v32(kTex32), s.why);
-
-    // Mip levels: 2:1 bilinear blits average each 2x2 block, in BGRA8 and RGB565; pitches below 64 bytes stay on the CPU.
-    for (uint32_t y = 0; y < 4; ++y)
-        for (uint32_t x = 0; x < 32; ++x)
-            s.w32v(kTex32 + 0x1000 + (y * 32 + x) * 4, 0x01010101u * (0x08u * ((x & 3) + 1) + 0x20u * y));
-    ok = b->hw_tex_downsample(b, kTex32 + 0x2000, kTex32 + 0x1000, 32, 4, 0);
-    ok &= b->hw_tex_downsample(b, kTex565 + 0x2000, kTex565, 64, 8, 1);
-    ok &= !b->hw_tex_downsample(b, kTex32 + 0x2000, kTex32 + 0x1000, 4, 4, 0);
-    ok &= !b->hw_tex_downsample(b, kTex565 + 0x2000, kTex565, 1, 8, 1) && !b->hw_tex_downsample(b, kTex, kTex, 8, 4, 2);
-    b->hw_wait_idle(b);
-    CHECK(ok && s.v32(kTex32 + 0x2000) == 0x1c1c1c1cu && s.v32(kTex32 + 0x2004) == 0x2c2c2c2cu &&
-              s.v32(kTex32 + 0x2040) == 0x5c5c5c5cu && s.v32(kTex32 + 0x2044) == 0x6c6c6c6cu && s.box_blits >= 2 &&
-              s.bad == 0,
-          "downsample: %08x %08x %08x %08x, %s", s.v32(kTex32 + 0x2000), s.v32(kTex32 + 0x2004), s.v32(kTex32 + 0x2040),
-          s.v32(kTex32 + 0x2044), s.why);
 
     // Command buffer ends resolve only the displayed surface: a back buffer stays in its colour copy.
     constexpr uint32_t kBack = 8u << 20;
-    ok = b->hw_draw_gouraud_tri(b, kBack, kW, kZ, true, 10, 10, 100, 0xffff0000, 200, 10, 100, 0xff00ff00, 10, 200,
-                                100, 0xff0000ff);
+    P::State sb = st;
+    sb.color[0].mem = {kBack, kW * kH * 4};
+    ok = b->pipe_clear(b, sb, zc);
     b->hw_flush(b);
     const CSurf* back = nullptr;
     for (size_t i = 0; i < d.accel->cs.size(); ++i)
@@ -1433,21 +1324,11 @@ static void test_3d(const Case& c) {
     b->hw_wait_idle(b);
     CHECK(back && !back->active, "wait_idle resolves the back buffer");
 
-    // Z16 depth stays in software; the refusal writes the copies back first.
-    b->hw_set_3d_state(b, abi::k3dStateDepthTest, 0, 0, 0, 0);
-    ok = b->hw_draw_gouraud_tri(b, 0, kW, kZ, true, 10, 10, 100, 0xffff0000, 200, 10, 100, 0xff00ff00, 10, 200, 100,
-                                0xff0000ff);
-    b->hw_set_z_format(b, false);
-    const bool z16 = b->hw_draw_gouraud_tri(b, 0, kW, kZ, true, 1, 1, 1, 0, 2, 1, 1, 0, 1, 2, 1, 0);
-    CHECK(ok && !z16 && !d.accel->cs[0].active && !d.accel->zs[0].active && s.bad == 0,
-          "Z16 draw refused after writing the copies back");
-
     // A stalled channel withdraws the 3D hooks and restores the 2D hooks before they go too.
     s.stall = true;
-    b->hw_set_z_format(b, true);
-    ok = b->hw_clear_z24s8(b, kZ, kW, kW, kH, 0, 3);
+    ok = b->pipe_clear(b, st, zc);
     b->hw_wait_idle(b);
-    CHECK(d.chan.lost && !b->hw_3d_accel && !b->hw_depth24 && !b->hw_draw_gouraud_tri && !b->hw_fill_rect &&
+    CHECK(d.chan.lost && !b->hw_3d_accel && !b->hw_depth24 && !b->hw_fill_rect &&
               !b->hw_set_scanout == !d.accel->set_scanout && d.accel->cs.size() == 0,
           "lost channel drops 3D: %s", b->hw_info);
     CHECK(b->hw_lost && b->pipe_caps && b->pipe_draw && b->pipe_shader_create && b->pipe_clear,
@@ -1936,21 +1817,18 @@ static void test_pipe(const Case& c) {
     dr.indexed = true, dr.first = 1, dr.count = 6;
     const uint32_t idraws = s.indexed_draws;
     ok = b->pipe_draw(b, st, dr);
-    batch_flush(d);
     (void)fence_wait(d, fence_emit(d));
     const std::vector<uint32_t> want16 = {0, 1, 2, 2, 1, 0};
     bool ok16 = ok && s.last_idx == want16;
     st.ib = {{kIb + 0x100, sizeof(ind8)}, 1, false, 0xffffffffu};
     dr.count = 3;
     ok = b->pipe_draw(b, st, dr);
-    batch_flush(d);
     (void)fence_wait(d, fence_emit(d));
     const std::vector<uint32_t> want8 = {2, 1, 0};
     bool ok8 = ok && s.last_idx == want8;
     st.ib = {{kIb + 0x202, sizeof(ind32)}, 4, false, 0xffffffffu};
     dr.first = 0;
     ok = b->pipe_draw(b, st, dr);
-    batch_flush(d);
     (void)fence_wait(d, fence_emit(d));
     const std::vector<uint32_t> want32 = {1, 2, 0};
     CHECK(ok16 && ok8 && ok && s.last_idx == want32 && s.indexed_draws == idraws + 3 && s.bad == 0,
@@ -1966,7 +1844,6 @@ static void test_pipe(const Case& c) {
         dr.indexed = false, dr.first = 0, dr.count = 6;
         s.edge_trace.clear();
         const bool oka = b->pipe_draw_supported(b, st, dr) && b->pipe_draw(b, st, dr);
-        batch_flush(d);
         (void)fence_wait(d, fence_emit(d));
         const std::vector<uint32_t> wa = {0xe0000001u, 2, 0xe0000000u, 2u << 16 | 2, 0xe0000001u, 4u << 16 | 2, 0xe0000001u};
         const std::vector<uint32_t> ta = s.edge_trace;
@@ -1975,7 +1852,6 @@ static void test_pipe(const Case& c) {
         dr.indexed = true, dr.first = 1, dr.count = 6;
         s.edge_trace.clear();
         const bool oki = b->pipe_draw(b, st, dr);
-        batch_flush(d);
         (void)fence_wait(d, fence_emit(d));
         const std::vector<uint32_t> wi = {0xe0000001u, 0xe0000000u, 0xe0000001u, 0xe0000001u};
         CHECK(oka && oki && ta == wa && s.edge_trace == wi && s.last_idx == std::vector<uint32_t>({0, 1, 2, 2, 1, 0}) &&
@@ -1992,7 +1868,6 @@ static void test_pipe(const Case& c) {
         dr.first = 0, dr.count = kN;
         const uint32_t bad = s.bad;
         const bool okb = b->pipe_draw(b, st, dr);
-        batch_flush(d);
         (void)fence_wait(d, fence_emit(d));
         const bool idx = s.last_idx.size() == kN && s.last_idx[kIbMaxWords - 2] == (kIbMaxWords - 2) % 3 &&
                          s.last_idx[kIbMaxWords - 1] == (kIbMaxWords - 1) % 3 && s.last_idx[kN - 1] == (kN - 1) % 3;
@@ -3755,18 +3630,13 @@ static void test_pipe(const Case& c) {
               b->pipe_reason_val);
     }
 
-    // Depth-only pass with the null fragment program, then fixed function takes the 3D object back.
+    // Depth-only pass with the null fragment program.
     st.fs = nullptr, st.ncolor = 0;
     b->hw_flush(b); // earlier queued draws are counted at their flush
     const uint32_t fdraws = s.draws;
     ok = b->pipe_draw(b, st, dr);
-    b->hw_set_z_format(b, true);
-    ok &= b->hw_draw_gouraud_tri(b, 0, 1024, 0xffffffffu, false, 0, 0, 0, 0xffffffff, 9, 0, 0, 0xffffffff, 0, 9, 0,
-                                 0xffffffff);
     b->hw_flush(b);
-    CHECK(ok && s.draws == fdraws + 2 && !d.accel->pipe_state && s.st3[0x1438] == 0 && s.st3[0x1434] == 0 &&
-              s.st3[0x193c] == 0x1080 && s.bad == 0,
-          "depth-only pipe draw, then fixed function: %u draws, %s", s.draws - fdraws, s.why);
+    CHECK(ok && s.draws == fdraws + 1 && s.bad == 0, "depth-only pipe draw: %u draws, %s", s.draws - fdraws, s.why);
 
     // A destroyed program's code range may be reused: the next draw re-emits the start addresses.
     b->pipe_shader_destroy(b, hvs);
@@ -4423,16 +4293,13 @@ static void test_pipe(const Case& c) {
         okw &= b->pipe_clear(b, w1, gc) && b->pipe_draw(b, w1, dr);
         b->hw_flush(b);
         const bool one = s.st3[0x121c] == 0x0fac6881u && s.st3[0x0f90] == 1 && s.st3[0x1240] == ww;
-        okw &= b->hw_draw_gouraud_tri(b, 0, wpt / 4, kWinZ, true, 1, 1, 1, 0xff0000ff, 2, 1, 1, 0xff0000ff, 1, 2, 1, 0xff0000ff);
-        b->hw_flush(b);
-        const bool ff = s.st3[0x121c] == 0x0fac6881u && s.st3[0x0f90] == 1;
         okw &= b->hw_sync_read(b, 0, 0, 0, ww, wh) && b->hw_sync_read(b, kWinB, 0, 0, ww, wh);
         const uint32_t f_in = s.v32(4 * 8), f_out = s.v32(4 * 100 + 20 * wpt), bk = s.v32(kWinB + 4 * 100 + 20 * wpt);
         b->hw_wait_idle(b);
-        CHECK(okw && one && ff && f_in == 0xff00ff00u && f_out == 0xffff0000u && bk == 0xffff0000u &&
+        CHECK(okw && one && f_in == 0xff00ff00u && f_out == 0xffff0000u && bk == 0xffff0000u &&
                   s.v32(kWinB + 4 * 8) == 0xffff0000u && s.bad == 0,
-              "window draws at VRAM 0 after front and back: one %d ff %d front %08x %08x back %08x %08x, %s", one, ff,
-              f_in, f_out, bk, s.v32(kWinB + 4 * 8), s.why);
+              "window draws at VRAM 0 after front and back: one %d front %08x %08x back %08x %08x, %s", one, f_in,
+              f_out, bk, s.v32(kWinB + 4 * 8), s.why);
         if (b->hw_set_scanout) b->hw_set_scanout(b, 0, false);
     }
     if (h2v) b->pipe_shader_destroy(b, h2v);
@@ -4970,11 +4837,6 @@ static void test_tex_cache(const Case& c) {
         const bool ok = b->pipe_dispatch(b, st, dp);
         sync();
         b->pipe_shader_destroy(b, hc);
-        return ok;
-    });
-    after("a fixed-function depth clear", true, [&] {
-        const bool ok = b->hw_clear_z24s8 && b->hw_clear_z24s8(b, kC2, kW, kW, kW, 0xffffff, 1);
-        sync();
         return ok;
     });
     after("CPU access after hw_wait_idle", true, [&] {

@@ -1249,8 +1249,8 @@ int main() {
         d.base.pipe_shader_destroy(&d.base, hf);
     }
 
-    // A lost channel: queued work is lost once, the device is lost (hw_lost); the 2D and fixed-function hooks go, the
-    // pipe hooks stay for gpu-srv to refuse their work instead of drawing in software
+    // A lost channel: queued work is lost once, the device is lost (hw_lost); the 2D hooks go, the pipe hooks stay
+    // for gpu-srv to refuse their work instead of drawing in software
     {
         static fb::GpuReset got;
         static int resets;
