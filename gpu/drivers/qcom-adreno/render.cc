@@ -238,9 +238,13 @@ bool Driver::draw_supported(const gpu::pipe::State& st, const gpu::pipe::Draw& d
         return fail("vertex and fragment shader");
     if (st.gs || st.tcs || st.tes) return fail("geometry and tessellation shaders");
     if (vs->code.prog.constlen + fs->code.prog.constlen > kMaxPipelineConst) return fail("constants of both stages");
-    constexpr uint32_t kUnhandled = abi::kPipeRsTwoSide | abi::kPipeRsLineStipple | abi::kPipeRsPolyStipple |
-                                    abi::kPipeRsLineSmooth;
-    if (st.rs.flags & kUnhandled) return fail("two-sided colour, stipple or smooth lines");
+    constexpr uint32_t kUnhandled = abi::kPipeRsLineStipple | abi::kPipeRsPolyStipple | abi::kPipeRsLineSmooth;
+    if (st.rs.flags & kUnhandled) return fail("stipple or smooth lines");
+    if (st.rs.flags & abi::kPipeRsTwoSide) {
+        const uint8_t b0 = ir3::varying_slot(gpu::shader::Sem::kBackColor, 0), b1 = ir3::varying_slot(gpu::shader::Sem::kBackColor, 1);
+        for (const prog::VsOutput& o : vs->code.outputs)
+            if (o.slot >= b0 && o.slot <= b1) return fail("two-sided colour");
+    }
     if (d.prim >= abi::PipePrim::kLinesAdj) return fail("adjacency and patches");
     return true;
 }

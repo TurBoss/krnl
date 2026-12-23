@@ -3281,6 +3281,11 @@ static void test_render() {
         d.pipe_shader_destroy(&d, fch);
         st.fs = fsh;
 
+        // Two-sided colour without back colour outputs draws the front colour
+        st.rs.flags |= abi::kPipeRsTwoSide;
+        CHECK(d.pipe_draw_supported(&d, st, dr));
+        st.rs.flags &= ~abi::kPipeRsTwoSide;
+
         // Refused before recording: missing fragment shader, geometry shaders
         st.fs = nullptr;
         CHECK(!d.pipe_draw_supported(&d, st, dr));
