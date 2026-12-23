@@ -20,7 +20,7 @@ namespace detail {
 constexpr uint32_t kRawPageBytes  = 4096u;
 constexpr size_t   kRawMaxPages   = 64u;   // up to 256 KiB per scatter/gather request
 constexpr uint32_t kRawMaxBytes   = kRawPageBytes * static_cast<uint32_t>(kRawMaxPages);
-constexpr size_t   kRawMaxBatch   = 8u;
+constexpr size_t   kRawMaxBatch   = abi::kRingCapacity - 1u; // 15 replies + 1 recv fit in one IoRing
 
 struct RawShmPins {
     uint64_t pa[kRawMaxPages]{};
@@ -191,21 +191,34 @@ inline int32_t raw_handle_one(BlkDev* dev, abi::IoRing& ring, usr::ShmVaMap& shm
         abi::sys_ring_enter(&ring, 0);
 
         int32_t r0 = abi::kErrAgain;
+        uint32_t r0_flags = 0;
         abi::Cqe cqe;
         while (usr::ring_pop_cqe(ring, cqe)) {
-            if (cqe.user_data == 241u) r0 = cqe.result;
+            if (cqe.user_data == 241u) {
+                r0 = cqe.result;
+                r0_flags = cqe.flags;
+            }
         }
         if (r0 <= 0) continue;
 
         size_t nmsgs = 1u;
-        if (dev->io_direct_batch) {
-            while (nmsgs < detail::kRawMaxBatch) {
-                abi::Sqe poll = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
-                                              reinterpret_cast<uintptr_t>(&msgs[nmsgs]),
-                                              sizeof(abi::IpcMsg), abi::kIpcRecvNoWait, 242);
-                if (usr::ring_call(ring, poll) <= 0) break;
-                ++nmsgs;
+        bool more = dev->io_direct_batch && (r0_flags & abi::kCqeFlagMore) != 0;
+        while (more && nmsgs < detail::kRawMaxBatch) {
+            usr::ring_push(ring, usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
+                                               reinterpret_cast<uintptr_t>(&msgs[nmsgs]),
+                                               sizeof(abi::IpcMsg), abi::kIpcRecvNoWait, 242));
+            abi::sys_ring_enter(&ring, 0);
+            int32_t pr = abi::kErrAgain;
+            uint32_t pflags = 0;
+            while (usr::ring_pop_cqe(ring, cqe)) {
+                if (cqe.user_data == 242u) {
+                    pr = cqe.result;
+                    pflags = cqe.flags;
+                }
             }
+            if (pr <= 0) break;
+            ++nmsgs;
+            more = (pflags & abi::kCqeFlagMore) != 0;
         }
 
         // Try to submit consecutive single-segment non-conflicting direct DMA requests in one batch.
