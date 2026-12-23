@@ -363,9 +363,14 @@ size_t parseList(const std::vector<std::string>& t, size_t i, Init& out) {
     ++i; // {
     while (i < t.size() && t[i] != "}") {
         Init e;
-        if (t[i] == ".") {
+        if (t[i] == ".") { // . name [index]... =
             e.designator = "." + t[i + 1];
-            i += 3; // . name =
+            for (i += 2; t[i] == "["; ++i) {
+                e.designator += "[";
+                for (++i; t[i] != "]"; ++i) e.designator += t[i];
+                e.designator += "]";
+            }
+            ++i;
         } else if (t[i] == "[") {
             size_t j = i + 1;
             std::string d;
@@ -658,6 +663,72 @@ std::string genMtl(Linux& lx) {
     return o + "};\n\n";
 }
 
+// Display 14 (MTL) C10 and C20 PHY PLL tables: rate, then the register values (intel_cx0_phy.c).
+std::string genCx0(Linux& lx) {
+    const std::string f = kI915 + "display/intel_cx0_phy.c";
+    auto words = [](const Init& l, size_t n, const std::string& what) {
+        if (!l.isList || l.list.size() != n) fail(what + " size");
+        std::string o;
+        for (size_t i = 0; i < n; ++i) o += std::format("{}{}", i ? ", " : "", hex(ev(l.list[i]), 4));
+        return o;
+    };
+    auto state = [](const Init& e, const char* member) { // & (( name )) after macro expansion
+        const Init& p = field(e, member);
+        std::string id;
+        for (const auto& x : p.expr)
+            if (x != "&" && x != "(" && x != ")") id = id.empty() && isIdent(x[0]) ? x : "?";
+        if (p.expr.empty() || p.expr[0] != "&" || id.empty() || id == "?") fail(std::string("PLL state reference .") + member);
+        return id;
+    };
+    std::string o;
+    for (const auto& [arr, out] : {std::pair{"mtl_c10_dp_tables", "kMtlC10Dp"}, {"mtl_c10_edp_tables", "kMtlC10Edp"},
+                                   {"mtl_c10_hdmi_tables", "kMtlC10Hdmi"}}) {
+        const Table t = lx.table(f, arr, {});
+        o += std::format("// C10 PLL states {{port clock kHz, tx, cmn, pll[20]}} ({}).\ninline constexpr C10Pll {}[] = {{\n", arr, out);
+        for (const auto& e : t.root.list) {
+            if (e.list.empty()) continue; // {} terminator
+            const Table st = lx.table(f, state(e, "c10"), {});
+            uint64_t pll[20] = {};
+            bool seen[20] = {};
+            for (const auto& v : st.root.list) {
+                if (!v.designator.starts_with(".pll[")) continue;
+                const uint64_t i = std::stoull(v.designator.substr(5));
+                if (i >= 20 || seen[i]) fail("C10 pll index");
+                pll[i] = ev(v), seen[i] = true;
+            }
+            for (bool b : seen)
+                if (!b) fail("C10 state without all pll[] entries");
+            o += std::format("    {{{}, {}, {}, {{", ev(field(e, "clock_rate")), hex(ev(field(st.root, "tx")), 2),
+                             hex(ev(field(st.root, "cmn")), 2));
+            for (size_t i = 0; i < 20; ++i) o += std::format("{}{}", i ? ", " : "", hex(pll[i], 2));
+            o += "}},\n";
+        }
+        o += "};\n\n";
+    }
+    for (const auto& [arr, out] : {std::pair{"mtl_c20_dp_tables", "kMtlC20Dp"}, {"mtl_c20_hdmi_tables", "kMtlC20Hdmi"}}) {
+        const Table t = lx.table(f, arr, {});
+        o += std::format("// C20 PLL states {{port clock kHz, tx[3], cmn[4], MPLLB, mpll[11] (MPLLA: 10)}} ({}).\n"
+                         "inline constexpr C20Pll {}[] = {{\n", arr, out);
+        for (const auto& e : t.root.list) {
+            if (e.list.empty()) continue;
+            const Table st = lx.table(f, state(e, "c20"), {});
+            bool b = false;
+            const Init* mp = nullptr;
+            for (const auto& v : st.root.list) {
+                if (v.designator == ".mpllb") mp = &v, b = true;
+                if (v.designator == ".mplla") mp = &v;
+                if (v.designator == ".vdr") fail("C20 vdr state in an MTL table");
+            }
+            if (!mp) fail("C20 state without MPLL");
+            o += std::format("    {{{}, {{{}}}, {{{}}}, {}, {{{}}}}},\n", ev(field(e, "clock_rate")),
+                             words(field(st.root, "tx"), 3, "C20 tx"), words(field(st.root, "cmn"), 4, "C20 cmn"),
+                             b ? "true" : "false", words(*mp, b ? 11 : 10, "C20 mpll"));
+        }
+        o += "};\n\n";
+    }
+    return o;
+}
+
 std::string genBufTrans(Linux& lx) {
     const std::string f = kI915 + "display/intel_ddi_buf_trans.c";
     std::string o;
@@ -902,6 +973,7 @@ int main(int argc, char** argv) {
         body += genMocs(lx);
         body += genMtl(lx);
         body += genBufTrans(lx);
+        body += genCx0(lx);
         body += genCdclk(lx);
         body += genComboPll(lx);
         body += genProcmon(lx);
@@ -923,7 +995,9 @@ int main(int argc, char** argv) {
              "struct ComboBufTrans { uint8_t dw2_swing_sel, dw7_n_scalar, dw4_cursor_coeff, dw4_post_cursor_2, dw4_post_cursor_1; };\n"
              "struct CdclkVals { uint32_t refclk, cdclk; uint32_t divider, ratio; };\n"
              "struct ComboPll { uint32_t clock, dco_integer, dco_fraction, pdiv, kdiv, qdiv_mode, qdiv_ratio; };\n"
-             "struct Procmon { uint32_t dw1, dw9, dw10; };\n\n";
+             "struct Procmon { uint32_t dw1, dw9, dw10; };\n"
+             "struct C10Pll { uint32_t clock; uint8_t tx, cmn, pll[20]; };\n"
+             "struct C20Pll { uint32_t clock; uint16_t tx[3], cmn[4]; bool mpllb; uint16_t mpll[11]; };\n\n";
         o += body;
         o += "} // namespace fb::xe::tables\n";
         std::ofstream out(argv[2], std::ios::binary);

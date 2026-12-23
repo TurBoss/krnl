@@ -922,6 +922,8 @@ and writes `xe_tables.h`, which records its source file:line and the Intel MIT n
 - the context image layouts `gen12_xcs_offsets`, `gen12_rcs_offsets`, `dg2_xcs_offsets` (Gfx12.55 and later,
   also Meteor Lake), `mtl_rcs_offsets` and Xe2 `xe2_{rcs,bcs,xcs}_offsets`;
 - the i915 register and bit macros of the workarounds, plus `kMcrRegs`, the ones defined with `MCR_REG`.
+- the display 14 C10 and C20 PHY PLL states (`mtl_c10_{dp,edp,hdmi}_tables`, `mtl_c20_{dp,hdmi}_tables`), each
+  state with its own file:line.
 
 Rebuild it with:
 
