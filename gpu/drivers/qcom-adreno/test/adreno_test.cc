@@ -16,6 +16,8 @@
 #include "drivers/qcom-adreno/cs.h"
 #include "drivers/qcom-adreno/rt.h"
 #include "drivers/qcom-adreno/gfx.h"
+#include "drivers/qcom-adreno/prim.h"
+#include "drivers/qcom-adreno/vfd.h"
 #include "drivers/qcom-adreno/desc.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
@@ -1990,6 +1992,138 @@ static void test_gfx() {
     CHECK(!gfx::emit(w4, st, t, false));
 }
 
+// ---- primitives, draw packets and vertex fetch ----
+
+static void test_prim() {
+    using P = abi::PipePrim;
+    CHECK_EQ(prim::hw_type(P::kTriangles, 3), 4u);
+    CHECK_EQ(prim::hw_type(P::kPoints, 3), 9u);
+    CHECK_EQ(prim::hw_type(P::kTriangleStripAdj, 3), 0xdu);
+    CHECK_EQ(prim::hw_type(P::kPatches, 3), 0x22u);
+    CHECK_EQ(prim::hw_type(P::kPatches, 33), 0u);
+    CHECK_EQ(prim::hw_type(P::kQuads, 3), 0u);
+    CHECK_EQ(prim::hw_type(P::kLineLoop, 3), 0u);
+    CHECK(prim::converted(P::kLineLoop) == P::kLineStrip);
+    CHECK(prim::converted(P::kPolygon) == P::kTriangles);
+
+    auto conv = [](P p, std::vector<uint32_t> src, bool restart, bool first) {
+        usr::Vec<uint32_t> out;
+        const bool ok = prim::convert(p, uint32_t(src.size()), restart, 0xffffu, first,
+                                      [&](uint32_t i) { return src[i]; }, out);
+        std::vector<uint32_t> v;
+        for (size_t i = 0; i < out.size(); ++i) v.push_back(out[i]);
+        return ok ? v : std::vector<uint32_t>{0xdead};
+    };
+    using V = std::vector<uint32_t>;
+    // Last vertex provokes: quads keep their last vertex last, polygons vertex 0
+    CHECK(conv(P::kQuads, {0, 1, 2, 3, 4, 5, 6, 7, 8}, false, false) == (V{0, 1, 3, 1, 2, 3, 4, 5, 7, 5, 6, 7}));
+    CHECK(conv(P::kQuads, {0, 1, 2, 3}, false, true) == (V{0, 1, 2, 0, 2, 3}));
+    CHECK(conv(P::kQuadStrip, {0, 1, 2, 3, 4, 5, 6}, false, false) == (V{0, 1, 3, 2, 0, 3, 2, 3, 5, 4, 2, 5}));
+    CHECK(conv(P::kQuadStrip, {0, 1, 2, 3}, false, true) == (V{0, 1, 3, 0, 3, 2}));
+    CHECK(conv(P::kPolygon, {0, 1, 2, 3, 4}, false, false) == (V{1, 2, 0, 2, 3, 0, 3, 4, 0}));
+    CHECK(conv(P::kPolygon, {0, 1, 2, 3}, false, true) == (V{0, 1, 2, 0, 2, 3}));
+    CHECK(conv(P::kLineLoop, {5, 6, 7}, false, false) == (V{5, 6, 7, 5}));
+    CHECK(conv(P::kLineLoop, {5}, false, false) == V{});
+    // Restart: every piece converts on its own; line strips separate their loops by ~0u
+    CHECK(conv(P::kLineLoop, {1, 2, 0xffff, 0xffff, 3, 4, 5}, true, false) == (V{1, 2, 1, ~0u, 3, 4, 5, 3}));
+    CHECK(conv(P::kQuads, {0, 1, 2, 0xffff, 3, 4, 5, 6}, true, false) == (V{3, 4, 6, 4, 5, 6}));
+    CHECK(conv(P::kPolygon, {0, 1, 2, 0xffff, 3, 4, 5}, false, false) == (V{1, 2, 0, 2, 0xffff, 0, 0xffff, 3, 0, 3, 4, 0, 4, 5, 0}));
+    CHECK(conv(P::kTriangles, {0, 1, 2}, false, false) == V{0xdead});
+
+    // Each converted triangle keeps the winding of its source polygon (positive area for a convex CCW one)
+    const float px[6] = {0, 2, 3, 2, 0, -1}, py[6] = {0, 0, 1, 2, 2, 1};
+    for (bool first : {false, true}) {
+        const V t = conv(P::kPolygon, {0, 1, 2, 3, 4, 5}, false, first);
+        for (size_t i = 0; i + 2 < t.size(); i += 3) {
+            const float a = (px[t[i + 1]] - px[t[i]]) * (py[t[i + 2]] - py[t[i]]) -
+                            (px[t[i + 2]] - px[t[i]]) * (py[t[i + 1]] - py[t[i]]);
+            CHECK(a > 0);
+        }
+        const V q = conv(P::kQuads, {0, 1, 3, 4}, false, first);
+        const V s = conv(P::kQuadStrip, {0, 1, 5, 2, 4, 3}, false, first);
+        for (const V* w : {&q, &s})
+            for (size_t i = 0; i + 2 < w->size(); i += 3) {
+                const V& u = *w;
+                const float a = (px[u[i + 1]] - px[u[i]]) * (py[u[i + 2]] - py[u[i]]) -
+                                (px[u[i + 2]] - px[u[i]]) * (py[u[i + 1]] - py[u[i]]);
+                CHECK(a > 0);
+            }
+    }
+
+    usr::Vec<uint32_t> ib;
+    pm4::Writer o{ib};
+    prim::Draw d;
+    d.type = 4, d.count = 6, d.instances = 2;
+    CHECK(prim::emit(o, d));
+    d.index_iova = 0x123456002, d.index_bytes = 2, d.index_size = 100, d.first = 3, d.gs = true;
+    CHECK(prim::emit(o, d));
+    CHECK_EQ(ib.size(), 12u);
+    CHECK_EQ(ib[0], pm4::type7(pm4::kDrawIndxOffset, 3));
+    CHECK_EQ(ib[1], 4u | 2u << 6 | 1u << 8);
+    CHECK_EQ(ib[2], 2u);
+    CHECK_EQ(ib[3], 6u);
+    CHECK_EQ(ib[4], pm4::type7(pm4::kDrawIndxOffset, 7));
+    CHECK_EQ(ib[5], 4u | 1u << 8 | 1u << 10 | 1u << 16);
+    CHECK_EQ(ib[8], 3u);
+    CHECK_EQ(ib[9], 0x23456002u);
+    CHECK_EQ(ib[10], 0x1u);
+    CHECK_EQ(ib[11], 50u);
+    d.index_iova += 1;
+    CHECK(!prim::emit(o, d));
+    d.index_bytes = 3;
+    CHECK(!prim::emit(o, d));
+    d = prim::Draw{};
+    CHECK(!prim::emit(o, d));
+}
+
+static void test_vfd() {
+    using namespace reg;
+    static gpu::pipe::State st;
+    st.attrib[0] = {0, 1, abi::PipeFmt::kR32G32B32Float, 12};
+    st.attrib[1] = {3, 0, abi::PipeFmt::kR8G8B8A8Uint, 4};
+    st.attrib[2] = {5, 2, abi::PipeFmt::kB8G8R8A8Unorm, 0};
+    st.nattrib = 3;
+    st.vb[0] = {{0x1000, 256}, 8, 0, 0};
+    st.vb[1] = {{0x2000, 512}, 24, 0, 0};
+    st.vb[2] = {{0x3000, 64}, 4, 2, 0};
+    const vfd::Input in[] = {{0, 4, 0x7}, {3, 8, 0xf}, {5, 12, 0xf}, {7, 16, 0xf}};
+    vfd::Memory m{0x100000000ull, 0x200000040ull};
+    usr::Vec<uint32_t> ib;
+    pm4::Writer o{ib};
+    CHECK(vfd::emit(o, st, in, 4, m));
+    vfd::draw_params(o, 7, 2, true, 0xffff);
+    Regs r;
+    CHECK(r.parse(ib));
+    CHECK_EQ(r.at(kVfdCntl0), 4u | 4u << 8);
+    CHECK_EQ(r.at(kVfdFetchInstr), 1u | 12u << 5 | 0x74u << 20 | kFetchUnk30 | kFetchFloat);
+    CHECK_EQ(r.at(kVfdFetchInstr + 1), 1u);
+    CHECK_EQ(r.at(kVfdFetchInstr + 2), 0u | 4u << 5 | 0x33u << 20 | kFetchUnk30); // integer: no float conversion
+    CHECK_EQ(r.at(kVfdFetchInstr + 4), 2u | kFetchInstanced | 0x30u << 20 | uint32_t(fmt::Swap::kWxyz) << 28 | kFetchUnk30 |
+                                           kFetchFloat);
+    CHECK_EQ(r.at(kVfdFetchInstr + 5), 2u);
+    CHECK_EQ(r.at(kVfdFetchInstr + 6), 31u | 112u << 5 | 0x83u << 20 | kFetchUnk30); // current value of location 7
+    CHECK_EQ(r.at(kVfdDestCntl), 0x7u | 4u << 4);
+    CHECK_EQ(r.at(kVfdDestCntl + 3), 0xfu | 16u << 4);
+    CHECK_EQ(r.at(kVfdVertexBuffer + 4), 0x2000u);
+    CHECK_EQ(r.at(kVfdVertexBuffer + 5), 1u);
+    CHECK_EQ(r.at(kVfdVertexBuffer + 6), 512u);
+    CHECK_EQ(r.at(kVfdVertexBuffer + 7), 24u);
+    CHECK_EQ(r.at(kVfdVertexBuffer + 4 * 5), 0u); // unbound: size 0
+    CHECK_EQ(r.at(kVfdVertexBuffer + 4 * 5 + 2), 0u);
+    CHECK_EQ(r.at(kVfdVertexBuffer + 4 * 31), 0x40u);
+    CHECK_EQ(r.at(kVfdVertexBuffer + 4 * 31 + 3), 0u);
+    CHECK_EQ(r.at(kVfdIndexOffset), 7u);
+    CHECK_EQ(r.at(kVfdInstanceStartOffset), 2u);
+    CHECK_EQ(r.at(kPcRestartIndex), 0xffffu);
+    // Formats the fetch cannot read, offsets past the field
+    st.attrib[0].fmt = abi::PipeFmt::kBc1Unorm;
+    CHECK(!vfd::emit(o, st, in, 1, m));
+    st.attrib[0].fmt = abi::PipeFmt::kR32Float, st.attrib[0].offset = 4096;
+    CHECK(!vfd::emit(o, st, in, 1, m));
+    m.values_iova = 0;
+    CHECK(!vfd::emit(o, st, in + 3, 1, m));
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -2006,6 +2140,8 @@ int main() {
     test_border();
     test_rt();
     test_gfx();
+    test_prim();
+    test_vfd();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

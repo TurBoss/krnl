@@ -424,4 +424,17 @@ constexpr uint32_t kMrtColorBlend = 1u << 0, kMrtAlphaBlend = 1u << 1, kMrtRop =
 constexpr uint32_t kBlendIndependent = 1u << 8, kBlendDualColor = 1u << 9, kBlendAlphaToCoverage = 1u << 10,
                    kBlendAlphaToOne = 1u << 11, kBlendSampleMaskShift = 16;
 
+// Vertex fetch and draw parameters
+constexpr uint32_t kPcRestartIndex = 0x9803;
+constexpr uint32_t kVfdCntl0 = 0xa000;
+constexpr uint32_t kVfdIndexOffset = 0xa00e;
+constexpr uint32_t kVfdInstanceStartOffset = 0xa00f;
+constexpr uint32_t kVfdVertexBuffer = 0xa010; // 32 buffers, stride 4: base (64 bit), size, stride
+constexpr uint32_t kVfdFetchInstr = 0xa090;   // 32 attributes, stride 2: instruction, step rate
+constexpr uint32_t kVfdDestCntl = 0xa0d0;     // 32 attributes
+constexpr uint32_t kVfdMaxBuffers = 32, kVfdMaxAttribs = 32;
+// VFD_FETCH_INSTR_INSTR
+constexpr uint32_t kFetchOffsetShift = 5, kFetchInstanced = 1u << 17, kFetchFormatShift = 20, kFetchSwapShift = 28,
+                   kFetchUnk30 = 1u << 30, kFetchFloat = 1u << 31;
+
 } // namespace fb::adreno::reg
