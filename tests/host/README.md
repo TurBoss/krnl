@@ -1,0 +1,55 @@
+# GPU host tests
+
+Host builds of the GPU stack (shader compilers, software pipe, libGL, libvk, drivers against simulators and mock
+MMIO). Run them from anywhere in the tree:
+
+```sh
+tests/host/run_tests.sh              # all of them
+tests/host/run_tests.sh glsl_test xe_test
+```
+
+Each test prints its last line; build output and logs go to `objs/host/` (binaries and logs of the tests built by
+`run_tests.sh` itself in `objs/host/bin`). librivr is brought up to date with the rivr pin by `scripts/host-rivr.sh`.
+The Mesa reference libraries build into `objs/mesa-brw` (`eu-test/mesa/build.sh`), `objs/mesa-dec`
+(`xe-dec/build-lib.sh`) and `objs/mesa27` (`eu-isa/build-mesa27.sh`) on first use: `MESA` (default
+`/home/ai/src/mesa-remeber/mesa`, Mesa 21.3.9 with a configured `objs/build-i965-x86-64`), `MESA27` and
+`MESA_GENXML` (a current Mesa tree, default `~/src/mesa`). `LINUX` (default `/home/ai/src/linux`) gives the nouveau
+and i915 reference sources. Rebuild a Mesa library by removing its directory.
+
+| Name in run_tests.sh | Directory | What it checks |
+| --- | --- | --- |
+| `ir_test` | shader-test | IR builder, validator, wire round trip, malformed input |
+| `fp64_test` | fp64-test | doubles in the interpreter and both lowerings against the host |
+| `interp_test` | swpipe-test | fmath accuracy, interpreter semantics, masked flow, random modules |
+| `swpipe_test` | swpipe-test | software pipe rasterization, clipping, fragment ops, formats, texturing |
+| `glsl_test` | glsl-test | GLSL frontend: corpus, negative cases, folding, run time cases |
+| `x87_eval` | x87 | constant folder math as built for i686 (x87 excess precision) |
+| `gl_glsl_test` | gl-glsl-test | libGL end to end on the software pipe; modes wide, hw, sw, fixed, spirv, scenes, depth, nv-fermi caps |
+| `sm20_test`, `g80_test`, `bigshader_test` | sm20-test, g80-test, bigshader-test | nv-fermi and nv-tesla shader backends on simulators |
+| `nvf_pipe_test` | nvf-pipe-test | nv-fermi pipe backend encodings and push streams |
+| `gcn_pipe_test` | gcn-test | amd-gcn pipe hooks, code generation on the GFX8 emulator |
+| `spirv_test`, `f64_test`, `sem_test`, `vkdemo_test` | spirv-test | SPIR-V frontend: corpus, Float64, semantics against tgsi_exec, vkdemo blobs |
+| `tgsi_diff` | tgsi-test | random IR on the interpreter against Mesa's tgsi_exec |
+| `cs_test` | cs-test | compute shaders on the generic software pipe |
+| `vk_test`, `vk_lost_test`, `vk_fmt_test`, `vk_caps` | vk-test | libvk with tests/vksuite on the host transport, device loss, format caps, limits |
+| `sqrt_test`, `ulp_test` | fmath-test | software float sqrt and int64 helpers, ULP errors of the float functions |
+| `nvdisp_test`, `nvt_test` | nvdisp-test, nvt-test | nv-common display and nv-tesla against mock MMIO (nvt: ctxnv50.c from `LINUX`) |
+| `jit_barrier_test` | jit-barrier-test | JIT barriers in loops and branches, a hang shows as HANG (`JBT_ONLY=<substr>`) |
+| `vote_jit_test` | vote-jit-test | JIT votes over all lane groups (`build_ir_size.sh`: IR size tool) |
+| `intel_ids` | intel-ids | every Intel PCI ID claimed by at most one driver |
+| `eu_test` | eu-test | intel-xe EU encoder and SWSB against Mesa 21.3.9 |
+| `eu_isa` | eu-isa | EU instruction layer against Mesa's gen/elk (isa, msg, elk, swsb, mtl_cg, flow, msg_old) |
+| `xe_cg_test` | xe-cg-test | Gfx12 shader compiler (cg, opt, cs; also words_test, fp64_cost) |
+| `xe_cg_test75` | xe-cg-test75 | Gfx7.5, Gfx7.0 and Gfx6 shader compiler (cg and cs for 75, 60, 70; opt) |
+| `xe_test` | xe-test | intel-xe driver on the DG1 simulator, batches decoded by Mesa (xe-dec) |
+| `gen6_test` | gen6-test | Sandy Bridge and Haswell batches of the pipe hooks |
+
+`piglit-hw` is not a host test: `piglit-hw/build.sh` builds `piglit_hw`, which runs Piglit lists on a krnl machine
+over the serial console or rshd (`piglit_hw <tty|host[:port]> <list> <outdir> [timeout_s] [recover_cmd]`).
+`full-list.txt` lists all built Piglit tests, `all2.txt`/`all3.txt` the shader and GL 1.x selection, `smoke.txt` a
+quick set, `known.txt` known problems; `full13.out` is the summary of the last full run (all3.txt) to compare
+against. Piglit itself is an upstream clone, see [docs/piglit.md](../../docs/piglit.md); TyrQuake builds from its
+release tarball with `make -C ports ARCH=x86_64 tyrquake`.
+
+The recorded shaders (`.ird`) some harnesses read with `GCN_IRD`, `g80_test` records or `xe-cg-test/cg_time.cc`
+come from the Piglit host harness `piglit-host/ir_dump.cc`, which is not part of this tree.

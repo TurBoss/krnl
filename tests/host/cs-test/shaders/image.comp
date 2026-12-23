@@ -1,0 +1,17 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+#version 450
+layout(local_size_x = 4, local_size_y = 4) in;
+layout(rgba8, binding = 0) uniform readonly image2D src;
+layout(r32f, binding = 1) uniform writeonly image2D lum;
+layout(r32ui, binding = 2) uniform uimage2D hist;
+layout(rgba32ui, binding = 3) uniform writeonly uimage2DArray arr;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    vec4 c = imageLoad(src, p);
+    imageStore(lum, p, vec4(c.r + c.g + c.b));
+    imageAtomicAdd(hist, ivec2(int(c.r * 3.0 + 0.5), 0), 1u);
+    imageStore(arr, ivec3(p, 1), uvec4(p, gl_LocalInvocationIndex, 9));
+    ivec2 sz = imageSize(src);
+    if (p == ivec2(0)) imageStore(arr, ivec3(0, 0, 0), uvec4(sz, 0, 0));
+}

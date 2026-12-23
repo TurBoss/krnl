@@ -390,7 +390,7 @@ struct grate_fp {
                 if (key.tex_swizzle[u][c]) return false;
         for (const sh::Sampler& s : b.m.samplers)
             if (s.target == TexTarget::kCube) return false;
-        return !key.logicop && !key.point_smooth && !key.ucp_enables;
+        return !key.logicop && !key.point_smooth && key.aaline < 0;
     }
 
     void set_blend(abi::PipeFmt fmt, const uint8_t (&swizzle)[4], abi::PipeBlendEq eq, abi::PipeBlendFactor src,
@@ -1667,23 +1667,6 @@ TEST_F(grate_fp, two_side_color) {
     }
 }
 
-// user clip planes: discard on a negative distance of an enabled plane (nir_lower_clip_fs)
-TEST_F(grate_fp, user_clip_planes) {
-    key.ucp_enables = 0x5;
-    uint32_t cs;
-    output(varying(4, &cs));
-    compile();
-    EXPECT_TRUE(prog.discards);
-    const float d[3][4] = {{0.5f, -1.0f, 0.25f, 0.0f}, {-0.125f, 1.0f, 0.25f, 0.0f}, {0.5f, 1.0f, -0.25f, 0.0f}};
-    const bool killed[3] = {false, true, true};
-    for (uint32_t i = 0; i < 3; ++i) {
-        FpSim sim(prog);
-        sim.inputs = {{cs, {0.5f, 0.5f, 0.5f, 1.0f}}, {semantic(Sem::kClipDist, 0), {d[i][0], d[i][1], d[i][2], d[i][3]}}};
-        sim.run();
-        EXPECT_EQ(sim.killed, killed[i]) << "distances " << i;
-    }
-}
-
 // smooth points: alpha times sat(size / 2 - |pc - 0.5| size), size from dFdx(pc.x) (nir_lower_point_smooth)
 TEST_F(grate_fp, point_smooth) {
     key.point_smooth = true;
@@ -1712,6 +1695,28 @@ TEST_F(grate_fp, point_smooth) {
             EXPECT_NEAR(px[l].out[3], 0.75f * cov, 3 * fx10_tol) << "pixel " << l << " coverage " << cov;
             EXPECT_NEAR(px[l].out[0], 0.25f, fx10_tol) << "pixel " << l;
         }
+    }
+}
+
+// smooth lines as quads: alpha times sat(hw - |across|) min(sat(hl - |along|), 2 hl - 1) (nir_lower_aaline_fs)
+TEST_F(grate_fp, aaline) {
+    key.aaline = 9;
+    uint32_t cs;
+    output(varying(4, &cs));
+    compile();
+    EXPECT_FALSE(prog.discards);
+    // (across, half width, along, half length): inside, on the side, on an end, outside, a line shorter than a pixel
+    const float g[5][4] = {{0.0f, 1.0f, 0.0f, 4.0f}, {0.5f, 1.0f, 1.0f, 4.0f}, {0.25f, 1.5f, 3.75f, 4.0f},
+                           {1.25f, 1.0f, 0.0f, 4.0f}, {0.0f, 1.0f, 0.0f, 0.75f}};
+    for (const auto& v : g) {
+        FpSim sim(prog);
+        sim.inputs = {{cs, {0.25f, 0.5f, 0.75f, 0.75f}}, {semantic(Sem::kGeneric, 9), {v[0], v[1], v[2], v[3]}}};
+        sim.run();
+        const float a = std::fmin(std::fmax(v[1] - std::fabs(v[0]), 0.0f), 1.0f);
+        const float l = std::fmin(std::fmin(std::fmax(v[3] - std::fabs(v[2]), 0.0f), 1.0f), 2.0f * v[3] - 1.0f);
+        EXPECT_FALSE(sim.killed);
+        EXPECT_NEAR(sim.out[3], 0.75f * a * l, 3 * fx10_tol) << "across " << v[0] << " along " << v[2];
+        EXPECT_NEAR(sim.out[0], 0.25f, fx10_tol);
     }
 }
 

@@ -1,0 +1,4 @@
+uniform sampler2DRect s;
+void main() { gl_FragColor = texture2DRect(s, gl_FragCoord.xy); }
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only

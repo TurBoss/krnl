@@ -1,0 +1,14 @@
+#!/bin/sh
+# gen.sh out.inc: compiles the compute test shaders and embeds them as C arrays
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+out=$(realpath "$1") && dir=$(dirname "$out") || exit 1
+cd "$(dirname "$0")/shaders" || exit 1
+: > "$out.tmp"
+for f in *.comp; do
+    n=${f%.comp}
+    log=$(glslangValidator -V --target-env vulkan1.0 -o "$dir/$n.spv" $f 2>&1) || { echo "glslang failed: $f: $log"; exit 1; }
+    (cd "$dir" && xxd -i -n spv_$n $n.spv) >> "$out.tmp" || exit 1
+    rm -f "$dir/$n.spv"
+done
+mv "$out.tmp" "$out"

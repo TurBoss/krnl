@@ -1,0 +1,30 @@
+# Quick Piglit smoke set
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+clear-accum	/nfs/TWO/x86/piglit/bin/clear-accum -auto
+gl-1.0-beginend-coverage	/nfs/TWO/x86/piglit/bin/gl-1.0-beginend-coverage -auto
+gl-1.0-blend-func	/nfs/TWO/x86/piglit/bin/gl-1.0-blend-func -auto
+gl-1.0-dlist-beginend	/nfs/TWO/x86/piglit/bin/gl-1.0-dlist-beginend -auto
+gl-1.0-edgeflag	/nfs/TWO/x86/piglit/bin/gl-1.0-edgeflag -auto
+gl-1.0-fpexceptions	/nfs/TWO/x86/piglit/bin/gl-1.0-fpexceptions -auto
+gl-1.0-front-invalidate-back	/nfs/TWO/x86/piglit/bin/gl-1.0-front-invalidate-back -auto
+gl-1.0-logicop	/nfs/TWO/x86/piglit/bin/gl-1.0-logicop -auto
+gl-1.0-scissor-clear	/nfs/TWO/x86/piglit/bin/gl-1.0-scissor-clear -auto
+gl-1.0-scissor-copypixels	/nfs/TWO/x86/piglit/bin/gl-1.0-scissor-copypixels -auto
+gl-1.0-scissor-offscreen	/nfs/TWO/x86/piglit/bin/gl-1.0-scissor-offscreen -auto
+gl-1.0-simple-readbuffer	/nfs/TWO/x86/piglit/bin/gl-1.0-simple-readbuffer -auto
+gl-1.0-spot-light	/nfs/TWO/x86/piglit/bin/gl-1.0-spot-light -auto
+gl-2.0-vertex-program-two-side	/nfs/TWO/x86/piglit/bin/gl-2.0-vertex-program-two-side -auto
+triangle-rasterization-overdraw	/nfs/TWO/x86/piglit/bin/triangle-rasterization-overdraw -auto
+glsl-1.10/execution/and-operator-short-circuit.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/and-operator-short-circuit.shader_test -auto
+glsl-1.10/execution/chained-assignment.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/chained-assignment.shader_test -auto
+glsl-1.10/execution/cmod-cmp-to-add-e.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/cmod-cmp-to-add-e.shader_test -auto
+glsl-1.10/execution/cmod-cmp-to-add-g.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/cmod-cmp-to-add-g.shader_test -auto
+glsl-1.10/execution/cmod-cmp-to-add-ge.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/cmod-cmp-to-add-ge.shader_test -auto
+glsl-1.10/execution/cmod-cmp-to-add-l.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/cmod-cmp-to-add-l.shader_test -auto
+glsl-1.10/execution/cmod-cmp-to-add-le.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/cmod-cmp-to-add-le.shader_test -auto
+glsl-1.10/execution/cmod-cmp-to-add-ne.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/cmod-cmp-to-add-ne.shader_test -auto
+glsl-1.10/execution/fs-bool-less-compare-false.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-bool-less-compare-false.shader_test -auto
+glsl-1.10/execution/fs-bool-less-compare-true.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-bool-less-compare-true.shader_test -auto
+glsl-1.10/execution/fs-loop-bounds-unrolled.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-loop-bounds-unrolled.shader_test -auto
+glsl-1.10/execution/vs-float-main-return.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-float-main-return.shader_test -auto

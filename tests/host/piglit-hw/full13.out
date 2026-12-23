@@ -1,0 +1,1169 @@
+# piglit_hw summary of the full run of all3.txt, the baseline to compare against
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+[   1/1164] pass        5.8s tests/shaders/glsl-predication-on-large-array.shader_test
+[   2/1164] pass        0.2s tests/shaders/ssa/fs-lost-copy-problem.shader_test
+[   3/1164] pass        0.2s tests/shaders/ssa/fs-swap-problem.shader_test
+[   4/1164] pass        0.2s tests/shaders/ssa/fs-while-loop-rotate-value.shader_test
+[   5/1164] pass        0.1s tests/shaders/vbo/vbo-generic-float.shader_test
+[   6/1164] skip        0.1s tests/shaders/vbo/vbo-generic-int.shader_test
+[   7/1164] skip        0.1s tests/shaders/vbo/vbo-generic-uint.shader_test
+[   8/1164] pass        0.2s glsl-1.10/execution/algebraic/glsl-algebraic-add-add-1.shader_test
+[   9/1164] pass        0.2s glsl-1.10/execution/algebraic/glsl-algebraic-add-add-2.shader_test
+[  10/1164] pass        0.2s glsl-1.10/execution/algebraic/glsl-algebraic-add-add-3.shader_test
+[  11/1164] pass        0.2s glsl-1.10/execution/algebraic/glsl-algebraic-add-add-4.shader_test
+[  12/1164] pass        0.2s glsl-1.10/execution/algebraic/glsl-algebraic-add-sub-1.shader_test
+[  13/1164] pass        0.2s glsl-1.10/execution/algebraic/glsl-algebraic-add-sub-2.shader_test
+[  14/1164] pass        0.2s glsl-1.10/execution/algebraic/glsl-algebraic-add-zero-2.shader_test
+[  15/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-add-zero.shader_test
+[  16/1164] pass        0.2s glsl-1.10/execution/algebraic/glsl-algebraic-div-one-2.shader_test
+[  17/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-div-one.shader_test
+[  18/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-logicand-false-2.shader_test
+[  19/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-logicand-false.shader_test
+[  20/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-logicand-true-2.shader_test
+[  21/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-logicand-true.shader_test
+[  22/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-logicor-false-2.shader_test
+[  23/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-logicor-false.shader_test
+[  24/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-logicor-true-2.shader_test
+[  25/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-logicor-true.shader_test
+[  26/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-logicxor-false.shader_test
+[  27/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-logicxor-true.shader_test
+[  28/1164] pass        0.2s glsl-1.10/execution/algebraic/glsl-algebraic-mul-mul-1.shader_test
+[  29/1164] pass        0.2s glsl-1.10/execution/algebraic/glsl-algebraic-mul-one-2.shader_test
+[  30/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-mul-one.shader_test
+[  31/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-mul-zero.shader_test
+[  32/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-neg-neg.shader_test
+[  33/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-not-equals.shader_test
+[  34/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-not-notequals.shader_test
+[  35/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-pow-two.shader_test
+[  36/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-rcp-rcp.shader_test
+[  37/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-rcp-rsq.shader_test
+[  38/1164] pass        0.2s glsl-1.10/execution/algebraic/glsl-algebraic-rcp-sqrt-2.shader_test
+[  39/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-rcp-sqrt.shader_test
+[  40/1164] pass        0.2s glsl-1.10/execution/algebraic/glsl-algebraic-sub-sub-1.shader_test
+[  41/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-sub-zero-2.shader_test
+[  42/1164] pass        0.2s glsl-1.10/execution/algebraic/glsl-algebraic-sub-zero-3.shader_test
+[  43/1164] pass        0.2s glsl-1.10/execution/algebraic/glsl-algebraic-sub-zero-4.shader_test
+[  44/1164] pass        0.1s glsl-1.10/execution/algebraic/glsl-algebraic-sub-zero.shader_test
+[  45/1164] pass        0.1s glsl-1.10/execution/and-operator-short-circuit.shader_test
+[  46/1164] pass        0.1s glsl-1.10/execution/built-in-constants.shader_test
+[  47/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-abs-01.shader_test
+[  48/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-abs-02.shader_test
+[  49/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-abs-03.shader_test
+[  50/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-abs-04.shader_test
+[  51/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-abs-neg-with-intermediate.shader_test
+[  52/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-abs-neg.shader_test
+[  53/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-all-01.shader_test
+[  54/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-all-02.shader_test
+[  55/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-any.shader_test
+[  56/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-asin.shader_test
+[  57/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-atan-1.shader_test
+[  58/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-atan-2.shader_test
+[  59/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-atan-3.shader_test
+[  60/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-ceil.shader_test
+[  61/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-clamp-1.shader_test
+[  62/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-clamp-2.shader_test
+[  63/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-clamp-3.shader_test
+[  64/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-clamp-4.shader_test
+[  65/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-clamp-5.shader_test
+[  66/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-clamp-abs.shader_test
+[  67/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-clamp-neg.shader_test
+[  68/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-cross-2.shader_test
+[  69/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-cross-3.shader_test
+[  70/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-cross.shader_test
+[  71/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-dot-vec2-2.shader_test
+[  72/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-dot-vec2.shader_test
+[  73/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-exp.shader_test
+[  74/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-floor.shader_test
+[  75/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-log.shader_test
+[  76/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-log2.shader_test
+[  77/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-max-2.shader_test
+[  78/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-max-3.shader_test
+[  79/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-max.shader_test
+[  80/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-min-2.shader_test
+[  81/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-min-3.shader_test
+[  82/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-min.shader_test
+[  83/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-mix-constant.shader_test
+[  84/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-mix.shader_test
+[  85/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-mod.shader_test
+[  86/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-fs-neg-abs.shader_test
+[  87/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-neg-dot.shader_test
+[  88/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-reflect.shader_test
+[  89/1164] skip        0.1s glsl-1.10/execution/builtins/glsl-fs-roundEven.shader_test
+[  90/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-sign.shader_test
+[  91/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-step.shader_test
+[  92/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-tan-1.shader_test
+[  93/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-fs-tan-2.shader_test
+[  94/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-vs-abs-attribute.shader_test
+[  95/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-vs-abs-neg-with-intermediate.shader_test
+[  96/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-vs-abs-neg.shader_test
+[  97/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-vs-all-01.shader_test
+[  98/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-vs-all-02.shader_test
+[  99/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-vs-clamp-1.shader_test
+[ 100/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-vs-cross-2.shader_test
+[ 101/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-vs-cross-3.shader_test
+[ 102/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-vs-cross.shader_test
+[ 103/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-vs-masked-cos.shader_test
+[ 104/1164] pass        0.1s glsl-1.10/execution/builtins/glsl-vs-masked-dot.shader_test
+[ 105/1164] pass        0.2s glsl-1.10/execution/builtins/glsl-vs-neg-abs.shader_test
+[ 106/1164] pass        0.1s glsl-1.10/execution/chained-assignment.shader_test
+[ 107/1164] pass        0.2s glsl-1.10/execution/cmod-cmp-to-add-e.shader_test
+[ 108/1164] pass        0.2s glsl-1.10/execution/cmod-cmp-to-add-g.shader_test
+[ 109/1164] pass        0.2s glsl-1.10/execution/cmod-cmp-to-add-ge.shader_test
+[ 110/1164] pass        0.2s glsl-1.10/execution/cmod-cmp-to-add-l.shader_test
+[ 111/1164] pass        0.2s glsl-1.10/execution/cmod-cmp-to-add-le.shader_test
+[ 112/1164] pass        0.2s glsl-1.10/execution/cmod-cmp-to-add-ne.shader_test
+[ 113/1164] skip        0.1s glsl-1.10/execution/color-interp-smooth-shademodel-flat.shader_test
+[ 114/1164] pass        0.3s glsl-1.10/execution/comparision-vec4-mixed-arithmetic-input.shader_test
+[ 115/1164] pass        0.2s glsl-1.10/execution/copy-propagation/glsl-copy-propagation-if-1.shader_test
+[ 116/1164] pass        0.2s glsl-1.10/execution/copy-propagation/glsl-copy-propagation-if-2.shader_test
+[ 117/1164] pass        0.2s glsl-1.10/execution/copy-propagation/glsl-copy-propagation-if-3.shader_test
+[ 118/1164] pass        0.1s glsl-1.10/execution/copy-propagation/glsl-copy-propagation-loop-1.shader_test
+[ 119/1164] pass        0.2s glsl-1.10/execution/copy-propagation/glsl-copy-propagation-loop-2.shader_test
+[ 120/1164] pass        0.2s glsl-1.10/execution/copy-propagation/glsl-copy-propagation-self-1.shader_test
+[ 121/1164] pass        0.2s glsl-1.10/execution/copy-propagation/glsl-copy-propagation-self-2.shader_test
+[ 122/1164] pass        0.2s glsl-1.10/execution/copy-propagation/glsl-copy-propagation-vector-indexing.shader_test
+[ 123/1164] pass        0.1s glsl-1.10/execution/copy-propagation/glsl-fs-copy-propagation-texcoords-1.shader_test
+[ 124/1164] pass        0.1s glsl-1.10/execution/copy-propagation/glsl-fs-copy-propagation-texcoords-2.shader_test
+[ 125/1164] pass        0.2s glsl-1.10/execution/copy-propagation/glsl-fs-double-negative-copy-propagation.shader_test
+[ 126/1164] pass        0.2s glsl-1.10/execution/copy-propagation/glsl-vs-copy-propagation-1.shader_test
+[ 127/1164] pass        0.2s glsl-1.10/execution/copy-propagation/glsl-vs-double-negative-copy-propagation.shader_test
+[ 128/1164] pass        0.1s glsl-1.10/execution/dependency-hints/exp2.shader_test
+[ 129/1164] pass        0.1s glsl-1.10/execution/derivatives/glsl-derivs-abs-sign.shader_test
+[ 130/1164] pass        0.1s glsl-1.10/execution/derivatives/glsl-derivs-abs.shader_test
+[ 131/1164] pass        0.1s glsl-1.10/execution/derivatives/glsl-derivs-sign.shader_test
+[ 132/1164] pass        0.1s glsl-1.10/execution/derivatives/glsl-derivs-swizzle.shader_test
+[ 133/1164] pass        0.1s glsl-1.10/execution/derivatives/glsl-derivs-varyings.shader_test
+[ 134/1164] pass        0.1s glsl-1.10/execution/discard/glsl-fs-discard-01.shader_test
+[ 135/1164] pass        0.2s glsl-1.10/execution/discard/glsl-fs-discard-03.shader_test
+[ 136/1164] pass        0.2s glsl-1.10/execution/discard/glsl-fs-discard-04.shader_test
+[ 137/1164] pass        0.1s glsl-1.10/execution/discard/glsl-fs-if-texture2d-discard.shader_test
+[ 138/1164] pass        0.2s glsl-1.10/execution/fragcoord_w.shader_test
+[ 139/1164] pass        0.2s glsl-1.10/execution/fs-bool-less-compare-false.shader_test
+[ 140/1164] pass        0.2s glsl-1.10/execution/fs-bool-less-compare-true.shader_test
+[ 141/1164] pass        0.2s glsl-1.10/execution/fs-dfdx-accuracy.shader_test
+[ 142/1164] pass        0.2s glsl-1.10/execution/fs-dfdy-accuracy.shader_test
+[ 143/1164] skip        0.1s glsl-1.10/execution/fs-discard-deep-branch.shader_test
+[ 144/1164] pass        0.2s glsl-1.10/execution/fs-equal-of-expression.shader_test
+[ 145/1164] pass        0.1s glsl-1.10/execution/fs-frontfacing-ternary-0.0-neg-1.0.shader_test
+[ 146/1164] pass        0.1s glsl-1.10/execution/fs-frontfacing-ternary-1-neg-1.shader_test
+[ 147/1164] pass        0.1s glsl-1.10/execution/fs-frontfacing-ternary-1.0-neg-1.0.shader_test
+[ 148/1164] pass        0.1s glsl-1.10/execution/fs-frontfacing-ternary-neg-1.0-1.0-alt.shader_test
+[ 149/1164] pass        0.1s glsl-1.10/execution/fs-frontfacing-ternary-neg-1.0-1.0.shader_test
+[ 150/1164] pass        0.2s glsl-1.10/execution/fs-frontfacing-ternary-vec4-neg-1.0-1.0.shader_test
+[ 151/1164] pass        0.2s glsl-1.10/execution/fs-loop-bounds-unrolled.shader_test
+[ 152/1164] pass        0.2s glsl-1.10/execution/fs-loop-return.shader_test
+[ 153/1164] pass        0.2s glsl-1.10/execution/fs-max-max-max.shader_test
+[ 154/1164] pass        0.2s glsl-1.10/execution/fs-max-of-neg-min.shader_test
+[ 155/1164] pass        0.2s glsl-1.10/execution/fs-min-min-min.shader_test
+[ 156/1164] pass        0.2s glsl-1.10/execution/fs-min-of-neg-max.shader_test
+[ 157/1164] pass        0.2s glsl-1.10/execution/fs-nested-loop-unrolled-with-return.shader_test
+[ 158/1164] pass        0.2s glsl-1.10/execution/fs-nested-return-in-loop-nested_in_if.shader_test
+[ 159/1164] pass        0.2s glsl-1.10/execution/fs-notEqual-inline-function.shader_test
+[ 160/1164] pass        0.2s glsl-1.10/execution/fs-notEqual-of-expression.shader_test
+[ 161/1164] pass        0.1s glsl-1.10/execution/fs-op-assign-mult-ivec2-ivec2-overwrite.shader_test
+[ 162/1164] pass        0.2s glsl-1.10/execution/fs-open-coded-mix-float.shader_test
+[ 163/1164] pass        0.2s glsl-1.10/execution/fs-open-coded-mix-int.shader_test
+[ 164/1164] pass        0.2s glsl-1.10/execution/fs-open-coded-mix-ivec.shader_test
+[ 165/1164] pass        0.2s glsl-1.10/execution/fs-saturate-exp2.shader_test
+[ 166/1164] pass        0.2s glsl-1.10/execution/fs-saturate-pow.shader_test
+[ 167/1164] pass        0.2s glsl-1.10/execution/fs-saturate-sqrt.shader_test
+[ 168/1164] pass        0.1s glsl-1.10/execution/fs-sign-neg-abs.shader_test
+[ 169/1164] pass        0.1s glsl-1.10/execution/fs-sign-neg.shader_test
+[ 170/1164] pass        0.1s glsl-1.10/execution/fs-sign-times-abs.shader_test
+[ 171/1164] pass        0.1s glsl-1.10/execution/fs-sign-times-neg-abs.shader_test
+[ 172/1164] pass        0.1s glsl-1.10/execution/fs-sign-times-neg.shader_test
+[ 173/1164] pass        0.1s glsl-1.10/execution/fs-sign-times-sign.shader_test
+[ 174/1164] pass        0.1s glsl-1.10/execution/fs-step.shader_test
+[ 175/1164] pass        0.2s glsl-1.10/execution/fs-texture-select.shader_test
+[ 176/1164] pass        0.2s glsl-1.10/execution/fs-vector-indexing-kills-all-channels.shader_test
+[ 177/1164] pass        0.2s glsl-1.10/execution/function-calls/glsl-function-chain16-in-array-indirect.shader_test
+[ 178/1164] pass        0.2s glsl-1.10/execution/function-calls/glsl-function-chain16-in-array-indirect2.shader_test
+[ 179/1164] pass        0.2s glsl-1.10/execution/function-calls/glsl-function-chain16-in-array.shader_test
+[ 180/1164] pass        0.2s glsl-1.10/execution/function-calls/glsl-function-chain16-in-array2.shader_test
+[ 181/1164] pass        0.2s glsl-1.10/execution/function-calls/glsl-function-chain16-in-swizzle.shader_test
+[ 182/1164] pass        0.2s glsl-1.10/execution/function-calls/glsl-function-chain16-in.shader_test
+[ 183/1164] pass        0.2s glsl-1.10/execution/function-calls/glsl-function-chain16-inout-swizzle.shader_test
+[ 184/1164] pass        0.2s glsl-1.10/execution/function-calls/glsl-function-chain16-inout.shader_test
+[ 185/1164] pass        0.2s glsl-1.10/execution/function-calls/glsl-function-chain16-out-swizzle.shader_test
+[ 186/1164] pass        0.2s glsl-1.10/execution/function-calls/glsl-function-chain16-out.shader_test
+[ 187/1164] pass        0.2s glsl-1.10/execution/gl_lightsource_indirect.shader_test
+[ 188/1164] pass        0.2s glsl-1.10/execution/global-initializer-function-call-2-shaders.shader_test
+[ 189/1164] pass        0.2s glsl-1.10/execution/global-initializer-function-call.shader_test
+[ 190/1164] pass        0.1s glsl-1.10/execution/global-vars-and-initializers-expression.shader_test
+[ 191/1164] pass        0.1s glsl-1.10/execution/global-vars-and-initializers.shader_test
+[ 192/1164] pass        0.1s glsl-1.10/execution/glsl-clamp-vertex-color.shader_test
+[ 193/1164] pass        0.2s glsl-1.10/execution/glsl-const-initializer-01.shader_test
+[ 194/1164] pass        0.2s glsl-1.10/execution/glsl-const-initializer-03.shader_test
+[ 195/1164] pass        0.2s glsl-1.10/execution/glsl-constant-folding-call-1.shader_test
+[ 196/1164] pass        0.1s glsl-1.10/execution/glsl-deadcode-call.shader_test
+[ 197/1164] pass        0.1s glsl-1.10/execution/glsl-deadcode-self-assign.shader_test
+[ 198/1164] pass        0.2s glsl-1.10/execution/glsl-deadcode-varying.shader_test
+[ 199/1164] pass        0.1s glsl-1.10/execution/glsl-fs-add-masked.shader_test
+[ 200/1164] pass        0.2s glsl-1.10/execution/glsl-fs-conditional-output-write.shader_test
+[ 201/1164] pass        0.1s glsl-1.10/execution/glsl-fs-convolution-1.shader_test
+[ 202/1164] pass        0.1s glsl-1.10/execution/glsl-fs-convolution-2.shader_test
+[ 203/1164] pass        0.2s glsl-1.10/execution/glsl-fs-fragdata-1.shader_test
+[ 204/1164] skip        0.1s glsl-1.10/execution/glsl-fs-fragdata-mrt-alpha-target.shader_test
+[ 205/1164] pass        0.2s glsl-1.10/execution/glsl-fs-functions-2.shader_test
+[ 206/1164] pass        0.2s glsl-1.10/execution/glsl-fs-functions-3.shader_test
+[ 207/1164] pass        0.2s glsl-1.10/execution/glsl-fs-functions-4.shader_test
+[ 208/1164] pass        0.2s glsl-1.10/execution/glsl-fs-functions-5.shader_test
+[ 209/1164] pass        0.2s glsl-1.10/execution/glsl-fs-functions-6.shader_test
+[ 210/1164] pass        0.1s glsl-1.10/execution/glsl-fs-functions-samplers.shader_test
+[ 211/1164] pass        0.1s glsl-1.10/execution/glsl-fs-if-greater-equal.shader_test
+[ 212/1164] pass        0.1s glsl-1.10/execution/glsl-fs-if-greater.shader_test
+[ 213/1164] pass        0.1s glsl-1.10/execution/glsl-fs-if-less-equal.shader_test
+[ 214/1164] pass        0.1s glsl-1.10/execution/glsl-fs-if-less.shader_test
+[ 215/1164] pass        0.2s glsl-1.10/execution/glsl-fs-if-nested-loop.shader_test
+[ 216/1164] pass        0.2s glsl-1.10/execution/glsl-fs-implicit-array-size-01.shader_test
+[ 217/1164] pass        0.2s glsl-1.10/execution/glsl-fs-implicit-array-size-02.shader_test
+[ 218/1164] pass        0.2s glsl-1.10/execution/glsl-fs-integer-multiplication.shader_test
+[ 219/1164] pass        0.2s glsl-1.10/execution/glsl-fs-ivec4-mat3.shader_test
+[ 220/1164] pass        0.2s glsl-1.10/execution/glsl-fs-loop-while-false-03.shader_test
+[ 221/1164] pass        0.1s glsl-1.10/execution/glsl-fs-main-return-conditional.shader_test
+[ 222/1164] pass        0.2s glsl-1.10/execution/glsl-fs-main-return.shader_test
+[ 223/1164] pass        0.2s glsl-1.10/execution/glsl-fs-max-array-access-forward-declaration.shader_test
+[ 224/1164] pass        0.2s glsl-1.10/execution/glsl-fs-max-array-access-function.shader_test
+[ 225/1164] pass        0.1s glsl-1.10/execution/glsl-fs-mov-masked.shader_test
+[ 226/1164] pass        0.1s glsl-1.10/execution/glsl-fs-multiple-builtins.shader_test
+[ 227/1164] pass        0.1s glsl-1.10/execution/glsl-fs-neg.shader_test
+[ 228/1164] pass        0.1s glsl-1.10/execution/glsl-fs-normalmatrix.shader_test
+[ 229/1164] pass        0.1s glsl-1.10/execution/glsl-fs-post-increment-01.shader_test
+[ 230/1164] pass        0.2s glsl-1.10/execution/glsl-fs-statevar-call.shader_test
+[ 231/1164] pass        0.2s glsl-1.10/execution/glsl-fs-swizzle-1.shader_test
+[ 232/1164] pass        0.1s glsl-1.10/execution/glsl-fs-texture-uniforms-share-same-unit.shader_test
+[ 233/1164] pass        0.1s glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-01.shader_test
+[ 234/1164] pass        0.1s glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-02.shader_test.shader_test
+[ 235/1164] pass        0.1s glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-03.shader_test
+[ 236/1164] pass        0.1s glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-04.shader_test
+[ 237/1164] pass        0.1s glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-05.shader_test
+[ 238/1164] pass        0.1s glsl-1.10/execution/glsl-fs-uniform-array-1.shader_test
+[ 239/1164] pass        0.1s glsl-1.10/execution/glsl-fs-uniform-array-2.shader_test
+[ 240/1164] fail        0.1s glsl-1.10/execution/glsl-fs-uniform-array-5.shader_test
+[ 241/1164] skip        0.1s glsl-1.10/execution/glsl-fs-uniform-array-6.shader_test
+[ 242/1164] pass        0.2s glsl-1.10/execution/glsl-fs-uniform-array-7.shader_test
+[ 243/1164] pass        0.1s glsl-1.10/execution/glsl-fs-uniform-bool-1.shader_test
+[ 244/1164] pass        0.1s glsl-1.10/execution/glsl-fs-uniform-bool-2.shader_test
+[ 245/1164] pass        0.2s glsl-1.10/execution/glsl-fs-uniform-indexed-by-swizzled-vec4.shader_test
+[ 246/1164] pass        0.1s glsl-1.10/execution/glsl-fs-uniform-sampler-array.shader_test
+[ 247/1164] pass        0.2s glsl-1.10/execution/glsl-fs-vec4-mat2.shader_test
+[ 248/1164] pass        0.2s glsl-1.10/execution/glsl-fs-vec4-mat3.shader_test
+[ 249/1164] pass        0.2s glsl-1.10/execution/glsl-fs-vec4-operator-equal.shader_test
+[ 250/1164] pass        0.2s glsl-1.10/execution/glsl-fs-vec4-operator-notequal.shader_test
+[ 251/1164] pass        0.1s glsl-1.10/execution/glsl-function-prototype.shader_test
+[ 252/1164] pass        0.1s glsl-1.10/execution/glsl-gnome-shell-dim-window.shader_test
+[ 253/1164] pass        0.1s glsl-1.10/execution/glsl-if-assign-call.shader_test
+[ 254/1164] pass        0.2s glsl-1.10/execution/glsl-inout-struct-01.shader_test
+[ 255/1164] pass        0.2s glsl-1.10/execution/glsl-inout-struct-02.shader_test
+[ 256/1164] pass        0.1s glsl-1.10/execution/glsl-mat-110.shader_test
+[ 257/1164] pass        0.1s glsl-1.10/execution/glsl-mat-from-int-ctor-02.shader_test
+[ 258/1164] pass        0.1s glsl-1.10/execution/glsl-mat-from-vec-ctor-01.shader_test
+[ 259/1164] pass        0.2s glsl-1.10/execution/glsl-mat-mul-1.shader_test
+[ 260/1164] pass        0.1s glsl-1.10/execution/glsl-octal.shader_test
+[ 261/1164] pass        0.1s glsl-1.10/execution/glsl-opt-0-cmp-xy.shader_test
+[ 262/1164] pass        0.1s glsl-1.10/execution/glsl-opt-xy-cmp-0.shader_test
+[ 263/1164] pass        0.2s glsl-1.10/execution/glsl-override-builtin-2.shader_test
+[ 264/1164] pass        0.1s glsl-1.10/execution/glsl-override-builtin.shader_test
+[ 265/1164] pass        0.1s glsl-1.10/execution/glsl-pp-elif-no-expression-1.shader_test
+[ 266/1164] pass        0.1s glsl-1.10/execution/glsl-precision-110.shader_test
+[ 267/1164] pass        0.2s glsl-1.10/execution/glsl-sdl-sincos-accuracy.shader_test
+[ 268/1164] pass        0.2s glsl-1.10/execution/glsl-struct-constructor-01.shader_test
+[ 269/1164] pass        0.1s glsl-1.10/execution/glsl-texcoord-array-2.shader_test
+[ 270/1164] pass        0.2s glsl-1.10/execution/glsl-varying-read.shader_test
+[ 271/1164] pass        0.2s glsl-1.10/execution/glsl-vec-array.shader_test
+[ 272/1164] pass        0.1s glsl-1.10/execution/glsl-vs-arrays-2.shader_test
+[ 273/1164] pass        0.1s glsl-1.10/execution/glsl-vs-constructor-call.shader_test
+[ 274/1164] pass        0.2s glsl-1.10/execution/glsl-vs-deadcode-1.shader_test
+[ 275/1164] pass        0.2s glsl-1.10/execution/glsl-vs-deadcode-2.shader_test
+[ 276/1164] pass        0.2s glsl-1.10/execution/glsl-vs-dot-vec2.shader_test
+[ 277/1164] pass        0.1s glsl-1.10/execution/glsl-vs-ff-frag.shader_test
+[ 278/1164] pass        0.2s glsl-1.10/execution/glsl-vs-functions-2.shader_test
+[ 279/1164] pass        0.2s glsl-1.10/execution/glsl-vs-functions-3.shader_test
+[ 280/1164] pass        0.1s glsl-1.10/execution/glsl-vs-if-greater-equal.shader_test
+[ 281/1164] pass        0.1s glsl-1.10/execution/glsl-vs-if-greater.shader_test
+[ 282/1164] pass        0.1s glsl-1.10/execution/glsl-vs-if-less-equal.shader_test
+[ 283/1164] pass        0.1s glsl-1.10/execution/glsl-vs-if-less.shader_test
+[ 284/1164] pass        0.2s glsl-1.10/execution/glsl-vs-if-nested-loop.shader_test
+[ 285/1164] pass        0.1s glsl-1.10/execution/glsl-vs-if-nested.shader_test
+[ 286/1164] fail        0.1s glsl-1.10/execution/glsl-vs-large-uniform-array.shader_test
+[ 287/1164] pass        0.2s glsl-1.10/execution/glsl-vs-main-return.shader_test
+[ 288/1164] pass        0.1s glsl-1.10/execution/glsl-vs-mat-add-1.shader_test
+[ 289/1164] pass        0.1s glsl-1.10/execution/glsl-vs-mat-div-1.shader_test
+[ 290/1164] pass        0.1s glsl-1.10/execution/glsl-vs-mat-div-2.shader_test
+[ 291/1164] pass        0.1s glsl-1.10/execution/glsl-vs-mat-mul-1.shader_test
+[ 292/1164] pass        0.1s glsl-1.10/execution/glsl-vs-mat-mul-2.shader_test
+[ 293/1164] pass        0.1s glsl-1.10/execution/glsl-vs-mat-mul-3.shader_test
+[ 294/1164] pass        0.1s glsl-1.10/execution/glsl-vs-mat-sub-1.shader_test
+[ 295/1164] pass        0.2s glsl-1.10/execution/glsl-vs-max-array-access-forward-declaration.shader_test
+[ 296/1164] pass        0.2s glsl-1.10/execution/glsl-vs-max-array-access-function.shader_test
+[ 297/1164] pass        0.1s glsl-1.10/execution/glsl-vs-neg-attribute.shader_test
+[ 298/1164] pass        0.2s glsl-1.10/execution/glsl-vs-position-outval.shader_test
+[ 299/1164] pass        0.1s glsl-1.10/execution/glsl-vs-post-increment-01.shader_test
+[ 300/1164] pass        0.1s glsl-1.10/execution/glsl-vs-sign.shader_test
+[ 301/1164] pass        0.1s glsl-1.10/execution/glsl-vs-uniform-array-1.shader_test
+[ 302/1164] pass        0.1s glsl-1.10/execution/glsl-vs-uniform-array-2.shader_test
+[ 303/1164] pass        0.2s glsl-1.10/execution/glsl-vs-uniform-array-3.shader_test
+[ 304/1164] pass        0.2s glsl-1.10/execution/glsl-vs-uniform-array-4.shader_test
+[ 305/1164] pass        0.2s glsl-1.10/execution/glsl-vs-vec4-operator-equal.shader_test
+[ 306/1164] pass        0.2s glsl-1.10/execution/glsl-vs-vec4-operator-notequal.shader_test
+[ 307/1164] pass        0.2s glsl-1.10/execution/glsl-vs-vectorize-between-basic-blocks-loop.shader_test
+[ 308/1164] pass        0.2s glsl-1.10/execution/glsl-vs-vectorize-between-basic-blocks.shader_test
+[ 309/1164] pass        0.2s glsl-1.10/execution/loops/complex-loop-analysis-bug.shader_test
+[ 310/1164] pass        0.2s glsl-1.10/execution/loops/glsl-fs-continue-inside-do-while.shader_test
+[ 311/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-300.shader_test
+[ 312/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-break.shader_test
+[ 313/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-const-decr.shader_test
+[ 314/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-const-incr.shader_test
+[ 315/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-continue.shader_test
+[ 316/1164] pass        0.2s glsl-1.10/execution/loops/glsl-fs-loop-diagonal-break.shader_test
+[ 317/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-ge.shader_test
+[ 318/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-gt.shader_test
+[ 319/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-le.shader_test
+[ 320/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-lt.shader_test
+[ 321/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-nested-if.shader_test
+[ 322/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-redundant-condition.shader_test
+[ 323/1164] pass        0.5s glsl-1.10/execution/loops/glsl-fs-loop-shadow-variables.shader_test
+[ 324/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-two-counter-01.shader_test
+[ 325/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-two-counter-02.shader_test
+[ 326/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-two-counter-03.shader_test
+[ 327/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-two-counter-04.shader_test
+[ 328/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-vec4-counter.shader_test
+[ 329/1164] pass        0.2s glsl-1.10/execution/loops/glsl-fs-loop-while-false-01.shader_test
+[ 330/1164] pass        0.2s glsl-1.10/execution/loops/glsl-fs-loop-while-false-02.shader_test
+[ 331/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-loop-zero-iter.shader_test
+[ 332/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-uniform-array-loop-unroll.shader_test
+[ 333/1164] pass        0.2s glsl-1.10/execution/loops/glsl-fs-unroll-explosion.shader_test
+[ 334/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-unroll-out-param.shader_test
+[ 335/1164] pass        0.1s glsl-1.10/execution/loops/glsl-fs-unroll-side-effect.shader_test
+[ 336/1164] pass        0.2s glsl-1.10/execution/loops/glsl-vs-continue-inside-do-while.shader_test
+[ 337/1164] pass        0.1s glsl-1.10/execution/loops/glsl-vs-loop-300.shader_test
+[ 338/1164] pass        0.1s glsl-1.10/execution/loops/glsl-vs-loop-break.shader_test
+[ 339/1164] pass        0.1s glsl-1.10/execution/loops/glsl-vs-loop-continue.shader_test
+[ 340/1164] pass        0.1s glsl-1.10/execution/loops/glsl-vs-loop-redundant-condition.shader_test
+[ 341/1164] pass        0.2s glsl-1.10/execution/loops/glsl-vs-unroll-explosion.shader_test
+[ 342/1164] pass        0.2s glsl-1.10/execution/loops/loopfunc.shader_test
+[ 343/1164] pass        0.1s glsl-1.10/execution/matrix-vector-multiply-lhs.shader_test
+[ 344/1164] pass        0.1s glsl-1.10/execution/matrix-vector-multiply-rhs.shader_test
+[ 345/1164] pass        0.1s glsl-1.10/execution/matrix-vector-multiply-scale.shader_test
+[ 346/1164] pass        0.1s glsl-1.10/execution/nested-function-calls-same-function.shader_test
+[ 347/1164] pass        0.1s glsl-1.10/execution/nested-function-calls.shader_test
+[ 348/1164] pass        0.1s glsl-1.10/execution/or-operator-short-circuit.shader_test
+[ 349/1164] pass        0.1s glsl-1.10/execution/really-big-triangle.shader_test
+[ 350/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-lots-of-tex.shader_test
+[ 351/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-sampler-numbering-2.shader_test
+[ 352/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-sampler-numbering-3.shader_test
+[ 353/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow1D-01.shader_test
+[ 354/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow1D-02.shader_test
+[ 355/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow1D-03.shader_test
+[ 356/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow1D-04.shader_test
+[ 357/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow1D-05.shader_test
+[ 358/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow1D-06.shader_test
+[ 359/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow1D-07.shader_test
+[ 360/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow1D-08.shader_test
+[ 361/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow1D-09.shader_test
+[ 362/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow1D-bias.shader_test
+[ 363/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow1D.shader_test
+[ 364/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow1DProj-bias.shader_test
+[ 365/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow1DProj.shader_test
+[ 366/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2D-01.shader_test
+[ 367/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2D-02.shader_test
+[ 368/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2D-03.shader_test
+[ 369/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2D-04.shader_test
+[ 370/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2D-05.shader_test
+[ 371/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2D-06.shader_test
+[ 372/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2D-07.shader_test
+[ 373/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2D-08.shader_test
+[ 374/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2D-09.shader_test
+[ 375/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2D-bias.shader_test
+[ 376/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2D-clamp-z.shader_test
+[ 377/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2D-consecutive-draws.shader_test
+[ 378/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2D.shader_test
+[ 379/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2DProj-bias.shader_test
+[ 380/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-shadow2DProj.shader_test
+[ 381/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2d-bias.shader_test
+[ 382/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2d-branching.shader_test
+[ 383/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-1.shader_test
+[ 384/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-2.shader_test
+[ 385/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-3.shader_test
+[ 386/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-4.shader_test
+[ 387/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-5.shader_test
+[ 388/1164] pass        0.2s glsl-1.10/execution/samplers/glsl-fs-texture2d-masked-2.shader_test
+[ 389/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2d-masked-3.shader_test
+[ 390/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2d-masked-4.shader_test
+[ 391/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2d-masked.shader_test
+[ 392/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2d.shader_test
+[ 393/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2dproj-2.shader_test
+[ 394/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2dproj-bias-2.shader_test
+[ 395/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2dproj-bias.shader_test
+[ 396/1164] pass        0.1s glsl-1.10/execution/samplers/glsl-fs-texture2dproj.shader_test
+[ 397/1164] pass        0.1s glsl-1.10/execution/samplers/in-parameter-array.shader_test
+[ 398/1164] pass        0.1s glsl-1.10/execution/samplers/in-parameter-nested-struct.shader_test
+[ 399/1164] pass        0.1s glsl-1.10/execution/samplers/in-parameter-struct-array.shader_test
+[ 400/1164] pass        0.1s glsl-1.10/execution/samplers/in-parameter-struct.shader_test
+[ 401/1164] pass        0.1s glsl-1.10/execution/samplers/in-parameter.shader_test
+[ 402/1164] pass        0.1s glsl-1.10/execution/samplers/normal-parameter-struct.shader_test
+[ 403/1164] pass        0.1s glsl-1.10/execution/samplers/normal-parameter.shader_test
+[ 404/1164] pass        0.1s glsl-1.10/execution/samplers/uniform-structs.shader_test
+[ 405/1164] pass        0.1s glsl-1.10/execution/sequence-operator.shader_test
+[ 406/1164] pass        0.1s glsl-1.10/execution/struct-array.shader_test
+[ 407/1164] pass        0.1s glsl-1.10/execution/struct-multiple-instances.shader_test
+[ 408/1164] pass        0.1s glsl-1.10/execution/struct-nested.shader_test
+[ 409/1164] pass        0.1s glsl-1.10/execution/struct.shader_test
+[ 410/1164] pass        0.1s glsl-1.10/execution/swizzle-rgba.shader_test
+[ 411/1164] pass        0.1s glsl-1.10/execution/swizzle-stpq.shader_test
+[ 412/1164] pass        0.1s glsl-1.10/execution/swizzle.shader_test
+[ 413/1164] pass        0.1s glsl-1.10/execution/swizzled-expression.shader_test
+[ 414/1164] pass        0.1s glsl-1.10/execution/swizzled-swizzled-swizzle.shader_test
+[ 415/1164] pass        0.2s glsl-1.10/execution/swizzled-writemask-indexing-nonconst.shader_test
+[ 416/1164] pass        0.2s glsl-1.10/execution/swizzled-writemask-indexing.shader_test
+[ 417/1164] pass        0.1s glsl-1.10/execution/swizzled-writemask-rgba.shader_test
+[ 418/1164] pass        0.1s glsl-1.10/execution/swizzled-writemask-split.shader_test
+[ 419/1164] pass        0.1s glsl-1.10/execution/swizzled-writemask-stpq.shader_test
+[ 420/1164] pass        0.1s glsl-1.10/execution/swizzled-writemask.shader_test
+[ 421/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-fs-giant-temp-array.shader_test
+[ 422/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-dst-in-loop.shader_test
+[ 423/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-dst-in-nested-loop-combined.shader_test
+[ 424/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-dst.shader_test
+[ 425/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src-in-loop.shader_test
+[ 426/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src-in-nested-loop-combined.shader_test
+[ 427/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src-in-nested-loop-inner.shader_test
+[ 428/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src-in-nested-loop-outer.shader_test
+[ 429/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src.shader_test
+[ 430/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-vs-giant-temp-array.shader_test
+[ 431/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-dst-in-loop.shader_test
+[ 432/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-dst-in-nested-loop-combined.shader_test
+[ 433/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-dst.shader_test
+[ 434/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src-in-loop.shader_test
+[ 435/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src-in-nested-loop-combined.shader_test
+[ 436/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src-in-nested-loop-inner.shader_test
+[ 437/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src-in-nested-loop-outer.shader_test
+[ 438/1164] pass        0.1s glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src.shader_test
+[ 439/1164] pass        0.1s glsl-1.10/execution/temp_arrays.shader_test
+[ 440/1164] pass        0.1s glsl-1.10/execution/texcoord-array.shader_test
+[ 441/1164] pass        0.1s glsl-1.10/execution/texture1D.shader_test
+[ 442/1164] pass        0.1s glsl-1.10/execution/texture2D-computed-coordinate.shader_test
+[ 443/1164] pass        0.1s glsl-1.10/execution/texture3D-computed-coord.shader_test
+[ 444/1164] pass        0.1s glsl-1.10/execution/texture3D.shader_test
+[ 445/1164] pass        0.1s glsl-1.10/execution/uniform-array-resizing.shader_test
+[ 446/1164] pass        0.1s glsl-1.10/execution/uniform-matrix.shader_test
+[ 447/1164] pass        0.1s glsl-1.10/execution/uniform-update.shader_test
+[ 448/1164] pass        0.1s glsl-1.10/execution/variable-indexing/fs-input-array-float-index-rd.shader_test
+[ 449/1164] pass        0.1s glsl-1.10/execution/variable-indexing/fs-input-array-vec2-index-rd.shader_test
+[ 450/1164] pass        0.1s glsl-1.10/execution/variable-indexing/fs-input-array-vec3-index-rd.shader_test
+[ 451/1164] pass        0.1s glsl-1.10/execution/variable-indexing/fs-input-array-vec4-index-rd.shader_test
+[ 452/1164] pass        0.1s glsl-1.10/execution/variable-indexing/vs-output-array-float-index-wr.shader_test
+[ 453/1164] pass        0.1s glsl-1.10/execution/variable-indexing/vs-output-array-vec2-index-wr-no-unroll.shader_test
+[ 454/1164] pass        0.1s glsl-1.10/execution/variable-indexing/vs-output-array-vec2-index-wr.shader_test
+[ 455/1164] pass        0.1s glsl-1.10/execution/variable-indexing/vs-output-array-vec3-index-wr.shader_test
+[ 456/1164] pass        0.1s glsl-1.10/execution/variable-indexing/vs-output-array-vec4-index-wr.shader_test
+[ 457/1164] pass        0.1s glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-1.shader_test
+[ 458/1164] pass        0.1s glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-2.shader_test
+[ 459/1164] pass        0.1s glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-3.shader_test
+[ 460/1164] pass        0.1s glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-4.shader_test
+[ 461/1164] pass        0.1s glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-5.shader_test
+[ 462/1164] pass        0.1s glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-6.shader_test
+[ 463/1164] pass        0.1s glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-7.shader_test
+[ 464/1164] pass        0.1s glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-8.shader_test
+[ 465/1164] pass        0.1s glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-1.shader_test
+[ 466/1164] pass        0.1s glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-2.shader_test
+[ 467/1164] pass        0.1s glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-3.shader_test
+[ 468/1164] pass        0.1s glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-4.shader_test
+[ 469/1164] pass        0.1s glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-5.shader_test
+[ 470/1164] pass        0.1s glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-6.shader_test
+[ 471/1164] pass        0.2s glsl-1.10/execution/void-ternary.shader_test
+[ 472/1164] pass        0.1s glsl-1.10/execution/vs-abs-dot.shader_test
+[ 473/1164] pass        0.2s glsl-1.10/execution/vs-call-in-nested-loop.shader_test
+[ 474/1164] pass        0.2s glsl-1.10/execution/vs-equal-of-expression.shader_test
+[ 475/1164] pass        0.2s glsl-1.10/execution/vs-float-main-return-at-end.shader_test
+[ 476/1164] pass        0.2s glsl-1.10/execution/vs-float-main-return.shader_test
+[ 477/1164] pass        0.2s glsl-1.10/execution/vs-inner-loop-counts-outer-loop-var.shader_test
+[ 478/1164] pass        0.2s glsl-1.10/execution/vs-inner-loop-modifies-outer-loop-var.shader_test
+[ 479/1164] pass        0.2s glsl-1.10/execution/vs-integer-reduction.shader_test
+[ 480/1164] pass        0.5s glsl-1.10/execution/vs-loop-array-index-unroll.shader_test
+[ 481/1164] pass        0.2s glsl-1.10/execution/vs-loop-bounds-unrolled.shader_test
+[ 482/1164] pass        0.5s glsl-1.10/execution/vs-loop-complex-no-unroll.shader_test
+[ 483/1164] pass        0.2s glsl-1.10/execution/vs-loop-complex-unroll-cf-before-terminators.shader_test
+[ 484/1164] pass        0.2s glsl-1.10/execution/vs-loop-complex-unroll-cf-inside-terminator.shader_test
+[ 485/1164] pass        0.2s glsl-1.10/execution/vs-loop-complex-unroll-nested-break.shader_test
+[ 486/1164] pass        0.5s glsl-1.10/execution/vs-loop-complex-unroll-with-else-break.shader_test
+[ 487/1164] pass        0.5s glsl-1.10/execution/vs-loop-complex-unroll.shader_test
+[ 488/1164] pass        0.4s glsl-1.10/execution/vs-loop-complex-with-else-break.shader_test
+[ 489/1164] pass        0.6s glsl-1.10/execution/vs-loop-partial-unroll-multiple-breaks-loop-phi.shader_test
+[ 490/1164] pass        0.6s glsl-1.10/execution/vs-loop-partial-unroll-multiple-breaks-nonzero-induction.shader_test
+[ 491/1164] pass        0.6s glsl-1.10/execution/vs-loop-partial-unroll-multiple-breaks.shader_test
+[ 492/1164] pass        0.2s glsl-1.10/execution/vs-loop-simple-unroll-cf-inside-terminator.shader_test
+[ 493/1164] pass        0.2s glsl-1.10/execution/vs-loop-simple-unroll-induction-variable-inside-if-branch.shader_test
+[ 494/1164] pass        0.2s glsl-1.10/execution/vs-loop-unroll-else-break-unreachable-then-break.shader_test
+[ 495/1164] pass        0.6s glsl-1.10/execution/vs-loop-variable-iteration-limit-unroll.shader_test
+[ 496/1164] pass        0.6s glsl-1.10/execution/vs-loop-variable-iteration-limit-unroll2.shader_test
+[ 497/1164] pass        0.6s glsl-1.10/execution/vs-loop-variable-iteration-limit-unroll3.shader_test
+[ 498/1164] pass        0.6s glsl-1.10/execution/vs-loop-variable-iteration-limit-unroll4.shader_test
+[ 499/1164] pass        0.2s glsl-1.10/execution/vs-loop-zero-iterations-two-exits.shader_test
+[ 500/1164] pass        0.2s glsl-1.10/execution/vs-loop-zero-iterations-two-exits2.shader_test
+[ 501/1164] pass        0.2s glsl-1.10/execution/vs-mat2-array-assignment.shader_test
+[ 502/1164] pass        0.2s glsl-1.10/execution/vs-mat2-struct-assignment.shader_test
+[ 503/1164] pass        0.2s glsl-1.10/execution/vs-multiple-shader-fragments-with-global.shader_test
+[ 504/1164] pass        0.2s glsl-1.10/execution/vs-nested-return-sibling-if.shader_test
+[ 505/1164] pass        0.2s glsl-1.10/execution/vs-nested-return-sibling-if2.shader_test
+[ 506/1164] pass        0.2s glsl-1.10/execution/vs-nested-return-sibling-loop.shader_test
+[ 507/1164] pass        0.2s glsl-1.10/execution/vs-nested-return-sibling-loop2.shader_test
+[ 508/1164] pass        0.2s glsl-1.10/execution/vs-notEqual-inline-function.shader_test
+[ 509/1164] pass        0.2s glsl-1.10/execution/vs-notEqual-of-expression.shader_test
+[ 510/1164] pass        0.2s glsl-1.10/execution/vs-saturate-exp2.shader_test
+[ 511/1164] pass        0.2s glsl-1.10/execution/vs-saturate-pow.shader_test
+[ 512/1164] pass        0.2s glsl-1.10/execution/vs-saturate-sqrt.shader_test
+[ 513/1164] pass        0.1s glsl-1.10/execution/vs-sign-neg-abs.shader_test
+[ 514/1164] pass        0.1s glsl-1.10/execution/vs-sign-neg.shader_test
+[ 515/1164] pass        0.1s glsl-1.10/execution/vs-sign-times-sign.shader_test
+[ 516/1164] pass        0.1s glsl-1.10/execution/vs-swizzle-swizzle-lhs-2.shader_test
+[ 517/1164] pass        0.1s glsl-1.10/execution/vs-swizzle-swizzle-lhs-3.shader_test
+[ 518/1164] pass        0.1s glsl-1.10/execution/vs-swizzle-swizzle-lhs.shader_test
+[ 519/1164] pass        0.1s glsl-1.10/execution/vs-swizzle-swizzle-rhs.shader_test
+[ 520/1164] pass        0.2s glsl-1.10/execution/vs-vec2-main-return.shader_test
+[ 521/1164] pass        0.2s glsl-1.10/execution/vs-vec3-main-return.shader_test
+[ 522/1164] pass        0.2s glsl-1.10/execution/vs-vec4-main-return.shader_test
+[ 523/1164] pass        0.2s glsl-1.10/execution/vs-vector-indexing-kills-all-channels.shader_test
+[ 524/1164] pass        0.2s glsl-1.10/execution/vsfs-unused-array-member.shader_test
+[ 525/1164] pass        0.1s glsl-1.10/execution/writemask.shader_test
+[ 526/1164] pass        0.1s glsl-1.20/execution/array_bounds/glsl-array-bounds-01.shader_test
+[ 527/1164] pass        0.1s glsl-1.20/execution/array_bounds/glsl-array-bounds-02.shader_test
+[ 528/1164] pass        0.1s glsl-1.20/execution/array_bounds/glsl-array-bounds-03.shader_test
+[ 529/1164] pass        0.1s glsl-1.20/execution/array_bounds/glsl-array-bounds-04.shader_test
+[ 530/1164] pass        0.1s glsl-1.20/execution/array_bounds/glsl-array-bounds-05.shader_test
+[ 531/1164] pass        0.1s glsl-1.20/execution/array_bounds/glsl-array-bounds-06.shader_test
+[ 532/1164] pass        0.1s glsl-1.20/execution/array_bounds/glsl-array-bounds-07.shader_test
+[ 533/1164] pass        0.1s glsl-1.20/execution/array_bounds/glsl-array-bounds-08.shader_test
+[ 534/1164] pass        0.2s glsl-1.20/execution/array_bounds/glsl-array-bounds-09.shader_test
+[ 535/1164] pass        0.2s glsl-1.20/execution/array_bounds/glsl-array-bounds-10.shader_test
+[ 536/1164] pass        0.2s glsl-1.20/execution/array_bounds/glsl-array-bounds-11.shader_test
+[ 537/1164] pass        0.2s glsl-1.20/execution/array_bounds/glsl-array-bounds-12.shader_test
+[ 538/1164] pass        0.1s glsl-1.20/execution/array_bounds/glsl-array-bounds-13.shader_test
+[ 539/1164] pass        0.1s glsl-1.20/execution/clipping/fixed-clip-enables.shader_test
+[ 540/1164] pass        0.2s glsl-1.20/execution/clipping/vs-clip-vertex-const-accept.shader_test
+[ 541/1164] pass        0.2s glsl-1.20/execution/clipping/vs-clip-vertex-const-reject.shader_test
+[ 542/1164] pass        0.1s glsl-1.20/execution/clipping/vs-clip-vertex-different-from-position.shader_test
+[ 543/1164] pass        0.1s glsl-1.20/execution/clipping/vs-clip-vertex-enables.shader_test
+[ 544/1164] pass        0.1s glsl-1.20/execution/clipping/vs-clip-vertex-equal-to-position.shader_test
+[ 545/1164] pass        0.1s glsl-1.20/execution/clipping/vs-clip-vertex-homogeneity.shader_test
+[ 546/1164] pass        0.1s glsl-1.20/execution/clipping/vs-clip-vertex-primitives.shader_test
+[ 547/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-abs.shader_test
+[ 548/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-acos.shader_test
+[ 549/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-all.shader_test
+[ 550/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-any.shader_test
+[ 551/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-asin.shader_test
+[ 552/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-atan.shader_test
+[ 553/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-ceil.shader_test
+[ 554/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-clamp.shader_test
+[ 555/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-cos.shader_test
+[ 556/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-cross.shader_test
+[ 557/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-degrees.shader_test
+[ 558/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-derivatives.shader_test
+[ 559/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-distance.shader_test
+[ 560/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-dot.shader_test
+[ 561/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-equal-bool.shader_test
+[ 562/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-equal.shader_test
+[ 563/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-exp.shader_test
+[ 564/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-exp2.shader_test
+[ 565/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-faceforward.shader_test
+[ 566/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-floor.shader_test
+[ 567/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-fract.shader_test
+[ 568/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-greaterThan.shader_test
+[ 569/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-greaterThanEqual.shader_test
+[ 570/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-inversesqrt.shader_test
+[ 571/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-length.shader_test
+[ 572/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-lessThan.shader_test
+[ 573/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-lessThanEqual.shader_test
+[ 574/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-log.shader_test
+[ 575/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-log2.shader_test
+[ 576/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-matrixCompMult.shader_test
+[ 577/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-max.shader_test
+[ 578/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-min.shader_test
+[ 579/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-mix.shader_test
+[ 580/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-mod.shader_test
+[ 581/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-normalize.shader_test
+[ 582/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-not.shader_test
+[ 583/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-outerProduct.shader_test
+[ 584/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-pow.shader_test
+[ 585/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-radians.shader_test
+[ 586/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-reflect.shader_test
+[ 587/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-refract.shader_test
+[ 588/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-sign.shader_test
+[ 589/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-sin.shader_test
+[ 590/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-smoothstep.shader_test
+[ 591/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-sqrt.shader_test
+[ 592/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-step.shader_test
+[ 593/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-tan.shader_test
+[ 594/1164] pass        0.2s glsl-1.20/execution/const-builtin/glsl-const-builtin-transpose.shader_test
+[ 595/1164] pass        0.2s glsl-1.20/execution/dead-code-break-interaction.shader_test
+[ 596/1164] pass        0.2s glsl-1.20/execution/fs-array-deref-then-write.shader_test
+[ 597/1164] pass        0.2s glsl-1.20/execution/fs-assign-varied-struct.shader_test
+[ 598/1164] pass        0.2s glsl-1.20/execution/fs-const-array-of-struct-of-array.shader_test
+[ 599/1164] pass        0.2s glsl-1.20/execution/fs-const-array-of-struct.shader_test
+[ 600/1164] pass        0.2s glsl-1.20/execution/fs-deref-array-of-matrix-element.shader_test
+[ 601/1164] pass        0.2s glsl-1.20/execution/fs-deref-literal-array-of-structs-vec4-member.shader_test
+[ 602/1164] pass        0.2s glsl-1.20/execution/fs-deref-literal-array-of-structs-with-multiple-members-large-array.shader_test
+[ 603/1164] pass        0.2s glsl-1.20/execution/fs-deref-literal-array-of-structs-with-multiple-members.shader_test
+[ 604/1164] pass        0.2s glsl-1.20/execution/fs-deref-literal-array-of-structs.shader_test
+[ 605/1164] pass        0.2s glsl-1.20/execution/fs-do-while-scope.shader_test
+[ 606/1164] pass        0.2s glsl-1.20/execution/fs-function-inout-array-of-structs.shader_test
+[ 607/1164] pass        0.2s glsl-1.20/execution/fs-mix-1.0.shader_test
+[ 608/1164] pass        0.2s glsl-1.20/execution/fs-nan-builtin-max.shader_test
+[ 609/1164] pass        0.2s glsl-1.20/execution/fs-nan-builtin-min.shader_test
+[ 610/1164] pass        0.2s glsl-1.20/execution/fs-notEqual-const-of-const-bvec3.shader_test
+[ 611/1164] pass        0.2s glsl-1.20/execution/fs-notEqual-const-of-const-vec3.shader_test
+[ 612/1164] pass        0.2s glsl-1.20/execution/fs-vec4-const-array-indirect-access-004-elements.shader_test
+[ 613/1164] pass        0.2s glsl-1.20/execution/fs-vec4-const-array-indirect-access-008-elements.shader_test
+[ 614/1164] pass        0.2s glsl-1.20/execution/fs-vec4-const-array-indirect-access-016-elements.shader_test
+[ 615/1164] pass        0.2s glsl-1.20/execution/fs-vec4-const-array-indirect-access-032-elements.shader_test
+[ 616/1164] pass        0.2s glsl-1.20/execution/fs-vec4-const-array-indirect-access-048-elements.shader_test
+[ 617/1164] pass        0.2s glsl-1.20/execution/fs-vec4-const-array-indirect-access-064-elements.shader_test
+[ 618/1164] pass        0.2s glsl-1.20/execution/fs-vec4-const-array-indirect-access-128-elements.shader_test
+[ 619/1164] pass        0.3s glsl-1.20/execution/fs-vec4-const-array-indirect-access-256-elements.shader_test
+[ 620/1164] pass        0.2s glsl-1.20/execution/function-match-exact-match.shader_test
+[ 621/1164] pass        0.2s glsl-1.20/execution/glsl-array-compare-02.shader_test
+[ 622/1164] pass        0.2s glsl-1.20/execution/glsl-array-compare.shader_test
+[ 623/1164] pass        0.1s glsl-1.20/execution/glsl-array-length.shader_test
+[ 624/1164] pass        0.1s glsl-1.20/execution/glsl-array-uniform-length.shader_test
+[ 625/1164] pass        0.2s glsl-1.20/execution/glsl-array-uniform.shader_test
+[ 626/1164] pass        0.1s glsl-1.20/execution/glsl-array-varying-01.shader_test
+[ 627/1164] pass        0.2s glsl-1.20/execution/glsl-complex-subscript.shader_test
+[ 628/1164] pass        0.2s glsl-1.20/execution/glsl-const-folding-01.shader_test
+[ 629/1164] pass        0.2s glsl-1.20/execution/glsl-const-initializer-02.shader_test
+[ 630/1164] pass        0.1s glsl-1.20/execution/glsl-floating-constant-120.shader_test
+[ 631/1164] pass        0.2s glsl-1.20/execution/glsl-fs-array-redeclaration.shader_test
+[ 632/1164] pass        0.2s glsl-1.20/execution/glsl-fs-f2b.shader_test
+[ 633/1164] pass        0.1s glsl-1.20/execution/glsl-fs-frontfacing-not.shader_test
+[ 634/1164] pass        0.1s glsl-1.20/execution/glsl-fs-frontfacing.shader_test
+[ 635/1164] pass        0.2s glsl-1.20/execution/glsl-fs-i2b.shader_test
+[ 636/1164] pass        0.2s glsl-1.20/execution/glsl-fs-implicit-array-size-03.shader_test
+[ 637/1164] pass        0.2s glsl-1.20/execution/glsl-fs-struct-equal.shader_test
+[ 638/1164] pass        0.2s glsl-1.20/execution/glsl-fs-struct-notequal.shader_test
+[ 639/1164] pass        0.1s glsl-1.20/execution/glsl-fs-uniform-array-3.shader_test
+[ 640/1164] pass        0.2s glsl-1.20/execution/glsl-fs-uniform-array-4.shader_test
+[ 641/1164] pass        0.1s glsl-1.20/execution/glsl-fs-varying-array.shader_test
+[ 642/1164] pass        0.1s glsl-1.20/execution/glsl-implicit-conversion-01.shader_test
+[ 643/1164] pass        0.2s glsl-1.20/execution/glsl-implicit-conversion-02.shader_test
+[ 644/1164] pass        0.1s glsl-1.20/execution/glsl-inexact-overloads.shader_test
+[ 645/1164] pass        0.2s glsl-1.20/execution/glsl-invariant-pragma.shader_test
+[ 646/1164] pass        0.1s glsl-1.20/execution/glsl-mat-from-int-ctor-01.shader_test
+[ 647/1164] pass        0.1s glsl-1.20/execution/glsl-mat-from-int-ctor-03.shader_test
+[ 648/1164] pass        0.2s glsl-1.20/execution/glsl-uniform-non-uniform-array-compare.shader_test
+[ 649/1164] pass        0.1s glsl-1.20/execution/glsl-uniform-struct.shader_test
+[ 650/1164] pass        0.2s glsl-1.20/execution/glsl-varying-mat3x2.shader_test
+[ 651/1164] pass        0.2s glsl-1.20/execution/glsl-vs-array-redeclaration.shader_test
+[ 652/1164] pass        0.1s glsl-1.20/execution/glsl-vs-arrays-3.shader_test
+[ 653/1164] pass        0.1s glsl-1.20/execution/glsl-vs-channel-overwrite-01.shader_test
+[ 654/1164] pass        0.1s glsl-1.20/execution/glsl-vs-channel-overwrite-02.shader_test
+[ 655/1164] pass        0.1s glsl-1.20/execution/glsl-vs-channel-overwrite-03.shader_test
+[ 656/1164] pass        0.1s glsl-1.20/execution/glsl-vs-channel-overwrite-04.shader_test
+[ 657/1164] pass        0.2s glsl-1.20/execution/glsl-vs-f2b.shader_test
+[ 658/1164] pass        0.1s glsl-1.20/execution/glsl-vs-varying-array.shader_test
+[ 659/1164] pass        0.2s glsl-1.20/execution/link-uniform-array-size.shader_test
+[ 660/1164] pass        0.2s glsl-1.20/execution/literal-varyings.shader_test
+[ 661/1164] pass        0.1s glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-1.shader_test
+[ 662/1164] pass        0.1s glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-2.shader_test
+[ 663/1164] pass        0.1s glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-3.shader_test
+[ 664/1164] pass        0.1s glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-4.shader_test
+[ 665/1164] pass        0.1s glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-5.shader_test
+[ 666/1164] pass        0.1s glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-6.shader_test
+[ 667/1164] pass        0.1s glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-7.shader_test
+[ 668/1164] pass        0.2s glsl-1.20/execution/out-parameter-indexing/fs-inout-index-two-level.shader_test
+[ 669/1164] pass        0.2s glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-float-array.shader_test
+[ 670/1164] pass        0.2s glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-mat2-col-array.shader_test
+[ 671/1164] pass        0.2s glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-mat2-col.shader_test
+[ 672/1164] pass        0.2s glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-mat2-row.shader_test
+[ 673/1164] pass        0.2s glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-vec4-array-element-array.shader_test
+[ 674/1164] pass        0.2s glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-vec4-array-element.shader_test
+[ 675/1164] pass        0.2s glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-vec4-array.shader_test
+[ 676/1164] pass        0.2s glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-vec4.shader_test
+[ 677/1164] pass        0.2s glsl-1.20/execution/out-parameter-indexing/vs-inout-vec4.shader_test
+[ 678/1164] pass        0.2s glsl-1.20/execution/out-parameter-indexing/vs-out-vec4.shader_test
+[ 679/1164] pass        0.2s glsl-1.20/execution/qualifiers/vs-out-conversion-int-int-float-to-float-float-float-return.shader_test
+[ 680/1164] pass        0.2s glsl-1.20/execution/qualifiers/vs-out-conversion-int-to-float-return.shader_test
+[ 681/1164] pass        0.2s glsl-1.20/execution/qualifiers/vs-out-conversion-int-to-float-vec4-index.shader_test
+[ 682/1164] pass        0.2s glsl-1.20/execution/qualifiers/vs-out-conversion-int-to-float.shader_test
+[ 683/1164] pass        0.2s glsl-1.20/execution/uniform-initializer/fs-structure-array.shader_test
+[ 684/1164] pass        0.2s glsl-1.20/execution/uniform-initializer/fs-structure.shader_test
+[ 685/1164] pass        0.1s glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-1.shader_test
+[ 686/1164] pass        0.1s glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-2.shader_test
+[ 687/1164] pass        0.1s glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-3.shader_test
+[ 688/1164] pass        0.2s glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-4.shader_test
+[ 689/1164] pass        0.1s glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-5.shader_test
+[ 690/1164] pass        0.2s glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-6.shader_test
+[ 691/1164] pass        0.2s glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-7.shader_test
+[ 692/1164] pass        0.2s glsl-1.20/execution/uniform-initializer/vs-structure-array.shader_test
+[ 693/1164] pass        0.2s glsl-1.20/execution/uniform-initializer/vs-structure.shader_test
+[ 694/1164] pass        0.1s glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-1.shader_test
+[ 695/1164] pass        0.1s glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-2.shader_test
+[ 696/1164] pass        0.1s glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-3.shader_test
+[ 697/1164] pass        0.1s glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-4.shader_test
+[ 698/1164] pass        0.1s glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-5.shader_test
+[ 699/1164] pass        0.1s glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-6.shader_test
+[ 700/1164] pass        0.1s glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-7.shader_test
+[ 701/1164] pass        0.2s glsl-1.20/execution/vs-all-equal-bool-array.shader_test
+[ 702/1164] pass        0.2s glsl-1.20/execution/vs-assign-varied-struct.shader_test
+[ 703/1164] pass        0.2s glsl-1.20/execution/vs-deref-literal-array-of-structs.shader_test
+[ 704/1164] pass        0.2s glsl-1.20/execution/vs-function-inout-array-self-assignment.shader_test
+[ 705/1164] pass        0.2s glsl-1.20/execution/vs-mix-as-condition.shader_test
+[ 706/1164] pass        0.2s glsl-1.20/execution/vs-nan-builtin-max.shader_test
+[ 707/1164] pass        0.2s glsl-1.20/execution/vs-nan-builtin-min.shader_test
+[ 708/1164] skip        0.1s clear-accum
+[ 709/1164] pass        0.1s fbo-fbo-1d
+[ 710/1164] pass        0.1s fbo-fbo-3d
+[ 711/1164] pass        0.1s fbo-fbo-alpha
+[ 712/1164] pass        0.5s fbo-fbo-alphatest-formats
+[ 713/1164] fail        0.1s fbo-fbo-alphatest-nocolor
+[ 714/1164] skip        0.1s fbo-fbo-alphatest-nocolor-ff
+[ 715/1164] skip        0.1s fbo-fbo-array
+[ 716/1164] pass        0.1s fbo-fbo-bind-renderbuffer
+[ 717/1164] skip        0.1s fbo-fbo-blending-format-quirks
+[ 718/1164] pass        0.6s fbo-fbo-blending-formats
+[ 719/1164] skip        0.1s fbo-fbo-blending-snorm
+[ 720/1164] pass        0.1s fbo-fbo-blit
+[ 721/1164] fail       27.2s fbo-fbo-blit-check-limits
+[ 722/1164] pass        0.1s fbo-fbo-blit-d24s8
+[ 723/1164] pass        0.1s fbo-fbo-blit-fence-reg
+[ 724/1164] pass        4.8s fbo-fbo-clear-formats
+[ 725/1164] pass        0.2s fbo-fbo-clearmipmap
+[ 726/1164] pass        0.6s fbo-fbo-colormask-formats
+[ 727/1164] pass        0.1s fbo-fbo-copypix
+[ 728/1164] skip        0.1s fbo-fbo-copyteximage
+[ 729/1164] pass        0.1s fbo-fbo-copyteximage-simple
+[ 730/1164] pass        0.1s fbo-fbo-cubemap
+[ 731/1164] skip        0.1s fbo-fbo-depth
+[ 732/1164] skip        0.1s fbo-fbo-depth-array
+[ 733/1164] gpulost     3.7s fbo-fbo-depth-sample-compare
+recovering: scripts/hw-gpu-up.sh recover > /dev/null 2>&1
+[ 734/1164] skip        0.1s fbo-fbo-depth-tex1d
+[ 735/1164] skip        0.1s fbo-fbo-depthstencil
+[ 736/1164] skip        0.1s fbo-fbo-depthtex
+[ 737/1164] pass        0.1s fbo-fbo-deriv
+[ 738/1164] skip        0.1s fbo-fbo-draw-buffers-blend
+[ 739/1164] skip        0.1s fbo-fbo-drawbuffers
+[ 740/1164] skip        0.1s fbo-fbo-drawbuffers-arbfp
+[ 741/1164] skip        0.1s fbo-fbo-drawbuffers-blend-add
+[ 742/1164] skip        0.1s fbo-fbo-drawbuffers-fragcolor
+[ 743/1164] skip        0.1s fbo-fbo-drawbuffers-maxtargets
+[ 744/1164] skip        0.1s fbo-fbo-drawbuffers2-blend
+[ 745/1164] skip        0.1s fbo-fbo-drawbuffers2-colormask
+[ 746/1164] pass        0.1s fbo-fbo-finish-deleted
+[ 747/1164] skip        0.1s fbo-fbo-float-nan
+[ 748/1164] pass        0.1s fbo-fbo-flushing
+[ 749/1164] pass        2.6s fbo-fbo-flushing-2
+[ 750/1164] noresult    0.1s fbo-fbo-fragcoord
+[ 751/1164] pass        0.2s fbo-fbo-fragcoord2
+[ 752/1164] pass        0.2s fbo-fbo-generatemipmap
+[ 753/1164] fail        0.1s fbo-fbo-generatemipmap-1d
+[ 754/1164] skip        0.1s fbo-fbo-generatemipmap-3d
+[ 755/1164] skip        0.1s fbo-fbo-generatemipmap-array
+[ 756/1164] skip        0.1s fbo-fbo-generatemipmap-cubemap
+[ 757/1164] fail        0.1s fbo-fbo-generatemipmap-filtering
+[ 758/1164] pass        5.0s fbo-fbo-generatemipmap-formats
+[ 759/1164] pass        0.1s fbo-fbo-generatemipmap-noimage
+[ 760/1164] pass        0.2s fbo-fbo-generatemipmap-nonsquare
+[ 761/1164] skip        0.1s fbo-fbo-generatemipmap-npot
+[ 762/1164] pass        0.2s fbo-fbo-generatemipmap-scissor
+[ 763/1164] skip        0.1s fbo-fbo-generatemipmap-swizzle
+[ 764/1164] pass        0.1s fbo-fbo-generatemipmap-viewport
+[ 765/1164] noexec      0.0s fbo-fbo-getframebufferattachmentparameter-01
+[ 766/1164] skip        0.1s fbo-fbo-gl_pointcoord
+[ 767/1164] skip        0.1s fbo-fbo-incomplete-invalid-texture
+[ 768/1164] pass        0.1s fbo-fbo-incomplete-texture-01
+[ 769/1164] pass        0.1s fbo-fbo-incomplete-texture-02
+[ 770/1164] pass        0.1s fbo-fbo-incomplete-texture-03
+[ 771/1164] pass        0.1s fbo-fbo-incomplete-texture-04
+[ 772/1164] skip        0.1s fbo-fbo-integer
+[ 773/1164] skip        0.1s fbo-fbo-integer-attachments
+[ 774/1164] pass        0.1s fbo-fbo-luminance-alpha
+[ 775/1164] pass        0.1s fbo-fbo-maxsize
+[ 776/1164] pass        4.6s fbo-fbo-mipmap-copypix
+[ 777/1164] skip        0.1s fbo-fbo-mrt-alphatest
+[ 778/1164] skip        0.1s fbo-fbo-mrt-new-bind
+[ 779/1164] pass        0.2s fbo-fbo-nodepth-test
+[ 780/1164] pass        0.2s fbo-fbo-nostencil-test
+[ 781/1164] noresult    0.1s fbo-fbo-pbo-readpixels-small
+[ 782/1164] pass        0.1s fbo-fbo-readdrawpix
+[ 783/1164] pass        0.2s fbo-fbo-readpixels
+[ 784/1164] fail        0.4s fbo-fbo-readpixels-depth-formats
+[ 785/1164] pass        0.5s fbo-fbo-scissor-bitmap
+[ 786/1164] pass        0.1s fbo-fbo-scissor-blit-fbo
+[ 787/1164] pass        0.1s fbo-fbo-scissor-blit-window
+[ 788/1164] skip        0.1s fbo-fbo-srgb
+[ 789/1164] skip        0.1s fbo-fbo-stencil
+[ 790/1164] pass        0.1s fbo-fbo-storage-completeness
+[ 791/1164] pass        0.5s fbo-fbo-storage-formats
+[ 792/1164] pass        0.1s fbo-fbo-sys-blit
+[ 793/1164] pass        0.1s fbo-fbo-sys-sub-blit
+[ 794/1164] pass        0.7s fbo-fbo-tex-rgbx
+[ 795/1164] pass        0.7s fbo-fbo-viewport
+[ 796/1164] pass        0.2s general-array-element-after-draw
+[ 797/1164] pass        0.2s general-array-stride
+[ 798/1164] skip        0.1s general-attribs
+[ 799/1164] skip        0.1s general-attribs-half-float
+[ 800/1164] skip        0.1s general-bgra-sec-color-pointer
+[ 801/1164] skip        0.1s general-bgra-vert-attrib-pointer
+[ 802/1164] skip        0.1s general-blendminmax
+[ 803/1164] pass        0.1s general-blendsquare
+[ 804/1164] pass        0.2s general-clear-accum
+[ 805/1164] skip        0.1s general-clear-varray-2.0
+[ 806/1164] skip        0.1s general-clearbuffer-depth-cs-probe
+[ 807/1164] pass        0.3s general-copy-pixels
+[ 808/1164] pass        0.5s general-degenerate-prims
+[ 809/1164] skip        0.1s general-depth-clamp-range
+[ 810/1164] pass        2.9s general-depth-clear-precision-check
+[ 811/1164] skip        0.1s general-depth-clear-with-copy
+[ 812/1164] skip        0.1s general-depth_clamp
+[ 813/1164] skip        0.1s general-depth_clamp_quirks
+[ 814/1164] pass        0.1s general-depthfunc
+[ 815/1164] pass        0.1s general-depthrange-clear
+[ 816/1164] pass        0.1s general-dlist-clear
+[ 817/1164] pass        0.1s general-dlist-color-material
+[ 818/1164] pass        0.1s general-dlist-fdo3129-01
+[ 819/1164] pass        0.1s general-dlist-fdo3129-02
+[ 820/1164] fail        0.1s general-dlist-fdo31590
+[ 821/1164] pass        0.1s general-draw-arrays-colormaterial
+[ 822/1164] pass        0.1s general-draw-batch
+[ 823/1164] pass        0.1s general-draw-elements
+[ 824/1164] pass        0.1s general-draw-elements-vs-inputs
+[ 825/1164] pass        0.1s general-draw-pixel-with-texture
+[ 826/1164] fail        9.6s general-draw-pixels
+[ 827/1164] pass        1.6s general-draw-sync
+[ 828/1164] pass        0.3s general-draw-vertices
+[ 829/1164] skip        0.1s general-draw-vertices-half-float
+[ 830/1164] pass        0.2s general-drawpix-z
+[ 831/1164] pass        0.1s general-early-z
+[ 832/1164] pass        0.1s general-fog-modes
+[ 833/1164] pass        0.1s general-fragment-center
+[ 834/1164] pass        0.1s general-framebuffer-srgb
+[ 835/1164] pass        0.1s general-getactiveattrib-110
+[ 836/1164] pass        0.1s general-getactiveattrib-120
+[ 837/1164] pass        0.1s general-geterror-inside-begin
+[ 838/1164] pass        0.1s general-geterror-invalid-enum
+[ 839/1164] skip        0.1s general-gl30basic
+[ 840/1164] pass        0.1s general-glinfo
+[ 841/1164] pass        0.3s general-hiz
+[ 842/1164] pass        0.1s general-idtech-extension-strings
+[ 843/1164] pass        0.1s general-infinite-spot-light
+[ 844/1164] pass        0.1s general-isbufferobj
+[ 845/1164] pass        0.1s general-line-aa-width
+[ 846/1164] pass        0.1s general-line-flat-clip-color
+[ 847/1164] pass        0.2s general-line-smooth-coverage
+[ 848/1164] fail        0.1s general-line-smooth-stipple
+[ 849/1164] pass        0.1s general-lineloop
+[ 850/1164] pass        0.1s general-linestipple
+[ 851/1164] pass       13.6s general-longprim
+[ 852/1164] pass        0.1s general-masked-clear
+[ 853/1164] pass        0.1s general-max-viewport-render
+[ 854/1164] fail        0.1s general-object-namespace-pollution-buffer-glBitmap
+[ 855/1164] fail        0.1s general-object-namespace-pollution-buffer-glClear
+[ 856/1164] fail        0.1s general-object-namespace-pollution-buffer-glCopyPixels
+[ 857/1164] fail        0.1s general-object-namespace-pollution-buffer-glCopyTexSubImage2D
+[ 858/1164] fail        0.1s general-object-namespace-pollution-buffer-glDrawPixels
+[ 859/1164] fail        0.1s general-object-namespace-pollution-buffer-glGetTexImage
+[ 860/1164] fail        0.1s general-object-namespace-pollution-buffer-glTexSubImage2D
+[ 861/1164] fail        0.1s general-object-namespace-pollution-framebuffer-glBitmap
+[ 862/1164] fail        0.1s general-object-namespace-pollution-framebuffer-glClear
+[ 863/1164] fail        0.1s general-object-namespace-pollution-framebuffer-glCopyPixels
+[ 864/1164] fail        0.1s general-object-namespace-pollution-framebuffer-glCopyTexSubImage2D
+[ 865/1164] fail        0.1s general-object-namespace-pollution-framebuffer-glDrawPixels
+[ 866/1164] fail        0.1s general-object-namespace-pollution-framebuffer-glGetTexImage
+[ 867/1164] fail        0.1s general-object-namespace-pollution-framebuffer-glTexSubImage2D
+[ 868/1164] fail        0.1s general-object-namespace-pollution-program-glBitmap
+[ 869/1164] fail        0.1s general-object-namespace-pollution-program-glClear
+[ 870/1164] fail        0.1s general-object-namespace-pollution-program-glCopyPixels
+[ 871/1164] fail        0.1s general-object-namespace-pollution-program-glCopyTexSubImage2D
+[ 872/1164] fail        0.1s general-object-namespace-pollution-program-glDrawPixels
+[ 873/1164] fail        0.1s general-object-namespace-pollution-program-glGetTexImage
+[ 874/1164] fail        0.1s general-object-namespace-pollution-program-glTexSubImage2D
+[ 875/1164] fail        0.1s general-object-namespace-pollution-renderbuffer-glBitmap
+[ 876/1164] fail        0.1s general-object-namespace-pollution-renderbuffer-glClear
+[ 877/1164] fail        0.1s general-object-namespace-pollution-renderbuffer-glCopyPixels
+[ 878/1164] fail        0.1s general-object-namespace-pollution-renderbuffer-glCopyTexSubImage2D
+[ 879/1164] fail        0.1s general-object-namespace-pollution-renderbuffer-glDrawPixels
+[ 880/1164] fail        0.1s general-object-namespace-pollution-renderbuffer-glGetTexImage
+[ 881/1164] fail        0.1s general-object-namespace-pollution-renderbuffer-glTexSubImage2D
+[ 882/1164] fail        0.1s general-object-namespace-pollution-texture-glBitmap
+[ 883/1164] fail        0.1s general-object-namespace-pollution-texture-glClear
+[ 884/1164] fail        0.1s general-object-namespace-pollution-texture-glCopyPixels
+[ 885/1164] fail        0.1s general-object-namespace-pollution-texture-glCopyTexSubImage2D
+[ 886/1164] fail        0.1s general-object-namespace-pollution-texture-glDrawPixels
+[ 887/1164] fail        0.1s general-object-namespace-pollution-texture-glGetTexImage
+[ 888/1164] fail        0.1s general-object-namespace-pollution-texture-glTexSubImage2D
+[ 889/1164] pass        0.1s general-occlusion-query-discard
+[ 890/1164] skip        0.1s general-oes-read-format
+[ 891/1164] pass        0.1s general-pbo-drawpixels
+[ 892/1164] skip        0.1s general-pbo-getteximage
+[ 893/1164] pass        0.1s general-pbo-read-argb8888
+[ 894/1164] pass        0.1s general-pbo-readpixels-small
+[ 895/1164] pass        0.1s general-pbo-teximage
+[ 896/1164] pass        0.1s general-pbo-teximage-tiling
+[ 897/1164] pass        0.1s general-pbo-teximage-tiling-2
+[ 898/1164] pass        0.1s general-point-line-no-cull
+[ 899/1164] pass        0.2s general-polygon-mode
+[ 900/1164] skip        0.1s general-polygon-mode-facing
+[ 901/1164] pass        0.1s general-polygon-mode-offset
+[ 902/1164] pass        0.1s general-polygon-offset
+[ 903/1164] pass        0.1s general-pos-array
+[ 904/1164] skip        0.1s general-provoking-vertex
+[ 905/1164] pass        0.1s general-push-pop-color-material
+[ 906/1164] pass        0.1s general-push-pop-texture-state
+[ 907/1164] pass        0.1s general-quad-invariance
+[ 908/1164] skip        0.1s general-rasterpos
+[ 909/1164] pass        0.1s general-read-front
+[ 910/1164] pass        0.6s general-readpix-z
+[ 911/1164] pass        0.1s general-roundmode-getintegerv
+[ 912/1164] pass        0.1s general-roundmode-pixelstore
+[ 913/1164] fail        0.1s general-select
+[ 914/1164] pass        0.1s general-stencil-drawpixels
+[ 915/1164] pass        0.1s general-stencil-twoside
+[ 916/1164] pass        0.1s general-stencil-wrap
+[ 917/1164] skip        0.1s general-sync_api
+[ 918/1164] skip        0.1s general-tc-renderpass-info
+[ 919/1164] skip        0.1s general-tex-errors
+[ 920/1164] pass        0.1s general-texgen
+[ 921/1164] pass        0.2s general-teximage-scale-bias
+[ 922/1164] pass        0.1s general-texunits
+[ 923/1164] skip        0.1s general-timer_query
+[ 924/1164] pass        0.1s general-triangle-guardband-viewport
+[ 925/1164] pass        0.1s general-two-sided-lighting
+[ 926/1164] noexec      0.0s general-two-sided-lighting-separate-specular
+[ 927/1164] pass        0.1s general-user-clip
+[ 928/1164] skip        0.1s general-vao-01
+[ 929/1164] skip        0.1s general-vao-02
+[ 930/1164] skip        0.1s general-vao-element-array-buffer
+[ 931/1164] pass        0.1s general-varray-disabled
+[ 932/1164] pass        0.1s general-vbo-bufferdata
+[ 933/1164] pass        0.1s general-vbo-map-remap
+[ 934/1164] pass        0.1s general-vbo-map-unsync
+[ 935/1164] pass        0.1s general-vbo-subdata-sync
+[ 936/1164] pass        0.1s general-vbo-subdata-zero
+[ 937/1164] skip        0.1s general-vertex-fallbacks
+[ 938/1164] skip        0.1s general-viewport-clamp
+[ 939/1164] pass        0.1s general-vs-point_size-zero
+[ 940/1164] pass        0.1s gl-1.0-attribs-push-pop
+[ 941/1164] pass        0.9s gl-1.0-begin-end-line-loop
+[ 942/1164] fail        7.7s gl-1.0-beginend-coverage
+[ 943/1164] skip        0.1s gl-1.0-bitmap-heart-dance
+[ 944/1164] pass        0.2s gl-1.0-bitmap-scissor-cache
+[ 945/1164] pass        0.2s gl-1.0-dlist-beginend
+[ 946/1164] pass        3.4s gl-1.0-dlist-bitmap
+[ 947/1164] pass        0.1s gl-1.0-dlist-materials
+[ 948/1164] pass        0.1s gl-1.0-dlist-shademodel
+[ 949/1164] pass        0.1s gl-1.0-drawbuffer-modes
+[ 950/1164] pass        0.1s gl-1.0-drawpixels-color-index
+[ 951/1164] pass        0.1s gl-1.0-drawpixels-depth-test
+[ 952/1164] pass        0.1s gl-1.0-drawpixels-stencil-test
+[ 953/1164] pass        0.1s gl-1.0-edgeflag
+[ 954/1164] pass        0.1s gl-1.0-edgeflag-const
+[ 955/1164] fail        0.1s gl-1.0-edgeflag-feedback
+[ 956/1164] pass        0.1s gl-1.0-edgeflag-quads
+[ 957/1164] pass        0.1s gl-1.0-empty-begin-end-clause
+[ 958/1164] pass        0.1s gl-1.0-fog-linear-floor
+[ 959/1164] pass        0.1s gl-1.0-fpexceptions
+[ 960/1164] pass        2.5s gl-1.0-front-back-interleave
+[ 961/1164] pass        0.1s gl-1.0-front-invalidate-back
+[ 962/1164] skip        0.4s gl-1.0-logicop
+[ 963/1164] pass        0.1s gl-1.0-long-dlist
+[ 964/1164] pass       10.7s gl-1.0-long-line-loop
+[ 965/1164] pass        0.1s gl-1.0-no-op-paths
+[ 966/1164] pass        0.1s gl-1.0-polygon-line-aa
+[ 967/1164] pass        0.1s gl-1.0-push-no-attribs
+[ 968/1164] pass        0.1s gl-1.0-rastercolor
+[ 969/1164] pass        0.3s gl-1.0-read-cache-stress-test
+[ 970/1164] pass        1.1s gl-1.0-read-front-after-swap
+[ 971/1164] pass       12.2s gl-1.0-readpix
+[ 972/1164] pass        0.3s gl-1.0-readpixels-oob
+[ 973/1164] skip        0.1s gl-1.0-rendermode-feedback
+[ 974/1164] pass        0.3s gl-1.0-scissor-bitmap
+[ 975/1164] pass        0.1s gl-1.0-scissor-clear
+[ 976/1164] pass        0.1s gl-1.0-scissor-copypixels
+[ 977/1164] pass        0.1s gl-1.0-scissor-depth-clear
+[ 978/1164] pass        0.1s gl-1.0-scissor-depth-clear-negative-xy
+[ 979/1164] pass        0.5s gl-1.0-scissor-many
+[ 980/1164] pass        0.1s gl-1.0-scissor-offscreen
+[ 981/1164] pass        2.2s gl-1.0-scissor-polygon
+[ 982/1164] pass        0.1s gl-1.0-scissor-stencil-clear
+[ 983/1164] pass        0.1s gl-1.0-simple-readbuffer
+[ 984/1164] pass        0.1s gl-1.0-spot-light
+[ 985/1164] pass        0.1s gl-1.0-swapbuffers-behavior
+[ 986/1164] pass        0.1s gl-1.0-texgen
+[ 987/1164] pass        0.1s gl-1.0-texture-matrix-push-pop
+[ 988/1164] pass        0.1s gl-1.0-textured-triangle
+[ 989/1164] pass        0.2s gl-1.0-user-clip-all-planes
+[ 990/1164] pass        0.1s gl-1.1-color-material-array
+[ 991/1164] noexec      0.0s gl-1.1-color-material-unused-normal-array
+[ 992/1164] pass        0.1s gl-1.1-draw-arrays-start
+[ 993/1164] pass        0.9s gl-1.1-drawarrays-vertex-count-varray-GL_POINTS
+[ 994/1164] pass        0.9s gl-1.1-drawarrays-vertex-count-vbo-GL_POINTS
+[ 995/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-varray-GL_LINE_LOOP
+[ 996/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-vbo-GL_LINE_LOOP
+[ 997/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-varray-GL_LINE_STRIP
+[ 998/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-vbo-GL_LINE_STRIP
+[ 999/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-varray-GL_LINES
+[1000/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-vbo-GL_LINES
+[1001/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-varray-GL_TRIANGLES
+[1002/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-vbo-GL_TRIANGLES
+[1003/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-varray-GL_TRIANGLE_STRIP
+[1004/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-vbo-GL_TRIANGLE_STRIP
+[1005/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-varray-GL_TRIANGLE_FAN
+[1006/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-vbo-GL_TRIANGLE_FAN
+[1007/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-varray-GL_QUADS
+[1008/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-vbo-GL_QUADS
+[1009/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-varray-GL_QUAD_STRIP
+[1010/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-vbo-GL_QUAD_STRIP
+[1011/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-varray-GL_POLYGON
+[1012/1164] pass        0.1s gl-1.1-drawarrays-vertex-count-vbo-GL_POLYGON
+[1013/1164] pass        0.2s gl-1.1-read-pixels-after-display-list
+[1014/1164] pass        0.1s gl-1.1-set-vertex-color-after-draw
+[1015/1164] pass        0.4s gl-1.1-xor
+[1016/1164] pass        0.1s gl-1.1-xor-copypixels
+[1017/1164] pass        0.1s gl-1.2-rescale-normal
+[1018/1164] pass        0.1s gl-1.2-texparameter-before-teximage
+[1019/1164] pass        0.1s gl-1.2-texture-base-level
+[1020/1164] pass        8.5s gl-1.3-alpha_to_coverage_nop
+[1021/1164] pass        9.2s gl-1.3-texture-env
+[1022/1164] pass        0.4s gl-1.4-dlist-multidrawarrays
+[1023/1164] pass        0.1s gl-1.4-multidrawarrays-errors
+[1024/1164] pass        9.4s gl-1.4-polygon-offset
+[1025/1164] noexec      0.0s gl-1.4-rgba-mipmap-texture-with-rgb-visual
+[1026/1164] pass        0.1s gl-1.4-tex1d-2dborder
+[1027/1164] skip        0.1s gl-1.5-gen-buffers-unique
+[1028/1164] pass        0.1s gl-1.5-get-array-attribs
+[1029/1164] pass        0.1s gl-1.5-normal3b3s-invariance
+[1030/1164] pass        0.3s gl-1.5-vertex-buffer-offsets
+[1031/1164] pass        0.1s gl-2.0-edgeflag
+[1032/1164] pass        0.1s gl-2.0-edgeflag-immediate
+[1033/1164] pass        0.1s gl-2.0-glsl-link-empty-prog
+[1034/1164] skip        0.1s gl-2.0-large-point-fs
+[1035/1164] pass        0.1s gl-2.0-reuse_fragment_shader
+[1036/1164] pass        0.1s gl-2.0-shader-materials
+[1037/1164] pass        0.1s gl-2.0-two-sided-stencil
+[1038/1164] pass        0.1s gl-2.0-vertex-attr-0
+[1039/1164] pass        0.2s gl-2.0-vertex-const-attr
+[1040/1164] pass        0.2s gl-2.0-vertex-program-two-side
+[1041/1164] pass        0.1s gl-2.0-vertexattribpointer
+[1042/1164] pass        0.5s gl-2.0-vertexattribpointer-size-3
+[1043/1164] noexec      0.0s gl-2.1-fbo-mrt-alphatest-no-buffer-zero-write
+[1044/1164] fail        0.3s gl-2.1-minmax
+[1045/1164] pass        0.6s gl-2.1-pbo
+[1046/1164] warn        0.2s gl-2.1-point-smooth
+[1047/1164] pass        0.1s gl-2.1-polygon-stipple-fs
+[1048/1164] pass        0.1s texturing-1-1-linear-texture
+[1049/1164] skip        0.1s texturing-array-depth-roundtrip
+[1050/1164] skip        0.1s texturing-array-texture
+[1051/1164] skip        0.1s texturing-bptc-compress-alpha
+[1052/1164] skip        0.1s texturing-bptc-float-modes
+[1053/1164] skip        0.1s texturing-bptc-modes
+[1054/1164] pass        1.6s texturing-copyteximage
+[1055/1164] pass        0.1s texturing-copyteximage-border
+[1056/1164] pass        0.2s texturing-copyteximage-clipping
+[1057/1164] pass        0.1s texturing-copytexsubimage
+[1058/1164] pass        0.1s texturing-crossbar
+[1059/1164] pass        0.3s texturing-cubemap
+[1060/1164] pass        0.1s texturing-cubemap-getteximage-pbo
+[1061/1164] pass        0.1s texturing-cubemap-mismatch
+[1062/1164] pass        0.1s texturing-cubemap-shader
+[1063/1164] skip        0.1s texturing-depth-cube-map
+[1064/1164] skip        0.1s texturing-depth-level-clamp
+[1065/1164] skip        0.1s texturing-depth-tex-compare
+[1066/1164] pass        0.1s texturing-depth-tex-modes-glsl
+[1067/1164] pass        0.1s texturing-fragment-and-vertex-texturing
+[1068/1164] skip        0.1s texturing-fxt1-teximage
+[1069/1164] skip        0.1s texturing-gen-compressed-teximage
+[1070/1164] skip        0.1s texturing-gen-nonzero-unit
+[1071/1164] skip        0.1s texturing-gen-teximage
+[1072/1164] skip        0.1s texturing-gen-texsubimage
+[1073/1164] skip        0.1s texturing-generatemipmap-base-change
+[1074/1164] skip        0.1s texturing-generatemipmap-cubemap
+[1075/1164] skip        0.1s texturing-getteximage-depth
+[1076/1164] pass        3.3s texturing-getteximage-formats
+[1077/1164] pass        0.1s texturing-getteximage-luminance
+[1078/1164] skip        0.1s texturing-getteximage-simple
+[1079/1164] pass        0.1s texturing-getteximage-targets-1D
+[1080/1164] pass        0.1s texturing-getteximage-targets-2D
+[1081/1164] pass        0.1s texturing-getteximage-targets-3D
+[1082/1164] skip        0.2s texturing-incomplete-cubemap
+[1083/1164] pass        0.1s texturing-incomplete-texture
+[1084/1164] skip        0.1s texturing-large-tex
+[1085/1164] pass        0.1s texturing-levelclamp
+[1086/1164] skip        0.1s texturing-lodbias
+[1087/1164] pass        0.1s texturing-lodclamp
+[1088/1164] pass        0.1s texturing-lodclamp-between
+[1089/1164] pass        0.2s texturing-lodclamp-between-max
+[1090/1164] pass        0.7s texturing-max-samplers
+[1091/1164] pass        1.9s texturing-max-texture-size
+[1092/1164] pass        0.1s texturing-max-texture-size-level
+[1093/1164] pass        0.1s texturing-mipmap-setup
+[1094/1164] pass        0.1s texturing-proxy-texture
+[1095/1164] skip        0.1s texturing-rg-draw-pixels
+[1096/1164] skip        0.1s texturing-s3tc-errors
+[1097/1164] skip        0.1s texturing-s3tc-targeted
+[1098/1164] skip        0.1s texturing-s3tc-teximage
+[1099/1164] skip        0.1s texturing-s3tc-texsubimage
+[1100/1164] skip        0.1s texturing-sampler-cube-shadow
+[1101/1164] pass        0.3s texturing-sized-texture-format-channels
+[1102/1164] timeout    30.0s texturing-streaming-texture-leak
+[1103/1164] pass        0.1s texturing-tex-border-1
+[1104/1164] skip        0.1s texturing-tex-miplevel-selection
+[1105/1164] pass        0.1s texturing-tex-skipped-unit
+[1106/1164] skip        0.1s texturing-tex-srgb
+[1107/1164] pass        0.3s texturing-tex-upside-down-miptree
+[1108/1164] pass        2.7s texturing-tex3d
+[1109/1164] pass        0.1s texturing-tex3d-depth1
+[1110/1164] fail        1.4s texturing-tex3d-maxsize
+[1111/1164] skip        0.1s texturing-tex3d-npot
+[1112/1164] skip        0.2s texturing-tex3d-over-1gb
+[1113/1164] skip        0.1s texturing-texdepth
+[1114/1164] skip        0.1s texturing-teximage-colors-GL_RGB
+[1115/1164] skip        0.1s texturing-teximage-colors-GL_R3_G3_B2
+[1116/1164] skip        0.1s texturing-teximage-colors-GL_RGB4
+[1117/1164] skip        0.1s texturing-teximage-colors-GL_RGB5
+[1118/1164] skip        0.1s texturing-teximage-colors-GL_RGB8
+[1119/1164] skip        0.1s texturing-teximage-colors-GL_SRGB8
+[1120/1164] skip        0.1s texturing-teximage-colors-GL_RGB10
+[1121/1164] skip        0.1s texturing-teximage-colors-GL_RGB12
+[1122/1164] skip        0.1s texturing-teximage-colors-GL_RGB16
+[1123/1164] skip        0.1s texturing-teximage-colors-GL_RGBA
+[1124/1164] skip        0.1s texturing-teximage-colors-GL_RGBA2
+[1125/1164] skip        0.1s texturing-teximage-colors-GL_RGBA4
+[1126/1164] skip        0.1s texturing-teximage-colors-GL_RGB5_A1
+[1127/1164] skip        0.1s texturing-teximage-colors-GL_RGBA8
+[1128/1164] skip        0.1s texturing-teximage-colors-GL_RGB10_A2
+[1129/1164] skip        0.1s texturing-teximage-colors-GL_SRGB8_ALPHA8
+[1130/1164] skip        0.1s texturing-teximage-colors-GL_RGBA12
+[1131/1164] skip        0.1s texturing-teximage-colors-GL_RGBA16
+[1132/1164] skip        0.1s texturing-teximage-colors-GL_ALPHA
+[1133/1164] skip        0.1s texturing-teximage-colors-GL_ALPHA4
+[1134/1164] skip        0.1s texturing-teximage-colors-GL_ALPHA8
+[1135/1164] skip        0.1s texturing-teximage-colors-GL_ALPHA12
+[1136/1164] skip        0.1s texturing-teximage-colors-GL_ALPHA16
+[1137/1164] skip        0.1s texturing-teximage-colors-GL_LUMINANCE
+[1138/1164] skip        0.1s texturing-teximage-colors-GL_LUMINANCE4
+[1139/1164] skip        0.1s texturing-teximage-colors-GL_LUMINANCE8
+[1140/1164] skip        0.1s texturing-teximage-colors-GL_SLUMINANCE8
+[1141/1164] skip        0.1s texturing-teximage-colors-GL_LUMINANCE12
+[1142/1164] skip        0.1s texturing-teximage-colors-GL_LUMINANCE16
+[1143/1164] skip        0.1s texturing-teximage-colors-GL_LUMINANCE_ALPHA
+[1144/1164] skip        0.1s texturing-teximage-colors-GL_LUMINANCE4_ALPHA4
+[1145/1164] skip        0.1s texturing-teximage-colors-GL_LUMINANCE6_ALPHA2
+[1146/1164] skip        0.1s texturing-teximage-colors-GL_LUMINANCE8_ALPHA8
+[1147/1164] skip        0.1s texturing-teximage-colors-GL_SLUMINANCE8_ALPHA8
+[1148/1164] skip        0.1s texturing-teximage-colors-GL_LUMINANCE12_ALPHA4
+[1149/1164] skip        0.1s texturing-teximage-colors-GL_LUMINANCE12_ALPHA12
+[1150/1164] skip        0.1s texturing-teximage-colors-GL_LUMINANCE16_ALPHA16
+[1151/1164] skip        0.1s texturing-teximage-errors
+[1152/1164] pass        0.1s texturing-texrect-many
+[1153/1164] pass        0.1s texturing-texredefine
+[1154/1164] timeout    30.0s texturing-texsubimage
+[1155/1164] skip        0.1s texturing-texsubimage-depth-formats
+[1156/1164] skip        0.1s texturing-texsubimage-row-length-bounds
+[1157/1164] skip        0.1s texturing-texsubimage-sync
+[1158/1164] pass        9.6s texturing-texsubimage-unpack
+[1159/1164] skip        0.1s texturing-texture-al
+[1160/1164] pass        0.3s texturing-texture-packed-formats
+[1161/1164] skip        0.1s texturing-texture-rg
+[1162/1164] skip        0.1s texturing-texwrap
+[1163/1164] skip        0.1s texturing-zero-tex-coord
+[1164/1164] fail        0.1s triangle-rasterization-overdraw
+SUMMARY: fail=51 gpulost=1 noexec=5 noresult=2 pass=954 skip=148 timeout=2 warn=1 total=1164

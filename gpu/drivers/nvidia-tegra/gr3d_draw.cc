@@ -9,6 +9,7 @@
 #include "drivers/nvidia-tegra/gr3d_draw.h"
 #include "common/mem.h"
 #include "drivers/nvidia-tegra/accel2d.h"
+#include "drivers/nvidia-tegra/gr3d_fallback.h"
 #include "drivers/nvidia-tegra/layout.h"
 #include "drivers/nvidia-tegra/prim_convert.h"
 
@@ -41,14 +42,6 @@ float ceil_f(float v) {
 }
 uint32_t clamp_px(float v, uint32_t hi) { return v <= 0.0f ? 0u : v >= static_cast<float>(hi) ? hi : static_cast<uint32_t>(v); }
 constexpr uint32_t minify(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1u; }
-
-const uint8_t* cbuf_cpu(const P::CBuf& c, uint32_t& bytes) {
-    bytes = c.bytes;
-    if (c.cpu) return c.cpu;
-    if (!c.mem.size) return bytes = 0, nullptr;
-    if (bytes > c.mem.size || !bytes) bytes = static_cast<uint32_t>(c.mem.size);
-    return g_gr3d.drv->cpu(c.mem.vram);
-}
 
 uint32_t compare_hw(abi::PipeCompare c) { return static_cast<uint32_t>(c) & 7u; } // GL order (tgr_3d.xml.h:88-95)
 
@@ -141,6 +134,7 @@ struct DrawCtx {
     uint32_t tex_iova[fp::kNumSamplers] = {};
     uint32_t units = 0;
     uint32_t base_instance = 0;
+    uint32_t pass_iova = 0; // vertices of a pass-through draw of the fallback
 };
 
 bool depth_test(const DrawCtx& c) { return c.has_depth && c.st->ds.depth_test; }
@@ -300,7 +294,8 @@ bool emit_attribs(Gr3d& g, Job& j, const DrawCtx& c, int64_t vertex_offset, uint
         uint32_t stride = vb.stride;
         if (vb.divisor) off += (uint64_t{c.base_instance} + instance / vb.divisor) * stride, stride = 0;
         else off += static_cast<uint64_t>(vertex_offset) * stride;
-        const uint32_t w[2] = {g.drv->iova(off), attrib_mode_val(type, comps, stride)};
+        const uint32_t iova = c.pass_iova ? c.pass_iova + static_cast<uint32_t>(off) : g.drv->iova(off);
+        const uint32_t w[2] = {iova, attrib_mode_val(type, comps, stride)};
         job_emit_regs(j, attrib_ptr(a.location), w, 2);
         bound |= 1u << a.location;
     }
@@ -507,6 +502,14 @@ bool attrib_format(PipeFmt f, uint32_t& type, uint32_t& comps) {
 
 uint64_t new_id(Gr3d& g) { return ++g.next_id; }
 
+const uint8_t* cbuf_cpu(const P::CBuf& c, uint32_t& bytes) {
+    bytes = c.bytes;
+    if (c.cpu) return c.cpu;
+    if (!c.mem.size) return bytes = 0, nullptr;
+    if (bytes > c.mem.size || !bytes) bytes = static_cast<uint32_t>(c.mem.size);
+    return g_gr3d.drv->cpu(c.mem.vram);
+}
+
 bool color_rt(const Driver& drv, const P::Surface& s, Rt& r) {
     r = {};
     if (s.samples > 1 || s.layers > 1 || !rt_format(s.fmt, s.tex_width != 0, r.hw, r.swizzle)) return false;
@@ -612,18 +615,18 @@ void build_key(const P::State& st, const ShaderObj& vs, const ShaderObj& fs, Pip
     key.flat_colors = (st.rs.flags & abi::kPipeRsFlatShade) != 0;
     key.two_side = (st.rs.flags & abi::kPipeRsTwoSide) != 0;
     key.point_smooth = (st.rs.flags & abi::kPipeRsPointSmooth) && prim == PipePrim::kPoints;
-    key.ucp_enables = static_cast<uint8_t>(st.rs.clip_mask);
     // discarding programs store depth and stencil themselves
-    if (fs.kills || key.ucp_enables) {
+    if (fs.kills) {
         const bool depth = st.zs.valid(), stencil = depth && P::fmt_has_stencil(st.zs.fmt);
         key.late_depth = depth && st.ds.depth_test && st.ds.depth_write;
         key.late_stencil = stencil && st.ds.stencil && (stencil_writes(st.ds.front) || stencil_writes(st.ds.back));
     }
 }
 
-Variant* fs_variant(Gr3d& g, const P::State& st, ShaderObj& fs, PipePrim prim, const char** why) {
+Variant* fs_variant(Gr3d& g, const P::State& st, ShaderObj& fs, PipePrim prim, const char** why, int16_t aaline) {
     fp::Key key;
     build_key(st, *obj(st.vs), fs, prim, key);
+    key.aaline = aaline;
     for (size_t i = 0; i < fs.variants.size(); ++i)
         if (fs.variants[i]->key == key) return fs.variants[i];
     if (!st.fs_ir) return *why = "no fragment IR", nullptr;
@@ -685,18 +688,15 @@ bool draw_supported(Gr3d& g, const P::State& st, const P::Draw& d, const char** 
     if (!vs->ok) return *why = vs->why ? vs->why : "vertex program", false;
     if (st.so.nbuf || (st.rs.flags & abi::kPipeRsDiscard)) return *why = "stream output", false;
     if (st.views > 1) return *why = "viewports", false;
-    if (st.rs.flags & (abi::kPipeRsLineStipple | abi::kPipeRsPolyStipple)) return *why = "stipple", false;
-    if (st.rs.flags & abi::kPipeRsLineSmooth) return *why = "smooth lines", false;
+    if (st.rs.flags & abi::kPipeRsPolyStipple) return *why = "polygon stipple", false;
     if (target_samples(st) > 1) return *why = "multisample", false;
     if (st.gfx_stores) return *why = "storage", false;
     if (st.ds.bounds) return *why = "depth bounds", false;
     if (d.prim > PipePrim::kPolygon) return *why = "primitive", val = static_cast<uint32_t>(d.prim), false;
-    // clip distances: the program discards on the exported distances
-    if (st.rs.clip_mask) {
-        bool exported = false;
-        for (size_t e = 0; e < vs->vp.exports.size(); ++e) exported |= vs->vp.exports[e].sem == S::Sem::kClipDist;
-        if (!exported || st.rs.clip_mask > 0xffu) return *why = "clip planes", false;
-    }
+    // line stipple, smooth lines, clip planes and the polygon modes the conversion does not handle: on the CPU
+    const bool cpu = fallback_needed(st, d);
+    if (cpu && (!st.vs_ir || !st.fs_ir)) return *why = "fallback IR", false;
+    if (st.rs.clip_mask > 0xffu) return *why = "clip planes", false;
     // the program applies logic ops to 8 bit unorm targets; float targets ignore them (GL 4.6 "Logical Operation")
     const bool logic = st.blend[0].logic && st.blend[0].logic_op != abi::PipeLogicOp::kCopy;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
@@ -704,21 +704,13 @@ bool draw_supported(Gr3d& g, const P::State& st, const P::Draw& d, const char** 
         if (logic && st.color[i].valid() && !logic_target(st.color[i].fmt)) return *why = "logic op format", false;
         if (b.dual_source()) return *why = "dual source blend", false;
     }
-    if (tri_prim(d.prim)) {
-        const int fill = unfilled_mode(st.rs);
-        const bool any_unfilled = st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill;
-        if (any_unfilled && st.rs.cull != abi::PipeCull::kFrontAndBack) {
-            if (fill < 0 || st.rs.cull != abi::PipeCull::kNone) return *why = "polygon modes", false;
-            if (fill != static_cast<int>(abi::PipePolyMode::kFill) && (st.rs.flags & abi::kPipeRsFlatShade))
-                return *why = "flat unfilled polygons", false;
-        }
-    }
+    // the fallback fetches the attributes on the CPU
     for (uint32_t i = 0; i < st.nattrib; ++i) {
         uint32_t t, c;
-        if (st.attrib[i].location < vp::kAttribs && (vs->vp.attribs >> st.attrib[i].location & 1u) &&
-            !attrib_format(st.attrib[i].fmt, t, c))
+        const bool used = st.attrib[i].location < vp::kAttribs && (vs->vp.attribs >> st.attrib[i].location & 1u);
+        if (used && !(cpu ? P::fmt_is_vertex(st.attrib[i].fmt) : attrib_format(st.attrib[i].fmt, t, c)))
             return *why = "attribute format", val = static_cast<uint32_t>(st.attrib[i].fmt), false;
-        if (st.vb[st.attrib[i].slot].stride > kMaxAttribStride) return *why = "attribute stride", false;
+        if (!cpu && st.vb[st.attrib[i].slot].stride > kMaxAttribStride) return *why = "attribute stride", false;
     }
     for (uint32_t u = fp::kNumSamplers; u < P::kMaxUnits; ++u)
         if (st.tex[1][u].bound()) return *why = "texture unit", val = u, false;
@@ -736,17 +728,18 @@ bool draw_supported(Gr3d& g, const P::State& st, const P::Draw& d, const char** 
     return true;
 }
 
-bool draw(Gr3d& g, P::State& st, const P::Draw& d, const char** why) {
+bool draw(Gr3d& g, const P::State& st, const P::Draw& d, const char** why, const PassVerts* pass) {
     uint32_t val = 0;
     if (!d.supported && !draw_supported(g, st, d, why, val)) return false;
     if (!d.count || !d.instances) return true;
     // both faces culled: no triangle is drawn
     const bool tris = tri_prim(d.prim);
     if (tris && st.rs.cull == abi::PipeCull::kFrontAndBack) return true;
+    if (!pass && fallback_needed(st, d)) return fallback_draw(g, st, d, why);
     DrawCtx c;
     c.st = &st;
     c.vs = obj(st.vs);
-    c.fs = fs_variant(g, st, *obj(st.fs), d.prim, why);
+    c.fs = fs_variant(g, st, *obj(st.fs), d.prim, why, pass ? pass->aaline : int16_t{-1});
     c.base_instance = d.base_instance;
     if (!c.fs) return false;
     if (!c.fs->ok) return *why = c.fs->why ? c.fs->why : "fragment program", false;
@@ -843,6 +836,15 @@ bool draw(Gr3d& g, P::State& st, const P::Draw& d, const char** why) {
         for (uint32_t i = 0; i < total; ++i)
             for (uint32_t b = 0; b < out_size; ++b) cpu[i * out_size + b] = static_cast<uint8_t>(cv.idx[i] >> (8u * b));
     }
+    if (pass) {
+        uint8_t* cpu = nullptr;
+        const uint32_t words = pass->count * pass->stride;
+        if (!j.arena.alloc(dev, dev.gr3d, words * 4u, 64, cpu, c.pass_iova)) return *why = "vertex memory", false;
+        for (uint32_t i = 0; i < words; ++i) {
+            const uint32_t w = abi::cpu_to_le32(pass->words[i]);
+            __builtin_memcpy(cpu + i * 4u, &w, 4);
+        }
+    }
     for (uint32_t inst = 0; inst < d.instances && ok; ++inst) {
         bool state = false;
         ok = split(prim, total, [&](uint32_t at, uint32_t n) {
@@ -853,6 +855,7 @@ bool draw(Gr3d& g, P::State& st, const P::Draw& d, const char** why) {
             if (!j.open || j.s.room() < need + 8u || j.draws >= kMaxJobDraws) {
                 if (!start_job()) return false;
                 if (upload) j.arena.hold(index_iova);
+                if (pass) j.arena.hold(c.pass_iova);
             }
             if (emit || j.serial != serial) {
                 if (!emit_state(g, j, c, vo, inst)) return false;

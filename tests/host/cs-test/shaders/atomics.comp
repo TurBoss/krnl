@@ -1,0 +1,21 @@
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+#version 450
+layout(local_size_x = 8, local_size_y = 4) in;
+layout(std430, binding = 0) buffer C { uint count; int mn; int mx; uint orv; uint andv; uint xorv; uint swaps; uint xchg; uint grp[]; } c;
+shared uint local_count;
+void main() {
+    if (gl_LocalInvocationIndex == 0) local_count = 0;
+    barrier();
+    int id = int(gl_GlobalInvocationID.y * 32u + gl_GlobalInvocationID.x);
+    atomicAdd(c.count, 1u);
+    atomicMin(c.mn, 100 - id);
+    atomicMax(c.mx, id - 7);
+    atomicOr(c.orv, 1u << (uint(id) & 31u));
+    atomicAnd(c.andv, ~(1u << (uint(id) & 15u)));
+    atomicXor(c.xorv, uint(id));
+    if (atomicCompSwap(c.swaps, 0u, uint(id) + 1u) == 0u) atomicExchange(c.xchg, 77u);
+    uint before = atomicAdd(local_count, 2u);
+    barrier();
+    if (gl_LocalInvocationIndex == 0) c.grp[gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x] = local_count + before;
+}

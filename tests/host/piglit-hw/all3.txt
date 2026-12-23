@@ -1,0 +1,1167 @@
+# Shader and GL 1.x Piglit selection, as run for full13.out
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+tests/shaders/glsl-predication-on-large-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/shaders/glsl-predication-on-large-array.shader_test -auto
+tests/shaders/ssa/fs-lost-copy-problem.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/shaders/ssa/fs-lost-copy-problem.shader_test -auto
+tests/shaders/ssa/fs-swap-problem.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/shaders/ssa/fs-swap-problem.shader_test -auto
+tests/shaders/ssa/fs-while-loop-rotate-value.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/shaders/ssa/fs-while-loop-rotate-value.shader_test -auto
+tests/shaders/vbo/vbo-generic-float.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/shaders/vbo/vbo-generic-float.shader_test -auto
+tests/shaders/vbo/vbo-generic-int.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/shaders/vbo/vbo-generic-int.shader_test -auto
+tests/shaders/vbo/vbo-generic-uint.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/shaders/vbo/vbo-generic-uint.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-add-add-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-add-add-1.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-add-add-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-add-add-2.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-add-add-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-add-add-3.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-add-add-4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-add-add-4.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-add-sub-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-add-sub-1.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-add-sub-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-add-sub-2.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-add-zero-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-add-zero-2.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-add-zero.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-add-zero.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-div-one-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-div-one-2.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-div-one.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-div-one.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-logicand-false-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-logicand-false-2.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-logicand-false.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-logicand-false.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-logicand-true-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-logicand-true-2.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-logicand-true.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-logicand-true.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-logicor-false-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-logicor-false-2.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-logicor-false.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-logicor-false.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-logicor-true-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-logicor-true-2.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-logicor-true.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-logicor-true.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-logicxor-false.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-logicxor-false.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-logicxor-true.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-logicxor-true.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-mul-mul-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-mul-mul-1.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-mul-one-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-mul-one-2.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-mul-one.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-mul-one.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-mul-zero.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-mul-zero.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-neg-neg.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-neg-neg.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-not-equals.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-not-equals.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-not-notequals.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-not-notequals.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-pow-two.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-pow-two.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-rcp-rcp.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-rcp-rcp.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-rcp-rsq.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-rcp-rsq.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-rcp-sqrt-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-rcp-sqrt-2.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-rcp-sqrt.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-rcp-sqrt.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-sub-sub-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-sub-sub-1.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-sub-zero-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-sub-zero-2.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-sub-zero-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-sub-zero-3.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-sub-zero-4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-sub-zero-4.shader_test -auto
+glsl-1.10/execution/algebraic/glsl-algebraic-sub-zero.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/algebraic/glsl-algebraic-sub-zero.shader_test -auto
+glsl-1.10/execution/and-operator-short-circuit.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/and-operator-short-circuit.shader_test -auto
+glsl-1.10/execution/built-in-constants.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/built-in-constants.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-abs-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-abs-01.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-abs-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-abs-02.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-abs-03.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-abs-03.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-abs-04.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-abs-04.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-abs-neg-with-intermediate.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-abs-neg-with-intermediate.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-abs-neg.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-abs-neg.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-all-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-all-01.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-all-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-all-02.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-any.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-any.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-asin.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-asin.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-atan-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-atan-1.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-atan-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-atan-2.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-atan-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-atan-3.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-ceil.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-ceil.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-clamp-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-clamp-1.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-clamp-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-clamp-2.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-clamp-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-clamp-3.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-clamp-4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-clamp-4.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-clamp-5.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-clamp-5.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-clamp-abs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-clamp-abs.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-clamp-neg.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-clamp-neg.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-cross-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-cross-2.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-cross-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-cross-3.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-cross.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-cross.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-dot-vec2-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-dot-vec2-2.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-dot-vec2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-dot-vec2.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-exp.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-exp.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-floor.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-floor.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-log.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-log.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-log2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-log2.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-max-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-max-2.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-max-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-max-3.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-max.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-max.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-min-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-min-2.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-min-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-min-3.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-min.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-min.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-mix-constant.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-mix-constant.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-mix.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-mix.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-mod.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-mod.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-neg-abs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-neg-abs.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-neg-dot.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-neg-dot.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-reflect.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-reflect.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-roundEven.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-roundEven.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-sign.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-sign.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-step.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-step.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-tan-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-tan-1.shader_test -auto
+glsl-1.10/execution/builtins/glsl-fs-tan-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-fs-tan-2.shader_test -auto
+glsl-1.10/execution/builtins/glsl-vs-abs-attribute.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-vs-abs-attribute.shader_test -auto
+glsl-1.10/execution/builtins/glsl-vs-abs-neg-with-intermediate.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-vs-abs-neg-with-intermediate.shader_test -auto
+glsl-1.10/execution/builtins/glsl-vs-abs-neg.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-vs-abs-neg.shader_test -auto
+glsl-1.10/execution/builtins/glsl-vs-all-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-vs-all-01.shader_test -auto
+glsl-1.10/execution/builtins/glsl-vs-all-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-vs-all-02.shader_test -auto
+glsl-1.10/execution/builtins/glsl-vs-clamp-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-vs-clamp-1.shader_test -auto
+glsl-1.10/execution/builtins/glsl-vs-cross-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-vs-cross-2.shader_test -auto
+glsl-1.10/execution/builtins/glsl-vs-cross-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-vs-cross-3.shader_test -auto
+glsl-1.10/execution/builtins/glsl-vs-cross.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-vs-cross.shader_test -auto
+glsl-1.10/execution/builtins/glsl-vs-masked-cos.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-vs-masked-cos.shader_test -auto
+glsl-1.10/execution/builtins/glsl-vs-masked-dot.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-vs-masked-dot.shader_test -auto
+glsl-1.10/execution/builtins/glsl-vs-neg-abs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/builtins/glsl-vs-neg-abs.shader_test -auto
+glsl-1.10/execution/chained-assignment.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/chained-assignment.shader_test -auto
+glsl-1.10/execution/cmod-cmp-to-add-e.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/cmod-cmp-to-add-e.shader_test -auto
+glsl-1.10/execution/cmod-cmp-to-add-g.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/cmod-cmp-to-add-g.shader_test -auto
+glsl-1.10/execution/cmod-cmp-to-add-ge.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/cmod-cmp-to-add-ge.shader_test -auto
+glsl-1.10/execution/cmod-cmp-to-add-l.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/cmod-cmp-to-add-l.shader_test -auto
+glsl-1.10/execution/cmod-cmp-to-add-le.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/cmod-cmp-to-add-le.shader_test -auto
+glsl-1.10/execution/cmod-cmp-to-add-ne.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/cmod-cmp-to-add-ne.shader_test -auto
+glsl-1.10/execution/color-interp-smooth-shademodel-flat.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/color-interp-smooth-shademodel-flat.shader_test -auto
+glsl-1.10/execution/comparision-vec4-mixed-arithmetic-input.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/comparision-vec4-mixed-arithmetic-input.shader_test -auto
+glsl-1.10/execution/copy-propagation/glsl-copy-propagation-if-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/copy-propagation/glsl-copy-propagation-if-1.shader_test -auto
+glsl-1.10/execution/copy-propagation/glsl-copy-propagation-if-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/copy-propagation/glsl-copy-propagation-if-2.shader_test -auto
+glsl-1.10/execution/copy-propagation/glsl-copy-propagation-if-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/copy-propagation/glsl-copy-propagation-if-3.shader_test -auto
+glsl-1.10/execution/copy-propagation/glsl-copy-propagation-loop-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/copy-propagation/glsl-copy-propagation-loop-1.shader_test -auto
+glsl-1.10/execution/copy-propagation/glsl-copy-propagation-loop-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/copy-propagation/glsl-copy-propagation-loop-2.shader_test -auto
+glsl-1.10/execution/copy-propagation/glsl-copy-propagation-self-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/copy-propagation/glsl-copy-propagation-self-1.shader_test -auto
+glsl-1.10/execution/copy-propagation/glsl-copy-propagation-self-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/copy-propagation/glsl-copy-propagation-self-2.shader_test -auto
+glsl-1.10/execution/copy-propagation/glsl-copy-propagation-vector-indexing.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/copy-propagation/glsl-copy-propagation-vector-indexing.shader_test -auto
+glsl-1.10/execution/copy-propagation/glsl-fs-copy-propagation-texcoords-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/copy-propagation/glsl-fs-copy-propagation-texcoords-1.shader_test -auto
+glsl-1.10/execution/copy-propagation/glsl-fs-copy-propagation-texcoords-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/copy-propagation/glsl-fs-copy-propagation-texcoords-2.shader_test -auto
+glsl-1.10/execution/copy-propagation/glsl-fs-double-negative-copy-propagation.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/copy-propagation/glsl-fs-double-negative-copy-propagation.shader_test -auto
+glsl-1.10/execution/copy-propagation/glsl-vs-copy-propagation-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/copy-propagation/glsl-vs-copy-propagation-1.shader_test -auto
+glsl-1.10/execution/copy-propagation/glsl-vs-double-negative-copy-propagation.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/copy-propagation/glsl-vs-double-negative-copy-propagation.shader_test -auto
+glsl-1.10/execution/dependency-hints/exp2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/dependency-hints/exp2.shader_test -auto
+glsl-1.10/execution/derivatives/glsl-derivs-abs-sign.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/derivatives/glsl-derivs-abs-sign.shader_test -auto
+glsl-1.10/execution/derivatives/glsl-derivs-abs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/derivatives/glsl-derivs-abs.shader_test -auto
+glsl-1.10/execution/derivatives/glsl-derivs-sign.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/derivatives/glsl-derivs-sign.shader_test -auto
+glsl-1.10/execution/derivatives/glsl-derivs-swizzle.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/derivatives/glsl-derivs-swizzle.shader_test -auto
+glsl-1.10/execution/derivatives/glsl-derivs-varyings.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/derivatives/glsl-derivs-varyings.shader_test -auto
+glsl-1.10/execution/discard/glsl-fs-discard-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/discard/glsl-fs-discard-01.shader_test -auto
+glsl-1.10/execution/discard/glsl-fs-discard-03.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/discard/glsl-fs-discard-03.shader_test -auto
+glsl-1.10/execution/discard/glsl-fs-discard-04.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/discard/glsl-fs-discard-04.shader_test -auto
+glsl-1.10/execution/discard/glsl-fs-if-texture2d-discard.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/discard/glsl-fs-if-texture2d-discard.shader_test -auto
+glsl-1.10/execution/fragcoord_w.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fragcoord_w.shader_test -auto
+glsl-1.10/execution/fs-bool-less-compare-false.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-bool-less-compare-false.shader_test -auto
+glsl-1.10/execution/fs-bool-less-compare-true.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-bool-less-compare-true.shader_test -auto
+glsl-1.10/execution/fs-dfdx-accuracy.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-dfdx-accuracy.shader_test -auto
+glsl-1.10/execution/fs-dfdy-accuracy.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-dfdy-accuracy.shader_test -auto
+glsl-1.10/execution/fs-discard-deep-branch.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-discard-deep-branch.shader_test -auto
+glsl-1.10/execution/fs-equal-of-expression.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-equal-of-expression.shader_test -auto
+glsl-1.10/execution/fs-frontfacing-ternary-0.0-neg-1.0.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-frontfacing-ternary-0.0-neg-1.0.shader_test -auto
+glsl-1.10/execution/fs-frontfacing-ternary-1-neg-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-frontfacing-ternary-1-neg-1.shader_test -auto
+glsl-1.10/execution/fs-frontfacing-ternary-1.0-neg-1.0.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-frontfacing-ternary-1.0-neg-1.0.shader_test -auto
+glsl-1.10/execution/fs-frontfacing-ternary-neg-1.0-1.0-alt.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-frontfacing-ternary-neg-1.0-1.0-alt.shader_test -auto
+glsl-1.10/execution/fs-frontfacing-ternary-neg-1.0-1.0.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-frontfacing-ternary-neg-1.0-1.0.shader_test -auto
+glsl-1.10/execution/fs-frontfacing-ternary-vec4-neg-1.0-1.0.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-frontfacing-ternary-vec4-neg-1.0-1.0.shader_test -auto
+glsl-1.10/execution/fs-loop-bounds-unrolled.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-loop-bounds-unrolled.shader_test -auto
+glsl-1.10/execution/fs-loop-return.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-loop-return.shader_test -auto
+glsl-1.10/execution/fs-max-max-max.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-max-max-max.shader_test -auto
+glsl-1.10/execution/fs-max-of-neg-min.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-max-of-neg-min.shader_test -auto
+glsl-1.10/execution/fs-min-min-min.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-min-min-min.shader_test -auto
+glsl-1.10/execution/fs-min-of-neg-max.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-min-of-neg-max.shader_test -auto
+glsl-1.10/execution/fs-nested-loop-unrolled-with-return.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-nested-loop-unrolled-with-return.shader_test -auto
+glsl-1.10/execution/fs-nested-return-in-loop-nested_in_if.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-nested-return-in-loop-nested_in_if.shader_test -auto
+glsl-1.10/execution/fs-notEqual-inline-function.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-notEqual-inline-function.shader_test -auto
+glsl-1.10/execution/fs-notEqual-of-expression.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-notEqual-of-expression.shader_test -auto
+glsl-1.10/execution/fs-op-assign-mult-ivec2-ivec2-overwrite.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-op-assign-mult-ivec2-ivec2-overwrite.shader_test -auto
+glsl-1.10/execution/fs-open-coded-mix-float.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-open-coded-mix-float.shader_test -auto
+glsl-1.10/execution/fs-open-coded-mix-int.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-open-coded-mix-int.shader_test -auto
+glsl-1.10/execution/fs-open-coded-mix-ivec.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-open-coded-mix-ivec.shader_test -auto
+glsl-1.10/execution/fs-saturate-exp2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-saturate-exp2.shader_test -auto
+glsl-1.10/execution/fs-saturate-pow.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-saturate-pow.shader_test -auto
+glsl-1.10/execution/fs-saturate-sqrt.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-saturate-sqrt.shader_test -auto
+glsl-1.10/execution/fs-sign-neg-abs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-sign-neg-abs.shader_test -auto
+glsl-1.10/execution/fs-sign-neg.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-sign-neg.shader_test -auto
+glsl-1.10/execution/fs-sign-times-abs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-sign-times-abs.shader_test -auto
+glsl-1.10/execution/fs-sign-times-neg-abs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-sign-times-neg-abs.shader_test -auto
+glsl-1.10/execution/fs-sign-times-neg.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-sign-times-neg.shader_test -auto
+glsl-1.10/execution/fs-sign-times-sign.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-sign-times-sign.shader_test -auto
+glsl-1.10/execution/fs-step.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-step.shader_test -auto
+glsl-1.10/execution/fs-texture-select.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-texture-select.shader_test -auto
+glsl-1.10/execution/fs-vector-indexing-kills-all-channels.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/fs-vector-indexing-kills-all-channels.shader_test -auto
+glsl-1.10/execution/function-calls/glsl-function-chain16-in-array-indirect.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/function-calls/glsl-function-chain16-in-array-indirect.shader_test -auto
+glsl-1.10/execution/function-calls/glsl-function-chain16-in-array-indirect2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/function-calls/glsl-function-chain16-in-array-indirect2.shader_test -auto
+glsl-1.10/execution/function-calls/glsl-function-chain16-in-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/function-calls/glsl-function-chain16-in-array.shader_test -auto
+glsl-1.10/execution/function-calls/glsl-function-chain16-in-array2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/function-calls/glsl-function-chain16-in-array2.shader_test -auto
+glsl-1.10/execution/function-calls/glsl-function-chain16-in-swizzle.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/function-calls/glsl-function-chain16-in-swizzle.shader_test -auto
+glsl-1.10/execution/function-calls/glsl-function-chain16-in.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/function-calls/glsl-function-chain16-in.shader_test -auto
+glsl-1.10/execution/function-calls/glsl-function-chain16-inout-swizzle.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/function-calls/glsl-function-chain16-inout-swizzle.shader_test -auto
+glsl-1.10/execution/function-calls/glsl-function-chain16-inout.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/function-calls/glsl-function-chain16-inout.shader_test -auto
+glsl-1.10/execution/function-calls/glsl-function-chain16-out-swizzle.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/function-calls/glsl-function-chain16-out-swizzle.shader_test -auto
+glsl-1.10/execution/function-calls/glsl-function-chain16-out.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/function-calls/glsl-function-chain16-out.shader_test -auto
+glsl-1.10/execution/gl_lightsource_indirect.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/gl_lightsource_indirect.shader_test -auto
+glsl-1.10/execution/global-initializer-function-call-2-shaders.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/global-initializer-function-call-2-shaders.shader_test -auto
+glsl-1.10/execution/global-initializer-function-call.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/global-initializer-function-call.shader_test -auto
+glsl-1.10/execution/global-vars-and-initializers-expression.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/global-vars-and-initializers-expression.shader_test -auto
+glsl-1.10/execution/global-vars-and-initializers.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/global-vars-and-initializers.shader_test -auto
+glsl-1.10/execution/glsl-clamp-vertex-color.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-clamp-vertex-color.shader_test -auto
+glsl-1.10/execution/glsl-const-initializer-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-const-initializer-01.shader_test -auto
+glsl-1.10/execution/glsl-const-initializer-03.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-const-initializer-03.shader_test -auto
+glsl-1.10/execution/glsl-constant-folding-call-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-constant-folding-call-1.shader_test -auto
+glsl-1.10/execution/glsl-deadcode-call.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-deadcode-call.shader_test -auto
+glsl-1.10/execution/glsl-deadcode-self-assign.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-deadcode-self-assign.shader_test -auto
+glsl-1.10/execution/glsl-deadcode-varying.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-deadcode-varying.shader_test -auto
+glsl-1.10/execution/glsl-fs-add-masked.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-add-masked.shader_test -auto
+glsl-1.10/execution/glsl-fs-conditional-output-write.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-conditional-output-write.shader_test -auto
+glsl-1.10/execution/glsl-fs-convolution-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-convolution-1.shader_test -auto
+glsl-1.10/execution/glsl-fs-convolution-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-convolution-2.shader_test -auto
+glsl-1.10/execution/glsl-fs-fragdata-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-fragdata-1.shader_test -auto
+glsl-1.10/execution/glsl-fs-fragdata-mrt-alpha-target.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-fragdata-mrt-alpha-target.shader_test -auto
+glsl-1.10/execution/glsl-fs-functions-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-functions-2.shader_test -auto
+glsl-1.10/execution/glsl-fs-functions-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-functions-3.shader_test -auto
+glsl-1.10/execution/glsl-fs-functions-4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-functions-4.shader_test -auto
+glsl-1.10/execution/glsl-fs-functions-5.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-functions-5.shader_test -auto
+glsl-1.10/execution/glsl-fs-functions-6.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-functions-6.shader_test -auto
+glsl-1.10/execution/glsl-fs-functions-samplers.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-functions-samplers.shader_test -auto
+glsl-1.10/execution/glsl-fs-if-greater-equal.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-if-greater-equal.shader_test -auto
+glsl-1.10/execution/glsl-fs-if-greater.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-if-greater.shader_test -auto
+glsl-1.10/execution/glsl-fs-if-less-equal.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-if-less-equal.shader_test -auto
+glsl-1.10/execution/glsl-fs-if-less.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-if-less.shader_test -auto
+glsl-1.10/execution/glsl-fs-if-nested-loop.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-if-nested-loop.shader_test -auto
+glsl-1.10/execution/glsl-fs-implicit-array-size-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-implicit-array-size-01.shader_test -auto
+glsl-1.10/execution/glsl-fs-implicit-array-size-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-implicit-array-size-02.shader_test -auto
+glsl-1.10/execution/glsl-fs-integer-multiplication.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-integer-multiplication.shader_test -auto
+glsl-1.10/execution/glsl-fs-ivec4-mat3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-ivec4-mat3.shader_test -auto
+glsl-1.10/execution/glsl-fs-loop-while-false-03.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-loop-while-false-03.shader_test -auto
+glsl-1.10/execution/glsl-fs-main-return-conditional.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-main-return-conditional.shader_test -auto
+glsl-1.10/execution/glsl-fs-main-return.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-main-return.shader_test -auto
+glsl-1.10/execution/glsl-fs-max-array-access-forward-declaration.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-max-array-access-forward-declaration.shader_test -auto
+glsl-1.10/execution/glsl-fs-max-array-access-function.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-max-array-access-function.shader_test -auto
+glsl-1.10/execution/glsl-fs-mov-masked.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-mov-masked.shader_test -auto
+glsl-1.10/execution/glsl-fs-multiple-builtins.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-multiple-builtins.shader_test -auto
+glsl-1.10/execution/glsl-fs-neg.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-neg.shader_test -auto
+glsl-1.10/execution/glsl-fs-normalmatrix.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-normalmatrix.shader_test -auto
+glsl-1.10/execution/glsl-fs-post-increment-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-post-increment-01.shader_test -auto
+glsl-1.10/execution/glsl-fs-statevar-call.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-statevar-call.shader_test -auto
+glsl-1.10/execution/glsl-fs-swizzle-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-swizzle-1.shader_test -auto
+glsl-1.10/execution/glsl-fs-texture-uniforms-share-same-unit.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-texture-uniforms-share-same-unit.shader_test -auto
+glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-01.shader_test -auto
+glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-02.shader_test.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-02.shader_test.shader_test -auto
+glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-03.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-03.shader_test -auto
+glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-04.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-04.shader_test -auto
+glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-05.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-texture2d-mipmap-const-bias-05.shader_test -auto
+glsl-1.10/execution/glsl-fs-uniform-array-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-uniform-array-1.shader_test -auto
+glsl-1.10/execution/glsl-fs-uniform-array-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-uniform-array-2.shader_test -auto
+glsl-1.10/execution/glsl-fs-uniform-array-5.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-uniform-array-5.shader_test -auto
+glsl-1.10/execution/glsl-fs-uniform-array-6.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-uniform-array-6.shader_test -auto
+glsl-1.10/execution/glsl-fs-uniform-array-7.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-uniform-array-7.shader_test -auto
+glsl-1.10/execution/glsl-fs-uniform-bool-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-uniform-bool-1.shader_test -auto
+glsl-1.10/execution/glsl-fs-uniform-bool-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-uniform-bool-2.shader_test -auto
+glsl-1.10/execution/glsl-fs-uniform-indexed-by-swizzled-vec4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-uniform-indexed-by-swizzled-vec4.shader_test -auto
+glsl-1.10/execution/glsl-fs-uniform-sampler-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-uniform-sampler-array.shader_test -auto
+glsl-1.10/execution/glsl-fs-vec4-mat2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-vec4-mat2.shader_test -auto
+glsl-1.10/execution/glsl-fs-vec4-mat3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-vec4-mat3.shader_test -auto
+glsl-1.10/execution/glsl-fs-vec4-operator-equal.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-vec4-operator-equal.shader_test -auto
+glsl-1.10/execution/glsl-fs-vec4-operator-notequal.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-fs-vec4-operator-notequal.shader_test -auto
+glsl-1.10/execution/glsl-function-prototype.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-function-prototype.shader_test -auto
+glsl-1.10/execution/glsl-gnome-shell-dim-window.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-gnome-shell-dim-window.shader_test -auto
+glsl-1.10/execution/glsl-if-assign-call.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-if-assign-call.shader_test -auto
+glsl-1.10/execution/glsl-inout-struct-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-inout-struct-01.shader_test -auto
+glsl-1.10/execution/glsl-inout-struct-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-inout-struct-02.shader_test -auto
+glsl-1.10/execution/glsl-mat-110.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-mat-110.shader_test -auto
+glsl-1.10/execution/glsl-mat-from-int-ctor-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-mat-from-int-ctor-02.shader_test -auto
+glsl-1.10/execution/glsl-mat-from-vec-ctor-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-mat-from-vec-ctor-01.shader_test -auto
+glsl-1.10/execution/glsl-mat-mul-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-mat-mul-1.shader_test -auto
+glsl-1.10/execution/glsl-octal.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-octal.shader_test -auto
+glsl-1.10/execution/glsl-opt-0-cmp-xy.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-opt-0-cmp-xy.shader_test -auto
+glsl-1.10/execution/glsl-opt-xy-cmp-0.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-opt-xy-cmp-0.shader_test -auto
+glsl-1.10/execution/glsl-override-builtin-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-override-builtin-2.shader_test -auto
+glsl-1.10/execution/glsl-override-builtin.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-override-builtin.shader_test -auto
+glsl-1.10/execution/glsl-pp-elif-no-expression-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-pp-elif-no-expression-1.shader_test -auto
+glsl-1.10/execution/glsl-precision-110.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-precision-110.shader_test -auto
+glsl-1.10/execution/glsl-sdl-sincos-accuracy.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-sdl-sincos-accuracy.shader_test -auto
+glsl-1.10/execution/glsl-struct-constructor-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-struct-constructor-01.shader_test -auto
+glsl-1.10/execution/glsl-texcoord-array-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-texcoord-array-2.shader_test -auto
+glsl-1.10/execution/glsl-varying-read.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-varying-read.shader_test -auto
+glsl-1.10/execution/glsl-vec-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vec-array.shader_test -auto
+glsl-1.10/execution/glsl-vs-arrays-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-arrays-2.shader_test -auto
+glsl-1.10/execution/glsl-vs-constructor-call.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-constructor-call.shader_test -auto
+glsl-1.10/execution/glsl-vs-deadcode-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-deadcode-1.shader_test -auto
+glsl-1.10/execution/glsl-vs-deadcode-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-deadcode-2.shader_test -auto
+glsl-1.10/execution/glsl-vs-dot-vec2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-dot-vec2.shader_test -auto
+glsl-1.10/execution/glsl-vs-ff-frag.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-ff-frag.shader_test -auto
+glsl-1.10/execution/glsl-vs-functions-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-functions-2.shader_test -auto
+glsl-1.10/execution/glsl-vs-functions-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-functions-3.shader_test -auto
+glsl-1.10/execution/glsl-vs-if-greater-equal.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-if-greater-equal.shader_test -auto
+glsl-1.10/execution/glsl-vs-if-greater.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-if-greater.shader_test -auto
+glsl-1.10/execution/glsl-vs-if-less-equal.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-if-less-equal.shader_test -auto
+glsl-1.10/execution/glsl-vs-if-less.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-if-less.shader_test -auto
+glsl-1.10/execution/glsl-vs-if-nested-loop.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-if-nested-loop.shader_test -auto
+glsl-1.10/execution/glsl-vs-if-nested.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-if-nested.shader_test -auto
+glsl-1.10/execution/glsl-vs-large-uniform-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-large-uniform-array.shader_test -auto
+glsl-1.10/execution/glsl-vs-main-return.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-main-return.shader_test -auto
+glsl-1.10/execution/glsl-vs-mat-add-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-mat-add-1.shader_test -auto
+glsl-1.10/execution/glsl-vs-mat-div-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-mat-div-1.shader_test -auto
+glsl-1.10/execution/glsl-vs-mat-div-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-mat-div-2.shader_test -auto
+glsl-1.10/execution/glsl-vs-mat-mul-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-mat-mul-1.shader_test -auto
+glsl-1.10/execution/glsl-vs-mat-mul-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-mat-mul-2.shader_test -auto
+glsl-1.10/execution/glsl-vs-mat-mul-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-mat-mul-3.shader_test -auto
+glsl-1.10/execution/glsl-vs-mat-sub-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-mat-sub-1.shader_test -auto
+glsl-1.10/execution/glsl-vs-max-array-access-forward-declaration.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-max-array-access-forward-declaration.shader_test -auto
+glsl-1.10/execution/glsl-vs-max-array-access-function.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-max-array-access-function.shader_test -auto
+glsl-1.10/execution/glsl-vs-neg-attribute.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-neg-attribute.shader_test -auto
+glsl-1.10/execution/glsl-vs-position-outval.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-position-outval.shader_test -auto
+glsl-1.10/execution/glsl-vs-post-increment-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-post-increment-01.shader_test -auto
+glsl-1.10/execution/glsl-vs-sign.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-sign.shader_test -auto
+glsl-1.10/execution/glsl-vs-uniform-array-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-uniform-array-1.shader_test -auto
+glsl-1.10/execution/glsl-vs-uniform-array-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-uniform-array-2.shader_test -auto
+glsl-1.10/execution/glsl-vs-uniform-array-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-uniform-array-3.shader_test -auto
+glsl-1.10/execution/glsl-vs-uniform-array-4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-uniform-array-4.shader_test -auto
+glsl-1.10/execution/glsl-vs-vec4-operator-equal.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-vec4-operator-equal.shader_test -auto
+glsl-1.10/execution/glsl-vs-vec4-operator-notequal.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-vec4-operator-notequal.shader_test -auto
+glsl-1.10/execution/glsl-vs-vectorize-between-basic-blocks-loop.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-vectorize-between-basic-blocks-loop.shader_test -auto
+glsl-1.10/execution/glsl-vs-vectorize-between-basic-blocks.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/glsl-vs-vectorize-between-basic-blocks.shader_test -auto
+glsl-1.10/execution/loops/complex-loop-analysis-bug.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/complex-loop-analysis-bug.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-continue-inside-do-while.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-continue-inside-do-while.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-300.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-300.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-break.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-break.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-const-decr.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-const-decr.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-const-incr.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-const-incr.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-continue.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-continue.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-diagonal-break.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-diagonal-break.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-ge.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-ge.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-gt.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-gt.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-le.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-le.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-lt.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-lt.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-nested-if.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-nested-if.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-redundant-condition.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-redundant-condition.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-shadow-variables.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-shadow-variables.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-two-counter-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-two-counter-01.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-two-counter-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-two-counter-02.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-two-counter-03.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-two-counter-03.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-two-counter-04.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-two-counter-04.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-vec4-counter.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-vec4-counter.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-while-false-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-while-false-01.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-while-false-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-while-false-02.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-loop-zero-iter.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-loop-zero-iter.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-uniform-array-loop-unroll.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-uniform-array-loop-unroll.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-unroll-explosion.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-unroll-explosion.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-unroll-out-param.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-unroll-out-param.shader_test -auto
+glsl-1.10/execution/loops/glsl-fs-unroll-side-effect.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-fs-unroll-side-effect.shader_test -auto
+glsl-1.10/execution/loops/glsl-vs-continue-inside-do-while.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-vs-continue-inside-do-while.shader_test -auto
+glsl-1.10/execution/loops/glsl-vs-loop-300.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-vs-loop-300.shader_test -auto
+glsl-1.10/execution/loops/glsl-vs-loop-break.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-vs-loop-break.shader_test -auto
+glsl-1.10/execution/loops/glsl-vs-loop-continue.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-vs-loop-continue.shader_test -auto
+glsl-1.10/execution/loops/glsl-vs-loop-redundant-condition.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-vs-loop-redundant-condition.shader_test -auto
+glsl-1.10/execution/loops/glsl-vs-unroll-explosion.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/glsl-vs-unroll-explosion.shader_test -auto
+glsl-1.10/execution/loops/loopfunc.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/loops/loopfunc.shader_test -auto
+glsl-1.10/execution/matrix-vector-multiply-lhs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/matrix-vector-multiply-lhs.shader_test -auto
+glsl-1.10/execution/matrix-vector-multiply-rhs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/matrix-vector-multiply-rhs.shader_test -auto
+glsl-1.10/execution/matrix-vector-multiply-scale.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/matrix-vector-multiply-scale.shader_test -auto
+glsl-1.10/execution/nested-function-calls-same-function.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/nested-function-calls-same-function.shader_test -auto
+glsl-1.10/execution/nested-function-calls.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/nested-function-calls.shader_test -auto
+glsl-1.10/execution/or-operator-short-circuit.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/or-operator-short-circuit.shader_test -auto
+glsl-1.10/execution/really-big-triangle.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/really-big-triangle.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-lots-of-tex.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-lots-of-tex.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-sampler-numbering-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-sampler-numbering-2.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-sampler-numbering-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-sampler-numbering-3.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow1D-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow1D-01.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow1D-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow1D-02.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow1D-03.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow1D-03.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow1D-04.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow1D-04.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow1D-05.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow1D-05.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow1D-06.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow1D-06.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow1D-07.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow1D-07.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow1D-08.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow1D-08.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow1D-09.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow1D-09.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow1D-bias.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow1D-bias.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow1D.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow1D.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow1DProj-bias.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow1DProj-bias.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow1DProj.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow1DProj.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2D-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2D-01.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2D-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2D-02.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2D-03.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2D-03.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2D-04.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2D-04.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2D-05.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2D-05.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2D-06.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2D-06.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2D-07.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2D-07.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2D-08.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2D-08.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2D-09.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2D-09.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2D-bias.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2D-bias.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2D-clamp-z.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2D-clamp-z.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2D-consecutive-draws.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2D-consecutive-draws.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2D.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2D.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2DProj-bias.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2DProj-bias.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-shadow2DProj.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-shadow2DProj.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2d-bias.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2d-bias.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2d-branching.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2d-branching.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-1.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-2.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-3.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-4.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-5.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2d-dependent-5.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2d-masked-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2d-masked-2.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2d-masked-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2d-masked-3.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2d-masked-4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2d-masked-4.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2d-masked.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2d-masked.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2d.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2d.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2dproj-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2dproj-2.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2dproj-bias-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2dproj-bias-2.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2dproj-bias.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2dproj-bias.shader_test -auto
+glsl-1.10/execution/samplers/glsl-fs-texture2dproj.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/glsl-fs-texture2dproj.shader_test -auto
+glsl-1.10/execution/samplers/in-parameter-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/in-parameter-array.shader_test -auto
+glsl-1.10/execution/samplers/in-parameter-nested-struct.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/in-parameter-nested-struct.shader_test -auto
+glsl-1.10/execution/samplers/in-parameter-struct-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/in-parameter-struct-array.shader_test -auto
+glsl-1.10/execution/samplers/in-parameter-struct.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/in-parameter-struct.shader_test -auto
+glsl-1.10/execution/samplers/in-parameter.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/in-parameter.shader_test -auto
+glsl-1.10/execution/samplers/normal-parameter-struct.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/normal-parameter-struct.shader_test -auto
+glsl-1.10/execution/samplers/normal-parameter.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/normal-parameter.shader_test -auto
+glsl-1.10/execution/samplers/uniform-structs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/samplers/uniform-structs.shader_test -auto
+glsl-1.10/execution/sequence-operator.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/sequence-operator.shader_test -auto
+glsl-1.10/execution/struct-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/struct-array.shader_test -auto
+glsl-1.10/execution/struct-multiple-instances.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/struct-multiple-instances.shader_test -auto
+glsl-1.10/execution/struct-nested.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/struct-nested.shader_test -auto
+glsl-1.10/execution/struct.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/struct.shader_test -auto
+glsl-1.10/execution/swizzle-rgba.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/swizzle-rgba.shader_test -auto
+glsl-1.10/execution/swizzle-stpq.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/swizzle-stpq.shader_test -auto
+glsl-1.10/execution/swizzle.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/swizzle.shader_test -auto
+glsl-1.10/execution/swizzled-expression.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/swizzled-expression.shader_test -auto
+glsl-1.10/execution/swizzled-swizzled-swizzle.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/swizzled-swizzled-swizzle.shader_test -auto
+glsl-1.10/execution/swizzled-writemask-indexing-nonconst.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/swizzled-writemask-indexing-nonconst.shader_test -auto
+glsl-1.10/execution/swizzled-writemask-indexing.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/swizzled-writemask-indexing.shader_test -auto
+glsl-1.10/execution/swizzled-writemask-rgba.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/swizzled-writemask-rgba.shader_test -auto
+glsl-1.10/execution/swizzled-writemask-split.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/swizzled-writemask-split.shader_test -auto
+glsl-1.10/execution/swizzled-writemask-stpq.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/swizzled-writemask-stpq.shader_test -auto
+glsl-1.10/execution/swizzled-writemask.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/swizzled-writemask.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-fs-giant-temp-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-fs-giant-temp-array.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-dst-in-loop.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-dst-in-loop.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-dst-in-nested-loop-combined.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-dst-in-nested-loop-combined.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-dst.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-dst.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src-in-loop.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src-in-loop.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src-in-nested-loop-combined.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src-in-nested-loop-combined.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src-in-nested-loop-inner.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src-in-nested-loop-inner.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src-in-nested-loop-outer.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src-in-nested-loop-outer.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-fs-vec4-indexing-temp-src.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-vs-giant-temp-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-vs-giant-temp-array.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-dst-in-loop.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-dst-in-loop.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-dst-in-nested-loop-combined.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-dst-in-nested-loop-combined.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-dst.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-dst.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src-in-loop.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src-in-loop.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src-in-nested-loop-combined.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src-in-nested-loop-combined.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src-in-nested-loop-inner.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src-in-nested-loop-inner.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src-in-nested-loop-outer.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src-in-nested-loop-outer.shader_test -auto
+glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp-array-indexing/glsl-vs-vec4-indexing-temp-src.shader_test -auto
+glsl-1.10/execution/temp_arrays.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/temp_arrays.shader_test -auto
+glsl-1.10/execution/texcoord-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/texcoord-array.shader_test -auto
+glsl-1.10/execution/texture1D.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/texture1D.shader_test -auto
+glsl-1.10/execution/texture2D-computed-coordinate.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/texture2D-computed-coordinate.shader_test -auto
+glsl-1.10/execution/texture3D-computed-coord.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/texture3D-computed-coord.shader_test -auto
+glsl-1.10/execution/texture3D.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/texture3D.shader_test -auto
+glsl-1.10/execution/uniform-array-resizing.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/uniform-array-resizing.shader_test -auto
+glsl-1.10/execution/uniform-matrix.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/uniform-matrix.shader_test -auto
+glsl-1.10/execution/uniform-update.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/uniform-update.shader_test -auto
+glsl-1.10/execution/variable-indexing/fs-input-array-float-index-rd.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/variable-indexing/fs-input-array-float-index-rd.shader_test -auto
+glsl-1.10/execution/variable-indexing/fs-input-array-vec2-index-rd.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/variable-indexing/fs-input-array-vec2-index-rd.shader_test -auto
+glsl-1.10/execution/variable-indexing/fs-input-array-vec3-index-rd.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/variable-indexing/fs-input-array-vec3-index-rd.shader_test -auto
+glsl-1.10/execution/variable-indexing/fs-input-array-vec4-index-rd.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/variable-indexing/fs-input-array-vec4-index-rd.shader_test -auto
+glsl-1.10/execution/variable-indexing/vs-output-array-float-index-wr.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/variable-indexing/vs-output-array-float-index-wr.shader_test -auto
+glsl-1.10/execution/variable-indexing/vs-output-array-vec2-index-wr-no-unroll.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/variable-indexing/vs-output-array-vec2-index-wr-no-unroll.shader_test -auto
+glsl-1.10/execution/variable-indexing/vs-output-array-vec2-index-wr.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/variable-indexing/vs-output-array-vec2-index-wr.shader_test -auto
+glsl-1.10/execution/variable-indexing/vs-output-array-vec3-index-wr.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/variable-indexing/vs-output-array-vec3-index-wr.shader_test -auto
+glsl-1.10/execution/variable-indexing/vs-output-array-vec4-index-wr.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/variable-indexing/vs-output-array-vec4-index-wr.shader_test -auto
+glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-1.shader_test -auto
+glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-2.shader_test -auto
+glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-3.shader_test -auto
+glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-4.shader_test -auto
+glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-5.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-5.shader_test -auto
+glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-6.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-6.shader_test -auto
+glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-7.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-7.shader_test -auto
+glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-8.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vec4-vector-indexing/glsl-fs-vec4-indexing-8.shader_test -auto
+glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-1.shader_test -auto
+glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-2.shader_test -auto
+glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-3.shader_test -auto
+glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-4.shader_test -auto
+glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-5.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-5.shader_test -auto
+glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-6.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vec4-vector-indexing/glsl-vs-vec4-indexing-6.shader_test -auto
+glsl-1.10/execution/void-ternary.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/void-ternary.shader_test -auto
+glsl-1.10/execution/vs-abs-dot.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-abs-dot.shader_test -auto
+glsl-1.10/execution/vs-call-in-nested-loop.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-call-in-nested-loop.shader_test -auto
+glsl-1.10/execution/vs-equal-of-expression.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-equal-of-expression.shader_test -auto
+glsl-1.10/execution/vs-float-main-return-at-end.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-float-main-return-at-end.shader_test -auto
+glsl-1.10/execution/vs-float-main-return.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-float-main-return.shader_test -auto
+glsl-1.10/execution/vs-inner-loop-counts-outer-loop-var.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-inner-loop-counts-outer-loop-var.shader_test -auto
+glsl-1.10/execution/vs-inner-loop-modifies-outer-loop-var.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-inner-loop-modifies-outer-loop-var.shader_test -auto
+glsl-1.10/execution/vs-integer-reduction.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-integer-reduction.shader_test -auto
+glsl-1.10/execution/vs-loop-array-index-unroll.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-array-index-unroll.shader_test -auto
+glsl-1.10/execution/vs-loop-bounds-unrolled.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-bounds-unrolled.shader_test -auto
+glsl-1.10/execution/vs-loop-complex-no-unroll.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-complex-no-unroll.shader_test -auto
+glsl-1.10/execution/vs-loop-complex-unroll-cf-before-terminators.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-complex-unroll-cf-before-terminators.shader_test -auto
+glsl-1.10/execution/vs-loop-complex-unroll-cf-inside-terminator.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-complex-unroll-cf-inside-terminator.shader_test -auto
+glsl-1.10/execution/vs-loop-complex-unroll-nested-break.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-complex-unroll-nested-break.shader_test -auto
+glsl-1.10/execution/vs-loop-complex-unroll-with-else-break.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-complex-unroll-with-else-break.shader_test -auto
+glsl-1.10/execution/vs-loop-complex-unroll.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-complex-unroll.shader_test -auto
+glsl-1.10/execution/vs-loop-complex-with-else-break.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-complex-with-else-break.shader_test -auto
+glsl-1.10/execution/vs-loop-partial-unroll-multiple-breaks-loop-phi.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-partial-unroll-multiple-breaks-loop-phi.shader_test -auto
+glsl-1.10/execution/vs-loop-partial-unroll-multiple-breaks-nonzero-induction.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-partial-unroll-multiple-breaks-nonzero-induction.shader_test -auto
+glsl-1.10/execution/vs-loop-partial-unroll-multiple-breaks.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-partial-unroll-multiple-breaks.shader_test -auto
+glsl-1.10/execution/vs-loop-simple-unroll-cf-inside-terminator.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-simple-unroll-cf-inside-terminator.shader_test -auto
+glsl-1.10/execution/vs-loop-simple-unroll-induction-variable-inside-if-branch.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-simple-unroll-induction-variable-inside-if-branch.shader_test -auto
+glsl-1.10/execution/vs-loop-unroll-else-break-unreachable-then-break.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-unroll-else-break-unreachable-then-break.shader_test -auto
+glsl-1.10/execution/vs-loop-variable-iteration-limit-unroll.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-variable-iteration-limit-unroll.shader_test -auto
+glsl-1.10/execution/vs-loop-variable-iteration-limit-unroll2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-variable-iteration-limit-unroll2.shader_test -auto
+glsl-1.10/execution/vs-loop-variable-iteration-limit-unroll3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-variable-iteration-limit-unroll3.shader_test -auto
+glsl-1.10/execution/vs-loop-variable-iteration-limit-unroll4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-variable-iteration-limit-unroll4.shader_test -auto
+glsl-1.10/execution/vs-loop-zero-iterations-two-exits.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-zero-iterations-two-exits.shader_test -auto
+glsl-1.10/execution/vs-loop-zero-iterations-two-exits2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-loop-zero-iterations-two-exits2.shader_test -auto
+glsl-1.10/execution/vs-mat2-array-assignment.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-mat2-array-assignment.shader_test -auto
+glsl-1.10/execution/vs-mat2-struct-assignment.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-mat2-struct-assignment.shader_test -auto
+glsl-1.10/execution/vs-multiple-shader-fragments-with-global.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-multiple-shader-fragments-with-global.shader_test -auto
+glsl-1.10/execution/vs-nested-return-sibling-if.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-nested-return-sibling-if.shader_test -auto
+glsl-1.10/execution/vs-nested-return-sibling-if2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-nested-return-sibling-if2.shader_test -auto
+glsl-1.10/execution/vs-nested-return-sibling-loop.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-nested-return-sibling-loop.shader_test -auto
+glsl-1.10/execution/vs-nested-return-sibling-loop2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-nested-return-sibling-loop2.shader_test -auto
+glsl-1.10/execution/vs-notEqual-inline-function.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-notEqual-inline-function.shader_test -auto
+glsl-1.10/execution/vs-notEqual-of-expression.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-notEqual-of-expression.shader_test -auto
+glsl-1.10/execution/vs-saturate-exp2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-saturate-exp2.shader_test -auto
+glsl-1.10/execution/vs-saturate-pow.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-saturate-pow.shader_test -auto
+glsl-1.10/execution/vs-saturate-sqrt.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-saturate-sqrt.shader_test -auto
+glsl-1.10/execution/vs-sign-neg-abs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-sign-neg-abs.shader_test -auto
+glsl-1.10/execution/vs-sign-neg.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-sign-neg.shader_test -auto
+glsl-1.10/execution/vs-sign-times-sign.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-sign-times-sign.shader_test -auto
+glsl-1.10/execution/vs-swizzle-swizzle-lhs-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-swizzle-swizzle-lhs-2.shader_test -auto
+glsl-1.10/execution/vs-swizzle-swizzle-lhs-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-swizzle-swizzle-lhs-3.shader_test -auto
+glsl-1.10/execution/vs-swizzle-swizzle-lhs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-swizzle-swizzle-lhs.shader_test -auto
+glsl-1.10/execution/vs-swizzle-swizzle-rhs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-swizzle-swizzle-rhs.shader_test -auto
+glsl-1.10/execution/vs-vec2-main-return.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-vec2-main-return.shader_test -auto
+glsl-1.10/execution/vs-vec3-main-return.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-vec3-main-return.shader_test -auto
+glsl-1.10/execution/vs-vec4-main-return.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-vec4-main-return.shader_test -auto
+glsl-1.10/execution/vs-vector-indexing-kills-all-channels.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vs-vector-indexing-kills-all-channels.shader_test -auto
+glsl-1.10/execution/vsfs-unused-array-member.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/vsfs-unused-array-member.shader_test -auto
+glsl-1.10/execution/writemask.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.10/execution/writemask.shader_test -auto
+glsl-1.20/execution/array_bounds/glsl-array-bounds-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/array_bounds/glsl-array-bounds-01.shader_test -auto
+glsl-1.20/execution/array_bounds/glsl-array-bounds-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/array_bounds/glsl-array-bounds-02.shader_test -auto
+glsl-1.20/execution/array_bounds/glsl-array-bounds-03.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/array_bounds/glsl-array-bounds-03.shader_test -auto
+glsl-1.20/execution/array_bounds/glsl-array-bounds-04.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/array_bounds/glsl-array-bounds-04.shader_test -auto
+glsl-1.20/execution/array_bounds/glsl-array-bounds-05.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/array_bounds/glsl-array-bounds-05.shader_test -auto
+glsl-1.20/execution/array_bounds/glsl-array-bounds-06.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/array_bounds/glsl-array-bounds-06.shader_test -auto
+glsl-1.20/execution/array_bounds/glsl-array-bounds-07.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/array_bounds/glsl-array-bounds-07.shader_test -auto
+glsl-1.20/execution/array_bounds/glsl-array-bounds-08.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/array_bounds/glsl-array-bounds-08.shader_test -auto
+glsl-1.20/execution/array_bounds/glsl-array-bounds-09.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/array_bounds/glsl-array-bounds-09.shader_test -auto
+glsl-1.20/execution/array_bounds/glsl-array-bounds-10.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/array_bounds/glsl-array-bounds-10.shader_test -auto
+glsl-1.20/execution/array_bounds/glsl-array-bounds-11.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/array_bounds/glsl-array-bounds-11.shader_test -auto
+glsl-1.20/execution/array_bounds/glsl-array-bounds-12.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/array_bounds/glsl-array-bounds-12.shader_test -auto
+glsl-1.20/execution/array_bounds/glsl-array-bounds-13.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/array_bounds/glsl-array-bounds-13.shader_test -auto
+glsl-1.20/execution/clipping/fixed-clip-enables.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/clipping/fixed-clip-enables.shader_test -auto
+glsl-1.20/execution/clipping/vs-clip-vertex-const-accept.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/clipping/vs-clip-vertex-const-accept.shader_test -auto
+glsl-1.20/execution/clipping/vs-clip-vertex-const-reject.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/clipping/vs-clip-vertex-const-reject.shader_test -auto
+glsl-1.20/execution/clipping/vs-clip-vertex-different-from-position.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/clipping/vs-clip-vertex-different-from-position.shader_test -auto
+glsl-1.20/execution/clipping/vs-clip-vertex-enables.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/clipping/vs-clip-vertex-enables.shader_test -auto
+glsl-1.20/execution/clipping/vs-clip-vertex-equal-to-position.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/clipping/vs-clip-vertex-equal-to-position.shader_test -auto
+glsl-1.20/execution/clipping/vs-clip-vertex-homogeneity.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/clipping/vs-clip-vertex-homogeneity.shader_test -auto
+glsl-1.20/execution/clipping/vs-clip-vertex-primitives.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/clipping/vs-clip-vertex-primitives.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-abs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-abs.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-acos.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-acos.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-all.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-all.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-any.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-any.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-asin.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-asin.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-atan.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-atan.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-ceil.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-ceil.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-clamp.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-clamp.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-cos.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-cos.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-cross.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-cross.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-degrees.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-degrees.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-derivatives.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-derivatives.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-distance.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-distance.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-dot.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-dot.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-equal-bool.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-equal-bool.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-equal.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-equal.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-exp.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-exp.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-exp2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-exp2.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-faceforward.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-faceforward.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-floor.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-floor.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-fract.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-fract.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-greaterThan.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-greaterThan.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-greaterThanEqual.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-greaterThanEqual.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-inversesqrt.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-inversesqrt.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-length.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-length.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-lessThan.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-lessThan.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-lessThanEqual.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-lessThanEqual.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-log.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-log.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-log2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-log2.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-matrixCompMult.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-matrixCompMult.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-max.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-max.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-min.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-min.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-mix.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-mix.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-mod.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-mod.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-normalize.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-normalize.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-not.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-not.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-outerProduct.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-outerProduct.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-pow.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-pow.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-radians.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-radians.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-reflect.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-reflect.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-refract.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-refract.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-sign.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-sign.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-sin.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-sin.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-smoothstep.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-smoothstep.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-sqrt.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-sqrt.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-step.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-step.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-tan.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-tan.shader_test -auto
+glsl-1.20/execution/const-builtin/glsl-const-builtin-transpose.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/const-builtin/glsl-const-builtin-transpose.shader_test -auto
+glsl-1.20/execution/dead-code-break-interaction.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/dead-code-break-interaction.shader_test -auto
+glsl-1.20/execution/fs-array-deref-then-write.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-array-deref-then-write.shader_test -auto
+glsl-1.20/execution/fs-assign-varied-struct.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-assign-varied-struct.shader_test -auto
+glsl-1.20/execution/fs-const-array-of-struct-of-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-const-array-of-struct-of-array.shader_test -auto
+glsl-1.20/execution/fs-const-array-of-struct.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-const-array-of-struct.shader_test -auto
+glsl-1.20/execution/fs-deref-array-of-matrix-element.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-deref-array-of-matrix-element.shader_test -auto
+glsl-1.20/execution/fs-deref-literal-array-of-structs-vec4-member.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-deref-literal-array-of-structs-vec4-member.shader_test -auto
+glsl-1.20/execution/fs-deref-literal-array-of-structs-with-multiple-members-large-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-deref-literal-array-of-structs-with-multiple-members-large-array.shader_test -auto
+glsl-1.20/execution/fs-deref-literal-array-of-structs-with-multiple-members.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-deref-literal-array-of-structs-with-multiple-members.shader_test -auto
+glsl-1.20/execution/fs-deref-literal-array-of-structs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-deref-literal-array-of-structs.shader_test -auto
+glsl-1.20/execution/fs-do-while-scope.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-do-while-scope.shader_test -auto
+glsl-1.20/execution/fs-function-inout-array-of-structs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-function-inout-array-of-structs.shader_test -auto
+glsl-1.20/execution/fs-mix-1.0.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-mix-1.0.shader_test -auto
+glsl-1.20/execution/fs-nan-builtin-max.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-nan-builtin-max.shader_test -auto
+glsl-1.20/execution/fs-nan-builtin-min.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-nan-builtin-min.shader_test -auto
+glsl-1.20/execution/fs-notEqual-const-of-const-bvec3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-notEqual-const-of-const-bvec3.shader_test -auto
+glsl-1.20/execution/fs-notEqual-const-of-const-vec3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-notEqual-const-of-const-vec3.shader_test -auto
+glsl-1.20/execution/fs-vec4-const-array-indirect-access-004-elements.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-vec4-const-array-indirect-access-004-elements.shader_test -auto
+glsl-1.20/execution/fs-vec4-const-array-indirect-access-008-elements.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-vec4-const-array-indirect-access-008-elements.shader_test -auto
+glsl-1.20/execution/fs-vec4-const-array-indirect-access-016-elements.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-vec4-const-array-indirect-access-016-elements.shader_test -auto
+glsl-1.20/execution/fs-vec4-const-array-indirect-access-032-elements.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-vec4-const-array-indirect-access-032-elements.shader_test -auto
+glsl-1.20/execution/fs-vec4-const-array-indirect-access-048-elements.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-vec4-const-array-indirect-access-048-elements.shader_test -auto
+glsl-1.20/execution/fs-vec4-const-array-indirect-access-064-elements.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-vec4-const-array-indirect-access-064-elements.shader_test -auto
+glsl-1.20/execution/fs-vec4-const-array-indirect-access-128-elements.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-vec4-const-array-indirect-access-128-elements.shader_test -auto
+glsl-1.20/execution/fs-vec4-const-array-indirect-access-256-elements.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/fs-vec4-const-array-indirect-access-256-elements.shader_test -auto
+glsl-1.20/execution/function-match-exact-match.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/function-match-exact-match.shader_test -auto
+glsl-1.20/execution/glsl-array-compare-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-array-compare-02.shader_test -auto
+glsl-1.20/execution/glsl-array-compare.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-array-compare.shader_test -auto
+glsl-1.20/execution/glsl-array-length.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-array-length.shader_test -auto
+glsl-1.20/execution/glsl-array-uniform-length.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-array-uniform-length.shader_test -auto
+glsl-1.20/execution/glsl-array-uniform.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-array-uniform.shader_test -auto
+glsl-1.20/execution/glsl-array-varying-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-array-varying-01.shader_test -auto
+glsl-1.20/execution/glsl-complex-subscript.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-complex-subscript.shader_test -auto
+glsl-1.20/execution/glsl-const-folding-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-const-folding-01.shader_test -auto
+glsl-1.20/execution/glsl-const-initializer-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-const-initializer-02.shader_test -auto
+glsl-1.20/execution/glsl-floating-constant-120.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-floating-constant-120.shader_test -auto
+glsl-1.20/execution/glsl-fs-array-redeclaration.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-fs-array-redeclaration.shader_test -auto
+glsl-1.20/execution/glsl-fs-f2b.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-fs-f2b.shader_test -auto
+glsl-1.20/execution/glsl-fs-frontfacing-not.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-fs-frontfacing-not.shader_test -auto
+glsl-1.20/execution/glsl-fs-frontfacing.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-fs-frontfacing.shader_test -auto
+glsl-1.20/execution/glsl-fs-i2b.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-fs-i2b.shader_test -auto
+glsl-1.20/execution/glsl-fs-implicit-array-size-03.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-fs-implicit-array-size-03.shader_test -auto
+glsl-1.20/execution/glsl-fs-struct-equal.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-fs-struct-equal.shader_test -auto
+glsl-1.20/execution/glsl-fs-struct-notequal.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-fs-struct-notequal.shader_test -auto
+glsl-1.20/execution/glsl-fs-uniform-array-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-fs-uniform-array-3.shader_test -auto
+glsl-1.20/execution/glsl-fs-uniform-array-4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-fs-uniform-array-4.shader_test -auto
+glsl-1.20/execution/glsl-fs-varying-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-fs-varying-array.shader_test -auto
+glsl-1.20/execution/glsl-implicit-conversion-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-implicit-conversion-01.shader_test -auto
+glsl-1.20/execution/glsl-implicit-conversion-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-implicit-conversion-02.shader_test -auto
+glsl-1.20/execution/glsl-inexact-overloads.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-inexact-overloads.shader_test -auto
+glsl-1.20/execution/glsl-invariant-pragma.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-invariant-pragma.shader_test -auto
+glsl-1.20/execution/glsl-mat-from-int-ctor-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-mat-from-int-ctor-01.shader_test -auto
+glsl-1.20/execution/glsl-mat-from-int-ctor-03.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-mat-from-int-ctor-03.shader_test -auto
+glsl-1.20/execution/glsl-uniform-non-uniform-array-compare.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-uniform-non-uniform-array-compare.shader_test -auto
+glsl-1.20/execution/glsl-uniform-struct.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-uniform-struct.shader_test -auto
+glsl-1.20/execution/glsl-varying-mat3x2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-varying-mat3x2.shader_test -auto
+glsl-1.20/execution/glsl-vs-array-redeclaration.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-vs-array-redeclaration.shader_test -auto
+glsl-1.20/execution/glsl-vs-arrays-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-vs-arrays-3.shader_test -auto
+glsl-1.20/execution/glsl-vs-channel-overwrite-01.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-vs-channel-overwrite-01.shader_test -auto
+glsl-1.20/execution/glsl-vs-channel-overwrite-02.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-vs-channel-overwrite-02.shader_test -auto
+glsl-1.20/execution/glsl-vs-channel-overwrite-03.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-vs-channel-overwrite-03.shader_test -auto
+glsl-1.20/execution/glsl-vs-channel-overwrite-04.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-vs-channel-overwrite-04.shader_test -auto
+glsl-1.20/execution/glsl-vs-f2b.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-vs-f2b.shader_test -auto
+glsl-1.20/execution/glsl-vs-varying-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/glsl-vs-varying-array.shader_test -auto
+glsl-1.20/execution/link-uniform-array-size.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/link-uniform-array-size.shader_test -auto
+glsl-1.20/execution/literal-varyings.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/literal-varyings.shader_test -auto
+glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-1.shader_test -auto
+glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-2.shader_test -auto
+glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-3.shader_test -auto
+glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-4.shader_test -auto
+glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-5.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-5.shader_test -auto
+glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-6.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-6.shader_test -auto
+glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-7.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/matrix-out-of-bounds-access/fs-mat4-out-of-bounds-7.shader_test -auto
+glsl-1.20/execution/out-parameter-indexing/fs-inout-index-two-level.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/out-parameter-indexing/fs-inout-index-two-level.shader_test -auto
+glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-float-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-float-array.shader_test -auto
+glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-mat2-col-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-mat2-col-array.shader_test -auto
+glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-mat2-col.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-mat2-col.shader_test -auto
+glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-mat2-row.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-mat2-row.shader_test -auto
+glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-vec4-array-element-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-vec4-array-element-array.shader_test -auto
+glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-vec4-array-element.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-vec4-array-element.shader_test -auto
+glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-vec4-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-vec4-array.shader_test -auto
+glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-vec4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/out-parameter-indexing/vs-inout-index-inout-vec4.shader_test -auto
+glsl-1.20/execution/out-parameter-indexing/vs-inout-vec4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/out-parameter-indexing/vs-inout-vec4.shader_test -auto
+glsl-1.20/execution/out-parameter-indexing/vs-out-vec4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/out-parameter-indexing/vs-out-vec4.shader_test -auto
+glsl-1.20/execution/qualifiers/vs-out-conversion-int-int-float-to-float-float-float-return.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/qualifiers/vs-out-conversion-int-int-float-to-float-float-float-return.shader_test -auto
+glsl-1.20/execution/qualifiers/vs-out-conversion-int-to-float-return.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/qualifiers/vs-out-conversion-int-to-float-return.shader_test -auto
+glsl-1.20/execution/qualifiers/vs-out-conversion-int-to-float-vec4-index.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/qualifiers/vs-out-conversion-int-to-float-vec4-index.shader_test -auto
+glsl-1.20/execution/qualifiers/vs-out-conversion-int-to-float.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/qualifiers/vs-out-conversion-int-to-float.shader_test -auto
+glsl-1.20/execution/uniform-initializer/fs-structure-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/uniform-initializer/fs-structure-array.shader_test -auto
+glsl-1.20/execution/uniform-initializer/fs-structure.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/uniform-initializer/fs-structure.shader_test -auto
+glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-1.shader_test -auto
+glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-2.shader_test -auto
+glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-3.shader_test -auto
+glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-4.shader_test -auto
+glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-5.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-5.shader_test -auto
+glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-6.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-6.shader_test -auto
+glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-7.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/uniform-initializer/glsl-uniform-initializer-7.shader_test -auto
+glsl-1.20/execution/uniform-initializer/vs-structure-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/uniform-initializer/vs-structure-array.shader_test -auto
+glsl-1.20/execution/uniform-initializer/vs-structure.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/uniform-initializer/vs-structure.shader_test -auto
+glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-1.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-1.shader_test -auto
+glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-2.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-2.shader_test -auto
+glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-3.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-3.shader_test -auto
+glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-4.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-4.shader_test -auto
+glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-5.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-5.shader_test -auto
+glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-6.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-6.shader_test -auto
+glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-7.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/vector-out-of-bounds-access/fs-vec4-out-of-bounds-7.shader_test -auto
+glsl-1.20/execution/vs-all-equal-bool-array.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/vs-all-equal-bool-array.shader_test -auto
+glsl-1.20/execution/vs-assign-varied-struct.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/vs-assign-varied-struct.shader_test -auto
+glsl-1.20/execution/vs-deref-literal-array-of-structs.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/vs-deref-literal-array-of-structs.shader_test -auto
+glsl-1.20/execution/vs-function-inout-array-self-assignment.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/vs-function-inout-array-self-assignment.shader_test -auto
+glsl-1.20/execution/vs-mix-as-condition.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/vs-mix-as-condition.shader_test -auto
+glsl-1.20/execution/vs-nan-builtin-max.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/vs-nan-builtin-max.shader_test -auto
+glsl-1.20/execution/vs-nan-builtin-min.shader_test	/nfs/TWO/x86/piglit/bin/shader_runner /nfs/TWO/piglit/tests/spec/glsl-1.20/execution/vs-nan-builtin-min.shader_test -auto
+clear-accum	/nfs/TWO/x86/piglit/bin/clear-accum -auto
+fbo-fbo-1d	/nfs/TWO/x86/piglit/bin/fbo-fbo-1d -auto
+fbo-fbo-3d	/nfs/TWO/x86/piglit/bin/fbo-fbo-3d -auto
+fbo-fbo-alpha	/nfs/TWO/x86/piglit/bin/fbo-fbo-alpha -auto
+fbo-fbo-alphatest-formats	/nfs/TWO/x86/piglit/bin/fbo-fbo-alphatest-formats -auto
+fbo-fbo-alphatest-nocolor	/nfs/TWO/x86/piglit/bin/fbo-fbo-alphatest-nocolor -auto
+fbo-fbo-alphatest-nocolor-ff	/nfs/TWO/x86/piglit/bin/fbo-fbo-alphatest-nocolor-ff -auto
+fbo-fbo-array	/nfs/TWO/x86/piglit/bin/fbo-fbo-array -auto
+fbo-fbo-bind-renderbuffer	/nfs/TWO/x86/piglit/bin/fbo-fbo-bind-renderbuffer -auto
+fbo-fbo-blending-format-quirks	/nfs/TWO/x86/piglit/bin/fbo-fbo-blending-format-quirks -auto
+fbo-fbo-blending-formats	/nfs/TWO/x86/piglit/bin/fbo-fbo-blending-formats -auto
+fbo-fbo-blending-snorm	/nfs/TWO/x86/piglit/bin/fbo-fbo-blending-snorm -auto
+fbo-fbo-blit	/nfs/TWO/x86/piglit/bin/fbo-fbo-blit -auto
+fbo-fbo-blit-check-limits	/nfs/TWO/x86/piglit/bin/fbo-fbo-blit-check-limits -auto
+fbo-fbo-blit-d24s8	/nfs/TWO/x86/piglit/bin/fbo-fbo-blit-d24s8 -auto
+fbo-fbo-blit-fence-reg	/nfs/TWO/x86/piglit/bin/fbo-fbo-blit-fence-reg -auto
+fbo-fbo-clear-formats	/nfs/TWO/x86/piglit/bin/fbo-fbo-clear-formats -auto
+fbo-fbo-clearmipmap	/nfs/TWO/x86/piglit/bin/fbo-fbo-clearmipmap -auto
+fbo-fbo-colormask-formats	/nfs/TWO/x86/piglit/bin/fbo-fbo-colormask-formats -auto
+fbo-fbo-copypix	/nfs/TWO/x86/piglit/bin/fbo-fbo-copypix -auto
+fbo-fbo-copyteximage	/nfs/TWO/x86/piglit/bin/fbo-fbo-copyteximage -auto
+fbo-fbo-copyteximage-simple	/nfs/TWO/x86/piglit/bin/fbo-fbo-copyteximage-simple -auto
+fbo-fbo-cubemap	/nfs/TWO/x86/piglit/bin/fbo-fbo-cubemap -auto
+fbo-fbo-depth	/nfs/TWO/x86/piglit/bin/fbo-fbo-depth -auto
+fbo-fbo-depth-array	/nfs/TWO/x86/piglit/bin/fbo-fbo-depth-array -auto
+fbo-fbo-depth-sample-compare	/nfs/TWO/x86/piglit/bin/fbo-fbo-depth-sample-compare -auto
+fbo-fbo-depth-tex1d	/nfs/TWO/x86/piglit/bin/fbo-fbo-depth-tex1d -auto
+fbo-fbo-depthstencil	/nfs/TWO/x86/piglit/bin/fbo-fbo-depthstencil -auto
+fbo-fbo-depthtex	/nfs/TWO/x86/piglit/bin/fbo-fbo-depthtex -auto
+fbo-fbo-deriv	/nfs/TWO/x86/piglit/bin/fbo-fbo-deriv -auto
+fbo-fbo-draw-buffers-blend	/nfs/TWO/x86/piglit/bin/fbo-fbo-draw-buffers-blend -auto
+fbo-fbo-drawbuffers	/nfs/TWO/x86/piglit/bin/fbo-fbo-drawbuffers -auto
+fbo-fbo-drawbuffers-arbfp	/nfs/TWO/x86/piglit/bin/fbo-fbo-drawbuffers-arbfp -auto
+fbo-fbo-drawbuffers-blend-add	/nfs/TWO/x86/piglit/bin/fbo-fbo-drawbuffers-blend-add -auto
+fbo-fbo-drawbuffers-fragcolor	/nfs/TWO/x86/piglit/bin/fbo-fbo-drawbuffers-fragcolor -auto
+fbo-fbo-drawbuffers-maxtargets	/nfs/TWO/x86/piglit/bin/fbo-fbo-drawbuffers-maxtargets -auto
+fbo-fbo-drawbuffers2-blend	/nfs/TWO/x86/piglit/bin/fbo-fbo-drawbuffers2-blend -auto
+fbo-fbo-drawbuffers2-colormask	/nfs/TWO/x86/piglit/bin/fbo-fbo-drawbuffers2-colormask -auto
+fbo-fbo-finish-deleted	/nfs/TWO/x86/piglit/bin/fbo-fbo-finish-deleted -auto
+fbo-fbo-float-nan	/nfs/TWO/x86/piglit/bin/fbo-fbo-float-nan -auto
+fbo-fbo-flushing	/nfs/TWO/x86/piglit/bin/fbo-fbo-flushing -auto
+fbo-fbo-flushing-2	/nfs/TWO/x86/piglit/bin/fbo-fbo-flushing-2 -auto
+fbo-fbo-fragcoord	/nfs/TWO/x86/piglit/bin/fbo-fbo-fragcoord -auto
+fbo-fbo-fragcoord2	/nfs/TWO/x86/piglit/bin/fbo-fbo-fragcoord2 -auto
+fbo-fbo-generatemipmap	/nfs/TWO/x86/piglit/bin/fbo-fbo-generatemipmap -auto
+fbo-fbo-generatemipmap-1d	/nfs/TWO/x86/piglit/bin/fbo-fbo-generatemipmap-1d -auto
+fbo-fbo-generatemipmap-3d	/nfs/TWO/x86/piglit/bin/fbo-fbo-generatemipmap-3d -auto
+fbo-fbo-generatemipmap-array	/nfs/TWO/x86/piglit/bin/fbo-fbo-generatemipmap-array -auto
+fbo-fbo-generatemipmap-cubemap	/nfs/TWO/x86/piglit/bin/fbo-fbo-generatemipmap-cubemap -auto
+fbo-fbo-generatemipmap-filtering	/nfs/TWO/x86/piglit/bin/fbo-fbo-generatemipmap-filtering -auto
+fbo-fbo-generatemipmap-formats	/nfs/TWO/x86/piglit/bin/fbo-fbo-generatemipmap-formats -auto
+fbo-fbo-generatemipmap-noimage	/nfs/TWO/x86/piglit/bin/fbo-fbo-generatemipmap-noimage -auto
+fbo-fbo-generatemipmap-nonsquare	/nfs/TWO/x86/piglit/bin/fbo-fbo-generatemipmap-nonsquare -auto
+fbo-fbo-generatemipmap-npot	/nfs/TWO/x86/piglit/bin/fbo-fbo-generatemipmap-npot -auto
+fbo-fbo-generatemipmap-scissor	/nfs/TWO/x86/piglit/bin/fbo-fbo-generatemipmap-scissor -auto
+fbo-fbo-generatemipmap-swizzle	/nfs/TWO/x86/piglit/bin/fbo-fbo-generatemipmap-swizzle -auto
+fbo-fbo-generatemipmap-viewport	/nfs/TWO/x86/piglit/bin/fbo-fbo-generatemipmap-viewport -auto
+fbo-fbo-getframebufferattachmentparameter-01	/nfs/TWO/x86/piglit/bin/fbo-fbo-getframebufferattachmentparameter-01 -auto
+fbo-fbo-gl_pointcoord	/nfs/TWO/x86/piglit/bin/fbo-fbo-gl_pointcoord -auto
+fbo-fbo-incomplete-invalid-texture	/nfs/TWO/x86/piglit/bin/fbo-fbo-incomplete-invalid-texture -auto
+fbo-fbo-incomplete-texture-01	/nfs/TWO/x86/piglit/bin/fbo-fbo-incomplete-texture-01 -auto
+fbo-fbo-incomplete-texture-02	/nfs/TWO/x86/piglit/bin/fbo-fbo-incomplete-texture-02 -auto
+fbo-fbo-incomplete-texture-03	/nfs/TWO/x86/piglit/bin/fbo-fbo-incomplete-texture-03 -auto
+fbo-fbo-incomplete-texture-04	/nfs/TWO/x86/piglit/bin/fbo-fbo-incomplete-texture-04 -auto
+fbo-fbo-integer	/nfs/TWO/x86/piglit/bin/fbo-fbo-integer -auto
+fbo-fbo-integer-attachments	/nfs/TWO/x86/piglit/bin/fbo-fbo-integer-attachments -auto
+fbo-fbo-luminance-alpha	/nfs/TWO/x86/piglit/bin/fbo-fbo-luminance-alpha -auto
+fbo-fbo-maxsize	/nfs/TWO/x86/piglit/bin/fbo-fbo-maxsize -auto
+fbo-fbo-mipmap-copypix	/nfs/TWO/x86/piglit/bin/fbo-fbo-mipmap-copypix -auto
+fbo-fbo-mrt-alphatest	/nfs/TWO/x86/piglit/bin/fbo-fbo-mrt-alphatest -auto
+fbo-fbo-mrt-new-bind	/nfs/TWO/x86/piglit/bin/fbo-fbo-mrt-new-bind -auto
+fbo-fbo-nodepth-test	/nfs/TWO/x86/piglit/bin/fbo-fbo-nodepth-test -auto
+fbo-fbo-nostencil-test	/nfs/TWO/x86/piglit/bin/fbo-fbo-nostencil-test -auto
+fbo-fbo-pbo-readpixels-small	/nfs/TWO/x86/piglit/bin/fbo-fbo-pbo-readpixels-small -auto
+fbo-fbo-readdrawpix	/nfs/TWO/x86/piglit/bin/fbo-fbo-readdrawpix -auto
+fbo-fbo-readpixels	/nfs/TWO/x86/piglit/bin/fbo-fbo-readpixels -auto
+fbo-fbo-readpixels-depth-formats	/nfs/TWO/x86/piglit/bin/fbo-fbo-readpixels-depth-formats -auto
+fbo-fbo-scissor-bitmap	/nfs/TWO/x86/piglit/bin/fbo-fbo-scissor-bitmap -auto
+fbo-fbo-scissor-blit-fbo	/nfs/TWO/x86/piglit/bin/fbo-fbo-scissor-blit fbo -auto
+fbo-fbo-scissor-blit-window	/nfs/TWO/x86/piglit/bin/fbo-fbo-scissor-blit window -auto
+fbo-fbo-srgb	/nfs/TWO/x86/piglit/bin/fbo-fbo-srgb -auto
+fbo-fbo-stencil	/nfs/TWO/x86/piglit/bin/fbo-fbo-stencil -auto
+fbo-fbo-storage-completeness	/nfs/TWO/x86/piglit/bin/fbo-fbo-storage-completeness -auto
+fbo-fbo-storage-formats	/nfs/TWO/x86/piglit/bin/fbo-fbo-storage-formats -auto
+fbo-fbo-sys-blit	/nfs/TWO/x86/piglit/bin/fbo-fbo-sys-blit -auto
+fbo-fbo-sys-sub-blit	/nfs/TWO/x86/piglit/bin/fbo-fbo-sys-sub-blit -auto
+fbo-fbo-tex-rgbx	/nfs/TWO/x86/piglit/bin/fbo-fbo-tex-rgbx -auto
+fbo-fbo-viewport	/nfs/TWO/x86/piglit/bin/fbo-fbo-viewport -auto
+general-array-element-after-draw	/nfs/TWO/x86/piglit/bin/general-array-element-after-draw -auto
+general-array-stride	/nfs/TWO/x86/piglit/bin/general-array-stride -auto
+general-attribs	/nfs/TWO/x86/piglit/bin/general-attribs -auto
+general-attribs-half-float	/nfs/TWO/x86/piglit/bin/general-attribs-half-float -auto
+general-bgra-sec-color-pointer	/nfs/TWO/x86/piglit/bin/general-bgra-sec-color-pointer -auto
+general-bgra-vert-attrib-pointer	/nfs/TWO/x86/piglit/bin/general-bgra-vert-attrib-pointer -auto
+general-blendminmax	/nfs/TWO/x86/piglit/bin/general-blendminmax -auto
+general-blendsquare	/nfs/TWO/x86/piglit/bin/general-blendsquare -auto
+general-clear-accum	/nfs/TWO/x86/piglit/bin/general-clear-accum -auto
+general-clear-varray-2.0	/nfs/TWO/x86/piglit/bin/general-clear-varray-2.0 -auto
+general-clearbuffer-depth-cs-probe	/nfs/TWO/x86/piglit/bin/general-clearbuffer-depth-cs-probe -auto
+general-copy-pixels	/nfs/TWO/x86/piglit/bin/general-copy-pixels -auto
+general-degenerate-prims	/nfs/TWO/x86/piglit/bin/general-degenerate-prims -auto
+general-depth-clamp-range	/nfs/TWO/x86/piglit/bin/general-depth-clamp-range -auto
+general-depth-clear-precision-check	/nfs/TWO/x86/piglit/bin/general-depth-clear-precision-check -auto
+general-depth-clear-with-copy	/nfs/TWO/x86/piglit/bin/general-depth-clear-with-copy -auto
+general-depth_clamp	/nfs/TWO/x86/piglit/bin/general-depth_clamp -auto
+general-depth_clamp_quirks	/nfs/TWO/x86/piglit/bin/general-depth_clamp_quirks -auto
+general-depthfunc	/nfs/TWO/x86/piglit/bin/general-depthfunc -auto
+general-depthrange-clear	/nfs/TWO/x86/piglit/bin/general-depthrange-clear -auto
+general-dlist-clear	/nfs/TWO/x86/piglit/bin/general-dlist-clear -auto
+general-dlist-color-material	/nfs/TWO/x86/piglit/bin/general-dlist-color-material -auto
+general-dlist-fdo3129-01	/nfs/TWO/x86/piglit/bin/general-dlist-fdo3129-01 -auto
+general-dlist-fdo3129-02	/nfs/TWO/x86/piglit/bin/general-dlist-fdo3129-02 -auto
+general-dlist-fdo31590	/nfs/TWO/x86/piglit/bin/general-dlist-fdo31590 -auto
+general-draw-arrays-colormaterial	/nfs/TWO/x86/piglit/bin/general-draw-arrays-colormaterial -auto
+general-draw-batch	/nfs/TWO/x86/piglit/bin/general-draw-batch -auto
+general-draw-elements	/nfs/TWO/x86/piglit/bin/general-draw-elements -auto
+general-draw-elements-vs-inputs	/nfs/TWO/x86/piglit/bin/general-draw-elements-vs-inputs -auto
+general-draw-pixel-with-texture	/nfs/TWO/x86/piglit/bin/general-draw-pixel-with-texture -auto
+general-draw-pixels	/nfs/TWO/x86/piglit/bin/general-draw-pixels -auto
+general-draw-sync	/nfs/TWO/x86/piglit/bin/general-draw-sync -auto
+general-draw-vertices	/nfs/TWO/x86/piglit/bin/general-draw-vertices -auto
+general-draw-vertices-half-float	/nfs/TWO/x86/piglit/bin/general-draw-vertices-half-float -auto
+general-drawpix-z	/nfs/TWO/x86/piglit/bin/general-drawpix-z -auto
+general-early-z	/nfs/TWO/x86/piglit/bin/general-early-z -auto
+general-fog-modes	/nfs/TWO/x86/piglit/bin/general-fog-modes -auto
+general-fragment-center	/nfs/TWO/x86/piglit/bin/general-fragment-center -auto
+general-framebuffer-srgb	/nfs/TWO/x86/piglit/bin/general-framebuffer-srgb -auto
+general-getactiveattrib-110	/nfs/TWO/x86/piglit/bin/general-getactiveattrib 110 -auto
+general-getactiveattrib-120	/nfs/TWO/x86/piglit/bin/general-getactiveattrib 120 -auto
+general-geterror-inside-begin	/nfs/TWO/x86/piglit/bin/general-geterror-inside-begin -auto
+general-geterror-invalid-enum	/nfs/TWO/x86/piglit/bin/general-geterror-invalid-enum -auto
+general-gl30basic	/nfs/TWO/x86/piglit/bin/general-gl30basic -auto
+general-glinfo	/nfs/TWO/x86/piglit/bin/general-glinfo -auto
+general-hiz	/nfs/TWO/x86/piglit/bin/general-hiz -auto
+general-idtech-extension-strings	/nfs/TWO/x86/piglit/bin/general-idtech-extension-strings -auto
+general-infinite-spot-light	/nfs/TWO/x86/piglit/bin/general-infinite-spot-light -auto
+general-isbufferobj	/nfs/TWO/x86/piglit/bin/general-isbufferobj -auto
+general-line-aa-width	/nfs/TWO/x86/piglit/bin/general-line-aa-width -auto
+general-line-flat-clip-color	/nfs/TWO/x86/piglit/bin/general-line-flat-clip-color -auto
+general-line-smooth-coverage	/nfs/TWO/x86/piglit/bin/general-line-smooth-coverage -auto
+general-line-smooth-stipple	/nfs/TWO/x86/piglit/bin/general-line-smooth-stipple -auto
+general-lineloop	/nfs/TWO/x86/piglit/bin/general-lineloop -auto
+general-linestipple	/nfs/TWO/x86/piglit/bin/general-linestipple -auto
+general-longprim	/nfs/TWO/x86/piglit/bin/general-longprim -auto
+general-masked-clear	/nfs/TWO/x86/piglit/bin/general-masked-clear -auto
+general-max-viewport-render	/nfs/TWO/x86/piglit/bin/general-max-viewport-render -auto
+general-object-namespace-pollution-buffer-glBitmap	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glBitmap buffer -auto
+general-object-namespace-pollution-buffer-glClear	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glClear buffer -auto
+general-object-namespace-pollution-buffer-glCopyPixels	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glCopyPixels buffer -auto
+general-object-namespace-pollution-buffer-glCopyTexSubImage2D	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glCopyTexSubImage2D buffer -auto
+general-object-namespace-pollution-buffer-glDrawPixels	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glDrawPixels buffer -auto
+general-object-namespace-pollution-buffer-glGetTexImage	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glGetTexImage buffer -auto
+general-object-namespace-pollution-buffer-glTexSubImage2D	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glTexSubImage2D buffer -auto
+general-object-namespace-pollution-framebuffer-glBitmap	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glBitmap framebuffer -auto
+general-object-namespace-pollution-framebuffer-glClear	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glClear framebuffer -auto
+general-object-namespace-pollution-framebuffer-glCopyPixels	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glCopyPixels framebuffer -auto
+general-object-namespace-pollution-framebuffer-glCopyTexSubImage2D	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glCopyTexSubImage2D framebuffer -auto
+general-object-namespace-pollution-framebuffer-glDrawPixels	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glDrawPixels framebuffer -auto
+general-object-namespace-pollution-framebuffer-glGetTexImage	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glGetTexImage framebuffer -auto
+general-object-namespace-pollution-framebuffer-glTexSubImage2D	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glTexSubImage2D framebuffer -auto
+general-object-namespace-pollution-program-glBitmap	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glBitmap program -auto
+general-object-namespace-pollution-program-glClear	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glClear program -auto
+general-object-namespace-pollution-program-glCopyPixels	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glCopyPixels program -auto
+general-object-namespace-pollution-program-glCopyTexSubImage2D	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glCopyTexSubImage2D program -auto
+general-object-namespace-pollution-program-glDrawPixels	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glDrawPixels program -auto
+general-object-namespace-pollution-program-glGetTexImage	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glGetTexImage program -auto
+general-object-namespace-pollution-program-glTexSubImage2D	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glTexSubImage2D program -auto
+general-object-namespace-pollution-renderbuffer-glBitmap	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glBitmap renderbuffer -auto
+general-object-namespace-pollution-renderbuffer-glClear	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glClear renderbuffer -auto
+general-object-namespace-pollution-renderbuffer-glCopyPixels	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glCopyPixels renderbuffer -auto
+general-object-namespace-pollution-renderbuffer-glCopyTexSubImage2D	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glCopyTexSubImage2D renderbuffer -auto
+general-object-namespace-pollution-renderbuffer-glDrawPixels	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glDrawPixels renderbuffer -auto
+general-object-namespace-pollution-renderbuffer-glGetTexImage	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glGetTexImage renderbuffer -auto
+general-object-namespace-pollution-renderbuffer-glTexSubImage2D	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glTexSubImage2D renderbuffer -auto
+general-object-namespace-pollution-texture-glBitmap	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glBitmap texture -auto
+general-object-namespace-pollution-texture-glClear	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glClear texture -auto
+general-object-namespace-pollution-texture-glCopyPixels	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glCopyPixels texture -auto
+general-object-namespace-pollution-texture-glCopyTexSubImage2D	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glCopyTexSubImage2D texture -auto
+general-object-namespace-pollution-texture-glDrawPixels	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glDrawPixels texture -auto
+general-object-namespace-pollution-texture-glGetTexImage	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glGetTexImage texture -auto
+general-object-namespace-pollution-texture-glTexSubImage2D	/nfs/TWO/x86/piglit/bin/general-object-namespace-pollution glTexSubImage2D texture -auto
+general-occlusion-query-discard	/nfs/TWO/x86/piglit/bin/general-occlusion-query-discard -auto
+general-oes-read-format	/nfs/TWO/x86/piglit/bin/general-oes-read-format -auto
+general-pbo-drawpixels	/nfs/TWO/x86/piglit/bin/general-pbo-drawpixels -auto
+general-pbo-getteximage	/nfs/TWO/x86/piglit/bin/general-pbo-getteximage -auto
+general-pbo-read-argb8888	/nfs/TWO/x86/piglit/bin/general-pbo-read-argb8888 -auto
+general-pbo-readpixels-small	/nfs/TWO/x86/piglit/bin/general-pbo-readpixels-small -auto
+general-pbo-teximage	/nfs/TWO/x86/piglit/bin/general-pbo-teximage -auto
+general-pbo-teximage-tiling	/nfs/TWO/x86/piglit/bin/general-pbo-teximage-tiling -auto
+general-pbo-teximage-tiling-2	/nfs/TWO/x86/piglit/bin/general-pbo-teximage-tiling-2 -auto
+general-point-line-no-cull	/nfs/TWO/x86/piglit/bin/general-point-line-no-cull -auto
+general-polygon-mode	/nfs/TWO/x86/piglit/bin/general-polygon-mode -auto
+general-polygon-mode-facing	/nfs/TWO/x86/piglit/bin/general-polygon-mode-facing -auto
+general-polygon-mode-offset	/nfs/TWO/x86/piglit/bin/general-polygon-mode-offset -auto
+general-polygon-offset	/nfs/TWO/x86/piglit/bin/general-polygon-offset -auto
+general-pos-array	/nfs/TWO/x86/piglit/bin/general-pos-array -auto
+general-provoking-vertex	/nfs/TWO/x86/piglit/bin/general-provoking-vertex -auto
+general-push-pop-color-material	/nfs/TWO/x86/piglit/bin/general-push-pop-color-material -auto
+general-push-pop-texture-state	/nfs/TWO/x86/piglit/bin/general-push-pop-texture-state -auto
+general-quad-invariance	/nfs/TWO/x86/piglit/bin/general-quad-invariance -auto
+general-rasterpos	/nfs/TWO/x86/piglit/bin/general-rasterpos -auto
+general-read-front	/nfs/TWO/x86/piglit/bin/general-read-front -auto
+general-readpix-z	/nfs/TWO/x86/piglit/bin/general-readpix-z -auto
+general-roundmode-getintegerv	/nfs/TWO/x86/piglit/bin/general-roundmode-getintegerv -auto
+general-roundmode-pixelstore	/nfs/TWO/x86/piglit/bin/general-roundmode-pixelstore -auto
+general-select	/nfs/TWO/x86/piglit/bin/general-select -auto
+general-stencil-drawpixels	/nfs/TWO/x86/piglit/bin/general-stencil-drawpixels -auto
+general-stencil-twoside	/nfs/TWO/x86/piglit/bin/general-stencil-twoside -auto
+general-stencil-wrap	/nfs/TWO/x86/piglit/bin/general-stencil-wrap -auto
+general-sync_api	/nfs/TWO/x86/piglit/bin/general-sync_api -auto
+general-tc-renderpass-info	/nfs/TWO/x86/piglit/bin/general-tc-renderpass-info -auto
+general-tex-errors	/nfs/TWO/x86/piglit/bin/general-tex-errors -auto
+general-texgen	/nfs/TWO/x86/piglit/bin/general-texgen -auto
+general-teximage-scale-bias	/nfs/TWO/x86/piglit/bin/general-teximage-scale-bias -auto
+general-texunits	/nfs/TWO/x86/piglit/bin/general-texunits -auto
+general-timer_query	/nfs/TWO/x86/piglit/bin/general-timer_query -auto
+general-triangle-guardband-viewport	/nfs/TWO/x86/piglit/bin/general-triangle-guardband-viewport -auto
+general-two-sided-lighting	/nfs/TWO/x86/piglit/bin/general-two-sided-lighting -auto
+general-two-sided-lighting-separate-specular	/nfs/TWO/x86/piglit/bin/general-two-sided-lighting-separate-specular -auto
+general-user-clip	/nfs/TWO/x86/piglit/bin/general-user-clip -auto
+general-vao-01	/nfs/TWO/x86/piglit/bin/general-vao-01 -auto
+general-vao-02	/nfs/TWO/x86/piglit/bin/general-vao-02 -auto
+general-vao-element-array-buffer	/nfs/TWO/x86/piglit/bin/general-vao-element-array-buffer -auto
+general-varray-disabled	/nfs/TWO/x86/piglit/bin/general-varray-disabled -auto
+general-vbo-bufferdata	/nfs/TWO/x86/piglit/bin/general-vbo-bufferdata -auto
+general-vbo-map-remap	/nfs/TWO/x86/piglit/bin/general-vbo-map-remap -auto
+general-vbo-map-unsync	/nfs/TWO/x86/piglit/bin/general-vbo-map-unsync -auto
+general-vbo-subdata-sync	/nfs/TWO/x86/piglit/bin/general-vbo-subdata-sync -auto
+general-vbo-subdata-zero	/nfs/TWO/x86/piglit/bin/general-vbo-subdata-zero -auto
+general-vertex-fallbacks	/nfs/TWO/x86/piglit/bin/general-vertex-fallbacks -auto
+general-viewport-clamp	/nfs/TWO/x86/piglit/bin/general-viewport-clamp -auto
+general-vs-point_size-zero	/nfs/TWO/x86/piglit/bin/general-vs-point_size-zero -auto
+gl-1.0-attribs-push-pop	/nfs/TWO/x86/piglit/bin/gl-1.0-attribs-push-pop -auto
+gl-1.0-begin-end-line-loop	/nfs/TWO/x86/piglit/bin/gl-1.0-begin-end-line-loop -auto
+gl-1.0-beginend-coverage	/nfs/TWO/x86/piglit/bin/gl-1.0-beginend-coverage -auto
+gl-1.0-bitmap-heart-dance	/nfs/TWO/x86/piglit/bin/gl-1.0-bitmap-heart-dance -auto
+gl-1.0-bitmap-scissor-cache	/nfs/TWO/x86/piglit/bin/gl-1.0-bitmap-scissor-cache -auto
+gl-1.0-dlist-beginend	/nfs/TWO/x86/piglit/bin/gl-1.0-dlist-beginend -auto
+gl-1.0-dlist-bitmap	/nfs/TWO/x86/piglit/bin/gl-1.0-dlist-bitmap -auto
+gl-1.0-dlist-materials	/nfs/TWO/x86/piglit/bin/gl-1.0-dlist-materials -auto
+gl-1.0-dlist-shademodel	/nfs/TWO/x86/piglit/bin/gl-1.0-dlist-shademodel -auto
+gl-1.0-drawbuffer-modes	/nfs/TWO/x86/piglit/bin/gl-1.0-drawbuffer-modes -auto
+gl-1.0-drawpixels-color-index	/nfs/TWO/x86/piglit/bin/gl-1.0-drawpixels-color-index -auto
+gl-1.0-drawpixels-depth-test	/nfs/TWO/x86/piglit/bin/gl-1.0-drawpixels-depth-test -auto
+gl-1.0-drawpixels-stencil-test	/nfs/TWO/x86/piglit/bin/gl-1.0-drawpixels-stencil-test -auto
+gl-1.0-edgeflag	/nfs/TWO/x86/piglit/bin/gl-1.0-edgeflag -auto
+gl-1.0-edgeflag-const	/nfs/TWO/x86/piglit/bin/gl-1.0-edgeflag-const -auto
+gl-1.0-edgeflag-feedback	/nfs/TWO/x86/piglit/bin/gl-1.0-edgeflag-feedback -auto
+gl-1.0-edgeflag-quads	/nfs/TWO/x86/piglit/bin/gl-1.0-edgeflag-quads -auto
+gl-1.0-empty-begin-end-clause	/nfs/TWO/x86/piglit/bin/gl-1.0-empty-begin-end-clause -auto
+gl-1.0-fog-linear-floor	/nfs/TWO/x86/piglit/bin/gl-1.0-fog-linear-floor -auto
+gl-1.0-fpexceptions	/nfs/TWO/x86/piglit/bin/gl-1.0-fpexceptions -auto
+gl-1.0-front-back-interleave	/nfs/TWO/x86/piglit/bin/gl-1.0-front-back-interleave -auto
+gl-1.0-front-invalidate-back	/nfs/TWO/x86/piglit/bin/gl-1.0-front-invalidate-back -auto
+gl-1.0-logicop	/nfs/TWO/x86/piglit/bin/gl-1.0-logicop -auto
+gl-1.0-long-dlist	/nfs/TWO/x86/piglit/bin/gl-1.0-long-dlist -auto
+gl-1.0-long-line-loop	/nfs/TWO/x86/piglit/bin/gl-1.0-long-line-loop -auto
+gl-1.0-no-op-paths	/nfs/TWO/x86/piglit/bin/gl-1.0-no-op-paths -auto
+gl-1.0-polygon-line-aa	/nfs/TWO/x86/piglit/bin/gl-1.0-polygon-line-aa -auto
+gl-1.0-push-no-attribs	/nfs/TWO/x86/piglit/bin/gl-1.0-push-no-attribs -auto
+gl-1.0-rastercolor	/nfs/TWO/x86/piglit/bin/gl-1.0-rastercolor -auto
+gl-1.0-read-cache-stress-test	/nfs/TWO/x86/piglit/bin/gl-1.0-read-cache-stress-test -auto
+gl-1.0-read-front-after-swap	/nfs/TWO/x86/piglit/bin/gl-1.0-read-front-after-swap -auto
+gl-1.0-readpix	/nfs/TWO/x86/piglit/bin/gl-1.0-readpix -auto
+gl-1.0-readpixels-oob	/nfs/TWO/x86/piglit/bin/gl-1.0-readpixels-oob -auto
+gl-1.0-rendermode-feedback	/nfs/TWO/x86/piglit/bin/gl-1.0-rendermode-feedback -auto
+gl-1.0-scissor-bitmap	/nfs/TWO/x86/piglit/bin/gl-1.0-scissor-bitmap -auto
+gl-1.0-scissor-clear	/nfs/TWO/x86/piglit/bin/gl-1.0-scissor-clear -auto
+gl-1.0-scissor-copypixels	/nfs/TWO/x86/piglit/bin/gl-1.0-scissor-copypixels -auto
+gl-1.0-scissor-depth-clear	/nfs/TWO/x86/piglit/bin/gl-1.0-scissor-depth-clear -auto
+gl-1.0-scissor-depth-clear-negative-xy	/nfs/TWO/x86/piglit/bin/gl-1.0-scissor-depth-clear-negative-xy -auto
+gl-1.0-scissor-many	/nfs/TWO/x86/piglit/bin/gl-1.0-scissor-many -auto
+gl-1.0-scissor-offscreen	/nfs/TWO/x86/piglit/bin/gl-1.0-scissor-offscreen -auto
+gl-1.0-scissor-polygon	/nfs/TWO/x86/piglit/bin/gl-1.0-scissor-polygon -auto
+gl-1.0-scissor-stencil-clear	/nfs/TWO/x86/piglit/bin/gl-1.0-scissor-stencil-clear -auto
+gl-1.0-simple-readbuffer	/nfs/TWO/x86/piglit/bin/gl-1.0-simple-readbuffer -auto
+gl-1.0-spot-light	/nfs/TWO/x86/piglit/bin/gl-1.0-spot-light -auto
+gl-1.0-swapbuffers-behavior	/nfs/TWO/x86/piglit/bin/gl-1.0-swapbuffers-behavior -auto
+gl-1.0-texgen	/nfs/TWO/x86/piglit/bin/gl-1.0-texgen -auto
+gl-1.0-texture-matrix-push-pop	/nfs/TWO/x86/piglit/bin/gl-1.0-texture-matrix-push-pop -auto
+gl-1.0-textured-triangle	/nfs/TWO/x86/piglit/bin/gl-1.0-textured-triangle -auto
+gl-1.0-user-clip-all-planes	/nfs/TWO/x86/piglit/bin/gl-1.0-user-clip-all-planes -auto
+gl-1.1-color-material-array	/nfs/TWO/x86/piglit/bin/gl-1.1-color-material-array -auto
+gl-1.1-color-material-unused-normal-array	/nfs/TWO/x86/piglit/bin/gl-1.1-color-material-unused-normal-array -auto
+gl-1.1-draw-arrays-start	/nfs/TWO/x86/piglit/bin/gl-1.1-draw-arrays-start -auto
+gl-1.1-drawarrays-vertex-count-varray-GL_POINTS	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 varray GL_POINTS -auto
+gl-1.1-drawarrays-vertex-count-vbo-GL_POINTS	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 vbo GL_POINTS -auto
+gl-1.1-drawarrays-vertex-count-varray-GL_LINE_LOOP	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 varray GL_LINE_LOOP -auto
+gl-1.1-drawarrays-vertex-count-vbo-GL_LINE_LOOP	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 vbo GL_LINE_LOOP -auto
+gl-1.1-drawarrays-vertex-count-varray-GL_LINE_STRIP	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 varray GL_LINE_STRIP -auto
+gl-1.1-drawarrays-vertex-count-vbo-GL_LINE_STRIP	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 vbo GL_LINE_STRIP -auto
+gl-1.1-drawarrays-vertex-count-varray-GL_LINES	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 varray GL_LINES -auto
+gl-1.1-drawarrays-vertex-count-vbo-GL_LINES	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 vbo GL_LINES -auto
+gl-1.1-drawarrays-vertex-count-varray-GL_TRIANGLES	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 varray GL_TRIANGLES -auto
+gl-1.1-drawarrays-vertex-count-vbo-GL_TRIANGLES	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 vbo GL_TRIANGLES -auto
+gl-1.1-drawarrays-vertex-count-varray-GL_TRIANGLE_STRIP	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 varray GL_TRIANGLE_STRIP -auto
+gl-1.1-drawarrays-vertex-count-vbo-GL_TRIANGLE_STRIP	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 vbo GL_TRIANGLE_STRIP -auto
+gl-1.1-drawarrays-vertex-count-varray-GL_TRIANGLE_FAN	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 varray GL_TRIANGLE_FAN -auto
+gl-1.1-drawarrays-vertex-count-vbo-GL_TRIANGLE_FAN	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 vbo GL_TRIANGLE_FAN -auto
+gl-1.1-drawarrays-vertex-count-varray-GL_QUADS	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 varray GL_QUADS -auto
+gl-1.1-drawarrays-vertex-count-vbo-GL_QUADS	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 vbo GL_QUADS -auto
+gl-1.1-drawarrays-vertex-count-varray-GL_QUAD_STRIP	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 varray GL_QUAD_STRIP -auto
+gl-1.1-drawarrays-vertex-count-vbo-GL_QUAD_STRIP	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 vbo GL_QUAD_STRIP -auto
+gl-1.1-drawarrays-vertex-count-varray-GL_POLYGON	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 varray GL_POLYGON -auto
+gl-1.1-drawarrays-vertex-count-vbo-GL_POLYGON	/nfs/TWO/x86/piglit/bin/gl-1.1-drawarrays-vertex-count 100000 vbo GL_POLYGON -auto
+gl-1.1-read-pixels-after-display-list	/nfs/TWO/x86/piglit/bin/gl-1.1-read-pixels-after-display-list -auto
+gl-1.1-set-vertex-color-after-draw	/nfs/TWO/x86/piglit/bin/gl-1.1-set-vertex-color-after-draw -auto
+gl-1.1-xor	/nfs/TWO/x86/piglit/bin/gl-1.1-xor -auto
+gl-1.1-xor-copypixels	/nfs/TWO/x86/piglit/bin/gl-1.1-xor-copypixels -auto
+gl-1.2-rescale-normal	/nfs/TWO/x86/piglit/bin/gl-1.2-rescale-normal -auto
+gl-1.2-texparameter-before-teximage	/nfs/TWO/x86/piglit/bin/gl-1.2-texparameter-before-teximage -auto
+gl-1.2-texture-base-level	/nfs/TWO/x86/piglit/bin/gl-1.2-texture-base-level -auto
+gl-1.3-alpha_to_coverage_nop	/nfs/TWO/x86/piglit/bin/gl-1.3-alpha_to_coverage_nop -auto
+gl-1.3-texture-env	/nfs/TWO/x86/piglit/bin/gl-1.3-texture-env -auto
+gl-1.4-dlist-multidrawarrays	/nfs/TWO/x86/piglit/bin/gl-1.4-dlist-multidrawarrays -auto
+gl-1.4-multidrawarrays-errors	/nfs/TWO/x86/piglit/bin/gl-1.4-multidrawarrays-errors -auto
+gl-1.4-polygon-offset	/nfs/TWO/x86/piglit/bin/gl-1.4-polygon-offset -auto
+gl-1.4-rgba-mipmap-texture-with-rgb-visual	/nfs/TWO/x86/piglit/bin/gl-1.4-rgba-mipmap-texture-with-rgb-visual -auto
+gl-1.4-tex1d-2dborder	/nfs/TWO/x86/piglit/bin/gl-1.4-tex1d-2dborder -auto
+gl-1.5-gen-buffers-unique	/nfs/TWO/x86/piglit/bin/gl-1.5-gen-buffers-unique -auto
+gl-1.5-get-array-attribs	/nfs/TWO/x86/piglit/bin/gl-1.5-get-array-attribs -auto
+gl-1.5-normal3b3s-invariance	/nfs/TWO/x86/piglit/bin/gl-1.5-normal3b3s-invariance -auto
+gl-1.5-vertex-buffer-offsets	/nfs/TWO/x86/piglit/bin/gl-1.5-vertex-buffer-offsets -auto
+gl-2.0-edgeflag	/nfs/TWO/x86/piglit/bin/gl-2.0-edgeflag -auto
+gl-2.0-edgeflag-immediate	/nfs/TWO/x86/piglit/bin/gl-2.0-edgeflag-immediate -auto
+gl-2.0-glsl-link-empty-prog	/nfs/TWO/x86/piglit/bin/gl-2.0-glsl-link-empty-prog -auto
+gl-2.0-large-point-fs	/nfs/TWO/x86/piglit/bin/gl-2.0-large-point-fs -auto
+gl-2.0-reuse_fragment_shader	/nfs/TWO/x86/piglit/bin/gl-2.0-reuse_fragment_shader -auto
+gl-2.0-shader-materials	/nfs/TWO/x86/piglit/bin/gl-2.0-shader-materials -auto
+gl-2.0-two-sided-stencil	/nfs/TWO/x86/piglit/bin/gl-2.0-two-sided-stencil -auto
+gl-2.0-vertex-attr-0	/nfs/TWO/x86/piglit/bin/gl-2.0-vertex-attr-0 -auto
+gl-2.0-vertex-const-attr	/nfs/TWO/x86/piglit/bin/gl-2.0-vertex-const-attr -auto
+gl-2.0-vertex-program-two-side	/nfs/TWO/x86/piglit/bin/gl-2.0-vertex-program-two-side -auto
+gl-2.0-vertexattribpointer	/nfs/TWO/x86/piglit/bin/gl-2.0-vertexattribpointer -auto
+gl-2.0-vertexattribpointer-size-3	/nfs/TWO/x86/piglit/bin/gl-2.0-vertexattribpointer-size-3 -auto
+gl-2.1-fbo-mrt-alphatest-no-buffer-zero-write	/nfs/TWO/x86/piglit/bin/gl-2.1-fbo-mrt-alphatest-no-buffer-zero-write -auto
+gl-2.1-minmax	/nfs/TWO/x86/piglit/bin/gl-2.1-minmax -auto
+gl-2.1-pbo	/nfs/TWO/x86/piglit/bin/gl-2.1-pbo -auto
+gl-2.1-point-smooth	/nfs/TWO/x86/piglit/bin/gl-2.1-point-smooth -auto
+gl-2.1-polygon-stipple-fs	/nfs/TWO/x86/piglit/bin/gl-2.1-polygon-stipple-fs -auto
+texturing-1-1-linear-texture	/nfs/TWO/x86/piglit/bin/texturing-1-1-linear-texture -auto
+texturing-array-depth-roundtrip	/nfs/TWO/x86/piglit/bin/texturing-array-depth-roundtrip -auto
+texturing-array-texture	/nfs/TWO/x86/piglit/bin/texturing-array-texture -auto
+texturing-bptc-compress-alpha	/nfs/TWO/x86/piglit/bin/texturing-bptc-compress-alpha -auto
+texturing-bptc-float-modes	/nfs/TWO/x86/piglit/bin/texturing-bptc-float-modes -auto
+texturing-bptc-modes	/nfs/TWO/x86/piglit/bin/texturing-bptc-modes -auto
+texturing-copyteximage	/nfs/TWO/x86/piglit/bin/texturing-copyteximage -auto
+texturing-copyteximage-border	/nfs/TWO/x86/piglit/bin/texturing-copyteximage-border -auto
+texturing-copyteximage-clipping	/nfs/TWO/x86/piglit/bin/texturing-copyteximage-clipping -auto
+texturing-copytexsubimage	/nfs/TWO/x86/piglit/bin/texturing-copytexsubimage -auto
+texturing-crossbar	/nfs/TWO/x86/piglit/bin/texturing-crossbar -auto
+texturing-cubemap	/nfs/TWO/x86/piglit/bin/texturing-cubemap -auto
+texturing-cubemap-getteximage-pbo	/nfs/TWO/x86/piglit/bin/texturing-cubemap-getteximage-pbo -auto
+texturing-cubemap-mismatch	/nfs/TWO/x86/piglit/bin/texturing-cubemap-mismatch -auto
+texturing-cubemap-shader	/nfs/TWO/x86/piglit/bin/texturing-cubemap-shader -auto
+texturing-depth-cube-map	/nfs/TWO/x86/piglit/bin/texturing-depth-cube-map -auto
+texturing-depth-level-clamp	/nfs/TWO/x86/piglit/bin/texturing-depth-level-clamp -auto
+texturing-depth-tex-compare	/nfs/TWO/x86/piglit/bin/texturing-depth-tex-compare -auto
+texturing-depth-tex-modes-glsl	/nfs/TWO/x86/piglit/bin/texturing-depth-tex-modes-glsl -auto
+texturing-fragment-and-vertex-texturing	/nfs/TWO/x86/piglit/bin/texturing-fragment-and-vertex-texturing -auto
+texturing-fxt1-teximage	/nfs/TWO/x86/piglit/bin/texturing-fxt1-teximage -auto
+texturing-gen-compressed-teximage	/nfs/TWO/x86/piglit/bin/texturing-gen-compressed-teximage -auto
+texturing-gen-nonzero-unit	/nfs/TWO/x86/piglit/bin/texturing-gen-nonzero-unit -auto
+texturing-gen-teximage	/nfs/TWO/x86/piglit/bin/texturing-gen-teximage -auto
+texturing-gen-texsubimage	/nfs/TWO/x86/piglit/bin/texturing-gen-texsubimage -auto
+texturing-generatemipmap-base-change	/nfs/TWO/x86/piglit/bin/texturing-generatemipmap-base-change -auto
+texturing-generatemipmap-cubemap	/nfs/TWO/x86/piglit/bin/texturing-generatemipmap-cubemap -auto
+texturing-getteximage-depth	/nfs/TWO/x86/piglit/bin/texturing-getteximage-depth -auto
+texturing-getteximage-formats	/nfs/TWO/x86/piglit/bin/texturing-getteximage-formats -auto
+texturing-getteximage-luminance	/nfs/TWO/x86/piglit/bin/texturing-getteximage-luminance -auto
+texturing-getteximage-simple	/nfs/TWO/x86/piglit/bin/texturing-getteximage-simple -auto
+texturing-getteximage-targets-1D	/nfs/TWO/x86/piglit/bin/texturing-getteximage-targets 1D -auto
+texturing-getteximage-targets-2D	/nfs/TWO/x86/piglit/bin/texturing-getteximage-targets 2D -auto
+texturing-getteximage-targets-3D	/nfs/TWO/x86/piglit/bin/texturing-getteximage-targets 3D -auto
+texturing-incomplete-cubemap	/nfs/TWO/x86/piglit/bin/texturing-incomplete-cubemap -auto
+texturing-incomplete-texture	/nfs/TWO/x86/piglit/bin/texturing-incomplete-texture -auto
+texturing-large-tex	/nfs/TWO/x86/piglit/bin/texturing-large-tex -auto
+texturing-levelclamp	/nfs/TWO/x86/piglit/bin/texturing-levelclamp -auto
+texturing-lodbias	/nfs/TWO/x86/piglit/bin/texturing-lodbias -auto
+texturing-lodclamp	/nfs/TWO/x86/piglit/bin/texturing-lodclamp -auto
+texturing-lodclamp-between	/nfs/TWO/x86/piglit/bin/texturing-lodclamp-between -auto
+texturing-lodclamp-between-max	/nfs/TWO/x86/piglit/bin/texturing-lodclamp-between-max -auto
+texturing-max-samplers	/nfs/TWO/x86/piglit/bin/texturing-max-samplers -auto
+texturing-max-texture-size	/nfs/TWO/x86/piglit/bin/texturing-max-texture-size -auto
+texturing-max-texture-size-level	/nfs/TWO/x86/piglit/bin/texturing-max-texture-size-level -auto
+texturing-mipmap-setup	/nfs/TWO/x86/piglit/bin/texturing-mipmap-setup -auto
+texturing-proxy-texture	/nfs/TWO/x86/piglit/bin/texturing-proxy-texture -auto
+texturing-rg-draw-pixels	/nfs/TWO/x86/piglit/bin/texturing-rg-draw-pixels -auto
+texturing-s3tc-errors	/nfs/TWO/x86/piglit/bin/texturing-s3tc-errors -auto
+texturing-s3tc-targeted	/nfs/TWO/x86/piglit/bin/texturing-s3tc-targeted -auto
+texturing-s3tc-teximage	/nfs/TWO/x86/piglit/bin/texturing-s3tc-teximage -auto
+texturing-s3tc-texsubimage	/nfs/TWO/x86/piglit/bin/texturing-s3tc-texsubimage -auto
+texturing-sampler-cube-shadow	/nfs/TWO/x86/piglit/bin/texturing-sampler-cube-shadow -auto
+texturing-sized-texture-format-channels	/nfs/TWO/x86/piglit/bin/texturing-sized-texture-format-channels -auto
+texturing-streaming-texture-leak	/nfs/TWO/x86/piglit/bin/texturing-streaming-texture-leak -auto
+texturing-tex-border-1	/nfs/TWO/x86/piglit/bin/texturing-tex-border-1 -auto
+texturing-tex-miplevel-selection	/nfs/TWO/x86/piglit/bin/texturing-tex-miplevel-selection -auto
+texturing-tex-skipped-unit	/nfs/TWO/x86/piglit/bin/texturing-tex-skipped-unit -auto
+texturing-tex-srgb	/nfs/TWO/x86/piglit/bin/texturing-tex-srgb -auto
+texturing-tex-upside-down-miptree	/nfs/TWO/x86/piglit/bin/texturing-tex-upside-down-miptree -auto
+texturing-tex3d	/nfs/TWO/x86/piglit/bin/texturing-tex3d -auto
+texturing-tex3d-depth1	/nfs/TWO/x86/piglit/bin/texturing-tex3d-depth1 -auto
+texturing-tex3d-maxsize	/nfs/TWO/x86/piglit/bin/texturing-tex3d-maxsize -auto
+texturing-tex3d-npot	/nfs/TWO/x86/piglit/bin/texturing-tex3d-npot -auto
+texturing-tex3d-over-1gb	/nfs/TWO/x86/piglit/bin/texturing-tex3d-over-1gb -auto
+texturing-texdepth	/nfs/TWO/x86/piglit/bin/texturing-texdepth -auto
+texturing-teximage-colors-GL_RGB	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGB -auto
+texturing-teximage-colors-GL_R3_G3_B2	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_R3_G3_B2 -auto
+texturing-teximage-colors-GL_RGB4	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGB4 -auto
+texturing-teximage-colors-GL_RGB5	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGB5 -auto
+texturing-teximage-colors-GL_RGB8	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGB8 -auto
+texturing-teximage-colors-GL_SRGB8	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_SRGB8 -auto
+texturing-teximage-colors-GL_RGB10	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGB10 -auto
+texturing-teximage-colors-GL_RGB12	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGB12 -auto
+texturing-teximage-colors-GL_RGB16	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGB16 -auto
+texturing-teximage-colors-GL_RGBA	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGBA -auto
+texturing-teximage-colors-GL_RGBA2	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGBA2 -auto
+texturing-teximage-colors-GL_RGBA4	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGBA4 -auto
+texturing-teximage-colors-GL_RGB5_A1	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGB5_A1 -auto
+texturing-teximage-colors-GL_RGBA8	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGBA8 -auto
+texturing-teximage-colors-GL_RGB10_A2	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGB10_A2 -auto
+texturing-teximage-colors-GL_SRGB8_ALPHA8	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_SRGB8_ALPHA8 -auto
+texturing-teximage-colors-GL_RGBA12	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGBA12 -auto
+texturing-teximage-colors-GL_RGBA16	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_RGBA16 -auto
+texturing-teximage-colors-GL_ALPHA	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_ALPHA -auto
+texturing-teximage-colors-GL_ALPHA4	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_ALPHA4 -auto
+texturing-teximage-colors-GL_ALPHA8	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_ALPHA8 -auto
+texturing-teximage-colors-GL_ALPHA12	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_ALPHA12 -auto
+texturing-teximage-colors-GL_ALPHA16	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_ALPHA16 -auto
+texturing-teximage-colors-GL_LUMINANCE	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_LUMINANCE -auto
+texturing-teximage-colors-GL_LUMINANCE4	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_LUMINANCE4 -auto
+texturing-teximage-colors-GL_LUMINANCE8	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_LUMINANCE8 -auto
+texturing-teximage-colors-GL_SLUMINANCE8	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_SLUMINANCE8 -auto
+texturing-teximage-colors-GL_LUMINANCE12	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_LUMINANCE12 -auto
+texturing-teximage-colors-GL_LUMINANCE16	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_LUMINANCE16 -auto
+texturing-teximage-colors-GL_LUMINANCE_ALPHA	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_LUMINANCE_ALPHA -auto
+texturing-teximage-colors-GL_LUMINANCE4_ALPHA4	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_LUMINANCE4_ALPHA4 -auto
+texturing-teximage-colors-GL_LUMINANCE6_ALPHA2	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_LUMINANCE6_ALPHA2 -auto
+texturing-teximage-colors-GL_LUMINANCE8_ALPHA8	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_LUMINANCE8_ALPHA8 -auto
+texturing-teximage-colors-GL_SLUMINANCE8_ALPHA8	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_SLUMINANCE8_ALPHA8 -auto
+texturing-teximage-colors-GL_LUMINANCE12_ALPHA4	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_LUMINANCE12_ALPHA4 -auto
+texturing-teximage-colors-GL_LUMINANCE12_ALPHA12	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_LUMINANCE12_ALPHA12 -auto
+texturing-teximage-colors-GL_LUMINANCE16_ALPHA16	/nfs/TWO/x86/piglit/bin/texturing-teximage-colors GL_LUMINANCE16_ALPHA16 -auto
+texturing-teximage-errors	/nfs/TWO/x86/piglit/bin/texturing-teximage-errors -auto
+texturing-texrect-many	/nfs/TWO/x86/piglit/bin/texturing-texrect-many -auto
+texturing-texredefine	/nfs/TWO/x86/piglit/bin/texturing-texredefine -auto
+texturing-texsubimage	/nfs/TWO/x86/piglit/bin/texturing-texsubimage -auto
+texturing-texsubimage-depth-formats	/nfs/TWO/x86/piglit/bin/texturing-texsubimage-depth-formats -auto
+texturing-texsubimage-row-length-bounds	/nfs/TWO/x86/piglit/bin/texturing-texsubimage-row-length-bounds -auto
+texturing-texsubimage-sync	/nfs/TWO/x86/piglit/bin/texturing-texsubimage-sync -auto
+texturing-texsubimage-unpack	/nfs/TWO/x86/piglit/bin/texturing-texsubimage-unpack -auto
+texturing-texture-al	/nfs/TWO/x86/piglit/bin/texturing-texture-al -auto
+texturing-texture-packed-formats	/nfs/TWO/x86/piglit/bin/texturing-texture-packed-formats -auto
+texturing-texture-rg	/nfs/TWO/x86/piglit/bin/texturing-texture-rg -auto
+texturing-texwrap	/nfs/TWO/x86/piglit/bin/texturing-texwrap -auto
+texturing-zero-tex-coord	/nfs/TWO/x86/piglit/bin/texturing-zero-tex-coord -auto
+triangle-rasterization-overdraw	/nfs/TWO/x86/piglit/bin/triangle-rasterization-overdraw -auto

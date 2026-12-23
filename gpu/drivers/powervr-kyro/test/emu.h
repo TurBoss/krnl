@@ -7,6 +7,7 @@
 
 #include "drivers/common/test/ddc_eeprom.h"
 #include "drivers/powervr-kyro/test/isp.h"
+#include "drivers/powervr-kyro/test/pcore.h"
 #include "drivers/powervr-kyro/kyro_regs.h"
 #include <cstdint>
 #include <functional>
@@ -99,6 +100,7 @@ struct Kyro {
     uint32_t lut_stale = 0;       // data words without an index before them
     Isp isp;
     bool rendering = false; // started, rendered once the driver looks at the progress counters
+    PCore pcore;            // the firmware threads, when the driver boots them
 
     Kyro() {
         reg[K::kI2cDdc / 4] = reg[K::kI2cEncoder / 4] = kI2cOther | 3;
@@ -129,6 +131,13 @@ struct Kyro {
             lut[reg[K::kLutIndex / 4] & 255] = v & 0xffffff;
         }
         if (off == K::kStartRender) start_render(v);
+        if (off == K::kSoftReset && pcore.booted) error("host write of the reset register while BG3D owns the ISP");
+        if (off == K::kThread0 && !(v & 1)) pcore.booted = false, pcore.pending.clear();
+        if (off == K::kThread0 && (v & 1)) firmware().boot(reg[K::kThread0Entry / 4], reg[K::kSoftReset / 4], reg[K::kCore1Translation / 4]);
+        if (off == K::kDoorbell0 || off == K::kDoorbell1) {
+            reg[off / 4] = v;
+            return firmware().doorbell(off == K::kDoorbell1, v);
+        }
         if (off == K::kSoftReset && !(v & K::kRst3d)) {
             if (rendering) error("3D unit reset during a render");
             reg[K::kRenderSig0 / 4] = 0;
@@ -136,6 +145,24 @@ struct Kyro {
         if ((off >= 0x600 && off < 0x700) || (off >= 0xbfc && off < K::kSdramArb)) return void(reg[off / 4] = v); // render registers stay out of the log
         log.push_back({off, v, in_vblank()});
         reg[off / 4] = v;
+    }
+    PCore& firmware() {
+        pcore.vram = &vram, pcore.error = error;
+        pcore.render = [this](const uint32_t* pairs, uint32_t count) { // BG3D loads the pairs, resets and starts the ISP
+            if (rendering) return error("BG3D render during a direct render"), false;
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t r = pairs[2 * i];
+                if (r >= K::kRegsBytes || (r & 3)) return error("BG3D pair of register " + std::to_string(r)), false;
+                reg[r / 4] = pairs[2 * i + 1];
+            }
+            isp.vram = vram.data(), isp.vram_bytes = vram.size();
+            const uint64_t before = isp.renders;
+            isp.render(reg);
+            const bool ok = isp.err.empty() && isp.renders == before + 1;
+            if (!isp.err.empty()) error("ISP: " + isp.err), isp.err.clear();
+            return ok;
+        };
+        return pcore;
     }
     void start_render(uint32_t v) {
         if (v != 1) return error("0x680 write of " + std::to_string(v));
