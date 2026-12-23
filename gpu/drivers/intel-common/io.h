@@ -26,6 +26,7 @@ struct Io {
     bool wait(uint32_t reg, uint32_t mask, uint32_t val, uint32_t timeout_us) const {
         return wait_for([&] { return (rd(reg) & mask) == val; }, timeout_us);
     }
+    void delay_us(uint32_t us) const { sys.sleep_ms((us + 999) / 1000); }
 
     void log(const char* a, uint64_t v = ~0ull, const char* b = nullptr, uint64_t w = ~0ull) const;
     bool fail(const char* why);

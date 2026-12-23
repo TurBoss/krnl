@@ -53,7 +53,7 @@ bool emit_hiz(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* 
     return d.snb() ? emit_hiz60(d, b, depth, op, stencil, value) : emit_hiz75(d, b, depth, op, stencil, value);
 }
 
-void emit_finish(Batch&) {} // the fence behind every batch flushes
+void emit_finish(Device&, Batch&) {} // the fence behind every batch flushes
 
 void timestamp(Device& d, Batch& b, uint64_t addr) { gen(d).timestamp(b, addr); }
 

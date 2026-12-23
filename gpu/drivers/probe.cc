@@ -12,6 +12,8 @@ void attach_mali400(abi::IoRing& ring, FbDev& display);
 void attach_mali_bifrost(abi::IoRing& ring, FbDev& display);
 void attach_mali_valhall(abi::IoRing& ring, FbDev& display);
 void attach_pvr_rogue(abi::IoRing& ring, FbDev& display);
+void attach_qcom_adreno(abi::IoRing& ring, FbDev& display);
+void attach_bcm_v3d(abi::IoRing& ring, FbDev& display);
 void attach_powervr_pcx(abi::IoRing& ring, FbDev& display);
 
 namespace {
@@ -24,9 +26,10 @@ struct PciFbDriverEntry {
 
 using PciProbe = FbDev* (*)(abi::IoRing&, const abi::PciDevInfo&);
 
-// The Intel driver for a device ID without an exact table entry: xe, (gen8 once it lands), gen6, else none
+// The Intel driver for a device ID without an exact table entry: xe, gen8, gen6, else none
 PciProbe intel_probe_for(uint16_t device) {
     if (intel_xe_claims(device)) return probe_intel_xe_pci;
+    if (intel_gen8_claims(device)) return probe_intel_gen8_pci;
     if (intel_gen6_claims(device)) return probe_intel_gen6_pci;
     return nullptr;
 }
@@ -122,6 +125,26 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendAti,    abi::kPciDevAtiM6Ly,     probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiM6Lz,     probe_ati_radeon_pci},
     {abi::kPciVendAti,    abi::kPciDevAtiRv200,    probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiR200Bb, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiR200Qh, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiR200Ql, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiR200Qm, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiRv250If, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiRv250Ig, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiM9Ld, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiM9Lf, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiM9Lg, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiRv2805960, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiRv2805961, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiRv2805962, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiRv2805964, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiRv2805965, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiM9p5c61, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiM9p5c63, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiRs3005834, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiRs3005835, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiRs3507834, probe_ati_radeon_pci},
+    {abi::kPciVendAti,    abi::kPciDevAtiRs3507835, probe_ati_radeon_pci},
     // SiS 315H, 315, 315PRO
     {abi::kPciVendSis, 0x0310u, probe_sis_315_pci}, {abi::kPciVendSis, 0x0315u, probe_sis_315_pci}, {abi::kPciVendSis, 0x0325u, probe_sis_315_pci},
     // Intel i810, i810-DC100, i810E, i815
@@ -314,9 +337,9 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
     // Prefetchable BARs are VRAM apertures: map them write-combining (VirtIO keeps its config BAR uncached).
     q.aux[1] = (parse_hex_n(ln + 8, 4) == abi::kPciVendVirtio) ? 0u : (1u << abi::kPciNumBars) - 1u;
-    // Intel Xe: BAR0 holds registers and the GGTT PTE array and must stay uncached (Linux maps MMIO UC);
-    // BAR2 is the prefetchable LMEM aperture and stays write-combining.
-    if (probe == probe_intel_xe_pci) q.aux[1] = 1u << 2;
+    // Intel Xe and Gen6-11: BAR0 holds MMIO plus the GGTT PTE array and stays uncached (Linux maps MMIO UC);
+    // BAR2 is the prefetchable aperture (LMEM or GMADR) and stays write-combining.
+    if (probe == probe_intel_xe_pci || probe == probe_intel_gen8_pci || probe == probe_intel_gen6_pci) q.aux[1] = 1u << 2;
     // Pineview has registers in BAR0 and page table entries in BAR3. Only the aperture allows combined writes.
     const uint32_t pnv_dev = parse_hex_n(ln + 13, 4);
     if (parse_hex_n(ln + 8, 4) == 0x8086 && (pnv_dev == 0xa001 || pnv_dev == 0xa011)) q.aux[1] = 1u << 2;
@@ -346,17 +369,14 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
         if (ll < 17 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
         const uint16_t vend = parse_hex_n(ln + 8, 4);
         const uint16_t did  = parse_hex_n(ln + 13, 4);
-        bool bmg = false, listed = false;
+        bool listed = false;
         for (size_t i = 0; i < count; ++i) {
             const auto& drv = table[i];
             if (drv.vendor == vend && drv.device == did) {
                 listed = true;
                 if (FbDev* d = map_and_probe(ring, ln, drv.probe)) return d;
-                // Battlemage must never fall through to the legacy integrated Intel display driver.
-                if (vend == abi::kPciVendIntel && (did == 0xE212u || did == 0xE223u)) bmg = true;
             }
         }
-        if (bmg) continue;
         if (table == kNativeGpuDrivers && vend == abi::kPciVendAti && abi::pci_is_amd_gcn(did)) {
             if (FbDev* d = map_and_probe(ring, ln, probe_amd_gcn_pci)) return d;
         }
@@ -397,6 +417,8 @@ FbDev* probe_display(abi::IoRing& ring) {
         });
         if (plat) {
             attach_mali_bifrost(ring, *plat);
+            attach_qcom_adreno(ring, *plat);
+            attach_bcm_v3d(ring, *plat);
             attach_mali_valhall(ring, *plat);
             return plat;
         }
@@ -408,6 +430,7 @@ FbDev* probe_display(abi::IoRing& ring) {
         attach_mali_bifrost(ring, *d);
         attach_mali_valhall(ring, *d);
         attach_pvr_rogue(ring, *d);
+        attach_qcom_adreno(ring, *d);
         return d;
     }
 

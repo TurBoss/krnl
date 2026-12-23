@@ -2474,17 +2474,24 @@ NVT_HDRS := gpu/drivers/nv-tesla/nvt.h gpu/drivers/nv-tesla/accel.h gpu/drivers/
 INTEL_RENDER := render render_rect render_shadow render_native render_hiz render_ms render_pipe render_index render_query render_fmt
 INTEL_RENDER_HDRS := gpu/drivers/intel-common/render.h gpu/drivers/common/shader_cache.h gpu/drivers/intel-common/render_state.h gpu/drivers/intel-common/render_compute.h gpu/drivers/intel-common/device.h gpu/drivers/intel-common/hang.h gpu/core/util/sw_fmt.h gpu/core/pipe.h gpu/drivers/intel-xe/eu/cg.h
 
-GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt irq gtt ring blt rcs display tiles crc render_gen render_state render_state60 render_compute render_compute60 layout watermark $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
-GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h \
+GEN6_OBJS := $(patsubst %,$(USER_DIR)/fb_gen6_%.o,driver gt irq gtt ring blt rcs display outputs modeset modeset_hsw iclk tiles crc render_gen render_state render_state60 render_compute render_compute60 layout watermark $(INTEL_RENDER)) $(USER_DIR)/fb_intel_io.o
+GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-common/gmbus.h gpu/drivers/intel-common/dp_aux.h gpu/drivers/intel-common/dp_link.h gpu/drivers/intel-common/ddi.h gpu/drivers/intel-common/wrpll.h gpu/drivers/intel-common/wrpll_tables.h gpu/drivers/common/mode.h gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h \
 	gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h $(FB_DRV_H) $(ABI_HDRS) \
 	include/abi/pci.h user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
-XE_SRCS := driver uncore mem mtl disp_core dpll ddi gmbus modeset display engine blt tiles rcs render_state render_depth render_compute layout $(INTEL_RENDER)
+# fb_intel_io.o comes with GEN6_OBJS
+GEN8_OBJS := $(patsubst %,$(USER_DIR)/fb_gen8_%.o,driver uncore topology gtt ppgtt lrc engine blt display display_ddi display_skl display_chv dpio_chv pll \
+	layout rcs render_state render_depth render_compute $(INTEL_RENDER))
+GEN8_HDRS := $(wildcard gpu/drivers/intel-gen8/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-common/gmbus.h gpu/drivers/intel-common/dp_aux.h gpu/drivers/intel-common/ddi.h gpu/drivers/intel-common/dp_link.h gpu/drivers/intel-common/wrpll.h gpu/drivers/intel-common/wrpll_tables.h gpu/drivers/common/mode.h gpu/drivers/intel-common/hang.h gpu/drivers/intel-common/devid.h \
+	gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h \
+	$(FB_DRV_H) $(ABI_HDRS) include/abi/pci.h user/common/ring_client.h
+
+XE_SRCS := driver uncore mem mtl disp_core disp14 cx0 tc14 dpll ddi modeset display display_fw platform engine blt tiles rcs render_state render_depth render_compute layout $(INTEL_RENDER)
 XE_EU_SRCS := gen encode flow msg swsb isel fp64 stage geom geom60 tess tess75 compute compute60 opt sched ra spill legalize cg
 XE_OBJS := $(patsubst %,$(USER_DIR)/fb_xe_%.o,$(XE_SRCS)) $(patsubst %,$(USER_DIR)/fb_xe_eu_%.o,$(XE_EU_SRCS))
 XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-xe/gt.h $(INTEL_RENDER_HDRS) \
 	gpu/drivers/intel-xe/xe_genxml.h gpu/drivers/intel-xe/eu/cg.h gpu/core/util/sw_fmt.h gpu/drivers/intel-xe/regs.h gpu/drivers/intel-xe/mmio.h \
-	gpu/drivers/intel-xe/display.h gpu/drivers/intel-xe/xe_tables.h gpu/drivers/common/mode.h \
+	gpu/drivers/intel-xe/display.h gpu/drivers/intel-common/gmbus.h gpu/drivers/intel-common/dp_aux.h gpu/drivers/intel-common/dp_link.h gpu/drivers/intel-xe/xe_tables.h gpu/drivers/intel-common/devid.h gpu/drivers/common/mode.h \
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h gpu/core/pipe.h $(FB_DRV_H) \
 	$(ABI_HDRS) user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
@@ -2495,10 +2502,15 @@ SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS)
 
 MALI_VALHALL_OBJS := $(patsubst %,$(USER_DIR)/fb_mali_valhall_%.o,driver device)
 SUN_FFB_OBJS := $(patsubst %,$(USER_DIR)/fb_sun_ffb_%.o,driver ffb_2d ffb_display ffb_3d ffb_fog afb)
+QCOM_ADRENO_SRCS := driver chip hfi rpmh mmu gmu gpu layout cs fmt desc border ir3_isa rt gfx prim vfd blit tex mem prog surf queue hooks draw ir3_cg ir3_ra ir3_emit compute render static_regs
+QCOM_ADRENO_OBJS := $(patsubst %,$(USER_DIR)/fb_qcom_adreno_%.o,$(QCOM_ADRENO_SRCS))
+BCM_V3D_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_v3d_%.o,driver device mem job selftest arena batch pipe texture state cl_decode qpu tiling \
+	draw clear blit query cg_isel cg_ra cg_sched)
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
 	$(USER_DIR)/fb_bcm_vc4.o \
+	$(BCM_V3D_OBJS) \
 	$(SUN_FFB_OBJS) \
 	$(USER_DIR)/fb_sunxi_de2.o \
 	$(USER_DIR)/fb_rk_vop.o \
@@ -2517,6 +2529,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_pvr_rogue_pds.o \
 	$(USER_DIR)/fb_pvr_rogue_usc.o \
 	$(USER_DIR)/fb_pvr_rogue_cdm.o \
+	$(QCOM_ADRENO_OBJS) \
 	$(USER_DIR)/fb_sgi_vpro.o \
 	$(USER_DIR)/fb_sgi_vpro_vpro_vtg.o \
 	$(USER_DIR)/fb_sgi_vpro_vpro_dma.o \
@@ -2614,6 +2627,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_radeon_radeon_display.o \
 	$(USER_DIR)/fb_radeon_radeon_2d.o \
 	$(USER_DIR)/fb_radeon_radeon_3d.o \
+	$(USER_DIR)/fb_radeon_r200_3d.o \
 	$(USER_DIR)/fb_verite.o \
 	$(USER_DIR)/fb_verite_verite_display.o \
 	$(USER_DIR)/fb_verite_verite_2d.o \
@@ -2689,6 +2703,7 @@ FB_DRV_OBJS := \
 	$(NVT_OBJS) \
 	$(XE_OBJS) \
 	$(GEN6_OBJS) \
+	$(GEN8_OBJS) \
 	$(USER_DIR)/fb_i915.o \
 	$(USER_DIR)/fb_i915_i915_display.o \
 	$(USER_DIR)/fb_i915_i915_2d.o \
@@ -2768,6 +2783,12 @@ $(USER_DIR)/fb_boot.o: gpu/drivers/boot-fb/driver.cc gpu/drivers/boot-fb/de2.h u
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_bcm_vc4.o: gpu/drivers/bcm-vc4/driver.cc $(FB_DRV_H) gpu/drivers/common/mode.h user/common/hwio.h user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+BCM_V3D_HDRS := $(wildcard gpu/drivers/bcm-v3d/*.h) include/hal/bcm_mbox.h gpu/core/util/range_heap.h $(FB_DRV_H) $(ABI_HDRS) \
+	user/common/hwio.h user/common/klog.h user/common/ring_client.h user/common/pci_client.h user/common/lru_cache.h
+$(USER_DIR)/fb_bcm_v3d_%.o: gpu/drivers/bcm-v3d/%.cc $(BCM_V3D_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -2889,6 +2910,11 @@ $(USER_DIR)/fb_3dfx.o: gpu/drivers/3dfx-voodoo/driver.cc $(VOODOO_HDRS)
 $(USER_DIR)/fb_3dfx_%.o: gpu/drivers/3dfx-voodoo/%.cc $(VOODOO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+QCOM_ADRENO_HDRS := $(wildcard gpu/drivers/qcom-adreno/*.h) $(FB_DRV_H) $(ABI_HDRS) user/common/vec.h user/common/hwio.h user/common/klog.h
+$(USER_DIR)/fb_qcom_adreno_%.o: gpu/drivers/qcom-adreno/%.cc $(QCOM_ADRENO_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 SGI_IMPACT_HDRS := $(wildcard gpu/drivers/sgi-impact/*.h) gpu/drivers/sgi-common/xio.h gpu/drivers/common/tnl.h gpu/drivers/common/firmware.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(FB_DRV_H) $(I2C_CORE_HDRS) $(ABI_HDRS) user/common/klog.h
 $(USER_DIR)/fb_sgi_impact_%.o: gpu/drivers/sgi-impact/%.cc $(SGI_IMPACT_HDRS)
@@ -3114,6 +3140,14 @@ $(USER_DIR)/fb_gen6_%.o: gpu/drivers/intel-gen6/%.cc $(GEN6_HDRS)
 $(USER_DIR)/fb_gen6_%.o: gpu/drivers/intel-common/%.cc $(GEN6_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -DINTEL_GEN6 -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_gen8_%.o: gpu/drivers/intel-gen8/%.cc $(GEN8_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -DINTEL_GEN8 -Igpu -Ii2c -c $< -o $@
+
+$(USER_DIR)/fb_gen8_%.o: gpu/drivers/intel-common/%.cc $(GEN8_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -DINTEL_GEN8 -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_intel_%.o: gpu/drivers/intel-common/%.cc $(GEN6_HDRS)
 	@mkdir -p $(dir $@)

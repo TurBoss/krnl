@@ -47,6 +47,30 @@ RadeonChipset radeon_classify(uint16_t dev_id) {
             return RadeonChipset::kR100;
         case abi::kPciDevAtiRv200:
             return RadeonChipset::kRv200;
+        case abi::kPciDevAtiR200Bb:
+        case abi::kPciDevAtiR200Qh:
+        case abi::kPciDevAtiR200Ql:
+        case abi::kPciDevAtiR200Qm:
+            return RadeonChipset::kR200;
+        case abi::kPciDevAtiRv250If:
+        case abi::kPciDevAtiRv250Ig:
+        case abi::kPciDevAtiM9Ld:
+        case abi::kPciDevAtiM9Lf:
+        case abi::kPciDevAtiM9Lg:
+            return RadeonChipset::kRv250;
+        case abi::kPciDevAtiRv2805960:
+        case abi::kPciDevAtiRv2805961:
+        case abi::kPciDevAtiRv2805962:
+        case abi::kPciDevAtiRv2805964:
+        case abi::kPciDevAtiRv2805965:
+        case abi::kPciDevAtiM9p5c61:
+        case abi::kPciDevAtiM9p5c63:
+            return RadeonChipset::kRv280;
+        case abi::kPciDevAtiRs3005834:
+        case abi::kPciDevAtiRs3005835:
+        case abi::kPciDevAtiRs3507834:
+        case abi::kPciDevAtiRs3507835:
+            return RadeonChipset::kRs300;
         default:
             return RadeonChipset::kRv100;
     }
@@ -56,6 +80,10 @@ const char* radeon_chip_name(RadeonChipset c) {
     switch (c) {
         case RadeonChipset::kR100:  return "ati-r100";
         case RadeonChipset::kRv200: return "ati-rv200";
+        case RadeonChipset::kR200:  return "ati-r200";
+        case RadeonChipset::kRv250: return "ati-rv250";
+        case RadeonChipset::kRv280: return "ati-rv280";
+        case RadeonChipset::kRs300: return "ati-rs300";
         default:                    return "ati-rv100";
     }
 }
@@ -242,7 +270,9 @@ void radeon_init_2d(RadeonDev* r) {
     w32(mmio, kRegScBottomRight, (0x1FFFu << 16) | 0x1FFFu);
     w32(mmio, kRegDpWriteMask, 0xFFFFFFFFu);
     w32(mmio, kRegIsyncCntl, 0x0000001Fu); // Hardware 2D<->3D auto-sync
-    w32(mmio, kRegSeCntlStatus, kSeTclBypass);
+    // R200: SE_VAP_CNTL_STATUS and RE_CNTL, the TCL bypassed only on the IGP as in the X driver
+    const bool vap = radeon_is_r200(r->chipset) && r->chipset != RadeonChipset::kRs300;
+    w32(mmio, kRegSeCntlStatus, vap ? 0u : kSeTclBypass);
     w32(mmio, kRegSeCoordFmt, 0u);
     radeon_flush_caches_mmio(mmio);
     radeon_invalidate_cache(r);
@@ -267,6 +297,35 @@ void radeon_fill(RadeonDev* r, uint32_t off, uint32_t pitch, uint32_t cpp, const
     if (!r->cp_enabled) radeon_wait_idle(&r->base);
 }
 
+namespace {
+size_t r100_vram_bytes(const RadeonDev& r) {
+    const uint32_t hw_mem = r32(r.mmio, kRegConfigMemSize);
+    size_t vram = 32u * 1024u * 1024u;
+    if (hw_mem >= 4u * 1024u * 1024u && hw_mem < vram) vram = hw_mem;
+    return vram;
+}
+
+// Memory the CPU sees through BAR0 (as Linux r100_vram_init_sizes): the IGP's share of the north bridge from NB_TOM; the
+// second aperture only on the RV280's second generation PCI interface, one otherwise (no multifunction check)
+size_t r200_vram_bytes(const RadeonDev& r) {
+    uint32_t mem = r32(r.mmio, kRegConfigMemSize);
+    if (r.chipset == RadeonChipset::kRs300) {
+        const uint32_t tom = r32(r.mmio, kRegNbTom);
+        mem = ((tom >> 16) - (tom & 0xFFFFu) + 1u) << 16;
+        w32(r.mmio, kRegConfigMemSize, mem);
+    } else if (!mem) {
+        mem = 8u * 1024u * 1024u;
+        w32(r.mmio, kRegConfigMemSize, mem);
+    }
+    size_t aper = r32(r.mmio, kRegConfigAperSize);
+    if (r.chipset == RadeonChipset::kRv280) {
+        w32(r.mmio, kRegHostPathCntl, r32(r.mmio, kRegHostPathCntl) | kHdpAperCntl);
+        aper *= 2u;
+    }
+    return aper && aper < mem ? aper : mem;
+}
+} // namespace
+
 } // namespace fb::radeon
 
 namespace fb {
@@ -287,9 +346,7 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // Read internal memory controller framebuffer base (MC_FB_LOCATION[15:0] << 16) & VRAM size (up to 32 MiB).
     const uint32_t mc_loc = r32(r.mmio, kRegMcFbLocation);
     r.mc_fb_base = (mc_loc & 0xFFFFu) << 16;
-    const uint32_t hw_mem = r32(r.mmio, kRegConfigMemSize);
-    size_t vram = 32u * 1024u * 1024u;
-    if (hw_mem >= 4u * 1024u * 1024u && hw_mem < vram) vram = hw_mem;
+    size_t vram = radeon_is_r200(r.chipset) ? r200_vram_bytes(r) : r100_vram_bytes(r);
     if (pinfo.bar[0].map_size < vram) vram = static_cast<size_t>(pinfo.bar[0].map_size);
 
     r.base.name        = radeon_chip_name(r.chipset);
@@ -312,18 +369,23 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     r.base.hw_wait_idle          = radeon_wait_idle;
     r.base.hw_clear_z16          = radeon_hw_clear_z16;
     r.base.hw_clear_z24s8        = radeon_hw_clear_z24s8;
-    r.base.hw_draw_gouraud_tri   = radeon_hw_draw_gouraud_tri;
-    r.base.hw_draw_tex_tri       = radeon_hw_draw_tex_tri;
-    r.base.hw_draw_tex_tris      = radeon_hw_draw_tex_tris;
-    r.base.hw_draw_tex_tris_f    = radeon_hw_draw_tex_tris_f;
-    r.base.hw_draw_dual_tex_tris = radeon_hw_draw_dual_tex_tris;
-    r.base.hw_draw_dual_tex_tris_f = radeon_hw_draw_dual_tex_tris_f;
-    r.base.hw_set_3d_state       = amd_common::amd_set_3d_state<RadeonDev>;
-    legacy_3d_bind_hooks<RadeonDev>(r.base);
-    r.base.hw_set_tex_meta       = radeon_hw_set_tex_meta;
     r.base.hw_cursor_set         = radeon_hw_cursor_set;
     r.base.hw_cursor_move        = radeon_hw_cursor_move;
-    radeon_init_pipe(r.base);
+    if (radeon_is_r200(r.chipset)) { // the pipe only: the R100 3D registers are not those of this engine
+        r.base.hw_warp1 = r.base.hw_dual_tex = false;
+        r200_init_pipe(r.base);
+    } else { // the R100 3D registers: the old hooks and the pipe
+        r.base.hw_draw_gouraud_tri   = radeon_hw_draw_gouraud_tri;
+        r.base.hw_draw_tex_tri       = radeon_hw_draw_tex_tri;
+        r.base.hw_draw_tex_tris      = radeon_hw_draw_tex_tris;
+        r.base.hw_draw_tex_tris_f    = radeon_hw_draw_tex_tris_f;
+        r.base.hw_draw_dual_tex_tris = radeon_hw_draw_dual_tex_tris;
+        r.base.hw_draw_dual_tex_tris_f = radeon_hw_draw_dual_tex_tris_f;
+        r.base.hw_set_3d_state       = amd_common::amd_set_3d_state<RadeonDev>;
+        legacy_3d_bind_hooks<RadeonDev>(r.base);
+        r.base.hw_set_tex_meta       = radeon_hw_set_tex_meta;
+        radeon_init_pipe(r.base);
+    }
 
     // Claim PCI IRQ for CP software-interrupt fence completion.
     if (pinfo.irq != 0u) {

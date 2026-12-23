@@ -17,6 +17,10 @@ constexpr uint32_t masked_field(uint32_t mask, uint32_t v) { return mask << 16 |
 inline constexpr uint32_t kGuCntl = 0x101010, kGuCntlLmemInit = bit(7);
 inline constexpr uint32_t kGsmBase = 0x108100, kDsmBase = 0x1080c0;
 inline constexpr uint64_t kBdsmMask = 0xfffffffffff00000ull; // GEN11_BDSM_MASK, GENMASK_ULL(63, 20)
+// Integrated parts (TGL vol 2c "GMCH Graphics Control", "GFX_FLSH_CNT", "Mirror of GT VEBOX and VDBOX Disable")
+inline constexpr uint32_t kGgc = 0x108040, kGgcGgmsShift = 6, kGgcGmsShift = 8;
+inline constexpr uint32_t kGfxFlshCnt = 0x101008;
+inline constexpr uint32_t kVdboxVeboxDisable = 0x9140, kVeboxDisableShift = 16;
 // Command streamer timestamp clock (gen11_read_clock_frequency, intel_gt_clock_utils.c)
 inline constexpr uint32_t kRpmConfig0 = 0x0d00, kCtcMode = 0xa26c, kTimestampOverride = 0x44074;
 inline constexpr uint32_t kRcsTimestamp = 0x2358; // 36 bits, the high dword follows
@@ -86,6 +90,79 @@ inline constexpr uint32_t kMbusAboxMask = 3u << 20 | 0xfu << 16 | 0x1fu << 8 | 0
 inline constexpr uint32_t kMbusAboxValue = 1u << 20 | 1u << 16 | 16u << 8 | 16u; // icl_mbus_init()
 inline constexpr uint32_t kBwBuddy1Ctl = 0x45140, kBwBuddy2Ctl = 0x45150, kBwBuddyDisable = bit(31);
 
+// ---- Display 14 core (intel_display_regs.h, skl_watermark_regs.h) ----
+inline constexpr uint32_t kHoldPhyLatches = bit(21) | bit(20);                    // DC_STATE_EN :3075-3076
+inline constexpr uint32_t kResetPicaHandshake = bit(6);                           // NDE_RSTWRN_OPT :1736
+inline constexpr uint32_t kSouthDspclkGateD = 0xc2020, kPchDpmgunitGateDis = bit(15); // :3135-3139, Wa_14011294188
+inline constexpr uint32_t kChickenDcpr3 = 0x46438, kDmdRspTimeoutDisable = bit(19); // :1745-1746, Wa_14016740474
+inline constexpr uint32_t kPwIdxPipeA = 5;                                        // XELPD_PW_CTL_IDX_PW_A..D :2400-2403
+inline constexpr uint32_t kClkgateDisDssdsc = 0x46548;                            // :2459-2463, Wa_22021048059
+constexpr uint32_t dss_pipe_gating_dis(uint32_t pipe) { return bit(25 + 2 * pipe); }
+inline constexpr uint32_t kCdclkSquashCtl = 0x46008, kSquashEnable = bit(31), kSquashWindow16 = 0xfu << 24; // :2793-2799
+inline constexpr uint32_t kDePllFreqReq = bit(23), kDePllFreqReqAck = bit(22);  // :3065-3066
+inline constexpr uint32_t kCd2xDivMask = 3u << 22;
+inline constexpr uint32_t kPmdemandReq0 = 0x45230, kPmdemandReq1 = 0x45234, kPmdemandReqEnable = bit(31); // :1603-1616
+inline constexpr uint32_t kDcprStatus1 = 0x46440, kPmdemandInflight = bit(26);   // :1618-1619
+constexpr uint32_t dbuf_ctl(uint32_t slice) {                                    // skl_watermark_regs.h:56-64
+    return slice == 0 ? 0x45008 : slice == 1 ? 0x44fe8 : 0x44300 + (slice - 2) * 4;
+}
+constexpr uint32_t bw_buddy_ctl(uint32_t abox) { return 0x45130 + abox * 0x10; } // :1720-1733
+constexpr uint32_t bw_buddy_page_mask(uint32_t abox) { return 0x45134 + abox * 0x10; }
+inline constexpr uint32_t kMemSsInfoGlobal = 0x45700;                             // :3230-3234
+inline constexpr uint32_t kMtlLatency[] = {0x45780, 0x45784, 0x45788}, kMtlLatencySagv = 0x4578c; // skl_watermark_regs.h:74-81
+// MBUS join (skl_watermark_regs.h:15-42, 71): 1x4 hashing, join pipe select none while the pipe is modeset
+inline constexpr uint32_t kMbusCtl = 0x4438c, kMbusJoin = bit(31), kMbusHashing1x4 = bit(30), kMbusJoinPipeMask = 7u << 26;
+inline constexpr uint32_t kMbusJoinPipeNone = 7u << 26, kDbufMinTrackerMask = 7u << 16;
+// PIPE_MBUS_DBOX_CTL display 14.00, pipe A alone in its bank: I 2, B2B 16/1, regulate, BW 8 credits, B 0xa, A 12/8
+inline constexpr uint32_t kPipeMbusDboxCtlA = 0x7003c, kMbusDbox14Joined = 0x0103ca4c, kMbusDbox14 = 0x0103ca48;
+
+// ---- Display 14 CX0 PHY port registers (intel_cx0_phy_regs.h:11-224): ports A/B at 0x100, TC1.. at 0x200 stride ----
+constexpr uint32_t xelpdp_port(uint32_t port, uint32_t a, uint32_t usbc1) {
+    return port < 3 ? a + port * 0x100 : usbc1 + (port - 3) * 0x200;
+}
+constexpr uint32_t ddi_clk_valfreq(uint32_t port) { return 0x64030 + port * 0x100; }
+constexpr uint32_t m2p_msgbus_ctl(uint32_t port, uint32_t lane) { return xelpdp_port(port, 0x64040, 0x16f240) + lane * 4; }
+constexpr uint32_t p2m_msgbus_status(uint32_t port, uint32_t lane) { return m2p_msgbus_ctl(port, lane) + 8; }
+inline constexpr uint32_t kM2pPending = bit(31), kM2pWriteUncommitted = 1u << 27, kM2pWriteCommitted = 2u << 27;
+inline constexpr uint32_t kM2pRead = 3u << 27, kM2pReset = bit(15), kM2pAddrMask = 0xfff;
+inline constexpr uint32_t kP2mReady = bit(31), kP2mReadAck = 4, kP2mWriteAck = 5, kP2mError = bit(15);
+constexpr uint32_t port_buf_ctl1(uint32_t port) { return xelpdp_port(port, 0x64004, 0x16f200); }
+constexpr uint32_t port_buf_ctl2(uint32_t port) { return port_buf_ctl1(port) + 4; }
+constexpr uint32_t port_buf_ctl3(uint32_t port) { return port_buf_ctl1(port) + 8; }
+inline constexpr uint32_t kSocPhyReady = bit(24), kPortReversal = bit(16), kTcPhyOwnership = bit(6);
+inline constexpr uint32_t kPortBufD2dEnable = bit(29), kPortBufD2dState = bit(28), kPortBufDataWidthMask = 3u << 18;
+inline constexpr uint32_t kPortBufIoSelectTbt = bit(11), kPortBufPhyIdle = bit(7), kPortBufWidthMask = 7u << 1;
+inline constexpr uint32_t kTcssPowerRequest = bit(5), kTcssPowerState = bit(4);
+constexpr uint32_t lane_pipe_reset(uint32_t lane) { return bit(31 - lane); }
+constexpr uint32_t lane_phy_status(uint32_t lane) { return bit(29 - lane); }
+constexpr uint32_t lane_pd_update(uint32_t lane) { return bit(25 - lane); }
+constexpr uint32_t lane_pd_state(uint32_t lane, uint32_t v) { return v << (20 - 4 * lane); }
+inline constexpr uint32_t kPowerStateReadyMask = 0xf0, kPowerStateActiveMask = 0xf, kLaneStaggerMask = 0xff00;
+inline constexpr uint32_t kP0Active = 0, kP2Ready = 2, kP2Reset = 2, kP2pgDisable = 9, kP4pgDisable = 0xc;
+constexpr uint32_t msgbus_timer(uint32_t port, uint32_t lane) { return xelpdp_port(port, 0x640d8, 0x16f258) + lane * 4; }
+inline constexpr uint32_t kMsgbusTimerMask = 0xffffff, kMsgbusTimerVal = 0xa000;
+constexpr uint32_t port_clock_ctl(uint32_t port) { return xelpdp_port(port, 0x640e0, 0x16f260); }
+constexpr uint32_t pclk_pll_req(uint32_t lane) { return bit(31 - 4 * lane); }
+constexpr uint32_t pclk_pll_ack(uint32_t lane) { return bit(30 - 4 * lane); }
+constexpr uint32_t pclk_refclk_req(uint32_t lane) { return bit(29 - 4 * lane); }
+constexpr uint32_t pclk_refclk_ack(uint32_t lane) { return bit(28 - 4 * lane); }
+inline constexpr uint32_t kDdiClockSelMask = 0xfu << 12, kDdiClockSelMaxPclk = 8u << 12, kDdiClockSelDiv18 = 9u << 12;
+inline constexpr uint32_t kForwardClockUngate = bit(10), kLane1PhyClockSel = bit(8), kSscPllA = bit(1), kSscPllB = bit(0);
+// PHY registers behind the message bus (intel_cx0_phy_regs.h:231-379)
+inline constexpr uint16_t kC10Pll0 = 0xc00, kC10Cmn0 = 0xc20, kC10Cmn3 = 0xc23, kC10Tx0 = 0xc30, kC10Tx1 = 0xc31;
+inline constexpr uint16_t kC10VdrControl1 = 0xc70, kCx0CustomWidth = 0xd02, kC10VdrOvrd = 0xd71, kCx0VdrOvrd = 0xd80;
+inline constexpr uint8_t kC10MsgbusAccess = 4, kC10MasterLane = 2, kC10UpdateCfg = 1, kC10OvrdTx1 = 1, kC10OvrdTx2 = 4;
+inline constexpr uint8_t kC10Pll0FracEn = 0x10, kOvrdLevelMask = 0x3f, kTxvboostMask = 0xe0, kTermctlMask = 0xe0;
+constexpr uint16_t cx0_tx_control(uint32_t tx, uint32_t control) { return static_cast<uint16_t>(0x400 + (tx - 1) * 0x200 + control); }
+inline constexpr uint8_t kDisableSingleTx = 0x40;
+inline constexpr uint16_t kC20WrAddrL = 0xc02, kC20WrAddrH = 0xc03, kC20WrDataL = 0xc04, kC20WrDataH = 0xc05;
+inline constexpr uint16_t kC20RdAddrL = 0xc06, kC20RdAddrH = 0xc07, kC20RdDataL = 0xc08, kC20RdDataH = 0xc09;
+inline constexpr uint16_t kC20SerdesRate = 0xd00, kC20HdmiRate = 0xd01;
+inline constexpr uint8_t kC20IsHdmiFrl = 0x80, kC20IsDp = 0x40, kC20DpRateMask = 0x1e, kC20ContextToggle = 1;
+inline constexpr uint16_t kC20TxCntx[2] = {0xcf2e, 0xcf2a}, kC20CmnCntx[2] = {0xcdaa, 0xcda5}; // context A, B; - index
+inline constexpr uint16_t kC20MpllaCntx[2] = {0xccf0, 0xcce5}, kC20MpllbCntx[2] = {0xcb5a, 0xcb4e};
+inline constexpr uint16_t kC20UseMpllb = 0x80;
+
 // ---- Combo PHY (intel_combo_phy_regs.h:11-155, intel_display_regs.h:3173-3180) ----
 constexpr uint32_t combo_phy_base(uint32_t phy) {
     return phy == 0 ? 0x162000 : phy == 1 ? 0x6c000 : phy == 2 ? 0x160000 : 0x161000;
@@ -109,7 +186,7 @@ inline constexpr uint32_t kTxNScalarShift = 24, kTxNScalarMask = 0x7fu << 24;
 
 // ---- DDI, transcoder DDI function, DP transport (intel_display_regs.h:2479-2627, 2719-2726) ----
 constexpr uint32_t ddi_buf_ctl(uint32_t port) { return 0x64000 + port * 0x100; }
-inline constexpr uint32_t kDdiBufEnable = bit(31), kDdiBufIsIdle = bit(7), kDdiPortWidthShift = 1;
+inline constexpr uint32_t kDdiBufEnable = bit(31), kDdiBufReversal = bit(16), kDdiBufIsIdle = bit(7), kDdiPortWidthShift = 1;
 constexpr uint32_t ddi_port_width(uint32_t lanes) { return (lanes == 3 ? 4 : lanes - 1) << 1; }
 constexpr uint32_t trans_clk_sel(uint32_t trans) { return 0x46140 + trans * 4; }
 constexpr uint32_t tgl_trans_clk_sel_port(uint32_t port) { return (port + 1) << 28; }
@@ -120,6 +197,8 @@ constexpr uint32_t tgl_trans_ddi_port(uint32_t port) { return (port + 1) << 27; 
 inline constexpr uint32_t kTransDdiModeHdmi = 0u << 24, kTransDdiModeDvi = 1u << 24, kTransDdiModeDpSst = 2u << 24;
 inline constexpr uint32_t kTransDdiModeMask = 7u << 24, kTransDdiBpc8 = 0u << 20, kTransDdiPvsync = bit(17);
 inline constexpr uint32_t kTransDdiPhsync = bit(16);
+constexpr uint32_t trans_dp2_ctl(uint32_t t) { return 0x600a0 + t * 0x1000; }
+constexpr uint32_t trans_set_context_latency(uint32_t t) { return 0x6007c + t * 0x1000; }
 constexpr uint32_t dp_tp_ctl(uint32_t t) { return 0x60540 + t * 0x1000; }
 constexpr uint32_t dp_tp_status(uint32_t t) { return 0x60544 + t * 0x1000; }
 inline constexpr uint32_t kDpTpEnable = bit(31), kDpTpEnhancedFrame = bit(18), kDpTpTrainMask = 7u << 8;
@@ -132,17 +211,30 @@ constexpr uint32_t trans_link_m1(uint32_t t) { return 0x60040 + t * 0x1000; }
 constexpr uint32_t trans_link_n1(uint32_t t) { return 0x60044 + t * 0x1000; }
 inline constexpr uint32_t kTuSizeShift = 25;
 
-// ---- DP AUX (intel_dp_aux_regs.h:24-87) ----
-constexpr uint32_t dp_aux_ch_ctl(uint32_t ch) { return 0x64010 + ch * 0x100; }
-constexpr uint32_t dp_aux_ch_data(uint32_t ch, uint32_t i) { return 0x64014 + ch * 0x100 + i * 4; }
-inline constexpr uint32_t kAuxSendBusy = bit(31), kAuxDone = bit(30), kAuxTimeOutError = bit(28);
-inline constexpr uint32_t kAuxTimeOutMax = 3u << 26, kAuxReceiveError = bit(25), kAuxSizeShift = 20, kAuxSizeMask = 0x1fu << 20;
-inline constexpr uint32_t kAuxFwSyncShift = 5;
+// ---- DP AUX: skl_get_aux_send_ctl(): interrupt, 1600 us timeout, fast wake sync 18 and sync 32 pulses
+// (intel_dp_aux.c:153-235, intel_dp_aux_regs.h:24-87) ----
+inline constexpr uint32_t kAuxSendSkl = bit(29) | 3u << 26 | (18 - 1) << 5 | (32 - 1);
+inline constexpr uint32_t kAuxXelpdpPowerRequest = bit(19), kAuxXelpdpPowerStatus = bit(18); // :60-61
 
 // ---- South display hotplug (intel_display_regs.h:1890-1988, 3108-3120) ----
 inline constexpr uint32_t kSdeIsr = 0xc4000, kShotplugCtlDdi = 0xc4030, kShpdFilterCnt = 0xc4038, kShpdFilter250 = 0xf8;
 constexpr uint32_t sde_ddi_hotplug(uint32_t pin) { return bit(16 + pin); }
 constexpr uint32_t shotplug_ddi_enable(uint32_t pin) { return 0x8u << (pin * 4); }
 inline constexpr uint32_t kSouthChicken1 = 0xc2000, kInvertDdiAtoDHpd = 0xfu << 15;
+// MTP: DDI A-C, TC1-TC4, DDI D (MTP position) and E inverted (intel_display_regs.h:3108-3120)
+inline constexpr uint32_t kInvertMtpHpd = 7u << 15 | 0x3fu << 23;
+// Display 14 Type-C live status and detection (intel_display_regs.h:1578-1601, 1888-1984, 3197-3212)
+inline constexpr uint32_t kPicaIsr = 0x16fe50, kShotplugCtlTc = 0xc4034;
+constexpr uint32_t pica_dp_alt(uint32_t tc) { return bit(16 + tc); }
+constexpr uint32_t pica_tbt(uint32_t tc) { return bit(tc); }
+constexpr uint32_t sde_tc_hotplug(uint32_t tc) { return bit(24 + tc); }
+constexpr uint32_t shotplug_tc_enable(uint32_t tc) { return 0x8u << (tc * 4); }
+constexpr uint32_t port_hotplug_ctl(uint32_t tc) { return 0x16f270 + tc * 0x200; }
+inline constexpr uint32_t kTbtHotplugEnable = bit(6), kDpAltHotplugEnable = bit(2), kHotplugSticky = 0x33;
+constexpr uint32_t tcss_ddi_status(uint32_t tc) { return 0x161500 + tc * 4; }
+inline constexpr uint32_t kTcssDdiReady = bit(2);
+// PORT_TX_DFLEXPA1 of the modular FIA: two ports per FIA, a 4 bit pin assignment each
+constexpr uint32_t port_tx_dflexpa1(uint32_t tc) { return (tc / 2 ? 0x16e000 : 0x163000) + 0x880; }
+constexpr uint32_t dp_pin_shift(uint32_t tc) { return tc % 2 * 4; }
 
 } // namespace fb::xe::reg

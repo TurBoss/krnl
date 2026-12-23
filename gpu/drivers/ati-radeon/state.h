@@ -114,15 +114,15 @@ inline uint32_t depth_size(uint32_t pitch, uint32_t h) {
 struct Layout {
     PipeFmt fmt;
     uint32_t width, height;
-    bool tiled, wide; // wide: rows as PP_TEX_PITCH and the render targets have them
-    Layout(const pipe::Texture& t, bool tiled_depth)
+    bool tiled, wide, tile_rows; // wide: rows as PP_TEX_PITCH and the render targets have them; tile_rows: in R200 tiles
+    Layout(const pipe::Texture& t, bool tiled_depth, bool r200 = false)
         : fmt(t.fmt), width(t.width), height(t.height), tiled(tiled_depth && pipe::fmt_info(t.fmt).kind == pipe::kDepth),
-          wide(t.target == PipeTexTarget::kRect || !pow2(t.width) || pipe::fmt_info(t.fmt).kind == pipe::kDepth) {}
+          wide(t.target == PipeTexTarget::kRect || !pow2(t.width) || pipe::fmt_info(t.fmt).kind == pipe::kDepth), tile_rows(tiled && r200) {}
 
     static uint32_t dim(uint32_t d, uint32_t l) { return d >> l ? d >> l : 1u; }
     uint32_t block() const { return pipe::fmt_info(fmt).compressed ? 4u : 1u; }
     uint32_t pitch(uint32_t l) const {
-        const uint32_t row = (dim(width, l) + block() - 1u) / block() * pipe::fmt_info(fmt).bytes, a = wide ? 63u : 31u;
+        const uint32_t row = (dim(width, l) + block() - 1u) / block() * pipe::fmt_info(fmt).bytes, a = tile_rows ? 127u : wide ? 63u : 31u;
         return (row + a) & ~a;
     }
     uint32_t rows(uint32_t l) const { return (dim(height, l) + block() - 1u) / block(); }

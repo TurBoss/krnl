@@ -6,7 +6,9 @@
 
 #include "core/util/range_heap.h"
 #include "core/vec.h"
+#include "drivers/common/mode.h"
 #include "drivers/fb_drv.h"
+#include "drivers/intel-common/dp_link.h"
 #include "drivers/intel-common/hang.h"
 #include "drivers/intel-common/io.h"
 
@@ -107,6 +109,24 @@ struct Irq {
     uint32_t sleeps = 0;
 };
 
+// Display ports: A to E are DP_A or the DDIs, B to D the PCH ports of Sandy and Ivy Bridge
+enum class Port : uint8_t { kA, kB, kC, kD, kE, kCrt, kLvds, kCount };
+enum class Sink : uint8_t { kNone, kVga, kDvi, kHdmi, kDp, kEdp, kLvds };
+enum class Pch : uint8_t { kCpt, kLpt, kLptLp }; // Cougar and Panther Point, Lynx Point H and LP
+
+inline bool is_panel(Sink s) { return s == Sink::kLvds || s == Sink::kEdp; }
+inline bool is_dp(Sink s) { return s == Sink::kDp || s == Sink::kEdp; }
+
+// A connector and what answers on it
+struct Output {
+    Sink sink = Sink::kNone;
+    uint8_t ddc = 0;                      // GMBUS pin pair, 0: none
+    intel::AuxCh aux{};                   // ctl 0: no AUX channel
+    intel::DpLink dp;
+    modes::EdidInfo edid;
+    uint32_t max_clock = 0;               // kHz of the pixel clock
+};
+
 struct Display {
     uint32_t pipe = 0, trans = 0;         // offsets of its register blocks
     uint32_t width = 0, height = 0;       // panel size
@@ -120,6 +140,13 @@ struct Display {
     bool     self_refresh = false;        // the LP watermarks are on
     bool     underrun = false;            // the FIFO ran empty since then
     bool     crc = false;                 // checksums of frames are on
+    Pch      pch = Pch::kCpt;
+    Port     pps_port = Port::kCount;     // the panel of the power sequencer
+    bool     vdd = false;                 // its VDD forced on by the driver
+    uint64_t vdd_off_us = 0;              // when the driver last let it go
+    Output   outputs[static_cast<uint32_t>(Port::kCount)]; // by port, the ports of the hardware
+    Port     out = Port::kCount;          // the one on the pipe, kCount: not known
+    uint32_t dot_max = 0;                 // kHz of the fastest pixel clock of a pipe
 };
 
 struct Crc { uint32_t frame, sum[3]; };  // Sandy Bridge has a sum for each colour
@@ -162,6 +189,7 @@ struct Device : FbDev, intel::Io {
     bool snb() const { return chip->verx10 == 60; }
     bool gen7() const { return chip->verx10 >= 70; }
     bool hsw() const { return chip->verx10 == 75; }
+    bool ulx() const { return (chip->device & 0xff0f) == 0x0a0e; } // Haswell ULX, as the driver's ID table names them
 
     // The first access to a GT register wakes the GT, it may sleep again after rest_hook().
     [[nodiscard]] uint32_t rd(uint32_t reg) const {
@@ -222,7 +250,7 @@ inline constexpr bool kStencilW = true;
 inline constexpr bool kCompute = true; // whether the driver has emit_compute()
 inline constexpr uint32_t kBigPage = kPage; // the GTT has one page size
 inline constexpr uint32_t kMiBatchEnd = 0xau << 23;
-inline uint32_t verx10(const Device& d) { return d.chip->verx10; }
+inline uint32_t gfx_ip(const Device& d) { return d.chip->verx10 * 10u; } // graphics IP version x100
 inline FbDev& fbdev(Device& d) { return d; }
 inline const FbDev& fbdev(const Device& d) { return d; }
 inline uint64_t pool_gtt(const Device& d) { return d.pool; }
@@ -302,6 +330,38 @@ bool fence_take(Device& d, uint64_t off, uint64_t bytes, uint32_t pitch, uint32_
 bool tiles_draw(Device& d, const ColorSurf& s, const gpu::pipe::Rect& r, uint64_t gtt, uint32_t row, bool write); // Y tiles to rows or back
 bool tiles_2d(Device& d, const ColorOp& op); // with Y tiles
 void color_hooks(Device& d);
+
+// outputs.cc
+void outputs_detect(Device& d);       // sinks on all connectors, EDIDs, the one the firmware lit
+void outputs_hooks(Device& d);        // mode list and EDID for gpu-srv
+const Output* active_output(const Device& d);
+bool panel_vdd(Device& d, bool on);   // panel VDD for AUX without the panel on
+bool pipe_port(const Device& d, uint32_t pipe, Port& p); // Sandy and Ivy Bridge: the port a pipe feeds
+uint32_t pch_dp(Port p);              // DP control of PCH port B, C or D
+// modeset.cc
+bool modeset(Device& d, Port port, const modes::ModeTiming& t); // all off on the pipe and the port, then on
+bool modeset_wanted(const Device& d, uint32_t w, uint32_t h);   // a new timing rather than the fitter
+void planes_off(Device& d, uint32_t pipe);
+void fitter_off(Device& d, uint32_t pipe);
+bool panel_power(Device& d, bool on);
+void pipe_timing(Device& d, uint32_t base, const modes::ModeTiming& t); // at a pipe or transcoder timing block
+void link_mn(Device& d, uint32_t base, const intel::DpMn& mn);
+void plane_on(Device& d, uint32_t pipe, const modes::ModeTiming& t);
+bool dp_config(const Output& o, const modes::ModeTiming& t, intel::DpLink& l);
+// modeset_hsw.cc
+bool hsw_modeset(Device& d, Port port, const modes::ModeTiming& t);
+uint32_t hsw_cdclk(const Device& d); // kHz
+// iclk.cc: Lynx Point clocks over the sideband
+struct VgaDivs {
+    uint8_t divsel, phaseinc; // SSCDIVINTPHASE 7:1 and 14:8
+    bool div2;                // SSCAUXDIV finaldiv2sel
+};
+bool vga_divs(uint32_t khz, VgaDivs& o);
+bool vga_clock(Device& d, uint32_t khz); // 0: off
+bool clkout_dp_fdi(Device& d, bool on);  // the PCH SSC reference with the FDI mPHY set up
+bool pch_ssc_used(const Device& d);
+// watermark.cc
+void wm0_set(Device& d, uint32_t pipe, const modes::ModeTiming& t);
 
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);
