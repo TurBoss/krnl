@@ -229,9 +229,10 @@ bool env_equation(const abi::PipeTexEnv& e, bool rgb, uint32_t stage, uint32_t u
 }
 
 // Fog of one stage folded into the primary colour: its RGB result scales with the primary colour, or a REPLACE becomes
-// a MODULATE by it
+// a MODULATE by it; not with RGB_SCALE, as GL clamps the scaled result before the fog (the fold would scale the fog)
 enum FogFold { kFoldNone, kFoldScale, kFoldReplace };
 FogFold fog_fold(Equation& eq) {
+    if (eq.scale) return kFoldNone;
     auto plain_primary = [](const Operand& o) { return o.source == KYRO_COMBINE_PRIMARY && !o.alpha && !o.complement; };
     if (eq.mode == kEqReplace) {
         if (plain_primary(eq.arg[0])) return kFoldScale;

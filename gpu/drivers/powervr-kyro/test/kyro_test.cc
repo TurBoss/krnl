@@ -1001,6 +1001,12 @@ void test_notes() {
         f.unit[0].env.src_rgb[0] = f.unit[0].env.src_rgb[1] = static_cast<uint32_t>(abi::PipeEnvSrc::kPrimary);
         f.unit[0].env.operand_rgb[0] = f.unit[0].env.operand_rgb[1] = static_cast<uint32_t>(abi::PipeEnvOperand::kColor);
     });
+    for (const PipeEnvOp op : {PipeEnvOp::kReplace, PipeEnvOp::kModulate}) // scaled: GL fogs the clamped result
+        run("fog of this texture environment", true, [op](P::State&, P::Fixed& f) {
+            f.fog = abi::PipeFog::kLinear, f.unit[0].env.op_rgb = static_cast<uint32_t>(op), f.unit[0].env.shift_rgb = 1;
+            f.unit[0].env.src_rgb[0] = static_cast<uint32_t>(abi::PipeEnvSrc::kTexture), f.unit[0].env.src_rgb[1] = static_cast<uint32_t>(abi::PipeEnvSrc::kPrimary);
+            f.unit[0].env.operand_rgb[0] = f.unit[0].env.operand_rgb[1] = static_cast<uint32_t>(abi::PipeEnvOperand::kColor);
+        });
 }
 
 } // namespace

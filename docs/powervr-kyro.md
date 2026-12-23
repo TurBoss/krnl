@@ -140,7 +140,7 @@ into one ISP scene and starts it directly, or through the firmware. Level: `kFix
 - Fog: the hardware's fog colour does not latch (only toward black), so linear vertex fog is folded into the colours
   of one-stage scenes: the primary colour scaled by the factor (REPLACE becomes MODULATE by it), the offset colour
   spec x f + (1 - f) x fog colour. Exact with one factor per triangle and colour sums below one; other cases are
-  noted.
+  noted, as is RGB_SCALE above one (GL fogs the clamped scaled result, the fold would scale the fog factor too).
 - Offset colour (control bit 22): secondary colour, saturating add; not with two stages.
 - Geometry: triangles are clipped to scissor and target in software, positions 16.16, 1/w scaled to at most 1,
   texture coordinates shifted by whole periods and rounded to the 16-bit format (kyro_uv_half).
