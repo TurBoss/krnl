@@ -70,7 +70,8 @@ constexpr uint32_t kTbMPfogFog = 0x400000;
 // HTXnTB filters, HTXnMPMD wraps, HTXnFM formats, HTXnL0OS
 constexpr uint32_t kTbMinLinear = 0x400 | 0x10, kTbMagLinear = 0x2000 | 0x80, kTbMipNearest = 1, kTbMipLinear = 2;
 constexpr uint32_t kWrapClamp = 1, kWrapRepeat = 2, kWrapMirror = 3, kWrapSShift = 16, kWrapTShift = 19;
-constexpr uint32_t kTxRgb565 = 0x890000, kTxArgb1555 = 0x8a0000, kTxArgb4444 = 0x8b0000, kTxArgb8888 = 0x990000;
+constexpr uint32_t kTxRgb565 = 0x890000, kTxArgb1555 = 0x8a0000, kTxArgb4444 = 0x8b0000, kTxArgb8888 = 0x990000,
+                   kTxRgba8880 = 0xd80000; // HTXnFM RGBA_32bpp, R in bits 31:24: X, B, G, R in memory
 constexpr uint32_t kLvMaxShift = 6, kPitchExpShift = 20;
 constexpr uint32_t kSmdDual = 1u << 3, kSmdCacheClear = 1;
 
@@ -100,6 +101,7 @@ inline uint32_t tex_format(PipeFmt f) {
     case PipeFmt::kB4G4R4A4Unorm: return kTxArgb4444;
     case PipeFmt::kB5G5R5A1Unorm: return kTxArgb1555;
     case PipeFmt::kB8G8R8A8Unorm: return kTxArgb8888;
+    case PipeFmt::kX8B8G8R8Unorm: return kTxRgba8880;
     default: return 0;
     }
 }

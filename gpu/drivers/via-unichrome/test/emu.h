@@ -224,20 +224,21 @@ struct Card {
         uint32_t fm = 0, levels = 0, base[10] = {}, pitch[10] = {}, lw[10] = {}, lh[10] = {}, wrap_s = 0, wrap_t = 0, mip = 0;
         bool min_lin = false, mag_lin = false;
     };
-    static uint32_t cpp(uint32_t fm) { return fm == 0x990000 ? 4 : 2; }
+    static uint32_t cpp(uint32_t fm) { return fm == 0x990000 || fm == 0xd80000 ? 4 : 2; }
     static Color unpack_px(uint32_t fm, uint32_t v) {
         auto f = [v](int shift, int bits) { return (v >> shift & ((1u << bits) - 1)) / static_cast<double>((1u << bits) - 1); };
         switch (fm) {
         case 0x890000: return {{f(11, 5), f(5, 6), f(0, 5), 1}};
         case 0x8a0000: return {{f(10, 5), f(5, 5), f(0, 5), f(15, 1)}};
         case 0x8b0000: return {{f(8, 4), f(4, 4), f(0, 4), f(12, 4)}};
+        case 0xd80000: return {{f(24, 8), f(16, 8), f(8, 8), 1}};
         default: return unpack(v);
         }
     }
     bool texture(uint32_t u, Tex& t) {
         const uint32_t* r = tx[u];
         t.fm = r[0x7b];
-        if (t.fm != 0x890000 && t.fm != 0x8a0000 && t.fm != 0x8b0000 && t.fm != 0x990000) return fail("texture format %x", t.fm), false;
+        if (t.fm != 0x890000 && t.fm != 0x8a0000 && t.fm != 0x8b0000 && t.fm != 0x990000 && t.fm != 0xd80000) return fail("texture format %x", t.fm), false;
         if (r[0x77] & ~0x3c0u) return fail("HTXnL0OS %x", r[0x77]), false;
         t.levels = (r[0x77] >> 6 & 15) + 1;
         if (t.levels > 10) return fail("%u levels", t.levels), false;
