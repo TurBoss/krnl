@@ -264,7 +264,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     (void)usr::ring_call(ring, serve);
 
     Tree tree{fs, at};
-    usr::Vec<char> dir_buf{};
     abi::IpcMsg msg{};
     bool ending = false;
 
@@ -382,13 +381,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const size_t n = usr::read_slice(info, p, msg.file_offset, dst + msg.shm_offset, msg.len);
                     reply_status = static_cast<int32_t>(n);
                 } else if (g_fids[fid - 1u].inode.is_dir) {
-                    if (!fs.list_dir(g_fids[fid - 1u].inode.ino, dir_buf)) {
-                        reply_status = abi::kErrNoMem;
-                    } else {
-                        const size_t n = usr::read_slice(dir_buf.data(), dir_buf.size(),
-                                                         msg.file_offset, dst + msg.shm_offset, msg.len);
-                        reply_status = static_cast<int32_t>(n);
-                    }
+                    reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+                        auto add = [&](const char* name, size_t len, bool is_dir) { out.add(name, len, is_dir); };
+                        return fs.list_dir(g_fids[fid - 1u].inode.ino, add) ? abi::kErrOk : abi::kErrIo;
+                    });
                 } else {
                     size_t got = 0;
                     if (!fs.read_file(g_fids[fid - 1u].inode, msg.file_offset,

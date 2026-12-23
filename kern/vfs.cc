@@ -3331,31 +3331,17 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 const char* data;
                 size_t len;
             };
-            RootEntry dirs[32];
-            size_t ndirs = 0;
-            auto cmp_entry = [](const RootEntry& a, const RootEntry& b) {
-                size_t n = a.len < b.len ? a.len : b.len;
-                for (size_t i = 0; i < n; ++i) {
-                    if (a.data[i] != b.data[i]) {
-                        return static_cast<uint8_t>(a.data[i]) < static_cast<uint8_t>(b.data[i]) ? -1 : 1;
-                    }
-                }
-                return a.len < b.len ? -1 : (a.len > b.len ? 1 : 0);
-            };
+            kern::Vec<RootEntry> dirs;
             auto add_dir = [&](const char* name, size_t len) {
-                RootEntry e{name, len};
-                for (size_t i = 0; i < ndirs; ++i) {
-                    if (cmp_entry(dirs[i], e) == 0) return;
+                size_t at = 0;
+                int order = -1;
+                for (; at < dirs.size(); ++at) {
+                    const RootEntry& e = dirs[at];
+                    order = memcmp(name, e.data, len < e.len ? len : e.len);
+                    if (order == 0) order = len < e.len ? -1 : len > e.len;
+                    if (order <= 0) break;
                 }
-                if (ndirs >= 32) return;
-                size_t pos = ndirs++;
-                dirs[pos] = e;
-                while (pos > 0 && cmp_entry(dirs[pos - 1], dirs[pos]) > 0) {
-                    RootEntry tmp = dirs[pos - 1];
-                    dirs[pos - 1] = dirs[pos];
-                    dirs[pos] = tmp;
-                    --pos;
-                }
+                if (at == dirs.size() || order != 0) dirs.insert(at, {name, len});
             };
             for (const char* name : kRootDirs) {
                 size_t len = 0;
@@ -3372,11 +3358,12 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 if (pos != len) continue;
                 add_dir(name, len);
             }
-            for (size_t i = 0; i < ndirs; ++i) {
+            for (size_t i = 0; i < dirs.size(); ++i) {
                 if (i > 0) out += '\0';
                 out.append(dirs[i].data, dirs[i].len);
                 out += '/';
             }
+            dirs.release();
         } else if (fd.server_fid == 8) { // /srv
             static constexpr const char* kSrvNames[] = {"cons", "blk", "ext2", "net", "tmpfs", "svc"};
             bool first = true;

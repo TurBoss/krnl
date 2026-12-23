@@ -194,16 +194,6 @@ using Walked = usr::Walked<Node*>;
 Tmpfs g_fs;
 usr::OpenFiles<OpenFid> g_fids;
 
-int32_t read_dir_listing(const Node& dir, uint64_t offset, char* dst, uint32_t len) {
-    usr::Vec<char> buf;
-    for (const Node* c = dir.children; c; c = c->next) {
-        if (!buf.empty()) (void)buf.push('\0');
-        (void)buf.append(c->name, c->name_len);
-        if (c->is_dir()) (void)buf.push('/');
-    }
-    return static_cast<int32_t>(usr::read_slice(buf.data(), buf.size(), offset, dst, len));
-}
-
 bool is_ancestor(const Node* anc, const Node* node) {
     while (node && node != anc) node = node->parent;
     return node != nullptr;
@@ -472,7 +462,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             } else {
                 const Node& n = *g_fids[msg.fid - 1u].node;
                 reply_status = n.is_dir()
-                    ? read_dir_listing(n, msg.file_offset, client_page + msg.shm_offset, msg.len)
+                    ? g_fids.read_dir(msg.fid, msg.file_offset, client_page + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+                          for (const Node* c = n.children; c; c = c->next) out.add(c->name, c->name_len, c->is_dir());
+                          return abi::kErrOk;
+                      })
                     : static_cast<int32_t>(usr::read_slice(reinterpret_cast<const char*>(n.data), n.size, msg.file_offset,
                                                            client_page + msg.shm_offset, msg.len));
             }

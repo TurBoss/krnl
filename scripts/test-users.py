@@ -62,8 +62,20 @@ def make_disk(work, passwords):
     return disk
 
 
+MANY = 700
+MANY_NAME = "a-long-file-name-that-fills-the-listing-%03d"
+
+
+def make_many(path):
+    """A directory whose listing is much larger than a page"""
+    path.mkdir()
+    for i in range(MANY):
+        (path / (MANY_NAME % i)).touch()
+    (path / "zz-directory").mkdir()
+
+
 class Guest:
-    def __init__(self, disk, port, more_disks=()):
+    def __init__(self, disk, port, more_disks=(), more_args=()):
         args = ["qemu-system-x86_64", "-machine", "pc", "-smp", "2", "-m", "256M", "-display", "none", "-serial", "stdio",
                 "-monitor", "none", "-no-reboot", "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:2323",
                 "-device", "virtio-net-pci,netdev=net0", "-kernel", "build/x86_64-efi/krnl.bzImage",
@@ -75,7 +87,7 @@ class Guest:
                      "-device", f"ide-hd,drive=hd{i},bus=ahci.{i}" if more_disks else f"virtio-blk-pci,drive=hd{i},disable-modern=on"]
         if os.access("/dev/kvm", os.W_OK):
             args += ["-accel", "kvm", "-cpu", "host"]
-        self.vm = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.vm = subprocess.Popen(args + list(more_args), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.failed = self.passed = 0
 
     def ready(self):
@@ -94,6 +106,15 @@ class Guest:
         if not good:
             print(f"FAIL: {line}\n  expected {'success' if ok else 'failure'} {expected!r}, got status {status}: {out.strip()[-400:]!r}")
         return out
+
+    def check_many(self, path, last=MANY_NAME % (MANY - 1)):
+        """A directory by make_many()"""
+        self.check_many_count(path)
+        self.check(f"test -f {path}/{last} && test -d {path}/zz-directory && echo both", True, "both")
+
+    def check_many_count(self, path):
+        self.check(f'test "$(ls {path} | wc -l)" -eq {MANY + 1} && echo all', True, "all")
+        self.check(f"find {path} -type f | wc -l", True, str(MANY))
 
     def user(self, name, command, ok, expected=""):
         return self.check(f"su {name} -c '{command}'", ok, expected)
@@ -274,9 +295,13 @@ def test_login(g, port):
     if not good:
         print(f"FAIL: telnet login: {out!r}")
     # Another user must not open the terminal, its own user must.
-    pts = re.search(r"\n(\d+)\n", g.run("ls /dev/pts | tail -1")[0])
+    pts = re.findall(r"\b(\d+)\n", g.run("ls /dev/pts | cat")[0])
+    g.passed += bool(pts)
+    g.failed += not pts
     if pts:
-        g.user("bob", f"echo x > /dev/pts/{pts[1]}/slave", False)
+        g.user("bob", f"echo x > /dev/pts/{pts[-1]}/slave", False)
+    else:
+        print("FAIL: /dev/pts does not list the terminal")
     t.sock.close()
 
 

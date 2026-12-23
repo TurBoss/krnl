@@ -1045,18 +1045,17 @@ struct SmbClient {
     }
 
     // 9. QUERY_DIRECTORY (cmd 14): FileDirectoryInformation (0x01)
-    void smb_query_dir(abi::IoRing& ring, const SmbFileId& fid, usr::Vec<char>& out) {
-        out.clear();
-        if (!mounted) return;
+    bool smb_query_dir(abi::IoRing& ring, const SmbFileId& fid, usr::DirText& out) {
+        if (!mounted) return false;
         const uint32_t out_len = (max_transact < 16384u) ? max_transact : 16384u;
 
-        for (uint32_t page = 0; page < 64u; ++page) {
+        for (bool first = true;; first = false) {
             usr::Vec<uint8_t> req, resp;
-            if (!begin_smb2(req, kCmdQueryDirectory, 34u)) break;
+            if (!begin_smb2(req, kCmdQueryDirectory, 34u)) return false;
             uint8_t* b = req.data() + 4u + kSmb2HdrLen;
             abi::wr_le16(b + 0u, 33u);      // StructureSize
             b[2] = 0x01u;                   // FileInformationClass = FileDirectoryInformation
-            b[3] = (page == 0u) ? 0x01u : 0x00u; // SMB2_RESTART_SCANS on first call
+            b[3] = first ? 0x01u : 0x00u; // SMB2_RESTART_SCANS on first call
             abi::wr_le32(b + 4u, 0u);       // FileIndex
             __builtin_memcpy(b + 8u, fid.raw, 16u);
             abi::wr_le16(b + 24u, static_cast<uint16_t>(kSmb2HdrLen + 32u));
@@ -1066,14 +1065,14 @@ struct SmbClient {
             b[33] = 0u;
 
             uint32_t st = 1u;
-            if (!transact(ring, req, resp, &st)) break;
-            if (st == kStatusNoMoreFiles) break;
-            if (st != kStatusSuccess || resp.size() < kSmb2HdrLen + 8u) break;
+            if (!transact(ring, req, resp, &st)) return false;
+            if (st == kStatusNoMoreFiles) return true;
+            if (st != kStatusSuccess || resp.size() < kSmb2HdrLen + 8u) return false;
 
             const uint8_t* rb = resp.data() + kSmb2HdrLen;
             const uint16_t buf_off = abi::rd_le16(rb + 2u);
             const uint32_t buf_len = abi::rd_le32(rb + 4u);
-            if (buf_len == 0u || static_cast<size_t>(buf_off) + buf_len > resp.size()) break;
+            if (buf_len == 0u || static_cast<size_t>(buf_off) + buf_len > resp.size()) return false;
 
             const uint8_t* base = resp.data() + buf_off;
             size_t off = 0;
@@ -1081,17 +1080,13 @@ struct SmbClient {
                 const uint32_t next_off = abi::rd_le32(base + off);
                 const uint32_t attrs = abi::rd_le32(base + off + 56u);
                 const uint32_t name_bytes = abi::rd_le32(base + off + 60u);
-                if (off + 64u + name_bytes > buf_len) break;
+                if (off + 64u + name_bytes > buf_len) return false;
 
                 usr::Vec<char> name;
                 decode_utf16le_to_utf8(base + off + 64u, name_bytes, name);
                 const bool is_dot = (name.size() == 1u && name[0] == '.') ||
                                     (name.size() == 2u && name[0] == '.' && name[1] == '.');
-                if (!name.empty() && !is_dot) {
-                    if (!out.empty()) (void)out.push('\0');
-                    (void)out.append(name.data(), name.size());
-                    if ((attrs & kAttrDirectory) != 0u) (void)out.push('/');
-                }
+                if (!name.empty() && !is_dot) out.add(name.data(), name.size(), (attrs & kAttrDirectory) != 0u);
                 if (next_off == 0u) break;
                 off += next_off;
             }
@@ -1275,8 +1270,6 @@ bool parse_mount_line(const char* s, size_t len, MountSpec& out) {
 usr::OpenFiles<OpenFid> g_fids;
 usr::ClientChains g_chains;
 SmbClient g_smb;
-uint32_t g_dir_cache_fid = 0;
-usr::Vec<char> g_dir_cache;
 
 uint32_t alloc_fid() {
     const int32_t i = g_fids.free_slot();
@@ -1294,8 +1287,6 @@ void close_all_fids(abi::IoRing& ring) {
         }
     }
     g_fids.close_all();
-    g_dir_cache_fid = 0;
-    g_dir_cache.clear();
 }
 
 void fill_stat_reply(abi::IoRing& ring, const abi::IpcMsg& msg, abi::Sqe& reply, int32_t& reply_status,
@@ -1465,10 +1456,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
         if (ep != ep_mnt || !g_smb.mounted) {
             if (ep == ep_mnt && op == static_cast<uint32_t>(abi::OpCode::kClose) && g_fids.open(msg.fid)) {
-                if (g_dir_cache_fid == msg.fid) {
-                    g_dir_cache_fid = 0;
-                    g_dir_cache.clear();
-                }
                 g_fids.close(msg.fid);
                 reply_status = abi::kErrOk;
             } else {
@@ -1532,15 +1519,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     OpenFid& f = g_fids[fid - 1u];
                     if (f.is_dir) {
-                        if (g_dir_cache_fid != fid) {
-                            g_smb.smb_query_dir(ring, f.file_id, g_dir_cache);
-                            g_dir_cache_fid = fid;
-                        }
-                        size_t start = 0;
-                        const size_t n = usr::read_window(g_dir_cache.size(), msg.file_offset, msg.len, &start);
-                        for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = g_dir_cache[start + i];
-                        if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                        reply_status = static_cast<int32_t>(n);
+                        reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+                            return g_smb.smb_query_dir(ring, f.file_id, out) ? abi::kErrOk : abi::kErrIo;
+                        });
                     } else {
                         const int32_t n = g_smb.smb_read(ring, f.file_id, msg.file_offset, msg.len,
                                                          dst + msg.shm_offset);
@@ -1586,10 +1567,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const uint32_t fid = msg.fid;
             if (g_fids.open(fid)) {
                 (void)g_smb.smb_close(ring, g_fids[fid - 1u].file_id);
-                if (g_dir_cache_fid == fid) {
-                    g_dir_cache_fid = 0;
-                    g_dir_cache.clear();
-                }
                 g_fids.close(fid);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
@@ -1619,9 +1596,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             usr::IpcPathView pv(ring, msg);
             if (!pv.ok() || !g_smb.smb_unlink(ring, pv.data(), pv.len())) {
                 reply_status = abi::kErrNoEnt;
-            } else {
-                g_dir_cache_fid = 0;
-                g_dir_cache.clear();
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
             usr::IpcRenamePaths rp(ring, msg);
@@ -1629,9 +1603,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = abi::kErrInval;
             } else if (!g_smb.smb_rename(ring, rp.src(), rp.slen(), rp.dst(), rp.dlen())) {
                 reply_status = (g_smb.last_status == kStatusAccessDenied) ? abi::kErrPerm : abi::kErrNoEnt;
-            } else {
-                g_dir_cache_fid = 0;
-                g_dir_cache.clear();
             }
         } else {
             reply_status = abi::kErrNotImpl;

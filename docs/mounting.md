@@ -46,11 +46,18 @@ The order of the disks may change between boots, so prefer an ID to `/dev/blkN`.
 
 `mount <service> <directory>` with any other first argument binds the path of a service, as before.
 
+## Directories
+
+Reading a directory gives the names, each separated from the next by a NUL byte, since a name can hold a line feed. The name of a directory ends in `/`.
+The listing can have any size: read until the end. A server collects it when offset 0 is read and serves the rest from that copy, so names neither repeat nor
+get lost while the directory changes (`usr::OpenFiles::read_dir()` in `user/common/open_files.h`). `scripts/test-listings.py` and `scripts/test-nfs.py` check
+directories with 700 long names.
+
 ## Symbolic links
 
 A link leads wherever its target points, also into another mount, `/dev` or `/proc`. An absolute target starts at `/` of the whole system, not at the root of
 the volume that holds the link: `/etc/x` on a disk mounted at `/sd` means `/etc/x` and not `/sd/etc/x`. `ext2-srv`, `btrfs-srv`, `tmpfs-srv`,
-`squashfs-srv`, `udf-srv` and `hfs-srv` have links.
+`squashfs-srv`, `udf-srv`, `hfs-srv` and `iso9660-srv` (Rock Ridge) have links.
 
 The server does not follow a link, since only the kernel knows the mounts. It replies `kErrLink` with the target and the length of the path behind the link
 (`usr::walk()` and `usr::reply_link()` in `user/common/path_walk.h`). The kernel puts the new path together as the process sees it, with its binds, and asks the
@@ -64,7 +71,7 @@ In a shared directory with the sticky bit, as `/tmp`, only links of the user or 
 `rename` between two mounts fails with `kErrXDev`, and `mv` copies then. A mount point cannot be renamed (`kErrBusy`). Hard links stay within ext2: the paths of
 its `.ctl` commands follow links within the volume only.
 
-`scripts/test-readonly-links.py` lets Linux fill UDF and HFS+ volumes in QEMU, and follows the links on these, squashfs and btrfs in a guest.
+`scripts/test-readonly-links.py` lets Linux fill UDF and HFS+ volumes in QEMU, and follows the links on these, ISO 9660, squashfs and btrfs in a guest.
 
 ## Encrypted volumes (LUKS)
 
@@ -109,7 +116,7 @@ chains and contiguous streams and returns zeros for uninitialized file data.
 For regular file writes, use `mount /dev/blk0p1 /sd rw` on a clean
 single-FAT volume with a contiguous allocation bitmap. The service supports
 creation with printable ASCII names, overwrite, append, truncation and
-removal of closed files. A new entry must fit in existing directory space.
+removal of closed files. A full directory grows by one cluster.
 Directory creation, directory removal and rename are unsupported. Use
 `umount /sd` before disconnecting the device. The service sets the dirty
 flag before the first change and clears it after flushing on unmount.
@@ -124,6 +131,6 @@ To run the host tests for fragmented and contiguous files, partial reads,
 UTF-16 names, allocation, truncation, failed flushes and checksums, build and run the test from the repository root.
 
 ```sh
-c++ -std=c++20 -Iinclude fs/fat-srv/test/exfat.cc -o /tmp/krnl-exfat-test
-/tmp/krnl-exfat-test
+c++ -std=c++20 -Iinclude fs/fat-srv/test/exfat.cc -o build/test-exfat
+build/test-exfat
 ```

@@ -267,17 +267,8 @@ struct CddaFs {
         return -1;
     }
 
-    size_t list_root(char* out, size_t cap) const {
-        size_t pos = 0;
-        for (uint32_t i = 0; i < track_count; ++i) {
-            const char* nm = tracks[i].name;
-            size_t n = 0;
-            while (nm[n] != '\0') ++n;
-            if (pos + n + 1u >= cap) break;
-            for (size_t j = 0; j < n; ++j) out[pos++] = nm[j];
-            out[pos++] = '\n';
-        }
-        return pos;
+    void list_root(usr::DirText& out) const {
+        for (uint32_t i = 0; i < track_count; ++i) out.add(tracks[i].name, usr::cstr_len(tracks[i].name), false);
     }
 };
 
@@ -399,13 +390,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     const FidSlot& f = g_fids[fid - 1];
                     if (f.is_dir) {
-                        char lbuf[1536]{};
-                        const size_t lpos = fs.list_root(lbuf, sizeof(lbuf));
-                        size_t start = 0;
-                        const size_t n = usr::read_window(lpos, msg.file_offset, msg.len, &start);
-                        for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = lbuf[start + i];
-                        if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                        reply_status = static_cast<int32_t>(n);
+                        reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+                            fs.list_root(out);
+                            return abi::kErrOk;
+                        });
                     } else {
                         const TrackEntry& t = fs.tracks[f.track_idx];
                         const uint32_t foff = msg.file_offset;

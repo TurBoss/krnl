@@ -30,9 +30,9 @@ kernel for the supplementary groups, and only if the result depends on them.
 | Server | Owner and mode |
 |--------|----------------|
 | `ext2-srv`, `btrfs-srv`, `tmpfs-srv` | stored, can be changed |
-| `squashfs-srv`, `udf-srv`, `hfs-srv` | stored, read only |
+| `squashfs-srv`, `udf-srv`, `hfs-srv`, `iso9660-srv` with Rock Ridge | stored, read only |
 | `nfs-srv` | the NFS server checks uid and gid of each request (AUTH_SYS, without supplementary groups) |
-| `fat-srv`, `iso9660-srv`, `cdda-srv`, `p9-srv`, `smb-srv` | none, or those of one account on the server: everybody reads, only root writes |
+| `fat-srv`, `iso9660-srv` without Rock Ridge, `cdda-srv`, `p9-srv`, `smb-srv` | none, or those of one account on the server: everybody reads, only root writes |
 
 The kernel leaves the bits of the umask of the process (`kUmask`, 022 at first) out of the mode of new files.
 

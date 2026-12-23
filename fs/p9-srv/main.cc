@@ -335,17 +335,17 @@ struct VirtioP9Dev {
         return static_cast<int32_t>(rd_le32(dma->resp + 7));
     }
 
-    size_t p9_readdir_list(uint32_t fid, char* out, size_t cap) {
-        size_t pos = 0;
+    bool p9_readdir_list(uint32_t fid, usr::DirText& out) {
         uint64_t cookie = 0;
-        for (int iter = 0; iter < 8; ++iter) {
+        for (;;) {
             wr_le32(dma->req + 7, fid);
             wr_le64(dma->req + 11, cookie);
             wr_le32(dma->req + 19, 3800u);
             uint8_t rt = 0; uint32_t rl = 0;
-            if (!rpc(kP9Treaddir, 23u, &rt, &rl) || rl < 11u) break;
+            if (!rpc(kP9Treaddir, 23u, &rt, &rl) || rl < 11u) return false;
             const uint32_t dlen = rd_le32(dma->resp + 7);
-            if (dlen == 0) break;
+            if (dlen == 0) return true;
+            const uint64_t before = cookie;
             uint32_t off = 11u;
             const uint32_t end = (11u + dlen <= rl) ? (11u + dlen) : rl;
             while (off + 24u <= end) {
@@ -355,16 +355,12 @@ struct VirtioP9Dev {
                 if (off + 24u + nlen > end) break;
                 const char* nm = reinterpret_cast<const char*>(dma->resp + off + 24u);
                 const bool is_dot = (nlen == 1 && nm[0] == '.') || (nlen == 2 && nm[0] == '.' && nm[1] == '.');
-                if (!is_dot) {
-                    if (pos > 0 && pos + 1 < cap) out[pos++] = '\0';
-                    for (uint16_t k = 0; k < nlen && pos + 2 < cap; ++k) out[pos++] = nm[k];
-                    if (dtype == 4u && pos + 1 < cap) out[pos++] = '/';
-                }
+                if (!is_dot) out.add(nm, nlen, dtype == 4u);
                 cookie = next_off;
                 off += 24u + nlen;
             }
+            if (cookie == before) return false;
         }
-        return pos;
     }
 
     bool probe_and_init(abi::IoRing& r) {
@@ -612,15 +608,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else {
                     const OpenFid& f = g_fids[fid - 1];
                     if (f.is_dir) {
-                        char lbuf[512]{};
-                        const size_t lpos = dev.p9_readdir_list(f.p9_fid, lbuf, sizeof(lbuf));
-                        size_t start = 0;
-                        const size_t n = usr::read_window(lpos, msg.file_offset, msg.len, &start);
-                        if (dst) {
-                            for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = lbuf[start + i];
-                            if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                        }
-                        reply_status = static_cast<int32_t>(n);
+                        reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+                            return dev.p9_readdir_list(f.p9_fid, out) ? abi::kErrOk : abi::kErrIo;
+                        });
                     } else {
                         const int32_t n = dev.p9_read(f.p9_fid, msg.file_offset, msg.len,
                                                       dst ? (dst + msg.shm_offset) : nullptr);

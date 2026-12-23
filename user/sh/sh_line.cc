@@ -634,40 +634,32 @@ void sh_print(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf
     }
 }
 
-int32_t read_listing(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, const char* path,
-                     char* out, size_t capacity) {
-    const int32_t fd = open_retry(ring, path, abi::kOpenRead);
-    if (fd < 0) return fd;
-    const size_t len = capacity < kListingBytes ? capacity : kListingBytes;
-    abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd), 0, static_cast<uint32_t>(len), 0, 93);
-    rd.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
-    rd.aux[0] = shm_id;
-    rd.offset = 4096 - kListingBytes;
-    const int32_t n = ring_call_retry(ring, rd);
-    usr::close(ring, fd);
-    if (n > 0 && static_cast<size_t>(n) > len) return abi::kErrInval;
-    for (int32_t i = 0; i < n; ++i) out[i] = shm_buf[rd.offset + i];
-    return n;
-}
-
 int32_t list_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf, const char* path) {
-    static constexpr char prefix[] = "[sh] ";
-    static char line[sizeof(prefix) + kListingBytes + 1];
-    size_t pos = usr::append_str(line, 0, prefix);
-    const int32_t n = read_listing(ring, shm_id, shm_buf, path, line + pos, kListingBytes);
+    usr::Vec<char> line;
+    (void)line.fmt("[sh] ");
+    const size_t start = line.size();
+    const int32_t fd = open_retry(ring, path, abi::kOpenRead);
+    int32_t n = fd;
+    if (fd >= 0) {
+        usr::SharedPage page(ring);
+        while ((n = page.read(fd, line.size() - start)) > 0)
+            if (!line.append(page.data(), static_cast<size_t>(n))) {
+                n = abi::kErrNoMem;
+                break;
+            }
+        usr::close(ring, fd);
+    }
     if (n < 0) {
-        pos = usr::fmt_append(line, pos, "ls: %s: %s", path, n == abi::kErrNoEnt ? "ENOENT" : "cannot read directory");
+        (void)line.resize(start);
+        (void)line.fmt("ls: %s: %s", path, n == abi::kErrNoEnt ? "ENOENT" : "cannot read directory");
     } else {
-        const size_t end = pos + static_cast<size_t>(n);
-        for (size_t i = pos; i < end; ++i) {
-            if (line[i] == '\0') line[i] = ' ';
-        }
+        for (char& c : line)
+            if (c == '\0') c = ' ';
         if (g_interactive) {
             // Leave the last column free on an 80-column serial terminal.
             constexpr size_t width = 79;
-            size_t row = 0, space = pos - 1;
-            for (size_t i = pos; i < end; ++i) {
-                if (line[i] == '\n') row = i + 1;
+            size_t row = 0, space = start - 1;
+            for (size_t i = start; i < line.size(); ++i) {
                 if (line[i] == ' ') space = i;
                 if (i >= row + width && space > row) {
                     line[space] = '\n';
@@ -675,11 +667,8 @@ int32_t list_path(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm
                 }
             }
         }
-        pos = end;
     }
-    line[pos++] = '\n';
-    line[pos] = '\0';
-    sh_print(ring, cons_fd, shm_id, shm_buf, line);
+    if (line.push('\n') && line.push('\0')) sh_print(ring, cons_fd, shm_id, shm_buf, line.data());
     return n < 0 ? 1 : 0;
 }
 
@@ -973,17 +962,10 @@ static void add_completion(usr::Vec<char>& matches, const char* name, size_t siz
             };
             auto append_dir = [&](const char* dir) {
                 abi::StatInfo info{};
-                if (sh_stat_path(ring, dir, info) == 0) {
-                    if (info.kind != 2) return;
-                    usr::Vec<char> listing;
-                    if (usr::read_all(ring, dir, listing)) append_nul_matches(listing.data(), listing.size());
-                } else {
-                    // Kernel directories such as /boot and / still supply listings without stat.
-                    char listing[kListingBytes + 1];
-                    const int32_t n = read_listing(ring, shm_id, shm_buf, dir, listing, kListingBytes);
-                    if (n <= 0) return;
-                    append_nul_matches(listing, static_cast<size_t>(n));
-                }
+                // Kernel directories such as /boot and / supply listings without stat.
+                if (sh_stat_path(ring, dir, info) == 0 && info.kind != 2) return;
+                usr::Vec<char> listing;
+                if (usr::read_all(ring, dir, listing)) append_nul_matches(listing.data(), listing.size());
             };
 
             ShText dir;
