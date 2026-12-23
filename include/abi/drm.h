@@ -158,6 +158,10 @@ constexpr uint32_t kPageFlipFlagMailbox = 1u << 2;
 // kReadPixels flags: pixels in the surface's own format, every row padded to 4 bytes (not for mip levels)
 constexpr uint32_t kReadPixelsRaw = 1u << 0;
 
+// kCsSubmit flags: DrmReq::handle holds the sum of DrmResetStatus counts the client knows. The answer is kErrReset when the
+// file's sum differs, so a submission whose answer is not read still tells of lost work.
+constexpr uint32_t kCsSubmitLosses = 1u << 0;
+
 // 3D pipeline state flags (GpuCmdOp::k3dSetState)
 constexpr uint32_t k3dStateDepthTest  = 1u << 0; // Enable Z depth test
 constexpr uint32_t k3dStateDepthWrite = 1u << 1; // Enable Z buffer write on pass

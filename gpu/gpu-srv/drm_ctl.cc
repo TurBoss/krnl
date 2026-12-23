@@ -634,6 +634,11 @@ void reply(abi::IoRing& ring, uint32_t req_id, int32_t code) {
     usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, req_id, 0, 0, static_cast<uint32_t>(code), 105));
 }
 
+// The end of a command stream with kCsSubmitLosses: work lost since the sum the client knows fails it
+int32_t cs_status(const DrmClientCtx& c, int32_t status) {
+    return status != gpusrv::kPipeMore && c.cs_check_losses && c.losses.total() != c.cs_known_losses ? abi::kErrReset : status;
+}
+
 // The last descriptor of a file went, maybe in another process than the opener
 void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
     size_t at = 0;
@@ -836,7 +841,8 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
             : 0u;
         size_t off = 0;
         cctx.dropped = 0;
-        resp.status = exec_drm_cs(dev, cctx, cs_ptr, cs_len, off, false, req.cs_shm_id != 0, req.cs_shm_id, cs_shm_base_off);
+        cctx.cs_check_losses = (req.flags & abi::kCsSubmitLosses) != 0, cctx.cs_known_losses = req.handle;
+        resp.status = cs_status(cctx, exec_drm_cs(dev, cctx, cs_ptr, cs_len, off, false, req.cs_shm_id != 0, req.cs_shm_id, cs_shm_base_off));
         resp.handle = cctx.dropped;
         resp.size = cctx.losses.total();
         while (const char* n = gpusrv::pipe_take_notice()) cons_log(ring, n);
@@ -1166,7 +1172,7 @@ void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const
 // One more turn of a command stream that did not finish; its request is answered after the last one
 void continue_drm_cs(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx) {
     const WorkScope scope(dev, cctx.losses);
-    const int32_t r = exec_drm_cs(dev, cctx, cctx.cs_rest.data(), cctx.cs_rest.size(), cctx.cs_off, true, false);
+    const int32_t r = cs_status(cctx, exec_drm_cs(dev, cctx, cctx.cs_rest.data(), cctx.cs_rest.size(), cctx.cs_off, true, false));
     while (const char* n = gpusrv::pipe_take_notice()) cons_log(ring, n);
     if (r == gpusrv::kPipeMore) return;
     cctx.cs_busy = false, cctx.cs_rest.reset();
