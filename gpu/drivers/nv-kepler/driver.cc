@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "kep.h"
+#include "drivers/nv-common/disp_gf119.h"
+#include "drivers/nv-common/pll.h"
 
 namespace fb {
 namespace kep {
@@ -21,14 +23,14 @@ constexpr Chip kChips[] = {
     {0x108, "gk208", 0xa197, 0xa1c0, 0xa140, 0x927d, 35, 0x000f4240},
 };
 
-// Shared-code hooks: g84 BAR flush, gf100 VBIOS shadow rules; display PLLs follow with the display code.
+// Shared-code hooks: g84 BAR flush, gf100 VBIOS shadow rules, g94 I2C/AUX pads and gf100 PLLs.
 constexpr nv::ChipOps kOpsGk104 = {
     .name = "gk104",
     .bar_flush = 0x070000,
     .pll_map = nv::PllMap::kNone,
     .rom_disp_check = true,
-    .i2c_pad = false,
-    .pll_prog = nullptr,
+    .i2c_pad = true,
+    .pll_prog = nv::pll_prog_gf100,
     .init_mmio = nullptr,
 };
 
@@ -114,6 +116,16 @@ FbDev* probe_nv_kepler_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (bring_up(d)) {
         ce_hook(d);
         d.status = b.hw_info = "ok";
+        // Display takeover is optional: on failure the VBIOS framebuffer stays as adopted.
+        if (nv::gf119_disp_init(d, chip->disp_core == 0x927d ? nv::kDispGk110 : nv::kDispGk104)) {
+            nv::gf119_disp_hook(d);
+            b.hw_status = [](FbDev* self, gpu::Vec<char>& out) {
+                nv::gf119_disp_scanout_status(*reinterpret_cast<Device*>(self), out, nullptr);
+            };
+            b.hw_info = "ok, display";
+        } else {
+            b.hw_info = nv::gf119_disp_status(d);
+        }
     } else {
         b.hw_info = d.status;
     }

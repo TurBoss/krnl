@@ -214,7 +214,7 @@ void run_case(const Case& c, uint32_t seed) {
     p.fb_boot_width = 1024, p.fb_boot_height = 768, p.fb_boot_pitch = 4096, p.fb_boot_bpp = 32;
     abi::IoRing ring{};
     fb::FbDev* fb = fb::probe_nv_kepler_pci(ring, p);
-    CHECK(fb && fb->hw_info && !std::strcmp(fb->hw_info, "ok"), "%s probe: %s", c.cfg.name,
+    CHECK(fb && fb->hw_info && !std::strncmp(fb->hw_info, "ok", 2), "%s probe: %s", c.cfg.name,
           fb && fb->hw_info ? fb->hw_info : "none");
     if (!fb || !fb->hw_fill_area) return;
     auto& d = fb::kep::dev(fb);
