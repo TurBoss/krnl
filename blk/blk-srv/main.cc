@@ -298,7 +298,7 @@ bool disk_io(const Disk& d, bool write, uint64_t sec, void* data, uint32_t bytes
     return true;
 }
 
-// Between a disk and the memory of a client; false if the driver cannot do that and nothing was moved.
+// Between a disk and the memory of a client; false if the driver cannot do that, and it all has to be done otherwise.
 bool direct_io(const Disk& d, bool write, uint64_t sec, const abi::IpcMsg& msg, uint32_t bytes, bool* ok) {
     blk::BlkDev* dev = d.dev;
     const uint32_t ss = d.sector_size();
@@ -314,11 +314,17 @@ bool direct_io(const Disk& d, bool write, uint64_t sec, const abi::IpcMsg& msg, 
     if (!dev->io_direct_sg || msg.shm_offset + bytes > kMaxShmPages * kPageBytes) return false;
     const ShmPins* pins = resolve_client_shm_pages(g_ring, msg.shm_id, (msg.shm_offset + bytes + kPageBytes - 1u) / kPageBytes);
     if (!pins) return false;
+    const uint32_t most = dev->max_dma_bytes & ~(ss - 1u);
+    if (most == 0) return false;
+    d.written |= write;
     blk::SgSeg segs[kMaxSgSegs]{};
     size_t n = 0;
-    for (uint32_t off = msg.shm_offset, left = bytes, take; left; off += take, left -= take) {
+    uint32_t held = 0; // bytes in segs
+    *ok = true;
+    for (uint32_t off = msg.shm_offset, left = bytes, take; left && *ok; off += take, left -= take) {
         const uint32_t in_page = off % kPageBytes;
         take = kPageBytes - in_page < left ? kPageBytes - in_page : left;
+        if (take > most - held) take = most - held;
         const uint64_t pa = pins->pa[off / kPageBytes] + in_page;
         if (dev->dma32 && pa + take > blk::kDma32) return false;
         if (n && segs[n - 1u].phys_addr + segs[n - 1u].byte_len == pa) segs[n - 1u].byte_len += take;
@@ -326,11 +332,14 @@ bool direct_io(const Disk& d, bool write, uint64_t sec, const abi::IpcMsg& msg, 
             if (n >= kMaxSgSegs) return false;
             segs[n++] = blk::SgSeg{pa, take};
         }
+        held += take;
+        if (held < most && take < left) continue;
+        mb();
+        *ok = dev->io_direct_sg(dev, g_ring, write, sec, segs, n);
+        mb();
+        sec += held / ss;
+        n = held = 0;
     }
-    d.written |= write;
-    mb();
-    *ok = dev->io_direct_sg(dev, g_ring, write, sec, segs, n);
-    mb();
     if (!*ok) g_shm.entry(msg.shm_id)->owner = msg.client_id; // the disk may still write there
     else if (bytes > ss) ++g_dma_multi;
     return true;

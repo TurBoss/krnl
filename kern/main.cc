@@ -419,7 +419,7 @@ bool copy_to_user(hal::VirtAddr dst, const void* src, size_t len) {
 size_t g_handoff_target = kNoTask;
 kern::Vec<LostOpen> g_lost_opens;
 
-uint32_t g_vm_refs[16]{};
+VmObject g_vms[16]{};
 IdleChoice* g_idle_choices = nullptr;
 IdleUse* g_idle_use = nullptr;  // g_idle_limit per CPU
 uint32_t g_idle_count = 0, g_idle_limit = 0;

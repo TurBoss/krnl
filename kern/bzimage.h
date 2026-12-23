@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "adler32.h"
+#include "hw/linux_boot.h"
 #include "kern/mem.h"
 
 namespace kern::bzimage {
@@ -30,9 +31,9 @@ inline uint32_t word(const uint8_t* p) {
 inline bool valid(uint8_t* image, uint32_t len, uint32_t image_end) {
     if (len <= kSetup + 0x1000 || len > (128u << 20)) return false;
     const uint32_t bytes = len - kSetup;
-    if (image[0x1f1] != 2 || image[0x1fe] != 0x55 || image[0x1ff] != 0xaa ||
-        !equal(image + 0x202, "HdrS", 4) || word(image + 0x1f4) != (bytes + 15) / 16) return false;
-    const uint32_t entry = word(image + 0x214);
+    if (image[hw::kHdrSetupSects] != 2 || image[hw::kHdrBootFlag] != 0x55 || image[hw::kHdrBootFlag + 1u] != 0xaa ||
+        word(image + hw::kHdrMagic) != hw::kHdrMagicValue || word(image + hw::kHdrSysSize) != (bytes + 15) / 16) return false;
+    const uint32_t entry = word(image + hw::kHdrCode32);
     if (entry < kBase + 0x1000 || entry >= kBase + bytes) return false;
 
     uint8_t* manifest = image + kManifest;

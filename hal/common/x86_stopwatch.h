@@ -6,6 +6,7 @@
 #include <stdint.h>
 
 #include "acpi.h"
+#include "hw/i8254.h"
 
 namespace hal::x86 {
 
@@ -16,10 +17,10 @@ public:
             start_ = hpet_read_counter(hpet_);
             return;
         }
-        out8(0x61, static_cast<uint8_t>((in8(0x61) & 0xFCu) | 1u)); // gate on, speaker off
-        out8(0x43, 0xB4); // rate generator over the full 16 bits
-        out8(0x42, 0);
-        out8(0x42, 0);
+        out8(hw::kPort61, static_cast<uint8_t>((in8(hw::kPort61) & ~(hw::kPort61Gate2 | hw::kPort61Speaker)) | hw::kPort61Gate2));
+        out8(hw::kPitCmd, hw::pit_channel(2) | hw::kPitLowHigh | hw::kPitRate);
+        out8(hw::kPitCh2, 0);
+        out8(hw::kPitCh2, 0);
         last_ = pit_count();
     }
 
@@ -34,7 +35,7 @@ public:
         last_ = now;
         same_ = delta ? 0 : same_ + 1;
         ticks_ += same_ > 1000u ? 1u : delta; // a stopped PIT must not stop the caller: a poll takes about one tick
-        return static_cast<uint32_t>((ticks_ * 1000000u) / 1193182u);
+        return static_cast<uint32_t>((ticks_ * 1000000u) / hw::kPitBaseHz);
     }
 
 private:
@@ -45,9 +46,9 @@ private:
         return v;
     }
     static uint16_t pit_count() {
-        out8(0x43, 0x80); // latch channel 2
-        const uint8_t lo = in8(0x42);
-        return static_cast<uint16_t>(lo | (in8(0x42) << 8));
+        out8(hw::kPitCmd, hw::pit_channel(2) | hw::kPitLatch);
+        const uint8_t lo = in8(hw::kPitCh2);
+        return static_cast<uint16_t>(lo | (in8(hw::kPitCh2) << 8));
     }
 
     const HpetState& hpet_;

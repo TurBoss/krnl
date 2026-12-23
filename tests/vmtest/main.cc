@@ -1,4 +1,4 @@
-// AMD SVM + NPT + AMD-Vi IOMMU userspace VMM prototype self-test
+// Self-test of the VM interface: a real-mode guest
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -34,8 +34,8 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
            backend, caps.caps, caps.revision, caps.max_vcpus,
            static_cast<unsigned long long>(caps.max_gpa), caps.iommu_units);
     if (caps.backend == abi::kVmBackendNone || (caps.caps & abi::kVmCapRealMode) == 0u) {
-        printf("[vmtest] real-mode hardware virtualization not available\n");
-        return 1;
+        printf("[vmtest] SKIP: no hardware virtualization for real mode\n");
+        return 0;
     }
 
     const int32_t vm_fd = vm_op(ring, -1, abi::kVmCreate);
@@ -68,7 +68,7 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
     }
 
     // 16-bit real-mode guest at GPA 0x1000:
-    //   Prints "Hi from SVM!\n" to COM1 (0x3F8), writes 0xCAFEBABE to [0x2000],
+    //   Prints "Hi from VM!\n" to COM1 (0x3F8), writes 0xCAFEBABE to [0x2000],
     //   loads AX = 0x1337, and executes HLT.
     static constexpr uint8_t kGuestCode[] = {
         0xBE, 0x40, 0x10,                               // mov si, 0x1040
@@ -104,8 +104,9 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
     uint32_t exits = 0;
     bool halted = false;
     for (uint32_t step = 0; step < 64u; ++step) {
-        abi::VmExit ex{};
-        if (vm_op(ring, vm_fd, abi::kVmRun, &ex) != 0) {
+        abi::VmRun run{};
+        const abi::VmExit& ex = run.exit;
+        if (vm_op(ring, vm_fd, abi::kVmRun, &run) != 0) {
             printf("[vmtest] kVmRun failed at step %u\n", step);
             return 1;
         }

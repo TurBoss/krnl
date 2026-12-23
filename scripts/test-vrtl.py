@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 René Rebe <rene@exactco.de>
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run guests with vrtl on an INTERACTIVE=1 krnl in QEMU: a DOS program, and with SVM or VT-x also Linux and krnl.
+Bochs (--bochs) emulates VT-x if configured with --enable-x86-64 --enable-avx --enable-vmx=2 --with-nogui; this needs GRUB's tools."""
+import argparse
+from contextlib import contextmanager
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+from types import SimpleNamespace
+import tempfile
+import time
+
+from rivr_console import RivrConsole
+
+HELLO = b"Hello, DOS world!\r\n$"
+# mov ah,9; mov dx,text; int 21h; mov ax,4C07h; int 21h
+HELLO_COM = b"\xb4\x09\xba\x0c\x01\xcd\x21\xb8\x07\x4c\xcd\x21" + HELLO
+# Exits with the length of its command line: mov al,[80h]; mov ah,4Ch; int 21h
+TAIL_COM = b"\xa0\x80\x00\xb4\x4c\xcd\x21"
+# QEMU may hide that the TSC is invariant, and reading the HPET instead leaves the VM.
+CMDLINE = "root=/dev/blk0 tsc"
+CYLINDER = 16 * 63 * 512  # Bochs wants whole ones
+
+
+class Console(RivrConsole):
+    def __init__(self, vm):
+        super().__init__(vm)
+        self.run("export PATH=/bin:/boot")
+
+    def run(self, line, timeout=30):
+        output = self.command(line, timeout)[0]
+        print(f"$ {line}{output.decode(errors='replace')}", flush=True)
+        return output
+
+    def expect(self, marker, timeout=30):
+        body = self.receive(timeout, marker)
+        print((body + marker).decode(errors="replace"), flush=True)
+        return body
+
+
+def test_interface(console):
+    if b" PASS" not in console.run("/boot/sh -c vmtest"):
+        raise RuntimeError("vmtest failed")
+
+
+def test_dos(console):
+    if HELLO[:-3] not in console.run("vrtl /hello.com"):
+        raise RuntimeError("Missing output of the DOS program")
+    for line, status in (("vrtl /hello.com > /dev/null", 7), ("vrtl /tail.com ab cde", 7)):
+        console.run(line)
+        if console.status() != status:
+            raise RuntimeError(f"Wrong exit code: {line}")
+
+
+def test_linux(console):
+    console.send(b"vrtl -m 64 -kernel /linux -append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k'\r")
+    boot = console.expect(b"init: ready")
+    if b"init: slept 200 ms" not in boot:
+        raise RuntimeError("The timer of the Linux guest is wrong")
+    console.send(b"typed\r")
+    console.expect(b"init: echo typed")
+    console.send(b"reset\r")
+    console.expect(b"vrtl: guest reset")
+    console.receive()
+
+
+def test_krnl(console):
+    console.send(b"vrtl -m 128 -kernel /krnl -append guest=1\r")
+    console.expect(b"\r$ \x1b[K", 60)
+    console.send(b"/boot/sh -c 'echo inner; cat /proc/cmdline'\r")
+    console.expect(b"guest=1")
+    console.send(b"\x01x")
+    console.expect(b"vrtl: guest ended")
+    console.receive()
+
+
+@contextmanager
+def qemu(kernel, disk, options):
+    args = ["qemu-system-x86_64", "-accel", options.accel, "-cpu", options.cpu, "-smp", "2", "-m", "512M", "-display", "none",
+            "-serial", "stdio", "-monitor", "none", "-no-reboot",
+            "-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", "virtio-blk-pci,drive=hd0,disable-modern=on",
+            "-kernel", kernel, "-append", CMDLINE]
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
+        try:
+            yield vm
+        finally:
+            vm.kill()
+
+
+@contextmanager
+def bochs(kernel, disk, options):
+    work = disk.parent
+    share = Path(options.bochs).resolve().parents[1] / "share/bochs"
+    boot = work / "iso/boot"
+    (boot / "grub").mkdir(parents=True)
+    shutil.copyfile(kernel, boot / "krnl")
+    (boot / "grub/grub.cfg").write_text(f"set timeout=0\nmenuentry krnl {{\n linux /boot/krnl {CMDLINE}\n}}\n")
+    subprocess.run(["grub-mkrescue", "-d", options.grub, "-o", work / "boot.iso", work / "iso"], check=True, capture_output=True)
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        (work / "bochsrc").write_text(f"""cpu: model={options.bochs_cpu}, count=1, ips=200000000, reset_on_triple_fault=0, ignore_bad_msrs=0
+memory: guest=512, host=512
+romimage: file={share}/BIOS-bochs-latest
+vgaromimage: file={share}/VGABIOS-lgpl-latest.bin
+floppya: type=none
+ata0-master: type=disk, path={disk}, mode=flat
+ata1-master: type=cdrom, path={work}/boot.iso, status=inserted
+boot: cdrom
+display_library: nogui
+com1: enabled=1, mode=socket-client, dev=127.0.0.1:{server.getsockname()[1]}
+log: {work}/bochs.log
+panic: action=fatal, floppy=report
+clock: sync=none
+""")
+        with subprocess.Popen([options.bochs, "-q", "-f", work / "bochsrc"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
+            try:
+                server.settimeout(20)
+                try:
+                    serial = server.accept()[0]
+                except TimeoutError:
+                    vm.kill()
+                    raise RuntimeError(vm.stdout.read().decode(errors="replace")) from None
+                with serial, serial.makefile("rwb", buffering=0) as stream:
+                    yield SimpleNamespace(stdin=stream, stdout=stream)
+            except Exception:
+                print((work / "bochs.log").read_text(errors="replace")[-3000:])
+                raise
+            finally:
+                vm.kill()
+
+
+def test(options, directory):
+    arch = options.arch
+    protected = arch == "x86_64"
+    build = Path("build") / ("x86_64-efi" if protected else "x86-pc-bios")
+    root = directory / "root"
+    (root / "bin").mkdir(parents=True)
+    for tool in ("vrtl", "cat"):
+        shutil.copy(Path("build") / arch / f"user/ext2_{tool}.elf", root / "bin" / tool)
+    (root / "hello.com").write_bytes(HELLO_COM)
+    (root / "tail.com").write_bytes(TAIL_COM)
+    kernel = build / ("krnl.bzImage" if protected else "krnl.elf")
+    tests = [test_interface, test_dos]
+    if protected:
+        if options.linux:
+            shutil.copyfile(options.linux, root / "linux")
+            tests.append(test_linux)
+        shutil.copyfile(kernel, root / "krnl")
+        tests.append(test_krnl)
+    disk = directory / "disk.img"
+    with disk.open("wb") as image:
+        image.truncate(200 * CYLINDER)
+    subprocess.run([shutil.which("mke2fs") or "/sbin/mke2fs", "-q", "-t", "ext2", "-F", "-d", root, disk], check=True)
+    with (bochs if options.bochs else qemu)(kernel, disk, options) as vm:
+        console = Console(vm)
+        for run in tests:
+            start = time.monotonic()
+            run(console)
+            print(f"PASS {run.__name__} {time.monotonic() - start:.1f} s", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--arch", choices=("x86", "x86_64"), default="x86_64", help="x86 tests the VM86 backend")
+    parser.add_argument("--linux", help="also start this 32-bit Linux bzImage, built with tests/vrtl/init.c as its /init")
+    parser.add_argument("--accel", default="kvm")
+    parser.add_argument("--cpu", default="host")
+    parser.add_argument("--bochs", metavar="PROGRAM", help="run this Bochs instead of QEMU")
+    parser.add_argument("--bochs-cpu", default="corei7_sandy_bridge_2600k", help="its CPU model")
+    parser.add_argument("--grub", default="/usr/lib64/grub/i386-pc", help="GRUB's modules for --bochs")
+    options = parser.parse_args()
+    with tempfile.TemporaryDirectory(dir="tmp") as work:
+        test(options, Path(work).resolve())
+    print("PASS vrtl")

@@ -368,7 +368,9 @@ hal_svm_vmenter:
     mov 0x68(%rdx), %r15
     mov 0x10(%rdx), %rdx
 
+    sti                   /* a host interrupt ends VMRUN; GIF keeps it pending outside */
     vmrun %rax
+    cli
 
     xchg %rdx, 8(%rsp)    /* rdx = regs, 8(%rsp) = guest rdx */
     mov %rbx, 0x00(%rdx)

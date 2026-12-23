@@ -1,0 +1,161 @@
+// vrtl: loads Linux (32-bit boot protocol) and Multiboot kernels
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "machine.h"
+
+#include "abi/elf.h"
+#include "hw/linux_boot.h"
+#include "hw/multiboot.h"
+#include "hw/x86_regs.h"
+#include "libc/errno.h"
+#include "libc/fcntl.h"
+#include "libc/stdio.h"
+#include "libc/stdlib.h"
+#include "libc/string.h"
+#include "libc/sys/stat.h"
+#include "libc/unistd.h"
+
+namespace vrtl {
+
+using namespace hw;
+
+// Below 640 KiB, where the firmware tables of a PC and the loader's data are
+constexpr uint32_t kGdt = 0x9000, kBootInfo = 0x10000, kCmdline = 0x20000, kCmdlineMax = 0x10000, kLowEnd = 0x9FC00, kBiosStart = 0xF0000, kHigh = 0x100000;
+constexpr uint16_t kBootCs = 0x10, kBootDs = 0x18;
+
+Image::~Image() { free(data); }
+
+bool Image::read(const char* path) {
+    errno = 0;
+    const int fd = open(path, O_RDONLY);
+    struct stat st{};
+    if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size > 0) {
+        data = static_cast<uint8_t*>(malloc(static_cast<size_t>(st.st_size)));
+        while (data && size < static_cast<size_t>(st.st_size)) {
+            const ssize_t n = ::read(fd, data + size, static_cast<size_t>(st.st_size) - size);
+            if (n <= 0) break;
+            size += static_cast<size_t>(n);
+        }
+    }
+    const int error = errno;
+    if (fd >= 0) close(fd);
+    if (data && size == static_cast<size_t>(st.st_size)) return true;
+    fprintf(stderr, "vrtl: cannot read %s: %s\n", path, error ? strerror(error) : "no data");
+    return false;
+}
+
+template <class T> static T load(const Image& image, size_t at) {
+    T v{};
+    if (at + sizeof(v) <= image.size) memcpy(&v, image.data + at, sizeof(v));
+    return v;
+}
+
+static bool fail(const char* why) {
+    fprintf(stderr, "vrtl: %s\n", why);
+    return false;
+}
+
+static bool enter_flat32(Vm& vm, uint32_t entry, uint32_t eax, uint32_t ebx, uint32_t esi) {
+    const uint64_t gdt[] = {0, 0, 0x00CF9B000000FFFF, 0x00CF93000000FFFF}; // flat 4 GiB code and data
+    vm.put(kGdt, gdt);
+    abi::VmRegs r{};
+    if (!vm.get_regs(r)) return fail("cannot read the CPU state");
+    r.rax = eax, r.rbx = ebx, r.rsi = esi;
+    r.rcx = r.rdx = r.rdi = r.rbp = 0;
+    r.rsp = kGdt;
+    r.rip = entry;
+    r.rflags = kEflagsFixed;
+    r.cr0 = kCr0Pe | kCr0Et;
+    r.cr3 = r.cr4 = r.efer = 0;
+    r.cs = {kBootCs, kSegCode32, 0xFFFFFFFF, 0};
+    r.ds = r.es = r.ss = r.fs = r.gs = {kBootDs, kSegData32, 0xFFFFFFFF, 0};
+    r.ldtr = {0, kSegLdt, 0xFFFF, 0};
+    r.tr = {0, kSegTss32, 0xFFFF, 0};
+    r.gdtr = {0, 0, sizeof(gdt) - 1, kGdt};
+    r.idtr = {0, 0, 0, 0};
+    return vm.set_regs(r) || fail("the CPU does not take the 32-bit state");
+}
+
+static bool load_linux(Vm& vm, const Image& kernel, const Image& initrd, const char* cmdline) {
+    const uint16_t version = load<uint16_t>(kernel, kHdrVersion);
+    const uint8_t sects = load<uint8_t>(kernel, kHdrSetupSects);
+    const size_t setup = (static_cast<size_t>(sects ? sects : 4u) + 1u) * 512u;
+    if (version < 0x0202 || !(load<uint8_t>(kernel, kHdrLoadflags) & kHdrLoadedHigh) || setup >= kernel.size) return fail("the kernel is not a bzImage of boot protocol 2.02 or later");
+    const size_t size = kernel.size - setup;
+    const bool preferred = version >= 0x020A;
+    const uint64_t at = preferred ? load<uint64_t>(kernel, kHdrPrefAddress) : kHigh;
+    const uint32_t init_size = preferred ? load<uint32_t>(kernel, kHdrInitSize) : 0;
+    const uint64_t need = init_size > size ? init_size : size;
+    if (at < kHigh || !vm.at(at, need)) {
+        fprintf(stderr, "vrtl: the kernel needs memory up to %llu MiB\n", static_cast<unsigned long long>((at + need + 0xFFFFF) >> 20));
+        return false;
+    }
+    memcpy(vm.at(at, size), kernel.data + setup, size);
+
+    uint8_t* bp = vm.at(kBootInfo, kBootParamsSize);
+    memset(bp, 0, kBootParamsSize);
+    const size_t header = kHdrJump + 2u + load<uint8_t>(kernel, kHdrJump + 1u); // the jump behind it tells its end
+    memcpy(bp + kHdrStart, kernel.data + kHdrStart, header - kHdrStart);
+    auto put32 = [bp](uint32_t to, uint64_t v) {
+        const uint32_t w = static_cast<uint32_t>(v);
+        memcpy(bp + to, &w, sizeof(w));
+    };
+    bp[kHdrLoader] = kHdrLoaderOther;
+    put32(kHdrCode32, at);
+    put32(kHdrCmdline, kCmdline);
+    if (initrd.size) {
+        uint64_t top = vm.ram_size();
+        const uint64_t max = version >= 0x0203 ? load<uint32_t>(kernel, kHdrRamdiskMax) + 1ull : 0x38000000ull;
+        if (top > max) top = max;
+        const uint64_t start = initrd.size < top ? (top - initrd.size) & ~0xFFFull : 0;
+        if (start < at + need) return fail("the guest has too little memory for the initrd");
+        memcpy(vm.at(start, initrd.size), initrd.data, initrd.size);
+        put32(kHdrRamdisk, start);
+        put32(kHdrRamdiskSize, initrd.size);
+    }
+    const E820Entry e820[] = {{0, kLowEnd, kE820Ram}, {kBiosStart, kHigh - kBiosStart, kE820Reserved}, {kHigh, vm.ram_size() - kHigh, kE820Ram}};
+    memcpy(bp + kBpE820, e820, sizeof(e820));
+    bp[kBpE820Count] = sizeof(e820) / sizeof(e820[0]);
+    strcpy(reinterpret_cast<char*>(vm.at(kCmdline, kCmdlineMax)), cmdline);
+    return enter_flat32(vm, static_cast<uint32_t>(at), 0, 0, kBootInfo);
+}
+
+static bool load_multiboot(Vm& vm, const Image& kernel, const char* cmdline) {
+    const abi::elf::Elf32Ehdr eh = load<abi::elf::Elf32Ehdr>(kernel, 0);
+    if (load<uint32_t>(kernel, 0) != abi::elf::kMagic || eh.e_ident[abi::elf::kClassAt] != abi::elf::kClass32) return fail("a Multiboot kernel has to be a 32-bit ELF file");
+    for (uint32_t i = 0; i < eh.e_phnum; ++i) {
+        const abi::elf::Elf32Phdr ph = load<abi::elf::Elf32Phdr>(kernel, eh.e_phoff + static_cast<size_t>(i) * eh.e_phentsize);
+        if (ph.p_type != abi::elf::kPtLoad || ph.p_memsz == 0) continue;
+        uint8_t* to = vm.at(ph.p_paddr, ph.p_memsz);
+        if (!to || ph.p_paddr < kHigh || ph.p_filesz > ph.p_memsz || ph.p_offset > kernel.size || ph.p_filesz > kernel.size - ph.p_offset) return fail("the kernel does not fit into the guest's memory");
+        memcpy(to, kernel.data + ph.p_offset, ph.p_filesz);
+        memset(to + ph.p_filesz, 0, ph.p_memsz - ph.p_filesz);
+    }
+    constexpr uint32_t kEntry = sizeof(MultibootMmapEntry) - sizeof(MultibootMmapEntry::size);
+    const MultibootMmapEntry mmap[] = {{kEntry, 0, kLowEnd, kE820Ram}, {kEntry, kHigh, vm.ram_size() - kHigh, kE820Ram}};
+    MultibootInfo info{};
+    info.flags = kMultibootMem | kMultibootCmdline | kMultibootMmap;
+    info.mem_lower = kLowEnd >> 10;
+    info.mem_upper = static_cast<uint32_t>((vm.ram_size() - kHigh) >> 10);
+    info.cmdline = kCmdline;
+    info.mmap_length = sizeof(mmap);
+    info.mmap_addr = kBootInfo + sizeof(info);
+    vm.put(kBootInfo, info);
+    vm.put(info.mmap_addr, mmap);
+    strcpy(reinterpret_cast<char*>(vm.at(kCmdline, kCmdlineMax)), cmdline);
+    return enter_flat32(vm, eh.e_entry, kMultibootEax, kBootInfo, 0);
+}
+
+bool load_kernel(Vm& vm, const Image& kernel, const Image& initrd, const char* cmdline) {
+    if (strlen(cmdline) >= kCmdlineMax) return fail("the command line is too long");
+    if (load<uint16_t>(kernel, kHdrBootFlag) == kHdrBootFlagValue && load<uint32_t>(kernel, kHdrMagic) == kHdrMagicValue) return load_linux(vm, kernel, initrd, cmdline);
+    for (size_t at = 0; at < kMultibootSearch && at + 12u <= kernel.size; at += 4) {
+        if (load<uint32_t>(kernel, at) != kMultibootMagic || load<uint32_t>(kernel, at) + load<uint32_t>(kernel, at + 4) + load<uint32_t>(kernel, at + 8) != 0) continue;
+        if (initrd.size) return fail("an initrd is only for Linux kernels");
+        return load_multiboot(vm, kernel, cmdline);
+    }
+    return fail("the kernel is neither a bzImage nor a Multiboot kernel");
+}
+
+} // namespace vrtl

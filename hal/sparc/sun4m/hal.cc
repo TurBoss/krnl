@@ -624,6 +624,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t prom_vec) {
                 dev.irq = irq;
                 dev.kind = abi::kPlatformEspScsi;
                 hal::fdt::copy_compat_str(dev.compat, "SUNW,esp");
+                dev.fdt_node = n.offset + 1u;
                 g_platform_devs[g_platform_dev_count++] = dev;
             });
         }

@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "../platform.h"
+#include "hal/fdt_lookup.h"
 
 using namespace hal::tegra;
 
@@ -32,7 +33,7 @@ std::vector<uint8_t> load(const char* path) {
 struct Dev {
     std::string compat;
     uint64_t phys;
-    uint32_t size, irq;
+    uint32_t size, irq, node;
     uint32_t clock_khz;
     uint8_t mac[6];
 };
@@ -47,7 +48,8 @@ std::vector<Dev> parse(const std::vector<uint8_t>& blob, Config& cfg, bool& ok) 
     std::vector<Dev> out;
     for (size_t i = 0; i < n; ++i) {
         expect("device kind", devs[i].kind, abi::kPlatformTegra);
-        out.push_back({devs[i].compat, devs[i].phys, devs[i].size, devs[i].irq, devs[i].clock_khz,
+        expect("device has its node", devs[i].fdt_node != 0, 1);
+        out.push_back({devs[i].compat, devs[i].phys, devs[i].size, devs[i].irq, devs[i].fdt_node - 1u, devs[i].clock_khz,
                        {devs[i].mac[0], devs[i].mac[1], devs[i].mac[2], devs[i].mac[3], devs[i].mac[4], devs[i].mac[5]}});
         expect("phys tag", uint64_t{devs[i].mac[0]} | uint64_t{devs[i].mac[1]} << 8 | uint64_t{devs[i].mac[2]} << 16 | uint64_t{devs[i].mac[3]} << 24, devs[i].phys);
     }
@@ -58,6 +60,36 @@ const Dev* find(const std::vector<Dev>& v, const char* compat, uint64_t phys) {
     for (const Dev& d : v)
         if (d.compat == compat && d.phys == phys) return &d;
     return nullptr;
+}
+
+// What the GPU driver reads from the nodes of its blocks (kDevMapDtProp, kDevMapDtPhandle)
+void test_ouya_props(const hal::fdt::FdtView& fdt, const std::vector<Dev>& devs) {
+    const Dev* dc[2] = {find(devs, "nvidia,tegra30-dc", 0x54200000u), find(devs, "nvidia,tegra30-dc", 0x54240000u)};
+    const Dev* hdmi = find(devs, "nvidia,tegra30-hdmi", 0x54280000u);
+    const Dev* car = find(devs, "nvidia,tegra30-car", 0x60006000u);
+    expect("ouya dc1", dc[1] != nullptr, 1);
+    if (!dc[0] || !dc[1] || !hdmi || !car) return;
+    for (uint32_t head = 0; head < 2; ++head) {
+        const uint8_t* d = nullptr;
+        uint32_t n = 0;
+        expect("ouya dc nvidia,head", hal::fdt::node_prop(fdt, dc[head]->node, "nvidia,head", d, n) == hal::fdt::Lookup::kOk &&
+               n == 4 && abi::rd_be32(d) == head, 1);
+        hal::fdt::PhandleTarget t{};
+        expect("ouya dc clock 0", hal::fdt::node_phandle(fdt, dc[head]->node, "clocks", "#clock-cells", 0, t) ==
+               hal::fdt::Lookup::kOk, 1);
+        expect("ouya dc clock is the CAR", t.node, car->node);
+        expect("ouya dc clock CAR address", t.reg_phys, 0x60006000u);
+        expect("ouya dc clock DISP1/DISP2", t.cell_count == 1 ? abi::rd_be32(t.cells) : 0, head ? 26u : 27u);
+    }
+    hal::fdt::PhandleTarget t{};
+    expect("ouya hdmi ddc bus", hal::fdt::node_phandle(fdt, hdmi->node, "nvidia,ddc-i2c-bus", nullptr, 0, t) ==
+           hal::fdt::Lookup::kOk, 1);
+    expect("ouya hdmi ddc bus address", t.reg_phys, 0x7000c700u);
+    expect("ouya hdmi hpd gpio", hal::fdt::node_phandle(fdt, hdmi->node, "nvidia,hpd-gpio", "#gpio-cells", 0, t) ==
+           hal::fdt::Lookup::kOk, 1);
+    expect("ouya hdmi hpd gpio controller", t.reg_phys, 0x6000d000u);
+    expect("ouya hdmi hpd gpio N7, active high", t.cell_count == 2 ? (abi::rd_be32(t.cells) << 8) | abi::rd_be32(t.cells + 4) : 0,
+           (13u * 8u + 7u) << 8);
 }
 
 void test_ouya(const char* path) {
@@ -104,6 +136,7 @@ void test_ouya(const char* path) {
     for (const Dev& d : devs) expect("ouya device in a 32-bit window", d.phys + d.size <= 0x100000000ull, 1);
     hal::fdt::FdtView fdt;
     (void)hal::fdt::FdtView::parse(reinterpret_cast<uintptr_t>(blob.data()), fdt, blob.size());
+    test_ouya_props(fdt, devs);
     uint64_t start = 0x80200000u, end = 0xB0000000u;
     clip_reserved(fdt, start, end);
     expect("ouya direct map clear of reservations", end, 0xB0000000u);

@@ -334,7 +334,7 @@ int32_t file_control(abi::IoRing& ring, const abi::IpcMsg& msg) {
     const auto op = static_cast<Op>(static_cast<uint32_t>(msg.file_offset));
     if (op == Op::kSync) return abi::kErrOk;
     if (op == Op::kReadlink) return abi::kErrInval;
-    if (op == Op::kGetLock || op == Op::kSetLock) return abi::kErrNotImpl;
+    if (op == Op::kGetLock || op == Op::kSetLock || op == Op::kSymlink) return abi::kErrNotImpl;
     char* const page = usr::map_client_shm(ring, static_cast<uint32_t>(msg.file_offset >> 32), 0u, 4096u);
     if (!page) return abi::kErrInval;
     const usr::Client who(ring, msg);

@@ -24,6 +24,7 @@
 #include "table.h"
 #include "elf.h"
 #include "hal/fdt.h"
+#include "hal/fdt_lookup.h"
 #include "hal/hal.h"
 #include "isapnp.h"
 #include "pci.h"
@@ -1032,7 +1033,17 @@ extern uint32_t g_req_sender_mask;
 extern uint32_t g_ipc_replies;
 extern size_t g_handoff_target;
 extern kern::Vec<LostOpen> g_lost_opens;
-extern uint32_t g_vm_refs[16];
+template <typename T, size_t N> constexpr size_t countof(const T (&)[N]) { return N; }
+
+// A virtual machine of the HAL, by its id (kern lock held)
+struct VmObject {
+    uint32_t refs;             // descriptors, and the task that runs it
+    bool running;              // a CPU is in vm_run without the kernel lock
+    kern::Vec<uint32_t> shms;  // memory mapped into the guest
+};
+extern VmObject g_vms[16];
+void vm_release(uint32_t vm_id);
+void limit_timer(uint64_t at);
 extern IdleChoice* g_idle_choices;
 extern IdleUse* g_idle_use;
 extern uint32_t g_idle_count;
@@ -1362,7 +1373,9 @@ bool pci_driven_by(const PciDevice& d, uint32_t slot);
 bool pci_irq_claimed(const PciDevice& d);
 int32_t set_pci_routes(const abi::Sqe& sqe);
 uint32_t platform_cap(uint32_t kind);
+bool open_boot_fdt(hal::fdt::FdtView& fdt);
 int32_t scanout_frame(Task* t, const abi::Sqe& sqe);
+int32_t dt_prop_op(Task* t, const abi::Sqe& sqe);
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe);
 bool task_owns_pci_dev(uint32_t tid, uint32_t match_irq = 0);
 bool va_range_conflict(const Task& m, hal::VirtAddr va, hal::VirtAddr bytes, hal::VirtAddr* next);

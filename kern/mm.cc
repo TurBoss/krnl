@@ -220,7 +220,35 @@ int32_t scanout_frame(Task* t, const abi::Sqe& sqe) {
     return ok ? abi::kErrOk : abi::kErrPerm;
 }
 
+// kDevMapDtProp, kDevMapDtPhandle: properties of the node of a platform device the caller may map. Of phandle
+// targets only the first reg, kind and platform index are returned, so no other device gets reachable.
+int32_t dt_prop_op(Task* t, const abi::Sqe& sqe) {
+    if (sqe.aux[0] >= g_boot->platform_device_count) return abi::kErrNoEnt;
+    const hal::PlatformDevice& dev = g_boot->platform_devices[sqe.aux[0]];
+    if (!(t->caps & platform_cap(dev.kind))) return abi::kErrPerm;
+    const uint64_t names_len = sqe.aux[2];
+    if (names_len == 0 || names_len >= abi::kDtNamesMax) return abi::kErrInval;
+    char names[abi::kDtNamesMax];
+    if (!copy_from_user(names, static_cast<hal::VirtAddr>(sqe.aux[1]), static_cast<size_t>(names_len))) return abi::kErrPerm;
+    names[names_len] = '\0';
+    hal::fdt::FdtView fdt;
+    if (dev.fdt_node == 0 || !open_boot_fdt(fdt)) return abi::kErrNotImpl;
+    const auto out = static_cast<hal::VirtAddr>(sqe.addr);
+    return hal::fdt::dt_request(fdt, dev.fdt_node - 1u, sqe.op_flags == abi::kDevMapDtPhandle, names,
+        static_cast<size_t>(names_len), sqe.offset, sqe.len,
+        [&](size_t at, const void* src, size_t bytes) { return copy_to_user(out + at, src, bytes); },
+        [&](uint32_t node, abi::DtPhandleTarget& info) {
+            for (uint32_t i = 0; i < g_boot->platform_device_count; ++i) {
+                if (g_boot->platform_devices[i].fdt_node != node + 1u) continue;
+                info.dev_index = i;
+                info.kind = g_boot->platform_devices[i].kind;
+                return;
+            }
+        });
+}
+
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
+    if (sqe.op_flags == abi::kDevMapDtProp || sqe.op_flags == abi::kDevMapDtPhandle) return dt_prop_op(t, sqe);
     if (sqe.op_flags == abi::kDevMapPciUsbScan) {
         constexpr uint32_t required = abi::kCapServer | abi::kCapConsole;
         if ((t->caps & required) != required) return abi::kErrPerm;
@@ -244,7 +272,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         if (rc != abi::kErrOk) return rc;
         abi::PlatformDevInfo info{.mmio_va = va + offset, .mmio_size = dev.size, .irq = dev.irq,
                                  .kind = dev.kind, .mac = {}, .reserved = {}, .clock_hz = dev.clock_khz * 1000u,
-                                 .compat = {}};
+                                 .compat = {}, .mmio_phys = dev.phys};
         for (size_t i = 0; i < sizeof(info.mac); ++i) info.mac[i] = dev.mac[i];
         for (size_t i = 0; i < sizeof(info.compat); ++i) info.compat[i] = dev.compat[i];
         info.compat[sizeof(info.compat) - 1u] = '\0';

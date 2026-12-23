@@ -5,6 +5,7 @@
 #include "hal/hal.h"
 #include "abi/fmt.h"
 #include "abi/ring.h"
+#include "hw/uart16550.h"
 #include "hwrpb.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
@@ -200,24 +201,24 @@ uint64_t      g_cchip_irq_mask = 0;
 uint64_t      g_pyxis_irq_mask = 0;
 uint16_t      g_sio_pic_mask = 0xFFFFu;
 
-inline uint64_t com1_base() { return g_pci_io_base + 0x3F8ULL; }
+inline uint64_t com1_base() { return g_pci_io_base + hw::kCom1; }
 inline uint64_t rtc_base()  { return g_pci_io_base + 0x070ULL; }
 
 void init_uart() {
     const uint64_t base = com1_base();
-    mmio_w8(base + 1, 0x00); // Disable interrupts
-    mmio_w8(base + 3, 0x80); // DLAB=1
-    mmio_w8(base + 0, 0x01); // 115200 baud
-    mmio_w8(base + 1, 0x00);
-    mmio_w8(base + 3, 0x03); // 8N1
-    mmio_w8(base + 2, 0xC7); // FIFO enable
-    mmio_w8(base + 4, 0x0B); // RTS/DSR/OUT2
+    mmio_w8(base + hw::kUartIer, 0);
+    mmio_w8(base + hw::kUartLcr, hw::kUartLcrDlab);
+    mmio_w8(base + hw::kUartDll, 1); // 115200 baud
+    mmio_w8(base + hw::kUartDlm, 0);
+    mmio_w8(base + hw::kUartLcr, hw::kUartLcr8);
+    mmio_w8(base + hw::kUartFcr, hw::kUartFcrStart);
+    mmio_w8(base + hw::kUartMcr, hw::kUartMcrStart);
 }
 
 void console_putc(char c) {
     const uint64_t base = com1_base();
     for (uint32_t i = 0; i < 100000u; ++i) {
-        if ((mmio_r8(base + 5) & 0x20u) != 0) break;
+        if ((mmio_r8(base + hw::kUartLsr) & hw::kUartLsrThre) != 0) break;
     }
     mmio_w8(base + 0, static_cast<uint8_t>(c));
 }

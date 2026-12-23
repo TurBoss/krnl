@@ -377,6 +377,7 @@ inline size_t discover_platform_devices(const FdtView& fdt, hal::PlatformDevice*
         const uint32_t hz = n.prop_u32("clock-frequency", 0u);
         dev.clock_khz = static_cast<uint16_t>((hz / 1000u) > 0xFFFFu ? 0xFFFFu : (hz / 1000u));
         copy_compat_str(dev.compat, matched);
+        dev.fdt_node = n.offset + 1u;
 
         if (!accept_fn(n, dev)) return;
 

@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace abi {
@@ -17,6 +18,16 @@ inline constexpr uint32_t kDevMapMediaPresent = 19;
 // slot 0/1, aux[1] selects query, acquire or release. addr returns DMA PA.
 inline constexpr uint32_t kDevMapScanout = 20;
 enum class ScanoutOp : uint32_t { Query, Acquire, Release };
+// Devicetree property of the node of platform device aux[0], with the capability of kDevMapPlatform.
+// aux[1]/aux[2] = name address and length (no NUL). addr/len = the raw big-endian value. Returns its length;
+// len 0 only asks for it, a shorter buffer gets kErrTooBig. kErrNoEnt: no such property, kErrNotImpl: no node.
+inline constexpr uint32_t kDevMapDtProp = 22;
+// Entry Sqe::offset of a phandle list such as "clocks" or "nvidia,hpd-gpio", called as kDevMapDtProp. The name may
+// go on with a NUL and the #cells property of the targets ("#gpio-cells"); without, entries are single phandles.
+// addr/len = DtPhandleTarget, then its cells in host order. kErrNoEnt also for absent entries or targets.
+inline constexpr uint32_t kDevMapDtPhandle = 23;
+inline constexpr uint32_t kDtNamesMax = 256;           // aux[2] stays below it
+inline constexpr uint32_t kDtNotPlatform = 0xFFFFFFFFu; // DtPhandleTarget::dev_index of other nodes
 enum PlatformDeviceKind : uint32_t {
     kPlatformOhci = 1, kPlatformEhci, kPlatformSun8iEmac,
     kPlatformA64AudioDai, kPlatformA64AudioDigital, kPlatformA64AudioAnalog, kPlatformA64AudioDma,
@@ -75,7 +86,17 @@ struct PlatformDevInfo {
     uint8_t reserved[2];
     uint32_t clock_hz; // Module input clock, or zero if unspecified.
     char compat[32];   // Matched Devicetree compatible string (NUL-terminated, empty if static).
+    uint64_t mmio_phys; // Physical address of the first reg entry, which mmio_va maps.
 };
-static_assert(sizeof(PlatformDevInfo) == 64);
+static_assert(sizeof(PlatformDevInfo) == 72 && offsetof(PlatformDevInfo, mmio_phys) == 64);
+
+struct DtPhandleTarget {
+    uint64_t mmio_phys;  // First reg entry of the node, 0 without one
+    uint32_t dev_index;  // Its kDevMapPlatform index, or kDtNotPlatform
+    uint32_t kind;       // Its PlatformDeviceKind, 0 for kDtNotPlatform
+    uint32_t phandle;
+    uint32_t cell_count; // Specifier cells (uint32_t) right after this struct
+};
+static_assert(sizeof(DtPhandleTarget) == 24);
 
 } // namespace abi

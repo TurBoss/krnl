@@ -18,7 +18,7 @@ struct Platform {
     // Mixer registers are relative to the DE2 bus. Expose just the global,
     // blender and first two channel pages. No modesetting or clock control.
     bool hdmi_mixer(const hal::fdt::FdtView& fdt) {
-        uint32_t parent = 0;
+        uint32_t parent = 0, mixer_node = 0;
         uint64_t mixer = 0;
         fdt.walk([&](const hal::fdt::Node& node) {
             if (node.depth <= parent) parent = 0;
@@ -28,10 +28,12 @@ struct Platform {
                 base == 0x01000000 && size == 0x400000 && node.get_range(0, child, bus, span) &&
                 !child && bus == base && span == size) parent = node.depth;
             if (parent && node.depth == parent + 1 && node.has_compatible("allwinner,sun50i-a64-de2-mixer-1") &&
-                node.get_reg(0, base, size) && base == 0x200000 && size == 0x100000) mixer = 0x01000000 + base;
+                node.get_reg(0, base, size) && base == 0x200000 && size == 0x100000)
+                mixer = 0x01000000 + base, mixer_node = node.offset + 1u;
         });
         if (!mixer || count == sizeof(devices) / sizeof(devices[0])) return false;
-        devices[count++] = {mixer, 0x4000, 0, abi::kPlatformA64De2Mixer1};
+        devices[count] = {mixer, 0x4000, 0, abi::kPlatformA64De2Mixer1};
+        devices[count++].fdt_node = mixer_node;
         return true;
     }
 

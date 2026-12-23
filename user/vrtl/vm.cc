@@ -1,0 +1,47 @@
+// vrtl: a virtual machine of the kernel with its memory
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "vm.h"
+
+#include "common/shm_map.h"
+#include "libc/stdio.h"
+
+namespace vrtl {
+
+int32_t Vm::op(abi::VmOp op, void* arg) {
+    return usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kVm, fd_ >= 0 ? static_cast<uint32_t>(fd_) : 0u, reinterpret_cast<uintptr_t>(arg), 0, op, 1));
+}
+
+Vm::~Vm() {
+    if (fd_ >= 0) usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd_), 0, 0, 0, 1));
+}
+
+bool Vm::create(uint64_t bytes) {
+    usr::ring_init(ring_);
+    if (op(abi::kVmQuery, &caps_) != 0 || caps_.backend == abi::kVmBackendNone) {
+        fprintf(stderr, "vrtl: this CPU or kernel has no virtualization\n");
+        return false;
+    }
+    if (bytes > caps_.max_gpa) {
+        fprintf(stderr, "vrtl: %s is limited to %llu KiB of memory\n", abi::vm_backend_name(caps_.backend), static_cast<unsigned long long>(caps_.max_gpa >> 10));
+        return false;
+    }
+    const int32_t fd = op(abi::kVmCreate, nullptr);
+    if (fd < 0) {
+        fprintf(stderr, "vrtl: cannot create a VM: error %d%s\n", fd, fd == abi::kErrPerm ? " (only root may)" : "");
+        return false;
+    }
+    fd_ = fd;
+    const int32_t shm = usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(bytes), 0, 1));
+    ram_ = shm > 0 ? reinterpret_cast<uint8_t*>(usr::shm_map(ring_, static_cast<uint32_t>(shm), static_cast<uint32_t>(bytes))) : nullptr;
+    abi::VmMapReq map{.gpa = 0, .size = bytes, .shm_id = static_cast<uint32_t>(shm), .flags = 1u};
+    if (!ram_ || op(abi::kVmMapMem, &map) != 0) {
+        fprintf(stderr, "vrtl: no memory for a guest of %llu KiB\n", static_cast<unsigned long long>(bytes >> 10));
+        return false;
+    }
+    ram_size_ = bytes;
+    return true;
+}
+
+} // namespace vrtl

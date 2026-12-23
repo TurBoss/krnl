@@ -493,6 +493,12 @@ void note_timer_deadline(uint64_t at) {
     if (at < pc.timer_at) set_timer(pc, at);
 }
 
+// Interrupts this CPU at the given time at the latest, whatever it runs.
+void limit_timer(uint64_t at) {
+    PerCpu& pc = g_per_cpu[current_cpu()];
+    if (at < pc.timer_at) set_timer(pc, at);
+}
+
 void arm_sleep(Task& t, const abi::Sqe& sqe, uint64_t ms, bool lazy) {
     t.sleep_until = time_after_ms(ms);
     t.sleep_call = TimedCall::of(sqe);

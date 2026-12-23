@@ -4,6 +4,7 @@
 
 #include "abi/ring.h"
 #include "hal/hal.h"
+#include "hw/uart16550.h"
 #include "../../common/acpi.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
@@ -208,7 +209,7 @@ inline void tlb_purge_page(uint64_t va) {
 // 16550 MMIO UART console
 void console_putc(char c) {
     if (c == '\n') console_putc('\r');
-    while ((mmio_r8(g_uart_base + 5u) & 0x20u) == 0) {}
+    while ((mmio_r8(g_uart_base + hw::kUartLsr) & hw::kUartLsrThre) == 0) {}
     mmio_w8(g_uart_base + 0u, static_cast<uint8_t>(c));
 }
 
@@ -217,13 +218,13 @@ void console_write(const char* s, size_t n) {
 }
 
 void init_uart() {
-    mmio_w8(g_uart_base + 1u, 0x00u);
-    mmio_w8(g_uart_base + 3u, 0x80u);
-    mmio_w8(g_uart_base + 0u, 0x01u);
-    mmio_w8(g_uart_base + 1u, 0x00u);
-    mmio_w8(g_uart_base + 3u, 0x03u);
-    mmio_w8(g_uart_base + 2u, 0xC7u);
-    mmio_w8(g_uart_base + 4u, 0x0Bu);
+    mmio_w8(g_uart_base + hw::kUartIer, 0);
+    mmio_w8(g_uart_base + hw::kUartLcr, hw::kUartLcrDlab);
+    mmio_w8(g_uart_base + hw::kUartDll, 1);
+    mmio_w8(g_uart_base + hw::kUartDlm, 0);
+    mmio_w8(g_uart_base + hw::kUartLcr, hw::kUartLcr8);
+    mmio_w8(g_uart_base + hw::kUartFcr, hw::kUartFcrStart);
+    mmio_w8(g_uart_base + hw::kUartMcr, hw::kUartMcrStart);
 }
 
 // Software 3-level page tables for Region 0 user space [0x10_0000_0000, 0x11_0000_0000)

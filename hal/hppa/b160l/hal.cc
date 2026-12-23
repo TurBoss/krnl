@@ -4,6 +4,7 @@
 
 #include "hal/hal.h"
 #include "abi/ring.h"
+#include "hw/uart16550.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/rtc.h"
@@ -121,18 +122,18 @@ uint64_t g_it_accum = 0;
 uint32_t g_eiem = 0x80000000u; // Bit 0 (MSB) = Interval Timer
 
 void init_uart() {
-    mmio_w8(kLasiSerial + 1, 0x00);
-    mmio_w8(kLasiSerial + 3, 0x80);
-    mmio_w8(kLasiSerial + 0, 0x01);
-    mmio_w8(kLasiSerial + 1, 0x00);
-    mmio_w8(kLasiSerial + 3, 0x03);
-    mmio_w8(kLasiSerial + 2, 0xC7);
-    mmio_w8(kLasiSerial + 4, 0x0B);
+    mmio_w8(kLasiSerial + hw::kUartIer, 0);
+    mmio_w8(kLasiSerial + hw::kUartLcr, hw::kUartLcrDlab);
+    mmio_w8(kLasiSerial + hw::kUartDll, 1);
+    mmio_w8(kLasiSerial + hw::kUartDlm, 0);
+    mmio_w8(kLasiSerial + hw::kUartLcr, hw::kUartLcr8);
+    mmio_w8(kLasiSerial + hw::kUartFcr, hw::kUartFcrStart);
+    mmio_w8(kLasiSerial + hw::kUartMcr, hw::kUartMcrStart);
 }
 
 void console_putc(char c) {
     for (uint32_t i = 0; i < 100000u; ++i) {
-        if ((mmio_r8(kLasiSerial + 5) & 0x20u) != 0) break;
+        if ((mmio_r8(kLasiSerial + hw::kUartLsr) & hw::kUartLsrThre) != 0) break;
     }
     mmio_w8(kLasiSerial + 0, static_cast<uint8_t>(c));
 }
