@@ -1,4 +1,4 @@
-// Block buffering, padding and length shared by MD4, MD5, SHA-1 and SHA-256
+// Block buffering, padding and length shared by MD4, MD5, SHA-1 and SHA-2
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -10,12 +10,13 @@
 namespace crypto {
 
 inline uint32_t rotl(uint32_t x, unsigned n) { return (x << n) | (x >> (32 - n)); }
-inline uint32_t rotr(uint32_t x, unsigned n) { return (x >> n) | (x << (32 - n)); }
+template <class Word> Word rotr(Word x, unsigned n) { return (x >> n) | (x << (8 * sizeof(Word) - n)); }
 
 // `Core` has the initial state kIv, the byte order kBigEndian and the compression function block().
 template <class Core> class BlockHash {
 public:
-    static constexpr size_t kHash = sizeof(Core::kIv), kBlock = 64;
+    using Word = decltype(+Core::kIv[0]);
+    static constexpr size_t kHash = sizeof(Core::kIv), kBlock = 16 * sizeof(Word);
 
     BlockHash() { __builtin_memcpy(h_, Core::kIv, sizeof(h_)); }
     ~BlockHash() { wipe(this, sizeof(*this)); }
@@ -44,18 +45,20 @@ public:
         size_t n = total_ % kBlock;
         buf_[n++] = 0x80;
         __builtin_memset(buf_ + n, 0, kBlock - n);
-        if (n > kBlock - 8) {
+        if (n > kBlock - 2 * sizeof(Word)) {
             Core::block(h_, buf_);
             __builtin_memset(buf_, 0, kBlock);
         }
         Core::kBigEndian ? abi::wr_be64(buf_ + kBlock - 8, total_ * 8) : abi::wr_le64(buf_ + kBlock - 8, total_ * 8);
         Core::block(h_, buf_);
-        for (size_t i = 0; i < kHash / 4; ++i)
-            Core::kBigEndian ? abi::wr_be32(out + 4 * i, h_[i]) : abi::wr_le32(out + 4 * i, h_[i]);
+        for (size_t i = 0; i < kHash / sizeof(Word); ++i) {
+            if constexpr (sizeof(Word) == 8) abi::wr_be64(out + 8 * i, h_[i]);
+            else Core::kBigEndian ? abi::wr_be32(out + 4 * i, h_[i]) : abi::wr_le32(out + 4 * i, h_[i]);
+        }
     }
 
 private:
-    uint32_t h_[kHash / 4];
+    Word h_[kHash / sizeof(Word)];
     uint64_t total_ = 0;
     uint8_t buf_[kBlock];
 };

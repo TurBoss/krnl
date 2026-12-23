@@ -1,20 +1,24 @@
-// Host unit test for the shared hashes, HMAC, AES modes and RC4 in include/crypto (RFC and FIPS vectors)
+// Host unit test for the shared hashes, HMAC, Argon2, AES modes and RC4 in include/crypto (RFC, FIPS and IEEE vectors)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Build & run:
 //   mkdir -p objs && g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude scripts/test-crypto.cc -o objs/test-crypto && objs/test-crypto
+// With -DOPENSSL ... -lcrypto also random inputs against OpenSSL 3.2 or later, and "test-crypto bench".
 
 #include <stdio.h>
 #include <string.h>
 
 #include "crypto/aes_modes.h"
+#include "crypto/argon2.h"
 #include "crypto/hmac.h"
 #include "crypto/md4.h"
 #include "crypto/md5.h"
 #include "crypto/rc4.h"
 #include "crypto/sha1.h"
 #include "crypto/sha256.h"
+#include "crypto/sha512.h"
+#include "crypto/xts.h"
 
 namespace {
 
@@ -37,6 +41,7 @@ struct Hex { // bytes of a hexadecimal string
 };
 
 constexpr char kDigits[] = "12345678901234567890123456789012345678901234567890123456789012345678901234567890";
+constexpr char kFourBlocks[] = "abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
 constexpr char kTwoBlocks[] = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
 
 template <class H> bool hashes(const char* text, const char* want) {
@@ -47,7 +52,7 @@ template <class H> bool hashes(const char* text, const char* want) {
 
 // Every length, and every place to split it, gives the same hash.
 template <class H> bool splits() {
-    uint8_t data[200], whole[H::kHash], part[H::kHash];
+    uint8_t data[300], whole[H::kHash], part[H::kHash];
     for (size_t i = 0; i < sizeof(data); ++i) data[i] = static_cast<uint8_t>(i * 7);
     for (size_t n = 0; n <= sizeof(data); ++n) {
         H().update(data, n).final(whole);
@@ -71,10 +76,65 @@ void test_hashes() {
     CHECK(hashes<Sha1>(kTwoBlocks, "84983e441c3bd26ebaae4aa1f95129e5e54670f1"));
     CHECK(hashes<Sha256>("abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"));
     CHECK(hashes<Sha256>(kTwoBlocks, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"));
+    CHECK(hashes<Sha512>("abc", "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a"
+                                "2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"));
+    CHECK(hashes<Sha512>(kFourBlocks, "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018"
+                                      "501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909"));
+    CHECK(hashes<Blake2b>("abc", "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d1" // RFC 7693 A
+                                 "7d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"));
+    CHECK(hashes<Blake2s>("abc", "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982")); // RFC 7693 B
     CHECK(splits<Md4>());
     CHECK(splits<Md5>());
     CHECK(splits<Sha1>());
     CHECK(splits<Sha256>());
+    CHECK(splits<Sha512>());
+    CHECK(splits<Blake2b>());
+    CHECK(splits<Blake2s>());
+}
+
+// RFC 7693 E: a hash over the hashes of many lengths, plain and keyed
+template <class H> bool blake2_grand(const size_t (&hashes)[4], const size_t (&inputs)[6], const char* want) {
+    auto sequence = [](uint8_t* out, size_t len, uint32_t seed) {
+        uint32_t a = 0xDEAD4BAD * seed, b = 1;
+        for (size_t i = 0; i < len; ++i) {
+            const uint32_t t = a + b;
+            a = b, b = t;
+            out[i] = static_cast<uint8_t>(t >> 24);
+        }
+    };
+    uint8_t in[1024], md[64], key[64];
+    H all(32);
+    for (size_t out : hashes) {
+        for (size_t n : inputs) {
+            sequence(in, n, static_cast<uint32_t>(n));
+            H(out).update(in, n).final(md);
+            all.update(md, out);
+            sequence(key, out, static_cast<uint32_t>(out));
+            H(out, key, out).update(in, n).final(md);
+            all.update(md, out);
+        }
+    }
+    all.final(md);
+    return Hex(want).is(md);
+}
+
+void test_blake2() {
+    CHECK(blake2_grand<crypto::Blake2b>({20, 32, 48, 64}, {0, 3, 128, 129, 255, 1024}, "c23a7800d98123bd10f506c61e29da5603d763b8bbad2e737f5e765a7bccd475"));
+    CHECK(blake2_grand<crypto::Blake2s>({16, 20, 28, 32}, {0, 3, 64, 65, 255, 1024}, "6a411f08ce25adcdfb02aba641451cec53c598b24f4fc787fbdc88797f4c1dfe"));
+}
+
+void test_argon2() { // RFC 9106 5.2 and 5.3
+    alignas(8) static uint8_t work[32 << 10];
+    uint8_t pass[32], salt[16], secret[8], data[12], out[32];
+    memset(pass, 1, sizeof(pass)), memset(salt, 2, sizeof(salt)), memset(secret, 3, sizeof(secret)), memset(data, 4, sizeof(data));
+    crypto::Argon2 a{crypto::Argon2::kI, 3, 32, 4, secret, sizeof(secret), data, sizeof(data)};
+    CHECK(a.valid() && a.memory_bytes() == sizeof(work));
+    a.derive(out, sizeof(out), pass, sizeof(pass), salt, sizeof(salt), work);
+    CHECK(Hex("c814d9d1dc7f37aa13f0d77f2494bda1c8de6b016dd388d29952a4c4672b6ce8").is(out));
+    a.type = crypto::Argon2::kId;
+    a.derive(out, sizeof(out), pass, sizeof(pass), salt, sizeof(salt), work);
+    CHECK(Hex("0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659").is(out));
+    CHECK(!work[0] && !memcmp(work, work + 1, sizeof(work) - 1));
 }
 
 void test_hmac() {
@@ -136,6 +196,49 @@ void test_aes(bool hardware) {
     CHECK(!ccm.seal(out, out, nonce.b, nullptr, 0, out, 0x10000)); // longer than two bytes can tell
 }
 
+void test_xts(bool hardware) {
+    const crypto::aes::Cpu cpu{hardware, hardware};
+    auto vector = [&](const char* key, uint64_t number, const char* plain, const char* cipher) {
+        const Hex k(key), p(plain), c(cipher);
+        const crypto::AesXts xts(k.b, k.n, cpu);
+        uint8_t out[128];
+        xts.unit(xts.encryption(), out, p.b, p.n, number);
+        CHECK(c.is(out));
+        xts.unit(xts.decryption(), out, out, p.n, number);
+        CHECK(p.is(out));
+    };
+    // IEEE 1619 B, vectors 1 to 3, and the start of 4 and 10
+    const char zeros[] = "0000000000000000000000000000000000000000000000000000000000000000";
+    const char fours[] = "4444444444444444444444444444444444444444444444444444444444444444";
+    const char counted[] = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    vector(zeros, 0, zeros, "917cf69ebd68b2ec9b9fe9a3eadda692cd43d2f59598ed858c02c2652fbf922e");
+    vector("1111111111111111111111111111111122222222222222222222222222222222", 0x3333333333, fours,
+           "c454185e6a16936e39334038acef838bfb186fff7480adc4289382ecd6d394f0");
+    vector("fffefdfcfbfaf9f8f7f6f5f4f3f2f1f022222222222222222222222222222222", 0x3333333333, fours,
+           "af85336b597afc1a900b2eb21ec949d292df4c047e0b21532186a5971a227a89");
+    vector("2718281828459045235360287471352631415926535897932384626433832795", 0, counted,
+           "27a7479befa1d476489f308cd4cfa6e2a96e4bbe3208ff25287dd3819616e89c");
+    vector("27182818284590452353602874713526624977572470936999595749669676273141592653589793238462643383279502884197169399375105820974944592",
+           0xFF, counted, "1c3b3a102f770386e4836c99e370cf9bea00803f5e482357a4ae12d414a3e63b");
+
+    // Sectors in place, of any size, are the same as one by one.
+    static uint8_t data[4 * 4096], copy[sizeof(data)], one[4096];
+    for (size_t i = 0; i < sizeof(data); ++i) data[i] = static_cast<uint8_t>(i * 7 + (i >> 8));
+    const crypto::AesXts xts(data + 5, 64, cpu);
+    for (size_t size = 512; size <= 4096; size *= 2) {
+        memcpy(copy, data, sizeof(copy));
+        xts.encrypt(copy, copy, sizeof(copy), size, 77);
+        bool same = true;
+        for (size_t at = 0; at < sizeof(data); at += size) {
+            xts.unit(xts.encryption(), one, data + at, size, 77 + at / 512);
+            same &= !memcmp(one, copy + at, size);
+        }
+        CHECK(same);
+        xts.decrypt(copy, copy, sizeof(copy), size, 77);
+        CHECK(!memcmp(copy, data, sizeof(copy)));
+    }
+}
+
 void test_key_wrap() {
     const Hex kek("000102030405060708090a0b0c0d0e0f"), key("00112233445566778899aabbccddeeff"); // RFC 3394 4.1
     uint8_t out[24], back[16];
@@ -160,11 +263,22 @@ void test_rc4() {
 
 } // namespace
 
-int main() {
+#if defined(OPENSSL)
+#include "test-crypto-openssl.h"
+#endif
+
+int main([[maybe_unused]] int argc, [[maybe_unused]] char** argv) {
+#if defined(OPENSSL)
+    if (argc > 1 && !strcmp(argv[1], "bench")) return openssl::bench();
+    openssl::compare();
+#endif
     test_hashes();
+    test_blake2();
     test_hmac();
+    test_argon2();
     test_aes(false);
-    if (crypto::aes::cpu().encrypt) test_aes(true);
+    test_xts(false);
+    if (crypto::aes::cpu().encrypt) test_aes(true), test_xts(true);
     else printf("test-crypto: no AES instructions, only the software cipher is tested\n");
     test_key_wrap();
     test_rc4();
