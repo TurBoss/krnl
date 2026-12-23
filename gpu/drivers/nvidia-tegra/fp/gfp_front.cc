@@ -1416,9 +1416,10 @@ struct Front {
         uint32_t cbuf = ctx.nr_cbufs;
         ctx.nr_stores = ctx.nr_cbufs + 1;
         ctx.prog->late_depth = true;
-        SVal z = fminmax(false, fmul(fsat(zv), cstf(1048576.0f)), cstf(1048575.0f));
-        SVal h = ffloor(fmul(z, cstf(1.0f / 1024)));
-        SVal l = ffloor(ffma(h, cstf(-1024.0f), z));
+        // 1048575 has no fp20 form (13 bit mantissa): the halves are clamped to 1023 each, not z, else 1.0 stores 0
+        SVal d = fsat(zv);
+        SVal h = fminmax(false, ffloor(fmul(d, cstf(1024.0f))), cstf(1023.0f));
+        SVal l = fminmax(false, ffloor(ffma(h, cstf(-1024.0f), fmul(d, cstf(1048576.0f)))), cstf(1023.0f));
         SVal hv = fx10_raw(h), lv = fx10_raw(l);
         Instr* store = store_instr(cbuf);
         SVal lanes[4] = {lv, hv, lv, hv};
