@@ -19,6 +19,7 @@
 //   drivers/gpu/drm/i915/gt/intel_lrc.c:227 gen12_xcs_offsets
 //   drivers/gpu/drm/i915/gt/intel_lrc.c:455 gen12_rcs_offsets
 //   drivers/gpu/drm/i915/gt/intel_lrc.c:259 dg2_xcs_offsets
+//   drivers/gpu/drm/i915/gt/intel_lrc.c:594 mtl_rcs_offsets
 //   drivers/gpu/drm/xe/xe_lrc.c:558 xe2_rcs_offsets
 //   drivers/gpu/drm/xe/xe_lrc.c:573 xe2_bcs_offsets
 //   drivers/gpu/drm/xe/xe_lrc.c:584 xe2_xcs_offsets
@@ -319,6 +320,15 @@ inline constexpr uint8_t kDg2XcsOffsets[] = {
     0x1d, 0x81, 0x1c, 0x00,
 };
 
+// 12.70 and later RCS context image layout bytes for set_offsets() (mtl_rcs_offsets).
+inline constexpr uint8_t kMtlRcsOffsets[] = {
+    0x81, 0x4f, 0x81, 0x11, 0x0d, 0x0c, 0x0e, 0x0f, 0x5a, 0x50, 0x44, 0x70,
+    0x71, 0x72, 0x60, 0x81, 0x2d, 0x48, 0x49, 0x81, 0x49, 0x81, 0x6a, 0x81,
+    0x23, 0x81, 0x22, 0x81, 0x21, 0x81, 0x20, 0x81, 0x1f, 0x81, 0x1e, 0x81,
+    0x1d, 0x81, 0x1c, 0x82, 0x42, 0x82, 0x6a, 0x82, 0x6b, 0x86, 0x01, 0x32,
+    0x00,
+};
+
 // Xe2 RCS context image layout bytes for set_offsets() (xe2_rcs_offsets).
 inline constexpr uint8_t kXe2RcsOffsets[] = {
     0x81, 0x4f, 0x81, 0x11, 0x0d, 0x0c, 0x0e, 0x0f, 0x5a, 0x50, 0x44, 0x70,
@@ -419,6 +429,67 @@ inline constexpr uint32_t MI_LOAD_REGISTER_IMM = 0x11000001;
 inline constexpr uint32_t MI_LRI_LRM_CS_MMIO = 0x00080000;
 inline constexpr uint32_t MI_BATCH_BUFFER_END = 0x05000000;
 inline constexpr uint32_t MI_BATCH_BUFFER_START_GEN8 = 0x18800001;
+inline constexpr uint32_t RENDER_MOD_CTRL = 0x0000cf2c;
+inline constexpr uint32_t COMP_MOD_CTRL = 0x0000cf30;
+inline constexpr uint32_t FORCE_MISS_FTLB = 0x00000008;
+inline constexpr uint32_t GEN12_SQCNT1 = 0x00008718;
+inline constexpr uint32_t GEN12_STRICT_RAR_ENABLE = 0x00800000;
+inline constexpr uint32_t SARB_CHICKEN1 = 0x0000e90c;
+inline constexpr uint32_t COMP_CKN_IN = 0x60000000;
+inline constexpr uint32_t XEHP_L3SCQREG7 = 0x0000b188;
+inline constexpr uint32_t BLEND_FILL_CACHING_OPT_DIS = 0x00000008;
+inline constexpr uint32_t XEHP_SQCM = 0x00008724;
+inline constexpr uint32_t EN_32B_ACCESS = 0x40000000;
+inline constexpr uint32_t GEN10_CACHE_MODE_SS = 0x0000e420;
+inline constexpr uint32_t ENABLE_EU_COUNT_FOR_TDL_FLUSH = 0x00000400;
+inline constexpr uint32_t SC_DISABLE_POWER_OPTIMIZATION_EBB = 0x00000200;
+inline constexpr uint32_t GEN12_DISABLE_READ_SUPPRESSION = 0x00008000;
+inline constexpr uint32_t XEHP_HDC_CHICKEN0 = 0x0000e5f0;
+inline constexpr uint32_t DIS_ATOMIC_CHAINING_TYPED_WRITES = 0x00000008;
+inline constexpr uint32_t RT_CTRL = 0x0000e530;
+inline constexpr uint32_t STACKID_CTRL = 0x00000060;
+inline constexpr uint32_t STACKID_CTRL_512 = 0x00000040;
+inline constexpr uint32_t GEN9_ROW_CHICKEN3 = 0x0000e49c;
+inline constexpr uint32_t MTL_DISABLE_FIX_FOR_EOT_FLUSH = 0x00000200;
+inline constexpr uint32_t XELPG_DISABLE_TDL_SVHS_GATING = 0x00000002;
+inline constexpr uint32_t MTL_DISABLE_SAMPLER_SC_OOO = 0x00000008;
+inline constexpr uint32_t DISABLE_PREFETCH_INTO_IC = 0x00000008;
+inline constexpr uint32_t LSC_CHICKEN_BIT_0_UDW = 0x0000e7cc;
+inline constexpr uint32_t DISABLE_128B_EVICTION_COMMAND_UDW = 0x00000010;
+inline constexpr uint32_t VFG_PREEMPTION_CHICKEN = 0x000083b4;
+inline constexpr uint32_t POLYGON_TRIFAN_LINELOOP_DISABLE = 0x00000010;
+inline constexpr uint32_t LSC_CHICKEN_BIT_0 = 0x0000e7c8;
+inline constexpr uint32_t DISABLE_D8_D16_COASLESCE = 0x40000000;
+inline constexpr uint32_t CHICKEN_RASTER_2 = 0x00006208;
+inline constexpr uint32_t TBIMR_FAST_CLIP = 0x00000020;
+inline constexpr uint32_t XEHP_L3SQCREG5 = 0x0000b158;
+inline constexpr uint32_t L3_PWM_TIMER_INIT_VAL_MASK = 0x000003ff;
+inline constexpr uint32_t XEHP_FF_MODE2 = 0x00006604;
+inline constexpr uint32_t FF_MODE2_TDS_TIMER_MASK = 0x00ff0000;
+inline constexpr uint32_t DRAW_WATERMARK = 0x000026c0;
+inline constexpr uint32_t VERT_WM_VAL = 0x000003ff;
+inline constexpr uint32_t VF_PREEMPTION = 0x000083a4;
+inline constexpr uint32_t PREEMPTION_VERTEX_COUNT = 0x0000ffff;
+inline constexpr uint32_t XEHP_SLICE_COMMON_ECO_CHICKEN1 = 0x0000731c;
+inline constexpr uint32_t MSC_MSAA_REODER_BUF_BYPASS_DISABLE = 0x00004000;
+inline constexpr uint32_t VFLSKPD = 0x000062a8;
+inline constexpr uint32_t VF_PREFETCH_TLB_DIS = 0x00000020;
+inline constexpr uint32_t XEHP_PSS_MODE2 = 0x0000703c;
+inline constexpr uint32_t SCOREBOARD_STALL_FLUSH_CONTROL = 0x00000020;
+inline constexpr uint32_t CACHE_MODE_1 = 0x00007004;
+inline constexpr uint32_t MSAA_OPTIMIZATION_REDUC_DISABLE = 0x00000800;
+inline constexpr uint32_t XEHP_PSS_CHICKEN = 0x00007044;
+inline constexpr uint32_t FD_END_COLLECT = 0x00000020;
+inline constexpr uint32_t RING_MI_MODE = 0x0000009c;
+inline constexpr uint32_t TGL_NESTED_BB_EN = 0x00001000;
+inline constexpr uint32_t CMD_3DSTATE_MESH_CONTROL = 0x78770003;
+inline constexpr uint32_t PIPE_CONTROL_CCS_FLUSH = 0x00002000;
+// Multicast/replicated registers among the above (defined with MCR_REG).
+inline constexpr uint32_t kMcrRegs[] = {
+    0x05584, 0x09550, 0x09528, 0x0e4f4, 0x0e18c, 0x0cf2c, 0x0cf30, 0x0e90c,
+    0x0b188, 0x08724, 0x0e420, 0x0e5f0, 0x0e530, 0x0e49c, 0x0e7cc, 0x0e7c8,
+    0x06208, 0x0b158, 0x06604, 0x0731c, 0x062a8, 0x0703c, 0x07044,
+};
 } // namespace i915
 
 } // namespace fb::xe::tables

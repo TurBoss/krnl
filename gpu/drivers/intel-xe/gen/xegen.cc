@@ -749,6 +749,7 @@ std::string genLrcOffsets(Linux& lx) {
         {kI915 + "gt/intel_lrc.c", "gen12_xcs_offsets", "kGen12XcsOffsets", "Gen12 xCS"},
         {kI915 + "gt/intel_lrc.c", "gen12_rcs_offsets", "kGen12RcsOffsets", "Gen12 RCS"},
         {kI915 + "gt/intel_lrc.c", "dg2_xcs_offsets", "kDg2XcsOffsets", "Gfx12.55 and later xCS"},
+        {kI915 + "gt/intel_lrc.c", "mtl_rcs_offsets", "kMtlRcsOffsets", "12.70 and later RCS"},
         {kXe + "xe_lrc.c", "xe2_rcs_offsets", "kXe2RcsOffsets", "Xe2 RCS"},
         {kXe + "xe_lrc.c", "xe2_bcs_offsets", "kXe2BcsOffsets", "Xe2 BCS"},
         {kXe + "xe_lrc.c", "xe2_xcs_offsets", "kXe2XcsOffsets", "Xe2 xCS"},
@@ -801,6 +802,23 @@ std::string genI915Consts(Linux& lx) {
         "PIPE_CONTROL_DC_FLUSH_ENABLE", "PIPE_CONTROL_VF_CACHE_INVALIDATE", "PIPE_CONTROL_CONST_CACHE_INVALIDATE",
         "PIPE_CONTROL_STATE_CACHE_INVALIDATE", "PIPE_CONTROL_STALL_AT_SCOREBOARD", "PIPE_CONTROL_DEPTH_CACHE_FLUSH",
         "MI_LOAD_REGISTER_IMM(1)", "MI_LRI_LRM_CS_MMIO", "MI_BATCH_BUFFER_END", "MI_BATCH_BUFFER_START_GEN8",
+        // 12.70-12.74 GT workarounds and tuning (xelpg_gt_workarounds_init, gt_tuning_settings)
+        "RENDER_MOD_CTRL", "COMP_MOD_CTRL", "FORCE_MISS_FTLB", "GEN12_SQCNT1", "GEN12_STRICT_RAR_ENABLE", "SARB_CHICKEN1",
+        "COMP_CKN_IN", "XEHP_L3SCQREG7", "BLEND_FILL_CACHING_OPT_DIS", "XEHP_SQCM", "EN_32B_ACCESS",
+        // 12.70-12.74 RCS engine workarounds (rcs_engine_wa_init, general_render_compute_wa_init)
+        "GEN10_CACHE_MODE_SS", "ENABLE_EU_COUNT_FOR_TDL_FLUSH", "SC_DISABLE_POWER_OPTIMIZATION_EBB",
+        "GEN12_DISABLE_READ_SUPPRESSION", "XEHP_HDC_CHICKEN0", "DIS_ATOMIC_CHAINING_TYPED_WRITES", "RT_CTRL",
+        "STACKID_CTRL", "STACKID_CTRL_512", "GEN9_ROW_CHICKEN3", "MTL_DISABLE_FIX_FOR_EOT_FLUSH",
+        "XELPG_DISABLE_TDL_SVHS_GATING", "MTL_DISABLE_SAMPLER_SC_OOO", "DISABLE_PREFETCH_INTO_IC", "LSC_CHICKEN_BIT_0_UDW",
+        "DISABLE_128B_EVICTION_COMMAND_UDW", "VFG_PREEMPTION_CHICKEN", "POLYGON_TRIFAN_LINELOOP_DISABLE",
+        "LSC_CHICKEN_BIT_0", "DISABLE_D8_D16_COASLESCE",
+        // 12.70-12.74 context workarounds (xelpg_ctx_workarounds_init, dg2_ctx_gt_tuning_init, fakewa_disable_nestedbb_mode)
+        "CHICKEN_RASTER_2", "TBIMR_FAST_CLIP", "XEHP_L3SQCREG5", "L3_PWM_TIMER_INIT_VAL_MASK", "XEHP_FF_MODE2",
+        "FF_MODE2_TDS_TIMER_MASK", "DRAW_WATERMARK", "VERT_WM_VAL", "VF_PREEMPTION", "PREEMPTION_VERTEX_COUNT",
+        "XEHP_SLICE_COMMON_ECO_CHICKEN1", "MSC_MSAA_REODER_BUF_BYPASS_DISABLE", "VFLSKPD", "VF_PREFETCH_TLB_DIS",
+        "XEHP_PSS_MODE2", "SCOREBOARD_STALL_FLUSH_CONTROL", "CACHE_MODE_1", "MSAA_OPTIMIZATION_REDUC_DISABLE",
+        "XEHP_PSS_CHICKEN", "FD_END_COLLECT", "RING_MI_MODE(0)", "TGL_NESTED_BB_EN", "CMD_3DSTATE_MESH_CONTROL",
+        "PIPE_CONTROL_CCS_FLUSH",
     };
     std::string o = "// i915 register offsets, fields and command bits (intel_gt_regs.h, intel_engine_regs.h,\n"
                     "// intel_gpu_commands.h, i915_reg.h), named after their macros; engine registers at base 0.\n"
@@ -810,6 +828,27 @@ std::string genI915Consts(Linux& lx) {
         if (const size_t p = id.find('('); p != std::string::npos) id.resize(p);
         o += std::format("inline constexpr uint32_t {} = {};\n", id, hex(lx.value(files, n), 8));
     }
+    // Registers defined with MCR_REG(): multicast with steering from 12.55 on
+    o += "// Multicast/replicated registers among the above (defined with MCR_REG).\ninline constexpr uint32_t kMcrRegs[] = {";
+    size_t m = 0;
+    for (const char* n : kNames) {
+        const std::string id = n;
+        if (id.find('(') != std::string::npos) continue;
+        bool mcr = false;
+        for (const auto& f : files) {
+            const std::string& t = lx.src(f).text;
+            for (size_t at = 0; (at = t.find("#define " + id, at)) != std::string::npos; at += id.size()) {
+                const size_t e = at + 8 + id.size();
+                if (e < t.size() && (t[e] == ' ' || t[e] == '\t')) {
+                    const size_t eol = t.find('\n', e);
+                    mcr = trim(std::string_view(t).substr(e, eol - e)).starts_with("MCR_REG(");
+                    break;
+                }
+            }
+        }
+        if (mcr) o += std::format("{}{}", m++ % 8 ? " " : "\n    ", hex(lx.value(files, n), 5) + ",");
+    }
+    o += "\n};\n";
     lx.note(kI915 + "gt/intel_gt_regs.h, intel_engine_regs.h, intel_gpu_commands.h: register and command macros");
     return o + "} // namespace i915\n\n";
 }

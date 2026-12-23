@@ -920,7 +920,8 @@ and writes `xe_tables.h`, which records its source file:line and the Intel MIT n
 - DP combo PLL tables;
 - procmon;
 - the context image layouts `gen12_xcs_offsets`, `gen12_rcs_offsets`, `dg2_xcs_offsets` (Gfx12.55 and later,
-  also Meteor Lake) and Xe2 `xe2_{rcs,bcs,xcs}_offsets`.
+  also Meteor Lake), `mtl_rcs_offsets` and Xe2 `xe2_{rcs,bcs,xcs}_offsets`;
+- the i915 register and bit macros of the workarounds, plus `kMcrRegs`, the ones defined with `MCR_REG`.
 
 Rebuild it with:
 
@@ -1094,8 +1095,22 @@ the notes say.
     its pipe model.
   - The 3D path still compiles for verx10 120: `verx10()` in xe.h. Selecting Xe-LPG there is part of the RCS
     work.
+- **RCS.** RCS0 runs the DG1 bring-up with these changes:
+  - the `mtl_rcs_offsets` context image (14 pages, as `GEN11_LR_CONTEXT_RENDER_SIZE`);
+  - no `GEN8_MCR_SELECTOR` steering: every MCR access is steered explicitly;
+  - the 12.70-12.74 workarounds of `xelpg_gt_workarounds_init`, `gt_tuning_settings`, `rcs_engine_wa_init`,
+    `general_render_compute_wa_init` and `xelpg_ctx_workarounds_init`.
+  Registers in `kMcrRegs` are read and written with the steering semaphore and multicast (`wa_mmio`).
+  The steppings come from GMD_ID bits 5:0 (0-3 A0-A3, 4 B0): A-step only workarounds apply below B0.
+  The media GT workarounds (VDBOX, GSC) and the A-step DRAW_WATERMARK of Wa_16014892111 are not applied.
+  The first request emits Wa_14019789679 `3DSTATE_MESH_CONTROL` after the context workarounds. It is 3 dwords,
+  as in genxml gen125 and xe; i915's length field encodes 5.
+  `PIPELINE_SELECT` uses mask bits 0x93.
+  The breadcrumb drops FLUSH_L3 and the depth stall, and adds the Wa_14016712196 dummy depth flush.
+  `MI_MODE` turns nested batch buffers off (`fakewa_disable_nestedbb_mode`). The RCS self-test passes in the host
+  test; 3D is still missing.
 - **Not done.** The following parts are missing:
-  - RCS (12.70 workarounds, `mtl_rcs_offsets`) and 3D: gpu-srv reports `3d sw`;
+  - 3D on Gfx12.5: gpu-srv reports `3d sw`;
   - GT frequency: the RP registers moved, so the firmware default stays;
   - display 14 modeset (C10/C20 PHY PLL tables);
   - HuC and GSC.

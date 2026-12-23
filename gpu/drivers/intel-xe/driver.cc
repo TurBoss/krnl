@@ -244,12 +244,10 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             set_info(d, d.status);
         }
         sysmem_hook(d);
-        if (d.mtl) {
-            set_info(d, " 3d sw"); // Xe-LPG render engine and 3D state not implemented yet: gpu-srv software fallback
-        } else if (rcs_init(d)) {
+        if (rcs_init(d)) {
             set_info(d, " rcs");
-            if (d.bmg) {
-                set_info(d, " 3d sw"); // Xe2 3D pipeline state not implemented yet: gpu-srv software fallback
+            if (d.bmg || d.mtl) {
+                set_info(d, " 3d sw"); // Xe2 and Xe-LPG 3D pipeline state not implemented yet: gpu-srv software fallback
             } else if (render_init(d) && rect_init(d)) {
                 render_hook(d);
                 color_hooks(d);

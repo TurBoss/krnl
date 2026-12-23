@@ -56,6 +56,7 @@ struct Device {
     bool bmg = false; // Battlemage (Xe2, 20.x): MTL+ forcewake ack, different engines/display
     bool mtl = false; // Meteor/Arrow Lake (Xe-LPG, 12.70-12.74): integrated, stolen memory through LMEMBAR
     uint16_t gfx = 1210;  // graphics IP version x100, from GMD_ID on MTL and later
+    uint8_t gfx_step = 0; // GMD_ID stepping: 0-3 A0-A3, 4 B0, ...
     uint16_t media = 0;   // IP version x100 of the standalone media GT, 0 without one
     uint16_t disp_ip = 0; // display IP version x100 where GMD_ID reports it
     uint32_t dss = 0, eus = 0; // enabled DSS (Xe cores) and EUs per DSS from the fuses
