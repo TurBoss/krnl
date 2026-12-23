@@ -23,7 +23,13 @@ GROUP = "root:x:0:\nusers:x:100:\naudio:x:17:bob\nproject:x:500:ann,bob\n"
 
 
 def tool(name):
-    return shutil.which(name) or f"/sbin/{name}"
+    return shutil.which(name) or shutil.which(name, path="/sbin:/usr/sbin") or name
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def make_disk(work, passwords):
@@ -57,12 +63,16 @@ def make_disk(work, passwords):
 
 
 class Guest:
-    def __init__(self, disk, port):
+    def __init__(self, disk, port, more_disks=()):
         args = ["qemu-system-x86_64", "-machine", "pc", "-smp", "2", "-m", "256M", "-display", "none", "-serial", "stdio",
                 "-monitor", "none", "-no-reboot", "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{port}-:2323",
-                "-device", "virtio-net-pci,netdev=net0", "-drive", f"file={disk},format=raw,if=none,id=hd0",
-                "-device", "virtio-blk-pci,drive=hd0,disable-modern=on", "-kernel", "build/x86_64-efi/krnl.bzImage",
+                "-device", "virtio-net-pci,netdev=net0", "-kernel", "build/x86_64-efi/krnl.bzImage",
                 "-append", "root=/dev/blk0 rshd.login"]
+        if more_disks:
+            args += ["-device", "ich9-ahci,id=ahci"]
+        for i, image in enumerate([disk, *more_disks]):
+            args += ["-drive", f"file={image},format=raw,if=none,id=hd{i}",
+                     "-device", f"ide-hd,drive=hd{i},bus=ahci.{i}" if more_disks else f"virtio-blk-pci,drive=hd{i},disable-modern=on"]
         if os.access("/dev/kvm", os.W_OK):
             args += ["-accel", "kvm", "-cpu", "host"]
         self.vm = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -313,9 +323,7 @@ def main():
     begin = time.monotonic()
     with tempfile.TemporaryDirectory(dir=Path("tmp").resolve() if Path("tmp").is_dir() else Path("build").resolve()) as work:
         disk = make_disk(Path(work), {"root": "secret-root", "ann": "secret-ann"})
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            port = s.getsockname()[1]
+        port = free_port()
         g = Guest(disk, port)
         try:
             g.ready()

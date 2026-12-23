@@ -49,17 +49,22 @@ The order of the disks may change between boots, so prefer an ID to `/dev/blkN`.
 ## Symbolic links
 
 A link leads wherever its target points, also into another mount, `/dev` or `/proc`. An absolute target starts at `/` of the whole system, not at the root of
-the volume that holds the link: `/etc/x` on a disk mounted at `/sd` means `/etc/x` and not `/sd/etc/x`. `ext2-srv`, `btrfs-srv` and `tmpfs-srv` have links.
+the volume that holds the link: `/etc/x` on a disk mounted at `/sd` means `/etc/x` and not `/sd/etc/x`. `ext2-srv`, `btrfs-srv`, `tmpfs-srv`,
+`squashfs-srv`, `udf-srv` and `hfs-srv` have links.
 
 The server does not follow a link, since only the kernel knows the mounts. It replies `kErrLink` with the target and the length of the path behind the link
 (`usr::walk()` and `usr::reply_link()` in `user/common/path_walk.h`). The kernel puts the new path together as the process sees it, with its binds, and asks the
 server that is responsible for it (`follow_link()` in `kern/vfs.cc`). Each server checks the permissions of its part. A link costs one more message, a path without
 links nothing. After 40 links the path counts as missing. As in every path, `..` removes the name before it, also if that is a link.
 
+A volume that is mounted read only refuses changes, but looks up their paths first: a link on it may lead to a place that can be written.
+
 In a shared directory with the sticky bit, as `/tmp`, only links of the user or of the owner of the directory are followed; `readlink` shows the others.
 
 `rename` between two mounts fails with `kErrXDev`, and `mv` copies then. A mount point cannot be renamed (`kErrBusy`). Hard links stay within ext2: the paths of
 its `.ctl` commands follow links within the volume only.
+
+`scripts/test-readonly-links.py` lets Linux fill UDF and HFS+ volumes in QEMU, and follows the links on these, squashfs and btrfs in a guest.
 
 ## Encrypted volumes (LUKS)
 

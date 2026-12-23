@@ -79,6 +79,7 @@ struct SqfsInode {
     uint16_t type;
     uint16_t mode;
     uint32_t uid, gid;
+    uint32_t mtime, links;
     uint64_t size;
 
     // Directory fields
@@ -296,7 +297,9 @@ struct SquashFs {
         }
         out->type = rd_le16(hdr + 0);
         out->mode = rd_le16(hdr + 2);
+        out->mtime = rd_le32(hdr + 8);
         out->ino  = rd_le32(hdr + 12);
+        out->links = 1u;
         const uint16_t uid = rd_le16(hdr + 4), gid = rd_le16(hdr + 6);
         if (uid >= ids.size() || gid >= ids.size()) return false;
         out->uid = ids[uid];
@@ -306,6 +309,7 @@ struct SquashFs {
             uint8_t b[16];
             if (!read_meta_stream(sb.inode_table_start, &blk_off, &byte_off, b, sizeof(b))) return false;
             out->dir_block_index  = rd_le32(b + 0);
+            out->links            = rd_le32(b + 4);
             out->size             = rd_le16(b + 8);
             out->dir_block_offset = rd_le16(b + 10);
             return true;
@@ -313,6 +317,7 @@ struct SquashFs {
         if (out->type == kInodeExtDir) {
             uint8_t b[24];
             if (!read_meta_stream(sb.inode_table_start, &blk_off, &byte_off, b, sizeof(b))) return false;
+            out->links            = rd_le32(b + 0);
             out->size             = rd_le32(b + 4);
             out->dir_block_index  = rd_le32(b + 8);
             out->dir_block_offset = rd_le16(b + 18);
@@ -337,6 +342,7 @@ struct SquashFs {
             if (!read_meta_stream(sb.inode_table_start, &blk_off, &byte_off, b, sizeof(b))) return false;
             out->blocks_start         = rd_le64(b + 0);
             out->size                 = rd_le64(b + 8);
+            out->links                = rd_le32(b + 24);
             out->frag_index           = rd_le32(b + 28);
             out->frag_offset          = rd_le32(b + 32);
             out->block_sizes_blk_off  = blk_off;
@@ -349,6 +355,7 @@ struct SquashFs {
         if (out->type == kInodeBasicSymlink || out->type == kInodeExtSymlink) {
             uint8_t b[8];
             if (!read_meta_stream(sb.inode_table_start, &blk_off, &byte_off, b, sizeof(b))) return false;
+            out->links        = rd_le32(b + 0);
             out->size         = rd_le32(b + 4);
             out->sym_blk_off  = blk_off;
             out->sym_byte_off = byte_off;
@@ -456,6 +463,20 @@ struct SquashFs {
     int32_t lookup(const SqfsInode& dir, const char* name, size_t len, SqfsInode& out) {
         return dir_lookup(dir, name, len, &out) ? abi::kErrOk : abi::kErrNoEnt;
     }
+    static bool is_link(const SqfsInode& n) { return n.is_symlink(); }
+    bool read_link(const SqfsInode& n, usr::Vec<char>& out) {
+        uint64_t blk_off = n.sym_blk_off;
+        uint32_t byte_off = n.sym_byte_off;
+        return n.size < abi::kPathMax && out.resize(static_cast<size_t>(n.size)) &&
+               read_meta_stream(sb.inode_table_start, &blk_off, &byte_off, reinterpret_cast<uint8_t*>(out.data()), out.size());
+    }
+    void attributes(const SqfsInode& n, abi::FileAttributes& a) const {
+        static constexpr uint16_t kTypes[] = {0, 0040000, 0100000, 0120000, 0060000, 0020000, 0010000, 0140000};
+        const uint32_t type = n.type > 7u ? n.type - 7u : n.type; // the extended ones follow the basic ones
+        const uint32_t size = n.is_dir() ? 0u : static_cast<uint32_t>(n.size > UINT32_MAX ? UINT32_MAX : n.size);
+        a = {.inode = n.ino, .mode = type < 8u ? kTypes[type] : 0u, .size = size, .blocks = size / 512u + (size % 512u != 0), .block_size = sb.block_size,
+             .links = n.links, .uid = 0, .gid = 0, .atime = n.mtime, .mtime = n.mtime, .ctime = n.mtime};
+    }
 
     bool list_dir(const SqfsInode& dir, usr::Vec<char>& out) {
         out.clear();
@@ -547,26 +568,6 @@ struct SquashFs {
         size_t to_read = len;
         if (to_read > ino.size - offset) to_read = static_cast<size_t>(ino.size - offset);
 
-        if (ino.is_symlink()) {
-            uint64_t blk_off = ino.sym_blk_off;
-            uint32_t byte_off = ino.sym_byte_off;
-            // Skip up to offset bytes in the metadata stream
-            uint8_t skip[64];
-            size_t rem_skip = static_cast<size_t>(offset);
-            while (rem_skip > 0u) {
-                size_t chunk = rem_skip < sizeof(skip) ? rem_skip : sizeof(skip);
-                if (!read_meta_stream(sb.inode_table_start, &blk_off, &byte_off, skip, chunk)) {
-                    return false;
-                }
-                rem_skip -= chunk;
-            }
-            if (!read_meta_stream(sb.inode_table_start, &blk_off, &byte_off, dst, to_read)) {
-                return false;
-            }
-            *got_out = to_read;
-            return true;
-        }
-
         if (!ino.is_file()) return false;
 
         // Read the file's block_sizes table up to the last full block needed.
@@ -641,6 +642,14 @@ struct OpenFid {
 usr::OpenFiles<OpenFid> g_fids;
 usr::ClientChains g_chains;
 
+int32_t file_control(SquashFs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const OpenFid* const file = msg.fid && g_fids.open(msg.fid) ? &g_fids[msg.fid - 1u] : nullptr;
+    if (msg.fid && !file) return abi::kErrBadFd;
+    if (file && file->is_ctl) return abi::kErrNotImpl;
+    char* const page = map_client_shm(ring, static_cast<uint32_t>(msg.file_offset >> 32), 0, 4096);
+    return usr::read_only_control(fs, ring, msg, file ? &file->ino : nullptr, page);
+}
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
@@ -667,7 +676,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
         static_cast<uint32_t>(usr::cstr_len(at)),
         abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
-        abi::kServeFsSpace | abi::kServeReadOnly, 103);
+        abi::kServeFsSpace | abi::kServeFileControl | abi::kServeReadOnly, 103);
     usr::set_serve_fstype(serve, "squashfs");
     const int32_t ep_root = usr::ring_call(ring, serve);
 
@@ -696,37 +705,35 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             reply_status = ch->err;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
-            if ((msg.file_offset & abi::kOpenWrite) != 0) {
-                reply_status = abi::kErrPerm;
-            } else {
-                usr::IpcPathView pv(ring, msg);
-                SqfsInode ino{};
-                if (usr::is_fs_space(pv)) {
-                    reply_status = usr::open_fs_space(msg.file_offset);
-                } else if (!pv.ok()) {
-                    reply_status = abi::kErrInval;
-                } else if ((reply_status = usr::open_read_only(fs, usr::Client(ring, msg), pv, msg.file_offset, ino)) != abi::kErrNoEnt) {
-                    if (reply_status == abi::kErrOk) {
-                        const int32_t slot = g_fids.free_slot();
-                        if (slot < 0) {
-                            reply_status = abi::kErrNoMem;
-                        } else {
-                            g_fids[slot] = OpenFid{true, false, ino};
-                            reply_status = slot + 1;
-                        }
-                    }
-                } else if (name_eq_cstr(pv.data(), pv.len(), ".ctl") ||
-                           name_eq_cstr(pv.data(), pv.len(), "ctl")) {
+            usr::IpcPathView pv(ring, msg);
+            SqfsInode ino{};
+            if (usr::is_fs_space(pv)) {
+                reply_status = usr::open_fs_space(msg.file_offset);
+            } else if (!pv.ok()) {
+                reply_status = abi::kErrInval;
+            } else if ((reply_status = usr::open_read_only(fs, usr::Client(ring, msg), pv, msg.file_offset, ino)) != abi::kErrNoEnt) {
+                if (reply_status == abi::kErrOk) {
                     const int32_t slot = g_fids.free_slot();
                     if (slot < 0) {
                         reply_status = abi::kErrNoMem;
                     } else {
-                        g_fids[slot] = OpenFid{true, true, SqfsInode{}};
+                        g_fids[slot] = OpenFid{true, false, ino};
                         reply_status = slot + 1;
                     }
-                } else {
-                    reply_status = abi::kErrNoEnt;
                 }
+            } else if (name_eq_cstr(pv.data(), pv.len(), ".ctl") ||
+                       name_eq_cstr(pv.data(), pv.len(), "ctl")) {
+                const int32_t slot = g_fids.free_slot();
+                if ((msg.file_offset & abi::kOpenWrite) != 0) {
+                    reply_status = abi::kErrPerm;
+                } else if (slot < 0) {
+                    reply_status = abi::kErrNoMem;
+                } else {
+                    g_fids[slot] = OpenFid{true, true, SqfsInode{}};
+                    reply_status = slot + 1;
+                }
+            } else {
+                reply_status = abi::kErrNoEnt;
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             const uint32_t fid = msg.fid;
@@ -792,7 +799,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 is_ctl = g_fids[msg.fid - 1].is_ctl;
                 ino = g_fids[msg.fid - 1].ino;
             } else if (msg.fid == 0 && pv.ok()) {
-                reply_status = usr::open_read_only(fs, usr::Client(ring, msg), pv, 0, ino);
+                usr::Walked<SqfsInode> w;
+                reply_status = usr::walk(fs, usr::Client(ring, msg), pv.data(), pv.len(), !(msg.file_offset & abi::kStatNoFollow), w);
+                ino = w.node;
                 if (reply_status != abi::kErrNoEnt) {
                     found = reply_status == abi::kErrOk;
                 } else if (name_eq_cstr(pv.data(), pv.len(), ".ctl") ||
@@ -820,10 +829,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
             }
-        } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite) ||
-                   op == static_cast<uint32_t>(abi::OpCode::kMkdir) ||
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kFileControl)) {
+            reply_status = file_control(fs, ring, msg);
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir) ||
                    op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
                    op == static_cast<uint32_t>(abi::OpCode::kRename)) {
+            reply_status = usr::refuse_change<SqfsInode>(fs, ring, msg);
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             reply_status = abi::kErrPerm;
         } else {
             reply_status = abi::kErrNotImpl;
@@ -842,7 +854,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             ch->err = 0;
         }
 
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                           0, 0, static_cast<uint32_t>(reply_status), 105));
+        abi::Sqe reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_status), 105);
+        usr::reply_link(reply);
+        usr::ring_call(ring, reply);
     }
 }

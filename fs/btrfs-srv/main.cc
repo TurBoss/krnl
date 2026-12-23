@@ -319,8 +319,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     const bool want_write = (msg.file_offset & abi::kOpenWrite) != 0;
                     const bool want_create = (msg.file_offset & abi::kOpenCreate) != 0;
                     const bool want_trunc = (msg.file_offset & abi::kOpenTrunc) != 0;
+                    btrfs::BtrfsInode unused;
                     if ((want_write || want_create || want_trunc) && fs.read_only) {
-                        reply_status = abi::kErrPerm;
+                        reply_status = usr::open_read_only(tree, usr::Client(ring, msg), sub, slen, msg.file_offset, unused);
+                        if (reply_status == abi::kErrOk) reply_status = abi::kErrPerm;
                     } else {
                         const usr::Client who(ring, msg);
                         const auto flags = static_cast<uint32_t>(msg.file_offset);
@@ -469,7 +471,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
             if (fs.read_only) {
-                reply_status = abi::kErrPerm;
+                reply_status = usr::refuse_change<btrfs::BtrfsInode>(tree, ring, msg);
             } else {
                 usr::IpcPathView pv(ring, msg);
                 if (!pv.ok()) {
@@ -490,7 +492,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
             if (fs.read_only) {
-                reply_status = abi::kErrPerm;
+                reply_status = usr::refuse_change<btrfs::BtrfsInode>(tree, ring, msg);
             } else {
                 usr::IpcPathView pv(ring, msg);
                 if (!pv.ok()) {
@@ -513,7 +515,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
             if (fs.read_only) {
-                reply_status = abi::kErrPerm;
+                reply_status = usr::refuse_change<btrfs::BtrfsInode>(tree, ring, msg);
             } else {
                 usr::IpcRenamePaths rp(ring, msg);
                 if (!rp.ok()) {

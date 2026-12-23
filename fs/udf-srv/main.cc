@@ -7,6 +7,7 @@
 #include "common/open_files.h"
 #include "common/path_walk.h"
 #include "common/ring_client.h"
+#include "abi/calendar.h"
 #include "abi/endian.h"
 #include "usr/usr.h"
 
@@ -189,6 +190,16 @@ size_t decode_cs0(const uint8_t* src, size_t slen, char* out, size_t cap) {
     return pos;
 }
 
+// ECMA-167 timestamp: local time with the offset to UTC in minutes
+uint32_t read_time(const uint8_t* p) {
+    const uint16_t zone = rd_le16(p);
+    const uint32_t minutes = zone & 0x7FFu;
+    const bool west = (zone & 0x800u) != 0;
+    const uint64_t local = abi::civil_to_unix(rd_le16(p + 2), p[4], p[5], p[6], p[7], p[8]);
+    if (zone >> 12 != 1u || (zone & 0xFFFu) == 0x801u) return static_cast<uint32_t>(local); // no offset is stored
+    return static_cast<uint32_t>(west ? local + (0x800u - minutes) * 60u : local - minutes * 60u);
+}
+
 struct UdfEntry {
     uint32_t icb_lbn;
     uint16_t icb_part_ref;
@@ -199,6 +210,8 @@ struct UdfEntry {
     uint32_t ad_off;
     uint32_t ad_len;
     usr::Owner owner{};
+    uint16_t links = 1;
+    uint32_t atime = 0, mtime = 0, ctime = 0;
 
     bool is_dir() const { return file_type == kFileTypeDir; }
     bool is_symlink() const { return file_type == kFileTypeSymlink; }
@@ -411,6 +424,11 @@ struct UdfFs {
                                                   ((icb_flags & 0x100u) << 1) | ((icb_flags & 0x80u) << 3) | ((icb_flags & 0x40u) << 5));
         out->owner.uid    = rd_le32(blk + 36);
         out->owner.gid    = rd_le32(blk + 40);
+        const uint32_t times = tag_id == kTagFe ? 72u : 80u;
+        out->links        = rd_le16(blk + 48);
+        out->atime        = read_time(blk + times);
+        out->mtime        = read_time(blk + times + 12u);
+        out->ctime        = read_time(blk + (tag_id == kTagFe ? 96u : 116u));
         out->ad_type      = static_cast<uint8_t>(icb_flags & 7u);
         out->ad_off       = static_cast<uint32_t>(ad_off);
         out->ad_len       = clamped_ad;
@@ -1009,39 +1027,33 @@ struct UdfFs {
         return read_icb_stream(fe, ent, ent.icb_part_ref, fb_phys, off, dst, want);
     }
 
-    // Decode ECMA-167 symlink path components into a POSIX path string.
-    size_t read_symlink(const UdfEntry& ent, char* out, size_t cap) {
-        static uint8_t raw[1024];
-        const size_t rlen = read_file_data(ent, 0, raw, sizeof(raw));
-        size_t pos = 0;
-        size_t off = 0;
-        while (off + 4u <= rlen) {
-            const uint8_t ctype = raw[off];
-            const uint8_t clen = raw[off + 1u];
-            if (off + 4u + clen > rlen) break;
-            if (ctype == 1u || ctype == 2u) {
-                if (pos + 1u < cap) out[pos++] = '/';
-            } else if (ctype == 3u) {
-                if (pos > 0 && out[pos - 1u] != '/' && pos + 1u < cap) out[pos++] = '/';
-                if (pos + 2u < cap) { out[pos++] = '.'; out[pos++] = '.'; }
-            } else if (ctype == 4u) {
-                if (pos > 0 && out[pos - 1u] != '/' && pos + 1u < cap) out[pos++] = '/';
-                if (pos + 1u < cap) out[pos++] = '.';
-            } else if (ctype == 5u && clen > 0) {
-                if (pos > 0 && out[pos - 1u] != '/' && pos + 1u < cap) out[pos++] = '/';
-                char comp[256]{};
-                const size_t n = decode_cs0(raw + off + 4u, clen, comp, sizeof(comp));
-                for (size_t i = 0; i < n && pos + 1u < cap; ++i) out[pos++] = comp[i];
-            } else {
-                break;
+    // The target of a symbolic link from its path components (ECMA-167 4/14.16)
+    bool read_link(const UdfEntry& ent, usr::Vec<char>& out) {
+        usr::Vec<uint8_t> raw;
+        if (ent.info_len > 8u * abi::kPathMax || !raw.resize(static_cast<size_t>(ent.info_len)) ||
+            read_file_data(ent, 0, raw.data(), raw.size()) != raw.size()) return false;
+        out.clear();
+        for (size_t off = 0; off < raw.size();) {
+            if (raw.size() - off < 4u || raw.size() - off - 4u < raw[off + 1u]) return false;
+            const uint8_t type = raw[off], len = raw[off + 1u];
+            char name[3u * 255u + 1u];
+            size_t n = 0;
+            if (type == 1u && len > 0) { // a place that writer and reader agreed upon
+                off += 4u + len;
+                continue;
             }
-            off += 4u + clen;
+            const bool root = type == 1u || type == 2u;
+            if (root) out.clear();
+            else if (type == 3u) name[n++] = '.', name[n++] = '.';
+            else if (type == 4u) name[n++] = '.';
+            else if (type == 5u) n = decode_cs0(raw.data() + off + 4u, len, name, sizeof(name));
+            else return false;
+            if (!root && n == 0) return false;
+            if ((root || (!out.empty() && out[out.size() - 1u] != '/')) && !out.push('/')) return false;
+            if (!out.append(name, n)) return false;
+            off += 4u + len;
         }
-        if (pos == 0 && rlen > 0) {
-            for (size_t i = 0; i < rlen && pos + 1u < cap; ++i) out[pos++] = static_cast<char>(raw[i]);
-        }
-        if (pos < cap) out[pos] = '\0';
-        return pos;
+        return out.size() < abi::kPathMax;
     }
 
     bool dir_lookup(const UdfEntry& dir, const char* name, size_t nlen, UdfEntry* out) {
@@ -1081,6 +1093,19 @@ struct UdfFs {
     int32_t lookup(const UdfEntry& dir, const char* name, size_t len, UdfEntry& out) {
         return dir_lookup(dir, name, len, &out) ? abi::kErrOk : abi::kErrNoEnt;
     }
+    static bool is_link(const UdfEntry& n) { return n.is_symlink(); }
+    uint32_t file_size(const UdfEntry& n) {
+        usr::Vec<char> target;
+        if (n.is_symlink()) return read_link(n, target) ? static_cast<uint32_t>(target.size()) : 0u;
+        return n.is_dir() ? 0u : static_cast<uint32_t>(n.info_len > UINT32_MAX ? UINT32_MAX : n.info_len);
+    }
+    void attributes(const UdfEntry& n, abi::FileAttributes& a) {
+        const uint32_t size = file_size(n);
+        a = {.inode = inode_of(n), .mode = n.is_dir() ? 0040000u : n.is_symlink() ? 0120000u : 0100000u, .size = size,
+             .blocks = size / 512u + (size % 512u != 0), .block_size = block_size, .links = n.links, .uid = 0, .gid = 0,
+             .atime = n.atime, .mtime = n.mtime, .ctime = n.ctime};
+    }
+    static uint32_t inode_of(const UdfEntry& n) { return n.unique_id ? n.unique_id : n.icb_lbn; }
 
     size_t list_dir(const UdfEntry& dir, char* out, size_t cap) {
         size_t pos = 0;
@@ -1122,6 +1147,14 @@ struct OpenFid {
 usr::OpenFiles<OpenFid> g_fids;
 usr::ClientChains g_chains;
 
+int32_t file_control(UdfFs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const OpenFid* const file = msg.fid && g_fids.open(msg.fid) ? &g_fids[msg.fid - 1u] : nullptr;
+    if (msg.fid && !file) return abi::kErrBadFd;
+    if (file && file->is_ctl) return abi::kErrNotImpl;
+    char* const page = map_client_shm(ring, static_cast<uint32_t>(msg.file_offset >> 32), 0, 4096);
+    return usr::read_only_control(fs, ring, msg, file ? &file->ent : nullptr, page);
+}
+
 bool is_ctl_path(const char* p, size_t len) {
     while (len > 0 && p[0] == '/') { ++p; --len; }
     while (len > 0 && p[len - 1u] == '/') --len;
@@ -1153,7 +1186,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
-        abi::kServeFsSpace | abi::kServeReadOnly, 103);
+        abi::kServeFsSpace | abi::kServeFileControl | abi::kServeReadOnly, 103);
     usr::set_serve_fstype(serve, "udf");
     const int32_t ep_root = usr::ring_call(ring, serve);
 
@@ -1182,31 +1215,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             reply_status = ch->err;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
-            if ((msg.file_offset & abi::kOpenWrite) != 0) {
-                reply_status = abi::kErrPerm;
-            } else {
-                usr::IpcPathView pv(ring, msg);
-                UdfEntry ent{};
-                if (usr::is_fs_space(pv)) {
-                    reply_status = usr::open_fs_space(msg.file_offset);
-                } else if (!pv.ok()) {
-                    reply_status = abi::kErrInval;
-                } else if (is_ctl_path(pv.data(), pv.len())) {
-                    const int32_t slot = g_fids.free_slot();
-                    if (slot < 0) {
-                        reply_status = abi::kErrNoMem;
-                    } else {
-                        g_fids[slot] = OpenFid{true, true, UdfEntry{}};
-                        reply_status = slot + 1;
-                    }
-                } else if ((reply_status = usr::open_read_only(fs, usr::Client(ring, msg), pv, msg.file_offset, ent)) == abi::kErrOk) {
-                    const int32_t slot = g_fids.free_slot();
-                    if (slot < 0) {
-                        reply_status = abi::kErrNoMem;
-                    } else {
-                        g_fids[slot] = OpenFid{true, false, ent};
-                        reply_status = slot + 1;
-                    }
+            usr::IpcPathView pv(ring, msg);
+            UdfEntry ent{};
+            if (usr::is_fs_space(pv)) {
+                reply_status = usr::open_fs_space(msg.file_offset);
+            } else if (!pv.ok()) {
+                reply_status = abi::kErrInval;
+            } else if (is_ctl_path(pv.data(), pv.len())) {
+                const int32_t slot = g_fids.free_slot();
+                if ((msg.file_offset & abi::kOpenWrite) != 0) {
+                    reply_status = abi::kErrPerm;
+                } else if (slot < 0) {
+                    reply_status = abi::kErrNoMem;
+                } else {
+                    g_fids[slot] = OpenFid{true, true, UdfEntry{}};
+                    reply_status = slot + 1;
+                }
+            } else if ((reply_status = usr::open_read_only(fs, usr::Client(ring, msg), pv, msg.file_offset, ent)) == abi::kErrOk) {
+                const int32_t slot = g_fids.free_slot();
+                if (slot < 0) {
+                    reply_status = abi::kErrNoMem;
+                } else {
+                    g_fids[slot] = OpenFid{true, false, ent};
+                    reply_status = slot + 1;
                 }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
@@ -1238,11 +1269,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = lbuf[start + i];
                         if (n < msg.len) dst[msg.shm_offset + n] = '\0';
                         reply_status = static_cast<int32_t>(n);
-                    } else if (e.is_symlink()) {
-                        static char sbuf[1024];
-                        const size_t slen = fs.read_symlink(e, sbuf, sizeof(sbuf));
-                        reply_status = static_cast<int32_t>(
-                            usr::read_slice(sbuf, slen, msg.file_offset, dst + msg.shm_offset, msg.len));
                     } else {
                         const size_t got = fs.read_file_data(
                             e, msg.file_offset,
@@ -1269,7 +1295,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     is_ctl = true;
                     found = true;
                 } else {
-                    reply_status = usr::open_read_only(fs, usr::Client(ring, msg), pv, 0, ent);
+                    usr::Walked<UdfEntry> w;
+                    reply_status = usr::walk(fs, usr::Client(ring, msg), pv.data(), pv.len(), !(msg.file_offset & abi::kStatNoFollow), w);
+                    ent = w.node;
                     found = reply_status == abi::kErrOk;
                 }
             }
@@ -1277,9 +1305,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 if (reply_status == abi::kErrOk) reply_status = abi::kErrNoEnt;
             } else {
                 const uint32_t kind = is_ctl ? 4u : ent.is_dir() ? 2u : ent.is_symlink() ? 3u : 1u;
-                const uint32_t size = (is_ctl || ent.is_dir()) ? 0u : static_cast<uint32_t>(ent.info_len);
+                const uint32_t size = is_ctl ? 0u : fs.file_size(ent);
                 abi::StatInfo st{};
-                st.inode = is_ctl ? 0u : (ent.unique_id ? ent.unique_id : ent.icb_lbn);
+                st.inode = is_ctl ? 0u : UdfFs::inode_of(ent);
                 st.kind = kind;
                 st.size = size;
                 st.blocks = (size + 511u) / 512u;
@@ -1292,10 +1320,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
                 reply_status = static_cast<int32_t>((kind << 28) | (size & 0x0FFFFFFFu));
             }
-        } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite) ||
-                   op == static_cast<uint32_t>(abi::OpCode::kMkdir) ||
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kFileControl)) {
+            reply_status = file_control(fs, ring, msg);
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir) ||
                    op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
-                   op == static_cast<uint32_t>(abi::OpCode::kRename) ||
+                   op == static_cast<uint32_t>(abi::OpCode::kRename)) {
+            reply_status = usr::refuse_change<UdfEntry>(fs, ring, msg);
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite) ||
                    op == static_cast<uint32_t>(abi::OpCode::kFtruncate)) {
             reply_status = abi::kErrPerm;
         } else {
@@ -1315,7 +1346,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             ch->err = 0;
         }
 
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id,
-                                           0, 0, static_cast<uint32_t>(reply_status), 105));
+        abi::Sqe reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_status), 105);
+        usr::reply_link(reply);
+        usr::ring_call(ring, reply);
     }
 }

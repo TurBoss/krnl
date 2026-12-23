@@ -160,13 +160,13 @@ int32_t may_rename(Tree& tree, const Client& who, int32_t found, const Walked<No
     return status;
 }
 
-// kOpen of a file system that never changes, or kStat with flags = 0
+// kOpen of a file system that is not to be changed
 template <class Tree, class Node>
 int32_t open_read_only(Tree& tree, const Client& who, const char* path, size_t len, uint64_t flags, Node& out) {
     Walked<Node> at;
-    const int32_t found = walk(tree, who, path, len, true, at);
+    const int32_t found = walk(tree, who, path, len, !abi::must_create(static_cast<uint32_t>(flags)), at);
     const int32_t status = may_open(tree, who, found, at, flags);
-    if (status == abi::kErrOk && found < 0) return abi::kErrPerm; // kOpenCreate
+    if (status == abi::kErrOk && (found < 0 || (flags & (abi::kOpenWrite | abi::kOpenTrunc)) != 0)) return abi::kErrPerm;
     if (status == abi::kErrOk) out = at.node;
     return status;
 }
@@ -174,6 +174,63 @@ int32_t open_read_only(Tree& tree, const Client& who, const char* path, size_t l
 template <class Tree, class Node>
 int32_t open_read_only(Tree& tree, const Client& who, const IpcPathView& path, uint64_t flags, Node& out) {
     return path.ok() ? open_read_only(tree, who, path.data(), path.len(), flags, out) : static_cast<int32_t>(abi::kErrInval);
+}
+
+// kMkdir, kUnlink and kRename there: they always fail, but a link in the path may lead to a place where they do not.
+template <class Node, class Tree>
+int32_t refuse_change(Tree& tree, abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const Client who(ring, msg);
+    Walked<Node> at, to;
+    int32_t status = abi::kErrInval;
+    if (msg.op == static_cast<uint32_t>(abi::OpCode::kRename)) {
+        const IpcRenamePaths paths(ring, msg);
+        if (!paths.ok()) return status;
+        int32_t to_found = 0;
+        const int32_t found = walk_rename(tree, who, paths.src(), paths.slen(), paths.dst(), paths.dlen(), at, to, to_found);
+        status = may_rename(tree, who, found, at, to_found, to);
+    } else {
+        const IpcPathView path(ring, msg);
+        if (!path.ok()) return status;
+        const int32_t found = walk(tree, who, path.data(), path.len(), false, at);
+        status = msg.op == static_cast<uint32_t>(abi::OpCode::kMkdir) ? may_create(tree, who, found, at) : may_remove(tree, who, found, at);
+    }
+    return status == abi::kErrOk ? static_cast<int32_t>(abi::kErrPerm) : status;
+}
+
+// kFileControl of a file system that never changes, for the open file node or else for the path in msg
+template <class Tree, class Node>
+int32_t read_only_control(Tree& tree, abi::IoRing& ring, const abi::IpcMsg& msg, const Node* node, char* page) {
+    using Op = abi::FileControl;
+    const auto op = static_cast<Op>(static_cast<uint32_t>(msg.file_offset));
+    if (op == Op::kSync) return abi::kErrOk;
+    if (op == Op::kGetLock || op == Op::kSetLock) return abi::kErrNotImpl;
+    if (!page) return abi::kErrInval; // the 4 KiB of the client
+    Walked<Node> at;
+    if (!node) {
+        const Client who(ring, msg);
+        const IpcPathView path(ring, msg);
+        if (!path.ok()) return abi::kErrInval;
+        int32_t status = walk(tree, who, path.data(), path.len(), op != Op::kLstat && op != Op::kReadlink && op != Op::kSymlink, at);
+        if (op == Op::kSymlink) status = may_create(tree, who, status, at);
+        if (status < 0) return status;
+        node = &at.node;
+    }
+    if (op == Op::kReadlink) {
+        Vec<char> target;
+        if (!tree.is_link(*node) || !tree.read_link(*node, target)) return abi::kErrInval;
+        const size_t n = target.size() < 4096u ? target.size() : 4096u;
+        __builtin_memcpy(page, target.data(), n);
+        return static_cast<int32_t>(n);
+    }
+    if (op != Op::kStat && op != Op::kLstat) return abi::kErrPerm;
+    abi::FileAttributes a{};
+    tree.attributes(*node, a); // with the type of the file in mode
+    const Owner f = tree.owner(*node);
+    a.mode |= f.mode;
+    a.uid = f.uid;
+    a.gid = f.gid;
+    __builtin_memcpy(page, &a, sizeof(a));
+    return abi::kErrOk;
 }
 
 } // namespace usr

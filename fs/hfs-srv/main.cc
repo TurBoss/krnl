@@ -182,16 +182,29 @@ bool eq_utf16_ascii(const uint8_t* u16be, uint16_t ulen, const char* name, size_
 struct HfsNode {
     bool      valid = false;
     bool      is_dir = false;
+    bool      is_link = false;
     uint32_t  cnid = 0;
+    uint32_t  atime = 0, mtime = 0, ctime = 0;
     uint64_t  size = 0;
     usr::Owner owner{}; // the default without a mode, as from Mac OS 9
     HfsExtent extents[8]{};
 };
 
-// HFSPlusBSDInfo of a catalog record
-void read_owner(const uint8_t* p, usr::Owner& out) {
-    const uint16_t mode = abi::rd_be16(p + 10);
-    if (mode != 0) out = {abi::rd_be32(p), abi::rd_be32(p + 4), static_cast<uint16_t>(mode & 07777u)};
+// Seconds since 1904
+uint32_t read_time(const uint8_t* p) {
+    constexpr uint32_t k1970 = 2082844800u;
+    const uint32_t t = abi::rd_be32(p);
+    return t > k1970 ? t - k1970 : 0u;
+}
+
+// What HFSPlusCatalogFolder and HFSPlusCatalogFile have in common: dates and HFSPlusBSDInfo
+void read_attributes(const uint8_t* p, HfsNode& out) {
+    out.mtime = read_time(p + 16);
+    out.ctime = read_time(p + 20);
+    out.atime = read_time(p + 24);
+    const uint16_t mode = abi::rd_be16(p + 42);
+    if (mode != 0) out.owner = {abi::rd_be32(p + 32), abi::rd_be32(p + 36), static_cast<uint16_t>(mode & 07777u)};
+    out.is_link = !out.is_dir && (mode & 0170000u) == 0120000u;
 }
 
 bool lookup_child(abi::IoRing& ring, uint32_t parent_cnid, const char* name, size_t nlen, HfsNode* out) {
@@ -219,14 +232,14 @@ bool lookup_child(abi::IoRing& ring, uint32_t parent_cnid, const char* name, siz
                 out->valid = true;
                 out->is_dir = true;
                 out->cnid = abi::rd_be32(g_node_buf + doff + 8);
-                if (doff + 48u <= g_hfs.cat_node_size) read_owner(g_node_buf + doff + 32, out->owner);
+                if (doff + 48u <= g_hfs.cat_node_size) read_attributes(g_node_buf + doff, *out);
                 return true;
             } else if (rtype == 0x0002u && doff + 168u <= g_hfs.cat_node_size) { // File
                 *out = HfsNode{};
                 out->valid = true;
                 out->is_dir = false;
                 out->cnid = abi::rd_be32(g_node_buf + doff + 8);
-                read_owner(g_node_buf + doff + 32, out->owner);
+                read_attributes(g_node_buf + doff, *out);
                 out->size = abi::rd_be64(g_node_buf + doff + 88);
                 for (int e = 0; e < 8; ++e) {
                     out->extents[e].start_block = abi::rd_be32(g_node_buf + doff + 104 + e * 8);
@@ -256,6 +269,18 @@ struct Tree {
     static usr::Owner owner(const Node& n) { return n.owner; }
     int32_t lookup(const Node& dir, const char* name, size_t len, Node& out) const {
         return lookup_child(ring, dir.cnid, name, len, &out) ? abi::kErrOk : abi::kErrNoEnt;
+    }
+    static bool is_link(const Node& n) { return n.is_link; }
+    bool read_link(const Node& n, usr::Vec<char>& out) const {
+        size_t got = 0;
+        return n.size < abi::kPathMax && out.resize(static_cast<size_t>(n.size)) &&
+               read_fork_bytes(ring, n.extents, n.size, 0, reinterpret_cast<uint8_t*>(out.data()), out.size(), &got) && got == out.size();
+    }
+    static void attributes(const Node& n, abi::FileAttributes& a) {
+        const uint32_t size = static_cast<uint32_t>(n.size > UINT32_MAX ? UINT32_MAX : n.size);
+        a = {.inode = n.cnid, .mode = n.is_dir ? 0040000u : n.is_link ? 0120000u : 0100000u, .size = size,
+             .blocks = size / 512u + (size % 512u != 0), .block_size = g_hfs.block_size, .links = 1, .uid = 0, .gid = 0,
+             .atime = n.atime, .mtime = n.mtime, .ctime = n.ctime};
     }
 };
 
@@ -309,6 +334,15 @@ struct OpenFid {
 usr::OpenFiles<OpenFid> g_fids;
 usr::ClientChains g_chains;
 
+int32_t file_control(abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const OpenFid* const file = msg.fid && g_fids.open(msg.fid) ? &g_fids[msg.fid - 1u] : nullptr;
+    if (msg.fid && !file) return abi::kErrBadFd;
+    if (file && file->is_ctl) return abi::kErrNotImpl;
+    char* const page = map_client_shm(ring, static_cast<uint32_t>(msg.file_offset >> 32), 0, 4096);
+    Tree tree{ring};
+    return usr::read_only_control(tree, ring, msg, file ? &file->node : nullptr, page);
+}
+
 } // namespace
 
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
@@ -331,18 +365,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     auto serve = usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(at),
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
-        abi::kServeFsSpace | abi::kServeReadOnly, 20);
+        abi::kServeFsSpace | abi::kServeFileControl | abi::kServeReadOnly, 20);
     usr::set_serve_fstype(serve, "hfsplus");
     const int32_t ep = usr::ring_call(ring, serve);
     (void)ep;
 
     abi::IpcMsg msg{};
+    abi::Sqe reply{};
     bool has_reply = false;
-    uint32_t reply_req_id = 0;
-    uint32_t reply_status = 0;
     for (;;) {
-        const int32_t r = usr::ipc_reply_and_recv(ring, abi::kIpcRecvAny, &msg,
-                                                  has_reply, reply_req_id, reply_status);
+        const int32_t r = usr::ipc_reply_and_recv(ring, abi::kIpcRecvAny, &msg, has_reply ? &reply : nullptr);
         has_reply = false;
         if (r <= 0) continue;
 
@@ -439,21 +471,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 size_t slen = pv.len();
                 skip_mount(sub, slen);
                 Tree tree{ring};
-                rc = usr::open_read_only(tree, usr::Client(ring, msg), sub, slen, 0, node);
+                usr::Walked<HfsNode> w;
+                rc = usr::walk(tree, usr::Client(ring, msg), sub, slen, !(msg.file_offset & abi::kStatNoFollow), w);
+                node = w.node;
                 found = rc == abi::kErrOk;
             }
             const uint32_t size = node.is_dir ? 0u : static_cast<uint32_t>(node.size) & 0x0FFFFFFFu;
-            rc = found ? static_cast<int32_t>((is_ctl ? 4u : node.is_dir ? 2u : 1u) << 28 | size) : rc < 0 ? rc : static_cast<int32_t>(abi::kErrNoEnt);
+            rc = found ? static_cast<int32_t>((is_ctl ? 4u : node.is_dir ? 2u : node.is_link ? 3u : 1u) << 28 | size) : rc < 0 ? rc : static_cast<int32_t>(abi::kErrNoEnt);
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) {
             g_fids.close(fid);
             if (!is_link) { ch.fid = 0; ch.err = 0; }
             rc = abi::kErrOk;
+        } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kFileControl)) {
+            rc = file_control(ring, msg);
+        } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kMkdir) || msg.op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
+                   msg.op == static_cast<uint32_t>(abi::OpCode::kRename)) {
+            Tree tree{ring};
+            rc = usr::refuse_change<HfsNode>(tree, ring, msg);
         } else {
             rc = abi::kErrPerm; // Read-only HFS+ server
         }
 
         has_reply = true;
-        reply_req_id = msg.req_id;
-        reply_status = static_cast<uint32_t>(rc);
+        reply = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(rc), 240);
+        usr::reply_link(reply);
     }
 }
