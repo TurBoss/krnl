@@ -93,7 +93,8 @@ enum class OpCode : uint8_t {
     kFutexWake   = 36, // wakes up to op_flags (0=all) waiters on addr in caller's aspace, or on the same word of shared memory -> woken count
     kMount       = 37, // Plan 9 dynamic mount: addr/len = mountpoint, aux[0]/aux[1] = /srv/<name> -> 0
     kUnmount     = 38, // Plan 9 dynamic unmount: addr/len = mountpoint -> 0 or kErrNoEnt
-    kSetUid      = 39, // sets/queries task credentials: handle=uid (or 0xFFFFFFFF to query), op_flags=gid
+    kSetUid      = 39, // sets/queries task credentials: handle=uid (or 0xFFFFFFFF to query), op_flags=gid. Another uid than 0
+                       // leaves the process without capabilities, except kCapSpawn and kCapBind; kGroups keeps its groups
     kAlarm       = 40, // schedules SIGALRM after op_flags ms (0 cancels) -> 0
     kFork        = 41, // clones current task (aspace, pages, fds, creds): parent gets child tid, child gets 0
     kExec        = 42, // replaces current task image in-place from boot module/ELF buffer (preserving PID & fds without kOpenCloseOnExec)
@@ -141,6 +142,15 @@ enum class OpCode : uint8_t {
     kFileControl = 70, // FileControl in op_flags, path or fd as for kStat, aux[0] = 4 KiB data SHM
     kDropLocks   = 71, // kernel to filesystem only: client closed a descriptor but the fid remains open
     kSwap        = 72, // kCapSuper / uid 0: op_flags = SwapOp (kSwapOn: handle=open writable fd, offset=bytes, addr/len=optional label; kSwapOff)
+    kGroups      = 73, // supplementary groups, op_flags = GroupOp
+    kUmask       = 74, // handle = permissions to leave out of the kCreateMode of new files, or 0xFFFFFFFF to query -> old mask.
+                       // 022 at first; children inherit it
+};
+
+enum GroupOp : uint32_t {
+    kGroupsGet  = 0, // addr = uint16_t[len], len = 0 only counts -> count
+    kGroupsSet  = 1, // uid 0 or kCapSuper: addr = uint16_t[len] -> 0
+    kGroupsTest = 2, // handle = process id, len = gid -> 1 if the process is in that supplementary group, else 0
 };
 
 enum SwapOp : uint32_t {
@@ -196,6 +206,12 @@ enum ServeFlags : uint32_t {
                        // writes with kIpcFlagAppend go to its end
 };
 
+// kServe offset: kServeMode | permissions (rw for owner, group, others) | gid << 16. The owner is root, and kOpen
+// fails with kErrPerm for others without permission. With 0 only root may open paths in /dev, and everyone all others.
+inline constexpr uint64_t kServeMode = 1u << 12;
+// Groups of devices, as in /etc/group of T2
+inline constexpr uint32_t kGidVideo = 16, kGidAudio = 17, kGidInput = 31;
+
 enum ProtFlags : uint32_t {
     kProtRead  = 1u << 0,
     kProtWrite = 1u << 1,
@@ -223,6 +239,19 @@ struct BlkDiscardRange {
     uint64_t offset; // byte offset relative to disk or partition
     uint64_t length; // byte length to discard
 };
+// A write at this position (aux[1]) by uid 0 opens the disk or partition as an encrypted volume, /dev/mapper/<name>. The payload,
+// in shared memory only, is a BlkCryptMap, the key (AES-XTS, 32 or 64 bytes) and the name. "crypt close <name>" in /dev/blk0.ctl ends it.
+constexpr uint64_t kBlkCrypt = 1ull << 60;
+
+struct BlkCryptMap {
+    uint64_t offset;      // of the data in the disk or partition, in bytes
+    uint64_t size;        // in bytes, 0 = all that follows
+    uint64_t iv;          // number of the first sector, which always counts units of 512 bytes
+    uint32_t sector_size; // 512 to 4096: what is encrypted as one
+    uint32_t flags;       // kCryptDiscards
+    uint32_t key_len, name_len;
+};
+inline constexpr uint32_t kCryptDiscards = 1u << 0; // pass discards on, which shows what is unused
 
 enum SqeFlags : uint8_t {
     kSqeFlagShm       = 1u << 0, // Zero-copy read/write: aux[0] = shm_id, offset = byte offset
@@ -395,7 +424,8 @@ inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNo
 // Stat and Lstat return the mount id and fill FileAttributes. Readlink returns
 // the byte count and raw target. GetLock and SetLock exchange FileLock.
 enum class FileControl : uint32_t {
-    kStat, kLstat, kReadlink, kSetTimes, kChmod, kChown, kSync, kGetLock, kSetLock
+    kStat, kLstat, kReadlink, kSetTimes, kChmod, kChown, kSync, kGetLock, kSetLock,
+    kSymlink // makes the path a symbolic link to the NUL-terminated payload
 };
 struct FileAttributes {
     uint32_t inode, mode, size, blocks, block_size, links, uid, gid;

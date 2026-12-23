@@ -7,6 +7,7 @@
 #include "common/fs_space.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
+#include "common/path_walk.h"
 #include "common/read_all.h"
 #include "common/ring_client.h"
 #include "abi/endian.h"
@@ -1248,16 +1249,58 @@ struct Ext2Fs {
                (rd_le32(sb + ext2::kSbRevLevel) < ext2::kDynamicRev || !(rd_le32(sb + ext2::kSbFeatureIncompat) & ~kKnown));
     }
 
-    // A symlink target may live in a recursive lookup's temporary buffer.
-    struct MissingLeaf {
-        uint32_t parent = 0;
-        char name[256];
-        size_t len = 0;
+    // An inode as a path walk sees it
+    struct Node {
+        uint32_t ino = 0;
+        uint8_t raw[128]{};
+        uint16_t type() const { return rd_le16(raw + ext2::kInoMode) & ext2::kSIfmt; }
     };
+    const char* at = "/"; // mount point
 
-    uint32_t dir_lookup(uint32_t dir_ino, const char* name, size_t nlen, MissingLeaf* missing = nullptr) {
+    Node root() {
+        Node n;
+        if (read_inode(ext2::kRootIno, n.raw)) n.ino = ext2::kRootIno;
+        return n;
+    }
+    const char* mount_point() const { return at; }
+    static bool same(const Node& a, const Node& b) { return a.ino == b.ino; }
+    static bool is_dir(const Node& n) { return n.type() == ext2::kSIfdir; }
+    static bool is_link(const Node& n) { return n.type() == ext2::kSIflnk; }
+
+    static usr::Owner owner(const uint8_t raw[128]) {
+        return {rd_le16(raw + ext2::kInoUid) | static_cast<uint32_t>(rd_le16(raw + ext2::kInoUidHigh)) << 16,
+                rd_le16(raw + ext2::kInoGid) | static_cast<uint32_t>(rd_le16(raw + ext2::kInoGidHigh)) << 16,
+                static_cast<uint16_t>(rd_le16(raw + ext2::kInoMode) & 07777u)};
+    }
+    static usr::Owner owner(const Node& n) { return owner(n.raw); }
+
+    // Keeps the type.
+    static void set_owner(uint8_t raw[128], const usr::Owner& f) {
+        wr_le16(raw + ext2::kInoMode, static_cast<uint16_t>((rd_le16(raw + ext2::kInoMode) & ext2::kSIfmt) | f.mode));
+        wr_le16(raw + ext2::kInoUid, static_cast<uint16_t>(f.uid));
+        wr_le16(raw + ext2::kInoUidHigh, static_cast<uint16_t>(f.uid >> 16));
+        wr_le16(raw + ext2::kInoGid, static_cast<uint16_t>(f.gid));
+        wr_le16(raw + ext2::kInoGidHigh, static_cast<uint16_t>(f.gid >> 16));
+    }
+
+    int32_t lookup(const Node& dir, const char* name, size_t len, Node& out) {
+        bool complete = true;
+        out.ino = dir_lookup(dir.ino, name, len, &complete);
+        if (out.ino != 0) return read_inode(out.ino, out.raw) ? abi::kErrOk : abi::kErrIo;
+        return complete ? abi::kErrNoEnt : abi::kErrIo; // only a complete search authorizes a new entry
+    }
+
+    bool read_link(const Node& n, usr::Vec<char>& out) {
+        return out.resize(rd_le32(n.raw + ext2::kInoSize)) && !out.empty() &&
+               read_link(n.raw, out.data(), static_cast<uint32_t>(out.size())) == static_cast<int32_t>(out.size());
+    }
+
+    uint32_t dir_lookup(uint32_t dir_ino, const char* name, size_t nlen, bool* complete = nullptr) {
         uint8_t ino_raw[128];
-        if (!read_inode(dir_ino, ino_raw)) return 0;
+        if (!read_inode(dir_ino, ino_raw)) {
+            if (complete) *complete = false;
+            return 0;
+        }
         if ((rd_le16(ino_raw + ext2::kInoMode) & ext2::kSIfmt) != ext2::kSIfdir) return 0;
         const uint32_t dsize = rd_le32(ino_raw + ext2::kInoSize);
         const uint32_t nblks = (dsize + block_size - 1) / block_size;
@@ -1265,7 +1308,7 @@ struct Ext2Fs {
         for (uint32_t b = 0; b < nblks; ++b) {
             uint32_t phys;
             if (!get_inode_block(ino_raw, b, phys) || phys == 0 || !read_block(phys, dbuf)) {
-                missing = nullptr;
+                if (complete) *complete = false;
                 continue;
             }
             uint32_t off = 0;
@@ -1283,13 +1326,7 @@ struct Ext2Fs {
                 }
                 off += rec_len;
             }
-            if (off != block_size) missing = nullptr;
-        }
-        // Only a complete directory search can authorize a new entry.
-        if (missing && nlen <= sizeof(missing->name)) {
-            missing->parent = dir_ino;
-            missing->len = nlen;
-            for (size_t i = 0; i < nlen; ++i) missing->name[i] = name[i];
+            if (off != block_size && complete) *complete = false;
         }
         return 0;
     }
@@ -1493,40 +1530,6 @@ struct Ext2Fs {
             copied += chunk;
         }
         return static_cast<int32_t>(copied);
-    }
-
-    uint32_t resolve_path(const char* rel, size_t rlen, bool follow_final = true,
-                          MissingLeaf* missing = nullptr, uint32_t start_ino = ext2::kRootIno, int depth = 0) {
-        if (depth > 8) return 0;
-        uint32_t cur = start_ino;
-        size_t p = 0;
-        while (p < rlen) {
-            while (p < rlen && rel[p] == '/') ++p;
-            if (p >= rlen) break;
-            size_t start = p;
-            while (p < rlen && rel[p] != '/') ++p;
-            const uint32_t parent = cur;
-            // Follow final links to their creation site, never create an intermediate component.
-            MissingLeaf* leaf = p == rlen ? missing : nullptr;
-            cur = dir_lookup(parent, rel + start, p - start, leaf);
-            if (cur == 0) return 0;
-            uint8_t sraw[128];
-            if ((p < rlen || follow_final) && read_inode(cur, sraw) && (rd_le16(sraw + ext2::kInoMode) & ext2::kSIfmt) == ext2::kSIflnk) {
-                char target[512];
-                const int32_t tlen = read_link(sraw, target, sizeof(target));
-                if (tlen <= 0 || static_cast<uint32_t>(tlen) >= sizeof(target)) return 0;
-                const char* tp = target;
-                size_t tl = static_cast<size_t>(tlen);
-                const uint32_t target_root = tp[0] == '/' ? ext2::kRootIno : parent;
-                if (usr::starts_with(tp, tl, "/ext2") && (tl == 5 || tp[5] == '/')) {
-                    tp += 5;
-                    tl -= 5;
-                }
-                cur = resolve_path(tp, tl, true, leaf, target_root, depth + 1);
-                if (cur == 0) return 0;
-            }
-        }
-        return cur;
     }
 
     int32_t write_file(uint32_t ino, uint8_t ino_raw[128], uint32_t foff, const char* src, size_t wlen) {
@@ -1859,27 +1862,6 @@ struct Ext2Fs {
         return ok;
     }
 
-    bool resolve_parent(const char* rel, size_t rlen, uint32_t* parent_ino,
-                        const char** leaf, size_t* leaf_len) {
-        while (rlen > 0 && rel[rlen - 1] == '/') --rlen;
-        if (rlen == 0) return false;
-        size_t last_slash = rlen;
-        for (size_t i = 0; i < rlen; ++i) {
-            if (rel[i] == '/') last_slash = i;
-        }
-        if (last_slash == rlen) {
-            *parent_ino = ext2::kRootIno;
-            *leaf = rel;
-            *leaf_len = rlen;
-            return true;
-        }
-        *parent_ino = resolve_path(rel, last_slash);
-        if (*parent_ino == 0) return false;
-        *leaf = rel + last_slash + 1;
-        *leaf_len = rlen - last_slash - 1;
-        return *leaf_len > 0;
-    }
-
     void format_mem_fallback() {
         bool fresh = false;
         if (!g_mem_disk) {
@@ -2187,23 +2169,124 @@ int32_t record_lock(Locks& locks, uint32_t ino, uint32_t pid, abi::FileLock& q, 
     return 0;
 }
 
+using Walked = usr::Walked<Ext2Fs::Node>;
+
+int32_t walk(Ext2Fs& fs, const usr::Client& who, const usr::IpcPathView& path, bool follow_last, Walked& at) {
+    return path.ok() ? usr::walk(fs, who, path.data(), path.len(), follow_last, at) : static_cast<int32_t>(abi::kErrInval);
+}
+
+// Adds a file, or a symbolic link to target, where walk() found nothing; at.node is the new inode.
+int32_t make_node(Ext2Fs& fs, abi::IoRing& ring, const usr::Client& who, Walked& at, uint16_t mode,
+                  const char* target = nullptr, uint32_t target_len = 0) {
+    if (!fs.begin_write()) return abi::kErrPerm;
+    if (target_len >= fs.block_size) return abi::kErrInval;
+    const uint32_t ino = fs.alloc_inode();
+    if (ino == 0) return abi::kErrNoMem;
+    uint8_t* const raw = at.node.raw;
+    __builtin_memset(raw, 0, sizeof(at.node.raw));
+    const uint32_t now = read_rtc_epoch(ring);
+    wr_le16(raw + ext2::kInoMode, mode & ext2::kSIfmt);
+    Ext2Fs::set_owner(raw, who.creates(Ext2Fs::owner(at.dir), mode & 07777u, false));
+    wr_le32(raw + ext2::kInoAtime, now);
+    wr_le32(raw + ext2::kInoCtime, now);
+    wr_le32(raw + ext2::kInoMtime, now);
+    wr_le16(raw + ext2::kInoLinksCount, 1u);
+    bool ok = true;
+    uint32_t phys = 0;
+    if (!target) {
+        if (fs.is_ext4) Ext2Fs::ext4_init_inode_extents(raw);
+    } else {
+        wr_le32(raw + ext2::kInoSize, target_len);
+        if (target_len <= ext2::kFastSymlinkMax) {
+            __builtin_memcpy(raw + ext2::kInoBlock, target, target_len);
+        } else {
+            static uint8_t block[4096];
+            phys = fs.alloc_block();
+            __builtin_memset(block, 0, fs.block_size);
+            __builtin_memcpy(block, target, target_len);
+            ok = phys != 0 && fs.write_block(phys, block);
+            wr_le32(raw + ext2::kInoBlocks, fs.sec_per_blk);
+            if (fs.is_ext4) {
+                Ext2Fs::ext4_init_inode_extents(raw);
+                ok = ok && fs.set_inode_block(ino, raw, 0, phys);
+            } else {
+                wr_le32(raw + ext2::kInoBlock, phys);
+            }
+        }
+    }
+    if (ok && fs.write_inode(ino, raw) &&
+        fs.dir_add_entry(at.dir.ino, ino, at.name, at.len, target ? ext2::kFtSymlink : ext2::kFtRegFile)) {
+        at.node.ino = ino;
+        return abi::kErrOk;
+    }
+    if (phys != 0) fs.free_block(phys);
+    fs.free_inode(ino);
+    return abi::kErrNoMem;
+}
+
+int32_t open_file(Ext2Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const usr::IpcPathView pv(ring, msg);
+    if (!pv.ok()) return abi::kErrInval;
+    const auto flags = static_cast<uint32_t>(msg.file_offset);
+    const bool ctl = usr::str_eq(pv.data(), pv.len(), ".ctl");
+    if (usr::is_fs_space(pv)) return usr::open_fs_space(msg.file_offset);
+    if (ctl || usr::str_eq(pv.data(), pv.len(), ".statfs"))
+        return abi::must_create(flags) ? abi::kErrExists : static_cast<int32_t>(ctl ? kCtlFid : kStatFsFid);
+    const usr::Client who(ring, msg);
+    Walked at;
+    const int32_t found = walk(fs, who, pv, !abi::must_create(flags), at);
+    int32_t status = usr::may_open(fs, who, found, at, flags);
+    if (status == abi::kErrOk && found < 0)
+        status = make_node(fs, ring, who, at, ext2::kSIfreg | abi::creation_mode(flags, 0644u));
+    if (status < 0) return status;
+    if (found == abi::kErrOk && (flags & (abi::kOpenWrite | abi::kOpenTrunc)) != 0) {
+        if (!fs.begin_write()) return abi::kErrPerm;
+        // O_TRUNC on existing regular file: free data blocks and reset size to 0.
+        if ((flags & abi::kOpenTrunc) != 0 && at.node.type() == ext2::kSIfreg) {
+            const uint64_t old = rd_le32(at.node.raw + ext2::kInoSize);
+            const uint64_t zlen = (old + fs.page_size - 1u) & ~(static_cast<uint64_t>(fs.page_size) - 1u);
+            fs.mapped_io(at.node.ino, 0, static_cast<size_t>(zlen), nullptr, nullptr);
+            fs.free_inode_blocks(at.node.raw);
+            fs.settle_released(fs.write_inode(at.node.ino, at.node.raw));
+        }
+    }
+    const int32_t slot = g_fids.free_slot();
+    if (slot < 0) return abi::kErrNoMem;
+    g_fids[slot].used = true;
+    g_fids[slot].readable = (flags & abi::kOpenRead) != 0;
+    g_fids[slot].writable = (flags & abi::kOpenWrite) != 0;
+    g_fids[slot].ino = at.node.ino;
+    g_fids[slot].next_off = 0;
+    g_fids[slot].deleted = false;
+    return slot + 1; // 1-based fid
+}
+
 int32_t file_control(Ext2Fs& fs, Locks& locks, abi::IoRing& ring, const abi::IpcMsg& msg) {
     using Op = abi::FileControl;
     const auto op = static_cast<Op>(static_cast<uint32_t>(msg.file_offset));
     const uint32_t id = static_cast<uint32_t>(msg.file_offset >> 32);
     char* page = usr::map_client_shm<kExt2ClientWindow>(ring, id, 0, 4096);
     if (!page) return abi::kErrInval;
+    const usr::Client who(ring, msg);
     uint32_t ino;
     if (msg.fid) {
         if (msg.fid == kCtlFid || msg.fid == kStatFsFid || msg.fid == usr::kFsSpaceFid) return abi::kErrNotImpl;
         if (!g_fids.open(msg.fid)) return abi::kErrBadFd;
         ino = g_fids[msg.fid - 1].ino;
     } else {
-        if (op != Op::kStat && op != Op::kLstat && op != Op::kReadlink && op != Op::kSetTimes) return abi::kErrInval;
-        usr::IpcPathView path(ring, msg);
-        if (!path.ok()) return abi::kErrInval;
-        ino = fs.resolve_path(path.data(), path.len(), op != Op::kLstat && op != Op::kReadlink);
-        if (!ino) return abi::kErrNoEnt;
+        if (op == Op::kSync || op == Op::kGetLock || op == Op::kSetLock) return abi::kErrInval;
+        const usr::IpcPathView path(ring, msg);
+        Walked at;
+        if (op == Op::kSymlink) {
+            size_t len = 0;
+            while (len < 4096 && page[len]) ++len;
+            const int32_t status = usr::may_create(fs, who, walk(fs, who, path, false, at), at);
+            return status < 0 ? status : len == 0 || len == 4096 ? abi::kErrInval
+                : make_node(fs, ring, who, at, ext2::kSIflnk | 0777u, page, static_cast<uint32_t>(len));
+        }
+        const int32_t status = walk(fs, who, path, op != Op::kLstat && op != Op::kReadlink, at);
+        if (status < 0) return status;
+        ino = at.node.ino;
     }
     if (op == Op::kSync) return fs.fsync_all(ino) ? 0 : abi::kErrIo;
     if (op == Op::kGetLock || op == Op::kSetLock) {
@@ -2219,34 +2302,24 @@ int32_t file_control(Ext2Fs& fs, Locks& locks, abi::IoRing& ring, const abi::Ipc
     uint8_t raw[128];
     if (!fs.read_inode(ino, raw)) return abi::kErrIo;
     const uint16_t mode = rd_le16(raw + ext2::kInoMode);
-    const uint16_t uid = rd_le16(raw + ext2::kInoUid), gid = rd_le16(raw + ext2::kInoGid);
+    usr::Owner f = Ext2Fs::owner(raw);
     if (op == Op::kReadlink) return fs.read_link(raw, page, 4096);
     if (op == Op::kStat || op == Op::kLstat) {
         const abi::FileAttributes a{ino, mode, rd_le32(raw + ext2::kInoSize), rd_le32(raw + ext2::kInoBlocks),
-            fs.block_size, rd_le16(raw + ext2::kInoLinksCount), uid, gid,
+            fs.block_size, rd_le16(raw + ext2::kInoLinksCount), f.uid, f.gid,
             rd_le32(raw + ext2::kInoAtime), rd_le32(raw + ext2::kInoMtime), rd_le32(raw + ext2::kInoCtime)};
         __builtin_memcpy(page, &a, sizeof(a));
         return 0;
     }
-    if (msg.client_uid && msg.client_uid != uid) return abi::kErrPerm;
     abi::FileAttributes a;
     __builtin_memcpy(&a, page, sizeof(a));
-    if (op == Op::kChmod) {
-        uint16_t perm = static_cast<uint16_t>(a.mode & 07777u);
-        if (msg.client_uid && gid != msg.client_gid) perm &= ~02000u;
-        wr_le16(raw + ext2::kInoMode, (mode & ext2::kSIfmt) | perm);
-    } else if (op == Op::kChown) {
-        if (a.uid == UINT32_MAX) a.uid = uid;
-        if (a.gid == UINT32_MAX) a.gid = gid;
-        if (a.uid > UINT16_MAX || a.gid > UINT16_MAX) return abi::kErrInval;
-        if (msg.client_uid && (a.uid != uid || (a.gid != gid && a.gid != msg.client_gid))) return abi::kErrPerm;
-        wr_le16(raw + ext2::kInoUid, a.uid);
-        wr_le16(raw + ext2::kInoGid, a.gid);
-        if (a.uid != uid || a.gid != gid) wr_le16(raw + ext2::kInoMode, mode & ~06000u);
-    } else if (op == Op::kSetTimes) {
+    const int32_t status = who.change(f, op, a);
+    if (status < 0) return status;
+    Ext2Fs::set_owner(raw, f);
+    if (op == Op::kSetTimes) {
         wr_le32(raw + ext2::kInoAtime, a.atime);
         wr_le32(raw + ext2::kInoMtime, a.mtime);
-    } else return abi::kErrInval;
+    }
     if (!fs.begin_write()) return abi::kErrPerm;
     wr_le32(raw + ext2::kInoCtime, read_rtc_epoch(ring));
     return fs.write_inode(ino, raw) ? 0 : abi::kErrIo;
@@ -2281,10 +2354,75 @@ void close_file(Ext2Fs& fs, uint32_t fid) {
     }
 }
 
-bool is_dot_or_dotdot(const char* s, size_t n) {
-    return (n == 1 && s[0] == '.') || (n == 2 && s[0] == '.' && s[1] == '.');
+// "symlink <link> <target>", "link <file> <new name>", "chmod <octal> <file>" and "touch <file>" from .ctl
+int32_t ctl_change(Ext2Fs& fs, abi::IoRing& ring, const usr::Client& who, const char* cmd, size_t clen) {
+    const char* const end = cmd + clen;
+    const char* p = cmd;
+    auto word = [&](const char*& w) {
+        while (p < end && *p == ' ') ++p;
+        w = p;
+        while (p < end && *p != ' ') ++p;
+        return static_cast<size_t>(p - w);
+    };
+    const char *verb, *first;
+    const size_t verb_len = word(verb), first_len = word(first);
+    while (p < end && *p == ' ') ++p;
+    const size_t rest = static_cast<size_t>(end - p);
+    Walked at;
+    if (first_len == 0) return abi::kErrInval;
+    if (usr::str_eq(verb, verb_len, "symlink")) {
+        if (rest == 0) return abi::kErrInval;
+        const int32_t status = usr::may_create(fs, who, usr::walk(fs, who, first, first_len, false, at), at);
+        return status < 0 ? status : make_node(fs, ring, who, at, ext2::kSIflnk | 0777u, p, static_cast<uint32_t>(rest));
+    }
+    if (usr::str_eq(verb, verb_len, "link")) {
+        Walked to;
+        int32_t status = usr::walk(fs, who, first, first_len, false, at);
+        if (status == abi::kErrOk) status = rest ? usr::may_create(fs, who, usr::walk(fs, who, p, rest, false, to), to) : abi::kErrInval;
+        if (status < 0) return status;
+        if (Ext2Fs::is_dir(at.node)) return abi::kErrInval;
+        // A link keeps a file and its blocks alive, so it takes more than being able to name it.
+        const usr::Owner f = Ext2Fs::owner(at.node);
+        if (!who.owns(f) && (at.node.type() != ext2::kSIfreg || (f.mode & 06000u) != 0 || !who.may(f, usr::kMayRead | usr::kMayWrite)))
+            return abi::kErrPerm;
+        uint8_t* const raw = at.node.raw;
+        if (!fs.dir_add_entry(to.dir.ino, at.node.ino, to.name, to.len, Ext2Fs::is_link(at.node) ? ext2::kFtSymlink : ext2::kFtRegFile))
+            return abi::kErrNoMem;
+        wr_le16(raw + ext2::kInoLinksCount, static_cast<uint16_t>(rd_le16(raw + ext2::kInoLinksCount) + 1u));
+        wr_le32(raw + ext2::kInoCtime, read_rtc_epoch(ring));
+        return fs.write_inode(at.node.ino, raw) ? abi::kErrOk : abi::kErrIo;
+    }
+    abi::FileAttributes a{};
+    auto op = abi::FileControl::kSetTimes;
+    if (usr::str_eq(verb, verb_len, "chmod")) {
+        for (size_t i = 0; i < first_len; ++i) {
+            if (first[i] < '0' || first[i] > '7') return abi::kErrInval;
+            a.mode = (a.mode << 3 | static_cast<uint32_t>(first[i] - '0')) & 07777u;
+        }
+        if (rest == 0) return abi::kErrInval;
+        op = abi::FileControl::kChmod;
+    } else if (!usr::str_eq(verb, verb_len, "touch")) {
+        return abi::kErrInval;
+    }
+    const bool touch = op == abi::FileControl::kSetTimes;
+    const int32_t found = usr::walk(fs, who, touch ? first : p, touch ? static_cast<size_t>(end - first) : rest, true, at);
+    if (touch && found == abi::kErrNoEnt) {
+        const int32_t status = usr::may_create(fs, who, found, at);
+        return status < 0 ? status : make_node(fs, ring, who, at, ext2::kSIfreg | 0644u);
+    }
+    if (found < 0) return found;
+    usr::Owner f = Ext2Fs::owner(at.node);
+    const int32_t status = who.change(f, op, a);
+    if (status < 0) return status;
+    const uint32_t now = read_rtc_epoch(ring);
+    Ext2Fs::set_owner(at.node.raw, f);
+    wr_le32(at.node.raw + ext2::kInoCtime, now);
+    if (touch) {
+        wr_le32(at.node.raw + ext2::kInoAtime, now);
+        wr_le32(at.node.raw + ext2::kInoMtime, now);
+    }
+    return fs.write_inode(at.node.ino, at.node.raw) ? abi::kErrOk : abi::kErrIo;
 }
-
 
 } // namespace
 
@@ -2310,6 +2448,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     fs.ring = &ring;
     fs.blk_fd = blk_fd;
     fs.is_root = args.root;
+    fs.at = at;
     fs.shm_id = static_cast<uint32_t>(shm_id);
     fs.shm_buf = shm_buf;
     fs.run_shm_id = run_ok ? static_cast<uint32_t>(run_shm_id) : 0u;
@@ -2372,94 +2511,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             fs.flush_pages(true);
             continue;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
-            usr::IpcPathView pv(ring, msg);
-            if (!pv.ok()) {
-                reply_status = abi::kErrInval;
-                goto send_reply;
-            }
-            const char* rel = pv.data();
-            const size_t rlen = pv.len();
-            const bool exclusive = abi::must_create(msg.file_offset);
-            if (usr::is_fs_space(pv)) {
-                reply_status = usr::open_fs_space(msg.file_offset);
-            } else if (exclusive && fs.resolve_path(rel, rlen, false) != 0) {
-                reply_status = abi::kErrExists;
-            } else if (usr::str_eq(rel, rlen, ".ctl")) {
-                reply_status = exclusive ? abi::kErrExists : static_cast<int32_t>(kCtlFid);
-            } else if (usr::str_eq(rel, rlen, ".statfs")) {
-                reply_status = exclusive ? abi::kErrExists : static_cast<int32_t>(kStatFsFid);
-            } else {
-                Ext2Fs::MissingLeaf missing;
-                const bool create = (msg.file_offset & abi::kOpenCreate) != 0;
-                uint32_t ino = fs.resolve_path(rel, rlen, true, create ? &missing : nullptr);
-                if (((msg.file_offset & abi::kOpenWrite) != 0 ? ino != 0 || create : ino == 0 && create) && !fs.begin_write()) {
-                    reply_status = abi::kErrPerm;
-                    goto send_reply;
-                }
-                const bool existed = (ino != 0);
-                if (ino == 0 && missing.parent != 0) {
-                    const uint32_t nino = fs.alloc_inode();
-                    if (nino != 0) {
-                        uint8_t raw[128]{};
-                        const uint32_t now = read_rtc_epoch(ring);
-                        wr_le16(raw + ext2::kInoMode, ext2::kSIfreg | abi::creation_mode(msg.file_offset, 0644u));
-                        wr_le16(raw + ext2::kInoUid, msg.client_uid);
-                        wr_le16(raw + ext2::kInoGid, msg.client_gid);
-                        wr_le32(raw + ext2::kInoAtime, now);     // i_atime
-                        wr_le32(raw + ext2::kInoCtime, now);    // i_ctime
-                        wr_le32(raw + ext2::kInoMtime, now);    // i_mtime
-                        wr_le16(raw + ext2::kInoLinksCount, 1u);     // i_links_count = 1
-                        if (fs.is_ext4) Ext2Fs::ext4_init_inode_extents(raw);
-                        if (fs.write_inode(nino, raw) &&
-                            fs.dir_add_entry(missing.parent, nino, missing.name, missing.len, ext2::kFtRegFile)) {
-                            ino = nino;
-                        } else {
-                            fs.free_inode(nino);
-                        }
-                    }
-                }
-                if (ino == 0) {
-                    reply_status = abi::kErrNoEnt;
-                } else {
-                    bool perm_ok = true;
-                    if (existed && (msg.file_offset & abi::kOpenWrite) != 0) {
-                        uint8_t praw[128];
-                        if (fs.read_inode(ino, praw)) {
-                            const uint16_t pmode = rd_le16(praw + ext2::kInoMode);
-                            if ((pmode & ext2::kSIfmt) == ext2::kSIfreg && (pmode & 0222u) == 0u) {
-                                perm_ok = false;
-                            }
-                        }
-                    }
-                    if (!perm_ok) {
-                        reply_status = abi::kErrPerm;
-                    } else {
-                        // O_TRUNC on existing regular file: free data blocks and reset size to 0.
-                        if ((msg.file_offset & abi::kOpenTrunc) != 0 && (msg.file_offset & abi::kOpenWrite) != 0) {
-                            uint8_t traw[128];
-                            if (fs.read_inode(ino, traw) && (rd_le16(traw + ext2::kInoMode) & ext2::kSIfmt) == ext2::kSIfreg) {
-                                const uint64_t old = rd_le32(traw + ext2::kInoSize);
-                                const uint64_t zlen = (old + fs.page_size - 1u) & ~(static_cast<uint64_t>(fs.page_size) - 1u);
-                                fs.mapped_io(ino, 0, static_cast<size_t>(zlen), nullptr, nullptr);
-                                fs.free_inode_blocks(traw);
-                                fs.settle_released(fs.write_inode(ino, traw));
-                            }
-                        }
-                        const int32_t slot = g_fids.free_slot();
-                        if (slot < 0) {
-                            reply_status = abi::kErrNoMem;
-                        } else {
-                            g_fids[slot].used = true;
-                            g_fids[slot].readable = (msg.file_offset & abi::kOpenRead) != 0;
-                            g_fids[slot].writable = (msg.file_offset & abi::kOpenWrite) != 0;
-                            g_fids[slot].ino = ino;
-                            g_fids[slot].next_off = 0;
-                            g_fids[slot].deleted = false;
-                            reply_status = slot + 1; // 1-based fid
-                        }
-                    }
-                }
-            }
+            reply_status = open_file(fs, ring, msg);
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             const uint32_t fid = msg.fid;
             if (msg.shm_id == 0 || !client_page) {
@@ -2580,6 +2632,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 bool perm_denied = false;
                 bool io_error = false;
                 bool busy = false;
+                const usr::Client who(ring, msg);
                 if (usr::starts_with(cmd, clen, "sync")) {
                     ok_ctl = fs.fsync_all();
                     io_error = !ok_ctl;
@@ -2591,178 +2644,34 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     else if (in_use) busy = true;
                     else ending = ok_ctl = fs.fsync_all(), io_error = !ok_ctl;
                 } else if (usr::starts_with(cmd, clen, "readlink ")) {
-                    const uint32_t ino = fs.resolve_path(cmd + 9, clen - 9, false);
-                    uint8_t raw[128];
-                    if (ino && fs.read_inode(ino, raw) && rd_le32(raw + ext2::kInoSize) < sizeof(g_ctl_resp)) {
-                        const int32_t n = fs.read_link(raw, g_ctl_resp, sizeof(g_ctl_resp) - 1);
+                    Walked at;
+                    if (usr::walk(fs, who, cmd + 9, clen - 9, false, at) == abi::kErrOk &&
+                        rd_le32(at.node.raw + ext2::kInoSize) < sizeof(g_ctl_resp)) {
+                        const int32_t n = fs.read_link(at.node.raw, g_ctl_resp, sizeof(g_ctl_resp) - 1);
                         if (n > 0) {
                             g_ctl_resp[n] = '\0';
                             ok_ctl = custom_resp = true;
                         }
                     }
-                } else if (!usr::starts_with(cmd, clen, "stat ") && !fs.begin_write()) { // the others below change something
-                    perm_denied = true;
-                } else if (usr::starts_with(cmd, clen, "symlink ")) {
-                    if (msg.client_uid != 0) {
-                        perm_denied = true;
-                    } else {
-                    const char* p = cmd + 8;
-                    const char* sp = p;
-                    while (*sp && *sp != ' ') ++sp;
-                    if (*sp == ' ' && sp[1] != '\0') {
-                        const size_t llen = static_cast<size_t>(sp - p);
-                        const char* tgt = sp + 1;
-                        const size_t tlen = usr::cstr_len(tgt);
-                        uint32_t parent_ino = 0;
-                        const char* leaf = nullptr;
-                        size_t leaf_len = 0;
-                        if (tlen > 0 && fs.resolve_parent(p, llen, &parent_ino, &leaf, &leaf_len) &&
-                            fs.dir_lookup(parent_ino, leaf, leaf_len) == 0) {
-                            const uint32_t nino = fs.alloc_inode();
-                            if (nino != 0) {
-                                uint8_t raw[128]{};
-                                const uint32_t now = read_rtc_epoch(ring);
-                                wr_le16(raw + ext2::kInoMode, ext2::kSIflnk | 0777);
-                                wr_le32(raw + ext2::kInoSize, static_cast<uint32_t>(tlen));
-                                wr_le32(raw + ext2::kInoAtime, now);
-                                wr_le32(raw + ext2::kInoCtime, now);
-                                wr_le32(raw + ext2::kInoMtime, now);
-                                wr_le16(raw + ext2::kInoLinksCount, 1u);
-                                bool data_ok = true;
-                                if (tlen <= ext2::kFastSymlinkMax) {
-                                    for (size_t k = 0; k < tlen; ++k) raw[40 + k] = static_cast<uint8_t>(tgt[k]);
-                                } else {
-                                    const uint32_t blk = fs.alloc_block();
-                                    if (blk == 0) {
-                                        data_ok = false;
-                                    } else {
-                                        static uint8_t sblk[4096];
-                                        for (uint32_t k = 0; k < fs.block_size; ++k) sblk[k] = 0;
-                                        for (size_t k = 0; k < tlen && k < fs.block_size; ++k) sblk[k] = static_cast<uint8_t>(tgt[k]);
-                                        data_ok = fs.write_block(blk, sblk);
-                                        wr_le32(raw + ext2::kInoBlocks, fs.sec_per_blk);
-                                        wr_le32(raw + ext2::kInoBlock, blk);
-                                    }
-                                }
-                                if (data_ok && fs.write_inode(nino, raw) &&
-                                    fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, ext2::kFtSymlink)) {
-                                    ok_ctl = true;
-                                } else {
-                                    fs.free_inode(nino);
-                                }
-                            }
-                        }
-                    }
-                    }
-                } else if (usr::starts_with(cmd, clen, "chmod ")) {
-                    if (msg.client_uid != 0) {
-                        perm_denied = true;
-                    } else {
-                    const char* p = cmd + 6;
-                    uint16_t perm = 0;
-                    while (*p >= '0' && *p <= '7') {
-                        perm = static_cast<uint16_t>((perm << 3) | static_cast<uint16_t>(*p - '0'));
-                        ++p;
-                    }
-                    while (*p == ' ') ++p;
-                    if (*p != '\0') {
-                        const uint32_t ino = fs.resolve_path(p, usr::cstr_len(p));
-                        uint8_t raw[128];
-                        if (ino != 0 && fs.read_inode(ino, raw)) {
-                            const uint16_t cur_mode = rd_le16(raw + ext2::kInoMode);
-                            wr_le16(raw + ext2::kInoMode, static_cast<uint16_t>((cur_mode & ext2::kSIfmt) | (perm & 0x0FFFu)));
-                            wr_le32(raw + ext2::kInoCtime, read_rtc_epoch(ring));
-                            ok_ctl = fs.write_inode(ino, raw);
-                        }
-                    }
-                    }
-                } else if (usr::starts_with(cmd, clen, "touch ")) {
-                    if (msg.client_uid != 0) {
-                        perm_denied = true;
-                    } else {
-                    const char* p = cmd + 6;
-                    while (*p == ' ') ++p;
-                    if (*p != '\0') {
-                        const size_t plen = usr::cstr_len(p);
-                        Ext2Fs::MissingLeaf missing;
-                        const uint32_t ino = fs.resolve_path(p, plen, true, &missing);
-                        const uint32_t now = read_rtc_epoch(ring);
-                        if (ino == 0 && missing.parent != 0) {
-                            const uint32_t nino = fs.alloc_inode();
-                            if (nino != 0) {
-                                uint8_t raw[128]{};
-                                wr_le16(raw + ext2::kInoMode, ext2::kSIfreg | 0644);
-                                wr_le32(raw + ext2::kInoAtime, now);
-                                wr_le32(raw + ext2::kInoCtime, now);
-                                wr_le32(raw + ext2::kInoMtime, now);
-                                wr_le16(raw + ext2::kInoLinksCount, 1u);
-                                if (fs.write_inode(nino, raw) &&
-                                    fs.dir_add_entry(missing.parent, nino, missing.name, missing.len, ext2::kFtRegFile)) {
-                                    ok_ctl = true;
-                                } else {
-                                    fs.free_inode(nino);
-                                }
-                            }
-                        } else if (ino != 0) {
-                            uint8_t raw[128];
-                            if (fs.read_inode(ino, raw)) {
-                                wr_le32(raw + ext2::kInoAtime, now);
-                                wr_le32(raw + ext2::kInoCtime, now);
-                                wr_le32(raw + ext2::kInoMtime, now);
-                                ok_ctl = fs.write_inode(ino, raw);
-                            }
-                        }
-                    }
-                    }
-                } else if (usr::starts_with(cmd, clen, "link ")) {
-                    if (msg.client_uid != 0) {
-                        perm_denied = true;
-                    } else {
-                    const char* p = cmd + 5;
-                    while (*p == ' ') ++p;
-                    const char* sp = p;
-                    while (*sp && *sp != ' ') ++sp;
-                    if (*sp == ' ' && sp[1] != '\0') {
-                        const size_t slen = static_cast<size_t>(sp - p);
-                        const char* dst = sp + 1;
-                        while (*dst == ' ') ++dst;
-                        const size_t dlen = usr::cstr_len(dst);
-                        const uint32_t sino = fs.resolve_path(p, slen);
-                        uint32_t dp = 0;
-                        const char* dleaf = nullptr;
-                        size_t dleaf_len = 0;
-                        uint8_t sraw[128];
-                        if (sino != 0 && dlen > 0 && fs.read_inode(sino, sraw) &&
-                            (rd_le16(sraw + ext2::kInoMode) & ext2::kSIfmt) != ext2::kSIfdir &&
-                            fs.resolve_parent(dst, dlen, &dp, &dleaf, &dleaf_len) &&
-                            fs.dir_lookup(dp, dleaf, dleaf_len) == 0) {
-                            const uint8_t ft = ((rd_le16(sraw + ext2::kInoMode) & ext2::kSIfmt) == ext2::kSIflnk) ? ext2::kFtSymlink : ext2::kFtRegFile;
-                            if (fs.dir_add_entry(dp, sino, dleaf, dleaf_len, ft)) {
-                                wr_le16(sraw + ext2::kInoLinksCount, static_cast<uint16_t>(rd_le16(sraw + ext2::kInoLinksCount) + 1u));
-                                wr_le32(sraw + ext2::kInoCtime, read_rtc_epoch(ring));
-                                ok_ctl = fs.write_inode(sino, sraw);
-                            }
-                        }
-                    }
-                    }
                 } else if (usr::starts_with(cmd, clen, "stat ")) {
                     const char* p = cmd + 5;
                     while (*p == ' ') ++p;
-                    if (*p != '\0') {
-                        const uint32_t ino = fs.resolve_path(p, usr::cstr_len(p));
-                        uint8_t raw[128];
-                        if (ino != 0 && fs.read_inode(ino, raw)) {
-                            const uint16_t mode = rd_le16(raw + ext2::kInoMode) & 0x0FFFu;
-                            const uint32_t size = rd_le32(raw + ext2::kInoSize);
-                            const uint32_t mtime = rd_le32(raw + ext2::kInoMtime);
-                            const uint16_t nlink = rd_le16(raw + ext2::kInoLinksCount);
-                            (void)usr::fmt_buf(g_ctl_resp, "mode=0%u%u%u%u ino=%u nlink=%u size=%u mtime=%u\n",
-                                               (mode >> 9) & 7u, (mode >> 6) & 7u, (mode >> 3) & 7u, mode & 7u,
-                                               ino, static_cast<unsigned>(nlink), size, mtime);
-                            ok_ctl = true;
-                            custom_resp = true;
-                        }
+                    Walked at;
+                    if (*p != '\0' && usr::walk(fs, who, p, usr::cstr_len(p), true, at) == abi::kErrOk) {
+                        const uint8_t* const raw = at.node.raw;
+                        const uint16_t mode = rd_le16(raw + ext2::kInoMode) & 0x0FFFu;
+                        (void)usr::fmt_buf(g_ctl_resp, "mode=0%u%u%u%u ino=%u nlink=%u size=%u mtime=%u\n",
+                                           (mode >> 9) & 7u, (mode >> 6) & 7u, (mode >> 3) & 7u, mode & 7u, at.node.ino,
+                                           static_cast<unsigned>(rd_le16(raw + ext2::kInoLinksCount)),
+                                           rd_le32(raw + ext2::kInoSize), rd_le32(raw + ext2::kInoMtime));
+                        ok_ctl = custom_resp = true;
                     }
+                } else if (!fs.begin_write()) { // the others below change something
+                    perm_denied = true;
+                } else {
+                    const int32_t status = ctl_change(fs, ring, who, cmd, clen);
+                    ok_ctl = status == abi::kErrOk;
+                    perm_denied = status == abi::kErrPerm;
                 }
                 if (!custom_resp) {
                     g_ctl_resp[0] = ok_ctl ? 'o' : 'e';
@@ -2810,17 +2719,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (op == static_cast<uint32_t>(abi::OpCode::kClose)) close_file(fs, fid);
             if (use_last_fid && ch) ch->fid = 0;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
-            usr::IpcPathView pv(ring, msg);
-            uint32_t parent_ino = 0;
-            const char* leaf = nullptr;
-            size_t leaf_len = 0;
-            if (!pv.ok()) {
-                reply_status = abi::kErrInval;
-            } else if (!fs.resolve_parent(pv.data(), pv.len(), &parent_ino, &leaf, &leaf_len)) {
-                reply_status = abi::kErrNoEnt;
-            } else if (fs.dir_lookup(parent_ino, leaf, leaf_len) != 0) {
-                reply_status = abi::kErrExists;
-            } else {
+            const usr::IpcPathView pv(ring, msg);
+            const usr::Client who(ring, msg);
+            Walked at;
+            reply_status = usr::may_create(fs, who, walk(fs, who, pv, false, at), at);
+            if (reply_status == abi::kErrOk) {
+                const uint32_t parent_ino = at.dir.ino;
                 const uint32_t nino = fs.alloc_inode(true);
                 const uint32_t blk = (nino != 0) ? fs.alloc_block() : 0;
                 if (nino == 0 || blk == 0) {
@@ -2838,9 +2742,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
                     uint8_t raw[128]{};
                     const uint32_t now = read_rtc_epoch(ring);
-                    wr_le16(raw + ext2::kInoMode, ext2::kSIfdir | abi::creation_mode(msg.file_offset, 0755u));
-                    wr_le16(raw + ext2::kInoUid, msg.client_uid);
-                    wr_le16(raw + ext2::kInoGid, msg.client_gid);
+                    wr_le16(raw + ext2::kInoMode, ext2::kSIfdir);
+                    Ext2Fs::set_owner(raw, who.creates(Ext2Fs::owner(at.dir), abi::creation_mode(msg.file_offset, 0755u), true));
                     wr_le32(raw + ext2::kInoSize, fs.block_size);
                     wr_le32(raw + ext2::kInoAtime, now);
                     wr_le32(raw + ext2::kInoCtime, now);
@@ -2855,7 +2758,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                     fs.stamp_dir_block(nino, raw, dbuf);
                     fs.write_block(blk, dbuf);
-                    if (!fs.write_inode(nino, raw) || !fs.dir_add_entry(parent_ino, nino, leaf, leaf_len, ext2::kFtDir)) {
+                    if (!fs.write_inode(nino, raw) || !fs.dir_add_entry(parent_ino, nino, at.name, at.len, ext2::kFtDir)) {
                         fs.free_block(blk);
                         fs.free_inode(nino, true);
                         reply_status = abi::kErrNoMem;
@@ -2866,24 +2769,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
-            usr::IpcPathView pv(ring, msg);
-            uint32_t parent_ino = 0;
-            const char* leaf = nullptr;
-            size_t leaf_len = 0;
+            const usr::IpcPathView pv(ring, msg);
+            const usr::Client who(ring, msg);
+            Walked at;
             uint32_t rem_ino = 0;
-            if (!pv.ok() || !fs.resolve_parent(pv.data(), pv.len(), &parent_ino, &leaf, &leaf_len) ||
-                is_dot_or_dotdot(leaf, leaf_len)) {
-                reply_status = abi::kErrInval;
-            } else {
-                const uint32_t chk_ino = fs.dir_lookup(parent_ino, leaf, leaf_len);
-                uint8_t chk_raw[128];
-                if (chk_ino == 0 || !fs.read_inode(chk_ino, chk_raw)) {
-                    reply_status = abi::kErrNoEnt;
-                } else if (msg.client_uid != 0 && msg.client_uid != rd_le16(chk_raw + ext2::kInoUid)) {
-                    reply_status = abi::kErrPerm;
-                } else if ((rd_le16(chk_raw + ext2::kInoMode) & ext2::kSIfmt) == ext2::kSIfdir && !fs.dir_is_empty(chk_ino)) {
+            reply_status = usr::may_remove(fs, who, walk(fs, who, pv, false, at), at);
+            if (reply_status == abi::kErrOk) {
+                const uint32_t parent_ino = at.dir.ino;
+                if (Ext2Fs::is_dir(at.node) && !fs.dir_is_empty(at.node.ino)) {
                     reply_status = abi::kErrInval; // ENOTEMPTY
-                } else if (!fs.dir_remove_entry(parent_ino, leaf, leaf_len, &rem_ino)) {
+                } else if (!fs.dir_remove_entry(parent_ino, at.name, at.len, &rem_ino)) {
                     reply_status = abi::kErrNoEnt;
                 } else {
                 uint8_t raw[128];
@@ -2911,27 +2806,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 reply_status = abi::kErrInval;
                 goto send_reply;
             }
-            const char* src = rp.src();
-            const size_t slen = rp.slen();
-            const char* dst = rp.dst();
-            const size_t dlen = rp.dlen();
-            uint32_t sp = 0, dp = 0;
-            const char* sleaf = nullptr;
-            const char* dleaf = nullptr;
-            size_t sleaf_len = 0, dleaf_len = 0;
-            if (!fs.resolve_parent(src, slen, &sp, &sleaf, &sleaf_len) ||
-                !fs.resolve_parent(dst, dlen, &dp, &dleaf, &dleaf_len) ||
-                is_dot_or_dotdot(sleaf, sleaf_len) || is_dot_or_dotdot(dleaf, dleaf_len)) {
-                reply_status = abi::kErrNoEnt;
-            } else {
-                const uint32_t ino = fs.dir_lookup(sp, sleaf, sleaf_len);
-                uint8_t raw[128];
-                if (ino == 0 || !fs.read_inode(ino, raw)) {
-                    reply_status = abi::kErrNoEnt;
-                } else if (msg.client_uid != 0 && msg.client_uid != rd_le16(raw + ext2::kInoUid)) {
-                    reply_status = abi::kErrPerm;
-                } else {
-                    const uint16_t type = rd_le16(raw + ext2::kInoMode) & ext2::kSIfmt;
+            const usr::Client who(ring, msg);
+            Walked from, to;
+            const int32_t found = usr::walk(fs, who, rp.src(), rp.slen(), false, from);
+            const int32_t to_found = usr::walk(fs, who, rp.dst(), rp.dlen(), false, to);
+            reply_status = usr::may_rename(fs, who, found, from, to_found, to);
+            if (reply_status == abi::kErrOk) {
+                const uint32_t ino = from.node.ino, sp = from.dir.ino, dp = to.dir.ino;
+                {
+                    const uint16_t type = from.node.type();
                     const uint8_t ftype = type == ext2::kSIfdir ? ext2::kFtDir : type == ext2::kSIflnk ? ext2::kFtSymlink : ext2::kFtRegFile;
                     if (ftype == 2u && sp != dp) {
                         // A directory must not move below itself: walk the destination's ancestors to the root.
@@ -2946,22 +2829,18 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             goto send_reply;
                         }
                     }
-                    const uint32_t old_dst = fs.dir_lookup(dp, dleaf, dleaf_len);
+                    const uint32_t old_dst = to_found == abi::kErrOk ? to.node.ino : 0u;
                     if (old_dst == ino) goto send_reply;
                     if (old_dst != 0) {
-                        uint8_t oraw[128];
-                        if (!fs.read_inode(old_dst, oraw)) {
-                            reply_status = abi::kErrNoEnt;
-                            goto send_reply;
-                        }
-                        const uint16_t otype = rd_le16(oraw + ext2::kInoMode) & ext2::kSIfmt;
+                        uint8_t* const oraw = to.node.raw;
+                        const uint16_t otype = to.node.type();
                         const bool odir = otype == ext2::kSIfdir;
                         if (odir != (ftype == 2u) || (odir && !fs.dir_is_empty(old_dst))) {
                             reply_status = abi::kErrInval;
                             goto send_reply;
                         }
                         uint32_t rem_ino = 0;
-                        if (!fs.dir_remove_entry(dp, dleaf, dleaf_len, &rem_ino)) {
+                        if (!fs.dir_remove_entry(dp, to.name, to.len, &rem_ino)) {
                             reply_status = abi::kErrNoEnt;
                             goto send_reply;
                         }
@@ -2976,9 +2855,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     }
                     uint32_t moved_ino = 0;
-                    if (!fs.dir_add_entry(dp, ino, dleaf, dleaf_len, ftype)) {
+                    if (!fs.dir_add_entry(dp, ino, to.name, to.len, ftype)) {
                         reply_status = abi::kErrNoMem;
-                    } else if (!fs.dir_remove_entry(sp, sleaf, sleaf_len, &moved_ino)) {
+                    } else if (!fs.dir_remove_entry(sp, from.name, from.len, &moved_ino)) {
                         reply_status = abi::kErrInval;
                     } else if (ftype == 2u && sp != dp) {
                         // Cross-directory move of a subdirectory: update ".." and parent link counts.
@@ -2991,12 +2870,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat) && msg.fid == kCtlFid) {
             reply_status = 4 << 28;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-            usr::IpcPathView pv(ring, msg);
-            const uint32_t ino = msg.fid != 0 ? (g_fids.open(msg.fid) ? g_fids[msg.fid - 1].ino : 0u)
-                : pv.ok() ? fs.resolve_path(pv.data(), pv.len(), !(msg.file_offset & abi::kStatNoFollow)) : 0u;
-            uint8_t raw[128];
-            if (ino == 0 || !fs.read_inode(ino, raw)) {
-                reply_status = abi::kErrNoEnt;
+            const usr::IpcPathView pv(ring, msg);
+            Walked at;
+            uint8_t* const raw = at.node.raw;
+            if (msg.fid == 0) reply_status = walk(fs, usr::Client(ring, msg), pv, !(msg.file_offset & abi::kStatNoFollow), at);
+            else if (!g_fids.open(msg.fid) || !fs.read_inode(g_fids[msg.fid - 1].ino, raw)) reply_status = abi::kErrNoEnt;
+            if (reply_status < 0) {
+                // no such file, or not for this client
             } else {
                 const uint16_t mode = rd_le16(raw + ext2::kInoMode);
                 const uint32_t size = rd_le32(raw + ext2::kInoSize);

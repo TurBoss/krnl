@@ -87,6 +87,12 @@ inline abi::Sqe make_sqe(abi::OpCode op,
     return sqe;
 }
 
+// kServe of a path that others than root may open, by its permissions
+inline abi::Sqe with_mode(abi::Sqe serve, uint32_t mode, uint32_t gid = 0) {
+    serve.offset = abi::kServeMode | mode | static_cast<uint64_t>(gid) << 16;
+    return serve;
+}
+
 inline int32_t ring_call_cqe(abi::IoRing& ring, const abi::Sqe& sqe, uint32_t* out_flags) {
     ring_push(ring, sqe);
     do {
@@ -305,7 +311,7 @@ inline bool blk_batch_io(abi::IoRing& ring, int32_t fd, uint32_t shm_id,
             const BlkBatchReq& r = reqs[pos];
             abi::Sqe sq = make_sqe(r.is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
                                    static_cast<uint32_t>(fd), 0, r.len, 0, kTagBase);
-            sq.flags = abi::kSqeFlagShm | (r.is_write ? abi::kSqeFlagWaitReply : 0u);
+            sq.flags = abi::kSqeFlagShm | (r.is_write ? uint32_t{abi::kSqeFlagWaitReply} : 0u);
             sq.offset = r.shm_offset;
             sq.aux[0] = shm_id;
             sq.aux[1] = r.file_offset;
@@ -317,7 +323,7 @@ inline bool blk_batch_io(abi::IoRing& ring, int32_t fd, uint32_t shm_id,
             const BlkBatchReq& r = reqs[pos + i];
             abi::Sqe sq = make_sqe(r.is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
                                    static_cast<uint32_t>(fd), 0, r.len, 0, kTagBase + i);
-            sq.flags = abi::kSqeFlagShm | (r.is_write ? abi::kSqeFlagWaitReply : 0u);
+            sq.flags = abi::kSqeFlagShm | (r.is_write ? uint32_t{abi::kSqeFlagWaitReply} : 0u);
             sq.offset = r.shm_offset;
             sq.aux[0] = shm_id;
             sq.aux[1] = r.file_offset;

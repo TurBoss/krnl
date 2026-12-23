@@ -628,16 +628,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     static constexpr char kDrmPath[]   = "/dev/dri/card0";
 
     // Register ctl first so control writes drain ahead of data reads in kIpcRecvAny.
-    const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 100));
-    const int32_t ep_data = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDataPath), sizeof(kDataPath) - 1, 0, 101));
-    const int32_t ep_modes = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kModesPath), sizeof(kModesPath) - 1, 0, 106));
-    const int32_t ep_edid = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kEdidPath), sizeof(kEdidPath) - 1, 0, 107));
-    const int32_t ep_drm = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDrmPath), sizeof(kDrmPath) - 1, abi::kServeOpenNotify, 102));
+    const int32_t ep_ctl = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 100), 0660, abi::kGidVideo));
+    const int32_t ep_data = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDataPath), sizeof(kDataPath) - 1, 0, 101), 0660, abi::kGidVideo));
+    const int32_t ep_modes = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kModesPath), sizeof(kModesPath) - 1, 0, 106), 0660, abi::kGidVideo));
+    const int32_t ep_edid = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kEdidPath), sizeof(kEdidPath) - 1, 0, 107), 0660, abi::kGidVideo));
+    const int32_t ep_drm = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDrmPath), sizeof(kDrmPath) - 1, abi::kServeOpenNotify, 102), 0660, abi::kGidVideo));
     if (ep_ctl < 0 || ep_data < 0 || ep_modes < 0 || ep_edid < 0 || ep_drm < 0)
         cons_log(ring, "cannot register every device path", nullptr, nullptr, 0, "");
     cons_log(ring, "serving /dev/fb0 /dev/dri/card0 drv=", nullptr, nullptr, 0, dev && dev->name ? dev->name : "none");

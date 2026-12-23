@@ -15,6 +15,7 @@ enum class TtyControl : uint32_t {
     kSetWindow,
     kSetControlling,
     kDetachControlling,
+    kSetOwner, // uint32_t uid that may open the pseudo-terminal besides root; only for uid 0
 };
 
 enum TtyLocalFlags : uint32_t {

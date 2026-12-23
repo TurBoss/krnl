@@ -1,0 +1,79 @@
+// Guest side of the test of users: what the shell cannot try. Runs as a normal user with a file that has mode 0222.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "common/ring_client.h"
+#include "common/shm_map.h"
+#include "libc/signal.h"
+#include "libc/stdio.h"
+#include "libc/stdlib.h"
+#include "libc/string.h"
+#include "libc/sys/stat.h"
+#include "libc/unistd.h"
+
+namespace {
+
+int g_failed = 0;
+
+void check(const char* what, bool ok) {
+    if (!ok) ++g_failed, printf("FAIL: %s\n", what);
+}
+
+// Opens the file, reads and closes it in one call to the kernel; the result of the read
+int32_t read_in_batch(abi::IoRing& ring, uint32_t shm, const char* path, uint32_t flags) {
+    abi::Sqe sq[3] = {
+        usr::make_sqe(abi::OpCode::kOpen, 0, reinterpret_cast<uintptr_t>(path), static_cast<uint32_t>(strlen(path)), flags, 1),
+        usr::make_sqe(abi::OpCode::kRead, 0, 0, 64, 0, 2),
+        usr::make_sqe(abi::OpCode::kClose, 0, 0, 0, 0, 3),
+    };
+    sq[0].flags = abi::kSqeFlagLink;
+    sq[1].flags = abi::kSqeFlagShm | abi::kSqeFlagLink | abi::kSqeFlagLastFd;
+    sq[1].aux[0] = shm;
+    sq[2].flags = abi::kSqeFlagLastFd;
+    for (const abi::Sqe& s : sq) usr::ring_push(ring, s);
+    int32_t result = abi::kErrIo;
+    for (int done = 0; done < 3;) {
+        abi::sys_ring_enter(&ring, 0);
+        for (abi::Cqe c; usr::ring_pop_cqe(ring, c); ++done) if (c.user_data == 2) result = c.result;
+    }
+    return result;
+}
+
+} // namespace
+
+extern "C" int main(int argc, char** argv) {
+    // By libc, whatever the tools of the shell do
+    if (argc == 4 && !strcmp(argv[1], "chmod")) return chmod(argv[3], static_cast<uint32_t>(strtoul(argv[2], nullptr, 8))) != 0;
+    if (argc == 4 && !strcmp(argv[1], "symlink")) return symlink(argv[2], argv[3]) != 0;
+    if (argc == 4 && !strcmp(argv[1], "umask")) {
+        umask(static_cast<mode_t>(strtoul(argv[2], nullptr, 8)));
+        return mkdir(argv[3], 0777) != 0;
+    }
+    if (argc != 3 || getuid() == 0) return puts("usage, not as root: usertest <file with mode 0222> <readable file>"), 1;
+    static abi::IoRing ring;
+    usr::ring_init(ring);
+    usr::SharedPage page(ring);
+    const int32_t shm = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096, 0, 0));
+    if (shm <= 0) return puts("no shared memory"), 1;
+    const char *drop = argv[1], *readable = argv[2];
+
+    check("a readable file in a batch", read_in_batch(ring, static_cast<uint32_t>(shm), readable, abi::kOpenRead) > 0);
+    check("read permission in a batch", read_in_batch(ring, static_cast<uint32_t>(shm), drop, abi::kOpenRead) < 0);
+    check("reading a file opened for writing in a batch", read_in_batch(ring, static_cast<uint32_t>(shm), drop, abi::kOpenWrite) < 0);
+    check("reading a file opened for nothing in a batch", read_in_batch(ring, static_cast<uint32_t>(shm), drop, 0) < 0);
+    const int32_t fd = usr::p9_open(ring, drop, abi::kOpenWrite);
+    check("opening for writing", fd >= 0);
+    check("reading a file opened for writing", fd >= 0 && page.read(fd, 0) < 0);
+
+    check("opening a file of others for nothing", usr::p9_open(ring, drop, 0) < 0);
+    check("opening a device of root for nothing", usr::p9_open(ring, "/dev/blk0", 0) < 0);
+    check("ending a process of root", kill(1, SIGKILL) != 0);
+
+    const gid_t group = 0;
+    check("uid 0 again", setuid(0) != 0 && getuid() != 0);
+    check("gid 0", setgid(0) != 0 && getgid() != 0);
+    check("another user", setuid(getuid() + 1) != 0);
+    check("supplementary groups", setgroups(1, &group) != 0);
+    if (!g_failed) puts("usertest: OK");
+    return g_failed != 0;
+}

@@ -7,6 +7,7 @@
 #include "common/fs_space.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
+#include "common/path_walk.h"
 #include "common/ring_client.h"
 #include "common/vec.h"
 
@@ -77,6 +78,7 @@ struct SqfsInode {
     uint32_t ino;
     uint16_t type;
     uint16_t mode;
+    uint32_t uid, gid;
     uint64_t size;
 
     // Directory fields
@@ -115,7 +117,8 @@ struct SquashFs {
     uint32_t       shm_id;
     char*          shm_buf;
     SqfsSuperblock sb;
-    SqfsInode      root;
+    SqfsInode      root_inode;
+    usr::Vec<uint32_t> ids; // uids and gids, which inodes index
     bool           mounted;
 
     // 8-slot 2048-byte raw disk block cache inside 16 KiB SHM.
@@ -294,6 +297,10 @@ struct SquashFs {
         out->type = rd_le16(hdr + 0);
         out->mode = rd_le16(hdr + 2);
         out->ino  = rd_le32(hdr + 12);
+        const uint16_t uid = rd_le16(hdr + 4), gid = rd_le16(hdr + 6);
+        if (uid >= ids.size() || gid >= ids.size()) return false;
+        out->uid = ids[uid];
+        out->gid = ids[gid];
 
         if (out->type == kInodeBasicDir) {
             uint8_t b[16];
@@ -379,7 +386,21 @@ struct SquashFs {
         if ((1u << sb.block_log) != sb.block_size) return false;
         if (!data_buf.resize(sb.block_size)) return false;
 
-        if (!read_inode(sb.root_inode, &root) || !root.is_dir()) return false;
+        // The table is in metadata blocks, whose positions are at id_table_start.
+        const uint16_t count = rd_le16(raw + 26);
+        const uint64_t id_table_start = rd_le64(raw + 48);
+        if (!ids.resize(count)) return false;
+        for (uint32_t i = 0; i < count; i += kSqfsMetaBlockSize / 4u) {
+            const uint32_t n = count - i < kSqfsMetaBlockSize / 4u ? count - i : kSqfsMetaBlockSize / 4u;
+            uint8_t pos[8];
+            uint64_t blk_off = 0;
+            uint32_t byte_off = 0;
+            if (!read_disk_bytes(id_table_start + i / (kSqfsMetaBlockSize / 4u) * 8u, pos, sizeof(pos)) ||
+                !read_meta_stream(rd_le64(pos), &blk_off, &byte_off, reinterpret_cast<uint8_t*>(&ids[i]), n * 4u)) return false;
+            for (uint32_t k = i; k < i + n; ++k) ids[k] = rd_le32(reinterpret_cast<const uint8_t*>(&ids[k]));
+        }
+
+        if (!read_inode(sb.root_inode, &root_inode) || !root_inode.is_dir()) return false;
         mounted = true;
         return true;
     }
@@ -427,27 +448,13 @@ struct SquashFs {
         return false;
     }
 
-    bool resolve_path(const char* rel, size_t rlen, SqfsInode* out) {
-        while (rlen > 0 && rel[0] == '/') { ++rel; --rlen; }
-        while (rlen > 0 && rel[rlen - 1] == '/') --rlen;
-        if (rlen == 0 || (rlen == 1 && rel[0] == '.')) {
-            *out = root;
-            return true;
-        }
-        SqfsInode cur = root;
-        size_t p = 0u;
-        while (p < rlen) {
-            while (p < rlen && rel[p] == '/') ++p;
-            if (p >= rlen) break;
-            const size_t start = p;
-            while (p < rlen && rel[p] != '/') ++p;
-            if (!cur.is_dir()) return false;
-            SqfsInode next{};
-            if (!dir_lookup(cur, rel + start, p - start, &next)) return false;
-            cur = next;
-        }
-        *out = cur;
-        return true;
+    // What usr::walk() asks
+    const SqfsInode& root() const { return root_inode; }
+    static bool same(const SqfsInode& a, const SqfsInode& b) { return a.ino == b.ino; }
+    static bool is_dir(const SqfsInode& n) { return n.is_dir(); }
+    static usr::Owner owner(const SqfsInode& n) { return {n.uid, n.gid, static_cast<uint16_t>(n.mode & 07777u)}; }
+    int32_t lookup(const SqfsInode& dir, const char* name, size_t len, SqfsInode& out) {
+        return dir_lookup(dir, name, len, &out) ? abi::kErrOk : abi::kErrNoEnt;
     }
 
     bool list_dir(const SqfsInode& dir, usr::Vec<char>& out) {
@@ -698,10 +705,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = usr::open_fs_space(msg.file_offset);
                 } else if (!pv.ok()) {
                     reply_status = abi::kErrInval;
-                } else if (fs.resolve_path(pv.data(), pv.len(), &ino)) {
-                    if (abi::must_create(msg.file_offset)) {
-                        reply_status = abi::kErrExists;
-                    } else {
+                } else if ((reply_status = usr::open_read_only(fs, usr::Client(ring, msg), pv, msg.file_offset, ino)) != abi::kErrNoEnt) {
+                    if (reply_status == abi::kErrOk) {
                         const int32_t slot = g_fids.free_slot();
                         if (slot < 0) {
                             reply_status = abi::kErrNoMem;
@@ -787,8 +792,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 is_ctl = g_fids[msg.fid - 1].is_ctl;
                 ino = g_fids[msg.fid - 1].ino;
             } else if (msg.fid == 0 && pv.ok()) {
-                if (fs.resolve_path(pv.data(), pv.len(), &ino)) {
-                    found = true;
+                reply_status = usr::open_read_only(fs, usr::Client(ring, msg), pv, 0, ino);
+                if (reply_status != abi::kErrNoEnt) {
+                    found = reply_status == abi::kErrOk;
                 } else if (name_eq_cstr(pv.data(), pv.len(), ".ctl") ||
                            name_eq_cstr(pv.data(), pv.len(), "ctl")) {
                     found = true;
@@ -796,7 +802,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 }
             }
             if (!found) {
-                reply_status = abi::kErrNoEnt;
+                if (reply_status == abi::kErrOk) reply_status = abi::kErrNoEnt;
             } else {
                 const uint32_t kind = is_ctl ? 4u : (ino.is_dir() ? 2u : (ino.is_symlink() ? 3u : 1u));
                 const uint32_t size = (is_ctl || ino.is_dir()) ? 0u : static_cast<uint32_t>(ino.size);

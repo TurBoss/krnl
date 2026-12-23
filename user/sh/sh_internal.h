@@ -293,9 +293,6 @@ void run_script_file(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                        uint32_t shm_id, char* shm_buf, const char* path);
 void run_scripttest(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf);
-bool lookup_passwd_user(abi::IoRing& ring, uint32_t shm_id, char* shm_buf,
-                                          const char* want_name, uint32_t want_uid, bool by_name,
-                                          char* out_name, size_t out_cap, uint32_t* out_uid, uint32_t* out_gid);
 void run_svcdtest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf);
 void run_nctest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf);
 void run_mmaptest(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* shm_buf);

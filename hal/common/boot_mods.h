@@ -108,6 +108,9 @@ extern const uint8_t g_mod_hid_srv_start[];
 extern const uint8_t g_mod_hid_srv_end[];
 extern const uint8_t g_mod_snd_srv_start[];
 extern const uint8_t g_mod_snd_srv_end[];
+#ifdef KRNL_SOF_CNL
+extern const uint8_t g_mod_sof_cnl_start[], g_mod_sof_cnl_end[];
+#endif
 extern const uint8_t g_mod_bt_srv_start[];
 extern const uint8_t g_mod_bt_srv_end[];
 extern const uint8_t g_mod_uvc_srv_start[];
@@ -206,6 +209,9 @@ template <class Add> constexpr void each_boot_module(Add add) {
     add("devmgr",    g_mod_devmgr_start,    g_mod_devmgr_end);
     add("hid-srv",   g_mod_hid_srv_start,   g_mod_hid_srv_end);
     add("snd-srv",   g_mod_snd_srv_start,   g_mod_snd_srv_end);
+#ifdef KRNL_SOF_CNL
+    add("sof-cnl.ri", g_mod_sof_cnl_start, g_mod_sof_cnl_end);
+#endif
     add("bt-srv",    g_mod_bt_srv_start,    g_mod_bt_srv_end);
     add("uvc-srv",   g_mod_uvc_srv_start,   g_mod_uvc_srv_end);
     add("i2c-srv",   g_mod_i2c_srv_start,   g_mod_i2c_srv_end);
@@ -247,6 +253,8 @@ template <class Add> constexpr void each_boot_module(Add add) {
     KRNL_SYSINFO_TOOLS(ADD_SYSINFO)
 #undef ADD_SYSINFO
     add("free", g_mod_sysinfo_start, g_mod_sysinfo_end);
+    add("su", g_mod_login_start, g_mod_login_end);
+    add("passwd", g_mod_login_start, g_mod_login_end);
     add("halt", g_mod_poweroff_start, g_mod_poweroff_end);
     add("shutdown", g_mod_poweroff_start, g_mod_poweroff_end);
 #endif

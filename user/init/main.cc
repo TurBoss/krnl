@@ -571,9 +571,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 
     // 3. Serve /proc/svc for live service inspection and supervised restarts. Early requests wait for the loop below.
     static constexpr char kSvcPath[] = "/proc/svc";
-    const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+    const int32_t ep = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                           reinterpret_cast<uintptr_t>(kSvcPath),
-                                                          sizeof(kSvcPath) - 1, 0, 12));
+                                                          sizeof(kSvcPath) - 1, 0, 12), 0644));
     if (ep < 0) {
         usr::queue_exit(ring, 1);
         abi::sys_ring_enter(&ring, 0);

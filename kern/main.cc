@@ -734,6 +734,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     ServiceEndpoint& svc = g_services[best_svc];
     if (svc.path.size() == 1u && is_kernel_mount_path(norm_path, resolved_len)) return false;
     if (!svc.supports_batch || svc.remote_cpu != 0) return false;
+    if (!may_open_service(*t, svc, s0.op_flags)) return false; // the calls fail one by one then
     if (!svc.room(n)) {
         *should_resched = true;
         *retry_in_place = true;
@@ -755,7 +756,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
 
     msgs[0].op = static_cast<uint32_t>(abi::OpCode::kOpen);
     msgs[0].len = static_cast<uint32_t>(rel_len);
-    msgs[0].file_offset = s0.op_flags;
+    msgs[0].file_offset = masked_mode(t, s0.op_flags, abi::OpCode::kOpen);
     msgs[0].reserved = abi::kIpcFlagLink;
     for (size_t k = 0; k < rel_len; ++k) msgs[0].data[k] = rel[k];
     msgs[0].data[rel_len] = '\0';
@@ -763,6 +764,7 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
     for (uint32_t j = 1; j < n; ++j) {
         const abi::Sqe& sj = sqes[j];
         const auto opj = static_cast<abi::OpCode>(sj.opcode);
+        if (opj != abi::OpCode::kClose && (s0.op_flags & (opj == abi::OpCode::kRead ? abi::kOpenRead : abi::kOpenWrite)) == 0) return false;
         msgs[j].op = static_cast<uint32_t>(opj);
         msgs[j].reserved = abi::kIpcFlagLastFid | ((j + 1u < n) ? abi::kIpcFlagLink : 0u);
         if (opj == abi::OpCode::kRead) {
@@ -1614,10 +1616,7 @@ const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) 
     t.reserve_stdio = false;
     release_task_strings(t);
     bool str_ok = pack_args(t.args, args_blk);
-    if (str_ok && parent && !process_of(parent).env.empty()) str_ok = t.env.assign(process_of(parent).env);
-    if (str_ok) {
-        str_ok = (parent && !process_of(parent).cwd.empty()) ? t.cwd.assign(process_of(parent).cwd) : t.cwd.assign("/", 1);
-    }
+    str_ok = str_ok && inherit_settings(t, parent);
     if (!str_ok) {
         release_task_strings(t);
         t.vm.release();

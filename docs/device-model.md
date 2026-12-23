@@ -17,6 +17,10 @@ In `krnl`, the kernel + HAL layer only **enumerates buses** and **enforces least
 - When the driver process of a function ends, the kernel clears the Bus Master bit. For devices that ignore it, the driver calls `kDevMap` op `kDevMapPciDmaKeep` with 1 once it has stopped what an earlier driver left running, and with 0 once it has stopped the device itself. If it ends in between, its DMA memory (`kDmaAlloc` buffers, pinned and contiguous SHM) stays allocated until the next driver of the function calls the op, so a series of crashes keeps the memory of one driver only. `/dev/pci` shows the amount as `kept_kib=`.
 - **Platform / Non-PCI Buses (`/dev/bus`):** Exports non-PCI hardware (e.g., VirtIO-MMIO on `riscv64`/`aarch64`, console UARTs, SGI MACE/IOC3) using the same uniform discovery model.
 
+### Who may open a device
+
+Only uid 0 may open a path in `/dev`, unless its server passes other permissions to `kServe` (`usr::with_mode()`): sensors, battery and `/dev/drivers` are readable for all, screens and cameras belong to the group `video`, sound to `audio`, and keyboard, mouse and joystick to `input`. The kernel checks this when the file is opened. A new driver is therefore closed to normal users until somebody decides otherwise. See [users.md](users.md).
+
 ## 2. User-Space Device Manager (`devmgr`)
 - Spawned by `init` at boot with server capabilities.
 - Reads `/dev/pci`, decodes each device's `vendor:device` and `class:subclass`, and matches it against a declarative driver table (exact `vendor:device` match first, then `class:subclass` fallback):
@@ -41,7 +45,12 @@ Run `bash scripts/test.sh --intel-pci` from the repository root to exercise e100
 | File | Use |
 |------|-----|
 | `/dev/usb/devices` | one line per device: `<controller>-<port>[.<port>...] id= <vendor>:<product> <speed> cfg=<selected>/<number> if=<interface>:<service>,...` |
+| `/dev/usb/ports` | live xHCI root port connection, link state and PORTSC register, including empty ports |
 | `/dev/usb/ctl` | protocol of the class drivers (`include/abi/usb.h`), uid 0 only; every open file is a client |
+
+On systems with an eligible PCIe root port, the running USB service checks for newly visible xHCI controllers once a second with `kDevMapPciUsbScan`. It supports a controller directly under a hotplug port and the internal USB branch of the Intel 15d3 Thunderbolt switch (15d4 xHCI). It uses the bus range and memory window reserved by firmware. The firmware must power the switch and bring up the PCIe link. External PCIe tunnels are outside the scope of the scan.
+
+A newly detected controller requests one MSI or MSI-X vector after the kernel restores its BAR. The USB service falls back to polling if allocation or interrupt setup fails. Unbinding releases the vector for reuse. When it disappears, the server disconnects its devices and signals the clients with open pipes. PCI table entries keep their indices for reattachment. The kernel log records controller addition and removal. To check a USB-C Ethernet adapter, boot without it, connect it, and look for the new controller with `cat /dev/klog | grep hotplug`, then check `lsusb` and `ifconfig`.
 
 A client claims the interfaces it uses. Pipes, class requests and requests that change a device need a claim, reading descriptors does not, and only the service selects addresses and configurations. Interfaces and pipes are given back when the file is closed, also by the end of the process.
 

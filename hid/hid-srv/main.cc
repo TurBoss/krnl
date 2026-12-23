@@ -6,6 +6,7 @@
 #include "abi/modinfo.h"
 #include "common/open_files.h"
 #include "common/ready_files.h"
+#include "common/read_all.h"
 #include "common/ring_client.h"
 #include "drivers/hid_drv.h"
 
@@ -19,6 +20,18 @@ KRNL_MATCH_DT("rk-gamepad");
 namespace {
 
 usr::ShmVaMap g_shm;
+
+// Do not send Synaptics extension commands to arbitrary PS/2 mice.
+// The driver also verifies the device identity before changing modes.
+bool has_syn3098(abi::IoRing& ring) {
+    usr::Vec<char> devices;
+    if (!usr::read_all(ring, "/dev/acpi/devices", devices)) return false;
+    constexpr char tag[] = " hid=SYN3098 ";
+    for (size_t i = 0; i + sizeof(tag) <= devices.size(); ++i) {
+        if (!__builtin_memcmp(devices.data() + i, tag, sizeof(tag) - 1)) return true;
+    }
+    return false;
+}
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off, uint32_t len) {
     if (off > 4096u || len > 4096u - off) return nullptr;
@@ -59,11 +72,18 @@ struct EventQueue {
 struct HidState {
     EventQueue<64> kbd;
     EventQueue<64> mouse;
+    EventQueue<16> media;
+    bool mute_down = false;
     abi::InputEvent held_key{};
 };
 
 void sink_push_kbd(void* ctx, const abi::InputEvent& ev) {
     auto& state = *static_cast<HidState*>(ctx);
+    if (hid::speaker_key(ev.code)) {
+        if (ev.value == 1 && (ev.code != hid::kSpeakerMute || !state.mute_down)) state.media.push(ev);
+        if (ev.code == hid::kSpeakerMute) state.mute_down = ev.value != 0;
+        return;
+    }
     if (ev.value == 1) state.held_key = ev;
     else if (ev.value == 0 && (ev.code == state.held_key.code || ev.mods != state.held_key.mods)) state.held_key = {};
     state.kbd.push(ev);
@@ -114,21 +134,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     HidState state{};
     const hid::EventSink sink{sink_push_kbd, sink_push_mouse, &state};
 
+    if (drv && drv->ps2_aux && has_syn3098(ring) && hid::probe_synaptics(sink) == 0)
+        (void)hid::syn_trial(ring, sink, false, true);
+
     static constexpr char kKbdPath[]   = "/dev/kbd";
     static constexpr char kMousePath[] = "/dev/mouse";
     static constexpr char kCtlPath[]   = "/dev/hidctl";
 
     const int32_t ep_ctl = usr::ring_call(ring, usr::make_sqe(
         abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 100));
-    const int32_t ep_kbd = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kKbdPath), sizeof(kKbdPath) - 1, abi::kServePoll | abi::kServeOpenNotify, 101));
-    const int32_t ep_mouse = usr::ring_call(ring, usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMousePath), sizeof(kMousePath) - 1, abi::kServePoll | abi::kServeOpenNotify, 102));
+    const int32_t ep_kbd = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kKbdPath), sizeof(kKbdPath) - 1, abi::kServePoll | abi::kServeOpenNotify, 101), 0660, abi::kGidInput));
+    const int32_t ep_mouse = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMousePath), sizeof(kMousePath) - 1, abi::kServePoll | abi::kServeOpenNotify, 102), 0660, abi::kGidInput));
     int32_t ep_js = -1;
     if (gp) {
         static constexpr char kJsPath[] = "/dev/js0";
-        ep_js = usr::ring_call(ring, usr::make_sqe(
-            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kJsPath), sizeof(kJsPath) - 1, 0, 103));
+        ep_js = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
+            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kJsPath), sizeof(kJsPath) - 1, 0, 103), 0660, abi::kGidInput));
     }
 
     usr::ReadyFiles polled;
@@ -178,6 +201,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     };
     for (;;) {
+        // Finish the input request before calling another service.
+        abi::InputEvent key{};
+        while (state.media.pop_bytes(reinterpret_cast<char*>(&key), sizeof(key))) {
+            const char* cmd = key.code == hid::kSpeakerMute ? "toggle" :
+                              key.code == hid::kVolumeDown ? "quieter" : "louder";
+            const int32_t fd = usr::p9_open(ring, "/dev/snd/controlC0", abi::kOpenWrite);
+            if (fd >= 0) {
+                (void)usr::write(ring, fd, cmd, usr::cstr_len(cmd));
+                (void)usr::close(ring, fd);
+            }
+        }
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 104);
         if (hw_poll) {
             if (drv->event) {
@@ -187,6 +221,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
             drv->poll_hw(drv, ring, sink);
             forward_to_cons();
+            if (state.media.count()) continue;
             if (drv->poll_ms) { // the driver sees by itself which interrupts arrive
                 recv.op_flags |= abi::kIpcRecvTimeout;
                 recv.aux[1] = drv->poll_ms;
@@ -195,7 +230,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 recv.aux[0] = abi::kIrqAny;
             }
         }
-        if (gp && gp->poll) {
+        // Joystick reads sample directly. Only keyboard readers need periodic events.
+        if (kbd_clients && gp && gp->poll) {
             gp->poll(gp, sink);
             if (!(recv.op_flags & abi::kIpcRecvTimeout) || recv.aux[1] > 20u) {
                 recv.op_flags |= abi::kIpcRecvTimeout;
@@ -316,8 +352,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         const char* st = t.active ? "active" : t.pending ? "restore_failed" :
                                          t.started ? "done" : "setup_failed";
                         p = usr::fmt_append(
-                            out, p, "\nsyntest=%s single=%u two=%u three_plus=%u agm_secondary=%u agm_two=%u agm_three=%u bad=%u",
-                            st, t.single, t.two, t.three_plus, t.secondary, t.contact2, t.contact3, t.bad);
+                            out, p, "\n%s=%s single=%u two=%u three_plus=%u agm_secondary=%u agm_two=%u agm_three=%u bad=%u",
+                            t.pointer ? "synpad" : "syntest", st, t.single, t.two, t.three_plus, t.secondary, t.contact2, t.contact3, t.bad);
                     }
                 }
                 reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
@@ -327,18 +363,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 // Commands: "sc <hex> ..." (inject PS/2 Set-1 scancodes)
                 //           "ms <b0> <b1> <b2>" (inject 3-byte PS/2 mouse packet)
                 //           "synprobe" (query capabilities once, cache in hidctl)
+                //           "synpad" (SYN3098 pointer mode after synprobe)
                 //           "syntest" (15 seconds of counts), "synstop" (restore now)
                 auto cmd = [&](const char* name) {
                     const size_t len = usr::cstr_len(name);
                     return (msg.len == len || (msg.len == len + 1 && buf[len] == '\n')) &&
                            starts_with(buf, msg.len, name);
                 };
-                if (drv && drv->ps2_aux && (cmd("synprobe") || cmd("syntest") || cmd("synstop"))) {
+                if (drv && drv->ps2_aux && (cmd("synprobe") || cmd("syntest") || cmd("synpad") || cmd("synstop"))) {
                     if (msg.client_uid != 0) {
                         reply_code = abi::kErrPerm;
                     } else {
                         const int32_t rc = cmd("synprobe") ? hid::probe_synaptics(sink) :
-                                           hid::syn_trial(ring, sink, cmd("synstop"));
+                                           hid::syn_trial(ring, sink, cmd("synstop"), cmd("synpad"));
                         reply_code = rc < 0 ? rc : static_cast<int32_t>(msg.len);
                     }
                 } else if (starts_with(buf, msg.len, "sc ") && drv && drv->feed_scancode) {
@@ -367,13 +404,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             }
         }
 
-        if (gp && gp->poll) {
-            gp->poll(gp, sink);
-            if (!(recv.op_flags & abi::kIpcRecvTimeout) || recv.aux[1] > 20u) {
-                recv.op_flags |= abi::kIpcRecvTimeout;
-                recv.aux[1] = 20u;
-            }
-        }
         polled.update(ring, events_of);
         usr::ring_call(ring, usr::make_sqe(
             abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_code), 105));

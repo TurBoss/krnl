@@ -7,6 +7,7 @@
 #include "core/util/range_heap.h"
 #include "core/vec.h"
 #include "drivers/fb_drv.h"
+#include "drivers/intel-common/combo_phy.h"
 #include "drivers/intel-common/hang.h"
 #include "drivers/common/mode.h"
 #include "drivers/intel-common/dp_aux.h"
@@ -228,7 +229,7 @@ void display_edid(Device& d, uint32_t gmbus0, uint32_t pin);
 void display_dp(Device& d);
 uint32_t chv_ddc_pin(const Device& d);
 
-// display_ddi.cc: BDW, SKL, KBL and CFL mode set on the firmware's DDI port B-D
+// display_ddi.cc: BDW, SKL, KBL, CFL and ICL mode set on the firmware's DDI port (ICL: the combo PHY ports)
 bool bdw_watermarks(uint64_t sskpd, const modes::ModeTiming& m, uint32_t cdclk_khz, bool one_pipe, BdwWm& out);
 uint32_t ddi_max_clock(const Device& d); // kHz, 0 if the transcoder cannot be mode set
 bool ddi_modeset(Device& d, const modes::ModeTiming& m);
@@ -244,6 +245,20 @@ bool skl_io_power_on(Device& d, uint32_t port);
 bool skl_dpll_on(Device& d, uint32_t port, uint32_t ctrl1, uint32_t cfgcr1, uint32_t cfgcr2);
 void skl_dpll_off(Device& d, uint32_t port);
 void skl_buf_trans(Device& d, uint32_t port, bool hdmi);
+
+// display_icl.cc
+bool icl_watermarks(const uint16_t lat10[8], const modes::ModeTiming& m, uint32_t alloc, SklWm& out);
+bool icl_ddb(const Device& d, bool one_pipe, uint32_t& buf_cfg, uint32_t& cur_cfg, uint32_t& alloc);
+void icl_wm_write(Device& d, const SklWm& wm, uint32_t buf_cfg, uint32_t cur_cfg);
+bool icl_power_on(Device& d);
+void icl_phy_init(Device& d, uint32_t port);
+bool icl_aux_power_on(Device& d, uint32_t port);
+bool icl_io_power(Device& d, uint32_t port, bool on);
+bool icl_dpll_on(Device& d, uint32_t port, const intel::combo::PllState& st);
+void icl_dpll_off(Device& d, uint32_t port);
+uint32_t icl_ref_khz(const Device& d);
+void icl_levels(Device& d, uint32_t port, bool hdmi, uint32_t port_clock, uint32_t lanes, const uint32_t* levels);
+bool icl_buf_wait(Device& d, uint32_t port);
 
 // display_chv.cc
 bool chv_display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used, bool& found);

@@ -5,6 +5,7 @@
 #include "abi/endian.h"
 #include "common/klog.h"
 #include "common/random.h"
+#include "common/access.h"
 #include "common/open_files.h"
 #include "common/read_all.h"
 #include "common/ring_client.h"
@@ -1476,7 +1477,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             goto send_reply;
         }
 
-        if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
+        if (!usr::may_request(ring, msg)) {
+            reply_status = abi::kErrPerm;
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kOpen)) {
             usr::IpcPathView pv(ring, msg);
             if (!pv.ok()) { reply_status = abi::kErrInval; goto send_reply; }
             const uint32_t fid = alloc_fid();

@@ -343,6 +343,7 @@ struct PciDevice {
     uint8_t  msi_cap;
     uint8_t  msix_cap;
     uint8_t  msi_enabled;
+    bool     usb_hotplug; // configure interrupts after restoring the controller BAR
     bool     intx_status; // PCI 2.3: tells whether it interrupts and can be told not to
     uint8_t  hdr_type;
     uint8_t  pcie_cap;
@@ -512,6 +513,7 @@ struct ServiceEndpoint {
     bool files;       // kServeFiles
     bool fs_space;    // kServeFsSpace
     bool read_only;   // kServeReadOnly
+    uint16_t mode, gid; // who may open an exact path, see kServeMode
     char fs_type[16]; // optional registered filesystem type name (from kServe aux[0]/aux[1])
     Readiness ready;  // of all files of an exact path, which share fid 0
     uint32_t remote_cpu;
@@ -567,6 +569,8 @@ struct Task {
     kern::ByteBuf args;
     bool reserve_stdio;
     kern::ByteBuf env;
+    kern::ByteBuf groups; // supplementary, uint16_t each
+    uint16_t umask;
     kern::ByteBuf cwd;
     uint32_t id;
     uint32_t pid;        // id of the process; its leader has it as id
@@ -616,7 +620,7 @@ struct Task {
     uint8_t batch_done;
     bool batch_ready;
     hal::VirtAddr code_lo, code_hi; // executable image span, for fault backtraces
-    // The leader of a process has its state for all threads (process_of()): vm, owned, fds, args, env, cwd, ns,
+    // The leader of a process has its state for all threads (process_of()): vm, owned, fds, args, env, groups, cwd, ns,
     // signal handlers, alarm, exit code; also services, shared memory and devices belong to it.
     kern::VmMap vm;
     uint32_t vm_slot;      // the leader
@@ -1066,8 +1070,8 @@ bool alloc_msi(hal::MsiRoute* out);
 void msi_set_masked(IrqLine& line, bool masked);
 void msi_record(const PciDevice& d, uint32_t irq, MsiMask kind, uint16_t reg, volatile uint32_t* msix_ctrl);
 bool pci_configure_msi(PciDevice& d);
+void pci_release_usb_msi(PciDevice& d, Task& owner);
 void pci_assign_unset_bar0(PciDevice& d);
-void enumerate_pci_bus_num(uint8_t bus, int32_t parent);
 bool pci_range_busy(void* ctx, uint32_t bar, uint64_t base, uint64_t size);
 void fmt_size(kern::String& out, uint64_t bytes);
 void pci_log_links();
@@ -1088,6 +1092,7 @@ void pci_assign_bars();
 void pci_log_host();
 void pci_log_devices();
 void enumerate_pci_bus();
+int32_t pci_scan_usb();
 void enumerate_device_tree();
 uint32_t cap_mint_obj(uint32_t issuer_pid, uint64_t tag, uint32_t rights);
 void cap_retain(uint32_t cap_id);
@@ -1113,6 +1118,7 @@ void share_ns(Task& dst, const Task* src);
 bool add_bind(Namespace& ns, const char* alias, size_t alias_len, const char* target, size_t target_len);
 bool copy_binds(Namespace& dst, const Namespace& src);
 Namespace* own_ns(Task& t);
+bool inherit_settings(Task& t, const Task* parent);
 void release_task_strings(Task& t);
 size_t user_stack_reserve();
 hal::VirtAddr user_stack_low();
@@ -1271,6 +1277,9 @@ int32_t prefix_service(const char* resolved, size_t resolved_len);
 bool is_kernel_mount_path(const char* p, size_t len);
 void prefix_subpath(const char* path, size_t plen, size_t best_len, const char*& sub, size_t& sub_len);
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched);
+int32_t handle_groups(Task* t, const abi::Sqe& sqe);
+uint32_t masked_mode(const Task* t, uint32_t flags, abi::OpCode op);
+bool may_open_service(Task& t, const ServiceEndpoint& svc, uint32_t flags);
 int32_t put_synthetic_stat(const abi::Sqe& sqe, const abi::StatInfo& info);
 int32_t stat_boot_module(const abi::Sqe& sqe, uint32_t i);
 int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flags, const char* sub, size_t sub_len, uint32_t fid,

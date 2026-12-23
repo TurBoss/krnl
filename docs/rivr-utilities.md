@@ -35,7 +35,7 @@ cat "$TMPDIR/afile"
 rm "$TMPDIR/afile"
 ```
 
-The RAM-backed `tmpfs-srv` exposes only `/tmp/note` for mount, cross-core I/O and recovery tests. Creating other files under `/tmp` fails. The shell prints the destination and an error if output redirection fails. Run `echo $?` immediately afterwards to see the exit status.
+`/tmp` is in memory, takes at most half of it, and is empty after a reboot. The shell prints the destination and an error if output redirection fails. Run `echo $?` immediately afterwards to see the exit status.
 
 ## Additional utilities
 
@@ -75,7 +75,6 @@ Each open of `/net/udp/datagram` allocates a socket from the UDP connection tabl
 
 | Commands | Work needed |
 | --- | --- |
-| `chgrp`, `chown` | Implement permission checks, persist UID and GID in the filesystem servers and return them from stat. Replace Rivr's no-op ownership calls, including the no-follow variant. |
 | `mknod` | Support special inode types and device numbers in the filesystem and route opens to the correct service. Implement the runtime call. |
 | `chroot`, `pivot_root`, `switch_root` | Add per-namespace root changes, root-relative path resolution and mount moves. Expose those operations and executable replacement to Rivr. |
 | `losetup`, `swapon` | Provide file-backed loop devices with attach, status and detach operations. For swap, add VM backing-store management, paging and an activation interface. |

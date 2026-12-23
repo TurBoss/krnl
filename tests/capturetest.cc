@@ -51,10 +51,7 @@ extern "C" int main(int argc, char** argv) {
         CHECK(usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, 1000, 0, 0, 1000, 0)) == 0);
         CHECK(usr::p9_open(ring, ctl, abi::kOpenWrite) == abi::kErrPerm);
         CHECK(write(fd, "promisc off", 11) < 0);
-        const int data = open("/dev/ether0/data", O_RDONLY);
-        char byte;
-        CHECK(data >= 0 && read(data, &byte, 1) < 0);
-        close(data);
+        CHECK(usr::p9_open(ring, "/dev/ether0/data", abi::kOpenRead) == abi::kErrPerm);
         // Leave the filter enabled and the descriptor open to exercise exit cleanup.
         printf("Isolated control passed\n");
         return 0;

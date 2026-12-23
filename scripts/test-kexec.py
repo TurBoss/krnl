@@ -1,40 +1,73 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-only
-"""Exercise two consecutive kexec handoffs of an INTERACTIVE=1 x86_64 or ARM64 build."""
+"""Exercise two consecutive kexec handoffs of an INTERACTIVE=1 x86_64 or ARM64 build, optionally started by Linux."""
 import argparse
 import os
 from pathlib import Path
-import select
+import re
 import shutil
 import subprocess
 import tempfile
 import time
 import zlib
 
-
-def prompt(vm, command=None):
-    if command:
-        vm.stdin.write(command.encode() + b"\r")
-        vm.stdin.flush()
-    output = bytearray()
-    deadline = time.monotonic() + 60
-    while b"krnl$ " not in output:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([vm.stdout], [], [], remaining)[0]:
-            raise TimeoutError(f"Timeout after {command!r}")
-        data = os.read(vm.stdout.fileno(), 65536)
-        if not data:
-            raise RuntimeError(f"QEMU exited after {command!r}")
-        output.extend(data)
-        print(data.decode(errors="replace"), end="", flush=True)
-    return output.replace(b"\r", b"")
+from rivr_console import RivrConsole
 
 
-def test(build, ovmf, directory, q35, arm):
+class Console(RivrConsole):
+    def __init__(self, vm):
+        super().__init__(vm)
+        print(self.boot.decode(errors="replace"), flush=True)
+        # The test disk is the root file system.
+        self.run("export PATH=/bin:/boot")
+
+    def run(self, line, timeout=60):
+        output = self.command(line, timeout)[0]
+        print(f"$ {line}{output.decode(errors='replace')}", flush=True)
+        return output
+
+
+def linux_initrd(image, directory):
+    """An initramfs that loads krnl with the host's kexec-tools."""
+    root = directory / "initrd"
+    for name in ("proc", "sys", "dev"):
+        (root / name).mkdir(parents=True)
+    path = os.environ["PATH"] + ":/sbin:/usr/sbin"
+    for tool in ("sh", "mount", "kexec"):
+        source = shutil.which(tool, path=path)
+        if not source:
+            raise RuntimeError(f"Missing {tool}")
+        libraries = subprocess.run(["ldd", source], capture_output=True, text=True).stdout
+        for file, target in [(source, f"/bin/{tool}")] + [(f, f) for f in re.findall(r"/\S+", libraries)]:
+            target = root / target[1:]
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(file, target)
+            target.chmod(0o755)
+    shutil.copyfile(image, root / "krnl")
+    init = root / "init"
+    init.write_text("""#!/bin/sh
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+kexec -c -l /krnl --append="root=/dev/blk0 kexec_test=1" && kexec -e
+echo "kexec from Linux failed"
+""")
+    init.chmod(0o755)
+    files = subprocess.run(["find", "."], cwd=root, check=True, capture_output=True).stdout
+    archive = directory / "initrd.cpio"
+    with archive.open("wb") as output:
+        subprocess.run(["cpio", "-o", "-H", "newc", "--quiet"], cwd=root, input=files, stdout=output, check=True)
+    return archive
+
+
+def test(build, ovmf, directory, q35, arm, linux):
     image = build / ("krnl.bin" if arm else "krnl.bzImage")
     root = directory / "root"
     root.mkdir()
     shutil.copyfile(image, root / "next")
+    (root / "bin").mkdir()
+    for tool in ("kexec", "cat", "ping"):
+        shutil.copy(build.parent / ("aarch64" if arm else "x86_64") / f"user/ext2_{tool}.elf", root / "bin" / tool)
     (root / "bad").write_bytes(b"truncated image")
     damaged = bytearray(image.read_bytes())
     damaged[-1] ^= 1
@@ -49,7 +82,7 @@ def test(build, ovmf, directory, q35, arm):
         (root / "other").write_bytes(other)
         failures.append(("other", -6))
     disk = directory / "disk.img"
-    subprocess.run([shutil.which("mke2fs") or "/usr/sbin/mke2fs", "-q", "-t", "ext2",
+    subprocess.run([shutil.which("mke2fs") or "/sbin/mke2fs", "-q", "-t", "ext2",
                     "-F", "-d", root, disk, "96M" if arm else "64M"], check=True)
     machine = "q35" if q35 else "pc"
     cpus = 4 if q35 else 2
@@ -73,29 +106,41 @@ def test(build, ovmf, directory, q35, arm):
     if ovmf:
         args += ["-drive", f"if=pflash,format=raw,readonly=on,file={ovmf}"]
         image = build / "esp/EFI/BOOT/BOOTX64.EFI"
-    args += ["-kernel", image, "-append", "root=/dev/blk0 kexec_test=1"]
+    if linux:
+        args[args.index("-m") + 1] = "1G"
+        args += ["-kernel", linux, "-initrd", linux_initrd(build / "krnl.bzImage", directory),
+                 "-append", "console=ttyS0 panic=-1"]
+    else:
+        args += ["-kernel", image, "-append", "root=/dev/blk0 kexec_test=1"]
+    if linux and os.access("/dev/kvm", os.W_OK):
+        args += ["-accel", "kvm", "-cpu", "kvm64"]
+    smp = f"online_cpus={cpus} mask={(1 << cpus) - 1:#x} ipi_all=OK".encode()
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT) as vm:
         try:
-            prompt(vm)
+            console = Console(vm)
+            if linux and b"kexec_test=1" not in console.run("cat /proc/cmdline"):
+                raise RuntimeError("Lost command line from Linux")
+            if linux and smp not in console.boot:
+                raise RuntimeError("Missing CPU after Linux")
             for name, error in failures:
-                rejected = prompt(vm, f"kexec /ext2/{name}")
-                if f"kexec failed ({error})".encode() not in rejected:
+                if f"kexec failed ({error})".encode() not in console.run(f"kexec /{name}"):
                     raise RuntimeError(f"Unexpected result loading {name}")
             for cycle in range(2):
                 marker = f"saved-{cycle}"
-                prompt(vm, f"echo {marker} > /ext2/marker")
+                console.run(f"echo {marker} > /marker")
                 start = time.monotonic()
-                boot = prompt(vm, "kexec /ext2/next")
+                console.send(b"kexec /next\r")
+                console = Console(vm)
                 print(f"Command to shell prompt: {time.monotonic() - start:.2f} s")
-                smp = f"online_cpus={cpus} mask={(1 << cpus) - 1:#x} ipi_all=OK".encode()
-                if smp not in boot or (not arm and b"paging ready (bzimage" not in boot):
+                if smp not in console.boot or (not arm and b"paging ready (bzimage" not in console.boot):
                     raise RuntimeError("Missing fresh kernel or second CPU")
-                if b"kexec_test=1" not in prompt(vm, "cat /proc/cmdline"):
+                if b"kexec_test=1" not in console.run("cat /proc/cmdline"):
                     raise RuntimeError("Lost command line")
-                if marker.encode() not in prompt(vm, "cat /ext2/marker"):
+                if marker.encode() not in console.run("cat /marker"):
                     raise RuntimeError("Lost write across reboot")
-                if b"icmp_echo_reply" not in prompt(vm, "ping 10.0.2.2"):
+                console.run("ping 10.0.2.2")
+                if console.status():
                     raise RuntimeError("Network unavailable after reboot")
         finally:
             vm.terminate()
@@ -106,12 +151,13 @@ if __name__ == "__main__":
     parser.add_argument("--build", type=Path)
     parser.add_argument("--arm64", type=int, choices=(2, 4), help="test QEMU virt with this many CPUs")
     parser.add_argument("--ovmf", help="start the first kernel through this UEFI firmware")
+    parser.add_argument("--linux", help="start this x86_64 Linux kernel first and kexec krnl from it")
     parser.add_argument("--q35", action="store_true", help="use four CPUs, AHCI and xHCI")
     options = parser.parse_args()
-    if options.arm64 and (options.ovmf or options.q35):
-        parser.error("--ovmf and --q35 require x86_64")
+    if options.arm64 and (options.ovmf or options.q35 or options.linux):
+        parser.error("--ovmf, --q35 and --linux require x86_64")
     if not options.build:
         options.build = Path("build/aarch64-qemu-virt" if options.arm64 else "build/x86_64-efi")
     with tempfile.TemporaryDirectory() as work:
-        test(options.build, options.ovmf, Path(work), options.q35, options.arm64)
+        test(options.build, options.ovmf, Path(work), options.q35, options.arm64, options.linux)
     print("PASS kexec")

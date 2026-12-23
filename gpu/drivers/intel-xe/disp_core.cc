@@ -4,6 +4,7 @@
 
 #include "display.h"
 #include "xe_tables.h"
+#include "drivers/intel-common/combo_phy.h"
 
 namespace fb::xe {
 
@@ -11,41 +12,9 @@ namespace {
 
 using namespace reg;
 
-uint32_t phy_rd(Device& d, uint32_t phy, uint32_t off) { return d.rd(combo_phy_base(phy) + off); }
-void phy_wr(Device& d, uint32_t phy, uint32_t off, uint32_t v) { d.wr(combo_phy_base(phy) + off, v); }
-void phy_rmw(Device& d, uint32_t phy, uint32_t off, uint32_t clr, uint32_t set) {
-    d.rmw(combo_phy_base(phy) + off, clr, set);
-}
-
 // DG1 has PHY_MISC for PHY A/B only; A drives B and C drives D (intel_combo_phy.c:130-216).
 bool has_phy_misc(uint32_t phy) { return phy < 2; }
 bool phy_is_master(uint32_t phy) { return phy == 0 || phy == 2; }
-
-// icl_get_procmon_ref_values(): COMP_DW3 process/voltage, unknown values fall back to 0.85V dot0.
-const tables::Procmon& procmon(Device& d, uint32_t phy) {
-    switch (phy_rd(d, phy, kPhyCompDw3) & kProcessVoltageMask) {
-    case 0x01000000: return tables::kProcmon[1];
-    case 0x05000000: return tables::kProcmon[2];
-    case 0x02000000: return tables::kProcmon[3];
-    case 0x06000000: return tables::kProcmon[4];
-    default: return tables::kProcmon[0];
-    }
-}
-
-// icl_combo_phy_verify_state() (intel_combo_phy.c:151-258).
-bool phy_initialized(Device& d, uint32_t phy) {
-    if (has_phy_misc(phy) && (d.rd(phy_misc(phy)) & kDeIoCompPwrDown)) return false;
-    if (!(phy_rd(d, phy, kPhyCompDw0) & kCompInit)) return false;
-    const uint32_t tx8 = phy_rd(d, phy, phy_tx_ln(0) + 8 * 4);
-    if (!(tx8 & kOdccClkSel) || (tx8 & kOdccDivSelMask) != kOdccDivSel2) return false;
-    if (phy_rd(d, phy, kPhyPcsDw1Ln0) & kDccModeSelectMask) return false;
-    const tables::Procmon& pm = procmon(d, phy);
-    if ((phy_rd(d, phy, kPhyCompDw1) & 0x00ff00ff) != pm.dw1 || phy_rd(d, phy, kPhyCompDw9) != pm.dw9 ||
-        phy_rd(d, phy, kPhyCompDw10) != pm.dw10)
-        return false;
-    if (phy_is_master(phy) && !(phy_rd(d, phy, kPhyCompDw8) & kIrefgen)) return false;
-    return (phy_rd(d, phy, kPhyClDw5) & kClPowerDownEnable) != 0;
-}
 
 uint32_t cdclk_decimal(uint32_t khz) { return (khz - 1000 + 250) / 500; } // DIV_ROUND_CLOSEST(cdclk - 1000, 500)
 
@@ -116,23 +85,9 @@ void dc_states_off(Device& d) {
     }
 }
 
-// icl_combo_phys_init() for PHY A..D (intel_combo_phy.c:309-373).
+// icl_combo_phys_init() for PHY A..D with the display 12 steps (intel_combo_phy.c:309-373).
 void combo_phy_init(Device& d) {
-    for (uint32_t phy = 0; phy < 4; ++phy) {
-        if (phy_initialized(d, phy)) continue;
-        if (has_phy_misc(phy)) d.rmw(phy_misc(phy), kDeIoCompPwrDown, 0);
-        uint32_t v = phy_rd(d, phy, phy_tx_ln(0) + 8 * 4);
-        v = (v & ~kOdccDivSelMask) | kOdccClkSel | kOdccDivSel2;
-        phy_wr(d, phy, kPhyTxGrp + 8 * 4, v);
-        phy_wr(d, phy, kPhyPcsDw1Grp, phy_rd(d, phy, kPhyPcsDw1Ln0) & ~kDccModeSelectMask);
-        const tables::Procmon& pm = procmon(d, phy);
-        phy_rmw(d, phy, kPhyCompDw1, 0xffu << 16 | 0xff, pm.dw1);
-        phy_wr(d, phy, kPhyCompDw9, pm.dw9);
-        phy_wr(d, phy, kPhyCompDw10, pm.dw10);
-        if (phy_is_master(phy)) phy_rmw(d, phy, kPhyCompDw8, 0, kIrefgen);
-        phy_rmw(d, phy, kPhyCompDw0, 0, kCompInit);
-        phy_rmw(d, phy, kPhyClDw5, 0, kClPowerDownEnable);
-    }
+    for (uint32_t phy = 0; phy < 4; ++phy) intel::combo::init(d, phy, has_phy_misc(phy), phy_is_master(phy), true);
 }
 
 // hsw_power_well_enable(): fuse PG wait, request, state, fuse PG of the well (intel_display_power_well.c:339-468).

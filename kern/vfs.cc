@@ -112,7 +112,20 @@ void release_task_strings(Task& t) {
     drop_ns(t);
     t.args.release();
     t.env.release();
+    t.groups.release();
     t.cwd.release();
+}
+
+// Environment, groups, umask and directory of a new process; without a parent the defaults of the first one
+bool inherit_settings(Task& t, const Task* parent) {
+    if (!parent) {
+        t.umask = 022;
+        return t.cwd.assign("/", 1);
+    }
+    const Task& p = process_of(parent);
+    t.umask = p.umask;
+    return (p.env.empty() || t.env.assign(p.env)) && t.groups.assign(p.groups) &&
+           (p.cwd.empty() ? t.cwd.assign("/", 1) : t.cwd.assign(p.cwd));
 }
 
 // RLIMIT_STACK-style user stack reservation: Linux's 8 MiB default where the
@@ -483,7 +496,7 @@ int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len,
     msg.client_uid = t->uid;
     msg.client_gid = t->gid;
     msg.op = static_cast<uint32_t>(abi::OpCode::kOpen);
-    msg.file_offset = sqe.op_flags & ~abi::kOpenCloseOnExec;
+    msg.file_offset = masked_mode(t, sqe.op_flags & ~abi::kOpenCloseOnExec, abi::OpCode::kOpen);
     if (tty) {
         msg.fid = tty->fid;
         msg.file_offset |= static_cast<uint64_t>(tty->generation) << 32;
@@ -1295,6 +1308,7 @@ int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len,
         return found(FdKind::kProcUptime);
     }
     if (str_eq(resolved, resolved_len, "/proc/cmdline")) {
+        if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm; // may hold passwords
         return found(FdKind::kProcCmdline);
     }
     if (str_eq(resolved, resolved_len, "/proc/version")) {
@@ -1410,6 +1424,57 @@ int32_t controlling_tty(Task& process, uint64_t fd, ControllingTty& out) {
     return abi::kErrOk;
 }
 
+bool in_group(Task& t, uint32_t gid) {
+    const kern::ByteBuf& groups = process_of(&t).groups;
+    if (t.gid == gid) return true;
+    for (size_t i = 0; i + sizeof(uint16_t) <= groups.size(); i += sizeof(uint16_t)) {
+        uint16_t g;
+        __builtin_memcpy(&g, groups.data() + i, sizeof(g));
+        if (g == gid) return true;
+    }
+    return false;
+}
+
+int32_t handle_groups(Task* t, const abi::Sqe& sqe) {
+    kern::ByteBuf& groups = process_of(t).groups;
+    const size_t bytes = size_t{sqe.len} * sizeof(uint16_t);
+    if (sqe.op_flags == abi::kGroupsTest) {
+        Task* const who = find_task_by_id(sqe.handle);
+        return who ? in_group(*who, sqe.len) : 0;
+    }
+    if (sqe.op_flags == abi::kGroupsGet) {
+        if (sqe.len != 0 && (bytes < groups.size() || (!groups.empty() &&
+            !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), groups.data(), groups.size())))) return abi::kErrInval;
+        return static_cast<int32_t>(groups.size() / sizeof(uint16_t));
+    }
+    if (sqe.op_flags != abi::kGroupsSet || sqe.len > 0x10000u) return abi::kErrInval;
+    if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+    kern::ByteBuf next{};
+    ByteBufGuard guard{next};
+    if (bytes != 0) {
+        if (!next.reserve(bytes)) return abi::kErrNoMem;
+        next.set_size(bytes);
+        if (!copy_from_user(next.data(), static_cast<hal::VirtAddr>(sqe.addr), bytes)) return abi::kErrInval;
+    }
+    groups.release();
+    return groups.assign(next) ? abi::kErrOk : abi::kErrNoMem;
+}
+
+uint32_t masked_mode(const Task* t, uint32_t flags, abi::OpCode op) {
+    if ((flags & abi::kCreateMode) == 0) {
+        if (op == abi::OpCode::kOpen && (flags & abi::kOpenCreate) == 0) return flags;
+        flags |= abi::kCreateMode | (op == abi::OpCode::kMkdir ? 0777u : 0666u) << abi::kCreateModeShift;
+    }
+    return flags & ~(static_cast<uint32_t>(process_of(t).umask) << abi::kCreateModeShift);
+}
+
+bool may_open_service(Task& t, const ServiceEndpoint& svc, uint32_t flags) {
+    if (t.uid == 0 || (t.caps & kCapSuper) != 0) return true;
+    const uint32_t bits = in_group(t, svc.gid) ? svc.mode >> 3 : svc.mode;
+    if ((flags & (abi::kOpenRead | abi::kOpenWrite)) == 0) flags |= abi::kOpenRead; // it could still be mapped or controlled
+    return ((flags & abi::kOpenRead) == 0 || (bits & 4u) != 0) && ((flags & abi::kOpenWrite) == 0 || (bits & 2u) != 0);
+}
+
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen)) {
         release_pending_path_shm(t);
@@ -1451,6 +1516,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (g_services[i].active && !g_services[i].is_prefix &&
             str_eq(resolved, resolved_len, g_services[i].path.data())) {
             if (abi::must_create(sqe.op_flags)) return abi::kErrExists;
+            if (!may_open_service(*t, g_services[i], sqe.op_flags)) return abi::kErrPerm;
             if (g_services[i].open_notify) return forward_open(t, static_cast<uint32_t>(i), ".", 1, sqe, should_resched);
             return alloc_fd(t, FdKind::kService, static_cast<uint32_t>(i), sqe.op_flags, 0, g_services[i].epoch);
         }
@@ -1463,6 +1529,7 @@ int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         if (best_len == 1u && is_kernel_mount_path(resolved, resolved_len)) {
             return builtin_path(t, sqe, resolved, resolved_len, false);
         }
+        if (!may_open_service(*t, g_services[best_svc], sqe.op_flags)) return abi::kErrPerm;
         const char* sub = nullptr;
         size_t sub_len = 0u;
         prefix_subpath(resolved, resolved_len, best_len, sub, sub_len);
@@ -1508,7 +1575,8 @@ int32_t send_meta_op(Task* t, uint32_t svc_idx, abi::OpCode op, uint32_t op_flag
     msg.client_id = t->pid;
     msg.client_uid = t->uid;
     msg.client_gid = t->gid;
-    msg.file_offset = op == abi::OpCode::kStat ? op_flags & abi::kStatNoFollow : op_flags;
+    msg.file_offset = op == abi::OpCode::kStat ? op_flags & abi::kStatNoFollow
+                    : op == abi::OpCode::kMkdir ? masked_mode(t, op_flags, op) : op_flags;
     if (op == abi::OpCode::kFileControl) {
         shm_grant(svc.owner_task_idx, payload);
         msg.file_offset |= static_cast<uint64_t>(payload) << 32;
@@ -1936,6 +2004,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return static_cast<int32_t>(sizeof(spec));
     }
     if (fd.kind == FdKind::kProcPerf) {
+        if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
         char cmd[32]{};
         size_t clen = 0;
         if (!write_payload(t, sqe, cmd, sizeof(cmd) - 1, clen)) return abi::kErrInval;
@@ -1974,6 +2043,7 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return static_cast<int32_t>(sqe.len);
     }
     if (fd.kind == FdKind::kDevRtc) {
+        if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
         char cmd[32]{};
         size_t n = 0;
         if (!write_payload(t, sqe, cmd, sizeof(cmd) - 1, n)) return abi::kErrInval;
@@ -2066,6 +2136,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 }
                 if (is_unbind) {
                     pci_stop_dma(d);
+                    if (d.owner_pid == t->pid && (d.usb_hotplug || (d.vendor == 0x8086 && d.device == 0x15d4)))
+                        pci_release_usb_msi(d, *t);
                     d.driver[0] = '\0';
                     d.owner_pid = d.dma_pid = 0;
                     return static_cast<int32_t>(n);
@@ -3390,6 +3462,10 @@ int32_t handle_terminal(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             case abi::TtyControl::kSetAttributesFlush: bytes = sizeof(abi::TtyAttributes); break;
             case abi::TtyControl::kGetWindow:
             case abi::TtyControl::kSetWindow: bytes = sizeof(abi::TtyWindow); break;
+            case abi::TtyControl::kSetOwner:
+                if (t->uid != 0) return abi::kErrPerm;
+                bytes = sizeof(uint32_t);
+                break;
             default: return abi::kErrNotTty;
         }
         if (sqe.len != bytes || (bytes && (!(sqe.flags & abi::kSqeFlagShm) ||

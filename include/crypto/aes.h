@@ -1,10 +1,11 @@
-// AES-128 block cipher (FIPS 197), with the instructions of the CPU where it has them
+// AES-128 and AES-256 block cipher (FIPS 197), with the instructions of the CPU where it has them
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
 #include "abi/endian.h"
+#include "block_hash.h"
 #include "wipe.h"
 
 #if defined(__x86_64__) || defined(__aarch64__) || (!__STDC_HOSTED__ && defined(__riscv) && __riscv_xlen == 64)
@@ -26,7 +27,7 @@
 
 namespace crypto {
 
-constexpr size_t kAesBlock = 16, kAes128Rounds = 10;
+constexpr size_t kAesBlock = 16;
 
 namespace aes {
 
@@ -69,21 +70,78 @@ inline constexpr uint8_t kInvSbox[256] = {
 };
 
 struct alignas(8) Keys { // a round key per row, in the byte order of AES
-    uint8_t k[kAes128Rounds + 1][kAesBlock];
+    uint8_t k[15][kAesBlock];
+    uint32_t rounds;
 };
 
-inline uint8_t xtime(uint8_t x) { return static_cast<uint8_t>((x << 1) ^ (0x1B & -(x >> 7))); }
+constexpr uint8_t xtime(uint8_t x) { return static_cast<uint8_t>((x << 1) ^ (0x1B & -(x >> 7))); }
 
-inline void expand(Keys& keys, const uint8_t key[16]) {
-    __builtin_memcpy(keys.k[0], key, 16);
-    uint8_t rcon = 1;
-    for (size_t r = 1; r <= kAes128Rounds; ++r, rcon = xtime(rcon)) {
-        const uint8_t* prev = keys.k[r - 1];
-        uint8_t* next = keys.k[r];
-        for (size_t i = 0; i < 4; ++i) next[i] = prev[i] ^ kSbox[prev[12 + (i + 1) % 4]];
-        next[0] ^= rcon;
-        for (size_t i = 4; i < 16; ++i) next[i] = prev[i] ^ next[i - 4];
+// SubBytes and MixColumns, or their inverses, of a byte in row 0, as a little-endian column
+template <bool Decrypt> struct RoundTable {
+    uint32_t t[256]{};
+    constexpr RoundTable() {
+        for (size_t i = 0; i < 256; ++i) {
+            const uint8_t x = Decrypt ? kInvSbox[i] : kSbox[i], x2 = xtime(x), x4 = xtime(x2), x8 = xtime(x4);
+            const uint32_t a = Decrypt ? x8 ^ x4 ^ x2 : x2, b = Decrypt ? x8 ^ x : x, c = Decrypt ? x8 ^ x4 ^ x : x, d = Decrypt ? x8 ^ x2 ^ x : x2 ^ x;
+            t[i] = a | b << 8 | c << 16 | d << 24;
+        }
     }
+};
+template <bool Decrypt> inline constexpr RoundTable<Decrypt> kRoundTable{};
+
+template <bool Decrypt> uint32_t mix_columns(const uint8_t* b) {
+    const uint32_t* t = kRoundTable<Decrypt>.t;
+    return t[b[0]] ^ rotl(t[b[1]], 8) ^ rotl(t[b[2]], 16) ^ rotl(t[b[3]], 24);
+}
+
+// `len` is 16 or 32.
+inline void expand(Keys& keys, const uint8_t* key, size_t len) {
+    uint8_t *k = keys.k[0], rcon = 1, t[4];
+    keys.rounds = static_cast<uint32_t>(len / 4 + 6);
+    __builtin_memcpy(k, key, len);
+    for (size_t i = len; i < kAesBlock * (keys.rounds + 1); i += 4) {
+        const bool first = i % len == 0, sub = first || i % len == 16;
+        for (size_t j = 0; j < 4; ++j) t[j] = k[i - 4 + (first ? (j + 1) % 4 : j)];
+        for (size_t j = 0; j < 4 && sub; ++j) t[j] = kSbox[t[j]];
+        if (first) t[0] ^= rcon, rcon = xtime(rcon);
+        for (size_t j = 0; j < 4; ++j) k[i + j] = k[i + j - len] ^ t[j];
+    }
+    wipe(t, sizeof(t));
+}
+
+// Reversed, and with InvMixColumns applied, so that decryption has the order of steps of encryption
+inline void expand_decrypt(Keys& keys, const uint8_t* key, size_t len) {
+    Keys forward;
+    expand(forward, key, len);
+    keys.rounds = forward.rounds;
+    for (size_t r = 0; r <= keys.rounds; ++r) {
+        const uint8_t* from = forward.k[keys.rounds - r];
+        for (size_t c = 0; c < kAesBlock; c += 4) {
+            uint8_t b[4];
+            for (size_t i = 0; i < 4; ++i) b[i] = kSbox[from[c + i]];
+            if (r == 0 || r == keys.rounds) __builtin_memcpy(keys.k[r] + c, from + c, 4);
+            else abi::wr_le32(keys.k[r] + c, mix_columns<true>(b));
+            wipe(b, sizeof(b));
+        }
+    }
+    wipe(&forward, sizeof(forward));
+}
+
+template <bool Decrypt> void block_sw(const Keys& ks, const uint8_t* in, uint8_t* out) {
+    const uint8_t* box = Decrypt ? kInvSbox : kSbox;
+    uint32_t s[4], t[4];
+    for (size_t c = 0; c < 4; ++c) s[c] = abi::rd_le32(in + 4 * c) ^ abi::rd_le32(ks.k[0] + 4 * c);
+    for (size_t r = 1; r <= ks.rounds; ++r) {
+        for (size_t c = 0; c < 4; ++c) {
+            uint8_t b[4]; // with ShiftRows
+            for (size_t i = 0; i < 4; ++i) b[i] = static_cast<uint8_t>(s[(Decrypt ? c - i : c + i) % 4] >> (8 * i));
+            if (r < ks.rounds) t[c] = mix_columns<Decrypt>(b);
+            else t[c] = box[b[0]] | static_cast<uint32_t>(box[b[1]]) << 8 | static_cast<uint32_t>(box[b[2]]) << 16 | static_cast<uint32_t>(box[b[3]]) << 24;
+            t[c] ^= abi::rd_le32(ks.k[r] + 4 * c);
+        }
+        __builtin_memcpy(s, t, sizeof(s));
+    }
+    for (size_t c = 0; c < 4; ++c) abi::wr_le32(out + 4 * c, s[c]);
 }
 
 // Unlike encryption, decryption is an option of its own on RV64.
@@ -111,47 +169,49 @@ inline Cpu cpu() {
 #endif
 }
 
+// `N` blocks at once, as the instructions take several cycles but one or two start in each. With `mask`, a block
+// per block, that is added before and after (XEX).
 #if defined(__x86_64__)
+template <bool Decrypt, size_t N>
 __attribute__((target("aes")))
-inline void prepare_decrypt(Keys& keys) {
-    for (int r = 1; r < 10; ++r) {
-        auto* key = reinterpret_cast<__m128i_u*>(keys.k[r]);
-        _mm_storeu_si128(key, _mm_aesimc_si128(_mm_loadu_si128(key)));
-    }
-}
-
-template<bool Decrypt>
-__attribute__((target("aes")))
-void block_hw(const Keys& ks, const uint8_t* in, uint8_t* out) {
+void blocks_hw(const Keys& ks, const uint8_t* in, uint8_t* out, const uint8_t* mask) {
     auto load = [](const uint8_t* p) { return _mm_loadu_si128(reinterpret_cast<const __m128i_u*>(p)); };
-    auto block = _mm_xor_si128(load(in), load(ks.k[0]));
-    for (int r = 1; r < 10; ++r) {
-        const auto key = load(ks.k[r]);
-        block = Decrypt ? _mm_aesdec_si128(block, key) : _mm_aesenc_si128(block, key);
+    __m128i b[N];
+    const auto first = load(ks.k[0]), last = load(ks.k[ks.rounds]);
+    for (size_t i = 0; i < N; ++i) {
+        b[i] = _mm_xor_si128(load(in + 16 * i), first);
+        if (mask) b[i] = _mm_xor_si128(b[i], load(mask + 16 * i));
     }
-    const auto last = load(ks.k[10]);
-    block = Decrypt ? _mm_aesdeclast_si128(block, last) : _mm_aesenclast_si128(block, last);
-    _mm_storeu_si128(reinterpret_cast<__m128i_u*>(out), block);
+    for (size_t r = 1; r < ks.rounds; ++r) {
+        const auto key = load(ks.k[r]);
+        for (size_t i = 0; i < N; ++i) b[i] = Decrypt ? _mm_aesdec_si128(b[i], key) : _mm_aesenc_si128(b[i], key);
+    }
+    for (size_t i = 0; i < N; ++i) {
+        b[i] = Decrypt ? _mm_aesdeclast_si128(b[i], last) : _mm_aesenclast_si128(b[i], last);
+        if (mask) b[i] = _mm_xor_si128(b[i], load(mask + 16 * i));
+        _mm_storeu_si128(reinterpret_cast<__m128i_u*>(out + 16 * i), b[i]);
+    }
 }
 #elif defined(__aarch64__)
+template <bool Decrypt, size_t N>
 __attribute__((target("+crypto")))
-inline void prepare_decrypt(Keys& keys) {
-    for (int r = 1; r < 10; ++r)
-        vst1q_u8(keys.k[r], vaesimcq_u8(vld1q_u8(keys.k[r])));
-}
-
-template<bool Decrypt>
-__attribute__((target("+crypto")))
-void block_hw(const Keys& ks, const uint8_t* in, uint8_t* out) {
+void blocks_hw(const Keys& ks, const uint8_t* in, uint8_t* out, const uint8_t* mask) {
     // AESE/AESD apply the key before the round, leaving the final XOR separate.
-    auto block = vld1q_u8(in);
-    for (int r = 0; r < 9; ++r) {
-        const auto key = vld1q_u8(ks.k[r]);
-        block = Decrypt ? vaesimcq_u8(vaesdq_u8(block, key)) : vaesmcq_u8(vaeseq_u8(block, key));
+    uint8x16_t b[N];
+    for (size_t i = 0; i < N; ++i) {
+        b[i] = vld1q_u8(in + 16 * i);
+        if (mask) b[i] = veorq_u8(b[i], vld1q_u8(mask + 16 * i));
     }
-    const auto last = vld1q_u8(ks.k[9]);
-    block = Decrypt ? vaesdq_u8(block, last) : vaeseq_u8(block, last);
-    vst1q_u8(out, veorq_u8(block, vld1q_u8(ks.k[10])));
+    for (size_t r = 0; r + 1 < ks.rounds; ++r) {
+        const auto key = vld1q_u8(ks.k[r]);
+        for (size_t i = 0; i < N; ++i) b[i] = Decrypt ? vaesimcq_u8(vaesdq_u8(b[i], key)) : vaesmcq_u8(vaeseq_u8(b[i], key));
+    }
+    const auto key = vld1q_u8(ks.k[ks.rounds - 1]), last = vld1q_u8(ks.k[ks.rounds]);
+    for (size_t i = 0; i < N; ++i) {
+        b[i] = veorq_u8(Decrypt ? vaesdq_u8(b[i], key) : vaeseq_u8(b[i], key), last);
+        if (mask) b[i] = veorq_u8(b[i], vld1q_u8(mask + 16 * i));
+        vst1q_u8(out + 16 * i, b[i]);
+    }
 }
 #elif !__STDC_HOSTED__ && defined(__riscv) && __riscv_xlen == 64
 inline uint64_t load_half(const uint8_t* p) {
@@ -160,74 +220,61 @@ inline uint64_t load_half(const uint8_t* p) {
     return v;
 }
 
-__attribute__((target("arch=+zknd")))
-inline void prepare_decrypt(Keys& keys) {
-    for (int r = 1; r < 10; ++r) {
-        for (int i = 0; i < 16; i += 8) {
-            auto* half = static_cast<uint8_t*>(__builtin_assume_aligned(keys.k[r] + i, 8));
-            const uint64_t key = __builtin_riscv_aes64im(load_half(half));
-            __builtin_memcpy(half, &key, sizeof(key));
-        }
-    }
-}
-
-template<bool Decrypt>
+template <bool Decrypt, size_t N>
 __attribute__((target("arch=+zkne,+zknd")))
-void block_hw(const Keys& ks, const uint8_t* in, uint8_t* out) {
+void blocks_hw(const Keys& ks, const uint8_t* in, uint8_t* out, const uint8_t* mask) {
     // Only the key schedules are aligned, the blocks may start at any byte.
-    uint64_t lo = load_half(in) ^ load_half(ks.k[0]);
-    uint64_t hi = load_half(in + 8) ^ load_half(ks.k[0] + 8);
+    uint64_t lo[N], hi[N];
+    for (size_t i = 0; i < N; ++i) {
+        lo[i] = load_half(in + 16 * i) ^ load_half(ks.k[0]), hi[i] = load_half(in + 16 * i + 8) ^ load_half(ks.k[0] + 8);
+        if (mask) lo[i] ^= load_half(mask + 16 * i), hi[i] ^= load_half(mask + 16 * i + 8);
+    }
     // The same instruction with reversed operands computes the upper half.
-    for (int r = 1; r < 10; ++r) {
-        uint64_t l, h;
-        if constexpr (Decrypt) {
-            l = __builtin_riscv_aes64dsm(lo, hi);
-            h = __builtin_riscv_aes64dsm(hi, lo);
-        } else {
-            l = __builtin_riscv_aes64esm(lo, hi);
-            h = __builtin_riscv_aes64esm(hi, lo);
+    for (size_t r = 1; r <= ks.rounds; ++r) {
+        const uint64_t k0 = load_half(ks.k[r]), k1 = load_half(ks.k[r] + 8);
+        for (size_t i = 0; i < N; ++i) {
+            uint64_t l, h;
+            if constexpr (Decrypt) {
+                l = r < ks.rounds ? __builtin_riscv_aes64dsm(lo[i], hi[i]) : __builtin_riscv_aes64ds(lo[i], hi[i]);
+                h = r < ks.rounds ? __builtin_riscv_aes64dsm(hi[i], lo[i]) : __builtin_riscv_aes64ds(hi[i], lo[i]);
+            } else {
+                l = r < ks.rounds ? __builtin_riscv_aes64esm(lo[i], hi[i]) : __builtin_riscv_aes64es(lo[i], hi[i]);
+                h = r < ks.rounds ? __builtin_riscv_aes64esm(hi[i], lo[i]) : __builtin_riscv_aes64es(hi[i], lo[i]);
+            }
+            lo[i] = l ^ k0, hi[i] = h ^ k1;
         }
-        lo = l ^ load_half(ks.k[r]);
-        hi = h ^ load_half(ks.k[r] + 8);
     }
-    uint64_t l, h;
-    if constexpr (Decrypt) {
-        l = __builtin_riscv_aes64ds(lo, hi) ^ load_half(ks.k[10]);
-        h = __builtin_riscv_aes64ds(hi, lo) ^ load_half(ks.k[10] + 8);
-    } else {
-        l = __builtin_riscv_aes64es(lo, hi) ^ load_half(ks.k[10]);
-        h = __builtin_riscv_aes64es(hi, lo) ^ load_half(ks.k[10] + 8);
+    for (size_t i = 0; i < N; ++i) {
+        if (mask) lo[i] ^= load_half(mask + 16 * i), hi[i] ^= load_half(mask + 16 * i + 8);
+        __builtin_memcpy(out + 16 * i, &lo[i], 8);
+        __builtin_memcpy(out + 16 * i + 8, &hi[i], 8);
     }
-    __builtin_memcpy(out, &l, 8);
-    __builtin_memcpy(out + 8, &h, 8);
 }
 #endif
 
 } // namespace aes
 
-class Aes128 {
+template <bool Decrypt> class AesCipher {
 public:
-    explicit Aes128(const uint8_t key[16], bool hardware = aes::cpu().encrypt) : hardware_(hardware) { aes::expand(keys_, key); }
-    ~Aes128() { wipe(this, sizeof(*this)); }
-    Aes128(const Aes128&) = delete;
-    Aes128& operator=(const Aes128&) = delete;
+    AesCipher(const uint8_t* key, size_t len, bool hardware) : hardware_(hardware) {
+        if constexpr (Decrypt) aes::expand_decrypt(keys_, key, len);
+        else aes::expand(keys_, key, len);
+    }
+    ~AesCipher() { wipe(this, sizeof(*this)); }
+    AesCipher(const AesCipher&) = delete;
+    AesCipher& operator=(const AesCipher&) = delete;
 
-    // One block; `out` may be `in`.
-    void encrypt(const uint8_t in[kAesBlock], uint8_t out[kAesBlock]) const {
+    // `N` blocks, each XORed with its block of `mask` before and after if there is one; `out` may be `in`.
+    template <size_t N> void crypt(const uint8_t* in, uint8_t* out, const uint8_t* mask = nullptr) const {
 #if defined(CRYPTO_AES_HW)
-        if (hardware_) return aes::block_hw<false>(keys_, in, out);
+        if (hardware_) return aes::blocks_hw<Decrypt, N>(keys_, in, out, mask);
 #endif
-        uint8_t s[16], t[16];
-        for (size_t i = 0; i < 16; ++i) s[i] = in[i] ^ keys_.k[0][i];
-        for (size_t r = 1; r <= kAes128Rounds; ++r) {
-            for (size_t i = 0; i < 16; ++i) t[i] = aes::kSbox[s[i * 5 % 16]]; // with ShiftRows
-            for (size_t c = 0; c < 16 && r < kAes128Rounds; c += 4) {
-                const uint8_t a = t[c], all = t[c] ^ t[c + 1] ^ t[c + 2] ^ t[c + 3];
-                for (size_t i = 0; i < 4; ++i) t[c + i] ^= all ^ aes::xtime(t[c + i] ^ (i < 3 ? t[c + i + 1] : a));
-            }
-            for (size_t i = 0; i < 16; ++i) s[i] = t[i] ^ keys_.k[r][i];
+        for (size_t i = 0; i < N * kAesBlock; i += kAesBlock) {
+            uint8_t b[kAesBlock];
+            for (size_t j = 0; j < kAesBlock; ++j) b[j] = mask ? in[i + j] ^ mask[i + j] : in[i + j];
+            aes::block_sw<Decrypt>(keys_, b, b);
+            for (size_t j = 0; j < kAesBlock; ++j) out[i + j] = mask ? b[j] ^ mask[i + j] : b[j];
         }
-        __builtin_memcpy(out, s, 16);
     }
 
 private:
@@ -235,46 +282,25 @@ private:
     [[maybe_unused]] bool hardware_;
 };
 
-// Only key unwrapping needs the inverse cipher, the other modes encrypt in both directions.
-class Aes128Decrypt {
+// Keys of 16 or 32 bytes
+class Aes : public AesCipher<false> {
 public:
-    explicit Aes128Decrypt(const uint8_t key[16], bool hardware = aes::cpu().decrypt) : hardware_(hardware) {
-        aes::Keys forward;
-        aes::expand(forward, key);
-        for (size_t r = 0; r <= kAes128Rounds; ++r) __builtin_memcpy(keys_.k[r], forward.k[kAes128Rounds - r], 16);
-        wipe(&forward, sizeof(forward));
-#if defined(CRYPTO_AES_HW)
-        if (hardware_) aes::prepare_decrypt(keys_);
-#endif
-    }
-    ~Aes128Decrypt() { wipe(this, sizeof(*this)); }
-    Aes128Decrypt(const Aes128Decrypt&) = delete;
-    Aes128Decrypt& operator=(const Aes128Decrypt&) = delete;
+    Aes(const uint8_t* key, size_t len, bool hardware = aes::cpu().encrypt) : AesCipher(key, len, hardware) {}
+    void encrypt(const uint8_t in[kAesBlock], uint8_t out[kAesBlock]) const { crypt<1>(in, out); }
+};
 
-    // One block; `out` may be `in`.
-    void decrypt(const uint8_t in[kAesBlock], uint8_t out[kAesBlock]) const {
-#if defined(CRYPTO_AES_HW)
-        if (hardware_) return aes::block_hw<true>(keys_, in, out);
-#endif
-        uint8_t s[16], t[16];
-        for (size_t i = 0; i < 16; ++i) s[i] = in[i] ^ keys_.k[0][i];
-        for (size_t r = 1; r <= kAes128Rounds; ++r) {
-            for (size_t i = 0; i < 16; ++i) t[i] = aes::kInvSbox[s[i * 13 % 16]] ^ keys_.k[r][i]; // with InvShiftRows
-            for (size_t c = 0; c < 16 && r < kAes128Rounds; c += 4) {
-                // MixColumns after adding 4 * (a0 ^ a2) and 4 * (a1 ^ a3) is its inverse.
-                const uint8_t u = aes::xtime(aes::xtime(t[c] ^ t[c + 2])), v = aes::xtime(aes::xtime(t[c + 1] ^ t[c + 3]));
-                t[c] ^= u, t[c + 2] ^= u, t[c + 1] ^= v, t[c + 3] ^= v;
-                const uint8_t a = t[c], all = t[c] ^ t[c + 1] ^ t[c + 2] ^ t[c + 3];
-                for (size_t i = 0; i < 4; ++i) t[c + i] ^= all ^ aes::xtime(t[c + i] ^ (i < 3 ? t[c + i + 1] : a));
-            }
-            __builtin_memcpy(s, t, 16);
-        }
-        __builtin_memcpy(out, s, 16);
-    }
+// Only key unwrapping and XTS need the inverse cipher, the other modes encrypt in both directions.
+class AesDecrypt : public AesCipher<true> {
+public:
+    AesDecrypt(const uint8_t* key, size_t len, bool hardware = aes::cpu().decrypt) : AesCipher(key, len, hardware) {}
+    void decrypt(const uint8_t in[kAesBlock], uint8_t out[kAesBlock]) const { crypt<1>(in, out); }
+};
 
-private:
-    aes::Keys keys_;
-    [[maybe_unused]] bool hardware_;
+struct Aes128 : Aes {
+    explicit Aes128(const uint8_t key[16], bool hardware = aes::cpu().encrypt) : Aes(key, 16, hardware) {}
+};
+struct Aes128Decrypt : AesDecrypt {
+    explicit Aes128Decrypt(const uint8_t key[16], bool hardware = aes::cpu().decrypt) : AesDecrypt(key, 16, hardware) {}
 };
 
 } // namespace crypto

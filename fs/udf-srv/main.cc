@@ -5,6 +5,7 @@
 #include "common/fs_space.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
+#include "common/path_walk.h"
 #include "common/ring_client.h"
 #include "abi/endian.h"
 #include "usr/usr.h"
@@ -197,6 +198,7 @@ struct UdfEntry {
     uint8_t  ad_type;   // icb_flags & 7
     uint32_t ad_off;
     uint32_t ad_len;
+    usr::Owner owner{};
 
     bool is_dir() const { return file_type == kFileTypeDir; }
     bool is_symlink() const { return file_type == kFileTypeSymlink; }
@@ -214,7 +216,7 @@ struct UdfFs {
     uint32_t part_len;   // primary partition length in logical blocks
     uint32_t fsd_lbn;
     uint16_t fsd_part_ref;
-    UdfEntry root;
+    UdfEntry root_entry;
     bool     mounted;
 
     static constexpr size_t kMaxPhysParts = 8;
@@ -403,6 +405,12 @@ struct UdfFs {
         out->info_len     = rd_le64(blk + 56);
         out->unique_id    = static_cast<uint32_t>(rd_le64(blk + uid_off));
         out->file_type    = ftype;
+        // Five permission bits each for others, group and owner, the low three as in a Unix mode
+        const uint32_t perm = rd_le32(blk + 44);
+        out->owner.mode   = static_cast<uint16_t>((perm & 7u) | (perm >> 5 & 7u) << 3 | (perm >> 10 & 7u) << 6 |
+                                                  ((icb_flags & 0x100u) << 1) | ((icb_flags & 0x80u) << 3) | ((icb_flags & 0x40u) << 5));
+        out->owner.uid    = rd_le32(blk + 36);
+        out->owner.gid    = rd_le32(blk + 40);
         out->ad_type      = static_cast<uint8_t>(icb_flags & 7u);
         out->ad_off       = static_cast<uint32_t>(ad_off);
         out->ad_len       = clamped_ad;
@@ -854,7 +862,7 @@ struct UdfFs {
             if (!fsd || !valid_tag(fsd, kTagFsd) || block_size < 416u) continue;
             const uint32_t root_icb_lbn = rd_le32(fsd + 404);
             const uint16_t root_icb_part = rd_le16(fsd + 408);
-            if (!parse_icb(root_icb_lbn, root_icb_part, &root) || !root.is_dir()) continue;
+            if (!parse_icb(root_icb_lbn, root_icb_part, &root_entry) || !root_entry.is_dir()) continue;
             mounted = true;
             return true;
         }
@@ -1065,27 +1073,13 @@ struct UdfFs {
         return false;
     }
 
-    bool resolve_path(const char* rel, size_t rlen, UdfEntry* out) {
-        while (rlen > 0 && rel[0] == '/') { ++rel; --rlen; }
-        while (rlen > 0 && rel[rlen - 1u] == '/') --rlen;
-        if (rlen == 0 || (rlen == 1u && rel[0] == '.')) {
-            *out = root;
-            return true;
-        }
-        UdfEntry cur = root;
-        size_t p = 0;
-        while (p < rlen) {
-            while (p < rlen && rel[p] == '/') ++p;
-            if (p >= rlen) break;
-            const size_t start = p;
-            while (p < rlen && rel[p] != '/') ++p;
-            if (!cur.is_dir()) return false;
-            UdfEntry next{};
-            if (!dir_lookup(cur, rel + start, p - start, &next)) return false;
-            cur = next;
-        }
-        *out = cur;
-        return true;
+    // What usr::walk() asks
+    const UdfEntry& root() const { return root_entry; }
+    static bool same(const UdfEntry& a, const UdfEntry& b) { return a.icb_lbn == b.icb_lbn && a.icb_part_ref == b.icb_part_ref; }
+    static bool is_dir(const UdfEntry& n) { return n.is_dir(); }
+    static usr::Owner owner(const UdfEntry& n) { return n.owner; }
+    int32_t lookup(const UdfEntry& dir, const char* name, size_t len, UdfEntry& out) {
+        return dir_lookup(dir, name, len, &out) ? abi::kErrOk : abi::kErrNoEnt;
     }
 
     size_t list_dir(const UdfEntry& dir, char* out, size_t cap) {
@@ -1205,11 +1199,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         g_fids[slot] = OpenFid{true, true, UdfEntry{}};
                         reply_status = slot + 1;
                     }
-                } else if (!fs.resolve_path(pv.data(), pv.len(), &ent)) {
-                    reply_status = abi::kErrNoEnt;
-                } else if (abi::must_create(msg.file_offset)) {
-                    reply_status = abi::kErrExists;
-                } else {
+                } else if ((reply_status = usr::open_read_only(fs, usr::Client(ring, msg), pv, msg.file_offset, ent)) == abi::kErrOk) {
                     const int32_t slot = g_fids.free_slot();
                     if (slot < 0) {
                         reply_status = abi::kErrNoMem;
@@ -1279,11 +1269,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     is_ctl = true;
                     found = true;
                 } else {
-                    found = fs.resolve_path(pv.data(), pv.len(), &ent);
+                    reply_status = usr::open_read_only(fs, usr::Client(ring, msg), pv, 0, ent);
+                    found = reply_status == abi::kErrOk;
                 }
             }
             if (!found) {
-                reply_status = abi::kErrNoEnt;
+                if (reply_status == abi::kErrOk) reply_status = abi::kErrNoEnt;
             } else {
                 const uint32_t kind = is_ctl ? 4u : ent.is_dir() ? 2u : ent.is_symlink() ? 3u : 1u;
                 const uint32_t size = (is_ctl || ent.is_dir()) ? 0u : static_cast<uint32_t>(ent.info_len);

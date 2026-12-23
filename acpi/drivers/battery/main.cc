@@ -71,7 +71,7 @@ public:
     explicit Service(abi::IoRing& ring) : ring_(ring), acpi_(ring), smbus_(ring) {}
 
     [[noreturn]] void run(Events& events) {
-        const int32_t ep = usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kFile), sizeof(kFile) - 1, 0, 3));
+        const int32_t ep = usr::ring_call(ring_, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kFile), sizeof(kFile) - 1, 0, 3), 0644));
         if (ep < 0) {
             usr::KlogLine(ring_).s("[battery] cannot serve ").s(kFile);
             usr::exit(ring_, 1);

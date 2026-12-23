@@ -822,9 +822,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     bool scanned = false;
 
     static constexpr char kPath[] = "/dev/drivers";
-    const int32_t ep = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kServe, 0,
+    const int32_t ep = usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0,
                                                           reinterpret_cast<uintptr_t>(kPath),
-                                                          sizeof(kPath) - 1, 0, 101));
+                                                          sizeof(kPath) - 1, 0, 101), 0644));
     if (ep < 0) {
         usr::queue_exit(ring, 1);
         abi::sys_ring_enter(&ring, 0);
