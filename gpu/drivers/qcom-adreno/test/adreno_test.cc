@@ -22,6 +22,7 @@
 #include "drivers/qcom-adreno/blit.h"
 #include "drivers/qcom-adreno/tex.h"
 #include "drivers/qcom-adreno/mem.h"
+#include "drivers/qcom-adreno/prog.h"
 #include "drivers/qcom-adreno/desc.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
@@ -2406,6 +2407,100 @@ static void test_mem() {
     CHECK_EQ(m.phys.live, 0u);
 }
 
+static void test_prog() {
+    using namespace reg;
+    const ChipInfo* a730 = find_chip(0x07030001);
+    const ChipInfo* a750 = find_chip(0x43051401);
+    CHECK(a730 && a750);
+    if (!a730 || !a750) return;
+    prog::Vs vs;
+    vs.prog.iova = 0x10000, vs.prog.instrlen = 1, vs.prog.full_regs = 3, vs.prog.constlen = 8;
+    const prog::VsOutput out[2] = {{5, 4, 0xf}, {9, 12, 0x3}}; // slot 9 is not read
+    vs.outputs = out, vs.noutputs = 2, vs.position = 8, vs.vertex_id = 0;
+    prog::Fs fs;
+    fs.prog.iova = 0x20000, fs.prog.instrlen = 2, fs.prog.full_regs = 2, fs.prog.constlen = 4;
+    const prog::FsInput in[2] = {{5, 0, 0xf, false, false}, {6, 4, 0x3, true, false}}; // slot 6 is not written
+    fs.inputs = in, fs.ninputs = 2, fs.total_in = 6;
+    fs.ij_persp_pixel = 0, fs.color[0] = 4;
+    prog::Options opt;
+    opt.targets = 0x1;
+    usr::Vec<uint32_t> ib;
+    pm4::Writer o{ib};
+    CHECK(prog::emit(o, *a750, vs, fs, opt));
+    Regs r;
+    CHECK(r.parse(ib));
+    // Slot 5 at location 0, slot 6 reserves 4 and 5, the position follows at 6
+    CHECK_EQ(r.at(kSpVsOutputCntl), 2u);
+    CHECK_EQ(r.at(kSpVsOutput), 4u | 0xfu << 8 | (8u | 0xfu << 8) << 16);
+    CHECK_EQ(r.at(kSpVsVpcDest), 0u | 6u << 8);
+    CHECK_EQ(r.at(kVpcVsCntl), 10u | 6u << 8 | 0xffu << 16);
+    CHECK_EQ(r.at(kPcVsCntl), 10u);
+    CHECK_EQ(r.at(kVpcVaryingLmTransferCntl), ~0x3ffu);
+    CHECK_EQ(r.at(kVpcVaryingLmTransferCntl + 1), ~0u);
+    CHECK_EQ(r.at(kVpcVaryingInterpMode), kInterpFlat << 8 | kInterpFlat << 10);
+    CHECK_EQ(r.at(kVpcPsCntl), 6u | 0xffu << 8 | 1u << 16 | 0xffu << 24);
+    CHECK_EQ(r.at(kVfdCntl1), 0u | 0xfcu << 8 | 0xfcu << 16 | 0xfcu << 24);
+    CHECK_EQ(r.at(kSpVsCntl0), 3u << 7 | kVsCntl0MergedRegs);
+    CHECK_EQ(r.at(kSpVsBase), 0x10000u);
+    CHECK_EQ(r.at(kSpPsBase), 0x20000u);
+    CHECK_EQ(r.at(kSpVsConstConfig), 2u | kConstConfigEnabled);
+    CHECK_EQ(r.at(kSpPsConstConfig), 1u | kConstConfigEnabled);
+    CHECK_EQ(r.at(kSpPsCntl0) & (kPsCntl0Varying | kXsCntl0MergedRegs), kPsCntl0Varying | kXsCntl0MergedRegs);
+    CHECK_EQ(r.at(kSpPsCntl1) & 0xffu, 2u);
+    CHECK_EQ(r.at(kSpRegProgId0 + 1), 0u | 0xfcu << 8 | 0xfcu << 16 | 0xfcu << 24);
+    CHECK_EQ(r.at(kGrasClInterpCntl), kIjPerspPixel);
+    CHECK_EQ(r.at(kRbInterpCntl), kIjPerspPixel | kRbInterpEnable);
+    CHECK_EQ(r.at(kSpPsOutput), 4u);
+    CHECK_EQ(r.at(kSpPsOutput + 1), 0xdeadbeefu);
+    CHECK_EQ(r.at(kRbPsMrtCntl), 1u);
+    CHECK_EQ(r.at(kRbPsOutputMask), 0xfu);
+    CHECK_EQ(r.at(kSpPsOutputMask), 0xfu);
+
+    // a730: an odd count of vec4 varyings is padded; fragment coordinates need the linear barycentrics
+    fs.total_in = 4, fs.ninputs = 1, fs.frag_coord = 2, fs.coord_mask = 0x3;
+    usr::Vec<uint32_t> v2;
+    pm4::Writer o2{v2};
+    CHECK(prog::emit(o2, *a730, vs, fs, opt));
+    Regs r2;
+    CHECK(r2.parse(v2));
+    CHECK_EQ(r2.at(kVpcPsCntl) & 0xffu, 8u);
+    CHECK_EQ(r2.at(kGrasClInterpCntl), kIjPerspPixel | kIjLinearPixel | 3u << kInterpCoordMaskShift);
+    CHECK_EQ(r2.at(kSpRegProgId0 + 2), 0xfcu | 0xfcu << 8 | 2u << 16 | 4u << 24);
+    CHECK_EQ(r2.at(kSpPsCntl1) & 0xffu, 6u);
+    usr::Vec<uint32_t> v3;
+    pm4::Writer o3{v3};
+    CHECK(prog::emit(o3, *a750, vs, fs, opt));
+    Regs r3;
+    CHECK(r3.parse(v3));
+    CHECK_EQ(r3.at(kVpcPsCntl) & 0xffu, 4u);
+    CHECK_EQ(r3.at(kGrasClInterpCntl), kIjPerspPixel | 3u << kInterpCoordMaskShift);
+
+    // Point sprites, point size, clip distances and dual source blending
+    const prog::FsInput pc[1] = {{7, 0, 0x3, false, true}};
+    fs.inputs = pc, fs.ninputs = 1, fs.total_in = 2, fs.frag_coord = prog::kNoReg, fs.coord_mask = 0;
+    fs.dual_src = true, fs.color[1] = 8;
+    vs.point_size = 9, vs.clip0 = 10, vs.clip_mask = 0x3, vs.cull_mask = 0x4;
+    opt.point_sprite = true, opt.sprite_lower_left = true, opt.clip_planes = 0x1;
+    usr::Vec<uint32_t> v4;
+    pm4::Writer o4{v4};
+    CHECK(prog::emit(o4, *a750, vs, fs, opt));
+    Regs r4;
+    CHECK(r4.parse(v4));
+    CHECK_EQ(r4.at(kVpcVaryingReplaceMode), kReplS | kReplOneMinusT << 2);
+    // Locations: point coord 0-1, position 2-5, point size 6, clip distances 7-9
+    CHECK_EQ(r4.at(kVpcVsCntl), 10u | 2u << 8 | 6u << 16);
+    CHECK_EQ(r4.at(kVpcVsClipCullCntl), 0x7u | 7u << 8 | 0xffu << 16);
+    CHECK_EQ(r4.at(kGrasClVsClipCullDistance), 0x1u | 0x4u << 8);
+    CHECK_EQ(r4.at(kPcVsCntl), 10u | kPcVsCntlPsize | 7u << kPcVsCntlClipShift);
+    CHECK_EQ(r4.at(kSpVsOutputCntl), 3u);
+    CHECK_EQ(r4.at(kRbPsMrtCntl), 2u);
+    CHECK_EQ(r4.at(kRbPsOutputMask), 0xffu);
+    CHECK_EQ(r4.at(kRbPsOutputCntl), kRbPsOutputDualColor);
+    // Invalid programs
+    vs.prog.iova = 0x10040;
+    CHECK(!prog::emit(o4, *a750, vs, fs, opt));
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -2427,6 +2522,7 @@ int main() {
     test_blit();
     test_tex();
     test_mem();
+    test_prog();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

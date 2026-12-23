@@ -481,4 +481,80 @@ constexpr uint32_t kA2dOutHalf = 1u << 0;
 constexpr uint32_t kA2dPixelBlend = 1, kA2dColorSrcShift = 6, kA2dColorDstShift = 14, kA2dAlphaSrcShift = 19,
                    kA2dAlphaDstShift = 27;
 
+// Graphics shader stages (a6xx.xml); VS registers, the other geometry stages are not used yet
+constexpr uint32_t kSpVsCntl0 = 0xa800;
+constexpr uint32_t kSpVsOutputCntl = 0xa802;
+constexpr uint32_t kSpVsOutput = 0xa803;  // 16: two outputs each (regid 0-7, mask 8-11; regid 16-23, mask 24-27)
+constexpr uint32_t kSpVsVpcDest = 0xa813; // 8: four locations each
+constexpr uint32_t kSpVsProgramCounterOffset = 0xa81b;
+constexpr uint32_t kSpVsBase = 0xa81c;
+constexpr uint32_t kSpVsPvtMemParam = 0xa81e;
+constexpr uint32_t kSpVsPvtMemBase = 0xa81f;
+constexpr uint32_t kSpVsPvtMemSize = 0xa821;
+constexpr uint32_t kSpVsConfig = 0xa823;
+constexpr uint32_t kSpVsInstrSize = 0xa824;
+constexpr uint32_t kSpVsPvtMemStackOffset = 0xa825;
+constexpr uint32_t kSpVsConstConfig = 0xa827;
+constexpr uint32_t kSpVsVgsCntl = 0xa82d;
+constexpr uint32_t kSpHsConfig = 0xa83b, kSpHsConstConfig = 0xa83f;
+constexpr uint32_t kSpDsConfig = 0xa863, kSpDsConstConfig = 0xa867;
+constexpr uint32_t kSpGsConfig = 0xa894, kSpGsConstConfig = 0xa898;
+constexpr uint32_t kVsCntl0MergedRegs = 1u << 20, kVsCntl0EarlyPreamble = 1u << 21;
+constexpr uint32_t kSpPsCntl0 = 0xa980;
+constexpr uint32_t kSpPsProgramCounterOffset = 0xa982;
+constexpr uint32_t kSpPsBase = 0xa983;
+constexpr uint32_t kSpPsPvtMemParam = 0xa985;
+constexpr uint32_t kSpPsPvtMemBase = 0xa986;
+constexpr uint32_t kSpPsPvtMemSize = 0xa988;
+constexpr uint32_t kSpPsOutputMask = 0xa98b;
+constexpr uint32_t kSpPsOutputCntl = 0xa98c; // depth regid 8-15, sample mask 16-23, stencil ref 24-31
+constexpr uint32_t kSpPsMrtCntl = 0xa98d;
+constexpr uint32_t kSpPsOutput = 0xa98e; // 8: regid 0-7, half bit 8
+constexpr uint32_t kSpPsInitialTexLoadCntl = 0xa99e;
+constexpr uint32_t kSpPsPvtMemStackOffset = 0xa9a9;
+constexpr uint32_t kSpRenderCntl = 0xa9aa;
+constexpr uint32_t kSpPsCntl1 = 0xa9ae;
+constexpr uint32_t kSpLbParamLimit = 0xa9c7;
+constexpr uint32_t kSpRegProgId0 = 0xa9c8; // 4
+constexpr uint32_t kSpPsVgsCntl = 0xaa01;
+constexpr uint32_t kSpPsOutputConstCntl = 0xaa02, kSpPsOutputConstMask = 0xaa03;
+constexpr uint32_t kSpPsConstConfig = 0xab03, kSpPsConfig = 0xab04;
+constexpr uint32_t kSpGfxUsize = 0xab20;
+constexpr uint32_t kPsCntl0Thread128 = 1u << 20, kPsCntl0Varying = 1u << 22, kPsCntl0LodPixMask = 1u << 23,
+                   kPsCntl0InOutRegOverlap = 1u << 24, kPsCntl0PixLod = 1u << 26, kPsCntl0EarlyPreamble = 1u << 28;
+constexpr uint32_t kPsCntl1DeferWaveAllocDis = 1u << 8, kPsCntl1EvictBufMode1 = 1u << 9;
+constexpr uint32_t kTexLoadCntlIjWriteDisable = 1u << 3, kTexLoadCntlConstSlotShift = 6,
+                   kTexLoadCntlCoordSlotShift = 16;
+constexpr uint32_t kPsWaveCntlVaryings = 1u << 1;
+// Interpolation, varyings and position
+constexpr uint32_t kGrasClVsClipCullDistance = 0x8001;
+constexpr uint32_t kGrasClInterpCntl = 0x8005;
+constexpr uint32_t kGrasSuVsSivCntl = 0x809b;
+constexpr uint32_t kGrasLrzPsInputCntl = 0x8101, kGrasLrzPsSamplefreqCntl = 0x8109;
+constexpr uint32_t kRbInterpCntl = 0x8809, kRbPsInputCntl = 0x880a, kRbPsOutputCntl = 0x880b, kRbPsMrtCntl = 0x880c,
+                   kRbPsOutputMask = 0x880d, kRbPsSamplefreqCntl = 0x8810;
+constexpr uint32_t kVpcVsClipCullCntl = 0x9101, kVpcVsSivCntl = 0x9104;
+constexpr uint32_t kVpcVaryingInterpMode = 0x9200;  // 8, 2 bits per component location
+constexpr uint32_t kVpcVaryingReplaceMode = 0x9208; // 8, 2 bits per component location
+constexpr uint32_t kVpcVaryingLmTransferCntl = 0x9212; // 4, one disable bit per component location
+constexpr uint32_t kVpcVsCntl = 0x9301, kVpcPsCntl = 0x9304;
+constexpr uint32_t kVpcVsClipCullCntlV2 = 0x9311, kVpcVsSivCntlV2 = 0x9314;
+constexpr uint32_t kPcPsCntl = 0x9806;
+constexpr uint32_t kPcVsCntl = 0x9b01, kPcStereoRenderingCntl = 0x9b07;
+constexpr uint32_t kVfdCntl1 = 0xa001; // to VFD_CNTL_6 at 0xa006
+// a6xx_interp_cntl (GRAS_CL and RB): barycentrics and fragment coordinate components
+constexpr uint32_t kIjPerspPixel = 1u << 0, kIjPerspCentroid = 1u << 1, kIjPerspSample = 1u << 2,
+                   kIjLinearPixel = 1u << 3, kIjLinearCentroid = 1u << 4, kIjLinearSample = 1u << 5,
+                   kInterpCoordMaskShift = 6, kGrasInterpFaceness = 1u << 10, kGrasInterpCenterRhw = 1u << 11,
+                   kRbInterpEnable = 1u << 10;
+constexpr uint32_t kPsInputSampleMask = 1u << 0, kPsInputFaceness = 1u << 2, kPsInputSampleId = 1u << 3,
+                   kPsInputFragcoordSample = 1u << 4, kPsInputCenterRhw = 1u << 6;
+constexpr uint32_t kRbPsOutputDualColor = 1u << 0, kRbPsOutputZ = 1u << 1, kRbPsOutputSampMask = 1u << 2,
+                   kRbPsOutputStencilRef = 1u << 3;
+constexpr uint32_t kPcVsCntlPsize = 1u << 8, kPcVsCntlLayer = 1u << 9, kPcVsCntlView = 1u << 10,
+                   kPcVsCntlClipShift = 16;
+// a6xx_varying_interp_mode and a6xx_varying_ps_repl_mode
+constexpr uint32_t kInterpFlat = 1, kInterpZero = 2, kInterpOne = 3;
+constexpr uint32_t kReplS = 1, kReplT = 2, kReplOneMinusT = 3;
+
 } // namespace fb::adreno::reg
