@@ -172,6 +172,10 @@ constexpr uint32_t kStatusEndOfFile        = 0xC0000011u;
 constexpr uint32_t kStatusMoreProcessing   = 0xC0000016u;
 constexpr uint32_t kStatusObjectNameColl   = 0xC0000035u;
 constexpr uint32_t kStatusAccessDenied     = 0xC0000022u;
+constexpr uint32_t kStatusInvalidParameter = 0xC000000Du;
+constexpr uint32_t kStatusSharingViolation = 0xC0000043u;
+constexpr uint32_t kStatusDirNotEmpty      = 0xC0000101u;
+constexpr uint32_t kStatusNotADirectory    = 0xC0000103u;
 
 constexpr uint32_t kAttrDirectory = 0x00000010u;
 constexpr uint32_t kAttrNormal    = 0x00000080u;
@@ -1106,6 +1110,19 @@ struct SmbClient {
         return true;
     }
 
+    // Why an operation on a path failed
+    int32_t path_error() const {
+        switch (last_status) {
+        case kStatusObjectNameColl: return abi::kErrExists;
+        case kStatusAccessDenied: return abi::kErrPerm;
+        case kStatusInvalidParameter: return abi::kErrInval;
+        case kStatusSharingViolation: return abi::kErrBusy;
+        case kStatusDirNotEmpty: return abi::kErrNotEmpty;
+        case kStatusNotADirectory: return abi::kErrNotDir;
+        default: return abi::kErrNoEnt;
+        }
+    }
+
     bool smb_mkdir(abi::IoRing& ring, const char* path, size_t plen) {
         SmbFileId fid{};
         if (!smb_create(ring, path, plen, kAccessReadWrite, kAttrDirectory,
@@ -1169,14 +1186,16 @@ struct SmbClient {
         __builtin_memcpy(info.data() + 20u, dst_u16.data(), dst_u16.size());
 
         const bool ok = smb_set_info(ring, fid, kInfoTypeFile, kFileRenameInfo, info.data(), info.size());
+        const uint32_t status = last_status;
         (void)smb_close(ring, fid);
+        if (!ok) last_status = status;
         return ok;
     }
 
-    bool smb_unlink(abi::IoRing& ring, const char* path, size_t plen) {
+    bool smb_unlink(abi::IoRing& ring, const char* path, size_t plen, bool dir_only) {
         SmbFileId fid{};
         if (!smb_create(ring, path, plen, kAccessDelete, 0u,
-                        kDispOpen, kOptDeleteOnClose, &fid, nullptr, nullptr, nullptr)) {
+                        kDispOpen, kOptDeleteOnClose | (dir_only ? kOptDirectory : 0u), &fid, nullptr, nullptr, nullptr)) {
             return false;
         }
         return smb_close(ring, fid);
@@ -1590,19 +1609,19 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
             usr::IpcPathView pv(ring, msg);
             if (!pv.ok() || !g_smb.smb_mkdir(ring, pv.data(), pv.len())) {
-                reply_status = (g_smb.last_status == kStatusObjectNameColl) ? abi::kErrExists : abi::kErrInval;
+                reply_status = pv.ok() ? g_smb.path_error() : static_cast<int32_t>(abi::kErrInval);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
             usr::IpcPathView pv(ring, msg);
-            if (!pv.ok() || !g_smb.smb_unlink(ring, pv.data(), pv.len())) {
-                reply_status = abi::kErrNoEnt;
+            if (!pv.ok() || !g_smb.smb_unlink(ring, pv.data(), pv.len(), (msg.file_offset & abi::kUnlinkDir) != 0)) {
+                reply_status = pv.ok() ? g_smb.path_error() : static_cast<int32_t>(abi::kErrInval);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
             usr::IpcRenamePaths rp(ring, msg);
             if (!rp.ok()) {
                 reply_status = abi::kErrInval;
             } else if (!g_smb.smb_rename(ring, rp.src(), rp.slen(), rp.dst(), rp.dlen())) {
-                reply_status = (g_smb.last_status == kStatusAccessDenied) ? abi::kErrPerm : abi::kErrNoEnt;
+                reply_status = g_smb.path_error();
             }
         } else {
             reply_status = abi::kErrNotImpl;

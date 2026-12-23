@@ -69,7 +69,8 @@ A volume that is mounted read only refuses changes, but looks up their paths fir
 
 In a shared directory with the sticky bit, as `/tmp`, only links of the user or of the owner of the directory are followed; `readlink` shows the others.
 
-`rename` between two mounts fails with `kErrXDev`, and `mv` copies then. A mount point cannot be renamed (`kErrBusy`). Hard links stay within ext2: the paths of
+`rmdir` passes `kUnlinkDir` with `kUnlink`: the server refuses a file with `kErrNotDir`. A directory with entries is neither removed nor replaced
+(`kErrNotEmpty`). `rename` between two mounts fails with `kErrXDev`, and `mv` copies then. A mount point cannot be renamed (`kErrBusy`). Hard links stay within ext2: the paths of
 its `.ctl` commands follow links within the volume only.
 
 `scripts/test-readonly-links.py` lets Linux fill UDF and HFS+ volumes in QEMU, and follows the links on these, ISO 9660, squashfs and btrfs in a guest.

@@ -265,6 +265,8 @@ ssize_t io_result(int32_t r) {
     case abi::kErrExists: errno = EEXIST; break;
     case abi::kErrBusy: errno = EBUSY; break;
     case abi::kErrXDev: errno = EXDEV; break;
+    case abi::kErrNotEmpty: errno = ENOTEMPTY; break;
+    case abi::kErrNotDir: errno = ENOTDIR; break;
     case abi::kErrWouldBlock: errno = EAGAIN; break;
     case abi::kErrBadFd: errno = EBADF; break;
     case abi::kErrPerm: errno = EPERM; break;
@@ -1271,15 +1273,19 @@ int mkdir(const char* path, uint32_t mode) {
     return -1;
 }
 
-int unlink(const char* path) {
+static int remove_path(const char* path, uint32_t flags) {
     if (!path) { errno = EINVAL; return -1; }
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kUnlink, 0, reinterpret_cast<uintptr_t>(path),
                                 static_cast<uint32_t>(strlen(path)), 0, 13);
+    sq.op_flags = flags;
     const int32_t r = ring_call_retry(libc_ring(), sq);
-    if (r == 0) return 0;
-    errno = (r == abi::kErrAgain) ? EAGAIN : (r == abi::kErrInval) ? ENOTDIR : (r == abi::kErrPerm) ? EACCES : ENOENT;
+    if (r != abi::kErrAgain && r != abi::kErrPerm) return static_cast<int>(io_result(r));
+    errno = r == abi::kErrAgain ? EAGAIN : EACCES;
     return -1;
 }
+
+int unlink(const char* path) { return remove_path(path, 0); }
+int rmdir(const char* path) { return remove_path(path, abi::kUnlinkDir); }
 
 int rename(const char* oldpath, const char* newpath) {
     if (!oldpath || !newpath) { errno = EINVAL; return -1; }

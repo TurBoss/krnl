@@ -1397,6 +1397,21 @@ struct BtrfsFs {
         return !has_entry;
     }
 
+    // Whether a directory is another one or anywhere below it.
+    bool is_within(uint64_t ino, uint64_t dir_ino) {
+        while (ino != dir_ino) {
+            uint64_t parent = ino; // the root is its own parent
+            (void)btree_scan(fs_root.bytenr, BtrfsKey{ino, kKeyInodeRef, 0}, BtrfsKey{ino, kKeyInodeRef, ~0ULL},
+                             [&](const BtrfsKey& k, const uint8_t*, size_t) -> bool {
+                                 parent = k.offset;
+                                 return false;
+                             });
+            if (parent == ino) return false;
+            ino = parent;
+        }
+        return true;
+    }
+
     uint64_t next_dir_index(uint64_t dir_ino) {
         uint64_t max_idx = 1ULL;
         (void)btree_scan(fs_root.bytenr,

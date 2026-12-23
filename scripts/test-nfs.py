@@ -18,7 +18,7 @@ from pathlib import Path
 
 users = importlib.import_module("test-users")
 links = importlib.import_module("test-readonly-links")
-PROGRAMS = ["find", "test", "wc", "sleep"]
+PROGRAMS = ["find", "test", "wc", "sleep", "rmdir"]
 
 
 def start_server(work, port):
@@ -76,6 +76,7 @@ def main():
             g.check("cat /nfs/file", True, "from Linux")
             g.check_many("/nfs/many")
             g.check("find /nfs -maxdepth 1 -type d | wc -l", True, "2")
+            g.check_removal("/nfs")
             g.check("mkdir /nfs/new && echo text > /nfs/new/file && ls /nfs/new", True, "file")
             g.check("cat /nfs/new/file && rm -r /nfs/new && ls /nfs", True, "text")
             g.check("ls /nfs/new", False)

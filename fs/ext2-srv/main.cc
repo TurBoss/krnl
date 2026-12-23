@@ -3036,11 +3036,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const usr::Client who(ring, msg);
             Walked at;
             uint32_t rem_ino = 0;
-            reply_status = usr::may_remove(fs, who, walk(fs, who, pv, false, at), at);
+            reply_status = usr::may_remove(fs, who, walk(fs, who, pv, false, at), at, msg.file_offset);
             if (reply_status == abi::kErrOk) {
                 const uint32_t parent_ino = at.dir.ino;
                 if (Ext2Fs::is_dir(at.node) && !fs.dir_is_empty(at.node.ino)) {
-                    reply_status = abi::kErrInval; // ENOTEMPTY
+                    reply_status = abi::kErrNotEmpty;
                 } else if (!fs.dir_remove_entry(parent_ino, at.name, at.len, &rem_ino)) {
                     reply_status = abi::kErrNoEnt;
                 } else {
@@ -3099,7 +3099,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         const uint16_t otype = to.node.type();
                         const bool odir = otype == ext2::kSIfdir;
                         if (odir != (ftype == 2u) || (odir && !fs.dir_is_empty(old_dst))) {
-                            reply_status = abi::kErrInval;
+                            reply_status = odir != (ftype == 2u) ? abi::kErrInval : abi::kErrNotEmpty;
                             goto send_reply;
                         }
                         uint32_t rem_ino = 0;

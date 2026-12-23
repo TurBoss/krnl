@@ -492,7 +492,6 @@ int isatty(int fd) {
     (void)terminal_error(status < 0 ? status : abi::kErrNotTty);
     return 0;
 }
-int rmdir(const char* path) { return unlink(path); }
 
 // The kernel has one pair of ids for each process.
 static uint32_t ids(void) {

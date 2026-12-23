@@ -82,6 +82,7 @@ struct VirtioP9Dma {
 static_assert(sizeof(VirtioP9Dma) == 16384);
 
 // 9P2000.L message types
+constexpr uint8_t kP9Rlerror  = 7;
 constexpr uint8_t kP9Tlopen   = 12;
 constexpr uint8_t kP9Tlcreate = 14;
 constexpr uint8_t kP9Tgetattr = 24;
@@ -138,6 +139,20 @@ struct VirtioP9Dev {
     uint16_t     next_tag;
     bool         ready;
 
+    uint32_t error = 0; // Linux errno of the last request, 0 if there was none
+
+    int32_t path_error() const {
+        switch (error) {
+        case 1: case 13: case 30: return abi::kErrPerm; // EPERM, EACCES, EROFS
+        case 2: return abi::kErrNoEnt;
+        case 17: return abi::kErrExists;
+        case 20: return abi::kErrNotDir;
+        case 22: return abi::kErrInval;
+        case 39: return abi::kErrNotEmpty;
+        default: return abi::kErrIo;
+        }
+    }
+
     bool rpc(uint8_t type, uint32_t req_len, uint8_t* out_type, uint32_t* out_len) {
         if (!ready || req_len < 7u || req_len > sizeof(dma->req)) return false;
         wr_le32(dma->req + 0, req_len);
@@ -180,6 +195,7 @@ struct VirtioP9Dev {
         if (rlen < 7u || rlen > sizeof(dma->resp) || rd_le16(dma->resp + 5) != tag) return false;
         *out_type = rty;
         *out_len  = rlen;
+        error = rty == kP9Rlerror && rlen >= 11u ? rd_le32(dma->resp + 7) : 0;
         return (rty == static_cast<uint8_t>(type + 1u));
     }
 
@@ -658,7 +674,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 !dev.p9_walk(kP9RootFid, kP9TmpFid, par, plen)) {
                 reply_status = abi::kErrNoEnt;
             } else {
-                if (!dev.p9_mkdir(kP9TmpFid, leaf, llen, 0755u)) reply_status = abi::kErrInval;
+                if (!dev.p9_mkdir(kP9TmpFid, leaf, llen, 0755u)) reply_status = dev.path_error();
                 dev.p9_clunk(kP9TmpFid);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
@@ -669,9 +685,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 !dev.p9_walk(kP9RootFid, kP9TmpFid, par, plen)) {
                 reply_status = abi::kErrNoEnt;
             } else {
-                if (!dev.p9_unlinkat(kP9TmpFid, leaf, llen, 0u)) {
-                    if (!dev.p9_unlinkat(kP9TmpFid, leaf, llen, 0x200u)) reply_status = abi::kErrInval;
-                }
+                constexpr uint32_t kRemoveDir = 0x200u, kIsDir = 21u; // AT_REMOVEDIR, EISDIR
+                bool ok = (msg.file_offset & abi::kUnlinkDir) == 0 && dev.p9_unlinkat(kP9TmpFid, leaf, llen, 0u);
+                if (!ok && ((msg.file_offset & abi::kUnlinkDir) != 0 || dev.error == kIsDir)) ok = dev.p9_unlinkat(kP9TmpFid, leaf, llen, kRemoveDir);
+                if (!ok) reply_status = dev.path_error();
                 dev.p9_clunk(kP9TmpFid);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
@@ -695,7 +712,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         reply_status = abi::kErrNoEnt;
                     } else {
                         if (!dev.p9_renameat(kP9TmpFid, sl, sll, kP9TmpFid2, dl, dll)) {
-                            reply_status = abi::kErrInval;
+                            reply_status = dev.path_error();
                         }
                         dev.p9_clunk(kP9TmpFid2);
                     }

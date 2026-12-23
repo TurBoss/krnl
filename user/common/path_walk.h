@@ -131,10 +131,11 @@ int32_t may_open(Tree& tree, const Client& who, int32_t found, const Walked<Node
 }
 
 template <class Tree, class Node>
-int32_t may_remove(Tree& tree, const Client& who, int32_t found, const Walked<Node>& at) {
+int32_t may_remove(Tree& tree, const Client& who, int32_t found, const Walked<Node>& at, uint64_t flags = 0) {
     if (found != abi::kErrOk) return found;
     if (!at.has_dir) return abi::kErrInval;
-    return who.may_remove(tree.owner(at.dir), tree.owner(at.node)) ? abi::kErrOk : abi::kErrPerm;
+    if (!who.may_remove(tree.owner(at.dir), tree.owner(at.node))) return abi::kErrPerm;
+    return (flags & abi::kUnlinkDir) != 0 && !tree.is_dir(at.node) ? abi::kErrNotDir : abi::kErrOk;
 }
 
 // Both paths of kRename: returns the result of the first and sets that of the second.
@@ -192,7 +193,8 @@ int32_t refuse_change(Tree& tree, abi::IoRing& ring, const abi::IpcMsg& msg) {
         const IpcPathView path(ring, msg);
         if (!path.ok()) return status;
         const int32_t found = walk(tree, who, path.data(), path.len(), false, at);
-        status = msg.op == static_cast<uint32_t>(abi::OpCode::kMkdir) ? may_create(tree, who, found, at) : may_remove(tree, who, found, at);
+        status = msg.op == static_cast<uint32_t>(abi::OpCode::kMkdir) ? may_create(tree, who, found, at)
+                                                                         : may_remove(tree, who, found, at, msg.file_offset);
     }
     return status == abi::kErrOk ? static_cast<int32_t>(abi::kErrPerm) : status;
 }

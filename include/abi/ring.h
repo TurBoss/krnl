@@ -291,6 +291,7 @@ enum PositionOp : uint32_t { kPositionGet = 0, kPositionHold = 1, kPositionSet =
 inline constexpr uint32_t kCreateMode = 1u << 6;
 inline constexpr uint32_t kCreateModeShift = 8;
 inline constexpr uint32_t kCreateModeMask = 0777u;
+inline constexpr uint32_t kUnlinkDir = 1u << 0; // kUnlink: only if it is a directory
 inline constexpr uint32_t kStatNoFollow = 1u << 0;
 // Optional aux[1] points to a ClockTime for mtime. Keeps the original StatInfo size.
 inline constexpr uint32_t kStatMtime = 1u << 3;
@@ -569,6 +570,8 @@ enum ErrCode : int32_t {
     kErrBusy     = -16, // resource held by another client (EBUSY), e.g. exclusive device open
     kErrXDev     = -17, // both paths of a kRename are not on the same file system (EXDEV)
     kErrLink     = -18, // only from a file server to the kernel, with kReplyLink
+    kErrNotEmpty = -19, // the directory to remove or to replace has entries (ENOTEMPTY)
+    kErrNotDir   = -20, // ENOTDIR, for kUnlinkDir
     kErrTimedOut = -110,
 };
 

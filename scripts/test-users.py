@@ -122,6 +122,20 @@ class Guest:
         self.check(f'test "$(ls {path} | wc -l)" -eq {MANY + 1} && echo all', True, "all")
         self.check(f"find {path} -type f | wc -l", True, str(MANY))
 
+    def check_removal(self, at):
+        """What rmdir, mkdir and mv refuse on a writable file system, and that nothing is lost by it"""
+        self.check(f"mkdir {at}/box {at}/box/full {at}/box/empty {at}/from {at}/from/full && echo text > {at}/box/full/file && echo made", True, "made")
+        self.check(f"rmdir {at}/box/full", False, "Directory not empty")
+        self.check(f"mv {at}/from/full {at}/box", False, "Directory not empty")
+        self.check(f"rmdir {at}/box/full/file", False, "Not a directory")
+        self.check(f"mv {at}/box {at}/box/full/below", False, "Invalid argument")
+        self.check(f"mkdir {at}/box", False, "File exists")
+        self.check(f"mkdir {at}/none/new", False, "No such file")
+        self.check(f"rmdir {at}/none", False, "No such file")
+        self.check(f"cat {at}/box/full/file", True, "text")
+        self.check(f"mkdir {at}/from/empty && mv {at}/from/empty {at}/box && ls {at}/from", True, "full")
+        self.check(f"rmdir {at}/box/empty {at}/from/full {at}/from && rm -r {at}/box && test ! -e {at}/box && echo gone", True, "gone")
+
     def user(self, name, command, ok, expected=""):
         return self.check(f"su {name} -c '{command}'", ok, expected)
 

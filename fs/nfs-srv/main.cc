@@ -182,6 +182,10 @@ constexpr uint32_t kNfs4Ok        = 0u;
 constexpr uint32_t kNfs4ErrPerm   = 1u;
 constexpr uint32_t kNfs4ErrAccess = 13u;
 constexpr uint32_t kNfs4ErrExist  = 17u;
+constexpr uint32_t kNfs4ErrNotDir = 20u;
+constexpr uint32_t kNfs4ErrInval  = 22u;
+constexpr uint32_t kNfs4ErrRoFs   = 30u;
+constexpr uint32_t kNfs4ErrNotEmpty = 66u;
 constexpr uint32_t kNfs4ErrDelay  = 10008u;
 constexpr uint32_t kNfs4ErrGrace  = 10013u;
 
@@ -1313,6 +1317,22 @@ struct NfsClient {
         return true;
     }
 
+    // Why an operation on a path failed. last_status has to be 0 before it.
+    int32_t path_error() const {
+        switch (last_status) {
+        case kNfs4ErrExist: return abi::kErrExists;
+        case kNfs4ErrNotDir: return abi::kErrNotDir;
+        case kNfs4ErrNotEmpty: return abi::kErrNotEmpty;
+        case kNfs4ErrInval: return abi::kErrInval;
+        case kNfs4ErrPerm:
+        case kNfs4ErrAccess:
+        case kNfs4ErrRoFs: return abi::kErrPerm;
+        case kNfs4ErrDelay:
+        case kNfs4ErrGrace: return abi::kErrBusy;
+        default: return abi::kErrNoEnt;
+        }
+    }
+
     bool mkdir_at(abi::IoRing& ring, const NfsFh& dir_fh, const char* name, size_t nlen) {
         if (!mounted) return false;
         XdrEnc enc = begin_compound(3u);
@@ -1601,9 +1621,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr) ||
                         !g_nfs.open_file(ring, dir_fh, leaf, leafl, msg.file_offset, fid, &f.fh, &f.sid)) {
                         f.used = false;
-                        reply_status = g_nfs.last_status == kNfs4ErrExist ? abi::kErrExists
-                                     : g_nfs.last_status == kNfs4ErrPerm || g_nfs.last_status == kNfs4ErrAccess ? abi::kErrPerm
-                                     : g_nfs.last_status == kNfs4ErrDelay || g_nfs.last_status == kNfs4ErrGrace ? abi::kErrBusy : abi::kErrNoEnt;
+                        reply_status = g_nfs.path_error();
                     } else {
                         f.is_dir = false;
                         reply_status = static_cast<int32_t>(fid);
@@ -1759,20 +1777,30 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const char* par = nullptr; const char* leaf = nullptr;
             size_t parl = 0, leafl = 0;
             NfsFh dir_fh{};
-            if (!pv.ok() || !split_parent(pv.data(), pv.len(), &par, &parl, &leaf, &leafl) ||
-                !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr) ||
-                !g_nfs.mkdir_at(ring, dir_fh, leaf, leafl)) {
+            g_nfs.last_status = 0;
+            if (!pv.ok()) {
                 reply_status = abi::kErrInval;
+            } else if (!split_parent(pv.data(), pv.len(), &par, &parl, &leaf, &leafl) ||
+                       !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr) ||
+                       !g_nfs.mkdir_at(ring, dir_fh, leaf, leafl)) {
+                reply_status = g_nfs.path_error();
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
             usr::IpcPathView pv(ring, msg);
             const char* par = nullptr; const char* leaf = nullptr;
             size_t parl = 0, leafl = 0;
-            NfsFh dir_fh{};
-            if (!pv.ok() || !split_parent(pv.data(), pv.len(), &par, &parl, &leaf, &leafl) ||
-                !g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr) ||
-                !g_nfs.remove_at(ring, dir_fh, leaf, leafl)) {
+            NfsFh dir_fh{}, fh{};
+            uint32_t type = kNf4Dir;
+            g_nfs.last_status = 0;
+            if (!pv.ok()) {
                 reply_status = abi::kErrInval;
+            } else if (!split_parent(pv.data(), pv.len(), &par, &parl, &leaf, &leafl) ||
+                       ((msg.file_offset & abi::kUnlinkDir) != 0 && !g_nfs.lookup_path(ring, pv.data(), pv.len(), &fh, &type, nullptr))) {
+                reply_status = g_nfs.path_error();
+            } else if (type != kNf4Dir) {
+                reply_status = abi::kErrNotDir;
+            } else if (!g_nfs.lookup_path(ring, par, parl, &dir_fh, nullptr, nullptr) || !g_nfs.remove_at(ring, dir_fh, leaf, leafl)) {
+                reply_status = g_nfs.path_error();
             } else {
                 g_nfs.ra_invalidate();
             }
@@ -1789,12 +1817,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const char* dp = nullptr; const char* dl = nullptr;
                 size_t spl = 0, sll = 0, dpl = 0, dll = 0;
                 NfsFh sdir{}, ddir{};
+                g_nfs.last_status = 0;
                 if (!split_parent(src, slen, &sp, &spl, &sl, &sll) ||
                     !split_parent(dst, dlen, &dp, &dpl, &dl, &dll) ||
                     !g_nfs.lookup_path(ring, sp, spl, &sdir, nullptr, nullptr) ||
                     !g_nfs.lookup_path(ring, dp, dpl, &ddir, nullptr, nullptr) ||
                     !g_nfs.rename_at(ring, sdir, sl, sll, ddir, dl, dll)) {
-                    reply_status = abi::kErrInval;
+                    reply_status = g_nfs.path_error();
                 } else {
                     g_nfs.ra_invalidate();
                 }

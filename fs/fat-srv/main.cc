@@ -1034,7 +1034,8 @@ int32_t unlink_file(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
     bool is_root = false;
     if (!path.ok() || !fs.resolve_path(path.data(), path.len(), &file, &is_root) || is_root) return abi::kErrNoEnt;
     if (fs.ex.fat && (file.attr & kAttrReadOnly) != 0) return abi::kErrPerm;
-    if ((file.attr & kAttrDir) != 0 && !fs.is_empty(file)) return abi::kErrInval;
+    if ((msg.file_offset & abi::kUnlinkDir) != 0 && (file.attr & kAttrDir) == 0) return abi::kErrNotDir;
+    if ((file.attr & kAttrDir) != 0 && !fs.is_empty(file)) return abi::kErrNotEmpty;
     if (!fs.ex.fat) fs.dir_mark_deleted(file);
     else if (!fs.ex.check(fs, file) || !fs.ex.remove(fs, file)) return abi::kErrIo;
     return forget_file(fs, file) ? abi::kErrOk : abi::kErrIo;
@@ -1068,7 +1069,8 @@ int32_t rename_file(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
     // Names that differ in case only are the same file.
     const bool exists = fs.resolve_path(paths.dst(), paths.dlen(), &old, &is_root);
     const bool replaces = exists && (old.entry_sec != src.entry_sec || old.entry_off != src.entry_off);
-    if (replaces && (((old.attr & kAttrDir) != 0) != is_dir || (is_dir && !fs.is_empty(old)))) return abi::kErrInval;
+    if (replaces && ((old.attr & kAttrDir) != 0) != is_dir) return abi::kErrInval;
+    if (replaces && is_dir && !fs.is_empty(old)) return abi::kErrNotEmpty;
     if (fs.ex.fat) {
         if (replaces && (old.attr & kAttrReadOnly) != 0) return abi::kErrPerm;
         if (replaces && !fs.ex.check(fs, old)) return abi::kErrIo;

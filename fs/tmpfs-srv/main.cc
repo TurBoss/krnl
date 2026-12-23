@@ -305,9 +305,9 @@ int32_t remove_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
     if (!pv.ok()) return abi::kErrInval;
     const usr::Client who(ring, msg);
     Walked at;
-    const int32_t status = usr::may_remove(g_fs, who, usr::walk(g_fs, who, pv.data(), pv.len(), false, at), at);
+    const int32_t status = usr::may_remove(g_fs, who, usr::walk(g_fs, who, pv.data(), pv.len(), false, at), at, msg.file_offset);
     if (status < 0) return status;
-    if (at.node->children) return abi::kErrBusy;
+    if (at.node->children) return abi::kErrNotEmpty;
     at.dir->mtime = now(ring);
     g_fs.remove(at.node);
     return abi::kErrOk;
@@ -325,7 +325,7 @@ int32_t rename_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
     Node* const old = to_found == abi::kErrOk ? to.node : nullptr;
     if (old == from.node) return abi::kErrOk;
     if (is_ancestor(from.node, to.dir) || (old && old->is_dir() != from.node->is_dir())) return abi::kErrInval;
-    if (old && old->children) return abi::kErrBusy;
+    if (old && old->children) return abi::kErrNotEmpty;
     if (!g_fs.rename(from.node, to.dir, to.name, to.len)) return abi::kErrNoMem;
     if (old) g_fs.remove(old);
     from.dir->mtime = to.dir->mtime = now(ring);

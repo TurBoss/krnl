@@ -499,11 +499,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     skip_mount(at, sub, slen);
                     const usr::Client who(ring, msg);
                     Walked w;
-                    reply_status = usr::may_remove(tree, who, usr::walk(tree, who, sub, slen, false, w), w);
+                    reply_status = usr::may_remove(tree, who, usr::walk(tree, who, sub, slen, false, w), w, msg.file_offset);
                     if (reply_status < 0) {
                         // not there, or not for this client
                     } else if (w.node.is_dir && !fs.dir_is_empty(w.node.ino)) {
-                        reply_status = abi::kErrInval;
+                        reply_status = abi::kErrNotEmpty;
                     } else if (!fs.unlink_in(w.dir, w.name, w.len) || !fs.commit_transaction()) {
                         reply_status = abi::kErrIo;
                     }
@@ -528,6 +528,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     int32_t to_found = 0;
                     const int32_t found = usr::walk_rename(tree, who, src, slen, dst, dlen, from, to, to_found);
                     reply_status = usr::may_rename(tree, who, found, from, to_found, to);
+                    if (reply_status == abi::kErrOk) {
+                        const bool replaces = to_found == abi::kErrOk && to.node.ino != from.node.ino;
+                        if ((from.node.is_dir && fs.is_within(to.dir.ino, from.node.ino)) || (replaces && to.node.is_dir != from.node.is_dir))
+                            reply_status = abi::kErrInval;
+                        else if (replaces && to.node.is_dir && !fs.dir_is_empty(to.node.ino)) reply_status = abi::kErrNotEmpty;
+                    }
                     if (reply_status == abi::kErrOk &&
                         (!fs.rename_in(from.dir, from.name, from.len, to.dir, to.name, to.len) || !fs.commit_transaction()))
                         reply_status = abi::kErrIo;
