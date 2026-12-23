@@ -53,6 +53,8 @@ inline constexpr uint8_t kBreak[] = {0x80, 0x00, 0x00, 0x00}; // call_pal 0x80 (
 inline constexpr uint8_t kBreak[] = {0x00, 0x00, 0x00, 0x00}; // break 0, 0
 #elif defined(__m68k__)
 inline constexpr uint8_t kBreak[] = {0x4E, 0x41};             // trap #1
+#elif defined(__i860__)
+inline constexpr uint8_t kBreak[] = {0x00, 0x00, 0x01, 0x44}; // trap r0,r0,r1
 #endif
 
 #if defined(__x86_64__) || defined(__i386__)
@@ -66,7 +68,7 @@ inline constexpr uint32_t kInsnAlign = 4;
 #endif
 
 // Without a trap flag in the CPU, stepping needs breakpoints at all places the instruction can lead to.
-#if defined(__riscv) || defined(__mips__) || defined(__sparc__) || defined(__arm__)
+#if defined(__riscv) || defined(__mips__) || defined(__sparc__) || defined(__arm__) || defined(__i860__)
 inline constexpr bool kStepsInHardware = false;
 #else
 inline constexpr bool kStepsInHardware = true;
@@ -191,6 +193,33 @@ inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
         f.next = pc + 8u, f.target = pc + 4u + static_cast<uint64_t>(sign_extend(w & 0xFFFFu, 16)) * 4u;
     }
     f.locks = op == 48 || op == 52, f.stores = op == 56 || op == 60; // ll, lld, sc, scd
+    return f;
+}
+
+#elif defined(__i860__)
+
+// A delayed branch executes together with the instruction in its slot; bc.t and bnc.t skip the slot when not
+// taken. regs: r0..r31
+inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
+    uint32_t w = 0;
+    __builtin_memcpy(&w, code, sizeof(w));
+    Flow f{pc + 4u};
+    const uint32_t op = w >> 26, src1 = w >> 11 & 31u;
+    const uint64_t far = pc + 4u + static_cast<uint64_t>(sign_extend(w & 0x3FFFFFFu, 26)) * 4u;
+    const uint64_t near = pc + 4u + static_cast<uint64_t>(sign_extend((w >> 5 & 0xF800u) | (w & 0x7FFu), 16)) * 4u;
+    if (op == 0x10 || (op == 0x13 && (w & 31u) == 2)) { // bri, calli
+        f.next = 0, f.target = regs[src1];
+    } else if (op == 0x1A || op == 0x1B) { // br, call
+        f.next = 0, f.target = far;
+    } else if (op == 0x1C || op == 0x1E) { // bc, bnc
+        f.target = far;
+    } else if (op == 0x1D || op == 0x1F) { // bc.t, bnc.t
+        f.next = pc + 8u, f.target = far;
+    } else if (op >= 0x14 && op <= 0x17) { // btne, bte
+        f.target = near;
+    } else if (op == 0x2D) { // bla
+        f.next = pc + 8u, f.target = near;
+    }
     return f;
 }
 

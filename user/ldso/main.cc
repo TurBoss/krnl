@@ -789,7 +789,7 @@ static bool load_dependencies(abi::IoRing& ring, size_t start_idx, bool global) 
 // ---- Static TLS layout across all startup modules ----
 
 static void assign_static_tls() {
-#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__) || defined(__i860__)
     // Variant II: TLS blocks sit below TP (negative offsets).
     // Respect each module's exact PT_TLS alignment so module 0's local-exec offsets match the linker.
     uintptr_t off = 0;
@@ -845,7 +845,7 @@ static size_t ld_tls_size() {
 
 static uintptr_t ld_tls_init(uintptr_t at) {
     at = align_up(at, kTlsAlign);
-#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__)
+#if defined(__i386__) || defined(__x86_64__) || defined(__sparc__) || defined(__i860__)
     const uintptr_t tp = at + align_up(g_static_tls_total, kTlsAlign);
     mzero(reinterpret_cast<void*>(at), tp - at + kTlsAlign);
     *reinterpret_cast<uintptr_t*>(tp) = tp;
@@ -1103,6 +1103,21 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
         case 1u:  // R_68K_32
         case 20u: // R_68K_GLOB_DAT
         case 21u: { // R_68K_JMP_SLOT
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        default: break;
+    }
+#elif defined(__i860__)
+    switch (r_type) {
+        case 5u: // R_860_RELATIVE
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 1u:   // R_860_32
+        case 3u:   // R_860_GLOB_DAT
+        case 4u: { // R_860_JUMP_SLOT
             uintptr_t s = 0;
             if (!resolve(false, &s, nullptr, nullptr)) return false;
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);

@@ -326,8 +326,31 @@ else ifeq ($(ARCH),m68k)
   USER_LD     := user/user32.ld
   QEMU        := qemu-system-m68k
   QEMUFLAGS   := -machine next-cube -nographic -m 64M
+else ifeq ($(ARCH),i860)
+  PLATFORM    ?= magicst2
+  # objs/build-gcc.sh builds the compiler with C++ from ~/src/i860/gcc
+  I860_PREFIX ?= $(CURDIR)/objs/i860-tc/bin/i860-unknown-linux-gnu-
+  # ld with the fix for branches to undefined weak symbols (scripts/binutils-i860-undefweak-branch.patch)
+  I860_BINUTILS ?= $(I860_PREFIX)
+  I860_LIBGCC ?= $(dir $(I860_PREFIX))../lib/gcc/i860-unknown-linux-gnu/17.0.0/libgcc.a
+  I860_MAME   ?= /home/ai/src/i860/objs/mame-mame0289/magicst2
+  # the boot block passes no arguments
+  HAL_PLATFORM_FLAGS += -DKRNL_CMDLINE=\"$(CMDLINE)\"
+  CXX         := $(I860_PREFIX)g++
+  AS          := $(I860_PREFIX)gcc
+  LD          := $(I860_BINUTILS)ld
+  AR          := $(I860_BINUTILS)ar
+  OBJCOPY     := $(I860_BINUTILS)objcopy
+  BOOT_STRIP  := $(I860_BINUTILS)strip
+  TRIPLE      := i860-unknown-none-elf
+  USER_TRIPLE := i860-unknown-none-elf
+  ARCHFLAGS       := -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_AFLAGS     := $(ARCHFLAGS)
+  USER_PIE_AFLAGS := $(ARCHFLAGS)
+  USER_LD     := user/user_i860.ld
+  KRNL_BASE   ?= 0xff800000
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, riscv32, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64, ia64, alpha, hppa, m68k)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, riscv32, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64, ia64, alpha, hppa, m68k, i860)
 endif
 
 KERN_DIR := build/$(ARCH)/kern
@@ -485,7 +508,7 @@ USER_PIC_CXXFLAGS := \
 	-ffunction-sections \
 	-fdata-sections
 
-ifneq ($(filter ia64 alpha hppa m68k,$(ARCH)),)
+ifneq ($(filter ia64 alpha hppa m68k i860,$(ARCH)),)
 # GCC cross-compiler does not accept Clang's --target or -fno-c++-static-destructors.
 COMMON_FLAGS      := $(filter-out --target=%,$(COMMON_FLAGS))
 CXXFLAGS          := $(filter-out --target=% -fno-c++-static-destructors,$(CXXFLAGS)) -Wno-error
@@ -598,7 +621,7 @@ ifneq ($(RIVR_SHELL),)
 USER_ELFS += $(USER_DIR)/ext2_ls.elf $(USER_DIR)/ext2_cat.elf
 endif
 
-ifneq ($(filter sparc m68k ppc:nubus ppc:prep,$(ARCH) $(ARCH):$(PLATFORM)),)
+ifneq ($(filter sparc m68k i860 ppc:nubus ppc:prep,$(ARCH) $(ARCH):$(PLATFORM)),)
 # SPARC32 sun4m, m68k, NuBus PowerMac, and PReP omit PCI 3D GPU modules from the compact boot image.
 USER_ELFS := $(filter-out $(USER_DIR)/gpu-srv.elf $(USER_DIR)/gldemo.elf $(USER_DIR)/glgears.elf $(USER_DIR)/vkdemo.elf,$(USER_ELFS))
 endif
@@ -935,6 +958,32 @@ $(BUILD_DIR)/krnl.bzImage: $(BUILD_DIR)/hal/bzimage_setup.bin $(TARGET)
 	python3 -c 'import struct,sys; s=bytearray(open(sys.argv[1],"rb").read()); k=open(sys.argv[2],"rb").read(); e=open(sys.argv[3],"rb").read(); entry=struct.unpack_from("<I",e,24)[0]; struct.pack_into("<I",s,0x1F4,(len(k)+15)//16); struct.pack_into("<I",s,0x214,entry); open(sys.argv[4],"wb").write(s+k)' $(BUILD_DIR)/hal/bzimage_setup.bin $(BUILD_DIR)/krnl.bin $(TARGET) $@
 endif
 
+ifeq ($(ARCH),i860)
+# The ROM monitor loads the boot block from LBA 0 of a SCSI disk. It shares the sector with the partition table
+# of the disk image; the kernel follows the ext2 partition.
+LDFLAGS += --defsym=KRNL_BASE=$(KRNL_BASE)
+I860_KERNEL_LBA = $$((2048 + 2048 * $(EXT2_SIZE_MIB)))
+all: $(BUILD_DIR)/bootdisk.img
+
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	$(OBJCOPY) -O binary $< $@
+
+$(BUILD_DIR)/bootblock.bin: $(HAL_DIR)/boot/bootblock.S $(BUILD_DIR)/krnl.bin
+	$(AS) $(ASFLAGS) -DKERNEL_LBA=$(I860_KERNEL_LBA) -DKERNEL_SECTORS=$$(( ($$(stat -c %s $(BUILD_DIR)/krnl.bin) + 511) / 512 )) \
+		-DKERNEL_LOAD=$(KRNL_BASE) -DKERNEL_ENTRY=$(KRNL_BASE) -c $< -o $(BUILD_DIR)/bootblock.o
+	$(LD) -N -Ttext 0xffff8000 -e _start -o $(BUILD_DIR)/bootblock.elf $(BUILD_DIR)/bootblock.o
+	$(OBJCOPY) -O binary $(BUILD_DIR)/bootblock.elf $@
+	@test $$(stat -c %s $@) -le 446 || { echo "$@ exceeds the 446 bytes in front of the partition table"; false; }
+
+run: $(BUILD_DIR)/bootdisk.img
+
+$(BUILD_DIR)/bootdisk.img: $(BUILD_DIR)/bootblock.bin $(BUILD_DIR)/krnl.bin $(DISK_IMG)
+	cp $(DISK_IMG) $@
+	dd if=$(BUILD_DIR)/bootblock.bin of=$@ bs=1 conv=notrunc status=none
+	dd if=$(BUILD_DIR)/krnl.bin of=$@ bs=512 seek=$(I860_KERNEL_LBA) conv=sync,notrunc status=none
+	truncate -s %1M $@
+endif
+
 ifeq ($(ARCH):$(PLATFORM),m68k:x68030)
 $(BUILD_DIR)/krnl.bin: $(TARGET)
 	$(OBJCOPY) -O binary $< $@
@@ -967,7 +1016,9 @@ $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
 	$(AS) $(ASFLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 
 run: $(TARGET) $(if $(filter ia64,$(ARCH)),$(BUILD_DIR)/krnl.bin) $(DISK_IMG)
-ifeq ($(ARCH),mips64)
+ifeq ($(ARCH),i860)
+	I860_MAME=$(I860_MAME) scripts/mame-i860.sh $(BUILD_DIR)/bootdisk.img $(BUILD_DIR)/console.log; cat $(BUILD_DIR)/console.log
+else ifeq ($(ARCH),mips64)
 	$(GXEMUL) $(GXEMULFLAGS) $(TARGET)
 else ifeq ($(ARCH),ia64)
 	$(QEMU) $(QEMUFLAGS) -bios $(BUILD_DIR)/krnl.bin
@@ -1094,7 +1145,7 @@ $(LIBC_LIB): $(USER_DIR)/libusr_context.o
 
 $(USER_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
-	$(CXX) $(if $(filter ia64 alpha hppa m68k,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
+	$(CXX) $(if $(filter ia64 alpha hppa m68k i860,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
 
 ifeq ($(ARCH),alpha)
 LIBUSR_OBJS += $(USER_DIR)/libusr_div_alpha.o
@@ -1146,6 +1197,27 @@ $(USER_DIR)/libusr_m68k_atomic.o: user/libusr/m68k_atomic.cc
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
 
 $(KERN_DIR)/m68k_atomic.o: user/libusr/m68k_atomic.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+endif
+
+ifeq ($(ARCH),i860)
+# What the compiler calls for: the i860 has no integer divide, and 64 bit arithmetic runs in the FP unit.
+# Not the unwinder and the other parts of libgcc that need a hosted libc.
+I860_GCC_OBJS := $(addprefix $(USER_DIR)/i860_gcc/,$(filter-out unwind-% emutls.o _eprintf.o enable-execute-stack.o hardcfr.o strub.o __main.o _ctors.o _trampoline.o _clear_cache.o,$(shell $(AR) t $(I860_LIBGCC))))
+LIBUSR_OBJS += $(USER_DIR)/libusr_i860_atomic.o $(I860_GCC_OBJS)
+$(LIBC_LIB): $(USER_DIR)/libusr_i860_atomic.o $(I860_GCC_OBJS)
+KERN_OBJS += $(KERN_DIR)/i860_atomic.o $(I860_GCC_OBJS)
+
+$(I860_GCC_OBJS) &: $(I860_LIBGCC)
+	@mkdir -p $(USER_DIR)/i860_gcc
+	cd $(USER_DIR)/i860_gcc && $(AR) x $(I860_LIBGCC) $(notdir $(I860_GCC_OBJS)) && touch $(notdir $(I860_GCC_OBJS))
+
+$(USER_DIR)/libusr_i860_atomic.o: user/libusr/i860_atomic.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/i860_atomic.o: user/libusr/i860_atomic.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 endif
@@ -1370,6 +1442,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/scsi_nubus_esp.o \
 	$(USER_DIR)/scsi_ncr5380.o \
 	$(USER_DIR)/scsi_x68k_spc.o \
+	$(USER_DIR)/scsi_magicst2_wd33c93.o \
 	$(USER_DIR)/scsi_lsi.o \
 	$(USER_DIR)/scsi_mptsas.o \
 	$(USER_DIR)/scsi_aic7xxx.o \
@@ -1479,6 +1552,10 @@ $(USER_DIR)/scsi_nubus_esp.o: blk/scsi/nubus_esp.cc blk/scsi/scsi.h $(BLK_DRV_H)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
 $(USER_DIR)/scsi_ncr5380.o: blk/scsi/ncr5380.cc blk/scsi/scsi.h $(BLK_DRV_H) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/scsi_magicst2_wd33c93.o: blk/scsi/magicst2_wd33c93.cc blk/scsi/scsi.h $(BLK_DRV_H) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -1782,9 +1859,9 @@ $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 
 $(USER_DIR)/pietest.elf: tests/pietest/main.cc user/common/file_position.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld $(USER_LD) $(USER_LIB)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64 alpha hppa m68k,$(ARCH)),)
+ifneq ($(filter sparc sparc64 alpha hppa m68k i860,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
-	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc alpha hppa m68k,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc alpha hppa m68k i860,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(USER_LIB)
@@ -1809,9 +1886,9 @@ endif
 
 $(USER_DIR)/ld.so.elf: user/ldso/main.cc include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld $(USER_LD) $(LDSO_EXTRA) $(USER_LIB)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64 alpha hppa m68k,$(ARCH)),)
+ifneq ($(filter sparc sparc64 alpha hppa m68k i860,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
-	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc alpha hppa m68k,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc alpha hppa m68k i860,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(USER_LIB)
@@ -1870,7 +1947,7 @@ $(PIC_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h user/common/s
 
 $(PIC_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
-	$(CXX) $(if $(filter ia64 alpha hppa m68k,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
+	$(CXX) $(if $(filter ia64 alpha hppa m68k i860,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
 
 $(PIC_DIR)/libusr_div64.o: user/libusr/div64.cc
 	@mkdir -p $(dir $@)
@@ -2558,6 +2635,9 @@ else ifeq ($(ARCH),alpha)
 else ifeq ($(ARCH),hppa)
   RIVR_JIT_BACKEND := hppa
   RIVR_JIT_DEFINE  := RIVR_BACKEND_HPPA
+else ifeq ($(ARCH),i860)
+  RIVR_JIT_BACKEND := i860
+  RIVR_JIT_DEFINE  := RIVR_BACKEND_I860
 endif
 
 ifneq ($(RIVR_JIT_BACKEND),)

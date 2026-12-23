@@ -111,6 +111,15 @@ inline intptr_t sys_ring_enter(IoRing* ring, uintptr_t flags) {
                  : "d"(d1), "d"(d2)
                  : "memory");
     return static_cast<intptr_t>(d0);
+#elif defined(__i860__)
+    register uintptr_t r28 asm("r28") = static_cast<uintptr_t>(Syscall::kRingEnter);
+    register uintptr_t r16 asm("r16") = reinterpret_cast<uintptr_t>(ring);
+    register uintptr_t r17 asm("r17") = flags;
+    asm volatile("trap %%r0,%%r0,%%r0"
+                 : "+r"(r16), "+r"(r28)
+                 : "r"(r17)
+                 : "memory");
+    return static_cast<intptr_t>(r16);
 #elif defined(__i386__)
     constexpr uintptr_t kX86VdsoAddr = 0xFF000000u;
     uintptr_t ret = static_cast<uintptr_t>(Syscall::kRingEnter);

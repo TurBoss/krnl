@@ -361,6 +361,7 @@ enum ConsoleDevKind : uint32_t {
     kConsoleZ8530Sun4m     = 7, // Sun4m Slavio Zilog Z8530 SCC: Channel A ctrl=+4, data=+6
     kConsoleZ8530Stride2   = 8, // Zilog Z8530 SCC with 2-byte stride: Channel A ctrl=+0, data=+2 (NeXT, Sharp X68030)
     kConsoleZ8530Stride4   = 9, // Zilog Z85C30 SCC with 4-byte stride: Channel A ctrl=+0, data=+4 (NuBus PowerMac)
+    kConsole16550Stride8   = 10, // 16450 with 8-byte register stride (Samsung MAGIC Station II)
 };
 
 inline constexpr uint32_t kConsoleScreenKeyboard = 1u << 0;

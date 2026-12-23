@@ -436,6 +436,8 @@ constexpr uint16_t host_elf_machine() {
     return 15u;     // EM_PARISC
 #elif defined(__m68k__)
     return 4u;      // EM_68K
+#elif defined(__i860__)
+    return 7u;      // EM_860
 #else
     return 0u;
 #endif

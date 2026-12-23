@@ -223,6 +223,16 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c, ByteQueue* rx_stage = n
             pull();
         }
         if (lsr != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 0x000) = static_cast<uint8_t>(c);
+    } else if (dev.kind == abi::kConsole16550Stride8) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return;
+        uint8_t lsr = 0;
+        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
+            lsr = *reinterpret_cast<volatile uint8_t*>(base + (hw::kUartLsr << 3));
+            if ((lsr & hw::kUartLsrThre) != 0 || lsr == 0xFFu) break;
+            pull();
+        }
+        if (lsr != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base) = static_cast<uint8_t>(c);
     } else if (dev.kind == abi::kConsoleDwApbMmio) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         if (base == 0) return;
@@ -329,6 +339,14 @@ bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
             *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0x000));
             return true;
         }
+    } else if (dev.kind == abi::kConsole16550Stride8) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return false;
+        const uint8_t lsr = *reinterpret_cast<volatile uint8_t*>(base + (hw::kUartLsr << 3));
+        if (lsr != 0xFFu && (lsr & hw::kUartLsrDr) != 0) {
+            *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base));
+            return true;
+        }
     } else if (dev.kind == abi::kConsoleDwApbMmio) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         if (base == 0) return false;
@@ -377,6 +395,10 @@ void hw_enable_rx_irq(const abi::ConsoleDevInfo& dev) {
     } else if (dev.kind == abi::kConsolePl011Mmio) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         *reinterpret_cast<volatile uint32_t*>(base + 0x38) = (1u << 4); // IMSC: RXIM
+    } else if (dev.kind == abi::kConsole16550Stride8) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return;
+        *reinterpret_cast<volatile uint8_t*>(base + (hw::kUartIer << 3)) = hw::kUartIerRx; // a 16450 has no FIFO
     } else if (dev.kind == abi::kConsoleDwApbMmio) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         if (base == 0) return;

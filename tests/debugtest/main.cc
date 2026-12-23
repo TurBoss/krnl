@@ -746,6 +746,8 @@ void breaks_and_fork() {
             "break 0, 0"
 #elif defined(__m68k__)
             "trap #1"
+#elif defined(__i860__)
+            "trap %r0,%r0,%r1"
 #else
             "ta 1"
 #endif

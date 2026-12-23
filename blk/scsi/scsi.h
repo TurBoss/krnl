@@ -104,6 +104,7 @@ BlkDev* probe_performa_esp(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 BlkDev* probe_next_esp(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 BlkDev* probe_m2_scsi(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 BlkDev* probe_x68k_spc(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+BlkDev* probe_magicst2_wd33c93(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 BlkDev* probe_lsi53c8xx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_mptsas_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 BlkDev* probe_aic7xxx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
