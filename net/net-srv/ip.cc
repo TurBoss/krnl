@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "net.h"
+#include "firewall.h"
 
 namespace net {
 
@@ -11,7 +11,6 @@ bool g_forward = false;
 namespace {
 
 constexpr size_t kHdr4 = 20, kHdr6 = 40, kFragHdr = 8;
-constexpr uint8_t kNextHop = 0, kNextRouting = 43, kNextFrag = 44, kNextNone = 59, kNextDest = 60;
 constexpr uint32_t kReassemblyMs = 30000;
 constexpr size_t kMaxReassembly = 4u * 1024u * 1024u >> (sizeof(void*) == 4 ? 3 : 0);
 
@@ -230,6 +229,7 @@ void icmp_input(const Rx& rx, const uint8_t* m, size_t len) {
 }
 
 void deliver(const Rx& rx, const uint8_t* d, size_t len) {
+    if (g_firewall && !rx.ifc->loopback() && !fw_in(rx, d, len)) [[unlikely]] return;
     ++g_stats.delivered;
     if (rx.proto == kProtoTcp) return rx.group ? void() : tcp_input(rx, d, len);
     if (rx.proto == kProtoUdp) return udp_input(rx, d, len);
@@ -239,16 +239,8 @@ void deliver(const Rx& rx, const uint8_t* d, size_t len) {
 
 // --- Forwarding ---
 
-void forward(const Rx& rx) {
-    if (!g_forward || rx.group || rx.ifc->loopback()) return;
-    if (rx.src.any() || rx.src.loopback() || rx.dst.loopback() || rx.src.multicast() || rx.dst.multicast() ||
-        rx.dst.broadcast() || rx.src.link_local() || rx.dst.link_local()) return;
+void relay(const Rx& rx, const Hop& hop) {
     if (rx.ttl <= 1) return icmp_error(rx, IcmpErr::kExpired);
-    Hop hop;
-    if (!route_find(rx.dst, Ip{}, nullptr, &hop) || hop.ifc->loopback()) {
-        ++g_stats.no_route;
-        return icmp_error(rx, IcmpErr::kNoRoute);
-    }
     const bool v4 = rx.src.v4();
     const size_t mtu = hop.ifc->ip_mtu(v4);
     if (rx.pkt_len > mtu && (!v4 || (rx.pkt[6] & 0x40u))) return icmp_error(rx, IcmpErr::kTooBig, static_cast<uint32_t>(mtu));
@@ -263,6 +255,32 @@ void forward(const Rx& rx) {
     ++g_stats.forwarded;
     if (rx.pkt_len > mtu) (void)fragment4(hop.ifc, hop.next, p, rx.pkt_len, mtu);
     else (void)link_output(hop.ifc, hop.next, p, rx.pkt_len);
+}
+
+Rx rx_of(Iface* ifc, const uint8_t* p, size_t len) {
+    const bool v4 = (p[0] >> 4) == 4;
+    return Rx{ifc, ip_from(v4 ? p + 12 : p + 8, v4), ip_from(v4 ? p + 16 : p + 24, v4), v4 ? p[9] : p[6], v4 ? p[8] : p[7], false, p, len};
+}
+
+void forward(const Rx& rx) {
+    if (!g_forward || rx.group || rx.ifc->loopback()) return;
+    if (rx.src.any() || rx.src.loopback() || rx.dst.loopback() || rx.src.multicast() || rx.dst.multicast() ||
+        rx.dst.broadcast() || rx.src.link_local() || rx.dst.link_local()) return;
+    Hop hop;
+    if (!route_find(rx.dst, Ip{}, nullptr, &hop) || hop.ifc->loopback()) {
+        ++g_stats.no_route;
+        return icmp_error(rx, IcmpErr::kNoRoute);
+    }
+    if (!g_firewall) [[likely]] return relay(rx, hop);
+    if (!fw_forward(rx, hop)) return;
+    relay(rx, hop);
+    for (Packet* p = fw_released(); p;) {
+        Packet* next = p->next;
+        const Rx later = rx_of(rx.ifc, p->frame + kEthHdr, p->len);
+        if (fw_forward(later, hop)) relay(later, hop);
+        usr::free(p);
+        p = next;
+    }
 }
 
 bool for_us(const Iface* ifc, const Ip& dst) {
@@ -343,6 +361,7 @@ bool ip_output_at(const Hop& hop, const Ip& dst, uint8_t proto, uint8_t* l4, siz
     if (total > 65535u) return false;
     if (v4) header4(p, hop.src, dst, proto, total, ttl, dont_fragment ? 0 : ++g_ident, dont_fragment ? 0x4000 : 0);
     else header6(p, hop.src, dst, proto, len, ttl);
+    if (g_firewall && !hop.control && !hop.ifc->loopback() && !fw_out(hop, dst, p, total, total)) [[unlikely]] return false;
     const size_t mtu = hop.ifc->ip_mtu(v4);
     if (total <= mtu) return link_output(hop.ifc, hop.next, p, total);
     if (dont_fragment) return false;
@@ -373,6 +392,7 @@ bool ip_output_iov(const Hop& hop, const Ip& dst, uint8_t proto,
     if (v4) header4(p, hop.src, dst, proto, total, ttl, is_tso || !dont_fragment ? ++g_ident : 0, dont_fragment ? 0x4000 : 0);
     else header6(p, hop.src, dst, proto, l4_total, ttl);
     copy_bytes(p + ip_hl, l4_hdr, l4_hdr_len);
+    if (g_firewall && !hop.control && !hop.ifc->loopback() && !fw_out(hop, dst, p, ip_hl + l4_hdr_len, total)) [[unlikely]] return false;
     return link_output_iov(hop.ifc, hop.next, p, ip_hl + l4_hdr_len, p1, len1, p2, len2, offload);
 }
 
@@ -383,7 +403,7 @@ void ip_input(Iface* ifc, const uint8_t* pkt, size_t len, bool group, bool csum_
     else if ((pkt[0] >> 4) == 6) input6(ifc, pkt, len, group, csum_ok);
 }
 
-void icmp_error(const Rx& rx, IcmpErr err, uint32_t mtu) {
+void icmp_error(const Rx& rx, IcmpErr err, uint32_t mtu, bool control) {
     const bool v4 = rx.src.v4();
     if (rx.group || rx.src.any() || rx.src.multicast() || rx.src.broadcast() || !rx.pkt_len) return;
     if (v4 && (rd_be16(rx.pkt + 6) & 0x1FFFu)) return;
@@ -395,6 +415,7 @@ void icmp_error(const Rx& rx, IcmpErr err, uint32_t mtu) {
     }
     Hop hop;
     if (!route_find(rx.src, iface_of(rx.dst) ? rx.dst : Ip{}, nullptr, &hop) || !icmp_allowed()) return;
+    hop.control = control;
     struct Code { uint8_t t4, c4, t6, c6; };
     static constexpr Code kCodes[] = {{3, 0, 1, 0}, {3, 1, 1, 3}, {3, 3, 1, 4}, {3, 4, 2, 0}, {11, 0, 3, 0}, {11, 1, 3, 1}, {3, 13, 1, 1}, {3, 2, 4, 1}};
     const Code c = kCodes[static_cast<size_t>(err)];
@@ -421,9 +442,7 @@ void icmp_echo(const Hop& hop, const Ip& dst, uint16_t id, uint16_t seq) {
 }
 
 void ip_undeliverable(const uint8_t* pkt, size_t len) {
-    const bool v4 = (pkt[0] >> 4) == 4;
-    const Rx rx{g_ifaces[0], ip_from(v4 ? pkt + 12 : pkt + 8, v4), ip_from(v4 ? pkt + 16 : pkt + 24, v4),
-                v4 ? pkt[9] : pkt[6], 64, false, pkt, len};
+    const Rx rx = rx_of(g_ifaces[0], pkt, len);
     if (iface_of(rx.src)) error_input(rx, IcmpErr::kNoHost, 0, pkt, len);
     else icmp_error(rx, IcmpErr::kNoHost);
 }
@@ -439,7 +458,8 @@ void ip_timers() {
             wake_at(r->until);
             continue;
         }
-        if (r->first.size()) icmp_error(Rx{r->ifc, r->src, r->dst, r->proto, r->ttl, r->group, r->first.data(), r->first.size()}, IcmpErr::kReassembly);
+        // With rules nobody has decided about this datagram, so its sender hears nothing.
+        if (r->first.size() && !g_firewall) icmp_error(Rx{r->ifc, r->src, r->dst, r->proto, r->ttl, r->group, r->first.data(), r->first.size()}, IcmpErr::kReassembly);
         drop_part(i);
     }
 }

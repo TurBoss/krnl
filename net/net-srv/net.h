@@ -30,6 +30,7 @@ void wake_at(uint32_t t); // the timers run again at `t` or earlier
 uint32_t random32();
 bool secure_random(void* p, size_t n); // for keys; false while the kernel has no good seed
 bool utc_time(uint64_t* sec, uint32_t* nsec);
+uint64_t ram_bytes();
 
 // --- Addresses and text (addr.cc) ---
 
@@ -223,6 +224,7 @@ struct Route {
 struct Hop {
     Iface* ifc = nullptr;
     Ip next, src;
+    bool control = false; // DHCP, neighbour discovery and refusals of the packet filter, which it lets through
 };
 constexpr uint32_t kForever = 0xFFFFFFFFu;
 
@@ -266,7 +268,7 @@ void ip_detach(const Iface* ifc);
 void ip_undeliverable(const uint8_t* pkt, size_t len); // the next hop of a queued packet does not answer
 
 enum class IcmpErr : uint8_t { kNoRoute, kNoHost, kNoPort, kTooBig, kExpired, kReassembly, kProhibited, kNoProto };
-void icmp_error(const Rx& rx, IcmpErr err, uint32_t mtu = 0);
+void icmp_error(const Rx& rx, IcmpErr err, uint32_t mtu = 0, bool control = false);
 void icmp_echo(const Hop& hop, const Ip& dst, uint16_t id, uint16_t seq);
 
 bool ndp_input(const Rx& rx, const uint8_t* m, size_t len);
@@ -326,7 +328,7 @@ void udp_pop(Udp* u);
 void udp_input(const Rx& rx, const uint8_t* d, size_t len);
 void udp_error(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport);
 void udp_detach(const Iface* ifc);
-// Sends one datagram to a link before it has an address.
+// Sends one datagram of the DHCP client, also before the link has an address.
 void udp_raw(Iface* ifc, const Ip& src, uint16_t sport, const Ip& dst, uint16_t dport, const void* data, size_t len);
 
 // --- TCP (tcp.cc) ---
@@ -353,6 +355,8 @@ int32_t tcp_error(const Conn* c); // kErrOk while usable
 bool tcp_readable(const Conn* c); // data, or the end of the stream
 bool tcp_congested(const Conn* c); // more is queued than a writer may leave behind
 void tcp_input(const Rx& rx, const uint8_t* seg, size_t len);
+void tcp_refuse(const Rx& rx, const uint8_t* seg, size_t len, bool control = false); // with a reset
+bool tcp_known(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport);
 void tcp_icmp(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport, uint32_t seq, IcmpErr err, uint32_t mtu);
 void tcp_detach(const Iface* ifc);
 void tcp_flush(); // acknowledgements of what poll_all() received
@@ -386,6 +390,18 @@ int32_t query_status(const Query* q); // for the writer: length of a file, or an
 const Vec<char>& query_result(const Query* q);
 void query_echo(const Rx& rx, uint16_t id, uint16_t seq);
 void queries_timers();
+
+// --- Packet filter (firewall.cc, conntrack.cc) ---
+
+extern bool g_firewall; // there are rules; the functions for packets are called only then
+bool fw_in(const Rx& rx, const uint8_t* d, size_t len); // the whole datagram; false = drop
+bool fw_out(const Hop& hop, const Ip& dst, const uint8_t* pkt, size_t have, size_t len); // `have` of `len` bytes are at `pkt`
+bool fw_forward(const Rx& rx, const Hop& hop);
+Packet* fw_released(); // fragments that waited for the one just forwarded
+int32_t fw_load(const char* text, size_t n, Text& why); // replaces all rules or none
+void fw_text(Text& out);
+void fw_connections(Text& out);
+void fw_timers();
 
 // --- Files (files.cc) ---
 

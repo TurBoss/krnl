@@ -13,6 +13,7 @@ that grow with their use.
 | `tcp.cc`, `udp.cc` | transport protocols |
 | `query.cc` | ping, DNS, NTP and TFTP requests |
 | `wg.cc`, `noise.cc` | WireGuard interfaces, and their protocol without I/O |
+| `firewall.cc`, `conntrack.cc` | packet filter, and the connections it knows |
 | `files.cc` | the `/net` tree and its commands |
 | `net/drivers/probe.cc` | finds the network cards |
 
@@ -55,7 +56,7 @@ echo 'forward on' > /net/ctl                             # route packets between
 ```
 
 Forwarding is off by default. A router decrements the hop limit, answers with time exceeded and packet too
-big, and fragments IPv4 without the DF bit. There is no NAT and no packet filter.
+big, and fragments IPv4 without the DF bit. Rules for what may pass are described in section 7. There is no NAT.
 
 ## 3. Files
 
@@ -66,6 +67,8 @@ big, and fragments IPv4 without the DF bit. There is no NAT and no packet filter
 | `/net/wgN/peers` | keys, peers and counters of a WireGuard interface |
 | `/net/<if>/addr`, `/net/<if>/ctl` | hardware address, commands |
 | `/net/route`, `/net/arp`, `/net/stats`, `/net/ctl` | routes, neighbours, IP counters, global commands |
+| `/net/firewall` | rules of the packet filter with their counters; root replaces them with one write |
+| `/net/connections` | connections that the packet filter knows (root only) |
 | `/net/ip`, `/net/ip6`, `/net/mac`, `/net/dhcp` | summary of the interface with the default route |
 | `/net/ping`, `/net/ping6`, `/net/dns`, `/net/ntp`, `/net/tftp` | write a request, read the answer |
 | `/net/tcp/clone`, `/net/tcp/N/{ctl,data,listen,local,remote}` | TCP connections |
@@ -365,7 +368,88 @@ peer <key> [remove] [preshared-key <key>] [endpoint <ip>:<port>] [persistent-kee
 - One thread does all packets and the encryption. The routing table is searched from its start for every packet, so
   thousands of peers cost throughput.
 
-## 7. Tests
+## 7. Packet filter
+
+`fw load <file>` replaces all rules, `fw` or `fw show` prints them with their counters, `fw connections` lists the
+connections and `fw flush` removes the rules. No rules are loaded at boot. Without rules nothing is filtered or tracked.
+
+Every packet passes one chain: `in` for this machine, `out` from it, or `forward` through it. The first rule of the chain
+that matches decides, and the policy if none does. A line holds one rule, and `#` begins a comment:
+
+```
+policy <chain> accept|drop                 # accept if not given
+<chain> accept|drop|reject [<match>...]    # all matches have to hold
+
+iif <interface>   oif <interface>          # where it came from (in, forward), where it goes (out, forward)
+proto tcp|udp|icmp|icmp6|<number>
+from <address>[/<bits>]   to <address>[/<bits>]
+sport <port>[-<port>]     dport <port>[-<port>]        # with proto tcp or udp
+type <number>                              # ICMP type, with proto icmp or icmp6
+state new|established|related|invalid[,...]
+```
+
+A rule without addresses and ICMP covers IPv4 and IPv6. An interface need not exist yet, and WireGuard interfaces are used like
+others: a packet in the tunnel has `wg0`, and its encrypted form the network card. `reject` answers TCP with a reset, UDP with port
+unreachable and the rest with administratively prohibited; in the chain `out` the program gets that answer.
+
+```
+# A typical host: SSH from the own network, a web server for all
+policy in drop
+in accept state established,related
+in accept proto icmp type 8
+in accept proto icmp6 type 128
+in accept proto tcp from 10.1.0.0/16 dport 22 state new
+in accept proto tcp from fd01::/64 dport 22 state new
+in accept proto tcp dport 80 state new
+in reject proto tcp dport 113
+```
+
+```
+# A typical router: the own network at eth0, the Internet at eth1, a tunnel, and a web server at 10.1.0.2
+policy in drop
+policy forward drop
+in accept state established,related
+in accept iif eth0
+in accept iif eth1 proto udp dport 51820
+in accept proto icmp type 8
+in accept proto icmp6 type 128
+forward accept state established,related
+forward drop state invalid
+forward accept iif eth0 oif eth1
+forward accept iif wg0 oif eth0
+forward accept iif eth1 oif eth0 proto tcp to 10.1.0.2 dport 80
+forward accept iif eth1 oif eth0 proto tcp to fd01::2 dport 80
+```
+
+- **One write to `/net/firewall` is one rule set.** It replaces all rules, or none if a line is wrong; a read from the same open
+  file then names the line, which `fw` prints. A write that does not begin at offset 0 or does not end with a line end is refused, so
+  that half a file never counts. Use `fw load`, as `cat` may divide a long file. What `fw show` prints can be loaded again. The counters
+  begin at 0, and connections stay as long as a rule asks for a state.
+- **Exempt from all rules**: the loopback, ARP, and the control traffic of net-srv itself. That is its DHCP client, neighbour
+  discovery (ICMPv6 133 to 136 with hop limit 255), multicast listener messages, and the answers of `reject`. An interface without a
+  rule still gets its address and finds its neighbours. Router advertisements therefore cannot be filtered on a host.
+- **States**: `new` begins a connection or has had no answer yet, `established` belongs to one that was answered, `related` is an ICMP
+  error about a packet of a known connection, `invalid` is the rest. TCP begins with a SYN only. Connections of this machine that are
+  older than the rules are taken over. Those that a router already forwards before it has rules with states are `invalid`.
+- **Lifetime** after the last packet: 30 s unanswered or half-open, 180 s UDP and others, 60 s ICMP echo and closed TCP, 5 min
+  half-closed TCP, 24 h open TCP.
+- **Memory**: the table grows up to 1/64 of the RAM, 112 bytes for each connection and 8 to 16 for the hash table on 64-bit machines.
+  When it is full, unanswered attempts go first, oldest first, as long as they have more than an eighth of the entries, then the
+  connections that have been silent for longest. The hash is SipHash with a random key.
+- **TCP sequence numbers** have to fit the window that the other side has offered, with its scaling. Not checked: selective
+  acknowledgements, timestamps, checksums of forwarded packets, the sequence number that an ICMP error quotes, and all sequence
+  numbers of connections that were taken over or send fragmented segments. A reset counts as the end only at the expected place.
+- **Fragments**: packets for this machine are filtered after they are put together. A router lets the first fragment decide for all
+  and keeps earlier ones back until it arrives. The first has to hold the whole transport header (20 bytes of TCP), and no other may
+  overlap it. Only the first one is counted.
+- **IPv6 extension headers** are read up to the transport protocol. Packets with incomplete headers or a source route of type 0
+  are dropped.
+- Users can read the rules, but not the connections.
+
+Cost of a small packet in net-srv's IP layer on the build host (`objs/test-firewall --bench`): nothing measurable without rules, 5 to 8 ns
+with one rule, about 1.2 ns for each further one that does not match, and 35 to 45 ns more with connection tracking.
+
+## 8. Tests
 
 `scripts/test.sh` covers one interface per architecture, USB ECM on all four USB controllers, RNDIS on xHCI, emulated NCM, ECM
 and RNDIS adapters on xHCI and EHCI, TFTP boot,
@@ -382,4 +466,14 @@ make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage \
     build/x86_64/user/ext2_{cat,ping,sync,tcpdump,ifconfig,wg,nettest}.elf
 python3 scripts/test-wireguard.py
 python3 scripts/test-wireguard.py --linux /boot/vmlinuz-<version> --modules /lib/modules/<version>
+```
+
+`scripts/test-firewall.cc` checks the packet filter on the host (command in its header): the rule parser with random input, states,
+lifetimes, fragments, extension headers, a flood, TCP transfers with loss and reordering, and altered packets.
+`scripts/test-firewall.py` loads the two examples of section 7 in three guests (a - router - b):
+
+```sh
+make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage \
+    build/x86_64/user/ext2_{cat,ping,sync,tcpdump,ifconfig,wg,nettest,fw}.elf
+python3 scripts/test-firewall.py
 ```

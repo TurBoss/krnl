@@ -671,7 +671,7 @@ TEST_IMAGE ?= 1
 else
 TEST_IMAGE ?= 0
 endif
-EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) arecord df top dmesg env fetch httpd ifconfig wg tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 swapon swapoff
+EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) arecord df top dmesg env fetch httpd fw ifconfig wg tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 swapon swapoff
 
 ifeq ($(TEST_IMAGE),1)
 TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS)
@@ -1556,7 +1556,7 @@ $(USER_DIR)/e1000-drv.elf $(USER_DIR)/virtio-net-drv.elf $(USB_NET_DRVS:%=$(USER
 
 NET_SRV_OBJS := $(patsubst net/net-srv/%.cc,$(USER_DIR)/net-srv/%.o,$(wildcard net/net-srv/*.cc))
 
-$(USER_DIR)/net-srv/main.o: user/common/stop.h
+$(USER_DIR)/net-srv/main.o: user/common/stop.h user/common/lru_cache.h
 $(USER_DIR)/net-srv/%.o: net/net-srv/%.cc $(wildcard net/net-srv/*.h) $(NET_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
@@ -2139,7 +2139,7 @@ $(USER_DIR)/ext2_cpupower.elf: user/ext2bin/cpupower.cc $(ACPI_HDRS) $(USER_DIR)
 
 $(USER_DIR)/ext2_mkfs.ext2.elf: user/ext2bin/mkfs_ext2.h include/fs/ext2.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 
-$(USER_DIR)/ext2_tcpdump.elf: user/common/ring_client.h $(ABI_HDRS)
+$(USER_DIR)/ext2_tcpdump.elf $(USER_DIR)/ext2_fw.elf: user/common/ring_client.h $(ABI_HDRS)
 $(USER_DIR)/ext2_df.elf: user/common/fs_space.h $(ABI_HDRS)
 
 $(USER_DIR)/ext2_capturetest.elf: tests/capturetest.cc user/common/ring_client.h $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)

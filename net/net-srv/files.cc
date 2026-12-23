@@ -31,7 +31,7 @@ struct TcpDir {
 
 enum class File : uint8_t {
     kRoot, kTcpDir, kUdpDir, kConvDir, kIfDir, // directories
-    kMac, kArp, kIp, kIp6, kDhcp, kRoute, kCtl, kStats, kInterfaces,
+    kMac, kArp, kIp, kIp6, kDhcp, kRoute, kCtl, kStats, kInterfaces, kFirewall, kConnections,
     kPing, kPing6, kDns, kNtp, kTftp, // in the order of QueryKind
     kIfAddr, kIfCapture, kIfCtl, kIfStatus, kIfScan, kIfPeers,
 };
@@ -41,7 +41,8 @@ struct Entry {
     File file;
 };
 constexpr Entry kRootFiles[] = {
-    {"arp", File::kArp}, {"ctl", File::kCtl}, {"dhcp", File::kDhcp}, {"dns", File::kDns}, {"interfaces", File::kInterfaces},
+    {"arp", File::kArp}, {"connections", File::kConnections}, {"ctl", File::kCtl}, {"dhcp", File::kDhcp}, {"dns", File::kDns},
+    {"firewall", File::kFirewall}, {"interfaces", File::kInterfaces},
     {"ip", File::kIp}, {"ip6", File::kIp6}, {"mac", File::kMac}, {"ntp", File::kNtp}, {"ping", File::kPing}, {"ping6", File::kPing6},
     {"route", File::kRoute}, {"stats", File::kStats}, {"tftp", File::kTftp},
 };
@@ -55,6 +56,7 @@ struct Session { // an open file or directory outside the TCP and UDP conversati
     char name[16]{};  // of the interface
     bool tcp = false; // kConvDir
     bool filled = false;
+    bool refused = false; // the text says why, until the next write
     Text text;
     Capture* capture = nullptr;
     Query* query = nullptr;
@@ -680,6 +682,12 @@ int32_t fill(Request& r, Session* s) {
     case File::kStats:
         ip_text(t);
         break;
+    case File::kFirewall:
+        fw_text(t);
+        break;
+    case File::kConnections:
+        fw_connections(t);
+        break;
     case File::kInterfaces:
         for (Iface* k : g_ifaces) status_text(k, t);
         break;
@@ -950,9 +958,26 @@ int32_t iface_command(Iface* i, Words& w) {
 bool is_query(File f) { return f >= File::kPing && f <= File::kTftp; }
 size_t query_index(File f) { return static_cast<size_t>(f) - static_cast<size_t>(File::kPing); }
 
+// Replaces the rules. After an error the text of the open file tells the line.
+int32_t firewall_write(const abi::IpcMsg& m, Session* s) {
+    usr::ClientShmWindow whole{0};
+    size_t n = m.len;
+    const bool large = m.shm_id && uint64_t{m.shm_offset} + n > usr::kClientShmWindow;
+    const char* text = large ? whole.map(g_ring, m.shm_id, m.shm_offset, m.len) : source(m, &n);
+    if (large && text) text += m.shm_offset;
+    s->text.v.clear();
+    int32_t e = abi::kErrInval;
+    if (m.file_offset) s->text.str("all rules have to come in one write\n");
+    else if (text) e = fw_load(text, n, s->text);
+    if (whole.id) (void)usr::shm_unmap(g_ring, whole.id);
+    s->filled = s->refused = e < 0;
+    return e < 0 ? e : static_cast<int32_t>(n);
+}
+
 int32_t session_write(Request& r, Session* s) {
     const abi::IpcMsg& m = r.msg;
     size_t n = 0;
+    if (s->file == File::kFirewall) return firewall_write(m, s);
     if (is_query(s->file)) {
         if (!r.taken) {
             const char* cmd = source(m, &n);
@@ -1001,7 +1026,7 @@ int32_t session_read(Request& r, Session* s) {
         }
         return n;
     }
-    if (!m.file_offset && s->filled && !r.started) s->filled = false, s->text.v.clear(); // a new look from the start
+    if (!m.file_offset && s->filled && !r.started && !s->refused) s->filled = false, s->text.v.clear(); // a new look from the start
     if (!s->filled)
         if (const int32_t e = fill(r, s); e < 0) return e;
     return reply_text(m, s->text.v.data(), s->text.v.size(), m.file_offset);
@@ -1108,8 +1133,8 @@ int32_t open_file(const abi::IpcMsg& m) {
     Name f;
     if (!path.ok() || !lookup(path.data(), path.len(), &f)) return abi::kErrNoEnt;
     if (f.text) {
-        const bool admin = f.file == File::kCtl || f.file == File::kIfCtl;
-        if (m.client_uid && (f.file == File::kIfCapture || (admin && (m.file_offset & abi::kOpenWrite)))) return abi::kErrPerm;
+        const bool admin = f.file == File::kCtl || f.file == File::kIfCtl || f.file == File::kFirewall;
+        if (m.client_uid && (f.file == File::kIfCapture || f.file == File::kConnections || (admin && (m.file_offset & abi::kOpenWrite)))) return abi::kErrPerm;
         Session* s = make<Session>();
         const int32_t id = s ? take_slot(g_sessions, s) : -1;
         if (id < 0) {
