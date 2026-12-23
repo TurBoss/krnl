@@ -1,14 +1,15 @@
-// vrtl: the PC around the virtual CPU
+// vrtl: the PC around the virtual CPUs
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "machine.h"
 
+#include "acpi.h"
+#include "hw/acpi_tables.h"
 #include "hw/i8254.h"
 #include "hw/i8259.h"
 #include "hw/mc146818.h"
 #include "hw/x86_regs.h"
-#include "libc/poll.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
 
@@ -17,201 +18,153 @@ namespace vrtl {
 using namespace hw;
 
 constexpr uint32_t kIrqTimer = 0, kIrqKbd = 1, kIrqUart = 4, kIrqAux = 12, kIrqFpu = 13;
-constexpr int kFullMs = 100;
-constexpr uint16_t kResetPort = 0xCF9, kPort92 = 0x92, kFpuBusy = 0xF0;
-constexpr uint16_t kAcpiPm1a = 0x604; // as QEMU's PC: S5 powers off
-constexpr uint32_t kAcpiSleep = 1u << 13;
+constexpr uint32_t kTimerPin = 2; // of the I/O APIC
+constexpr uint16_t kPort92 = 0x92, kFpuBusy = 0xF0;
 
-static uint64_t min(uint64_t a, uint64_t b) { return a < b ? a : b; }
-
-bool Machine::take_input(int ms) {
-    // The guest may not have read what came before; DOS reads a file or pipe itself.
-    const bool input = !_console.at_end() && (!_firmware || _console.is_terminal());
-    auto room = [this] { return _firmware ? _firmware->room(*this) : _uart.room() != 0; };
-    const bool typing = input && room();
-    _fds.clear();
-    if (typing) _fds.push({0, POLLIN, 0});
-    for (size_t i = 0; i < _pci.size(); ++i) _pci[i].add_fds(_fds);
-    if (!typing && input && (ms < 0 || ms > kFullMs)) ms = kFullMs;
-    if (_fds.size() || ms) poll(_fds.data(), static_cast<nfds_t>(_fds.size()), ms);
-    if (typing && _fds[0].revents) {
-        for (int c = 0; room() && (c = _console.read(0)) >= 0;) {
-            if (_firmware) _firmware->type(*this, static_cast<uint8_t>(c));
-            else _uart.receive(static_cast<uint8_t>(c));
-        }
-        if (_console.quit()) _stop = Stop::kQuit;
-    }
-    bool any = false;
-    const pollfd* fds = _fds.data() + typing;
-    const uint64_t now = now_ns();
-    for (size_t i = 0; i < _pci.size(); ++i) any |= _pci[i].service(fds, now);
-    return any;
+Machine::Machine(Vm& vm, Console& console, PciBus& pci, Firmware* firmware, Screen* screen) : _vm(vm), _console(console), _pci(pci), _firmware(firmware), _screen(screen) {
+    _cpus.push(new Cpu(*this, vm, 0));
 }
 
-void Machine::update_irqs(uint64_t now) {
-    if (_pit.irq_due(now)) {
-        _pics.set_irq(kIrqTimer, false);
-        _pics.set_irq(kIrqTimer, true);
+Machine::~Machine() {
+    for (Cpu* c : _cpus) delete c;
+}
+
+bool Machine::set_cpus(uint32_t n) {
+    for (uint32_t i = cpus(); i < n; ++i) {
+        if (_vm.add_vcpu() && _cpus.push(new Cpu(*this, _vm, i))) continue;
+        fprintf(stderr, "vrtl: the kernel cannot add CPU %u\n", i);
+        return false;
     }
+    _apic = true;
+    _pci.connect(*this);
+    write_acpi(_vm, n, _pci.level_irqs());
+    return true;
+}
+
+void Machine::translate(bool on) {
+    for (Cpu* c : _cpus) c->interpreter().translate(on && cpus() == 1);
+}
+
+// --- Interrupts ---
+
+void Machine::set_irq(uint32_t irq, bool on) {
+    _pics.set_irq(irq, on);
+    if (_apic) _ioapic.set(irq == kIrqTimer ? kTimerPin : irq, on);
+}
+
+void Machine::update_lines() {
     if (!_pics.in_service(kIrqKbd)) _ps2.next_key();
-    _pics.set_irq(kIrqKbd, _ps2.irq());
-    _pics.set_irq(kIrqUart, _uart.irq());
-    _pics.set_irq(kIrqAux, _ps2.aux_irq());
+    set_irq(kIrqKbd, _ps2.irq());
+    set_irq(kIrqUart, _uart.irq());
+    set_irq(kIrqAux, _ps2.aux_irq());
     uint32_t pci = 0;
     for (size_t i = 0; i < _pci.size(); ++i) pci |= static_cast<uint32_t>(_pci[i].irq()) << _pci[i].irq_line();
     for (uint32_t lines = _pci.level_irqs(); lines; lines &= lines - 1u) {
         const uint32_t irq = static_cast<uint32_t>(__builtin_ctz(lines));
-        _pics.set_irq(irq, pci >> irq & 1u);
+        set_irq(irq, pci >> irq & 1u);
     }
+    const bool pending = _pics.pending();
+    if (_apic && pending && !_pic_pending) _cpus[0]->signal();
+    _pic_pending = pending;
 }
 
-uint64_t Machine::devices_due() const {
-    uint64_t t = kNever;
-    for (size_t i = 0; i < _pci.size(); ++i)
-        if (_pci[i].deadline() < t) t = _pci[i].deadline();
-    return t;
+void Machine::lines_changed() {
+    Guard guard(_mutex);
+    update_lines();
 }
 
-void Machine::start_devices() {
-    auto out = [this](uint16_t port, uint8_t v) { port_byte(port, false, v); };
-    constexpr uint8_t kMasterBase = 0x08, kSlaveBase = 0x70;
-    out(kPic1Cmd, kPicIcw1 | kPicIcw1Icw4), out(kPic1Data, kMasterBase), out(kPic1Data, 1u << kPicCascadeIrq), out(kPic1Data, 1);
-    out(kPic2Cmd, kPicIcw1 | kPicIcw1Icw4), out(kPic2Data, kSlaveBase), out(kPic2Data, kPicCascadeIrq), out(kPic2Data, 1);
-    out(kPic1Data, static_cast<uint8_t>(~(1u << kIrqTimer | 1u << kIrqKbd | 1u << kPicCascadeIrq)));
-    out(kPitCmd, 0x36), out(kPitCh0, 0), out(kPitCh0, 0); // 18.2 Hz
-    _ps2.enable();
+void Machine::fpu_error() {
+    Guard guard(_mutex);
+    set_irq(kIrqFpu, true);
 }
 
-// HLT: until an interrupt comes.
-void Machine::show_frame(uint64_t now) {
-    if (now < _next_frame) return;
-    _screen->frame(*this, now);
-    _next_frame = now_ns() + kFrameNs;
-}
-
-void Machine::wait() {
-    _uart.flush(1);
-    _console.flush();
-    for (uint64_t now = now_ns(); _stop == Stop::kNone; now = now_ns()) {
-        show_frame(now);
-        update_irqs(now);
-        if (_pics.pending()) return;
-        const uint64_t due = min(min(_pit.next_irq(), devices_due()), _next_frame);
-        const int ms = due == kNever ? (_console.at_end() ? 1000 : -1) : due <= now ? 0 : static_cast<int>((due - now + 999'999u) / 1'000'000u);
-        take_input(ms);
+bool Machine::tick(uint64_t now, uint64_t& due) {
+    Guard guard(_mutex);
+    if (_pit.irq_due(now)) {
+        set_irq(kIrqTimer, false);
+        set_irq(kIrqTimer, true);
     }
+    if (!_apic) update_lines(); // keys come without a port being used
+    due = _pit.next_irq();
+    return _pic_pending = _pics.pending();
 }
 
-Machine::Stop Machine::run() {
-    _tsc_khz = measure_tsc_khz();
-    _pics.set_level(_pci.level_irqs());
-    if (_screen) _next_frame = 0;
-    abi::VmRun r{};
-    while (_stop == Stop::kNone) {
-        const uint64_t now = now_ns();
-        if (now >= _next_input || now >= devices_due()) {
-            _uart.flush(1);
-            _console.flush();
-            _input_ns = take_input(0) ? kBusyInputNs : _input_ns < kInputNs / 2u ? _input_ns * 2u : kInputNs;
-            _next_input = now + _input_ns;
-        }
-        show_frame(now);
-        update_irqs(now);
-        if (_pics.pending()) {
-            if (r.exit.irq_ready && !(r.event & abi::kVmEventValid)) {
-                const uint32_t vector = _pics.ack();
-                if (!interrupt(r, vector)) r.event = abi::kVmEventIrq | vector;
-            }
-            else r.flags |= abi::kVmRunIrqWindow;
-        }
-        _until = min(min(_pit.next_irq(), devices_due()), min(_next_input, _next_frame));
-        // With interrupts off the CPU would not tell about a POPF that opens them.
-        if (_firmware && _firmware->protected_mode() && !r.exit.irq_ready && _interpreter.run(_until, true)) continue;
-        r.limit_us = _until > now ? static_cast<uint32_t>((_until - now) / 1000u + 1u) : 1u;
-        if (!_vm.run(r)) {
-            fprintf(stderr, "vrtl: the kernel cannot run the VM\n");
-            _stop = Stop::kError;
+int32_t Machine::pic_ack() {
+    Guard guard(_mutex);
+    const int32_t vector = _pics.pending() ? _pics.ack() : -1;
+    _pic_pending = _pics.pending();
+    return vector;
+}
+
+void Machine::interrupt(const Interrupt& i, uint32_t shorthand, uint32_t from) {
+    enum { kSelf = 1, kAll, kOthers };
+    for (Cpu* c : _cpus) {
+        const uint32_t id = c->lapic().id();
+        if (!(shorthand == kSelf ? id == from : shorthand == kAll || (shorthand == kOthers ? id != from : c->lapic().accepts(i.dest, i.logical)))) continue;
+        switch (i.mode) {
+        case kApicFixed:
+        case kApicLowest:
+            if (c->lapic().raise(i.vector, i.level)) c->signal();
+            if (i.mode == kApicLowest) return;
             break;
-        }
-        r.flags = 0;
-        r.event = 0;
-        if (!handle(r)) {
-            report(r);
-            _stop = Stop::kError;
+        case kApicNmi: c->nmi(); break;
+        case kApicInit: c->init(); break;
+        case kApicStartup: c->startup(i.vector); break;
+        default: break;
         }
     }
-    _uart.flush(1);
-    _console.flush();
-    return _stop;
 }
 
-bool Machine::handle(abi::VmRun& r) {
-    const abi::VmExit& ex = r.exit;
-    switch (ex.reason) {
-    case abi::kVmExitIntr:
-        return true;
-    case abi::kVmExitInt: // VM86: the CPU leaves INT n to us
-        // Those of the timer, Ctrl-C and critical errors go to protected mode as the devices' do.
-        if ((ex.mmio_gpa == 0x1C || ex.mmio_gpa == 0x23 || ex.mmio_gpa == 0x24) && interrupt(r, static_cast<uint32_t>(ex.mmio_gpa))) return true;
-        r.event = abi::kVmEventSoftInt | static_cast<uint32_t>(ex.mmio_gpa & 0xFFu);
-        return true;
-    case abi::kVmExitIo: {
-        if (_firmware && ex.io_port == kFirmwarePort && !ex.io_is_in) {
-            abi::VmRegs regs{};
-            if (!_vm.get_regs(regs)) return false;
-            _firmware->service(*this, regs);
-            r.exit.irq_ready = 0;
-            return _vm.set_regs(regs);
-        }
-        uint32_t v = ex.io_data;
-        port_io(static_cast<uint16_t>(ex.io_port), ex.io_is_in, ex.io_size, v);
-        if (!ex.io_is_in) return true;
-        const uint64_t mask = ex.io_size == 4 ? ~0ull : (1ull << ex.io_size * 8u) - 1u;
-        r.rax = (r.rax & ~mask) | (v & (mask & 0xFFFFFFFFu));
-        r.flags |= abi::kVmRunGprs;
-        return true;
+void Machine::end_of_interrupt(uint32_t vector) {
+    Guard guard(_mutex);
+    _ioapic.end_of_interrupt(vector);
+}
+
+void Machine::message(uint64_t address, uint32_t data) {
+    if ((address & kMsiAddressMask) != kMsiAddress) return;
+    interrupt({.dest = static_cast<uint32_t>(address >> kMsiDestShift) & 0xFFu, .vector = data & 0xFFu, .mode = static_cast<ApicMode>((data & kApicModeMask) >> kApicModeShift),
+               .logical = (address & kMsiLogical) != 0, .level = false});
+}
+
+void Machine::cpu_halted() {
+    for (const Cpu* c : _cpus)
+        if (!c->dead()) return;
+    stop(Stop::kHalted);
+}
+
+// --- Memory and ports ---
+
+uint64_t Machine::device_load(uint64_t gpa, uint32_t bytes) {
+    uint64_t v = 0;
+    if (in_window(gpa)) {
+        Guard guard(_mutex);
+        for (uint32_t i = 0; i < bytes; ++i) v |= static_cast<uint64_t>(in_window(gpa + i) ? _vga.load(static_cast<uint32_t>(gpa + i - Vga::kWindow)) : 0xFFu) << i * 8u;
+        return v;
     }
-    case abi::kVmExitHlt:
-        if (r.rflags & kEflagsIf) wait();
-        else _stop = Stop::kHalted;
-        return true;
-    case abi::kVmExitFpu:
-        _pics.set_irq(kIrqFpu, true);
-        if (r.rflags & kEflagsIf) return true;
-        report(r);
-        _stop = Stop::kHalted; // the CPU would wait for ever
-        return true;
-    case abi::kVmExitCpuid:
-        cpuid(r);
-        r.flags |= abi::kVmRunGprs;
-        return true;
-    case abi::kVmExitMsr: {
-        uint64_t v = (r.rdx << 32) | (r.rax & 0xFFFFFFFFu);
-        if (!msr(static_cast<uint32_t>(ex.mmio_gpa), ex.io_is_in, v)) {
-            r.rip -= ex.insn_len;
-            r.event = abi::kVmEventFault | abi::kVmEventError | kVecGp;
-            r.event_error = 0;
-        } else if (ex.io_is_in) {
-            r.rax = v & 0xFFFFFFFFu;
-            r.rdx = v >> 32;
-        }
-        r.flags |= abi::kVmRunGprs;
-        return true;
+    if (gpa - kIoApicBase < kIoApicBytes && _apic) {
+        Guard guard(_mutex);
+        return _ioapic.read(static_cast<uint32_t>(gpa - kIoApicBase));
     }
-    case abi::kVmExitMmio:
-        r.exit.irq_ready = 0; // the kernel tells after the instructions done here
-        if (device(ex.mmio_gpa) && _interpreter.run(_until)) return true;
-        return fault(r, kVecPf, static_cast<uint32_t>(ex.vendor_info1));
-    case abi::kVmExitFault:
-        r.exit.irq_ready = 0;
-        // Ports and flags
-        if (ex.mmio_gpa == kVecGp && ex.vendor_info1 == 0 && _interpreter.run(_until)) return true;
-        return fault(r, static_cast<uint32_t>(ex.mmio_gpa), static_cast<uint32_t>(ex.vendor_info1));
-    case abi::kVmExitShutdown: // a triple fault is how some guests reset
-        _stop = Stop::kReset;
-        return true;
-    default:
-        return false;
+    for (uint32_t i = 0; i < bytes; i += 4) {
+        uint32_t part = 0;
+        if (!_pci.memory(gpa + i, true, bytes - i < 4 ? bytes - i : 4, part)) return ~0ull;
+        v |= static_cast<uint64_t>(part) << i * 8u;
+    }
+    return v;
+}
+
+void Machine::device_store(uint64_t gpa, uint32_t bytes, uint64_t v) {
+    if (in_window(gpa)) {
+        Guard guard(_mutex);
+        for (uint32_t i = 0; i < bytes && in_window(gpa + i); ++i) _vga.store(static_cast<uint32_t>(gpa + i - Vga::kWindow), static_cast<uint8_t>(v >> i * 8u));
+    } else if (gpa - kIoApicBase < kIoApicBytes && _apic) {
+        Guard guard(_mutex);
+        _ioapic.write(static_cast<uint32_t>(gpa - kIoApicBase), static_cast<uint32_t>(v));
+    } else {
+        for (uint32_t i = 0; i < bytes; i += 4) {
+            uint32_t part = static_cast<uint32_t>(v >> i * 8u);
+            _pci.memory(gpa + i, false, bytes - i < 4 ? bytes - i : 4, part);
+        }
     }
 }
 
@@ -222,20 +175,41 @@ bool Machine::update_window() {
     _window ? _vga.unchain(ram) : _vga.chain(ram);
     if (!_vm.map(Vga::kWindow, Vga::kPlane, !_window)) {
         fprintf(stderr, "vrtl: the kernel cannot map the VGA's memory\n");
-        _stop = Stop::kError;
+        stop(Stop::kError);
     }
+    return true;
+}
+
+// The ACPI timer and power registers
+bool Machine::power_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
+    if (port < kAcpiEvent || port >= kAcpiTimer + 4u) return false;
+    if (port == kAcpiControl && !in && (v & kAcpiCntSleep)) stop(Stop::kPowerOff);
+    if (port == kAcpiEvent + 2u && !in) _power_enable = static_cast<uint16_t>(v);
+    if (!in) return true;
+    const uint64_t now = now_ns(), seconds = now / 1'000'000'000u;
+    v = 0;
+    if (port == kAcpiControl) v = kAcpiCntSciEnable;
+    else if (port == kAcpiEvent + 2u) v = _power_enable;
+    else if (port >= kAcpiTimer) v = static_cast<uint32_t>(seconds * kAcpiTimerHz + now % 1'000'000'000u * kAcpiTimerHz / 1'000'000'000u) >> (port - kAcpiTimer) * 8u;
+    if (size < 4) v &= (1u << size * 8u) - 1u;
     return true;
 }
 
 bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
     if (in) v = 0xFFFFFFFFu; // nothing there
     if (_pci.io(port, in, size, v)) return false;
-    if (port == kAcpiPm1a && !in && (v & kAcpiSleep)) _stop = Stop::kPowerOff;
+    Guard guard(_mutex);
+    if (power_io(port, in, size, v)) return false;
     for (uint32_t i = 0; i < size; ++i) {
         uint8_t b = static_cast<uint8_t>(v >> i * 8u);
         if (port_byte(static_cast<uint16_t>(port + i), in, b) && in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
     }
-    return !in && Vga::has(port) && update_window();
+    if (Vga::has(port)) return !in && update_window();
+    update_lines();
+    if (!_apic) return false;
+    if (port >= kCom1 && port < kCom1 + kUartRegs && (_uart.waiting() || (_full && _uart.room()))) _waker.wake();
+    if (port >= kPitCh0 && port <= kPitCmd && !in) _cpus[0]->signal(); // it waits for the timer
+    return false;
 }
 
 bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
@@ -254,54 +228,30 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
     if (port == kPort92) {
         if (in) v = _port92;
         else _port92 = v;
-        if (!in && (v & 1u)) _stop = Stop::kReset;
+        if (!in && (v & 1u)) stop(Stop::kReset);
         return true;
     }
     if (port == kPs2Data || port == kPs2Stat) {
         _ps2.io(port, in, v);
-        if (_ps2.reset()) _stop = Stop::kReset;
+        if (_ps2.reset()) stop(Stop::kReset);
         return true;
     }
     if (port == kFpuBusy) {
-        if (!in) _pics.set_irq(kIrqFpu, false);
+        if (!in) set_irq(kIrqFpu, false);
         return true;
     }
-    if (!in && port == kResetPort && (v & 4u)) _stop = Stop::kReset;
+    if (!in && port == kAcpiResetPort && (v & 4u)) stop(Stop::kReset);
     return _pics.io(port, in, v) || _pit.io(port, in, v, now_ns());
 }
 
-// To the firmware, if that delivers this vector
-bool Machine::interrupt(abi::VmRun& r, uint32_t vector) {
-    if (!_firmware || !_firmware->takes(vector)) return false;
-    abi::VmRegs regs{};
-    if (!_vm.get_regs(regs)) return false;
-    _firmware->interrupt(regs, vector);
-    r.exit.irq_ready = 0;
-    return _vm.set_regs(regs);
-}
-
-bool Machine::fault(abi::VmRun& r, uint32_t vector, uint32_t error) {
-    abi::VmRegs regs{};
-    if (!_firmware || !_firmware->protected_mode() || !_vm.get_regs(regs)) return false;
-    _firmware->fault(regs, vector, error);
-    r.exit.irq_ready = 0;
-    return _vm.set_regs(regs);
-}
-
-void Machine::report(const abi::VmRun& r) {
-    _uart.flush(1);
-    _console.flush();
-    const abi::VmExit& ex = r.exit;
-    auto x = [](uint64_t v) { return static_cast<unsigned long long>(v); };
-    if (ex.reason == abi::kVmExitMmio) fprintf(stderr, "\r\nvrtl: cannot emulate the guest's %s 0x%llx", ex.io_is_in ? "read of" : "write to", x(ex.mmio_gpa));
-    else if (ex.reason == abi::kVmExitFpu) fprintf(stderr, "\r\nvrtl: x87 error with interrupts off");
-    else fprintf(stderr, "\r\nvrtl: unhandled exit %u", ex.reason);
-    fprintf(stderr, " (%s code 0x%llx info 0x%llx 0x%llx)\r\n", abi::vm_backend_name(_vm.caps().backend), x(ex.vendor_code), x(ex.vendor_info1), x(ex.vendor_info2));
-    abi::VmRegs g{};
-    if (!_vm.get_regs(g)) return;
-    fprintf(stderr, "rip %04x:%016llx rflags %llx rsp %04x:%016llx\r\ncr0 %llx cr3 %llx cr4 %llx efer %llx\r\n", g.cs.selector, x(g.rip), x(g.rflags), g.ss.selector, x(g.rsp),
-            x(g.cr0), x(g.cr3), x(g.cr4), x(g.efer));
-    fprintf(stderr, "rax %016llx rbx %016llx rcx %016llx rdx %016llx\r\nrsi %016llx rdi %016llx rbp %016llx\r\n", x(g.rax), x(g.rbx), x(g.rcx), x(g.rdx), x(g.rsi), x(g.rdi), x(g.rbp));
+void Machine::start_devices() {
+    auto out = [this](uint16_t port, uint8_t v) { port_byte(port, false, v); };
+    constexpr uint8_t kMasterBase = 0x08, kSlaveBase = 0x70;
+    out(kPic1Cmd, kPicIcw1 | kPicIcw1Icw4), out(kPic1Data, kMasterBase), out(kPic1Data, 1u << kPicCascadeIrq), out(kPic1Data, 1);
+    out(kPic2Cmd, kPicIcw1 | kPicIcw1Icw4), out(kPic2Data, kSlaveBase), out(kPic2Data, kPicCascadeIrq), out(kPic2Data, 1);
+    out(kPic1Data, static_cast<uint8_t>(~(1u << kIrqTimer | 1u << kIrqKbd | 1u << kPicCascadeIrq)));
+    out(kPitCmd, 0x36), out(kPitCh0, 0), out(kPitCh0, 0); // 18.2 Hz
+    _ps2.enable();
 }
 
 } // namespace vrtl

@@ -27,10 +27,12 @@ bool Vm::create(uint64_t bytes, bool) {
     return _ram;
 }
 bool Vm::map(uint64_t, uint64_t, bool) { return true; }
-int32_t Vm::op(abi::VmOp op, void* arg) {
+int32_t Vm::call(abi::IoRing&, abi::VmOp op, void* arg, uint32_t) {
     op == abi::kVmGetRegs ? memcpy(arg, &g_regs, sizeof(g_regs)) : memcpy(&g_regs, arg, sizeof(g_regs));
     return 0;
 }
+bool Vm::add_vcpu() { return false; }
+void Vm::kick(uint32_t) {}
 
 } // namespace vrtl
 
@@ -213,7 +215,7 @@ struct Bench {
         memcpy(ram + kCode, p.code.data(), p.code.size());
         memcpy(ram + kData, p.data.data(), p.data.size());
         g_regs = p.regs;
-        Interpreter interpreter(machine, hot);
+        Interpreter interpreter(machine, machine.cpu(0), hot);
         Result r;
         constexpr uint32_t kRuns = 1024; // of some thousand instructions: the time is over at once
         for (uint32_t i = 0; i < kRuns && !r.ended; ++i) r.ended = !interpreter.run(0);

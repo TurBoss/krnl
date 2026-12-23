@@ -1,16 +1,20 @@
 #!/usr/bin/env bash
-# Builds the 32-bit Linux guest of scripts/test-vrtl.py: mk_linux.sh LINUX-SOURCE OBJECT-DIR
+# Builds a Linux guest of scripts/test-vrtl.py: mk_linux.sh LINUX-SOURCE OBJECT-DIR [i386|x86_64]
+# i386 is a small one for one CPU with its /init built in; x86_64 has what containers need, and /init in guest-initrd.
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 
 set -euo pipefail
-[[ $# == 2 ]] || { echo "usage: $0 LINUX-SOURCE OBJECT-DIR" >&2; exit 2; }
+arch=${3:-i386}
+[[ $# -ge 2 && ( $arch == i386 || $arch == x86_64 ) ]] || { echo "usage: $0 LINUX-SOURCE OBJECT-DIR [i386|x86_64]" >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$2"
 src=$(cd "$1" && pwd) obj=$(cd "$2" && pwd)
 nolibc=$src/tools/include/nolibc
 
-"${CC:-gcc}" -m32 -march=i486 -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables \
+target=(-m32 -march=i486)
+[[ $arch == i386 ]] || target=(-m64)
+"${CC:-gcc}" "${target[@]}" -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables \
     -include "$nolibc/nolibc.h" -I"$nolibc" -I"$src/usr/include" -o "$obj/guest-init" "$here/init.c" -lgcc
 cat > "$obj/initramfs.list" <<EOF
 dir /dev 755 0 0
@@ -18,7 +22,10 @@ dir /mnt 755 0 0
 nod /dev/console 600 0 0 c 5 1
 file /init $obj/guest-init 755 0 0
 EOF
-cat > "$obj/vrtl.config" <<EOF
+if [[ $arch == x86_64 ]]; then
+    cp "$here/linux-x86_64.config" "$obj/vrtl.config"
+else
+    cat > "$obj/vrtl.config" <<EOF
 CONFIG_M686=y
 CONFIG_KERNEL_GZIP=y
 CONFIG_PRINTK=y
@@ -50,9 +57,11 @@ CONFIG_POSIX_TIMERS=y
 CONFIG_HIGH_RES_TIMERS=y
 CONFIG_NO_HZ_IDLE=y
 EOF
-make=(make -s -C "$src" O="$obj" ARCH=i386)
+fi
+make=(make -s -C "$src" O="$obj" ARCH="$arch")
 "${make[@]}" tinyconfig
 cat "$obj/vrtl.config" >> "$obj/.config"
 "${make[@]}" olddefconfig 2>&1 | { grep -v 'override: reassigning' || true; }
 "${make[@]}" -j"$(nproc)" bzImage
+[[ $arch == i386 ]] || "$obj/usr/gen_init_cpio" "$obj/initramfs.list" | gzip -9 > "$obj/guest-initrd"
 ls -l "$obj/arch/x86/boot/bzImage"

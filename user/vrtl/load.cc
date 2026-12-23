@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "acpi.h"
 #include "machine.h"
 
 #include "abi/elf.h"
@@ -104,6 +105,7 @@ static bool load_linux(Vm& vm, const Image& kernel, const Image& initrd, const c
     bp[kHdrLoader] = kHdrLoaderOther;
     put32(kHdrCode32, at);
     put32(kHdrCmdline, kCmdline);
+    put32(kBpRsdp, kAcpiTables);
     if (initrd.size) {
         uint64_t top = vm.ram_size();
         const uint64_t max = version >= 0x0203 ? load<uint32_t>(kernel, kHdrRamdiskMax) + 1ull : 0x38000000ull;

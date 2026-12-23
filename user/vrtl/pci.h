@@ -5,7 +5,8 @@
 #pragma once
 
 #include "common/vec.h"
-#include "libc/poll.h"
+#include "hw/pci_config.h"
+#include "sync.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -15,55 +16,97 @@ namespace vrtl {
 struct PciId {
     uint16_t vendor, device, subsystem;
     uint8_t cls, sub;
+    uint8_t revision = 0;
 };
 
-// A device with at most one BAR, of I/O ports
+// Where the interrupts of the devices go
+class IrqSink {
+public:
+    virtual void message(uint64_t address, uint32_t data) = 0;
+    virtual void lines_changed() = 0;
+
+protected:
+    ~IrqSink() = default;
+};
+
+// A device with BAR 0 of I/O ports and BAR 1 in memory, whose end has the MSI-X table
 class PciDevice {
 public:
-    PciDevice(const PciId& id, uint32_t bar_size);
+    PciDevice(const PciId& id, uint32_t ports, uint32_t memory, uint32_t vectors);
     virtual ~PciDevice() = default;
 
-    // An access of size bytes at an offset into the BAR
-    virtual void bar_io(uint32_t at, bool in, uint32_t size, uint32_t& v) = 0;
-    virtual bool irq() const = 0;
+    // An access of size bytes at an offset into the BAR. Several vCPUs may do so at once.
+    virtual void port_io(uint32_t at, bool in, uint32_t size, uint32_t& v) = 0;
+    virtual void memory_io(uint32_t at, bool in, uint32_t size, uint32_t& v) = 0;
+    virtual void start() {} // the machine runs
 
-    // Descriptors of the host it waits for. service() steps over them after a poll() and
-    // tells if there was something to do.
-    virtual void add_fds(usr::Vec<pollfd>&) {}
-    virtual bool service(const pollfd*&, uint64_t /*now*/) { return false; }
-    virtual uint64_t deadline() const { return ~0ull; } // when it wants service() anyway
-
-    // What the firmware of a PC would do
-    void assign(uint16_t port, uint8_t irq);
+    // Its interrupt line, which is off with MSI-X
+    bool irq() const { return __atomic_load_n(&_line, __ATOMIC_SEQ_CST) && !msix_enabled(); }
     uint8_t irq_line() const { return _irq_line; }
 
-    uint32_t config_read(uint32_t reg) const;
-    void config_write(uint32_t reg, uint32_t v, uint32_t mask);
-    bool decodes(uint16_t port) const;
-    uint32_t bar_at(uint16_t port) const { return port - (_bar & ~3u); }
+protected:
+    // For the constructor: adds a capability of n bytes and returns its address.
+    uint32_t add_capability(const void* bytes, uint32_t n);
+    bool msix_enabled() const { return __atomic_load_n(&_msix_control, __ATOMIC_SEQ_CST) & hw::kMsixEnable; }
+    uint32_t vectors() const { return static_cast<uint32_t>(_table.size()); }
+    void set_line(bool on);
+    void message(uint32_t vector); // one of MSI-X, from any thread
 
 private:
-    PciId _id;
-    uint32_t _bar_size, _bar;
-    uint16_t _command = 0;
-    uint8_t _irq_line = 0, _guest_line = 0; // the wire, and the register that tells of it
+    friend class PciBus;
+    static constexpr uint32_t kConfigBytes = 256;
+
+    // What the firmware of a PC would do
+    void assign(IrqSink& sink, uint16_t port, uint32_t memory, uint8_t irq);
+    uint32_t config_read(uint32_t reg) const;
+    void config_write(uint32_t reg, uint32_t v, uint32_t mask);
+    void table_io(uint32_t at, bool in, uint32_t size, uint32_t& v);
+    void send_pending();
+    void set32(uint32_t at, uint32_t v) { __builtin_memcpy(_config + at, &v, sizeof(v)); }
+    uint32_t get32(uint32_t at) const {
+        uint32_t v = 0;
+        __builtin_memcpy(&v, _config + at, sizeof(v));
+        return v;
+    }
+
+    IrqSink* _sink = nullptr;
+    uint8_t _config[kConfigBytes]{};
+    uint32_t _next_capability = 0x40, _last_capability = 0;
+    uint32_t _ports, _memory, _table_at;
+    uint32_t _port_base = 0, _memory_base = 0; // where the device decodes, 0: nowhere
+    uint32_t _msix_at = 0;
+    uint16_t _msix_control = 0;
+    uint8_t _irq_line = 0;
+    bool _line = false;
+    Mutex _table_mutex;
+    usr::Vec<hw::MsixEntry> _table;
+    usr::Vec<uint8_t> _pending; // vectors that came while masked
 };
 
 class PciBus {
 public:
-    // The bus does not own its devices. Each gets a slot, ports and an interrupt; false if none are left.
+    static constexpr uint32_t kFirstPort = 0xC000, kLastSlot = 31;
+    static constexpr uint32_t kMemory = 0xE0000000, kMemoryEnd = 0xF0000000;
+
+    // The bus does not own its devices. Each gets a slot, addresses and an interrupt; false if none are left.
     bool add(PciDevice& device);
+    void connect(IrqSink& sink);
     size_t size() const { return _devices.size(); }
     PciDevice& operator[](size_t i) const { return *_devices[i]; }
 
     // The configuration ports and those of the devices; false if the port is neither
     bool io(uint16_t port, bool in, uint32_t size, uint32_t& v);
+    bool memory(uint64_t gpa, bool in, uint32_t size, uint32_t& v);
     uint16_t level_irqs() const { return _level_irqs; }
+    static uint8_t irq_of(uint32_t slot);
 
 private:
+    static constexpr uint32_t kPortsPerDevice = 0x100, kMemoryPerDevice = 0x10000;
+
     void config(uint32_t at, bool in, uint32_t size, uint32_t& v);
 
     usr::Vec<PciDevice*> _devices; // slot 1 and up
+    Mutex _mutex;                  // for the configuration
     uint32_t _address = 0;
     uint16_t _level_irqs = 0;
 };

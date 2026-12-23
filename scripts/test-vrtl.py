@@ -110,13 +110,17 @@ def test_dos(console, _peer):
     console.run("cd /")
 
 
-def test_linux(console, peer):
-    console.send(b"vrtl -m 64 -kernel /linux -disk /guest.img " + NET[bool(peer)] + b" -append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k ip=dhcp'\r")
-    boot = console.expect(b"init: ready")
+def test_linux(console, peer, start=b"vrtl -m 64 -kernel /linux", cpus=0):
+    console.send(start + b" -disk /guest.img " + NET[bool(peer)] + b" -append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k" + (b" ip=dhcp" if peer else b"") + b"'\r")
+    boot = console.expect(b"init: ready", 90)
     if b"init: slept 200 ms" not in boot:
-        raise RuntimeError("The timer of the Linux guest is wrong")
+        raise RuntimeError("The timer of the Linux guest is wrong: " + boot[-200:].decode(errors="replace"))
     console.send(b"typed\r")
     console.expect(b"init: echo typed")
+    if cpus:
+        console.send(b"cpus\r")
+        if b"init: %d CPUs" % cpus not in console.expect(b"init: cpus OK"):
+            raise RuntimeError("The Linux guest has the wrong number of CPUs")
     console.send(b"disk\r")
     if DISK_TEXT not in console.expect(b"init: disk OK"):
         raise RuntimeError("The Linux guest read the wrong file")
@@ -130,8 +134,12 @@ def test_linux(console, peer):
     console.receive()
 
 
+def test_smp(console, peer):
+    test_linux(console, peer, b"vrtl -smp 4 -m 256 -kernel /linux64 -initrd /initrd", 4)
+
+
 def test_krnl(console, peer):
-    console.send(b"vrtl -m 128 -kernel /krnl -disk /guest.img,ro " + NET[bool(peer)] + b" -append 'guest=1 root=/dev/blk0'\r")
+    console.send(b"vrtl -m 128 -smp 2 -kernel /krnl -disk /guest.img,ro " + NET[bool(peer)] + b" -append 'guest=1 root=/dev/blk0'\r")
     console.expect(b"\r$ \x1b[K", 60)
     console.send(b"/boot/sh -c 'echo inner; cat /proc/cmdline'\r")
     console.expect(b"guest=1")
@@ -148,7 +156,7 @@ def test_krnl(console, peer):
 
 @contextmanager
 def qemu(kernel, disk, options):
-    args = ["qemu-system-x86_64", "-accel", options.accel, "-cpu", options.cpu, "-smp", "2", "-m", "512M", "-display", "none",
+    args = ["qemu-system-x86_64", "-accel", options.accel, "-cpu", options.cpu, "-smp", "4", "-m", "512M", "-display", "none",
             "-serial", "stdio", "-monitor", "none", "-no-reboot",
             "-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", "virtio-blk-pci,drive=hd0,disable-modern=on",
             "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0,disable-modern=on",
@@ -227,6 +235,10 @@ def test(options, directory):
         if options.linux:
             shutil.copyfile(options.linux, root / "linux")
             tests.append(test_linux)
+        if options.linux64:
+            shutil.copyfile(options.linux64, root / "linux64")
+            shutil.copyfile(Path(options.linux64).parents[3] / "guest-initrd", root / "initrd")
+            tests.append(test_smp)
         shutil.copyfile(kernel, root / "krnl")
         tests.append(test_krnl)
         guest = directory / "guest"
@@ -253,7 +265,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--arch", choices=("x86", "x86_64"), default="x86_64", help="x86 tests the VM86 backend, with --bochs also VT-x")
     parser.add_argument("--linux", help="also start this 32-bit Linux bzImage, built with tests/vrtl/init.c as its /init")
-    parser.add_argument("--only", choices=("interface", "dos", "linux", "krnl"), help="run one of the tests")
+    parser.add_argument("--linux64", help="also start this x86_64 one with several CPUs")
+    parser.add_argument("--only", choices=("interface", "dos", "linux", "smp", "krnl"), help="run one of the tests")
     parser.add_argument("--accel", default="kvm")
     parser.add_argument("--cpu", default="host")
     parser.add_argument("--bochs", metavar="PROGRAM", help="run this Bochs instead of QEMU")

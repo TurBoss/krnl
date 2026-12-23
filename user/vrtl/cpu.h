@@ -1,0 +1,76 @@
+// vrtl: a virtual CPU
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "interp.h"
+#include "lapic.h"
+#include "sync.h"
+#include "vm.h"
+
+#include <stdint.h>
+
+namespace vrtl {
+
+class Machine;
+
+class Cpu {
+public:
+    Cpu(Machine& machine, Vm& vm, uint32_t index) : _machine(machine), _vm(vm), _index(index), _lapic(machine, index) { usr::ring_init(_ring); }
+
+    // For its own thread only
+    bool get_regs(abi::VmRegs& r) { return _vm.call(_ring, abi::kVmGetRegs, &r, _index) == 0; }
+    bool set_regs(abi::VmRegs& r) { return _vm.call(_ring, abi::kVmSetRegs, &r, _index) == 0; }
+    bool run(abi::VmRun& r) { return _vm.call(_ring, abi::kVmRun, &r, _index) == 0; }
+    bool handle(abi::VmRun& r, uint64_t until); // the exit; false if it cannot
+    bool interrupt(abi::VmRun& r, uint32_t vector); // to the firmware, if that delivers this vector
+    void report(const abi::VmRun& r);
+    Lapic& lapic() { return _lapic; }
+    Interpreter& interpreter() { return _interpreter; }
+    bool take_halt() { // whether it has halted, once
+        const bool was = _halted;
+        _halted = false;
+        return was;
+    }
+
+    // As one of several with local APICs: its thread, and what others send to it
+    bool start();
+    void join() { _thread.join(); }
+    void signal(); // something has changed that it has to look at
+    void init();
+    void startup(uint32_t page);
+    void nmi();
+    bool dead() const { return __atomic_load_n(&_dead, __ATOMIC_SEQ_CST); } // only a message starts it again
+
+    // For the interpreter: memory of a device, or of nothing
+    bool device(uint64_t gpa) const;
+    uint64_t device_load(uint64_t gpa, uint32_t bytes);
+    void device_store(uint64_t gpa, uint32_t bytes, uint64_t v);
+
+private:
+    enum State : uint32_t { kBusy, kGuest, kHalted };
+    static constexpr uint32_t kInit = 1u << 8, kStartup = 1u << 9, kNmi = 1u << 10; // _asked, with the page of kStartup
+
+    void work();
+    void set_dead(bool on) { __atomic_store_n(&_dead, on, __ATOMIC_SEQ_CST); }
+    void wait(uint32_t seen, uint64_t until);
+    void take_signals(abi::VmRun& r);
+    bool fault(abi::VmRun& r, uint32_t vector, uint32_t error);
+    void cpuid(abi::VmRun& r) const;
+    bool msr(uint32_t index, bool read, uint64_t& v);
+
+    Machine& _machine;
+    Vm& _vm;
+    uint32_t _index;
+    abi::IoRing _ring;
+    Lapic _lapic;
+    Interpreter _interpreter{_machine, *this};
+    Thread _thread;
+    uint32_t _state = kBusy, _signals = 0, _asked = 0;
+    bool _stopped = false; // waits for a startup message
+    bool _halted = false, _dead = false;
+    uint64_t _misc_enable = 0;
+};
+
+} // namespace vrtl

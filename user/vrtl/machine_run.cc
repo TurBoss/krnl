@@ -1,0 +1,141 @@
+// vrtl: the loops of a machine: one thread for DOS, a thread for each CPU of others
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "machine.h"
+
+#include "hw/x86_regs.h"
+#include "libc/poll.h"
+#include "libc/stdio.h"
+
+namespace vrtl {
+
+static uint64_t min(uint64_t a, uint64_t b) { return a < b ? a : b; }
+
+void Machine::stop(Stop why) {
+    Stop none = Stop::kNone;
+    if (!__atomic_compare_exchange_n(&_stop, &none, why, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) || !_apic) return;
+    for (Cpu* c : _cpus) c->signal();
+    _waker.wake();
+}
+
+Machine::Stop Machine::run() {
+    _tsc_khz = measure_tsc_khz();
+    _clock.start(_tsc_khz);
+    _pics.set_level(_pci.level_irqs());
+    _apic ? run_cpus() : run_alone();
+    flush_output();
+    return _stop;
+}
+
+void Machine::flush_output() {
+    Guard guard(_mutex);
+    _uart.flush(1);
+    _console.flush();
+}
+
+// --- DOS, in this thread ---
+
+void Machine::take_input(int ms) {
+    // The guest may not have read what came before; DOS reads a file or pipe itself.
+    const bool input = !_console.at_end() && _console.is_terminal(), typing = input && _firmware->room(*this);
+    if (!typing) {
+        constexpr int kFullMs = 100;
+        if (input && (ms < 0 || ms > kFullMs)) ms = kFullMs;
+        if (ms) poll(nullptr, 0, ms);
+        return;
+    }
+    if (!_console.waits(ms)) return;
+    for (int c = 0; _firmware->room(*this) && (c = _console.read(0)) >= 0;) _firmware->type(*this, static_cast<uint8_t>(c));
+    if (_console.quit()) stop(Stop::kQuit);
+}
+
+void Machine::show_frame(uint64_t now) {
+    if (now < _next_frame) return;
+    _screen->frame(*this, now);
+    _next_frame = now_ns() + kFrameNs;
+}
+
+// HLT: until an interrupt comes.
+void Machine::wait() {
+    flush_output();
+    for (uint64_t now = now_ns(); !stopped(); now = now_ns()) {
+        show_frame(now);
+        uint64_t due = 0;
+        if (tick(now, due)) return;
+        due = min(due, _next_frame);
+        const int ms = due == kNever ? (_console.at_end() ? 1000 : -1) : due <= now ? 0 : static_cast<int>((due - now + 999'999u) / 1'000'000u);
+        take_input(ms);
+    }
+}
+
+void Machine::run_alone() {
+    Cpu& cpu = *_cpus[0];
+    if (_screen) _next_frame = 0;
+    uint64_t next_input = 0;
+    abi::VmRun r{};
+    while (!stopped()) {
+        const uint64_t now = now_ns();
+        if (now >= next_input) {
+            flush_output();
+            take_input(0);
+            next_input = now + kInputNs;
+        }
+        show_frame(now);
+        uint64_t until = 0;
+        if (tick(now, until)) {
+            if (!r.exit.irq_ready || (r.event & abi::kVmEventValid)) r.flags |= abi::kVmRunIrqWindow;
+            else if (const uint32_t vector = static_cast<uint32_t>(pic_ack()); !cpu.interrupt(r, vector)) r.event = abi::kVmEventIrq | vector;
+        }
+        until = min(until, min(next_input, _next_frame));
+        // With interrupts off the CPU would not tell about a POPF that opens them.
+        if (_firmware->protected_mode() && !r.exit.irq_ready && cpu.interpreter().run(until, true)) continue;
+        r.limit_us = until > now ? static_cast<uint32_t>((until - now) / 1000u + 1u) : 1u;
+        if (!cpu.run(r)) {
+            fprintf(stderr, "vrtl: the kernel cannot run the VM\n");
+            return stop(Stop::kError);
+        }
+        r.flags = 0;
+        r.event = 0;
+        if (!cpu.handle(r, until)) {
+            cpu.report(r);
+            return stop(Stop::kError);
+        }
+        if (cpu.take_halt() && !stopped()) wait();
+    }
+}
+
+// --- Threads for the CPUs, this one for the console ---
+
+void Machine::run_cpus() {
+    if (!_waker.open()) return stop(Stop::kError);
+    for (size_t i = 0; i < _pci.size(); ++i) _pci[i].start();
+    for (Cpu* c : _cpus) c->lapic().set_tsc_khz(_tsc_khz);
+    for (Cpu* c : _cpus)
+        if (!c->start()) {
+            fprintf(stderr, "vrtl: no thread for a CPU\r\n");
+            stop(Stop::kError);
+        }
+    while (!stopped()) {
+        bool typing = false;
+        {
+            Guard guard(_mutex);
+            typing = _uart.room() != 0 && !_console.at_end();
+            _full = !typing;
+        }
+        pollfd fds[] = {{_waker.fd(), POLLIN, 0}, {0, POLLIN, 0}};
+        poll(fds, typing ? 2 : 1, -1);
+        _waker.clear();
+        const int c = typing && fds[1].revents ? _console.read(0) : -1;
+        if (_console.quit()) stop(Stop::kQuit);
+        Guard guard(_mutex);
+        if (c >= 0) {
+            _uart.receive(static_cast<uint8_t>(c));
+            update_lines();
+        }
+        _uart.flush(1);
+    }
+    for (Cpu* c : _cpus) c->join();
+}
+
+} // namespace vrtl

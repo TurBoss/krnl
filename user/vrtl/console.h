@@ -14,8 +14,9 @@ namespace vrtl {
 // Ctrl-A x ends the VM, Ctrl-A Ctrl-A sends a Ctrl-A.
 class Console {
 public:
-    ~Console();
+    ~Console() { close(); }
     void open();
+    void close();
 
     // Next typed byte, waiting up to ms (-1: until there is one), or -1. quit() tells of Ctrl-A x.
     int read(int ms);

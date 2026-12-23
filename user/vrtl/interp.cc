@@ -82,7 +82,6 @@ bool Interpreter::port(const Insn& in, uint16_t port, bool input) {
     if (_machine.port_io(port, input, in.size, v)) flush();
     if (input) set_reg(kAx, in.size, true, v);
     _device = Vga::has(port);
-    if (!_device) _machine.update_irqs(now_ns()); // the lines go low and high again within one run
     return true;
 }
 
@@ -467,8 +466,7 @@ bool Interpreter::run_region(Region& r, uint32_t& instructions) {
 }
 
 bool Interpreter::run(uint64_t until, bool masked) {
-    Vm& vm = _machine.vm();
-    if (!vm.get_regs(_g) || (masked && (_g.rflags & kEflagsIf))) return false;
+    if (!_cpu.get_regs(_g) || (masked && (_g.rflags & kEflagsIf))) return false;
     // The CPU would not tell of a POPF in ring 3 that lets interrupts in again.
     const bool ring3 = (_g.cr0 & kCr0Pe) && (_g.ss.attrib >> 5 & 3u) == 3 && ports_allowed();
     _insns.resize(kInsns);
@@ -479,6 +477,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
     set_shape();
 
     bool any = false, alone = false; // alone: the next instruction is one that its region could not carry out
+    const bool shared = _machine.cpus() > 1;
     for (uint32_t left = kLinger, clock = 0; left && !_last && !_machine.stopped();) {
         Cached* const c = fetch();
         if (!c) break;
@@ -495,13 +494,13 @@ bool Interpreter::run(uint64_t until, bool masked) {
         }
         left = _device || (ring3 && !(_g.rflags & kEflagsIf)) ? kLinger : left - std::min(left, n);
         clock += n;
-        if (_g.rflags & kEflagsTf) break;
+        if (shared || (_g.rflags & kEflagsTf)) break;
         if (clock >= kClock) {
             if (now_ns() >= until) break;
             clock = 0;
         }
     }
-    return any && vm.set_regs(_g);
+    return any && _cpu.set_regs(_g);
 }
 
 } // namespace vrtl

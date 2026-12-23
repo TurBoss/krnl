@@ -1,4 +1,4 @@
-// First program of the i386 Linux guest: echoes lines typed on the console, "disk" tests the first disk, "net PORT" the network, "reset" ends it
+// First program of the Linux guests: echoes lines typed on the console, "disk" tests the first disk, "net PORT" the network, "cpus" all CPUs, "reset" ends it
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -84,6 +84,44 @@ static const char *net(int port) {
     return "OK";
 }
 
+static long ms_since(const struct timespec *a) {
+    struct timespec b;
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    return (b.tv_sec - a->tv_sec) * 1000 + (b.tv_nsec - a->tv_nsec) / 1000000;
+}
+
+// "cpus": a process on each CPU passes a token to the next one by pipes, which takes an interrupt between CPUs each time.
+static const char *cpus(void) {
+    enum { MAX = 64, ROUNDS = 1000 };
+    static int pipes[MAX][2];
+    unsigned long set[16] = {0};
+    int n = 0, status, bad = 0;
+    if (syscall(__NR_sched_getaffinity, 0, sizeof(set), set) < 0) return "cannot count";
+    while (n < MAX && set[n / (8 * sizeof(long))] >> n % (8 * sizeof(long)) & 1) ++n;
+    for (int i = 0; i < n; ++i)
+        if (pipe(pipes[i])) return "no pipes";
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (int i = 0; i < n; ++i) {
+        if (fork()) continue;
+        unsigned long one[16] = {0};
+        unsigned int cpu = ~0u, token = 0;
+        one[i / (8 * sizeof(long))] = 1ul << i % (8 * sizeof(long));
+        syscall(__NR_sched_setaffinity, 0, sizeof(one), one);
+        syscall(__NR_getcpu, &cpu, 0, 0);
+        for (int r = 0; r < ROUNDS; ++r) {
+            if (r || i) read(pipes[i][0], &token, sizeof(token));
+            ++token;
+            if (r + 1 < ROUNDS || i + 1 < n) write(pipes[(i + 1) % n][1], &token, sizeof(token));
+        }
+        exit(cpu == (unsigned int)i && token == (ROUNDS - 1u) * n + i + 1u ? 0 : 1);
+    }
+    for (int i = 0; i < n; ++i)
+        if (wait(&status) < 0 || status) ++bad;
+    printf("init: %d CPUs, %ld ms\n", n, ms_since(&start));
+    return bad ? "wrong" : "OK";
+}
+
 int main(void) {
     mount("dev", "/dev", "devtmpfs", 0, 0);
     struct utsname u;
@@ -91,12 +129,11 @@ int main(void) {
     printf("init: %s %s on %s, pid %d\n", u.sysname, u.release, u.machine, getpid());
 
     // The timer interrupt has to run for this.
-    struct timespec a, b, nap = {0, 200000000};
+    struct timespec a, nap = {0, 200000000};
     clock_gettime(CLOCK_MONOTONIC, &a);
     nanosleep(&nap, 0);
-    clock_gettime(CLOCK_MONOTONIC, &b);
-    const long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
-    printf("init: slept %s\n", ms >= 200 && ms < 1000 ? "200 ms" : "for a wrong time");
+    const long ms = ms_since(&a);
+    printf(ms >= 200 && ms < 1000 ? "init: slept 200 ms\n" : "init: slept %ld ms, not 200\n", ms);
 
     char line[128];
     size_t n = 0;
@@ -111,6 +148,7 @@ int main(void) {
         if (!strcmp(line, "reset")) reboot(LINUX_REBOOT_CMD_RESTART);
         if (!strcmp(line, "disk")) printf("init: disk %s\n", disk());
         else if (!strncmp(line, "net ", 4)) printf("init: net %s\n", net(atoi(line + 4)));
+        else if (!strcmp(line, "cpus")) printf("init: cpus %s\n", cpus());
         else printf("init: echo %s\n", line);
     }
     return 1;

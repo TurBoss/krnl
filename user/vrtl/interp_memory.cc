@@ -34,7 +34,7 @@ bool Interpreter::translate(uint64_t va, bool write, uint64_t& gpa) {
         if (write && !pointer && !(e & kPageWrite) && (user || (_g.cr0 & kCr0Wp))) return false;
         const bool may_be_large = shift == 21 || (shift == 22 && (_g.cr4 & kCr4Pse)) || (shift == 30 && long_mode), leaf = shift == 12 || (may_be_large && (e & kPageLarge));
         const uint64_t used = e | (pointer ? 0 : kPageAccessed) | (leaf && write ? kPageDirty : 0);
-        if (used != e) vm.put(at, static_cast<uint8_t>(used));
+        if (used != e) __atomic_or_fetch(vm.at(at, 1), static_cast<uint8_t>(used), __ATOMIC_SEQ_CST);
         if (leaf) {
             const uint64_t within = (1ull << shift) - 1u;
             gpa = (e & kPaeAddress & ~within) | (va & within);
@@ -54,7 +54,7 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
         _ok = false;
         return nullptr;
     }
-    p = Page{va, gpa, _machine.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes), write};
+    p = Page{va, gpa, _cpu.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes), write};
     return &p;
 }
 
@@ -80,7 +80,7 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
         if (p->host) memcpy(reinterpret_cast<uint8_t*>(&v) + done, p->host + at, n);
         else {
             _device = true;
-            for (uint32_t i = 0; i < n; ++i) v |= static_cast<uint64_t>(_machine.device_load(p->gpa + at + i)) << (done + i) * 8u;
+            v |= (_cpu.device_load(p->gpa + at, n) & ~0ull >> (64u - n * 8u)) << done * 8u;
         }
         done += n;
     }
@@ -99,7 +99,7 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
         }
         else {
             _device = true;
-            for (uint32_t i = 0; i < n; ++i) _machine.device_store(p->gpa + at + i, static_cast<uint8_t>(v >> (done + i) * 8u));
+            _cpu.device_store(p->gpa + at, n, v >> done * 8u);
         }
         done += n;
     }

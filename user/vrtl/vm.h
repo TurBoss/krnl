@@ -41,12 +41,16 @@ public:
     bool map(uint64_t gpa, uint64_t bytes, bool present);
 
     bool set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors);
-    bool get_regs(abi::VmRegs& r) { return op(abi::kVmGetRegs, &r) == 0; }
+    bool get_regs(abi::VmRegs& r) { return op(abi::kVmGetRegs, &r) == 0; } // of the first vCPU
     bool set_regs(abi::VmRegs& r) { return op(abi::kVmSetRegs, &r) == 0; }
-    bool run(abi::VmRun& r) { return op(abi::kVmRun, &r) == 0; }
+
+    // From any thread, each with its own ring
+    int32_t call(abi::IoRing& ring, abi::VmOp op, void* arg, uint32_t vcpu);
+    bool add_vcpu();
+    void kick(uint32_t vcpu);
 
 private:
-    int32_t op(abi::VmOp op, void* arg);
+    int32_t op(abi::VmOp op, void* arg) { return call(_ring, op, arg, 0); }
 
     abi::IoRing _ring{};
     abi::VmCaps _caps{};

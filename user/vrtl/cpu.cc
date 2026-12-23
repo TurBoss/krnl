@@ -1,113 +1,260 @@
-// vrtl: CPUID and the model-specific registers
+// vrtl: a virtual CPU
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "machine.h"
+#include "cpu.h"
 
+#include "hw/kvm_para.h"
 #include "hw/x86_regs.h"
-#include "libc/string.h"
+#include "libc/stdio.h"
+#include "machine.h"
 
 namespace vrtl {
 
 using namespace hw;
 
-// The host's CPU without what this machine or the kernel's VM does not have: APIC, XSAVE and what builds on it, TSC_AUX,
-// machine check, MTRRs, performance counters, nested virtualization.
-void Machine::cpuid(abi::VmRun& r) const {
-    const uint32_t leaf = static_cast<uint32_t>(r.rax), sub = static_cast<uint32_t>(r.rcx);
-    constexpr uint32_t kMaxLeaf = 7, kHypervisor = 0x40000000, kTscLeaf = 0x40000010, kExtended = 0x80000000, kMaxExtended = 0x80000008;
-    uint32_t a = leaf, b = 0, c = sub, d = 0;
-    auto bits = [](auto... n) { return ((1u << n) | ...); };
-    if (leaf >= kHypervisor && leaf < kExtended) {
-        a = b = c = d = 0;
-        if (leaf == kHypervisor) {
-            a = kTscLeaf;
-            memcpy(&b, "vrtl", 4);
-            c = d = b;
-        } else if (leaf == kTscLeaf) {
-            a = _tsc_khz;
-        }
-    } else if (leaf > kMaxExtended || (leaf > kMaxLeaf && leaf < kExtended)) {
-        a = b = c = d = 0;
-    } else {
-        asm volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
-    }
-    switch (leaf) {
-    case 0:
-        if (a > kMaxLeaf) a = kMaxLeaf;
-        break;
-    case 1: {
-        b = (b & 0xFF00u) | 1u << 16; // CLFLUSH size, one CPU with APIC ID 0
-        c &= ~bits(2, 3, 5, 6, 7, 8, 12, 15, 17, 21, 24, 26, 27, 28, 29); // DTES64 MONITOR VMX SMX EST TM2 FMA PDCM PCID x2APIC TSC-deadline XSAVE OSXSAVE AVX F16C
-        c |= bits(31);
-        d &= ~bits(7, 9, 12, 14, 21, 22, 28, 29, 31); // MCE APIC MTRR MCA DS ACPI HTT TM PBE
-        break;
-    }
-    case 4:
-        a &= 0x3FFFu; // caches of one core
-        break;
-    case 5:
-    case 6:
-        a = b = c = d = 0;
-        break;
-    case 7:
-        if (sub != 0) {
-            a = b = c = d = 0;
-            break;
-        }
-        a = 0;
-        b &= bits(0, 3, 7, 8, 9, 18, 19, 20, 23, 24, 29); // FSGSBASE BMI1 SMEP BMI2 ERMS RDSEED ADX SMAP CLFLUSHOPT CLWB SHA
-        c &= bits(2, 8);                                 // UMIP GFNI
-        d = 0;
-        break;
-    case kExtended:
-        if (a > kMaxExtended) a = kMaxExtended;
-        break;
-    case 0x80000001:
-        c &= bits(0, 4, 5, 6, 7, 8);      // LAHF CR8 LZCNT SSE4A MISALIGNSSE PREFETCHW
-        d &= ~bits(7, 9, 12, 14, 27);     // MCE APIC MTRR MCA RDTSCP
-        break;
-    case 0x80000007:
-        a = b = c = 0;
-        d &= bits(8); // invariant TSC
-        break;
-    case 0x80000008:
-        b = c = d = 0;
-        break;
-    default:
-        break;
-    }
-    if (leaf == 0x80000001 && !(_vm.caps().caps & abi::kVmCapNestedPaging)) d &= ~bits(20); // NX: the kernel's shadow tables have none
-    if (leaf == 0x80000001 && !(_vm.caps().caps & abi::kVmCapLong64)) d &= ~bits(11, 29);  // SYSCALL LM
-    r.rax = a, r.rbx = b, r.rcx = c, r.rdx = d;
-}
+static uint64_t min(uint64_t a, uint64_t b) { return a < b ? a : b; }
 
-bool Machine::msr(uint32_t index, bool read, uint64_t& v) {
-    switch (index) {
-    case kMsrEfer: {
-        abi::VmRegs regs{};
-        if (!_vm.get_regs(regs)) return false;
-        if (read) {
-            v = regs.efer;
-            return true;
+bool Cpu::handle(abi::VmRun& r, uint64_t until) {
+    const abi::VmExit& ex = r.exit;
+    Firmware* const firmware = _machine.firmware();
+    switch (ex.reason) {
+    case abi::kVmExitIntr:
+        return true;
+    case abi::kVmExitInt: // VM86: the CPU leaves INT n to us
+        // Those of the timer, Ctrl-C and critical errors go to protected mode as the devices' do.
+        if ((ex.mmio_gpa == 0x1C || ex.mmio_gpa == 0x23 || ex.mmio_gpa == 0x24) && interrupt(r, static_cast<uint32_t>(ex.mmio_gpa))) return true;
+        r.event = abi::kVmEventSoftInt | static_cast<uint32_t>(ex.mmio_gpa & 0xFFu);
+        return true;
+    case abi::kVmExitIo: {
+        if (firmware && ex.io_port == kFirmwarePort && !ex.io_is_in) {
+            abi::VmRegs regs{};
+            if (!get_regs(regs)) return false;
+            firmware->service(_machine, regs);
+            r.exit.irq_ready = 0;
+            return set_regs(regs);
         }
-        if (v & ~(kEferSce | kEferLma | (_vm.caps().caps & abi::kVmCapLong64 ? kEferLme : 0u) | (_vm.caps().caps & abi::kVmCapNestedPaging ? kEferNxe : 0u))) return false;
-        regs.efer = (v & ~kEferLma) | (regs.efer & kEferLma);
-        return _vm.set_regs(regs);
+        uint32_t v = ex.io_data;
+        _machine.port_io(static_cast<uint16_t>(ex.io_port), ex.io_is_in, ex.io_size, v);
+        if (!ex.io_is_in) return true;
+        const uint64_t mask = ex.io_size == 4 ? ~0ull : (1ull << ex.io_size * 8u) - 1u;
+        r.rax = (r.rax & ~mask) | (v & (mask & 0xFFFFFFFFu));
+        r.flags |= abi::kVmRunGprs;
+        return true;
     }
-    case kMsrTsc:
-        if (read) v = rdtsc();
+    case abi::kVmExitHlt:
+        _halted = true;
+        if (!(r.rflags & kEflagsIf)) {
+            set_dead(true);
+            _machine.cpu_halted();
+        }
         return true;
-    case kMsrApicBase: // no local APIC
-        if (read) v = _apic_base;
-        else _apic_base = 0;
+    case abi::kVmExitFpu:
+        _machine.fpu_error();
+        if (r.rflags & kEflagsIf) return true;
+        report(r);
+        _machine.stop(Machine::Stop::kHalted); // the CPU would wait for ever
         return true;
-    case kMsrMiscEnable:
-        if (read) v = _misc_enable;
-        else _misc_enable = v;
+    case abi::kVmExitCpuid:
+        cpuid(r);
+        r.flags |= abi::kVmRunGprs;
+        return true;
+    case abi::kVmExitMsr: {
+        uint64_t v = (r.rdx << 32) | (r.rax & 0xFFFFFFFFu);
+        if (!msr(static_cast<uint32_t>(ex.mmio_gpa), ex.io_is_in, v)) {
+            r.rip -= ex.insn_len;
+            r.event = abi::kVmEventFault | abi::kVmEventError | kVecGp;
+            r.event_error = 0;
+        } else if (ex.io_is_in) {
+            r.rax = v & 0xFFFFFFFFu;
+            r.rdx = v >> 32;
+        }
+        r.flags |= abi::kVmRunGprs;
+        return true;
+    }
+    case abi::kVmExitMmio:
+        r.exit.irq_ready = 0; // the kernel tells after the instructions done here
+        if (device(ex.mmio_gpa) && _interpreter.run(until)) return true;
+        return fault(r, kVecPf, static_cast<uint32_t>(ex.vendor_info1));
+    case abi::kVmExitFault:
+        r.exit.irq_ready = 0;
+        // Ports and flags
+        if (ex.mmio_gpa == kVecGp && ex.vendor_info1 == 0 && _interpreter.run(until)) return true;
+        return fault(r, static_cast<uint32_t>(ex.mmio_gpa), static_cast<uint32_t>(ex.vendor_info1));
+    case abi::kVmExitVmmcall: // KVM's, of which there are none
+        r.rax = static_cast<uint64_t>(-int64_t{kKvmErrNoCall});
+        r.flags |= abi::kVmRunGprs;
+        return true;
+    case abi::kVmExitShutdown: // a triple fault is how some guests reset
+        _machine.stop(Machine::Stop::kReset);
         return true;
     default:
         return false;
+    }
+}
+
+bool Cpu::interrupt(abi::VmRun& r, uint32_t vector) {
+    Firmware* const firmware = _machine.firmware();
+    abi::VmRegs regs{};
+    if (!firmware || !firmware->takes(vector) || !get_regs(regs)) return false;
+    firmware->interrupt(regs, vector);
+    r.exit.irq_ready = 0;
+    return set_regs(regs);
+}
+
+bool Cpu::fault(abi::VmRun& r, uint32_t vector, uint32_t error) {
+    Firmware* const firmware = _machine.firmware();
+    abi::VmRegs regs{};
+    if (!firmware || !firmware->protected_mode() || !get_regs(regs)) return false;
+    firmware->fault(regs, vector, error);
+    r.exit.irq_ready = 0;
+    return set_regs(regs);
+}
+
+void Cpu::report(const abi::VmRun& r) {
+    _machine.flush_output();
+    const abi::VmExit& ex = r.exit;
+    auto x = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    if (ex.reason == abi::kVmExitMmio) fprintf(stderr, "\r\nvrtl: cannot emulate the guest's %s 0x%llx", ex.io_is_in ? "read of" : "write to", x(ex.mmio_gpa));
+    else if (ex.reason == abi::kVmExitFpu) fprintf(stderr, "\r\nvrtl: x87 error with interrupts off");
+    else fprintf(stderr, "\r\nvrtl: unhandled exit %u", ex.reason);
+    fprintf(stderr, " of CPU %u (%s code 0x%llx info 0x%llx 0x%llx)\r\n", _index, abi::vm_backend_name(_vm.caps().backend), x(ex.vendor_code), x(ex.vendor_info1), x(ex.vendor_info2));
+    abi::VmRegs g{};
+    if (!get_regs(g)) return;
+    fprintf(stderr, "rip %04x:%016llx rflags %llx rsp %04x:%016llx\r\ncr0 %llx cr3 %llx cr4 %llx efer %llx\r\n", g.cs.selector, x(g.rip), x(g.rflags), g.ss.selector, x(g.rsp),
+            x(g.cr0), x(g.cr3), x(g.cr4), x(g.efer));
+    fprintf(stderr, "rax %016llx rbx %016llx rcx %016llx rdx %016llx\r\nrsi %016llx rdi %016llx rbp %016llx\r\n", x(g.rax), x(g.rbx), x(g.rcx), x(g.rdx), x(g.rsi), x(g.rdi), x(g.rbp));
+}
+
+bool Cpu::device(uint64_t gpa) const { return _machine.device(gpa); }
+
+uint64_t Cpu::device_load(uint64_t gpa, uint32_t bytes) {
+    if (gpa - kLapicBase < kLapicBytes && _lapic.in_memory()) return _lapic.read(static_cast<uint32_t>(gpa - kLapicBase));
+    return _machine.device_load(gpa, bytes);
+}
+
+void Cpu::device_store(uint64_t gpa, uint32_t bytes, uint64_t v) {
+    if (gpa - kLapicBase < kLapicBytes && _lapic.in_memory()) _lapic.write(static_cast<uint32_t>(gpa - kLapicBase), static_cast<uint32_t>(v));
+    else _machine.device_store(gpa, bytes, v);
+}
+
+// --- Its thread ---
+
+bool Cpu::start() {
+    _stopped = _dead = _index != 0;
+    return _thread.start<Cpu, &Cpu::work>(*this);
+}
+
+void Cpu::signal() {
+    __atomic_add_fetch(&_signals, 1u, __ATOMIC_SEQ_CST);
+    switch (__atomic_exchange_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST)) {
+    case kGuest: _vm.kick(_index); break;
+    case kHalted: futex_wake(_state); break;
+    default: break;
+    }
+}
+
+void Cpu::init() {
+    __atomic_store_n(&_asked, uint32_t{kInit}, __ATOMIC_SEQ_CST);
+    signal();
+}
+
+void Cpu::startup(uint32_t page) {
+    set_dead(false);
+    uint32_t is = __atomic_load_n(&_asked, __ATOMIC_SEQ_CST);
+    while (!__atomic_compare_exchange_n(&_asked, &is, (is & ~0xFFu) | kStartup | page, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
+    signal();
+}
+
+void Cpu::nmi() {
+    set_dead(false);
+    __atomic_or_fetch(&_asked, uint32_t{kNmi}, __ATOMIC_SEQ_CST);
+    signal();
+}
+
+void Cpu::take_signals(abi::VmRun& r) {
+    const uint32_t asked = __atomic_load_n(&_asked, __ATOMIC_SEQ_CST) ? __atomic_exchange_n(&_asked, 0u, __ATOMIC_SEQ_CST) : 0;
+    if (asked & kInit) {
+        _lapic.reset();
+        _stopped = true, _halted = false;
+        set_dead(true);
+        r = abi::VmRun{};
+    }
+    if ((asked & kStartup) && _stopped) {
+        abi::VmRegs g{};
+        const uint32_t page = asked & 0xFFu;
+        g.rflags = kEflagsFixed;
+        g.cr0 = kCr0Et;
+        g.cs = {static_cast<uint16_t>(page << 8), kSegCode16, 0xFFFF, page << 12};
+        g.ds = g.es = g.ss = g.fs = g.gs = {0, kSegData16, 0xFFFF, 0};
+        g.ldtr = {0, kSegLdt, 0xFFFF, 0};
+        g.tr = {0, kSegTss32, 0xFFFF, 0};
+        g.gdtr = g.idtr = {0, 0, 0xFFFF, 0};
+        _stopped = !set_regs(g);
+        r = abi::VmRun{};
+    }
+    if ((asked & kNmi) && !_stopped) {
+        if (r.event & abi::kVmEventValid) __atomic_or_fetch(&_asked, uint32_t{kNmi}, __ATOMIC_SEQ_CST);
+        else r.event = abi::kVmEventNmi | kVecNmi, _halted = false;
+    }
+}
+
+// Sleeps unless a signal came since seen, up to the time.
+void Cpu::wait(uint32_t seen, uint64_t until) {
+    __atomic_store_n(&_state, uint32_t{kHalted}, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&_signals, __ATOMIC_SEQ_CST) == seen) {
+        const uint64_t now = now_ns();
+        futex_wait(_state, kHalted, until == kNever ? kNever : until > now ? until - now : 0);
+    }
+    __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+}
+
+void Cpu::work() {
+    abi::VmRun r{};
+    while (!_machine.stopped()) {
+        const uint32_t seen = __atomic_load_n(&_signals, __ATOMIC_SEQ_CST);
+        take_signals(r);
+        if (_stopped) {
+            wait(seen, kNever);
+            continue;
+        }
+        const uint64_t now = now_ns();
+        _lapic.tick(now);
+        uint64_t until = kNever;
+        const bool pic = _index == 0 && _machine.tick(now, until) && _lapic.takes_pic();
+        const int32_t vector = pic ? 0 : _lapic.pending();
+        until = min(until, _lapic.deadline());
+        if (vector >= 0) {
+            _halted = false;
+            if (!r.exit.irq_ready || (r.event & abi::kVmEventValid)) r.flags |= abi::kVmRunIrqWindow;
+            else if (!pic) {
+                _lapic.ack(static_cast<uint32_t>(vector));
+                r.event = abi::kVmEventIrq | static_cast<uint32_t>(vector);
+            } else if (const int32_t from_pic = _machine.pic_ack(); from_pic >= 0) r.event = abi::kVmEventIrq | static_cast<uint32_t>(from_pic);
+        }
+        if (_halted && !(r.event & abi::kVmEventValid)) {
+            wait(seen, until);
+            continue;
+        }
+        r.limit_us = until == kNever ? 0 : until > now ? static_cast<uint32_t>(min((until - now) / 1000u, 1'000'000u) + 1u) : 1u;
+        __atomic_store_n(&_state, uint32_t{kGuest}, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&_signals, __ATOMIC_SEQ_CST) != seen) {
+            __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+            r.flags &= ~abi::kVmRunIrqWindow;
+            continue;
+        }
+        const bool ok = run(r);
+        __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
+        if (!ok) {
+            fprintf(stderr, "\r\nvrtl: the kernel cannot run CPU %u\r\n", _index);
+            return _machine.stop(Machine::Stop::kError);
+        }
+        r.flags = 0;
+        r.event = 0;
+        if (!handle(r, until) && !_machine.stopped()) {
+            report(r);
+            _machine.stop(Machine::Stop::kError);
+        }
     }
 }
 

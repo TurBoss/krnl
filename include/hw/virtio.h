@@ -12,8 +12,11 @@ namespace hw {
 inline constexpr uint8_t kVirtioStatusAck = 1, kVirtioStatusDriver = 2, kVirtioStatusDriverOk = 4, kVirtioStatusFeaturesOk = 8;
 
 // Split virtqueue
-inline constexpr uint16_t kVringDescFNext = 1, kVringDescFWrite = 2;
-inline constexpr uint16_t kVringAvailNoInterrupt = 1;
+inline constexpr uint16_t kVringDescFNext = 1, kVringDescFWrite = 2, kVringDescFIndirect = 4;
+inline constexpr uint16_t kVringAvailNoInterrupt = 1, kVringUsedNoNotify = 1;
+
+// Whether an index that went from old to now has passed the event index of the other side
+inline constexpr bool vring_need_event(uint16_t event, uint16_t now, uint16_t old) { return static_cast<uint16_t>(now - event - 1u) < static_cast<uint16_t>(now - old); }
 
 struct [[gnu::packed]] VirtqDesc {
     uint64_t addr;
@@ -37,11 +40,35 @@ inline constexpr uint32_t kVirtioLegacyDevFeatures = 0x00, kVirtioLegacyDrvFeatu
                           kVirtioLegacyNotify = 0x10, kVirtioLegacyStatus = 0x12, kVirtioLegacyIsr = 0x13, kVirtioLegacyConfig = 0x14;
 inline constexpr uint8_t kVirtioIsrQueue = 1, kVirtioIsrConfig = 2;
 
-inline constexpr uint16_t kVirtioPciVendor = 0x1AF4, kVirtioPciNet = 0x1000, kVirtioPciBlk = 0x1001; // legacy device IDs
-inline constexpr uint16_t kVirtioIdNet = 1, kVirtioIdBlk = 2;
+// With MSI-X enabled, the vectors of configuration changes and of the selected queue come before the configuration.
+inline constexpr uint32_t kVirtioLegacyConfigVector = 0x14, kVirtioLegacyQueueVector = 0x16, kVirtioLegacyMsixConfig = 0x18;
+
+// VirtIO 1.0 finds its registers by vendor capabilities: length, type, BAR, and offset and length in it.
+struct [[gnu::packed]] VirtioPciCap {
+    uint8_t id, next, bytes, type;
+    uint8_t bar, shm_id;
+    uint16_t reserved;
+    uint32_t offset, length;
+};
+enum VirtioPciCapType : uint8_t { kVirtioCapCommon = 1, kVirtioCapNotify = 2, kVirtioCapIsr = 3, kVirtioCapDevice = 4, kVirtioCapPci = 5, kVirtioCapShm = 8 };
+
+// Common configuration
+inline constexpr uint32_t kVirtioCommonDevFeatureSel = 0x00, kVirtioCommonDevFeature = 0x04, kVirtioCommonDrvFeatureSel = 0x08, kVirtioCommonDrvFeature = 0x0C, kVirtioCommonMsix = 0x10,
+                          kVirtioCommonQueues = 0x12, kVirtioCommonStatus = 0x14, kVirtioCommonGeneration = 0x15, kVirtioCommonQueueSel = 0x16, kVirtioCommonQueueSize = 0x18,
+                          kVirtioCommonQueueMsix = 0x1A, kVirtioCommonQueueEnable = 0x1C, kVirtioCommonQueueNotify = 0x1E, kVirtioCommonQueueDesc = 0x20, kVirtioCommonQueueAvail = 0x28,
+                          kVirtioCommonQueueUsed = 0x30, kVirtioCommonBytes = 0x38;
+inline constexpr uint16_t kVirtioNoVector = 0xFFFF;
+
+inline constexpr uint16_t kVirtioPciVendor = 0x1AF4, kVirtioPciNet = 0x1000, kVirtioPciBlk = 0x1001, kVirtioPciBalloon = 0x1002, kVirtioPciRng = 0x1005, kVirtioPci9p = 0x1009; // with legacy registers
+inline constexpr uint16_t kVirtioPciModern = 0x1040; // and the type
+inline constexpr uint16_t kVirtioIdNet = 1, kVirtioIdBlk = 2, kVirtioIdRng = 4, kVirtioIdBalloon = 5, kVirtioId9p = 9, kVirtioIdVsock = 19, kVirtioIdFs = 26;
+
+// Features of all devices
+inline constexpr uint64_t kVirtioFIndirect = 1ull << 28, kVirtioFEventIdx = 1ull << 29, kVirtioFVersion1 = 1ull << 32;
 
 // Block device
-inline constexpr uint32_t kVirtioBlkFSegMax = 1u << 2, kVirtioBlkFReadOnly = 1u << 5, kVirtioBlkFFlush = 1u << 9, kVirtioBlkFDiscard = 1u << 13;
+inline constexpr uint32_t kVirtioBlkFSegMax = 1u << 2, kVirtioBlkFReadOnly = 1u << 5, kVirtioBlkFFlush = 1u << 9, kVirtioBlkFMultiQueue = 1u << 12, kVirtioBlkFDiscard = 1u << 13,
+                          kVirtioBlkFWriteZeroes = 1u << 14;
 inline constexpr uint32_t kVirtioBlkTIn = 0, kVirtioBlkTOut = 1, kVirtioBlkTFlush = 4, kVirtioBlkTGetId = 8, kVirtioBlkTDiscard = 11;
 inline constexpr uint8_t kVirtioBlkOk = 0, kVirtioBlkIoError = 1, kVirtioBlkUnsupported = 2;
 inline constexpr uint32_t kVirtioBlkSector = 512, kVirtioBlkIdBytes = 20;
@@ -56,7 +83,19 @@ struct [[gnu::packed]] VirtioBlkConfig {
     uint64_t capacity; // sectors
     uint32_t size_max;
     uint32_t seg_max;
+    uint16_t cylinders;
+    uint8_t heads, sectors;
+    uint32_t block_size;
+    uint8_t physical_exponent, alignment_offset;
+    uint16_t min_io_size;
+    uint32_t opt_io_size;
+    uint8_t writeback, reserved0;
+    uint16_t num_queues;
+    uint32_t max_discard_sectors, max_discard_seg, discard_alignment;
+    uint32_t max_zeroes_sectors, max_zeroes_seg;
+    uint8_t zeroes_may_unmap, reserved1[3];
 };
+static_assert(sizeof(VirtioBlkConfig) == 60);
 
 // Network device: queue 0 receives, 1 sends
 inline constexpr uint32_t kVirtioNetFCsum = 1u << 0, kVirtioNetFGuestCsum = 1u << 1, kVirtioNetFMac = 1u << 5, kVirtioNetFHostTso4 = 1u << 11, kVirtioNetFHostTso6 = 1u << 12,

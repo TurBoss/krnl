@@ -4,15 +4,18 @@
 
 #pragma once
 
-#include "console.h"
 #include "clock.h"
-#include "interp.h"
+#include "console.h"
+#include "cpu.h"
+#include "ioapic.h"
+#include "kvm_clock.h"
 #include "pci.h"
 #include "pic.h"
 #include "pit.h"
 #include "ps2.h"
 #include "rtc.h"
 #include "screen.h"
+#include "sync.h"
 #include "uart.h"
 #include "vga.h"
 #include "vm.h"
@@ -37,73 +40,96 @@ protected:
     ~Firmware() = default;
 };
 
-class Machine {
+// A message to local APICs
+struct Interrupt {
+    uint32_t dest, vector;
+    hw::ApicMode mode;
+    bool logical, level;
+};
+
+class Machine final : public IrqSink {
 public:
-    enum class Stop { kNone, kPowerOff, kReset, kHalted, kQuit, kError };
+    enum Stop : uint32_t { kNone, kPowerOff, kReset, kHalted, kQuit, kError };
 
-    Machine(Vm& vm, Console& console, PciBus& pci, Firmware* firmware = nullptr, Screen* screen = nullptr) : _vm(vm), _console(console), _pci(pci), _firmware(firmware), _screen(screen) {}
+    // With one CPU and no local APIC, which only DOS programs do with
+    Machine(Vm& vm, Console& console, PciBus& pci, Firmware* firmware = nullptr, Screen* screen = nullptr);
+    ~Machine();
+    bool set_cpus(uint32_t n); // with local APICs and ACPI, for a kernel; prints why not
+    void translate(bool on);
 
-    // Runs the guest until it stops; the registers have been set.
+    // Runs the guest until it stops; the registers of the first CPU have been set.
     Stop run();
-    void stop(Stop why) { _stop = why; }
-    void translate(bool on) { _interpreter.translate(on); }
+    void stop(Stop why); // from any thread; the first reason counts
+    bool stopped() const { return __atomic_load_n(&_stop, __ATOMIC_RELAXED) != Stop::kNone; }
 
     Vm& vm() { return _vm; }
+    Firmware* firmware() { return _firmware; }
     Ps2& ps2() { return _ps2; }
     Vga& vga() { return _vga; }
     bool screen_shown() const { return _screen && _screen->shows(_vga); }
-    void wait(); // HLT
-    bool stopped() const { return _stop != Stop::kNone; }
+    void wait(); // HLT of DOS
+    uint32_t cpus() const { return static_cast<uint32_t>(_cpus.size()); }
+    Cpu& cpu(uint32_t i) { return *_cpus[i]; }
+    bool has_apic() const { return _apic; }
+    uint32_t tsc_khz() const { return _tsc_khz; }
+    const KvmClock& clock() const { return _clock; }
 
-    // For the interpreter: memory of a device, or of nothing, and the ports; true if the devices' memory has changed its place
-    bool device(uint64_t gpa) const { return (_window && gpa - Vga::kWindow < Vga::kPlane) || gpa >= _vm.ram_size(); }
-    uint8_t device_load(uint64_t gpa) { return _window && gpa - Vga::kWindow < Vga::kPlane ? _vga.load(static_cast<uint32_t>(gpa - Vga::kWindow)) : 0xFF; }
-    void device_store(uint64_t gpa, uint8_t v) {
-        if (_window && gpa - Vga::kWindow < Vga::kPlane) _vga.store(static_cast<uint32_t>(gpa - Vga::kWindow), v);
-    }
+    // Memory of a device, or of nothing, and the ports; true if the devices' memory has changed its place
+    bool device(uint64_t gpa) const { return in_window(gpa) || gpa >= _vm.ram_size(); }
+    uint64_t device_load(uint64_t gpa, uint32_t bytes);
+    void device_store(uint64_t gpa, uint32_t bytes, uint64_t v);
     bool port_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
-    void update_irqs(uint64_t now);
     bool update_window(); // after a change of the VGA's registers
 
+    // Interrupts. shorthand and from as an APIC's command has them
+    void interrupt(const Interrupt& i, uint32_t shorthand = 0, uint32_t from = 0);
+    void end_of_interrupt(uint32_t vector);
+    void message(uint64_t address, uint32_t data) override;
+    void lines_changed() override;
+    void fpu_error();
+    bool tick(uint64_t now, uint64_t& due); // the timer; true if the 8259A have an interrupt
+    int32_t pic_ack();                      // its vector, or -1
+    void cpu_halted();                      // for ever, unless another one wakes it
+
     void start_devices(); // sets them up as a BIOS does
+    void flush_output();
 
 private:
-    // Input is polled for this often while the guest runs, and while some comes
-    static constexpr uint64_t kInputNs = 10'000'000, kBusyInputNs = 200'000;
-    static constexpr uint64_t kFrameNs = 1'000'000'000 / 60;
+    // Input is polled for this often while a DOS program runs
+    static constexpr uint64_t kInputNs = 10'000'000, kFrameNs = 1'000'000'000 / 60;
 
-    // Input for the UART and the devices, waiting for it up to ms (-1: until there is some); true if there was any
-    bool take_input(int ms);
+    void run_alone();
+    void run_cpus();
+    void take_input(int ms); // waiting for it up to ms (-1: until there is some)
     void show_frame(uint64_t now);
-    uint64_t devices_due() const;
-    bool handle(abi::VmRun& r);
+    bool in_window(uint64_t gpa) const { return _window && gpa - Vga::kWindow < Vga::kPlane; }
     bool port_byte(uint16_t port, bool in, uint8_t& v);
-    void cpuid(abi::VmRun& r) const;
-    bool msr(uint32_t index, bool read, uint64_t& v);
-    bool interrupt(abi::VmRun& r, uint32_t vector);
-    bool fault(abi::VmRun& r, uint32_t vector, uint32_t error);
-    void report(const abi::VmRun& r);
+    bool power_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
+    void set_irq(uint32_t irq, bool on);
+    void update_lines();
 
     Vm& _vm;
     Console& _console;
     PciBus& _pci;
     Firmware* _firmware;
     Screen* _screen;
+    usr::Vec<Cpu*> _cpus;
+    Mutex _mutex; // for the devices below. Threads of PCI devices take it after their own.
     Pics _pics;
+    IoApic _ioapic{*this};
     Pit _pit;
     Uart _uart;
     Ps2 _ps2;
     Rtc _rtc;
     Vga _vga;
+    Waker _waker; // of the thread of the console
     bool _window = false; // the VGA has the memory at Vga::kWindow
-    Interpreter _interpreter{*this};
-    uint64_t _until = 0;
+    bool _apic = false, _pic_pending = false, _full = false; // _full: input waits for room in the UART
     uint8_t _port92 = 2; // A20 is open
-    usr::Vec<pollfd> _fds;
+    uint16_t _power_enable = 0;
     uint64_t _next_frame = kNever;
-    uint64_t _next_input = 0, _input_ns = kInputNs;
-    uint64_t _apic_base = 0, _misc_enable = 0;
     uint32_t _tsc_khz = 0;
+    KvmClock _clock;
     Stop _stop = Stop::kNone;
 };
 

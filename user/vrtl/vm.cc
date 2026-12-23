@@ -9,8 +9,18 @@
 
 namespace vrtl {
 
-int32_t Vm::op(abi::VmOp op, void* arg) {
-    return usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kVm, _fd >= 0 ? static_cast<uint32_t>(_fd) : 0u, reinterpret_cast<uintptr_t>(arg), 0, op, 1));
+int32_t Vm::call(abi::IoRing& ring, abi::VmOp op, void* arg, uint32_t vcpu) {
+    abi::Sqe s = usr::make_sqe(abi::OpCode::kVm, _fd >= 0 ? static_cast<uint32_t>(_fd) : 0u, reinterpret_cast<uintptr_t>(arg), 0, op, 1);
+    s.aux[0] = vcpu;
+    return usr::ring_call(ring, s);
+}
+
+bool Vm::add_vcpu() { return op(abi::kVmCreateVcpu, nullptr) > 0; }
+
+void Vm::kick(uint32_t vcpu) {
+    abi::IoRing ring;
+    usr::ring_init(ring);
+    call(ring, abi::kVmKick, nullptr, vcpu);
 }
 
 Vm::~Vm() {

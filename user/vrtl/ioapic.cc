@@ -1,0 +1,60 @@
+// vrtl: the I/O APIC (Intel 82093AA)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "ioapic.h"
+
+#include "machine.h"
+
+namespace vrtl {
+
+using namespace hw;
+
+constexpr uint32_t kVersion = 0x11, kReadOnly = kApicPending | kIoApicRemoteIrr;
+
+void IoApic::deliver(uint32_t pin) {
+    uint64_t& e = _entries[pin];
+    if (e & kIoApicMasked) return;
+    const bool level = e & kApicLevel;
+    if (level && (e & kIoApicRemoteIrr)) return;
+    const uint32_t mode = (static_cast<uint32_t>(e) & kApicModeMask) >> kApicModeShift;
+    if (mode == kApicExtInt) return; // the 8259A reach the first vCPU by its LINT0
+    if (level) e |= kIoApicRemoteIrr;
+    _machine.interrupt({.dest = static_cast<uint32_t>(e >> 56), .vector = static_cast<uint32_t>(e & 0xFFu), .mode = static_cast<ApicMode>(mode), .logical = (e & kApicLogical) != 0, .level = level});
+}
+
+void IoApic::set(uint32_t pin, bool on) {
+    const uint32_t bit = 1u << pin, was = _lines;
+    _lines = on ? _lines | bit : _lines & ~bit;
+    if (on && ((_entries[pin] & kApicLevel) || !(was & bit))) deliver(pin);
+}
+
+void IoApic::end_of_interrupt(uint32_t vector) {
+    for (uint32_t pin = 0; pin < kPins; ++pin) {
+        uint64_t& e = _entries[pin];
+        if ((e & 0xFFu) != vector || !(e & kIoApicRemoteIrr)) continue;
+        e &= ~uint64_t{kIoApicRemoteIrr};
+        if (_lines >> pin & 1u) deliver(pin);
+    }
+}
+
+uint32_t IoApic::read(uint32_t at) const {
+    if (at == kIoApicSelect) return _select;
+    if (at != kIoApicWindow) return 0;
+    if (_select == kIoApicRegVersion) return kVersion | (kPins - 1u) << 16;
+    const uint32_t i = _select - kIoApicRegEntries;
+    return _select >= kIoApicRegEntries && i / 2u < kPins ? static_cast<uint32_t>(_entries[i / 2u] >> (i & 1u) * 32u) : 0;
+}
+
+void IoApic::write(uint32_t at, uint32_t v) {
+    if (at == kIoApicSelect) _select = v & 0xFFu;
+    const uint32_t i = _select - kIoApicRegEntries, pin = i / 2u;
+    if (at != kIoApicWindow || _select < kIoApicRegEntries || pin >= kPins) return;
+    uint64_t& e = _entries[pin];
+    if (i & 1u) e = (e & 0xFFFFFFFFu) | static_cast<uint64_t>(v) << 32;
+    else e = (e & ~0xFFFFFFFFull) | (v & ~kReadOnly) | (e & kReadOnly);
+    if (!(e & kApicLevel)) e &= ~uint64_t{kIoApicRemoteIrr};
+    else if (_lines >> pin & 1u) deliver(pin);
+}
+
+} // namespace vrtl

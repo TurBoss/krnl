@@ -1,11 +1,10 @@
-// vrtl: legacy VirtIO PCI devices
+// vrtl: VirtIO 1.x PCI devices, with the registers of legacy ones
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
 #include "hw/virtio.h"
-#include "net.h"
 #include "pci.h"
 #include "vm.h"
 
@@ -25,6 +24,8 @@ public:
     // Copies from the readable or to the writable bytes at an offset; returns how many there were.
     size_t read(size_t at, void* to, size_t n) const;
     size_t write(size_t at, const void* from, size_t n);
+    template <class T> bool get(size_t at, T& v) const { return read(at, &v, sizeof(v)) == sizeof(v); }
+    template <class T> bool put(size_t at, const T& v) { return write(at, &v, sizeof(v)) == sizeof(v); }
     // Calls f(data, size) for each piece of n bytes at an offset, until f returns false.
     template <class F> bool each(bool writable, size_t at, size_t n, F&& f) const {
         for (size_t i = writable ? _first_writable : 0, end = writable ? _spans.size() : _first_writable; i < end && n; ++i) {
@@ -47,108 +48,81 @@ private:
     uint16_t _head = 0;
 };
 
+// A split virtqueue. Its user locks the mutex.
 class Virtqueue {
 public:
-    static constexpr uint16_t kSize = 256;
-
-    void set_pfn(uint32_t pfn);
-    uint32_t pfn() const { return _pfn; }
-    bool ready() const { return _pfn != 0; }
+    static constexpr uint16_t kMax = 256;
 
     // The next request, or false: none, or the queue is broken
     bool pop(Vm& vm, Chain& chain);
-    size_t waiting(Vm& vm) const { return ready() ? static_cast<uint16_t>(vm.get<uint16_t>(avail() + hw::kVringIdx) - _next) : 0; }
-    void push(Vm& vm, const Chain& chain, uint32_t written);
-    bool wants_irq(Vm& vm) const;
+    void unpop() { --_next; } // the last one
+    void push(Vm& vm, const Chain& chain, size_t written);
+    size_t waiting(Vm& vm) const { return enabled ? static_cast<uint16_t>(vm.get<uint16_t>(avail + hw::kVringIdx) - _next) : 0; }
+    // Whether the guest shall notify of the next request; true if one waits already
+    bool ask(Vm& vm, bool wanted);
+    bool wants_irq(Vm& vm); // after push()
+    void reset();
+
+    Mutex mutex;
+    uint64_t desc = 0, avail = 0, used = 0;
+    uint16_t size = kMax, vector = hw::kVirtioNoVector;
+    bool enabled = false, event_idx = false;
 
 private:
-    uint64_t avail() const { return static_cast<uint64_t>(_pfn) * hw::kVringPage + kSize * sizeof(hw::VirtqDesc); }
-    uint64_t used() const { return (avail() + hw::kVringEntries + (kSize + 1u) * 2u + hw::kVringPage - 1u) & ~static_cast<uint64_t>(hw::kVringPage - 1u); }
+    uint64_t used_event() const { return avail + hw::kVringEntries + size * 2u; }
+    uint64_t avail_event() const { return used + hw::kVringEntries + size * sizeof(hw::VirtqUsedElem); }
 
-    uint32_t _pfn = 0;
-    uint16_t _next = 0, _used = 0;
+    uint16_t _next = 0, _used = 0, _told = 0; // _told: the last index an interrupt told of
 };
 
 class VirtioDevice : public PciDevice {
 public:
-    VirtioDevice(Vm& vm, const PciId& id, uint32_t features, uint32_t queues);
+    VirtioDevice(Vm& vm, const PciId& id, uint64_t features, uint32_t queues);
+    ~VirtioDevice() override;
 
-    void bar_io(uint32_t at, bool in, uint32_t size, uint32_t& v) final;
-    bool irq() const final { return _isr != 0; }
+    void port_io(uint32_t at, bool in, uint32_t size, uint32_t& v) final;
+    void memory_io(uint32_t at, bool in, uint32_t size, uint32_t& v) final;
 
 protected:
+    // Called by a vCPU without locks: hands the queue over to a thread of the device
     virtual void notify(uint32_t queue) = 0;
-    virtual void reset() {}
+    virtual void activate() {} // the driver is ready
+    virtual void reset() = 0;  // returns once no request is being worked on; running() is false already
     // The device's own registers
     virtual const uint8_t* config(size_t& size) const = 0;
+    virtual void config_write(uint32_t /*at*/, uint32_t /*size*/, uint32_t /*v*/) {}
+    void config_changed();
 
     Virtqueue& queue(uint32_t i) { return _queues[i]; }
     const Virtqueue& queue(uint32_t i) const { return _queues[i]; }
-    bool running() const { return _status & hw::kVirtioStatusDriverOk; }
-    bool accepted(uint32_t feature) const { return _accepted & feature; }
-    void complete(uint32_t queue, const Chain& chain, size_t written);
-    // After one or more complete()
-    void interrupt(uint32_t queue);
+    uint32_t queues() const { return _queue_count; }
+    bool running() const { return __atomic_load_n(&_status, __ATOMIC_SEQ_CST) & hw::kVirtioStatusDriverOk; }
+    bool accepted(uint64_t feature) const { return (_accepted & feature) == feature; }
+    void interrupt(uint32_t queue); // if the guest wants one after push(); with the queue locked
+    void offer(uint64_t features) { _offered |= features; }
 
     Vm& _vm;
 
 private:
-    static constexpr uint32_t kBarSize = 128;
-    uint32_t _offered, _accepted = 0;
-    usr::Vec<Virtqueue> _queues;
-    uint16_t _selected = 0;
+    static constexpr uint32_t kPorts = 256, kMemory = 0x8000, kIsr = 0x1000, kDevice = 0x2000;
+
+    void set_status(uint8_t v);
+    void set_legacy_queue(Virtqueue& q, uint32_t page);
+    void common(uint32_t at, bool in, uint32_t size, uint32_t& v);
+    uint32_t common_read(uint32_t at) const;
+    void config_io(uint32_t at, bool in, uint32_t size, uint32_t& v);
+    uint8_t take_isr();
+    void raise_isr(uint8_t bit);
+    uint16_t set_vector(uint32_t v) const { return static_cast<uint16_t>(v < vectors() ? v : hw::kVirtioNoVector); }
+
+    uint64_t _offered, _accepted = 0;
+    Virtqueue* _queues;
+    uint32_t _queue_count;
+    mutable Mutex _mutex; // for the registers
+    Mutex _isr_mutex;
+    uint32_t _offered_half = 0, _accepted_half = 0;
+    uint16_t _selected = 0, _config_vector = hw::kVirtioNoVector;
     uint8_t _status = 0, _isr = 0;
-};
-
-// A disk image or block device
-class VirtioBlk : public VirtioDevice {
-public:
-    VirtioBlk(Vm& vm, int fd, uint64_t bytes, bool read_only);
-    ~VirtioBlk() override;
-
-    // Opens an image, or prints why it cannot.
-    static VirtioBlk* open(Vm& vm, const char* path, bool read_only);
-
-private:
-    void notify(uint32_t queue) override;
-    const uint8_t* config(size_t& size) const override {
-        size = sizeof(_config);
-        return reinterpret_cast<const uint8_t*>(&_config);
-    }
-    uint8_t request(Chain& chain, size_t& written);
-
-    int _fd;
-    bool _read_only;
-    hw::VirtioBlkConfig _config{};
-    Chain _chain;
-};
-
-// A network card on the Nat
-class VirtioNet : public VirtioDevice, private Link {
-public:
-    explicit VirtioNet(Vm& vm);
-
-    void add_fds(usr::Vec<pollfd>& fds) override { _nat.add_fds(fds); }
-    bool service(const pollfd*& fds, uint64_t now) override { return _nat.service(fds, now); }
-    uint64_t deadline() const override { return _nat.deadline(); }
-
-private:
-    enum { kReceive, kSend, kQueues };
-
-    void notify(uint32_t queue) override;
-    void reset() override { _nat.reset(); }
-    const uint8_t* config(size_t& size) const override {
-        size = sizeof(_config);
-        return reinterpret_cast<const uint8_t*>(&_config);
-    }
-    size_t room() const override { return running() ? queue(kReceive).waiting(_vm) : 0; }
-    void send(const uint8_t* head, size_t head_bytes, const uint8_t* data, size_t bytes) override;
-    bool trusts_checksums() const override { return accepted(hw::kVirtioNetFGuestCsum); }
-
-    hw::VirtioNetConfig _config{{0x52, 0x54, 0x00, 0x12, 0x34, 0x57}, hw::kVirtioNetLinkUp};
-    Chain _chain, _received;
-    usr::Vec<uint8_t> _frame;
-    Nat _nat{*this};
 };
 
 } // namespace vrtl

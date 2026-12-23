@@ -16,6 +16,7 @@ class Uart {
 public:
     void io(uint32_t reg, bool in, uint8_t& v);
     bool irq() const { return (_mcr & hw::kUartMcrOut2) != 0 && iir() != hw::kUartIirNone; }
+    bool waiting() const { return _tx_count != 0; } // for flush()
     size_t room() const { return sizeof(_rx) - _rx_count; }
     void receive(uint8_t c);
     void flush(int fd);

@@ -19,9 +19,10 @@ void Console::open() {
     _raw = tcsetattr(0, TCSANOW, &raw) == 0;
 }
 
-Console::~Console() {
+void Console::close() {
     flush();
     if (_raw) tcsetattr(0, TCSANOW, &_saved);
+    _raw = false;
 }
 
 bool Console::waits(int ms) {

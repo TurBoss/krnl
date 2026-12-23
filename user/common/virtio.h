@@ -88,7 +88,7 @@ struct VirtioTransport {
     uint8_t status() const {
         switch (bus) {
         case VirtioBus::kMmioV2:        return static_cast<uint8_t>(mmio_r32(base + kVirtioMmioStatus));
-        case VirtioBus::kPciModern:     return mmio_r8(base + 0x14u);
+        case VirtioBus::kPciModern:     return mmio_r8(base + hw::kVirtioCommonStatus);
         case VirtioBus::kPciLegacyMmio: return mmio_r8(base + hw::kVirtioLegacyStatus);
         case VirtioBus::kPciLegacyIo:
 #if defined(__i386__) || defined(__x86_64__)
@@ -103,7 +103,7 @@ struct VirtioTransport {
     void set_status(uint8_t s) const {
         switch (bus) {
         case VirtioBus::kMmioV2:        mmio_w32(base + kVirtioMmioStatus, s); break;
-        case VirtioBus::kPciModern:     mmio_w8(base + 0x14u, s); break;
+        case VirtioBus::kPciModern:     mmio_w8(base + hw::kVirtioCommonStatus, s); break;
         case VirtioBus::kPciLegacyMmio: mmio_w8(base + hw::kVirtioLegacyStatus, s); break;
         case VirtioBus::kPciLegacyIo:
 #if defined(__i386__) || defined(__x86_64__)
@@ -122,8 +122,8 @@ struct VirtioTransport {
             mmio_w32(base + kVirtioMmioDevFeatSel, sel);
             return mmio_r32(base + kVirtioMmioDevFeat);
         case VirtioBus::kPciModern:
-            mmio_le_w32(base + 0x00u, sel);
-            return mmio_le_r32(base + 0x04u);
+            mmio_le_w32(base + hw::kVirtioCommonDevFeatureSel, sel);
+            return mmio_le_r32(base + hw::kVirtioCommonDevFeature);
         case VirtioBus::kPciLegacyMmio:
             return sel == 0 ? mmio_le_r32(base + hw::kVirtioLegacyDevFeatures) : 0u;
         case VirtioBus::kPciLegacyIo:
@@ -143,8 +143,8 @@ struct VirtioTransport {
             mmio_w32(base + kVirtioMmioDrvFeat, val);
             break;
         case VirtioBus::kPciModern:
-            mmio_le_w32(base + 0x08u, sel);
-            mmio_le_w32(base + 0x0Cu, val);
+            mmio_le_w32(base + hw::kVirtioCommonDrvFeatureSel, sel);
+            mmio_le_w32(base + hw::kVirtioCommonDrvFeature, val);
             break;
         case VirtioBus::kPciLegacyMmio:
             if (sel == 0) mmio_le_w32(base + hw::kVirtioLegacyDrvFeatures, val);
@@ -181,8 +181,8 @@ struct VirtioTransport {
             mmio_w32(base + kVirtioMmioQueueSel, q);
             return static_cast<uint16_t>(mmio_r32(base + kVirtioMmioQueueNumMax));
         case VirtioBus::kPciModern:
-            mmio_le_w16(base + 0x16u, q);
-            return mmio_le_r16(base + 0x18u);
+            mmio_le_w16(base + hw::kVirtioCommonQueueSel, q);
+            return mmio_le_r16(base + hw::kVirtioCommonQueueSize);
         case VirtioBus::kPciLegacyMmio:
             mmio_le_w16(base + hw::kVirtioLegacyQueueSel, q);
             return mmio_le_r16(base + hw::kVirtioLegacyQueueSize);
@@ -212,16 +212,16 @@ struct VirtioTransport {
             mmio_w32(base + kVirtioMmioQueueReady, 1u);
             return 0;
         case VirtioBus::kPciModern: {
-            mmio_le_w16(base + 0x16u, q);
-            mmio_le_w16(base + 0x18u, qsz);
-            const uint16_t noff = mmio_le_r16(base + 0x1Eu);
-            mmio_le_w32(base + 0x20u, static_cast<uint32_t>(desc_pa));
-            mmio_le_w32(base + 0x24u, static_cast<uint32_t>(desc_pa >> 32));
-            mmio_le_w32(base + 0x28u, static_cast<uint32_t>(avail_pa));
-            mmio_le_w32(base + 0x2Cu, static_cast<uint32_t>(avail_pa >> 32));
-            mmio_le_w32(base + 0x30u, static_cast<uint32_t>(used_pa));
-            mmio_le_w32(base + 0x34u, static_cast<uint32_t>(used_pa >> 32));
-            mmio_le_w16(base + 0x1Cu, 1u);
+            mmio_le_w16(base + hw::kVirtioCommonQueueSel, q);
+            mmio_le_w16(base + hw::kVirtioCommonQueueSize, qsz);
+            const uint16_t noff = mmio_le_r16(base + hw::kVirtioCommonQueueNotify);
+            mmio_le_w32(base + hw::kVirtioCommonQueueDesc, static_cast<uint32_t>(desc_pa));
+            mmio_le_w32(base + hw::kVirtioCommonQueueDesc + 4u, static_cast<uint32_t>(desc_pa >> 32));
+            mmio_le_w32(base + hw::kVirtioCommonQueueAvail, static_cast<uint32_t>(avail_pa));
+            mmio_le_w32(base + hw::kVirtioCommonQueueAvail + 4u, static_cast<uint32_t>(avail_pa >> 32));
+            mmio_le_w32(base + hw::kVirtioCommonQueueUsed, static_cast<uint32_t>(used_pa));
+            mmio_le_w32(base + hw::kVirtioCommonQueueUsed + 4u, static_cast<uint32_t>(used_pa >> 32));
+            mmio_le_w16(base + hw::kVirtioCommonQueueEnable, 1u);
             return notify_base + static_cast<uintptr_t>(noff) * notify_mult;
         }
         case VirtioBus::kPciLegacyMmio:

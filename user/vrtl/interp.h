@@ -13,18 +13,20 @@
 
 namespace vrtl {
 
+class Cpu;
 class Machine;
 
 class Interpreter {
 public:
     static constexpr uint32_t kHot = 2048; // times until an instruction's region is translated
 
-    explicit Interpreter(Machine& machine, uint32_t hot = kHot) : _machine(machine), _hot(hot) { _state.interpreter = this; } // hot 0: never
+    Interpreter(Machine& machine, Cpu& cpu, uint32_t hot = kHot) : _machine(machine), _cpu(cpu), _hot(hot) { _state.interpreter = this; } // hot 0: never
 
     // Carries out the guest's instruction, and those after it as long as they keep using devices, which saves
     // an exit for each. Leaves the others to the CPU, as those it does not know or that fault.
     // False if that is already the first one.
-    // With masked only while interrupts are off.
+    // With masked only while interrupts are off. With other CPUs in the machine it carries out just one, as its accesses
+    // to RAM are not atomic.
     bool run(uint64_t until, bool masked = false);
     void translate(bool on) { _hot = on ? kHot : 0; }
     const Jit& jit() const { return _jit; }
@@ -94,6 +96,7 @@ private:
     void jump(uint64_t to, uint32_t bytes);
 
     Machine& _machine;
+    Cpu& _cpu;
     uint32_t _hot;
     JitState _state{};
     abi::VmRegs& _g = _state.g;

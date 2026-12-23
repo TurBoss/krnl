@@ -4,7 +4,7 @@
 `include/abi/vm.h`). Only root may create virtual machines.
 
 ```
-vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]... [-net user]
+vrtl [-m MiB] [-smp CPUS] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]... [-net user]
 vrtl [-m MiB] [-screen auto|window|none] [-jit on|off] FILE [ARGS]
 ```
 
@@ -16,6 +16,7 @@ vrtl -m 64 -kernel bzImage -append 'console=ttyS0'
 vrtl -m 128 -kernel krnl.bzImage -disk root.img -append root=/dev/blk0
 ```
 
+`-smp` gives a kernel several CPUs, each on a thread of the host.
 `-disk` takes an image or a block device of the host, with `,ro` read-only.
 `-net user` connects the guest to the network of the host, see below.
 
@@ -27,7 +28,7 @@ Ctrl-A x ends the guest, Ctrl-A Ctrl-A sends a Ctrl-A. `vrtl` returns the exit c
 |---------|--------|--------|
 | VM86 | `x86` | DOS programs: real mode, up to 1 MiB + 64 KiB, and 16 and 32-bit DPMI clients |
 | AMD SVM + NPT | `x86_64` | all, 64-bit krnl included |
-| Intel VT-x + EPT | `x86_64` | all; without unrestricted guest (before Westmere) real mode runs as VM86, and unpaged protected mode on an identity map |
+| Intel VT-x + EPT | `x86_64` | all; without unrestricted guest (before Westmere) real mode runs as VM86, whose privileged instructions the kernel carries out, and unpaged protected mode on an identity map |
 | Intel VT-x | `x86` | Linux, 32-bit krnl; with EPT, or on shadow page tables (Core Duo, Atom Z5xx) |
 
 A 32-bit kernel has VM86 and VT-x at once. `vrtl` runs DOS programs on VM86 there (`kVmCreateUser32`), and kernels on
@@ -44,12 +45,32 @@ backend for hosts without such a CPU mode has to translate all of it, with the s
 
 ## The machine
 
-One CPU, RAM from address 0, two 8259A, the 8254 with port 0x61, a 16550 at COM1, the CMOS clock and an 8042 whose
-keyboard only DOS programs get. The register definitions are those of krnl's drivers (`include/hw/`). There is no local APIC or ACPI, and
-CPUID tells so. Each disk is a legacy VirtIO device on the PCI bus (configuration mechanism #1, I/O ports from 0xC000,
-level-triggered interrupts 11, 10, 9 and 5). A request is carried out while the guest waits at its notification. Ports and addresses without a device read as ones. CPUID leaf 0x40000010 has the TSC frequency in
-kHz. A guest ends the VM by a reset (8042, port 0xCF9 or 0x92, triple fault), by HLT with interrupts off, or by a write of
-0x2000 to port 0x604.
+RAM from address 0, two 8259A, the 8254 with port 0x61, a 16550 at COM1, the CMOS clock and an 8042 whose keyboard only
+DOS programs get. The register definitions are those of krnl's drivers (`include/hw/`). Ports and addresses without a
+device read as ones. A guest ends the VM by a reset (8042, port 0xCF9 or 0x92, triple fault), by HLT with interrupts off
+on all CPUs, or by ACPI's S5 (a write of 0x2000 to port 0x604).
+
+A DOS program has one CPU without a local APIC, and all of its machine runs in one thread. For kernels there are also:
+
+- **CPUs** (`cpu.cc`), up to 254, all cores of one package. Each has a thread, which runs the guest, carries out its exits
+  and sleeps while it halts. Others get it out of both with `Cpu::signal()`: it counts, and a CPU that is about to enter
+  the guest or to sleep looks at the count again. INIT and startup messages are carried out by the CPU's own thread.
+- **Interrupts**: a local APIC per CPU (`lapic.cc`; xAPIC and x2APIC, with the TSC deadline) and an I/O APIC of 24 pins
+  (`ioapic.cc`, the timer at pin 2). MSI-X messages go to the local APICs directly. The 8259A reach the first CPU through
+  its LINT0. CR8 is not connected to the APIC's task priority; Linux and krnl do not use it.
+- **ACPI** (`acpi.cc`): the CPUs, interrupt overrides, the PCI bus with its ranges and routes, the PM timer, power off and
+  reset. The RSDP is at 0xF0000.
+- **Time**: CPUID leaf 0x40000010 has the TSC frequency in kHz, and the leaves from 0x40000100 offer KVM's clock
+  (`kvm_clock.cc`), by which Linux knows the frequency without measuring it.
+- **PCI** (`pci.cc`, configuration mechanism #1): each device has I/O ports from 0xC000, memory from 0xE0000000 with its
+  MSI-X table, and without MSI-X a level-triggered interrupt, 11, 10, 9 or 5.
+- **VirtIO** (`virtio.cc`): devices are transitional, 1.x or legacy, with indirect descriptors and event indices. The disk
+  has a queue for each CPU and four threads that carry out requests at once; the network card and its NAT have one thread.
+  A notification only wakes them.
+
+A lock guards the 8259A, 8254, UART, CMOS, 8042, VGA and I/O APIC; threads of PCI devices take it after their own locks,
+never before. With several CPUs the interpreter carries out one instruction at each exit and there is no JIT, since its
+accesses to RAM are not atomic.
 
 ## DOS
 
@@ -135,8 +156,9 @@ and segmentation (TSO) off the guest. The network is not the usual 10.0.2.0/24 a
 
 `kVmRun` returns with every exit, whether the guest can take an interrupt (`irq_ready`). `vrtl` injects the PIC's vector
 then, and asks for an exit as soon as it can take one otherwise (`kVmRunIrqWindow`). `limit_us` ends a run at the next
-tick of the guest's timer. HLT waits in `poll()` for that tick or for input of
-the terminal and the network. While the guest runs, input is looked for each 10 ms, and each 200 us as long as some comes.
+tick of the guest's timers. `kVmKick` makes a run of a CPU, or its next one, return at once. HLT waits for the next tick
+or a signal in a futex. For DOS it waits in `poll()` for that tick or for input of the terminal, which is looked for each
+10 ms while the program runs.
 
 Each exit reads the kernel's clock. With the HPET under an emulator that alone costs some 50 us, and a guest that reads
 the PIT in each tick makes no progress. Give the outer krnl the option `tsc` there.
@@ -145,7 +167,7 @@ the PIT in each tick makes no progress. Give the outer krnl the option `tsc` the
 
 ```
 make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage build/x86_64/user/ext2_{vrtl,cat,fetch,ping}.elf
-scripts/test-vrtl.py --linux bzImage                     # SVM in QEMU, nested in KVM
+scripts/test-vrtl.py --linux bzImage --linux64 bzImage64   # SVM in QEMU, nested in KVM
 scripts/test-vrtl.py --linux bzImage --accel tcg --cpu max   # SVM emulated by QEMU
 scripts/test-vrtl.py --linux bzImage --bochs .../bin/bochs   # VT-x emulated by Bochs
 scripts/test-vrtl.py --linux bzImage --bochs .../bin/bochs --bochs-cpu corei5_lynnfield_750   # no unrestricted guest
@@ -155,8 +177,9 @@ scripts/test-vrtl.py --arch x86 --linux bzImage --bochs .../bin/bochs   # a Core
 ```
 
 Bochs has to be configured with `--enable-x86-64 --enable-cpu-level=6 --enable-pci --enable-avx --enable-vmx=2
---with-nogui`. VT-x has not run on a real Intel CPU yet. The Bochs of a
+--with-nogui`. VT-x has not run on a real Intel CPU yet, and several CPUs, or their start without unrestricted guest, are not verified on it. The Bochs of a
 distribution may lack VT-x (T2's does): the kernel then reports only VM86.
 
 `tests/vrtl/mk_linux.sh LINUX-SOURCE OBJECT-DIR` builds the Linux guest: a small i386 kernel with
-`tests/vrtl/init.c` as its only program.
+`tests/vrtl/init.c` as its only program. With `x86_64` as a third argument it builds an SMP kernel with what containers
+need, for `--linux64`, and its `guest-initrd`.
