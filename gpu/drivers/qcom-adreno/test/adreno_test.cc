@@ -20,6 +20,7 @@
 #include "drivers/qcom-adreno/prim.h"
 #include "drivers/qcom-adreno/vfd.h"
 #include "drivers/qcom-adreno/blit.h"
+#include "drivers/qcom-adreno/tex.h"
 #include "drivers/qcom-adreno/desc.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
@@ -2240,6 +2241,36 @@ static void test_blit() {
     CHECK_EQ(r6.at(kTpl1A2dSrcTextureSize), 100u | 1u << 15);
 }
 
+static void test_tex() {
+    usr::Vec<uint32_t> ib;
+    pm4::Writer o{ib};
+    CHECK(tex::emit(o, tex::Stage::kFs, 0x1000040, 3, 0x2000010, 2));
+    Regs r;
+    CHECK(r.parse(ib));
+    CHECK_EQ(r.at(0xa9e0), 0x2000010u);
+    CHECK_EQ(r.at(0xa9e4), 0x1000040u);
+    CHECK_EQ(r.at(0xa9a7), 3u);
+    CHECK(r.ops.size() == 2 && r.ops[0] == pm4::kLoadState6Frag);
+    const uint32_t ls_samp = pm4::load_state6(0, pm4::kStShader, pm4::kSsIndirect, pm4::kSbFsTex, 2);
+    const uint32_t ls_tex = pm4::load_state6(0, pm4::kStConstants, pm4::kSsIndirect, pm4::kSbFsTex, 3);
+    CHECK(std::find(ib.data(), ib.data() + ib.size(), ls_samp) != ib.data() + ib.size());
+    CHECK(std::find(ib.data(), ib.data() + ib.size(), ls_tex) != ib.data() + ib.size());
+    usr::Vec<uint32_t> v2;
+    pm4::Writer o2{v2};
+    CHECK(tex::emit(o2, tex::Stage::kVs, 0, 0, 0, 0));
+    Regs r2;
+    CHECK(r2.parse(v2));
+    CHECK(r2.ops.empty());
+    CHECK_EQ(r2.at(0xa822), 0u);
+    CHECK(tex::emit(o2, tex::Stage::kGs, 0x40, 1, 0x10, 1));
+    Regs r3;
+    CHECK(r3.parse(v2));
+    CHECK(r3.ops.size() == 2 && r3.ops[0] == pm4::kLoadState6Geom);
+    CHECK(!tex::emit(o2, tex::Stage::kCs, 0x40, 1, 0, 0));    // textures need a sampler
+    CHECK(!tex::emit(o2, tex::Stage::kCs, 0x20, 1, 0x10, 1)); // texture table alignment
+    CHECK(!tex::emit(o2, tex::Stage::kCs, 0x40, 256, 0x10, 1));
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -2259,6 +2290,7 @@ int main() {
     test_prim();
     test_vfd();
     test_blit();
+    test_tex();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

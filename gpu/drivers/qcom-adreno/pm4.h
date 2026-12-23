@@ -110,7 +110,10 @@ constexpr uint32_t kIbSizeMask = 0xfffff; // CP_INDIRECT_BUFFER dword 2: size in
 // CP_LOAD_STATE6 dword 0 (adreno_pm4.xml): destination offset, state type, source, block, units
 enum StateType : uint8_t { kStShader = 0, kStConstants = 1, kStUbo = 2, kStUav = 3 };
 enum StateSrc : uint8_t { kSsDirect = 0, kSsBindless = 1, kSsIndirect = 2 };
-enum StateBlock : uint8_t { kSbCsTex = 0x5, kSbFsShader = 0xc, kSbCsShader = 0xd, kSbUav = 0xe, kSbCsUav = 0xf };
+enum StateBlock : uint8_t {
+    kSbVsTex = 0x0, kSbHsTex = 0x1, kSbDsTex = 0x2, kSbGsTex = 0x3, kSbFsTex = 0x4, kSbCsTex = 0x5,
+    kSbFsShader = 0xc, kSbCsShader = 0xd, kSbUav = 0xe, kSbCsUav = 0xf,
+};
 constexpr uint32_t load_state6(uint32_t dst_off, StateType t, StateSrc src, StateBlock b, uint32_t units) {
     return (dst_off & 0x3fffu) | uint32_t(t) << 14 | uint32_t(src) << 16 | uint32_t(b) << 18 | (units & 0x3ffu) << 22;
 }
