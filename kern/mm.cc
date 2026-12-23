@@ -244,7 +244,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         if (rc != abi::kErrOk) return rc;
         abi::PlatformDevInfo info{.mmio_va = va + offset, .mmio_size = dev.size, .irq = dev.irq,
                                  .kind = dev.kind, .mac = {}, .reserved = {}, .clock_hz = dev.clock_khz * 1000u,
-                                 .compat = {}};
+                                 .compat = {}, .mmio_phys = dev.phys};
         for (size_t i = 0; i < sizeof(info.mac); ++i) info.mac[i] = dev.mac[i];
         for (size_t i = 0; i < sizeof(info.compat); ++i) info.compat[i] = dev.compat[i];
         info.compat[sizeof(info.compat) - 1u] = '\0';

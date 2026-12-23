@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 
 namespace abi {
@@ -75,7 +76,8 @@ struct PlatformDevInfo {
     uint8_t reserved[2];
     uint32_t clock_hz; // Module input clock, or zero if unspecified.
     char compat[32];   // Matched Devicetree compatible string (NUL-terminated, empty if static).
+    uint64_t mmio_phys; // Physical address of the first reg entry, which mmio_va maps.
 };
-static_assert(sizeof(PlatformDevInfo) == 64);
+static_assert(sizeof(PlatformDevInfo) == 72 && offsetof(PlatformDevInfo, mmio_phys) == 64);
 
 } // namespace abi
