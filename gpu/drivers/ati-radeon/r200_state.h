@@ -77,6 +77,7 @@ inline uint32_t tx_format(PipeFmt f) {
     case PipeFmt::kB5G6R5Unorm: return 4u;
     case PipeFmt::kB4G4R4A4Unorm: return 5u | kTxAlphaInMap;
     case PipeFmt::kB5G5R5A1Unorm: return 3u | kTxAlphaInMap;
+    case PipeFmt::kB2G3R3Unorm: return 2u; // UNVERIFIED: Mesa r200/r200_reg.h:880 RGB332, no Mesa driver samples it
     case PipeFmt::kBc1Unorm: return 12u | kTxAlphaInMap;
     case PipeFmt::kBc2Unorm: return 14u | kTxAlphaInMap;
     case PipeFmt::kBc3Unorm: return 15u | kTxAlphaInMap;

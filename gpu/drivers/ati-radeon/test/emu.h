@@ -304,7 +304,7 @@ struct Card {
     uint64_t content(uint32_t u) {
         const Tmu& t = tmu[u];
         const uint32_t fmt = t.format & 31;
-        const uint32_t bits = fmt == 6 || fmt == 22 ? 32 : fmt == 12 ? 4 : fmt >= 14 ? 8 : 16, n = (t.rect ? (t.pitch + 32) * static_cast<uint32_t>(t.h) : static_cast<uint32_t>(t.w * t.h) * bits / 8) & ~3u;
+        const uint32_t bits = fmt == 6 || fmt == 22 ? 32 : fmt == 12 ? 4 : fmt >= 14 || fmt == 2 ? 8 : 16, n = (t.rect ? (t.pitch + 32) * static_cast<uint32_t>(t.h) : static_cast<uint32_t>(t.w * t.h) * bits / 8) & ~3u;
         uint64_t h = 1469598103934665603ull;
         for (uint32_t i = 0; i < n; i += 4) h = (h ^ load(int64_t{t.offset} + i, 4)) * 1099511628211ull;
         return h | 1;
@@ -625,7 +625,7 @@ struct Card {
         x = wrap(x, w, t.filter >> 23 & 7), y = wrap(y, h, t.filter >> 27 & 7);
         if (x < 0 || y < 0 || x >= w || y >= h) return unpack(t.border);
         const bool block = fmt >= 12 && fmt <= 15;
-        const uint32_t n = fmt == 6 || fmt == 22 ? 4 : fmt == 12 ? 8 : block ? 16 : 2;
+        const uint32_t n = fmt == 6 || fmt == 22 ? 4 : fmt == 12 ? 8 : block ? 16 : fmt == 2 ? 1 : 2;
         auto pitch = [&](uint32_t l) {
             const uint32_t lw = static_cast<uint32_t>(std::max(t.w >> l, 1));
             return t.rect ? t.pitch + 32 : ((block ? (lw + 3) / 4 : lw) * n + 31) & ~31u;
@@ -644,6 +644,7 @@ struct Card {
             case 5: c = {{f(8, 4), f(4, 4), f(0, 4), f(12, 4)}}; break;
             case 4: c = {{f(11, 5), f(5, 6), f(0, 5), 1}}; break;
             case 3: c = {{f(10, 5), f(5, 5), f(0, 5), f(15, 1)}}; break;
+            case 2: c = {{f(5, 3), f(2, 3), f(0, 2), 1}}; break;
             default: return fail("texture format %u", fmt), unpack(0);
             }
             alpha = c.c[3];
