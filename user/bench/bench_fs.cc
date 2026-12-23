@@ -123,6 +123,77 @@ bool bench_seq_io(const char* dir) {
     return rok;
 }
 
+bool bench_bulk_4m(const char* dir) {
+    char path[96]{};
+    snprintf(path, sizeof(path), "%s/bf_4m.bin", dir);
+
+    constexpr size_t kChunk = 262144; // 256 KiB bulk SHM window
+    constexpr uint32_t kChunks = 16;  // 4 MiB total
+    constexpr uint64_t kTotal = static_cast<uint64_t>(kChunk) * kChunks;
+
+    uint8_t* buf = static_cast<uint8_t*>(malloc(kChunk));
+    if (!buf) return false;
+    for (size_t i = 0; i < kChunk; ++i) buf[i] = static_cast<uint8_t>((i * 13u + 0x37u) & 0xFFu);
+
+    const int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    if (wfd < 0) {
+        free(buf);
+        return false;
+    }
+    const uint64_t wt0 = bench::now_us();
+    bool wok = true;
+    for (uint32_t c = 0; c < kChunks; ++c) {
+        buf[0] = static_cast<uint8_t>(c);
+        buf[kChunk - 1] = static_cast<uint8_t>(c ^ 0xA5u);
+        if (!bench::write_all(wfd, buf, kChunk)) {
+            wok = false;
+            break;
+        }
+    }
+    if (wok && fsync(wfd) != 0) wok = false;
+    close(wfd);
+    const uint64_t w_us = bench::now_us() - wt0;
+    if (!wok) {
+        free(buf);
+        unlink(path);
+        printf("[bench_fs] bulk_4m write failed\n");
+        return false;
+    }
+
+    const int rfd = open(path, O_RDONLY);
+    if (rfd < 0) {
+        free(buf);
+        unlink(path);
+        return false;
+    }
+    const uint64_t rt0 = bench::now_us();
+    bool rok = true;
+    for (uint32_t c = 0; c < kChunks; ++c) {
+        if (!bench::read_all(rfd, buf, kChunk) ||
+            buf[0] != static_cast<uint8_t>(c) ||
+            buf[kChunk - 1] != static_cast<uint8_t>(c ^ 0xA5u)) {
+            rok = false;
+            break;
+        }
+    }
+    close(rfd);
+    const uint64_t r_us = bench::now_us() - rt0;
+    free(buf);
+    unlink(path);
+
+    uint64_t wm_i = 0, rm_i = 0;
+    uint32_t wm_d = 0, rm_d = 0;
+    format_mibs(kTotal, w_us, wm_i, wm_d);
+    format_mibs(kTotal, r_us, rm_i, rm_d);
+    printf("[bench_fs] bulk_4m_256k: write_sync_ms=%llu (%llu.%u MiB/s) read_ms=%llu (%llu.%u MiB/s) ok=%d\n",
+           static_cast<unsigned long long>(w_us / 1000ULL),
+           static_cast<unsigned long long>(wm_i), wm_d,
+           static_cast<unsigned long long>(r_us / 1000ULL),
+           static_cast<unsigned long long>(rm_i), rm_d,
+           rok ? 1 : 0);
+    return rok;
+}
+
 bool bench_hot_cache(const char* dir) {
     char path[96]{};
     snprintf(path, sizeof(path), "%s/bf_hot.bin", dir);
@@ -342,10 +413,11 @@ extern "C" int main(int argc, char** argv) {
     const char* dir = pick_target_dir(argc, argv);
     printf("[bench_fs] start dir=%s cpus=%u\n", dir, bench::cpu_count());
     const bool ok1 = bench_seq_io(dir);
+    const bool ok1b = bench_bulk_4m(dir);
     const bool ok2 = bench_hot_cache(dir);
     const bool ok3 = bench_metadata_churn(dir);
     const bool ok4 = bench_concurrent_fs(dir);
-    const bool pass = ok1 && ok2 && ok3 && ok4;
+    const bool pass = ok1 && ok1b && ok2 && ok3 && ok4;
     printf("[bench_fs] %s\n", pass ? "PASS" : "FAIL");
     return pass ? 0 : 1;
 }

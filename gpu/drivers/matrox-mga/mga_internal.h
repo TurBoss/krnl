@@ -7,9 +7,11 @@
 #include "common/klog.h"
 #include "drivers/common/agp.h"
 #include "drivers/common/edid.h"
+#include "drivers/common/mode.h"
 #include "drivers/common/gpu_util.h"
 #include "drivers/common/x86_simd.h"
 #include "drivers/fb_drv.h"
+#include "drivers/matrox-mga/mga_pll.h"
 #include "drivers/matrox-mga/mmio.h"
 #include "drivers/matrox-mga/state.h"
 
@@ -96,7 +98,10 @@ constexpr uintptr_t kMgaFifoStatus  = 0x1E10; // Low 8 bits = free FIFO slots
 constexpr uintptr_t kMgaStatus      = 0x1E14; // Bit 0 = SOFTRAPEN, Bit 16 = DWGENGSTS, Bit 17 = ENDPRDMASTS
 constexpr uintptr_t kMgaIClear      = 0x1E18; // Interrupt clear register
 constexpr uintptr_t kMgaIEn         = 0x1E1C; // Interrupt enable register
+constexpr uintptr_t kMgaVCount      = 0x1E20; // line the display scans
+constexpr uintptr_t kMgaSeRev       = 0x1E24; // G200SE: unique revision
 constexpr uintptr_t kMgaRst         = 0x1E40; // Soft reset register
+constexpr uintptr_t kMgaMemCtl      = 0x2E08; // G200ER: memory control, bit 21 resets the tag FIFO
 constexpr uintptr_t kMgaOpMode      = 0x1E54; // Operating Mode / Endian Swapper
 constexpr uintptr_t kMgaPrimAddress = 0x1E58; // Primary DMA start physical address
 constexpr uintptr_t kMgaPrimEnd     = 0x1E5C; // Primary DMA end physical address (triggers fetch)
@@ -188,10 +193,16 @@ constexpr uint8_t   kDacXZoomCtrl   = 0x38;
 constexpr uint8_t   kDacXSyncCtrl   = 0x8B; // G450 and G550
 constexpr uint8_t   kDacXDispCtrl   = 0x8A; // G450/G550 DualHead DAC2 routing (bits 3:2)
 constexpr uint8_t   kDacXGenIoCtrl  = 0x2A; // GPIO direction control (1=output, 0=input/high-Z)
-constexpr uint8_t   kDacXGenIoData  = 0x2B; // GPIO data register (bit 1=DDC1 SCL, bit 3=DDC1 SDA)
-constexpr uint8_t   kMgaDdcSclBit   = 1u << 1;
-constexpr uint8_t   kMgaDdcSdaBit   = 1u << 3;
-constexpr uint8_t   kMgaDdcMask     = kMgaDdcSclBit | kMgaDdcSdaBit;
+constexpr uint8_t   kDacXGenIoData  = 0x2B; // GPIO data register (G200-G550: bit 1 DDC data, bit 3 DDC clock)
+constexpr uint8_t   kMgaDdcSdaBit   = 1u << 1; // Linux mgag200, matroxfb and the X driver agree
+constexpr uint8_t   kMgaDdcSclBit   = 1u << 3;
+constexpr uint8_t   kDacXSpareReg   = 0x00; // server chips: BMC scan request mask (bit 7) and status
+constexpr uint8_t   kDacXGenIoCtrl2 = 0x29;
+constexpr uint8_t   kDacXRemHeadCtl = 0x30; // clock of the BMC's remote head
+constexpr uint8_t   kDacXRemHeadCtl2 = 0x31;
+constexpr uint8_t   kDacXSrvPll0    = 0xB6; // pixel PLL of the server chips but G200SE, order by chip
+constexpr uint8_t   kDacXSrvPll1    = 0xB7;
+constexpr uint8_t   kDacXSrvPll2    = 0xB8;
 constexpr uint8_t   kDacXPixPllCM   = 0x4C;
 constexpr uint8_t   kDacXPixPllCN   = 0x4D;
 constexpr uint8_t   kDacXPixPllCP   = 0x4E;
@@ -257,6 +268,20 @@ constexpr uint32_t kDwgShiftZero    = 0x00004000u;
 constexpr uint32_t kDwgReplace      = 0x000C0000u;
 constexpr uint32_t kDwgBfCol        = 0x04000000u;
 constexpr uint32_t kDwgBMonoWf      = 0x08000000u;
+
+// G200 server chips: display for a BMC and the 2D engine (Linux mgag200 device_info and init values)
+struct MgaServerChip {
+    uint16_t device;
+    const char* name;
+    MgaPll pll;
+    uint8_t vref, pixclk, misc, keep; // DAC defaults, keep: which of them the chip leaves alone
+    uint32_t option, option2;         // PCI OPTION and OPTION2, none if both are 0
+    uint32_t vram_reserve;            // left out of a BAR of 16 MiB or more by the memory probe
+    uint16_t max_h, max_v;
+    uint32_t max_bw;                  // of the scanout in 0.01 MiB/s, 0: no limit
+    uint8_t ddc_sda, ddc_scl;
+    bool sync_bmc, no_depth24;
+};
 
 struct MgaDev {
     FbDev     base;
@@ -342,6 +367,18 @@ struct MgaDev {
     const pipe::State* prep_st = nullptr;
     uint32_t  prep_gen = 0;
     bool      prep_fill = false, prep_warp = false, prep_ok = false, prep_failed = false;
+
+    uint8_t   ddc_sda = kMgaDdcSdaBit, ddc_scl = kMgaDdcSclBit;
+    uint32_t  pll_ref = 27050u;   // kHz of the G200 pixel PLL
+    uint32_t  opmode_swap = 0u;   // OPMODE byte swapping of the screen, big-endian hosts only
+    // Server chips
+    const MgaServerChip* srv = nullptr;
+    MgaPll    pll = MgaPll::kG200;
+    uint32_t  srv_rev = 0u;       // G200SE unique revision
+    uint32_t  max_h = 2048u, max_v = 2048u, max_bw = 0u;
+    bool      no_startadd = false; // the display only starts at offset 0
+    modes::EdidInfo edid;
+    modes::ModeTiming mode;
 };
 
 constexpr uint32_t kMgaOrgSystem = 1u;       // SRCORG and DSTORG: system memory over PCI
@@ -419,6 +456,23 @@ void mga_crtc2_disable(MgaDev* m);
 bool mga_crtc2_set_scanout(MgaDev* m, uint32_t vram_off);
 bool mga_crtc2_set_mode(MgaDev* m, uint32_t width, uint32_t height, uint32_t vram_off, bool clone);
 bool mga_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp);
+void mga_crtc_regs(uintptr_t mmio, uint32_t hdisplay, uint32_t hsync_start, uint32_t hsync_end, uint32_t htotal, uint32_t vdisplay,
+                   uint32_t vsync_start, uint32_t vsync_end, uint32_t vtotal, bool vidrst);
+void mga_set_startadd(uintptr_t mmio, uint32_t vram_off);
+uint32_t mga_lut(uint32_t depth, uint32_t i);
+uint32_t mga_maccess(uint32_t cpp);
+uint32_t mga_g200_ref_khz(uintptr_t mmio);
+const MgaServerChip* mga_srv_chip(uint16_t device);
+bool mga_srv_init(MgaDev* m, size_t bar_bytes);
+bool mga_srv_attach(MgaDev* m, size_t bar_bytes);
+FbDev* mga_srv_probe(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const MgaServerChip* chip);
+bool mga_srv_mode_ok(const MgaDev* m, const modes::ModeTiming& t, uint32_t depth);
+bool mga_srv_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth);
+bool mga_srv_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
+void mga_srv_get_modes(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out);
+void mga_bmc_stop(MgaDev* m);
+void mga_bmc_start(MgaDev* m);
+size_t mga_srv_probe_vram(volatile void* fb, size_t size);
 void mga_draw_sync(MgaDev* m);
 void mga_set_clip(MgaDev* m, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint32_t pitch_px, uint32_t dst_add);
 uint32_t mga_storm_org(const MgaDev* m, uint32_t off, uint32_t cpp);
@@ -486,6 +540,7 @@ size_t mga_probe_vram_bytes(abi::IoRing& ring, volatile uint32_t* fb, size_t max
 void mga_dma_begin(MgaDev* m);
 int32_t mga_dma_keep(MgaDev* m, bool keep);
 void mga_take_over(MgaDev* m);
+bool mga_cfg_write(abi::IoRing* ring, uint32_t bdf, uint32_t off, uint32_t value, uint32_t mask);
 void mga_hw_status(FbDev* self, gpu::Vec<char>& out);
 bool mga_hw_set(FbDev* self, const char* key, size_t len, uint32_t value);
 void mga_agp_probe(MgaDev* m, const abi::PciDevInfo& pinfo);

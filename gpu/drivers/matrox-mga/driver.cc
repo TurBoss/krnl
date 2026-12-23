@@ -313,11 +313,11 @@ void mga_init_2d(MgaDev* m) {
     w32(mmio, kMgaPlnWt, 0xFFFFFFFFu);
     w32(mmio, kMgaSrcOrg, 0u);
     w32(mmio, kMgaDstOrg, 0u);
-    w32(mmio, kMgaOpMode, m->dma_enabled ? 0x00000000u : 0x00000004u); // DMAMOD=GENERAL when primary DMA active
+    w32(mmio, kMgaOpMode, m->opmode_swap | (m->dma_enabled ? 0x00000000u : 0x00000004u)); // DMAMOD=GENERAL when primary DMA active
     w32(mmio, kMgaCxBndry, (max_x << 16) | 0u);
     w32(mmio, kMgaYTop, 0u);
     w32(mmio, kMgaYBot, max_y);
-    w32(mmio, kMgaMAccess, 0x00000002u); // 32-bpp (PW32)
+    w32(mmio, kMgaMAccess, mga_maccess(m->base.bpp / 8u));
     w32(mmio, kMgaFogCol, 0u);
     w32(mmio, kMgaWFlag, 0u);
     if (mga_is_g400(m)) {
@@ -365,13 +365,15 @@ void mga_init_2d(MgaDev* m) {
 
 // --- I2C Bit-Banged DDC2B / VESA EDID Probing (MGA1064 XGENIOCTRL/XGENIODATA) ---
 void mga_ddc_set(void* ctx, bool sda_hi, bool scl_hi) {
-    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
-    // Open-drain I2C: keep XGENIODATA DDC bits 0; XGENIOCTRL=1 drives low, 0 releases high.
-    const uint8_t data = static_cast<uint8_t>(r_dac(mmio, kDacXGenIoData) & ~kMgaDdcMask);
+    const auto* m = static_cast<const MgaDev*>(ctx);
+    const uintptr_t mmio = m->mmio;
+    const uint8_t mask = m->ddc_sda | m->ddc_scl;
+    // Open-drain I2C: keep XGENIODATA DDC bits 0; XGENIOCTRL=1 drives low, 0 releases high. The other pins stay as they are.
+    const uint8_t data = static_cast<uint8_t>(r_dac(mmio, kDacXGenIoData) & ~mask);
     w_dac(mmio, kDacXGenIoData, data);
-    uint8_t ctrl = static_cast<uint8_t>(r_dac(mmio, kDacXGenIoCtrl) & ~kMgaDdcMask);
-    if (!sda_hi) ctrl |= kMgaDdcSdaBit;
-    if (!scl_hi) ctrl |= kMgaDdcSclBit;
+    uint8_t ctrl = static_cast<uint8_t>(r_dac(mmio, kDacXGenIoCtrl) & ~mask);
+    if (!sda_hi) ctrl |= m->ddc_sda;
+    if (!scl_hi) ctrl |= m->ddc_scl;
     w_dac(mmio, kDacXGenIoCtrl, ctrl);
 }
 
@@ -501,6 +503,14 @@ void mga_agp_probe(MgaDev* m, const abi::PciDevInfo& pinfo) {
     }
 }
 
+bool mga_cfg_write(abi::IoRing* ring, uint32_t bdf, uint32_t off, uint32_t value, uint32_t mask) {
+    abi::PciCfgWrite w{value, mask};
+    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&w), sizeof(w), abi::kDevMapPciCfgWrite, 139);
+    sqe.aux[0] = bdf;
+    sqe.aux[1] = off;
+    return usr::ring_call(*ring, sqe) == 0;
+}
+
 // Configure AGP rate (1x/2x/4x) and GART aperture once a chipset AGP bridge provides aper_pa/aper_size.
 [[maybe_unused]] bool mga_agp_configure(MgaDev* m, uint32_t aper_pa, uint32_t aper_size, uint8_t rate, bool sba) {
     if (!m->agp_capable || !m->ring || aper_pa == 0u || aper_size < 4u * 1024u * 1024u) return false;
@@ -559,6 +569,7 @@ using namespace mga;
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     // BAR0 = framebuffer aperture, BAR1 = 16 KiB control registers (1064SG/2164W/G-series).
     if (abi::pci_bar_va(pinfo, 0) == 0 || abi::pci_bar_va(pinfo, 1) == 0) return nullptr;
+    if (const MgaServerChip* srv = mga_srv_chip(pinfo.device)) return mga_srv_probe(ring, pinfo, srv);
 
     MgaDev& m = g_mga;
     m = MgaDev{};
@@ -591,6 +602,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
                     (m.device_id == abi::kPciDevMatroxG400 && m.pci_rev >= 0x80u);
 
     mga_take_over(&m);
+    if (m.chipset == MgaChipset::kG200) m.pll_ref = mga_g200_ref_khz(m.mmio);
     mga_agp_probe(&m, pinfo);
 
     // Claim PCI IRQ for MGA_SOFTRAP DMA fence completion (falls back gracefully to MMIO polling).
@@ -692,7 +704,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     uint32_t pref_w = 1024u, pref_h = 768u;
     if (!mga_is_storm(&m)) {
         i2c::BitBang ddc;
-        edid_ddc_init(ddc, &kMgaDdcOps, reinterpret_cast<void*>(m.mmio), "mga DDC");
+        edid_ddc_init(ddc, &kMgaDdcOps, &m, "mga DDC");
         static EdidModeInfo s_mga_edid{};
         s_mga_edid = EdidModeInfo{};
         if (edid_read(ddc.ad, &s_mga_edid)) {

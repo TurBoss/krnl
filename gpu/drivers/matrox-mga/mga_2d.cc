@@ -53,12 +53,22 @@ void mga_end(MgaDev* m, uint32_t planes, uint32_t org) {
     if (org) mga_emit(m, kMgaYDstOrg, 0u);
 }
 
+// MACCESS pwidth of a pixel size: PW8, PW16, PW24, PW32
+uint32_t mga_maccess(uint32_t cpp) { return cpp == 1 ? 0u : cpp == 2 ? 1u : cpp == 3 ? 3u : 2u; }
+
+// A colour of the screen's format for FCOL and BCOL, replicated over the register as the X driver does (REPLICATE_*)
+static uint32_t screen_pixel(const FbDev* self, uint32_t v) {
+    if (self->bpp == 8u) return (v & 0xFFu) * 0x01010101u;
+    if (self->bpp == 16u) return (v & 0xFFFFu) * 0x00010001u;
+    return self->bpp == 24u ? (v & 0x00FFFFFFu) | v << 24 : v & 0x00FFFFFFu;
+}
+
 void mga_fill(MgaDev* m, uint32_t off, uint32_t pitch, uint32_t cpp, const pipe::Rect& r, uint32_t pixel, uint32_t planes) {
     if (!planes) return;
     mga_warp_suspend(m);
     const uint32_t org = mga_storm_org(m, off, cpp);
     mga_set_clip(m, 0, 0, r.x + r.w, r.y + r.h, pitch, org);
-    mga_set_reg(m, m->last_maccess, kMgaMAccess, cpp == 2 ? 1u : 2u);
+    mga_set_reg(m, m->last_maccess, kMgaMAccess, mga_maccess(cpp));
     mga_set_reg(m, m->last_pitch, kMgaPitch, pitch);
     mga_set_reg(m, m->last_dst_off, kMgaDstOrg, off);
     mga_set_reg(m, m->last_dwgctl, kMgaDwgCtl, kDwgTrap | kDwgSolid | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace);
@@ -78,7 +88,7 @@ void mga_copy(MgaDev* m, uint32_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy
     const uint32_t org = mga_storm_org(m, dst, cpp);
     mga_warp_suspend(m);
     mga_set_clip(m, 0, 0, dx + w, dy + h, dpitch, org);
-    mga_set_reg(m, m->last_maccess, kMgaMAccess, cpp == 2 ? 1u : 2u);
+    mga_set_reg(m, m->last_maccess, kMgaMAccess, mga_maccess(cpp));
     mga_set_reg(m, m->last_pitch, kMgaPitch, dpitch);
     mga_set_reg(m, m->last_src_off, kMgaSrcOrg, src);
     mga_set_reg(m, m->last_dst_off, kMgaDstOrg, dst);
@@ -184,10 +194,11 @@ bool mga_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     if (pitch_px == 0 || pitch_px > 4096u || x > pitch_px || w > pitch_px - x || y > 4095u || h > 4095u - y) {
         return false;
     }
-    if (static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(y + h) * pitch_px * 4u > m->base.vram_bytes) {
+    const uint32_t cpp = self->bpp / 8u;
+    if (static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(y + h) * pitch_px * cpp > m->base.vram_bytes) {
         return false;
     }
-    mga_fill(m, dst_vram_off, pitch_px, 4u, {x, y, w, h}, rgb & 0x00FFFFFFu, ~0u);
+    mga_fill(m, dst_vram_off, pitch_px, cpp, {x, y, w, h}, screen_pixel(self, rgb), ~0u);
     if (m->dma_enabled) mga_dma_kick(m);
     return true;
 }
@@ -201,11 +212,12 @@ bool mga_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
         dy > 4095u || h > 4095u - dy || sy > 4095u || h > 4095u - sy) {
         return false;
     }
-    if (static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(dy + h) * pitch_px * 4u > m->base.vram_bytes ||
-        static_cast<uint64_t>(src_vram_off) + static_cast<uint64_t>(sy + h) * pitch_px * 4u > m->base.vram_bytes) {
+    const uint32_t cpp = self->bpp / 8u;
+    if (static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(dy + h) * pitch_px * cpp > m->base.vram_bytes ||
+        static_cast<uint64_t>(src_vram_off) + static_cast<uint64_t>(sy + h) * pitch_px * cpp > m->base.vram_bytes) {
         return false;
     }
-    mga_copy(m, dst_vram_off, pitch_px, dx, dy, src_vram_off, pitch_px, sx, sy, w, h, 4u);
+    mga_copy(m, dst_vram_off, pitch_px, dx, dy, src_vram_off, pitch_px, sx, sy, w, h, cpp);
     if (m->dma_enabled) mga_dma_kick(m);
     return true;
 }
@@ -217,7 +229,8 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     auto* m = reinterpret_cast<MgaDev*>(self);
     if (!bits || w == 0 || h == 0 || (w & 7u) != 0u || pitch_px == 0 || pitch_px > 4096u) return false;
     if (x > m->base.width || w > m->base.width - x || y > m->base.height || h > m->base.height - y) return false;
-    if (static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(y + h) * pitch_px * 4u > m->base.vram_bytes) {
+    const uint32_t cpp = self->bpp / 8u;
+    if (static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(y + h) * pitch_px * cpp > m->base.vram_bytes) {
         return false;
     }
     const size_t row_bytes = w / 8u;
@@ -225,7 +238,7 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     if (bits_len < need_bytes) return false;
 
     // Bus-master DMA path: expand 1bpp into cached DMA staging and copy via bus-master BITBLT (no idle drain or MMIO ILOAD).
-    if (m->dma_enabled && !mga_is_storm(m) && !(dst_vram_off & 31u) && (pitch_px & 31u) == 0u &&
+    if (m->dma_enabled && cpp == 4u && !mga_is_storm(m) && !(dst_vram_off & 31u) && (pitch_px & 31u) == 0u &&
         x + w < 4096u && y + h < 4096u) {
         const uint32_t spitch = (w + 31u) & ~31u, sbytes = spitch * 4u;
         if (sbytes + kMgaSysAlign + kMgaVtxAlign <= m->vtx_bytes) {
@@ -265,7 +278,7 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     }
 
     // Fallback: drain any in-flight primary DMA before switching OPMODE to ILOAD.
-    const uint32_t org = mga_storm_org(m, dst_vram_off, 4u);
+    const uint32_t org = mga_storm_org(m, dst_vram_off, cpp);
     mga_warp_suspend(m);
     mga_set_clip(m, 0, 0, x + w, y + h, pitch_px, org);
     mga_wait_idle(self);
@@ -277,14 +290,14 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
 
     // Hardware 1-bpp monochrome expansion via ILOAD (32x less PCI bus traffic than 32-bpp writes).
     mga_fifo(mmio, 11);
-    w32(mmio, kMgaMAccess, 0x00000002u);
+    w32(mmio, kMgaMAccess, mga_maccess(cpp));
     w32(mmio, kMgaPitch, pitch_px);
     w32(mmio, kMgaDstOrg, dst_vram_off);
     w32(mmio, kMgaYDstOrg, org);
     w32(mmio, kMgaDwgCtl, kDwgILoad | kDwgSgnZero | kDwgShiftZero |
                           kDwgBMonoWf | kDwgLinear | kDwgReplace);
-    w32(mmio, kMgaFCol, fg_rgb & 0x00FFFFFFu);
-    w32(mmio, kMgaBCol, bg_rgb & 0x00FFFFFFu);
+    w32(mmio, kMgaFCol, screen_pixel(self, fg_rgb));
+    w32(mmio, kMgaBCol, screen_pixel(self, bg_rgb));
     w32(mmio, kMgaFxBndry, ((x + w - 1u) << 16) | (x & 0xFFFFu));
     w32(mmio, kMgaAr0, h * w - 1u);
     w32(mmio, kMgaAr3, 0u);

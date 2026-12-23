@@ -2778,8 +2778,9 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         return 0;
     }
     if (fd.kind == FdKind::kDevZero) {
-        static const uint8_t kZeros[256]{};
-        size_t rem = (sqe.len > g_boot->page_size) ? g_boot->page_size : sqe.len;
+        static const uint8_t kZeros[4096]{};
+        constexpr size_t kMaxZeroRead = 262144u;
+        size_t rem = (sqe.len > kMaxZeroRead) ? kMaxZeroRead : sqe.len;
         if ((sqe.flags & abi::kSqeFlagShm) != 0) {
             const uint32_t shm_id = static_cast<uint32_t>(sqe.aux[0]);
             if (!validate_shm_range(shm_id, sqe.offset, static_cast<uint32_t>(rem))) return abi::kErrInval;
