@@ -2471,7 +2471,7 @@ SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display imp
 SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS))
 
 SUN_FFB_OBJS := $(patsubst %,$(USER_DIR)/fb_sun_ffb_%.o,driver ffb_2d ffb_display ffb_3d ffb_fog afb)
-QCOM_ADRENO_SRCS := chip hfi rpmh mmu gmu
+QCOM_ADRENO_SRCS := driver chip hfi rpmh mmu gmu
 QCOM_ADRENO_OBJS := $(patsubst %,$(USER_DIR)/fb_qcom_adreno_%.o,$(QCOM_ADRENO_SRCS))
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
@@ -2855,7 +2855,7 @@ $(USER_DIR)/fb_3dfx_%.o: gpu/drivers/3dfx-voodoo/%.cc $(VOODOO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-QCOM_ADRENO_HDRS := $(wildcard gpu/drivers/qcom-adreno/*.h) $(ABI_HDRS) user/common/vec.h user/common/hwio.h
+QCOM_ADRENO_HDRS := $(wildcard gpu/drivers/qcom-adreno/*.h) $(FB_DRV_H) $(ABI_HDRS) user/common/vec.h user/common/hwio.h user/common/klog.h
 $(USER_DIR)/fb_qcom_adreno_%.o: gpu/drivers/qcom-adreno/%.cc $(QCOM_ADRENO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
