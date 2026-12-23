@@ -51,6 +51,7 @@ struct Rig {
     uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
     uint32_t alpha_bits = 8;    // precision in which the card compares alpha with the alpha test reference
     uint32_t vertex_color_bits = 0; // of the vertex colours the card interpolates, e.g. of clipped vertices; 0: exact
+    uint32_t fog_bits = 0;      // precision of the card's fog factor, half a step of it allowed in fogged pictures; 0: exact
     // where the windows' depth, the textures and a second surface of copies go, within the memory the card addresses
     uint32_t depth_at = kDepthAt, tex_at = kTexAt, second_at = 12 << 20;
     float subpixel = 8;         // steps of a pixel in vertex positions
@@ -785,7 +786,8 @@ void test_pictures(uint32_t rounds) {
         const std::vector<uint32_t>& hz = g_rig.depth_readable ? hz_card : sz;
         uint64_t differ = 0, drawn = 0;
         uint32_t worst = 0, at = 0;
-        const uint32_t tol = static_cast<uint32_t>((c16 ? 18 : 3) * (logic ? 1 : scale) + (units ? 2 : 0) + slack) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
+        const uint32_t fog_tol = f->fog != abi::PipeFog::kOff && g_rig.fog_bits ? static_cast<uint32_t>(std::ceil(127.5f / static_cast<float>((1u << g_rig.fog_bits) - 1))) : 0;
+        const uint32_t tol = static_cast<uint32_t>((c16 ? 18 : 3) * (logic ? 1 : scale) + (units ? 2 : 0) + slack + fog_tol) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
         double band = 0; // pixels along the edges, within the window
         for (uint32_t i = 0; i < tri.b.verts && g_rig.edge_band > 0; ++i) {
             const float* p = &tri.data[size_t{i} * tri.b.stride];
