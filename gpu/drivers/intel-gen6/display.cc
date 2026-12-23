@@ -120,22 +120,6 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
 
 bool set_mode_hook(FbDev* self, uint32_t w, uint32_t h, uint32_t bpp) { return bpp == 32 && show_size(dev(self), w, h); }
 
-void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
-    static constexpr uint16_t kSizes[][2] = {{1920, 1440}, {1920, 1200}, {1920, 1080}, {1600, 1200}, {1600, 900}, {1440, 960},
-                                             {1280, 1024}, {1280, 960}, {1280, 800}, {1280, 720}, {1080, 720}, {1024, 768}, {800, 600}, {640, 480}};
-    const Display& s = dev(self).disp;
-    abi::DrmModeInfo m{};
-    m.width = s.width, m.height = s.height, m.refresh_hz = s.refresh;
-    m.flags = abi::kDrmModeFlagPreferred;
-    (void)out.push(m);
-    m.flags = 0;
-    for (const auto& z : kSizes) {
-        if (!s.can_scale || z[0] > s.width || z[1] > s.height || (z[0] == s.width && z[1] == s.height)) continue;
-        m.width = z[0], m.height = z[1];
-        (void)out.push(m);
-    }
-}
-
 // 0: not known. Sandy Bridge drives a panel on its own port or else the link to the PCH, which has one clock.
 uint32_t link_khz(const Device& d) {
     static constexpr uint32_t kLinkKhz[] = {540000, 270000, 162000};
@@ -244,6 +228,8 @@ bool display_make_linear(Device& d, uint32_t fb) {
     }
     fences_clear(d);
     read_timing(d);
+    outputs_detect(d);
+    outputs_hooks(d);
     flips_and_cursor(d);
     if (!tiled) return true;
     for (uint32_t i = 0; i < words; ++i) d.pixels[i] = image[i];
@@ -338,8 +324,9 @@ bool display_init(Device& d) {
     fences_clear(d);
     flips_and_cursor(d);
     if (!show_size(d, s.width, s.height) && !show_size(d, d.width, d.height)) return d.fail("display: no mode fits");
+    outputs_detect(d);
+    outputs_hooks(d);
     d.hw_set_mode = set_mode_hook;
-    d.hw_get_modes = get_modes_hook;
     return true;
 }
 

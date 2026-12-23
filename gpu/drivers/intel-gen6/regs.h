@@ -111,6 +111,12 @@ inline constexpr uint32_t kPfWinPos = 0x68070, kPfWinSize = 0x68074, kPfCtl = 0x
 inline constexpr uint32_t kPfEnable = 1u << 31, kPfMedium = 1u << 23;
 inline constexpr uint32_t kDpfcCtl = 0x43208, kDpfcStride = 0x40, kDpfcEnable = 1u << 31;
 inline constexpr uint32_t kIpsCtl = 0x43408, kIpsEnable = 1u << 31;
+// PCH ports (CPT/PPT): enable bit 31, transcoder select 30:29, strap "port detected" bit 2 (LVDS: bit 1)
+inline constexpr uint32_t kPchDac = 0xe1100, kPchHdmiB = 0xe1140, kPchHdmiC = 0xe1150, kPchHdmiD = 0xe1160, kPchLvds = 0xe1180;
+inline constexpr uint32_t kPortDetected = 1u << 2, kLvdsDetected = 1u << 1;
+inline constexpr uint32_t kTransDpCtl = 0xe0300; // bit 31 output enable, 30:29 port B, C, D or none
+// Lynx Point fuse straps of the DDIs and the analog port
+inline constexpr uint32_t kSfuseStrap = 0xc2014, kStrapCrtDisabled = 1u << 6, kStrapDdiB = 1u << 2, kStrapDdiC = 1u << 1, kStrapDdiD = 1u << 0;
 inline constexpr uint32_t kPowerWellBios = 0x45400, kPowerWellDriver = 0x45404, kPowerWellOn = 1u << 30;
 
 } // namespace fb::gen6::reg
