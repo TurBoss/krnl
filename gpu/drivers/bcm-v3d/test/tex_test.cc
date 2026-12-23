@@ -53,6 +53,15 @@ static void test_records() {
         CHECK((p.get(base + 64, 32) & ~7u) == 0x223458 && (p.get(base + 128, 32) & ~7u) == 0x323460);
         CHECK(p.get(rec::shader_state_bytes(ver) * 8, 32) == 0);
     }
+    // 7.1.10 layout: base vertex and draw index flags per stage, the rest moves up
+    rec::ShaderState s;
+    s.cs.draw_index = true, s.vs.vertex_id = true, s.fs_writes_z = true, s.never_defer_fep_z = true, s.varyings = 7;
+    uint8_t d[64] = {};
+    CHECK(rec::has_draw_index(71, 10) && !rec::has_draw_index(71, 6) && !rec::has_draw_index(42, 20));
+    rec::shader_state(d, 71, s, true);
+    const cl::Bits q{d};
+    CHECK(q.get(6, 1) == 1 && q.get(7, 1) == 1 && q.get(12, 1) == 1 && q.get(23, 1) == 1 && q.get(24, 8) == 7);
+    CHECK(q.get(2, 4) == 0 && q.get(8, 4) == 0 && q.get(1, 1) == 1);
     rec::Attr a;
     CHECK(rec::attr_format(abi::PipeFmt::kR8G8B8A8Unorm, a) && a.size == 4 && a.type == rec::kByte && a.normalized);
     a.addr = 0x1000, a.stride = 16, a.max_index = 99, a.vs_reads = 4, a.cs_reads = 1;

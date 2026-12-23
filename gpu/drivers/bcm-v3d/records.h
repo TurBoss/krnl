@@ -12,7 +12,9 @@ namespace fb::v3d::rec {
 
 constexpr uint32_t shader_state_bytes(uint32_t ver) { return ver >= 71 ? 32u : 36u; }
 constexpr uint32_t kAttrBytes = 16;
-constexpr uint32_t kShaderStateAlign = 32; // the address field of GL Shader State starts at bit 5
+constexpr uint32_t kShaderStateAlign = 32;
+// 7.1.10 (BCM2712 D0) and newer shuffle the flags for base vertex and draw index (Mesa v3d_device_has_draw_index)
+constexpr bool has_draw_index(uint32_t ver, uint32_t rev) { return ver > 71 || (ver == 71 && rev >= 10); } // the address field of GL Shader State starts at bit 5
 
 struct Stage {
     uint32_t code = 0, uniforms = 0; // GPU addresses; code 8-byte aligned
@@ -21,6 +23,7 @@ struct Stage {
     uint32_t in_seg = 0, out_seg = 0, min_in = 1, min_out = 0;
     bool separate_vpm = false; // 4.2: input and output VPM blocks
     bool vertex_id = false, instance_id = false, base_instance = false;
+    bool base_vertex = false, draw_index = false; // records with draw index only
 };
 
 struct ShaderState {
@@ -38,18 +41,32 @@ inline void stage_code(const cl::Bits& p, uint32_t at, const Stage& s) {
     p.addr(at + 32, s.code); // the address takes bits from at + 3 on: 8-byte aligned code
 }
 
-// The record is zeroed by the caller
-inline void shader_state(uint8_t* out, uint32_t ver, const ShaderState& r) {
+// The record is zeroed by the caller; draw_index: the layout of has_draw_index()
+inline void shader_state(uint8_t* out, uint32_t ver, const ShaderState& r, bool draw_index = false) {
     const cl::Bits p{out};
     p.put(0, 1, r.point_size), p.put(1, 1, r.clipping);
-    p.put(2, 1, r.cs.vertex_id), p.put(3, 1, r.cs.instance_id), p.put(4, 1, r.cs.base_instance);
-    p.put(5, 1, r.vs.vertex_id), p.put(6, 1, r.vs.instance_id), p.put(7, 1, r.vs.base_instance);
-    p.put(8, 1, r.fs_writes_z), p.put(9, 1, r.no_early_z);
-    if (ver < 71) p.put(10, 1, r.cs.separate_vpm), p.put(11, 1, r.vs.separate_vpm);
-    p.put(12, 1, r.centre_w), p.put(13, 1, r.sample_rate), p.put(14, 1, r.prim_id), p.put(15, 1, r.prim_id_varying);
-    p.put(16, 1, r.no_scoreboard), p.put(17, 1, r.scoreboard_first_thrsw), p.put(18, 1, r.no_implicit_varyings);
-    p.put(19, 1, r.no_prim_pack);
-    if (ver >= 71) p.put(20, 1, r.never_defer_fep_z);
+    if (draw_index) {
+        const Stage* st[2] = {&r.cs, &r.vs};
+        for (uint32_t i = 0; i < 2; ++i) {
+            const uint32_t at = 2 + 5 * i;
+            p.put(at, 1, st[i]->vertex_id), p.put(at + 1, 1, st[i]->instance_id);
+            p.put(at + 2, 1, st[i]->base_instance), p.put(at + 3, 1, st[i]->base_vertex);
+            p.put(at + 4, 1, st[i]->draw_index);
+        }
+        p.put(12, 1, r.fs_writes_z), p.put(13, 1, r.no_early_z), p.put(15, 1, r.centre_w);
+        p.put(16, 1, r.sample_rate), p.put(17, 1, r.prim_id), p.put(18, 1, r.prim_id_varying);
+        p.put(19, 1, r.no_scoreboard), p.put(20, 1, r.scoreboard_first_thrsw), p.put(21, 1, r.no_implicit_varyings);
+        p.put(22, 1, r.no_prim_pack), p.put(23, 1, r.never_defer_fep_z);
+    } else {
+        p.put(2, 1, r.cs.vertex_id), p.put(3, 1, r.cs.instance_id), p.put(4, 1, r.cs.base_instance);
+        p.put(5, 1, r.vs.vertex_id), p.put(6, 1, r.vs.instance_id), p.put(7, 1, r.vs.base_instance);
+        p.put(8, 1, r.fs_writes_z), p.put(9, 1, r.no_early_z);
+        if (ver < 71) p.put(10, 1, r.cs.separate_vpm), p.put(11, 1, r.vs.separate_vpm);
+        p.put(12, 1, r.centre_w), p.put(13, 1, r.sample_rate), p.put(14, 1, r.prim_id), p.put(15, 1, r.prim_id_varying);
+        p.put(16, 1, r.no_scoreboard), p.put(17, 1, r.scoreboard_first_thrsw), p.put(18, 1, r.no_implicit_varyings);
+        p.put(19, 1, r.no_prim_pack);
+        if (ver >= 71) p.put(20, 1, r.never_defer_fep_z);
+    }
     p.put(24, 8, r.varyings);
     p.put(32, 4, r.cs.out_seg), p.put(36, 4, r.cs.min_out), p.put(40, 4, r.cs.in_seg), p.put(44, 4, r.cs.min_in - 1);
     p.put(48, 4, r.vs.out_seg), p.put(52, 4, r.vs.min_out), p.put(56, 4, r.vs.in_seg), p.put(60, 4, r.vs.min_in - 1);
