@@ -19,4 +19,14 @@ struct SklWrpll {
 // false: no divider meets +1% / -6% of a central frequency
 bool skl_wrpll(uint32_t symbol_khz, SklWrpll& out);
 
+// BDW WRPLL from the 2700 MHz LCPLL: 5 x pixel clock = 2700 MHz * n2 / (r2 * p), n2 and r2 in 7.1 format (vol 2c WRPLL_CTL)
+struct BdwWrpll {
+    uint32_t n2 = 0, r2 = 0, p = 0;
+    uint32_t ppm = 0;     // deviation from the pixel clock asked for
+    uint32_t ctl = 0;     // WRPLL_CTL with the PLL enabled
+};
+
+// false: no divider within the VCO and reference limits
+bool bdw_wrpll(uint32_t pixel_hz, BdwWrpll& out);
+
 } // namespace fb::gen8

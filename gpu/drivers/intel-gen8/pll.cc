@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "pll.h"
+#include "gen8_tables.h"
 
 namespace fb::gen8 {
 
@@ -65,6 +66,52 @@ bool skl_wrpll(uint32_t symbol_khz, SklWrpll& o) {
     const uint32_t fraction = static_cast<uint32_t>((o.dco_khz % kRefKhz << 15) / kRefKhz);
     o.cfgcr1 = 1u << 31 | fraction << 9 | integer;
     o.cfgcr2 = (o.p1 != 1 ? o.p1 << 8 | 1u << 7 : 0u) | kdiv(o.p2) << 5 | pdiv(o.p0) << 2 | central(o.central_mhz);
+    return true;
+}
+
+namespace {
+
+uint32_t wrpll_budget(uint32_t hz) {
+    for (const tables::WrpllBudget& b : tables::kWrpllBudgets)
+        if (b.hz == hz) return b.ppm;
+    return tables::kWrpllBudgetPpm;
+}
+
+} // namespace
+
+// Within the budget the largest reference times VCO wins (the most n2 / r2^2), outside it the smallest deviation
+bool bdw_wrpll(uint32_t pixel_hz, BdwWrpll& o) {
+    using u128 = unsigned __int128;
+    using namespace tables;
+    o = {};
+    const uint64_t lc = uint64_t{kWrpllLcMhz} * 1000000;
+    const uint64_t budget = wrpll_budget(pixel_hz);
+    if (!pixel_hz) return false;
+    if (uint64_t{pixel_hz} * 5 == lc) { // the LCPLL itself, without division
+        o.n2 = 2, o.r2 = 2, o.p = 1;
+    } else {
+        bool best_in = false;
+        u128 best_err = 0, best_den = 1; // deviation best_err / best_den of 5 x pixel_hz * p * r2
+        for (uint32_t r2 = 1; kWrpllRefMinMhz * r2 <= 2 * kWrpllLcMhz; ++r2) {
+            if (kWrpllRefMaxMhz * r2 <= 2 * kWrpllLcMhz) continue;
+            for (uint32_t n2 = 1; n2 * kWrpllLcMhz <= kWrpllVcoMaxMhz * r2; ++n2) {
+                if (n2 * kWrpllLcMhz <= kWrpllVcoMinMhz * r2) continue;
+                for (uint32_t p = kWrpllPMin; p <= kWrpllPMax; p += kWrpllPInc) {
+                    const u128 want = u128{pixel_hz} * 5 * p * r2, got = u128{lc} * n2;
+                    const u128 err = want > got ? want - got : got - want;
+                    const bool in = err * 1000000 <= want * budget;
+                    bool take = !o.p;
+                    if (!take && in) take = !best_in || u128{n2} * o.r2 * o.r2 > u128{o.n2} * r2 * r2;
+                    else if (!take && !best_in) take = err * best_den < best_err * want;
+                    if (take) o.n2 = n2, o.r2 = r2, o.p = p, best_in = in, best_err = err, best_den = want;
+                }
+            }
+        }
+        if (!o.p) return false;
+    }
+    const u128 want = u128{pixel_hz} * 5 * o.p * o.r2, got = u128{lc} * o.n2;
+    o.ppm = static_cast<uint32_t>((want > got ? want - got : got - want) * 1000000 / want);
+    o.ctl = 1u << 31 | 3u << 28 | o.n2 << 16 | o.p << 8 | o.r2; // enabled, LCPLL 2700 reference
     return true;
 }
 
