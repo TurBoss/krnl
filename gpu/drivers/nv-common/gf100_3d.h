@@ -97,7 +97,7 @@ inline uint32_t fmt_caps(PipeFmt f) {
     if (!P::fmt_is_texture(f)) return c;
     const TexFmt& t = tex_fmt(f);
     const bool integer = P::fmt_is_integer(f);
-    if (t.size && !integer) c |= abi::kFmtCapFilter;
+    if (t.size && !integer) c |= abi::kFmtCapFilter | (P::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
     const bool zs = t.zeta != 0;
     const bool colour = rt_code(f) != 0;
     if (zs || colour) c |= abi::kFmtCapRender | abi::kFmtCapMultisample; // uncompressed kinds of any sample count

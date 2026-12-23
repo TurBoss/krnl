@@ -227,6 +227,23 @@ void check_pipe(sim::Gpu& g, fb::FbDev* fb, const char* name) {
     CHECK(h2 != h && th.tsc.get(sw2, "FLOAT_COORD_NORMALIZATION") == th.v("TEXSAMP1_FLOAT_COORD_NORMALIZATION_FORCE_UNNORMALIZED_COORDS"),
           "%s unnormalized sampler", name);
     tb.samp.unnormalized = false;
+    // the screen format X8B8G8R8: A8B8G8R8 with red from IN_A, green IN_B, blue IN_G and alpha one
+    CHECK(fb::nv::gf100::fmt_caps(abi::PipeFmt::kX8B8G8R8Unorm) & abi::kFmtCapTexture, "%s X8B8G8R8 caps", name);
+    CHECK(!(fb::nv::gf100::fmt_caps(abi::PipeFmt::kB8G8R8Unorm) & abi::kFmtCapTexture) && !(fb::nv::gf100::fmt_caps(abi::PipeFmt::kB2G3R3Unorm) & abi::kFmtCapTexture),
+          "%s other screen formats", name);
+    {
+        P::State sx = st;
+        sx.tex[1][5].tex = tex2d(abi::PipeFmt::kX8B8G8R8Unorm, 64, 32, 1, 24u << 20);
+        CHECK(fb->pipe_draw(fb, sx, dr), "%s X8B8G8R8 draw: %s", name, d.status);
+        fb->hw_wait_idle(fb);
+        const uint32_t hx = g.rd32(c.aux.vram + fb::kep::kAuxBytes + fb::kep::kKepTexHandles + 5 * 4);
+        const std::vector<uint32_t> tx = words(g, c.txc.vram + (hx & 0xfffff) * 32, 8);
+        CHECK(th.tic.get(tx, "COMPONENT_SIZES") == th.v("TEXHEAD0_COMPONENT_SIZES_A8B8G8R8") && th.tic.get(tx, "X_SOURCE") == th.v("TEXHEAD0_X_SOURCE_IN_A") &&
+                  th.tic.get(tx, "Y_SOURCE") == th.v("TEXHEAD0_Y_SOURCE_IN_B") && th.tic.get(tx, "Z_SOURCE") == th.v("TEXHEAD0_Z_SOURCE_IN_G") &&
+                  th.tic.get(tx, "W_SOURCE") == th.v("TEXHEAD0_W_SOURCE_IN_ONE_FLOAT"),
+              "%s X8B8G8R8 TIC sources %llu %llu %llu %llu", name, (unsigned long long)th.tic.get(tx, "X_SOURCE"), (unsigned long long)th.tic.get(tx, "Y_SOURCE"),
+              (unsigned long long)th.tic.get(tx, "Z_SOURCE"), (unsigned long long)th.tic.get(tx, "W_SOURCE"));
+    }
 
     // clears, 2D blits, occlusion queries
     P::Clear cl;
