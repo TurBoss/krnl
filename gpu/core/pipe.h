@@ -34,6 +34,7 @@ inline void fmt_border(PipeFmt f, const float in[4], float out[4]) {
     for (uint32_t c = 0; c < 4; ++c) out[c] = c < n ? in[c] : c == 3 ? 1.0f : 0.0f;
 }
 bool fmt_is_texture(PipeFmt f); // usable as texture / render target
+bool fmt_texture_by_caps(PipeFmt f); // sampled and bound as image only where the pipe reports abi::kFmtCapTexture
 bool fmt_view_ok(PipeFmt image, PipeFmt view); // texels of image can be accessed as those of view
 bool fmt_has_stencil(abi::PipeFmt f);
 bool fmt_is_integer(PipeFmt f); // unnormalized integer components

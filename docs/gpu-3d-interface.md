@@ -594,6 +594,8 @@ shows `fmt=`, `depth=` and `depths=`. bochs-vbe implements all five depths (8 bp
 Colour buffers take the format of a screen depth in `DrmReq::fmt` (see `include/abi/drm.h`) and render as
 `gpu::fmt2d_color()` of it: `kB8G8R8Unorm` at 24 bpp, `kB2G3R3Unorm` at 8 bpp (the software pipe renders both; drivers
 list what they render in `kFormatCaps`). One in the screen's format flips; any other is converted when it is presented.
+The screen formats sample and bind as images only where the driver reports `kFmtCapTexture` for them, as the stencil
+view `kS8Uint` (`pipe::fmt_texture_by_caps()`); gpu-srv answers `kErrNotImpl` for them elsewhere.
 libGL creates its window buffers in the screen's format when the pipe renders it, like a GLX visual of the screen's
 depth, and reports their channel sizes in `GL_RED_BITS` and the others; else they are 32-bit and converted at present.
 `KRNL_GL_BPP=32` keeps 32 bits. `GL_DITHER` changes nothing: no depth is dithered. Vulkan swapchains keep
