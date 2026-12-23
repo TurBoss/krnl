@@ -38,6 +38,7 @@ uint32_t texel_format(PipeFmt fmt) {
     case PipeFmt::kB5G6R5Unorm: return kTf565;
     case PipeFmt::kB5G5R5A1Unorm: return kTf1555;
     case PipeFmt::kB4G4R4A4Unorm: return kTf4444;
+    case PipeFmt::kB2G3R3Unorm: return kTf332; // UNVERIFIED: mesa-remeber docs/cl-gd5465/3D-NOTES.md:235, Mesa lg_texmem.c:105
     default: return ~0u;
     }
 }

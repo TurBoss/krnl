@@ -171,7 +171,7 @@ bool build(LgDev* d, const pipe::State& st, Ctx& c) {
     bool tex_alpha = false;
     if (tx) {
         const uint32_t fmt = texel_format(tx->fmt);
-        tex_alpha = tx->fmt != PipeFmt::kB5G6R5Unorm;
+        tex_alpha = tx->fmt != PipeFmt::kB5G6R5Unorm && tx->fmt != PipeFmt::kB2G3R3Unorm;
         if (!tex_alpha && alpha == Src::kTexture) alpha = Src::kOne;
         if (!tex_alpha && alpha == Src::kModulate) alpha = Src::kPrimary;
         if (rgb == Src::kPrimary && b.enable && alpha != Src::kPrimary && alpha != Src::kOne)
@@ -692,7 +692,7 @@ void lg_pipe_caps(FbDev*, abi::PipeCaps& c) {
 
 uint32_t lg_pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
-    if (texel_format(f) != ~0u) c |= abi::kFmtCapFilter;
+    if (texel_format(f) != ~0u) c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
     if (f == PipeFmt::kB5G6R5Unorm || f == PipeFmt::kB8G8R8A8Unorm) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     return f == PipeFmt::kZ16Unorm ? c | abi::kFmtCapRender : c;
 }
