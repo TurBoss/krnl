@@ -120,6 +120,7 @@ size_t g_platform_dev_count = 0;
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
 TrapFrame32* g_current_task = nullptr;
+hal::TaskContext* g_current_ctx = nullptr;
 hal::AspaceId g_current_aspace = 0;
 uint64_t g_timer_base_us = 0;
 uint32_t g_timer_period_us = 10000u;
@@ -399,8 +400,82 @@ hal::Word ctx_get_tls(const hal::TaskContext* ctx) {
     return reinterpret_cast<const TrapFrame32*>(ctx->storage)->g[7];
 }
 
-void ctx_store(hal::TaskContext*) {}
-void ctx_load(const hal::TaskContext*) {}
+// %f0..%f31 and %fsr (132 bytes). User tasks run with PSR.EF, the kernel's own code need not.
+constexpr uint32_t kPsrEf = 0x1000u;
+alignas(16) const uint8_t g_zero_fpu[136]{};
+
+void fpu_save(uint8_t* p) {
+    uint32_t psr = 0, ef = 0;
+    asm volatile(
+        "rd %%psr, %[psr]\n"
+        "or %[psr], %[bit], %[ef]\n"
+        "wr %[ef], 0, %%psr\n"
+        "nop\n nop\n nop\n"
+        "std %%f0, [%[p] + 0]\n"
+        "std %%f2, [%[p] + 8]\n"
+        "std %%f4, [%[p] + 16]\n"
+        "std %%f6, [%[p] + 24]\n"
+        "std %%f8, [%[p] + 32]\n"
+        "std %%f10, [%[p] + 40]\n"
+        "std %%f12, [%[p] + 48]\n"
+        "std %%f14, [%[p] + 56]\n"
+        "std %%f16, [%[p] + 64]\n"
+        "std %%f18, [%[p] + 72]\n"
+        "std %%f20, [%[p] + 80]\n"
+        "std %%f22, [%[p] + 88]\n"
+        "std %%f24, [%[p] + 96]\n"
+        "std %%f26, [%[p] + 104]\n"
+        "std %%f28, [%[p] + 112]\n"
+        "std %%f30, [%[p] + 120]\n"
+        "st %%fsr, [%[p] + 128]\n"
+        "wr %[psr], 0, %%psr\n"
+        "nop\n nop\n nop\n"
+        : [psr] "=&r"(psr), [ef] "=&r"(ef)
+        : [p] "r"(p), [bit] "r"(kPsrEf)
+        : "memory");
+}
+
+void fpu_restore(const uint8_t* p) {
+    uint32_t psr = 0, ef = 0;
+    asm volatile(
+        "rd %%psr, %[psr]\n"
+        "or %[psr], %[bit], %[ef]\n"
+        "wr %[ef], 0, %%psr\n"
+        "nop\n nop\n nop\n"
+        "ldd [%[p] + 0], %%f0\n"
+        "ldd [%[p] + 8], %%f2\n"
+        "ldd [%[p] + 16], %%f4\n"
+        "ldd [%[p] + 24], %%f6\n"
+        "ldd [%[p] + 32], %%f8\n"
+        "ldd [%[p] + 40], %%f10\n"
+        "ldd [%[p] + 48], %%f12\n"
+        "ldd [%[p] + 56], %%f14\n"
+        "ldd [%[p] + 64], %%f16\n"
+        "ldd [%[p] + 72], %%f18\n"
+        "ldd [%[p] + 80], %%f20\n"
+        "ldd [%[p] + 88], %%f22\n"
+        "ldd [%[p] + 96], %%f24\n"
+        "ldd [%[p] + 104], %%f26\n"
+        "ldd [%[p] + 112], %%f28\n"
+        "ldd [%[p] + 120], %%f30\n"
+        "ld [%[p] + 128], %%fsr\n"
+        "wr %[psr], 0, %%psr\n"
+        "nop\n nop\n nop\n"
+        : [psr] "=&r"(psr), [ef] "=&r"(ef)
+        : [p] "r"(p), [bit] "r"(kPsrEf)
+        : "memory");
+}
+
+void ctx_store(hal::TaskContext* ctx) {
+    if (!ctx || g_current_ctx != ctx) return;
+    fpu_save(ctx->fpu);
+    ctx->fpu_valid = 1;
+}
+
+void ctx_load(const hal::TaskContext* ctx) {
+    if (!ctx || g_current_ctx != ctx) return;
+    fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fpu);
+}
 
 constexpr hal::RegDesc kRegs[] = {
     {"npc",  offsetof(TrapFrame32, npc),  4, hal::RegRole::kGp},
@@ -434,6 +509,10 @@ bool ctx_set_reg(hal::TaskContext* ctx, uint32_t idx, hal::Word value) {
 
 void task_grant_io(hal::TaskContext*) {}
 void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
+    const bool changed = g_current_ctx != ctx;
+    if (changed) ctx_store(g_current_ctx);
+    g_current_ctx = ctx;
+    if (changed) ctx_load(ctx);
     g_current_task = ctx ? reinterpret_cast<TrapFrame32*>(ctx->storage) : nullptr;
     if (aspace != hal::kInvalidAspace) aspace_switch(aspace);
 }
