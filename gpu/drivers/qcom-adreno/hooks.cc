@@ -140,8 +140,7 @@ bool Driver::staging(P f, uint32_t w, uint32_t h, layout::Layout& l, uint64_t& i
 }
 
 bool Driver::texel_copy(const gpu::pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
-                        uint32_t w, uint32_t h, bool to_tex, uint64_t staging_iova, const layout::Layout& sl,
-                        bool stencil_plane) {
+                        uint32_t w, uint32_t h, bool to_tex, const Rows& rows, bool stencil_plane) {
     surf::Planes p;
     if (!surf::planes(surf::shape(t), p)) return fail("no layout");
     const layout::Layout* tl = stencil_plane ? &p.stencil : &p.main;
@@ -157,13 +156,19 @@ bool Driver::texel_copy(const gpu::pipe::Texture& t, uint32_t level, uint32_t la
     }
     const uint64_t base = mem::Space::iova(t.mem.vram) + (stencil_plane ? p.stencil_offset : 0);
     const rt::Surface ts{tl, base, f, level, layer, 1};
-    const rt::Surface ss{&sl, staging_iova, f, 0, 0, 1};
+    const rt::Surface ss{rows.layout, rows.iova, rows.mem_fmt != P::kNone ? rows.mem_fmt : f, 0, 0, 1};
     blit::Blit b;
+    b.mask = rows.mask;
     const int32_t img[4] = {int32_t(x), int32_t(y), int32_t(x + w), int32_t(y + h)}, row[4] = {0, 0, int32_t(w), int32_t(h)};
     for (uint32_t i = 0; i < 4; ++i) b.dst[i] = to_tex ? img[i] : row[i], b.src[i] = to_tex ? row[i] : img[i];
     const size_t mk = q_.mark();
     pm4::Writer& o = q_.cmd();
     blit::begin(o, *chip_);
+    if (rows.zero_first && !to_tex) {
+        const rt::Surface zs{rows.layout, rows.iova, P::kR8G8B8A8Unorm, 0, 0, 1};
+        const uint32_t zero[4] = {};
+        if (rows.layout->cpp != 4 || !blit::clear(o, zs, {0, 0, w, h}, zero, 0)) return undo(mk, "texel copy");
+    }
     if (!blit::blit(o, to_tex ? ts : ss, to_tex ? ss : ts, b)) return undo(mk, "texel copy");
     blit::end(o);
     return o.ok || undo(mk, "no command memory");
@@ -187,8 +192,8 @@ bool Driver::tex_write(const gpu::pipe::Texture& t, uint32_t level, uint32_t lay
                 __builtin_memcpy(cpu + uint64_t(r) * sl.levels[0].pitch + 4 * i, px, 4);
                 scpu[uint64_t(r) * ssl.levels[0].pitch + i] = px[4];
             }
-        return texel_copy(t, level, layer, x, y, w, h, true, iova, sl, false) &&
-               texel_copy(t, level, layer, x, y, w, h, true, siova, ssl, true);
+        return texel_copy(t, level, layer, x, y, w, h, true, {iova, &sl}, false) &&
+               texel_copy(t, level, layer, x, y, w, h, true, {siova, &ssl}, true);
     }
     // Rows of texels, or of blocks
     const fmt::Info fi = fmt::info(t.fmt);
@@ -198,7 +203,7 @@ bool Driver::tex_write(const gpu::pipe::Texture& t, uint32_t level, uint32_t lay
     if (!staging(t.fmt, bw, bh, sl, iova, cpu)) return fail("no staging memory");
     for (uint32_t r = 0; r < bh; ++r)
         __builtin_memcpy(cpu + uint64_t(r) * sl.levels[0].pitch, src + uint64_t(r) * bw * fi.cpp, size_t(bw) * fi.cpp);
-    return texel_copy(t, level, layer, bx, by, bw, bh, true, iova, sl, false);
+    return texel_copy(t, level, layer, bx, by, bw, bh, true, {iova, &sl}, false);
 }
 
 bool Driver::tex_read(const gpu::pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
@@ -216,8 +221,8 @@ bool Driver::tex_read(const gpu::pipe::Texture& t, uint32_t level, uint32_t laye
     x /= fi.block_w, y /= fi.block_h, w = (w + fi.block_w - 1) / fi.block_w, h = (h + fi.block_h - 1) / fi.block_h;
     if (!staging(f, w, h, sl, iova, cpu) || (split && !staging(P::kS8Uint, w, h, ssl, siova, scpu)))
         return fail("no staging memory");
-    if (!texel_copy(t, level, layer, x, y, w, h, false, iova, sl, false) ||
-        (split && !texel_copy(t, level, layer, x, y, w, h, false, siova, ssl, true)) || !wait_idle())
+    if (!texel_copy(t, level, layer, x, y, w, h, false, {iova, &sl}, false) ||
+        (split && !texel_copy(t, level, layer, x, y, w, h, false, {siova, &ssl}, true)) || !wait_idle())
         return false;
     const uint32_t cpp = fi.cpp;
     for (uint32_t r = 0; r < h; ++r) {
@@ -232,6 +237,36 @@ bool Driver::tex_read(const gpu::pipe::Texture& t, uint32_t level, uint32_t laye
         }
     }
     return true;
+}
+
+bool Driver::tex_copy(const gpu::pipe::Texture& t, uint32_t level, uint32_t layer, const gpu::pipe::Rect& r,
+                      uint32_t aspect, uint64_t off, uint32_t pitch, bool to_mem) {
+    if (!r.w || !r.h || t.samples > 1) return false;
+    const bool split = t.fmt == P::kZ32FloatS8X24Uint, z24 = t.fmt == P::kZ24UnormS8Uint;
+    const bool stencil = aspect == abi::kPipeCopyStencil, depth = aspect == abi::kPipeCopyDepth;
+    if (split && !aspect) return false;
+    // Packed rows per aspect as gpu-srv defines them: stencil bytes, 32 bit depth (Z24: top byte 0)
+    Rows rows;
+    P mf = split ? (stencil ? P::kS8Uint : P::kZ32Float) : copy_format(t.fmt);
+    if (z24 && stencil) mf = P::kS8Uint, rows.mask = to_mem ? 0xf : 0x8;
+    if (z24 && depth) mf = P::kZ24UnormS8Uint, rows.mask = 0x7, rows.zero_first = true;
+    const fmt::Info fi = fmt::info(t.fmt);
+    if (fi.block_w > 1) mf = fi.cpp == 16 ? P::kR32G32B32A32Uint : fi.cpp == 8 ? P::kR32G32Uint : P::kNone;
+    const fmt::Info mi = fmt::info(mf);
+    if (!mi.cpp || r.x % fi.block_w || r.y % fi.block_h) return false;
+    const uint32_t x = r.x / fi.block_w, y = r.y / fi.block_h;
+    const uint32_t w = (r.w + fi.block_w - 1) / fi.block_w, h = (r.h + fi.block_h - 1) / fi.block_h;
+    // Linear rows the 2D engine reaches: 64 byte bases, 128 byte source pitches
+    if (!to_mem && pitch % kStagingPitchAlign) return false;
+    layout::Desc d;
+    d.width = w, d.height = h, d.cpp = mi.cpp, d.tile = layout::Tile::kLinear, d.ubwc = false, d.pitch = pitch;
+    layout::Layout ml;
+    if (!layout::compute(d, ml)) return false;
+    rows.iova = mem::Space::iova(off), rows.layout = &ml, rows.mem_fmt = mf;
+    const char* keep = reason;
+    if (texel_copy(t, level, layer, x, y, w, h, !to_mem, rows, split && stencil)) return true;
+    reason = keep;
+    return false;
 }
 
 bool Driver::clear(const gpu::pipe::State& st, const gpu::pipe::Clear& c) {
@@ -375,6 +410,10 @@ void Driver::hook(FbDev& d) {
     d.pipe_tex_write = [](FbDev* self, const gpu::pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x,
                           uint32_t y, uint32_t w, uint32_t h, const void* data) {
         return g_driver->tex_write(t, level, layer, x, y, w, h, data) || (self->pipe_reason = g_driver->reason, false);
+    };
+    d.pipe_tex_copy = [](FbDev*, const gpu::pipe::Texture& t, uint32_t level, uint32_t layer, const gpu::pipe::Rect& r,
+                         uint32_t aspect, uint64_t off, uint32_t pitch, bool to_mem) {
+        return g_driver->tex_copy(t, level, layer, r, aspect, off, pitch, to_mem);
     };
     d.pipe_tex_read = [](FbDev* self, const gpu::pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x,
                          uint32_t y, uint32_t w, uint32_t h, void* data) {

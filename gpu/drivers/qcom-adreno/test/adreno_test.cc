@@ -2356,6 +2356,31 @@ static void test_blit() {
     CHECK_EQ(r11.at(kTpl1A2dSrcTextureInfo) & 0xffu, 0x91u);
     bb.linear = true;
     CHECK(!blit::blit(o11, {&zl, 0x60000000, P::kZ24UnormS8Uint, 0, 0, 1}, {&zt, 0x70000000, P::kZ24UnormS8Uint, 0, 0, 1}, bb));
+    // Stencil bytes to and from Z24S8 as A8_UNORM
+    layout::Layout s8l;
+    layout::Desc s8d;
+    s8d.width = s8d.height = 64, s8d.cpp = 1, s8d.tile = layout::Tile::kLinear, s8d.ubwc = false, s8d.pitch = 128;
+    CHECK(layout::compute(s8d, s8l));
+    bb.linear = false, bb.mask = 0x8;
+    usr::Vec<uint32_t> v12;
+    pm4::Writer o12{v12};
+    CHECK(blit::blit(o12, {&zt, 0x60000000, P::kZ24UnormS8Uint, 0, 0, 1}, {&s8l, 0x70000000, P::kS8Uint, 0, 0, 1}, bb));
+    Regs r12;
+    CHECK(r12.parse(v12));
+    CHECK_EQ(r12.at(kTpl1A2dSrcTextureInfo) & 0xffu, 0x02u);
+    CHECK_EQ(r12.at(kRbA2dBltCntl) >> kA2dFormatShift & 0xffu, 0x91u);
+    bb.mask = 0xf;
+    usr::Vec<uint32_t> v13;
+    pm4::Writer o13{v13};
+    CHECK(blit::blit(o13, {&s8l, 0x70000000, P::kS8Uint, 0, 0, 1}, {&zt, 0x60000000, P::kZ24UnormS8Uint, 0, 0, 1}, bb));
+    Regs r13;
+    CHECK(r13.parse(v13));
+    CHECK_EQ(r13.at(kRbA2dBltCntl) >> kA2dFormatShift & 0xffu, 0x02u);
+    CHECK_EQ(r13.at(kRbA2dBltCntl) >> kA2dIfmtShift & 7u, uint32_t(kR2dUnorm8));
+    CHECK_EQ(r13.at(kTpl1A2dSrcTextureInfo) & 0xffu, 0x91u);
+    CHECK_EQ(r13.at(kRbA2dDestBufferInfo) & 0xffu, 0x02u);
+    // S8 to S8 stays an integer copy; S8 and Z32F do not pair
+    CHECK(!blit::blit(o13, {&s8l, 0x70000000, P::kS8Uint, 0, 0, 1}, {&zt, 0x60000000, P::kZ32Float, 0, 0, 1}, bb));
 }
 
 static void test_tex() {
@@ -2825,6 +2850,24 @@ static void test_hooks() {
         st.scissor_en = true, st.scissor = {100, 100, 4, 4}; // outside: nothing to do
         CHECK(d.pipe_clear(&d, st, c));
 
+        // GPU copies between images and rows in memory; false (and no recorded work) where the 2D engine cannot
+        {
+            d.hw_flush(&d);
+            const uint32_t c0 = m.blits;
+            CHECK(d.pipe_tex_copy(&d, tx, 0, 0, {4, 4, 16, 8}, 0, 0x10000, 128, true));
+            CHECK(d.pipe_tex_copy(&d, tx, 0, 0, {4, 4, 16, 8}, 0, 0x10000, 128, false));
+            const size_t mk0 = drv.queue().mark();
+            CHECK(!d.pipe_tex_copy(&d, tx, 0, 0, {4, 4, 16, 8}, 0, 0x10000, 64, false)); // source pitch
+            CHECK(!d.pipe_tex_copy(&d, tx, 0, 0, {4, 4, 16, 8}, 0, 0x10010, 128, true)); // base
+            CHECK(!d.pipe_tex_copy(&d, tx, 0, 0, {60, 4, 16, 8}, 0, 0x10000, 128, true)); // outside
+            CHECK(!d.pipe_tex_copy(&d, zt, 0, 0, {0, 0, 8, 8}, 0, 0x10000, 256, true)); // both planes of Z32F_S8
+            CHECK_EQ(drv.queue().mark(), mk0);
+            CHECK(d.pipe_tex_copy(&d, zt, 0, 0, {0, 0, 8, 8}, abi::kPipeCopyDepth, 0x10000, 128, true));
+            CHECK(d.pipe_tex_copy(&d, zt, 0, 0, {0, 0, 8, 8}, abi::kPipeCopyStencil, 0x10000, 128, false));
+            d.hw_flush(&d);
+            CHECK_EQ(m.blits, c0 + 4);
+        }
+
         // Blits: colour; Z32F_S8 plane by plane, Z24S8 in one pass
         gpu::pipe::Blit b;
         b.dst[2] = 16, b.dst[3] = 8, b.src[2] = 32, b.src[3] = 16, b.clip = {0, 0, 16, 8};
@@ -2848,6 +2891,15 @@ static void test_hooks() {
         CHECK(d.pipe_blit_region(&d, zs, zs, b));
         d.hw_flush(&d);
         CHECK_EQ(m.blits, b2 + 2); // upload and blit
+        // Z24S8 rows per aspect: depth into zeroed 32 bit rows, stencil bytes
+        b2 = m.blits;
+        CHECK(d.pipe_tex_copy(&d, z24, 0, 0, {0, 0, 8, 8}, abi::kPipeCopyDepth, 0x10000, 128, true));
+        CHECK(d.pipe_tex_copy(&d, z24, 0, 0, {0, 0, 8, 8}, abi::kPipeCopyDepth, 0x10000, 128, false));
+        CHECK(d.pipe_tex_copy(&d, z24, 0, 0, {0, 0, 8, 8}, abi::kPipeCopyStencil, 0x10000, 128, true));
+        CHECK(d.pipe_tex_copy(&d, z24, 0, 0, {0, 0, 8, 8}, abi::kPipeCopyStencil, 0x10000, 128, false));
+        CHECK(d.pipe_tex_copy(&d, z24, 0, 0, {0, 0, 8, 8}, 0, 0x10000, 128, true));
+        d.hw_flush(&d);
+        CHECK_EQ(m.blits, b2 + 6); // the depth readback clears first
         b.filter = abi::PipeFilter::kLinear;
         CHECK(!d.pipe_blit_region(&d, zs, zs, b));
         b.filter = abi::PipeFilter::kNearest, b.mask |= abi::kPipeBlitColor;

@@ -18,7 +18,7 @@ namespace {
 
 using namespace reg;
 
-constexpr uint32_t kFmt8Unorm = 0x03, kFmt8888Unorm = 0x30, kFmt32Uint = 0x4b, kFmt32x4Uint = 0x83, kFmtZ24S8 = 0xa0,
+constexpr uint32_t kFmt8Unorm = 0x03, kFmt8888Unorm = 0x30, kFmtA8Unorm = 0x02, kFmt32Uint = 0x4b, kFmt32x4Uint = 0x83, kFmtZ24S8 = 0xa0,
                    kFmtZ24S8AsRgba8 = 0x91, kFmt10102UnormDest = 0x37, kFmt16x4Float = 0x62, kFmt8Uint = 0x05,
                    kFmt16Unorm = 0x15, kFmt32Float = 0x4a;
 constexpr uint32_t kFactorOne = 1;
@@ -221,7 +221,11 @@ bool clear(pm4::Writer& o, const rt::Surface& s, const Rect& r, const uint32_t v
 
 bool blit(pm4::Writer& o, const rt::Surface& dst, const rt::Surface& src, const Blit& b) {
     const bool depth = gpu::pipe::fmt_info(dst.format).kind == gpu::pipe::kDepth;
-    if (depth && (dst.format != src.format || b.linear)) return false;
+    const bool z24 = dst.format == abi::PipeFmt::kZ24UnormS8Uint, sz24 = src.format == abi::PipeFmt::kZ24UnormS8Uint;
+    // Stencil between Z24S8 and S8 rows: S8 as A8_UNORM, in the A channel (turnip fixup_src/dst_format)
+    const bool s8 = (z24 && src.format == abi::PipeFmt::kS8Uint) || (sz24 && dst.format == abi::PipeFmt::kS8Uint);
+    if (s8 && b.linear) return false;
+    if (depth && !s8 && (dst.format != src.format || b.linear)) return false;
     Target t;
     if (!target(dst.format, t) || dst.layers != src.layers) return false;
     const fmt::Info si = fmt::info(src.format);
@@ -230,8 +234,10 @@ bool blit(pm4::Writer& o, const rt::Surface& dst, const rt::Surface& src, const 
     if (!si.cpp || sfmt == fmt::kFmtNone || si.block_w != 1) return false;
     if (!surface_ok(dst, fmt::info(dst.format).cpp) || !surface_ok(src, si.cpp)) return false;
     // Depth in RGB and stencil in A, selected by the mask
-    const bool z24s8 = dst.format == abi::PipeFmt::kZ24UnormS8Uint;
-    if (z24s8) t.fmt = t.dst_fmt = t.out_fmt = z24s8_fmt(dst), t.ifmt = ifmt(t.fmt), sfmt = z24s8_fmt(src);
+    if (z24) t.fmt = t.dst_fmt = t.out_fmt = z24s8_fmt(dst), t.ifmt = ifmt(t.fmt);
+    if (s8 && !z24) t.fmt = t.dst_fmt = t.out_fmt = kFmtA8Unorm, t.ifmt = kR2dUnorm8, t.out_type = kA2dOutFloat;
+    if (sz24) sfmt = z24s8_fmt(src);
+    if (s8 && z24) sfmt = kFmtA8Unorm;
     const layout::Layout& dl = *dst.layout;
     const layout::Layout& sl = *src.layout;
     const layout::Level& sv = sl.levels[src.level];
@@ -239,7 +245,7 @@ bool blit(pm4::Writer& o, const rt::Surface& dst, const rt::Surface& src, const 
     if (sv.pitch % kA2dSrcPitchAlign || sv.pitch >= 1u << 21) return false;
     const uint8_t skind = gpu::pipe::fmt_info(src.format).kind, dkind = gpu::pipe::fmt_info(dst.format).kind;
     const bool sint = skind == gpu::pipe::kUint || skind == gpu::pipe::kSint, dint = dkind == gpu::pipe::kUint || dkind == gpu::pipe::kSint;
-    if (sint != dint || (sint && b.linear)) return false;
+    if (!s8 && (sint != dint || (sint && b.linear))) return false;
 
     // Edges in samples of the destination's sample count, as freedreno scales them
     const int64_t n = dl.samples;

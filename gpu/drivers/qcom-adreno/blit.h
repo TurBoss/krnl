@@ -30,7 +30,8 @@ bool clear(pm4::Writer& o, const rt::Surface& s, const Rect& r, const uint32_t v
 // Scaled copy of the [x0, x1) x [y0, y1) edges of src into those of dst (a reversed pair mirrors that axis),
 // layer by layer (both surfaces give the same layer count), clipped to scissor when given; mask: RGBA writes.
 // Multisampled sources resolve into single sampled destinations by averaging, except integer formats.
-// Colour formats, and Z16 / Z32F / Z24S8 between equal formats (Z24S8: depth in RGB, stencil in A of mask).
+// Colour formats, and Z16 / Z32F / Z24S8 between equal formats (Z24S8: depth in RGB, stencil in A of mask);
+// S8 to and from the stencil of Z24S8 (mask 0x8 into Z24S8).
 struct Blit {
     int32_t dst[4] = {}, src[4] = {};
     bool linear = false;

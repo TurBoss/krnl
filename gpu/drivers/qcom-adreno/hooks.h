@@ -32,6 +32,9 @@ public:
                    uint32_t h, const void* data);
     bool tex_read(const gpu::pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
                   uint32_t h, void* data);
+    // GPU copy between an image region and packed rows at GPU memory offset off; false leaves both alone
+    bool tex_copy(const gpu::pipe::Texture& t, uint32_t level, uint32_t layer, const gpu::pipe::Rect& r,
+                  uint32_t aspect, uint64_t off, uint32_t pitch, bool to_mem);
     bool clear(const gpu::pipe::State& st, const gpu::pipe::Clear& c);
     bool blit(const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src, const gpu::pipe::Blit& b);
     bool wait_idle();
@@ -46,8 +49,16 @@ private:
     bool undo(size_t mark, const char* why) { return q_.rollback(mark), fail(why); }
     bool copy_from(uint64_t dst_iova, uint64_t src_iova, uint64_t bytes);
     bool staging(abi::PipeFmt f, uint32_t w, uint32_t h, layout::Layout& l, uint64_t& iova, uint8_t*& cpu);
+    // Rows of the region in mem: the texture's copy format unless mem_fmt is given; mask: channels written
+    struct Rows {
+        uint64_t iova = 0;
+        const layout::Layout* layout = nullptr;
+        abi::PipeFmt mem_fmt = abi::PipeFmt::kNone;
+        uint32_t mask = 0xf;
+        bool zero_first = false; // clear the rows before a masked copy into them
+    };
     bool texel_copy(const gpu::pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
-                    uint32_t h, bool to_tex, uint64_t staging_iova, const layout::Layout& sl, bool stencil_plane);
+                    uint32_t h, bool to_tex, const Rows& rows, bool stencil_plane);
 
     Gpu* gpu_ = nullptr;
     const ChipInfo* chip_ = nullptr;
