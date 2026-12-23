@@ -12,6 +12,7 @@
 #include "drivers/qcom-adreno/chip.h"
 #include "drivers/qcom-adreno/gmu.h"
 #include "drivers/qcom-adreno/gpu.h"
+#include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
 #include "drivers/qcom-adreno/mmu.h"
 #include "drivers/qcom-adreno/pm4.h"
@@ -1228,6 +1229,106 @@ static void test_gpu_failures() {
     }
 }
 
+// ---- surface layouts ----
+
+static void test_layout() {
+    using namespace layout;
+    Layout L;
+    {
+        // Three layer RGBA8 array with UBWC: flags of all layers first, layers 4K aligned
+        Desc d;
+        d.width = d.height = 64, d.layers = 3;
+        CHECK(compute(d, L));
+        CHECK(L.ubwc && L.layer_first);
+        CHECK_EQ(L.levels[0].pitch, 256u);
+        CHECK_EQ(L.levels[0].meta_pitch, 64u);
+        CHECK_EQ(L.levels[0].meta_size, 4096u);
+        CHECK_EQ(L.layer_stride, 16384u);
+        CHECK_EQ(L.meta_layer_stride, 4096u);
+        CHECK_EQ(L.surface_offset(0, 2), 12288u + 2 * 16384u);
+        CHECK_EQ(L.meta_offset(0, 2), 8192u);
+        CHECK_EQ(L.size, 61440u);
+        CHECK_EQ(L.base_align, 256u);
+    }
+    {
+        // 3D: no UBWC, tiled levels use the power of two height, small slices keep the previous size
+        Desc d;
+        d.width = 32, d.height = 24, d.depth = 8, d.levels = 3, d.is_3d = true;
+        CHECK(compute(d, L));
+        CHECK(!L.ubwc && !L.layer_first);
+        CHECK(L.levels[0].tile == Tile::kTiled && L.levels[1].tile == Tile::kTiled);
+        CHECK(L.levels[2].tile == Tile::kLinear);
+        CHECK_EQ(L.levels[0].size0, 8192u);
+        CHECK_EQ(L.levels[1].size0, 8192u);
+        CHECK_EQ(L.levels[1].offset, 65536u);
+        CHECK_EQ(L.levels[2].offset, 98304u);
+        CHECK_EQ(L.levels[2].pitch, 256u);
+        CHECK_EQ(L.surface_offset(1, 3), 65536u + 3 * 8192u);
+        CHECK_EQ(L.size, 114688u);
+    }
+    {
+        // Imported linear buffer: 64 byte rows suffice, the offset counts into the size
+        Desc d;
+        d.width = 100, d.height = 10, d.tile = Tile::kLinear, d.pitch = 448, d.offset = 4096;
+        CHECK(compute(d, L));
+        CHECK(!L.ubwc);
+        CHECK_EQ(L.levels[0].offset, 4096u);
+        CHECK_EQ(L.levels[0].size0, 448u * 12);
+        CHECK_EQ(L.size, 8192u + 4096u);
+        d.pitch = 450;
+        CHECK(!compute(d, L));
+        d.cpp = 16, d.pitch = 1600;
+        CHECK(!compute(d, L));
+        d.pitch = 1792;
+        CHECK(compute(d, L));
+    }
+    {
+        // 64 bytes per pixel with 4x MSAA: tiled without UBWC
+        Desc d;
+        d.width = d.height = 64, d.cpp = 16, d.samples = 4;
+        CHECK(compute(d, L));
+        CHECK(!L.ubwc && L.cpp == 64);
+        CHECK_EQ(L.levels[0].pitch, 4096u);
+    }
+    {
+        // Depth tiles every level, also the narrow ones
+        Desc d;
+        d.width = d.height = 8, d.levels = 4, d.depth_stencil = true, d.ubwc = false;
+        CHECK(compute(d, L));
+        for (const Level& l : L.levels) CHECK(l.tile == Tile::kTiled);
+        d.depth_stencil = false;
+        CHECK(compute(d, L));
+        for (const Level& l : L.levels) CHECK(l.tile == Tile::kLinear);
+    }
+    {
+        // RG8 has its own tile and flag block shape
+        Desc d;
+        d.width = d.height = 64, d.cpp = 2, d.rg8 = true;
+        CHECK(compute(d, L));
+        CHECK_EQ(L.levels[0].pitch, 128u);
+        CHECK_EQ(L.meta_block_w, 16u);
+        CHECK_EQ(L.meta_block_h, 8u);
+        CHECK_EQ(L.base_align, 128u);
+        CHECK_EQ(L.levels[0].size0, 128u * 64);
+    }
+    {
+        Desc d;
+        d.cpp = 3;
+        CHECK(!compute(d, L));
+        d = Desc{};
+        d.width = d.height = 64, d.levels = 8;
+        CHECK(!compute(d, L));
+        d.levels = 7;
+        CHECK(compute(d, L));
+        CHECK_EQ(L.levels.size(), 7u);
+        d = Desc{};
+        d.depth = 2;
+        CHECK(!compute(d, L));
+        d.is_3d = true, d.samples = 4;
+        CHECK(!compute(d, L));
+    }
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -1238,6 +1339,7 @@ int main() {
     test_gmu_failures();
     for (uint32_t id : {0x07030001u, 0x43050a01u, 0x43050c01u, 0x43051401u}) test_gpu(id, id == 0x43050c01u ? 1 : 0);
     test_gpu_failures();
+    test_layout();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
