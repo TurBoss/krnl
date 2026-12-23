@@ -884,6 +884,16 @@ uint64_t futex_id(const Task& t, const FutexKey& key) {
     return key.shm ? (static_cast<uint64_t>(key.shm) << 32) ^ key.va : (static_cast<uint64_t>(t.aspace) << 48) ^ key.va;
 }
 
+bool task_has_more_ipc(uint32_t owner_slot) {
+    for (uint64_t mask = g_ready_services; mask; mask &= mask - 1) {
+        for (size_t i = static_cast<size_t>(__builtin_ctzll(mask)); i < g_services.size(); i += 64) {
+            const ServiceEndpoint& svc = g_services[i];
+            if (svc.active && svc.owner_task_idx == owner_slot && svc.head != svc.tail) return true;
+        }
+    }
+    return false;
+}
+
 int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
     if (sqe.len < sizeof(abi::IpcMsg)) {
         return abi::kErrInval;
@@ -907,7 +917,9 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe) {
             }
         }
         if (oldest != g_services.size()) {
-            return ended(dequeue_ipc_msg(static_cast<uint32_t>(oldest), static_cast<hal::VirtAddr>(sqe.addr)));
+            const int32_t res = dequeue_ipc_msg(static_cast<uint32_t>(oldest), static_cast<hal::VirtAddr>(sqe.addr));
+            if (res > 0 && task_has_more_ipc(process_idx())) t->cqe_flags |= abi::kCqeFlagMore;
+            return ended(res);
         }
         const bool kcons_owner = __atomic_load_n(&g_kcons_owner_id, __ATOMIC_ACQUIRE) == static_cast<int32_t>(t->pid);
         if (kcons_owner) g_kcons_waiting = false;

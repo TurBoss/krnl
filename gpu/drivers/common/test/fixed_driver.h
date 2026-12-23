@@ -66,6 +66,8 @@ struct Rig {
     uint32_t color_pitch = 0; // bytes from row to row of linear colour windows, for cards with one pitch for all; 0: tight
     bool target_alpha = true; // draws write the alpha of 8888 targets; false: the hardware's is unknown, it is not compared
     bool depth_readable = true; // false: the card keeps no depth buffer in memory, depth is not compared, colour shows its tests
+    bool edge_neighbours = false; // a differing pixel passes with the card's colour at one of its 8 neighbours in the reference: rasterizers without exact edges
+    bool flat_hue = false; // random triangles of one hue and alpha with an intensity per vertex: cards that shade a base colour by one intensity
     std::function<std::vector<uint32_t>(const P::Surface&)> zs_pixels; // the card's depth for drivers with no readback of it
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
@@ -412,6 +414,15 @@ void random_triangles(Triangles& t, uint32_t n, uint32_t units, const P::State& 
             v.z = std::clamp(zc + frnd(-0.1f, 0.1f), 0.0f, 1.0f), v.rhw = persp ? frnd(0.3f, 1.5f) : 1.0f;
             const bool one = persp || flat_color; // the card has colours linear on the screen, the software pipe with perspective
             v.argb = one ? flat[0] : rnd(~0u) ^ rnd(~0u) << 9, v.spec = one ? flat[1] : rnd(~0u) ^ rnd(~0u) << 9;
+            if (g_rig.flat_hue && !one) { // the triangle's two hues and alpha, an intensity per vertex
+                auto shade = [](uint32_t hue, uint32_t lum) {
+                    uint32_t c = 0;
+                    for (uint32_t b = 0; b < 24; b += 8) c |= ((hue >> b & 255) * lum + 127) / 255 << b;
+                    return c;
+                };
+                const uint32_t lum = rnd(256); // one for both colours: their sum keeps one hue
+                v.argb = (flat[0] & 0xff000000u) | shade(flat[0], lum), v.spec = (v.spec & 0xff000000u) | shade(flat[1], lum);
+            }
             if (!sum) v.spec &= 0xff000000u;
             if (extreme) // exact colours, the secondary one too
                 v.argb = (flat[0] & 1 ? 255u << 24 : 0) | (flat[0] & 2 ? 255u << 16 : 0) | (flat[0] & 4 ? 255u << 8 : 0) | (flat[0] & 8 ? 255u : 0), v.spec &= 0xff000000u;
@@ -785,12 +796,20 @@ void test_pictures(uint32_t rounds) {
             auto cy = [](float y) { return std::clamp(y, 0.0f, static_cast<float>(kH)); };
             band += g_rig.edge_band * (std::fabs(cx(q[0]) - cx(p[0])) + std::fabs(cy(q[1]) - cy(p[1])) + 1);
         }
-        for (uint32_t i = 0; i < kW * kH; ++i) {
+        for (uint32_t i = 0; stipple && i < kW * kH; ++i) {
             const uint32_t y = i / kW, row = st->rs.flags & abi::kPipeRsFragCoordLowerLeft ? kH - 1 - y : y;
-            if (stipple && !(st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) sw[i] = before[0][i], sz[i] = before[1][i];
+            if (!(st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) sw[i] = before[0][i], sz[i] = before[1][i];
+        }
+        for (uint32_t i = 0; i < kW * kH; ++i) {
             drawn += sw[i] != before[0][i] || (g_rig.depth_readable && sz[i] != before[1][i]);
             if (!undecided.empty() && undecided[i]) continue;
-            const uint32_t d = distance(col.fmt, hw[i], sw[i]);
+            uint32_t d = distance(col.fmt, hw[i], sw[i]);
+            const int x = static_cast<int>(i % kW), y = static_cast<int>(i / kW);
+            for (int k = 0; g_rig.edge_neighbours && d > tol && k < 9; ++k) {
+                const int nx = x + k % 3 - 1, ny = y + k / 3 - 1;
+                if (k != 4 && nx >= 0 && ny >= 0 && nx < static_cast<int>(kW) && ny < static_cast<int>(kH))
+                    d = std::min(d, distance(col.fmt, hw[i], sw[static_cast<uint32_t>(ny) * kW + static_cast<uint32_t>(nx)]));
+            }
             if (d > tol || (g_rig.depth_readable && !inexact && distance(st->zs.fmt, hz[i], sz[i]) > (zf == PipeFmt::kZ16Unorm ? 2u : g_rig.z24_tolerance))) ++differ, worst = std::max(worst, d), at = i;
         }
         ++t.scenes;
