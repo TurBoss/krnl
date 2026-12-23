@@ -9,6 +9,7 @@
 #include "common/ring_client.h"
 #include "common/terminal_input.h"
 #include "usr/usr.h"
+#include "hw/uart16550.h"
 #include "../../gpu/core/mem.h"
 #include "../../gpu/core/vec.h"
 
@@ -157,8 +158,8 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c, ByteQueue* rx_stage = n
         if (base == 0) return;
         uint8_t lsr = 0;
         for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
-            lsr = *reinterpret_cast<volatile uint8_t*>(base + 5);
-            if ((lsr & (1u << 5)) != 0 || lsr == 0xFFu) break;
+            lsr = *reinterpret_cast<volatile uint8_t*>(base + hw::kUartLsr);
+            if ((lsr & hw::kUartLsrThre) != 0 || lsr == 0xFFu) break;
             pull();
         }
         if (lsr != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 0) = static_cast<uint8_t>(c);
@@ -217,8 +218,8 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c, ByteQueue* rx_stage = n
         if (base == 0) return;
         uint8_t lsr = 0;
         for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
-            lsr = *reinterpret_cast<volatile uint8_t*>(base + 0x500);
-            if ((lsr & (1u << 5)) != 0 || lsr == 0xFFu) break;
+            lsr = *reinterpret_cast<volatile uint8_t*>(base + (hw::kUartLsr << 8));
+            if ((lsr & hw::kUartLsrThre) != 0 || lsr == 0xFFu) break;
             pull();
         }
         if (lsr != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 0x000) = static_cast<uint8_t>(c);
@@ -227,8 +228,8 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c, ByteQueue* rx_stage = n
         if (base == 0) return;
         uint32_t lsr = 0;
         for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
-            lsr = *reinterpret_cast<volatile uint32_t*>(base + 0x14);
-            if ((lsr & (1u << 5)) != 0 || lsr == 0xFFFFFFFFu) break;
+            lsr = *reinterpret_cast<volatile uint32_t*>(base + (hw::kUartLsr << 2));
+            if ((lsr & hw::kUartLsrThre) != 0 || lsr == 0xFFFFFFFFu) break;
             pull();
         }
         if (lsr != 0xFFFFFFFFu) *reinterpret_cast<volatile uint32_t*>(base + 0x00) = static_cast<uint32_t>(static_cast<uint8_t>(c));
@@ -239,8 +240,8 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c, ByteQueue* rx_stage = n
         if (port == 0) return;
         uint8_t lsr = 0;
         for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
-            asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + 5)));
-            if ((lsr & 0x20u) != 0 || lsr == 0xFFu) break;
+            asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + hw::kUartLsr)));
+            if ((lsr & hw::kUartLsrThre) != 0 || lsr == 0xFFu) break;
             pull();
         }
         if (lsr != 0xFFu) asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(c)), "Nd"(port));
@@ -275,8 +276,8 @@ bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
     if (dev.kind == abi::kConsole16550Mmio) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         if (base == 0) return false;
-        const uint8_t lsr = *reinterpret_cast<volatile uint8_t*>(base + 5);
-        if (lsr != 0xFFu && (lsr & 0x01u) != 0) {
+        const uint8_t lsr = *reinterpret_cast<volatile uint8_t*>(base + hw::kUartLsr);
+        if (lsr != 0xFFu && (lsr & hw::kUartLsrDr) != 0) {
             *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0));
             return true;
         }
@@ -323,16 +324,16 @@ bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
     } else if (dev.kind == abi::kConsole16550Stride256) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         if (base == 0) return false;
-        const uint8_t lsr = *reinterpret_cast<volatile uint8_t*>(base + 0x500);
-        if (lsr != 0xFFu && (lsr & 0x01u) != 0) {
+        const uint8_t lsr = *reinterpret_cast<volatile uint8_t*>(base + (hw::kUartLsr << 8));
+        if (lsr != 0xFFu && (lsr & hw::kUartLsrDr) != 0) {
             *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 0x000));
             return true;
         }
     } else if (dev.kind == abi::kConsoleDwApbMmio) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         if (base == 0) return false;
-        const uint32_t lsr = *reinterpret_cast<volatile uint32_t*>(base + 0x14);
-        if (lsr != 0xFFFFFFFFu && (lsr & 0x01u) != 0) {
+        const uint32_t lsr = *reinterpret_cast<volatile uint32_t*>(base + (hw::kUartLsr << 2));
+        if (lsr != 0xFFFFFFFFu && (lsr & hw::kUartLsrDr) != 0) {
             const uint32_t rbr = *reinterpret_cast<volatile uint32_t*>(base + 0x00);
             *out = static_cast<char>(rbr & 0xFFu);
             return true;
@@ -343,8 +344,8 @@ bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
         const uint16_t port = static_cast<uint16_t>(dev.io_port);
         if (port == 0) return false;
         uint8_t lsr = 0;
-        asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + 5)));
-        if (lsr != 0xFFu && (lsr & 0x01u) != 0) {
+        asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + hw::kUartLsr)));
+        if (lsr != 0xFFu && (lsr & hw::kUartLsrDr) != 0) {
             uint8_t ch = 0;
             asm volatile("inb %1, %0" : "=a"(ch) : "Nd"(port));
             *out = static_cast<char>(ch);
@@ -360,7 +361,7 @@ bool hw_present(const abi::ConsoleDevInfo& dev) {
 #if defined(__i386__) || defined(__x86_64__)
     if (dev.kind == abi::kConsoleCom1Io) {
         uint8_t lsr = 0xFFu;
-        if (dev.io_port) asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(dev.io_port + 5)));
+        if (dev.io_port) asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(dev.io_port + hw::kUartLsr)));
         return lsr != 0xFFu;
     }
 #endif
@@ -385,8 +386,8 @@ void hw_enable_rx_irq(const abi::ConsoleDevInfo& dev) {
 #if defined(__i386__) || defined(__x86_64__)
     else if (dev.kind == abi::kConsoleCom1Io) {
         const uint16_t port = static_cast<uint16_t>(dev.io_port);
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x81)), "Nd"(static_cast<uint16_t>(port + 2)));
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x01)), "Nd"(static_cast<uint16_t>(port + 1)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(hw::kUartFcrEnable | hw::kUartFcrTrigger8)), "Nd"(static_cast<uint16_t>(port + hw::kUartFcr)));
+        asm volatile("outb %0, %1" : : "a"(hw::kUartIerRx), "Nd"(static_cast<uint16_t>(port + hw::kUartIer)));
     }
 #endif
 }
@@ -394,26 +395,26 @@ void hw_enable_rx_irq(const abi::ConsoleDevInfo& dev) {
 void hw_configure_uart(const abi::ConsoleDevInfo& dev, uint32_t baud,
                        uint8_t data_bits = 8, uint8_t stop_bits = 1, char parity = 'n',
                        bool dtr = true, bool rts = true) {
-    if (baud == 0) baud = 115200u;
-    uint32_t div = 115200u / baud;
+    if (baud == 0) baud = hw::kUartBaseBaud;
+    uint32_t div = hw::kUartBaseBaud / baud;
     if (div == 0) div = 1;
     if (div > 65535u) div = 65535u;
     uint8_t lcr = static_cast<uint8_t>((data_bits >= 5 && data_bits <= 8) ? (data_bits - 5u) : 3u);
-    if (stop_bits == 2u) lcr |= 0x04u;
-    if (parity == 'o' || parity == 'O') lcr |= 0x08u;
-    else if (parity == 'e' || parity == 'E') lcr |= 0x18u;
-    const uint8_t mcr = static_cast<uint8_t>(0x08u | (dtr ? 0x01u : 0x00u) | (rts ? 0x02u : 0x00u));
+    if (stop_bits == 2u) lcr |= hw::kUartLcrStop2;
+    if (parity == 'o' || parity == 'O') lcr |= hw::kUartLcrParity;
+    else if (parity == 'e' || parity == 'E') lcr |= hw::kUartLcrParity | hw::kUartLcrEven;
+    const uint8_t mcr = static_cast<uint8_t>(hw::kUartMcrOut2 | (dtr ? hw::kUartMcrDtr : 0u) | (rts ? hw::kUartMcrRts : 0u));
 #if defined(__i386__) || defined(__x86_64__)
     if (dev.kind == abi::kConsoleCom1Io) {
         const uint16_t port = static_cast<uint16_t>(dev.io_port);
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x00)), "Nd"(static_cast<uint16_t>(port + 1)));
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x80u | lcr)), "Nd"(static_cast<uint16_t>(port + 3)));
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(div & 0xFFu)), "Nd"(static_cast<uint16_t>(port + 0)));
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>((div >> 8) & 0xFFu)), "Nd"(static_cast<uint16_t>(port + 1)));
-        asm volatile("outb %0, %1" : : "a"(lcr), "Nd"(static_cast<uint16_t>(port + 3)));
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x87)), "Nd"(static_cast<uint16_t>(port + 2)));
-        asm volatile("outb %0, %1" : : "a"(mcr), "Nd"(static_cast<uint16_t>(port + 4)));
-        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x01)), "Nd"(static_cast<uint16_t>(port + 1)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x00)), "Nd"(static_cast<uint16_t>(port + hw::kUartIer)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(hw::kUartLcrDlab | lcr)), "Nd"(static_cast<uint16_t>(port + hw::kUartLcr)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(div & 0xFFu)), "Nd"(static_cast<uint16_t>(port + hw::kUartDll)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>((div >> 8) & 0xFFu)), "Nd"(static_cast<uint16_t>(port + hw::kUartDlm)));
+        asm volatile("outb %0, %1" : : "a"(lcr), "Nd"(static_cast<uint16_t>(port + hw::kUartLcr)));
+        asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(hw::kUartFcrEnable | hw::kUartFcrClearRx | hw::kUartFcrClearTx | hw::kUartFcrTrigger8)), "Nd"(static_cast<uint16_t>(port + hw::kUartFcr)));
+        asm volatile("outb %0, %1" : : "a"(mcr), "Nd"(static_cast<uint16_t>(port + hw::kUartMcr)));
+        asm volatile("outb %0, %1" : : "a"(hw::kUartIerRx), "Nd"(static_cast<uint16_t>(port + hw::kUartIer)));
     }
 #else
     (void)dev;
@@ -426,15 +427,15 @@ void hw_configure_uart(const abi::ConsoleDevInfo& dev, uint32_t baud,
 bool hw_probe_com_io(uint16_t port) {
 #if defined(__i386__) || defined(__x86_64__)
     uint8_t lsr = 0;
-    asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + 5)));
+    asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(port + hw::kUartLsr)));
     if (lsr == 0xFFu) return false;
     uint8_t saved = 0, r1 = 0, r2 = 0;
-    asm volatile("inb %1, %0" : "=a"(saved) : "Nd"(static_cast<uint16_t>(port + 7)));
-    asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x5Au)), "Nd"(static_cast<uint16_t>(port + 7)));
-    asm volatile("inb %1, %0" : "=a"(r1) : "Nd"(static_cast<uint16_t>(port + 7)));
-    asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0xA5u)), "Nd"(static_cast<uint16_t>(port + 7)));
-    asm volatile("inb %1, %0" : "=a"(r2) : "Nd"(static_cast<uint16_t>(port + 7)));
-    asm volatile("outb %0, %1" : : "a"(saved), "Nd"(static_cast<uint16_t>(port + 7)));
+    asm volatile("inb %1, %0" : "=a"(saved) : "Nd"(static_cast<uint16_t>(port + hw::kUartScr)));
+    asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0x5Au)), "Nd"(static_cast<uint16_t>(port + hw::kUartScr)));
+    asm volatile("inb %1, %0" : "=a"(r1) : "Nd"(static_cast<uint16_t>(port + hw::kUartScr)));
+    asm volatile("outb %0, %1" : : "a"(static_cast<uint8_t>(0xA5u)), "Nd"(static_cast<uint16_t>(port + hw::kUartScr)));
+    asm volatile("inb %1, %0" : "=a"(r2) : "Nd"(static_cast<uint16_t>(port + hw::kUartScr)));
+    asm volatile("outb %0, %1" : : "a"(saved), "Nd"(static_cast<uint16_t>(port + hw::kUartScr)));
     return (r1 == 0x5Au && r2 == 0xA5u);
 #else
     (void)port;
@@ -928,7 +929,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
 #if defined(__i386__) || defined(__x86_64__)
     if (dev.kind == abi::kConsoleCom1Io && dev.io_port != 0) {
         uint8_t lsr = 0;
-        asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(dev.io_port + 5)));
+        asm volatile("inb %1, %0" : "=a"(lsr) : "Nd"(static_cast<uint16_t>(dev.io_port + hw::kUartLsr)));
         if (lsr == 0xFFu) {
             g_com1_absent = true;
             g_klog_fd = usr::p9_open(ring, "/dev/klog", abi::kOpenWrite);
@@ -936,7 +937,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 #endif
 
-    static constexpr uint16_t kComPorts[kMaxUarts] = {0x3F8u, 0x2F8u, 0x3E8u, 0x2E8u};
+    static constexpr uint16_t kComPorts[kMaxUarts] = {hw::kCom1, hw::kCom2, hw::kCom3, hw::kCom4};
     static constexpr uint32_t kComIrqs[kMaxUarts]  = {4u, 3u, 4u, 3u};
     if (dev.kind == abi::kConsoleCom1Io) {
         for (size_t i = 1; i < kMaxUarts; ++i) {

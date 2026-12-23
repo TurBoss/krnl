@@ -5,6 +5,7 @@
 #include "hal/hal.h"
 #include "abi/endian.h"
 #include "abi/platform.h"
+#include "hw/uart16550.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
@@ -28,7 +29,7 @@ namespace {
 constexpr uint64_t kSabrePciCfg = 0x1FE01000000ULL;
 constexpr uint64_t kSabrePciIo  = 0x1FE02000000ULL;
 constexpr uint64_t kSabrePciMem = 0x1FF00000000ULL;
-constexpr uint64_t kUartBase    = kSabrePciIo + 0x3F8ULL;
+constexpr uint64_t kUartBase    = kSabrePciIo + hw::kCom1;
 constexpr uint64_t kClockBase   = kSabrePciIo + 0x2000ULL + 0x1FF8ULL; // registers of the M48T59 on the EBus
 
 // QEMU sun4u UltraSPARC %tick frequency (~100 MHz).
@@ -72,7 +73,7 @@ inline void phys_io_w32_le(uint64_t addr, uint32_t v) {
 
 void uart_putc_raw(char c) {
     for (uint32_t spin = 0; spin < 100000u; ++spin) {
-        if ((phys_io_r8(kUartBase + 5u) & 0x20u) != 0u) break;
+        if ((phys_io_r8(kUartBase + hw::kUartLsr) & hw::kUartLsrThre) != 0u) break;
     }
     phys_io_w8(kUartBase + 0u, static_cast<uint8_t>(c));
 }

@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "hal/hal.h"
+#include "hw/i8254.h"
 
 namespace hal {
 
@@ -899,17 +900,16 @@ inline uint64_t hpet_read_counter(const HpetState& hpet) {
 
 // Converts an HPET tick delta into a clamped 16-bit PIT channel 0 countdown (1..65535 ticks at 1193182 Hz).
 inline uint32_t hpet_delta_to_pit(uint64_t delta_hpet, const HpetState& hpet) {
-    constexpr uint64_t kPitHz = 1'193'182ULL;
     if (delta_hpet == 0ULL || hpet.freq_hz == 0ULL) return 1u;
     // Any delta >= 1 second exceeds the maximum 16-bit PIT period (~54.9 ms).
     if (delta_hpet >= hpet.freq_hz) return 65535u;
     uint64_t pit = 0ULL;
     if (hpet.freq_hz <= 0xFFFFFFFFULL) {
-        pit = (delta_hpet * kPitHz) / hpet.freq_hz;
+        pit = (delta_hpet * hw::kPitBaseHz) / hpet.freq_hz;
     } else {
         // Fallback for hypothetical >4.29 GHz HPET: scale down by 1000.
         const uint64_t khz = hpet.freq_hz / 1000u;
-        pit = ((delta_hpet / 1000u) * kPitHz) / (khz ? khz : 1u);
+        pit = ((delta_hpet / 1000u) * hw::kPitBaseHz) / (khz ? khz : 1u);
     }
     if (pit < 1ULL) pit = 1ULL;
     if (pit > 65535ULL) pit = 65535ULL;

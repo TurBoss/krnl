@@ -8,6 +8,10 @@
 #include <stdint.h>
 
 #include "abi/isa.h"
+#include "hw/i8042.h"
+#include "hw/i8254.h"
+#include "hw/mc146818.h"
+#include "hw/uart16550.h"
 
 namespace kern::isa {
 
@@ -431,11 +435,11 @@ inline size_t enumerate_isa_bus(abi::IsaDevice* out_devs, size_t max_devs, uint1
     if (out_rd_port) *out_rd_port = rd_port;
 
     // Legacy non-PnP ISA devices (probed safely).
-    if (probe_uart_16550(0x3F8u)) {
-        add_legacy_dev(out_devs, max_devs, count, "PNP0501", 0x3F8u, 8u, 4u, abi::kIsaNoDma, "ns16550a-uart");
+    if (probe_uart_16550(hw::kCom1)) {
+        add_legacy_dev(out_devs, max_devs, count, "PNP0501", hw::kCom1, hw::kUartRegs, 4u, abi::kIsaNoDma, "ns16550a-uart");
     }
-    if (probe_uart_16550(0x2F8u)) {
-        add_legacy_dev(out_devs, max_devs, count, "PNP0501", 0x2F8u, 8u, 3u, abi::kIsaNoDma, "ns16550a-uart");
+    if (probe_uart_16550(hw::kCom2)) {
+        add_legacy_dev(out_devs, max_devs, count, "PNP0501", hw::kCom2, hw::kUartRegs, 3u, abi::kIsaNoDma, "ns16550a-uart");
     }
     static constexpr uint16_t kLptPorts[3] = {0x378u, 0x278u, 0x3BCu};
     for (uint16_t lpt : kLptPorts) {
@@ -445,13 +449,14 @@ inline size_t enumerate_isa_bus(abi::IsaDevice* out_devs, size_t max_devs, uint1
             break;
         }
     }
-    if (inb(0x64u) != 0xFFu) {
-        add_legacy_dev(out_devs, max_devs, count, "PNP0303", 0x60u, 5u, 1u, abi::kIsaNoDma, "i8042-ps2");
+    if (inb(hw::kPs2Stat) != 0xFFu) {
+        add_legacy_dev(out_devs, max_devs, count, "PNP0303", hw::kPs2Data, 5u, 1u, abi::kIsaNoDma, "i8042-ps2");
     }
     // Standard PC PIT 8254 & MC146818 RTC.
-    add_legacy_dev(out_devs, max_devs, count, "PNP0100", 0x40u, 4u, 0u, abi::kIsaNoDma, "pit-8254");
-    add_legacy_dev(out_devs, max_devs, count, "PNP0B00", 0x70u, 2u, 8u, abi::kIsaNoDma, "mc146818-rtc");
-    if (inb(0x3F4u) != 0xFFu) {
+    add_legacy_dev(out_devs, max_devs, count, "PNP0100", hw::kPitCh0, 4u, 0u, abi::kIsaNoDma, "pit-8254");
+    add_legacy_dev(out_devs, max_devs, count, "PNP0B00", hw::kCmosIndex, 2u, 8u, abi::kIsaNoDma, "mc146818-rtc");
+    outb(hw::kCmosIndex, hw::kCmosFloppy);
+    if (inb(hw::kCmosData) != 0 && inb(0x3F4u) != 0xFFu) { // a controller with a drive
         add_legacy_dev(out_devs, max_devs, count, "PNP0700", 0x3F0u, 8u, 6u, 2u, "fdc-82077");
     }
     if (inb(0x3CCu) != 0xFFu || inb(0x3DAu) != 0xFFu) {

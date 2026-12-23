@@ -7,6 +7,8 @@
 #include "hal/hal.h"
 #include "abi/endian.h"
 #include "abi/ring.h"
+#include "hw/mc146818.h"
+#include "hw/uart16550.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
@@ -57,7 +59,7 @@ constexpr uint32_t kPtegWords       = 16u;
 constexpr hal::IrqId kConsoleIrq    = 1u;
 
 // PReP ISA I/O ports (from René Rebe's arch/powerpc/platforms/prep/setup.c & pci.c)
-constexpr uint16_t kPrepCom1Port     = 0x3F8u;
+constexpr uint16_t kPrepCom1Port     = hw::kCom1;
 constexpr uint16_t kPrepSp92         = 0x092u; // system control port A (soft reset)
 constexpr uint16_t kIsa8259MElcr     = 0x4D0u; // 8259 master edge/level control
 constexpr uint16_t kIsa8259SElcr     = 0x4D1u; // 8259 slave edge/level control
@@ -132,18 +134,18 @@ inline uint32_t get_le32(const uint8_t* p) {
 // PReP 16550A COM1 Serial Console (0x800003F8)
 // =========================================================================
 void uart_init() {
-    isa_outb(kPrepCom1Port + 1u, 0x00u);
-    isa_outb(kPrepCom1Port + 3u, 0x80u);
-    isa_outb(kPrepCom1Port + 0u, 0x01u);
-    isa_outb(kPrepCom1Port + 1u, 0x00u);
-    isa_outb(kPrepCom1Port + 3u, 0x03u);
-    isa_outb(kPrepCom1Port + 2u, 0xC7u);
-    isa_outb(kPrepCom1Port + 4u, 0x0Bu);
+    isa_outb(kPrepCom1Port + hw::kUartIer, 0);
+    isa_outb(kPrepCom1Port + hw::kUartLcr, hw::kUartLcrDlab);
+    isa_outb(kPrepCom1Port + hw::kUartDll, 1);
+    isa_outb(kPrepCom1Port + hw::kUartDlm, 0);
+    isa_outb(kPrepCom1Port + hw::kUartLcr, hw::kUartLcr8);
+    isa_outb(kPrepCom1Port + hw::kUartFcr, hw::kUartFcrStart);
+    isa_outb(kPrepCom1Port + hw::kUartMcr, hw::kUartMcrStart);
 }
 
 void console_putc(char c) {
     for (uint32_t i = 0; i < 100000u; ++i) {
-        if ((isa_inb(kPrepCom1Port + 5u) & 0x20u) != 0u) break;
+        if ((isa_inb(kPrepCom1Port + hw::kUartLsr) & hw::kUartLsrThre) != 0u) break;
     }
     isa_outb(kPrepCom1Port, static_cast<uint8_t>(c));
 }
@@ -709,8 +711,8 @@ bool prep_nvram_get_var(const char* name, char* out, size_t out_len) {
 }
 
 uint8_t cmos_read(uint8_t reg) {
-    isa_outb(0x70u, reg);
-    return isa_inb(0x71u);
+    isa_outb(hw::kCmosIndex, reg);
+    return isa_inb(hw::kCmosData);
 }
 
 uint64_t prep_rtc_read() {
@@ -734,15 +736,15 @@ uint64_t prep_rtc_read() {
     // IBM PReP: MC146818 CMOS RTC at 0x70 / 0x71
     uint8_t sec = 0, min = 0, hour = 0, day = 0, mon = 0, yr = 0;
     for (int i = 0; i < 8; ++i) {
-        sec  = cmos_read(0x00u);
-        min  = cmos_read(0x02u);
-        hour = cmos_read(0x04u);
-        day  = cmos_read(0x07u);
-        mon  = cmos_read(0x08u);
-        yr   = cmos_read(0x09u);
-        if (sec == cmos_read(0x00u)) break;
+        sec  = cmos_read(hw::kRtcSeconds);
+        min  = cmos_read(hw::kRtcMinutes);
+        hour = cmos_read(hw::kRtcHours);
+        day  = cmos_read(hw::kRtcDay);
+        mon  = cmos_read(hw::kRtcMonth);
+        yr   = cmos_read(hw::kRtcYear);
+        if (sec == cmos_read(hw::kRtcSeconds)) break;
     }
-    const bool bin = (cmos_read(0x0Bu) & 0x04u) != 0u;
+    const bool bin = (cmos_read(hw::kRtcRegB) & hw::kRtcBBinary) != 0u;
     auto dec = [bin](uint8_t v) -> uint32_t { return bin ? v : hal::bcd_to_bin(v); };
     uint32_t year = dec(yr);
     year += (year < 70u) ? 2000u : 1900u;
@@ -1343,7 +1345,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 
     if (frame->vector == 0x900u) { // Decrementer timer interrupt
         if (!from_user) frame->srr1 &= ~(kMsrPow | kMsrEe);
-        if (g_callbacks && g_callbacks->on_irq && (isa_inb(kPrepCom1Port + 5u) & 0x01u)) {
+        if (g_callbacks && g_callbacks->on_irq && (isa_inb(kPrepCom1Port + hw::kUartLsr) & hw::kUartLsrDr)) {
             g_callbacks->on_irq(kConsoleIrq);
         }
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();

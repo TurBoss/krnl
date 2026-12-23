@@ -7,6 +7,7 @@
 #include "abi/endian.h"
 #include "abi/platform.h"
 #include "abi/ring.h"
+#include "hw/uart16550.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/fdt_platform.h"
@@ -145,7 +146,7 @@ inline void mmio_w32_be(uint64_t addr, uint32_t v) { *reinterpret_cast<volatile 
 
 // 16550 UART console
 void uart_putc_raw(char c) {
-    for (uint32_t i = 0; i < 100000u && !(mmio_r8(g_uart_base + 5u) & 0x20u); ++i) {}
+    for (uint32_t i = 0; i < 100000u && !(mmio_r8(g_uart_base + hw::kUartLsr) & hw::kUartLsrThre); ++i) {}
     mmio_w8(g_uart_base + 0u, static_cast<uint8_t>(c));
 }
 
