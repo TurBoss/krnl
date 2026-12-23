@@ -319,6 +319,8 @@ void test_pm2_alpha(uint32_t rounds) {
             f->unit[0].flags = abi::kPipeEnvEnable;
             classic_env(f->unit[0].env, rnd(2) ? kModulateEnv : kReplaceEnv, 1);
             st->tex[1][0].tex = tex[rnd(2)], st->tex[1][0].samp.mip = abi::PipeMipFilter::kNone;
+            // the filter of the primitive's level of detail (Mesa pm2SelectTexLevel), not per pixel: one for both
+            st->tex[1][0].samp.min = st->tex[1][0].samp.mag;
         }
         using F = abi::PipeBlendFactor;
         static constexpr F kPairs[3][2] = {{F::kSrcAlpha, F::kOneMinusSrcAlpha}, {F::kOne, F::kOneMinusSrcAlpha}, {F::kZero, F::kOne}};
