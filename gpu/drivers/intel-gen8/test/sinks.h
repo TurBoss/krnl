@@ -1,4 +1,4 @@
-// Host test model of display sinks: EDID behind the GMBUS pins
+// Host test model of display sinks: EDID behind the GMBUS pins, DPCD and EDID behind the AUX channels
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,6 +6,7 @@
 
 #include <map>
 #include <stdint.h>
+#include <utility>
 #include <vector>
 
 namespace gen8_test {
@@ -20,8 +21,22 @@ inline std::vector<uint8_t> make_edid(uint32_t ext, uint8_t tag) {
     return e;
 }
 
-// GMBUS0-3 at gm0 (vol 2c GMBUS0-GMBUS3): index reads at 0x50, segment pointer writes at 0x30
+// A DP receiver: DPCD and EDID over I2C-over-AUX; answers only at divider `need_div` if set
+struct DpSink {
+    std::vector<uint8_t> edid;
+    std::map<uint32_t, uint8_t> dpcd;
+    uint32_t need_div = 0;
+    uint8_t i2c_off = 0, i2c_seg = 0;
+};
+
+// GMBUS0-3 at gm0 (vol 2c GMBUS0-GMBUS3): index reads at 0x50, segment pointer writes at 0x30. AUX control and
+// data of DDI A-F (0x64010) and of the PCH channels B-D (0xe4110), answered from `dp` by control register.
 struct Sinks {
+    static constexpr uint32_t kAuxBusy = 1u << 31, kAuxDone = 1u << 30, kAuxTimeout = 1u << 28, kAuxRxErr = 1u << 25;
+    std::map<uint32_t, DpSink> dp;
+    std::map<uint32_t, uint32_t> aux; // AUX registers as the hardware shows them
+    uint32_t aux_send = 0, aux_xfers = 0; // send bits of the last transaction, transactions
+
     static constexpr uint32_t kHwRdy = 1u << 11, kSatoer = 1u << 10, kActive = 1u << 9, kWaitPhase = 1u << 14;
     uint32_t gm0 = 0xc5100;
     std::map<uint32_t, std::vector<uint8_t>> ddc; // EDID by GMBUS pin
@@ -34,7 +49,16 @@ struct Sinks {
         return it == ddc.end() ? nullptr : &it->second;
     }
 
+    static uint32_t aux_ctl(uint32_t r) {
+        for (uint32_t n = 0; n < 6; ++n)
+            if (r >= 0x64010 + n * 0x100 && r < 0x64028 + n * 0x100) return 0x64010 + n * 0x100;
+        for (uint32_t n = 1; n < 4; ++n)
+            if (r >= 0xe4010 + n * 0x100 && r < 0xe4028 + n * 0x100) return 0xe4010 + n * 0x100;
+        return 0;
+    }
+
     bool read(uint32_t r, uint32_t& v) {
+        if (aux_ctl(r)) return v = aux[r], true;
         if (r == gm0 + 8) return v = status | (active ? kActive : 0), true;
         if (r != gm0 + 12) return false;
         v = 0;
@@ -48,6 +72,12 @@ struct Sinks {
     }
 
     void written(uint32_t r, uint32_t v) {
+        if (const uint32_t ctl = aux_ctl(r)) {
+            if (r != ctl) aux[r] = v;
+            else if (v & kAuxBusy) aux_xfer(ctl, v);
+            else aux[ctl] &= ~(v & (kAuxDone | kAuxTimeout | kAuxRxErr));
+            return;
+        }
         if (r == gm0) pin = v & 0x1f;
         else if (r == gm0 + 12) data = v;
         else if (r == gm0 + 4) gmbus1(v);
@@ -69,6 +99,57 @@ struct Sinks {
             status = kHwRdy | kWaitPhase;
         }
     }
+
+    // One AUX transaction as xe's sim answers it: native DPCD reads and writes, I2C writes and reads at 0x50/0x30
+    void aux_xfer(uint32_t ctl, uint32_t v) {
+        const uint32_t size = v >> 20 & 0x1f;
+        aux_send = v & ~(kAuxBusy | kAuxDone | kAuxTimeout | kAuxRxErr | 0x1fu << 20), ++aux_xfers;
+        uint8_t tx[20]{}, rx[20]{};
+        for (uint32_t i = 0; i < 5; ++i)
+            for (uint32_t b = 0; b < 4; ++b) tx[i * 4 + b] = static_cast<uint8_t>(aux[ctl + 4 + i * 4] >> (24 - 8 * b));
+        const auto it = dp.find(ctl);
+        if (it == dp.end() || size < 3 || (it->second.need_div && (v & 0x7ff) != it->second.need_div))
+            return void(aux[ctl] = kAuxDone | kAuxTimeout);
+        DpSink& s = it->second;
+        const uint8_t req = tx[0] >> 4;
+        const uint32_t addr = (tx[0] & 0xfu) << 16 | uint32_t{tx[1]} << 8 | tx[2], len = size >= 4 ? tx[3] + 1u : 0;
+        uint32_t rx_len = 1;
+        if (req == 0x9) {
+            for (uint32_t i = 0; i < len; ++i) rx[1 + i] = s.dpcd.count(addr + i) ? s.dpcd[addr + i] : 0;
+            rx_len = 1 + len;
+        } else if (req == 0x8) {
+            for (uint32_t i = 0; i < len; ++i) s.dpcd[addr + i] = tx[4 + i];
+        } else if ((req & ~4) == 0x0) {
+            if (addr == 0x50 || addr == 0x30) {
+                if (len == 1) (addr == 0x30 ? s.i2c_seg : s.i2c_off) = tx[4];
+            } else {
+                rx[0] = 0x40; // I2C NACK
+            }
+        } else if ((req & ~4) == 0x1 && addr == 0x50) {
+            for (uint32_t i = 0; i < len; ++i) {
+                const uint32_t at = s.i2c_seg * 256u + s.i2c_off++;
+                rx[1 + i] = at < s.edid.size() ? s.edid[at] : 0xff;
+            }
+            rx_len = 1 + len;
+            if (req == 0x1) s.i2c_seg = 0; // stop
+        } else {
+            rx[0] = req & 8 ? 0x10 : 0x40;
+        }
+        for (uint32_t i = 0; i < 5; ++i) {
+            uint32_t w = 0;
+            for (uint32_t b = 0; b < 4; ++b) w = w << 8 | rx[i * 4 + b];
+            aux[ctl + 4 + i * 4] = w;
+        }
+        aux[ctl] = kAuxDone | rx_len << 20;
+    }
 };
+
+// DPCD receiver capabilities: revision, max link rate code, max lanes with enhanced framing
+inline DpSink dp_sink(uint8_t rev, uint8_t rate, uint8_t lanes, std::vector<uint8_t> edid) {
+    DpSink s;
+    s.edid = std::move(edid);
+    s.dpcd[0] = rev, s.dpcd[1] = rate, s.dpcd[2] = static_cast<uint8_t>(0x80 | lanes);
+    return s;
+}
 
 } // namespace gen8_test

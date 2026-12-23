@@ -4,6 +4,7 @@
 
 #include "gen8.h"
 #include "regs.h"
+#include "drivers/intel-common/ddi.h"
 #include "drivers/intel-common/gmbus.h"
 
 namespace fb::gen8 {
@@ -202,9 +203,46 @@ void display_edid(Device& d, uint32_t gmbus0, uint32_t pin) {
     d.log("display: EDID bytes ", s.edid.size(), " GMBUS pin ", pin);
 }
 
+// AUX channel of a DDI port. BDW: DDI A in the CPU from cdclk, B-D in the PCH from the raw clock (the firmware's
+// divider if RAWCLK_FREQ is unset); SKL+: all in the CPU with sync pulses, ICL keeps the IO select.
+intel::AuxCh aux_ch(const Device& d, uint32_t port) {
+    if (d.gen9()) {
+        const uint32_t ctl = intel::dp_aux_ctl(port);
+        return {ctl, reg::kAuxSendGen9 | (d.icl() ? d.rd(ctl) & reg::kAuxIoTbt : 0)};
+    }
+    const uint32_t ctl = intel::ddi::aux_ctl(port), raw_mhz = d.rd(reg::kRawclkFreq) & 0x3ff;
+    if (!port) return {ctl, intel::ddi::aux_send(intel::ddi::bdw_cdclk_khz(d.rd(intel::ddi::kLcpllCtl)))};
+    return {ctl, raw_mhz ? intel::ddi::aux_send(raw_mhz * 1000) : intel::ddi::aux_send_div(d.rd(ctl) & reg::kAuxDivMask)};
+}
+
+// Receiver capabilities and EDID of the DP sink on the transcoder's port
+void display_dp(Device& d) {
+    Display& s = d.disp;
+    intel::AuxCh ch = aux_ch(d, s.port);
+    bool ok = intel::dpcd_read(d, ch, 0, s.dpcd, sizeof(s.dpcd));
+    if (!ok && !d.gen9() && s.port && (ch.send & reg::kAuxDivMask) == (intel::ddi::aux_send(intel::ddi::kRawLptHKhz) & reg::kAuxDivMask)) {
+        ch.send = intel::ddi::aux_send_div(intel::ddi::kAuxDivLptHRetry);
+        ok = intel::dpcd_read(d, ch, 0, s.dpcd, sizeof(s.dpcd));
+    }
+    if (!ok || !s.dpcd[0]) {
+        s.aux = {}, s.edid.clear();
+        return d.log("display: no DP sink on DDI ", s.port);
+    }
+    s.aux = ch;
+    d.log("display: DP sink on DDI ", s.port, " DPCD rev ", s.dpcd[0]);
+    d.log("display: DP max rate ", s.dpcd[1], " lanes ", s.dpcd[2] & 0x1f);
+    if (!intel::aux_edid(d, ch, s.edid)) {
+        s.edid.clear();
+        return d.log("display: no EDID over AUX");
+    }
+    d.edid_data = s.edid.data(), d.edid_len = s.edid.size();
+    d.log("display: EDID bytes ", s.edid.size(), " over AUX");
+}
+
 void display_hooks(Device& d) {
     if (d.chip.platform == Platform::kChv) return chv_display_hooks(d);
     if (d.disp.mode == reg::kDdiModeHdmi || d.disp.mode == reg::kDdiModeDvi) display_edid(d, intel::kGmbusPch, ddc_pin(d, d.disp.port));
+    else if (d.disp.mode == reg::kDdiModeDpSst) display_dp(d);
     d.scanout_align = d.gen9() ? kSurfAlignGen9 : kPage;
     d.hw_set_scanout = set_scanout_hook;
     const Display& s = d.disp;

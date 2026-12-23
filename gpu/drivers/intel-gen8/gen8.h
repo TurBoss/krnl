@@ -8,6 +8,7 @@
 #include "core/vec.h"
 #include "drivers/fb_drv.h"
 #include "drivers/intel-common/hang.h"
+#include "drivers/intel-common/dp_aux.h"
 #include "drivers/intel-common/io.h"
 #include "core/mem.h"
 #include "ids.h"
@@ -98,6 +99,8 @@ struct Display {
     uint32_t port = 0;      // DDI A-E driving the transcoder
     uint32_t mode = 0;      // TRANS_DDI_FUNC_CTL mode select
     gpu::Vec<uint8_t> edid; // of the sink, empty if none answered
+    intel::AuxCh aux{};     // of a DP sink, ctl 0 if none
+    uint8_t dpcd[16]{};     // DP receiver capabilities (DPCD 0x000-0x00f)
 };
 
 struct Device : FbDev, intel::Io {
@@ -198,6 +201,7 @@ bool rcs_init(Device& d); // creates the render engine, its setup runs in each n
 bool display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used);
 void display_hooks(Device& d);
 void display_edid(Device& d, uint32_t gmbus0, uint32_t pin);
+void display_dp(Device& d);
 uint32_t chv_ddc_pin(const Device& d);
 
 // display_chv.cc

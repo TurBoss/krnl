@@ -100,6 +100,12 @@ inline constexpr uint8_t kGmbusPinLpt[4] = {0, 5, 4, 6}, kGmbusPinCnp[4] = {0, 1
 // ICP PCH (ICL, EHL, JSL): combo PHY port p has pin 1 + p, Type-C port t pin 9 + t (intel_hdmi.c:2864-2876, 2999)
 inline constexpr uint32_t kGmbusPinCombo = 1, kGmbusPinTc = 9;
 
+// DDI_AUX_CTL send bits on SKL and ICL: 1600 us timeout, 18 fast wake and 32 sync pulses (SKL vol 2c p.432, ICL
+// vol 2c p.348-351); ICL bit 11 selects the Thunderbolt IO
+inline constexpr uint32_t kAuxSendGen9 = 3u << 26 | (18 - 1) << 5 | (32 - 1), kAuxIoTbt = 1u << 11;
+// RAWCLK_FREQ of the LPT PCH, the raw clock in MHz at 9:0 (BDW vol 2c p.1222)
+inline constexpr uint32_t kRawclkFreq = 0xc6204, kAuxDivMask = 0x7ff;
+
 // BDW panel fitter, one per pipe (vol 2c PF_CTRL): enable, pipe 30:29, medium filter 0
 inline constexpr uint32_t kPfWinPos = 0x68070, kPfWinSize = 0x68074, kPfCtl = 0x68080, kPfPipeStride = 0x800;
 // SKL, ICL pipe scaler 1 (vol 2c PS_CTRL): enable, binding 27:25 0 for the pipe, medium filter 0

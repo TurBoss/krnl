@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "model.h"
+#include "drivers/intel-common/ddi.h"
 #include "drivers/intel-common/render.h"
 #include "drivers/intel-gen8/pll.h"
 
@@ -209,6 +210,7 @@ struct Gpu {
         }
         if (d.icl()) { // a panel on transcoder EDP at twice the size, the firmware scaling up
             Model::at(reg::kDdiFuncCtlEdp) = reg::kDdiFuncEnable;
+            model.sinks.dp[0x64010] = dp_sink(0x14, 0x1e, 4, make_edid(0, 0x60));
             Model::at(reg::kHtotal + reg::kTransEdp) = 2 * kW - 1, Model::at(reg::kVtotal + reg::kTransEdp) = 2 * kH - 1;
         }
         Model::at(reg::kPlaneCtl + reg::kPipeStride) = reg::kPlaneEnable; // another pipe shows memory at 24 MiB
@@ -392,11 +394,15 @@ void test_gpu(Platform p, uint16_t device) {
     CHECK(d.bcs->ok && d.rcs->ok);
     if (!d.bcs->ok || !d.rcs->ok) return;
 
-    // the EDID of the sink on the transcoder's port; none for the ICL panel on DDI A
+    // the EDID of the sink on the transcoder's port; over AUX A for the ICL panel
     const auto& want = p == Platform::kBdw ? g.model.sinks.ddc[5] : g.model.sinks.ddc[4];
     if (p == Platform::kBdw || p == Platform::kSkl) {
         CHECK(d.disp.port == (p == Platform::kBdw ? 1u : 2u) && d.edid_len == want.size() && want.size() == (p == Platform::kBdw ? 256u : 128u));
         CHECK(d.edid_data && memcmp(d.edid_data, want.data(), want.size()) == 0 && g.model.sinks.reads == want.size() / 128);
+    } else if (p == Platform::kIcl) {
+        const auto& panel = g.model.sinks.dp[0x64010].edid;
+        CHECK(d.disp.port == 0 && d.disp.aux.ctl == 0x64010 && d.disp.dpcd[0] == 0x14 && (d.disp.dpcd[2] & 0x1f) == 4);
+        CHECK(g.model.sinks.aux_send == reg::kAuxSendGen9 && d.edid_len == 128 && memcmp(d.edid_data, panel.data(), 128) == 0);
     } else {
         CHECK(d.edid_len == 0 && d.edid_data == nullptr && g.model.sinks.reads == 0);
     }
@@ -488,6 +494,59 @@ void test_gpu(Platform p, uint16_t device) {
 
 } // namespace
 
+// DP detection over each kind of AUX channel; `setup` adds the sink and the clocks
+struct DpCase {
+    const char* name;
+    Platform p;
+    uint16_t device;
+    uint32_t port, ctl, send; // expected channel and send bits, ctl 0 for no sink
+    void (*setup)(Model&);
+};
+
+void test_dp() {
+    static const DpCase kCases[] = {
+        {"bdw DDI B, PCH AUX from the LPT-H raw clock", Platform::kBdw, 0x1616, 1, 0xe4110, 3u << 26 | 3u << 16 | 63,
+         [](Model& m) { Model::at(reg::kRawclkFreq) = 125, m.sinks.dp[0xe4110] = dp_sink(0x12, 0x14, 4, make_edid(1, 0x40)); }},
+        {"bdw DDI B, LPT-H retry at divider 72", Platform::kBdw, 0x1616, 1, 0xe4110, 3u << 26 | 3u << 16 | 72, [](Model& m) {
+             Model::at(reg::kRawclkFreq) = 125, m.sinks.dp[0xe4110] = dp_sink(0x12, 0x14, 4, make_edid(0, 0x41));
+             m.sinks.dp[0xe4110].need_div = 72;
+         }},
+        {"bdw DDI C, firmware divider without RAWCLK_FREQ", Platform::kBdw, 0x1616, 2, 0xe4210, 3u << 26 | 3u << 16 | 12, [](Model& m) {
+             m.sinks.aux[0xe4210] = 0x3000c, m.sinks.dp[0xe4210] = dp_sink(0x11, 0x0a, 2, make_edid(0, 0x42));
+         }},
+        {"bdw DDI A, CPU AUX from the 540 MHz cdclk", Platform::kBdw, 0x1616, 0, 0x64010, 3u << 26 | 3u << 16 | 270,
+         [](Model& m) { Model::at(intel::ddi::kLcpllCtl) = 1u << 26, m.sinks.dp[0x64010] = dp_sink(0x14, 0x14, 4, make_edid(0, 0x43)); }},
+        {"skl DDI D, sync pulses", Platform::kSkl, 0x1912, 3, 0x64310, reg::kAuxSendGen9,
+         [](Model& m) { m.sinks.dp[0x64310] = dp_sink(0x12, 0x14, 4, make_edid(2, 0x44)); }},
+        {"icl DDI E over Thunderbolt IO", Platform::kIcl, 0x8a52, 4, 0x64410, reg::kAuxSendGen9 | reg::kAuxIoTbt, [](Model& m) {
+             m.sinks.aux[0x64410] = reg::kAuxIoTbt, m.sinks.dp[0x64410] = dp_sink(0x12, 0x14, 2, make_edid(0, 0x45));
+         }},
+        {"bdw DDI D, nothing connected", Platform::kBdw, 0x1616, 3, 0, 0, [](Model&) { Model::at(reg::kRawclkFreq) = 24; }},
+    };
+    for (const DpCase& c : kCases) {
+        const uint32_t errors = g_card.errors;
+        g_card.regs.assign(g_card.regs.size(), 0);
+        Model m(platform_info(c.p).verx10 >= 110);
+        Device d;
+        d.chip = {c.device, c.p, true, platform_info(c.p).name};
+        d.info_hw = &platform_info(c.p);
+        c.setup(m);
+        d.disp.port = c.port, d.disp.mode = reg::kDdiModeDpSst;
+        g_card.step = 10;
+        display_dp(d);
+        g_card.step = 0;
+        if (!c.ctl) {
+            CHECK(d.disp.aux.ctl == 0 && d.edid_len == 0 && m.sinks.aux_xfers > 0);
+        } else {
+            const DpSink& s = m.sinks.dp[c.ctl];
+            CHECK(d.disp.aux.ctl == c.ctl && d.disp.aux.send == c.send && m.sinks.aux_send == c.send);
+            CHECK(d.disp.dpcd[0] == s.dpcd.at(0) && d.disp.dpcd[1] == s.dpcd.at(1) && d.disp.dpcd[2] == s.dpcd.at(2));
+            CHECK(d.edid_len == s.edid.size() && d.edid_data && memcmp(d.edid_data, s.edid.data(), s.edid.size()) == 0);
+        }
+        if (g_card.errors != errors) printf("dp: %s failed\n", c.name);
+    }
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     test_ids();
@@ -495,6 +554,7 @@ int main() {
     test_lrc();
     test_ppgtt();
     test_pll();
+    test_dp();
     test_gpu(Platform::kBdw, 0x1616);
     test_gpu(Platform::kChv, 0x22b0);
     test_gpu(Platform::kSkl, 0x1912);
