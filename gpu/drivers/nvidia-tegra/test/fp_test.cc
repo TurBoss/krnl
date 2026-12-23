@@ -389,7 +389,7 @@ struct grate_fp {
                 if (key.tex_swizzle[u][c]) return false;
         for (const sh::Sampler& s : b.m.samplers)
             if (s.target == TexTarget::kCube) return false;
-        return !key.logicop && !key.point_smooth && !key.ucp_enables && key.aaline < 0;
+        return !key.logicop && !key.point_smooth && key.aaline < 0;
     }
 
     void set_blend(abi::PipeFmt fmt, const uint8_t (&swizzle)[4], abi::PipeBlendEq eq, abi::PipeBlendFactor src,
@@ -1627,23 +1627,6 @@ TEST_F(grate_fp, two_side_color) {
         sim.run();
         if (face > 0.0f) expect_out(sim, {0.25f, 0.5f, 0.75f, 1.0f}, fx10_tol, "front");
         else expect_out(sim, {1.0f, 0.75f, 0.5f, 0.25f}, fx10_tol, "back");
-    }
-}
-
-// user clip planes: discard on a negative distance of an enabled plane (nir_lower_clip_fs)
-TEST_F(grate_fp, user_clip_planes) {
-    key.ucp_enables = 0x5;
-    uint32_t cs;
-    output(varying(4, &cs));
-    compile();
-    EXPECT_TRUE(prog.discards);
-    const float d[3][4] = {{0.5f, -1.0f, 0.25f, 0.0f}, {-0.125f, 1.0f, 0.25f, 0.0f}, {0.5f, 1.0f, -0.25f, 0.0f}};
-    const bool killed[3] = {false, true, true};
-    for (uint32_t i = 0; i < 3; ++i) {
-        FpSim sim(prog);
-        sim.inputs = {{cs, {0.5f, 0.5f, 0.5f, 1.0f}}, {semantic(Sem::kClipDist, 0), {d[i][0], d[i][1], d[i][2], d[i][3]}}};
-        sim.run();
-        EXPECT_EQ(sim.killed, killed[i]) << "distances " << i;
     }
 }
 

@@ -1789,14 +1789,6 @@ struct Front {
         return !ctx.error;
     }
 
-    // user clip planes: discard on a negative interpolated clip distance (nir_lower_clip_fs)
-    void clip_planes() {
-        SVal cond = cstb(false);
-        for (uint32_t p = 0; p < 8; ++p)
-            if (key.ucp_enables >> p & 1) cond = bor(cond, slt(input(semantic(sh::Sem::kClipDist, p / 4), p % 4, false), cstf(0.0f)));
-        if (!is_c(cond)) kill(cond);
-    }
-
     // smooth points: alpha times the coverage from the point coordinate (nir_lower_point_smooth)
     void point_smooth(SVal* color) {
         SVal x = input(semantic(sh::Sem::kPointCoord, 0), 0, false), y = input(semantic(sh::Sem::kPointCoord, 0), 1, false);
@@ -1922,7 +1914,6 @@ bool from_ir(Ctx& ctx, const gpu::shader::Module& m) {
 
     Front f(ctx, m);
     if (!f.prepare()) return false;
-    if (ctx.key->ucp_enables) f.clip_planes();
     if (!f.run() || !f.outputs()) return false;
     dce(ctx);
     if (ctx.error) return false;

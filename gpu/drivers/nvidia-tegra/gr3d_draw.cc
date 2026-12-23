@@ -672,9 +672,8 @@ void build_key(const P::State& st, const ShaderObj& vs, const ShaderObj& fs, Pip
     key.flat_colors = (st.rs.flags & abi::kPipeRsFlatShade) != 0;
     key.two_side = (st.rs.flags & abi::kPipeRsTwoSide) != 0;
     key.point_smooth = (st.rs.flags & abi::kPipeRsPointSmooth) && prim == PipePrim::kPoints;
-    key.ucp_enables = static_cast<uint8_t>(st.rs.clip_mask);
     // discarding programs store depth and stencil themselves
-    if (fs.kills || key.ucp_enables) {
+    if (fs.kills) {
         const bool depth = st.zs.valid(), stencil = depth && P::fmt_has_stencil(st.zs.fmt);
         key.late_depth = depth && st.ds.depth_test && st.ds.depth_write;
         key.late_stencil = stencil && st.ds.stencil && (stencil_writes(st.ds.front) || stencil_writes(st.ds.back));
