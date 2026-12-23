@@ -698,9 +698,9 @@ struct Card {
         const auto raw = static_cast<int8_t>(t.filter >> 8 & 255);
         const double bias = r200() ? (static_cast<int32_t>(t.format_x) >> 19) / 256.0 : raw / (raw < 0 ? 127.5 : 31.875);
         if (r200() && (t.filter & 0x7f00u)) fail("TXFILTER %x", t.filter);
-        // the R200 minifies above 0 with every filter, as Direct3D 8 (no document has it; the R100 model keeps GL's 0.5)
-        const double lod = std::log2(std::max(rho, 1e-9)) + bias, thres = mag && min >= 2 && !(min & 1) && !r200() ? 0.5 : 0.0;
-        if (lod <= thres) return plane(u, at, 0, s, v, mag);
+        // minification above 0 with every filter, as GL 4.6 and Direct3D; no document gives the R100/R200 switch point
+        const double lod = std::log2(std::max(rho, 1e-9)) + bias;
+        if (lod <= 0.0) return plane(u, at, 0, s, v, mag);
         if (min < 2) return plane(u, at, 0, s, v, min & 1);
         const double l = std::min(lod, double(last));
         if (!(min & 4)) return plane(u, at, static_cast<uint32_t>(std::min(std::ceil(l + 0.5) - 1, double(last))), s, v, min & 1);
