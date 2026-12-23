@@ -315,9 +315,9 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     q.aux[0] = abi::pci_encode_bdf(bus, slot, func);
     // Prefetchable BARs are VRAM apertures: map them write-combining (VirtIO keeps its config BAR uncached).
     q.aux[1] = (parse_hex_n(ln + 8, 4) == abi::kPciVendVirtio) ? 0u : (1u << abi::kPciNumBars) - 1u;
-    // Intel Xe and Gen8-11: BAR0 holds MMIO plus the GGTT PTE array and stays uncached (Linux maps MMIO UC);
+    // Intel Xe and Gen6-11: BAR0 holds MMIO plus the GGTT PTE array and stays uncached (Linux maps MMIO UC);
     // BAR2 is the prefetchable aperture (LMEM or GMADR) and stays write-combining.
-    if (probe == probe_intel_xe_pci || probe == probe_intel_gen8_pci) q.aux[1] = 1u << 2;
+    if (probe == probe_intel_xe_pci || probe == probe_intel_gen8_pci || probe == probe_intel_gen6_pci) q.aux[1] = 1u << 2;
     // Pineview has registers in BAR0 and page table entries in BAR3. Only the aperture allows combined writes.
     const uint32_t pnv_dev = parse_hex_n(ln + 13, 4);
     if (parse_hex_n(ln + 8, 4) == 0x8086 && (pnv_dev == 0xa001 || pnv_dev == 0xa011)) q.aux[1] = 1u << 2;
