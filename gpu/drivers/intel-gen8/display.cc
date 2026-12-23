@@ -158,7 +158,7 @@ bool display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used) {
         const uint32_t surf = d.rd(reg::kPlaneSurf + at) & ~(kPage - 1);
         d.log("display: plane ", ctl, " surface ", surf);
         if (surf == fb && !found && xrgb_linear(d, ctl) && !d.rd(reg::kPlaneOffset + at)) {
-            d.disp.pipe = at, found = true;
+            d.disp.pipe = at, d.disp.index = p, found = true;
             continue;
         }
         if (!used.push({surf, surf + ((plane_bytes(d, at) + kPage - 1) & ~uint64_t{kPage - 1})}))
@@ -177,7 +177,7 @@ bool display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used) {
 }
 
 void display_hooks(Device& d) {
-    if (d.chip.platform == Platform::kChv) return d.log("display: CHV keeps the firmware's scanout");
+    if (d.chip.platform == Platform::kChv) return chv_display_hooks(d);
     d.scanout_align = d.gen9() ? kSurfAlignGen9 : kPage;
     d.hw_set_scanout = set_scanout_hook;
     const Display& s = d.disp;

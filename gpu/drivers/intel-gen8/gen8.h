@@ -87,7 +87,8 @@ struct Engine {
 };
 
 struct Display {
-    uint32_t pipe = 0;      // offset of its register block from pipe A
+    uint32_t pipe = 0;      // offset of its register block from pipe A, on CHV from MMIO 0
+    uint32_t index = 0;     // pipe A, B or C
     uint32_t trans = 0;     // offset of the transcoder from transcoder A
     uint32_t width = 0, height = 0;
     uint32_t stride = 0;    // bytes
@@ -190,6 +191,10 @@ bool blt_init(Device& d);
 // display.cc
 bool display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used);
 void display_hooks(Device& d);
+
+// display_chv.cc
+bool chv_display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used, bool& found);
+void chv_display_hooks(Device& d);
 
 // What drivers/intel-common asks for, see its device.h
 inline constexpr bool kWideAddr = true;

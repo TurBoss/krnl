@@ -155,8 +155,10 @@ bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture,
     uint64_t end = aperture < d.gtt_size ? aperture : d.gtt_size;
     if (fb_end >= end) return d.fail("pool: framebuffer outside the aperture");
     gpu::Vec<GttRange> used;
-    // the public CHV PRM documents no display planes
-    if (d.chip.platform == Platform::kChv ? !firmware_ranges(d, fb_off, fb_end, used) : !display_take(d, fb_off, used)) return false;
+    // CHV: all firmware GGTT runs stay when no plane of the VLV display shows the framebuffer
+    bool found = true;
+    if (d.chip.platform == Platform::kChv ? !chv_display_take(d, fb_off, used, found) : !display_take(d, fb_off, used)) return false;
+    if (!found && !firmware_ranges(d, fb_off, fb_end, used)) return false;
     for (const GttRange& r : used) if (r.at >= fb_end && r.at < end) end = r.at;
     for (uint64_t at = fb_off; at < fb_end; at += kPage)
         if (!(get_ggtt(d, at) & kPteP)) return d.fail("pool: framebuffer page without GTT entry");

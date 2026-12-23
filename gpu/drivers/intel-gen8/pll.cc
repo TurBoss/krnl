@@ -116,3 +116,43 @@ bool bdw_wrpll(uint32_t pixel_hz, BdwWrpll& o) {
 }
 
 } // namespace fb::gen8
+
+namespace fb::gen8 {
+
+namespace {
+
+// intel_dpll.c:283 intel_limits_chv, kHz; p2 runs 14, 12, 10, 9 ... 1 (intel_dpll.c:946)
+constexpr uint32_t kChvRefKhz = 100000, kChvVcoMin = 4800000, kChvVcoMax = 6480000;
+constexpr uint32_t kChvDotMin = 25000, kChvDotMax = 540000, kChvM2Min = 24u << 22, kChvM2Max = 175u << 22;
+constexpr uint8_t kChvP2[] = {14, 12, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+
+uint64_t div_round(uint64_t a, uint64_t b) { return (a + b / 2) / b; }
+
+} // namespace
+
+uint32_t chv_dpll_clock(ChvDpll& c) {
+    const uint32_t p = 5 * c.p1 * c.p2;
+    c.vco_khz = c.n ? static_cast<uint32_t>(div_round(uint64_t{kChvRefKhz} * c.m1 * c.m2, uint64_t{c.n} << 22)) : 0;
+    c.port_khz = p ? static_cast<uint32_t>(div_round(c.vco_khz, p)) : 0;
+    return c.port_khz;
+}
+
+// The PHY wants the largest post divider (intel_dpll.c:829); among equal ones the larger p1 comes first.
+bool chv_dpll(uint32_t port_khz, ChvDpll& out) {
+    out = {};
+    uint32_t best_p = 0;
+    for (uint32_t p1 = 4; p1 >= 2; --p1)
+        for (uint32_t p2 : kChvP2) {
+            const uint32_t p = 5 * p1 * p2;
+            if (p <= best_p) continue;
+            const uint64_t m2 = div_round(uint64_t{port_khz} * p << 22, kChvRefKhz * 2);
+            if (m2 < kChvM2Min || m2 > kChvM2Max) continue;
+            ChvDpll c{1, 2, p1, p2, static_cast<uint32_t>(m2)};
+            (void)chv_dpll_clock(c);
+            if (c.vco_khz < kChvVcoMin || c.vco_khz > kChvVcoMax || c.port_khz < kChvDotMin || c.port_khz > kChvDotMax) continue;
+            out = c, best_p = p;
+        }
+    return best_p != 0;
+}
+
+} // namespace fb::gen8

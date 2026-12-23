@@ -29,7 +29,7 @@ template <class... T> void add(gpu::Vec<char>& out, const char* key, T... value)
 void status_hook(FbDev* self, gpu::Vec<char>& out) {
     Device& d = dev(self);
     (void)out.append(" pipe=", 6);
-    (void)out.push(static_cast<char>('A' + d.disp.pipe / reg::kPipeStride));
+    (void)out.push(static_cast<char>('A' + d.disp.index));
     const Engine* const engines[] = {d.rcs, d.bcs};
     for (const Engine* e : engines) {
         if (!e) continue;

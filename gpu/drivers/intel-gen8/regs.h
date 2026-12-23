@@ -98,4 +98,42 @@ inline constexpr uint32_t kPfWinPos = 0x68070, kPfWinSize = 0x68074, kPfCtl = 0x
 inline constexpr uint32_t kPsWinPos = 0x68170, kPsWinSize = 0x68174, kPsCtrl = 0x68180, kPsStride = 0x100;
 inline constexpr uint32_t kPsPipeStride = 0x800, kScalerEnable = 1u << 31;
 
+// ---- VLV/CHV display (Gen8 LP): the public CHV PRM has no display volume, values from Linux 7.3 i915 ----
+
+// Display MMIO base and the pipe, transcoder and cursor blocks of pipes A-C (intel_display_device.c:79-109, 158, 181)
+inline constexpr uint32_t kVlvBase = 0x180000;                        // intel_display_reg_defs.h:46
+inline constexpr uint32_t kChvPipeOff[3] = {0, 0x1000, 0x4000};       // from PIPE_A_OFFSET 0x70000
+inline constexpr uint32_t kChvTransOff[3] = {0, 0x1000, 0x3000};      // from TRANSCODER_A_OFFSET 0x60000
+inline constexpr uint32_t kChvCursorOff[3] = {0, 0x40, 0x60};         // from CURSOR_A_OFFSET 0x70080
+
+// Primary plane (i9xx_plane_regs.h:14-87), by the pipe block; PIPESRC and timings by the transcoder block
+inline constexpr uint32_t kDspLinOff = 0x70184, kDspTileOff = 0x701a4; // DSPSURF, DSPSTRIDE, DSPSURFLIVE as kPlane*
+inline constexpr uint32_t kDspRotate180 = 1u << 15, kDspMirror = 1u << 8; // mirror: CHV pipe B only
+inline constexpr uint32_t kDspFmtXrgb8888 = 6u << 26;                     // DISP_FORMAT_BGRX888
+
+// Sprites, two per pipe at 0x100 * (2 * pipe + sprite) (intel_sprite_regs.h:229-301)
+inline constexpr uint32_t kSpCntr = 0x72180, kSpLinOff = 0x72184, kSpStride = 0x72188, kSpSize = 0x72190;
+inline constexpr uint32_t kSpSurf = 0x7219c, kSpTileOff = 0x721a4, kSpStep = 0x100;
+inline constexpr uint32_t kSpEnable = 1u << 31, kSpTiled = 1u << 10;
+
+// Cursor (intel_cursor_regs.h:11-45): mode in 5:0, 32 bits per pixel in modes 2, 3 and 7 (64, 128, 256 square)
+inline constexpr uint32_t kCurCntr = 0x70080, kCurBase = 0x70084, kCurModeMask = 0x27;
+
+// Pipe state (intel_display_regs.h:869, 1104): TRANSCONF, PIPE_FRMCOUNT_G4X as kPipeConf, kFrameCount
+inline constexpr uint32_t kTransEnable = 1u << 31, kTransState = 1u << 30;
+
+// GMCH panel fitter, one for all pipes (intel_pfit_regs.h:10-35)
+inline constexpr uint32_t kPfitControl = 0x61230, kPfitEnable = 1u << 31, kPfitPipeShift = 29;
+
+// DPLL and DPLL_MD per pipe (intel_display_regs.h:146-185, 315-349), CBR4 for DPLL_MD of pipes B, C (:1073)
+inline constexpr uint32_t kChvDpll[3] = {0x6014, 0x6018, 0x6030}, kChvDpllMd[3] = {0x601c, 0x6020, 0x603c};
+inline constexpr uint32_t kDpllVco = 1u << 31, kDpllRefClk = 1u << 29, kDpllVgaDis = 1u << 28, kDpllLock = 1u << 15;
+inline constexpr uint32_t kDpllCriClk = 1u << 14, kDpllSscRefChv = 1u << 13, kDpllMdMultShift = 8;
+inline constexpr uint32_t kCbr4 = 0x70450;
+inline constexpr uint32_t cbr_dpllbmd(uint32_t pipe) { return 1u << (7 + pipe * 11); }
+
+// IOSF sideband doorbell (i915_reg.h:155-181)
+inline constexpr uint32_t kIosfDoorbell = 0x2100, kIosfData = 0x2104, kIosfAddr = 0x2108, kIosfBusy = 1u << 0;
+inline constexpr uint32_t kIosfPortDpio = 0x12, kIosfPortDpio2 = 0x1a, kIosfPortCck = 0x14, kIosfPortPunit = 0x04;
+
 } // namespace fb::gen8::reg

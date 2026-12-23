@@ -30,3 +30,20 @@ struct BdwWrpll {
 bool bdw_wrpll(uint32_t pixel_hz, BdwWrpll& out);
 
 } // namespace fb::gen8
+
+namespace fb::gen8 {
+
+// CHV DPIO PLL from the 100 MHz reference: VCO = ref * m1 * m2 / n, port clock = VCO / (5 * p1 * p2)
+// (Linux 7.3 intel_dpll.c:363 chv_calc_dpll_params, limits :283 intel_limits_chv)
+struct ChvDpll {
+    uint32_t n = 0, m1 = 0, p1 = 0, p2 = 0;
+    uint32_t m2 = 0;                  // 10.22 fixed point: integer in 31:22, fraction in 21:0
+    uint32_t vco_khz = 0, port_khz = 0;
+};
+
+// The largest post divider whose VCO and m2 are in range, n = 1 and m1 = 2; false if none
+bool chv_dpll(uint32_t port_khz, ChvDpll& out);
+// VCO and port clock of the dividers in out, as read back from the PHY
+uint32_t chv_dpll_clock(ChvDpll& c);
+
+} // namespace fb::gen8
