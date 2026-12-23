@@ -8,8 +8,13 @@
 #include "render_cmd.h"
 #include "drivers/intel-common/render_compute.h"
 
-namespace fb::xe {
+namespace fb::xe::XE_GEN {
 
+#if XE_VERX10 >= 125
+// CFE_STATE and COMPUTE_WALKER replace the media pipeline and the payload has no CURBE (ACM vol 2a): not done yet,
+// hw_caps() reports no compute
+bool emit_compute(Device&, Batch&, const ComputeSetup&) { return false; }
+#else
 namespace {
 
 using namespace gx;
@@ -110,5 +115,6 @@ bool emit_compute(Device& d, Batch& b, const ComputeSetup& s) {
     select_pipeline(b, PIPELINE_SELECT::_3D);
     return !b.oom;
 }
+#endif
 
-} // namespace fb::xe
+} // namespace fb::xe::XE_GEN

@@ -2477,10 +2477,10 @@ GEN8_HDRS := $(wildcard gpu/drivers/intel-gen8/*.h) $(INTEL_RENDER_HDRS) gpu/dri
 	gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h \
 	$(FB_DRV_H) $(ABI_HDRS) include/abi/pci.h user/common/ring_client.h
 
-XE_SRCS := driver uncore mem mtl disp_core disp14 cx0 tc14 dpll ddi modeset display display_fw platform engine blt tiles rcs render_state render_depth render_compute layout $(INTEL_RENDER)
+XE_SRCS := driver uncore mem mtl disp_core disp14 cx0 tc14 dpll ddi modeset display display_fw platform engine blt tiles rcs render_gen render_state render_depth render_compute render_state125 render_depth125 render_compute125 layout $(INTEL_RENDER)
 XE_EU_SRCS := gen encode flow msg swsb isel fp64 stage geom geom60 tess tess75 compute compute60 opt sched ra spill legalize cg
 XE_OBJS := $(patsubst %,$(USER_DIR)/fb_xe_%.o,$(XE_SRCS)) $(patsubst %,$(USER_DIR)/fb_xe_eu_%.o,$(XE_EU_SRCS))
-XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-xe/gt.h $(INTEL_RENDER_HDRS) \
+XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drivers/intel-xe/render_gen.h gpu/drivers/intel-xe/xe_genxml125.h gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-xe/gt.h $(INTEL_RENDER_HDRS) \
 	gpu/drivers/intel-xe/xe_genxml.h gpu/drivers/intel-xe/eu/cg.h gpu/core/util/sw_fmt.h gpu/drivers/intel-xe/regs.h gpu/drivers/intel-xe/mmio.h \
 	gpu/drivers/intel-xe/display.h gpu/drivers/intel-common/gmbus.h gpu/drivers/intel-common/dp_aux.h gpu/drivers/intel-common/dp_link.h gpu/drivers/intel-xe/xe_tables.h gpu/drivers/intel-common/devid.h gpu/drivers/common/mode.h \
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h gpu/core/pipe.h $(FB_DRV_H) \
@@ -3147,6 +3147,9 @@ $(USER_DIR)/fb_intel_%.o: gpu/drivers/intel-common/%.cc $(GEN6_HDRS)
 $(USER_DIR)/fb_xe_%.o: gpu/drivers/intel-xe/%.cc $(XE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+# the Gfx12.5 builds include the source of Gfx12
+$(foreach f,render_state render_depth render_compute,$(eval $(USER_DIR)/fb_xe_$(f)125.o: gpu/drivers/intel-xe/$(f).cc))
 
 $(USER_DIR)/fb_xe_%.o: gpu/drivers/intel-common/%.cc $(XE_HDRS)
 	@mkdir -p $(dir $@)

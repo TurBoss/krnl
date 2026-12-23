@@ -18,10 +18,14 @@ constexpr uint64_t kDriverLmem = 32ull << 20;      // CPU-visible LMEM kept for 
 constexpr uint64_t kDriverGgtt = 16ull << 20;      // GGTT space kept for driver objects
 constexpr uint64_t kPoolAlign = kBigPage;
 
-// MTL: DSM is all the CPU-visible memory there is, the driver keeps a quarter of it
+// MTL: DSM is all the CPU-visible memory there is. The driver keeps a quarter of it, at least the 3D batch arena (16 MiB)
+// with its contexts, rings and shader heap, at most half
 uint64_t driver_lmem(const Device& d) {
     if (!d.mtl) return kDriverLmem;
-    const uint64_t q = (d.lmem_bar - d.lmem_lo) / 4 & ~(kBigPage - 1);
+    constexpr uint64_t kMin3d = 24ull << 20;
+    const uint64_t dsm = d.lmem_bar - d.lmem_lo, half = dsm / 2 & ~(kBigPage - 1);
+    uint64_t q = dsm / 4 & ~(kBigPage - 1);
+    if (q < kMin3d) q = kMin3d < half ? kMin3d : half;
     return q < kDriverLmem ? q : kDriverLmem;
 }
 
@@ -136,6 +140,14 @@ bool pool_init(Device& d) {
     const uint64_t cpu = d.igpu ? d.lmem_end - d.region : d.lmem_bar - d.lmem_lo;
     uint64_t size = d.ggtt_size - 2 * kPage;
     if (cpu < size) size = cpu;
+    if (d.mtl) { // the GGTT is not the limit: only the driver's LMEM comes off the DSM
+        const uint64_t keep = driver_lmem(d), ggtt = d.ggtt_size - 2 * kPage - kDriverGgtt;
+        if (cpu <= keep + kPoolAlign) return d.fail("pool: stolen memory too small");
+        size = (cpu - keep < ggtt ? cpu - keep : ggtt) & ~(kPoolAlign - 1);
+        d.scanout = lmem_alloc(d, size, kPoolAlign, true);
+        if (!d.scanout || !ggtt_map(d, d.scanout, kPoolAlign)) return d.fail("pool: allocation failed");
+        return true;
+    }
     // The pool is GGTT-mapped page by page; keep it modest so boot stays fast (and under the 4 GiB GGTT window).
     if (d.bmg && size > (256ull << 20)) size = 256ull << 20;
     const uint64_t keep = driver_lmem(d) + (d.igpu ? 0 : kDriverGgtt); // integrated: the GGTT heap lies above the region
@@ -253,8 +265,8 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         sysmem_hook(d);
         if (rcs_init(d)) {
             set_info(d, " rcs");
-            if (d.bmg || d.mtl) {
-                set_info(d, " 3d sw"); // Xe2 and Xe-LPG 3D pipeline state not implemented yet: gpu-srv software fallback
+            if (d.bmg) {
+                set_info(d, " 3d sw"); // Xe2 3D pipeline state not implemented yet: gpu-srv software fallback
             } else if (render_init(d) && rect_init(d)) {
                 render_hook(d);
                 color_hooks(d);

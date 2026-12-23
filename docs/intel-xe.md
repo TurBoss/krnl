@@ -1077,9 +1077,9 @@ the notes say.
   The top of DSM is reserved: 1 to 8 MiB from `STOLEN_RESERVED` bits 8:7, or from the GSC PSMI base when the
   BIOS placed it inside DSM (Wa_14019821291, media 13.00).
   The driver uses the rest of DSM like a small DG1 LMEM: `lmem_lo` is 8 MiB, and the CPU writes through
-  write-combined BAR2. A quarter of DSM, at most 32 MiB, stays with the driver for rings, contexts and page
-  tables; the pool gets the rest. Buffers in system memory use the existing `hw_sys_take` path, with PPGTT PAT
-  index 3.
+  write-combined BAR2. A quarter of DSM stays with the driver for rings, contexts, page tables and the 3D batch
+  arena: at least 24 MiB (at most half of DSM), at most 32 MiB. The pool gets the rest; the GGTT does not limit it.
+  Buffers in system memory use the existing `hw_sys_take` path, with PPGTT PAT index 3.
   Open: with a small BIOS DSM (64 MiB is common), the pool is a few tens of MiB. A pool of system pages
   (the Gen12 region model, with a cached CPU mapping instead of an aperture) is the follow-up.
 - **PAT.** Entries 0 to 4 are generated from Linux `xelpg_setup_private_ppat`: 0 WB, 1 WT, 2 UC, 3 WB 1-way coherent,
@@ -1203,9 +1203,37 @@ the notes say.
   `PIPELINE_SELECT` uses mask bits 0x93.
   The breadcrumb drops FLUSH_L3 and the depth stall, and adds the Wa_14016712196 dummy depth flush.
   `MI_MODE` turns nested batch buffers off (`fakewa_disable_nestedbb_mode`). The RCS self-test passes in the host
-  test; 3D is still missing.
+  test.
+- **3D (Gfx12.5).** `render_state.cc`, `render_depth.cc` and `render_compute.cc` are built twice. They build
+  once for Gfx12 (namespace `fb::xe::g120`, `xe_genxml.h`). They build again for Gfx12.5 through
+  `render_*125.cc`, which define `XE_VERX10` 125 and use `xe_genxml125.h` as `gx`. `render_gen.cc` selects the
+  `StateGen` table by `gfx >= 1250` for the entry points intel-common calls. The Gfx12.5 differences:
+  - URB: `3DSTATE_URB_ALLOC_VS/HS/DS/GS`, slice N as slice 0, and zero `TASK`/`MESH` allocations. The URB has no
+    4 KB per L3 bank taken off.
+  - Thread counts and URB size: there is no PRM and no table for MTL, Linux reads them from the GuC hwconfig.
+    `render_gen.cc` `kGfx125Limits` holds one row per GMD_ID range and is UNVERIFIED. The values are at or below
+    Mesa's `XEHP_PLACEHOLDER_THREADS_AND_URB`: VS 546, GS 312 (Wa_18040209780), HS 336, DS 546, 64 per PSD,
+    URB 256 KB with 32 KB push constants.
+  - Push constants: no `3DSTATE_PUSH_CONSTANT_ALLOC_PS`. Intel HSD 1209977789, cited in Mesa 696163d0e2f, says SBE
+    fetches PS constants and the command is ignored; the ACM PRM still lists it. Then comes Wa_18022330953, a
+    zero-length `3DSTATE_CONSTANT_ALL` of all stages.
+  - Scratch: a `SURFTYPE_SCRATCH` RAW surface state per stage and batch. Its pitch is the per-thread size
+    (at most 256 KB). It has one entry per thread ID: dual subslices up to the highest enabled one, times
+    16 EUs times 8 threads (`Device::dss_ids`). `ScratchSpaceBuffer` holds its offset >> 6. It is 128 B aligned so
+    that g0.5 bit 10 stays clear for the a0 length field.
+  - Surfaces: Tile4 for tiled surfaces and the null surface. The horizontal alignment is in bytes (ACM vol 2d):
+    linear 128, tiled 24/48/96 bpp 16, 64/128 bpp 64, otherwise 32 (`halign_code`, layout.cc `halign125`).
+    L1 cache control is WB in surface states and `STATE_BASE_ADDRESS`. MOCS index 1 (2): L3 and L4 WB.
+  - Depth, stencil and HiZ buffers are `TILE4`. A HiZ block covers 8x8 pixels, so `hiz_shape` has rows of
+    height / 8. The D16 HiZ chicken bits are Gfx12.0 only. The depth stall stays with every depth flush (ACM
+    vol 9 depth clears).
+  - TE: distribution off (one geometry pipe), with iris' patch thresholds.
+  - Not yet: multisampling (needs Tile64) and compute (`CFE_STATE`/`COMPUTE_WALKER`, a payload without CURBE).
+    `hw_caps()` reports both as absent.
+  The host test `test_mtl3d` draws on MTL and decodes the batch with today's Mesa gen125 genxml.
+  `tmp/xe-dec/build-lib.sh` flattens that genxml and converts it for the Mesa 21.3 decoder.
 - **Not done.** The following parts are missing:
-  - 3D on Gfx12.5: gpu-srv reports `3d sw`;
+  - Gfx12.5 compute and multisampling (Tile64);
   - GT frequency: the RP registers moved, so the firmware default stays;
   - display 14: Thunderbolt alt mode, eDP panel power, DSC, UHBR, the VBT;
   - HuC and GSC.
