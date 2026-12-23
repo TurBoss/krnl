@@ -1476,13 +1476,16 @@ struct GlslRun {
     Program p;
     bool ok = false;
 };
-void glsl_compile(GlslRun& r, const char* src, const Key& key) {
+bool glsl_compile(GlslRun& r, const char* src, const Key& key) {
     std::string err;
-    ASSERT_TRUE(glsl_fs(src, r.fs, err)) << err;
+    const bool parsed = glsl_fs(src, r.fs, err);
+    EXPECT_TRUE(parsed) << err;
+    if (!parsed) return false;
     const char* why = nullptr;
     r.ok = fb::tegra::fp::compile(r.fs, key, r.p, &why);
-    ASSERT_TRUE(r.ok) << (why ? why : "?");
-    check_words(r.p);
+    EXPECT_TRUE(r.ok) << (why ? why : "?");
+    if (r.ok) check_words(r.p);
+    return r.ok;
 }
 uint32_t input_slot(const sh::Module& fs, uint32_t i) { return semantic(fs.inputs[i].sem, fs.inputs[i].index); }
 void expect_out(const FpSim& sim, const float (&e)[4], float tol, const char* what) {
@@ -1495,7 +1498,7 @@ TEST_F(grate_fp, texture_wraps) {
     const char* src = "uniform sampler2D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture2D(s, t); }\n";
     key.tex_wrap[0][0] = uint8_t(Wrap::kRepeat), key.tex_wrap[0][1] = uint8_t(Wrap::kMirror);
     GlslRun r;
-    glsl_compile(r, src, key);
+    ASSERT_TRUE(glsl_compile(r, src, key));
     FpSim sim(r.p);
     sim.inputs = {{input_slot(r.fs, 0), {1.25f, 1.25f, 0, 0}}};
     sim.run();
@@ -1505,7 +1508,7 @@ TEST_F(grate_fp, texture_wraps) {
     const float border[4] = {0.125f, 0.375f, 0.625f, 0.875f};
     std::memcpy(key.tex_border[0], border, sizeof(border));
     GlslRun b;
-    glsl_compile(b, src, key);
+    ASSERT_TRUE(glsl_compile(b, src, key));
     FpSim in(b.p), out(b.p);
     in.inputs = {{input_slot(b.fs, 0), {0.5f, 0.75f, 0, 0}}};
     out.inputs = {{input_slot(b.fs, 0), {0.5f, 1.25f, 0, 0}}};
@@ -1518,12 +1521,12 @@ TEST_F(grate_fp, texture_wraps) {
 TEST_F(grate_fp, texture_lod_bias) {
     key.tex_lod_bias[0] = 1.5f;
     GlslRun k;
-    glsl_compile(k, "uniform sampler2D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture2D(s, t); }\n", key);
+    ASSERT_TRUE(glsl_compile(k, "uniform sampler2D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture2D(s, t); }\n", key));
     key.tex_lod_bias[0] = 0.0f;
     GlslRun e;
-    glsl_compile(e, "uniform sampler2D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture2D(s, t, 1.5); }\n", key);
+    ASSERT_TRUE(glsl_compile(e, "uniform sampler2D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture2D(s, t, 1.5); }\n", key));
     GlslRun n;
-    glsl_compile(n, "uniform sampler2D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture2D(s, t); }\n", key);
+    ASSERT_TRUE(glsl_compile(n, "uniform sampler2D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture2D(s, t); }\n", key));
     auto same = [](const Program& x, const Program& y) {
         if (x.tex.size() != y.tex.size() || x.mfu.size() != y.mfu.size()) return false;
         for (size_t i = 0; i < x.tex.size(); ++i)
@@ -1541,7 +1544,7 @@ TEST_F(grate_fp, shadow_compare) {
     for (uint32_t f = 0; f < 8; ++f) {
         key.tex_compare[0] = uint8_t(f);
         GlslRun r;
-        glsl_compile(r, src, key);
+        ASSERT_TRUE(glsl_compile(r, src, key));
         for (float ref : refs) {
             FpSim sim(r.p);
             sim.inputs = {{input_slot(r.fs, 0), {texel, 0.5f, ref, 0}}};
@@ -1560,7 +1563,7 @@ TEST_F(grate_fp, shadow_compare) {
 TEST_F(grate_fp, depth_texture_d16) {
     key.tex_depth = 1;
     GlslRun r;
-    glsl_compile(r, "uniform sampler2D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture2D(s, t); }\n", key);
+    ASSERT_TRUE(glsl_compile(r, "uniform sampler2D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture2D(s, t); }\n", key));
     FpSim sim(r.p);
     sim.inputs = {{input_slot(r.fs, 0), {0.75f, 0.5f, 0, 0}}};
     sim.run();
@@ -1571,7 +1574,7 @@ TEST_F(grate_fp, depth_texture_d16) {
 // texture1D as a one texel high 2D lookup (t = s * width), rectangles scaled by the inverse size
 TEST_F(grate_fp, texture_1d_rect_size) {
     GlslRun one;
-    glsl_compile(one, "#version 120\nuniform sampler1D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture1D(s, t.x); }\n", key);
+    ASSERT_TRUE(glsl_compile(one, "#version 120\nuniform sampler1D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture1D(s, t.x); }\n", key));
     FpSim a(one.p);
     a.tex_size[0][0] = 64.0f, a.tex_size[0][1] = 1.0f;
     a.inputs = {{input_slot(one.fs, 0), {0.0078125f, 0.0f, 0, 0}}};
@@ -1579,8 +1582,8 @@ TEST_F(grate_fp, texture_1d_rect_size) {
     expect_out(a, {0.0078125f, 0.5f, 0.00390625f, 0.25f}, fx10_tol, "1d");
 
     GlslRun rect;
-    glsl_compile(rect, "#version 120\n#extension GL_ARB_texture_rectangle : enable\nuniform sampler2DRect s;\nvarying vec2 t;\n"
-                       "void main() { gl_FragColor = texture2DRect(s, t); }\n", key);
+    ASSERT_TRUE(glsl_compile(rect, "#version 120\n#extension GL_ARB_texture_rectangle : enable\nuniform sampler2DRect s;\nvarying vec2 t;\n"
+                       "void main() { gl_FragColor = texture2DRect(s, t); }\n", key));
     FpSim b(rect.p);
     b.tex_size[0][0] = 32.0f, b.tex_size[0][1] = 16.0f;
     b.inputs = {{input_slot(rect.fs, 0), {8.0f, 12.0f, 0, 0}}};
@@ -1588,12 +1591,28 @@ TEST_F(grate_fp, texture_1d_rect_size) {
     expect_out(b, {0.25f, 0.75f, 0.1875f, 0.25f}, fx10_tol, "rect");
 
     GlslRun size;
-    glsl_compile(size, "#version 130\nuniform sampler2D s;\nvoid main() { gl_FragColor = vec4(vec2(textureSize(s, 0)) / 64.0, 0.0, 1.0); }\n",
-                 key);
+    ASSERT_TRUE(glsl_compile(size, "#version 130\nuniform sampler2D s;\nvoid main() { gl_FragColor = vec4(vec2(textureSize(s, 0)) / 64.0, 0.0, 1.0); }\n",
+                 key));
     FpSim c(size.p);
     c.tex_size[0][0] = 32.0f, c.tex_size[0][1] = 16.0f;
     c.run();
     expect_out(c, {0.5f, 0.25f, 0.0f, 1.0f}, fx10_tol, "textureSize");
+}
+
+// gl_FragDepth stored as the 20 bit depth's fx10 halves (lower_frag_depth), late depth with the colour
+TEST_F(grate_fp, frag_depth_write) {
+    GlslRun r;
+    ASSERT_TRUE(glsl_compile(r, "#version 120\nvarying vec2 t;\nvoid main() { gl_FragColor = vec4(t, 0.0, 1.0); gl_FragDepth = t.x * 2.0 - 0.5; }\n", key));
+    EXPECT_TRUE(r.p.late_depth);
+    for (float x : {0.2f, 0.25f, 0.3f, 0.5f, 0.62f, 0.7499f, 0.9f}) {
+        FpSim sim(r.p);
+        sim.inputs = {{input_slot(r.fs, 0), {x, 0.5f, 0, 0}}};
+        sim.run();
+        expect_out(sim, {x, 0.5f, 0.0f, 1.0f}, fx10_tol, "colour next to the depth");
+        EXPECT_EQ(sim.depth_stores, 1u);
+        const float d = std::fmin(std::fmax(x * 2.0f - 0.5f, 0.0f), 1048575.0f / 1048576.0f);
+        EXPECT_NEAR(sim.depth_out, d, 2.5e-4f) << "depth of " << x;
+    }
 }
 
 // two-sided colour: the back colour on back faces, gl_FrontFacing from pface
