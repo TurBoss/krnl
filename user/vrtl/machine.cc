@@ -16,10 +16,11 @@ using namespace hw;
 
 constexpr uint32_t kIrqTimer = 0, kIrqKbd = 1, kIrqUart = 4, kIrqAux = 12;
 constexpr int kFullMs = 100;
-constexpr uint64_t kInputNs = 10'000'000; // a busy guest's console is polled this often
 constexpr uint16_t kResetPort = 0xCF9, kPort92 = 0x92;
 constexpr uint16_t kAcpiPm1a = 0x604; // as QEMU's PC: S5 powers off
 constexpr uint32_t kAcpiSleep = 1u << 13;
+
+static uint64_t min(uint64_t a, uint64_t b) { return a < b ? a : b; }
 
 uint64_t now_ns() {
     timespec t{};
@@ -40,13 +41,22 @@ static uint32_t measure_tsc_khz() {
     return static_cast<uint32_t>((rdtsc() - c0) * 1'000'000u / (t1 - t0));
 }
 
-void Machine::take_input(int ms) {
-    if (uart_.room() == 0) { // the guest has not read what came before
-        if (ms != 0) poll(nullptr, 0, ms < 0 || ms > kFullMs ? kFullMs : ms);
-        return;
+bool Machine::take_input(int ms) {
+    const bool typing = !console_.at_end() && uart_.room() != 0; // else the guest has not read what came before
+    fds_.clear();
+    if (typing) fds_.push({0, POLLIN, 0});
+    for (size_t i = 0; i < pci_.size(); ++i) pci_[i].add_fds(fds_);
+    if (!typing && !console_.at_end() && (ms < 0 || ms > kFullMs)) ms = kFullMs;
+    if (fds_.size() || ms) poll(fds_.data(), static_cast<nfds_t>(fds_.size()), ms);
+    if (typing && fds_[0].revents) {
+        for (int c = 0; uart_.room() && (c = console_.read(0)) >= 0;) uart_.receive(static_cast<uint8_t>(c));
+        if (console_.quit()) stop_ = Stop::kQuit;
     }
-    for (int c = console_.read(ms); c >= 0; c = uart_.room() ? console_.read(0) : -1) uart_.receive(static_cast<uint8_t>(c));
-    if (console_.quit()) stop_ = Stop::kQuit;
+    bool any = false;
+    const pollfd* fds = fds_.data() + typing;
+    const uint64_t now = now_ns();
+    for (size_t i = 0; i < pci_.size(); ++i) any |= pci_[i].service(fds, now);
+    return any;
 }
 
 void Machine::update_irqs(uint64_t now) {
@@ -65,14 +75,21 @@ void Machine::update_irqs(uint64_t now) {
     }
 }
 
+uint64_t Machine::devices_due() const {
+    uint64_t t = kNever;
+    for (size_t i = 0; i < pci_.size(); ++i)
+        if (pci_[i].deadline() < t) t = pci_[i].deadline();
+    return t;
+}
+
 // HLT: until an interrupt comes.
 void Machine::wait() {
     uart_.flush(1);
     for (uint64_t now = now_ns(); stop_ == Stop::kNone; now = now_ns()) {
         update_irqs(now);
         if (pics_.pending()) return;
-        const uint64_t due = pit_.next_irq();
-        const int ms = due == kNever ? (console_.at_end() ? 1000 : -1) : static_cast<int>((due - now + 999'999u) / 1'000'000u);
+        const uint64_t due = min(pit_.next_irq(), devices_due());
+        const int ms = due == kNever ? (console_.at_end() ? 1000 : -1) : due <= now ? 0 : static_cast<int>((due - now + 999'999u) / 1'000'000u);
         take_input(ms);
     }
 }
@@ -83,17 +100,17 @@ Machine::Stop Machine::run() {
     abi::VmRun r{};
     while (stop_ == Stop::kNone) {
         const uint64_t now = now_ns();
-        if (now >= next_input_) {
+        if (now >= next_input_ || now >= devices_due()) {
             uart_.flush(1);
-            take_input(0);
-            next_input_ = now + kInputNs;
+            input_ns_ = take_input(0) ? kBusyInputNs : input_ns_ < kInputNs / 2u ? input_ns_ * 2u : kInputNs;
+            next_input_ = now + input_ns_;
         }
         update_irqs(now);
         if (pics_.pending()) {
             if (r.exit.irq_ready && !(r.event & abi::kVmEventValid)) r.event = abi::kVmEventIrq | pics_.ack();
             else r.flags |= abi::kVmRunIrqWindow;
         }
-        const uint64_t until = pit_.next_irq() < next_input_ ? pit_.next_irq() : next_input_;
+        const uint64_t until = min(min(pit_.next_irq(), devices_due()), next_input_);
         r.limit_us = until > now ? static_cast<uint32_t>((until - now) / 1000u + 1u) : 1u;
         if (!vm_.run(r)) {
             fprintf(stderr, "vrtl: the kernel cannot run the VM\n");

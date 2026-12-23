@@ -14,7 +14,7 @@ using namespace vrtl;
 namespace {
 
 int usage() {
-    fputs("usage: vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]...\n"
+    fputs("usage: vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]... [-net user]\n"
           "       vrtl FILE.com [ARGS]\n"
           "Runs a Linux bzImage or a Multiboot kernel with a serial console, or a DOS program.\n"
           "Ctrl-A x ends it.\n",
@@ -59,6 +59,7 @@ const char* stop_name(Machine::Stop s) {
 extern "C" int main(int argc, char** argv) {
     const char *kernel = nullptr, *append = "", *initrd = nullptr;
     usr::Vec<char*> disks;
+    bool net = false;
     unsigned long mib = 128;
     constexpr unsigned long kMinMib = 2, kMaxMib = 3072; // below the PCI hole
     int i = 1;
@@ -69,6 +70,7 @@ extern "C" int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "-append")) append = value;
         else if (!strcmp(argv[i], "-initrd")) initrd = value;
         else if (!strcmp(argv[i], "-disk")) disks.push(value);
+        else if (!strcmp(argv[i], "-net") && !strcmp(value, "user")) net = true;
         else if (!strcmp(argv[i], "-m")) {
             char* end = nullptr;
             mib = strtoul(value, &end, 10);
@@ -99,6 +101,7 @@ extern "C" int main(int argc, char** argv) {
     Devices devices;
     for (char* spec : disks)
         if (!add_disk(vm, devices, spec)) return 1;
+    if (net && !devices.add(new VirtioNet(vm))) return 1;
     console.open();
     const Machine::Stop stop = Machine(vm, console, devices.pci).run();
     fprintf(stderr, "\r\nvrtl: guest %s\r\n", stop_name(stop));

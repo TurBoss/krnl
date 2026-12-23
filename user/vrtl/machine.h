@@ -23,9 +23,14 @@ public:
     Stop run();
 
 private:
+    // Input is polled for this often while the guest runs, and while some comes
+    static constexpr uint64_t kInputNs = 10'000'000, kBusyInputNs = 200'000;
+
     void wait();
-    void take_input(int ms);
+    // Input for the UART and the devices, waiting for it up to ms (-1: until there is some); true if there was any
+    bool take_input(int ms);
     void update_irqs(uint64_t now);
+    uint64_t devices_due() const;
     bool handle(abi::VmRun& r);
     void port_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
     bool port_byte(uint16_t port, bool in, uint8_t& v);
@@ -42,7 +47,8 @@ private:
     Ps2 ps2_;
     Rtc rtc_;
     uint8_t port92_ = 2; // A20 is open
-    uint64_t next_input_ = 0;
+    usr::Vec<pollfd> fds_;
+    uint64_t next_input_ = 0, input_ns_ = kInputNs;
     uint64_t apic_base_ = 0, misc_enable_ = 0;
     uint32_t tsc_khz_ = 0;
     Stop stop_ = Stop::kNone;

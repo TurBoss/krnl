@@ -5,6 +5,7 @@
 #pragma once
 
 #include "common/vec.h"
+#include "libc/poll.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -25,6 +26,12 @@ public:
     // An access of size bytes at an offset into the BAR
     virtual void bar_io(uint32_t at, bool in, uint32_t size, uint32_t& v) = 0;
     virtual bool irq() const = 0;
+
+    // Descriptors of the host it waits for. service() steps over them after a poll() and
+    // tells if there was something to do.
+    virtual void add_fds(usr::Vec<pollfd>&) {}
+    virtual bool service(const pollfd*&, uint64_t /*now*/) { return false; }
+    virtual uint64_t deadline() const { return ~0ull; } // when it wants service() anyway
 
     // What the firmware of a PC would do
     void assign(uint16_t port, uint8_t irq);

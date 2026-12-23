@@ -8,9 +8,11 @@ from contextlib import contextmanager
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess
 from types import SimpleNamespace
 import tempfile
+import threading
 import time
 
 from rivr_console import RivrConsole
@@ -23,7 +25,46 @@ TAIL_COM = b"\xa0\x80\x00\xb4\x4c\xcd\x21"
 # QEMU may hide that the TSC is invariant, and reading the HPET instead leaves the VM.
 CMDLINE = "root=/dev/blk0 tsc"
 DISK_TEXT = b"hello from the guest's disk"
+NET = (b"", b"-net user")
 CYLINDER = 16 * 63 * 512  # Bochs wants whole ones
+
+
+class Peer:
+    """What the guests talk to: takes 1 MiB of numbers up to the end of the stream and answers with 4 MiB, or serves HTTP; echoes datagrams"""
+
+    def __init__(self):
+        self.tcp = socket.create_server(("127.0.0.1", 0))
+        self.port = self.tcp.getsockname()[1]
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.udp.bind(("127.0.0.1", self.port))
+        self.error = None
+        for serve in (self.serve_tcp, self.serve_udp):
+            threading.Thread(target=serve, daemon=True).start()
+
+    @staticmethod
+    def numbers(count, factor):
+        return struct.pack(f"<{count}I", *(i * factor & 0xFFFFFFFF for i in range(count)))
+
+    def serve_tcp(self):
+        expected, answer = self.numbers(1 << 18, 2654435761), self.numbers(1 << 20, 1664525)
+        while True:
+            peer = self.tcp.accept()[0]
+            with peer:
+                data = bytearray()
+                while part := peer.recv(1 << 16):
+                    data += part
+                    if data.startswith(b"GET ") and data.endswith(b"\r\n\r\n"):
+                        peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(DISK_TEXT) + DISK_TEXT)
+                        break
+                else:
+                    if data != expected:
+                        self.error = f"{len(data)} bytes of the guest are wrong"
+                    peer.sendall(answer)
+
+    def serve_udp(self):
+        while True:
+            data, sender = self.udp.recvfrom(1 << 16)
+            self.udp.sendto(data, sender)
 
 
 class Console(RivrConsole):
@@ -42,12 +83,12 @@ class Console(RivrConsole):
         return body
 
 
-def test_interface(console):
+def test_interface(console, _peer):
     if b" PASS" not in console.run("/boot/sh -c vmtest"):
         raise RuntimeError("vmtest failed")
 
 
-def test_dos(console):
+def test_dos(console, _peer):
     if HELLO[:-3] not in console.run("vrtl /hello.com"):
         raise RuntimeError("Missing output of the DOS program")
     for line, status in (("vrtl /hello.com > /dev/null", 7), ("vrtl /tail.com ab cde", 7)):
@@ -56,8 +97,8 @@ def test_dos(console):
             raise RuntimeError(f"Wrong exit code: {line}")
 
 
-def test_linux(console):
-    console.send(b"vrtl -m 64 -kernel /linux -disk /guest.img -append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k'\r")
+def test_linux(console, peer):
+    console.send(b"vrtl -m 64 -kernel /linux -disk /guest.img " + NET[bool(peer)] + b" -append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k ip=dhcp'\r")
     boot = console.expect(b"init: ready")
     if b"init: slept 200 ms" not in boot:
         raise RuntimeError("The timer of the Linux guest is wrong")
@@ -66,18 +107,27 @@ def test_linux(console):
     console.send(b"disk\r")
     if DISK_TEXT not in console.expect(b"init: disk OK"):
         raise RuntimeError("The Linux guest read the wrong file")
+    if peer:
+        console.send(b"net %d\r" % peer.port)
+        console.expect(b"init: net OK")
+        if peer.error:
+            raise RuntimeError(peer.error)
     console.send(b"reset\r")
     console.expect(b"vrtl: guest reset")
     console.receive()
 
 
-def test_krnl(console):
-    console.send(b"vrtl -m 128 -kernel /krnl -disk /guest.img,ro -append 'guest=1 root=/dev/blk0'\r")
+def test_krnl(console, peer):
+    console.send(b"vrtl -m 128 -kernel /krnl -disk /guest.img,ro " + NET[bool(peer)] + b" -append 'guest=1 root=/dev/blk0'\r")
     console.expect(b"\r$ \x1b[K", 60)
     console.send(b"/boot/sh -c 'echo inner; cat /proc/cmdline'\r")
     console.expect(b"guest=1")
     console.send(b"/boot/sh -c 'cat /hello.txt; ls -l /'\r")
     console.expect(DISK_TEXT)
+    if peer:
+        console.send(b"cat /dev/net/dhcp; ping gateway; fetch http://10.0.2.2:%d/\r" % peer.port)
+        for marker in (b"ip=10.0.3.15/24", b"icmp_echo_reply", DISK_TEXT):
+            console.expect(marker)
     console.send(b"\x01x")
     console.expect(b"vrtl: guest ended")
     console.receive()
@@ -88,6 +138,7 @@ def qemu(kernel, disk, options):
     args = ["qemu-system-x86_64", "-accel", options.accel, "-cpu", options.cpu, "-smp", "2", "-m", "512M", "-display", "none",
             "-serial", "stdio", "-monitor", "none", "-no-reboot",
             "-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", "virtio-blk-pci,drive=hd0,disable-modern=on",
+            "-netdev", "user,id=net0", "-device", "virtio-net-pci,netdev=net0,disable-modern=on",
             "-kernel", kernel, "-append", CMDLINE]
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
         try:
@@ -163,15 +214,19 @@ def test(options, directory):
         tests.append(test_krnl)
         guest = directory / "guest"
         guest.mkdir()
+        (guest / "bin").mkdir()
+        for tool in ("fetch", "ping"):
+            shutil.copy(Path("build") / arch / f"user/ext2_{tool}.elf", guest / "bin" / tool)
         (guest / "hello.txt").write_bytes(DISK_TEXT + b"\n")
         make_disk(root / "guest.img", guest, 16 << 20)
     disk = directory / "disk.img"
     make_disk(disk, root, 200 * CYLINDER)
     with (bochs if options.bochs else qemu)(kernel, disk, options) as vm:
         console = Console(vm)
+        peer = None if options.bochs else Peer()  # Bochs has no network here
         for run in tests:
             start = time.monotonic()
-            run(console)
+            run(console, peer)
             print(f"PASS {run.__name__} {time.monotonic() - start:.1f} s", flush=True)
 
 

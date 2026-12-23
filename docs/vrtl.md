@@ -4,7 +4,7 @@
 `include/abi/vm.h`). Only root may create virtual machines.
 
 ```
-vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]...
+vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]... [-net user]
 vrtl FILE.com [ARGS]
 ```
 
@@ -17,6 +17,7 @@ vrtl -m 128 -kernel krnl.bzImage -disk root.img -append root=/dev/blk0
 ```
 
 `-disk` takes an image or a block device of the host, with `,ro` read-only.
+`-net user` connects the guest to the network of the host, see below.
 
 Ctrl-A x ends the guest, Ctrl-A Ctrl-A sends a Ctrl-A. `vrtl` returns the exit code of a DOS program.
 
@@ -44,11 +45,22 @@ DOS programs get a PSP with the command line and the functions of INT 10h, 16h, 
 programs use; there are no file functions. Each vector points to a stub of an `OUT` and `IRET`, and `vrtl` performs the
 service at that `OUT`: the same way on every backend.
 
+## Network
+
+`-net user` adds a VirtIO network card on a network of its own, 10.0.3.0/24. `vrtl` is the router there (10.0.3.2) and
+gives the guest the address 10.0.3.15 and the name server 10.0.3.3 by DHCP. It ends the guest's TCP connections and UDP
+flows and carries their data over sockets of the host, which needs neither rights nor configuration there. 10.0.3.2 also
+stands for the host itself (its 127.0.0.1), 10.0.3.3 for the name server of the host.
+
+Nobody can connect to the guest. ICMP echo is answered by the router only, and there is no IPv6. The card takes checksums
+and segmentation (TSO) off the guest. The network is not the usual 10.0.2.0/24 as krnl itself often runs in it.
+
 ## Interrupts and time
 
 `kVmRun` returns with every exit, whether the guest can take an interrupt (`irq_ready`). `vrtl` injects the PIC's vector
 then, and asks for an exit as soon as it can take one otherwise (`kVmRunIrqWindow`). `limit_us` ends a run at the next
-tick of the guest's timer. HLT waits in `poll()` for that tick or for input.
+tick of the guest's timer. HLT waits in `poll()` for that tick or for input of
+the terminal and the network. While the guest runs, input is looked for each 10 ms, and each 200 us as long as some comes.
 
 Each exit reads the kernel's clock. With the HPET under an emulator that alone costs some 50 us, and a guest that reads
 the PIT in each tick makes no progress. Give the outer krnl the option `tsc` there.
@@ -56,7 +68,7 @@ the PIT in each tick makes no progress. Give the outer krnl the option `tsc` the
 ## Test
 
 ```
-make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage build/x86_64/user/ext2_{vrtl,cat}.elf
+make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage build/x86_64/user/ext2_{vrtl,cat,fetch,ping}.elf
 scripts/test-vrtl.py --linux bzImage                     # SVM in QEMU, nested in KVM
 scripts/test-vrtl.py --linux bzImage --accel tcg --cpu max   # SVM emulated by QEMU
 scripts/test-vrtl.py --linux bzImage --bochs .../bin/bochs   # VT-x emulated by Bochs

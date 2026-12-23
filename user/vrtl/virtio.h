@@ -5,6 +5,7 @@
 #pragma once
 
 #include "hw/virtio.h"
+#include "net.h"
 #include "pci.h"
 #include "vm.h"
 
@@ -56,7 +57,7 @@ public:
 
     // The next request, or false: none, or the queue is broken
     bool pop(Vm& vm, Chain& chain);
-    void unpop() { --next_; } // it stays with the guest
+    size_t waiting(Vm& vm) const { return ready() ? static_cast<uint16_t>(vm.get<uint16_t>(avail() + hw::kVringIdx) - next_) : 0; }
     void push(Vm& vm, const Chain& chain, uint32_t written);
     bool wants_irq(Vm& vm) const;
 
@@ -82,7 +83,9 @@ protected:
     virtual const uint8_t* config(size_t& size) const = 0;
 
     Virtqueue& queue(uint32_t i) { return queues_[i]; }
+    const Virtqueue& queue(uint32_t i) const { return queues_[i]; }
     bool running() const { return status_ & hw::kVirtioStatusDriverOk; }
+    bool accepted(uint32_t feature) const { return accepted_ & feature; }
     void complete(uint32_t queue, const Chain& chain, size_t written);
     // After one or more complete()
     void interrupt(uint32_t queue);
@@ -118,6 +121,34 @@ private:
     bool read_only_;
     hw::VirtioBlkConfig config_{};
     Chain chain_;
+};
+
+// A network card on the Nat
+class VirtioNet : public VirtioDevice, private Link {
+public:
+    explicit VirtioNet(Vm& vm);
+
+    void add_fds(usr::Vec<pollfd>& fds) override { nat_.add_fds(fds); }
+    bool service(const pollfd*& fds, uint64_t now) override { return nat_.service(fds, now); }
+    uint64_t deadline() const override { return nat_.deadline(); }
+
+private:
+    enum { kReceive, kSend, kQueues };
+
+    void notify(uint32_t queue) override;
+    void reset() override { nat_.reset(); }
+    const uint8_t* config(size_t& size) const override {
+        size = sizeof(config_);
+        return reinterpret_cast<const uint8_t*>(&config_);
+    }
+    size_t room() const override { return running() ? queue(kReceive).waiting(vm_) : 0; }
+    void send(const uint8_t* head, size_t head_bytes, const uint8_t* data, size_t bytes) override;
+    bool trusts_checksums() const override { return accepted(hw::kVirtioNetFGuestCsum); }
+
+    hw::VirtioNetConfig config_{{0x52, 0x54, 0x00, 0x12, 0x34, 0x57}, hw::kVirtioNetLinkUp};
+    Chain chain_, received_;
+    usr::Vec<uint8_t> frame_;
+    Nat nat_{*this};
 };
 
 } // namespace vrtl

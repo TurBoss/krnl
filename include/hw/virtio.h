@@ -61,7 +61,7 @@ struct [[gnu::packed]] VirtioBlkConfig {
 // Network device: queue 0 receives, 1 sends
 inline constexpr uint32_t kVirtioNetFCsum = 1u << 0, kVirtioNetFGuestCsum = 1u << 1, kVirtioNetFMac = 1u << 5, kVirtioNetFHostTso4 = 1u << 11, kVirtioNetFHostTso6 = 1u << 12,
                           kVirtioNetFStatus = 1u << 16, kVirtioNetFCtrlVq = 1u << 17, kVirtioNetFCtrlRx = 1u << 18;
-inline constexpr uint8_t kVirtioNetHdrNeedsCsum = 1;
+inline constexpr uint8_t kVirtioNetHdrNeedsCsum = 1, kVirtioNetHdrDataValid = 2;
 inline constexpr uint16_t kVirtioNetLinkUp = 1;
 
 struct [[gnu::packed]] VirtioNetHdr {

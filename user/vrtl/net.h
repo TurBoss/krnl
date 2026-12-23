@@ -56,7 +56,7 @@ public:
 
     void add_fds(usr::Vec<pollfd>& fds);
     // The descriptors that add_fds() added, after a poll(); true if there was something to do
-    bool service(const pollfd* fds, uint64_t now);
+    bool service(const pollfd*& fds, uint64_t now);
     uint64_t deadline() const;
 
 private:
@@ -87,8 +87,8 @@ private:
     void refuse(const Packet& p);
     void remove_dead();
 
-    void send_ip(uint32_t src, uint8_t proto, const uint8_t* head, size_t head_bytes, const uint8_t* data, size_t n);
-    void send_udp(uint32_t src, uint16_t sport, uint16_t dport, const uint8_t* data, size_t n);
+    void send_ip(uint32_t src, uint8_t proto, const uint8_t* head, size_t head_bytes, const uint8_t* data, size_t n, uint32_t dst = kGuest);
+    void send_udp(uint32_t src, uint16_t sport, uint16_t dport, const uint8_t* data, size_t n, uint32_t dst = kGuest);
     uint32_t host_address(uint32_t ip);
 
     Link& link_;
