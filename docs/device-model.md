@@ -132,9 +132,33 @@ Frames leave at once while fewer than two transfers are under way. Behind those 
 through the partition table and mounted only on request ([mounting.md](mounting.md)), so disks of other systems keep their data.
 
 `ext2-srv` mounts an ext2, ext3 or ext4 volume without writing to it. It stays read only, with the reason in the kernel log ("[ext2]
-mounted read only: ..."), if its journal has to be replayed, if it was not unmounted cleanly, or if it has features that writes would
-break (RO_COMPAT flags that the server does not keep up to date, such as `metadata_csum` and `uninit_bg`, so the usual ext4 of Linux).
-A volume with unknown INCOMPAT flags is not mounted. Requests that would change a read only volume fail with `kErrPerm`.
+mounted read only: ..."), if it was not unmounted cleanly and has no journal, if its journal cannot be used (below), or if it has features that
+writes would break: RO_COMPAT flags that the server does not keep up to date, such as `uninit_bg`, `quota` and `bigalloc`. `metadata_csum` and
+`orphan_file` are supported, so the usual ext4 of Linux can be written. A volume with unknown INCOMPAT flags or with more than 2^32 blocks is not
+mounted. Requests that would change a read only volume fail with `kErrPerm`.
+
+### Journal of ext3 and ext4
+
+`fs/ext2-srv/journal.h` replays and writes the journal (jbd2). `include/fs/jbd2.h` has its format.
+
+- **Replay**: a mount reads the log and notes the last copy of each block. Reads take such blocks from the log, so a read only mount shows the
+  replayed volume, too. The first change copies them to their places, then releases the orphans that Linux or `ext2-srv` left.
+- **Transactions**: changed metadata blocks stay in memory until a commit writes them to the log. The content of files goes to its place before the
+  commit of the metadata that refers to it (`data=ordered` of Linux). A commit holds many requests. It happens on `fsync()`,
+  `echo sync > <directory>/.ctl` and `umount`, 5 s after the first change, and when a quarter of the log or half of the cache would be in use.
+  `sync` reaches only the volume on `/ext2`.
+- **Power cuts**: a commit flushes the disk before and after the commit block. Freed blocks are not used again before the commit that frees them,
+  and are trimmed only after it. What was changed after the last commit is lost; the volume is consistent.
+- **Checkpoints** write the blocks to their places when half of the log is in use, and at `umount`. In between the volume has the flag
+  `needs_recovery`, for `e2fsck` and Linux as well.
+- The volume stays read only, with the replayed content where there is one, if the journal is on another device, is damaged, has recorded an
+  error, is of version 1, has unknown features or is too small for the groups of the volume, or if it has fast commits that are not replayed
+  (`fast_commit` is off by default in Linux; Linux and `e2fsck` replay them). An error while the journal is written ends all writing until the next mount.
+- ext2, and ext4 without a journal, are written as before: there a power cut can leave a volume for `e2fsck`.
+
+`scripts/test-ext4-journal.cc` runs the server on the host on volumes of `mke2fs`, cuts the power between any two writes, with writes lost,
+reordered or torn, and compares the replay with the requests and with `e2fsck`. It also replays journals of `debugfs`, and damaged ones.
+`scripts/test-ext4-crash.py` kills QEMU while a guest writes.
 
 `scripts/test-nvme.cc` and `scripts/test-virtio-blk.cc` run the drivers on the host against a device that answers late, out of order or never, with a
 clock of their own (`scripts/fake-kernel.h`). `/ext2/bin/bench_disk` reads and writes a known pattern from several processes; to see late

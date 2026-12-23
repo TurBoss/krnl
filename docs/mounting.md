@@ -38,7 +38,7 @@ The order of the disks may change between boots, so prefer an ID to `/dev/blkN`.
 - Only uid 0 can do this. A volume is read only unless `rw` is given.
 - init starts a server for the volume: `ext2-srv`, `fat-srv`, `iso9660-srv` or `hfs-srv`, the first one that knows the format. ISO 9660 and HFS+
   are always read only. ext2, ext3 and ext4 stay read only if writing is not safe; the kernel log has the reason
-  (see [device-model.md](device-model.md)).
+  (see [device-model.md](device-model.md)). The journal of ext3 and ext4 is replayed after a power cut, no `fsck` is needed.
 - `umount` stores all changes and ends the server. It fails while files of the volume are open. `/ext2` cannot be unmounted.
 - A mount is given up after 30 s. init restarts no crashed service and answers no other request on `/proc/svc` while it lasts.
 - The server opens the volume exclusively, so it cannot be mounted twice.
