@@ -413,6 +413,10 @@ FbDev* probe_display(abi::IoRing& ring) {
             else if (dev.kind == abi::kPlatformSunxiDe2) plat = probe_sunxi_de2(ring, dev);
             else if (dev.kind == abi::kPlatformRkVop) plat = probe_rk_vop(ring, dev);
             else if (dev.kind == abi::kPlatformSunFfb) plat = probe_sun_ffb(ring, dev);
+            else if (dev.kind == abi::kPlatformPdmFb) plat = probe_pdm_fb(ring, dev);
+            else if (dev.kind == abi::kPlatformValkyrieFb) plat = probe_valkyrie_fb(ring, dev);
+            else if (dev.kind == abi::kPlatformNextFb) plat = probe_next_fb(ring, dev);
+            else if (dev.kind == abi::kPlatformX68kFb) plat = probe_x68k_fb(ring, dev);
             else if (dev.kind == abi::kPlatformSgiOdyssey) plat = probe_sgi_vpro(ring, dev);
             else if (dev.kind == abi::kPlatformSgiImpact) plat = probe_sgi_impact(ring, dev);
             return plat == nullptr;

@@ -298,6 +298,36 @@ g_mod_nfs_srv_start:
     .incbin "nfs-srv.elf"
 g_mod_nfs_srv_end:
 
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(KRNL_COMPACT_BOOT_MODS)
+.balign 16
+.global g_mod_btrfs_srv_start
+.global g_mod_btrfs_srv_end
+g_mod_btrfs_srv_start:
+    .incbin "btrfs-srv.elf"
+g_mod_btrfs_srv_end:
+
+.balign 16
+.global g_mod_squashfs_srv_start
+.global g_mod_squashfs_srv_end
+g_mod_squashfs_srv_start:
+    .incbin "squashfs-srv.elf"
+g_mod_squashfs_srv_end:
+
+.balign 16
+.global g_mod_udf_srv_start
+.global g_mod_udf_srv_end
+g_mod_udf_srv_start:
+    .incbin "udf-srv.elf"
+g_mod_udf_srv_end:
+
+.balign 16
+.global g_mod_smb_srv_start
+.global g_mod_smb_srv_end
+g_mod_smb_srv_start:
+    .incbin "smb-srv.elf"
+g_mod_smb_srv_end:
+#endif
+
 .balign 16
 .global g_mod_wm_srv_start
 .global g_mod_wm_srv_end
@@ -354,7 +384,7 @@ g_mod_i2c_srv_start:
     .incbin "i2c-srv.elf"
 g_mod_i2c_srv_end:
 
-#if !(defined(__sparc__) && !defined(__arch64__))
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(KRNL_COMPACT_BOOT_MODS)
 .balign 16
 .global g_mod_gpu_srv_start
 .global g_mod_gpu_srv_end
@@ -398,7 +428,7 @@ g_mod_tri3d_start:
     .incbin "tri3d.elf"
 g_mod_tri3d_end:
 
-#if !(defined(__sparc__) && !defined(__arch64__))
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(KRNL_COMPACT_BOOT_MODS)
 .balign 16
 .global g_mod_gldemo_start
 .global g_mod_gldemo_end
@@ -421,7 +451,7 @@ g_mod_glgears_start:
 g_mod_glgears_end:
 #endif
 
-#if defined(__riscv)
+#if defined(__riscv) && __riscv_xlen == 64
 .balign 16
 .global g_mod_bench_rt_start
 .global g_mod_bench_rt_end

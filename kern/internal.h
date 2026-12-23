@@ -1510,6 +1510,7 @@ void msi_log_storm(uint32_t irq, IrqLine& line);
 bool irq_wake_claims(uint32_t irq, hal::CpuId cpu);
 void on_irq(hal::IrqId irq);
 void random_event(uint32_t source);
+bool random_seeded(); // takes no lock
 bool random_ready();
 void random_bytes(uint8_t* out, size_t n);
 hal::PhysAddr pmm_alloc_pt_page();

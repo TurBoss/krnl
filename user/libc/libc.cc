@@ -614,7 +614,7 @@ uintptr_t make_tls(uintptr_t at) {
     const uintptr_t data = at + kTlsAlign, tp = at; // after two words, aligned
 #elif defined(__riscv) || defined(__alpha__)
     const uintptr_t data = at, tp = at;
-#elif defined(__powerpc__) || defined(__mips__)
+#elif defined(__powerpc__) || defined(__mips__) || defined(__m68k__)
     const uintptr_t data = at, tp = at + 0x7000;
 #else
 #error "thread-local storage layout of this architecture"

@@ -5,8 +5,15 @@
 #include "wifi/wifi.h"
 #include "wifi/crypto.h"
 
+#include "crypto/aes_modes.h"
+#include "crypto/hmac.h"
+#include "crypto/md5.h"
+#include "crypto/rc4.h"
+#include "crypto/sha1.h"
+
 #ifndef KRNL_WIFI_HOST_TEST
 #include "common/klog.h"
+#include "common/random.h"
 #endif
 
 namespace net::wifi {
@@ -34,6 +41,7 @@ constexpr uint32_t kScanDwellMs     = 150;
 constexpr uint32_t kAuthTimeoutMs   = 600;
 constexpr uint32_t kAssocTimeoutMs  = 600;
 constexpr uint32_t kEapolTimeoutMs  = 5000;
+constexpr uint32_t kRandomRetryMs   = 20;
 constexpr uint8_t  kMaxMgmtRetries  = 3;
 
 inline uint16_t rd_le16(const uint8_t* p) { return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8); }
@@ -140,20 +148,7 @@ void build_wpa_ie(WifiCipher group, WifiCipher pairwise, uint8_t out[32], size_t
     *out_len = static_cast<size_t>(p - out);
 }
 
-void fill_random(WifiSta* s, uint8_t* dst, size_t len) {
-    static uint32_t fallback = 0x5A3C96A5u;
-    size_t i = 0;
-    while (i < len) {
-        uint32_t r = s->rng_fn ? s->rng_fn(s->rng_ctx) : 0;
-        if (!r) {
-            fallback ^= fallback << 13;
-            fallback ^= fallback >> 17;
-            fallback ^= fallback << 5;
-            r = fallback ^ s->last_now_ms;
-        }
-        for (int b = 0; b < 4 && i < len; ++b, ++i) dst[i] = static_cast<uint8_t>(r >> (b * 8));
-    }
-}
+bool fill_random(WifiSta* s, uint8_t* dst, size_t len) { return s->rng_fn && s->rng_fn(s->rng_ctx, dst, len); }
 
 void build_mgmt_hdr(WifiSta* s, uint8_t* hdr, uint16_t fc, const uint8_t da[6], const uint8_t bssid[6]) {
     wr_le16(hdr + 0, fc);
@@ -309,10 +304,10 @@ bool send_data_80211(WifiSta* s, const uint8_t da[6], const uint8_t sa[6],
 
 void compute_eapol_mic(uint16_t key_ver, const uint8_t kck[16], const uint8_t* eapol, size_t len, uint8_t mic_out[16]) {
     if (key_ver == kKeyInfoVerHmacMd5) {
-        hmac_md5(kck, 16, eapol, len, mic_out);
+        crypto::hmac<crypto::Md5>(mic_out, kck, 16, eapol, len);
     } else {
         uint8_t full[20];
-        hmac_sha1(kck, 16, eapol, len, full);
+        crypto::hmac<crypto::Sha1>(full, kck, 16, eapol, len);
         __builtin_memcpy(mic_out, full, 16);
     }
 }
@@ -376,13 +371,9 @@ void rc4_wpa1_key_decrypt(const uint8_t kek[16], const uint8_t iv[16], const uin
     uint8_t rc4key[32];
     __builtin_memcpy(rc4key, iv, 16);
     __builtin_memcpy(rc4key + 16, kek, 16);
-    // WPA1 skips the first 256 bytes of RC4 keystream
-    uint8_t tmp_in[256 + 128]{};
-    uint8_t tmp_out[256 + 128]{};
-    if (len > 128) len = 128;
-    __builtin_memcpy(tmp_in + 256, in, len);
-    rc4_crypt(rc4key, 32, tmp_in, tmp_out, 256u + len);
-    __builtin_memcpy(out, tmp_out + 256, len);
+    crypto::Rc4 rc4(rc4key, sizeof(rc4key));
+    rc4.skip(256); // as WPA1 requires
+    rc4.crypt(out, in, len);
 }
 
 void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypted, uint32_t now_ms) {
@@ -421,8 +412,8 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
     if (is_pairwise && !has_mic && !has_install) {
         if (!s->have_pmk) return;
         if (s->state == WifiState::kConnected && !was_encrypted) return;
+        if (!fill_random(s, s->snonce, 32)) return; // the AP repeats the message
         __builtin_memcpy(s->anonce, nonce, 32);
-        fill_random(s, s->snonce, 32);
         const size_t ptk_len = (s->pairwise_cipher == WifiCipher::kTkip) ? 64u : 48u;
         wpa_derive_ptk(s->pmk, s->bssid, s->radio.mac, s->anonce, s->snonce, s->ptk, ptk_len);
         if (s->state != WifiState::kConnected) s->ptk_valid = false; // install on Msg 3
@@ -446,7 +437,7 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
     __builtin_memset(verify_buf + 4 + 77, 0, 16);
     uint8_t calc_mic[16];
     compute_eapol_mic(key_ver, s->ptk, verify_buf, eapol_len, calc_mic);
-    if (!crypto_eq(calc_mic, key_mic, 16)) {
+    if (!crypto::equal(calc_mic, key_mic, 16)) {
         ++s->rx_crypto_err;
         if (s->state == WifiState::kHandshake) {
             s->last_error = "bad_psk";
@@ -459,7 +450,7 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
 
     // --- 4-Way Handshake Message 3: Pairwise + Ack + MIC (+ Install) ---
     if (is_pairwise) {
-        if (!crypto_eq(nonce, s->anonce, 32)) {
+        if (!crypto::equal(nonce, s->anonce, 32)) {
             ++s->rx_crypto_err;
             return;
         }
@@ -471,7 +462,7 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
                     return;
                 }
                 uint8_t unwrapped[256];
-                if (!aes_key_unwrap(s->ptk + 16, (kd_len / 8u) - 1u, kd, unwrapped)) {
+                if (!crypto::aes_key_unwrap(unwrapped, s->ptk + 16, kd, (kd_len / 8u) - 1u)) {
                     ++s->rx_crypto_err;
                     s->last_error = "gtk_unwrap";
                     return;
@@ -506,7 +497,7 @@ void handle_eapol(WifiSta* s, const uint8_t* eapol, size_t len, bool was_encrypt
     if (!is_pairwise && has_secure && kd_len > 0 && kd_len <= 128) {
         if (key_ver == kKeyInfoVerHmacSha1 && kd_len >= 24 && (kd_len & 7u) == 0) {
             uint8_t unwrapped[128];
-            if (aes_key_unwrap(s->ptk + 16, (kd_len / 8u) - 1u, kd, unwrapped)) {
+            if (crypto::aes_key_unwrap(unwrapped, s->ptk + 16, kd, (kd_len / 8u) - 1u)) {
                 size_t gtk_len = 0;
                 uint8_t kid = static_cast<uint8_t>((key_info & kKeyInfoIdxMask) >> 4);
                 if (extract_gtk_from_kde(unwrapped, kd_len - 8u, s->gtk, &gtk_len, &kid)) {
@@ -579,6 +570,9 @@ void begin_connect_to_bss(WifiSta* s, const BssEntry& b, uint32_t now_ms) {
     s->state_deadline_ms = now_ms + kAuthTimeoutMs;
     send_auth(s, kAuthOpen, 1, nullptr, 0);
 }
+
+// The AP gives up soon when message 1 of the handshake is not answered.
+bool can_handshake(WifiSta* s) { return s->target_auth != TargetAuth::kWpa || fill_random(s, s->snonce, 32); }
 
 const BssEntry* find_best_bss(const WifiSta* s, const uint8_t* ssid, size_t ssid_len) {
     const BssEntry* best = nullptr;
@@ -860,7 +854,7 @@ void handle_data(WifiSta* s, const uint8_t* f, size_t len, uint32_t now_ms) {
 
 // --- WifiSta public methods ---
 
-void WifiSta::init(const WifiRadio& r, uint32_t (*rng)(void*), void* rctx) {
+void WifiSta::init(const WifiRadio& r, bool (*rng)(void*, uint8_t*, size_t), void* rctx) {
     radio = r;
     if (!radio.freqs || !radio.freq_count) {
         if (radio.caps & kWifiCap5Ghz) {
@@ -954,7 +948,7 @@ int32_t WifiSta::connect_wpa(const uint8_t* ssid, size_t ssid_len, const char* p
     if (pass_len == 64) {
         if (!decode_hex(pass, 64, pmk, 32)) return -1;
     } else {
-        pbkdf2_sha1(pass, pass_len, ssid, ssid_len, 4096, pmk, 32);
+        crypto::pbkdf2<crypto::Sha1>(pmk, 32, pass, pass_len, ssid, ssid_len, 4096);
     }
     prepare_connect(this);
     target_auth = TargetAuth::kWpa;
@@ -962,7 +956,7 @@ int32_t WifiSta::connect_wpa(const uint8_t* ssid, size_t ssid_len, const char* p
     __builtin_memcpy(target_ssid, ssid, ssid_len);
     have_pmk = true;
     wep_key_len = 0;
-    if (const BssEntry* b = find_best_bss(this, ssid, ssid_len)) {
+    if (const BssEntry* b = find_best_bss(this, ssid, ssid_len); b && can_handshake(this)) {
         pending_connect = false;
         begin_connect_to_bss(this, *b, now_ms);
     } else {
@@ -1014,6 +1008,11 @@ uint32_t WifiSta::tick(uint32_t now_ms) {
             send_probe_req(this, pending_connect ? target_ssid : nullptr, pending_connect ? target_ssid_len : 0);
             scan_next_ms = now_ms + kScanDwellMs;
             return kScanDwellMs;
+        }
+        if (pending_connect && !can_handshake(this)) {
+            last_error = "waiting for random numbers";
+            scan_next_ms = now_ms + kRandomRetryMs;
+            return kRandomRetryMs;
         }
         // Scan complete: park on ch 6 (2437 MHz) when idle instead of edge ch 13
         if (radio.set_filter) radio.set_filter(radio.ctx, false);
@@ -1230,13 +1229,9 @@ uint32_t wifi_now_ms(abi::IoRing& ring) {
     return us ? static_cast<uint32_t>(us / 1000u) : 0u;
 }
 
-uint32_t wifi_rng(void* ctx) {
+bool wifi_rng(void* ctx, uint8_t* out, size_t len) {
     auto* w = static_cast<WifiNic*>(ctx);
-    if (!w || !w->ring) return 0;
-    if (w->rng_fd < 0) w->rng_fd = usr::p9_open(*w->ring, "/dev/urandom", abi::kOpenRead);
-    uint32_t v = 0;
-    if (w->rng_fd >= 0 && usr::p9_read(*w->ring, w->rng_fd, &v, sizeof(v)) == sizeof(v)) return v;
-    return static_cast<uint32_t>(usr::clock_us(*w->ring));
+    return w->ring && usr::try_random(*w->ring, w->rng_fd, out, len);
 }
 
 void wnic_tx_frame(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t len) {

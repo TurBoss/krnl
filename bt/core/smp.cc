@@ -4,7 +4,7 @@
 
 #include "bt/core/smp.h"
 
-#include "net/wifi/crypto.h"
+#include "crypto/aes.h"
 
 namespace bt {
 
@@ -34,9 +34,7 @@ void smp_e_le(const uint8_t key_le[16], const uint8_t plain_le[16], uint8_t out_
     reverse16(key_be, key_le);
     reverse16(plain_be, plain_le);
 
-    net::wifi::Aes128Ctx ctx;
-    net::wifi::aes128_init(&ctx, key_be);
-    net::wifi::aes128_encrypt_block(&ctx, plain_be, out_be);
+    crypto::Aes128(key_be).encrypt(plain_be, out_be);
 
     reverse16(out_le, out_be);
 }
@@ -266,32 +264,13 @@ void SmpManager::on_simple_pairing_complete(uint8_t status, const BdAddr& addr) 
 
 // --- BLE SMP Initiator ---
 
-void SmpManager::generate_random16(uint8_t out[16]) {
-    // SplitMix64 PRNG mixed with session state
-    for (int w = 0; w < 2; ++w) {
-        prng_state_ += 0x9E3779B97F4A7C15ULL;
-        uint64_t z = prng_state_;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-        z = z ^ (z >> 31);
-        for (int b = 0; b < 8; ++b) {
-            out[w * 8 + b] = static_cast<uint8_t>((z >> (b * 8)) & 0xFFu);
-        }
-    }
-}
-
 bool SmpManager::pair_le(uint16_t conn_handle, const BdAddr& local_addr,
                          const BdAddr& peer_addr, AddrType peer_addr_type,
                          AddrType local_addr_type) {
     if (!l2cap_ || !hci_) return false;
 
-    // Mix addresses into PRNG state
-    for (int i = 0; i < 6; ++i) {
-        prng_state_ ^= static_cast<uint64_t>(local_addr.b[i]) << (i * 8);
-        prng_state_ ^= static_cast<uint64_t>(peer_addr.b[i]) << ((i * 8 + 16) % 56);
-    }
-
     le_ = LeSession{};
+    if (!random_ || !random_(random_ctx_, le_.mrand, sizeof(le_.mrand))) return false;
     le_.conn_handle = conn_handle & 0x0FFFu;
     le_.local_addr = local_addr;
     le_.local_addr_type = local_addr_type;
@@ -364,7 +343,6 @@ void SmpManager::on_smp_rx(uint16_t conn_handle, const uint8_t* data, size_t len
     case kSmpPairingRsp: {
         if (le_.state != LePairState::kWaitPairingRsp || len < 7) return;
         copy_bytes(le_.pres, data, 7);
-        generate_random16(le_.mrand);
 
         uint8_t pdu[17];
         pdu[0] = kSmpPairingConfirm;
@@ -396,7 +374,7 @@ void SmpManager::on_smp_rx(uint16_t conn_handle, const uint8_t* data, size_t len
                static_cast<uint8_t>(le_.local_addr_type), le_.local_addr.b,
                static_cast<uint8_t>(le_.peer_addr_type), le_.peer_addr.b,
                expected);
-        if (!net::wifi::crypto_eq(expected, le_.sconfirm, 16)) {
+        if (!crypto::equal(expected, le_.sconfirm, 16)) {
             fail_le(0x04u /* Confirm Value Failed */, true);
             return;
         }

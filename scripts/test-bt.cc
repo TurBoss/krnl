@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Build & run:
-//   g++ -std=c++20 -O2 -Wall -Wextra -Werror -I. -Inet scripts/test-bt.cc bt/core/*.cc bt/profiles/*.cc bt/drivers/btmtk.cc net/wifi/crypto.cc -o /tmp/test-bt && /tmp/test-bt
+//   mkdir -p objs && g++ -std=c++20 -O2 -Wall -Wextra -Werror -I. -Iinclude scripts/test-bt.cc bt/core/*.cc bt/profiles/*.cc bt/drivers/btmtk.cc -o objs/test-bt && objs/test-bt
 
 #include "bt/core/bt_types.h"
 #include "bt/core/gatt.h"
@@ -614,6 +614,16 @@ void test_security_classic_and_ble_smp() {
     }, &pair_cb_ok);
 
     tr.tx_acls.clear();
+    uint8_t fill = 0; // 0: no random numbers yet
+    CHECK(!smp.pair_le(0x0041, hci.local_addr(), le_peer, bt::AddrType::kRandom));
+    smp.set_random([](void* ctx, uint8_t* out, size_t len) {
+        const uint8_t first = *static_cast<uint8_t*>(ctx);
+        for (size_t i = 0; first && i < len; ++i) out[i] = static_cast<uint8_t>(first + i);
+        return first != 0;
+    }, &fill);
+    CHECK(!smp.pair_le(0x0041, hci.local_addr(), le_peer, bt::AddrType::kRandom));
+    CHECK(smp.le_state() == bt::SmpManager::LePairState::kIdle && tr.tx_acls.empty());
+    fill = 0x31;
     CHECK(smp.pair_le(0x0041, hci.local_addr(), le_peer, bt::AddrType::kRandom));
     CHECK(smp.le_state() == bt::SmpManager::LePairState::kWaitPairingRsp);
 
@@ -649,6 +659,7 @@ void test_security_classic_and_ble_smp() {
     std::vector<uint8_t> mrand_pdu;
     CHECK(extract_last_tx_l2cap(tr, bt::kCidSmp, mrand_pdu));
     CHECK(mrand_pdu.size() == 17 && mrand_pdu[0] == bt::kSmpPairingRandom);
+    CHECK(mrand_pdu.size() == 17 && mrand_pdu[1] == 0x31 && mrand_pdu[16] == 0x40);
 
     // Responder sends Srand
     std::vector<uint8_t> srand_pdu = {bt::kSmpPairingRandom};

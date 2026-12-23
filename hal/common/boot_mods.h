@@ -92,6 +92,14 @@ extern const uint8_t g_mod_p9_srv_start[];
 extern const uint8_t g_mod_p9_srv_end[];
 extern const uint8_t g_mod_nfs_srv_start[];
 extern const uint8_t g_mod_nfs_srv_end[];
+extern const uint8_t g_mod_btrfs_srv_start[];
+extern const uint8_t g_mod_btrfs_srv_end[];
+extern const uint8_t g_mod_squashfs_srv_start[];
+extern const uint8_t g_mod_squashfs_srv_end[];
+extern const uint8_t g_mod_udf_srv_start[];
+extern const uint8_t g_mod_udf_srv_end[];
+extern const uint8_t g_mod_smb_srv_start[];
+extern const uint8_t g_mod_smb_srv_end[];
 extern const uint8_t g_mod_hfs_srv_start[];
 extern const uint8_t g_mod_hfs_srv_end[];
 extern const uint8_t g_mod_devmgr_start[];
@@ -150,13 +158,7 @@ extern const uint8_t g_mod_cpu_power_drv_end[];
 
 namespace hal {
 
-inline uint32_t fill_boot_modules(BootModule* mods) {
-    uint32_t n = 0;
-    auto add = [&](const char* name, const uint8_t* start, const uint8_t* end) {
-        if (n < kMaxBootModules) {
-            mods[n++] = BootModule{name, start, static_cast<size_t>(end - start)};
-        }
-    };
+template <class Add> constexpr void each_boot_module(Add add) {
     add("init",      g_mod_init_start,      g_mod_init_end);
     add("cons-srv",  g_mod_cons_srv_start,  g_mod_cons_srv_end);
     add("blk-srv",   g_mod_blk_srv_start,   g_mod_blk_srv_end);
@@ -207,8 +209,12 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("bt-srv",    g_mod_bt_srv_start,    g_mod_bt_srv_end);
     add("uvc-srv",   g_mod_uvc_srv_start,   g_mod_uvc_srv_end);
     add("i2c-srv",   g_mod_i2c_srv_start,   g_mod_i2c_srv_end);
-#if !(defined(__sparc__) && !defined(__arch64__))
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(KRNL_COMPACT_BOOT_MODS)
     add("gpu-srv",   g_mod_gpu_srv_start,   g_mod_gpu_srv_end);
+    add("btrfs-srv", g_mod_btrfs_srv_start, g_mod_btrfs_srv_end);
+    add("squashfs-srv", g_mod_squashfs_srv_start, g_mod_squashfs_srv_end);
+    add("udf-srv", g_mod_udf_srv_start, g_mod_udf_srv_end);
+    add("smb-srv", g_mod_smb_srv_start, g_mod_smb_srv_end);
 #endif
     add("wm-srv",    g_mod_wm_srv_start,    g_mod_wm_srv_end);
     add("term",         g_mod_term_start,     g_mod_term_end);
@@ -216,12 +222,12 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("font8x8.psf",  g_mod_font8x8_start,  g_mod_font8x8_end);
     add("cursor.cur",   g_mod_cursor_cur_start, g_mod_cursor_cur_end);
     add("tri3d",        g_mod_tri3d_start,    g_mod_tri3d_end);
-#if !(defined(__sparc__) && !defined(__arch64__))
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(KRNL_COMPACT_BOOT_MODS)
     add("gldemo",       g_mod_gldemo_start,   g_mod_gldemo_end);
     add("vkdemo",       g_mod_vkdemo_start,   g_mod_vkdemo_end);
     add("glgears",      g_mod_glgears_start,  g_mod_glgears_end);
 #endif
-#if defined(__riscv)
+#if defined(__riscv) && __riscv_xlen == 64
     add("bench_rt",     g_mod_bench_rt_start, g_mod_bench_rt_end);
 #endif
 #if defined(__x86_64__) || defined(__i386__)
@@ -244,6 +250,20 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("halt", g_mod_poweroff_start, g_mod_poweroff_end);
     add("shutdown", g_mod_poweroff_start, g_mod_poweroff_end);
 #endif
+}
+
+inline constexpr size_t kBootModules = [] {
+    size_t n = 0;
+    each_boot_module([&](const char*, const uint8_t*, const uint8_t*) { ++n; });
+    return n;
+}();
+static_assert(kBootModules <= kMaxBootModules);
+
+inline uint32_t fill_boot_modules(BootModule* mods) {
+    uint32_t n = 0;
+    each_boot_module([&](const char* name, const uint8_t* start, const uint8_t* end) {
+        mods[n++] = BootModule{name, start, static_cast<size_t>(end - start)};
+    });
     return n;
 }
 
