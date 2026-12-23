@@ -31,6 +31,7 @@ inline uint64_t dma_bytes = 0; // allocated and not freed
 inline uint32_t served = 0, unserved = 0;
 inline uint32_t working = 0;               // calls of usr::still_working()
 inline std::string log;
+inline std::function<bool(const abi::Sqe&, int32_t&)> handler; // a test's own answer to a call, before the defaults
 
 inline void pass(uint64_t us) {
     now_us += us;
@@ -55,6 +56,7 @@ inline int32_t timed(uint32_t ms, bool wakes_on_irq) {
 
 inline int32_t call(const abi::Sqe& q) {
     pass(1);
+    if (int32_t r = 0; handler && handler(q, r)) return r;
     auto* at = reinterpret_cast<char*>(static_cast<uintptr_t>(q.addr));
     switch (static_cast<abi::OpCode>(q.opcode)) {
     case abi::OpCode::kClock:
