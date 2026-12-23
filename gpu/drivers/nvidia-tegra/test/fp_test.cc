@@ -15,6 +15,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -1394,6 +1395,289 @@ TEST_F(grate_fp, blend_textured_multiply) {
     expect_color(sim, {expected[0], expected[1], expected[2], expected[3]}, 4 * fx10_tol);
 }
 
+// all equations with factors of source, destination, constant and SRC_ALPHA_SATURATE (nir_lower_blend)
+TEST_F(grate_fp, blend_equations) {
+    using BF = PipeBlendFactor;
+    uint32_t slot;
+    output(varying(4, &slot));
+    const float src[4] = {0.75f, 0.25f, 0.5f, 0.375f}, dst[4] = {0.5f, 0.625f, 0.25f, 0.75f};
+    const float bc[4] = {0.25f, 0.5f, 0.75f, 0.5f};
+    const BF factors[][2] = {
+        {BF::kSrcAlpha, BF::kOneMinusSrcAlpha}, {BF::kSrcAlphaSaturate, BF::kOne}, {BF::kOneMinusConstAlpha, BF::kDstAlpha},
+        {BF::kDstColor, BF::kSrcColor}, {BF::kConstColor, BF::kOneMinusDstColor},
+    };
+    auto factor = [&](BF f, uint32_t c) {
+        switch (f) {
+        case BF::kOne: return 1.0f;
+        case BF::kSrcAlpha: return src[3];
+        case BF::kOneMinusSrcAlpha: return 1.0f - src[3];
+        case BF::kSrcAlphaSaturate: return c < 3 ? std::fmin(src[3], 1.0f - dst[3]) : 1.0f;
+        case BF::kOneMinusConstAlpha: return 1.0f - bc[3];
+        case BF::kDstAlpha: return dst[3];
+        case BF::kDstColor: return dst[c];
+        case BF::kSrcColor: return src[c];
+        case BF::kConstColor: return bc[c];
+        case BF::kOneMinusDstColor: return 1.0f - dst[c];
+        default: return 0.0f;
+        }
+    };
+    const PipeBlendEq eqs[] = {PipeBlendEq::kAdd, PipeBlendEq::kSubtract, PipeBlendEq::kReverseSubtract, PipeBlendEq::kMin,
+                               PipeBlendEq::kMax};
+    for (PipeBlendEq eq : eqs)
+        for (const auto& f : factors) {
+            set_blend(PipeFmt::kR8G8B8A8Unorm, {0, 1, 2, 3}, eq, f[0], f[1]);
+            compile();
+            float e[4];
+            for (uint32_t c = 0; c < 4; ++c) {
+                const float s = src[c] * factor(f[0], c), d = dst[c] * factor(f[1], c);
+                float r = eq == PipeBlendEq::kAdd ? s + d : eq == PipeBlendEq::kSubtract ? s - d
+                        : eq == PipeBlendEq::kReverseSubtract ? d - s : eq == PipeBlendEq::kMin ? std::fmin(src[c], dst[c])
+                                                                                                : std::fmax(src[c], dst[c]);
+                e[c] = std::fmin(std::fmax(r, 0.0f), 1.0f);
+            }
+            FpSim sim(prog);
+            sim.inputs = {{slot, {src[0], src[1], src[2], src[3]}}};
+            std::memcpy(sim.blend_color, bc, sizeof(bc));
+            set_dest(sim, dst);
+            const int before = failures;
+            // the unorm store saturates the fx10 lanes (UNVERIFIED on hardware)
+            sim.run();
+            ASSERT_TRUE(sim.stored);
+            for (uint32_t c = 0; c < 4; ++c) EXPECT_NEAR(std::fmin(std::fmax(sim.out[c], 0.0f), 1.0f), e[c], 3 * fx10_tol) << "channel " << c;
+            if (failures != before) std::printf("  equation %u factors %u %u\n", unsigned(eq), unsigned(f[0]), unsigned(f[1]));
+        }
+}
+
+bool glsl_fs(const std::string& src, sh::Module& fs, std::string& err);
+
+// sin/cos lowering (nir lowered_sincos) against libm over [-6, 6], the error amplified 32 times past the fx10 store
+TEST_F(grate_fp, sincos_accuracy) {
+    sh::Module fs;
+    std::string err;
+    ASSERT_TRUE(glsl_fs("varying vec4 a;\nvoid main() { gl_FragColor = vec4((sin(a.x) - a.y) * 32.0, (cos(a.x) - a.z) * 32.0, 0.0, 1.0)"
+                        " + 0.5; }\n", fs, err)) << err;
+    Program p;
+    const char* why = nullptr;
+    ASSERT_TRUE(fb::tegra::fp::compile(fs, key, p, &why, search)) << (why ? why : "?");
+    for (int i = 0; i <= 48; ++i) {
+        const float x = -6.0f + 0.25f * float(i);
+        FpSim sim(p);
+        sim.inputs = {{semantic(fs.inputs[0].sem, fs.inputs[0].index), {x, std::sin(x), std::cos(x), 0.0f}}};
+        sim.run();
+        ASSERT_TRUE(sim.stored);
+        EXPECT_NEAR(sim.out[0], 0.5f, 0.06f) << "sin " << x;
+        EXPECT_NEAR(sim.out[1], 0.5f, 0.06f) << "cos " << x;
+    }
+}
+
+// one GLSL shader compiled with the fixture's key, run on one pixel with input 0 = v
+struct GlslRun {
+    sh::Module fs;
+    Program p;
+    bool ok = false;
+};
+bool glsl_compile(GlslRun& r, const char* src, const Key& key) {
+    std::string err;
+    const bool parsed = glsl_fs(src, r.fs, err);
+    EXPECT_TRUE(parsed) << err;
+    if (!parsed) return false;
+    const char* why = nullptr;
+    r.ok = fb::tegra::fp::compile(r.fs, key, r.p, &why);
+    EXPECT_TRUE(r.ok) << (why ? why : "?");
+    if (r.ok) check_words(r.p);
+    return r.ok;
+}
+uint32_t input_slot(const sh::Module& fs, uint32_t i) { return semantic(fs.inputs[i].sem, fs.inputs[i].index); }
+void expect_out(const FpSim& sim, const float (&e)[4], float tol, const char* what) {
+    ASSERT_TRUE(sim.stored) << what;
+    for (uint32_t c = 0; c < 4; ++c) EXPECT_NEAR(sim.out[c], e[c], tol) << what << " channel " << c;
+}
+
+// wraps the sampler can't do (lower_tex_wrap): repeat, mirrored repeat, border inside the unit square
+TEST_F(grate_fp, texture_wraps) {
+    const char* src = "uniform sampler2D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture2D(s, t); }\n";
+    key.tex_wrap[0][0] = uint8_t(Wrap::kRepeat), key.tex_wrap[0][1] = uint8_t(Wrap::kMirror);
+    GlslRun r;
+    ASSERT_TRUE(glsl_compile(r, src, key));
+    FpSim sim(r.p);
+    sim.inputs = {{input_slot(r.fs, 0), {1.25f, 1.25f, 0, 0}}};
+    sim.run();
+    expect_out(sim, {0.25f, 0.75f, 0.1875f, 0.25f}, 2 * fx10_tol, "repeat s, mirror t");
+
+    key.tex_wrap[0][0] = key.tex_wrap[0][1] = uint8_t(Wrap::kBorder);
+    const float border[4] = {0.125f, 0.375f, 0.625f, 0.875f};
+    std::memcpy(key.tex_border[0], border, sizeof(border));
+    GlslRun b;
+    ASSERT_TRUE(glsl_compile(b, src, key));
+    FpSim in(b.p), out(b.p);
+    in.inputs = {{input_slot(b.fs, 0), {0.5f, 0.75f, 0, 0}}};
+    out.inputs = {{input_slot(b.fs, 0), {0.5f, 1.25f, 0, 0}}};
+    in.run(), out.run();
+    expect_out(in, {0.5f, 0.75f, 0.375f, 0.25f}, 2 * fx10_tol, "border wrap inside");
+    expect_out(out, {border[0], border[1], border[2], border[3]}, 2 * fx10_tol, "border wrap outside");
+}
+
+// the sampler LOD bias becomes the lookup's bias: the words of an explicit texture2D bias
+TEST_F(grate_fp, texture_lod_bias) {
+    key.tex_lod_bias[0] = 1.5f;
+    GlslRun k;
+    ASSERT_TRUE(glsl_compile(k, "uniform sampler2D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture2D(s, t); }\n", key));
+    key.tex_lod_bias[0] = 0.0f;
+    GlslRun e;
+    ASSERT_TRUE(glsl_compile(e, "uniform sampler2D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture2D(s, t, 1.5); }\n", key));
+    GlslRun n;
+    ASSERT_TRUE(glsl_compile(n, "uniform sampler2D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture2D(s, t); }\n", key));
+    auto same = [](const Program& x, const Program& y) {
+        if (x.tex.size() != y.tex.size() || x.mfu.size() != y.mfu.size()) return false;
+        for (size_t i = 0; i < x.tex.size(); ++i)
+            if (x.tex[i] != y.tex[i]) return false;
+        return true;
+    };
+    EXPECT_TRUE(same(k.p, e.p)) << "key bias as explicit bias";
+    EXPECT_FALSE(same(k.p, n.p)) << "bias encoded";
+}
+
+// shadow compare in the program (nir_lower_tex_shadow): all functions, reference below, at and above the texel
+TEST_F(grate_fp, shadow_compare) {
+    const char* src = "#version 120\nuniform sampler2DShadow s;\nvarying vec3 t;\nvoid main() { gl_FragColor = shadow2D(s, t); }\n";
+    const float texel = 0.5f, refs[3] = {0.25f, 0.5f, 0.75f};
+    for (uint32_t f = 0; f < 8; ++f) {
+        key.tex_compare[0] = uint8_t(f);
+        GlslRun r;
+        ASSERT_TRUE(glsl_compile(r, src, key));
+        for (float ref : refs) {
+            FpSim sim(r.p);
+            sim.inputs = {{input_slot(r.fs, 0), {texel, 0.5f, ref, 0}}};
+            sim.run();
+            const bool pass = f == 0 ? false : f == 1 ? ref < texel : f == 2 ? ref == texel : f == 3 ? ref <= texel
+                            : f == 4 ? ref > texel : f == 5 ? ref != texel : f == 6 ? ref >= texel : true;
+            const float v = pass ? 1.0f : 0.0f;
+            ASSERT_TRUE(sim.stored);
+            EXPECT_NEAR(sim.out[0], v, fx10_tol) << "compare func " << f << " ref " << ref;
+            EXPECT_NEAR(sim.out[3], 1.0f, fx10_tol) << "compare func " << f << " alpha";
+        }
+    }
+}
+
+// D16 sampled as LA88: depth = A + (L - A) / 257 (lower_tex_depth)
+TEST_F(grate_fp, depth_texture_d16) {
+    key.tex_depth = 1;
+    GlslRun r;
+    ASSERT_TRUE(glsl_compile(r, "uniform sampler2D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture2D(s, t); }\n", key));
+    FpSim sim(r.p);
+    sim.inputs = {{input_slot(r.fs, 0), {0.75f, 0.5f, 0, 0}}};
+    sim.run();
+    const float a = 0.25f, d = a + (0.75f - a) / 257.0f;
+    expect_out(sim, {d, 0.0f, 0.0f, 1.0f}, fx10_tol, "d16");
+}
+
+// texture1D as a one texel high 2D lookup (t = s * width), rectangles scaled by the inverse size
+TEST_F(grate_fp, texture_1d_rect_size) {
+    GlslRun one;
+    ASSERT_TRUE(glsl_compile(one, "#version 120\nuniform sampler1D s;\nvarying vec2 t;\nvoid main() { gl_FragColor = texture1D(s, t.x); }\n", key));
+    FpSim a(one.p);
+    a.tex_size[0][0] = 64.0f, a.tex_size[0][1] = 1.0f;
+    a.inputs = {{input_slot(one.fs, 0), {0.0078125f, 0.0f, 0, 0}}};
+    a.run();
+    expect_out(a, {0.0078125f, 0.5f, 0.00390625f, 0.25f}, fx10_tol, "1d");
+
+    GlslRun rect;
+    ASSERT_TRUE(glsl_compile(rect, "#version 120\n#extension GL_ARB_texture_rectangle : enable\nuniform sampler2DRect s;\nvarying vec2 t;\n"
+                       "void main() { gl_FragColor = texture2DRect(s, t); }\n", key));
+    FpSim b(rect.p);
+    b.tex_size[0][0] = 32.0f, b.tex_size[0][1] = 16.0f;
+    b.inputs = {{input_slot(rect.fs, 0), {8.0f, 12.0f, 0, 0}}};
+    b.run();
+    expect_out(b, {0.25f, 0.75f, 0.1875f, 0.25f}, fx10_tol, "rect");
+
+    GlslRun size;
+    ASSERT_TRUE(glsl_compile(size, "#version 130\nuniform sampler2D s;\nvoid main() { gl_FragColor = vec4(vec2(textureSize(s, 0)) / 64.0, 0.0, 1.0); }\n",
+                 key));
+    FpSim c(size.p);
+    c.tex_size[0][0] = 32.0f, c.tex_size[0][1] = 16.0f;
+    c.run();
+    expect_out(c, {0.5f, 0.25f, 0.0f, 1.0f}, fx10_tol, "textureSize");
+}
+
+// gl_FragDepth stored as the 20 bit depth's fx10 halves (lower_frag_depth), late depth with the colour
+TEST_F(grate_fp, frag_depth_write) {
+    GlslRun r;
+    ASSERT_TRUE(glsl_compile(r, "#version 120\nvarying vec2 t;\nvoid main() { gl_FragColor = vec4(t, 0.0, 1.0); gl_FragDepth = t.x * 2.0 - 0.5; }\n", key));
+    EXPECT_TRUE(r.p.late_depth);
+    for (float x : {0.2f, 0.25f, 0.3f, 0.5f, 0.62f, 0.7499f, 0.9f}) {
+        FpSim sim(r.p);
+        sim.inputs = {{input_slot(r.fs, 0), {x, 0.5f, 0, 0}}};
+        sim.run();
+        expect_out(sim, {x, 0.5f, 0.0f, 1.0f}, fx10_tol, "colour next to the depth");
+        EXPECT_EQ(sim.depth_stores, 1u);
+        const float d = std::fmin(std::fmax(x * 2.0f - 0.5f, 0.0f), 1048575.0f / 1048576.0f);
+        EXPECT_NEAR(sim.depth_out, d, 2.5e-4f) << "depth of " << x;
+    }
+}
+
+// two-sided colour: the back colour on back faces, gl_FrontFacing from pface
+TEST_F(grate_fp, two_side_color) {
+    key.two_side = true;
+    output(b.input(Sem::kColor, 0, 4));
+    compile();
+    for (float face : {1.0f, 0.0f}) {
+        FpSim sim(prog);
+        sim.face = face;
+        sim.inputs = {{semantic(Sem::kColor, 0), {0.25f, 0.5f, 0.75f, 1.0f}}, {semantic(Sem::kBackColor, 0), {1.0f, 0.75f, 0.5f, 0.25f}}};
+        sim.run();
+        if (face > 0.0f) expect_out(sim, {0.25f, 0.5f, 0.75f, 1.0f}, fx10_tol, "front");
+        else expect_out(sim, {1.0f, 0.75f, 0.5f, 0.25f}, fx10_tol, "back");
+    }
+}
+
+// user clip planes: discard on a negative distance of an enabled plane (nir_lower_clip_fs)
+TEST_F(grate_fp, user_clip_planes) {
+    key.ucp_enables = 0x5;
+    uint32_t cs;
+    output(varying(4, &cs));
+    compile();
+    EXPECT_TRUE(prog.discards);
+    const float d[3][4] = {{0.5f, -1.0f, 0.25f, 0.0f}, {-0.125f, 1.0f, 0.25f, 0.0f}, {0.5f, 1.0f, -0.25f, 0.0f}};
+    const bool killed[3] = {false, true, true};
+    for (uint32_t i = 0; i < 3; ++i) {
+        FpSim sim(prog);
+        sim.inputs = {{cs, {0.5f, 0.5f, 0.5f, 1.0f}}, {semantic(Sem::kClipDist, 0), {d[i][0], d[i][1], d[i][2], d[i][3]}}};
+        sim.run();
+        EXPECT_EQ(sim.killed, killed[i]) << "distances " << i;
+    }
+}
+
+// smooth points: alpha times sat(size / 2 - |pc - 0.5| size), size from dFdx(pc.x) (nir_lower_point_smooth)
+TEST_F(grate_fp, point_smooth) {
+    key.point_smooth = true;
+    uint32_t cs;
+    output(varying(4, &cs));
+    compile();
+    EXPECT_TRUE(prog.discards);
+    const float step = 0.125f; // 8 pixel point
+    const float base[3][2] = {{0.4375f, 0.4375f}, {0.8125f, 0.4375f}, {0.9375f, 0.4375f}};
+    for (const auto& bs : base) {
+        std::vector<FpSim> px(4, FpSim(prog));
+        float quad[4] = {};
+        std::vector<FpSim*> ptrs;
+        for (uint32_t l = 0; l < 4; ++l) {
+            const float pc[2] = {bs[0] + step * float(l & 1), bs[1] + step * float(l >> 1)};
+            px[l].inputs = {{cs, {0.25f, 0.5f, 0.75f, 0.75f}}, {semantic(Sem::kPointCoord, 0), {pc[0], pc[1], 0, 0}}};
+            px[l].quad = quad, px[l].quad_pixel = l;
+            ptrs.push_back(&px[l]);
+        }
+        FpSim::run_pixels(ptrs);
+        for (uint32_t l = 0; l < 4; ++l) {
+            const float dx = bs[0] + step * float(l & 1) - 0.5f, dy = bs[1] + step * float(l >> 1) - 0.5f;
+            const float cov = std::fmin(std::fmax(4.0f - std::sqrt(dx * dx + dy * dy) * 8.0f, 0.0f), 1.0f);
+            EXPECT_EQ(px[l].killed, cov == 0.0f) << "pixel " << l;
+            if (cov == 0.0f || px[l].killed) continue;
+            EXPECT_NEAR(px[l].out[3], 0.75f * cov, 3 * fx10_tol) << "pixel " << l << " coverage " << cov;
+            EXPECT_NEAR(px[l].out[0], 0.25f, fx10_tol) << "pixel " << l;
+        }
+    }
+}
+
 // The reference side of the cross-checks: interpreter inputs, texel model, kill and fragment coordinates
 TEST_F(grate_fp, interpreter_reference) {
     uint32_t ts, cs;
@@ -1507,11 +1791,13 @@ std::string vs_for(const std::string& fs) {
 
 bool glsl_fs(const std::string& src, sh::Module& fs, std::string& err) {
     sh::glsl::Options opt;
-    opt.es = true;
+    // desktop GLSL when the source starts with a #version that is not ES
+    opt.es = src.rfind("#version", 0) != 0 || src.find(" es") < src.find('\n');
+    if (!opt.es) opt.max_version = 130;
     auto v = std::make_unique<sh::glsl::Shader>(), f = std::make_unique<sh::glsl::Shader>();
     auto p = std::make_unique<sh::glsl::Program>();
-    const std::string fsrc = (src.find("precision") == std::string::npos ? "precision mediump float;\n" : "") + src;
-    const std::string vsrc = vs_for(src);
+    const std::string fsrc = (!opt.es || src.find("precision") != std::string::npos ? "" : "precision mediump float;\n") + src;
+    const std::string vsrc = (src.rfind("#version", 0) == 0 ? src.substr(0, src.find('\n') + 1) : "") + vs_for(src);
     if (!sh::glsl::compile(sh::Stage::kVertex, vsrc.data(), vsrc.size(), opt, *v)) return err = std::string("vs: ") + (v->log.data() ? v->log.data() : "?"), false;
     if (!sh::glsl::compile(sh::Stage::kFragment, fsrc.data(), fsrc.size(), opt, *f)) return err = std::string("fs: ") + (f->log.data() ? f->log.data() : "?"), false;
     if (!sh::glsl::link(*v, *f, nullptr, 0, *p)) return err = std::string("link: ") + (p->log.data() ? p->log.data() : "?"), false;
@@ -1535,7 +1821,8 @@ struct Rng {
 // fs on the model and the interpreter for one quad with random inputs: varyings in [0.05, 0.95], uniforms in
 // [0.1, 0.9]; tolerance 6 fx10 steps for the colour store and the fp20 rounding of the steps before it, plus
 // 2^-10 of the value
-void glsl_cross(const std::string& name, const sh::Module& fs, const Program& prog, uint32_t seed) {
+// returns the number of killed pixels
+uint32_t glsl_cross(const std::string& name, const sh::Module& fs, const Program& prog, uint32_t seed) {
     Rng rng{seed};
     std::vector<FpSim> px(4, FpSim(prog));
     float quad[4] = {};
@@ -1570,18 +1857,34 @@ void glsl_cross(const std::string& name, const sh::Module& fs, const Program& pr
     FpSim::run_pixels(ptrs);
     const uint8_t id[4] = {0, 1, 2, 3};
     cross_check(fs, cptrs, id, 6 * fx10_tol, name.c_str());
+    uint32_t killed = 0;
+    for (const FpSim& x : px) killed += x.killed;
+    return killed;
 }
 
 const char* const kCrossShaders[][2] = {
     {"if_else", "varying vec4 a;\nvoid main() { vec4 c = a; if (a.x > 0.5) c = a.yzwx * 0.5; else c.y = 1.0 - a.y; gl_FragColor = c; }\n"},
     {"const_loop", "varying vec4 a;\nvoid main() { vec4 s = vec4(0.0); for (int i = 0; i < 4; i++) s += a * float(i) * 0.1; gl_FragColor = s; }\n"},
     {"builtins", "varying vec4 a;\nvoid main() { gl_FragColor = vec4(smoothstep(0.2, 0.8, a.x), clamp(a.y * 2.0, 0.0, 1.0), mix(a.z, a.w, 0.3), step(0.5, a.w)); }\n"},
-    {"tex_discard", "uniform sampler2D s;\nvarying vec4 a;\nvoid main() { vec4 t = texture2D(s, a.xy); if (t.x < 0.3) discard;\n"
+    {"tex_discard", "uniform sampler2D s;\nvarying vec4 a;\nvoid main() { vec4 t = texture2D(s, a.xy); if (t.x < 0.5) discard;\n"
                     "  gl_FragColor = vec4(floor(a.z * 3.0) / 3.0, sign(a.w - 0.5) * 0.5 + 0.5, abs(a.x - a.y), t.y); }\n"},
     {"matrix", "uniform mat2 m;\nvarying vec4 a;\nvoid main() { gl_FragColor = vec4(m * a.xy, length(a.zw), dot(a, a) * 0.25); }\n"},
     {"derivs", "#extension GL_OES_standard_derivatives : enable\nprecision mediump float;\nvarying vec4 a;\n"
                "void main() { gl_FragColor = vec4(dFdx(a.x) * 10.0, dFdy(a.y) * 10.0, fwidth(a.z) * 5.0, 1.0); }\n"},
     {"sincos", "varying vec4 a;\nvoid main() { gl_FragColor = vec4(sin(a.x * 3.0), cos(a.y * 3.0), sin(a.z) * 0.5, 1.0) * 0.5 + 0.5; }\n"},
+    {"nested_discard", "varying vec4 a;\nvoid main() { vec4 c; if (a.x > 0.5) { if (a.y < 0.5) discard; c = a.yxzw; }\n"
+                       "  else { c = a * 0.5; if (a.z > 0.6) discard; } gl_FragColor = c; }\n"},
+    {"loop_break", "varying vec4 a;\nvoid main() { vec4 s = vec4(0.0); for (int i = 0; i < 8; i++) { s += a * 0.1; if (s.x > 0.3) break; }\n"
+                   "  if (s.y > 0.25) discard; gl_FragColor = s; }\n"},
+    {"early_return", "varying vec4 a;\nvoid main() { if (a.x < 0.4) { gl_FragColor = vec4(1.0, 0.0, a.y, 1.0); return; }\n"
+                     "  gl_FragColor = a * 0.75; }\n"},
+    {"alpha_test_chain", "uniform float mode;\nvarying vec4 a;\nvoid main() { float m = floor(mode * 3.0);\n"
+                         "  if (m == 0.0) { if (a.w < 0.3) discard; } else if (m == 1.0) { if (a.w >= 0.6) discard; }\n"
+                         "  else if (m == 2.0) { if (a.w < 0.5) discard; } gl_FragColor = a; }\n"},
+    {"loop_continue", "varying vec4 a;\nvoid main() { vec4 s = vec4(0.0); for (int i = 0; i < 6; i++) { if (float(i) * 0.15 > a.x) continue;\n"
+                      "  s += a * 0.1; if (s.y > 0.2) break; } gl_FragColor = s; }\n"},
+    {"loop_return", "varying vec4 a;\nvoid main() { for (int i = 0; i < 4; i++) { if (a.x < float(i) * 0.25) {\n"
+                    "  gl_FragColor = vec4(float(i) * 0.25, a.y, 0.0, 1.0); return; } } gl_FragColor = a; }\n"},
     {"divide", "uniform vec4 u;\nvarying vec4 a;\nvoid main() { gl_FragColor = vec4(a.x / (a.y + 0.5), inversesqrt(a.z + 0.25) * 0.5, u.x / u.y * 0.25, exp2(a.w) * 0.4); }\n"},
 };
 
@@ -1599,8 +1902,35 @@ TEST_F(grate_fp, glsl_vs_interpreter) {
         EXPECT_TRUE(done) << c[0] << ": " << (why ? why : "?");
         if (!done) continue;
         check_words(p);
-        for (uint32_t k = 0; k < 3; ++k) glsl_cross(c[0], fs, p, seed++ * 7919u);
+        uint32_t killed = 0;
+        for (uint32_t k = 0; k < 8; ++k) killed += glsl_cross(c[0], fs, p, seed++ * 7919u);
+        // the random inputs reach both sides of the discards
+        if (std::strstr(c[1], "discard")) {
+            EXPECT_GT(killed, 0u) << c[0] << ": no pixel killed";
+            EXPECT_LT(killed, 32u) << c[0] << ": all pixels killed";
+        }
     }
+}
+
+// FP_TEST_GLSL=file: the random cross-check of one fragment shader, FP_TEST_DUMP prints its program
+TEST_F(grate_fp, glsl_file) {
+    const char* path = std::getenv("FP_TEST_GLSL");
+    if (!path) return;
+    std::ifstream in(path);
+    ASSERT_TRUE(in.good()) << path;
+    const std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    sh::Module fs;
+    std::string err;
+    ASSERT_TRUE(glsl_fs(src, fs, err)) << err;
+    Program p;
+    const char* why = nullptr;
+    ASSERT_TRUE(fb::tegra::fp::compile(fs, key, p, &why, search)) << (why ? why : "?");
+    if (std::getenv("FP_TEST_DUMP")) {
+        gpu::Vec<char> t;
+        disassemble(p, t);
+        std::printf("%.*s\n", int(t.size()), t.data());
+    }
+    for (uint32_t k = 0; k < 8; ++k) glsl_cross(path, fs, p, 1 + k * 7919u);
 }
 
 // NVIDIA cgc output: EXEC slots (PSEQ lines) and ALU instructions (ALU lines but nop)

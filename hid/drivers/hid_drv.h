@@ -12,6 +12,13 @@
 
 namespace hid {
 
+// Keep the E0 prefix for media keys. Their low bytes alone are D, C and B.
+constexpr uint16_t kSpeakerMute = 0xe020, kVolumeDown = 0xe02e, kVolumeUp = 0xe030;
+
+inline bool speaker_key(uint16_t code) {
+    return code == kSpeakerMute || code == kVolumeDown || code == kVolumeUp;
+}
+
 struct EventSink {
     void (*push_kbd)(void* ctx, const abi::InputEvent& ev) = nullptr;
     void (*push_mouse)(void* ctx, const abi::InputEvent& ev) = nullptr;
@@ -48,6 +55,7 @@ int32_t probe_synaptics(const EventSink& sink);
 
 struct SynTrial {
     bool active = false, pending = false, started = false;
+    bool pointer = false; // persistent clickpad mode, separate from the timed capture
     bool saved_valid = false, changed = false, pressure = false;
     uint8_t mode = 0, index = 0, w = 0, contacts = 0;
     uint64_t deadline = 0;
@@ -55,7 +63,7 @@ struct SynTrial {
     uint32_t secondary = 0, contact2 = 0, contact3 = 0, bad = 0;
 };
 
-int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel);
+int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel, bool pointer = false);
 
 struct Ps2AuxStats {
     SynTrial trial{};

@@ -1354,6 +1354,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_sunxi_mmc.o \
 	$(USER_DIR)/blk_sdhci.o \
 	$(USER_DIR)/blk_dw_mmc.o \
+	$(USER_DIR)/blk_ciss.o \
 	$(USER_DIR)/blk_pata.o \
 	$(USER_DIR)/blk_f108_ata.o \
 	$(USER_DIR)/blk_floppy.o \
@@ -1412,6 +1413,10 @@ $(USER_DIR)/blk_sdhci.o: blk/drivers/sdhci/driver.cc $(BLK_DRV_H) user/common/kl
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
 $(USER_DIR)/blk_dw_mmc.o: blk/drivers/dw-mmc/driver.cc $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_ciss.o: blk/drivers/ciss/driver.cc blk/drivers/ciss/protocol.h user/common/read_all.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -1512,7 +1517,7 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h user/common/mem.
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o $(BLK_DRV_OBJS) $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune ioc3-eth tg3 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune ioc3-eth tg3 bnx2 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 INTEL_WIFI_SRCS := driver chips fw trans_pcie ipw2x00 legacy_dvm mvm_mld
@@ -1530,6 +1535,15 @@ $(USER_DIR)/net_wifi.o: net/wifi/wifi.cc $(NET_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
+# Keep the default build firmware-free. Regenerate when switching directories,
+# replacing a blob or turning embedding off in an incremental build.
+$(USER_DIR)/bnx2_firmware.h: net/drivers/bnx2/embed.py FORCE
+	@mkdir -p $(dir $@)
+	@python3 $< "$(BNX2_FIRMWARE_DIR)" > $@.tmp
+	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
+
+$(USER_DIR)/net_bnx2.o: private USER_CXXFLAGS += -I$(USER_DIR)
+$(USER_DIR)/net_bnx2.o: $(USER_DIR)/bnx2_firmware.h net/drivers/bnx2/boot.h net/drivers/bnx2/regs.h net/drivers/bnx2/queue.h user/common/read_all.h
 $(USER_DIR)/net_ath9k.o: net/drivers/ath9k/regs.h net/drivers/ath9k/initvals.h
 $(USER_DIR)/net_orinoco.o: net/drivers/orinoco/hermes.h include/pcmcia/cis.h user/common/yenta.h
 
@@ -2294,7 +2308,7 @@ $(USER_DIR)/hid_rk_gamepad.o: hid/drivers/rk-gamepad/driver.cc $(HID_DRV_H) user
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
-$(USER_DIR)/hid_gameport.o: hid/drivers/gameport/driver.cc $(HID_DRV_H) user/common/klog.h $(ABI_HDRS)
+$(USER_DIR)/hid_gameport.o: hid/drivers/gameport/driver.cc hid/drivers/gameport/probe.h $(HID_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
@@ -2364,7 +2378,7 @@ $(USER_DIR)/snd_rk817.o: snd/drivers/rk817/driver.cc $(SND_DRV_H) $(ABI_HDRS) us
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-$(USER_DIR)/snd_hda.o: snd/drivers/hda/driver.cc user/common/read_all.h $(SND_DRV_H) $(ABI_HDRS)
+$(USER_DIR)/snd_hda.o: snd/drivers/hda/driver.cc snd/drivers/hda/cnl.h snd/drivers/hda/dmic.h user/common/read_all.h $(SND_DRV_H) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
@@ -3708,6 +3722,19 @@ $(USER_DIR)/xferbench.elf: $(XFER_OBJS) $(USER_GL_LIBS) $(USER_VK_LIB) $(LIBC_LI
 
 # Boot modules are embedded without symbol tables; the unstripped ELFs stay in $(USER_DIR) for symbolizing
 BOOT_STRIP ?= llvm-strip
+# Optional Intel-signed DSP firmware. Track both replacement and removal.
+ifeq ($(ARCH),x86_64)
+$(USER_DIR)/boot/sof-cnl.ri: FORCE
+	@mkdir -p $(dir $@)
+	@if [ -n "$(SOF_CNL_FW)" ]; then \
+		test -s "$(SOF_CNL_FW)" || { echo "Missing SOF_CNL_FW: $(SOF_CNL_FW)" >&2; exit 1; }; \
+		cmp -s "$(SOF_CNL_FW)" "$@" || cp "$(SOF_CNL_FW)" "$@"; \
+	elif [ ! -e "$@" ] || [ -s "$@" ]; then : > "$@"; fi
+$(BUILD_DIR)/hal/hal.o $(BUILD_DIR)/hal/boot_mods.o: $(USER_DIR)/boot/sof-cnl.ri
+ifneq ($(strip $(SOF_CNL_FW)),)
+BOOT_TOOL_FLAGS += -DKRNL_SOF_CNL
+endif
+endif
 $(BUILD_DIR)/hal/hal.o: private CXXFLAGS += $(BOOT_TOOL_FLAGS)
 $(BUILD_DIR)/hal/boot_mods.o: private ASFLAGS += $(BOOT_TOOL_FLAGS)
 $(BUILD_DIR)/hal/hal.o $(BUILD_DIR)/hal/boot_mods.o: $(USER_DIR)/.interactive_mode

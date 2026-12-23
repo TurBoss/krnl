@@ -38,6 +38,7 @@ public:
     uint32_t dest_loads = 0;
     float depth = 0.0f; // window depth returned by the MFU depth fetch
     uint32_t depth_stores = 0, stencil_stores = 0;
+    float depth_out = -1.0f; // gl_FragDepth of the depth store
 
     // quad exchange registers shared by the pixels of a quad, see run_pixels()
     float* quad = nullptr;
@@ -351,6 +352,9 @@ public:
             if (((dw >> 2) & 15) == 0) {
                 EXPECT_EQ(dw, 0x00010001u) << "depth store";
                 depth_stores++;
+                // the 20 bit depth from the fx10 halves l, h of the row's r3 (raw bits)
+                const uint32_t r3 = reg[s * 4 + 3];
+                depth_out = float((r3 >> 10 & 0x3ffu) << 10 | (r3 & 0x3ffu)) / 1048576.0f;
                 continue;
             }
             const uint32_t rt = (dw >> 2) & 15;
