@@ -407,7 +407,7 @@ struct Card {
         t.ss2 = sampler[u][0], t.ss3 = sampler[u][1], t.border = sampler[u][2], t.type = shader.sampler_type[u], t.rect = !(t.ss3 & 32);
         const uint32_t surface = t.fmt >> 4, kind = t.fmt & 15;
         t.block = surface == 6, t.cpp = surface == 3 ? 4 : surface == 2 ? 2 : 0, t.dxt = kind == 0 ? 1 : kind == 1 ? 3 : 5;
-        if (t.block ? kind > 2 : surface == 3 ? kind != 0 : surface != 2 || kind > 2) return fail("map format %x", map[u][1]);
+        if (t.block ? kind > 2 : surface == 3 ? kind > 3 : surface != 2 || kind > 2) return fail("map format %x", map[u][1]);
         if (t.block) t.cpp = t.dxt == 1 ? 8 : 16;
         if (map[u][1] & 7) fail("map %x is tiled", map[u][1]);
         if (t.at & 3) fail("map at %x", t.at);
@@ -452,7 +452,11 @@ struct Card {
         if (t.block) return load(at + t.cpp - 4, 4), dxt_texel(&vram[std::min<uint64_t>(at, vram.size() - 16)], t.dxt, (v[1] & 3) * 4 + (v[0] & 3));
         const uint32_t p = load(at, t.cpp);
         auto f = [p](int shift, int bits) { return (p >> shift & ((1u << bits) - 1)) / static_cast<double>((1u << bits) - 1); };
-        if (t.cpp == 4) return unpack(p);
+        if (t.cpp == 4) { // MT_32BIT_ARGB8888, ABGR8888, XRGB8888, XBGR8888 (Mesa i915_reg.h)
+            const Color c = unpack(p);
+            const bool bgr = t.fmt & 1, opaque = t.fmt & 2;
+            return {{bgr ? c.c[2] : c.c[0], c.c[1], bgr ? c.c[0] : c.c[2], opaque ? 1 : c.c[3]}};
+        }
         switch (t.fmt & 15) {
         case 0: return {{f(11, 5), f(5, 6), f(0, 5), 1}};
         case 1: return {{f(10, 5), f(5, 5), f(0, 5), f(15, 1)}};
