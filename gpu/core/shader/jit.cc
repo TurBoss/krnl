@@ -1014,9 +1014,15 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
         }
     };
 
+    // As on the GPUs: min and max of a NaN give the other operand, sat of a NaN 0. Not FMin and FMax, whose NaN
+    // results differ by host.
+    auto fMinMax = [&](bool max, const Lane4& a, const Lane4& b) {
+        const Lane4 take = B.iOp2(::Op::Or, max ? B.fCmp(::Op::FLt, a, b) : B.fCmp(::Op::FLt, b, a), B.fCmp(::Op::FNe, a, a));
+        return B.i2fBits(B.selectI(take, B.f2iBits(b), B.f2iBits(a)));
+    };
     auto storeDstF = [&](const Dst& d, uint32_t comp, Lane4 val, bool sat) {
         if (d.file == File::kNone) return;
-        if (sat) val = B.fOp2(::Op::FMax, getVfZero(), B.fOp2(::Op::FMin, getVfOne(), val));
+        if (sat) val = B.i2fBits(B.selectI(B.fCmp(::Op::FLt, getVfZero(), val), B.f2iBits(B.fOp2(::Op::FMin, val, getVfOne())), getViZero()));
         if ((d.file == File::kOutput && is_tcs) || (d.file == File::kTemp && d.rel != kNoRel)) {
             storeDstI(d, comp, B.f2iBits(val));
             return;
@@ -1243,13 +1249,13 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
             case gpu::shader::Op::kMin:
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resF[c] = B.fOp2(::Op::FMin, fetchF(in.src[0], c, mods), fetchF(in.src[1], c, mods));
+                    if (dm >> c & 1) resF[c] = fMinMax(false, fetchF(in.src[0], c, mods), fetchF(in.src[1], c, mods));
                 break;
 
             case gpu::shader::Op::kMax:
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resF[c] = B.fOp2(::Op::FMax, fetchF(in.src[0], c, mods), fetchF(in.src[1], c, mods));
+                    if (dm >> c & 1) resF[c] = fMinMax(true, fetchF(in.src[0], c, mods), fetchF(in.src[1], c, mods));
                 break;
 
             case gpu::shader::Op::kRcp:
