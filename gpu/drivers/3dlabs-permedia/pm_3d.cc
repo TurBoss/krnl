@@ -983,6 +983,23 @@ float hw_coord(const Corner& c, uint32_t k, uint32_t a, float unit) {
     return (q != 0.0f ? c.h[k][a] / q : c.h[k][a]) * unit;
 }
 
+// Map units a Permedia 3 unit samples right on a clamped axis (Mesa pm3_tex_range_ok, measured)
+constexpr float kPm3ClampMin = -8.0f, kPm3ClampMax = 7.875f, kCutSlack = 1.0f / 1024;
+
+// The Permedia 3 level of detail per pixel comes from the coordinates the unit interpolates: parts beyond the edge of a
+// clamped axis keep their gradient and are moved into the range, a constant there would select level 0
+bool lod_per_pixel(const PmDev* d, const Draw& o, const TexUnit& u) { return is_pm3(d) && u.mip && (o.coord_mode & kPm3TcmLod); }
+
+// Offset that moves a part beyond the edge of a clamped axis (below -1 or above unit + 1 map units) into the range
+float beyond_edge_offset(const PmDev* d, float lo, float hi, float unit) {
+    if (lo >= kPm3ClampMin && hi < kPm3ClampMax) return 0.0f;
+    const float mid = (lo + hi) * 0.5f;
+    if (hi <= -1.0f + kCutSlack && hi - lo < -1.0f - kPm3ClampMin) return mid - (kPm3ClampMin - 1.0f) * 0.5f;
+    if (lo >= unit + 1.0f - kCutSlack && hi - lo < kPm3ClampMax - unit - 1.0f) return mid - (kPm3ClampMax + unit + 1.0f) * 0.5f;
+    note(&d->base, "texture coordinates beyond the sampled range");
+    return 0.0f;
+}
+
 // Repeat offsets and the Permedia 3 S, T, Q scale of a primitive (Mesa pm2_repeat_offset, pm3_stq_normalize)
 void tex_coords(PmDev* d, const Draw& o, const Corner* c) {
     const float range = is_pm3(d) ? 2.0f : 1024.0f;
@@ -995,7 +1012,7 @@ void tex_coords(PmDev* d, const Draw& o, const Corner* c) {
                 const float x = hw_coord(c[v], k, a, unit);
                 lo = v ? fm::min(lo, x) : x, hi = v ? fm::max(hi, x) : x;
             }
-            d->tex_off[k][a] = period_offset(lo, hi, u.period[a] * unit, range);
+            d->tex_off[k][a] = u.period[a] == 0.0f && lod_per_pixel(d, o, u) ? beyond_edge_offset(d, lo, hi, unit) : period_offset(lo, hi, u.period[a] * unit, range);
         }
         if (!is_pm3(d)) continue;
         float m = 0;
@@ -1067,7 +1084,17 @@ bool find_cut(const PmDev* d, const Draw& o, const Corner* p, uint32_t n, Cut& c
             cut.k = k, cut.a = a, cut.unit = unit;
             if (u.period[a] == 0.0f) {
                 // beyond one texel of the edge only the border or edge texels are read (the Permedia 2 has no border)
-                const float from = pm3 ? -8.0f : -2048.0f, to = pm3 ? 7.875f : 2048.0f;
+                const float from = pm3 ? kPm3ClampMin : -2048.0f, to = pm3 ? kPm3ClampMax : 2048.0f;
+                if (lo >= from && hi < to) continue;
+                if (lod_per_pixel(d, o, u)) { // cut at the edges, then into parts that fit the range beyond them
+                    cut.clamp = 0;
+                    const float edges[2] = {-1.0f, unit + 1.0f};
+                    for (const float edge : edges)
+                        if (lo < edge - kCutSlack && hi > edge + kCutSlack) return cut.at = edge, true;
+                    const float room = lo < from ? -1.0f - from : to - unit - 1.0f;
+                    if (hi - lo >= room - 0.25f) return cut.at = (lo + hi) * 0.5f, true;
+                    continue;
+                }
                 if (lo < from) return cut.at = pm3 ? -1.0f : 0.0f, cut.clamp = -1, true;
                 if (hi >= to) return cut.at = pm3 ? unit + 1.0f : unit, cut.clamp = 1, true;
                 continue;
