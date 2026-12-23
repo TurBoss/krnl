@@ -310,6 +310,14 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
 - **Workarounds (DG1 vol 14):** every `PIPE_CONTROL` with a depth flush also sets the depth stall ("PipeControl with
   Depth Flush enable can result in hang"), the first-request barrier included. Hardware check: the first request
   and the 3D batches with depth flushes run without a hang.
+  Checked and needing no change:
+  - "SVSM: Dual Context - Invalidate hang": a CS-stall `PIPE_CONTROL` before every state cache invalidation.
+    The request start invalidates after the previous request's stalling breadcrumb; `base_addresses()` after the
+    CS-stall end-of-pipe sync, with only `STATE_BASE_ADDRESS` between; the compute end after `flush_writes()`,
+    with at most a counter store between. CCS is not used, so RCS and CCS never run in parallel. Hardware
+    check: no hang around `STATE_BASE_ADDRESS` and the compute-to-3D switch.
+  - `0x7010` bit 14 (RHWO off) is for media compressed render targets only; the driver renders to none, so DG1
+    keeps RHWO on. It has to be set before any render target gets media compression.
 - **GT clock** (`gt_set_max_clock`): without a request the GT stays at its 200 MHz boot clock. The driver requests RP0
   from `RP_STATE_CAP` (0x145998) in `RPNSWREQ` (0xa008) and logs the clock of 0x1381b4.
 - **Failure:** a failing RCS is logged and disabled. The display and blitter keep working, and every draw
