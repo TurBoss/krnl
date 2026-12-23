@@ -74,7 +74,7 @@ uint32_t tex_pitch_300(uint32_t pitch) {
 bool Layout::init(Gen g, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t n) {
     cpp = pipe::fmt_info(fmt).bytes, levels = n;
     const uint32_t max = g == Gen::k6326 ? k6TexLevels : kTexMaxLog2 + 1;
-    if (!w || !h || !n || n > max || !pow2(w) || !pow2(h) || (cpp != 2 && cpp != 4 && (cpp != 1 || g != Gen::k6326))) return false;
+    if (!w || !h || !n || n > max || !pow2(w) || !pow2(h) || (cpp != 1 && cpp != 2 && cpp != 4)) return false;
     off[0] = 0;
     for (uint32_t l = 0; l < n; ++l) {
         const uint32_t lw = fm::max(w >> l, 1u), lh = fm::max(h >> l, 1u);
@@ -91,7 +91,8 @@ uint32_t texel_format(Gen g, PipeFmt fmt) {
     case PipeFmt::kB5G6R5Unorm: return old ? 0x51 : 0x61;
     case PipeFmt::kB5G5R5A1Unorm: return old ? 0x52 : 0x62;
     case PipeFmt::kB4G4R4A4Unorm: return old ? 0x53 : 0x63;
-    case PipeFmt::kB2G3R3Unorm: return old ? 0x40 : 0; // 6326 TTXFM RGB332 (datasheet 8A38h); no 300 doc
+    // 6326 TTXFM RGB332 (datasheet 8A38h); UNVERIFIED on the 300: Mesa sis_reg.h:749 TEXEL_RGB_332_8, sis_texstate.c:58
+    case PipeFmt::kB2G3R3Unorm: return old ? 0x40 : 0x50;
     default: return 0;
     }
 }

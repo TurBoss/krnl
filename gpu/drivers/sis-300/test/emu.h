@@ -257,7 +257,7 @@ struct Sis {
 
     uint32_t texel_bytes(uint32_t fmt) const {
         if (fmt == 0x73) return 4;
-        if (!is300() && fmt == 0x40) return 1;
+        if (fmt == (is300() ? 0x50u : 0x40u)) return 1;
         if (is300() ? (fmt >= 0x61 && fmt <= 0x63) : (fmt >= 0x51 && fmt <= 0x53)) return 2;
         return 0;
     }
@@ -504,7 +504,7 @@ struct Sis {
         if (x < 0 || y < 0 || x >= w || y >= h) return unpack(t.border);
         const uint32_t n = texel_bytes(t.fmt), v = load(int64_t{t.addr[level]} + int64_t{y} * t.pitch[level] + int64_t{x} * n, n);
         auto f = [v](int shift, int bits) { return (v >> shift & ((1u << bits) - 1)) / static_cast<double>((1u << bits) - 1); };
-        if (t.fmt == 0x40) return {{f(5, 3), f(2, 3), f(0, 2), 1}};
+        if (t.fmt == (is300() ? 0x50u : 0x40u)) return {{f(5, 3), f(2, 3), f(0, 2), 1}};
         switch (t.fmt & 0x0f) {
         case 3: return n == 4 ? unpack(v) : Color{{f(8, 4), f(4, 4), f(0, 4), f(12, 4)}};
         case 1: return {{f(11, 5), f(5, 6), f(0, 5), 1}}; // alpha of 565 assumed one on the 300 (unverified)
