@@ -465,6 +465,7 @@ bool fmt_render(gpu::pipe::PipeFmt f);
 bool fmt_filter(gpu::pipe::PipeFmt f);
 uint32_t fmt_uint_alias(uint32_t bytes);
 bool fmt_image(gpu::pipe::PipeFmt f, bool raw, eu::ImageAccess& a, uint32_t& surface);
+uint32_t fmt_caps(const HwCaps& hw, gpu::pipe::PipeFmt f); // abi::kFmtCap* of the pipe_fmt_caps hook
 
 // One level of a linear image as compute shaders address it: texel (x, y, z) at (z * height + y) * row + x from offset on
 struct ImageLevel {

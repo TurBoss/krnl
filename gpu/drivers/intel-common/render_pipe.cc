@@ -154,22 +154,7 @@ void caps_hook(FbDev* self, abi::PipeCaps& c) {
     c.samples_bits = c.timer_bits = 64, c.sample_counts = hw.samples;
 }
 
-uint32_t fmt_caps_hook(FbDev* self, abi::PipeFmt f) {
-    if (f == abi::PipeFmt::kS8Uint) return hw_caps(dev(self)).stencil_views ? abi::kFmtCapTexture : 0u;
-    uint32_t c = fmt_vtx(f) != kNoSurfaceFormat ? abi::kFmtCapVertex : 0u;
-    if (f == abi::PipeFmt::kNone || f >= abi::PipeFmt::kCount) return c;
-    const P::FmtInfo& i = P::fmt_info(f);
-    const bool bptc = f >= abi::PipeFmt::kBc6hUfloat && f <= abi::PipeFmt::kBc7Srgb;
-    const bool etc2 = f >= abi::PipeFmt::kEtc2Rgb8Unorm && f <= abi::PipeFmt::kEacRg11Snorm;
-    const bool tex = fmt_tex(f) != kNoSurfaceFormat && (!bptc || hw_caps(dev(self)).bptc) && (!etc2 || hw_caps(dev(self)).etc2);
-    const bool zs = i.kind == P::kDepth, integer = P::fmt_is_integer(f);
-    if (tex && fmt_filter(f)) c |= abi::kFmtCapFilter;
-    if (tex && !i.compressed && !zs) c |= abi::kFmtCapTexBuffer;
-    if (!zs && !fmt_render(f)) return c;
-    const HwCaps& hw = hw_caps(dev(self));
-    c |= abi::kFmtCapRender | (hw.samples > 1 && (!hw.ms_blocks || i.bytes <= 8) ? abi::kFmtCapMultisample : 0u);
-    return c | (zs || integer ? 0u : abi::kFmtCapBlend);
-}
+uint32_t fmt_caps_hook(FbDev* self, abi::PipeFmt f) { return fmt_caps(hw_caps(dev(self)), f); }
 
 // Program for a key, the bound images or streams and, when linked, outputs of the stage before in this order; compiled on
 // first use
