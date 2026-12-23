@@ -780,7 +780,8 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
 
 uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
-    if (tex_fmt_ok(f)) c |= abi::kFmtCapFilter;
+    // all formats are stored as RGBA8 words, the screen format B8G8R8 too
+    if (tex_fmt_ok(f)) c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
     if (f == PipeFmt::kB8G8R8A8Unorm) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     return f == PipeFmt::kZ24UnormS8Uint ? c | abi::kFmtCapRender : c;
 }

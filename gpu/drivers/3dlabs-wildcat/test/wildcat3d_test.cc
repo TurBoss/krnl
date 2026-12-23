@@ -316,6 +316,16 @@ void test_textures() {
     check(b.high_write(&b, t16.mem.vram, nullptr, 8192) && b.pipe_tex_write(&b, t16, 0, 0, 0, 0, 2, 1, c565) &&
               b.pipe_tex_read(&b, t16, 0, 0, 0, 0, 2, 1, r565.data()) && r565[0] == 0xf800 && r565[1] == 0x07e0,
           "B5G6R5 texels");
+    // packed B, G, R bytes in RGBA8 words with alpha one, sampled where the caps say so
+    constexpr uint32_t kTexCaps = abi::kFmtCapTexture | abi::kFmtCapFilter;
+    check((b.pipe_fmt_caps(&b, PipeFmt::kB8G8R8Unorm) & kTexCaps) == kTexCaps, "B8G8R8 sampled");
+    P::Texture t24 = t16;
+    t24.fmt = PipeFmt::kB8G8R8Unorm;
+    const uint8_t c888[6] = {0x11, 0x22, 0x33, 0xc4, 0xb5, 0xa6};
+    uint8_t r888[6] = {};
+    check(b.high_write(&b, t24.mem.vram, nullptr, 8192) && b.pipe_tex_write(&b, t24, 0, 0, 0, 0, 2, 1, c888) &&
+              b.pipe_tex_read(&b, t24, 0, 0, 0, 0, 2, 1, r888) && !std::memcmp(c888, r888, 6),
+          "B8G8R8 texels");
     // new memory: no level written
     check(b.high_write(&b, t.mem.vram, nullptr, static_cast<uint32_t>(size)) && b.pipe_tex_read(&b, t, 0, 0, 0, 0, 64, 16, back.data()) && back[5] == 0,
           "memory allocated again is unwritten");
