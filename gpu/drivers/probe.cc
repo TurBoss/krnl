@@ -286,6 +286,12 @@ FbDev* probe_nv_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     return probe_nv_kepler_pci(ring, pinfo);
 }
 
+// Intel display controllers by generation: each driver declines the IDs of the others without touching the device.
+FbDev* probe_intel_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    if (FbDev* d = probe_intel_gen8_pci(ring, pinfo)) return d;
+    return probe_intel_gen6_pci(ring, pinfo);
+}
+
 // Bus address of a CPU address inside a mapped memory BAR, 0 outside of them
 uint64_t bar_bus_address(const abi::PciDevInfo& p, uintptr_t va) {
     for (uint32_t n = 0; n < abi::kPciNumBars; ++n)
@@ -351,7 +357,7 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
         const bool display = ll >= 24 && ln[18] == 'c' && ln[21] == '=' && parse_hex_n(ln + 22, 2) == abi::kPciClassDisplay;
         const bool nv = vend == abi::kPciVendNvidia || vend == abi::kPciVendNvidiaSgs;
         if (table == kNativeGpuDrivers && display && (nv || vend == abi::kPciVendIntel)) {
-            if (FbDev* d = map_and_probe(ring, ln, nv ? probe_nv_pci : probe_intel_gen6_pci)) return d;
+            if (FbDev* d = map_and_probe(ring, ln, nv ? probe_nv_pci : probe_intel_pci)) return d;
         }
     }
     return nullptr;
