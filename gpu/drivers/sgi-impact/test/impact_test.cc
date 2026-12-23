@@ -643,16 +643,13 @@ int main(int argc, char** argv) {
     g_with_ge = true;
     test_color(rounds / 4), test_scanout();
     open_board();
-    fprintf(stderr, "CHK before textures %d\n", g_pass + g_fail);
     if (g_rig.caps.max_fs_units) {
-        test_tex_caps(), fprintf(stderr, "CHK caps %d\n", g_pass + g_fail), test_tex_transfers(rounds / 4), fprintf(stderr, "CHK transfers %d\n", g_pass + g_fail), test_tex_loads(), fprintf(stderr, "CHK loads %d\n", g_pass + g_fail), test_tex_levels(), fprintf(stderr, "CHK levels %d\n", g_pass + g_fail), test_tex_tram(rounds / 4);
-        fprintf(stderr, "CHK tram %d\n", g_pass + g_fail), test_upload(), fprintf(stderr, "CHK upload %d\n", g_pass + g_fail), test_levels(), fprintf(stderr, "CHK rig levels %d\n", g_pass + g_fail), test_max_lod();
+        test_tex_caps(), test_tex_transfers(rounds / 4), test_tex_loads(), test_tex_levels(), test_tex_tram(rounds / 4);
+        test_upload(), test_levels(), test_max_lod();
     } else {
         printf("  textures: none with the %s microcode (no pixel path tiles in its .u)\n", g_ucode_from.c_str());
     }
-    fprintf(stderr, "CHK before pictures %d\n", g_pass + g_fail);
     test_pictures(rounds);
-    fprintf(stderr, "CHK after pictures %d\n", g_pass + g_fail);
     open_board();
     test_2d(rounds / 4);
     printf("  board: %llu fills, %llu strips, %llu uploads, %llu reads, %llu FIFO words\n", static_cast<unsigned long long>(g_emu.fills),
