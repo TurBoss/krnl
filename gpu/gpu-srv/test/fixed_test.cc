@@ -5,6 +5,7 @@
 #include "mock_kernel.h"
 #include "soft_card.h"
 #include "core/shader/fmath.h"
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 
@@ -29,10 +30,10 @@ static uint32_t rnd(uint32_t n) {
 static bool one_in(uint32_t n) { return !rnd(n); }
 static float frnd(float a, float b) { return a + (b - a) * static_cast<float>(rnd(1u << 20)) / float{1u << 20}; }
 
-static int g_pass, g_fail;
+static int g_pass, g_fail; // counted atomically: the server thread checks its batches
 static bool check(bool ok, const char* fmt, ...) {
-    if (ok) return ++g_pass, true;
-    if (++g_fail <= 40) {
+    if (ok) return ++std::atomic_ref<int>(g_pass), true;
+    if (++std::atomic_ref<int>(g_fail) <= 40) {
         va_list ap;
         va_start(ap, fmt);
         printf("FAIL "), vprintf(fmt, ap), printf("\n");
@@ -1038,6 +1039,12 @@ static void test_range(const Objects& o, uint32_t rounds) {
 
 // --- 3: draws in parts ---
 
+// The next request arrives after the first turn of the draw that follows, not whenever the thread gets to it
+static void hold_poll() {
+    std::lock_guard<std::mutex> l(mock::g_kernel.m);
+    mock::g_kernel.hold_poll = true;
+}
+
 static void test_slices(const Objects& o, uint32_t rounds) {
     uint64_t parts = 0;
     for (uint32_t r = 0; r < rounds; ++r) {
@@ -1087,9 +1094,8 @@ static void test_slices(const Objects& o, uint32_t rounds) {
     g_raster = false, g_batches = g_max_batch = 0;
     emit_scene(g_fix, o, s, true, nullptr);
     g_fix.cmd(GpuCmdOp::kFillRect).u(0).u(0).u(0).u(1).u(1).u(0x123456); // after the draw
-    mock::g_kernel.order.clear(), mock::g_kernel.polls = 0;
+    hold_poll(), mock::g_kernel.order.clear(), mock::g_kernel.polls = 0;
     g_fix.begin_submit();
-    while ([] { std::lock_guard<std::mutex> l(mock::g_kernel.m); return !mock::g_kernel.polls && !g_fix.req.done; }()) std::this_thread::yield();
     g_other.cmd(GpuCmdOp::kNop);
     check(!g_other.submit(), "second client");
     const bool first = [] { std::lock_guard<std::mutex> l(mock::g_kernel.m); return mock::g_kernel.order.size() == 1 && mock::g_kernel.order[0] == g_other.pid; }();
@@ -1106,7 +1112,7 @@ static void test_slices(const Objects& o, uint32_t rounds) {
     Client other(12);
     other.caps(abi::kPipeCapsFixed);
     emit_scene(g_fix, o, s, true, nullptr);
-    g_fix.begin_submit();
+    hold_poll(), g_fix.begin_submit();
     mock::Request bye;
     mock::g_kernel.post(bye, 12, abi::OpCode::kClose, 0, 0);
     mock::g_kernel.wait(bye);
@@ -1116,7 +1122,7 @@ static void test_slices(const Objects& o, uint32_t rounds) {
     std::vector<uint32_t> img[2] = {std::vector<uint32_t>(4096), std::vector<uint32_t>(4096)};
     const Objects go = make_objects(gone, img);
     emit_scene(gone, go, s, true, nullptr);
-    gone.begin_submit();
+    hold_poll(), gone.begin_submit();
     mock::g_kernel.post(bye, 13, abi::OpCode::kClose, 0, 0);
     mock::g_kernel.wait(bye);
     g_fix.cmd(GpuCmdOp::kNop);

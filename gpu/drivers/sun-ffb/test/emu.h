@@ -23,6 +23,16 @@ namespace emu {
 
 using namespace fb::ffb;
 
+// Fog factor of the 4 segment depth cue table at window Z, interpolated between the breakpoints
+inline double depth_cue_factor(const uint32_t* dz, const uint32_t* ds, uint32_t z) {
+    double f = ds[0];
+    if (z >= dz[4]) f = ds[4];
+    else
+        for (int k = 0; k < 4; ++k)
+            if (z >= dz[k] && z < dz[k + 1]) f = ds[k] + (static_cast<double>(ds[k + 1]) - ds[k]) * (z - dz[k]) / (dz[k + 1] - dz[k]);
+    return std::clamp(f / 256.0, 0.0, 1.0);
+}
+
 struct Ffb {
     enum Kind { kFfb1, kFfb2, kFfb2Plus, kAfb } kind = kFfb2;
     uint32_t width = 320, height = 200;
@@ -402,17 +412,11 @@ private:
         default: return ~0u;
         }
     }
-    // Fog factor of Sun's 4 segment tables, interpolated between the breakpoints
     uint32_t depth_cue(uint32_t col, uint32_t z) const {
         if (!afb()) fail("depth cue on a Creator");
         const uint32_t dz[5] = {R(kRegDczf), R(kRegDczb), R(kRegDcd2), R(kRegDcd3), R(kRegDcd4)};
         const uint32_t ds[5] = {R(kRegDcsf), R(kRegDcsb), R(kRegDcs2), R(kRegDcs3), R(kRegDcs4)};
-        double f = ds[0];
-        if (z >= dz[4]) f = ds[4];
-        else
-            for (int k = 0; k < 4; ++k)
-                if (z >= dz[k] && z < dz[k + 1]) f = ds[k] + (static_cast<double>(ds[k + 1]) - ds[k]) * (z - dz[k]) / (dz[k + 1] - dz[k]);
-        f = std::clamp(f / 256.0, 0.0, 1.0);
+        const double f = depth_cue_factor(dz, ds, z);
         const uint32_t c1 = R(kRegBlendc1), c2 = R(kRegBlendc2);
         uint32_t r = 0;
         for (uint32_t k = 0; k < 3; ++k) {

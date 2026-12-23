@@ -43,14 +43,17 @@ struct Rig {
     bool mixed_clamps = true; // one axis to the edge, the other to the border
     uint32_t classics = ~0u; // texture environments of glTexEnv the pictures use, one bit per Classic
     bool one_env_color = false; // the units share one texture environment colour
-    std::function<PipeFmt(PipeFmt color)> depth_for; // the one depth format of a colour format, if the card ties them
+    std::function<PipeFmt(PipeFmt color)> depth_for; // the one depth format of a colour format, if the card ties them; kNone: no depth buffer
     std::vector<PipeFmt> color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm}; // of the pictures, the first one most often
     std::function<void(P::State&, P::Fixed&)> scene; // makes a random scene one the card draws without notes
+    // makes the three vertices of a random triangle ones the card draws without notes: colours, depth, fog factor (not x, y)
+    std::function<void(const P::State&, fb::tnl::Vertex* v)> triangle;
     std::function<void(PipeFmt color)> color_target; // before the clears of a scene, the format it draws to (e.g. the CPU view)
     bool persp_mip = true; // perspective triangles sample mipmaps exactly (else they are drawn with a perspective of 1)
     uint32_t z24_tolerance = 8; // unorm24 steps a Z24 depth may differ from the reference (float depth formats: more)
     uint32_t alpha_bits = 8;    // precision in which the card compares alpha with the alpha test reference
     uint32_t vertex_color_bits = 0; // of the vertex colours the card interpolates, e.g. of clipped vertices; 0: exact
+    uint32_t fog_bits = 0;      // precision of the card's fog factor, half a step of it allowed in fogged pictures; 0: exact
     // where the windows' depth, the textures and a second surface of copies go, within the memory the card addresses
     uint32_t depth_at = kDepthAt, tex_at = kTexAt, second_at = 12 << 20;
     float subpixel = 8;         // steps of a pixel in vertex positions
@@ -258,7 +261,7 @@ void forget_textures() { soft::g_keyed.clear(); } // a new card
 bool supported(PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt fmt, uint32_t levels, uint32_t depth = 1) {
     P::Texture t;
     t.fmt = fmt, t.target = target, t.width = w, t.height = h, t.depth = target == PipeTexTarget::kCube ? 6 : depth, t.levels = levels, t.driver_layout = true;
-    return dev()->pipe_tex_size(dev(), t) != 0;
+    return dev()->pipe_tex_size && dev()->pipe_tex_size(dev(), t) != 0;
 }
 
 P::Texture make_texture(PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt fmt, uint32_t levels, uint32_t at, uint32_t depth = 1) {
@@ -342,6 +345,7 @@ P::Surface level_of(const P::Texture& t, uint32_t level, uint32_t layer) {
 
 // All pixels of a surface: of the card through the driver's hook for reading, of the software linear
 std::vector<uint32_t> pixels(const P::Surface& s, bool card) {
+    if (!s.valid()) return std::vector<uint32_t>(size_t{kW} * kH); // no depth buffer
     if (card && s.driver_zs && g_rig.zs_pixels) return g_rig.zs_pixels(s);
     const uint32_t n = P::fmt_info(s.fmt).bytes;
     std::vector<uint8_t> raw(size_t{s.width} * s.height * n);
@@ -376,6 +380,7 @@ uint32_t distance(PipeFmt f, uint32_t a, uint32_t b) { // largest difference of 
     };
     if (f == PipeFmt::kB5G6R5Unorm) part(11, 5), part(5, 6), part(0, 5);
     else if (f == PipeFmt::kB5G5R5A1Unorm) part(10, 5), part(5, 5), part(0, 5); // the alpha bit is an X1 window's
+    else if (f == PipeFmt::kX8B8G8R8Unorm) part(24, 8), part(16, 8), part(8, 8); // the X byte is no colour
     else if (f == PipeFmt::kZ16Unorm) return static_cast<uint32_t>(std::abs(static_cast<int>(a) - static_cast<int>(b)));
     else if (f == PipeFmt::kZ24UnormS8Uint) return a >> 24 != b >> 24 ? 1u << 24 : static_cast<uint32_t>(std::abs(static_cast<int>(a & 0xffffff) - static_cast<int>(b & 0xffffff)));
     else part(16, 8), part(8, 8), part(0, 8), g_rig.target_alpha ? part(24, 8) : void();
@@ -443,6 +448,12 @@ void random_triangles(Triangles& t, uint32_t n, uint32_t units, const P::State& 
                 }
                 memcpy(o + 6 + 4 * u, c, 16);
             }
+        }
+        if (g_rig.triangle) {
+            fb::tnl::Vertex v[3];
+            for (uint32_t k = 0; k < 3; ++k) memcpy(&v[k], &t.data[size_t{i * 3 + k} * t.b.stride], sizeof(v[k]));
+            g_rig.triangle(st, v);
+            for (uint32_t k = 0; k < 3; ++k) memcpy(&t.data[size_t{i * 3 + k} * t.b.stride], &v[k], sizeof(v[k]));
         }
     }
     t.b.data = t.data.data();
@@ -607,6 +618,8 @@ void test_pictures(uint32_t rounds) {
     const uint64_t old = g_rig.old_hooks ? g_rig.old_hooks() : 0;
     const abi::PipeCaps& caps = g_rig.caps;
     const bool two = caps.fixed_flags & abi::kPipeFixedTwoStencil;
+    // GL masks the stencil clear value and clamps the reference to the card's stencil bits
+    const uint32_t smax = caps.stencil_bits && caps.stencil_bits < 8 ? (1u << caps.stencil_bits) - 1 : 255;
     std::vector<P::Texture> tex;
     auto add = [&](PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt f, uint32_t levels, uint32_t depth = 1) {
         if (!supported(target, w, h, f, levels, depth)) return;
@@ -637,16 +650,16 @@ void test_pictures(uint32_t rounds) {
         const PipeFmt zr = rnd(2) ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
         const PipeFmt zf = g_rig.depth_for ? g_rig.depth_for(cf) : zr;
         if (g_rig.color_target) g_rig.color_target(cf);
-        st->ncolor = 1, st->color[0] = window(cf, kColorAt), st->zs = window(zf, g_rig.depth_at);
+        st->ncolor = 1, st->color[0] = window(cf, kColorAt), st->zs = zf == PipeFmt::kNone ? P::Surface{} : window(zf, g_rig.depth_at);
 
         // clears, with the masks they honour
         P::Clear c;
         c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
-        rand4(c.color, 0, 1), c.depth = frnd(0.4f, 1), c.stencil = static_cast<uint8_t>(rnd(256));
+        rand4(c.color, 0, 1), c.depth = frnd(0.4f, 1), c.stencil = static_cast<uint8_t>(rnd(256) & smax);
         if (!caps.stencil_ops) c.stencil = 0;
         bool ok = clear_both(*st, c);
         if (one_in(3)) {
-            c.mask &= ~abi::kPipeClearNoMasks, c.color[0] = frnd(0, 1), c.depth = frnd(0.4f, 1), c.stencil = static_cast<uint8_t>(rnd(256));
+            c.mask &= ~abi::kPipeClearNoMasks, c.color[0] = frnd(0, 1), c.depth = frnd(0.4f, 1), c.stencil = static_cast<uint8_t>(rnd(256) & smax);
             if (!caps.stencil_ops) c.stencil = 0;
             st->scissor_en = true, st->scissor = {rnd(kW - 20), rnd(kH - 20), 20 + rnd(200), 20 + rnd(150)};
             st->blend[0].color_mask = static_cast<uint8_t>(rnd(16)), st->ds.depth_write = rnd(2), st->ds.front.writemask = static_cast<uint8_t>(rnd(256));
@@ -655,7 +668,7 @@ void test_pictures(uint32_t rounds) {
             st->blend[0].color_mask = 15, st->ds.front.writemask = 255, st->scissor_en = false;
         }
 
-        const uint32_t units = one_in(4) ? 0 : 1 + rnd((1u << g_rig.units) - 1);
+        const uint32_t units = !g_rig.units || one_in(4) ? 0 : 1 + rnd((1u << g_rig.units) - 1);
         double scale = 1;
         for (uint32_t u = 0; u < g_rig.units; ++u) {
             if (!(units >> u & 1)) continue;
@@ -700,7 +713,7 @@ void test_pictures(uint32_t rounds) {
             };
             auto set = [&](P::Stencil& s) {
                 s.func = static_cast<PipeCompare>(rnd(8)), s.fail = op(), s.zfail = op(), s.zpass = op();
-                s.ref = static_cast<uint8_t>(rnd(256)), s.mask = static_cast<uint8_t>(rnd(256)), s.writemask = static_cast<uint8_t>(rnd(256));
+                s.ref = static_cast<uint8_t>(rnd(256) & smax), s.mask = static_cast<uint8_t>(rnd(256)), s.writemask = static_cast<uint8_t>(rnd(256) & smax);
             };
             st->ds.stencil = true, set(st->ds.front), st->ds.back = st->ds.front;
             if (two && rnd(2)) set(st->ds.back);
@@ -716,6 +729,11 @@ void test_pictures(uint32_t rounds) {
         }
 
         if (g_rig.scene) g_rig.scene(*st, *f);
+        if (smax < 255 && st->ds.stencil) // the software's increments stop at 255: all bits written, cut back after each triangle
+            for (P::Stencil* s : {&st->ds.front, &st->ds.back}) {
+                using O = abi::PipeStencilOp;
+                if (s->fail == O::kIncrSat || s->zfail == O::kIncrSat || s->zpass == O::kIncrSat) s->writemask = 255;
+            }
         if (inexact) { // the scene may have replaced the operations the card has not
             auto has = [&](abi::PipeStencilOp o) { return caps.stencil_ops >> static_cast<uint32_t>(o) & 1; };
             inexact = false;
@@ -745,10 +763,25 @@ void test_pictures(uint32_t rounds) {
             const uint32_t top = (1u << g_rig.alpha_bits) - 1, step = (ref * top + 127) / 255;
             f->alpha_ref = (static_cast<float>(step) + (below ? -0.5f : 0.5f)) / static_cast<float>(top);
         }
+        // fewer stencil bits: after each triangle the software's values above them are cut back, one above the top (an
+        // increment) to the top, others (inverted or wrapped bits) to their low bits
+        auto ref_draw = [&] {
+            if (smax == 255 || !st->ds.stencil || !st->zs.valid()) return on_reference(*st, nullptr, &tri.b);
+            fb::tnl::Batch one = tri.b;
+            const P::Surface z = tight(st->zs);
+            for (uint32_t v = 0; v + 3 <= tri.b.verts; v += 3) {
+                one.data = tri.b.data + size_t{v} * tri.b.stride, one.verts = 3;
+                on_reference(*st, nullptr, &one);
+                for (uint32_t i = 0; i < z.width * z.height; ++i) {
+                    uint8_t& s = g_mem[z.mem.vram + i * 4 + 3];
+                    if (s > smax) s = static_cast<uint8_t>(s == smax + 1 ? smax : s & smax);
+                }
+            }
+        };
         auto reference = [&] {
             if (twice) st->ds.depth_func = PipeCompare::kAlways;
-            on_reference(*st, nullptr, &tri.b);
-            if (twice) st->ds.depth_func = PipeCompare::kEqual, on_reference(*st, nullptr, &tri.b);
+            ref_draw();
+            if (twice) st->ds.depth_func = PipeCompare::kEqual, ref_draw();
         };
         uint32_t slack = 0; // texture coordinates off by a fraction of a texel: a neighbour, or a share of the step to it
         for (uint32_t u = 0; u < g_rig.units && g_rig.texel_slack > 0; ++u) {
@@ -787,7 +820,8 @@ void test_pictures(uint32_t rounds) {
         const std::vector<uint32_t>& hz = g_rig.depth_readable ? hz_card : sz;
         uint64_t differ = 0, drawn = 0;
         uint32_t worst = 0, at = 0;
-        const uint32_t tol = static_cast<uint32_t>((c16 ? 18 : 3) * (logic ? 1 : scale) + (units ? 2 : 0) + slack) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
+        const uint32_t fog_tol = f->fog != abi::PipeFog::kOff && g_rig.fog_bits ? static_cast<uint32_t>(std::ceil(127.5f / static_cast<float>((1u << g_rig.fog_bits) - 1))) : 0;
+        const uint32_t tol = static_cast<uint32_t>((c16 ? 18 : 3) * (logic ? 1 : scale) + (units ? 2 : 0) + slack + fog_tol) * (b.enable && tri.b.verts > 40 ? 3 : b.enable ? 2 : 1);
         double band = 0; // pixels along the edges, within the window
         for (uint32_t i = 0; i < tri.b.verts && g_rig.edge_band > 0; ++i) {
             const float* p = &tri.data[size_t{i} * tri.b.stride];
