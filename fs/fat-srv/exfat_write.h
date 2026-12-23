@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "abi/ring.h"
 #include "exfat.h"
 
 namespace exfat {
@@ -154,9 +155,9 @@ struct WritableVolume : Volume {
         return c;
     }
 
+    // The clusters are those of this file, as far as FAT and bitmap can tell.
     template<class Disk>
     bool check(Disk& disk, File& f) const {
-        if (!f.entry_sec || (f.attr & 17)) return false;
         if (f.checked) return true;
         uint32_t c = f.first_clus;
         const uint32_t n = count(f.size);
@@ -260,10 +261,32 @@ struct WritableVolume : Volume {
     struct Set {
         uint8_t data[19][32]{};
 
+        void name(const char* text, size_t len) {
+            __builtin_memset(data[2], 0, sizeof(data) - sizeof(data[0]) * 2);
+            data[0][1] = 1 + (len + 14) / 15;
+            data[1][3] = len;
+            uint16_t hash = 0;
+            for (size_t i = 0; i < len; ++i) {
+                const unsigned char c = text[i];
+                hash = add(add(hash, c >= 'a' && c <= 'z' ? c - 32 : c), 0);
+                auto* part = data[2 + i / 15];
+                part[0] = 0xc1;
+                part[2 + 2 * (i % 15)] = c;
+            }
+            abi::wr_le16(data[1] + 4, hash);
+        }
+
         template<class Disk>
         bool load(Disk& disk, const Volume& v, const File& f) {
-            Cursor pos{f.entry_sec, f.entry_off, f.parent_contiguous};
             Entry e;
+            return load(disk, v, f, e);
+        }
+
+        // An open file that was removed has no entries.
+        template<class Disk>
+        bool load(Disk& disk, const Volume& v, const File& f, Entry& e) {
+            if (!f.entry_sec) return true;
+            Cursor pos{f.entry_sec, f.entry_off, f.parent_contiguous};
             for (unsigned i = 0; i < 19; ++i) {
                 const auto* p = disk.sec_get(pos.sec);
                 if (!p) return false;
@@ -275,17 +298,21 @@ struct WritableVolume : Volume {
             return false;
         }
 
+        // Without a stamp the file keeps its time.
         template<class Disk>
         bool save(Disk& disk, const Volume& v, const File& f, uint32_t stamp, bool remove = false) {
+            if (!f.entry_sec) return true;
             auto* stream = data[1];
             stream[1] = f.contiguous ? 3 : 1;
             abi::wr_le64(stream + 8, f.valid);
             abi::wr_le32(stream + 20, f.first_clus);
             abi::wr_le64(stream + 24, f.size);
-            data[0][4] |= 32;
-            abi::wr_le32(data[0] + 12, stamp);
-            data[0][21] = 0;
-            data[0][23] = 0;
+            if (stamp) {
+                if (!(data[0][4] & 16)) data[0][4] |= 32;
+                abi::wr_le32(data[0] + 12, stamp);
+                data[0][21] = 0;
+                data[0][23] = 0;
+            }
             uint16_t sum = 0;
             Cursor pos{f.entry_sec, f.entry_off, f.parent_contiguous};
             for (unsigned i = 0; i <= data[0][1]; ++i) {
@@ -329,57 +356,133 @@ struct WritableVolume : Volume {
         return !failed;
     }
 
-    template<class Disk>
-    bool create(Disk& disk, File& dir, const char* name, size_t len, File& f, uint32_t stamp) {
-        if (!len || len > 255 || name[len - 1] == '.' || name[len - 1] == ' ' || (dir.attr & 1)) return false;
-        Set set;
-        auto& data = set.data;
-        data[0][0] = 0x85;
-        data[0][1] = 1 + (len + 14) / 15;
-        abi::wr_le32(data[0] + 8, stamp);
-        abi::wr_le32(data[0] + 16, stamp);
-        data[1][0] = 0xc0;
-        data[1][3] = len;
-        uint16_t hash = 0;
+    // Names of printable ASCII: their upper case is known without the table of the volume.
+    static bool valid_name(const char* name, size_t len) {
+        if (!len || len > 255 || name[len - 1] == '.' || name[len - 1] == ' ') return false;
         for (size_t i = 0; i < len; ++i) {
             const unsigned char c = name[i];
             if (c < 32 || c >= 127 || c == '"' || c == '*' || c == '/' || c == ':' || c == '<' ||
                 c == '>' || c == '?' || c == '\\' || c == '|') return false;
-            hash = add(add(hash, c >= 'a' && c <= 'z' ? c - 32 : c), 0);
-            auto* part = data[2 + i / 15];
-            part[0] = 0xc1;
-            part[2 + 2 * (i % 15)] = c;
         }
-        abi::wr_le16(data[1] + 4, hash);
+        return true;
+    }
+
+    int32_t error() const { return failed ? abi::kErrIo : abi::kErrNoMem; }
+
+    // Finds room for n entries in a directory, which may grow for them.
+    template<class Disk>
+    bool place(Disk& disk, File& dir, unsigned n, File& f, uint32_t stamp) {
+        do {
+            Cursor pos{sector(dir.first_clus), 0, dir.contiguous};
+            unsigned free = 0;
+            const uint32_t slots = (dir.size ? dir.size : 256u << 20) / 32;
+            for (uint32_t i = 0; i < slots; ++i) {
+                const auto* p = disk.sec_get(pos.sec);
+                if (!p) return false;
+                if (p[pos.off] & 0x80) free = 0;
+                else {
+                    if (!free) {
+                        f.entry_sec = pos.sec;
+                        f.entry_off = pos.off;
+                        f.parent_contiguous = dir.contiguous;
+                    }
+                    if (++free == n) return true;
+                }
+                if (!pos.step(disk, *this)) break;
+            }
+        } while (grow_dir(disk, dir, stamp));
+        return false;
+    }
+
+    // A new file, or a directory with one cluster of free entries
+    template<class Disk>
+    int32_t create(Disk& disk, File& dir, const char* name, size_t len, File& f, uint32_t stamp, bool directory = false) {
+        if (!valid_name(name, len)) return abi::kErrInval;
+        if (dir.attr & 1) return abi::kErrPerm;
+        Set set;
+        auto& data = set.data;
+        data[0][0] = 0x85;
+        data[0][4] = directory ? 16 : 32;
+        abi::wr_le32(data[0] + 8, stamp);
+        abi::wr_le32(data[0] + 16, stamp);
+        data[1][0] = 0xc0;
+        set.name(name, len);
+        File made;
+        made.attr = data[0][4];
+        if (!place(disk, dir, data[0][1] + 1u, made, stamp) || !mark(disk, true)) return error();
+        if (directory) {
+            if (!grow(disk, made, 1)) return error();
+            made.size = made.valid = sectors * 512;
+            if (!disk.transfer(true, sector(made.first_clus), nullptr, nullptr, sectors * 512)) failed = true;
+        }
+        if (failed || !set.save(disk, *this, made, stamp)) failed = true;
+        if (!failed) f = made;
+        return failed ? abi::kErrIo : abi::kErrOk;
+    }
+
+    // Whether a directory has no entries, damaged ones included
+    template<class Disk>
+    bool empty(Disk& disk, const File& dir) const {
         Cursor pos{sector(dir.first_clus), 0, dir.contiguous};
-        unsigned free = 0;
-        const uint32_t slots = (dir.size ? dir.size : 256u << 20) / 32;
+        const uint32_t slots = dir.size / 32;
         for (uint32_t i = 0; i < slots; ++i) {
             const auto* p = disk.sec_get(pos.sec);
-            if (!p) return false;
-            if (p[pos.off] & 0x80) free = 0;
-            else {
-                if (!free) {
-                    f = {};
-                    f.entry_sec = pos.sec;
-                    f.entry_off = pos.off;
-                    f.parent_contiguous = dir.contiguous;
-                    f.attr = 32;
-                }
-                if (++free > data[0][1]) {
-                    if (!mark(disk, true)) return false;
-                    if (!set.save(disk, *this, f, stamp)) failed = true;
-                    return !failed;
-                }
-            }
-            if (!pos.step(disk, *this)) break;
+            if (!p || (p[pos.off] & 0x80)) return false;
+            if (!p[pos.off]) return true;
+            if (!pos.step(disk, *this)) return i + 1 == slots;
         }
-        return grow_dir(disk, dir, stamp) && create(disk, dir, name, len, f, stamp);
+        return true;
+    }
+
+    // Takes a file or directory out of its directory. Its clusters stay in use until release().
+    template<class Disk>
+    bool remove(Disk& disk, const File& f) {
+        Set set;
+        if (!set.load(disk, *this, f) || !mark(disk, true)) return false;
+        if (!set.save(disk, *this, f, 0, true)) failed = true;
+        return !failed;
     }
 
     template<class Disk>
-    bool resize(Disk& disk, File& original, uint64_t size, uint32_t stamp, bool remove = false) {
-        if (size > uint64_t{clusters} * sectors * 512 || !check(disk, original)) return false;
+    bool release(Disk& disk, File f) {
+        if (!f.size) return true;
+        if (!mark(disk, true)) return false;
+        if (!shrink(disk, f, 0, count(f.size))) failed = true;
+        return !failed;
+    }
+
+    // Moves src to a name in dir. The entries of `old`, which has that name already, are replaced in place,
+    // so that this needs no space; its clusters are left to release(). It may be src itself.
+    template<class Disk>
+    int32_t rename(Disk& disk, const File& src, File& dir, const char* name, size_t len, const File* old, File& to, uint32_t stamp) {
+        Set from, set;
+        Entry e;
+        if (!from.load(disk, *this, src, e)) return abi::kErrIo;
+        set = from;
+        // An unchanged name may have any characters.
+        const bool same = e.used == len && !__builtin_memcmp(e.name, name, len);
+        if (!same && !valid_name(name, len)) return abi::kErrInval;
+        if (dir.attr & 1) return abi::kErrPerm;
+        if (!same) set.name(name, len);
+        File at, moved = src;
+        if (old) {
+            Set was;
+            if (!was.load(disk, *this, *old) || was.data[0][1] != set.data[0][1]) return abi::kErrIo;
+            at = *old;
+        } else if (!place(disk, dir, set.data[0][1] + 1u, at, stamp)) return error();
+        moved.entry_sec = at.entry_sec;
+        moved.entry_off = at.entry_off;
+        moved.parent_contiguous = at.parent_contiguous;
+        if (!mark(disk, true)) return error();
+        const bool stays = at.entry_sec == src.entry_sec && at.entry_off == src.entry_off;
+        if (!set.save(disk, *this, moved, 0) || (!stays && !from.save(disk, *this, src, 0, true))) failed = true;
+        if (!failed) to = moved;
+        return failed ? abi::kErrIo : abi::kErrOk;
+    }
+
+    template<class Disk>
+    bool resize(Disk& disk, File& original, uint64_t size, uint32_t stamp) {
+        if (size > uint64_t{clusters} * sectors * 512 || (original.attr & 17) || !check(disk, original)) return false;
         Set set;
         if (!set.load(disk, *this, original) || !mark(disk, true)) return false;
         File f = original;
@@ -387,7 +490,7 @@ struct WritableVolume : Volume {
         if (!shrink(disk, f, count(size), count(f.size))) failed = true;
         f.size = size;
         if (f.valid > size) f.valid = size;
-        if (failed || !set.save(disk, *this, f, stamp, remove)) failed = true;
+        if (failed || !set.save(disk, *this, f, stamp)) failed = true;
         if (!failed) original = f;
         return !failed;
     }
@@ -397,7 +500,7 @@ struct WritableVolume : Volume {
         if (!len) return true;
         const uint32_t bytes = sectors * 512;
         const uint64_t end = pos + len;
-        if (end < pos || end > uint64_t{clusters} * bytes || !check(disk, original)) return false;
+        if (end < pos || end > uint64_t{clusters} * bytes || (original.attr & 17) || !check(disk, original)) return false;
         Set set;
         if (!set.load(disk, *this, original) || !mark(disk, true)) return false;
         File f = original;

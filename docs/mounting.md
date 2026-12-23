@@ -116,9 +116,12 @@ chains and contiguous streams and returns zeros for uninitialized file data.
 
 For regular file writes, use `mount /dev/blk0p1 /sd rw` on a clean
 single-FAT volume with a contiguous allocation bitmap. The service supports
-creation with printable ASCII names, overwrite, append, truncation and
-removal of closed files. A full directory grows by one cluster.
-Directory creation, directory removal and rename are unsupported. Use
+overwrite, append and truncation, and creation, removal and rename of files
+and directories. New names have printable ASCII characters only; a file keeps
+its other name when it moves to another directory. The clusters of a removed
+file that is still open are free after its last close. A full directory grows
+by one cluster. A rename over an existing file reuses the entries of that file
+and needs no free space. Use
 `umount /sd` before disconnecting the device. The service sets the dirty
 flag before the first change and clears it after flushing on unmount.
 
@@ -129,7 +132,8 @@ offsets. The generic service listing in `/proc/mounts` does not describe
 a volume's effective write permissions.
 
 To run the host tests for fragmented and contiguous files, partial reads,
-UTF-16 names, allocation, truncation, failed flushes and checksums, build and run the test from the repository root.
+UTF-16 names, allocation, truncation, failed flushes, checksums and random
+changes of a directory tree, build and run the test from the repository root.
 
 ```sh
 c++ -std=c++20 -Iinclude fs/fat-srv/test/exfat.cc -o build/test-exfat

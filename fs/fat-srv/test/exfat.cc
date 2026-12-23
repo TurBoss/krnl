@@ -1,11 +1,15 @@
-// exFAT directory boundaries, FAT chains and valid data lengths
+// exFAT directory boundaries, FAT chains, valid data lengths, and random changes of a directory tree against a model
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "../exfat_write.h"
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <map>
+#include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -14,7 +18,7 @@ struct Disk {
     std::vector<uint8_t> bytes;
     bool fail_sync = false;
     bool fsync_all() { return !fail_sync; }
-    void discard_sectors(uint32_t, uint32_t) {}
+    void discard_sectors(uint32_t sec, uint32_t n) { std::memset(sec_get(sec), 0xaa, n * 512); }
     bool sec_write(uint32_t n, const uint8_t* p) { return p == sec_get(n); }
     bool transfer(bool write, uint32_t sec, char* dst, const char* src, uint32_t len) {
         auto* p = sec_get(sec);
@@ -98,8 +102,8 @@ void writes() {
     assert(v.prepare(disk));
     exfat::File root{}, file{};
     root.first_clus = v.root;
-    assert(!v.create(disk, root, "a?", 2, file, 0));
-    assert(v.create(disk, root, "test", 4, file, 0));
+    assert(v.create(disk, root, "a?", 2, file, 0) == abi::kErrInval);
+    assert(!v.create(disk, root, "test", 4, file, 0));
     assert(disk.sec_get(0)[106] == 2);
     assert(v.write(disk, file, 0, "abc", 3, 0));
     assert(file.contiguous && file.first_clus == 6);
@@ -117,21 +121,175 @@ void writes() {
     const auto saved = disk.bytes;
     assert(!v.resize(disk, file, 39 * 512, 0)); // no space, reclaim the provisional chain
     assert(!std::memcmp(bits, saved.data() + 26 * 512, 5));
-    assert(!v.failed && v.resize(disk, file, 0, 0, true));
+    assert(!v.failed && v.remove(disk, file) && v.release(disk, file));
     assert(bits[0] == 0x2f && !bits[1] && !bits[2] && !bits[3] && !bits[4]);
     // The two clusters of the root directory have no room for these.
     char name[] = "a-name-of-thirty-characters-000";
     for (int i = 0; i < 20; ++i) {
         name[29] = static_cast<char>('0' + i / 10), name[30] = static_cast<char>('0' + i % 10);
-        assert(v.create(disk, root, name, sizeof(name) - 1, file, 0));
+        assert(!v.create(disk, root, name, sizeof(name) - 1, file, 0));
     }
     int files = 0;
     assert(v.scan(disk, root, [&](const exfat::Volume::Entry&) { return ++files, false; }));
     assert(files == 21 && !v.failed);
     assert(v.mark(disk, false) && disk.sec_get(0)[106] == 0);
     disk.fail_sync = true;
-    assert(!v.create(disk, root, "failed", 6, file, 0) && v.failed);
+    assert(v.create(disk, root, "failed", 6, file, 0) == abi::kErrIo && v.failed);
     assert(!v.mark(disk, false));
+}
+
+constexpr uint32_t kStamp = 0x5b970000;
+
+// A mounted volume with a file "a😀" of two clusters, and what should be on it: directories have no content.
+struct Tree {
+    Disk disk{std::vector<uint8_t>(64 * 512)};
+    exfat::WritableVolume v;
+    std::map<std::string, std::string> files;
+
+    Tree() {
+        fixture(disk);
+        auto* primary = disk.sec_get(25);
+        primary[0] = 0x81;
+        abi::wr_le32(primary + 20, 3);
+        abi::wr_le64(primary + 24, 5);
+        abi::wr_le32(disk.sec_get(24) + 12, 0xffffffff);
+        disk.sec_get(26)[0] = 0x2f;
+        assert(v.mount(disk, disk.sec_get(0)) && v.prepare(disk));
+        files["/a\xf0\x9f\x98\x80"] = std::string(512, 'A') + "CCCCCCC" + std::string(281, '\0');
+    }
+
+    static std::string parent(const std::string& path) { return path.substr(0, path.rfind('/')); }
+    static std::string leaf(const std::string& path) { return path.substr(path.rfind('/') + 1); }
+
+    bool find(const std::string& path, exfat::File& f) {
+        f = {};
+        f.first_clus = v.root;
+        for (size_t at = 1; at < path.size();) {
+            const size_t end = std::min(path.find('/', at), path.size());
+            const exfat::File dir = f;
+            bool found = false;
+            v.scan(disk, dir, [&](const exfat::Volume::Entry& e) {
+                if (path.compare(at, end - at, e.name, e.used)) return false;
+                f = e.file;
+                return found = true;
+            });
+            if (!found) return false;
+            at = end + 1;
+        }
+        return true;
+    }
+
+    void walk(const std::string& path, const exfat::File& dir, std::map<std::string, std::string>& seen, std::vector<bool>& used) {
+        auto claim = [&](uint32_t c, bool contiguous, uint32_t n) {
+            for (uint32_t i = 0; n ? i < n : c != 0xffffffff; ++i, c = v.next(disk, c, contiguous)) {
+                assert(v.contains(c) && !used[c]);
+                used[c] = true;
+            }
+        };
+        claim(dir.first_clus, dir.contiguous, v.count(dir.size));
+        assert(v.scan(disk, dir, [&](const exfat::Volume::Entry& e) {
+            const std::string name = path + "/" + std::string(e.name, e.used);
+            std::string data(e.file.size, '\0');
+            assert(!seen.count(name));
+            if (e.file.attr & 16) walk(name, e.file, seen, used), data = "directory";
+            else {
+                if (e.file.size) claim(e.file.first_clus, e.file.contiguous, v.count(e.file.size));
+                else assert(!e.file.first_clus);
+                assert(v.read(disk, e.file, 0, data.data(), data.size()) == static_cast<int32_t>(data.size()));
+            }
+            seen[name] = data;
+            return false;
+        }));
+    }
+
+    void check() {
+        std::map<std::string, std::string> seen;
+        std::vector<bool> used(v.clusters + 2);
+        used[3] = true; // the bitmap itself
+        exfat::File root;
+        root.first_clus = v.root;
+        walk("", root, seen, used);
+        assert(seen == files && !v.failed);
+        for (uint32_t c = 2; c < used.size(); ++c) assert(v.bit(disk, c) == used[c]);
+    }
+
+    bool below(const std::string& path, const std::string& dir) const { return path.compare(0, dir.size() + 1, dir + "/") == 0; }
+
+    // As the server does it
+    int32_t rename(const std::string& from, const std::string& to) {
+        exfat::File src, dir, old, now;
+        assert(find(from, src) && find(parent(to), dir));
+        const bool exists = find(to, old), replaces = exists && from != to;
+        if (replaces) assert(v.check(disk, old));
+        const std::string name = leaf(to);
+        const uint32_t time = abi::rd_le32(disk.sec_get(src.entry_sec) + src.entry_off + 12);
+        const int32_t r = v.rename(disk, src, dir, name.data(), name.size(), exists ? &old : nullptr, now, kStamp + 1);
+        if (r) return r;
+        assert(!replaces || v.release(disk, old));
+        assert(abi::rd_le32(disk.sec_get(now.entry_sec) + now.entry_off + 12) == time);
+        std::map<std::string, std::string> after;
+        files.erase(replaces ? to : "");
+        for (auto& [path, data] : files) after[path == from || below(path, from) ? to + path.substr(from.size()) : path] = data;
+        files = after;
+        return 0;
+    }
+};
+
+void tree(unsigned seed, unsigned (&done)[5]) {
+    Tree t;
+    std::mt19937 random(seed);
+    t.check();
+    const std::string emoji = "a\xf0\x9f\x98\x80";
+    exfat::File f, dir;
+    dir.first_clus = t.v.root;
+    if (!seed) {
+        // A name of other characters can stay, but is not made.
+        assert(!t.v.create(t.disk, dir, "d", 1, f, kStamp, true) && (f.attr & 16) && t.v.empty(t.disk, f));
+        t.files["/d"] = "directory";
+        assert(!t.rename("/" + emoji, "/d/" + emoji));
+        t.check();
+        assert(t.find("/d", f) && !t.v.empty(t.disk, f));
+        assert(t.rename("/d", "/" + emoji) == abi::kErrInval);
+        t.check();
+    }
+    for (int step = 0; step < 1500; ++step) {
+        auto any = [&] { return std::next(t.files.begin(), random() % t.files.size())->first; };
+        const std::string old = t.files.empty() ? "" : any();
+        std::string in = random() % 3 && !old.empty() ? old : "";
+        if (!in.empty() && t.files[in] != "directory") in = Tree::parent(in);
+        const std::string path = in + "/" + std::string(1 + random() % (random() % 4 ? 9 : 100), static_cast<char>('a' + random() % 3));
+        const std::string name = Tree::leaf(path);
+        const bool exists = t.files.count(path) != 0;
+        const unsigned op = random() % 5;
+        assert(t.find(in, dir));
+        if (op < 2 && !exists) {
+            const int32_t r = t.v.create(t.disk, dir, name.data(), name.size(), f, kStamp, op == 1);
+            assert(!r || r == abi::kErrNoMem);
+            if (!r) t.files[path] = op == 1 ? "directory" : "", ++done[op];
+        } else if (op == 2 && !old.empty() && t.files[old] != "directory") {
+            const std::string data(random() % 2000, static_cast<char>('0' + step % 10));
+            assert(t.find(old, f));
+            const bool written = t.v.write(t.disk, f, 0, data.data(), data.size(), kStamp);
+            if (written) t.files[old] = data + (data.size() < t.files[old].size() ? t.files[old].substr(data.size()) : ""), ++done[op];
+        } else if (op == 3 && !old.empty()) {
+            assert(t.find(old, f));
+            const bool full = (f.attr & 16) && std::any_of(t.files.begin(), t.files.end(), [&](auto& e) { return t.below(e.first, old); });
+            assert(!(f.attr & 16) || t.v.empty(t.disk, f) == !full);
+            if (full) continue;
+            assert(t.v.check(t.disk, f) && t.v.remove(t.disk, f) && t.v.release(t.disk, f));
+            t.files.erase(old), ++done[op];
+        } else if (op == 4 && !old.empty() && !t.below(path, old)) {
+            if (exists && path != old) {
+                assert(t.find(path, f));
+                const bool is_dir = t.files[old] == "directory";
+                if (is_dir != (t.files[path] == "directory") || (is_dir && !t.v.empty(t.disk, f))) continue;
+            }
+            const int32_t r = t.rename(old, path);
+            assert(!r || (r == abi::kErrNoMem && !exists));
+            done[op] += !r;
+        }
+        t.check();
+    }
 }
 
 } // namespace
@@ -167,5 +325,9 @@ int main() {
     disk.sec_get(11)[17] ^= 1;
     assert(!volume.mount(disk, disk.sec_get(0)));
     writes();
+    unsigned done[5]{};
+    for (unsigned seed = 0; seed < 40; ++seed) tree(seed, done);
+    std::printf("files %u, directories %u, writes %u, removed %u, renamed %u\n", done[0], done[1], done[2], done[3], done[4]);
+    for (const unsigned n : done) assert(n > 100);
     std::puts("exFAT read and write tests passed");
 }

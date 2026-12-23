@@ -744,6 +744,21 @@ struct Fat32Fs {
         return true;
     }
 
+    bool is_empty(const DirEntryLoc& dir) {
+        return ex.fat ? ex.empty(*this, dir) : dir.first_clus < 2u || dir_is_empty(dir.first_clus);
+    }
+
+    // The ".." of a directory, which is 0 for the root
+    void set_parent(uint32_t dir_clus, uint32_t parent) {
+        uint32_t slot = 0;
+        uint8_t* const p = dir_clus >= 2u ? sec_get(clus_to_sec(dir_clus), &slot) : nullptr;
+        if (!p || p[32] != '.' || p[33] != '.') return;
+        if (parent == root_clus) parent = 0;
+        wr_le16(p + 32 + 20, static_cast<uint16_t>(parent >> 16));
+        wr_le16(p + 32 + 26, static_cast<uint16_t>(parent));
+        cache.mark_dirty(slot);
+    }
+
     bool list_exfat(const DirEntryLoc& loc, usr::DirText& out) {
         return ex.scan(*this, loc, [&](const exfat::Volume::Entry& e) {
             out.add(e.name, e.used, (e.file.attr & kAttrDir) != 0);
@@ -945,21 +960,26 @@ bool find_open(const DirEntryLoc& file, const DirEntryLoc* now = nullptr) {
     return found;
 }
 
-// The clusters of a file that is still open are free after its last close.
-void remove_file(Fat32Fs& fs, const DirEntryLoc& file) {
+bool free_clusters(Fat32Fs& fs, const DirEntryLoc& file) {
+    if (fs.ex.fat) return fs.ex.release(fs, file);
+    if (file.first_clus >= 2u) fs.free_chain(file.first_clus);
+    return true;
+}
+
+// For a file without a name any more. If it is still open, its clusters are free after the last close.
+bool forget_file(Fat32Fs& fs, const DirEntryLoc& file) {
     static uint32_t deleted = 0;
     DirEntryLoc gone = file;
     gone.entry_sec = 0;
     gone.entry_off = ++deleted;
-    fs.dir_mark_deleted(file);
-    if (!find_open(file, &gone) && file.first_clus >= 2u) fs.free_chain(file.first_clus);
+    return find_open(file, &gone) || free_clusters(fs, file);
 }
 
 void close_file(Fat32Fs& fs, uint32_t fid) {
     if (!g_fids.open(fid)) return;
     const OpenFid f = g_fids[fid - 1u];
     g_fids.close(fid);
-    if (!fs.ex.fat && !f.is_root && f.loc.entry_sec == 0u && f.loc.first_clus >= 2u && !find_open(f.loc)) fs.free_chain(f.loc.first_clus);
+    if (!f.is_root && f.loc.entry_sec == 0u && !find_open(f.loc)) free_clusters(fs, f.loc);
 }
 
 bool is_ctl_path(abi::IoRing& ring, const abi::IpcMsg& msg) {
@@ -973,6 +993,102 @@ void store_entry(Fat32Fs& fs, abi::IoRing& ring, const DirEntryLoc& loc) {
     read_rtc_fat_datetime(ring, &fdate, &ftime);
     fs.update_entry(loc, fdate, ftime);
     find_open(loc, &loc);
+}
+
+int32_t make_directory(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const usr::IpcPathView path(ring, msg);
+    if (!path.ok()) return abi::kErrInval;
+    DirEntryLoc parent{}, made{};
+    bool is_root = false;
+    if (fs.resolve_path(path.data(), path.len(), &made, &is_root)) return abi::kErrExists;
+    uint32_t parent_clus = 0;
+    const char* leaf = nullptr;
+    size_t len = 0;
+    if (!fs.resolve_parent(path.data(), path.len(), &parent_clus, &leaf, &len, &parent)) return abi::kErrNoEnt;
+    if (is_dot_or_dotdot(leaf, len)) return abi::kErrInval;
+    if (fs.ex.fat) {
+        const int32_t status = fs.ex.create(fs, parent, leaf, len, made, exfat_stamp(ring), true);
+        find_open(parent, &parent); // it may have grown
+        return status;
+    }
+    const uint32_t clus = fs.alloc_cluster();
+    if (clus == 0) return abi::kErrNoMem;
+    uint8_t dot[32]{};
+    for (int i = 0; i < 11; ++i) dot[i] = ' ';
+    dot[0] = '.';
+    dot[11] = kAttrDir;
+    wr_le16(dot + 20, static_cast<uint16_t>(clus >> 16));
+    wr_le16(dot + 26, static_cast<uint16_t>(clus));
+    fs.dir_write_at(clus, 0, dot);
+    dot[1] = '.';
+    fs.dir_write_at(clus, 1, dot);
+    fs.set_parent(clus, parent_clus);
+    if (fs.dir_add_entry(parent_clus, leaf, len, kAttrDir, clus, 0u, &made)) return abi::kErrOk;
+    fs.free_chain(clus);
+    return abi::kErrNoMem;
+}
+
+int32_t unlink_file(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const usr::IpcPathView path(ring, msg);
+    DirEntryLoc file{};
+    bool is_root = false;
+    if (!path.ok() || !fs.resolve_path(path.data(), path.len(), &file, &is_root) || is_root) return abi::kErrNoEnt;
+    if (fs.ex.fat && (file.attr & kAttrReadOnly) != 0) return abi::kErrPerm;
+    if ((file.attr & kAttrDir) != 0 && !fs.is_empty(file)) return abi::kErrInval;
+    if (!fs.ex.fat) fs.dir_mark_deleted(file);
+    else if (!fs.ex.check(fs, file) || !fs.ex.remove(fs, file)) return abi::kErrIo;
+    return forget_file(fs, file) ? abi::kErrOk : abi::kErrIo;
+}
+
+// Whether the way to a path leads through a directory.
+bool is_below(Fat32Fs& fs, const char* path, size_t len, const DirEntryLoc& dir) {
+    while (len > 0 && path[len - 1] == '/') --len;
+    for (size_t i = 1; i < len; ++i) {
+        DirEntryLoc at{};
+        bool is_root = false;
+        if (path[i] != '/') continue;
+        if (!fs.resolve_path(path, i, &at, &is_root)) return false;
+        if (!is_root && at.entry_sec == dir.entry_sec && at.entry_off == dir.entry_off) return true;
+    }
+    return false;
+}
+
+int32_t rename_file(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const usr::IpcRenamePaths paths(ring, msg);
+    if (!paths.ok()) return abi::kErrInval;
+    DirEntryLoc src{}, dir{}, old{}, to{};
+    bool is_root = false;
+    uint32_t dir_clus = 0;
+    const char* leaf = nullptr;
+    size_t len = 0;
+    if (!fs.resolve_path(paths.src(), paths.slen(), &src, &is_root) || is_root ||
+        !fs.resolve_parent(paths.dst(), paths.dlen(), &dir_clus, &leaf, &len, &dir) || is_dot_or_dotdot(leaf, len)) return abi::kErrNoEnt;
+    const bool is_dir = (src.attr & kAttrDir) != 0;
+    if (is_dir && is_below(fs, paths.dst(), paths.dlen(), src)) return abi::kErrInval;
+    // Names that differ in case only are the same file.
+    const bool exists = fs.resolve_path(paths.dst(), paths.dlen(), &old, &is_root);
+    const bool replaces = exists && (old.entry_sec != src.entry_sec || old.entry_off != src.entry_off);
+    if (replaces && (((old.attr & kAttrDir) != 0) != is_dir || (is_dir && !fs.is_empty(old)))) return abi::kErrInval;
+    if (fs.ex.fat) {
+        if (replaces && (old.attr & kAttrReadOnly) != 0) return abi::kErrPerm;
+        if (replaces && !fs.ex.check(fs, old)) return abi::kErrIo;
+        to = src;
+        const int32_t status = fs.ex.rename(fs, src, dir, leaf, len, exists ? &old : nullptr, to, exfat_stamp(ring));
+        find_open(dir, &dir); // it may have grown
+        if (status != abi::kErrOk) return status;
+        const bool freed = !replaces || forget_file(fs, old); // before src gets its place
+        find_open(src, &to);
+        return freed ? abi::kErrOk : abi::kErrIo;
+    }
+    if (replaces) {
+        fs.dir_mark_deleted(old);
+        forget_file(fs, old);
+    }
+    if (!fs.dir_add_entry(dir_clus, leaf, len, src.attr, src.first_clus, src.size, &to)) return abi::kErrNoMem;
+    fs.dir_mark_deleted(src);
+    if (is_dir) fs.set_parent(src.first_clus, dir_clus);
+    find_open(src, &to);
+    return abi::kErrOk;
 }
 
 } // namespace
@@ -1022,9 +1138,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (changes) fs.space_known = false;
         if (changes && (!args.rw || !usr::may_request(ring, msg))) {
             reply_status = abi::kErrPerm;
-        } else if (fs.ex.fat && (op == static_cast<uint32_t>(abi::OpCode::kMkdir) ||
-                                 op == static_cast<uint32_t>(abi::OpCode::kRename))) {
-            reply_status = abi::kErrNotImpl;
         } else if (ch && ch->err < 0) {
             if (op == static_cast<uint32_t>(abi::OpCode::kClose) && use_last_fid &&
                 g_fids.open(ch->fid)) {
@@ -1049,18 +1162,22 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 bool is_root = false;
                 bool found = fs.resolve_path(rel, rlen, &loc, &is_root);
                 const bool exists = found && abi::must_create(msg.file_offset);
+                int32_t missing = abi::kErrNoEnt;
                 if (!found && (msg.file_offset & abi::kOpenCreate) != 0) {
                     uint32_t pclus = 0;
                     const char* leaf = nullptr;
                     size_t llen = 0;
                     DirEntryLoc parent{};
                     if (fs.resolve_parent(rel, rlen, &pclus, &leaf, &llen, &parent) && !is_dot_or_dotdot(leaf, llen)) {
-                        if (fs.ex.fat) found = fs.ex.create(fs, parent, leaf, llen, loc, exfat_stamp(ring));
-                        else found = fs.dir_add_entry(pclus, leaf, llen, kAttrArchive, 0u, 0u, &loc);
+                        if (fs.ex.fat) {
+                            missing = fs.ex.create(fs, parent, leaf, llen, loc, exfat_stamp(ring));
+                            find_open(parent, &parent); // it may have grown
+                        } else if (fs.dir_add_entry(pclus, leaf, llen, kAttrArchive, 0u, 0u, &loc)) missing = abi::kErrOk;
+                        found = missing == abi::kErrOk;
                     }
                 }
                 if (!found) {
-                    reply_status = abi::kErrNoEnt;
+                    reply_status = missing;
                 } else if (exists) {
                     reply_status = abi::kErrExists;
                 } else if ((msg.file_offset & abi::kOpenWrite) != 0 &&
@@ -1293,88 +1410,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             close_file(fs, fid);
             if (use_last_fid && ch) ch->fid = 0;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir)) {
-            usr::IpcPathView pv(ring, msg);
-            uint32_t pclus = 0;
-            const char* leaf = nullptr;
-            size_t llen = 0;
-            DirEntryLoc existing{};
-            if (!pv.ok() || !fs.resolve_parent(pv.data(), pv.len(), &pclus, &leaf, &llen) || is_dot_or_dotdot(leaf, llen)) {
-                reply_status = abi::kErrInval;
-            } else if (fs.dir_lookup(pclus, leaf, llen, &existing)) {
-                reply_status = abi::kErrInval;
-            } else {
-                const uint32_t nclus = fs.alloc_cluster();
-                if (nclus == 0) {
-                    reply_status = abi::kErrNoMem;
-                } else {
-                    uint8_t dot[32]{}, dotdot[32]{};
-                    for (int i = 0; i < 11; ++i) { dot[i] = ' '; dotdot[i] = ' '; }
-                    dot[0] = '.'; dot[11] = kAttrDir;
-                    wr_le16(dot + 20, static_cast<uint16_t>((nclus >> 16) & 0xFFFFu));
-                    wr_le16(dot + 26, static_cast<uint16_t>(nclus & 0xFFFFu));
-                    dotdot[0] = '.'; dotdot[1] = '.'; dotdot[11] = kAttrDir;
-                    const uint32_t pp = (pclus == fs.root_clus) ? 0u : pclus;
-                    wr_le16(dotdot + 20, static_cast<uint16_t>((pp >> 16) & 0xFFFFu));
-                    wr_le16(dotdot + 26, static_cast<uint16_t>(pp & 0xFFFFu));
-                    fs.dir_write_at(nclus, 0, dot);
-                    fs.dir_write_at(nclus, 1, dotdot);
-                    DirEntryLoc out{};
-                    if (!fs.dir_add_entry(pclus, leaf, llen, kAttrDir, nclus, 0u, &out)) {
-                        fs.free_chain(nclus);
-                        reply_status = abi::kErrNoMem;
-                    }
-                }
-            }
+            reply_status = make_directory(fs, ring, msg);
         } else if (op == static_cast<uint32_t>(abi::OpCode::kUnlink)) {
-            usr::IpcPathView pv(ring, msg);
-            DirEntryLoc loc{};
-            bool is_root = false;
-            if (!pv.ok() || !fs.resolve_path(pv.data(), pv.len(), &loc, &is_root) || is_root) {
-                reply_status = abi::kErrNoEnt;
-            } else if (fs.ex.fat) {
-                if (loc.attr & (kAttrDir | kAttrReadOnly)) reply_status = abi::kErrPerm;
-                else if (find_open(loc)) reply_status = abi::kErrBusy;
-                else if (!fs.ex.resize(fs, loc, 0, exfat_stamp(ring), true)) reply_status = abi::kErrIo;
-            } else if ((loc.attr & kAttrDir) != 0 && loc.first_clus >= 2u && !fs.dir_is_empty(loc.first_clus)) {
-                reply_status = abi::kErrInval;
-            } else {
-                remove_file(fs, loc);
-            }
+            reply_status = unlink_file(fs, ring, msg);
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
-            usr::IpcRenamePaths rp(ring, msg);
-            if (!rp.ok()) {
-                reply_status = abi::kErrInval;
-            } else {
-                const char* src = rp.src();
-                const size_t slen = rp.slen();
-                const char* dst = rp.dst();
-                const size_t dlen = rp.dlen();
-                DirEntryLoc sloc{};
-                bool sroot = false;
-                uint32_t dp = 0;
-                const char* dleaf = nullptr;
-                size_t dleaf_len = 0;
-                if (!fs.resolve_path(src, slen, &sloc, &sroot) || sroot ||
-                    !fs.resolve_parent(dst, dlen, &dp, &dleaf, &dleaf_len) || is_dot_or_dotdot(dleaf, dleaf_len)) {
-                    reply_status = abi::kErrNoEnt;
-                } else {
-                    DirEntryLoc old{};
-                    if (fs.dir_lookup(dp, dleaf, dleaf_len, &old) && (old.entry_sec != sloc.entry_sec || old.entry_off != sloc.entry_off)) {
-                        if ((old.attr & kAttrDir) != 0 && old.first_clus >= 2u && !fs.dir_is_empty(old.first_clus)) {
-                            reply_status = abi::kErrInval;
-                            goto send_reply;
-                        }
-                        remove_file(fs, old);
-                    }
-                    DirEntryLoc nloc{};
-                    if (!fs.dir_add_entry(dp, dleaf, dleaf_len, sloc.attr, sloc.first_clus, sloc.size, &nloc)) {
-                        reply_status = abi::kErrNoMem;
-                    } else {
-                        fs.dir_mark_deleted(sloc);
-                        find_open(sloc, &nloc);
-                    }
-                }
-            }
+            reply_status = rename_file(fs, ring, msg);
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat) && msg.fid == kCtlFid) {
             reply_status = 4 << 28;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kStat)) {

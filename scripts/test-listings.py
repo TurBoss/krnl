@@ -17,7 +17,28 @@ from pathlib import Path
 
 users = importlib.import_module("test-users")
 links = importlib.import_module("test-readonly-links")
-PROGRAMS = ["find", "test", "wc", "sensors", "sleep", "cmp", "sync", "cp"]
+PROGRAMS = ["find", "test", "wc", "sensors", "sleep", "cmp", "sync", "cp", "rmdir"]
+
+
+def change_directories(g, at):
+    """mkdir, mv and rm on a volume, which fsck checks afterwards"""
+    g.check(f"mkdir {at}/one {at}/one/two {at}/one/two/three {at}/other && test -d {at}/one/two/three && echo made", True, "made")
+    g.check(f"mkdir {at}/one", False, "File exists")
+    g.check(f"mkdir {at}/ONE", False, "File exists")
+    g.check(f"mkdir {at}/none/new", False, "No such file")
+    # Enough names for several clusters
+    g.check(f"cp -r /host/many {at}/one/two/ && mv {at}/one/two {at}/other/moved && ls {at}/one | wc -l", True, "0")
+    g.check_many(f"{at}/other/moved/many")
+    g.check(f"mv {at}/other {at}/other/moved/below", False, "Invalid argument")
+    g.check(f"mv {at}/other/moved/many/*5 {at}/one/ && ls {at}/one | wc -l && ls {at}/other/moved/many | wc -l", True, str(users.MANY + 1 - 70))
+    # Over an existing file, and one that is still read
+    g.check(f"echo old > {at}/old; echo new > {at}/one/new; mv {at}/one/new {at}/old && cat {at}/old", True, "new")
+    g.check(f"echo newer > {at}/newer; (mv {at}/newer {at}/old; cat) < {at}/old && cat {at}/old", True, "new\nnewer")
+    g.check(f"(rm {at}/old; cat) < {at}/old && test ! -e {at}/old && echo gone", True, "newer\ngone")
+    g.check(f"echo text > {at}/case; mv {at}/case {at}/Case && ls {at} && cat {at}/case", True, "Case")
+    g.check(f"mv {at}/Case '{at}/a longer name than before' && cat '{at}/a longer name than before'", True, "text")
+    g.check(f"rmdir {at}/other", False, "")
+    g.check(f"rmdir {at}/other/moved/three && rm -r {at}/one && ls {at}/one", False, "No such file")
 
 
 def main():
@@ -58,6 +79,8 @@ def main():
             g.check("cp -r /host/many /fat/new && cp /boot/sh /fat/new/a-program && sync && cmp /boot/sh /fat/new/a-program", True)
             g.check("rm /fat/new/*1 && ls /fat/new | wc -l", True, str(users.MANY - 70 + 2))
             g.check("cp /host/many/*7 /exfat/ && cp /boot/sh /exfat/a-program && cmp /boot/sh /exfat/a-program && ls /exfat/*7 | wc -l", True, "70")
+            for at in ("/fat", "/exfat"):
+                change_directories(g, at)
             g.check("sync; echo umount /fat > /proc/svc; echo umount /exfat > /proc/svc", True)
             # 255 bytes: the longest name
             g.check(f"mkdir /tmp/{'d' * 255} && ls -l /tmp | wc -l && test -d /tmp/{'d' * 255} && find /tmp -type d | wc -l", True, "2")
