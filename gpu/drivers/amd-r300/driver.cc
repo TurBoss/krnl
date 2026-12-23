@@ -10,17 +10,17 @@ namespace fb::r300 {
 R300Dev g_r300{};
 
 // --- Chipset Classification ---
-// Families (Linux include/drm/drm_pciids.h), vertex shader engines (Mesa r300_chipset.c:44-130), CP microcode
+// Families (Linux include/drm/drm_pciids.h), vertex shader engines and HyperZ RAM (Mesa r300_chipset.c:44-130), CP microcode
 // (Linux r100.c:1042-1078)
 namespace {
 constexpr R300Chip kChips[] = {
-    {"amd-r300", R300Family::kR300, R300Gen::kR300, 4, "R300"},   {"amd-r350", R300Family::kR350, R300Gen::kR300, 4, "R300"},
-    {"amd-rv350", R300Family::kRV350, R300Gen::kR300, 2, "R300"}, {"amd-rv380", R300Family::kRV380, R300Gen::kR300, 2, "R300"},
-    {"amd-rs480", R300Family::kRS480, R300Gen::kR300, 0, "R300"}, {"amd-r420", R300Family::kR420, R300Gen::kR400, 6, "R420"},
-    {"amd-r423", R300Family::kR423, R300Gen::kR400, 6, "R420"},   {"amd-rv410", R300Family::kRV410, R300Gen::kR400, 6, "R420"},
-    {"amd-rv515", R300Family::kRV515, R300Gen::kR500, 2, "R520"}, {"amd-r520", R300Family::kR520, R300Gen::kR500, 8, "R520"},
-    {"amd-rv530", R300Family::kRV530, R300Gen::kR500, 5, "R520"}, {"amd-rv560", R300Family::kRV560, R300Gen::kR500, 8, "R520"},
-    {"amd-rv570", R300Family::kRV570, R300Gen::kR500, 8, "R520"}, {"amd-r580", R300Family::kR580, R300Gen::kR500, 8, "R520"},
+    {"amd-r300", R300Family::kR300, R300Gen::kR300, 4, 10240, 4096, "R300"},   {"amd-r350", R300Family::kR350, R300Gen::kR300, 4, 10240, 4096, "R300"},
+    {"amd-rv350", R300Family::kRV350, R300Gen::kR300, 2, 0, 5120, "R300"},     {"amd-rv380", R300Family::kRV380, R300Gen::kR300, 2, 10240, 5120, "R300"},
+    {"amd-rs480", R300Family::kRS480, R300Gen::kR300, 0, 0, 5120, "R300"},     {"amd-r420", R300Family::kR420, R300Gen::kR400, 6, 10240, 4096, "R420"},
+    {"amd-r423", R300Family::kR423, R300Gen::kR400, 6, 10240, 4096, "R420"},   {"amd-rv410", R300Family::kRV410, R300Gen::kR400, 6, 10240, 4096, "R420"},
+    {"amd-rv515", R300Family::kRV515, R300Gen::kR500, 2, 10240, 4096, "R520"}, {"amd-r520", R300Family::kR520, R300Gen::kR500, 8, 10240, 4096, "R520"},
+    {"amd-rv530", R300Family::kRV530, R300Gen::kR500, 5, 15360, 4096, "R520"}, {"amd-rv560", R300Family::kRV560, R300Gen::kR500, 8, 15360, 4096, "R520"},
+    {"amd-rv570", R300Family::kRV570, R300Gen::kR500, 8, 15360, 4096, "R520"}, {"amd-r580", R300Family::kR580, R300Gen::kR500, 8, 15360, 4096, "R520"},
 };
 } // namespace
 
@@ -224,6 +224,7 @@ void r300_gpu_init(R300Dev* d) {
         if (d->device_id == 0x5e4cu || d->device_id == 0x5e4fu) d->gb_pipes = 1u;
         w32(d, kRegSuRegDest, (1u << d->gb_pipes) - 1u);
     }
+    d->z_pipes = f == R300Family::kRV530 ? ((r32(d, kRegRv530GbPipeSelect2) & 3u) == 3u ? 2u : 1u) : d->gb_pipes;
     constexpr uint32_t kPipeField[5] = {0, 0, 3, 6, 7};
     d->tile_config = kTileEnable | kTileSize16 | kTileSubpixel16 | kPipeField[d->gb_pipes < 5u ? d->gb_pipes : 4u] << 1;
     w32(d, kRegGbTileConfig, d->tile_config);

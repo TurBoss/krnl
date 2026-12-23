@@ -111,14 +111,14 @@ inline uint64_t zs_bytes(PipeFmt f, uint32_t h, uint32_t pitch) {
 
 enum RegId : uint32_t {
     // targets, unpipelined: they change with idle caches
-    kColorOffset, kColorPitch, kDepthOffset, kDepthPitch, kZbFormat, kTargetRegs,
+    kColorOffset, kColorPitch, kDepthOffset, kDepthPitch, kZbFormat, kZbBwCntl, kZPeqConfig, kZmaskPitch, kHizPitch, kTargetRegs,
     kScissor0 = kTargetRegs, kScissor1,
     kVtxSize, kVtxStateCntl, kVsmVtxAssm, kOutVtxFmt0, kOutVtxFmt1, kPsc0, kPscExt0 = kPsc0 + 6, kRsCount = kPscExt0 + 6, kRsInstCount,
     kRsIp0, kRsInst0 = kRsIp0 + kRsSlots, kTxEnable = kRsInst0 + kRsSlots,
     kUsConfig, kUsPixsize, kUsCodeOffset, kUsCodeAddr0, kR500CodeAddr = kUsCodeAddr0 + 4, kR500CodeRange, kR500CodeOffset, kR500FcCtrl,
     kUsOutFmt0, kUsWFmt = kUsOutFmt0 + 4,
     kFgAlphaFunc, kBlendCntl, kAblendCntl, kChannelMask, kRopCntl, kConstColor, kConstAr, kConstGb,
-    kZbCntl, kZsCntl, kStencilRef, kStencilRefBf, kUnit0,
+    kZbCntl, kZsCntl, kStencilRef, kStencilRefBf, kScHyperz, kZbClearValue, kUnit0,
 };
 enum UnitRegId : uint32_t { kTxFilter0, kTxFilter1, kTxFormat0, kTxFormat1, kTxFormat2, kTxOffsetReg, kTxBorder, kUsFormat, kUnitRegs };
 constexpr uint32_t kStateRegs = kUnit0 + kUnits * kUnitRegs;
@@ -142,6 +142,10 @@ inline uint32_t reg_addr(uint32_t i, bool r500, bool us_format) {
     case kDepthOffset: return kRegZbDepthOffset;
     case kDepthPitch: return kRegZbDepthPitch;
     case kZbFormat: return kRegZbFormat;
+    case kZbBwCntl: return kRegZbBwCntl;
+    case kZPeqConfig: return kRegGbZPeqConfig;
+    case kZmaskPitch: return kRegZbZmaskPitch;
+    case kHizPitch: return kRegZbHizPitch;
     case kScissor0: return kRegScScissor0;
     case kScissor1: return kRegScScissor1;
     case kVtxSize: return kRegVapVtxSize;
@@ -172,6 +176,8 @@ inline uint32_t reg_addr(uint32_t i, bool r500, bool us_format) {
     case kZsCntl: return kRegZbZStencilCntl;
     case kStencilRef: return kRegZbStencilRefMask;
     case kStencilRefBf: return r500 ? kRegZbStencilRefMaskBf : 0u;
+    case kScHyperz: return kRegScHyperzEn;
+    case kZbClearValue: return kRegZbDepthClearValue;
     default: return 0u;
     }
 }

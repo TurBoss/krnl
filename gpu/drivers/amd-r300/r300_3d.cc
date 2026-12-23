@@ -7,6 +7,12 @@
 
 namespace fb::r300 {
 
+// Dwords of a pipe in the zmask or HiZ RAM a depth buffer takes, its pitch in pixels there
+struct ZRam {
+    uint32_t dwords = 0, pitch = 0;
+    bool big = false; // zmask tiles of 8x8 pixels
+};
+
 // What the card has of the draw state and the fragment program
 struct R300Pipe {
     Regs has;
@@ -14,6 +20,13 @@ struct R300Pipe {
     us::Program prog;
     us::R300Code r300_code;
     gpu::Vec<uint32_t> words, upload, loaded; // R500 instruction words; packets of the program, those the card has
+    // HyperZ: one zmask RAM and one HiZ RAM, each for one depth buffer
+    bool hyperz = true; // `set hyperz 0`: depth buffers without fast clears, compression and HiZ
+    pipe::Surface zmask_zs, hiz_zs;
+    ZRam zmask, hiz;
+    uint32_t zmask_clear = 0; // ZB_DEPTHCLEARVALUE of cleared tiles
+    bool zmask_live = false, hiz_live = false;
+    uint8_t hiz_dir = 0; // 0: not chosen yet, 1: HiZ holds maxima (LESS, LEQUAL), 2: minima (GREATER, GEQUAL)
 };
 
 namespace {
@@ -244,7 +257,7 @@ void send_state(R300Dev* d, const Regs& to) {
     const bool us_format = d->chip->family == R300Family::kR520;
     for (uint32_t i = 0; i < kStateRegs; ++i) {
         const uint32_t a = reg_addr(i, d->is_r500, us_format);
-        if (!a || (g.valid && !target && has[i] == to[i])) continue;
+        if (!a || (g.valid && !target && has[i] == to[i]) || (i == kZPeqConfig && !rv350_mode(d))) continue;
         if (i >= kUnit0 || i == kTxEnable) tex = true;
         r300_emit_reg(d, a, to[i]);
     }
@@ -274,6 +287,132 @@ template <typename Put> void send_tris(R300Dev* d, uint32_t vsize, uint32_t n, P
 
 void base_regs(const R300Dev* d, const pipe::Rect& clip, Regs& r) { scissor_regs(d, clip, r); }
 
+// --- HyperZ (r5xx 9, 10.4.4) ---
+
+uint32_t align_up(uint32_t v, uint32_t a) { return (v + a - 1u) / a * a; }
+
+bool same_zs(const pipe::Surface& a, const pipe::Surface& b) {
+    return a.valid() && a.mem.vram == b.mem.vram && a.pitch == b.pitch && a.level == b.level && a.layer == b.layer && a.width == b.width &&
+           a.height == b.height && a.fmt == b.fmt;
+}
+bool zs_overlaps(const pipe::Surface& s, uint64_t at, uint64_t bytes) {
+    return s.valid() && at < s.mem.vram + (s.mem.size ? s.mem.size : 1u) && s.mem.vram < at + bytes;
+}
+
+// Micro-tiled Z24S8 only: compressed 16-bit depth hangs with one or two samples (r5xx 10.4.4)
+bool hyperz_target(const R300Dev* d, const pipe::Surface& zs, Target& t) {
+    return d->pipe->hyperz && zs.valid() && zs.fmt == PipeFmt::kZ24UnormS8Uint && target_of(d, zs, t) && t.micro;
+}
+
+// A dword of each pipe holds 16 tiles of 4x4 or 8x8 pixels, in blocks of the pipes (Mesa r300_texture_desc.c:329-401)
+ZRam zmask_ram(const R300Dev* d, const pipe::Surface& zs, const Target& t) {
+    constexpr uint8_t kX[4] = {4, 8, 12, 8}, kY[4] = {4, 4, 4, 8};
+    const uint32_t p = (d->z_pipes < 4u ? d->z_pipes : 4u) - 1u, tile = rv350_mode(d) && t.macro ? 8u : 4u;
+    const uint32_t bw = kX[p] * tile, bh = kY[p] * tile, pitch = align_up(align_up(t.pitch / 4u, 16u), bw);
+    const uint32_t dwords = pitch / bw * (align_up(zs.height, bh) / bh);
+    // the RV530 clears no more than 0x1400 dwords (Mesa r300_blit.c:156-162), UNVERIFIED on the other R500
+    if (!dwords || dwords > d->chip->zmask_ram || (d->is_r500 && dwords > 0x1400u)) return {};
+    return {dwords, pitch, tile == 8u};
+}
+
+// A dword holds the bytes of the four 4x4 blocks of an 8x8 tile, tiles interleaved over the pipes (r3xx ZB_HIZ_DWORD,
+// Mesa r300_texture_desc.c:341-415)
+ZRam hiz_ram(const R300Dev* d, const pipe::Surface& zs, const Target& t) {
+    constexpr uint8_t kX[4] = {8, 32, 48, 32}, kY[4] = {8, 8, 8, 32};
+    const uint32_t p = (d->z_pipes < 4u ? d->z_pipes : 4u) - 1u;
+    const uint32_t pitch = align_up(align_up(t.pitch / 4u, 16u), kX[p]), dwords = pitch * align_up(zs.height, kY[p]) / (64u * (p + 1u));
+    if (!dwords || dwords > d->chip->hiz_ram) return {};
+    return {dwords, pitch, false};
+}
+
+// The RAMs' registers of a draw on zs: tiles of the zmask read and written compressed, cleared ones as the clear value
+void hyperz_regs(const R300Dev* d, const pipe::Surface& zs, Regs& r) {
+    const R300Pipe& g = *d->pipe;
+    if (g.zmask_live && same_zs(g.zmask_zs, zs)) {
+        r[kZbBwCntl] |= kBwFastFill | kBwRdComp | kBwWrComp, r[kZmaskPitch] = g.zmask.pitch, r[kZbClearValue] = g.zmask_clear;
+        r[kZPeqConfig] = g.zmask.big ? 1u : 0u;
+    }
+    if (g.hiz_live && same_zs(g.hiz_zs, zs)) r[kHizPitch] = g.hiz.pitch;
+}
+
+// HiZ of a draw: off where it would prune fragments that change the stencil or test the other way; a depth write
+// without it leaves the RAM out of date (r5xx 9.3, 9.6; Mesa r300_hyperz.c:41-128)
+void hiz_draw(R300Dev* d, const pipe::State& st, Regs& r) {
+    R300Pipe& g = *d->pipe;
+    if (!g.hiz_live || !same_zs(g.hiz_zs, st.zs)) return;
+    using C = abi::PipeCompare;
+    const pipe::DepthStencil& ds = st.ds;
+    const C f = ds.depth_func;
+    const uint8_t dir = f == C::kLess || f == C::kLessEqual ? 1u : f == C::kGreater || f == C::kGreaterEqual ? 2u : 0u;
+    auto keep = [](const pipe::Stencil& s) { return s.fail == abi::PipeStencilOp::kKeep && s.zfail == abi::PipeStencilOp::kKeep; };
+    if (!ds.depth_test || !dir || (g.hiz_dir && g.hiz_dir != dir) || (ds.stencil && (!keep(ds.front) || !keep(ds.back)))) {
+        if (ds.depth_test && ds.depth_write) g.hiz_live = false;
+        return;
+    }
+    g.hiz_dir = dir;
+    r[kZbBwCntl] |= kBwHizEnable | (dir == 2u ? kBwHizMin : 0u);
+    r[kScHyperz] = kHzEnable | (dir == 2u ? kHzMax : 0u) | kHzAdjHalf;
+}
+
+void send_state(R300Dev* d, const Regs& to);
+template <typename Put> void send_tris(R300Dev* d, uint32_t vsize, uint32_t n, Put&& put);
+
+// A rectangle of the 3D engine: two triangles with the colour of the program
+template <typename Corner> void send_rect(R300Dev* d, const pipe::Rect& to, float z, uint32_t vsize, Corner&& corner) {
+    const float x[2] = {static_cast<float>(to.x), static_cast<float>(to.x + to.w)}, y[2] = {static_cast<float>(to.y), static_cast<float>(to.y + to.h)};
+    send_tris(d, vsize, 6, [&](uint32_t i, auto& put) {
+        const uint32_t c = i < 3u ? i : i - 2u; // 0 1 2, 1 2 3
+        put(fm::bits(x[c & 1u])), put(fm::bits(y[c >> 1])), put(fm::bits(z)), put(fm::bits(1.0f)), put(0xffffffffu);
+        corner(c, put);
+    });
+}
+
+// One instruction: colour and alpha of a in the output
+void copy_program(us::Program& p, const us::Arg& a) {
+    p.clear();
+    us::Alu i;
+    i.rgb.a = a, i.rgb.b = us::inl(us::kOne), i.rgb.c = us::inl(us::kZero), i.rgb.out = true;
+    i.alpha = i.rgb, i.alpha.a.swz = us::kAaa;
+    p.ok &= p.alu.push(i);
+}
+
+// The zmask's tiles to memory: a pass that reads them compressed and writes them plain (r5xx 10.4.4, Mesa
+// r300_blit.c:514-533 with Z writes and no Z test)
+void zmask_resolve(R300Dev* d) {
+    R300Pipe& g = *d->pipe;
+    if (!g.zmask_live) return;
+    const pipe::Surface zs = g.zmask_zs;
+    const pipe::Rect all{0, 0, zs.width, zs.height};
+    Regs r;
+    base_regs(d, all, r);
+    if (!target_regs(d, {}, zs, r)) return (void)(g.zmask_live = false);
+    const uint32_t vsize = vertex_regs(d, 0, false, r);
+    rs_inst(d, 0, nullptr, false, r);
+    copy_program(g.prog, us::cnst(0));
+    const float k[4] = {};
+    (void)g.prog.add_const(k);
+    if (!program_regs(d, g.prog, r)) return (void)(g.zmask_live = false);
+    hyperz_regs(d, zs, r);
+    r[kZbBwCntl] = kBwFastFill | kBwRdComp, r[kZsCntl] = 7u | 7u << 3, r[kZbCntl] = kZbZWrite;
+    g.zmask_live = false;
+    send_state(d, r);
+    send_rect(d, all, 0.0f, vsize, [](uint32_t, auto&) {});
+}
+
+// Before work on zs: the zmask of another depth buffer goes to memory
+void hyperz_begin(R300Dev* d, const pipe::Surface& zs) {
+    const R300Pipe& g = *d->pipe;
+    if (g.zmask_live && !same_zs(g.zmask_zs, zs)) zmask_resolve(d);
+}
+
+// The CPU's access to video memory: compressed depth there goes to memory first, a write ends HiZ there
+void hyperz_cpu(R300Dev* d, uint64_t at, uint64_t bytes, bool write) {
+    R300Pipe& g = *d->pipe;
+    if (g.zmask_live && zs_overlaps(g.zmask_zs, at, bytes)) zmask_resolve(d);
+    if (write && g.hiz_live && zs_overlaps(g.hiz_zs, at, bytes)) g.hiz_live = false;
+}
+
+
 // --- Draws ---
 
 struct Draw {
@@ -293,6 +432,7 @@ bool prepare(R300Dev* d, const pipe::State& st, const tnl::Batch& b, Draw& dr, b
     if (zs.valid()) w = w < zs.width ? w : zs.width, h = h < zs.height ? h : zs.height;
     pipe::Rect clip;
     if (!clip_rect(st, w, h, clip)) return failed = false;
+    if (zs.valid()) hyperz_begin(d, zs);
     Regs& r = dr.regs;
     base_regs(d, clip, r);
     if (!target_regs(d, color, zs, r)) return false;
@@ -330,6 +470,7 @@ bool prepare(R300Dev* d, const pipe::State& st, const tnl::Batch& b, Draw& dr, b
     us::fixed_program({&ff, units, proj, sum, fog, ff.fog_color, d->is_r500}, d->pipe->prog);
     if (!program_regs(d, d->pipe->prog, r)) return failed = true, false;
     fragment_regs(d, st, color.valid(), r);
+    if (zs.valid()) hyperz_regs(d, zs, r), hiz_draw(d, st, r);
     if (b.fill && (st.rs.flags & abi::kPipeRsPolyStipple)) note(&d->base, "polygon stipple");
     return true;
 }
@@ -352,32 +493,14 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     return true;
 }
 
-// A rectangle of the 3D engine: two triangles with the colour of the program
-template <typename Corner> void send_rect(R300Dev* d, const pipe::Rect& to, float z, uint32_t vsize, Corner&& corner) {
-    const float x[2] = {static_cast<float>(to.x), static_cast<float>(to.x + to.w)}, y[2] = {static_cast<float>(to.y), static_cast<float>(to.y + to.h)};
-    send_tris(d, vsize, 6, [&](uint32_t i, auto& put) {
-        const uint32_t c = i < 3u ? i : i - 2u; // 0 1 2, 1 2 3
-        put(fm::bits(x[c & 1u])), put(fm::bits(y[c >> 1])), put(fm::bits(z)), put(fm::bits(1.0f)), put(0xffffffffu);
-        corner(c, put);
-    });
-}
-
-// One instruction: colour and alpha of a in the output
-void copy_program(us::Program& p, const us::Arg& a) {
-    p.clear();
-    us::Alu i;
-    i.rgb.a = a, i.rgb.b = us::inl(us::kOne), i.rgb.c = us::inl(us::kZero), i.rgb.out = true;
-    i.alpha = i.rgb, i.alpha.a.swz = us::kAaa;
-    p.ok &= p.alu.push(i);
-}
-
 bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     auto* d = reinterpret_cast<R300Dev*>(self);
+    R300Pipe& g = *d->pipe;
     const bool all = c.mask & abi::kPipeClearNoMasks;
     const pipe::Surface &zs = st.zs, none{}, &cs = st.ncolor ? st.color[0] : none;
     const bool color = (c.mask & abi::kPipeClearColor) && cs.valid() && cb_format(cs.fmt);
-    const bool z = (c.mask & abi::kPipeClearDepth) && zs.valid() && (all || st.ds.depth_write);
-    const uint32_t planes = zs.fmt == PipeFmt::kZ24UnormS8Uint && (c.mask & abi::kPipeClearStencil) ? (all ? 255u : st.ds.front.writemask) : 0u;
+    bool z = (c.mask & abi::kPipeClearDepth) && zs.valid() && (all || st.ds.depth_write);
+    uint32_t planes = zs.fmt == PipeFmt::kZ24UnormS8Uint && (c.mask & abi::kPipeClearStencil) ? (all ? 255u : st.ds.front.writemask) : 0u;
     if ((c.mask & abi::kPipeClearColor) && cs.valid() && !color) return pipe_decline(*self, "clear: colour format", static_cast<uint32_t>(cs.fmt));
     if (!color && !z && !planes) return true;
     uint32_t w = max_dim(d), h = w;
@@ -385,25 +508,56 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     if (z || planes) w = w < zs.width ? w : zs.width, h = h < zs.height ? h : zs.height;
     pipe::Rect to;
     if (!clip_rect(st, w, h, to)) return true;
-    Draw dr;
-    Regs& r = dr.regs;
-    base_regs(d, to, r);
-    if (!target_regs(d, color ? cs : none, z || planes ? zs : none, r)) return false;
-    dr.vsize = vertex_regs(d, 0, false, r);
-    rs_inst(d, 0, nullptr, false, r);
-    us::Program& p = d->pipe->prog;
-    copy_program(p, us::cnst(0));
-    float k[4];
-    for (uint32_t i = 0; i < 4; ++i) k[i] = fm::clamp(c.color[i], 0.0f, 1.0f);
-    (void)p.add_const(k);
-    if (!program_regs(d, p, r)) return false;
-    const uint32_t m = color ? (all ? 15u : st.blend[0].color_mask) : 0u;
-    r[kChannelMask] = (m & 1u) << 2 | (m & 2u) | (m & 4u) >> 2 | (m & 8u);
-    r[kZsCntl] = 7u | 7u << 3 | 2u << 9; // always pass, replace the stencil
-    r[kZbCntl] = (z ? kZbZ | kZbZWrite : 0u) | (planes ? kZbStencil : 0u);
-    r[kStencilRef] = c.stencil | 255u << 8 | planes << 16;
-    send_state(d, r);
-    send_rect(d, to, fm::clamp(c.depth, 0.0f, 1.0f), dr.vsize, [](uint32_t, auto&) {});
+    if (z || planes) hyperz_begin(d, zs);
+    // depth and stencil of the whole buffer: tiles of the zmask cleared, HiZ RAM to the clear value's floor (r5xx 9.3)
+    const int32_t zr = fm::iround(fm::clamp(c.depth, 0.0f, 1.0f) * 16777215.0f);
+    const uint32_t z24 = zr < 0xffffff ? static_cast<uint32_t>(zr) : 0xffffffu;
+    Target zt;
+    ZRam zm, hz;
+    if (z && planes == 255u && !to.x && !to.y && to.w == zs.width && to.h == zs.height && hyperz_target(d, zs, zt))
+        zm = zmask_ram(d, zs, zt), hz = hiz_ram(d, zs, zt);
+    auto idle_z = [d] { r300_emit_reg(d, kRegZbZcacheCtlstat, kZcFlushFree), r300_emit_reg(d, kRegWaitUntil, kWaitUntil3dIdleClean); };
+    if (zm.dwords) {
+        idle_z();
+        r300_cp_reserve(d, 4u);
+        r300_cp_push(d, pm4_type3(kPm4ClearZmask, 3u)), r300_cp_push(d, 0u), r300_cp_push(d, zm.dwords), r300_cp_push(d, 0u);
+        g.zmask_zs = zs, g.zmask = zm, g.zmask_clear = z24 | c.stencil << 24, g.zmask_live = true, g.valid = false;
+        z = false, planes = 0u;
+    }
+    if (color || z || planes) {
+        Draw dr;
+        Regs& r = dr.regs;
+        base_regs(d, to, r);
+        if (!target_regs(d, color ? cs : none, z || planes ? zs : none, r)) return false;
+        dr.vsize = vertex_regs(d, 0, false, r);
+        rs_inst(d, 0, nullptr, false, r);
+        us::Program& p = g.prog;
+        copy_program(p, us::cnst(0));
+        float k[4];
+        for (uint32_t i = 0; i < 4; ++i) k[i] = fm::clamp(c.color[i], 0.0f, 1.0f);
+        (void)p.add_const(k);
+        if (!program_regs(d, p, r)) return false;
+        const uint32_t m = color ? (all ? 15u : st.blend[0].color_mask) : 0u;
+        r[kChannelMask] = (m & 1u) << 2 | (m & 2u) | (m & 4u) >> 2 | (m & 8u);
+        r[kZsCntl] = 7u | 7u << 3 | 2u << 9; // always pass, replace the stencil
+        r[kZbCntl] = (z ? kZbZ | kZbZWrite : 0u) | (planes ? kZbStencil : 0u);
+        r[kStencilRef] = c.stencil | 255u << 8 | planes << 16;
+        if (z || planes) hyperz_regs(d, zs, r);
+        if (z && same_zs(g.hiz_zs, zs)) g.hiz_live = false;
+        send_state(d, r);
+        send_rect(d, to, fm::clamp(c.depth, 0.0f, 1.0f), dr.vsize, [](uint32_t, auto&) {});
+    }
+    if (hz.dwords) {
+        const uint32_t v = (z24 >> 16) * 0x01010101u;
+        idle_z();
+        for (uint32_t at = 0; at < hz.dwords; at += kClearHizMax) {
+            const uint32_t n = hz.dwords - at < kClearHizMax ? hz.dwords - at : kClearHizMax;
+            r300_cp_reserve(d, 4u);
+            r300_cp_push(d, pm4_type3(kPm4ClearHiz, 3u)), r300_cp_push(d, at), r300_cp_push(d, n), r300_cp_push(d, v);
+        }
+        g.hiz_zs = zs, g.hiz = hz, g.hiz_live = true, g.hiz_dir = 0, g.valid = false;
+    }
+    d->cp_3d_dirty |= zm.dwords || hz.dwords;
     return true;
 }
 
@@ -509,6 +663,7 @@ bool tex_rows(R300Dev* d, const pipe::Texture& t, uint32_t level, uint32_t layer
 bool pipe_tex_write(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                     const void* data) {
     auto* d = reinterpret_cast<R300Dev*>(self);
+    hyperz_cpu(d, t.mem.vram, t.mem.size, true);
     r300_hw_wait_idle(self);
     d->pipe->valid = false; // the texture cache forgets it
     return tex_rows(d, t, level, layer, x, y, w, h, const_cast<uint8_t*>(static_cast<const uint8_t*>(data)), true);
@@ -517,6 +672,7 @@ bool pipe_tex_write(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_
 bool pipe_tex_read(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                    void* data) {
     auto* d = reinterpret_cast<R300Dev*>(self);
+    hyperz_cpu(d, t.mem.vram, t.mem.size, false);
     r300_hw_wait_idle(self);
     return tex_rows(d, t, level, layer, x, y, w, h, static_cast<uint8_t*>(data), false);
 }
@@ -567,6 +723,21 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     c.fixed_flags = abi::kPipeFixedCrossbar | abi::kPipeFixedSepAlpha | abi::kPipeFixedLogicOp | abi::kPipeFixedColorMask | abi::kPipeFixedRect;
 }
 
+// A freed BO takes the RAMs' description of it along
+void vram_free(FbDev* self, uint64_t at, uint64_t bytes) {
+    R300Pipe& g = *reinterpret_cast<R300Dev*>(self)->pipe;
+    if (zs_overlaps(g.zmask_zs, at, bytes)) g.zmask_live = false, g.zmask_zs = {};
+    if (zs_overlaps(g.hiz_zs, at, bytes)) g.hiz_live = false, g.hiz_zs = {};
+}
+
+bool hw_set(FbDev* self, const char* key, size_t len, uint32_t value) {
+    auto* d = reinterpret_cast<R300Dev*>(self);
+    if (len != 6 || __builtin_memcmp(key, "hyperz", 6)) return false;
+    zmask_resolve(d);
+    d->pipe->hiz_live = false, d->pipe->hyperz = value != 0;
+    return true;
+}
+
 uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
     if (sampled_fmt(f)) c |= abi::kFmtCapFilter | (pipe::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
@@ -610,6 +781,8 @@ bool r300_init_pipe(R300Dev* d) {
     r300_emit_reg(d, kRegRb3dDitherCtl, kDitherRound);
     r300_emit_reg(d, kRegRb3dAaresolveCtl, 0u);
     r300_emit_reg(d, kRegZbBwCntl, 0u);
+    r300_emit_reg(d, kRegZbZmaskOffset, 0u);
+    r300_emit_reg(d, kRegZbHizOffset, 0u);
     r300_emit_reg(d, kRegZbZtop, 0u);
     r300_emit_reg(d, kRegUsWFmt, 0u);
     (void)r300_cp_flush(d);
@@ -618,6 +791,7 @@ bool r300_init_pipe(R300Dev* d) {
     b.pipe_tex_size = pipe_tex_size, b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read;
     b.pipe_zs_size = pipe_zs_size;
     b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = draw_tris;
+    b.hw_vram_free = vram_free, b.hw_set = hw_set;
     b.color_layout = color_layout, b.color_show = color_show, b.color_cpu_begin = color_cpu_begin, b.color_cpu_end = color_cpu_end;
     b.tnl_coord_min = -1024.0f, b.tnl_coord_max = 4096.0f; // UNVERIFIED: the SC range around its offset of 1440
     return true;

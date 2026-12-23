@@ -42,6 +42,7 @@ struct R300Chip {
     R300Family family;
     R300Gen gen;
     uint8_t vert_fpus; // vertex shader engines, 0: none (IGP)
+    uint16_t hiz_ram, zmask_ram; // dwords of the HiZ and zmask RAM of a pipe, 0: none (Mesa r300_chipset.c:44-122)
     const char* fw;    // CP microcode radeon/<fw>_cp.bin
 };
 
@@ -242,6 +243,7 @@ struct R300Dev {
     R300Gen        gen = R300Gen::kR300;
     bool           is_r500 = false;
     uint32_t       gb_pipes = 1;
+    uint32_t       z_pipes = 1;    // pipes of the HiZ and zmask RAM
     uint32_t       tile_config = 0;
 
     uint32_t       mc_fb_base = 0;

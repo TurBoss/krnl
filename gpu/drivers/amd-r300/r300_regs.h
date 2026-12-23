@@ -131,9 +131,19 @@ constexpr uint32_t kZbStencil = 1u << 0, kZbZ = 1u << 1, kZbZWrite = 1u << 2;
 constexpr uint32_t kZbZ16 = 0, kZbZ24S8 = 2;
 constexpr uint32_t kZbMacro = 1u << 16, kZbMicro = 1u << 17;
 constexpr uint32_t kZcFlushFree = 3u; // ZC_FLUSH and ZC_FREE
+// ZB_BW_CNTL (r3xx/r5xx: bit 1 HIZ_MIN, 1 = update with the minimum; Mesa names it HIZ_MAX)
+constexpr uint32_t kBwHizEnable = 1u << 0, kBwHizMin = 1u << 1, kBwFastFill = 1u << 2, kBwRdComp = 1u << 3, kBwWrComp = 1u << 4;
+// HiZ RAM (r5xx 9.3) and zmask RAM: the zmask registers are not in the AMD docs (Linux r300_reg.h:1528-1532, UNVERIFIED)
+constexpr uintptr_t kRegZbZmaskOffset = 0x4f30, kRegZbZmaskPitch = 0x4f34, kRegZbHizOffset = 0x4f44, kRegZbHizPitch = 0x4f54;
+constexpr uintptr_t kRegGbZPeqConfig = 0x4028; // Z_PEQ_SIZE: 8x8 plane equations, RV350 and later (r5xx 10.4.9)
+constexpr uintptr_t kRegRv530GbPipeSelect2 = 0x4124; // Z pipes of the RV530 (Linux radeon_reg.h:3708, r420.c:150-159)
+// SC_HYPERZ_EN (r5xx 11.10): HZ_MAX takes the maximum of a triangle's z, HZ_ADJ widens it the most (as Mesa)
+constexpr uint32_t kHzEnable = 1u << 0, kHzMax = 1u << 1, kHzAdjHalf = 7u << 2;
 
 // --- PM4 type 3 (r5xx 6) ---
 constexpr uint32_t kPm4DrawImmd2 = 0x35, kPm4Nop = 0x10;
+// 3D_CLEAR_HIZ (r5xx 9.4): start, count, value; 3D_CLEAR_ZMASK the same (Linux r300d.h:51, UNVERIFIED)
+constexpr uint32_t kPm4ClearZmask = 0x32, kPm4ClearHiz = 0x37, kClearHizMax = 0x3fff;
 
 // Unpipelined 3D registers that need idle caches (r5xx 11.2, 11.12)
 constexpr uint32_t kWaitUntil3dIdleClean = 1u << 17, kWaitUntil2dIdleClean = 1u << 16;
