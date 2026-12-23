@@ -117,7 +117,7 @@ bool draws_submit(Device& d) {
     }
     if (!o.open) return ok;
     o.open = false;
-    emit_finish(o.draws);
+    emit_finish(d, o.draws);
     ok = submit(d, o.draws) && ok;
     o.draws.reset(), o.reads.clear(), o.stores.clear();
     if (!ok) d.r3d->d16 = -1;
