@@ -14,7 +14,7 @@ class RivrConsole:
         self.guest = guest
         self.pending = bytearray()
         # An empty raw-mode prompt starts with CR and ends with erase-to-EOL.
-        self.receive(45, b"\r$ \x1b[K")
+        self.boot = self.receive(45, b"\r$ \x1b[K")
         self.send(b"PS1='krnl-test$ '; export PATH=/ext2/bin:/boot; export TMPDIR=/ext2/tmp\r")
         self.receive()
 
@@ -63,7 +63,7 @@ class RivrConsole:
         body = self.receive(timeout)
         # Boot messages can land anywhere in the echoed line. Block-device
         # announcements have a device prefix instead of a server tag.
-        output = re.sub(rb"(?:\[(?:kern|user #\d+|rshd)\] |blk\d+: )[^\n]*\n", b"", body)
+        output = re.sub(rb"(?:\[(?:kern|user #\d+|rshd|i2c)\] |blk\d+: )[^\n]*\n", b"", body)
         _, echo, output = output.partition(line.encode() + b"\n")
         if not echo:
             raise RuntimeError(f"missing echo for {line!r}: {body[-1200:]!r}")
