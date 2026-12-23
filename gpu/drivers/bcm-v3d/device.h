@@ -18,6 +18,23 @@ struct FbDev;
 
 namespace fb::v3d {
 
+// CPU writes to write-combined memory reach the V3D before a later register write starts it; results it wrote
+// are read after the register read that reported them (Linux dma_wmb/dma_rmb)
+inline void dma_wmb() {
+#if defined(__aarch64__)
+    asm volatile("dmb oshst" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+inline void dma_rmb() {
+#if defined(__aarch64__)
+    asm volatile("dmb oshld" ::: "memory");
+#else
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+}
+
 // GPU VA below this stays unmapped, so that null addresses fault; the display's memory follows it
 constexpr uint64_t kVaBase = pte::kSuperPage;
 

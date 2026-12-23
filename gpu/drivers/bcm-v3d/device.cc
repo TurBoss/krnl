@@ -142,7 +142,7 @@ void mmu_program(Device& d) {
 }
 
 bool mmu_flush(Device& d) {
-    usr::io_mb();
+    dma_wmb();
     d.hub_wr(hub::kMmucControl, hub::kMmucFlush | hub::kMmucEnable);
     if (!wait(d, 100000, [&] { return !(d.hub_rd(hub::kMmucControl) & hub::kMmucFlushing); })) return false;
     d.hub_wr(hub::kMmuCtl, d.hub_rd(hub::kMmuCtl) | hub::kMmuTlbClear);

@@ -6,13 +6,14 @@
 #include "common/klog.h"
 #include "common/lru_cache.h"
 #include "common/pci_client.h"
-#include "drivers/bcm-v3d/device.h"
+#include "drivers/bcm-v3d/selftest.h"
 #include "drivers/fb_drv.h"
 
 namespace fb {
 
 namespace v3d {
 Device g_dev;
+Queue g_queue;
 }
 
 using namespace v3d;
@@ -64,6 +65,8 @@ bool bring_up(abi::IoRing& ring, FbDev& display, Device& d) {
 
 void attach_bcm_v3d(abi::IoRing& ring, FbDev& display) {
     g_dev.ready = bring_up(ring, display, g_dev);
+    // No 3D for the display unless the binner, renderer, MMU and interrupt path work
+    if (g_dev.ready && !selftest(g_dev, g_queue)) g_dev.ready = false;
 }
 
 } // namespace fb
