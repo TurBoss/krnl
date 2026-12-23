@@ -10,7 +10,7 @@
 // A Machine holds the mutable per-thread state (SoA register file, constants, CF stack) and runs up to
 // kGroups 4-lane groups at a time: 2x2 fragment quads (lane = x + 2 y, Ddx/Ddy use the quad) or vertices.
 // Lane masks have bit 4 * group + lane. Callbacks get one group each. Untrusted shaders are bounded by
-// kBudget executed instructions per run: lanes still running when a loop back-edge exceeds it are
+// kBudget executed instructions per group: lanes still running when a loop back-edge would exceed it are
 // terminated and reported as not completed (vertex: clipped, fragment: killed).
 namespace gpu::shader::interp {
 
@@ -143,7 +143,7 @@ public:
     bool clone_from(const Machine& src); // independent worker copy for SMP rasterization
     void sync_inputs_from(const Machine& src); // fast per-triangle sync when program & uniforms are unchanged
 
-    // Executed instruction count of the last run (for tests and statistics).
+    // Instructions the group that ran most executed in the last run, at most: loop iterations count their whole body
     uint32_t executed() const { return executed_; }
 
 private:
