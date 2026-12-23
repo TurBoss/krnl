@@ -629,6 +629,11 @@ ifneq ($(filter sparc m68k i860 ppc:nubus ppc:prep,$(ARCH) $(ARCH):$(PLATFORM)),
 # SPARC32 sun4m, m68k, NuBus PowerMac, and PReP omit PCI 3D GPU modules from the compact boot image.
 USER_ELFS := $(filter-out $(USER_DIR)/gpu-srv.elf $(USER_DIR)/tri3d.elf $(USER_DIR)/gldemo.elf $(USER_DIR)/glgears.elf $(USER_DIR)/vkdemo.elf,$(USER_ELFS))
 endif
+ifeq ($(ARCH),i860)
+# Too large for the boot image, which ends below the firmware at 0xfffae000: init starts it from /bin
+EXT2_SRV_ELFS := $(USER_DIR)/gpu-srv.elf
+$(USER_DIR)/fb_probe.o: private USER_CXXFLAGS += '-DFB_PLATFORM_DRIVERS(X)=X(kPlatformMagicst2Fb,probe_magicst2_fb)'
+endif
 
 # USB network functions: one shared engine (net/drivers/usb-net.cc), one framing each
 USB_NET_DRVS := usb-ncm usb-ecm usb-rndis usb-ax88179
@@ -1085,7 +1090,7 @@ else
 EXT2_SHARED_LIBS :=
 EXT2_DYN_BINS :=
 endif
-$(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHARED_LIBS) $(EXT2_DYN_BINS) $(if $(RIVR_TARGET),$(USER_DIR)/rivr_native.elf)
+$(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_SRV_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHARED_LIBS) $(EXT2_DYN_BINS) $(if $(RIVR_TARGET),$(USER_DIR)/rivr_native.elf)
 	@rm -rf $@ $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img
 	@mkdir -p $(dir $@) $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv $(IMAGE_DIR)/ext2root/lib $(IMAGE_DIR)/ext2root/var/log $(IMAGE_DIR)/ext2root/var/tmp $(IMAGE_DIR)/ext2root/dev $(IMAGE_DIR)/ext2root/proc $(IMAGE_DIR)/ext2root/boot $(IMAGE_DIR)/ext2root/srv $(IMAGE_DIR)/ext2root/mnt
 	@truncate -s $$((1 + $(EXT2_SIZE_MIB)))M $@
@@ -1131,6 +1136,10 @@ endif
 		$(BOOT_STRIP) -o $(IMAGE_DIR)/ext2root/bin/dltest $(USER_DIR)/dltest.elf; \
 		chmod 755 $(IMAGE_DIR)/ext2root/bin/dltest; \
 	fi
+	@set -e; for srv in $(EXT2_SRV_ELFS); do \
+		$(BOOT_STRIP) -o $(IMAGE_DIR)/ext2root/bin/$$(basename $$srv .elf) $$srv; \
+		chmod 755 $(IMAGE_DIR)/ext2root/bin/$$(basename $$srv .elf); \
+	done
 	@cp $(USER_DIR)/e1000-drv.elf $(IMAGE_DIR)/ext2root/drv/e1000-drv
 	@cp $(USER_DIR)/virtio-net-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-net-drv
 	@set -e; for d in $(USB_NET_DRVS); do cp $(USER_DIR)/$$d-drv.elf $(IMAGE_DIR)/ext2root/drv/$$d-drv; done
@@ -2682,6 +2691,7 @@ else ifeq ($(ARCH),hppa)
 else ifeq ($(ARCH),i860)
   RIVR_JIT_BACKEND := i860
   RIVR_JIT_DEFINE  := RIVR_BACKEND_I860
+  RIVR_JIT_HOST    := i860
 endif
 
 ifneq ($(RIVR_JIT_BACKEND),)
@@ -2693,7 +2703,8 @@ RIVR_JIT_SRCS := $(filter-out rivr/comp/main.cc rivr/comp/compile.cc rivr/comp/p
 RIVR_JIT_OBJS := $(RIVR_JIT_SRCS:rivr/%.cc=$(RIVR_JIT_DIR)/%.o) $(RIVR_JIT_DIR)/comp/compile.o
 RIVR_JIT_CXXFLAGS := $(filter-out -std=c++20 -Werror,$(USER_CXXFLAGS)) -std=c++17 \
                      -Iinclude/c++ -Iinclude/libc -Irivr -Irivr/comp -D$(RIVR_JIT_DEFINE) -DRIVR_NO_FRONT -DRIVR_NO_DLOPEN \
-                     -Wno-unused-parameter -Wno-error $(if $(filter hppa,$(ARCH)),-O1)
+                     -Wno-unused-parameter -Wno-error $(if $(filter hppa,$(ARCH)),-O1) \
+                     $(if $(RIVR_JIT_HOST),-DRIVR_HOST_TARGET=\"$(RIVR_JIT_HOST)\")
 GPU_JIT_FLAGS := -DGPU_HAVE_RIVR_JIT=1 -Iinclude/c++ -Iinclude/libc -isystem rivr -isystem rivr/comp
 # The JIT links libc, so gpu-srv needs CRT startup to initialize TLS before probing.
 $(USER_DIR)/gpu-srv.elf: private USER_CXXFLAGS += -DGPU_LIBC_ENTRY
@@ -2716,7 +2727,7 @@ RIVR_NATIVE_SRCS     := rivr/comp/main.cc rivr/comp/compile.cc rivr/comp/prelude
                         $(sort $(wildcard rivr/front/*.cc)) \
                         $(sort $(wildcard rivr/front/c/*.cc))
 RIVR_NATIVE_OBJS     := $(RIVR_NATIVE_SRCS:rivr/%.cc=$(RIVR_NATIVE_DIR)/%.o)
-RIVR_NATIVE_CXXFLAGS := $(filter-out -DRIVR_NO_FRONT,$(RIVR_JIT_CXXFLAGS)) -DRIVR_HOST_TARGET=\"$(RIVR_TARGET)\"
+RIVR_NATIVE_CXXFLAGS := $(filter-out -DRIVR_NO_FRONT -DRIVR_HOST_TARGET=%,$(RIVR_JIT_CXXFLAGS)) -DRIVR_HOST_TARGET=\"$(RIVR_TARGET)\"
 
 $(RIVR_NATIVE_DIR)/%.o: rivr/%.cc $(RIVR_HDRS)
 	@mkdir -p $(dir $@)
@@ -2864,6 +2875,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_nubus_fb.o \
 	$(USER_DIR)/fb_next_fb.o \
 	$(USER_DIR)/fb_x68k_fb.o \
+	$(USER_DIR)/fb_magicst2_fb.o \
 	$(USER_DIR)/fb_sunxi_de2.o \
 	$(USER_DIR)/fb_rk_vop.o \
 	$(USER_DIR)/fb_mali400.o \
@@ -3160,6 +3172,10 @@ $(USER_DIR)/fb_next_fb.o: gpu/drivers/next-fb/driver.cc $(FB_DRV_H) user/common/
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_x68k_fb.o: gpu/drivers/x68k-fb/driver.cc $(FB_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_magicst2_fb.o: gpu/drivers/magicst2-fb/driver.cc $(FB_DRV_H) user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

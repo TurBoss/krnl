@@ -7,6 +7,19 @@
 #include "common/pci_client.h"
 #include "common/read_all.h"
 
+// A machine with a fixed set of displays builds this file with its drivers as FB_PLATFORM_DRIVERS(X), each X(kind, probe):
+// the PCI drivers and the render engines of SoCs are then left out of gpu-srv.
+#ifdef FB_PLATFORM_DRIVERS
+#define FB_BUS_DRIVERS 0
+#else
+#define FB_BUS_DRIVERS 1
+#define FB_PLATFORM_DRIVERS(X) \
+    X(kPlatformBcmVc4Disp, probe_bcm_vc4) X(kPlatformSunxiDe2, probe_sunxi_de2) X(kPlatformRkVop, probe_rk_vop) \
+    X(kPlatformSunFfb, probe_sun_ffb) X(kPlatformPdmFb, probe_pdm_fb) X(kPlatformValkyrieFb, probe_valkyrie_fb) \
+    X(kPlatformNextFb, probe_next_fb) X(kPlatformX68kFb, probe_x68k_fb) X(kPlatformMagicst2Fb, probe_magicst2_fb) \
+    X(kPlatformSgiOdyssey, probe_sgi_vpro) X(kPlatformSgiImpact, probe_sgi_impact) X(kPlatformTegra, probe_nvidia_tegra)
+#endif
+
 namespace fb {
 void attach_mali400(abi::IoRing& ring, FbDev& display);
 void attach_mali_bifrost(abi::IoRing& ring, FbDev& display);
@@ -16,6 +29,13 @@ void attach_qcom_adreno(abi::IoRing& ring, FbDev& display);
 void attach_bcm_v3d(abi::IoRing& ring, FbDev& display);
 void attach_powervr_pcx(abi::IoRing& ring, FbDev& display);
 
+namespace {
+
+FbDev g_mem_fb{};
+
+} // namespace
+
+#if FB_BUS_DRIVERS
 namespace {
 
 struct PciFbDriverEntry {
@@ -296,8 +316,6 @@ constexpr PciFbDriverEntry kPciFbDrivers[] = {
     {abi::kPciVendBochs, abi::kPciDevBochsVga, probe_bochs_vbe_pci},
 };
 
-FbDev g_mem_fb{};
-
 uint16_t parse_hex_n(const char* s, int digs) {
     uint16_t v = 0;
     for (int i = 0; i < digs; ++i) {
@@ -395,58 +413,60 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
     }
     return nullptr;
 }
+#endif
 
 namespace {
 
 FbDev* probe_display(abi::IoRing& ring) {
+#if FB_BUS_DRIVERS
     // 0. Prefer native hardware GPU drivers (e.g., Matrox MGA G400 KMS + 2D/3D accel).
     if (FbDev* d = probe_pci_table(ring, kNativeGpuDrivers,
                                    sizeof(kNativeGpuDrivers) / sizeof(kNativeGpuDrivers[0]))) {
         return d;
     }
+#endif
 
     // 0b. Platform-discovered native display engines (BCM2711 VC4 Mailbox/HDMI, Allwinner D1 DE2, Rockchip VOPB, Sun FFB/AFB,
     // NVIDIA Tegra DC/HDMI).
     {
         FbDev* plat = nullptr;
         usr::for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& dev) {
-            if (dev.kind == abi::kPlatformBcmVc4Disp) plat = probe_bcm_vc4(ring, dev);
-            else if (dev.kind == abi::kPlatformSunxiDe2) plat = probe_sunxi_de2(ring, dev);
-            else if (dev.kind == abi::kPlatformRkVop) plat = probe_rk_vop(ring, dev);
-            else if (dev.kind == abi::kPlatformSunFfb) plat = probe_sun_ffb(ring, dev);
-            else if (dev.kind == abi::kPlatformPdmFb) plat = probe_pdm_fb(ring, dev);
-            else if (dev.kind == abi::kPlatformValkyrieFb) plat = probe_valkyrie_fb(ring, dev);
-            else if (dev.kind == abi::kPlatformNextFb) plat = probe_next_fb(ring, dev);
-            else if (dev.kind == abi::kPlatformX68kFb) plat = probe_x68k_fb(ring, dev);
-            else if (dev.kind == abi::kPlatformSgiOdyssey) plat = probe_sgi_vpro(ring, dev);
-            else if (dev.kind == abi::kPlatformSgiImpact) plat = probe_sgi_impact(ring, dev);
-            else if (dev.kind == abi::kPlatformTegra) plat = probe_nvidia_tegra(ring, dev);
+#define FB_PROBE_PLATFORM(kind_, probe_) \
+    if (!plat && dev.kind == abi::kind_) plat = probe_(ring, dev);
+            FB_PLATFORM_DRIVERS(FB_PROBE_PLATFORM)
+#undef FB_PROBE_PLATFORM
             return plat == nullptr;
         });
         if (plat) {
+#if FB_BUS_DRIVERS
             attach_mali_bifrost(ring, *plat);
             attach_qcom_adreno(ring, *plat);
             attach_bcm_v3d(ring, *plat);
             attach_mali_valhall(ring, *plat);
+#endif
             return plat;
         }
     }
 
     // 1. Firmware/bootloader-initialized framebuffer (e.g., UEFI GOP, Multiboot VBE).
     if (FbDev* d = probe_boot_fb(ring)) {
+#if FB_BUS_DRIVERS
         attach_mali400(ring, *d);
         attach_mali_bifrost(ring, *d);
         attach_mali_valhall(ring, *d);
         attach_pvr_rogue(ring, *d);
         attach_qcom_adreno(ring, *d);
+#endif
         return d;
     }
 
+#if FB_BUS_DRIVERS
     // 2. Fallback PCI display drivers (e.g., Bochs VBE).
     if (FbDev* d = probe_pci_table(ring, kPciFbDrivers,
                                    sizeof(kPciFbDrivers) / sizeof(kPciFbDrivers[0]))) {
         return d;
     }
+#endif
 
     // 3. Headless fallback: demand-mapped 320x200x32 virtual framebuffer in user VA.
     constexpr uint32_t kW = 320;
@@ -476,7 +496,9 @@ FbDev* probe_display(abi::IoRing& ring) {
 // The display, then a render-only card for it
 FbDev* probe_fb(abi::IoRing& ring) {
     FbDev* d = probe_display(ring);
+#if FB_BUS_DRIVERS
     if (d && d->hw_present) attach_powervr_pcx(ring, *d);
+#endif
     return d;
 }
 

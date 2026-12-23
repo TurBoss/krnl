@@ -908,6 +908,9 @@ I860Frame* i860_trap_dispatch(I860Frame* f) {
     add_pdev(0x1c000a00u, 0x10u, 13u, abi::kPlatformMagicst2Scsi, "wdc,wd33c93");
     if (hal::PlatformDevice* lan = add_pdev(0x1c000e00u, 0x20u, 14u, abi::kPlatformMagicst2Lan, "intel,82596"))
         for (uint32_t i = 0; i < sizeof(lan->mac); ++i) lan->mac[i] = io_r8(kNvramMac + i * 8u);
+    add_pdev(0x00000000u, 0x00800000u, 17u, abi::kPlatformMagicst2Fb, "samsung,magicst2-fb");
+    add_pdev(0x04000000u, 0x40u, 0u, abi::kPlatformMagicst2Fb, "brooktree,bt459");
+    add_pdev(0x08000000u, 0x80u, 0u, abi::kPlatformMagicst2Fb, "ti,tms34020");
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 

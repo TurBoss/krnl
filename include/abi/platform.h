@@ -77,6 +77,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformTegra = 69,       // NVIDIA Tegra20/30 block of the GPU driver: compat names it (host1x, gr2d, gr3d, dc, hdmi, car, pmc, mc)
     kPlatformMagicst2Scsi = 70, // Samsung MAGIC Station II WD33C93 SCSI
     kPlatformMagicst2Lan = 71,  // Samsung MAGIC Station II Intel 82596 Ethernet, mac: from the NVRAM
+    kPlatformMagicst2Fb = 72,   // Samsung MAGIC Station II frame memory, Bt459 RAMDAC and TMS34020: compat names the part
 };
 
 struct PlatformDevInfo {
