@@ -861,7 +861,7 @@ void test_format(const Format& f) {
     {
         Mounted m(false);
         uint8_t raw[128];
-        const uint32_t ino = m.ok ? m.fs->resolve_path("f", 1) : 0;
+        const uint32_t ino = m.ok ? m.fs->dir_lookup(ext2::kRootIno, "f", 1) : 0;
         CHECK(ino && m.fs->read_inode(ino, raw));
         for (uint32_t i = 0; i < n; ++i) CHECK(m.fs->get_inode_block(raw, i, phys[i]) && phys[i]);
     }
@@ -986,7 +986,7 @@ void test_shapes(const char* name, const std::string& options) {
         Mounted m(true);
         Ext2Fs& fs = *m.fs;
         uint8_t raw[128];
-        const uint32_t gone = fs.resolve_path("gone", 4), cut = fs.resolve_path("cut", 3), big = fs.resolve_path("big", 3);
+        const uint32_t gone = fs.dir_lookup(ext2::kRootIno, "gone", 4), cut = fs.dir_lookup(ext2::kRootIno, "cut", 3), big = fs.dir_lookup(ext2::kRootIno, "big", 3);
         CHECK(m.ok && gone && cut && big && fs.read_inode(big, raw));
         CHECK(rd_le32(raw + ext2::kInoFlags) & ext2::kIndexFl);
         CHECK(fs.begin_write());
@@ -1025,7 +1025,7 @@ void test_shapes(const char* name, const std::string& options) {
         Mounted m(true);
         Ext2Fs& fs = *m.fs;
         uint8_t raw[128], big_raw[128];
-        const uint32_t big = fs.resolve_path("big", 3), pre = fs.resolve_path("pre", 3);
+        const uint32_t big = fs.dir_lookup(ext2::kRootIno, "big", 3), pre = fs.dir_lookup(ext2::kRootIno, "pre", 3);
         CHECK(m.ok && fs.begin_write() && big && pre);
         for (uint32_t i = 1; i < 400; ++i) {
             const std::string old = "a-file-with-a-long-name-" + std::to_string(i * 20), fresh = "new" + std::to_string(i);

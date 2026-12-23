@@ -215,6 +215,7 @@ def test_passwd(g):
 
 def test_disk(g, disk):
     """What is on the disk afterwards, by e2fsprogs"""
+    subprocess.run([tool("e2fsck"), "-y", "-E", "journal_only", disk], capture_output=True) # the guest ends without umount
     def stat(path):
         out = subprocess.run([tool("debugfs"), "-R", f"stat {path}", disk], capture_output=True, text=True).stdout
         found = re.search(r"Mode:\s+0*(\d+).*\n(?:Generation.*\n)?User:\s*(\d+)\s+Group:\s*(\d+)", out)
