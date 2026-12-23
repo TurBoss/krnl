@@ -2783,7 +2783,6 @@ GPU_CORE_OBJS := \
 	$(USER_DIR)/gpu_ir_spirv.o \
 	$(USER_DIR)/gpu_ir_tgsi.o \
 	$(USER_DIR)/gpu_sw_tnl.o \
-	$(USER_DIR)/gpu_sw_rast.o \
 	$(USER_DIR)/gpu_prim_aa.o
 
 # Code shared by the NVIDIA Tesla, Fermi and Kepler drivers: VBIOS, init scripts, PLLs, DDC/AUX, the NV50 and GF119 EVO
@@ -3121,10 +3120,6 @@ $(USER_DIR)/gpu_bc.o: gpu/core/util/bc.cc gpu/core/util/bc.h gpu/core/util/etc2.
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/gpu_sw_tnl.o: gpu/core/util/sw_tnl.cc gpu/core/util/sw_tnl.h gpu/core/state.h gpu/core/util/format.h
-	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
-
-$(USER_DIR)/gpu_sw_rast.o: gpu/core/util/sw_rast.cc gpu/core/util/sw_rast.h gpu/core/state.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

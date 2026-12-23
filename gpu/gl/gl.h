@@ -22,7 +22,7 @@ extern "C" {
 #endif
 
 // OpenGL 1.1..1.5 (+ VBOs & GLSL ES 2.0) C/C++ frontend built on gpu/core/ + /dev/dri/card0.
-// Runs identically on VirtIO-GPU VirGL (Tier 3), Matrox G400 / ATI RV100 (Tier 1), and sw_rast (Tier 0).
+// Runs identically on VirtIO-GPU VirGL (Tier 3), Matrox G400 / ATI RV100 (Tier 1), and the software pipe (Tier 0).
 
 #define GL_VERSION_1_1 1
 #define GL_VERSION_1_2 1

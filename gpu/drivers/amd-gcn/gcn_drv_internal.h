@@ -18,7 +18,7 @@
 //   64x64 ARGB8888 HW cursor, and DC_GPIO_DDC1..4 I2C EDID probing)
 // - MC_VM_FB_LOCATION VRAM base + bounded HDP coherency flush
 // - Safe CP PM4 Ring Buffer probe: only engages GPU command submission if CP microcode is already
-//   live and responds to a bounded EOP fence; otherwise gracefully falls back to CPU 2D + sw_rast 3D
+//   live and responds to a bounded EOP fence; otherwise gracefully falls back to CPU 2D + the software pipe
 // - Full GCN ISA Shader Encoder (SOPP, SOP1, VOP1, VOP2, VINTRP, MUBUF, MIMG, EXP)
 // - 2D Acceleration via CP_DMA / DMA_DATA + 3D-quad blits, and full GCN 3D pipeline (CB/DB/PA/SC/SPI/SX/VGT)
 //
