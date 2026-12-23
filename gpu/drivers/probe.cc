@@ -26,6 +26,15 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendMatrox, abi::kPciDevMatroxG550,      probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxG200,      probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxG200_PCI,  probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG200SE_A,     probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG200SE_B,     probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG200EV,       probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG200WB,       probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG200EH,       probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG200ER,       probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG200EW3,      probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG200EH3,      probe_matrox_mga_pci},
+    {abi::kPciVendMatrox, abi::kPciDevMatroxG200EH5,      probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox2164W,     probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox2164W_AGP, probe_matrox_mga_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatrox1064SG,    probe_matrox_mga_pci},
@@ -273,7 +282,8 @@ FbDev* probe_nv_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (pinfo.device == abi::kPciDevNv1_0008 || pinfo.device == abi::kPciDevNv1_0009) return nullptr; // NV1 has its own driver
     if (FbDev* d = probe_nv_riva_pci(ring, pinfo)) return d;
     if (FbDev* d = probe_nv_tesla_pci(ring, pinfo)) return d;
-    return probe_nv_fermi_pci(ring, pinfo);
+    if (FbDev* d = probe_nv_fermi_pci(ring, pinfo)) return d;
+    return probe_nv_kepler_pci(ring, pinfo);
 }
 
 // Bus address of a CPU address inside a mapped memory BAR, 0 outside of them

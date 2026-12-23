@@ -63,11 +63,30 @@ bool mem_write(blk::BlkDev* self, abi::IoRing&, uint64_t lba, const char* in, si
     return true;
 }
 
+bool mem_io_direct_sg(blk::BlkDev* self, abi::IoRing&, bool is_write, uint64_t lba,
+                      const blk::SgSeg* segs, size_t seg_count) {
+    auto* d = reinterpret_cast<MemDisk*>(self);
+    if ((is_write && d->fail_writes) || (!is_write && d->fail_reads)) return false;
+    size_t off = static_cast<size_t>(lba) * 512u;
+    for (size_t i = 0; i < seg_count; ++i) {
+        if (off + segs[i].byte_len > kDiskBytes) return false;
+        auto* ptr = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(segs[i].phys_addr));
+        if (is_write) std::memcpy(d->data + off, ptr, segs[i].byte_len);
+        else std::memcpy(ptr, d->data + off, segs[i].byte_len);
+        off += segs[i].byte_len;
+    }
+    return true;
+}
+
 void init_mem_disk(MemDisk& d, const char* name) {
     std::memset(&d, 0, sizeof(d));
     d.dev.name = name;
     d.dev.sectors = kDiskSectors;
     d.dev.sector_size = 512u;
+    d.dev.max_copy_bytes = 65536u;
+    d.dev.read_sector = mem_read;
+    d.dev.write_sector = mem_write;
+    d.dev.io_direct_sg = mem_io_direct_sg;
     d.dev.read_sector = mem_read;
     d.dev.write_sector = mem_write;
 }
@@ -404,7 +423,37 @@ int main() {
     CHECK(pv2.data[96u * 512u] == (0x3Au ^ 0x6Du));
     CHECK(pv1.data[100u * 512u] == (0x71u ^ 0x29u));
 
-    // 6. Hot-plug rescan deduplication via existing_names: no duplicate LVs added.
+    // 6. Direct SG zero-copy passthrough (linear, striped cross-boundary, raid1; null for raid5).
+    CHECK(lin->io_direct_sg != nullptr);
+    CHECK(stripe->io_direct_sg != nullptr);
+    CHECK(r0->io_direct_sg != nullptr);
+    CHECK(r1->io_direct_sg != nullptr);
+    CHECK(r5->io_direct_sg == nullptr);
+    {
+        uint8_t sg_w0[1024], sg_w1[1024], sg_r0[1024]{}, sg_r1[1024]{};
+        std::memset(sg_w0, 0x42, sizeof(sg_w0));
+        std::memset(sg_w1, 0x99, sizeof(sg_w1));
+        const blk::SgSeg wsegs[2] = {
+            {reinterpret_cast<uintptr_t>(sg_w0), sizeof(sg_w0)},
+            {reinterpret_cast<uintptr_t>(sg_w1), sizeof(sg_w1)},
+        };
+        const blk::SgSeg rsegs[2] = {
+            {reinterpret_cast<uintptr_t>(sg_r0), sizeof(sg_r0)},
+            {reinterpret_cast<uintptr_t>(sg_r1), sizeof(sg_r1)},
+        };
+        // Striped write starting at sector 2 (4 sectors = 2 KiB -> 2 sectors on pv0, 2 on pv1).
+        CHECK(stripe->io_direct_sg(stripe, ring, true, 2u, wsegs, 2u));
+        CHECK(pv0.data[50u * 512u] == 0x42u);
+        CHECK(pv1.data[48u * 512u] == 0x99u);
+        CHECK(stripe->io_direct_sg(stripe, ring, false, 2u, rsegs, 2u));
+        CHECK(sg_r0[0] == 0x42u && sg_r1[0] == 0x99u);
+        // RAID1 SG write mirrors to both legs.
+        CHECK(r1->io_direct_sg(r1, ring, true, 4u, wsegs, 2u));
+        CHECK(pv0.data[84u * 512u] == 0x42u && pv1.data[84u * 512u] == 0x42u);
+        CHECK(pv0.data[86u * 512u] == 0x99u && pv1.data[86u * 512u] == 0x99u);
+    }
+
+    // 7. Hot-plug rescan deduplication via existing_names: no duplicate LVs added.
     const char* existing[5] = {lin->name, stripe->name, r0->name, r1->name, r5->name};
     CHECK(blk::discover_lvm2(ring, pvs, 3u, lvs, existing, 5u) == 0u);
     CHECK(lvs.size() == 5u);

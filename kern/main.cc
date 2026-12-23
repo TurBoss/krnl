@@ -549,6 +549,131 @@ bool starts_ipc_batch(const abi::Sqe& sqe) {
            (sqe.flags & (abi::kSqeFlagLink | abi::kSqeFlagLastFd)) == abi::kSqeFlagLink;
 }
 
+bool starts_open_fd_io_batch(const abi::Sqe& sqe) {
+    const auto op = static_cast<abi::OpCode>(sqe.opcode);
+    if (op != abi::OpCode::kRead && op != abi::OpCode::kWrite) return false;
+    if ((sqe.flags & abi::kSqeFlagShm) == 0 || sqe.len == 0) return false;
+    if ((sqe.flags & (abi::kSqeFlagLink | abi::kSqeFlagLastFd | abi::kSqeFlagPassFd | abi::kSqeFlagNonBlock)) != 0) {
+        return false;
+    }
+    if (op == abi::OpCode::kWrite && (sqe.flags & abi::kSqeFlagWaitReply) == 0) return false;
+    return true;
+}
+
+// Enqueues 2..Task::kMaxIpcBatch independent SHM kRead/kWrite SQEs on open service fds
+// owned by the same local server in a single sys_ring_enter round-trip (true async multi-in-flight I/O).
+bool try_open_fd_io_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
+                          bool* should_resched, bool* retry_in_place) {
+    if (avail < 2u || !starts_open_fd_io_batch(sqes[0])) return false;
+
+    const uint32_t limit = (avail < Task::kMaxIpcBatch) ? avail : static_cast<uint32_t>(Task::kMaxIpcBatch);
+    uint32_t svc_idxs[Task::kMaxIpcBatch]{};
+    uint32_t fids[Task::kMaxIpcBatch]{};
+    uint32_t res_flags[Task::kMaxIpcBatch]{};
+    uint32_t shms_to_grant[Task::kMaxIpcBatch]{};
+    uint32_t shm_cnt = 0;
+    uint32_t owner = 0;
+    bool owner_set = false;
+    bool any_streaming = false;
+    uint32_t n = 0;
+
+    for (uint32_t j = 0; j < limit; ++j) {
+        const abi::Sqe& sj = sqes[j];
+        if (!starts_open_fd_io_batch(sj)) break;
+        const auto op = static_cast<abi::OpCode>(sj.opcode);
+        if (!process_of(t).fds.open(sj.handle)) break;
+        const FdEntry* fd = &process_of(t).fds[sj.handle];
+        if (fd->kind != FdKind::kService) break;
+        if (op == abi::OpCode::kRead && (fd->flags & abi::kOpenRead) == 0) break;
+        if (op == abi::OpCode::kWrite && (fd->flags & abi::kOpenWrite) == 0) break;
+        ServiceEndpoint* sp = service_of(*fd);
+        if (!sp || sp->remote_cpu != 0) break;
+        if (!owner_set) {
+            owner = sp->owner_task_idx;
+            owner_set = true;
+        } else if (sp->owner_task_idx != owner) {
+            break;
+        }
+        const uint32_t sid = static_cast<uint32_t>(sj.aux[0]);
+        if (!validate_shm_range(sid, sj.offset, sj.len)) break;
+
+        // Count how many entries in this batch already target fd->service_idx.
+        uint32_t need = 1u;
+        for (uint32_t k = 0; k < n; ++k) {
+            if (svc_idxs[k] == fd->service_idx) ++need;
+        }
+        if (!sp->room(need)) break;
+
+        svc_idxs[n] = fd->service_idx;
+        fids[n] = fd->server_fid;
+        res_flags[n] = (op == abi::OpCode::kWrite) ? append_flag(fd->flags) : 0u;
+        any_streaming |= service_is_streaming(*sp);
+
+        bool seen_shm = false;
+        for (uint32_t s = 0; s < shm_cnt; ++s) {
+            if (shms_to_grant[s] == sid) {
+                seen_shm = true;
+                break;
+            }
+        }
+        if (!seen_shm) shms_to_grant[shm_cnt++] = sid;
+        ++n;
+    }
+    if (n < 2u) return false;
+
+    for (uint32_t s = 0; s < shm_cnt; ++s) shm_grant(owner, shms_to_grant[s]);
+
+    for (uint32_t j = 0; j < n; ++j) {
+        const abi::Sqe& sj = sqes[j];
+        ServiceEndpoint& svc = g_services[svc_idxs[j]];
+        svc.last_client_slot = process_idx();
+        const uint32_t rid = new_req_id();
+        abi::IpcMsg& msg = svc.at(svc.tail);
+        msg = {};
+        msg.req_id = rid;
+        msg.client_id = t->pid;
+        msg.client_uid = t->uid;
+        msg.client_gid = t->gid;
+        msg.op = sj.opcode;
+        msg.len = sj.len;
+        msg.shm_id = static_cast<uint32_t>(sj.aux[0]);
+        msg.shm_offset = static_cast<uint32_t>(sj.offset);
+        msg.file_offset = sj.aux[1];
+        msg.fid = fids[j];
+        msg.reserved = res_flags[j];
+        t->batch_req_ids[j] = rid;
+        t->batch_results[j] = 0;
+        ++svc.tail;
+        if (sj.opcode == static_cast<uint8_t>(abi::OpCode::kWrite)) ++g_zero_copy_writes;
+    }
+
+    // Wake each touched service endpoint once.
+    for (uint32_t j = 0; j < n; ++j) {
+        bool dup = false;
+        for (uint32_t k = 0; k < j; ++k) {
+            if (svc_idxs[k] == svc_idxs[j]) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) wake_service_waiters(svc_idxs[j]);
+    }
+
+    t->set_state(TaskState::kBlocked);
+    t->blocked_svc_idx = -1;
+    t->blocked_req_id = 0;
+    t->blocked_req_owner = owner;
+    t->blocked_needs_reply = false;
+    await_reply(*t, !any_streaming);
+    t->blocked_xcore = false;
+    t->batch_count = static_cast<uint8_t>(n);
+    t->batch_done = 0;
+    t->batch_ready = false;
+    *should_resched = true;
+    *retry_in_place = true;
+    return true;
+}
+
 // Enqueues an entire linked kOpen -> (kRead|kWrite)* -> kClose SQE chain to a
 // batch-capable server in one go (standard Plan 9 ops, single client<->server round-trip).
 bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
@@ -764,7 +889,8 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
             // Skip speculative copies for Reply+Recv and other unlinked SQEs.
             // The batch parser still validates the private snapshot below.
             if (t->batch_ready ||
-                (avail >= 2u && starts_ipc_batch(k_ring->sq[k_ring->sq_head & abi::kRingMask]))) {
+                (avail >= 2u && (starts_ipc_batch(k_ring->sq[k_ring->sq_head & abi::kRingMask]) ||
+                                 starts_open_fd_io_batch(k_ring->sq[k_ring->sq_head & abi::kRingMask])))) {
                 const uint32_t batch_sq_head = k_ring->sq_head;
                 const uint32_t batch_cq_tail = k_ring->cq_tail;
                 abi::Sqe batch_sqes[Task::kMaxIpcBatch]{};
@@ -775,7 +901,9 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
                 uint32_t bn = 0;
                 int32_t bres[Task::kMaxIpcBatch]{};
                 bool retry_batch = false;
-                if (try_linked_ipc_batch(t, batch_sqes, copy_n, &bn, bres, &should_resched, &retry_batch)) {
+                const bool handled = try_linked_ipc_batch(t, batch_sqes, copy_n, &bn, bres, &should_resched, &retry_batch) ||
+                                     try_open_fd_io_batch(t, batch_sqes, copy_n, &should_resched, &retry_batch);
+                if (handled) {
                     if (retry_batch) break;
                     if (t->pinned_ring_ptr != k_ring) {
                         uint32_t cq_tail = batch_cq_tail;
@@ -922,7 +1050,9 @@ intptr_t handle_ring_enter(hal::VirtAddr ring_user_addr) {
             uint32_t bn = 0;
             int32_t bres[Task::kMaxIpcBatch];
             bool retry_batch = false;
-            if (try_linked_ipc_batch(t, &ring.sq[i], pending - i, &bn, bres, &should_resched, &retry_batch)) {
+            const bool handled = try_linked_ipc_batch(t, &ring.sq[i], pending - i, &bn, bres, &should_resched, &retry_batch) ||
+                                 try_open_fd_io_batch(t, &ring.sq[i], pending - i, &should_resched, &retry_batch);
+            if (handled) {
                 if (retry_batch) break;
                 for (uint32_t b = 0; b < bn; ++b) {
                     ring.cq[processed++] = abi::Cqe{.user_data = ring.sq[i + b].user_data, .result = bres[b], .flags = 0};

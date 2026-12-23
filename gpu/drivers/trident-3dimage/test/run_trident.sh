@@ -7,6 +7,7 @@
 cd "$(dirname "$0")/../../../.." || exit 1
 mkdir -p objs/trident-test
 . scripts/host-rivr.sh
+. scripts/host-objs.sh
 flags="-I${TRIDENT_VECTORS:-$HOME/src/mesa-remeber/tools} -std=c++20 -O2 -g -Wall -Wextra -fno-rtti -Igpu/drivers/trident-3dimage/test/shadow -Iinclude -Iuser -Igpu -Ii2c -I. -isystem rivr -isystem rivr/comp -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
 objs="" pids=""
 for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/spirv.cc gpu/core/shader/glsl/*.cc gpu/core/util/sw_pipe.cc gpu/core/util/sw_pipe_*.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc \
@@ -15,10 +16,10 @@ for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc 
          gpu/drivers/trident-3dimage/test/trident_test.cc; do
     o=objs/trident-test/$(echo "$f" | tr / _).o
     objs="$objs $o"
-    case "$f" in *trident_test.cc) ;; *) [ -n "$QUICK" ] && [ -f "$o" ] && continue ;; esac
+    host_stale "$o" || continue
     extra=""
     case "$f" in *trident_test.cc) extra="-Wno-unused-function" ;; esac
-    ${CXX:-g++} $flags $extra -c "$f" -o "$o" &
+    ${CXX:-g++} $flags $extra -MD -c "$f" -o "$o" &
     pids="$pids $!"
 done
 for p in $pids; do wait "$p" || exit 1; done

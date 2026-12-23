@@ -27,11 +27,22 @@ struct SgSeg {
     uint32_t byte_len;
 };
 
+struct SgBatchReq {
+    bool         is_write;
+    uint64_t     sector;
+    const SgSeg* segs;
+    size_t       seg_count;
+    uint32_t     req_id;
+};
+
 // Interrupt of a controller; one that is not delivered is found out, and the waits go on without it.
+// Tracks an adaptive hybrid-poll budget so fast NVMe/virtio-blk devices avoid kIrqWait context switches
+// while slow devices (HDD/optical/TCG) immediately sleep on the interrupt.
 struct IrqLine {
     uint32_t id = 0;
     uint32_t wakeups = 0;
     uint32_t missed = 0; // requests in a row that ended without their interrupt
+    uint32_t poll_budget = 2048u; // adaptive cpu_relax() spin iterations before sleeping on IRQ
 
     void claim(abi::IoRing& ring, uint32_t irq) {
         if (irq && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 0)) == 0) id = irq;
@@ -58,6 +69,11 @@ struct BlkDev {
     bool (*write_sector)(BlkDev* self, abi::IoRing& ring, uint64_t sector, const char* in_buf, size_t len) = nullptr;
     bool (*io_direct_batch)(BlkDev* self, abi::IoRing& ring, const DirectReq* reqs, size_t count) = nullptr;
     bool (*io_direct_sg)(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector, const SgSeg* segs, size_t seg_count) = nullptr;
+    // Optional: submit multiple multi-segment SG requests in one hardware doorbell.
+    bool (*io_direct_sg_batch)(BlkDev* self, abi::IoRing& ring, const SgBatchReq* reqs, size_t count) = nullptr;
+    // Optional: zero-copy passthrough directly on a client SHM buffer (used by IPC proxy and LVM2).
+    bool (*io_direct_shm)(BlkDev* self, abi::IoRing& ring, bool is_write, uint64_t sector,
+                          uint32_t shm_id, uint32_t shm_offset, uint32_t byte_len) = nullptr;
     // Optional: the drive writes its own cache to the medium.
     bool (*sync)(BlkDev* self, abi::IoRing& ring) = nullptr;
     // Optional: discard (TRIM/UNMAP/Deallocate) `count` logical sectors starting at `sector`.
@@ -104,6 +120,16 @@ struct DmaMem {
 
 inline void blk_mb() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
+inline void cpu_relax() {
+#if defined(__x86_64__) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#else
+    asm volatile("" ::: "memory");
+#endif
+}
+
 // Limit of one request: a drive may take 10 to 15 s to spin up, and the clients of a server wait 30 s in all.
 constexpr uint32_t kIoTimeoutMs = 20000;
 
@@ -126,13 +152,20 @@ private:
 
 // Waits until done() is true, at most ms by the clock. ack() clears the interrupt at the device: before a look, so that
 // what completes later raises a new one, and once at the end.
+// Uses adaptive hybrid polling (like Linux blk-mq/NVMe poll): spins briefly with cpu_relax() for fast SSD/virtio
+// completions to avoid kIrqWait context-switch latency, and backs off automatically on slow devices.
 template <class Done, class Ack>
 bool wait_done(abi::IoRing& ring, IrqLine* irq, uint32_t ms, Done done, Ack ack) {
-    for (uint32_t i = 0; i < 64u; ++i) {
-        if (!done()) continue;
-        ack();
-        return true;
+    const uint32_t spins = irq ? irq->poll_budget : 64u;
+    for (uint32_t i = 0; i < spins; ++i) {
+        if (done()) {
+            ack();
+            if (irq && irq->poll_budget < 8192u) irq->poll_budget += 256u;
+            return true;
+        }
+        cpu_relax();
     }
+    if (irq && irq->poll_budget > 64u) irq->poll_budget >>= 1;
     const abi::Sqe yield = usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0);
     Deadline limit(ring, ms);
     for (;;) {

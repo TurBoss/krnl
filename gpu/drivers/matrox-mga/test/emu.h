@@ -15,6 +15,8 @@
 #include <string>
 #include <vector>
 
+#include "drivers/common/test/ddc_eeprom.h"
+
 namespace emu {
 
 struct Color {
@@ -159,7 +161,10 @@ struct Card {
     }
 
     // --- destinations ---
-    uint32_t cpp() const { return (R(0x1c04) & 3) == 1 ? 2 : 4; }
+    uint32_t cpp() const { // MACCESS pwidth: PW8, PW16, PW32, PW24
+        static constexpr uint32_t kBytes[] = {1, 2, 4, 3};
+        return kBytes[R(0x1c04) & 3];
+    }
     int64_t origin() const { return chip == kStorm ? int64_t{R(0x1c94)} * cpp() : R(0x2cb8) & ~3u; }
     bool clipped(int x, int y) const {
         const int64_t row = int64_t{y} * R(0x1c8c) + (chip == kStorm ? R(0x1c94) : 0);
@@ -541,6 +546,205 @@ struct Card {
                 shade(x, y, f);
             }
     }
+};
+
+// What the pixel PLL of a G200 family chip makes of M, N and P: the output and VCO in Hz, false for values the chip does
+// not take. The G200 from its manual (4.7.8), the server chips from the searches of Linux mgag200, the only source.
+struct PllOut {
+    bool ok = false;
+    double hz = 0, vco = 0, vco_min = 0, vco_max = 0;
+};
+inline PllOut pll_decode(fb::mga::MgaPll pll, uint8_t mr, uint8_t nr, uint8_t pr, uint32_t ref_khz) {
+    using fb::mga::MgaPll;
+    PllOut o;
+    auto set = [&o](double ref, double mul, double div, double post, double lo, double hi, bool valid) {
+        o.ok = valid && div > 0 && post > 0, o.vco = ref * mul / div, o.hz = o.vco / post, o.vco_min = lo, o.vco_max = hi;
+    };
+    switch (pll) {
+    case MgaPll::kG200: {
+        const uint32_t p = pr & 7, s = pr >> 3 & 3, vco = static_cast<uint32_t>(uint64_t{ref_khz} * (nr + 1u) / (mr + 1u));
+        const uint32_t band = vco < 100000 ? 0 : vco < 140000 ? 1 : vco < 180000 ? 2 : 3;
+        set(ref_khz * 1e3, nr + 1, mr + 1, p + 1, 50e6, 250e6, mr >= 1 && mr <= 6 && nr >= 7 && nr <= 127 && (p == 0 || p == 1 || p == 3 || p == 7) && s == band && !(pr & 0xe0));
+        break;
+    }
+    case MgaPll::kSe00: set(25e6, nr + 1 + ((mr & 0x80) << 1), (mr & 0x1f) + 1, (pr & 7) + 1, 160e6, 320e6, !(mr & 0x60) && !(pr & 0xf8)); break;
+    case MgaPll::kSe04: set(25e6, nr + 1, (mr & 0x1f) + 1, ((pr & 15) + 1) * 2.0, 800e6, 1600e6, (mr & 0xe0) == 0x80); break; // a divider by 2 after P
+    case MgaPll::kWb: {
+        const uint32_t n = (nr | (mr & 0x80) << 1 | (pr & 0xc0) << 3) + 1;
+        set(48e6, n, (mr & 0x7f) + 1, (pr & 0x3f) + 1, 150e6, 550e6, !(mr & 0x70) && !(pr & 0x38));
+        break;
+    }
+    case MgaPll::kEw3: {
+        const uint32_t n = nr | (mr & 0x80) << 1 | (pr & 0xc0) << 3, p1 = pr & 7, p2 = pr >> 3 & 7;
+        set(25e6, n, mr & 0x7f, p1 * p2, 400e6, 800e6, p1 && p2);
+        break;
+    }
+    case MgaPll::kEv: set(50e6, nr + 1, (mr & 0x7f) + 1, (pr & 0x3f) + 1, 150e6, 550e6, !(mr & 0x70) && !(pr & 0x30)); break;
+    case MgaPll::kEh: set(33333e3, nr + 1 + ((mr & 0x80) << 1), (mr & 0x1f) + 1, (pr & 0x1f) + 1, 400e6, 800e6, !(mr & 0x60) && !(pr & 0xf0)); break;
+    case MgaPll::kEh3: set(25e6, nr, 1, mr, 1500e6, 3000e6, !pr); break; // VCO reference * N, divided by M
+    case MgaPll::kEh5: {
+        const uint32_t a = (nr & 15) + 1, b = (nr >> 4) + 1;
+        set(25e6, mr | (pr & 1) << 8, 1, 4.0 * a * b, 2500e6, 10000e6, b <= a && a <= 8 && !(pr & 0xfe));
+        break;
+    }
+    case MgaPll::kEr: {
+        const uint32_t r = pr & 7, o5 = mr >> 3;
+        set(48e6, nr + 1, r + 1, (1u << (mr & 3)) * (o5 + 1), 1056e6, 1488e6, (pr >> 3) == r && !(mr & 4) && o5 >= 5);
+        break;
+    }
+    }
+    return o;
+}
+
+// The display of the G200 server chips and of the G200 for the server driver: VGA and extension registers, the DAC
+// with its PLL and palette, the BMC that reads the screen, the DDC monitor and video memory that repeats past its size.
+// It reports changes of the display while the sequencer runs or the BMC scans, and keeps the last PLL setting.
+struct Display {
+    Card card; // the drawing engine, card.vram is the memory
+    fb::mga::MgaPll pll = fb::mga::MgaPll::kSe00;
+    bool sync_bmc = false, aliasing = true;
+    uint8_t ddc_sda = 1, ddc_scl = 2;
+    uint32_t rev = 0, bar_bytes = 0;
+    uint8_t seq[8] = {}, gfx[16] = {}, crtc[64] = {}, ecrt[64] = {}, dac[256] = {}, misc = 0, palmask = 0;
+    uint8_t seq_i = 0, gfx_i = 0, crtc_i = 0, ecrt_i = 0, dac_i = 0, bytes[0x4000] = {};
+    uint8_t pal[768] = {};
+    uint32_t pal_at = 0, status_reads = 0, vcount = 0, memctl = 0, tagfifo_pulses = 0;
+    DdcSlave ddc;
+    // BMC: scans until remfreqmsk, then finishes its line (remhsyncsts 0) and frame (remvsyncsts 1)
+    enum { kScanning, kAsked, kLineDone, kStopped } bmc = kScanning;
+    uint32_t bmc_reads = 0, bmc_restarts = 0, spare_touched = 0;
+    uint32_t pll_writes = 0, pll_writes_running = 0, display_writes_scanning = 0;
+    uint8_t pll_regs[3] = {}; // m, n, p as written last
+    std::vector<std::string> events;
+    std::function<void(const std::string&)> error;
+
+    void fail(const std::string& s) { error(s); }
+    bool sequencer_runs() const { return seq[0] & 2; }
+    bool pll_drives_display() const { // the G200 and G200SE have three sets, clksel 3 takes set C
+        using fb::mga::MgaPll;
+        return (pll != MgaPll::kG200 && pll != MgaPll::kSe00 && pll != MgaPll::kSe04) || (misc & 0x0c) == 0x0c;
+    }
+    bool bmc_reads_screen() const { return sync_bmc && bmc != kStopped; }
+    void changed(const char* what) { // a register that shapes the picture
+        if (bmc_reads_screen()) ++display_writes_scanning, fail(std::string(what) + " written while the BMC scans");
+    }
+    uint32_t pll_index(int i) const { // m, n, p
+        using fb::mga::MgaPll;
+        static constexpr uint8_t kG200[] = {0x4c, 0x4d, 0x4e}, kNmP[] = {0xb7, 0xb6, 0xb8}, kMnP[] = {0xb6, 0xb7, 0xb8};
+        if (pll == MgaPll::kG200 || pll == MgaPll::kSe00 || pll == MgaPll::kSe04) return kG200[i];
+        return pll == MgaPll::kWb || pll == MgaPll::kEw3 || pll == MgaPll::kEr ? kNmP[i] : kMnP[i];
+    }
+    bool bmc_answers = true;
+    uint8_t spare() {
+        ++bmc_reads;
+        if (!bmc_answers) return static_cast<uint8_t>((dac[0] & 0x80) | 1);
+        if (bmc == kAsked && bmc_reads > 3) bmc = kLineDone, bmc_reads = 0;
+        else if (bmc == kLineDone && bmc_reads > 5) bmc = kStopped;
+        const uint8_t hsync = bmc == kScanning || bmc == kAsked ? 1 : 0, vsync = bmc == kStopped ? 2 : 0;
+        return static_cast<uint8_t>((dac[0] & 0x80) | vsync | hsync);
+    }
+    uint8_t dac_read(uint8_t i) {
+        if (i == 0x00) return spare();
+        if (i == 0x2b) { // GPIO lines: an output at 1 in XGENIOCTRL pulls its line low; the monitor holds SDA
+            uint8_t v = static_cast<uint8_t>(dac[0x2b] & ~(ddc_sda | ddc_scl));
+            if (!(dac[0x2a] & ddc_sda) && ddc.line_sda()) v |= ddc_sda;
+            if (!(dac[0x2a] & ddc_scl)) v |= ddc_scl;
+            return v;
+        }
+        if (i == 0x4f) return 0x40; // the G200 PLL locked
+        return dac[i];
+    }
+    void dac_write(uint8_t i, uint8_t v) {
+        if (i == 0x00 || i == 0x31) {
+            if (!sync_bmc) ++spare_touched, fail("BMC registers of a chip without the handshake");
+            if (i == 0x00) {
+                if ((v & 0x80) && !(dac[0] & 0x80)) bmc = kAsked, bmc_reads = 0, events.push_back("bmc stop");
+                if (!(v & 0x80) && (dac[0] & 0x80)) events.push_back("bmc start"), bmc = kScanning;
+            } else if ((dac[0x31] & 0x08) && !(v & 0x08)) {
+                ++bmc_restarts, events.push_back("bmc rstlvl2");
+            }
+        }
+        for (int k = 0; k < 3; ++k)
+            if (i == pll_index(k)) {
+                ++pll_writes;
+                if (sequencer_runs() && pll_drives_display()) ++pll_writes_running, fail("pixel PLL written while the sequencer runs");
+                changed("pixel PLL");
+                pll_regs[k] = v;
+            }
+        dac[i] = v;
+        if (i == 0x2a || i == 0x2b) ddc.update(!(dac[0x2a] & ddc_scl), !(dac[0x2a] & ddc_sda));
+    }
+    uint8_t r8(uint32_t off) {
+        switch (off) {
+        case 0x1fc5: return seq[seq_i & 7];
+        case 0x1fcf: return gfx[gfx_i & 15];
+        case 0x1fd5: return crtc[crtc_i & 63];
+        case 0x1fdf: return ecrt[ecrt_i & 63];
+        case 0x1fcc: return misc;
+        case 0x3c0a: return dac_read(dac_i);
+        case 0x1e16: return 0; // the drawing engine idle
+        case 0x1e20: return static_cast<uint8_t>(sequencer_runs() ? vcount += 2 : vcount);
+        default: return bytes[off & 0x3fff];
+        }
+    }
+    void w8(uint32_t off, uint8_t v) {
+        switch (off) {
+        case 0x1fc4: seq_i = v; break;
+        case 0x1fc5:
+            if ((seq_i & 7) == 0 && (v & 2) && !(seq[0] & 2)) events.push_back("sequencer on");
+            if ((seq_i & 7) == 0 && (seq[0] & 2) && !(v & 2)) events.push_back("sequencer off");
+            seq[seq_i & 7] = v;
+            break;
+        case 0x1fce: gfx_i = v; break;
+        case 0x1fcf: gfx[gfx_i & 15] = v; break;
+        case 0x1fd4: crtc_i = v; break;
+        case 0x1fd5:
+            if ((crtc_i & 63) <= 0x18 && (crtc_i & 63) != 0x0c && (crtc_i & 63) != 0x0d && crtc[crtc_i & 63] != v) changed("CRTC timing");
+            crtc[crtc_i & 63] = v;
+            break;
+        case 0x1fde: ecrt_i = v; break;
+        case 0x1fdf:
+            if (((ecrt_i & 63) == 1 || (ecrt_i & 63) == 2) && (ecrt[ecrt_i & 63] ^ v) & ~0x30) changed("CRTCEXT timing");
+            ecrt[ecrt_i & 63] = v;
+            break;
+        case 0x1fc2:
+            if ((misc ^ v) & 0xcc) changed("MISC clock and syncs");
+            misc = v;
+            break;
+        case 0x3c00: dac_i = v, pal_at = v * 3u; break;
+        case 0x3c01: pal[pal_at++ % 768] = v; break;
+        case 0x3c02: palmask = v; break;
+        case 0x3c0a: dac_write(dac_i, v); break;
+        default: bytes[off & 0x3fff] = v; break;
+        }
+    }
+    uint32_t r32(uint32_t off) {
+        if (off == 0x1e14) return card.read(off) | ((++status_reads >> 2 & 1) << 3); // vsyncsts toggles
+        if (off == 0x1e24) return rev;
+        if (off == 0x2e08) return memctl;
+        return card.read(off);
+    }
+    void w32(uint32_t off, uint32_t v) {
+        if (off == 0x2e08) {
+            if ((memctl & 0x00200000u) && !(v & 0x00200000u)) ++tagfifo_pulses;
+            memctl = v;
+            return;
+        }
+        card.write(off, v);
+    }
+    // Video memory through the aperture: bar_bytes of it, the memory repeats or reads as 0xffff past its size
+    uint16_t vr16(size_t off) const {
+        if (off >= bar_bytes) return 0xffff;
+        if (off + 2 > card.vram.size() && !aliasing) return 0xffff;
+        uint16_t v;
+        memcpy(&v, &card.vram[off % card.vram.size()], 2);
+        return v;
+    }
+    void vw16(size_t off, uint16_t v) {
+        if (off >= bar_bytes || (off + 2 > card.vram.size() && !aliasing)) return;
+        memcpy(&card.vram[off % card.vram.size()], &v, 2);
+    }
+    PllOut clock(uint32_t ref_khz = 27050) const { return pll_decode(pll, pll_regs[0], pll_regs[1], pll_regs[2], ref_khz); }
 };
 
 } // namespace emu

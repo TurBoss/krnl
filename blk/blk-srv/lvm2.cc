@@ -843,10 +843,18 @@ bool map_leg_sector(const LvmDev& lv, uint32_t leg_index, uint64_t leg_lba,
     return false;
 }
 
-constexpr size_t kRaidXorBuf = 1024u;
+constexpr size_t kRaidXorBuf = 4096u;
 
 void xor_bytes(uint8_t* dst, const uint8_t* src, size_t len) {
-    for (size_t i = 0; i < len; ++i) dst[i] ^= src[i];
+    size_t i = 0;
+    if (((reinterpret_cast<uintptr_t>(dst) | reinterpret_cast<uintptr_t>(src)) & 7u) == 0) {
+        auto* d64 = reinterpret_cast<uint64_t*>(dst);
+        const auto* s64 = reinterpret_cast<const uint64_t*>(src);
+        const size_t words = len >> 3;
+        for (size_t w = 0; w < words; ++w) d64[w] ^= s64[w];
+        i = words << 3;
+    }
+    for (; i < len; ++i) dst[i] ^= src[i];
 }
 
 uint32_t raid5_parity_disk(Raid5Layout layout, uint32_t n_disks, uint64_t stripe_row) {
@@ -1058,6 +1066,228 @@ bool lvm_write_sector(BlkDev* self, abi::IoRing& ring, uint64_t sector, const ch
                        const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(in_buf)), len);
 }
 
+size_t slice_sg(const SgSeg* src, size_t src_n, size_t byte_off, size_t byte_len, SgSeg* dst, size_t max_dst) {
+    size_t out_n = 0;
+    size_t pos = 0;
+    size_t rem = byte_len;
+    for (size_t i = 0; i < src_n && rem > 0; ++i) {
+        const size_t seg_end = pos + src[i].byte_len;
+        if (seg_end > byte_off) {
+            const size_t in_seg = (byte_off > pos) ? (byte_off - pos) : 0u;
+            const size_t avail = src[i].byte_len - in_seg;
+            const size_t take = (rem < avail) ? rem : avail;
+            if (out_n >= max_dst) return 0;
+            dst[out_n++] = SgSeg{src[i].phys_addr + in_seg, static_cast<uint32_t>(take)};
+            rem -= take;
+        }
+        pos = seg_end;
+    }
+    return rem == 0 ? out_n : 0u;
+}
+
+bool pv_direct_sg(abi::IoRing& ring, const PvSource& pv, bool write, uint64_t pv_sec512,
+                  const SgSeg* segs, size_t seg_n, size_t total_bytes) {
+    if (!pv.dev || !pv.dev->io_direct_sg || (write && !pv.dev->write_sector)) return false;
+    const uint32_t ss = pv_sector_size(pv);
+    const uint64_t byte_off = pv_sec512 * kLvmSectorSize;
+    const uint64_t total_pv_bytes = pv.sector_count * ss;
+    if ((byte_off & (ss - 1u)) != 0 || (total_bytes & (ss - 1u)) != 0) return false;
+    if (byte_off > total_pv_bytes || total_bytes > total_pv_bytes - byte_off) return false;
+    if (pv.dev->dma32) {
+        for (size_t i = 0; i < seg_n; ++i) {
+            if (segs[i].phys_addr + segs[i].byte_len > kDma32) return false;
+        }
+    }
+    return pv.dev->io_direct_sg(pv.dev, ring, write, pv.start_lba + byte_off / ss, segs, seg_n);
+}
+
+bool pv_direct_shm(abi::IoRing& ring, const PvSource& pv, bool write, uint64_t pv_sec512,
+                   uint32_t shm_id, uint32_t shm_off, uint32_t byte_len) {
+    if (!pv.dev || !pv.dev->io_direct_shm || (write && !pv.dev->write_sector)) return false;
+    const uint32_t ss = pv_sector_size(pv);
+    const uint64_t byte_off = pv_sec512 * kLvmSectorSize;
+    const uint64_t total_pv_bytes = pv.sector_count * ss;
+    if ((byte_off & (ss - 1u)) != 0 || (byte_len & (ss - 1u)) != 0) return false;
+    if (byte_off > total_pv_bytes || byte_len > total_pv_bytes - byte_off) return false;
+    return pv.dev->io_direct_shm(pv.dev, ring, write, pv.start_lba + byte_off / ss, shm_id, shm_off, byte_len);
+}
+
+bool lvm_io_direct_sg(BlkDev* self, abi::IoRing& ring, bool write, uint64_t sector,
+                      const SgSeg* segs, size_t seg_count) {
+    auto* lv = reinterpret_cast<LvmDev*>(self);
+    if (!segs || seg_count == 0 || sector >= lv->dev.sectors) return false;
+    size_t len = 0;
+    for (size_t i = 0; i < seg_count; ++i) len += segs[i].byte_len;
+    if (len == 0 || (len & (kLvmSectorSize - 1u)) != 0) return false;
+    if (len > (lv->dev.sectors - sector) * kLvmSectorSize) return false;
+
+    SgSeg sub[16]{};
+    size_t done = 0;
+    while (done < len) {
+        const uint64_t lba = sector + done / kLvmSectorSize;
+        const uint64_t le  = lba / lv->extent_size;
+        const Segment* seg = find_segment(*lv, le);
+        if (!seg || seg->leg_cnt == 0 || seg->type == SegType::Raid5) return false;
+
+        const uint64_t seg_start_lba = seg->start_extent * lv->extent_size;
+        const uint64_t seg_end_lba   = (seg->start_extent + seg->extent_count) * lv->extent_size;
+        const uint64_t seg_lba       = lba - seg_start_lba;
+        const uint64_t seg_rem_secs  = seg_end_lba - lba;
+
+        if (seg->type == SegType::Linear) {
+            uint32_t pv_idx = kMissingPv;
+            uint64_t pv_sec = 0, run_secs = 0;
+            if (!map_leg_sector(*lv, seg->leg_off, seg_lba, pv_idx, pv_sec, run_secs)) return false;
+            const uint64_t take_secs = run_secs < seg_rem_secs ? run_secs : seg_rem_secs;
+            const size_t chunk = (len - done) < take_secs * kLvmSectorSize
+                ? (len - done) : static_cast<size_t>(take_secs * kLvmSectorSize);
+            const size_t sub_n = slice_sg(segs, seg_count, done, chunk, sub, 16u);
+            if (!sub_n || !pv_direct_sg(ring, lv->pvs[pv_idx].src, write, pv_sec, sub, sub_n, chunk)) return false;
+            done += chunk;
+        } else if (seg->type == SegType::Striped || seg->type == SegType::Raid0) {
+            const uint64_t sc = seg->stripe_count, ss = seg->stripe_size;
+            if (sc == 0 || ss == 0 || sc > seg->leg_cnt) return false;
+            const uint64_t stripe_num = seg_lba / ss;
+            const uint64_t in_stripe  = seg_lba % ss;
+            const uint32_t stripe_idx = static_cast<uint32_t>(stripe_num % sc);
+            const uint64_t leg_lba    = (stripe_num / sc) * ss + in_stripe;
+            uint32_t pv_idx = kMissingPv;
+            uint64_t pv_sec = 0, run_secs = 0;
+            if (!map_leg_sector(*lv, seg->leg_off + stripe_idx, leg_lba, pv_idx, pv_sec, run_secs)) return false;
+            uint64_t take_secs = ss - in_stripe;
+            if (run_secs < take_secs) take_secs = run_secs;
+            if (seg_rem_secs < take_secs) take_secs = seg_rem_secs;
+            const size_t chunk = (len - done) < take_secs * kLvmSectorSize
+                ? (len - done) : static_cast<size_t>(take_secs * kLvmSectorSize);
+            const size_t sub_n = slice_sg(segs, seg_count, done, chunk, sub, 16u);
+            if (!sub_n || !pv_direct_sg(ring, lv->pvs[pv_idx].src, write, pv_sec, sub, sub_n, chunk)) return false;
+            done += chunk;
+        } else if (seg->type == SegType::Raid1) {
+            const uint64_t in_ext = seg_lba % lv->extent_size;
+            uint64_t take_secs = lv->extent_size - in_ext;
+            if (seg_rem_secs < take_secs) take_secs = seg_rem_secs;
+            const size_t chunk = (len - done) < take_secs * kLvmSectorSize
+                ? (len - done) : static_cast<size_t>(take_secs * kLvmSectorSize);
+            const size_t sub_n = slice_sg(segs, seg_count, done, chunk, sub, 16u);
+            if (!sub_n) return false;
+            if (!write) {
+                bool ok = false;
+                for (uint32_t i = 0; i < seg->leg_cnt; ++i) {
+                    uint32_t pv_idx = kMissingPv;
+                    uint64_t pv_sec = 0, run_secs = 0;
+                    if (map_leg_sector(*lv, seg->leg_off + i, seg_lba, pv_idx, pv_sec, run_secs) &&
+                        run_secs * kLvmSectorSize >= chunk &&
+                        pv_direct_sg(ring, lv->pvs[pv_idx].src, false, pv_sec, sub, sub_n, chunk)) {
+                        ok = true;
+                        break;
+                    }
+                }
+                if (!ok) return false;
+            } else {
+                uint32_t written = 0;
+                for (uint32_t i = 0; i < seg->leg_cnt; ++i) {
+                    uint32_t pv_idx = kMissingPv;
+                    uint64_t pv_sec = 0, run_secs = 0;
+                    if (map_leg_sector(*lv, seg->leg_off + i, seg_lba, pv_idx, pv_sec, run_secs) &&
+                        run_secs * kLvmSectorSize >= chunk &&
+                        pv_direct_sg(ring, lv->pvs[pv_idx].src, true, pv_sec, sub, sub_n, chunk)) {
+                        ++written;
+                    }
+                }
+                if (written == 0) return false;
+            }
+            done += chunk;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool lvm_io_direct_shm(BlkDev* self, abi::IoRing& ring, bool write, uint64_t sector,
+                       uint32_t shm_id, uint32_t shm_offset, uint32_t byte_len) {
+    auto* lv = reinterpret_cast<LvmDev*>(self);
+    if (!shm_id || !byte_len || (byte_len & (kLvmSectorSize - 1u)) != 0 || sector >= lv->dev.sectors) return false;
+    if (byte_len > (lv->dev.sectors - sector) * kLvmSectorSize) return false;
+
+    uint32_t done = 0;
+    while (done < byte_len) {
+        const uint64_t lba = sector + done / kLvmSectorSize;
+        const uint64_t le  = lba / lv->extent_size;
+        const Segment* seg = find_segment(*lv, le);
+        if (!seg || seg->leg_cnt == 0 || seg->type == SegType::Raid5) return false;
+
+        const uint64_t seg_start_lba = seg->start_extent * lv->extent_size;
+        const uint64_t seg_end_lba   = (seg->start_extent + seg->extent_count) * lv->extent_size;
+        const uint64_t seg_lba       = lba - seg_start_lba;
+        const uint64_t seg_rem_secs  = seg_end_lba - lba;
+
+        if (seg->type == SegType::Linear) {
+            uint32_t pv_idx = kMissingPv;
+            uint64_t pv_sec = 0, run_secs = 0;
+            if (!map_leg_sector(*lv, seg->leg_off, seg_lba, pv_idx, pv_sec, run_secs)) return false;
+            const uint64_t take_secs = run_secs < seg_rem_secs ? run_secs : seg_rem_secs;
+            const uint32_t chunk = (byte_len - done) < take_secs * kLvmSectorSize
+                ? (byte_len - done) : static_cast<uint32_t>(take_secs * kLvmSectorSize);
+            if (!pv_direct_shm(ring, lv->pvs[pv_idx].src, write, pv_sec, shm_id, shm_offset + done, chunk)) return false;
+            done += chunk;
+        } else if (seg->type == SegType::Striped || seg->type == SegType::Raid0) {
+            const uint64_t sc = seg->stripe_count, ss = seg->stripe_size;
+            if (sc == 0 || ss == 0 || sc > seg->leg_cnt) return false;
+            const uint64_t stripe_num = seg_lba / ss;
+            const uint64_t in_stripe  = seg_lba % ss;
+            const uint32_t stripe_idx = static_cast<uint32_t>(stripe_num % sc);
+            const uint64_t leg_lba    = (stripe_num / sc) * ss + in_stripe;
+            uint32_t pv_idx = kMissingPv;
+            uint64_t pv_sec = 0, run_secs = 0;
+            if (!map_leg_sector(*lv, seg->leg_off + stripe_idx, leg_lba, pv_idx, pv_sec, run_secs)) return false;
+            uint64_t take_secs = ss - in_stripe;
+            if (run_secs < take_secs) take_secs = run_secs;
+            if (seg_rem_secs < take_secs) take_secs = seg_rem_secs;
+            const uint32_t chunk = (byte_len - done) < take_secs * kLvmSectorSize
+                ? (byte_len - done) : static_cast<uint32_t>(take_secs * kLvmSectorSize);
+            if (!pv_direct_shm(ring, lv->pvs[pv_idx].src, write, pv_sec, shm_id, shm_offset + done, chunk)) return false;
+            done += chunk;
+        } else if (seg->type == SegType::Raid1) {
+            const uint64_t in_ext = seg_lba % lv->extent_size;
+            uint64_t take_secs = lv->extent_size - in_ext;
+            if (seg_rem_secs < take_secs) take_secs = seg_rem_secs;
+            const uint32_t chunk = (byte_len - done) < take_secs * kLvmSectorSize
+                ? (byte_len - done) : static_cast<uint32_t>(take_secs * kLvmSectorSize);
+            if (!write) {
+                bool ok = false;
+                for (uint32_t i = 0; i < seg->leg_cnt; ++i) {
+                    uint32_t pv_idx = kMissingPv;
+                    uint64_t pv_sec = 0, run_secs = 0;
+                    if (map_leg_sector(*lv, seg->leg_off + i, seg_lba, pv_idx, pv_sec, run_secs) &&
+                        run_secs * kLvmSectorSize >= chunk &&
+                        pv_direct_shm(ring, lv->pvs[pv_idx].src, false, pv_sec, shm_id, shm_offset + done, chunk)) {
+                        ok = true;
+                        break;
+                    }
+                }
+                if (!ok) return false;
+            } else {
+                uint32_t written = 0;
+                for (uint32_t i = 0; i < seg->leg_cnt; ++i) {
+                    uint32_t pv_idx = kMissingPv;
+                    uint64_t pv_sec = 0, run_secs = 0;
+                    if (map_leg_sector(*lv, seg->leg_off + i, seg_lba, pv_idx, pv_sec, run_secs) &&
+                        run_secs * kLvmSectorSize >= chunk &&
+                        pv_direct_shm(ring, lv->pvs[pv_idx].src, true, pv_sec, shm_id, shm_offset + done, chunk)) {
+                        ++written;
+                    }
+                }
+                if (written == 0) return false;
+            }
+            done += chunk;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool lvm_sync(BlkDev* self, abi::IoRing& ring) {
     auto* lv = reinterpret_cast<LvmDev*>(self);
     bool ok = true;
@@ -1266,12 +1496,32 @@ LvmDev* assemble_lv(const ParsedVg& vg, const ParsedLv& plv, const usr::Vec<Disc
         return nullptr;
     }
 
+    bool has_raid5 = false;
+    for (size_t i = 0; i < lv->segs.size(); ++i) {
+        if (lv->segs[i].type == SegType::Raid5) has_raid5 = true;
+    }
+    bool all_pvs_sg = !has_raid5;
+    bool all_pvs_shm = !has_raid5;
+    bool any_pv_dma32 = false;
+    bool any_pv_present = false;
+    for (size_t i = 0; i < lv->pvs.size(); ++i) {
+        if (!lv->pvs[i].present || !lv->pvs[i].src.dev) continue;
+        any_pv_present = true;
+        if (!lv->pvs[i].src.dev->io_direct_sg) all_pvs_sg = false;
+        if (!lv->pvs[i].src.dev->io_direct_shm) all_pvs_shm = false;
+        if (lv->pvs[i].src.dev->dma32) any_pv_dma32 = true;
+    }
+
     lv->dev.name           = lv->name_buf;
     lv->dev.sector_size    = kLvmSectorSize;
-    lv->dev.max_copy_bytes = 4096u;
+    lv->dev.max_copy_bytes = 65536u;
+    lv->dev.max_dma_bytes  = 65536u;
+    lv->dev.dma32          = any_pv_dma32;
     lv->dev.sectors        = total_extents * lv->extent_size;
     lv->dev.read_sector    = lvm_read_sector;
     lv->dev.write_sector   = any_writable ? lvm_write_sector : nullptr;
+    lv->dev.io_direct_sg   = (any_pv_present && all_pvs_sg) ? lvm_io_direct_sg : nullptr;
+    lv->dev.io_direct_shm  = (any_pv_present && all_pvs_shm) ? lvm_io_direct_shm : nullptr;
     lv->dev.sync           = lvm_sync;
     lv->dev.release        = lvm_release;
     return lv;

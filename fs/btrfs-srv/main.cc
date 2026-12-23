@@ -57,7 +57,11 @@ constexpr uint8_t  kExtentPrealloc     = 2u;
 
 constexpr uint8_t  kFtDir              = 2u;
 
-constexpr size_t   kBlkShmSize         = 16384u;
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)
+constexpr size_t   kBlkShmSize         = 262144u;
+#else
+constexpr size_t   kBlkShmSize         = 65536u;
+#endif
 constexpr size_t   kNodeCacheSlots     = 16u;
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
