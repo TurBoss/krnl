@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "display.h"
+#include "drivers/intel-common/gmbus.h"
 #include "drivers/intel-common/render.h"
 #include "core/mem.h"
 
@@ -44,7 +45,7 @@ bool detect_dp(Device& d, Output& o) {
 
 bool detect_tmds(Device& d, Output& o) {
     gpu::Vec<uint8_t> raw;
-    if (!gmbus_edid(d, o.port->ddc, raw) || !parse_edid(o, raw) || !o.edid.digital) return false;
+    if (!intel::gmbus_edid(d, intel::kGmbusPch, o.port->ddc, raw) || !parse_edid(o, raw) || !o.edid.digital) return false;
     o.type = o.edid.hdmi ? OutType::kHdmi : OutType::kDvi;
     o.max_clock = o.edid.hdmi ? kHdmiMaxTmds : kDviMaxTmds;
     d.log("display: TMDS sink on port ", o.port->port, o.edid.hdmi ? " HDMI" : " DVI");

@@ -123,9 +123,6 @@ bool dpcd_write(Device& d, const PortInfo& p, uint32_t addr, const uint8_t* buf,
 bool aux_edid(Device& d, const PortInfo& p, gpu::Vec<uint8_t>& out);
 bool dp_link_train(Device& d, Output& o, uint32_t trans);
 
-// gmbus.cc
-bool gmbus_edid(Device& d, uint32_t pin, gpu::Vec<uint8_t>& out);
-
 // modeset.cc
 bool modeset(Device& d, Output& o, const ModeTiming& m);
 void modeset_off(Device& d);
