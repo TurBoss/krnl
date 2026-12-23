@@ -230,6 +230,12 @@ test_arch() {
         done
     fi
 
+    if [[ $arch == x86 ]] && ! grep -Fq '[vmtest] vm86 PASS' <<<"${out}"; then
+        echo "FAIL (${arch}): the VM86 guest did not run"
+        grep -F '[vmtest]' <<<"${out}" || true
+        exit 1
+    fi
+
     if [[ "${arch}" == "riscv64" || "${arch}" == "riscv32" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
         if ! grep -Eq "\[sh\] Welcome to krnl planB ext2!" <<<"${out}"; then
             echo "FAIL (${arch}): missing sh cat /ext2/etc/motd output"

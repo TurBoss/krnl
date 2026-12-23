@@ -683,7 +683,7 @@ TESTS_RIVR_TOOLS :=
 endif
 
 ifneq ($(filter x86 x86_64,$(ARCH)),)
-EXT2_CXX_TOOLS += acpi cpupower powerstat
+EXT2_CXX_TOOLS += acpi cpupower powerstat vrtl
 endif
 
 EXT2_TOOLS := $(if $(RIVR_TARGET),$(RIVR_TOOLS) $(KRNL_RIVR_TOOLS) $(TESTS_RIVR_TOOLS)) $(EXT2_CXX_TOOLS)
@@ -2183,6 +2183,14 @@ $(SYSINFO_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_sysinfo.elf
 
 $(USER_DIR)/ext2_wg.elf: $(wildcard include/crypto/*.h)
 $(USER_DIR)/ext2_wg.elf: private USER_CXXFLAGS += -Iinclude/libc
+
+VRTL_OBJS := $(patsubst user/vrtl/%.cc,$(USER_DIR)/vrtl/%.o,$(wildcard user/vrtl/*.cc))
+$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h) $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+
+$(USER_DIR)/ext2_vrtl.elf: $(VRTL_OBJS) $(LIBC_LIB) $(USER_LD)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(VRTL_OBJS) $(LIBC_LIB)
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
