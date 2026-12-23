@@ -108,6 +108,9 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - GMBUS pins: `gmbus_pins_dg1` (`D/intel_gmbus.c:127-132`).
   - AUX channel: `default_aux_ch` (`D/intel_dp_aux.c:855-864`).
   - Power well indices equal the port number (`D/intel_display_regs.h:2426-2449`).
+  - Shared with the Gen8-11 driver in `intel-common`: GMBUS EDID reads (`gmbus.h`, GMBUS0 address as parameter),
+    the AUX channel with DPCD access and EDID over AUX (`dp_aux.h`, `AuxCh` with the platform's send bits), and DP
+    rate, M/N and link training (`dp_link.h`, a platform port for PHY levels, lanes, `DP_TP_CTL` and the pattern).
 - **Output detection** (`display.cc`):
   1. Enable the port's AUX power well and read DPCD 0x000-0x00f. A non-zero revision and link rate mean
      a DP sink; its EDID is read over I2C-over-AUX.
