@@ -12,21 +12,60 @@
 /*
  * Entered by Linux bzImage bootloader (PXELINUX, SYSLINUX, iPXE, GRUB, QEMU -kernel)
  * in 32-bit flat protected mode with paging disabled, IF=0, and %esi = boot_params.
+ * The image can be loaded at any address below 4 GiB.
  */
 bzimage_entry_32:
     cli
     cld
-    movl %eax, %edx                     /* preserve multiboot magic (0x2BADB002 if from bzimage_setup.S) */
-    movl %ebx, %ecx                     /* preserve multiboot info pa */
-    movl %esi, %ebp                     /* preserve Linux boot_params pa */
 
-    /* Save boot args in temporary registers across .bss zero & PT build (use stack? no, use top of bz_meta? no, use %esp/%edx? use .data!) */
-    movl %edx, bz_saved_eax
-    movl %ecx, bz_saved_ebx
-    movl %ebp, bz_saved_esi
+    /* No protocol provides a stack: borrow one word of low RAM to read %eip. */
+    movl 0xffc, %edi
+    movl $0x1000, %esp
+    call .Lbase
+.Lbase:
+    popl %ebp
+    movl %edi, 0xffc
+    subl $.Lbase, %ebp                  /* load offset, 0 if krnl's kexec already relocated the image */
 
-    /* Zero .bss range patched into g_bz_meta[1..2] (bss_start..bss_end) */
+    movl %eax, bz_saved_eax(%ebp)       /* multiboot magic (0x2BADB002 if from bzimage_setup.S) */
+    movl %ebx, bz_saved_ebx(%ebp)       /* multiboot info pa */
+    movl %esi, bz_saved_esi(%ebp)       /* Linux boot_params pa */
+    testl %ebp, %ebp
+    jz .Lrelocated
+
+    /* Apply the PE base relocations. All addresses are below 4 GiB, so the low words suffice. */
+    leal __ImageBase(%ebp), %ebx
+    movl 0x94(%ebx), %esi               /* manifest: table offset and size */
+    addl %ebx, %esi
+    movl 0x98(%ebx), %edi
+    addl %esi, %edi
+.Lreloc_block:
+    cmpl %edi, %esi
+    jae .Lrelocated
+    movl (%esi), %edx
+    addl %ebx, %edx                     /* page */
+    movl 4(%esi), %ecx
+    addl %esi, %ecx                     /* end of block */
+    addl $8, %esi
+.Lreloc_item:
+    cmpl %ecx, %esi
+    jae .Lreloc_block
+    movzwl (%esi), %eax
+    addl $2, %esi
+    testl $0xf000, %eax                 /* type 0 pads the block */
+    jz .Lreloc_item
+    andl $0x0fff, %eax
+    addl %ebp, (%edx, %eax)
+    jmp .Lreloc_item
+.Lrelocated:
+
+    /* The packager wrote the addresses in g_bz_meta[1..3] without fixups. */
     leal g_bz_meta, %ebx
+    addl %ebp, 8(%ebx)
+    addl %ebp, 16(%ebx)
+    addl %ebp, 24(%ebx)
+
+    /* Zero .bss range in g_bz_meta[1..2] (bss_start..bss_end) */
     movl 8(%ebx), %edi                  /* bss_start */
     movl 16(%ebx), %ecx                 /* bss_end */
     cmpl %edi, %ecx

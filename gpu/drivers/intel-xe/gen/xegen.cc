@@ -751,18 +751,7 @@ std::string genBufTrans(Linux& lx) {
             o += "},\n";
         }
         o += "};\n\n";
-        return t.root.list.size();
     };
-    const size_t hdmi = emit("_icl_combo_phy_trans_hdmi", "kHdmiTrans", "Combo PHY HDMI levels, used by DG1");
-    // icl_combo_phy_trans_hdmi.hdmi_default_entry = ARRAY_SIZE(...) - 1
-    const Source& s = lx.src(f);
-    const size_t at = s.text.find("icl_combo_phy_trans_hdmi = {");
-    const size_t de = s.text.find(".hdmi_default_entry", at);
-    const size_t eol = s.text.find(',', de);
-    if (at == std::string::npos || de == std::string::npos ||
-        trim(std::string_view(s.text).substr(de, eol - de)) != ".hdmi_default_entry = ARRAY_SIZE(_icl_combo_phy_trans_hdmi) - 1")
-        fail("icl_combo_phy_trans_hdmi default entry changed");
-    o += std::format("inline constexpr uint32_t kHdmiTransDefault = {}; // hdmi_default_entry\n\n", hdmi - 1);
     emit("_dg1_combo_phy_trans_dp_rbr_hbr", "kDpTransRbrHbr", "DG1 DP levels up to HBR");
     emit("_dg1_combo_phy_trans_dp_hbr2_hbr3", "kDpTransHbr2Hbr3", "DG1 DP levels for HBR2/HBR3");
     return o;
@@ -856,44 +845,6 @@ std::string genCdclk(Linux& lx) {
         o += std::format("    {{{}, {}, {}, {}}},\n", fieldOr0(e, "refclk"), fieldOr0(e, "cdclk"), fieldOr0(e, "divider"),
                          fieldOr0(e, "ratio"));
     }
-    return o + "};\n\n";
-}
-
-std::string genComboPll(Linux& lx) {
-    std::string o;
-    auto emit = [&](const char* arr, const char* out) {
-        const Table t = lx.table(kI915 + "display/intel_dpll_mgr.c", arr, {});
-        o += std::format("// DP link rates for the combo PLL ({}), register field values.\ninline constexpr ComboPll {}[] = {{\n", arr, out);
-        for (const auto& e : t.root.list) {
-            if (e.list.size() != 2) fail("combo pll entry");
-            const Init& w = e.list[1];
-            o += std::format("    {{{}, {}, {}, {}, {}, {}, {}}},\n", ev(e.list[0]), hex(fieldOr0(w, "dco_integer")),
-                             hex(fieldOr0(w, "dco_fraction")), fieldOr0(w, "pdiv"), fieldOr0(w, "kdiv"),
-                             fieldOr0(w, "qdiv_mode"), fieldOr0(w, "qdiv_ratio"));
-        }
-        o += "};\n\n";
-    };
-    emit("icl_dp_combo_pll_24MHz_values", "kDpComboPll24");
-    emit("icl_dp_combo_pll_19_2MHz_values", "kDpComboPll192");
-    return o;
-}
-
-std::string genProcmon(Linux& lx) {
-    const std::string f = kI915 + "display/intel_combo_phy.c";
-    const auto en = lx.enums(f);
-    const Table t = lx.table(f, "icl_procmon_values", {});
-    std::vector<std::string> rows(t.root.list.size());
-    for (const auto& e : t.root.list) {
-        Init idx;
-        idx.expr = tokenize(e.designator.substr(1, e.designator.size() - 2));
-        const uint64_t i = ev(idx, en);
-        if (i >= rows.size()) fail("procmon index");
-        rows[i] = std::format("    {{{}, {}, {}}}, // {}\n", hex(fieldOr0(e, "dw1"), 8), hex(fieldOr0(e, "dw9"), 8),
-                              hex(fieldOr0(e, "dw10"), 8), e.designator.substr(1, e.designator.size() - 2));
-    }
-    std::string o = "// Combo PHY procmon reference values {dw1, dw9, dw10} by PROCMON_* index (icl_procmon_values).\n"
-                    "inline constexpr Procmon kProcmon[] = {\n";
-    for (const auto& r : rows) o += r;
     return o + "};\n\n";
 }
 
@@ -1063,8 +1014,6 @@ int main(int argc, char** argv) {
         body += genCx0(lx);
         body += genCdclk(lx);
         body += genDisp14(lx);
-        body += genComboPll(lx);
-        body += genProcmon(lx);
         body += genLrcOffsets(lx);
         body += genI915Consts(lx);
 
@@ -1074,16 +1023,15 @@ int main(int argc, char** argv) {
         for (const auto& u : lx.used()) o += "//   " + u + "\n";
         o += "// Regenerate with gpu/drivers/intel-xe/gen/xegen.cc; do not edit.\n//\n";
         o += notices(lx);
-        o += "\n#pragma once\n\n#include <stdint.h>\n\nnamespace fb::xe::tables {\n\n"
+        o += "\n#pragma once\n\n#include <stdint.h>\n\n#include \"drivers/intel-common/combo_phy.h\"\n\nnamespace fb::xe::tables {\n\n"
              "inline constexpr uint32_t kFwRender = 1u << 0, kFwGt = 1u << 1, kFwVdbox0 = 1u << 2, kFwVdbox2 = 1u << 3,\n"
              "                          kFwVebox0 = 1u << 4;\n\n"
              "struct FwRange { uint32_t start, end, domains; };\n"
              "struct MmioRange { uint32_t start, end; };\n"
              "struct MocsEntry { uint32_t index, control, l3cc; };\n"
-             "struct ComboBufTrans { uint8_t dw2_swing_sel, dw7_n_scalar, dw4_cursor_coeff, dw4_post_cursor_2, dw4_post_cursor_1; };\n"
+             "using ComboBufTrans = intel::combo::BufTrans; // HDMI levels, procmon and DP PLL values: intel::combo\n"
              "struct CdclkVals { uint32_t refclk, cdclk; uint32_t divider, ratio; };\n"
-             "struct ComboPll { uint32_t clock, dco_integer, dco_fraction, pdiv, kdiv, qdiv_mode, qdiv_ratio; };\n"
-             "struct Procmon { uint32_t dw1, dw9, dw10; };\n"
+
              "struct C10Pll { uint32_t clock; uint8_t tx, cmn, pll[20]; };\n"
              "struct C20Pll { uint32_t clock; uint16_t tx[3], cmn[4]; bool mpllb; uint16_t mpll[11]; };\n"
              "struct CdclkSquash { uint32_t refclk, cdclk, ratio; uint16_t waveform; };\n"

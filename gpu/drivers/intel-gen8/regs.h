@@ -132,6 +132,20 @@ constexpr uint32_t io_power_req(uint32_t port) { return port == 0 || port == 4 ?
 // FUSE_STATUS PG2 distribution done 25: KBL vol 2c part 1 (the SKL PRM marks it reserved; the same display)
 inline constexpr uint32_t kFuseStatus = 0x42000, kFusePg2Done = 1u << 25;
 inline constexpr uint32_t kCdclkCtl = 0x46000;
+// ICL (vol 2c part 2): PWR_WELL_CTL2 power well n request 2n-1, state 2n-2 (p.744); PWR_WELL_CTL_AUX2 and
+// PWR_WELL_CTL_DDI2 request 2p+1, state 2p of DDI p (p.734, p.740); FUSE_STATUS PG n done 26-(n-1) (part 1 p.754);
+// DBUF_CTL_S1/S2 request 31, state 30 (part 1 p.342); DSSM reference 31:29: 24, 19.2, 38.4 MHz (part 1 p.614)
+inline constexpr uint32_t kPwrWellCtlAux2 = 0x45444, kPwrWellCtlDdi2 = 0x45454;
+constexpr uint32_t icl_pw_req(uint32_t n) { return 1u << (2 * n - 1); }
+constexpr uint32_t icl_fuse_pg(uint32_t n) { return 1u << (27 - n); }
+inline constexpr uint32_t kDbufCtlS1 = 0x45008, kDbufCtlS2 = 0x44fe8, kDbufReq = 1u << 31, kDbufState = 1u << 30;
+inline constexpr uint32_t kDssm = 0x51004;
+// ICL combo PHY DPLL0/1 (part 1 p.489-493) and DPCLKA_CFGCR0 (p.465): DDI A/B clock select 2p+1:2p, clock off 10+p
+constexpr uint32_t icl_dpll_enable(uint32_t n) { return 0x46010 + n * 4; }
+constexpr uint32_t icl_dpll_cfgcr0(uint32_t n) { return 0x164000 + n * 0x80; }
+constexpr uint32_t icl_dpll_cfgcr1(uint32_t n) { return 0x164004 + n * 0x80; }
+inline constexpr uint32_t kDpclkaCfgcr0 = 0x164280;
+constexpr uint32_t dpclka_off(uint32_t port) { return 1u << (10 + port); }
 
 // PCH panel power sequencer of eDP (SKL vol 2c part 2 p.619-625, BDW the same addresses): PP_CONTROL power state
 // target 0, backlight enable 2; PP_STATUS on 31, sequence progress 29:28 (01 up, 10 down); PP_ON_DELAYS T3 28:16 and

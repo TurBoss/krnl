@@ -94,7 +94,21 @@ struct Model {
             r == reg::kPipeConf + reg::kTransEdp)
             at(r) = (v & ~reg::kTransState) | (v & reg::kTransEnable ? reg::kTransState : 0);
         // power well and IO power states follow their requests (BDW vol 2c p.1198, SKL part 2 p.690)
-        if (r == reg::kPwrWellCtl2) at(r) = (v & 0xaaaaaaaau) | (v & 0xaaaaaaaau) >> 1;
+        if (r == reg::kPwrWellCtl2 || r == reg::kPwrWellCtlAux2 || r == reg::kPwrWellCtlDdi2) {
+            at(r) = (v & 0xaaaaaaaau) | (v & 0xaaaaaaaau) >> 1;
+            if (r == reg::kPwrWellCtl2 && icl) // ICL fuses distribute with each power gate (ICL vol 2c part 1 p.754)
+                for (uint32_t n = 1; n <= 4; ++n) at(reg::kFuseStatus) = (at(reg::kFuseStatus) & ~reg::icl_fuse_pg(n)) | (v & reg::icl_pw_req(n) ? reg::icl_fuse_pg(n) : 0);
+        }
+        for (uint32_t phy = 0; icl && phy < 2; ++phy) { // combo PHY group registers reach all four lanes
+            const uint32_t off = r - intel::combo::base(phy);
+            if (off >= 0x600 && off < 0x700)
+                for (uint32_t ln = 0; ln < 4; ++ln) at(intel::combo::base(phy) + off + 0x200 + ln * 0x100) = v;
+        }
+        if (r == reg::kDbufCtlS1 || r == reg::kDbufCtlS2) at(r) = (v & ~reg::kDbufState) | (v & reg::kDbufReq ? reg::kDbufState : 0);
+        for (uint32_t n = 0; icl && n < 2; ++n) // ICL DPLL power state and lock follow their requests
+            if (r == reg::icl_dpll_enable(n))
+                at(r) = (v & ~(intel::combo::kPllLock | intel::combo::kPllPowerState)) | (v >> 31 ? intel::combo::kPllLock : 0) |
+                        (v & intel::combo::kPllPowerEnable ? intel::combo::kPllPowerState : 0);
         for (uint32_t n = 0; n < 4; ++n) // SKL DPLL lock follows its enable
             if (r == intel::ddi::kSklPllCtl[n])
                 at(intel::ddi::kDpllStatus) = (at(intel::ddi::kDpllStatus) & ~intel::ddi::dpll_lock(n)) | (v >> 31 ? intel::ddi::dpll_lock(n) : 0);

@@ -114,12 +114,31 @@ initial UEFI boot. Add `--q35` for four CPUs, AHCI and xHCI. The test
 uses a temporary ext2 disk and QEMU with
 `-no-reboot` so that a machine reset fails the test.
 
+### kexec from Linux on x86_64
+
+Linux can start krnl with the `kexec_load` system call (`-c`):
+
+```sh
+kexec -c -l krnl.bzImage --append="..." && kexec -e
+```
+
+The bzImage relocates itself, so kexec-tools can place it around memory that UEFI
+firmware reserves. `krnl64.elf` works as well, but only where RAM from 1 MiB to its
+end is free. `kexec -s` (`kexec_file_load`) needs a 64-bit entry point, which the
+image does not have. For the 32-bit x86 kernel use `krnl.elf`: its bzImage does not
+take Linux boot parameters. krnl itself cannot kexec Linux.
+
+`scripts/test-kexec.py --linux /boot/vmlinuz-<version>` boots Linux with the host's
+kexec-tools, starts krnl from it and then runs the test above. It can be combined
+with `--ovmf` and `--q35`.
+
 ### kexec on ARM64
 
 Build the interactive kernel and run the QEMU virt test with two or four CPUs.
 
 ```sh
-make ARCH=aarch64 INTERACTIVE=1 build/aarch64-qemu-virt/krnl.bin
+make ARCH=aarch64 INTERACTIVE=1 build/aarch64-qemu-virt/krnl.bin \
+    build/aarch64/user/ext2_{kexec,cat,ping}.elf
 python3 scripts/test-kexec.py --arm64 2
 python3 scripts/test-kexec.py --arm64 4
 ```
