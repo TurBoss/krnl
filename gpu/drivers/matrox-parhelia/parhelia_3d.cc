@@ -417,29 +417,6 @@ bool emit_faa_resolve(ParheliaDev& d, uint32_t color_base, uint32_t color_pitch_
     return cs_reglist(d, rw, 7u);
 }
 
-bool hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                   uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint32_t* pixels) {
-    auto* d = reinterpret_cast<ParheliaDev*>(self);
-    if (!d || !d->base.pixels || !pixels || tex_w == 0u || tex_h == 0u) return false;
-    if (x + w > tex_w || y + h > tex_h) return false;
-    const bool p690_tile = (d->chip->output_family != OutputFamily::kOriginal);
-    const uint32_t pitch_px = (tex_w + 63u) & ~63u;
-    auto* vram = reinterpret_cast<volatile uint8_t*>(const_cast<uint32_t*>(d->base.pixels));
-    for (uint32_t row = 0; row < h; ++row) {
-        const uint32_t ty = y + row;
-        for (uint32_t col = 0; col < w; ++col) {
-            const uint32_t tx = x + col;
-            const uint32_t off = tex_vram_off +
-                (p690_tile ? tex_tile_offset_p690_64x16(tx, ty, pitch_px)
-                           : tex_tile_offset_32x16(tx, ty, pitch_px, 4u));
-            if (off + 4u > d->base.vram_bytes) return false;
-            *reinterpret_cast<volatile uint32_t*>(vram + off) = abi::cpu_to_le32(pixels[row * w + col]);
-        }
-    }
-    mb();
-    return true;
-}
-
 bool emit_3d_state(ParheliaDev& d, const gpu::pipe::State& st, uint32_t units, bool faa) {
     const bool is_lx_or_p690 = (d.chip->output_family != OutputFamily::kOriginal);
 

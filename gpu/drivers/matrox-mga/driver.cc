@@ -453,6 +453,12 @@ void mga_hw_status(FbDev* self, gpu::Vec<char>& out) {
     } else {
         append("pci");
     }
+    if (m->warp_enabled) {
+        append(" warp=1");
+    } else if (m->warp_err) {
+        append(" warp_err=");
+        append_u(m->warp_err);
+    }
 }
 
 bool mga_hw_set(FbDev* self, const char* key, size_t len, uint32_t value) {
@@ -677,9 +683,9 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         dma_ok = try_dma(65536u, 65536u, 0u) || try_dma(16384u, 16384u, 0u);
     }
     if (dma_ok) {
-        if (want_warp) m.base.hw_warp1 = mga_load_warp_fw(ring, &m);
+        if (want_warp) mga_load_warp_fw(ring, &m);
     } else {
-        m.base.hw_warp_info = 1u;
+        m.warp_err = 1u;
     }
 
     mga_init_pipe(m.base);

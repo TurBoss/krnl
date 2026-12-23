@@ -1367,7 +1367,6 @@ uint32_t pm_fmt_caps(FbDev* self, PipeFmt f) {
 void pm_init_pipe(FbDev& b) {
     PmDev* d = dev_of(&b);
     b.hw_3d_accel = true, b.hw_stencil = is_pm3(d);
-    b.hw_dual_tex = is_pm3(d);
     // Delta unit x, y: 16.16 fixed point (PRM table 5.1)
     b.tnl_coord_min = -kDeltaCoord, b.tnl_coord_max = kDeltaCoord;
     b.pipe_caps = pm_caps, b.pipe_fmt_caps = pm_fmt_caps;

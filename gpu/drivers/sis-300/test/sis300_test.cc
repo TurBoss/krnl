@@ -179,7 +179,7 @@ void test_notes(CardKind k) {
     }
 }
 
-// 2D hooks at 16 bpp on the 6326: fills, copies in one surface or between two, depth clears
+// 2D hooks at 16 bpp on the 6326: fills, copies in one surface or between two
 void test_2d_6326(uint32_t rounds) {
     open_card(k6326);
     std::vector<uint8_t> want = vram();
@@ -190,17 +190,17 @@ void test_2d_6326(uint32_t rounds) {
         auto row = [&](std::vector<uint8_t>& v, uint32_t base, uint32_t l) { return &v[base + l * pitch * 2]; };
         std::vector<uint16_t> px(size_t{w} * h, static_cast<uint16_t>(c));
         g_where = std::string(kName[k6326]) + ", 16 bpp 2D hook " + std::to_string(op);
+        // Op 2 was the depth clear hook, gone with the old 3D commands; the random sequence stays
+        if (op == 2) continue;
         bool ok;
         if (op == 0) {
             ok = dev()->hw_fill_rect(dev(), at, pitch, x, y, w, h, c);
-        } else if (op == 1) {
+        } else {
             if (at != from && at < from + (sy + h) * pitch * 2 && from < at + (y + h) * pitch * 2) continue;
             for (uint32_t i = 0; i < 4096; ++i) want[from + rnd((sy + h) * pitch * 2)] = static_cast<uint8_t>(rnd(256));
             vram() = want;
             for (uint32_t l = 0; l < h; ++l) memcpy(&px[l * w], row(want, from, sy + l) + sx * 2, w * 2);
             ok = dev()->hw_blit_2d(dev(), at, from, pitch, x, y, sx, sy, w, h);
-        } else {
-            ok = dev()->hw_clear_z16(dev(), at, pitch, w, h, static_cast<uint16_t>(c));
         }
         for (uint32_t l = 0; l < h; ++l) memcpy(row(want, at, y + l) + x * 2, &px[l * w], w * 2);
         g_rig.finish();

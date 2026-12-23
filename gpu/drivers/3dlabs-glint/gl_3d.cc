@@ -579,7 +579,7 @@ void gl_init_pipe(FbDev& b) {
         b.high_start = b.vram_bytes, b.high_end = b.vram_bytes + d->lb_bytes;
         b.high_write = gl_high_write, b.high_read = gl_high_read, b.zs_high = true;
     }
-    b.hw_3d_accel = true, b.hw_stencil = d->lb_bytes != 0, b.hw_depth24 = d->lb_bytes != 0, b.hw_dual_tex = false;
+    b.hw_3d_accel = true, b.hw_stencil = d->lb_bytes != 0, b.hw_depth24 = d->lb_bytes != 0;
     // Delta unit x, y: 16.16 fixed point
     b.tnl_coord_min = -kDeltaCoord, b.tnl_coord_max = kDeltaCoord;
     b.pipe_caps = gl_caps, b.pipe_fmt_caps = gl_fmt_caps;

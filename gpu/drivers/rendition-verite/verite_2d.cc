@@ -225,17 +225,11 @@ bool hw_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uin
     return copy_cpu(dev_of(self), local(dst.off), dst.pitch, dst.x, dst.y, local(src.off), src.pitch, src.x, src.y, w, h, bytes);
 }
 
-// Depth words as 16 bit pixels (565 keeps every bit)
-bool hw_clear_z16(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t w, uint32_t h, uint16_t z) {
-    return fill_cpu(dev_of(self), local(off), pitch_px * 2, 2, 0, 0, w, h, z, ~0u);
-}
-
 } // namespace
 
 void init_2d(FbDev& b) {
     b.hw_fill_rect = hw_fill_rect, b.hw_blit_2d = hw_blit_2d;
     b.hw_fill_area = hw_fill_area, b.hw_copy_area = hw_copy_area;
-    b.hw_clear_z16 = hw_clear_z16;
 }
 
 } // namespace fb::verite

@@ -416,11 +416,6 @@ int main() {
             pipe_caps(&d.base, caps);
             check(caps.hw_level == static_cast<uint32_t>(abi::PipeLevel::kSm2), "Parhelia reports PipeLevel::kSm2");
 
-            // Tiled texture upload check
-            uint32_t tex_px[16 * 16];
-            for (uint32_t& px : tex_px) px = 0xFFAABBCCu;
-            check(hw_upload_tex(&d.base, 0x300000u, 64u, 64u, 0u, 0u, 16u, 16u, tex_px), "Parhelia tiled hw_upload_tex");
-
             gpu::pipe::State pst = st;
             pst.vs = vs; pst.fs = fs;
             pst.color[0].samples = 4u; // Exercise FAA mode + FAA resolve pass!

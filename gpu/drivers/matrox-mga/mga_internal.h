@@ -334,6 +334,7 @@ struct MgaDev {
 
     // G200 / G400 / G450 / G550 WARP hardware triangle setup & Dual-TMU state
     bool      warp_enabled = false;
+    uint32_t  warp_err = 0u; // why WARP is off: 1 no DMA, 2 no firmware, 5xxxxx not placed, 6xxxxx WMISC
     uint32_t  warp_pipe_pa[6]{}; // TGZA, T2GZA, TGZAF, T2GZAF, TGZSAF, T2GZSAF
     uint32_t  warp_active_pipe = 0xFFu;
     uint32_t  last_tdual0 = 0xFFFFFFFFu, last_tdual1 = 0xFFFFFFFFu;

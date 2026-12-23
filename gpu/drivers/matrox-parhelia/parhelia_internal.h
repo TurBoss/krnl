@@ -529,8 +529,6 @@ bool emit_depth_control(ParheliaDev& d, uint32_t z_base, uint32_t z_pitch_px,
 bool emit_faa_resolve(ParheliaDev& d, uint32_t color_base, uint32_t color_pitch_px, uint32_t color_fmt);
 bool emit_comb_program(ParheliaDev& d, const CombProgram& prog, uint32_t first_slot);
 bool emit_comb_pad(ParheliaDev& d, uint32_t slot);
-bool hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                   uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint32_t* pixels);
 void pipe_caps(FbDev* self, abi::PipeCaps& caps);
 bool pipe_clear(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& clear);
 bool draw_tris(FbDev* self, const gpu::pipe::State& st, const tnl::Batch& batch);

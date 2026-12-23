@@ -152,16 +152,6 @@ bool copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32
     return sis_copy(sis(self), static_cast<uint32_t>(dst.off), dst.pitch, dst.x, dst.y, static_cast<uint32_t>(src.off), src.pitch, src.x,
                     src.y, w, h, bytes);
 }
-bool clear_z16(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t w, uint32_t h, uint16_t z) {
-    return sis_fill(sis(self), off, pitch_px * 2, 2, 0, 0, w, h, z);
-}
-// mask: bit 0 depth, bit 1 stencil. The 2D engine writes whole values, a part goes through one 3D quad.
-bool clear_z24s8(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t w, uint32_t h, uint32_t v, uint32_t mask) {
-    SisDev* d = sis(self);
-    if ((mask & 3) == 3) return sis_fill(d, off, pitch_px * 4, 4, 0, 0, w, h, v);
-    if (!(mask & 3)) return true;
-    return sis_fill_masked(d, off, pitch_px * 4, 4, 0, 0, w, h, v, (mask & 1 ? 0x00ffffffu : 0u) | (mask & 2 ? 0xff000000u : 0u));
-}
 
 } // namespace
 
@@ -169,8 +159,6 @@ void sis_init_2d(SisDev* d) {
     FbDev& b = d->base;
     b.hw_fill_rect = fill_rect, b.hw_blit_2d = blit_2d;
     b.hw_fill_area = fill_area, b.hw_copy_area = copy_area;
-    b.hw_clear_z16 = clear_z16;
-    if (!is6326(d)) b.hw_clear_z24s8 = clear_z24s8;
 }
 
 } // namespace fb::sis300

@@ -299,7 +299,7 @@ FbDev* probe_3dfx_voodoo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!hw_idle(&d)) engine_reset(&d);
 
     d.base.hw_present = d.base.hw_2d_accel = d.base.hw_3d_accel = true;
-    d.base.hw_dual_tex = d.tmus > 1, d.base.hw_tex16 = true, d.base.hw_stencil = d.base.hw_depth24 = is_vsa(&d);
+    d.base.hw_stencil = d.base.hw_depth24 = is_vsa(&d);
     d.base.scanout_align = 4096;
     d.base.hw_wait_idle = vd_wait_idle, d.base.hw_flush = vd_flush, d.base.hw_fence = vd_fence, d.base.hw_fence_passed = vd_fence_passed;
     d.base.hw_work = vd_work, d.base.hw_vram_free = vd_vram_free, d.base.hw_status = vd_status;

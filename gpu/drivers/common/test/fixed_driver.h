@@ -537,14 +537,15 @@ void test_2d(uint32_t rounds) {
     g_rig.open();
     std::vector<uint8_t> want = vram();
     for (uint32_t round = 0; round < rounds; ++round) {
-        const uint32_t op = rnd(5), cpp = op == 3 ? 2 : 4, pitch = 32 * (2 + rnd(9)), at = 4 * (1 + rnd(800000)), from = one_in(2) ? at : 4 * (1 + rnd(800000));
+        const uint32_t op = rnd(5), pitch = 32 * (2 + rnd(9)), at = 4 * (1 + rnd(800000)), from = one_in(2) ? at : 4 * (1 + rnd(800000));
         const uint32_t w = op == 2 ? 8 * (1 + rnd(pitch / 8 - 1)) : 4 + rnd(pitch - 4), h = 4 + rnd(150), c = rnd(0x1000000), c2 = rnd(0x1000000);
         const uint32_t x = op >= 3 ? 0 : rnd(pitch - w + 1), y = op >= 3 ? 0 : rnd(50), sx = rnd(pitch - w + 1), sy = rnd(50);
-        auto row = [&](std::vector<uint8_t>& v, uint32_t base, uint32_t l) { return &v[base + l * pitch * cpp]; };
+        auto row = [&](std::vector<uint8_t>& v, uint32_t base, uint32_t l) { return &v[base + l * pitch * 4]; };
         std::vector<uint32_t> px(w * h, c);
         bool ok = false;
         g_where = g_rig.name + ", 2D hook " + std::to_string(op);
-        if ((op == 2 && !dev()->hw_blit_mono1bpp) || (op == 3 && !dev()->hw_clear_z16) || (op == 4 && !dev()->hw_clear_z24s8)) continue;
+        // Ops 3 and 4 were the depth clear hooks, gone with the old 3D commands; the random sequence stays
+        if (op >= 3 || (op == 2 && !dev()->hw_blit_mono1bpp)) continue;
         if (op == 0) {
             ok = dev()->hw_fill_rect(dev(), at, pitch, x, y, w, h, c);
         } else if (op == 1) {
@@ -553,23 +554,15 @@ void test_2d(uint32_t rounds) {
             vram() = want;
             for (uint32_t l = 0; l < h; ++l) memcpy(&px[l * w], row(want, from, sy + l) + sx * 4, w * 4);
             ok = dev()->hw_blit_2d(dev(), at, from, pitch, x, y, sx, sy, w, h);
-        } else if (op == 2) {
+        } else {
             std::vector<uint8_t> bits(w / 8 * h);
             for (uint32_t i = 0; i < w * h; ++i) {
                 if (!(i & 7)) bits[i / 8] = static_cast<uint8_t>(rnd(256));
                 px[i] = bits[i / 8] >> (7 - (i & 7)) & 1 ? c : c2;
             }
             ok = dev()->hw_blit_mono1bpp(dev(), at, pitch, x, y, w, h, c, c2, bits.data(), bits.size());
-        } else if (op == 3) {
-            ok = dev()->hw_clear_z16(dev(), at, pitch, w, h, static_cast<uint16_t>(c));
-        } else {
-            const uint32_t which = 1 + rnd(3), mask = (which & 1 ? 0xffffffu : 0u) | (which & 2 ? 0xff000000u : 0u);
-            ok = dev()->hw_clear_z24s8(dev(), at, pitch, w, h, c << 8, which);
-            for (uint32_t l = 0; l < h; ++l) memcpy(&px[l * w], row(want, at, l), w * 4);
-            for (uint32_t& p : px) p = (p & ~mask) | (c << 8 & mask);
         }
-        for (uint32_t l = 0; l < h; ++l)
-            for (uint32_t i = 0; i < w; ++i) memcpy(row(want, at, y + l) + (x + i) * cpp, &px[l * w + i], cpp);
+        for (uint32_t l = 0; l < h; ++l) memcpy(row(want, at, y + l) + x * 4, &px[l * w], w * 4);
         g_rig.finish();
         check(ok && same_memory(want), "%s, %ux%u at %u,%u of %x, pitch %u", g_where.c_str(), w, h, x, y, at, pitch);
         want = vram();

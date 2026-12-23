@@ -86,7 +86,6 @@ FbDev* probe_via_chrome9_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.depths        = kDepth32;
     d.base.scanout_align = 4096u;
     d.base.hw_depth24    = true;
-    d.base.hw_dual_tex   = true;
     d.base.hw_cursor     = true;
 
     display_init(d);

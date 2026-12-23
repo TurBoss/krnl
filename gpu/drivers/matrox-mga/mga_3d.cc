@@ -140,12 +140,12 @@ bool mga_load_warp_fw(abi::IoRing& ring, MgaDev* m) {
     size_t fw_len = 0;
     if (!fw::Reader(ring).load(mga_is_g200(m) ? "matrox/g200_warp.fw" : "matrox/g400_warp.fw", &fw_buf, &fw_len, 6u,
                                65536u)) {
-        m->base.hw_warp_info = 2u;
+        m->warp_err = 2u;
         return false;
     }
     const bool placed = mga_install_warp(m, fw_buf, fw_len);
     usr::free(fw_buf);
-    if (!placed) { m->base.hw_warp_info = 500000u + static_cast<uint32_t>(fw_len); return false; }
+    if (!placed) { m->warp_err = 500000u + static_cast<uint32_t>(fw_len); return false; }
     mga_mb();
     if (!mga_warp_hw_init(m)) return false;
     m->warp_enabled = true;
@@ -169,7 +169,7 @@ bool mga_warp_hw_init(MgaDev* m) {
     }
     w32(mmio, kMgaWMisc, 0x0000000Bu); // WUCODECACHE (1<<0) | WMASTER (1<<1) | WCACHEFLUSH (1<<3)
     const uint32_t wmisc = r32(mmio, kMgaWMisc);
-    if (wmisc != 0x00000003u) { m->base.hw_warp_info = 600000u + (wmisc & 0xFFFFu); return false; }
+    if (wmisc != 0x00000003u) { m->warp_err = 600000u + (wmisc & 0xFFFFu); return false; }
     m->warp_active_pipe = 0xFFu;
     m->tex_valid_mask = 0u;
     m->tex_trans_set = false;

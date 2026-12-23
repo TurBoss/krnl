@@ -115,13 +115,6 @@ bool hw_blit_2d(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px, uint
     const uint32_t cpp = self->bpp / 8;
     return copy_2d(dev_of(self), {dst, pitch_px * cpp, cpp}, dx, dy, {src, pitch_px * cpp, cpp}, sx, sy, w, h);
 }
-bool hw_clear_z16(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t w, uint32_t h, uint16_t z) {
-    return fill_2d(dev_of(self), {off, pitch_px * 2, 2}, 0, 0, w, h, z, ~0u);
-}
-bool hw_clear_z24s8(FbDev* self, uint32_t off, uint32_t pitch_px, uint32_t w, uint32_t h, uint32_t value, uint32_t which) {
-    const uint32_t mask = (which & 1u ? 0x00ffffffu : 0u) | (which & 2u ? 0xff000000u : 0u);
-    return fill_2d(dev_of(self), {off, pitch_px * 4, 4}, 0, 0, w, h, value, mask);
-}
 bool hw_fill_area(FbDev* self, const Area& a, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel) {
     if (a.off > UINT32_MAX) return false;
     return fill_2d(dev_of(self), {static_cast<uint32_t>(a.off), a.pitch, bytes}, a.x, a.y, w, h, pixel, ~0u);
@@ -140,7 +133,6 @@ bool hw_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uin
 
 void init_2d(FbDev& b) {
     b.hw_fill_rect = hw_fill_rect, b.hw_blit_2d = hw_blit_2d;
-    b.hw_clear_z16 = hw_clear_z16, b.hw_clear_z24s8 = hw_clear_z24s8;
     b.hw_fill_area = hw_fill_area, b.hw_copy_area = hw_copy_area;
 }
 

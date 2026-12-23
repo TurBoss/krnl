@@ -150,11 +150,4 @@ bool hw_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uin
     return true;
 }
 
-bool hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px, uint32_t w, uint32_t h, uint16_t z16) {
-    UniDev* d = dev_of(self);
-    if (d->base.hw_lost || !rect_ok(d, z_vram_off, pitch_px * 2u, 2, 0, 0, w, h)) return false;
-    fill(d, z_vram_off, pitch_px * 2u, 2, 0, 0, w, h, z16, 0xfu);
-    return true;
-}
-
 } // namespace fb::unichrome

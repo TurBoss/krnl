@@ -285,7 +285,7 @@ FbDev* probe_3dlabs_permedia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo
 
     FbDev& b = d.base;
     b.hw_present = true, b.hw_2d_accel = true, b.hw_3d_accel = true, b.hw_cursor = true;
-    b.hw_stencil = is_pm3(&d), b.hw_dual_tex = is_pm3(&d), b.hw_depth24 = false;
+    b.hw_stencil = is_pm3(&d), b.hw_depth24 = false;
     b.pixels = reinterpret_cast<volatile uint32_t*>(mem), b.vram_bytes = bytes;
     b.scanout_align = 4096;
     // packed 24 bits only on the Permedia 2 and 2v, the Permedia 3 video unit has no such pixel size
