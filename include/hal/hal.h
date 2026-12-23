@@ -238,12 +238,19 @@ struct CpuTopology {
     uint32_t valid;
 };
 
-// Result of the optional read-only hardware register ops below.
+enum class LlcOp : uint8_t { kNone, kStart, kRead, kStop };
+struct LlcCounters {
+    uint64_t refs, misses;
+    uint64_t base_refs, base_misses, mask, added;
+};
+
+// Result of the optional hardware register ops below.
 enum HwRegStatus : int32_t {
     kHwRegOk     = 0,
     kHwRegDenied = -1, // not on the HAL allow-list
     kHwRegFault  = -2, // the access faulted (x86 #GP) or returned a bus error
     kHwRegAbsent = -3, // the register space does not exist on this machine
+    kHwRegBusy   = -4, // counter already in use
 };
 
 // A virtual machine and one of its CPUs, as the HAL knows them
@@ -424,6 +431,8 @@ struct HalOps {
     int32_t (*cpu_reg_read)(uint32_t reg, uint64_t* out) = nullptr;
     // Writes one of the few registers that set the speed of the calling CPU.
     int32_t (*cpu_reg_write)(uint32_t reg, uint64_t value) = nullptr;
+    // Kernel-only last-level cache monitoring on the calling CPU.
+    int32_t (*llc)(LlcOp op, LlcCounters& counters) = nullptr;
     // Reads a platform sideband register; space is interpreted by the arch HAL (x86: AMD SMN).
     int32_t (*sideband_read)(uint32_t space, uint32_t node, uint32_t addr, uint32_t* out) = nullptr;
     // Host bridge address routing; pci_host_window returns false past the last slot.
