@@ -79,6 +79,8 @@ ImgFmtDesc map_tex_fmt(P::PipeFmt f) {
     switch (f) {
         case P::PipeFmt::kR8G8B8A8Unorm: return {kGcnImgFmt8_8_8_8, kGcnImgNumUnorm, {4u, 5u, 6u, 7u}, 4u, true};
         case P::PipeFmt::kB8G8R8A8Unorm: return {kGcnImgFmt8_8_8_8, kGcnImgNumUnorm, {6u, 5u, 4u, 7u}, 4u, true};
+        // bytes X, B, G, R: R G B from W Z Y, alpha one (CIK SQ_IMG_RSRC_WORD3 DST_SEL); sampled only
+        case P::PipeFmt::kX8B8G8R8Unorm: return {kGcnImgFmt8_8_8_8, kGcnImgNumUnorm, {7u, 6u, 5u, 1u}, 4u, true};
         case P::PipeFmt::kR8Unorm:       return {kGcnImgFmt8,       kGcnImgNumUnorm, {4u, 0u, 0u, 1u}, 1u, true};
         case P::PipeFmt::kR8G8Unorm:     return {kGcnImgFmt8_8,     kGcnImgNumUnorm, {4u, 5u, 0u, 1u}, 2u, true};
         case P::PipeFmt::kB5G6R5Unorm:   return {kGcnImgFmt5_6_5,   kGcnImgNumUnorm, {6u, 5u, 4u, 1u}, 2u, true};
@@ -1416,6 +1418,7 @@ uint32_t pipe_fmt_caps_hook(FbDev* self, abi::PipeFmt f) {
         gcn_ms_layout(gcn_dev(self), f, 2u, 8u, 8u, 1u, ml))
         c |= abi::kFmtCapMultisample;
     if (f == P::PipeFmt::kS8Uint) c |= abi::kFmtCapTexture; // stencil views: the STENCIL_8 plane as R8_UINT
+    if (P::fmt_texture_by_caps(f) && tf.valid && !tf.internal) c |= abi::kFmtCapTexture;
     return c;
 }
 
