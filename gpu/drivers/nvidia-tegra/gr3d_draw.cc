@@ -9,6 +9,7 @@
 #include "drivers/nvidia-tegra/gr3d_draw.h"
 #include "common/mem.h"
 #include "drivers/nvidia-tegra/accel2d.h"
+#include "drivers/nvidia-tegra/gr3d_fallback.h"
 #include "drivers/nvidia-tegra/layout.h"
 
 namespace fb::tegra::gr3d {
@@ -745,38 +746,27 @@ bool draw_supported(Gr3d& g, const P::State& st, const P::Draw& d, const char** 
     if (!vs->ok) return *why = vs->why ? vs->why : "vertex program", false;
     if (st.so.nbuf || (st.rs.flags & abi::kPipeRsDiscard)) return *why = "stream output", false;
     if (st.views > 1) return *why = "viewports", false;
-    if (st.rs.flags & (abi::kPipeRsLineStipple | abi::kPipeRsPolyStipple)) return *why = "stipple", false;
-    if (st.rs.flags & abi::kPipeRsLineSmooth) return *why = "smooth lines", false;
+    if (st.rs.flags & abi::kPipeRsPolyStipple) return *why = "polygon stipple", false;
     if (target_samples(st) > 1) return *why = "multisample", false;
     if (st.gfx_stores) return *why = "storage", false;
     if (st.ds.bounds) return *why = "depth bounds", false;
     if (d.prim > PipePrim::kPolygon) return *why = "primitive", val = static_cast<uint32_t>(d.prim), false;
-    // clip distances: the program discards on the exported distances
-    if (st.rs.clip_mask) {
-        bool exported = false;
-        for (size_t e = 0; e < vs->vp.exports.size(); ++e) exported |= vs->vp.exports[e].sem == S::Sem::kClipDist;
-        if (!exported || st.rs.clip_mask > 0xffu) return *why = "clip planes", false;
-    }
+    // line stipple, smooth lines, clip planes and the polygon modes the conversion does not handle: on the CPU
+    const bool cpu = fallback_needed(st, d);
+    if (cpu && (!st.vs_ir || !st.fs_ir)) return *why = "fallback IR", false;
+    if (st.rs.clip_mask > 0xffu) return *why = "clip planes", false;
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         const P::Blend& b = st.blend[i];
         if (b.logic && b.logic_op != abi::PipeLogicOp::kCopy) return *why = "logic op", false;
         if (b.dual_source()) return *why = "dual source blend", false;
     }
-    if (tri_prim(d.prim)) {
-        const int fill = unfilled_mode(st.rs);
-        const bool any_unfilled = st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill;
-        if (any_unfilled && st.rs.cull != abi::PipeCull::kFrontAndBack) {
-            if (fill < 0 || st.rs.cull != abi::PipeCull::kNone) return *why = "polygon modes", false;
-            if (fill != static_cast<int>(abi::PipePolyMode::kFill) && (st.rs.flags & abi::kPipeRsFlatShade))
-                return *why = "flat unfilled polygons", false;
-        }
-    }
+    // the fallback fetches the attributes on the CPU
     for (uint32_t i = 0; i < st.nattrib; ++i) {
         uint32_t t, c;
-        if (st.attrib[i].location < vp::kAttribs && (vs->vp.attribs >> st.attrib[i].location & 1u) &&
-            !attrib_format(st.attrib[i].fmt, t, c))
+        const bool used = st.attrib[i].location < vp::kAttribs && (vs->vp.attribs >> st.attrib[i].location & 1u);
+        if (used && !(cpu ? P::fmt_is_vertex(st.attrib[i].fmt) : attrib_format(st.attrib[i].fmt, t, c)))
             return *why = "attribute format", val = static_cast<uint32_t>(st.attrib[i].fmt), false;
-        if (st.vb[st.attrib[i].slot].stride > kMaxAttribStride) return *why = "attribute stride", false;
+        if (!cpu && st.vb[st.attrib[i].slot].stride > kMaxAttribStride) return *why = "attribute stride", false;
     }
     for (uint32_t u = fp::kNumSamplers; u < P::kMaxUnits; ++u)
         if (st.tex[1][u].bound()) return *why = "texture unit", val = u, false;
@@ -801,6 +791,7 @@ bool draw(Gr3d& g, const P::State& st, const P::Draw& d, const char** why, const
     // both faces culled: no triangle is drawn
     const bool tris = tri_prim(d.prim);
     if (tris && st.rs.cull == abi::PipeCull::kFrontAndBack) return true;
+    if (!pass && fallback_needed(st, d)) return fallback_draw(g, st, d, why);
     DrawCtx c;
     c.st = &st;
     c.vs = obj(st.vs);

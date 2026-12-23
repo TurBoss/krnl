@@ -640,9 +640,9 @@ void test_split_and_convert() {
         CHECK(!std::memcmp(b.data(), want, 16));
         CHECK_EQ(g[kCullFaceLinkerSetup] & 0x30000u, 0u);
     }
-    // differing modes are declined
+    // differing modes go to the fallback
     s.st.rs.poly_back = abi::PipePolyMode::kFill;
-    CHECK(!r.fb.pipe_draw_supported(&r.fb, s.st, d));
+    CHECK(r.fb.pipe_draw_supported(&r.fb, s.st, d));
     s.st.rs.poly_front = abi::PipePolyMode::kFill;
     // both faces culled: nothing
     s.st.rs.cull = abi::PipeCull::kFrontAndBack;
@@ -926,6 +926,392 @@ void test_fences_and_2d() {
     CHECK(!r.fb.hw_fence_passed(&r.fb, uint64_t{r.drv.dev.gr2d.fence + 1u} << 32 | r.drv.dev.gr3d.fence));
 }
 
+// ---- draw fallback: the vertices of the pass-through draws ----
+
+const char* kVsClip = "#version 130\nin vec4 pos;\nin vec4 col;\nout vec4 c;\n"
+                      "void main() { gl_Position = pos; c = col; gl_ClipDistance[0] = pos.x; }\n";
+const char* kFsClip = "#version 130\nin vec4 c;\nvoid main() { gl_FragColor = c; }\n";
+const char* kVsTwo = "#version 120\nattribute vec4 pos;\nattribute vec4 col;\n"
+                     "void main() { gl_Position = pos; gl_FrontColor = col; gl_BackColor = vec4(1.0) - col; }\n";
+const char* kFsTwo = "#version 120\nvoid main() { gl_FragColor = gl_Color; }\n";
+
+// Window position of the viewport (0, 0, 64, 64) to clip space with w = 1
+float clip_of(float win) { return (win - 32.0f) / 32.0f; }
+
+void put_vertex(Rig& r, Scene& s, uint32_t i, const float (&pos)[4], const float (&col)[4]) {
+    std::memcpy(r.drv.cpu(s.vb) + i * 32u, pos, 16);
+    std::memcpy(r.drv.cpu(s.vb) + i * 32u + 16u, col, 16);
+}
+void put_window(Rig& r, Scene& s, uint32_t i, float x, float y, const float (&col)[4]) {
+    put_vertex(r, s, i, {clip_of(x), clip_of(y), 0.0f, 1.0f}, col);
+}
+
+// A draw of the hardware: its primitive, its vertices as attribute 0 reads them
+struct Pass {
+    uint32_t params = 0, count = 0, stride = 0; // stride in floats
+    std::vector<float> v;
+    const float* at(uint32_t i, uint32_t word = 0) const { return v.data() + size_t{i} * stride + word; }
+};
+
+std::vector<Pass> passes(Rig& r) {
+    std::vector<Pass> out;
+    for (const Snapshot& g : r.g3.draws) {
+        Pass p;
+        p.params = g.regs[kDrawParams], p.count = (g.regs[kDrawPrimitives] >> 20) + 1u;
+        p.stride = (g.regs[attrib_mode(0)] >> 8) / 4u;
+        const std::vector<uint8_t> b = read_iova(r, g.regs[attrib_ptr(0)], p.count * p.stride * 4u);
+        p.v.resize(size_t{p.count} * p.stride);
+        std::memcpy(p.v.data(), b.data(), b.size());
+        out.push_back(std::move(p));
+    }
+    return out;
+}
+
+bool near(float a, float b, float tol = 1e-5f) { return std::fabs(a - b) <= tol; }
+
+// The window position of a vertex: the pass-through program exports attribute 0 as the clip position
+bool at_window(const Pass& p, uint32_t i, float x, float y, float tol = 1e-4f) {
+    const float* v = p.at(i);
+    const bool ok = near(v[0] / v[3] * 32.0f + 32.0f, x, tol) && near(v[1] / v[3] * 32.0f + 32.0f, y, tol);
+    if (!ok) std::fprintf(stderr, "vertex %u at %g, %g, want %g, %g\n", i, v[0] / v[3] * 32.0f + 32.0f,
+                          v[1] / v[3] * 32.0f + 32.0f, x, y);
+    return ok;
+}
+
+const float kRed[4] = {1, 0, 0, 1}, kGreen[4] = {0, 1, 0, 1}, kBlue[4] = {0, 0, 1, 1}, kBlack[4] = {0, 0, 0, 1};
+const uint32_t kTris = draw_params(kIndexNone, true, kPrimTriangles), kLines = draw_params(kIndexNone, true, kPrimLines),
+               kPts = draw_params(kIndexNone, true, kPrimPoints);
+
+// user clip planes clip the geometry; unfilled outlines gain the edges on them, not those on frustum planes
+void test_fallback_clip() {
+    Rig r;
+    Prog p;
+    CHECK(build(r, kVsClip, kFsClip, p));
+    if (!p.ok) return;
+    Scene s;
+    scene(r, p, s);
+    put_vertex(r, s, 0, {-0.5f, -0.5f, 0, 1}, kBlack);
+    put_vertex(r, s, 1, {0.5f, -0.5f, 0, 1}, kRed);
+    put_vertex(r, s, 2, {0.5f, 0.5f, 0, 1}, kGreen);
+    s.st.rs.clip_mask = 1;
+    P::Draw d;
+    d.prim = PipePrim::kTriangles, d.count = 3;
+    CHECK(r.fb.pipe_draw_supported(&r.fb, s.st, d));
+    CHECK(run(r, s, d));
+    std::vector<Pass> ps = passes(r);
+    CHECK_EQ(ps.size(), 1u);
+    if (ps.size() == 1) {
+        const Pass& q = ps[0];
+        CHECK_EQ(q.params, kTris);
+        CHECK_EQ(q.count, 6u);
+        CHECK_EQ(q.stride, 8u);
+        // the fan of (0, -0.5), v1, v2, (0, 0)
+        const float want[6][2] = {{32, 16}, {48, 16}, {48, 48}, {32, 16}, {48, 48}, {32, 32}};
+        for (uint32_t i = 0; i < q.count && i < 6; ++i) CHECK(at_window(q, i, want[i][0], want[i][1]));
+        CHECK(near(*q.at(0, 4), 0.5f) && near(*q.at(0, 5), 0.0f) && near(*q.at(0, 7), 1.0f));
+        CHECK(near(*q.at(5, 4), 0.0f) && near(*q.at(5, 5), 0.5f));
+        for (uint32_t i = 0; i < q.count; ++i) CHECK(*q.at(i) >= 0.0f);
+    }
+    // the outline: three kept or cut edges and the one on the clip plane
+    s.st.rs.poly_front = s.st.rs.poly_back = abi::PipePolyMode::kLine;
+    r.g3.draws.clear();
+    CHECK(run(r, s, d));
+    ps = passes(r);
+    CHECK_EQ(ps.size(), 1u);
+    if (ps.size() == 1) {
+        CHECK_EQ(ps[0].params, kLines);
+        CHECK_EQ(ps[0].count, 8u);
+        // (0, 0) to (0, -0.5) on the plane runs down y: a sixteenth up
+        if (ps[0].count == 8) CHECK(at_window(ps[0], 6, 32, 32 + 1.0f / 16) && at_window(ps[0], 7, 32, 16 + 1.0f / 16));
+    }
+    // a frustum plane: x beyond 1 is cut without an edge, edge 1 to 2 is all outside
+    put_vertex(r, s, 1, {1.5f, -0.5f, 0, 1}, kRed);
+    put_vertex(r, s, 2, {1.5f, 0.5f, 0, 1}, kGreen);
+    put_vertex(r, s, 0, {0.5f, -0.5f, 0, 1}, kBlack);
+    r.g3.draws.clear();
+    CHECK(run(r, s, d));
+    ps = passes(r);
+    CHECK_EQ(ps.size(), 1u);
+    if (ps.size() == 1) CHECK_EQ(ps[0].count, 4u);
+    // all outside the user plane: nothing
+    put_vertex(r, s, 0, {-0.5f, -0.5f, 0, 1}, kBlack);
+    put_vertex(r, s, 1, {-0.25f, -0.5f, 0, 1}, kRed);
+    put_vertex(r, s, 2, {-0.25f, 0.5f, 0, 1}, kGreen);
+    r.g3.draws.clear();
+    CHECK(run(r, s, d));
+    CHECK(r.g3.draws.empty());
+    r.fb.pipe_shader_destroy(&r.fb, p.vs);
+    r.fb.pipe_shader_destroy(&r.fb, p.fs);
+}
+
+// polygon modes per face, culled unfilled polygons, edge flags, offset of outlines, two-sided outlines
+void test_fallback_polygons() {
+    Rig r;
+    Prog p;
+    CHECK(build(r, kVs, kFs, p));
+    if (!p.ok) return;
+    Scene s;
+    scene(r, p, s);
+    std::memset(s.cb0.data(), 0, s.cb0.size() * 4u);
+    // a front face (window area positive with kPipeRsFrontCcw) and a back face
+    put_window(r, s, 0, 16, 16, kRed), put_window(r, s, 1, 48, 48, kGreen), put_window(r, s, 2, 48, 16, kBlue);
+    put_window(r, s, 3, 16, 16, kRed), put_window(r, s, 4, 48, 16, kGreen), put_window(r, s, 5, 48, 48, kBlue);
+    s.st.rs.poly_back = abi::PipePolyMode::kLine;
+    P::Draw d;
+    d.prim = PipePrim::kTriangles, d.count = 6;
+    CHECK(r.fb.pipe_draw_supported(&r.fb, s.st, d));
+    CHECK(run(r, s, d));
+    std::vector<Pass> ps = passes(r);
+    CHECK_EQ(ps.size(), 2u);
+    if (ps.size() == 2) {
+        CHECK_EQ(ps[0].params, kTris);
+        CHECK_EQ(ps[0].count, 3u);
+        CHECK(at_window(ps[0], 1, 48, 48));
+        CHECK_EQ(ps[1].params, kLines);
+        CHECK_EQ(ps[1].count, 6u);
+        // the edges in order; the last runs down x and moves a sixteenth
+        const float want[6][2] = {{16, 16}, {48, 16}, {48, 16}, {48, 48}, {48 + 1.0f / 16, 48}, {16 + 1.0f / 16, 16}};
+        for (uint32_t i = 0; i < ps[1].count && i < 6; ++i) CHECK(at_window(ps[1], i, want[i][0], want[i][1]));
+        CHECK(near(*ps[1].at(5, 4), 1.0f) && near(*ps[1].at(5, 5), 0.0f));
+        CHECK_EQ(r.g3.draws[1].regs[kCullFaceLinkerSetup] >> 16 & 3u, kCullNone);
+    }
+    // points for front faces
+    s.st.rs.poly_front = abi::PipePolyMode::kPoint, s.st.rs.poly_back = abi::PipePolyMode::kFill;
+    r.g3.draws.clear();
+    CHECK(run(r, s, d));
+    ps = passes(r);
+    CHECK_EQ(ps.size(), 2u);
+    if (ps.size() == 2) CHECK(ps[0].params == kPts && ps[0].count == 3u && ps[1].params == kTris && ps[1].count == 3u);
+    // culled outlines; the edge flag of vertex 1 drops the edge from it
+    s.st.rs.poly_front = s.st.rs.poly_back = abi::PipePolyMode::kLine;
+    s.st.rs.cull = abi::PipeCull::kBack;
+    const uint64_t ef = r.take(64);
+    const uint8_t flags[6] = {1, 0, 1, 1, 1, 1};
+    std::memcpy(r.drv.cpu(ef), flags, 6);
+    s.st.edge.mem = {ef, 6}, s.st.edge.stride = 1, s.st.edge.on = true;
+    r.g3.draws.clear();
+    CHECK(run(r, s, d));
+    ps = passes(r);
+    CHECK_EQ(ps.size(), 1u);
+    if (ps.size() == 1) {
+        CHECK_EQ(ps[0].count, 4u);
+        if (ps[0].count == 4) CHECK(at_window(ps[0], 0, 16, 16) && at_window(ps[0], 1, 48, 48) && at_window(ps[0], 2, 48 + 1.0f / 16, 16));
+    }
+    s.st.edge.on = false;
+    // offset: two steps of the 16 bit depth buffer per unit
+    s.st.rs.flags |= abi::kPipeRsOffsetLine, s.st.rs.offset_units = 1.0f;
+    r.g3.draws.clear();
+    CHECK(run(r, s, d));
+    ps = passes(r);
+    if (ps.size() == 1) CHECK(near(*ps[0].at(0, 2), 4.0f / 65535.0f, 1e-7f) && near(*ps[0].at(3, 2), 4.0f / 65535.0f, 1e-7f));
+    // flat shading leaves generic varyings smooth
+    s.st.rs.flags |= abi::kPipeRsFlatShade, s.st.rs.cull = abi::PipeCull::kNone;
+    r.g3.draws.clear();
+    CHECK(run(r, s, d));
+    ps = passes(r);
+    CHECK_EQ(ps.size(), 1u);
+    if (ps.size() == 1 && ps[0].count == 12u) CHECK(near(*ps[0].at(0, 4), 1.0f) && near(*ps[0].at(1, 5), 1.0f));
+    r.fb.pipe_shader_destroy(&r.fb, p.vs);
+    r.fb.pipe_shader_destroy(&r.fb, p.fs);
+
+    // two-sided: outlines of back faces take the back colour, as lines have no face
+    Prog t;
+    CHECK(build(r, kVsTwo, kFsTwo, t));
+    if (!t.ok) return;
+    Scene s2;
+    scene(r, t, s2);
+    put_window(r, s2, 0, 16, 16, kRed), put_window(r, s2, 1, 48, 16, kGreen), put_window(r, s2, 2, 48, 48, kBlue);
+    s2.st.rs.flags |= abi::kPipeRsTwoSide;
+    s2.st.rs.poly_back = abi::PipePolyMode::kLine;
+    gpu::Vec<uint32_t> outs;
+    CHECK(fallback::carried(t.p->vs, outs));
+    uint32_t front = ~0u;
+    for (uint32_t i = 0; i < outs.size(); ++i)
+        if (t.p->vs.outputs[outs[i]].sem == S::Sem::kColor) front = i;
+    CHECK(front != ~0u);
+    d.count = 3;
+    r.g3.draws.clear();
+    CHECK(run(r, s2, d));
+    ps = passes(r);
+    CHECK_EQ(ps.size(), 1u);
+    if (ps.size() == 1 && front != ~0u) {
+        CHECK_EQ(ps[0].count, 6u);
+        // vertex 0 (red) ends the last edge: 1 - red
+        const float* c = ps[0].at(5, 4 + front * 4u);
+        CHECK(near(c[0], 0.0f) && near(c[1], 1.0f) && near(c[2], 1.0f) && near(c[3], 0.0f));
+        CHECK(!(r.g3.draws[0].regs[kCullFaceLinkerSetup] & 0x30000u));
+    }
+    // flat-shaded outlines: the colour of the provoking vertex, blue
+    s2.st.rs.flags = (s2.st.rs.flags & ~abi::kPipeRsTwoSide) | abi::kPipeRsFlatShade;
+    s2.st.rs.poly_front = s2.st.rs.poly_back = abi::PipePolyMode::kLine;
+    r.g3.draws.clear();
+    CHECK(run(r, s2, d));
+    ps = passes(r);
+    CHECK_EQ(ps.size(), 1u);
+    if (ps.size() == 1 && front != ~0u) {
+        CHECK_EQ(ps[0].count, 6u);
+        for (uint32_t i = 0; i < ps[0].count; ++i) CHECK(near(*ps[0].at(i, 6 + front * 4u), 1.0f) && near(*ps[0].at(i, 4 + front * 4u), 0.0f));
+    }
+    r.fb.pipe_shader_destroy(&r.fb, t.vs);
+    r.fb.pipe_shader_destroy(&r.fb, t.fs);
+}
+
+// line stipple (draw_pipe_stipple.c): a pattern bit per pixel of the major axis, the counter across a strip
+void test_fallback_stipple() {
+    Rig r;
+    Prog p;
+    CHECK(build(r, kVs, kFs, p));
+    if (!p.ok) return;
+    Scene s;
+    scene(r, p, s);
+    std::memset(s.cb0.data(), 0, s.cb0.size() * 4u);
+    put_window(r, s, 0, 8, 10.5f, kRed), put_window(r, s, 1, 40, 10.5f, kGreen);
+    s.st.rs.flags |= abi::kPipeRsLineStipple, s.st.rs.line_pattern = 0x00ff, s.st.rs.line_factor = 1;
+    P::Draw d;
+    d.prim = PipePrim::kLines, d.count = 2;
+    CHECK(r.fb.pipe_draw_supported(&r.fb, s.st, d));
+    CHECK(run(r, s, d));
+    std::vector<Pass> ps = passes(r);
+    CHECK_EQ(ps.size(), 1u);
+    if (ps.size() == 1) {
+        CHECK_EQ(ps[0].params, kLines);
+        CHECK_EQ(ps[0].count, 4u);
+        const float want[4] = {8, 16, 24, 32};
+        for (uint32_t i = 0; i < ps[0].count && i < 4; ++i) CHECK(at_window(ps[0], i, want[i], 10.5f));
+        // the colour interpolated along the line
+        if (ps[0].count == 4) CHECK(near(*ps[0].at(1, 4), 0.75f) && near(*ps[0].at(1, 5), 0.25f));
+    }
+    // a strip goes on with the pattern: 8 to 12 on, 12 to 16 on (bits 4 to 7), 16 to 20 off
+    put_window(r, s, 1, 12, 10.5f, kGreen), put_window(r, s, 2, 20, 10.5f, kBlue);
+    d.prim = PipePrim::kLineStrip, d.count = 3;
+    r.g3.draws.clear();
+    CHECK(run(r, s, d));
+    ps = passes(r);
+    if (ps.size() == 1) {
+        CHECK_EQ(ps[0].count, 4u);
+        if (ps[0].count == 4) CHECK(at_window(ps[0], 2, 12, 10.5f) && at_window(ps[0], 3, 16, 10.5f));
+    }
+    // separate lines restart it: 12 to 20 all on
+    put_window(r, s, 2, 12, 10.5f, kGreen), put_window(r, s, 3, 20, 10.5f, kBlue);
+    d.prim = PipePrim::kLines, d.count = 4;
+    r.g3.draws.clear();
+    CHECK(run(r, s, d));
+    ps = passes(r);
+    if (ps.size() == 1) {
+        CHECK_EQ(ps[0].count, 4u);
+        if (ps[0].count == 4) CHECK(at_window(ps[0], 2, 12, 10.5f) && at_window(ps[0], 3, 20, 10.5f));
+    }
+    // factor 3: three pixels a bit
+    s.st.rs.line_pattern = 0x0005, s.st.rs.line_factor = 3;
+    put_window(r, s, 1, 40, 10.5f, kGreen);
+    d.count = 2;
+    r.g3.draws.clear();
+    CHECK(run(r, s, d));
+    ps = passes(r);
+    if (ps.size() == 1) {
+        CHECK_EQ(ps[0].count, 4u);
+        const float want[4] = {8, 11, 14, 17};
+        for (uint32_t i = 0; i < ps[0].count && i < 4; ++i) CHECK(at_window(ps[0], i, want[i], 10.5f));
+    }
+    // stippled outlines go on across the edges and restart per polygon: 60 pixels, dashes 0 to 8 and 16 to 20,
+    // 20 to 24 and 32 to 40, 48 to 56
+    s.st.rs.line_pattern = 0x00ff, s.st.rs.line_factor = 1;
+    s.st.rs.poly_front = s.st.rs.poly_back = abi::PipePolyMode::kLine;
+    put_window(r, s, 0, 16, 16, kRed), put_window(r, s, 1, 36, 16, kGreen), put_window(r, s, 2, 36, 36, kBlue);
+    put_window(r, s, 3, 16, 16, kRed), put_window(r, s, 4, 36, 16, kGreen), put_window(r, s, 5, 36, 36, kBlue);
+    d.prim = PipePrim::kTriangles, d.count = 6;
+    r.g3.draws.clear();
+    CHECK(run(r, s, d));
+    ps = passes(r);
+    if (ps.size() == 1) {
+        CHECK_EQ(ps[0].count, 20u);
+        if (ps[0].count == 20) {
+            CHECK(at_window(ps[0], 2, 32, 16) && at_window(ps[0], 4, 36, 16) && at_window(ps[0], 5, 36, 20));
+            CHECK(at_window(ps[0], 6, 36, 28) && at_window(ps[0], 8, 28 + 1.0f / 16, 28));
+            CHECK(at_window(ps[0], 10, 16, 16) && at_window(ps[0], 11, 24, 16));
+        }
+    }
+    r.fb.pipe_shader_destroy(&r.fb, p.vs);
+    r.fb.pipe_shader_destroy(&r.fb, p.fs);
+}
+
+// flat-shaded lines: the provoking vertex's colour, also where a clip plane cuts; smooth lines as quads
+void test_fallback_lines() {
+    Rig r;
+    Prog p;
+    CHECK(build(r, kVsTwo, kFsTwo, p));
+    if (!p.ok) return;
+    Scene s;
+    scene(r, p, s);
+    gpu::Vec<uint32_t> outs;
+    CHECK(fallback::carried(p.p->vs, outs));
+    CHECK_EQ(outs.size(), 2u);
+    uint32_t col = 4;
+    for (uint32_t i = 0; i < outs.size(); ++i)
+        if (p.p->vs.outputs[outs[i]].sem == S::Sem::kColor) col = 4 + i * 4u;
+    // indexed strips with a restart, the window x beyond the target cut
+    put_window(r, s, 0, 40, 10.5f, kRed), put_window(r, s, 1, 8, 10.5f, kGreen), put_window(r, s, 2, 8, 40.5f, kBlue);
+    put_window(r, s, 3, 100, 20.5f, kRed), put_window(r, s, 4, 32, 20.5f, kGreen);
+    const uint64_t ib = r.take(64);
+    const uint16_t idx[6] = {0, 1, 2, 0xffff, 3, 4};
+    std::memcpy(r.drv.cpu(ib), idx, sizeof idx);
+    s.st.ib.mem = {ib, sizeof idx}, s.st.ib.index_bytes = 2, s.st.ib.restart = true, s.st.ib.restart_index = 0xffff;
+    s.st.rs.flags |= abi::kPipeRsFlatShade;
+    P::Draw d;
+    d.prim = PipePrim::kLineStrip, d.count = 6, d.indexed = true;
+    CHECK(run(r, s, d));
+    std::vector<Pass> ps = passes(r);
+    CHECK_EQ(ps.size(), 1u);
+    if (ps.size() == 1) {
+        CHECK_EQ(ps[0].params, kLines);
+        CHECK_EQ(ps[0].count, 6u);
+        if (ps[0].count == 6) {
+            // down x: a sixteenth on x; the second line runs up y; the third is cut at x = 64
+            CHECK(at_window(ps[0], 0, 40 + 1.0f / 16, 10.5f) && at_window(ps[0], 1, 8 + 1.0f / 16, 10.5f));
+            CHECK(at_window(ps[0], 2, 8, 10.5f) && at_window(ps[0], 3, 8, 40.5f));
+            CHECK(at_window(ps[0], 4, 64 + 1.0f / 16, 20.5f) && at_window(ps[0], 5, 32 + 1.0f / 16, 20.5f));
+            const uint32_t want[6] = {1, 1, 2, 2, 1, 1}; // green, blue, green
+            for (uint32_t i = 0; i < 6; ++i) CHECK(near(*ps[0].at(i, col + want[i]), 1.0f) && near(*ps[0].at(i, col), 0.0f));
+        }
+    }
+    s.st.ib.restart = false;
+    s.st.rs.flags &= ~abi::kPipeRsFlatShade;
+    // smooth: (across, half width, along, half length) at the corners, half a pixel beyond the ends
+    put_window(r, s, 0, 8, 10.5f, kRed), put_window(r, s, 1, 40, 10.5f, kGreen);
+    s.st.rs.flags |= abi::kPipeRsLineSmooth, s.st.rs.line_width = 1.0f;
+    d = {};
+    d.prim = PipePrim::kLines, d.count = 2;
+    r.g3.draws.clear();
+    CHECK(run(r, s, d));
+    ps = passes(r);
+    CHECK_EQ(ps.size(), 1u);
+    if (ps.size() == 1) {
+        CHECK_EQ(ps[0].params, kTris);
+        CHECK_EQ(ps[0].count, 6u);
+        CHECK_EQ(ps[0].stride, 16u);
+        // corners 2, 1, 0, 3, 1, 2 of grate's aaline_quad
+        const float want[6][6] = {{40.5f, 11.5f, -1, 1, 16.5f, 16.5f}, {7.5f, 9.5f, 1, 1, -16.5f, 16.5f},
+                                  {7.5f, 11.5f, -1, 1, -16.5f, 16.5f}, {40.5f, 9.5f, 1, 1, 16.5f, 16.5f},
+                                  {7.5f, 9.5f, 1, 1, -16.5f, 16.5f},   {40.5f, 11.5f, -1, 1, 16.5f, 16.5f}};
+        for (uint32_t i = 0; i < ps[0].count && i < 6; ++i) {
+            CHECK(at_window(ps[0], i, want[i][0], want[i][1]));
+            for (uint32_t k = 0; k < 4; ++k) CHECK(near(*ps[0].at(i, 12 + k), want[i][2 + k]));
+        }
+    }
+    bool aa = false;
+    const ShaderObj* fs = obj(p.fs);
+    for (size_t i = 0; i < fs->variants.size(); ++i) aa |= fs->variants[i]->key.aaline >= 0;
+    CHECK(aa);
+    // wide: half the width plus half a pixel
+    s.st.rs.line_width = 3.0f;
+    r.g3.draws.clear();
+    CHECK(run(r, s, d));
+    ps = passes(r);
+    if (ps.size() == 1 && ps[0].count == 6) CHECK(at_window(ps[0], 0, 40.5f, 12.5f) && near(*ps[0].at(0, 13), 2.0f));
+    r.fb.pipe_shader_destroy(&r.fb, p.vs);
+    r.fb.pipe_shader_destroy(&r.fb, p.fs);
+}
+
 void test_declines() {
     Rig r;
     Prog p;
@@ -939,14 +1325,21 @@ void test_declines() {
     s.st.attrib[1].fmt = PipeFmt::kR10G10B10A2Unorm;
     CHECK(!r.fb.pipe_draw_supported(&r.fb, s.st, d));
     s.st.attrib[1].fmt = PipeFmt::kR32G32B32A32Float;
+    // line stipple has no part in triangles, polygon stipple is declined
     s.st.rs.flags |= abi::kPipeRsLineStipple;
+    CHECK(r.fb.pipe_draw_supported(&r.fb, s.st, d));
+    s.st.rs.flags ^= abi::kPipeRsLineStipple | abi::kPipeRsPolyStipple;
     CHECK(!r.fb.pipe_draw_supported(&r.fb, s.st, d));
-    s.st.rs.flags &= ~abi::kPipeRsLineStipple;
+    s.st.rs.flags &= ~abi::kPipeRsPolyStipple;
     s.st.blend[0].logic = true, s.st.blend[0].logic_op = abi::PipeLogicOp::kXor;
     CHECK(!r.fb.pipe_draw_supported(&r.fb, s.st, d));
     s.st.blend[0].logic = false;
+    // clip planes go to the fallback, which needs the IR
     s.st.rs.clip_mask = 1;
+    CHECK(r.fb.pipe_draw_supported(&r.fb, s.st, d));
+    s.st.vs_ir = nullptr;
     CHECK(!r.fb.pipe_draw_supported(&r.fb, s.st, d));
+    s.st.vs_ir = &p.p->vs;
     s.st.rs.clip_mask = 0;
     CHECK(r.fb.pipe_draw_supported(&r.fb, s.st, d));
     // caps and formats
@@ -975,6 +1368,10 @@ int main() {
     test_fp_dma();
     test_clear_and_layout();
     test_fences_and_2d();
+    test_fallback_clip();
+    test_fallback_polygons();
+    test_fallback_stipple();
+    test_fallback_lines();
     test_declines();
     std::printf("gr3d: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

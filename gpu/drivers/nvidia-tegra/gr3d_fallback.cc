@@ -139,8 +139,8 @@ bool fallback_draw(Gr3d& g, const P::State& st, const P::Draw& d, const char** w
         ps.vs = reinterpret_cast<P::Shader*>(q ? vs->pass_aa : vs->pass);
         ps.nattrib = nout + (q ? 2u : 1u);
         for (uint32_t i = 0; i < ps.nattrib; ++i) ps.attrib[i] = {static_cast<uint8_t>(i), 0, abi::PipeFmt::kR32G32B32A32Float, 16u * i};
-        // filled triangles keep their facing for two-sided colour, lines and points have none; their flat colours
-        // are the provoking vertex's on all vertices already
+        // filled triangles keep their facing for two-sided colour, lines and points have none (their FrontFacing:
+        // UNVERIFIED); their flat colours are the provoking vertex's on all vertices already
         const uint32_t keep = abi::kPipeRsTwoSide | abi::kPipeRsFlatShade;
         ps.rs.flags = (ps.rs.flags & ~keep) | (r.kind == fallback::Kind::kTriangles ? f & keep : 0u);
         P::Draw pd;
