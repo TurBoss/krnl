@@ -225,6 +225,32 @@ int __getf2(long double a, long double b) { return quad_cmp(a, b, -1); }
 // The SPARC V9 ABI passes quad operands of its _Qp_* helpers by reference.
 double _Qp_qtod(const long double* x) { return quad_to_double(*x); }
 void _Qp_dtoq(long double* to, double x) { *to = double_to_quad(x); }
+float _Qp_qtos(const long double* x) { return __trunctfsf2(*x); }
+void _Qp_stoq(long double* to, float x) { *to = __extendsftf2(x); }
+int32_t _Qp_qtoi(const long double* x) { return __fixtfsi(*x); }
+uint32_t _Qp_qtoui(const long double* x) { return __fixunstfsi(*x); }
+int64_t _Qp_qtox(const long double* x) { return __fixtfdi(*x); }
+uint64_t _Qp_qtoux(const long double* x) { return __fixunstfdi(*x); }
+void _Qp_itoq(long double* to, int32_t x) { *to = __floatsitf(x); }
+void _Qp_uitoq(long double* to, uint32_t x) { *to = __floatunsitf(x); }
+void _Qp_xtoq(long double* to, int64_t x) { *to = __floatditf(x); }
+void _Qp_uxtoq(long double* to, uint64_t x) { *to = __floatunditf(x); }
+void _Qp_add(long double* to, const long double* a, const long double* b) { *to = __addtf3(*a, *b); }
+void _Qp_sub(long double* to, const long double* a, const long double* b) { *to = __subtf3(*a, *b); }
+void _Qp_mul(long double* to, const long double* a, const long double* b) { *to = __multf3(*a, *b); }
+void _Qp_div(long double* to, const long double* a, const long double* b) { *to = __divtf3(*a, *b); }
+// 0 equal, 1 less, 2 greater, 3 unordered: the values of an fcc field
+int _Qp_cmp(const long double* a, const long double* b) {
+    const int r = quad_cmp(*a, *b, 3);
+    return r == 3 ? 3 : r < 0 ? 1 : r > 0 ? 2 : 0;
+}
+int _Qp_cmpe(const long double* a, const long double* b) { return _Qp_cmp(a, b); }
+int _Qp_feq(const long double* a, const long double* b) { return _Qp_cmp(a, b) == 0; }
+int _Qp_fne(const long double* a, const long double* b) { return _Qp_cmp(a, b) != 0; }
+int _Qp_flt(const long double* a, const long double* b) { return _Qp_cmp(a, b) == 1; }
+int _Qp_fle(const long double* a, const long double* b) { const int r = _Qp_cmp(a, b); return r == 0 || r == 1; }
+int _Qp_fgt(const long double* a, const long double* b) { return _Qp_cmp(a, b) == 2; }
+int _Qp_fge(const long double* a, const long double* b) { const int r = _Qp_cmp(a, b); return r == 0 || r == 2; }
 #endif
 
 }
