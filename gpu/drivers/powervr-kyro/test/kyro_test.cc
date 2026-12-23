@@ -1,5 +1,5 @@
 // Host test of the KYRO II driver on a model of the card: core clock and SDRAM, mode setting, PLL, LUT, DDC and EDID,
-// the CH7009 encoder, the cursor, scanout flips and DPMS
+// the CH7009 encoder, the cursor, scanout flips and DPMS; 3D scenes on the ISP and TSP model against the software pipe
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -8,8 +8,13 @@
 #undef main
 #include "drivers/powervr-kyro/driver.cc"
 #include "drivers/powervr-kyro/kyro_display.cc"
+#include "drivers/powervr-kyro/kyro_3d.cc"
+#include "drivers/powervr-kyro/kyro_render.cc"
 #include "drivers/powervr-kyro/test/emu.h"
 #include "drivers/common/test/fixed_driver.h"
+#include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 
 extern "C" {
@@ -188,8 +193,11 @@ void test_init() {
     g_where = "init, 16 MiB";
     c = {};
     c.vram = 16u << 20;
-    check(open_card(c) && g_kyro.vram == 16u << 20 && g_kyro.base.vram_low_end + K::kCursorSlot * 2 == 16u << 20, "%s: %u MB, heap below %zx",
-          g_where.c_str(), g_kyro.vram >> 20, g_kyro.base.vram_low_end);
+    const bool opened = open_card(c);
+    const uint32_t scene = K::scene_bytes(16u << 20);
+    check(opened && g_kyro.vram == 16u << 20 && g_kyro.scene_off == ((16u << 20) - K::kCursorSlot * 2 - scene) / 0x10000 * 0x10000 &&
+              g_kyro.base.vram_low_end == g_kyro.scene_off && g_kyro.pb_dwords * 4 + KYRO_SCENE_PB_OFFSET >= scene,
+          "%s: open %d, %u MB, heap below %zx", g_where.c_str(), opened, g_kyro.vram >> 20, g_kyro.base.vram_low_end);
 }
 
 // The six positions per axis give back the mode
@@ -353,10 +361,507 @@ void test_scanout_dpms() {
     }
 }
 
+
+// --- 3D ---
+
+bool open_3d(uint32_t vram = kVram) {
+    CardCfg c;
+    c.vram = vram;
+    const bool ok = open_card(c);
+    g_rig.caps = {};
+    if (ok) g_kyro.base.pipe_caps(&g_kyro.base, g_rig.caps);
+    return check(ok && g_kyro.base.draw_tris, "3D card open");
+}
+
+emu::Rgba rgba_of(const emu::Color& c) {
+    emu::Rgba o;
+    for (int k = 0; k < 4; ++k) o.c[k] = static_cast<float>(c.c[k]);
+    return o;
+}
+
+// The combiners the driver makes of the units' environments, evaluated without the 8 bits between the stages
+bool kyro_fragment(const P::State& st, uint32_t units, const emu::Color& primary, const emu::Color* tex, emu::Color& out, const char*& why) {
+    uint32_t unit[2], n = 0;
+    for (uint32_t u = 0; u < soft::kUnits; ++u)
+        if (units >> u & 1) {
+            if (n == 2) return why = "texture units", false;
+            unit[n++] = u;
+        }
+    K::drm_kyro_combiner c[2] = {};
+    uint32_t constant = 0;
+    if (!K::env_combiners(*st.ff, unit, n, c, constant, why)) return false;
+    const emu::Rgba prim = rgba_of(primary), cst = rgba_of(emu::unpack(constant));
+    emu::Rgba prev = prim;
+    std::string err;
+    for (uint32_t s = 0; s < n; ++s) prev = emu::combine(K::kyro_combine_word(&c[s]), prim, prev, rgba_of(tex[unit[s]]), cst, true, err, true);
+    for (int k = 0; k < 4; ++k) out.c[k] = prev.c[k];
+    return err.empty() || (why = "combine word", false);
+}
+
+// Whether any combine half of the hardware computes one half of an environment: every source, complement, bias and mode
+// against the GL formula at random colours; PREVIOUS of the first stage unrelated to the primary colour
+bool half_exists(const abi::PipeTexEnv& e, bool rgb, uint32_t stage) {
+    constexpr int kSamples = 48;
+    emu::Color src[kSamples][4], other[kSamples];
+    double want[kSamples][4];
+    for (int i = 0; i < kSamples; ++i) {
+        for (int k = 0; k < 4; ++k) {
+            emu::Color& c = src[i][k];
+            c = random_color();
+            if (i < 16) // the corners, where saturated scales show
+                for (double& v : c.c) v = i >> k & 1;
+            else if (i % 4 == 0) // small values
+                for (double& v : c.c) v *= 0.1;
+        }
+        if (!stage) src[i][3] = src[i][2];
+        other[i] = stage ? src[i][3] : random_color();
+        for (int k = 0; k < 4; ++k) want[i][k] = env_gl(e, k, src[i]);
+    }
+    const uint32_t s02 = rgb ? 8 : 4, n = s02 * 4 * s02 * 4 * 16 * 2 * 4;
+    std::string err;
+    for (uint32_t c = 0; c < n; ++c) {
+        uint32_t v = c;
+        const uint32_t s0 = v % s02, s1 = (v /= s02) % 4, s2 = (v /= 4) % s02, s3 = (v /= s02) % 4, comp = (v /= 4) % 16, bias = (v /= 16) % 2, mode = v / 2;
+        const uint32_t w = rgb ? s3 << 30 | s2 << 27 | s1 << 25 | s0 << 22 | comp << 18 | bias << 17 | mode << 15 : s3 << 13 | s2 << 11 | s1 << 9 | s0 << 7 | comp << 3 | bias << 2 | mode;
+        bool same = true;
+        for (int i = 0; i < kSamples && same; ++i) {
+            const emu::Rgba tex = rgba_of(src[i][0]), cst = rgba_of(src[i][1]), prim = rgba_of(src[i][2]), prev = rgba_of(other[i]);
+            for (int k = rgb ? 0 : 3; k < (rgb ? 3 : 4) && same; ++k)
+                same = std::fabs(emu::combine_half(w, rgb, k, prim, prev, tex, cst, true, err, true) - want[i][k]) < 1e-5;
+        }
+        // an identity holds everywhere: thousands more, near the ends of each component's range as often as inside
+        for (int i = 0; i < 4000 && same; ++i) {
+            emu::Color c[4], o = random_color();
+            for (emu::Color& x : c)
+                for (double& v : x.c) {
+                    const double r = rnd(256) / 255.0;
+                    v = std::array<double, 5>{0, 1, r, r * 0.1, 1 - r * 0.1}[rnd(5)];
+                }
+            if (!stage) c[3] = c[2];
+            const emu::Rgba tex = rgba_of(c[0]), cst = rgba_of(c[1]), prim = rgba_of(c[2]), prev = rgba_of(stage ? c[3] : o);
+            for (int k = rgb ? 0 : 3; k < (rgb ? 3 : 4) && same; ++k) same = std::fabs(emu::combine_half(w, rgb, k, prim, prev, tex, cst, true, err, true) - env_gl(e, k, c)) < 1e-5;
+        }
+        if (same) return true;
+    }
+    return false;
+}
+
+// Every mode with every source and operand on both stages against the GL formulas; an environment the solver cannot
+// place has to be named, and for a sample of them no combine word of the hardware may exist; the classic environments
+// always fit
+void test_env_kyro(uint32_t rounds) {
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    uint32_t all = 0, missing = 0, searched = 0, found = 0;
+    auto run = [&](uint32_t units, uint32_t stage, bool must, int half) {
+        ++all;
+        for (uint32_t i = 0; i < rounds; ++i) {
+            emu::Color src[8 + soft::kUnits] = {{}, {}, random_color()}, want = src[2], got;
+            for (uint32_t u = 0; u < 2; ++u) src[8 + u] = random_color();
+            const char* why = nullptr;
+            if (!kyro_fragment(*st, units, src[2], src + 8, got, why)) {
+                check(!must && why && !strcmp(why, "texture environment"), "environment of stage %u missing: %s", stage, why ? why : "");
+                ++missing;
+                if (half >= 0 && one_in(64)) { // stage 1 sees stage 0's own result as PREVIOUS
+                    ++searched;
+                    const abi::PipeTexEnv& e = f->unit[stage].env;
+                    if (half_exists(e, half == 0, stage)) {
+                        ++found;
+                        check(false, "stage %u %s op %u src %u %u %u operand %u %u %u shift %u: a combine word exists", stage, half ? "alpha" : "rgb", half ? e.op_a : e.op_rgb,
+                              half ? e.src_a[0] : e.src_rgb[0], half ? e.src_a[1] : e.src_rgb[1], half ? e.src_a[2] : e.src_rgb[2], half ? e.operand_a[0] : e.operand_rgb[0],
+                              half ? e.operand_a[1] : e.operand_rgb[1], half ? e.operand_a[2] : e.operand_rgb[2], half ? e.shift_a : e.shift_rgb);
+                    }
+                }
+                return;
+            }
+            for (uint32_t s = 0; s < 2; ++s) {
+                if (!(units >> s & 1)) continue;
+                src[0] = src[8 + s], src[1] = emu::unpack(argb(f->unit[s].env.constant)), src[3] = want;
+                emu::Color o;
+                for (int k = 0; k < 4; ++k) o.c[k] = env_gl(f->unit[s].env, k, src);
+                want = o;
+            }
+            double err = 0;
+            for (int k = 0; k < 4; ++k) err = std::max(err, std::fabs(got.c[k] - want.c[k]));
+            const abi::PipeTexEnv& e = f->unit[stage].env;
+            if (!check(err < 1e-5, "stage %u of %u: rgb op %u src %u %u %u operand %u %u %u shift %u, alpha op %u src %u %u %u operand %u %u %u shift %u: error %g", stage, units,
+                       e.op_rgb, e.src_rgb[0], e.src_rgb[1], e.src_rgb[2], e.operand_rgb[0], e.operand_rgb[1], e.operand_rgb[2], e.shift_rgb, e.op_a, e.src_a[0], e.src_a[1],
+                       e.src_a[2], e.operand_a[0], e.operand_a[1], e.operand_a[2], e.shift_a, err))
+                return;
+        }
+    };
+    auto plain = [&](uint32_t units) { // the units' constant is one (A6R5G5B5 exact)
+        float cst[4] = {static_cast<float>(rnd(32)) / 31, static_cast<float>(rnd(32)) / 31, static_cast<float>(rnd(32)) / 31, static_cast<float>(rnd(64)) / 63};
+        for (uint32_t u = 0; u < 2; ++u) plain_env(f->unit[u].env), memcpy(f->unit[u].env.constant, cst, sizeof(cst)), f->unit[u].flags = units >> u & 1 ? abi::kPipeEnvEnable : 0;
+    };
+    for (uint32_t stage = 0; stage < 2; ++stage) {
+        const uint32_t units = stage ? 3 : 1 + 2 * rnd(2);
+        for (uint32_t op = 0; op < 6; ++op) {
+            const uint32_t n = op == 0 ? 1 : op == static_cast<uint32_t>(PipeEnvOp::kInterpolate) ? 3 : 2;
+            for (uint32_t shift = 0; shift < (op == static_cast<uint32_t>(PipeEnvOp::kSubtract) ? 1u : 3u); ++shift)
+                for (uint32_t i = 0; i < 1u << 4 * n; ++i) { // 2 bits of source (texture, constant, primary, previous) and operand
+                    plain(units);
+                    abi::PipeTexEnv& e = f->unit[stage].env;
+                    e.op_rgb = op, e.shift_rgb = shift;
+                    for (uint32_t k = 0; k < n; ++k) e.src_rgb[k] = i >> 4 * k & 3, e.operand_rgb[k] = i >> (4 * k + 2) & 3;
+                    run(units, stage, false, 0);
+                    plain(units), e.op_a = op, e.shift_a = shift, e.op_rgb = static_cast<uint32_t>(PipeEnvOp::kModulate);
+                    for (uint32_t k = 0; k < n; ++k) e.src_a[k] = i >> 4 * k & 3, e.operand_a[k] = 2 + (i >> (4 * k + 2) & 1);
+                    run(units, stage, false, 1);
+                }
+        }
+        for (const Classic c : {kModulateEnv, kReplaceEnv, kDecal, kBlendEnv, kAddEnv}) {
+            plain(units), classic_env(f->unit[stage].env, c, units);
+            memcpy(f->unit[stage].env.constant, f->unit[1 - stage].env.constant, sizeof(f->unit[0].env.constant));
+            run(units, stage, true, -1);
+        }
+    }
+    // the texture of the other stage, dot products, subtraction with a scale and two constants are not there
+    const char* why = nullptr;
+    emu::Color src[2] = {random_color(), random_color()}, got;
+    auto missing_one = [&](const char* name, const char* reason, auto&& set) {
+        plain(3), set(f->unit[0].env, f->unit[1].env), why = nullptr;
+        check(!kyro_fragment(*st, 3, src[0], src, got, why) && why && !strcmp(why, reason), "environment %s: %s", name, why ? why : "taken");
+    };
+    missing_one("other texture", "texture environment", [](abi::PipeTexEnv& a, abi::PipeTexEnv&) { a.src_rgb[0] = static_cast<uint32_t>(PipeEnvSrc::kTexture0) + 1; });
+    missing_one("dot3", "texture environment", [](abi::PipeTexEnv& a, abi::PipeTexEnv&) { a.op_rgb = static_cast<uint32_t>(PipeEnvOp::kDot3Rgb); });
+    missing_one("subtract x2", "texture environment", [](abi::PipeTexEnv& a, abi::PipeTexEnv&) { a.op_rgb = static_cast<uint32_t>(PipeEnvOp::kSubtract), a.shift_rgb = 1; });
+    missing_one("two constants", "texture environment colour of each unit", [](abi::PipeTexEnv& a, abi::PipeTexEnv& b) {
+        a.src_rgb[0] = b.src_rgb[0] = static_cast<uint32_t>(PipeEnvSrc::kConstant), a.constant[0] = 0, b.constant[0] = 1;
+    });
+    printf("%u environments, %u the combiners cannot hold, %u of them searched, %u with a combine word\n", all, missing, searched, found);
+}
+
+void setup_rig() {
+    g_rig.name = "KYRO II", g_rig.dev = &g_kyro.base, g_rig.vram = &g_emu.vram, g_rig.units = 2;
+    g_rig.one_env_color = true;                       // one constant colour in the state block
+    g_rig.bias_below = g_rig.bias_above = 4;          // quarter levels
+    g_rig.lod_clamps = g_rig.stipple4 = false;
+    g_rig.level_note = "texture base level";          // levels below 8 texels or off the 128-byte grid
+    g_rig.target_alpha = false;                       // what pack mode 8888 writes to alpha is not known
+    g_rig.vertex_color_bits = 8;                      // colours of clipped vertices in 8 bits
+    g_rig.texel_slack = 0.5f;                         // texture coordinates as 16-bit floats with 11 bits of mantissa
+    g_rig.z24_tolerance = 48;                         // D28S4 truncates to 18 bits of mantissa: 32 unorm24 steps below 1, and float planes
+    g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm};
+    g_rig.open = [] { open_3d(); };
+    g_rig.finish = [] {
+        g_kyro.base.hw_wait_idle(&g_kyro.base);
+        check(!g_kyro.running && !g_emu.rendering && !g_kyro.dead, "%s: render still running", g_where.c_str());
+    };
+    // What the card draws without notes: environments the combiners hold, one filter for both directions, biases within
+    // the field, fog folded into one stage's colours, no secondary colour with two stages, no alpha test with stencil
+    g_rig.scene = [](P::State& st, P::Fixed& f) {
+        uint32_t unit[2], n = 0;
+        for (uint32_t u = 0; u < g_rig.units; ++u)
+            if (f.unit[u].flags & abi::kPipeEnvEnable) unit[n++] = u;
+        K::drm_kyro_combiner c[2];
+        uint32_t constant;
+        const char* why;
+        if (n && !K::env_combiners(f, unit, n, c, constant, why))
+            for (uint32_t i = 0; i < n; ++i) {
+                float keep[4];
+                memcpy(keep, f.unit[unit[i]].env.constant, sizeof(keep));
+                classic_env(f.unit[unit[i]].env, kModulateEnv, 0), memcpy(f.unit[unit[i]].env.constant, keep, sizeof(keep));
+            }
+        for (uint32_t i = 0; i < n; ++i) {
+            P::Sampler& s = st.tex[1][unit[i]].samp;
+            s.min = s.mag;
+            for (abi::PipeWrap& w : s.wrap)
+                if (w == abi::PipeWrap::kClamp && s.mag == abi::PipeFilter::kLinear) w = abi::PipeWrap::kClampToEdge;
+            const bool nearest = s.mip == abi::PipeMipFilter::kNearest;
+            s.lod_bias = std::clamp(s.lod_bias, nearest ? -2.25f : -1.75f, nearest ? 1.5f : 2.0f);
+        }
+        if (n == 2) f.fog = abi::PipeFog::kOff, f.frag_flags &= ~abi::kPipeFragColorSum;
+        if (n == 1 && f.fog != abi::PipeFog::kOff) {
+            K::Equation rgb;
+            bool uses = false;
+            const K::FogFold fold = K::env_equation(f.unit[unit[0]].env, true, 0, unit[0], rgb, uses) ? K::fog_fold(rgb) : K::kFoldNone;
+            if (fold == K::kFoldNone) f.fog = abi::PipeFog::kOff;
+            if (fold == K::kFoldReplace) f.frag_flags &= ~abi::kPipeFragColorSum; // the texel may reach one
+        }
+        if (st.ds.stencil) f.alpha_func = PipeCompare::kAlways;
+    };
+    // the fog folded into the vertex colours is exact with one fog factor per triangle
+    g_rig.triangle = [](const P::State& st, fb::tnl::Vertex* v) {
+        if (st.ff->fog == abi::PipeFog::kOff) return;
+        for (int k = 1; k < 3; ++k) v[k].spec = (v[k].spec & 0xffffffu) | (v[0].spec & 0xff000000u);
+        for (int k = 0; k < 3; ++k) // colour sums below one
+            for (int b = 0; b < 24; b += 8) {
+                const uint32_t p = v[k].argb >> b & 255, sc = v[k].spec >> b & 255;
+                if (p + sc > 255) v[k].spec = (v[k].spec & ~(255u << b)) | (255 - p) << b;
+            }
+    };
+    g_rig.counts = [] {
+        char s[300];
+        auto n = [](uint64_t v) { return static_cast<unsigned long>(v); };
+        const K::RenderStats& r = g_kyro.rstats;
+        const emu::Isp& i = g_emu.isp;
+        snprintf(s, sizeof(s), "%lu renders (%lu full), %lu tiles, %lu objects (%lu quads, %lu two stages, %lu punch-through, %lu translucent, %lu offset), textures %lu linear %lu twiddled %lu mipmapped %lu DXT1, %lu loads",
+                 n(r.scenes), n(r.full), n(i.tiles), n(i.objects), n(i.quads), n(i.two_stage), n(i.punch), n(i.translucent), n(i.offset), n(i.linear), n(i.twiddled), n(i.mipmapped), n(i.dxt), n(i.loaded));
+        return std::string(s);
+    };
+}
+
+// Drawing to a single level texture of target use and sampling it in the next draw, with no wait in between; the depth
+// test of the first draw against its clear; other textures are twiddled and no target
+void test_render_to_texture_kyro(uint32_t rounds) {
+    g_rig.open();
+    auto f = std::make_unique<P::Fixed>();
+    auto target = [](uint32_t w, uint32_t h, uint32_t at) { // drawn to: linear
+        P::Texture t;
+        t.fmt = PipeFmt::kB8G8R8A8Unorm, t.target = PipeTexTarget::k2D, t.width = w, t.height = h, t.levels = 1, t.driver_layout = true;
+        t.use = abi::kTexUseSampled | abi::kTexUseTarget, t.mem = {at, dev()->pipe_tex_size(dev(), t)};
+        check(t.mem.size == uint64_t{w} * h * 4, "target texture %ux%u: %lu bytes", w, h, static_cast<unsigned long>(t.mem.size));
+        return t;
+    };
+    const P::Texture tex[2] = {target(128, 64, g_rig.tex_at), target(64, 32, g_rig.tex_at + kTexRoom)};
+    const P::Texture mipped = make_texture(PipeTexTarget::k2D, 64, 64, PipeFmt::kB8G8R8A8Unorm, 7, g_rig.tex_at + 2 * kTexRoom);
+    for (uint32_t round = 0; round < rounds; ++round) {
+        g_where = g_rig.name + ", render to texture " + std::to_string(round);
+        g_notes.clear();
+        std::unique_ptr<P::State> st(new_state(*f));
+        *f = {};
+        const P::Texture& t = tex[rnd(2)];
+        st->ncolor = 1, st->color[0] = level_of(t, 0, 0);
+        P::Texture z;
+        z.fmt = rnd(2) ? PipeFmt::kZ16Unorm : PipeFmt::kZ24UnormS8Uint, z.target = PipeTexTarget::k2D;
+        z.width = t.width, z.height = t.height, z.driver_layout = true, z.levels = 1;
+        z.mem = {g_rig.depth_at, dev()->pipe_tex_size(dev(), z)}, st->zs = level_of(z, 0, 0);
+        check(z.mem.size, "depth texture");
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = 0.5f;
+        uint32_t want[2];
+        for (uint32_t i = 0; i < 2; ++i) {
+            const uint32_t bits = 1 + rnd(7);
+            float o[4];
+            for (int k = 0; k < 4; ++k) o[k] = static_cast<float>(k == 3 ? 1 : bits >> k & 1);
+            want[i] = argb(o);
+            if (!i) memcpy(c.color, o, sizeof(o));
+        }
+        const bool ok = dev()->pipe_clear(dev(), *st, c);
+        std::vector<float> data;
+        const float w = static_cast<float>(t.width), h = static_cast<float>(t.height);
+        quad(data, 0, 0, w / 2, h, 0.25f, want[1], nullptr), quad(data, 0, w / 2, w, h, 0.75f, want[1], nullptr);
+        st->ds.depth_test = st->ds.depth_write = true, st->ds.depth_func = PipeCompare::kLess;
+        fb::tnl::Batch b;
+        b.data = data.data(), b.verts = 12, b.stride = 6;
+        bool drawn = dev()->draw_tris(dev(), *st, b);
+        if (round == 0) { // a texture without target use is twiddled: the draw goes back to the caller
+            P::State m = *st;
+            m.color[0] = level_of(mipped, 0, 0), m.zs = {}, m.ds = {};
+            check(!dev()->draw_tris(dev(), m, b) && dev()->pipe_reason, "%s: target in a twiddled texture declined", g_where.c_str());
+        }
+        st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = {}, st->ds = {};
+        f->unit[0].flags = abi::kPipeEnvEnable;
+        plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
+        P::TexBinding& tb = st->tex[1][0];
+        tb.tex = t, tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.mag = tb.samp.min = abi::PipeFilter::kNearest;
+        float tc[4][3] = {};
+        corners(t, 0, 0, tc);
+        std::vector<float> show;
+        quad(show, 1, 0, w, h, 0, ~0u, tc);
+        b.data = show.data(), b.verts = 6, b.stride = 10, b.units = 1;
+        drawn &= dev()->draw_tris(dev(), *st, b);
+        g_rig.finish();
+        const std::vector<uint32_t> px = pixels(st->color[0], true);
+        uint32_t bad = 0;
+        for (uint32_t y = 0; y < static_cast<uint32_t>(h); ++y)
+            for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x) bad += ((px[y * kW + x] ^ want[x < static_cast<uint32_t>(w) / 2]) & 0xffffffu) != 0;
+        check(ok && drawn && !bad && g_notes.empty(), "%s: %u wrong pixels", g_where.c_str(), bad);
+    }
+}
+
+// More triangles than the parameter block holds: the scene renders when full and the next one loads colour, depth and
+// stencil; layers of quads, each in front of the one before, the last one shows
+// cell: small quads in few layers, or 0: quads over the whole window in many layers (long tile lists)
+void test_full_scene(uint32_t vram, uint32_t cell) {
+    open_3d(vram);
+    g_where = "full parameter block, " + std::to_string(vram >> 20) + " MiB, cells of " + std::to_string(cell);
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
+    P::Clear c;
+    c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks, c.depth = 1;
+    bool ok = dev()->pipe_clear(dev(), *st, c);
+    st->ds.depth_test = st->ds.depth_write = true, st->ds.depth_func = PipeCompare::kLess;
+    st->ds.stencil = true, st->ds.front.func = PipeCompare::kAlways, st->ds.front.zpass = abi::PipeStencilOp::kIncrSat, st->ds.front.writemask = 15;
+    st->ds.back = st->ds.front;
+    const uint32_t kCell = cell ? cell : kW, kLayers = cell ? 24 : 4000;
+    auto color = [](uint32_t layer, uint32_t x, uint32_t y) { return 0xff000000u | (layer * 10u & 255) << 16 | (x * 7u & 255) << 8 | (y * 5u & 255); };
+    std::vector<float> data;
+    for (uint32_t layer = 0; layer < kLayers; ++layer) {
+        data.clear();
+        const float z = 0.9f - static_cast<float>(layer) * (0.72f / static_cast<float>(kLayers));
+        for (uint32_t y = 0; y < kH; y += kCell)
+            for (uint32_t x = 0; x < kW; x += kCell)
+                for (const int k : {0, 1, 2, 2, 1, 3}) { // the back layers drawn the other way round
+                    const fb::tnl::Vertex v = {static_cast<float>(x + (k & 1 ? kCell : 0)), static_cast<float>(y + (k >> 1 ? kCell : 0)), layer & 1 ? z : z, 1.0f, color(layer, x, y), 0xff000000u};
+                    const float* p = reinterpret_cast<const float*>(&v);
+                    data.insert(data.end(), p, p + 6);
+                }
+        fb::tnl::Batch b;
+        b.data = data.data(), b.verts = static_cast<uint32_t>(data.size() / 6), b.stride = 6;
+        ok &= dev()->draw_tris(dev(), *st, b);
+    }
+    g_rig.finish();
+    const std::vector<uint32_t> px = pixels(st->color[0], true), zs = pixels(st->zs, true);
+    uint32_t bad = 0, zbad = 0;
+    for (uint32_t i = 0; i < kW * kH; ++i) {
+        bad += (px[i] & 0xffffffu) != (color(kLayers - 1, i % kW / kCell * kCell, i / kW / kCell * kCell) & 0xffffffu);
+        zbad += zs[i] >> 24 != 15; // every layer passed: the increments stop at the top of four bits
+    }
+    check(ok && !bad && !zbad && g_kyro.rstats.full > 0 && g_notes.empty(), "%s: %u wrong pixels, %u wrong stencil values, %lu full scenes", g_where.c_str(), bad, zbad,
+          static_cast<unsigned long>(g_kyro.rstats.full));
+}
+
+// A target wider and higher than the 1024 texels of a background: one load background per block, the rest kept
+void test_big_target() {
+    open_3d();
+    g_where = "1600x1200 target";
+    constexpr uint32_t kBw = 1600, kBh = 1200, kAt = 4u << 20;
+    for (uint32_t i = 0; i < kBw * kBh; ++i) {
+        const uint32_t v = 0xff000000u | (i * 2654435761u >> 8);
+        memcpy(&g_emu.vram[kAt + size_t{i} * 4], &v, 4);
+    }
+    const std::vector<uint8_t> before(g_emu.vram.begin() + kAt, g_emu.vram.begin() + kAt + size_t{kBw} * kBh * 4);
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    P::Surface s;
+    s.fmt = PipeFmt::kB8G8R8A8Unorm, s.width = s.tex_width = kBw, s.height = s.tex_height = kBh, s.pitch = kBw * 4, s.mem = {kAt, uint64_t{kBw} * kBh * 4};
+    st->ncolor = 1, st->color[0] = s;
+    std::vector<float> data;
+    quad(data, 0, 1000, 1100, 1100, 0.5f, 0xff00ff00u, nullptr); // across the blocks' edge at x = 1024
+    fb::tnl::Batch b;
+    b.data = data.data(), b.verts = 6, b.stride = 6;
+    const bool ok = dev()->draw_tris(dev(), *st, b);
+    g_rig.finish();
+    uint32_t bad = 0;
+    for (uint32_t y = 0; y < kBh; ++y)
+        for (uint32_t x = 0; x < kBw; ++x) {
+            uint32_t v, old;
+            memcpy(&v, &g_emu.vram[kAt + (size_t{y} * kBw + x) * 4], 4), memcpy(&old, &before[(size_t{y} * kBw + x) * 4], 4);
+            bad += (v & 0xffffffu) != ((x >= 1000 && x < 1100 && y < 1100 ? 0xff00ff00u : old) & 0xffffffu);
+        }
+    check(ok && !bad && g_emu.isp.loaded > 0, "%s: %u wrong pixels", g_where.c_str(), bad);
+}
+
+// Texture coordinates far from zero, a CPU write after a draw that samples, a colour clear after a depth write
+void test_order() {
+    open_3d();
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
+    const P::Texture tex = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
+    bool ok = true;
+    auto clear = [&](uint32_t mask) {
+        P::Clear c;
+        c.mask = mask | abi::kPipeClearNoMasks, c.depth = 1, c.color[2] = 0.5f, c.color[3] = 1;
+        ok &= dev()->pipe_clear(dev(), *st, c);
+    };
+    auto draw = [&](bool textured, float offset, float z, uint32_t color) {
+        f->unit[0].flags = textured ? abi::kPipeEnvEnable : 0u;
+        plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
+        P::TexBinding& tb = st->tex[1][0];
+        tb.tex = tex, tb.samp.mip = abi::PipeMipFilter::kNone, tb.samp.mag = tb.samp.min = abi::PipeFilter::kNearest;
+        tb.samp.wrap[0] = tb.samp.wrap[1] = abi::PipeWrap::kRepeat;
+        float tc[4][3] = {};
+        corners(tex, 0, 0, tc);
+        for (auto& c : tc) c[0] += offset, c[1] += offset;
+        std::vector<float> d;
+        quad(d, textured, 0, 64, 64, z, color, tc);
+        fb::tnl::Batch b;
+        b.data = d.data(), b.verts = 6, b.stride = textured ? 10 : 6, b.units = textured;
+        ok &= dev()->draw_tris(dev(), *st, b);
+    };
+    auto region = [&] {
+        g_rig.finish();
+        const std::vector<uint32_t> px = pixels(st->color[0], true);
+        std::vector<uint32_t> r;
+        for (uint32_t y = 0; y < 64; ++y) r.insert(r.end(), px.begin() + y * kW, px.begin() + y * kW + 64);
+        return r;
+    };
+    g_where = "texture coordinates far from zero";
+    clear(abi::kPipeClearColor | abi::kPipeClearDepth);
+    draw(true, 0, 0.5f, ~0u);
+    const std::vector<uint32_t> near = region();
+    clear(abi::kPipeClearColor | abi::kPipeClearDepth);
+    draw(true, 4096, 0.5f, ~0u);
+    check(ok && region() == near && std::count(near.begin(), near.end(), near[0]) < 64 * 64, "%s", g_where.c_str());
+
+    g_where = "texture written after a draw that samples it";
+    clear(abi::kPipeClearColor | abi::kPipeClearDepth);
+    draw(true, 0, 0.5f, ~0u);
+    const std::vector<uint8_t> white(32 * 32 * 4, 0xff);
+    ok &= dev()->pipe_tex_write(dev(), tex, 0, 0, 0, 0, 32, 32, white.data());
+    check(ok && region() == near, "%s", g_where.c_str());
+
+    g_where = "colour clear after a depth write";
+    st->ds.depth_test = st->ds.depth_write = true, st->ds.depth_func = PipeCompare::kLess;
+    clear(abi::kPipeClearColor | abi::kPipeClearDepth);
+    draw(false, 0, 0.3f, 0xffff0000u);
+    clear(abi::kPipeClearColor);
+    draw(false, 0, 0.6f, 0xff00ff00u);
+    const std::vector<uint32_t> hidden = region();
+    check(ok && std::count(hidden.begin(), hidden.end(), 0xff000080u) == 64 * 64, "%s: %08x", g_where.c_str(), hidden[0]);
+}
+
+// Clears of a depth buffer without a colour target: the CPU writes D28S4 within the scissor and masks
+void test_zs_alone() {
+    open_3d();
+    g_where = "depth buffer alone";
+    constexpr uint32_t kZw = 100, kZh = 60, kAt = 6u << 20;
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    P::Surface z;
+    z.fmt = PipeFmt::kZ24UnormS8Uint, z.width = kZw, z.height = kZh, z.driver_zs = true;
+    z.mem = {kAt, dev()->pipe_zs_size(dev(), z.fmt, kZw, kZh, 1)};
+    st->ncolor = 0, st->zs = z;
+    P::Clear c;
+    c.mask = abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks, c.depth = 0.75f, c.stencil = 3;
+    bool ok = dev()->pipe_clear(dev(), *st, c);
+    st->scissor_en = true, st->scissor = {10, 20, 30, 5};
+    st->ds.depth_write = false, st->ds.front.writemask = 0x5;
+    c.mask = abi::kPipeClearDepth | abi::kPipeClearStencil, c.depth = 0.25f, c.stencil = 0xa;
+    ok &= dev()->pipe_clear(dev(), *st, c);
+    g_rig.finish();
+    const uint32_t pitch = K::zs_pitch(kZw) / 4, outer = K::kyro_depth_pack(std::bit_cast<uint32_t>(0.75f), 3), inner = K::kyro_depth_pack(std::bit_cast<uint32_t>(0.75f), 3 & ~5u | (0xa & 5u));
+    uint32_t bad = 0;
+    for (uint32_t y = 0; y < kZh; ++y)
+        for (uint32_t x = 0; x < kZw; ++x) {
+            uint32_t v;
+            memcpy(&v, &g_emu.vram[kAt + (size_t{y} * pitch + x) * 4], 4);
+            bad += v != (x >= 10 && x < 40 && y >= 20 && y < 25 ? inner : outer);
+        }
+    check(ok && !bad, "%s: %u wrong words", g_where.c_str(), bad);
+}
+
+// What the hardware has not is named
+void test_notes() {
+    open_3d();
+    const P::Texture tex = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 6, kTexAt);
+    auto run = [&](const char* name, bool t, auto&& set) { expect_note(name, t ? &tex : nullptr, [] { return g_kyro.rstats.input; }, set); };
+    run("blend equation", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_rgb = s.blend[0].eq_a = abi::PipeBlendEq::kSubtract; });
+    run("blend factor", false, [](P::State& s, P::Fixed&) { s.blend[0].src_rgb = s.blend[0].src_a = abi::PipeBlendFactor::kConstColor; });
+    run("polygon stipple", false, [](P::State& s, P::Fixed&) { s.rs.flags |= abi::kPipeRsPolyStipple; });
+    run("logic operation", false, [](P::State& s, P::Fixed&) { s.blend[0].logic = true, s.blend[0].logic_op = abi::PipeLogicOp::kXor; });
+    run("two-sided stencil", false, [](P::State& s, P::Fixed&) { s.ds.stencil = true, s.ds.back.func = PipeCompare::kLess; });
+    run("alpha test with stencil", false, [](P::State& s, P::Fixed& f) { s.ds.stencil = true, f.alpha_func = PipeCompare::kGreater; });
+    run("texture filter of each direction", true, [](P::State& s, P::Fixed&) {
+        s.tex[1][0].samp.min = abi::PipeFilter::kLinear, s.tex[1][0].samp.mag = abi::PipeFilter::kNearest, s.tex[1][0].samp.max_lod = 10;
+    });
+    run("texture border", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClampToBorder; });
+    run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kDot3Rgb); });
+    run("level of detail bias", true, [](P::State& s, P::Fixed&) {
+        s.tex[1][0].samp.mip = abi::PipeMipFilter::kLinear, s.tex[1][0].samp.lod_bias = 5, s.tex[1][0].samp.max_lod = 10;
+    });
+    run("fog of this texture environment", true, [](P::State&, P::Fixed& f) { f.fog = abi::PipeFog::kLinear, f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kAdd); });
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
+    const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     const std::string only = argc > 3 ? argv[3] : "";
     auto want = [&](const char* name) { return only.empty() || only == name; };
@@ -366,6 +871,19 @@ int main(int argc, char** argv) {
     if (want("dvi")) test_dvi();
     if (want("cursor")) test_cursor();
     if (want("scanout")) test_scanout_dpms();
+    setup_rig();
+    if (want("env")) test_env_kyro(20);
+    if (want("notes")) test_notes();
+    if (want("upload")) test_upload();
+    if (want("levels")) test_levels();
+    if (want("rtt")) test_render_to_texture_kyro(rounds / 10 + 1);
+    if (want("maxlod")) test_max_lod();
+    if (want("full"))
+        for (const uint32_t cell : {8u, 0u}) test_full_scene(16u << 20, cell), test_full_scene(32u << 20, cell);
+    if (want("big")) test_big_target();
+    if (want("zs")) test_zs_alone();
+    if (want("order")) test_order();
+    if (want("pictures")) test_pictures(rounds);
     printf("KYRO TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

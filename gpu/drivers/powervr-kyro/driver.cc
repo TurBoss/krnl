@@ -1,4 +1,4 @@
-// STMicro KYRO / KYRO II (STG4000 / STG4500, PowerVR Series 3, 104a:0010): probe, core clock and SDRAM, video memory
+// STMicro KYRO / KYRO II (STG4000 / STG4500, PowerVR Series 3, 104a:0010): probe, core clock and SDRAM, video memory, 3D hooks
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -106,6 +106,9 @@ void status(FbDev* self, gpu::Vec<char>& out) {
     };
     num("vram_mb", d->vram >> 20), num("core_mhz", d->core_175 ? 175 : 100), num("pixel_khz", d->disp.pll_khz);
     num("dvi", d->disp.out == Output::kDvi), num("dpms", d->disp.dpms), num("modesets", d->modesets), num("flips", d->flips);
+    const RenderStats& r = d->rstats;
+    num("scenes", r.scenes), num("input_tris", r.input), num("tris", r.tris), num("items", r.items), num("full_scenes", r.full), num("waits", r.waits);
+    num("timeouts", r.timeouts), num("clipped", r.clipped), num("upload_kib", r.upload_kib), num("dead", d->dead);
 }
 
 bool key_is(const char* key, size_t len, const char* want) { return len == __builtin_strlen(want) && !__builtin_memcmp(key, want, len); }
@@ -204,7 +207,9 @@ bool attach(KyroDev* d) {
     b.hw_set_mode = kyro_hw_set_mode, b.hw_set_scanout = kyro_hw_set_scanout;
     b.hw_cursor_set = kyro_cursor_set, b.hw_cursor_move = kyro_cursor_move;
     b.hw_status = status, b.hw_set = set;
-    return display_init(d);
+    if (!display_init(d)) return false;
+    init_pipe(d);
+    return true;
 }
 
 } // namespace fb::kyro

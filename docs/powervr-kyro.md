@@ -70,4 +70,52 @@ cited for tables only.
 ## Memory layout
 
 - Cursor slots: 8 KiB at the top of the first 16 MiB, so the 21-bit address fields reach them.
-- The VRAM heap: the range from the screen up to the cursor slots (`vram_low_end`), and everything above 16 MiB.
+- ISP scene, below the cursor slots and 64 KiB aligned: region array (64 KiB, 63 x 127 tiles of 8 bytes), then the
+  parameter block, 448 KiB on 16 MiB boards and 2 MiB above (`scene_bytes`).
+- The VRAM heap: the range from the screen up to the scene (`vram_low_end`), and everything above 16 MiB.
+
+## 3D
+
+`kyro_3d.cc` turns pipe state into René Rebe's chain scenes; `kyro_render.cc` builds them with `kyro_merged_build`
+into one ISP scene and starts it directly (no firmware). Level: `kFixed`, two texture units.
+
+- Scenes: draws append items (state, stage, combiners, textures) and triangles to the open scene of the target. It
+  renders on a target change, a full parameter block (`scene_room` simulates the merged layout), `hw_flush`,
+  `hw_wait_idle`, CPU access to its memory and a flip to the target. The next scene is built in system memory while
+  the last one renders; the upload waits for it.
+- Start (kyro_render.c chain path): `0x610` with Xtiles - 1 in bits 12:7, `0x674` = 0, 3D unit in reset (SoftwareReset
+  bit 4) over the RA/PB upload, out of reset, render registers (`0xc08`-`0xc5c`, `0x608`-`0x67c` as Linux sets them),
+  depth load/store bits and `0x674`, then `0x680` = 1.
+- Completion: there is no fence on the direct path. `0xce4` becomes nonzero within 100 ms, then `0xce4`, `0xcc0`,
+  `0xccc`, `0xcc8`, `0xcd4` hold still for 2 ms (within 500 ms); the 3D unit goes back into reset.
+- Background: every tile list starts with it. A full colour clear makes it the clear colour; otherwise it loads the
+  target as a linear texture of up to 1024 x 1024 texels, so larger targets get one background per block, listed in
+  place of the first in its tiles. A full depth and stencil clear is the background's ALWAYS/REPLACE (§43.5); else
+  each tile loads D28S4 and stores it again.
+- Targets: BGRA8, 565, 1555, 4444 at 128-byte addresses, pitch a multiple of 32 texels, stride field <= 63, up to
+  2016 x 2032. Pack mode `0x650`: 6 / 1 / 0 / 2.
+- Depth: Z16, Z24S8 and Z32F live as D28S4 (`kyro_depth_pack`) with rows of align(width, 32) words and
+  align(height, 16) + 16 rows; the depth buffer has the target's tile columns. The CPU converts on read and write;
+  a pending depth clear is written by the CPU first. Without a colour target the ISP cannot render, so the CPU clears such a depth buffer. Four stencil bits, one face; alpha test and stencil exclude each
+  other (ISP class).
+- Textures: power-of-two 8 to 512 texels, ARGB8888 (BGRA8, RGBA8 swapped), 565, 1555, 4444, DXT1. Twiddled by
+  default (§47.5): it samples fastest and expands short channels by replication; with levels the chain goes to 1x1.
+  Single-level textures of target use are linear (rows of 32-texel units) so they can be drawn to; sampling a linear
+  16-bit texture shifts its channels (HANDOVER.md) and is noted. Sides below 8 texels are stored stretched. A base
+  level of at least 8x8 at a 128-byte offset is a texture of its own.
+- Samplers: repeat, mirror, clamp to edge (GL_CLAMP as edge); one filter for both directions; level of detail bias in
+  quarter levels from -1.75 to 2, with 0.5 added for nearest mipmaps; no LOD clamps.
+- Texture environments: per stage c0(S0) c1(S1) + c2(S2) c3(S3) with complements, bias and x1/x2/x4/invert (§58).
+  The solver is René Rebe's Gallium one (REPLACE, MODULATE, ADD, ADD_SIGNED, INTERPOLATE, SUBTRACT), with three exact
+  rewrites the host test found by searching every combine word: interpolations of equal arguments, of two equal terms
+  (the next scale) and a a + (1 - a)(1 - a) = 2 (a a + (1 - a) - 1/2). PREVIOUS of the first stage is taken as the
+  primary colour. One constant colour (A6R5G5B5) for both stages; each stage samples only its own texture.
+- Fog: the hardware's fog colour does not latch (only toward black), so linear vertex fog is folded into the colours
+  of one-stage scenes: the primary colour scaled by the factor (REPLACE becomes MODULATE by it), the offset colour
+  spec x f + (1 - f) x fog colour. Exact with one factor per triangle and colour sums below one; other cases are
+  noted.
+- Offset colour (control bit 22): secondary colour, saturating add; not with two stages.
+- Geometry: triangles are clipped to scissor and target in software, positions 16.16, 1/w scaled to at most 1,
+  texture coordinates shifted by whole periods and rounded to the 16-bit format (kyro_uv_half).
+- Blend factors: ZERO, ONE, the other colour and its inverse, source alpha and its inverse; destination alpha only
+  for targets without alpha. Equation ADD.
