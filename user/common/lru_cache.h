@@ -308,6 +308,12 @@ public:
         }
     }
 
+    void mark_flushed(uint32_t slot) {
+        if (slot >= slot_count_ || (slots_[slot].flags & kFlagDirty) == 0) return;
+        clear_dirty(slot);
+        ++stats_.dirty_writes;
+    }
+
     bool is_dirty(uint32_t slot) const {
         return slot < slot_count_ && (slots_[slot].flags & kFlagDirty) != 0;
     }
@@ -526,7 +532,9 @@ public:
 
     void mark_dirty(uint32_t slot) { core_.mark_dirty(slot); }
     void clear_dirty(uint32_t slot) { core_.clear_dirty(slot); }
+    void mark_flushed(uint32_t slot) { core_.mark_flushed(slot); }
     bool is_dirty(uint32_t slot) const { return core_.is_dirty(slot); }
+    bool is_valid(uint32_t slot) const { return core_.is_valid(slot); }
     uint64_t slot_key(uint32_t slot) const { return core_.slot_key(slot); }
     uint8_t* slot_data(uint32_t slot) { return core_.slot_data(slot); }
     const uint8_t* slot_data(uint32_t slot) const { return core_.slot_data(slot); }

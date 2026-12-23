@@ -1,0 +1,116 @@
+// NVIDIA Kepler (GK104-GK208) driver internal device state and subsystem interfaces
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "drivers/nv-common/gpu.h"
+#include "drivers/nv-common/pushbuf.h"
+#include "core/vec.h"
+
+namespace fb::kep {
+
+using nv::kCpuPoolSize;
+using nv::kMsec;
+using nv::kVmBase;
+using nv::Mem;
+using nv::Mmio;
+using nv::Pramin;
+
+// GPU VM views of the BAR1-visible VRAM, as on Fermi: kind aliases for block-linear colour and depth surfaces.
+inline constexpr uint64_t kVmBlBase = 0x2000000000ull;
+inline constexpr uint64_t kVmZ16Base = 0x4000000000ull;
+inline constexpr uint64_t kVmZ24Base = 0x6000000000ull;
+inline constexpr uint64_t kVmZ32FBase = 0x8000000000ull;
+inline constexpr uint64_t kVmZ32S8Base = 0xa000000000ull;
+// storage kinds of envytools gf100_vm.xml (uncompressed), shared by GF100 and GK104
+inline constexpr uint32_t kKindPitch = 0x00, kKindZ16 = 0x01, kKindZ24S8 = 0x11, kKindZ32F = 0x7b, kKindZ32S8 = 0xc3,
+                          kKindBlColor = 0xfe;
+
+// Classes of NVIDIA's class headers (open-gpu-doc classes/*/README.txt).
+inline constexpr uint32_t kClassChannel = 0xa06f; // KEPLER_CHANNEL_GPFIFO_A
+inline constexpr uint32_t kClassCopy = 0xa0b5;    // KEPLER_DMA_COPY_A
+inline constexpr uint32_t kClass2d = 0x902d;      // FERMI_TWOD_A
+
+struct Chip {
+    uint16_t chipset;
+    const char* name;
+    uint16_t cls3d, cls_compute, cls_i2m, disp_core;
+    uint8_t sm;            // shader model: 30 (GK104/106/107) or 35 (GK110, GK208)
+    uint32_t pbdma_timeout; // 0x04012c per PBDMA (nouveau gk208_runq_init), 0: left alone
+};
+const Chip* chip_find(uint32_t chipset);
+
+// Engine types of the device info table at 0x022700 (nouveau gk104_top_parse).
+enum class EngType : uint8_t { kGr = 0, kCe0 = 1, kCe1 = 2, kCe2 = 3, kOther = 0xff };
+
+struct Engine {
+    EngType type = EngType::kOther;
+    int8_t engine = -1, runlist = -1, intr = -1, reset = -1, fault = -1;
+    uint32_t addr = 0;
+};
+
+// Parses the device info table; false when it lists no engine.
+bool top_parse(const Mmio& m, gpu::Vec<Engine>& out);
+
+// One GPFIFO channel on one runlist.
+struct Chan {
+    Mem inst, gpfifo, push, fence, runlist;
+    uint32_t id = 0, runl = 0;
+    uint32_t gp_put = 0, gp_entries = 0;
+    uint32_t push_put = 0, push_words = 0, push_start = 0;
+    uint32_t seq = 0, seq_kicked = 0;
+    bool work = false;       // methods queued after the last fence
+    bool lost = false;       // a wait timed out: the channel is not used again
+    uint32_t work_count = 0; // GpuWork::count: changes with every push, not with fences
+};
+
+struct Device : nv::Gpu {
+    const Chip* chip = nullptr;
+    Mem vm_pd, bar_inst, bar_pd, userd;
+    uint32_t userd_chans = 0;
+    uint32_t pbdma_mask = 0;
+    gpu::Vec<Engine> engines;
+    gpu::Vec<Chan> chans;
+    int32_t ce_chan = -1; // channel of the copy engine used for 2D
+};
+
+inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<nv::Gpu*>(self)); }
+
+// vm.cc
+bool vm_init(Device& d);
+void vm_flush(Device& d);
+
+// fifo.cc
+bool fifo_init(Device& d);
+// Creates a channel on the runlist of `e`; returns its index in d.chans or -1.
+int32_t chan_new(Device& d, const Engine& e);
+bool fifo_poll_errors(Device& d);
+
+// Push buffer and fences of one channel; Ring is what nv::Pb and the shared ring helpers write through.
+struct Ring {
+    Device& dev;
+    Chan& chan;
+    volatile uint8_t* bar1;
+    const char*& status;
+    Ring(Device& d, Chan& c) : dev(d), chan(c), bar1(d.bar1), status(d.status) {}
+    [[nodiscard]] volatile uint32_t* cpu32(uint64_t vram) const { return dev.cpu32(vram); }
+    bool fail(const char* why) { return dev.fail(why); }
+};
+volatile uint32_t* push_reserve(Ring& r, uint32_t words);
+void push_commit(Ring& r, volatile uint32_t* end);
+void push_kick(Ring& r);
+uint32_t fence_emit(Ring& r);
+bool fence_wait(Ring& r, uint32_t seq, uint64_t timeout_ns = 2000 * kMsec);
+[[nodiscard]] bool fence_done(Ring& r, uint32_t seq);
+uint32_t fence_value(Ring& r);
+void chan_lost(Ring& r);
+
+using Pb = nv::Pb<Ring>;
+
+// ce.cc
+bool ce_init(Device& d);
+void ce_hook(Device& d);
+void ce_lost(Device& d);
+
+} // namespace fb::kep

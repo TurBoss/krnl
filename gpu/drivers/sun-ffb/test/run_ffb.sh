@@ -5,11 +5,8 @@
 cd "$(dirname "$0")/../../../.." || exit 1
 mkdir -p objs/ffb-test
 . scripts/host-rivr.sh
+. scripts/host-objs.sh
 flags="-std=c++20 -O2 -g -Wall -Wextra -fno-rtti -Igpu/drivers/sun-ffb/test/shadow -Iinclude -Iuser -Igpu -Ii2c -I. -isystem rivr -isystem rivr/comp -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
-# the shared objects again when a source or header under them changed since the last build
-stamp=objs/ffb-test/.stamp
-fresh=1
-[ -f "$stamp" ] && [ -z "$(find gpu/core gpu/gpu-srv gpu/drivers/common i2c include user/common -newer "$stamp" -name '*.[ch]*' -print -quit)" ] || fresh=0
 objs="" pids=""
 for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/shader/spirv.cc gpu/core/shader/glsl/*.cc gpu/core/util/sw_pipe.cc gpu/core/util/sw_pipe_*.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_tex.cc \
          gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc gpu/core/util/sw_compute.cc gpu/core/util/sw_rast.cc gpu/core/pipe.cc gpu/drivers/common/tnl.cc \
@@ -19,8 +16,8 @@ for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc 
     objs="$objs $o"
     extra=""
     case "$f" in *ffb_test.cc) extra="-Wno-unused-function" ;; esac
-    if [ "$fresh" = 0 ] || [ ! -f "$o" ] || [ "$extra" ]; then
-        ${CXX:-g++} $flags $extra -c "$f" -o "$o" &
+    if host_stale "$o"; then
+        ${CXX:-g++} $flags $extra -MD -c "$f" -o "$o" &
         pids="$pids $!"
         if [ $(echo $pids | wc -w) -ge "${JOBS:-3}" ]; then # a busy machine: a few compilers at a time
             wait $(echo $pids | cut -d' ' -f1) || exit 1
@@ -29,6 +26,5 @@ for f in gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc 
     fi
 done
 for p in $pids; do wait "$p" || exit 1; done
-touch "$stamp"
 ${CXX:-g++} -fsanitize=address,undefined $objs rivr/build/librivr.a -lpthread -o objs/ffb-test/ffb_test || exit 1
 exec objs/ffb-test/ffb_test "$@"
