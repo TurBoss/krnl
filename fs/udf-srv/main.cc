@@ -229,9 +229,12 @@ struct UdfFs {
     PodBuf<uint32_t>     vat_entries;
     PartMapType          active_map_type;
 
-    // 8-slot 4096-byte block cache inside 32 KiB SHM (covers 512/1024/2048/4096-byte blocks).
-    static constexpr size_t kCacheSlots = 8;
-    static constexpr uint32_t kSlotSize = 4096u;
+    // 8-slot 4096-byte block cache + 64 KiB bulk read window inside one SHM object.
+    static constexpr size_t   kCacheSlots = 8;
+    static constexpr uint32_t kSlotSize   = 4096u;
+    static constexpr uint32_t kBulkOff    = static_cast<uint32_t>(kCacheSlots) * kSlotSize;
+    static constexpr uint32_t kBulkBytes  = 65536u;
+    static constexpr uint32_t kShmBytes   = kBulkOff + kBulkBytes;
     uint64_t cache_off[kCacheSlots];
     uint32_t cache_len[kCacheSlots];
     uint32_t cache_age[kCacheSlots];
@@ -938,24 +941,48 @@ struct UdfFs {
                 if (chunk > want - copied) chunk = want - copied;
 
                 if (ext_type == 0u) {
-                    size_t done = 0;
-                    while (done < chunk) {
-                        const uint32_t blk_idx = static_cast<uint32_t>((in_ext + done) / block_size);
-                        const uint32_t blk_off = static_cast<uint32_t>((in_ext + done) % block_size);
-                        size_t step = block_size - blk_off;
-                        if (step > chunk - done) step = chunk - done;
-                        const uint8_t* bp = (ext_part < num_part_maps)
-                                          ? read_block(ext_part, ext_lbn + blk_idx)
-                                          : read_phys_block(fallback_phys_idx, ext_lbn + blk_idx);
-                        if (!bp) return copied;
-                        for (size_t i = 0; i < step; ++i) {
-                            dst[copied + done + i] = bp[blk_off + i];
+                    const bool direct_phys = (ext_part < num_part_maps)
+                        ? (part_maps[ext_part].type == PartMapType::kPhys &&
+                           part_maps[ext_part].phys_idx < num_phys_parts)
+                        : (fallback_phys_idx < num_phys_parts);
+                    if (direct_phys && chunk > block_size && shm_buf) {
+                        const uint32_t pidx = (ext_part < num_part_maps)
+                            ? part_maps[ext_part].phys_idx : fallback_phys_idx;
+                        const uint64_t part_base = static_cast<uint64_t>(phys_parts[pidx].start) * sector_size;
+                        const uint64_t ext_base = part_base + static_cast<uint64_t>(ext_lbn) * block_size;
+                        size_t done = 0;
+                        while (done < chunk) {
+                            const uint64_t cur = ext_base + in_ext + done;
+                            const uint64_t sec_off = cur & ~511ULL;
+                            const size_t in_sec = static_cast<size_t>(cur & 511ULL);
+                            const size_t rem = chunk - done;
+                            size_t rlen = (in_sec + rem + 511u) & ~static_cast<size_t>(511u);
+                            if (rlen > kBulkBytes) rlen = kBulkBytes;
+                            const usr::BlkBatchReq req{false, kBulkOff, sec_off, static_cast<uint32_t>(rlen)};
+                            if (!usr::blk_batch_io(*ring, blk_fd, shm_id, &req, 1u)) return copied + done;
+                            size_t take = rlen - in_sec;
+                            if (take > rem) take = rem;
+                            __builtin_memcpy(dst + copied + done, shm_buf + kBulkOff + in_sec, take);
+                            done += take;
                         }
-                        done += step;
+                    } else {
+                        size_t done = 0;
+                        while (done < chunk) {
+                            const uint32_t blk_idx = static_cast<uint32_t>((in_ext + done) / block_size);
+                            const uint32_t blk_off = static_cast<uint32_t>((in_ext + done) % block_size);
+                            size_t step = block_size - blk_off;
+                            if (step > chunk - done) step = chunk - done;
+                            const uint8_t* bp = (ext_part < num_part_maps)
+                                              ? read_block(ext_part, ext_lbn + blk_idx)
+                                              : read_phys_block(fallback_phys_idx, ext_lbn + blk_idx);
+                            if (!bp) return copied;
+                            __builtin_memcpy(dst + copied + done, bp + blk_off, step);
+                            done += step;
+                        }
                     }
                 } else {
                     // Sparse / unrecorded extent reads as zeros.
-                    for (size_t i = 0; i < chunk; ++i) dst[copied + i] = 0u;
+                    __builtin_memset(dst + copied, 0, chunk);
                 }
                 copied += chunk;
             }
@@ -1114,7 +1141,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_init(ring);
     usr::init_heap(&ring);
 
-    constexpr uint32_t kCacheShmBytes = UdfFs::kCacheSlots * UdfFs::kSlotSize;
+    constexpr uint32_t kCacheShmBytes = UdfFs::kShmBytes;
     const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kCacheShmBytes, 0, 100));
     char* shm_buf = shm_id > 0 ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(shm_id), kCacheShmBytes)) : nullptr;
 
