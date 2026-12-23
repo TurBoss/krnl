@@ -143,6 +143,7 @@ inline void enable_fixed(Device& d) {
         uint32_t flags = gpu::pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u;
         if (f == Fmt::kB8G8R8A8Unorm || f == Fmt::kR8G8B8A8Unorm)
             flags |= abi::kFmtCapFilter | abi::kFmtCapRender | abi::kFmtCapBlend;
+        if (f == Fmt::kX8B8G8R8Unorm) flags |= abi::kFmtCapFilter | abi::kFmtCapTexture; // sampled only (fixed_texture.h)
         if (f == Fmt::kZ16Unorm || f == Fmt::kZ24UnormS8Uint || f == Fmt::kZ32Float) flags |= abi::kFmtCapRender;
         return flags;
     };

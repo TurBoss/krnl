@@ -53,6 +53,11 @@ int main() {
     assert(c.desc[2] == d.vram_heap_start >> 8 && c.desc[3] == addr >> 8 && c.desc[4] != swizzle);
     cache.commit();
     assert(cache.hits == 1);
+    // X8B8G8R8: DST_SEL W, Z, Y, 1 of FMT_8_8_8_8
+    t.fmt = abi::PipeFmt::kX8B8G8R8Unorm;
+    assert(draw(0) && (c.desc[4] >> 16 & 0xfff) == (3u | 2u << 3 | 1u << 6 | 5u << 9));
+    cache.commit();
+    t.fmt = abi::PipeFmt::kB8G8R8A8Unorm;
     ++t.serial;
     assert(!draw(0));
     --t.serial;
