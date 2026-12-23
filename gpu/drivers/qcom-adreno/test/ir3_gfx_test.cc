@@ -482,13 +482,15 @@ std::vector<uint32_t> cbuf_words(const Module& m, std::mt19937& rng, uint16_t bi
 }
 
 // The constants of fill_consts() from the same buffer contents the interpreter gets
-std::vector<uint32_t> const_file(const ir3::Compiled& c, const std::vector<std::vector<uint32_t>>& cb, const std::string& gt) {
+std::vector<uint32_t> const_file(const ir3::Compiled& c, const std::vector<std::vector<uint32_t>>& cb, const std::string& gt,
+                                 float coord_scale = 1.0f, float coord_offset = 0.0f) {
     std::vector<const uint8_t*> ptr(c.cbufs.size());
     std::vector<uint32_t> bytes(c.cbufs.size());
     for (size_t i = 0; i < c.cbufs.size(); ++i)
         ptr[i] = reinterpret_cast<const uint8_t*>(cb[c.cbufs[i].binding].data()), bytes[i] = static_cast<uint32_t>(cb[c.cbufs[i].binding].size() * 4);
     ir3::ConstInputs ci;
     ci.cbuf = ptr.data(), ci.cbuf_bytes = bytes.data();
+    ci.coord_scale = coord_scale, ci.coord_offset = coord_offset;
     gpu::Vec<uint32_t> consts;
     check(ir3::fill_consts(c, ci, consts), gt + ": fill_consts");
     std::vector<uint32_t> cw(consts.data(), consts.data() + consts.size());
@@ -694,6 +696,9 @@ void run_fs(const Case& cs, const Module& m, const std::string& tag, const Fixed
         if (b.binding < cb.size()) cb[b.binding] = cbuf_words(m, rng, b.binding);
     const bool per_sample = S::per_sample(m);
     const uint32_t ni = static_cast<uint32_t>(m.inputs.size()), no = static_cast<uint32_t>(m.outputs.size());
+    // FragCoord.y rows of pipe::coord_rows: top down, or bottom up on a target of 64 to 71 rows
+    const bool up = rng() & 1;
+    const float cscale = up ? -1.0f : 1.0f, coffset = up ? static_cast<float>(64 + rng() % 8) : -static_cast<float>(rng() % 8);
     for (uint32_t quads : {1u, 16u, 25u}) {
         const std::string t = tag + " fs q" + std::to_string(quads);
         const uint32_t n = quads * 4;
@@ -751,7 +756,7 @@ void run_fs(const Case& cs, const Module& m, const std::string& tag, const Fixed
                         const uint32_t* abc = vary.data() + ((size_t{q} * ni + i) * 4 + c) * 3;
                         uint32_t v = io.interp == S::Interp::kFlat ? abc[0] : as_u(interp(abc, pp.ij[ij_mode(io, per_sample)]));
                         if (io.sem == Sem::kFragCoord) {
-                            const float fc[4] = {static_cast<float>(pp.x) + 0.5f, static_cast<float>(pp.y) + 0.5f, pp.z, pp.w};
+                            const float fc[4] = {static_cast<float>(pp.x) + 0.5f, cscale * (static_cast<float>(pp.y) + 0.5f) + coffset, pp.z, pp.w};
                             v = as_u(fc[c]);
                         } else if (io.sem == Sem::kFrontFace) {
                             v = pp.front ? ~0u : 0;
@@ -780,7 +785,7 @@ void run_fs(const Case& cs, const Module& m, const std::string& tag, const Fixed
             const ir3::Compiled& c = fx.c[gi];
             ir3emu::Emu emu;
             if (!load(emu, c, gen, gt)) continue;
-            const std::vector<uint32_t> cw = const_file(c, cb, gt);
+            const std::vector<uint32_t> cw = const_file(c, cb, gt, cscale, coffset);
             // Varying locations: the IR input of each component location
             std::vector<uint32_t> loc_in(prog::kMaxLocations, ~0u), loc_c(prog::kMaxLocations, 0);
             check(c.fs.total_in <= prog::kMaxLocations, gt + ": total_in");

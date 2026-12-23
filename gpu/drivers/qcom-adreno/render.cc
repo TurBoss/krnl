@@ -242,9 +242,6 @@ bool Driver::draw_supported(const gpu::pipe::State& st, const gpu::pipe::Draw& d
                                     abi::kPipeRsLineSmooth;
     if (st.rs.flags & kUnhandled) return fail("two-sided colour, stipple or smooth lines");
     if (d.prim >= abi::PipePrim::kLinesAdj) return fail("adjacency and patches");
-    // FragCoord.y counted from another row needs a scale and offset in the shader
-    const bool rows = st.rs.flags & abi::kPipeRsFragCoordLowerLeft || st.rs.coord_row != abi::kPipeNone;
-    if (rows && fs->code.fs.frag_coord != prog::kNoReg) return fail("FragCoord from the lower left");
     return true;
 }
 
@@ -265,7 +262,10 @@ bool Driver::draw(const gpu::pipe::State& st, const gpu::pipe::Draw& d) {
         __builtin_memcpy(cpu, border.data(), border.size());
     }
     gpu::Vec<uint32_t> vc, fc;
-    if (!stage_consts(vs.code, st, kVertexStage, nullptr, vc) || !stage_consts(fs.code, st, kFragmentStage, nullptr, fc))
+    ir3::ConstInputs fin;
+    const gpu::pipe::CoordRows rows = gpu::pipe::coord_rows(st.rs.flags, st.rs.coord_row, in.targets.height);
+    fin.coord_scale = rows.scale, fin.coord_offset = rows.offset;
+    if (!stage_consts(vs.code, st, kVertexStage, {}, vc) || !stage_consts(fs.code, st, kFragmentStage, fin, fc))
         return undo(mk, reason);
     in.vs_stage.consts = vc.data(), in.vs_stage.const_vec4 = vs.code.const_vec4;
     in.fs_stage.consts = fc.data(), in.fs_stage.const_vec4 = fs.code.const_vec4;

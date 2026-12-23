@@ -50,6 +50,7 @@ struct Compiled {
     gpu::Vec<CbufRange> cbufs;
     gpu::Vec<SbufBinding> sbufs;
     uint32_t groups_slot = kNoSlot; // c[groups_slot] = (workgroup counts x, y, z, 0)
+    uint32_t coord_slot = kNoSlot;  // c[coord_slot] = (FragCoord.y scale, offset, 0, 0), gpu::pipe::coord_rows
     uint32_t imm_slot = 0;          // c[imm_slot] onwards: imm words
     gpu::Vec<uint32_t> imm;
     uint32_t local_size[3] = {1, 1, 1};
@@ -77,6 +78,7 @@ struct ConstInputs {
     const uint64_t* sbuf_iova = nullptr;
     const uint64_t* sbuf_bytes = nullptr;
     uint32_t groups[3] = {1, 1, 1};
+    float coord_scale = 1.0f, coord_offset = 0.0f;
 };
 
 // Occupancy parameters of a device (Mesa freedreno_devices.py): workgroups with a barrier must have all

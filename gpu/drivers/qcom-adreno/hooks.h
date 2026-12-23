@@ -61,8 +61,8 @@ public:
     void shader_destroy(gpu::pipe::Shader* s);
     bool dispatch_supported(const gpu::pipe::State& st, const gpu::pipe::Dispatch& d);
     bool dispatch(const gpu::pipe::State& st, const gpu::pipe::Dispatch& d);
-    // The constant upload of a compiled shader from the stage's constant and storage buffers
-    bool stage_consts(const ir3::Compiled& c, const gpu::pipe::State& st, uint32_t stage, const uint32_t groups[3],
+    // The constant upload of a compiled shader: `in` with the stage's constant and storage buffers added
+    bool stage_consts(const ir3::Compiled& c, const gpu::pipe::State& st, uint32_t stage, ir3::ConstInputs in,
                       gpu::Vec<uint32_t>& out);
     // Draws (render.cc)
     void caps(abi::PipeCaps& c) const;

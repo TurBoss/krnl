@@ -45,8 +45,8 @@ void Driver::shader_destroy(gpu::pipe::Shader* sh) {
     usr::destroy(s);
 }
 
-bool Driver::stage_consts(const ir3::Compiled& c, const gpu::pipe::State& st, uint32_t stage,
-                          const uint32_t groups[3], gpu::Vec<uint32_t>& out) {
+bool Driver::stage_consts(const ir3::Compiled& c, const gpu::pipe::State& st, uint32_t stage, ir3::ConstInputs in,
+                          gpu::Vec<uint32_t>& out) {
     // Constant buffers are copied into the constant upload when recorded
     usr::Vec<const uint8_t*> cb_cpu;
     usr::Vec<uint32_t> cb_bytes;
@@ -65,10 +65,8 @@ bool Driver::stage_consts(const ir3::Compiled& c, const gpu::pipe::State& st, ui
         const gpu::pipe::Mem& m = compute ? st.sbuf[b.binding] : st.gfx_sbuf[stage][b.binding];
         if (!sb_iova.push(m.size ? mem::Space::iova(m.vram) : 0) || !sb_bytes.push(m.size)) return fail("no memory");
     }
-    ir3::ConstInputs in;
     in.cbuf = cb_cpu.data(), in.cbuf_bytes = cb_bytes.data();
     in.sbuf_iova = sb_iova.data(), in.sbuf_bytes = sb_bytes.data();
-    for (uint32_t i = 0; i < 3; ++i) in.groups[i] = groups ? groups[i] : 1;
     return ir3::fill_consts(c, in, out) || fail("constants");
 }
 
@@ -92,7 +90,9 @@ bool Driver::dispatch(const gpu::pipe::State& st, const gpu::pipe::Dispatch& d) 
     const HwShader* s = hw(st.cs);
     const ir3::Compiled& c = s->code;
     gpu::Vec<uint32_t> consts;
-    if (!stage_consts(c, st, kComputeStage, d.groups, consts)) return false;
+    ir3::ConstInputs in;
+    for (uint32_t i = 0; i < 3; ++i) in.groups[i] = d.groups[i];
+    if (!stage_consts(c, st, kComputeStage, in, consts)) return false;
 
     cs::Dispatch dd;
     for (uint32_t i = 0; i < 3; ++i) dd.local[i] = c.local_size[i], dd.groups[i] = d.groups[i];

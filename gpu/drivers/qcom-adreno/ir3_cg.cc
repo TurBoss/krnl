@@ -528,6 +528,7 @@ bool Lower::setup() {
             if (!fs_sysval(io.sem) && varying_slot(io.sem, io.index) == kNoVarying)
                 return fail("ir3: fragment shader input not supported");
             if (io.sem == S::Sem::kPrimitiveId) return fail("ir3: gl_PrimitiveID in fragment shaders is not supported yet");
+            if (io.sem == S::Sem::kFragCoord && io.mask & 2 && out_.coord_slot == kNoSlot) out_.coord_slot = slot++;
             continue;
         }
         if (io.index != 0) return fail("ir3: input sets of lower_cs_sets() are not supported");
@@ -721,6 +722,11 @@ bool Lower::entry_fs() {
                 Opnd t = tmp(), r = tmp();
                 mov(t, V(v, c), Type::kU32, Type::kF32);
                 alu2(Op::kMulF, r, t, cf(1.0f / 16.0f));
+                if (c == 1) { // rows counted as the API wants: y * scale + offset
+                    Opnd y = tmp();
+                    alu3(Op::kMadF32, y, r, C(out_.coord_slot * 4), C(out_.coord_slot * 4 + 1));
+                    r = y;
+                }
                 in_o_[i * 4 + c] = r;
             }
         }
@@ -1551,7 +1557,7 @@ bool compile(const S::Module& m, Gen gen, const Limits& lim, Compiled& out, cons
     out.attribs.clear(), out.outputs.clear(), out.inputs.clear();
     out.prog = cs::Program{};
     out.vs = prog::Vs{}, out.fs = prog::Fs{};
-    out.instrs = out.const_vec4 = 0, out.groups_slot = kNoSlot, out.barrier = out.kills = false;
+    out.instrs = out.const_vec4 = 0, out.groups_slot = out.coord_slot = kNoSlot, out.barrier = out.kills = false;
     auto fail = [&](const char* e) {
         if (err) *err = e;
         out.words.clear();
@@ -1616,6 +1622,8 @@ bool fill_consts(const Compiled& c, const ConstInputs& in, gpu::Vec<uint32_t>& o
     }
     if (c.groups_slot != kNoSlot)
         for (uint32_t k = 0; k < 3; ++k) out[c.groups_slot * 4 + k] = in.groups[k];
+    if (c.coord_slot != kNoSlot)
+        out[c.coord_slot * 4] = fbits(in.coord_scale), out[c.coord_slot * 4 + 1] = fbits(in.coord_offset);
     for (size_t i = 0; i < c.cbufs.size(); ++i) {
         const CbufRange& r = c.cbufs[i];
         const uint32_t n = in.cbuf_bytes[i] < r.vec4s * 16 ? in.cbuf_bytes[i] : r.vec4s * 16;

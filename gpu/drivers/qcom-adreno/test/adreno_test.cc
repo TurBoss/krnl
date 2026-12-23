@@ -3266,6 +3266,21 @@ static void test_render() {
             CHECK(m.draws[1].count == 6 && m.draws[1].index_iova != 0);
             CHECK(m.draws[0].vs_base != m.draws[0].fs_base && m.draws[0].vs_base > mem::kBase + (8u << 20));
         }
+        // FragCoord rows from the lower left: the scale and offset constant of the fragment stage
+        S::Module fcm;
+        fcm.stage = S::Stage::kFragment;
+        fcm.emit(S::Op::kMov, S::odst(fcm.output(S::Sem::kColor, 0)), S::isrc(fcm.input(S::Sem::kFragCoord)));
+        gpu::pipe::Shader* fch = d.pipe_shader_create(&d, fcm);
+        CHECK(fch && hw(fch)->code.coord_slot != ir3::kNoSlot);
+        st.fs = fch, st.rs.flags |= abi::kPipeRsFragCoordLowerLeft;
+        dr.prim = abi::PipePrim::kTriangles, dr.count = 3;
+        CHECK(d.pipe_draw(&d, st, dr));
+        d.hw_wait_idle(&d);
+        CHECK(!m.cp_bad && m.draws.size() == 3);
+        st.rs.flags &= ~abi::kPipeRsFragCoordLowerLeft;
+        d.pipe_shader_destroy(&d, fch);
+        st.fs = fsh;
+
         // Refused before recording: missing fragment shader, geometry shaders
         st.fs = nullptr;
         CHECK(!d.pipe_draw_supported(&d, st, dr));
