@@ -284,11 +284,11 @@ bool Driver::clear(const gpu::pipe::State& st, const gpu::pipe::Clear& c) {
     const size_t mk = q_.mark();
     pm4::Writer& o = q_.cmd();
     bool begun = false;
-    auto run = [&](const rt::Surface& s, const uint32_t v[4], uint32_t aspects) {
+    auto run = [&](const rt::Surface& s, const uint32_t v[4], uint32_t aspects, uint32_t channels = 0xf) {
         blit::Rect r;
         if (!rect(s, r)) return true; // empty scissor
         if (!begun) blit::begin(o, *chip_), begun = true;
-        return blit::clear(o, s, r, v, aspects);
+        return blit::clear(o, s, r, v, aspects, channels);
     };
 
     if (c.mask & abi::kPipeClearColor)
@@ -296,13 +296,14 @@ bool Driver::clear(const gpu::pipe::State& st, const gpu::pipe::Clear& c) {
             const gpu::pipe::Surface& s = st.color[i];
             if (!s.valid()) continue;
             const uint32_t m = nomask ? 0xf : st.blend[i].color_mask & 0xfu;
-            if (!m) continue;
-            if (m != 0xf) return undo(mk, "colour clear with a write mask");
+            uint32_t written = 0;
+            if (!blit::clear_channels(s.fmt, m, written)) return undo(mk, "colour clear with a write mask");
+            if (!written) continue;
             Target t;
             if (!target_of(s, false, t)) return undo(mk, "colour clear target");
             uint32_t v[4];
             for (uint32_t k = 0; k < 4; ++k) v[k] = integer(s.fmt) ? c.color_bits[k] : bits(c.color[k]);
-            if (!run(t.rt, v, 0)) return undo(mk, "colour clear");
+            if (!run(t.rt, v, 0, m)) return undo(mk, "colour clear");
         }
 
     const bool depth = (c.mask & abi::kPipeClearDepth) && (nomask || st.ds.depth_write) && st.zs.valid();

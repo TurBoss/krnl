@@ -25,7 +25,12 @@ void end(pm4::Writer& o);
 
 // Clears rect of every layer of s. value: the colour (float bits for normalized and float formats, integers for
 // integer ones), or depth (float bits) in [0] and stencil in [1]; aspects selects depth and stencil of Z24S8.
-bool clear(pm4::Writer& o, const rt::Surface& s, const Rect& r, const uint32_t value[4], uint32_t aspects);
+// channels: RGBA write mask of colour formats; besides all of the format's channels only RGB or A alone, kept
+// through blending (as freedreno keeps the planes of Z24S8), and none of integer formats.
+bool clear(pm4::Writer& o, const rt::Surface& s, const Rect& r, const uint32_t value[4], uint32_t aspects,
+           uint32_t channels = 0xf);
+// The channels of format f a clear with write mask channels changes, or false when clear() cannot keep the others
+bool clear_channels(abi::PipeFmt f, uint32_t channels, uint32_t& written);
 
 // Scaled copy of the [x0, x1) x [y0, y1) edges of src into those of dst (a reversed pair mirrors that axis),
 // layer by layer (both surfaces give the same layer count), clipped to scissor when given; mask: RGBA writes.

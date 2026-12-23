@@ -2220,6 +2220,24 @@ static void test_blit() {
     CHECK(!blit::clear(o4, {&z, 0x30000000, P::kZ24UnormS8Uint, 0, 0, 2}, {0, 0, 64, 64}, dv, blit::kAspectDepth));
     CHECK(!blit::clear(o4, {&z, 0x30000000, P::kBc1Unorm, 0, 0, 1}, {0, 0, 4, 4}, dv, 0));
 
+    // Colour write masks: all channels of the format, RGB or A alone kept through blending
+    uint32_t wr = 0;
+    CHECK(blit::clear_channels(P::kB5G6R5Unorm, 0x7, wr) && wr == 0x7);
+    CHECK(blit::clear_channels(P::kR8Unorm, 0x9, wr) && wr == 0x1);
+    CHECK(blit::clear_channels(P::kR8G8Unorm, 0xc, wr) && wr == 0);
+    CHECK(!blit::clear_channels(P::kR8G8Unorm, 0x1, wr));
+    CHECK(!blit::clear_channels(P::kR8G8B8A8Unorm, 0x3, wr));
+    CHECK(!blit::clear_channels(P::kR8G8B8A8Uint, 0x7, wr));
+    CHECK(blit::clear_channels(P::kR8G8B8A8Unorm, 0x8, wr) && wr == 0x8);
+    usr::Vec<uint32_t> vm;
+    pm4::Writer om{vm};
+    CHECK(blit::clear(om, {&z, 0x20000000, P::kR8G8B8A8Unorm, 0, 0, 1}, {0, 0, 1, 1}, dv, 0, 0x8));
+    Regs rm;
+    CHECK(rm.parse(vm));
+    CHECK_EQ(rm.at(kRbA2dPixelCntl), kA2dPixelBlend | 1u << kA2dColorDstShift | 1u << kA2dAlphaSrcShift);
+    CHECK(blit::clear(om, {&z, 0x20000000, P::kR8G8B8A8Unorm, 0, 0, 1}, {0, 0, 1, 1}, dv, 0, 0));
+    CHECK(!blit::clear(om, {&z, 0x20000000, P::kR8G8B8A8Unorm, 0, 0, 1}, {0, 0, 1, 1}, dv, 0, 0x6));
+
     // Copies: the widest common alignment, rows of at most 16384 blocks from 64 byte aligned bases
     usr::Vec<uint32_t> v5;
     pm4::Writer o5{v5};
@@ -2834,7 +2852,9 @@ static void test_hooks() {
         CHECK(d.pipe_clear(&d, st, c));
         d.hw_flush(&d);
         CHECK_EQ(m.blits, b1 + 3); // colour, depth plane, stencil plane
-        st.blend[0].color_mask = 0x7;
+        st.blend[0].color_mask = 0x7; // keeps alpha through blending
+        CHECK(d.pipe_clear(&d, st, c));
+        st.blend[0].color_mask = 0x5;
         CHECK(!d.pipe_clear(&d, st, c));
         CHECK(d.pipe_reason && std::strstr(d.pipe_reason, "mask"));
         // A refusal after the colour clear was recorded leaves nothing behind

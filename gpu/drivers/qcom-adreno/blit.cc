@@ -189,9 +189,22 @@ void end(pm4::Writer& o) {
     o.pkt(pm4::kWaitForIdle, 0);
 }
 
-bool clear(pm4::Writer& o, const rt::Surface& s, const Rect& r, const uint32_t value[4], uint32_t aspects) {
+bool clear_channels(abi::PipeFmt f, uint32_t channels, uint32_t& written) {
+    const gpu::pipe::FmtInfo& fi = gpu::pipe::fmt_info(f);
+    const uint32_t all = fi.kind == gpu::pipe::kDepth ? 0xfu : (1u << fi.comps) - 1;
+    written = channels & all;
+    if (!written || written == all) return true;
+    if (fi.kind == gpu::pipe::kUint || fi.kind == gpu::pipe::kSint || all != 0xf) return false;
+    return written == 0x7 || written == 0x8;
+}
+
+bool clear(pm4::Writer& o, const rt::Surface& s, const Rect& r, const uint32_t value[4], uint32_t aspects,
+           uint32_t channels) {
     Target t;
     if (!r.w || !r.h || !target(s.format, t)) return false;
+    uint32_t written = 0;
+    if (t.fmt != kFmtZ24S8 && !clear_channels(s.format, channels, written)) return false;
+    if (t.fmt != kFmtZ24S8 && !written) return true;
     if (!surface_ok(s, fmt::info(s.format).cpp)) return false;
     const layout::Layout& l = *s.layout;
     if (uint64_t(r.x) + r.w > level_w(s) || uint64_t(r.y) + r.h > level_h(s)) return false;
@@ -203,6 +216,10 @@ bool clear(pm4::Writer& o, const rt::Surface& s, const Rect& r, const uint32_t v
         // Blending keeps the other plane: depth in RGB, stencil in A
         if (aspects == kAspectDepth) pixel = kA2dPixelBlend | kFactorOne << kA2dColorSrcShift | kFactorOne << kA2dAlphaDstShift;
         if (aspects == kAspectStencil) pixel = kA2dPixelBlend | kFactorOne << kA2dColorDstShift | kFactorOne << kA2dAlphaSrcShift;
+    } else if (written == 0x7) {
+        pixel = kA2dPixelBlend | kFactorOne << kA2dColorSrcShift | kFactorOne << kA2dAlphaDstShift;
+    } else if (written == 0x8) {
+        pixel = kA2dPixelBlend | kFactorOne << kA2dColorDstShift | kFactorOne << kA2dAlphaSrcShift;
     }
     uint32_t color[4];
     clear_color(s.format, t, value, color);
