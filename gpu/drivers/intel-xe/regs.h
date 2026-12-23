@@ -182,7 +182,7 @@ inline constexpr uint32_t kTxNScalarShift = 24, kTxNScalarMask = 0x7fu << 24;
 
 // ---- DDI, transcoder DDI function, DP transport (intel_display_regs.h:2479-2627, 2719-2726) ----
 constexpr uint32_t ddi_buf_ctl(uint32_t port) { return 0x64000 + port * 0x100; }
-inline constexpr uint32_t kDdiBufEnable = bit(31), kDdiBufIsIdle = bit(7), kDdiPortWidthShift = 1;
+inline constexpr uint32_t kDdiBufEnable = bit(31), kDdiBufReversal = bit(16), kDdiBufIsIdle = bit(7), kDdiPortWidthShift = 1;
 constexpr uint32_t ddi_port_width(uint32_t lanes) { return (lanes == 3 ? 4 : lanes - 1) << 1; }
 constexpr uint32_t trans_clk_sel(uint32_t trans) { return 0x46140 + trans * 4; }
 constexpr uint32_t tgl_trans_clk_sel_port(uint32_t port) { return (port + 1) << 28; }
@@ -221,5 +221,18 @@ constexpr uint32_t shotplug_ddi_enable(uint32_t pin) { return 0x8u << (pin * 4);
 inline constexpr uint32_t kSouthChicken1 = 0xc2000, kInvertDdiAtoDHpd = 0xfu << 15;
 // MTP: DDI A-C, TC1-TC4, DDI D (MTP position) and E inverted (intel_display_regs.h:3108-3120)
 inline constexpr uint32_t kInvertMtpHpd = 7u << 15 | 0x3fu << 23;
+// Display 14 Type-C live status and detection (intel_display_regs.h:1578-1601, 1888-1984, 3197-3212)
+inline constexpr uint32_t kPicaIsr = 0x16fe50, kShotplugCtlTc = 0xc4034;
+constexpr uint32_t pica_dp_alt(uint32_t tc) { return bit(16 + tc); }
+constexpr uint32_t pica_tbt(uint32_t tc) { return bit(tc); }
+constexpr uint32_t sde_tc_hotplug(uint32_t tc) { return bit(24 + tc); }
+constexpr uint32_t shotplug_tc_enable(uint32_t tc) { return 0x8u << (tc * 4); }
+constexpr uint32_t port_hotplug_ctl(uint32_t tc) { return 0x16f270 + tc * 0x200; }
+inline constexpr uint32_t kTbtHotplugEnable = bit(6), kDpAltHotplugEnable = bit(2), kHotplugSticky = 0x33;
+constexpr uint32_t tcss_ddi_status(uint32_t tc) { return 0x161500 + tc * 4; }
+inline constexpr uint32_t kTcssDdiReady = bit(2);
+// PORT_TX_DFLEXPA1 of the modular FIA: two ports per FIA, a 4 bit pin assignment each
+constexpr uint32_t port_tx_dflexpa1(uint32_t tc) { return (tc / 2 ? 0x16e000 : 0x163000) + 0x880; }
+constexpr uint32_t dp_pin_shift(uint32_t tc) { return tc % 2 * 4; }
 
 } // namespace fb::xe::reg

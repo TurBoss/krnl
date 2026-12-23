@@ -206,22 +206,28 @@ void combo_phy_power_up_lanes(Device& d, const PortInfo& p, uint32_t lanes) {
 // dg1_hpd_irq_setup(): invert DDI A-D, 250 us filter, enable detection on all four pins (intel_hotplug_irq.c:843-903).
 // mtp_hpd_irq_setup() inverts the MTP pins and enables only DDI A/B here (intel_hotplug_irq.c:966-1070); the Type-C
 // pins follow with the Type-C ports.
+// The Type-C pins sense in SHOTPLUG_CTL_TC (legacy) and XELPDP_PORT_HOTPLUG_CTL (DP-alt, TBT; sticky bits written
+// back clear) (xelpdp_pica_hpd_detection_setup(), intel_hotplug_irq.c:982-1126).
 void hpd_init(Device& d) {
     d.rmw(kSouthChicken1, 0, d.mtl ? kInvertMtpHpd : kInvertDdiAtoDHpd);
     d.wr(kShpdFilterCnt, kShpdFilter250);
-    uint32_t clr = 0, set = 0;
+    uint32_t clr = 0, set = 0, tc = 0;
     const Display& ds = disp(d);
     for (uint32_t i = 0; i < ds.nports; ++i) {
         const PortInfo& p = ds.ports[i];
-        if (p.tc != 0xff) continue;
+        if (p.tc != 0xff) {
+            tc |= shotplug_tc_enable(p.tc);
+            d.rmw(port_hotplug_ctl(p.tc), 0, kTbtHotplugEnable | kDpAltHotplugEnable);
+            continue;
+        }
         clr |= d.mtl ? shotplug_ddi_enable(p.hpd) : 0xfu << (p.hpd * 4), set |= shotplug_ddi_enable(p.hpd);
     }
     d.rmw(kShotplugCtlDdi, clr, set);
+    if (tc) d.rmw(kShotplugCtlTc, tc, tc);
 }
 
-// Display 14 Type-C ports need the TCSS bring-up first; they report nothing until then.
 bool hpd_connected(Device& d, const PortInfo& p) {
-    if (d.mtl && p.tc != 0xff) return false;
+    if (p.tc != 0xff) return tc_live(d, p) != TcMode::kDisconnected;
     return (d.rd(kSdeIsr) & sde_ddi_hotplug(p.hpd)) != 0;
 }
 
@@ -308,7 +314,7 @@ void mtl_buf_enable(Device& d, const PortInfo& p, uint32_t lanes, const uint32_t
     mtl_d2d(d, p, true);
     cx0_set_levels(d, p, disp(d).cx0, levels);
     d.rmw(port_buf_ctl1(p.port), kPortBufWidthMask | (dp ? kPortBufDataWidthMask : 0), ddi_port_width(lanes));
-    d.wr(ddi_buf_ctl(p.port), kDdiBufEnable | ddi_port_width(lanes));
+    d.wr(ddi_buf_ctl(p.port), kDdiBufEnable | ddi_port_width(lanes) | (disp(d).cx0.reversal ? kDdiBufReversal : 0));
     (void)d.rd(ddi_buf_ctl(p.port));
     if (!mtl_buf_wait(d, p, false)) d.log("ddi: DDI buffer did not become active on port ", p.port);
 }

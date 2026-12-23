@@ -1100,7 +1100,7 @@ the notes say.
   state, and Tile4 (tiling 2) replaces Y tiles. `XY_FAST_COPY_BLT` keeps its 10 dwords. The Xe2 emitters are
   shared and select on `gfx >= 1250`. Only `MEM_COPY` stays Xe2-only. On Gfx12.5 the surface alignment is
   HALIGN 128 and VALIGN 4.
-- **Display.** Display 14 sets its own mode on ports A and B, as DG1 does. With `intel_xe_gop=1` on the command
+- **Display.** Display 14 sets its own mode on ports A and B and on the Type-C ports, as DG1 does. With `intel_xe_gop=1` on the command
   line the driver instead adopts the UEFI GOP framebuffer, as on BMG, when it lies in BAR2 and the firmware's GGTT
   entries map it; a firmware plane at GGTT offset 0 is not adopted. The core bring-up (`disp14.cc`) runs when no
   firmware plane is adopted:
@@ -1151,7 +1151,18 @@ the notes say.
     0 with one QGV point (SAGV not controlled). `CUR_FBC_CTL` is not written.
   - Transcoder: `TRANS_SET_CONTEXT_LATENCY` 0 with `VBLANK_START` cleared, `CHICKEN_TRANS` at 0x604e0 with the
     FEC BS jitter workaround before `TRANSCONF`, `PIPE_CHICKEN` underrun recovery off. Tiled scanout is Tile4.
-  - A pipe the firmware left on is switched off before the first modeset. Type-C ports are not probed yet.
+  - A pipe the firmware left on is switched off before the first modeset.
+  - Type-C ports (`tc14.cc`, from `intel_tc.c` xelpdp ops): the live status comes from `PICAINTERRUPT_ISR` (DP-alt
+    bit 16 + tc, TBT bit tc) and the legacy pin in `SDEISR` (bit 24 + tc). Detection senses through
+    `SHOTPLUG_CTL_TC` and `XELPDP_PORT_HOTPLUG_CTL`. Without a VBT a live legacy pin makes the port legacy; a DP-alt
+    status, which the IOM confirms, wins over it. Linux takes legacy only from the VBT and creates no Type-C
+    encoders without one. Connecting requests TCSS power in `PORT_BUF_CTL1`, waits for `TCSS_DDI_STATUS` ready
+    (500 ms) and the power state (5 ms), then takes the PHY ownership. AUX, DDC and the modeset need the
+    connection; detection keeps it only for the chosen port, and switching the pipe off releases it. DP-alt lanes
+    come from the FIA pin assignment (`PORT_TX_DFLEXPA1`: C and E four lanes, D two). With D the display owns PHY
+    lane 0 only and never reverses. Legacy ports take the lane reversal the firmware left in `DDI_BUF_CTL`.
+    TC-cold needs nothing on display 14 (no power well behind `TC_COLD_OFF`, no pcode). `TRANS_CLK_SEL` selects
+    the PHY (F..I for TC1..TC4). Thunderbolt alt mode is not driven.
 - **EU (Xe-LPG).** No PRM covers it. Mesa (`MTL_CONFIG`, `arl_h`) has Xe-LPG as Gfx12.5 with doubles
   (`has_64bit_float_via_math_pipe`), without BF16 and DPAS. Arrow Lake H (12.74, Xe-LPG+) adds BF16 and DPAS
   back.
@@ -1183,7 +1194,7 @@ the notes say.
 - **Not done.** The following parts are missing:
   - 3D on Gfx12.5: gpu-srv reports `3d sw`;
   - GT frequency: the RP registers moved, so the firmware default stays;
-  - display 14: Type-C ports (TCSS power, PHY ownership, DP-alt and legacy), eDP panel power, DSC, UHBR;
+  - display 14: Thunderbolt alt mode, eDP panel power, DSC, UHBR, the VBT;
   - HuC and GSC.
 
 ## Hardware status

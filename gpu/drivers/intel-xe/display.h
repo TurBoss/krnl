@@ -18,7 +18,7 @@ enum class PhyKind : uint8_t { kCombo, kC10, kC20 };
 // One DDI with its PHY, AUX channel and DDC pin.
 struct PortInfo {
     uint8_t port;  // PORT_* enum value: register index of DDI_BUF_CTL, AUX, TRANS_DDI_FUNC_CTL port select
-    uint8_t phy;   // PHY A.. (combo PHY on DG1)
+    uint8_t phy;   // PHY A.. (combo PHY on DG1); display 14 TC ports are PHY F..I (intel_display.c:1873-1878)
     uint8_t pll0;  // DG1: first of the two DPLLs the PHY may use (intel_dpll_mgr.c:3386-3395)
     uint8_t ddc;   // GMBUS pin
     uint8_t hpd;   // SDE hotplug pin index
@@ -41,10 +41,10 @@ inline constexpr PortInfo kPorts[] = {
 inline constexpr PortInfo kMtlPorts[] = {
     {0, 0, 0, 1, 0, 'A', PhyKind::kC10, 0xff, 0x64010},
     {1, 1, 0, 2, 1, 'B', PhyKind::kC10, 0xff, 0x64110},
-    {3, 2, 0, 9, 4, 'D', PhyKind::kC20, 0, 0x16f210},
-    {4, 3, 0, 10, 5, 'E', PhyKind::kC20, 1, 0x16f410},
-    {5, 4, 0, 11, 6, 'F', PhyKind::kC20, 2, 0x16f610},
-    {6, 5, 0, 12, 7, 'G', PhyKind::kC20, 3, 0x16f810},
+    {3, 5, 0, 9, 4, 'D', PhyKind::kC20, 0, 0x16f210},
+    {4, 6, 0, 10, 5, 'E', PhyKind::kC20, 1, 0x16f410},
+    {5, 7, 0, 11, 6, 'F', PhyKind::kC20, 2, 0x16f610},
+    {6, 8, 0, 12, 7, 'G', PhyKind::kC20, 3, 0x16f810},
 };
 
 enum class OutType : uint8_t { kNone, kHdmi, kDvi, kDp };
@@ -77,6 +77,16 @@ struct DpLink {
     uint32_t lanes = 0;
     uint8_t vswing[4]{}, preemph[4]{};
     bool enhanced = false;
+};
+
+// Display 14 Type-C port mode (intel_tc.c TC_PORT_*); Thunderbolt alt mode is not driven
+enum class TcMode : uint8_t { kDisconnected, kTbt, kDpAlt, kLegacy };
+
+// Per port state that outlives detection: Type-C mode and lanes, lane reversal the firmware set up
+struct PortState {
+    TcMode mode = TcMode::kDisconnected;
+    uint8_t max_lanes = 4;
+    bool reversal = false;
 };
 
 struct Output {
@@ -144,6 +154,7 @@ struct Display {
     uint32_t dbuf_slices = 0;  // display 14 powered DBUF slices
     Cx0Pll cx0;                // display 14 PLL state of the active port
     Pmdemand pmd_next;         // display 14 PM demand of the modeset in progress
+    gpu::Vec<PortState> port_state; // display 14, one per ports[] entry
     uint32_t ddb_blocks = 2048; // DDB of pipe A: DG1 2048, display 14 joined MBUS 4096
     Output* active = nullptr;
     uint32_t pll = 0;          // DPLL id driving the active port
@@ -227,6 +238,12 @@ bool gmbus_edid(Device& d, uint32_t pin, gpu::Vec<uint8_t>& out);
 bool modeset(Device& d, Output& o, const ModeTiming& m);
 void modeset_off(Device& d);
 void modeset_takeover(Device& d);
+// tc14.cc: display 14 Type-C ports
+TcMode tc_live(Device& d, const PortInfo& p);
+bool tc_connect(Device& d, const PortInfo& p, uint32_t lanes);
+void tc_disconnect(Device& d, const PortInfo& p);
+bool tc_init(Device& d);
+PortState& port_state(Device& d, const PortInfo& p);
 bool plane_enable(Device& d, const PlaneFb& fb);
 bool plane_flip(Device& d, const PlaneFb& fb, bool vsync);
 bool cursor_update(Device& d, int32_t x, int32_t y, bool visible);

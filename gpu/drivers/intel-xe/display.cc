@@ -69,14 +69,18 @@ Output* detect_output(Device& d) {
         Output& o = ds.outputs[i];
         o = {};
         o.port = &ds.ports[i];
-        if (ds.ports[i].tc != 0xff) continue; // Type-C ports need the TCSS and PHY ownership first
+        const bool tc = ds.ports[i].tc != 0xff;
         const bool hpd = hpd_connected(d, ds.ports[i]);
+        if (tc && (!hpd || !tc_connect(d, ds.ports[i], 1))) continue; // AUX and DDC need the PHY (intel_tc_port_lock())
         if (!detect_dp(d, o) && !detect_tmds(d, o)) {
             if (hpd) d.log("display: HPD set but no DDC/AUX answer on port ", ds.ports[i].port);
+            if (tc) tc_disconnect(d, ds.ports[i]);
             continue;
         }
         if (!use || (!use->edid.valid && o.edid.valid)) use = &o;
     }
+    for (uint32_t i = 0; i < ds.outputs.size(); ++i) // only the chosen Type-C port keeps its PHY
+        if (ds.ports[i].tc != 0xff && &ds.outputs[i] != use) tc_disconnect(d, ds.ports[i]);
     const bool edid = use && use->edid.valid && !use->edid.raw.empty();
     d.base.edid_data = edid ? use->edid.raw.data() : nullptr, d.base.edid_len = edid ? use->edid.raw.size() : 0;
     return use;
@@ -180,6 +184,7 @@ bool display_init(Device& d) {
     if (!ds.outputs.init(ds.nports)) return d.fail("display: out of memory");
     if (d.mtl) {
         if (!display_core_init_14(d)) return false;
+        if (!tc_init(d)) return d.fail("display: out of memory");
         wm_read_latency_14(d);
         modeset_takeover(d);
     } else {

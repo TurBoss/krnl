@@ -231,9 +231,11 @@ uint32_t func_ctl(const Device& d, const Output& o, const ModeTiming& m) {
 
 // Link rate and lane count: the lowest configuration with enough bandwidth (intel_dp_compute_link_config_wide()).
 // DP sinks take only the DPCD max-rate ladder; intermediate rates are eDP only (intel_dp_set_dpcd_sink_rates()).
-bool dp_pick_link(Output& o, const ModeTiming& m, uint32_t start_rate) {
+// Display 14 Type-C ports also cap the lanes by the pin assignment (intel_dp.c:369-384).
+bool dp_pick_link(Output& o, const ModeTiming& m, uint32_t start_rate, uint32_t max_lanes) {
     static constexpr uint32_t kRates[] = {162000, 270000, 540000, 810000};
-    const uint32_t sink_max = o.dp.dpcd[1] * 27000u, sink_lanes = o.dp.dpcd[2] & 0x1f;
+    const uint32_t sink_max = o.dp.dpcd[1] * 27000u, dpcd_lanes = o.dp.dpcd[2] & 0x1fu;
+    const uint32_t sink_lanes = dpcd_lanes < max_lanes ? dpcd_lanes : max_lanes;
     for (uint32_t rate : kRates) {
         if (rate < start_rate || rate > sink_max || rate > 810000) continue;
         for (uint32_t lanes = 1; lanes <= sink_lanes && lanes <= 4; lanes <<= 1)
@@ -258,17 +260,24 @@ bool port_on_14(Device& d, Output& o, const ModeTiming& m) {
     Display& ds = disp(d);
     const PortInfo& p = *o.port;
     const bool dp = o.type == OutType::kDp;
+    const uint32_t lanes = dp ? o.dp.lanes : 4;
     ds.port_clock = dp ? o.dp.rate : m.clock;
-    if (!cx0_pll_compute(d, p, o.type, false, ds.port_clock, dp ? o.dp.lanes : 4, ds.cx0))
+    if (p.tc != 0xff && !tc_connect(d, p, lanes)) return d.fail("modeset: Type-C port not connected");
+    if (!cx0_pll_compute(d, p, o.type, false, ds.port_clock, lanes, ds.cx0))
         return d.fail("modeset: no CX0 PLL state for the clock");
+    // DP-alt with pin assignment D owns PHY lane 0 only and never reverses (intel_cx0_get_owned_lane_mask())
+    const PortState& st = port_state(d, p);
+    ds.cx0.dp_alt = st.mode == TcMode::kDpAlt, ds.cx0.tc_legacy = st.mode == TcMode::kLegacy;
+    ds.cx0.owned = ds.cx0.dp_alt && st.max_lanes <= 2 ? 1 : 3;
+    ds.cx0.reversal = st.reversal && !ds.cx0.dp_alt;
     const uint32_t cdclk = cdclk_pick_14(d, cdclk_for_pixclk(m.clock));
     if (!cdclk) return d.fail("modeset: pixel clock above the CDCLK limit");
     ds.pmd_next = pmdemand_for(d, 1, ds.port_clock, p.tc == 0xff, cdclk, 0xf);
     if (!pmdemand_program(d, ds.pmd_next, true) || !cdclk_set_14(d, cdclk)) return false;
     mbus_join_14(d, true);
-    if (p.tc == 0xff) d.rmw(port_buf_ctl1(p.port), kPortBufIoSelectTbt, 0);
+    d.rmw(port_buf_ctl1(p.port), kPortBufIoSelectTbt, 0); // no Thunderbolt alt mode
     cx0_pll_enable(d, p, ds.cx0);
-    d.wr(trans_clk_sel(kTrans), tgl_trans_clk_sel_port(p.port));
+    d.wr(trans_clk_sel(kTrans), tgl_trans_clk_sel_port(p.phy)); // display 13+ selects the PHY (intel_ddi.c:1040-1059)
     if (!dp) return true;
     d.wr(trans_dp2_ctl(kTrans), 0);
     d.wr(trans_ddi_func_ctl(kTrans), func_ctl(d, o, m) & ~kTransDdiEnable);
@@ -345,7 +354,7 @@ bool enable_output(Device& d, Output& o, const ModeTiming& m) {
 }
 
 // intel_ddi_buf_disable() and the post-disable on display 14: idle wait before D2D and DP_TP_CTL, TRANS_CLK_SEL, then
-// the PLLs and TBT IO select; Type-C PLLs wait for the PHY ownership of D4 (intel_ddi.c:3095-3187).
+// the PLLs and TBT IO select, then the Type-C PHYs go back to the TCSS (intel_ddi.c:3095-3187, intel_tc.c:1952-1967).
 void ports_off_14(Device& d) {
     Display& ds = disp(d);
     for (uint32_t i = 0; i < ds.nports; ++i) {
@@ -360,9 +369,11 @@ void ports_off_14(Device& d) {
     d.wr(trans_clk_sel(kTrans), 0);
     for (uint32_t i = 0; i < ds.nports; ++i) {
         const PortInfo& p = ds.ports[i];
-        if (p.tc != 0xff || !(d.rd(port_clock_ctl(p.port)) & (pclk_pll_req(0) | pclk_pll_req(1)))) continue;
-        cx0_pll_disable(d, p);
-        d.rmw(port_buf_ctl1(p.port), kPortBufIoSelectTbt, 0);
+        if (d.rd(port_clock_ctl(p.port)) & (pclk_pll_req(0) | pclk_pll_req(1))) {
+            cx0_pll_disable(d, p);
+            d.rmw(port_buf_ctl1(p.port), kPortBufIoSelectTbt, 0);
+        }
+        if (p.tc != 0xff) tc_disconnect(d, p);
     }
 }
 
@@ -403,7 +414,8 @@ bool modeset(Device& d, Output& o, const ModeTiming& m) {
     if (ds.pipe_on) modeset_off(d);
     if (o.type == OutType::kDp) {
         bool trained = false;
-        for (uint32_t start = 0; !trained && dp_pick_link(o, m, start); start = o.dp.rate + 1) {
+        const uint32_t max_lanes = d.mtl && o.port->tc != 0xff ? port_state(d, *o.port).max_lanes : 4;
+        for (uint32_t start = 0; !trained && dp_pick_link(o, m, start, max_lanes); start = o.dp.rate + 1) {
             trained = enable_output(d, o, m);
             if (!trained) modeset_off(d);
         }
