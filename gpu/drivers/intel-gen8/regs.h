@@ -86,5 +86,16 @@ inline constexpr uint32_t kPlaneEnable = 1u << 31;
 inline constexpr uint32_t kDspTiledGen8 = 1u << 10, kDspFormatGen8 = 0xfu << 26;        // DSPCNTR
 inline constexpr uint32_t kPlaneTilingGen9 = 7u << 10, kPlaneFormatGen9 = 0xfu << 24;   // PLANE_CTL
 inline constexpr uint32_t kFmtXrgb8888Gen8 = 6u << 26, kFmtXrgb8888Gen9 = 4u << 24;
+inline constexpr uint32_t kFrameCount = 0x70040, kPlanePos = 0x7018c; // PIPE_FRMCNT, PLANE_POS
+
+// Transcoder timing (vol 2c HTOTAL, VTOTAL, TRANS_DDI_FUNC_CTL_EDP), transcoders A-C follow the pipes
+inline constexpr uint32_t kHtotal = 0x60000, kVtotal = 0x6000c, kTransEdp = 0xf000, kDdiFuncCtlEdp = 0x6f400;
+inline constexpr uint32_t kDdiFuncEnable = 1u << 31;
+
+// BDW panel fitter, one per pipe (vol 2c PF_CTRL): enable, pipe 30:29, medium filter 0
+inline constexpr uint32_t kPfWinPos = 0x68070, kPfWinSize = 0x68074, kPfCtl = 0x68080, kPfPipeStride = 0x800;
+// SKL, ICL pipe scaler 1 (vol 2c PS_CTRL): enable, binding 27:25 0 for the pipe, medium filter 0
+inline constexpr uint32_t kPsWinPos = 0x68170, kPsWinSize = 0x68174, kPsCtrl = 0x68180, kPsStride = 0x100;
+inline constexpr uint32_t kPsPipeStride = 0x800, kScalerEnable = 1u << 31;
 
 } // namespace fb::gen8::reg

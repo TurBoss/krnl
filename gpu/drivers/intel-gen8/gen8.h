@@ -83,8 +83,12 @@ struct Engine {
 
 struct Display {
     uint32_t pipe = 0;      // offset of its register block from pipe A
+    uint32_t trans = 0;     // offset of the transcoder from transcoder A
     uint32_t width = 0, height = 0;
     uint32_t stride = 0;    // bytes
+    uint32_t active_w = 0, active_h = 0; // timing of the transcoder
+    uint32_t max_w = 0, max_h = 0;       // source sizes the firmware's watermarks hold
+    uint32_t refresh = 0;   // Hz, 0 until measured
     uint64_t shown = 0;     // pool offset on the screen
 };
 

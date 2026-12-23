@@ -1,4 +1,4 @@
-// Intel Gen8 to Gen11 display: keeps the firmware's mode and flips the primary plane within the pool
+// Intel Gen8 to Gen11 display: keeps the firmware's timing, scales smaller sources and flips the primary plane
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -28,6 +28,113 @@ uint32_t stride_bytes(const Device& d, uint32_t v) { return d.gen9() ? (v & 0x3f
 uint64_t plane_bytes(const Device& d, uint32_t at) {
     const uint32_t src = d.rd(reg::kPipeSrc + at);
     return uint64_t{stride_bytes(d, d.rd(reg::kPlaneStride + at))} * ((src & 0xfff) + 1);
+}
+
+// Register offset of the BDW panel fitter or the first SKL/ICL scaler of the pipe
+uint32_t scaler(const Device& d) {
+    const uint32_t p = d.disp.pipe / reg::kPipeStride;
+    return p * (d.gen9() ? reg::kPsPipeStride : reg::kPfPipeStride);
+}
+
+bool next_frame(const Device& d) {
+    const uint32_t f = rd(d, reg::kFrameCount);
+    return d.wait_for([&] { return rd(d, reg::kFrameCount) != f; }, kFrameUs);
+}
+
+// Three frame periods by the pipe's frame counter
+uint32_t measure_refresh(const Device& d) {
+    if (!next_frame(d)) return 0;
+    const uint64_t t0 = d.sys.now_us();
+    for (int i = 0; i < 3; ++i)
+        if (!next_frame(d)) return 0;
+    const uint64_t dt = d.sys.now_us() - t0;
+    return dt ? static_cast<uint32_t>((3000000 + dt / 2) / dt) : 0;
+}
+
+// The transcoder EDP when its input is this pipe (vol 2c TRANS_DDI_FUNC_CTL EDP Input Select), else the pipe's own
+void find_transcoder(Device& d) {
+    Display& s = d.disp;
+    const uint32_t edp = d.rd(reg::kDdiFuncCtlEdp), in = edp >> 12 & 7, pipe = s.pipe / reg::kPipeStride;
+    const bool ours = (edp & reg::kDdiFuncEnable) && (in == 0 ? pipe == 0 : in == 5 ? pipe == 1 : in == 6 && pipe == 2);
+    s.trans = ours ? reg::kTransEdp : s.pipe;
+    s.active_w = (d.rd(reg::kHtotal + s.trans) & 0x3fff) + 1, s.active_h = (d.rd(reg::kVtotal + s.trans) & 0x3fff) + 1;
+    d.log("display: transcoder ", s.trans, " active size ", uint64_t{s.active_w} << 16 | s.active_h);
+}
+
+// Pipe source w x h from offset 0 of the pool, scaled to the transcoder's active size with the aspect kept
+void program(Device& d, uint32_t w, uint32_t h, uint32_t pitch) {
+    const Display& s = d.disp;
+    const bool scale = w != s.active_w || h != s.active_h;
+    uint32_t fw = s.active_w, fh = s.active_h;
+    if (uint64_t{w} * s.active_h > uint64_t{h} * s.active_w) fh = static_cast<uint32_t>(uint64_t{h} * s.active_w / w) & ~1u;
+    else fw = static_cast<uint32_t>(uint64_t{w} * s.active_h / h) & ~1u;
+    const uint32_t pos = scale ? (s.active_w - fw) / 2 << 16 | (s.active_h - fh) / 2 : 0, size = scale ? fw << 16 | fh : 0;
+    const uint32_t sc = scaler(d);
+    (void)next_frame(d); // all of it lands in one vertical blank
+    wr(d, reg::kPipeSrc, (w - 1) << 16 | (h - 1));
+    if (d.gen9()) {
+        // the second scaler of pipes A and B must not scale the pipe or the primary plane too
+        const uint32_t second = sc + reg::kPsStride;
+        if (s.pipe < 2 * reg::kPipeStride && (d.rd(reg::kPsCtrl + second) & (reg::kScalerEnable | 6u << 25)) == reg::kScalerEnable)
+            d.wr(reg::kPsCtrl + second, 0), d.wr(reg::kPsWinSize + second, 0);
+        d.wr(reg::kPsCtrl + sc, scale ? reg::kScalerEnable : 0);
+        d.wr(reg::kPsWinPos + sc, pos);
+        d.wr(reg::kPsWinSize + sc, size); // arms the scaler
+        wr(d, reg::kPlaneSize, (h - 1) << 16 | (w - 1));
+        wr(d, reg::kPlanePos, 0);
+        wr(d, reg::kPlaneStride, pitch / 64);
+    } else {
+        d.wr(reg::kPfCtl + sc, scale ? reg::kScalerEnable | s.pipe / reg::kPipeStride << 29 : 0);
+        d.wr(reg::kPfWinPos + sc, pos);
+        d.wr(reg::kPfWinSize + sc, size); // arms the fitter
+        wr(d, reg::kPlaneStride, pitch);
+    }
+    wr(d, reg::kPlaneOffset, 0);
+    wr(d, reg::kPlaneSurf, d.pool); // arms the plane
+}
+
+bool show_size(Device& d, uint32_t w, uint32_t h) {
+    Display& s = d.disp;
+    const uint32_t pitch = (w * 4 + 63) & ~63u;
+    const bool scale = w != s.active_w || h != s.active_h;
+    // vol 2c PS_CTRL, PF_CTRL: no scaling of sources wider than 4096; the firmware's watermarks cover its size
+    if (w < 64 || h < 64 || w > s.max_w || h > s.max_h || (scale && w > 4096) || uint64_t{pitch} * h > d.vram_bytes) return false;
+    // the copy engine clears the new screen, after all earlier work
+    const bool blt = d.bcs && d.bcs->ok && d.hw_fill_rect && d.hw_fill_rect(&d, 0, pitch / 4, 0, 0, w, h, 0);
+    Engine* const engines[] = {d.rcs, d.bcs};
+    for (Engine* e : engines)
+        if (e && e->ok && !engine_idle(*e)) return false;
+    if (!blt) {
+        for (uint64_t i = 0; i < uint64_t{pitch} / 4 * h; ++i) d.pixels[i] = 0;
+        wmb();
+    }
+    program(d, w, h, pitch);
+    d.width = w, d.height = h, d.pitch = pitch, d.fb_bytes = size_t{pitch} * h;
+    s.width = w, s.height = h, s.stride = pitch, s.shown = 0;
+    (void)d.wait_for([&] { return rd(d, reg::kPlaneSurfLive) == d.pool; }, 2 * kFrameUs);
+    return true;
+}
+
+bool set_mode_hook(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) { return depth == 32 && show_size(dev(self), w, h); }
+
+void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
+    static constexpr uint16_t kSizes[][2] = {{3840, 2160}, {2560, 1600}, {2560, 1440}, {1920, 1200}, {1920, 1080},
+                                             {1680, 1050}, {1600, 1200}, {1600, 900}, {1440, 900}, {1366, 768},
+                                             {1280, 1024}, {1280, 800}, {1280, 720}, {1024, 768}, {800, 600}, {640, 480}};
+    Device& d = dev(self);
+    Display& s = d.disp;
+    if (!s.refresh) s.refresh = measure_refresh(d);
+    abi::DrmModeInfo m{};
+    m.width = s.max_w, m.height = s.max_h, m.refresh_hz = s.refresh;
+    m.flags = abi::kDrmModeFlagPreferred;
+    (void)out.push(m);
+    m.flags = 0;
+    for (const auto& z : kSizes) {
+        if (z[0] > s.max_w || z[1] > s.max_h || (z[0] == s.max_w && z[1] == s.max_h)) continue;
+        if (z[0] > 4096 || uint64_t{(z[0] * 4u + 63) & ~63u} * z[1] > d.vram_bytes) continue;
+        m.width = z[0], m.height = z[1];
+        (void)out.push(m);
+    }
 }
 
 bool set_scanout_hook(FbDev* self, uint32_t vram_off, bool vsync) {
@@ -64,12 +171,19 @@ bool display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used) {
     s.stride = stride_bytes(d, rd(d, reg::kPlaneStride));
     d.log("display: pipe ", s.pipe / reg::kPipeStride, " source size ", src);
     if (s.width != d.width || s.height != d.height || s.stride != d.pitch) return d.fail("display: plane differs from the firmware's mode");
+    find_transcoder(d);
+    s.max_w = s.width, s.max_h = s.height;
     return true;
 }
 
 void display_hooks(Device& d) {
+    if (d.chip.platform == Platform::kChv) return d.log("display: CHV keeps the firmware's scanout");
     d.scanout_align = d.gen9() ? kSurfAlignGen9 : kPage;
     d.hw_set_scanout = set_scanout_hook;
+    const Display& s = d.disp;
+    if (s.active_w < s.width || s.active_h < s.height) return d.log("display: no scaling, active size ", uint64_t{s.active_w} << 16 | s.active_h);
+    d.hw_set_mode = set_mode_hook;
+    d.hw_get_modes = get_modes_hook;
 }
 
 } // namespace fb::gen8

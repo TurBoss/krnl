@@ -136,12 +136,27 @@ bool gtt_init(Device& d, uint32_t ggc, uint64_t bdsm) {
 
 // The pool starts at the firmware framebuffer, whose entries stay, and continues in system memory. The rest of the
 // aperture holds what other planes show; the GGTT behind the aperture is for the driver's memory.
+// Every GGTT run the firmware mapped besides the framebuffer, for displays whose planes the driver cannot read
+bool firmware_ranges(Device& d, uint64_t fb_off, uint64_t fb_end, gpu::Vec<GttRange>& used) {
+    uint64_t from = 0;
+    bool in = false;
+    for (uint64_t at = 0; at <= d.gtt_size; at += kPage) {
+        const bool mapped = at < d.gtt_size && (at < fb_off || at >= fb_end) && get_ggtt(d, at) & kPteP;
+        if (mapped && !in) from = at;
+        if (!mapped && in && !used.push({from, at})) return d.fail("pool: out of memory");
+        in = mapped;
+    }
+    d.log("pool: firmware GGTT runs kept ", used.size());
+    return true;
+}
+
 bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture, uint64_t ram) {
     const uint64_t fb_end = fb_off + ((fb_bytes + kPage - 1) & ~uint64_t{kPage - 1});
     uint64_t end = aperture < d.gtt_size ? aperture : d.gtt_size;
     if (fb_end >= end) return d.fail("pool: framebuffer outside the aperture");
     gpu::Vec<GttRange> used;
-    if (!display_take(d, fb_off, used)) return false;
+    // the public CHV PRM documents no display planes
+    if (d.chip.platform == Platform::kChv ? !firmware_ranges(d, fb_off, fb_end, used) : !display_take(d, fb_off, used)) return false;
     for (const GttRange& r : used) if (r.at >= fb_end && r.at < end) end = r.at;
     for (uint64_t at = fb_off; at < fb_end; at += kPage)
         if (!(get_ggtt(d, at) & kPteP)) return d.fail("pool: framebuffer page without GTT entry");

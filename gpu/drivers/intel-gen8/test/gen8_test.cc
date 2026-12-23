@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "model.h"
+#include "drivers/intel-gen8/pll.h"
 
 #include <stdlib.h>
 
@@ -78,6 +79,25 @@ void test_lrc() {
     CHECK(r[1] == 0x1100101d && r[0x1e] == 0x2180 && r[0x21] == 0x11001011);
 }
 
+// The two examples of SKL vol 12 HDMI and DVI DPLL Programming
+void test_pll() {
+    SklWrpll w;
+    CHECK(skl_wrpll(113309, w) && w.central_mhz == 9000 && w.dco_khz == 9064720 && w.p0 * w.p1 * w.p2 == 16);
+    CHECK(w.p0 == 2 && w.p1 == 4 && w.p2 == 2);
+    CHECK(w.cfgcr1 == (1u << 31 | 0x592cu << 9 | 0x179) && w.cfgcr2 == (4u << 8 | 1u << 7 | 1u << 5 | 1u << 2 | 1));
+    CHECK(skl_wrpll(296703, w) && w.central_mhz == 9000 && w.dco_khz == 8901090 && w.p0 * w.p1 * w.p2 == 6);
+    CHECK(w.cfgcr1 == (1u << 31 | 0x707au << 9 | 0x172) && (w.cfgcr2 & 0x83) == 1); // Q off, 9000 MHz
+    // the PRM's getMultiplier() gives P0 2, P2 3 for 6, its example registers P0 3, P2 2: the same divider
+    CHECK(w.p0 == 2 && w.p1 == 1 && w.p2 == 3);
+    for (uint32_t khz = 25000; khz <= 594000; khz += 1000)
+        if (skl_wrpll(khz, w)) {
+            const uint64_t mid = w.central_mhz * 1000ull;
+            CHECK(w.dco_khz <= mid + mid / 100 && w.dco_khz >= mid - mid * 6 / 100);
+            CHECK(w.dco_khz == uint64_t{khz} * 5 * w.p0 * w.p1 * w.p2 && (w.p2 == 2 || w.p1 == 1) && (w.p0 != 1 || w.p1 == 1));
+        }
+    CHECK(skl_wrpll(148500, w) && skl_wrpll(25175, w));
+}
+
 struct Pages {
     std::vector<std::pair<uint64_t, uint8_t*>> all;
     static bool get(void* ctx, PtPage& p) {
@@ -146,7 +166,7 @@ struct Gpu {
 
     // What the firmware left: pages in the GGTT and one plane showing them
     void firmware_fb() {
-        const uint32_t n = kPitch * kH / kPage + 1;
+        const uint32_t n = (kPitch * kH + kPage - 1) / kPage;
         std::vector<uint64_t> bus(n);
         CHECK(d.sys.dma_alloc(n, bus.data()) != nullptr);
         for (uint32_t i = 0; i < n; ++i) d.mmio.wr64(d.pte_base + (kFb / kPage + i) * 8, pte(bus[i], false));
@@ -155,8 +175,10 @@ struct Gpu {
         Model::at(reg::kPlaneSurf) = kFb;
         Model::at(reg::kPlaneStride) = gen9 ? kPitch / 64 : kPitch;
         Model::at(reg::kPipeSrc) = (kW - 1) << 16 | (kH - 1);
+        Model::at(reg::kHtotal) = (kW + 160 - 1) << 16 | (kW - 1), Model::at(reg::kVtotal) = (kH + 45 - 1) << 16 | (kH - 1);
         Model::at(reg::kPlaneCtl + reg::kPipeStride) = reg::kPlaneEnable; // another pipe shows memory at 24 MiB
         Model::at(reg::kPlaneSurf + reg::kPipeStride) = 24u << 20;
+        d.mmio.wr64(d.pte_base + (24u << 20) / kPage * 8, pte(bus[0], false));
         Model::at(reg::kPlaneStride + reg::kPipeStride) = gen9 ? kPitch / 64 : kPitch;
         Model::at(reg::kPipeSrc + reg::kPipeStride) = (kW - 1) << 16 | (kH - 1);
     }
@@ -170,11 +192,38 @@ struct Gpu {
     }
 };
 
+// Smaller sources through the pipe scaler, with the aspect kept and in one vertical blank
+void test_modes(Gpu& g) {
+    Device& d = g.d;
+    const bool gen9 = d.gen9();
+    CHECK(d.hw_set_mode != nullptr && d.hw_get_modes != nullptr);
+    if (!d.hw_set_mode) return;
+    g_card.step = 50;
+    gpu::Vec<abi::DrmModeInfo> modes;
+    d.hw_get_modes(&d, modes);
+    CHECK(modes.size() == 1 && modes[0].width == Gpu::kW && modes[0].height == Gpu::kH && modes[0].refresh_hz == 60);
+    CHECK(!d.hw_set_mode(&d, Gpu::kW + 64, Gpu::kH, 32) && !d.hw_set_mode(&d, 320, 200, 16) && !d.hw_set_mode(&d, 32, 200, 32));
+    CHECK(d.hw_set_mode(&d, 320, 200, 32));
+    CHECK(d.width == 320 && d.height == 200 && d.pitch == 1280 && d.fb_bytes == 1280 * 200 && g.model.mixed == 0);
+    CHECK(Model::at(reg::kPipeSrc) == (319u << 16 | 199) && Model::at(reg::kPlaneSurfLive) == d.pool);
+    const uint32_t ctl = Model::at(gen9 ? reg::kPsCtrl : reg::kPfCtl), pos = Model::at(gen9 ? reg::kPsWinPos : reg::kPfWinPos);
+    const uint32_t size = Model::at(gen9 ? reg::kPsWinSize : reg::kPfWinSize);
+    CHECK(ctl == reg::kScalerEnable && pos == 40 && size == (640u << 16 | 400)); // 16:10 on 4:3
+    CHECK(Model::at(reg::kPlaneStride) == (gen9 ? 1280u / 64 : 1280u));
+    CHECK(!gen9 || Model::at(reg::kPlaneSize) == (199u << 16 | 319));
+    CHECK(d.hw_fill_rect(&d, 0, d.width, 310, 190, 10, 10, 0x77) && g.idle() && g.px((199 * 320 + 319) * 4) == 0x77);
+    CHECK(d.hw_set_mode(&d, Gpu::kW, Gpu::kH, 32));
+    CHECK(Model::at(gen9 ? reg::kPsCtrl : reg::kPfCtl) == 0 && Model::at(gen9 ? reg::kPsWinSize : reg::kPfWinSize) == 0);
+    CHECK(d.pitch == Gpu::kPitch && g.px((10 * Gpu::kW + 10) * 4) == 0 && g.model.mixed == 0); // cleared
+    g_card.step = 0;
+}
+
 void test_gpu(Platform p, uint16_t device) {
     const uint32_t errors = g_card.errors;
     Gpu g(p, device);
     Device& d = g.d;
-    CHECK(d.disp.pipe == 0 && d.disp.width == Gpu::kW && d.disp.stride == Gpu::kPitch);
+    const bool chv = p == Platform::kChv;
+    CHECK(chv || (d.disp.pipe == 0 && d.disp.width == Gpu::kW && d.disp.stride == Gpu::kPitch));
     CHECK(d.vram_bytes > Gpu::kPitch * Gpu::kH && d.vram_bytes <= 24u << 20); // ends where the other plane reads
     CHECK(d.bcs->ok && d.rcs->ok);
     if (!d.bcs->ok || !d.rcs->ok) return;
@@ -224,9 +273,9 @@ void test_gpu(Platform p, uint16_t device) {
         uint8_t* cpu = nullptr;
         CHECK(d.hw_sys_take(&d, 3 * kPage, off, cpu) && off > d.vram_bytes && d.pool + off >= 1ull << 32);
         const Area s{off, 1024, 0, 0};
-        CHECK(d.hw_fill_area(&d, s, 256, 12, 4, 0x77));
+        CHECK(d.hw_fill_area(&d, s, 255, 12, 4, 0x77));
         CHECK(g.idle());
-        CHECK(Model::rd32(cpu) == 0x77 && Model::rd32(cpu + 11 * 1024 + 255 * 4) == 0x77 && Model::rd32(cpu + 12 * 1024) == 0);
+        CHECK(Model::rd32(cpu) == 0x77 && Model::rd32(cpu + 11 * 1024 + 254 * 4) == 0x77 && Model::rd32(cpu + 11 * 1024 + 255 * 4) == 0);
         d.hw_sys_give(&d, off);
         CHECK(d.sys_used == 0 && d.sys_maps.size() == 0);
     } else {
@@ -252,8 +301,11 @@ void test_gpu(Platform p, uint16_t device) {
     CHECK(g.model.eng[1].inhibited >= 2); // the first context and the one after the reset
 
     // flips within the pool
-    CHECK(d.hw_set_scanout(&d, static_cast<uint32_t>(d.scanout_align), false) && Model::at(reg::kPlaneSurf) == d.pool + d.scanout_align);
-    CHECK(!d.hw_set_scanout(&d, 4096 * 3, false) || !d.gen9());
+    if (chv) CHECK(!d.hw_set_scanout && !d.hw_set_mode);
+    else CHECK(d.hw_set_scanout(&d, static_cast<uint32_t>(d.scanout_align), false) && Model::at(reg::kPlaneSurf) == d.pool + d.scanout_align);
+    CHECK(chv || !d.hw_set_scanout(&d, 4096 * 3, false) || !d.gen9());
+
+    if (!chv) test_modes(g);
 
     printf("%s: %u commands, %u submissions, %u errors\n", d.chip.name, g.model.eng[0].commands + g.model.eng[1].commands,
            g.model.eng[0].submits + g.model.eng[1].submits, g_card.errors - errors);
@@ -267,6 +319,7 @@ int main() {
     test_topology();
     test_lrc();
     test_ppgtt();
+    test_pll();
     test_gpu(Platform::kBdw, 0x1616);
     test_gpu(Platform::kChv, 0x22b0);
     test_gpu(Platform::kSkl, 0x1912);

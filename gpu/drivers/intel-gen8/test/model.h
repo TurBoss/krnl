@@ -47,7 +47,7 @@ struct Model {
         eng[1].base = reg::kBcsBase, eng[1].domain = icl ? reg::kGdrstBltIcl : reg::kGdrstBlt;
         for (ModelEngine& e : eng) e.icl = icl;
         g_card.written = [](uint32_t r, uint32_t v) { self->written(r, v); };
-        g_card.tick = [] { self->run_queued(); };
+        g_card.tick = [] { self->run_queued(), self->frame(); };
     }
     ~Model() { g_card.written = nullptr, g_card.tick = nullptr; }
 
@@ -85,6 +85,8 @@ struct Model {
             at(ack) = (at(ack) & ~(v >> 16)) | (v & v >> 16 & 0xffff);
         }
         if (r == reg::kGdrst && v) return gdrst(v);
+        if (r == reg::kPipeSrc) src_frame = frames;
+        if (r == reg::kPlaneSurf && src_frame != ~0ull) mixed += src_frame != frames, src_frame = ~0ull; // one vblank
         ModelEngine* e = engine(r);
         if (!e) return;
         const uint32_t off = r - e->base;
@@ -126,6 +128,19 @@ struct Model {
         if (!defer) run_queued();
     }
     uint64_t pending_desc[2]{};
+
+    // 60 Hz on every pipe; the double buffered plane address latches at the frame's start
+    static constexpr uint64_t kFrameUs = 16667;
+    uint64_t frames = 0, src_frame = ~0ull, mixed = 0;
+    void frame() {
+        const uint64_t f = g_card.now / kFrameUs;
+        if (f == frames) return;
+        frames = f;
+        for (uint32_t p = 0; p < 3; ++p) {
+            at(reg::kFrameCount + p * reg::kPipeStride) = static_cast<uint32_t>(f);
+            at(reg::kPlaneSurfLive + p * reg::kPipeStride) = at(reg::kPlaneSurf + p * reg::kPipeStride);
+        }
+    }
 
     void run_queued() {
         for (ModelEngine& e : eng) if (e.queued) take(e, pending_desc[&e - eng]);
