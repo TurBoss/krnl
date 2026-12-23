@@ -89,6 +89,9 @@ struct Device : nv::Gpu {
     int32_t ce_chan = -1; // channel of the copy engine used for 2D
     FwLoader fw_loader;
     Gr gr;
+    // Cross-channel order (fifo.cc push_reserve): [t * chans + s] is Chan::work_count of channel s when channel t
+    // last waited for it
+    gpu::Vec<uint32_t> synced;
 };
 
 inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<nv::Gpu*>(self)); }
@@ -113,6 +116,8 @@ struct Ring {
     [[nodiscard]] volatile uint32_t* cpu32(uint64_t vram) const { return dev.cpu32(vram); }
     bool fail(const char* why) { return dev.fail(why); }
 };
+// Before the words: a GPU wait for the work queued on the other channels since this one last waited for it, so all
+// channels run in submission order.
 volatile uint32_t* push_reserve(Ring& r, uint32_t words);
 void push_commit(Ring& r, volatile uint32_t* end);
 void push_kick(Ring& r);
@@ -121,6 +126,7 @@ bool fence_wait(Ring& r, uint32_t seq, uint64_t timeout_ns = 2000 * kMsec);
 [[nodiscard]] bool fence_done(Ring& r, uint32_t seq);
 uint32_t fence_value(Ring& r);
 void chan_lost(Ring& r);
+void chans_idle(Device& d); // every channel with work outstanding
 
 using Pb = nv::Pb<Ring>;
 

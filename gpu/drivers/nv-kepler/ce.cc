@@ -105,13 +105,6 @@ bool blit_2d(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px, uint32_
     return copy_area(self, Area{dst, pitch_px * 4, dx, dy}, Area{src, pitch_px * 4, sx, sy}, w, h, 4);
 }
 
-void wait_idle(FbDev* self) {
-    Device& d = dev(self);
-    if (d.ce_chan < 0) return;
-    Ring r = ring(d);
-    (void)fence_wait(r, fence_emit(r));
-}
-
 // Engine n is channel n.
 bool work(FbDev* self, uint32_t n, GpuWork& w) {
     Device& d = dev(self);
@@ -194,7 +187,7 @@ void ce_hook(Device& d) {
     b.hw_blit_2d = blit_2d;
     b.hw_fill_area = fill_area;
     b.hw_copy_area = copy_area;
-    b.hw_wait_idle = wait_idle;
+    b.hw_wait_idle = [](FbDev* self) { chans_idle(dev(self)); };
     b.hw_work = work;
 }
 
@@ -206,7 +199,6 @@ void ce_lost(Device& d) {
     b.hw_blit_2d = nullptr;
     b.hw_fill_area = nullptr;
     b.hw_copy_area = nullptr;
-    b.hw_wait_idle = nullptr;
     d.log("ce: channel lost, 2D acceleration disabled");
 }
 

@@ -103,6 +103,7 @@ FbDev* probe_nv_kepler_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.gpu_heap.reset();
     d.engines.clear();
     d.chans.clear();
+    d.synced.clear();
     d.ce_chan = -1;
     d.gr.chan = -1;
     d.mmio = mmio;
