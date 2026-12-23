@@ -50,7 +50,7 @@ constexpr Mode kModes[] = {
      {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0x41, 0, 0x0F, 0, 0}},
 };
 
-constexpr uint8_t kGreys[16] = {0, 5, 8, 11, 14, 17, 20, 24, 28, 32, 36, 40, 45, 50, 56, 63};
+constexpr uint8_t kGrays[16] = {0, 5, 8, 11, 14, 17, 20, 24, 28, 32, 36, 40, 45, 50, 56, 63};
 // Five steps for each of three saturations at three intensities
 constexpr uint8_t kSteps[9][5] = {{0, 16, 31, 47, 63}, {31, 39, 47, 55, 63}, {45, 49, 54, 58, 63}, {0, 7, 14, 21, 28}, {14, 17, 21, 24, 28}, {20, 22, 24, 26, 28}, {0, 4, 8, 12, 16}, {8, 10, 12, 14, 16}, {11, 12, 13, 15, 16}};
 
@@ -60,7 +60,7 @@ Vga::Vga() { set_mode(3); }
 
 bool Vga::set_mode(uint8_t mode) {
     const Mode* m = nullptr;
-    const uint8_t number = mode == 0 || mode == 2 || mode == 5 ? static_cast<uint8_t>(mode == 5 ? 4 : mode + 1) : mode; // these are the same on a colour monitor
+    const uint8_t number = mode == 0 || mode == 2 || mode == 5 ? static_cast<uint8_t>(mode == 5 ? 4 : mode + 1) : mode; // these are the same on a color monitor
     for (const Mode& k : kModes)
         if (k.number == number) m = &k;
     if (!m) return false;
@@ -81,7 +81,7 @@ bool Vga::set_mode(uint8_t mode) {
         for (uint32_t i = 0; i < 16; ++i)
             for (uint32_t c = 0; c < 3; ++c) {
                 dac_[i][c] = static_cast<uint8_t>((i >> (2u - c) & 1u) * 42u + (i >> 3) * 21u);
-                dac_[16 + i][c] = kGreys[i];
+                dac_[16 + i][c] = kGrays[i];
             }
         dac_[6][1] = 21;
         uint32_t at = 32;

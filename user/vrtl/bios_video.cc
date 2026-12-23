@@ -28,6 +28,7 @@ void Bios::set_mode(uint8_t mode) {
         fprintf(stderr, "\r\nvrtl: video mode %02Xh is not implemented\r\n", mode);
         return;
     }
+    machine_->update_window();
     const bool text = mode <= kLastText;
     const uint32_t width = vga.crtc(kVgaCrtcColumns) + 1u;
     set_bda(kMode, mode);
@@ -84,17 +85,17 @@ uint8_t Bios::pixel(uint32_t x, uint32_t y) const {
     return at ? static_cast<uint8_t>(vm_.get<uint8_t>(at) >> shift & ((1u << bits) - 1u)) : 0;
 }
 
-void Bios::plot(uint32_t x, uint32_t y, uint8_t colour) {
+void Bios::plot(uint32_t x, uint32_t y, uint8_t color) {
     uint32_t bits = 0, shift = 0;
     const uint32_t at = pixel_at(x, y, bits, shift);
     if (!at) return;
-    if (bits == 8) return void(vm_.put(at, colour));
-    const uint32_t mask = ((1u << bits) - 1u) << shift, old = vm_.get<uint8_t>(at), v = static_cast<uint32_t>(colour) << shift & mask;
-    vm_.put(at, static_cast<uint8_t>(colour & 0x80u ? old ^ v : (old & ~mask) | v)); // bit 7: exclusive or
+    if (bits == 8) return void(vm_.put(at, color));
+    const uint32_t mask = ((1u << bits) - 1u) << shift, old = vm_.get<uint8_t>(at), v = static_cast<uint32_t>(color) << shift & mask;
+    vm_.put(at, static_cast<uint8_t>(color & 0x80u ? old ^ v : (old & ~mask) | v)); // bit 7: exclusive or
 }
 
 // A character of the font of INT 43h, and of INT 1Fh for the upper half in CGA modes
-void Bios::draw(uint8_t c, uint8_t colour, uint32_t row, uint32_t column) {
+void Bios::draw(uint8_t c, uint8_t color, uint32_t row, uint32_t column) {
     const uint32_t height = bda<uint16_t>(kCharHeight);
     const bool upper = c >= 0x80 && bda<uint8_t>(kMode) != kVga256;
     const uint16_t font[2] = {vm_.get<uint16_t>(upper ? 0x1F * 4u : 0x43 * 4u), vm_.get<uint16_t>((upper ? 0x1F * 4u : 0x43 * 4u) + 2u)};
@@ -102,7 +103,7 @@ void Bios::draw(uint8_t c, uint8_t colour, uint32_t row, uint32_t column) {
     for (uint32_t y = 0; y < height; ++y)
         for (uint32_t x = 0, bits = vm_.get<uint8_t>(at + y); x < 8; ++x) {
             const bool set = bits & 0x80u >> x;
-            if (set || !(colour & 0x80u) || upper) plot(column * 8u + x, row * height + y, set ? colour : 0);
+            if (set || !(color & 0x80u) || upper) plot(column * 8u + x, row * height + y, set ? color : 0);
         }
 }
 
@@ -125,7 +126,7 @@ void Bios::scroll(uint8_t lines, uint8_t attribute, uint32_t top, uint32_t left,
     }
 }
 
-void Bios::teletype(uint8_t c, uint8_t colour) {
+void Bios::teletype(uint8_t c, uint8_t color) {
     const uint8_t page = bda<uint8_t>(kPage);
     const uint16_t at = bda<uint16_t>(kCursor + page * 2u);
     uint32_t column = at & 0xFFu, row = at >> 8;
@@ -134,7 +135,7 @@ void Bios::teletype(uint8_t c, uint8_t colour) {
     else if (c == '\n') ++row;
     else if (c != 7) {
         if (text_mode()) vm_.put(cell(page, row, column), c);
-        else draw(c, colour, row, column);
+        else draw(c, color, row, column);
         if (++column >= columns()) column = 0, ++row;
     }
     if (row >= rows()) {
@@ -145,8 +146,8 @@ void Bios::teletype(uint8_t c, uint8_t colour) {
     show_cursor();
 }
 
-void Bios::put_char(uint8_t c, uint8_t colour) {
-    teletype(c, colour);
+void Bios::put_char(uint8_t c, uint8_t color) {
+    teletype(c, color);
     if (!machine_->screen_shown()) console_.write(c);
 }
 
@@ -267,7 +268,7 @@ void Bios::video() {
     case 0x10: return palette();
     case 0x11: return fonts();
     case 0x12:
-        if (bl == 0x10) set16(g_->rbx, 3), set16(g_->rcx, 9); // colour, 256 KiB
+        if (bl == 0x10) set16(g_->rbx, 3), set16(g_->rcx, 9); // color, 256 KiB
         return;
     case 0x13: {
         const bool attributes = al() & 2u;
@@ -283,7 +284,7 @@ void Bios::video() {
         return;
     }
     case 0x1A:
-        if (al() == 0) set_low(g_->rax, 0x1A), set16(g_->rbx, 0x0008); // VGA with a colour monitor
+        if (al() == 0) set_low(g_->rax, 0x1A), set16(g_->rbx, 0x0008); // VGA with a color monitor
         return;
     default: return;
     }

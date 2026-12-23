@@ -1,4 +1,4 @@
-// vrtl: a VGA. Its memory is plain RAM of the guest, so only the modes with linear memory can be shown.
+// vrtl: a VGA. In the modes with linear memory that is plain RAM of the guest; with planes each access comes here.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -35,13 +35,20 @@ public:
     uint8_t (&dac(uint32_t i))[3] { return dac_[i & 0xFFu]; }
     uint8_t (&glyph(uint32_t c))[32] { return font_[c & 0xFFu]; } // of text modes
 
+    static constexpr uint32_t kWindow = 0xA0000, kPlane = 0x10000;
+    bool planar() const; // the window shows the planes
+    uint8_t load(uint32_t at);
+    void store(uint32_t at, uint8_t v);
+    void unchain(const uint8_t* from); // the planes take over the linear memory
+    void chain(uint8_t* to) const;
+
     bool graphics() const { return gc_[hw::kVgaGcMisc] & hw::kVgaGcGraphics; }
     // The picture on the screen; false if the mode is not implemented
     bool render(Vm& vm, uint64_t now, Picture& p) const;
 
 private:
-    uint32_t colour(uint8_t dac) const;
-    uint32_t palette(uint8_t attribute) const { return colour(static_cast<uint8_t>((attr_[attribute & 15u] & 0x3Fu) | (attr_[hw::kVgaAttrSelect] & 0x0Cu) << 4)); }
+    uint32_t color(uint8_t dac) const;
+    uint32_t palette(uint8_t attribute) const { return color(static_cast<uint8_t>((attr_[attribute & 15u] & 0x3Fu) | (attr_[hw::kVgaAttrSelect] & 0x0Cu) << 4)); }
     uint32_t lines() const;
     uint32_t base() const;
     void render_text(Vm& vm, uint64_t now, Picture& p) const;
@@ -51,6 +58,8 @@ private:
     bool attr_data_ = false; // the next write to 3C0h is data
     uint8_t dac_[256][3]{}, dac_mask_ = 0xFF, dac_read_ = 0, dac_write_ = 0, dac_part_ = 0;
     uint8_t font_[256][32]{};
+    std::vector<uint32_t> cells_{};
+    uint32_t latch_ = 0;
 };
 
 // Fonts of code page 437

@@ -121,7 +121,7 @@ Machine::Stop Machine::run() {
             if (r.exit.irq_ready && !(r.event & abi::kVmEventValid)) r.event = abi::kVmEventIrq | pics_.ack();
             else r.flags |= abi::kVmRunIrqWindow;
         }
-        const uint64_t until = min(min(pit_.next_irq(), devices_due()), min(next_input_, next_frame_));
+        const uint64_t until = until_ = min(min(pit_.next_irq(), devices_due()), min(next_input_, next_frame_));
         r.limit_us = until > now ? static_cast<uint32_t>((until - now) / 1000u + 1u) : 1u;
         if (!vm_.run(r)) {
             fprintf(stderr, "vrtl: the kernel cannot run the VM\n");
@@ -191,7 +191,8 @@ bool Machine::handle(abi::VmRun& r) {
         return true;
     }
     case abi::kVmExitMmio:
-        return ex.mmio_gpa >= vm_.ram_size() && skip_mmio(vm_);
+        r.exit.irq_ready = 0; // the kernel tells after the instructions done here
+        return device(ex.mmio_gpa) && interpreter_.run(until_);
     case abi::kVmExitShutdown: // a triple fault is how some guests reset
         stop_ = Stop::kReset;
         return true;
@@ -200,14 +201,27 @@ bool Machine::handle(abi::VmRun& r) {
     }
 }
 
-void Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
+bool Machine::update_window() {
+    if (vga_.planar() == window_) return false;
+    window_ = !window_;
+    uint8_t* const ram = vm_.at(Vga::kWindow, Vga::kPlane);
+    window_ ? vga_.unchain(ram) : vga_.chain(ram);
+    if (!vm_.map(Vga::kWindow, Vga::kPlane, !window_)) {
+        fprintf(stderr, "vrtl: the kernel cannot map the VGA's memory\n");
+        stop_ = Stop::kError;
+    }
+    return true;
+}
+
+bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
     if (in) v = 0xFFFFFFFFu; // nothing there
-    if (pci_.io(port, in, size, v)) return;
+    if (pci_.io(port, in, size, v)) return false;
     if (port == kAcpiPm1a && !in && (v & kAcpiSleep)) stop_ = Stop::kPowerOff;
     for (uint32_t i = 0; i < size; ++i) {
         uint8_t b = static_cast<uint8_t>(v >> i * 8u);
         if (port_byte(static_cast<uint16_t>(port + i), in, b) && in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
     }
+    return !in && Vga::has(port) && update_window();
 }
 
 bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {

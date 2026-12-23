@@ -629,7 +629,7 @@ struct IntelVmx {
         }
         const uint32_t idx = static_cast<uint32_t>((gpa >> 12) & 511u);
         auto* leaf = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(tbl));
-        leaf[idx] = (hpa & kEptAddrMask) | kEptR | (writable ? kEptW : 0ULL) | kEptX | kEptMemWb;
+        leaf[idx] = hpa ? (hpa & kEptAddrMask) | kEptR | (writable ? kEptW : 0ULL) | kEptX | kEptMemWb : 0ULL;
         vm.last_cpu = ~0u;
         return true;
     }

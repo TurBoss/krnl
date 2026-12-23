@@ -19,9 +19,9 @@ static uint8_t beam(uint64_t now) {
 void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     if (in) v = 0xFF;
     const bool mono = port < kVgaAttrIndex;
-    if (mono || port >= kVgaColourFirst) { // these move with misc output bit 0
-        if (mono == ((misc_ & kVgaMiscColour) != 0)) return;
-        if (mono) port += kVgaColourFirst - kVgaFirst;
+    if (mono || port >= kVgaColorFirst) { // these move with misc output bit 0
+        if (mono == ((misc_ & kVgaMiscColor) != 0)) return;
+        if (mono) port += kVgaColorFirst - kVgaFirst;
     }
     auto reg = [&](uint8_t* regs, uint32_t count, uint8_t index) {
         if (index >= count) return;
@@ -43,7 +43,7 @@ void Vga::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         if (in) reg(attr_, kVgaAttrRegs, attr_index_ & 0x1Fu);
         return;
     case kVgaMiscWrite:
-        if (in) v = 0x10; // a colour monitor
+        if (in) v = 0x10; // a color monitor
         else misc_ = v;
         return;
     case kVgaMiscRead:

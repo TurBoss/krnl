@@ -1656,7 +1656,7 @@ bool vm_map_page_op(int32_t vm_id, uint64_t gpa, hal::PhysAddr hpa, bool writabl
     Vm86Vm& vm = g_vm86_vms[static_cast<size_t>(vm_id - 1)];
     if (!vm.used || !vm.pt0) return false;
     if ((gpa & 0xFFFu) != 0 || (hpa & 0xFFFu) != 0 || gpa >= 0x110000ULL || hpa >= 0x100000000ULL) return false;
-    vm.pt0[static_cast<size_t>(gpa >> 12)] = static_cast<uint32_t>(hpa) | 0x5u | (writable ? 0x2u : 0u);
+    vm.pt0[static_cast<size_t>(gpa >> 12)] = hpa ? static_cast<uint32_t>(hpa) | 0x5u | (writable ? 0x2u : 0u) : 0u;
     return true;
 }
 

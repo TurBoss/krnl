@@ -37,6 +37,9 @@ public:
         return v;
     }
 
+    // Maps RAM where it was, or takes it away: accesses exit then.
+    bool map(uint64_t gpa, uint64_t bytes, bool present);
+
     bool get_regs(abi::VmRegs& r) { return op(abi::kVmGetRegs, &r) == 0; }
     bool set_regs(abi::VmRegs& r) { return op(abi::kVmSetRegs, &r) == 0; }
     bool run(abi::VmRun& r) { return op(abi::kVmRun, &r) == 0; }
@@ -47,6 +50,7 @@ private:
     abi::IoRing ring_{};
     abi::VmCaps caps_{};
     int32_t fd_ = -1;
+    uint32_t shm_ = 0;
     uint8_t* ram_ = nullptr;
     uint64_t ram_size_ = 0;
 };

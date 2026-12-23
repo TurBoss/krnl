@@ -12,7 +12,7 @@ using namespace hw;
 
 constexpr uint32_t kCell = 8;
 
-uint32_t Vga::colour(uint8_t i) const {
+uint32_t Vga::color(uint8_t i) const {
     const uint8_t* c = dac_[i & dac_mask_];
     auto wide = [](uint8_t v) { return static_cast<uint32_t>(v << 2 | v >> 4); };
     return wide(c[0]) << 16 | wide(c[1]) << 8 | wide(c[2]);
@@ -52,7 +52,8 @@ void Vga::render_text(Vm& vm, uint64_t now, Picture& p) const {
 bool Vga::render(Vm& vm, uint64_t now, Picture& p) const {
     if (!graphics()) return render_text(vm, now, p), true;
     const bool wide = gc_[kVgaGcMode] & kVgaGcShift256, quarter = gc_[kVgaGcMode] & kVgaGcShift2, cga = !(crtc_[kVgaCrtcMode] & 1u);
-    if (wide ? !(seq_[kVgaSeqMemory] & kVgaSeqChain4) : !cga) return false; // planes
+    const bool planes = planar();
+    if (wide ? planes && cells_.empty() : !cga) return false; // 16 colors
 
     const uint32_t repeat = ((crtc_[kVgaCrtcMaxScan] & 0x1Fu) + 1u) * (crtc_[kVgaCrtcMaxScan] & kVgaCrtcDoubleScan ? 2u : 1u);
     const uint32_t start = static_cast<uint32_t>(crtc_[kVgaCrtcStartHigh]) << 8 | crtc_[kVgaCrtcStartLow], characters = crtc_[kVgaCrtcColumns] + 1u;
@@ -64,22 +65,27 @@ bool Vga::render(Vm& vm, uint64_t now, Picture& p) const {
     else p.sy = repeat, p.height = lines() / repeat;
     p.pixels.resize(size_t{p.width} * p.height);
 
-    uint32_t colours[256];
-    for (uint32_t i = 0; i < (wide ? 256u : 4u); ++i) colours[i] = wide ? colour(static_cast<uint8_t>(i)) : palette(static_cast<uint8_t>(i));
+    uint32_t colors[256];
+    for (uint32_t i = 0; i < (wide ? 256u : 4u); ++i) colors[i] = wide ? color(static_cast<uint8_t>(i)) : palette(static_cast<uint8_t>(i));
     uint32_t* to = p.pixels.data();
     for (uint32_t y = 0; y < p.height; ++y) {
+        if (wide && planes) {
+            const uint32_t row = start + y * crtc_[kVgaCrtcOffset] * 2u, shift = crtc_[kVgaCrtcUnderline] & kVgaCrtcDwords ? 2 : crtc_[kVgaCrtcMode] & kVgaCrtcBytes ? 0 : 1;
+            for (uint32_t x = 0; x < p.width; ++x) *to++ = colors[cells_[(row + x / 4u) << shift & (kPlane - 1u)] >> x % 4u * 8u & 0xFFu];
+            continue;
+        }
         if (wide) {
             const uint32_t row = start * 4u + y * pitch;
             if (const uint8_t* from = row + p.width <= 0x10000 ? vm.at(base() + row, p.width) : nullptr)
-                for (uint32_t x = 0; x < p.width; ++x) *to++ = colours[from[x]];
+                for (uint32_t x = 0; x < p.width; ++x) *to++ = colors[from[x]];
             else
-                for (uint32_t x = 0; x < p.width; ++x) *to++ = colours[vm.get<uint8_t>(base() + ((row + x) & 0xFFFFu))];
+                for (uint32_t x = 0; x < p.width; ++x) *to++ = colors[vm.get<uint8_t>(base() + ((row + x) & 0xFFFFu))];
             continue;
         }
         const uint32_t row = start * 2u + (y >> 1) * pitch, bits = quarter ? 2 : 1, each = 8 / bits;
         for (uint32_t x = 0; x < p.width; ++x) {
             const uint8_t b = vm.get<uint8_t>(base() + ((row + x / each) & 0x1FFFu) + (y & 1u) * 0x2000u);
-            *to++ = colours[b >> (8u - bits - x % each * bits) & ((1u << bits) - 1u)];
+            *to++ = colors[b >> (8u - bits - x % each * bits) & ((1u << bits) - 1u)];
         }
     }
     return true;

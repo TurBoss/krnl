@@ -1,0 +1,82 @@
+// vrtl: interpreter for code that accesses memory of devices
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "abi/vm.h"
+#include "x86_decode.h"
+
+#include <vector>
+
+namespace vrtl {
+
+class Machine;
+
+class Interpreter {
+public:
+    explicit Interpreter(Machine& machine) : machine_(machine) {}
+
+    // Carries out the guest's instruction, and those after it as long as they keep using devices, which saves
+    // an exit for each. Leaves the others to the CPU, as those it does not know or that fault.
+    // False if that is already the first one.
+    bool run(uint64_t until);
+
+private:
+    // About as many instructions as an exit costs time
+    static constexpr uint32_t kLinger = 256, kClock = 1024;
+    static constexpr size_t kPages = 64, kInsns = 1024;
+
+    struct Page {
+        uint64_t va = ~0ull, gpa = 0;
+        uint8_t* host = nullptr; // or a device
+        bool write = false;
+    };
+    struct Cached {
+        uint64_t va = ~0ull;
+        uint8_t mode = 0;
+        uint8_t bytes[kMaxInsn]{};
+        Insn insn{};
+    };
+    struct Operand {
+        bool memory = false;
+        uint8_t reg = 0;
+        uint64_t va = 0;
+    };
+
+    // Memory; these clear ok_ where the CPU would fault.
+    bool translate(uint64_t va, bool write, uint64_t& gpa);
+    const Page* page(uint64_t va, bool write);
+    uint64_t linear(Seg seg, uint64_t offset, uint32_t bytes, bool write);
+    uint64_t load(uint64_t va, uint32_t bytes);
+    void store(uint64_t va, uint32_t bytes, uint64_t v);
+    void flush() { pages_.assign(kPages, Page{}); }
+    const Insn* fetch();
+
+    bool step(const Insn& in);
+    bool step_0f(const Insn& in);
+    bool string(const Insn& in);
+    bool multiply(const Insn& in, const Operand& o);
+    bool ports_allowed() const;
+    bool port(const Insn& in, uint16_t port, bool input);
+
+    uint64_t& gpr(uint32_t n);
+    uint64_t reg(uint32_t n, uint32_t bytes, bool rex);
+    void set_reg(uint32_t n, uint32_t bytes, bool rex, uint64_t v);
+    uint64_t offset(const Insn& in);
+    Operand operand(const Insn& in, uint32_t bytes, bool write);
+    uint64_t get(const Operand& o, uint32_t bytes, bool rex) { return o.memory ? load(o.va, bytes) : reg(o.reg, bytes, rex); }
+    void put(const Operand& o, uint32_t bytes, bool rex, uint64_t v) { o.memory ? store(o.va, bytes, v) : set_reg(o.reg, bytes, rex, v); }
+    void push(uint32_t bytes, uint64_t v);
+    uint64_t pop(uint32_t bytes);
+    void jump(uint64_t to, uint32_t bytes);
+
+    Machine& machine_;
+    abi::VmRegs g_{};
+    uint8_t mode_ = 0, stack_ = 0; // bytes of addresses in the code and stack segments
+    bool ok_ = true, device_ = false, last_ = false;
+    std::vector<Page> pages_{};
+    std::vector<Cached> insns_{};
+};
+
+} // namespace vrtl

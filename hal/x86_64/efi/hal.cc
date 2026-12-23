@@ -1333,7 +1333,7 @@ bool vm_map_page_op(int32_t vm_id, uint64_t gpa, hal::PhysAddr hpa, bool writabl
         if (!g_amd_svm.map_npt_page(vm_id, gpa, hpa, writable)) return false;
         if (vm_id >= 1 && static_cast<size_t>(vm_id) <= hal::x86::AmdSvm::kMaxVms) {
             const auto& vm = g_amd_svm.vms[static_cast<size_t>(vm_id - 1)];
-            if (vm.used && vm.iommu_dom >= 0) (void)g_amd_iommu.map_page(vm.iommu_dom, gpa, hpa, true, writable);
+            if (vm.used && vm.iommu_dom >= 0) (void)(hpa ? g_amd_iommu.map_page(vm.iommu_dom, gpa, hpa, true, writable) : g_amd_iommu.unmap_page(vm.iommu_dom, gpa));
         }
         return true;
     }

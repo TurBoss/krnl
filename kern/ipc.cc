@@ -1099,25 +1099,32 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe) {
             return abi::kErrPerm;
         }
         if ((req.gpa & 0xFFFu) != 0) return abi::kErrInval;
-        const bool writable = (req.flags & 1u) != 0;
+        if (req.flags & abi::kVmMapNone) {
+            if (req.size > UINT32_MAX) return abi::kErrInval;
+            for (uint64_t at = 0; at < req.size; at += 4096u) {
+                if (!g_hal->vm_map_page(vm_id, req.gpa + at, 0, false)) return abi::kErrInval;
+            }
+            return abi::kErrOk;
+        }
+        const bool writable = (req.flags & abi::kVmMapWritable) != 0;
         kern::SpinLockGuard sg(g_shm_lock);
         ShmObject* o = shm_obj_locked(req.shm_id);
         if (!o) return abi::kErrNoEnt;
         if (o->owner != process_of(t).pid && !o->allowed.has(t->slot) && (t->caps & kCapSuper) == 0) {
             return abi::kErrPerm;
         }
-        const uint32_t npages = (req.size > 0)
-            ? static_cast<uint32_t>((req.size + 4095u) / 4096u)
-            : o->npages;
-        if (npages == 0 || npages > o->npages) return abi::kErrInval;
+        const uint64_t first = req.offset / 4096u;
+        if ((req.offset & 0xFFFu) != 0 || first >= o->npages) return abi::kErrInval;
+        const uint64_t npages = req.size > 0 ? req.size / 4096u + ((req.size & 0xFFFu) != 0) : o->npages - first;
+        if (npages > o->npages - first) return abi::kErrInval;
         bool held = false;
         for (const uint32_t id : vm.shms) held |= id == req.shm_id;
         if (!held) {
             if (!vm.shms.push_back(req.shm_id)) return abi::kErrNoMem;
             ++o->refs;
         }
-        for (uint32_t p = 0; p < npages; ++p) {
-            if (!g_hal->vm_map_page(vm_id, req.gpa + static_cast<uint64_t>(p) * 4096u, o->page(p), writable)) {
+        for (uint64_t p = 0; p < npages; ++p) {
+            if (!g_hal->vm_map_page(vm_id, req.gpa + p * 4096u, o->page(static_cast<uint32_t>(first + p)), writable)) {
                 return abi::kErrNoMem;
             }
         }

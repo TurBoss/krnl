@@ -23,6 +23,11 @@ bool Vm::query(abi::VmCaps& caps) {
     return vm.op(abi::kVmQuery, &caps) == 0;
 }
 
+bool Vm::map(uint64_t gpa, uint64_t bytes, bool present) {
+    abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = shm_, .flags = present ? abi::kVmMapWritable : abi::kVmMapNone, .offset = gpa};
+    return op(abi::kVmMapMem, &req) == 0;
+}
+
 bool Vm::create(uint64_t bytes) {
     usr::ring_init(ring_);
     if (op(abi::kVmQuery, &caps_) != 0 || caps_.backend == abi::kVmBackendNone) {
@@ -41,8 +46,8 @@ bool Vm::create(uint64_t bytes) {
     fd_ = fd;
     const int32_t shm = usr::ring_call(ring_, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(bytes), 0, 1));
     ram_ = shm > 0 ? reinterpret_cast<uint8_t*>(usr::shm_map(ring_, static_cast<uint32_t>(shm), static_cast<uint32_t>(bytes))) : nullptr;
-    abi::VmMapReq map{.gpa = 0, .size = bytes, .shm_id = static_cast<uint32_t>(shm), .flags = 1u};
-    if (!ram_ || op(abi::kVmMapMem, &map) != 0) {
+    shm_ = static_cast<uint32_t>(shm);
+    if (!ram_ || !map(0, bytes, true)) {
         fprintf(stderr, "vrtl: no memory for a guest of %llu KiB\n", static_cast<unsigned long long>(bytes >> 10));
         return false;
     }

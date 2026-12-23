@@ -436,7 +436,7 @@ struct HalOps {
     bool (*vm_query)(abi::VmCaps* out) = nullptr;
     int32_t (*vm_create)() = nullptr;
     void (*vm_destroy)(int32_t vm_id) = nullptr;
-    bool (*vm_map_page)(int32_t vm_id, uint64_t gpa, PhysAddr hpa, bool writable) = nullptr;
+    bool (*vm_map_page)(int32_t vm_id, uint64_t gpa, PhysAddr hpa, bool writable) = nullptr; // hpa 0 unmaps
     bool (*vm_get_regs)(int32_t vm_id, abi::VmRegs* out) = nullptr;
     bool (*vm_set_regs)(int32_t vm_id, const abi::VmRegs& in) = nullptr;
     // Called without the kernel lock and with interrupts off; false for an event the guest cannot take

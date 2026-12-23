@@ -129,7 +129,12 @@ struct VmMapReq {
     uint64_t gpa;          // Guest physical address (4 KiB aligned)
     uint64_t size;         // Bytes to map (4 KiB aligned; 0 = whole SHM)
     uint32_t shm_id;       // Backing SHM object id
-    uint32_t flags;        // bit 0: writable
+    uint32_t flags;        // kVmMap*
+    uint64_t offset;       // of the first byte in the SHM (4 KiB aligned)
 };
+
+// VmMapReq::flags
+constexpr uint32_t kVmMapWritable = 1u << 0;
+constexpr uint32_t kVmMapNone     = 1u << 1; // takes size bytes at gpa away: accesses exit with kVmExitMmio
 
 } // namespace abi

@@ -6,6 +6,7 @@
 
 #include "console.h"
 #include "clock.h"
+#include "interp.h"
 #include "pci.h"
 #include "pic.h"
 #include "pit.h"
@@ -45,6 +46,17 @@ public:
     Ps2& ps2() { return ps2_; }
     Vga& vga() { return vga_; }
     bool screen_shown() const { return screen_ && screen_->shows(vga_); }
+    bool stopped() const { return stop_ != Stop::kNone; }
+
+    // For the interpreter: memory of a device, or of nothing, and the ports; true if the devices' memory has changed its place
+    bool device(uint64_t gpa) const { return (window_ && gpa - Vga::kWindow < Vga::kPlane) || gpa >= vm_.ram_size(); }
+    uint8_t device_load(uint64_t gpa) { return window_ && gpa - Vga::kWindow < Vga::kPlane ? vga_.load(static_cast<uint32_t>(gpa - Vga::kWindow)) : 0xFF; }
+    void device_store(uint64_t gpa, uint8_t v) {
+        if (window_ && gpa - Vga::kWindow < Vga::kPlane) vga_.store(static_cast<uint32_t>(gpa - Vga::kWindow), v);
+    }
+    bool port_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
+    bool update_window(); // after a change of the VGA's registers
+
     void start_devices(); // sets them up as a BIOS does
 
 private:
@@ -59,7 +71,6 @@ private:
     void show_frame(uint64_t now);
     uint64_t devices_due() const;
     bool handle(abi::VmRun& r);
-    void port_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
     bool port_byte(uint16_t port, bool in, uint8_t& v);
     void cpuid(abi::VmRun& r) const;
     bool msr(uint32_t index, bool read, uint64_t& v);
@@ -76,6 +87,9 @@ private:
     Ps2 ps2_;
     Rtc rtc_;
     Vga vga_;
+    bool window_ = false; // the VGA has the memory at Vga::kWindow
+    Interpreter interpreter_{*this};
+    uint64_t until_ = 0;
     uint8_t port92_ = 2; // A20 is open
     usr::Vec<pollfd> fds_;
     uint64_t next_frame_ = kNever;
@@ -84,9 +98,6 @@ private:
     uint32_t tsc_khz_ = 0;
     Stop stop_ = Stop::kNone;
 };
-
-// Steps over the guest's instruction that accesses an address without RAM or a device.
-bool skip_mmio(Vm& vm);
 
 // Load a guest and set the registers for its entry; print why they cannot.
 struct Image {

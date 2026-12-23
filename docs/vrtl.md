@@ -67,13 +67,21 @@ on every backend. A service that has to wait goes back into its stub to `HLT`, s
 - **Screen**: a VGA with the text modes and the graphics modes 4, 5, 6 and 13h. Its memory is plain RAM, which `vrtl` draws
   60 times a second into a window of the desktop (wm-srv), or without one into the middle of the display (gpu-srv). By
   default that shows only graphics and text goes to the terminal; `-screen window` shows both, `-screen none` neither.
-  Keys come from the window or the terminal. The modes with planes (0Dh to 12h, and mode 13h unchained) are missing,
-  as is the mouse.
+  Keys come from the window or the terminal. Mode 13h also works unchained, with its four planes. The
+  16 color modes (0Dh to 12h) and the mouse are missing.
 
 ```
 echo start gpu-srv > /proc/svc
 cd /dos; vrtl 3DBENCH2.EXE
 ```
+
+With planes the window at A0000h is taken out of the guest's memory (`kVmMapNone`), and each access exits. `Interpreter`
+(`interp.cc`, with the decoder in `x86_decode.cc`) then carries out that instruction and the ones after it as long as
+they keep using the VGA, which saves an exit for each pixel. Instructions that it does not know, or that fault, stay
+with the CPU.
+
+DOOM (DOS/4GW, `vrtl -m 16 DOOM.EXE`) runs this way with SVM. VM86 has only real mode, so programs with a DOS extender
+need a DPMI host there, which is not written yet. There is no sound card.
 
 The files of `DOS/` (`DOS_DIR=`) at the top of the source tree, which git does not have, come into `/dos` of the test image.
 

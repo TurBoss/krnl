@@ -346,7 +346,7 @@ struct AmdSvm {
         }
         const uint32_t idx = static_cast<uint32_t>((gpa >> 12) & 511u);
         auto* leaf = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(tbl));
-        leaf[idx] = (hpa & kNptAddrMask) | kNptP | kNptUs | (writable ? kNptRw : 0ULL);
+        leaf[idx] = hpa ? (hpa & kNptAddrMask) | kNptP | kNptUs | (writable ? kNptRw : 0ULL) : 0ULL;
         vm.last_cpu = ~0u;
         return true;
     }
