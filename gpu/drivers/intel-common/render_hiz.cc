@@ -72,7 +72,7 @@ bool surface(const Device& d, const HizImage& h, uint32_t level, ShadowKind kind
 
 bool submit_ops(Device& d, Batch& b) {
     if (!b.cmd.size()) return true;
-    emit_finish(b);
+    emit_finish(d, b);
     const bool ok = render_submit(d, b);
     b.reset();
     return ok;

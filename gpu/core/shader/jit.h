@@ -21,8 +21,9 @@ struct RunCtx {
     uint32_t quad;
     uint32_t in_base;
     uint32_t barriers;
-    uint32_t barrier_id; // in/out: 0 at start, 1..N when yielded at barrier N
-    uint32_t waiting;    // out: 1 if yielded at a barrier, 0 if completed
+    uint32_t barrier_id; // in/out: 0 at start, then nonzero: 1..N waiting at barrier N, N + 1 completed
+    uint32_t waiting;    // out: 1 if a group yielded at a barrier, 0 if all completed
+    uint32_t loop_insts; // out: most instructions one group ran in loop iterations after the first, by the body sizes
     void* tex_user;
     interp::TexFn tex_fn;
     void* mem_user;
@@ -42,7 +43,11 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
                   uint32_t cb_count, uint32_t vertices);
 void destroy(Compiled* c);
 
-// Executes a compiled shader for `ctx->ng` 4-lane groups.
+// Registers after the outputs (kGroups each) that keep every group's control flow state between barriers
+uint32_t state_regs(const Module& m);
+
+// Executes a compiled shader for `ctx->ng` 4-lane groups. With barriers every group runs up to the next barrier its
+// active lanes reach before the run returns; a resume continues each group with the state of its own barrier.
 // Updates `ctx->killed`, `ctx->barrier_id`, and `ctx->waiting`.
 void run(const Compiled* c, RunCtx* ctx);
 

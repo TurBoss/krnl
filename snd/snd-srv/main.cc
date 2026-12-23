@@ -214,7 +214,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 else capture->capture_open = true, reply_code = 1;
             } else if (op == abi::OpCode::kRead && buf && capture->capture_open && msg.fid == 1) {
                 reply_code = drv->read_pcm(drv, ring, buf, msg.len);
-                if (reply_code > 0) capture->frames_recorded += reply_code / 4;
+                if (reply_code > 0) {
+                    const uint32_t frame = capture->hw_format().frame();
+                    if (frame) capture->frames_recorded += static_cast<uint32_t>(reply_code) / frame;
+                }
             } else reply_code = abi::kErrInval;
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
             if (cap_idx >= 0 && buf && msg.len > 0) {
@@ -254,6 +257,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                             i, src.mic ? "mic" : "line", loc, static_cast<unsigned>(src.pin));
                     }
                     p = usr::fmt_append(out, p, "\n");
+                }
+                if (c.drv && c.drv->ctl_status && p < sizeof(out)) {
+                    p += c.drv->ctl_status(c.drv, out + p, sizeof(out) - p);
                 }
                 reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
             } else if (ep == ep_opl3 && opl3 && buf) {
@@ -341,6 +347,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     } else {
                         reply_code = abi::kErrInval;
                     }
+                } else if (c.drv && c.drv->ctl_cmd) {
+                    reply_code = c.drv->ctl_cmd(c.drv, ring, buf, msg.len);
                 } else {
                     reply_code = abi::kErrInval;
                 }

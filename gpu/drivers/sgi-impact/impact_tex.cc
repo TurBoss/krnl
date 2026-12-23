@@ -163,13 +163,13 @@ uint32_t ge_split(bool two, uint32_t n, bool contig) {
     return a;
 }
 
-// One strip of tw texels from column x0 of a W x H level at offset 0 of the staging pool, rows W * 4 bytes apart:
+// One strip of tw texels from column x0 of a W x H level at offset at of selector 3, rows W * 4 bytes apart:
 // GE lines of d rows within 64 words on either GE, whole rows merged only for strips of the whole row (Mesa
 // upload_strip / rgba_lines [T])
 struct Strip {
     uint32_t wpl, wpl_b, lines, w6;
 };
-bool strip(ImpactDev* d, GeStream& s, uint32_t W, uint32_t H, uint32_t x0, uint32_t tw, Stages* last, bool& have) {
+bool strip(ImpactDev* d, GeStream& s, uint32_t W, uint32_t H, uint32_t at, uint32_t x0, uint32_t tw, Stages* last, bool& have) {
     const Ge& g = *ge_of(d);
     const bool two = d->num_ge > 1, contig = tw == W;
     const uint32_t a = ge_split(two, tw, contig), ra = a ? a : tw, rb = a ? tw - a : 0;
@@ -208,7 +208,7 @@ bool strip(ImpactDev* d, GeStream& s, uint32_t W, uint32_t H, uint32_t x0, uint3
     s.opv(ge_cmd(kOpPixelXfer, 32), xw, 8);
     // host->GE DMA: rows of whole-width strips of 8-byte multiples go as one row (__glMgr_WriteDMAHQSetup [S, T])
     const uint32_t rowbytes = tw * 4;
-    uint32_t pitch = W * 4, off = x0 * 4, rows = H, bytes = rowbytes;
+    uint32_t pitch = W * 4, off = at + x0 * 4, rows = H, bytes = rowbytes;
     if (contig && !(rowbytes % 8)) {
         if (uint64_t{rows} * bytes < (1u << 20)) {
             bytes *= rows, rows = 1;
@@ -235,9 +235,9 @@ bool ge_fence(ImpactDev* d) {
     return true;
 }
 
-// One level of W x H texels at offset 0 of the staging pool into its TRAM units (mgrTM_SendTexmode1 / mgrTM_DoTexLoad,
+// One level of W x H texels at offset at of selector 3 into its TRAM units (mgrTM_SendTexmode1 / mgrTM_DoTexLoad,
 // Mesa emit_level_upload, irixemu texstrip [T])
-bool load_level(ImpactDev* d, const TexRes& r, uint32_t l, uint32_t env) {
+bool load_level(ImpactDev* d, const TexRes& r, uint32_t l, uint32_t env, uint32_t at) {
     const Ge& g = *ge_of(d);
     const uint32_t W = lsize(r.w, l), H = lsize(r.h, l);
     GeStream s(d);
@@ -264,22 +264,30 @@ bool load_level(ImpactDev* d, const TexRes& r, uint32_t l, uint32_t env) {
     Stages last[2];
     bool have = false;
     for (uint32_t x = 0; x < W; x += tw)
-        if (!strip(d, s, W, H, x, tw, last, have)) return false;
+        if (!strip(d, s, W, H, at, x, tw, last, have)) return false;
     s.op(ge_cmd(kOpTexLoadEnd, 0)).op(ge_cmd(kOpRssRestore, 0));
     reg1(s, 0x181, 0, sym(g, kTag181));
     return s.flush();
 }
 
-// The levels of r from the BO into TRAM, through the staging pool on selector 3
+// The levels of r from the BO into TRAM on selector 3: straight from its system pages, else through the staging pool
 bool load(ImpactDev* d, TexRes& r, const pipe::Texture& t, uint32_t env) {
     Ge& g = *ge_of(d);
-    if (!table_install(d, kSelTex, &d->pool.pa, 1, d->pool.bytes, kOwnerPool, false)) return false;
+    const SysMem* m = sys_at(d, t.mem.vram);
+    const bool direct = m && t.mem.vram - m->off + level_off(t, t.levels) <= ~uint32_t{0};
+    if (!(direct ? sys_table(d, kSelTex, *m) : table_install(d, kSelTex, &d->pool.pa, 1, d->pool.bytes, kOwnerPool, false))) return false;
     for (uint32_t l = 0; l < r.levels; ++l) {
         const uint32_t W = lsize(r.w, l), H = lsize(r.h, l), bytes = W * H * 4;
-        if (bytes > d->pool.bytes || !wait_dma_done(d)) return false;
-        __builtin_memcpy(d->pool.va, host(d, t.mem.vram + level_off(t, r.base + l)), bytes);
+        const uint64_t src = t.mem.vram + level_off(t, r.base + l);
+        if (direct) {
+            ++d->tex_direct;
+        } else {
+            if (bytes > d->pool.bytes || !wait_dma_done(d)) return false;
+            __builtin_memcpy(d->pool.va, host(d, src), bytes);
+            ++d->tex_staged;
+        }
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (!load_level(d, r, l, env)) return false;
+        if (!load_level(d, r, l, env, direct ? static_cast<uint32_t>(src - m->off) : 0)) return false;
     }
     g.tex_on = false; // the loads leave texturing off
     r.loaded = true;
@@ -427,7 +435,7 @@ uint64_t tex_size(ImpactDev* d, const pipe::Texture& t) {
 bool tex_write(ImpactDev* d, const pipe::Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, const void* data) {
     if (!tex_size(d, t) || level >= t.levels) return false;
     const uint32_t lw = lsize(t.width, level), lh = lsize(tex_h(t), level);
-    if (x + w > lw || y + h > lh || t.mem.vram + level_off(t, t.levels) > d->base.vram_bytes) return false;
+    if (x + w > lw || y + h > lh || host_room(d, t.mem.vram) < level_off(t, t.levels)) return false;
     const bool bgra = t.fmt == PipeFmt::kB8G8R8A8Unorm;
     const auto* src = static_cast<const uint8_t*>(data);
     for (uint32_t r = 0; r < h; ++r) {
@@ -443,7 +451,7 @@ bool tex_write(ImpactDev* d, const pipe::Texture& t, uint32_t level, uint32_t x,
 bool tex_read(ImpactDev* d, const pipe::Texture& t, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* data) {
     if (!tex_size(d, t) || level >= t.levels) return false;
     const uint32_t lw = lsize(t.width, level), lh = lsize(tex_h(t), level);
-    if (x + w > lw || y + h > lh || t.mem.vram + level_off(t, t.levels) > d->base.vram_bytes) return false;
+    if (x + w > lw || y + h > lh || host_room(d, t.mem.vram) < level_off(t, t.levels)) return false;
     const bool bgra = t.fmt == PipeFmt::kB8G8R8A8Unorm;
     auto* dst = static_cast<uint8_t*>(data);
     for (uint32_t r = 0; r < h; ++r) {

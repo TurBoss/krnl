@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "display.h"
+#include "drivers/intel-common/gmbus.h"
 #include "drivers/intel-common/render.h"
 #include "core/mem.h"
 
@@ -27,7 +28,7 @@ bool parse_edid(Output& o, gpu::Vec<uint8_t>& raw) {
 bool detect_dp(Device& d, Output& o) {
     const PortInfo& p = *o.port;
     if (!d.mtl && !power_well_enable(d, kPwrWellCtlAux, p.port, 0)) return false;
-    if (!dpcd_read(d, p, 0x000, o.dp.dpcd, sizeof(o.dp.dpcd)) || !o.dp.dpcd[0] || !o.dp.dpcd[1]) {
+    if (!intel::dpcd_read(d, aux_ch(d, p), 0x000, o.dp.dpcd, sizeof(o.dp.dpcd)) || !o.dp.dpcd[0] || !o.dp.dpcd[1]) {
         if (!d.mtl) power_well_disable(d, kPwrWellCtlAux, p.port);
         return false;
     }
@@ -38,14 +39,14 @@ bool detect_dp(Device& d, Output& o) {
     if (lanes > 4) lanes = 4;
     o.max_clock = rate * lanes / 3; // 24 bpp payload of an 8b/10b link, kB/s per pixel kHz
     gpu::Vec<uint8_t> raw;
-    if (aux_edid(d, p, raw)) (void)parse_edid(o, raw);
+    if (intel::aux_edid(d, aux_ch(d, p), raw)) (void)parse_edid(o, raw);
     d.log("display: DP sink on port ", p.port, " DPCD rev ", o.dp.dpcd[0]);
     return true;
 }
 
 bool detect_tmds(Device& d, Output& o) {
     gpu::Vec<uint8_t> raw;
-    if (!gmbus_edid(d, o.port->ddc, raw) || !parse_edid(o, raw) || !o.edid.digital) return false;
+    if (!intel::gmbus_edid(d, intel::kGmbusPch, o.port->ddc, raw) || !parse_edid(o, raw) || !o.edid.digital) return false;
     o.type = o.edid.hdmi ? OutType::kHdmi : OutType::kDvi;
     o.max_clock = o.edid.hdmi ? kHdmiMaxTmds : kDviMaxTmds;
     d.log("display: TMDS sink on port ", o.port->port, o.edid.hdmi ? " HDMI" : " DVI");
@@ -157,6 +158,7 @@ bool cursor_move_hook(FbDev* self, int32_t x, int32_t y, bool visible) {
 
 // Cold display init. Without a monitor the GPU works on a framebuffer nobody sees; setting a mode looks for one again.
 bool display_init(Device& d) {
+    if (d.igpu) return fw_display_init(d);
     if (d.bmg || d.gop_fb) { // Xe2 differs from DG1; use the firmware framebuffer or stay headless
         d.disp = gpu::make<Display>();
         if (!d.disp) return d.fail("display: out of memory");
@@ -205,9 +207,10 @@ bool display_init(Device& d) {
     return apply_mode(d, use, m);
 }
 
-bool display_connected(const Device& d) { return d.disp && (d.disp->active || d.gop_fb); }
+bool display_connected(const Device& d) { return d.disp && (d.disp->active || d.gop_fb || d.fw_pipe >= 0); }
 
 void display_hook(Device& d) {
+    if (d.igpu) return fw_display_hook(d);
     FbDev& b = d.base;
     b.hw_set_mode = set_mode_hook;
     // The firmware GOP plane is fixed at the start of the pool: present via copies instead of flips.

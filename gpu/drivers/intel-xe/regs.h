@@ -17,6 +17,10 @@ constexpr uint32_t masked_field(uint32_t mask, uint32_t v) { return mask << 16 |
 inline constexpr uint32_t kGuCntl = 0x101010, kGuCntlLmemInit = bit(7);
 inline constexpr uint32_t kGsmBase = 0x108100, kDsmBase = 0x1080c0;
 inline constexpr uint64_t kBdsmMask = 0xfffffffffff00000ull; // GEN11_BDSM_MASK, GENMASK_ULL(63, 20)
+// Integrated parts (TGL vol 2c "GMCH Graphics Control", "GFX_FLSH_CNT", "Mirror of GT VEBOX and VDBOX Disable")
+inline constexpr uint32_t kGgc = 0x108040, kGgcGgmsShift = 6, kGgcGmsShift = 8;
+inline constexpr uint32_t kGfxFlshCnt = 0x101008;
+inline constexpr uint32_t kVdboxVeboxDisable = 0x9140, kVeboxDisableShift = 16;
 // Command streamer timestamp clock (gen11_read_clock_frequency, intel_gt_clock_utils.c)
 inline constexpr uint32_t kRpmConfig0 = 0x0d00, kCtcMode = 0xa26c, kTimestampOverride = 0x44074;
 inline constexpr uint32_t kRcsTimestamp = 0x2358; // 36 bits, the high dword follows
@@ -207,12 +211,10 @@ constexpr uint32_t trans_link_m1(uint32_t t) { return 0x60040 + t * 0x1000; }
 constexpr uint32_t trans_link_n1(uint32_t t) { return 0x60044 + t * 0x1000; }
 inline constexpr uint32_t kTuSizeShift = 25;
 
-// ---- DP AUX (intel_dp_aux_regs.h:24-87) ----
-constexpr uint32_t aux_ch_data(uint32_t ctl, uint32_t i) { return ctl + 4 + i * 4; }
+// ---- DP AUX: skl_get_aux_send_ctl(): interrupt, 1600 us timeout, fast wake sync 18 and sync 32 pulses
+// (intel_dp_aux.c:153-235, intel_dp_aux_regs.h:24-87) ----
+inline constexpr uint32_t kAuxSendSkl = bit(29) | 3u << 26 | (18 - 1) << 5 | (32 - 1);
 inline constexpr uint32_t kAuxXelpdpPowerRequest = bit(19), kAuxXelpdpPowerStatus = bit(18); // :60-61
-inline constexpr uint32_t kAuxSendBusy = bit(31), kAuxDone = bit(30), kAuxTimeOutError = bit(28);
-inline constexpr uint32_t kAuxTimeOutMax = 3u << 26, kAuxReceiveError = bit(25), kAuxSizeShift = 20, kAuxSizeMask = 0x1fu << 20;
-inline constexpr uint32_t kAuxFwSyncShift = 5;
 
 // ---- South display hotplug (intel_display_regs.h:1890-1988, 3108-3120) ----
 inline constexpr uint32_t kSdeIsr = 0xc4000, kShotplugCtlDdi = 0xc4030, kShpdFilterCnt = 0xc4038, kShpdFilter250 = 0xf8;

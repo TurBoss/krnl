@@ -1,4 +1,4 @@
-// Intel Xe (DG1) uncore: polling, logging, Gen12 forcewake domains and the pcode mailbox
+// Intel Xe uncore: polling, logging, Gen12 forcewake domains and the pcode mailbox
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -103,10 +103,20 @@ void fw_init(Device& d) {
     // From 12.70 on the primary GT has only RCS/BCS/CCS; media is a separate GT at 0x380000.
     d.fw_present = !d.gmd() ? (kFwRender | kFwGt | kFwVdbox0 | kFwVdbox2 | kFwVebox0) : kFwRender | kFwGt | (d.media ? kFwMediaGt : 0);
     if (d.vf) d.fw_present = 0; // Linux xe skips all forcewake register access on VFs
+    if (d.igpu) d.fw_present = kFwRender | kFwGt;
     for (uint32_t i = 0; i < kFwDomains; ++i) {
         d.fw_count[i] = 0;
         if (d.fw_present & (1u << i)) d.wr(fw_set(d, i), masked_dis(0xefff));
     }
+    if (!d.igpu || !fw_get(d, kFwGt)) return;
+    // Fused-off media engines never acknowledge their domain (TGL vol 2c "Mirror of GT VEBOX and VDBOX Disable")
+    const uint32_t fuse = d.rd(reg::kVdboxVeboxDisable);
+    fw_put(d, kFwGt);
+    const uint32_t media = (fuse & 1 ? 0 : kFwVdbox0) | (fuse & 4 ? 0 : kFwVdbox2) |
+                           (fuse >> reg::kVeboxDisableShift & 1 ? 0 : kFwVebox0);
+    for (uint32_t i = 0; i < kFwDomains; ++i)
+        if (media & (1u << i)) d.wr(fw_set(d, i), masked_dis(0xefff));
+    d.fw_present |= media;
 }
 
 // fw_domains_get_with_fallback(): request all domains, then wait for every ack (intel_uncore.c:332-352).

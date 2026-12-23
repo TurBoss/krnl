@@ -964,7 +964,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
 }
 
 // gen12: the constant state pointers must not be reused by the next batch (iris_batch.c)
-void emit_finish(Batch& b) {
+void emit_finish(Device&, Batch& b) {
     PIPE_CONTROL fin;
     fin.IndirectStatePointersDisable = true, fin.StallAtPixelScoreboard = true, fin.CommandStreamerStallEnable = true;
     put_cmd(b, fin);

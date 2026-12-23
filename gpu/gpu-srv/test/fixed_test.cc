@@ -1505,6 +1505,107 @@ static void test_tiles(const Objects& o, uint32_t rounds) {
     g_card.draw_tris = soft::card_draw, g_card.pipe_clear = soft::card_clear, g_card.pipe_blit = soft::card_blit;
 }
 
+// --- 7: buffers shared with the GPU on a draw_tris card with hw_sys_map ---
+
+static std::map<uint64_t, std::vector<uint64_t>> g_sys_table; // offsets past the memory: bus addresses of the pages
+static uint64_t g_sys_next = kVram + kScratch;
+static std::atomic<uint64_t> g_fence_token, g_fence_done = ~uint64_t{0}; // work up to g_fence_done is finished
+static uint32_t g_sys_maps, g_sys_unmaps, g_sys_pages;
+
+static const uint8_t* sys_byte(uint64_t off) { // as the card reaches it through its table
+    const auto it = g_sys_table.upper_bound(off);
+    if (it == g_sys_table.begin()) return nullptr;
+    const auto& [at, bus] = *std::prev(it);
+    const uint64_t in = off - at;
+    return in / 4096 < bus.size() ? reinterpret_cast<const uint8_t*>(bus[in / 4096]) + in % 4096 : nullptr;
+}
+
+static void test_shared() {
+    Client c(15); // a state of its own
+    check(c.caps(abi::kPipeCapsFixed).level == static_cast<uint32_t>(abi::PipeLevel::kFixed), "the fixed-function level");
+    const uint32_t color = c.create(abi::kGemFlagTexture, kW, kH, PipeFmt::kB8G8R8A8Unorm), zs = c.create(abi::kGemFlagTexture, kW, kH, PipeFmt::kZ24UnormS8Uint);
+    const uint32_t vb = c.create(abi::kGemFlagBuffer, 4096);
+    const auto limit = g_card.sys_limit, max_addr = g_card.sys_max_addr;
+    g_card.sys_limit = 64u << 20, g_card.sys_max_addr = 0xffff'ffffu;
+    g_card.hw_fence = [](fb::FbDev*) { return ++g_fence_token; };
+    g_card.hw_fence_passed = [](fb::FbDev*, uint64_t t) { return t <= g_fence_done; };
+    g_card.hw_rest = [](fb::FbDev*) { return true; }; // the server reaps when idle
+    g_card.hw_sys_map = [](fb::FbDev*, const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, uint64_t& off) {
+        check(page == 4096 && reinterpret_cast<uintptr_t>(cpu) == bus[0], "arguments of hw_sys_map");
+        off = g_sys_next, g_sys_next += (uint64_t{count} + 1) * page;
+        g_sys_pages = count, ++g_sys_maps;
+        return g_sys_table[off].assign(bus, bus + count), true;
+    };
+    g_card.hw_sys_unmap = [](fb::FbDev*, uint64_t off) { g_sys_unmaps += static_cast<uint32_t>(g_sys_table.erase(off)); };
+
+    abi::DrmReq r{};
+    r.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate), r.flags = abi::kGemFlagBuffer | abi::kGemFlagShm, r.width = 3 * 4096 + 100;
+    check(c.call(r) >= 0, "create a shared buffer");
+    const abi::DrmResp a = c.read_resp();
+    check(a.handle && a.shm_id && g_sys_maps == 1 && g_sys_pages == 4, "a draw_tris card with hw_sys_map maps the shared buffer: handle %u, shm %u, %u maps of %u pages",
+          a.handle, a.shm_id, g_sys_maps, g_sys_pages);
+    check(mock::g_kernel.shm_max_addr == g_card.sys_max_addr, "pages of a shared buffer below sys_max_addr: %llx",
+          static_cast<unsigned long long>(mock::g_kernel.shm_max_addr));
+
+    std::vector<Vtx> v(33);
+    for (Vtx& x : v) {
+        rand4(x.pos, -1, 1, 3), x.pos[3] = 1;
+        rand4(x.nrm, -1, 1, 3), rand4(x.col, 0, 1), rand4(x.sec, 0, 1, 3), x.fog = 0;
+        for (auto& t : x.tc) rand4(t, -2, 2, 3), t[3] = 1;
+    }
+    const size_t n = v.size() * sizeof(Vtx);
+    uint8_t* shared = a.shm_id && mock::g_kernel.shm.count(a.shm_id) ? mock::g_kernel.shm[a.shm_id].data() : nullptr;
+    if (shared) memcpy(shared, v.data(), n);
+    gpusrv::BoView bv;
+    if (a.handle) {
+        const uint8_t* cpu = c.peek(a.handle, bv);
+        const uint8_t* card = bv.in_vram ? sys_byte(bv.vram) : nullptr;
+        check(cpu == shared && card && !memcmp(card, v.data(), n) && sys_byte(bv.vram + 3 * 4096 + 99) == shared + 3 * 4096 + 99,
+              "the card reaches what the client wrote at offset %llx", static_cast<unsigned long long>(bv.vram));
+    }
+
+    // The same vertices from an ordinary buffer and from the shared one
+    P::Fixed f;
+    f.modelview = translate(0, 0, -6), f.projection = frustum(1, 1, 1.2f, 30);
+    plain_env(f);
+    std::vector<float> got[2];
+    g_raster = false, g_record = true;
+    c.write_buffer(vb, v.data(), n);
+    for (int k = 0; k < 2 && a.handle; ++k) {
+        c.cmd(GpuCmdOp::kPipeSetTargets).u(1).u(zs).u(0).u(0).u(color).u(0).u(0);
+        c.cmd(GpuCmdOp::kPipeSetVertexBuffer).u(0).u(k ? a.handle : vb).u(0).u(sizeof(Vtx)).u(0);
+        emit_attribs(c, 0), emit_fixed(c, f);
+        c.cmd(GpuCmdOp::kPipeSetViewport).f(0).f(0).f(kW).f(kH).f(0).f(1);
+        c.cmd(GpuCmdOp::kPipeSetRaster).u(abi::kPipeRsFrontCcw).u(0).u(0).u(0).f(0).f(0).f(0).f(1).f(1).u(0);
+        for (uint32_t u = 0; u < 2; ++u)
+            c.cmd(GpuCmdOp::kPipeSetTexture).u(1).u(u).u(kPipeNone).u(static_cast<uint32_t>(abi::PipeTexTarget::k2D)).u(0x03020100).u(0).u(0);
+        c.cmd(GpuCmdOp::kPipeDraw).u(static_cast<uint32_t>(PipePrim::kTriangles)).u(0).u(33).u(1).u(0);
+        g_verts.clear();
+        const int32_t e = c.submit();
+        check(!e, "a draw from the %s buffer: %d", k ? "shared" : "ordinary", e);
+        got[k] = g_verts;
+    }
+    g_raster = true, g_record = false;
+    // bytes: the colours in a vertex are bits, some of them NaN as floats
+    check(!got[0].empty() && got[0].size() == got[1].size() && !memcmp(got[0].data(), got[1].data(), got[0].size() * 4), "the vertices of the shared buffer: %zu floats, %zu of the ordinary one", got[1].size(), got[0].size());
+
+    c.cmd(GpuCmdOp::kPipeSetVertexBuffer).u(0).u(vb).u(0).u(sizeof(Vtx)).u(0), check(!c.submit(), "the ordinary buffer again");
+    g_fence_done = g_fence_token.load(); // the fences of the closes do not pass yet
+    for (uint32_t h : {a.handle, color, zs, vb})
+        if (h) c.close(h);
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    check(!g_sys_unmaps, "no unmap before the fence passed");
+    g_fence_done = ~uint64_t{0};
+    for (int i = 0; i < 400 && g_sys_unmaps < g_sys_maps; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    check(g_sys_unmaps == g_sys_maps && g_sys_table.empty(), "the shared buffer is unmapped after its fence: %u of %u", g_sys_unmaps, g_sys_maps);
+    (void)c.caps(abi::kPipeCapsFixed); // answered after the reap that unmapped it has ended
+    printf("shared: %u buffer of %u pages mapped for the card and unmapped, %zu vertex floats the same as from an ordinary buffer\n", g_sys_maps, g_sys_pages,
+           got[1].size());
+    g_card.sys_limit = limit, g_card.sys_max_addr = max_addr;
+    // hw_rest stays: the idle server may be calling it
+    g_card.hw_fence = nullptr, g_card.hw_fence_passed = nullptr, g_card.hw_sys_map = nullptr, g_card.hw_sys_unmap = nullptr;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 200;
@@ -1553,6 +1654,7 @@ int main(int argc, char** argv) {
         g_card.tnl_coord_min = -1.5f, g_card.tnl_coord_max = static_cast<float>(kW) + 1.5f;
         test_images(fo, ro, std::max(rounds / 2, 20u), out), test_range(fo, std::max(rounds * 5, 1000u));
         g_card.tnl_coord_min = -1e30f, g_card.tnl_coord_max = 1e30f;
+        test_shared(); // last: its random vertices leave the others as they were
     }
     if (out) printf("%s", mock::g_kernel.log.c_str());
     if (g_keyed) printf("placed textures: %u, back: %u\n", g_placed_n, g_unplaced_n);

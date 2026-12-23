@@ -2,7 +2,8 @@
 
 Design notes for the krnl `intel-xe` driver (`gpu/drivers/intel-xe`). The DG1 has no option ROM with a GOP
 driver, so the driver performs a full display cold init. Battlemage (Xe2 / BMG) bring-up differences are in
-[Battlemage (Xe2_HPG)](#battlemage-xe2_hpg) below.
+[Battlemage (Xe2_HPG)](#battlemage-xe2_hpg) below, the integrated Gen12 parts (TGL, RKL, ADL, RPL) in
+[Gen12 integrated](#gen12-integrated-tgl-rkl-adl-rpl).
 
 Citations point at the read-only reference trees:
 
@@ -108,6 +109,9 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - GMBUS pins: `gmbus_pins_dg1` (`D/intel_gmbus.c:127-132`).
   - AUX channel: `default_aux_ch` (`D/intel_dp_aux.c:855-864`).
   - Power well indices equal the port number (`D/intel_display_regs.h:2426-2449`).
+  - Shared with the Gen8-11 driver in `intel-common`: GMBUS EDID reads (`gmbus.h`, GMBUS0 address as parameter),
+    the AUX channel with DPCD access and EDID over AUX (`dp_aux.h`, `AuxCh` with the platform's send bits), and DP
+    rate, M/N and link training (`dp_link.h`, a platform port for PHY levels, lanes, `DP_TP_CTL` and the pattern).
 - **Output detection** (`display.cc`):
   1. Enable the port's AUX power well and read DPCD 0x000-0x00f. A non-zero revision and link rate mean
      a DP sink; its EDID is read over I2C-over-AUX.
@@ -1196,6 +1200,79 @@ the notes say.
   - GT frequency: the RP registers moved, so the firmware default stays;
   - display 14: Thunderbolt alt mode, eDP panel power, DSC, UHBR, the VBT;
   - HuC and GSC.
+
+## Gen12 integrated (TGL, RKL, ADL, RPL)
+
+The integrated Xe-LP parts share the DG1 render and copy engines; memory, display and power differ. Sources are the
+public TGL PRM (volumes 1 to 14 without 11), the RKL volumes 1, 2, 3 and 5, and the DG1 and ACM display volumes, all
+from https://www.x.org/docs/intel/ and Intel's site. There is no public PRM for ADL or RPL.
+
+**Status (host-verified on the simulator, no hardware run yet):** probe without LMEM, stolen memory and GGTT setup,
+the GGTT region in system memory, firmware plane adoption with flips, BCS0 and RCS0 on PPGTT with system pages, the
+3D pipe initialises. Display 12/13 modeset (combo and Type-C PHYs, DPLLs) is not implemented: the firmware mode stays.
+
+- **Platform table** (`platform.cc`, matcher in `intel-common/devid.h`): the IDs the PRMs list come first, then
+  platform ranges. PRM IDs: TGL vol 4 "SKUs and Device IDs" 9A40, 9A49, 9A60, 9A68, 9A70, 9A78; RKL vol 3
+  4C81–4C9E; DG1 vol 4 4905, 4907. The ranges span the IDs Linux 7.3 lists per platform
+  (`include/drm/intel/pciids.h`, used as documentation): TGL 9A40–9AF8, RKL 4C80–4C9E (with the PRM IDs),
+  DG1 4905–4909, ADL-S 4680–4693, ADL-P 4626–462A and 46A0–46C3, ADL-N 46D0–46D4, RPL-S A780–A78B, RPL-P and
+  RPL-U A720–A721 and A7A0–A7AD (Linux runs RPL-U and RPL-P with the ADL-P device info). `ids_ok()` (checked at
+  compile time) allows overlaps only where a listed ID comes before the range that holds it. Every platform records
+  its display version (12: TGL, RKL, ADL-S, RPL-S; 13: ADL-P, ADL-N, RPL-P). Meteor Lake (0x7dxx) is matched in
+  `mtl.cc` and told apart by `GMD_ID`.
+- **Probe order** (`probe.cc`): an Intel display-class device without an exact table entry gets one driver by
+  device ID before anything is mapped: `intel_probe_for()` returns `probe_intel_xe_pci` (`intel_xe_claims()`:
+  the platform table or Meteor Lake), else `probe_intel_gen6_pci` (`intel_gen6_claims()`), else none. Only that
+  driver's BARs are mapped, with its write-combining mask. The drivers still decline unknown IDs themselves. The
+  host test `tmp/intel-ids` checks through `intel_probe_for()` that every Intel device ID goes to at most one
+  driver and every listed one to exactly one.
+- **Stolen memory and GGTT** (TGL vol 2c "GMCH Graphics Control" `0x108040`, `DSMBASE` `0x1080C0`): GGMS gives the
+  GTT memory (1, 2, 3 = 2, 4, 8 MiB, at 8 bytes per 4 KiB page 1, 2 or 4 GiB of GGTT), GMS the data stolen size. GGTT PTEs are `address | present` (TGL vol 6 "Global GTT", HAW 39 for client parts). After
+  PTE updates `GFX_FLSH_CNT` (`0x101008` bit 0) flushes the GUNIT TLB. Stolen memory beyond the firmware
+  framebuffer is not used: TGL vol 2c names WOPCM and RC6 context areas inside it, but no layout of the reserved
+  part (open question).
+- **GGTT region** (`mem.cc`): the driver allocates system DMA pages and maps them at a GGTT range inside the
+  aperture (BAR2, GMADR), beside the firmware framebuffer. `Mem.lmem` is the GGTT address there (`gtt == lmem`),
+  `Device::pages` holds the physical address of each page and `dev_addr()` gives what page tables hold. The CPU
+  view is the write-combining aperture, like DG1's BAR2; `region_cpu` keeps the cached mapping for parts without an
+  aperture (Meteor Lake). The region takes the larger side of the aperture next to the firmware framebuffer, at
+  most RAM / 8, never GGTT 0. Other GGTT mappings go above it. PPGTT PTEs carry no LM bit; 2 MiB pages are used
+  only where the system pages are contiguous and aligned.
+- **Firmware plane** (`display_fw.cc`, TGL vol 2c PLANE_CTL, PLANE_SURF, PLANE_SURFLIVE, PIPE_FRMCNT): the enabled
+  plane 1 on pipes A–D whose surface address is the firmware framebuffer, linear RGB 8888, gives the mode. The
+  driver clears its pool framebuffer, points `PLANE_SURF` at it, waits for `PLANE_SURFLIVE`, then puts the old
+  range on the scratch page. Flips write `PLANE_SURF` of that plane; vsync waits for `PIPE_FRMCNT`. Other sizes
+  are refused (no watermark calculation yet). Without such a plane the driver runs headless.
+- **Forcewake:** Gen12 domains as on DG1. Media domains are used only where `0x9140` ("Mirror of GT VEBOX and VDBOX
+  Disable") does not fuse the engine off.
+- **MOCS** (TGL vol 6 "Required PAT & MOCS Tables", version 1): `GLOB_MOCS_LECC_x` (`0x4000`, 64 entries, target
+  cache LLC only) and `LNCFCMOCSx` (`0xB020`) from the table; reserved indices take the uncached entry 3.
+  `CMD_CCTL` and `BLIT_CCTL` use index 3. The PAT is the required one (WB, WC, WT, UC), as on DG1.
+  The render path still uses MOCS index 5 (L3 uncached, LLC write-back on these parts); index 2 (L3 and LLC) is the
+  faster choice for milestone 4.
+- **Workarounds** (TGL vol 14, listed by title without WA numbers): the DG1-only context workarounds (FP blend
+  strict mode, HiZ read suppression) are left out. Added on integrated parts: `0x7010` bit 14 (RHWO off) and the
+  depth stall with every depth flush in the first-request barrier. Checked against vol 14 and still open:
+  - RHWO has to be on again during resolve passes ("except during resolve pass"); it stays off for now.
+  - UP3/UP4/H35: clear idle messages (`0x2050` bit 0) and wait for the CS FSM before setting `0x20A0` bit 19.
+  - H81: `0xE4F4` bit 8 (PIPE_CONTROL deref enhancement off) and `0xE48C` bit 9 (TDL push off).
+  - `CTX_TIMESTAMP` restore through the indirect context batch; sampler and CS power context values repeated
+    in the RC6 workaround batch once RC6 is enabled.
+  - State cache invalidate next to the constant cache invalidate (render_state.cc, render_compute.cc), and a
+    render target flush in the PIPE_CONTROL before PIPELINE_SELECT GPGPU.
+  - Display: `BW_BUDDY_CTL0/1` TLB request timer 8 (milestone 3).
+  The DG1 path may need the same depth stall and RHWO entries; DG1 behaviour is unchanged until checked against
+  DG1 documentation. RKL and ADL have their own workaround volumes, not checked yet.
+- **Firmware:** none. Execlists work without GuC; HuC is media only; DMC only for display power states. Linux
+  loads DMC on these parts by default.
+
+Open questions for hardware:
+
+1. ADL and RPL device IDs: checked against Linux 7.3 only, there is no PRM.
+2. Layout of the stolen memory reserved part (WOPCM, RC6 context); whether the region could use stolen memory.
+3. GGTT region size limit: RAM / 8 is a guess.
+4. Pixel hashing with fused DSS on parts with fewer DSS than DG1.
+5. Whether the firmware leaves plane 1 linear on all of these parts (other layouts make the driver run headless).
 
 ## Hardware status
 

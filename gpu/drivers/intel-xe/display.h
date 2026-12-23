@@ -6,6 +6,7 @@
 
 #include "xe.h"
 #include "regs.h"
+#include "drivers/intel-common/dp_link.h"
 #include "drivers/common/mode.h"
 #include "core/mem.h"
 
@@ -71,13 +72,10 @@ struct Pmdemand {
     uint32_t cdclk_mhz = 0, ddiclk_mhz = 0, scalers = 0, plls = 0;
 };
 
-struct DpLink {
-    uint8_t dpcd[16]{};      // DPCD receiver capabilities 0x000-0x00f
-    uint32_t rate = 0;        // link symbol clock kHz (162000, 270000, 540000, 810000)
-    uint32_t lanes = 0;
-    uint8_t vswing[4]{}, preemph[4]{};
-    bool enhanced = false;
-};
+using intel::DpLink;
+using intel::DpMn;
+using intel::dp_m_n;
+using intel::dp_required_rate;
 
 // Display 14 Type-C port mode (intel_tc.c TC_PORT_*); Thunderbolt alt mode is not driven
 enum class TcMode : uint8_t { kDisconnected, kTbt, kDpAlt, kLegacy };
@@ -95,10 +93,6 @@ struct Output {
     modes::EdidInfo edid;
     DpLink dp;
     uint32_t max_clock = 0; // kHz: TMDS limit for HDMI/DVI, max link rate x lanes data rate for DP
-};
-
-struct DpMn {
-    uint32_t data_m = 0, data_n = 0, link_m = 0, link_n = 0, tu = 0;
 };
 
 struct Plane {
@@ -217,22 +211,16 @@ void cx0_set_levels(Device& d, const PortInfo& p, const Cx0Pll& s, const uint32_
 void combo_phy_set_levels(Device& d, const PortInfo& p, OutType t, uint32_t port_clock, uint32_t lanes,
                           const uint32_t* levels);
 void combo_phy_power_up_lanes(Device& d, const PortInfo& p, uint32_t lanes);
-bool dp_sink_power_on(Device& d, const PortInfo& p);
-uint32_t dp_required_rate(uint32_t pixel_khz, uint32_t hdisplay, uint32_t lanes, uint32_t bpp);
-void dp_m_n(uint32_t pixel_khz, uint32_t bpp, uint32_t lanes, uint32_t rate, DpMn& out);
 bool mtl_buf_wait(Device& d, const PortInfo& p, bool idle);
 void mtl_d2d(Device& d, const PortInfo& p, bool on);
 void mtl_buf_enable(Device& d, const PortInfo& p, uint32_t lanes, const uint32_t* levels, bool dp);
 bool hpd_connected(Device& d, const PortInfo& p);
 void hpd_init(Device& d);
-bool aux_xfer(Device& d, const PortInfo& p, const uint8_t* tx, uint32_t tx_len, uint8_t* rx, uint32_t& rx_len);
-bool dpcd_read(Device& d, const PortInfo& p, uint32_t addr, uint8_t* buf, uint32_t len);
-bool dpcd_write(Device& d, const PortInfo& p, uint32_t addr, const uint8_t* buf, uint32_t len);
-bool aux_edid(Device& d, const PortInfo& p, gpu::Vec<uint8_t>& out);
+// Display 14 keeps the AUX power request set in every write (intel_dp_aux.c:240-245)
+inline intel::AuxCh aux_ch(const Device& d, const PortInfo& p) {
+    return {p.aux, reg::kAuxSendSkl | (d.mtl ? reg::kAuxXelpdpPowerRequest : 0)};
+}
 bool dp_link_train(Device& d, Output& o, uint32_t trans);
-
-// gmbus.cc
-bool gmbus_edid(Device& d, uint32_t pin, gpu::Vec<uint8_t>& out);
 
 // modeset.cc
 bool modeset(Device& d, Output& o, const ModeTiming& m);
