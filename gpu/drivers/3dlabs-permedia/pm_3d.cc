@@ -1356,7 +1356,8 @@ uint32_t pm_fmt_caps(FbDev* self, PipeFmt f) {
     const PmDev* d = dev_of(self);
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u; // the CPU reads vertices
     if (tex_fmt(d, f)) c |= abi::kFmtCapFilter;
-    if (tex_fmt(d, f) && pipe::fmt_texture_by_caps(f) && !is_pm3(d)) c |= abi::kFmtCapTexture; // PM2 PRM: RGB 3:3:2 Front; PM3 undocumented
+    // PM2 PRM table 4.1: RGB 3:3:2 Front; UNVERIFIED on the PM3: Mesa permedia/pm2_regs.h:281 PM3_TEXFMT_B2G3R3 (measured)
+    if (tex_fmt(d, f) && pipe::fmt_texture_by_caps(f)) c |= abi::kFmtCapTexture;
     if (render_fmt(d, f) != ~0u) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     return depth_fmt(d, f) ? c | abi::kFmtCapRender : c;
 }
