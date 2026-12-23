@@ -383,3 +383,22 @@ make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage \
 python3 scripts/test-wireguard.py
 python3 scripts/test-wireguard.py --linux /boot/vmlinuz-<version> --modules /lib/modules/<version>
 ```
+
+## Broadcom BCM5709 copper Ethernet
+
+Place the following files from linux-firmware in `/lib/firmware/bnx2/` on
+the root filesystem before probing a port.
+
+- `bnx2-mips-09-6.2.1b.fw`
+- `bnx2-rv2p-09-6.0.17.fw` (use `bnx2-rv2p-09ax-6.0.17.fw` for A0 and A1)
+
+After the root filesystem is mounted, use `lspci` to find the PCI address
+of each port. For example, to attach the port at 03:00.0, run
+
+```sh
+echo scan 03:00.0 > /dev/net/ctl
+ifconfig
+```
+
+Repeat the scan with each desired PCI address. Use `dmesg | grep bnx2`
+to check firmware loading and initialization.

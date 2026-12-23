@@ -293,6 +293,7 @@ NicDev* probe_amic_mace(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 NicDev* probe_next_mb8795(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 NicDev* probe_x68k_neptune(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 NicDev* probe_ioc3_eth_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+NicDev* probe_bnx2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_sky2_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 NicDev* probe_atl1c_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
@@ -305,7 +306,7 @@ NicDev* probe_orinoco_pcmcia(abi::IoRing& ring, const abi::PciDevInfo& bridge);
 
 // Appends every NIC that no process serves yet, bound to process `pid`. USB adapters come last, or first if the kernel
 // command line has "net=usb" or "net=<USB driver>"; the USB service is waited for if there is no other NIC.
-void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics);
+void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics, const char* pci_slot);
 // Appends USB adapters that were plugged in since the last call; cheap if there was no change.
 void probe_usb_nics(abi::IoRing& ring, usr::Vec<NicDev*>& nics);
 
