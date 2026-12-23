@@ -17,5 +17,6 @@ inline constexpr uint8_t kRtcAUpdating = 0x80;
 inline constexpr uint8_t kRtcB24h = 0x02, kRtcBBinary = 0x04;
 inline constexpr uint8_t kRtcHoursPm = 0x80;
 inline constexpr uint8_t kRtcDValid = 0x80;
+inline constexpr uint8_t kCmosFloppy = 0x10; // types of the drives, A in the high nibble, 0 = none
 
 } // namespace hw
