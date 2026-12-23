@@ -20,6 +20,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 #include <dirent.h>
 
@@ -1340,6 +1341,42 @@ TEST_F(grate_fp, logicop_table) {
     compile();
     EXPECT_TRUE(prog.samplers_used & (1u << kLogicOpUnit));
     EXPECT_LE(prog.num_exec, 16u);
+}
+
+// The table lookups give f(src, dst) of the stored bytes for every source byte (x = src, y = dst)
+TEST_F(grate_fp, logicop_table_lookup) {
+    uint32_t slot;
+    set_blend(PipeFmt::kR8G8B8A8Unorm, {0, 1, 2, 3}, PipeBlendEq::kAdd, PipeBlendFactor::kOne, PipeBlendFactor::kZero);
+    key.rt[0].blend = false;
+    key.logicop = true;
+    key.logicop_func = uint8_t(abi::PipeLogicOp::kXor);
+    output(varying(4, &slot));
+    compile();
+    const std::pair<abi::PipeLogicOp, uint32_t (*)(uint32_t, uint32_t)> ops[] = {
+        {abi::PipeLogicOp::kXor, [](uint32_t s, uint32_t d) { return s ^ d; }},
+        {abi::PipeLogicOp::kAndReverse, [](uint32_t s, uint32_t d) { return s & ~d; }},
+        {abi::PipeLogicOp::kOrInverted, [](uint32_t s, uint32_t d) { return ~s | d; }},
+    };
+    std::vector<uint8_t> table(256 * 256);
+    const float tol = 0.5f / 256 + 1e-6f;
+    for (const auto& [op, f] : ops) {
+        for (uint32_t y = 0; y < 256; ++y)
+            for (uint32_t x = 0; x < 256; ++x) table[y * 256 + x] = uint8_t(f(x, y));
+        for (uint32_t s = 0; s < 256; ++s) {
+            const uint32_t sb[4] = {s, 255 - s, (s * 7) & 255, (s * 13 + 5) & 255};
+            const uint32_t db[4] = {(s * 3) & 255, s, 255 - ((s * 5) & 255), (s * 11 + 1) & 255};
+            FpSim sim(prog);
+            sim.logic_table = table.data();
+            sim.inputs = {{slot, {sb[0] / 255.0f, sb[1] / 255.0f, sb[2] / 255.0f, sb[3] / 255.0f}}};
+            const float dst[4] = {db[0] / 255.0f, db[1] / 255.0f, db[2] / 255.0f, db[3] / 255.0f};
+            set_dest(sim, dst);
+            sim.run();
+            ASSERT_TRUE(sim.stored);
+            for (uint32_t c = 0; c < 4; ++c)
+                EXPECT_NEAR(sim.out[c], (f(sb[c], db[c]) & 255) / 255.0f, tol)
+                    << "op " << uint32_t(op) << " channel " << c << " src " << sb[c] << " dst " << db[c];
+        }
+    }
 }
 
 TEST_F(grate_fp, blend_colormask_bgra) {

@@ -33,6 +33,7 @@ public:
     float out_rt[16][4] = {};
     uint32_t stores = 0;
     float blend_color[4] = {};
+    const uint8_t* logic_table = nullptr; // 256 x 256 L8 texels on fp::kLogicOpUnit, nearest
     float tex_size[16][2] = {}; // base level width, height of each unit
     float frag_y[2] = {1.0f, 0.5f}; // kFragCoordYScale, kFragCoordYOffset as the driver writes them
     uint32_t dest_loads = 0;
@@ -327,6 +328,11 @@ public:
             const float cs = fp20_to_float(reg[src]), ct = fp20_to_float(reg[src + 1]);
             uint32_t l[4];
             for (uint32_t i = 0; i < 4; ++i) l[i] = fx10_from_float(tex_lane(t & 15, cs, ct, i));
+            if ((t & 15) == fp::kLogicOpUnit && logic_table) {
+                auto texel = [](float c) { return uint32_t(std::clamp(int(std::floor(c * 256.0f)), 0, 255)); };
+                const float v = logic_table[texel(ct) * 256 + texel(cs)] / 255.0f;
+                l[0] = l[1] = l[2] = fx10_from_float(v), l[3] = fx10_from_float(1.0f);
+            }
             reg[dst] = l[0] | l[1] << 10;
             reg[dst + 1] = l[2] | l[3] << 10;
         }
