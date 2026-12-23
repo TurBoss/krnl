@@ -37,10 +37,22 @@ static int g_checks, g_fail;
 static const eu::Gen* g_gen = &eu::gfx12();
 static bool gfx7() { return g_gen->verx10 < 80; } // and Gfx6
 static bool gfx6() { return g_gen->verx10 == 60; }
+static bool elk() { return g_gen->verx10 <= 80; } // Mesa's elk validates Gfx6-8, brw (21.3) Gfx9+
+static uint32_t mid() { return g_gen->verx10 >= 80 && g_gen->verx10 < 120 ? g_gen->verx10 : 0; } // eusim::Machine::ver
+static bool validator_init() {
+    switch (g_gen->verx10) {
+    case 60: return elkcheck_init(0x0116) == 60;
+    case 70: return elkcheck_init(0x0162) == 70;  // IVB GT2
+    case 80: return elkcheck_init(0x1616) == 80;  // BDW GT2
+    case 90: return brwcheck_init(0x1916) == 0;   // SKL GT2
+    case 110: return brwcheck_init(0x8a52) == 0;  // ICL GT2
+    default: return g_gen->verx10 < 80 ? elkcheck_init(0x0a26) == 75 : brwcheck_init(0x4905) == 0;
+    }
+}
 static bool hsw() { return gfx7() && !gfx6(); } // and Gfx7.0
 static bool ivb() { return g_gen->verx10 == 70; }
 static fb::xe::Device g_dev;
-static uint32_t raw() { return gfx6() ? 16 : gfx7() ? 4 : 0; } // images as buffers of entries of these bytes
+static uint32_t raw() { return gfx6() ? 16 : g_gen->verx10 <= 80 ? 4 : 0; } // images as buffers of entries of these bytes
 static uint32_t cs_limit() {
     eu::CgOptions o;
     o.gen = g_gen;
@@ -106,6 +118,18 @@ struct Opts {
     std::function<void(std::vector<uint8_t>&, const World&, uint32_t)> expect; // writes what a width gives where the groups matter
 };
 
+// Gfx8-11 track GRF dependencies in hardware unless NoDDClr/NoDDChk turn that off (BDW vol 7 "Use of NoDDClr"); the
+// compiler never sets them, so any in the disassembly is an encoder fault the SWSB checker of Gfx12 cannot see
+static bool no_dep_ctrl(const void* code, size_t bytes, const char* name) {
+    if (g_gen->verx10 < 80 || g_gen->verx10 >= 120) return true;
+    std::vector<char> txt(1 << 22);
+    if (elk()) elkcheck_disasm(code, bytes, txt.data(), txt.size());
+    else brwcheck_disasm(code, bytes, txt.data(), txt.size());
+    const bool ok = !std::strstr(txt.data(), "NoDDClr") && !std::strstr(txt.data(), "NoDDChk");
+    CHECK(ok, "%s: dependency control set", name);
+    return ok;
+}
+
 static bool validate(const char* name, const eu::Program& p) {
     static FILE* hf = getenv("XE_CG_HASH") ? std::fopen(getenv("XE_CG_HASH"), "w") : nullptr;
     if (hf) {
@@ -114,12 +138,13 @@ static bool validate(const char* name, const eu::Program& p) {
         std::fprintf(hf, "%s %zu %016llx\n", name, p.code.size(), (unsigned long long)h);
     }
     std::vector<char> err(1 << 16);
-    const bool ok = (gfx7() ? elkcheck_validate : brwcheck_validate)(p.code.data(), p.code.size() * 4, err.data(), err.size()) == 1;
+    const bool ok = (elk() ? elkcheck_validate : brwcheck_validate)(p.code.data(), p.code.size() * 4, err.data(), err.size()) == 1;
     CHECK(ok, "%s: Mesa validation: %s", name, err.data());
+    if (ok) (void)no_dep_ctrl(p.code.data(), p.code.size() * 4, name);
     const char* dump = getenv("XE_CG_DUMP");
     if (!ok || (dump && !std::strcmp(dump, name))) {
         std::vector<char> txt(1 << 22);
-        if (gfx7()) elkcheck_disasm(p.code.data(), p.code.size() * 4, txt.data(), txt.size());
+        if (elk()) elkcheck_disasm(p.code.data(), p.code.size() * 4, txt.data(), txt.size());
         else brwcheck_disasm(p.code.data(), p.code.size() * 4, txt.data(), txt.size());
         std::printf("--- %s simd%u scratch %u barrier %d push %u\n%s", name, p.simd, p.scratch, p.barrier, p.push_regs, txt.data());
     }
@@ -250,7 +275,7 @@ static bool simulate(const char* name, const Module& m, const World& w, std::vec
                     eusim::Machine& x = *th[t];
                     for (uint8_t& b : x.g) b = uint8_t(g_rng.next()); // registers start with whatever was there
                     for (uint16_t& f : x.flag) f = uint16_t(g_rng.next());
-                    x.cs = &cs, x.simd = p.simd, x.rot = g_rng.next();
+                    x.cs = &cs, x.simd = p.simd, x.rot = g_rng.next(), x.ver = mid();
                     const uint32_t left = n - t * p.simd;
                     x.dispatch = left >= p.simd ? (1u << p.simd) - 1 : (1u << left) - 1;
                     x.set(0, 0, 0), x.set(0, 7, g2), x.set(0, 1, g0), x.set(0, 6, g1);
@@ -416,7 +441,7 @@ static bool run(const char* name, const Module& m, World& w, const Opts& o = {})
         bool loops = false;
         for (const eu::Inst& i : list) loops |= i.op == eu::Op::kWhile;
         std::string why;
-        if (!loops && !gfx7()) CHECK(hazard_check(list, why), "%s: SWSB hazard: %s", name, why.c_str());
+        if (!loops && g_gen->verx10 >= 120) CHECK(hazard_check(list, why), "%s: SWSB hazard: %s", name, why.c_str());
         std::vector<uint8_t> got = y ? tiles : w.vram;
         g_tiled += y;
         if (o.expect) want = w.vram, o.expect(want, w, simd);
@@ -1148,7 +1173,7 @@ static void doubles(uint32_t) {}
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::atoi(argv[1])) g_gen = eu::gen_for(uint16_t(std::atoi(argv[1]))), --argc, ++argv;
-    if (gfx6() ? elkcheck_init(0x0116) != 60 : ivb() ? elkcheck_init(0x0162) != 70 : gfx7() ? elkcheck_init(0x0a26) != 75 : brwcheck_init(0x4905) != 0) return std::printf("validator init failed\n"), 1;
+    if (!validator_init()) return std::printf("validator init failed\n"), 1;
     scratch_setup(&g_scratch, 1), scratch_model();
     ids(), buffers(), atomics(), shared_barrier();
     images(), texel_packing(), image_atomics();

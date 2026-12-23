@@ -42,8 +42,20 @@ static const eu::Gen* g_gen = &eu::gfx12();
 static bool gfx7() { return g_gen->verx10 < 80; } // and Gfx6
 static bool gfx6() { return g_gen->verx10 == 60; }
 static bool ivb() { return g_gen->verx10 == 70; }
+static bool elk() { return g_gen->verx10 <= 80; } // Mesa's elk validates Gfx6-8, brw (21.3) Gfx9+
+static uint32_t mid() { return g_gen->verx10 >= 80 && g_gen->verx10 < 120 ? g_gen->verx10 : 0; } // eusim::Machine::ver
+static bool validator_init() {
+    switch (g_gen->verx10) {
+    case 60: return elkcheck_init(0x0116) == 60;
+    case 70: return elkcheck_init(0x0162) == 70;  // IVB GT2
+    case 80: return elkcheck_init(0x1616) == 80;  // BDW GT2
+    case 90: return brwcheck_init(0x1916) == 0;   // SKL GT2
+    case 110: return brwcheck_init(0x8a52) == 0;  // ICL GT2
+    default: return g_gen->verx10 < 80 ? elkcheck_init(0x0a26) == 75 : brwcheck_init(0x4905) == 0;
+    }
+}
 static void disasm(const std::vector<uint32_t>& code, std::vector<char>& txt) {
-    if (gfx7()) elkcheck_disasm(code.data(), code.size() * 4, txt.data(), txt.size());
+    if (elk()) elkcheck_disasm(code.data(), code.size() * 4, txt.data(), txt.size());
     else brwcheck_disasm(code.data(), code.size() * 4, txt.data(), txt.size());
 }
 #define CHECK(c, ...)                                                                                                  \
@@ -215,7 +227,7 @@ static void ir_mem(void*, const ir::interp::MemReq& r) {
 static eusim::Compute* storage(const Module& m, eusim::Compute& c) {
     for (const ir::StorageBuf& b : m.sbufs) c.raw[b.binding] = {g_sbuf[b.binding].data(), g_sbuf[b.binding].size()};
     for (const ir::Image& i : m.images) {
-        if (gfx7()) { // raw buffers
+        if (g_gen->verx10 < 90) { // raw buffers: no typed images before Gfx9 here
             c.raw[eu::kBtImage + i.unit - eu::kBtBuf] = {reinterpret_cast<uint8_t*>(g_img[i.unit].texel.data()), g_img[i.unit].texel.size() * 4};
             continue;
         }
@@ -359,7 +371,7 @@ static void hw_tex(const eusim::TexMsg& t, uint32_t out[4][16]) {
     CHECK(!tg4 || ((g_hw.gather >> t.sampler & 1) == own && g_hw.tex >> t.sampler & 1), "hw_tex: gather_mask %x, sampler %u", g_hw.gather, t.sampler);
     const TInfo ti = tinfo(tt);
     const unsigned ncoord = ti.nc + ti.array;
-    const bool stateless = t.type == 7 || t.type == 10 || t.type == 30; // ld, resinfo, ld2dms
+    const bool stateless = t.type == 7 || t.type == 10 || t.type == 30 || t.type == 28; // ld, resinfo, ld2dms(_w)
     CHECK(stateless ? !t.sampler : t.bti == first + t.sampler, "hw_tex: binding table index %u for sampler %u", t.bti, t.sampler);
     if (t.type == 10) {
         for (unsigned l = 0; l < t.simd; ++l) {
@@ -376,10 +388,11 @@ static void hw_tex(const eusim::TexMsg& t, uint32_t out[4][16]) {
         for (unsigned k = 0; k < 3; ++k) x.off[k] = int8_t(int8_t((t.dw2 >> (8 - 4 * k) & 0xf) << 4) >> 4);
         unsigned k = 0;
         auto p = [&](unsigned i) { return t.param[i][l]; };
-        if (t.type == 30) { // ld2dms: si, mcs, u, v, r
-            CHECK(gfx7() && !p(1) && t.n == 2 + ncoord, "hw_tex: ld2dms");
-            x.ilod = int32_t(p(0)), x.ic[0] = int32_t(p(2)), x.ic[1] = int32_t(p(3));
-            if (ti.array) x.layer = p(4);
+        if (t.type == 30 || t.type == 28) { // ld2dms: si, mcs, u, v, r; Gfx9+ ld2dms_w: si, mcsl, mcsh, u, v, r
+            const unsigned mcs = t.type == 28 ? 2 : 1;
+            CHECK((t.type == 28) == (g_gen->verx10 >= 90) && !p(1) && !p(mcs) && t.n == 1 + mcs + ncoord, "hw_tex: ld2dms");
+            x.ilod = int32_t(p(0)), x.ic[0] = int32_t(p(1 + mcs)), x.ic[1] = int32_t(p(2 + mcs));
+            if (ti.array) x.layer = p(3 + mcs);
             continue;
         }
         if (t.type == 7 && gfx6()) { // ld: u, v, r, lod, si
@@ -391,7 +404,8 @@ static void hw_tex(const eusim::TexMsg& t, uint32_t out[4][16]) {
             continue;
         }
         if (t.type == 7) { // ld: u, v, lod, r; Gfx7: u, lod, v, r
-            const int32_t u = int32_t(p(0)), v = int32_t(p(gfx7() ? 2 : 1)), lod = int32_t(p(gfx7() ? 1 : 2));
+            const bool old = g_gen->verx10 < 90; // the lod second before Gfx9 (SKL vol 7 ld)
+            const int32_t u = int32_t(p(0)), v = int32_t(p(old ? 2 : 1)), lod = int32_t(p(old ? 1 : 2));
             const int32_t r = t.n > 3 ? int32_t(p(3)) : 0;
             x.ic[0] = u, x.ilod = lod;
             if (ti.array && ti.nc == 1) x.layer = uint32_t(v);
@@ -448,7 +462,7 @@ static void hw_tex(const eusim::TexMsg& t, uint32_t out[4][16]) {
     if (g_hw.fs && (t.type == 0 || t.type == 1 || t.type == 3 || t.type == 5 || lodq)) quad_derivs(in, t.simd, ti.nc);
     for (unsigned l = 0; l < t.simd; ++l) {
         uint32_t o[4];
-        sample(t.bti - first, t.type == 7 || t.type == 30, ti.shadow && !(gfx6() && t.type == 9), in[l], o);
+        sample(t.bti - first, t.type == 7 || t.type == 30 || t.type == 28, ti.shadow && !(gfx6() && t.type == 9), in[l], o);
         for (unsigned c = 0; c < 4; ++c) out[c][l] = o[c];
     }
 }
@@ -519,6 +533,18 @@ static void gen_default(Rng& r, const Module& m, Inputs& in) {
 static unsigned g_validated = 0, g_programs = 0, g_insts = 0, g_hazard_checked = 0;
 
 // Mesa disassembly + validation of an encoded program; returns false (and prints) on a validator error.
+// Gfx8-11 track GRF dependencies in hardware unless NoDDClr/NoDDChk turn that off (BDW vol 7 "Use of NoDDClr"); the
+// compiler never sets them, so any in the disassembly is an encoder fault the SWSB checker of Gfx12 cannot see
+static bool no_dep_ctrl(const void* code, size_t bytes, const char* name) {
+    if (g_gen->verx10 < 80 || g_gen->verx10 >= 120) return true;
+    std::vector<char> txt(1 << 22);
+    if (elk()) elkcheck_disasm(code, bytes, txt.data(), txt.size());
+    else brwcheck_disasm(code, bytes, txt.data(), txt.size());
+    const bool ok = !std::strstr(txt.data(), "NoDDClr") && !std::strstr(txt.data(), "NoDDChk");
+    CHECK(ok, "%s: dependency control set", name);
+    return ok;
+}
+
 static bool mesa_validate(const char* name, const std::vector<uint32_t>& code) {
     static FILE* hf = getenv("XE_CG_HASH") ? std::fopen(getenv("XE_CG_HASH"), "w") : nullptr;
     if (hf) {
@@ -535,13 +561,14 @@ static bool mesa_validate(const char* name, const std::vector<uint32_t>& code) {
         const bool same = eu::decode(q, i, &e, *g_gen) && eu::encode(i, r, &e, *g_gen) && !std::memcmp(q, r, 16);
         CHECK(same, "%s: instruction %zu does not decode and encode again: %s", name, k / 4, e ? e : "differs");
     }
-    const int ok = (gfx7() ? elkcheck_validate : brwcheck_validate)(code.data(), code.size() * 4, err.data(), err.size());
+    const int ok = (elk() ? elkcheck_validate : brwcheck_validate)(code.data(), code.size() * 4, err.data(), err.size());
     if (ok != 1) {
         std::vector<char> txt(1 << 20);
         disasm(code, txt);
         std::printf("%s: Mesa validation failed\n%s\n%s", name, err.data(), txt.data());
         return false;
     }
+    if (!no_dep_ctrl(code.data(), code.size() * 4, name)) return false;
     ++g_validated;
     return true;
 }
@@ -626,7 +653,7 @@ static bool diff_width(const char* name, const Module& m, Gen gen, unsigned tria
     std::vector<eu::Inst> insts(list.begin(), list.end());
     bool loops = false;
     for (const eu::Inst& i : list) loops |= i.op == eu::Op::kWhile;
-    if (!loops && !gfx7()) {
+    if (!loops && g_gen->verx10 >= 120) {
         // SWSB hazards along program order: a real execution path without loops (an unconditional WHILE
         // is only passed after every channel left through BREAK, which the linear model cannot follow)
         ++g_hazard_checked;
@@ -701,7 +728,7 @@ static bool diff_width(const char* name, const Module& m, Gen gen, unsigned tria
         for (uint16_t& f : sm.flag) f = uint16_t(rng.next());
         // pixels outside the primitive run, too, and must not store
         if (fp) sm.denormals = keeps(prog);
-        sm.dispatch = stores && fp ? (1u << N) - 1 : lanes, sm.simd = N, sm.gfx7 = gfx7(), sm.gfx6 = gfx6(), sm.ivb = ivb();
+        sm.dispatch = stores && fp ? (1u << N) - 1 : lanes, sm.simd = N, sm.gfx7 = gfx7(), sm.gfx6 = gfx6(), sm.ivb = ivb(), sm.ver = mid();
         sm.omask = prog.sample_mask, sm.rt_kills = prog.kills, sm.rt_alpha = o.cg.alpha_to_coverage && !m.color0_all && !prog.sample_mask;
         sm.tex = hw_tex, g_hw.rect = prog.rect_mask, g_hw.tex = prog.tex_mask, g_hw.gather = prog.gather_mask;
         for (uint32_t l = 0; l < 8; ++l) sm.set(0, l, 0x55aa0000u + l); // header
@@ -768,7 +795,7 @@ static bool diff_width(const char* name, const Module& m, Gen gen, unsigned tria
             uint32_t pair = rng.next() & (o.cg.samples == 8 ? 3 : 1); // of samples, the first in the thread
             if (N == 16) pair &= o.cg.samples == 8 ? 2 : 0;
             if (o.cg.samples == 1) pair = 0;
-            sm.wr32(gfx7() ? 0 : 32 + 4, (front ? 0 : 1u << 15) | layer << 16 | (rng.next() & (gfx6() ? 0xf800763fu : gfx7() ? 0xf800773fu : 0xf8000000u)) | pair << 6); // bit 8 counts on Gfx6 only
+            sm.wr32(g_gen->verx10 < 120 ? 0 : 32 + 4, (front ? 0 : 1u << 15) | layer << 16 | (rng.next() & (gfx6() ? 0xf800763fu : g_gen->verx10 < 120 ? 0xf800773fu : 0xf8000000u)) | pair << 6); // bit 8 counts on Gfx6 only
             for (uint32_t k = 0; k < N / 4; ++k) sm.wr32(32 + 8 + 4 * k, uint32_t(ssy[k]) << 16 | ssx[k]);
             sm.wr32(32 + 28, lanes & o.lit);
             float bx[16], by[16], depth[16], wv[16], plane[4][5][3];

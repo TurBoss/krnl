@@ -125,6 +125,7 @@ struct Machine {
     std::vector<uint32_t> ds_patch; // domain shaders: the entry of the patch, handle 0x300
     bool step = false, stepped = false; // resume() returns false after a message, too
     uint32_t a0 = 0, patch_reads = 0;
+    uint32_t a0d[8] = {}; // a0 by dwords: extended descriptors of Gfx11 render target writes in a0.2
     uint8_t g[(128 + 24) * 32] = {}; // GRFs, then the message registers of Gfx6
     static constexpr uint32_t kMrf = 128;
     bool undef[(128 + 24) * 8] = {}, rd_undef = false, track = false; // dwords that came from scratch memory without having been written there
@@ -136,6 +137,7 @@ struct Machine {
     uint32_t barrier_reg = 0, sr0 = 0;
     bool unfenced = false;
     bool denormals = false; // doubles keep them: cr0.0 bit 6, set by 3DSTATE_PS or the program
+    bool half_denormals = false; // HF keeps them from Gfx9: cr0.0 bit 10 (SKL vol 7, ICL vol 9), 0 at dispatch
     bool has_slm_index = false; // Gfx7.5: the thread wrote sr0.1
     uint32_t slm_index = 0;
     std::vector<uint32_t> fence_regs; // filled by reads and fences behind the last write, nothing else wrote them since
@@ -145,6 +147,12 @@ struct Machine {
     bool gfx7 = false; // Gfx7.5 messages; vertex and geometry threads in SIMD4x2
     bool gfx6 = false; // with gfx7: messages from MRFs and the older descriptors
     bool ivb = false;  // with gfx7: Gfx7.0 untyped messages in data cache 0, no SLM index, images as raw buffers only
+    uint32_t ver = 0;  // verx10 of Gfx8-11 (BDW/SKL/ICL PRMs); 0: Gfx6/7 by the flags above, else Gfx12
+    uint32_t gen() const { return ver ? ver : gfx6 ? 60 : gfx7 ? 75 : 120; }
+    bool legacy() const { return gen() < 120; } // the data port and URB messages before Gfx12
+    bool split() const { return gen() >= 90; }  // split sends from Gfx9 (SKL vol 2a SENDS)
+    // BarrierID in r0.2: BDW 27:24 (vol 7 p.748), SKL 31 and 27:24 (vol 7), ICL 30:24 (vol 9)
+    uint32_t barrier_id_mask() const { return gen() < 90 ? 0x0f000000u : gen() < 110 ? 0x8f000000u : 0x7f000000u; }
     std::string error;
     // outputs
     uint32_t vue[8][64][4] = {};       // VS: per lane VUE slots
@@ -240,7 +248,7 @@ struct Machine {
                 v.i = flag[(r.nr & 1) * 2 + r.subnr / 2];
                 return v;
             }
-            if (gfx7 && !gfx6 && r.nr == kArfControl && !r.subnr && r.type == Type::kUD) return v.i = denormals << 6, v;
+            if (legacy() && !gfx6 && r.nr == kArfControl && !r.subnr && r.type == Type::kUD) return v.i = denormals << 6 | half_denormals << 10, v;
             if (gfx6 && cs && r.nr == kArfState && !r.subnr && r.type == Type::kUD) return v.i = sr0, v;
             error = "ARF source not modelled";
             return v;
@@ -289,6 +297,13 @@ struct Machine {
         }
         case Type::kB: v.i = int8_t(g[byte]); break;
         case Type::kUB: v.i = g[byte]; break;
+        case Type::kHF: {
+            _Float16 x;
+            std::memcpy(&x, g + byte, 2);
+            v.fl = true, v.f = float(x);
+            if (legacy() && !half_denormals && std::fabs(v.f) < 0x1p-14) v.f = std::copysign(0.0, v.f); // BDW vol 7 p.870: always
+            break;
+        }
         default: error = "unsupported source type"; break;
         }
         return v;
@@ -315,15 +330,18 @@ struct Machine {
                 flag[idx & 3] = uint16_t(v.i);
                 return;
             }
-            if (gfx7 && !gfx6 && d.nr == kArfControl && !d.subnr && !i && d.type == Type::kUD) {
-                if (v.i & ~64ll) error = "bits of cr0.0";
-                return void(denormals = v.i & 64);
+            if (legacy() && !gfx6 && d.nr == kArfControl && !d.subnr && !i && d.type == Type::kUD) {
+                if (v.i & ~(gen() >= 90 ? 0x440ll : 64ll)) error = "bits of cr0.0";
+                return void((denormals = v.i & 64, half_denormals = v.i >> 10 & 1));
             }
             if (gfx7 && !gfx6 && !ivb && cs && d.nr == kArfState && d.subnr == 4 && !i && d.type == Type::kUW) {
                 if (v.i & ~0xf00ll || has_slm_index) error = "reserved bits of sr0.1"; // PRM: bits 11:8, once at the start of the thread
                 return void((slm_index = uint32_t(v.i) >> 8 & 15, has_slm_index = true));
             }
-            if (gfx7 && d.nr == kArfAddr && !d.subnr && !i && d.type == Type::kUD) return void(a0 = uint32_t(v.i));
+            if (legacy() && d.nr == kArfAddr && (!d.subnr || (gen() >= 110 && !(d.subnr % 4))) && !i && d.type == Type::kUD) {
+                a0d[d.subnr / 4] = uint32_t(v.i);
+                return void(a0 = a0d[0]);
+            }
             error = "ARF destination not modelled";
             return;
         }
@@ -340,6 +358,14 @@ struct Machine {
             uint32_t w[2];
             std::memcpy(w, &f, 8);
             wr32(byte, w[0]), wr32(byte + 4, w[1]);
+            return;
+        }
+        if (d.type == Type::kHF) { // round to nearest even
+            float f = v.fl ? float(v.f) : float(v.i);
+            if (sat) f = f > 0.0f ? (f < 1.0f ? f : 1.0f) : 0.0f;
+            _Float16 h = static_cast<_Float16>(f);
+            if (legacy() && !half_denormals && std::fabs(float(h)) < 0x1p-14f) h = static_cast<_Float16>(std::copysign(0.0f, f));
+            std::memcpy(g + byte, &h, 2);
             return;
         }
         if (d.type == Type::kF) {
@@ -533,6 +559,7 @@ struct Machine {
     void alu(const Inst& in, uint32_t exec) {
         const uint32_t n = in.exec;
         if (gfx7) rules(in);
+        else if (legacy()) rules8(in);
         track = !in.nomask, track_op = in.op; // copies of whole registers pass on what nobody uses
         const uint32_t emask = in.nomask ? 0xffffffffu : (exec >> in.group);
         const uint32_t pm = in.op == Op::kSel ? 0xffffffffu : pred_mask(in, n);
@@ -694,6 +721,12 @@ struct Machine {
         }
     }
 
+    // Gfx8-11: operands spanning two registers lost the Gfx7 restrictions (BDW vol 7 p.870), the validators check regions;
+    // 3 sources are align16 before Gfx11 (BDW vol 7), align1 from it (ICL vol 9), nothing else is align16 here
+    void rules8(const Inst& in) {
+        control(in);
+        if (in.align16 != (is_3src(in.op) && gen() < 110)) error = "align16 for 3 sources before Gfx11 only";
+    }
     void control(const Inst& in) {
         if (in.dst.file == File::kArf && in.dst.nr == kArfControl && (in.exec != 1 || !in.nomask || in.thread_ctrl != kThreadSwitch)) error = "write of cr0.0"; // PRM: needs the thread switch
     }
@@ -988,7 +1021,7 @@ struct Machine {
     void port_bytes(const Inst& in, uint32_t lanes, uint32_t src) {
         const uint32_t bti = in.desc & 0xff, bytes = 1u << (in.desc >> 10 & 3), n = in.exec, wr = n / 8;
         const bool wrt = (in.desc >> 14 & 0x1f) == 12;
-        if (!gfx7 || gfx6 || in.desc >> 19 & 1 || bytes > 4 || (in.desc >> 8 & 1) != (n == 16) || in.desc >> 9 & 1 || in.desc >> 12 & 3 || in.eot || in.group ||
+        if (!legacy() || gfx6 || in.desc >> 19 & 1 || bytes > 4 || (in.desc >> 8 & 1) != (n == 16) || in.desc >> 9 & 1 || in.desc >> 12 & 3 || in.eot || in.group ||
             in.mlen() != wr * (1 + wrt) || in.rlen() != (wrt ? 0 : wr) || bti - kBtBuf >= 64)
             error = "unexpected byte message";
         if (!error.empty()) return;
@@ -1139,7 +1172,7 @@ struct Machine {
             }
         }
         (atom ? cs->atomics : wrt ? cs->writes : cs->reads) += 1;
-        if (gfx7 && (atom || wrt)) unfenced = true, fence_regs.clear(); // PRM: shared memory can do without for write, barrier, read only
+        if (legacy() && (atom || wrt)) unfenced = true, fence_regs.clear(); // PRM: shared memory can do without for write, barrier, read only
         for (uint32_t c = 0; c < in.rlen() / wr; ++c)
             for (uint32_t l = 0; l < n; ++l)
                 if (lanes >> l & 1) set(in.dst.nr + c * wr, l, out[c][l]);
@@ -1179,7 +1212,7 @@ struct Machine {
         if (!error.empty()) return true;
         if (!gfx6 && in.eot && src < 112) error = "EOT payload below g112";
         if (n != 8 && n != 16 && !(cs && n == 1 && in.nomask)) error = "message width";
-        if (gfx7 && !gfx6 && (in.sfid == kSfidDataCache || in.sfid == kSfidDataCache1)) {
+        if (legacy() && !gfx6 && (in.sfid == kSfidDataCache || in.sfid == kSfidDataCache1)) {
             const uint32_t bti = in.desc & 0xff;
             if (bti == 255) ++Scratch::counts().stateless;
             if (bti == 255 && scratch && scratch->bti) return error = "stateless message", true; // may take its base from entry 255
@@ -1233,8 +1266,13 @@ struct Machine {
                 break;
             }
             const uint32_t rtn = in.desc & 0xff, hdr = in.desc >> 19 & 1 ? 2 : 0;
-            if (gfx7) {
-                const bool a0 = hdr && reg(src, 0) >> 11 & 1;
+            if (legacy()) {
+                // Gfx11: index and source 0 alpha in the extended descriptor, from a0 for bits 15:12 (ICL vol 2d)
+                const uint32_t ex = in.ex_desc_reg ? a0d[in.ex_desc_sub / 4 % 8] : in.ex_desc;
+                const bool exd = gen() >= 110;
+                if (exd && in.ex_desc_reg && ((ex & 0xf) != in.sfid || (ex >> 5 & 1) != in.eot || ex >> 6 & 0xf)) error = "RT extended descriptor in a0";
+                if (!exd && ex) error = "RT extended descriptor before Gfx11";
+                const bool a0 = exd ? ex >> 15 & 1 : hdr && reg(src, 0) >> 11 & 1;
                 const uint32_t len = mlen - hdr - a0 * wr - omask, data = src + hdr + a0 * wr + omask;
                 if (gfx6 && omask && n != 16) error = "sample masks need SIMD16"; // PRM volume 4 part 1, 3.9.9.2.1
                 if (gfx6 && hdr && (reg(src, 0) & ~0x800u) != reg(0, 0)) error = "RT header without the thread's sample pair";
@@ -1244,7 +1282,7 @@ struct Machine {
                 const uint32_t live = gfx6 && hdr ? reg(src, 15) >> in.group : ~0u;
                 if (dual && n != 8) error = "dual source writes are SIMD8";
                 if (dual ? len != 8 && len != 9 : len != 4 * wr && len != 5 * wr) error = "RT write length";
-                if (rtn > 7 || (hdr ? reg(src, 2) != rtn : rtn) || in.ex_mlen()) error = "RT index";
+                if (rtn > 7 || (exd ? (ex >> 12 & 7) != rtn || hdr : hdr ? reg(src, 2) != rtn : rtn) || in.ex_mlen()) error = "RT index";
                 if (hdr && rt_kills && (reg(src, 15) & 0xffff) != flag[gfx6 ? 1 : 2]) error = "RT pixel mask";
                 if (hdr && (reg(src, 8 + 2) != reg(1, 2) || reg(src, 1) != reg(0, 1))) error = "RT header";
                 if (!a0 != !(rt_alpha && rtn)) error = "source 0 alpha";
@@ -1340,23 +1378,23 @@ struct Machine {
             if (type == 7) {
                 const uint32_t bti = in.desc & 0xff;
                 if (!cs || !in.nomask || !(in.desc >> 19 & 1) || (in.desc >> 8 & 0x3f) != 0x20 || mlen != 1 || rlen != 1 || (bti && bti != kBtiSlm) ||
-                    src || (pc == 0 && !ivb) || in.eot) // Gfx7.0 sets no SLM index first
+                    src || (pc == 0 && gen() < 80 && !ivb) || in.eot) // Gfx7.5 sets its SLM index first
                     error = "unexpected fence";
                 ++fences[bti != 0];
                 for (uint32_t l = 0; l < 8; ++l) set(in.dst.nr, l, 0xfe0ce000u);
-                if (gfx7) fence_regs.push_back(in.dst.nr);
+                if (legacy()) fence_regs.push_back(in.dst.nr);
                 break;
             }
-            if (cs && (type == 4 || type == 12) && (in.desc & 0xff) != 255) {
+            if (cs && (type == 4 || type == 12) && (in.desc & 0xff) != (gen() < 80 ? 255u : 253u)) {
                 port_bytes(in, lanes, src);
                 break;
             }
             if (reg(src, 5) & 0x3ff || reg(src, 3) & ~15u || reg(src, 0) || reg(src, 7)) error = "bad scratch header";
             if (type == 0 || type == 8) { // OWORD block: whole registers read, enabled dwords written
                 const uint32_t code = in.desc >> 8 & 7, g = code == 2 ? 1 : code == 3 ? 2 : 0;
-                const bool join = gfx7 && type;
+                const bool join = !split() && type;
                 const uint32_t data = join ? src + 1 : in.src[1].nr;
-                if ((in.desc & 0xff) != (gfx7 ? 255 : 253) || !(in.desc >> 19 & 1) || !g || mlen != (join ? 1 + g : 1) || in.ex_mlen() != (type && !join ? g : 0) ||
+                if ((in.desc & 0xff) != (gen() < 80 ? 255 : 253) || !(in.desc >> 19 & 1) || !g || mlen != (join ? 1 + g : 1) || in.ex_mlen() != (type && !join ? g : 0) ||
                     rlen != (type ? 0 : g) || g * 8 != n)
                     error = "unexpected OWORD block message";
                 const uint64_t off = uint64_t(reg(src, 2)) * 16;
@@ -1371,7 +1409,7 @@ struct Machine {
                 break;
             }
             const bool wrt = type == 12;
-            if ((in.desc & 0xff) != (gfx7 ? 255 : 253) || (in.desc >> 8 & 0x3f) != (n == 16 ? 9 : 8) || !(in.desc >> 19 & 1) ||
+            if ((in.desc & 0xff) != (gen() < 80 ? 255 : 253) || (in.desc >> 8 & 0x3f) != (n == 16 ? 9 : 8) || !(in.desc >> 19 & 1) ||
                 (!wrt && type != 4) || mlen != 1 + (wrt ? 2 : 1) * wr || rlen != (wrt ? 0 : wr))
                 error = "unexpected scattered message";
             uint32_t off[16];
@@ -1397,15 +1435,15 @@ struct Machine {
                 break;
             }
             bool ok = cs && in.nomask && (in.desc & 0x1ffff) == 4 && mlen == 1 && !rlen && !(in.desc >> 19 & 1) && !in.eot && !at_barrier;
-            for (uint32_t l = 0; l < 8; ++l) ok &= reg(src, l) == (l != 2 ? 0 : hull ? (reg(0, 2) & 0x1e000) << 11 | 1u << 15 | hull->instances << 9 : reg(0, 2) & (gfx7 ? 0x0f000000u : 0x7f000000u));
+            for (uint32_t l = 0; l < 8; ++l) ok &= reg(src, l) == (l != 2 ? 0 : hull ? (reg(0, 2) & 0x1e000) << 11 | 1u << 15 | hull->instances << 9 : reg(0, 2) & barrier_id_mask());
             if (hull && unfenced) error = "barrier before the outputs are written";
-            if (gfx7 && !hull && unfenced) error = "barrier before accesses are done";
+            if (legacy() && !hull && unfenced) error = "barrier before accesses are done";
             if (!ok) error = "unexpected gateway message";
             at_barrier = true;
             break;
         }
         case kSfidThreadSpawner: {
-            bool ok = cs && in.nomask && (in.desc & 0xfffff) == (gfx7 ? 1u << 4 : 0) && mlen == 1 && !rlen && in.eot;
+            bool ok = cs && in.nomask && (in.desc & 0xfffff) == (gen() < 110 ? 1u << 4 : 0) && mlen == 1 && !rlen && in.eot;
             if (gfx6 && unfenced) error = "thread end before accesses are done";
             for (uint32_t l = 0; l < 8; ++l) ok &= reg(src, l) == reg(0, l);
             if (!ok) error = "unexpected thread spawner message";

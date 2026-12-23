@@ -539,7 +539,7 @@ static void programs(const RunOpts& o, const std::vector<uint8_t>* cb, const std
             for (const uint8_t unit : {3, 31})
                 to.expect_fail = gfx6() && state && unit > 15, diff_run(n, fp_tex(c.t, c.op, c.mask, false, unit, off), gen_tex, 12, to);
     }
-    if (gfx7())
+    if (g_gen->verx10 < 120)
         for (const TexTarget t : {TexTarget::k2DMS, TexTarget::k2DMSArray}) {
             RunOpts to = o;
             to.exact = true;
@@ -590,7 +590,7 @@ static void programs(const RunOpts& o, const std::vector<uint8_t>* cb, const std
 
 int main(int argc, char** argv) {
     if (argc > 1) g_gen = eu::gen_for(uint16_t(std::atoi(argv[1])));
-    if (gfx6() ? elkcheck_init(0x0116) != 60 : ivb() ? elkcheck_init(0x0162) != 70 : gfx7() ? elkcheck_init(0x0a26) != 75 : brwcheck_init(0x4905) != 0) {
+    if (!validator_init()) {
         std::printf("validator init failed\n");
         return 1;
     }
@@ -622,6 +622,11 @@ int main(int argc, char** argv) {
         g_optimize = false, tessellation(o, cb), g_optimize = true;
         for (const unsigned grfs : {6u, 8u, 12u, 20u}) g_max_grfs = grfs, tessellation(o, cb);
         std::printf("tessellation test: %d checks, %d failures, %u programs, %u spilled\n", g_checks, g_fail, g_programs, g_spilled);
+        return g_fail ? 1 : 0;
+    }
+    if (const char* n = getenv("XE_CG_GS")) { // these alone, with that many registers (0: all)
+        g_max_grfs = unsigned(std::atoi(n)), geometry(o, cbt);
+        std::printf("geometry test: %d checks, %d failures, %u programs, %u spilled\n", g_checks, g_fail, g_programs, g_spilled);
         return g_fail ? 1 : 0;
     }
     if (const char* n = getenv("XE_CG_FP64")) { // these alone

@@ -88,7 +88,7 @@ static bool diff_gs(const char* name, const Module& m, unsigned trials, const Ru
     std::vector<eu::Inst> insts(list.begin(), list.end());
     bool loops = false;
     for (const eu::Inst& i : list) loops |= i.op == eu::Op::kWhile;
-    if (!loops && !gfx7()) {
+    if (!loops && g_gen->verx10 >= 120) {
         ++g_hazard_checked;
         std::string why;
         const bool hz = hazard_check(list, why);
@@ -118,7 +118,7 @@ static bool diff_gs(const char* name, const Module& m, unsigned trials, const Ru
         hw.swap(), sm.cs = storage(m, mem), hw.swap();
         g_vec4 = vec4;
         const uint32_t lanes = vec4 ? (trial & 1 && prog.gs_dual ? 0xff : 0x0f) : trial & 1 ? 0xff : trial & 2 ? 0x6d : 0x01;
-        sm.dispatch = lanes, sm.gs = true, sm.gfx7 = vec4, sm.ivb = ivb(), sm.gs_inst = m.gs_invocations > 1, sm.tex = hw_tex, g_hw.rect = prog.rect_mask;
+        sm.dispatch = lanes, sm.gs = true, sm.gfx7 = vec4, sm.ivb = ivb(), sm.ver = mid(), sm.gs_inst = m.gs_invocations > 1, sm.tex = hw_tex, g_hw.rect = prog.rect_mask;
         for (uint32_t l = 0; l < 8; ++l) sm.set(0, l, 0x55aa0000u + l);
         sm.scratch_space(g_scratch[2], prog.scratch, 256, g_scratch[2].next_id());
         std::vector<uint32_t> in(ni * nv * 4 * 8);

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the shader compiler host test for Gfx6 and Gfx7.5, `xe-cg-test` has that of Gfx12 (needs objs/mesa-brw from tests/host/eu-test/mesa/build.sh)
+# Builds the shader compiler host test for Gfx6-11 (60, 70, 75, 80, 90, 110), `xe-cg-test` has that of Gfx12 (needs objs/mesa-brw from tests/host/eu-test/mesa/build.sh)
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 set -e
