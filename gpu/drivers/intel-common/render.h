@@ -459,6 +459,7 @@ bool emit_compute(Device& d, Batch& b, const ComputeSetup& s);
 // render_fmt.cc
 inline constexpr uint32_t kNoSurfaceFormat = 0xffff;
 uint32_t fmt_tex(gpu::pipe::PipeFmt f);
+uint32_t fmt_tex_bytes(uint32_t surface); // of an element (block) of a SURFACE_FORMAT fmt_tex() returns, 0: unknown
 uint32_t fmt_vtx(gpu::pipe::PipeFmt f);
 bool fmt_render(gpu::pipe::PipeFmt f);
 bool fmt_filter(gpu::pipe::PipeFmt f);
