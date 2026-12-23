@@ -206,8 +206,9 @@ constexpr uint16_t kPciVend3Com     = 0x10B7u;
 constexpr uint16_t kPciVendVia      = 0x1106u;
 constexpr uint16_t kPciVendAti      = 0x1002u;
 constexpr uint16_t kPciVendNvidia   = 0x10DEu;
-constexpr uint16_t kPciVendSgs      = 0x104Au; // SGS-Thomson, STG2000 (NV1)
+constexpr uint16_t kPciVendSgs      = 0x104Au; // SGS-Thomson, STG2000 (NV1), STG4000 (KYRO)
 constexpr uint16_t kPciDevNv1_0008 = 0x0008u, kPciDevNv1_0009 = 0x0009u; // NV1 / STG2000, driven on function 1
+constexpr uint16_t kPciDevStg4000 = 0x0010u; // STG4000 / STG4500: PowerVR KYRO and KYRO II
 constexpr uint16_t kPciVendNvidiaSgs = 0x12D2u; // NVIDIA and SGS-Thomson: RIVA 128 (0x0018) and 128ZX (0x0019)
 constexpr uint16_t kPciVendAmd      = 0x1022u;
 constexpr uint16_t kPciVendAli      = 0x10B9u;
@@ -233,6 +234,10 @@ constexpr uint16_t kPciVend3dlabs   = 0x3D3Du;
 constexpr uint16_t kPciVendHp       = 0x103Cu;
 constexpr uint16_t kPciDevHpVisfx   = 0x1008u; // HP VISUALIZE-FX5/FX10
 constexpr uint16_t kPciVendDec      = 0x1011u; // Digital Equipment Corporation
+constexpr uint16_t kPciDevDec21040  = 0x0002u; // DECchip 21040 Tulip
+constexpr uint16_t kPciDevDec21140  = 0x0009u; // DECchip 21140 FasterNet
+constexpr uint16_t kPciDevDec21041  = 0x0014u; // DECchip 21041 Tulip Pass 3
+constexpr uint16_t kPciDevDec21142  = 0x0019u; // DECchip 21142/21143 FasterNet
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
 
 // IEEE 1394 OHCI FireWire Controller PCI Device IDs

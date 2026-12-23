@@ -157,6 +157,8 @@ using ShEnv = usr::Vec<char>; // as in common/env_text.h
 #define SH_ARCH "alpha"
 #elif defined(__hppa__)
 #define SH_ARCH "hppa"
+#elif defined(__m68k__)
+#define SH_ARCH "m68k"
 #endif
 constexpr char kDefaultPath[] = "/bin:/ext2/bin:/boot:/nfs/" SH_ARCH "/bin:/nfs/bin";
 #undef SH_ARCH

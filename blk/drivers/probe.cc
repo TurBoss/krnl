@@ -145,6 +145,12 @@ bool probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
             else if (dev.kind == abi::kPlatformSdhci) (void)f.add(probe_sdhci_platform(ring, dev), kNoPci);
             else if (dev.kind == abi::kPlatformDwMmc) (void)f.add(probe_dw_mmc(ring, dev), kNoPci);
             else if (dev.kind == abi::kPlatformEspScsi) (void)f.add(scsi::probe_esp_platform(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformPdmEsp) (void)f.add(scsi::probe_pdm_esp(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformPerformaEsp) (void)f.add(scsi::probe_performa_esp(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformNextEsp) (void)f.add(scsi::probe_next_esp(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformM2Scsi) (void)f.add(scsi::probe_m2_scsi(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformX68kSpc) (void)f.add(scsi::probe_x68k_spc(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformF108Ata) (void)f.add(probe_f108_ata(ring, dev), kNoPci);
             return true;
         });
         // 0. Prefer a standalone isolated raw-block driver server (/dev/rawblk0) if present.

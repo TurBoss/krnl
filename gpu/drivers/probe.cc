@@ -63,6 +63,7 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     {abi::kPciVendNvidia, abi::kPciDevNv1_0009, probe_nv_nv1_pci},
     {abi::kPciVendSgs, abi::kPciDevNv1_0008, probe_nv_nv1_pci},
     {abi::kPciVendSgs, abi::kPciDevNv1_0009, probe_nv_nv1_pci},
+    {abi::kPciVendSgs, abi::kPciDevStg4000, probe_powervr_kyro_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParhelia512, probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParhelia8x,  probe_matrox_parhelia_pci},
     {abi::kPciVendMatrox, abi::kPciDevMatroxParheliaLx,  probe_matrox_parhelia_pci},
@@ -346,6 +347,7 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     if (probe == probe_amd_juniper_pci) q.aux[1] = 1u; // BAR0 VRAM only. BAR2 holds device registers.
     if (probe == probe_3dfx_voodoo_pci) q.aux[1] = 1u << 1; // BAR0 registers, BAR1 the frame buffer with the ring
     if (probe == probe_nv_nv1_pci) q.aux[1] = 0u; // NV1 BAR0: registers, channel FIFO and VRAM in one, uncached
+    if (probe == probe_powervr_kyro_pci) q.aux[1] = 1u; // KYRO BAR0 VRAM, BAR1 registers
     const auto pid = static_cast<uint32_t>(usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 108)));
     // Fails when another process drives the function. Its owner keeps bus mastering when an earlier driver ends late.
     if (usr::pci_bind(ring, ln, "gpu-srv", pid) < 0) return nullptr;
@@ -411,6 +413,10 @@ FbDev* probe_display(abi::IoRing& ring) {
             else if (dev.kind == abi::kPlatformSunxiDe2) plat = probe_sunxi_de2(ring, dev);
             else if (dev.kind == abi::kPlatformRkVop) plat = probe_rk_vop(ring, dev);
             else if (dev.kind == abi::kPlatformSunFfb) plat = probe_sun_ffb(ring, dev);
+            else if (dev.kind == abi::kPlatformPdmFb) plat = probe_pdm_fb(ring, dev);
+            else if (dev.kind == abi::kPlatformValkyrieFb) plat = probe_valkyrie_fb(ring, dev);
+            else if (dev.kind == abi::kPlatformNextFb) plat = probe_next_fb(ring, dev);
+            else if (dev.kind == abi::kPlatformX68kFb) plat = probe_x68k_fb(ring, dev);
             else if (dev.kind == abi::kPlatformSgiOdyssey) plat = probe_sgi_vpro(ring, dev);
             else if (dev.kind == abi::kPlatformSgiImpact) plat = probe_sgi_impact(ring, dev);
             return plat == nullptr;

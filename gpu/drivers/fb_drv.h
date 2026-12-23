@@ -522,6 +522,10 @@ FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sunxi_de2(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_rk_vop(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sun_ffb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_pdm_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_valkyrie_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_next_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_x68k_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sgi_vpro(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sgi_impact(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
@@ -535,6 +539,7 @@ FbDev* probe_3dlabs_wildcat_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo)
 FbDev* probe_rendition_verite_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_s3_virge_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_nv_nv1_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* probe_powervr_kyro_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_sis_315_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_3dlabs_permedia_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

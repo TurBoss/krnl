@@ -26,7 +26,13 @@ void vdso_update_fixed() {
     abi::VdsoClockData d{};
     d.magic = abi::kVdsoClockMagic;
     d.seq = s_odd;
+#if defined(__powerpc__) && !defined(__powerpc64__)
+    uint32_t pvr = 0;
+    asm volatile("mfspr %0, 287" : "=r"(pvr));
+    d.tsc_mode = static_cast<uint32_t>((pvr >> 16) == 1u ? abi::VdsoTscMode::kPpc601Rtc : abi::VdsoTscMode::kArchCounter);
+#else
     d.tsc_mode = static_cast<uint32_t>(abi::VdsoTscMode::kArchCounter);
+#endif
     d.counter_retry_mask = g_boot->counter_retry_mask;
     d.ns_mult = g_vdso_ns_mult;
     d.ns_shift = g_vdso_ns_shift;

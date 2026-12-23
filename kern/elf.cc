@@ -513,6 +513,8 @@ constexpr uint16_t host_elf_machine() {
     return 0x9026u; // EM_ALPHA (unofficial GNU/Linux Alpha e_machine)
 #elif defined(__hppa__)
     return 15u;     // EM_PARISC
+#elif defined(__m68k__)
+    return 4u;      // EM_68K
 #else
     return 0u;
 #endif
