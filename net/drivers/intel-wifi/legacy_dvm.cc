@@ -35,6 +35,7 @@ constexpr uint8_t kCmdBtConfig           = 0x9Bu; // REPLY_BT_CONFIG / C_BT_CONF
 constexpr uint8_t kCmdStatisticsNotif    = 0x9Du; // STATISTICS_NOTIFICATION / N_STATS
 constexpr uint8_t kCmdCardStateNotif     = 0xA1u; // CARD_STATE_NOTIFICATION / N_CARD_STATE
 constexpr uint8_t kCmdMissedBeacons      = 0xA2u; // MISSED_BEACONS_NOTIFICATION
+constexpr uint8_t kCmdSensitivity        = 0xA8u; // SENSITIVITY_CMD / C_SENSITIVITY (4965/DVM)
 constexpr uint8_t kCmdPhyCalib           = 0xB0u; // REPLY_PHY_CALIBRATION_CMD (4965/DVM)
 constexpr uint8_t kCmdRxPhy              = 0xC0u; // REPLY_RX_PHY_CMD / N_RX_PHY (4965/DVM)
 constexpr uint8_t kCmdRxMpdu             = 0xC1u; // REPLY_RX_MPDU_CMD / N_RX_MPDU (4965/DVM)
@@ -79,15 +80,43 @@ constexpr uint16_t kRxonRxChainMimoCntPos    = 12u;
 
 // TX flags (REPLY_TX)
 constexpr uint32_t kTxCmdFlgAck          = 1u << 3;
+constexpr uint32_t kTxCmdFlgStaRate      = 1u << 4; // TX_CMD_FLG_STA_RATE_MSK (4965/DVM)
 constexpr uint32_t kTxCmdFlgSeqCtl       = 1u << 13;
 constexpr uint32_t kTxCmdFlgMoreFrag     = 1u << 14;
 constexpr uint32_t kTxCmdFlgMhPad        = 1u << 20;
 
-// Rate PLCP & rate_n_flags bits
-constexpr uint8_t  kRate1mPlcp           = 10u; // 1 Mbps CCK
-constexpr uint8_t  kRate6mPlcp           = 13u; // 6 Mbps OFDM (0x0D)
+// Rate PLCP & rate_n_flags bits (verified against Linux dvm/commands.h & iwlegacy/commands.h)
+constexpr uint8_t  kRate1mPlcp           = 10u;   // 1 Mbps CCK
+constexpr uint8_t  kRate2mPlcp           = 20u;   // 2 Mbps CCK
+constexpr uint8_t  kRate5mPlcp           = 55u;   // 5.5 Mbps CCK
+constexpr uint8_t  kRate11mPlcp          = 110u;  // 11 Mbps CCK
+constexpr uint8_t  kRate6mPlcp           = 0x0Du; // 6 Mbps OFDM
+constexpr uint8_t  kRate9mPlcp           = 0x0Fu; // 9 Mbps OFDM
+constexpr uint8_t  kRate12mPlcp          = 0x05u; // 12 Mbps OFDM
+constexpr uint8_t  kRate18mPlcp          = 0x07u; // 18 Mbps OFDM
+constexpr uint8_t  kRate24mPlcp          = 0x09u; // 24 Mbps OFDM
+constexpr uint8_t  kRate36mPlcp          = 0x0Bu; // 36 Mbps OFDM
+constexpr uint8_t  kRate48mPlcp          = 0x01u; // 48 Mbps OFDM
+constexpr uint8_t  kRate54mPlcp          = 0x03u; // 54 Mbps OFDM
 constexpr uint32_t kRateMcsCckMsk        = 1u << 9;
 constexpr uint32_t kRateMcsAntPos        = 14u;
+
+// Sensitivity table indices & control (4965 & DVM, Linux HD_*_INDEX)
+constexpr uint16_t kSensitivityCtrlWorkTable       = 1u;
+constexpr uint32_t kTlvEnhanceSensTbl              = 14u;
+constexpr size_t   kHdTableSize                    = 11u;
+constexpr size_t   kEnhanceHdTableSize             = 23u;
+constexpr size_t   kHdMinEnergyCckDetIdx           = 0u;
+constexpr size_t   kHdMinEnergyOfdmDetIdx          = 1u;
+constexpr size_t   kHdAutoCorr32X1ThAddMinIdx      = 2u;
+constexpr size_t   kHdAutoCorr32X1ThAddMinMrcIdx   = 3u;
+constexpr size_t   kHdAutoCorr40X4ThAddMinMrcIdx   = 4u;
+constexpr size_t   kHdAutoCorr32X4ThAddMinIdx      = 5u;
+constexpr size_t   kHdAutoCorr32X4ThAddMinMrcIdx   = 6u;
+constexpr size_t   kHdBarkerCorrThAddMinIdx        = 7u;
+constexpr size_t   kHdBarkerCorrThAddMinMrcIdx     = 8u;
+constexpr size_t   kHdAutoCorr40X4ThAddMinIdx      = 9u;
+constexpr size_t   kHdOfdmEnergyThInIdx            = 10u;
 
 // RX status flags (trailing 4-byte status word)
 constexpr uint32_t kRxResStatusNoCrc32Err    = 1u << 0;
@@ -548,6 +577,19 @@ struct __attribute__((packed)) IwlLedCmd {
 };
 static_assert(sizeof(IwlLedCmd) == 8);
 
+// RX Sensitivity commands (4965 & DVM: legacy 11-entry and DVM enhanced 23-entry)
+struct __attribute__((packed)) IwlSensitivityCmd {
+    uint16_t control;
+    uint16_t table[kHdTableSize];
+};
+static_assert(sizeof(IwlSensitivityCmd) == 24);
+
+struct __attribute__((packed)) IwlEnhanceSensitivityCmd {
+    uint16_t control;
+    uint16_t enhance_table[kEnhanceHdTableSize];
+};
+static_assert(sizeof(IwlEnhanceSensitivityCmd) == 48);
+
 // =========================================================================
 // Unified 3945 / 4965 / DVM Device State
 // =========================================================================
@@ -567,6 +609,7 @@ struct LegacyDvmDev {
     uint8_t  mac[6]{};
     uint8_t  cur_bssid[6]{};
     bool     has_bssid = false;
+    bool     associated = false;
     uint16_t cur_freq_mhz = 2412u;
     bool     promisc_mgmt = true;
     bool     radio_on = true;
@@ -747,6 +790,7 @@ void handle_notif(LegacyDvmDev* d, const RxPacket& pkt) {
         break;
     }
     case kCmdTx: {
+        d->trans.reclaim_tx(1u, pkt.seq);
         if (pkt.payload) {
             uint32_t st = 0;
             if (d->chip->family == Family::kIwl3945 && pkt.payload_len >= 12u) {
@@ -894,31 +938,164 @@ bool send_rxon_timing(LegacyDvmDev* d) {
     return d->trans.send_cmd(make_cmd_id(0, kCmdRxonTiming), &cmd, sizeof(cmd));
 }
 
+bool fw_has_enhance_sens_tbl(const FwImage& fw) {
+    if (!fw.is_tlv || fw.raw.size() < 88u) return false;
+    const auto* buf = reinterpret_cast<const uint8_t*>(fw.raw.data());
+    const size_t size = fw.raw.size();
+    if (abi::rd_le32(buf + 0u) != 0u || abi::rd_le32(buf + 4u) != kIwlTlvMagic) return false;
+
+    size_t pos = 88u;
+    while (size - pos >= 8u) {
+        const uint32_t tlv_type = abi::rd_le32(buf + pos);
+        const uint32_t tlv_len  = abi::rd_le32(buf + pos + 4u);
+        const size_t   data_pos = pos + 8u;
+        if (tlv_len > size - data_pos) return false;
+        const size_t pad = (4u - (tlv_len & 3u)) & 3u;
+        if (pad > (size - data_pos) - tlv_len) return false;
+        if (tlv_type == kTlvEnhanceSensTbl && tlv_len == 0u) return true;
+        pos = data_pos + tlv_len + pad;
+    }
+    return false;
+}
+
+bool is_dvm_hd_v2(uint16_t dev_id) {
+    return dev_id == 0x0887u || dev_id == 0x0888u || // Centrino 2230 (2030)
+           dev_id == 0x0890u || dev_id == 0x0891u || // Centrino 2200 (2000)
+           dev_id == 0x0892u || dev_id == 0x0893u || // Centrino 135
+           dev_id == 0x0894u || dev_id == 0x0895u;   // Centrino 105
+}
+
+void build_legacy_sensitivity_tbl(uint16_t tbl[kHdTableSize]) {
+    tbl[kHdMinEnergyCckDetIdx]         = abi::cpu_to_le16(100u); // nrg_th_cck
+    tbl[kHdMinEnergyOfdmDetIdx]        = abi::cpu_to_le16(100u); // nrg_th_ofdm
+    tbl[kHdAutoCorr32X1ThAddMinIdx]    = abi::cpu_to_le16(105u); // auto_corr_ofdm_x1
+    tbl[kHdAutoCorr32X1ThAddMinMrcIdx] = abi::cpu_to_le16(220u); // auto_corr_ofdm_mrc_x1
+    tbl[kHdAutoCorr40X4ThAddMinMrcIdx] = abi::cpu_to_le16(200u); // auto_corr_cck_mrc
+    tbl[kHdAutoCorr32X4ThAddMinIdx]    = abi::cpu_to_le16(85u);  // auto_corr_ofdm
+    tbl[kHdAutoCorr32X4ThAddMinMrcIdx] = abi::cpu_to_le16(170u); // auto_corr_ofdm_mrc
+    tbl[kHdBarkerCorrThAddMinIdx]      = abi::cpu_to_le16(190u); // barker_corr_th_min
+    tbl[kHdBarkerCorrThAddMinMrcIdx]   = abi::cpu_to_le16(390u); // barker_corr_th_min_mrc
+    tbl[kHdAutoCorr40X4ThAddMinIdx]    = abi::cpu_to_le16(125u); // auto_corr_cck
+    tbl[kHdOfdmEnergyThInIdx]          = abi::cpu_to_le16(62u);  // nrg_th_cca
+}
+
+bool send_sensitivity_init(LegacyDvmDev* d) {
+    if (d->chip->family == Family::kIwl3945) return true;
+
+    uint16_t base_tbl[kHdTableSize]{};
+    build_legacy_sensitivity_tbl(base_tbl);
+
+    if (d->chip->family == Family::kDvm && fw_has_enhance_sens_tbl(d->fw)) {
+        IwlEnhanceSensitivityCmd cmd{};
+        cmd.control = abi::cpu_to_le16(kSensitivityCtrlWorkTable);
+        __builtin_memcpy(cmd.enhance_table, base_tbl, sizeof(base_tbl));
+
+        if (is_dvm_hd_v2(d->chip->device_id)) {
+            cmd.enhance_table[11] = abi::cpu_to_le16(1u);   // HD_INA_NON_SQUARE_DET_OFDM_DATA_V2
+            cmd.enhance_table[12] = abi::cpu_to_le16(1u);   // HD_INA_NON_SQUARE_DET_CCK_DATA_V2
+            cmd.enhance_table[13] = abi::cpu_to_le16(1u);   // HD_CORR_11_INSTEAD_OF_CORR_9_EN_DATA_V2
+            cmd.enhance_table[14] = abi::cpu_to_le16(600u); // HD_OFDM_NON_SQUARE_DET_SLOPE_MRC_DATA_V2
+            cmd.enhance_table[15] = abi::cpu_to_le16(40u);  // HD_OFDM_NON_SQUARE_DET_INTERCEPT_MRC_DATA_V2
+            cmd.enhance_table[16] = abi::cpu_to_le16(486u); // HD_OFDM_NON_SQUARE_DET_SLOPE_DATA_V2
+            cmd.enhance_table[17] = abi::cpu_to_le16(45u);  // HD_OFDM_NON_SQUARE_DET_INTERCEPT_DATA_V2
+            cmd.enhance_table[18] = abi::cpu_to_le16(853u); // HD_CCK_NON_SQUARE_DET_SLOPE_MRC_DATA_V2
+            cmd.enhance_table[19] = abi::cpu_to_le16(60u);  // HD_CCK_NON_SQUARE_DET_INTERCEPT_MRC_DATA_V2
+            cmd.enhance_table[20] = abi::cpu_to_le16(476u); // HD_CCK_NON_SQUARE_DET_SLOPE_DATA_V2
+            cmd.enhance_table[21] = abi::cpu_to_le16(99u);  // HD_CCK_NON_SQUARE_DET_INTERCEPT_DATA_V2
+        } else {
+            cmd.enhance_table[11] = abi::cpu_to_le16(0u);   // HD_INA_NON_SQUARE_DET_OFDM_DATA_V1
+            cmd.enhance_table[12] = abi::cpu_to_le16(0u);   // HD_INA_NON_SQUARE_DET_CCK_DATA_V1
+            cmd.enhance_table[13] = abi::cpu_to_le16(0u);   // HD_CORR_11_INSTEAD_OF_CORR_9_EN_DATA_V1
+            cmd.enhance_table[14] = abi::cpu_to_le16(668u); // HD_OFDM_NON_SQUARE_DET_SLOPE_MRC_DATA_V1
+            cmd.enhance_table[15] = abi::cpu_to_le16(4u);   // HD_OFDM_NON_SQUARE_DET_INTERCEPT_MRC_DATA_V1
+            cmd.enhance_table[16] = abi::cpu_to_le16(486u); // HD_OFDM_NON_SQUARE_DET_SLOPE_DATA_V1
+            cmd.enhance_table[17] = abi::cpu_to_le16(37u);  // HD_OFDM_NON_SQUARE_DET_INTERCEPT_DATA_V1
+            cmd.enhance_table[18] = abi::cpu_to_le16(853u); // HD_CCK_NON_SQUARE_DET_SLOPE_MRC_DATA_V1
+            cmd.enhance_table[19] = abi::cpu_to_le16(4u);   // HD_CCK_NON_SQUARE_DET_INTERCEPT_MRC_DATA_V1
+            cmd.enhance_table[20] = abi::cpu_to_le16(476u); // HD_CCK_NON_SQUARE_DET_SLOPE_DATA_V1
+            cmd.enhance_table[21] = abi::cpu_to_le16(99u);  // HD_CCK_NON_SQUARE_DET_INTERCEPT_DATA_V1
+        }
+        cmd.enhance_table[22] = 0u;
+        return d->trans.send_cmd(make_cmd_id(0, kCmdSensitivity), &cmd, sizeof(cmd));
+    }
+
+    IwlSensitivityCmd cmd{};
+    cmd.control = abi::cpu_to_le16(kSensitivityCtrlWorkTable);
+    __builtin_memcpy(cmd.table, base_tbl, sizeof(base_tbl));
+    return d->trans.send_cmd(make_cmd_id(0, kCmdSensitivity), &cmd, sizeof(cmd));
+}
+
 bool send_link_quality(LegacyDvmDev* d, uint8_t sta_id) {
     if (d->chip->family == Family::kIwl3945) return true;
 
     const bool is_24g = d->cur_freq_mhz < 4800u;
-    const uint8_t ant1 = first_antenna_bit(d->valid_tx_ant);
-    uint32_t rate_flags = static_cast<uint32_t>(ant1) << kRateMcsAntPos;
-    uint8_t plcp = kRate6mPlcp;
-    if (is_24g) {
-        plcp = kRate1mPlcp;
-        rate_flags |= kRateMcsCckMsk;
-    }
+    const uint8_t valid_ant = d->valid_tx_ant ? d->valid_tx_ant : 0x01u;
+    const uint8_t ant1 = first_antenna_bit(valid_ant);
+
+    // Collect valid single-TX antennas so retries alternate antennas across rs_table[].
+    uint8_t ants[3]{};
+    uint8_t ant_cnt = 0u;
+    if (valid_ant & 0x01u) ants[ant_cnt++] = 0x01u;
+    if (valid_ant & 0x02u) ants[ant_cnt++] = 0x02u;
+    if (valid_ant & 0x04u) ants[ant_cnt++] = 0x04u;
+    if (ant_cnt == 0u) ants[ant_cnt++] = 0x01u;
+
+    uint8_t dual = static_cast<uint8_t>(valid_ant & ~ant1);
+    if (!dual) dual = 0x03u;
+    else if (popcount_ant(valid_ant) == 2u) dual = valid_ant;
 
     IwlLinkQualityCmd lq{};
     lq.sta_id = sta_id;
+    lq.general_params.flags = 0u;
+    lq.general_params.mimo_delimiter = 0u;
     lq.general_params.single_stream_ant_msk = ant1;
-    uint8_t dual = static_cast<uint8_t>(d->valid_tx_ant & ~ant1);
-    if (!dual) dual = 0x03u;
-    else if (popcount_ant(d->valid_tx_ant) == 2u) dual = d->valid_tx_ant;
     lq.general_params.dual_stream_ant_msk = dual;
     lq.agg_params.agg_time_limit = abi::cpu_to_le16(4000u);
     lq.agg_params.agg_dis_start_th = 3u;
     lq.agg_params.agg_frame_cnt_limit = 1u; // no aggregation
 
-    const uint32_t rnf = abi::cpu_to_le32(static_cast<uint32_t>(plcp) | rate_flags);
-    for (size_t i = 0; i < 16; ++i) lq.rs_table[i] = rnf;
+    // 2.4 GHz descending fallback: 54->48->36->24->18->12->11->5.5->2->1 Mbps
+    static constexpr uint32_t kRates24g[10] = {
+        kRate54mPlcp,
+        kRate48mPlcp,
+        kRate36mPlcp,
+        kRate24mPlcp,
+        kRate18mPlcp,
+        kRate12mPlcp,
+        static_cast<uint32_t>(kRate11mPlcp) | kRateMcsCckMsk,
+        static_cast<uint32_t>(kRate5mPlcp)  | kRateMcsCckMsk,
+        static_cast<uint32_t>(kRate2mPlcp)  | kRateMcsCckMsk,
+        static_cast<uint32_t>(kRate1mPlcp)  | kRateMcsCckMsk,
+    };
+    // 5 GHz descending fallback: 54->48->36->24->18->12->9->6 Mbps
+    static constexpr uint32_t kRates5g[8] = {
+        kRate54mPlcp,
+        kRate48mPlcp,
+        kRate36mPlcp,
+        kRate24mPlcp,
+        kRate18mPlcp,
+        kRate12mPlcp,
+        kRate9mPlcp,
+        kRate6mPlcp,
+    };
+
+    const bool is_bcast = (sta_id == d->bcast_sta_id);
+    const uint32_t basic_rate = is_24g
+                                    ? (static_cast<uint32_t>(kRate1mPlcp) | kRateMcsCckMsk)
+                                    : static_cast<uint32_t>(kRate6mPlcp);
+
+    for (size_t i = 0; i < 16u; ++i) {
+        uint32_t base_rnf = basic_rate;
+        if (!is_bcast) {
+            if (is_24g) {
+                base_rnf = kRates24g[(i < 10u) ? i : 9u];
+            } else {
+                base_rnf = kRates5g[(i < 8u) ? i : 7u];
+            }
+        }
+        const uint32_t ant_flags = static_cast<uint32_t>(ants[i % ant_cnt]) << kRateMcsAntPos;
+        lq.rs_table[i] = abi::cpu_to_le32(base_rnf | ant_flags);
+    }
 
     return d->trans.send_cmd(make_cmd_id(0, kCmdTxLinkQuality), &lq, sizeof(lq));
 }
@@ -1031,10 +1208,14 @@ bool commit_rxon(LegacyDvmDev* d) {
     // Step 3: Program QoS EDCA parameters.
     (void)send_qos_params(d);
 
-    // Step 4: If targeting a specific AP BSSID, send RXON_TIMING then associated RXON.
-    if (d->has_bssid) {
+    // Step 4: If associated with a specific AP BSSID, send RXON_TIMING, commit associated RXON,
+    //         and refresh the AP station's multi-rate Link Quality table.
+    if (d->associated && d->has_bssid) {
         (void)send_rxon_timing(d);
         (void)send_rxon_cmd(d, true);
+        if (d->ap_sta_added) {
+            (void)send_link_quality(d, kApStaId);
+        }
     }
 
     // Step 5: RXON wipes internal TX power table — always restore TX power afterward.
@@ -1126,6 +1307,7 @@ bool boot_firmware(LegacyDvmDev* d) {
     (void)send_power_table_cam(d);
     (void)send_led_state(d, true);
     (void)commit_rxon(d);
+    (void)send_sensitivity_init(d);
     return true;
 }
 
@@ -1147,14 +1329,22 @@ void iwl_set_bssid(void* ctx, const uint8_t bssid[6]) {
     if (!d) return;
     const bool valid = bssid && is_valid_unicast_bssid(bssid);
     if (valid == d->has_bssid && (!valid || __builtin_memcmp(d->cur_bssid, bssid, 6) == 0)) {
+        if (!valid && d->associated) {
+            d->associated = false;
+            if (d->radio_on && !d->trans.rf_killed && d->trans.fw_alive) {
+                (void)commit_rxon(d);
+            }
+        }
         return;
     }
     if (valid) {
         __builtin_memcpy(d->cur_bssid, bssid, 6);
         d->has_bssid = true;
+        d->associated = false;
     } else {
         __builtin_memset(d->cur_bssid, 0, 6);
         d->has_bssid = false;
+        d->associated = false;
     }
     if (d->radio_on && !d->trans.rf_killed && d->trans.fw_alive) {
         (void)commit_rxon(d);
@@ -1163,8 +1353,11 @@ void iwl_set_bssid(void* ctx, const uint8_t bssid[6]) {
 
 void iwl_set_filter(void* ctx, bool promisc_mgmt) {
     auto* d = static_cast<LegacyDvmDev*>(ctx);
-    if (!d || d->promisc_mgmt == promisc_mgmt) return;
+    if (!d) return;
+    const bool want_assoc = !promisc_mgmt && d->has_bssid;
+    if (d->promisc_mgmt == promisc_mgmt && d->associated == want_assoc) return;
     d->promisc_mgmt = promisc_mgmt;
+    d->associated = want_assoc;
     if (d->radio_on && !d->trans.rf_killed && d->trans.fw_alive) {
         (void)commit_rxon(d);
     }
@@ -1194,11 +1387,14 @@ bool iwl_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
     if (!frame || len < 16u || len > 2346u) return false;
 
     const uint16_t fc = abi::rd_le16(frame);
+    const bool is_data = (fc & wifi::kFcTypeMask) == wifi::kFcTypeData;
     const bool is_mcast = (frame[4] & 1u) != 0u;
     const bool is_24g = d->cur_freq_mhz < 4800u;
     const uint8_t sta_id = (is_mgmt || is_mcast || !d->has_bssid || !d->ap_sta_added)
                                ? d->bcast_sta_id
                                : kApStaId;
+    const bool is_assoc_ucast_data =
+        !is_mgmt && is_data && !is_mcast && d->associated && d->has_bssid && d->ap_sta_added;
 
     uint32_t tx_flags = kTxCmdFlgSeqCtl;
     if (!is_mcast) tx_flags |= kTxCmdFlgAck;
@@ -1225,7 +1421,7 @@ bool iwl_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
         tx.len = abi::cpu_to_le16(static_cast<uint16_t>(len));
         tx.next_frame_len = 0;
         tx.tx_flags = abi::cpu_to_le32(tx_flags);
-        tx.rate = is_24g ? kRate1mPlcp : kRate6mPlcp;
+        tx.rate = is_assoc_ucast_data ? kRate24mPlcp : (is_24g ? kRate1mPlcp : kRate6mPlcp);
         tx.sta_id = sta_id;
         tx.tid_tspec = 0;
         tx.sec_ctl = 0; // WifiSta handles WEP/TKIP/CCMP in software
@@ -1238,6 +1434,10 @@ bool iwl_tx_80211(void* ctx, const uint8_t* frame, size_t len, bool is_mgmt) {
         tx.driver_txop = 0;
         ok = d->trans.send_tx_frame(&tx, sizeof(tx), tx_frame, tx_frame_len);
     } else {
+        if (is_assoc_ucast_data) {
+            // Let firmware walk the AP station's multi-rate LQ fallback table (up to 54 Mbps).
+            tx_flags |= kTxCmdFlgStaRate;
+        }
         const uint8_t ant1 = first_antenna_bit(d->valid_tx_ant);
         uint32_t rnf = (static_cast<uint32_t>(ant1) << kRateMcsAntPos);
         if (is_24g) {
@@ -1531,7 +1731,7 @@ NicDev* probe_legacy_dvm(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const 
     }
     __builtin_memcpy(d->trans.mac, d->mac, 6);
 
-    if (!load_iwl_firmware(ring, chip, d->fw)) {
+    if (!load_iwl_firmware(ring, chip, d->fw, d->trans.hw_rev, d->trans.hw_rf_id)) {
         usr::KlogLine(ring).s("iwl: ").s(chip.name).s(" firmware load failed");
         d->trans.apm_stop();
         d->~LegacyDvmDev();

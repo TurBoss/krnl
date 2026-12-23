@@ -78,6 +78,16 @@ size_t cstr_copy(char* dst, size_t cap, const char* src) {
     return n;
 }
 
+bool cstr_eq(const char* a, const char* b) {
+    if (a == b) return true;
+    if (!a || !b) return false;
+    while (*a != '\0' && *a == *b) {
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
 size_t cstr_append(char* dst, size_t cap, size_t pos, const char* src) {
     if (!dst || cap == 0u) return 0u;
     if (pos >= cap) pos = cap - 1u;
@@ -521,7 +531,63 @@ bool parse_iwl_firmware(FwImage& img) {
     return parse_legacy_firmware(img, buf, size);
 }
 
-bool load_iwl_firmware(abi::IoRing& ring, const ChipInfo& chip, FwImage& out) {
+namespace {
+
+bool try_load_with_prefix(abi::IoRing& ring, const ChipInfo& chip,
+                          const char* fw_prefix, const char* pnvm_prefix,
+                          FwImage& out) {
+    if (!fw_prefix || fw_prefix[0] == '\0') return false;
+
+    char name[96];
+    for (int api = static_cast<int>(chip.api_max); api >= static_cast<int>(chip.api_min); --api) {
+        const uint32_t uapi = static_cast<uint32_t>(api);
+
+        // Build "<fw_prefix><api>.ucode"
+        size_t p = cstr_copy(name, sizeof(name), fw_prefix);
+        p = cstr_append_u32(name, sizeof(name), p, uapi);
+        (void)cstr_append(name, sizeof(name), p, ".ucode");
+
+        bool loaded = load_fw_file(ring, name, out.raw);
+
+        // Linux 6.16+ MLD core-numbered fallback: "<fw_prefix>c<core>.ucode"
+        if (!loaded && chip.family == Family::kMld && uapi >= 100u) {
+            p = cstr_copy(name, sizeof(name), fw_prefix);
+            p = cstr_append(name, sizeof(name), p, "c");
+            p = cstr_append_u32(name, sizeof(name), p, uapi);
+            (void)cstr_append(name, sizeof(name), p, ".ucode");
+            loaded = load_fw_file(ring, name, out.raw);
+        }
+
+        if (!loaded) continue;
+
+        (void)cstr_copy(out.filename, sizeof(out.filename), name);
+        out.api_ver = uapi;
+
+        if (parse_iwl_firmware(out)) {
+            // Optional external PNVM image for Gen 3/4 (AX210/AX211/BE200/BE201/BE211)
+            if (pnvm_prefix && pnvm_prefix[0] != '\0') {
+                char pnvm_name[96];
+                size_t q = cstr_copy(pnvm_name, sizeof(pnvm_name), pnvm_prefix);
+                (void)cstr_append(pnvm_name, sizeof(pnvm_name), q, ".pnvm");
+                usr::Vec<char> ext_pnvm;
+                if (load_fw_file(ring, pnvm_name, ext_pnvm)) {
+                    out.pnvm_raw.swap(ext_pnvm);
+                }
+            }
+            return true;
+        }
+
+        out.reset();
+    }
+
+    out.reset();
+    return false;
+}
+
+} // namespace
+
+bool load_iwl_firmware(abi::IoRing& ring, const ChipInfo& chip, FwImage& out,
+                       uint32_t hw_rev, uint32_t hw_rf_id) {
     out.reset();
     if (!chip.fw_prefix || chip.fw_prefix[0] == '\0') return false;
 
@@ -538,50 +604,19 @@ bool load_iwl_firmware(abi::IoRing& ring, const ChipInfo& chip, FwImage& out) {
 
     if (chip.api_max < chip.api_min) return false;
 
-    char name[96];
-    for (int api = static_cast<int>(chip.api_max); api >= static_cast<int>(chip.api_min); --api) {
-        const uint32_t uapi = static_cast<uint32_t>(api);
-
-        // Build "<fw_prefix><api>.ucode"
-        size_t p = cstr_copy(name, sizeof(name), chip.fw_prefix);
-        p = cstr_append_u32(name, sizeof(name), p, uapi);
-        (void)cstr_append(name, sizeof(name), p, ".ucode");
-
-        bool loaded = load_fw_file(ring, name, out.raw);
-
-        // Linux 6.16+ MLD core-numbered fallback: "<fw_prefix>c<core>.ucode"
-        if (!loaded && chip.family == Family::kMld && uapi >= 100u) {
-            p = cstr_copy(name, sizeof(name), chip.fw_prefix);
-            p = cstr_append(name, sizeof(name), p, "c");
-            p = cstr_append_u32(name, sizeof(name), p, uapi);
-            (void)cstr_append(name, sizeof(name), p, ".ucode");
-            loaded = load_fw_file(ring, name, out.raw);
-        }
-
-        if (!loaded) continue;
-
-        (void)cstr_copy(out.filename, sizeof(out.filename), name);
-        out.api_ver = uapi;
-
-        if (parse_iwl_firmware(out)) {
-            // Optional external PNVM image for Gen 3/4 (AX210/AX211/BE200/BE201/BE211)
-            if (chip.pnvm_prefix && chip.pnvm_prefix[0] != '\0') {
-                char pnvm_name[96];
-                size_t q = cstr_copy(pnvm_name, sizeof(pnvm_name), chip.pnvm_prefix);
-                (void)cstr_append(pnvm_name, sizeof(pnvm_name), q, ".pnvm");
-                usr::Vec<char> ext_pnvm;
-                if (load_fw_file(ring, pnvm_name, ext_pnvm)) {
-                    out.pnvm_raw.swap(ext_pnvm);
-                }
-            }
+    char resolved_fw[64];
+    char resolved_pnvm[64];
+    if (resolve_fw_prefix(chip, hw_rev, hw_rf_id,
+                          resolved_fw, sizeof(resolved_fw),
+                          resolved_pnvm, sizeof(resolved_pnvm)) &&
+        !cstr_eq(resolved_fw, chip.fw_prefix)) {
+        const char* pnvm = (resolved_pnvm[0] != '\0') ? resolved_pnvm : nullptr;
+        if (try_load_with_prefix(ring, chip, resolved_fw, pnvm, out)) {
             return true;
         }
-
-        out.reset();
     }
 
-    out.reset();
-    return false;
+    return try_load_with_prefix(ring, chip, chip.fw_prefix, chip.pnvm_prefix, out);
 }
 
 } // namespace net::iwl

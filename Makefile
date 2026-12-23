@@ -100,6 +100,7 @@ else ifeq ($(ARCH),arm)
   USER_LD     := user/user32.ld
   RIVR_TARGET := arm-krnl
   QEMU        := qemu-system-arm
+  # Reaches only start.o, hal.o and boot_mods.o: code built for all ARM platforms must stay ARMv6K-safe
   ifeq ($(PLATFORM),tegra)
     HAL_PLATFORM_FLAGS += -march=armv7-a -mtune=cortex-a9
   endif

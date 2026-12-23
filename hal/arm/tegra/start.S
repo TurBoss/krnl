@@ -36,6 +36,7 @@ _start:
     mrc p15, 0, r0, c1, c0, 0
     bic r0, r0, #0x00000005     /* M=0, C=0 */
     bic r0, r0, #0x00001000     /* I=0 */
+    orr r0, r0, #0x00000020     /* CP15BEN: the ARMv6K kernel uses CP15 barriers */
     mcr p15, 0, r0, c1, c0, 0
     mov r0, #0
     mcr p15, 0, r0, c7, c5, 0   /* ICIALLU */
