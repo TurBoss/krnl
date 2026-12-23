@@ -8,6 +8,17 @@
 
 namespace fb::nv::gf100 {
 
+// One shared GPU VM: VRAM is mapped linearly (kind 0) at kVmBase and, for the BAR1-visible part, again through
+// the block-linear color and depth kinds so gpu-srv BOs can be used as textures, render targets and zeta.
+inline constexpr uint64_t kVmBlBase = 0x2000000000ull; // block-linear color alias (kind 0xfe) of BAR1
+inline constexpr uint64_t kVmZ16Base = 0x4000000000ull;
+inline constexpr uint64_t kVmZ24Base = 0x6000000000ull;
+inline constexpr uint64_t kVmZ32FBase = 0x8000000000ull;
+inline constexpr uint64_t kVmZ32S8Base = 0xa000000000ull;
+// storage kinds of envytools gf100_vm.xml (uncompressed), the same on GF100 and GK104
+inline constexpr uint32_t kKindPitch = 0x00, kKindZ16 = 0x01, kKindZ24S8 = 0x11, kKindZ32F = 0x7b, kKindZ32S8 = 0xc3,
+                          kKindBlColor = 0xfe;
+
 // 128 KiB big pages (0x100c80 bit 0 clear): one PDE spans 128 MiB through a 1024-entry LPT (envytools gf100_vm.xml).
 inline constexpr uint64_t kBigPage = 128 * 1024;
 inline constexpr uint64_t kPdeSpan = 128ull << 20;

@@ -2421,25 +2421,29 @@ GPU_CORE_OBJS := \
 	$(USER_DIR)/gpu_sw_rast.o \
 	$(USER_DIR)/gpu_prim_aa.o
 
-# Code shared by the NVIDIA Tesla, Fermi and Kepler drivers: VBIOS, init scripts, PLLs, DDC, the EVO display and GF100 VM.
-NVC_SRCS := bios init pll ddc disp vm_gf100
+# Code shared by the NVIDIA Tesla, Fermi and Kepler drivers: VBIOS, init scripts, PLLs, DDC/AUX, the NV50 and GF119 EVO
+# displays, GF100 VM and PGRAPH helpers.
+NVC_SRCS := bios init pll ddc disp vm_gf100 gr_gf100 dpaux disp_gf119 disp_gf119_dp
 NVC_OBJS := $(patsubst %,$(USER_DIR)/fb_nvc_%.o,$(NVC_SRCS))
-NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/drivers/nv-common/bios.h gpu/drivers/nv-common/vm_gf100.h \
-	gpu/drivers/nv-common/g80_state.h gpu/drivers/nv-common/img_fmt.h \
+NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/drivers/nv-common/bios.h gpu/drivers/nv-common/vm_gf100.h gpu/drivers/nv-common/gr_gf100.h \
+	gpu/drivers/nv-common/g80_state.h gpu/drivers/nv-common/img_fmt.h gpu/drivers/nv-common/gf100_layout.h gpu/drivers/nv-common/gf100_3d.h gpu/drivers/nv-common/seg_ring.h \
 	gpu/drivers/nv-common/init.h gpu/drivers/nv-common/pll.h gpu/drivers/nv-common/ddc.h \
-	gpu/drivers/nv-common/disp.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) \
+	gpu/drivers/nv-common/disp.h gpu/drivers/nv-common/disp_gf119.h gpu/drivers/nv-common/dpaux.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) \
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h $(FB_DRV_H) $(ABI_HDRS)
 
 NVF_SRCS := driver vm fifo gr accel lost pipe compute prog sm20
 NVF_CG_SRCS := isel ra emit
 NVF_OBJS := $(patsubst %,$(USER_DIR)/fb_nvf_%.o,$(NVF_SRCS)) $(patsubst %,$(USER_DIR)/fb_nvf_cg_%.o,$(NVF_CG_SRCS))
-NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/pipe_int.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h gpu/drivers/nv-fermi/layout.h \
+NVF_HDRS := gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-fermi/cg/lir.h gpu/drivers/nv-kepler/cg/sm30.h gpu/drivers/nv-kepler/cg/kep_cg.h gpu/drivers/nv-fermi/nvf.h gpu/drivers/nv-fermi/accel.h gpu/drivers/nv-fermi/prog.h gpu/drivers/nv-fermi/pipe_int.h gpu/drivers/nv-fermi/sm20.h gpu/drivers/nv-fermi/gr_gf100_data.h gpu/drivers/nv-fermi/layout.h \
 	$(NVC_HDRS) user/common/ring_client.h user/common/shm_map.h
 
-NVK_SRCS := driver vm fifo ce
+NVK_SRCS := driver vm fifo ce gr grfw grload prog pipe compute
 NVK_OBJS := $(patsubst %,$(USER_DIR)/fb_nvk_%.o,$(NVK_SRCS))
-NVK_HDRS := gpu/drivers/nv-kepler/kep.h gpu/drivers/nv-common/pushbuf.h gpu/drivers/nv-common/fifo_fence.h $(NVC_HDRS) \
+NVK_HDRS := gpu/drivers/nv-kepler/kep.h gpu/drivers/nv-kepler/grfw.h gpu/drivers/nv-kepler/pipe.h gpu/drivers/nv-kepler/cg/kep_cg.h gpu/drivers/nv-common/pipe_query.h gpu/drivers/nv-fermi/cg/sm20_cg.h gpu/drivers/nv-common/pushbuf.h gpu/drivers/nv-common/fifo_fence.h $(NVC_HDRS) \
 	user/common/ring_client.h
+NVK_CG_SRCS := kep_cg sm35
+NVK_OBJS += $(patsubst %,$(USER_DIR)/fb_nvk_cg_%.o,$(NVK_CG_SRCS))
+NVK_CG_HDRS := gpu/drivers/nv-kepler/cg/kep_cg.h gpu/drivers/nv-kepler/cg/sm35.h $(NVF_HDRS)
 
 NVT_SRCS := driver vm fifo gr grctx grctx_gene accel accel3d pipe pipe_state pipe_blit compute
 NVT_CG_SRCS := $(basename $(notdir $(wildcard gpu/drivers/nv-tesla/cg/*.cc)))
@@ -2470,6 +2474,7 @@ RDNA_OBJS := $(patsubst %,$(USER_DIR)/fb_rdna_%.o,$(RDNA_SRCS))
 SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display impact_2d impact_mode impact_vfc impact_ddc impact_ge impact_ge_fw impact_3d impact_tex
 SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS))
 
+MALI_VALHALL_OBJS := $(patsubst %,$(USER_DIR)/fb_mali_valhall_%.o,driver device)
 SUN_FFB_OBJS := $(patsubst %,$(USER_DIR)/fb_sun_ffb_%.o,driver ffb_2d ffb_display ffb_3d ffb_fog afb)
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
@@ -2481,6 +2486,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_mali400.o \
 	$(USER_DIR)/fb_mali400_mali_render.o \
 	$(USER_DIR)/fb_mali_bifrost.o \
+	$(MALI_VALHALL_OBJS) \
 	$(USER_DIR)/fb_pvr_rogue.o \
 	$(USER_DIR)/fb_pvr_rogue_boot.o \
 	$(USER_DIR)/fb_pvr_rogue_rt.o \
@@ -2772,7 +2778,11 @@ $(USER_DIR)/fb_mali400_%.o: gpu/drivers/mali-400/%.cc $(MALI400_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_mali_bifrost.o: gpu/drivers/mali-bifrost/driver.cc gpu/drivers/mali-bifrost/bifrost_regs.h gpu/drivers/common/raster.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
+$(USER_DIR)/fb_mali_bifrost.o: gpu/drivers/mali-bifrost/driver.cc gpu/drivers/mali-bifrost/bifrost_regs.h $(wildcard gpu/drivers/mali-common/*.h) gpu/drivers/common/raster.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_mali_valhall_%.o: gpu/drivers/mali-valhall/%.cc $(wildcard gpu/drivers/mali-valhall/*.h) $(wildcard gpu/drivers/mali-common/*.h) gpu/drivers/common/firmware.h gpu/core/util/range_heap.h $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -3058,6 +3068,10 @@ $(USER_DIR)/fb_nvt_%.o: gpu/drivers/nv-tesla/%.cc $(NVT_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 $(USER_DIR)/fb_nvf_cg_%.o: gpu/drivers/nv-fermi/cg/%.cc $(NVF_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_nvk_cg_%.o: gpu/drivers/nv-kepler/cg/%.cc $(NVK_CG_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

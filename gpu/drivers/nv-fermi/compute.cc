@@ -50,62 +50,24 @@ void cp_setup(Device& d, Pb& pb) {
     pb.sq(kCp, cTscAddress, hi(tsc), lo(tsc), kTexEntries - 1);
 }
 
-// One grid launch per dispatch: c[0] carries the storage buffer table, c[b + 1] IR constant buffer b. The COMPUTE
-// constant buffer and texture bindings alias the 3D ones (Mesa), so the 3D shadows are dropped afterwards; the
-// launch ends with WAIT_FOR_IDLE so later 3D, copies and CPU reads see its writes.
-uint64_t img_va(const Device& d, const P::Image& im) {
-    return gpu_va(d, im.tex.target == abi::PipeTexTarget::kBuffer ? kVmBase : kVmBlBase, im.tex.mem);
-}
-
 // c[0] words a program reads: the driver words and the buffer table, then the info of its images
-uint32_t storage_aux_words(uint32_t nimg) { return (nimg ? kSm20ImgInfo + kSm20ImgInfoStride * nimg : kSm20BufInfo + 16 * kSm20MaxBufs) / 4; }
+uint32_t storage_aux_words(uint32_t nimg) { return nv::gf100::storage_aux_words(nimg, kSm20BufInfo, kSm20ImgInfo); }
 
 bool storage_aux(Device& d, const Program& p, const P::Mem* sbuf, uint32_t nsbuf, const ImgSlot* img, uint32_t nimg, uint32_t* aux) {
     static_assert(kSm20AuxBytes <= kCpAuxBytes && kSm20AuxBytes <= kAuxBytes);
-    if (p.sbuf_mask >> (nsbuf < kSm20MaxBufs ? nsbuf : kSm20MaxBufs)) return nv::no(d, "storage buffer binding");
-    for (uint32_t b = 0; b < kSm20MaxBufs; ++b) { // unbound ones have 0 bytes, so every access is dropped
-        uint32_t* w = aux + (kSm20BufInfo + 16 * b) / 4;
-        w[0] = w[1] = w[2] = w[3] = 0;
-        if (!(p.sbuf_mask >> b & 1) || !sbuf[b].size) continue;
-        const P::Mem& m = sbuf[b];
-        if (!in_fb(d, m, m.size)) return nv::no(d, "storage buffer outside VRAM", b);
-        const uint64_t va = gpu_va(d, kVmBase, m);
-        w[0] = lo(va), w[1] = static_cast<uint32_t>(va >> 32);
-        w[2] = static_cast<uint32_t>((m.size > 0xffffffffu ? 0xffffffffu : m.size) & ~3ull);
-    }
-    for (uint32_t k = 0; k < nimg; ++k) __builtin_memcpy(aux + (kSm20ImgInfo + kSm20ImgInfoStride * k) / 4, img[k].info, kSm20ImgInfoStride);
-    return true;
+    return nv::gf100::storage_aux(d, p.sbuf_mask, sbuf, nsbuf, img, nimg, kSm20BufInfo, kSm20ImgInfo, aux);
 }
 
-// Slots of the bound levels and the variant for their formats; the surface slot path cannot store formats
-// without an rt format, the global path (vertex shaders) converts every format itself
+// Vertex shaders take the global image path, fragment and compute shaders the IMAGE slots
 const Program* image_program(Device& d, const Program* p, const gpu::shader::Module& ir, const P::Image* bound, uint32_t units,
                              ImgSlot* img, uint32_t& nimg) {
-    nimg = 0;
-    if (!p->img_shell) return p;
-    Sm20Image key[32];
-    const bool global = p->stage == 0;
-    for (const gpu::shader::Image& im : ir.images) {
-        if (im.unit >= units) return nv::no(d, "image unit", im.unit), nullptr;
-        const P::Image& b = bound[im.unit];
-        if (!b.bound()) continue;
-        ImgSlot s;
-        if (!in_fb(d, b.tex.mem, b.tex.mem.size) || !img_slot(b, img_va(d, b), s))
-            return nv::no(d, "storage image", im.unit), nullptr;
-        if (im.writes && s.raw && !global) return nv::no(d, "storage image format without stores", nv::ev(b.tex.fmt)), nullptr;
-        key[im.unit] = s.key;
-    }
-    p = program_variant(d, *const_cast<Program*>(p), ir, key);
-    if (!p) return nv::no(d, "shader for the bound images"), nullptr;
-    for (uint32_t u = 0; u < 32; ++u) {
-        if (!(p->img_units >> u & 1)) continue;
-        if (key[u].fmt.bits[0]) img_slot(bound[u], img_va(d, bound[u]), img[nimg]);
-        else img[nimg].words[4] = 0x14000; // unbound, as Mesa nvc0_validate_suf
-        ++nimg;
-    }
-    return p;
+    return nv::gf100::image_program(d, p, ir, bound, units, p->stage == 0, img, nimg,
+                                    [&](Program& shell, const Sm20Image* key) { return program_variant(d, shell, ir, key); });
 }
 
+// One grid launch per dispatch: c[0] carries the storage buffer table, c[b + 1] IR constant buffer b. The COMPUTE
+// constant buffer and texture bindings alias the 3D ones (Mesa), so the 3D shadows are dropped afterwards; the
+// launch ends with WAIT_FOR_IDLE so later 3D, copies and CPU reads see its writes.
 bool pipe_dispatch(FbDev* self, P::State& st, const P::Dispatch& dp) {
     Device& d = dev(self);
     Accel& a = *d.accel;
