@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Build & run:
-//   g++ -std=c++20 -O2 -Wall -Wextra -Werror -I. -Inet scripts/test-bt.cc bt/core/*.cc bt/profiles/*.cc bt/drivers/btmtk.cc net/wifi/crypto.cc -o /tmp/test-bt && /tmp/test-bt
+//   mkdir -p objs && g++ -std=c++20 -O2 -Wall -Wextra -Werror -I. -Iinclude scripts/test-bt.cc bt/core/*.cc bt/profiles/*.cc bt/drivers/btmtk.cc -o objs/test-bt && objs/test-bt
 
 #include "bt/core/bt_types.h"
 #include "bt/core/gatt.h"

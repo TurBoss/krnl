@@ -1,10 +1,11 @@
-// BLAKE2s hash (RFC 7693), plain and keyed, with HMAC and HKDF on top of it
+// BLAKE2s hash (RFC 7693), plain and keyed, with HKDF on top of it
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
 #include "abi/endian.h"
+#include "hmac.h"
 #include "wipe.h"
 
 namespace crypto {
@@ -13,6 +14,8 @@ constexpr size_t kBlake2sHash = 32, kBlake2sBlock = 64;
 
 class Blake2s {
 public:
+    static constexpr size_t kHash = kBlake2sHash, kBlock = kBlake2sBlock;
+
     // `out` of 1 to 32 bytes; `key_len` of at most 32.
     explicit Blake2s(size_t out = kBlake2sHash, const uint8_t* key = nullptr, size_t key_len = 0) : out_(out) {
         for (size_t i = 0; i < 8; ++i) h_[i] = kIv[i];
@@ -83,28 +86,17 @@ private:
     size_t n_ = 0, out_;
 };
 
-// HMAC with a 32-byte key over two parts.
-inline void hmac_blake2s(uint8_t out[kBlake2sHash], const uint8_t key[kBlake2sHash], const void* a, size_t an, const void* b = nullptr, size_t bn = 0) {
-    uint8_t pad[kBlake2sBlock], inner[kBlake2sHash];
-    for (size_t i = 0; i < kBlake2sBlock; ++i) pad[i] = static_cast<uint8_t>((i < kBlake2sHash ? key[i] : 0) ^ 0x36u);
-    Blake2s().update(pad, sizeof(pad)).update(a, an).update(b, bn).final(inner);
-    for (uint8_t& x : pad) x ^= 0x36u ^ 0x5Cu;
-    Blake2s().update(pad, sizeof(pad)).update(inner, sizeof(inner)).final(out);
-    wipe(pad, sizeof(pad));
-    wipe(inner, sizeof(inner));
-}
-
 // HKDF of `input` with the chaining key `ck`, giving up to three keys; null for those not wanted. Outputs may alias `ck`.
 inline void hkdf_blake2s(const uint8_t ck[kBlake2sHash], const void* input, size_t len, uint8_t* k1, uint8_t* k2 = nullptr, uint8_t* k3 = nullptr) {
     uint8_t prk[kBlake2sHash], t[kBlake2sHash];
-    hmac_blake2s(prk, ck, input, len);
+    hmac<Blake2s>(prk, ck, kBlake2sHash, input, len);
     size_t have = 0;
     uint8_t n = 0;
     uint8_t* const keys[] = {k1, k2, k3};
     for (uint8_t* k : keys) {
         if (!k) break;
         ++n;
-        hmac_blake2s(t, prk, t, have, &n, 1);
+        Hmac<Blake2s>(prk, sizeof(prk)).update(t, have).update(&n, 1).final(t);
         have = sizeof(t);
         __builtin_memcpy(k, t, sizeof(t));
     }

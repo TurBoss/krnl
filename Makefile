@@ -1369,7 +1369,7 @@ NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h $(NET_WIFI_HDRS) $(USB_HDRS)
 	user/common/klog.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS) $(wildcard include/crypto/*.h)
 
-$(USER_DIR)/net_wifi_crypto.o: net/wifi/crypto.cc net/wifi/crypto.h include/abi/vdso.h
+$(USER_DIR)/net_wifi_crypto.o: net/wifi/crypto.cc net/wifi/crypto.h $(ABI_HDRS) $(wildcard include/crypto/*.h)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
@@ -2070,7 +2070,7 @@ $(USER_DIR)/btrfs-srv.elf: fs/btrfs-srv/main.cc fs/btrfs-srv/btrfs.h user/common
 	$(CXX) $(USER_CXXFLAGS) -c fs/btrfs-srv/main.cc -o $(USER_DIR)/btrfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/btrfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/smb-srv.elf: fs/smb-srv/main.cc user/common/mount_args.h user/common/open_files.h user/common/vec.h user/common/klog.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/smb-srv.elf: fs/smb-srv/main.cc $(wildcard include/crypto/*.h) user/common/mount_args.h user/common/open_files.h user/common/vec.h user/common/klog.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/smb-srv/main.cc -o $(USER_DIR)/smb-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/smb-srv.o $(USER_LIB)
@@ -2244,8 +2244,7 @@ BT_HDRS := \
 	bt/profiles/a2dp.h \
 	bt/drivers/btmtk.h \
 	bt/drivers/usb_hci.h \
-	bt/drivers/uart_hci.h \
-	net/wifi/crypto.h
+	bt/drivers/uart_hci.h
 
 BT_CORE_OBJS := \
 	$(USER_DIR)/bt_hci.o \
@@ -2264,16 +2263,15 @@ BT_DRV_OBJS := \
 	$(USER_DIR)/bt_btmtk.o \
 	$(USER_DIR)/bt_usb_hci.o \
 	$(USER_DIR)/bt_uart_hci.o \
-	$(USB_CLIENT_OBJS) \
-	$(USER_DIR)/net_wifi_crypto.o
+	$(USB_CLIENT_OBJS)
 
 $(filter-out $(USER_DIR)/bt_smp.o,$(BT_CORE_OBJS)): $(USER_DIR)/bt_%.o: bt/core/%.cc $(BT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -Inet -c $< -o $@
 
-$(USER_DIR)/bt_smp.o: bt/core/smp.cc $(BT_HDRS)
+$(USER_DIR)/bt_smp.o: bt/core/smp.cc $(BT_HDRS) $(ABI_HDRS) $(wildcard include/crypto/*.h)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Wno-unused-function -I. -Inet -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) -Wno-unused-function -I. -c $< -o $@
 
 $(BT_PROFILE_OBJS): $(USER_DIR)/bt_%.o: bt/profiles/%.cc $(BT_HDRS)
 	@mkdir -p $(dir $@)
