@@ -32,6 +32,16 @@ static Reg upper_half(Reg r) {
     return offset(r, (8 / w * r.vstride + 8 % w * r.hstride) * type_size(r.type));
 }
 
+// The two SIMD8 halves of a SIMD16 instruction, in the order of a compressed one
+static void push_halves(Vec<Inst>& out, Inst i) {
+    i.exec = 8;
+    out.push(i);
+    i.group = static_cast<uint8_t>(i.group + 8);
+    i.dst = offset(i.dst, 8u * i.dst.hstride * type_size(i.dst.type));
+    for (Reg& r : i.src) r = upper_half(r);
+    out.push(i);
+}
+
 // WaCMPInstFlagDepClearedEarly of Ivy Bridge (Mesa elk_fs.cpp:4515): a CMP that writes a GRF clears the flag dependency
 // early in SIMD16, so it runs as two halves. To the null register, it needs a dword type (elk_fs_generator.cpp:1716).
 static const char* split_cmp7(Vec<Inst>& prog) {
@@ -44,12 +54,29 @@ static const char* split_cmp7(Vec<Inst>& prog) {
             continue;
         }
         if (i.dst.indirect || i.src[0].indirect || i.src[1].indirect) return "indirect operands of a SIMD16 CMP";
-        i.exec = 8;
-        out.push(i);
-        i.group = static_cast<uint8_t>(i.group + 8);
-        i.dst = offset(i.dst, 8u * i.dst.hstride * type_size(i.dst.type));
-        for (Reg& r : i.src) r = upper_half(r);
-        out.push(i);
+        push_halves(out, i);
+    }
+    if (out.failed()) return "out of memory";
+    prog = static_cast<Vec<Inst>&&>(out);
+    return nullptr;
+}
+
+// Mixed HF/F float mode has no SIMD16 to a packed f16 destination, before Gfx11 also none to f32 and no indirect sources
+// (SKL/CHV vol 7, ICL vol 9 p.405 "Mixed Mode Float Operations"; the BDW table lists none, elk applies them to BDW)
+static const char* split_mixed(Vec<Inst>& prog, const Gen& g) {
+    Vec<Inst> out;
+    for (const Inst& i : prog) {
+        const uint32_t n = g.fmt(i.op) == Fmt::kOne ? 1 : g.fmt(i.op) == Fmt::kTwo ? 2 : 0;
+        bool hf = i.dst.type == Type::kHF, f = i.dst.type == Type::kF;
+        for (uint32_t k = 0; k < n; ++k) hf |= i.src[k].type == Type::kHF, f |= i.src[k].type == Type::kF;
+        const bool old = g.verx10 < 110;
+        const bool wide = n && hf && f && i.exec == 16 && ((old && i.dst.type == Type::kF) || (i.dst.type == Type::kHF && i.dst.hstride == 1));
+        if (!wide) {
+            out.push(i);
+            continue;
+        }
+        if (old && (i.dst.indirect || i.src[0].indirect || i.src[1].indirect)) return "indirect operands in mixed float mode";
+        push_halves(out, i);
     }
     if (out.failed()) return "out of memory";
     prog = static_cast<Vec<Inst>&&>(out);
@@ -61,6 +88,8 @@ const char* legalize(Vec<Inst>& prog, const Gen& g) {
         if (const char* e = split_3src(prog, g)) return e;
     if (g.verx10 == 70)
         if (const char* e = split_cmp7(prog)) return e;
+    if (g.verx10 >= 80 && g.verx10 < 120)
+        if (const char* e = split_mixed(prog, g)) return e;
     for (Inst& i : prog) {
         if (g.verx10 >= 70 && g.verx10 < 80 && i.op == Op::kCmp && i.dst.is_null()) i.thread_ctrl = kThreadSwitch;
         if (g.align1_3src || !is_3src(i.op)) continue;
