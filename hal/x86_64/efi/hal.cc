@@ -4,6 +4,12 @@
 
 #include "hal/hal.h"
 #include "abi/vdso.h"
+#include "hw/i8042.h"
+#include "hw/i8254.h"
+#include "hw/i8259.h"
+#include "hw/mc146818.h"
+#include "hw/pci_config.h"
+#include "hw/uart16550.h"
 #include "../../common/acpi.h"
 #include "../../common/x86_pci.h"
 #include "../../common/x86_vga.h"
@@ -144,11 +150,7 @@ void each_efi_range(F&& f) {
         f(*reinterpret_cast<EfiMemoryDescriptor*>(g_efi_mmap_buf + off));
 }
 
-constexpr uint16_t kCom1 = 0x3F8;
-constexpr uint16_t kPic1Cmd = 0x20, kPic1Data = 0x21;
-constexpr uint16_t kPic2Cmd = 0xA0, kPic2Data = 0xA1;
-constexpr uint16_t kPitCh0 = 0x40, kPitCmd = 0x43;
-constexpr uint64_t kPitBaseHz = 1'193'182ULL;
+using namespace hw;
 
 constexpr uint64_t kUserVirtBase = 0x0000001000000000ULL; // PML4[0], PDPT[64] (64 GiB)
 constexpr size_t   kUserPdptFirst = 64;
@@ -238,7 +240,7 @@ bool irq_enable(hal::IrqId irq) {
     if (irq < 8) {
         outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << irq)));
     } else {
-        outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << 2)));
+        outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) & ~(1u << kPicCascadeIrq)));
         outb(kPic2Data, static_cast<uint8_t>(inb(kPic2Data) & ~(1u << (irq - 8))));
     }
     return true;
@@ -277,18 +279,18 @@ void serial_init() {
             return;
         }
     }
-    outb(kCom1 + 7, 0xA5);
-    g_has_com1 = (inb(kCom1 + 7) == 0xA5);
+    outb(kCom1 + kUartScr, 0xA5);
+    g_has_com1 = (inb(kCom1 + kUartScr) == 0xA5);
     if (!g_has_com1) return;
-    outb(kCom1 + 1, 0x00); outb(kCom1 + 3, 0x80);
-    outb(kCom1 + 0, 0x01); outb(kCom1 + 1, 0x00);
-    outb(kCom1 + 3, 0x03); outb(kCom1 + 2, 0xC7); outb(kCom1 + 4, 0x0B);
+    outb(kCom1 + kUartIer, 0); outb(kCom1 + kUartLcr, kUartLcrDlab);
+    outb(kCom1 + kUartDll, 1); outb(kCom1 + kUartDlm, 0);
+    outb(kCom1 + kUartLcr, kUartLcr8); outb(kCom1 + kUartFcr, kUartFcrStart); outb(kCom1 + kUartMcr, kUartMcrStart);
 }
 
 void serial_putc_raw(char c) {
     if (!g_has_com1) return;
     for (uint32_t spin = 0; spin < 100000u; ++spin) {
-        if ((inb(kCom1 + 5) & 0x20) != 0) break;
+        if ((inb(kCom1 + kUartLsr) & kUartLsrThre) != 0) break;
     }
     outb(kCom1, static_cast<uint8_t>(c));
 }
@@ -392,11 +394,11 @@ void init_cpu_record(Cpu& c, uint32_t id, uint32_t hw_id) {
     // Pre-initialize the allowed I/O bitmap once and toggle iomap_base in O(1).
     c.tss.iomap[8192] = 0xFFu;
     auto deny = [&](uint16_t port) { c.tss.iomap[port >> 3] |= static_cast<uint8_t>(1u << (port & 7u)); };
-    for (uint16_t p = 0x20; p <= 0x21; ++p) deny(p);
-    for (uint16_t p = 0x40; p <= 0x43; ++p) deny(p);
-    for (uint16_t p = 0x70; p <= 0x71; ++p) deny(p);
-    for (uint16_t p = 0xA0; p <= 0xA1; ++p) deny(p);
-    for (uint16_t p = 0xCF8; p <= 0xCFF; ++p) deny(p);
+    for (uint16_t p = kPic1Cmd; p <= kPic1Data; ++p) deny(p);
+    for (uint16_t p = kPitCh0; p <= kPitCmd; ++p) deny(p);
+    for (uint16_t p = kCmosIndex; p <= kCmosData; ++p) deny(p);
+    for (uint16_t p = kPic2Cmd; p <= kPic2Data; ++p) deny(p);
+    for (uint16_t p = kPciConfigAddr; p <= kPciConfigEnd; ++p) deny(p);
     c.tss.iomap_base = static_cast<uint16_t>(sizeof(Tss64));
 
     c.gdt[1] = 0x00AF9A000000FFFFULL;
@@ -925,14 +927,14 @@ void init_idt_and_pic() {
     g_idt_ptr.base = reinterpret_cast<uint64_t>(&g_idt[0]);
     asm volatile("lidt %0" : : "m"(g_idt_ptr));
 
-    outb(kPic1Cmd, 0x11); io_wait();
-    outb(kPic2Cmd, 0x11); io_wait();
+    outb(kPic1Cmd, kPicIcw1 | kPicIcw1Icw4); io_wait();
+    outb(kPic2Cmd, kPicIcw1 | kPicIcw1Icw4); io_wait();
     outb(kPic1Data, 0x20); io_wait();
     outb(kPic2Data, 0x28); io_wait();
-    outb(kPic1Data, 0x04); io_wait();
-    outb(kPic2Data, 0x02); io_wait();
-    outb(kPic1Data, 0x01); io_wait();
-    outb(kPic2Data, 0x01); io_wait();
+    outb(kPic1Data, 1u << kPicCascadeIrq); io_wait();
+    outb(kPic2Data, kPicCascadeIrq); io_wait();
+    outb(kPic1Data, kPicIcw4X86); io_wait();
+    outb(kPic2Data, kPicIcw4X86); io_wait();
     outb(kPic1Data, 0xFE);
     outb(kPic2Data, 0xFF);
 }
@@ -1092,21 +1094,19 @@ void calibrate_tsc() {
     }
 
     // 2. Fallback: calibrate TSC against PIT channel 2 one-shot countdown (11932 ticks = 10 ms).
-    constexpr uint16_t kPitCh2 = 0x42;
-    constexpr uint16_t kPort61 = 0x61;
     constexpr uint16_t kCalTicks = 11932;
-    const uint8_t p61 = static_cast<uint8_t>((inb(kPort61) & 0xFCu) | 0x01u); // gate2=1, speaker=0
-    outb(kPort61, static_cast<uint8_t>(p61 & ~0x01u)); // gate2=0
-    outb(kPitCmd, 0xB0u);                              // ch2, lobyte/hibyte, mode 0 (one-shot)
+    const uint8_t p61 = static_cast<uint8_t>((inb(kPort61) & ~(kPort61Gate2 | kPort61Speaker)) | kPort61Gate2);
+    outb(kPort61, static_cast<uint8_t>(p61 & ~kPort61Gate2));
+    outb(kPitCmd, pit_channel(2) | kPitLowHigh | kPitOneShot);
     outb(kPitCh2, static_cast<uint8_t>(kCalTicks & 0xFFu));
     outb(kPitCh2, static_cast<uint8_t>((kCalTicks >> 8) & 0xFFu));
     outb(kPort61, p61);                                // gate2=1 starts countdown
     const uint64_t t0 = rdtsc64();
     for (uint32_t spin = 0; spin < 50000000u; ++spin) {
-        if ((inb(kPort61) & 0x20u) != 0) break;        // OUT2 goes high when count reaches 0
+        if ((inb(kPort61) & kPort61Out2) != 0) break; // OUT2 goes high when count reaches 0
     }
     const uint64_t t1 = rdtsc64();
-    outb(kPort61, static_cast<uint8_t>(p61 & ~0x01u));
+    outb(kPort61, static_cast<uint8_t>(p61 & ~kPort61Gate2));
     const uint64_t dt = (t1 > t0) ? (t1 - t0) : 0ULL;
     if (dt >= 1000ULL) {
         g_tsc_base = t1;
@@ -1144,14 +1144,14 @@ void timer_set_next(uint64_t deadline_ticks) {
         pit_delta = static_cast<uint32_t>(delta > 65535ULL ? 65535ULL : delta);
     }
     g_pit_armed_delta = pit_delta;
-    outb(kPitCmd, 0x30);
+    outb(kPitCmd, pit_channel(0) | kPitLowHigh | kPitOneShot);
     outb(kPitCh0, static_cast<uint8_t>(pit_delta & 0xFFu));
     outb(kPitCh0, static_cast<uint8_t>((pit_delta >> 8) & 0xFFu));
 }
 
 // Channel 0 counts down once more and then stays quiet, whatever the firmware left running.
 void pit_stop() {
-    outb(kPitCmd, 0x30);
+    outb(kPitCmd, pit_channel(0) | kPitLowHigh | kPitOneShot);
     outb(kPitCh0, 0);
     outb(kPitCh0, 0);
 }
@@ -1165,7 +1165,7 @@ kern::SpinLock g_alarm_lock;
 hal::x86::IdleAlarm g_alarm;
 
 void pit_alarm(uint32_t count) {
-    outb(kPitCmd, 0x30);
+    outb(kPitCmd, pit_channel(0) | kPitLowHigh | kPitOneShot);
     outb(kPitCh0, static_cast<uint8_t>(count));
     outb(kPitCh0, static_cast<uint8_t>(count >> 8));
 }
@@ -1806,9 +1806,9 @@ bool idle_state_add(const hal::IdleStateSpec& spec) {
     outb(0xCF9, 0x06);
     // 2. 8042 PS/2 keyboard controller CPU reset pulse
     for (int i = 0; i < 10000; ++i) {
-        if ((inb(0x64) & 0x02u) == 0u) break;
+        if ((inb(kPs2Stat) & kPs2StatInFull) == 0u) break;
     }
-    outb(0x64, 0xFE);
+    outb(kPs2Cmd, kPs2CmdReset);
     // 3. Fallback: triple-fault via null IDT
     struct { uint16_t lim; uint64_t base; } __attribute__((packed)) null_idtr{0, 0};
     asm volatile("lidt %0; int3" : : "m"(null_idtr));
@@ -2152,8 +2152,8 @@ bool kexec(uint32_t entry, hal::PhysAddr scratch, bool execute) {
     asm volatile("cli" ::: "memory");
     if (!stop_firmware_dma()) reboot();
     stop_vmx_for_kexec();
-    outb(0x21, 0xff);
-    outb(0xa1, 0xff);
+    outb(kPic1Data, 0xFF);
+    outb(kPic2Data, 0xFF);
     if (g_ioapic.active())
         for (uint32_t irq = 0; irq < hal::x86::g_msi_first_irq; ++irq) g_ioapic.mask(irq);
     if (g_lapic.active()) {
@@ -2238,13 +2238,8 @@ uint32_t pci_read32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset) {
     if (offset >= 0x1000u) return 0xFFFFFFFFu;
     if (volatile uint32_t* r = ecam_reg(bus, slot, func, offset)) return *r;
     if (offset >= 0x100u) return 0xFFFFFFFFu;
-    const uint32_t addr = (1u << 31) |
-                          (static_cast<uint32_t>(bus) << 16) |
-                          (static_cast<uint32_t>(slot) << 11) |
-                          (static_cast<uint32_t>(func) << 8) |
-                          (offset & 0xFCu);
-    outl(0xCF8, addr);
-    return inl(0xCFC);
+    outl(kPciConfigAddr, pci_config_addr(bus, slot, func, offset));
+    return inl(kPciConfigData);
 }
 
 void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint32_t val) {
@@ -2254,13 +2249,8 @@ void pci_write32(uint8_t bus, uint8_t slot, uint8_t func, uint16_t offset, uint3
         return;
     }
     if (offset >= 0x100u) return;
-    const uint32_t addr = (1u << 31) |
-                          (static_cast<uint32_t>(bus) << 16) |
-                          (static_cast<uint32_t>(slot) << 11) |
-                          (static_cast<uint32_t>(func) << 8) |
-                          (offset & 0xFCu);
-    outl(0xCF8, addr);
-    outl(0xCFC, val);
+    outl(kPciConfigAddr, pci_config_addr(bus, slot, func, offset));
+    outl(kPciConfigData, val);
 }
 
 // The 8259A only has the ISA interrupts, and the firmware has set their modes.
@@ -2543,7 +2533,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     if (frame->vector == 0x20) {
         g_pit_ticks += g_pit_armed_delta;
         if (g_ioapic.active()) g_lapic.eoi();
-        else outb(kPic1Cmd, 0x20);
+        else outb(kPic1Cmd, kPicEoi);
         if (g_atom_probe) atom_alarm_irq();
         if ((g_clock_from_pit || !g_lapic_timer.active()) && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
         if (from_user && me.task) *frame = *me.task;
@@ -2560,9 +2550,9 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
                 outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) | (1u << irq)));
             } else {
                 outb(kPic2Data, static_cast<uint8_t>(inb(kPic2Data) | (1u << (irq - 8))));
-                outb(kPic2Cmd, 0x20);
+                outb(kPic2Cmd, kPicEoi);
             }
-            outb(kPic1Cmd, 0x20);
+            outb(kPic1Cmd, kPicEoi);
         }
         if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         if (from_user && me.task) *frame = *me.task;
@@ -2732,7 +2722,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .kexec = kexec,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = []() -> uint64_t {
-            return hal::mc146818_unix_secs([](uint8_t reg) -> uint8_t { outb(0x70, reg); return inb(0x71); });
+            return hal::mc146818_unix_secs([](uint8_t reg) -> uint8_t { outb(kCmosIndex, reg); return inb(kCmosData); });
         },
         .pci_route_irq = pci_route_irq,
         .irq_of_line = irq_of_line,

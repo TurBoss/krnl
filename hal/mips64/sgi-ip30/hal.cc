@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "abi/platform.h"
+#include "hw/uart16550.h"
 #include "xtalk.h"
 
 namespace {
@@ -18,7 +19,6 @@ constexpr uint64_t  kIp30TimerFreqHz = 125'000'000ULL; // Typical R10000/R12000 
 // IOC3 NS16550A UARTA register offsets (big-endian reverse-byte order within 64-bit word).
 constexpr uint32_t  kIoc3UartThr     = 7u;
 constexpr uint32_t  kIoc3UartLsr     = 2u;
-constexpr uint8_t   kLsrThre         = 0x20u;
 
 hal::MemMap     g_mem{2048ULL << 20, kXkphysCached};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
@@ -43,7 +43,7 @@ void console_putc_raw(char c) {
     const uintptr_t uart = ip30::ioc3_uarta_virt();
     if (!uart) return; // Drop output rather than hanging if no DevIO window decodes IOC3.
     for (uint32_t i = 0; i < 100000u; ++i) {
-        if ((ip30::xtalk_r8(uart + kIoc3UartLsr) & kLsrThre) != 0u) break;
+        if ((ip30::xtalk_r8(uart + kIoc3UartLsr) & hw::kUartLsrThre) != 0u) break;
     }
     ip30::xtalk_w8(uart + kIoc3UartThr, static_cast<uint8_t>(c));
 }

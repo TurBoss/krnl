@@ -7,6 +7,7 @@
 #include "abi/platform.h"
 #include "hal/fdt.h"
 #include "hal/hal.h"
+#include "hw/uart16550.h"
 #include "../../common/fdt_platform.h"
 
 namespace hal::tegra {
@@ -226,12 +227,12 @@ template <class Io> struct Ictlr {
 template <class Io> struct Uart {
     Io io;
     uintptr_t base = 0;
-    static constexpr uint32_t kThr = 0x00, kLsr = 0x14, kLsrThre = 1u << 5;
+    static constexpr uint32_t kThr = hw::kUartThr << 2, kLsr = hw::kUartLsr << 2;
 
     void putc(char c) {
         if (!base) return;
         for (uint32_t spin = 0; spin < 1000000u; ++spin)
-            if (io.r32(base + kLsr) & kLsrThre) break;
+            if (io.r32(base + kLsr) & hw::kUartLsrThre) break;
         io.w32(base + kThr, static_cast<uint8_t>(c));
     }
 };

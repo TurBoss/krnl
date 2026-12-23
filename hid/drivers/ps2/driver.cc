@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/hid_drv.h"
+#include "hw/i8042.h"
 
 namespace hid {
 namespace {
@@ -31,9 +32,7 @@ constexpr char kSet1Shift[128] = {
 };
 
 #if defined(__i386__) || defined(__x86_64__)
-constexpr uint16_t kPs2Data = 0x60;
-constexpr uint16_t kPs2Stat = 0x64;
-constexpr uint16_t kPs2Cmd  = 0x64;
+using namespace hw;
 
 inline uint8_t inb(uint16_t port) {
     uint8_t v = 0;
@@ -47,14 +46,14 @@ inline void outb(uint16_t port, uint8_t val) {
 
 bool ps2_wait_in_clear() {
     for (int i = 0; i < 10000; ++i) {
-        if ((inb(kPs2Stat) & 0x02u) == 0) return true;
+        if ((inb(kPs2Stat) & kPs2StatInFull) == 0) return true;
     }
     return false;
 }
 
 bool ps2_wait_out_full() {
     for (int i = 0; i < 10000; ++i) {
-        if ((inb(kPs2Stat) & 0x01u) != 0) return true;
+        if ((inb(kPs2Stat) & kPs2StatOutFull) != 0) return true;
     }
     return false;
 }
@@ -474,7 +473,7 @@ auto syn_port(Ps2Dev& d, const EventSink& sink) {
     };
     auto send = [receive](uint8_t cmd) {
         if (!ps2_wait_in_clear()) return false;
-        outb(kPs2Cmd, 0xD4);
+        outb(kPs2Cmd, kPs2CmdWriteAux);
         if (!ps2_wait_in_clear()) return false;
         outb(kPs2Data, cmd);
         uint8_t b;
@@ -542,7 +541,7 @@ int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel, bool po
     }
     uint64_t now;
     if (!d.base.hw_present || !d.aux.ack || !d.aux.stream_ack || d.mouse_idx || d.mouse_btns ||
-        (inb(kPs2Stat) & 1u) || !trial_time(ring, now)) return abi::kErrBusy;
+        (inb(kPs2Stat) & kPs2StatOutFull) || !trial_time(ring, now)) return abi::kErrBusy;
     return io.begin(d.aux, now, pointer) ? 0 : abi::kErrIo;
 #else
     (void)ring; (void)sink; (void)cancel; (void)pointer;
@@ -553,7 +552,7 @@ int32_t syn_trial(abi::IoRing& ring, const EventSink& sink, bool cancel, bool po
 int32_t probe_synaptics(const EventSink& sink) {
 #if defined(__i386__) || defined(__x86_64__)
     auto& d = g_ps2;
-    if (!d.base.hw_present || !d.aux.ack || !d.aux.stream_ack || d.mouse_idx || (inb(kPs2Stat) & 1u))
+    if (!d.base.hw_present || !d.aux.ack || !d.aux.stream_ack || d.mouse_idx || (inb(kPs2Stat) & kPs2StatOutFull))
         return abi::kErrBusy;
     if (d.aux.trial.pending) return abi::kErrBusy;
     auto io = syn_port(d, sink);
@@ -579,7 +578,7 @@ HidDev* probe_ps2(abi::IoRing& ring) {
     }
     if (inb(kPs2Stat) == 0xFFu) return &g_ps2.base; // no controller
     // Flush any stale bytes from i8042 output buffer.
-    for (int i = 0; i < 16 && (inb(kPs2Stat) & 0x01u) != 0; ++i) {
+    for (int i = 0; i < 16 && (inb(kPs2Stat) & kPs2StatOutFull) != 0; ++i) {
         (void)inb(kPs2Data);
     }
     auto claim = [&](uint32_t irq) { return usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, irq, 0, 0, 0, 120)) == 0 ? irq : 0u; };
@@ -587,19 +586,19 @@ HidDev* probe_ps2(abi::IoRing& ring) {
     g_ps2.base.mouse_irq = claim(12);
     // Enable primary (keyboard) and auxiliary (mouse) PS/2 ports, Set-1 translation, and IRQ 1 + IRQ 12.
     if (ps2_wait_in_clear()) {
-        outb(kPs2Cmd, 0xAE); // Enable keyboard port
+        outb(kPs2Cmd, kPs2CmdEnableKbd);
     }
     if (ps2_wait_in_clear()) {
-        outb(kPs2Cmd, 0xA8); // Enable aux port
+        outb(kPs2Cmd, kPs2CmdEnableAux);
     }
     if (ps2_wait_in_clear()) {
-        outb(kPs2Cmd, 0x20); // Read Controller Configuration Byte
+        outb(kPs2Cmd, kPs2CmdReadConfig);
         if (ps2_wait_out_full()) {
             uint8_t cfg = inb(kPs2Data);
-            cfg |= 0x43u;                         // Enable Set-1 translation (0x40), IRQ 1 (0x01), IRQ 12 (0x02)
-            cfg &= static_cast<uint8_t>(~0x30u);  // Clear clock disable bits
+            cfg |= kPs2ConfigTranslate | kPs2ConfigAuxIrq | kPs2ConfigKbdIrq;
+            cfg &= static_cast<uint8_t>(~0x30u); // Clear clock disable bits
             if (ps2_wait_in_clear()) {
-                outb(kPs2Cmd, 0x60);              // Write Controller Configuration Byte
+                outb(kPs2Cmd, kPs2CmdWriteConfig);
                 if (ps2_wait_in_clear()) outb(kPs2Data, cfg);
             }
         }
@@ -608,7 +607,7 @@ HidDev* probe_ps2(abi::IoRing& ring) {
         if (irq) (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, irq, 0, 0, 0, 121));
         if (!ps2_wait_in_clear()) return false;
         if (aux) {
-            outb(kPs2Cmd, 0xD4);
+            outb(kPs2Cmd, kPs2CmdWriteAux);
             if (!ps2_wait_in_clear()) return false;
         }
         outb(kPs2Data, cmd);

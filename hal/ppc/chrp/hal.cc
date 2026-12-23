@@ -7,6 +7,7 @@
 #include "hal/hal.h"
 #include "abi/endian.h"
 #include "abi/ring.h"
+#include "hw/uart16550.h"
 #include "../../common/aspace_registry.h"
 #include "../../common/boot_mods.h"
 #include "../../common/ieee1275.h"
@@ -64,7 +65,7 @@ constexpr hal::IrqId kConsoleIrq    = 1u;
 ChrpPciMode g_pci_mode = ChrpPciMode::kPegasos2Mv64361;
 uint32_t    g_isa_io_base = 0xFE000000u; // CHRP primary PHB ISA I/O window (Pegasos2, 7043-150, Pegasos1)
 uint32_t    g_pci_mem_base = 0x80000000u;
-uint16_t    g_com_port = 0x2F8u;         // Pegasos II default COM2 (0x2F8); IBM 7043-150 COM1 (0x3F8)
+uint16_t    g_com_port = hw::kCom2;        // Pegasos II default COM2 (0x2F8); IBM 7043-150 COM1 (0x3F8)
 uint8_t     g_pic_mask_master = 0xFFu;
 uint8_t     g_pic_mask_slave = 0xFFu;
 uint64_t    g_timebase_hz = 33'333'333ULL;
@@ -114,18 +115,18 @@ bool starts_with(const char* s, const char* prefix) {
 // CHRP ISA 16550A Serial Console (mapped at g_isa_io_base + g_com_port)
 // =========================================================================
 void uart_init() {
-    io_w8(g_com_port + 1u, 0x00u); // Disable interrupts
-    io_w8(g_com_port + 3u, 0x80u); // Enable DLAB
-    io_w8(g_com_port + 0u, 0x01u); // 115200 baud divisor low
-    io_w8(g_com_port + 1u, 0x00u); // divisor high
-    io_w8(g_com_port + 3u, 0x03u); // 8N1
-    io_w8(g_com_port + 2u, 0xC7u); // Enable & clear FIFO
-    io_w8(g_com_port + 4u, 0x0Bu); // DTR, RTS, OUT2
+    io_w8(g_com_port + hw::kUartIer, 0);
+    io_w8(g_com_port + hw::kUartLcr, hw::kUartLcrDlab);
+    io_w8(g_com_port + hw::kUartDll, 1); // 115200 baud
+    io_w8(g_com_port + hw::kUartDlm, 0);
+    io_w8(g_com_port + hw::kUartLcr, hw::kUartLcr8);
+    io_w8(g_com_port + hw::kUartFcr, hw::kUartFcrStart);
+    io_w8(g_com_port + hw::kUartMcr, hw::kUartMcrStart);
 }
 
 void console_putc(char c) {
     for (uint32_t i = 0; i < 100000u; ++i) {
-        if ((io_r8(g_com_port + 5u) & 0x20u) != 0u) break;
+        if ((io_r8(g_com_port + hw::kUartLsr) & hw::kUartLsrThre) != 0u) break;
     }
     io_w8(g_com_port, static_cast<uint8_t>(c));
 }
@@ -833,16 +834,16 @@ void parse_chrp_of_info() {
         g_com_port = 0x2F8u;
     } else if (starts_with(chrp_of_model, "IBM,LongTrail")) {
         g_pci_mode = ChrpPciMode::kGg2;
-        g_com_port = 0x3F8u;
+        g_com_port = hw::kCom1;
     } else if (starts_with(chrp_of_pci_model, "Motorola, Grackle") ||
                starts_with(chrp_of_model, "IBM,7043") ||
                starts_with(chrp_of_model, "MOT")) {
         g_pci_mode = ChrpPciMode::kGrackle;
-        g_com_port = 0x3F8u;
+        g_com_port = hw::kCom1;
     } else if (starts_with(chrp_of_pci_model, "IBM,CPC710") ||
                starts_with(chrp_of_pci_model, "IBM, Python")) {
         g_pci_mode = ChrpPciMode::kPythonCpc710;
-        g_com_port = 0x3F8u;
+        g_com_port = hw::kCom1;
     } else {
         // Default: Pegasos II VOF in QEMU
         g_pci_mode = ChrpPciMode::kPegasos2Mv64361;
@@ -883,7 +884,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 
     if (frame->vector == 0x900u) { // Decrementer timer interrupt
         if (!from_user) frame->srr1 &= ~(kMsrPow | kMsrEe);
-        if (g_callbacks && g_callbacks->on_irq && (io_r8(g_com_port + 5u) & 0x01u)) {
+        if (g_callbacks && g_callbacks->on_irq && (io_r8(g_com_port + hw::kUartLsr) & hw::kUartLsrDr)) {
             g_callbacks->on_irq(kConsoleIrq);
         }
         if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
