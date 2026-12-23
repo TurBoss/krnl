@@ -2073,22 +2073,63 @@ static int write_ctl_cmd(const char* ctl_path, const char* cmd) {
     return r > 0 ? 0 : -1;
 }
 
-static constexpr const char* kSyncCtl[] = {"/ext2/.ctl", "/fat/.ctl"}; // those that are there
+// Every mounted file system with a .ctl file; false if one reports an error
+static bool sync_volumes() {
+    const int fd = open("/proc/mounts", O_RDONLY);
+    if (fd < 0) return errno != EIO;
+    char* text = nullptr;
+    size_t len = 0, room = 0;
+    for (ssize_t n = 1; n > 0; len += static_cast<size_t>(n)) {
+        if (room - len < 512) {
+            char* const more = static_cast<char*>(realloc(text, room + 4096));
+            if (!more) break;
+            text = more, room += 4096;
+        }
+        n = read(fd, text + len, room - len - 1);
+        if (n < 0) n = 0;
+    }
+    close(fd);
+    bool ok = true;
+    const char* const end = text + len;
+    for (const char *line = text, *next; line < end; line = next) {
+        next = static_cast<const char*>(memchr(line, '\n', static_cast<size_t>(end - line)));
+        next = next ? next + 1 : end;
+        const auto word = [&](const char*& at) {
+            const auto* const stop = static_cast<const char*>(memchr(at, ' ', static_cast<size_t>(next - at)));
+            const char* const from = at;
+            at = stop ? stop + 1 : next;
+            return stop ? static_cast<size_t>(stop - from) : size_t{0};
+        };
+        const char* at = line;
+        (void)word(at);
+        const char* const dir = at;
+        const size_t dir_len = word(at);
+        const char* const type = at;
+        const size_t type_len = word(at);
+        const auto is = [&](const char* name) { return type_len == strlen(name) && !memcmp(type, name, type_len); };
+        if (dir_len == 0 || !(is("ext2") || is("btrfs") || is("vfat") || is("exfat"))) continue;
+        char* const ctl = static_cast<char*>(malloc(dir_len + sizeof("/.ctl")));
+        if (!ctl) { ok = false; break; }
+        memcpy(ctl, dir, dir_len);
+        strcpy(ctl + (dir_len == 1 ? 0 : dir_len), "/.ctl");
+        if (write_ctl_cmd(ctl, "sync") != 0 && errno == EIO) ok = false;
+        free(ctl);
+    }
+    free(text);
+    return ok;
+}
 
 int fsync(int fd) {
     const int32_t r = krnl_libc::file_control(fd, nullptr, abi::FileControl::kSync, nullptr, 0);
     if (r != abi::kErrNotImpl) return io_result(r);
     // Legacy filesystems have a mount-wide sync command only.
-    bool ok = true;
-    for (const char* ctl : kSyncCtl)
-        if (write_ctl_cmd(ctl, "sync") != 0 && errno == EIO) ok = false;
-    if (ok) return 0;
+    if (sync_volumes()) return 0;
     errno = EIO;
     return -1;
 }
 
 void sync(void) {
-    for (const char* ctl : kSyncCtl) (void)write_ctl_cmd(ctl, "sync");
+    (void)sync_volumes();
 }
 
 char* strchr(const char* s, int c) {
