@@ -30,8 +30,8 @@ static void test_clear_color() {
     uint32_t out[4];
     clear_color(rt_format(abi::PipeFmt::kR8G8B8A8Unorm), c, bits, out);
     CHECK(out[0] == (0xffu | 0x80u << 8 | 0x00u << 16 | 0x40u << 24));
-    clear_color(rt_format(abi::PipeFmt::kB8G8R8A8Unorm), c, bits, out); // the TLB holds it R/B swapped
-    CHECK(out[0] == (0x00u | 0x80u << 8 | 0xffu << 16 | 0x40u << 24));
+    clear_color(rt_format(abi::PipeFmt::kB8G8R8A8Unorm), c, bits, out); // the store swaps R and B, not the TLB
+    CHECK(out[0] == (0xffu | 0x80u << 8 | 0x00u << 16 | 0x40u << 24) && rt_format(abi::PipeFmt::kB8G8R8A8Unorm).rb_swap);
     clear_color(rt_format(abi::PipeFmt::kR16G16B16A16Float), c, bits, out);
     CHECK(out[0] == (0x3c00u | 0x3800u << 16) && out[1] == (0u | 0x3400u << 16));
     const uint32_t ints[4] = {1, 2, 3, 0xffffffffu};

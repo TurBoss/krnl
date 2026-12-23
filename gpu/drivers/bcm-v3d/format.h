@@ -27,7 +27,7 @@ enum Numeric : uint8_t { kUnorm, kSnorm, kSrgb, kFloat, kSint, kUint };
 struct RtFormat {
     uint8_t out = 0, type = 0, bpp = 0;
     Numeric num = kUnorm;
-    bool rb_swap = false; // the TLB holds R and B swapped against memory
+    bool rb_swap = false; // loads and stores swap R and B: the tile buffer holds RGBA (Mesa v3d_format_needs_tlb_rb_swap)
     bool ok() const { return type || out || bpp; }
 };
 
@@ -115,16 +115,10 @@ inline uint16_t half(float f) {
 
 inline float clamp01(float v) { return v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f; }
 
-// Clear colour in the tile buffer's internal format; the hardware does not clamp it (Mesa v3dx_draw.c)
+// Clear colour in the tile buffer's internal format, RGBA order; the hardware does not clamp it (Mesa v3dx_draw.c)
 inline void clear_color(const RtFormat& r, const float rgba[4], const uint32_t bits[4], uint32_t out[4]) {
-    float c[4] = {rgba[0], rgba[1], rgba[2], rgba[3]};
-    uint32_t u[4] = {bits[0], bits[1], bits[2], bits[3]};
-    if (r.rb_swap) {
-        const float t = c[0];
-        c[0] = c[2], c[2] = t;
-        const uint32_t s = u[0];
-        u[0] = u[2], u[2] = s;
-    }
+    const float* c = rgba;
+    const uint32_t* u = bits;
     out[0] = out[1] = out[2] = out[3] = 0;
     switch (r.type) {
     case k8:
