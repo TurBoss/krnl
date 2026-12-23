@@ -287,6 +287,9 @@ def main():
             for sname, sval, ssz, bind, stype, shndx in o.syms:
                 if shndx == SHN_UNDEF and bind != STB_LOCAL and sname and sname not in defined and sname not in linker_syms:
                     undefs.add(sname)
+        # the entry symbol, as ld's ENTRY(): crt1's _start from libc.a
+        if not is_shared and "_start" not in defined:
+            undefs.add("_start")
         for ai, (parsed, idx_map) in enumerate(arch_index):
             for u in list(undefs):
                 if u in defined:
