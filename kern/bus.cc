@@ -249,7 +249,8 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent, int only = -1, const ker
 
             // Parse PCI capability list (MSI 0x05, MSI-X 0x11, and VirtIO-PCI Modern 0x09).
             if (caps_ptr != 0) {
-                uint32_t virtio_bars = 0;
+                abi::VirtioPciCaps virtio[abi::kPciNumBars]{};
+                uint32_t types[abi::kPciNumBars]{}, all_types = 0;
                 uint8_t cp = caps_ptr;
                 for (int hops = 0; hops < 24 && cp >= 0x40u; ++hops) {
                     const uint32_t w0 = g_hal->pci_read32(bus, slot, func, cp);
@@ -266,24 +267,22 @@ void enumerate_pci_bus_num(uint8_t bus, int32_t parent, int only = -1, const ker
                         const uint32_t w1 = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 4));
                         const uint8_t bar = static_cast<uint8_t>(w1 & 0xFFu);
                         const uint32_t off = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 8));
-                        if (cfg_ty >= abi::kVirtioPciCapCommonCfg && cfg_ty <= abi::kVirtioPciCapDeviceCfg) virtio_bars |= 1u << (bar & 7u);
-                        if (cfg_ty == abi::kVirtioPciCapCommonCfg) {
-                            d.virtio.bar_idx = bar;
-                            d.virtio.common_off = off;
-                            d.virtio.valid = 1;
-                        } else if (cfg_ty == abi::kVirtioPciCapNotifyCfg) {
-                            d.virtio.notify_off = off;
-                            d.virtio.notify_mult = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 16));
-                        } else if (cfg_ty == abi::kVirtioPciCapIsrCfg) {
-                            d.virtio.isr_off = off;
-                        } else if (cfg_ty == abi::kVirtioPciCapDeviceCfg) {
-                            d.virtio.dev_off = off;
+                        if (bar < abi::kPciNumBars && cfg_ty >= abi::kVirtioPciCapCommonCfg && cfg_ty <= abi::kVirtioPciCapDeviceCfg) {
+                            abi::VirtioPciCaps& v = virtio[bar];
+                            types[bar] |= 1u << cfg_ty, all_types |= 1u << cfg_ty;
+                            v.bar_idx = bar, v.valid = 1;
+                            if (cfg_ty == abi::kVirtioPciCapCommonCfg) v.common_off = off;
+                            else if (cfg_ty == abi::kVirtioPciCapIsrCfg) v.isr_off = off;
+                            else if (cfg_ty == abi::kVirtioPciCapDeviceCfg) v.dev_off = off;
+                            else v.notify_off = off, v.notify_mult = g_hal->pci_read32(bus, slot, func, static_cast<uint8_t>(cp + 16));
                         }
                     }
                     if (next == 0 || next == cp) break;
                     cp = next;
                 }
-                if (virtio_bars & (virtio_bars - 1u)) d.virtio.valid = 0; // the drivers map one BAR, and have the legacy registers else
+                // The drivers map one BAR with all of them, or use the legacy registers.
+                for (size_t b = abi::kPciNumBars; b-- > 0;)
+                    if (types[b] == all_types && types[b] & 1u << abi::kVirtioPciCapCommonCfg) d.virtio = virtio[b];
             }
             if (only >= 0) d.irq = 0; // Wait for D0 and BAR restoration at mapping time.
             else (void)pci_configure_msi(d);

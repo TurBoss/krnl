@@ -1,4 +1,4 @@
-// First program of the Linux guests: echoes lines typed on the console, "disk" tests the first disk, "net PORT" the network, "serve PORT" connections to the guest, "clear" discards and zeroes on the second disk, "cpus" all CPUs, "reset" ends it
+// First program of the Linux guests: echoes lines typed on the console, "disk" tests the first disk, "net PORT" the network, "serve PORT" connections to the guest, "share TYPE NAME" files of the host, "clear" discards and zeroes on the second disk, "cpus" all CPUs, "reset" ends it
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -8,12 +8,15 @@
 #include <linux/fs.h>
 #include <linux/in.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <sys/mount.h>
 #include <sys/reboot.h>
 #include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
+
+static long ms_since(const struct timespec *a);
 
 // "disk": reads a file of the first disk, and writes a big one that another mount has to find again.
 static const char *disk(void) {
@@ -128,6 +131,75 @@ static const char *clear(void) {
     return "OK";
 }
 
+// "share TYPE NAME": works with files in a directory of the host.
+static const char *share(const char *type, const char *name) {
+    enum { SIZE = 3 << 20, FILES = 300 };
+    static unsigned int data[1 << 18];
+    static char list[4096], text[64];
+    struct stat st;
+    if (mount(name, "/mnt", type, 0, !strcmp(type, "9p") ? "trans=virtio,version=9p2000.L,msize=262144" : 0)) return "cannot mount";
+    int fd = open("/mnt/hello.txt", O_RDONLY);
+    if (fd < 0 || read(fd, text, sizeof(text) - 1) <= 0) return "cannot read";
+    close(fd);
+    printf("init: file says %s", text);
+    if (open("/mnt/none", O_RDONLY) >= 0 || errno != ENOENT) return "a missing file opens";
+
+    if (mkdir("/mnt/dir", 0750) || stat("/mnt/dir", &st) || (st.st_mode & 07777) != 0750 || !S_ISDIR(st.st_mode)) return "wrong directory";
+    fd = open("/mnt/dir/big", O_CREAT | O_EXCL | O_RDWR, 0640);
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    for (int part = 0; part < SIZE / (int)sizeof(data); ++part) {
+        for (unsigned int k = 0; k < 1 << 18; ++k) data[k] = (k + part) * 2654435761u;
+        for (size_t at = 0; at < sizeof(data);) {
+            const ssize_t n = write(fd, (char *)data + at, sizeof(data) - at);
+            if (n <= 0) return "cannot write";
+            at += n;
+        }
+    }
+    if (fsync(fd) || fstat(fd, &st) || st.st_size != SIZE || (st.st_mode & 07777) != 0640) return "wrong size or mode";
+    const long written = ms_since(&start);
+    if (syscall(__NR_renameat2, AT_FDCWD, "/mnt/dir/big", AT_FDCWD, "/mnt/dir/large", 0) || symlink("dir/large", "/mnt/link")) return "cannot rename or link";
+    close(fd);
+    if (umount2("/mnt", 0) || mount(name, "/mnt", type, 0, !strcmp(type, "9p") ? "trans=virtio,version=9p2000.L,msize=262144" : 0)) return "cannot mount again";
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    fd = open("/mnt/link", O_RDWR);
+    for (int part = 0; part < SIZE / (int)sizeof(data); ++part) {
+        for (size_t at = 0; at < sizeof(data);) {
+            const ssize_t n = read(fd, (char *)data + at, sizeof(data) - at);
+            if (n <= 0) return "file too short";
+            at += n;
+        }
+        for (unsigned int k = 0; k < 1 << 18; ++k)
+            if (data[k] != (k + part) * 2654435761u) return "wrong data";
+    }
+    printf("init: %s wrote in %ld ms, read in %ld ms\n", type, written, ms_since(&start));
+    if (ftruncate(fd, 5) || lseek(fd, 0, SEEK_END) != 5) return "cannot truncate";
+    if (unlink("/mnt/dir/large") || fstat(fd, &st) || st.st_size != 5) return "an open file goes away";
+    close(fd);
+
+    for (int i = 0; i < FILES; ++i) {
+        snprintf(text, sizeof(text), "/mnt/dir/file%d", i);
+        if ((fd = open(text, O_CREAT | O_WRONLY, 0600)) < 0) return "cannot create";
+        close(fd);
+    }
+    int count = 0;
+    fd = open("/mnt/dir", O_RDONLY | O_DIRECTORY);
+    for (long n; (n = syscall(__NR_getdents64, fd, list, sizeof(list))) > 0;)
+        for (long at = 0; at < n; at += *(unsigned short *)(list + at + 16)) ++count;
+    close(fd);
+    if (count != FILES + 2) return "wrong count of names";
+    if (!rmdir("/mnt/dir") || errno != ENOTEMPTY) return "a full directory goes away";
+    for (int i = 0; i < FILES; ++i) {
+        snprintf(text, sizeof(text), "/mnt/dir/file%d", i);
+        if (unlink(text)) return "cannot remove";
+    }
+    if (rmdir("/mnt/dir") || unlink("/mnt/link")) return "cannot remove the directory";
+    fd = open("/mnt/from-guest", O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (write(fd, "written by the guest\n", 21) != 21) return "cannot write the last file";
+    close(fd);
+    return umount2("/mnt", 0) ? "cannot unmount" : "OK";
+}
+
 static long ms_since(const struct timespec *a) {
     struct timespec b;
     clock_gettime(CLOCK_MONOTONIC, &b);
@@ -193,7 +265,11 @@ int main(void) {
         if (!strcmp(line, "disk")) printf("init: disk %s\n", disk());
         else if (!strncmp(line, "net ", 4)) printf("init: net %s\n", net(atoi(line + 4)));
         else if (!strncmp(line, "serve ", 6)) printf("init: serve %s\n", serve(atoi(line + 6)));
-        else if (!strcmp(line, "clear")) printf("init: clear %s\n", clear());
+        else if (!strncmp(line, "share ", 6)) {
+            char *name = strchr(line + 6, ' ');
+            *name = 0;
+            printf("init: share %s\n", share(line + 6, name + 1));
+        } else if (!strcmp(line, "clear")) printf("init: clear %s\n", clear());
         else if (!strcmp(line, "cpus")) printf("init: cpus %s\n", cpus());
         else printf("init: echo %s\n", line);
     }

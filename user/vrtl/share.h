@@ -1,0 +1,134 @@
+// vrtl: a directory of the host that the guest uses as a file system
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "abi/ring.h"
+#include "sync.h"
+#include "virtio.h"
+#include "libc/sys/stat.h"
+
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace vrtl {
+
+struct ShareSpec {
+    std::string tag, directory;
+    bool read_only = false;
+
+    bool parse(const char* text); // TAG=DIRECTORY[,ro]
+};
+
+struct ShareEntry {
+    std::string name;
+    uint32_t inode, mode;
+    uint8_t type() const { return static_cast<uint8_t>((mode & S_IFMT) >> 12); } // DT_*
+};
+
+// A file or directory that the guest has open
+struct ShareFile {
+    ShareFile() = default;
+    explicit ShareFile(int fd_) : fd(fd_) {}
+    ~ShareFile();
+    ShareFile(const ShareFile&) = delete;
+    ShareFile& operator=(const ShareFile&) = delete;
+
+    // Between the file and the memory of the guest; how many bytes, or a negative errno
+    int64_t transfer(const Chain& chain, bool in, size_t from, size_t n, uint64_t at) const;
+
+    int fd = -1;
+    std::vector<ShareEntry> entries; // of a directory
+};
+
+using ShareFilePtr = std::shared_ptr<ShareFile>;
+
+// Results are 0 or an errno, which has the same numbers for Linux.
+// The guest names files by the ID of their directory and a name in it. It cannot get out of the directory: it reads its links
+// itself, so none is ever followed here, and whatever replaces the parts of a path waits until nobody uses one.
+class Share {
+public:
+    using Id = uint64_t;
+    static constexpr Id kRoot = 1;
+
+    struct Owner {
+        uint32_t uid, gid;
+    };
+    enum : uint32_t { kMode = 1, kUid = 2, kGid = 4, kSize = 8, kAtime = 16, kMtime = 32 };
+    struct Change {
+        uint32_t what, mode, uid, gid;
+        uint64_t size, atime, mtime;
+    };
+
+    // Prints why it cannot open the directory.
+    static Share* open(const ShareSpec& spec);
+
+    // Each ID that a call returns has to be given back once.
+    int lookup(Id directory, std::string_view name, Id& id, struct stat& st);
+    bool keep(Id id); // once more
+    void forget(Id id, uint64_t times = 1);
+    // Where a file is now
+    int locate(Id id, Id& directory, std::string& name);
+
+    int attributes(Id id, struct stat& st);
+    int change(Id id, const Change& c, const ShareFile* file); // the file if it is open
+    int open(Id id, int flags, ShareFilePtr& file);        // or a directory
+    int create(Id directory, std::string_view name, int flags, uint32_t mode, Owner owner, Id& id, struct stat& st, ShareFilePtr& file);
+    int make_directory(Id directory, std::string_view name, uint32_t mode, Owner owner, Id& id, struct stat& st);
+    int make_link(Id directory, std::string_view name, const std::string& target, Id& id, struct stat& st);
+    int read_link(Id id, std::string& target);
+    int remove(Id directory, std::string_view name, bool is_directory);
+    int rename(Id from, std::string_view name, Id to, std::string_view new_name, bool replace);
+    int space(abi::FsSpace& space);
+
+private:
+    struct Node {
+        Id parent;
+        std::string name;
+        uint64_t refs; // of the guest and of the nodes in it
+        uint32_t kind; // S_IFMT
+        bool gone;     // removed, but the guest still has it
+        std::vector<std::weak_ptr<ShareFile>> files; // open ones
+    };
+    // Where nothing on a path may change, or where it does
+    class Paths {
+    public:
+        Paths(Share& share, bool changes) : _lock(share._paths) { changes ? pthread_rwlock_wrlock(&_lock) : pthread_rwlock_rdlock(&_lock); }
+        ~Paths() { pthread_rwlock_unlock(&_lock); }
+        Paths(const Paths&) = delete;
+        Paths& operator=(const Paths&) = delete;
+
+    private:
+        pthread_rwlock_t& _lock;
+    };
+
+    explicit Share(const ShareSpec& spec);
+
+    static std::string key(Id directory, std::string_view name);
+    // With the paths locked
+    int path_of(Id id, std::string& path, uint32_t* kind = nullptr);
+    int path_in(Id directory, std::string_view name, std::string& path);
+    int enter(Id directory, std::string_view name, const std::string& path, Id& id, struct stat& st);
+    int list(Id id, const std::string& path, std::vector<ShareEntry>& entries); // with . and ..
+    void opened(Id id, const ShareFilePtr& file);
+    void detach(Id directory, std::string_view name);
+    int own(const std::string& path, uint32_t mode, Owner owner);
+    static int look(Id id, const std::string& path, struct stat& st); // without following a link, but the share itself may be one
+
+    std::string _directory;
+    bool _read_only;
+    pthread_rwlock_t _paths = PTHREAD_RWLOCK_INITIALIZER;
+    Mutex _mutex; // for what follows
+    std::unordered_map<Id, Node> _nodes;
+    std::unordered_map<std::string, Id> _names; // by key()
+    Id _next = kRoot + 1u;
+};
+
+// Flags of open() on Linux, without what has no meaning here
+int share_open_flags(uint32_t linux_flags);
+
+} // namespace vrtl

@@ -100,7 +100,8 @@ VirtioDevice::VirtioDevice(Vm& vm, const PciId& id, uint64_t features, uint32_t 
     capability(kVirtioCapCommon, 1, 0, kVirtioCommonBytes);
     capability(kVirtioCapIsr, 1, kIsr, 1);
     capability(kVirtioCapDevice, 1, kDevice, 0x1000);
-    capability(kVirtioCapNotify, 0, kVirtioLegacyNotify, 2);
+    capability(kVirtioCapNotify, 0, kVirtioLegacyNotify, 2); // the first one is preferred, and a port needs no decoding
+    capability(kVirtioCapNotify, 1, kNotify, 2);
 }
 
 VirtioDevice::~VirtioDevice() { delete[] _queues; }
@@ -171,11 +172,12 @@ void VirtioDevice::config_io(uint32_t at, bool in, uint32_t size, uint32_t& v) {
     for (uint32_t i = 0; i < size && at + i < n; ++i) v |= static_cast<uint32_t>(c[at + i]) << i * 8u;
 }
 
+void VirtioDevice::kick(uint32_t v) {
+    if ((v & 0xFFFFu) < _queue_count && running()) notify(v & 0xFFFFu);
+}
+
 void VirtioDevice::port_io(uint32_t at, bool in, uint32_t size, uint32_t& v) {
-    if (at == kVirtioLegacyNotify && !in) {
-        if ((v & 0xFFFFu) < _queue_count && running()) notify(v & 0xFFFFu);
-        return;
-    }
+    if (at == kVirtioLegacyNotify && !in) return kick(v);
     Guard guard(_mutex);
     const uint32_t first = msix_enabled() ? kVirtioLegacyMsixConfig : kVirtioLegacyConfig;
     if (at >= first) return config_io(at - first, in, size, v);
@@ -281,6 +283,7 @@ void VirtioDevice::memory_io(uint32_t at, bool in, uint32_t size, uint32_t& v) {
         v = take_isr();
         return;
     }
+    if (at == kNotify && !in) return kick(v);
     Guard guard(_mutex);
     if (at >= kDevice) config_io(at - kDevice, in, size, v);
     else if (at < kVirtioCommonBytes) common(at, in, size, v);

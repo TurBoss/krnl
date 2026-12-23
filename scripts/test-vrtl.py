@@ -163,6 +163,23 @@ def test_linux(console, peer, start=b"vrtl -m 64 -kernel /linux", net=b"-net bri
     console.receive()
 
 
+def test_share(console, _peer):
+    console.run("mkdir /shared")
+    console.run("cp /guest.txt /shared/hello.txt")
+    console.send(b"vrtl -smp 2 -m 256 -kernel /linux64 -initrd /initrd -share fast=/shared -9p plain=/shared "
+                 b"-append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k'\r")
+    console.expect(b"init: ready", 60)
+    for kind, name in ((b"virtiofs", b"fast"), (b"9p", b"plain")):
+        console.send(b"share %s %s\r" % (kind, name))
+        if DISK_TEXT not in console.expect(b"init: share OK"):
+            raise RuntimeError("The Linux guest read the wrong file")
+    console.send(b"reset\r")
+    console.expect(b"vrtl: guest reset")
+    console.receive()
+    if b"written by the guest" not in console.run("cat /shared/from-guest"):
+        raise RuntimeError("The file of the guest is missing")
+
+
 def test_smp(console, peer):
     ports = b"%d:80" % PUBLISHED
     test_linux(console, peer, b"vrtl -smp 4 -m 256 -kernel /linux64 -initrd /initrd",
@@ -170,12 +187,18 @@ def test_smp(console, peer):
 
 
 def test_krnl(console, peer):
-    console.send(b"vrtl -m 128 -smp 2 -kernel /krnl -disk /guest.img,ro " + (b"-net user" if peer else b"") + b" -append 'guest=1 root=/dev/blk0'\r")
+    console.send(b"vrtl -m 128 -smp 2 -kernel /krnl -disk /guest.img,ro -9p host=/,ro " + (b"-net user" if peer else b"") + b" -append 'guest=1 root=/dev/blk0'\r")
     console.expect(b"\r$ \x1b[K", 60)
     console.send(b"/boot/sh -c 'echo inner; cat /proc/cmdline'\r")
     console.expect(b"guest=1")
     console.send(b"/boot/sh -c 'cat /hello.txt; ls -l /'\r")
     console.expect(DISK_TEXT)
+    console.send(b"/boot/sh -c 'echo start p9-srv > /proc/svc'\r")
+    console.expect(b"(p9-srv)")
+    console.expect(b"\r$ \x1b[K")
+    console.send(b"/boot/sh -c 'cat /host/guest.txt; echo no > /host/new || ls /host'\r")
+    console.expect(DISK_TEXT)
+    console.expect(b"guest.img")
     if peer:
         console.send(b"cat /dev/net/dhcp; ping gateway; fetch http://10.0.2.2:%d/\r" % peer.port)
         for marker in (b"ip=10.0.3.15/24", b"icmp_echo_reply", DISK_TEXT):
@@ -256,8 +279,9 @@ def test(options, directory):
     build = Path("build") / ("x86_64-efi" if arch == "x86_64" else "x86-pc-bios")
     root = directory / "root"
     (root / "bin").mkdir(parents=True)
-    for tool in ("vrtl", "cat"):
+    for tool in ("vrtl", "cat", "cp", "mkdir"):
         shutil.copy(Path("build") / arch / f"user/ext2_{tool}.elf", root / "bin" / tool)
+    (root / "guest.txt").write_bytes(DISK_TEXT + b"\n")
     (root / "hello.com").write_bytes(HELLO_COM)
     (root / "tail.com").write_bytes(TAIL_COM)
     (root / "echo.com").write_bytes(ECHO_COM)
@@ -273,7 +297,7 @@ def test(options, directory):
         if options.linux64:
             shutil.copyfile(options.linux64, root / "linux64")
             shutil.copyfile(Path(options.linux64).parents[3] / "guest-initrd", root / "initrd")
-            tests.append(test_smp)
+            tests += [test_smp, test_share]
         shutil.copyfile(kernel, root / "krnl")
         tests.append(test_krnl)
         guest = directory / "guest"
@@ -301,7 +325,7 @@ if __name__ == "__main__":
     parser.add_argument("--arch", choices=("x86", "x86_64"), default="x86_64", help="x86 tests the VM86 backend, with --bochs also VT-x")
     parser.add_argument("--linux", help="also start this 32-bit Linux bzImage, built with tests/vrtl/init.c as its /init")
     parser.add_argument("--linux64", help="also start this x86_64 one with several CPUs")
-    parser.add_argument("--only", choices=("interface", "dos", "linux", "smp", "krnl"), help="run one of the tests")
+    parser.add_argument("--only", choices=("interface", "dos", "linux", "smp", "share", "krnl"), help="run one of the tests")
     parser.add_argument("--accel", default="kvm")
     parser.add_argument("--cpu", default="host")
     parser.add_argument("--bochs", metavar="PROGRAM", help="run this Bochs instead of QEMU")

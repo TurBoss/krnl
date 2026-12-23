@@ -104,6 +104,16 @@ struct [[gnu::packed]] VirtioBlkConfig {
 };
 static_assert(sizeof(VirtioBlkConfig) == 60);
 
+// 9P: the configuration is the length of the tag in 16 bits, and the tag
+inline constexpr uint32_t kVirtio9pFMountTag = 1u << 0;
+
+// File system by FUSE messages: queue 0 is for requests that must not wait, such as FORGET, the others for all else
+inline constexpr uint32_t kVirtioFsTagBytes = 36;
+struct [[gnu::packed]] VirtioFsConfig {
+    char tag[kVirtioFsTagBytes]; // padded with zeroes
+    uint32_t request_queues;
+};
+
 // Network device: queue 0 receives, 1 sends, and so on for each pair; the control queue is behind all of them, with one pair the third
 inline constexpr uint32_t kVirtioNetFCsum = 1u << 0, kVirtioNetFGuestCsum = 1u << 1, kVirtioNetFMac = 1u << 5, kVirtioNetFGuestTso4 = 1u << 7, kVirtioNetFHostTso4 = 1u << 11,
                           kVirtioNetFHostTso6 = 1u << 12, kVirtioNetFMergeable = 1u << 15, kVirtioNetFStatus = 1u << 16, kVirtioNetFCtrlVq = 1u << 17, kVirtioNetFCtrlRx = 1u << 18,

@@ -5,6 +5,7 @@
 
 ```
 vrtl [-m MiB] [-smp CPUS] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]...
+     [-share NAME=DIRECTORY[,ro]]... [-9p NAME=DIRECTORY[,ro]]...
      [-net user|bridge=INTERFACE] [-publish [ADDRESS:]PORT:GUEST-PORT[/udp]]... [-mac ADDRESS]
 vrtl [-m MiB] [-screen auto|window|none] [-jit on|off] FILE [ARGS]
 ```
@@ -19,7 +20,7 @@ vrtl -m 128 -kernel krnl.bzImage -disk root.img -append root=/dev/blk0
 
 `-smp` gives a kernel several CPUs, each on a thread of the host.
 `-disk` takes an image or a block device of the host, with `,ro` read-only.
-`-net` connects the guest to the network of the host, see below.
+`-share` and `-9p` give the guest a directory of the host, `-net` connects it to the host's network, see below.
 
 Ctrl-A x ends the guest, Ctrl-A Ctrl-A sends a Ctrl-A. `vrtl` returns the exit code of a DOS program.
 
@@ -67,7 +68,9 @@ A DOS program has one CPU without a local APIC, and all of its machine runs in o
   MSI-X table, and without MSI-X a level-triggered interrupt, 11, 10, 9 or 5.
 - **VirtIO** (`virtio.cc`): devices are transitional, 1.x or legacy, with indirect descriptors and event indices. The disk
   has a queue for each CPU and four threads that carry out requests at once. It writes zeroes without data from the guest,
-  and discards if it is a block device (`/dev/blkN`, `/dev/blkNpM`) whose drive can. A notification only wakes the threads.
+  and discards if it is a block device (`/dev/blkN`, `/dev/blkNpM`) whose drive can. A notification only wakes the threads
+  (`virtio_workers.cc`), which the shared directories use as well. The kick register is a port, and in memory once more for
+  drivers such as krnl's that map a single BAR.
 
 A lock guards the 8259A, 8254, UART, CMOS, 8042, VGA and I/O APIC; threads of PCI devices take it after their own locks,
 never before. With several CPUs the interpreter carries out one instruction at each exit and there is no JIT, since its
@@ -163,6 +166,28 @@ there. Its card gets a random address unless `-mac` gives one. The frames go thr
 ([networking.md](networking.md)), which reaches the host as well. The card has one pair of queues then and no offloads.
 WiFi cannot do this, as an access point takes only the address that has associated.
 
+## Shared directories
+
+`-share NAME=DIRECTORY` offers a directory by virtio-fs, `-9p` by 9P2000.L for guests without it. In the guest:
+
+```
+mount -t virtiofs NAME /mnt
+mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 NAME /mnt
+echo start p9-srv > /proc/svc        # krnl: the first -9p directory, at /host
+```
+
+virtio-fs is the faster one: Linux splits the reads of a 9P mount without a cache into pages. Both devices translate
+messages (`include/abi/{fuse,p9}.h`) into calls of a `Share` (`share.cc`), which knows files by numbers that it gave the
+guest and by the name in their directory. A guest cannot leave its directory: names with a `/` and `..` are refused, no
+symbolic link is followed or opened, and a lock keeps a guest from replacing part of a path while another thread uses it.
+That holds for one guest: do not give the same writable directory to guests that must not trust each other, as the second one
+could put a link in place between the check and the use.
+
+Owners and permissions are those of the host's files, and `vrtl` acts as root: whoever is root in the guest is so for the
+files in the directory. Missing are hard links, device nodes, extended attributes and files over 4 GiB, which krnl's file
+calls do not have, and DAX. A file that is open stays usable after its removal. The guest keeps attributes for a second, so
+changes by the host appear with that delay.
+
 ## Interrupts and time
 
 `kVmRun` returns with every exit, whether the guest can take an interrupt (`irq_ready`). `vrtl` injects the PIC's vector
@@ -177,12 +202,12 @@ the PIT in each tick makes no progress. Give the outer krnl the option `tsc` the
 ## Test
 
 ```
-make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage build/x86_64/user/ext2_{vrtl,cat,fetch,ping}.elf
+make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage build/x86_64/user/ext2_{vrtl,cat,cp,mkdir,fetch,ping}.elf
 scripts/test-vrtl.py --linux bzImage --linux64 bzImage64   # SVM in QEMU, nested in KVM
 scripts/test-vrtl.py --linux bzImage --accel tcg --cpu max   # SVM emulated by QEMU
 scripts/test-vrtl.py --linux bzImage --bochs .../bin/bochs   # VT-x emulated by Bochs
 scripts/test-vrtl.py --linux bzImage --bochs .../bin/bochs --bochs-cpu corei5_lynnfield_750   # no unrestricted guest
-make ARCH=x86 INTERACTIVE=1 build/x86-pc-bios/krnl.elf build/x86/user/ext2_{vrtl,cat}.elf
+make ARCH=x86 INTERACTIVE=1 build/x86-pc-bios/krnl.elf build/x86/user/ext2_{vrtl,cat,cp,mkdir}.elf
 scripts/test-vrtl.py --arch x86                          # VM86
 scripts/test-vrtl.py --arch x86 --linux bzImage --bochs .../bin/bochs   # a Core Duo: VM86, and VT-x without EPT
 ```

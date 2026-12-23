@@ -108,12 +108,13 @@ protected:
     Vm& _vm;
 
 private:
-    static constexpr uint32_t kPorts = 256, kMemory = 0x8000, kIsr = 0x1000, kDevice = 0x2000;
+    static constexpr uint32_t kPorts = 256, kMemory = 0x8000, kIsr = 0x1000, kDevice = 0x2000, kNotify = 0x3000;
 
     void set_status(uint8_t v);
     void set_legacy_queue(Virtqueue& q, uint32_t page);
     void common(uint32_t at, bool in, uint32_t size, uint32_t& v);
     uint32_t common_read(uint32_t at) const;
+    void kick(uint32_t v);
     void config_io(uint32_t at, bool in, uint32_t size, uint32_t& v);
     uint8_t take_isr();
     void raise_isr(uint8_t bit);

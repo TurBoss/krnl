@@ -7,6 +7,7 @@
 #include "common/pci_client.h"
 #include "common/ring_client.h"
 #include "abi/endian.h"
+#include "abi/p9.h"
 #include "abi/pci.h"
 
 namespace {
@@ -81,22 +82,7 @@ struct VirtioP9Dma {
 };
 static_assert(sizeof(VirtioP9Dma) == 16384);
 
-// 9P2000.L message types
-constexpr uint8_t kP9Rlerror  = 7;
-constexpr uint8_t kP9Tlopen   = 12;
-constexpr uint8_t kP9Tlcreate = 14;
-constexpr uint8_t kP9Tgetattr = 24;
-constexpr uint8_t kP9Tsetattr = 26;
-constexpr uint8_t kP9Treaddir = 40;
-constexpr uint8_t kP9Tmkdir   = 72;
-constexpr uint8_t kP9Trenameat= 74;
-constexpr uint8_t kP9Tunlinkat= 76;
-constexpr uint8_t kP9Tversion = 100;
-constexpr uint8_t kP9Tattach  = 104;
-constexpr uint8_t kP9Twalk    = 110;
-constexpr uint8_t kP9Tread    = 116;
-constexpr uint8_t kP9Twrite   = 118;
-constexpr uint8_t kP9Tclunk   = 120;
+using enum abi::P9Type;
 
 constexpr uint32_t kP9RootFid = 1u;
 constexpr uint32_t kP9TmpFid  = 2u;

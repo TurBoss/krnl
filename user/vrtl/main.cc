@@ -4,7 +4,9 @@
 
 #include "dos.h"
 #include "machine.h"
+#include "virtio_9p.h"
 #include "virtio_blk.h"
+#include "virtio_fs.h"
 #include "virtio_net.h"
 #include "window.h"
 
@@ -20,6 +22,7 @@ namespace {
 
 int usage() {
     fputs("usage: vrtl [-m MiB] [-smp CPUS] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]...\n"
+          "            [-share NAME=DIRECTORY[,ro]]... [-9p NAME=DIRECTORY[,ro]]...\n"
           "            [-net user|bridge=INTERFACE] [-publish [ADDRESS:]PORT:GUEST-PORT[/udp]]... [-mac ADDRESS]\n"
           "       vrtl [-m MiB] [-screen auto|window|none] [-jit on|off] FILE [ARGS]\n"
           "Runs a Linux bzImage or a Multiboot kernel with a serial console, or a DOS program,\n"
@@ -101,6 +104,7 @@ const char* stop_name(Machine::Stop s) {
 extern "C" int main(int argc, char** argv) {
     const char *kernel = nullptr, *append = "", *initrd = nullptr, *net = nullptr, *mac = nullptr;
     usr::Vec<PublishedPort> ports;
+    std::vector<ShareSpec> shares, shares_9p;
     usr::Vec<char*> disks;
     bool window = true, window_text = false, jit = true;
     unsigned long mib = 128, cpus = 1;
@@ -116,6 +120,7 @@ extern "C" int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "-disk")) disks.push(value);
         else if (!strcmp(argv[i], "-net") && (!strcmp(value, "user") || !strncmp(value, "bridge=", 7))) net = value;
         else if (!strcmp(argv[i], "-mac")) mac = value;
+        else if (ShareSpec s; (!strcmp(argv[i], "-share") || !strcmp(argv[i], "-9p")) && s.parse(value)) (argv[i][1] == 's' ? shares : shares_9p).push_back(s);
         else if (PublishedPort p; !strcmp(argv[i], "-publish") && p.parse(value)) ports.push(p);
         else if (!strcmp(argv[i], "-screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w';
         else if (!strcmp(argv[i], "-jit") && (!strcmp(value, "on") || !strcmp(value, "off"))) jit = !strcmp(value, "on");
@@ -160,6 +165,10 @@ extern "C" int main(int argc, char** argv) {
     Devices devices;
     for (char* spec : disks)
         if (!add_disk(vm, devices, spec, static_cast<uint32_t>(cpus))) return 1;
+    for (const ShareSpec& s : shares)
+        if (!devices.add(VirtioFs::open(vm, s))) return 1;
+    for (const ShareSpec& s : shares_9p)
+        if (!devices.add(Virtio9p::open(vm, s))) return 1;
     if (net && !devices.add(open_net(vm, static_cast<uint32_t>(cpus), net, mac, ports))) return 1;
     Machine machine(vm, console, devices.pci);
     if (!machine.set_cpus(static_cast<uint32_t>(cpus))) return 1;

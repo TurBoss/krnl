@@ -1,0 +1,49 @@
+// vrtl: directories of the host by FUSE messages (virtio-fs)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "abi/fuse.h"
+#include "share.h"
+#include "virtio_workers.h"
+
+#include <memory>
+
+namespace vrtl {
+
+class VirtioFs : public VirtioWorkers {
+public:
+    // Prints why it cannot share the directory.
+    static VirtioFs* open(Vm& vm, const ShareSpec& spec);
+
+private:
+    static constexpr uint32_t kPage = 4096, kMaxPages = 128; // of a read or write
+
+    VirtioFs(Vm& vm, Share* share, const std::string& tag);
+
+    const uint8_t* config(size_t& size) const override {
+        size = sizeof(_config);
+        return reinterpret_cast<const uint8_t*>(&_config);
+    }
+    size_t request(uint32_t queue, Chain& chain) override;
+    void reset() override;
+
+    // Writes the answer behind the header and adds up its size; returns 0 or an errno.
+    int carry_out(const abi::FuseInHeader& h, Chain& chain, size_t& written);
+    int change(const abi::FuseInHeader& h, const Chain& chain, abi::FuseAttrOut& out);
+    int read_directory(uint64_t node, const abi::FuseReadIn& in, bool plus, Chain& chain, size_t& written);
+    void forget(const abi::FuseInHeader& h, const Chain& chain);
+
+    ShareFilePtr file(uint64_t handle);
+    uint64_t add(ShareFilePtr file);
+    void release(uint64_t handle);
+
+    std::unique_ptr<Share> _share;
+    hw::VirtioFsConfig _config{};
+    Mutex _mutex;
+    std::unordered_map<uint64_t, ShareFilePtr> _files;
+    uint64_t _next = 1;
+};
+
+} // namespace vrtl

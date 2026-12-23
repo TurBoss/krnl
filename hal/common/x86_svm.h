@@ -369,6 +369,7 @@ struct AmdSvm {
         out->cs = cp(vmcb->cs); out->ds = cp(vmcb->ds); out->es = cp(vmcb->es); out->ss = cp(vmcb->ss);
         out->fs = cp(vmcb->fs); out->gs = cp(vmcb->gs); out->ldtr = cp(vmcb->ldtr); out->tr = cp(vmcb->tr);
         out->gdtr = cp(vmcb->gdtr); out->idtr = cp(vmcb->idtr);
+        out->ss.attrib = static_cast<uint16_t>((out->ss.attrib & ~0x60u) | static_cast<uint32_t>(vmcb->cpl) << 5); // SYSRET leaves the old level in it
         return true;
     }
 
