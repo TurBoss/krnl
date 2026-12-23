@@ -32,6 +32,10 @@ struct Info {
 // Unknown and unsupported formats return an Info with cpp 0
 Info info(abi::PipeFmt f);
 
+// UBWC may compress the format (freedreno ok_ubwc_format for a7xx: no 8 bit UBWC there; SNORM, 32 bit single
+// channel and depth formats other than Z24S8 are not compressed)
+bool ubwc_ok(abi::PipeFmt f);
+
 // Pure integer formats: bits per channel (alpha separately) and signedness; bits 0 for all other formats
 struct IntInfo {
     uint8_t bits = 0;

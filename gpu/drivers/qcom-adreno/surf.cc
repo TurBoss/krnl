@@ -29,7 +29,7 @@ bool plane(const Shape& s, P f, layout::Layout& out) {
     }
     // The display reads linear rows; UBWC of storage images is not used yet
     if (s.use & abi::kTexUseScanout) d.tile = layout::Tile::kLinear, d.ubwc = false;
-    if (s.use & abi::kTexUseStorage) d.ubwc = false;
+    if ((s.use & abi::kTexUseStorage) || !fmt::ubwc_ok(f)) d.ubwc = false;
     return layout::compute(d, out);
 }
 

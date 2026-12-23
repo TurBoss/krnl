@@ -2544,6 +2544,20 @@ static void test_surf() {
     CHECK(surf::view(t, v, sp));
     CHECK(v.swiz[0] == fmt::kZ && v.swiz[3] == fmt::kOne);
 
+    // Formats UBWC cannot compress stay uncompressed in the tiled layout
+    for (P f : {P::kR8Unorm, P::kR32Float, P::kR32Uint, P::kR8G8B8A8Snorm, P::kZ16Unorm, P::kZ32Float, P::kR9G9B9E5Float}) {
+        gpu::pipe::Texture u;
+        u.fmt = f, u.width = u.height = 64;
+        CHECK(surf::planes(surf::shape(u), p));
+        CHECK(!p.main.ubwc);
+    }
+    for (P f : {P::kR8G8Unorm, P::kB8G8R8A8Srgb, P::kR16G16B16A16Float, P::kR32G32B32A32Uint, P::kZ24UnormS8Uint}) {
+        gpu::pipe::Texture u;
+        u.fmt = f, u.width = u.height = 64;
+        CHECK(surf::planes(surf::shape(u), p));
+        CHECK(p.main.ubwc);
+    }
+
     // Z32F_S8: depth and a page aligned stencil plane
     gpu::pipe::Texture z;
     z.fmt = P::kZ32FloatS8X24Uint, z.width = 100, z.height = 50;

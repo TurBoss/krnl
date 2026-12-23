@@ -43,6 +43,22 @@ bool target_of(const gpu::pipe::Surface& s, bool stencil_plane, Target& t) {
     return true;
 }
 
+// Format of texel copies: bits pass unchanged (SNORM would clamp -128, sRGB would round trip through linear), with
+// the same UBWC compatibility as the texture format (turnip copy_format)
+P copy_format(P f) {
+    switch (f) {
+        case P::kR8Snorm: return P::kR8Unorm;
+        case P::kR8G8Snorm: return P::kR8G8Unorm;
+        case P::kR8G8B8A8Snorm: case P::kR8G8B8A8Srgb: return P::kR8G8B8A8Unorm;
+        case P::kB8G8R8A8Srgb: return P::kB8G8R8A8Unorm;
+        case P::kR16Snorm: return P::kR16Unorm;
+        case P::kR16G16Snorm: return P::kR16G16Unorm;
+        case P::kR16G16B16A16Snorm: return P::kR16G16B16A16Unorm;
+        case P::kR9G9B9E5Float: return P::kR32Uint;
+        default: return f;
+    }
+}
+
 bool integer(P f) {
     const uint8_t k = gpu::pipe::fmt_info(f).kind;
     return k == gpu::pipe::kUint || k == gpu::pipe::kSint;
@@ -128,7 +144,7 @@ bool Driver::texel_copy(const gpu::pipe::Texture& t, uint32_t level, uint32_t la
     surf::Planes p;
     if (!surf::planes(surf::shape(t), p)) return fail("no layout");
     const layout::Layout& tl = stencil_plane ? p.stencil : p.main;
-    P f = t.fmt;
+    P f = copy_format(t.fmt);
     if (f == P::kZ32FloatS8X24Uint) f = stencil_plane ? P::kS8Uint : P::kZ32Float;
     const uint64_t base = mem::Space::iova(t.mem.vram) + (stencil_plane ? p.stencil_offset : 0);
     const rt::Surface ts{&tl, base, f, level, layer, 1};

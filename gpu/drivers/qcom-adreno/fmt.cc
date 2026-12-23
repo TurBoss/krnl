@@ -130,4 +130,20 @@ IntInfo int_info(abi::PipeFmt f) {
     }
 }
 
+bool ubwc_ok(abi::PipeFmt f) {
+    switch (info(f).rt) {
+        case 0x0a: case 0x0e: case 0x0f: case 0x11: case 0x12: // 5_5_5_1, 5_6_5, 8_8 UNORM/UINT/SINT
+        case 0x17: case 0x18: case 0x19:                        // 16 FLOAT/UINT/SINT
+        case 0x30: case 0x31: case 0x33: case 0x34:             // 8_8_8_8 UNORM, X8, UINT, SINT
+        case 0x37: case 0x3a: case 0x42:                        // 10_10_10_2 UNORM_DEST/UINT, 11_11_10_FLOAT
+        case 0x45: case 0x46: case 0x47:                        // 16_16 FLOAT/UINT/SINT
+        case 0x62: case 0x63: case 0x64:                        // 16_16_16_16 FLOAT/UINT/SINT
+        case 0x68: case 0x69: case 0x83: case 0x84:             // 32_32 and 32_32_32_32 UINT/SINT
+        case 0x91: case 0xa0:                                   // Z24_UNORM_S8_UINT (and as R8G8B8A8)
+            return true;
+        default:
+            return false;
+    }
+}
+
 } // namespace fb::adreno::fmt
