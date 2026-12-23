@@ -32,7 +32,8 @@ namespace {
 
 inline void mb() { blk::blk_mb(); }
 
-constexpr size_t kMaxShmPages = 64; // pinned pages per client SHM: up to 256 KiB scatter/gather request
+constexpr size_t kMaxShmPages = 256; // pinned pages per client SHM: up to 1 MiB pipelined ring buffer
+constexpr size_t kMaxSgSegs   = 64;  // up to 256 KiB per individual scatter/gather request
 
 struct ShmPins {
     uint64_t pa[kMaxShmPages];
@@ -192,8 +193,8 @@ uint32_t g_ra_pages = 0;
 uint32_t g_flush_merges = 0;
 uint32_t g_batch_ios = 0;
 uint8_t* g_ra_buf = nullptr;
-constexpr uint32_t kMaxRaPages = 32u; // up to 128 KiB per sequential read-ahead or coalesced flush burst
-constexpr size_t   kMaxIpcBatch = 8u; // drain up to 8 queued IPC requests per turn for higher queue depth
+constexpr uint32_t kMaxRaPages = 32u;  // up to 128 KiB per sequential read-ahead or coalesced flush burst
+constexpr size_t   kMaxIpcBatch = abi::kRingCapacity - 1u; // 15 replies + 1 recv fit in one 16-slot IoRing
 
 blk::DmaMem g_dma; // buffer for drivers that only do DMA
 uint32_t g_pid = 0;
@@ -303,7 +304,7 @@ bool direct_io(const Disk& d, bool write, uint64_t sec, const abi::IpcMsg& msg, 
     if (!dev->io_direct_sg || msg.shm_offset + bytes > kMaxShmPages * kPageBytes) return false;
     const ShmPins* pins = resolve_client_shm_pages(g_ring, msg.shm_id, (msg.shm_offset + bytes + kPageBytes - 1u) / kPageBytes);
     if (!pins) return false;
-    blk::SgSeg segs[kMaxShmPages]{};
+    blk::SgSeg segs[kMaxSgSegs]{};
     size_t n = 0;
     for (uint32_t off = msg.shm_offset, left = bytes, take; left; off += take, left -= take) {
         const uint32_t in_page = off % kPageBytes;
@@ -311,7 +312,10 @@ bool direct_io(const Disk& d, bool write, uint64_t sec, const abi::IpcMsg& msg, 
         const uint64_t pa = pins->pa[off / kPageBytes] + in_page;
         if (dev->dma32 && pa + take > blk::kDma32) return false;
         if (n && segs[n - 1u].phys_addr + segs[n - 1u].byte_len == pa) segs[n - 1u].byte_len += take;
-        else segs[n++] = blk::SgSeg{pa, take};
+        else {
+            if (n >= kMaxSgSegs) return false;
+            segs[n++] = blk::SgSeg{pa, take};
+        }
     }
     d.written |= write;
     mb();
@@ -1123,31 +1127,44 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
         abi::sys_ring_enter(&g_ring, 0);
 
         int32_t r0 = abi::kErrAgain;
+        uint32_t r0_flags = 0;
         abi::Cqe cqe;
         while (usr::ring_pop_cqe(g_ring, cqe)) {
-            if (cqe.user_data == 241u) r0 = cqe.result;
+            if (cqe.user_data == 241u) {
+                r0 = cqe.result;
+                r0_flags = cqe.flags;
+            }
         }
         if (r0 <= 0) {
             if (tries && r0 == abi::kErrAgain) --tries;
             continue;
         }
 
-        // Only drain queued IPC requests when multiple clients have devices open (zero overhead on QD=1).
+        // Drain queued IPC requests only when the kernel signaled kCqeFlagMore (zero extra traps on QD=1).
         size_t nmsgs = 1u;
-        if (g_opens.count() > 1u) {
-            while (nmsgs < kMaxIpcBatch) {
-                abi::Sqe poll = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
-                                              reinterpret_cast<uintptr_t>(&msgs[nmsgs]),
-                                              sizeof(abi::IpcMsg), abi::kIpcRecvNoWait, 242);
-                if (usr::ring_call(g_ring, poll) <= 0) break;
-                ++nmsgs;
+        bool more = (r0_flags & abi::kCqeFlagMore) != 0;
+        while (more && nmsgs < kMaxIpcBatch) {
+            usr::ring_push(g_ring, usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny,
+                                                 reinterpret_cast<uintptr_t>(&msgs[nmsgs]),
+                                                 sizeof(abi::IpcMsg), abi::kIpcRecvNoWait, 242));
+            abi::sys_ring_enter(&g_ring, 0);
+            int32_t pr = abi::kErrAgain;
+            uint32_t pflags = 0;
+            while (usr::ring_pop_cqe(g_ring, cqe)) {
+                if (cqe.user_data == 242u) {
+                    pr = cqe.result;
+                    pflags = cqe.flags;
+                }
             }
+            if (pr <= 0) break;
+            ++nmsgs;
+            more = (pflags & abi::kCqeFlagMore) != 0;
         }
 
         size_t idx = 0;
         while (idx < nmsgs) {
             if (nmsgs - idx >= 2u) {
-                static blk::SgSeg bsegs[kMaxIpcBatch][kMaxShmPages];
+                static blk::SgSeg bsegs[kMaxIpcBatch][kMaxSgSegs];
                 const Disk* bdisk = nullptr;
                 blk::SgBatchReq sg_reqs[kMaxIpcBatch]{};
                 uint32_t blens[kMaxIpcBatch]{};
@@ -1156,7 +1173,7 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
                     const Disk* d = nullptr;
                     blk::SgBatchReq rq{};
                     uint32_t rlen = 0;
-                    if (!prepare_direct_batch_req(msgs[j], ep_ctl, d, bsegs[bcount], kMaxShmPages, rq, rlen)) break;
+                    if (!prepare_direct_batch_req(msgs[j], ep_ctl, d, bsegs[bcount], kMaxSgSegs, rq, rlen)) break;
                     if (bdisk && d != bdisk) break;
                     const uint32_t ss = d->sector_size();
                     const uint64_t nsec = rlen / ss;
