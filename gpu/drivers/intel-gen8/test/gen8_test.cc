@@ -547,6 +547,30 @@ void test_dp() {
     }
 }
 
+// BDW DDI B training against a sink that asks for swing 3: the port drives swing 2 at most and reports it reached
+void test_dp_train() {
+    const uint32_t errors = g_card.errors;
+    g_card.regs.assign(g_card.regs.size(), 0);
+    Model m(false);
+    Device d;
+    d.chip = {0x1616, Platform::kBdw, true, platform_info(Platform::kBdw).name};
+    d.info_hw = &platform_info(Platform::kBdw);
+    DpSink& s = m.sinks.dp[0xe4110] = dp_sink(0x12, 0x14, 4, make_edid(0, 0x46));
+    s.want_vs = 3;
+    intel::DpLink l;
+    l.rate = 270000, l.lanes = 4, l.enhanced = true;
+    intel::ddi::DpPort<Device> port{d, 1};
+    g_card.step = 10;
+    const bool ok = intel::dp_link_train(d, intel::AuxCh{0xe4110, intel::ddi::aux_send(125000)}, l, port);
+    g_card.step = 0;
+    CHECK(ok && s.trained && s.lane_sets.size() >= 2 && s.lane_sets[0] == 0);
+    for (size_t i = 1; i < s.lane_sets.size(); ++i) CHECK(s.lane_sets[i] == (2 | intel::dp::kMaxSwingReached));
+    CHECK(l.vswing[0] == 2 && l.preemph[0] == 0 && port.entry == 7);
+    CHECK((Model::at(intel::ddi::buf_ctl(1)) >> intel::ddi::kBufTransShift & 0xf) == 7);
+    CHECK((Model::at(intel::ddi::dp_tp_ctl(1)) & intel::ddi::kTpPatMask) == intel::ddi::kTpNormal);
+    if (g_card.errors != errors) printf("dp: training at the swing limit failed\n");
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     test_ids();
@@ -555,6 +579,7 @@ int main() {
     test_ppgtt();
     test_pll();
     test_dp();
+    test_dp_train();
     test_gpu(Platform::kBdw, 0x1616);
     test_gpu(Platform::kChv, 0x22b0);
     test_gpu(Platform::kSkl, 0x1912);

@@ -21,12 +21,32 @@ inline std::vector<uint8_t> make_edid(uint32_t ext, uint8_t tag) {
     return e;
 }
 
-// A DP receiver: DPCD and EDID over I2C-over-AUX; answers only at divider `need_div` if set
+// A DP receiver: DPCD and EDID over I2C-over-AUX; answers only at divider `need_div` if set. Training: clock
+// recovery locks once every lane drives swing `want_vs` or reports MAX_SWING_REACHED, which it requests until then.
 struct DpSink {
     std::vector<uint8_t> edid;
     std::map<uint32_t, uint8_t> dpcd;
     uint32_t need_div = 0;
     uint8_t i2c_off = 0, i2c_seg = 0;
+    uint8_t want_vs = 0;
+    std::vector<uint8_t> lane_sets; // TRAINING_LANE0_SET of every pattern write
+    bool trained = false;
+
+    void train() {
+        const uint8_t pat = dpcd[0x102] & 0xf, lanes = dpcd[0x101] & 0x1f;
+        if (!pat) return;
+        lane_sets.push_back(dpcd[0x103]);
+        bool cr = pat != 1 ? (dpcd[0x202] & 1) != 0 : true;
+        for (uint32_t ln = 0; pat == 1 && ln < lanes; ++ln)
+            if ((dpcd[0x103 + ln] & 3) < want_vs && !(dpcd[0x103 + ln] & 4)) cr = false;
+        const bool eq = cr && pat != 1;
+        trained = trained || eq;
+        const uint8_t lane = static_cast<uint8_t>((cr ? 1 : 0) | (eq ? 6 : 0));
+        dpcd[0x202] = static_cast<uint8_t>(lanes >= 2 ? lane | lane << 4 : lane);
+        dpcd[0x203] = static_cast<uint8_t>(lanes >= 4 ? lane | lane << 4 : 0);
+        dpcd[0x204] = eq ? 1 : 0;
+        dpcd[0x206] = dpcd[0x207] = static_cast<uint8_t>(want_vs | want_vs << 4);
+    }
 };
 
 // GMBUS0-3 at gm0 (vol 2c GMBUS0-GMBUS3): index reads at 0x50, segment pointer writes at 0x30. AUX control and
@@ -119,6 +139,7 @@ struct Sinks {
             rx_len = 1 + len;
         } else if (req == 0x8) {
             for (uint32_t i = 0; i < len; ++i) s.dpcd[addr + i] = tx[4 + i];
+            if (addr <= 0x102 && addr + len > 0x102) s.train();
         } else if ((req & ~4) == 0x0) {
             if (addr == 0x50 || addr == 0x30) {
                 if (len == 1) (addr == 0x30 ? s.i2c_seg : s.i2c_off) = tx[4];
