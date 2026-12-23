@@ -12,6 +12,7 @@ void attach_mali400(abi::IoRing& ring, FbDev& display);
 void attach_mali_bifrost(abi::IoRing& ring, FbDev& display);
 void attach_mali_valhall(abi::IoRing& ring, FbDev& display);
 void attach_pvr_rogue(abi::IoRing& ring, FbDev& display);
+void attach_qcom_adreno(abi::IoRing& ring, FbDev& display);
 void attach_powervr_pcx(abi::IoRing& ring, FbDev& display);
 
 namespace {
@@ -417,6 +418,7 @@ FbDev* probe_display(abi::IoRing& ring) {
         });
         if (plat) {
             attach_mali_bifrost(ring, *plat);
+            attach_qcom_adreno(ring, *plat);
             attach_mali_valhall(ring, *plat);
             return plat;
         }
@@ -428,6 +430,7 @@ FbDev* probe_display(abi::IoRing& ring) {
         attach_mali_bifrost(ring, *d);
         attach_mali_valhall(ring, *d);
         attach_pvr_rogue(ring, *d);
+        attach_qcom_adreno(ring, *d);
         return d;
     }
 

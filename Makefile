@@ -2486,6 +2486,8 @@ SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS)
 
 MALI_VALHALL_OBJS := $(patsubst %,$(USER_DIR)/fb_mali_valhall_%.o,driver device)
 SUN_FFB_OBJS := $(patsubst %,$(USER_DIR)/fb_sun_ffb_%.o,driver ffb_2d ffb_display ffb_3d ffb_fog afb)
+QCOM_ADRENO_SRCS := driver chip hfi rpmh mmu gmu gpu layout cs fmt desc border ir3_isa rt gfx prim vfd blit tex mem prog surf queue hooks draw ir3_cg ir3_ra ir3_emit compute render static_regs
+QCOM_ADRENO_OBJS := $(patsubst %,$(USER_DIR)/fb_qcom_adreno_%.o,$(QCOM_ADRENO_SRCS))
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
@@ -2508,6 +2510,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_pvr_rogue_pds.o \
 	$(USER_DIR)/fb_pvr_rogue_usc.o \
 	$(USER_DIR)/fb_pvr_rogue_cdm.o \
+	$(QCOM_ADRENO_OBJS) \
 	$(USER_DIR)/fb_sgi_vpro.o \
 	$(USER_DIR)/fb_sgi_vpro_vpro_vtg.o \
 	$(USER_DIR)/fb_sgi_vpro_vpro_dma.o \
@@ -2881,6 +2884,11 @@ $(USER_DIR)/fb_3dfx.o: gpu/drivers/3dfx-voodoo/driver.cc $(VOODOO_HDRS)
 $(USER_DIR)/fb_3dfx_%.o: gpu/drivers/3dfx-voodoo/%.cc $(VOODOO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
+QCOM_ADRENO_HDRS := $(wildcard gpu/drivers/qcom-adreno/*.h) $(FB_DRV_H) $(ABI_HDRS) user/common/vec.h user/common/hwio.h user/common/klog.h
+$(USER_DIR)/fb_qcom_adreno_%.o: gpu/drivers/qcom-adreno/%.cc $(QCOM_ADRENO_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 SGI_IMPACT_HDRS := $(wildcard gpu/drivers/sgi-impact/*.h) gpu/drivers/sgi-common/xio.h gpu/drivers/common/tnl.h gpu/drivers/common/firmware.h gpu/drivers/common/fixed_util.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(FB_DRV_H) $(I2C_CORE_HDRS) $(ABI_HDRS) user/common/klog.h
 $(USER_DIR)/fb_sgi_impact_%.o: gpu/drivers/sgi-impact/%.cc $(SGI_IMPACT_HDRS)
