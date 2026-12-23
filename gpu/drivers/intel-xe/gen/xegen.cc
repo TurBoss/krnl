@@ -508,6 +508,14 @@ private:
             size_t j = at + name.size();
             while (j < text.size() && text[j] == ' ') ++j;
             if (text.compare(j, 2, "[]") == 0 || text.compare(j, 1, "=") == 0) return at;
+            // sized arrays only as const declarations: `const u64 name[2][8] = {`
+            const size_t bol = text.rfind('\n', at);
+            if (text.compare(j, 1, "[") || text.substr(bol + 1, at - bol - 1).find("const ") == std::string::npos) continue;
+            while (j < text.size() && text[j] == '[') {
+                j = text.find(']', j) + 1;
+                while (j < text.size() && text[j] == ' ') ++j;
+            }
+            if (text.compare(j, 1, "=") == 0) return at;
         }
         fail("table not found: " + name);
     }
@@ -819,7 +827,24 @@ std::string genDisp14(Linux& lx) {
         o += std::format("    {{{}, {}, {}}},\n", hex(fieldOr0(e, "page_mask", en)), fieldOr0(e, "type", en),
                          fieldOr0(e, "num_channels", en));
     }
-    return o + "};\n\n";
+    o += "};\n\n";
+
+    // C10 HDMI TMDS PLL charge pump curves of intel_snps_hdmi_pll_compute_c10pll(), one row per V2I point
+    const std::string sf = kI915 + "display/intel_snps_hdmi_pll.c";
+    for (const auto& [arr, out] : {std::pair{"c10_curve_freq_hz", "kC10CurveFreqHz"}, {"c10_curve_0", "kC10Curve0"},
+                                   {"c10_curve_1", "kC10Curve1"}, {"c10_curve_2", "kC10Curve2"}}) {
+        const Table t = lx.table(sf, arr, {});
+        if (t.root.list.size() != 2) fail(std::string(arr) + " rows");
+        o += std::format("inline constexpr uint64_t {}[2][8] = {{\n", out);
+        for (const auto& row : t.root.list) {
+            if (row.list.size() != 8) fail(std::string(arr) + " columns");
+            o += "    {";
+            for (size_t i = 0; i < 8; ++i) o += std::format("{}{}ull", i ? ", " : "", ev(row.list[i]));
+            o += "},\n";
+        }
+        o += "};\n";
+    }
+    return o + "\n";
 }
 
 std::string genCdclk(Linux& lx) {

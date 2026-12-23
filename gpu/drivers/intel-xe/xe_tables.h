@@ -98,6 +98,10 @@
 //   drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c:1094 _mtl_c20_trans_hdmi
 //   drivers/gpu/drm/i915/display/intel_dram.h enum intel_dram_type
 //   drivers/gpu/drm/i915/display/intel_display_power.c:1588 tgl_buddy_page_masks
+//   drivers/gpu/drm/i915/display/intel_snps_hdmi_pll.c:294 c10_curve_freq_hz
+//   drivers/gpu/drm/i915/display/intel_snps_hdmi_pll.c:302 c10_curve_0
+//   drivers/gpu/drm/i915/display/intel_snps_hdmi_pll.c:307 c10_curve_1
+//   drivers/gpu/drm/i915/display/intel_snps_hdmi_pll.c:315 c10_curve_2
 //   drivers/gpu/drm/i915/display/intel_dpll_mgr.c:2646 icl_dp_combo_pll_24MHz_values
 //   drivers/gpu/drm/i915/display/intel_dpll_mgr.c:2675 icl_dp_combo_pll_19_2MHz_values
 //   drivers/gpu/drm/i915/display/intel_combo_phy.c:34 icl_procmon_values
@@ -120,6 +124,7 @@
 // Copyright © 2020 Intel Corporation
 // Copyright © 2021 Intel Corporation
 // Copyright © 2023 Intel Corporation
+// Copyright © 2025 Synopsys, Inc., Intel Corporation
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
 // copy of this software and associated documentation files (the "Software"),
@@ -508,6 +513,23 @@ inline constexpr BuddyPageMask kBuddyPageMasks[] = {
     {0x1e, 6, 2},
     {0x38, 5, 4},
     {0x38, 7, 4},
+};
+
+inline constexpr uint64_t kC10CurveFreqHz[2][8] = {
+    {2500000000ull, 3000000000ull, 3000000000ull, 3500000000ull, 3500000000ull, 4000000000ull, 4000000000ull, 5000000000ull},
+    {4000000000ull, 4600000000ull, 4601000000ull, 5400000000ull, 5401000000ull, 6600000000ull, 6601000000ull, 8001000000ull},
+};
+inline constexpr uint64_t kC10Curve0[2][8] = {
+    {41174500ull, 48605500ull, 42973700ull, 49433100ull, 42408600ull, 47681900ull, 40297400ull, 49131400ull},
+    {82056800ull, 94420700ull, 82323400ull, 96370600ull, 81273300ull, 98630100ull, 81728700ull, 99105700ull},
+};
+inline constexpr uint64_t kC10Curve1[2][8] = {
+    {73300000000000ull, 66000000000000ull, 83100000000000ull, 75300000000000ull, 99700000000000ull, 92300000000000ull, 125000000000000ull, 110000000000000ull},
+    {53700000000000ull, 47700000000000ull, 62200000000000ull, 54400000000000ull, 75100000000000ull, 63400000000000ull, 90600000000000ull, 76300000000000ull},
+};
+inline constexpr uint64_t kC10Curve2[2][8] = {
+    {2415790000ull, 3136460000ull, 2581990000ull, 3222670000ull, 2529330000ull, 3042020000ull, 2336970000ull, 3191460000ull},
+    {4808390000ull, 5994250000ull, 4832730000ull, 6193730000ull, 4737700000ull, 6428750000ull, 4779200000ull, 6479340000ull},
 };
 
 // DP link rates for the combo PLL (icl_dp_combo_pll_24MHz_values), register field values.
