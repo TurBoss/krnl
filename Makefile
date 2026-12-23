@@ -100,6 +100,10 @@ else ifeq ($(ARCH),arm)
   USER_LD     := user/user32.ld
   RIVR_TARGET := arm-krnl
   QEMU        := qemu-system-arm
+  # Reaches only start.o, hal.o and boot_mods.o: code built for all ARM platforms must stay ARMv6K-safe
+  ifeq ($(PLATFORM),tegra)
+    HAL_PLATFORM_FLAGS += -march=armv7-a -mtune=cortex-a9
+  endif
   ifeq ($(PLATFORM),raspi0)
     QEMUFLAGS := -machine raspi0 -nographic
   else
@@ -3723,7 +3727,7 @@ $(KRNL_REV_STAMP): FORCE
 	@mkdir -p $(dir $@)
 	@echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' | cmp -s - $@ || echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' > $@
 
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/common/*.h include/hal/*.h include/abi/*.h) $(USER_DIR)/.interactive_mode
+$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/$(ARCH)/common/*.h hal/common/*.h include/hal/*.h include/abi/*.h) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 
