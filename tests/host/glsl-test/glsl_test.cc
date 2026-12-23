@@ -428,6 +428,7 @@ static void run_es3();
 static void run_es320();
 static void run_prelude();
 static void run_piglit_fixes();
+static void run_pruning();
 static void run_block_components();
 static void run_units();
 static void run_explicit_loc();
@@ -562,6 +563,7 @@ int main(int argc, char** argv) {
     run_block_components();
     run_explicit_loc();
     run_sample_shading();
+    run_pruning();
     run_binaries();
     printf("corpus: %d positive, %d preprocessor, %d negative shaders, %d programs linked\n", n_pos, n_pp, n_neg, n_link);
     printf("checks: %d passed, %d failed\n", passes, fails);
@@ -582,6 +584,7 @@ int main(int argc, char** argv) {
 #include "es320_cases.inc"
 #include "prelude_cases.inc"
 #include "piglit_fix_cases.inc"
+#include "prune_cases.inc"
 
 // ---- GL_ARB_explicit_attrib_location ----
 

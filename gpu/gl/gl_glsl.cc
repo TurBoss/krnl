@@ -248,6 +248,9 @@ void release_link(ProgObj& p) {
     pipe_shader_destroy(p.cs_id);
     p.cs_id = 0;
     for (uint32_t& id : p.vs_clip_id) pipe_shader_destroy(id), id = 0;
+    pipe_shader_destroy(p.vs_full_id), pipe_shader_destroy(p.vs_full_raw_id);
+    for (uint32_t& id : p.vs_full_clip_id) pipe_shader_destroy(id), id = 0;
+    p.vs_full_id = p.vs_full_raw_id = 0;
     p.vs_id = p.fs_id = p.gs_id = p.tc_id = p.te_id = p.vs_raw_id = 0, p.fs_ddy = p.fs_mask = p.views = -1;
     for (const FsVariant& v : p.fs_variants) pipe_shader_destroy(v.id);
     p.fs_variants.clear();
@@ -800,17 +803,23 @@ bool lower_position_clip(gpu::shader::Module& m, uint32_t slot) {
     return !m.failed() && S::validate(m);
 }
 
-// Last vertex stage of program p for the current user clip planes and vertex colour clamping
-uint32_t vs_variant_id(ProgObj& p) {
+// Last vertex stage of program p for the current user clip planes and vertex colour clamping; full: the vertex
+// stage with every output (prg.vs_full) for the raster position
+uint32_t vs_variant_id(ProgObj& p, bool full) {
     const GlContext& g = ctx();
-    const uint32_t s = p.prg.last(), base = stage_id(p, s);
-    const gpu::shader::Module& last = p.prg.stage(s);
+    const bool fv = full && !p.prg.vs_full.code.empty(); // only kept when the vertex stage is the last
+    if (fv && !p.vs_full_id && !(p.vs_full_id = create_vertex_shader(p.prg.vs_full, true)))
+        return set_err(GL_OUT_OF_MEMORY), stage_id(p, p.prg.last());
+    const uint32_t s = p.prg.last(), base = fv ? p.vs_full_id : stage_id(p, s);
+    const gpu::shader::Module& last = fv ? p.prg.vs_full : p.prg.stage(s);
+    uint32_t(&clip_id)[2] = fv ? p.vs_full_clip_id : p.vs_clip_id;
+    uint32_t& raw_id = fv ? p.vs_full_raw_id : p.vs_raw_id;
     const bool clamp = vertex_clamp(g);
     // Integer capable devices have the constants to spare; before GLSL 1.30 this clipping is undefined
     if (g.clip_plane_mask && p.own_vs && S()->opt.max_version >= 130 &&
         !(p.prg.flags & (sl::kPrgClipVertex | sl::kPrgClipDistance))) {
         const uint32_t slot = static_cast<uint32_t>(p.prg.defaults[s].size() / 4u); // after the stage's uniforms
-        uint32_t& id = p.vs_clip_id[clamp];
+        uint32_t& id = clip_id[clamp];
         if (!id) id = create_edited_shader(last, base, [&](gpu::shader::Module& m) {
             return lower_position_clip(m, slot) && (!clamp || lower_color_clamp(m) || true); // it may write no colour
         });
@@ -828,8 +837,8 @@ uint32_t vs_variant_id(ProgObj& p) {
         }
     }
     if (clamp) return base;
-    if (!p.vs_raw_id) p.vs_raw_id = create_vertex_shader(last, false);
-    return p.vs_raw_id ? p.vs_raw_id : base;
+    if (!raw_id) raw_id = create_vertex_shader(last, false);
+    return raw_id ? raw_id : base;
 }
 
 // Fragment program with the alpha test (GL 2.1 section 4.1.4) of alpha function code af (ff_alpha_code) on

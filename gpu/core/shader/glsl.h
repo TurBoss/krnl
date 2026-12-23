@@ -213,7 +213,8 @@ constexpr uint32_t kShDiscard = 1u << 0, kShFragDepth = 1u << 1, kShFragColor = 
                    kShStreams = 1u << 14, kShBadStream = 1u << 15, // emits to a vertex stream other than 0, beyond the limit
                    kShPrecise = 1u << 16, // declares a precise variable, member or parameter
                    kShTexSamples = 1u << 17, // textureSamples()
-                   kShSpirv = 1u << 18, kShXfb = 1u << 19; // from a SPIR-V module, whose execution mode Xfb selects the captured outputs
+                   kShSpirv = 1u << 18, kShXfb = 1u << 19, // from a SPIR-V module, whose execution mode Xfb selects the captured outputs
+                   kShReplaced = 1u << 20; // fragment stage another program replaces, set by the caller
 
 // A compiled shader: log plus the checked AST link() consumes. Move-only.
 struct Shader {
@@ -470,6 +471,7 @@ struct Program {
     bool no_memory = false; // nothing else is valid then
     bool compute = false;        // vs is a compute shader, the program's only stage with the index 0 of per-stage arrays
     Module vs, fs, gs, tc, te;   // validated IR
+    Module vs_full;              // vs before unread outputs were dropped (empty if none were), for glRasterPos
     bool has_gs = false, has_tc = false, has_te = false;
     Module& stage(uint32_t s) { return s == kLinkVertex ? vs : s == kLinkFragment ? fs : s == kLinkGeometry ? gs : s == kLinkControl ? tc : te; }
     const Module& stage(uint32_t s) const { return const_cast<Program*>(this)->stage(s); }

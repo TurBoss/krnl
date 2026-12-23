@@ -149,7 +149,7 @@ bool arb_lower_color_material(ProgObj& p, const ArbProg& vp, uint32_t cm, uint32
 bool arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& key, uint32_t cm, uint32_t plain, ProgObj& p, uint32_t& alpha_off) {
     namespace S = gpu::shader;
     alpha_off = sl::kNoSlot;
-    if ((!vp || !fp) && !ff_link(key, 0, 0, p, alpha_off)) return false;
+    if ((!vp || !fp) && !ff_link(key, 0, 0, p, alpha_off, fp != nullptr)) return false;
     if (fp) alpha_off = sl::kNoSlot;
     sl::Program& prg = p.prg;
     uint32_t slots[2];
@@ -160,6 +160,7 @@ bool arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& key, u
         S::Module m;
         ok = arb_module(*vp, slots[0], m);
         prg.vs = static_cast<S::Module&&>(m);
+        prg.vs_full = S::Module{};
         slots[0] += static_cast<uint32_t>(vp->prg.params.size());
         ok = ok && (!cm || arb_lower_color_material(p, *vp, cm, slots[0]));
         // Conventional bindings read the built-in attribute state, vertex.attrib[n] the generic one
@@ -1821,7 +1822,7 @@ bool buf_read(uint32_t handle, uint8_t* out, size_t size) {
 bool raster_vertex_gpu(ProgObj& p, const float pos[4], RasterVertex& out) {
     GlContext& g = ctx();
     GlslState* st = S();
-    const auto& io = p.prg.vs.outputs;
+    const auto& io = raster_vs(p.prg).outputs; // as the probe binds
     const uint32_t no = static_cast<uint32_t>(io.size()), stride = no * 16u;
     if (!(g.pipe_caps.features & abi::kPipeFeatStreamOut) || !g.ready || no > abi::kPipeMaxStreamDecls ||
         (g.bound_fbo && g.dfb.status != GL_FRAMEBUFFER_COMPLETE))

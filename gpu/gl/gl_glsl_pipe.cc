@@ -991,8 +991,9 @@ uint32_t fs_variant_id(ProgObj& p) {
 }
 
 void bind_shaders(ProgObj& p) {
-    // Probes run the vertex shader alone
-    const uint32_t last = vs_variant_id(p), s = p.prg.last(), n = S()->cap_pass == CapPass::kProbe ? 3u : p.te_id ? 6u : p.gs_id ? 4u : 3u;
+    // Probes run the vertex shader alone, with every output
+    const bool probe = S()->cap_pass == CapPass::kProbe;
+    const uint32_t last = vs_variant_id(p, probe), s = p.prg.last(), n = probe ? 3u : p.te_id ? 6u : p.gs_id ? 4u : 3u;
     auto id = [&](uint32_t k) { return k == s ? last : stage_id(p, k); };
     uint32_t w[8];
     hdr(w, GpuCmdOp::kPipeBindShaders, n);
@@ -1074,7 +1075,7 @@ bool glsl_raster_vertex(const float pos[4], RasterVertex& out) {
     if (samples_in_vertex(*p) && raster_vertex_gpu(*p, pos, out)) return true;
     if (!p->vs_cpu) {
         ip::Program* made = nullptr;
-        if (!usr::Session::run([&] { made = ip::create(p->prg.vs); })) return set_err(GL_OUT_OF_MEMORY), false;
+        if (!usr::Session::run([&] { made = ip::create(raster_vs(p->prg)); })) return set_err(GL_OUT_OF_MEMORY), false;
         if (!(p->vs_cpu = made)) return false;
     }
     ip::Machine m;
@@ -2519,7 +2520,7 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
 // Compiles and links the fixed-function program of key into p (pix / pvm attribute bindings) with its
 // reflection: built-in uniforms, GL texture unit per sampler and the alpha reference word (kNoSlot if none).
 // Runs in make_program().
-bool ff_link(const FfKey& key, uint32_t pix, uint32_t pvm, ProgObj& p, uint32_t& alpha_off) {
+bool ff_link(const FfKey& key, uint32_t pix, uint32_t pvm, ProgObj& p, uint32_t& alpha_off, bool fs_replaced) {
     GlslState* st = S();
     Vec<char> vsrc, fsrc;
     build_ff_sources(key, vsrc, fsrc);
@@ -2527,6 +2528,7 @@ bool ff_link(const FfKey& key, uint32_t pix, uint32_t pvm, ProgObj& p, uint32_t&
     sl::compile(gpu::shader::Stage::kVertex, vsrc.data(), vsrc.size(), st->opt, vs);
     sl::compile(gpu::shader::Stage::kFragment, fsrc.data(), fsrc.size(), st->opt, fs);
     if (!built(vs) || !built(fs)) return false;
+    if (fs_replaced) fs.flags |= sl::kShReplaced; // an ARB fragment program reads the vertex outputs
     sl::AttribBinding binds[kPvmSlots] = {{"pos", 0}, {"tc", 1}};
     size_t nb = pix ? 2u : 0u;
     for (uint32_t s = 0; s < kPvmSlots; ++s)
