@@ -138,6 +138,9 @@ struct Display {
     bool     underrun = false;            // the FIFO ran empty since then
     bool     crc = false;                 // checksums of frames are on
     Pch      pch = Pch::kCpt;
+    Port     pps_port = Port::kCount;     // the panel of the power sequencer
+    bool     vdd = false;                 // its VDD forced on by the driver
+    uint64_t vdd_off_us = 0;              // when the driver last let it go
     Output   outputs[static_cast<uint32_t>(Port::kCount)]; // by port, the ports of the hardware
     Port     out = Port::kCount;          // the one on the pipe, kCount: not known
 };
@@ -327,6 +330,7 @@ void color_hooks(Device& d);
 void outputs_detect(Device& d);       // sinks on all connectors, EDIDs, the one the firmware lit
 void outputs_hooks(Device& d);        // mode list and EDID for gpu-srv
 const Output* active_output(const Device& d);
+bool panel_vdd(Device& d, bool on);   // panel VDD for AUX without the panel on
 
 // display.cc
 bool snb_display_init(Device& d, uint32_t fb);

@@ -115,6 +115,13 @@ inline constexpr uint32_t kIpsCtl = 0x43408, kIpsEnable = 1u << 31;
 inline constexpr uint32_t kPchDac = 0xe1100, kPchHdmiB = 0xe1140, kPchHdmiC = 0xe1150, kPchHdmiD = 0xe1160, kPchLvds = 0xe1180;
 inline constexpr uint32_t kPortDetected = 1u << 2, kLvdsDetected = 1u << 1;
 inline constexpr uint32_t kTransDpCtl = 0xe0300; // bit 31 output enable, 30:29 port B, C, D or none
+inline constexpr uint32_t kPchDpB = 0xe4100, kPchPortStride = 0x100; // DP B, C, D: enable 31, detected bit 2
+inline constexpr uint32_t kAuxDpA = 0x64010, kAuxPchB = 0xe4110;      // AUX control, five data registers behind it
+inline constexpr uint32_t kRawclkFreq = 0xc6204;                      // 9:0 MHz
+// Panel power sequencer of the PCH: status 31 on, 27 power cycle delay; control 31:16 key, 3 VDD, 2 backlight, 0 on
+inline constexpr uint32_t kPpStatus = 0xc7200, kPpControl = 0xc7204, kPpOnDelays = 0xc7208, kPpOffDelays = 0xc720c, kPpDivisor = 0xc7210;
+inline constexpr uint32_t kPpOn = 1u << 31, kPpCycleDelay = 1u << 27, kPpUnlock = 0xabcdu << 16;
+inline constexpr uint32_t kPpVdd = 1u << 3, kPpBacklight = 1u << 2, kPpReset = 1u << 1, kPpPowerOn = 1u << 0;
 // Lynx Point fuse straps of the DDIs and the analog port
 inline constexpr uint32_t kSfuseStrap = 0xc2014, kStrapCrtDisabled = 1u << 6, kStrapDdiB = 1u << 2, kStrapDdiC = 1u << 1, kStrapDdiD = 1u << 0;
 inline constexpr uint32_t kPowerWellBios = 0x45400, kPowerWellDriver = 0x45404, kPowerWellOn = 1u << 30;

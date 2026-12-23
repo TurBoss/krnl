@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "drivers/intel-common/dp_aux.h"
 #include "drivers/intel-common/gmbus.h"
 #include "gen6.h"
 #include "regs.h"
@@ -12,6 +13,11 @@ namespace {
 
 // intel_hdmi_source_max_tmds_clock(), hdmi_port_clock_limit() without an HDMI block, PCH DPLL dot limit
 constexpr uint32_t kHdmiMaxSnb = 225000, kHdmiMaxHsw = 300000, kDviMax = 165000, kDacMax = 350000;
+constexpr uint32_t kDpMaxRateSnb = 270000;
+
+// AUX send bits: 400 us timeout, the PRM default precharge (DP A 3, PCH 5 times 2 us), the 2 MHz bit clock divider
+constexpr uint32_t kAuxPrechargeA = 3u << 16, kAuxPrechargePch = 5u << 16;
+constexpr uint32_t kCdclkSnbMhz = 400; // fixed on Sandy and Ivy Bridge, the input of the DP A divider
 
 // GMBUS pin pairs (PRM GMBUS0): 2 analog, 3 LVDS, 4 port C, 5 port B, 6 port D
 constexpr uint8_t kDdcPin[] = {0, 5, 4, 6, 0, 2, 3};
@@ -23,14 +29,49 @@ bool parse_edid(Output& o, gpu::Vec<uint8_t>& raw) {
 
 constexpr uint32_t bit(Port p) { return 1u << static_cast<uint32_t>(p); }
 
-// Sandy and Ivy Bridge: the straps of the PCH ports, as intel_setup_outputs() reads them
-uint32_t cpt_connectors(const Device& d) {
+uint32_t pch_dp(Port p) { return reg::kPchDpB + (static_cast<uint32_t>(p) - 1) * reg::kPchPortStride; }
+
+// Sandy and Ivy Bridge: the straps of the CPU eDP and the PCH ports, as intel_setup_outputs() reads them
+uint32_t cpt_connectors(const Device& d, uint32_t& dp) {
     uint32_t m = bit(Port::kCrt);
+    dp = d.rd(reg::kDpA) & reg::kPortDetected ? bit(Port::kA) : 0;
     if (d.rd(reg::kPchLvds) & reg::kLvdsDetected) m |= bit(Port::kLvds);
     if (d.rd(reg::kPchHdmiB) & reg::kPortDetected) m |= bit(Port::kB);
     if (d.rd(reg::kPchHdmiC) & reg::kPortDetected) m |= bit(Port::kC);
     if (d.rd(reg::kPchHdmiD) & reg::kPortDetected) m |= bit(Port::kD);
-    return m;
+    for (uint32_t p = static_cast<uint32_t>(Port::kB); p <= static_cast<uint32_t>(Port::kD); ++p)
+        if (d.rd(pch_dp(static_cast<Port>(p))) & reg::kPortDetected) dp |= 1u << p;
+    return m | dp;
+}
+
+// PP_ON_DELAYS 31:30: LVDS, DP A, DP C or DP D
+Port pps_port(const Device& d) {
+    static constexpr Port kSel[] = {Port::kLvds, Port::kA, Port::kC, Port::kD};
+    return kSel[d.rd(reg::kPpOnDelays) >> 30];
+}
+
+intel::AuxCh aux_ch(const Device& d, Port p) {
+    if (p == Port::kA) return {reg::kAuxDpA, kAuxPrechargeA | (kCdclkSnbMhz + 1) / 2};
+    const uint32_t raw = d.rd(reg::kRawclkFreq) & 0x3ff;
+    return {reg::kAuxPchB + (static_cast<uint32_t>(p) - 1) * reg::kPchPortStride, kAuxPrechargePch | ((raw ? raw : 125) + 1) / 2};
+}
+
+bool detect_dp(Device& d, Port p, Output& o) {
+    const bool edp = p == Port::kA || p == d.disp.pps_port;
+    o.aux = aux_ch(d, p);
+    const bool vdd = edp && panel_vdd(d, true);
+    const bool ok = intel::dpcd_read(d, o.aux, 0x000, o.dp.dpcd, sizeof(o.dp.dpcd)) && o.dp.dpcd[0] && o.dp.dpcd[1];
+    gpu::Vec<uint8_t> raw;
+    if (ok && intel::aux_edid(d, o.aux, raw)) (void)parse_edid(o, raw);
+    if (vdd) (void)panel_vdd(d, false);
+    if (!ok) return false;
+    o.sink = edp ? Sink::kEdp : Sink::kDp;
+    o.dp.enhanced = (o.dp.dpcd[2] & 0x80) != 0;
+    o.dp.rate = o.dp.dpcd[1] * 27000u < kDpMaxRateSnb ? o.dp.dpcd[1] * 27000u : kDpMaxRateSnb;
+    o.dp.lanes = (o.dp.dpcd[2] & 0x1f) < 4 ? o.dp.dpcd[2] & 0x1f : 4;
+    o.max_clock = o.dp.rate * o.dp.lanes / 3; // 24 bpp over 8b/10b lanes
+    d.log("display: DP sink on port ", static_cast<uint32_t>(p), " DPCD rev ", o.dp.dpcd[0]);
+    return true;
 }
 
 // Haswell: the DDI straps of the PCH fuses; the analog port goes through FDI on Lynx Point H only
@@ -119,7 +160,9 @@ const Output* active_output(const Device& d) {
 void outputs_detect(Device& d) {
     Display& s = d.disp;
     s.pch = !d.hsw() ? Pch::kCpt : (d.chip->device & 0xff00) == 0x0a00 ? Pch::kLptLp : Pch::kLpt;
-    const uint32_t conns = d.hsw() ? lpt_connectors(d) : cpt_connectors(d);
+    uint32_t dp = 0;
+    const uint32_t conns = d.hsw() ? lpt_connectors(d) : cpt_connectors(d, dp);
+    s.pps_port = d.hsw() ? Port::kCount : pps_port(d);
     Port lit = Port::kCount;
     if (!lit_port(d, lit)) lit = Port::kCount;
     uint32_t found = 0;
@@ -127,7 +170,7 @@ void outputs_detect(Device& d) {
         Output& o = s.outputs[i];
         o = Output{};
         if (!(conns & 1u << i)) continue;
-        if (detect_gmbus(d, static_cast<Port>(i), o)) ++found;
+        if ((dp & 1u << i && detect_dp(d, static_cast<Port>(i), o)) || detect_gmbus(d, static_cast<Port>(i), o)) ++found;
         else o = Output{};
     }
     s.out = lit;
@@ -135,6 +178,26 @@ void outputs_detect(Device& d) {
     d.log("display: outputs with a sink ", found, " lit port ", static_cast<uint32_t>(lit));
     d.edid_data = o && !o->edid.raw.empty() ? o->edid.raw.data() : nullptr;
     d.edid_len = d.edid_data ? o->edid.raw.size() : 0;
+}
+
+// The PPS write protection opens with the key in every write (PRM PP_CONTROL); a new VDD period waits out T4.
+bool panel_vdd(Device& d, bool on) {
+    Display& s = d.disp;
+    const uint32_t ctl = d.rd(reg::kPpControl);
+    if (on) {
+        if (ctl & reg::kPpVdd || d.rd(reg::kPpStatus) & reg::kPpOn) return false;
+        const uint32_t cyc = d.rd(reg::kPpDivisor) & 0x1f, cycle_ms = cyc ? (cyc - 1) * 100 : 0; // programmed + 1
+        const uint64_t since = d.sys.now_us() - s.vdd_off_us;
+        if (s.vdd_off_us && since < cycle_ms * 1000ull) d.delay_us(static_cast<uint32_t>(cycle_ms * 1000ull - since));
+        (void)d.wait(reg::kPpStatus, reg::kPpCycleDelay, 0, cycle_ms * 1000 + 1000);
+        d.wr(reg::kPpControl, (ctl & 0xffff) | reg::kPpUnlock | reg::kPpVdd);
+        d.delay_us((d.rd(reg::kPpOnDelays) >> 16 & 0x1fff) * 100);
+        return s.vdd = true;
+    }
+    if (!s.vdd) return false;
+    d.wr(reg::kPpControl, (ctl & 0xffff & ~reg::kPpVdd) | reg::kPpUnlock);
+    s.vdd = false, s.vdd_off_us = d.sys.now_us();
+    return true;
 }
 
 void outputs_hooks(Device& d) { d.hw_get_modes = get_modes_hook; }
