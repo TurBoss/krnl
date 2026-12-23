@@ -1,5 +1,5 @@
 // Host test of the Sun FFB/AFB driver (ffb_test [scenes [seed [board]]]): probe, window ID and DAC setup, 2D hooks, flips, cursor and the Elite3D microcode
-// on an emulated board, and the pictures of its fixed-function hooks against the software pipe
+// on an emulated board, and the pictures of its fixed-function hooks against the software pipe (fixed_driver.h)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -13,17 +13,11 @@
 #include "drivers/sun-ffb/ffb_display.cc"
 #include "drivers/sun-ffb/ffb_fog.cc"
 #include "drivers/sun-ffb/test/emu.h"
-#include <set>
+#include "drivers/common/test/fixed_driver.h"
 #include <sys/mman.h>
-
-using namespace soft;
-namespace i2c {
-void udelay(uint32_t) {}
-} // namespace i2c
 
 static emu::Ffb g_emu;
 static uint8_t* g_ap; // the board's aperture
-static std::string g_where;
 static abi::IoRing g_board_ring{};
 
 namespace fb::ffb {
@@ -48,9 +42,6 @@ using fb::ffb::Board;
 using fb::ffb::g_ffb;
 namespace ffb = fb::ffb;
 
-std::set<std::string> g_notes;
-void on_missing(const fb::FbDev*, const char* mode) { g_notes.insert(mode); }
-
 struct Model {
     const char* name;
     emu::Ffb::Kind kind;
@@ -70,7 +61,6 @@ const Model kModels[] = {
     {"Elite3D boot microcode", emu::Ffb::kAfb, 0, ffb::kFbcfg0ResStd, 0x07, false, Board::kAfb},
 };
 constexpr uint32_t kScrW = 800, kScrH = 600, kTW = 320, kTH = 200;
-constexpr uint32_t kRefColor = 1u << 20, kRefZ = 4u << 20; // in g_vram, which the software pipe draws to
 uint32_t g_prom_wid = 0;
 
 fb::FbDev* open_card(const Model& m, uint32_t w = kScrW, uint32_t h = kScrH) {
@@ -89,7 +79,7 @@ fb::FbDev* open_card(const Model& m, uint32_t w = kScrW, uint32_t h = kScrH) {
         for (uint32_t x = 0; x < w; ++x) g_emu.px_set(0, y * 2048 + x, g_prom_wid << 24 | rnd(1u << 24));
     g_board_ring.capacity = abi::kRingCapacity, g_board_ring.mask = abi::kRingCapacity - 1;
     fb::FbDev* d = ffb::attach(g_board_ring, reinterpret_cast<uintptr_t>(g_ap), m.kind == emu::Ffb::kAfb, w, h, 0);
-    d->mode_missing = on_missing;
+    d->mode_missing = on_missing, g_rig.dev = d;
     return d;
 }
 
@@ -157,7 +147,7 @@ void test_ucode(const Model& m) {
 uint32_t rgb_of(uint32_t v) { return __builtin_bswap32(v) & 0xffffffu; }
 
 // Every 2D hook against a model of the planes, the X planes untouched
-void test_2d(const Model& m, uint32_t rounds) {
+void test_2d_ffb(const Model& m, uint32_t rounds) {
     g_where = std::string(m.name) + ", 2D";
     fb::FbDev* d = open_card(m);
     if (!d->hw_fill_rect) return;
@@ -259,245 +249,206 @@ void test_display(const Model& m) {
     check(d->hw_cursor_move(d, 0, 0, false) && g_emu.dac[0x10000u + ffb::kDacCurCtrl] == (g_ffb.inv_cursor ? 0u : 3u), "%s: cursor hidden", m.name);
 }
 
-struct Triangles {
-    std::vector<float> data;
-    fb::tnl::Batch b;
-};
-float grid(float lo, float hi) { return std::floor(frnd(lo, hi) * 16) / 16 + 1.0f / 32; } // off the pixel centres
-
-struct FogParam {
-    bool on = false;
-    float start = 0, end = 1;
-};
-// Fog factor of glOrtho(-1, 1, -1, 1, -1, 1) at window depth z: eye distance 2z - 1
-uint32_t fog_factor(const FogParam& f, float z) {
-    const float c = 2 * z - 1, v = std::clamp((f.end - c) / (f.end - f.start), 0.0f, 1.0f);
-    return static_cast<uint32_t>(v * 255 + 0.5f);
-}
-
-void random_triangles(Triangles& t, uint32_t n, bool flat, const FogParam& fog) {
-    t.b = {}, t.b.stride = 6, t.b.verts = n * 3;
-    t.data.assign(size_t{t.b.verts} * t.b.stride, 0);
-    for (uint32_t i = 0; i < n; ++i) {
-        const float cx = frnd(0, kTW), cy = frnd(0, kTH), size = n > 100 ? frnd(3, 30) : one_in(8) ? 600 : frnd(5, 120);
-        const float zc = fog.on ? frnd(0.6f, 0.9f) : frnd(0.1f, 0.9f);
-        const uint32_t provoking = rnd(~0u) ^ rnd(~0u) << 9;
-        for (uint32_t k = 0; k < 3; ++k) {
-            fb::tnl::Vertex v;
-            v.x = grid(cx - size, cx + size), v.y = grid(cy - size, cy + size);
-            v.z = std::clamp(zc + frnd(-0.05f, 0.05f), fog.on ? 0.55f : 0.0f, fog.on ? 0.95f : 1.0f), v.rhw = 1.0f;
-            v.argb = flat ? provoking : rnd(~0u) ^ rnd(~0u) << 9; // the T&L layer gives flat triangles the provoking colour
-            v.spec = fog.on ? fog_factor(fog, v.z) << 24 : 0u;
-            memcpy(&t.data[size_t{i * 3 + k} * t.b.stride], &v, sizeof(v));
-        }
-    }
-    t.b.data = t.data.data();
-}
-
-// Red, green and blue of a target pixel: the board's engine word, the software's colour format
+// Red, green and blue of a target pixel: the board's engine word 0xXXBBGGRR as 0xRRGGBB
 uint32_t board_rgb(const ffb::Spot& at, uint32_t x, uint32_t y) {
     const uint32_t v = g_emu.px(at.plane, (at.y + y) * 2048 + at.x + x);
     return (v & 0xff) << 16 | (v & 0xff00) | (v >> 16 & 0xff);
 }
-uint32_t ref_rgb(PipeFmt f, uint32_t x, uint32_t y) {
-    uint32_t v;
-    memcpy(&v, reinterpret_cast<const uint8_t*>(g_vram.data()) + kRefColor + (size_t{y} * kTW + x) * 4, 4);
-    (void)f;
-    return v & 0xffffffu; // the software draws B8G8R8A8
-}
-uint32_t ref_zs(uint32_t x, uint32_t y) {
-    uint32_t v;
-    memcpy(&v, reinterpret_cast<const uint8_t*>(g_vram.data()) + kRefZ + (size_t{y} * kTW + x) * 4, 4);
-    return v;
-}
-uint32_t distance(uint32_t a, uint32_t b) {
-    uint32_t d = 0;
-    for (uint32_t s = 0; s < 24; s += 8) d = std::max(d, static_cast<uint32_t>(std::abs(static_cast<int>(a >> s & 255) - static_cast<int>(b >> s & 255))));
-    return d;
+
+// --- the pictures of fixed_driver.h ---
+
+const Model* g_model = nullptr;
+std::vector<uint8_t> g_cpu; // plane A as the CPU sees it through DFB24 (FbDev::pixels), copied by finish()
+emu::Ffb g_total;           // counters of the boards before this one
+
+void open_rig() {
+    for (const auto n : {&emu::Ffb::triangles, &emu::Ffb::rects, &emu::Ffb::block_fills, &emu::Ffb::page_fills}) g_total.*n += g_emu.*n;
+    fb::FbDev* d = open_card(*g_model);
+    g_cpu.assign(d->fb_bytes, 0);
+    g_rig.caps = {}, d->pipe_caps(d, g_rig.caps);
 }
 
-P::State* new_state(P::Fixed& f) {
-    auto* s = new P::State;
-    s->ff = &f;
-    return s;
-}
+// The eye distance of window depth z under glOrtho(-1, 1, -1, 1, -1, 1)
+float eye_distance(float z) { return 2 * z - 1; }
 
-// The colour step the board and the software round alike
-float step(uint32_t n = 256) { return static_cast<float>(rnd(n)) / 255.0f; }
-
-struct Totals {
-    uint64_t scenes = 0, drawn = 0, differ = 0;
-};
-
-void test_pictures(const Model& m, uint32_t rounds) {
-    fb::FbDev* d = open_card(m);
-    if (!d->draw_tris) return;
-    const bool afb = m.kind == emu::Ffb::kAfb, zbuf = g_ffb.caps & ffb::kCapZ, dbl = g_ffb.caps & ffb::kCapDouble;
-    abi::PipeCaps caps{};
-    d->pipe_caps(d, caps);
-    Totals t;
-    auto f = std::make_unique<P::Fixed>();
-    for (uint32_t round = 0; round < rounds; ++round) {
-        g_where = std::string(m.name) + ", scene " + std::to_string(round);
-        *f = {};
-        std::unique_ptr<P::State> st(new_state(*f));
-        const PipeFmt cf = PipeFmt::kX8B8G8R8Unorm;
-        const ffb::Spot at{dbl ? rnd(2) : 0u, rnd(kScrW - kTW + 1), rnd(kScrH - kTH + 1)};
-        P::Surface& col = st->color[0];
-        st->ncolor = 1, col.fmt = cf, col.width = col.tex_width = kTW, col.height = col.tex_height = kTH, col.pitch = ffb::kPitch;
-        col.mem = {(at.plane ? ffb::kVramB : 0u) + uint64_t{at.y} * ffb::kPitch + at.x * 4u, uint64_t{ffb::kPitch} * kTH};
-        const bool depth = zbuf && rnd(4);
-        if (depth) {
-            st->zs = col, st->zs.fmt = PipeFmt::kZ24UnormS8Uint, st->zs.mem = {ffb::kVramB * 2, 4096};
+void rig_for(const Model& m) {
+    g_model = &m;
+    g_rig.name = m.name, g_rig.vram = &g_cpu, g_rig.units = 0;
+    // the engine writes the bytes X, B, G, R in planes of 2048 pixels; X holds the window ID, never alpha
+    g_rig.color_fmts = {PipeFmt::kX8B8G8R8Unorm}, g_rig.color_pitch = ffb::kPitch, g_rig.target_alpha = false;
+    // depth and stencil live in plane C under the target, which has no CPU view; boards without it have no depth buffer
+    g_rig.depth_readable = false, g_rig.depth_for = [](PipeFmt) { return g_ffb.caps & ffb::kCapZ ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kNone; };
+    g_rig.scene = [](P::State& st, P::Fixed& f) {
+        using F = abi::PipeBlendFactor;
+        const bool afb = g_model->kind == emu::Ffb::kAfb;
+        f.frag_flags &= ~abi::kPipeFragColorSum; // no secondary colour: the T&L layer adds it per vertex
+        if (!afb) f.alpha_func = PipeCompare::kAlways, f.fog = abi::PipeFog::kOff; // the Creator has no X clip test and no depth cue
+        if (rnd(2)) st.rs.flags |= abi::kPipeRsFlatShade;
+        P::Blend& b = st.blend[0];
+        auto is_const = [](F x) { return x == F::kConstAlpha || x == F::kOneMinusConstAlpha; };
+        auto of_alpha = [](F x) { return x == F::kSrcAlpha || x == F::kOneMinusSrcAlpha; };
+        if (b.enable && (is_const(b.src_rgb) || is_const(b.dst_rgb))) { // one alpha: FG's X channel holds the constant
+            if (of_alpha(b.src_rgb)) b.src_rgb = b.src_a = F::kOne;
+            if (of_alpha(b.dst_rgb)) b.dst_rgb = b.dst_a = F::kOne;
+            f.alpha_func = PipeCompare::kAlways;
         }
-        st->vp = {0, 0, static_cast<float>(kTW), static_cast<float>(kTH), 0, 1};
-        // the software's own buffers in g_vram
-        auto ref_state = [&] {
-            auto r = std::make_unique<P::State>(*st);
-            r->color[0].fmt = PipeFmt::kB8G8R8A8Unorm, r->color[0].pitch = kTW * 4, r->color[0].mem = {kRefColor, uint64_t{kTW} * 4 * kTH};
-            if (depth) r->zs.pitch = kTW * 4, r->zs.mem = {kRefZ, uint64_t{kTW} * 4 * kTH};
-            return r;
-        };
+        for (P::Stencil* t : {&st.ds.front, &st.ds.back}) // saturating stencil operations only (the wrapping ones are noted)
+            for (abi::PipeStencilOp* o : {&t->fail, &t->zfail, &t->zpass}) {
+                if (*o == abi::PipeStencilOp::kIncrWrap) *o = abi::PipeStencilOp::kIncrSat;
+                if (*o == abi::PipeStencilOp::kDecrWrap) *o = abi::PipeStencilOp::kDecrSat;
+            }
+        if (f.fog != abi::PipeFog::kOff) { // depth cue of window Z: orthographic, the fog interval around the triangles' depths
+            f.projection = {}, f.projection.m[10] = -1;
+            f.fog_start = frnd(0, 0.1f), f.fog_end = frnd(0.9f, 3);
+        }
+    };
+    g_rig.triangle = [](const P::State& st, fb::tnl::Vertex* v) {
+        if (st.rs.flags & abi::kPipeRsFlatShade) // the T&L layer gives flat triangles the provoking colour
+            for (uint32_t k = 0; k < 2; ++k) v[k].argb = v[2].argb;
+        const P::Fixed& f = *st.ff;
+        if (f.fog == abi::PipeFog::kOff) return;
+        // per vertex (the software pipe) and per pixel (the depth cue) agree where the fog is linear in window Z:
+        // in front of the eye and within the fog interval
+        for (uint32_t k = 0; k < 3; ++k) {
+            v[k].z = 0.55f + 0.4f * v[k].z;
+            const float fo = std::clamp((f.fog_end - eye_distance(v[k].z)) / (f.fog_end - f.fog_start), 0.0f, 1.0f);
+            v[k].spec = (v[k].spec & 0xffffffu) | static_cast<uint32_t>(fo * 255 + 0.5f) << 24;
+        }
+    };
+    g_rig.open = [] { open_rig(); };
+    g_rig.finish = [] {
+        fb::FbDev* d = dev();
+        d->hw_wait_idle(d);
+        check(!g_ffb.lost, "%s: engine timeouts", g_where.c_str());
+        memcpy(g_cpu.data(), g_ap + ffb::kOffDfb24, g_cpu.size());
+        uint32_t wrong = 0; // draws keep the window ID in X
+        for (uint32_t y = 0; y < d->height; ++y)
+            for (uint32_t x = 0; x < d->width; ++x) wrong += g_cpu[size_t{y} * ffb::kPitch + x * 4] != g_ffb.wid;
+        check(!wrong, "%s: %u X bytes of plane A other than the window ID", g_where.c_str(), wrong);
+    };
+    g_rig.counts = [] {
+        char s[200];
+        auto n = [](uint64_t emu::Ffb::*c) { return static_cast<unsigned long>(g_emu.*c + g_total.*c); };
+        snprintf(s, sizeof(s), "%lu triangles, %lu rectangles, %lu block fills, %lu page fills", n(&emu::Ffb::triangles), n(&emu::Ffb::rects),
+                 n(&emu::Ffb::block_fills), n(&emu::Ffb::page_fills));
+        return std::string(s);
+    };
+}
 
+// The depth cue tables against GL's fog of the eye distance |z_eye| over the window depth of random projections: linear
+// orthographic fog exact, the chords of the others within their measured error
+void test_fog_tables(uint32_t rounds) {
+    g_where = "fog tables";
+    // linear orthographic, linear frustum, EXP orthographic, EXP2 orthographic around the eye, EXP and EXP2 frustum
+    static constexpr const char* kKind[5] = {"linear ortho", "linear frustum", "exp ortho", "exp2 ortho around the eye", "exp frustum"};
+    uint32_t p99[5] = {}, top[5] = {}, n_of[5] = {};
+    for (uint32_t n = 0; n < rounds; ++n) {
+        auto f = std::make_unique<P::Fixed>();
+        std::unique_ptr<P::State> st(new_state(*f));
+        const bool persp = rnd(2);
+        const float nr = persp ? frnd(0.1f, 2) : frnd(-30, 2), fr = nr + frnd(1, 60);
+        float* m = f->projection.m;
+        if (persp) m[10] = -(fr + nr) / (fr - nr), m[14] = -2 * fr * nr / (fr - nr), m[11] = -1, m[15] = 0;
+        else m[10] = -2 / (fr - nr), m[14] = -(fr + nr) / (fr - nr);
+        f->fog = static_cast<abi::PipeFog>(1 + rnd(3));
+        const float lo = std::max(nr, 0.0f), hi = std::max(std::fabs(nr), std::fabs(fr));
+        f->fog_start = frnd(0, persp ? lo + (fr - lo) / 2 : hi / 2), f->fog_end = f->fog_start + frnd(0.1f, 2) * (hi - f->fog_start);
+        if (!persp && rnd(4) == 0) f->fog_start -= frnd(0, hi / 4); // a fog start behind the eye
+        if (rnd(8) == 0) std::swap(f->fog_start, f->fog_end); // a factor rising with the distance
+        f->fog_density = frnd(0.3f, 4) / hi;
+        ffb::Fog t;
+        if (!check(ffb::fog_regs(*st, t), "fog tables of projection %u", persp)) continue;
+        std::vector<uint32_t> err;
+        for (uint32_t i = 0; i < 1024; ++i) {
+            const double wz = (i + 0.5) / 1024, zn = 2 * wz - 1;
+            const double d = std::fabs((m[14] - zn * m[15]) / (zn * m[11] - m[10]));
+            double gl = f->fog == abi::PipeFog::kLinear ? (f->fog_end - d) / (f->fog_end - f->fog_start)
+                        : f->fog == abi::PipeFog::kExp    ? std::exp(-f->fog_density * d)
+                                                          : std::exp(-std::pow(f->fog_density * d, 2));
+            gl = std::clamp(gl, 0.0, 1.0);
+            const double card = emu::depth_cue_factor(t.dcz, t.dcs, static_cast<uint32_t>(wz * ffb::kZMax));
+            err.push_back(static_cast<uint32_t>(std::fabs(card - gl) * 255 + 0.5));
+        }
+        std::sort(err.begin(), err.end());
+        const bool bell = f->fog == abi::PipeFog::kExp2 && nr < 0 && fr > 0;
+        const uint32_t k = f->fog == abi::PipeFog::kLinear ? persp : persp ? 4 : bell ? 3 : 2, q = err[err.size() * 99 / 100];
+        ++n_of[k], p99[k] = std::max(p99[k], q), top[k] = std::max(top[k], err.back());
+    }
+    // largest errors of 4000 projections: linear orthographic fog exact but for the 8-bit factors, the others chords
+    static constexpr uint32_t kTop[5] = {1, 13, 17, 29, 17};
+    for (uint32_t k = 0; k < 5; ++k) {
+        printf("fog tables, %s: %u projections, largest p99 %u, largest error %u (of 255)\n", kKind[k], n_of[k], p99[k], top[k]);
+        check(top[k] <= kTop[k], "fog tables, %s: largest error %u above %u", kKind[k], top[k], kTop[k]);
+    }
+}
+
+// A target of kTW x kTH at a place of plane A or B, with Z (and Y) under it in plane C
+void place_target(P::State& st, const ffb::Spot& at, bool depth) {
+    P::Surface& col = st.color[0];
+    st.ncolor = 1, col.fmt = PipeFmt::kX8B8G8R8Unorm, col.width = col.tex_width = kTW, col.height = col.tex_height = kTH, col.pitch = ffb::kPitch;
+    col.mem = {(at.plane ? ffb::kVramB : 0u) + uint64_t{at.y} * ffb::kPitch + at.x * 4u, uint64_t{ffb::kPitch} * kTH};
+    st.zs = {};
+    if (depth) st.zs = col, st.zs.fmt = PipeFmt::kZ24UnormS8Uint, st.zs.mem = {ffb::kVramC, 4096}, st.zs.driver_zs = 4096;
+}
+
+// One scene at two places in A and B gives the same pixels: the planes read and written, the view clip, the pattern and
+// the depth cue move with the target, Z and Y lie under it
+void test_planes(const Model& m, uint32_t rounds) {
+    if (!open_card(m)->draw_tris) return;
+    rig_for(m), open_rig();
+    fb::FbDev* d = dev();
+    const bool dbl = g_ffb.caps & ffb::kCapDouble, zbuf = g_ffb.caps & ffb::kCapZ;
+    const abi::PipeCaps& caps = g_rig.caps;
+    for (uint32_t n = 0; n < rounds; ++n) {
+        g_where = std::string(m.name) + ", planes " + std::to_string(n);
+        auto f = std::make_unique<P::Fixed>();
+        std::unique_ptr<P::State> st(new_state(*f));
         P::Clear c;
         c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
-        for (int i = 0; i < 4; ++i) c.color[i] = step();
-        c.depth = frnd(0.4f, 1), c.stencil = static_cast<uint8_t>(rnd(8));
-        bool ok = d->pipe_clear(d, *st, c);
-        card_clear(nullptr, *ref_state(), c);
-        if (one_in(3)) {
-            c.mask &= ~abi::kPipeClearNoMasks, c.color[1] = step(), c.depth = frnd(0.4f, 1), c.stencil = static_cast<uint8_t>(rnd(8));
-            st->scissor_en = true, st->scissor = {rnd(kTW - 20), rnd(kTH - 20), 20 + rnd(200), 20 + rnd(150)};
-            st->blend[0].color_mask = static_cast<uint8_t>(rnd(16)), st->ds.depth_write = rnd(2), st->ds.front.writemask = static_cast<uint8_t>(rnd(16));
-            g_notes.clear();
-            ok &= d->pipe_clear(d, *st, c);
-            card_clear(nullptr, *ref_state(), c);
-            st->blend[0].color_mask = 15, st->ds.front.writemask = 255, st->scissor_en = false;
-        }
-
-        if (rnd(2)) st->rs.flags |= abi::kPipeRsFlatShade;
-        const bool flat = st->rs.flags & abi::kPipeRsFlatShade;
-        FogParam fog;
-        if (afb && one_in(3)) {
-            fog.on = true, fog.start = frnd(0, 0.1f), fog.end = frnd(0.9f, 3);
-            f->fog = abi::PipeFog::kLinear, f->fog_start = fog.start, f->fog_end = fog.end;
-            for (int i = 0; i < 3; ++i) f->fog_color[i] = step();
-            f->projection.m[10] = -1;
-        }
+        rand_reg(c.color), c.depth = frnd(0.4f, 1), c.stencil = static_cast<uint8_t>(rnd(16));
+        const bool depth = zbuf && rnd(4);
         P::Blend& b = st->blend[0];
-        bool konst = false;
-        if (one_in(4) && !fog.on) { // logic operations turn the rounding of the fog into any colour
-            b.logic = true, b.logic_op = static_cast<abi::PipeLogicOp>(rnd(16));
-        } else if (rnd(2)) {
-            auto pick = [&](bool allow_const) {
-                uint32_t i;
-                do i = rnd(15);
-                while (!(caps.blend_src >> i & 1) || (!allow_const && (static_cast<PipeBlendFactor>(i) == PipeBlendFactor::kConstAlpha ||
-                                                                       static_cast<PipeBlendFactor>(i) == PipeBlendFactor::kOneMinusConstAlpha)));
-                return static_cast<PipeBlendFactor>(i);
-            };
-            auto alpha_based = [](PipeBlendFactor x) { return x == PipeBlendFactor::kSrcAlpha || x == PipeBlendFactor::kOneMinusSrcAlpha; };
-            auto is_const = [](PipeBlendFactor x) { return x == PipeBlendFactor::kConstAlpha || x == PipeBlendFactor::kOneMinusConstAlpha; };
-            b.enable = true, b.src_rgb = pick(true), b.dst_rgb = pick(!alpha_based(b.src_rgb));
-            if (is_const(b.src_rgb) && alpha_based(b.dst_rgb)) b.dst_rgb = PipeBlendFactor::kOne;
-            konst = is_const(b.src_rgb) || is_const(b.dst_rgb);
-            b.src_a = b.src_rgb, b.dst_a = b.dst_rgb;
-            st->blend_color[3] = step();
-        }
+        if (one_in(4)) b.logic = true, b.logic_op = static_cast<abi::PipeLogicOp>(rnd(16));
+        else if (rnd(2)) b.enable = true, b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha, b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
         if (one_in(4)) b.color_mask = static_cast<uint8_t>(rnd(16));
-        uint32_t aref = 0;
-        if (afb && !konst && one_in(3)) {
-            f->alpha_func = static_cast<PipeCompare>(rnd(8));
-            aref = f->alpha_func == PipeCompare::kEqual || f->alpha_func == PipeCompare::kNotEqual ? rnd(2) * 255 : rnd(256);
-            f->alpha_ref = static_cast<float>(aref) / 255;
-        }
-        uint32_t tris = one_in(6) ? 512 : 1 + rnd(12);
         if (depth) {
-            st->ds.depth_test = rnd(4), st->ds.depth_write = rnd(3), st->ds.depth_func = rnd(2) ? PipeCompare::kLessEqual : static_cast<PipeCompare>(rnd(8));
-            if (afb && rnd(2) && st->ds.depth_func != PipeCompare::kNever) {
+            st->ds.depth_test = rnd(4), st->ds.depth_write = rnd(3), st->ds.depth_func = static_cast<PipeCompare>(rnd(8));
+            if (caps.stencil_ops && rnd(2)) {
                 P::Stencil& s = st->ds.front;
-                auto op = [&] {
-                    uint32_t i;
-                    do i = rnd(8);
-                    while (!(caps.stencil_ops >> i & 1));
-                    return static_cast<PipeStencilOp>(i);
-                };
+                auto op = [&] { return pick<abi::PipeStencilOp>(caps.stencil_ops); };
                 st->ds.stencil = true, s.func = static_cast<PipeCompare>(rnd(8)), s.fail = op(), s.zfail = op(), s.zpass = op();
-                s.ref = static_cast<uint8_t>(rnd(16)), s.mask = static_cast<uint8_t>(one_in(3) ? 0xff : rnd(16));
-                s.writemask = static_cast<uint8_t>(one_in(3) ? 0xff : rnd(16));
-                // 4 stencil bits: values stay below 16 for the software's 8
-                bool grows = false, inverts = false;
-                for (const PipeStencilOp o : {s.fail, s.zfail, s.zpass}) grows |= o == PipeStencilOp::kIncrSat, inverts |= o == PipeStencilOp::kInvert;
-                if (inverts) s.mask &= 0xf, s.writemask &= 0xf;
-                if (grows) tris = std::min(tris, 7u), s.writemask |= 0xf; // a partial mask makes 15 + 1 differ from 4-bit saturation
+                s.ref = static_cast<uint8_t>(rnd(16)), s.mask = static_cast<uint8_t>(rnd(256)), s.writemask = static_cast<uint8_t>(rnd(256));
                 st->ds.back = s;
             }
         }
+        if (one_in(2)) st->rs.flags |= abi::kPipeRsPolyStipple | (rnd(2) ? abi::kPipeRsFragCoordLowerLeft : 0u);
+        for (uint32_t& r : st->rs.poly_stipple) r = rnd(~0u) ^ rnd(~0u) << 7;
+        if (m.kind == emu::Ffb::kAfb && one_in(3)) f->alpha_func = static_cast<PipeCompare>(rnd(8)), f->alpha_ref = static_cast<float>(rnd(256)) / 255;
+        if (m.kind == emu::Ffb::kAfb && one_in(2)) f->fog = abi::PipeFog::kLinear, rand_reg(f->fog_color);
         if (one_in(3)) st->scissor_en = true, st->scissor = {rnd(kTW), rnd(kTH), 1 + rnd(kTW), 1 + rnd(kTH)};
-
+        g_rig.scene(*st, *f);
         Triangles tri;
-        random_triangles(tri, tris, flat, fog);
+        random_triangles(tri, one_in(4) ? 200 : 1 + rnd(12), 0, *st, false, false, false);
+        tri.b.fill = true;
+        ffb::Spot at[2];
+        std::vector<uint32_t> pic[2];
         g_notes.clear();
-        const bool twice = depth && st->ds.depth_func == PipeCompare::kEqual;
-        if (twice) st->ds.depth_func = PipeCompare::kAlways;
-        ok &= d->draw_tris(d, *st, tri.b);
-        if (twice) st->ds.depth_func = PipeCompare::kEqual, ok &= d->draw_tris(d, *st, tri.b);
-        check(ok, "%s: draw: %s", g_where.c_str(), d->pipe_reason ? d->pipe_reason : "");
-        for (const std::string& n : g_notes) check(false, "%s: %s reported missing", g_where.c_str(), n.c_str());
-        // the board compares alpha in 8 bits: thresholds between two steps make the software do the same
-        if (f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
-            if (f->alpha_func == PipeCompare::kEqual) f->alpha_func = aref ? PipeCompare::kGreaterEqual : PipeCompare::kLessEqual;
-            if (f->alpha_func == PipeCompare::kNotEqual) f->alpha_func = aref ? PipeCompare::kLess : PipeCompare::kGreater;
-            const bool below = f->alpha_func == PipeCompare::kLess || f->alpha_func == PipeCompare::kGreaterEqual;
-            f->alpha_ref = (static_cast<float>(aref) + (below ? -0.5f : 0.5f)) / 255;
+        bool ok = true;
+        for (uint32_t k = 0; k < 2; ++k) {
+            at[k] = {dbl ? (k ? 1 - at[0].plane : rnd(2)) : 0u, rnd(kScrW - kTW + 1), rnd(kScrH - kTH + 1)};
+            place_target(*st, at[k], depth);
+            const bool cut = st->scissor_en; // the whole target cleared
+            st->scissor_en = false, ok &= d->pipe_clear(d, *st, c), st->scissor_en = cut;
+            ok &= d->draw_tris(d, *st, tri.b);
+            d->hw_wait_idle(d);
+            for (uint32_t y = 0; y < kTH; ++y)
+                for (uint32_t x = 0; x < kTW; ++x) pic[k].push_back(board_rgb(at[k], x, y));
         }
-        {
-            auto r = ref_state();
-            if (twice) r->ds.depth_func = PipeCompare::kAlways;
-            card_draw(nullptr, *r, tri.b);
-            if (twice) r->ds.depth_func = PipeCompare::kEqual, card_draw(nullptr, *r, tri.b);
-        }
-        d->hw_wait_idle(d);
-
-        uint64_t differ = 0, drawn = 0;
-        uint32_t worst = 0, wx = 0, wy = 0;
-        const uint32_t tol = (b.logic && !b.enable ? 1u : 3u) * (b.enable ? 2u : 1u) + (fog.on ? 8u : 0u);
-        const uint32_t bg = ref_rgb(cf, 0, 0), zbg = depth ? ref_zs(0, 0) : 0;
-        for (uint32_t y = 0; y < kTH; ++y)
-            for (uint32_t x = 0; x < kTW; ++x) {
-                const uint32_t a = board_rgb(at, x, y), r = ref_rgb(cf, x, y);
-                bool bad = distance(a, r) > tol;
-                drawn += r != bg;
-                if (depth) {
-                    const uint32_t zr = ref_zs(x, y), zb = g_emu.z_at(at.x + x, at.y + y) >> 4, yb = g_emu.y_at(at.x + x, at.y + y);
-                    drawn += zr != zbg && r == bg;
-                    bad |= static_cast<uint32_t>(std::abs(static_cast<int>(zb) - static_cast<int>(zr & 0xffffff))) > 16 || (afb && yb != zr >> 24);
-                }
-                bad |= x_of(at.plane, at.x + x, at.y + y) != g_ffb.wid;
-                if (bad) ++differ, worst = std::max(worst, distance(a, r)), wx = x, wy = y;
-            }
-        ++t.scenes, t.drawn += drawn, t.differ += differ;
-        if (!check(differ <= 12 + drawn / 200, "%s: %lu of %lu pixels differ, by up to %u (%u, %u), tolerance %u", g_where.c_str(), static_cast<unsigned long>(differ),
-                   static_cast<unsigned long>(drawn), worst, wx, wy, tol) &&
-            g_fail < 12) {
-            printf("  board %06x software %06x, depth %07x %06x stencil %u %u; flat %d fog %d alpha %u blend %d %u %u logic %d %u mask %x depth %d %d %d %u stencil %d "
-                   "tris %u at %u %u,%u fmt %u scissor %d %u,%u %ux%u stipple %d\n",
-                   board_rgb(at, wx, wy), ref_rgb(cf, wx, wy), g_emu.z_at(at.x + wx, at.y + wy), depth ? ref_zs(wx, wy) & 0xffffff : 0, g_emu.y_at(at.x + wx, at.y + wy),
-                   depth ? ref_zs(wx, wy) >> 24 : 0, flat, fog.on, static_cast<uint32_t>(f->alpha_func), b.enable, static_cast<uint32_t>(b.src_rgb),
-                   static_cast<uint32_t>(b.dst_rgb), b.logic, static_cast<uint32_t>(b.logic_op), b.color_mask, depth, st->ds.depth_test, st->ds.depth_write,
-                   static_cast<uint32_t>(st->ds.depth_func), st->ds.stencil, tri.b.verts / 3, at.plane, at.x, at.y,
-                   static_cast<uint32_t>(cf), st->scissor_en, st->scissor.x, st->scissor.y, st->scissor.w, st->scissor.h,
-                   !!(st->rs.flags & abi::kPipeRsPolyStipple));
-            const P::Stencil& k = st->ds.front;
-            if (st->ds.stencil)
-                printf("  stencil func %u ops %u %u %u ref %u mask %x writemask %x, clear %u\n", static_cast<uint32_t>(k.func), static_cast<uint32_t>(k.fail),
-                       static_cast<uint32_t>(k.zfail), static_cast<uint32_t>(k.zpass), k.ref, k.mask, k.writemask, c.stencil);
-        }
+        uint32_t wrong = 0;
+        for (size_t i = 0; i < pic[0].size(); ++i) wrong += pic[0][i] != pic[1][i];
+        check(ok && g_notes.empty() && !wrong, "%s: %u pixels differ between plane %u %u,%u and plane %u %u,%u (%zu notes)", g_where.c_str(), wrong, at[0].plane, at[0].x,
+              at[0].y, at[1].plane, at[1].x, at[1].y, g_notes.size());
     }
-    printf("%-24s %lu scenes, %lu pixels drawn, %lu differ; %lu triangles, %lu rectangles, %lu block fills, %lu page fills\n", m.name,
-           static_cast<unsigned long>(t.scenes), static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ),
-           static_cast<unsigned long>(g_emu.triangles), static_cast<unsigned long>(g_emu.rects), static_cast<unsigned long>(g_emu.block_fills),
-           static_cast<unsigned long>(g_emu.page_fills));
 }
 
 // The polygon stipple in window rows from the top or the bottom, at any target position (the software pipe has none)
@@ -508,7 +459,7 @@ void test_stipple(const Model& m, uint32_t rounds) {
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
     Triangles tri;
-    random_triangles(tri, 1, true, {});
+    random_triangles(tri, 1, 0, *st, false, false, false);
     const float kAt[3][2] = {{-1, -1}, {3 * kTW, -1}, {-1, 3 * kTH}};
     for (uint32_t i = 0; i < 3; ++i) memcpy(&tri.data[i * 6], kAt[i], 8), reinterpret_cast<fb::tnl::Vertex*>(&tri.data[i * 6])->argb = 0xffffffff;
     for (uint32_t n = 0; n < rounds; ++n) {
@@ -606,7 +557,7 @@ void test_notes(const Model& m) {
     col.mem = {0, uint64_t{ffb::kPitch} * kTH};
     st->vp = {0, 0, static_cast<float>(kTW), static_cast<float>(kTH), 0, 1};
     Triangles tri;
-    random_triangles(tri, 4, false, {});
+    random_triangles(tri, 4, 0, *st, false, false, false);
     auto expect = [&](const char* what, const char* note) {
         g_notes.clear();
         const bool ok = d->draw_tris(d, *st, tri.b);
@@ -626,7 +577,7 @@ void test_notes(const Model& m) {
     if (afb) {
         st->zs = col, st->zs.fmt = PipeFmt::kZ24UnormS8Uint, st->zs.mem = {ffb::kVramB * 2, 4096}, st->ds.stencil = true;
         st->ds.front.zpass = PipeStencilOp::kIncrWrap, st->ds.back = st->ds.front;
-        expect("stencil wrap", "stencil increment with wrap (saturating)");
+        expect("stencil wrap", "stencil operation");
         st->ds.front.zpass = PipeStencilOp::kKeep, st->ds.back = st->ds.front, st->ds.back.func = PipeCompare::kLess;
         expect("two-sided stencil", "two-sided stencil (front state)");
     } else if (g_ffb.caps & ffb::kCapZ) {
@@ -645,10 +596,11 @@ void test_notes(const Model& m) {
     }
     st->color[0].fmt = PipeFmt::kX8B8G8R8Unorm, st->color[0].pitch = kTW * 4;
     check(!d->draw_tris(d, *st, tri.b) && d->pipe_reason, "%s: linear target declined", m.name);
-    if (!(g_ffb.caps & ffb::kCapZ)) {
-        st->color[0].pitch = ffb::kPitch, st->zs = st->color[0], st->zs.fmt = PipeFmt::kZ24UnormS8Uint;
+    st->color[0].pitch = ffb::kPitch, st->zs = st->color[0], st->zs.fmt = PipeFmt::kZ24UnormS8Uint;
+    if (!(g_ffb.caps & ffb::kCapZ))
         check(!d->draw_tris(d, *st, tri.b) && d->pipe_reason && !d->pipe_fmt_caps(d, PipeFmt::kZ24UnormS8Uint), "%s: depth without Z planes declined", m.name);
-    }
+    st->zs.fmt = PipeFmt::kZ16Unorm; // plane C holds 28-bit Z
+    check(!d->draw_tris(d, *st, tri.b) && d->pipe_reason && !(d->pipe_fmt_caps(d, PipeFmt::kZ16Unorm) & abi::kFmtCapRender), "%s: Z16 declined", m.name);
 }
 
 } // namespace
@@ -661,6 +613,7 @@ int main(int argc, char** argv) {
     g_ap = static_cast<uint8_t*>(mmap(nullptr, ffb::kApertureBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0));
     if (g_ap == MAP_FAILED) return printf("no aperture\n"), 1;
     const char* only = argc > 3 ? argv[3] : nullptr; // boards whose name has this
+    test_fog_tables(std::max(rounds, 100u));
     for (const Model& m : kModels) {
         if (only && !strstr(m.name, only)) continue;
         test_probe(m);
@@ -668,9 +621,11 @@ int main(int argc, char** argv) {
         test_display(m);
         test_notes(m);
         test_place(m);
-        test_2d(m, rounds);
+        test_2d_ffb(m, rounds);
         test_stipple(m, 16);
-        test_pictures(m, rounds);
+        test_planes(m, rounds / 10 + 2);
+        if (!open_card(m)->draw_tris) continue;
+        rig_for(m), test_pictures(rounds);
     }
     printf("FFB TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
