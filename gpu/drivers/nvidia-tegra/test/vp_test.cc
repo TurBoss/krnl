@@ -530,6 +530,79 @@ void expect_vec(const vpsim::Machine& s, int x, std::initializer_list<float> wan
     }
 }
 
+// Hand-built IR, for the cases the GLSL frontend does not produce: random constant buffer 0 and attributes
+void diff_ir(const std::string& name, const S::Module& m, std::function<void(Env&, std::vector<Vtx>&, std::mt19937&)> setup = nullptr) {
+    if (skip(name)) return;
+    begin(name);
+    vp::Program p;
+    const char* why = nullptr;
+    const bool ok = vp::compile(m, p, &why);
+    EXPECT(ok, "refused: %s", why ? why : "?");
+    if (!ok) return;
+    if (verbose) {
+        std::vector<char> text(1 << 20);
+        S::dump(m, text.data(), text.size());
+        std::printf("%s\n%s: %u instructions\n", text.data(), name.c_str(), p.insns());
+        dump(p);
+    }
+    std::mt19937 rng(seed * 104729u + uint32_t(std::hash<std::string>{}(name)));
+    std::uniform_real_distribution<float> fd(-2.0f, 2.0f);
+    for (uint32_t round = 0; round < 4; ++round) {
+        Env e;
+        e.instance = round * 5;
+        for (const S::ConstBuf& cb : m.cbufs)
+            if (cb.binding == 0) e.cbuf.resize(size_t(cb.vec4s) * 4);
+        for (uint32_t& w : e.cbuf) w = u(fd(rng));
+        std::vector<Vtx> vs(32);
+        for (Vtx& v : vs)
+            for (auto& a : v.a)
+                for (float& x : a) x = fd(rng);
+        if (setup) setup(e, vs, rng);
+        std::vector<Outputs> ref;
+        if (!run_ir(m, e, vs, ref)) {
+            EXPECT(false, "interpreter failed");
+            return;
+        }
+        for (size_t vi = 0; vi < vs.size(); ++vi) {
+            vpsim::Machine sm;
+            sim_setup(p, e, vs[vi], sm);
+            const bool run = sm.run();
+            EXPECT(run, "vertex %zu: %s", vi, sm.err.c_str());
+            if (!run) return;
+            for (uint32_t o = 0; o < m.outputs.size(); ++o) {
+                const int x = export_of(p, m.outputs[o].sem, m.outputs[o].index);
+                for (uint32_t c = 0; c < 4; ++c) {
+                    if (x < 0 || !(p.exports[x].mask >> c & 1)) continue;
+                    const float want = ref[vi].v[o][c], got = sm.exports[x][c];
+                    EXPECT(close(got, want, 2e-5f, 2e-5f), "vertex %zu export %d.%c: %.9g, interpreter %.9g", vi, x, "xyzw"[c],
+                           got, want);
+                    if (!close(got, want, 2e-5f, 2e-5f) && test_fails == 1) dump(p);
+                }
+            }
+        }
+    }
+}
+
+S::Dst dreg(uint32_t r, uint8_t mask = S::kMaskAll) { return {S::File::kTemp, mask, false, 0, r, S::kNoRel}; }
+S::Dst dout(uint32_t o, uint8_t mask = S::kMaskAll) { return {S::File::kOutput, mask, false, 0, o, S::kNoRel}; }
+S::Src immsrc(uint32_t i, uint8_t s = S::kSwzId) { return {S::File::kImm, s, false, false, 0, 0, i, S::kNoRel}; }
+S::Src negv(S::Src x) { return x.neg = true, x; }
+S::Src absv(S::Src x) { return x.abs = true, x; }
+S::Src rel(S::Src x, uint32_t r, uint8_t c) { return x.rel = r, x.rel_comp = c, x; }
+
+// Vertex module with position = in[0] and output 1 a generic varying
+S::Module vs_module(uint32_t temps, uint32_t inputs, uint32_t cbuf_vec4s) {
+    S::Module m;
+    m.stage = S::Stage::kVertex;
+    for (uint32_t i = 0; i < inputs; ++i) m.input(S::Sem::kGeneric, uint8_t(i));
+    m.output(S::Sem::kPosition);
+    m.output(S::Sem::kGeneric, 0);
+    if (cbuf_vec4s) m.cbuf(0, cbuf_vec4s);
+    m.temps = temps;
+    m.emit(S::Op::kMov, dout(0), S::isrc(0));
+    return m;
+}
+
 } // namespace
 
 void test_cases();
@@ -1012,6 +1085,83 @@ void test_cases() {
           "#version 120\nuniform mat4 m;\nattribute vec4 p;\nvarying vec4 v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13;\n"
           "void main() { gl_Position = m * p; v0 = p; v1 = p * 2.0; v2 = p.wzyx; v3 = m[0]; v4 = m[1]; v5 = m[2] * p.x;\n"
           "  v6 = vec4(1.0); v7 = -p; v8 = abs(p); v9 = p + 1.0; v10 = m[3]; v11 = p * p; v12 = p.xxyy; v13 = p.zzww; }\n"});
+
+    // ---- Hand-built IR
+    {
+        S::Module m = vs_module(2, 2, 2); // condition from component z folds into the comparison
+        m.emit(S::Op::kSlt, dreg(0, 4), S::isrc(0), S::csrc(0, 0));
+        m.emit(S::Op::kIf, {}, S::rsrc(0, S::swz_rep(2)));
+        m.emit(S::Op::kMov, dout(1), S::isrc(1));
+        m.emit(S::Op::kElse);
+        m.emit(S::Op::kMov, dout(1), S::csrc(0, 1));
+        m.emit(S::Op::kEndIf);
+        diff_ir("ir condition in z", m);
+    }
+    {
+        S::Module m = vs_module(2, 2, 2); // select straight to an export, with modifiers
+        m.emit(S::Op::kSlt, dreg(0), S::isrc(0), S::isrc(1));
+        m.emit(S::Op::kSel, dout(1), S::rsrc(0), negv(S::isrc(1, S::swz(3, 2, 1, 0))), absv(S::csrc(0, 1)));
+        diff_ir("ir select to export", m);
+    }
+    {
+        S::Module m = vs_module(2, 2, 8); // two relative constant addresses in one operation
+        m.emit(S::Op::kF2I, dreg(0, 3), S::isrc(1));
+        m.emit(S::Op::kMad, dout(1), rel(S::csrc(0, 1), 0, 0), rel(S::csrc(0, 2, S::swz(1, 2, 3, 0)), 0, 1),
+               rel(S::csrc(0, 0), 0, 0));
+        diff_ir("ir two relative addresses", m, [](Env&, std::vector<Vtx>& vs, std::mt19937& r) {
+            for (Vtx& v : vs) v.a[1][0] = float(int(r() % 14) - 4), v.a[1][1] = float(int(r() % 14) - 4);
+        });
+    }
+    {
+        S::Module m = vs_module(2, 2, 1); // scalar operations per component group reading their own destination
+        m.emit(S::Op::kAdd, dreg(0), S::isrc(1), S::csrc(0, 0));
+        m.emit(S::Op::kRcp, dreg(0), S::rsrc(0, S::swz(3, 2, 1, 0)));
+        m.emit(S::Op::kPow, dreg(1), absv(S::rsrc(0)), S::isrc(1, S::swz(1, 1, 0, 2)));
+        m.emit(S::Op::kExp2, dreg(0, 0x6), S::rsrc(0, S::swz(0, 0, 3, 3)));
+        m.emit(S::Op::kAdd, dout(1), S::rsrc(0), S::rsrc(1));
+        diff_ir("ir scalar groups", m);
+    }
+    {
+        S::Module m = vs_module(2, 2, 0); // scalar operation written to an export
+        m.emit(S::Op::kRsq, dout(1, 0xb), absv(S::isrc(1, S::swz(1, 1, 2, 2))));
+        m.emit(S::Op::kMov, dout(1, 0x4), S::isrc(1));
+        diff_ir("ir scalar export", m);
+    }
+    {
+        S::Module m = vs_module(6, 2, 0); // relative temp writes and reads, out of range ones too
+        m.array(1, 4);
+        m.emit(S::Op::kF2I, dreg(0, 3), S::isrc(1));
+        for (uint32_t k = 0; k < 4; ++k) m.emit(S::Op::kMov, dreg(1 + k), S::isrc(0, S::swz_rep(uint8_t(k))));
+        S::Dst d = dreg(2, 0x5);
+        d.rel = 0, d.rel_comp = 1;
+        m.emit(S::Op::kMul, d, S::isrc(1), S::isrc(0));
+        m.emit(S::Op::kAdd, dout(1), rel(S::rsrc(1, S::swz(3, 1, 2, 0)), 0, 0), rel(S::rsrc(3), 0, 1));
+        diff_ir("ir relative temps", m, [](Env&, std::vector<Vtx>& vs, std::mt19937& r) {
+            for (Vtx& v : vs) v.a[1][0] = float(int(r() % 9) - 3), v.a[1][1] = float(int(r() % 9) - 4);
+        });
+    }
+    {
+        S::Module m = vs_module(3, 2, 0); // conversions of the integer kind
+        m.emit(S::Op::kMul, dreg(2), S::isrc(1), immsrc(m.imm_f(7.5f, -9.25f, 100.0f, 3.0f)));
+        m.emit(S::Op::kF2I, dreg(0), S::rsrc(2));
+        m.emit(S::Op::kF2U, dreg(1), S::rsrc(2));
+        m.emit(S::Op::kIMul, dreg(0), S::rsrc(0), S::rsrc(1, S::swz(1, 2, 3, 0)));
+        m.emit(S::Op::kISub, dreg(0), S::rsrc(0), immsrc(m.imm_u(5, uint32_t(-7), 0, 1)));
+        m.emit(S::Op::kI2F, dreg(2, 0x3), S::rsrc(0));
+        m.emit(S::Op::kU2F, dreg(2, 0xc), S::rsrc(1));
+        m.emit(S::Op::kMov, dout(1), S::rsrc(2));
+        diff_ir("ir integer conversions", m);
+    }
+    {
+        S::Module m = vs_module(2, 1, 0); // round half to even, floor, ceil, fract, sign of halves
+        m.emit(S::Op::kMul, dreg(0), S::isrc(0), immsrc(m.imm_f(2.0f, 2.0f, 2.0f, 2.0f)));
+        m.emit(S::Op::kFloor, dreg(0), S::rsrc(0));
+        m.emit(S::Op::kMul, dreg(0), S::rsrc(0), immsrc(m.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
+        m.emit(S::Op::kRound, dreg(1), S::rsrc(0));
+        m.emit(S::Op::kCeil, dreg(1, 0x2), negv(S::rsrc(0)));
+        m.emit(S::Op::kAdd, dout(1), S::rsrc(1), S::rsrc(0));
+        diff_ir("ir round halves", m);
+    }
 
     // ---- Refusals
     refuse("vertex id", "#version 130\nin vec4 p;\nvoid main() { gl_Position = p * float(gl_VertexID); }\n",
