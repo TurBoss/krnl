@@ -560,6 +560,7 @@ bool radeon_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t
 // --- PipeLevel::kFixed: triangles of the shared T&L layer, clears, textures and blits of the pipe commands ---
 
 bool radeon_tiled_depth(const RadeonDev* r) { return r->chipset != RadeonChipset::kRv100; }
+Layout radeon_layout(const RadeonDev* r, const pipe::Texture& t) { return Layout(t, radeon_tiled_depth(r), radeon_is_r200(r->chipset)); }
 
 // First pixel of a surface and its pitch in bytes; `tiled`: a depth buffer in macro tiles
 bool radeon_surface(const RadeonDev* r, const pipe::Surface& s, uint32_t& off, uint32_t& pitch, bool& tiled) {
@@ -569,12 +570,12 @@ bool radeon_surface(const RadeonDev* r, const pipe::Surface& s, uint32_t& off, u
     if (!s.pitch) {
         pipe::Texture t;
         t.fmt = s.fmt, t.target = s.target, t.width = s.tex_width, t.height = s.tex_height, t.levels = s.levels;
-        const Layout layout(t, tiled);
+        const Layout layout = radeon_layout(r, t);
         off += layout.offset(s.level) + s.layer * layout.offset(s.levels), pitch = layout.pitch(s.level);
     } else if (tiled && !s.driver_zs) {
         return false;
     }
-    return !(pitch & 63u) && pitch / fi.bytes >= 32u && s.width <= kMaxDim && s.height <= kMaxDim;
+    return !(pitch & ((tiled ? radeon_depth_align(r) : 64u) - 1u)) && pitch / fi.bytes >= 32u && s.width <= kMaxDim && s.height <= kMaxDim;
 }
 
 // Sends what the card does not have yet; the caller has reserved kStateDwords
@@ -725,14 +726,16 @@ uint64_t radeon_pipe_tex_size(FbDev* self, const pipe::Texture& t) {
     const bool depth = t.fmt == PipeFmt::kZ16Unorm || t.fmt == PipeFmt::kZ24UnormS8Uint, cube = t.target == PipeTexTarget::kCube;
     const bool flat = t.target == PipeTexTarget::k2D || t.target == PipeTexTarget::k1D || t.target == PipeTexTarget::kRect;
     if (!(flat && t.depth == 1) && !(cube && t.depth == 6 && !depth)) return 0;
-    if (t.samples > 1 || t.width > kMaxDim || t.height > kMaxDim || !(sampled_fmt(t.fmt) || depth)) return 0;
+    const bool sampled = radeon_is_r200(r->chipset) ? r200::sampled_fmt(t.fmt) : sampled_fmt(t.fmt);
+    if (t.samples > 1 || t.width > kMaxDim || t.height > kMaxDim || !(sampled || depth)) return 0;
     if ((!pow2(t.width) || !pow2(t.height)) && (t.levels > 1 || cube || fi.compressed)) return 0; // rectangles and render targets
-    return uint64_t{Layout(t, radeon_tiled_depth(r)).offset(t.levels)} * t.depth;
+    return uint64_t{radeon_layout(r, t).offset(t.levels)} * t.depth;
 }
 
 // Window depth buffers get the pitch of their rows, in whole tiles; 0: linear
 uint64_t radeon_pipe_zs_size(FbDev* self, PipeFmt, uint32_t, uint32_t h, uint32_t pitch) {
-    return radeon_tiled_depth(reinterpret_cast<const RadeonDev*>(self)) && !(pitch & 63u) ? depth_size(pitch, h) : 0;
+    const auto* r = reinterpret_cast<const RadeonDev*>(self);
+    return radeon_tiled_depth(r) && !(pitch & (radeon_depth_align(r) - 1u)) ? depth_size(pitch, h) : 0;
 }
 
 // Bytes through the aperture, which is read and written in words as it may swap them
@@ -751,7 +754,8 @@ void radeon_vram_bytes(RadeonDev* r, uint32_t at, uint8_t* data, uint32_t n, boo
 // Region of a level in rows of memory order
 bool radeon_tex_rows(RadeonDev* r, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                      uint8_t* data, bool write) {
-    const Layout layout(t, radeon_tiled_depth(r));
+    const Layout layout = radeon_layout(r, t);
+    const bool r200 = radeon_is_r200(r->chipset);
     const uint32_t block = layout.block(), cpp = pipe::fmt_info(t.fmt).bytes, pitch = t.pitch ? t.pitch : layout.pitch(level);
     const uint32_t row = (w + block - 1u) / block * cpp, rows = (h + block - 1u) / block;
     const uint64_t base = t.mem.vram + layer * uint64_t{layout.offset(t.levels)} + layout.offset(level);
@@ -762,7 +766,10 @@ bool radeon_tex_rows(RadeonDev* r, const pipe::Texture& t, uint32_t level, uint3
             radeon_vram_bytes(r, static_cast<uint32_t>(base) + (y + j) * pitch + x * cpp, data, row, write);
             continue;
         }
-        for (uint32_t i = 0; i < w; ++i) radeon_vram_bytes(r, static_cast<uint32_t>(base) + depth_offset(x + i, y + j, pitch, cpp), data + i * cpp, cpp, write);
+        for (uint32_t i = 0; i < w; ++i) {
+            const uint32_t at = r200 ? r200::depth_offset(x + i, y + j, pitch, cpp) : depth_offset(x + i, y + j, pitch, cpp);
+            radeon_vram_bytes(r, static_cast<uint32_t>(base) + at, data + i * cpp, cpp, write);
+        }
     }
     rad_mb();
     return true;

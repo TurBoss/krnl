@@ -726,7 +726,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
 
     CfSlot execSlot, doneSlot, killSlot, wordSlot;
     if (has_cf) execSlot = cfSlot(), doneSlot = cfSlot(), killSlot = cfSlot(), wordSlot = cfSlot();
-    // iteration count at +0, resume word at +4: 0 fresh, 1..N waiting at barrier N, N + 1 finished
+    // instructions of repeated loop bodies at +0, resume word at +4: 0 fresh, 1..N waiting at barrier N, N + 1 finished
     auto iterAddr = [&]() { return at(wordSlot); };
     auto resumeAddr = [&]() { return B.ptrAdd(at(wordSlot), 4); };
     ::Vec<CfSlot> loopSavedSlot, loopBreakSlot, loopContSlot, ifSavedSlot, ifAltSlot;
@@ -739,6 +739,8 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
 
     ::Inst* killedAccSlot = has_cf ? B.slot(4, 4) : nullptr;
     if (has_cf) B.store(4, killedAccSlot, B.c64(0));
+    ::Inst* loopInstsSlot = has_cf ? B.slot(4, 4) : nullptr;
+    if (has_cf) B.store(4, loopInstsSlot, B.c64(0));
     ::Inst* waitSlot = num_barriers ? B.slot(4, 4) : nullptr;
     if (num_barriers) B.store(4, waitSlot, B.c64(0));
 
@@ -1014,9 +1016,15 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
         }
     };
 
+    // As on the GPUs: min and max of a NaN give the other operand, sat of a NaN 0. Not FMin and FMax, whose NaN
+    // results differ by host.
+    auto fMinMax = [&](bool max, const Lane4& a, const Lane4& b) {
+        const Lane4 take = B.iOp2(::Op::Or, max ? B.fCmp(::Op::FLt, a, b) : B.fCmp(::Op::FLt, b, a), B.fCmp(::Op::FNe, a, a));
+        return B.i2fBits(B.selectI(take, B.f2iBits(b), B.f2iBits(a)));
+    };
     auto storeDstF = [&](const Dst& d, uint32_t comp, Lane4 val, bool sat) {
         if (d.file == File::kNone) return;
-        if (sat) val = B.fOp2(::Op::FMax, getVfZero(), B.fOp2(::Op::FMin, getVfOne(), val));
+        if (sat) val = B.i2fBits(B.selectI(B.fCmp(::Op::FLt, getVfZero(), val), B.f2iBits(B.fOp2(::Op::FMin, val, getVfOne())), getViZero()));
         if ((d.file == File::kOutput && is_tcs) || (d.file == File::kTemp && d.rel != kNoRel)) {
             storeDstI(d, comp, B.f2iBits(val));
             return;
@@ -1061,7 +1069,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     ::Vec<IfFrame> ifStack;
     struct LoopFrame {
         Block* head;
-        uint32_t depth;
+        uint32_t depth, start;
     };
     ::Vec<LoopFrame> loopStack;
     uint32_t nextBarrier = 0;
@@ -1243,13 +1251,13 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
             case gpu::shader::Op::kMin:
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resF[c] = B.fOp2(::Op::FMin, fetchF(in.src[0], c, mods), fetchF(in.src[1], c, mods));
+                    if (dm >> c & 1) resF[c] = fMinMax(false, fetchF(in.src[0], c, mods), fetchF(in.src[1], c, mods));
                 break;
 
             case gpu::shader::Op::kMax:
                 writeF = true;
                 for (uint32_t c = 0; c < 4; ++c)
-                    if (dm >> c & 1) resF[c] = B.fOp2(::Op::FMax, fetchF(in.src[0], c, mods), fetchF(in.src[1], c, mods));
+                    if (dm >> c & 1) resF[c] = fMinMax(true, fetchF(in.src[0], c, mods), fetchF(in.src[1], c, mods));
                 break;
 
             case gpu::shader::Op::kRcp:
@@ -1775,7 +1783,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 B.br(bHead);
                 B.bb = bHead;
                 if (use_vec) B.vl = B.vlen4();
-                loopStack.push(LoopFrame{bHead, d});
+                loopStack.push(LoopFrame{bHead, d, static_cast<uint32_t>(&in - m.code.data())});
                 break;
             }
             case gpu::shader::Op::kBreak: {
@@ -1801,11 +1809,14 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                                               B.iOp1(::Op::Not, loadDone()));
                 storeExec(nextExec);
                 B.storeI(at(loopContSlot[lf.depth]), getViZero());
-                ::Inst* it = B.op2(::Op::Add, IT_W, B.load(IT_W, 4, false, iterAddr()), B.c64(1));
-                B.store(4, iterAddr(), it);
+                // Another iteration runs at most the body again; it is counted only if it is taken and fits kBudget
+                const uint32_t body = static_cast<uint32_t>(&in - m.code.data()) - lf.start;
+                ::Inst* count = B.load(IT_W, 4, false, iterAddr());
+                ::Inst* it = B.op2(::Op::Add, IT_W, count, B.c64(body));
                 ::Inst* anyExec = B.op2(::Op::Ne, IT_W, computeExec4(), B.c64(0));
-                ::Inst* underBudget = B.op2(::Op::LtU, IT_W, it, B.c64(interp::kBudget));
+                ::Inst* underBudget = B.op2(::Op::LeU, IT_W, it, B.c64(interp::kBudget));
                 ::Inst* keepGoing = B.op2(::Op::And, IT_W, anyExec, underBudget);
+                B.store(4, iterAddr(), B.op2(::Op::Add, IT_W, count, B.op2(::Op::Mul, IT_W, keepGoing, B.c64(body))));
                 Block* bAfter = f->newBlock(nullptr);
                 B.condBr(keepGoing, lf.head, bAfter);
                 B.bb = bAfter;
@@ -1887,6 +1898,9 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
         ::Inst* shift = B.op2(::Op::Shl, IT_W, gVal, B.c64(2));
         ::Inst* prevK = B.load(IT_W, 4, false, killedAccSlot);
         B.store(4, killedAccSlot, B.op2(::Op::Or, IT_W, prevK, B.op2(::Op::Shl, IT_W, k4, shift)));
+        ::Inst* n = B.load(IT_W, 4, false, iterAddr()), *most = B.load(IT_W, 4, false, loopInstsSlot);
+        ::Inst* more = B.op2(::Op::Sub, IT_W, B.c64(0), B.op2(::Op::LtU, IT_W, most, n));
+        B.store(4, loopInstsSlot, B.op2(::Op::Xor, IT_W, most, B.op2(::Op::And, IT_W, B.op2(::Op::Xor, IT_W, most, n), more)));
     }
     B.store(4, gSlot, B.op2(::Op::Add, IT_W, gVal, B.c64(1)));
     B.br(bLoop);
@@ -1909,8 +1923,10 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     if (has_cf) {
         ::Inst* finalK = B.load(IT_W, 4, false, killedAccSlot);
         B.store(4, B.ptrAdd(ctxPtr, offsetof(RunCtx, killed)), finalK);
+        B.store(4, B.ptrAdd(ctxPtr, offsetof(RunCtx, loop_insts)), B.load(IT_W, 4, false, loopInstsSlot));
     } else {
         B.store(4, B.ptrAdd(ctxPtr, offsetof(RunCtx, killed)), B.c64(0));
+        B.store(4, B.ptrAdd(ctxPtr, offsetof(RunCtx, loop_insts)), B.c64(0));
     }
     B.add(f->newInst(::Op::Ret, IT_VOID, bExit));
     return true;

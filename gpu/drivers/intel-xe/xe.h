@@ -1,4 +1,4 @@
-// Intel Xe-LP discrete (DG1) driver internal device state and subsystem interfaces
+// Intel Xe-LP (DG1, TGL, RKL, ADL, RPL) and Xe2 driver internal device state and subsystem interfaces
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -28,8 +28,17 @@ inline constexpr uint64_t kLmemReserved = 1ull << 20; // legacy low memory (inte
 inline constexpr uint32_t kGsmOffset = 8u << 20;      // GGTT PTEs at BAR0 + 8 MiB (intel_ggtt.c:1190)
 inline constexpr uint64_t kPage = 4096, kBigPage = 2ull << 20; // PPGTT page sizes in use
 
+enum class Platform : uint8_t { kDg1, kTgl, kRkl, kAdlS, kAdlP, kAdlN, kRplS, kRplP, kBmg };
+struct PlatformInfo {
+    Platform id;
+    const char* name;
+    uint8_t display; // display version
+    bool lmem;       // discrete: local memory, otherwise system memory through the GGTT aperture
+};
+const PlatformInfo* platform_for(uint16_t device); // platform.cc
+
 struct Mem {
-    uint64_t lmem = 0; // LMEM offset (device address of the local memory region)
+    uint64_t lmem = 0; // LMEM offset; integrated: GGTT address in the aperture region
     uint64_t size = 0;
     uint64_t gtt = 0;  // GGTT address, 0 if not mapped
     bool pooled = false; // taken from gpu-srv's heap, mapped with the pool
@@ -53,6 +62,8 @@ struct Device {
     Sys sys;
     uint16_t devid = 0;
     uint32_t bdf = 0; // PCI address
+    const PlatformInfo* plat = nullptr;
+    bool igpu = false; // no LMEM: the "LMEM" heaps cover a GGTT region of the aperture backed by system pages
     bool bmg = false; // Battlemage (Xe2, 20.x): MTL+ forcewake ack, different engines/display
     bool mtl = false; // Meteor/Arrow Lake (Xe-LPG, 12.70-12.74): integrated, stolen memory through LMEMBAR
     uint16_t gfx = 1210;  // graphics IP version x100, from GMD_ID on MTL and later
@@ -71,6 +82,12 @@ struct Device {
     uint64_t lmem_lo = kLmemReserved;     // first usable LMEM offset
     uint64_t lmem_size = 0;               // usable LMEM: [0, GSMBASE)
     uint64_t dsm_base = 0, gsm_base = 0;  // stolen data / GTT memory inside LMEM
+    uint64_t dsm_size = 0;                // integrated: stolen data memory (GGC GMS)
+    uint64_t region = 0;                  // integrated: GGTT address of pages[0]
+    gpu::Vec<uint64_t> pages;             // integrated: physical address of each region page [region, lmem_end)
+    uint8_t* region_cpu = nullptr;        // integrated: cached CPU mapping of the region pages
+    uint64_t fw_gtt = 0, fw_bytes = 0;    // integrated: GGTT range of the firmware framebuffer until it is replaced
+    int8_t fw_pipe = -1;                  // integrated: pipe whose plane 1 showed it and now shows the pool
     gpu::RangeHeap cpu_heap;              // CPU-visible LMEM [1 MiB, lmem_bar)
     gpu::RangeHeap gpu_heap;              // GPU-only LMEM [lmem_bar, GSMBASE)
     gpu::RangeHeap ggtt_heap;             // GGTT address space
@@ -155,13 +172,20 @@ bool ggtt_map(Device& d, Mem& m, uint64_t align = kPage);
 bool ggtt_map_at(Device& d, Mem& m); // map at the preset m.gtt
 void ggtt_flush(Device& d);
 [[nodiscard]] inline volatile uint8_t* cpu_ptr(const Device& d, uint64_t lmem) { return d.lmem_cpu + lmem; }
+// What page tables hold for an LMEM offset, or for a region address of an integrated part
+[[nodiscard]] inline uint64_t dev_addr(const Device& d, uint64_t lmem) {
+    return d.igpu ? d.pages[(lmem - d.region) / kPage] | (lmem & (kPage - 1)) : lmem;
+}
+bool igpu_mem_init(Device& d, const abi::PciDevInfo& p, uint64_t ram);
+bool igpu_region_alloc(Device& d, uint64_t at, uint64_t size); // d.lmem_cpu is left to the caller
+void igpu_fw_release(Device& d);
 Mem mem_alloc(Device& d, uint64_t bytes, bool cpu_visible); // from the driver's share, mapped
 
 // What drivers/intel-common asks for, see its device.h
 inline constexpr bool kWideAddr = true;  // 64-bit addresses in commands and state
 inline constexpr bool kStencilW = false; // stencil buffers are Y-tiled
 inline constexpr bool kCompute = true;  // whether the driver has emit_compute()
-inline uint32_t verx10(const Device&) { return 120; }
+inline uint32_t gfx_ip(const Device& d) { return d.gfx; } // graphics IP version x100
 inline FbDev& fbdev(Device& d) { return d.base; }
 inline const FbDev& fbdev(const Device& d) { return d.base; }
 inline uint64_t pool_gtt(const Device& d) { return d.scanout.gtt; }
@@ -187,6 +211,8 @@ bool mtl_mem_init(Device& d);
 bool display_init(Device& d);
 void display_hook(Device& d);
 bool display_connected(const Device& d); // a monitor shows the framebuffer
+bool fw_display_init(Device& d);          // display_fw.cc: integrated parts
+void fw_display_hook(Device& d);
 
 // blt.cc
 bool blt_init(Device& d);

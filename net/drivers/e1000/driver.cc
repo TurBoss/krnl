@@ -9,11 +9,12 @@ namespace net {
 namespace {
 
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__)
-constexpr uint32_t kMaxRxRing = 128u;
+constexpr uint32_t kMaxRxRing = 256u;
+constexpr uint32_t kTxDescCount = 64u;
 #else
 constexpr uint32_t kMaxRxRing = 32u;
-#endif
 constexpr uint32_t kTxDescCount = 16u;
+#endif
 constexpr uint32_t kTxDescMask  = kTxDescCount - 1u;
 constexpr uint32_t kBufStride   = 2048u; // Matches RCTL.BSIZE = 00 (2048 B RX buffers)
 constexpr uint32_t kTxBufStride = 1536u; // >= 1514 B Ethernet TX frame
@@ -63,6 +64,14 @@ struct E1000Dev {
     uint64_t  tx_pkt_pa = 0;
     uint32_t  rx_ring_size = 16u;
     uint32_t  tx_tail = 0;
+    uint32_t  tx_queued = 0;
+    uint32_t  rx_last_repost = 0;
+    bool      tx_dirty = false;
+    bool      rx_dirty = false;
+    bool      tx_ctx_valid = false;
+    uint8_t   tx_ctx_css = 0;
+    uint8_t   tx_ctx_cso = 0;
+    uint8_t   tx_ctx_cmd = 0;
     uint32_t  rx_cur = 0;
     abi::IoRing* ipc = nullptr;
     bool      pch = false;
@@ -202,29 +211,106 @@ void e1000_pch_stop(NicDev* self, abi::IoRing& ring) {
     pch_quiesce(reinterpret_cast<E1000Dev*>(self)->mmio, ring);
 }
 
-void e1000_tx_frame(NicDev* self, abi::IoRing& /*ring*/, const uint8_t* frame, size_t frame_len) {
+void e1000_tx_kick(NicDev* self) {
     auto* d = reinterpret_cast<E1000Dev*>(self);
-    if (!frame || frame_len == 0u || frame_len > kTxBufStride) return;
+    if (!d->tx_dirty) return;
+    nic_dma_wmb();
+    *reinterpret_cast<volatile uint32_t*>(d->mmio + 0x3818) = abi::cpu_to_le32(d->tx_tail);
+    d->tx_dirty = false;
+    d->tx_queued = 0;
+}
+
+void e1000_rx_kick(NicDev* self) {
+    auto* d = reinterpret_cast<E1000Dev*>(self);
+    if (!d->rx_dirty) return;
+    nic_dma_wmb();
+    *reinterpret_cast<volatile uint32_t*>(d->mmio + 0x2818) = abi::cpu_to_le32(d->rx_last_repost); // RDT
+    d->rx_dirty = false;
+}
+
+bool e1000_wait_slot(NicDev* self, volatile E1000TxDesc* txd, uint32_t idx) {
+    if ((txd[idx].status & 1u) != 0u) return true;
+    e1000_tx_kick(self);
+    for (uint32_t spin = 0; spin < 200000u && (txd[idx].status & 1u) == 0u; ++spin) {
+        nic_dma_rmb();
+    }
+    return (txd[idx].status & 1u) != 0u;
+}
+
+bool e1000_tx_frame_iov(NicDev* self, abi::IoRing& /*ring*/,
+                        const uint8_t* hdr, size_t hdr_len,
+                        const uint8_t* p1, size_t len1,
+                        const uint8_t* p2, size_t len2,
+                        const TxOffload* offload) {
+    auto* d = reinterpret_cast<E1000Dev*>(self);
+    const size_t frame_len = hdr_len + len1 + len2;
+    if (frame_len == 0u || frame_len > kTxBufStride) return false;
     auto* txd = reinterpret_cast<volatile E1000TxDesc*>(d->txq_va);
-    const uint32_t idx = d->tx_tail;
-    // Wait only if the ring is full and this slot has not completed yet.
-    if ((txd[idx].status & 1u) == 0u) {
-        for (uint32_t spin = 0; spin < 200000u && (txd[idx].status & 1u) == 0u; ++spin) {
-            nic_mb();
+
+    const bool do_csum = offload && (offload->flags & TxOffload::kCsumL4) != 0u &&
+                         offload->csum_start < 255u && offload->csum_start + offload->csum_offset < 255u;
+    // Flush before TDT can wrap back onto TDH (TDT == TDH means empty ring on Intel 8254x).
+    if (d->tx_queued >= kTxDescCount / 2u) e1000_tx_kick(self);
+    if (do_csum) {
+        const uint8_t css = static_cast<uint8_t>(offload->csum_start);
+        const uint8_t cso = static_cast<uint8_t>(offload->csum_start + offload->csum_offset);
+        const uint8_t tucmd = static_cast<uint8_t>(
+            ((offload->flags & TxOffload::kUdp) ? 0u : (1u << 0)) | // TCP
+            ((offload->flags & TxOffload::kIpv6) ? 0u : (1u << 1)) | // IP (IPv4)
+            (1u << 3) | (1u << 5)); // RS | DEXT
+        if (!d->tx_ctx_valid || d->tx_ctx_css != css || d->tx_ctx_cso != cso || d->tx_ctx_cmd != tucmd) {
+            const uint32_t cidx = d->tx_tail;
+            if (!e1000_wait_slot(self, txd, cidx)) return false;
+            // Intel 8254x TCP/IP Context Descriptor (DEXT=1, DTYP=0).
+            auto* raw = reinterpret_cast<volatile uint32_t*>(&txd[cidx]);
+            raw[0] = 0u; // ipcss=0, ipcso=0, ipcse=0
+            raw[1] = abi::cpu_to_le32(static_cast<uint32_t>(css) | (static_cast<uint32_t>(cso) << 8));
+            raw[2] = abi::cpu_to_le32(static_cast<uint32_t>(tucmd) << 24);
+            raw[3] = 0u; // status=0, hdrlen=0, mss=0
+            d->tx_tail = (cidx + 1u) & kTxDescMask;
+            ++d->tx_queued;
+            d->tx_ctx_valid = true;
+            d->tx_ctx_css = css;
+            d->tx_ctx_cso = cso;
+            d->tx_ctx_cmd = tucmd;
         }
     }
+
+    const uint32_t idx = d->tx_tail;
+    if (!e1000_wait_slot(self, txd, idx)) return false;
     const uintptr_t buf_off = static_cast<uintptr_t>(idx) * kTxBufStride;
-    nic_fast_copy(reinterpret_cast<void*>(d->tx_pkt_va + buf_off), frame, frame_len);
-    txd[idx].addr = abi::cpu_to_le64(d->tx_pkt_pa + static_cast<uint64_t>(buf_off));
-    txd[idx].length = abi::cpu_to_le16(static_cast<uint16_t>(frame_len));
-    txd[idx].cso = 0;
-    txd[idx].cmd = (1u << 0) | (1u << 1) | (1u << 3); // EOP | IFCS | RS
-    txd[idx].status = 0;
-    txd[idx].css = 0;
-    txd[idx].special = 0;
+    auto* dst = reinterpret_cast<uint8_t*>(d->tx_pkt_va + buf_off);
+    if (hdr_len) { nic_fast_copy(dst, hdr, hdr_len); dst += hdr_len; }
+    if (len1)    { nic_fast_copy(dst, p1, len1);     dst += len1; }
+    if (len2)    { nic_fast_copy(dst, p2, len2); }
+
+    if (do_csum) {
+        // Intel 8254x Extended Data Descriptor (DEXT=1, DTYP=1, POPTS=TXSM).
+        auto* raw = reinterpret_cast<volatile uint32_t*>(&txd[idx]);
+        const uint64_t pa = d->tx_pkt_pa + static_cast<uint64_t>(buf_off);
+        constexpr uint32_t kDataCmd = (((1u << 0) | (1u << 1) | (1u << 3) | (1u << 5)) << 24) | (1u << 20);
+        raw[0] = abi::cpu_to_le32(static_cast<uint32_t>(pa & 0xFFFFFFFFu));
+        raw[1] = abi::cpu_to_le32(static_cast<uint32_t>(pa >> 32));
+        raw[2] = abi::cpu_to_le32(kDataCmd | static_cast<uint32_t>(frame_len & 0xFFFFFu));
+        raw[3] = abi::cpu_to_le32((1u << 1) << 8); // status=0, popts=TXSM (bit 1), special=0
+    } else {
+        txd[idx].addr = abi::cpu_to_le64(d->tx_pkt_pa + static_cast<uint64_t>(buf_off));
+        txd[idx].length = abi::cpu_to_le16(static_cast<uint16_t>(frame_len));
+        txd[idx].cso = 0;
+        txd[idx].cmd = (1u << 0) | (1u << 1) | (1u << 3); // EOP | IFCS | RS
+        txd[idx].status = 0;
+        txd[idx].css = 0;
+        txd[idx].special = 0;
+        d->tx_ctx_valid = false;
+    }
     d->tx_tail = (idx + 1u) & kTxDescMask;
-    nic_mb();
-    *reinterpret_cast<volatile uint32_t*>(d->mmio + 0x3818) = abi::cpu_to_le32(d->tx_tail);
+    ++d->tx_queued;
+    d->tx_dirty = true;
+    return true;
+}
+
+void e1000_tx_frame(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t frame_len) {
+    (void)e1000_tx_frame_iov(self, ring, frame, frame_len, nullptr, 0, nullptr, 0, nullptr);
 }
 
 bool e1000_tx_frame_direct(NicDev* self, abi::IoRing& ring, uint32_t shm_id, uint32_t shm_off, size_t frame_len) {
@@ -269,8 +355,13 @@ bool e1000_rx_pop(NicDev* self, const volatile uint8_t** frame_out, uint32_t* le
     auto* d = reinterpret_cast<E1000Dev*>(self);
     auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(d->rxq_va);
     if ((rxd[d->rx_cur].status & 1u) == 0) return false;
+    nic_dma_rmb();
     const uint32_t idx = d->rx_cur;
     d->rx_cur = (idx + 1u) & (d->rx_ring_size - 1u);
+    const uint8_t st = rxd[idx].status;
+    const uint8_t err = rxd[idx].errors;
+    // TCPCS (bit 5) set with neither TCPE (bit 5) nor IPE (bit 6) error means L4 checksum verified by HW.
+    d->base.rx_csum_ok = ((st & (1u << 5)) != 0u) && ((err & 0x60u) == 0u);
     *frame_out = reinterpret_cast<const volatile uint8_t*>(d->rx_pkt_va + static_cast<uintptr_t>(idx) * kBufStride);
     *len_out = abi::le16_to_cpu(rxd[idx].length);
     *token_out = idx;
@@ -282,8 +373,8 @@ void e1000_rx_repost(NicDev* self, uint32_t token) {
     if (token >= d->rx_ring_size) return;
     auto* rxd = reinterpret_cast<volatile E1000RxDesc*>(d->rxq_va);
     rxd[token].status = 0;
-    nic_mb();
-    *reinterpret_cast<volatile uint32_t*>(d->mmio + 0x2818) = abi::cpu_to_le32(token); // RDT
+    d->rx_last_repost = token;
+    d->rx_dirty = true;
     ++d->base.rx_reposted;
 }
 
@@ -420,13 +511,18 @@ NicDev* probe_e1000_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     e_w32(d.mmio, 0x00C4, 0);
     e_w32(d.mmio, 0x2820, 0);
     e_w32(d.mmio, 0x282C, 0);
+    e_w32(d.mmio, 0x5000, (1u << 8) | (1u << 9)); // RXCSUM: IPOFLD | TUOFLD
     (void)e_r32(d.mmio, 0x00C0);
 
     d.base.name = pch ? "82579v" : "e1000";
     d.base.rx_ring_size = d.rx_ring_size;
     d.base.needs_rx_poll_sleep = true;
+    d.base.offloads = kNicOffloadTxCsum4 | kNicOffloadTxCsum6 | kNicOffloadRxCsum;
     d.base.tx_frame = e1000_tx_frame;
+    d.base.tx_frame_iov = e1000_tx_frame_iov;
     d.base.tx_frame_direct = pch ? nullptr : e1000_tx_frame_direct;
+    d.base.tx_kick = e1000_tx_kick;
+    d.base.rx_kick = e1000_rx_kick;
     d.base.rx_has_pending = e1000_rx_has_pending;
     d.base.rx_pop = e1000_rx_pop;
     d.base.rx_repost = e1000_rx_repost;

@@ -20,8 +20,10 @@ struct SharedBuf {
 
 class SharedBufs {
 public:
+    // The GPU reads them: pipe_draw drivers, and draw_tris drivers with hw_sys_map
+    static bool gpu_reads(const fb::FbDev* d) { return d->pipe_draw || (d->draw_tris && d->hw_sys_map); }
     static bool offered(const fb::FbDev* d) {
-        return d && !d->hw_lost && d->pixels && (!d->pipe_draw || (d->hw_sys_map && d->hw_sys_unmap && d->hw_fence && d->hw_fence_passed));
+        return d && !d->hw_lost && d->pixels && (!gpu_reads(d) || (d->hw_sys_map && d->hw_sys_unmap && d->hw_fence && d->hw_fence_passed));
     }
     static uint64_t client_limit(const fb::FbDev* d) { return offered(d) ? d->sys_limit / 2 : 0; }
     bool has(uint32_t shm_id) const { return all_.find(shm_id); }
@@ -40,7 +42,7 @@ public:
         if (bytes > ~uint32_t{0} || d->sys_used + bytes > d->sys_limit || this->bytes(pid) + bytes > client_limit(d)) return abi::kErrNoMem;
         const auto len = static_cast<uint32_t>(bytes);
         abi::Sqe q = usr::make_sqe(abi::OpCode::kShmCreate, pid, 0, len, abi::kShmDmaPages, 201);
-        q.aux[2] = d->pipe_draw ? d->sys_max_addr : 0;
+        q.aux[2] = gpu_reads(d) ? d->sys_max_addr : 0;
         const int32_t id = usr::ring_call(ring, q);
         if (id <= 0) return abi::kErrNoMem;
         SharedBuf b;
@@ -54,7 +56,7 @@ public:
         SharedBuf* held = b.cpu ? all_.insert(ring, b.shm_id, b) : nullptr;
         if (!held) return give(ring, b), abi::kErrNoMem;
         d->sys_used += bytes;
-        if (d->pipe_draw && !map(ring, d, *held, page)) {
+        if (gpu_reads(d) && !map(ring, d, *held, page)) {
             release(ring, d, b.shm_id);
             return d->hw_lost ? abi::kErrReset : abi::kErrNoMem;
         }

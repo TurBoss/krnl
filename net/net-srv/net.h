@@ -185,12 +185,17 @@ void iface_set_up(Iface* ifc, bool up);
 bool iface_configuring(); // an interface with a link waits for its first address
 void ifaces_timers();
 bool poll_all(); // receives what has arrived; true if there may be more
+void tx_kick_all(); // flushes batched TX doorbells on all NICs
 bool arm_wait(abi::Sqe& recv, uint32_t timeout); // false: poll again at once
 void note_wakeup(bool expired, uint32_t timeout); // after a wait without a message
 
 // `pkt` is an IP packet with kEthHdr writable bytes before it and room for a minimum frame.
 bool link_broadcast(const Iface* ifc, const Ip& ip); // all hosts, or all of a subnet of the link
 bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len);
+// Zero-copy scatter-gather TX; `pkt_hdr` has kEthHdr writable bytes before it and >= kMinFrame total buffer room.
+bool link_output_iov(Iface* ifc, const Ip& next, uint8_t* pkt_hdr, size_t hdr_len,
+                     const uint8_t* p1, size_t len1, const uint8_t* p2, size_t len2,
+                     const TxOffload* offload);
 void neigh_learn(Iface* ifc, const Ip& ip, const uint8_t mac[6], bool solicited, bool create);
 const uint8_t* neigh_mac(const Iface* ifc, const Ip& ip); // null while unresolved
 void neigh_resolve(Iface* ifc, const Ip& ip);
@@ -235,13 +240,18 @@ struct Rx {
     bool group;         // to a multicast or broadcast address
     const uint8_t* pkt; // whole IP packet, or its first fragment's headers
     size_t pkt_len;
+    bool csum_ok = false; // hardware already verified L4 checksum
 };
 
 extern bool g_forward;
 
 uint8_t* tx_l4(bool v4); // where the transport header of the next packet is built
 bool ip_output(const Hop& hop, const Ip& dst, uint8_t proto, size_t len, uint8_t ttl = 64, bool dont_fragment = false);
-void ip_input(Iface* ifc, const uint8_t* pkt, size_t len, bool group);
+bool ip_output_iov(const Hop& hop, const Ip& dst, uint8_t proto,
+                   const uint8_t* l4_hdr, size_t l4_hdr_len,
+                   const uint8_t* p1, size_t len1, const uint8_t* p2, size_t len2,
+                   uint8_t ttl = 64, bool dont_fragment = false, const TxOffload* offload = nullptr);
+void ip_input(Iface* ifc, const uint8_t* pkt, size_t len, bool group, bool csum_ok = false);
 void ip_timers();
 void ip_text(Text& out);
 void ip_detach(const Iface* ifc);

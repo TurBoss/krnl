@@ -22,6 +22,33 @@ bool port_used(uint16_t port, const Ip& ip, const Udp* except) {
 
 bool output(const Hop& hop, const Ip& dst, uint16_t sport, uint16_t dport, const void* data, size_t len, uint8_t ttl) {
     const bool v4 = dst.v4();
+    const size_t ip_hl = v4 ? 20u : 40u;
+    const NicDev* nic = hop.ifc->nic;
+    if (nic && !hop.ifc->captures && nic->tx_frame_iov && ip_hl + kHdr + len <= hop.ifc->ip_mtu(v4) &&
+        (link_broadcast(hop.ifc, hop.next) || hop.next.multicast() || neigh_mac(hop.ifc, hop.next) != nullptr)) {
+        uint8_t uh[kHdr];
+        wr_be16(uh, sport);
+        wr_be16(uh + 2, dport);
+        wr_be16(uh + 4, static_cast<uint16_t>(kHdr + len));
+        uh[6] = uh[7] = 0;
+        if (v4 && (nic->offloads & kNicOffloadTxCsum4) != 0u) {
+            csum_store(uh + 6, static_cast<uint16_t>(~csum_end(csum_pseudo(hop.src, dst, kProtoUdp, kHdr + len))));
+            TxOffload off;
+            off.flags = TxOffload::kCsumL4 | TxOffload::kUdp;
+            off.l2_len = kEthHdr;
+            off.l3_len = 20u;
+            off.l4_len = kHdr;
+            off.csum_start = static_cast<uint16_t>(kEthHdr + 20u);
+            off.csum_offset = 6u;
+            return ip_output_iov(hop, dst, kProtoUdp, uh, kHdr, static_cast<const uint8_t*>(data), len, nullptr, 0, ttl, false, &off);
+        }
+        uint32_t acc = csum_add(csum_pseudo(hop.src, dst, kProtoUdp, kHdr + len), uh, kHdr);
+        if (len) acc = csum_add(acc, data, len);
+        uint16_t sum = csum_end(acc);
+        if (!sum) sum = 0xFFFFu; // zero would mean "no checksum"
+        csum_store(uh + 6, sum);
+        return ip_output_iov(hop, dst, kProtoUdp, uh, kHdr, static_cast<const uint8_t*>(data), len, nullptr, 0, ttl, false, nullptr);
+    }
     uint8_t* d = tx_l4(v4);
     copy_bytes(d + kHdr, data, len);
     wr_be16(d, sport);
@@ -123,7 +150,7 @@ void udp_input(const Rx& rx, const uint8_t* d, size_t len) {
     if (ulen < kHdr || ulen > len) return;
     const bool summed = d[6] || d[7];
     if (!summed && !rx.src.v4()) return;
-    if (summed && rx.ifc->nic && csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoUdp, ulen), d, ulen))) return;
+    if (summed && rx.ifc->nic && !rx.csum_ok && csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoUdp, ulen), d, ulen))) return;
     const uint16_t sport = rd_be16(d), dport = rd_be16(d + 2);
     Udp* best = nullptr;
     int score = -1;

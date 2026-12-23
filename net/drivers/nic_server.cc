@@ -225,11 +225,13 @@ void serve_nic(abi::IoRing& ring, NicDev* nic) {
                     if (base) {
                         const uint8_t* src = reinterpret_cast<const uint8_t*>(base) + msg.shm_offset;
                         nic->tx_frame(nic, ring, src, msg.len);
+                        if (nic->tx_kick) nic->tx_kick(nic);
                         rc = static_cast<int32_t>(msg.len);
                     }
                 }
             } else if (msg.len > 0 && msg.len <= 64) {
                 nic->tx_frame(nic, ring, reinterpret_cast<const uint8_t*>(msg.data), msg.len);
+                if (nic->tx_kick) nic->tx_kick(nic);
                 rc = static_cast<int32_t>(msg.len);
             }
             has_reply = true;
@@ -242,7 +244,10 @@ void serve_nic(abi::IoRing& ring, NicDev* nic) {
             if (nic->rx_pop && nic->rx_pop(nic, &frame, &flen, &tok)) {
                 const size_t n = (flen < sizeof(rx_copy)) ? flen : sizeof(rx_copy);
                 for (size_t i = 0; i < n; ++i) rx_copy[i] = frame[i];
-                if (nic->rx_repost) nic->rx_repost(nic, tok);
+                if (nic->rx_repost) {
+                    nic->rx_repost(nic, tok);
+                    if (nic->rx_kick) nic->rx_kick(nic);
+                }
                 reply_status = copy_reply_bytes(ring, shm_cache, msg, rx_copy, n,
                                                 &reply_addr, &reply_len);
             } else {

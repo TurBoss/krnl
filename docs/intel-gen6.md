@@ -14,7 +14,8 @@ Bridge can do after Intel's manual, with the state of the driver, is in [intel-g
 
 ## Memory (`gtt.cc`)
 
-- BAR0: registers in the lower half, GTT entries (32 bits each) in the upper half. BAR2: CPU aperture, 256 MiB here.
+- BAR0: registers in the lower half, GTT entries (32 bits each) in the upper half, mapped uncached (write-combining
+  could merge or reorder register writes). BAR2: CPU aperture, 256 MiB here, write-combining.
 - `FbDev::pixels` starts at the firmware framebuffer, whose entries stay. Behind it the aperture maps the rest of
   stolen memory and then system memory, at most an eighth of it.
 - A BO the pool has no room for gets system pages of its own behind the aperture (`hw_sys_take`), and the system has them back
