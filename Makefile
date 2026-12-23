@@ -617,13 +617,13 @@ TEST_IMAGE ?= 1
 else
 TEST_IMAGE ?= 0
 endif
-EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) arecord df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 swapon swapoff
+EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) arecord df top dmesg env fetch httpd ifconfig wg tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 swapon swapoff
 
 ifeq ($(TEST_IMAGE),1)
 TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS)
 RIVR_POSIX_CASES := $(wildcard rivr/tests/posix/cases.sh)
 $(DISK_IMG): $(RIVR_POSIX_CASES)
-EXT2_CXX_TOOLS += capturetest swaptest
+EXT2_CXX_TOOLS += capturetest swaptest nettest
 else
 TESTS_RIVR_TOOLS :=
 endif
@@ -1981,6 +1981,11 @@ $(USER_DIR)/ext2_capturetest.elf: tests/capturetest.cc user/common/ring_client.h
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_capturetest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_capturetest.o $(LIBC_LIB)
 
+$(USER_DIR)/ext2_nettest.elf: tests/nettest.cc user/common/ring_client.h $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_nettest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_nettest.o $(LIBC_LIB)
+
 $(USER_DIR)/ext2_swaptest.elf: tests/swaptest.cc $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_swaptest.o
@@ -1994,6 +1999,9 @@ $(USER_DIR)/ext2_rvvtest.elf: tests/rvvtest.cc $(LIBC_LIB) $(USER_LD)
 $(USER_DIR)/ext2_sysinfo.elf: user/common/ring_client.h $(ABI_HDRS)
 $(SYSINFO_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_sysinfo.elf
 	cp $< $@
+
+$(USER_DIR)/ext2_wg.elf: $(wildcard include/crypto/*.h)
+$(USER_DIR)/ext2_wg.elf: private USER_CXXFLAGS += -Iinclude/libc
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
