@@ -39,7 +39,7 @@ static bool large_file_io() {
     constexpr size_t n = 65536 + 137;
     auto* src = static_cast<uint8_t*>(malloc(n));
     auto* dst = static_cast<uint8_t*>(malloc(n + 1));
-    const char* path = "/ext2/tmp/lctmp/window";
+    const char* path = "/var/tmp/lctmp/window";
     const int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
     bool ok = false;
     if (fd >= 0 && src && dst) {
@@ -138,20 +138,20 @@ extern "C" int main(int argc, char** argv) {
     // 4. POSIX mkdir + open/write + stat + rename + opendir/readdir + unlink.
     // Names with spaces keep their full spelling through the directory read ABI.
     bool fs_ok = false;
-    if (mkdir("/ext2/tmp/lctmp", 0755) == 0) {
-        const int f = open("/ext2/tmp/lctmp/a", O_WRONLY | O_CREAT);
+    if (mkdir("/var/tmp/lctmp", 0755) == 0) {
+        const int f = open("/var/tmp/lctmp/a", O_WRONLY | O_CREAT);
         if (f >= 0) {
             write(f, "posix-fs", 8);
             const bool synced = fsync(f) == 0;
             close(f);
             struct stat st{};
-            if (synced && stat("/ext2/tmp/lctmp/a", &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 8 &&
-                rename("/ext2/tmp/lctmp/a", "/ext2/tmp/lctmp/b") == 0) {
-                const int sf = open("/ext2/tmp/lctmp/space file", O_WRONLY | O_CREAT | O_TRUNC);
+            if (synced && stat("/var/tmp/lctmp/a", &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 8 &&
+                rename("/var/tmp/lctmp/a", "/var/tmp/lctmp/b") == 0) {
+                const int sf = open("/var/tmp/lctmp/space file", O_WRONLY | O_CREAT | O_TRUNC);
                 const bool space_file = sf >= 0 && write(sf, "space", 5) == 5;
                 if (sf >= 0) close(sf);
-                const bool space_dir = mkdir("/ext2/tmp/lctmp/space dir", 0755) == 0;
-                DIR* dir = opendir("/ext2/tmp/lctmp");
+                const bool space_dir = mkdir("/var/tmp/lctmp/space dir", 0755) == 0;
+                DIR* dir = opendir("/var/tmp/lctmp");
                 bool saw_b = false, saw_file = false, saw_dir = false;
                 if (dir) {
                     struct dirent* ent;
@@ -163,8 +163,8 @@ extern "C" int main(int argc, char** argv) {
                     closedir(dir);
                 }
                 if (saw_b && saw_file && saw_dir && space_file && space_dir &&
-                    unlink("/ext2/tmp/lctmp/b") == 0 && unlink("/ext2/tmp/lctmp/space file") == 0 &&
-                    rmdir("/ext2/tmp/lctmp/space dir") == 0) fs_ok = true;
+                    unlink("/var/tmp/lctmp/b") == 0 && unlink("/var/tmp/lctmp/space file") == 0 &&
+                    rmdir("/var/tmp/lctmp/space dir") == 0) fs_ok = true;
             }
         }
     }
@@ -191,11 +191,11 @@ extern "C" int main(int argc, char** argv) {
     // 6. POSIX FILE* stdio (fopen/fprintf/fclose/fgets) + setenv/getenv + TCP bind/listen.
     bool stdio_ok = false;
     {
-        FILE* wf = fopen("/ext2/tmp/lctmp/stdio.txt", "w");
+        FILE* wf = fopen("/var/tmp/lctmp/stdio.txt", "w");
         if (wf) {
             fprintf(wf, "hello-%d\n", 98);
             fclose(wf);
-            FILE* rf = fopen("/ext2/tmp/lctmp/stdio.txt", "r");
+            FILE* rf = fopen("/var/tmp/lctmp/stdio.txt", "r");
             if (rf) {
                 char line[32]{};
                 if (fgets(line, sizeof(line), rf) && strcmp(line, "hello-98\n") == 0) {
@@ -203,7 +203,7 @@ extern "C" int main(int argc, char** argv) {
                 }
                 fclose(rf);
             }
-            unlink("/ext2/tmp/lctmp/stdio.txt");
+            unlink("/var/tmp/lctmp/stdio.txt");
         }
     }
     bool env_ok = (setenv("LIBC_KRNL", "yes98", 1) == 0);
@@ -228,15 +228,15 @@ extern "C" int main(int argc, char** argv) {
     }
 
     // 7. POSIX poll() + chdir()/getcwd() + fork()+dup2()+execv() of a program from a file system.
-    static constexpr char kWc[] = "/ext2/tmp/lctmp/wc";
+    static constexpr char kWc[] = "/var/tmp/lctmp/wc";
     bool exec_ok = copy_program("/boot/wc", kWc);
     if (!exec_ok) printf("[libctest] no copy of /boot/wc in %s\n", kWc);
     if (exec_ok) {
         exec_ok = false;
         int in_p[2] = {-1, -1}, out_p[2] = {-1, -1};
         char cwd_buf[64]{};
-        const bool cd_ok = (chdir("/nonexistent") != 0 && chdir("/ext2/tmp") == 0 &&
-                            getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr && strcmp(cwd_buf, "/ext2/tmp") == 0 &&
+        const bool cd_ok = (chdir("/nonexistent") != 0 && chdir("/var/tmp") == 0 &&
+                            getcwd(cwd_buf, sizeof(cwd_buf)) != nullptr && strcmp(cwd_buf, "/var/tmp") == 0 &&
                             chdir("/") == 0);
         if (cd_ok && pipe(in_p) == 0 && pipe(out_p) == 0) {
             struct pollfd pfd{};
@@ -284,12 +284,12 @@ extern "C" int main(int argc, char** argv) {
         for (size_t i = 0; i < sizeof(rbuf); ++i) if (rbuf[i] != 0) rnz = true;
 
         const char* msg = "batch-io";
-        const ssize_t wn = writefile(AT_FDCWD, "/ext2/tmp/lctmp/rf.txt", msg, 8, 0);
+        const ssize_t wn = writefile(AT_FDCWD, "/var/tmp/lctmp/rf.txt", msg, 8, 0);
         char sbuf[32]{};
-        const ssize_t sn = readfile(AT_FDCWD, "/ext2/tmp/lctmp/rf.txt", sbuf, sizeof(sbuf) - 1, 0);
+        const ssize_t sn = readfile(AT_FDCWD, "/var/tmp/lctmp/rf.txt", sbuf, sizeof(sbuf) - 1, 0);
 
         bool dirfd_ok = false;
-        const int dfd = open("/ext2/tmp/lctmp", O_RDONLY);
+        const int dfd = open("/var/tmp/lctmp", O_RDONLY);
         if (dfd >= 0) {
             char dbuf[32]{};
             const ssize_t dn = readfile(dfd, "rf.txt", dbuf, sizeof(dbuf) - 1, 0);
@@ -300,26 +300,26 @@ extern "C" int main(int argc, char** argv) {
         // Large (> 104B) writefile + readfile exercising the 3-SQE SHM batch path.
         char lsrc[160]{};
         for (size_t i = 0; i < sizeof(lsrc); ++i) lsrc[i] = static_cast<char>('A' + (i % 26));
-        const ssize_t lwn = writefile(AT_FDCWD, "/ext2/tmp/lctmp/rf_big.txt", lsrc, sizeof(lsrc), 0);
+        const ssize_t lwn = writefile(AT_FDCWD, "/var/tmp/lctmp/rf_big.txt", lsrc, sizeof(lsrc), 0);
         char ldst[160]{};
-        const ssize_t lrn = readfile(AT_FDCWD, "/ext2/tmp/lctmp/rf_big.txt", ldst, sizeof(ldst), 0);
+        const ssize_t lrn = readfile(AT_FDCWD, "/var/tmp/lctmp/rf_big.txt", ldst, sizeof(ldst), 0);
         const bool big_ok = (lwn == static_cast<ssize_t>(sizeof(lsrc)) &&
                              lrn == static_cast<ssize_t>(sizeof(ldst)) &&
                              memcmp(lsrc, ldst, sizeof(lsrc)) == 0);
 
-        const ssize_t miss = readfile(AT_FDCWD, "/ext2/tmp/lctmp/no_such_file", sbuf, sizeof(sbuf), 0);
-        unlink("/ext2/tmp/lctmp/rf.txt");
-        unlink("/ext2/tmp/lctmp/rf_big.txt");
+        const ssize_t miss = readfile(AT_FDCWD, "/var/tmp/lctmp/no_such_file", sbuf, sizeof(sbuf), 0);
+        unlink("/var/tmp/lctmp/rf.txt");
+        unlink("/var/tmp/lctmp/rf_big.txt");
 
         rf_ok = (rn == 8 && rnz && wn == 8 && sn >= 8 && strcmp(sbuf, "batch-io") == 0 &&
                  dirfd_ok && big_ok && miss == -1 && large_file_io());
     }
-    fs_ok = rmdir("/ext2/tmp/lctmp") == 0 && fs_ok; // everything in there is gone
+    fs_ok = rmdir("/var/tmp/lctmp") == 0 && fs_ok; // everything in there is gone
 
     // 10. POSIX PATH_MAX (4096) / NAME_MAX (255) end-to-end test with >150-byte nested paths.
     static_assert(PATH_MAX == 4096, "PATH_MAX must be 4096");
     static_assert(NAME_MAX == 255, "NAME_MAX must be 255");
-    static constexpr char kRoot[] = "/ext2";
+    static constexpr char kRoot[] = "/var/tmp";
     bool path_max_ok = access(kRoot, F_OK) != 0;
     if (path_max_ok) {
         printf("[libctest] path_max skipped: no %s\n", kRoot);

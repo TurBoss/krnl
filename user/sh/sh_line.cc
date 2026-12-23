@@ -243,7 +243,7 @@ uint32_t parse_u32(const char* s) {
         usr::close(ring, ffd);
     }
     char tbuf[64]{};
-    const int32_t tfd = open_retry(ring, "/mnt/note", abi::kOpenRead);
+    const int32_t tfd = open_retry(ring, "/mnt/note/note", abi::kOpenRead);
     if (tfd >= 0) {
         char* sbuf = shm_buf + 2560;
         sbuf[0] = '\0';
@@ -416,7 +416,7 @@ uint32_t parse_u32(const char* s) {
     if (ok) {
         stage = "elf-echo";
         const uint32_t before = live_programs();
-        ok = send("/ext2/tmp/bin/wc\r", 17) && expect("/ext2/tmp/bin/wc\r\n", 1000);
+        ok = send("/var/tmp/bin/wc\r", 17) && expect("/var/tmp/bin/wc\r\n", 1000);
         if (ok) stage = "elf-spawn", ok = wait_child(before);
         if (ok) {
             stage = "elf-output";
@@ -459,7 +459,7 @@ uint32_t parse_u32(const char* s) {
     const int32_t rc = (tid >= 0) ? wait_retry(ring, tid) : -1;
 
     char sbuf[256]{};
-    const int32_t sfd = open_retry(ring, "/ext2/var/log/syslog", abi::kOpenRead);
+    const int32_t sfd = open_retry(ring, "/var/log/syslog", abi::kOpenRead);
     if (sfd >= 0) {
         char* shm = shm_buf + 2560;
         shm[0] = '\0';
@@ -478,7 +478,7 @@ uint32_t parse_u32(const char* s) {
     const bool ok = (rc == 0 && str_contains(kbuf, "[kern] krnl booting on") &&
                      str_contains(sbuf, "[syslogd] t=") && str_contains(sbuf, "[kern] krnl booting on"));
     sh_print(ring, cons_fd, shm_id, shm_buf,
-             ok ? "[sh] klog_syslog OK (klog=OK syslog=/ext2/var/log/syslog exit=0)\n"
+             ok ? "[sh] klog_syslog OK (klog=OK syslog=/var/log/syslog exit=0)\n"
                 : "[sh] klog_syslog FAIL\n");
 }
 

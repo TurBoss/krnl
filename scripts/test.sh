@@ -84,13 +84,13 @@ test_arch() {
         "\[kern\] spawned task #[78] \(sh\)" \
         "\[cons-srv\] driving UART directly from U-mode \(zero-copy SHM \+ IRQ delegated, /dev/ttyS0\.\.\)" \
         '\[sh\] \$ ls' \
-        '\[sh\] boot/ dev/ etc/ ext2/ net/ proc/ srv/ tmp/' \
+        '\[sh\] lost\+found/ bin/ boot/ dev/ drv/ etc/ lib/ mnt/ proc/ srv/ tmp/ var/' \
         '\[sh\] \$ mounts' \
         'dev /dev devfs rw 0 0' \
         'proc /proc procfs ro 0 0' \
         '\[sh\] \$ cat /dev/bus' \
         '\[sh\] cons\(kind=' \
-        '\[sh\] \$ cat /ext2/etc/motd' \
+        '\[sh\] \$ cat /etc/motd' \
         '\[sh\] \$ cat /proc/version' \
         '\[sh\] \$ cat /tmp/note' \
         '\[sh\] hello from planB tmpfs!' \
@@ -121,7 +121,7 @@ test_arch() {
         '\[sh\] \$ exectest' \
         '\[sh\] elf_exec OK \(bytes=[0-9]+, exit=0\)' \
         '\[sh\] cp OK \(bytes=[0-9]+\)' \
-        '\[sh\] disk_exec OK \(/ext2/tmp/bin/hello, bytes=[0-9]+, exit=0' \
+        '\[sh\] disk_exec OK \(/var/tmp/bin/hello, bytes=[0-9]+, exit=0' \
         '\[sh\] pipeline_out=lines=1 words=[0-9]+ bytes=[0-9]+' \
         '\[sh\] \$ smptest' \
         '\[sh\] smp_spawn OK \(tid=[0-9]+, exit=0\)' \
@@ -137,12 +137,12 @@ test_arch() {
         'process [0-9]+ ended, code 0' \
         '\[sh\] thread_futex OK \(threads=2 counter=40 wake=2\)' \
         '\[sh\] srv_mount OK \(srv=ext2,tmpfs mount_read=OK umount=ENOENT\)' \
-        '\[sh\] klog_syslog OK \(klog=OK syslog=/ext2/var/log/syslog exit=0\)' \
+        '\[sh\] klog_syslog OK \(klog=OK syslog=/var/log/syslog exit=0\)' \
         '\[sh\] rtc_alarm OK \(date=20[0-9]{2}-[0-9]{2}-[0-9]{2} alarm_exit=142\)' \
         '\[sh\] fork_exec OK \(fork_pipe=OK exec_exit=0\)' \
         '\[sh\] cow_fork OK \(faults=[2-9][0-9]* exit=0\)' \
         '\[sh\] sig_handler OK \(usr1=OK alrm=OK ign=OK exit=0\)' \
-        '\[sh\] sh_script OK \(var=hello-rc-ok chain=OK if=OK for=abc rc=/ext2/tmp/rc\)' \
+        '\[sh\] sh_script OK \(var=hello-rc-ok chain=OK if=OK for=abc rc=/var/tmp/rc\)' \
         '\[sh\] multiuser_svc OK \(uid_perm=OK svc_start=OK svc_stop=OK\)' \
         '\[sh\] nc_stream OK \(rx=NC-OK:part1-part2-END exit=0\)' \
         '\[sh\] mmap_shared OK \(shared_fork=OK boot_elf=OK fs_mmap=OK\)' \
@@ -164,14 +164,14 @@ test_arch() {
         '\[sh\] pipeline_out=last-line-ok' \
         '\[sh\] \$ captest' \
         '\[sh\] cap_attenuate OK \(sandbox child: dev=EPERM spawn=EPERM bind=EPERM\)' \
-        '\[sh\] stat /ext2/etc kind=2' \
+        '\[sh\] stat /etc kind=2' \
         '\[sh\] reap_stress OK \(reaped=12, unmap=OK\)' \
         '\[sh\] pipeline_out=MULTI-PROC-PIPE!' \
         '\[sh\] PIPE-TO-FILE' \
         '\[sh\] bg pid=[0-9]+' \
         '\[sh\] wait pid=[0-9]+ exit=0' \
         '\[sh\] wait pid=[0-9]+ exit=1' \
-        'PATH=/ext2/bin:/boot:/nfs/[a-z0-9_]+/bin:/nfs/bin' \
+        'PATH=/bin:/ext2/bin:/boot:/nfs/[a-z0-9_]+/bin:/nfs/bin' \
         '\[kern\] killed task #4 \(tmpfs-srv\)' \
         '\[sh\] server_descriptors OK' \
         '\[sh\] server_restart OK \(killed=#4, dead=ENOENT, respawned=#[0-9]+, read=OK\)' \
@@ -187,7 +187,7 @@ test_arch() {
         '\[sh\] svc_mgr OK \(/proc/svc restarts=1\)' \
         '\[filetest\] POSIX tty OK' \
         '\[sh\] tty_sigint OK \(edit=ac raw=OK sigint_exit=130\)' \
-        '^\[sh\] \$ env' '^PATH=/ext2/bin:/boot' '^TMPDIR=/ext2/tmp' '^USER=krnl' \
+        '^\[sh\] \$ env' '^PATH=/bin:/ext2/bin:/boot' '^TMPDIR=/tmp' '^USER=krnl' \
         '\[sh\] pipeline_out=hello-grep-ok' \
         '\[sh\] pipeline_out=first-line' \
         '\[sh\] pipeline_out=(00000000  )?6b 72 6e 6c' \
@@ -196,9 +196,9 @@ test_arch() {
         '\[sh\] ps mounts args argv env cwd meminfo shm top uptime cmdline version perf loadavg limits taskstats svc 0/ ' \
         '\[sh\] .*ticks time bus klog rtc pci acpi dt isa null zero urandom power' \
         '\[sh\] cd: /nonexistent: no such directory' \
-        '\[sh\] cd: /ext2/persist: not a directory' \
-        '\[sh\] \$ cd /ext2' \
-        '\[sh\] /ext2$' \
+        '\[sh\] cd: /persist: not a directory' \
+        '\[sh\] \$ cd /$' \
+        '\[sh\] /$' \
         '\[sh\] \$ cat persist' \
         '\[sh\] free_pages=[0-9]+ total_pages=[0-9]+ shm_active=[0-9]+ c1_cache=[0-9]+ tasks=[0-9]+' \
         '\[sh\] shm_refcount OK \(id=[0-9]+ unmap=OK\)' \
@@ -238,7 +238,7 @@ test_arch() {
 
     if [[ "${arch}" == "riscv64" || "${arch}" == "riscv32" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
         if ! grep -Eq "\[sh\] Welcome to krnl planB ext2!" <<<"${out}"; then
-            echo "FAIL (${arch}): missing sh cat /ext2/etc/motd output"
+            echo "FAIL (${arch}): missing sh cat /etc/motd output"
             echo "--- Full output ---"
             echo "${out}"
             exit 1
@@ -304,7 +304,7 @@ test_arch() {
     # Verify real PCI bus enumeration & devmgr driver binding on PCI-capable platforms.
     if [[ "${arch}" != "mips64" ]]; then
         if grep -q '\[libctest\] path_max skipped' <<<"${out}"; then
-            echo "FAIL (${arch}): libctest found no /ext2"
+            echo "FAIL (${arch}): libctest found no /var/tmp"
             exit 1
         fi
         if ! grep -q '\[sh\] sync OK' <<<"${sh_out}"; then

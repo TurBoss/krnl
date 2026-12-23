@@ -1,7 +1,8 @@
 # Mounting File Systems
 
-krnl mounts no disk on its own. At boot only the volume that `root=` names on the kernel command line is mounted, on `/ext2`. Without
-`root=`, `/ext2` is an empty volume in memory, and its contents are gone at power-off. All other volumes are mounted on request.
+krnl mounts no disk on its own. At boot only the volume that `root=` names on the kernel command line is mounted, on `/`;
+`/tmp` is then a volume in memory. Without `root=`, `/` is in memory as well, and `/ext2` is an empty ext2 volume in memory: the contents
+of both are gone at power-off. All other volumes are mounted on request.
 
 ## Naming a volume
 
@@ -22,7 +23,7 @@ The order of the disks may change between boots, so prefer an ID to `/dev/blkN`.
     root=UUID=11111111-2222-3333-4444-555555555555
 
 - krnl waits up to 15 s for the volume, since a USB disk appears late. After that it logs `[mount] ...: not found, or not unique`, and
-  `/ext2` is in memory.
+  `/` is an empty ext2 volume in memory.
 - The volume is mounted for writing under the rules below. Mounting alone writes nothing to it.
 - The command line comes from the boot loader (see [remote-login.md](remote-login.md) for x86), and from `bootargs` in `/chosen` of the device
   tree or Open Firmware on aarch64, riscv64, ppc, ppc64 and sparc64. mips64 passes none.
@@ -39,7 +40,7 @@ The order of the disks may change between boots, so prefer an ID to `/dev/blkN`.
 - init starts a server for the volume: `ext2-srv`, `fat-srv`, `iso9660-srv` or `hfs-srv`, the first one that knows the format. ISO 9660 and HFS+
   are always read only. ext2, ext3 and ext4 stay read only if writing is not safe; the kernel log has the reason
   (see [device-model.md](device-model.md)). The journal of ext3 and ext4 is replayed after a power cut, no `fsck` is needed.
-- `umount` stores all changes and ends the server. It fails while files of the volume are open. `/ext2` cannot be unmounted.
+- `umount` stores all changes and ends the server. It fails while files of the volume are open. The root volume cannot be unmounted.
 - A mount is given up after 30 s. init restarts no crashed service and answers no other request on `/proc/svc` while it lasts.
 - The server opens the volume exclusively, so it cannot be mounted twice.
 - The shell passes the command to init through `/proc/svc`: `echo "mount LABEL=data /data" > /proc/svc` does the same.
@@ -77,7 +78,7 @@ its `.ctl` commands follow links within the volume only.
 
     luks dump /dev/blk1p2                      # what the header says; nothing secret
     luks open /dev/blk1p2 secret               # asks for the passphrase
-    luks open -k /ext2/etc/disk.key /dev/blk1p2 secret
+    luks open -k /etc/disk.key /dev/blk1p2 secret
     mount /dev/mapper/secret /secret rw
     umount /secret
     luks close secret                          # stores all changes and erases the key

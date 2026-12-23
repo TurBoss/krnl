@@ -25,7 +25,7 @@
 
 namespace {
 
-constexpr char kFile[] = "/ext2/tmp/filetest.txt", kText[] = "0123456789abcdef";
+constexpr char kFile[] = "/var/tmp/filetest.txt", kText[] = "0123456789abcdef";
 int g_bad = 0;
 
 void check(bool ok, const char* what, int at) {
@@ -109,10 +109,13 @@ void sockets(int n) {
 
 constexpr size_t kLarge = 10000;
 
+// /tmp is in memory; the files below /var are on the root disk.
+bool on_disk(const char* dir) { return strncmp(dir, "/var/", 5) == 0; }
+
 bool fails(ssize_t r, int error) { return r == -1 && errno == error; }
 
 void metadata_and_locks() {
-    constexpr char path[] = "/ext2/tmp/record.lock", link[] = "/ext2/tmp/record.link";
+    constexpr char path[] = "/var/tmp/record.lock", link[] = "/var/tmp/record.link";
     const int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
     check(fd >= 0, "create lock file", fd);
     if (fd < 0) return;
@@ -165,7 +168,7 @@ void metadata_and_locks() {
 }
 
 void mapped_lifetime() {
-    constexpr char path[] = "/ext2/tmp/filetest.lifetime";
+    constexpr char path[] = "/var/tmp/filetest.lifetime";
     const size_t page = sysconf(_SC_PAGESIZE);
     const int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
     if (fd < 0) return check(false, "create mapped file", errno);
@@ -239,7 +242,7 @@ int shm_pages() {
 }
 
 void mapped_exit(int count) {
-    constexpr char path[] = "/ext2/tmp/filetest.exit";
+    constexpr char path[] = "/var/tmp/filetest.exit";
     const size_t page = sysconf(_SC_PAGESIZE);
     const int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
     if (fd < 0) return check(false, "create exit file", errno);
@@ -280,7 +283,7 @@ void mapped_fsync() {
     // Reads also see unflushed mappings. Count allocated blocks on sparse
     // files to distinguish writeback from a read through the mapping.
     const size_t page = sysconf(_SC_PAGESIZE);
-    const char* paths[] = {"/ext2/tmp/filetest.sync-a", "/ext2/tmp/filetest.sync-b"};
+    const char* paths[] = {"/var/tmp/filetest.sync-a", "/var/tmp/filetest.sync-b"};
     int fd[2];
     char* data[2] = {};
     for (int i = 0; i < 2; ++i) {
@@ -316,7 +319,7 @@ void mapped_fsync() {
 }
 
 void mapped_files() {
-    constexpr char path[] = "/ext2/tmp/filetest.map";
+    constexpr char path[] = "/var/tmp/filetest.map";
     const size_t page = sysconf(_SC_PAGESIZE);
     const int fd = open(path, O_CREAT | O_TRUNC | O_RDWR, 0644);
     check(fd >= 0 && ftruncate(fd, 2 * page) == 0 && pwrite(fd, "a", 1, page) == 1, "map setup", fd);
@@ -384,7 +387,7 @@ void large() {
     close(ro);
 
     check(writefile(AT_FDCWD, kFile, out, 5000, 0) == 5000 && readfile(AT_FDCWD, kFile, in, kLarge, 0) == 5000 && memcmp(in, out, 5000) == 0, "writefile and readfile", 5000);
-    check(fails(readfile(AT_FDCWD, "/ext2/tmp/none", in, 10, 0), ENOENT), "readfile without the file", errno);
+    check(fails(readfile(AT_FDCWD, "/var/tmp/none", in, 10, 0), ENOENT), "readfile without the file", errno);
     FILE* f = fopen(kFile, "w");
     const size_t put = f ? fwrite(out, 1, kLarge, f) : 0;
     if (f) fclose(f);
@@ -598,8 +601,8 @@ void arguments() {
     check(fails(execve(kProgram, huge, nullptr), E2BIG), "too long an argument", errno);
     check(fails(execve(kProgram, huge, envp), E2BIG) && getenv("LAST") == nullptr && getenv("FILETEST") != nullptr, "environment after a failed exec", errno);
     check(fails(execve("/boot/none", argv, envp), ENOENT), "exec of no file", errno);
-    check(mkdir("/ext2/tmp/filetest.dir", 0755) == 0 && fails(execve("/ext2/tmp/filetest.dir", argv, envp), EACCES), "exec of a directory", errno);
-    rmdir("/ext2/tmp/filetest.dir");
+    check(mkdir("/var/tmp/filetest.dir", 0755) == 0 && fails(execve("/var/tmp/filetest.dir", argv, envp), EACCES), "exec of a directory", errno);
+    rmdir("/var/tmp/filetest.dir");
     free(big);
 }
 
@@ -730,7 +733,7 @@ void sizes(const char* dir) {
     check(pread(b, &c, 1, 699) == 1 && c == 'x', "what ftruncate leaves", c);
     check(lseek(a, 5000, SEEK_SET) == 5000 && write(a, "y", 1) == 1 && zeros(b, 700, 4300) && read(b, &c, 1) == 1 && c == 'y', "write behind the end", c);
     // A sparse ext2 file crosses the old 28-bit stat reply boundary without filling the disk.
-    if (strncmp(dir, "/ext2/", 6) == 0) {
+    if (on_disk(dir)) {
         constexpr off_t at = 1u << 28;
         struct stat st{};
         check(pwrite(a, "z", 1, at) == 1 && stat(path, &st) == 0 && st.st_size == at + 1 &&
@@ -758,7 +761,7 @@ int hold(int argc, char** argv) {
 
 // What the file system says about its free space, empty where it has no such file.
 void space(const char* dir, char (&text)[128]) {
-    const int fd = strncmp(dir, "/ext2", 5) == 0 ? open("/ext2/.statfs", O_RDONLY) : -1;
+    const int fd = on_disk(dir) ? open("/.statfs", O_RDONLY) : -1;
     const ssize_t n = fd >= 0 ? read(fd, text, sizeof(text) - 1) : 0;
     text[n > 0 ? n : 0] = '\0';
     if (fd >= 0) close(fd);
@@ -857,11 +860,11 @@ void positions(const char* dir) {
           holds(other, "start\ntwo\ntwo\nthree\nthree\nend\n"), "files as streams of system", c);
     snprintf(command, sizeof(command), "/boot/filetest --copy 1 < %s > %s; /boot/filetest --copy 1 more >> %s", path, other, other);
     check(system_with(command, fd, out) == 0 && holds(other, "one\ntwo\nthree\nfour\nour\nmore\n"), "redirections of sh", 0);
-    if (access("/ext2/bin/cat", F_OK) == 0) {
+    if (access("/bin/cat", F_OK) == 0) {
         check(ftruncate(out, 0) == 0 && lseek(out, 0, SEEK_SET) == 0 && lseek(fd, 14, SEEK_SET) == 14, "start again", errno);
-        snprintf(command, sizeof(command), "/ext2/bin/cat %s; /ext2/bin/cat", path);
+        snprintf(command, sizeof(command), "/bin/cat %s; /bin/cat", path);
         check(system_with(command, fd, out) == 0 && write(out, "end\n", 4) == 4 && holds(other, "one\ntwo\nthree\nfour\nfour\nend\n"), "two programs write one file", 0);
-        snprintf(command, sizeof(command), "/ext2/bin/cat %s > %s; /ext2/bin/cat < %s >> %s", path, other, path, other);
+        snprintf(command, sizeof(command), "/bin/cat %s > %s; /bin/cat < %s >> %s", path, other, path, other);
         check(system_with(command, 0, 1) == 0 && holds(other, "one\ntwo\nthree\nfour\none\ntwo\nthree\nfour\n"), "cat with redirections", 0);
     }
     close(out);
@@ -1322,11 +1325,11 @@ extern "C" int main(int argc, char** argv) {
     large();
     environment();
     vector_io();
-    stream_offsets("/ext2/tmp");
-    creation("/ext2/tmp");
-    positions("/ext2/tmp");
-    sizes("/ext2/tmp");
-    deleted("/ext2/tmp");
+    stream_offsets("/var/tmp");
+    creation("/var/tmp");
+    positions("/var/tmp");
+    sizes("/var/tmp");
+    deleted("/var/tmp");
     short_write();
     close_on_exec();
     arguments();

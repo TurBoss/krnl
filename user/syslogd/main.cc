@@ -10,10 +10,10 @@
 #include "libc/sys/stat.h"
 #include "libc/unistd.h"
 
-// syslogd [file]: copies /dev/klog to file, /ext2/var/log/syslog by default. Started on purpose only,
+// syslogd [file]: copies /dev/klog to file, /var/log/syslog by default. Started on purpose only,
 // since a test machine may hold disks of other systems; /nfs/... serves machines without a disk of ours.
 extern "C" int main(int argc, char** argv) {
-    const char* path = argc > 1 ? argv[1] : "/ext2/var/log/syslog";
+    const char* path = argc > 1 ? argv[1] : "/var/log/syslog";
     const char* slash = strrchr(path, '/');
     if (!slash || slash[1] == '\0') {
         fprintf(stderr, "syslogd: %s: not a file path\n", path);

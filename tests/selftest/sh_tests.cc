@@ -345,32 +345,32 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
     static constexpr char kScript[] =
         "# krnl boot rc script\n"
         "export GREET=hello-rc\n"
-        "true && echo $GREET-ok > /ext2/tmp/rc.out\n"
-        "false && echo bad > /ext2/tmp/rc.out\n"
-        "false || echo status=$? > /ext2/tmp/rc.st\n"
-        "if [ -f /ext2/tmp/rc ] && [ $GREET = hello-rc ]; then echo if-ok > /ext2/tmp/rc.if; else echo if-bad > /ext2/tmp/rc.if; fi\n"
-        "for k in a b c; do echo $k >> /ext2/tmp/rc.for; done\n"
+        "true && echo $GREET-ok > /var/tmp/rc.out\n"
+        "false && echo bad > /var/tmp/rc.out\n"
+        "false || echo status=$? > /var/tmp/rc.st\n"
+        "if [ -f /var/tmp/rc ] && [ $GREET = hello-rc ]; then echo if-ok > /var/tmp/rc.if; else echo if-bad > /var/tmp/rc.if; fi\n"
+        "for k in a b c; do echo $k >> /var/tmp/rc.for; done\n"
         "export N=0\n"
         "while [ $N -lt 3 ]; do export N=$((N + 1)); done\n"
-        "echo \"$N;ok\" > /ext2/tmp/rc.w\n"
-        "echo $(echo cmdsub-ok) > /ext2/tmp/rc.sub\n"
-        "echo hello-pipe | upper | grep HELLO > /ext2/tmp/rc.mp\n"
-        "greet() { shift; echo hi-$1-$#-${UNSET_V:-def} > /ext2/tmp/rc.fn; }\n"
+        "echo \"$N;ok\" > /var/tmp/rc.w\n"
+        "echo $(echo cmdsub-ok) > /var/tmp/rc.sub\n"
+        "echo hello-pipe | upper | grep HELLO > /var/tmp/rc.mp\n"
+        "greet() { shift; echo hi-$1-$#-${UNSET_V:-def} > /var/tmp/rc.fn; }\n"
         "greet drop krnl os\n"
         "export TMPV=123\n"
         "unset TMPV\n"
-        "echo ${TMPV:-gone} > /ext2/tmp/rc.un\n"
-        "echo rv-ok > /ext2/tmp/rc.in\n"
-        "read RV < /ext2/tmp/rc.in\n"
-        "case $RV in foo|bar) echo bad > /ext2/tmp/rc.cs ;; rv-*) echo case-$RV > /ext2/tmp/rc.cs ;; *) echo miss > /ext2/tmp/rc.cs ;; esac\n";
-    unlink_retry(ring, "/ext2/tmp/rc.for");
-    write_path(ring, shm_id, shm_buf, "/ext2/tmp/rc", kScript, false);
-    run_script_file(ring, cons_fd, ticks_fd, shm_id, shm_buf, "/ext2/tmp/rc");
+        "echo ${TMPV:-gone} > /var/tmp/rc.un\n"
+        "echo rv-ok > /var/tmp/rc.in\n"
+        "read RV < /var/tmp/rc.in\n"
+        "case $RV in foo|bar) echo bad > /var/tmp/rc.cs ;; rv-*) echo case-$RV > /var/tmp/rc.cs ;; *) echo miss > /var/tmp/rc.cs ;; esac\n";
+    unlink_retry(ring, "/var/tmp/rc.for");
+    write_path(ring, shm_id, shm_buf, "/var/tmp/rc", kScript, false);
+    run_script_file(ring, cons_fd, ticks_fd, shm_id, shm_buf, "/var/tmp/rc");
 
     // Values keep their spaces and their length, also from a file and from one variable to the next.
     static constexpr char kSpaced[] = "two  words; a=b ";
     run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf,
-                  "export SPC=\"two  words; a=b \" NEXT=1; echo \"$SPC\" > /ext2/tmp/rc.sp; read LINE < /ext2/tmp/rc.sp; export CPY=\"${LINE}\" NEXT=2");
+                  "export SPC=\"two  words; a=b \" NEXT=1; echo \"$SPC\" > /var/tmp/rc.sp; read LINE < /var/tmp/rc.sp; export CPY=\"${LINE}\" NEXT=2");
     char long_cmd[400] = "export LNG=";
     for (size_t i = usr::cstr_len(long_cmd); i + 1 < sizeof(long_cmd); ++i) long_cmd[i] = 'l';
     run_cmd_chain(ring, cons_fd, ticks_fd, shm_id, shm_buf, long_cmd);
@@ -405,16 +405,16 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
         return n;
     };
     char out1[48]{}, out2[48]{}, out3[48]{}, out4[48]{}, out5[48]{}, out6[48]{}, out7[48]{}, out8[48]{}, out9[48]{}, out10[48]{};
-    read_small("/ext2/tmp/rc.out", out1, sizeof(out1));
-    read_small("/ext2/tmp/rc.st", out2, sizeof(out2));
-    read_small("/ext2/tmp/rc.if", out3, sizeof(out3));
-    read_small("/ext2/tmp/rc.for", out4, sizeof(out4));
-    read_small("/ext2/tmp/rc.w", out5, sizeof(out5));
-    read_small("/ext2/tmp/rc.sub", out6, sizeof(out6));
-    read_small("/ext2/tmp/rc.mp", out7, sizeof(out7));
-    read_small("/ext2/tmp/rc.fn", out8, sizeof(out8));
-    read_small("/ext2/tmp/rc.cs", out9, sizeof(out9));
-    read_small("/ext2/tmp/rc.un", out10, sizeof(out10));
+    read_small("/var/tmp/rc.out", out1, sizeof(out1));
+    read_small("/var/tmp/rc.st", out2, sizeof(out2));
+    read_small("/var/tmp/rc.if", out3, sizeof(out3));
+    read_small("/var/tmp/rc.for", out4, sizeof(out4));
+    read_small("/var/tmp/rc.w", out5, sizeof(out5));
+    read_small("/var/tmp/rc.sub", out6, sizeof(out6));
+    read_small("/var/tmp/rc.mp", out7, sizeof(out7));
+    read_small("/var/tmp/rc.fn", out8, sizeof(out8));
+    read_small("/var/tmp/rc.cs", out9, sizeof(out9));
+    read_small("/var/tmp/rc.un", out10, sizeof(out10));
     const bool ok = cmd_eq(out1, "hello-rc-ok") && cmd_eq(out2, "status=1") &&
                     cmd_eq(out3, "if-ok") && cmd_eq(out4, "abc") && cmd_eq(out5, "3;ok") &&
                     cmd_eq(out6, "cmdsub-ok") && cmd_eq(out7, "HELLO-PIPE") &&
@@ -424,7 +424,7 @@ void env_default(abi::IoRing& ring, const char* name, const char* value) {
     if (ok) {
         pos = usr::append_str(msg, pos, "[sh] sh_script OK (var=");
         pos = usr::append_str(msg, pos, out1);
-        pos = usr::append_str(msg, pos, " chain=OK if=OK for=abc rc=/ext2/tmp/rc)\n");
+        pos = usr::append_str(msg, pos, " chain=OK if=OK for=abc rc=/var/tmp/rc)\n");
     } else {
         pos = usr::append_str(msg, pos, "[sh] sh_script FAIL (o1=");
         pos = usr::append_str(msg, pos, out1);
@@ -1186,10 +1186,10 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
         usr::close(ring, sfd);
     }
 
-    // 2. Read host-created /ext2/etc/hello.txt (from mke2fs -d or diskless TFTP ext2-net.img).
+    // 2. Read host-created /etc/hello.txt (from mke2fs -d or diskless TFTP ext2-net.img).
     int32_t hfd = abi::kErrNoEnt;
     for (int tries = 0; tries < 200 && hfd < 0; ++tries) {
-        hfd = usr::p9_open(ring, "/ext2/etc/hello.txt", abi::kOpenRead);
+        hfd = usr::p9_open(ring, "/etc/hello.txt", abi::kOpenRead);
         if (hfd < 0) {
             if (tries < 30) {
                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 236));
@@ -1210,10 +1210,10 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
         host_ok = (shm_buf[2560] == 'h' && shm_buf[2571] == 'r' && shm_buf[2582] == 'e' && shm_buf[2585] == '2');
     }
 
-    // 3. mkdir /ext2/work, write & read back /ext2/work/note.txt, stat it, create & unlink tmp.txt.
-    static constexpr char kDir[]  = "/ext2/work";
-    static constexpr char kNote[] = "/ext2/work/note.txt";
-    static constexpr char kTmp[]  = "/ext2/work/tmp.txt";
+    // 3. mkdir /work, write & read back /work/note.txt, stat it, create & unlink tmp.txt.
+    static constexpr char kDir[]  = "/work";
+    static constexpr char kNote[] = "/work/note.txt";
+    static constexpr char kTmp[]  = "/work/tmp.txt";
     static constexpr char kBody[] = "written-by-krnl-ext2";
     int32_t mr = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(kDir),
                                                 sizeof(kDir) - 1, 0, 237));
@@ -1253,8 +1253,8 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
         unlink_ok = (ur == 0 && chk == abi::kErrNoEnt);
     }
 
-    // 4. Rename /ext2/work/note.txt -> /ext2/work/note2.txt and verify readback.
-    static constexpr char kNote2[] = "/ext2/work/note2.txt";
+    // 4. Rename /work/note.txt -> /work/note2.txt and verify readback.
+    static constexpr char kNote2[] = "/work/note2.txt";
     bool rename_ok = false;
     {
         abi::Sqe rn = usr::make_sqe(abi::OpCode::kRename, 0, reinterpret_cast<uintptr_t>(kNote),
@@ -1274,7 +1274,7 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                 usr::close(ring, r2);
                 rename_ok = (shm_buf[2560] == 'w' && shm_buf[2579] == '2');
             }
-            // Verify O_TRUNC on /ext2/work/note2.txt: truncate 20B -> 8B ("trunc-ok").
+            // Verify O_TRUNC on /work/note2.txt: truncate 20B -> 8B ("trunc-ok").
             const int32_t tf = open_retry(ring, kNote2, abi::kOpenWrite | abi::kOpenTrunc);
             if (tf >= 0) {
                 static constexpr char kTr[] = "trunc-ok";
@@ -1304,9 +1304,9 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
         }
     }
 
-    // 5. Copy >12 KiB ELF (/boot/hello -> /ext2/bin/hello) using single-indirect blocks and execute it!
-    static constexpr char kBinDir[]   = "/ext2/bin";
-    static constexpr char kBinHello[] = "/ext2/bin/hello";
+    // 5. Copy >12 KiB ELF (/boot/hello -> /bin/hello) using single-indirect blocks and execute it!
+    static constexpr char kBinDir[]   = "/bin";
+    static constexpr char kBinHello[] = "/bin/hello";
     {
         (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
                                                     reinterpret_cast<uintptr_t>(kBinDir),
@@ -1395,15 +1395,15 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                       static_cast<uint8_t>(shm_buf[2560 + 56]) == 0x53u &&
                       static_cast<uint8_t>(shm_buf[2560 + 57]) == 0xEFu);
 
-            // 7. Execute disk-backed POSIX libc utilities from /ext2/bin/{cat,ls,lspci}.
+            // 7. Execute disk-backed POSIX libc utilities from /bin/{cat,ls,lspci}.
             char cap[256]{};
-            const int32_t cat_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
-                                                 "/ext2/bin/cat /ext2/etc/hostname", cap, sizeof(cap));
+            const int32_t cat_rc = exec_file_elf(ring, shm_id, shm_buf, "/bin/cat",
+                                                 "/bin/cat /etc/hostname", cap, sizeof(cap));
             const bool cat_ok = (cat_rc == 0 && usr::starts_with(cap, "krnl"));
 
             static char lscap[1024];
-            const int32_t ls_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ls",
-                                                "/ext2/bin/ls /ext2/bin", lscap, sizeof(lscap));
+            const int32_t ls_rc = exec_file_elf(ring, shm_id, shm_buf, "/bin/ls",
+                                                "/bin/ls /bin", lscap, sizeof(lscap));
             auto has_sub = [](const char* h, const char* n) -> bool {
                 const size_t nl = usr::cstr_len(n);
                 for (size_t i = 0; h[i] != '\0'; ++i) {
@@ -1416,75 +1416,75 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
             const bool ls_ok = (ls_rc == 0 && has_sub(lscap, "cat") && has_sub(lscap, "ls") && has_sub(lscap, "lspci"));
 
             char pcicap[256]{};
-            const int32_t pci_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/lspci",
-                                                 "/ext2/bin/lspci", pcicap, sizeof(pcicap));
+            const int32_t pci_rc = exec_file_elf(ring, shm_id, shm_buf, "/bin/lspci",
+                                                 "/bin/lspci", pcicap, sizeof(pcicap));
             const bool pci_ok = (pci_rc == 0 && pcicap[0] != '\0');
 
-            // 8. Fetch /etc/hello.txt from the disk-backed httpd and check the port in /ext2/etc/rc.
+            // 8. Fetch /etc/hello.txt from the disk-backed httpd and check the port in /etc/rc.
             bool srv_ok = false;
-            const int32_t hpid = spawn_file_elf_bg(ring, shm_id, shm_buf, "/ext2/bin/httpd",
-                                                   "/ext2/bin/httpd 8082 --once");
+            const int32_t hpid = spawn_file_elf_bg(ring, shm_id, shm_buf, "/bin/httpd",
+                                                   "/bin/httpd 8082 --once");
             if (hpid > 0) {
                 (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 30, 252));
                 char httpcap[256]{};
-                const int32_t get_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/httpget",
-                                                     "/ext2/bin/httpget 127.0.0.1 8082 /etc/hello.txt",
+                const int32_t get_rc = exec_file_elf(ring, shm_id, shm_buf, "/bin/httpget",
+                                                     "/bin/httpget 127.0.0.1 8082 /etc/hello.txt",
                                                      httpcap, sizeof(httpcap));
                 const int32_t hrc = wait_retry(ring, hpid);
                 char rccap[128]{};
-                const int32_t rc_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
-                                                    "/ext2/bin/cat /ext2/etc/rc", rccap, sizeof(rccap));
+                const int32_t rc_rc = exec_file_elf(ring, shm_id, shm_buf, "/bin/cat",
+                                                    "/bin/cat /etc/rc", rccap, sizeof(rccap));
                 srv_ok = (get_rc == 0 && hrc == 0 && rc_rc == 0 &&
                           has_sub(httpcap, "HTTP/1.0 200 OK") && has_sub(httpcap, "Content-Length: 27\r\n") &&
                           has_sub(httpcap, "hello from real Linux ext2!") &&
                           has_sub(rccap, "httpd_port=8082"));
             }
-            // 9. Disk-backed POSIX /ext2/bin/ed interactive/scripted line editor on /ext2.
+            // 9. Disk-backed POSIX /bin/ed interactive/scripted line editor on the disk.
             char edcap[128]{};
-            const int32_t ed_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ed",
-                                                "/ext2/bin/ed -s", edcap, sizeof(edcap),
-                                                "a\nalpha\nbeta\n.\n2c\nkrnl\n.\n1,2p\nw /ext2/edtest.txt\nq\n");
+            const int32_t ed_rc = exec_file_elf(ring, shm_id, shm_buf, "/bin/ed",
+                                                "/bin/ed -s", edcap, sizeof(edcap),
+                                                "a\nalpha\nbeta\n.\n2c\nkrnl\n.\n1,2p\nw /edtest.txt\nq\n");
             char ed2cap[128]{};
-            const int32_t ed2_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ed",
-                                                 "/ext2/bin/ed -s /ext2/edtest.txt", ed2cap, sizeof(ed2cap),
+            const int32_t ed2_rc = exec_file_elf(ring, shm_id, shm_buf, "/bin/ed",
+                                                 "/bin/ed -s /edtest.txt", ed2cap, sizeof(ed2cap),
                                                  "1c\nhello\n.\n1,2p\nw\nq\n");
             char edcat[128]{};
-            const int32_t edcat_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
-                                                   "/ext2/bin/cat /ext2/edtest.txt",
+            const int32_t edcat_rc = exec_file_elf(ring, shm_id, shm_buf, "/bin/cat",
+                                                   "/bin/cat /edtest.txt",
                                                    edcat, sizeof(edcat));
-            static constexpr char kEdTest[] = "/ext2/edtest.txt";
+            static constexpr char kEdTest[] = "/edtest.txt";
             (void)unlink_retry(ring, kEdTest);
             const bool ed_ok = (ed_rc == 0 && ed2_rc == 0 && edcat_rc == 0 &&
                                 has_sub(edcap, "alpha\nkrnl\n") &&
                                 has_sub(ed2cap, "hello\nkrnl\n") &&
                                 has_sub(edcat, "hello\nkrnl\n"));
 
-            // 10. Disk-backed POSIX /ext2/bin/fetch HTTP download directly to /ext2/fetched.txt.
+            // 10. Disk-backed POSIX /bin/fetch HTTP download directly to /fetched.txt.
             bool fetch_ok = false;
-            const int32_t fpid = spawn_file_elf_bg(ring, shm_id, shm_buf, "/ext2/bin/httpd",
-                                                   "/ext2/bin/httpd 8083 --once");
+            const int32_t fpid = spawn_file_elf_bg(ring, shm_id, shm_buf, "/bin/httpd",
+                                                   "/bin/httpd 8083 --once");
             if (fpid > 0) {
                 (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kSleep, 0, 0, 0, 30, 253));
                 char fcap[128]{};
-                const int32_t frc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/fetch",
-                                                  "/ext2/bin/fetch http://localhost:8083/etc/hello.txt -o /ext2/fetched.txt",
+                const int32_t frc = exec_file_elf(ring, shm_id, shm_buf, "/bin/fetch",
+                                                  "/bin/fetch http://localhost:8083/etc/hello.txt -o /fetched.txt",
                                                   fcap, sizeof(fcap));
                 const int32_t hrc2 = wait_retry(ring, fpid);
                 char fcat[128]{};
-                const int32_t fcat_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
-                                                      "/ext2/bin/cat /ext2/fetched.txt",
+                const int32_t fcat_rc = exec_file_elf(ring, shm_id, shm_buf, "/bin/cat",
+                                                      "/bin/cat /fetched.txt",
                                                       fcat, sizeof(fcat));
-                static constexpr char kFetched[] = "/ext2/fetched.txt";
+                static constexpr char kFetched[] = "/fetched.txt";
                 (void)unlink_retry(ring, kFetched);
                 fetch_ok = (frc == 0 && hrc2 == 0 && fcat_rc == 0 &&
-                            has_sub(fcap, "fetch: 27 bytes -> /ext2/fetched.txt") &&
+                            has_sub(fcap, "fetch: 27 bytes -> /fetched.txt") &&
                             has_sub(fcat, "hello from real Linux ext2!"));
             }
 
             // 11. Exercise ext2 double-indirect block (i_block[13]) at offset 272 KiB (lbn=272), read back, unlink.
             bool dind_ok = false;
             {
-                static constexpr char kBigPath[] = "/ext2/dind.bin";
+                static constexpr char kBigPath[] = "/dind.bin";
                 static constexpr char kMagic[] = "DIND-OK!";
                 int32_t dfd = open_retry(ring, kBigPath, abi::kOpenWrite | abi::kOpenCreate | abi::kOpenTrunc);
                 if (dfd >= 0) {
@@ -1513,21 +1513,21 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                 }
             }
 
-            // 12. External /ext2/bin/* stdout redirection ("lspci > /ext2/pci.txt") + pipeline ("ls /ext2/bin | grep fetch").
+            // 12. External /bin/* stdout redirection ("lspci > /pci.txt") + pipeline ("ls /bin | grep fetch").
             bool redir_ok = false;
             {
-                run_cmd_chain(ring, cons_fd, 0, shm_id, shm_buf, "lspci > /ext2/pci.txt");
+                run_cmd_chain(ring, cons_fd, 0, shm_id, shm_buf, "lspci > /pci.txt");
                 char pcat[128]{};
-                const int32_t pc_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
-                                                    "/ext2/bin/cat /ext2/pci.txt", pcat, sizeof(pcat));
-                static constexpr char kPciTmp[] = "/ext2/pci.txt";
+                const int32_t pc_rc = exec_file_elf(ring, shm_id, shm_buf, "/bin/cat",
+                                                    "/bin/cat /pci.txt", pcat, sizeof(pcat));
+                static constexpr char kPciTmp[] = "/pci.txt";
                 (void)unlink_retry(ring, kPciTmp);
 
-                run_cmd_chain(ring, cons_fd, 0, shm_id, shm_buf, "ls /ext2/bin | grep fetch > /ext2/pipe.txt");
+                run_cmd_chain(ring, cons_fd, 0, shm_id, shm_buf, "ls /bin | grep fetch > /pipe.txt");
                 char pipecat[128]{};
-                const int32_t pp_rc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
-                                                    "/ext2/bin/cat /ext2/pipe.txt", pipecat, sizeof(pipecat));
-                static constexpr char kPipeTmp[] = "/ext2/pipe.txt";
+                const int32_t pp_rc = exec_file_elf(ring, shm_id, shm_buf, "/bin/cat",
+                                                    "/bin/cat /pipe.txt", pipecat, sizeof(pipecat));
+                static constexpr char kPipeTmp[] = "/pipe.txt";
                 (void)unlink_retry(ring, kPipeTmp);
                 bool has_fetch = false;
                 for (size_t i = 0; pipecat[i] != '\0'; ++i) {
@@ -1540,83 +1540,83 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                 redir_ok = (pc_rc == 0 && pcat[0] != '\0' && pp_rc == 0 && has_fetch);
             }
 
-            // 13. POSIX /ext2/bin/* coreutils E2E: mkdir, cp, mv, grep, wc, rm.
+            // 13. POSIX /bin/* coreutils E2E: mkdir, cp, mv, grep, wc, rm.
             bool cu_ok = false;
             {
-                const int32_t r1 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/mkdir", "/ext2/bin/mkdir /ext2/cu", nullptr, 0);
-                const int32_t r2 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cp", "/ext2/bin/cp /ext2/etc/hello.txt /ext2/cu/a", nullptr, 0);
-                const int32_t r3 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/mv", "/ext2/bin/mv /ext2/cu/a /ext2/cu/b", nullptr, 0);
+                const int32_t r1 = exec_file_elf(ring, shm_id, shm_buf, "/bin/mkdir", "/bin/mkdir /cu", nullptr, 0);
+                const int32_t r2 = exec_file_elf(ring, shm_id, shm_buf, "/bin/cp", "/bin/cp /etc/hello.txt /cu/a", nullptr, 0);
+                const int32_t r3 = exec_file_elf(ring, shm_id, shm_buf, "/bin/mv", "/bin/mv /cu/a /cu/b", nullptr, 0);
                 char gout[64]{}, wout[64]{};
-                const int32_t r4 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/grep", "/ext2/bin/grep ext2 /ext2/cu/b", gout, sizeof(gout));
-                const int32_t r5 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/wc", "/ext2/bin/wc /ext2/cu/b", wout, sizeof(wout));
-                const int32_t r6 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/rm", "/ext2/bin/rm /ext2/cu/b", nullptr, 0);
-                static constexpr char kCuDir[] = "/ext2/cu";
+                const int32_t r4 = exec_file_elf(ring, shm_id, shm_buf, "/bin/grep", "/bin/grep ext2 /cu/b", gout, sizeof(gout));
+                const int32_t r5 = exec_file_elf(ring, shm_id, shm_buf, "/bin/wc", "/bin/wc /cu/b", wout, sizeof(wout));
+                const int32_t r6 = exec_file_elf(ring, shm_id, shm_buf, "/bin/rm", "/bin/rm /cu/b", nullptr, 0);
+                static constexpr char kCuDir[] = "/cu";
                 (void)unlink_retry(ring, kCuDir);
                 cu_ok = (r1 == 0 && r2 == 0 && r3 == 0 && r4 == 0 && r5 == 0 && r6 == 0 &&
-                         gout[0] != '\0' && cmd_eq(wout, " 0  5 27 /ext2/cu/b\n"));
+                         gout[0] != '\0' && cmd_eq(wout, " 0  5 27 /cu/b\n"));
             }
 
-            // 14. ext2-srv symlinks, chmod permissions, stat, and fsync via POSIX /ext2/bin/{ln,chmod,stat,sync}.
+            // 14. ext2-srv symlinks, chmod permissions, stat, and fsync via POSIX /bin/{ln,chmod,stat,sync}.
             bool ext2_meta_ok = false;
             {
                 bool sym_ok = false;
-                if (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ln",
-                                  "/ext2/bin/ln -s /ext2/etc/hello.txt /ext2/link.txt", nullptr, 0) == 0) {
+                if (exec_file_elf(ring, shm_id, shm_buf, "/bin/ln",
+                                  "/bin/ln -s /etc/hello.txt /link.txt", nullptr, 0) == 0) {
                     char lcat[64]{}, lstat[64]{};
-                    const int32_t lrc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
-                                                      "/ext2/bin/cat /ext2/link.txt", lcat, sizeof(lcat));
-                    const int32_t src = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/stat",
-                                                      "/ext2/bin/stat -L -c %F /ext2/link.txt", lstat, sizeof(lstat));
+                    const int32_t lrc = exec_file_elf(ring, shm_id, shm_buf, "/bin/cat",
+                                                      "/bin/cat /link.txt", lcat, sizeof(lcat));
+                    const int32_t src = exec_file_elf(ring, shm_id, shm_buf, "/bin/stat",
+                                                      "/bin/stat -L -c %F /link.txt", lstat, sizeof(lstat));
                     sym_ok = (lrc == 0 && src == 0 &&
                               starts_with(lcat, "hello from real Linux ext2!") &&
                               str_contains(lstat, "regular file"));
-                    static constexpr char kLnk[] = "/ext2/link.txt";
+                    static constexpr char kLnk[] = "/link.txt";
                     (void)unlink_retry(ring, kLnk);
                 }
                 bool perm_ok = false;
-                write_path(ring, shm_id, shm_buf, "/ext2/perm.txt", "ro-test", false);
-                if (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/chmod",
-                                  "/ext2/bin/chmod 0444 /ext2/perm.txt", nullptr, 0) == 0) {
-                    int32_t wdeny = open_retry(ring, "/ext2/perm.txt", abi::kOpenWrite);
+                write_path(ring, shm_id, shm_buf, "/perm.txt", "ro-test", false);
+                if (exec_file_elf(ring, shm_id, shm_buf, "/bin/chmod",
+                                  "/bin/chmod 0444 /perm.txt", nullptr, 0) == 0) {
+                    int32_t wdeny = open_retry(ring, "/perm.txt", abi::kOpenWrite);
                     if (wdeny >= 0) usr::close(ring, wdeny);
-                    const bool restored = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/chmod",
-                                                         "/ext2/bin/chmod 0644 /ext2/perm.txt", nullptr, 0) == 0);
-                    int32_t wok = open_retry(ring, "/ext2/perm.txt", abi::kOpenWrite);
+                    const bool restored = (exec_file_elf(ring, shm_id, shm_buf, "/bin/chmod",
+                                                         "/bin/chmod 0644 /perm.txt", nullptr, 0) == 0);
+                    int32_t wok = open_retry(ring, "/perm.txt", abi::kOpenWrite);
                     if (wok >= 0) usr::close(ring, wok);
                     perm_ok = (wdeny == abi::kErrPerm && restored && wok >= 0);
                 }
-                static constexpr char kPerm[] = "/ext2/perm.txt";
+                static constexpr char kPerm[] = "/perm.txt";
                 (void)unlink_retry(ring, kPerm);
-                const bool sync_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/sync",
-                                                    "/ext2/bin/sync", nullptr, 0) == 0);
+                const bool sync_ok = (exec_file_elf(ring, shm_id, shm_buf, "/bin/sync",
+                                                    "/bin/sync", nullptr, 0) == 0);
                 char df_out[192]{};
-                const bool df_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/df",
-                                                  "/ext2/bin/df /ext2", df_out, sizeof(df_out)) == 0 &&
-                                    str_contains(df_out, "1K-blocks") && str_contains(df_out, "% /ext2") &&
-                                    exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/df",
-                                                  "/ext2/bin/df -i /ext2", df_out, sizeof(df_out)) == 0 &&
-                                    str_contains(df_out, "Inodes") && str_contains(df_out, "% /ext2"));
+                const bool df_ok = (exec_file_elf(ring, shm_id, shm_buf, "/bin/df",
+                                                  "/bin/df /", df_out, sizeof(df_out)) == 0 &&
+                                    str_contains(df_out, "1K-blocks") && str_contains(df_out, "% /\n") &&
+                                    exec_file_elf(ring, shm_id, shm_buf, "/bin/df",
+                                                  "/bin/df -i /", df_out, sizeof(df_out)) == 0 &&
+                                    str_contains(df_out, "Inodes") && str_contains(df_out, "% /\n"));
                 static char if_out[640];
                 char pg_out[128]{};
-                const bool net_tools_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ifconfig",
-                                                         "/ext2/bin/ifconfig eth0 add 192.0.2.1/24", if_out, sizeof(if_out)) == 0 &&
-                                           exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ifconfig",
-                                                         "/ext2/bin/ifconfig eth0", if_out, sizeof(if_out)) == 0 &&
+                const bool net_tools_ok = (exec_file_elf(ring, shm_id, shm_buf, "/bin/ifconfig",
+                                                         "/bin/ifconfig eth0 add 192.0.2.1/24", if_out, sizeof(if_out)) == 0 &&
+                                           exec_file_elf(ring, shm_id, shm_buf, "/bin/ifconfig",
+                                                         "/bin/ifconfig eth0", if_out, sizeof(if_out)) == 0 &&
                                            str_contains(if_out, "inet 10.0.2.15/24 dhcp") && str_contains(if_out, "inet 192.0.2.1/24 static") &&
-                                           exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ifconfig",
-                                                         "/ext2/bin/ifconfig eth0 del 192.0.2.1/24", if_out, sizeof(if_out)) == 0 &&
-                                           exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ping",
-                                                         "/ext2/bin/ping gateway", pg_out, sizeof(pg_out)) == 0 &&
+                                           exec_file_elf(ring, shm_id, shm_buf, "/bin/ifconfig",
+                                                         "/bin/ifconfig eth0 del 192.0.2.1/24", if_out, sizeof(if_out)) == 0 &&
+                                           exec_file_elf(ring, shm_id, shm_buf, "/bin/ping",
+                                                         "/bin/ping gateway", pg_out, sizeof(pg_out)) == 0 &&
                                            str_contains(pg_out, "10.0.2.2 icmp_echo_reply"));
                 bool sort_ok = false;
                 {
-                    write_path(ring, shm_id, shm_buf, "/ext2/s.txt", "c\na\nb\na\n", false);
-                    run_cmd_chain(ring, cons_fd, 0, shm_id, shm_buf, "cat /ext2/s.txt | sort | uniq > /ext2/su.txt");
+                    write_path(ring, shm_id, shm_buf, "/s.txt", "c\na\nb\na\n", false);
+                    run_cmd_chain(ring, cons_fd, 0, shm_id, shm_buf, "cat /s.txt | sort | uniq > /su.txt");
                     char su[32]{};
-                    const int32_t surc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
-                                                       "/ext2/bin/cat /ext2/su.txt", su, sizeof(su));
-                    static constexpr char kSTmp[] = "/ext2/s.txt";
-                    static constexpr char kSuTmp[] = "/ext2/su.txt";
+                    const int32_t surc = exec_file_elf(ring, shm_id, shm_buf, "/bin/cat",
+                                                       "/bin/cat /su.txt", su, sizeof(su));
+                    static constexpr char kSTmp[] = "/s.txt";
+                    static constexpr char kSuTmp[] = "/su.txt";
                     (void)unlink_retry(ring, kSTmp);
                     (void)unlink_retry(ring, kSuTmp);
                     sort_ok = (surc == 0 && cmd_eq(su, "a\nb\nc\n"));
@@ -1624,8 +1624,8 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                 bool sig_job_ok = false;
                 {
                     char ps_out[128]{};
-                    const bool ps_ok = (exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ps",
-                                                      "/ext2/bin/ps -p 0 -o comm --no-headers",
+                    const bool ps_ok = (exec_file_elf(ring, shm_id, shm_buf, "/bin/ps",
+                                                      "/bin/ps -p 0 -o comm --no-headers",
                                                       ps_out, sizeof(ps_out)) == 0 &&
                                         cmd_eq(ps_out, "init\n"));
                     static constexpr char kHMod[] = "hello";
@@ -1659,7 +1659,7 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                 // Sparse triple-indirect block (i_block[14]) E2E check: lbn = 12 + 256 + 65536 + 1 = 65805.
                 bool tind_ok = false;
                 {
-                    static constexpr char kTindPath[] = "/ext2/tind.bin";
+                    static constexpr char kTindPath[] = "/tind.bin";
                     static constexpr char kTMagic[] = "TIND-OK!";
                     int32_t tfd = open_retry(ring, kTindPath, abi::kOpenWrite | abi::kOpenCreate | abi::kOpenTrunc);
                     if (tfd >= 0) {
@@ -1686,31 +1686,31 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                         (void)unlink_retry(ring, kTindPath);
                     }
                 }
-                // /ext2/bin/{touch,date,uname} + ext2 RTC timestamp E2E check.
+                // /bin/{touch,date,uname} + ext2 RTC timestamp E2E check.
                 bool tdu_ok = false;
                 {
                     char dout[64]{}, uout[64]{};
-                    const int32_t trc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/touch",
-                                                      "/ext2/bin/touch /ext2/touched.txt", nullptr, 0);
-                    const int32_t drc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/date",
-                                                      "/ext2/bin/date +epoch=%s", dout, sizeof(dout));
-                    const int32_t urc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/uname",
-                                                      "/ext2/bin/uname -srm", uout, sizeof(uout));
-                    static constexpr char kTouchPath[] = "/ext2/touched.txt";
+                    const int32_t trc = exec_file_elf(ring, shm_id, shm_buf, "/bin/touch",
+                                                      "/bin/touch /touched.txt", nullptr, 0);
+                    const int32_t drc = exec_file_elf(ring, shm_id, shm_buf, "/bin/date",
+                                                      "/bin/date +epoch=%s", dout, sizeof(dout));
+                    const int32_t urc = exec_file_elf(ring, shm_id, shm_buf, "/bin/uname",
+                                                      "/bin/uname -srm", uout, sizeof(uout));
+                    static constexpr char kTouchPath[] = "/touched.txt";
                     (void)unlink_retry(ring, kTouchPath);
                     tdu_ok = (trc == 0 && drc == 0 && urc == 0 &&
                               starts_with(dout, "epoch=") && starts_with(uout, "krnl 0.16 "));
                 }
-                // /ext2/bin/{dmesg,top,free} + /dev/acpi E2E check.
+                // /bin/{dmesg,top,free} + /dev/acpi E2E check.
                 bool diag_ok = false;
                 {
                     char dm[64]{}, tp[64]{}, fr[64]{}, ac[128]{};
-                    const int32_t dmr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/dmesg",
-                                                      "/ext2/bin/dmesg", dm, sizeof(dm));
-                    const int32_t tpr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/top",
-                                                      "/ext2/bin/top -b -n 1", tp, sizeof(tp));
-                    const int32_t frr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/free",
-                                                      "/ext2/bin/free", fr, sizeof(fr));
+                    const int32_t dmr = exec_file_elf(ring, shm_id, shm_buf, "/bin/dmesg",
+                                                      "/bin/dmesg", dm, sizeof(dm));
+                    const int32_t tpr = exec_file_elf(ring, shm_id, shm_buf, "/bin/top",
+                                                      "/bin/top -b -n 1", tp, sizeof(tp));
+                    const int32_t frr = exec_file_elf(ring, shm_id, shm_buf, "/bin/free",
+                                                      "/bin/free", fr, sizeof(fr));
                     bool acpi_ok = false;
                     const int32_t afd = usr::p9_open(ring, "/dev/acpi", abi::kOpenRead);
                     if (afd >= 0) {
@@ -1769,42 +1769,42 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                 bool hlink_ok = false;
                 {
                     char hs[96]{}, hc[64]{}, hs2[96]{};
-                    const int32_t lrc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/ln",
-                                                      "/ext2/bin/ln /ext2/etc/hello.txt /ext2/hl.txt", nullptr, 0);
-                    const int32_t src1 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/stat",
-                                                       "/ext2/bin/stat -c nlink=%h,mtime=%Y /ext2/hl.txt", hs, sizeof(hs));
-                    const int32_t crc = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
-                                                      "/ext2/bin/cat /ext2/hl.txt", hc, sizeof(hc));
-                    static constexpr char kHlPath[] = "/ext2/hl.txt";
+                    const int32_t lrc = exec_file_elf(ring, shm_id, shm_buf, "/bin/ln",
+                                                      "/bin/ln /etc/hello.txt /hl.txt", nullptr, 0);
+                    const int32_t src1 = exec_file_elf(ring, shm_id, shm_buf, "/bin/stat",
+                                                       "/bin/stat -c nlink=%h,mtime=%Y /hl.txt", hs, sizeof(hs));
+                    const int32_t crc = exec_file_elf(ring, shm_id, shm_buf, "/bin/cat",
+                                                      "/bin/cat /hl.txt", hc, sizeof(hc));
+                    static constexpr char kHlPath[] = "/hl.txt";
                     (void)unlink_retry(ring, kHlPath);
-                    const int32_t src2 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/stat",
-                                                       "/ext2/bin/stat -c nlink=%h /ext2/etc/hello.txt", hs2, sizeof(hs2));
+                    const int32_t src2 = exec_file_elf(ring, shm_id, shm_buf, "/bin/stat",
+                                                       "/bin/stat -c nlink=%h /etc/hello.txt", hs2, sizeof(hs2));
                     hlink_ok = (lrc == 0 && src1 == 0 && crc == 0 && src2 == 0 &&
                                 str_contains(hs, "nlink=2") && str_contains(hs, "mtime=") &&
                                 starts_with(hc, "hello from real Linux ext2!") &&
                                 str_contains(hs2, "nlink=1"));
                 }
-                // /ext2/bin/{tar,hexdump,env} round-trip USTAR archive E2E check.
+                // /bin/{tar,hexdump,env} round-trip USTAR archive E2E check.
                 bool tar_ok = false;
                 {
                     char tout[64]{}, xcat[64]{}, hout[192]{}, eout[96]{};
-                    const int32_t c1 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/tar",
-                                                     "/ext2/bin/tar -cf /ext2/a.tar -C /ext2/etc hello.txt", nullptr, 0);
-                    const int32_t c2 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/tar",
-                                                     "/ext2/bin/tar -tf /ext2/a.tar", tout, sizeof(tout));
-                    const int32_t c3 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/mkdir",
-                                                     "/ext2/bin/mkdir /ext2/tdir", nullptr, 0);
-                    const int32_t c4 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/tar",
-                                                     "/ext2/bin/tar -xf /ext2/a.tar -C /ext2/tdir", nullptr, 0);
-                    const int32_t c5 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cat",
-                                                     "/ext2/bin/cat /ext2/tdir/hello.txt", xcat, sizeof(xcat));
-                    const int32_t c6 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/hexdump",
-                                                     "/ext2/bin/hexdump -C /ext2/etc/hello.txt", hout, sizeof(hout));
-                    const int32_t c7 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/env",
-                                                     "/ext2/bin/env", eout, sizeof(eout));
-                    static constexpr char kTarArc[] = "/ext2/a.tar";
-                    static constexpr char kTarOut[] = "/ext2/tdir/hello.txt";
-                    static constexpr char kTarDir[] = "/ext2/tdir";
+                    const int32_t c1 = exec_file_elf(ring, shm_id, shm_buf, "/bin/tar",
+                                                     "/bin/tar -cf /a.tar -C /etc hello.txt", nullptr, 0);
+                    const int32_t c2 = exec_file_elf(ring, shm_id, shm_buf, "/bin/tar",
+                                                     "/bin/tar -tf /a.tar", tout, sizeof(tout));
+                    const int32_t c3 = exec_file_elf(ring, shm_id, shm_buf, "/bin/mkdir",
+                                                     "/bin/mkdir /tdir", nullptr, 0);
+                    const int32_t c4 = exec_file_elf(ring, shm_id, shm_buf, "/bin/tar",
+                                                     "/bin/tar -xf /a.tar -C /tdir", nullptr, 0);
+                    const int32_t c5 = exec_file_elf(ring, shm_id, shm_buf, "/bin/cat",
+                                                     "/bin/cat /tdir/hello.txt", xcat, sizeof(xcat));
+                    const int32_t c6 = exec_file_elf(ring, shm_id, shm_buf, "/bin/hexdump",
+                                                     "/bin/hexdump -C /etc/hello.txt", hout, sizeof(hout));
+                    const int32_t c7 = exec_file_elf(ring, shm_id, shm_buf, "/bin/env",
+                                                     "/bin/env", eout, sizeof(eout));
+                    static constexpr char kTarArc[] = "/a.tar";
+                    static constexpr char kTarOut[] = "/tdir/hello.txt";
+                    static constexpr char kTarDir[] = "/tdir";
                     (void)unlink_retry(ring, kTarOut);
                     (void)unlink_retry(ring, kTarDir);
                     (void)unlink_retry(ring, kTarArc);
@@ -1814,38 +1814,38 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                               starts_with(hout, "00000000  68 65 6c 6c 6f") &&
                               str_contains(eout, "PATH="));
                 }
-                // /ext2/bin/{find,tree,du} (<dirent.h> DT_DIR/DT_REG recursive walk) E2E check.
+                // /bin/{find,tree,du} (<dirent.h> DT_DIR/DT_REG recursive walk) E2E check.
                 bool dirent_ok = false;
                 {
                     char fout[128]{}, tout2[128]{}, duout[64]{};
-                    const int32_t fr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/find",
-                                                     "/ext2/bin/find /ext2/etc -name *.txt", fout, sizeof(fout));
-                    const int32_t tr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/tree",
-                                                     "/ext2/bin/tree --ascii /ext2/etc", tout2, sizeof(tout2));
-                    const int32_t dr = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/du",
-                                                     "/ext2/bin/du /ext2/etc", duout, sizeof(duout));
+                    const int32_t fr = exec_file_elf(ring, shm_id, shm_buf, "/bin/find",
+                                                     "/bin/find /etc -name *.txt", fout, sizeof(fout));
+                    const int32_t tr = exec_file_elf(ring, shm_id, shm_buf, "/bin/tree",
+                                                     "/bin/tree --ascii /etc", tout2, sizeof(tout2));
+                    const int32_t dr = exec_file_elf(ring, shm_id, shm_buf, "/bin/du",
+                                                     "/bin/du /etc", duout, sizeof(duout));
                     dirent_ok = (fr == 0 && tr == 0 && dr == 0 &&
-                                 str_contains(fout, "/ext2/etc/hello.txt") &&
+                                 str_contains(fout, "/etc/hello.txt") &&
                                  str_contains(tout2, "|-- hello.txt") &&
-                                 str_contains(duout, "\t/ext2/etc"));
+                                 str_contains(duout, "\t/etc"));
                 }
-                // /ext2/bin/{cut,tr,tee,sleep,echo,true,false} POSIX text/pipeline utilities E2E check.
+                // /bin/{cut,tr,tee,sleep,echo,true,false} POSIX text/pipeline utilities E2E check.
                 bool text_ok = false;
                 {
                     char cout[64]{}, eout2[64]{};
-                    const int32_t r_cut = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/cut",
-                                                        "/ext2/bin/cut -d f -f 2 /ext2/etc/hello.txt", cout, sizeof(cout));
-                    const int32_t r_echo = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/echo",
-                                                         "/ext2/bin/echo -n hi-echo", eout2, sizeof(eout2));
-                    const int32_t r_slp = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/sleep",
-                                                        "/ext2/bin/sleep 0.01", nullptr, 0);
-                    const int32_t r_tr  = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/true",
-                                                        "/ext2/bin/true", nullptr, 0);
-                    const int32_t r_fa  = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/false",
-                                                        "/ext2/bin/false", nullptr, 0);
-                    // Verify /ext2/bin/tr and /ext2/bin/tee exist on ext2.
-                    const int32_t f_tr = open_retry(ring, "/ext2/bin/tr", abi::kOpenRead);
-                    const int32_t f_tee = open_retry(ring, "/ext2/bin/tee", abi::kOpenRead);
+                    const int32_t r_cut = exec_file_elf(ring, shm_id, shm_buf, "/bin/cut",
+                                                        "/bin/cut -d f -f 2 /etc/hello.txt", cout, sizeof(cout));
+                    const int32_t r_echo = exec_file_elf(ring, shm_id, shm_buf, "/bin/echo",
+                                                         "/bin/echo -n hi-echo", eout2, sizeof(eout2));
+                    const int32_t r_slp = exec_file_elf(ring, shm_id, shm_buf, "/bin/sleep",
+                                                        "/bin/sleep 0.01", nullptr, 0);
+                    const int32_t r_tr  = exec_file_elf(ring, shm_id, shm_buf, "/bin/true",
+                                                        "/bin/true", nullptr, 0);
+                    const int32_t r_fa  = exec_file_elf(ring, shm_id, shm_buf, "/bin/false",
+                                                        "/bin/false", nullptr, 0);
+                    // Verify /bin/tr and /bin/tee exist on ext2.
+                    const int32_t f_tr = open_retry(ring, "/bin/tr", abi::kOpenRead);
+                    const int32_t f_tee = open_retry(ring, "/bin/tee", abi::kOpenRead);
                     const bool bins_present = (f_tr >= 0 && f_tee >= 0);
                     if (f_tr >= 0) usr::close(ring, f_tr);
                     if (f_tee >= 0) usr::close(ring, f_tee);
@@ -1855,10 +1855,10 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                 // ext2 rmdir ENOTEMPTY + cross-dir directory rename (.. & parent nlink update) E2E check.
                 bool rmdir_ok = false;
                 {
-                    static constexpr char kD1[] = "/ext2/rd1";
-                    static constexpr char kD1s[] = "/ext2/rd1/sub";
-                    static constexpr char kD2[] = "/ext2/rd2";
-                    static constexpr char kD2s[] = "/ext2/rd2/sub";
+                    static constexpr char kD1[] = "/rd1";
+                    static constexpr char kD1s[] = "/rd1/sub";
+                    static constexpr char kD2[] = "/rd2";
+                    static constexpr char kD2s[] = "/rd2/sub";
                     auto mk_sync = [&](const char* p, size_t n) {
                         int32_t r = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kMkdir, 0,
                                                                    reinterpret_cast<uintptr_t>(p),
@@ -1867,17 +1867,17 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                     };
                     bool m1 = mk_sync(kD1, sizeof(kD1) - 1) && mk_sync(kD1s, sizeof(kD1s) - 1) && mk_sync(kD2, sizeof(kD2) - 1);
                     // Non-empty rmdir must fail!
-                    const int32_t r_nonempty = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/rmdir",
-                                                             "/ext2/bin/rmdir /ext2/rd1", nullptr, 0);
-                    // Cross-directory directory rename (/ext2/rd1/sub -> /ext2/rd2/sub).
+                    const int32_t r_nonempty = exec_file_elf(ring, shm_id, shm_buf, "/bin/rmdir",
+                                                             "/bin/rmdir /rd1", nullptr, 0);
+                    // Cross-directory directory rename (/rd1/sub -> /rd2/sub).
                     abi::Sqe rsq = usr::make_sqe(abi::OpCode::kRename, 0, reinterpret_cast<uintptr_t>(kD1s),
                                                  sizeof(kD1s) - 1, 0, 270);
                     rsq.aux[0] = reinterpret_cast<uintptr_t>(kD2s);
                     rsq.aux[1] = sizeof(kD2s) - 1;
                     int32_t rn = ring_call_retry(ring, rsq);
-                    // Now /ext2/rd1 is empty -> rmdir succeeds; then remove /ext2/rd2/sub and /ext2/rd2.
-                    const int32_t r_e1 = exec_file_elf(ring, shm_id, shm_buf, "/ext2/bin/rmdir",
-                                                       "/ext2/bin/rmdir /ext2/rd1", nullptr, 0);
+                    // Now /rd1 is empty -> rmdir succeeds; then remove /rd2/sub and /rd2.
+                    const int32_t r_e1 = exec_file_elf(ring, shm_id, shm_buf, "/bin/rmdir",
+                                                       "/bin/rmdir /rd1", nullptr, 0);
                     int32_t u1 = unlink_retry(ring, kD2s);
                     int32_t u2 = unlink_retry(ring, kD2);
                     rmdir_ok = (m1 && r_nonempty != 0 && rn == 0 && r_e1 == 0 && u1 == 0 && u2 == 0);
@@ -1898,7 +1898,7 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
     }
 
     {
-        const int32_t pfd = open_retry(ring, "/ext2/etc/pxe.txt", abi::kOpenRead);
+        const int32_t pfd = open_retry(ring, "/etc/pxe.txt", abi::kOpenRead);
         if (pfd >= 0) {
             shm_buf[2560] = '\0';
             abi::Sqe prd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(pfd), 0, 32, 0, 261);
@@ -1966,10 +1966,10 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
     constexpr uint32_t kSvcIters = 250;
     constexpr uint32_t kScratchOff = 2560;
 
-    // 1. Measure synchronous zero-copy SHM IPC round-trips to ext2-srv (/ext2/etc/motd).
+    // 1. Measure synchronous zero-copy SHM IPC round-trips to ext2-srv (/etc/motd).
     uint64_t fs_us = 0;
     bool fs_ok = false;
-    const int32_t vfd = usr::p9_open(ring, "/ext2/etc/motd", abi::kOpenRead);
+    const int32_t vfd = usr::p9_open(ring, "/etc/motd", abi::kOpenRead);
     if (vfd >= 0) {
         abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(vfd), 0, 64, 0, 120);
         rd.flags = abi::kSqeFlagShm;

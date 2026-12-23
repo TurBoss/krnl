@@ -435,9 +435,9 @@ void refused(bool super) {
     // A request to a stopped service is answered after it continues.
     const pid_t client = start([] {
         while (g_shared->go == 0) sleep_ms(1);
-        const int fd = open("/ext2/tmp/debugtest", O_CREAT | O_RDWR | O_TRUNC, 0644);
+        const int fd = open("/var/tmp/debugtest", O_CREAT | O_RDWR | O_TRUNC, 0644);
         g_shared->value = 1;
-        const bool ok = fd >= 0 && write(fd, "held", 4) == 4 && close(fd) == 0 && unlink("/ext2/tmp/debugtest") == 0;
+        const bool ok = fd >= 0 && write(fd, "held", 4) == 4 && close(fd) == 0 && unlink("/var/tmp/debugtest") == 0;
         _exit(ok ? 12 : 13);
     });
     abi::DebugInfo info{};
