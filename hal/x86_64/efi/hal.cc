@@ -2374,6 +2374,7 @@ bool early_fb_escape(volatile uint8_t* fb, char c) {
     state = State::kText;
     if (ignore) return true;
 
+    if (g_gop_fb_w < 8u || g_gop_fb_h < 8u) return true;
     const uint32_t last_x = (g_gop_fb_w / 8u - 1u) * 8u;
     const uint32_t last_y = (g_gop_fb_h / 8u - 1u) * 8u;
     const uint32_t step = (params[0] ? params[0] : 1u) * 8u;
@@ -2381,7 +2382,7 @@ bool early_fb_escape(volatile uint8_t* fb, char c) {
     switch (c) {
         case 'K':
             if (params[0] == 0) early_fb_clear_cells(fb, g_early_fb_y, g_early_fb_x, g_gop_fb_w);
-            if (params[0] == 1) early_fb_clear_cells(fb, g_early_fb_y, 0, g_early_fb_x + 8u);
+            if (params[0] == 1) early_fb_clear_cells(fb, g_early_fb_y, 0, min(g_early_fb_x + 8u, g_gop_fb_w));
             if (params[0] == 2) early_fb_clear_row(fb, g_early_fb_y);
             break;
         case 'A': g_early_fb_y -= min(g_early_fb_y, step); break;

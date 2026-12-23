@@ -739,8 +739,12 @@ UsbHcd* probe_xhci_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
 
     b.name = "xhci-usb";
     b.gone = [](UsbHcd* hcd) { return self(hcd)->gone(); };
-    b.port_sc = [](UsbHcd* hcd, uint8_t port, uint8_t* major) {
-        *major = self(hcd)->port_major[port];
+    b.port_sc = [](UsbHcd* hcd, uint8_t port, uint8_t* major) -> uint32_t {
+        if (port >= hcd->num_ports) {
+            if (major) *major = 0;
+            return 0;
+        }
+        if (major) *major = self(hcd)->port_major[port];
         return mm32(port_reg(self(hcd), port));
     };
     b.port_connected = xhci_port_connected;
