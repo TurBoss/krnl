@@ -1,4 +1,5 @@
-// Device the shared Intel render code is built for: INTEL_GEN6 selects the Gen6 to Gen7.5 driver, otherwise Xe-LP
+// Device the shared Intel render code is built for: INTEL_GEN6 selects the Gen6 to Gen7.5 driver, INTEL_GEN8 the Gen8 to
+// Gen11 one, otherwise Xe-LP
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -11,6 +12,9 @@
 #ifdef INTEL_GEN6
 #include "drivers/intel-gen6/gen6.h"
 #define INTEL_NS gen6
+#elif defined(INTEL_GEN8)
+#include "drivers/intel-gen8/gen8.h"
+#define INTEL_NS gen8
 #else
 #include "drivers/intel-xe/gt.h"
 #define INTEL_NS xe
