@@ -109,6 +109,46 @@ inline const char* gpu_block(const hal::fdt::Node& n) {
     return hit;
 }
 
+// HDMI wiring for the GPU driver: the I2C controller of nvidia,ddc-i2c-bus (clock_khz = bus clock) and the GPIO
+// controller of nvidia,hpd-gpio, which carries the line in mac[0] (pin), mac[1] (bit 0: active low), mac[2] = 1
+inline void hdmi_wiring(const hal::fdt::FdtView& fdt, bool t30, hal::PlatformDevice* devs, size_t max_devs, size_t& count) {
+    uint32_t ddc = 0, gpio = 0, pin = 0, flags = 0;
+    fdt.walk([&](const hal::fdt::Node& n) {
+        if (!n.is_okay() || !detail::any_compat(n, "nvidia,tegra20-hdmi", "nvidia,tegra30-hdmi")) return;
+        ddc = n.prop_u32("nvidia,ddc-i2c-bus");
+        uint32_t len = 0;
+        if (const uint8_t* p = n.prop("nvidia,hpd-gpio", &len); p && len >= 12)
+            gpio = abi::rd_be32(p), pin = abi::rd_be32(p + 4), flags = abi::rd_be32(p + 8);
+    });
+    if (!ddc && !gpio) return;
+    const char* i2c_compat = t30 ? "nvidia,tegra30-i2c" : "nvidia,tegra20-i2c";
+    const char* gpio_compat = t30 ? "nvidia,tegra30-gpio" : "nvidia,tegra20-gpio";
+    fdt.walk([&](const hal::fdt::Node& n) {
+        if (!n.phandle || (n.phandle != ddc && n.phandle != gpio)) return;
+        const bool is_i2c = n.phandle == ddc && n.has_compatible(i2c_compat);
+        const bool is_gpio = n.phandle == gpio && n.has_compatible(gpio_compat) && pin < 256;
+        uint64_t base = 0, size = 0;
+        if ((!is_i2c && !is_gpio) || !n.get_reg_phys(0, base, size) || !base) return;
+        if (count >= max_devs) {
+            ++hal::fdt::g_platform_dropped;
+            return;
+        }
+        hal::PlatformDevice d{};
+        d.phys = static_cast<hal::PhysAddr>(base);
+        d.size = static_cast<uint32_t>(size ? size : 0x1000u);
+        (void)n.first_irq(d.irq);
+        d.kind = abi::kPlatformTegra;
+        if (is_i2c) {
+            d.clock_khz = static_cast<uint16_t>(n.prop_u32("clock-frequency", 100000u) / 1000u);
+            hal::fdt::copy_compat_str(d.compat, i2c_compat);
+        } else {
+            d.mac[0] = static_cast<uint8_t>(pin), d.mac[1] = static_cast<uint8_t>(flags & 1u), d.mac[2] = 1;
+            hal::fdt::copy_compat_str(d.compat, gpio_compat);
+        }
+        devs[count++] = d;
+    });
+}
+
 inline bool parse_fdt(const hal::fdt::FdtView& fdt, Config& cfg, hal::PlatformDevice* devs, size_t max_devs, size_t& count) {
     cfg = Config{};
     bool soc = false;
@@ -140,6 +180,7 @@ inline bool parse_fdt(const hal::fdt::FdtView& fdt, Config& cfg, hal::PlatformDe
             ++hal::fdt::g_platform_dropped;
         }
     });
+    if (soc) hdmi_wiring(fdt, cfg.tegra30, devs, max_devs, count);
     hal::fdt::DiscoveredUart uart{};
     fdt.walk([&](const hal::fdt::Node& n) {
         if (uart.base || !n.is_okay() || !n.has_compatible("nvidia,tegra20-uart")) return;

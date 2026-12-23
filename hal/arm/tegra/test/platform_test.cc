@@ -33,6 +33,8 @@ struct Dev {
     std::string compat;
     uint64_t phys;
     uint32_t size, irq;
+    uint32_t clock_khz;
+    uint8_t mac[3];
 };
 
 std::vector<Dev> parse(const std::vector<uint8_t>& blob, Config& cfg, bool& ok) {
@@ -45,7 +47,8 @@ std::vector<Dev> parse(const std::vector<uint8_t>& blob, Config& cfg, bool& ok) 
     std::vector<Dev> out;
     for (size_t i = 0; i < n; ++i) {
         expect("device kind", devs[i].kind, abi::kPlatformTegra);
-        out.push_back({devs[i].compat, devs[i].phys, devs[i].size, devs[i].irq});
+        out.push_back({devs[i].compat, devs[i].phys, devs[i].size, devs[i].irq, devs[i].clock_khz,
+                       {devs[i].mac[0], devs[i].mac[1], devs[i].mac[2]}});
     }
     return out;
 }
@@ -89,6 +92,15 @@ void test_ouya(const char* path) {
     expect("ouya car", find(devs, "nvidia,tegra30-car", 0x60006000u) != nullptr, 1);
     expect("ouya pmc", find(devs, "nvidia,tegra30-pmc", 0x7000e400u) != nullptr, 1);
     expect("ouya mc", find(devs, "nvidia,tegra30-mc", 0x7000f000u) != nullptr, 1);
+    // HDMI wiring: DDC on I2C4 at 100 kHz, hotplug on PN7 active high
+    const Dev* ddc = find(devs, "nvidia,tegra30-i2c", 0x7000c700u);
+    expect("ouya ddc i2c", ddc != nullptr, 1);
+    if (ddc) expect("ouya ddc clock", ddc->clock_khz, 100);
+    expect("ouya only the ddc i2c", find(devs, "nvidia,tegra30-i2c", 0x7000d000u) == nullptr, 1);
+    const Dev* gpio = find(devs, "nvidia,tegra30-gpio", 0x6000d000u);
+    expect("ouya hpd gpio", gpio != nullptr, 1);
+    if (gpio) expect("ouya hpd pin", gpio->mac[0], 13 * 8 + 7), expect("ouya hpd active high", gpio->mac[1], 0),
+        expect("ouya hpd valid", gpio->mac[2], 1);
     for (const Dev& d : devs) expect("ouya device in a 32-bit window", d.phys + d.size <= 0x100000000ull, 1);
     hal::fdt::FdtView fdt;
     (void)hal::fdt::FdtView::parse(reinterpret_cast<uintptr_t>(blob.data()), fdt, blob.size());
@@ -118,6 +130,12 @@ void test_tegra20(const char* path) {
     expect("t20 host1x", find(devs, "nvidia,tegra20-host1x", 0x50000000u) != nullptr, 1);
     expect("t20 gart", find(devs, "nvidia,tegra20-mc-gart", 0x7000f000u) != nullptr, 1);
     expect("t20 car", find(devs, "nvidia,tegra20-car", 0x60006000u) != nullptr, 1);
+    const Dev* ddc = find(devs, "nvidia,tegra20-i2c", 0x7000c400u);
+    expect("t20 ddc i2c", ddc != nullptr, 1);
+    if (ddc) expect("t20 ddc clock", ddc->clock_khz, 100);
+    const Dev* gpio = find(devs, "nvidia,tegra20-gpio", 0x6000d000u);
+    expect("t20 hpd gpio", gpio != nullptr, 1);
+    if (gpio) expect("t20 hpd pin", gpio->mac[0], 13 * 8 + 7);
 }
 
 // Register model: plain memory plus the side effects the HAL relies on
