@@ -16,7 +16,7 @@
 #define FB_PLATFORM_DRIVERS(X) \
     X(kPlatformBcmVc4Disp, probe_bcm_vc4) X(kPlatformSunxiDe2, probe_sunxi_de2) X(kPlatformRkVop, probe_rk_vop) \
     X(kPlatformSunFfb, probe_sun_ffb) X(kPlatformPdmFb, probe_pdm_fb) X(kPlatformValkyrieFb, probe_valkyrie_fb) \
-    X(kPlatformNextFb, probe_next_fb) X(kPlatformX68kFb, probe_x68k_fb) X(kPlatformMagicst2Fb, probe_magicst2_fb) \
+    X(kPlatformNextFb, probe_next_fb) X(kPlatformX68kFb, probe_x68k_fb) X(kPlatformMagicst2Fb, probe_samsung_magicst2) \
     X(kPlatformSgiOdyssey, probe_sgi_vpro) X(kPlatformSgiImpact, probe_sgi_impact) X(kPlatformTegra, probe_nvidia_tegra)
 #endif
 
