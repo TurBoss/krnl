@@ -99,6 +99,7 @@ else ifeq ($(ARCH),arm)
   USER_PIE_AFLAGS := -march=armv6k -marm -mfpu=vfp -mfloat-abi=softfp -mtp=cp15
   USER_LD     := user/user32.ld
   RIVR_TARGET := arm-krnl
+  RIVR_CPU    := armv6
   QEMU        := qemu-system-arm
   # Reaches only start.o, hal.o and boot_mods.o: code built for all ARM platforms must stay ARMv6K-safe
   ifeq ($(PLATFORM),tegra)
@@ -525,6 +526,8 @@ ifeq ($(GUI),1)
 USER_CXXFLAGS += -DKRNL_GUI=1
 endif
 
+# rivr programs for the CPU baseline of the C++ user code
+RIVR_CPU_FLAG := $(if $(RIVR_CPU),--cpu $(RIVR_CPU))
 RIVR_SHELL := $(if $(filter-out 00,$(INTERACTIVE)$(GUI)),$(RIVR_TARGET))
 RIVR_SHELL_FLAGS := $(if $(RIVR_SHELL),-DKRNL_POSIX_SHELL=1)
 
@@ -2103,7 +2106,7 @@ RIVR_RUNTIME_DEPS := rivr/build/rivr $(RIVR_LIBS)
 ifneq ($(RIVR_SHELL),)
 $(USER_DIR)/sh.elf: rivr/tests/tools/sh.rv $(RIVR_RUNTIME_DEPS) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
-	rivr/build/rivr --target $(RIVR_SHELL) -Os $< -o $@
+	rivr/build/rivr --target $(RIVR_SHELL) $(RIVR_CPU_FLAG) -Os $< -o $@
 else
 $(USER_DIR)/sh.elf: $(USER_DIR)/shtest.elf $(USER_DIR)/.interactive_mode
 	cp -f $< $@
@@ -2111,15 +2114,15 @@ endif
 
 $(KRNL_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: user/rivr/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
-	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
+	rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os $< -o $@
 
 $(ALL_TESTS_RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: tests/rivr/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
-	rivr/build/rivr --target $(RIVR_TARGET) -Os $< -o $@
+	rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os $< -o $@
 
 $(RIVR_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_%.elf: rivr/tests/tools/%.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
-	rivr/build/rivr --target $(RIVR_TARGET) -Os $< $(if $(filter awk bc,$*),rivr/lib/math.rv) -o $@
+	rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -Os $< $(if $(filter awk bc,$*),rivr/lib/math.rv) -o $@
 
 # Bus-neutral hardware-monitoring core (provider registry, /dev/hwmon text format)
 HWMON_OBJS := $(USER_DIR)/hwmon_core.o
@@ -2325,7 +2328,7 @@ rivr/build/rivr:
 
 $(USER_DIR)/hello_rivr.elf: user/rivr/hello.rv $(RIVR_RUNTIME_DEPS)
 	@mkdir -p $(dir $@)
-	$(if $(RIVR_TARGET),rivr/build/rivr --target $(RIVR_TARGET) -O2 $< -o $@,rm -f $@ && touch $@)
+	$(if $(RIVR_TARGET),rivr/build/rivr --target $(RIVR_TARGET) $(RIVR_CPU_FLAG) -O2 $< -o $@,rm -f $@ && touch $@)
 
 $(USER_DIR)/ext2-srv.elf: fs/ext2-srv/main.cc user/common/access.h user/common/path_walk.h fs/ext2-srv/journal.h include/fs/jbd2.h user/common/crc32c.h user/common/sort.h user/common/klog.h user/common/lru_cache.h user/common/fs_space.h user/common/mount_args.h user/common/volume.h user/common/read_all.h user/common/open_files.h include/fs/ext2.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/common/vec.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
