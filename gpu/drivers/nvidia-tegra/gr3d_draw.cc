@@ -10,6 +10,7 @@
 #include "common/mem.h"
 #include "drivers/nvidia-tegra/accel2d.h"
 #include "drivers/nvidia-tegra/layout.h"
+#include "drivers/nvidia-tegra/prim_convert.h"
 
 namespace fb::tegra::gr3d {
 
@@ -21,6 +22,12 @@ using abi::PipePrim;
 Gr3d g_gr3d;
 
 namespace {
+
+using prim::Converted;
+using prim::Source;
+using prim::line_prim;
+using prim::tri_prim;
+using prim::unfilled_mode;
 
 constexpr uint32_t f2u(float f) { return __builtin_bit_cast(uint32_t, f); }
 constexpr float fabs(float v) { return v < 0.0f ? -v : v; }
@@ -61,148 +68,6 @@ uint32_t stencil_op(abi::PipeStencilOp o) {
 bool stencil_writes(const P::Stencil& s) {
     using O = abi::PipeStencilOp;
     return s.writemask && (s.fail != O::kKeep || s.zfail != O::kKeep || s.zpass != O::kKeep);
-}
-
-bool tri_prim(PipePrim p) {
-    return p == PipePrim::kTriangles || p == PipePrim::kTriangleStrip || p == PipePrim::kTriangleFan ||
-           p == PipePrim::kQuads || p == PipePrim::kQuadStrip || p == PipePrim::kPolygon;
-}
-bool line_prim(PipePrim p) { return p == PipePrim::kLines || p == PipePrim::kLineLoop || p == PipePrim::kLineStrip; }
-
-// Fill mode of the drawn faces: -1 when front and back differ (grate_draw.c unfilled_mode)
-int unfilled_mode(const P::Raster& rs) {
-    if (rs.cull == abi::PipeCull::kBack) return static_cast<int>(rs.poly_front);
-    if (rs.cull == abi::PipeCull::kFront) return static_cast<int>(rs.poly_back);
-    return rs.poly_front == rs.poly_back ? static_cast<int>(rs.poly_front) : -1;
-}
-
-// ---- index lists ----
-
-uint32_t read_index(const uint8_t* p, uint32_t size, uint32_t i) {
-    if (size == 1) return p[i];
-    if (size == 2) return static_cast<uint32_t>(p[i * 2u] | p[i * 2u + 1u] << 8);
-    return static_cast<uint32_t>(p[i * 4u]) | static_cast<uint32_t>(p[i * 4u + 1u]) << 8 |
-           static_cast<uint32_t>(p[i * 4u + 2u]) << 16 | static_cast<uint32_t>(p[i * 4u + 3u]) << 24;
-}
-
-struct Source {
-    const uint8_t* idx = nullptr; // indexed: the draw's first index
-    uint32_t size = 0;            // 0: vertex first + i
-    uint32_t first = 0;
-    bool restart = false;
-    uint32_t restart_index = ~0u;
-    uint32_t at(uint32_t i) const { return size ? read_index(idx, size, i) : first + i; }
-    bool is_restart(uint32_t i) const { return size && restart && read_index(idx, size, i) == restart_index; }
-};
-
-// Primitives of a segment as outlines (vertex positions in the draw) with the position of the provoking vertex;
-// the outline keeps the orientation of the primitive (GL 2.1 2.6.1, ARB_provoking_vertex table 2.11a)
-template <class F> void outlines(PipePrim p, uint32_t s0, uint32_t n, bool last, F&& f) {
-    uint32_t o[4];
-    switch (p) {
-    case PipePrim::kPoints:
-        for (uint32_t i = 0; i < n; ++i) o[0] = s0 + i, f(o, 1u, 0u);
-        break;
-    case PipePrim::kLines:
-        for (uint32_t i = 0; i + 1u < n; i += 2) o[0] = s0 + i, o[1] = s0 + i + 1u, f(o, 2u, last ? 1u : 0u);
-        break;
-    case PipePrim::kLineStrip: case PipePrim::kLineLoop:
-        for (uint32_t i = 0; i + 1u < n; ++i) o[0] = s0 + i, o[1] = s0 + i + 1u, f(o, 2u, last ? 1u : 0u);
-        if (p == PipePrim::kLineLoop && n > 2) o[0] = s0 + n - 1u, o[1] = s0, f(o, 2u, last ? 1u : 0u);
-        break;
-    case PipePrim::kTriangles:
-        for (uint32_t i = 0; i + 2u < n; i += 3) o[0] = s0 + i, o[1] = s0 + i + 1u, o[2] = s0 + i + 2u, f(o, 3u, last ? 2u : 0u);
-        break;
-    case PipePrim::kTriangleStrip:
-        for (uint32_t i = 0; i + 2u < n; ++i) {
-            const bool odd = i & 1u;
-            o[0] = s0 + i + (odd ? 1u : 0u), o[1] = s0 + i + (odd ? 0u : 1u), o[2] = s0 + i + 2u;
-            f(o, 3u, last ? 2u : odd ? 1u : 0u);
-        }
-        break;
-    case PipePrim::kTriangleFan:
-        for (uint32_t i = 1; i + 1u < n; ++i) o[0] = s0, o[1] = s0 + i, o[2] = s0 + i + 1u, f(o, 3u, last ? 2u : 1u);
-        break;
-    case PipePrim::kQuads:
-        for (uint32_t i = 0; i + 3u < n; i += 4)
-            o[0] = s0 + i, o[1] = s0 + i + 1u, o[2] = s0 + i + 2u, o[3] = s0 + i + 3u, f(o, 4u, last ? 3u : 0u);
-        break;
-    case PipePrim::kQuadStrip:
-        for (uint32_t i = 0; i + 3u < n; i += 2)
-            o[0] = s0 + i, o[1] = s0 + i + 1u, o[2] = s0 + i + 3u, o[3] = s0 + i + 2u, f(o, 4u, last ? 2u : 0u);
-        break;
-    default: break;
-    }
-}
-
-// Converted draw: a list of points, lines or triangles in indices relative to `base`
-struct Converted {
-    gpu::Vec<uint32_t> idx;
-    uint32_t prim = kPrimTriangles;
-};
-
-bool convert(const Source& src, PipePrim p, uint32_t count, bool last, int fill, const P::EdgeFlags* edge,
-             const Driver& drv, Converted& out) {
-    out.idx.clear();
-    const bool polygon = p == PipePrim::kPolygon;
-    const bool tris = tri_prim(p);
-    out.prim = !tris ? (p == PipePrim::kPoints ? kPrimPoints : kPrimLines)
-                     : fill == static_cast<int>(abi::PipePolyMode::kPoint) ? kPrimPoints
-                     : fill == static_cast<int>(abi::PipePolyMode::kLine)  ? kPrimLines : kPrimTriangles;
-    bool ok = true;
-    auto vert = [&](uint32_t pos) { ok &= out.idx.push(src.at(pos)); };
-    auto flag = [&](uint32_t pos) {
-        if (!edge || !edge->on) return true;
-        return drv.cpu(edge->mem.vram)[uint64_t{src.at(pos)} * edge->stride] != 0;
-    };
-    auto emit = [&](const uint32_t* o, uint32_t n, uint32_t pv) {
-        if (!tris || out.prim == kPrimTriangles) {
-            if (n <= 3) {
-                for (uint32_t k = 0; k < n; ++k) vert(o[k]);
-                return;
-            }
-            // fan around the provoking vertex at the end (last) or the start (first)
-            uint32_t r[4];
-            for (uint32_t k = 0; k < n; ++k) r[k] = o[(pv + (last ? 1u : 0u) + k) % n];
-            for (uint32_t k = 1; k + 1u < n; ++k) {
-                if (last) vert(r[k - 1u]), vert(r[k]), vert(r[n - 1u]);
-                else vert(r[0]), vert(r[k]), vert(r[k + 1u]);
-            }
-            return;
-        }
-        for (uint32_t k = 0; k < n; ++k) {
-            if (!flag(o[k])) continue;
-            vert(o[k]);
-            if (out.prim == kPrimLines) vert(o[(k + 1u) % n]);
-        }
-    };
-    uint32_t s0 = 0;
-    for (uint32_t i = 0; i <= count && ok; ++i) {
-        if (i < count && !src.is_restart(i)) continue;
-        const uint32_t n = i - s0;
-        if (polygon) {
-            // a polygon: one outline, provoking vertex first in both conventions
-            gpu::Vec<uint32_t> o;
-            for (uint32_t k = 0; k < n && ok; ++k) ok &= o.push(s0 + k);
-            if (ok && n >= 3) {
-                if (out.prim == kPrimTriangles)
-                    for (uint32_t k = 1; k + 1u < n; ++k) {
-                        if (last) vert(o[k]), vert(o[k + 1u]), vert(o[0]);
-                        else vert(o[0]), vert(o[k]), vert(o[k + 1u]);
-                    }
-                else
-                    for (uint32_t k = 0; k < n; ++k) {
-                        if (!flag(o[k])) continue;
-                        vert(o[k]);
-                        if (out.prim == kPrimLines) vert(o[(k + 1u) % n]);
-                    }
-            }
-        } else {
-            outlines(p, s0, n, last, emit);
-        }
-        s0 = i + 1u;
-    }
-    return ok;
 }
 
 // A piece the hardware draws in one DRAW_PRIMITIVES
@@ -277,7 +142,6 @@ struct DrawCtx {
     uint32_t units = 0;
     uint32_t base_instance = 0;
 };
-
 
 bool depth_test(const DrawCtx& c) { return c.has_depth && c.st->ds.depth_test; }
 bool stencil_test(const DrawCtx& c) { return c.has_stencil && c.st->ds.stencil; }
@@ -939,9 +803,11 @@ bool draw(Gr3d& g, P::State& st, const P::Draw& d, const char** why) {
     uint32_t total = d.count;
     int64_t voff = src.size ? d.base_vertex : d.first;
     if (conv) {
-        if (!convert(src, d.prim, d.count, last, c.unfilled ? fill : 0, &st.edge, *g.drv, cv)) return *why = "out of memory", false;
+        const uint8_t* edge = st.edge.on ? g.drv->cpu(st.edge.mem.vram) : nullptr;
+        if (!prim::convert(src, d.prim, d.count, last, c.unfilled ? fill : 0, edge, st.edge.stride, cv))
+            return *why = "out of memory", false;
         if (cv.idx.empty()) return true;
-        prim = cv.prim, total = static_cast<uint32_t>(cv.idx.size());
+        prim = hw_prim(cv.prim), total = static_cast<uint32_t>(cv.idx.size());
         const uint32_t lo = src.size ? min : d.first;
         uint32_t hi = 0;
         for (size_t i = 0; i < cv.idx.size(); ++i) hi = cv.idx[i] > hi ? cv.idx[i] : hi;
