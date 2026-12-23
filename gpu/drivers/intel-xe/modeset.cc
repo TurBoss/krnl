@@ -337,7 +337,8 @@ void modeset_off(Device& d) {
     d.rmw(kTransConf, kTransConfEnable, 0);
     (void)d.wait(kTransConf, kTransConfState, 0, 100000);
     d.rmw(trans_ddi_func_ctl(kTrans), kTransDdiEnable | kTransDdiPortMask | kTransDdiModeMask, 0);
-    for (const PortInfo& p : kPorts) {
+    for (uint32_t i = 0; i < ds.nports; ++i) {
+        const PortInfo& p = ds.ports[i];
         if (!(d.rd(ddi_buf_ctl(p.port)) & kDdiBufEnable)) continue;
         d.rmw(ddi_buf_ctl(p.port), kDdiBufEnable, 0);
         d.rmw(dp_tp_ctl(kTrans), kDpTpEnable, 0);

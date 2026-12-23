@@ -7,32 +7,66 @@
 #include "xe.h"
 #include "regs.h"
 #include "drivers/common/mode.h"
+#include "core/mem.h"
 
 namespace fb::xe {
 
 using modes::ModeTiming;
 
-// DG1 ports A, B, TC1 (= D) and TC2 (= E); all four PHYs are combo PHYs (intel_display_device.c:1047-1057).
+enum class PhyKind : uint8_t { kCombo, kC10, kC20 };
+
+// One DDI with its PHY, AUX channel and DDC pin.
 struct PortInfo {
     uint8_t port;  // PORT_* enum value: register index of DDI_BUF_CTL, AUX, TRANS_DDI_FUNC_CTL port select
-    uint8_t phy;   // combo PHY A..D
-    uint8_t pll0;  // first of the two DPLLs the PHY may use (intel_dpll_mgr.c:3386-3395)
-    uint8_t ddc;   // GMBUS pin, phy + 1 (intel_hdmi.c:2942-2945)
-    uint8_t hpd;   // SDE hotplug pin index (hpd_sde_dg1)
+    uint8_t phy;   // PHY A.. (combo PHY on DG1)
+    uint8_t pll0;  // DG1: first of the two DPLLs the PHY may use (intel_dpll_mgr.c:3386-3395)
+    uint8_t ddc;   // GMBUS pin
+    uint8_t hpd;   // SDE hotplug pin index
     char name;
+    PhyKind kind = PhyKind::kCombo;
+    uint8_t tc = 0xff;    // Type-C port index, 0xff for a dedicated PHY
+    uint32_t aux = 0;     // AUX_CH_CTL register, the five data registers follow
 };
+// DG1 ports A, B, TC1 (= D) and TC2 (= E); all four PHYs are combo PHYs (intel_display_device.c:1047-1057), the DDC pin
+// is phy + 1 (intel_hdmi.c:2942-2945), the AUX channel follows the port.
 inline constexpr PortInfo kPorts[] = {
-    {0, 0, 0, 1, 0, 'A'},
-    {1, 1, 0, 2, 1, 'B'},
-    {3, 2, 2, 3, 2, 'D'},
-    {4, 3, 2, 4, 3, 'E'},
+    {0, 0, 0, 1, 0, 'A', PhyKind::kCombo, 0xff, 0x64010},
+    {1, 1, 0, 2, 1, 'B', PhyKind::kCombo, 0xff, 0x64110},
+    {3, 2, 2, 3, 2, 'D', PhyKind::kCombo, 0xff, 0x64310},
+    {4, 3, 2, 4, 3, 'E', PhyKind::kCombo, 0xff, 0x64410},
 };
-inline constexpr uint32_t kNumPorts = sizeof(kPorts) / sizeof(kPorts[0]);
+// Display 14 (MTL): C10 PHYs on A and B, C20 PHYs on TC1..TC4 (intel_cx0_phy.c intel_encoder_is_c10phy). DDC pins
+// GMBUS_PIN_1_BXT + port and GMBUS_PIN_9_TC1_ICP + tc (intel_hdmi.c icl_encoder_to_ddc_pin), AUX channels at
+// XELPDP_DP_AUX_CH_CTL (intel_dp_aux_regs.h:35-45).
+inline constexpr PortInfo kMtlPorts[] = {
+    {0, 0, 0, 1, 0, 'A', PhyKind::kC10, 0xff, 0x64010},
+    {1, 1, 0, 2, 1, 'B', PhyKind::kC10, 0xff, 0x64110},
+    {3, 2, 0, 9, 4, 'D', PhyKind::kC20, 0, 0x16f210},
+    {4, 3, 0, 10, 5, 'E', PhyKind::kC20, 1, 0x16f410},
+    {5, 4, 0, 11, 6, 'F', PhyKind::kC20, 2, 0x16f610},
+    {6, 5, 0, 12, 7, 'G', PhyKind::kC20, 3, 0x16f810},
+};
 
 enum class OutType : uint8_t { kNone, kHdmi, kDvi, kDp };
 
 struct PllState {
     uint32_t cfgcr0 = 0, cfgcr1 = 0;
+};
+
+// Display 14 port PLL: C10 register bytes or C20 SRAM words plus the vendor rate fields (intel_cx0_phy.c)
+struct Cx0Pll {
+    bool c10 = true, dp = true;
+    uint32_t port_clock = 0, lanes = 0;
+    uint8_t c10_pll[20]{}, c10_cmn = 0, c10_tx = 0;
+    uint16_t c20_tx[3]{}, c20_cmn[4]{}, c20_mpll[11]{};
+    bool c20_mpllb = false;
+    uint8_t serdes_rate = 0, hdmi_rate = 0, custom_width = 0;
+};
+
+// XELPDP_INITIATE_PMDEMAND_REQUEST fields (intel_pmdemand.c intel_pmdemand_params)
+struct Pmdemand {
+    uint32_t qclk_gv_bw = 0, voltage = 0, qclk_gv_index = 0, phys = 0, pipes = 0, dbufs = 0;
+    uint32_t cdclk_mhz = 0, ddiclk_mhz = 0, scalers = 0, plls = 0;
 };
 
 struct DpLink {
@@ -69,11 +103,43 @@ struct PlaneFb {
     bool tiled_y = false;
 };
 
+// Output per port of the device's port table, allocated once at display init.
+class Outputs {
+public:
+    Outputs() = default;
+    Outputs(const Outputs&) = delete;
+    Outputs& operator=(const Outputs&) = delete;
+    ~Outputs() {
+        for (uint32_t i = 0; i < n_; ++i) p_[i].~Output();
+        usr::free(p_);
+    }
+    bool init(uint32_t n) {
+        p_ = static_cast<Output*>(usr::malloc(n * sizeof(Output)));
+        if (!p_) return false;
+        for (uint32_t i = 0; i < n; ++i) new (&p_[i]) Output();
+        n_ = n;
+        return true;
+    }
+    uint32_t size() const { return n_; }
+    Output& operator[](uint32_t i) { return p_[i]; }
+
+private:
+    Output* p_ = nullptr;
+    uint32_t n_ = 0;
+};
+
 struct Display {
     uint32_t ref_khz = 0;      // CDCLK / DPLL reference (DSSM)
     uint32_t cdclk_khz = 0, cdclk_vco = 0, voltage = 0;
+    uint16_t cdclk_waveform = 0; // display 14 CDCLK squash waveform, 0 = squasher off
     bool core_ok = false;
-    Output outputs[kNumPorts]; // per kPorts entry, type kNone if nothing answered
+    const PortInfo* ports = kPorts;
+    uint32_t nports = sizeof(kPorts) / sizeof(kPorts[0]);
+    Outputs outputs;           // per ports entry, type kNone if nothing answered
+    Pmdemand pmd;              // display 14: parameters of the last PM demand request
+    uint8_t dram_type = 0, dram_channels = 0; // display 14 MEM_SS_INFO
+    uint32_t dbuf_slices = 0;  // display 14 powered DBUF slices
+    Cx0Pll cx0;                // display 14 PLL state of the active port
     Output* active = nullptr;
     uint32_t pll = 0;          // DPLL id driving the active port
     PllState pll_state;
@@ -102,11 +168,20 @@ void ddi_clock_disable(Device& d, uint32_t phy);
 
 // disp_core.cc
 bool display_core_init(Device& d);
+void dc_states_off(Device& d);
 bool power_well_enable(Device& d, uint32_t ctl, uint32_t idx, uint32_t fuse_pg);
 void power_well_disable(Device& d, uint32_t ctl, uint32_t idx);
 bool cdclk_set(Device& d, uint32_t min_khz);
 uint32_t cdclk_for_pixclk(uint32_t pixel_khz);
 void combo_phy_init(Device& d);
+
+// disp14.cc: display version 14 core
+bool display_core_init_14(Device& d);
+bool cdclk_set_14(Device& d, uint32_t min_khz);
+Pmdemand pmdemand_for(Device& d, uint32_t pipes, uint32_t port_clock, bool dedicated_phy);
+bool pmdemand_program(Device& d, const Pmdemand& next, bool pre);
+void aux_power_14(Device& d, const PortInfo& p, bool on);
+void wm_read_latency_14(Device& d);
 
 // ddi.cc
 void combo_phy_set_levels(Device& d, const PortInfo& p, OutType t, uint32_t port_clock, uint32_t lanes,

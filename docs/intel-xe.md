@@ -923,7 +923,10 @@ and writes `xe_tables.h`, which records its source file:line and the Intel MIT n
   also Meteor Lake), `mtl_rcs_offsets` and Xe2 `xe2_{rcs,bcs,xcs}_offsets`;
 - the i915 register and bit macros of the workarounds, plus `kMcrRegs`, the ones defined with `MCR_REG`.
 - the display 14 C10 and C20 PHY PLL states (`mtl_c10_{dp,edp,hdmi}_tables`, `mtl_c20_{dp,hdmi}_tables`), each
-  state with its own file:line.
+  state with its own file:line;
+- display 14: `mtl_cdclk_table` (ratio and squash waveform), the C10/C20 buffer translations
+  (`_mtl_c10_trans_dp14`, `_mtl_c20_trans_dp14`, `_mtl_c20_trans_hdmi` with their HDMI default entries),
+  `tgl_buddy_page_masks` and the `enum intel_dram_type` values it uses.
 
 Rebuild it with:
 
@@ -1097,8 +1100,25 @@ the notes say.
   shared and select on `gfx >= 1250`. Only `MEM_COPY` stays Xe2-only. On Gfx12.5 the surface alignment is
   HALIGN 128 and VALIGN 4.
 - **Display.** Display 14 has no modeset yet. As on BMG, the driver adopts the UEFI GOP framebuffer when it lies
-  in BAR2 and the firmware's GGTT entries map it; otherwise it runs headless. GGTT offset 0 is accepted for the
-  firmware plane.
+  in BAR2 and the firmware's GGTT entries map it; otherwise it runs headless. A firmware plane at GGTT offset 0 is
+  not adopted. The core bring-up (`disp14.cc`) runs when no firmware plane is adopted:
+  - `icl_display_core_init()` for version 14: DC states off, Wa_14011294188, PCH and PICA reset handshake, PW1,
+    the PHY PG1 latches released, CDCLK, DBUF, BW buddy, then PW2 and PW_A..PW_D (POWER_DOMAIN_INIT) with the
+    Wa_22021048059 DSS clock gating. There is no pcode: CDCLK changes do not use the mailbox.
+  - CDCLK from `mtl_cdclk_table`: the PLL ratio changes by crawl (`BXT_DE_PLL_FREQ_REQ`) while it runs, the
+    squash waveform in `CDCLK_SQUASH_CTL` sets the lower frequencies. A change of both goes through the midpoint
+    of `cdclk_compute_crawl_and_squash_midpoint()`. A firmware setup that is no table entry is reprogrammed
+    from scratch, as `bxt_sanitize_cdclk()` does.
+  - PM demand (`XELPDP_INITIATE_PMDEMAND_REQUEST`) tells the Punit voltage index, CDCLK, DDI clock, pipes, DBUF
+    slices, PHYs and PLLs. Before a change it gets the larger of the old and new values, after it the new
+    ones; the request is polled until the Punit clears REQ_ENABLE. QCLK GV bandwidth is all ones, which turns
+    pcode SAGV off, as i915 does when SAGV cannot be enabled.
+  - The BW buddy page mask comes from `MTL_MEM_SS_INFO_GLOBAL` (DRAM type and channels) and
+    `tgl_buddy_page_masks`; watermark latencies come from `MTL_LATENCY_LP0_LP1`..`LP4_LP5` (six levels) and the
+    SAGV block time from `MTL_LATENCY_SAGV`.
+  - Ports: A and B have C10 PHYs, TC1..TC4 C20 PHYs (`kMtlPorts`). The AUX channels of the Type-C ports are at
+    `0x16f210 + 0x200 * n`. AUX power is the request bit 19 in `AUX_CH_CTL`; it stays set in every transfer, and
+    its status cannot be polled, so the driver waits 600 us.
 - **EU (Xe-LPG).** No PRM covers it. Mesa (`MTL_CONFIG`, `arl_h`) has Xe-LPG as Gfx12.5 with doubles
   (`has_64bit_float_via_math_pipe`), without BF16 and DPAS. Arrow Lake H (12.74, Xe-LPG+) adds BF16 and DPAS
   back.
@@ -1130,7 +1150,7 @@ the notes say.
 - **Not done.** The following parts are missing:
   - 3D on Gfx12.5: gpu-srv reports `3d sw`;
   - GT frequency: the RP registers moved, so the firmware default stays;
-  - display 14 modeset (C10/C20 PHY PLL tables);
+  - display 14 modeset: CX0 message bus, C10/C20 PLL programming, DDI and transcoder, Type-C ports;
   - HuC and GSC.
 
 ## Hardware status

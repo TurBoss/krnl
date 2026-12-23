@@ -86,6 +86,27 @@ inline constexpr uint32_t kMbusAboxMask = 3u << 20 | 0xfu << 16 | 0x1fu << 8 | 0
 inline constexpr uint32_t kMbusAboxValue = 1u << 20 | 1u << 16 | 16u << 8 | 16u; // icl_mbus_init()
 inline constexpr uint32_t kBwBuddy1Ctl = 0x45140, kBwBuddy2Ctl = 0x45150, kBwBuddyDisable = bit(31);
 
+// ---- Display 14 core (intel_display_regs.h, skl_watermark_regs.h) ----
+inline constexpr uint32_t kHoldPhyLatches = bit(21) | bit(20);                    // DC_STATE_EN :3075-3076
+inline constexpr uint32_t kResetPicaHandshake = bit(6);                           // NDE_RSTWRN_OPT :1736
+inline constexpr uint32_t kSouthDspclkGateD = 0xc2020, kPchDpmgunitGateDis = bit(15); // :3135-3139, Wa_14011294188
+inline constexpr uint32_t kChickenDcpr3 = 0x46438, kDmdRspTimeoutDisable = bit(19); // :1745-1746, Wa_14016740474
+inline constexpr uint32_t kPwIdxPipeA = 5;                                        // XELPD_PW_CTL_IDX_PW_A..D :2400-2403
+inline constexpr uint32_t kClkgateDisDssdsc = 0x46548;                            // :2459-2463, Wa_22021048059
+constexpr uint32_t dss_pipe_gating_dis(uint32_t pipe) { return bit(25 + 2 * pipe); }
+inline constexpr uint32_t kCdclkSquashCtl = 0x46008, kSquashEnable = bit(31), kSquashWindow16 = 0xfu << 24; // :2793-2799
+inline constexpr uint32_t kDePllFreqReq = bit(23), kDePllFreqReqAck = bit(22);  // :3065-3066
+inline constexpr uint32_t kCd2xDivMask = 3u << 22;
+inline constexpr uint32_t kPmdemandReq0 = 0x45230, kPmdemandReq1 = 0x45234, kPmdemandReqEnable = bit(31); // :1603-1616
+inline constexpr uint32_t kDcprStatus1 = 0x46440, kPmdemandInflight = bit(26);   // :1618-1619
+constexpr uint32_t dbuf_ctl(uint32_t slice) {                                    // skl_watermark_regs.h:56-64
+    return slice == 0 ? 0x45008 : slice == 1 ? 0x44fe8 : 0x44300 + (slice - 2) * 4;
+}
+constexpr uint32_t bw_buddy_ctl(uint32_t abox) { return 0x45130 + abox * 0x10; } // :1720-1733
+constexpr uint32_t bw_buddy_page_mask(uint32_t abox) { return 0x45134 + abox * 0x10; }
+inline constexpr uint32_t kMemSsInfoGlobal = 0x45700;                             // :3230-3234
+inline constexpr uint32_t kMtlLatency[] = {0x45780, 0x45784, 0x45788}, kMtlLatencySagv = 0x4578c; // skl_watermark_regs.h:74-81
+
 // ---- Combo PHY (intel_combo_phy_regs.h:11-155, intel_display_regs.h:3173-3180) ----
 constexpr uint32_t combo_phy_base(uint32_t phy) {
     return phy == 0 ? 0x162000 : phy == 1 ? 0x6c000 : phy == 2 ? 0x160000 : 0x161000;
@@ -133,8 +154,8 @@ constexpr uint32_t trans_link_n1(uint32_t t) { return 0x60044 + t * 0x1000; }
 inline constexpr uint32_t kTuSizeShift = 25;
 
 // ---- DP AUX (intel_dp_aux_regs.h:24-87) ----
-constexpr uint32_t dp_aux_ch_ctl(uint32_t ch) { return 0x64010 + ch * 0x100; }
-constexpr uint32_t dp_aux_ch_data(uint32_t ch, uint32_t i) { return 0x64014 + ch * 0x100 + i * 4; }
+constexpr uint32_t aux_ch_data(uint32_t ctl, uint32_t i) { return ctl + 4 + i * 4; }
+inline constexpr uint32_t kAuxXelpdpPowerRequest = bit(19), kAuxXelpdpPowerStatus = bit(18); // :60-61
 inline constexpr uint32_t kAuxSendBusy = bit(31), kAuxDone = bit(30), kAuxTimeOutError = bit(28);
 inline constexpr uint32_t kAuxTimeOutMax = 3u << 26, kAuxReceiveError = bit(25), kAuxSizeShift = 20, kAuxSizeMask = 0x1fu << 20;
 inline constexpr uint32_t kAuxFwSyncShift = 5;

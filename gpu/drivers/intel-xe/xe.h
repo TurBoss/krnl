@@ -59,6 +59,7 @@ struct Device {
     uint8_t gfx_step = 0; // GMD_ID stepping: 0-3 A0-A3, 4 B0, ...
     uint16_t media = 0;   // IP version x100 of the standalone media GT, 0 without one
     uint16_t disp_ip = 0; // display IP version x100 where GMD_ID reports it
+    uint8_t disp_step = 0; // display GMD_ID stepping, encoded as gfx_step
     uint32_t dss = 0, eus = 0; // enabled DSS (Xe cores) and EUs per DSS from the fuses
     uint32_t vdbox = 0, vebox = 0; // enabled media engines of the media GT
     uint32_t uc_mocs = 1;          // MOCS index of the uncached entry, for commands and the CCTL defaults

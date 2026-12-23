@@ -48,17 +48,18 @@ uint32_t dp_level(uint8_t vs, uint8_t pe) {
 
 uint32_t phy_reg(const PortInfo& p, uint32_t off) { return combo_phy_base(p.phy) + off; }
 
-bool aux_send(Device& d, uint32_t ch, const uint8_t* tx, uint32_t tx_len, uint8_t* rx, uint32_t& rx_len) {
-    const uint32_t ctl = dp_aux_ch_ctl(ch);
+// ctl is the AUX_CH_CTL register; display 14 keeps the AUX power request set in every write (intel_dp_aux.c:240-245).
+bool aux_send(Device& d, uint32_t ctl, const uint8_t* tx, uint32_t tx_len, uint8_t* rx, uint32_t& rx_len) {
     if (!d.wait(ctl, kAuxSendBusy, 0, 10000)) return false;
     for (uint32_t i = 0; i < 5; ++i) {
         uint32_t w = 0;
         for (uint32_t b = 0; b < 4; ++b) w = w << 8 | (i * 4 + b < tx_len ? tx[i * 4 + b] : 0);
-        if (i * 4 < tx_len) d.wr(dp_aux_ch_data(ch, i), w);
+        if (i * 4 < tx_len) d.wr(aux_ch_data(ctl, i), w);
     }
     // skl_get_aux_send_ctl(): fast wake sync 18 and sync 32 pulses (intel_dp_aux.c:153-235)
     const uint32_t send = kAuxSendBusy | kAuxDone | bit(29) | kAuxTimeOutError | kAuxTimeOutMax | kAuxReceiveError |
-                          tx_len << kAuxSizeShift | (18 - 1) << kAuxFwSyncShift | (32 - 1);
+                          tx_len << kAuxSizeShift | (18 - 1) << kAuxFwSyncShift | (32 - 1) |
+                          (d.mtl ? kAuxXelpdpPowerRequest : 0);
     uint32_t st = 0;
     for (uint32_t attempt = 0; attempt < 5; ++attempt) {
         d.wr(ctl, send);
@@ -77,7 +78,7 @@ bool aux_send(Device& d, uint32_t ch, const uint8_t* tx, uint32_t tx_len, uint8_
     if (n == 0 || n > 20) return false;
     rx_len = n < rx_len ? n : rx_len;
     for (uint32_t i = 0; i < rx_len; i += 4) {
-        const uint32_t w = d.rd(dp_aux_ch_data(ch, i / 4));
+        const uint32_t w = d.rd(aux_ch_data(ctl, i / 4));
         for (uint32_t b = 0; b < 4 && i + b < rx_len; ++b) rx[i + b] = static_cast<uint8_t>(w >> (24 - 8 * b));
     }
     return true;
@@ -205,14 +206,18 @@ void hpd_init(Device& d) {
     d.rmw(kSouthChicken1, 0, kInvertDdiAtoDHpd);
     d.wr(kShpdFilterCnt, kShpdFilter250);
     uint32_t clr = 0, set = 0;
-    for (const PortInfo& p : kPorts) clr |= 0xfu << (p.hpd * 4), set |= shotplug_ddi_enable(p.hpd);
+    const Display& ds = disp(d);
+    for (uint32_t i = 0; i < ds.nports; ++i) {
+        const PortInfo& p = ds.ports[i];
+        clr |= 0xfu << (p.hpd * 4), set |= shotplug_ddi_enable(p.hpd);
+    }
     d.rmw(kShotplugCtlDdi, clr, set);
 }
 
 bool hpd_connected(Device& d, const PortInfo& p) { return (d.rd(kSdeIsr) & sde_ddi_hotplug(p.hpd)) != 0; }
 
 bool aux_xfer(Device& d, const PortInfo& p, const uint8_t* tx, uint32_t tx_len, uint8_t* rx, uint32_t& rx_len) {
-    return aux_send(d, p.port, tx, tx_len, rx, rx_len);
+    return aux_send(d, p.aux, tx, tx_len, rx, rx_len);
 }
 
 bool dpcd_read(Device& d, const PortInfo& p, uint32_t addr, uint8_t* buf, uint32_t len) {

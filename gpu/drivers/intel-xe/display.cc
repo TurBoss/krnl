@@ -64,13 +64,13 @@ bool pick_mode(const Output& o, uint32_t w, uint32_t h, ModeTiming& m) {
 Output* detect_output(Device& d) {
     Display& ds = disp(d);
     Output* use = nullptr;
-    for (uint32_t i = 0; i < kNumPorts; ++i) {
+    for (uint32_t i = 0; i < ds.outputs.size(); ++i) {
         Output& o = ds.outputs[i];
         o = {};
-        o.port = &kPorts[i];
-        const bool hpd = hpd_connected(d, kPorts[i]);
+        o.port = &ds.ports[i];
+        const bool hpd = hpd_connected(d, ds.ports[i]);
         if (!detect_dp(d, o) && !detect_tmds(d, o)) {
-            if (hpd) d.log("display: HPD set but no DDC/AUX answer on port ", kPorts[i].port);
+            if (hpd) d.log("display: HPD set but no DDC/AUX answer on port ", ds.ports[i].port);
             continue;
         }
         if (!use || (!use->edid.valid && o.edid.valid)) use = &o;
@@ -154,6 +154,14 @@ bool display_init(Device& d) {
     if (d.bmg || d.mtl) { // Xe2 and display 14 differ from DG1; use the firmware framebuffer or stay headless
         d.disp = gpu::make<Display>();
         if (!d.disp) return d.fail("display: out of memory");
+        Display& ds = disp(d);
+        if (d.mtl) ds.ports = kMtlPorts, ds.nports = sizeof(kMtlPorts) / sizeof(kMtlPorts[0]);
+        if (!ds.outputs.init(ds.nports)) return d.fail("display: out of memory");
+        // display 14 core bring-up while headless; the firmware plane keeps the firmware's setup until modeset exists
+        if (d.mtl && !d.gop_fb) {
+            if (!display_core_init_14(d)) return false;
+            wm_read_latency_14(d);
+        }
         if (d.gop_fb) {
             FbDev& b = d.base;
             b.width = d.gop_w, b.height = d.gop_h, b.pitch = d.gop_pitch, b.bpp = 32;
@@ -172,6 +180,7 @@ bool display_init(Device& d) {
     d.disp = gpu::make<Display>();
     if (!d.disp) return d.fail("display: out of memory");
     Display& ds = disp(d);
+    if (!ds.outputs.init(ds.nports)) return d.fail("display: out of memory");
     if (!display_core_init(d)) return false;
     wm_read_latency(d);
     hpd_init(d);
