@@ -28,6 +28,12 @@ public:
 
     pm4::Writer& cmd() { return w_; }
     bool empty() const { return words_.size() == 0; }
+    // Drops what was recorded after mark(), for operations that fail halfway
+    size_t mark() const { return words_.size(); }
+    void rollback(size_t m) {
+        if (m < words_.size()) (void)words_.resize(m);
+        w_.ok = true;
+    }
     // Submits the recorded packets; true when there were none
     bool flush();
     // Token of the work submitted so far (flushing first), 0 when there is none; tokens grow monotonically

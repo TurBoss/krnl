@@ -25,6 +25,7 @@
 #include "drivers/qcom-adreno/prog.h"
 #include "drivers/qcom-adreno/surf.h"
 #include "drivers/qcom-adreno/queue.h"
+#include "drivers/qcom-adreno/hooks.h"
 #include "drivers/qcom-adreno/desc.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
@@ -176,7 +177,7 @@ struct Model {
     bool cp_stalled = false, cp_bad = false;
     std::vector<uint32_t> me_init;
     std::vector<uint32_t> ops; // type 7 opcodes in ring order
-    uint32_t ibs_run = 0, secure_off = 0, fence_irqs = 0;
+    uint32_t ibs_run = 0, secure_off = 0, fence_irqs = 0, blits = 0;
     struct Exec {
         uint32_t groups[3];
         uint64_t base;
@@ -510,6 +511,10 @@ struct Model {
                         break;
                     case pm4::kSetMarker:
                     case pm4::kResetContextState:
+                        break;
+                    case pm4::kBlit:
+                        if (n != 1 || ring || a(0) != pm4::kBlitOpScale) return cp_fail("BLIT"), false;
+                        ++blits;
                         break;
                     default:
                         return cp_fail("unknown opcode"), false;
@@ -2642,6 +2647,123 @@ static void test_queue() {
     CHECK_EQ(m.phys.live, 0u);
 }
 
+static void test_hooks() {
+    using P = abi::PipeFmt;
+    GpuRig rig;
+    Model& m = rig.m;
+    const ChipInfo& chip = *find_chip(0x43050a01);
+    DmaBuf vram{};
+    CHECK(m.phys.alloc(4u << 20, vram));
+    {
+        Gpu g(chip, m.p);
+        CHECK(g.init() && g.start());
+        Driver drv;
+        CHECK(drv.init(g, chip, m.p, vram.pa, 4u << 20, 64u << 20));
+        fb::FbDev d;
+        d.pixels = reinterpret_cast<volatile uint32_t*>(vram.cpu);
+        d.vram_bytes = 4u << 20;
+        d.sys_limit = 16u << 20;
+        drv.hook(d);
+        CHECK(d.hw_fence && d.hw_wait_idle && d.pipe_tex_write && d.pipe_clear && d.hw_sys_map);
+        CHECK_EQ(d.sys_reach, 64ull << 20);
+
+        // System memory past the display memory
+        uint64_t off = 0;
+        uint8_t* cpu = nullptr;
+        CHECK(d.hw_sys_take(&d, 10000, off, cpu));
+        CHECK(off > (4u << 20) && d.sys_used == 12288);
+        CHECK(d.hw_sys_cpu(&d, off + 8, 16) == cpu + 8);
+        CHECK(d.hw_sys_cpu(&d, 100, 16) == vram.cpu + 100);
+        CHECK(!d.hw_sys_cpu(&d, (4u << 20) - 8, 16));
+        d.hw_sys_give(&d, off);
+        CHECK_EQ(d.sys_used, 0u);
+        CHECK(!d.hw_sys_take(&d, 17u << 20, off, cpu));
+
+        // Writes go through staging memory and the 2D engine, ordered by fences
+        const uint8_t data[100] = {1, 2, 3, 4, 5};
+        CHECK(d.pipe_write(&d, 0x1003, data, sizeof data));
+        const uint64_t t = d.hw_fence(&d);
+        CHECK_EQ(m.blits, 1u);
+        CHECK(t != 0);
+        CHECK(d.hw_fence_passed(&d, t));
+        CHECK(!m.cp_bad);
+        CHECK(d.pipe_copy(&d, 0x2000, 0x1000, 0x4000));
+        d.hw_wait_idle(&d);
+        CHECK(!m.cp_bad);
+
+        // Driver layouts: tiled colour; compressed and Z24S8 stay linear for now
+        gpu::pipe::Texture tx;
+        tx.fmt = P::kR8G8B8A8Unorm, tx.width = tx.height = 64, tx.mem = {0x100000, 0};
+        surf::Planes pl;
+        CHECK(surf::planes(surf::shape(tx), pl));
+        CHECK_EQ(d.pipe_tex_size(&d, tx), pl.size);
+        tx.mem.size = pl.size;
+        gpu::pipe::Texture bc = tx;
+        bc.fmt = P::kBc1Unorm;
+        CHECK_EQ(d.pipe_tex_size(&d, bc), 0u);
+        bc.fmt = P::kZ24UnormS8Uint;
+        CHECK_EQ(d.pipe_tex_size(&d, bc), 0u);
+        std::vector<uint32_t> px(16 * 8, 0x11223344u);
+        CHECK(d.pipe_tex_write(&d, tx, 0, 0, 8, 8, 16, 8, px.data()));
+        std::vector<uint32_t> back(16 * 8, 0xffffffffu);
+        CHECK(d.pipe_tex_read(&d, tx, 0, 0, 8, 8, 16, 8, back.data()));
+        CHECK(!m.cp_bad);
+        CHECK(!d.pipe_tex_write(&d, tx, 0, 0, 60, 60, 8, 8, px.data())); // outside the level
+        // Z32F_S8 uploads into both planes
+        gpu::pipe::Texture zt;
+        zt.fmt = P::kZ32FloatS8X24Uint, zt.width = 32, zt.height = 16, zt.mem = {0x200000, 0};
+        CHECK(d.pipe_tex_size(&d, zt) > 0);
+        std::vector<uint8_t> zd(8 * 4 * 4, 0x5a);
+        const uint32_t b0 = m.blits;
+        CHECK(d.pipe_tex_write(&d, zt, 0, 0, 0, 0, 4, 4, zd.data()));
+        d.hw_flush(&d);
+        CHECK_EQ(m.blits, b0 + 2);
+
+        // Clears of the bound targets; masked ones are refused with a reason
+        gpu::pipe::State st;
+        st.ncolor = 1;
+        st.color[0].fmt = P::kR8G8B8A8Unorm, st.color[0].mem = tx.mem, st.color[0].tex_width = 64;
+        st.color[0].tex_height = 64, st.color[0].width = 64, st.color[0].height = 64;
+        st.zs.fmt = P::kZ32FloatS8X24Uint, st.zs.mem = zt.mem, st.zs.tex_width = 32, st.zs.tex_height = 16;
+        st.ds.depth_write = true;
+        gpu::pipe::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil;
+        c.color[0] = 1.0f, c.depth = 0.5f, c.stencil = 3;
+        const uint32_t b1 = m.blits;
+        CHECK(d.pipe_clear(&d, st, c));
+        d.hw_flush(&d);
+        CHECK_EQ(m.blits, b1 + 3); // colour, depth plane, stencil plane
+        st.blend[0].color_mask = 0x7;
+        CHECK(!d.pipe_clear(&d, st, c));
+        CHECK(d.pipe_reason && std::strstr(d.pipe_reason, "mask"));
+        // A refusal after the colour clear was recorded leaves nothing behind
+        st.blend[0].color_mask = 0xf, st.ds.front.writemask = 0x0f;
+        d.hw_flush(&d);
+        const size_t mk = drv.queue().mark();
+        CHECK(!d.pipe_clear(&d, st, c));
+        CHECK_EQ(drv.queue().mark(), mk);
+        CHECK(drv.queue().empty());
+        st.blend[0].color_mask = 0x7;
+        c.mask |= abi::kPipeClearNoMasks;
+        CHECK(d.pipe_clear(&d, st, c));
+        st.scissor_en = true, st.scissor = {100, 100, 4, 4}; // outside: nothing to do
+        CHECK(d.pipe_clear(&d, st, c));
+
+        // Blits between colour surfaces, depth only within Z16/Z32F
+        gpu::pipe::Blit b;
+        b.dst[2] = b.dst[3] = 32, b.src[2] = b.src[3] = 64, b.clip = {0, 0, 32, 32};
+        CHECK(d.pipe_blit_region(&d, st.color[0], st.color[0], b));
+        b.mask = abi::kPipeBlitStencil;
+        CHECK(!d.pipe_blit_region(&d, st.zs, st.zs, b));
+        d.hw_wait_idle(&d);
+        CHECK(!m.cp_bad);
+        if (m.cp_bad) std::printf("cp: %s\n", m.cp_error.c_str());
+        drv.release();
+    }
+    m.phys.free(vram);
+    CHECK_EQ(m.phys.live, 0u);
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -2666,6 +2788,7 @@ int main() {
     test_prog();
     test_surf();
     test_queue();
+    test_hooks();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
