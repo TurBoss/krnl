@@ -53,6 +53,7 @@ struct Dispatch {
     const Ubo* ubos = nullptr;
     uint32_t ubo_count = 0;
     uint64_t bindless[8] = {}; // descriptor sets of 64 byte descriptors, 0: unused
+    uint64_t border = 0;       // border colour table, 128 byte aligned, 0: none
 };
 
 // Appends the dispatch to an IB; false for a program or dispatch the hardware cannot run

@@ -249,6 +249,8 @@ constexpr uint32_t kSpCsBindlessBase = 0xa9e8; // 8 x 64 bit
 constexpr uint32_t kSpCsBindlessBases = 8;
 constexpr uint32_t kSpUpdateCntl = 0xab1f;
 constexpr uint32_t kSpPsInstrSize = 0xab05;
+constexpr uint32_t kTpl1CsBorderColorBase = 0xb180; // 64 bit
+constexpr uint32_t kTpl1GfxBorderColorBase = 0xb302;
 
 // SP_xS_CNTL_0
 constexpr uint32_t kXsCntl0HalfRegShift = 1;    // 6 bits

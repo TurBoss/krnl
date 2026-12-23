@@ -12,6 +12,7 @@
 #include "drivers/qcom-adreno/chip.h"
 #include "drivers/qcom-adreno/gmu.h"
 #include "drivers/qcom-adreno/gpu.h"
+#include "drivers/qcom-adreno/border.h"
 #include "drivers/qcom-adreno/cs.h"
 #include "drivers/qcom-adreno/desc.h"
 #include "drivers/qcom-adreno/layout.h"
@@ -1458,6 +1459,7 @@ static void test_cs() {
     cs::Ubo u{0x1234500000ull, 100};
     d.ubos = &u, d.ubo_count = 1;
     d.bindless[1] = 0x3000000;
+    d.border = 0x4000080;
     usr::Vec<uint32_t> ib;
     CHECK(cs::emit(ib, p, d));
     Regs r;
@@ -1485,6 +1487,7 @@ static void test_cs() {
     CHECK_EQ(r.at(kSpCsPvtMemStackOffset), 512u);
     CHECK_EQ(r.at(kSpCsCntl1), 3u | 3u << 5);
     CHECK_EQ(r.at(kSpCsBindlessBase + 2), 0x3000000u | kBindlessDesc64B);
+    CHECK_EQ(r.at(kTpl1CsBorderColorBase), 0x4000080u);
     uint32_t v = 0;
     CHECK(!r.get(kSpCsBindlessBase, v));
     CHECK(!r.get(kSpPsInstrSize, v));
@@ -1520,6 +1523,7 @@ static void test_cs() {
     CHECK(refused([](cs::Program&, cs::Dispatch& e) { e.groups[1] = 0; }));
     CHECK(refused([](cs::Program&, cs::Dispatch& e) { e.consts = nullptr; }));
     CHECK(refused([](cs::Program& q, cs::Dispatch&) { q.pvt_iova = 0; }));
+    CHECK(refused([](cs::Program&, cs::Dispatch& e) { e.border += 64; }));
 }
 
 // ---- formats and descriptors ----
@@ -1633,6 +1637,62 @@ static void test_desc() {
     CHECK_EQ(ss[1], 1u << 6 | 4095u << 8);
 }
 
+// ---- border colours ----
+
+static void test_border() {
+    using P = abi::PipeFmt;
+    CHECK_EQ(border::float_to_half(1.0f), 0x3c00u);
+    CHECK_EQ(border::float_to_half(-2.0f), 0xc000u);
+    CHECK_EQ(border::float_to_half(65504.0f), 0x7bffu);
+    CHECK_EQ(border::float_to_half(1e6f), 0x7c00u);
+    CHECK_EQ(border::float_to_half(0x1p-24f), 0x0001u);
+    CHECK_EQ(border::float_to_half(0x1p-25f), 0x0000u);   // tie to even
+    CHECK_EQ(border::float_to_half(0x1.8p-24f), 0x0002u); // tie to even
+    CHECK_EQ(border::float_to_half(0x1p-14f), 0x0400u);
+    CHECK_EQ(border::float_to_half(1.0f + 0x1p-11f), 0x3c00u);
+    CHECK_EQ(border::float_to_half(1.0f + 0x1.8p-10f), 0x3c02u);
+    CHECK_EQ(border::float_to_half(__builtin_nanf("")) & 0x7e00u, 0x7e00u);
+
+    uint8_t e[border::kEntryBytes];
+    auto u16 = [&](uint32_t o) { return uint32_t(e[o] | e[o + 1] << 8); };
+    auto u32 = [&](uint32_t o) { return uint32_t(e[o] | e[o + 1] << 8 | e[o + 2] << 16 | uint32_t(e[o + 3]) << 24); };
+    const uint32_t red[4] = {__builtin_bit_cast(uint32_t, 1.0f), 0, __builtin_bit_cast(uint32_t, -0.5f),
+                             __builtin_bit_cast(uint32_t, 2.0f)};
+    CHECK(border::entry(e, P::kR8G8B8A8Unorm, red));
+    CHECK_EQ(u32(0), 0x3f800000u);
+    CHECK_EQ(u16(16), 0xffffu);
+    CHECK_EQ(u16(16 + 4), 0u);  // unorm clamps -0.5 to 0
+    CHECK_EQ(u16(24 + 4), uint32_t(uint16_t(-16384)));
+    CHECK_EQ(u16(32 + 6), 0x4000u); // fp16 of 2.0
+    CHECK_EQ(u16(64 + 6), 0x3c00u); // clamped for sRGB
+    CHECK_EQ(e[48], 0xffu);
+    CHECK_EQ(e[51], 0xffu);
+    CHECK_EQ(u16(40), 0x1fu);
+    CHECK_EQ(u16(42), 0x801fu);
+    CHECK_EQ(u16(44), 0xf00fu);
+    CHECK_EQ(u32(56), 0x3ffu | 3u << 30);
+    CHECK_EQ(u32(60), 0xffffffu);
+    // Formats without alpha read it as one: no entry for it
+    CHECK(border::entry(e, P::kB5G6R5Unorm, red));
+    CHECK_EQ(u32(12), 0u);
+    // Integers clamp to the channel size in the 16 bit slots, the 32 bit slots keep the bits
+    const uint32_t big[4] = {300, uint32_t(-200), 70000, 5};
+    CHECK(border::entry(e, P::kR8G8B8A8Sint, big));
+    CHECK_EQ(u32(0), 300u);
+    CHECK_EQ(u16(32), 127u);
+    CHECK_EQ(u16(34), uint32_t(uint16_t(-128)));
+    CHECK(border::entry(e, P::kR10G10B10A2Uint, big));
+    CHECK_EQ(u16(32), 300u);
+    CHECK_EQ(u16(38), 3u);
+    // Stencil view: the value in X
+    const uint32_t st[4] = {0, 0, 0, 0};
+    const uint32_t st1[4] = {0x55, 0, 0, 0};
+    CHECK(border::entry(e, P::kS8Uint, st1));
+    CHECK_EQ(u16(32), 0x55u);
+    CHECK(border::entry(e, P::kS8Uint, st));
+    CHECK(!border::entry(e, P::kB2G3R3Unorm, st));
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -1646,6 +1706,7 @@ int main() {
     test_layout();
     test_cs();
     test_desc();
+    test_border();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -41,7 +41,7 @@ bool valid(const Program& p, const Dispatch& d) {
     if (p.pvt_per_fiber % 512 || p.pvt_per_fiber > 0xffu << 9 || p.pvt_per_sp % 4096 || p.pvt_per_sp >= 1u << 30)
         return false;
     if ((p.pvt_per_fiber || p.pvt_per_sp) && !p.pvt_iova) return false;
-    if (d.ubo_count > 0x3ff || (d.ubo_count && !d.ubos)) return false;
+    if (d.ubo_count > 0x3ff || (d.ubo_count && !d.ubos) || d.border % 128) return false;
     uint64_t n = 1;
     for (uint32_t i = 0; i < 3; ++i) {
         if (!d.local[i] || d.local[i] > kMaxLocalInvocations || !d.groups[i]) return false;
@@ -101,6 +101,7 @@ bool emit(usr::Vec<uint32_t>& ib, const Program& p, const Dispatch& d) {
     // Bindless descriptor sets, constants and UBOs
     for (uint32_t i = 0; i < kSpCsBindlessBases; ++i)
         if (bindless_mask & 1u << i) o.reg64(kSpCsBindlessBase + 2 * i, d.bindless[i] | kBindlessDesc64B);
+    if (d.border) o.reg64(kTpl1CsBorderColorBase, d.border);
     if (d.const_vec4) {
         o.pkt(pm4::kLoadState6Frag, 3 + 4 * d.const_vec4);
         o.put(pm4::load_state6(0, pm4::kStConstants, pm4::kSsDirect, pm4::kSbCsShader, d.const_vec4));
