@@ -106,6 +106,11 @@ constexpr uint32_t bw_buddy_ctl(uint32_t abox) { return 0x45130 + abox * 0x10; }
 constexpr uint32_t bw_buddy_page_mask(uint32_t abox) { return 0x45134 + abox * 0x10; }
 inline constexpr uint32_t kMemSsInfoGlobal = 0x45700;                             // :3230-3234
 inline constexpr uint32_t kMtlLatency[] = {0x45780, 0x45784, 0x45788}, kMtlLatencySagv = 0x4578c; // skl_watermark_regs.h:74-81
+// MBUS join (skl_watermark_regs.h:15-42, 71): 1x4 hashing, join pipe select none while the pipe is modeset
+inline constexpr uint32_t kMbusCtl = 0x4438c, kMbusJoin = bit(31), kMbusHashing1x4 = bit(30), kMbusJoinPipeMask = 7u << 26;
+inline constexpr uint32_t kMbusJoinPipeNone = 7u << 26, kDbufMinTrackerMask = 7u << 16;
+// PIPE_MBUS_DBOX_CTL display 14.00, pipe A alone in its bank: I 2, B2B 16/1, regulate, BW 8 credits, B 0xa, A 12/8
+inline constexpr uint32_t kPipeMbusDboxCtlA = 0x7003c, kMbusDbox14Joined = 0x0103ca4c, kMbusDbox14 = 0x0103ca48;
 
 // ---- Display 14 CX0 PHY port registers (intel_cx0_phy_regs.h:11-224): ports A/B at 0x100, TC1.. at 0x200 stride ----
 constexpr uint32_t xelpdp_port(uint32_t port, uint32_t a, uint32_t usbc1) {
@@ -121,6 +126,8 @@ constexpr uint32_t port_buf_ctl1(uint32_t port) { return xelpdp_port(port, 0x640
 constexpr uint32_t port_buf_ctl2(uint32_t port) { return port_buf_ctl1(port) + 4; }
 constexpr uint32_t port_buf_ctl3(uint32_t port) { return port_buf_ctl1(port) + 8; }
 inline constexpr uint32_t kSocPhyReady = bit(24), kPortReversal = bit(16), kTcPhyOwnership = bit(6);
+inline constexpr uint32_t kPortBufD2dEnable = bit(29), kPortBufD2dState = bit(28), kPortBufDataWidthMask = 3u << 18;
+inline constexpr uint32_t kPortBufIoSelectTbt = bit(11), kPortBufPhyIdle = bit(7), kPortBufWidthMask = 7u << 1;
 inline constexpr uint32_t kTcssPowerRequest = bit(5), kTcssPowerState = bit(4);
 constexpr uint32_t lane_pipe_reset(uint32_t lane) { return bit(31 - lane); }
 constexpr uint32_t lane_phy_status(uint32_t lane) { return bit(29 - lane); }
@@ -186,6 +193,8 @@ constexpr uint32_t tgl_trans_ddi_port(uint32_t port) { return (port + 1) << 27; 
 inline constexpr uint32_t kTransDdiModeHdmi = 0u << 24, kTransDdiModeDvi = 1u << 24, kTransDdiModeDpSst = 2u << 24;
 inline constexpr uint32_t kTransDdiModeMask = 7u << 24, kTransDdiBpc8 = 0u << 20, kTransDdiPvsync = bit(17);
 inline constexpr uint32_t kTransDdiPhsync = bit(16);
+constexpr uint32_t trans_dp2_ctl(uint32_t t) { return 0x600a0 + t * 0x1000; }
+constexpr uint32_t trans_set_context_latency(uint32_t t) { return 0x6007c + t * 0x1000; }
 constexpr uint32_t dp_tp_ctl(uint32_t t) { return 0x60540 + t * 0x1000; }
 constexpr uint32_t dp_tp_status(uint32_t t) { return 0x60544 + t * 0x1000; }
 inline constexpr uint32_t kDpTpEnable = bit(31), kDpTpEnhancedFrame = bit(18), kDpTpTrainMask = 7u << 8;
@@ -210,5 +219,7 @@ inline constexpr uint32_t kSdeIsr = 0xc4000, kShotplugCtlDdi = 0xc4030, kShpdFil
 constexpr uint32_t sde_ddi_hotplug(uint32_t pin) { return bit(16 + pin); }
 constexpr uint32_t shotplug_ddi_enable(uint32_t pin) { return 0x8u << (pin * 4); }
 inline constexpr uint32_t kSouthChicken1 = 0xc2000, kInvertDdiAtoDHpd = 0xfu << 15;
+// MTP: DDI A-C, TC1-TC4, DDI D (MTP position) and E inverted (intel_display_regs.h:3108-3120)
+inline constexpr uint32_t kInvertMtpHpd = 7u << 15 | 0x3fu << 23;
 
 } // namespace fb::xe::reg

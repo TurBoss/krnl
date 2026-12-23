@@ -208,6 +208,7 @@ bool dram_info(Device& d) {
     default: ds.dram_type = 0; d.log("display: unknown DRAM type in MEM_SS_INFO_GLOBAL ", v); return false;
     }
     ds.dram_channels = static_cast<uint8_t>(get(v, 7, 4));
+    ds.qgv_points = static_cast<uint8_t>(get(v, 11, 8));
     return true;
 }
 
@@ -242,20 +243,49 @@ bool pmdemand_program(Device& d, const Pmdemand& next, bool pre) {
 }
 
 // intel_pmdemand_atomic_check() for the active pipes and the active port (intel_pmdemand.c:319-389).
-Pmdemand pmdemand_for(Device& d, uint32_t pipes, uint32_t port_clock, bool dedicated_phy) {
+Pmdemand pmdemand_for(Device& d, uint32_t pipes, uint32_t port_clock, bool dedicated_phy, uint32_t cdclk_khz,
+                      uint32_t slices) {
     const Display& ds = disp(d);
     Pmdemand p;
+    if (!cdclk_khz) cdclk_khz = ds.cdclk_khz;
+    if (!slices) slices = ds.dbuf_slices;
     p.qclk_gv_bw = 0xffff; // no SAGV: all ones disable pcode SAGV (intel_bw.c:1103-1112)
-    const uint32_t dbufs = __builtin_popcount(ds.dbuf_slices);
+    const uint32_t dbufs = __builtin_popcount(slices);
     p.dbufs = dbufs < 3 ? dbufs : 3;
     p.pipes = pipes < 3 ? pipes : 3;
-    p.voltage = max(voltage_level(ds.cdclk_khz), port_clock > 594000 ? 1 : 0); // icl_ddi_min_voltage_level()
-    p.cdclk_mhz = (ds.cdclk_khz + 999) / 1000;
+    p.voltage = max(voltage_level(cdclk_khz), port_clock > 594000 ? 1 : 0); // icl_ddi_min_voltage_level()
+    p.cdclk_mhz = (cdclk_khz + 999) / 1000;
     p.ddiclk_mhz = (port_clock + 999) / 1000;
     p.phys = dedicated_phy ? 1 : 0; // only non-TC PHYs count (intel_pmdemand_update_phys_mask)
     p.plls = p.phys + 1;            // the CDCLK PLL plus one per active PHY
     p.scalers = 7;
     return p;
+}
+
+// bxt_calc_cdclk(): the first table frequency at or above the minimum, 0 if none (intel_cdclk.c:1598-1612).
+uint32_t cdclk_pick_14(const Device& d, uint32_t min_khz) {
+    for (const auto& v : tables::kMtlCdclkTable)
+        if (v.refclk == disp(d).ref_khz && v.cdclk >= min_khz) return v.cdclk;
+    return 0;
+}
+
+// MBUS join of the single pipe A over all four DBUF slices: slices, MBUS_CTL, PIPE_MBUS_DBOX_CTL, then the minimum
+// tracker state service (MDCLK/CDCLK ratio 2, doubled when joined); leaving it reverses the order and keeps S1
+// (skl_watermark.c:3394-3695, adlp_allowed_dbufs).
+void mbus_join_14(Device& d, bool join) {
+    auto tracker = [&](uint32_t v) {
+        for (uint32_t s = 0; s < kDbufSlices; ++s) d.rmw(dbuf_ctl(s), kDbufMinTrackerMask, v << 16);
+    };
+    if (join) {
+        (void)dbuf_slices(d, 0xf);
+        d.rmw(kMbusCtl, kMbusJoin | kMbusHashing1x4 | kMbusJoinPipeMask, kMbusJoin | kMbusHashing1x4 | kMbusJoinPipeNone);
+        d.wr(kPipeMbusDboxCtlA, kMbusDbox14Joined);
+        tracker(3);
+        return;
+    }
+    tracker(1);
+    d.rmw(kMbusCtl, kMbusJoin | kMbusHashing1x4 | kMbusJoinPipeMask, kMbusJoinPipeNone);
+    (void)dbuf_slices(d, 1);
 }
 
 // bxt_set_cdclk() for display 14 (no pcode), with the crawl/squash midpoint (intel_cdclk.c:2090-2160, 2245-2330).
@@ -294,10 +324,13 @@ void aux_power_14(Device& d, const PortInfo& p, bool on) {
 }
 
 // mtl_read_wm_latency() and adjust_wm_latency(): six levels, 6 us read latency when level 0 reads 0
-// (skl_watermark.c:3174-3313); SAGV block time from MTL_LATENCY_SAGV (skl_watermark.c:105-114).
+// (skl_watermark.c:3174-3313); SAGV block time from MTL_LATENCY_SAGV, 0 with one QGV point where SAGV is not controlled
+// (skl_watermark.c:105-160, intel_bw.c:577-580).
 void wm_read_latency_14(Device& d) {
     Display& ds = disp(d);
     ds.wm_levels = 6;
+    ds.hw_sagv_wm = true;
+    ds.ddb_blocks = 4096; // pipe A alone joins MBUS over S1..S4 (skl_watermark.c:1044-1050)
     uint32_t* wm = ds.mem_latency_us;
     for (uint32_t l = 0; l < 8; ++l) wm[l] = 0;
     for (uint32_t i = 0; i < 3; ++i) {
@@ -313,7 +346,7 @@ void wm_read_latency_14(Device& d) {
         wm[0] += 6;
         for (l = 1; l < 6 && wm[l]; ++l) wm[l] += 6;
     }
-    ds.sagv_block_us = get(d.rd(kMtlLatencySagv), 12, 0);
+    ds.sagv_block_us = ds.qgv_points > 1 ? get(d.rd(kMtlLatencySagv), 12, 0) : 0;
     d.log("display: WM latency us L0 ", wm[0], " L1 ", wm[1]);
 }
 

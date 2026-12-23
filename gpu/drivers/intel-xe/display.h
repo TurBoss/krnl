@@ -96,6 +96,7 @@ struct Plane {
     uint32_t ddb_start = 0, ddb_end = 0; // DBUF blocks, end exclusive
     uint32_t wm[8]{};   // PLANE_WM / CUR_WM level values
     uint32_t wm_trans = 0;
+    uint32_t wm_sagv = 0; // display 14 PLANE_WM_SAGV / CUR_WM_SAGV
 };
 
 // What the primary plane shows: linear rows or Y tiles
@@ -139,9 +140,11 @@ struct Display {
     uint32_t nports = sizeof(kPorts) / sizeof(kPorts[0]);
     Outputs outputs;           // per ports entry, type kNone if nothing answered
     Pmdemand pmd;              // display 14: parameters of the last PM demand request
-    uint8_t dram_type = 0, dram_channels = 0; // display 14 MEM_SS_INFO
+    uint8_t dram_type = 0, dram_channels = 0, qgv_points = 0; // display 14 MEM_SS_INFO
     uint32_t dbuf_slices = 0;  // display 14 powered DBUF slices
     Cx0Pll cx0;                // display 14 PLL state of the active port
+    Pmdemand pmd_next;         // display 14 PM demand of the modeset in progress
+    uint32_t ddb_blocks = 2048; // DDB of pipe A: DG1 2048, display 14 joined MBUS 4096
     Output* active = nullptr;
     uint32_t pll = 0;          // DPLL id driving the active port
     PllState pll_state;
@@ -151,8 +154,10 @@ struct Display {
     uint32_t mem_latency_us[8]{}; // WM latency per level from pcode, 0 = level unusable
     uint32_t wm_levels = 0;
     uint32_t sagv_block_us = 0;
+    bool hw_sagv_wm = false; // HAS_HW_SAGV_WM: six levels, separate SAGV registers, 255 lines
     Plane primary, cursor;
-    uint32_t wm_tiled[8]{}; // PLANE_WM for Y tiles
+    uint32_t wm_tiled[8]{}; // PLANE_WM for Y tiles (Tile4 on display 14)
+    uint32_t wm_tiled_sagv = 0;
     PlaneFb shown;
     uint64_t fb_gtt = 0;       // GGTT address of FbDev::pixels (offset 0 of the gpu-srv pool)
     uint32_t cur_hot_x = 0, cur_hot_y = 0;
@@ -180,7 +185,11 @@ void combo_phy_init(Device& d);
 // disp14.cc: display version 14 core
 bool display_core_init_14(Device& d);
 bool cdclk_set_14(Device& d, uint32_t min_khz);
-Pmdemand pmdemand_for(Device& d, uint32_t pipes, uint32_t port_clock, bool dedicated_phy);
+// cdclk_khz/slices 0: the current CDCLK and DBUF slices
+Pmdemand pmdemand_for(Device& d, uint32_t pipes, uint32_t port_clock, bool dedicated_phy, uint32_t cdclk_khz = 0,
+                      uint32_t slices = 0);
+uint32_t cdclk_pick_14(const Device& d, uint32_t min_khz);
+void mbus_join_14(Device& d, bool join);
 bool pmdemand_program(Device& d, const Pmdemand& next, bool pre);
 void aux_power_14(Device& d, const PortInfo& p, bool on);
 void wm_read_latency_14(Device& d);
@@ -200,6 +209,9 @@ void combo_phy_power_up_lanes(Device& d, const PortInfo& p, uint32_t lanes);
 bool dp_sink_power_on(Device& d, const PortInfo& p);
 uint32_t dp_required_rate(uint32_t pixel_khz, uint32_t hdisplay, uint32_t lanes, uint32_t bpp);
 void dp_m_n(uint32_t pixel_khz, uint32_t bpp, uint32_t lanes, uint32_t rate, DpMn& out);
+bool mtl_buf_wait(Device& d, const PortInfo& p, bool idle);
+void mtl_d2d(Device& d, const PortInfo& p, bool on);
+void mtl_buf_enable(Device& d, const PortInfo& p, uint32_t lanes, const uint32_t* levels, bool dp);
 bool hpd_connected(Device& d, const PortInfo& p);
 void hpd_init(Device& d);
 bool aux_xfer(Device& d, const PortInfo& p, const uint8_t* tx, uint32_t tx_len, uint8_t* rx, uint32_t& rx_len);
@@ -214,11 +226,13 @@ bool gmbus_edid(Device& d, uint32_t pin, gpu::Vec<uint8_t>& out);
 // modeset.cc
 bool modeset(Device& d, Output& o, const ModeTiming& m);
 void modeset_off(Device& d);
+void modeset_takeover(Device& d);
 bool plane_enable(Device& d, const PlaneFb& fb);
 bool plane_flip(Device& d, const PlaneFb& fb, bool vsync);
 bool cursor_update(Device& d, int32_t x, int32_t y, bool visible);
 void wm_read_latency(Device& d);
 
 inline Display& disp(Device& d) { return *d.disp; }
+inline const Display& disp(const Device& d) { return *d.disp; }
 
 } // namespace fb::xe

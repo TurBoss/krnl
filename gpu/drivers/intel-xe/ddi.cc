@@ -1,4 +1,5 @@
-// Intel Xe (DG1) DDI ports: combo PHY signal levels, hotplug, DP AUX channel, DPCD, EDID over AUX and DP link training
+// Intel Xe (DG1, display 14) DDI ports: combo PHY signal levels, the display 14 port buffer, hotplug, DP AUX
+// channel, DPCD, EDID over AUX and DP link training
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -124,7 +125,8 @@ int32_t aux_req(Device& d, const PortInfo& p, uint8_t req, uint32_t addr, const 
 void set_train_levels(Device& d, Output& o, uint32_t lanes) {
     uint32_t levels[4];
     for (uint32_t ln = 0; ln < 4; ++ln) levels[ln] = dp_level(o.dp.vswing[ln < lanes ? ln : 0], o.dp.preemph[ln < lanes ? ln : 0]);
-    combo_phy_set_levels(d, *o.port, OutType::kDp, o.dp.rate, lanes, levels);
+    if (d.mtl) cx0_set_levels(d, *o.port, disp(d).cx0, levels);
+    else combo_phy_set_levels(d, *o.port, OutType::kDp, o.dp.rate, lanes, levels);
 }
 
 bool write_train_set(Device& d, Output& o, uint8_t pattern) {
@@ -202,19 +204,26 @@ void combo_phy_power_up_lanes(Device& d, const PortInfo& p, uint32_t lanes) {
 }
 
 // dg1_hpd_irq_setup(): invert DDI A-D, 250 us filter, enable detection on all four pins (intel_hotplug_irq.c:843-903).
+// mtp_hpd_irq_setup() inverts the MTP pins and enables only DDI A/B here (intel_hotplug_irq.c:966-1070); the Type-C
+// pins follow with the Type-C ports.
 void hpd_init(Device& d) {
-    d.rmw(kSouthChicken1, 0, kInvertDdiAtoDHpd);
+    d.rmw(kSouthChicken1, 0, d.mtl ? kInvertMtpHpd : kInvertDdiAtoDHpd);
     d.wr(kShpdFilterCnt, kShpdFilter250);
     uint32_t clr = 0, set = 0;
     const Display& ds = disp(d);
     for (uint32_t i = 0; i < ds.nports; ++i) {
         const PortInfo& p = ds.ports[i];
-        clr |= 0xfu << (p.hpd * 4), set |= shotplug_ddi_enable(p.hpd);
+        if (p.tc != 0xff) continue;
+        clr |= d.mtl ? shotplug_ddi_enable(p.hpd) : 0xfu << (p.hpd * 4), set |= shotplug_ddi_enable(p.hpd);
     }
     d.rmw(kShotplugCtlDdi, clr, set);
 }
 
-bool hpd_connected(Device& d, const PortInfo& p) { return (d.rd(kSdeIsr) & sde_ddi_hotplug(p.hpd)) != 0; }
+// Display 14 Type-C ports need the TCSS bring-up first; they report nothing until then.
+bool hpd_connected(Device& d, const PortInfo& p) {
+    if (d.mtl && p.tc != 0xff) return false;
+    return (d.rd(kSdeIsr) & sde_ddi_hotplug(p.hpd)) != 0;
+}
 
 bool aux_xfer(Device& d, const PortInfo& p, const uint8_t* tx, uint32_t tx_len, uint8_t* rx, uint32_t& rx_len) {
     return aux_send(d, p.aux, tx, tx_len, rx, rx_len);
@@ -282,26 +291,58 @@ bool dp_sink_power_on(Device& d, const PortInfo& p) {
     return false;
 }
 
+// Display 14 reports the buffer state in XELPDP_PORT_BUF_CTL1 PHY_IDLE, 10 ms both ways (intel_ddi.c:191-243).
+bool mtl_buf_wait(Device& d, const PortInfo& p, bool idle) {
+    return d.wait(port_buf_ctl1(p.port), kPortBufPhyIdle, idle ? kPortBufPhyIdle : 0, 10000);
+}
+
+// mtl_ddi_enable_d2d() / mtl_ddi_disable_d2d(): the die to die link follows the request in 100 us (intel_ddi.c:2557-3082).
+void mtl_d2d(Device& d, const PortInfo& p, bool on) {
+    d.rmw(port_buf_ctl1(p.port), kPortBufD2dEnable, on ? kPortBufD2dEnable : 0);
+    if (!d.wait(port_buf_ctl1(p.port), kPortBufD2dState, on ? kPortBufD2dState : 0, 100)) d.log("ddi: D2D link timeout on port ", p.port);
+}
+
+// D2D, signal levels, port width and the 10 bit data width, then DDI_BUF_CTL; HDMI leaves the data width alone
+// (mtl_port_buf_ctl_program(), intel_ddi_enable_hdmi(), mtl_ddi_prepare_link_retrain(); intel_ddi.c:2588, 3426-3500, 3731-3787).
+void mtl_buf_enable(Device& d, const PortInfo& p, uint32_t lanes, const uint32_t* levels, bool dp) {
+    mtl_d2d(d, p, true);
+    cx0_set_levels(d, p, disp(d).cx0, levels);
+    d.rmw(port_buf_ctl1(p.port), kPortBufWidthMask | (dp ? kPortBufDataWidthMask : 0), ddi_port_width(lanes));
+    d.wr(ddi_buf_ctl(p.port), kDdiBufEnable | ddi_port_width(lanes));
+    (void)d.rd(ddi_buf_ctl(p.port));
+    if (!mtl_buf_wait(d, p, false)) d.log("ddi: DDI buffer did not become active on port ", p.port);
+}
+
 // DDI_BUF_CTL / DP_TP_CTL bring-up, clock recovery and channel equalization
 // (intel_ddi_prepare_link_retrain(), intel_dp_link_train_phy(); DisplayPort 1.4 section 3.5.1.2).
 bool dp_link_train(Device& d, Output& o, uint32_t trans) {
     const PortInfo& p = *o.port;
     const uint32_t lanes = o.dp.lanes;
     for (uint32_t ln = 0; ln < 4; ++ln) o.dp.vswing[ln] = o.dp.preemph[ln] = 0;
-    set_train_levels(d, o, lanes);
-    combo_phy_power_up_lanes(d, p, lanes);
-    (void)dp_sink_power_on(d, p);
+    if (d.mtl) {
+        (void)dp_sink_power_on(d, p);
+        d.wr(dp_tp_ctl(trans), kDpTpEnable | kDpTpPat1 | (o.dp.enhanced ? kDpTpEnhancedFrame : 0));
+        (void)d.rd(dp_tp_ctl(trans));
+        uint32_t levels[4]{};
+        mtl_buf_enable(d, p, lanes, levels, true);
+    } else {
+        set_train_levels(d, o, lanes);
+        combo_phy_power_up_lanes(d, p, lanes);
+        (void)dp_sink_power_on(d, p);
+    }
 
     uint8_t cfg[2] = {static_cast<uint8_t>(o.dp.rate / 27000), static_cast<uint8_t>(lanes | (o.dp.enhanced ? 0x80 : 0))};
     const uint8_t spread[2] = {0, 1}; // DOWNSPREAD_CTRL 0, MAIN_LINK_CHANNEL_CODING_SET 8b/10b
     if (!dpcd_write(d, p, kDpcdLinkBwSet, cfg, 2) || !dpcd_write(d, p, kDpcdDownspreadCtrl, spread, 2))
         return d.fail("dp: link configuration write failed");
 
-    d.wr(dp_tp_ctl(trans), kDpTpEnable | kDpTpPat1 | (o.dp.enhanced ? kDpTpEnhancedFrame : 0));
-    (void)d.rd(dp_tp_ctl(trans));
-    d.wr(ddi_buf_ctl(p.port), kDdiBufEnable | ddi_port_width(lanes));
-    (void)d.rd(ddi_buf_ctl(p.port));
-    if (!d.wait(ddi_buf_ctl(p.port), kDdiBufIsIdle, 0, 10000)) d.log("dp: DDI buffer still idle");
+    if (!d.mtl) {
+        d.wr(dp_tp_ctl(trans), kDpTpEnable | kDpTpPat1 | (o.dp.enhanced ? kDpTpEnhancedFrame : 0));
+        (void)d.rd(dp_tp_ctl(trans));
+        d.wr(ddi_buf_ctl(p.port), kDdiBufEnable | ddi_port_width(lanes));
+        (void)d.rd(ddi_buf_ctl(p.port));
+        if (!d.wait(ddi_buf_ctl(p.port), kDdiBufIsIdle, 0, 10000)) d.log("dp: DDI buffer still idle");
+    }
 
     uint8_t st[6];
     bool cr = false;

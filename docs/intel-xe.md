@@ -1100,9 +1100,10 @@ the notes say.
   state, and Tile4 (tiling 2) replaces Y tiles. `XY_FAST_COPY_BLT` keeps its 10 dwords. The Xe2 emitters are
   shared and select on `gfx >= 1250`. Only `MEM_COPY` stays Xe2-only. On Gfx12.5 the surface alignment is
   HALIGN 128 and VALIGN 4.
-- **Display.** Display 14 has no modeset yet. As on BMG, the driver adopts the UEFI GOP framebuffer when it lies
-  in BAR2 and the firmware's GGTT entries map it; otherwise it runs headless. A firmware plane at GGTT offset 0 is
-  not adopted. The core bring-up (`disp14.cc`) runs when no firmware plane is adopted:
+- **Display.** Display 14 sets its own mode on ports A and B, as DG1 does. With `intel_xe_gop=1` on the command
+  line the driver instead adopts the UEFI GOP framebuffer, as on BMG, when it lies in BAR2 and the firmware's GGTT
+  entries map it; a firmware plane at GGTT offset 0 is not adopted. The core bring-up (`disp14.cc`) runs when no
+  firmware plane is adopted:
   - `icl_display_core_init()` for version 14: DC states off, Wa_14011294188, PCH and PICA reset handshake, PW1,
     the PHY PG1 latches released, CDCLK, DBUF, BW buddy, then PW2 and PW_A..PW_D (POWER_DOMAIN_INIT) with the
     Wa_22021048059 DSS clock gating. There is no pcode: CDCLK changes do not use the mailbox.
@@ -1134,6 +1135,23 @@ the notes say.
   - Enable: port clock mux, lane reset, P2 ready, PLL programming, TX lane disables, `DDI_CLK_VALFREQ`, PLL
     request and ack; C10 HDMI toggles P0/P2 (Wa_13013502646). Disable goes to P2PG (C10) or P4PG (C20).
     Signal levels use the C10 or C20 buffer translations through the per-lane override registers.
+  - Modeset (`modeset.cc` with the display 14 branches; `mtl_ddi_pre_enable_dp()`, `intel_ddi_enable_hdmi()`,
+    `intel_atomic_commit_tail()` order): PM demand before, CDCLK (pixel clock / 2), DBUF slices and MBUS join,
+    TBT IO select off, CX0 PLL, `TRANS_CLK_SEL`, then for DP `TRANS_DP2_CTL` and link training, whose first step
+    enables `DP_TP_CTL`, the D2D link, the signal levels, the port width in `PORT_BUF_CTL1` and the DDI buffer.
+    The buffer state is `PHY_IDLE` in `PORT_BUF_CTL1`, 10 ms; the DDI IO power well and the combo PHY lane
+    power-up do not exist. HDMI enables D2D and the buffer after the transcoder, four lanes in
+    `TRANS_DDI_FUNC_CTL` and `DDI_BUF_CTL`. PM demand after. Disable: buffer idle before D2D off and `DP_TP_CTL`,
+    then `TRANS_CLK_SEL`, the PLL and TBT IO select; the MBUS splits and DBUF goes back to S1.
+  - Pipe A alone joins MBUS over S1..S4 (`adlp_allowed_dbufs`): `MBUS_CTL` join with 1x4 hashing and join pipe
+    none, `PIPE_MBUS_DBOX_CTL` 0x0103ca4c (A credits 12, BW 8 credits for 14.00), DBUF minimum tracker state
+    service 3 (MDCLK/CDCLK 2, doubled when joined). The pipe gets 4096 DDB blocks.
+  - Watermarks: six levels with up to 255 lines; the SAGV watermark (level 0 latency plus the block time, level 0
+    as its floor) goes to `PLANE_WM_SAGV` / `CUR_WM_SAGV`, which sit where levels 6 and 7 were. The block time is
+    0 with one QGV point (SAGV not controlled). `CUR_FBC_CTL` is not written.
+  - Transcoder: `TRANS_SET_CONTEXT_LATENCY` 0 with `VBLANK_START` cleared, `CHICKEN_TRANS` at 0x604e0 with the
+    FEC BS jitter workaround before `TRANSCONF`, `PIPE_CHICKEN` underrun recovery off. Tiled scanout is Tile4.
+  - A pipe the firmware left on is switched off before the first modeset. Type-C ports are not probed yet.
 - **EU (Xe-LPG).** No PRM covers it. Mesa (`MTL_CONFIG`, `arl_h`) has Xe-LPG as Gfx12.5 with doubles
   (`has_64bit_float_via_math_pipe`), without BF16 and DPAS. Arrow Lake H (12.74, Xe-LPG+) adds BF16 and DPAS
   back.
@@ -1165,7 +1183,7 @@ the notes say.
 - **Not done.** The following parts are missing:
   - 3D on Gfx12.5: gpu-srv reports `3d sw`;
   - GT frequency: the RP registers moved, so the firmware default stays;
-  - display 14 modeset: CX0 message bus, C10/C20 PLL programming, DDI and transcoder, Type-C ports;
+  - display 14: Type-C ports (TCSS power, PHY ownership, DP-alt and legacy), eDP panel power, DSC, UHBR;
   - HuC and GSC.
 
 ## Hardware status
