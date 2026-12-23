@@ -267,6 +267,21 @@ template <uint32_t G> void test_draw() {
     CHECK(y.ok);
     CHECK_EQ(y.count(kSba), 0u), CHECK_EQ(y.count(kUrbVs), 0u), CHECK_EQ(y.count(kDepth), 0u), CHECK_EQ(y.count(kPrimitive), 1u);
 
+    // push constants without inputs: no MOCS for constants on BDW (vol 2b 3DSTATE_CONSTANT_*), the SBE attribute count
+    // and PS_EXTRA Attribute Enable agree (vol 2b bit 8)
+    HwShader pvs, pfs;
+    fill_shaders(pvs, pfs);
+    pvs.prog.push_regs = pfs.prog.push_regs = 1;
+    DrawSetup pu;
+    fill_draw(pu, pvs, pfs, false);
+    Batch b4;
+    CHECK(emit_draw(g.d, b4, pu, false, rows));
+    const Decoded q(b4);
+    const int cv = q.find(kConstVs), sbe = q.find(kSbe), pe = q.find(kPsExtra);
+    CHECK(cv >= 0 && sbe >= 0 && pe >= 0);
+    if (cv >= 0) CHECK_EQ(b4.cmd[q.c[cv].at] >> 8 & 0x7f, G == 80 ? 0u : uint32_t{kMocs<G>});
+    if (sbe >= 0 && pe >= 0) CHECK_EQ(b4.cmd[q.c[sbe].at + 1] >> 22 & 0x3f ? 1u : 0u, b4.cmd[q.c[pe].at + 1] >> 8 & 1);
+
     // stencil without depth: a 2D depth buffer of its size at address 0, depth writes off
     DrawSetup t;
     fill_draw(t, vs, fs, false);
@@ -329,6 +344,21 @@ template <uint32_t G> void test_compute() {
     CHECK(back > walk);
     if (back >= 0) CHECK_EQ(b.cmd[x.c[back].at] & 0x3, 0);
     CHECK_EQ(x.c[walk + 1].op, kMediaFlush);
+
+    // shared memory without a barrier: BDW allocates one anyway (vol 2d INTERFACE_DESCRIPTOR_DATA)
+    s.shared_bytes = 4096;
+    Batch b2;
+    CHECK(emit_compute(g.d, b2, s));
+    const Decoded y(b2);
+    const int id2 = y.find(kIdLoad);
+    CHECK(id2 >= 0);
+    if (id2 < 0) return;
+    const uint32_t at = b2.cmd[y.c[id2].at + 3] / 4;
+    CHECK(at + 6 < b2.state.size());
+    if (at + 6 >= b2.state.size()) return;
+    const uint32_t dw6 = b2.state[at + 6];
+    CHECK_EQ(dw6 >> 21 & 1, G == 80 ? 1u : 0u);
+    CHECK_EQ(dw6 >> 16 & 0x1f, G == 80 ? 1u : 3u);
 }
 
 } // namespace

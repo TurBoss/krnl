@@ -35,7 +35,7 @@ template <uint32_t G> void load_mem(Batch& b, uint32_t reg, uint64_t addr) {
 }
 
 // INTERFACE_DESCRIPTOR_DATA Shared Local Memory Size. BDW: 4 KB blocks, a power of two;
-// SKL/ICL: 1 is 0 KB, 2 is 1 KB up to 8 for 64 KB.
+// SKL/ICL: 1 is 1 KB, 2 is 2 KB up to 7 for 64 KB.
 template <uint32_t G> uint32_t slm_code(uint32_t bytes) {
     if (!bytes) return 0;
     if constexpr (G == 80) {
@@ -94,7 +94,8 @@ template <uint32_t G> bool compute_g(Device& d, Batch& b, const ComputeSetup& s)
     idd.BindingTableEntryCount = st.nbt < 31 ? st.nbt : 31, idd.BindingTablePointer = st.bt;
     idd.ConstantURBEntryReadLength = t.ids, idd.CrossThreadConstantDataReadLength = p.push_regs;
     idd.NumberofThreadsinGPGPUThreadGroup = t.n;
-    idd.SharedLocalMemorySize = slm_code<G>(s.shared_bytes), idd.BarrierEnable = p.barrier;
+    // BDW: "If SLMSize > 0, then a barrier must also be allocated" (vol 2d INTERFACE_DESCRIPTOR_DATA)
+    idd.SharedLocalMemorySize = slm_code<G>(s.shared_bytes), idd.BarrierEnable = p.barrier || (G == 80 && s.shared_bytes);
     MEDIA_INTERFACE_DESCRIPTOR_LOAD<G> load;
     load.InterfaceDescriptorTotalLength = INTERFACE_DESCRIPTOR_DATA<G>::kLength * 4;
     load.InterfaceDescriptorDataStartAddress = b.state_of(idd, 64);
