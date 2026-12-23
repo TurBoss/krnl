@@ -1121,10 +1121,19 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                     return B.op1(::Op::Bitcast, IT_F64, u64);
                 };
                 auto storeD = [&](uint32_t k, uint32_t l, ::Inst* dv) {
-                    if (dbl & 4u) dv = B.op2(::Op::FMax, IT_F64, cf64(0.0), B.op2(::Op::FMin, IT_F64, cf64(1.0), dv));
+                    // FMax and FMin take their second operand for a NaN: sat of a NaN is 0
+                    if (dbl & 4u) dv = B.op2(::Op::FMin, IT_F64, B.op2(::Op::FMax, IT_F64, dv, cf64(0.0)), cf64(1.0));
                     ::Inst* u64 = B.op1(::Op::Bitcast, IT_W, dv);
                     B.store(4, B.ptrAdd(scratchR, (2 * k) * 16 + l * 4), u64);
                     B.store(4, B.ptrAdd(scratchR, (2 * k + 1) * 16 + l * 4), B.op2(::Op::ShrL, IT_W, u64, B.c64(32)));
+                };
+                // DMin and DMax as fMinMax: y where it is less (greater) or x is a NaN
+                auto minMaxD = [&](bool max, ::Inst* x, ::Inst* y) -> ::Inst* {
+                    ::Inst* take = B.op2(::Op::Or, IT_W, B.op2(::Op::FLt, IT_W, max ? x : y, max ? y : x), B.op2(::Op::FNe, IT_W, x, x));
+                    ::Inst* m = B.op2(::Op::Sub, IT_W, B.c64(0), take);
+                    ::Inst* r = B.op2(::Op::Or, IT_W, B.op2(::Op::And, IT_W, m, B.op1(::Op::Bitcast, IT_W, y)),
+                                      B.op2(::Op::And, IT_W, B.op1(::Op::Not, IT_W, m), B.op1(::Op::Bitcast, IT_W, x)));
+                    return B.op1(::Op::Bitcast, IT_F64, r);
                 };
                 for (uint32_t k = 0; k < 2; ++k) {
                     if (!(dbl >> k & 1)) continue;
@@ -1140,8 +1149,8 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                         case gpu::shader::Op::kDRcp: storeD(k, l, B.op2(::Op::FDiv, IT_F64, cf64(1.0), x)); break;
                         case gpu::shader::Op::kDSqrt: storeD(k, l, B.op1(::Op::FSqrt, IT_F64, x)); break;
                         case gpu::shader::Op::kDRsq: storeD(k, l, B.op2(::Op::FDiv, IT_F64, cf64(1.0), B.op1(::Op::FSqrt, IT_F64, x))); break;
-                        case gpu::shader::Op::kDMin: storeD(k, l, B.op2(::Op::FMin, IT_F64, x, y)); break;
-                        case gpu::shader::Op::kDMax: storeD(k, l, B.op2(::Op::FMax, IT_F64, x, y)); break;
+                        case gpu::shader::Op::kDMin: storeD(k, l, minMaxD(false, x, y)); break;
+                        case gpu::shader::Op::kDMax: storeD(k, l, minMaxD(true, x, y)); break;
                         case gpu::shader::Op::kF2D: {
                             ::Inst* fv = B.load(IT_F32, 4, false, B.ptrAdd(scratchA, k * 16 + l * 4));
                             storeD(k, l, B.op1(::Op::FConv, IT_F64, fv));
