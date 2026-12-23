@@ -155,6 +155,8 @@ bool mtl_ctx_workarounds(Device& d, usr::Vec<Wa>& out) {
            out.push({T::RENDER_RING_BASE + T::RING_MI_MODE, 0, reg::masked_dis(T::TGL_NESTED_BB_EN), true});
 }
 
+constexpr uint32_t kCommonSliceChicken1 = 0x7010, kRhwoDisable = 1u << 14;
+
 // dg1_ctx_workarounds_init() + gen12_ctx_workarounds_init() (L/gt/intel_workarounds.c:715-791), emitted as one LRI
 // like intel_engine_emit_ctx_wa(); non-masked entries take the current (steered) value.
 bool ctx_workarounds(Device& d, usr::Vec<Wa>& out) {
@@ -173,13 +175,17 @@ bool ctx_workarounds(Device& d, usr::Vec<Wa>& out) {
                      reg::masked_field(T::GEN9_PREEMPT_GPGPU_LEVEL_MASK, T::GEN9_PREEMPT_GPGPU_THREAD_GROUP_LEVEL), true}) &&
            out.push({T::GEN12_FF_MODE2, ~0u, T::FF_MODE2_TDS_TIMER_128 | T::FF_MODE2_GS_TIMER_224, false}) && // Wa_16011163337
            out.push({T::GEN8_WM_CHICKEN2, 0, d.rd(T::GEN8_WM_CHICKEN2) | T::WAIT_ON_DEPTH_STALL_DONE_DISABLE, false}) &&
+           // RHWO off except during resolves; render_depth.cc changes other bits of the register only (TGL vol 14, "RHWO")
+           (!d.igpu || out.push({kCommonSliceChicken1, 0, reg::masked_en(kRhwoDisable), true})) &&
            (d.igpu || out.push({T::HIZ_CHICKEN, 0, reg::masked_en(T::DG1_HZ_READ_SUPPRESSION_OPTIMIZATION_DISABLE), true})); // Wa_22010493298
 }
 
+// Integrated parts: a depth flush needs the depth stall (TGL vol 14, "PIPE_CONTROL with Depth stall").
 void emit_barrier(Engine& e) {
     ring_emit(e, T::GFX_OP_PIPE_CONTROL);
     ring_emit(e, T::PIPE_CONTROL_CS_STALL | T::PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH | T::PIPE_CONTROL_DEPTH_CACHE_FLUSH |
-                     T::PIPE_CONTROL_DC_FLUSH_ENABLE | T::PIPE_CONTROL_FLUSH_ENABLE);
+                     T::PIPE_CONTROL_DC_FLUSH_ENABLE | T::PIPE_CONTROL_FLUSH_ENABLE |
+                     (e.d->igpu ? T::PIPE_CONTROL_DEPTH_STALL : 0));
     for (uint32_t i = 0; i < 4; ++i) ring_emit(e, 0);
 }
 

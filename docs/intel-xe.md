@@ -1167,8 +1167,19 @@ the GGTT region in system memory, firmware plane adoption with flips, BCS0 and R
   `CMD_CCTL` and `BLIT_CCTL` use index 3. The PAT is the required one (WB, WC, WT, UC), as on DG1.
   The render path still uses MOCS index 5 (L3 uncached, LLC write-back on these parts); index 2 (L3 and LLC) is the
   faster choice for milestone 4.
-- **Workarounds:** the DG1-only context workarounds (FP blend strict mode, HiZ read suppression) are left out. The
-  TGL vol 14 list (by title, without the Linux WA numbers) still has to be checked entry by entry.
+- **Workarounds** (TGL vol 14, listed by title without WA numbers): the DG1-only context workarounds (FP blend
+  strict mode, HiZ read suppression) are left out. Added on integrated parts: `0x7010` bit 14 (RHWO off) and the
+  depth stall with every depth flush in the first-request barrier. Checked against vol 14 and still open:
+  - RHWO has to be on again during resolve passes ("except during resolve pass"); it stays off for now.
+  - UP3/UP4/H35: clear idle messages (`0x2050` bit 0) and wait for the CS FSM before setting `0x20A0` bit 19.
+  - H81: `0xE4F4` bit 8 (PIPE_CONTROL deref enhancement off) and `0xE48C` bit 9 (TDL push off).
+  - `CTX_TIMESTAMP` restore through the indirect context batch; sampler and CS power context values repeated
+    in the RC6 workaround batch once RC6 is enabled.
+  - State cache invalidate next to the constant cache invalidate (render_state.cc, render_compute.cc), and a
+    render target flush in the PIPE_CONTROL before PIPELINE_SELECT GPGPU.
+  - Display: `BW_BUDDY_CTL0/1` TLB request timer 8 (milestone 3).
+  The DG1 path may need the same depth stall and RHWO entries; DG1 behaviour is unchanged until checked against
+  DG1 documentation. RKL and ADL have their own workaround volumes, not checked yet.
 - **Firmware:** none. Execlists work without GuC; HuC is media only; DMC only for display power states. Linux
   loads DMC on these parts by default.
 
