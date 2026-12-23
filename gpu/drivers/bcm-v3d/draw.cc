@@ -409,7 +409,8 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
 
     ClStream& s = b.bcl;
     DrawBounds bounds;
-    if (!emit_state(s, ver, st, b, lines_or_points(dr.prim), fp.writes_z || fp.disable_ez, bounds)) return false;
+    const bool ez = batch_early_z(b, st, fp.writes_z || fp.disable_ez);
+    if (!emit_state(s, ver, st, b, lines_or_points(dr.prim), ez, bounds)) return false;
     varying_flags(s, ver, st, fp);
     const uint32_t oq = st.count_samples ? g_pipe.oq_addr : 0;
     if (oq != b.oq) cl::occlusion_query_counter(s.w(), ver, oq), b.oq = oq;

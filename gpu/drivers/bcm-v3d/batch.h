@@ -35,6 +35,9 @@ struct Batch {
     ClStream bcl;
     uint32_t draws = 0;
     uint32_t oq = 0; // occlusion counter the binning list counts into, 0: none
+    // Early Z of the batch (Mesa v3d_update_job_ez): the direction of the first deciding draw holds for the frame
+    enum Ez : uint8_t { kEzUndecided, kEzLtLe, kEzGtGe, kEzDisabled } ez = kEzUndecided, first_ez = kEzUndecided;
+    bool ez_decided = false;
     bool cleared_color[kMaxRts] = {}, cleared_zs = false;
 };
 
@@ -44,6 +47,8 @@ bool batch_targets(uint32_t ver, const gpu::pipe::State& st, TargetKey* color, u
 bool batch_use(Device& d, Queue& q, Arena& a, Batch& b, const gpu::pipe::State& st);
 // A clear of whole targets before any draw becomes the tile buffer clear; false: it needs a draw
 bool batch_clear(Device& d, Queue& q, Arena& a, Batch& b, const gpu::pipe::State& st, const gpu::pipe::Clear& c);
+// Early Z of a draw with this depth/stencil state into the batch; fs_z: the shader writes depth or discards
+bool batch_early_z(Batch& b, const gpu::pipe::State& st, bool fs_z);
 // Submits the open batch; seq gets its job, 0 if nothing was open
 bool batch_flush(Device& d, Queue& q, Arena& a, Batch& b, uint64_t* seq = nullptr);
 

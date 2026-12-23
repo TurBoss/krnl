@@ -13,11 +13,11 @@ struct DrawBounds {
     uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0; // clip window, [x0, x1)
 };
 
-// The packets of rasterization, depth/stencil, blending and viewport for draws of st into batch b. depth_writes:
-// the fragment shader writes Z or discards (no early Z). False: the state has no V3D equivalent.
+// The packets of rasterization, depth/stencil, blending and viewport for draws of st into batch b; early_z from
+// batch_early_z(). False: out of memory.
 bool state_supported(uint32_t ver, const gpu::pipe::State& st);
 bool emit_state(ClStream& cl, uint32_t ver, const gpu::pipe::State& st, const Batch& b, bool points_or_lines,
-                bool late_z, DrawBounds& bounds);
+                bool early_z, DrawBounds& bounds);
 // Viewport depth scale and offset (out) from clip to window z
 float viewport_z(const gpu::pipe::State& st, float& offset);
 // V3D primitive of a pipe primitive; false for those that need conversion first

@@ -264,6 +264,8 @@ static void test_draw(uint32_t ver) {
     CHECK(batch_flush(d, g_pipe.queue, g_pipe.arena, g_pipe.batch));
     validate_last(ver);
     CHECK(g_pipe.batch.zs_key.addr == zb && g_pipe.batch.zs_key.tiling != cl::kRaster);
+    // LESS with a stencil test that always passes keeps early Z in the LT/LE direction
+    CHECK(g_pipe.batch.frame.early_z && !g_pipe.batch.frame.early_z_greater);
     CHECK(count_op(ver, g_jobs.back().bin_start, g_jobs.back().bin_end, cl::kStencilCfg) == 2);
     const Batch& bt = g_pipe.batch;
     CHECK(bt.color_key[0].tiling == static_cast<uint8_t>(l.level[1].tiling) && bt.color[0].io.format == bt.color_key[0].tiling);

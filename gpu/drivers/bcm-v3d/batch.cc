@@ -146,6 +146,36 @@ bool batch_clear(Device& d, Queue& q, Arena& a, Batch& b, const P::State& st, co
     return true;
 }
 
+bool batch_early_z(Batch& b, const P::State& st, bool fs_z) {
+    using abi::PipeCompare;
+    if (b.first_ez == Batch::kEzDisabled) return false;
+    if (!b.ez_decided) {
+        b.ez_decided = true;
+        // GFXH-1918: depth loaded into a frame of odd width or height gives wrong early Z values
+        const bool load = st.ds.depth_test && b.zs.load;
+        if (!b.zs_key.addr || (load && ((b.frame.width & 1) || (b.frame.height & 1))))
+            return b.first_ez = b.ez = Batch::kEzDisabled, false;
+    }
+    Batch::Ez want = Batch::kEzUndecided;
+    if (st.ds.depth_test) {
+        switch (st.ds.depth_func) {
+        case PipeCompare::kLess: case PipeCompare::kLessEqual: want = Batch::kEzLtLe; break;
+        case PipeCompare::kGreater: case PipeCompare::kGreaterEqual: want = Batch::kEzGtGe; break;
+        case PipeCompare::kNever: case PipeCompare::kEqual: break;
+        default: want = Batch::kEzDisabled;
+        }
+        // Stencil updates on a failed depth test or a stencil test that can fail go against early Z
+        auto stencil_ez = [](const P::Stencil& t) { return t.zfail == abi::PipeStencilOp::kKeep && t.func == PipeCompare::kAlways; };
+        if (st.ds.stencil && !(stencil_ez(st.ds.front) && stencil_ez(st.ds.back))) want = Batch::kEzDisabled;
+    }
+    if (want == Batch::kEzDisabled) b.ez = Batch::kEzDisabled;
+    else if (want != Batch::kEzUndecided && b.ez != Batch::kEzDisabled)
+        b.ez = b.ez == Batch::kEzUndecided || b.ez == want ? want : Batch::kEzDisabled;
+    if (fs_z) b.ez = Batch::kEzDisabled;
+    if (b.first_ez == Batch::kEzUndecided && (b.ez != Batch::kEzDisabled || !b.draws)) b.first_ez = b.ez;
+    return b.ez != Batch::kEzDisabled;
+}
+
 bool batch_flush(Device& d, Queue& q, Arena& a, Batch& b, uint64_t* seq) {
     if (seq) *seq = 0;
     if (!b.open) return true;
@@ -154,6 +184,7 @@ bool batch_flush(Device& d, Queue& q, Arena& a, Batch& b, uint64_t* seq) {
     Frame& f = b.frame;
     f.draws = b.draws ? b.draws : 1;
     f.draw_x0 = f.draw_y0 = 0, f.draw_x1 = f.width, f.draw_y1 = f.height;
+    f.early_z = b.ez_decided && b.first_ez != Batch::kEzDisabled, f.early_z_greater = b.first_ez == Batch::kEzGtGe;
     if (!bcl_end(b.bcl.w(), ver) || !b.bcl.ok()) return false;
     // Room for the configuration, the dummy tiles and every supertile of every layer
     const uint32_t rcl_bytes = 1024u + f.layers * (256u + 3u * kMaxSupertiles);

@@ -63,7 +63,7 @@ bool state_supported(uint32_t ver, const P::State& st) {
     return true;
 }
 
-bool emit_state(ClStream& s, uint32_t ver, const P::State& st, const Batch& b, bool points_or_lines, bool late_z,
+bool emit_state(ClStream& s, uint32_t ver, const P::State& st, const Batch& b, bool points_or_lines, bool early_z,
                 DrawBounds& bounds) {
     const P::Raster& rs = st.rs;
     const bool discard = rs.flags & abi::kPipeRsDiscard;
@@ -80,7 +80,7 @@ bool emit_state(ClStream& s, uint32_t ver, const P::State& st, const Batch& b, b
     const bool depth = b.zs_key.addr && st.ds.depth_test;
     c.depth_func = depth ? static_cast<uint32_t>(st.ds.depth_func) : 7u;
     c.z_updates = depth && st.ds.depth_write;
-    c.early_z = c.early_z_updates = depth && !late_z && b.frame.early_z;
+    c.early_z_updates = early_z, c.early_z = early_z && depth; // Mesa v3dx_emit.c
     c.stencil = b.zs_key.addr && st.ds.stencil;
     bool blend = false;
     for (uint32_t i = 0; i < b.rts; ++i) blend |= b.color_key[i].addr && st.blend[i].enable;
