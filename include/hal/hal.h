@@ -89,6 +89,12 @@ struct alignas(16) TaskContext {
         uint32_t vrsave;
         uint8_t valid;
     } altivec;
+#elif defined(__sparc__) && !defined(__arch64__)
+    // User register windows a trap could not spill to their unmapped stack yet
+    struct WindowBuf {
+        uint32_t count;
+        uint32_t win[7][17]; // %sp, %l0..%l7, %i0..%i7
+    } wbuf;
 #endif
     uint8_t fpu_valid;
     bool step; // set with ctx_set_step

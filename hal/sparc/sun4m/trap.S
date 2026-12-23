@@ -26,6 +26,38 @@
 .equ TF_SFSR, 0x54
 .equ TF_SFAR, 0x58
 
+/*
+ * Branches to \bad unless the 64-byte window save area at \sp is user accessible:
+ * the SRMMU probe of its page(s) must find a PTE with user access (\mask, \want).
+ */
+.macro USER_WIN_PROBE sp, t1, t2, mask, want, bad
+    andcc   \sp, 7, %g0
+    bnz     \bad
+    andn    \sp, 0xfff, \t1
+    or      \t1, 0x400, \t1
+    lda     [\t1] 0x03, \t2
+    and     \t2, \mask, \t2
+    cmp     \t2, \want
+    bne     \bad
+    and     \sp, 0xfff, \t1
+    cmp     \t1, 0xfc0
+    bleu    .Lprobe_ok\@
+    add     \sp, 0x3c, \t1
+    andn    \t1, 0xfff, \t1
+    or      \t1, 0x400, \t1
+    lda     [\t1] 0x03, \t2
+    and     \t2, \mask, \t2
+    cmp     \t2, \want
+    bne     \bad
+    nop
+.Lprobe_ok\@:
+.endm
+/* PTE with ET=2 and ACC 1 or 3 (user RW), or ACC 0 to 3 (user readable) */
+.equ PTE_W_MASK, 0x17
+.equ PTE_W_WANT, 0x06
+.equ PTE_R_MASK, 0x13
+.equ PTE_R_WANT, 0x02
+
 /* Each SPARCv8 trap table entry is 16 bytes (4 instructions). */
 .macro TRAP_VEC tt
     rd      %psr, %l0
@@ -105,15 +137,24 @@ sparc32_trap_table:
  * Window Overflow (trap 0x05):
  * Entered with ET=0, CWP already decremented into the invalid window.
  * Save %g1 in %l7, rotate WIM right by 1 (mod 8), spill the window at CWP-1.
+ * A user window whose stack the probe rejects goes to the common trap as tt 0x05,
+ * which stashes it and retries the save after the C++ side resolved the page.
  */
 sparc32_win_overflow:
     mov     %g1, %l7
+    mov     %g2, %l6
+    mov     %g3, %l5
     rd      %wim, %l3
     srl     %l3, 1, %l4
-    sll     %l3, 7, %l5
-    or      %l4, %l5, %g1
+    sll     %l3, 7, %g1
+    or      %l4, %g1, %g1
     and     %g1, 0xFF, %g1
+    andcc   %l0, 0x40, %g0
     save
+    bnz     2f
+    nop
+    USER_WIN_PROBE %sp, %g2, %g3, PTE_W_MASK, PTE_W_WANT, .Lwof_bad
+2:
     wr      %g1, %g0, %wim
     nop; nop; nop
     st      %l0, [%sp + 0x00]
@@ -134,25 +175,43 @@ sparc32_win_overflow:
     st      %i7, [%sp + 0x3C]
     restore
     mov     %l7, %g1
+    mov     %l6, %g2
+    mov     %l5, %g3
     wr      %l0, %g0, %psr
     nop; nop; nop
     jmpl    %l1, %g0
     rett    %l2
+.Lwof_bad:
+    sethi   %hi(g_sparc32_win_fault_va), %g2
+    st      %sp, [%g2 + %lo(g_sparc32_win_fault_va)]
+    restore
+    mov     %l7, %g1
+    mov     %l6, %g2
+    mov     %l5, %g3
+    ba      sparc32_common_trap
+    mov     0x05, %l3
 
 /*
  * Window Underflow (trap 0x06):
  * Rotate WIM left by 1 (mod 8), restore twice into target window, reload 16 regs.
+ * A user window whose stack the probe rejects goes to the common trap as tt 0x06.
  */
 sparc32_win_underflow:
-    rd      %wim, %l3
-    sll     %l3, 1, %l4
-    srl     %l3, 7, %l5
+    rd      %wim, %l6
+    sll     %l6, 1, %l4
+    srl     %l6, 7, %l5
     or      %l4, %l5, %l3
     and     %l3, 0xFF, %l3
     wr      %l3, %g0, %wim
     nop; nop; nop
+    andcc   %l0, 0x40, %g0
     restore
     restore
+    bnz     2f
+    nop
+    /* the target window's registers are free until they are loaded */
+    USER_WIN_PROBE %sp, %l0, %l1, PTE_R_MASK, PTE_R_WANT, .Lwuf_bad
+2:
     ld      [%sp + 0x00], %l0
     ld      [%sp + 0x04], %l1
     ld      [%sp + 0x08], %l2
@@ -175,6 +234,15 @@ sparc32_win_underflow:
     nop; nop; nop
     jmpl    %l1, %g0
     rett    %l2
+.Lwuf_bad:
+    sethi   %hi(g_sparc32_win_fault_va), %l0
+    st      %sp, [%l0 + %lo(g_sparc32_win_fault_va)]
+    save
+    save
+    wr      %l6, %g0, %wim
+    nop; nop; nop
+    ba      sparc32_common_trap
+    mov     0x06, %l3
 
 /*
  * Common trap handler:
@@ -185,17 +253,51 @@ sparc32_common_trap:
     andcc   %l0, 0x40, %g0
     bnz     1f
     nop
-    /* From user: switch to kernel trap stack. */
-    sethi   %hi(_trap_stack_top), %sp
-    or      %sp, %lo(_trap_stack_top), %sp
+    /*
+     * From user: frame on the kernel trap stack. %sp is set once the user windows are
+     * spilled: in the invalid trap window the outs are the ins of the oldest user window.
+     */
+    sethi   %hi(_trap_stack_top), %l4
+    or      %l4, %lo(_trap_stack_top), %l4
     ba      2f
-    sub     %sp, TF_SIZE + 96, %sp
+    sub     %l4, TF_SIZE, %l4
 1:
-    /* From kernel: allocate frame below trapped %sp (%i6). */
+    /* From kernel: an invalid trap window first spills the kernel window below it, as overflow does. */
+    rd      %wim, %l4
+    and     %l0, 0x07, %l5
+    srl     %l4, %l5, %l5
+    andcc   %l5, 1, %g0
+    bz      11f
+    srl     %l4, 1, %l5
+    sll     %l4, 7, %l6
+    or      %l5, %l6, %l5
+    and     %l5, 0xFF, %l5
+    save
+    st      %l0, [%sp + 0x00]
+    st      %l1, [%sp + 0x04]
+    st      %l2, [%sp + 0x08]
+    st      %l3, [%sp + 0x0C]
+    st      %l4, [%sp + 0x10]
+    st      %l5, [%sp + 0x14]
+    st      %l6, [%sp + 0x18]
+    st      %l7, [%sp + 0x1C]
+    st      %i0, [%sp + 0x20]
+    st      %i1, [%sp + 0x24]
+    st      %i2, [%sp + 0x28]
+    st      %i3, [%sp + 0x2C]
+    st      %i4, [%sp + 0x30]
+    st      %i5, [%sp + 0x34]
+    st      %i6, [%sp + 0x38]
+    st      %i7, [%sp + 0x3C]
+    restore
+    wr      %l5, %g0, %wim
+    nop; nop; nop
+11:
+    /* allocate frame below trapped %sp (%i6) */
     sub     %i6, TF_SIZE + 96, %sp
-2:
-    /* Save globals, trapped %o0..%o7 (%i0..%i7), PSR, PC, nPC, Y, TT into [sp + 96]. */
     add     %sp, 96, %l4
+2:
+    /* Save globals, trapped %o0..%o7 (%i0..%i7), PSR, PC, nPC, Y, TT into [%l4]. */
     st      %g0, [%l4 + TF_G + 0x00]
     st      %g1, [%l4 + TF_G + 0x04]
     st      %g2, [%l4 + TF_G + 0x08]
@@ -236,8 +338,17 @@ sparc32_common_trap:
     ba      5f
     st      %g3, [%l4 + TF_SFAR]
 4:
+    /* tt 0x05/0x06 from the window handlers: the user stack address they could not reach */
     st      %g0, [%l4 + TF_SFSR]
+    cmp     %l3, 0x05
+    be      41f
+    cmp     %l3, 0x06
+    bne     5f
     st      %g0, [%l4 + TF_SFAR]
+41:
+    sethi   %hi(g_sparc32_win_fault_va), %g1
+    ld      [%g1 + %lo(g_sparc32_win_fault_va)], %g2
+    st      %g2, [%l4 + TF_SFAR]
 5:
     /*
      * If trapped from user mode, spill ALL valid user register windows to their
@@ -249,9 +360,12 @@ sparc32_common_trap:
     bnz     6f
     nop
 
-    /* Spill user windows using %g1=old_wim, %g2=steps, %g3=tmp, %g4=tmp (all saved in TrapFrame). */
+    /* Spill user windows using %g1=old_wim, %g2=steps, %g3..%g6=tmp, %g7=stash (all saved in TrapFrame). */
     rd      %wim, %g1
     mov     0, %g2
+    sethi   %hi(g_sparc32_win_stash), %g7
+    or      %g7, %lo(g_sparc32_win_stash), %g7
+    st      %g0, [%g7]
     wr      %g0, %g0, %wim
     nop; nop; nop
 .Lspill_user:
@@ -264,7 +378,8 @@ sparc32_common_trap:
     andcc   %g1, %g4, %g0
     bnz     .Lspill_done
     nop
-    /* Spill this user window to [%sp]. */
+    /* Spill this user window to [%sp], or stash it when its stack is not mapped writable. */
+    USER_WIN_PROBE %sp, %g3, %g4, PTE_W_MASK, PTE_W_WANT, .Lspill_stash
     st      %l0, [%sp + 0x00]
     st      %l1, [%sp + 0x04]
     st      %l2, [%sp + 0x08]
@@ -283,6 +398,34 @@ sparc32_common_trap:
     st      %i7, [%sp + 0x3C]
     ba      .Lspill_user
     nop
+.Lspill_stash:
+    /* entry n at 4 + n * 68: %sp, %l0..%l7, %i0..%i7 */
+    ld      [%g7], %g3
+    add     %g3, 1, %g4
+    st      %g4, [%g7]
+    sll     %g3, 6, %g4
+    sll     %g3, 2, %g5
+    add     %g4, %g5, %g4
+    add     %g4, %g7, %g4
+    st      %sp, [%g4 + 0x04]
+    st      %l0, [%g4 + 0x08]
+    st      %l1, [%g4 + 0x0C]
+    st      %l2, [%g4 + 0x10]
+    st      %l3, [%g4 + 0x14]
+    st      %l4, [%g4 + 0x18]
+    st      %l5, [%g4 + 0x1C]
+    st      %l6, [%g4 + 0x20]
+    st      %l7, [%g4 + 0x24]
+    st      %i0, [%g4 + 0x28]
+    st      %i1, [%g4 + 0x2C]
+    st      %i2, [%g4 + 0x30]
+    st      %i3, [%g4 + 0x34]
+    st      %i4, [%g4 + 0x38]
+    st      %i5, [%g4 + 0x3C]
+    st      %i6, [%g4 + 0x40]
+    st      %i7, [%g4 + 0x44]
+    ba      .Lspill_user
+    nop
 .Lspill_done:
     /* Walk back %g2 windows via `save` to return to the trap window. */
     subcc   %g2, 1, %g2
@@ -297,6 +440,7 @@ sparc32_common_trap:
     sll     %g2, %g1, %g2
     wr      %g2, %g0, %wim
     nop; nop; nop
+    sub     %l4, 96, %sp
 
 6:
     /* Re-enable traps (ET=1) with PIL=15 so nested window traps work in C++. */

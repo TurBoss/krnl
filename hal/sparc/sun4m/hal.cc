@@ -30,6 +30,10 @@ struct TrapFrame32 {
 static_assert(sizeof(TrapFrame32) == 96);
 static_assert(sizeof(TrapFrame32) <= sizeof(hal::TaskContext::storage));
 [[noreturn]] void hal_enter_user_mode_asm(const TrapFrame32* frame);
+// trap.S: user windows the trap entry could not spill (count, then 17 words each), and the
+// user stack address a window handler could not reach
+uint32_t g_sparc32_win_stash[1 + 7 * 17];
+uint32_t g_sparc32_win_fault_va;
 }
 
 namespace {
@@ -370,6 +374,35 @@ bool copy_to_user(hal::VirtAddr dst, const void* src, size_t len) {
                                               [](hal::PhysAddr pa) { return static_cast<uintptr_t>(pa); });
 }
 
+[[noreturn]] void halt();
+
+// Moves the windows the trap entry stashed (trap.S) into the current task.
+void take_stashed_windows() {
+    const uint32_t n = g_sparc32_win_stash[0];
+    g_sparc32_win_stash[0] = 0;
+    if (!g_current_ctx) return;
+    auto& b = g_current_ctx->wbuf;
+    for (uint32_t i = 0; i < n && b.count < 7u; ++i) memcpy(b.win[b.count++], &g_sparc32_win_stash[1u + i * 17u], 68u);
+}
+
+// Writes the current task's stashed windows to its stack, faulting the pages in; false
+// when the task was killed or blocked and another one is current now.
+bool flush_windows() {
+    while (g_current_ctx && g_current_ctx->wbuf.count > 0) {
+        auto& b = g_current_ctx->wbuf;
+        const uint32_t* w = b.win[b.count - 1u];
+        if ((w[0] & 7u) == 0 && copy_to_user(w[0], w + 1, 64u)) {
+            --b.count;
+            continue;
+        }
+        if (!g_callbacks || !g_callbacks->on_user_fault) halt();
+        const hal::TaskContext* ctx = g_current_ctx;
+        g_callbacks->on_user_fault(0x09u, g_current_task->pc, w[0]);
+        if (g_current_ctx != ctx) return false;
+    }
+    return true;
+}
+
 void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr user_sp, hal::Word arg0) {
     auto* f = reinterpret_cast<TrapFrame32*>(ctx->storage);
     memset(f, 0, sizeof(*f));
@@ -383,6 +416,7 @@ void task_init_context(hal::TaskContext* ctx, hal::VirtAddr entry, hal::VirtAddr
     // SPARCv8 Linux ABI: 64-byte register window save area below argc at [sp + 64].
     f->o[6] = static_cast<uint32_t>((user_sp - 64u) & ~7u);
     ctx->fpu_valid = 0;
+    ctx->wbuf.count = 0;
     ctx->step = false;
     ctx->tls = 0;
 }
@@ -518,6 +552,7 @@ void task_set_current(hal::TaskContext* ctx, hal::AspaceId aspace) {
 }
 
 [[noreturn]] void task_run_current() {
+    while (g_current_ctx && g_current_ctx->wbuf.count > 0) flush_windows();
     hal_enter_user_mode_asm(g_current_task);
 }
 
@@ -556,7 +591,9 @@ void wait_for_interrupt() {
 
 } // namespace
 
-extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
+namespace {
+
+void trap_dispatch(TrapFrame32* frame) {
     const bool from_user = (frame->psr & 0x40u) == 0u;
     TrapFrame32* caller = (from_user && g_current_task) ? g_current_task : nullptr;
     if (caller) *caller = *frame;
@@ -615,6 +652,16 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
         return;
     }
 
+    // The window handlers could not reach the user stack at sfar: the entry flush wrote an
+    // overflowing window, an underflowing one needs its page before the restore is retried
+    if (from_user && (frame->tt == 0x05u || frame->tt == 0x06u)) {
+        uint32_t w[16];
+        if (frame->tt == 0x05u || ((frame->sfar & 7u) == 0 && copy_from_user(w, frame->sfar, sizeof(w)))) return;
+        if (g_callbacks && g_callbacks->on_user_fault) g_callbacks->on_user_fault(0x09u, frame->pc, frame->sfar);
+        if (g_current_task) *frame = *g_current_task;
+        return;
+    }
+
     if (!from_user) {
         console_write("[sparc32] KERNEL TRAP tt=0x", 27);
         const char* hex = "0123456789abcdef";
@@ -642,6 +689,28 @@ extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
         }
     }
     halt();
+}
+
+} // namespace
+
+extern "C" void hal_trap_dispatch(TrapFrame32* frame) {
+    const bool from_user = (frame->psr & 0x40u) == 0u;
+    if (!from_user) {
+        trap_dispatch(frame);
+        return;
+    }
+    // Stashed windows first: the trap is retried from its saved state if their task cannot go on
+    take_stashed_windows();
+    if (g_current_task) *g_current_task = *frame;
+    bool switched = !flush_windows();
+    if (!switched) trap_dispatch(frame);
+    while (g_current_ctx && g_current_ctx->wbuf.count > 0) {
+        if (!flush_windows()) switched = true;
+    }
+    if (switched) {
+        if (!g_current_task) halt();
+        *frame = *g_current_task;
+    }
 }
 
 extern "C" [[noreturn]] void hal_main(uint32_t prom_vec) {
