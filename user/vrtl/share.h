@@ -20,6 +20,7 @@ namespace vrtl {
 struct ShareSpec {
     std::string tag, directory;
     bool read_only = false;
+    bool unchanging = false; // the guest may keep all it has seen
 
     bool parse(const char* text); // TAG=DIRECTORY[,ro]
 };

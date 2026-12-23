@@ -70,7 +70,8 @@ struct FuseAttrOut {
 };
 
 constexpr uint32_t kFuseAsyncRead = 1u << 0, kFuseAtomicOTrunc = 1u << 3, kFuseBigWrites = 1u << 5, kFuseDoReaddirplus = 1u << 13, kFuseReaddirplusAuto = 1u << 14,
-                   kFuseParallelDirops = 1u << 18, kFuseMaxPages = 1u << 22;
+                   kFuseNoOpenSupport = 1u << 17, kFuseParallelDirops = 1u << 18, kFuseMaxPages = 1u << 22, kFuseCacheSymlinks = 1u << 23;
+constexpr uint32_t kFuseOpenKeepCache = 1u << 1, kFuseOpenCacheDir = 1u << 3, kFuseOpenNoFlush = 1u << 5; // FuseOpenOut::open_flags
 struct FuseInitIn {
     uint32_t major, minor, max_readahead, flags;
 };

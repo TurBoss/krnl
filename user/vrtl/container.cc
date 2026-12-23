@@ -200,7 +200,7 @@ int run_container(int argc, char** argv) {
     if (!kernel.read(c.kernel) || !initrd.read(c.initrd) || !vm.create(static_cast<uint64_t>(c.mib) << 20)) return kFailed;
     if (!can_run_kernel(vm, cpus) || !load_kernel(vm, kernel, initrd, command_line(c).c_str())) return kFailed;
     Devices devices;
-    if (c.disk ? !devices.add_disk(vm, (c.root + (c.keep ? "" : ",ro")).c_str(), cpus) : !devices.add(VirtioFs::open(vm, {"root", c.root, !c.keep}))) return kFailed;
+    if (c.disk ? !devices.add_disk(vm, (c.root + (c.keep ? "" : ",ro")).c_str(), cpus) : !devices.add(VirtioFs::open(vm, {"root", c.root, !c.keep, !c.keep}))) return kFailed;
     for (const ShareSpec& s : c.shares)
         if (!devices.add(VirtioFs::open(vm, s))) return kFailed;
     VirtioVsock* const vsock = new VirtioVsock(vm);

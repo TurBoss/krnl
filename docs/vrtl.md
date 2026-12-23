@@ -39,7 +39,7 @@ vrtl run -publish 8080:80 -volume /srv/www:/www,ro -env MODE=test -user nobody a
 IMAGE is a directory with the files of the root (`docker export` or a distribution's root archive, unpacked), an OCI bundle,
 whose `config.json` gives the arguments, environment, directory, user, host name and bind mounts, or a disk image or block
 device with a file system. The image stays as it is: changes go to an overlay in the guest's memory, unless `-keep on` is
-given. `vrtl run` without arguments lists the options. The guest has 512 MiB, up to 8 CPUs and the network behind the NAT
+given; without it the guest caches all it reads of the image, so do not change that meanwhile. `vrtl run` without arguments lists the options. The guest has 512 MiB, up to 8 CPUs and the network behind the NAT
 unless told otherwise. The exit code is 127 for a missing program, 126 for one that cannot run and 125 if the guest failed,
 with its last kernel messages; `-verbose on` shows them all.
 

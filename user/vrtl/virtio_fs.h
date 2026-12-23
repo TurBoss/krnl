@@ -20,7 +20,7 @@ public:
 private:
     static constexpr uint32_t kPage = 4096, kMaxPages = 128; // of a read or write
 
-    VirtioFs(Vm& vm, Share* share, const std::string& tag);
+    VirtioFs(Vm& vm, Share* share, const ShareSpec& spec);
 
     const uint8_t* config(size_t& size) const override {
         size = sizeof(_config);
@@ -35,11 +35,15 @@ private:
     int read_directory(uint64_t node, const abi::FuseReadIn& in, bool plus, Chain& chain, size_t& written);
     void forget(const abi::FuseInHeader& h, const Chain& chain);
 
+    abi::FuseEntryOut entry_of(Share::Id id, const struct stat& st) const;
     ShareFilePtr file(uint64_t handle);
     uint64_t add(ShareFilePtr file);
     void release(uint64_t handle);
 
     std::unique_ptr<Share> _share;
+    const uint64_t _valid; // seconds for which the guest keeps names and attributes
+    const uint32_t _open_flags;
+    bool _no_open = false; // the guest reads files without handles
     hw::VirtioFsConfig _config{};
     Mutex _mutex;
     std::unordered_map<uint64_t, ShareFilePtr> _files;

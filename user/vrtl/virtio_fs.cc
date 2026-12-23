@@ -17,8 +17,6 @@ using namespace abi;
 
 namespace {
 
-constexpr uint64_t kValid = 1; // second, for changes that the host makes
-
 static_assert(Share::kRoot == kFuseRoot);
 
 FuseAttr attributes_of(const struct stat& st) {
@@ -30,8 +28,6 @@ FuseAttr attributes_of(const struct stat& st) {
     a.blksize = st.st_blksize ? st.st_blksize : 4096u;
     return a;
 }
-
-FuseEntryOut entry_of(Share::Id id, const struct stat& st) { return {id, 0, kValid, kValid, 0, 0, attributes_of(st)}; }
 
 // The names behind the arguments end with a zero byte each.
 bool names(const Chain& chain, size_t at, std::string* to, size_t count) {
@@ -54,14 +50,17 @@ VirtioFs* VirtioFs::open(Vm& vm, const ShareSpec& spec) {
         return nullptr;
     }
     Share* share = Share::open(spec);
-    return share ? new VirtioFs(vm, share, spec.tag) : nullptr;
+    return share ? new VirtioFs(vm, share, spec) : nullptr;
 }
 
-VirtioFs::VirtioFs(Vm& vm, Share* share, const std::string& tag)
-    : VirtioWorkers(vm, {hw::kVirtioPciVendor, hw::kVirtioPciModern + hw::kVirtioIdFs, hw::kVirtioIdFs, 0x01, 0x80, 1}, 0, 2), _share(share) {
-    memcpy(_config.tag, tag.data(), tag.size());
+VirtioFs::VirtioFs(Vm& vm, Share* share, const ShareSpec& spec)
+    : VirtioWorkers(vm, {hw::kVirtioPciVendor, hw::kVirtioPciModern + hw::kVirtioIdFs, hw::kVirtioIdFs, 0x01, 0x80, 1}, 0, 2),
+      _share(share), _valid(spec.unchanging ? 86400 : 1), _open_flags(spec.unchanging ? kFuseOpenKeepCache | kFuseOpenCacheDir | kFuseOpenNoFlush : 0) {
+    memcpy(_config.tag, spec.tag.data(), spec.tag.size());
     _config.request_queues = 1;
 }
+
+FuseEntryOut VirtioFs::entry_of(Share::Id id, const struct stat& st) const { return {id, 0, _valid, _valid, 0, 0, attributes_of(st)}; }
 
 ShareFilePtr VirtioFs::file(uint64_t handle) {
     Guard guard(_mutex);
@@ -125,7 +124,7 @@ int VirtioFs::change(const FuseInHeader& h, const Chain& chain, FuseAttrOut& out
     const ShareFilePtr f = in.valid & kFuseSetFh ? file(in.fh) : nullptr;
     if (const int error = _share->change(h.nodeid, c, f.get())) return error;
     if (const int error = _share->attributes(h.nodeid, st)) return error;
-    out = {kValid, 0, 0, attributes_of(st)};
+    out = {_valid, 0, 0, attributes_of(st)};
     return 0;
 }
 
@@ -176,7 +175,8 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
         out.major = kFuseMajor, out.minor = kFuseMinor;
         if (in.major == kFuseMajor) { // else it asks again
             out.max_readahead = in.max_readahead;
-            out.flags = in.flags & (kFuseAsyncRead | kFuseAtomicOTrunc | kFuseBigWrites | kFuseDoReaddirplus | kFuseReaddirplusAuto | kFuseParallelDirops | kFuseMaxPages);
+            out.flags = in.flags & (kFuseAsyncRead | kFuseAtomicOTrunc | kFuseBigWrites | kFuseDoReaddirplus | kFuseReaddirplusAuto | kFuseParallelDirops | kFuseMaxPages | (_open_flags ? kFuseCacheSymlinks : 0u));
+            _no_open = _open_flags && in.flags & kFuseNoOpenSupport;
             out.max_background = 64, out.congestion_threshold = 48;
             out.max_write = (in.flags & kFuseMaxPages ? kMaxPages : 32u) * kPage;
             out.time_gran = 1'000'000'000;
@@ -185,10 +185,17 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
         return answer(out);
     }
     case kFuseDestroy: return 0;
-    case kFuseLookup: return names(chain, kIn, name, 1) ? entry(_share->lookup(h.nodeid, name[0], id, st)) : EINVAL;
+    case kFuseLookup: {
+        if (!names(chain, kIn, name, 1)) return EINVAL;
+        const int error = _share->lookup(h.nodeid, name[0], id, st);
+        if (error != ENOENT || !_open_flags) return entry(error);
+        FuseEntryOut none{}; // node 0: the guest keeps in mind that there is no such file
+        none.entry_valid = _valid;
+        return answer(none);
+    }
     case kFuseGetattr: {
         const int error = _share->attributes(h.nodeid, st);
-        return error ? error : answer(FuseAttrOut{kValid, 0, 0, attributes_of(st)});
+        return error ? error : answer(FuseAttrOut{_valid, 0, 0, attributes_of(st)});
     }
     case kFuseSetattr: {
         FuseAttrOut out{};
@@ -235,9 +242,10 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
     case kFuseOpendir: {
         FuseOpenIn in{};
         if (!chain.get(kIn, in)) return EINVAL;
+        if (_no_open && h.opcode == kFuseOpen) return ENOSYS; // for all files from now on
         ShareFilePtr f;
         if (const int error = _share->open(h.nodeid, share_open_flags(in.flags), f)) return error;
-        return answer(FuseOpenOut{add(std::move(f)), 0, 0});
+        return answer(FuseOpenOut{add(std::move(f)), _open_flags, 0});
     }
     case kFuseRelease:
     case kFuseReleasedir: {
@@ -250,7 +258,9 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
     case kFuseWrite: {
         FuseReadIn in{};
         if (!chain.get(kIn, in)) return EINVAL;
-        const ShareFilePtr f = file(in.fh);
+        ShareFilePtr f = file(in.fh);
+        if (!f && _no_open)
+            if (const int error = _share->open(h.nodeid, O_RDONLY, f)) return error;
         if (!f) return EBADF;
         const bool reads = h.opcode == kFuseRead;
         const size_t first = reads ? sizeof(FuseOutHeader) : kIn + sizeof(in), room = (reads ? chain.writable() : chain.readable()) - first;
