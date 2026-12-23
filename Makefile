@@ -459,6 +459,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/bus.o \
 	$(KERN_DIR)/irq.o \
 	$(KERN_DIR)/debug.o \
+	$(KERN_DIR)/random.o \
 	$(KERN_DIR)/reboot.o \
 	$(KERN_DIR)/mm.o \
 	$(KERN_DIR)/swap.o \
@@ -3492,7 +3493,7 @@ $(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR
 	$(CXX) $(CXXFLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 
 # Platform-independent microkernel archive (built once per ISA).
-KERN_HDRS := $(wildcard kern/*.h include/hal/*.h include/abi/*.h)
+KERN_HDRS := $(wildcard kern/*.h include/hal/*.h include/abi/*.h include/crypto/*.h)
 $(KERN_DIR)/mem.o: kern/mem.cc $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@

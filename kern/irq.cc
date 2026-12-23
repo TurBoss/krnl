@@ -544,6 +544,7 @@ bool irq_wake_claims(uint32_t irq, hal::CpuId cpu) {
 }
 
 void on_irq(hal::IrqId irq) {
+    random_event(irq);
     KernLockGuard guard;
     if (irq >= g_irq_lines.size()) return;
     IrqLine& line = g_irq_lines[irq];

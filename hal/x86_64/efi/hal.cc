@@ -25,6 +25,7 @@
 #include "../../common/usercopy.h"
 #include "../../common/x86_lapic.h"
 #include "../../common/x86_msi.h"
+#include "../../common/x86_random.h"
 #include "../../common/x86_vtd.h"
 #include "../../common/x86_iommu.h"
 #include "../../common/x86_cache.h"
@@ -2700,6 +2701,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .vm_set_regs = vm_set_regs_op,
         .vm_run = vm_run_op,
         .vm_attach_pci = vm_attach_pci_op,
+        .random = hal::x86::random_op,
     };
 
     // Ensure PIIX3 PIRQ[A..D] routing (bus 0, dev 1, fn 0, reg 0x60) is enabled for 8259A PIC.
