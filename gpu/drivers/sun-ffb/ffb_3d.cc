@@ -65,8 +65,8 @@ uint32_t stencil_op(const FbDev* dev, PipeStencilOp op) {
     case PipeStencilOp::kReplace: return 3;
     case PipeStencilOp::kIncrSat: return 4;
     case PipeStencilOp::kDecrSat: return 5;
-    case PipeStencilOp::kIncrWrap: note(dev, "stencil increment with wrap (saturating)"); return 4;
-    case PipeStencilOp::kDecrWrap: note(dev, "stencil decrement with wrap (saturating)"); return 5;
+    case PipeStencilOp::kIncrWrap: note(dev, "stencil operation"); return 4; // saturating
+    case PipeStencilOp::kDecrWrap: note(dev, "stencil operation"); return 5;
     }
     return 1;
 }
@@ -81,6 +81,7 @@ bool target(const FfbDev& d, const pipe::State& st, Spot& at, uint32_t& w, uint3
     w = c.width, h = c.height;
     if (st.zs.valid()) {
         if (!(d.caps & kCapZ)) return pipe_decline(d.base, "depth buffer without Z planes");
+        if (st.zs.fmt != PipeFmt::kZ24UnormS8Uint) return pipe_decline(d.base, "depth format", static_cast<uint32_t>(st.zs.fmt));
         w = w < st.zs.width ? w : st.zs.width, h = h < st.zs.height ? h : st.zs.height;
     }
     return true;
@@ -146,12 +147,10 @@ bool prepare(FfbDev& d, const pipe::State& st, const tnl::Batch& b, Draw& r) {
         if (k.func != s.func || k.fail != s.fail || k.zfail != s.zfail || k.zpass != s.zpass || k.ref != s.ref || k.mask != s.mask ||
             k.writemask != s.writemask)
             note(dev, "two-sided stencil (front state)");
-        if (s.ref > 15u || ((s.mask & 0xf0u) && (s.mask & 0xf0u) != 0xf0u) || ((s.writemask & 0xf0u) && (s.writemask & 0xf0u) != 0xf0u))
-            note(dev, "stencil values above 15 (4 stencil bits)");
         r.stencilctl = stencil_op(dev, s.fail) << 28 | stencil_op(dev, s.zfail) << 24 | stencil_op(dev, s.zpass) << 20 |
                        kCmpCode[static_cast<uint32_t>(s.func) & 7u] << 16; // the X clip test codes
         r.stencil = kStencilDefault | (s.mask & 0xfu) << 20;
-        r.consty = s.ref & 0xfu, r.ypmask = s.writemask & 0xfu;
+        r.consty = s.ref < 15u ? s.ref : 15u, r.ypmask = s.writemask & 0xfu; // GL clamps the reference to the 4 bits, masks have no others
     }
     if (r.stipple) {
         const pipe::CoordRows cr = pipe::coord_rows(st.rs.flags, st.rs.coord_row, h);

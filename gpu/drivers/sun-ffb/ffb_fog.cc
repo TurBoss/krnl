@@ -1,5 +1,5 @@
-// Elite3D fog by the depth cue unit: a 4 segment piecewise linear factor of the 28-bit window Z, tables as Sun's
-// oglSUNWafb.so.8 builds them (exact for linear orthographic fog, chords with small offsets otherwise)
+// Elite3D fog by the depth cue unit: a 4 segment piecewise linear factor of the 28-bit window Z. Perspective tables as Sun's
+// oglSUNWafb.so.8 builds them (chords with small offsets), orthographic ones of GL's |z_eye| on both sides of the eye
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -66,39 +66,37 @@ void swap(float& a, float& b) {
     a = b, b = t;
 }
 
+// Breakpoints D[0..n) of the eye distance with factors V into the table in the order of the window Z, the unused ones
+// repeat the last (flat)
+void table(const FogCtx& f, const float* D, const float* V, uint32_t n, float* F, float* Z) {
+    const bool down = n > 1 && fog_wz(f, D[n - 1]) < fog_wz(f, D[0]);
+    for (uint32_t i = 0; i < 5; ++i) {
+        const uint32_t k = down ? n - 1 - (i < n ? i : n - 1) : (i < n ? i : n - 1);
+        Z[i] = fog_wz(f, D[k]), F[i] = V[k];
+    }
+}
+
+// Linear fog of |d| over the orthographic volume: exact, corners at +-start and +-end. Sun leaves a volume behind the eye
+// and one around it beyond the fog range unfogged.
 void linear_ortho(const FogCtx& f, float s, float e, float* F, float* Z) {
-    const float dn = f.I[10] - f.I[14], df = -f.I[10] - f.I[14];
-    float k, b;
-    Z[2] = Z[3] = Z[4] = 1.0f;
-    F[2] = F[3] = F[4] = 0.0f;
-    if (dn > df) swap(s, e);
-    if (s == e) {
-        k = 0.0f, b = 1.0f;
-    } else {
-        k = static_cast<float>(-1.0 / static_cast<double>(e - s)), b = static_cast<float>(1.0 - static_cast<double>(k * s));
-        if (s > e) swap(s, e);
-    }
-    // the whole volume before the fog start or beyond its end
-    if (s > df || e < dn) {
-        Z[0] = 0.0f, F[0] = k * (s > df ? s : e) + b, Z[1] = 1.0f, F[1] = F[0];
-        return;
-    }
-    // volume behind the eye: mirrored
-    if (df <= 0.0f && dn < 0.0f) {
-        const float t = s;
-        s = -e, e = -t, k = -k;
-    }
-    if (dn >= 0.0f || df <= 0.0f) {
-        const float n = dn > s ? dn : s, fa = df < e ? df : e;
-        Z[0] = fog_wz(f, n), F[0] = k * n + b, Z[1] = fog_wz(f, fa), F[1] = k * fa + b;
-        return;
-    }
-    // eye inside the volume, fog of |d|
-    const float n = dn <= -e ? -e : dn, fa = df < e ? df : e;
-    Z[0] = fog_wz(f, n), F[0] = -k * n + b, Z[1] = fog_wz(f, -s), F[1] = k * s + b;
-    uint32_t i = 2;
-    if (s != 0.0f) Z[2] = fog_wz(f, s), F[2] = k * s + b, i = 3;
-    Z[i] = fog_wz(f, fa), F[i] = k * fa + b;
+    const float dn = f.I[10] - f.I[14], df = -f.I[10] - f.I[14], lo = fm::min(dn, df), hi = fm::max(dn, df);
+    float k = 0.0f, b = 1.0f;
+    if (s != e) k = static_cast<float>(-1.0 / static_cast<double>(e - s)), b = static_cast<float>(1.0 - static_cast<double>(k * s));
+    auto g = [&](float x) { return fm::clamp(k * fm::fabs(x) + b, 0.0f, 1.0f); };
+    // corners of the factor of |d|: at the eye unless the fog starts beyond it
+    const float a = fm::max(fm::min(s, e), 0.0f), c = fm::max(fm::max(s, e), 0.0f), corner[4] = {-c, -a, a, c};
+    float D[6], V[6];
+    uint32_t n = 0;
+    D[n++] = lo;
+    for (const float x : corner)
+        if (x > lo && x < hi && x > D[n - 1]) D[n++] = x;
+    D[n++] = hi;
+    // ends flat to their neighbours continue the table
+    uint32_t first = 0;
+    if (n > 2 && g(D[0]) == g(D[1])) first = 1;
+    if (n - first > 2 && g(D[n - 1]) == g(D[n - 2])) --n;
+    for (uint32_t i = first; i < n; ++i) V[i] = g(D[i]);
+    table(f, D + first, V + first, n - first, F, Z);
 }
 
 void linear_persp(const FogCtx& f, float s, float e, float* F, float* Z) {
@@ -130,27 +128,86 @@ void linear_persp(const FogCtx& f, float s, float e, float* F, float* Z) {
 
 float fog_f(bool exp2, float d, float x) { return exp2 ? fm::exp(-d * d * x * x) : fm::exp(-d * x); }
 
-// EXP and EXP2: breakpoints at fractions of the factor range, cut off at f = 0.01
+// EXP and EXP2 of |d| over the orthographic volume, cut off at f = 0.01: chords through the factor, knots at equal shares
+// of the integral of sqrt|F''| (equal chord errors), each knot moved by the middle of its chords' errors. EXP has a corner
+// at the eye: a knot there when inside, the sides share the four segments by that integral. Sun shifts a volume around
+// the eye to start at it.
+void exp_ortho(const FogCtx& f, bool exp2, float d, float* F, float* Z) {
+    constexpr uint32_t kSteps = 64;
+    const float dn = f.I[10] - f.I[14], df = -f.I[10] - f.I[14], cut = (exp2 ? 2.145966f : 4.6051702f) / d;
+    const float lo = fm::clamp(fm::min(dn, df), -cut, cut), hi = fm::clamp(fm::max(dn, df), -cut, cut);
+    auto g = [&](float x) {
+        const float a = fm::fabs(x);
+        return a >= cut ? 0.0f : fog_f(exp2, d, a);
+    };
+    auto curve = [&](float x) { // sqrt|F''|
+        const float v = fog_f(exp2, d, fm::fabs(x));
+        return fm::sqrt(exp2 ? fm::fabs(4.0f * d * d * x * x - 2.0f) * d * d * v : d * d * v);
+    };
+    struct Part {
+        float a, b, w, cum[kSteps + 1];
+        uint32_t n;
+    } part[2];
+    uint32_t np = 0;
+    if (!exp2 && lo < 0.0f && hi > 0.0f) part[np++] = {lo, 0.0f, 0.0f, {}, 0}, part[np++] = {0.0f, hi, 0.0f, {}, 0};
+    else part[np++] = {lo, hi, 0.0f, {}, 0};
+    for (uint32_t k = 0; k < np; ++k) {
+        Part& t = part[k];
+        t.cum[0] = 0.0f;
+        for (uint32_t i = 0; i < kSteps; ++i) t.cum[i + 1] = t.cum[i] + curve(t.a + (t.b - t.a) * (i + 0.5f) / kSteps) * (t.b - t.a) / kSteps;
+        t.w = t.cum[kSteps];
+    }
+    if (np == 1) part[0].n = 4;
+    else {
+        const float share = part[0].w + part[1].w > 0.0f ? 4.0f * part[0].w / (part[0].w + part[1].w) : 2.0f;
+        part[0].n = share < 1.5f ? 1 : share < 2.5f ? 2 : 3, part[1].n = 4 - part[0].n;
+    }
+    float D[5];
+    uint32_t n = 0;
+    for (uint32_t k = 0; k < np; ++k) {
+        const Part& t = part[k];
+        for (uint32_t j = 0; j <= t.n; ++j) {
+            const float want = t.w * j / t.n;
+            uint32_t i = 0;
+            while (i + 1 < kSteps && t.cum[i + 1] < want) ++i;
+            const float in = t.cum[i + 1] > t.cum[i] ? fm::clamp((want - t.cum[i]) / (t.cum[i + 1] - t.cum[i]), 0.0f, 1.0f) : 0.0f;
+            float x = t.w > 0.0f ? t.a + (t.b - t.a) * (i + in) / kSteps : t.a + (t.b - t.a) * j / t.n;
+            if (j == 0) x = t.a;
+            if (j == t.n) x = t.b;
+            if (!n || x != D[n - 1]) D[n++] = x;
+        }
+    }
+    float V[5], mid[4], W[5];
+    for (uint32_t j = 0; j < n; ++j) V[j] = g(D[j]);
+    for (uint32_t j = 0; j + 1 < n; ++j) {
+        float lo_e = 0.0f, hi_e = 0.0f;
+        for (uint32_t i = 1; i < 16; ++i) {
+            const float t = i / 16.0f, e = V[j] + (V[j + 1] - V[j]) * t - g(D[j] + (D[j + 1] - D[j]) * t);
+            lo_e = fm::min(lo_e, e), hi_e = fm::max(hi_e, e);
+        }
+        mid[j] = (lo_e + hi_e) * 0.5f;
+    }
+    for (uint32_t j = 0; j < n; ++j) W[j] = n == 1 ? V[0] : V[j] - (j == 0 ? mid[0] : j + 1 == n ? mid[j - 1] : (mid[j - 1] + mid[j]) * 0.5f);
+    table(f, D, W, n, F, Z);
+}
+
+// EXP and EXP2 of perspective as Sun's: breakpoints at fractions of the factor range raised by chord offsets, cut off at
+// f = 0.01
 void fog_exp(const FogCtx& f, bool exp2, float density, float* F, float* Z) {
-    static constexpr float kFrac[2][2][3] = {{{0.3f, 0.63f, 0.9f}, {0.07f, 0.24f, 0.55f}}, {{0.08f, 0.34f, 0.86f}, {0.04f, 0.16f, 0.48f}}};
+    static constexpr float kFrac[2][3] = {{0.07f, 0.24f, 0.55f}, {0.04f, 0.16f, 0.48f}};
     static constexpr float kOff[2][3] = {{0.025f, 0.03f, 0.03f}, {0.01f, 0.025f, 0.03f}};
     const float d = density < 1e-8f ? 1e-8f : density;
+    if (f.ortho) return exp_ortho(f, exp2, d, F, Z);
     const float zmax = (exp2 ? 2.145966f : 4.6051702f) / d;
-    float dn, df;
-    if (f.ortho) {
-        dn = f.I[10] - f.I[14], df = -f.I[10] - f.I[14];
-        if (dn < 0.0f) df -= dn, dn = 0.0f;
-    } else {
-        dn = (f.I[10] - f.I[14]) / (f.I[15] - f.I[11]), df = -(f.I[10] + f.I[14]) / (f.I[11] + f.I[15]);
-    }
+    const float dn = (f.I[10] - f.I[14]) / (f.I[15] - f.I[11]), df = -(f.I[10] + f.I[14]) / (f.I[11] + f.I[15]);
     const float Fn = fog_f(exp2, d, dn), r = zmax < df ? Fn - 0.01f : Fn - fog_f(exp2, d, df);
     Z[0] = fog_wz(f, dn), F[0] = Fn;
     for (uint32_t j = 1; j <= 3; ++j) {
-        const float l = -fm::log(Fn - kFrac[exp2][!f.ortho][j - 1] * r), dj = (exp2 ? fm::sqrt(l) : l) / d;
-        Z[j] = fog_wz(f, dj), F[j] = fog_f(exp2, d, dj) + (f.ortho ? 0.0f : kOff[exp2][j - 1] * r);
+        const float l = -fm::log(Fn - kFrac[exp2][j - 1] * r), dj = (exp2 ? fm::sqrt(l) : l) / d;
+        Z[j] = fog_wz(f, dj), F[j] = fog_f(exp2, d, dj) + kOff[exp2][j - 1] * r;
     }
     if (zmax < df) Z[4] = fog_wz(f, zmax), F[4] = 0.0f;
-    else Z[4] = fog_wz(f, df), F[4] = fog_f(exp2, d, df) + (f.ortho ? 0.0f : 0.03f * r);
+    else Z[4] = fog_wz(f, df), F[4] = fog_f(exp2, d, df) + 0.03f * r;
 }
 
 } // namespace
