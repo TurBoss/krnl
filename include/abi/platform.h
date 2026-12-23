@@ -63,6 +63,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformValkyrieFb = 66,  // NuBus PowerMac Performa 5200/6200 Valkyrie framebuffer
     kPlatformNextFb = 67,      // NeXT 2bpp mono / 16bpp color / NeXTdimension framebuffer
     kPlatformX68kFb = 68,      // Sharp X68030 GVRAM framebuffer
+    kPlatformTegra = 69,       // NVIDIA Tegra20/30 block of the GPU driver: compat names it (host1x, gr2d, gr3d, dc, hdmi, car, pmc, mc)
 };
 
 struct PlatformDevInfo {
