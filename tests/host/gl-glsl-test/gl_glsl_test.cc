@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include "gpu-srv/test/soft_card.h"
 #include "gl/gl_int.h"
+#include "gl/gl_glsl_int.h"
 #include "gl/gl_spans.h"
 #include "core/util/bc.h"
 #include "core/util/etc2.h"
@@ -11069,7 +11070,8 @@ void test_fixed_tex_rgb() {
     CHECK(take_err() == GL_NO_ERROR);
 }
 
-// Component sizes of the 16-bit formats fixed-function cards store (GL 2.1 table 6.17: the resolution of the storage)
+// Component sizes of the 16-bit formats fixed-function cards store (GL 2.1 table 6.17: the resolution of the storage);
+// GL_R3_G3_B2 and GL_RGB8 in the screen formats where the device samples them (kFmtCapTexture), else substituted
 void test_fixed_tex_sizes() {
     struct Want {
         GLenum ifmt;
@@ -11082,19 +11084,45 @@ void test_fixed_tex_sizes() {
         {GL_RGBA4, F::kB4G4R4A4Unorm, 4, 4, 4, 4}, {GL_RGB5_A1, F::kB5G5R5A1Unorm, 5, 5, 5, 1},
         {GL_RGBA8, kColorFmt, 8, 8, 8, 8},        {GL_RGB8, kColorFmt, 8, 8, 8, 0},
     };
-    for (const Want& w : want) {
-        GLuint t = 0;
-        glGenTextures(1, &t), glBindTexture(GL_TEXTURE_2D, t);
-        glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(w.ifmt), 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-        GLint v[4] = {};
-        const GLenum q[4] = {GL_TEXTURE_RED_SIZE, GL_TEXTURE_GREEN_SIZE, GL_TEXTURE_BLUE_SIZE, GL_TEXTURE_ALPHA_SIZE};
-        for (uint32_t c = 0; c < 4; ++c) glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, q[c], v + c);
-        const abi::PipeFmt store = tex_store_fmt(*find_tex(ctx(), t));
-        printf("  ifmt %#x store %u: %d %d %d %d\n", w.ifmt, unsigned(store), v[0], v[1], v[2], v[3]);
-        CHECK(store == w.store); // the test device filters all of them
-        CHECK(v[0] == w.r && v[1] == w.g && v[2] == w.b && v[3] == w.a);
-        glDeleteTextures(1, &t);
+    const Want screen[] = {{GL_R3_G3_B2, F::kB2G3R3Unorm, 3, 3, 2, 0}, {GL_RGB8, F::kB8G8R8Unorm, 8, 8, 8, 0}};
+    gpu::Vec<uint32_t>& caps = ctx().glsl->fmt_caps;
+    const F sf[2] = {F::kB2G3R3Unorm, F::kB8G8R8Unorm};
+    uint32_t was[2] = {};
+    for (uint32_t k = 0; k < 2 && caps.size() > static_cast<uint32_t>(sf[k]); ++k) was[k] = caps[static_cast<uint32_t>(sf[k])];
+    CHECK(caps.empty() || (was[0] & was[1] & abi::kFmtCapTexture)); // the test devices sample them
+    for (const bool sampled : {false, true}) {
+        if (sampled && caps.empty()) break; // a server without kFormatCaps
+        for (uint32_t k = 0; k < 2 && !caps.empty(); ++k) caps[static_cast<uint32_t>(sf[k])] = sampled ? was[k] : was[k] & ~abi::kFmtCapTexture;
+        for (const Want& w0 : want) {
+            Want w = w0;
+            for (const Want& s : screen)
+                if (sampled && s.ifmt == w.ifmt) w = s;
+            GLuint t = 0;
+            glGenTextures(1, &t), glBindTexture(GL_TEXTURE_2D, t);
+            const uint32_t px[16] = {0xff102030u, 0x80ffffffu, 0x00e0c040u, 0x7f000000u};
+            glTexImage2D(GL_TEXTURE_2D, 0, static_cast<GLint>(w.ifmt), 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, px);
+            GLint v[4] = {};
+            const GLenum q[4] = {GL_TEXTURE_RED_SIZE, GL_TEXTURE_GREEN_SIZE, GL_TEXTURE_BLUE_SIZE, GL_TEXTURE_ALPHA_SIZE};
+            for (uint32_t c = 0; c < 4; ++c) glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, q[c], v + c);
+            const abi::PipeFmt store = tex_store_fmt(*find_tex(ctx(), t));
+            printf("  sampled %d ifmt %#x store %u: %d %d %d %d\n", sampled, w.ifmt, unsigned(store), v[0], v[1], v[2], v[3]);
+            CHECK(store == w.store); // the test device filters all of them
+            CHECK(v[0] == w.r && v[1] == w.g && v[2] == w.b && v[3] == w.a);
+            uint32_t back[16] = {};
+            glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, back);
+            int worst = 0; // beyond half a step of the stored component
+            for (uint32_t i = 0; i < 16; ++i)
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const int want = v[c] ? int(px[i] >> 8 * c & 255u) : c == 3 ? 255 : 0, got = int(back[i] >> 8 * c & 255u);
+                    const int half = v[c] ? (255 / ((1 << v[c]) - 1) + 1) / 2 : 0;
+                    worst = std::max(worst, std::abs(got - want) - half);
+                }
+            CHECK(worst <= 0);
+            CHECK(take_err() == GL_NO_ERROR);
+            glDeleteTextures(1, &t);
+        }
     }
+    for (uint32_t k = 0; k < 2 && !caps.empty(); ++k) caps[static_cast<uint32_t>(sf[k])] = was[k];
     CHECK(take_err() == GL_NO_ERROR);
 }
 
