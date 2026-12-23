@@ -54,6 +54,24 @@ void send_frame(Iface* ifc, uint8_t* frame, size_t len, const uint8_t* dst, uint
     ifc->nic->tx_frame(ifc->nic, g_ring, frame, len);
 }
 
+void send_frame_iov(Iface* ifc, uint8_t* frame_hdr, size_t hdr_len,
+                    const uint8_t* p1, size_t len1, const uint8_t* p2, size_t len2,
+                    const uint8_t* dst, uint16_t type, const TxOffload* offload) {
+    __builtin_memcpy(frame_hdr, dst, 6);
+    __builtin_memcpy(frame_hdr + 6, ifc->mac, 6);
+    wr_be16(frame_hdr + 12, type);
+    size_t total = hdr_len + len1 + len2;
+    if (total < kMinFrame) {
+        if (len1) { copy_bytes(frame_hdr + hdr_len, p1, len1); hdr_len += len1; p1 = nullptr; len1 = 0; }
+        if (len2) { copy_bytes(frame_hdr + hdr_len, p2, len2); hdr_len += len2; p2 = nullptr; len2 = 0; }
+        while (hdr_len < kMinFrame) frame_hdr[hdr_len++] = 0;
+        total = kMinFrame;
+    }
+    ++ifc->tx_frames;
+    ifc->tx_bytes += total;
+    (void)ifc->nic->tx_frame_iov(ifc->nic, g_ring, frame_hdr, hdr_len, p1, len1, p2, len2, offload);
+}
+
 // A request without `to` is broadcast; `src` may be unspecified.
 void send_arp(Iface* ifc, uint16_t op, const Ip& src, const uint8_t* to, const Ip& target) {
     alignas(8) uint8_t f[kMinFrame]{};
@@ -124,7 +142,7 @@ void arp_input(Iface* ifc, const uint8_t* a, size_t len) {
     if (op == 1 && ours) send_arp(ifc, 2, target, mac, sender);
 }
 
-void frame_input(Iface* ifc, const uint8_t* f, size_t len) {
+void frame_input(Iface* ifc, const uint8_t* f, size_t len, bool csum_ok) {
     ++ifc->rx_frames;
     ifc->rx_bytes += len;
     if (ifc->captures) capture_packet(ifc, f, len, abi::CaptureDirection::kRx);
@@ -133,7 +151,7 @@ void frame_input(Iface* ifc, const uint8_t* f, size_t len) {
     if (!group && __builtin_memcmp(f, ifc->mac, 6) != 0) return;
     const uint16_t type = rd_be16(f + 12);
     if (type == kTypeArp) arp_input(ifc, f + kEthHdr, len - kEthHdr);
-    else if (type == kTypeIp4 || type == kTypeIp6) ip_input(ifc, f + kEthHdr, len - kEthHdr, group);
+    else if (type == kTypeIp4 || type == kTypeIp6) ip_input(ifc, f + kEthHdr, len - kEthHdr, group, csum_ok);
 }
 
 void flush_neighs(const Iface* ifc) {
@@ -225,13 +243,15 @@ bool poll_nic(Iface* ifc) {
     uint32_t len = 0, token = 0, n = 0;
     nic_mb();
     for (; n < budget && nic->rx_pop(nic, &f, &len, &token); ++n) {
+        const bool csum_ok = nic->rx_csum_ok;
         if (nic->wifi && nic->link_up && !ifc->link && nic->link_up(nic)) {
             ifc->link_at = g_now;
             check_link(ifc);
         }
-        if (f) frame_input(ifc, const_cast<const uint8_t*>(f), len);
+        if (f) frame_input(ifc, const_cast<const uint8_t*>(f), len, csum_ok);
         nic->rx_repost(nic, token);
     }
+    if (n && nic->rx_kick) nic->rx_kick(nic);
     if (nic->wifi && nic->link_up && nic->link_up(nic) != ifc->link) {
         ifc->link_at = g_now;
         check_link(ifc);
@@ -434,6 +454,11 @@ bool poll_all() {
     return poll_loopback() || more;
 }
 
+void tx_kick_all() {
+    for (Iface* i : g_ifaces)
+        if (i->nic && i->nic->tx_kick) i->nic->tx_kick(i->nic);
+}
+
 bool arm_wait(abi::Sqe& recv, uint32_t timeout) {
     bool irq = false, hot = false, pending = g_loop_head != nullptr;
     const uint32_t* event = nullptr; // all adapters of the USB service share it
@@ -538,6 +563,33 @@ bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len) {
     n->tail = p;
     n->queued += len;
     if (!n->tries) solicit(n);
+    return true;
+}
+
+bool link_output_iov(Iface* ifc, const Ip& next, uint8_t* pkt_hdr, size_t hdr_len,
+                     const uint8_t* p1, size_t len1, const uint8_t* p2, size_t len2,
+                     const TxOffload* offload) {
+    if (!ifc->nic || !ifc->online() || !ifc->nic->tx_frame_iov) return false;
+    const bool v4 = (pkt_hdr[0] >> 4) == 4;
+    if (!v4) ++ifc->tx6;
+    uint8_t* frame_hdr = pkt_hdr - kEthHdr;
+    const uint16_t type = v4 ? kTypeIp4 : kTypeIp6;
+    if (link_broadcast(ifc, next)) {
+        send_frame_iov(ifc, frame_hdr, kEthHdr + hdr_len, p1, len1, p2, len2, kBroadcastMac, type, offload);
+        return true;
+    }
+    if (next.multicast()) {
+        const uint8_t* g = next.b + 12;
+        const uint8_t m4[6] = {0x01, 0x00, 0x5E, static_cast<uint8_t>(g[1] & 0x7Fu), g[2], g[3]};
+        const uint8_t m6[6] = {0x33, 0x33, g[0], g[1], g[2], g[3]};
+        send_frame_iov(ifc, frame_hdr, kEthHdr + hdr_len, p1, len1, p2, len2, v4 ? m4 : m6, type, offload);
+        return true;
+    }
+    Neigh* n = find(ifc, next);
+    if (!n || !n->resolved) return false;
+    n->used = g_now;
+    send_frame_iov(ifc, frame_hdr, kEthHdr + hdr_len, p1, len1, p2, len2, n->mac, type, offload);
+    if (!n->tries && g_now - n->confirmed > kFresh) solicit(n);
     return true;
 }
 

@@ -19,6 +19,22 @@ constexpr uint16_t kPciDevQla1240         = 0x1240u;
 constexpr uint16_t kPciDevQla1280         = 0x1280u;
 constexpr uint16_t kPciDevQla1216         = 0x1216u;
 constexpr uint16_t kPciDevQla1016         = 0x1016u;
+constexpr uint16_t kPciDevQla2100         = 0x2100u; // QLogic ISP2100 Fibre Channel
+constexpr uint16_t kPciDevQla2200         = 0x2200u; // QLogic QLA2200 64-bit Fibre Channel (ISP2200)
+constexpr uint16_t kPciDevQla2300         = 0x2300u; // QLogic ISP2300 Fibre Channel
+constexpr uint16_t kPciDevQla2312         = 0x2312u; // QLogic ISP2312 Fibre Channel
+constexpr uint16_t kPciVendLsi            = 0x1000u; // LSI Logic / Symbios
+constexpr uint16_t kPciDevLsiSas1064      = 0x0050u; // LSI SAS1064 PCI-X Fusion-MPT SAS
+constexpr uint16_t kPciDevLsiSas1068      = 0x0054u; // LSI SAS1068 PCI-X Fusion-MPT SAS
+constexpr uint16_t kPciDevLsiSas1064e     = 0x0056u; // LSI SAS1064E PCI-Express Fusion-MPT SAS
+constexpr uint16_t kPciDevLsiSas1068e     = 0x0058u; // LSI SAS1068E PCI-Express Fusion-MPT SAS
+constexpr uint16_t kPciDevLsiSas1066e     = 0x005Au; // LSI SAS1066E PCI-Express Fusion-MPT SAS
+constexpr uint16_t kPciDevLsiSas1064a     = 0x005Cu; // LSI SAS1064A PCI-X Fusion-MPT SAS
+constexpr uint16_t kPciDevLsiSas1066      = 0x005Eu; // LSI SAS1066 PCI-X Fusion-MPT SAS
+constexpr uint16_t kPciVendSun            = 0x108Eu; // Sun Microsystems / Oracle
+constexpr uint16_t kPciDevSunHme          = 0x1001u; // Sun Happy Meal 10/100 Ethernet (hme)
+constexpr uint16_t kPciDevSunEri          = 0x1101u; // Sun RIO 10/100 Ethernet (eri)
+constexpr uint16_t kPciDevSunGem          = 0x2BADu; // Sun GEM Gigabit Ethernet (gem)
 
 // PCI Capability IDs
 constexpr uint8_t kPciCapIdPm            = 0x01u;
@@ -372,7 +388,11 @@ constexpr uint16_t kPciDevRtl8167          = 0x8167u; // RTL8169SC/8110SC GbE
 constexpr uint16_t kPciDevRtl8125          = 0x8125u; // RTL8125 PCIe 2.5GbE
 constexpr uint16_t kPciDevRtl8126          = 0x8126u; // RTL8126 PCIe 5GbE
 constexpr uint16_t kPciDevRtl8127          = 0x8127u; // RTL8127 PCIe 10GbE
-constexpr uint16_t kPciDevBcm57761         = 0x16B0u; // Broadcom NetXtreme PCIe GbE, BCM57765 family
+constexpr uint16_t kPciDevBcm5714         = 0x1668u; // Broadcom NetXtreme BCM5714 Gigabit Ethernet
+constexpr uint16_t kPciDevBcm5714S        = 0x1669u; // Broadcom NetXtreme BCM5714S Gigabit Ethernet (SerDes)
+constexpr uint16_t kPciDevBcm5715         = 0x1678u; // Broadcom NetXtreme BCM5715 PCI-X Gigabit Ethernet
+constexpr uint16_t kPciDevBcm5715S        = 0x1679u; // Broadcom NetXtreme BCM5715S PCI-X Gigabit Ethernet (SerDes)
+constexpr uint16_t kPciDevBcm57761        = 0x16B0u; // Broadcom NetXtreme PCIe GbE, BCM57765 family
 constexpr uint16_t kPciDevBcm57762         = 0x1682u; // Apple Thunderbolt to Gigabit Ethernet adapter
 constexpr uint16_t kPciDevBcm57765         = 0x16B4u;
 constexpr uint16_t kPciDevBcm57766         = 0x1686u;
@@ -694,6 +714,10 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
     }
     if (vendor == kPciVendBroadcom) {
         switch (device) {
+            case kPciDevBcm5714:
+            case kPciDevBcm5714S:
+            case kPciDevBcm5715:
+            case kPciDevBcm5715S:
             case kPciDevBcm57761:
             case kPciDevBcm57762:
             case kPciDevBcm57765:
@@ -704,6 +728,41 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevBcm57786:
             case kPciDevBcm57791:
             case kPciDevBcm57795:    return "tg3";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendSun) {
+        switch (device) {
+            case kPciDevSunHme:      return "sun-hme";
+            case kPciDevSunEri:      return "sun-eri";
+            case kPciDevSunGem:      return "sun-gem";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendLsi) {
+        switch (device) {
+            case kPciDevLsiSas1064:
+            case kPciDevLsiSas1064a:
+            case kPciDevLsiSas1064e:
+            case kPciDevLsiSas1066:
+            case kPciDevLsiSas1066e:
+            case kPciDevLsiSas1068:
+            case kPciDevLsiSas1068e: return "lsi-mptsas";
+            default: break;
+        }
+    }
+    if (vendor == kPciVendQlogic) {
+        switch (device) {
+            case kPciDevQla1020:     return "qla1020-scsi";
+            case kPciDevQla1016:     return "qla1016-scsi";
+            case kPciDevQla1080:     return "qla1080-scsi";
+            case kPciDevQla1216:     return "qla1216-scsi";
+            case kPciDevQla1240:     return "qla1240-scsi";
+            case kPciDevQla1280:     return "qla1280-scsi";
+            case kPciDevQla2100:     return "qla2100-fc";
+            case kPciDevQla2200:     return "qla2200-fc";
+            case kPciDevQla2300:
+            case kPciDevQla2312:     return "qla23xx-fc";
             default: break;
         }
     }
