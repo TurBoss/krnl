@@ -32,6 +32,11 @@ constexpr uint32_t port_width(uint32_t lanes) { return (lanes - 1) << 1; } // x1
 // DP_TP_CTL: link training 10:8
 inline constexpr uint32_t kTpEnable = 1u << 31, kTpMst = 1u << 27, kTpEnhanced = 1u << 18, kTpPatMask = 7u << 8;
 inline constexpr uint32_t kTpPat1 = 0u << 8, kTpPat2 = 1u << 8, kTpIdle = 2u << 8, kTpNormal = 3u << 8, kTpPat3 = 4u << 8;
+// DP_TP_CTL FDI Auto Train Enable 15, only with the DDI function in FDI mode (HSW vol 2c p.623)
+inline constexpr uint32_t kTpFdiAutoTrain = 1u << 15;
+// DP_TP_STATUS of DDI B-E, none for DDI A: Min Idles Sent 25, FDI Auto Train Done 12 (HSW vol 2c p.625-627)
+constexpr uint32_t dp_tp_status(uint32_t port) { return 0x64044 + port * 0x100; }
+inline constexpr uint32_t kTpStatusMinIdles = 1u << 25, kTpStatusFdiDone = 1u << 12;
 
 // PORT_CLK_SEL 31:29
 inline constexpr uint32_t kClkLcpll2700 = 0u << 29, kClkLcpll1350 = 1u << 29, kClkLcpll810 = 2u << 29;
@@ -48,6 +53,11 @@ inline constexpr uint32_t kFuncEnable = 1u << 31, kFuncPortShift = 28, kFuncMode
 inline constexpr uint32_t kModeHdmi = 0, kModeDvi = 1, kModeDpSst = 2, kModeDpMst = 3, kModeFdi = 4;
 inline constexpr uint32_t kFuncBpc8 = 0u << 20, kFuncVsyncHigh = 1u << 17, kFuncHsyncHigh = 1u << 16;
 inline constexpr uint32_t kFuncEdpPipe[3] = {0u << 12, 5u << 12, 6u << 12};
+// EDP input A On/Off: planes A through the power well, with the panel fitter (HSW vol 2c p.607)
+inline constexpr uint32_t kFuncEdpAOnOff = 4u << 12;
+// PIPE_MSA_MISC at kMsaMisc + transcoder offset (HSW vol 2c p.690-691): MISC0 bit 0 synchronous clock (required before
+// enabling DP), 7:5 = 001b 8 bpc, 2:1 = 00b RGB (DisplayPort MSA MISC0)
+inline constexpr uint32_t kMsaMisc = 0x60410, kMsaSync8Bpc = 1u << 5 | 1u;
 
 // The LCPLL output that clocks a DP link, kClkNone for rates it has no output for
 constexpr uint32_t dp_port_clk(uint32_t rate_khz) {
@@ -123,6 +133,12 @@ inline constexpr BufTrans kHswHdmi[12] = {
     {0x00ffffff, 0x00140005}, {0x00ffffff, 0x000c0004}, {0x00ffffff, 0x001c0003}, {0x80ffffff, 0x00030002},
 };
 inline constexpr uint32_t kHswHdmiDefault = 6;
+// HSW vol 11a p.223 DDI_BUF_TRANS for FDI (PRM, equal to i915 intel_ddi_buf_trans.c:36-46), entries 0-8 of DDI E
+inline constexpr BufTrans kHswFdi[9] = {
+    {0x00ffffff, 0x0007000e}, {0x00d75fff, 0x000f000a}, {0x00c30fff, 0x00060006}, {0x00aaafff, 0x001e0000},
+    {0x00ffffff, 0x000f000a}, {0x00d75fff, 0x00160004}, {0x00c30fff, 0x001e0000},
+    {0x00ffffff, 0x00060006}, {0x00d75fff, 0x001e0000},
+};
 
 // Highest pre-emphasis level per swing level that the entries 0-8 have, and the first entry of each swing level
 inline constexpr uint8_t kMaxPreemph[3] = {3, 2, 1};
