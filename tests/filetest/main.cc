@@ -702,7 +702,7 @@ int system_with(const char* command, int in, int out) {
 
 abi::IoRing g_handler_ring;
 int g_handler_fd = -1;
-volatile int* g_handled; // shared with the parent
+volatile int* g_handled; // shared with the parent: handled signals, then whether the handler is installed
 [[noreturn]] void write_in_handler(uintptr_t) {
     (void)usr::write_all(g_handler_ring, g_handler_fd, "h", 1);
     *g_handled = *g_handled + 1;
@@ -920,7 +920,7 @@ void positions(const char* dir) {
     check(ftruncate(fd, 0) == 0 && lseek(fd, 0, SEEK_SET) == 0, "start again", errno);
     g_handled = static_cast<volatile int*>(mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0));
     if (g_handled == MAP_FAILED) return check(false, "shared memory", errno);
-    *g_handled = 0;
+    g_handled[0] = g_handled[1] = 0;
     const pid_t writer = fork();
     if (writer == 0) {
         char record[kRecord];
@@ -928,12 +928,13 @@ void positions(const char* dir) {
         usr::ring_init(g_handler_ring);
         g_handler_fd = fd;
         (void)usr::ring_call(g_handler_ring, usr::make_sqe(abi::OpCode::kSigAction, abi::kSigUsr1, reinterpret_cast<uintptr_t>(write_in_handler), 0, 0, 0));
+        g_handled[1] = 1;
         for (int k = 0; k < 12 || *g_handled < 3; ++k) if (write(fd, record, sizeof(record)) != static_cast<ssize_t>(sizeof(record))) _exit(1);
         _exit(0);
     }
     int end = -1, sent = 0;
     for (int ms = 0; waitpid(writer, &end, WNOHANG) == 0; ++ms, usleep(1000)) {
-        if (*g_handled == sent && ms > 2) kill(writer, abi::kSigUsr1), ++sent;
+        if (g_handled[1] && *g_handled == sent && ms > 2) kill(writer, abi::kSigUsr1), ++sent;
         if (ms == 20000) kill(writer, abi::kSigKill);
     }
     text = contents(path, &len);
