@@ -1875,7 +1875,7 @@ bool fixed_target_ok(uint32_t k);             // texture target index
 bool fixed_image_ok(uint32_t k, GLenum base, uint32_t w, uint32_t h); // texture image of a base format
 bool s3tc_ok();                               // S3TC images, decoded where a programmable device does not sample them
 abi::PipeFmt fixed_store_fmt(GLenum ifmt);    // storage of a colour texture: 16-bit formats for few components
-void fixed_pack16(abi::PipeFmt f, const uint32_t* src, uint32_t n, uint8_t* dst); // texels of kColorFmt to them
+void fixed_pack(abi::PipeFmt f, const uint32_t* src, uint32_t n, uint8_t* dst); // texels of kColorFmt to them
 // The device has everything the version of OpenGL requires; GlContext::version is that of the context
 inline bool gl30() { return ctx().device_version >= 30u; }
 inline bool gl31() { return ctx().device_version >= 31u; }

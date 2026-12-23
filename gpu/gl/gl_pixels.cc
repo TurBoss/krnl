@@ -607,7 +607,7 @@ abi::PipeFmt target_fmt(GLenum base, GLenum ifmt, bool rbo) {
 uint32_t texel_bytes(abi::PipeFmt f) { return gpu::pipe::fmt_info(f).bytes; }
 
 void narrow_texels(abi::PipeFmt from, abi::PipeFmt to, const uint32_t* src, uint32_t n, uint8_t* dst) {
-    if (hw_fixed(ctx())) return fixed_pack16(to, src, n, dst);
+    if (hw_fixed(ctx())) return fixed_pack(to, src, n, dst);
     const uint32_t step = fmt_words(from), bytes = texel_bytes(to);
     const bool bgra = from == kColorFmt, swap = raw_fmt(from) == kColorFmt && raw_fmt(to) == abi::PipeFmt::kR8G8B8A8Unorm;
     for (uint32_t i = 0; i < n; ++i, src += step, dst += bytes) {

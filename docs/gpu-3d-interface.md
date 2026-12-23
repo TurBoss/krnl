@@ -595,7 +595,9 @@ Colour buffers take the format of a screen depth in `DrmReq::fmt` (see `include/
 `gpu::fmt2d_color()` of it: `kB8G8R8Unorm` at 24 bpp, `kB2G3R3Unorm` at 8 bpp (the software pipe renders both; drivers
 list what they render in `kFormatCaps`). One in the screen's format flips; any other is converted when it is presented.
 The screen formats sample and bind as images only where the driver reports `kFmtCapTexture` for them, as the stencil
-view `kS8Uint` (`pipe::fmt_texture_by_caps()`); gpu-srv answers `kErrNotImpl` for them elsewhere.
+view `kS8Uint` (`pipe::fmt_texture_by_caps()`); gpu-srv answers `kErrNotImpl` for them elsewhere. At the fixed level
+libGL stores `GL_R3_G3_B2` and `GL_RGB8` textures in them where the pipe samples them with filtering, else in the
+formats it took before (`kB5G6R5Unorm`, the device's RGB format or `kB8G8R8A8Unorm`), as GL allows.
 libGL creates its window buffers in the screen's format when the pipe renders it, like a GLX visual of the screen's
 depth, and reports their channel sizes in `GL_RED_BITS` and the others; else they are 32-bit and converted at present.
 `KRNL_GL_BPP=32` keeps 32 bits. `GL_DITHER` changes nothing: no depth is dithered. Vulkan swapchains keep
