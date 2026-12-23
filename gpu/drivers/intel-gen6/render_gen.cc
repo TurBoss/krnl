@@ -8,7 +8,7 @@ namespace fb::gen6 {
 
 namespace {
 
-const StateGen& gen(const Device& d) { return d.snb() ? kState60 : kState75; }
+const StateGen& gen(const Device& d) { return d.snb() ? kState60 : d.hsw() ? hsw::kState7 : ivb::kState7; }
 
 } // namespace
 
@@ -41,16 +41,29 @@ const HwCaps& hw_caps(const Device& d) {
         c.native_layout = false;
         return c;
     };
-    static constexpr HwCaps kCaps[3][2] = {{kGen75, linear(kGen75)}, {kGen60Gt1, linear(kGen60Gt1)}, {kGen60, linear(kGen60)}};
-    return kCaps[!d.snb() ? 0 : d.chip->gt == 1 ? 1 : 2][d.swizzled];
+    // Ivy Bridge (crocus_screen.c, IVB PRM): no channel selects or integer borders in surface and sampler states, restart
+    // with all ones (volume 2 part 1, 3DSTATE_INDEX_BUFFER), no command streamer math for indirect counts, 16 samplers
+    constexpr auto ivb = [](HwCaps c, uint32_t threads) {
+        c.max_units = 16, c.surface_swizzle = c.int_borders = c.any_restart = c.cs_indirect = false;
+        c.tessellation = c.tess_domain = false, c.ps_count_shift = 0, c.cs_threads = threads;
+        return c;
+    };
+    static constexpr HwCaps kGen70Gt1 = ivb(kGen75, 36), kGen70 = ivb(kGen75, 64); // max_cs_threads of the GT
+    static constexpr HwCaps kCaps[5][2] = {{kGen75, linear(kGen75)}, {kGen60Gt1, linear(kGen60Gt1)}, {kGen60, linear(kGen60)},
+                                           {kGen70Gt1, linear(kGen70Gt1)}, {kGen70, linear(kGen70)}};
+    const uint32_t gt2 = d.chip->gt > 1;
+    return kCaps[d.hsw() ? 0 : d.snb() ? 1 + gt2 : 3 + gt2][d.swizzled];
 }
 
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows& rows) { return gen(d).draw(d, b, s, next, rows); }
 
-bool emit_compute(Device& d, Batch& b, const ComputeSetup& s) { return d.snb() ? compute60(d, b, s) : compute75(d, b, s); }
+bool emit_compute(Device& d, Batch& b, const ComputeSetup& s) {
+    return d.snb() ? compute60(d, b, s) : d.hsw() ? hsw::compute7(d, b, s) : ivb::compute7(d, b, s);
+}
 
 bool emit_hiz(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* stencil, uint8_t value, bool) {
-    return d.snb() ? emit_hiz60(d, b, depth, op, stencil, value) : emit_hiz75(d, b, depth, op, stencil, value);
+    if (d.snb()) return emit_hiz60(d, b, depth, op, stencil, value);
+    return d.hsw() ? hsw::emit_hiz7(d, b, depth, op, stencil, value) : ivb::emit_hiz7(d, b, depth, op, stencil, value);
 }
 
 void emit_finish(Device&, Batch&) {} // the fence behind every batch flushes
@@ -74,15 +87,17 @@ bool emit_store(Device& d, Batch& b, uint64_t va, uint64_t pitch, const void* da
     return !b.oom;
 }
 
-// Grows a stage's scratch memory to what a program needs, before its batch is built. Compute threads find theirs by subslice,
-// 16 units in it and 8 threads in a unit, whether they exist or not (WaCSScratchSize), and have 2 KiB at least. On Gfx6 it is
-// the same without subslices, and shared memory is a part for each workgroup that can run at the same time.
+// Grows a stage's scratch memory to what a program needs, before its batch is built. Haswell compute threads find theirs by
+// subslice, 16 units in it and 8 threads in a unit, whether they exist or not (WaCSScratchSize), and have 2 KiB at least; on
+// Ivy Bridge by thread (Mesa init_max_scratch_ids). On Gfx6 it is the same without subslices, and shared memory is a part
+// for each workgroup that can run at the same time.
 bool scratch_grow(Device& d, ScratchStage k, uint32_t need) {
     Render& r = *d.r3d;
     if (need <= r.scratch_thread[k]) return true;
     uint32_t threads[kScratchStages] = {}, bytes = k == kScratchCs ? 2048 : 1024;
     gen(d).threads(d, threads);
-    threads[kScratchCs] = d.snb() ? eu::kCsScratchSlots : 128u * subslices(d), threads[kScratchShared] = hw_caps(d).cs_threads;
+    threads[kScratchCs] = d.snb() ? eu::kCsScratchSlots : d.hsw() ? 128u * subslices(d) : hw_caps(d).cs_threads;
+    threads[kScratchShared] = hw_caps(d).cs_threads;
     while (bytes < need) bytes *= 2;
     if (r.scratch[k]) {
         if (!gpu_idle(d)) return false;

@@ -1,18 +1,59 @@
-// Intel Haswell: commands and indirect state that draws and dispatches share
+// Intel Ivy Bridge and Haswell: commands and indirect state that draws and dispatches share
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #pragma once
 
 #include "drivers/intel-common/render_state.h"
+
+// render_state.cc and render_compute.cc are built once per generation; *70.cc set GEN6_VERX10
+#ifndef GEN6_VERX10
+#define GEN6_VERX10 75
+#endif
+#if GEN6_VERX10 == 70
+#include "gen70_genxml.h"
+#define GEN6_GEN ivb
+namespace fb::gen6::ivb {
+namespace gx = gx70;
+}
+#else
 #include "gen75_genxml.h"
+#define GEN6_GEN hsw
+namespace fb::gen6::hsw {
+namespace gx = gx75;
+}
+#endif
 
 namespace fb::gen6 {
+
+// Partitions of the L3 cache (intel_l3_config.c, crocus setup_l3_config): half is URB, the rest caches what shaders only read.
+// Shared memory of workgroups (slm) takes half of the URB, which is then a low bandwidth client (IVB PRM volume 1 part 7, 3.2).
+// They change while nothing runs and the caches are empty, for which dc() and invalidate() flush; load() writes a register.
+template <class SQCREG1, class CNTLREG2, class CNTLREG3, class Flush, class Invalidate, class Load>
+void l3_partitions(bool slm, Flush&& dc, Invalidate&& invalidate, Load&& load) {
+    constexpr uint32_t kUrbWays = 32, kReadWays = 32;
+    dc(), invalidate(), dc();
+    SQCREG1 q;
+    q.ConvertDC_UC = true;
+    q.L3SQGeneralPriorityCreditInitialization = SQCREG1::SQGPCI_DEFAULT;
+    q.L3SQHighPriorityCreditInitialization = SQCREG1::SQHPCI_DEFAULT;
+    CNTLREG2 c2;
+    c2.SLMEnable = c2.URBLowBandwidth = slm; // shared memory lies in half of the banks, the URB in the same ways of the others
+    c2.URBAllocation = slm ? kUrbWays / 2 : kUrbWays, c2.ROAllocation = kReadWays;
+    uint32_t v;
+    q.pack(&v), load(SQCREG1::kNum, v);
+    c2.pack(&v), load(CNTLREG2::kNum, v);
+    load(CNTLREG3::kNum, 0);
+}
+
+} // namespace fb::gen6
+
+namespace fb::gen6::GEN6_GEN {
 
 inline constexpr uint32_t kMocs = 1; // L3, the GTT entry decides about the last level cache
 
 // render_state.cc. Addresses are relative to the batch when local.
-void flush(Batch& b, gx75::PIPE_CONTROL pc, uint64_t addr = 0, bool local = false); // a post-sync operation writes to addr
+void flush(Batch& b, gx::PIPE_CONTROL pc, uint64_t addr = 0, bool local = false); // a post-sync operation writes to addr
 void load_mem(Batch& b, uint32_t reg, uint64_t addr, bool local = false);
 void store_reg(Batch& b, uint32_t reg, uint64_t addr, bool local = false);
 void end_of_pipe(Batch& b); // the command streamer waits until everything before is in memory
@@ -38,23 +79,8 @@ struct Hw {
     static constexpr auto border = border_color;
 };
 
-// Partitions of the L3 cache (intel_l3_config.c, crocus setup_l3_config): half is URB, the rest caches what shaders only read.
-// Shared memory of workgroups (slm) takes half of the URB. They change while nothing runs and the caches are empty, for which
-// dc() and invalidate() flush; load() writes a register.
 template <class Flush, class Invalidate, class Load> void l3_partitions(bool slm, Flush&& dc, Invalidate&& invalidate, Load&& load) {
-    constexpr uint32_t kUrbWays = 32, kReadWays = 32;
-    dc(), invalidate(), dc();
-    gx75::L3SQCREG1 q;
-    q.ConvertDC_UC = true;
-    q.L3SQGeneralPriorityCreditInitialization = gx75::L3SQCREG1::SQGPCI_DEFAULT;
-    q.L3SQHighPriorityCreditInitialization = gx75::L3SQCREG1::SQHPCI_DEFAULT;
-    gx75::L3CNTLREG2 c2;
-    c2.SLMEnable = c2.URBLowBandwidth = slm; // shared memory lies in half of the banks, the URB in the same ways of the others
-    c2.URBAllocation = slm ? kUrbWays / 2 : kUrbWays, c2.ROAllocation = kReadWays;
-    uint32_t v;
-    q.pack(&v), load(gx75::L3SQCREG1::kNum, v);
-    c2.pack(&v), load(gx75::L3CNTLREG2::kNum, v);
-    load(gx75::L3CNTLREG3::kNum, 0);
+    gen6::l3_partitions<gx::L3SQCREG1, gx::L3CNTLREG2, gx::L3CNTLREG3>(slm, dc, invalidate, load);
 }
 
-} // namespace fb::gen6
+} // namespace fb::gen6::GEN6_GEN

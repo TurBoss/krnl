@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "render_cmd75.h"
+#include "render_cmd7.h"
 #include "regs.h"
 #include "core/mem.h"
 
@@ -54,8 +54,8 @@ void emit_l3(Engine& e) {
         l.RegisterOffset = reg, l.DataDWord = v;
         emit(e, l);
     };
-    l3_partitions(false, [&] { pipe_control(e, kDcFlush | reg::kPcCsStall); },
-                  [&] { pipe_control(e, kReadOnly | reg::kPcCsStall | reg::kPcScoreboardStall); }, load);
+    l3_partitions<L3SQCREG1, L3CNTLREG2, L3CNTLREG3>(false, [&] { pipe_control(e, kDcFlush | reg::kPcCsStall); },
+        [&] { pipe_control(e, kReadOnly | reg::kPcCsStall | reg::kPcScoreboardStall); }, load);
 }
 
 enum : uint32_t { kDraws, kRest, kContexts };
