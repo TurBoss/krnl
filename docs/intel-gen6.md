@@ -288,7 +288,12 @@ A failed mode set falls back to the EDID's preferred timing. The sequence is tha
   clamped to 127 and 31 (SNB) or 63. The LP watermarks are off during the mode set.
 - Sandy Bridge now has `hw_set_mode` as Haswell: the panel of the MacBook Air goes through the fitter.
 - Host model and tests in `tmp/gen6-disp` (not committed).
-- Open: Ivy Bridge has no PCI IDs in the driver yet; interlaced modes; HDMI 12 bpc and audio; HDMI clocks below 25 MHz
+- Ivy Bridge takes over the firmware's display as Haswell does (`display_init()`: the firmware timing stays when a size fits),
+  the pipe is the one whose `PIPECONF` and plane are on (`find_pipe_ivb()`). Planes have `DSPLINOFF` and `DSPTILEOFF` as on
+  Sandy Bridge, trickle feed off in plane and cursor (i915 `i9xx_plane.c:165`, `intel_cursor.c:405`), cursors at the pipe
+  stride with `CUR_FBC_CTL` as on Haswell. Underruns and CRC completion are in `GEN7_ERR_INT` `0x44040`, the CRC of the pipe
+  is that of the fitter (2 at bits 30:29, result `0x60064`, i915 `intel_pipe_crc.c:337`). No LP watermarks yet.
+- Open: interlaced modes; HDMI 12 bpc and audio; HDMI clocks below 25 MHz
   (multiplier); the IVB "enable during vertical active with inverted VSYNC" HDMI workaround; backlight PWM (the firmware's is
   kept); eDP on PCH port D without the VBT.
 

@@ -44,8 +44,8 @@ Levels levels(const Device& d) {
     return l;
 }
 
-uint32_t underrun_bit(const Device& d) { return 1u << (d.hsw() ? 3 : 8) * (d.disp.pipe / reg::kPipeStride); }
-uint32_t underrun_reg(const Device& d) { return d.hsw() ? reg::kErrInt : reg::kDeIir; }
+uint32_t underrun_bit(const Device& d) { return 1u << (d.gen7() ? 3 : 8) * (d.disp.pipe / reg::kPipeStride); }
+uint32_t underrun_reg(const Device& d) { return d.gen7() ? reg::kErrInt : reg::kDeIir; }
 
 // The identity register latches underruns once they are unmasked, also without an interrupt.
 void underruns_watch(Device& d) {
