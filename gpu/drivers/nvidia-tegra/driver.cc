@@ -6,6 +6,7 @@
 #include "common/pci_client.h"
 #include "drivers/fb_drv.h"
 #include "drivers/nvidia-tegra/accel2d.h"
+#include "drivers/nvidia-tegra/board.h"
 #include "drivers/nvidia-tegra/core_krnl.h"
 #include "drivers/nvidia-tegra/dc.h"
 
@@ -27,10 +28,6 @@ struct Gpu {
 };
 Gpu g_gpu;
 
-uint32_t phys_of(const abi::PlatformDevInfo& d) {
-    return uint32_t{d.mac[0]} | uint32_t{d.mac[1]} << 8 | uint32_t{d.mac[2]} << 16 | uint32_t{d.mac[3]} << 24;
-}
-
 bool compat_is(const abi::PlatformDevInfo& d, bool t30, const char* suffix) {
     char c[32] = "nvidia,tegra20-";
     if (t30) c[13] = '3';
@@ -46,10 +43,10 @@ DisplayBlocks display_blocks(abi::IoRing& ring, bool t30) {
     usr::for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& d) {
         const uintptr_t va = static_cast<uintptr_t>(d.mmio_va);
         if (!va) return true;
-        if (compat_is(d, t30, "dc")) b.dc[phys_of(d) == 0x54240000u ? 1 : 0] = va;
+        if (compat_is(d, t30, "dc")) b.dc[block_phys(d) == 0x54240000u ? 1 : 0] = va;
         else if (compat_is(d, t30, "hdmi")) b.hdmi = va;
-        else if (compat_is(d, t30, "i2c")) b.i2c = va, b.i2c_phys = phys_of(d), b.ddc_hz = d.clock_hz;
-        else if (compat_is(d, t30, "gpio") && (d.mac[5] & 2u)) b.hpd = {va, d.mac[4], (d.mac[5] & 1u) != 0};
+        else if (compat_is(d, t30, "i2c")) b.i2c = va, b.i2c_phys = block_phys(d), b.ddc_hz = d.clock_hz;
+        else if (const BoardPin p = hpd_pin(d); compat_is(d, t30, "gpio") && p.valid) b.hpd = {va, p.pin, p.active_low};
         return true;
     }, abi::kPlatformTegra);
     return b;
