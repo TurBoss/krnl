@@ -50,6 +50,19 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformBcmPm = 53,      // BCM2711/2712 power manager, for the V3D power domain
     kPlatformQcomAdreno = 54, // Adreno GPU node, compat: its compatible (qcom,adreno-*)
     kPlatformMaliValhall = 55, // Arm Mali CSF (arm,mali-valhall-csf), first irq: job
+    kPlatformNextEsp = 56,     // NeXT NCR53C90 ESP SCSI + DMA
+    kPlatformNextEnet = 57,    // NeXT Fujitsu MB8795 Ethernet + DMA
+    kPlatformX68kSpc = 58,     // Sharp X68030 Fujitsu MB89352 SPC SCSI
+    kPlatformX68kNeptune = 59, // Sharp X68030 Neptune-X DP8390 Ethernet
+    kPlatformPdmEsp = 60,      // NuBus PowerMac PDM NCR53C94/53CF94 ESP SCSI + AMIC DMA
+    kPlatformPdmMace = 61,     // NuBus PowerMac PDM Am79C940 MACE Ethernet + AMIC DMA
+    kPlatformPerformaEsp = 62, // NuBus PowerMac Performa 5200/6200 NCR53C96 ESP SCSI
+    kPlatformF108Ata = 63,     // NuBus PowerMac F108/Baboon ATA
+    kPlatformM2Scsi = 64,      // NuBus PowerBook M2 NCR5380 SCSI
+    kPlatformPdmFb = 65,       // NuBus PowerMac PDM Ariel II / HPV framebuffer
+    kPlatformValkyrieFb = 66,  // NuBus PowerMac Performa 5200/6200 Valkyrie framebuffer
+    kPlatformNextFb = 67,      // NeXT 2bpp mono / 16bpp color / NeXTdimension framebuffer
+    kPlatformX68kFb = 68,      // Sharp X68030 GVRAM framebuffer
 };
 
 struct PlatformDevInfo {
