@@ -438,6 +438,7 @@ static bool run(const char* name, const Module& m, World& w, const Opts& o = {})
         ++g_programs, g_spilled += p.spilled != 0;
         scratch_entry(name, m, p);
         ok &= validate(name, p);
+        if (getenv("XE_CG_HASH_ONLY")) continue; // compile, validate and hash only
         bool loops = false;
         for (const eu::Inst& i : list) loops |= i.op == eu::Op::kWhile;
         std::string why;

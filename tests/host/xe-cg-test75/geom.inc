@@ -80,6 +80,7 @@ static bool diff_gs(const char* name, const Module& m, unsigned trials, const Ru
     std::vector<uint32_t> code(prog.code.begin(), prog.code.end());
     bool ok = mesa_validate(name, code);
     CHECK(ok, "%s: Mesa validator", name);
+    if (hash_only()) return ok;
     if (getenv("XE_CG_DUMP") && !std::strcmp(getenv("XE_CG_DUMP"), name)) {
         std::vector<char> txt(1 << 20);
         disasm(code, txt);

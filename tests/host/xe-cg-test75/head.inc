@@ -545,6 +545,11 @@ static bool no_dep_ctrl(const void* code, size_t bytes, const char* name) {
     return ok;
 }
 
+// XE_CG_HASH_ONLY: compile, validate and hash (XE_CG_HASH), without running the programs
+static bool hash_only() {
+    static const bool h = getenv("XE_CG_HASH_ONLY");
+    return h;
+}
 static bool mesa_validate(const char* name, const std::vector<uint32_t>& code) {
     static FILE* hf = getenv("XE_CG_HASH") ? std::fopen(getenv("XE_CG_HASH"), "w") : nullptr;
     if (hf) {
@@ -645,6 +650,7 @@ static bool diff_width(const char* name, const Module& m, Gen gen, unsigned tria
     std::vector<uint32_t> code(prog.code.begin(), prog.code.end());
     bool ok = mesa_validate(name, code);
     CHECK(ok, "%s: Mesa validator", name);
+    if (hash_only()) return ok;
     if (getenv("XE_CG_DUMP") && !std::strcmp(getenv("XE_CG_DUMP"), name)) {
         std::vector<char> txt(1 << 20);
         disasm(code, txt);

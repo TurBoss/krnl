@@ -39,6 +39,7 @@ static bool compile_tess(const char* name, const Module& m, eu::CgOptions cg, eu
     std::vector<uint32_t> code(prog.code.begin(), prog.code.end());
     const bool ok = mesa_validate(name, code);
     CHECK(ok, "%s: Mesa validator", name);
+    if (hash_only()) return ok;
     if (getenv("XE_CG_DUMP") && !std::strcmp(getenv("XE_CG_DUMP"), name)) {
         std::vector<char> txt(1 << 20);
         disasm(code, txt);
