@@ -259,7 +259,7 @@ bool rcs_park(Device&) { return true; }
 bool irq_sleep(Engine&, uint32_t, uint32_t) { return false; }
 void irq_start(Device&, uint32_t) {}
 void irq_stop(Device&) {}
-void emit_finish(Batch&) {}
+void emit_finish(Device&, Batch&) {}
 bool render_set(Device&, const char*, size_t, uint32_t) { return false; }
 bool color_show_hook(FbDev*, const ColorSurf&, bool) { return false; }
 bool show_untiled(Device&) { return false; }
