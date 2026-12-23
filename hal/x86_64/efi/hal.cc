@@ -12,6 +12,7 @@
 #include "hw/multiboot.h"
 #include "hw/pci_config.h"
 #include "hw/uart16550.h"
+#include "hw/x86_regs.h"
 #include "../../common/acpi.h"
 #include "../../common/x86_pci.h"
 #include "../../common/x86_vga.h"
@@ -500,7 +501,7 @@ void init_paging() {
 
     // Cache IA32_EFER.NXE once instead of running rdmsr on every aspace_map_page.
     uint32_t efer_lo = 0, efer_hi = 0;
-    asm volatile("rdmsr" : "=a"(efer_lo), "=d"(efer_hi) : "c"(0xC0000080u));
+    asm volatile("rdmsr" : "=a"(efer_lo), "=d"(efer_hi) : "c"(hw::kMsrEfer));
     g_nxe_enabled = (efer_lo & (1u << 11)) != 0;
 
     // Probe CPUID.01H for PCID (ECX[17]) and CPUID.80000001H for 1 GiB pages (EDX[26]).
@@ -952,8 +953,8 @@ inline void wrmsr(uint32_t msr, uint64_t val) {
 }
 
 void init_cpu_gs(Cpu& c) {
-    wrmsr(0xC0000101u, reinterpret_cast<uint64_t>(&c)); // IA32_GS_BASE (kernel active in Ring 0)
-    wrmsr(0xC0000102u, 0ULL);                           // IA32_KERNEL_GS_BASE (user GS = 0)
+    wrmsr(hw::kMsrGsBase, reinterpret_cast<uint64_t>(&c)); // IA32_GS_BASE (kernel active in Ring 0)
+    wrmsr(hw::kMsrKernelGsBase, 0ULL);                     // IA32_KERNEL_GS_BASE (user GS = 0)
 }
 
 // IA32_PAT: power-on layout (WB, WT, UC-, UC) x2 with entry 1 changed to WC; same value on every CPU.
@@ -961,20 +962,20 @@ void init_pat() {
     uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
     asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
     if ((edx & (1u << 16)) == 0) return;
-    wrmsr(0x277u, 0x0007040600070106ULL);
+    wrmsr(hw::kMsrPat, 0x0007040600070106ULL);
     asm volatile("wbinvd" ::: "memory");
     g_pat_wc = true;
 }
 
 void init_syscall_msrs() {
     // Enable IA32_EFER.SCE (bit 0) for x86_64 syscall/sysret.
-    wrmsr(0xC0000080u, rdmsr(0xC0000080u) | 1ULL);
+    wrmsr(hw::kMsrEfer, rdmsr(hw::kMsrEfer) | 1ULL);
     // IA32_STAR: syscall CS=0x08 (SS=0x10), sysretq CS=0x13+16=0x23 (SS=0x13+8=0x1B).
-    wrmsr(0xC0000081u, (0x0013ULL << 48) | (0x0008ULL << 32));
+    wrmsr(hw::kMsrStar, (0x0013ULL << 48) | (0x0008ULL << 32));
     // IA32_LSTAR: 64-bit syscall entry point.
-    wrmsr(0xC0000082u, reinterpret_cast<uint64_t>(&hal_syscall_entry));
+    wrmsr(hw::kMsrLstar, reinterpret_cast<uint64_t>(&hal_syscall_entry));
     // IA32_FMASK: no interrupt or single-step trap before the stack is switched, and no other flags of the program.
-    wrmsr(0xC0000084u, 0x00047700ULL); // TF IF DF IOPL NT AC
+    wrmsr(hw::kMsrSfmask, 0x00047700ULL); // TF IF DF IOPL NT AC
 }
 
 // CPUs a machine without MADT reports through CPUID.
@@ -1536,7 +1537,7 @@ void ctx_store(hal::TaskContext* ctx) {
 void ctx_load(const hal::TaskContext* ctx) {
     if (!ctx || this_cpu().ctx != ctx) return;
     fpu_restore(ctx->fpu_valid ? ctx->fpu : g_zero_fxsave);
-    wrmsr(0xC0000100u, ctx->tls); // IA32_FS_BASE
+    wrmsr(hw::kMsrFsBase, ctx->tls); // IA32_FS_BASE
 }
 
 void ctx_set_tls(hal::TaskContext* ctx, hal::Word tls) {
@@ -1652,7 +1653,7 @@ const char* cpu_start(hal::CpuId target_cpu, void (*entry)(hal::CpuId)) {
     *reinterpret_cast<volatile uint64_t*>(0x8F18) = reinterpret_cast<uint64_t>(entry);
     // Mask IA32_EFER to writable bits only (SCE|LME|NXE = 0x901); writing read-only LMA (bit 10)
     // before CR0.PG=1 causes #GP -> triple fault on real AMD64 hardware!
-    *reinterpret_cast<volatile uint32_t*>(0x8F20) = static_cast<uint32_t>(rdmsr(0xC0000080u) & 0x00000901u);
+    *reinterpret_cast<volatile uint32_t*>(0x8F20) = static_cast<uint32_t>(rdmsr(hw::kMsrEfer) & 0x00000901u);
 
     auto* tmp_gdt = reinterpret_cast<volatile uint64_t*>(0x8F28);
     tmp_gdt[0] = 0x0000000000000000ULL; // null
@@ -2668,7 +2669,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     if (!g_hpet.active) calibrate_tsc();
     g_clock_from_pit = !g_hpet.active && g_pit_per_tsc_fp32 == 0;
     init_idt_and_pic();
-    const uint64_t apic_base = rdmsr(0x1Bu) & 0x000FFFFFFFFFF000ULL; // IA32_APIC_BASE
+    const uint64_t apic_base = rdmsr(hw::kMsrApicBase) & 0x000FFFFFFFFFF000ULL; // IA32_APIC_BASE
     g_lapic.init_boot(apic_base, !g_acpi.x2apic_opt_out && !hal::cmdline_has(g_cmdline, "nox2apic"));
     g_clock.set_publish_hook(vdso_publish_clock);
     const bool tsc = g_hpet.active && hal::x86::use_cycles(g_clock, hal::x86::native_source(), g_cmdline);

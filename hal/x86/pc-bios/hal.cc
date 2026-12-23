@@ -500,7 +500,7 @@ void init_pat() {
     uint32_t eax = 1, ebx = 0, ecx = 0, edx = 0;
     asm volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
     if ((edx & (1u << 16)) == 0) return;
-    asm volatile("wrmsr" : : "c"(0x277u), "a"(0x00070106u), "d"(0x00070406u));
+    asm volatile("wrmsr" : : "c"(hw::kMsrPat), "a"(0x00070106u), "d"(0x00070406u));
     asm volatile("wbinvd" ::: "memory");
     g_pat_wc = true;
 }
@@ -1462,17 +1462,17 @@ void apply_fast_syscall_cpu(const Cpu& cpu) {
     if (g_fast_syscall == FastSyscall::kSysenter) {
         const uint32_t esp0 = cpu.tss.cpu.esp0;
         const uint32_t eip = reinterpret_cast<uint32_t>(&hal_sysenter_entry);
-        asm volatile("wrmsr" : : "c"(0x174u), "a"(0x08u), "d"(0u) : "memory");
-        asm volatile("wrmsr" : : "c"(0x175u), "a"(esp0), "d"(0u) : "memory");
-        asm volatile("wrmsr" : : "c"(0x176u), "a"(eip), "d"(0u) : "memory");
+        asm volatile("wrmsr" : : "c"(hw::kMsrSysenterCs), "a"(0x08u), "d"(0u) : "memory");
+        asm volatile("wrmsr" : : "c"(hw::kMsrSysenterEsp), "a"(esp0), "d"(0u) : "memory");
+        asm volatile("wrmsr" : : "c"(hw::kMsrSysenterEip), "a"(eip), "d"(0u) : "memory");
     } else if (g_fast_syscall == FastSyscall::kAmdSyscall) {
         uint64_t efer = 0;
-        if (hal::x86::native_source().rdmsr(nullptr, 0xC0000080u, &efer)) {
+        if (hal::x86::native_source().rdmsr(nullptr, hw::kMsrEfer, &efer)) {
             efer |= 1ULL; // EFER.SCE
-            asm volatile("wrmsr" : : "c"(0xC0000080u), "a"(static_cast<uint32_t>(efer)), "d"(static_cast<uint32_t>(efer >> 32)) : "memory");
+            asm volatile("wrmsr" : : "c"(hw::kMsrEfer), "a"(static_cast<uint32_t>(efer)), "d"(static_cast<uint32_t>(efer >> 32)) : "memory");
             const uint32_t star_lo = reinterpret_cast<uint32_t>(&hal_amd_syscall_entry);
             const uint32_t star_hi = (0x1Bu << 16) | 0x08u; // user CS=0x1B/SS=0x23, kernel CS=0x08/SS=0x10
-            asm volatile("wrmsr" : : "c"(0xC0000081u), "a"(star_lo), "d"(star_hi) : "memory");
+            asm volatile("wrmsr" : : "c"(hw::kMsrStar), "a"(star_lo), "d"(star_hi) : "memory");
         }
     }
 }
@@ -1495,7 +1495,7 @@ void init_fast_syscall() {
         for (size_t i = 0; i < sizeof(kCode); ++i) g_vdso_page[i] = kCode[i];
     } else if (has_amd_sc) {
         uint64_t efer = 0;
-        if (src.rdmsr(src.ctx, 0xC0000080u, &efer)) {
+        if (src.rdmsr(src.ctx, hw::kMsrEfer, &efer)) {
             g_fast_syscall = FastSyscall::kAmdSyscall;
             hal_amd_kstack = g_cpu[0].tss.cpu.esp0;
             // mov %ecx, %edx; syscall; ret
