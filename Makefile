@@ -2582,6 +2582,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_radeon_radeon_display.o \
 	$(USER_DIR)/fb_radeon_radeon_2d.o \
 	$(USER_DIR)/fb_radeon_radeon_3d.o \
+	$(USER_DIR)/fb_radeon_r200_3d.o \
 	$(USER_DIR)/fb_verite.o \
 	$(USER_DIR)/fb_verite_verite_display.o \
 	$(USER_DIR)/fb_verite_verite_2d.o \

@@ -10,6 +10,7 @@
 #include "drivers/ati-radeon/radeon_display.cc"
 #include "drivers/ati-radeon/radeon_2d.cc"
 #include "drivers/ati-radeon/radeon_3d.cc"
+#include "drivers/ati-radeon/r200_3d.cc"
 namespace fb { using namespace radeon; }
 #include "drivers/ati-radeon/test/emu.h"
 #include "drivers/common/test/fixed_driver.h"
@@ -57,6 +58,45 @@ bool fragment(const P::State& st, uint32_t units, const emu::Color& primary, con
     return (r[R::kPpCntl] & 0x70) == units << 4;
 }
 
+// The R200 combiners: textures in the registers of their units, the stages in turn, the result in R0
+bool fragment_r200(const P::State& st, uint32_t units, const emu::Color& primary, const emu::Color* tex, emu::Color& out) {
+    namespace R = fb::radeon::r200;
+    R::Regs r;
+    R::combiner_regs(dev(), st, units, r);
+    emu::Color reg[R::kUnits];
+    uint32_t defined = 0;
+    for (uint32_t u = 0; u < R::kUnits; ++u)
+        if (units >> u & 1) reg[u] = tex[u], defined |= 1u << u;
+    const emu::Color spec = random_color();
+    bool ok = true;
+    for (uint32_t k = 0; k < R::kUnits && ok; ++k)
+        if (r[R::kPpCntl] & 0x1000u << k)
+            ok = emu::combine_r200(&r.unit(k, R::kTxCBlend), primary, spec, emu::unpack(r.unit(r.unit(k, R::kTxCBlend2) & 7, R::kTxFactor)), reg, defined,
+                                   [](const char* f, uint32_t a) { check(false, f, a); });
+    out = reg[0];
+    return ok && (defined & 1) && (r[R::kPpCntl] & 0x3f0) == units << 4;
+}
+
+// Six registers hold the textures and the result of a stage: later stages that read all six textures leave none for
+// it (Mesa draws those in software). Such scenes read their own texture in place of one of another unit.
+void scene_r200(P::State& st, P::Fixed& f) {
+    namespace R = fb::radeon::r200;
+    const uint32_t units = fb::tnl::tex_units(st);
+    auto fits = [&] {
+        uint32_t busy = 0;
+        for (uint32_t u = R::kUnits; u-- > 0;) {
+            if (!(units >> u & 1)) continue;
+            if (!(~busy & ((1u << R::kUnits) - 1u))) return false;
+            busy |= R::env_reads(f.unit[u].env, u);
+        }
+        return true;
+    };
+    for (uint32_t u = R::kUnits; u-- > 1 && !fits();)
+        for (uint32_t* src : {f.unit[u].env.src_rgb, f.unit[u].env.src_a})
+            for (uint32_t i = 0; i < 3; ++i)
+                if (src[i] >= static_cast<uint32_t>(PipeEnvSrc::kTexture0)) src[i] = static_cast<uint32_t>(PipeEnvSrc::kTexture);
+}
+
 uint64_t old_hooks();
 void open_card(CardKind k) {
     g_emu = emu::Card{};
@@ -76,11 +116,19 @@ void open_card(CardKind k) {
     r.base.hw_clear_z16 = fb::radeon_hw_clear_z16, r.base.hw_clear_z24s8 = fb::radeon_hw_clear_z24s8;
     r.base.hw_set_3d_state = fb::amd_common::amd_set_3d_state<fb::RadeonDev>;
     fb::radeon_init_2d(&r);
-    if (!fb::radeon_is_r200(r.chipset)) fb::radeon_init_pipe(r.base);
-    g_rig.name = kName[k], g_rig.dev = &r.base, g_rig.vram = &g_emu.vram, g_rig.bias_below = 127.5f, g_rig.bias_above = 31.875f;
+    const bool r200 = fb::radeon_is_r200(r.chipset);
+    r200 ? fb::r200_init_pipe(r.base) : fb::radeon_init_pipe(r.base);
+    g_rig.name = kName[k], g_rig.dev = &r.base, g_rig.vram = &g_emu.vram;
     g_rig.caps = {};
-    if (r.base.pipe_caps) r.base.pipe_caps(dev(), g_rig.caps);
-    g_rig.open = [k] { open_card(k); }, g_rig.fragment = fragment, g_rig.old_hooks = old_hooks;
+    r.base.pipe_caps(dev(), g_rig.caps);
+    g_rig.open = [k] { open_card(k); };
+    if (r200) {
+        g_rig.units = 6, g_rig.bias_below = g_rig.bias_above = 256, g_rig.cube_levels = true, g_rig.fragment = fragment_r200, g_rig.old_hooks = nullptr;
+        g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kB5G5R5A1Unorm, PipeFmt::kB4G4R4A4Unorm}, g_rig.scene = scene_r200;
+    } else {
+        g_rig.units = 3, g_rig.bias_below = 127.5f, g_rig.bias_above = 31.875f, g_rig.cube_levels = false, g_rig.fragment = fragment, g_rig.old_hooks = old_hooks;
+        g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm}, g_rig.scene = nullptr;
+    }
     g_rig.finish = [] {
         fb::radeon_wait_idle(dev());
         check(g_emu.clean(), "%s: caches not written back", g_where.c_str());
@@ -163,7 +211,7 @@ void test_window_depth(CardKind kind) {
         v.flags = cpp == 2 ? abi::kGemFlagDepth : abi::kGemFlagDepth24S8;
         const uint64_t bytes = gpusrv::zs_layout_bytes(dev(), fmt, kW, kH, pitch, pc);
         v.size = std::max(bytes, uint64_t{pitch} * kH);
-        check((bytes != 0) == (g_emu.chip != emu::Card::kRv100) && gpusrv::bo_driver_zs(dev(), v, pc) == (bytes != 0), "%s: depth of a window", kName[kind]);
+        check((bytes != 0) == (g_emu.chip != emu::Card::kRv100 && (!g_emu.r200() || pitch % 128 == 0)) && gpusrv::bo_driver_zs(dev(), v, pc) == (bytes != 0), "%s: depth of a window", kName[kind]);
         check(!gpusrv::bo_driver_zs(dev(), v), "%s: depth of a client of the old commands is linear", kName[kind]);
         if (!bytes) continue;
         st->zs = window(fmt, kDepthAt), st->scissor_en = true;
@@ -174,7 +222,7 @@ void test_window_depth(CardKind kind) {
             st->scissor = {i ? rnd(kW) : 0, i ? rnd(kH) : 0, i ? 1 + rnd(150) : kW, i ? 1 + rnd(100) : kH};
             const uint32_t z = rnd(0x10000);
             c.depth = static_cast<float>(z) / 65535, c.stencil = static_cast<uint8_t>(i);
-            fb::radeon_pipe_clear(dev(), *st, c);
+            dev()->pipe_clear(dev(), *st, c);
             for (uint32_t y = st->scissor.y; y < std::min(kH, st->scissor.y + st->scissor.h); ++y)
                 for (uint32_t x = st->scissor.x; x < std::min(kW, st->scissor.x + st->scissor.w); ++x) want[y * kW + x] = cpp == 2 ? z : z << 8 | z >> 8 | i << 24;
         }
@@ -243,6 +291,18 @@ void test_notes() {
     run("scale of a dot product", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kDot3Rgb), f.unit[0].env.shift_rgb = 1; });
 }
 
+void test_notes_r200() {
+    open_card(kRv280Cp);
+    const P::Texture t = make_texture(PipeTexTarget::k2D, 32, 32, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt);
+    auto run = [&](const char* name, bool tex, auto&& set) { expect_note(name, tex ? &t : nullptr, [] { return g_emu.triangles; }, set); };
+    run("two-sided stencil", false, [](P::State& s, P::Fixed&) { s.ds.stencil = true, s.ds.back.ref = 3; });
+    run("texture environment registers", true, [&t](P::State& s, P::Fixed& f) { // the first stage's result and six textures for the others
+        for (uint32_t u = 1; u < 6; ++u) f.unit[u] = f.unit[0], s.tex[1][u] = s.tex[1][0];
+        f.unit[5].env.src_rgb[2] = static_cast<uint32_t>(PipeEnvSrc::kTexture0), f.unit[5].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kInterpolate);
+        (void)t;
+    });
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -253,12 +313,12 @@ int main(int argc, char** argv) {
     test_notes();
     for (int i = 0; i < kCards; ++i) {
         const auto k = static_cast<CardKind>(i);
-        if (r200_card(k)) {
-            test_probe(k), test_2d(rounds);
-            continue;
-        }
-        test_window_depth(k), test_upload(), test_levels(), test_mixed(k), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
+        if (r200_card(k)) test_probe(k);
+        test_window_depth(k), test_upload(), test_levels();
+        if (!r200_card(k)) test_mixed(k);
+        test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     }
+    test_notes_r200();
     printf("RADEON TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0); // the shader cache of card_draw stays

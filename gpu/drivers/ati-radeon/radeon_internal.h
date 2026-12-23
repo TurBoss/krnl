@@ -6,6 +6,7 @@
 #include "abi/drm.h"
 #include "abi/endian.h"
 #include "drivers/ati-radeon/mmio.h"
+#include "drivers/ati-radeon/r200_state.h"
 #include "drivers/ati-radeon/state.h"
 #include "drivers/common/edid.h"
 #include "drivers/common/gpu_util.h"
@@ -386,6 +387,7 @@ struct RadeonDev {
     // 3D registers the pipe commands sent last
     bool          pipe_valid = false, pipe_stipple_valid = false;
     Regs          pipe_regs;
+    r200::Regs    r200_regs; // in place of pipe_regs on the R200 family
     uint32_t      pipe_stipple[32] = {};
 };
 
@@ -397,6 +399,15 @@ struct RadeonDraw {
 };
 
 constexpr uint32_t kStateDwords = (kStateRegs + 33u + 3u) * 2u;
+
+struct R200Draw {
+    r200::Regs regs;
+    uint32_t stipple[32];
+    uint32_t vtx_dwords = 6;
+};
+
+constexpr uint32_t kR200StateDwords = (r200::kStateRegs + 33u + 3u) * 2u;
+constexpr uint32_t kCpOpDrawImmd2 = 0x35u; // CP_PACKET3_3D_DRAW_IMMD_2: the vertex format in SE_VTX_FMT_0/1
 
 extern RadeonDev g_radeon;
 
@@ -485,6 +496,9 @@ bool radeon_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t
                                     uint32_t tex1_flags,
                                     const abi::GpuWarpVtx2F* verts, uint32_t tri_count);
 bool radeon_tiled_depth(const RadeonDev* r);
+Layout radeon_layout(const RadeonDev* r, const pipe::Texture& t);
+// Rows of a tiled depth buffer: whole tiles of 64 bytes, of 128 on the R200 family
+inline uint32_t radeon_depth_align(const RadeonDev* r) { return radeon_is_r200(r->chipset) ? 128u : 64u; }
 bool radeon_surface(const RadeonDev* r, const pipe::Surface& s, uint32_t& off, uint32_t& pitch, bool& tiled);
 void radeon_pipe_state(RadeonDev* r, const RadeonDraw& d);
 void radeon_base_regs(const pipe::Rect& clip, Regs& g);
@@ -506,6 +520,7 @@ bool radeon_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr
 void radeon_pipe_caps(FbDev* self, abi::PipeCaps& c);
 uint32_t radeon_pipe_fmt_caps(FbDev*, PipeFmt f);
 void radeon_init_pipe(FbDev& b);
+void r200_init_pipe(FbDev& b);
 
 
 // --- Bus-Mastering Command Processor (CP) Ring Buffer + IRQ Fence + Reset ---
@@ -579,6 +594,35 @@ void radeon_pipe_tris(RadeonDev* r, const RadeonDraw& d, uint32_t verts, F&& ver
             radeon_cp_push_raw(r, vf_cntl);
         } else {
             radeon_emit_reg(r, kRegSeVtxFmt, d.vtx_fmt);
+            radeon_emit_reg(r, kRegSeVfCntl, vf_cntl);
+        }
+        uint32_t room = 0;
+        auto put = [r, &room](uint32_t v) {
+            if (r->cp_enabled) return radeon_cp_push_raw(r, v);
+            if (!room) radeon_wait_fifo(r->mmio, room = 32u);
+            w32(r->mmio, kRegSePortData0, v), --room;
+        };
+        for (uint32_t i = 0; i < n; ++i) vertex(done + i, put);
+        done += n;
+        r->cp_3d_dirty = true;
+    }
+}
+
+void r200_pipe_state(RadeonDev* r, const R200Draw& d);
+
+// R200 triangles of verts vertices: 3D_DRAW_IMMD_2 on the ring, SE_PORT_DATA0 without it (as the X driver)
+template <typename F>
+void r200_pipe_tris(RadeonDev* r, const R200Draw& d, uint32_t verts, F&& vertex) {
+    const uint32_t most = (kCpRingDwords - kR200StateDwords - 32u) / d.vtx_dwords / 3u * 3u;
+    for (uint32_t done = 0; done < verts;) {
+        const uint32_t n = verts - done < most ? verts - done : most, payload = 1u + n * d.vtx_dwords;
+        radeon_cp_reserve(r, kR200StateDwords + 1u + payload);
+        r200_pipe_state(r, d);
+        const uint32_t vf_cntl = n << 16 | r200::kVfTriList;
+        if (r->cp_enabled) {
+            radeon_cp_push_raw(r, pm4_type3(kCpOpDrawImmd2, payload));
+            radeon_cp_push_raw(r, vf_cntl);
+        } else {
             radeon_emit_reg(r, kRegSeVfCntl, vf_cntl);
         }
         uint32_t room = 0;

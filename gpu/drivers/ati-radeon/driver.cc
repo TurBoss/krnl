@@ -371,8 +371,9 @@ FbDev* probe_ati_radeon_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     r.base.hw_clear_z24s8        = radeon_hw_clear_z24s8;
     r.base.hw_cursor_set         = radeon_hw_cursor_set;
     r.base.hw_cursor_move        = radeon_hw_cursor_move;
-    if (radeon_is_r200(r.chipset)) {
-        r.base.hw_3d_accel = r.base.hw_warp1 = r.base.hw_dual_tex = r.base.hw_tex16 = r.base.hw_stencil = false;
+    if (radeon_is_r200(r.chipset)) { // the pipe only: the R100 3D registers are not those of this engine
+        r.base.hw_warp1 = r.base.hw_dual_tex = false;
+        r200_init_pipe(r.base);
     } else { // the R100 3D registers: the old hooks and the pipe
         r.base.hw_draw_gouraud_tri   = radeon_hw_draw_gouraud_tri;
         r.base.hw_draw_tex_tri       = radeon_hw_draw_tex_tri;
