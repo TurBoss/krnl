@@ -6,7 +6,7 @@
 
 #include "core/pipe.h"
 #include "core/shader/interp.h"
-#include "drivers/nvidia-tegra/prim_convert.h"
+#include "core/util/prim_convert.h"
 
 // The stages of Mesa's draw module that grate_draw_fallback.c uses, with its order: clip, flat shading, cull, two-sided
 // colour, offset, polygon mode, stipple. The vertices come out in clip space again, with the window space changes

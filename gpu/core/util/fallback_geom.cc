@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "drivers/nvidia-tegra/fallback_geom.h"
+#include "core/util/fallback_geom.h"
 #include "abi/endian.h"
 #include "common/mem.h"
 #include "core/util/sw_fmt.h"

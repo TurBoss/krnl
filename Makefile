@@ -2794,7 +2794,8 @@ GPU_CORE_OBJS := \
 	$(USER_DIR)/gpu_ir_spirv.o \
 	$(USER_DIR)/gpu_ir_tgsi.o \
 	$(USER_DIR)/gpu_sw_tnl.o \
-	$(USER_DIR)/gpu_prim_aa.o
+	$(USER_DIR)/gpu_prim_aa.o \
+	$(USER_DIR)/gpu_fallback_geom.o
 
 # Code shared by the NVIDIA Tesla, Fermi and Kepler drivers: VBIOS, init scripts, PLLs, DDC/AUX, the NV50 and GF119 EVO
 # displays, GF100 VM and PGRAPH helpers.
@@ -2863,7 +2864,7 @@ QCOM_ADRENO_OBJS := $(patsubst %,$(USER_DIR)/fb_qcom_adreno_%.o,$(QCOM_ADRENO_SR
 BCM_V3D_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_v3d_%.o,driver device mem job selftest arena batch pipe texture state cl_decode qpu tiling \
 	draw clear blit query cg_isel cg_ra cg_sched)
 NVIDIA_TEGRA_SRCS := driver core_krnl mem_krnl accel2d soc mmu host1x device gr2d dc hdmi ddc disp_clk \
-	gr3d_tex gr3d_job gr3d_prog gr3d_draw gr3d_pipe gr3d_fallback fallback_geom fp/gfp_emit fp/gfp_front fp/gfp_opt fp/gfp_sched vp/compile vp/emit vp/ra
+	gr3d_tex gr3d_job gr3d_prog gr3d_draw gr3d_pipe gr3d_fallback fp/gfp_emit fp/gfp_front fp/gfp_opt fp/gfp_sched vp/compile vp/emit vp/ra
 NVIDIA_TEGRA_OBJS := $(patsubst %,$(USER_DIR)/fb_nvidia_tegra_%.o,$(NVIDIA_TEGRA_SRCS))
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
@@ -3136,6 +3137,10 @@ $(USER_DIR)/gpu_sw_tnl.o: gpu/core/util/sw_tnl.cc gpu/core/util/sw_tnl.h gpu/cor
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/gpu_prim_aa.o: gpu/core/util/prim_aa.cc gpu/core/util/prim_aa.h $(GPU_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/gpu_fallback_geom.o: gpu/core/util/fallback_geom.cc $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -3490,6 +3495,7 @@ $(USER_DIR)/fb_gcn_%.o: gpu/drivers/amd-gcn/gcn_%.cc $(GCN_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 NVIDIA_TEGRA_HDRS := $(wildcard gpu/drivers/nvidia-tegra/*.h gpu/drivers/nvidia-tegra/fp/*.h gpu/drivers/nvidia-tegra/vp/*.h) gpu/drivers/common/mode.h gpu/drivers/common/edid.h \
+	gpu/core/util/fallback_geom.h gpu/core/util/prim_convert.h \
 	gpu/core/util/range_heap.h $(I2C_CORE_HDRS) $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h user/common/pci_client.h \
 	user/common/ring_client.h
 $(USER_DIR)/fb_nvidia_tegra_%.o: gpu/drivers/nvidia-tegra/%.cc $(NVIDIA_TEGRA_HDRS)

@@ -11,7 +11,7 @@
 #include "drivers/nvidia-tegra/accel2d.h"
 #include "drivers/nvidia-tegra/gr3d_fallback.h"
 #include "drivers/nvidia-tegra/layout.h"
-#include "drivers/nvidia-tegra/prim_convert.h"
+#include "core/util/prim_convert.h"
 
 namespace fb::tegra::gr3d {
 
