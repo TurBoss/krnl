@@ -63,6 +63,8 @@ struct Rig {
     bool color_start = false; // colour starts of whole steps: logic ops (which turn one step into any) on exact colours,
                               // alpha tests undecided within a step of the reference
     bool sum_steps = false; // colour and secondary colour each in whole steps before their sum: logic ops on exact colours
+    bool blend_shift8 = false; // the blender shifts its 8 bit products by 8 without rounding (ONE is 255/256): blended pixels may
+                               // also be near a reference that takes each blend's result by 255/256, truncated
     bool in_range = false;      // vertices within FbDev::tnl_coord_min/max, as tnl keeps them, for setups that take no others
     bool tiled_color = false; // colour windows in the driver's layout (color_layout), read through color_read or a CPU view
     std::function<void(P::Surface&)> place; // moves a window's buffer where the card draws, as its hw_bo_place does
@@ -372,11 +374,11 @@ std::vector<uint32_t> pixels(const P::Surface& s, bool card) {
     for (size_t i = 0; i < v.size(); ++i) memcpy(&v[i], &raw[i * n], n);
     return v;
 }
-uint32_t distance(PipeFmt f, uint32_t a, uint32_t b) { // largest difference of a component in 255ths
+uint32_t distance(PipeFmt f, uint32_t a, uint32_t b, uint32_t b2) { // largest difference of a component from the range b to b2, in 255ths
     uint32_t d = 0;
     auto part = [&](int shift, int bits) {
-        const int m = (1 << bits) - 1, x = static_cast<int>(a >> shift & m), y = static_cast<int>(b >> shift & m);
-        d = std::max(d, static_cast<uint32_t>(std::abs(x - y) * 255 / m));
+        const int m = (1 << bits) - 1, x = static_cast<int>(a >> shift & m), y = static_cast<int>(b >> shift & m), y2 = static_cast<int>(b2 >> shift & m);
+        d = std::max(d, static_cast<uint32_t>(std::max({0, x - std::max(y, y2), std::min(y, y2) - x}) * 255 / m));
     };
     if (f == PipeFmt::kB5G6R5Unorm) part(11, 5), part(5, 6), part(0, 5);
     else if (f == PipeFmt::kB5G5R5A1Unorm) part(10, 5), part(5, 5), part(0, 5); // the alpha bit is an X1 window's
@@ -385,6 +387,20 @@ uint32_t distance(PipeFmt f, uint32_t a, uint32_t b) { // largest difference of 
     else if (f == PipeFmt::kZ24UnormS8Uint) return a >> 24 != b >> 24 ? 1u << 24 : static_cast<uint32_t>(std::abs(static_cast<int>(a & 0xffffff) - static_cast<int>(b & 0xffffff)));
     else part(16, 8), part(8, 8), part(0, 8), g_rig.target_alpha ? part(24, 8) : void();
     return d;
+}
+uint32_t distance(PipeFmt f, uint32_t a, uint32_t b) { return distance(f, a, b, b); }
+// A blended pixel as a blender that shifts by 8 leaves it: each component by 255/256, truncated
+uint32_t blend_shift8(PipeFmt f, uint32_t v) {
+    uint32_t r = v;
+    auto part = [&](int shift, int bits) {
+        const uint32_t m = (1u << bits) - 1, c = (v >> shift & m) * 255 / m * 255 / 256;
+        r = (r & ~(m << shift)) | (c * m + 127) / 255 << shift;
+    };
+    if (f == PipeFmt::kB5G6R5Unorm) part(11, 5), part(5, 6), part(0, 5);
+    else if (f == PipeFmt::kB5G5R5A1Unorm) part(10, 5), part(5, 5), part(0, 5), part(15, 1);
+    else if (f == PipeFmt::kX8B8G8R8Unorm) part(24, 8), part(16, 8), part(8, 8);
+    else part(16, 8), part(8, 8), part(0, 8), part(24, 8);
+    return r;
 }
 
 // Largest step between neighbouring texels of the waves of make_texture up to level `to` (in its smallest one), with the
@@ -792,24 +808,34 @@ void test_pictures(uint32_t rounds) {
             f->alpha_ref = (static_cast<float>(step) + (below ? -0.5f : 0.5f)) / static_cast<float>(top);
         }
         // fewer stencil bits: after each triangle the software's values above them are cut back, one above the top (an
-        // increment) to the top, others (inverted or wrapped bits) to their low bits
-        auto ref_draw = [&] {
-            if (smax == 255 || !st->ds.stencil || !st->zs.valid()) return on_reference(*st, nullptr, &tri.b);
+        // increment) to the top, others (inverted or wrapped bits) to their low bits; shift8: blended pixels by blend_shift8
+        auto ref_draw = [&](bool shift8) {
+            const bool cut = smax != 255 && st->ds.stencil && st->zs.valid();
+            if (!cut && !shift8) return on_reference(*st, nullptr, &tri.b);
             fb::tnl::Batch one = tri.b;
-            const P::Surface z = tight(st->zs);
+            const P::Surface z = tight(st->zs), c = tight(st->color[0]);
+            const uint32_t n = P::fmt_info(c.fmt).bytes;
             for (uint32_t v = 0; v + 3 <= tri.b.verts; v += 3) {
+                const std::vector<uint32_t> prev = shift8 ? pixels(st->color[0], false) : std::vector<uint32_t>();
                 one.data = tri.b.data + size_t{v} * tri.b.stride, one.verts = 3;
                 on_reference(*st, nullptr, &one);
-                for (uint32_t i = 0; i < z.width * z.height; ++i) {
+                for (uint32_t i = 0; cut && i < z.width * z.height; ++i) {
                     uint8_t& s = g_mem[z.mem.vram + i * 4 + 3];
                     if (s > smax) s = static_cast<uint8_t>(s == smax + 1 ? smax : s & smax);
                 }
+                if (!shift8) continue;
+                const std::vector<uint32_t> now = pixels(st->color[0], false);
+                for (uint32_t i = 0; i < kW * kH; ++i) {
+                    if (now[i] == prev[i]) continue;
+                    const uint32_t p = blend_shift8(c.fmt, now[i]);
+                    memcpy(g_mem + c.mem.vram + i / kW * c.pitch + i % kW * n, &p, n);
+                }
             }
         };
-        auto reference = [&] {
+        auto reference = [&](bool shift8 = false) {
             if (twice) st->ds.depth_func = PipeCompare::kAlways;
-            ref_draw();
-            if (twice) st->ds.depth_func = PipeCompare::kEqual, ref_draw();
+            ref_draw(shift8);
+            if (twice) st->ds.depth_func = PipeCompare::kEqual, ref_draw(shift8);
         };
         uint32_t slack = 0; // texture coordinates off by a fraction of a texel: a neighbour, or a share of the step to it
         for (uint32_t u = 0; u < g_rig.units && g_rig.texel_slack > 0; ++u) {
@@ -820,7 +846,17 @@ void test_pictures(uint32_t rounds) {
             const bool nearest = tb.samp.mag == abi::PipeFilter::kNearest || tb.samp.min == abi::PipeFilter::kNearest;
             slack = std::max(slack, nearest ? step : static_cast<uint32_t>(std::ceil(step * g_rig.texel_slack)));
         }
-        const std::vector<bool> undecided = undecided_alpha(*st, *f, alpha_half(*st, units, slack, scale), reference);
+        const std::vector<bool> undecided = undecided_alpha(*st, *f, alpha_half(*st, units, slack, scale), [&] { reference(); });
+        // the reference with the truncation of the blender; a pixel a blend leaves unchanged in GL is not seen there
+        const bool shift8 = g_rig.blend_shift8 && b.enable && b.color_mask == 15 &&
+                            (b.src_rgb != abi::PipeBlendFactor::kOne || b.dst_rgb != abi::PipeBlendFactor::kZero || b.src_a != b.src_rgb || b.dst_a != b.dst_rgb);
+        std::vector<uint32_t> sw8;
+        if (shift8) {
+            const std::vector<uint8_t> start[2] = {ref_save(st->color[0]), ref_save(st->zs)};
+            reference(true);
+            sw8 = pixels(st->color[0], false);
+            ref_load(st->color[0], start[0]), ref_load(st->zs, start[1]);
+        }
         reference();
         g_rig.finish();
 
@@ -842,17 +878,20 @@ void test_pictures(uint32_t rounds) {
         }
         for (uint32_t i = 0; stipple && i < kW * kH; ++i) {
             const uint32_t y = i / kW, row = st->rs.flags & abi::kPipeRsFragCoordLowerLeft ? kH - 1 - y : y;
-            if (!(st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) sw[i] = before[0][i], sz[i] = before[1][i];
+            if (st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1) continue;
+            sw[i] = before[0][i], sz[i] = before[1][i];
+            if (shift8) sw8[i] = before[0][i];
         }
         for (uint32_t i = 0; i < kW * kH; ++i) {
             drawn += sw[i] != before[0][i] || (g_rig.depth_readable && sz[i] != before[1][i]);
             if (!undecided.empty() && undecided[i]) continue;
-            uint32_t d = distance(col.fmt, hw[i], sw[i]);
+            uint32_t d = distance(col.fmt, hw[i], sw[i], shift8 ? sw8[i] : sw[i]);
             const int x = static_cast<int>(i % kW), y = static_cast<int>(i / kW);
             for (int k = 0; g_rig.edge_neighbours && d > tol && k < 9; ++k) {
                 const int nx = x + k % 3 - 1, ny = y + k / 3 - 1;
-                if (k != 4 && nx >= 0 && ny >= 0 && nx < static_cast<int>(kW) && ny < static_cast<int>(kH))
-                    d = std::min(d, distance(col.fmt, hw[i], sw[static_cast<uint32_t>(ny) * kW + static_cast<uint32_t>(nx)]));
+                if (k == 4 || nx < 0 || ny < 0 || nx >= static_cast<int>(kW) || ny >= static_cast<int>(kH)) continue;
+                const uint32_t j = static_cast<uint32_t>(ny) * kW + static_cast<uint32_t>(nx);
+                d = std::min(d, distance(col.fmt, hw[i], sw[j], shift8 ? sw8[j] : sw[j]));
             }
             if (d > tol || (g_rig.depth_readable && !inexact && distance(st->zs.fmt, hz[i], sz[i]) > (zf == PipeFmt::kZ16Unorm ? 2u : g_rig.z24_tolerance))) ++differ, worst = std::max(worst, d), at = i;
         }
