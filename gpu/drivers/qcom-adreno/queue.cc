@@ -4,8 +4,6 @@
 
 #include "drivers/qcom-adreno/queue.h"
 
-#include <string.h>
-
 namespace fb::adreno {
 
 bool Queue::init(Gpu& g, const Context& c, bool coherent) {
@@ -64,7 +62,7 @@ bool Queue::flush() {
     bool ok = w_.ok && gpu_ && scratch(uint64_t(n) * 4, 32, iova, cpu);
     uint32_t seq = 0;
     if (ok) {
-        memcpy(cpu, words_.data(), size_t(n) * 4);
+        __builtin_memcpy(cpu, words_.data(), size_t(n) * 4);
         const Ib ib{iova, n};
         ok = gpu_->submit(*ctx_, &ib, 1, seq);
     }
