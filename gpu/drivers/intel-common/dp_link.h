@@ -52,26 +52,38 @@ constexpr uint32_t kLaneStatus = 0x202, kSetPower = 0x600;
 constexpr uint8_t kTpsScramblingDisable = 0x20, kMaxSwingReached = 0x04, kMaxPreemphReached = 0x20;
 constexpr uint8_t kLaneCrDone = 1, kLaneEqDone = 2, kLaneSymbolLocked = 4, kInterlaneAlignDone = 1;
 
-template <class D> bool write_train_set(D& d, const AuxCh& ch, const DpLink& l, uint8_t pattern) {
+// The source's highest levels: Port::max_swing() and max_preemph(vs) if it has them, else the DP maximum
+template <class Port> uint8_t max_swing(const Port& port) {
+    if constexpr (requires { port.max_swing(); }) return port.max_swing();
+    else return 3;
+}
+template <class Port> uint8_t max_preemph(const Port& port, uint8_t vs) {
+    if constexpr (requires { port.max_preemph(vs); }) return port.max_preemph(vs);
+    else return static_cast<uint8_t>(3 - vs);
+}
+
+// The flags mark the source's own maximum (DisplayPort 1.2 section 3.5.1.3)
+template <class D, class Port> bool write_train_set(D& d, const AuxCh& ch, const DpLink& l, const Port& port, uint8_t pattern) {
     uint8_t buf[5];
     buf[0] = pattern;
     for (uint32_t ln = 0; ln < l.lanes; ++ln) {
         buf[1 + ln] = static_cast<uint8_t>(l.vswing[ln] | l.preemph[ln] << 3);
-        if (l.vswing[ln] == 3) buf[1 + ln] |= kMaxSwingReached;
-        if (l.vswing[ln] + l.preemph[ln] >= 3) buf[1 + ln] |= kMaxPreemphReached;
+        if (l.vswing[ln] >= max_swing(port)) buf[1 + ln] |= kMaxSwingReached;
+        if (l.preemph[ln] >= max_preemph(port, l.vswing[ln])) buf[1 + ln] |= kMaxPreemphReached;
     }
     return dpcd_write(d, ch, kTrainingPatternSet, buf, 1 + l.lanes);
 }
 
-// intel_get_adjust_train(): the highest request of all lanes, capped by the level table (intel_dp_link_training.c).
-inline void adjust_train(DpLink& l, const uint8_t* status) {
+// intel_dp_get_adjust_train(): the highest request of all lanes, capped by the source's levels (intel_dp_link_training.c).
+template <class Port> void adjust_train(DpLink& l, const Port& port, const uint8_t* status) {
     uint8_t vs = 0, pe = 0;
     for (uint32_t ln = 0; ln < l.lanes; ++ln) {
         const uint8_t req = status[4 + ln / 2] >> (ln & 1) * 4;
         if ((req & 3) > vs) vs = req & 3;
         if ((req >> 2 & 3) > pe) pe = req >> 2 & 3;
     }
-    if (vs + pe > 3) pe = static_cast<uint8_t>(3 - vs);
+    if (vs > max_swing(port)) vs = max_swing(port);
+    if (pe > max_preemph(port, vs)) pe = max_preemph(port, vs);
     for (uint32_t ln = 0; ln < 4; ++ln) l.vswing[ln] = vs, l.preemph[ln] = pe;
 }
 
@@ -97,7 +109,8 @@ template <class D> bool dp_sink_power_on(D& d, const AuxCh& ch) {
 
 // Clock recovery and channel equalization (intel_dp_link_train_phy(); DisplayPort 1.4 section 3.5.1.2). Port is
 // the platform side: levels(l) programs l.vswing/l.preemph, lanes_up(l) powers the PHY lanes, enable(l) starts
-// DP_TP_CTL with pattern 1 and the DDI buffer, pattern(n) selects source pattern 1-4, 0 for normal.
+// DP_TP_CTL with pattern 1 and the DDI buffer, pattern(n) selects source pattern 1-4, 0 for normal. Optional:
+// max_swing() and max_preemph(vs), the highest levels the source drives.
 template <class D, class Port> bool dp_link_train(D& d, const AuxCh& ch, DpLink& l, Port& port) {
     using namespace dp;
     const uint32_t lanes = l.lanes;
@@ -116,14 +129,14 @@ template <class D, class Port> bool dp_link_train(D& d, const AuxCh& ch, DpLink&
     bool cr = false;
     uint8_t last_vs = 0xff;
     for (uint32_t loop = 0, same = 0; loop < 10 && same < 5; ++loop) {
-        if (!write_train_set(d, ch, l, 1 | kTpsScramblingDisable)) return d.fail("dp: TPS1 write failed");
+        if (!write_train_set(d, ch, l, port, 1 | kTpsScramblingDisable)) return d.fail("dp: TPS1 write failed");
         d.delay_us(100);
         if (!dpcd_read(d, ch, kLaneStatus, st, 6)) return d.fail("dp: lane status read failed");
         if (lanes_ok(st, lanes, kLaneCrDone)) {
             cr = true;
             break;
         }
-        adjust_train(l, st);
+        adjust_train(l, port, st);
         same = l.vswing[0] == last_vs ? same + 1 : 0;
         last_vs = l.vswing[0];
         port.levels(l);
@@ -139,7 +152,7 @@ template <class D, class Port> bool dp_link_train(D& d, const AuxCh& ch, DpLink&
     const uint32_t interval = l.dpcd[0xe] & 0x7f;
     bool eq = false;
     for (uint32_t loop = 0; loop < 6; ++loop) {
-        if (!write_train_set(d, ch, l, static_cast<uint8_t>(pattern | (pattern == 7 ? 0 : kTpsScramblingDisable))))
+        if (!write_train_set(d, ch, l, port, static_cast<uint8_t>(pattern | (pattern == 7 ? 0 : kTpsScramblingDisable))))
             return d.fail("dp: training pattern write failed");
         d.delay_us(interval ? interval * 4000 : 400);
         if (!dpcd_read(d, ch, kLaneStatus, st, 6)) return d.fail("dp: lane status read failed");
@@ -148,7 +161,7 @@ template <class D, class Port> bool dp_link_train(D& d, const AuxCh& ch, DpLink&
             eq = true;
             break;
         }
-        adjust_train(l, st);
+        adjust_train(l, port, st);
         port.levels(l);
     }
     const uint8_t off = 0;
