@@ -59,6 +59,7 @@ enum Op : uint8_t {
     kSetMode = 0x63,
     kSetMarker = 0x65,
     kSkipIb2EnableGlobal = 0x1d,
+    kBlit = 0x2c,
     kSkipIb2EnableLocal = 0x23,
     kSetVisibilityOverride = 0x64,
     kSetSecureMode = 0x66,
@@ -117,6 +118,9 @@ constexpr uint32_t load_state6(uint32_t dst_off, StateType t, StateSrc src, Stat
 // CP_SET_MARKER render modes (a6xx_marker)
 constexpr uint32_t kRmDirectRender = 1;
 constexpr uint32_t kRmCompute = 8;
+constexpr uint32_t kRmBlit2dScale = 12;
+// CP_BLIT operations (cp_blit_cmd)
+constexpr uint32_t kBlitOpScale = 3;
 
 // Appends packets to an IB; ok turns false at the first failed allocation
 struct Writer {

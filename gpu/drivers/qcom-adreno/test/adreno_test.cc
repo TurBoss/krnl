@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <functional>
 #include <string>
 #include <vector>
@@ -18,6 +19,7 @@
 #include "drivers/qcom-adreno/gfx.h"
 #include "drivers/qcom-adreno/prim.h"
 #include "drivers/qcom-adreno/vfd.h"
+#include "drivers/qcom-adreno/blit.h"
 #include "drivers/qcom-adreno/desc.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
@@ -2124,6 +2126,120 @@ static void test_vfd() {
     CHECK(!vfd::emit(o, st, in + 3, 1, m));
 }
 
+// ---- 2D engine ----
+
+static void test_blit() {
+    using namespace reg;
+    using P = abi::PipeFmt;
+    auto f = [](float v) { return __builtin_bit_cast(uint32_t, v); };
+    const ChipInfo* a740 = find_chip(0x43050a01);
+    CHECK(a740);
+    if (!a740) return;
+    usr::Vec<uint32_t> ib;
+    pm4::Writer o{ib};
+    blit::begin(o, *a740);
+    layout::Layout c;
+    layout::Desc ld;
+    ld.width = 128, ld.height = 64, ld.layers = 2;
+    CHECK(layout::compute(ld, c));
+    rt::Surface s{&c, 0x10000000, P::kR8G8B8A8Srgb, 0, 0, 2};
+    const uint32_t col[4] = {f(0.5f), f(1.5f), f(-1.0f), f(0.25f)};
+    CHECK(blit::clear(o, s, {8, 4, 16, 8}, col, 0));
+    blit::end(o);
+    Regs r;
+    CHECK(r.parse(ib));
+    CHECK(r.ops.size() >= 2 && std::count(r.ops.begin(), r.ops.end(), uint32_t(pm4::kBlit)) == 2);
+    CHECK_EQ(r.at(kGrasA2dDestTl), 8u | 4u << 16);
+    CHECK_EQ(r.at(kGrasA2dDestBr), 23u | 11u << 16);
+    CHECK_EQ(r.at(kRbA2dClearColor), 188u); // sRGB of 0.5
+    CHECK_EQ(r.at(kRbA2dClearColor + 1), 255u);
+    CHECK_EQ(r.at(kRbA2dClearColor + 2), 0u);
+    CHECK_EQ(r.at(kRbA2dClearColor + 3), 64u); // alpha stays linear
+    CHECK_EQ(r.at(kRbA2dBltCntl), kA2dSolidColor | 0x30u << 8 | 0xfu << 20 | kR2dUnorm8Srgb << 24);
+    CHECK_EQ(r.at(kSpA2dOutputInfo), 0x30u << 3 | kA2dOutSrgb | 0xfu << 12);
+    CHECK_EQ(r.at(kRbA2dDestBufferInfo), 0x30u | 3u << 8 | kA2dBufFlags | kA2dBufSrgb);
+    CHECK_EQ(r.at(kRbA2dDestBufferBase), uint32_t(0x10000000 + c.surface_offset(0, 1)));
+    CHECK_EQ(r.at(kRbA2dDestFlagBufferBase), uint32_t(0x10000000 + c.meta_offset(0, 1)));
+    CHECK_EQ(r.at(kRbA2dDestBufferPitch), c.levels[0].pitch >> 6);
+    CHECK_EQ(r.at(kRbCcuCacheCntl), 0x180000u << 11);
+
+    // Integer formats clamp to their channel size, half floats convert
+    layout::Layout ci;
+    ld = layout::Desc{};
+    ld.width = ld.height = 32, ld.cpp = 8;
+    CHECK(layout::compute(ld, ci));
+    const uint32_t iv[4] = {70000, uint32_t(-5), 3, 0x12345};
+    usr::Vec<uint32_t> v2;
+    pm4::Writer o2{v2};
+    CHECK(blit::clear(o2, {&ci, 0x20000000, P::kR16G16B16A16Uint, 0, 0, 1}, {0, 0, 32, 32}, iv, 0));
+    Regs r2;
+    CHECK(r2.parse(v2));
+    CHECK_EQ(r2.at(kRbA2dClearColor), 0xffffu);
+    CHECK_EQ(r2.at(kRbA2dClearColor + 1), 0xffffu);
+    CHECK_EQ(r2.at(kRbA2dClearColor + 3), 0xffffu);
+    CHECK_EQ(r2.at(kRbA2dBltCntl) >> 24 & 7u, kR2dInt16);
+    CHECK_EQ(r2.at(kSpA2dOutputInfo) >> 1 & 3u, kA2dOutUint);
+    usr::Vec<uint32_t> v3;
+    pm4::Writer o3{v3};
+    const uint32_t hv[4] = {f(1.0f), f(-2.0f), 0, 0};
+    CHECK(blit::clear(o3, {&ci, 0x20000000, P::kR16G16B16A16Float, 0, 0, 1}, {0, 0, 1, 1}, hv, 0));
+    Regs r3;
+    CHECK(r3.parse(v3));
+    CHECK_EQ(r3.at(kRbA2dClearColor), 0x3c00u);
+    CHECK_EQ(r3.at(kRbA2dClearColor + 1), 0xc000u);
+
+    // Z24S8: depth only keeps the stencil through blending
+    layout::Layout z;
+    ld = layout::Desc{};
+    ld.width = ld.height = 64, ld.depth_stencil = true;
+    CHECK(layout::compute(ld, z));
+    const uint32_t dv[4] = {f(1.0f), 0x7f, 0, 0};
+    usr::Vec<uint32_t> v4;
+    pm4::Writer o4{v4};
+    CHECK(blit::clear(o4, {&z, 0x30000000, P::kZ24UnormS8Uint, 0, 0, 1}, {0, 0, 64, 64}, dv, blit::kAspectDepth));
+    Regs r4;
+    CHECK(r4.parse(v4));
+    CHECK_EQ(r4.at(kRbA2dClearColor), 0xffu);
+    CHECK_EQ(r4.at(kRbA2dClearColor + 2), 0xffu);
+    CHECK_EQ(r4.at(kRbA2dClearColor + 3), 0x7fu);
+    CHECK_EQ(r4.at(kRbA2dPixelCntl), kA2dPixelBlend | 1u << kA2dColorSrcShift | 1u << kA2dAlphaDstShift);
+    CHECK_EQ(r4.at(kRbA2dDestBufferInfo) & 0xffu, 0x91u);
+    CHECK_EQ(r4.at(kRbA2dBltCntl) >> 8 & 0xffu, 0xa0u);
+    CHECK(!blit::clear(o4, {&z, 0x30000000, P::kZ24UnormS8Uint, 0, 0, 1}, {0, 0, 64, 64}, dv, 0));
+    CHECK(!blit::clear(o4, {&z, 0x30000000, P::kZ24UnormS8Uint, 0, 0, 1}, {0, 0, 65, 64}, dv, blit::kAspectDepth));
+    CHECK(!blit::clear(o4, {&z, 0x30000000, P::kZ24UnormS8Uint, 0, 0, 2}, {0, 0, 64, 64}, dv, blit::kAspectDepth));
+    CHECK(!blit::clear(o4, {&z, 0x30000000, P::kBc1Unorm, 0, 0, 1}, {0, 0, 4, 4}, dv, 0));
+
+    // Copies: the widest common alignment, rows of at most 16384 blocks from 64 byte aligned bases
+    usr::Vec<uint32_t> v5;
+    pm4::Writer o5{v5};
+    CHECK(blit::copy(o5, 0x40000010, 0x50000020, 16 * 20000));
+    Regs r5;
+    CHECK(r5.parse(v5));
+    CHECK_EQ(std::count(r5.ops.begin(), r5.ops.end(), uint32_t(pm4::kBlit)), 2);
+    CHECK_EQ(r5.at(kRbA2dBltCntl) >> 8 & 0xffu, 0x83u);
+    std::vector<uint32_t> xmax, dtl;
+    for (auto& e : r5.w) {
+        if (e.first == kGrasA2dSrcXmin + 1) xmax.push_back(e.second >> 8);
+        if (e.first == kGrasA2dDestTl) dtl.push_back(e.second);
+    }
+    CHECK(xmax.size() == 2 && dtl.size() == 2);
+    if (xmax.size() == 2 && dtl.size() == 2) {
+        // First row: the source starts at block 2 of its 64 byte base, so 16382 blocks fit
+        CHECK_EQ(xmax[0], 2u + 16382u - 1);
+        CHECK_EQ(dtl[0], 1u);
+        CHECK_EQ(xmax[1], (0x50000020u + 16382u * 16) % 64 / 16 + (20000u - 16382u) - 1);
+    }
+    usr::Vec<uint32_t> v6;
+    pm4::Writer o6{v6};
+    CHECK(blit::copy(o6, 0x40000001, 0x50000000, 100));
+    Regs r6;
+    CHECK(r6.parse(v6));
+    CHECK_EQ(r6.at(kRbA2dBltCntl) >> 8 & 0xffu, 0x03u);
+    CHECK_EQ(r6.at(kGrasA2dDestBr), 100u);
+    CHECK_EQ(r6.at(kTpl1A2dSrcTextureSize), 100u | 1u << 15);
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -2142,6 +2258,7 @@ int main() {
     test_gfx();
     test_prim();
     test_vfd();
+    test_blit();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

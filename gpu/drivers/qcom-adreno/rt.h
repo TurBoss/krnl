@@ -8,6 +8,7 @@
 #include "abi/drm.h"
 #include "drivers/qcom-adreno/chip.h"
 #include "drivers/qcom-adreno/layout.h"
+#include "drivers/qcom-adreno/pm4.h"
 
 namespace fb::adreno::rt {
 
@@ -34,6 +35,7 @@ struct Ccu {
     uint32_t attr_offset, attr_size; // vertex attribute buffer, a750 family; size 0: none
 };
 Ccu sysmem_ccu(const ChipInfo& chip);
+void emit_ccu(pm4::Writer& o, const ChipInfo& chip);
 
 // Starts a direct render pass into fb; false for framebuffers the hardware cannot render to
 bool begin_sysmem(usr::Vec<uint32_t>& ib, const ChipInfo& chip, const Framebuffer& fb);

@@ -437,4 +437,40 @@ constexpr uint32_t kVfdMaxBuffers = 32, kVfdMaxAttribs = 32;
 constexpr uint32_t kFetchOffsetShift = 5, kFetchInstanced = 1u << 17, kFetchFormatShift = 20, kFetchSwapShift = 28,
                    kFetchUnk30 = 1u << 30, kFetchFloat = 1u << 31;
 
+// 2D engine (A2D): clears and copies
+constexpr uint32_t kGrasA2dBltCntl = 0x8400;
+constexpr uint32_t kGrasA2dSrcXmin = 0x8401; // with XMAX, YMIN, YMAX: coordinates in bits 8..24
+constexpr uint32_t kGrasA2dDestTl = 0x8405;
+constexpr uint32_t kGrasA2dDestBr = 0x8406;
+constexpr uint32_t kRbA2dBltCntl = 0x8c00;
+constexpr uint32_t kRbA2dPixelCntl = 0x8c01;
+constexpr uint32_t kRbA2dDestBufferInfo = 0x8c17;
+constexpr uint32_t kRbA2dDestBufferBase = 0x8c18; // 64 bit
+constexpr uint32_t kRbA2dDestBufferPitch = 0x8c1a;
+constexpr uint32_t kRbA2dDestFlagBufferBase = 0x8c20; // 64 bit
+constexpr uint32_t kRbA2dDestFlagBufferPitch = 0x8c22;
+constexpr uint32_t kRbA2dClearColor = 0x8c2c; // 4 dwords
+constexpr uint32_t kSpA2dOutputInfo = 0xa9bf;
+constexpr uint32_t kTpl1A2dSrcTextureInfo = 0xb2c0;
+constexpr uint32_t kTpl1A2dSrcTextureSize = 0xb2c1;
+constexpr uint32_t kTpl1A2dSrcTextureBase = 0xb2c2; // 64 bit
+constexpr uint32_t kTpl1A2dSrcTexturePitch = 0xb2c4;
+constexpr uint32_t kTpl1A2dBltCntl = 0xb2d2;
+// RB/GRAS_A2D_BLT_CNTL
+constexpr uint32_t kA2dSolidColor = 1u << 7, kA2dFormatShift = 8, kA2dMaskShift = 20, kA2dIfmtShift = 24;
+// adreno_2d_ifmt
+constexpr uint32_t kR2dUnorm8 = 0, kR2dUnorm8Srgb = 1, kR2dFloat16 = 3, kR2dFloat32 = 4, kR2dInt8 = 5, kR2dInt16 = 6,
+                   kR2dInt32 = 7;
+// SP_A2D_OUTPUT_INFO
+constexpr uint32_t kA2dOutIfmtTypeShift = 1, kA2dOutFormatShift = 3, kA2dOutSrgb = 1u << 11, kA2dOutMaskShift = 12;
+constexpr uint32_t kA2dOutFloat = 0, kA2dOutSint = 1, kA2dOutUint = 2;
+// TPL1_A2D_BLT_CNTL TYPE (a6xx_tex_type) in bits 29..31
+constexpr uint32_t kA2dTex2d = 1u << 29;
+// A2D source and destination buffer info
+constexpr uint32_t kA2dBufTileShift = 8, kA2dBufSwapShift = 10, kA2dBufFlags = 1u << 12, kA2dBufSrgb = 1u << 13;
+constexpr uint32_t kA2dSrcUnk20 = 1u << 20, kA2dSrcUnk22 = 1u << 22;
+// RB_A2D_PIXEL_CNTL
+constexpr uint32_t kA2dPixelBlend = 1, kA2dColorSrcShift = 6, kA2dColorDstShift = 14, kA2dAlphaSrcShift = 19,
+                   kA2dAlphaDstShift = 27;
+
 } // namespace fb::adreno::reg

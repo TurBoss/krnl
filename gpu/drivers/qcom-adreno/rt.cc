@@ -161,6 +161,18 @@ Ccu sysmem_ccu(const ChipInfo& chip) {
     return c;
 }
 
+void emit_ccu(pm4::Writer& o, const ChipInfo& chip) {
+    const Ccu ccu = sysmem_ccu(chip);
+    o.reg(kRbCcuCacheCntl, (ccu.depth_offset >> 21 & 1) << kCcuDepthOffsetHiShift |
+                               (ccu.color_offset >> 21 & 1) << kCcuColorOffsetHiShift |
+                               (ccu.depth_offset & kCcuOffsetLowMask) |
+                               (ccu.color_offset & kCcuOffsetLowMask) << kCcuColorOffsetShift); // full sizes
+    if (ccu.attr_size) {
+        o.reg(kVpcAttrBufGmemSize, ccu.attr_size), o.reg(kVpcAttrBufGmemBase, ccu.attr_offset);
+        o.reg(kPcAttrBufGmemSize, ccu.attr_size);
+    }
+}
+
 bool begin_sysmem(usr::Vec<uint32_t>& ib, const ChipInfo& chip, const Framebuffer& fb) {
     if (!fb.width || !fb.height || fb.width > kMaxSize || fb.height > kMaxSize) return false;
     if (fb.samples != 1 && fb.samples != 2 && fb.samples != 4 && fb.samples != 8) return false;
@@ -198,14 +210,7 @@ bool begin_sysmem(usr::Vec<uint32_t>& ib, const ChipInfo& chip, const Framebuffe
     o.reg(kGrasClArraySize, layers == kMaxLayers ? 0 : layers - 1);
     emit_msaa(o, fb.samples);
 
-    o.reg(kRbCcuCacheCntl, (ccu.depth_offset >> 21 & 1) << kCcuDepthOffsetHiShift |
-                               (ccu.color_offset >> 21 & 1) << kCcuColorOffsetHiShift |
-                               (ccu.depth_offset & kCcuOffsetLowMask) |
-                               (ccu.color_offset & kCcuOffsetLowMask) << kCcuColorOffsetShift); // full sizes
-    if (ccu.attr_size) {
-        o.reg(kVpcAttrBufGmemSize, ccu.attr_size), o.reg(kVpcAttrBufGmemBase, ccu.attr_offset);
-        o.reg(kPcAttrBufGmemSize, ccu.attr_size);
-    }
+    emit_ccu(o, chip);
     o.reg(kRbRenderCntl, 0); // tiled raster order, left to right, top to bottom
     o.reg(kGrasSuRenderCntl, 0);
     if (!o.ok) ib.resize(start);
