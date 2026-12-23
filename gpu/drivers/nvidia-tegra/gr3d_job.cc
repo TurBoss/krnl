@@ -134,6 +134,11 @@ bool Arena::alloc(Device& d, const Channel& ch, uint32_t bytes, uint32_t align, 
     return true;
 }
 
+void Arena::hold(uint32_t iova) {
+    for (size_t i = 0; i < blocks.size(); ++i)
+        if (iova - blocks[i].bo.iova < blocks[i].bo.bytes) blocks[i].in_job = true;
+}
+
 void Arena::retire(uint32_t fence) {
     for (size_t i = 0; i < blocks.size(); ++i)
         if (blocks[i].in_job) blocks[i].in_job = false, blocks[i].fence = fence;
@@ -163,7 +168,7 @@ bool job_room(Job& j, uint32_t words) {
     if (j.open) return true;
     const uint32_t need = words + job_init_words() + 8u;
     if (!stream_begin(j.drv->dev, j.s, need > kJobWords ? need : kJobWords)) return false;
-    j.open = true, j.draws = 0;
+    j.open = true, j.draws = 0, ++j.serial;
     job_init(j);
     return !j.s.overflow;
 }

@@ -18,6 +18,8 @@ struct Arena {
     gpu::Vec<Block> blocks;
     uint32_t block_bytes = 64u << 10;
     bool alloc(Device& d, const Channel& ch, uint32_t bytes, uint32_t align, uint8_t*& cpu, uint32_t& iova);
+    // The block holding iova is used by the open job, too
+    void hold(uint32_t iova);
     void retire(uint32_t fence);
     void release(Device& d);
 };
@@ -31,6 +33,7 @@ struct Job {
     Stream s;
     bool open = false;
     uint32_t draws = 0;
+    uint32_t serial = 0; // counts the jobs begun
     uint32_t fence = 0; // sync point value of the newest submitted job
     // registers this job wrote last (the init table included)
     uint32_t regs[kRegs] = {};

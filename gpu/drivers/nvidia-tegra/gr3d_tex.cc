@@ -210,6 +210,14 @@ void tex_rows(const TexLayout& l, uint8_t* base, uint32_t level, uint32_t layer,
             else __builtin_memcpy(p, d + (xb - x0), n);
             xb += n;
         }
+        // B5G5R5A1 is stored as the sampler's A1B5G5R5: the 16 bit word rotated by one bit
+        if (l.fmt == PipeFmt::kB5G5R5A1Unorm)
+            for (uint32_t i = 0; i < w; ++i) {
+                uint8_t* q = to_data ? d + i * 2u : lv + texel_offset(l, level, x0 + i * 2u, y + r);
+                const uint32_t v = q[0] | q[1] << 8;
+                const uint32_t o = to_data ? (v >> 1 | v << 15) & 0xffffu : (v << 1 | v >> 15) & 0xffffu;
+                q[0] = static_cast<uint8_t>(o), q[1] = static_cast<uint8_t>(o >> 8);
+            }
     }
 }
 
