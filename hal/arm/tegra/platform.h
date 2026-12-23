@@ -153,6 +153,7 @@ inline void hdmi_wiring(const hal::fdt::FdtView& fdt, bool t30, hal::PlatformDev
             d.mac[4] = static_cast<uint8_t>(pin), d.mac[5] = static_cast<uint8_t>((flags & 1u) | 2u);
             hal::fdt::copy_compat_str(d.compat, gpio_compat);
         }
+        d.fdt_node = n.offset + 1u;
         tag_phys(d);
         devs[count++] = d;
     });
