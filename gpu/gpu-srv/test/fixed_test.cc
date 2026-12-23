@@ -30,10 +30,10 @@ static uint32_t rnd(uint32_t n) {
 static bool one_in(uint32_t n) { return !rnd(n); }
 static float frnd(float a, float b) { return a + (b - a) * static_cast<float>(rnd(1u << 20)) / float{1u << 20}; }
 
-static std::atomic<int> g_pass, g_fail; // the server thread checks its batches
+static int g_pass, g_fail; // counted atomically: the server thread checks its batches
 static bool check(bool ok, const char* fmt, ...) {
-    if (ok) return ++g_pass, true;
-    if (++g_fail <= 40) {
+    if (ok) return ++std::atomic_ref<int>(g_pass), true;
+    if (++std::atomic_ref<int>(g_fail) <= 40) {
         va_list ap;
         va_start(ap, fmt);
         printf("FAIL "), vprintf(fmt, ap), printf("\n");
@@ -1556,7 +1556,7 @@ int main(int argc, char** argv) {
     }
     if (out) printf("%s", mock::g_kernel.log.c_str());
     if (g_keyed) printf("placed textures: %u, back: %u\n", g_placed_n, g_unplaced_n);
-    printf("FIXED TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail.load());
+    printf("FIXED TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);
 }

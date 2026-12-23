@@ -123,8 +123,24 @@ void open_card() {
     check(b().hw_set_scanout(&b(), kScreenAt, false), "%s: screen at %u MB", g_cfg->name, kScreenAt >> 20);
     g_rig.name = g_cfg->name, g_rig.dev = &d.base, g_rig.vram = &g_host;
     g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
-    g_rig.units = 1, g_rig.lod_bias = false, g_rig.mixed_clamps = true;
-    g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv;
+    g_rig.units = 1;        // one texture unit (Mesa: OpenGL 1.1, no multitexture)
+    g_rig.lod_bias = false; // no LOD bias in the texture words; noted
+    g_rig.mixed_clamps = true; // the texture word has a wrap mode per axis
+    g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv; // the env table's four modes
+    g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm}; // the image buffers hold 32-bit ARGB only
+    g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ24UnormS8Uint; }; // the clip planes: Z24, gate, tag, 4 stencil planes
+    g_rig.scene = [](P::State& st, P::Fixed& f) {
+        // fog and the colour sum are folded into the vertex colours, which textures replace
+        if (f.unit[0].flags & abi::kPipeEnvEnable) f.fog = abi::PipeFog::kOff, f.frag_flags &= ~abi::kPipeFragColorSum;
+        // the stencil operations of the 4 planes saturate, wrapping is noted (test_notes)
+        using O = abi::PipeStencilOp;
+        for (P::Stencil* s : {&st.ds.front, &st.ds.back})
+            for (O* o : {&s->fail, &s->zfail, &s->zpass}) *o = *o == O::kIncrWrap ? O::kIncrSat : *o == O::kDecrWrap ? O::kDecrSat : *o;
+    };
+    g_rig.triangle = [](const P::State& st, fb::tnl::Vertex* v) { // the fold per vertex is exact for one colour per triangle
+        if (st.ff->fog == abi::PipeFog::kOff && !(st.ff->frag_flags & abi::kPipeFragColorSum)) return;
+        for (uint32_t k = 1; k < 3; ++k) v[k].argb = v[0].argb, v[k].spec = (v[k].spec & 0xff000000u) | (v[0].spec & 0xffffffu);
+    };
     g_rig.open = [] { open_card(); };
     g_rig.finish = [] {
         dev()->hw_wait_idle(dev());
@@ -309,132 +325,7 @@ void test_flip() {
 
 // --- 3D ---
 
-void test_scenes(uint32_t rounds) {
-    open_card();
-    const abi::PipeCaps& caps = g_rig.caps;
-    std::vector<P::Texture> tex;
-    for (const auto& [tw, th, fmt, levels] : {std::tuple{64u, 64u, PipeFmt::kB8G8R8A8Unorm, 7u}, std::tuple{128u, 32u, PipeFmt::kB5G6R5Unorm, 8u},
-                                             std::tuple{32u, 64u, PipeFmt::kB4G4R4A4Unorm, 7u}, std::tuple{16u, 16u, PipeFmt::kB5G5R5A1Unorm, 5u},
-                                             std::tuple{8u, 8u, PipeFmt::kR8G8B8A8Unorm, 1u}})
-        if (supported(PipeTexTarget::k2D, tw, th, fmt, levels)) tex.push_back(make_texture(PipeTexTarget::k2D, tw, th, fmt, levels, kTexAt + static_cast<uint32_t>(tex.size()) * kTexRoom));
-    check(tex.size() == 5, "%s: textures", g_cfg->name);
-    Totals t;
-    auto f = std::make_unique<P::Fixed>();
-    for (uint32_t round = 0; round < rounds; ++round) {
-        g_where = std::string(g_cfg->name) + ", scene " + std::to_string(round);
-        std::unique_ptr<P::State> st(new_state(*f));
-        *f = {};
-        st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
-        P::Clear c;
-        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
-        rand_reg(c.color), c.depth = frnd(0.4f, 1), c.stencil = static_cast<uint8_t>(rnd(16)); // 4 stencil bits
-        bool ok = clear_both(*st, c);
-        if (one_in(3)) {
-            c.mask &= ~abi::kPipeClearNoMasks, c.depth = frnd(0.4f, 1), c.stencil = static_cast<uint8_t>(rnd(16));
-            st->scissor_en = true, st->scissor = {rnd(kW - 20), rnd(kH - 20), 20 + rnd(200), 20 + rnd(150)};
-            st->blend[0].color_mask = static_cast<uint8_t>(rnd(16)), st->ds.depth_write = rnd(2), st->ds.front.writemask = static_cast<uint8_t>(rnd(16));
-            ok &= clear_both(*st, c);
-            st->blend[0].color_mask = 15, st->ds.front.writemask = 255, st->scissor_en = false;
-        }
-        const bool textured = !tex.empty() && rnd(3);
-        if (textured) {
-            f->unit[0].flags = abi::kPipeEnvEnable;
-            Classic kind;
-            do kind = static_cast<Classic>(rnd(kClassics));
-            while (!(g_rig.classics >> kind & 1));
-            classic_env(f->unit[0].env, kind, 1);
-            P::TexBinding& tb = st->tex[1][0];
-            tb.tex = tex[rnd(static_cast<uint32_t>(tex.size()))];
-            random_sampler(tb.samp, tb.tex);
-        }
-        const bool one_color = one_in(4);
-        if (!textured && one_in(3)) f->fog = abi::PipeFog::kLinear, rand_reg(f->fog_color), f->fog_start = 0, f->fog_end = 1;
-        if (!textured && one_color && rnd(2)) f->frag_flags = abi::kPipeFragColorSum;
-        if (one_in(4)) f->alpha_func = static_cast<PipeCompare>(rnd(8));
-        const uint32_t aref = f->alpha_func == PipeCompare::kEqual || f->alpha_func == PipeCompare::kNotEqual ? rnd(2) * 255 : rnd(256);
-        f->alpha_ref = static_cast<float>(aref) / 255;
-        P::Blend& bl = st->blend[0];
-        const bool logic = !textured && one_in(4);
-        if (logic) {
-            bl.logic = true, bl.logic_op = static_cast<abi::PipeLogicOp>(rnd(16));
-        } else if (rnd(2)) {
-            using F = abi::PipeBlendFactor;
-            bl.enable = true, bl.src_rgb = bl.src_a = pick<F>(caps.blend_src), bl.dst_rgb = bl.dst_a = pick<F>(caps.blend_dst);
-        }
-        if (one_in(4)) bl.color_mask = static_cast<uint8_t>(rnd(16));
-        st->ds.depth_test = rnd(4), st->ds.depth_write = rnd(3), st->ds.depth_func = rnd(2) ? PipeCompare::kLessEqual : static_cast<PipeCompare>(rnd(8));
-        if (rnd(2) && st->ds.depth_func != PipeCompare::kNever) {
-            // the 4 stencil planes saturate at 15: no increments in the pictures
-            constexpr abi::PipeStencilOp kOps[] = {abi::PipeStencilOp::kKeep, abi::PipeStencilOp::kZero, abi::PipeStencilOp::kReplace, abi::PipeStencilOp::kDecrSat,
-                                                   abi::PipeStencilOp::kInvert};
-            P::Stencil& s = st->ds.front;
-            s.func = static_cast<PipeCompare>(rnd(8)), s.fail = kOps[rnd(5)], s.zfail = kOps[rnd(5)], s.zpass = kOps[rnd(5)];
-            s.ref = static_cast<uint8_t>(rnd(16)), s.mask = static_cast<uint8_t>(rnd(256)), s.writemask = static_cast<uint8_t>(rnd(16));
-            st->ds.stencil = true, st->ds.back = s;
-        }
-        if (one_in(3)) st->scissor_en = true, st->scissor = {rnd(kW), rnd(kH), 1 + rnd(kW), 1 + rnd(kH)};
-        const bool stipple = one_in(4);
-        if (stipple) {
-            st->rs.flags |= abi::kPipeRsPolyStipple | (rnd(2) ? abi::kPipeRsFragCoordLowerLeft : 0u);
-            for (uint32_t& r : st->rs.poly_stipple) r = rnd(0x10000) | rnd(0x10000) << 16;
-        }
-        Triangles tri;
-        const bool sum = f->frag_flags & abi::kPipeFragColorSum;
-        random_triangles(tri, one_in(6) ? 400 : 1 + rnd(12), textured ? 1 : 0, *st, false, sum, one_color || f->fog != abi::PipeFog::kOff);
-        tri.b.fill = stipple || rnd(2);
-        if (f->fog != abi::PipeFog::kOff) // the fog factor per vertex, as the T&L layer folds it
-            for (uint32_t i = 0; i < tri.b.verts; ++i) {
-                fb::tnl::Vertex* v = reinterpret_cast<fb::tnl::Vertex*>(&tri.data[size_t{i} * tri.b.stride]);
-                v->spec = (v->spec & 0xffffffu) | (i / 3 % 2 ? 0xc0u : 0x40u) << 24;
-            }
-        const std::vector<uint32_t> before[2] = {pixels(st->color[0], false), pixels(st->zs, false)};
-        g_notes.clear();
-        ok &= dev()->draw_tris(dev(), *st, tri.b);
-        check(ok, "%s: draw: %s", g_where.c_str(), dev()->pipe_reason ? dev()->pipe_reason : "");
-        for (const std::string& n : g_notes) check(false, "%s: %s reported missing", g_where.c_str(), n.c_str());
-        if (f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
-            if (f->alpha_func == PipeCompare::kEqual) f->alpha_func = aref ? PipeCompare::kGreaterEqual : PipeCompare::kLessEqual;
-            if (f->alpha_func == PipeCompare::kNotEqual) f->alpha_func = aref ? PipeCompare::kLess : PipeCompare::kGreater;
-            const bool below = f->alpha_func == PipeCompare::kLess || f->alpha_func == PipeCompare::kGreaterEqual;
-            f->alpha_ref = (static_cast<float>(aref) + (below ? -0.5f : 0.5f)) / 255;
-        }
-        on_reference(*st, nullptr, &tri.b);
-        g_rig.finish();
-        const std::vector<uint32_t> hw = pixels(st->color[0], true), hz = pixels(st->zs, true);
-        std::vector<uint32_t> sw = pixels(st->color[0], false), sz = pixels(st->zs, false);
-        uint64_t differ = 0, drawn = 0;
-        uint32_t worst = 0, at = 0;
-        const uint32_t tol = (textured ? 5 : 3) * (bl.enable ? 2 : 1);
-        for (uint32_t i = 0; i < kW * kH; ++i) {
-            const uint32_t y = i / kW, row = st->rs.flags & abi::kPipeRsFragCoordLowerLeft ? kH - 1 - y : y;
-            if (stipple && !(st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) sw[i] = before[0][i], sz[i] = before[1][i];
-            drawn += sw[i] != before[0][i] || sz[i] != before[1][i];
-            const uint32_t dd = distance(PipeFmt::kB8G8R8A8Unorm, hw[i], sw[i]);
-            if (dd > tol || distance(PipeFmt::kZ24UnormS8Uint, hz[i], sz[i]) > g_rig.z24_tolerance) ++differ, worst = std::max(worst, dd), at = i;
-        }
-        ++t.scenes, t.drawn += drawn, t.differ += differ;
-        if (!check(differ <= 12 + drawn / (logic ? 100 : 200), "%s: %lu of %lu pixels differ, by up to %u (%u, %u)", g_where.c_str(), static_cast<unsigned long>(differ),
-                   static_cast<unsigned long>(drawn), worst, at % kW, at / kW) &&
-            g_fail < 12) {
-            printf("  card %08x software %08x, depth %08x %08x; alpha %u blend %d %u %u logic %d %u mask %x depth %d %d %u stencil %d stipple %d tris %u fog %u\n", hw[at],
-                   sw[at], hz[at], sz[at], static_cast<uint32_t>(f->alpha_func), bl.enable, static_cast<uint32_t>(bl.src_rgb), static_cast<uint32_t>(bl.dst_rgb), bl.logic,
-                   static_cast<uint32_t>(bl.logic_op), bl.color_mask, st->ds.depth_test, st->ds.depth_write, static_cast<uint32_t>(st->ds.depth_func), st->ds.stencil,
-                   stipple, tri.b.verts / 3, static_cast<uint32_t>(f->fog));
-            if (textured) {
-                const P::TexBinding& q = st->tex[1][0];
-                printf("  texture %ux%u format %u min %u mag %u mip %u wrap %u %u levels %u to %u lod %g to %g env %u\n", q.tex.width, q.tex.height,
-                       static_cast<uint32_t>(q.tex.fmt), static_cast<uint32_t>(q.samp.min), static_cast<uint32_t>(q.samp.mag), static_cast<uint32_t>(q.samp.mip),
-                       static_cast<uint32_t>(q.samp.wrap[0]), static_cast<uint32_t>(q.samp.wrap[1]), q.tex.base_level, q.tex.max_level, q.samp.min_lod, q.samp.max_lod,
-                       f->unit[0].env.op_rgb);
-            }
-        }
-        if (one_in(4)) test_blit(rnd(3) ? st->color[0] : st->zs);
-    }
-    printf("%-18s %lu scenes, %lu pixels drawn, %lu differ; %s\n", g_rig.name.c_str(), static_cast<unsigned long>(t.scenes), static_cast<unsigned long>(t.drawn),
-           static_cast<unsigned long>(t.differ), g_rig.counts().c_str());
-}
-
-void note_case(const char* note, const std::function<void(P::State&, P::Fixed&)>& set) {
+void note_case(const char* note, const std::function<void(P::State&, P::Fixed&)>& set, const std::function<void(fb::tnl::Vertex*)>& verts = {}) {
     g_where = std::string(g_cfg->name) + ", note " + note;
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
@@ -442,6 +333,12 @@ void note_case(const char* note, const std::function<void(P::State&, P::Fixed&)>
     set(*st, *f);
     Triangles tri;
     random_triangles(tri, 2, fb::tnl::tex_units(*st), *st, false, false, false);
+    for (uint32_t i = 0; verts && i < tri.b.verts; i += 3) {
+        fb::tnl::Vertex v[3];
+        for (uint32_t k = 0; k < 3; ++k) memcpy(&v[k], &tri.data[size_t{i + k} * tri.b.stride], sizeof(v[k]));
+        verts(v);
+        for (uint32_t k = 0; k < 3; ++k) memcpy(&tri.data[size_t{i + k} * tri.b.stride], &v[k], sizeof(v[k]));
+    }
     g_notes.clear();
     const bool ok = dev()->draw_tris(dev(), *st, tri.b);
     g_rig.finish();
@@ -470,7 +367,13 @@ void test_notes() {
     });
     auto stencil = [](P::State& s) { s.ds.depth_test = s.ds.depth_write = s.ds.stencil = true, s.ds.depth_func = PipeCompare::kAlways; };
     note_case("two-sided stencil", [&](P::State& s, P::Fixed&) { stencil(s), s.ds.back.ref = 3; });
-    note_case("stencil wrap", [&](P::State& s, P::Fixed&) { stencil(s), s.ds.front.zpass = s.ds.back.zpass = abi::PipeStencilOp::kIncrWrap; });
+    note_case("stencil operation", [&](P::State& s, P::Fixed&) { stencil(s), s.ds.front.zpass = s.ds.back.zpass = abi::PipeStencilOp::kIncrWrap; });
+    note_case("fog of smooth colours (folded per vertex)", [](P::State&, P::Fixed& f) { f.fog = abi::PipeFog::kLinear; }, [](fb::tnl::Vertex* v) {
+        for (uint32_t k = 0; k < 3; ++k) v[k].argb = 0xff000000u | 0x7f * k << 16, v[k].spec = (0x40u + 0x40u * k) << 24;
+    });
+    note_case("secondary colour above 1 (added per vertex)", [](P::State&, P::Fixed& f) { f.frag_flags = abi::kPipeFragColorSum; }, [](fb::tnl::Vertex* v) {
+        for (uint32_t k = 0; k < 3; ++k) v[k].argb = 0xff800000u, v[k].spec = 0xff000000u | (k ? 0x10u : 0xa0u) << 16;
+    });
     note_case("fog with textures", [&](P::State& s, P::Fixed& f) { textured(s, f), f.fog = abi::PipeFog::kLinear; });
     note_case("secondary colour with textures", [&](P::State& s, P::Fixed& f) { textured(s, f), f.frag_flags = abi::kPipeFragColorSum; });
     note_case("texture environment", [&](P::State& s, P::Fixed& f) { textured(s, f), classic_env(f.unit[0].env, kAddEnv, 1); });
@@ -603,7 +506,7 @@ int main(int argc, char** argv) {
     for (const Cfg& c : kCfgs) {
         g_cfg = &c;
         test_model(), test_display(), test_screen_2d(rounds), test_flip(), test_cursor();
-        test_upload(), test_scenes(rounds), test_notes(), test_zstore(), test_dma(), test_lockup();
+        test_upload(), test_pictures(rounds), test_levels(), test_max_lod(), test_notes(), test_zstore(), test_dma(), test_lockup();
     }
     printf("VISFX TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
