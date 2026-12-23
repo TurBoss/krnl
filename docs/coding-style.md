@@ -42,6 +42,7 @@ Every component (kernel, HAL, servers, libraries and all drivers, including GPU 
   uint64_t words = 0;
   uint64_t bytes = 0;
   ```
+- **American English in API names** (maintainer, 2026-12-23): types, functions, constants, fields and options are spelled `color`, `gray`, `center`, `initialize`, not `colour`, `grey`, `centre`, `initialise`.
 - **Indentation**: 4 spaces, no tabs (except Makefiles).
 - **Braces & control flow**: K&R opening braces on the same line; single-line `if (...) return ...;` / `break;` / `continue;` allowed for concise guards.
 - **Kernel command line**: read it with `usr::cmdline_has()` (`user/common/cmdline.h`), not a private `/proc/cmdline` parser. Still open-coded, for their owners to move: `blk/drivers/nvme/driver.cc` (`cmdline_has_token`), `net/drivers/atl1c/driver.cc`, `net/drivers/probe.cc`.
