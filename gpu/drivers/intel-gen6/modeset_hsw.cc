@@ -309,6 +309,8 @@ bool hsw_modeset(Device& d, Port port, const modes::ModeTiming& t) {
         Feed f;
         if (p != pl.pipe && feed(d, p, f) && f.ddi == pl.ddi) feed_off(d, p, f);
     }
+    if ((d.rd(ddi::buf_ctl(pl.ddi)) & ddi::kBufEnable) || (d.rd(ddi::dp_tp_ctl(pl.ddi)) & ddi::kTpEnable))
+        feed_off(d, pl.pipe, {pl.trans, pl.ddi}); // left on with no transcoder on it
     if (!pipe_on(d, pl)) {
         feed_off(d, pl.pipe, {pl.trans, pl.ddi});
         return false;
