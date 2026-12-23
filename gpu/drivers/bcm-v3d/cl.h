@@ -106,6 +106,8 @@ public:
     uint32_t start() const { return gpu_; }
     const uint8_t* data() const { return cpu_; }
     bool ok() const { return !over_; }
+    uint32_t left() const { return cap_ - used_; }
+    uint8_t* cursor() const { return cpu_ + used_; }
     // Room for a packet of n bytes, zeroed; a scratch area once the list is full
     Bits packet(uint8_t op, uint32_t n) {
         if (!n || over_ || cap_ - used_ < n) return over_ = true, Bits{scratch_};

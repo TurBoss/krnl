@@ -106,12 +106,12 @@ bool hung(Device& d, Queue& q, uint64_t now) {
 
 } // namespace
 
-uint32_t submit(Device& d, Queue& q, const Job& job) {
+uint64_t submit(Device& d, Queue& q, const Job& job) {
     if (q.lost || !d.ready) return 0;
     Job j = job;
     j.seq = q.next_seq;
     if (!q.jobs.push(j)) return 0;
-    if (++q.next_seq == 0) q.next_seq = 1;
+    ++q.next_seq;
     if (q.stage == Queue::kIdle) start(d, q);
     return j.seq;
 }
@@ -149,7 +149,7 @@ void stop_all(Device& d, Queue& q) {
     drop_all(d, q);
 }
 
-bool wait(Device& d, Queue& q, uint32_t seq, uint64_t timeout_us) {
+bool wait(Device& d, Queue& q, uint64_t seq, uint64_t timeout_us) {
     const uint64_t t0 = d.now_us();
     uint64_t told = t0;
     for (;;) {

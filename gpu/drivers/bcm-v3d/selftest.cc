@@ -59,7 +59,7 @@ bool selftest(Device& d, Queue& q) {
     j.render_start = rw.start(), j.render_end = rw.here();
     bool lost = false;
     j.lost = &lost;
-    const uint32_t seq = ok ? submit(d, q, j) : 0;
+    const uint64_t seq = ok ? submit(d, q, j) : 0;
     ok = seq && wait(d, q, seq, 1000000u) && !lost;
     uint32_t wrong = 0, first = 0;
     for (uint32_t i = 0; ok && i < kSize * kSize; ++i)
