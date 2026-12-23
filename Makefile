@@ -100,6 +100,10 @@ else ifeq ($(ARCH),arm)
   USER_LD     := user/user32.ld
   RIVR_TARGET := arm-krnl
   QEMU        := qemu-system-arm
+  # Reaches only start.o, hal.o and boot_mods.o: code built for all ARM platforms must stay ARMv6K-safe
+  ifeq ($(PLATFORM),tegra)
+    HAL_PLATFORM_FLAGS += -march=armv7-a -mtune=cortex-a9
+  endif
   ifeq ($(PLATFORM),raspi0)
     QEMUFLAGS := -machine raspi0 -nographic
   else
@@ -811,6 +815,16 @@ $(BUILD_DIR)/krnl.bin: $(TARGET) scripts/mk-arm64-image.py
 	rm -f $@.tmp
 endif
 
+ifeq ($(ARCH)-$(PLATFORM),arm-tegra)
+# zImage-compatible raw image (header in start.S); TEGRA_DTB appends a device tree as CONFIG_ARM_APPENDED_DTB does
+TEGRA_DTB ?=
+all: $(BUILD_DIR)/krnl.zImage $(if $(TEGRA_DTB),$(BUILD_DIR)/krnl-dtb.zImage)
+$(BUILD_DIR)/krnl.zImage: $(TARGET)
+	llvm-objcopy -O binary $< $@
+$(BUILD_DIR)/krnl-dtb.zImage: $(BUILD_DIR)/krnl.zImage $(TEGRA_DTB)
+	cat $^ > $@
+endif
+
 ifeq ($(ARCH):$(PLATFORM),aarch64:pine-a64-plus)
 PINE_UBOOT ?= build/pine-firmware/u-boot
 PINE_DTB ?= $(PINE_UBOOT)/arch/arm/dts/sun50i-a64-pine64-plus.dtb
@@ -1340,6 +1354,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_sunxi_mmc.o \
 	$(USER_DIR)/blk_sdhci.o \
 	$(USER_DIR)/blk_dw_mmc.o \
+	$(USER_DIR)/blk_ciss.o \
 	$(USER_DIR)/blk_pata.o \
 	$(USER_DIR)/blk_f108_ata.o \
 	$(USER_DIR)/blk_floppy.o \
@@ -1398,6 +1413,10 @@ $(USER_DIR)/blk_sdhci.o: blk/drivers/sdhci/driver.cc $(BLK_DRV_H) user/common/kl
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
 $(USER_DIR)/blk_dw_mmc.o: blk/drivers/dw-mmc/driver.cc $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_ciss.o: blk/drivers/ciss/driver.cc blk/drivers/ciss/protocol.h user/common/read_all.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -1498,11 +1517,13 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h user/common/mem.
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o $(BLK_DRV_OBJS) $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune ioc3-eth tg3 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune ioc3-eth tg3 bnx2 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
-NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
-NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h $(NET_WIFI_HDRS) $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h \
+INTEL_WIFI_SRCS := driver chips fw trans_pcie ipw2x00 legacy_dvm mvm_mld
+INTEL_WIFI_OBJS := $(INTEL_WIFI_SRCS:%=$(USER_DIR)/net_intel_wifi_%.o)
+NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(INTEL_WIFI_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
+NET_HDRS := user/common/random.h net/drivers/nic.h net/drivers/usb-net.h $(NET_WIFI_HDRS) $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h \
 	user/common/klog.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS) $(wildcard include/crypto/*.h)
 
@@ -1514,8 +1535,21 @@ $(USER_DIR)/net_wifi.o: net/wifi/wifi.cc $(NET_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
+# Keep the default build firmware-free. Regenerate when switching directories,
+# replacing a blob or turning embedding off in an incremental build.
+$(USER_DIR)/bnx2_firmware.h: net/drivers/bnx2/embed.py FORCE
+	@mkdir -p $(dir $@)
+	@python3 $< "$(BNX2_FIRMWARE_DIR)" > $@.tmp
+	@if cmp -s $@.tmp $@; then rm $@.tmp; else mv $@.tmp $@; fi
+
+$(USER_DIR)/net_bnx2.o: private USER_CXXFLAGS += -I$(USER_DIR)
+$(USER_DIR)/net_bnx2.o: $(USER_DIR)/bnx2_firmware.h net/drivers/bnx2/boot.h net/drivers/bnx2/regs.h net/drivers/bnx2/queue.h user/common/read_all.h
 $(USER_DIR)/net_ath9k.o: net/drivers/ath9k/regs.h net/drivers/ath9k/initvals.h
 $(USER_DIR)/net_orinoco.o: net/drivers/orinoco/hermes.h include/pcmcia/cis.h user/common/yenta.h
+
+$(INTEL_WIFI_OBJS): $(USER_DIR)/net_intel_wifi_%.o: net/drivers/intel-wifi/%.cc net/drivers/intel-wifi/common.h $(NET_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
 $(NET_DRVS:%=$(USER_DIR)/net_%.o): $(USER_DIR)/net_%.o: net/drivers/%/driver.cc $(NET_HDRS)
 	@mkdir -p $(dir $@)
@@ -2216,7 +2250,7 @@ $(USER_DIR)/btrfs-srv.elf: fs/btrfs-srv/main.cc fs/btrfs-srv/btrfs.h user/common
 	$(CXX) $(USER_CXXFLAGS) -c fs/btrfs-srv/main.cc -o $(USER_DIR)/btrfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/btrfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/smb-srv.elf: fs/smb-srv/main.cc $(wildcard include/crypto/*.h) user/common/mount_args.h user/common/open_files.h user/common/vec.h user/common/klog.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/smb-srv.elf: fs/smb-srv/main.cc $(wildcard include/crypto/*.h) user/common/mount_args.h user/common/open_files.h user/common/vec.h user/common/klog.h user/common/random.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/smb-srv/main.cc -o $(USER_DIR)/smb-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/smb-srv.o $(USER_LIB)
@@ -2274,7 +2308,7 @@ $(USER_DIR)/hid_rk_gamepad.o: hid/drivers/rk-gamepad/driver.cc $(HID_DRV_H) user
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
-$(USER_DIR)/hid_gameport.o: hid/drivers/gameport/driver.cc $(HID_DRV_H) user/common/klog.h $(ABI_HDRS)
+$(USER_DIR)/hid_gameport.o: hid/drivers/gameport/driver.cc hid/drivers/gameport/probe.h $(HID_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Ihid -c $< -o $@
 
@@ -2344,7 +2378,7 @@ $(USER_DIR)/snd_rk817.o: snd/drivers/rk817/driver.cc $(SND_DRV_H) $(ABI_HDRS) us
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-$(USER_DIR)/snd_hda.o: snd/drivers/hda/driver.cc user/common/read_all.h $(SND_DRV_H) $(ABI_HDRS)
+$(USER_DIR)/snd_hda.o: snd/drivers/hda/driver.cc snd/drivers/hda/cnl.h snd/drivers/hda/dmic.h user/common/read_all.h $(SND_DRV_H) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
@@ -2435,7 +2469,7 @@ $(USER_DIR)/bt_uart_hci.o: bt/drivers/uart_hci.cc $(BT_HDRS) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $@
 
-$(USER_DIR)/bt-srv.elf: bt/bt-srv/main.cc $(BT_HDRS) $(BT_CORE_OBJS) $(BT_PROFILE_OBJS) $(BT_DRV_OBJS) $(USB_HDRS) $(ABI_HDRS) user/common/klog.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+$(USER_DIR)/bt-srv.elf: bt/bt-srv/main.cc $(BT_HDRS) $(BT_CORE_OBJS) $(BT_PROFILE_OBJS) $(BT_DRV_OBJS) $(USB_HDRS) $(ABI_HDRS) user/common/klog.h user/common/random.h user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -Iusb -c bt/bt-srv/main.cc -o $(USER_DIR)/bt-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/bt-srv.o $(BT_CORE_OBJS) $(BT_PROFILE_OBJS) $(BT_DRV_OBJS) $(USER_LIB)
@@ -2650,11 +2684,14 @@ QCOM_ADRENO_SRCS := driver chip hfi rpmh mmu gmu gpu layout cs fmt desc border i
 QCOM_ADRENO_OBJS := $(patsubst %,$(USER_DIR)/fb_qcom_adreno_%.o,$(QCOM_ADRENO_SRCS))
 BCM_V3D_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_v3d_%.o,driver device mem job selftest arena batch pipe texture state cl_decode qpu tiling \
 	draw clear blit query cg_isel cg_ra cg_sched)
+NVIDIA_TEGRA_SRCS := driver core_krnl mem_krnl accel2d soc mmu host1x device gr2d dc hdmi ddc disp_clk
+NVIDIA_TEGRA_OBJS := $(patsubst %,$(USER_DIR)/fb_nvidia_tegra_%.o,$(NVIDIA_TEGRA_SRCS))
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
 	$(USER_DIR)/fb_bcm_vc4.o \
 	$(BCM_V3D_OBJS) \
+	$(NVIDIA_TEGRA_OBJS) \
 	$(SUN_FFB_OBJS) \
 	$(USER_DIR)/fb_nubus_fb.o \
 	$(USER_DIR)/fb_next_fb.o \
@@ -3273,6 +3310,13 @@ $(USER_DIR)/fb_gcn_%.o: gpu/drivers/amd-gcn/gcn_%.cc $(GCN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
+NVIDIA_TEGRA_HDRS := $(wildcard gpu/drivers/nvidia-tegra/*.h) gpu/drivers/common/mode.h gpu/drivers/common/edid.h \
+	gpu/core/util/range_heap.h $(I2C_CORE_HDRS) $(FB_DRV_H) $(ABI_HDRS) user/common/klog.h user/common/pci_client.h \
+	user/common/ring_client.h
+$(USER_DIR)/fb_nvidia_tegra_%.o: gpu/drivers/nvidia-tegra/%.cc $(NVIDIA_TEGRA_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+
 $(USER_DIR)/fb_nvc_%.o: gpu/drivers/nv-common/%.cc $(NVC_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
@@ -3678,6 +3722,19 @@ $(USER_DIR)/xferbench.elf: $(XFER_OBJS) $(USER_GL_LIBS) $(USER_VK_LIB) $(LIBC_LI
 
 # Boot modules are embedded without symbol tables; the unstripped ELFs stay in $(USER_DIR) for symbolizing
 BOOT_STRIP ?= llvm-strip
+# Optional Intel-signed DSP firmware. Track both replacement and removal.
+ifeq ($(ARCH),x86_64)
+$(USER_DIR)/boot/sof-cnl.ri: FORCE
+	@mkdir -p $(dir $@)
+	@if [ -n "$(SOF_CNL_FW)" ]; then \
+		test -s "$(SOF_CNL_FW)" || { echo "Missing SOF_CNL_FW: $(SOF_CNL_FW)" >&2; exit 1; }; \
+		cmp -s "$(SOF_CNL_FW)" "$@" || cp "$(SOF_CNL_FW)" "$@"; \
+	elif [ ! -e "$@" ] || [ -s "$@" ]; then : > "$@"; fi
+$(BUILD_DIR)/hal/hal.o $(BUILD_DIR)/hal/boot_mods.o: $(USER_DIR)/boot/sof-cnl.ri
+ifneq ($(strip $(SOF_CNL_FW)),)
+BOOT_TOOL_FLAGS += -DKRNL_SOF_CNL
+endif
+endif
 $(BUILD_DIR)/hal/hal.o: private CXXFLAGS += $(BOOT_TOOL_FLAGS)
 $(BUILD_DIR)/hal/boot_mods.o: private ASFLAGS += $(BOOT_TOOL_FLAGS)
 $(BUILD_DIR)/hal/hal.o $(BUILD_DIR)/hal/boot_mods.o: $(USER_DIR)/.interactive_mode
@@ -3707,7 +3764,7 @@ $(KRNL_REV_STAMP): FORCE
 	@mkdir -p $(dir $@)
 	@echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' | cmp -s - $@ || echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' > $@
 
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/common/*.h include/hal/*.h include/abi/*.h) $(USER_DIR)/.interactive_mode
+$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/$(ARCH)/common/*.h hal/common/*.h include/hal/*.h include/abi/*.h) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 

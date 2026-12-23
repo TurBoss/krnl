@@ -25,9 +25,42 @@ static const char* split_3src(Vec<Inst>& prog, const Gen& g) {
     return nullptr;
 }
 
+// Channel 8 on of an operand
+static Reg upper_half(Reg r) {
+    if (!r.is_grf() || (!r.vstride && !r.hstride)) return r;
+    const uint32_t w = r.width ? r.width : 1;
+    return offset(r, (8 / w * r.vstride + 8 % w * r.hstride) * type_size(r.type));
+}
+
+// WaCMPInstFlagDepClearedEarly of Ivy Bridge (Mesa elk_fs.cpp:4515): a CMP that writes a GRF clears the flag dependency
+// early in SIMD16, so it runs as two halves. To the null register, it needs a dword type (elk_fs_generator.cpp:1716).
+static const char* split_cmp7(Vec<Inst>& prog) {
+    Vec<Inst> out;
+    for (Inst i : prog) {
+        const bool cmp = (i.op == Op::kCmp || i.op == Op::kCmpn) && i.exec == 16;
+        if (cmp && i.dst.is_null()) i.dst.type = Type::kD;
+        if (!cmp || i.dst.is_null()) {
+            out.push(i);
+            continue;
+        }
+        if (i.dst.indirect || i.src[0].indirect || i.src[1].indirect) return "indirect operands of a SIMD16 CMP";
+        i.exec = 8;
+        out.push(i);
+        i.group = static_cast<uint8_t>(i.group + 8);
+        i.dst = offset(i.dst, 8u * i.dst.hstride * type_size(i.dst.type));
+        for (Reg& r : i.src) r = upper_half(r);
+        out.push(i);
+    }
+    if (out.failed()) return "out of memory";
+    prog = static_cast<Vec<Inst>&&>(out);
+    return nullptr;
+}
+
 const char* legalize(Vec<Inst>& prog, const Gen& g) {
     if (!g.align1_3src)
         if (const char* e = split_3src(prog, g)) return e;
+    if (g.verx10 == 70)
+        if (const char* e = split_cmp7(prog)) return e;
     for (Inst& i : prog) {
         if (g.verx10 >= 70 && g.verx10 < 80 && i.op == Op::kCmp && i.dst.is_null()) i.thread_ctrl = kThreadSwitch;
         if (g.align1_3src || !is_3src(i.op)) continue;

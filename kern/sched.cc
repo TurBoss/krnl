@@ -460,6 +460,11 @@ void arm_timer(uint32_t cpu, uint64_t at) {
         if (local != 0 && local > now && local < at) at = local;
     }
     if (const uint64_t look = g_per_cpu[cpu].hold_at; look != 0 && look < at) at = look;
+    // More interrupts in the first 10 s after boot, for a seed within a second or two.
+    if (!random_seeded() && cpu == g_boot->boot_cpu_id && g_timer_ticks < 1000u) {
+        const uint64_t soon = now + g_boot->timer_freq_hz / 1000u;
+        if (soon < at) at = soon;
+    }
     set_timer(g_per_cpu[cpu], at);
 }
 

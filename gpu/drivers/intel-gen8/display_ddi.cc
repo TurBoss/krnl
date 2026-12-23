@@ -97,7 +97,9 @@ bool power_well_on(const Device& d) {
 bool panel_on(const Device& d) {
     if ((d.rd(reg::kPpControl) & reg::kPpOn) && (d.rd(reg::kPpStatus) & (reg::kPpStatusOn | reg::kPpSeqMask)) == reg::kPpStatusOn)
         return true;
-    const uint32_t us = (d.rd(reg::kPpDivisor) & 0x1f) * 100000 + (d.rd(reg::kPpOnDelays) >> 16 & 0x1fff) * 100 + 100000;
+    const bool cnp = d.chip.platform == Platform::kCfl || d.chip.platform == Platform::kIcl;
+    const uint32_t t12 = (cnp ? d.rd(reg::kPpControl) >> reg::kPpCycleShift : d.rd(reg::kPpDivisor)) & 0x1f;
+    const uint32_t us = t12 * 100000 + (d.rd(reg::kPpOnDelays) >> 16 & 0x1fff) * 100 + 100000;
     d.rmw(reg::kPpControl, 0, reg::kPpOn);
     return d.wait(reg::kPpStatus, reg::kPpStatusOn | reg::kPpSeqMask, reg::kPpStatusOn, us);
 }

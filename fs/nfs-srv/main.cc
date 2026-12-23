@@ -389,7 +389,7 @@ struct NfsClient {
             nfs_fast_copy(g_tcp_shm_buf + 2048u, data + off, chunk);
             abi::Sqe sqe = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(data_fd),
                                          0, static_cast<uint32_t>(chunk), 0, 213);
-            sqe.flags = abi::kSqeFlagShm;
+            sqe.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply; // the next chunk uses the same buffer
             sqe.offset = 2048u;
             sqe.aux[0] = g_tcp_shm_id;
             int32_t w = abi::kErrAgain;

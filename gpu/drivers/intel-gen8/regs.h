@@ -139,6 +139,8 @@ inline constexpr uint32_t kCdclkCtl = 0x46000;
 inline constexpr uint32_t kPpStatus = 0xc7200, kPpControl = 0xc7204, kPpOnDelays = 0xc7208, kPpOffDelays = 0xc720c;
 inline constexpr uint32_t kPpDivisor = 0xc7210, kPpOn = 1u << 0, kPpBacklight = 1u << 2;
 inline constexpr uint32_t kPpStatusOn = 1u << 31, kPpSeqMask = 3u << 28, kPpSeqDown = 2u << 28;
+// Cannon Point and later PCHs (CFL, ICL) have no PP_DIVISOR: T12 is PP_CONTROL 8:4 (i915 intel_pps.c:518-523, 1393-1398)
+inline constexpr uint32_t kPpCycleShift = 4;
 
 // SKL universal plane 1 and cursor of pipe A (vol 2c part 2 p.558, p.608-612): PLANE_WM levels 0-7 (enable 31,
 // lines 18:14, blocks 9:0), PLANE_WM_TRANS, PLANE_BUF_CFG and CUR_BUF_CFG (end 25:16 and start 9:0 in blocks)
