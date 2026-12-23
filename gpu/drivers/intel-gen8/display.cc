@@ -133,19 +133,19 @@ uint32_t ddc_pin(const Device& d, uint32_t port) {
     }
 }
 
-// BDW sets a timing of the sink's EDID for w x h; else, and on the other platforms, the plane scales to the transcoder
+// BDW, SKL, KBL and CFL set a timing of the EDID for w x h; else, and on the others, the plane scales to the transcoder
 bool set_mode_hook(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) {
     Device& d = dev(self);
     Display& s = d.disp;
     if (depth != 32) return false;
-    const uint32_t max_clock = bdw_max_clock(d);
+    const uint32_t max_clock = ddi_max_clock(d);
     modes::ModeTiming m;
     if (max_clock && (w != s.active_w || h != s.active_h) && modes::mode_pick(&s.info, w, h, max_clock, m) && m.hdisplay == w &&
         m.vdisplay == h) {
         if (uint64_t{(w * 4 + 63) & ~63u} * h > d.vram_bytes) return false;
-        if (!bdw_modeset(d, m)) {
+        if (!ddi_modeset(d, m)) {
             modes::ModeTiming back;
-            if ((s.timing.clock && bdw_modeset(d, s.timing)) || (modes::mode_preferred(s.info, max_clock, back) && bdw_modeset(d, back)))
+            if ((s.timing.clock && ddi_modeset(d, s.timing)) || (modes::mode_preferred(s.info, max_clock, back) && ddi_modeset(d, back)))
                 (void)show_size(d, s.active_w, s.active_h);
             return false;
         }
@@ -171,8 +171,8 @@ void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
     m.flags = abi::kDrmModeFlagPreferred;
     (void)out.push(m);
     m.flags = 0;
-    // BDW: the EDID timings the port and cdclk carry, the first one wins per size
-    if (const uint32_t max_clock = bdw_max_clock(d))
+    // DDI mode set: the EDID timings the port and cdclk carry, the first one wins per size
+    if (const uint32_t max_clock = ddi_max_clock(d))
         for (const modes::ModeTiming& t : s.info.modes) {
             if (t.clock > max_clock || (t.flags & modes::kModeInterlace) || listed(out, t.hdisplay, t.vdisplay)) continue;
             if (uint64_t{(t.hdisplay * 4u + 63) & ~63u} * t.vdisplay > d.vram_bytes) continue;
