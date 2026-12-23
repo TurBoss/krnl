@@ -196,12 +196,15 @@ void drm_close() {
     g_bos.clear();
 }
 
-// The request header in front of the command stream in the window, as the server reads an inline submission
-bool window_submit_inline(void* slot, DrmFile* f, uint32_t cs_bytes) {
+// The request header in front of the command stream in the window, as the server reads an inline submission. Its answer
+// as gpu-srv's: the bytes written or the status; a server that does not answer leaves kErrTimedOut from the kernel
+int32_t window_submit_inline(void* slot, DrmFile* f, uint32_t cs_bytes, uint32_t losses) {
     abi::DrmReq req{};
-    req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
+    req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit), req.flags = abi::kCsSubmitLosses, req.handle = losses;
     req.cs_bytes = cs_bytes, req.cs_shm_off = sizeof(abi::DrmReq);
-    return window_call(slot, f, req, nullptr);
+    abi::DrmResp r{};
+    if (window_call(slot, f, req, &r)) return static_cast<int32_t>(sizeof(req) + cs_bytes);
+    return r.status ? r.status : abi::kErrTimedOut;
 }
 
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp, DrmFile* f) {
@@ -254,14 +257,14 @@ bool window_call(void* slot, DrmFile* f, const abi::DrmReq& req, abi::DrmResp* r
                 break;
             }
         if (!found) r.status = abi::kErrInval;
-    } else if (op == abi::DrmOp::kCsSubmit && g_refuse) {
+    } else if (op == abi::DrmOp::kCsSubmit) {
         const int32_t s = g_refuse;
         g_refuse = 0;
         if (s == 1) return false;
-        r.status = s;
-    } else if (op == abi::DrmOp::kCsSubmit) {
-        if (!exec_cs(pc, file, shm.data() + req.cs_shm_off, req.cs_bytes)) r.status = abi::kErrInval;
+        if (s) r.status = s;
+        else if (!exec_cs(pc, file, shm.data() + req.cs_shm_off, req.cs_bytes)) r.status = abi::kErrInval;
         r.size = g_resets.guilty + g_resets.innocent + g_resets.unknown;
+        if ((req.flags & abi::kCsSubmitLosses) && req.handle != r.size) r.status = abi::kErrReset; // drm_ctl.cc cs_status
     } else if (op == abi::DrmOp::kResetStatus) {
         std::memcpy(shm.data() + req.cs_shm_off, &g_resets, sizeof(g_resets));
     } else if (op == abi::DrmOp::kBufRead) {
