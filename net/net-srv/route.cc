@@ -25,10 +25,10 @@ bool pick_source(const Iface* ifc, const Ip& dst, const Ip& next, Ip* out) {
     return best >= 0;
 }
 
-bool set_source(const Iface* ifc, const Ip& dst, const Ip& src, Hop* h) {
+bool set_source(const Iface* ifc, const Ip& dst, const Ip& src, Hop* h, bool tunnels) {
     if (!src.any()) h->src = src;
     else if (!pick_source(ifc, dst, h->next, &h->src)) { // an address of another interface reaches us, too
-        for (const Iface* i : g_ifaces) if (i->nic && i->online() && pick_source(i, dst, h->next, &h->src)) return true;
+        for (const Iface* i : g_ifaces) if (!i->loopback() && (tunnels || !i->tunnel) && i->online() && pick_source(i, dst, h->next, &h->src)) return true;
         return false;
     }
     return true;
@@ -36,7 +36,7 @@ bool set_source(const Iface* ifc, const Ip& dst, const Ip& src, Hop* h) {
 
 }
 
-bool route_find(const Ip& dst, const Ip& src, Iface* ifc, Hop* out) {
+bool route_find(const Ip& dst, const Ip& src, Iface* ifc, Hop* out, bool tunnels) {
     Hop h;
     h.next = dst;
     if (iface_of(dst)) {
@@ -49,7 +49,7 @@ bool route_find(const Ip& dst, const Ip& src, Iface* ifc, Hop* out) {
     const Route* best = nullptr;
     bool best_own = false;
     for (const Route& r : g_routes) {
-        if (!r.ifc->nic || !r.ifc->online() || (ifc && r.ifc != ifc) || !in_prefix(dst, r.dst, r.prefix)) continue;
+        if (r.ifc->loopback() || (r.ifc->tunnel && !tunnels) || !r.ifc->online() || (ifc && r.ifc != ifc) || !in_prefix(dst, r.dst, r.prefix)) continue;
         const bool own = !src.any() && owns(r.ifc, src);
         const bool better = !best || (r.prefix != best->prefix ? r.prefix > best->prefix
                                       : own != best_own ? own : r.metric < best->metric);
@@ -66,7 +66,7 @@ bool route_find(const Ip& dst, const Ip& src, Iface* ifc, Hop* out) {
         }
     }
     if (dst.broadcast() || dst.multicast()) h.next = dst;
-    if (!h.ifc || !set_source(h.ifc, dst, src, &h)) return false;
+    if (!h.ifc || !set_source(h.ifc, dst, src, &h, tunnels)) return false;
     *out = h;
     return true;
 }
@@ -95,11 +95,11 @@ bool route_add(const Ip& dst, uint8_t prefix, const Ip& via, Iface* ifc, uint32_
     return g_routes.push(n);
 }
 
-bool route_del(const Ip& dst, uint8_t prefix, const Iface* ifc, const Ip* via) {
+bool route_del(const Ip& dst, uint8_t prefix, const Iface* ifc, const Ip* via, const Origin* origin) {
     bool found = false;
     for (size_t i = g_routes.size(); i-- > 0;) {
         const Route& r = g_routes[i];
-        if (r.prefix != prefix || !(r.dst == mask_ip(dst, prefix)) || (ifc && r.ifc != ifc) || (via && !(r.via == *via))) continue;
+        if (r.prefix != prefix || !(r.dst == mask_ip(dst, prefix)) || (ifc && r.ifc != ifc) || (via && !(r.via == *via)) || (origin && r.origin != *origin)) continue;
         g_routes[i] = g_routes.back();
         g_routes.pop();
         found = true;
@@ -128,7 +128,7 @@ void routes_timers() {
 }
 
 void routes_text(Text& out) {
-    static constexpr const char* kOrigin[] = {"kernel", "static", "dhcp", "router"};
+    static constexpr const char* kOrigin[] = {"kernel", "static", "dhcp", "router", "peer"};
     for (const Route& r : g_routes) {
         if (r.prefix == (r.dst.v4() ? kV4Bits : 0)) out.str(r.dst.v4() ? "default" : "default6");
         else out.prefix(r.dst, r.prefix);

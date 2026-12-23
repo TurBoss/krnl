@@ -459,6 +459,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/bus.o \
 	$(KERN_DIR)/irq.o \
 	$(KERN_DIR)/debug.o \
+	$(KERN_DIR)/random.o \
 	$(KERN_DIR)/reboot.o \
 	$(KERN_DIR)/mm.o \
 	$(KERN_DIR)/swap.o \
@@ -616,13 +617,13 @@ TEST_IMAGE ?= 1
 else
 TEST_IMAGE ?= 0
 endif
-EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) arecord df top dmesg env fetch httpd ifconfig tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 swapon swapoff
+EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) arecord df top dmesg env fetch httpd ifconfig wg tcpdump lspci sensors i2cdetect i2cget i2cset i2cdump mkfs.ext2 swapon swapoff
 
 ifeq ($(TEST_IMAGE),1)
 TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS)
 RIVR_POSIX_CASES := $(wildcard rivr/tests/posix/cases.sh)
 $(DISK_IMG): $(RIVR_POSIX_CASES)
-EXT2_CXX_TOOLS += capturetest swaptest
+EXT2_CXX_TOOLS += capturetest swaptest nettest
 else
 TESTS_RIVR_TOOLS :=
 endif
@@ -1366,7 +1367,7 @@ NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
 NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h $(NET_WIFI_HDRS) $(USB_HDRS) user/common/pci_client.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h \
 	user/common/klog.h \
-	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS)
+	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS) $(wildcard include/crypto/*.h)
 
 $(USER_DIR)/net_wifi_crypto.o: net/wifi/crypto.cc net/wifi/crypto.h include/abi/vdso.h
 	@mkdir -p $(dir $@)
@@ -1980,6 +1981,11 @@ $(USER_DIR)/ext2_capturetest.elf: tests/capturetest.cc user/common/ring_client.h
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_capturetest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_capturetest.o $(LIBC_LIB)
 
+$(USER_DIR)/ext2_nettest.elf: tests/nettest.cc user/common/ring_client.h $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_nettest.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_nettest.o $(LIBC_LIB)
+
 $(USER_DIR)/ext2_swaptest.elf: tests/swaptest.cc $(ABI_HDRS) $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_swaptest.o
@@ -1993,6 +1999,9 @@ $(USER_DIR)/ext2_rvvtest.elf: tests/rvvtest.cc $(LIBC_LIB) $(USER_LD)
 $(USER_DIR)/ext2_sysinfo.elf: user/common/ring_client.h $(ABI_HDRS)
 $(SYSINFO_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_sysinfo.elf
 	cp $< $@
+
+$(USER_DIR)/ext2_wg.elf: $(wildcard include/crypto/*.h)
+$(USER_DIR)/ext2_wg.elf: private USER_CXXFLAGS += -Iinclude/libc
 
 $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -3529,7 +3538,7 @@ $(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR
 	$(CXX) $(CXXFLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 
 # Platform-independent microkernel archive (built once per ISA).
-KERN_HDRS := $(wildcard kern/*.h include/hal/*.h include/abi/*.h)
+KERN_HDRS := $(wildcard kern/*.h include/hal/*.h include/abi/*.h include/crypto/*.h)
 $(KERN_DIR)/mem.o: kern/mem.cc $(KERN_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@

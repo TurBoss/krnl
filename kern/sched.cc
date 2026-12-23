@@ -2435,6 +2435,7 @@ void clock_work(bool busy) {
 
 void on_timer_tick() {
     const hal::CpuId cpu = current_cpu();
+    random_event(0x10000u + cpu);
     const bool is_boot_cpu = cpu == g_boot->boot_cpu_id;
     const bool idle = __atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u;
     if (idle && !(is_boot_cpu && g_boot->idle_ticks)) {

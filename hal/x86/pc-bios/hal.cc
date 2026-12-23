@@ -25,6 +25,7 @@
 #include "../../common/usercopy.h"
 #include "../../common/x86_lapic.h"
 #include "../../common/x86_msi.h"
+#include "../../common/x86_random.h"
 #include "../../common/x86_cache.h"
 
 extern "C" {
@@ -2201,6 +2202,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .vm_get_regs = vm_get_regs_op,
         .vm_set_regs = vm_set_regs_op,
         .vm_run = vm_run_op,
+        .random = hal::x86::random_op,
     };
 
     (void)&probe_virtio_pci_io;
