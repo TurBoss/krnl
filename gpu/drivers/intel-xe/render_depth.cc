@@ -1,10 +1,10 @@
-// Intel Xe (DG1) depth, stencil and hierarchical depth buffers, and the operations on the latter (3DSTATE_WM_HZ_OP)
+// Intel Xe (DG1, Meteor Lake) depth, stencil and hierarchical depth buffers, and the operations on the latter (3DSTATE_WM_HZ_OP)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "render_cmd.h"
 
-namespace fb::xe {
+namespace fb::xe::XE_GEN {
 
 namespace {
 
@@ -12,8 +12,9 @@ using namespace gx;
 
 uint32_t align(uint32_t v, uint32_t a) { return (v + a - 1) / a * a; }
 
-// The HiZ format has 16 bytes for 8 x 4 pixels and levels aligned to 16 x 16 pixels; a Y tile holds 16 x 16 elements
-// (isl_surf_get_hiz_surf, ISL_TILING_HIZ).
+// The HiZ format has 16 bytes for 8 x 4 pixels, 8 x 8 from Gfx12.5 on (GFX125_HIZ), and levels aligned to 16 x 16 pixels;
+// a tile holds 16 x 16 elements (isl_surf_get_hiz_surf, ISL_TILING_HIZ; ACM vol 9 Hierarchical Depth Buffer: QPitch / 4).
+constexpr uint32_t kHizRows = XE_VERX10 >= 125 ? 8 : 4;
 struct HizShape {
     uint32_t pitch, rows; // bytes; element rows between layers
 };
@@ -28,7 +29,7 @@ HizShape hiz_shape(const P::Texture& t) {
         for (uint32_t l = 2; l < t.levels; ++l) right += h(l);
         wide = bottom > wide ? bottom : wide, tall += right > h(1) ? right : h(1);
     }
-    return {align(wide / 8, 16) / 16 * 128, tall / 4};
+    return {align(wide / 8, 16) / 16 * 128, tall / kHizRows};
 }
 
 } // namespace
@@ -42,12 +43,15 @@ uint64_t hiz_size(const Device&, const P::Texture& t) {
 // Gfx11 and later take levels of any size (older ones need multiples of 8 x 4)
 bool hiz_place(const Device&, const P::Texture& t, uint32_t, HizSurf& out) {
     const HizShape s = hiz_shape(t);
-    out.pitch = s.pitch, out.qpitch = s.rows * 4;
+    out.pitch = s.pitch, out.qpitch = s.rows * kHizRows;
     return true;
 }
 
-// D16 needs optimisations of the hierarchical depth off (Wa_14010455700, Wa_1806527549)
+// D16 needs optimisations of the hierarchical depth off (Wa_14010455700, Wa_1806527549; Gfx12.0 only, Mesa mesa_defs.json)
 void depth_workarounds(Device& d, Batch& b, bool d16, uint32_t scratch) {
+#if XE_VERX10 >= 125
+    (void)d, (void)b, (void)d16, (void)scratch;
+#else
     Render& r = *d.r3d;
     if (r.d16 == static_cast<int8_t>(d16)) return;
     end_of_pipe(b, scratch, true);
@@ -61,6 +65,7 @@ void depth_workarounds(Device& d, Batch& b, bool d16, uint32_t scratch) {
     hc.pack(&w);
     lri(b, HIZ_CHICKEN::kNum, w);
     r.d16 = static_cast<int8_t>(d16);
+#endif
 }
 
 void depth_buffers(Batch& b, const HwSurf* depth, const HwSurf* stencil, uint32_t scratch) {
@@ -73,6 +78,9 @@ void depth_buffers(Batch& b, const HwSurf* depth, const HwSurf* stencil, uint32_
         db.SurfaceBaseAddress = depth->addr, db.DepthWriteEnable = true;
         db.Depth = db.RenderTargetViewExtent = depth->depth - 1, db.SurfaceQPitch = depth->qpitch >> 2;
         db.LOD = depth->lod, db.MinimumArrayElement = depth->layer;
+#if XE_VERX10 >= 125
+        db.TiledMode = T3DSTATE_DEPTH_BUFFER::TILE4;
+#endif
     } else {
         db.SurfaceType = T3DSTATE_DEPTH_BUFFER::SURFTYPE_NULL, db.SurfaceFormat = T3DSTATE_DEPTH_BUFFER::D32_FLOAT;
     }
@@ -80,6 +88,9 @@ void depth_buffers(Batch& b, const HwSurf* depth, const HwSurf* stencil, uint32_
         db.HierarchicalDepthBufferEnable = true;
         hz.SurfaceBaseAddress = depth->hiz.addr, hz.SurfacePitch = depth->hiz.pitch - 1, hz.SurfaceQPitch = depth->hiz.qpitch >> 2;
         hz.MOCS = kMocs;
+#if XE_VERX10 >= 125
+        hz.TiledMode = T3DSTATE_HIER_DEPTH_BUFFER::TILE4; // the only one it supports
+#endif
         clear.DepthClearValue = depth->hiz.clear, clear.DepthClearValueValid = true;
     }
     db.MOCS = kMocs;
@@ -91,13 +102,16 @@ void depth_buffers(Batch& b, const HwSurf* depth, const HwSurf* stencil, uint32_
         sb.SurfaceBaseAddress = stencil->addr, sb.MOCS = kMocs;
         sb.Depth = sb.RenderTargetViewExtent = stencil->depth - 1, sb.SurfaceQPitch = stencil->qpitch >> 2;
         sb.SurfLOD = stencil->lod, sb.MinimumArrayElement = stencil->layer;
+#if XE_VERX10 >= 125
+        sb.TiledMode = T3DSTATE_STENCIL_BUFFER::TILE4;
+#endif
     } else {
         sb.SurfaceType = T3DSTATE_STENCIL_BUFFER::SURFTYPE_NULL;
     }
     put_cmd(b, sb);
     put_cmd(b, hz);
     put_cmd(b, clear);
-    PIPE_CONTROL w; // Wa_1408224581 (applied unconditionally like iris)
+    PIPE_CONTROL w; // Wa_1408224581 (applied unconditionally like iris), Wa_14016712196 on Gfx12.5
     w.PostSyncOperation = PIPE_CONTROL::WriteImmediateData;
     pipe_control(b, w, scratch);
 }
@@ -141,4 +155,4 @@ bool emit_hiz(Device& d, Batch& b, const HwSurf& depth, HizOp op, const HwSurf* 
     return !b.oom;
 }
 
-} // namespace fb::xe
+} // namespace fb::xe::XE_GEN

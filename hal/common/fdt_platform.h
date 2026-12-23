@@ -345,6 +345,9 @@ inline void copy_compat_str(char dst[32], const char* src) {
     dst[i] = '\0';
 }
 
+// Supported devices that found their table full: the HAL reports them at boot
+inline size_t g_platform_dropped = 0;
+
 // Discover all supported platform devices from DTB, translating bus addresses via `ranges`,
 // applying optional `accept_fn(const Node&, hal::PlatformDevice&) -> bool`, and deduplicating by (kind, phys).
 template <typename AcceptFn>
@@ -353,7 +356,7 @@ inline size_t discover_platform_devices(const FdtView& fdt, hal::PlatformDevice*
     if (!out || max_devs == 0) return 0;
     size_t added = 0;
     fdt.walk([&](const Node& n) {
-        if (count >= max_devs || !n.is_okay()) return;
+        if (!n.is_okay()) return;
         const char* matched = nullptr;
         const uint32_t kind = match_platform_kind(n, &matched);
         if (kind == 0u) return;
@@ -381,7 +384,10 @@ inline size_t discover_platform_devices(const FdtView& fdt, hal::PlatformDevice*
         for (size_t i = 0; i < count; ++i) {
             if (out[i].kind == dev.kind && out[i].phys == dev.phys) return;
         }
-
+        if (count >= max_devs) {
+            ++g_platform_dropped;
+            return;
+        }
         out[count++] = dev;
         ++added;
     });

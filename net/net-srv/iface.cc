@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "common/pci_client.h"
+#include "common/klog.h"
 #include "net.h"
 
 namespace net {
@@ -10,6 +11,9 @@ namespace net {
 Vec<Iface*> g_ifaces;
 
 namespace {
+
+uint32_t bnx2_retry_at, bnx2_deadline;
+bool bnx2_pending;
 
 constexpr uint16_t kTypeIp4 = 0x0800, kTypeArp = 0x0806, kTypeIp6 = 0x86DD;
 constexpr uint32_t kLinkPoll = 500, kRetry = 1000, kFresh = 60000, kIdle = 600000;
@@ -33,16 +37,6 @@ struct Neigh {
 Vec<Neigh*> g_neighs;
 Packet *g_loop_head = nullptr, *g_loop_tail = nullptr;
 
-Packet* keep(const uint8_t* pkt, size_t len) {
-    const size_t room = kEthHdr + len < kMinFrame ? kMinFrame : kEthHdr + len;
-    auto* p = static_cast<Packet*>(usr::malloc(sizeof(Packet) + room));
-    if (!p) return nullptr;
-    p->next = nullptr;
-    p->len = len;
-    copy_bytes(p->frame, pkt - kEthHdr, kEthHdr + len);
-    return p;
-}
-
 void send_frame(Iface* ifc, uint8_t* frame, size_t len, const uint8_t* dst, uint16_t type) {
     __builtin_memcpy(frame, dst, 6);
     __builtin_memcpy(frame + 6, ifc->mac, 6);
@@ -64,6 +58,16 @@ void send_frame_iov(Iface* ifc, uint8_t* frame_hdr, size_t hdr_len,
     if (total < kMinFrame) {
         if (len1) { copy_bytes(frame_hdr + hdr_len, p1, len1); hdr_len += len1; p1 = nullptr; len1 = 0; }
         if (len2) { copy_bytes(frame_hdr + hdr_len, p2, len2); hdr_len += len2; p2 = nullptr; len2 = 0; }
+        // Some NICs (including QEMU e1000e) derive the transport length
+        // from the padded frame. Finish the seeded checksum before padding.
+        if (offload && (offload->flags & TxOffload::kCsumL4) &&
+            static_cast<size_t>(offload->csum_start) + offload->csum_offset + 2u <= total) {
+            uint8_t* l4 = frame_hdr + offload->csum_start;
+            uint16_t sum = csum_end(csum_add(0, l4, total - offload->csum_start));
+            if (!sum && (offload->flags & TxOffload::kUdp)) sum = 0xffffu;
+            csum_store(l4 + offload->csum_offset, sum);
+            offload = nullptr;
+        }
         while (hdr_len < kMinFrame) frame_hdr[hdr_len++] = 0;
         total = kMinFrame;
     }
@@ -278,6 +282,16 @@ bool poll_loopback() {
 
 } // namespace
 
+Packet* keep_packet(const uint8_t* pkt, size_t len) {
+    const size_t room = kEthHdr + len < kMinFrame ? kMinFrame : kEthHdr + len;
+    auto* p = static_cast<Packet*>(usr::malloc(sizeof(Packet) + room));
+    if (!p) return nullptr;
+    p->next = nullptr;
+    p->len = len;
+    copy_bytes(p->frame, pkt - kEthHdr, kEthHdr + len);
+    return p;
+}
+
 bool ifaces_init() {
     Iface* lo = make<Iface>();
     if (!lo || !g_ifaces.push(lo)) return false;
@@ -292,15 +306,34 @@ bool ifaces_init() {
            iface_add_addr(lo, one, 128, Origin::kKernel, kForever);
 }
 
-void scan_nics() {
+static void discover(const char* pci_slot, bool retry) {
     Vec<NicDev*> nics;
     for (const Iface* i : g_ifaces) if (i->nic && !nics.push(i->nic)) return;
     const size_t known = nics.size();
-    probe_nics(g_ring, g_pid, nics);
+    const bool pending = retry ? retry_bnx2(g_ring, g_pid, nics) : probe_nics(g_ring, g_pid, nics, pci_slot);
+    if (!pci_slot) {
+        bnx2_pending = pending;
+        if (pending) {
+            if (!retry) bnx2_deadline = g_now + 30000;
+            bnx2_retry_at = g_now + 500;
+            wake_at(bnx2_retry_at);
+        }
+    }
     for (size_t i = known; i < nics.size(); ++i) new_iface(nics[i]);
 }
 
+void scan_nics(const char* pci_slot) {
+    discover(pci_slot, false);
+}
+
 void check_hotplug() {
+    if (bnx2_pending) {
+        if (due(bnx2_deadline)) {
+            bnx2_pending = false;
+            usr::KlogLine(g_ring).s("bnx2: missing /lib/firmware/bnx2 firmware, install and rescan");
+        } else if (due(bnx2_retry_at)) discover(nullptr, true);
+        else wake_at(bnx2_retry_at);
+    }
     for (size_t i = g_ifaces.size(); i-- > 0;) {
         NicDev* nic = g_ifaces[i]->nic;
         if (nic && nic->removed && nic->removed(nic)) (void)iface_remove(g_ifaces[i]);
@@ -311,7 +344,7 @@ void check_hotplug() {
 }
 
 bool iface_remove(Iface* ifc) {
-    if (!ifc->nic) return false;
+    if (ifc->loopback()) return false;
     dhcp_stop(ifc);
     dhcp_free(ifc);
     tcp_detach(ifc);
@@ -320,7 +353,9 @@ bool iface_remove(Iface* ifc) {
     ip_detach(ifc);
     flush_neighs(ifc);
     route_drop(ifc, nullptr);
-    release_nic(g_ring, ifc->nic);
+    wg_detach(ifc);
+    wg_free(ifc);
+    if (ifc->nic) release_nic(g_ring, ifc->nic);
     for (size_t i = 0; i < g_ifaces.size(); ++i) {
         if (g_ifaces[i] != ifc) continue;
         for (size_t k = i + 1; k < g_ifaces.size(); ++k) g_ifaces[k - 1] = g_ifaces[k];
@@ -523,9 +558,10 @@ bool link_broadcast(const Iface* ifc, const Ip& ip) {
 }
 
 bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len) {
+    if (ifc->tunnel) return wg_output(ifc, pkt, len);
     const bool v4 = (pkt[0] >> 4) == 4;
     if (!ifc->nic) {
-        Packet* p = keep(pkt, len);
+        Packet* p = keep_packet(pkt, len);
         if (!p) return false;
         ++ifc->tx_frames;
         ifc->tx_bytes += len;
@@ -557,7 +593,7 @@ bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len) {
         return true;
     }
     if (n->queued + len > kMaxQueued) return false;
-    Packet* p = keep(pkt, len);
+    Packet* p = keep_packet(pkt, len);
     if (!p) return false;
     (n->tail ? n->tail->next : n->head) = p;
     n->tail = p;

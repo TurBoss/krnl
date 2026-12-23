@@ -31,6 +31,7 @@ constexpr uint64_t kEmmc2Phys  = 0xFE340000ULL; // EMMC2 SDHCI v3 (real Pi 4B mi
 constexpr uint64_t kBsc1Phys   = 0xFE804000ULL; // BCM2711 BSC1 I2C master (GPIO2/3)
 constexpr uint64_t kDwc2Phys   = 0xFE980000ULL; // Synopsys DWC2 USB 2.0 OTG
 constexpr uint64_t kHdmiDdcPhys= 0xFEF04500ULL; // BCM2711 HDMI0 DDC BSC I2C master
+constexpr uint64_t kV3dPhys    = 0xFEC00000ULL; // V3D hub, core 0 at +0x4000, its AXI bridge at +0x11000
 constexpr uint64_t kGicdPhys   = 0xFF841000ULL; // GIC-400 Distributor
 constexpr uint64_t kGiccPhys   = 0xFF842000ULL; // GIC-400 CPU Interface
 
@@ -40,6 +41,7 @@ constexpr uint32_t kSpiIrq     = 32u + 118u; // GIC SPI 118 = INTID 150 (SPI0)
 constexpr uint32_t kUartIrq    = 32u + 121u; // GIC SPI 121 = INTID 153
 constexpr uint32_t kEmmc2Irq   = 32u + 126u; // GIC SPI 126 = INTID 158
 constexpr uint32_t kGenetIrq   = 32u + 157u; // GIC SPI 157 = INTID 189
+constexpr uint32_t kV3dIrq     = 32u + 74u;  // GIC SPI 74 = INTID 106, hub and core
 
 inline uint32_t r32(uintptr_t addr) { return *reinterpret_cast<const volatile uint32_t*>(addr); }
 inline void w32(uintptr_t addr, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(addr) = v; }
@@ -153,20 +155,22 @@ inline void enable_pwm_audio(uintptr_t direct_base) {
     w32(cm + 0xA0u, kCmPass | 0x11u); // ENAB | SRC=OSC (54 MHz)
 }
 
-inline hal::PlatformDevice g_devices[16]{};
+constexpr size_t kMaxDevices = 32;
+inline hal::PlatformDevice g_devices[kMaxDevices]{};
 inline size_t g_device_count = 0;
 
 inline void add_if_missing(const hal::PlatformDevice& dev) {
     for (size_t i = 0; i < g_device_count; ++i) {
         if (g_devices[i].kind == dev.kind && g_devices[i].phys == dev.phys) return;
     }
-    if (g_device_count < 16u) g_devices[g_device_count++] = dev;
+    if (g_device_count < kMaxDevices) g_devices[g_device_count++] = dev;
+    else ++hal::fdt::g_platform_dropped;
 }
 
 inline void register_devices(const hal::fdt::FdtView* fdt, Mailbox& mbox, uintptr_t direct_base) {
     g_device_count = 0;
     if (fdt) {
-        (void)hal::fdt::discover_platform_devices(*fdt, g_devices, 16u, g_device_count);
+        (void)hal::fdt::discover_platform_devices(*fdt, g_devices, kMaxDevices, g_device_count);
     }
     // Append BCM2711 mailbox-backed devices and no-DTB (QEMU) fallbacks if absent.
     add_if_missing({.phys = kEmmc2Phys,   .size = 0x1000u,  .irq = kEmmc2Irq, .kind = abi::kPlatformSdhci});
@@ -184,6 +188,15 @@ inline void register_devices(const hal::fdt::FdtView* fdt, Mailbox& mbox, uintpt
         hal::PlatformDevice genet{.phys = kGenetPhys, .size = 0x10000u, .irq = kGenetIrq, .kind = abi::kPlatformBcmGenet};
         (void)mbox.query_mac_address(direct_base, genet.mac);
         add_if_missing(genet);
+        // V3D only where the device tree has it: power manager and the window from its hub to the AXI bridge
+        bool v3d = false;
+        fdt->walk([&](const hal::fdt::Node& n) { v3d |= n.is_okay() && n.has_compatible("brcm,2711-v3d"); });
+        if (v3d) {
+            hal::PlatformDevice gpu{.phys = kV3dPhys, .size = 0x12000u, .irq = kV3dIrq, .kind = abi::kPlatformBcmV3d};
+            hal::fdt::copy_compat_str(gpu.compat, "brcm,2711-v3d");
+            add_if_missing(gpu);
+            add_if_missing({.phys = kPmPhys, .size = 0x1000u, .irq = 0u, .kind = abi::kPlatformBcmPm});
+        }
     }
 }
 

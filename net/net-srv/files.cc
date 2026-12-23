@@ -4,6 +4,7 @@
 
 #include "common/pci_client.h"
 #include "common/ready_files.h"
+#include "crypto/wipe.h"
 #include "net.h"
 #include "wifi/wifi.h"
 
@@ -32,7 +33,7 @@ enum class File : uint8_t {
     kRoot, kTcpDir, kUdpDir, kConvDir, kIfDir, // directories
     kMac, kArp, kIp, kIp6, kDhcp, kRoute, kCtl, kStats, kInterfaces,
     kPing, kPing6, kDns, kNtp, kTftp, // in the order of QueryKind
-    kIfAddr, kIfCapture, kIfCtl, kIfStatus, kIfScan,
+    kIfAddr, kIfCapture, kIfCtl, kIfStatus, kIfScan, kIfPeers,
 };
 
 struct Entry {
@@ -46,6 +47,7 @@ constexpr Entry kRootFiles[] = {
 };
 constexpr Entry kIfFiles[] = {
     {"addr", File::kIfAddr}, {"capture", File::kIfCapture}, {"ctl", File::kIfCtl}, {"status", File::kIfStatus}, {"scan", File::kIfScan},
+    {"peers", File::kIfPeers},
 };
 
 struct Session { // an open file or directory outside the TCP and UDP conversations
@@ -474,8 +476,8 @@ int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
 // --- Texts ---
 
 void status_text(Iface* i, Text& t) {
-    static constexpr const char* kKinds[] = {"loopback", "wired", "wifi"};
-    static constexpr const char* kOrigins[] = {"kernel", "static", "dhcp", "router"};
+    static constexpr const char* kKinds[] = {"loopback", "wired", "wifi", "wireguard"};
+    static constexpr const char* kOrigins[] = {"kernel", "static", "dhcp", "router", "peer"};
     t.str(i->name).str(" ").str(kKinds[static_cast<size_t>(i->kind)]);
     if (i->nic) {
         t.str(" mac ").mac(i->mac).str(" driver ").str(i->nic->name);
@@ -609,6 +611,7 @@ void listing(const Session* s, Text& t) {
         entry("addr");
         entry("capture");
         entry("ctl");
+        if (i && i->tunnel) entry("peers");
         if (i && i->kind == IfKind::kWifi) entry("scan");
         entry("status");
     } else if (s->file == File::kConvDir) {
@@ -659,7 +662,7 @@ int32_t fill(Request& r, Session* s) {
         break;
     case File::kDhcp:
         t.str("dhcp=");
-        if (!i || !i->nic) t.str("loopback ");
+        if (!i || i->loopback()) t.str("loopback ");
         else if (dhcp_bound(i)) t.str("OK(lease) ");
         else dhcp_text(i, t), t.str(" ");
         summary_text(t);
@@ -693,6 +696,10 @@ int32_t fill(Request& r, Session* s) {
     case File::kIfScan:
         if (!i) return abi::kErrNoEnt;
         scan_text(i, t);
+        break;
+    case File::kIfPeers:
+        if (!i || !i->tunnel) return abi::kErrNoEnt;
+        wg_text(i, t);
         break;
     default:
         listing(s, t);
@@ -728,10 +735,10 @@ int32_t route_command(Words& w) {
     if (!via.any()) {
         if (via.v4() != dst.v4()) return abi::kErrInval;
         Hop hop; // the gateway has to be a neighbour
-        if (!route_find(via, Ip{}, ifc, &hop) || !hop.ifc->nic || !(hop.next == via)) return abi::kErrInval;
+        if (!route_find(via, Ip{}, ifc, &hop) || hop.ifc->loopback() || !(hop.next == via)) return abi::kErrInval;
         ifc = hop.ifc;
     }
-    if (!ifc || !ifc->nic) return abi::kErrInval;
+    if (!ifc || ifc->loopback()) return abi::kErrInval;
     return route_add(dst, bits, via, ifc, metric == kForever ? ifc->metric() : metric, Origin::kStatic, kForever) ? abi::kErrOk : abi::kErrNoMem;
 }
 
@@ -739,8 +746,18 @@ int32_t net_command(Words& w) {
     const char* p;
     size_t n;
     if (w.next_is("scan")) {
-        scan_nics();
+        if (w.next(&p, &n)) {
+            if (n != 7 || p[2] != ':' || p[5] != '.') return abi::kErrInval;
+            scan_nics(p);
+        } else scan_nics();
         return abi::kErrOk;
+    }
+    if (w.next_is("wg")) {
+        const bool add = w.next_is("add");
+        if ((!add && !w.next_is("del")) || !w.next(&p, &n)) return abi::kErrInval;
+        if (add) return wg_add(p, n);
+        Iface* i = iface_named(p, n);
+        return !i ? abi::kErrNoEnt : i->tunnel && iface_remove(i) ? abi::kErrOk : abi::kErrInval;
     }
     if (w.next_is("detach")) {
         Iface* i = w.next(&p, &n) ? iface_named(p, n) : nullptr;
@@ -897,15 +914,17 @@ int32_t wifi_command(Iface* i, Words& w) {
 
 int32_t iface_command(Iface* i, Words& w) {
     if (!i) return abi::kErrNoEnt;
-    if (!i->nic) return abi::kErrPerm;
+    if (i->loopback()) return abi::kErrPerm;
     const char* p;
     size_t n;
     Ip ip;
     uint8_t bits = 0;
     uint32_t v = 0;
-    if (w.next_is("up")) iface_set_up(i, true);
+    if (i->tunnel && w.next_is("up")) return wg_set_up(i, true);
+    else if (i->tunnel && w.next_is("down")) return wg_set_up(i, false);
+    else if (w.next_is("up")) iface_set_up(i, true);
     else if (w.next_is("down")) iface_set_up(i, false);
-    else if (w.next_is("dhcp")) {
+    else if (i->nic && w.next_is("dhcp")) {
         i->use_dhcp = true;
         if (i->online()) dhcp_start(i);
     } else if (w.next_is("static")) {
@@ -926,7 +945,7 @@ int32_t iface_command(Iface* i, Words& w) {
         i->mtu4 = v;
         i->mtu6 = v < 1280 ? 1280 : v;
     } else {
-        return wifi_command(i, w);
+        return i->tunnel ? wg_command(i, w) : wifi_command(i, w);
     }
     return abi::kErrOk;
 }
@@ -1177,7 +1196,7 @@ bool files_init() {
                                                 abi::kServePrefix | abi::kServePoll, 0)) >= 0;
 }
 
-void files_message(const abi::IpcMsg& msg) {
+void files_message(abi::IpcMsg& msg) {
     if (msg.op == static_cast<uint32_t>(abi::OpCode::kPoll)) return g_polled.add(g_ring, msg, events_of(0, msg.fid));
     if (msg.op == static_cast<uint32_t>(abi::OpCode::kClose)) { // nobody waits for this file any more
         size_t k = 0;
@@ -1187,6 +1206,10 @@ void files_message(const abi::IpcMsg& msg) {
     }
     Request r{msg, 0, 0, false};
     const int32_t status = handle(r);
+    if (status != kPend && msg.op == static_cast<uint32_t>(abi::OpCode::kWrite) && msg.fid >> 24 == kSession) { // may be a key
+        crypto::wipe(r.msg.data, sizeof(r.msg.data));
+        crypto::wipe(msg.data, sizeof(msg.data));
+    }
     if (status != kPend) answer(msg, status);
     else if (!g_waiting.push(r)) answer(msg, abi::kErrNoMem);
 }

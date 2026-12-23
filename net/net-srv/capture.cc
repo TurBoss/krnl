@@ -93,10 +93,10 @@ void capture_detach(Iface* ifc) {
 }
 
 void capture_packet(Iface* ifc, const uint8_t* data, size_t len, abi::CaptureDirection direction) {
-    const auto link = ifc->kind == IfKind::kLoopback ? abi::CaptureLink::kRawIp : abi::CaptureLink::kEthernet;
+    const auto link = ifc->nic ? abi::CaptureLink::kEthernet : abi::CaptureLink::kRawIp;
     // The device filter is shared and can be approximate. Apply the reader's
     // own destination check before charging its queue or drop counter.
-    const bool other = direction == abi::CaptureDirection::kRx && len >= 6 &&
+    const bool other = ifc->nic && direction == abi::CaptureDirection::kRx && len >= 6 &&
                        !(data[0] & 1u) && __builtin_memcmp(data, ifc->mac, 6) != 0;
     if (other && !ifc->promisc_readers) return;
     const uint64_t us = usr::clock_us(g_ring);

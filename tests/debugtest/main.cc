@@ -632,7 +632,7 @@ void breakpoints() {
     __atomic_fetch_add(const_cast<uint32_t*>(&g_shared->count[2]), sum, __ATOMIC_SEQ_CST);
 #if defined(__riscv)
     uint32_t old = 0, failed = 0; // the compiler uses AMOs, which are single instructions
-    asm volatile("1: lr.w %0, (%2)\n bltz %0, 2f\n addw %0, %0, %3\n sc.w %1, %0, (%2)\n bnez %1, 1b\n2:"
+    asm volatile("1: lr.w %0, (%2)\n bltz %0, 2f\n add %0, %0, %3\n sc.w %1, %0, (%2)\n bnez %1, 1b\n2:"
                  : "=&r"(old), "=&r"(failed) : "r"(&g_shared->count[3]), "r"(sum) : "memory");
 #else
     __atomic_fetch_add(const_cast<uint32_t*>(&g_shared->count[3]), sum, __ATOMIC_SEQ_CST);
@@ -744,6 +744,8 @@ void breaks_and_fork() {
             "call_pal 0x80"
 #elif defined(__hppa__)
             "break 0, 0"
+#elif defined(__m68k__)
+            "trap #1"
 #else
             "ta 1"
 #endif

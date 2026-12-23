@@ -92,6 +92,16 @@
 //   drivers/gpu/drm/i915/display/intel_cx0_phy.c:1906 mtl_c20_hdmi_1000
 //   drivers/gpu/drm/i915/display/intel_cx0_phy.c:1930 mtl_c20_hdmi_1200
 //   drivers/gpu/drm/i915/display/intel_cdclk.c:1348 icl_cdclk_table
+//   drivers/gpu/drm/i915/display/intel_cdclk.c:1473 mtl_cdclk_table
+//   drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c:1040 _mtl_c10_trans_dp14
+//   drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c:1060 _mtl_c20_trans_dp14
+//   drivers/gpu/drm/i915/display/intel_ddi_buf_trans.c:1094 _mtl_c20_trans_hdmi
+//   drivers/gpu/drm/i915/display/intel_dram.h enum intel_dram_type
+//   drivers/gpu/drm/i915/display/intel_display_power.c:1588 tgl_buddy_page_masks
+//   drivers/gpu/drm/i915/display/intel_snps_hdmi_pll.c:294 c10_curve_freq_hz
+//   drivers/gpu/drm/i915/display/intel_snps_hdmi_pll.c:302 c10_curve_0
+//   drivers/gpu/drm/i915/display/intel_snps_hdmi_pll.c:307 c10_curve_1
+//   drivers/gpu/drm/i915/display/intel_snps_hdmi_pll.c:315 c10_curve_2
 //   drivers/gpu/drm/i915/display/intel_dpll_mgr.c:2646 icl_dp_combo_pll_24MHz_values
 //   drivers/gpu/drm/i915/display/intel_dpll_mgr.c:2675 icl_dp_combo_pll_19_2MHz_values
 //   drivers/gpu/drm/i915/display/intel_combo_phy.c:34 icl_procmon_values
@@ -114,6 +124,7 @@
 // Copyright © 2020 Intel Corporation
 // Copyright © 2021 Intel Corporation
 // Copyright © 2023 Intel Corporation
+// Copyright © 2025 Synopsys, Inc., Intel Corporation
 //
 // Permission is hereby granted, free of charge, to any person obtaining a
 // copy of this software and associated documentation files (the "Software"),
@@ -152,6 +163,9 @@ struct ComboPll { uint32_t clock, dco_integer, dco_fraction, pdiv, kdiv, qdiv_mo
 struct Procmon { uint32_t dw1, dw9, dw10; };
 struct C10Pll { uint32_t clock; uint8_t tx, cmn, pll[20]; };
 struct C20Pll { uint32_t clock; uint16_t tx[3], cmn[4]; bool mpllb; uint16_t mpll[11]; };
+struct CdclkSquash { uint32_t refclk, cdclk, ratio; uint16_t waveform; };
+struct SnpsBufTrans { uint8_t vswing, pre_cursor, post_cursor; };
+struct BuddyPageMask { uint32_t page_mask; uint8_t type, channels; };
 
 // Gen12 forcewake domains per MMIO range (__gen12_fw_ranges).
 inline constexpr FwRange kFwRanges[] = {
@@ -429,6 +443,93 @@ inline constexpr CdclkVals kCdclkTable[] = {
     {38400, 326400, 0, 34},
     {38400, 556800, 0, 29},
     {38400, 652800, 0, 34},
+};
+
+// CDCLK PLL ratio and squash waveform per frequency (mtl_cdclk_table, display version 14).
+inline constexpr CdclkSquash kMtlCdclkTable[] = {
+    {38400, 172800, 16, 0xad5a},
+    {38400, 192000, 16, 0xb6b6},
+    {38400, 307200, 16, 0x0000},
+    {38400, 480000, 25, 0x0000},
+    {38400, 556800, 29, 0x0000},
+    {38400, 652800, 34, 0x0000},
+};
+
+// C10 PHY DP 1.4 and HDMI levels {vswing, pre_cursor, post_cursor} (_mtl_c10_trans_dp14).
+inline constexpr SnpsBufTrans kMtlC10Trans[] = {
+    {26, 0, 0},
+    {33, 0, 6},
+    {38, 0, 11},
+    {43, 0, 19},
+    {39, 0, 0},
+    {45, 0, 7},
+    {46, 0, 13},
+    {46, 0, 0},
+    {55, 0, 7},
+    {62, 0, 0},
+};
+inline constexpr uint32_t kMtlC10TransHdmiDefault = 9; // hdmi_default_entry
+
+// C20 PHY DP 1.4 levels {vswing, pre_cursor, post_cursor} (_mtl_c20_trans_dp14).
+inline constexpr SnpsBufTrans kMtlC20TransDp[] = {
+    {20, 0, 0},
+    {24, 0, 4},
+    {30, 0, 9},
+    {34, 0, 14},
+    {29, 0, 0},
+    {34, 0, 5},
+    {38, 0, 10},
+    {36, 0, 0},
+    {40, 0, 6},
+    {48, 0, 0},
+};
+inline constexpr uint32_t kMtlC20TransDpHdmiDefault = 9; // hdmi_default_entry
+
+// C20 PHY HDMI 2.0 levels {vswing, pre_cursor, post_cursor} (_mtl_c20_trans_hdmi).
+inline constexpr SnpsBufTrans kMtlC20TransHdmi[] = {
+    {48, 0, 0},
+    {38, 4, 6},
+    {36, 4, 8},
+    {34, 4, 10},
+    {32, 4, 12},
+};
+inline constexpr uint32_t kMtlC20TransHdmiHdmiDefault = 0; // hdmi_default_entry
+
+// DRAM types (enum intel_dram_type, intel_dram.h).
+inline constexpr uint8_t kDramDdr3 = 2;
+inline constexpr uint8_t kDramDdr4 = 3;
+inline constexpr uint8_t kDramLpddr3 = 4;
+inline constexpr uint8_t kDramLpddr4 = 5;
+inline constexpr uint8_t kDramDdr5 = 6;
+inline constexpr uint8_t kDramLpddr5 = 7;
+
+// BW_BUDDY page masks by DRAM type and populated channels (tgl_buddy_page_masks).
+inline constexpr BuddyPageMask kBuddyPageMasks[] = {
+    {0xf, 3, 1},
+    {0xf, 6, 1},
+    {0x1c, 5, 2},
+    {0x1c, 7, 2},
+    {0x1f, 3, 2},
+    {0x1e, 6, 2},
+    {0x38, 5, 4},
+    {0x38, 7, 4},
+};
+
+inline constexpr uint64_t kC10CurveFreqHz[2][8] = {
+    {2500000000ull, 3000000000ull, 3000000000ull, 3500000000ull, 3500000000ull, 4000000000ull, 4000000000ull, 5000000000ull},
+    {4000000000ull, 4600000000ull, 4601000000ull, 5400000000ull, 5401000000ull, 6600000000ull, 6601000000ull, 8001000000ull},
+};
+inline constexpr uint64_t kC10Curve0[2][8] = {
+    {41174500ull, 48605500ull, 42973700ull, 49433100ull, 42408600ull, 47681900ull, 40297400ull, 49131400ull},
+    {82056800ull, 94420700ull, 82323400ull, 96370600ull, 81273300ull, 98630100ull, 81728700ull, 99105700ull},
+};
+inline constexpr uint64_t kC10Curve1[2][8] = {
+    {73300000000000ull, 66000000000000ull, 83100000000000ull, 75300000000000ull, 99700000000000ull, 92300000000000ull, 125000000000000ull, 110000000000000ull},
+    {53700000000000ull, 47700000000000ull, 62200000000000ull, 54400000000000ull, 75100000000000ull, 63400000000000ull, 90600000000000ull, 76300000000000ull},
+};
+inline constexpr uint64_t kC10Curve2[2][8] = {
+    {2415790000ull, 3136460000ull, 2581990000ull, 3222670000ull, 2529330000ull, 3042020000ull, 2336970000ull, 3191460000ull},
+    {4808390000ull, 5994250000ull, 4832730000ull, 6193730000ull, 4737700000ull, 6428750000ull, 4779200000ull, 6479340000ull},
 };
 
 // DP link rates for the combo PLL (icl_dp_combo_pll_24MHz_values), register field values.

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "crypto/wipe.h"
 #include "internal.h"
 #include "hal/fdt.h"
 
@@ -1251,6 +1252,9 @@ int32_t resolve_builtin_path(Task* t, const char* resolved, size_t resolved_len,
     if (str_eq(resolved, resolved_len, "/dev/urandom")) {
         return found(FdKind::kDevUrandom);
     }
+    if (str_eq(resolved, resolved_len, "/dev/random")) {
+        return found(FdKind::kDevRandom);
+    }
     if (str_eq(resolved, resolved_len, "/dev/pci")) {
         return !g_pci_devs.empty() ? found(FdKind::kDevPci) : abi::kErrNoEnt;
     }
@@ -2062,6 +2066,8 @@ int32_t handle_write(Task* t, const abi::Sqe& sqe, bool* should_resched) {
                 }
                 if (is_unbind) {
                     pci_stop_dma(d);
+                    if (d.owner_pid == t->pid && (d.usb_hotplug || (d.vendor == 0x8086 && d.device == 0x15d4)))
+                        pci_release_usb_msi(d, *t);
                     d.driver[0] = '\0';
                     d.owner_pid = d.dma_pid = 0;
                     return static_cast<int32_t>(n);
@@ -3004,64 +3010,26 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         return emit_read_result(sqe, out.c_str(), out.size());
     }
-    if (fd.kind == FdKind::kDevUrandom) {
-        // M6: ChaCha20 CSPRNG seeded from timer, RTC, and scheduler jitter.
-        static uint32_t key[8]{};
-        static uint32_t ctr = 0;
-        static bool seeded = false;
-        auto rotl32 = [](uint32_t v, int n) -> uint32_t { return (v << n) | (v >> (32 - n)); };
-        auto qr = [&](uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
-            a += b; d ^= a; d = rotl32(d, 16);
-            c += d; b ^= c; b = rotl32(b, 12);
-            a += b; d ^= a; d = rotl32(d, 8);
-            c += d; b ^= c; b = rotl32(b, 7);
-        };
-        auto chacha_block = [&](uint32_t out[16]) {
-            uint32_t st[16] = {
-                0x61707865u, 0x3320646eu, 0x79622d32u, 0x6b206574u,
-                key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7],
-                ctr++, static_cast<uint32_t>(g_hal->timer_now()),
-                static_cast<uint32_t>(g_context_switches), static_cast<uint32_t>(g_timer_ticks),
-            };
-            for (int i = 0; i < 16; ++i) out[i] = st[i];
-            for (int r = 0; r < 10; ++r) {
-                qr(out[0], out[4], out[8],  out[12]); qr(out[1], out[5], out[9],  out[13]);
-                qr(out[2], out[6], out[10], out[14]); qr(out[3], out[7], out[11], out[15]);
-                qr(out[0], out[5], out[10], out[15]); qr(out[1], out[6], out[11], out[12]);
-                qr(out[2], out[7], out[8],  out[13]); qr(out[3], out[4], out[9],  out[14]);
+    if (fd.kind == FdKind::kDevUrandom || fd.kind == FdKind::kDevRandom) {
+        if (fd.kind == FdKind::kDevRandom) {
+            const bool ready = random_ready();
+            if (ready || nonblocking(fd, sqe)) {
+                t->sleep_until = 0;
+                if (!ready) return abi::kErrWouldBlock;
+            } else {
+                if (t->sleep_until == 0 || has_passed(t->sleep_until)) arm_sleep(*t, sqe, 20);
+                note_sleep(*t);
+                t->set_state(TaskState::kBlocked);
+                *should_resched = true;
+                return abi::kErrAgain;
             }
-            for (int i = 0; i < 16; ++i) out[i] += st[i];
-        };
-        if (!seeded) {
-            uint64_t t0 = g_hal->timer_now();
-            uint64_t ep = g_hal->rtc_read_epoch ? g_hal->rtc_read_epoch() : 0x517cc1b727220a95ULL;
-            key[0] = static_cast<uint32_t>(t0); key[1] = static_cast<uint32_t>(t0 >> 32);
-            key[2] = static_cast<uint32_t>(ep); key[3] = static_cast<uint32_t>(ep >> 32);
-            key[4] = g_context_switches ^ 0x9e3779b9u;
-            key[5] = static_cast<uint32_t>(g_timer_ticks) ^ 0x7f4a7c15u;
-            key[6] = t->id ^ 0xbf58476du;
-            key[7] = g_ipc_replies ^ 0x94d049bbu;
-            seeded = true;
         }
-        key[0] ^= static_cast<uint32_t>(g_hal->timer_now());
-        key[1] ^= g_context_switches;
-        const size_t n = (sqe.len > 256) ? 256 : sqe.len;
         uint8_t rbuf[256];
-        size_t pos = 0;
-        while (pos < n) {
-            uint32_t blk[16];
-            chacha_block(blk);
-            for (size_t w = 0; w < 16 && pos < n; ++w) {
-                for (size_t b = 0; b < 4 && pos < n; ++b) {
-                    rbuf[pos++] = static_cast<uint8_t>((blk[w] >> (b * 8)) & 0xFFu);
-                }
-            }
-        }
-        // Fast key erasure (forward secrecy).
-        uint32_t rk[16];
-        chacha_block(rk);
-        for (int i = 0; i < 8; ++i) key[i] = rk[i];
-        return emit_read_span(sqe, rbuf, n, false); // a stream: the offset does not apply
+        const size_t n = sqe.len < sizeof(rbuf) ? sqe.len : sizeof(rbuf);
+        random_bytes(rbuf, n);
+        const int32_t r = emit_read_span(sqe, rbuf, n, false); // a stream: the offset does not apply
+        crypto::wipe(rbuf, sizeof(rbuf));
+        return r;
     }
     if (fd.kind == FdKind::kDevRtc) {
         const uint64_t epoch = realtime().sec;
@@ -3191,6 +3159,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
             if (g_isa_dev_count > 0) add_unique("isa", 3, false);
             add_unique("null", 4, false);
             add_unique("zero", 4, false);
+            add_unique("random", 6, false);
             add_unique("urandom", 7, false);
             add_unique("power", 5, false);
             if (abi::atomic_load_acq(&g_core1_online) != 0) add_unique("remote", 6, false);

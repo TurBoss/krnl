@@ -27,6 +27,8 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendVirtio,  abi::kPciDevVirtioNetModern, probe_virtio_net_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntelE1000,      probe_e1000_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntelE1000e,     probe_e1000_pci},
+    {abi::kPciVendIntel,   abi::kPciDevIntel82576,      probe_e1000_pci},
+    {abi::kPciVendIntel,   abi::kPciDevIntel82580,      probe_e1000_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntel82579V,     probe_e1000_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntelE100,       probe_e100_pci},
     {abi::kPciVendIntel,   abi::kPciDevIntelE100ER,     probe_e100_pci},
@@ -74,7 +76,12 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendSun,     abi::kPciDevSunEri,          probe_sungem_pci},
     {abi::kPciVendSun,     abi::kPciDevSunGem,          probe_sungem_pci},
     {abi::kPciVendSun,     abi::kPciDevSunHme,          probe_sunhme_pci},
+    {abi::kPciVendDec,     abi::kPciDevDec21040,        probe_tulip_pci},
+    {abi::kPciVendDec,     abi::kPciDevDec21140,        probe_tulip_pci},
+    {abi::kPciVendDec,     abi::kPciDevDec21041,        probe_tulip_pci},
+    {abi::kPciVendDec,     abi::kPciDevDec21142,        probe_tulip_pci},
     {abi::kPciVendSgi,     abi::kPciDevSgiIoc3,         probe_ioc3_eth_pci},
+    {abi::kPciVendBroadcom, abi::kPciDevBcm5709,        probe_bnx2_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm5714,        probe_tg3_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm5714S,       probe_tg3_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm5715,        probe_tg3_pci},
@@ -206,6 +213,24 @@ struct Scan {
             }
             return true;
         }, abi::kPlatformBcmSdioWifi);
+        usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
+            if (!known(NicBus::kPlatform, i + 1u)) {
+                if (NicDev* nic = probe_amic_mace(ring, dev)) add(nic, NicBus::kPlatform, i + 1u);
+            }
+            return true;
+        }, abi::kPlatformPdmMace);
+        usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
+            if (!known(NicBus::kPlatform, i + 1u)) {
+                if (NicDev* nic = probe_next_mb8795(ring, dev)) add(nic, NicBus::kPlatform, i + 1u);
+            }
+            return true;
+        }, abi::kPlatformNextEnet);
+        usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
+            if (!known(NicBus::kPlatform, i + 1u)) {
+                if (NicDev* nic = probe_x68k_neptune(ring, dev)) add(nic, NicBus::kPlatform, i + 1u);
+            }
+            return true;
+        }, abi::kPlatformX68kNeptune);
     }
 
     // Drivers that run in a process of their own: /dev/ether0, /dev/ether1, ...
@@ -221,6 +246,7 @@ struct Scan {
     void pci(const usr::PciRow& row) {
         NicDev* (*probe_fn)(abi::IoRing&, const abi::PciDevInfo&) = nullptr;
         for (const auto& e : kPciNicDrivers) if (e.vendor == row.vendor && e.device == row.device) probe_fn = e.probe;
+        if (!probe_fn && intel_wifi_claims(row.vendor, row.device)) probe_fn = probe_intel_wifi_pci;
         if (!probe_fn) {
             // Check for generic Yenta PCI-to-CardBus bridge (cls=06:07) hosting a 16-bit PCMCIA Orinoco/Prism2 card.
             constexpr char kCbTag[] = "cls=06:07";
@@ -232,14 +258,38 @@ struct Scan {
             }
         }
         abi::PciDevInfo pinfo{};
-        if (!probe_fn || !usr::pci_driver_is(row.line, row.len, "none") || usr::pci_map(ring, row.bdf, &pinfo) != 0 || pinfo.owner_pid) return;
+        // devmgr can assign an adapter to this server before its firmware is
+        // mounted. Only adopt our own binding, never another driver's port.
+        const bool assigned = probe_fn == probe_bnx2_pci && usr::pci_driver_is(row.line, row.len, "net-srv");
+        if (!probe_fn || (!assigned && !usr::pci_driver_is(row.line, row.len, "none"))) return;
+        if (usr::pci_map(ring, row.bdf, &pinfo) != 0 || (pinfo.owner_pid && pinfo.owner_pid != pid)) return;
         if (platform_bdf == row.bdf + 1u) return;
-        if (usr::pci_bind(ring, row.line, "net-srv", pid) < 0) return;
+        if ((!assigned || !pinfo.owner_pid) && usr::pci_bind(ring, row.line, "net-srv", pid) < 0) return;
         pinfo.owner_pid = pid;
         if (NicDev* n = probe_fn(ring, pinfo)) add(n, NicBus::kPci, row.bdf);
         else usr::pci_unbind(ring, row.line);
     }
 };
+
+bool is_bnx2(const usr::PciRow& r) {
+    return r.vendor == abi::kPciVendBroadcom && r.device == abi::kPciDevBcm5709;
+}
+
+// Only defer while waiting for files. Never reset a failed device repeatedly.
+bool bnx2_ports(Scan& scan, const char* list, bool ready = false) {
+    bool pending = false;
+    usr::for_each_pci_row(list, [&](const usr::PciRow& r) {
+        if (!is_bnx2(r) || scan.known(NicBus::kPci, r.bdf)) return true;
+        if (!ready && !bnx2_firmware_ready(scan.ring)) {
+            pending = true;
+            return false;
+        }
+        ready = true;
+        scan.pci(r);
+        return true;
+    });
+    return pending;
+}
 
 UsbChoice g_usb;
 uint32_t g_usb_seen = 0, g_usb_generation = 0; // last device looked at, device list it was in
@@ -274,23 +324,45 @@ void probe_usb_nics(abi::IoRing& ring, usr::Vec<NicDev*>& nics) {
     usb_nics(scan, 0u);
 }
 
-void probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics) {
+bool retry_bnx2(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics) {
+    Scan scan{ring, pid, nics};
+    usr::Vec<char> list;
+    if (!bnx2_firmware_ready(ring)) return true;
+    return !usr::read_all(ring, "/dev/pci", list) || bnx2_ports(scan, list.data(), true);
+}
+
+bool probe_nics(abi::IoRing& ring, uint32_t pid, usr::Vec<NicDev*>& nics, const char* pci_slot) {
     constexpr uint32_t kServiceMs = 10000;
     usr::init_heap(&ring);
     Scan scan{ring, pid, nics};
-    g_usb = usb_choice(ring);
-    g_usb_seen = g_usb_generation = 0; // also those given up meanwhile
     usr::Vec<char> list;
     const bool have_list = usr::read_all(ring, "/dev/pci", list);
+    // Firmware-backed adapters can be started individually after mounting root.
+    if (pci_slot) {
+        if (have_list) usr::for_each_pci_row(list.data(), [&](const usr::PciRow& r) {
+            if (__builtin_memcmp(r.line, pci_slot, 7) != 0) return true;
+            if (!scan.known(NicBus::kPci, r.bdf)) scan.pci(r);
+            return false;
+        });
+        return false;
+    }
+    g_usb = usb_choice(ring);
+    g_usb_seen = g_usb_generation = 0; // also those given up meanwhile
     if (g_usb.first) usb_nics(scan, kServiceMs);
     scan.platform();
     scan.onchip();
-    if (have_list) usr::for_each_pci_row(list.data(), [&](const usr::PciRow& r) { scan.pci(r); return true; });
+    if (have_list) usr::for_each_pci_row(list.data(), [&](const usr::PciRow& r) {
+        if (!is_bnx2(r) && !scan.known(NicBus::kPci, r.bdf)) scan.pci(r);
+        return true;
+    });
+    // Keep existing PCI interface numbering stable even with bundled firmware.
+    const bool deferred = have_list && bnx2_ports(scan, list.data());
     scan.isolated();
     if (nics.empty()) {
         if (NicDev* n = probe_ne2k_isa(ring)) scan.add(n, NicBus::kPlatform, 1u);
     }
-    usb_nics(scan, nics.empty() ? kServiceMs : 0u);
+    usb_nics(scan, nics.empty() && !deferred ? kServiceMs : 0u);
+    return deferred;
 }
 
 } // namespace net

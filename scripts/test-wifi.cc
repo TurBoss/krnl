@@ -3,13 +3,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Build & run:
-//   g++ -std=c++20 -O2 -Wall -Wextra -Werror -DKRNL_WIFI_HOST_TEST -Inet scripts/test-wifi.cc net/wifi/crypto.cc net/wifi/wifi.cc -o /tmp/test-wifi && /tmp/test-wifi
+//   mkdir -p objs && g++ -std=c++20 -O2 -Wall -Wextra -Werror -DKRNL_WIFI_HOST_TEST -Iinclude -Inet scripts/test-wifi.cc net/wifi/crypto.cc net/wifi/wifi.cc -o objs/test-wifi && objs/test-wifi
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
 
+#include "crypto/aes_modes.h"
+#include "crypto/hmac.h"
+#include "crypto/sha1.h"
 #include "wifi/crypto.h"
 #include "wifi/ieee80211.h"
 #include "wifi/wifi.h"
@@ -40,91 +43,22 @@ void wr_be64(uint8_t* p, uint64_t v) {
     for (int i = 7; i >= 0; --i) { p[i] = static_cast<uint8_t>(v); v >>= 8; }
 }
 
-bool hex_eq(const uint8_t* got, const char* hex, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
-        auto nib = [](char c) -> int {
-            if (c >= '0' && c <= '9') return c - '0';
-            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-            return -1;
-        };
-        const uint8_t exp = static_cast<uint8_t>((nib(hex[i * 2]) << 4) | nib(hex[i * 2 + 1]));
-        if (got[i] != exp) return false;
+// A state of 0 stands for a kernel without a seed.
+bool det_rng(void* ctx, uint8_t* out, size_t len) {
+    uint32_t& x = *static_cast<uint32_t*>(ctx);
+    if (!x) return false;
+    while (len--) {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        *out++ = static_cast<uint8_t>(x >> 24);
     }
     return true;
 }
 
-uint32_t det_rng(void* ctx) {
-    auto* state = static_cast<uint32_t*>(ctx);
-    uint32_t x = *state;
-    x ^= x << 13;
-    x ^= x >> 17;
-    x ^= x << 5;
-    *state = x;
-    return x;
-}
+// --- 1. Frame Protection (scripts/test-crypto.cc has the ciphers and hashes) ---
 
-// --- 1. Cryptographic Known-Answer Tests ---
-
-void test_crypto_kats() {
-    // SHA-1("abc")
-    uint8_t h[20]{};
-    sha1(reinterpret_cast<const uint8_t*>("abc"), 3, h);
-    CHECK(hex_eq(h, "a9993e364706816aba3e25717850c26c9cd0d89d", 20));
-
-    // HMAC-SHA1 RFC 2202 Test Case 2
-    hmac_sha1(reinterpret_cast<const uint8_t*>("Jefe"), 4,
-              reinterpret_cast<const uint8_t*>("what do ya want for nothing?"), 28, h);
-    CHECK(hex_eq(h, "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79", 20));
-
-    // PBKDF2-HMAC-SHA1 IEEE 802.11i Test Vector: passphrase="password", ssid="IEEE", 4096 iters
-    uint8_t pmk[32]{};
-    pbkdf2_sha1("password", 8, reinterpret_cast<const uint8_t*>("IEEE"), 4, 4096, pmk, 32);
-    CHECK(hex_eq(pmk, "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e", 32));
-
-    // AES-128 FIPS 197 Appendix B
-    const uint8_t aes_key[16] = {
-        0x2b, 0x7e, 0x15, 0x16, 0x28, 0xae, 0xd2, 0xa6,
-        0xab, 0xf7, 0x15, 0x88, 0x09, 0xcf, 0x4f, 0x3c
-    };
-    const uint8_t aes_pt[16] = {
-        0x32, 0x43, 0xf6, 0xa8, 0x88, 0x5a, 0x30, 0x8d,
-        0x31, 0x31, 0x98, 0xa2, 0xe0, 0x37, 0x07, 0x34
-    };
-    Aes128Ctx aes{};
-    aes128_init(&aes, aes_key);
-    uint8_t aes_ct[16]{}, aes_dec[16]{};
-    aes128_encrypt_block(&aes, aes_pt, aes_ct);
-    CHECK(hex_eq(aes_ct, "3925841d02dc09fbdc118597196a0b32", 16));
-    aes128_decrypt_block(&aes, aes_ct, aes_dec);
-    CHECK(std::memcmp(aes_dec, aes_pt, 16) == 0);
-
-    // Key wrap and CCM use in-place blocks without an alignment guarantee.
-    alignas(16) uint8_t buf[17];
-    uint8_t* block = buf + 1;
-    std::memcpy(block, aes_pt, 16);
-    aes128_encrypt_block(&aes, block, block);
-    CHECK(std::memcmp(block, aes_ct, 16) == 0);
-    aes128_decrypt_block(&aes, block, block);
-    CHECK(std::memcmp(block, aes_pt, 16) == 0);
-
-    // AES Key Wrap / Unwrap (RFC 3394 Section 4.1)
-    const uint8_t kek[16] = {
-        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
-        0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f
-    };
-    const uint8_t kd_plain[16] = {
-        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
-        0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff
-    };
-    uint8_t wrapped[24]{}, unwrapped[16]{};
-    CHECK(aes_key_wrap(kek, 2, kd_plain, wrapped));
-    CHECK(hex_eq(wrapped, "1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5", 24));
-    CHECK(aes_key_unwrap(kek, 2, wrapped, unwrapped));
-    CHECK(std::memcmp(unwrapped, kd_plain, 16) == 0);
-    wrapped[0] ^= 0x01; // tamper -> must fail
-    CHECK(!aes_key_unwrap(kek, 2, wrapped, unwrapped));
-
+void test_frame_protection() {
     // CCMP encrypt/decrypt (non-QoS 24B and QoS 26B) + tamper detection
     const uint8_t tk[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
     uint8_t hdr24[24]{};
@@ -326,7 +260,7 @@ std::vector<uint8_t> make_eapol_key_llc(uint16_t key_info, uint16_t key_len, uin
     if (kd && kd_len) std::memcpy(k + 95, kd, kd_len);
     if (kck_for_mic && (key_info & kKeyInfoMic)) {
         uint8_t full[20];
-        hmac_sha1(kck_for_mic, 16, e, 4u + body_len, full);
+        crypto::hmac<crypto::Sha1>(full, kck_for_mic, 16, e, 4u + body_len);
         std::memcpy(k + 77, full, 16);
     }
     return llc;
@@ -511,7 +445,7 @@ void test_wpa2_psk_ccmp() {
 
     // AP computes PMK
     uint8_t ap_pmk[32]{};
-    pbkdf2_sha1(pass, std::strlen(pass), reinterpret_cast<const uint8_t*>(ssid), std::strlen(ssid), 4096, ap_pmk, 32);
+    crypto::pbkdf2<crypto::Sha1>(ap_pmk, 32, pass, std::strlen(pass), ssid, std::strlen(ssid), 4096);
 
     // AP sends EAPOL-Key M1
     uint8_t anonce[32]{};
@@ -537,7 +471,7 @@ void test_wpa2_psk_ccmp() {
     std::vector<uint8_t> m2_copy(m2_eapol, m2_eapol + m2_eapol_len);
     std::memset(m2_copy.data() + 4 + 77, 0, 16);
     uint8_t expected_mic[20]{};
-    hmac_sha1(ap_ptk, 16, m2_copy.data(), m2_copy.size(), expected_mic);
+    crypto::hmac<crypto::Sha1>(expected_mic, ap_ptk, 16, m2_copy.data(), m2_copy.size());
     CHECK(std::memcmp(expected_mic, m2_eapol + 4 + 77, 16) == 0);
 
     // AP builds M3 with AES-Key-Wrapped GTK KDE (key_id=1, 16-byte CCMP GTK)
@@ -549,7 +483,7 @@ void test_wpa2_psk_ccmp() {
     kde_plain[6] = 1;    kde_plain[7] = 0; // KeyID=1
     std::memcpy(kde_plain + 8, gtk, 16);
     uint8_t kde_wrapped[32]{};
-    CHECK(aes_key_wrap(ap_ptk + 16, 3, kde_plain, kde_wrapped));
+    CHECK(crypto::aes_key_wrap(kde_wrapped, ap_ptk + 16, kde_plain, 3));
 
     const uint16_t m3_info = kKeyInfoVerHmacSha1 | kKeyInfoPairwise | kKeyInfoInstall |
                              kKeyInfoAck | kKeyInfoMic | kKeyInfoSecure | kKeyInfoEncKeyData;
@@ -568,7 +502,7 @@ void test_wpa2_psk_ccmp() {
     const size_t m4_eapol_len = 4u + rd_be16(m4_eapol + 2);
     std::vector<uint8_t> m4_copy(m4_eapol, m4_eapol + m4_eapol_len);
     std::memset(m4_copy.data() + 4 + 77, 0, 16);
-    hmac_sha1(ap_ptk, 16, m4_copy.data(), m4_copy.size(), expected_mic);
+    crypto::hmac<crypto::Sha1>(expected_mic, ap_ptk, 16, m4_copy.data(), m4_copy.size());
     CHECK(std::memcmp(expected_mic, m4_eapol + 4 + 77, 16) == 0);
 
     // Unicast CCMP Data TX (STA -> AP)
@@ -632,6 +566,58 @@ void test_wpa2_psk_ccmp() {
     sta2.rx_80211_frame(m3_frame.data(), m3_frame.size(), -42, 240);
     CHECK(sta2.state == WifiState::kError);
     CHECK(sta2.last_error && std::strcmp(sta2.last_error, "bad_psk") == 0);
+}
+
+// --- 5b. No connection to a WPA network and no answer to message 1 before there are random numbers ---
+
+void test_no_random() {
+    const uint8_t sta_mac[6] = {0x00, 0x24, 0x2b, 0xf2, 0xf2, 0x95};
+    const uint8_t bssid[6]   = {0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33};
+    const char* ssid = "HomeWPA2";
+    MockRadio mr;
+    uint32_t rng = 0;
+    WifiSta sta;
+    init_sta(sta, mr, rng, sta_mac);
+    auto bcn = make_beacon(bssid, ssid, 1, true, true);
+    sta.rx_80211_frame(bcn.data(), bcn.size(), -42, 100);
+    CHECK(sta.connect_wpa(reinterpret_cast<const uint8_t*>(ssid), 8, "SuperSecretPassphrase", 21, 200) == 0);
+    uint32_t now = 200;
+    for (int i = 0; i < 100; ++i) {
+        sta.rx_80211_frame(bcn.data(), bcn.size(), -42, now);
+        const uint32_t next = sta.tick(now);
+        CHECK(sta.state == WifiState::kScanning && next > 0 && next <= 150);
+        now += next;
+    }
+    CHECK(sta.last_error != nullptr);
+    rng = 0x13579BDFu;
+    now += sta.tick(now);
+    CHECK(sta.state == WifiState::kAuth && !sta.last_error);
+
+    auto ar = make_auth_resp(bssid, sta_mac, kAuthOpen, 2, 0);
+    sta.rx_80211_frame(ar.data(), ar.size(), -42, now);
+    auto asr = make_assoc_resp(bssid, sta_mac, 0, 12);
+    sta.rx_80211_frame(asr.data(), asr.size(), -42, now);
+    CHECK(sta.state == WifiState::kHandshake);
+    const uint8_t anonce[32] = {1, 2, 3};
+    auto llc = make_eapol_key_llc(kKeyInfoVerHmacSha1 | kKeyInfoPairwise | kKeyInfoAck, 16, 1, anonce, nullptr, 0, nullptr);
+    auto m1 = make_ap_data_plain(bssid, sta_mac, bssid, llc.data(), llc.size(), true, 0);
+    const size_t sent = mr.tx_log.size();
+    rng = 0;
+    sta.rx_80211_frame(m1.data(), m1.size(), -42, now);
+    CHECK(mr.tx_log.size() == sent);
+    rng = 0x2468ACE1u;
+    sta.rx_80211_frame(m1.data(), m1.size(), -42, now); // repeated by the AP
+    CHECK(mr.tx_log.size() == sent + 1);
+
+    // Networks without a key exchange do not wait.
+    rng = 0;
+    MockRadio mr2;
+    WifiSta open;
+    init_sta(open, mr2, rng, sta_mac);
+    auto cafe = make_beacon(bssid, "OpenCafe", 6, false, false);
+    open.rx_80211_frame(cafe.data(), cafe.size(), -48, 100);
+    CHECK(open.connect_open(reinterpret_cast<const uint8_t*>("OpenCafe"), 8, 200) == 0);
+    CHECK(open.state == WifiState::kAuth);
 }
 
 // --- 6. 5 GHz (802.11a/n HT20) Scan + OFDM Rates + Assoc ---
@@ -699,10 +685,11 @@ void test_5ghz_ap() {
 } // namespace
 
 int main() {
-    test_crypto_kats();
+    test_frame_protection();
     test_open_ap();
     test_wep_shared_key();
     test_wpa2_psk_ccmp();
+    test_no_random();
     test_5ghz_ap();
     std::printf("test-wifi: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

@@ -48,6 +48,7 @@ bool mtl_identify(Device& d) {
     const uint32_t media = d.rd(kMediaGsi + kGmdId), disp = d.rd(kGmdIdDisplay);
     d.media = media && media != ~0u ? ip_of(media) : 0;
     d.disp_ip = disp && disp != ~0u ? ip_of(disp) : 0;
+    d.disp_step = d.disp_ip ? disp & 0x3f : 0;
     d.uc_mocs = tables::kMtlMocsUc;
     d.log("mtl: graphics IP ", d.gfx, " media IP ", d.media);
     d.log("mtl: display IP ", d.disp_ip);
@@ -59,7 +60,8 @@ bool mtl_topology(Device& d) {
     {
         const FwGuard fw(d, kFwGt);
         if (!fw.ok()) return false;
-        d.dss = __builtin_popcount(d.rd(kGeometryDss) | d.rd(kComputeDss));
+        const uint32_t dss = d.rd(kGeometryDss) | d.rd(kComputeDss);
+        d.dss = __builtin_popcount(dss), d.dss_ids = dss ? 32 - __builtin_clz(dss) : 0;
         d.eus = 2 * __builtin_popcount(d.rd(kEuEnable) & 0xff); // one bit per pair of SIMD8 EUs (xe_gt_topology.c)
     }
     if (d.media) {

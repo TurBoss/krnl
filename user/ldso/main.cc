@@ -866,7 +866,7 @@ static uintptr_t ld_tls_init(uintptr_t at) {
         if (m.tls_filesz > 0) mcpy(reinterpret_cast<void*>(dst), reinterpret_cast<const void*>(m.tls_image), m.tls_filesz);
     }
     return tp;
-#elif defined(__powerpc__) || defined(__mips__)
+#elif defined(__powerpc__) || defined(__mips__) || defined(__m68k__)
     const uintptr_t tp = at + 0x7000u;
     mzero(reinterpret_cast<void*>(at), align_up(g_static_tls_total, kTlsAlign) + kTlsAlign);
     for (size_t i = 0; i < g_mod_count; ++i) {
@@ -1095,6 +1095,21 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
         }
         default: break;
     }
+#elif defined(__m68k__)
+    switch (r_type) {
+        case 22u: // R_68K_RELATIVE
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
+            return true;
+        case 1u:  // R_68K_32
+        case 20u: // R_68K_GLOB_DAT
+        case 21u: { // R_68K_JMP_SLOT
+            uintptr_t s = 0;
+            if (!resolve(false, &s, nullptr, nullptr)) return false;
+            *where = static_cast<uintptr_t>(static_cast<intptr_t>(s) + A);
+            return true;
+        }
+        default: break;
+    }
 #elif defined(__ia64__)
     switch (r_type) {
         case 0x6fu: // R_IA64_REL64LSB
@@ -1162,6 +1177,7 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
         case 3u: // R_RISCV_RELATIVE
             *where = static_cast<uintptr_t>(static_cast<intptr_t>(m.base) + A);
             return true;
+        case 1u: // R_RISCV_32
         case 2u: // R_RISCV_64
         case 5u: { // R_RISCV_JUMP_SLOT
             uintptr_t s = 0;
@@ -1176,6 +1192,7 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
             return true;
         }
+        case 10u: // R_RISCV_TLS_TPREL32
         case 11u: { // R_RISCV_TLS_TPREL64
             uintptr_t s = 0;
             const Module* sm = nullptr;

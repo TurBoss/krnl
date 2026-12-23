@@ -84,6 +84,9 @@ bool cursor_move_hook(FbDev* self, int32_t x, int32_t y, bool visible) {
 }
 
 // The link keeps its timing: the fitter scales any smaller image to the panel and keeps its shape.
+bool show_size(Device& d, uint32_t w, uint32_t h);
+bool mode_apply(Device& d, const modes::ModeTiming& t);
+
 bool show_size(Device& d, uint32_t w, uint32_t h) {
     Display& s = d.disp;
     const uint32_t pitch = (w * 4 + 63) & ~63u, fitter = s.pipe / reg::kPipeStride * reg::kPfStride;
@@ -96,14 +99,16 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     else fw = (w * s.height / h) & ~1u;
 
     for (uint32_t i = 0; i < 3; ++i) d.rmw(reg::kWmLp1 + 4 * i, reg::kWmLpEnable, 0); // computed for the old size
-    d.rmw(reg::kIpsCtl, reg::kIpsEnable, 0); // only allowed with a plane on
-    (void)d.wait(reg::kIpsCtl, reg::kIpsEnable, 0, kFrameUs);
+    if (d.hsw()) {
+        d.rmw(reg::kIpsCtl, reg::kIpsEnable, 0); // only allowed with a plane on
+        (void)d.wait(reg::kIpsCtl, reg::kIpsEnable, 0, kFrameUs);
+    }
     const uint32_t frame = rd(d, reg::kFrameCount);
     wr(d, reg::kDspCntr, rd(d, reg::kDspCntr) & ~reg::kDspEnable);
     wr(d, reg::kDspSurf, d.pool);
     (void)d.wait_for([&] { return rd(d, reg::kFrameCount) - frame >= 2; }, kFrameUs);
     wr(d, reg::kPipeSrc, (w - 1) << 16 | (h - 1));
-    if (!native) d.wr(reg::kPfCtl + fitter, reg::kPfEnable | reg::kPfMedium | s.pipe / reg::kPipeStride << 29);
+    if (!native) d.wr(reg::kPfCtl + fitter, reg::kPfEnable | reg::kPfMedium | (d.snb() ? 0u : s.pipe / reg::kPipeStride << 29));
     else if (d.rd(reg::kPfCtl + fitter) & reg::kPfEnable) d.wr(reg::kPfCtl + fitter, 0);
     d.wr(reg::kPfWinPos + fitter, native ? 0 : (s.width - fw) / 2 << 16 | (s.height - fh) / 2);
     d.wr(reg::kPfWinSize + fitter, native ? 0 : fw << 16 | fh); // arms all three
@@ -118,22 +123,34 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     return true;
 }
 
-bool set_mode_hook(FbDev* self, uint32_t w, uint32_t h, uint32_t bpp) { return bpp == 32 && show_size(dev(self), w, h); }
+// A new timing for monitors that have one of that size, else the fitter within the timing on the link
+bool set_mode_hook(FbDev* self, uint32_t w, uint32_t h, uint32_t bpp) {
+    Device& d = dev(self);
+    if (bpp != 32) return false;
+    const Output* o = active_output(d);
+    modes::ModeTiming t;
+    if (!modeset_wanted(d, w, h) || !modes::mode_pick(o->edid.valid ? &o->edid : nullptr, w, h, o->max_clock, t))
+        return show_size(d, w, h);
+    return mode_apply(d, t);
+}
 
-void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
-    static constexpr uint16_t kSizes[][2] = {{1920, 1440}, {1920, 1200}, {1920, 1080}, {1600, 1200}, {1600, 900}, {1440, 960},
-                                             {1280, 1024}, {1280, 960}, {1280, 800}, {1280, 720}, {1080, 720}, {1024, 768}, {800, 600}, {640, 480}};
-    const Display& s = dev(self).disp;
-    abi::DrmModeInfo m{};
-    m.width = s.width, m.height = s.height, m.refresh_hz = s.refresh;
-    m.flags = abi::kDrmModeFlagPreferred;
-    (void)out.push(m);
-    m.flags = 0;
-    for (const auto& z : kSizes) {
-        if (!s.can_scale || z[0] > s.width || z[1] > s.height || (z[0] == s.width && z[1] == s.height)) continue;
-        m.width = z[0], m.height = z[1];
-        (void)out.push(m);
+// After a mode set the plane shows the cleared start of the pool.
+bool mode_apply(Device& d, const modes::ModeTiming& t) {
+    Display& s = d.disp;
+    const bool self_refresh = s.self_refresh;
+    (void)gpu_idle(d);
+    if (!modeset(d, s.out, t)) {
+        modes::ModeTiming back;
+        const Output* o = active_output(d);
+        if (!o || !modes::mode_preferred(o->edid, o->max_clock, back) || !modeset(d, s.out, back)) return false;
     }
+    const uint32_t pitch = s.stride;
+    for (uint64_t i = 0; i < uint64_t{pitch} / 4 * s.height; ++i) reinterpret_cast<volatile uint32_t*>(d.aperture)[i] = 0;
+    wmb();
+    d.width = s.width, d.height = s.height, d.pitch = pitch, d.shown = 0;
+    d.fb_bytes = size_t{pitch} * s.height;
+    if (self_refresh) watermarks(d, true);
+    return d.width == t.hdisplay && d.height == t.vdisplay;
 }
 
 // 0: not known. Sandy Bridge drives a panel on its own port or else the link to the PCH, which has one clock.
@@ -232,8 +249,48 @@ bool snb_display_init(Device& d, uint32_t fb) {
     return d.fail("display: no matching Sandy Bridge plane");
 }
 
+// The preferred timing of the lit port's sink, or of the first port with one when the firmware lit none we know
+static bool boot_timing(Device& d, modes::ModeTiming& t) {
+    Display& s = d.disp;
+    for (uint32_t p = 0; p < static_cast<uint32_t>(Port::kCount) && !active_output(d); ++p)
+        if (s.outputs[p].sink != Sink::kNone) s.out = static_cast<Port>(p), s.pipe = s.trans = 0;
+    const Output* o = active_output(d);
+    return (o && modes::mode_preferred(o->edid, o->max_clock, t)) || d.fail("display: no sink with a timing for a mode set");
+}
+
+static bool boot_modeset(Device& d) {
+    modes::ModeTiming t;
+    if (!boot_timing(d, t)) return false;
+    d.log("display: full mode set at boot on port ", static_cast<uint32_t>(d.disp.out));
+    return mode_apply(d, t);
+}
+
+static uint32_t pipes(const Device& d);
+
+// Without a firmware framebuffer: planes and cursors off, the sinks found; bytes of the scanout boot_modeset() sets
+uint64_t display_cold_bytes(Device& d) {
+    for (uint32_t p = 0; p < pipes(d); ++p) {
+        planes_off(d, p);
+        d.wr(reg::kCurCntr + p * cursor_stride(d), 0);
+    }
+    outputs_detect(d);
+    modes::ModeTiming t;
+    if (!boot_timing(d, t)) return 0;
+    return uint64_t{(t.hdisplay * 4u + 63) & ~63u} * t.vdisplay;
+}
+
+bool display_cold(Device& d, uint64_t bytes) {
+    d.fb_bytes = bytes;
+    fences_clear(d);
+    flips_and_cursor(d);
+    outputs_hooks(d);
+    d.disp.can_scale = true;
+    d.hw_set_mode = set_mode_hook;
+    return boot_modeset(d);
+}
+
 // Apple's firmware shows an X-tiled surface behind a fence; the kernel writes linear rows there.
-bool display_make_linear(Device& d, uint32_t fb) {
+bool display_make_linear(Device& d, uint32_t fb, bool full) {
     const uint32_t ctl = rd(d, reg::kDspCntr), words = d.pitch / 4 * d.height;
     const bool tiled = ctl & reg::kDspTiled;
     gpu::Vec<uint32_t> image;
@@ -244,7 +301,12 @@ bool display_make_linear(Device& d, uint32_t fb) {
     }
     fences_clear(d);
     read_timing(d);
+    outputs_detect(d);
+    outputs_hooks(d);
     flips_and_cursor(d);
+    d.disp.can_scale = true;
+    d.hw_set_mode = set_mode_hook;
+    if (full) return boot_modeset(d);
     if (!tiled) return true;
     for (uint32_t i = 0; i < words; ++i) d.pixels[i] = image[i];
     wmb();
@@ -327,20 +389,24 @@ bool display_used(const Device& d, gpu::Vec<GttRange>& used) {
     return ok;
 }
 
-bool display_init(Device& d) {
+// Fastset: the firmware's timing stays when its plane is linear and a size fits, else (or with full) a mode set
+bool display_init(Device& d, bool full) {
     Display& s = d.disp;
     read_timing(d);
     const uint32_t cntr = rd(d, reg::kDspCntr), surf = rd(d, reg::kDspSurf), src = rd(d, reg::kPipeSrc);
     d.log("display: plane ", cntr, " stride ", rd(d, reg::kDspStride));
     d.log("display: surface ", surf, " source size ", src);
     d.log("display: fitter ", d.rd(reg::kPfCtl + d.disp.pipe / reg::kPipeStride * reg::kPfStride), " watermark ", d.rd(reg::kWm0A));
-    if (cntr & reg::kDspTiled) return d.fail("display: the plane shows a tiled surface");
     fences_clear(d);
     flips_and_cursor(d);
-    if (!show_size(d, s.width, s.height) && !show_size(d, d.width, d.height)) return d.fail("display: no mode fits");
+    const bool tiled = cntr & reg::kDspTiled;
+    const bool kept = !full && !tiled && (show_size(d, s.width, s.height) || show_size(d, d.width, d.height));
+    outputs_detect(d);
+    outputs_hooks(d);
     d.hw_set_mode = set_mode_hook;
-    d.hw_get_modes = get_modes_hook;
-    return true;
+    if (kept) return true;
+    if (!full) d.log(tiled ? "display: the plane shows a tiled surface" : "display: no size fits the firmware's timing");
+    return boot_modeset(d);
 }
 
 bool show_untiled(Device& d) {

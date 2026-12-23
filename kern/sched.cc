@@ -26,7 +26,13 @@ void vdso_update_fixed() {
     abi::VdsoClockData d{};
     d.magic = abi::kVdsoClockMagic;
     d.seq = s_odd;
+#if defined(__powerpc__) && !defined(__powerpc64__)
+    uint32_t pvr = 0;
+    asm volatile("mfspr %0, 287" : "=r"(pvr));
+    d.tsc_mode = static_cast<uint32_t>((pvr >> 16) == 1u ? abi::VdsoTscMode::kPpc601Rtc : abi::VdsoTscMode::kArchCounter);
+#else
     d.tsc_mode = static_cast<uint32_t>(abi::VdsoTscMode::kArchCounter);
+#endif
     d.counter_retry_mask = g_boot->counter_retry_mask;
     d.ns_mult = g_vdso_ns_mult;
     d.ns_shift = g_vdso_ns_shift;
@@ -454,6 +460,11 @@ void arm_timer(uint32_t cpu, uint64_t at) {
         if (local != 0 && local > now && local < at) at = local;
     }
     if (const uint64_t look = g_per_cpu[cpu].hold_at; look != 0 && look < at) at = look;
+    // More interrupts in the first 10 s after boot, for a seed within a second or two.
+    if (!random_seeded() && cpu == g_boot->boot_cpu_id && g_timer_ticks < 1000u) {
+        const uint64_t soon = now + g_boot->timer_freq_hz / 1000u;
+        if (soon < at) at = soon;
+    }
     set_timer(g_per_cpu[cpu], at);
 }
 
@@ -2435,6 +2446,7 @@ void clock_work(bool busy) {
 
 void on_timer_tick() {
     const hal::CpuId cpu = current_cpu();
+    random_event(0x10000u + cpu);
     const bool is_boot_cpu = cpu == g_boot->boot_cpu_id;
     const bool idle = __atomic_load_n(&g_per_cpu[cpu].idle, __ATOMIC_ACQUIRE) != 0u;
     if (idle && !(is_boot_cpu && g_boot->idle_ticks)) {

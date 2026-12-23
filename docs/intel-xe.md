@@ -2,7 +2,8 @@
 
 Design notes for the krnl `intel-xe` driver (`gpu/drivers/intel-xe`). The DG1 has no option ROM with a GOP
 driver, so the driver performs a full display cold init. Battlemage (Xe2 / BMG) bring-up differences are in
-[Battlemage (Xe2_HPG)](#battlemage-xe2_hpg) below.
+[Battlemage (Xe2_HPG)](#battlemage-xe2_hpg) below, the integrated Gen12 parts (TGL, RKL, ADL, RPL) in
+[Gen12 integrated](#gen12-integrated-tgl-rkl-adl-rpl).
 
 Citations point at the read-only reference trees:
 
@@ -108,6 +109,9 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   - GMBUS pins: `gmbus_pins_dg1` (`D/intel_gmbus.c:127-132`).
   - AUX channel: `default_aux_ch` (`D/intel_dp_aux.c:855-864`).
   - Power well indices equal the port number (`D/intel_display_regs.h:2426-2449`).
+  - Shared with the Gen8-11 driver in `intel-common`: GMBUS EDID reads (`gmbus.h`, GMBUS0 address as parameter),
+    the AUX channel with DPCD access and EDID over AUX (`dp_aux.h`, `AuxCh` with the platform's send bits), and DP
+    rate, M/N and link training (`dp_link.h`, a platform port for PHY levels, lanes, `DP_TP_CTL` and the pattern).
 - **Output detection** (`display.cc`):
   1. Enable the port's AUX power well and read DPCD 0x000-0x00f. A non-zero revision and link rate mean
      a DP sink; its EDID is read over I2C-over-AUX.
@@ -303,6 +307,17 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   6. A `PIPE_CONTROL` post-sync write self-test.
 - **Requests:** the gen12 RCS invalidate and fini breadcrumbs (`gen12_emit_flush_rcs`,
   `gen12_emit_fini_breadcrumb_rcs`).
+- **Workarounds (DG1 vol 14):** every `PIPE_CONTROL` with a depth flush also sets the depth stall ("PipeControl with
+  Depth Flush enable can result in hang"), the first-request barrier included. Hardware check: the first request
+  and the 3D batches with depth flushes run without a hang.
+  Checked and needing no change:
+  - "SVSM: Dual Context - Invalidate hang": a CS-stall `PIPE_CONTROL` before every state cache invalidation.
+    The request start invalidates after the previous request's stalling breadcrumb; `base_addresses()` after the
+    CS-stall end-of-pipe sync, with only `STATE_BASE_ADDRESS` between; the compute end after `flush_writes()`,
+    with at most a counter store between. CCS is not used, so RCS and CCS never run in parallel. Hardware
+    check: no hang around `STATE_BASE_ADDRESS` and the compute-to-3D switch.
+  - `0x7010` bit 14 (RHWO off) is for media compressed render targets only; the driver renders to none, so DG1
+    keeps RHWO on. It has to be set before any render target gets media compression.
 - **GT clock** (`gt_set_max_clock`): without a request the GT stays at its 200 MHz boot clock. The driver requests RP0
   from `RP_STATE_CAP` (0x145998) in `RPNSWREQ` (0xa008) and logs the clock of 0x1381b4.
 - **Failure:** a failing RCS is logged and disabled. The display and blitter keep working, and every draw
@@ -379,7 +394,7 @@ Tested on the DG1: several replacements in a row, and a kill followed by a new g
   gateway and barrier, thread end, and LSC load, store, atomic, 2D block and fence.
 - SLM is the HDC with binding table index 254, scratch is index 253 (`Gen::scratch_bti`: 255 before Gfx7, a buffer at 240 on Gfx7.5) with the
   per-thread offset in the header.
-- **Verified:** `msg_old_test` compares Gfx7.5 to Gfx12 with Mesa 21.3.9 (18834 checks), `msg_test` compares
+- **Verified:** `msg_old_test` compares Gfx7 to Gfx12 with Mesa 21.3.9 (22412 checks), `msg_test` compares
   Gfx9 to Xe2 with Mesa 27 (536688 checks).
 - Not built because the references leave them open: gather4 with per-pixel offsets on Xe2 (a packed parameter),
   float add atomics through the HDC, URB messages before Gfx7 and sampler messages before Gfx7.
@@ -520,6 +535,28 @@ The same backend compiles for Haswell; `Gen` holds the differences. Facts follow
   memory is one area for each stage, with the thread numbers of a GT3 and what earlier threads left in it. Accesses to the part
   of another thread, outside of the area or before the thread wrote the place are errors.
 - **On hardware:** the results are in [intel-gen6.md](intel-gen6.md).
+
+### Gfx7.0 programs (`CgOptions::gen = gen_for(70)`)
+
+Ivy Bridge runs the code of Gfx7.5 with these differences (IVB PRM, volume 4):
+
+- **Data port** (part 1, p.229-230): untyped surface reads, writes and atomics are message types 5, 13 and 6 of data cache 0.
+  Typed messages are in the render cache, need a header (p.261) and have the slot group in bit 13 alone. Images are raw
+  buffers as on Haswell, so the compiler refuses typed messages on Gfx7.0.
+- **Shared memory:** sr0.1 bits 23:0 are reserved (part 3, p.45), there is no SLM index for the program to set.
+- **CMP:** WaCMPInstFlagDepClearedEarly (from Mesa, `elk_fs.cpp:4515`): a SIMD16 CMP or CMPN with a GRF destination runs as
+  two halves, one to the null register takes a D destination (`legalize.cc`).
+- **Doubles:** DF operands count in dwords with doubled regions and execution size (part 3, p.13 and p.71), and Mesa limits
+  them to four channels since both halves of a compressed instruction get the same channel enables. Until that is built and
+  measured on hardware, `native_doubles()` is empty and all doubles are 32-bit code.
+- **Gathers** use surfaces of their own as on Haswell. Without shader channel selects the compiler applies `tex_swizzle`.
+  `kGatherBlue` there marks R32G32 surfaces: gathers of green ask for blue, which these return, and gathers of blue are zero
+  (crocus_program.c).
+- **sample_d_c:** the PRM's message table also lists the LZ messages of Gfx9, so it does not settle this; as in Mesa,
+  shadow `textureGrad()` goes through the LOD.
+- Tessellation is not built for Gfx7.0.
+- **Test:** `cg_test 70` and `cs_test 70` with elk's validator for IVB GT2 (`0x0162`). The simulator rejects doubles, the CMP
+  forms above, data cache 1, SLM index writes and render cache messages other than render target writes.
 
 ### 3D pipe (`render*.cc`, phase 4)
 
@@ -923,7 +960,11 @@ and writes `xe_tables.h`, which records its source file:line and the Intel MIT n
   also Meteor Lake), `mtl_rcs_offsets` and Xe2 `xe2_{rcs,bcs,xcs}_offsets`;
 - the i915 register and bit macros of the workarounds, plus `kMcrRegs`, the ones defined with `MCR_REG`.
 - the display 14 C10 and C20 PHY PLL states (`mtl_c10_{dp,edp,hdmi}_tables`, `mtl_c20_{dp,hdmi}_tables`), each
-  state with its own file:line.
+  state with its own file:line;
+- display 14: `mtl_cdclk_table` (ratio and squash waveform), the C10/C20 buffer translations
+  (`_mtl_c10_trans_dp14`, `_mtl_c20_trans_dp14`, `_mtl_c20_trans_hdmi` with their HDMI default entries),
+  `tgl_buddy_page_masks` and the `enum intel_dram_type` values it uses, and the C10 HDMI charge pump curves
+  of `intel_snps_hdmi_pll_compute_c10pll()`.
 
 Rebuild it with:
 
@@ -931,6 +972,22 @@ Rebuild it with:
 clang++ -std=c++20 -O1 -o tmp/xegen gpu/drivers/intel-xe/gen/xegen.cc
 tmp/xegen /home/ai/src/linux gpu/drivers/intel-xe/xe_tables.h
 ```
+
+`gen/genxml.cc` writes the genxml state packers and the host test decode tables. Its targets are `gen120`
+(`xe_genxml.h`, namespace `fb::xe::gx`), `gen125` (`xe_genxml125.h`, `fb::xe::gx125`, Gfx12.5 DG2 and Meteor
+Lake, not used by the driver yet), `gen75` and `gen60` (`intel-gen6`). Each target packs the shared whitelist
+plus its own list. On Gfx12.5 that list adds `STATE_COMPUTE_MODE`, `CFE_STATE`, `COMPUTE_WALKER` and the
+mesh, task, BTD, CPS and slice hash state. The `MEDIA_*`, `GPGPU_WALKER` and `3DSTATE_PUSH_CONSTANT_ALLOC_PS`
+instructions are left out there, because `gen125.xml` excludes them. Struct fields declared one bit wider than
+their struct (`COMPUTE_WALKER` body `1216:0`) are clamped to the struct length, as Mesa packs them:
+
+```
+clang++ -std=c++20 -O1 -Wall -Wextra -o objs/genxml gpu/drivers/intel-xe/gen/genxml.cc
+objs/genxml /home/ai/src/mesa/src/intel/genxml gpu/drivers/intel-xe/xe_genxml125.h tmp/genxml/xe_genxml125_decode.h gen125
+```
+
+`tmp/genxml/build125.sh` regenerates it. It checks the header freestanding and compares all 144 packed items,
+with random field values, against Mesa's `gen125_pack.h` built from the same genxml tree.
 
 ## Open questions
 
@@ -1053,9 +1110,9 @@ the notes say.
   The top of DSM is reserved: 1 to 8 MiB from `STOLEN_RESERVED` bits 8:7, or from the GSC PSMI base when the
   BIOS placed it inside DSM (Wa_14019821291, media 13.00).
   The driver uses the rest of DSM like a small DG1 LMEM: `lmem_lo` is 8 MiB, and the CPU writes through
-  write-combined BAR2. A quarter of DSM, at most 32 MiB, stays with the driver for rings, contexts and page
-  tables; the pool gets the rest. Buffers in system memory use the existing `hw_sys_take` path, with PPGTT PAT
-  index 3.
+  write-combined BAR2. A quarter of DSM stays with the driver for rings, contexts, page tables and the 3D batch
+  arena: at least 24 MiB (at most half of DSM), at most 32 MiB. The pool gets the rest; the GGTT does not limit it.
+  Buffers in system memory use the existing `hw_sys_take` path, with PPGTT PAT index 3.
   Open: with a small BIOS DSM (64 MiB is common), the pool is a few tens of MiB. A pool of system pages
   (the Gen12 region model, with a cached CPU mapping instead of an aperture) is the follow-up.
 - **PAT.** Entries 0 to 4 are generated from Linux `xelpg_setup_private_ppat`: 0 WB, 1 WT, 2 UC, 3 WB 1-way coherent,
@@ -1080,9 +1137,69 @@ the notes say.
   state, and Tile4 (tiling 2) replaces Y tiles. `XY_FAST_COPY_BLT` keeps its 10 dwords. The Xe2 emitters are
   shared and select on `gfx >= 1250`. Only `MEM_COPY` stays Xe2-only. On Gfx12.5 the surface alignment is
   HALIGN 128 and VALIGN 4.
-- **Display.** Display 14 has no modeset yet. As on BMG, the driver adopts the UEFI GOP framebuffer when it lies
-  in BAR2 and the firmware's GGTT entries map it; otherwise it runs headless. GGTT offset 0 is accepted for the
-  firmware plane.
+- **Display.** Display 14 sets its own mode on ports A and B and on the Type-C ports, as DG1 does. With `intel_xe_gop=1` on the command
+  line the driver instead adopts the UEFI GOP framebuffer, as on BMG, when it lies in BAR2 and the firmware's GGTT
+  entries map it; a firmware plane at GGTT offset 0 is not adopted. The core bring-up (`disp14.cc`) runs when no
+  firmware plane is adopted:
+  - `icl_display_core_init()` for version 14: DC states off, Wa_14011294188, PCH and PICA reset handshake, PW1,
+    the PHY PG1 latches released, CDCLK, DBUF, BW buddy, then PW2 and PW_A..PW_D (POWER_DOMAIN_INIT) with the
+    Wa_22021048059 DSS clock gating. There is no pcode: CDCLK changes do not use the mailbox.
+  - CDCLK from `mtl_cdclk_table`: the PLL ratio changes by crawl (`BXT_DE_PLL_FREQ_REQ`) while it runs, the
+    squash waveform in `CDCLK_SQUASH_CTL` sets the lower frequencies. A change of both goes through the midpoint
+    of `cdclk_compute_crawl_and_squash_midpoint()`. A firmware setup that is no table entry is reprogrammed
+    from scratch, as `bxt_sanitize_cdclk()` does.
+  - PM demand (`XELPDP_INITIATE_PMDEMAND_REQUEST`) tells the Punit voltage index, CDCLK, DDI clock, pipes, DBUF
+    slices, PHYs and PLLs. Before a change it gets the larger of the old and new values, after it the new
+    ones; the request is polled until the Punit clears REQ_ENABLE. QCLK GV bandwidth is all ones, which turns
+    pcode SAGV off, as i915 does when SAGV cannot be enabled.
+  - The BW buddy page mask comes from `MTL_MEM_SS_INFO_GLOBAL` (DRAM type and channels) and
+    `tgl_buddy_page_masks`; watermark latencies come from `MTL_LATENCY_LP0_LP1`..`LP4_LP5` (six levels) and the
+    SAGV block time from `MTL_LATENCY_SAGV`.
+  - Ports: A and B have C10 PHYs, TC1..TC4 C20 PHYs (`kMtlPorts`). The AUX channels of the Type-C ports are at
+    `0x16f210 + 0x200 * n`. AUX power is the request bit 19 in `AUX_CH_CTL`; it stays set in every transfer, and
+    its status cannot be polled, so the driver waits 600 us.
+  - CX0 PHYs (`cx0.cc`, from `intel_cx0_phy.c`): PHY registers are reached through the per-lane message bus
+    (`PORT_M2P_MSGBUS_CTL`, response in `PORT_P2M_MSGBUS_STATUS`, timer 0xa000, three tries, a bus reset after
+    every transaction). C10 register writes need the message bus access bit in `C10_VDR_CONTROL1`; the PLL
+    registers go to the master lane and an update with the master lane bit loads them. C20 states go into the
+    SRAM context that is not in use (A or B), then the context toggle in `SERDES_RATE` selects it.
+  - PLL states come from the tables; HDMI rates the tables lack are computed (`intel_snps_hdmi_pll` for C10,
+    `intel_c20_compute_hdmi_tmds_pll` for C20). Both are bit-exact with Linux, including two quirks of the C10
+    computation: `do_div()` leaves `vco_clk` holding the integer VCO/refclk ratio, so the curve segment is always
+    the first, and `interp()` divides unsigned, so the falling curve 1 segments wrap. C20 HDMI uses TX misc 3
+    on MTL-U and 7 otherwise; Linux's ARL-S host bridge check never matches, so ARL-S gets 7 there too. These
+    await a hardware check. Without VBT the SSC stays off.
+  - Enable: port clock mux, lane reset, P2 ready, PLL programming, TX lane disables, `DDI_CLK_VALFREQ`, PLL
+    request and ack; C10 HDMI toggles P0/P2 (Wa_13013502646). Disable goes to P2PG (C10) or P4PG (C20).
+    Signal levels use the C10 or C20 buffer translations through the per-lane override registers.
+  - Modeset (`modeset.cc` with the display 14 branches; `mtl_ddi_pre_enable_dp()`, `intel_ddi_enable_hdmi()`,
+    `intel_atomic_commit_tail()` order): PM demand before, CDCLK (pixel clock / 2), DBUF slices and MBUS join,
+    TBT IO select off, CX0 PLL, `TRANS_CLK_SEL`, then for DP `TRANS_DP2_CTL` and link training, whose first step
+    enables `DP_TP_CTL`, the D2D link, the signal levels, the port width in `PORT_BUF_CTL1` and the DDI buffer.
+    The buffer state is `PHY_IDLE` in `PORT_BUF_CTL1`, 10 ms; the DDI IO power well and the combo PHY lane
+    power-up do not exist. HDMI enables D2D and the buffer after the transcoder, four lanes in
+    `TRANS_DDI_FUNC_CTL` and `DDI_BUF_CTL`. PM demand after. Disable: buffer idle before D2D off and `DP_TP_CTL`,
+    then `TRANS_CLK_SEL`, the PLL and TBT IO select; the MBUS splits and DBUF goes back to S1.
+  - Pipe A alone joins MBUS over S1..S4 (`adlp_allowed_dbufs`): `MBUS_CTL` join with 1x4 hashing and join pipe
+    none, `PIPE_MBUS_DBOX_CTL` 0x0103ca4c (A credits 12, BW 8 credits for 14.00), DBUF minimum tracker state
+    service 3 (MDCLK/CDCLK 2, doubled when joined). The pipe gets 4096 DDB blocks.
+  - Watermarks: six levels with up to 255 lines; the SAGV watermark (level 0 latency plus the block time, level 0
+    as its floor) goes to `PLANE_WM_SAGV` / `CUR_WM_SAGV`, which sit where levels 6 and 7 were. The block time is
+    0 with one QGV point (SAGV not controlled). `CUR_FBC_CTL` is not written.
+  - Transcoder: `TRANS_SET_CONTEXT_LATENCY` 0 with `VBLANK_START` cleared, `CHICKEN_TRANS` at 0x604e0 with the
+    FEC BS jitter workaround before `TRANSCONF`, `PIPE_CHICKEN` underrun recovery off. Tiled scanout is Tile4.
+  - A pipe the firmware left on is switched off before the first modeset.
+  - Type-C ports (`tc14.cc`, from `intel_tc.c` xelpdp ops): the live status comes from `PICAINTERRUPT_ISR` (DP-alt
+    bit 16 + tc, TBT bit tc) and the legacy pin in `SDEISR` (bit 24 + tc). Detection senses through
+    `SHOTPLUG_CTL_TC` and `XELPDP_PORT_HOTPLUG_CTL`. Without a VBT a live legacy pin makes the port legacy; a DP-alt
+    status, which the IOM confirms, wins over it. Linux takes legacy only from the VBT and creates no Type-C
+    encoders without one. Connecting requests TCSS power in `PORT_BUF_CTL1`, waits for `TCSS_DDI_STATUS` ready
+    (500 ms) and the power state (5 ms), then takes the PHY ownership. AUX, DDC and the modeset need the
+    connection; detection keeps it only for the chosen port, and switching the pipe off releases it. DP-alt lanes
+    come from the FIA pin assignment (`PORT_TX_DFLEXPA1`: C and E four lanes, D two). With D the display owns PHY
+    lane 0 only and never reverses. Legacy ports take the lane reversal the firmware left in `DDI_BUF_CTL`.
+    TC-cold needs nothing on display 14 (no power well behind `TC_COLD_OFF`, no pcode). `TRANS_CLK_SEL` selects
+    the PHY (F..I for TC1..TC4). Thunderbolt alt mode is not driven.
 - **EU (Xe-LPG).** No PRM covers it. Mesa (`MTL_CONFIG`, `arl_h`) has Xe-LPG as Gfx12.5 with doubles
   (`has_64bit_float_via_math_pipe`), without BF16 and DPAS. Arrow Lake H (12.74, Xe-LPG+) adds BF16 and DPAS
   back.
@@ -1094,9 +1211,18 @@ the notes say.
     distance always names its pipe.
   - The RegDist + SBID pair form of such instructions sets the SBID (`swsb_decode(..., unordered)`).
   - tmp/eu-isa checks encodings and descriptors against Mesa 27 for MTL-U and ARL-H, and scoreboards against
-    its pipe model.
-  - The 3D path still compiles for verx10 120: `verx10()` in xe.h. Selecting Xe-LPG there is part of the RCS
-    work.
+    its pipe model. `mtl_cg_test` decodes and validates whole compiled programs with Mesa 27 (`gen_validate`).
+  - The device headers give `gfx_ip()` (graphics IP x100); intel-common render.cc picks
+    `eu::gen_for_ip(gfx_ip(d))`.
+  - Code generation covers Gfx12.5 as Gfx12, apart from scratch memory. On Gfx12.5, g0.5[31:10] holds the offset
+    of the stage's `SURFTYPE_SCRATCH` surface state instead of a scratch base (ACM vol 2a "Scratch Space Buffer").
+    Accesses are LSC UGM dword messages with surface state addressing (`Gen::scratch_lsc`), per lane at byte
+    offsets in the thread's slot. The extended descriptor comes from a0, as Mesa `build_ex_desc` builds it:
+    g0.5 & ~0x3ff, the SFID and the data length. It sits at a0 byte 16 for reads, 20 / 24 for writes of one or
+    two registers (`scratch_a0()`). The prologue writes these once.
+    - temp arrays (`isel.cc`) use them directly;
+    - spills (`spill.cc`) add the byte offsets of 16 lanes, kept in two more GRFs behind the cache, to the slot
+      offset and move at most two registers per message.
 - **RCS.** RCS0 runs the DG1 bring-up with these changes:
   - the `mtl_rcs_offsets` context image (14 pages, as `GEN11_LR_CONTEXT_RENDER_SIZE`);
   - no `GEN8_MCR_SELECTOR` steering: every MCR access is steered explicitly;
@@ -1110,12 +1236,114 @@ the notes say.
   `PIPELINE_SELECT` uses mask bits 0x93.
   The breadcrumb drops FLUSH_L3 and the depth stall, and adds the Wa_14016712196 dummy depth flush.
   `MI_MODE` turns nested batch buffers off (`fakewa_disable_nestedbb_mode`). The RCS self-test passes in the host
-  test; 3D is still missing.
+  test.
+- **3D (Gfx12.5).** `render_state.cc`, `render_depth.cc` and `render_compute.cc` are built twice. They build
+  once for Gfx12 (namespace `fb::xe::g120`, `xe_genxml.h`). They build again for Gfx12.5 through
+  `render_*125.cc`, which define `XE_VERX10` 125 and use `xe_genxml125.h` as `gx`. `render_gen.cc` selects the
+  `StateGen` table by `gfx >= 1250` for the entry points intel-common calls. The Gfx12.5 differences:
+  - URB: `3DSTATE_URB_ALLOC_VS/HS/DS/GS`, slice N as slice 0, and zero `TASK`/`MESH` allocations. The URB has no
+    4 KB per L3 bank taken off.
+  - Thread counts and URB size: there is no PRM and no table for MTL, Linux reads them from the GuC hwconfig.
+    `render_gen.cc` `kGfx125Limits` holds one row per GMD_ID range and is UNVERIFIED. The values are at or below
+    Mesa's `XEHP_PLACEHOLDER_THREADS_AND_URB`: VS 546, GS 312 (Wa_18040209780), HS 336, DS 546, 64 per PSD,
+    URB 256 KB with 32 KB push constants.
+  - Push constants: no `3DSTATE_PUSH_CONSTANT_ALLOC_PS`. Intel HSD 1209977789, cited in Mesa 696163d0e2f, says SBE
+    fetches PS constants and the command is ignored; the ACM PRM still lists it. Then comes Wa_18022330953, a
+    zero-length `3DSTATE_CONSTANT_ALL` of all stages.
+  - Scratch: a `SURFTYPE_SCRATCH` RAW surface state per stage and batch. Its pitch is the per-thread size
+    (at most 256 KB). It has one entry per thread ID: dual subslices up to the highest enabled one, times
+    16 EUs times 8 threads (`Device::dss_ids`). `ScratchSpaceBuffer` holds its offset >> 6. It is 128 B aligned so
+    that g0.5 bit 10 stays clear for the a0 length field.
+  - Surfaces: Tile4 for tiled surfaces and the null surface. The horizontal alignment is in bytes (ACM vol 2d):
+    linear 128, tiled 24/48/96 bpp 16, 64/128 bpp 64, otherwise 32 (`halign_code`, layout.cc `halign125`).
+    L1 cache control is WB in surface states and `STATE_BASE_ADDRESS`. MOCS index 1 (2): L3 and L4 WB.
+  - Depth, stencil and HiZ buffers are `TILE4`. A HiZ block covers 8x8 pixels, so `hiz_shape` has rows of
+    height / 8. The D16 HiZ chicken bits are Gfx12.0 only. The depth stall stays with every depth flush (ACM
+    vol 9 depth clears).
+  - TE: distribution off (one geometry pipe), with iris' patch thresholds.
+  - Not yet: multisampling (needs Tile64) and compute (`CFE_STATE`/`COMPUTE_WALKER`, a payload without CURBE).
+    `hw_caps()` reports both as absent.
+  The host test `test_mtl3d` draws on MTL and decodes the batch with today's Mesa gen125 genxml.
+  `tmp/xe-dec/build-lib.sh` flattens that genxml and converts it for the Mesa 21.3 decoder.
 - **Not done.** The following parts are missing:
-  - 3D on Gfx12.5: gpu-srv reports `3d sw`;
+  - Gfx12.5 compute and multisampling (Tile64);
   - GT frequency: the RP registers moved, so the firmware default stays;
-  - display 14 modeset (C10/C20 PHY PLL tables);
+  - display 14: Thunderbolt alt mode, eDP panel power, DSC, UHBR, the VBT;
   - HuC and GSC.
+
+## Gen12 integrated (TGL, RKL, ADL, RPL)
+
+The integrated Xe-LP parts share the DG1 render and copy engines; memory, display and power differ. Sources are the
+public TGL PRM (volumes 1 to 14 without 11), the RKL volumes 1, 2, 3 and 5, and the DG1 and ACM display volumes, all
+from https://www.x.org/docs/intel/ and Intel's site. There is no public PRM for ADL or RPL.
+
+**Status (host-verified on the simulator, no hardware run yet):** probe without LMEM, stolen memory and GGTT setup,
+the GGTT region in system memory, firmware plane adoption with flips, BCS0 and RCS0 on PPGTT with system pages, the
+3D pipe initialises. Display 12/13 modeset (combo and Type-C PHYs, DPLLs) is not implemented: the firmware mode stays.
+
+- **Platform table** (`platform.cc`, matcher in `intel-common/devid.h`): the IDs the PRMs list come first, then
+  platform ranges. PRM IDs: TGL vol 4 "SKUs and Device IDs" 9A40, 9A49, 9A60, 9A68, 9A70, 9A78; RKL vol 3
+  4C81–4C9E; DG1 vol 4 4905, 4907. The ranges span the IDs Linux 7.3 lists per platform
+  (`include/drm/intel/pciids.h`, used as documentation): TGL 9A40–9AF8, RKL 4C80–4C9E (with the PRM IDs),
+  DG1 4905–4909, ADL-S 4680–4693, ADL-P 4626–462A and 46A0–46C3, ADL-N 46D0–46D4, RPL-S A780–A78B, RPL-P and
+  RPL-U A720–A721 and A7A0–A7AD (Linux runs RPL-U and RPL-P with the ADL-P device info). `ids_ok()` (checked at
+  compile time) allows overlaps only where a listed ID comes before the range that holds it. Every platform records
+  its display version (12: TGL, RKL, ADL-S, RPL-S; 13: ADL-P, ADL-N, RPL-P). Meteor Lake (0x7dxx) is matched in
+  `mtl.cc` and told apart by `GMD_ID`.
+- **Probe order** (`probe.cc`): an Intel display-class device without an exact table entry gets one driver by
+  device ID before anything is mapped: `intel_probe_for()` returns `probe_intel_xe_pci` (`intel_xe_claims()`:
+  the platform table or Meteor Lake), else `probe_intel_gen6_pci` (`intel_gen6_claims()`), else none. Only that
+  driver's BARs are mapped, with its write-combining mask. The drivers still decline unknown IDs themselves. The
+  host test `tmp/intel-ids` checks through `intel_probe_for()` that every Intel device ID goes to at most one
+  driver and every listed one to exactly one.
+- **Stolen memory and GGTT** (TGL vol 2c "GMCH Graphics Control" `0x108040`, `DSMBASE` `0x1080C0`): GGMS gives the
+  GTT memory (1, 2, 3 = 2, 4, 8 MiB, at 8 bytes per 4 KiB page 1, 2 or 4 GiB of GGTT), GMS the data stolen size. GGTT PTEs are `address | present` (TGL vol 6 "Global GTT", HAW 39 for client parts). After
+  PTE updates `GFX_FLSH_CNT` (`0x101008` bit 0) flushes the GUNIT TLB. Stolen memory beyond the firmware
+  framebuffer is not used: TGL vol 2c names WOPCM and RC6 context areas inside it, but no layout of the reserved
+  part (open question).
+- **GGTT region** (`mem.cc`): the driver allocates system DMA pages and maps them at a GGTT range inside the
+  aperture (BAR2, GMADR), beside the firmware framebuffer. `Mem.lmem` is the GGTT address there (`gtt == lmem`),
+  `Device::pages` holds the physical address of each page and `dev_addr()` gives what page tables hold. The CPU
+  view is the write-combining aperture, like DG1's BAR2; `region_cpu` keeps the cached mapping for parts without an
+  aperture (Meteor Lake). The region takes the larger side of the aperture next to the firmware framebuffer, at
+  most RAM / 8, never GGTT 0. Other GGTT mappings go above it. PPGTT PTEs carry no LM bit; 2 MiB pages are used
+  only where the system pages are contiguous and aligned.
+- **Firmware plane** (`display_fw.cc`, TGL vol 2c PLANE_CTL, PLANE_SURF, PLANE_SURFLIVE, PIPE_FRMCNT): the enabled
+  plane 1 on pipes A–D whose surface address is the firmware framebuffer, linear RGB 8888, gives the mode. The
+  driver clears its pool framebuffer, points `PLANE_SURF` at it, waits for `PLANE_SURFLIVE`, then puts the old
+  range on the scratch page. Flips write `PLANE_SURF` of that plane; vsync waits for `PIPE_FRMCNT`. Other sizes
+  are refused (no watermark calculation yet). Without such a plane the driver runs headless.
+- **Forcewake:** Gen12 domains as on DG1. Media domains are used only where `0x9140` ("Mirror of GT VEBOX and VDBOX
+  Disable") does not fuse the engine off.
+- **MOCS** (TGL vol 6 "Required PAT & MOCS Tables", version 1): `GLOB_MOCS_LECC_x` (`0x4000`, 64 entries, target
+  cache LLC only) and `LNCFCMOCSx` (`0xB020`) from the table; reserved indices take the uncached entry 3.
+  `CMD_CCTL` and `BLIT_CCTL` use index 3. The PAT is the required one (WB, WC, WT, UC), as on DG1.
+  The render path still uses MOCS index 5 (L3 uncached, LLC write-back on these parts); index 2 (L3 and LLC) is the
+  faster choice for milestone 4.
+- **Workarounds** (TGL vol 14, listed by title without WA numbers): the DG1-only context workarounds (FP blend
+  strict mode, HiZ read suppression) are left out. Added on integrated parts: `0x7010` bit 14 (RHWO off) and the
+  depth stall with every depth flush in the first-request barrier (DG1 too, DG1 vol 14 has the same entry).
+  Checked against vol 14 and still open:
+  - RHWO has to be on again during resolve passes ("except during resolve pass"); it stays off for now.
+  - UP3/UP4/H35: clear idle messages (`0x2050` bit 0) and wait for the CS FSM before setting `0x20A0` bit 19.
+  - H81: `0xE4F4` bit 8 (PIPE_CONTROL deref enhancement off) and `0xE48C` bit 9 (TDL push off).
+  - `CTX_TIMESTAMP` restore through the indirect context batch; sampler and CS power context values repeated
+    in the RC6 workaround batch once RC6 is enabled.
+  - State cache invalidate next to the constant cache invalidate (render_state.cc, render_compute.cc), and a
+    render target flush in the PIPE_CONTROL before PIPELINE_SELECT GPGPU.
+  - Display: `BW_BUDDY_CTL0/1` TLB request timer 8 (milestone 3).
+  DG1 vol 14 has the depth stall entry, so DG1 sets it too. RKL and ADL have their own workaround volumes, not
+  checked yet.
+- **Firmware:** none. Execlists work without GuC; HuC is media only; DMC only for display power states. Linux
+  loads DMC on these parts by default.
+
+Open questions for hardware:
+
+1. ADL and RPL device IDs: checked against Linux 7.3 only, there is no PRM.
+2. Layout of the stolen memory reserved part (WOPCM, RC6 context); whether the region could use stolen memory.
+3. GGTT region size limit: RAM / 8 is a guess.
+4. Pixel hashing with fused DSS on parts with fewer DSS than DG1.
+5. Whether the firmware leaves plane 1 linear on all of these parts (other layouts make the driver run headless).
 
 ## Hardware status
 

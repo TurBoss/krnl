@@ -214,7 +214,7 @@ void ring_in(uint8_t* ring, uint32_t cap, uint32_t at, const uint8_t* src, uint3
 void finish(const Hop& hop, const Ip& dst, uint8_t* t, size_t len) {
     t[16] = t[17] = t[18] = t[19] = 0;
     // Nothing can alter a packet on the loopback interface.
-    if (hop.ifc->nic) csum_store(t + 16, csum_end(csum_add(csum_pseudo(hop.src, dst, kProtoTcp, len), t, len)));
+    if (!hop.ifc->loopback()) csum_store(t + 16, csum_end(csum_add(csum_pseudo(hop.src, dst, kProtoTcp, len), t, len)));
     (void)ip_output(hop, dst, kProtoTcp, len, 64, true);
 }
 
@@ -879,7 +879,7 @@ void tcp_input(const Rx& rx, const uint8_t* t, size_t len) {
     if (len < kHdr) return;
     const size_t hl = (t[12] >> 4) * 4u;
     if (hl < kHdr || hl > len) return;
-    if (rx.ifc->nic && !rx.csum_ok && csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoTcp, len), t, len))) return;
+    if (!rx.ifc->loopback() && !rx.csum_ok && csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoTcp, len), t, len))) return;
     const uint16_t sport = rd_be16(t), dport = rd_be16(t + 2);
     const uint32_t seq = rd_be32(t + 4), ack = rd_be32(t + 8);
     const uint8_t flags = t[13];

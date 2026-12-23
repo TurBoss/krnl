@@ -47,21 +47,6 @@ bool phy_initialized(Device& d, uint32_t phy) {
     return (phy_rd(d, phy, kPhyClDw5) & kClPowerDownEnable) != 0;
 }
 
-// gen9_set_dc_state(DC_STATE_DISABLE): rewrite until six consecutive reads agree (intel_display_power_well.c:729-867).
-void dc_states_off(Device& d) {
-    const uint32_t want = d.rd(kDcStateEn) & ~kDcStateMask;
-    uint32_t rewrites = 0, same = 0;
-    d.wr(kDcStateEn, want);
-    while (rewrites < 100 && same < 6) {
-        if (d.rd(kDcStateEn) != want) {
-            d.wr(kDcStateEn, want);
-            ++rewrites, same = 0;
-        } else {
-            ++same;
-        }
-    }
-}
-
 uint32_t cdclk_decimal(uint32_t khz) { return (khz - 1000 + 250) / 500; } // DIV_ROUND_CLOSEST(cdclk - 1000, 500)
 
 // tgl_calc_voltage_level() (intel_cdclk.c:1682-1694).
@@ -115,6 +100,21 @@ bool dbuf_enable(Device& d) {
 }
 
 } // namespace
+
+// gen9_set_dc_state(DC_STATE_DISABLE): rewrite until six consecutive reads agree (intel_display_power_well.c:729-867).
+void dc_states_off(Device& d) {
+    const uint32_t want = d.rd(kDcStateEn) & ~kDcStateMask;
+    uint32_t rewrites = 0, same = 0;
+    d.wr(kDcStateEn, want);
+    while (rewrites < 100 && same < 6) {
+        if (d.rd(kDcStateEn) != want) {
+            d.wr(kDcStateEn, want);
+            ++rewrites, same = 0;
+        } else {
+            ++same;
+        }
+    }
+}
 
 // icl_combo_phys_init() for PHY A..D (intel_combo_phy.c:309-373).
 void combo_phy_init(Device& d) {

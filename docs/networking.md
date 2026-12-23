@@ -12,6 +12,7 @@ that grow with their use.
 | `ndp.cc`, `dhcp.cc` | neighbour discovery and SLAAC, DHCPv4 per interface |
 | `tcp.cc`, `udp.cc` | transport protocols |
 | `query.cc` | ping, DNS, NTP and TFTP requests |
+| `wg.cc`, `noise.cc` | WireGuard interfaces, and their protocol without I/O |
 | `files.cc` | the `/net` tree and its commands |
 | `net/drivers/probe.cc` | finds the network cards |
 
@@ -41,7 +42,7 @@ ifconfig eth1 add 10.1.0.1/24              # the same commands through ifconfig
 ## 2. Routing
 
 The longest matching prefix wins, then the lowest metric. Interfaces are numbered from metric 100 (wired)
-and 600 (wireless), so a cable is preferred when both lead to the Internet. A route is used only while its
+and 600 (wireless), so a cable is preferred when both lead to the Internet; tunnels start at 50. A route is used only while its
 interface has a link. Routes from DHCP and router advertisements carry their origin and lifetime, and a
 static route exists beside them.
 
@@ -62,6 +63,7 @@ big, and fragments IPv4 without the DF bit. There is no NAT and no packet filter
 |------|-----|
 | `/net/interfaces`, `/net/<if>/status` | state, addresses, counters, interrupt statistics |
 | `/net/<if>/capture` | binary packet stream, one queue per open (root only) |
+| `/net/wgN/peers` | keys, peers and counters of a WireGuard interface |
 | `/net/<if>/addr`, `/net/<if>/ctl` | hardware address, commands |
 | `/net/route`, `/net/arp`, `/net/stats`, `/net/ctl` | routes, neighbours, IP counters, global commands |
 | `/net/ip`, `/net/ip6`, `/net/mac`, `/net/dhcp` | summary of the interface with the default route |
@@ -111,7 +113,8 @@ ends that.
 
 Capture runs in `net-srv` at the point where all network drivers exchange frames
 with the stack. Ethernet interfaces report received and transmitted frames.
-Loopback reports each IP packet once, without an Ethernet header. The kernel
+Loopback reports each IP packet once, without an Ethernet header. WireGuard interfaces
+report the packets inside the tunnel, also without one. The kernel
 already provides file operations, polling and last-close notifications.
 
 Each root-only open gets a 128 KiB circular queue, its own snapshot length and
@@ -310,10 +313,98 @@ echo 'join <ssid> <passphrase>' > /net/wlan0/ctl          # "leave"
 Still to be written with the first driver: firmware loading, 802.11 management frames and the WPA2/WPA3
 handshake, unless the card does them in its firmware.
 
-## 6. Tests
+## 6. WireGuard
+
+`wgN` interfaces join machines into one private network, and talk to every other implementation of
+WireGuard. A peer is known by its public key. Its allowed IPs decide which peer a packet goes to (the longest
+prefix wins), which source addresses are accepted from it, and are entered as routes of origin `peer`.
+
+Three machines, of which the hub has a known address and passes packets on between the others:
+
+```
+wg genkey > /ext2/etc/wg.key; wg pubkey < /ext2/etc/wg.key     # on each machine
+
+# hub, 192.0.2.1                                               # one (two likewise: 10.9.0.3, fd09::3)
+echo 'wg add wg0' > /net/ctl                                   echo 'wg add wg0' > /net/ctl
+wg set wg0 private-key /ext2/etc/wg.key listen-port 51820      wg set wg0 private-key /ext2/etc/wg.key
+ifconfig wg0 add 10.9.0.1/24                                   ifconfig wg0 add 10.9.0.2/24
+ifconfig wg0 add fd09::1/64                                    ifconfig wg0 add fd09::2/64
+wg set wg0 peer <key of one> allowed-ips 10.9.0.2/32,fd09::2/128
+wg set wg0 peer <key of two> allowed-ips 10.9.0.3/32,fd09::3/128
+echo 'forward on' > /net/ctl
+                                                               wg set wg0 peer <key of hub> endpoint 192.0.2.1:51820 \
+                                                                   persistent-keepalive 25 allowed-ips 10.9.0.0/24,fd09::/64
+```
+
+`wg setconf wg0 <file>` does the same from a file in the format of `wg-quick` and adds the interface if it is
+missing. It knows `PrivateKey`, `ListenPort`, `Address`, `MTU`, `DNS`, `PublicKey`,
+`PresharedKey`, `Endpoint`, `AllowedIPs` and `PersistentKeepalive`. Unlike in `wg-quick` a line with anything else is
+an error. `wg` or `wg show wg0` prints `/net/wgN/peers`. `wg genpsk` makes a preshared key. `echo 'wg del wg0' > /net/ctl`
+removes an interface. An endpoint can be a name for `wg`, which looks it up once.
+
+`wg` writes these commands to `/net/wgN/ctl`, besides `add`, `del`, `up`, `down`, `mtu` and `dns` of every interface:
+
+```
+private-key <key> | listen-port <port> | replace-peers         # together in one write if wanted
+peer <key> [remove] [preshared-key <key>] [endpoint <ip>:<port>] [persistent-keepalive <seconds>|off]
+           [allowed-ips <ip>/<bits>,...]                       # "+" before the list adds to the old one
+```
+
+- Only root can configure. Private and preshared keys are shown to nobody, root included: keep the files.
+- Keys come from `/dev/random`, which waits until the kernel has collected 256 bits, from the CPU's generator or the
+  timing of interrupts. No handshake begins before. Without a generator the boot CPU takes a timer interrupt every
+  millisecond until then, for 10 s at most, which gives a seed about a second after boot. WPA connections wait for it
+  as well, SMB mounts and Bluetooth LE pairing up to 3 s (`user/common/random.h`).
+- The clock may not go back between boots: a peer ignores initiations with an older time than it has seen. A machine
+  without a clock needs NTP outside the tunnel first.
+- The MTU is 1420 unless changed. The endpoint is reached without the tunnels, so `0.0.0.0/0` is a usable
+  allowed IP. For the same reason a tunnel inside another tunnel is not possible.
+- After 250 ms of work on handshakes within a second, only senders that prove their address with a cookie are
+  answered, up to 20 times a second each.
+- The ECN bits are not carried between the inner and outer header. Up to 256 KiB per peer wait for a handshake.
+- One thread does all packets and the encryption. The routing table is searched from its start for every packet, so
+  thousands of peers cost throughput.
+
+## 7. Tests
 
 `scripts/test.sh` covers one interface per architecture, USB ECM on all four USB controllers, RNDIS on xHCI, emulated NCM, ECM
 and RNDIS adapters on xHCI and EHCI, TFTP boot,
 and three cards on three networks. Routing was tested by hand with three guests (a - router - b): IPv4 and
 IPv6, a smaller MTU on the far link, and TCP transfers with up to 5 % lost, 2 % duplicated and 5 % reordered
 frames.
+
+`scripts/test-wireguard.cc` checks the cryptography against the vectors of the RFCs, and handshakes, replay window and
+cookies on the host (command in its header). `scripts/test-wireguard.py` runs a hub and two peers in QEMU, or with
+`--linux` two krnl guests and a Linux guest with the kernel and modules of that name:
+
+```sh
+make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage \
+    build/x86_64/user/ext2_{cat,ping,sync,tcpdump,ifconfig,wg,nettest}.elf
+python3 scripts/test-wireguard.py
+python3 scripts/test-wireguard.py --linux /boot/vmlinuz-<version> --modules /lib/modules/<version>
+```
+
+## Broadcom BCM5709 copper Ethernet
+
+The bnx2 driver discovers all BCM5709 copper ports at boot. It loads code
+into volatile memory on the NIC each time the controller resets. This does
+not flash the adapter. The firmware files come from linux-firmware (also
+available in Debian's firmware-bnx2 package).
+
+For a self-contained boot image, pass `BNX2_FIRMWARE_DIR=/path/to/bnx2` to
+make. Use a directory containing all three uncompressed files below. The
+build checks their SHA-256 digests and embeds them in net-srv so the ports
+can start before the root filesystem mounts. No download is performed.
+
+- `bnx2-mips-09-6.2.1b.fw`
+- `bnx2-rv2p-09-6.0.17.fw`
+- `bnx2-rv2p-09ax-6.0.17.fw` (A0 and A1 revisions)
+
+By default net-srv reads the MIPS file and the matching RV2P file from
+`/lib/firmware/bnx2/`. If the MIPS file is unavailable at boot, net-srv
+checks every 500 ms for up to 30 seconds while serving other interfaces.
+Use embedded firmware when the network is needed to mount the root.
+
+Check `ifconfig` and `dmesg | grep bnx2` after boot. If you install firmware
+later, run `echo scan > /dev/net/ctl` to retry discovery or use a PCI
+address from `lspci` to retry one port, e.g. `echo scan 03:00.0 > /dev/net/ctl`.

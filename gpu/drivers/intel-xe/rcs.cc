@@ -155,6 +155,8 @@ bool mtl_ctx_workarounds(Device& d, usr::Vec<Wa>& out) {
            out.push({T::RENDER_RING_BASE + T::RING_MI_MODE, 0, reg::masked_dis(T::TGL_NESTED_BB_EN), true});
 }
 
+constexpr uint32_t kCommonSliceChicken1 = 0x7010, kRhwoDisable = 1u << 14;
+
 // dg1_ctx_workarounds_init() + gen12_ctx_workarounds_init() (L/gt/intel_workarounds.c:715-791), emitted as one LRI
 // like intel_engine_emit_ctx_wa(); non-masked entries take the current (steered) value.
 bool ctx_workarounds(Device& d, usr::Vec<Wa>& out) {
@@ -164,22 +166,27 @@ bool ctx_workarounds(Device& d, usr::Vec<Wa>& out) {
             if (!out[i].masked) out[i].set |= wa_read(d, out[i].reg) & ~out[i].clr;
         return true;
     }
-    // Wa_1409142259 et al. enable, Wa_1409044764 disable.
+    // Wa_1409142259 et al. enable, Wa_1409044764 disable; the DG1-only parts are left out on integrated parts.
     return out.push({T::GEN11_COMMON_SLICE_CHICKEN3, 0,
                      reg::masked_en(T::GEN12_DISABLE_CPS_AWARE_COLOR_PIPE) |
-                         reg::masked_dis(T::DG1_FLOAT_POINT_BLEND_OPT_STRICT_MODE_EN),
+                         (d.igpu ? 0 : reg::masked_dis(T::DG1_FLOAT_POINT_BLEND_OPT_STRICT_MODE_EN)),
                      true}) &&
            out.push({T::GEN8_CS_CHICKEN1, 0,
                      reg::masked_field(T::GEN9_PREEMPT_GPGPU_LEVEL_MASK, T::GEN9_PREEMPT_GPGPU_THREAD_GROUP_LEVEL), true}) &&
            out.push({T::GEN12_FF_MODE2, ~0u, T::FF_MODE2_TDS_TIMER_128 | T::FF_MODE2_GS_TIMER_224, false}) && // Wa_16011163337
            out.push({T::GEN8_WM_CHICKEN2, 0, d.rd(T::GEN8_WM_CHICKEN2) | T::WAIT_ON_DEPTH_STALL_DONE_DISABLE, false}) &&
-           out.push({T::HIZ_CHICKEN, 0, reg::masked_en(T::DG1_HZ_READ_SUPPRESSION_OPTIMIZATION_DISABLE), true}); // Wa_22010493298
+           // RHWO off except during resolves; render_depth.cc changes other bits of the register only (TGL vol 14, "RHWO")
+           (!d.igpu || out.push({kCommonSliceChicken1, 0, reg::masked_en(kRhwoDisable), true})) &&
+           (d.igpu || out.push({T::HIZ_CHICKEN, 0, reg::masked_en(T::DG1_HZ_READ_SUPPRESSION_OPTIMIZATION_DISABLE), true})); // Wa_22010493298
 }
 
+// Gfx12.0: a depth flush needs the depth stall (DG1 and TGL vol 14, "PipeControl with Depth Flush enable can result in
+// hang"); ACM vol 14 has no such entry for Gfx12.5
 void emit_barrier(Engine& e) {
     ring_emit(e, T::GFX_OP_PIPE_CONTROL);
     ring_emit(e, T::PIPE_CONTROL_CS_STALL | T::PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH | T::PIPE_CONTROL_DEPTH_CACHE_FLUSH |
-                     T::PIPE_CONTROL_DC_FLUSH_ENABLE | T::PIPE_CONTROL_FLUSH_ENABLE);
+                     T::PIPE_CONTROL_DC_FLUSH_ENABLE | T::PIPE_CONTROL_FLUSH_ENABLE |
+                     (e.d->mtl ? 0 : T::PIPE_CONTROL_DEPTH_STALL));
     for (uint32_t i = 0; i < 4; ++i) ring_emit(e, 0);
 }
 

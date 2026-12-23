@@ -75,6 +75,15 @@ Opnd Isel::send(const Msg& d, Opnd msg, uint32_t mlen, uint32_t rlen, bool heade
     return r;
 }
 
+void Isel::send_data(const Msg& d, Opnd msg, uint32_t mlen, Opnd data, uint32_t ex_mlen) {
+    VInst v;
+    v.i.op = Op::kSend, v.i.exec = static_cast<uint8_t>(simd);
+    if (!set_msg(v.i, d, mlen, ex_mlen, 0, false, g)) fail(d.err ? d.err : "message length");
+    v.i.dst = null_reg();
+    v.i.src[0] = msg.r, v.vs[0] = msg.v, v.i.src[1] = data.r, v.vs[1] = data.v;
+    push(v);
+}
+
 Opnd Isel::resp(Opnd r, uint32_t comp, Type t) const {
     r.r = offset(retype(r.r, t), comp * wr * kGrfBytes);
     return r;
@@ -916,18 +925,22 @@ void Isel::tex(const S::Inst& x) {
     }
     const bool txf = op == S::Op::kTxf, txs = op == S::Op::kTxs, tg4 = op == S::Op::kTg4;
     constexpr uint32_t kIdentity = 4 | 5 << 3 | 6 << 6 | 7 << 9, kOnes = 1 | 1 << 3 | 1 << 6 | 1 << 9;
-    uint32_t swz = g.verx10 < 75 && !txs && op != S::Op::kLodq ? o.tex_swizzle[x.unit] : 0, gather = 0;
+    uint32_t swz = g.verx10 < 75 && !txs && op != S::Op::kLodq ? o.tex_swizzle[x.unit] & (0xfffu | CgOptions::kTexSwizzle) : 0, gather = 0;
     swz = swz ? swz & 0xfff : kIdentity;
     if (tg4) { // one channel of four texels
         if (!sh.shadow) gather = m.imm[x.src[1].index * 4 + S::swz_comp(x.src[1].swizzle, 0)] & 3;
         const uint32_t from = swz >> (3 * gather) & 7;
         swz = from >= 4 ? kIdentity : from ? kOnes : 0, gather = from & 3;
         if (from >= 4 && g.verx10 < 70 && (gather || int_texture(x.unit))) return fail("gather of other than the first channel of float textures");
+        if (from >= 4 && g.verx10 == 70 && (o.tex_swizzle[x.unit] & CgOptions::kGatherBlue)) { // R32G32 has no blue
+            if (gather == 2) swz = 0;
+            if (gather == 1) gather = 2;
+        }
     }
     SamplerMsg sm;
-    const bool gather_bt = tg4 && g.verx10 == 75;
+    const bool gather_bt = tg4 && g.verx10 >= 70 && g.verx10 < 80;
     if (gather_bt) p.gather_mask |= 1u << x.unit;
-    if (gather_bt && !sh.shadow && (o.tex_swizzle[x.unit] >> (12 + gather) & 1)) swz = kOnes;
+    if (gather_bt && g.verx10 == 75 && !sh.shadow && (o.tex_swizzle[x.unit] >> (12 + gather) & 1)) swz = kOnes;
     sm.bti = static_cast<uint8_t>((gather_bt ? kBtGather : kBtTex) + x.unit), sm.sampler = x.unit;
     const bool cube = x.target == S::TexTarget::kCube || x.target == S::TexTarget::kCubeArray ||
                       x.target == S::TexTarget::kShadowCube || x.target == S::TexTarget::kShadowCubeArray;

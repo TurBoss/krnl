@@ -72,6 +72,10 @@ public:
     void set_default_pin(const char* pin);
     void set_pair_callback(PairCompleteCb cb, void* ctx);
 
+    // Fills out with random bytes for a key exchange, false if there are none: then no pairing begins.
+    using RandomFn = bool (*)(void* ctx, uint8_t* out, size_t len);
+    void set_random(RandomFn fn, void* ctx) { random_ = fn, random_ctx_ = ctx; }
+
     // Persistent in-memory bond store
     const Bond* find_bond(const BdAddr& addr) const;
     const Bond* find_bond(const BdAddr& addr, bool is_le) const;
@@ -114,7 +118,6 @@ private:
         bool        got_master_id = false;
     };
 
-    void generate_random16(uint8_t out[16]);
     void fail_le(uint8_t reason, bool send_pdu);
 
     // Classic HCI security event handlers
@@ -134,7 +137,8 @@ private:
     uint8_t  default_pin_len_ = 4;
     Bond     bonds_[kMaxBonds]{};
     LeSession le_{};
-    uint64_t prng_state_ = 0x9E3779B97F4A7C15ULL;
+    RandomFn  random_ = nullptr;
+    void*     random_ctx_ = nullptr;
 };
 
 } // namespace bt

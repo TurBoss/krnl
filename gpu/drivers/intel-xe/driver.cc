@@ -1,4 +1,4 @@
-// Intel Xe-LP discrete (DG1) driver probe: MMIO and pcode checks, LMEM and GGTT setup, display and blitter bring-up
+// Intel Xe driver probe: platform by device ID, MMIO and pcode checks, LMEM or stolen and GGTT setup, display and engines
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,7 +6,7 @@
 #include "drivers/intel-common/render.h"
 #include "regs.h"
 #include "core/mem.h"
-#include "common/read_all.h"
+#include "common/cmdline.h"
 
 namespace fb {
 
@@ -18,10 +18,14 @@ constexpr uint64_t kDriverLmem = 32ull << 20;      // CPU-visible LMEM kept for 
 constexpr uint64_t kDriverGgtt = 16ull << 20;      // GGTT space kept for driver objects
 constexpr uint64_t kPoolAlign = kBigPage;
 
-// MTL: DSM is all the CPU-visible memory there is, the driver keeps a quarter of it
+// MTL: DSM is all the CPU-visible memory there is. The driver keeps a quarter of it, at least the 3D batch arena (16 MiB)
+// with its contexts, rings and shader heap, at most half
 uint64_t driver_lmem(const Device& d) {
     if (!d.mtl) return kDriverLmem;
-    const uint64_t q = (d.lmem_bar - d.lmem_lo) / 4 & ~(kBigPage - 1);
+    constexpr uint64_t kMin3d = 24ull << 20;
+    const uint64_t dsm = d.lmem_bar - d.lmem_lo, half = dsm / 2 & ~(kBigPage - 1);
+    uint64_t q = dsm / 4 & ~(kBigPage - 1);
+    if (q < kMin3d) q = kMin3d < half ? kMin3d : half;
     return q < kDriverLmem ? q : kDriverLmem;
 }
 
@@ -58,18 +62,6 @@ bool lmem_ready(Device& d) {
     d.log("lmem: GSC HECI2 FWSTS1 ", d.rd(reg::kDg1GscHeci2Base + reg::kHeciFwsts1), " FWSTS2 ",
           d.rd(reg::kDg1GscHeci2Base + reg::kHeciFwsts2));
     return d.fail("LMEM not initialized (GU_CNTL LMEM_INIT clear)");
-}
-
-bool cmdline_has(abi::IoRing& ring, const char* tag) {
-    usr::Vec<char> text;
-    if (!usr::read_all(ring, "/proc/cmdline", text)) return false;
-    const size_t len = usr::cstr_len(tag);
-    for (size_t i = 0; i + len < text.size(); ++i) {
-        if (__builtin_memcmp(text.data() + i, tag, len) != 0) continue;
-        const char prev = i ? text[i - 1] : ' ', next = text[i + len];
-        if ((prev == ' ' || prev == '\n') && (next == ' ' || next == '\n' || next == '\0')) return true;
-    }
-    return false;
 }
 
 // Adopt a UEFI GOP framebuffer placed in BAR2: find the GGTT mapping the firmware display plane scans out
@@ -133,12 +125,20 @@ bool pool_init(Device& d) {
         d.log("pool: firmware framebuffer bytes ", d.scanout.size);
         return true;
     }
-    const uint64_t cpu = d.lmem_bar - d.lmem_lo;
+    const uint64_t cpu = d.igpu ? d.lmem_end - d.region : d.lmem_bar - d.lmem_lo;
     uint64_t size = d.ggtt_size - 2 * kPage;
     if (cpu < size) size = cpu;
+    if (d.mtl) { // the GGTT is not the limit: only the driver's LMEM comes off the DSM
+        const uint64_t keep = driver_lmem(d), ggtt = d.ggtt_size - 2 * kPage - kDriverGgtt;
+        if (cpu <= keep + kPoolAlign) return d.fail("pool: stolen memory too small");
+        size = (cpu - keep < ggtt ? cpu - keep : ggtt) & ~(kPoolAlign - 1);
+        d.scanout = lmem_alloc(d, size, kPoolAlign, true);
+        if (!d.scanout || !ggtt_map(d, d.scanout, kPoolAlign)) return d.fail("pool: allocation failed");
+        return true;
+    }
     // The pool is GGTT-mapped page by page; keep it modest so boot stays fast (and under the 4 GiB GGTT window).
     if (d.bmg && size > (256ull << 20)) size = 256ull << 20;
-    const uint64_t keep = driver_lmem(d) + kDriverGgtt;
+    const uint64_t keep = driver_lmem(d) + (d.igpu ? 0 : kDriverGgtt); // integrated: the GGTT heap lies above the region
     if (size <= keep + kPoolAlign) return d.fail("pool: CPU-visible LMEM too small");
     size -= keep;
     size &= ~(kPoolAlign - 1);
@@ -150,20 +150,22 @@ bool pool_init(Device& d) {
 } // namespace
 } // namespace xe
 
-bool intel_xe_claims(uint16_t device) { return (device >= 0x4905u && device <= 0x4909u) || device == 0xE212u || device == 0xE223u; }
-
 FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     using namespace xe;
-    if (pinfo.vendor != abi::kPciVendIntel) return nullptr;
+    if (pinfo.vendor != abi::kPciVendIntel || !intel_xe_claims(pinfo.device)) return nullptr;
+    const PlatformInfo* plat = platform_for(pinfo.device); // none: Meteor Lake, told apart by GMD_ID
     Device* dp = gpu::make<Device>();
     if (!dp) return nullptr;
     Device& d = *dp;
     d.sys.init(&ring);
     d.devid = pinfo.device;
     d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
-    d.bmg = pinfo.device == 0xE212u || pinfo.device == 0xE223u;
-    d.mtl = mtl_device(pinfo.device);
+    d.plat = plat;
+    d.bmg = plat && plat->id == Platform::kBmg;
+    d.igpu = plat && !plat->lmem;
+    d.mtl = !plat;
     if (d.bmg) d.gfx = 2000, d.uc_mocs = 3;
+    if (d.igpu) d.uc_mocs = 3;
     if (!abi::pci_bar_va(pinfo, 0) || pinfo.bar[0].map_size < kRegBytes || !abi::pci_bar_va(pinfo, 2)) {
         d.log("probe: BAR0 address ", pinfo.bar[0].addr, " mapped ", pinfo.bar[0].map_size);
         d.log("probe: BAR2 address ", pinfo.bar[2].addr, " mapped ", pinfo.bar[2].map_size);
@@ -175,6 +177,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.lmem_cpu = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(pinfo, 2));
     d.lmem_bar = pinfo.bar[2].map_size;
     if (d.bmg) d.vf = (d.rd(reg::kVfCap) & reg::kVfCapVf) != 0;
+    d.log(d.mtl ? "mtl" : plat->name, ~0ull, ": probe");
     d.log("probe: device ", pinfo.device, " BAR2 bytes ", d.lmem_bar);
     d.log("probe: bar0 flags ", pinfo.bar[0].flags, " bar2 flags ", pinfo.bar[2].flags);
     if (d.bmg) d.log("probe: Battlemage GMD_ID ", d.rd(0x0d8c), d.vf ? " VF" : " PF");
@@ -187,12 +190,12 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             d.log("probe: MMIO not alive, FORCEWAKE_MT ", d.rd(reg::kForcewakeMt));
             return nullptr;
         }
-        if (!d.mtl && !pcode_wait_init(d, 10000)) {
+        if (!d.mtl && !d.igpu && !pcode_wait_init(d, 10000)) {
             d.log("probe: pcode uncore init not ready, mailbox ", d.rd(reg::kPcodeMailbox),
                   " status ", d.rd(reg::kPcodeDg1Status));
             return nullptr;
         }
-        if (!d.mtl && !lmem_ready(d)) return nullptr;
+        if (!d.mtl && !d.igpu && !lmem_ready(d)) return nullptr;
     }
     fw_init(d);
     if (d.mtl && !mtl_topology(d)) return nullptr;
@@ -203,18 +206,18 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     } else {
         d.log("probe: engines do not stop");
     }
-    if (d.mtl ? !mtl_mem_init(d) : !lmem_init(d)) return nullptr;
-    if (d.mtl) adopt_gop_fb(d, pinfo);
+    if (d.mtl ? !mtl_mem_init(d) : d.igpu ? !igpu_mem_init(d, pinfo, d.sys.ram_bytes()) : !lmem_init(d)) return nullptr;
+    if (d.mtl && usr::cmdline_has(ring, "intel_xe_gop=1")) adopt_gop_fb(d, pinfo); // keep the firmware plane instead of a modeset
     if (d.bmg) {
         adopt_gop_fb(d, pinfo);
         // Keeping the firmware console takes priority while the Xe2 display engine is not implemented: if the
         // boot framebuffer is on this device but could not be adopted, let gpu-srv keep its boot-fb instead.
-        if (!d.gop_fb && pinfo.fb_boot_off != ~0ull && !cmdline_has(ring, "intel_xe_bmg=1")) {
+        if (!d.gop_fb && pinfo.fb_boot_off != ~0ull && !usr::cmdline_has(ring, "intel_xe_bmg=1")) {
             d.log("probe: keeping the firmware framebuffer (use intel_xe_bmg=1 to force headless)");
             return nullptr;
         }
     }
-    if (!ggtt_init(d, kRegBytes - kGsmOffset) || !pool_init(d)) return nullptr;
+    if (!ggtt_init(d, d.igpu ? d.ggtt_size / kPage * 8 : kRegBytes - kGsmOffset) || !pool_init(d)) return nullptr;
 
     FbDev& b = d.base;
     b.name = "intel-xe";
@@ -222,7 +225,9 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     b.bpp = 32;
     b.pixels = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, d.scanout.lmem));
     b.vram_bytes = d.scanout.size;
-    set_info(d, d.mtl ? "mtl stolen " : d.bmg ? "bmg lmem " : "dg1 lmem ", (d.mtl ? d.lmem_size - d.lmem_lo : d.lmem_size) >> 20, " MiB");
+    set_info(d, d.mtl ? "mtl" : plat->name);
+    set_info(d, d.mtl ? " stolen " : d.igpu ? " region " : " lmem ",
+             (d.mtl ? d.lmem_size - d.lmem_lo : d.igpu ? d.lmem_end - d.region : d.lmem_size) >> 20, " MiB");
     set_info(d, " pool ", d.scanout.size >> 20, " MiB");
 
     if (!display_init(d)) {
@@ -232,7 +237,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     display_hook(d);
     set_info(d, " display ", b.width, "x");
     set_info(d, "", b.height);
-    if (d.gop_fb) set_info(d, " gop-fb");
+    if (d.gop_fb || d.fw_pipe >= 0) set_info(d, " gop-fb");
     if (!display_connected(d)) set_info(d, " no monitor");
     if (!gt_init(d)) {
         set_info(d, " gt failed: ");
@@ -248,8 +253,8 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         sysmem_hook(d);
         if (rcs_init(d)) {
             set_info(d, " rcs");
-            if (d.bmg || d.mtl) {
-                set_info(d, " 3d sw"); // Xe2 and Xe-LPG 3D pipeline state not implemented yet: gpu-srv software fallback
+            if (d.bmg) {
+                set_info(d, " 3d sw"); // Xe2 3D pipeline state not implemented yet: gpu-srv software fallback
             } else if (render_init(d) && rect_init(d)) {
                 render_hook(d);
                 color_hooks(d);

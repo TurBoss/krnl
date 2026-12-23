@@ -2,7 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// usage: genxml <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen75 | gen60]
+// usage: genxml <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen125 | gen75 | gen70 | gen60]
 
 #include <algorithm>
 #include <cctype>
@@ -70,6 +70,14 @@ const char* const kOnlyGfx6[] = {"3DSTATE_URB", "3DSTATE_BINDING_TABLE_POINTERS"
 
 // Dropped by Gfx8
 const char* const kBeforeGfx8[] = {"MI_LOAD_REGISTER_MEM", "3DSTATE_DEPTH_STENCIL_STATE_POINTERS", "DEPTH_STENCIL_STATE"};
+
+// Added by Gfx12.5 (CFE_STATE and COMPUTE_WALKER replace MEDIA_VFE_STATE and GPGPU_WALKER; the URB_ALLOC packets of
+// Gfx12 are required from Gfx12.5 on, ACM vol 2a 3DSTATE_URB_ALLOC_VS)
+const char* const kSinceGfx125[] = {"STATE_COMPUTE_MODE", "CFE_STATE", "COMPUTE_WALKER", "3DSTATE_MESH_CONTROL",
+    "3DSTATE_TASK_CONTROL", "3DSTATE_URB_ALLOC_VS", "3DSTATE_URB_ALLOC_HS", "3DSTATE_URB_ALLOC_DS", "3DSTATE_URB_ALLOC_GS",
+    "3DSTATE_URB_ALLOC_MESH", "3DSTATE_URB_ALLOC_TASK", "3DSTATE_BTD", "3DSTATE_CPSIZE_CONTROL_BUFFER",
+    "3DSTATE_VFG", "3DSTATE_3D_MODE", "3DSTATE_SLICE_TABLE_STATE_POINTERS", "3DPRIMITIVE_EXTENDED", "SLICE_HASH_TABLE",
+    "POSTSYNC_DATA", "CPS_STATE"};
 std::vector<std::string_view> selection(std::begin(kWhitelist), std::end(kWhitelist));
 
 [[noreturn]] void fail(const std::string& msg) { throw std::runtime_error(msg); }
@@ -375,6 +383,7 @@ struct Spec {
     std::vector<std::string> files;
     std::deque<Item> items;
     std::map<std::string, const Item*> byKind[4];
+    std::vector<std::string> notes;
 
     const Item* find(Kind k, const std::string& name) const {
         const auto& m = byKind[int(k)];
@@ -426,11 +435,32 @@ std::vector<Item> loadFile(const std::string& dir, const std::string& name, std:
     return own;
 }
 
+// Dword aligned multi-dword struct fields one bit wider than the struct (an inclusive end, COMPUTE_WALKER body
+// 1216:0) are clamped to the struct length, as Mesa packs struct fields with the struct's own length.
+void clampStructFields(Spec& spec, Item& it, Group& g) {
+    for (Elem& e : g.elems) {
+        if (e.group) {
+            clampStructFields(spec, it, *e.group);
+            continue;
+        }
+        Field& f = e.field;
+        const auto s = spec.byKind[int(Kind::Struct)].find(f.type);
+        if (s == spec.byKind[int(Kind::Struct)].end() || !s->second->length || f.start % 32) continue;
+        const uint32_t bits = *s->second->length * 32;
+        if (bits > 32 && f.end - f.start + 1 == bits + 1) {
+            spec.notes.push_back(std::format("{}: struct field {} bits {}..{} clamped to {} {} dwords", it.name, f.name,
+                                             f.start, f.end, f.type, bits / 32));
+            f.end = f.start + bits - 1;
+        }
+    }
+}
+
 Spec loadSpec(const std::string& dir, const std::string& file) {
     Spec spec;
     std::set<std::string> seen;
     for (Item& i : loadFile(dir, file, seen, spec, true)) spec.items.push_back(std::move(i));
     for (const Item& i : spec.items) spec.byKind[int(i.kind)].emplace(i.name, &i);
+    for (Item& i : spec.items) clampStructFields(spec, i, i.root);
     return spec;
 }
 
@@ -1038,24 +1068,33 @@ void write(const std::string& path, const std::string& s) {
 }
 
 struct Target {
-    const char *arg, *xml, *title, *ns, *decode_ns;
+    const char *arg, *xml, *title, *decodeTitle, *ns, *decode_ns;
+    std::vector<std::pair<const char* const*, const char* const*>> extra; // appended to kWhitelist in order
 };
+#define LIST(l) std::pair{std::begin(l), std::end(l)}
 const Target kTargets[] = {
-    {"gen120", "gen120.xml", "Intel Gen12 (DG1)", "fb::xe::gx", "xe_decode"},
-    {"gen75", "gen75.xml", "Intel Gen7.5 (Haswell)", "fb::gen6::gx75", "gen75_decode"},
-    {"gen60", "gen60.xml", "Intel Gen6 (Sandy Bridge)", "fb::gen6::gx60", "gen60_decode"},
+    {"gen120", "gen120.xml", "Intel Gen12 (DG1)", "Intel Gen12", "fb::xe::gx", "xe_decode", {}},
+    {"gen125", "gen125.xml", "Intel Gfx12.5 (DG2, Meteor Lake)", "Intel Gfx12.5 (DG2, Meteor Lake)", "fb::xe::gx125",
+     "xe125_decode", {LIST(kSinceGfx125)}},
+    {"gen75", "gen75.xml", "Intel Gen7.5 (Haswell)", "Intel Gen7.5 (Haswell)", "fb::gen6::gx75", "gen75_decode",
+     {LIST(kBeforeGfx8)}},
+    {"gen70", "gen70.xml", "Intel Gen7 (Ivy Bridge)", "Intel Gen7 (Ivy Bridge)", "fb::gen6::gx70", "gen70_decode",
+     {LIST(kBeforeGfx8)}},
+    {"gen60", "gen60.xml", "Intel Gen6 (Sandy Bridge)", "Intel Gen6 (Sandy Bridge)", "fb::gen6::gx60", "gen60_decode",
+     {LIST(kBeforeGfx8), LIST(kOnlyGfx6)}},
 };
+#undef LIST
 
 int main(int argc, char** argv) {
     const Target* t = argc == 4 ? &kTargets[0] : nullptr;
     for (const Target& k : kTargets)
         if (argc == 5 && std::string_view(argv[4]) == k.arg) t = &k;
     if (!t) {
-        std::fprintf(stderr, "usage: %s <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen75 | gen60]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <mesa-genxml-dir> <out-driver.h> <out-decode.h> [gen120 | gen125 | gen75 | gen70 | gen60]\n",
+                     argv[0]);
         return 2;
     }
-    if (t != kTargets) selection.insert(selection.end(), std::begin(kBeforeGfx8), std::end(kBeforeGfx8));
-    if (std::string_view(t->arg) == "gen60") selection.insert(selection.end(), std::begin(kOnlyGfx6), std::end(kOnlyGfx6));
+    for (const auto& [b, e] : t->extra) selection.insert(selection.end(), b, e);
     try {
         const std::string dir = argv[1];
         const Spec spec = loadSpec(dir, t->xml);
@@ -1074,7 +1113,7 @@ int main(int argc, char** argv) {
         write(argv[2], o);
 
         std::set<std::string> all(spec.files.begin(), spec.files.end());
-        std::string d = std::string("// ") + (t == kTargets ? "Intel Gen12" : t->title) + " genxml decode tables for host tests (generated from Mesa genxml)\n"
+        std::string d = std::string("// ") + t->decodeTitle + " genxml decode tables for host tests (generated from Mesa genxml)\n"
                         "// Copyright (C) 2026 René Rebe <rene@exactco.de>\n// SPDX-License-Identifier: GPL-2.0-only\n//\n";
         d += sources(spec, all, dir);
         d += "// Regenerate with gpu/drivers/intel-xe/gen/genxml.cc; do not edit.\n//\n" + lic;
@@ -1082,6 +1121,7 @@ int main(int argc, char** argv) {
              "\n} // namespace " + t->decode_ns + "\n";
         write(argv[3], d);
 
+        for (const auto& n : spec.notes) std::printf("genxml: note: %s\n", n.c_str());
         for (const auto& n : notes) std::printf("genxml: note: %s\n", n.c_str());
         for (const auto& n : dg.notes) std::printf("genxml: note: %s\n", n.c_str());
         size_t counts[4] = {};

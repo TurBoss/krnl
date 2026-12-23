@@ -118,6 +118,14 @@ struct Finder {
         usr::for_each_pci_row(p, [&](const usr::PciRow& r) {
             if (full()) return false;
             if (r.len < 27 || in_use(r.bdf)) return true;
+            if (r.vendor == abi::kPciVendHp && r.device == abi::kPciDevHpSmartArrayG6) {
+                if (!by_id) return true;
+                abi::PciDevInfo info{};
+                if (usr::pci_map(ring, r.bdf, &info) == 0 &&
+                    (info.owner_pid == pid || (!info.owner_pid && usr::pci_bind(ring, r.line, "blk-srv", pid) >= 0)))
+                    probe_ciss(ring, info, *out);
+                return true;
+            }
             const PciBlkDriverEntry* exact = nullptr;
             for (const PciBlkDriverEntry& e : kPciBlkDrivers) if (e.vendor == r.vendor && e.device == r.device) exact = &e;
             if (exact) {
@@ -145,6 +153,12 @@ bool probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
             else if (dev.kind == abi::kPlatformSdhci) (void)f.add(probe_sdhci_platform(ring, dev), kNoPci);
             else if (dev.kind == abi::kPlatformDwMmc) (void)f.add(probe_dw_mmc(ring, dev), kNoPci);
             else if (dev.kind == abi::kPlatformEspScsi) (void)f.add(scsi::probe_esp_platform(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformPdmEsp) (void)f.add(scsi::probe_pdm_esp(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformPerformaEsp) (void)f.add(scsi::probe_performa_esp(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformNextEsp) (void)f.add(scsi::probe_next_esp(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformM2Scsi) (void)f.add(scsi::probe_m2_scsi(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformX68kSpc) (void)f.add(scsi::probe_x68k_spc(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformF108Ata) (void)f.add(probe_f108_ata(ring, dev), kNoPci);
             return true;
         });
         // 0. Prefer a standalone isolated raw-block driver server (/dev/rawblk0) if present.

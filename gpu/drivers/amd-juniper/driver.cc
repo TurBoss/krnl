@@ -117,18 +117,18 @@ FbDev* probe_amd_juniper_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
     d.fb_bytes = static_cast<size_t>(bytes);
     juniper::attach_status(d, p);
     if (d.mmio && bar.map_size >= juniper::kFullHdBytes) {
-        d.force_modes = juniper::requested(ring, "juniper.1080=1");
-        if (d.force_modes || juniper::requested(ring, "juniper.edid=1")) {
+        d.force_modes = usr::cmdline_has(ring, "juniper.1080=1");
+        if (d.force_modes || usr::cmdline_has(ring, "juniper.edid=1")) {
             d.scanout_capacity = bar.map_size;
             juniper_display(d);
         }
     }
     juniper::attach_dma(d, ring, p.bar[0]);
     if (!d.hw_2d_accel) return &d;
-    d.native_boot = juniper::requested(ring, "juniper.native=1");
+    d.native_boot = usr::cmdline_has(ring, "juniper.native=1");
     if (d.native_boot) {
-        const bool full = juniper::requested(ring, "juniper.dpm=2");
-        if (full || juniper::requested(ring, "juniper.dpm=1")) d.power = juniper::start_power(d, full);
+        const bool full = usr::cmdline_has(ring, "juniper.dpm=2");
+        if (full || usr::cmdline_has(ring, "juniper.dpm=1")) d.power = juniper::start_power(d, full);
     }
     juniper::attach_graphics(d, bar);
     // Validate offscreen before allowing either GL interface to be selected.

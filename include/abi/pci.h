@@ -90,6 +90,8 @@ inline constexpr uint32_t kDevMapPciDmaKeep  = 16;
 // aux[0]=bdf, from its driver: lets the device do DMA. Only after a reset of the device, which an earlier driver or the firmware
 // may have left running with memory that is in use for something else now. Displays may do DMA from the start.
 inline constexpr uint32_t kDevMapPciDmaOn    = 17;
+// USB server: discover an unbound PCIe xHCI controller. Returns BDF + 1, zero while waiting.
+inline constexpr uint32_t kDevMapPciUsbScan = 21;
 
 // Where the INTx pin of a device ends. Bridges without routes for their bus pass the pins of their devices on.
 struct PciIrqRoute {
@@ -232,8 +234,13 @@ constexpr uint16_t kPciVendRendition = 0x1163u;
 constexpr uint16_t kPciDevRenditionV2x00 = 0x2000u; // Verite V2000, V2100, V2200
 constexpr uint16_t kPciVend3dlabs   = 0x3D3Du;
 constexpr uint16_t kPciVendHp       = 0x103Cu;
+constexpr uint16_t kPciDevHpSmartArrayG6 = 0x323Au;
 constexpr uint16_t kPciDevHpVisfx   = 0x1008u; // HP VISUALIZE-FX5/FX10
 constexpr uint16_t kPciVendDec      = 0x1011u; // Digital Equipment Corporation
+constexpr uint16_t kPciDevDec21040  = 0x0002u; // DECchip 21040 Tulip
+constexpr uint16_t kPciDevDec21140  = 0x0009u; // DECchip 21140 FasterNet
+constexpr uint16_t kPciDevDec21041  = 0x0014u; // DECchip 21041 Tulip Pass 3
+constexpr uint16_t kPciDevDec21142  = 0x0019u; // DECchip 21142/21143 FasterNet
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
 
 // IEEE 1394 OHCI FireWire Controller PCI Device IDs
@@ -271,6 +278,8 @@ constexpr uint16_t kPciDevVirtioInpModern  = 0x1052u;
 // Common QEMU / PC / PowerMac PCI Device IDs
 constexpr uint16_t kPciDevIntelE1000       = 0x100Eu;
 constexpr uint16_t kPciDevIntelE1000e      = 0x10D3u;
+constexpr uint16_t kPciDevIntel82576       = 0x10C9u;
+constexpr uint16_t kPciDevIntel82580       = 0x150Eu;
 constexpr uint16_t kPciDevIntel82579V      = 0x1503u;
 constexpr uint16_t kPciDevIntelE100        = 0x1229u; // Intel PRO/100 (82557/82558/82559, QEMU i82559b)
 constexpr uint16_t kPciDevIntelE100ER      = 0x1209u; // Intel 82559ER (QEMU i82559er)
@@ -388,6 +397,7 @@ constexpr uint16_t kPciDevRtl8167          = 0x8167u; // RTL8169SC/8110SC GbE
 constexpr uint16_t kPciDevRtl8125          = 0x8125u; // RTL8125 PCIe 2.5GbE
 constexpr uint16_t kPciDevRtl8126          = 0x8126u; // RTL8126 PCIe 5GbE
 constexpr uint16_t kPciDevRtl8127          = 0x8127u; // RTL8127 PCIe 10GbE
+constexpr uint16_t kPciDevBcm5709         = 0x1639u; // NetXtreme II copper
 constexpr uint16_t kPciDevBcm5714         = 0x1668u; // Broadcom NetXtreme BCM5714 Gigabit Ethernet
 constexpr uint16_t kPciDevBcm5714S        = 0x1669u; // Broadcom NetXtreme BCM5714S Gigabit Ethernet (SerDes)
 constexpr uint16_t kPciDevBcm5715         = 0x1678u; // Broadcom NetXtreme BCM5715 PCI-X Gigabit Ethernet
@@ -440,6 +450,26 @@ constexpr uint16_t kPciDevAtiRn50          = 0x515Eu; // ATI ES1000 / RN50 (RV10
 constexpr uint16_t kPciDevAtiM6Ly          = 0x4C59u; // ATI Radeon Mobility M6 (RV100 LY)
 constexpr uint16_t kPciDevAtiM6Lz          = 0x4C5Au; // ATI Radeon Mobility M6 (RV100 LZ)
 constexpr uint16_t kPciDevAtiRv200         = 0x5157u; // ATI Radeon 7500 (RV200 QW)
+constexpr uint16_t kPciDevAtiR200Bb          = 0x4242u; // ATI All-in-Wonder Radeon 8500 DV (R200 BB)
+constexpr uint16_t kPciDevAtiR200Qh          = 0x5148u; // ATI FireGL 8800 (R200 QH)
+constexpr uint16_t kPciDevAtiR200Ql          = 0x514Cu; // ATI Radeon 8500 / 8500 LE (R200 QL)
+constexpr uint16_t kPciDevAtiR200Qm          = 0x514Du; // ATI Radeon 9100 (R200 QM)
+constexpr uint16_t kPciDevAtiRv250If         = 0x4966u; // ATI Radeon 9000 (RV250 If)
+constexpr uint16_t kPciDevAtiRv250Ig         = 0x4967u; // ATI Radeon 9000 (RV250 Ig)
+constexpr uint16_t kPciDevAtiM9Ld            = 0x4C64u; // ATI Mobility FireGL 9000 (RV250 M9 Ld)
+constexpr uint16_t kPciDevAtiM9Lf            = 0x4C66u; // ATI Mobility Radeon 9000 (RV250 M9 Lf)
+constexpr uint16_t kPciDevAtiM9Lg            = 0x4C67u; // ATI Mobility Radeon 9000 (RV250 M9 Lg)
+constexpr uint16_t kPciDevAtiRv2805960       = 0x5960u; // ATI Radeon 9200 PRO / 9250 (RV280)
+constexpr uint16_t kPciDevAtiRv2805961       = 0x5961u; // ATI Radeon 9200 (RV280)
+constexpr uint16_t kPciDevAtiRv2805962       = 0x5962u; // ATI Radeon 9200 (RV280)
+constexpr uint16_t kPciDevAtiRv2805964       = 0x5964u; // ATI Radeon 9200 SE (RV280)
+constexpr uint16_t kPciDevAtiRv2805965       = 0x5965u; // ATI FireMV 2200 (RV280)
+constexpr uint16_t kPciDevAtiM9p5c61         = 0x5C61u; // ATI Mobility Radeon 9200 (RV280 M9+)
+constexpr uint16_t kPciDevAtiM9p5c63         = 0x5C63u; // ATI Mobility Radeon 9200 (RV280 M9+)
+constexpr uint16_t kPciDevAtiRs3005834       = 0x5834u; // ATI Radeon 9100 IGP (RS300)
+constexpr uint16_t kPciDevAtiRs3005835       = 0x5835u; // ATI Mobility Radeon 9100 IGP (RS300M)
+constexpr uint16_t kPciDevAtiRs3507834       = 0x7834u; // ATI Radeon 9100 PRO IGP (RS350)
+constexpr uint16_t kPciDevAtiRs3507835       = 0x7835u; // ATI Mobility Radeon 9000 IGP (RS350M)
 constexpr uint16_t kPciDevAmdNavi23       = 0x73FFu; // Radeon RX 6600 series (gfx1032)
 constexpr uint16_t kPciDevAmdRaphael      = 0x164Eu; // Ryzen 7000 iGPU (gfx1036)
 constexpr uint16_t kPciDevAmdNavi33       = 0x7480u; // Radeon RX 7600 series (gfx1102)
@@ -581,6 +611,8 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
         switch (device) {
             case kPciDevIntelE1000:     return "intel-e1000";
             case kPciDevIntelE1000e:    return "intel-e1000e";
+            case kPciDevIntel82576:     return "intel-82576";
+            case kPciDevIntel82580:     return "intel-82580";
             case kPciDevIntel82579V:    return "intel-82579v";
             case kPciDevIntelI440FX:    return "i440fx-host";
             case kPciDevIntelPiix3Isa:  return "piix3-isa";
@@ -714,6 +746,7 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
     }
     if (vendor == kPciVendBroadcom) {
         switch (device) {
+            case kPciDevBcm5709:      return "bcm5709";
             case kPciDevBcm5714:
             case kPciDevBcm5714S:
             case kPciDevBcm5715:
@@ -827,6 +860,26 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDevAtiM6Ly:
             case kPciDevAtiM6Lz:         return "ati-radeon-m6";
             case kPciDevAtiRv200:        return "ati-radeon-rv200";
+            case kPciDevAtiR200Bb:
+            case kPciDevAtiR200Qh:
+            case kPciDevAtiR200Ql:
+            case kPciDevAtiR200Qm:       return "ati-radeon-r200";
+            case kPciDevAtiRv250If:
+            case kPciDevAtiRv250Ig:      return "ati-radeon-rv250";
+            case kPciDevAtiM9Ld:
+            case kPciDevAtiM9Lf:
+            case kPciDevAtiM9Lg:         return "ati-radeon-m9";
+            case kPciDevAtiRv2805960:
+            case kPciDevAtiRv2805961:
+            case kPciDevAtiRv2805962:
+            case kPciDevAtiRv2805964:
+            case kPciDevAtiRv2805965:    return "ati-radeon-rv280";
+            case kPciDevAtiM9p5c61:
+            case kPciDevAtiM9p5c63:      return "ati-radeon-m9plus";
+            case kPciDevAtiRs3005834:
+            case kPciDevAtiRs3005835:    return "ati-radeon-rs300";
+            case kPciDevAtiRs3507834:
+            case kPciDevAtiRs3507835:    return "ati-radeon-rs350";
             case kPciDevAmdR600:         return "amd-r600";
             case kPciDevAmdRv610:
             case kPciDevAmdRv610Pro:     return "amd-rv610";

@@ -6,7 +6,7 @@
 
 #include "common/klog.h"
 #include "common/pci_client.h"
-#include "common/read_all.h"
+#include "common/cmdline.h"
 #include "drivers/powervr-pcx/mmio.h"
 #include "drivers/powervr-pcx/pcx_internal.h"
 
@@ -32,15 +32,7 @@ uint32_t hex(const char* s, int n) {
 
 // powervr_pcx=0 / =1 on the kernel command line, -1 without
 int cmdline_choice(abi::IoRing& ring) {
-    usr::Vec<char> text;
-    if (!usr::read_all(ring, "/proc/cmdline", text)) return -1;
-    static constexpr char kKey[] = "powervr_pcx=";
-    const size_t len = sizeof(kKey) - 1;
-    for (size_t i = 0; i + len < text.size(); ++i) {
-        if (__builtin_memcmp(text.data() + i, kKey, len) || (i && text[i - 1] != ' ' && text[i - 1] != '\n')) continue;
-        return text[i + len] == '1' ? 1 : text[i + len] == '0' ? 0 : -1;
-    }
-    return -1;
+    return usr::cmdline_has(ring, "powervr_pcx=1") ? 1 : usr::cmdline_has(ring, "powervr_pcx=0") ? 0 : -1;
 }
 
 void log(PcxDev* d, const char* a, const char* b = "") {

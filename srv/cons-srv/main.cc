@@ -192,6 +192,26 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c, ByteQueue* rx_stage = n
             pull();
         }
         if (rr0 != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 6) = static_cast<uint8_t>(c);
+    } else if (dev.kind == abi::kConsoleZ8530Stride2) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return;
+        uint8_t rr0 = 0;
+        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
+            rr0 = *reinterpret_cast<volatile uint8_t*>(base + 0);
+            if ((rr0 & 0x04u) != 0 || rr0 == 0xFFu) break;
+            pull();
+        }
+        if (rr0 != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 2) = static_cast<uint8_t>(c);
+    } else if (dev.kind == abi::kConsoleZ8530Stride4) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return;
+        uint8_t rr0 = 0;
+        for (uint32_t s = 0; s < kTxSpinLimit; ++s) {
+            rr0 = *reinterpret_cast<volatile uint8_t*>(base + 0);
+            if ((rr0 & 0x04u) != 0 || rr0 == 0xFFu) break;
+            pull();
+        }
+        if (rr0 != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base + 4) = static_cast<uint8_t>(c);
     } else if (dev.kind == abi::kConsole16550Stride256) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         if (base == 0) return;
@@ -234,8 +254,15 @@ bool g_com1_absent = false;
 
 void hw_write(const abi::ConsoleDevInfo& dev, const char* s, size_t len, ByteQueue* rx_stage = nullptr) {
     if ((dev.kind == 0 || g_com1_absent) && g_klog_fd >= 0 && g_cons_ring && len > 0) {
-        (void)usr::ring_call(*g_cons_ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_klog_fd),
-                                                         reinterpret_cast<uintptr_t>(s), len, 0, 29));
+        // /dev/klog accepts only a bufferful at a time, even for a single TTY write.
+        while (len) {
+            const auto sqe = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(g_klog_fd),
+                                           reinterpret_cast<uintptr_t>(s), len, 0, 29);
+            const int32_t n = usr::ring_call(*g_cons_ring, sqe);
+            if (n <= 0 || static_cast<size_t>(n) > len) break;
+            s += n;
+            len -= static_cast<size_t>(n);
+        }
         return;
     }
     for (size_t i = 0; i < len; ++i) {
@@ -275,6 +302,22 @@ bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
         const uint8_t rr0 = *reinterpret_cast<volatile uint8_t*>(base + 4);
         if (rr0 != 0xFFu && (rr0 & 0x01u) != 0) {
             *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 6));
+            return true;
+        }
+    } else if (dev.kind == abi::kConsoleZ8530Stride2) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return false;
+        const uint8_t rr0 = *reinterpret_cast<volatile uint8_t*>(base + 0);
+        if (rr0 != 0xFFu && (rr0 & 0x01u) != 0) {
+            *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 2));
+            return true;
+        }
+    } else if (dev.kind == abi::kConsoleZ8530Stride4) {
+        const auto base = static_cast<uintptr_t>(dev.mmio_va);
+        if (base == 0) return false;
+        const uint8_t rr0 = *reinterpret_cast<volatile uint8_t*>(base + 0);
+        if (rr0 != 0xFFu && (rr0 & 0x01u) != 0) {
+            *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base + 4));
             return true;
         }
     } else if (dev.kind == abi::kConsole16550Stride256) {

@@ -522,6 +522,10 @@ FbDev* probe_bcm_vc4(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sunxi_de2(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_rk_vop(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sun_ffb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_pdm_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_valkyrie_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_next_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
+FbDev* probe_x68k_fb(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sgi_vpro(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_sgi_impact(abi::IoRing& ring, const abi::PlatformDevInfo& dev);
 FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
@@ -558,6 +562,8 @@ FbDev* probe_intel_poulsbo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_intel_gen6_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 bool intel_gen6_claims(uint16_t device); // device IDs probe_intel_gen6_pci takes
+FbDev* probe_intel_gen8_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+bool intel_gen8_claims(uint16_t device); // device IDs probe_intel_gen8_pci takes
 FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 bool intel_xe_claims(uint16_t device); // device IDs probe_intel_xe_pci takes
 FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);

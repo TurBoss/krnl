@@ -295,7 +295,7 @@ enum class FdKind : uint8_t {
     kDevKlog     = 19,// Virtual /dev/klog (kernel ring buffer log)
     kDevRtc      = 20,// Virtual /dev/rtc (platform wall-clock RTC, read/write epoch)
     kSocket      = 21,// Bidirectional local stream socket (service_idx=in_pipe, server_fid=out_pipe)
-    kDevUrandom  = 22,// Virtual /dev/urandom (kernel xoshiro256** CSPRNG)
+    kDevUrandom  = 22,// Virtual /dev/urandom (kernel ChaCha20 CSPRNG, never waits)
     kDevPci      = 23,// Virtual /dev/pci (platform-independent PCI bus enumeration)
     kDevAcpi     = 24,// Virtual /dev/acpi (ACPI MADT/IOAPIC/MCFG ECAM hardware summary)
     kDevNull     = 25,// Virtual /dev/null (discards writes, EOF on read)
@@ -321,6 +321,7 @@ enum class FdKind : uint8_t {
     kDevBusAttr    = 48, // Virtual /dev/bus/<bus>/<dev>/<attr> sysfs attribute file
     kDevDtProp     = 49, // Virtual /dev/dt/.../<prop> raw FDT property file
     kProcSwaps     = 50, // Virtual /proc/swaps (active swap area stats)
+    kDevRandom     = 51, // Virtual /dev/random (like /dev/urandom, but waits for a seed that cannot be guessed)
 };
 
 struct PciDevice {
@@ -342,6 +343,7 @@ struct PciDevice {
     uint8_t  msi_cap;
     uint8_t  msix_cap;
     uint8_t  msi_enabled;
+    bool     usb_hotplug; // configure interrupts after restoring the controller BAR
     bool     intx_status; // PCI 2.3: tells whether it interrupts and can be told not to
     uint8_t  hdr_type;
     uint8_t  pcie_cap;
@@ -1065,8 +1067,8 @@ bool alloc_msi(hal::MsiRoute* out);
 void msi_set_masked(IrqLine& line, bool masked);
 void msi_record(const PciDevice& d, uint32_t irq, MsiMask kind, uint16_t reg, volatile uint32_t* msix_ctrl);
 bool pci_configure_msi(PciDevice& d);
+void pci_release_usb_msi(PciDevice& d, Task& owner);
 void pci_assign_unset_bar0(PciDevice& d);
-void enumerate_pci_bus_num(uint8_t bus, int32_t parent);
 bool pci_range_busy(void* ctx, uint32_t bar, uint64_t base, uint64_t size);
 void fmt_size(kern::String& out, uint64_t bytes);
 void pci_log_links();
@@ -1087,6 +1089,7 @@ void pci_assign_bars();
 void pci_log_host();
 void pci_log_devices();
 void enumerate_pci_bus();
+int32_t pci_scan_usb();
 void enumerate_device_tree();
 uint32_t cap_mint_obj(uint32_t issuer_pid, uint64_t tag, uint32_t rights);
 void cap_retain(uint32_t cap_id);
@@ -1508,6 +1511,10 @@ void msi_check_storm(uint32_t irq, IrqLine& line);
 void msi_log_storm(uint32_t irq, IrqLine& line);
 bool irq_wake_claims(uint32_t irq, hal::CpuId cpu);
 void on_irq(hal::IrqId irq);
+void random_event(uint32_t source);
+bool random_seeded(); // takes no lock
+bool random_ready();
+void random_bytes(uint8_t* out, size_t n);
 hal::PhysAddr pmm_alloc_pt_page();
 void pmm_free_pt_page(hal::PhysAddr pa);
 const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name);

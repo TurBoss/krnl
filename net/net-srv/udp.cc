@@ -20,6 +20,18 @@ bool port_used(uint16_t port, const Ip& ip, const Udp* except) {
     return false;
 }
 
+// The data is behind the header at `d`, which is filled in.
+bool output_at(const Hop& hop, const Ip& dst, uint16_t sport, uint16_t dport, uint8_t* d, size_t len, uint8_t ttl) {
+    wr_be16(d, sport);
+    wr_be16(d + 2, dport);
+    wr_be16(d + 4, static_cast<uint16_t>(kHdr + len));
+    d[6] = d[7] = 0;
+    uint16_t sum = csum_end(csum_add(csum_pseudo(hop.src, dst, kProtoUdp, kHdr + len), d, kHdr + len));
+    if (!sum) sum = 0xFFFFu; // zero would mean "no checksum"
+    csum_store(d + 6, sum);
+    return ip_output_at(hop, dst, kProtoUdp, d, kHdr + len, ttl, false);
+}
+
 bool output(const Hop& hop, const Ip& dst, uint16_t sport, uint16_t dport, const void* data, size_t len, uint8_t ttl) {
     const bool v4 = dst.v4();
     const size_t ip_hl = v4 ? 20u : 40u;
@@ -51,14 +63,7 @@ bool output(const Hop& hop, const Ip& dst, uint16_t sport, uint16_t dport, const
     }
     uint8_t* d = tx_l4(v4);
     copy_bytes(d + kHdr, data, len);
-    wr_be16(d, sport);
-    wr_be16(d + 2, dport);
-    wr_be16(d + 4, static_cast<uint16_t>(kHdr + len));
-    d[6] = d[7] = 0;
-    uint16_t sum = csum_end(csum_add(csum_pseudo(hop.src, dst, kProtoUdp, kHdr + len), d, kHdr + len));
-    if (!sum) sum = 0xFFFFu; // zero would mean "no checksum"
-    csum_store(d + 6, sum);
-    return ip_output(hop, dst, kProtoUdp, kHdr + len, ttl);
+    return output_at(hop, dst, sport, dport, d, len, ttl);
 }
 
 void deliver(Udp* u, const Rx& rx, uint16_t sport, const uint8_t* data, size_t len) {
@@ -129,6 +134,14 @@ int32_t udp_send(Udp* u, const Ip& dst, uint16_t port, const void* data, size_t 
     return output(hop, dst, u->lport, port, data, len, dst.multicast() ? 1 : 64) ? static_cast<int32_t>(len) : abi::kErrReset;
 }
 
+int32_t udp_send_in_place(Udp* u, const Ip& src, const Ip& dst, uint16_t port, Iface* ifc, uint8_t* data, size_t len) {
+    Hop hop;
+    if (!port || len > 65535u - 48u) return abi::kErrInval;
+    if (!route_find(dst, src, ifc, &hop, false) || link_broadcast(hop.ifc, dst)) return abi::kErrReset;
+    ++u->tx;
+    return output_at(hop, dst, u->lport, port, data - kHdr, len, 64) ? static_cast<int32_t>(len) : abi::kErrReset;
+}
+
 void udp_raw(Iface* ifc, const Ip& src, uint16_t sport, const Ip& dst, uint16_t dport, const void* data, size_t len) {
     Hop hop;
     if (dst.broadcast() || !route_find(dst, src, ifc, &hop)) hop = Hop{ifc, dst, src};
@@ -150,14 +163,14 @@ void udp_input(const Rx& rx, const uint8_t* d, size_t len) {
     if (ulen < kHdr || ulen > len) return;
     const bool summed = d[6] || d[7];
     if (!summed && !rx.src.v4()) return;
-    if (summed && rx.ifc->nic && !rx.csum_ok && csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoUdp, ulen), d, ulen))) return;
+    if (summed && !rx.ifc->loopback() && !rx.csum_ok && csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoUdp, ulen), d, ulen))) return;
     const uint16_t sport = rd_be16(d), dport = rd_be16(d + 2);
     Udp* best = nullptr;
     int score = -1;
     bool found = false;
     for (size_t i = 0; i < g_socks.size(); ++i) {
         Udp* u = g_socks[i];
-        if (u->lport != dport || (u->ifc && rx.ifc->nic && u->ifc != rx.ifc)) continue;
+        if (u->lport != dport || (u->ifc && !rx.ifc->loopback() && u->ifc != rx.ifc)) continue;
         if (u->connected && (u->rport != sport || !(u->remote == rx.src))) continue;
         if (rx.group) { // every listener gets a copy
             if (u->local.any() || iface_of(u->local) == rx.ifc) found = true, deliver(u, rx, sport, d + kHdr, ulen - kHdr);

@@ -33,6 +33,7 @@ inline constexpr uint32_t kTagGetMinClockRate = 0x00030007u;
 inline constexpr uint32_t kTagGetMaxTemp      = 0x0003000Au;
 inline constexpr uint32_t kTagGetEdidBlock    = 0x00030020u;
 inline constexpr uint32_t kTagNotifyXhciReset = 0x00030058u;
+inline constexpr uint32_t kTagSetClockState   = 0x00038001u;
 inline constexpr uint32_t kTagSetClockRate    = 0x00038002u;
 inline constexpr uint32_t kTagAllocFb         = 0x00040001u;
 inline constexpr uint32_t kTagGetPitch        = 0x00040008u;
