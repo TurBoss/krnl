@@ -316,30 +316,35 @@ bool direct_io(const Disk& d, bool write, uint64_t sec, const abi::IpcMsg& msg, 
     if (!pins) return false;
     const uint32_t most = dev->max_dma_bytes & ~(ss - 1u);
     if (most == 0) return false;
+    // A driver takes as many segments as max_dma_bytes has pages; data that starts within a page has one more.
+    const size_t max_segs = most <= kPageBytes ? 1u : most / kPageBytes < kMaxSgSegs ? most / kPageBytes : kMaxSgSegs;
     d.written |= write;
     blk::SgSeg segs[kMaxSgSegs]{};
     size_t n = 0;
     uint32_t held = 0; // bytes in segs
-    *ok = true;
-    for (uint32_t off = msg.shm_offset, left = bytes, take; left && *ok; off += take, left -= take) {
-        const uint32_t in_page = off % kPageBytes;
-        take = kPageBytes - in_page < left ? kPageBytes - in_page : left;
-        if (take > most - held) take = most - held;
-        const uint64_t pa = pins->pa[off / kPageBytes] + in_page;
-        if (dev->dma32 && pa + take > blk::kDma32) return false;
-        if (n && segs[n - 1u].phys_addr + segs[n - 1u].byte_len == pa) segs[n - 1u].byte_len += take;
-        else {
-            if (n >= kMaxSgSegs) return false;
-            segs[n++] = blk::SgSeg{pa, take};
-        }
-        held += take;
-        if (held < most && take < left) continue;
+    auto submit = [&] {
         mb();
         *ok = dev->io_direct_sg(dev, g_ring, write, sec, segs, n);
         mb();
         sec += held / ss;
         n = held = 0;
+        return *ok;
+    };
+    *ok = true;
+    for (uint32_t off = msg.shm_offset, left = bytes, take; left; off += take, left -= take) {
+        if (held == most && !submit()) break;
+        const uint32_t in_page = off % kPageBytes;
+        take = kPageBytes - in_page < left ? kPageBytes - in_page : left;
+        if (take > most - held) take = most - held;
+        const uint64_t pa = pins->pa[off / kPageBytes] + in_page;
+        if (dev->dma32 && pa + take > blk::kDma32) return false;
+        const bool joins = n && segs[n - 1u].phys_addr + segs[n - 1u].byte_len == pa;
+        if (!joins && n == max_segs && !submit()) break;
+        if (joins) segs[n - 1u].byte_len += take;
+        else segs[n++] = blk::SgSeg{pa, take};
+        held += take;
     }
+    if (*ok && held) submit();
     if (!*ok) g_shm.entry(msg.shm_id)->owner = msg.client_id; // the disk may still write there
     else if (bytes > ss) ++g_dma_multi;
     return true;

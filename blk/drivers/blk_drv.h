@@ -59,7 +59,7 @@ struct BlkDev {
     uint32_t ahci_port = 0; // bit for this socket, zero for non-AHCI devices
     uint32_t usb_id = 0;  // device of the USB service, which can be unplugged
     uint32_t sector_size = 512u;    // native logical sector size (512, 2048, or 4096 bytes)
-    uint32_t max_dma_bytes = 4096u;
+    uint32_t max_dma_bytes = 4096u; // of a command, in up to one segment per 4 KiB of it
     uint32_t max_copy_bytes = 512u; // largest read_sector/write_sector, a multiple of sector_size
     uint64_t sectors = 0;           // logical sectors, zero if unknown
     bool     dma32 = false;         // io_direct_* takes addresses below 4 GiB only

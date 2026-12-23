@@ -462,7 +462,7 @@ bool ahci_attach(abi::IoRing& ring, AhciDev& d, bool active, bool is_atapi) {
     }
     if (active) ahci_identify(d, ring);
     d.base.name = "ahci-sata";
-    d.base.max_dma_bytes = 65536u;
+    d.base.max_dma_bytes = kAhciMaxPrdt * 4096u;
     d.base.read_sector = ahci_read_sector;
     d.base.write_sector = ahci_write_sector;
     d.started = active;
