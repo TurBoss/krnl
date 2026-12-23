@@ -23,6 +23,8 @@ struct Config {
     uint64_t bar1;
     std::vector<uint32_t> top;      // device info table words
     uint32_t pbdmas;                // PBDMA enable bits that stick
+    std::vector<uint8_t> tpcs = {2}; // TPCs per GPC
+    uint32_t rops = 2;
 };
 
 // envytools gf100_vm.xml: PDE LPT in the low word (aperture 1:0, address >> 12 in 31:4), SPT in the high word
@@ -143,6 +145,28 @@ public:
     void mmio_wr(uint32_t r, uint32_t v);
     void pump();
 
+    // PGRAPH model (gr_sim.h)
+    struct Falcon {
+        std::vector<uint32_t> imem, dmem;
+        uint32_t ipos = 0, dpos = 0, tag = 0;
+        bool started = false;
+    };
+    struct GrWrite {
+        uint32_t reg, val, phase;
+    };
+    Falcon fecs, gpccs;
+    uint32_t gr_phase = 0; // 0 init, 1 ctxsw running, 2 context bound, 3 golden saved
+    uint32_t ctx_size = 0x30000, fecs_status = 0;
+    uint32_t uc_caps = 0x60 | 0x40 << 9;
+    uint64_t bound_inst = 0;
+    std::vector<GrWrite> gr_log;                     // PGRAPH register writes
+    std::vector<std::pair<uint32_t, uint32_t>> bundles, methods;
+    std::vector<uint32_t> fecs_cmds;
+    bool gr_rd(uint32_t r, uint32_t& v);
+    bool gr_wr(uint32_t r, uint32_t v);
+    uint32_t ppc_nr() const { return cfg.chipset == 0xf0 || cfg.chipset == 0xf1 ? 2 : 1; }
+    bool gr_class(uint32_t c) const;
+
 private:
     struct Subc {
         uint32_t cls = 0;
@@ -179,6 +203,7 @@ inline uint64_t bl_offset(uint64_t x, uint64_t y, uint64_t z, uint32_t width_byt
 }
 
 inline uint32_t Gpu::mmio_rd(uint32_t r) {
+    if (uint32_t v; gr_rd(r, v)) return v;
     if (r >= 0x700000 && r < 0x800000) return rd32((uint64_t(pramin_base) << 16) + (r - 0x700000));
     switch (r) {
     case 0x000000: return cfg.chipset << 20 | 0x000000a1;
@@ -214,6 +239,7 @@ inline uint32_t Gpu::mmio_rd(uint32_t r) {
 }
 
 inline void Gpu::mmio_wr(uint32_t r, uint32_t v) {
+    if (gr_wr(r, v)) return;
     if (r >= 0x700000 && r < 0x800000) return wr32((uint64_t(pramin_base) << 16) + (r - 0x700000), v);
     switch (r) {
     case 0x001700: pramin_base = v; return;
@@ -313,6 +339,7 @@ inline void Gpu::run_chan(uint32_t chid) {
 inline void Gpu::method(uint32_t chid, uint64_t inst, uint32_t subc, uint32_t mthd, uint32_t data) {
     Subc& s = chan_state[chid].subc[subc];
     if (mthd < 0x100) return host_method(chid, inst, s, mthd, data);
+    if (gr_class(s.cls)) return error("no model of GR method " + hex(mthd));
     if (s.cls != 0xa0b5) return error("method " + hex(mthd) + " on subchannel without object");
     const ClassMethod* cm = copy.find(mthd);
     if (!cm) return error("cla0b5 has no method " + hex(mthd));
@@ -322,7 +349,7 @@ inline void Gpu::method(uint32_t chid, uint64_t inst, uint32_t subc, uint32_t mt
     if (mthd == copy.value("NVA0B5_LAUNCH_DMA")) ce_launch(inst, s, data);
 }
 
-inline void Gpu::host_method(uint32_t, uint64_t inst, Subc& s, uint32_t mthd, uint32_t data) {
+inline void Gpu::host_method(uint32_t chid, uint64_t inst, Subc& s, uint32_t mthd, uint32_t data) {
     const ClassMethod* cm = host.find(mthd);
     if (!cm) return error("cla06f has no method " + hex(mthd));
     if (data & ~cm->fields) error(cm->name + ": bits " + hex(data & ~cm->fields) + " outside its fields");
@@ -330,7 +357,8 @@ inline void Gpu::host_method(uint32_t, uint64_t inst, Subc& s, uint32_t mthd, ui
     s.m[mthd] = data;
     if (mthd == host.value("NVA06F_SET_OBJECT")) {
         s.cls = data & 0xffff;
-        if (s.cls != 0xa0b5) error("unexpected class " + hex(s.cls));
+        const bool gr_chan = (reg(0x800004 + chid * 8) >> 16 & 0xf) == 0;
+        if (gr_chan ? !gr_class(s.cls) : s.cls != 0xa0b5) error("unexpected class " + hex(s.cls));
         if (data >> 16 & 0x1f) error("SET_OBJECT engine not 0");
         return;
     }
@@ -437,3 +465,5 @@ inline void Gpu::ce_launch(uint64_t inst, Subc& s, uint32_t f) {
 }
 
 } // namespace sim
+
+#include "gr_sim.h"

@@ -86,6 +86,7 @@ FbDev* probe_nv_kepler_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.engines.clear();
     d.chans.clear();
     d.ce_chan = -1;
+    d.gr.chan = -1;
     d.mmio = mmio;
     d.pramin = Pramin(d.mmio);
     d.ops = &kOpsGk104;
@@ -114,6 +115,9 @@ FbDev* probe_nv_kepler_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (bring_up(d)) {
         ce_hook(d);
         d.status = b.hw_info = "ok";
+        // 3D needs the run-time ctxsw microcode and tables; 2D on the copy engine works without them.
+        if (gr_init_files(d, ring)) d.status = b.hw_info = "ok, gr";
+        else b.hw_info = d.status;
     } else {
         b.hw_info = d.status;
     }

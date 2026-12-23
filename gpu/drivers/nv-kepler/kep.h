@@ -5,7 +5,9 @@
 #pragma once
 
 #include "drivers/nv-common/gpu.h"
+#include "drivers/nv-common/gr_gf100.h"
 #include "drivers/nv-common/pushbuf.h"
+#include "drivers/nv-kepler/grfw.h"
 #include "core/vec.h"
 
 namespace fb::kep {
@@ -65,6 +67,15 @@ struct Chan {
     uint32_t work_count = 0; // GpuWork::count: changes with every push, not with fences
 };
 
+struct Gr {
+    nv::gf100::GrTopo topo;
+    GrFw fw;
+    uint32_t ctx_size = 0, zcull_size = 0, pm_size = 0;
+    Mem mmu_wr, mmu_rd, pagepool, bundle_cb, attrib_cb, ctx, golden, mmio_list;
+    uint32_t mmio_pairs = 0;
+    int32_t chan = -1; // channel of the GR engine
+};
+
 struct Device : nv::Gpu {
     const Chip* chip = nullptr;
     Mem vm_pd, bar_inst, bar_pd, userd;
@@ -73,6 +84,8 @@ struct Device : nv::Gpu {
     gpu::Vec<Engine> engines;
     gpu::Vec<Chan> chans;
     int32_t ce_chan = -1; // channel of the copy engine used for 2D
+    FwLoader fw_loader;
+    Gr gr;
 };
 
 inline Device& dev(FbDev* self) { return static_cast<Device&>(*reinterpret_cast<nv::Gpu*>(self)); }
@@ -107,6 +120,14 @@ uint32_t fence_value(Ring& r);
 void chan_lost(Ring& r);
 
 using Pb = nv::Pb<Ring>;
+
+// gr.cc: PGRAPH with run-time microcode and tables, the golden context and the GR channel with its objects
+bool gr_init(Device& d);
+// gr_init with d.fw_loader reading the firmware directories (grload.cc).
+bool gr_init_files(Device& d, abi::IoRing& ring);
+void gr_poll_errors(Device& d);
+// Subchannels of the GR channel.
+inline constexpr uint32_t kSubc3d = 0, kSubcCompute = 1, kSubcI2m = 2, kSubc2d = 3;
 
 // ce.cc
 bool ce_init(Device& d);

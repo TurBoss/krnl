@@ -8,7 +8,7 @@ mkdir -p $O
 . scripts/host-objs.sh
 flags="-std=c++20 -O1 -g -Wall -Wextra -Werror -fno-rtti -Igpu/drivers/nv-kepler/test/shadow -Iinclude -Iuser -Igpu -I. -fsanitize=undefined,bounds -fsanitize-trap=all -fno-omit-frame-pointer -MD"
 objs="" pids=""
-for f in gpu/drivers/nv-kepler/*.cc gpu/drivers/nv-common/vm_gf100.cc gpu/drivers/nv-kepler/test/kepler_test.cc; do
+for f in $(ls gpu/drivers/nv-kepler/*.cc | grep -v grload.cc) gpu/drivers/nv-common/vm_gf100.cc gpu/drivers/nv-common/gr_gf100.cc gpu/drivers/nv-kepler/test/kepler_test.cc; do
     o=$O/$(echo "$f" | tr / _).o
     objs="$objs $o"
     host_stale "$o" || continue

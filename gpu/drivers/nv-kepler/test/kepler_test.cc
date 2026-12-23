@@ -8,6 +8,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <random>
 #include <string>
 #include <vector>
@@ -52,21 +53,160 @@ std::vector<uint32_t> kepler_top() {
                       {3, 0x106000, 3, 0, 7, 21}});
 }
 
+enum class Fw { kFiles, kLegacy, kNone, kTooBig };
+
 struct Case {
     sim::Config cfg;
     uint64_t lower, upper;
     uint32_t ltc_nr;
+    Fw fw = Fw::kFiles;
 };
 
 std::vector<Case> cases() {
     return {
-        {{"gk104", 0x0e4, 4, 1, {64, 64, 64, 64}, 64ull << 20, kepler_top(), 0x7}, 256ull << 20, 0, 4},
+        {{"gk104", 0x0e4, 4, 1, {64, 64, 64, 64}, 64ull << 20, kepler_top(), 0x7, {2, 2, 2, 2}, 4}, 256ull << 20, 0, 4},
         // mixed density: 128 + 128 + 64 MiB, the uniform 192 MiB low and 128 MiB above 8 GiB
-        {{"gk106", 0x0e6, 3, 1, {128, 128, 64}, 64ull << 20, kepler_top(), 0x7}, 192ull << 20, 128ull << 20, 3},
-        {{"gk110", 0x0f0, 2, 2, {64, 64, 64, 64}, 128ull << 20, kepler_top(), 0x7}, 256ull << 20, 0, 2},
+        {{"gk106", 0x0e6, 3, 1, {128, 128, 64}, 64ull << 20, kepler_top(), 0x7, {2, 1, 2}, 3},
+         192ull << 20, 128ull << 20, 3},
+        {{"gk110", 0x0f0, 2, 2, {64, 64, 64, 64}, 128ull << 20, kepler_top(), 0x7, {3, 3, 2, 3, 3}, 6},
+         256ull << 20, 0, 2},
         // one FBPA fused off: FBP 1 has half the memory, so the board is mixed
-        {{"gk208", 0x108, 2, 2, {64, 64, 64, 0}, 64ull << 20, kepler_top(), 0x3}, 128ull << 20, 64ull << 20, 2},
+        {{"gk208", 0x108, 2, 2, {64, 64, 64, 0}, 64ull << 20, kepler_top(), 0x3, {2}, 1}, 128ull << 20, 64ull << 20, 2,
+         Fw::kLegacy},
+        {{"gk107", 0x0e7, 2, 1, {64, 64}, 64ull << 20, kepler_top(), 0x7, {2}, 2}, 128ull << 20, 0, 2, Fw::kNone},
+        {{"gk110b", 0x0f1, 2, 1, {64, 64}, 64ull << 20, kepler_top(), 0x7, {2, 2}, 2}, 128ull << 20, 0, 2,
+         Fw::kTooBig},
     };
+}
+
+// Synthetic firmware files: register lists in PGRAPH ranges the driver does not program itself.
+struct GrFiles {
+    std::vector<uint32_t> fecs_code, fecs_data, gpccs_code, gpccs_data;
+    std::vector<fb::kep::GrInit> nonctx, ctx, bundle;
+    std::vector<std::pair<uint32_t, uint32_t>> method; // av address, value
+
+    explicit GrFiles(const Case& c) {
+        std::mt19937 rng(c.cfg.chipset);
+        auto words = [&](std::vector<uint32_t>& v, size_t n) {
+            for (size_t i = 0; i < n; ++i) v.push_back(rng());
+        };
+        words(fecs_code, 3000 + c.cfg.chipset), words(fecs_data, 700), words(gpccs_code, 2100), words(gpccs_data, 300);
+        for (uint32_t i = 0; i < 64; ++i) nonctx.push_back({0x408a00 + i * 4, uint32_t(rng())});
+        for (uint32_t i = 0; i < 96; ++i) ctx.push_back({0x418e00 + i * 4, uint32_t(rng())});
+        const uint32_t ids[] = {0x0038, 0x0039, 0x003a, 0x0e100, 0x1000, 0x1001, 0x1e100, 0x02a0};
+        for (uint32_t i = 0; i < 40; ++i) bundle.push_back({ids[i % 8] + (i / 8) * 0x10 * (ids[i % 8] < 0x1000), i / 3});
+        const uint32_t cls3d = c.cfg.chipset >= 0xf0 ? 0xa197 : 0xa097;
+        for (uint32_t i = 0; i < 24; ++i) method.push_back({((0x800 + i * 0x40) >> 2) << 16 | cls3d, i / 4});
+        for (uint32_t i = 0; i < 6; ++i) method.push_back({((0x200 + i * 4) >> 2) << 16 | 0x902d, 7});
+        g_files.clear();
+        if (c.fw == Fw::kNone) return;
+        const std::string dir = std::string("nvidia/") + c.cfg.name + "/gr/";
+        char legacy[32];
+        std::snprintf(legacy, sizeof legacy, "nouveau/nv%02x_", c.cfg.chipset);
+        auto ucode = [&](const char* name, const char* old, const std::vector<uint32_t>& v) {
+            put(c.fw == Fw::kLegacy ? std::string(legacy) + old : dir + name + ".bin", v);
+        };
+        ucode("fecs_inst", "fuc409c", fecs_code), ucode("fecs_data", "fuc409d", fecs_data);
+        ucode("gpccs_inst", "fuc41ac", gpccs_code), ucode("gpccs_data", "fuc41ad", gpccs_data);
+        std::vector<uint32_t> w;
+        for (const auto& e : nonctx) w.push_back(e.addr), w.push_back(e.data);
+        put(dir + "sw_nonctx.bin", w), w.clear();
+        for (uint32_t i = 0; i < ctx.size(); ++i) w.push_back(ctx[i].addr), w.push_back(i), w.push_back(ctx[i].data);
+        put(dir + "sw_ctx.bin", w), w.clear();
+        for (const auto& e : bundle) w.push_back(e.addr), w.push_back(e.data);
+        put(dir + "sw_bundle_init.bin", w), w.clear();
+        for (const auto& [a, v] : method) w.push_back(a), w.push_back(v);
+        put(dir + "sw_method_init.bin", w);
+    }
+    static void put(const std::string& name, const std::vector<uint32_t>& v) {
+        std::vector<uint8_t>& b = g_files[name];
+        for (uint32_t x : v)
+            for (int i = 0; i < 4; ++i) b.push_back(uint8_t(x >> (i * 8)));
+    }
+    static inline std::map<std::string, std::vector<uint8_t>> g_files;
+    static bool load(void*, const char* name, fb::kep::FwFile& out, size_t min_bytes, size_t max_bytes) {
+        auto it = g_files.find(name);
+        if (it == g_files.end() || it->second.size() < min_bytes || it->second.size() > max_bytes) return false;
+        out.data = static_cast<uint8_t*>(usr::malloc(it->second.size()));
+        std::memcpy(out.data, it->second.data(), it->second.size());
+        out.len = it->second.size();
+        return true;
+    }
+};
+
+// Register writes of one list, in order, all in the given model phase.
+template <class L> void check_writes(sim::Gpu& g, const L& list, uint32_t phase, const char* what, const Case& c) {
+    std::map<uint32_t, bool> addrs;
+    for (const auto& e : list) addrs[e.addr] = true;
+    size_t i = 0, bad = 0;
+    for (const auto& w : g.gr_log) {
+        if (!addrs.count(w.reg)) continue;
+        if (i >= list.size() || w.reg != list[i].addr || w.val != list[i].data || w.phase != phase) ++bad;
+        ++i;
+    }
+    CHECK(i == list.size() && !bad, "%s %s: %zu of %zu writes, %zu out of order or phase", c.cfg.name, what, i,
+          list.size(), bad);
+}
+
+void check_gr(sim::Gpu& g, fb::kep::Device& d, const Case& c, const GrFiles& f) {
+    auto padded = [](std::vector<uint32_t> v) { v.resize((v.size() + 63) & ~size_t{63}); return v; };
+    CHECK(g.fecs.imem == padded(f.fecs_code) && g.fecs.dmem == f.fecs_data, "%s fecs upload", c.cfg.name);
+    CHECK(g.gpccs.imem == padded(f.gpccs_code) && g.gpccs.dmem == f.gpccs_data, "%s gpccs upload", c.cfg.name);
+    check_writes(g, f.nonctx, 0, "sw_nonctx", c);
+    check_writes(g, f.ctx, 2, "sw_ctx", c);
+    std::vector<std::pair<uint32_t, uint32_t>> want;
+    for (const auto& e : f.bundle) want.emplace_back(e.addr, e.data);
+    CHECK(g.bundles == want, "%s bundles: %zu of %zu", c.cfg.name, g.bundles.size(), want.size());
+    want.clear();
+    for (const auto& [a, v] : f.method) want.emplace_back((a & 0xffff) | ((a >> 16) << 2) << 14, v);
+    CHECK(g.methods == want, "%s methods: %zu of %zu", c.cfg.name, g.methods.size(), want.size());
+    const std::vector<uint32_t> cmds = {0x21, 0x10, 0x16, 0x25, 0x03, 0x09};
+    CHECK(g.fecs_cmds == cmds, "%s fecs methods (%zu)", c.cfg.name, g.fecs_cmds.size());
+    CHECK(d.gr.ctx_size == g.ctx_size && d.gr.topo.gpc_nr == c.cfg.tpcs.size(), "%s ctx size / topology", c.cfg.name);
+
+    const auto& gr = d.gr;
+    size_t bad = 0;
+    for (uint32_t i = 0x100; i < g.ctx_size; i += 4) bad += g.rd32(gr.golden.vram + i) != (0xc0de0000u ^ i);
+    CHECK(!bad, "%s golden image copy: %zu words differ", c.cfg.name, bad);
+    const uint64_t list = g.rd32(gr.ctx.vram + 0x14) | uint64_t(g.rd32(gr.ctx.vram + 0x18)) << 32;
+    const uint64_t inst = d.chans[size_t(gr.chan)].inst.vram;
+    const sim::Xlat x = g.walk(inst, list);
+    CHECK(g.rd32(gr.ctx.vram + 0x1c) == 1 && g.rd32(gr.ctx.vram + 0x10) == gr.mmio_pairs && x.ok &&
+              x.phys == gr.mmio_list.vram,
+          "%s context header", c.cfg.name);
+    // the mmio list starts with the page pool, whose VA must reach the buffer
+    const sim::Xlat pp = g.walk(inst, uint64_t(g.rd32(gr.mmio_list.vram + 4)) << 8);
+    CHECK(g.rd32(gr.mmio_list.vram) == 0x40800c && pp.ok && pp.phys == gr.pagepool.vram, "%s mmio list", c.cfg.name);
+    uint32_t ppc_writes = 0;
+    for (const auto& w : g.gr_log)
+        ppc_writes += w.reg >= 0x503000 && (w.reg & 0x7fff) >= 0x3000 && (w.reg & 0x7fff) < 0x3400 &&
+                      (w.reg & 0x1ff) == 0xc0 && w.phase == 2;
+    uint32_t ppcs = 0;
+    for (uint8_t t : c.cfg.tpcs) ppcs += g.ppc_nr() == 2 && t > 1 ? 2 : 1;
+    CHECK(ppc_writes == ppcs, "%s attribute buffer per PPC: %u of %u", c.cfg.name, ppc_writes, ppcs);
+    const bool pgob = c.cfg.chipset == 0xe4 || c.cfg.chipset == 0xe6;
+    CHECK((g.reg(0x020004) == 0x40000000) == pgob, "%s power-gating release", c.cfg.name);
+}
+
+void check_parsers() {
+    using namespace fb::kep;
+    const char* why = nullptr;
+    gpu::Vec<GrInit> l;
+    const uint8_t av[12] = {0, 0, 0x40, 0, 1, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(!parse_av(av, 12, l, why) && parse_av(av, 8, l, why) && l.size() == 1 && l[0].addr == 0x400000,
+          "av parser");
+    uint32_t bad = 0;
+    (void)l.push({0x100000, 0});
+    CHECK(!check_regs(l, bad) && bad == 0x100000, "register outside PGRAPH accepted");
+    l.clear();
+    (void)l.push({0x20000, 0});
+    CHECK(!check_bundles(l, bad) && bad == 0x20000, "bundle id 0x20000 accepted");
+    const Chip* gk104 = chip_find(0xe4);
+    gpu::Vec<GrMthd> m;
+    const uint8_t other[8] = {0x34, 0x12, 0x10, 0, 0, 0, 0, 0}, ok[8] = {0x97, 0xa0, 0x10, 0, 5, 0, 0, 0};
+    CHECK(!parse_methods(other, 8, *gk104, m, why), "method of a foreign class accepted");
+    CHECK(parse_methods(ok, 8, *gk104, m, why) && m.size() == 1 && m[0].mthd == 0x40 && m[0].data == 5,
+          "method parser");
 }
 
 uint32_t rd_px(const uint8_t* p, uint32_t bytes) {
@@ -110,15 +250,18 @@ void check_vm(sim::Gpu& g, fb::kep::Device& d, const Case& c) {
 
 void check_fifo(sim::Gpu& g, fb::kep::Device& d, const Case& c) {
     CHECK(g.reg(0x000204) == c.cfg.pbdmas, "%s pbdma mask 0x%x", c.cfg.name, g.reg(0x000204));
-    CHECK(g.runlists.size() == 1 && g.runlists.begin()->first != 0 && g.runlists.begin()->second.size() == 1,
+    const bool gr = c.fw == Fw::kFiles || c.fw == Fw::kLegacy;
+    size_t ce_lists = 0;
+    for (const auto& [id, l] : g.runlists) ce_lists += id != 0 && l.size() == 1;
+    CHECK(ce_lists == 1 && g.runlists.size() == (gr ? 2u : 1u) && (!gr || g.runlists[0].size() == 1),
           "%s runlists: want the CE channel alone off the GR runlist", c.cfg.name);
     for (uint32_t i = 0; i < 32; ++i) {
         if (!(c.cfg.pbdmas & (1u << i))) continue;
         const uint32_t to = g.reg(0x04012c + i * 0x2000);
         CHECK(to == (c.cfg.chipset >= 0x106 ? 0x000f4240u : 0u), "%s pbdma %u timeout 0x%x", c.cfg.name, i, to);
     }
-    CHECK(d.ce_chan == 0 && d.chans.size() == 1, "%s ce channel", c.cfg.name);
-    CHECK(g.mthd_count["NVA06F_SET_OBJECT"] == 1, "%s SET_OBJECT count", c.cfg.name);
+    CHECK(d.ce_chan == 0 && d.chans.size() == (gr ? 2u : 1u), "%s ce channel", c.cfg.name);
+    CHECK(g.mthd_count["NVA06F_SET_OBJECT"] == (gr ? 5u : 1u), "%s SET_OBJECT count", c.cfg.name);
     CHECK(g.mthd_count["NVA06F_SEMAPHORED"] >= 1, "%s no fence", c.cfg.name);
 }
 
@@ -213,8 +356,13 @@ void run_case(const Case& c, uint32_t seed) {
     p.fb_boot_off = 0;
     p.fb_boot_width = 1024, p.fb_boot_height = 768, p.fb_boot_pitch = 4096, p.fb_boot_bpp = 32;
     abi::IoRing ring{};
+    GrFiles files(c);
+    if (c.fw == Fw::kTooBig) g.uc_caps = 0x10 | 0x10 << 9;
     fb::FbDev* fb = fb::probe_nv_kepler_pci(ring, p);
-    CHECK(fb && fb->hw_info && !std::strcmp(fb->hw_info, "ok"), "%s probe: %s", c.cfg.name,
+    const char* want = c.fw == Fw::kNone      ? "gr: no ctxsw microcode (nvidia/<chip>/gr/fecs_inst.bin ...)"
+                       : c.fw == Fw::kTooBig ? "gr: ctxsw microcode larger than the falcon memory"
+                                             : "ok, gr";
+    CHECK(fb && fb->hw_info && !std::strcmp(fb->hw_info, want), "%s probe: %s", c.cfg.name,
           fb && fb->hw_info ? fb->hw_info : "none");
     if (!fb || !fb->hw_fill_area) return;
     auto& d = fb::kep::dev(fb);
@@ -225,6 +373,7 @@ void run_case(const Case& c, uint32_t seed) {
     check_ltc(g, c);
     check_vm(g, d, c);
     check_fifo(g, d, c);
+    if (c.fw == Fw::kFiles || c.fw == Fw::kLegacy) check_gr(g, d, c, files);
     check_2d(g, fb, c, seed);
     for (const auto& e : g.errors) CHECK(false, "%s sim: %s", c.cfg.name, e.c_str());
     g.errors.clear();
@@ -234,7 +383,7 @@ void run_case(const Case& c, uint32_t seed) {
 }
 
 void check_class_constants() {
-    sim::Config cfg{"hdr", 0x0e4, 1, 1, {64}, 32ull << 20, {}, 1};
+    sim::Config cfg{"hdr", 0x0e4, 1, 1, {64}, 32ull << 20, {}, 1, {1}, 1};
     sim::Gpu g(cfg);
     CHECK(g.copy.value("NVA0B5_LAUNCH_DMA") == 0x300 && g.copy.value("NVA0B5_SET_REMAP_CONST_A") == 0x700 &&
               g.copy.value("NVA0B5_OFFSET_IN_UPPER") == 0x400 && g.copy.value("NVA0B5_LINE_LENGTH_IN") == 0x418,
@@ -255,6 +404,13 @@ void sim_log(const char* msg, size_t len) {
 }
 } // namespace fb::nv
 
+namespace fb::kep {
+bool gr_init_files(Device& d, abi::IoRing&) {
+    d.fw_loader = {GrFiles::load, nullptr};
+    return gr_init(d);
+}
+} // namespace fb::kep
+
 namespace usr {
 void* malloc(size_t n) { return std::malloc(n); }
 void free(void* p) { std::free(p); }
@@ -263,6 +419,7 @@ void free(void* p) { std::free(p); }
 int main(int argc, char** argv) {
     const uint32_t seed = argc > 1 ? uint32_t(std::strtoul(argv[1], nullptr, 0)) : 1;
     check_class_constants();
+    check_parsers();
     for (const Case& c : cases()) run_case(c, seed);
     std::printf("%d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

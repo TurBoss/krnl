@@ -246,7 +246,7 @@ void chan_lost(Ring& r) {
     if (c.work) ++c.seq, c.work = false;
     const bool named = static_cast<int32_t>(c.seq - hung) >= 0;
     if (d.base.gpu_reset) d.base.gpu_reset(&d.base, {false, named, c.id, hung, c.seq});
-    ce_lost(d);
+    if (d.ce_chan >= 0 && &d.chans[static_cast<size_t>(d.ce_chan)] == &c) ce_lost(d);
 }
 
 // nouveau gk104_fifo_intr, polled; true when nothing was pending.
