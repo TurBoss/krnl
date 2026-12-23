@@ -110,7 +110,7 @@ uint32_t swsb_encode(const Swsb& s, Op op, const Gen& g) {
     return s.sbid | (s.mode & kSbidSet ? 0x40u : s.mode & kSbidDst ? 0x20u : 0x30u);
 }
 
-Swsb swsb_decode(uint32_t x, Op op, const Gen& g) {
+Swsb swsb_decode(uint32_t x, Op op, const Gen& g, bool unordered) {
     Swsb s;
     const bool xe2 = g.swsb == SwsbModel::kXe2;
     if (xe2 && (x >> 8 & 3)) {
@@ -130,7 +130,7 @@ Swsb swsb_decode(uint32_t x, Op op, const Gen& g) {
     }
     if (!xe2 && (x & 0x80)) { // the pair form does not record DST or SET: the instruction class implies it
         s.regdist = x >> 4 & 7, s.sbid = x & 0xf;
-        s.mode = is_send(op) || op == Op::kMath || op == Op::kDpas ? kSbidSet : kSbidDst;
+        s.mode = unordered || is_send(op) || op == Op::kMath || op == Op::kDpas ? kSbidSet : kSbidDst;
         return s;
     }
     const uint32_t k = x & 0x70;
@@ -161,6 +161,11 @@ bool is_flow(Op op) {
 bool is_pseudo(Op op, const Gen& g) { return op == Op::kLabel || (op == Op::kDo && !g.has(Op::kDo)); }
 bool is_unordered(const Inst& i, const Gen& g) {
     if (is_send(i.op) || i.op == Op::kDpas) return true;
+    if (g.df_math) { // any double operand (unused sources are UD)
+        if (i.dst.type == Type::kDF) return true;
+        for (const Reg& r : i.src)
+            if (r.type == Type::kDF) return true;
+    }
     return i.op == Op::kMath && g.swsb != SwsbModel::kXe2;
 }
 
@@ -815,6 +820,8 @@ bool decode(const uint64_t in[2], Inst& i, const char** err, const Gen& g) {
     if (in[0] >> 29 & 1) c.fail("compacted instruction");
     else if (i.op == Op::kIllegal && (in[0] & 0x7f)) c.fail("unassigned opcode");
     else c.run(i);
+    // Xe-LPG doubles are out of order by their types: the pair form sets the SBID there too
+    if (c.ok() && g.df_math && is_unordered(i, g)) i.swsb = swsb_decode(swsb_encode(i.swsb, i.op, g), i.op, g, true);
     if (!c.ok() && err) *err = c.err;
     return c.ok();
 }

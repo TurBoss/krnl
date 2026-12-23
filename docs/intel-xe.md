@@ -1078,10 +1078,23 @@ the notes say.
 - **Display.** Display 14 has no modeset yet. As on BMG, the driver adopts the UEFI GOP framebuffer when it lies
   in BAR2 and the firmware's GGTT entries map it; otherwise it runs headless. GGTT offset 0 is accepted for the
   firmware plane.
+- **EU (Xe-LPG).** No PRM covers it. Mesa (`MTL_CONFIG`, `arl_h`) has Xe-LPG as Gfx12.5 with doubles
+  (`has_64bit_float_via_math_pipe`), without BF16 and DPAS. Arrow Lake H (12.74, Xe-LPG+) adds BF16 and DPAS
+  back.
+  - `eu/gen.cc` has rows `xe-lpg` and `xe-lpg+`. Their verx10 is 125, so `gen_for(125)` stays Gfx12.5;
+    `gen_for_ip()` selects these rows by GMD_ID.
+  - With `Gen::df_math`, every instruction with a DF operand is out of order (SBID), as in Mesa
+    `is_unordered()`.
+  - An annotation without a pipe is undefined for 64-bit sources there: `sync_pipe()` returns none, so a
+    distance always names its pipe.
+  - The RegDist + SBID pair form of such instructions sets the SBID (`swsb_decode(..., unordered)`).
+  - tmp/eu-isa checks encodings and descriptors against Mesa 27 for MTL-U and ARL-H, and scoreboards against
+    its pipe model.
+  - The 3D path still compiles for verx10 120: `verx10()` in xe.h. Selecting Xe-LPG there is part of the RCS
+    work.
 - **Not done.** The following parts are missing:
   - RCS (12.70 workarounds, `mtl_rcs_offsets`) and 3D: gpu-srv reports `3d sw`;
   - GT frequency: the RP registers moved, so the firmware default stays;
-  - the Xe-LPG EU deltas (DF in the math pipe, no DPAS);
   - display 14 modeset (C10/C20 PHY PLL tables);
   - HuC and GSC.
 
