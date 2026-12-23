@@ -88,6 +88,8 @@ bool fragment(const P::State& st, uint32_t units, const emu::Color& primary, con
     return ok;
 }
 
+bool g_hyperz = true; // `set hyperz`
+
 void open_card(CardKind k) {
     g_emu = emu::Card{};
     g_emu.chip = kCard[k].chip;
@@ -116,6 +118,7 @@ void open_card(CardKind k) {
     fb::r300_ring_start(&d);
     d.base.hw_3d_accel = fb::r300_init_pipe(&d);
     check(d.base.hw_3d_accel, "%s: 3D", kCard[k].name);
+    check(d.base.hw_set(&d.base, "hyperz", 6, g_hyperz), "%s: set hyperz", kCard[k].name);
     forget_textures();
     g_rig.name = kCard[k].name, g_rig.dev = &d.base, g_rig.vram = &g_emu.vram;
     g_rig.caps = {};
@@ -134,12 +137,89 @@ void open_card(CardKind k) {
         check(g_emu.clean(), "%s: caches not written back", g_where.c_str());
     };
     g_rig.counts = [] {
-        char s[160];
+        char s[256];
         auto n = [](uint64_t v) { return static_cast<unsigned long>(v); };
-        snprintf(s, sizeof(s), "%lu triangles, %lu quads, %lu packets, %lu ring writes, %lu fills, %lu blits", n(g_emu.triangles), n(g_emu.quads), n(g_emu.packets),
-                 n(g_emu.kicks), n(g_emu.fills), n(g_emu.blits));
+        snprintf(s, sizeof(s), "%lu triangles, %lu quads, %lu packets, %lu ring writes, %lu fills, %lu blits; %lu zmask and %lu HiZ clears, %lu resolves, %lu quads pruned",
+                 n(g_emu.triangles), n(g_emu.quads), n(g_emu.packets), n(g_emu.kicks), n(g_emu.fills), n(g_emu.blits), n(g_emu.zmask_clears), n(g_emu.hiz_clears),
+                 n(g_emu.resolves), n(g_emu.pruned));
         return std::string(s);
     };
+}
+
+// HyperZ through a sequence the scenes of test_pictures rarely make: draws that must end HiZ, a second depth buffer, the
+// CPU's access; after every step the card's colour and depth are the software pipe's
+void test_hyperz(CardKind kind) {
+    open_card(kind);
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+    const P::Surface za = window(PipeFmt::kZ24UnormS8Uint, kDepthAt), zb = window(PipeFmt::kZ24UnormS8Uint, kDepthAt + (1u << 20));
+    st->zs = za;
+    const uint64_t pruned = g_emu.pruned;
+    g_where = std::string(kCard[kind].name) + ", HyperZ";
+    auto compare = [&](const char* step) {
+        g_rig.finish();
+        g_where = std::string(kCard[kind].name) + ", HyperZ " + step;
+        const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
+        const std::vector<uint32_t> hz = pixels(st->zs, true), sz = pixels(st->zs, false);
+        uint32_t differ = 0;
+        for (size_t i = 0; i < hw.size(); ++i)
+            differ += distance(st->color[0].fmt, hw[i], sw[i]) > 0 || distance(st->zs.fmt, hz[i], sz[i]) > g_rig.z24_tolerance;
+        check(!differ, "%s: %u pixels differ", g_where.c_str(), differ);
+    };
+    auto clear = [&](float z, P::Rect part) {
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
+        c.depth = z, c.color[0] = 0.25f, c.color[3] = 1;
+        st->scissor_en = part.w != kW || part.h != kH, st->scissor = part;
+        check(clear_both(*st, c), "%s: clear", kCard[kind].name);
+        st->scissor_en = false;
+    };
+    auto draw = [&](PipeCompare func, bool write, float z, uint32_t color, float x0, float x1, float h) {
+        std::vector<float> d;
+        quad(d, 0, x0, x1, h, z, color, nullptr);
+        fb::tnl::Batch b;
+        b.data = d.data(), b.verts = 6, b.stride = 6, b.units = 0;
+        st->ds.depth_test = true, st->ds.depth_write = write, st->ds.depth_func = func;
+        check(dev()->draw_tris(dev(), *st, b), "%s: draw", kCard[kind].name);
+        on_reference(*st, nullptr, &b);
+    };
+    plain_env(f->unit[0].env);
+    clear(1.0f, {0, 0, kW, kH});
+    draw(PipeCompare::kLess, true, 0.5f, 0xff0000ffu, 0, kW, kH), compare("less");
+    draw(PipeCompare::kAlways, true, 0.9f, 0xff00ff00u, 0, 100, 100), compare("always");
+    draw(PipeCompare::kLess, true, 0.7f, 0xffff0000u, 0, 200, 150), compare("less after always");
+    clear(1.0f, {0, 0, kW, kH});
+    draw(PipeCompare::kGreater, true, 0.3f, 0xff00ffffu, 0, kW, kH), compare("greater");
+    draw(PipeCompare::kLess, true, 0.2f, 0xffffff00u, 50, 150, 120), compare("less after greater");
+    draw(PipeCompare::kGreaterEqual, true, 0.4f, 0xffff00ffu, 0, kW, 180), compare("gequal after less");
+    clear(0.6f, {0, 0, kW, kH});
+    clear(0.9f, {40, 30, 120, 80});
+    draw(PipeCompare::kLessEqual, true, 0.8f, 0xff808080u, 0, kW, kH), compare("lequal after a partial clear");
+    st->ds.stencil = true, st->ds.front.zfail = st->ds.back.zfail = abi::PipeStencilOp::kIncrWrap;
+    draw(PipeCompare::kLess, true, 0.95f, 0xff102030u, 0, kW, kH), compare("stencil on depth fails");
+    st->ds.stencil = false, st->ds.front.zfail = st->ds.back.zfail = abi::PipeStencilOp::kKeep;
+    // a second depth buffer while the first has compressed tiles, and back
+    clear(1.0f, {0, 0, kW, kH});
+    draw(PipeCompare::kLess, true, 0.4f, 0xff203040u, 0, kW, kH);
+    g_rig.finish();
+    st->zs = zb;
+    clear(0.5f, {0, 0, kW, kH});
+    draw(PipeCompare::kLess, true, 0.25f, 0xff405060u, 0, 160, kH), compare("second depth buffer");
+    st->zs = za;
+    draw(PipeCompare::kLess, true, 0.1f, 0xff706050u, 100, kW, kH), compare("first depth buffer again");
+    // the CPU writes depth while the zmask and HiZ describe the buffer
+    clear(1.0f, {0, 0, kW, kH});
+    draw(PipeCompare::kLess, true, 0.5f, 0xff0000ffu, 0, kW, kH);
+    P::Texture t;
+    t.fmt = za.fmt, t.width = kW, t.height = kH, t.mem = za.mem, t.pitch = za.pitch, t.driver_zs = true;
+    std::vector<uint32_t> zv(size_t{kW} * kH);
+    for (uint32_t i = 0; i < zv.size(); ++i) zv[i] = static_cast<uint32_t>((i % kW < kW / 2 ? 0.3 : 0.8) * 16777215.0 + 0.5);
+    check(dev()->pipe_tex_write(dev(), t, 0, 0, 0, 0, kW, kH, zv.data()), "%s: depth from the CPU", kCard[kind].name);
+    std::vector<uint8_t> raw(zv.size() * 4);
+    memcpy(raw.data(), zv.data(), raw.size()), ref_load(za, raw);
+    draw(PipeCompare::kLess, true, 0.6f, 0xff00ff00u, 0, kW, kH), compare("less after the CPU wrote depth");
+    check(g_emu.pruned > pruned || g_emu.hiz_clears == 0, "%s: HiZ pruned no quads", kCard[kind].name);
 }
 
 // The depth buffer of a window: gpu-srv sizes it and reads it back through the driver
@@ -219,8 +299,15 @@ int main(int argc, char** argv) {
         const auto k = static_cast<CardKind>(i);
         if (only >= 0 && only != i) continue;
         test_window_depth(k), test_upload(), test_levels();
-        test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod(), test_alpha_tie();
+        test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds);
+        const bool hiz = kCard[k].chip != emu::Card::kRv350 && kCard[k].chip != emu::Card::kRs480;
+        check(g_emu.zmask_clears && g_emu.resolves && !hiz == !g_emu.hiz_clears, "%s: HyperZ in the pictures", kCard[k].name);
+        test_max_lod(), test_alpha_tie(), test_hyperz(k);
     }
+    // the debug switch: depth without zmask and HiZ
+    g_hyperz = false;
+    test_window_depth(kR420), test_pictures(rounds / 4 + 1);
+    check(!g_emu.zmask_clears && !g_emu.hiz_clears, "R420: HyperZ with `set hyperz 0`");
     printf("R300 TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0); // the shader cache of card_draw stays

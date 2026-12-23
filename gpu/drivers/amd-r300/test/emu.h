@@ -358,6 +358,21 @@ struct Card {
     } cached[16];
     uint32_t busy = 0;
     uint64_t triangles = 0, pixels = 0, fills = 0, blits = 0, packets = 0, kicks = 0, quads = 0;
+    uint64_t zmask_clears = 0, hiz_clears = 0, resolves = 0, pruned = 0;
+    // HyperZ. Zmask RAM: a state per tile, 0 cleared, 1 compressed (depth in zside, memory spoilt), 2 in memory, 3 never
+    // cleared. Every tile written compressed is compressed when the Z cache is flushed. HiZ RAM: a floor per 4x4 block.
+    std::vector<uint8_t> zstate;
+    std::vector<std::vector<uint32_t>> zside;
+    struct Pending {
+        uint32_t slot;
+        int x, y;
+    };
+    std::vector<Pending> zpending;
+    uint64_t zowner = ~uint64_t{0}, howner = ~uint64_t{0}; // depth buffers the RAMs were first used with after a clear
+    uint32_t zgeom_pitch = 0, zgeom_tile = 0;
+    std::vector<int16_t> hram;
+    bool hstale = false;           // the HiZ owner's depth changed without HiZ
+    std::vector<uint64_t> hwritten; // depth buffers changed without HiZ since its clear, while it has no owner
     UsQuad quad;
 
     uint32_t R(uint32_t off) const { return reg[off / 4]; }
@@ -406,7 +421,8 @@ struct Card {
                                             0x4008, 0x4010, 0x4014, 0x4018, 0x401c, 0x4020, 0x4274, 0x4278, 0x4288, 0x428c, 0x4290, 0x42a0, 0x42b4,
                                             0x42b8, 0x42c0, 0x42c4, 0x43a4, 0x43a8, 0x43d0, 0x43e0, 0x43e4, 0x43e8, 0x4300, 0x4304, 0x4100, 0x4104,
                                             0x4600, 0x4604, 0x46b4, 0x4bc0, 0x4bd4, 0x4bd8, 0x4e00, 0x4e04, 0x4e08, 0x4e0c, 0x4e10, 0x4e18, 0x4e28,
-                                            0x4e38, 0x4e4c, 0x4e50, 0x4e88, 0x4f00, 0x4f04, 0x4f08, 0x4f10, 0x4f14, 0x4f18, 0x4f1c, 0x4f20, 0x4f24};
+                                            0x4e38, 0x4e4c, 0x4e50, 0x4e88, 0x4f00, 0x4f04, 0x4f08, 0x4f10, 0x4f14, 0x4f18, 0x4f1c, 0x4f20, 0x4f24,
+                                            0x4f28, 0x4f30, 0x4f34, 0x4f44, 0x4f54, 0x4028};
         for (const uint16_t a : kAll)
             if (off == a) return true;
         if (in(0x2150, 0x216c) || in(0x21e0, 0x21fc) || in(0x2220, 0x222c) || in(0x4400, 0x45fc) || in(0x46a4, 0x46b0)) return true;
@@ -422,7 +438,8 @@ struct Card {
         if (r3d && !known_3d(off)) return fail("3D register %x", off);
         const bool cache = off == 0x4e4c || off == 0x4f18; // flushes the driver may also write after the CP went idle
         if (r3d && !cp && cp_started && !(cache && rptr == R(0x0714))) return fail("3D register %x written without the CP", off);
-        const bool target = off == 0x4e28 || off == 0x4e38 || off == 0x4f10 || off == 0x4f20 || off == 0x4f24;
+        const bool target = off == 0x4e28 || off == 0x4e38 || off == 0x4f10 || off == 0x4f20 || off == 0x4f24 || off == 0x4f1c || off == 0x4028 ||
+                            off == 0x4f34 || off == 0x4f54;
         if (target && v != R(off) && (color_dirty || depth_dirty)) fail("target register %x changed with dirty caches", off);
         reg[off / 4] = v;
         if (off >= 0x0b04 && off < 0x0b04 + 8 * 16 && (off - 0x0b04) % 16 == 8) return surface_info((off - 0x0b04) / 16, v);
@@ -434,7 +451,7 @@ struct Card {
         case 0x17c0: case 0x17e0: host_data(v, off == 0x17e0); break;
         case 0x342c: if ((v & 15) == 15) dirty_2d = false; break;
         case 0x4e4c: if ((v & 0xa) == 0xa) color_dirty = false; break;
-        case 0x4f18: if ((v & 3) == 3) depth_dirty = false; break;
+        case 0x4f18: if ((v & 3) == 3) zflush(), depth_dirty = false; break;
         case 0x4100: for (Cached& c : cached) c = {}; break;
         case 0x4250: us_index = v & 0x1ff, us_word = 0; break;
         case 0x4254: us_data(v); break;
@@ -479,6 +496,8 @@ struct Card {
                 for (uint32_t i = 0; i < n; ++i) poke((h & 0x1fff) * 4 + (h & 0x8000 ? 0 : i * 4), w[i], true);
             } else if (h >> 30 == 3 && (h >> 8 & 255) == 0x35) {
                 draw(w.data(), n);
+            } else if (h >> 30 == 3 && ((h >> 8 & 255) == 0x32 || (h >> 8 & 255) == 0x37) && n == 3) {
+                (h >> 8 & 255) == 0x32 ? clear_zmask(w[0], w[1], w[2]) : clear_hiz(w[0], w[1], w[2]);
             } else if (!(h >> 30 == 3 && (h >> 8 & 255) == 0x10)) {
                 return fail("packet %x", h);
             }
@@ -536,6 +555,142 @@ struct Card {
         for (const Surface& s : surf)
             if (s.mapped && s.lower < hi && lo <= s.upper) return true;
         return false;
+    }
+
+    // --- HyperZ ---
+    uint32_t pipes() {
+        static constexpr uint8_t kPipes[8] = {1, 0, 0, 2, 0, 0, 3, 4}; // GB_TILE_CONFIG.PIPE_COUNT
+        const uint32_t n = kPipes[R(0x4018) >> 1 & 7];
+        return n ? n : (fail("GB_TILE_CONFIG %x", R(0x4018)), 1u);
+    }
+    uint32_t zmask_ram() const { return chip == kRv350 || chip == kRs480 ? 5120 : 4096; } // dwords of a pipe (Mesa r300_chipset.c)
+    uint32_t hiz_ram() const { return chip == kRv350 || chip == kRs480 ? 0 : 10240; }
+    uint64_t zaddr(int x, int y) {
+        const uint32_t zp = R(0x4f24), zn = (R(0x4f10) & 15) == 2 ? 4 : 2, pitch = (zp & 0x3ffc) * zn;
+        return R(0x4f20) + tile_at(uint64_t(y) * pitch + uint64_t(x) * zn, pitch, zp >> 16 & 1, (zp >> 17 & 3) != 0);
+    }
+    // The zmask slot of the tile of (x, y): dwords of all pipes cover blocks of 16 tiles a pipe in rows of ZB_ZMASK_PITCH
+    // (the order within a block is the model's, Mesa r300_texture_desc.c:329-337 gives the blocks)
+    uint32_t zslot(int x, int y, uint32_t pitch, uint32_t tile) {
+        static constexpr uint8_t kX[4] = {4, 8, 12, 8}, kY[4] = {4, 4, 4, 8};
+        const uint32_t p = pipes(), bw = kX[p - 1] * tile, bh = kY[p - 1] * tile;
+        if (!pitch || pitch % bw) return fail("ZB_ZMASK_PITCH %u for blocks of %u", pitch, bw), 0;
+        const uint32_t dword = uint32_t(y) / bh * (pitch / bw) + uint32_t(x) / bw;
+        if (dword >= zmask_ram()) return fail("zmask dword %u beyond the RAM", dword), 0;
+        return dword * 16 * p + (uint32_t(y) % bh / tile) * (bw / tile) + uint32_t(x) % bw / tile;
+    }
+    void zraw(uint64_t at, uint32_t v) { memcpy(&vram[place(at, 4)], &v, 4), hdp_stale = true; }
+    template <typename F> void tile_pixels(int x0, int y0, uint32_t tile, F&& f) {
+        for (uint32_t j = 0; j < tile; ++j)
+            for (uint32_t i = 0; i < tile; ++i) f(j * tile + i, zaddr(x0 + int(i), y0 + int(j)));
+    }
+    void clear_zmask(uint32_t start, uint32_t count, uint32_t value) {
+        ++zmask_clears;
+        const uint32_t p = pipes();
+        if (value || !count || start + count > zmask_ram()) return fail("3D_CLEAR_ZMASK %u of %u dwords", start, count);
+        if (depth_dirty) return fail("3D_CLEAR_ZMASK with a dirty Z cache");
+        zstate.resize(size_t{zmask_ram()} * 16 * 4, 3), zside.resize(zstate.size());
+        std::fill(zstate.begin() + start * 16 * p, zstate.begin() + (start + count) * 16 * p, 0);
+        zowner = ~uint64_t{0};
+    }
+    void clear_hiz(uint32_t start, uint32_t count, uint32_t value) {
+        ++hiz_clears;
+        const uint32_t p = pipes();
+        if (!hiz_ram() || !count || count > 0x3fff || start + count > hiz_ram()) return fail("3D_CLEAR_HIZ %u of %u dwords", start, count);
+        if ((value & 255) * 0x01010101u != value) return fail("3D_CLEAR_HIZ value %x", value);
+        hram.resize(size_t{hiz_ram()} * 4 * 4, -1);
+        for (uint32_t u = start * p; u < (start + count) * p; ++u)
+            for (uint32_t k = 0; k < 4; ++k) hram[u * 4 + k] = int16_t(value & 255);
+        howner = ~uint64_t{0}, hstale = false, hwritten.clear();
+    }
+    // Before the ZB takes (x, y): with fast fill the tile comes to memory from the clear value or its compressed form
+    void ztouch(int x, int y) {
+        const uint32_t bw = R(0x4f1c);
+        if (!(bw & 4)) {
+            if (R(0x4f20) == zowner && zgeom_pitch && zstate[zslot(x, y, zgeom_pitch, zgeom_tile)] < 2) fail("compressed depth read without its zmask");
+            return;
+        }
+        if (zstate.empty()) return fail("fast fill without a zmask clear");
+        const uint32_t tile = R(0x4028) & 1 ? 8 : 4;
+        if (zowner == ~uint64_t{0}) zowner = R(0x4f20), zgeom_pitch = R(0x4f34), zgeom_tile = tile;
+        if (zowner != R(0x4f20) || zgeom_pitch != R(0x4f34) || zgeom_tile != tile) return fail("zmask of another depth buffer at %x", R(0x4f20));
+        const uint32_t slot = zslot(x, y, zgeom_pitch, tile);
+        const int x0 = x / int(tile) * int(tile), y0 = y / int(tile) * int(tile);
+        uint8_t& st = zstate[slot];
+        if (st == 3) return fail("depth tile at %u, %u of no zmask clear", uint32_t(x0), uint32_t(y0));
+        if (st == 1 && !(bw & 8)) return fail("compressed depth tile read without RD_COMP");
+        if (st < 2) tile_pixels(x0, y0, tile, [&](uint32_t i, uint64_t at) { zraw(at, st ? zside[slot][i] : R(0x4f28)); });
+        if (st != 4 && (bw & 16)) zpending.push_back({slot, x0, y0}), st = 4, depth_dirty = true;
+        else if (st < 2) st = 2;
+    }
+    // A Z cache flush: tiles written with WR_COMP become compressed, their memory is no longer their depth
+    void zflush() {
+        for (const Pending& t : zpending) {
+            const uint32_t tile = zgeom_tile;
+            zside[t.slot].resize(tile * tile);
+            tile_pixels(t.x, t.y, tile, [&](uint32_t i, uint64_t at) { memcpy(&zside[t.slot][i], &vram[place(at, 4)], 4), zraw(at, 0x5a5a5a5au ^ i); });
+            zstate[t.slot] = 1;
+        }
+        zpending.clear();
+    }
+    // The depth of (x, y) as the ZB sees it, without changes
+    uint32_t zpeek(int x, int y) {
+        if ((R(0x4f1c) & 4) && R(0x4f20) == zowner) {
+            const uint32_t slot = zslot(x, y, zgeom_pitch, zgeom_tile);
+            if (zstate[slot] == 0) return R(0x4f28) & 0xffffff;
+            if (zstate[slot] == 1) return zside[slot][uint32_t(y) % zgeom_tile * zgeom_tile + uint32_t(x) % zgeom_tile] & 0xffffff;
+        }
+        return load(zaddr(x, y), 4) & 0xffffff;
+    }
+    int16_t* hblock(int x, int y) {
+        const uint32_t hp = R(0x4f54) & 0x3ff0, p = pipes();
+        if (!hp || hram.empty()) return fail("HiZ without ZB_HIZ_PITCH or a clear"), nullptr;
+        const uint32_t u = uint32_t(y) / 8 * (hp / 8) + uint32_t(x) / 8;
+        if (u / p >= hiz_ram()) return fail("HiZ dword %u beyond the RAM", u / p), nullptr;
+        return &hram[u * 4 + (x >> 2 & 1) * 2 + (y >> 2 & 1)]; // r3xx ZB_HIZ_DWORD
+    }
+    // HiZ state of a draw as r5xx 9.3 has it per ZFUNC
+    void check_hyperz() {
+        const uint32_t bw = R(0x4f1c), sc = R(0x43a4), zc = R(0x4f00), zs = R(0x4f04);
+        const bool ff = bw & 4, rd = bw & 8, wr = bw & 16;
+        if (bw & ~0x1fu) fail("ZB_BW_CNTL %x", bw);
+        if (!((!ff && !rd && !wr) || (ff && (rd || !wr)))) fail("ZB_BW_CNTL %x: no valid fast fill and compression", bw);
+        if (ff && ((R(0x4f10) & 15) != 2 || !(R(0x4f24) >> 17 & 3))) fail("fast fill without micro-tiled Z24");
+        if ((R(0x4028) & 1) && (chip == kR300 || !rd)) fail("8x8 plane equations, ZB_BW_CNTL %x", bw);
+        if ((zc & 7) == 4 && !(ff && rd && !wr)) fail("Z writes without the Z test, ZB_BW_CNTL %x", bw);
+        if (!(sc & 1) != !(bw & 1)) return fail("HiZ in only one of SC %x and ZB %x", sc, bw);
+        if (!(sc & 1)) return;
+        const uint32_t zf = zs & 7, dir = zf == 1 || zf == 2 ? 1 : zf == 4 || zf == 5 ? 2 : 0;
+        if (!hiz_ram() || !(zc & 2) || !dir) return fail("HiZ with ZB_CNTL %x, ZFUNC %u", zc, zf);
+        if (!(sc & 2) != (dir == 1) || !(bw & 2) != (dir == 1)) fail("HiZ minimum and maximum for ZFUNC %u: SC %x", zf, sc);
+        if ((zc & 1) && ((zs >> 6 & 7) || (zs >> 12 & 7))) fail("HiZ prunes fragments that change the stencil, %x", zs);
+        if (hstale) fail("HiZ RAM out of date");
+        if (howner == ~uint64_t{0} && std::find(hwritten.begin(), hwritten.end(), R(0x4f20)) != hwritten.end()) fail("HiZ RAM out of date");
+        if (howner == ~uint64_t{0}) howner = R(0x4f20);
+        if (howner != R(0x4f20)) fail("HiZ RAM of another depth buffer at %x", R(0x4f20));
+    }
+    // The SC drops a quad whose triangle lies behind the block's floor
+    bool hiz_prunes(double zmin, double zmax, int qx, int qy) {
+        if (!(R(0x43a4) & 1)) return false;
+        const int16_t* h = hblock(qx, qy);
+        if (!h) return false;
+        if (*h < 0) return fail("HiZ block at %u, %u not cleared", uint32_t(qx), uint32_t(qy)), false;
+        const bool max = R(0x43a4) & 2;
+        const double zt = max ? zmax : zmin;
+        const int f = int(static_cast<uint32_t>(std::floor(sat(zt) * 0xffffff + 0.5)) >> 16);
+        return max ? f < *h : f > *h;
+    }
+    // The ZB's update of a block after a depth write: the floor of its maximum or minimum
+    void hiz_update(int x, int y) {
+        int16_t* h = hblock(x, y);
+        if (!h) return;
+        uint32_t m = R(0x4f1c) & 2 ? 0xffffff : 0;
+        for (int j = 0; j < 4; ++j)
+            for (int i = 0; i < 4; ++i) {
+                const uint32_t z = zpeek(x / 4 * 4 + i, y / 4 * 4 + j);
+                m = R(0x4f1c) & 2 ? std::min(m, z) : std::max(m, z);
+            }
+        *h = int16_t(m >> 16);
     }
 
     // --- 2D (the engine of the R100) ---
@@ -841,6 +996,8 @@ struct Card {
             for (uint32_t k = 0; k < 8; ++k) o.tex[k] = slot[6 + k];
         }
         check_state();
+        check_hyperz();
+        if ((R(0x4f00) & 7) == 4) ++resolves;
         for (uint32_t u = 0; u < 16; ++u) {
             if (!(R(0x4104) >> u & 1)) continue;
             if (!latch(u)) return;
@@ -903,6 +1060,10 @@ struct Card {
                     cover[l] = in, any |= in;
                 }
                 if (!any) continue;
+                if (hiz_prunes(std::min({v[0].z, v[1].z, v[2].z}), std::max({v[0].z, v[1].z, v[2].z}), qx, qy)) {
+                    ++pruned;
+                    continue;
+                }
                 shade_quad(v, w, cover, qx, qy);
             }
     }
@@ -1013,6 +1174,7 @@ struct Card {
             if (!compare_gl(af >> 8, std::floor(sat(c.v[3]) * 255 + 0.5), af & 255)) return;
         }
         const uint32_t zc = R(0x4f00), zs = R(0x4f04);
+        if ((zc & 7) == 4) return ztouch(x, y); // the zmask's tiles to memory
         if (zc & 3) {
             const uint32_t zf = R(0x4f10) & 15, zp = R(0x4f24);
             const bool z24 = zf == 2, stencil = zc & 1, ztest = zc & 2;
@@ -1022,6 +1184,7 @@ struct Card {
             const uint32_t zn = z24 ? 4 : 2, max = z24 ? 0xffffff : 0xffff, pitch = (zp & 0x3ffc) * zn;
             if (!pitch || (zp & ~0x7fffcu)) return fail("ZB_DEPTHPITCH %x", zp);
             const uint64_t at = R(0x4f20) + tile_at(uint64_t(y) * pitch + uint64_t(x) * zn, pitch, zp >> 16 & 1, (zp >> 17 & 3) != 0);
+            ztouch(x, y);
             const uint32_t old = load(at, zn), old_z = old & max, old_s = z24 ? old >> 24 : 0, sr = R(0x4f08);
             const auto nz = static_cast<uint32_t>(std::floor(sat(z01) * max + 0.5));
             const uint32_t ref = sr & 255, mask = sr >> 8 & 255, wm = sr >> 16 & 255;
@@ -1031,6 +1194,10 @@ struct Card {
             if (stencil) s = stencil_op(!sp ? zs >> 6 : zpass ? zs >> 9 : zs >> 12, old_s, ref), s = (s & wm) | (old_s & ~wm);
             const uint32_t nv = sp && zpass && ztest && (zc & 4) ? nz : old_z;
             if (nv != old_z || s != old_s) store(at, z24 ? nv | s << 24 : nv, zn), depth_dirty = true;
+            if (nv != old_z && R(0x4f1c) & 1) hiz_update(x, y);
+            else if (nv != old_z && R(0x4f20) == howner) hstale = true;
+            else if (nv != old_z && howner == ~uint64_t{0} && std::find(hwritten.begin(), hwritten.end(), R(0x4f20)) == hwritten.end())
+                hwritten.push_back(R(0x4f20));
             if (!sp || !zpass) return;
         }
         const uint32_t mask = R(0x4e0c) & 15;
