@@ -10,7 +10,8 @@ namespace vrtl {
 
 constexpr uint16_t kRom = 0xF000;
 constexpr uint32_t kStub = 8, kVectors = 256, kHandlers = 0x900, kHandler = 16, kTimer = 0, kKeyboard = 1, kMasterEoi = 2, kSlaveEoi = 3, kFpu = 4;
-constexpr uint32_t kText = 0xB8000, kColumns = 80, kRows = 25, kGraphics = 0xA0000;
+constexpr uint32_t kText = 0xB8000, kGraphics = 0xA0000;
+constexpr uint32_t kRomFont16 = 0xA000, kRomFont8 = 0xB000;
 
 // Data area
 constexpr uint32_t kEquipment = 0x10, kMemory = 0x13, kShift = 0x17, kHead = 0x1A, kTail = 0x1C, kKeys = 0x1E, kKeysEnd = 0x3E, kMode = 0x49, kWidth = 0x4A, kPageBytes = 0x4C,

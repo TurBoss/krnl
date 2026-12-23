@@ -5,112 +5,281 @@
 #include "bios_data.h"
 #include "dos.h"
 
+#include "libc/stdio.h"
 #include "libc/string.h"
 
 namespace vrtl {
 
 using namespace hw;
 
-uint32_t Bios::cell(uint8_t page, uint8_t row, uint8_t column) const { return kText + page * bda<uint16_t>(kPageBytes) + (row * kColumns + column) * 2u; }
+constexpr uint8_t kLastText = 3, kCga640 = 6, kVga256 = 0x13;
+
+bool Bios::text_mode() const { return bda<uint8_t>(kMode) <= kLastText; }
+uint32_t Bios::columns() const { return bda<uint16_t>(kWidth); }
+uint32_t Bios::rows() const { return bda<uint8_t>(kLastRow) + 1u; }
+uint32_t Bios::cell(uint8_t page, uint32_t row, uint32_t column) const { return kText + ((page * bda<uint16_t>(kPageBytes) + (row * columns() + column) * 2u) & 0x7FFFu); }
 
 void Bios::set_mode(uint8_t mode) {
     const bool keep = mode & 0x80u;
     mode &= 0x7Fu;
+    Vga& vga = machine_->vga();
+    if (!vga.set_mode(mode)) {
+        console_.flush();
+        fprintf(stderr, "\r\nvrtl: video mode %02Xh is not implemented\r\n", mode);
+        return;
+    }
+    const bool text = mode <= kLastText;
+    const uint32_t width = vga.crtc(kVgaCrtcColumns) + 1u;
     set_bda(kMode, mode);
-    set_bda(kWidth, static_cast<uint16_t>(mode == 0x13 ? 40 : kColumns));
-    set_bda(kPageBytes, static_cast<uint16_t>(0x1000));
+    set_bda(kWidth, static_cast<uint16_t>(mode == kVga256 ? width / 2u : width));
+    set_bda(kPageBytes, static_cast<uint16_t>(text ? (width == 40 ? 0x800 : 0x1000) : mode == kVga256 ? 0 : 0x4000));
     for (uint32_t page = 0; page < 8; ++page) set_bda(kCursor + page * 2u, static_cast<uint16_t>(0));
-    set_bda(kCursorShape, static_cast<uint16_t>(0x0607));
+    set_bda(kCursorShape, static_cast<uint16_t>(0x0D0E));
     set_bda(kPage, static_cast<uint8_t>(0));
-    set_bda(kCrtc, static_cast<uint16_t>(0x3D4));
-    set_bda(kLastRow, static_cast<uint8_t>(kRows - 1u));
-    set_bda(kCharHeight, static_cast<uint16_t>(mode == 0x13 ? 8 : 16));
+    set_bda(kCrtc, kVgaCrtcIndex);
+    set_bda(kLastRow, static_cast<uint8_t>(24));
+    set_bda(kCharHeight, static_cast<uint16_t>(text ? 16 : 8));
+    const uint16_t font[2] = {static_cast<uint16_t>(text ? kRomFont16 : kRomFont8), kRom};
+    vm_.put(0x43 * 4u, font);
+    show_cursor();
     if (keep) return;
-    if (mode == 0x13) memset(vm_.at(kGraphics, 0x10000), 0, 0x10000);
+    if (mode == kVga256) memset(vm_.at(kGraphics, 0x10000), 0, 0x10000);
+    else if (!text) memset(vm_.at(kText, 0x8000), 0, 0x8000);
     else
         for (uint32_t i = 0; i < 0x4000; ++i) vm_.put(kText + i * 2u, static_cast<uint16_t>(0x0720));
 }
 
-void Bios::scroll(uint8_t lines, uint8_t attribute, uint8_t top, uint8_t left, uint8_t bottom, uint8_t right, bool down) {
+// The cursor of the shown page to the hardware
+void Bios::show_cursor() {
+    Vga& vga = machine_->vga();
+    if (!text_mode()) return;
     const uint8_t page = bda<uint8_t>(kPage);
-    if (bottom >= kRows) bottom = kRows - 1u;
-    if (right >= kColumns) right = kColumns - 1u;
+    const uint16_t at = bda<uint16_t>(kCursor + page * 2u), shape = bda<uint16_t>(kCursorShape);
+    const uint32_t start = page * bda<uint16_t>(kPageBytes) / 2u, cursor = start + (at >> 8) * columns() + (at & 0xFFu), height = bda<uint16_t>(kCharHeight);
+    // Programs know the shapes of the 8 lines of a CGA.
+    uint32_t first = shape >> 8 & 0x1Fu, last = shape & 0x1Fu;
+    if (height > 8 && last <= 7 && first <= last) first = first > 3 ? first + height - 8u - 1u : first * height / 8u, last = last > 3 ? last + height - 8u - 1u : (last + 1u) * height / 8u - 1u;
+    vga.set_crtc(kVgaCrtcCursorStart, static_cast<uint8_t>(first | (shape >> 8 & kVgaCrtcCursorOff))), vga.set_crtc(kVgaCrtcCursorEnd, static_cast<uint8_t>(last));
+    vga.set_crtc(kVgaCrtcCursorHigh, static_cast<uint8_t>(cursor >> 8)), vga.set_crtc(kVgaCrtcCursorLow, static_cast<uint8_t>(cursor));
+    vga.set_crtc(kVgaCrtcStartHigh, static_cast<uint8_t>(start >> 8)), vga.set_crtc(kVgaCrtcStartLow, static_cast<uint8_t>(start));
+}
+
+// --- Pixels ---
+
+uint32_t Bios::pixel_at(uint32_t x, uint32_t y, uint32_t& bits, uint32_t& shift) const {
+    const uint8_t mode = bda<uint8_t>(kMode);
+    if (mode == kVga256) {
+        bits = 8, shift = 0;
+        return x < 320 && y < 200 ? kGraphics + y * 320u + x : 0;
+    }
+    bits = mode == kCga640 ? 1 : 2;
+    const uint32_t each = 8u / bits;
+    shift = 8u - bits - x % each * bits;
+    return !text_mode() && x < 80u * each && y < 200 ? kText + (y & 1u) * 0x2000u + (y >> 1) * 80u + x / each : 0;
+}
+
+uint8_t Bios::pixel(uint32_t x, uint32_t y) const {
+    uint32_t bits = 0, shift = 0;
+    const uint32_t at = pixel_at(x, y, bits, shift);
+    return at ? static_cast<uint8_t>(vm_.get<uint8_t>(at) >> shift & ((1u << bits) - 1u)) : 0;
+}
+
+void Bios::plot(uint32_t x, uint32_t y, uint8_t colour) {
+    uint32_t bits = 0, shift = 0;
+    const uint32_t at = pixel_at(x, y, bits, shift);
+    if (!at) return;
+    if (bits == 8) return void(vm_.put(at, colour));
+    const uint32_t mask = ((1u << bits) - 1u) << shift, old = vm_.get<uint8_t>(at), v = static_cast<uint32_t>(colour) << shift & mask;
+    vm_.put(at, static_cast<uint8_t>(colour & 0x80u ? old ^ v : (old & ~mask) | v)); // bit 7: exclusive or
+}
+
+// A character of the font of INT 43h, and of INT 1Fh for the upper half in CGA modes
+void Bios::draw(uint8_t c, uint8_t colour, uint32_t row, uint32_t column) {
+    const uint32_t height = bda<uint16_t>(kCharHeight);
+    const bool upper = c >= 0x80 && bda<uint8_t>(kMode) != kVga256;
+    const uint16_t font[2] = {vm_.get<uint16_t>(upper ? 0x1F * 4u : 0x43 * 4u), vm_.get<uint16_t>((upper ? 0x1F * 4u : 0x43 * 4u) + 2u)};
+    const uint32_t at = linear(font[1], font[0]) + (upper ? c - 0x80u : c) * height;
+    for (uint32_t y = 0; y < height; ++y)
+        for (uint32_t x = 0, bits = vm_.get<uint8_t>(at + y); x < 8; ++x) {
+            const bool set = bits & 0x80u >> x;
+            if (set || !(colour & 0x80u) || upper) plot(column * 8u + x, row * height + y, set ? colour : 0);
+        }
+}
+
+// --- Characters ---
+
+void Bios::scroll(uint8_t lines, uint8_t attribute, uint32_t top, uint32_t left, uint32_t bottom, uint32_t right, bool down) {
+    if (bottom >= rows()) bottom = rows() - 1u;
+    if (right >= columns()) right = columns() - 1u;
     if (top > bottom || left > right) return;
-    const int height = bottom - top + 1;
-    if (lines == 0 || lines > height) lines = static_cast<uint8_t>(height);
-    for (int i = 0; i < height; ++i) {
-        const int to = down ? bottom - i : top + i, from = down ? to - lines : to + lines;
-        const bool blank = from < top || from > bottom;
-        for (uint32_t x = left; x <= right; ++x)
-            vm_.put(cell(page, static_cast<uint8_t>(to), static_cast<uint8_t>(x)),
-                    blank ? static_cast<uint16_t>(attribute << 8 | ' ') : vm_.get<uint16_t>(cell(page, static_cast<uint8_t>(from), static_cast<uint8_t>(x))));
+    const uint32_t height = bottom - top + 1u, n = lines == 0 || lines > height ? height : lines, unit = text_mode() ? 1 : bda<uint16_t>(kCharHeight);
+    const uint8_t page = bda<uint8_t>(kPage);
+    for (uint32_t i = 0; i < height * unit; ++i) {
+        const uint32_t to = down ? (bottom + 1u) * unit - 1u - i : top * unit + i;
+        const bool blank = i >= (height - n) * unit;
+        const uint32_t from = down ? to - n * unit : to + n * unit;
+        if (text_mode())
+            for (uint32_t x = left; x <= right; ++x) vm_.put(cell(page, to, x), blank ? static_cast<uint16_t>(attribute << 8 | ' ') : vm_.get<uint16_t>(cell(page, from, x)));
+        else
+            for (uint32_t x = left * 8u; x < (right + 1u) * 8u; ++x) plot(x, to, blank ? attribute & 0x7Fu : pixel(x, from));
     }
 }
 
-void Bios::teletype(uint8_t c) {
+void Bios::teletype(uint8_t c, uint8_t colour) {
     const uint8_t page = bda<uint8_t>(kPage);
     const uint16_t at = bda<uint16_t>(kCursor + page * 2u);
-    uint8_t column = static_cast<uint8_t>(at), row = static_cast<uint8_t>(at >> 8);
-    if (c == '\b') column = column ? static_cast<uint8_t>(column - 1u) : 0;
+    uint32_t column = at & 0xFFu, row = at >> 8;
+    if (c == '\b') column -= column ? 1u : 0u;
     else if (c == '\r') column = 0;
     else if (c == '\n') ++row;
     else if (c != 7) {
-        if (bda<uint8_t>(kMode) <= 3) vm_.put(cell(page, row, column), c);
-        if (++column >= kColumns) column = 0, ++row;
+        if (text_mode()) vm_.put(cell(page, row, column), c);
+        else draw(c, colour, row, column);
+        if (++column >= columns()) column = 0, ++row;
     }
-    if (row >= kRows) {
-        row = kRows - 1u;
-        if (bda<uint8_t>(kMode) <= 3) scroll(1, vm_.get<uint8_t>(cell(page, row, column) + 1u), 0, 0, kRows - 1u, kColumns - 1u, false);
+    if (row >= rows()) {
+        row = rows() - 1u;
+        scroll(1, text_mode() ? vm_.get<uint8_t>(cell(page, row, column) + 1u) : 0, 0, 0, row, columns() - 1u, false);
     }
     set_bda(kCursor + page * 2u, static_cast<uint16_t>(row << 8 | column));
+    show_cursor();
 }
 
-void Bios::put_char(uint8_t c) {
-    teletype(c);
-    console_.write(c);
+void Bios::put_char(uint8_t c, uint8_t colour) {
+    teletype(c, colour);
+    if (!machine_->screen_shown()) console_.write(c);
+}
+
+// --- Services ---
+
+// INT 10h, AH=10h: attribute registers and palette
+void Bios::palette() {
+    Vga& vga = machine_->vga();
+    const uint8_t bl = static_cast<uint8_t>(g_->rbx), bh = static_cast<uint8_t>(g_->rbx >> 8);
+    const uint32_t es_dx = linear(g_->es.selector, g_->rdx), first = static_cast<uint16_t>(g_->rbx), n = static_cast<uint16_t>(g_->rcx);
+    switch (al()) {
+    case 0x00:
+        if (bl < kVgaAttrRegs) vga.set_attr(bl, bh);
+        return;
+    case 0x01: return vga.set_attr(0x11, bh);
+    case 0x02:
+        for (uint32_t i = 0; i < 17; ++i) vga.set_attr(i < 16 ? i : 0x11, vm_.get<uint8_t>(es_dx + i));
+        return;
+    case 0x03: return vga.set_attr(kVgaAttrMode, static_cast<uint8_t>(bl ? vga.attr(kVgaAttrMode) | kVgaAttrBlink : vga.attr(kVgaAttrMode) & ~kVgaAttrBlink));
+    case 0x07: return bl < kVgaAttrRegs ? set_high(g_->rbx, vga.attr(bl)) : void();
+    case 0x08: return set_high(g_->rbx, vga.attr(0x11));
+    case 0x09:
+        for (uint32_t i = 0; i < 17; ++i) vm_.put(es_dx + i, vga.attr(i < 16 ? i : 0x11));
+        return;
+    case 0x10: {
+        uint8_t(&c)[3] = vga.dac(first);
+        c[0] = static_cast<uint8_t>(g_->rdx >> 8 & 0x3Fu), c[1] = static_cast<uint8_t>(g_->rcx >> 8 & 0x3Fu), c[2] = static_cast<uint8_t>(g_->rcx & 0x3Fu);
+        return;
+    }
+    case 0x12:
+    case 0x17:
+        for (uint32_t i = 0; i < n * 3u; ++i) {
+            uint8_t& c = vga.dac(first + i / 3u)[i % 3u];
+            if (al() == 0x12) c = vm_.get<uint8_t>(es_dx + i) & 0x3Fu;
+            else vm_.put(es_dx + i, c);
+        }
+        return;
+    case 0x15: {
+        const uint8_t(&c)[3] = vga.dac(first);
+        set_high(g_->rdx, c[0]), set_high(g_->rcx, c[1]), set_low(g_->rcx, c[2]);
+        return;
+    }
+    default: return;
+    }
+}
+
+// INT 10h, AH=11h: character generator
+void Bios::fonts() {
+    Vga& vga = machine_->vga();
+    const uint8_t which = al() & 0x0Fu;
+    const uint32_t rom = which == 2 || which == 3 ? kRomFont8 : kRomFont16;
+    if (al() < 0x20) {
+        const bool user = which == 0;
+        const uint32_t height = user ? static_cast<uint8_t>(g_->rbx >> 8) : rom == kRomFont8 ? 8 : 16, from = user ? linear(g_->es.selector, g_->rbp) : linear(kRom, rom);
+        const uint32_t first = user ? static_cast<uint16_t>(g_->rdx) : 0, n = user ? static_cast<uint16_t>(g_->rcx) : 256;
+        if (!text_mode() || which == 3 || height == 0 || height > sizeof(vga.glyph(0))) return;
+        for (uint32_t i = 0; i < n * height; ++i) vga.glyph(first + i / height)[i % height] = vm_.get<uint8_t>(from + i);
+        if (al() < 0x10) return;
+        set_bda(kCharHeight, static_cast<uint16_t>(height)); // and as many lines as fit
+        set_bda(kLastRow, static_cast<uint8_t>(400u / height - 1u));
+        set_bda(kPageBytes, static_cast<uint16_t>((400u / height * columns() * 2u + 0xFFu) & ~0xFFu));
+        vga.set_crtc(kVgaCrtcMaxScan, static_cast<uint8_t>((vga.crtc(kVgaCrtcMaxScan) & ~0x1Fu) | (height - 1u)));
+        return show_cursor();
+    }
+    if (al() == 0x30) {
+        const uint8_t bh = static_cast<uint8_t>(g_->rbx >> 8);
+        uint16_t at[2] = {static_cast<uint16_t>(bh == 6 || bh == 2 ? kRomFont16 : bh == 4 ? kRomFont8 + 0x400 : kRomFont8), kRom};
+        if (bh < 2)
+            for (uint32_t i = 0; i < 2; ++i) at[i] = vm_.get<uint16_t>((bh ? 0x43 : 0x1F) * 4u + i * 2u);
+        set_seg(g_->es, at[1]), set16(g_->rbp, at[0]);
+        set16(g_->rcx, bda<uint16_t>(kCharHeight));
+        return set_low(g_->rdx, bda<uint8_t>(kLastRow));
+    }
+    if (al() > 0x24) return;
+    const uint16_t at[2] = {al() <= 0x21 ? static_cast<uint16_t>(g_->rbp) : static_cast<uint16_t>(rom), al() <= 0x21 ? g_->es.selector : kRom};
+    vm_.put((al() == 0x20 ? 0x1F : 0x43) * 4u, at);
+    if (al() != 0x20) set_bda(kCharHeight, al() == 0x21 ? static_cast<uint16_t>(g_->rcx) : static_cast<uint16_t>(rom == kRomFont8 ? 8 : 16));
 }
 
 void Bios::video() {
-    const uint8_t page = static_cast<uint8_t>(g_->rbx >> 8) & 7u;
+    const uint8_t page = static_cast<uint8_t>(g_->rbx >> 8) & 7u, bl = static_cast<uint8_t>(g_->rbx);
     const uint32_t cursor = kCursor + page * 2u;
     const uint16_t at = bda<uint16_t>(cursor), cx = static_cast<uint16_t>(g_->rcx), dx = static_cast<uint16_t>(g_->rdx);
-    const uint8_t row = static_cast<uint8_t>(at >> 8), column = static_cast<uint8_t>(at);
+    const uint32_t row = at >> 8, column = at & 0xFFu;
     switch (ah()) {
     case 0x00: return set_mode(al());
-    case 0x01: return set_bda(kCursorShape, cx);
-    case 0x02: return set_bda(cursor, dx);
+    case 0x01: return set_bda(kCursorShape, cx), show_cursor();
+    case 0x02: return set_bda(cursor, dx), show_cursor();
     case 0x03: return set16(g_->rcx, bda<uint16_t>(kCursorShape)), set16(g_->rdx, at);
-    case 0x05: return set_bda(kPage, static_cast<uint8_t>(al() & 7u));
+    case 0x05: return set_bda(kPage, static_cast<uint8_t>(al() & 7u)), show_cursor();
     case 0x06:
-    case 0x07:
-        return scroll(al(), static_cast<uint8_t>(g_->rbx >> 8), static_cast<uint8_t>(cx >> 8), static_cast<uint8_t>(cx), static_cast<uint8_t>(dx >> 8), static_cast<uint8_t>(dx), ah() == 0x07);
-    case 0x08: return set16(g_->rax, vm_.get<uint16_t>(cell(page, row, column)));
+    case 0x07: return scroll(al(), static_cast<uint8_t>(g_->rbx >> 8), cx >> 8, cx & 0xFFu, dx >> 8, dx & 0xFFu, ah() == 0x07);
+    case 0x08: return set16(g_->rax, text_mode() ? vm_.get<uint16_t>(cell(page, row, column)) : 0);
     case 0x09:
     case 0x0A:
-        for (uint32_t i = 0; i < cx && row * kColumns + column + i < kRows * kColumns; ++i) {
-            const uint32_t to = cell(page, row, column) + i * 2u;
-            vm_.put(to, al());
-            if (ah() == 0x09) vm_.put(to + 1u, static_cast<uint8_t>(g_->rbx));
+        for (uint32_t i = 0; i < cx && row * columns() + column + i < rows() * columns(); ++i) {
+            const uint32_t x = column + i;
+            if (!text_mode()) {
+                draw(al(), bl, row + x / columns(), x % columns());
+                continue;
+            }
+            vm_.put(cell(page, row, x), al());
+            if (ah() == 0x09) vm_.put(cell(page, row, x) + 1u, bl);
         }
         return;
-    case 0x0E: return put_char(al());
+    case 0x0B: { // the palettes of a CGA
+        Vga& vga = machine_->vga();
+        if (page == 0) return vga.set_attr(0, static_cast<uint8_t>((bl & 7u) | (bl & 8u) << 1));
+        for (uint32_t i = 1; i < 4; ++i) vga.set_attr(i, static_cast<uint8_t>((i * 2u + (bl & 1u)) | 0x10u));
+        return;
+    }
+    case 0x0C: return plot(cx, dx, al());
+    case 0x0D: return set_low(g_->rax, pixel(cx, dx));
+    case 0x0E: return put_char(al(), bl);
     case 0x0F:
-        set16(g_->rax, bda<uint16_t>(kWidth) << 8 | bda<uint8_t>(kMode));
+        set16(g_->rax, columns() << 8 | bda<uint8_t>(kMode));
         return set_high(g_->rbx, bda<uint8_t>(kPage));
+    case 0x10: return palette();
+    case 0x11: return fonts();
     case 0x12:
-        if (static_cast<uint8_t>(g_->rbx) == 0x10) set16(g_->rbx, 3), set16(g_->rcx, 9); // colour, 256 KiB
+        if (bl == 0x10) set16(g_->rbx, 3), set16(g_->rcx, 9); // colour, 256 KiB
         return;
     case 0x13: {
         const bool attributes = al() & 2u;
         uint32_t from = linear(g_->es.selector, g_->rbp);
         set_bda(cursor, dx);
         for (uint32_t i = 0; i < cx; ++i) {
-            const uint8_t c = vm_.get<uint8_t>(from++), a = attributes ? vm_.get<uint8_t>(from++) : static_cast<uint8_t>(g_->rbx);
+            const uint8_t c = vm_.get<uint8_t>(from++), a = attributes ? vm_.get<uint8_t>(from++) : bl;
             const uint16_t to = bda<uint16_t>(cursor);
-            if (c >= ' ') vm_.put(cell(page, static_cast<uint8_t>(to >> 8), static_cast<uint8_t>(to)) + 1u, a);
-            put_char(c);
+            if (c >= ' ' && text_mode()) vm_.put(cell(page, to >> 8, to & 0xFFu) + 1u, a);
+            put_char(c, a);
         }
-        if (!(al() & 1u)) set_bda(cursor, at);
+        if (!(al() & 1u)) set_bda(cursor, at), show_cursor();
         return;
     }
     case 0x1A:

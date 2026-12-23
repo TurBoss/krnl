@@ -83,13 +83,20 @@ void Machine::start_devices() {
 }
 
 // HLT: until an interrupt comes.
+void Machine::show_frame(uint64_t now) {
+    if (now < next_frame_) return;
+    screen_->frame(*this, now);
+    next_frame_ = now_ns() + kFrameNs;
+}
+
 void Machine::wait() {
     uart_.flush(1);
     console_.flush();
     for (uint64_t now = now_ns(); stop_ == Stop::kNone; now = now_ns()) {
+        show_frame(now);
         update_irqs(now);
         if (pics_.pending()) return;
-        const uint64_t due = min(pit_.next_irq(), devices_due());
+        const uint64_t due = min(min(pit_.next_irq(), devices_due()), next_frame_);
         const int ms = due == kNever ? (console_.at_end() ? 1000 : -1) : due <= now ? 0 : static_cast<int>((due - now + 999'999u) / 1'000'000u);
         take_input(ms);
     }
@@ -98,6 +105,7 @@ void Machine::wait() {
 Machine::Stop Machine::run() {
     tsc_khz_ = measure_tsc_khz();
     pics_.set_level(pci_.level_irqs());
+    if (screen_) next_frame_ = 0;
     abi::VmRun r{};
     while (stop_ == Stop::kNone) {
         const uint64_t now = now_ns();
@@ -107,12 +115,13 @@ Machine::Stop Machine::run() {
             input_ns_ = take_input(0) ? kBusyInputNs : input_ns_ < kInputNs / 2u ? input_ns_ * 2u : kInputNs;
             next_input_ = now + input_ns_;
         }
+        show_frame(now);
         update_irqs(now);
         if (pics_.pending()) {
             if (r.exit.irq_ready && !(r.event & abi::kVmEventValid)) r.event = abi::kVmEventIrq | pics_.ack();
             else r.flags |= abi::kVmRunIrqWindow;
         }
-        const uint64_t until = min(min(pit_.next_irq(), devices_due()), next_input_);
+        const uint64_t until = min(min(pit_.next_irq(), devices_due()), min(next_input_, next_frame_));
         r.limit_us = until > now ? static_cast<uint32_t>((until - now) / 1000u + 1u) : 1u;
         if (!vm_.run(r)) {
             fprintf(stderr, "vrtl: the kernel cannot run the VM\n");
@@ -208,6 +217,10 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
     }
     if (port == kCmosIndex || port == kCmosData) {
         rtc_.io(port, in, v);
+        return true;
+    }
+    if (Vga::has(port)) {
+        vga_.io(port, in, v, now_ns());
         return true;
     }
     if (port == kPort92) {

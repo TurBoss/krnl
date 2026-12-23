@@ -675,6 +675,10 @@ EXT2_CXX_TOOLS := $(SYSINFO_TOOLS) login su passwd chown chgrp arecord df top dm
 
 ifeq ($(TEST_IMAGE),1)
 TESTS_RIVR_TOOLS := $(ALL_TESTS_RIVR_TOOLS)
+# DOS programs for vrtl, which are not in the repository: to /dos of the test image
+DOS_DIR ?= DOS
+DOS_FILES := $(if $(filter x86 x86_64,$(ARCH)),$(wildcard $(DOS_DIR)/*))
+$(DISK_IMG): $(DOS_FILES)
 RIVR_POSIX_CASES := $(wildcard rivr/tests/posix/cases.sh)
 $(DISK_IMG): $(RIVR_POSIX_CASES)
 EXT2_CXX_TOOLS += capturetest swaptest nettest usertest
@@ -1043,6 +1047,7 @@ ifeq ($(DISK_IMG),$(TCPDUMP_DISK))
 endif
 ifeq ($(TEST_IMAGE),1)
 	@cp $(USER_DIR)/hello_rivr.elf $(IMAGE_DIR)/ext2root/bin/hello_rivr
+	@if [ -n "$(DOS_FILES)" ]; then mkdir -p $(IMAGE_DIR)/ext2root/dos; cp $(DOS_FILES) $(IMAGE_DIR)/ext2root/dos/; fi
 endif
 	@if [ -n "$(RIVR_JIT_BACKEND)" ] && [ -f $(USER_DIR)/rivr_native.elf ]; then \
 		$(BOOT_STRIP) -o $(IMAGE_DIR)/ext2root/bin/rivr $(USER_DIR)/rivr_native.elf; \
@@ -2209,7 +2214,7 @@ $(USER_DIR)/ext2_wg.elf $(USER_DIR)/ext2_luks.elf: private USER_CXXFLAGS += -Iin
 $(USER_DIR)/ext2_luks.elf: user/common/luks.h user/common/json.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 
 VRTL_OBJS := $(patsubst user/vrtl/%.cc,$(USER_DIR)/vrtl/%.o,$(wildcard user/vrtl/*.cc))
-$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h) $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/vec.h $(LIBCXX_HEADERS)
+$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h) assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/vec.h $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(LIBCXX_CXXFLAGS) -c $< -o $@
 

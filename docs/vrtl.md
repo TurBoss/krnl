@@ -5,7 +5,7 @@
 
 ```
 vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]... [-net user]
-vrtl [-m MiB] FILE [ARGS]
+vrtl [-m MiB] [-screen auto|window|none] FILE [ARGS]
 ```
 
 `-kernel` takes a Linux bzImage (boot protocol 2.02 or later, entered in 32-bit protected mode), which krnl's own bzImage
@@ -63,6 +63,19 @@ on every backend. A service that has to wait goes back into its stub to `HLT`, s
   first one is that of `vrtl`.
 - **Input and output**: typed bytes become key strokes, escape sequences those of cursor and function keys. If the input is
   a file or pipe, the functions of DOS read it directly. Output goes to the terminal, and to the text screen at B800:0000.
+
+- **Screen**: a VGA with the text modes and the graphics modes 4, 5, 6 and 13h. Its memory is plain RAM, which `vrtl` draws
+  60 times a second into a window of the desktop (wm-srv), or without one into the middle of the display (gpu-srv). By
+  default that shows only graphics and text goes to the terminal; `-screen window` shows both, `-screen none` neither.
+  Keys come from the window or the terminal. The modes with planes (0Dh to 12h, and mode 13h unchained) are missing,
+  as is the mouse.
+
+```
+echo start gpu-srv > /proc/svc
+cd /dos; vrtl 3DBENCH2.EXE
+```
+
+The files of `DOS/` (`DOS_DIR=`) at the top of the source tree, which git does not have, come into `/dos` of the test image.
 
 There are no file control blocks (functions 0Fh to 24h), long names, extended memory manager, DPMI or access to disks by
 INT 13h. A function that is missing is reported.

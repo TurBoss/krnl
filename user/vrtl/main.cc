@@ -5,6 +5,7 @@
 #include "dos.h"
 #include "machine.h"
 #include "virtio.h"
+#include "window.h"
 
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -16,7 +17,7 @@ namespace {
 
 int usage() {
     fputs("usage: vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]... [-net user]\n"
-          "       vrtl [-m MiB] FILE [ARGS]\n"
+          "       vrtl [-m MiB] [-screen auto|window|none] FILE [ARGS]\n"
           "Runs a Linux bzImage or a Multiboot kernel with a serial console, or a DOS program,\n"
           "whose drive C is the current directory.\n"
           "Ctrl-A x ends it.\n",
@@ -61,7 +62,7 @@ const char* stop_name(Machine::Stop s) {
 extern "C" int main(int argc, char** argv) {
     const char *kernel = nullptr, *append = "", *initrd = nullptr;
     usr::Vec<char*> disks;
-    bool net = false;
+    bool net = false, window = true, window_text = false;
     unsigned long mib = 128;
     constexpr unsigned long kMinMib = 2, kMaxMib = 3072; // below the PCI hole
     int i = 1;
@@ -73,6 +74,7 @@ extern "C" int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "-initrd")) initrd = value;
         else if (!strcmp(argv[i], "-disk")) disks.push(value);
         else if (!strcmp(argv[i], "-net") && !strcmp(value, "user")) net = true;
+        else if (!strcmp(argv[i], "-screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w';
         else if (!strcmp(argv[i], "-m")) {
             char* end = nullptr;
             mib = strtoul(value, &end, 10);
@@ -92,7 +94,8 @@ extern "C" int main(int argc, char** argv) {
         if (!vm.create(extended ? static_cast<uint64_t>(mib) << 20 : kRealMemory)) return 1;
         PciBus none;
         Dos dos(vm, console);
-        Machine machine(vm, console, none, &dos);
+        Window screen(vm.ring(), argv[i], window_text);
+        Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
         console.open();
         if (!dos.start(machine, argv[i], argc - i - 1, argv + i + 1)) return 1;
         const Machine::Stop stop = machine.run();

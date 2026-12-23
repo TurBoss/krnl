@@ -16,6 +16,7 @@ using namespace hw;
 static uint8_t bcd(int n) { return static_cast<uint8_t>(n / 10 << 4 | n % 10); }
 
 void Bios::install(Machine& machine) {
+    machine_ = &machine;
     for (uint32_t v = 0; v < kVectors; ++v) {
         const uint8_t stub[kStub] = {0xE6, kFirmwarePort, 0xCF, 0xFB, 0xF4, 0xEB, 0xF9, 0x90}; // OUT; IRET; and to wait: STI; HLT; JMP to the OUT
         vm_.put(linear(kRom, v * kStub), stub);
@@ -32,6 +33,10 @@ void Bios::install(Machine& machine) {
         {0x50, 0xB0, 0x20, 0xE6, 0xF0, 0xE6, 0xA0, 0xE6, 0x20, 0x58, 0xCD, 0x02, 0xCF}, // as an NMI
     };
     vm_.put(linear(kRom, kHandlers), handlers);
+    memcpy(vm_.at(linear(kRom, kRomFont16), kFont16), g_font16, kFont16);
+    memcpy(vm_.at(linear(kRom, kRomFont8), kFont8), g_font8, kFont8);
+    const uint16_t upper[2] = {kRomFont8 + kFont8 / 2u, kRom};
+    vm_.put(0x1F * 4u, upper);
     vm_.put(linear(kRom, 0xFFF5), "01/01/92"); // its zero falls onto the byte before the model
     vm_.put(linear(kRom, 0xFFFE), static_cast<uint8_t>(0xFC)); // AT
 

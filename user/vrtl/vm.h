@@ -20,6 +20,7 @@ public:
     // Creates the VM with bytes of RAM from address 0; prints why it cannot.
     bool create(uint64_t bytes);
 
+    abi::IoRing& ring() { return ring_; } // of the process
     const abi::VmCaps& caps() const { return caps_; }
     uint64_t ram_size() const { return ram_size_; }
 

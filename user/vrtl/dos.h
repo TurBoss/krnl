@@ -39,7 +39,7 @@ protected:
     // Lets the caller wait for an interrupt and then call again.
     void again() { g_->rip = (g_->rip & ~7ull) | 3u; }
     bool key(bool take, uint16_t& code); // scan code and character
-    void put_char(uint8_t c);            // on the screen, and to the terminal
+    void put_char(uint8_t c, uint8_t colour = 15); // on the screen, or to the terminal if that shows the text
 
     template <class T> T bda(uint32_t at) const { return vm_.get<T>(0x400u + at); }
     template <class T> void set_bda(uint32_t at, T v) { vm_.put(0x400u + at, v); }
@@ -51,10 +51,20 @@ protected:
 
 private:
     void video();
+    void palette();
+    void fonts();
     void set_mode(uint8_t mode);
-    void scroll(uint8_t lines, uint8_t attribute, uint8_t top, uint8_t left, uint8_t bottom, uint8_t right, bool down);
-    uint32_t cell(uint8_t page, uint8_t row, uint8_t column) const;
-    void teletype(uint8_t c);
+    void show_cursor();
+    bool text_mode() const;
+    uint32_t columns() const;
+    uint32_t rows() const;
+    uint32_t cell(uint8_t page, uint32_t row, uint32_t column) const;
+    uint32_t pixel_at(uint32_t x, uint32_t y, uint32_t& bits, uint32_t& shift) const; // its address, or 0
+    uint8_t pixel(uint32_t x, uint32_t y) const;
+    void plot(uint32_t x, uint32_t y, uint8_t colour);
+    void draw(uint8_t c, uint8_t colour, uint32_t row, uint32_t column);
+    void scroll(uint8_t lines, uint8_t attribute, uint32_t top, uint32_t left, uint32_t bottom, uint32_t right, bool down);
+    void teletype(uint8_t c, uint8_t colour);
     void keyboard_irq();
     void push_key(uint16_t code);
     void system();
