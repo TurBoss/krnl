@@ -39,6 +39,12 @@ SysBo* sys_find(uint32_t gpu, uint64_t bytes);
 void batch_uses(uint64_t off, uint64_t bytes);
 // batch_copy as a job of its own, ordered with CPU access to both images
 bool tlb_copy(const TargetKey& dst, const TargetKey& src, const gpu::pipe::Rect& r);
+// Maps the display memory at FbDev::vram_bus when that changed (a mode set), after all work on the old one
+void display_sync(FbDev* self);
+// The GPU reaches [off, off + bytes): sys memory, or display memory while it is mapped
+bool reachable(uint64_t off, uint64_t bytes);
+// Every buffer, texture and target of st is reachable
+bool state_reachable(const gpu::pipe::State& st, bool indexed);
 // Submits the open batch
 bool flush(Device& d);
 // Waits for all queued work (FbDev::hw_wait_idle)

@@ -160,6 +160,8 @@ bool tex_copy_hook(FbDev* self, const P::Texture& t, uint32_t level, uint32_t la
                    uint64_t vram_off, uint32_t pitch, bool to_mem) {
     Device& d = *g_pipe.dev;
     if (aspect || t.samples != 1 || t.stencil || r.x || r.y || (!t.driver_layout && !t.tiling)) return false;
+    display_sync(self);
+    if (!reachable(t.mem.vram, t.mem.size) || !reachable(vram_off, 1)) return false;
     P::Surface s;
     s.mem = t.mem, s.fmt = t.fmt, s.target = t.target, s.tiling = t.tiling, s.use = t.use;
     s.tex_width = t.width, s.tex_height = t.height, s.depth = t.depth, s.levels = t.levels, s.level = level, s.layer = layer;
@@ -239,14 +241,47 @@ bool color_read(FbDev* self, const ColorSurf& c, const P::Rect& r, uint8_t* out,
     return color_rows(self, c, r, out, false);
 }
 
-bool clear(FbDev*, P::State& st, const P::Clear& c) {
+bool clear(FbDev* self, P::State& st, const P::Clear& c) {
     Device& d = *g_pipe.dev;
-    return batch_clear(d, g_pipe.queue, g_pipe.arena, g_pipe.batch, st, c);
+    display_sync(self);
+    return state_reachable(st, false) && batch_clear(d, g_pipe.queue, g_pipe.arena, g_pipe.batch, st, c);
 }
 
 } // namespace
 
 void wait_idle_hook(FbDev* self) { wait_idle(self); }
+
+void display_sync(FbDev* self) {
+    Device& d = *g_pipe.dev;
+    const uint64_t bus = self->vram_bus;
+    if (bus == d.display_bus || !d.display_bytes) return;
+    wait_idle(self);
+    if (d.display_bus) d.table.unmap(kVaBase, d.display_bytes);
+    d.display_bus = bus && d.table.map_linear(kVaBase, bus, d.display_bytes, true) ? bus : 0;
+    (void)mmu_flush(d);
+}
+
+bool reachable(uint64_t off, uint64_t bytes) {
+    const Device& d = *g_pipe.dev;
+    return !bytes || off >= d.display_bytes || d.display_bus;
+}
+
+bool state_reachable(const P::State& st, bool indexed) {
+    auto surf = [](const P::Surface& f) { return !f.valid() || reachable(f.mem.vram, f.mem.size); };
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (!surf(st.color[i])) return false;
+    if (!surf(st.zs) || !surf(st.stencil)) return false;
+    for (uint32_t i = 0; i < st.nattrib; ++i)
+        if (!reachable(st.vb[st.attrib[i].slot].mem.vram, st.vb[st.attrib[i].slot].mem.size)) return false;
+    if (indexed && !reachable(st.ib.mem.vram, st.ib.mem.size)) return false;
+    for (uint32_t g = 0; g < P::kGfxStages; ++g) {
+        for (const P::TexBinding& t : st.tex[g])
+            if (t.bound() && !reachable(t.tex.mem.vram, t.tex.mem.size)) return false;
+        for (const P::CBuf& c : st.cb[g])
+            if (!c.cpu && !reachable(c.mem.vram, c.mem.size)) return false;
+    }
+    return true;
+}
 
 bool tlb_copy(const TargetKey& dst, const TargetKey& src, const P::Rect& r) {
     if (!batch_copy(*g_pipe.dev, g_pipe.queue, g_pipe.arena, g_pipe.batch, dst, src, r)) return false;

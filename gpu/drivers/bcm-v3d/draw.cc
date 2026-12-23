@@ -379,12 +379,16 @@ bool indices(FbDev* self, Arena& a, const P::IndexBuffer& ib, const P::Draw& dr,
     return true;
 }
 
-bool draw_supported(FbDev*, const P::State& st, const P::Draw& dr) { return supported(st, dr, g_pipe.dev->ver()); }
+bool draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) {
+    display_sync(self);
+    return supported(st, dr, g_pipe.dev->ver()) && state_reachable(st, dr.indexed);
+}
 
 bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     Device& d = *g_pipe.dev;
     const uint32_t ver = d.ver();
-    if (!supported(st, dr, ver)) return false;
+    display_sync(self);
+    if (!supported(st, dr, ver) || !state_reachable(st, dr.indexed)) return false;
     if (!dr.count || !dr.instances) return true;
     Batch& b = g_pipe.batch;
     Arena& a = g_pipe.arena;

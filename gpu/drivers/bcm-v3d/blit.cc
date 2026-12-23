@@ -74,6 +74,8 @@ uint32_t ret_of(abi::PipeFmt f) {
 bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr,
                abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
     if (!dst.valid() || !src.valid() || dst.samples != 1 || src.samples != 1) return false;
+    display_sync(self);
+    if (!reachable(dst.mem.vram, dst.mem.size) || !reachable(src.mem.vram, src.mem.size)) return false;
     if (P::fmt_info(dst.fmt).kind == P::kDepth || P::fmt_info(src.fmt).kind == P::kDepth) return false;
     // Same pixels in both: a copy through the tile buffer, which also reads linear sources
     const bool same = !mirror_x && !mirror_y && dr.x == sr.x && dr.y == sr.y && dr.w == sr.w && dr.h == sr.h;

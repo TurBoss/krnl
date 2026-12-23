@@ -48,11 +48,10 @@ bool bring_up(abi::IoRing& ring, FbDev& display, Device& d) {
     }
     log_ident(d);
     if (!mmu_init(d, usr::query_system_ram_bytes(ring))) return power_down(d, false), fail(ring, "no page table");
-    // The display memory first, so that its offsets are those of VRAM
+    // VA for the display memory first, so that its offsets are those of VRAM; mapped once vram_bus is known
     const uint64_t shown = (display.vram_bytes + pte::kPage - 1) & ~uint64_t{pte::kPage - 1};
-    if (display.fb_dma && shown && kVaBase + shown <= d.va_bytes &&
-        d.table.map_linear(kVaBase, display.fb_dma, shown, true))
-        d.display_bytes = shown;
+    if (kVaBase + shown > d.va_bytes) return power_down(d, false), fail(ring, "display memory beyond the VA space");
+    d.display_bytes = shown;
     const uint64_t heap = (kVaBase + d.display_bytes + pte::kSuperPage - 1) & ~uint64_t{pte::kSuperPage - 1};
     if (heap >= d.va_bytes || !d.va.init(heap, d.va_bytes - heap)) return power_down(d, false), fail(ring, "no VA space");
     d.irq_claimed = d.irq && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, d.irq, 0, 0, 0, 0x3d1)) == 0;
@@ -69,11 +68,6 @@ void attach_bcm_v3d(abi::IoRing& ring, FbDev& display) {
     // No 3D for the display unless the binner, renderer, MMU and interrupt path work
     if (g_dev.ready && !selftest(g_dev, g_pipe.queue)) g_dev.ready = false;
     if (!g_dev.ready) return;
-    // Targets in display memory are only drawn with when the GPU reaches it (FbDev::fb_dma)
-    if (display.vram_bytes && !g_dev.display_bytes) {
-        fail(ring, "display memory not mapped: no 3D");
-        return;
-    }
     attach_memory(display, g_dev);
     attach_draw(display);
     display.hw_3d_accel = display.hw_stencil = true;

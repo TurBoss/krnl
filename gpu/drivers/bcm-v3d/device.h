@@ -57,7 +57,8 @@ struct Device {
     Dma mbox_buf, table_mem, scratch;
     PageTable table;
     uint64_t va_bytes = 0;
-    uint64_t display_bytes = 0; // mapped from kVaBase on
+    uint64_t display_bytes = 0; // VA from kVaBase on kept for the display memory (FbDev::vram_bytes)
+    uint64_t display_bus = 0;   // FbDev::vram_bus mapped there, 0: unmapped
     gpu::RangeHeap va;
 
     uint32_t resets = 0, mmu_faults = 0, last_fault_id = 0;

@@ -73,6 +73,7 @@ uint64_t submit(Device&, Queue& q, const Job& j) {
 void progress(Device&, Queue& q) { q.done_seq = q.next_seq - 1; }
 bool wait(Device& d, Queue& q, uint64_t seq, uint64_t) { return progress(d, q), q.done_seq >= seq; }
 void stop_all(Device&, Queue&) {}
+bool mmu_flush(Device&) { return true; }
 
 #ifdef DRAW_TEST_STUB_COMPILER
 // Programs of the shape the compiler produces; the code is QPU nops
@@ -390,6 +391,24 @@ static void test_draw(uint32_t ver) {
     mem.hw_sys_give(&mem, rows_off), mem.hw_sys_give(&mem, tex_off);
     mem.hw_sys_give(&mem, sys_off);
     CHECK(g_pipe.sys.size() == 0 && mem.sys_used == 0);
+    // Display memory: refused until vram_bus is known, mapped at kVaBase then, remapped when it moves
+    {
+        std::vector<uint32_t> pt(4096);
+        d.table.attach(pt.data(), 4096);
+        d.display_bytes = 16384;
+        P::State ds = st;
+        ds.color[0].mem = {0, 64 * 256};
+        dr = {}, dr.count = 3;
+        fb.vram_bus = 0;
+        CHECK(!fb.pipe_draw_supported(&fb, ds, dr) && d.display_bus == 0);
+        fb.vram_bus = 0x200000;
+        CHECK(fb.pipe_draw_supported(&fb, ds, dr) && d.display_bus == 0x200000 && pt[kVaBase / 4096] != 0);
+        const uint32_t first = pt[kVaBase / 4096];
+        fb.vram_bus = 0x400000;
+        CHECK(fb.pipe_draw_supported(&fb, ds, dr) && d.display_bus == 0x400000 && pt[kVaBase / 4096] != first);
+        CHECK(pt[(kVaBase + 16384) / 4096] == 0);
+        d.display_bytes = d.display_bus = 0, fb.vram_bus = 0;
+    }
     fb.pipe_shader_destroy(&fb, st.vs), fb.pipe_shader_destroy(&fb, st.fs);
     clear_release(&fb), blit_release(&fb);
     g_pipe.arena.release(d);

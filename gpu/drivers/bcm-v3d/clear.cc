@@ -114,6 +114,8 @@ void clear_release(FbDev* self) {
 
 bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     Device& d = *g_pipe.dev;
+    display_sync(self);
+    if (!state_reachable(st, false)) return false;
     if (!batch_clear(d, g_pipe.queue, g_pipe.arena, g_pipe.batch, st, c)) return shader_clear(self, st, c);
     targets_used(st);
     return true;
