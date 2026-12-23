@@ -21,4 +21,15 @@ template <class T, size_t N> constexpr T match_id(const IdRange<T> (&table)[N], 
     return none;
 }
 
+// Ranges may only overlap where an earlier entry lies inside a later one: a PRM-listed ID before its platform range.
+template <class T, size_t N> constexpr bool ids_ok(const IdRange<T> (&table)[N]) {
+    for (size_t i = 0; i < N; ++i) {
+        if (table[i].lo > table[i].hi) return false;
+        for (size_t j = i + 1; j < N; ++j)
+            if (table[i].lo <= table[j].hi && table[j].lo <= table[i].hi && (table[i].lo < table[j].lo || table[i].hi > table[j].hi))
+                return false;
+    }
+    return true;
+}
+
 } // namespace fb::intel

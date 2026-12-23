@@ -150,6 +150,8 @@ bool pool_init(Device& d) {
 } // namespace
 } // namespace xe
 
+bool intel_xe_claims(uint16_t device) { return (device >= 0x4905u && device <= 0x4909u) || device == 0xE212u || device == 0xE223u; }
+
 FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     using namespace xe;
     if (pinfo.vendor != abi::kPciVendIntel) return nullptr;
