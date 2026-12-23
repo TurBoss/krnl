@@ -160,8 +160,10 @@ static void gpu_jit_mem(RunCtx* ctx, uint64_t packed, uint32_t g, uint32_t exec4
     const interp::MemReq q{op, unit, target, ret, atom, mask, exec4 & 0xfu, {a, b, c}, out};
     ctx->mem_fn(ctx->mem_user, q);
 }
-static void gpu_jit_emit(RunCtx* ctx, uint32_t exec4, uint32_t end_prim, uint32_t stream) {
-    if (ctx->emit_fn) ctx->emit_fn(ctx->emit_user, exec4, end_prim != 0, static_cast<uint8_t>(stream));
+static void gpu_jit_emit(RunCtx* ctx, uint32_t exec4, uint32_t end_prim, uint32_t stream, uint32_t g) {
+    if (!ctx->emit_fn) return;
+    if (ctx->group_ptr) *ctx->group_ptr = g;
+    ctx->emit_fn(ctx->emit_user, exec4 << (4 * g), end_prim != 0, static_cast<uint8_t>(stream));
 }
 static void gpu_jit_interp(RunCtx* ctx, uint32_t op_u, uint32_t input_idx, uint32_t g, const interp::Reg* at,
                            interp::Reg* out) {
@@ -1738,7 +1740,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
             case gpu::shader::Op::kEmit:
             case gpu::shader::Op::kEndPrim:
                 flushRange(out_base, total_regs, false);
-                B.callN(H.emit, {ctxPtr, computeExec4(), B.c64(in.op == gpu::shader::Op::kEndPrim ? 1 : 0), B.c64(in.unit)});
+                B.callN(H.emit, {ctxPtr, computeExec4(), B.c64(in.op == gpu::shader::Op::kEndPrim ? 1 : 0), B.c64(in.unit), gVal});
                 break;
 
             case gpu::shader::Op::kInterpC:
@@ -2092,7 +2094,7 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
     H.ddy4 = declExt(M, "gpu_jit_ddy4", IT_VOID, {IT_W, IT_W, IT_W})->index;
     H.tex = declExt(M, "gpu_jit_tex", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
     H.mem = declExt(M, "gpu_jit_mem", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
-    H.emit = declExt(M, "gpu_jit_emit", IT_VOID, {IT_W, IT_W, IT_W, IT_W})->index;
+    H.emit = declExt(M, "gpu_jit_emit", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W})->index;
     H.interp = declExt(M, "gpu_jit_interp", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W, IT_W})->index;
     H.double4 = declExt(M, "gpu_jit_double4", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W})->index;
     H.fetch_rel = declExt(M, "gpu_jit_fetch_rel", IT_VOID, {IT_W, IT_W, IT_W, IT_W, IT_W})->index;
