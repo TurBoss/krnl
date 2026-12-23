@@ -749,19 +749,19 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         d.base.vram_bytes = d.base.fb_bytes;
         bool fp = false;
 #if defined(__x86_64__)
-        fp = pineview_requested(ring, "pnv_fp");
-        if (pineview_requested(ring, "pnv_ring128")) d.ring_bytes = 128u << 10;
-        else if (pineview_requested(ring, "pnv_ring64")) d.ring_bytes = 64u << 10;
+        fp = usr::cmdline_has(ring, "pnv_fp");
+        if (usr::cmdline_has(ring, "pnv_ring128")) d.ring_bytes = 128u << 10;
+        else if (usr::cmdline_has(ring, "pnv_ring64")) d.ring_bytes = 64u << 10;
 #endif
         pineview_accel(&d, fp);
         usr::KlogLine(ring).s("[i915] command ring KiB ").u(d.ring_bytes >> 10);
 #if defined(__x86_64__)
-        const bool async = pineview_requested(ring, "pnv_async");
-        const bool batch = pineview_requested(ring, "pnv_batch");
+        const bool async = usr::cmdline_has(ring, "pnv_async");
+        const bool batch = usr::cmdline_has(ring, "pnv_batch");
         if ((async || batch) && pineview_options(&d.base, async, batch))
             usr::KlogLine(ring).s("[i915] async ").u(async).s(" batch ").u(batch);
-        if (pineview_requested(ring, "pnv_gtt")) {
-            const bool large = pineview_requested(ring, "pnv_gtt64");
+        if (usr::cmdline_has(ring, "pnv_gtt")) {
+            const bool large = usr::cmdline_has(ring, "pnv_gtt64");
             if (large) {
                 const auto& a = pinfo.bar[2];
                 const auto& t = pinfo.bar[3];
@@ -770,8 +770,8 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
                     d.gtt_max_entries = pnv::extended;
             }
             const char* result = pnv::expand(d, pinfo, large);
-            if (pineview_requested(ring, "pnv_stage")) pineview_upload_init(&d.base);
-            if (pineview_requested(ring, "pnv_vbo")) pineview_vertex_probe(&d);
+            if (usr::cmdline_has(ring, "pnv_stage")) pineview_upload_init(&d.base);
+            if (usr::cmdline_has(ring, "pnv_vbo")) pineview_vertex_probe(&d);
             const size_t start = d.base.vram_heap_start ? d.base.vram_heap_start : d.base.fb_bytes;
             usr::KlogLine(ring).s("[i915] pnv_gtt ").s(result).s(" heap KiB ").u((d.base.vram_bytes - start + (d.base.vram_low_end ? d.base.vram_low_end - d.base.fb_bytes : 0)) / 1024u);
         }

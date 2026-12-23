@@ -33,16 +33,6 @@ struct Neigh {
 Vec<Neigh*> g_neighs;
 Packet *g_loop_head = nullptr, *g_loop_tail = nullptr;
 
-Packet* keep(const uint8_t* pkt, size_t len) {
-    const size_t room = kEthHdr + len < kMinFrame ? kMinFrame : kEthHdr + len;
-    auto* p = static_cast<Packet*>(usr::malloc(sizeof(Packet) + room));
-    if (!p) return nullptr;
-    p->next = nullptr;
-    p->len = len;
-    copy_bytes(p->frame, pkt - kEthHdr, kEthHdr + len);
-    return p;
-}
-
 void send_frame(Iface* ifc, uint8_t* frame, size_t len, const uint8_t* dst, uint16_t type) {
     __builtin_memcpy(frame, dst, 6);
     __builtin_memcpy(frame + 6, ifc->mac, 6);
@@ -278,6 +268,16 @@ bool poll_loopback() {
 
 } // namespace
 
+Packet* keep_packet(const uint8_t* pkt, size_t len) {
+    const size_t room = kEthHdr + len < kMinFrame ? kMinFrame : kEthHdr + len;
+    auto* p = static_cast<Packet*>(usr::malloc(sizeof(Packet) + room));
+    if (!p) return nullptr;
+    p->next = nullptr;
+    p->len = len;
+    copy_bytes(p->frame, pkt - kEthHdr, kEthHdr + len);
+    return p;
+}
+
 bool ifaces_init() {
     Iface* lo = make<Iface>();
     if (!lo || !g_ifaces.push(lo)) return false;
@@ -311,7 +311,7 @@ void check_hotplug() {
 }
 
 bool iface_remove(Iface* ifc) {
-    if (!ifc->nic) return false;
+    if (ifc->loopback()) return false;
     dhcp_stop(ifc);
     dhcp_free(ifc);
     tcp_detach(ifc);
@@ -320,7 +320,9 @@ bool iface_remove(Iface* ifc) {
     ip_detach(ifc);
     flush_neighs(ifc);
     route_drop(ifc, nullptr);
-    release_nic(g_ring, ifc->nic);
+    wg_detach(ifc);
+    wg_free(ifc);
+    if (ifc->nic) release_nic(g_ring, ifc->nic);
     for (size_t i = 0; i < g_ifaces.size(); ++i) {
         if (g_ifaces[i] != ifc) continue;
         for (size_t k = i + 1; k < g_ifaces.size(); ++k) g_ifaces[k - 1] = g_ifaces[k];
@@ -523,9 +525,10 @@ bool link_broadcast(const Iface* ifc, const Ip& ip) {
 }
 
 bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len) {
+    if (ifc->tunnel) return wg_output(ifc, pkt, len);
     const bool v4 = (pkt[0] >> 4) == 4;
     if (!ifc->nic) {
-        Packet* p = keep(pkt, len);
+        Packet* p = keep_packet(pkt, len);
         if (!p) return false;
         ++ifc->tx_frames;
         ifc->tx_bytes += len;
@@ -557,7 +560,7 @@ bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len) {
         return true;
     }
     if (n->queued + len > kMaxQueued) return false;
-    Packet* p = keep(pkt, len);
+    Packet* p = keep_packet(pkt, len);
     if (!p) return false;
     (n->tail ? n->tail->next : n->head) = p;
     n->tail = p;

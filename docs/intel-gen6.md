@@ -290,15 +290,63 @@ A failed mode set falls back to the EDID's preferred timing. The sequence is tha
 - Host model and tests in `tmp/gen6-disp` (not committed).
 - Open: Ivy Bridge has no PCI IDs in the driver yet; interlaced modes; HDMI 12 bpc and audio; HDMI clocks below 25 MHz
   (multiplier); the IVB "enable during vertical active with inverted VSYNC" HDMI workaround; backlight PWM (the firmware's is
-  kept); eDP on PCH port D without the VBT; boot without a firmware framebuffer.
+  kept); eDP on PCH port D without the VBT.
 
-### Haswell
+### Haswell (`modeset_hsw.cc`, `iclk.cc`)
 
-- The driver keeps the pipe, link and timing of the firmware. It shows the native size of the panel; smaller modes go
-  through the panel fitter, which keeps their shape.
-- The plane is off while size and fitter change. IPS and the LP watermarks are switched off before that.
+- The firmware's pipe, link and timing are kept as long as gpu-srv asks for nothing else; the panel shows its native size,
+  smaller modes go through the fitter. The plane is off while size and fitter change; IPS and the LP watermarks are off.
 - Page flips write `DSPSURF`; with vsync they wait for `DSPSURFLIVE`.
-- Open: link training and mode setting from cold, HDMI and DisplayPort hotplug, backlight, EDID of the panel.
+- Ports: eDP is DDI A when its strap (`DDI_BUF_CTL_A` bit 0) is set; it has 4 lanes with the lane capability bit 4, else
+  2 and DDI E has the other 2 for FDI. DP or HDMI on DDI B to D from the fuse straps. AUX: DDI A on the CD clock / 2 MHz,
+  the PCH ports on 125 MHz (LPT-H) or 24 MHz (LPT-LP) / 2 MHz, precharge 3, timeout 1600 us; LPT-H retries a failed DPCD
+  read with divider 72 (PRM AUX_CH_CTL note). Rates up to HBR2 (ULX HBR); pixel clock limits: the CD clock
+  (450 MHz, 540 alternate, ULX 337.5), DVI 165, HDMI 300, VGA 171.4 (FDI x2 at 2.7 GHz) and 180.
+- Mode set (vol. 11a "Display Mode Set Sequence" for DP, HDMI/DVI and CRT, p.166-178): power well 2 (`PWR_WELL_CTL2`
+  request, wait for the state), off on the pipe and on any other pipe on the same DDI, then on. Disable: backlight, planes,
+  `PIPE_CONF` (2 frames), `TRANS_DDI_FUNC_CTL` with DDI select none, fitter, `TRANS_CLK_SEL`; for VGA the DAC, the PCH
+  transcoder, the timing override, the VGA clock and FDI RX before DDI E (PRM workaround); `DDI_BUF_CTL`, `DP_TP_CTL`,
+  wait for idle, panel power, `PORT_CLK_SEL` none; PLLs no port selects are disabled, `CLKOUT_DP` only when no PLL uses the
+  PCH SSC reference any more.
+- DP: `PORT_CLK_SEL` on the LCPLL output for the rate, DDI translations (vol. 11a p.222-224), `DP_TP_CTL` pattern 1 and the
+  buffer, training through `dp_link_train` (swing at most 2), idle pattern, then `DP_TP_STATUS` min idles and normal for
+  DDI B to D; DDI A has no status register and goes to normal after `PIPE_CONF`. eDP uses the EDP transcoder (`0x6f000`) with
+  input A on/off (pipe A) or B/C, `PIPE_VTOTAL` copied for B/C. MSA: synchronous clock, 8 bpc.
+- HDMI/DVI: a free WRPLL (`wrpll.h` of intel-common, LCPLL reference), `DDI_BUF_CTL` enabled after `PIPE_CONF`.
+- VGA (LPT-H only, refused if DDI A has 4 lanes or another DDI runs on the SPLL or on the PCH SSC): `CLKOUT_DP` over the
+  sideband (`SBI_*` `0xc6000`, iCLK `SSCCTL1`, FDI mPHY reset in `SOUTH_CHICKEN2` and the mPHY table, `GEN0`), SPLL on the
+  SSC at 1350 MHz, `FDI_RX_MISC` power down, TP1-to-TP2 time and delay 0x90, RX PLL and PCDCLK, DDI E with the FDI
+  translations and the TX BMU workaround (`0x6c01c` 24:12 = 0x1a28), auto training at each translation entry twice; then
+  the VGA pixel clock (iCLK `SSCDIVINTPHASE5`/`SSCAUXDIV5`: divisor 172.8 GHz / f in 64 phase steps, 20 MHz with the final
+  /2), `PIXCLK_GATE`, the PCH transcoder with the timing override, the DAC.
+- WM0 latency from the new field of `SSKPD` (bits 63:56, else 3:0), cursor up to 63; `WM_LINETIME` (`0x45270`) gets the line
+  time and on pipe A the IPS line time. With one other pipe running, the planes wait for 2 of its vertical blanks.
+- Open: backlight PWM (the firmware's is kept), interlaced modes, HDMI 12 bpc and audio, power well 2 is never released,
+  the HSW-X0 `TRANS_DDI_FUNC_CTL` workaround, LPT:H:A stepping (FDI RX power down always programmed), hotplug.
+- DDI C trains at pre-emphasis 0 only: vol. 2c p.614 `DDI_BUF_CTL` "Only the 0dB selections can be used for DDI C" (no
+  project tag; not in the BDW PRM, i915 does not limit it).
+
+### Boot policy and hardware tests
+
+- Fastset is the default: the firmware's pipe, port and timing stay when its plane is linear and its size fits; gpu-srv's
+  size requests then get a timing of their own (monitors) or the fitter (panels).
+- `intel_gen6_modeset=1` on the kernel command line (`usr::cmdline_has()`, `user/common/cmdline.h`) sets the preferred EDID
+  timing of the lit port's sink at boot (Sandy Bridge and Haswell); without a known lit port the first port with a sink.
+  Haswell does the same when the firmware's plane shows X tiles or no size fits. A DDI the firmware left on without a
+  transcoder goes off before it is enabled.
+- Without a firmware framebuffer the driver finds the sinks first, maps the scanout for the preferred timing at GTT offset 0
+  to the start of stolen memory (below `0x1082c0` reserved, else the last MiB), or to system pages when stolen memory is too
+  small, and anchors the pool there; the mode set follows. The plane reads through the GTT, so the pages need not be
+  contiguous; the base is 4 KiB aligned (256 KiB at 0), the 128 PTEs behind the surface are mapped with the pool, the linear
+  stride is a multiple of 64 bytes and at most 32 KiB (HSW vol. 2c p.725-727, the same limit in SNB/IVB `DSPSTRIDE`).
+- After a mode set WM0 and the line time are those of the new timing; the LP watermarks of self refresh are computed again
+  when self refresh was on.
+- Order on hardware (TWO, desktop Haswell with LPT-H; Surface Pro 3 for eDP on DDI A):
+  1. Fastset: boot unchanged, the firmware's picture stays, `/dev/fb0/ctl` lists the modes of the sink.
+  2. `intel_gen6_modeset=1`: full mode set at boot ("full mode set at boot on port" in the log), picture at the preferred
+     timing, DP links trained ("dp: link trained").
+  3. Mode changes through gpu-srv on the same port (HDMI on a WRPLL, DP at HBR2, VGA over FDI).
+  4. Port switches: HDMI, DP and VGA in turn on pipe A and next to each other; a DP sink on DDI C trains at pre-emphasis 0.
 
 ## 3D on Haswell (`rcs.cc`, `render_state.cc`, `layout.cc`)
 

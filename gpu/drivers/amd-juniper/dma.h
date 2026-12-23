@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
+#include "common/cmdline.h"
 #include "common/ring_client.h"
 #include "drivers/common/gpu_util.h"
 #include "status.h"
@@ -12,23 +13,6 @@ namespace fb::juniper {
 constexpr uint32_t kScratch = 128u << 20, kRingWords = 16384;
 constexpr uint32_t kControl = 0xd000, kRead = 0xd008, kWrite = 0xd00c, kStatus = 0xd034;
 constexpr uint32_t kFlush = 0x5480, kCount = 0xfffff;
-
-template<size_t N>
-inline bool requested(abi::IoRing& ring, const char (&opt)[N]) {
-    char buf[1024];
-    const int fd = usr::p9_open(ring, "/proc/cmdline", abi::kOpenRead);
-    if (fd < 0) return false;
-    const int n = usr::p9_read(ring, fd, buf, sizeof(buf));
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, fd, 0, 0, 0, 108));
-    if (n >= int(sizeof(buf))) return false;
-    for (int i = 0; i < n;) {
-        while (i < n && buf[i] <= ' ') ++i;
-        int start = i;
-        while (i < n && buf[i] > ' ') ++i;
-        if (i - start == int(sizeof(opt) - 1) && !__builtin_memcmp(buf + start, opt, sizeof(opt) - 1)) return true;
-    }
-    return false;
-}
 
 inline void emit(Device& d, uint32_t word) {
     d.queue[d.tail] = abi::cpu_to_le32(word);
@@ -126,7 +110,7 @@ inline bool transfer(FbDev* dev, Area dst, const Area* src, uint32_t w, uint32_t
 inline void attach_dma(Device& d, abi::IoRing& ring, const abi::PciBar& bar) {
     constexpr uint32_t end = kScratch + (128u << 10);
     if (d.mmio_bytes < 0xd0c0 || bar.map_size < end || bar.va > UINTPTR_MAX - end ||
-        (bar.va & 3) || d.boot_offset + d.fb_bytes > kScratch || !requested(ring, "juniper.dma=128")) return;
+        (bar.va & 3) || d.boot_offset + d.fb_bytes > kScratch || !usr::cmdline_has(ring, "juniper.dma=128")) return;
     const auto m = d.mmio;
     const uint32_t loc = mmio_r32(m, 0x2024);
     d.hw_info = "dma-range";

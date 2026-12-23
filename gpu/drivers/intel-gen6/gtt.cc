@@ -48,6 +48,12 @@ void unmap(const Device& d, uint64_t at, uint64_t end) {
     for (; at < end; at += kPage) set_pte(d, static_cast<uint32_t>(at), d.scratch_pte);
 }
 
+// End of the stolen memory the driver may use: below the reserved part, else the last MiB
+uint64_t stolen_top(const Device& d) {
+    const uint32_t res = d.rd(reg::kStolenReserved);
+    return res & 1u ? res & (d.gen7() ? 0x3fffu << 18 : 0xfffu << 20) : d.stolen + d.stolen_size - (1u << 20);
+}
+
 } // namespace
 
 // Dirty lines of pages the engines access uncached would overwrite their results later.
@@ -65,6 +71,27 @@ bool gtt_init(Device& d, uint32_t gmch, uint32_t bdsm) {
     d.log("gtt: bytes ", d.gtt_size, " stolen memory at ", d.stolen);
     d.log("gtt: stolen bytes ", d.stolen_size, " reserved ", d.rd(reg::kStolenReserved));
     return d.gtt_size ? true : d.fail("gtt: no GTT memory");
+}
+
+// Without a firmware framebuffer the scanout starts at GTT offset 0 (PRI_SURF: 4 KiB aligned, pages through the GTT,
+// HSW vol. 2c p.727): stolen memory from its start, else system pages; pool_init() maps the 128 PTEs behind it with the rest
+bool scanout_map(Device& d, uint64_t bytes, uint64_t aperture) {
+    const uint32_t n = static_cast<uint32_t>((bytes + kPage - 1) / kPage);
+    const uint64_t end = aperture < d.gtt_size ? aperture : d.gtt_size;
+    if (uint64_t{n} * kPage >= end) return d.fail("pool: scanout larger than the aperture");
+    if (d.stolen && d.stolen_size && stolen_top(d) > d.stolen && stolen_top(d) - d.stolen >= uint64_t{n} * kPage) {
+        for (uint32_t i = 0; i < n; ++i) set_pte(d, i * kPage, pte(d, d.stolen + uint64_t{i} * kPage, Cache::kNone));
+        d.log("pool: scanout in stolen memory, bytes ", uint64_t{n} * kPage);
+    } else {
+        gpu::Vec<uint64_t> bus;
+        const uint8_t* cpu = bus.resize(n) ? d.sys.dma_alloc(n, bus.data()) : nullptr;
+        if (!cpu) return d.fail("pool: no memory for the scanout");
+        cache_flush(cpu, uint64_t{n} * kPage);
+        for (uint32_t i = 0; i < n; ++i) set_pte(d, i * kPage, pte(d, bus[i], Cache::kNone));
+        d.log("pool: scanout in system memory, bytes ", uint64_t{n} * kPage);
+    }
+    gtt_flush(d);
+    return true;
 }
 
 // The pool starts at the firmware framebuffer, whose entries stay. Stolen memory follows, then system memory.
@@ -91,8 +118,7 @@ bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture,
     uint64_t next = 0, stolen_end = 0;
     if (d.stolen && d.stolen_size && pte_addr(d, first) >= d.stolen && pte_addr(d, last) < d.stolen + d.stolen_size) {
         next = pte_addr(d, last) + kPage;
-        const uint32_t res = d.rd(reg::kStolenReserved);
-        stolen_end = res & 1u ? res & (d.gen7() ? 0x3fffu << 18 : 0xfffu << 20) : d.stolen + d.stolen_size - (1u << 20);
+        stolen_end = stolen_top(d);
         if (stolen_end <= next || stolen_end > d.stolen + d.stolen_size) stolen_end = next;
         for (const GttRange& r : used)
             for (uint64_t i = r.at < fb_end ? fb_end : r.at; i < r.end && i < d.gtt_size; i += kPage)

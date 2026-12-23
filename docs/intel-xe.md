@@ -307,6 +307,17 @@ The mailbox protocol (`__snb_pcode_rw`, `L/intel_pcode.c:60-97`): write `DATA` 0
   6. A `PIPE_CONTROL` post-sync write self-test.
 - **Requests:** the gen12 RCS invalidate and fini breadcrumbs (`gen12_emit_flush_rcs`,
   `gen12_emit_fini_breadcrumb_rcs`).
+- **Workarounds (DG1 vol 14):** every `PIPE_CONTROL` with a depth flush also sets the depth stall ("PipeControl with
+  Depth Flush enable can result in hang"), the first-request barrier included. Hardware check: the first request
+  and the 3D batches with depth flushes run without a hang.
+  Checked and needing no change:
+  - "SVSM: Dual Context - Invalidate hang": a CS-stall `PIPE_CONTROL` before every state cache invalidation.
+    The request start invalidates after the previous request's stalling breadcrumb; `base_addresses()` after the
+    CS-stall end-of-pipe sync, with only `STATE_BASE_ADDRESS` between; the compute end after `flush_writes()`,
+    with at most a counter store between. CCS is not used, so RCS and CCS never run in parallel. Hardware
+    check: no hang around `STATE_BASE_ADDRESS` and the compute-to-3D switch.
+  - `0x7010` bit 14 (RHWO off) is for media compressed render targets only; the driver renders to none, so DG1
+    keeps RHWO on. It has to be set before any render target gets media compression.
 - **GT clock** (`gt_set_max_clock`): without a request the GT stays at its 200 MHz boot clock. The driver requests RP0
   from `RP_STATE_CAP` (0x145998) in `RPNSWREQ` (0xa008) and logs the clock of 0x1381b4.
 - **Failure:** a failing RCS is logged and disabled. The display and blitter keep working, and every draw
@@ -1077,9 +1088,9 @@ the notes say.
   The top of DSM is reserved: 1 to 8 MiB from `STOLEN_RESERVED` bits 8:7, or from the GSC PSMI base when the
   BIOS placed it inside DSM (Wa_14019821291, media 13.00).
   The driver uses the rest of DSM like a small DG1 LMEM: `lmem_lo` is 8 MiB, and the CPU writes through
-  write-combined BAR2. A quarter of DSM, at most 32 MiB, stays with the driver for rings, contexts and page
-  tables; the pool gets the rest. Buffers in system memory use the existing `hw_sys_take` path, with PPGTT PAT
-  index 3.
+  write-combined BAR2. A quarter of DSM stays with the driver for rings, contexts, page tables and the 3D batch
+  arena: at least 24 MiB (at most half of DSM), at most 32 MiB. The pool gets the rest; the GGTT does not limit it.
+  Buffers in system memory use the existing `hw_sys_take` path, with PPGTT PAT index 3.
   Open: with a small BIOS DSM (64 MiB is common), the pool is a few tens of MiB. A pool of system pages
   (the Gen12 region model, with a cached CPU mapping instead of an aperture) is the follow-up.
 - **PAT.** Entries 0 to 4 are generated from Linux `xelpg_setup_private_ppat`: 0 WB, 1 WT, 2 UC, 3 WB 1-way coherent,
@@ -1178,9 +1189,18 @@ the notes say.
     distance always names its pipe.
   - The RegDist + SBID pair form of such instructions sets the SBID (`swsb_decode(..., unordered)`).
   - tmp/eu-isa checks encodings and descriptors against Mesa 27 for MTL-U and ARL-H, and scoreboards against
-    its pipe model.
-  - The 3D path still compiles for verx10 120: `verx10()` in xe.h. Selecting Xe-LPG there is part of the RCS
-    work.
+    its pipe model. `mtl_cg_test` decodes and validates whole compiled programs with Mesa 27 (`gen_validate`).
+  - The device headers give `gfx_ip()` (graphics IP x100); intel-common render.cc picks
+    `eu::gen_for_ip(gfx_ip(d))`.
+  - Code generation covers Gfx12.5 as Gfx12, apart from scratch memory. On Gfx12.5, g0.5[31:10] holds the offset
+    of the stage's `SURFTYPE_SCRATCH` surface state instead of a scratch base (ACM vol 2a "Scratch Space Buffer").
+    Accesses are LSC UGM dword messages with surface state addressing (`Gen::scratch_lsc`), per lane at byte
+    offsets in the thread's slot. The extended descriptor comes from a0, as Mesa `build_ex_desc` builds it:
+    g0.5 & ~0x3ff, the SFID and the data length. It sits at a0 byte 16 for reads, 20 / 24 for writes of one or
+    two registers (`scratch_a0()`). The prologue writes these once.
+    - temp arrays (`isel.cc`) use them directly;
+    - spills (`spill.cc`) add the byte offsets of 16 lanes, kept in two more GRFs behind the cache, to the slot
+      offset and move at most two registers per message.
 - **RCS.** RCS0 runs the DG1 bring-up with these changes:
   - the `mtl_rcs_offsets` context image (14 pages, as `GEN11_LR_CONTEXT_RENDER_SIZE`);
   - no `GEN8_MCR_SELECTOR` steering: every MCR access is steered explicitly;
@@ -1194,9 +1214,37 @@ the notes say.
   `PIPELINE_SELECT` uses mask bits 0x93.
   The breadcrumb drops FLUSH_L3 and the depth stall, and adds the Wa_14016712196 dummy depth flush.
   `MI_MODE` turns nested batch buffers off (`fakewa_disable_nestedbb_mode`). The RCS self-test passes in the host
-  test; 3D is still missing.
+  test.
+- **3D (Gfx12.5).** `render_state.cc`, `render_depth.cc` and `render_compute.cc` are built twice. They build
+  once for Gfx12 (namespace `fb::xe::g120`, `xe_genxml.h`). They build again for Gfx12.5 through
+  `render_*125.cc`, which define `XE_VERX10` 125 and use `xe_genxml125.h` as `gx`. `render_gen.cc` selects the
+  `StateGen` table by `gfx >= 1250` for the entry points intel-common calls. The Gfx12.5 differences:
+  - URB: `3DSTATE_URB_ALLOC_VS/HS/DS/GS`, slice N as slice 0, and zero `TASK`/`MESH` allocations. The URB has no
+    4 KB per L3 bank taken off.
+  - Thread counts and URB size: there is no PRM and no table for MTL, Linux reads them from the GuC hwconfig.
+    `render_gen.cc` `kGfx125Limits` holds one row per GMD_ID range and is UNVERIFIED. The values are at or below
+    Mesa's `XEHP_PLACEHOLDER_THREADS_AND_URB`: VS 546, GS 312 (Wa_18040209780), HS 336, DS 546, 64 per PSD,
+    URB 256 KB with 32 KB push constants.
+  - Push constants: no `3DSTATE_PUSH_CONSTANT_ALLOC_PS`. Intel HSD 1209977789, cited in Mesa 696163d0e2f, says SBE
+    fetches PS constants and the command is ignored; the ACM PRM still lists it. Then comes Wa_18022330953, a
+    zero-length `3DSTATE_CONSTANT_ALL` of all stages.
+  - Scratch: a `SURFTYPE_SCRATCH` RAW surface state per stage and batch. Its pitch is the per-thread size
+    (at most 256 KB). It has one entry per thread ID: dual subslices up to the highest enabled one, times
+    16 EUs times 8 threads (`Device::dss_ids`). `ScratchSpaceBuffer` holds its offset >> 6. It is 128 B aligned so
+    that g0.5 bit 10 stays clear for the a0 length field.
+  - Surfaces: Tile4 for tiled surfaces and the null surface. The horizontal alignment is in bytes (ACM vol 2d):
+    linear 128, tiled 24/48/96 bpp 16, 64/128 bpp 64, otherwise 32 (`halign_code`, layout.cc `halign125`).
+    L1 cache control is WB in surface states and `STATE_BASE_ADDRESS`. MOCS index 1 (2): L3 and L4 WB.
+  - Depth, stencil and HiZ buffers are `TILE4`. A HiZ block covers 8x8 pixels, so `hiz_shape` has rows of
+    height / 8. The D16 HiZ chicken bits are Gfx12.0 only. The depth stall stays with every depth flush (ACM
+    vol 9 depth clears).
+  - TE: distribution off (one geometry pipe), with iris' patch thresholds.
+  - Not yet: multisampling (needs Tile64) and compute (`CFE_STATE`/`COMPUTE_WALKER`, a payload without CURBE).
+    `hw_caps()` reports both as absent.
+  The host test `test_mtl3d` draws on MTL and decodes the batch with today's Mesa gen125 genxml.
+  `tmp/xe-dec/build-lib.sh` flattens that genxml and converts it for the Mesa 21.3 decoder.
 - **Not done.** The following parts are missing:
-  - 3D on Gfx12.5: gpu-srv reports `3d sw`;
+  - Gfx12.5 compute and multisampling (Tile64);
   - GT frequency: the RP registers moved, so the firmware default stays;
   - display 14: Thunderbolt alt mode, eDP panel power, DSC, UHBR, the VBT;
   - HuC and GSC.
@@ -1252,7 +1300,8 @@ the GGTT region in system memory, firmware plane adoption with flips, BCS0 and R
   faster choice for milestone 4.
 - **Workarounds** (TGL vol 14, listed by title without WA numbers): the DG1-only context workarounds (FP blend
   strict mode, HiZ read suppression) are left out. Added on integrated parts: `0x7010` bit 14 (RHWO off) and the
-  depth stall with every depth flush in the first-request barrier. Checked against vol 14 and still open:
+  depth stall with every depth flush in the first-request barrier (DG1 too, DG1 vol 14 has the same entry).
+  Checked against vol 14 and still open:
   - RHWO has to be on again during resolve passes ("except during resolve pass"); it stays off for now.
   - UP3/UP4/H35: clear idle messages (`0x2050` bit 0) and wait for the CS FSM before setting `0x20A0` bit 19.
   - H81: `0xE4F4` bit 8 (PIPE_CONTROL deref enhancement off) and `0xE48C` bit 9 (TDL push off).
@@ -1261,8 +1310,8 @@ the GGTT region in system memory, firmware plane adoption with flips, BCS0 and R
   - State cache invalidate next to the constant cache invalidate (render_state.cc, render_compute.cc), and a
     render target flush in the PIPE_CONTROL before PIPELINE_SELECT GPGPU.
   - Display: `BW_BUDDY_CTL0/1` TLB request timer 8 (milestone 3).
-  The DG1 path may need the same depth stall and RHWO entries; DG1 behaviour is unchanged until checked against
-  DG1 documentation. RKL and ADL have their own workaround volumes, not checked yet.
+  DG1 vol 14 has the depth stall entry, so DG1 sets it too. RKL and ADL have their own workaround volumes, not
+  checked yet.
 - **Firmware:** none. Execlists work without GuC; HuC is media only; DMC only for display power states. Linux
   loads DMC on these parts by default.
 

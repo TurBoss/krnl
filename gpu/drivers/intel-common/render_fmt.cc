@@ -143,6 +143,13 @@ bool gather_surface(HwSurf& s) {
     for (uint8_t& c : s.swizzle) c = c == 5 ? 6 : c == 6 ? 0 : c == 7 ? 1 : c;
     return true;
 }
+// Bytes of an element (block) of the SURFACE_FORMATs above, 0 for others
+uint32_t fmt_tex_bytes(uint32_t surface) {
+    if (surface == kR32G32FloatLd) return 8;
+    for (uint32_t f = 0; f < static_cast<uint32_t>(PipeFmt::kCount); ++f)
+        if (kMap[f].tex == surface) return gpu::pipe::fmt_info(static_cast<PipeFmt>(f)).bytes;
+    return 0;
+}
 uint32_t fmt_vtx(PipeFmt f) { return map(f).vtx; }
 bool fmt_render(PipeFmt f) { return map(f).render; }
 bool fmt_filter(PipeFmt f) { return map(f).filter; }

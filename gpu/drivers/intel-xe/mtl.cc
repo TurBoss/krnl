@@ -60,7 +60,8 @@ bool mtl_topology(Device& d) {
     {
         const FwGuard fw(d, kFwGt);
         if (!fw.ok()) return false;
-        d.dss = __builtin_popcount(d.rd(kGeometryDss) | d.rd(kComputeDss));
+        const uint32_t dss = d.rd(kGeometryDss) | d.rd(kComputeDss);
+        d.dss = __builtin_popcount(dss), d.dss_ids = dss ? 32 - __builtin_clz(dss) : 0;
         d.eus = 2 * __builtin_popcount(d.rd(kEuEnable) & 0xff); // one bit per pair of SIMD8 EUs (xe_gt_topology.c)
     }
     if (d.media) {

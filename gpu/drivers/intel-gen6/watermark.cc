@@ -89,9 +89,16 @@ bool underrun_seen(Device& d) {
 }
 
 // Level 0 of a new timing: plane by rate, cursor by lines at the WM0 latency (0.1 us), as ilk_compute_wm_level() has
-// it, clamped to the register fields: plane 127, cursor 31 on Sandy Bridge, 63 later
+// it, clamped to the register fields: plane 127, cursor 31 on Sandy Bridge, 63 later. Haswell takes the new WM0 field
+// of SSKPD (63:56) if set, else the old one (3:0), and the line time of the pipe (PRM vol. 11b "Memory Values").
 void wm0_set(Device& d, uint32_t pipe, const modes::ModeTiming& m) {
-    const uint32_t latency = d.rd(reg::kMemLatency) & 0x3f, cursor_max = d.snb() ? 31 : 63;
+    const uint32_t lo = d.rd(reg::kMemLatency), wm0_new = d.hsw() ? d.rd(reg::kMemLatency + 4) >> 24 : 0;
+    const uint32_t latency = !d.hsw() ? lo & 0x3f : wm0_new ? wm0_new : lo & 0xf, cursor_max = d.snb() ? 31 : 63;
+    if (d.hsw()) {
+        const uint32_t line = (m.htotal * 8000u + m.clock / 2) / m.clock, cd = hsw_cdclk(d);
+        const uint32_t ips = pipe ? 0 : (m.htotal * 8000u + cd / 2) / cd; // IPS line time, pipe A only
+        d.wr(reg::kWmLinetime + 4 * pipe, (ips & 0x1ff) << 16 | (line & 0x1ff));
+    }
     const Timing t{m.clock, m.htotal, m.hdisplay};
     uint32_t plane = div_up(static_cast<uint32_t>((uint64_t{t.khz} * kCpp * latency + 9999) / 10000), 64) + 2;
     uint32_t cursor = line_entries(t, kCursor, latency);

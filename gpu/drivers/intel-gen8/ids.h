@@ -53,6 +53,24 @@ inline constexpr intel::IdRange<Id> kIds[] = {
 static_assert(intel::ids_ok(kIds));
 inline constexpr Id id_for(uint16_t device) { return intel::match_id(kIds, device, Id{}); }
 
+// SKL/KBL/CFL package segment, for the DDI buffer translations (SKL vol 12 p.181, KBL vol 12 p.187): U and Y have
+// their own values, H and S the default
+enum class Segment : uint8_t { kHs, kU, kY };
+
+// U and Y IDs of SKL vol 4 p.12 (mobile 1906, 1916, 1923, 1926, 1927; 191E HD 515), KBL vol 4 p.10, CFL, WHL, CML
+// and AML datasheet volume 1; the rest from Linux 7.3 intel_display_device.c:688-800 (subplatforms ULT, ULX)
+inline constexpr intel::IdRange<Segment> kSegments[] = {
+    {0x1906, 0x1906, Segment::kU}, {0x190e, 0x190e, Segment::kY}, {0x1913, 0x1913, Segment::kU}, {0x1915, 0x1915, Segment::kY},
+    {0x1916, 0x1916, Segment::kU}, {0x191e, 0x191e, Segment::kY}, {0x1921, 0x1921, Segment::kU}, {0x1923, 0x1923, Segment::kU},
+    {0x1926, 0x1927, Segment::kU}, {0x3ea0, 0x3ea9, Segment::kU}, {0x5906, 0x5906, Segment::kU}, {0x590e, 0x590e, Segment::kY},
+    {0x5913, 0x5913, Segment::kU}, {0x5915, 0x5915, Segment::kY}, {0x5916, 0x5916, Segment::kU}, {0x591c, 0x591c, Segment::kY},
+    {0x591e, 0x591e, Segment::kY}, {0x5921, 0x5921, Segment::kU}, {0x5926, 0x5926, Segment::kU}, {0x87c0, 0x87c0, Segment::kY},
+    {0x87ca, 0x87ca, Segment::kY}, {0x9b21, 0x9b21, Segment::kU}, {0x9b41, 0x9b41, Segment::kU}, {0x9baa, 0x9baa, Segment::kU},
+    {0x9bac, 0x9bac, Segment::kU}, {0x9bca, 0x9bca, Segment::kU}, {0x9bcc, 0x9bcc, Segment::kU},
+};
+static_assert(intel::ids_ok(kSegments));
+inline constexpr Segment segment_for(uint16_t device) { return intel::match_id(kSegments, device, Segment::kHs); }
+
 // Per platform, from the PRMs
 struct PlatformInfo {
     const char* name;
