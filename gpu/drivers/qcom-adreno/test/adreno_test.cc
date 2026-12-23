@@ -12,6 +12,7 @@
 #include "drivers/qcom-adreno/chip.h"
 #include "drivers/qcom-adreno/gmu.h"
 #include "drivers/qcom-adreno/gpu.h"
+#include "drivers/qcom-adreno/cs.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
 #include "drivers/qcom-adreno/mmu.h"
@@ -163,6 +164,13 @@ struct Model {
     std::vector<uint32_t> me_init;
     std::vector<uint32_t> ops; // type 7 opcodes in ring order
     uint32_t ibs_run = 0, secure_off = 0, fence_irqs = 0;
+    struct Exec {
+        uint32_t groups[3];
+        uint64_t base;
+        uint32_t consts_vec4;
+    };
+    std::vector<Exec> execs;
+    uint32_t last_consts = 0;
     bool smmu_fault_pending = false;
     uint64_t fault_iova = 0;
     std::string cp_error;
@@ -472,6 +480,20 @@ struct Model {
                     }
                     case pm4::kSetSecureMode:
                         if (n == 1 && a(0) == 0) ++secure_off;
+                        break;
+                    case pm4::kExecCs:
+                        if (n != 4 || ring) return cp_fail("EXEC_CS"), false;
+                        execs.push_back({{a(1), a(2), a(3)}, reg64(reg::kSpCsBase), last_consts});
+                        break;
+                    case pm4::kLoadState6Frag:
+                        if (n < 3 || ring) return cp_fail("LOAD_STATE6"), false;
+                        if (((a(0) >> 14) & 3) == pm4::kStConstants) {
+                            last_consts = a(0) >> 22;
+                            if (n != 3 + 4 * last_consts) return cp_fail("LOAD_STATE6 size"), false;
+                        }
+                        break;
+                    case pm4::kWaitForIdle:
+                        if (n) return cp_fail("WAIT_FOR_IDLE size"), false;
                         break;
                     case pm4::kSetMarker:
                     case pm4::kResetContextState:
@@ -1146,6 +1168,33 @@ static void test_gpu(uint32_t chip_id, int zap) {
         CHECK_EQ(g.retired(), seq);
         CHECK(!g.hang_check());
 
+        // A compute dispatch built by cs::emit runs from a user IB
+        {
+            usr::Vec<uint32_t> cib;
+            cs::Program prog;
+            prog.iova = kUserVaBase + 0x800, prog.instrlen = 1, prog.full_regs = 2, prog.constlen = 4;
+            cs::Dispatch dsp;
+            const uint32_t k[4] = {1, 2, 3, 4};
+            dsp.consts = k, dsp.const_vec4 = 1;
+            dsp.local[0] = 64, dsp.groups[0] = 3, dsp.groups[1] = 2;
+            CHECK(cs::emit(cib, prog, dsp));
+            CHECK(cib.size() * 4 <= 0x800);
+            std::memcpy(ibw, cib.begin(), cib.size() * 4);
+            Ib cs_ib{kUserVaBase, static_cast<uint32_t>(cib.size())};
+            CHECK(g.submit(ctx, &cs_ib, 1, seq));
+            CHECK_EQ(g.retired(), seq);
+            CHECK(m.execs.size() == 1);
+            if (m.execs.size() == 1) {
+                CHECK_EQ(m.execs[0].groups[0], 3u);
+                CHECK_EQ(m.execs[0].groups[1], 2u);
+                CHECK_EQ(m.execs[0].groups[2], 1u);
+                CHECK_EQ(m.execs[0].base, kUserVaBase + 0x800);
+                CHECK_EQ(m.execs[0].consts_vec4, 1u);
+            }
+            CHECK_EQ(m.gpu[reg::kSpCsNdrange0 + 1], 192u);
+            CHECK(!m.cp_bad);
+        }
+
         // A user IB may not write the driver's memory: SMMU fault, recovery, the ring works again
         ibw[0] = pm4::type7(pm4::kMemWrite, 3);
         const uint64_t ms_va = g.memstore().iova + kMsFence;
@@ -1364,6 +1413,114 @@ static void test_layout() {
     }
 }
 
+// ---- compute dispatch packets ----
+
+struct Regs {
+    std::vector<std::pair<uint32_t, uint32_t>> w;
+    std::vector<uint32_t> ops;
+    bool parse(const usr::Vec<uint32_t>& ib) {
+        for (size_t i = 0; i < ib.size();) {
+            const pm4::Header h = pm4::decode(ib[i]);
+            if (!h.type || i + 1 + h.count > ib.size()) return false;
+            if (h.type == 4)
+                for (uint32_t k = 0; k < h.count; ++k) w.push_back({h.reg + k, ib[i + 1 + k]});
+            else
+                ops.push_back(h.op);
+            i += 1 + h.count;
+        }
+        return true;
+    }
+    bool get(uint32_t r, uint32_t& v) const {
+        bool f = false;
+        for (auto& e : w)
+            if (e.first == r) v = e.second, f = true;
+        return f;
+    }
+    uint32_t at(uint32_t r) const {
+        uint32_t v = 0xdeadbeefu;
+        get(r, v);
+        return v;
+    }
+};
+
+static void test_cs() {
+    using namespace reg;
+    cs::Program p;
+    p.iova = 0x1000040, p.instrlen = 3, p.full_regs = 10, p.half_regs = 4, p.branchstack = 3, p.constlen = 260;
+    p.local_id_reg = 0, p.wg_id_const = 0x20, p.shared_bytes = 4096, p.nuav = 2, p.bindless = kXsConfigBindlessUav;
+    p.pvt_per_fiber = 1024, p.pvt_per_sp = 1u << 20, p.pvt_iova = 0x2000000;
+    cs::Dispatch d;
+    d.local[0] = 8, d.local[1] = 12, d.local[2] = 2;
+    d.groups[0] = 5, d.groups[1] = 6, d.groups[2] = 7;
+    std::vector<uint32_t> consts(4 * 3, 0x3f800000u);
+    d.consts = consts.data(), d.const_vec4 = 3;
+    cs::Ubo u{0x1234500000ull, 100};
+    d.ubos = &u, d.ubo_count = 1;
+    d.bindless[1] = 0x3000000;
+    usr::Vec<uint32_t> ib;
+    CHECK(cs::emit(ib, p, d));
+    Regs r;
+    CHECK(r.parse(ib));
+    CHECK(!r.ops.empty() && r.ops.front() == pm4::kSetMarker);
+    CHECK(r.ops.size() >= 3 && r.ops[r.ops.size() - 3] == pm4::kExecCs);
+    CHECK_EQ(r.at(kSpCsConstConfig), 65u | kConstConfigEnabled);
+    CHECK_EQ(r.at(kSpCsConfig), kXsConfigBindlessUav | kXsConfigEnabled | 2u << 22);
+    CHECK_EQ(r.at(kSpCsWieCntl0), 0x20u | 0xfcu << 8 | 0xfcu << 16 | 0u << 24);
+    CHECK_EQ(r.at(kSpCsWieCntl1), 0xfcu | kWieCntl1RastOrderTiled);
+    CHECK_EQ(r.at(kSpCsWgeCntl), 0xfcu | kWgeCntlZFirst | 4u << 20 | 5u << 26);
+    const uint32_t ls = 7u << 2 | 11u << 12 | 1u << 22;
+    CHECK_EQ(r.at(kSpCsNdrange7), ls);
+    CHECK_EQ(r.at(kSpCsNdrange0), 3u | ls);
+    CHECK_EQ(r.at(kSpCsNdrange0 + 1), 40u);
+    CHECK_EQ(r.at(kSpCsNdrange0 + 3), 72u);
+    CHECK_EQ(r.at(kSpCsNdrange0 + 5), 14u);
+    CHECK_EQ(r.at(kSpCsKernelGroupX + 2), 7u);
+    CHECK_EQ(r.at(kSpCsCntl0), 4u << 1 | 10u << 7 | 4u << 13 | kXsCntl0MergedRegs);
+    CHECK_EQ(r.at(kSpCsInstrSize), 3u);
+    CHECK_EQ(r.at(kSpCsBase), 0x1000040u);
+    CHECK_EQ(r.at(kSpCsBase + 1), 0u);
+    CHECK_EQ(r.at(kSpCsPvtMemParam), 2u);
+    CHECK_EQ(r.at(kSpCsPvtMemSize), 256u | 1u << 31);
+    CHECK_EQ(r.at(kSpCsPvtMemStackOffset), 512u);
+    CHECK_EQ(r.at(kSpCsCntl1), 3u | 3u << 5);
+    CHECK_EQ(r.at(kSpCsBindlessBase + 2), 0x3000000u | kBindlessDesc64B);
+    uint32_t v = 0;
+    CHECK(!r.get(kSpCsBindlessBase, v));
+    CHECK(!r.get(kSpPsInstrSize, v));
+    // The UBO descriptor: address and size in vec4
+    bool ubo = false;
+    for (size_t i = 0; i + 4 < ib.size(); ++i)
+        if (ib[i] == pm4::type7(pm4::kLoadState6Frag, 5) &&
+            ib[i + 1] == pm4::load_state6(0, pm4::kStUbo, pm4::kSsDirect, pm4::kSbCsShader, 1))
+            ubo = ib[i + 4] == 0x34500000u && ib[i + 5] == (0x12u | 7u << 17);
+    CHECK(ubo);
+
+    // Long programs get the instruction size workaround
+    p.instrlen = 200;
+    usr::Vec<uint32_t> ib2;
+    CHECK(cs::emit(ib2, p, d));
+    Regs r2;
+    CHECK(r2.parse(ib2));
+    CHECK_EQ(r2.at(kSpPsInstrSize), 200u);
+
+    // Refused: bad sizes, misaligned program, too many invocations, missing constants
+    auto refused = [&](auto change) {
+        cs::Program q = p;
+        cs::Dispatch e = d;
+        change(q, e);
+        usr::Vec<uint32_t> x;
+        return !cs::emit(x, q, e) && x.size() == 0;
+    };
+    CHECK(refused([](cs::Program& q, cs::Dispatch&) { q.iova += 4; }));
+    CHECK(refused([](cs::Program& q, cs::Dispatch&) { q.instrlen = 0; }));
+    CHECK(refused([](cs::Program& q, cs::Dispatch&) { q.constlen = 6; }));
+    CHECK(refused([](cs::Program& q, cs::Dispatch&) { q.shared_bytes = 40000; }));
+    CHECK(refused([](cs::Program&, cs::Dispatch& e) { e.local[0] = 64, e.local[1] = 32; }));
+    CHECK(refused([](cs::Program&, cs::Dispatch& e) { e.groups[1] = 0; }));
+    CHECK(refused([](cs::Program&, cs::Dispatch& e) { e.consts = nullptr; }));
+    CHECK(refused([](cs::Program& q, cs::Dispatch&) { q.pvt_iova = 0; }));
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -1375,6 +1532,7 @@ int main() {
     for (uint32_t id : {0x07030001u, 0x43050a01u, 0x43050c01u, 0x43051401u}) test_gpu(id, id == 0x43050c01u ? 1 : 0);
     test_gpu_failures();
     test_layout();
+    test_cs();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

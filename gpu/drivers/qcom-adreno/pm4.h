@@ -71,6 +71,7 @@ enum Event : uint8_t {
     kLrzCacheFlush = 0x26,
     kCacheClean = 0x31,
     kCacheInvalidate7 = 0x33,
+    kDebugLabel = 0x3f,
 };
 
 // CP_EVENT_WRITE7 dword 0
@@ -99,6 +100,17 @@ constexpr uint32_t reg_to_mem(uint32_t reg, uint32_t count, bool is64) {
 }
 
 constexpr uint32_t kIbSizeMask = 0xfffff; // CP_INDIRECT_BUFFER dword 2: size in dwords
+
+// CP_LOAD_STATE6 dword 0 (adreno_pm4.xml): destination offset, state type, source, block, units
+enum StateType : uint8_t { kStShader = 0, kStConstants = 1, kStUbo = 2, kStUav = 3 };
+enum StateSrc : uint8_t { kSsDirect = 0, kSsBindless = 1, kSsIndirect = 2 };
+enum StateBlock : uint8_t { kSbCsTex = 0x5, kSbFsShader = 0xc, kSbCsShader = 0xd, kSbUav = 0xe, kSbCsUav = 0xf };
+constexpr uint32_t load_state6(uint32_t dst_off, StateType t, StateSrc src, StateBlock b, uint32_t units) {
+    return (dst_off & 0x3fffu) | uint32_t(t) << 14 | uint32_t(src) << 16 | uint32_t(b) << 18 | (units & 0x3ffu) << 22;
+}
+
+// CP_SET_MARKER render modes (a6xx_marker)
+constexpr uint32_t kRmCompute = 8;
 
 // Decoded header, for checks of command streams and hang reports
 struct Header {

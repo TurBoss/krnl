@@ -224,4 +224,63 @@ constexpr uint32_t kFuseFastblend = 1u << 0;
 constexpr uint32_t kFuseLpac = 1u << 1;
 constexpr uint32_t kFuseRaytracing = 1u << 2;
 
+// Shader processor, compute stage (a6xx.xml, A7XX variants)
+constexpr uint32_t kSpCsCntl0 = 0xa9b0;
+constexpr uint32_t kSpCsCntl1 = 0xa9b1;
+constexpr uint32_t kSpCsProgramCounterOffset = 0xa9b3;
+constexpr uint32_t kSpCsBase = 0xa9b4; // 64 bit
+constexpr uint32_t kSpCsPvtMemParam = 0xa9b6;
+constexpr uint32_t kSpCsPvtMemBase = 0xa9b7; // 64 bit
+constexpr uint32_t kSpCsPvtMemSize = 0xa9b9;
+constexpr uint32_t kSpCsConfig = 0xa9bb;
+constexpr uint32_t kSpCsInstrSize = 0xa9bc;
+constexpr uint32_t kSpCsPvtMemStackOffset = 0xa9bd;
+constexpr uint32_t kSpCsHysteresis = 0xa9be;
+constexpr uint32_t kSpCsWieCntl0 = 0xa9c2;
+constexpr uint32_t kSpCsWieCntl1 = 0xa9c3;
+constexpr uint32_t kSpCsVgsCntl = 0xa9c5;
+constexpr uint32_t kSpPsWaveCntl = 0xa9c6;
+constexpr uint32_t kSpCsConstConfig = 0xa9cd;
+constexpr uint32_t kSpCsNdrange0 = 0xa9d4; // _0.._6 consecutive
+constexpr uint32_t kSpCsWgeCntl = 0xa9db;
+constexpr uint32_t kSpCsKernelGroupX = 0xa9dc; // Y, Z follow
+constexpr uint32_t kSpCsNdrange7 = 0xa9df;
+constexpr uint32_t kSpCsBindlessBase = 0xa9e8; // 8 x 64 bit
+constexpr uint32_t kSpCsBindlessBases = 8;
+constexpr uint32_t kSpUpdateCntl = 0xab1f;
+constexpr uint32_t kSpPsInstrSize = 0xab05;
+
+// SP_xS_CNTL_0
+constexpr uint32_t kXsCntl0HalfRegShift = 1;    // 6 bits
+constexpr uint32_t kXsCntl0FullRegShift = 7;    // 6 bits
+constexpr uint32_t kXsCntl0BranchStackShift = 13; // 7 bits
+constexpr uint32_t kCsCntl0Thread128 = 1u << 20;
+constexpr uint32_t kCsCntl0EarlyPreamble = 1u << 23;
+constexpr uint32_t kXsCntl0MergedRegs = 1u << 31;
+// SP_CS_CNTL_1
+constexpr uint32_t kCsCntl1ConstRamModeShift = 5; // CONSTLEN_128/192/256/512
+// SP_xS_CONST_CONFIG: CONSTLEN in vec4 units shifted right by 2
+constexpr uint32_t kConstConfigEnabled = 1u << 8;
+// SP_xS_CONFIG
+constexpr uint32_t kXsConfigBindlessTex = 1u << 0;
+constexpr uint32_t kXsConfigBindlessSamp = 1u << 1;
+constexpr uint32_t kXsConfigBindlessUav = 1u << 2;
+constexpr uint32_t kXsConfigBindlessUbo = 1u << 3;
+constexpr uint32_t kXsConfigEnabled = 1u << 8;
+constexpr uint32_t kXsConfigNtexShift = 9, kXsConfigNsampShift = 17, kXsConfigNuavShift = 22;
+// SP_CS_WIE_CNTL_1
+constexpr uint32_t kWieCntl1Thread128 = 1u << 8;
+constexpr uint32_t kWieCntl1RastOrderTiled = 1u << 15;
+// SP_CS_WGE_CNTL
+constexpr uint32_t kWgeCntlThread128 = 1u << 9;
+constexpr uint32_t kWgeCntlZFirst = 1u << 11;
+constexpr uint32_t kWgeCntlTileWShift = 20, kWgeCntlTileHShift = 26;
+// SP_UPDATE_CNTL: per stage state, compute and graphics UAVs, bindless bases
+constexpr uint32_t kUpdateAllStages = 0xffu;
+constexpr uint32_t kUpdateCsBindlessShift = 9;
+// Bindless base descriptor: DESC_SIZE in bits 0..1
+constexpr uint32_t kBindlessDesc64B = 3;
+// Register id fields that name no register (ir3 regid(63, 0))
+constexpr uint32_t kInvalidRegId = 0xfc;
+
 } // namespace fb::adreno::reg
