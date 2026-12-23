@@ -23,7 +23,7 @@ struct Program {
     };
     Vec<Cb> cbs;
     Vec<uint32_t> pass; // Info::pass: input of each output
-    uint32_t uni_vec4s = 0, code_len = 0;
+    uint32_t uni_vec4s = 0, code_len = 0, state_regs = 0;
     jit::Compiled* jit = nullptr;
 };
 
@@ -59,6 +59,7 @@ Program* create(const Module& m) {
     }
     p->uni_vec4s = base;
     p->code_len = static_cast<uint32_t>(m.code.size());
+    p->state_regs = jit::state_regs(m);
     for (const Io& o : m.outputs) inf.writes_depth |= o.sem == Sem::kDepth;
     inf.straight = true;
 
@@ -140,7 +141,7 @@ bool Machine::bind(const Program* p) {
     p_ = p;
     const Info& inf = p->info;
     inputs_ = inf.inputs, in_base_ = inf.temps, out_base_ = inf.temps + inf.inputs * inf.vertices;
-    if (!file_.resize(size_t{out_base_ + inf.outputs} * kGroups) || !uni_.resize(size_t{p->uni_vec4s} * 4))
+    if (!file_.resize(size_t{out_base_ + inf.outputs + p->state_regs} * kGroups) || !uni_.resize(size_t{p->uni_vec4s} * 4))
         return false;
     for (Reg& r : file_) r = Reg{};
     for (size_t i = 0; i < uni_.size(); ++i) uni_[i] = i < p->imm.size() ? p->imm[i] : 0;

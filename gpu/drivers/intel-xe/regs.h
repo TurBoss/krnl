@@ -132,12 +132,9 @@ constexpr uint32_t trans_link_m1(uint32_t t) { return 0x60040 + t * 0x1000; }
 constexpr uint32_t trans_link_n1(uint32_t t) { return 0x60044 + t * 0x1000; }
 inline constexpr uint32_t kTuSizeShift = 25;
 
-// ---- DP AUX (intel_dp_aux_regs.h:24-87) ----
-constexpr uint32_t dp_aux_ch_ctl(uint32_t ch) { return 0x64010 + ch * 0x100; }
-constexpr uint32_t dp_aux_ch_data(uint32_t ch, uint32_t i) { return 0x64014 + ch * 0x100 + i * 4; }
-inline constexpr uint32_t kAuxSendBusy = bit(31), kAuxDone = bit(30), kAuxTimeOutError = bit(28);
-inline constexpr uint32_t kAuxTimeOutMax = 3u << 26, kAuxReceiveError = bit(25), kAuxSizeShift = 20, kAuxSizeMask = 0x1fu << 20;
-inline constexpr uint32_t kAuxFwSyncShift = 5;
+// ---- DP AUX: skl_get_aux_send_ctl(): interrupt, 1600 us timeout, fast wake sync 18 and sync 32 pulses
+// (intel_dp_aux.c:153-235, intel_dp_aux_regs.h:24-87) ----
+inline constexpr uint32_t kAuxSendSkl = bit(29) | 3u << 26 | (18 - 1) << 5 | (32 - 1);
 
 // ---- South display hotplug (intel_display_regs.h:1890-1988, 3108-3120) ----
 inline constexpr uint32_t kSdeIsr = 0xc4000, kShotplugCtlDdi = 0xc4030, kShpdFilterCnt = 0xc4038, kShpdFilter250 = 0xf8;

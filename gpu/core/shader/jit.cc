@@ -611,6 +611,42 @@ struct Builder {
     }
 };
 
+// Control flow shape; with barriers the per-group masks live in 16-byte slots of state_regs() registers after the outputs
+struct CfShape {
+    uint32_t barriers = 0, loop_depth = 0, if_depth = 0;
+    bool cf = false;
+    uint32_t slots() const { return 4 + 3 * loop_depth + 2 * if_depth; } // exec, done, kill, iteration and resume words
+};
+
+static CfShape cf_shape(const Module& m) {
+    CfShape s;
+    uint32_t loops = 0, ifs = 0;
+    for (const gpu::shader::Inst& in : m.code) {
+        switch (in.op) {
+        case gpu::shader::Op::kIf:
+            s.cf = true;
+            if (++ifs > s.if_depth) s.if_depth = ifs;
+            break;
+        case gpu::shader::Op::kEndIf:
+            if (ifs) --ifs;
+            break;
+        case gpu::shader::Op::kLoop:
+            s.cf = true;
+            if (++loops > s.loop_depth) s.loop_depth = loops;
+            break;
+        case gpu::shader::Op::kEndLoop:
+            if (loops) --loops;
+            break;
+        case gpu::shader::Op::kKill:
+        case gpu::shader::Op::kRet: s.cf = true; break;
+        case gpu::shader::Op::kBarrier: ++s.barriers; break;
+        default: break;
+        }
+    }
+    s.cf |= s.barriers != 0;
+    return s;
+}
+
 static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround, bool has_fma, bool is64, const Module& m,
                         const uint32_t* cb_bases, const uint16_t* cb_bindings, const uint32_t* cb_vec4s,
                         uint32_t cb_count, uint32_t vertices, const HelperIds& H) {
@@ -633,16 +669,9 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     const bool is_tcs = m.stage == Stage::kTessCtrl;
     const bool has_vtx_arr = vertex_arrays(m.stage);
 
-    bool has_cf = false;
-    bool has_loop = false;
-    uint32_t num_barriers = 0;
-    for (const gpu::shader::Inst& in : m.code) {
-        if (in.op == gpu::shader::Op::kIf || in.op == gpu::shader::Op::kKill || in.op == gpu::shader::Op::kRet ||
-            in.op == gpu::shader::Op::kLoop)
-            has_cf = true;
-        if (in.op == gpu::shader::Op::kLoop) has_loop = true;
-        if (in.op == gpu::shader::Op::kBarrier) ++num_barriers;
-    }
+    const CfShape shape = cf_shape(m);
+    const bool has_cf = shape.cf;
+    const uint32_t num_barriers = shape.barriers;
 
     // Create entry, group loop, and exit blocks.
     Block* bEntry = f->newBlock(nullptr);
@@ -651,7 +680,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     Block* bNextG = f->newBlock(nullptr);
     Block* bExit = f->newBlock(nullptr);
 
-    // Pre-create resume blocks for barriers so bBody can dispatch to them via barrier_id.
+    // Pre-create resume blocks for barriers so bBody can dispatch to them via the group's resume word.
     ::Vec<Block*> barrierResume;
     if (num_barriers) {
         barrierResume.resize(num_barriers);
@@ -679,36 +708,39 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     ::Inst* scratchR = B.slot(64, 16);
     B.scratch = scratchR;
 
-    // Memory-backed CF state slots (valid across loop back-edges and blocks).
-    ::Inst* execSlot = has_cf ? B.slot(16, 16) : nullptr;
-    ::Inst* doneSlot = has_cf ? B.slot(16, 16) : nullptr;
-    ::Inst* killSlot = has_cf ? B.slot(16, 16) : nullptr;
-    ::Inst* killedAccSlot = has_cf ? B.slot(4, 4) : nullptr;
-    ::Inst* iterSlot = has_loop ? B.slot(4, 4) : nullptr;
-    if (has_cf) B.store(4, killedAccSlot, B.c64(0));
+    // Memory-backed CF state (valid across loop back-edges and blocks): stack slots, or with barriers registers
+    // of the group after the outputs, so a resume continues with the masks the group had at its barrier.
+    struct CfSlot {
+        ::Inst* stack = nullptr;
+        i64 off = 0;
+    };
+    uint32_t nextCf = 0;
+    auto cfSlot = [&]() -> CfSlot {
+        const uint32_t s = nextCf++;
+        if (!num_barriers) return {B.slot(16, 16), 0};
+        return {nullptr, static_cast<i64>(total_regs + s / 4) * static_cast<i64>(interp::kGroups * sizeof(interp::Reg)) +
+                             static_cast<i64>(s % 4 * 16)};
+    };
+    ::Inst* regsG = nullptr;
+    auto at = [&](const CfSlot& s) -> ::Inst* { return s.stack ? s.stack : B.ptrAdd(regsG, s.off); };
 
-    // Loop nesting stack slots (support up to 16 nested loops).
-    constexpr uint32_t kMaxLoops = 16;
-    ::Inst* loopSavedSlot[kMaxLoops] = {};
-    ::Inst* loopBreakSlot[kMaxLoops] = {};
-    ::Inst* loopContSlot[kMaxLoops] = {};
-    if (has_loop) {
-        uint32_t curDepth = 0, maxDepth = 0;
-        for (const gpu::shader::Inst& in : m.code) {
-            if (in.op == gpu::shader::Op::kLoop) {
-                ++curDepth;
-                if (curDepth > maxDepth) maxDepth = curDepth;
-            } else if (in.op == gpu::shader::Op::kEndLoop && curDepth > 0) {
-                --curDepth;
-            }
-        }
-        if (maxDepth > kMaxLoops) return false;
-        for (uint32_t d = 0; d < maxDepth; ++d) {
-            loopSavedSlot[d] = B.slot(16, 16);
-            loopBreakSlot[d] = B.slot(16, 16);
-            loopContSlot[d] = B.slot(16, 16);
-        }
-    }
+    CfSlot execSlot, doneSlot, killSlot, wordSlot;
+    if (has_cf) execSlot = cfSlot(), doneSlot = cfSlot(), killSlot = cfSlot(), wordSlot = cfSlot();
+    // iteration count at +0, resume word at +4: 0 fresh, 1..N waiting at barrier N, N + 1 finished
+    auto iterAddr = [&]() { return at(wordSlot); };
+    auto resumeAddr = [&]() { return B.ptrAdd(at(wordSlot), 4); };
+    ::Vec<CfSlot> loopSavedSlot, loopBreakSlot, loopContSlot, ifSavedSlot, ifAltSlot;
+    loopSavedSlot.resize(shape.loop_depth), loopBreakSlot.resize(shape.loop_depth), loopContSlot.resize(shape.loop_depth);
+    ifSavedSlot.resize(shape.if_depth), ifAltSlot.resize(shape.if_depth);
+    for (uint32_t d = 0; d < shape.loop_depth; ++d)
+        loopSavedSlot[d] = cfSlot(), loopBreakSlot[d] = cfSlot(), loopContSlot[d] = cfSlot();
+    for (uint32_t d = 0; d < shape.if_depth; ++d) ifSavedSlot[d] = cfSlot(), ifAltSlot[d] = cfSlot();
+    if (has_cf && nextCf != shape.slots()) return false;
+
+    ::Inst* killedAccSlot = has_cf ? B.slot(4, 4) : nullptr;
+    if (has_cf) B.store(4, killedAccSlot, B.c64(0));
+    ::Inst* waitSlot = num_barriers ? B.slot(4, 4) : nullptr;
+    if (num_barriers) B.store(4, waitSlot, B.c64(0));
 
     ::Inst* gSlot = B.slot(4, 4);
     B.store(4, gSlot, B.c64(0));
@@ -722,7 +754,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     B.bb = bBody;
     if (use_vec) B.vl = B.vlen4();
     ::Inst* gOff = B.op2(::Op::Shl, IT_W, gVal, B.c64(6));
-    ::Inst* regsG = B.op2(::Op::Add, IT_W, regsBase, gOff);
+    regsG = B.op2(::Op::Add, IT_W, regsBase, gOff);
 
     // Helper lambdas that materialize constants in the CURRENT block (safe across CFG blocks!).
     auto getVfZero = [&]() { return B.splatF(B.cf32(0.0f)); };
@@ -732,18 +764,34 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     auto getViAbsMask = [&]() { return B.splatI(B.c64(0x7fffffff)); };
     auto getViSignBit = [&]() { return B.splatI(B.c64(static_cast<i64>(0x80000000u))); };
 
-    auto loadExec = [&]() -> Lane4 { return has_cf ? B.loadI(execSlot) : getViAll(); };
-    auto loadDone = [&]() -> Lane4 { return has_cf ? B.loadI(doneSlot) : getViZero(); };
-    auto loadKill = [&]() -> Lane4 { return has_cf ? B.loadI(killSlot) : getViZero(); };
+    auto loadExec = [&]() -> Lane4 { return has_cf ? B.loadI(at(execSlot)) : getViAll(); };
+    auto loadDone = [&]() -> Lane4 { return has_cf ? B.loadI(at(doneSlot)) : getViZero(); };
+    auto loadKill = [&]() -> Lane4 { return has_cf ? B.loadI(at(killSlot)) : getViZero(); };
     auto storeExec = [&](const Lane4& v) {
-        if (has_cf) B.storeI(execSlot, v);
+        if (has_cf) B.storeI(at(execSlot), v);
     };
     auto storeDone = [&](const Lane4& v) {
-        if (has_cf) B.storeI(doneSlot, v);
+        if (has_cf) B.storeI(at(doneSlot), v);
     };
     auto storeKill = [&](const Lane4& v) {
-        if (has_cf) B.storeI(killSlot, v);
+        if (has_cf) B.storeI(at(killSlot), v);
     };
+
+    // A resumed group continues at its own barrier with its saved state, a finished one only counts its kills.
+    if (num_barriers) {
+        Block* bFresh = f->newBlock(nullptr);
+        Block* bResume = f->newBlock(nullptr);
+        B.condBr(B.op2(::Op::Eq, IT_W, barrierIdIn, B.c64(0)), bFresh, bResume);
+        B.bb = bResume;
+        ::Inst* rid = B.load(IT_W, 4, false, resumeAddr());
+        for (uint32_t bi = 0; bi < num_barriers; ++bi) {
+            Block* bNext = (bi + 1 < num_barriers) ? f->newBlock(nullptr) : bNextG;
+            B.condBr(B.op2(::Op::Eq, IT_W, rid, B.c64(bi + 1)), barrierResume[bi], bNext);
+            B.bb = bNext;
+        }
+        B.bb = bFresh;
+        if (use_vec) B.vl = B.vlen4();
+    }
 
     if (has_cf) {
         ::Inst* shift = B.op2(::Op::Shl, IT_W, gVal, B.c64(2));
@@ -751,24 +799,11 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
         for (int l = 0; l < 4; ++l) {
             ::Inst* bit = B.op2(::Op::And, IT_W, B.op2(::Op::ShrL, IT_W, e4, B.c64(l)), B.c64(1));
             ::Inst* mv = B.op2(::Op::And, IT_W, B.op2(::Op::Sub, IT_W, B.c64(0), bit), B.c64(static_cast<i64>(0xffffffffu)));
-            B.store(4, B.ptrAdd(execSlot, l * 4), mv);
-            B.store(4, B.ptrAdd(killSlot, l * 4), B.c64(0));
+            B.store(4, B.ptrAdd(at(execSlot), l * 4), mv);
+            B.store(4, B.ptrAdd(at(killSlot), l * 4), B.c64(0));
         }
         storeDone(B.iOp1(::Op::Not, loadExec()));
-    }
-    if (has_loop) B.store(4, iterSlot, B.c64(0));
-
-    // If the shader has barriers, dispatch to the resume block when barrier_id > 0.
-    if (num_barriers) {
-        Block* bStart = f->newBlock(nullptr);
-        for (uint32_t bi = 0; bi < num_barriers; ++bi) {
-            Block* bNext = (bi + 1 < num_barriers) ? f->newBlock(nullptr) : bStart;
-            ::Inst* isThis = B.op2(::Op::Eq, IT_W, barrierIdIn, B.c64(bi + 1));
-            B.condBr(isThis, barrierResume[bi], bNext);
-            B.bb = bNext;
-        }
-        B.bb = bStart;
-        if (use_vec) B.vl = B.vlen4();
+        B.store(4, iterAddr(), B.c64(0));
     }
 
     // Per-register-component SSA cache within a basic block (flushed/invalidated at loops & barriers).
@@ -833,7 +868,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
         if (has_cf) {
             ::Inst* exec4 = B.c64(0);
             for (int l = 0; l < 4; ++l) {
-                ::Inst* w = B.load(IT_W, 4, false, B.ptrAdd(execSlot, l * 4));
+                ::Inst* w = B.load(IT_W, 4, false, B.ptrAdd(at(execSlot), l * 4));
                 ::Inst* bit = B.op2(::Op::Shl, IT_W, B.op2(::Op::And, IT_W, w, B.c64(1)), B.c64(l));
                 exec4 = B.op2(::Op::Or, IT_W, exec4, bit);
             }
@@ -1018,8 +1053,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     };
 
     struct IfFrame {
-        ::Inst* savedSlot;
-        ::Inst* altSlot;
+        uint32_t depth;
         Block* elseOrEnd;
         Block* endBlock;
         bool hasElse;
@@ -1681,19 +1715,10 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 const Lane4 alt = B.iOp2(::Op::And, curExec, B.iOp1(::Op::Not, cond));
                 const Lane4 thenExec = B.iOp2(::Op::And, curExec, cond);
                 flushRange(0, total_regs, true);
-                Block* savedBB = B.bb;
-                B.bb = bEntry;
-                ::Inst* sSlot = B.slot(16, 16);
-                ::Inst* aSlot = B.slot(16, 16);
-                if (bEntry->insts.n >= 3) {
-                    ::Inst* term = bEntry->insts[bEntry->insts.n - 3];
-                    bEntry->insts[bEntry->insts.n - 3] = sSlot;
-                    bEntry->insts[bEntry->insts.n - 2] = aSlot;
-                    bEntry->insts[bEntry->insts.n - 1] = term;
-                }
-                B.bb = savedBB;
-                B.storeI(sSlot, curExec);
-                B.storeI(aSlot, alt);
+                const uint32_t d = static_cast<uint32_t>(ifStack.n);
+                if (d >= shape.if_depth) return false;
+                B.storeI(at(ifSavedSlot[d]), curExec);
+                B.storeI(at(ifAltSlot[d]), alt);
                 storeExec(thenExec);
                 Block* bThen = f->newBlock(nullptr);
                 Block* bSkip = f->newBlock(nullptr);
@@ -1701,7 +1726,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 B.condBr(B.op2(::Op::Ne, IT_W, computeExec4(), B.c64(0)), bThen, bSkip);
                 B.bb = bThen;
                 if (use_vec) B.vl = B.vlen4();
-                ifStack.push(IfFrame{sSlot, aSlot, bSkip, bEnd, false});
+                ifStack.push(IfFrame{d, bSkip, bEnd, false});
                 break;
             }
             case gpu::shader::Op::kElse: {
@@ -1711,7 +1736,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 B.br(fr.elseOrEnd);
                 B.bb = fr.elseOrEnd;
                 if (use_vec) B.vl = B.vlen4();
-                storeExec(B.loadI(fr.altSlot));
+                storeExec(B.loadI(at(ifAltSlot[fr.depth])));
                 Block* bElse = f->newBlock(nullptr);
                 B.condBr(B.op2(::Op::Ne, IT_W, computeExec4(), B.c64(0)), bElse, fr.endBlock);
                 B.bb = bElse;
@@ -1731,10 +1756,10 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 }
                 B.bb = fr.endBlock;
                 if (use_vec) B.vl = B.vlen4();
-                Lane4 e = B.iOp2(::Op::And, B.loadI(fr.savedSlot), B.iOp1(::Op::Not, loadDone()));
+                Lane4 e = B.iOp2(::Op::And, B.loadI(at(ifSavedSlot[fr.depth])), B.iOp1(::Op::Not, loadDone()));
                 if (loopStack.n) {
                     const uint32_t d = loopStack[loopStack.n - 1].depth;
-                    const Lane4 stopped = B.iOp2(::Op::Or, B.loadI(loopBreakSlot[d]), B.loadI(loopContSlot[d]));
+                    const Lane4 stopped = B.iOp2(::Op::Or, B.loadI(at(loopBreakSlot[d])), B.loadI(at(loopContSlot[d])));
                     e = B.iOp2(::Op::And, e, B.iOp1(::Op::Not, stopped));
                 }
                 storeExec(e);
@@ -1743,9 +1768,9 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
             case gpu::shader::Op::kLoop: {
                 const uint32_t d = loopStack.n;
                 flushRange(0, total_regs, true);
-                B.storeI(loopSavedSlot[d], loadExec());
-                B.storeI(loopBreakSlot[d], getViZero());
-                B.storeI(loopContSlot[d], getViZero());
+                B.storeI(at(loopSavedSlot[d]), loadExec());
+                B.storeI(at(loopBreakSlot[d]), getViZero());
+                B.storeI(at(loopContSlot[d]), getViZero());
                 Block* bHead = f->newBlock(nullptr);
                 B.br(bHead);
                 B.bb = bHead;
@@ -1756,14 +1781,14 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
             case gpu::shader::Op::kBreak: {
                 if (!loopStack.n) return false;
                 const uint32_t d = loopStack[loopStack.n - 1].depth;
-                B.storeI(loopBreakSlot[d], B.iOp2(::Op::Or, B.loadI(loopBreakSlot[d]), loadExec()));
+                B.storeI(at(loopBreakSlot[d]), B.iOp2(::Op::Or, B.loadI(at(loopBreakSlot[d])), loadExec()));
                 storeExec(getViZero());
                 break;
             }
             case gpu::shader::Op::kCont: {
                 if (!loopStack.n) return false;
                 const uint32_t d = loopStack[loopStack.n - 1].depth;
-                B.storeI(loopContSlot[d], B.iOp2(::Op::Or, B.loadI(loopContSlot[d]), loadExec()));
+                B.storeI(at(loopContSlot[d]), B.iOp2(::Op::Or, B.loadI(at(loopContSlot[d])), loadExec()));
                 storeExec(getViZero());
                 break;
             }
@@ -1772,12 +1797,12 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 const LoopFrame lf = loopStack[loopStack.n - 1];
                 loopStack.n--;
                 flushRange(0, total_regs, true);
-                const Lane4 nextExec = B.iOp2(::Op::And, B.iOp2(::Op::Or, loadExec(), B.loadI(loopContSlot[lf.depth])),
+                const Lane4 nextExec = B.iOp2(::Op::And, B.iOp2(::Op::Or, loadExec(), B.loadI(at(loopContSlot[lf.depth]))),
                                               B.iOp1(::Op::Not, loadDone()));
                 storeExec(nextExec);
-                B.storeI(loopContSlot[lf.depth], getViZero());
-                ::Inst* it = B.op2(::Op::Add, IT_W, B.load(IT_W, 4, false, iterSlot), B.c64(1));
-                B.store(4, iterSlot, it);
+                B.storeI(at(loopContSlot[lf.depth]), getViZero());
+                ::Inst* it = B.op2(::Op::Add, IT_W, B.load(IT_W, 4, false, iterAddr()), B.c64(1));
+                B.store(4, iterAddr(), it);
                 ::Inst* anyExec = B.op2(::Op::Ne, IT_W, computeExec4(), B.c64(0));
                 ::Inst* underBudget = B.op2(::Op::LtU, IT_W, it, B.c64(interp::kBudget));
                 ::Inst* keepGoing = B.op2(::Op::And, IT_W, anyExec, underBudget);
@@ -1789,7 +1814,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                 const Lane4 remExec = loadExec();
                 storeKill(B.iOp2(::Op::Or, loadKill(), remExec));
                 storeDone(B.iOp2(::Op::Or, loadDone(), remExec));
-                storeExec(B.iOp2(::Op::And, B.loadI(loopSavedSlot[lf.depth]), B.iOp1(::Op::Not, loadDone())));
+                storeExec(B.iOp2(::Op::And, B.loadI(at(loopSavedSlot[lf.depth])), B.iOp1(::Op::Not, loadDone())));
                 break;
             }
             case gpu::shader::Op::kKill: {
@@ -1811,14 +1836,20 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
             case gpu::shader::Op::kBarrier: {
                 flushRange(0, total_regs, true);
                 const uint32_t bid = ++nextBarrier;
+                Block* bActive = f->newBlock(nullptr);
                 Block* bYield = f->newBlock(nullptr);
                 Block* bCont = barrierResume[bid - 1];
-                B.condBr(barriersFlag, bYield, bCont);
+                B.condBr(barriersFlag, bActive, bCont);
+                // A group without active lanes does not take part: the whole workgroup skips a uniformly skipped barrier
+                B.bb = bActive;
+                B.condBr(B.op2(::Op::Ne, IT_W, computeExec4(), B.c64(0)), bYield, bCont);
 
+                // The other groups of the run continue up to this barrier too before the run returns
                 B.bb = bYield;
+                B.store(4, resumeAddr(), B.c64(bid));
+                B.store(4, waitSlot, B.c64(1));
                 B.store(4, B.ptrAdd(ctxPtr, offsetof(RunCtx, barrier_id)), B.c64(bid));
-                B.store(4, B.ptrAdd(ctxPtr, offsetof(RunCtx, waiting)), B.c64(1));
-                B.add(f->newInst(::Op::Ret, IT_VOID, bYield));
+                B.br(bNextG);
 
                 B.bb = bCont;
                 if (use_vec) B.vl = B.vlen4();
@@ -1842,13 +1873,14 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
 
     // Flush dirty outputs back to ctx->regs.
     flushRange(out_base, total_regs, false);
+    if (num_barriers) B.store(4, resumeAddr(), B.c64(num_barriers + 1));
     B.br(bNextG);
 
     B.bb = bNextG;
     if (has_cf) {
         ::Inst* k4 = B.c64(0);
         for (int l = 0; l < 4; ++l) {
-            ::Inst* w = B.load(IT_W, 4, false, B.ptrAdd(killSlot, l * 4));
+            ::Inst* w = B.load(IT_W, 4, false, B.ptrAdd(at(killSlot), l * 4));
             ::Inst* bit = B.op2(::Op::Shl, IT_W, B.op2(::Op::And, IT_W, w, B.c64(1)), B.c64(l));
             k4 = B.op2(::Op::Or, IT_W, k4, bit);
         }
@@ -1860,6 +1892,20 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     B.br(bLoop);
 
     B.bb = bExit;
+    if (num_barriers) {
+        Block* bWait = f->newBlock(nullptr);
+        Block* bDone = f->newBlock(nullptr);
+        Block* bOut = f->newBlock(nullptr);
+        B.condBr(B.load(IT_W, 4, false, waitSlot), bWait, bDone);
+        B.bb = bWait;
+        B.store(4, B.ptrAdd(ctxPtr, offsetof(RunCtx, waiting)), B.c64(1));
+        B.br(bOut);
+        // Finished: another resume runs nothing
+        B.bb = bDone;
+        B.store(4, B.ptrAdd(ctxPtr, offsetof(RunCtx, barrier_id)), B.c64(num_barriers + 1));
+        B.br(bOut);
+        B.bb = bOut;
+    }
     if (has_cf) {
         ::Inst* finalK = B.load(IT_W, 4, false, killedAccSlot);
         B.store(4, B.ptrAdd(ctxPtr, offsetof(RunCtx, killed)), finalK);
@@ -2034,6 +2080,11 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
 
 void destroy(Compiled* c) {
     if (c && !c->cached) gpu::destroy(c);
+}
+
+uint32_t state_regs(const Module& m) {
+    const CfShape s = cf_shape(m);
+    return s.barriers ? (s.slots() + 3) / 4 : 0;
 }
 
 void run(const Compiled* c, RunCtx* ctx) {
