@@ -86,6 +86,18 @@ void build_sph(const SphDesc& d, uint32_t (&h)[kSphWords]) {
     if (d.stores) h[0] |= 1u << 16;
 }
 
+Insn with_regs(const LInst& in, const Vec<uint8_t>& phys) {
+    Insn w = in.bits;
+    for (unsigned s = 0; s < kSlots; ++s) {
+        const Ref r = in.slot[s];
+        if (r.v == kNoV) continue;
+        const uint32_t p = phys[r.v] + r.sub;
+        if (p > 62) return kBadInsn;
+        w = (w & ~(Insn{63} << in.pos[s])) | Insn{p} << in.pos[s];
+    }
+    return w;
+}
+
 const char* encode(const Lir& L, const Vec<uint8_t>& phys, Vec<uint32_t>& out, uint32_t& insns) {
     Vec<uint32_t> addr;
     if (!addr.resize(L.labels)) return "out of memory";
@@ -98,40 +110,22 @@ const char* encode(const Lir& L, const Vec<uint8_t>& phys, Vec<uint32_t>& out, u
     pc = 0;
     for (const LInst& in : L.code) {
         if (in.kind == Kind::kLabel) continue;
-        Insn w = in.bits;
-        for (unsigned s = 0; s < kSlots; ++s) {
-            const Ref r = in.slot[s];
-            if (r.v == kNoV) continue;
-            const uint32_t p = phys[r.v] + r.sub;
-            if (p > 62) return "internal: register out of range";
-            w = (w & ~(Insn{63} << in.pos[s])) | Insn{p} << in.pos[s];
-        }
-        if (in.kind == Kind::kBra || in.kind == Kind::kSsy || in.kind == Kind::kPbk || in.kind == Kind::kPcnt) {
-            const int32_t rel = static_cast<int32_t>(addr[in.target] - (pc + 8));
-            w = (w & ~(Insn{0xffffff} << 26)) | Insn{uint32_t(rel) & 0xffffffu} << 26;
-        }
+        Insn w = with_regs(in, phys);
+        if (w == kBadInsn) return "internal: register out of range";
+        if (has_target(in.kind)) w = with_rel(w, static_cast<int32_t>(addr[in.target] - (pc + 8)));
         if (!out.push(static_cast<uint32_t>(w)) || !out.push(static_cast<uint32_t>(w >> 32))) return "out of memory";
         pc += 8;
     }
     return nullptr;
 }
 
-} // namespace cg
-
-bool sm20_compile(const gpu::shader::Module& m, const Sm20Options& o, Sm20Program& p, const char** err) {
-    auto fail = [&](const char* e) {
-        if (err) *err = e;
-        return false;
-    };
-    p = Sm20Program{};
-    cg::Lir L;
-    cg::SphDesc sph;
-    if (!sph.in.resize(cg::kAttrWords) || !sph.out.resize(cg::kAttrWords)) return fail("out of memory");
-    for (size_t i = 0; i < cg::kAttrWords; ++i) sph.in[i] = sph.out[i] = 0;
-    const char* e = cg::select(m, o, L, p, sph);
-    for (uint32_t i = 0; i < cg::kAttrWords; ++i) p.out_words[i / 32] |= uint32_t{sph.out[i] != 0} << (i % 32);
-    cg::Vec<uint8_t> phys;
-    if (!e) e = cg::allocate(L, o.max_gprs, phys, p.gprs, p.spills);
+const char* lower(const gpu::shader::Module& m, const Sm20Options& o, Lir& L, Vec<uint8_t>& phys, Sm20Program& p) {
+    SphDesc sph;
+    if (!sph.in.resize(kAttrWords) || !sph.out.resize(kAttrWords)) return "out of memory";
+    for (size_t i = 0; i < kAttrWords; ++i) sph.in[i] = sph.out[i] = 0;
+    const char* e = select(m, o, L, p, sph);
+    for (uint32_t i = 0; i < kAttrWords; ++i) p.out_words[i / 32] |= uint32_t{sph.out[i] != 0} << (i % 32);
+    if (!e) e = allocate(L, o.max_gprs, phys, p.gprs, p.spills);
     if (!e) {
         p.local_bytes = (L.local_bytes + 15) & ~15u;
         if (p.local_bytes > o.max_local_bytes) e = "local memory (temp arrays and spills) exceeds max_local_bytes";
@@ -139,16 +133,23 @@ bool sm20_compile(const gpu::shader::Module& m, const Sm20Options& o, Sm20Progra
     if (!e && m.stage != Stage::kCompute) { // compute programs start at their first instruction
         sph.local_bytes = p.local_bytes, sph.mem_access = p.mem_access, sph.stores = p.stores;
         uint32_t h[kSphWords];
-        cg::build_sph(sph, h);
+        build_sph(sph, h);
         if (!p.code.append(h, kSphWords)) e = "out of memory";
     }
+    return e;
+}
+
+} // namespace cg
+
+bool sm20_compile(const gpu::shader::Module& m, const Sm20Options& o, Sm20Program& p, const char** err) {
+    p = Sm20Program{};
+    cg::Lir L;
+    cg::Vec<uint8_t> phys;
+    const char* e = cg::lower(m, o, L, phys, p);
     if (!e) e = cg::encode(L, phys, p.code, p.insns);
-    if (e) {
-        p.code.clear();
-        return fail(e);
-    }
-    if (err) *err = nullptr;
-    return true;
+    if (e) p.code.clear();
+    if (err) *err = e;
+    return !e;
 }
 
 } // namespace fb::nvf

@@ -59,6 +59,7 @@ struct Sm20Options {
     const uint8_t* unit_map = nullptr; // IR sampler unit -> TIC / TSC index (32 entries), nullptr: the same
     const Sm20Image* images = nullptr; // per IR image unit (32 entries), needed by modules with images
     bool img_global = false;           // images through global memory instead of the surface slots
+    uint8_t sm = 20;                   // 30 / 35: operand order and locks of Kepler (nv-kepler/cg/kep_cg.h)
 };
 
 struct Sm20Program {
