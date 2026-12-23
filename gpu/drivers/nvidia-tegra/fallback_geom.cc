@@ -158,7 +158,7 @@ bool Ctx::setup() {
                 if (b.sem == S::Sem::kBackColor && b.index == c.index && !pairs.push(i << 16 | j)) return false;
             }
         }
-    // w first, then z and x / y, as the hardware has its guard band only for x / y
+    // w first, so that the other planes see finite positions; x and y clip to the viewport as in draw_pipe_clip.c
     if (!planes.push(6)) return false;
     if (!(fl_ & abi::kPipeRsDepthClamp) && (!planes.push(4) || !planes.push(5))) return false;
     for (uint8_t pl = 0; pl < 4; ++pl)
