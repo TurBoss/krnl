@@ -54,6 +54,7 @@ struct Platform {
                 auto& dev = devices[count++];
                 dev = {kDe2Base, kDe2Span, 0, abi::kPlatformSunxiDe2};
                 hal::fdt::copy_compat_str(dev.compat, matched);
+                dev.fdt_node = node.offset + 1u;
             }
             return;
         }
@@ -75,6 +76,7 @@ struct Platform {
         auto& dev = devices[count++];
         dev = {base, static_cast<uint32_t>(size), irq, kind};
         hal::fdt::copy_compat_str(dev.compat, matched);
+        dev.fdt_node = node.offset + 1u;
         if (kind == abi::kPlatformSun8iEmac) (void)node.copy_mac_address(dev.mac);
     }
 

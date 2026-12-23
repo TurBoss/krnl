@@ -185,6 +185,7 @@ inline bool parse_fdt(const hal::fdt::FdtView& fdt, Config& cfg, hal::PlatformDe
             d.kind = abi::kPlatformTegra;
             hal::fdt::copy_compat_str(d.compat, block);
             tag_phys(d);
+            d.fdt_node = n.offset + 1u;
             devs[count++] = d;
         } else if (block) {
             ++hal::fdt::g_platform_dropped;

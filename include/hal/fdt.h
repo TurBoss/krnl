@@ -69,6 +69,7 @@ struct Node {
     const char*    path              = "/";
     const char*    name              = "";
     uint32_t       depth             = 0;
+    uint32_t       offset            = 0; // FDT_BEGIN_NODE token in the structure block
     const Node*    parent            = nullptr;
 
     // #address-cells and #size-cells inherited from parent (used to decode this node's reg).
@@ -426,6 +427,7 @@ public:
                 return true;
             }
             if (tok == kTokBeginNode) {
+                const uint32_t node_off = off - 4u;
                 // Emit parent node before descending into its first child.
                 if (sp >= 0 && !stack[sp].emitted) {
                     stack[sp].node.path = path_buf;
@@ -472,6 +474,7 @@ public:
                 f.node.path              = path_buf;
                 f.node.name              = name;
                 f.node.depth             = static_cast<uint32_t>(sp);
+                f.node.offset            = node_off;
                 f.node.parent            = (sp > 0) ? &stack[sp - 1].node : nullptr;
                 f.node.parent_addr_cells = parent_ac;
                 f.node.parent_size_cells = parent_sc;
@@ -503,6 +506,7 @@ public:
                 const uint32_t nameoff = abi::rd_be32(struct_base + off + 4u);
                 off += 8u;
 
+                if (plen > struct_size - off) return false;
                 const uint32_t aligned = (plen + 3u) & ~3u;
                 if (aligned > struct_size - off) return false;
                 const uint8_t* pdata = struct_base + off;

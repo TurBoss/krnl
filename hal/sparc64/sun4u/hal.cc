@@ -605,6 +605,7 @@ static void discover_upa_framebuffers() {
         dev.irq = 0;
         dev.kind = abi::kPlatformSunFfb;
         hal::fdt::copy_compat_str(dev.compat, compat);
+        dev.fdt_node = n.offset + 1u;
     });
 }
 
