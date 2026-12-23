@@ -53,6 +53,11 @@ struct SVal {
     Cmp cmp;
 };
 
+bool mismatch(const SVal& a, const SVal& b) {
+    bool ia = a.ty == Ty::kI || a.ty == Ty::kU, ib = b.ty == Ty::kI || b.ty == Ty::kU;
+    return a.kind == Kind::kVal && b.kind == Kind::kVal && a.ty != b.ty && !(ia && ib);
+}
+
 SVal cst(uint32_t bits, Ty hint) {
     SVal v;
     v.bits = bits, v.ty = hint;
@@ -118,10 +123,12 @@ struct IfFrame {
     bool in_else;
 };
 
+// running: lanes in the loop, active: those running this iteration (not continued); both relative to the lanes
+// that entered, so an unconditional break folds them to false
 struct LoopFrame {
-    uint32_t start, end, iter;
-    uint32_t if_depth;
-    SVal saved_brk, saved_cont;
+    uint32_t start, iter, base; // base: dynamic ifs open at the loop
+    SVal running, active;
+    bool left, cont; // values captured in loop_left / loop_cont
 };
 
 struct Front {
@@ -139,6 +146,9 @@ struct Front {
     uint32_t serial = 0;
     Vec<IfFrame> ifs;
     Vec<LoopFrame> loops;
+    Vec<SVal> loop_left, loop_cont, ret_left; // per loop level ctl_base slots, outputs
+    bool ret_valid = false;
+    SVal fn_running = cstb(true); // lanes not returned
     Vec<SVal> path; // conditions of the dynamic ifs around
 
     Vec<uint32_t> match; // If: its Else or EndIf, Else: its EndIf, Loop: its EndLoop
@@ -483,11 +493,16 @@ struct Front {
         if (t == Ty::kAny) {
             Ty ha = a.kind == Kind::kConst ? a.ty : Ty::kAny, hb = b.kind == Kind::kConst ? b.ty : Ty::kAny;
             t = ha != Ty::kAny ? ha : hb != Ty::kAny ? hb : Ty::kAny;
-            if (t == Ty::kAny && a.kind == Kind::kUni) t = Ty::kF;
+            if (t == Ty::kAny && (a.kind == Kind::kUni || b.kind == Kind::kUni)) t = Ty::kF;
+            // untyped words: ~0 and 0 are booleans, small ones integers, the rest floats (as const_value())
+            if (t == Ty::kAny) {
+                auto guess = [](uint32_t v) { return v == ~0u ? Ty::kB : v == 0 ? Ty::kAny : v < 0x01000000u ? Ty::kI : Ty::kF; };
+                Ty ga = guess(a.bits), gb = guess(b.bits);
+                t = ga == gb || gb == Ty::kAny ? ga : ga == Ty::kAny ? gb : Ty::kF;
+            }
         }
         if (a.kind == Kind::kBad || b.kind == Kind::kBad) return a.kind == Kind::kBad ? a : b;
-        if (a.kind == Kind::kVal && b.kind == Kind::kVal && a.ty != b.ty &&
-            !((a.ty == Ty::kI || a.ty == Ty::kU) && (b.ty == Ty::kI || b.ty == Ty::kU))) {
+        if (mismatch(a, b)) {
             SVal bad;
             bad.kind = Kind::kBad;
             return bad;
@@ -701,9 +716,15 @@ struct Front {
     // ---- registers and control flow ----
 
     SVal exec() {
-        const SVal &ret = regs[ctl_base], &brk = regs[ctl_base + 1], &cont = regs[ctl_base + 2];
-        if (is_c(ret) && !ret.bits && is_c(brk) && !brk.bits && is_c(cont) && !cont.bits) return cstb(true);
-        return band(band(bnot(ret), bnot(brk)), bnot(cont));
+        SVal e = fn_running;
+        for (uint32_t i = 0; i < loops.size(); ++i) e = band(e, loops[i].active);
+        return e;
+    }
+
+    // x without the lanes r
+    SVal minus(const SVal& x, const SVal& r) {
+        if (same(x, r) || (is_c(r) && r.bits)) return cstb(false);
+        return band(x, bnot(r));
     }
 
     // the innermost dynamic frame logs; static frames are transparent
@@ -723,9 +744,20 @@ struct Front {
         regs[slot] = v;
     }
     // data writes of lanes that left a loop or returned keep the old value
-    void write(uint32_t slot, const SVal& v) {
-        SVal e = exec();
-        set_slot(slot, is_c(e) ? (e.bits ? v : regs[slot]) : select(e, v, regs[slot]));
+    // Writes are not guarded: lanes that break, continue or return leave their registers in loop_left, loop_cont
+    // and ret_left, merged back at EndLoop and the end
+    void write(uint32_t slot, const SVal& v) { set_slot(slot, v); }
+
+    // lanes leaving here relative to loop level k (loops.size(): the whole shader): the ifs opened in it and running
+    SVal leave_cond(uint32_t k) {
+        SVal b = k == loops.size() ? fn_running : cstb(true);
+        for (uint32_t i = k == loops.size() ? 0 : loops[k].base; i < path.size(); ++i) b = band(b, path[i]);
+        for (uint32_t j = k == loops.size() ? 0 : k; j < loops.size(); ++j) b = band(b, loops[j].active);
+        return b;
+    }
+    void capture(const SVal& b, SVal* dst, bool& valid, uint32_t from, uint32_t to) {
+        for (uint32_t i = from; i < to && !ctx.error; ++i) dst[i - from] = valid ? select(b, regs[i], dst[i - from]) : regs[i];
+        valid = true;
     }
 
     void begin_if(const SVal& c) {
@@ -1580,11 +1612,10 @@ struct Front {
     bool prepare() {
         out_base = m.temps * 4;
         ctl_base = out_base + uint32_t(m.outputs.size()) * 4;
-        nslots = ctl_base + 3;
+        nslots = ctl_base;
         if (!regs.resize(nslots) || !logged.resize(nslots) || !written.resize(m.outputs.size()) || !match.resize(m.code.size()))
             return fail(kMemoryMsg);
         for (uint32_t i = 0; i < nslots; ++i) regs[i] = cst(0, Ty::kAny);
-        for (uint32_t i = 0; i < 3; ++i) regs[ctl_base + i] = cstb(false);
         // structure: each If, Else and Loop knows where it ends
         Vec<uint32_t> stack;
         for (uint32_t pc = 0; pc < m.code.size(); ++pc) {
@@ -1658,20 +1689,27 @@ struct Front {
                     pc = match[pc] + 1;
                     continue;
                 }
-                LoopFrame f{pc, match[pc], 0, uint32_t(ifs.size()), regs[ctl_base + 1], regs[ctl_base + 2]};
-                if (!loops.push(f)) return fail(kMemoryMsg);
-                set_slot(ctl_base + 1, cstb(false));
-                set_slot(ctl_base + 2, cstb(false));
+                LoopFrame f{pc, 0, uint32_t(path.size()), cstb(true), cstb(true), false, false};
+                if (!loops.push(f) || !loop_left.resize(loops.size() * ctl_base) || !loop_cont.resize(loops.size() * ctl_base))
+                    return fail(kMemoryMsg);
                 pc++;
                 continue;
             }
             case Op::kEndLoop: {
                 LoopFrame& f = loops[loops.size() - 1];
-                set_slot(ctl_base + 2, cstb(false));
-                SVal go = band(bnot(regs[ctl_base]), bnot(regs[ctl_base + 1]));
-                if (is_c(go) && !go.bits) {
-                    set_slot(ctl_base + 1, f.saved_brk);
-                    set_slot(ctl_base + 2, f.saved_cont);
+                SVal* base = &loop_left[(loops.size() - 1) * ctl_base];
+                SVal* cbase = &loop_cont[(loops.size() - 1) * ctl_base];
+                // lanes that continued rejoin for the next iteration
+                if (f.cont) {
+                    SVal c = minus(f.running, f.active);
+                    for (uint32_t i = 0; i < ctl_base && !ctx.error; ++i) set_slot(i, select(c, cbase[i], regs[i]));
+                    f.cont = false;
+                }
+                f.active = f.running;
+                if (is_c(f.running) && !f.running.bits) {
+                    // all lanes left: the registers they had at their break
+                    if (f.left)
+                        for (uint32_t i = 0; i < ctl_base; ++i) set_slot(i, base[i]);
                     loops.pop();
                     pc++;
                     continue;
@@ -1682,14 +1720,41 @@ struct Front {
             }
             case Op::kBreak:
             case Op::kCont:
-                if (loops.empty()) return fail("fragment shader control flow malformed");
-                set_slot(ctl_base + (in.op == Op::kBreak ? 1 : 2), cstb(true));
+            case Op::kRet: {
+                SVal e = exec();
+                if (is_c(e) && !e.bits) {
+                    pc++;
+                    continue;
+                }
+                // the lane masks are not journaled: with the if conditions in them they hold in both branches
+                if (in.op == Op::kRet) {
+                    if (!ret_left.resize(m.outputs.size() * 4)) return fail(kMemoryMsg);
+                    uint32_t n = uint32_t(loops.size());
+                    Vec<SVal> r;
+                    if (!r.resize(n + 1)) return fail(kMemoryMsg);
+                    for (uint32_t k = 0; k <= n; ++k) r[k] = leave_cond(k);
+                    capture(r[n], ret_left.data(), ret_valid, out_base, ctl_base);
+                    for (uint32_t k = 0; k < n; ++k) {
+                        loops[k].running = minus(loops[k].running, r[k]);
+                        loops[k].active = minus(loops[k].active, r[k]);
+                    }
+                    fn_running = minus(fn_running, r[n]);
+                } else {
+                    if (loops.empty()) return fail("fragment shader control flow malformed");
+                    uint32_t k = uint32_t(loops.size() - 1);
+                    LoopFrame& f = loops[k];
+                    SVal r = leave_cond(k);
+                    if (in.op == Op::kBreak) {
+                        capture(r, &loop_left[k * ctl_base], f.left, 0, ctl_base);
+                        f.running = minus(f.running, r);
+                    } else {
+                        capture(r, &loop_cont[k * ctl_base], f.cont, 0, ctl_base);
+                    }
+                    f.active = minus(f.active, r);
+                }
                 pc++;
                 continue;
-            case Op::kRet:
-                set_slot(ctl_base, cstb(true));
-                pc++;
-                continue;
+            }
             default: break;
             }
 
@@ -1744,6 +1809,10 @@ struct Front {
     }
 
     bool outputs() {
+        // returned lanes keep the outputs they had at their return
+        if (ret_valid)
+            for (uint32_t i = out_base; i < ctl_base && !ctx.error; ++i)
+                regs[i] = select(fn_running, regs[i], ret_left[i - out_base]);
         int32_t color_out[kMaxRts], depth_out = -1;
         for (uint32_t c = 0; c < kMaxRts; ++c) color_out[c] = -1;
         for (uint32_t o = 0; o < m.outputs.size(); ++o) {
