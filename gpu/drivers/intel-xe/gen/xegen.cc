@@ -686,16 +686,28 @@ std::string genProcmon(Linux& lx) {
 }
 
 std::string genLrcOffsets(Linux& lx) {
+    struct Lrc {
+        std::string file;
+        const char *arr, *out, *what;
+    };
+    const std::string kXe = "drivers/gpu/drm/xe/";
+    const Lrc kLrcs[] = {
+        {kI915 + "gt/intel_lrc.c", "gen12_xcs_offsets", "kGen12XcsOffsets", "Gen12 xCS"},
+        {kI915 + "gt/intel_lrc.c", "gen12_rcs_offsets", "kGen12RcsOffsets", "Gen12 RCS"},
+        {kI915 + "gt/intel_lrc.c", "dg2_xcs_offsets", "kDg2XcsOffsets", "Gfx12.55 and later xCS"},
+        {kXe + "xe_lrc.c", "xe2_rcs_offsets", "kXe2RcsOffsets", "Xe2 RCS"},
+        {kXe + "xe_lrc.c", "xe2_bcs_offsets", "kXe2BcsOffsets", "Xe2 BCS"},
+        {kXe + "xe_lrc.c", "xe2_xcs_offsets", "kXe2XcsOffsets", "Xe2 xCS"},
+    };
     std::string o;
-    for (const auto& [arr, out, what] : {std::tuple{"gen12_xcs_offsets", "kGen12XcsOffsets", "xCS"},
-                                         std::tuple{"gen12_rcs_offsets", "kGen12RcsOffsets", "RCS"}}) {
-        const Table t = lx.table(kI915 + "gt/intel_lrc.c", arr, {});
-        o += std::format("// Gen12 {} context image layout bytes for set_offsets() ({}).\n"
+    for (const Lrc& l : kLrcs) {
+        const Table t = lx.table(l.file, l.arr, {});
+        o += std::format("// {} context image layout bytes for set_offsets() ({}).\n"
                          "inline constexpr uint8_t {}[] = {{",
-                         what, arr, out);
+                         l.what, l.arr, l.out);
         size_t n = 0;
         for (const auto& e : t.root.list) o += std::format("{}{}", n++ % 12 ? " " : "\n    ", hex(ev(e), 2) + ",");
-        if (t.root.list.empty() || ev(t.root.list.back()) != 0) fail(std::string(arr) + " must end with END");
+        if (t.root.list.empty() || ev(t.root.list.back()) != 0) fail(std::string(l.arr) + " must end with END");
         o += "\n};\n\n";
     }
     return o;

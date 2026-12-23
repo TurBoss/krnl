@@ -918,7 +918,8 @@ and writes `xe_tables.h`, which records its source file:line and the Intel MIT n
 - CDCLK table;
 - DP combo PLL tables;
 - procmon;
-- `gen12_xcs_offsets`.
+- the context image layouts `gen12_xcs_offsets`, `gen12_rcs_offsets`, `dg2_xcs_offsets` (Gfx12.55 and later,
+  also Meteor Lake) and Xe2 `xe2_{rcs,bcs,xcs}_offsets`.
 
 Rebuild it with:
 
@@ -1020,6 +1021,69 @@ Working status 2026-12-21 (QEMU with the real B70 PF passed through; real-hardwa
   fixed. No DP/HDMI modeset, page flip or hardware cursor on BMG yet.
 - **Memory:** BAR2 is mapped write-combining; `wmb()` plus a register write (`VF_CAP`) flushes WC writes before
   submitting. The pool is capped at 256 MiB (208 MiB usable) because GGTT mapping programs one PTE per 4 KiB page.
+
+## Meteor Lake and Arrow Lake (Xe-LPG)
+
+Status 2026-12-23: host tested only (`tmp/xe-test`, `test_mtl`), not yet run on hardware.
+
+Sources. Intel has published no PRM for Meteor Lake. The Xe-HPG (Alchemist, ACM) PRM is the nearest documented
+relative: same Gfx12.5 command streamer, blitter and EU generation. Everything below that cites ACM is
+documented for ACM and assumed for Meteor Lake. Everything else follows Linux i915 and xe and is unverified, as
+the notes say.
+
+- **Identification.** Every `0x7dxx` device is taken as Meteor Lake or Arrow Lake graphics (`mtl.cc`,
+  `intel-common/devid.h`); there is no Intel ID list behind this range. `GMD_ID` (`0x0d8c`) then gives the
+  graphics IP: arch in bits 31:22, release in 21:14. The driver accepts 12.70 to 12.74 (Linux: 12.70/12.71 MTL,
+  12.74 ARL-H). The media GT has its own `GMD_ID` at `0x380d8c` (13.00), the display at `0x510a0` (14.00).
+  `Device::gfx` holds the IP version times 100; `gmd()` (12.70 and later) covers both Meteor Lake and Battlemage,
+  whose value is set to 20.00.
+- **Topology.** The fuses are documented in ACM vol 2c: EU enable `0x9134` (one bit per pair of SIMD8 EUs),
+  geometry and compute DSS `0x913c`/`0x9144`, and VDBOX/VEBOX disable `0x9140`. The media fuse is read on the
+  media GT.
+- **Forcewake.** The GT domain acks at `0xdfc` (as on BMG). The media domains, and the media GT's own GT domain
+  (`kFwMediaGt`), sit at `0x380000` plus the DG1 offsets (Linux `xe_force_wake_init_gt`). No pcode handshake and
+  no `LMEM_INIT` check.
+- **Memory.** There is no GMADR aperture. BAR2 is the 256 MiB LMEMBAR: the GTT takes its first 8 MiB (GGC GGMS
+  must be 3) and DSM follows. The DSM size comes from GGC GMS (ACM vol 2c "GMCH Graphics Control"). GGTT and
+  PPGTT entries of stolen pages hold the LMEMBAR offset with the LM bit (Linux `HAS_LMEMBAR_SMEM_STOLEN`).
+  The top of DSM is reserved: 1 to 8 MiB from `STOLEN_RESERVED` bits 8:7, or from the GSC PSMI base when the
+  BIOS placed it inside DSM (Wa_14019821291, media 13.00).
+  The driver uses the rest of DSM like a small DG1 LMEM: `lmem_lo` is 8 MiB, and the CPU writes through
+  write-combined BAR2. A quarter of DSM, at most 32 MiB, stays with the driver for rings, contexts and page
+  tables; the pool gets the rest. Buffers in system memory use the existing `hw_sys_take` path, with PPGTT PAT
+  index 3.
+  Open: with a small BIOS DSM (64 MiB is common), the pool is a few tens of MiB. A pool of system pages
+  (the Gen12 region model, with a cached CPU mapping instead of an aperture) is the follow-up.
+- **PAT.** Entries 0 to 4 follow Linux `xelpg_setup_private_ppat`: 0 WB, 1 WT, 2 UC, 3 WB 1-way coherent,
+  4 WB 2-way coherent. They are MCR registers at `0x4800`, written under `STEER_SEMAPHORE` (`0xfd0`) with
+  multicast `0xfd4` bit 31. ACM names these registers differently, so this is unverified.
+  Stolen pages use index 2 in the GGTT (bit 53) and in the PPGTT (bit 4). System pages use index 3 (bits 3 and 4).
+- **MOCS.** The table follows Linux `mtl_mocs_table`; unused entries take entry 1. `LNCFCMOCS` is MCR.
+  The uncached entry is 9 (`Device::uc_mocs`), used by `CMD_CCTL`, `BLIT_CCTL` and the blitter commands.
+  The ACM blitter wants an uncached MOCS with GO at memory for destinations (vol 2a `XY_FAST_COLOR_BLT`).
+- **Execlists, no GuC.** ACM vol 8 documents execlist submission. The Xe-HP descriptor carries the SW context ID
+  in bits 54:39 and no engine class.
+  The Xe-HP context status (ACM vol 2d "Context Status") carries:
+  - context IDs in bits 25:10 of both dwords, with `0xffff` for idle;
+  - "switched to new queue" in bit 1 of the upper dword.
+  The CSB stays at HWSP dwords `0x10`/`0x2f`, as on DG1. The ACM and TGL text says 28h/47h; the DG1 driver works
+  with `0x10`.
+  The BCS context image uses `dg2_xcs_offsets`. Without GuC, the GGTT invalidation writes `0xcee8` on both GTs
+  (Linux `guc_ggtt_invalidate` fallback, unverified).
+  HuC, GSC and the media engines are not used.
+- **Blitter (ACM vol 2a).** `XY_FAST_COLOR_BLT` has 16 dwords, `XY_BLOCK_COPY_BLT` 22 dwords with surface
+  state, and Tile4 (tiling 2) replaces Y tiles. `XY_FAST_COPY_BLT` keeps its 10 dwords. The Xe2 emitters are
+  shared and select on `gfx >= 1250`. Only `MEM_COPY` stays Xe2-only. On Gfx12.5 the surface alignment is
+  HALIGN 128 and VALIGN 4.
+- **Display.** Display 14 has no modeset yet. As on BMG, the driver adopts the UEFI GOP framebuffer when it lies
+  in BAR2 and the firmware's GGTT entries map it; otherwise it runs headless. GGTT offset 0 is accepted for the
+  firmware plane.
+- **Not done.** The following parts are missing:
+  - RCS (12.70 workarounds, `mtl_rcs_offsets`) and 3D: gpu-srv reports `3d sw`;
+  - GT frequency: the RP registers moved, so the firmware default stays;
+  - the Xe-LPG EU deltas (DF in the math pipe, no DPAS);
+  - display 14 modeset (C10/C20 PHY PLL tables);
+  - HuC and GSC.
 
 ## Hardware status
 
