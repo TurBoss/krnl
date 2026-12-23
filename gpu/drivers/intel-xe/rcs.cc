@@ -164,16 +164,16 @@ bool ctx_workarounds(Device& d, usr::Vec<Wa>& out) {
             if (!out[i].masked) out[i].set |= wa_read(d, out[i].reg) & ~out[i].clr;
         return true;
     }
-    // Wa_1409142259 et al. enable, Wa_1409044764 disable.
+    // Wa_1409142259 et al. enable, Wa_1409044764 disable; the DG1-only parts are left out on integrated parts.
     return out.push({T::GEN11_COMMON_SLICE_CHICKEN3, 0,
                      reg::masked_en(T::GEN12_DISABLE_CPS_AWARE_COLOR_PIPE) |
-                         reg::masked_dis(T::DG1_FLOAT_POINT_BLEND_OPT_STRICT_MODE_EN),
+                         (d.igpu ? 0 : reg::masked_dis(T::DG1_FLOAT_POINT_BLEND_OPT_STRICT_MODE_EN)),
                      true}) &&
            out.push({T::GEN8_CS_CHICKEN1, 0,
                      reg::masked_field(T::GEN9_PREEMPT_GPGPU_LEVEL_MASK, T::GEN9_PREEMPT_GPGPU_THREAD_GROUP_LEVEL), true}) &&
            out.push({T::GEN12_FF_MODE2, ~0u, T::FF_MODE2_TDS_TIMER_128 | T::FF_MODE2_GS_TIMER_224, false}) && // Wa_16011163337
            out.push({T::GEN8_WM_CHICKEN2, 0, d.rd(T::GEN8_WM_CHICKEN2) | T::WAIT_ON_DEPTH_STALL_DONE_DISABLE, false}) &&
-           out.push({T::HIZ_CHICKEN, 0, reg::masked_en(T::DG1_HZ_READ_SUPPRESSION_OPTIMIZATION_DISABLE), true}); // Wa_22010493298
+           (d.igpu || out.push({T::HIZ_CHICKEN, 0, reg::masked_en(T::DG1_HZ_READ_SUPPRESSION_OPTIMIZATION_DISABLE), true})); // Wa_22010493298
 }
 
 void emit_barrier(Engine& e) {

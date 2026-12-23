@@ -151,6 +151,7 @@ bool cursor_move_hook(FbDev* self, int32_t x, int32_t y, bool visible) {
 
 // Cold display init. Without a monitor the GPU works on a framebuffer nobody sees; setting a mode looks for one again.
 bool display_init(Device& d) {
+    if (d.igpu) return fw_display_init(d);
     if (d.bmg || d.mtl) { // Xe2 and display 14 differ from DG1; use the firmware framebuffer or stay headless
         d.disp = gpu::make<Display>();
         if (!d.disp) return d.fail("display: out of memory");
@@ -188,9 +189,10 @@ bool display_init(Device& d) {
     return apply_mode(d, use, m);
 }
 
-bool display_connected(const Device& d) { return d.disp && (d.disp->active || d.gop_fb); }
+bool display_connected(const Device& d) { return d.disp && (d.disp->active || d.gop_fb || d.fw_pipe >= 0); }
 
 void display_hook(Device& d) {
+    if (d.igpu) return fw_display_hook(d);
     FbDev& b = d.base;
     b.hw_set_mode = set_mode_hook;
     // The firmware GOP plane is fixed at the start of the pool: present via copies instead of flips.
