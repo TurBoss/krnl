@@ -1023,6 +1023,42 @@ template <class Pb> void emit_3d_defaults(Pb& pb, const Areas& a, bool kepler) {
     pb.sq(k3d, 0x1234, 0);
 }
 
+// Rasterizer, vertex fetch and clip state defaults (nv-fermi: also what its fixed-function draws rely on)
+inline constexpr uint32_t kFixedDefaultsWords = 64;
+template <class Pb> void emit_fixed_defaults(Pb& pb) {
+    pb.sq(k3d, 0x1684, 1);
+    pb.sq(k3d, 0x1688, 0);
+    pb.sq(k3d, 0x2600, 0);
+    pb.sq(k3d, 0x13a8, 0);
+    pb.sq(k3d, 0x1570, 0);
+    pb.sq(k3d, 0x13b4, fu(1.0f));
+    pb.sq(k3d, 0x166c, 0);
+    pb.sq(k3d, 0x1910, 0);
+    pb.sq(k3d, 0x1520, 0);
+    pb.sq(k3d, 0x1658, 0);
+    pb.sq(k3d, 0x0db4, 0);
+    pb.sq(k3d, 0x1918, 0, 0x0901, 0x0405);
+    pb.sq(k3d, 0x168c, 0);
+    pb.sq(k3d, 0x0dc0, 0, 0, 0);
+    pb.sq(k3d, 0x0d7c, 0);
+    pb.sq(k3d, 0x1924, 0);
+    pb.sq(k3d, 0x0fbc, 0xffff, 0xffff, 0xffff, 0xffff);
+    pb.sq(k3d, 0x0744, 0);
+    pb.sq(k3d, 0x1644, 0);
+    pb.sq(k3d, 0x1434, 0);
+    pb.sq(k3d, 0x1118, 0);
+    pb.sq(k3d, 0x1438, 0);
+    pb.sq(k3d, 0x1880, 0, 0, 0, 0, 0);
+    pb.sq(k3d, 0x1c00, 0, 0, 0, 0);
+}
+
+// Mesa nvc0_screen_resize_tls_area: l[] of 32 threads plus a 0x200 call stack per warp, warps per MP (GF100 48,
+// Kepler 64), 32 KiB aligned per MP, 128 KiB aligned in all
+inline uint64_t tls_bytes(uint32_t thread, uint32_t warps, uint32_t mps) {
+    const uint64_t per_mp = ((thread * 32ull + 0x200) * warps + 0x7fff) & ~0x7fffull;
+    return (per_mp * mps + 0x1ffff) & ~0x1ffffull;
+}
+
 // ---- capabilities ----
 
 // What both generations report (Mesa nvc0_screen); units: texture units per stage

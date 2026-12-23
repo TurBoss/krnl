@@ -575,40 +575,10 @@ bool init_classes(Device& d) {
 
 } // namespace
 
-// Rasterizer, vertex fetch and clip state the fixed-function draws rely on (also restored by pipe_leave).
-void emit_fixed_defaults(Pb& pb) {
-        pb.sq(k3d, 0x1684, 1);
-        pb.sq(k3d, 0x1688, 0);
-        pb.sq(k3d, 0x2600, 0);
-        pb.sq(k3d, 0x13a8, 0);
-        pb.sq(k3d, 0x1570, 0);
-        pb.sq(k3d, 0x13b4, fu(1.0f));
-        pb.sq(k3d, 0x166c, 0);
-        pb.sq(k3d, 0x1910, 0);
-        pb.sq(k3d, 0x1520, 0);
-        pb.sq(k3d, 0x1658, 0);
-        pb.sq(k3d, 0x0db4, 0);
-        pb.sq(k3d, 0x1918, 0, 0x0901, 0x0405);
-        pb.sq(k3d, 0x168c, 0);
-        pb.sq(k3d, 0x0dc0, 0, 0, 0);
-        pb.sq(k3d, 0x0d7c, 0);
-        pb.sq(k3d, 0x1924, 0);
-        pb.sq(k3d, 0x0fbc, 0xffff, 0xffff, 0xffff, 0xffff);
-        pb.sq(k3d, 0x0744, 0);
-        pb.sq(k3d, 0x1644, 0);
-        pb.sq(k3d, 0x1434, 0);
-        pb.sq(k3d, 0x1118, 0);
-        pb.sq(k3d, 0x1438, 0);
-        pb.sq(k3d, 0x1880, 0, 0, 0, 0, 0);
-        pb.sq(k3d, 0x1c00, 0, 0, 0, 0);
-}
+void emit_fixed_defaults(Pb& pb) { nv::gf100::emit_fixed_defaults(pb); }
 
-// Mesa nvc0_screen_resize_tls_area: l[] of 32 threads plus a 0x200 call stack per warp, 48 warps per MP
 namespace {
-uint64_t tls_bytes(const Device& d, uint32_t thread) {
-    const uint64_t per_mp = ((thread * 32ull + 0x200) * 48 + 0x7fff) & ~0x7fffull;
-    return (per_mp * d.gr.topo.tpc_total + 0x1ffff) & ~0x1ffffull;
-}
+uint64_t tls_bytes(const Device& d, uint32_t thread) { return nv::gf100::tls_bytes(thread, 48, d.gr.topo.tpc_total); }
 } // namespace
 
 // Draws in flight use the old area: it is released once the GPU is idle, TEMP_ADDRESS / TEMP_SIZE follow.

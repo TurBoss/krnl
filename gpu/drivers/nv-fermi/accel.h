@@ -6,6 +6,7 @@
 
 #include "nvf.h"
 #include "drivers/nv-common/gf100_3d.h"
+#include "drivers/nv-common/seg_ring.h"
 
 #include "usr/usr.h"
 
@@ -33,43 +34,7 @@ inline void wait_seq(Device& d, uint32_t seq) {
     if (seq && !fence_done(d, seq)) (void)fence_wait(d, seq);
 }
 
-// Streaming ring in driver VRAM; a segment is reused once the fence after its last user has passed.
-// alloc() may wait on fences, so call it before opening a Pb.
-struct Ring {
-    Mem mem;
-    uint64_t put = 0;
-    uint32_t seg_shift = 0, nseg = 0, cur = ~0u;
-    uint32_t* seq = nullptr;
-
-    bool init(Device& d, VramHeap& heap, uint32_t seg_shift_, uint32_t segs);
-    bool alloc(Device& d, uint64_t bytes, uint64_t align, uint64_t& vram);
-    [[nodiscard]] uint64_t seg_bytes() const { return uint64_t{1} << seg_shift; }
-};
-
-inline bool Ring::init(Device& d, VramHeap& heap, uint32_t shift, uint32_t segs) {
-    seg_shift = shift;
-    nseg = segs < 2 ? 2 : segs;
-    mem = d.alloc(heap, uint64_t{nseg} << seg_shift, 0x1000);
-    seq = static_cast<uint32_t*>(usr::malloc(nseg * sizeof(uint32_t)));
-    if (!mem || !seq) return false;
-    for (uint32_t i = 0; i < nseg; ++i) seq[i] = 0;
-    return true;
-}
-
-inline bool Ring::alloc(Device& d, uint64_t bytes, uint64_t align, uint64_t& vram) {
-    if (!bytes || bytes > seg_bytes() || !align || (align & (align - 1))) return false;
-    uint64_t at = (put + align - 1) & ~(align - 1);
-    if (at + bytes > mem.size) at = 0;
-    const uint32_t s0 = static_cast<uint32_t>(at >> seg_shift), s1 = static_cast<uint32_t>((at + bytes - 1) >> seg_shift);
-    for (uint32_t s = s0; s <= s1; ++s) {
-        if (s != cur) wait_seq(d, seq[s]);
-        seq[s] = next_seq(d);
-    }
-    cur = s1;
-    vram = mem.vram + at;
-    put = at + bytes;
-    return true;
-}
+using Ring = nv::SegRing<Device>; // streaming ring of the channel (nv-common/seg_ring.h)
 
 struct PipeCtx;
 
@@ -128,7 +93,7 @@ void m2mf_push(Device& d, uint64_t vram, const void* src, uint32_t bytes);
 // Grows the TLS area to hold `bytes` of l[] per thread; false if VRAM runs out.
 bool code_grow(Device& d, uint64_t bytes); // doubles the code segment until bytes more fit
 bool tls_reserve(Device& d, uint32_t bytes);
-void emit_fixed_defaults(Pb& pb);
+void emit_fixed_defaults(Pb& pb); // nv::gf100::emit_fixed_defaults
 // compute.cc
 void cp_setup(Device& d, Pb& pb); // COMPUTE object defaults; Pb needs kCpSetupWords
 inline constexpr uint32_t kCpSetupWords = 0x100 + 64;
