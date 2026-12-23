@@ -69,15 +69,42 @@ cited for tables only.
 
 ## Memory layout
 
-- Cursor slots: 8 KiB at the top of the first 16 MiB, so the 21-bit address fields reach them.
+- PMX2 firmware: 0xf80000 to 16 MiB, always kept free so the CCB path can start at any time (kyro_ucode.c heaps:
+  pool 1 to 0xff0000, pool 2 to 0xff8000, pool 3 to 16 MiB; the CCB rings and TA status come out of pool 1).
+- Cursor slots: 8 KiB below the firmware, so the 21-bit address fields reach them.
 - ISP scene, below the cursor slots and 64 KiB aligned: region array (64 KiB, 63 x 127 tiles of 8 bytes), then the
   parameter block, 448 KiB on 16 MiB boards and 2 MiB above (`scene_bytes`).
 - The VRAM heap: the range from the screen up to the scene (`vram_low_end`), and everything above 16 MiB.
 
+## Firmware (CCB path)
+
+Optional, off by default: `set ccb 1` on `/dev/fb0/ctl` starts it, `set ccb 0` stops it; direct start (`0x680`) stays the
+default, as in Linux (`pmx2_ucode=0`). `kyro_ucode.cc` ports René Rebe's kyro_ucode.c without its TA probes.
+
+- Images, read at runtime from /nfs/firmware/powervr/kyro/, then /lib/firmware/powervr/kyro/:
+  pbPMX2_T1Boot.bin (thread 1), pbPMX2_T0Boot.bin (thread 0), pbPMX2RT3DCode.bin (thread 1), pbPMX2BG3DCode.bin
+  (thread 0), linked in this order. Without them the direct start stays.
+- Container: header (type <= 2, flag <= 1, string table), register banks (shared and private registers, private
+  flag 0x20000000), register exports, sections (kind 1 code, 2 data, 3 uninitialised; pool 1-3), fixup groups,
+  import groups (fixup records of 28 bytes: section, dword, mask, right shift, left shift, keep, mode 0), exports,
+  thread fixups, register imports, an API table (4 entries in RT3D, 20 in BG3D) and the module name.
+- Linking: sections are placed in their pool, code words get their register operands renumbered per bank
+  (`ucode_operands`), device addresses are BAR0's bus address plus the offset, so both BARs must be below 4 GiB.
+- Set-up before the boot: TA status (0xa0 bytes), PB ring of 8 blocks from 0x880000, the three COMIF blocks (+0x08 the
+  doorbell `0x040` or `0x050`), two CCB rings of 0x11000 bytes with their read cursor pages, and the event table of
+  T1Boot spliced: 0x001 and 0x400 to RT3D, 0x800 to the CCB kicker.
+- Boot: `0x130` = 0xffff, `0x080` = 0xfffffb82, `0xc00` = BAR0 & 0xfc000000, `0x020` = T0BootCode.Init - 4, 1 ms,
+  `0x080` = 0x7fff, `0x000` = 1; both DataSection.dwStatus words get bit 0 within 250 ms; then `0x3000` = 0.
+  T1BootCode.SetEventMask(~0x800) through the T1 COMIF (doorbell 0x8001), read back with T0BootCode.DumpTh1EventMsk.
+- Rendering: the render registers (`0x608`-`0x67c`), the fog table (`0x400`-`0x5fc`) and `0xc04`, `0xbfc`, `0xc08`,
+  `0xc30` go into a 0x5c0-byte packet of 162 register pairs at +0x60 (flag 0x40, +0x20 the PB ring, +0x24 the
+  status) on CCB 0 instead of the registers; host writes of `0x080` are left out, as BG3D resets the ISP itself.
+  The scene is done when status +0x10 has bit 1, failed with any of 0xf0.
+
 ## 3D
 
 `kyro_3d.cc` turns pipe state into René Rebe's chain scenes; `kyro_render.cc` builds them with `kyro_merged_build`
-into one ISP scene and starts it directly (no firmware). Level: `kFixed`, two texture units.
+into one ISP scene and starts it directly, or through the firmware. Level: `kFixed`, two texture units.
 
 - Scenes: draws append items (state, stage, combiners, textures) and triangles to the open scene of the target. It
   renders on a target change, a full parameter block (`scene_room` simulates the merged layout), `hw_flush`,

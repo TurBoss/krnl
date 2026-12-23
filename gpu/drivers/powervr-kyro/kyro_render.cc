@@ -1,5 +1,5 @@
 // KYRO II ISP scenes: the open scene's bounds in parameter memory, the merged build, backgrounds that clear or load the
-// target, the upload, render registers, direct start and the completion signature (René Rebe's kyro_render.c chain path)
+// target, the upload, render registers, direct start or the BG3D firmware, and completion (René Rebe's kyro_render.c chain path)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -27,6 +27,11 @@ uint32_t log2_ceil(uint32_t v) {
     return l;
 }
 
+// kyro_render_write: into the firmware's render packet when it runs, else to the register
+void rwr(KyroDev* d, uint32_t reg, uint32_t v) {
+    if (!ucode_capture(d, reg, v)) wr(d, reg, v);
+}
+
 void put(KyroDev* d, uint64_t off, const uint32_t* src, uint32_t dwords) {
     volatile uint32_t* dst = d->base.pixels + off / 4;
     for (uint32_t i = 0; i < dwords; ++i) dst[i] = src[i];
@@ -34,28 +39,28 @@ void put(KyroDev* d, uint64_t off, const uint32_t* src, uint32_t dwords) {
 
 // kyro_render_registers, with the target's extent, format and stride
 void render_registers(KyroDev* d, const Target& t) {
-    for (uint32_t r = 0xc08; r <= 0xc5c; r += 4) wr(d, r, 0);
-    wr(d, 0xc18, 0xfffffff0u);
-    wr(d, 0xc1c, 0xffffffffu);
-    wr(d, 0xc20, 0xffffffffu);
-    wr(d, 0xc4c, 0xffffffffu);
-    wr(d, 0xc50, 0xffffffffu);
-    wr(d, kTexWindow, 0xffffffffu); // every texture address in local SDRAM
-    wr(d, kTexRemap, 0);
-    wr(d, kRegionBase, d->scene_off);
-    wr(d, kParamBase, d->scene_off + KYRO_SCENE_PB_OFFSET);
-    wr(d, kZsCtl, (d->scene.cols - 1) << 7);
-    wr(d, 0x614, 0x1e3ce508u);
-    wr(d, 0x618, 0x1e3ce508u);
-    wr(d, 0x61c, 0x00010000u);
-    for (uint32_t r = 0x620; r <= 0x67c; r += 4) wr(d, r, 0);
-    wr(d, 0x634, 1);
-    wr(d, 0x648, 1);
-    wr(d, kPackMode, pack_mode(t.fmt));
-    wr(d, kExtentX, (t.width - 1) << 16);
-    wr(d, kExtentY, (t.height - 1) << 16);
-    wr(d, kTarget, static_cast<uint32_t>(t.vram) & 0x03fffff0u);
-    wr(d, kTargetStride, t.pitch / 16);
+    for (uint32_t r = 0xc08; r <= 0xc5c; r += 4) rwr(d, r, 0);
+    rwr(d, 0xc18, 0xfffffff0u);
+    rwr(d, 0xc1c, 0xffffffffu);
+    rwr(d, 0xc20, 0xffffffffu);
+    rwr(d, 0xc4c, 0xffffffffu);
+    rwr(d, 0xc50, 0xffffffffu);
+    rwr(d, kTexWindow, 0xffffffffu); // every texture address in local SDRAM
+    rwr(d, kTexRemap, 0);
+    rwr(d, kRegionBase, d->scene_off);
+    rwr(d, kParamBase, d->scene_off + KYRO_SCENE_PB_OFFSET);
+    rwr(d, kZsCtl, (d->scene.cols - 1) << 7);
+    rwr(d, 0x614, 0x1e3ce508u);
+    rwr(d, 0x618, 0x1e3ce508u);
+    rwr(d, 0x61c, 0x00010000u);
+    for (uint32_t r = 0x620; r <= 0x67c; r += 4) rwr(d, r, 0);
+    rwr(d, 0x634, 1);
+    rwr(d, 0x648, 1);
+    rwr(d, kPackMode, pack_mode(t.fmt));
+    rwr(d, kExtentX, (t.width - 1) << 16);
+    rwr(d, kExtentY, (t.height - 1) << 16);
+    rwr(d, kTarget, static_cast<uint32_t>(t.vram) & 0x03fffff0u);
+    rwr(d, kTargetStride, t.pitch / 16);
 }
 
 // The background loads the target through textures of up to kBlock texels a side: blocks beyond the first get objects of
@@ -201,6 +206,11 @@ bool render_wait(KyroDev* d) {
     if (!d->running) return true;
     d->running = false;
     ++d->rstats.waits;
+    if (d->uc.on) { // the firmware's status word
+        if (ucode_render_wait(d)) return true;
+        ++d->rstats.timeouts, d->dead = true;
+        return false;
+    }
     bool ok = false;
     uint64_t t0 = now_us(d->ring);
     while (!(ok = rd(d, kRenderSig0) != 0) && now_us(d->ring) - t0 < 100000) delay_us(d->ring, 100);
@@ -273,24 +283,28 @@ bool render_scene(KyroDev* d, bool wait) {
 
     render_wait(d);
     // kyro_render_chain_ioctl: no depth, the 3D unit held in reset over the upload
-    wr(d, kZsCtl, (s.cols - 1) << 7);
-    wr(d, kZsAddr, 0);
+    rwr(d, kZsCtl, (s.cols - 1) << 7);
+    rwr(d, kZsAddr, 0);
     (void)rd(d, kZsAddr);
     d->reset_bits = rd(d, kSoftReset) | kRst3d;
-    wr(d, kSoftReset, d->reset_bits & ~kRst3d);
+    rwr(d, kSoftReset, d->reset_bits & ~kRst3d);
     (void)rd(d, kSoftReset);
     delay_us(d->ring, 10);
     put(d, d->scene_off, ra, kyro_scene_ra_upload_bytes(t.width, t.height) / 4);
     put(d, d->scene_off + KYRO_SCENE_PB_OFFSET, pb, used);
-    wr(d, kSoftReset, d->reset_bits);
+    rwr(d, kSoftReset, d->reset_bits);
     render_registers(d, t);
     if (s.ds) { // the background writes the clear, else each tile loads; both store
-        wr(d, kZsCtl, (s.cols - 1) << 7 | (zclear ? 0u : kZsLoadStencil | kZsLoadDepth) | kZsStoreStencil | kZsStoreDepth);
-        wr(d, kZsAddr, static_cast<uint32_t>(s.zs.vram));
+        rwr(d, kZsCtl, (s.cols - 1) << 7 | (zclear ? 0u : kZsLoadStencil | kZsLoadDepth) | kZsStoreStencil | kZsStoreDepth);
+        rwr(d, kZsAddr, static_cast<uint32_t>(s.zs.vram));
         s.zclear = false;
     }
     (void)rd(d, kSoftReset);
-    wr(d, kStartRender, 1);
+    if (d->uc.on) {
+        if (!ucode_render_submit(d)) return d->dead = true, pipe_decline(d->base, "powervr-kyro: firmware lost");
+    } else {
+        wr(d, kStartRender, 1);
+    }
     d->running = true;
     RenderStats& st = d->rstats;
     ++st.scenes, st.tris += s.tris.size(), st.items += s.items.size();
