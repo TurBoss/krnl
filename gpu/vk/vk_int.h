@@ -88,7 +88,9 @@ void* window_get(uint8_t*& data, uint32_t& id, size_t& bytes);
 void window_put(void* slot);
 struct DrmFile; // an open of the device: a gpu-srv client of its own; nullptr: the instance's
 bool window_call(void* slot, DrmFile* f, const abi::DrmReq& req, abi::DrmResp* resp);
-bool window_submit_inline(void* slot, DrmFile* f, uint32_t cs_bytes);
+// kCsSubmit of the cs_bytes after the request header, with the losses the device knows (kCsSubmitLosses); the answer
+// without a read: >= 0 done, else the server's status or the transport's error
+int32_t window_submit_inline(void* slot, DrmFile* f, uint32_t cs_bytes, uint32_t losses);
 DrmFile* drm_file_open(); // nullptr on failure
 void drm_file_close(DrmFile* f);
 // A window shared with gpu-srv for the calling thread while it lives; the first sizeof(DrmReq) bytes carry the
@@ -106,7 +108,7 @@ struct Window {
     uint8_t* payload() const { return data + sizeof(abi::DrmReq); }
     size_t payload_bytes() const { return bytes > sizeof(abi::DrmReq) ? bytes - sizeof(abi::DrmReq) : 0; }
     bool call(const abi::DrmReq& req, abi::DrmResp* resp) { return window_call(slot, file, req, resp); } // true: status 0
-    bool submit_inline(uint32_t cs_bytes) { return window_submit_inline(slot, file, cs_bytes); }
+    int32_t submit_inline(uint32_t cs_bytes, uint32_t losses) { return window_submit_inline(slot, file, cs_bytes, losses); }
 };
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* resp, DrmFile* f = nullptr); // without payload; true: status 0
 uint8_t* buf_map(uint32_t shm_id, size_t bytes);              // pages of a buffer shared with the GPU (kDrmCapShmBuffer)
@@ -466,7 +468,7 @@ void cs_words(VkDevice_T& d, const uint32_t* w, size_t n);
 void cs_data(VkDevice_T& d, abi::GpuCmdOp op, const uint32_t* args, size_t nargs, const void* data, size_t bytes);
 bool cs_flush(VkDevice_T& d);
 bool gpu_idle(VkDevice_T& d); // waits until the GPU completed every command; false when it is lost
-bool losses_read(VkDevice_T& d); // sets Stream::losses; false when the GPU executes nothing any more
+bool losses_read(VkDevice_T& d); // sets Stream::losses; false when the GPU executes nothing any more or the server is gone
 // After commands that began with `errors`; the device lives on when the server refused one
 inline VkResult device_status(const VkDevice_T& d, uint32_t errors) {
     return d.cs.lost ? VK_ERROR_DEVICE_LOST : d.cs.errors != errors ? VK_ERROR_UNKNOWN : VK_SUCCESS;

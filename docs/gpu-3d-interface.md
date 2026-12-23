@@ -821,7 +821,9 @@ release of objects that a driver has no hook for. A buffer of 64 KiB or more is 
 A reset takes all queued work of an engine, also that of other clients. Each client learns about its own losses:
 
 - `DrmOp::kResetStatus` writes a `DrmResetStatus`. Its counts only grow, so a context or device keeps those of its
-  creation and compares. `DrmResp::size` of `kCsSubmit` is their sum, which needs no request of its own.
+  creation and compares. `DrmResp::size` of `kCsSubmit` is their sum, which needs no request of its own. A submission
+  whose answer is not read (libvk: `kSqeFlagWaitReply`, one IPC) sends the sum it knows in `DrmReq::handle` with
+  `kCsSubmitLosses`; the server answers `kErrReset` when the file's sum differs at the end of the stream.
 - guilty: only this client had work in the request that hung. innocent: its work was queued behind it. unknown: several
   clients shared the request, or the driver cannot tell. `kResetGpuDown`: the reset failed, nothing runs any more.
 - A query or fence whose work was lost has `available` = `kPipeQueryLost`, and no value.
@@ -843,7 +845,9 @@ A reset takes all queued work of an engine, also that of other clients. Each cli
   counted. A program that wants to do harm can still take the GPU for 10 s at a time. GPU time would have to be shared out
   fairly between processes; more counting does not solve it.
 - A command that the server only refuses loses nothing: libvk returns `VK_ERROR_UNKNOWN` for that call and the device
-  lives on. What a driver cannot do has to show in the limits, features and format properties before.
+  lives on. `kErrReset` and `kErrTimedOut` of a submission mean lost; other errors can also come from the kernel for a
+  server that is gone, so libvk asks `kResetStatus` then, and no answer, `kResetGpuDown` or changed counts mean lost.
+  What a driver cannot do has to show in the limits, features and format properties before.
 
 A driver that gives its ring or channel up (amd-gcn, intel-gen6, nv-tesla, nv-fermi when a wait times out) calls `gpu_reset` with
 `ok` false and sets `FbDev::hw_lost` until it has a new ring. The device is lost, with no new error code:

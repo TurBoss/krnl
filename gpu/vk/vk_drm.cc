@@ -129,10 +129,12 @@ bool slot_call(Slot& s, DrmFile& f, const abi::DrmReq& req, abi::DrmResp* out) {
     return r.status == 0;
 }
 
-bool slot_submit_inline(Slot& s, DrmFile& f, uint32_t cs_bytes) {
-    if (f.fd < 0 || sizeof(abi::DrmReq) + cs_bytes > kShmBytes) return false;
+int32_t slot_submit_inline(Slot& s, DrmFile& f, uint32_t cs_bytes, uint32_t losses) {
+    if (f.fd < 0) return abi::kErrBadFd;
+    if (sizeof(abi::DrmReq) + cs_bytes > kShmBytes) return abi::kErrTooBig;
     abi::DrmReq req{};
     req.op = static_cast<uint32_t>(abi::DrmOp::kCsSubmit);
+    req.flags = abi::kCsSubmitLosses, req.handle = losses;
     req.cs_bytes = cs_bytes;
     __builtin_memcpy(s.shm, &req, sizeof(req));
     abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(f.fd), 0,
@@ -142,7 +144,7 @@ bool slot_submit_inline(Slot& s, DrmFile& f, uint32_t cs_bytes) {
     f.lock.lock();
     const int32_t r = ring_retry(s.ring, wr);
     f.lock.unlock();
-    return r >= 0;
+    return r;
 }
 
 // "[libvk] <what> <code>" on the console: why no device is available.
@@ -195,8 +197,8 @@ bool window_call(void* slot, DrmFile* f, const abi::DrmReq& req, abi::DrmResp* r
     return slot && slot_call(*static_cast<Slot*>(slot), f ? *f : g_tp.file, req, resp);
 }
 
-bool window_submit_inline(void* slot, DrmFile* f, uint32_t cs_bytes) {
-    return slot && slot_submit_inline(*static_cast<Slot*>(slot), f ? *f : g_tp.file, cs_bytes);
+int32_t window_submit_inline(void* slot, DrmFile* f, uint32_t cs_bytes, uint32_t losses) {
+    return slot ? slot_submit_inline(*static_cast<Slot*>(slot), f ? *f : g_tp.file, cs_bytes, losses) : abi::kErrNoMem;
 }
 
 bool drm_call(const abi::DrmReq& req, abi::DrmResp* out, DrmFile* f) {
