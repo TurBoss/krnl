@@ -97,9 +97,10 @@ constexpr Format format(abi::PipeFmt p) {
     case F::kEacRg11Unorm: return make(36, kR, kG, kZero, kOne);
     case F::kEacRg11Snorm: return make(37, kR, kG, kZero, kOne);
     // Depth is compared or read in the first channel with 32-bit returns
-    case F::kZ16Unorm: f = make(21, kR, kR, kR, kR, 32, 1, false), f.depth = true; return f;
-    case F::kZ24UnormS8Uint: f = make(24, kR, kR, kR, kR, 32, 1, false), f.depth = true; return f;
-    case F::kZ32Float: f = make(23, kR, kR, kR, kR, 32, 1, false), f.depth = true; return f;
+    // Depth reads (d, 0, 0, 1) as GL core; the compiler's shadow lookups expect (cmp, 0, 0, 1)
+    case F::kZ16Unorm: f = make(21, kR, kZero, kZero, kOne, 32, 1, false), f.depth = true; return f;
+    case F::kZ24UnormS8Uint: f = make(24, kR, kZero, kZero, kOne, 32, 1, false), f.depth = true; return f;
+    case F::kZ32Float: f = make(23, kR, kZero, kZero, kOne, 32, 1, false), f.depth = true; return f;
     default: return f;
     }
 }

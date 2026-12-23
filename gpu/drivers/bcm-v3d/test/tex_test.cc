@@ -111,8 +111,9 @@ static void test_sampler() {
     t.fmt = abi::PipeFmt::kB8G8R8A8Unorm;
     tex::Sampler s;
     sampler(42, in, t, s);
-    // BGRA in memory: the first channel of the TMU is blue; 16-bit returns take halfs on 4.2, clamped to [0, 1]
-    CHECK(s.border[0] == half(0.25f) && s.border[1] == half(0.5f) && s.border[2] == half(1.0f) && s.border[3] == half(1.0f));
+    // BGRA in memory: the first channel of the TMU is blue; the shaders take 32-bit returns: floats, clamped to [0, 1]
+    const auto f32 = [](float v) { return __builtin_bit_cast(uint32_t, v); };
+    CHECK(s.border[0] == f32(0.25f) && s.border[1] == f32(0.5f) && s.border[2] == f32(1.0f) && s.border[3] == f32(1.0f));
     CHECK(s.max_lod <= 1.0f / 256.0f && s.aniso && s.max_aniso == 3 && s.wrap_s == tex::kBorder);
     sampler(71, in, t, s);
     CHECK(s.border[0] == __builtin_bit_cast(uint32_t, 0.25f));

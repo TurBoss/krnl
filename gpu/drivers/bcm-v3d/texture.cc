@@ -45,7 +45,8 @@ void border(uint32_t ver, abi::PipeFmt fmt, const float in[4], tex::Sampler& s) 
             if (f.swz[j] == tex::kR + c) hw[c] = gl[j], hw_bits[c] = bits[j];
     s.border_mode = 7;
     const bool integer = fi.kind == P::kUint || fi.kind == P::kSint;
-    // 4.2 with 32-bit returns: 16-bit normalized formats take the border in their own encoding
+    // The compiler always asks for 32-bit returns (Mesa's V3D_DEBUG_TMU_32BIT mode): 4.2 takes the border of 16-bit
+    // normalized formats in their own encoding, the others as floats
     const bool wide16 = fi.comps && fi.bytes / fi.comps == 2;
     for (uint32_t c = 0; c < 4; ++c) {
         float v = hw[c];
@@ -53,7 +54,6 @@ void border(uint32_t ver, abi::PipeFmt fmt, const float in[4], tex::Sampler& s) 
         else if (fi.kind == P::kSnorm) v = clampf(v, -1.0f, 1.0f);
         uint32_t w = __builtin_bit_cast(uint32_t, v);
         if (integer) w = hw_bits[c];
-        else if (ver < 71 && f.return_bits == 16) w = half(v);
         else if (ver < 71 && wide16 && fi.kind == P::kUnorm) w = static_cast<uint32_t>(v * 65535.0f + 0.5f);
         else if (ver < 71 && wide16 && fi.kind == P::kSnorm)
             w = static_cast<uint32_t>(static_cast<int32_t>(v * 32767.0f + (v < 0 ? -0.5f : 0.5f)));

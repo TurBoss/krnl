@@ -173,9 +173,18 @@ static void test_draw(uint32_t ver) {
     attach_draw(fb);
     CHECK(fb.pipe_draw && fb.pipe_shader_create);
 
+    // VS: position and one varying from attribute 0; FS: texture 0 at the varying times constant 0
     S::Module vs_ir, fs_ir;
     vs_ir.stage = S::Stage::kVertex, fs_ir.stage = S::Stage::kFragment;
+    const uint32_t a0 = vs_ir.input(S::Sem::kGeneric, 0);
+    vs_ir.emit(S::Op::kMov, S::odst(vs_ir.output(S::Sem::kPosition)), S::isrc(a0));
+    vs_ir.emit(S::Op::kMov, S::odst(vs_ir.output(S::Sem::kGeneric, 0)), S::isrc(a0));
     fs_ir.sampler(0, S::TexTarget::k2D);
+    fs_ir.cbuf(0, 1);
+    const uint32_t uv = fs_ir.input(S::Sem::kGeneric, 0), texel = fs_ir.temp();
+    fs_ir.emit(S::Op::kTex, S::rdst(texel), S::isrc(uv)).unit = 0;
+    fs_ir.emit(S::Op::kMul, S::odst(fs_ir.output(S::Sem::kColor, 0)), S::rsrc(texel), S::csrc(0, 0));
+    CHECK(!vs_ir.failed() && !fs_ir.failed());
     P::State st;
     st.vs = fb.pipe_shader_create(&fb, vs_ir), st.fs = fb.pipe_shader_create(&fb, fs_ir);
     st.vs_ir = &vs_ir, st.fs_ir = &fs_ir;
@@ -222,7 +231,7 @@ static void test_draw(uint32_t ver) {
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kVertexArrayInstancedPrims) == 1);
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kIndexedPrimList) == 1);
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kBaseVertexBaseInstance) == 2);
-    CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kFlatShadeFlags) == 4);
+    CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kFlatShadeFlags) + count_op(ver, j.bin_start, j.bin_end, cl::kZeroAllFlatShadeFlags) == 4);
     // Restart index 7: the draw reads a copy with 7 as all ones, 32-bit once 0xffff is a vertex
     {
         uint16_t* idx = reinterpret_cast<uint16_t*>(sys_cpu(&fb, st.ib.mem.vram, 12));
