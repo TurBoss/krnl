@@ -80,8 +80,6 @@ struct Plan {
     bool fdi_share = false;   // Ivy Bridge: FDI B and C share the lanes
 };
 
-bool panel(Sink s) { return s == Sink::kLvds || s == Sink::kEdp; }
-bool is_dp(Sink s) { return s == Sink::kDp || s == Sink::kEdp; }
 uint32_t port_sel(Port p) { return static_cast<uint32_t>(p) - 1; } // B, C, D in TRANS_DP_CTL
 
 uint32_t port_reg(Port p, Sink s) {
@@ -95,20 +93,6 @@ uint32_t port_reg(Port p, Sink s) {
 
 uint32_t sync_bits(const modes::ModeTiming& t) {
     return (t.flags & modes::kModePVSync ? reg::kPortVsHigh : 0u) | (t.flags & modes::kModePHSync ? reg::kPortHsHigh : 0u);
-}
-
-// DP lane count and rate: eDP panels get the most the sink takes, external sinks the least that carries the mode
-bool dp_config(const Output& o, const modes::ModeTiming& t, intel::DpLink& l) {
-    static constexpr uint32_t kRates[] = {162000, 270000}, kLanes[] = {1, 2, 4};
-    l = o.dp;
-    const uint32_t max_rate = o.dp.rate, max_lanes = o.dp.lanes;
-    for (uint32_t ri = 0; ri < 2; ++ri)
-        for (uint32_t li = 0; li < 3; ++li) {
-            const uint32_t rate = o.sink == Sink::kEdp ? max_rate : kRates[ri], lanes = o.sink == Sink::kEdp ? max_lanes : kLanes[li];
-            if (rate > max_rate || lanes > max_lanes) continue;
-            if (intel::dp_required_rate(t.clock, t.hdisplay, lanes, kBpp) <= rate * lanes) return l.rate = rate, l.lanes = lanes, true;
-        }
-    return false;
 }
 
 // FDI B and C share lanes on Ivy Bridge (PRM FDI_RX_CTL, SOUTH_CHICKEN1 bit 12): B takes 4 lanes only with C off and
@@ -130,7 +114,7 @@ bool make_plan(Device& d, Port port, const modes::ModeTiming& t, Plan& pl) {
     if (o.sink == Sink::kNone) return d.fail("display: no sink on that port");
     if (t.flags & modes::kModeInterlace) return d.fail("display: interlaced modes are not set");
     if (o.max_clock && t.clock > o.max_clock) return d.fail("display: pixel clock above what the sink takes");
-    if (panel(o.sink) && d.disp.pps_port != port) return d.fail("display: the power sequencer serves another panel");
+    if (is_panel(o.sink) && d.disp.pps_port != port) return d.fail("display: the power sequencer serves another panel");
     pl.port = port, pl.sink = o.sink, pl.t = t, pl.pipe = d.disp.pipe / reg::kPipeStride;
     pl.pch = port != Port::kA;
     if (is_dp(o.sink) && !dp_config(o, t, pl.dp)) return d.fail("display: mode exceeds the DP link");
@@ -172,42 +156,6 @@ uint32_t pick_pll(const Device& d, uint32_t t) {
         if (i != t && sel >> (4 * i + 3) & 1) used |= 1u << (sel >> (4 * i) & 1);
     const uint32_t want = t < 2 ? t : 0;
     return used >> want & 1 ? 1 - want : want;
-}
-
-void planes_off(Device& d, uint32_t pipe) {
-    const uint32_t a = at(pipe), cur = reg::kCurCntr + (d.snb() ? pipe * reg::kSnbCurStride : a);
-    const uint32_t sprite = a + (d.snb() ? reg::kDvsCntr : reg::kSprCntr);
-    if (d.rd(sprite) & reg::kDspEnable) d.wr(sprite, d.rd(sprite) & ~reg::kDspEnable), d.wr(sprite + reg::kPlaneSurf, 0);
-    if (d.rd(cur)) d.wr(cur, 0), d.wr(cur + (reg::kCurBase - reg::kCurCntr), 0);
-    if (d.rd(a + reg::kDspCntr) & reg::kDspEnable) {
-        d.wr(a + reg::kDspCntr, d.rd(a + reg::kDspCntr) & ~reg::kDspEnable);
-        d.wr(a + reg::kDspSurf, d.rd(a + reg::kDspSurf));
-    }
-}
-
-void fitter_off(Device& d, uint32_t pipe) {
-    for (uint32_t f = 0; f < (d.snb() ? 2u : 3u); ++f) {
-        const uint32_t ctl = d.rd(reg::kPfCtl + f * reg::kPfStride);
-        if (!(ctl & reg::kPfEnable) || (d.snb() ? f : ctl >> 29 & 3) != pipe) continue;
-        d.wr(reg::kPfCtl + f * reg::kPfStride, 0);
-        d.wr(reg::kPfWinPos + f * reg::kPfStride, 0);
-        d.wr(reg::kPfWinSize + f * reg::kPfStride, 0); // arms both
-    }
-}
-
-bool panel_power(Device& d, bool on) {
-    const uint32_t ctl = d.rd(reg::kPpControl) & 0xffff;
-    if (on) {
-        const uint32_t cyc = d.rd(reg::kPpDivisor) & 0x1f;
-        (void)d.wait(reg::kPpStatus, reg::kPpCycleDelay, 0, (cyc ? cyc : 1) * 100000 + 1000); // T4 after the last power off
-        d.wr(reg::kPpControl, ctl | reg::kPpUnlock | reg::kPpPowerOn);
-        return d.wait(reg::kPpStatus, reg::kPpOn | 3u << 28, reg::kPpOn, kPanelUs) || d.fail("display: panel power on timed out");
-    }
-    d.wr(reg::kPpControl, (ctl & ~(reg::kPpBacklight | reg::kPpPowerOn | reg::kPpVdd)) | reg::kPpUnlock);
-    d.disp.vdd = false;
-    if (!d.wait(reg::kPpStatus, reg::kPpOn | 3u << 28, 0, kPanelUs)) return d.fail("display: panel power off timed out");
-    d.disp.vdd_off_us = d.sys.now_us();
-    return true;
 }
 
 // PRM disable sequence for whatever the pipe drives
@@ -278,23 +226,6 @@ void refclk(Device& d, const Plan& pl) {
         d.wr(reg::kDrefCtl, v | reg::kDrefCpuNonspread);
         d.delay_us(200); // also the DMI latency
     }
-}
-
-void pipe_timing(Device& d, uint32_t base, const modes::ModeTiming& t) {
-    d.wr(base + reg::kHtotal, (t.htotal - 1u) << 16 | (t.hdisplay - 1u));
-    d.wr(base + reg::kHblank, (t.htotal - 1u) << 16 | (t.hdisplay - 1u));
-    d.wr(base + reg::kHsync, (t.hsync_end - 1u) << 16 | (t.hsync_start - 1u));
-    d.wr(base + reg::kVtotal, (t.vtotal - 1u) << 16 | (t.vdisplay - 1u));
-    d.wr(base + reg::kVblank, (t.vtotal - 1u) << 16 | (t.vdisplay - 1u));
-    d.wr(base + reg::kVsync, (t.vsync_end - 1u) << 16 | (t.vsync_start - 1u));
-    d.wr(base + reg::kVsyncShift, 0);
-}
-
-void link_mn(Device& d, uint32_t base, const intel::DpMn& mn) {
-    d.wr(base + reg::kDataM1, (mn.tu - 1) << reg::kTuShift | mn.data_m);
-    d.wr(base + reg::kDataN1, mn.data_n);
-    d.wr(base + reg::kLinkM1, mn.link_m);
-    d.wr(base + reg::kLinkN1, mn.link_n); // arms them
 }
 
 // FDI vswing and pre-emphasis entries of SNB stepping B, also those of the IVB PRM FDI_TX_CTL (intel_fdi_regs.h:56-59)
@@ -422,12 +353,7 @@ bool pipe_on(Device& d, const Plan& pl) {
     wm0_set(d, pl.pipe, m);
     d.wr(a + reg::kPipeConf, reg::kPipeEnable); // progressive, 8 bpc
     if (!d.wait(a + reg::kPipeConf, reg::kPipeState, reg::kPipeState, kFrameUs)) return d.fail("display: pipe did not start");
-    const uint32_t pitch = (m.hdisplay * 4u + 63) & ~63u;
-    d.wr(a + reg::kDspStride, pitch);
-    if (d.snb()) d.wr(a + reg::kDspLinOff, 0);
-    d.wr(a + reg::kDspOffset, 0);
-    d.wr(a + reg::kDspCntr, reg::kDspEnable | 6u << 26 | (d.snb() ? reg::kNoTrickle : 0u)); // XRGB8888
-    d.wr(a + reg::kDspSurf, d.pool);
+    plane_on(d, pl.pipe, m);
     const uint32_t preg = port_reg(pl.port, pl.sink);
     if (pl.pch) {
         d.wr(reg::kFdiRxTusize1 + at(t), (pl.pipe_mn.tu - 1) << reg::kTuShift);
@@ -461,7 +387,7 @@ bool pipe_on(Device& d, const Plan& pl) {
         else if (pl.sink == Sink::kVga) d.wr(preg, reg::kPortEnable | t << 29 | sync_bits(m));
         else if (is_dp(pl.sink)) d.wr(preg, (d.rd(preg) & (reg::kPortDetected)) | reg::kPortEnable | (pl.dp.lanes - 1) << reg::kDpWidthShift);
     } else d.wr(reg::kDpA, dpa | reg::kDpPllEnable | reg::kPortEnable | (d.snb() ? 0x00u : 0x24u) << 22); // TP1
-    if (panel(pl.sink) && !panel_power(d, true)) return false;
+    if (is_panel(pl.sink) && !panel_power(d, true)) return false;
     if (is_dp(pl.sink)) {
         intel::DpLink l = pl.dp;
         if (pl.pch) {
@@ -476,14 +402,9 @@ bool pipe_on(Device& d, const Plan& pl) {
     return true;
 }
 
-} // namespace
-
-bool modeset(Device& d, Port port, const modes::ModeTiming& t) {
+bool snb_modeset(Device& d, Port port, const modes::ModeTiming& t) {
     Plan pl;
-    if (d.hsw()) return d.fail("display: Haswell mode setting needs the DDI code");
     if (!make_plan(d, port, t, pl)) return false;
-    const uint32_t pitch = (t.hdisplay * 4u + 63) & ~63u;
-    if (uint64_t{pitch} * t.vdisplay > d.vram_bytes) return d.fail("display: mode exceeds the pool");
     for (uint32_t i = 3; i--;) d.rmw(reg::kWmLp1 + 4 * i, reg::kWmLpEnable, 0);
     pipe_off(d, pl.pipe);
     // another pipe may drive the port
@@ -491,7 +412,92 @@ bool modeset(Device& d, Port port, const modes::ModeTiming& t) {
         Port q = Port::kCount;
         if (p != pl.pipe && pipe_port(d, p, q) && q == port) pipe_off(d, p);
     }
-    if (!pipe_on(d, pl)) return false;
+    return pipe_on(d, pl);
+}
+
+} // namespace
+
+void planes_off(Device& d, uint32_t pipe) {
+    const uint32_t a = at(pipe), cur = reg::kCurCntr + (d.snb() ? pipe * reg::kSnbCurStride : a);
+    const uint32_t sprite = a + (d.snb() ? reg::kDvsCntr : reg::kSprCntr);
+    if (d.rd(sprite) & reg::kDspEnable) d.wr(sprite, d.rd(sprite) & ~reg::kDspEnable), d.wr(sprite + reg::kPlaneSurf, 0);
+    if (d.rd(cur)) d.wr(cur, 0), d.wr(cur + (reg::kCurBase - reg::kCurCntr), 0);
+    if (d.rd(a + reg::kDspCntr) & reg::kDspEnable) {
+        d.wr(a + reg::kDspCntr, d.rd(a + reg::kDspCntr) & ~reg::kDspEnable);
+        d.wr(a + reg::kDspSurf, d.rd(a + reg::kDspSurf));
+    }
+}
+
+void fitter_off(Device& d, uint32_t pipe) {
+    for (uint32_t f = 0; f < (d.snb() ? 2u : 3u); ++f) {
+        const uint32_t ctl = d.rd(reg::kPfCtl + f * reg::kPfStride);
+        if (!(ctl & reg::kPfEnable) || (d.snb() ? f : ctl >> 29 & 3) != pipe) continue;
+        d.wr(reg::kPfCtl + f * reg::kPfStride, 0);
+        d.wr(reg::kPfWinPos + f * reg::kPfStride, 0);
+        d.wr(reg::kPfWinSize + f * reg::kPfStride, 0); // arms both
+    }
+}
+
+bool panel_power(Device& d, bool on) {
+    const uint32_t ctl = d.rd(reg::kPpControl) & 0xffff;
+    if (on) {
+        const uint32_t cyc = d.rd(reg::kPpDivisor) & 0x1f;
+        (void)d.wait(reg::kPpStatus, reg::kPpCycleDelay, 0, (cyc ? cyc : 1) * 100000 + 1000); // T4 after the last power off
+        d.wr(reg::kPpControl, ctl | reg::kPpUnlock | reg::kPpPowerOn);
+        return d.wait(reg::kPpStatus, reg::kPpOn | 3u << 28, reg::kPpOn, kPanelUs) || d.fail("display: panel power on timed out");
+    }
+    d.wr(reg::kPpControl, (ctl & ~(reg::kPpBacklight | reg::kPpPowerOn | reg::kPpVdd)) | reg::kPpUnlock);
+    d.disp.vdd = false;
+    if (!d.wait(reg::kPpStatus, reg::kPpOn | 3u << 28, 0, kPanelUs)) return d.fail("display: panel power off timed out");
+    d.disp.vdd_off_us = d.sys.now_us();
+    return true;
+}
+
+void pipe_timing(Device& d, uint32_t base, const modes::ModeTiming& t) {
+    d.wr(base + reg::kHtotal, (t.htotal - 1u) << 16 | (t.hdisplay - 1u));
+    d.wr(base + reg::kHblank, (t.htotal - 1u) << 16 | (t.hdisplay - 1u));
+    d.wr(base + reg::kHsync, (t.hsync_end - 1u) << 16 | (t.hsync_start - 1u));
+    d.wr(base + reg::kVtotal, (t.vtotal - 1u) << 16 | (t.vdisplay - 1u));
+    d.wr(base + reg::kVblank, (t.vtotal - 1u) << 16 | (t.vdisplay - 1u));
+    d.wr(base + reg::kVsync, (t.vsync_end - 1u) << 16 | (t.vsync_start - 1u));
+    d.wr(base + reg::kVsyncShift, 0);
+}
+
+void link_mn(Device& d, uint32_t base, const intel::DpMn& mn) {
+    d.wr(base + reg::kDataM1, (mn.tu - 1) << reg::kTuShift | mn.data_m);
+    d.wr(base + reg::kDataN1, mn.data_n);
+    d.wr(base + reg::kLinkM1, mn.link_m);
+    d.wr(base + reg::kLinkN1, mn.link_n); // arms them
+}
+
+// The primary plane shows the start of the pool in XRGB8888 rows
+void plane_on(Device& d, uint32_t pipe, const modes::ModeTiming& t) {
+    const uint32_t a = at(pipe);
+    d.wr(a + reg::kDspStride, (t.hdisplay * 4u + 63) & ~63u);
+    if (d.snb()) d.wr(a + reg::kDspLinOff, 0);
+    d.wr(a + reg::kDspOffset, 0);
+    d.wr(a + reg::kDspCntr, reg::kDspEnable | 6u << 26 | (d.snb() ? reg::kNoTrickle : 0u));
+    d.wr(a + reg::kDspSurf, d.pool);
+}
+
+// DP lane count and rate: eDP panels get the most the sink takes, external sinks the least that carries the mode
+bool dp_config(const Output& o, const modes::ModeTiming& t, intel::DpLink& l) {
+    static constexpr uint32_t kRates[] = {162000, 270000, 540000}, kLanes[] = {1, 2, 4};
+    const auto fits = [&](uint32_t rate, uint32_t lanes) {
+        if (intel::dp_required_rate(t.clock, t.hdisplay, lanes, kBpp) > rate * lanes) return false;
+        return l = o.dp, l.rate = rate, l.lanes = lanes, true;
+    };
+    if (o.sink == Sink::kEdp) return fits(o.dp.rate, o.dp.lanes);
+    for (uint32_t rate : kRates)
+        for (uint32_t lanes : kLanes)
+            if (rate <= o.dp.rate && lanes <= o.dp.lanes && fits(rate, lanes)) return true;
+    return false;
+}
+
+bool modeset(Device& d, Port port, const modes::ModeTiming& t) {
+    const uint32_t pitch = (t.hdisplay * 4u + 63) & ~63u;
+    if (uint64_t{pitch} * t.vdisplay > d.vram_bytes) return d.fail("display: mode exceeds the pool");
+    if (!(d.hsw() ? hsw_modeset(d, port, t) : snb_modeset(d, port, t))) return false;
     Display& s = d.disp;
     s.out = port, s.width = t.hdisplay, s.height = t.vdisplay, s.refresh = modes::mode_refresh(t), s.can_scale = true;
     s.stride = pitch, s.tiled = false, s.cursor_on = false;
@@ -502,7 +508,7 @@ bool modeset(Device& d, Port port, const modes::ModeTiming& t) {
 // Panels keep their timing and the fitter scales; other sinks get a timing of their own (w 0: whether they can).
 bool modeset_wanted(const Device& d, uint32_t w, uint32_t h) {
     const Output* o = active_output(d);
-    return !d.hsw() && o && !panel(o->sink) && (!w || w != d.disp.width || h != d.disp.height);
+    return o && !is_panel(o->sink) && (!w || w != d.disp.width || h != d.disp.height);
 }
 
 } // namespace fb::gen6
