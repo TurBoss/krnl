@@ -126,6 +126,29 @@ reserved, so that files can be removed from a full volume.
 `scripts/test-btrfs.sh` changes volumes of several formats at random, with power cuts that lose any of the blocks written since the last flush,
 for `btrfs check` and `btrfs restore` to judge.
 
+## FAT12, FAT16 and FAT32
+
+`fat-srv` mounts all three, with long names (VFAT), on a partition or on a disk without a partition table, as a floppy disk is:
+`mount /dev/blk1 /a rw`. The count of clusters decides the type, as the FAT specification of Microsoft says: below 4085 it is FAT12, below
+65525 FAT16, else FAT32; the type name in the boot sector is not looked at. Only a volume without a 16-bit FAT size and without a fixed
+root is taken as FAT32 with any count, as nothing else can read it.
+
+- Sectors have 512 bytes, clusters up to 32 KiB, and the boot sector ends in 55 AA. A FAT12 or FAT16 volume needs a media byte of F0 or
+  F8 to FF and a FAT that covers all its clusters. One to four FATs are kept equal; FAT32 with mirroring off is not treated differently.
+- The root of FAT12 and FAT16 is a fixed region: with all its entries in use, creating a name in it fails, as it does on a full disk
+  (`kErrNoMem`: the ABI has no code of its own for it). A rename inside a full directory reuses the entries of the old name. Other
+  directories grow by one cluster.
+- A long name is stored for every name that is not upper case 8.3; characters beyond ASCII read as `?`.
+- Bad cluster marks stay and their clusters are not used. Free space is counted from the FAT; the FSInfo sector of FAT32 is marked as
+  unknown at the first change.
+- The service neither reads nor writes the flags for a clean shutdown (in FAT[1] of FAT16 and FAT32, FAT12 has none; and the state
+  byte of the boot sector): a volume that was not unmounted elsewhere is mounted without a check, and a volume that krnl did not unmount
+  is not marked. `sync` and `umount` store all changes.
+
+`scripts/test-fat.py` changes volumes of `mkfs.fat` and `mkfs.exfat` in a QEMU guest (1.44 MB and 720 KB disks, one FAT, a root of 16
+entries, bad clusters, FAT16, FAT32, exFAT) and checks them with `fsck.fat`, `fsck.exfat` and mtools on the host. The disk in the floppy
+drive is only read there: the floppy driver runs without DMA in QEMU (`FIFO transfers, polled`), and writes to it are not reliable.
+
 ## exFAT
 
 The FAT service recognizes exFAT 1.x on a partition or a whole disk. Use
