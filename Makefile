@@ -2471,7 +2471,7 @@ SGI_IMPACT_SRCS := driver impact_board impact_fifo impact_dma impact_display imp
 SGI_IMPACT_OBJS := $(patsubst %,$(USER_DIR)/fb_sgi_impact_%.o,$(SGI_IMPACT_SRCS))
 
 SUN_FFB_OBJS := $(patsubst %,$(USER_DIR)/fb_sun_ffb_%.o,driver ffb_2d ffb_display ffb_3d ffb_fog afb)
-BCM_V3D_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_v3d_%.o,driver device)
+BCM_V3D_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_v3d_%.o,driver device qpu tiling)
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
