@@ -57,11 +57,11 @@ namespace {
 
 constexpr uint8_t kFin = 1, kSyn = 2, kRst = 4, kPsh = 8, kAck = 16;
 constexpr size_t kHdr = 20;
-constexpr uint32_t kMinRto = 200, kMaxRto = 60000, kGiveUp = 120000, kLinger = 30000, kTimeWait = 5000;
+constexpr uint32_t kMinRto = 50, kMaxRto = 60000, kGiveUp = 120000, kLinger = 30000, kTimeWait = 5000;
 constexpr uint32_t kSynTries = 4, kBacklog = 128;
 constexpr bool kSmall = sizeof(void*) == 4;
-constexpr uint32_t kMaxRecv = kSmall ? 131072u : 262144u;
-constexpr uint32_t kSendLimit = kSmall ? 131072u : 262144u; // a blocking write returns at this backlog
+constexpr uint32_t kMaxRecv = kSmall ? 131072u : 1048576u;
+constexpr uint32_t kSendLimit = kSmall ? 131072u : 1048576u; // a blocking write returns at this backlog
 constexpr uint32_t kSendMax = kSendLimit * 16u;
 constexpr uint16_t kFirstPort = 32768, kPorts = 28232;
 
@@ -249,13 +249,15 @@ uint16_t window(Conn* c, bool syn) {
 
 bool hop_of(const Conn* c, Hop* hop) { return route_find(c->remote, c->local, c->ifc, hop); }
 
-void send(Conn* c, uint32_t seq, uint32_t n, uint8_t flags) {
+void send(Conn* c, uint32_t seq, uint32_t n, uint8_t flags, const Hop* pre_hop = nullptr, uint32_t gso_mss = 0) {
     Hop hop;
-    if (!hop_of(c, &hop)) return;
-    uint8_t* t = tx_l4(c->remote.v4());
+    if (pre_hop) hop = *pre_hop;
+    else if (!hop_of(c, &hop)) return;
+    const bool v4 = c->remote.v4();
+    alignas(8) uint8_t t[60];
     size_t hl = kHdr;
     if (flags & kSyn) {
-        const uint32_t mtu = hop.ifc->ip_mtu(c->remote.v4()) - (c->remote.v4() ? 40u : 60u);
+        const uint32_t mtu = hop.ifc->ip_mtu(v4) - (v4 ? 40u : 60u);
         t[20] = 2, t[21] = 4;
         wr_be16(t + 22, static_cast<uint16_t>(mtu));
         hl += 4;
@@ -271,10 +273,66 @@ void send(Conn* c, uint32_t seq, uint32_t n, uint8_t flags) {
     t[12] = static_cast<uint8_t>((hl / 4u) << 4);
     t[13] = flags;
     wr_be16(t + 14, window(c, flags & kSyn));
-    if (n) ring_out(c->sbuf, c->scap, c->sat + (seq - c->una), t + hl, n);
+    t[16] = t[17] = t[18] = t[19] = 0;
+
+    const uint8_t* p1 = nullptr;
+    const uint8_t* p2 = nullptr;
+    uint32_t len1 = 0, len2 = 0;
+    if (n) {
+        const uint32_t at = (c->sat + (seq - c->una)) & (c->scap - 1u);
+        len1 = n < c->scap - at ? n : c->scap - at;
+        p1 = c->sbuf + at;
+        len2 = n - len1;
+        p2 = len2 ? c->sbuf : nullptr;
+    }
+
     if (flags & kFin) c->fin_sent = true;
     if (flags & kAck) c->ack_due = false, c->ack_segs = 0, c->ack_at = 0, ++c->acks;
-    finish(hop, c->remote, t, hl + n);
+
+    NicDev* nic = hop.ifc->nic;
+    const bool can_sg = nic && !hop.ifc->captures && nic->tx_frame_iov &&
+                        (link_broadcast(hop.ifc, hop.next) || hop.next.multicast() || neigh_mac(hop.ifc, hop.next) != nullptr);
+    const bool can_csum = can_sg && (nic->offloads & (v4 ? kNicOffloadTxCsum4 : kNicOffloadTxCsum6)) != 0u;
+    const bool do_tso = can_csum && gso_mss > 0u && n > gso_mss &&
+                        (nic->offloads & (v4 ? kNicOffloadTso4 : kNicOffloadTso6)) != 0u;
+
+    if (can_csum) {
+        const size_t pseudo_len = do_tso ? 0u : (hl + n);
+        csum_store(t + 16, static_cast<uint16_t>(~csum_end(csum_pseudo(hop.src, c->remote, kProtoTcp, pseudo_len))));
+        TxOffload off;
+        off.flags = static_cast<uint8_t>(TxOffload::kCsumL4 | (do_tso ? TxOffload::kTso : 0u) | (v4 ? 0u : TxOffload::kIpv6));
+        off.l2_len = kEthHdr;
+        off.l3_len = v4 ? 20u : 40u;
+        off.l4_len = static_cast<uint16_t>(hl);
+        off.gso_size = do_tso ? static_cast<uint16_t>(gso_mss) : 0u;
+        off.csum_start = static_cast<uint16_t>(kEthHdr + off.l3_len);
+        off.csum_offset = 16u;
+        (void)ip_output_iov(hop, c->remote, kProtoTcp, t, hl, p1, len1, p2, len2, 64, true, &off);
+        return;
+    }
+
+    if (can_sg) {
+        uint32_t sum = csum_add(csum_pseudo(hop.src, c->remote, kProtoTcp, hl + n), t, hl);
+        if (len1 && len2 && (len1 & 1u)) {
+            sum = csum_add(sum, p1, len1 - 1u);
+            const uint8_t bridge[2] = {p1[len1 - 1u], p2[0]};
+            sum = csum_add(sum, bridge, 2u);
+            if (len2 > 1u) sum = csum_add(sum, p2 + 1, len2 - 1u);
+        } else {
+            if (len1) sum = csum_add(sum, p1, len1);
+            if (len2) sum = csum_add(sum, p2, len2);
+        }
+        csum_store(t + 16, csum_end(sum));
+        (void)ip_output_iov(hop, c->remote, kProtoTcp, t, hl, p1, len1, p2, len2, 64, true, nullptr);
+        return;
+    }
+
+    // Fallback: loopback, unresolved neighbour, packet capture, or legacy NIC driver.
+    uint8_t* dst = tx_l4(v4);
+    copy_bytes(dst, t, hl);
+    if (len1) copy_bytes(dst + hl, p1, len1);
+    if (len2) copy_bytes(dst + hl + len1, p2, len2);
+    finish(hop, c->remote, dst, hl + n);
 }
 
 void send_ack(Conn* c) { send(c, c->nxt, 0, kAck); }
@@ -291,21 +349,33 @@ void sent_to(Conn* c, uint32_t end) {
 
 void output(Conn* c) {
     if (!sending(c)) return;
+    Hop hop;
+    if (!hop_of(c, &hop)) return;
+    const bool v4 = c->remote.v4();
+    const NicDev* nic = hop.ifc->nic;
+    const bool can_tso = nic && !hop.ifc->captures && nic->tx_frame_iov &&
+                         nic->max_tso > c->mss &&
+                         (nic->offloads & (v4 ? kNicOffloadTso4 : kNicOffloadTso6)) != 0u &&
+                         neigh_mac(hop.ifc, hop.next) != nullptr;
+    const uint32_t tso_cap = can_tso ? (nic->max_tso < 65000u ? nic->max_tso : 65000u) : c->mss;
     const uint32_t limit = c->wnd < c->cwnd ? c->wnd : c->cwnd;
     const uint32_t fin_at = c->una + c->slen; // sequence number of our FIN
     for (;;) {
         const uint32_t off = c->nxt - c->una;
         const uint32_t avail = c->slen > off ? c->slen - off : 0;
         const uint32_t room = limit > off ? limit - off : 0;
+        const bool retx = before(c->nxt, c->max);
+        const uint32_t max_n = (can_tso && !retx) ? tso_cap : c->mss;
         uint32_t n = avail < room ? avail : room;
-        if (n > c->mss) n = c->mss;
+        if (n > max_n) n = max_n;
         // Wait for a larger window rather than sending small pieces (RFC 1122 4.2.3.4).
         if (n && n < avail && n < c->mss && off && n < c->max_wnd / 2) break;
-        const bool fin = c->fin_queued && off + n == c->slen && c->nxt != fin_at + 1;
+        const bool fin = c->fin_queued && off + n == c->slen && c->nxt != fin_at + 1 && n <= c->mss;
         if (!n && !fin) break;
         const uint32_t end = c->nxt + n + (fin ? 1 : 0);
-        if (before(c->nxt, c->max)) c->resent += 1;
-        send(c, c->nxt, n, static_cast<uint8_t>(kAck | (n == avail && n ? kPsh : 0) | (fin ? kFin : 0)));
+        if (retx) c->resent += 1;
+        send(c, c->nxt, n, static_cast<uint8_t>(kAck | (n == avail && n ? kPsh : 0) | (fin ? kFin : 0)), &hop,
+             n > c->mss ? c->mss : 0u);
         if (c->nxt == c->una) c->progress = g_now;
         c->nxt = end;
         sent_to(c, end);
@@ -809,7 +879,7 @@ void tcp_input(const Rx& rx, const uint8_t* t, size_t len) {
     if (len < kHdr) return;
     const size_t hl = (t[12] >> 4) * 4u;
     if (hl < kHdr || hl > len) return;
-    if (rx.ifc->nic && csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoTcp, len), t, len))) return;
+    if (rx.ifc->nic && !rx.csum_ok && csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoTcp, len), t, len))) return;
     const uint16_t sport = rd_be16(t), dport = rd_be16(t + 2);
     const uint32_t seq = rd_be32(t + 4), ack = rd_be32(t + 8);
     const uint8_t flags = t[13];

@@ -11,6 +11,7 @@ KRNL_MOD_ROLE("blk");
 KRNL_MOD_AUTO(1);
 KRNL_MATCH_PCI_CLASS("01:*");
 KRNL_MATCH_PCI_CLASS("0c:00");
+KRNL_MATCH_PCI_CLASS("0c:04");
 KRNL_MATCH_DT("virtio,mmio");
 KRNL_MATCH_DT("snps,dw-mshc");
 KRNL_MATCH_DT("starfive,jh7110-mmc");

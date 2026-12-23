@@ -269,11 +269,19 @@ inline void bridge_init_host(BridgeHost& b) {
     }
 
     // Scan slot BARs to build DevIO MEM/IO usage masks (preferring MEM where BARs share addresses).
+    // Also detect SGI IOC3 (10a9:0003) and RAD1 (10a9:0005), whose DMA uses 32-bit word values
+    // rather than byte streams and therefore must have Bridge direct-DMA byte-swapping disabled.
     uint8_t mem_mask = 0;
     uint8_t io_mask = 0;
+    uint8_t no_swap_mask = 0;
     for (uint8_t slot = 0; slot < 8u; ++slot) {
         const uint32_t vid = bridge_cfg_read32(b, b.pci_bus, slot, 0, 0x00);
         if ((vid & 0xFFFFu) == 0xFFFFu || vid == 0u) continue;
+        const uint16_t vend = static_cast<uint16_t>(vid & 0xFFFFu);
+        const uint16_t dev  = static_cast<uint16_t>(vid >> 16);
+        if (vend == 0x10A9u && (dev == 0x0003u || dev == 0x0005u)) {
+            no_swap_mask |= static_cast<uint8_t>(1u << slot);
+        }
         const uint32_t hdr = (bridge_cfg_read32(b, b.pci_bus, slot, 0, 0x0C) >> 16) & 0xFFu;
         const uint8_t max_func = (hdr & 0x80u) ? 8u : 1u;
         for (uint8_t func = 0; func < max_func; ++func) {
@@ -298,11 +306,13 @@ inline void bridge_init_host(BridgeHost& b) {
     }
 
     // Program all 8 b_device[x] registers:
-    // - Coherent + barriered + swapped direct DMA on every slot (required for XIO slot Bridges)
+    // - Coherent + barriered direct DMA on every slot; swapped except on IOC3/RAD1
     // - 1:1 DevIO address decode for all active windows (MEM preferred over IO on conflict)
     for (uint32_t x = 0; x < kBridgeDevCnt; ++x) {
         uint32_t reg = xtalk_r32(b.base + kBridgeDeviceBase + x * 8u);
-        reg |= kBridgeDevSwapDir | kBridgeDevCoh | kBridgeDevBarrier;
+        reg |= kBridgeDevCoh | kBridgeDevBarrier;
+        if ((no_swap_mask & (1u << x)) != 0u) reg &= ~kBridgeDevSwapDir;
+        else                                   reg |= kBridgeDevSwapDir;
         const bool want_mem = (mem_mask & (1u << x)) != 0u;
         const bool want_io  = (io_mask & (1u << x)) != 0u;
         if (want_mem || want_io) {
