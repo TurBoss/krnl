@@ -19,7 +19,7 @@ from pathlib import Path
 
 users = importlib.import_module("test-users")
 links = importlib.import_module("test-readonly-links")
-PROGRAMS = ["find", "test", "wc", "sensors", "sleep", "cmp", "sync", "cp", "rmdir", "dd", "grep", "du", "poweroff"]
+PROGRAMS = ["find", "test", "wc", "sensors", "sleep", "cmp", "sync", "cp", "rmdir", "dd", "grep", "du", "poweroff", "btrfs"]
 
 
 # Names beyond ASCII, whose case Linux and the server have to see the same way. The line editor of the shell takes ASCII only.
@@ -58,6 +58,31 @@ def change_directories(g, at):
     g.check(f"mv {at}/Case '{at}/a longer name than before' && cat '{at}/a longer name than before'", True, "text")
     g.check(f"rmdir {at}/other", False, "")
     g.check(f"rmdir {at}/other/moved/three && rm -r {at}/one && ls {at}/one", False, "No such file")
+
+
+def check_subvolumes(g):
+    """Those that Linux made, and new ones"""
+    g.check("cat /btrfs/frozen/file /btrfs/copy-of-sub/d/link", True, "of Linux\nof Linux, later")
+    g.check("echo no > /btrfs/frozen/file || echo no > /btrfs/frozen/new || rm /btrfs/frozen/file || mkdir /btrfs/frozen/x", False)
+    g.check("ls /btrfs/all/sub | wc -l; ls /btrfs/all/clones | wc -l", True, "0\n60")
+    g.check("echo x > /btrfs/copy-of-sub/file; cat /btrfs/sub/file", True, "of Linux, later")
+    g.check("btrfs subvolume list /btrfs/clones", True, "ro frozen")
+    g.check("btrfs subvolume create /btrfs/work && echo one > /btrfs/work/one && echo two > /btrfs/work/two && "
+            "btrfs subvolume snapshot -r /btrfs/work /btrfs/kept && rm /btrfs/work/one && echo changed > /btrfs/work/two && cat /btrfs/kept/*", True, "one\ntwo")
+    g.check("ls /btrfs/work; cat /btrfs/work/two", True, "two\nchanged")
+    g.check("mkdir /btrfs/second && cd /btrfs/second && btrfs subvolume snapshot ../kept . && mv kept work2 && echo more > work2/one; cat ../kept/one work2/one; cd /", True, "one\nmore")
+    g.check("test $(stat -c %i /btrfs/kept/one) != $(stat -c %i /btrfs/second/work2/one)", True)
+    g.check("btrfs subvolume snapshot /btrfs/clones /btrfs/no", False)
+    g.check("btrfs subvolume delete /btrfs/clones", False)
+    g.check("mv /btrfs/work/two /btrfs/two && ls /btrfs/work && mv /btrfs/two /btrfs/work/two && cat /btrfs/work/two", True, "changed")  # copies it
+    g.check("rmdir /btrfs/work", False)
+    g.check("btrfs subvolume snapshot /btrfs /btrfs/whole && ls /btrfs/whole/big | wc -l && ls /btrfs/whole/work | wc -l && cmp /tmp/big /btrfs/whole/big/3", True, "10\n0")
+    g.check("exec 3< /btrfs/whole/big/1; btrfs subvolume delete /btrfs/whole; s=$?; exec 3<&-; test $s != 0", True)
+    g.check("btrfs subvolume delete /btrfs/whole /btrfs/copy-of-sub && ls /btrfs/whole", False)
+    g.check("btrfs subvolume create /btrfs/void && rmdir /btrfs/void && ls /btrfs/void", False)
+    g.check("mkdir -m 777 /btrfs/open; cat /btrfs/open/x", False)
+    # The space comes back, a little at a time.
+    g.check("i=0; while btrfs subvolume list /btrfs | grep -q deleted; do sleep 1; i=$((i + 1)); test $i -lt 15 || break; done; btrfs subvolume list /btrfs | wc -l", True, "6")
 
 
 def main():
@@ -126,11 +151,12 @@ def main():
             g.check("date=$(stat /btrfs/big/9); echo \"$date\"", True, time.strftime("%Y-"))
             out = g.check("sync; cat /btrfs/.ctl > /tmp/before; mkdir /btrfs/small && for i in 0 1 2 3 4 5 6 7 8 9; do for j in 0 1 2 3 4 5 6 7 8 9; do "
                     "echo $i$j > /btrfs/small/$i$j || exit 1; done; done; cat /tmp/before /btrfs/.ctl", True, "gen=")
-            first, last = map(int, re.findall(r" gen=(\d+)", out)[-2:])
+            first, last = map(int, re.findall(r" rw=1 gen=(\d+)", out)[-2:])
             ok = last - first <= 5
             g.passed, g.failed = g.passed + ok, g.failed + (not ok)
             if not ok:
                 print(f"FAIL: {last - first} transactions for 100 small files")
+            check_subvolumes(g)
             g.check("sync; for i in fat exfat btrfs; do echo umount /$i > /proc/svc; done", True)
             # 255 bytes: the longest name
             g.check(f"mkdir /tmp/{'d' * 255} && ls -l /tmp | wc -l && test -d /tmp/{'d' * 255} && find /tmp -type d | wc -l", True, "2")
@@ -151,7 +177,7 @@ def main():
             g.check("sensors -u", True)
             g.check("echo start gpu-srv > /proc/svc; sleep 1; echo start wm-srv > /proc/svc; sleep 1; ls /wm | wc -l", True, "2")
             out = g.check("echo mount /dev/blk4 /btrfs rw > /proc/svc; cat /btrfs/.ctl; echo x > /btrfs/by-timer; sleep 6; cat /btrfs/.ctl", True, "gen=")
-            first, last = map(int, re.findall(r" gen=(\d+)", out)[-2:])
+            first, last = map(int, re.findall(r" rw=1 gen=(\d+)", out)[-2:])
             ok = last == first + 1
             g.passed, g.failed = g.passed + ok, g.failed + (not ok)
             if not ok:
@@ -173,7 +199,7 @@ def main():
             if r.returncode:
                 print(f"FAIL: {program}:\n{r.stdout[-1500:]}{r.stderr[-500:]}")
         found = set(re.findall(r"^look: (.+)$", links.fill_with_linux(work, [("exfat", exfat), ("btrfs", btrfs)], "look"), re.M))
-        missing = {"Grüße €/", "ñandú", "ПРИВЕТ", "d/grün €", "a longer name than before", "other/moved/", "many/zz-directory/", "many/moved", "clones/10", "big/9", "small/99", "by-timer", "by-poweroff", "by-linux"} - found
+        missing = {"Grüße €/", "ñandú", "ПРИВЕТ", "d/grün €", "a longer name than before", "other/moved/", "many/zz-directory/", "many/moved", "clones/10", "big/9", "small/99", "by-timer", "by-poweroff", "by-linux", "frozen/file", "all/clones/11", "work/two", "kept/one", "second/work2/two"} - found
         ok = not missing and "ÉTÉ" not in found and len(found) > users.MANY
         g.passed, g.failed = g.passed + ok, g.failed + (not ok)
         if not ok:
