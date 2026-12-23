@@ -608,7 +608,7 @@ struct Task {
     int32_t chain_fd_plus1;
     int32_t chain_err;
     bool chain_failed;
-    static constexpr size_t kMaxIpcBatch = 8;
+    static constexpr size_t kMaxIpcBatch = 15; // leaves 1 SQE slot for kIpcRecv in 16-slot IoRing
     uint32_t batch_req_ids[kMaxIpcBatch];
     int32_t batch_results[kMaxIpcBatch];
     uint8_t batch_count;
@@ -1332,6 +1332,7 @@ bool futex_key(Task* t, uint64_t addr, FutexKey* key);
 uint64_t futex_id(const Task& t, const FutexKey& key);
 int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe);
 int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe);
+bool task_has_more_ipc(uint32_t owner_slot);
 int32_t handle_cap(Task* t, const abi::Sqe& sqe);
 int32_t handle_vm(Task* t, const abi::Sqe& sqe);
 int32_t dev_map_mmio_range(Task* t, hal::VirtAddr va, hal::PhysAddr pa,
