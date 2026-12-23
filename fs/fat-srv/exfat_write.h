@@ -307,8 +307,30 @@ struct WritableVolume : Volume {
         }
     };
 
+    // One more cluster of free entries. The root directory has no entry of its own.
     template<class Disk>
-    bool create(Disk& disk, const File& dir, const char* name, size_t len, File& f, uint32_t stamp) {
+    bool grow_dir(Disk& disk, File& dir, uint32_t stamp) {
+        const uint32_t bytes = sectors * 512;
+        File f = dir;
+        Set set;
+        if (dir.entry_sec) {
+            if (!set.load(disk, *this, dir)) return false;
+        } else {
+            f.contiguous = false;
+            f.size = 0;
+            for (uint32_t c = f.first_clus; contains(c) && f.size < (256u << 20); c = next(disk, c, false)) f.size += bytes;
+        }
+        const uint32_t n = count(f.size);
+        if (f.size > (256u << 20) - bytes || !mark(disk, true) || !grow(disk, f, n + 1)) return false;
+        f.size = f.valid = f.size + bytes;
+        if (!disk.transfer(true, sector(at(disk, f, n)), nullptr, nullptr, bytes) ||
+            (dir.entry_sec && !set.save(disk, *this, f, stamp))) failed = true;
+        if (!failed && dir.entry_sec) dir = f;
+        return !failed;
+    }
+
+    template<class Disk>
+    bool create(Disk& disk, File& dir, const char* name, size_t len, File& f, uint32_t stamp) {
         if (!len || len > 255 || name[len - 1] == '.' || name[len - 1] == ' ' || (dir.attr & 1)) return false;
         Set set;
         auto& data = set.data;
@@ -352,7 +374,7 @@ struct WritableVolume : Volume {
             }
             if (!pos.step(disk, *this)) break;
         }
-        return false;
+        return grow_dir(disk, dir, stamp) && create(disk, dir, name, len, f, stamp);
     }
 
     template<class Disk>

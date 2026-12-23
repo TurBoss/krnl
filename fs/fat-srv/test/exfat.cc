@@ -14,6 +14,7 @@ struct Disk {
     std::vector<uint8_t> bytes;
     bool fail_sync = false;
     bool fsync_all() { return !fail_sync; }
+    void discard_sectors(uint32_t, uint32_t) {}
     bool sec_write(uint32_t n, const uint8_t* p) { return p == sec_get(n); }
     bool transfer(bool write, uint32_t sec, char* dst, const char* src, uint32_t len) {
         auto* p = sec_get(sec);
@@ -118,6 +119,15 @@ void writes() {
     assert(!std::memcmp(bits, saved.data() + 26 * 512, 5));
     assert(!v.failed && v.resize(disk, file, 0, 0, true));
     assert(bits[0] == 0x2f && !bits[1] && !bits[2] && !bits[3] && !bits[4]);
+    // The two clusters of the root directory have no room for these.
+    char name[] = "a-name-of-thirty-characters-000";
+    for (int i = 0; i < 20; ++i) {
+        name[29] = static_cast<char>('0' + i / 10), name[30] = static_cast<char>('0' + i % 10);
+        assert(v.create(disk, root, name, sizeof(name) - 1, file, 0));
+    }
+    int files = 0;
+    assert(v.scan(disk, root, [&](const exfat::Volume::Entry&) { return ++files, false; }));
+    assert(files == 21 && !v.failed);
     assert(v.mark(disk, false) && disk.sec_get(0)[106] == 0);
     disk.fail_sync = true;
     assert(!v.create(disk, root, "failed", 6, file, 0) && v.failed);

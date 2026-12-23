@@ -4,6 +4,7 @@
 
 #include "common/access.h"
 #include "common/fs_space.h"
+#include "common/lru_cache.h"
 #include "common/mount_args.h"
 #include "common/open_files.h"
 #include "common/ring_client.h"
@@ -142,19 +143,16 @@ struct Fat32Fs {
     uint32_t total_sec;
     uint32_t data_start_sec;
     uint32_t max_clus;
+    uint32_t fs_info; // sector of the free cluster count, 0 once that is marked as unknown
     uint32_t alloc_hint;
     bool     mounted;
     bool     trim_disabled;
     bool space_known;
     uint32_t free_clusters;
 
-    // 32-slot write-back 512-byte sector cache inside 16 KiB SHM.
-    static constexpr size_t kCacheSlots = 32;
-    uint32_t cache_sec[kCacheSlots];
-    uint32_t cache_age[kCacheSlots];
-    bool     cache_valid[kCacheSlots];
-    bool     cache_dirty[kCacheSlots];
-    uint32_t cache_clock;
+    // Write-back cache of sectors at the start of the shared memory; the window for file data follows.
+    usr::BlockLruCache cache;
+    uint32_t bulk_at;
     bool write_lost; // a sector could not be written when its slot was needed; the next fsync says so
 
     // Whole sectors of file data can bypass both sector caches. The extra
@@ -164,22 +162,38 @@ struct Fat32Fs {
 #else
     static constexpr uint32_t kBulk = 65536;
 #endif
-    static constexpr uint32_t kShmSize = kCacheSlots * 512 + kBulk;
+
+    // As many sectors as the memory of the machine allows.
+    bool init_buffers() {
+        uint32_t slots = usr::calc_scaled_slots(usr::query_system_ram_bytes(*ring), 512, 1, 32 * 512, 1u << 20);
+        for (; slots >= 32; slots /= 2) {
+            bulk_at = static_cast<uint32_t>(usr::BlockLruCache::required_bytes(slots, 512));
+            const int32_t id = usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, bulk_at + kBulk, 0, 100));
+            if (id <= 0) continue;
+            shm_id = static_cast<uint32_t>(id);
+            shm_buf = reinterpret_cast<char*>(usr::shm_map(*ring, shm_id, bulk_at + kBulk));
+            return shm_buf && cache.init_buffer(shm_buf, bulk_at, slots, 512);
+        }
+        return false;
+    }
+
+    uint32_t slot_at(size_t slot) const { return static_cast<uint32_t>(reinterpret_cast<const char*>(cache.slot_data(static_cast<uint32_t>(slot))) - shm_buf); }
 
     bool transfer(bool write, uint32_t sec, char* dst, const char* src, uint32_t len) {
-        for (size_t i = 0; i < kCacheSlots; ++i) {
-            if (!cache_valid[i] || cache_sec[i] - sec >= len / 512) continue;
-            if (cache_dirty[i] && !sec_io_slot(true, cache_sec[i], i)) return false;
-            cache_valid[i] = cache_dirty[i] = false;
+        for (uint32_t i = 0; i < len / 512; ++i) {
+            const uint32_t slot = cache.peek(sec + i);
+            if (slot == usr::kCacheNil) continue;
+            if (cache.is_dirty(slot) && !sec_io(true, sec + i, slot_at(slot))) return false;
+            cache.invalidate(sec + i);
         }
-        char* buf = shm_buf + kCacheSlots * 512;
+        char* buf = shm_buf + bulk_at;
         while (len) {
             const uint32_t n = len < kBulk ? len : kBulk;
             if (write) {
                 if (src) __builtin_memcpy(buf, src, n);
                 else __builtin_memset(buf, 0, n);
             }
-            if (!sec_io_slot(write, sec, kCacheSlots, n)) return false;
+            if (!sec_io(write, sec, bulk_at, n)) return false;
             if (dst) {
                 __builtin_memcpy(dst, buf, n);
                 dst += n;
@@ -191,60 +205,40 @@ struct Fat32Fs {
         return true;
     }
 
-    bool sec_io_slot(bool is_write, uint32_t sec, size_t slot, uint32_t len = 512) {
+    bool sec_io(bool is_write, uint32_t sec, uint32_t at, uint32_t len = 512) {
         abi::Sqe sq = usr::make_sqe(is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
                                     static_cast<uint32_t>(blk_fd), 0, len, 0, is_write ? 301 : 300);
         sq.flags = abi::kSqeFlagShm | (is_write ? abi::kSqeFlagWaitReply : 0u);
         sq.aux[0] = shm_id;
-        sq.offset = static_cast<uint32_t>(slot) * 512u;
+        sq.offset = at;
         sq.aux[1] = static_cast<uint64_t>(sec) << 9;
         int32_t r = abi::kErrAgain;
         while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
-        if (r != static_cast<int32_t>(len)) return false;
         // The block server keeps the sector in its write-back cache; fsync_all() flushes
         // the whole cache and the drive once. Flushing here made every evicted 512-byte
         // sector rewrite its whole 4 KiB page.
-        return true;
+        return r == static_cast<int32_t>(len);
     }
 
-    size_t cache_pick(uint32_t sec, bool* hit) {
-        for (size_t i = 0; i < kCacheSlots; ++i) {
-            if (cache_valid[i] && cache_sec[i] == sec) {
-                cache_age[i] = ++cache_clock;
-                *hit = true;
-                return i;
-            }
-        }
-        size_t victim = 0;
-        uint32_t oldest = 0xFFFFFFFFu;
-        for (size_t i = 0; i < kCacheSlots; ++i) {
-            if (!cache_valid[i]) { victim = i; break; }
-            if (cache_age[i] < oldest) { oldest = cache_age[i]; victim = i; }
-        }
-        if (cache_valid[victim] && cache_dirty[victim]) {
-            if (!sec_io_slot(true, cache_sec[victim], victim)) {
-                write_lost = true;
-                if (ex.fat) ex.failed = true;
-            }
-            cache_dirty[victim] = false;
-        }
-        cache_valid[victim] = false; // until the caller has filled it
-        *hit = false;
-        return victim;
+    uint32_t cache_pick(uint32_t sec, bool* hit) {
+        return cache.insert_or_acquire(sec, [&](uint64_t old, uint8_t* data) {
+            if (sec_io(true, static_cast<uint32_t>(old), static_cast<uint32_t>(reinterpret_cast<char*>(data) - shm_buf))) return true;
+            write_lost = true;
+            if (ex.fat) ex.failed = true;
+            return false;
+        }, hit);
     }
 
-    uint8_t* sec_get(uint32_t sec, size_t* slot_out = nullptr) {
+    uint8_t* sec_get(uint32_t sec, uint32_t* slot_out = nullptr) {
         bool hit = false;
-        const size_t s = cache_pick(sec, &hit);
-        if (!hit) {
-            if (!sec_io_slot(false, sec, s)) return nullptr;
-            cache_valid[s] = true;
-            cache_dirty[s] = false;
-            cache_sec[s] = sec;
-            cache_age[s] = ++cache_clock;
+        const uint32_t slot = cache_pick(sec, &hit);
+        if (slot == usr::kCacheNil) return nullptr;
+        if (!hit && !sec_io(false, sec, slot_at(slot))) {
+            cache.invalidate(sec);
+            return nullptr;
         }
-        if (slot_out) *slot_out = s;
-        return reinterpret_cast<uint8_t*>(shm_buf) + s * 512u;
+        if (slot_out) *slot_out = slot;
+        return cache.slot_data(slot);
     }
 
     bool sec_read(uint32_t sec, uint8_t out[512]) {
@@ -255,43 +249,35 @@ struct Fat32Fs {
     }
 
     bool sec_write(uint32_t sec, const uint8_t in[512]) {
-        bool hit = false;
-        const size_t s = cache_pick(sec, &hit);
-        uint8_t* dst = reinterpret_cast<uint8_t*>(shm_buf) + s * 512u;
-        if (in != dst) {
-            __builtin_memcpy(dst, in, 512);
-        }
-        cache_valid[s] = true;
-        cache_dirty[s] = true;
-        cache_sec[s] = sec;
-        cache_age[s] = ++cache_clock;
+        const uint32_t slot = cache_pick(sec, nullptr);
+        if (slot == usr::kCacheNil) return false;
+        uint8_t* const dst = cache.slot_data(slot);
+        if (in != dst) __builtin_memcpy(dst, in, 512);
+        cache.mark_dirty(slot);
         return true;
     }
 
     bool fsync_all() {
         bool ok = !write_lost;
         write_lost = false;
-        usr::BlkBatchReq breqs[kCacheSlots]{};
-        size_t dirty_slots[kCacheSlots]{};
+        usr::BlkBatchReq reqs[abi::kRingCapacity - 1]{};
+        uint32_t slots[abi::kRingCapacity - 1]{};
         size_t n = 0;
-        for (size_t i = 0; i < kCacheSlots; ++i) {
-            if (!cache_valid[i] || !cache_dirty[i]) continue;
-            dirty_slots[n] = i;
-            breqs[n] = usr::BlkBatchReq{true, static_cast<uint32_t>(i) * 512u,
-                                        static_cast<uint64_t>(cache_sec[i]) << 9, 512u};
-            ++n;
-        }
-        if (n > 0) {
-            if (usr::blk_batch_io(*ring, blk_fd, shm_id, breqs, n)) {
-                for (size_t k = 0; k < n; ++k) cache_dirty[dirty_slots[k]] = false;
-            } else {
-                for (size_t k = 0; k < n; ++k) {
-                    const size_t s = dirty_slots[k];
-                    if (sec_io_slot(true, cache_sec[s], s)) cache_dirty[s] = false;
-                    else ok = false;
-                }
+        const auto write_out = [&] {
+            const bool all = usr::blk_batch_io(*ring, blk_fd, shm_id, reqs, n);
+            for (size_t k = 0; k < n; ++k) {
+                if (all || sec_io(true, static_cast<uint32_t>(cache.slot_key(slots[k])), reqs[k].shm_offset)) cache.mark_flushed(slots[k]);
+                else ok = false;
             }
+            n = 0;
+        };
+        for (uint32_t i = 0; i < cache.slot_count() && cache.stats().dirty_slots > n; ++i) {
+            if (!cache.is_dirty(i)) continue;
+            slots[n] = i;
+            reqs[n++] = usr::BlkBatchReq{true, slot_at(i), cache.slot_key(i) << 9, 512u};
+            if (n == sizeof(slots) / sizeof(slots[0])) write_out();
         }
+        write_out();
         abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
         sync.flags = abi::kSqeFlagShm;
         sync.aux[0] = shm_id;
@@ -301,7 +287,6 @@ struct Fat32Fs {
 
     bool probe_and_mount(int32_t fd) {
         blk_fd = fd;
-        for (size_t i = 0; i < kCacheSlots; ++i) { cache_valid[i] = false; cache_dirty[i] = false; }
         uint8_t bpb[512]{};
         if (!sec_read(0, bpb)) return false;
         if (bpb[510] != 0x55u || bpb[511] != 0xAAu) return false;
@@ -334,6 +319,7 @@ struct Fat32Fs {
         sec_per_clus   = spc;
         clus_size      = static_cast<uint32_t>(bps) * spc;
         rsvd_sec_cnt   = rsvd;
+        fs_info = rd_le16(bpb + 48) < rsvd ? rd_le16(bpb + 48) : 0;
         num_fats       = nfats;
         fat_sz32       = fsz32;
         root_clus      = rclus;
@@ -383,17 +369,24 @@ struct Fat32Fs {
     bool fat_set(uint32_t clus, uint32_t val) {
         if (clus < 2u || clus >= max_clus) return false;
         space_known = false;
+        if (uint8_t* const info = fs_info ? sec_get(fs_info) : nullptr) {
+            if (rd_le32(info) == 0x41615252u && rd_le32(info + 484) == 0x61417272u) {
+                wr_le32(info + 488, 0xFFFFFFFFu); // free clusters: unknown from now on
+                if (!sec_write(fs_info, info)) return false;
+            }
+            fs_info = 0;
+        }
         const uint32_t fat_off = clus * 4u;
         const uint32_t rel_sec = fat_off / 512u;
         const uint32_t off = fat_off % 512u;
         for (uint32_t f = 0; f < num_fats; ++f) {
             const uint32_t sec = rsvd_sec_cnt + f * fat_sz32 + rel_sec;
-            size_t slot = 0;
+            uint32_t slot = 0;
             uint8_t* p = sec_get(sec, &slot);
             if (!p) return false;
             const uint32_t old = rd_le32(p + off);
             wr_le32(p + off, (old & 0xF0000000u) | (val & kFatMask));
-            cache_dirty[slot] = true;
+            cache.mark_dirty(slot);
         }
         return true;
     }
@@ -428,12 +421,7 @@ struct Fat32Fs {
     void discard_sectors(uint32_t s0, uint32_t scount) {
         if (trim_disabled || scount == 0u || blk_fd < 0) return;
         const uint32_t s1 = s0 + scount;
-        for (size_t i = 0; i < kCacheSlots; ++i) {
-            if (cache_valid[i] && cache_sec[i] >= s0 && cache_sec[i] < s1) {
-                cache_valid[i] = false;
-                cache_dirty[i] = false;
-            }
-        }
+        cache.invalidate_if([&](uint64_t sec) { return sec >= s0 && sec < s1; });
         const abi::BlkDiscardRange r{static_cast<uint64_t>(s0) * 512u,
                                      static_cast<uint64_t>(scount) * 512u};
         abi::Sqe q = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(blk_fd),
@@ -476,7 +464,7 @@ struct Fat32Fs {
         uint32_t cur_clus = dir_clus;
         uint32_t idx = 0;
         uint32_t guard = 0;
-        while (cur_clus >= 2u && cur_clus < max_clus && guard++ < 4096u) {
+        while (cur_clus >= 2u && cur_clus < max_clus && guard++ < max_clus) {
             const uint32_t base = clus_to_sec(cur_clus);
             for (uint32_t s = 0; s < sec_per_clus; ++s) {
                 uint8_t sec[512];
@@ -622,11 +610,11 @@ struct Fat32Fs {
         }
         const uint32_t sec = clus_to_sec(c) + (in_clus * 32u) / 512u;
         const uint32_t off = (in_clus * 32u) % 512u;
-        size_t slot = 0;
+        uint32_t slot = 0;
         uint8_t* p = sec_get(sec, &slot);
         if (!p) return false;
         for (size_t i = 0; i < 32; ++i) p[off + i] = entry[i];
-        cache_dirty[slot] = true;
+        cache.mark_dirty(slot);
         if (out_sec) *out_sec = sec;
         if (out_off) *out_off = off;
         return true;
@@ -639,8 +627,11 @@ struct Fat32Fs {
         uint8_t sname[11];
         bool exact = make_short_name(name, nlen, 0, sname);
         if (!exact) {
-            for (uint32_t u = 1; u <= 99; ++u) {
-                make_short_name(name, nlen, u, sname);
+            // After a few numbers in order they start from a hash of the name, as similar names are often many.
+            uint32_t hash = 2166136261u;
+            for (size_t i = 0; i < nlen; ++i) hash = (hash ^ static_cast<uint8_t>(name[i])) * 16777619u;
+            for (uint32_t u = 1;; ++u) {
+                make_short_name(name, nlen, u < 5 ? u : 100000 + (hash + u) % 900000, sname);
                 char tmp[16];
                 size_t tl = 0;
                 format_short_name(sname, tmp, &tl);
@@ -655,7 +646,7 @@ struct Fat32Fs {
         uint32_t run_start = 0, run_len = 0, idx = 0;
         uint32_t c = dir_clus, guard = 0;
         bool found = false;
-        while (c >= 2u && c < max_clus && guard++ < 4096u && !found) {
+        while (c >= 2u && c < max_clus && guard++ < max_clus && !found) {
             const uint32_t base = clus_to_sec(c);
             for (uint32_t s = 0; s < sec_per_clus && !found; ++s) {
                 uint8_t sec[512];
@@ -731,7 +722,7 @@ struct Fat32Fs {
 
     bool dir_is_empty(uint32_t dir_clus) {
         uint32_t c = dir_clus, guard = 0;
-        while (c >= 2u && c < max_clus && guard++ < 4096u) {
+        while (c >= 2u && c < max_clus && guard++ < max_clus) {
             const uint32_t base = clus_to_sec(c);
             for (uint32_t s = 0; s < sec_per_clus; ++s) {
                 uint8_t sec[512];
@@ -753,41 +744,26 @@ struct Fat32Fs {
         return true;
     }
 
-    int32_t read_exfat(const DirEntryLoc& loc, uint64_t offset, char* out, uint32_t cap) {
-        if (!(loc.attr & kAttrDir)) {
-            const int32_t n = ex.read(*this, loc, offset, out, cap);
-            return n < 0 ? static_cast<int32_t>(abi::kErrIo) : n;
-        }
-        uint32_t used = 0;
-        bool first = true;
-        auto emit = [&](char c) {
-            if (offset) --offset;
-            else if (used < cap) out[used++] = c;
-        };
-        const bool ok = ex.scan(*this, loc, [&](const exfat::Volume::Entry& e) {
-            if (!first) emit('\0');
-            first = false;
-            for (uint32_t i = 0; i < e.used; ++i) emit(e.name[i]);
-            if (e.file.attr & kAttrDir) emit('/');
-            return used == cap;
+    bool list_exfat(const DirEntryLoc& loc, usr::DirText& out) {
+        return ex.scan(*this, loc, [&](const exfat::Volume::Entry& e) {
+            out.add(e.name, e.used, (e.file.attr & kAttrDir) != 0);
+            return false;
         });
-        return ok ? static_cast<int32_t>(used) : static_cast<int32_t>(abi::kErrIo);
     }
 
-    size_t list_dir(uint32_t dir_clus, char* out, size_t cap) {
+    bool list_dir(uint32_t dir_clus, usr::DirText& out) {
         char lfn_buf[260]{};
         bool lfn_active = false;
         uint8_t lfn_cksum = 0;
-        size_t pos = 0;
         uint32_t c = dir_clus, guard = 0;
-        while (c >= 2u && c < max_clus && guard++ < 4096u) {
+        while (c >= 2u && c < max_clus && guard++ < max_clus) {
             const uint32_t base = clus_to_sec(c);
             for (uint32_t s = 0; s < sec_per_clus; ++s) {
                 uint8_t sec[512];
-                if (!sec_read(base + s, sec)) return pos;
+                if (!sec_read(base + s, sec)) return false;
                 for (uint32_t off = 0; off < 512; off += 32) {
                     const uint8_t* e = sec + off;
-                    if (e[0] == 0x00u) return pos;
+                    if (e[0] == 0x00u) return true;
                     if (e[0] == 0xE5u) { lfn_active = false; continue; }
                     if (e[11] == kAttrLfn) {
                         const uint8_t seq = e[0] & 0x1Fu;
@@ -823,17 +799,14 @@ struct Fat32Fs {
                         dlen = usr::cstr_len(lfn_buf);
                     }
                     lfn_active = false;
-                    if (is_dot_or_dotdot(disp, dlen)) continue;
-                    if (pos > 0 && pos + 1 < cap) out[pos++] = '\0';
-                    for (size_t k = 0; k < dlen && pos + 2 < cap; ++k) out[pos++] = disp[k];
-                    if ((e[11] & kAttrDir) && pos + 1 < cap) out[pos++] = '/';
+                    if (!is_dot_or_dotdot(disp, dlen)) out.add(disp, dlen, (e[11] & kAttrDir) != 0);
                 }
             }
             const uint32_t next = fat_get(c);
             if (next >= kFatEoc || next < 2u) break;
             c = next;
         }
-        return pos;
+        return true;
     }
 
     // The cluster of byte `at`, 0 without one. `grow` makes the chain long enough.
@@ -858,13 +831,13 @@ struct Fat32Fs {
         loc.tail_clus = 0;
         while (loc.size < size) {
             const uint32_t c = cluster_at(loc, loc.size, true), in = loc.size % clus_size;
-            size_t slot = 0;
+            uint32_t slot = 0;
             uint8_t* p = c != 0u ? sec_get(clus_to_sec(c) + in / 512u, &slot) : nullptr;
             if (!p) return false;
             uint32_t n = 512u - in % 512u;
             if (n > size - loc.size) n = size - loc.size;
             for (uint32_t i = 0; i < n; ++i) p[in % 512u + i] = 0;
-            cache_dirty[slot] = true;
+            cache.mark_dirty(slot);
             loc.size += n;
         }
         if (size == 0u) {
@@ -883,7 +856,7 @@ struct Fat32Fs {
 
     bool update_entry(const DirEntryLoc& loc, uint16_t fat_date = 0, uint16_t fat_time = 0) {
         if (loc.entry_sec == 0u) return true;
-        size_t slot = 0;
+        uint32_t slot = 0;
         uint8_t* p = sec_get(loc.entry_sec, &slot);
         if (!p) return false;
         uint8_t* e = p + loc.entry_off;
@@ -899,7 +872,7 @@ struct Fat32Fs {
         wr_le16(e + 20, static_cast<uint16_t>((loc.first_clus >> 16) & 0xFFFFu));
         wr_le16(e + 26, static_cast<uint16_t>(loc.first_clus & 0xFFFFu));
         wr_le32(e + 28, loc.size);
-        cache_dirty[slot] = true;
+        cache.mark_dirty(slot);
         return true;
     }
 };
@@ -1009,19 +982,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_init(ring);
     usr::init_heap(&ring);
 
-    const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, Fat32Fs::kShmSize, 0, 100));
-    char* shm_buf = shm_id > 0 ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(shm_id), Fat32Fs::kShmSize)) : nullptr;
-
     static Fat32Fs fs{};
     fs.ring = &ring;
-    fs.shm_id = static_cast<uint32_t>(shm_id);
-    fs.shm_buf = shm_buf;
 
     // Serves nothing but the volume that mount names.
     const usr::MountArgs args(ring);
     const char* const at = args.at ? args.at : "/fat";
     const int32_t dev = args.open(ring);
-    if (!shm_buf || dev < 0 || !fs.probe_and_mount(dev) || (fs.ex.fat && args.rw && !fs.ex.prepare(fs))) usr::exit(ring, 1);
+    if (dev < 0 || !fs.init_buffers() || !fs.probe_and_mount(dev) || (fs.ex.fat && args.rw && !fs.ex.prepare(fs))) usr::exit(ring, 1);
     fs.blk_fd = dev;
 
     // op_flags=3: prefix mount + batched linked IPC chains
@@ -1149,20 +1117,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     reply_status = abi::kErrInval;
                 } else {
                     OpenFid& f = g_fids[fid - 1];
-                    if (fs.ex.fat) {
-                        reply_status = fs.read_exfat(f.loc, msg.file_offset, dst + msg.shm_offset, msg.len);
-                    } else if (f.is_root || (f.loc.attr & kAttrDir) != 0) {
-                        static char lbuf[2048];
-                        const uint32_t dclus = f.is_root ? fs.root_clus
-                                                         : ((f.loc.first_clus >= 2u) ? f.loc.first_clus : fs.root_clus);
-                        const size_t lpos = fs.list_dir(dclus, lbuf, sizeof(lbuf));
-                        size_t start = 0;
-                        const size_t n = usr::read_window(lpos, msg.file_offset, msg.len, &start);
-                        if (dst) {
-                            for (size_t i = 0; i < n; ++i) dst[msg.shm_offset + i] = lbuf[start + i];
-                            if (n < msg.len) dst[msg.shm_offset + n] = '\0';
-                        }
-                        reply_status = static_cast<int32_t>(n);
+                    if (f.is_root || (f.loc.attr & kAttrDir) != 0) {
+                        reply_status = g_fids.read_dir(fid, msg.file_offset, dst + msg.shm_offset, msg.len, [&](usr::DirText& out) {
+                            const uint32_t dclus = !f.is_root && f.loc.first_clus >= 2u ? f.loc.first_clus : fs.root_clus;
+                            return (fs.ex.fat ? fs.list_exfat(f.loc, out) : fs.list_dir(dclus, out)) ? abi::kErrOk : abi::kErrIo;
+                        });
+                    } else if (fs.ex.fat) {
+                        const int32_t n = fs.ex.read(fs, f.loc, msg.file_offset, dst + msg.shm_offset, msg.len);
+                        reply_status = n < 0 ? static_cast<int32_t>(abi::kErrIo) : n;
                     } else {
                         const uint32_t foff = msg.file_offset;
                         size_t to_read = (foff < f.loc.size) ? (f.loc.size - foff) : 0u;
@@ -1284,11 +1246,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         }
                     } else {
                         if (chunk > 512u - sec_off) chunk = 512u - sec_off;
-                        size_t slot = 0;
+                        uint32_t slot = 0;
                         uint8_t* sp = fs.sec_get(sec, &slot);
                         if (!sp) { reply_status = abi::kErrIo; break; }
                         __builtin_memcpy(sp + sec_off, src + written, chunk);
-                        fs.cache_dirty[slot] = true;
+                        fs.cache.mark_dirty(slot);
                     }
                     written += chunk;
                     last_written = last;
