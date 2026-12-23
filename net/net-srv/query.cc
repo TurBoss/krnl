@@ -189,7 +189,7 @@ void dns_step(Query* q) {
 }
 
 void find_servers(Query* q) {
-    static constexpr IfKind kOrder[] = {IfKind::kWired, IfKind::kWifi};
+    static constexpr IfKind kOrder[] = {IfKind::kWireguard, IfKind::kWired, IfKind::kWifi};
     for (const IfKind kind : kOrder) {
         for (const Iface* i : g_ifaces) {
             if (i->kind != kind || !i->online()) continue;

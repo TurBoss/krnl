@@ -28,6 +28,8 @@ extern uint32_t g_pid;
 inline bool due(uint32_t t) { return static_cast<int32_t>(g_now - t) >= 0; }
 void wake_at(uint32_t t); // the timers run again at `t` or earlier
 uint32_t random32();
+bool secure_random(void* p, size_t n); // for keys; false while the kernel has no good seed
+bool utc_time(uint64_t* sec, uint32_t* nsec);
 
 // --- Addresses and text (addr.cc) ---
 
@@ -104,8 +106,8 @@ private:
 
 // --- Interfaces and neighbours (iface.cc) ---
 
-enum class IfKind : uint8_t { kLoopback, kWired, kWifi };
-enum class Origin : uint8_t { kKernel, kStatic, kDhcp, kRouter };
+enum class IfKind : uint8_t { kLoopback, kWired, kWifi, kWireguard };
+enum class Origin : uint8_t { kKernel, kStatic, kDhcp, kRouter, kPeer };
 
 struct IfAddr {
     Ip ip;
@@ -118,12 +120,14 @@ struct IfAddr {
 
 struct DhcpLease;
 struct Capture;
+struct WgTunnel;
 
 struct Iface {
     char name[16]{};
     IfKind kind = IfKind::kWired;
     uint32_t unit = 0;
-    NicDev* nic = nullptr;
+    NicDev* nic = nullptr;       // null for the loopback and tunnels
+    WgTunnel* tunnel = nullptr;
     uint8_t mac[6]{};
     uint32_t mtu = 1500;  // of the hardware
     uint32_t mtu4 = 1500; // as configured by DHCP or a command
@@ -147,7 +151,8 @@ struct Iface {
     uint64_t rx_frames = 0, rx_bytes = 0, tx_frames = 0, tx_bytes = 0, dropped = 0;
     uint32_t rx6 = 0, tx6 = 0, ndp = 0;
     bool online() const { return up && link; }
-    uint32_t metric() const { return kind == IfKind::kLoopback ? 0u : (kind == IfKind::kWifi ? 600u : 100u) + unit; }
+    bool loopback() const { return kind == IfKind::kLoopback; }
+    uint32_t metric() const { return loopback() ? 0u : (tunnel ? 50u : kind == IfKind::kWifi ? 600u : 100u) + unit; }
     uint32_t ip_mtu(bool v4) const { return v4 ? mtu4 : mtu6; }
 };
 
@@ -166,6 +171,7 @@ struct Packet { // a packet kept for later
     size_t len;
     alignas(8) uint8_t frame[];
 };
+Packet* keep_packet(const uint8_t* pkt, size_t len); // a copy of an IP packet, at frame + kEthHdr
 
 extern Vec<Iface*> g_ifaces; // [0] is the loopback interface
 constexpr size_t kEthHdr = 14;
@@ -220,11 +226,11 @@ struct Hop {
 };
 constexpr uint32_t kForever = 0xFFFFFFFFu;
 
-// Way to `dst`; `src` (or unspecified) and `ifc` (or null) restrict the choice.
-bool route_find(const Ip& dst, const Ip& src, Iface* ifc, Hop* out);
+// Way to `dst`; `src` (or unspecified) and `ifc` (or null) restrict the choice. The packets of tunnels do not use tunnels.
+bool route_find(const Ip& dst, const Ip& src, Iface* ifc, Hop* out, bool tunnels = true);
 bool route_gateway(bool v4, Ip* via, Iface** ifc);
 bool route_add(const Ip& dst, uint8_t prefix, const Ip& via, Iface* ifc, uint32_t metric, Origin origin, uint32_t valid_s);
-bool route_del(const Ip& dst, uint8_t prefix, const Iface* ifc, const Ip* via);
+bool route_del(const Ip& dst, uint8_t prefix, const Iface* ifc, const Ip* via, const Origin* origin = nullptr);
 void route_drop(const Iface* ifc, const Origin* origin); // null = every origin
 void routes_timers();
 void routes_text(Text& out);
@@ -247,6 +253,8 @@ extern bool g_forward;
 
 uint8_t* tx_l4(bool v4); // where the transport header of the next packet is built
 bool ip_output(const Hop& hop, const Ip& dst, uint8_t proto, size_t len, uint8_t ttl = 64, bool dont_fragment = false);
+// The same with the transport header anywhere, behind kEthHdr + 40 writable bytes.
+bool ip_output_at(const Hop& hop, const Ip& dst, uint8_t proto, uint8_t* l4, size_t len, uint8_t ttl, bool dont_fragment);
 bool ip_output_iov(const Hop& hop, const Ip& dst, uint8_t proto,
                    const uint8_t* l4_hdr, size_t l4_hdr_len,
                    const uint8_t* p1, size_t len1, const uint8_t* p2, size_t len2,
@@ -311,6 +319,9 @@ Udp* udp_create(); // with an unused port
 void udp_free(Udp* u);
 int32_t udp_bind(Udp* u, const Ip& ip, uint16_t port);
 int32_t udp_send(Udp* u, const Ip& dst, uint16_t port, const void* data, size_t len);
+// Sends `data`, behind kUdpRoom writable bytes for the headers, from `src` or an address that suits; not through tunnels.
+constexpr size_t kUdpRoom = kEthHdr + 40 + 8;
+int32_t udp_send_in_place(Udp* u, const Ip& src, const Ip& dst, uint16_t port, Iface* ifc, uint8_t* data, size_t len);
 void udp_pop(Udp* u);
 void udp_input(const Rx& rx, const uint8_t* d, size_t len);
 void udp_error(const Ip& local, uint16_t lport, const Ip& remote, uint16_t rport);
@@ -350,6 +361,17 @@ void tcp_text(const Conn* c, Text& out);
 void tcp_remote(const Conn* c, Ip* ip, uint16_t* port);
 void tcp_local(const Conn* c, Ip* ip, uint16_t* port);
 
+// --- WireGuard (wg.cc) ---
+
+int32_t wg_add(const char* name, size_t n); // "wg0", ...
+void wg_free(Iface* ifc);
+void wg_detach(const Iface* ifc); // forgets endpoints that are on that link
+int32_t wg_set_up(Iface* ifc, bool up);
+int32_t wg_command(Iface* ifc, Words& w);
+bool wg_output(Iface* ifc, const uint8_t* pkt, size_t len);
+void wg_timers();
+void wg_text(const Iface* ifc, Text& out);
+
 // --- Queries of /net/{dns,ping,ping6,ntp,tftp} (query.cc) ---
 
 enum class QueryKind : uint8_t { kPing, kPing6, kDns, kNtp, kTftp, kCount };
@@ -368,7 +390,7 @@ void queries_timers();
 // --- Files (files.cc) ---
 
 bool files_init();
-void files_message(const abi::IpcMsg& msg);
+void files_message(abi::IpcMsg& msg);
 void files_retry(); // answers waiting requests that can go on
 void files_timers();
 
