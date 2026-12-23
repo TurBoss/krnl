@@ -14,7 +14,11 @@
 #include "ppgtt.h"
 #include "topology.h"
 
+namespace fb::xe::eu {}
+
 namespace fb::gen8 {
+
+namespace eu = xe::eu; // the shader compiler serves all Intel drivers
 
 inline constexpr uint32_t kPage = 4096;
 
@@ -46,6 +50,7 @@ struct SysMap {
 };
 
 struct Device;
+struct Render;
 
 enum class EngineClass : uint8_t { kRender = 0, kCopy = 3 }; // ICL context ID engine class (vol 2d CONTEXT_DESCRIPTOR)
 
@@ -89,7 +94,6 @@ struct Display {
     uint32_t active_w = 0, active_h = 0; // timing of the transcoder
     uint32_t max_w = 0, max_h = 0;       // source sizes the firmware's watermarks hold
     uint32_t refresh = 0;   // Hz, 0 until measured
-    uint64_t shown = 0;     // pool offset on the screen
 };
 
 struct Device : FbDev, intel::Io {
@@ -109,7 +113,10 @@ struct Device : FbDev, intel::Io {
     Ppgtt ppgtt;
     Engine* rcs = nullptr;
     Engine* bcs = nullptr;
+    Render* r3d = nullptr;          // 3D pipeline state (pipe hooks)
+    bool blt_tiled = false;         // copies from and to Y tiles passed their self-test
     Display disp;
+    uint64_t shown = 0;             // pool offset on the screen
     uint32_t fw_req = 0, fw_ack = 0, fw2_req = 0, fw2_ack = 0; // forcewake: GT (BDW, SKL+ GTI), render or CHV media
     mutable bool awake = false;
     uint32_t ctx_count = 0;         // context IDs handed out
@@ -167,6 +174,7 @@ void ring_emit(Engine& e, uint32_t v);
 bool request_end(Engine& e);  // closes the commands since ring_begin() with a fence and submits them
 bool request_batch(Engine& e, uint64_t va);
 bool engines_return(Device& d);
+inline bool request_flush(Engine&) { return true; } // request_batch() submits at once
 inline uint32_t request_seqno(const Engine& e) { return e.seqno + (e.dirty ? 1u : 0u); }
 bool seqno_passed(const Engine& e, uint32_t s);
 uint32_t seqno_done(const Engine& e);
@@ -185,6 +193,9 @@ void display_hooks(Device& d);
 
 // What drivers/intel-common asks for, see its device.h
 inline constexpr bool kWideAddr = true;
+inline constexpr bool kStencilW = true;     // separate stencil in W tiles (vol 5 Memory Views)
+inline constexpr bool kCompute = true;      // whether the driver has emit_compute()
+inline constexpr uint32_t kBigPage = kPage; // GGTT entries map 4 KiB
 inline constexpr uint32_t kMiBatchEnd = 0xau << 23;
 inline uint32_t verx10(const Device& d) { return d.verx10(); }
 inline FbDev& fbdev(Device& d) { return d; }
@@ -195,5 +206,26 @@ inline bool pool_has(const Device& d, uint64_t off, uint64_t bytes) {
     const SysMap* m = sys_map_at(d, off);
     return m && bytes <= m->size - (off - m->off);
 }
+inline volatile uint8_t* pool_cpu(const Device& d, uint64_t off) {
+    const SysMap* m = off < d.vram_bytes ? nullptr : sys_map_at(d, off);
+    return m ? m->cpu + (off - m->off) : d.aperture + off;
+}
+inline Mem pool_mem(const Device& d, uint64_t off, uint64_t bytes) { return {nullptr, d.pool + off, bytes, 0, true}; }
+inline volatile uint8_t* mem_cpu(const Device& d, const Mem& m) { return m.pooled ? d.aperture + (m.gtt - d.pool) : m.cpu; }
+// The driver's own memory is for data the CPU writes; what only the engines use comes from the pool.
+inline Mem mem_alloc(Device& d, uint64_t bytes, bool cpu_visible) {
+    Mem m;
+    if (cpu_visible) (void)sysmem_alloc(d, m, bytes);
+    return m;
+}
+inline Mem sys_alloc(Device& d, uint64_t bytes) { return mem_alloc(d, bytes, true); }
+inline void mem_free(Device& d, Mem& m) {
+    if (!m.pooled) return sysmem_free(d, m);
+    d.vram_give(&d, m.gtt - d.pool, m.size);
+    m = Mem{};
+}
+// Declines a pipe operation with its reason (FbDev::pipe_reason)
+inline bool no(const Device& d, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) { return pipe_decline(d, why, val); }
+inline bool no_else(const Device& d, const char* why) { return d.pipe_reason ? false : no(d, why); }
 
 } // namespace fb::gen8

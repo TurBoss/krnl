@@ -110,7 +110,7 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     }
     program(d, w, h, pitch);
     d.width = w, d.height = h, d.pitch = pitch, d.fb_bytes = size_t{pitch} * h;
-    s.width = w, s.height = h, s.stride = pitch, s.shown = 0;
+    s.width = w, s.height = h, s.stride = pitch, d.shown = 0;
     (void)d.wait_for([&] { return rd(d, reg::kPlaneSurfLive) == d.pool; }, 2 * kFrameUs);
     return true;
 }
@@ -142,7 +142,7 @@ bool set_scanout_hook(FbDev* self, uint32_t vram_off, bool vsync) {
     if (vram_off % d.scanout_align || vram_off > d.vram_bytes || d.fb_bytes > d.vram_bytes - vram_off) return false;
     const uint32_t surf = d.pool + vram_off;
     wr(d, reg::kPlaneSurf, surf);
-    d.disp.shown = vram_off;
+    d.shown = vram_off;
     if (vsync) (void)d.wait_for([&] { return rd(d, reg::kPlaneSurfLive) == surf; }, kFrameUs);
     return true;
 }

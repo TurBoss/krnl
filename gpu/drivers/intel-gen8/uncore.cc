@@ -41,7 +41,7 @@ void status_hook(FbDev* self, gpu::Vec<char>& out) {
         add(out, "_resets=", e->resets);
     }
     add(out, " ppgtt_tables=", d.ppgtt.pages());
-    add(out, " plane_offset=", d.disp.shown);
+    add(out, " plane_offset=", d.shown);
 }
 
 } // namespace

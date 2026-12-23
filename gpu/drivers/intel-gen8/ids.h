@@ -39,7 +39,7 @@ inline constexpr intel::IdRange<Id> kIds[] = {
     {0x9bca, 0x9bca, ids::cfl}, {0x9bcc, 0x9bcc, ids::cfl}, {0x9be6, 0x9be6, ids::cfl}, {0x9bf6, 0x9bf6, ids::cfl},
     {0x8a51, 0x8a52, ids::icl}, {0x8a56, 0x8a56, ids::icl}, {0x8a58, 0x8a58, ids::icl}, {0x8a5a, 0x8a5a, ids::icl},
     {0x8a5c, 0x8a5c, ids::icl},
-    // ranges, not from the PRMs
+    // ranges, not from the PRMs: unverified, CHV/GLK/EHL/JSL without any public ID list
     {0x1600, 0x16ff, {Platform::kBdw}}, {0x1900, 0x19ff, {Platform::kSkl}}, {0x5900, 0x59ff, {Platform::kKbl}},
     {0x3e00, 0x3eff, {Platform::kCfl}}, {0x9b00, 0x9bff, {Platform::kCfl}}, {0x8a00, 0x8aff, {Platform::kIcl}},
     {0x22b0, 0x22b3, {Platform::kChv}}, {0x3184, 0x3185, {Platform::kGlk}},
