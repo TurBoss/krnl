@@ -2313,6 +2313,19 @@ static void test_blit() {
     CHECK_EQ(r9.at(kGrasA2dScissorBr), 11u | 11u << 16);
     CHECK_EQ(r9.at(kRbA2dBltCntl) & (kA2dScissor | 0xfu << kA2dMaskShift), kA2dScissor | 0x7u << kA2dMaskShift);
 
+    // Block views of compressed levels for copies
+    {
+        layout::Desc cd;
+        cd.width = 30, cd.height = 22, cd.levels = 3, cd.cpp = 16, cd.block_w = cd.block_h = 4, cd.ubwc = false;
+        layout::Layout cl, cv;
+        CHECK(layout::compute(cd, cl));
+        CHECK(layout::block_view(cl, 1, 4, 4, cv));
+        CHECK(cv.levels.size() == 1 && cv.width == 4 && cv.height == 3 && cv.cpp == 16);
+        CHECK_EQ(cv.surface_offset(0, 0), cl.surface_offset(1, 0));
+        CHECK_EQ(cv.levels[0].pitch, cl.levels[1].pitch);
+        CHECK(!layout::block_view(cl, 3, 4, 4, cv));
+    }
+
     // Z24S8: as R8G8B8A8, the UBWC variant on compressed sides, stencil selected by the mask
     layout::Layout zt, zl;
     layout::Desc zd;
@@ -2745,9 +2758,27 @@ static void test_hooks() {
         tx.mem.size = pl.size;
         gpu::pipe::Texture bc = tx;
         bc.fmt = P::kBc1Unorm;
-        CHECK_EQ(d.pipe_tex_size(&d, bc), 0u);
+        CHECK(d.pipe_tex_size(&d, bc) > 0);
         bc.fmt = P::kZ24UnormS8Uint;
         CHECK(d.pipe_tex_size(&d, bc) > 0);
+        // Compressed formats tiled, copied as whole blocks; partial blocks only at the level edge
+        bc.fmt = P::kBc1Unorm, bc.width = 126, bc.height = 90, bc.levels = 3, bc.mem = {0x380000, 0};
+        CHECK(surf::planes(surf::shape(bc), pl));
+        CHECK(pl.main.levels[0].tile == layout::Tile::kTiled && !pl.main.levels[0].ubwc);
+        bc.mem.size = d.pipe_tex_size(&d, bc);
+        CHECK_EQ(bc.mem.size, pl.size);
+        std::vector<uint8_t> blocks(8 * 8 * 6, 0xa5);
+        d.hw_flush(&d);
+        const uint32_t bb0 = m.blits;
+        CHECK(d.pipe_tex_write(&d, bc, 0, 0, 120, 84, 6, 6, blocks.data()));
+        CHECK(d.pipe_tex_write(&d, bc, 1, 0, 60, 40, 3, 5, blocks.data())); // level 1 is 63x45: edge blocks
+        CHECK(d.pipe_tex_read(&d, bc, 0, 0, 4, 4, 8, 8, blocks.data()));
+        CHECK_EQ(m.blits, bb0 + 3);
+        CHECK(!d.pipe_tex_write(&d, bc, 0, 0, 2, 0, 4, 4, blocks.data()));
+        CHECK(!d.pipe_tex_write(&d, bc, 1, 0, 60, 40, 8, 4, blocks.data())); // past the level
+        bc.fmt = P::kBc7Unorm, bc.mem.size = d.pipe_tex_size(&d, bc);
+        CHECK(d.pipe_tex_write(&d, bc, 2, 0, 28, 20, 3, 2, blocks.data())); // level 2 is 31x22
+        CHECK(!m.cp_bad);
         std::vector<uint32_t> px(16 * 8, 0x11223344u);
         CHECK(d.pipe_tex_write(&d, tx, 0, 0, 8, 8, 16, 8, px.data()));
         std::vector<uint32_t> back(16 * 8, 0xffffffffu);

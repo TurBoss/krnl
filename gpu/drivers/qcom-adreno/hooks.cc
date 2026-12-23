@@ -123,9 +123,8 @@ bool Driver::copy_from(uint64_t dst_iova, uint64_t src_iova, uint64_t bytes) {
 }
 
 uint64_t Driver::tex_size(const gpu::pipe::Texture& t) const {
-    // Compressed formats stay linear until the 2D engine copies them as blocks
     const fmt::Info fi = fmt::info(t.fmt == P::kZ32FloatS8X24Uint ? P::kZ32Float : t.fmt);
-    if (!fi.cpp || fi.block_w != 1) return 0;
+    if (!fi.cpp) return 0;
     surf::Planes p;
     return surf::planes(surf::shape(t), p) ? p.size : 0;
 }
@@ -134,7 +133,9 @@ bool Driver::staging(P f, uint32_t w, uint32_t h, layout::Layout& l, uint64_t& i
     const fmt::Info fi = fmt::info(f);
     layout::Desc d;
     d.width = w, d.height = h, d.cpp = fi.cpp, d.tile = layout::Tile::kLinear, d.ubwc = false;
-    d.pitch = align_up(w * fi.cpp, kStagingPitchAlign);
+    // The 2D engine's source pitch, and 16 texels for wide formats as imported linear layouts require
+    const uint32_t a = fi.cpp > 8 ? 16 * fi.cpp : kStagingPitchAlign;
+    d.pitch = align_up(w * fi.cpp, a);
     return layout::compute(d, l) && q_.scratch(l.size, 64, iova, cpu);
 }
 
@@ -143,11 +144,19 @@ bool Driver::texel_copy(const gpu::pipe::Texture& t, uint32_t level, uint32_t la
                         bool stencil_plane) {
     surf::Planes p;
     if (!surf::planes(surf::shape(t), p)) return fail("no layout");
-    const layout::Layout& tl = stencil_plane ? p.stencil : p.main;
+    const layout::Layout* tl = stencil_plane ? &p.stencil : &p.main;
     P f = copy_format(t.fmt);
     if (f == P::kZ32FloatS8X24Uint) f = stencil_plane ? P::kS8Uint : P::kZ32Float;
+    // Compressed formats: whole blocks as unsigned texels of their size, x/y/w/h in blocks
+    const fmt::Info fi = fmt::info(t.fmt);
+    layout::Layout bv;
+    if (fi.block_w > 1) {
+        f = fi.cpp == 16 ? P::kR32G32B32A32Uint : fi.cpp == 8 ? P::kR32G32Uint : P::kNone;
+        if (f == P::kNone || !layout::block_view(*tl, level, fi.block_w, fi.block_h, bv)) return fail("block copy");
+        tl = &bv, level = 0;
+    }
     const uint64_t base = mem::Space::iova(t.mem.vram) + (stencil_plane ? p.stencil_offset : 0);
-    const rt::Surface ts{&tl, base, f, level, layer, 1};
+    const rt::Surface ts{tl, base, f, level, layer, 1};
     const rt::Surface ss{&sl, staging_iova, f, 0, 0, 1};
     blit::Blit b;
     const int32_t img[4] = {int32_t(x), int32_t(y), int32_t(x + w), int32_t(y + h)}, row[4] = {0, 0, int32_t(w), int32_t(h)};
@@ -181,11 +190,15 @@ bool Driver::tex_write(const gpu::pipe::Texture& t, uint32_t level, uint32_t lay
         return texel_copy(t, level, layer, x, y, w, h, true, iova, sl, false) &&
                texel_copy(t, level, layer, x, y, w, h, true, siova, ssl, true);
     }
-    const uint32_t cpp = fmt::info(t.fmt).cpp;
-    if (!staging(t.fmt, w, h, sl, iova, cpu)) return fail("no staging memory");
-    for (uint32_t r = 0; r < h; ++r)
-        __builtin_memcpy(cpu + uint64_t(r) * sl.levels[0].pitch, src + uint64_t(r) * w * cpp, size_t(w) * cpp);
-    return texel_copy(t, level, layer, x, y, w, h, true, iova, sl, false);
+    // Rows of texels, or of blocks
+    const fmt::Info fi = fmt::info(t.fmt);
+    if (x % fi.block_w || y % fi.block_h) return fail("unaligned block upload");
+    const uint32_t bx = x / fi.block_w, by = y / fi.block_h;
+    const uint32_t bw = (w + fi.block_w - 1) / fi.block_w, bh = (h + fi.block_h - 1) / fi.block_h;
+    if (!staging(t.fmt, bw, bh, sl, iova, cpu)) return fail("no staging memory");
+    for (uint32_t r = 0; r < bh; ++r)
+        __builtin_memcpy(cpu + uint64_t(r) * sl.levels[0].pitch, src + uint64_t(r) * bw * fi.cpp, size_t(bw) * fi.cpp);
+    return texel_copy(t, level, layer, bx, by, bw, bh, true, iova, sl, false);
 }
 
 bool Driver::tex_read(const gpu::pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
@@ -198,12 +211,15 @@ bool Driver::tex_read(const gpu::pipe::Texture& t, uint32_t level, uint32_t laye
     uint8_t *cpu = nullptr, *scpu = nullptr;
     const bool split = t.fmt == P::kZ32FloatS8X24Uint;
     const P f = split ? P::kZ32Float : t.fmt;
+    const fmt::Info fi = fmt::info(f);
+    if (x % fi.block_w || y % fi.block_h) return fail("unaligned block readback");
+    x /= fi.block_w, y /= fi.block_h, w = (w + fi.block_w - 1) / fi.block_w, h = (h + fi.block_h - 1) / fi.block_h;
     if (!staging(f, w, h, sl, iova, cpu) || (split && !staging(P::kS8Uint, w, h, ssl, siova, scpu)))
         return fail("no staging memory");
     if (!texel_copy(t, level, layer, x, y, w, h, false, iova, sl, false) ||
         (split && !texel_copy(t, level, layer, x, y, w, h, false, siova, ssl, true)) || !wait_idle())
         return false;
-    const uint32_t cpp = fmt::info(f).cpp;
+    const uint32_t cpp = fi.cpp;
     for (uint32_t r = 0; r < h; ++r) {
         if (!split) {
             __builtin_memcpy(dst + uint64_t(r) * w * cpp, cpu + uint64_t(r) * sl.levels[0].pitch, size_t(w) * cpp);

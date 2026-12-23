@@ -162,4 +162,18 @@ bool compute(const Desc& d, Layout& out) {
     return true;
 }
 
+bool block_view(const Layout& l, uint32_t level, uint32_t block_w, uint32_t block_h, Layout& out) {
+    if (level >= l.levels.size() || !block_w || !block_h || l.ubwc) return false;
+    out.levels.clear();
+    if (!out.levels.push(l.levels[level])) return false;
+    out.size = l.size, out.layer_stride = l.layer_stride, out.meta_layer_stride = 0, out.min_slice = l.min_slice;
+    out.base_align = l.base_align, out.samples = l.samples, out.cpp = l.cpp, out.ubwc = false;
+    out.layer_first = l.layer_first, out.tile_all = l.tile_all, out.pitch_log2 = l.pitch_log2;
+    out.meta_block_w = out.meta_block_h = 0;
+    out.width = div_up(uint32_t(minify(l.width, level)), block_w);
+    out.height = div_up(uint32_t(minify(l.height, level)), block_h);
+    out.depth = uint32_t(minify(l.depth, level));
+    return true;
+}
+
 } // namespace fb::adreno::layout

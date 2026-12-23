@@ -68,4 +68,7 @@ bool ubwc_block(uint32_t cpp, uint32_t samples, bool rg8, uint32_t& w, uint32_t&
 
 bool compute(const Desc& d, Layout& out);
 
+// One level of l as level 0 of out, in units of block_w x block_h blocks (copies of compressed formats)
+bool block_view(const Layout& l, uint32_t level, uint32_t block_w, uint32_t block_h, Layout& out);
+
 } // namespace fb::adreno::layout
