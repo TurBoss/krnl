@@ -75,6 +75,15 @@ Opnd Isel::send(const Msg& d, Opnd msg, uint32_t mlen, uint32_t rlen, bool heade
     return r;
 }
 
+void Isel::send_data(const Msg& d, Opnd msg, uint32_t mlen, Opnd data, uint32_t ex_mlen) {
+    VInst v;
+    v.i.op = Op::kSend, v.i.exec = static_cast<uint8_t>(simd);
+    if (!set_msg(v.i, d, mlen, ex_mlen, 0, false, g)) fail(d.err ? d.err : "message length");
+    v.i.dst = null_reg();
+    v.i.src[0] = msg.r, v.vs[0] = msg.v, v.i.src[1] = data.r, v.vs[1] = data.v;
+    push(v);
+}
+
 Opnd Isel::resp(Opnd r, uint32_t comp, Type t) const {
     r.r = offset(retype(r.r, t), comp * wr * kGrfBytes);
     return r;

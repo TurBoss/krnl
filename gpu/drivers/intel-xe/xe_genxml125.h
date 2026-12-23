@@ -5250,6 +5250,122 @@ struct T3DSTATE_TASK_CONTROL {
     }
 };
 
+// instruction 3DSTATE_URB_ALLOC_VS (gen120.xml)
+struct T3DSTATE_URB_ALLOC_VS {
+    static constexpr uint32_t kLength = 3;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 1;
+    uint32_t _3DCommandSubOpcode = 88;
+    uint32_t _3DCommandOpcode = 0;
+    uint32_t CommandSubType = 3;
+    uint32_t CommandType = 3;
+    uint32_t VSURBEntryAllocationSize = 0;
+    uint32_t VSURBStartingAddressSlice0 = 0;
+    uint32_t VSURBStartingAddressSliceN = 0;
+    uint32_t VSNumberofURBEntriesSlice0 = 0;
+    uint32_t VSNumberofURBEntriesSliceN = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 7));
+        dw[0] |= uint32_t(detail::u(_3DCommandSubOpcode, 16, 23));
+        dw[0] |= uint32_t(detail::u(_3DCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(CommandSubType, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[1] |= uint32_t(detail::u(VSURBEntryAllocationSize, 0, 9));
+        dw[1] |= uint32_t(detail::u(VSURBStartingAddressSlice0, 10, 17));
+        dw[1] |= uint32_t(detail::u(VSURBStartingAddressSliceN, 21, 28));
+        dw[2] |= uint32_t(detail::u(VSNumberofURBEntriesSlice0, 0, 15));
+        dw[2] |= uint32_t(detail::u(VSNumberofURBEntriesSliceN, 16, 31));
+    }
+};
+
+// instruction 3DSTATE_URB_ALLOC_HS (gen120.xml)
+struct T3DSTATE_URB_ALLOC_HS {
+    static constexpr uint32_t kLength = 3;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 1;
+    uint32_t _3DCommandSubOpcode = 89;
+    uint32_t _3DCommandOpcode = 0;
+    uint32_t CommandSubType = 3;
+    uint32_t CommandType = 3;
+    uint32_t HSURBEntryAllocationSize = 0;
+    uint32_t HSURBStartingAddressSlice0 = 0;
+    uint32_t HSURBStartingAddressSliceN = 0;
+    uint32_t HSNumberofURBEntriesSlice0 = 0;
+    uint32_t HSNumberofURBEntriesSliceN = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 7));
+        dw[0] |= uint32_t(detail::u(_3DCommandSubOpcode, 16, 23));
+        dw[0] |= uint32_t(detail::u(_3DCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(CommandSubType, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[1] |= uint32_t(detail::u(HSURBEntryAllocationSize, 0, 9));
+        dw[1] |= uint32_t(detail::u(HSURBStartingAddressSlice0, 10, 17));
+        dw[1] |= uint32_t(detail::u(HSURBStartingAddressSliceN, 21, 28));
+        dw[2] |= uint32_t(detail::u(HSNumberofURBEntriesSlice0, 0, 15));
+        dw[2] |= uint32_t(detail::u(HSNumberofURBEntriesSliceN, 16, 31));
+    }
+};
+
+// instruction 3DSTATE_URB_ALLOC_DS (gen120.xml)
+struct T3DSTATE_URB_ALLOC_DS {
+    static constexpr uint32_t kLength = 3;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 1;
+    uint32_t _3DCommandSubOpcode = 90;
+    uint32_t _3DCommandOpcode = 0;
+    uint32_t CommandSubType = 3;
+    uint32_t CommandType = 3;
+    uint32_t DSURBEntryAllocationSize = 0;
+    uint32_t DSURBStartingAddressSlice0 = 0;
+    uint32_t DSURBStartingAddressSliceN = 0;
+    uint32_t DSNumberofURBEntriesSlice0 = 0;
+    uint32_t DSNumberofURBEntriesSliceN = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 7));
+        dw[0] |= uint32_t(detail::u(_3DCommandSubOpcode, 16, 23));
+        dw[0] |= uint32_t(detail::u(_3DCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(CommandSubType, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[1] |= uint32_t(detail::u(DSURBEntryAllocationSize, 0, 9));
+        dw[1] |= uint32_t(detail::u(DSURBStartingAddressSlice0, 10, 17));
+        dw[1] |= uint32_t(detail::u(DSURBStartingAddressSliceN, 21, 28));
+        dw[2] |= uint32_t(detail::u(DSNumberofURBEntriesSlice0, 0, 15));
+        dw[2] |= uint32_t(detail::u(DSNumberofURBEntriesSliceN, 16, 31));
+    }
+};
+
+// instruction 3DSTATE_URB_ALLOC_GS (gen120.xml)
+struct T3DSTATE_URB_ALLOC_GS {
+    static constexpr uint32_t kLength = 3;
+    static constexpr uint32_t kBias = 2;
+    uint32_t DWordLength = 1;
+    uint32_t _3DCommandSubOpcode = 91;
+    uint32_t _3DCommandOpcode = 0;
+    uint32_t CommandSubType = 3;
+    uint32_t CommandType = 3;
+    uint32_t GSURBEntryAllocationSize = 0;
+    uint32_t GSURBStartingAddressSlice0 = 0;
+    uint32_t GSURBStartingAddressSliceN = 0;
+    uint32_t GSNumberofURBEntriesSlice0 = 0;
+    uint32_t GSNumberofURBEntriesSliceN = 0;
+    void pack(uint32_t* dw) const {
+        for (uint32_t i = 0; i < kLength; ++i) dw[i] = 0;
+        dw[0] |= uint32_t(detail::u(DWordLength, 0, 7));
+        dw[0] |= uint32_t(detail::u(_3DCommandSubOpcode, 16, 23));
+        dw[0] |= uint32_t(detail::u(_3DCommandOpcode, 24, 26));
+        dw[0] |= uint32_t(detail::u(CommandSubType, 27, 28));
+        dw[0] |= uint32_t(detail::u(CommandType, 29, 31));
+        dw[1] |= uint32_t(detail::u(GSURBEntryAllocationSize, 0, 9));
+        dw[1] |= uint32_t(detail::u(GSURBStartingAddressSlice0, 10, 17));
+        dw[1] |= uint32_t(detail::u(GSURBStartingAddressSliceN, 21, 28));
+        dw[2] |= uint32_t(detail::u(GSNumberofURBEntriesSlice0, 0, 15));
+        dw[2] |= uint32_t(detail::u(GSNumberofURBEntriesSliceN, 16, 31));
+    }
+};
+
 // instruction 3DSTATE_URB_ALLOC_MESH (gen125.xml)
 struct T3DSTATE_URB_ALLOC_MESH {
     static constexpr uint32_t kLength = 3;

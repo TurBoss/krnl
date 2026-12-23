@@ -177,7 +177,15 @@ void Isel::plan_scratch() {
     }
     if (all.failed() || mem.failed()) return fail("out of memory");
     if (mem.empty()) return;
-    if (!g.scratch_surface) port_header();
+    if (!g.scratch_surface && !g.scratch_lsc) port_header();
+    if (g.scratch_lsc) {
+        const Opnd ss = vreg(new_v(1), Type::kUD);
+        once(emit(Op::kAnd, ss, Opnd{scalar(grf(0, Type::kUD, 20)), kNoV}, imm(0xfffffc00u, Type::kUD)));
+        for (uint32_t n = 0; n < kScratchA0Lens; ++n) {
+            const Opnd a0{scalar(arf(kArfAddr, Type::kUD, scratch_a0(n))), kNoV};
+            once(emit(Op::kOr, a0, Opnd{scalar(ss.r), ss.v}, imm(kSfidUgm | msg_ex_desc(n), Type::kUD))).order = kOrderWrite;
+        }
+    }
     lane_off = vtmp(Type::kUD);
     const Opnd lane = vreg(new_v(1), Type::kUW);
     width(emit(Op::kMov, lane, imm(0x76543210u, g.verx10 < 70 ? Type::kV : Type::kUV)), 8).i.nomask = true;
@@ -224,6 +232,7 @@ bool Isel::scratch_addr(const ScratchArray& a, uint32_t idx, uint32_t rel, uint3
 
 // Scratch accesses are scattered messages, which need a header on the stateless surface; elements out of range read 0.
 static Msg scratch_msg(bool write, uint32_t simd, const Gen& g) {
+    if (g.scratch_lsc) return scratch_lsc(write, g);
     return g.verx10 < 70 ? hdc_dword_scattered(write, g.scratch_bti, simd, g) : hdc_byte_scattered(write, g.scratch_bti, 32, simd, g);
 }
 
@@ -233,11 +242,12 @@ Opnd Isel::scratch_read(const ScratchArray& a, const S::Src& s, uint32_t comp) {
     const bool ranged = scratch_addr(a, s.index, s.rel, s.rel_comp, comp, off);
     const Opnd r = vtmp(Type::kUD);
     if (ranged) emit(Op::kMov, r, imm(0, Type::kUD));
-    const uint32_t hdr = !g.scratch_surface;
+    const uint32_t hdr = !g.scratch_surface && !g.scratch_lsc;
     const Opnd msg = payload(hdr + wr);
     if (hdr) msg_header(msg, scratch_hdr);
     msg_mov(msg, hdr, off);
     const Opnd v = resp(send(scratch_msg(false, simd, g), msg, hdr + wr, wr, hdr), 0, Type::kUD);
+    if (g.scratch_lsc) use_scratch_a0(code.back().i, 0), code.back().order = kOrderRead;
     if (ranged) code.back().i.pred = kPredNormal, pmov(r, v);
     else emit(Op::kMov, r, v);
     return r;
@@ -246,6 +256,14 @@ Opnd Isel::scratch_read(const ScratchArray& a, const S::Src& s, uint32_t comp) {
 void Isel::scratch_write(const ScratchArray& a, const S::Dst& d, uint32_t comp, Opnd val) {
     Opnd off;
     const bool ranged = scratch_addr(a, d.index, d.rel, d.rel_comp, comp, off);
+    if (g.scratch_lsc) { // addresses and data in two payloads
+        const Opnd msg = payload(wr), data = payload(wr);
+        msg_mov(msg, 0, off), msg_mov(data, 0, typed(val, Type::kUD));
+        send_data(scratch_msg(true, simd, g), msg, wr, data, wr);
+        use_scratch_a0(code.back().i, wr);
+        if (ranged) code.back().i.pred = kPredNormal;
+        return;
+    }
     const uint32_t hdr = !g.scratch_surface;
     const Opnd msg = payload(hdr + 2 * wr);
     if (hdr) msg_header(msg, scratch_hdr);
