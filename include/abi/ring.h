@@ -330,6 +330,8 @@ enum ConsoleDevKind : uint32_t {
     kConsole16550Stride256 = 5, // SGI O2 MACE ISA 16550A (0x100 register stride)
     kConsoleDwApbMmio      = 6, // Synopsys DW-APB UART: 32-bit registers, reg-shift=2 (JH7110 / VisionFive 2)
     kConsoleZ8530Sun4m     = 7, // Sun4m Slavio Zilog Z8530 SCC: Channel A ctrl=+4, data=+6
+    kConsoleZ8530Stride2   = 8, // Zilog Z8530 SCC with 2-byte stride: Channel A ctrl=+0, data=+2 (NeXT, Sharp X68030)
+    kConsoleZ8530Stride4   = 9, // Zilog Z85C30 SCC with 4-byte stride: Channel A ctrl=+0, data=+4 (NuBus PowerMac)
 };
 
 inline constexpr uint32_t kConsoleScreenKeyboard = 1u << 0;

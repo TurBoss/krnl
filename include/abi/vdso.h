@@ -19,9 +19,11 @@ constexpr uint32_t  kVdsoClockMagic     = 0x4B564453u; // "KVDS"
 constexpr uintptr_t kVdsoClockAddr = kX86VdsoAddr + kX86VdsoClockOffset;
 #elif defined(__x86_64__)
 constexpr uintptr_t kVdsoClockAddr = 0x0000004FFFFFF000ULL; // 0x1000000000 + 256 GiB - 4 KiB
-#elif defined(__aarch64__) || defined(__riscv) || defined(__powerpc64__)
+#elif defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64) || defined(__powerpc64__)
 constexpr uintptr_t kVdsoClockAddr = 0x000000103FFFF000ULL; // 0x1000000000 + 1 GiB - 4 KiB
-#elif defined(__powerpc__) || defined(__hppa__)
+#elif defined(__riscv) && __riscv_xlen == 32
+constexpr uintptr_t kVdsoClockAddr = 0xBFFFF000u;           // top page of 3 GiB user window [0x00100000..0xC0000000)
+#elif defined(__powerpc__) || defined(__hppa__) || defined(__m68k__)
 constexpr uintptr_t kVdsoClockAddr = 0x1DFFF000u;           // 0x10000000 + 224 MiB - 4 KiB
 #elif defined(__sparc__) && defined(__arch64__)
 constexpr uintptr_t kVdsoClockAddr = 0x000000004FFFE000ULL; // 0x10000000 + 1 GiB - 8 KiB
@@ -39,6 +41,7 @@ enum class VdsoTscMode : uint32_t {
     kLfenceRdtsc = 2,
     kRdtscp      = 3,
     kArchCounter = 4, // Fixed-frequency architectural counter (cntvct_el0, rdtime, mftb, %tick)
+    kPpc601Rtc   = 5, // PowerPC 601 RTCU (SPR 4, seconds) + RTCL (SPR 5, nanoseconds)
 };
 
 struct alignas(64) VdsoClockData {
@@ -117,18 +120,35 @@ inline uint64_t read_counter(uint32_t mode) {
     uint64_t t = 0;
     asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(t) :: "memory");
     return t;
-#elif defined(__riscv)
+#elif defined(__riscv) && __riscv_xlen == 64
     (void)mode;
     uint64_t t = 0;
     asm volatile("rdtime %0" : "=r"(t) :: "memory");
     return t;
+#elif defined(__riscv)
+    (void)mode;
+    uint32_t hi1 = 0, lo = 0, hi2 = 0;
+    do {
+        asm volatile("rdtimeh %0" : "=r"(hi1) :: "memory");
+        asm volatile("rdtime  %0" : "=r"(lo)  :: "memory");
+        asm volatile("rdtimeh %0" : "=r"(hi2) :: "memory");
+    } while (hi1 != hi2);
+    return (static_cast<uint64_t>(hi1) << 32) | lo;
 #elif defined(__powerpc64__)
     (void)mode;
     uint64_t tb = 0;
     asm volatile("mftb %0" : "=r"(tb) :: "memory");
     return tb;
 #elif defined(__powerpc__)
-    (void)mode;
+    if (mode == static_cast<uint32_t>(VdsoTscMode::kPpc601Rtc)) {
+        uint32_t s1 = 0, ns = 0, s2 = 0;
+        do {
+            asm volatile("mfspr %0, 4" : "=r"(s1) :: "memory");
+            asm volatile("mfspr %0, 5" : "=r"(ns) :: "memory");
+            asm volatile("mfspr %0, 4" : "=r"(s2) :: "memory");
+        } while (s1 != s2);
+        return static_cast<uint64_t>(s1) * 1000000000ULL + ns;
+    }
     uint32_t hi1 = 0, lo = 0, hi2 = 0;
     do {
         asm volatile("mftbu %0" : "=r"(hi1) :: "memory");

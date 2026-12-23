@@ -4,7 +4,7 @@
 
 #include "bt/core/smp.h"
 
-#include "net/wifi/crypto.h"
+#include "crypto/aes.h"
 
 namespace bt {
 
@@ -34,9 +34,7 @@ void smp_e_le(const uint8_t key_le[16], const uint8_t plain_le[16], uint8_t out_
     reverse16(key_be, key_le);
     reverse16(plain_be, plain_le);
 
-    net::wifi::Aes128Ctx ctx;
-    net::wifi::aes128_init(&ctx, key_be);
-    net::wifi::aes128_encrypt_block(&ctx, plain_be, out_be);
+    crypto::Aes128(key_be).encrypt(plain_be, out_be);
 
     reverse16(out_le, out_be);
 }
@@ -396,7 +394,7 @@ void SmpManager::on_smp_rx(uint16_t conn_handle, const uint8_t* data, size_t len
                static_cast<uint8_t>(le_.local_addr_type), le_.local_addr.b,
                static_cast<uint8_t>(le_.peer_addr_type), le_.peer_addr.b,
                expected);
-        if (!net::wifi::crypto_eq(expected, le_.sconfirm, 16)) {
+        if (!crypto::equal(expected, le_.sconfirm, 16)) {
             fail_le(0x04u /* Confirm Value Failed */, true);
             return;
         }

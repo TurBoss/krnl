@@ -51,11 +51,13 @@ inline constexpr uint8_t kBreak[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 inline constexpr uint8_t kBreak[] = {0x80, 0x00, 0x00, 0x00}; // call_pal 0x80 (bpt)
 #elif defined(__hppa__)
 inline constexpr uint8_t kBreak[] = {0x00, 0x00, 0x00, 0x00}; // break 0, 0
+#elif defined(__m68k__)
+inline constexpr uint8_t kBreak[] = {0x4E, 0x41};             // trap #1
 #endif
 
 #if defined(__x86_64__) || defined(__i386__)
 inline constexpr uint32_t kInsnAlign = 1;
-#elif defined(__riscv)
+#elif defined(__riscv) || defined(__m68k__)
 inline constexpr uint32_t kInsnAlign = 2;
 #elif defined(__ia64__)
 inline constexpr uint32_t kInsnAlign = 16;
@@ -84,6 +86,8 @@ struct Flow {
 inline uint32_t break_length([[maybe_unused]] const uint8_t* code) {
 #if defined(__x86_64__) || defined(__i386__)
     return code[0] == 0xCC ? 1u : 0u;
+#elif defined(__m68k__)
+    return code[0] == 0x4Eu && code[1] == 0x41u ? 2u : 0u;
 #elif defined(__riscv)
     if (code[0] == 0x02 && code[1] == 0x90) return 2;
     return code[0] == 0x73 && code[1] == 0 && code[2] == 0x10 && code[3] == 0 ? 4u : 0u;

@@ -234,6 +234,10 @@ constexpr uint16_t kPciVend3dlabs   = 0x3D3Du;
 constexpr uint16_t kPciVendHp       = 0x103Cu;
 constexpr uint16_t kPciDevHpVisfx   = 0x1008u; // HP VISUALIZE-FX5/FX10
 constexpr uint16_t kPciVendDec      = 0x1011u; // Digital Equipment Corporation
+constexpr uint16_t kPciDevDec21040  = 0x0002u; // DECchip 21040 Tulip
+constexpr uint16_t kPciDevDec21140  = 0x0009u; // DECchip 21140 FasterNet
+constexpr uint16_t kPciDevDec21041  = 0x0014u; // DECchip 21041 Tulip Pass 3
+constexpr uint16_t kPciDevDec21142  = 0x0019u; // DECchip 21142/21143 FasterNet
 constexpr uint16_t kPciDevAliM5455  = 0x5455u; // ALi / ULi M5455 AC'97 Audio Controller
 
 // IEEE 1394 OHCI FireWire Controller PCI Device IDs

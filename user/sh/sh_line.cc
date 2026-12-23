@@ -395,7 +395,7 @@ uint32_t parse_u32(const char* s) {
         if (fd >= 0) usr::close(ring, fd);
         status[n > 0 ? n : 0] = '\0';
         for (const char* q = status; *q; ++q) if (starts_with(q, " sw=")) return parse_u32(q + 4);
-        return 0u;
+        return uint32_t{0};
     };
     char got[64]{};
     bool ok = dfd >= 0 && !closed;

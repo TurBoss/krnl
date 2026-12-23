@@ -207,7 +207,7 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("bt-srv",    g_mod_bt_srv_start,    g_mod_bt_srv_end);
     add("uvc-srv",   g_mod_uvc_srv_start,   g_mod_uvc_srv_end);
     add("i2c-srv",   g_mod_i2c_srv_start,   g_mod_i2c_srv_end);
-#if !(defined(__sparc__) && !defined(__arch64__))
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(KRNL_COMPACT_BOOT_MODS)
     add("gpu-srv",   g_mod_gpu_srv_start,   g_mod_gpu_srv_end);
 #endif
     add("wm-srv",    g_mod_wm_srv_start,    g_mod_wm_srv_end);
@@ -216,12 +216,12 @@ inline uint32_t fill_boot_modules(BootModule* mods) {
     add("font8x8.psf",  g_mod_font8x8_start,  g_mod_font8x8_end);
     add("cursor.cur",   g_mod_cursor_cur_start, g_mod_cursor_cur_end);
     add("tri3d",        g_mod_tri3d_start,    g_mod_tri3d_end);
-#if !(defined(__sparc__) && !defined(__arch64__))
+#if !(defined(__sparc__) && !defined(__arch64__)) && !defined(__m68k__) && !defined(KRNL_COMPACT_BOOT_MODS)
     add("gldemo",       g_mod_gldemo_start,   g_mod_gldemo_end);
     add("vkdemo",       g_mod_vkdemo_start,   g_mod_vkdemo_end);
     add("glgears",      g_mod_glgears_start,  g_mod_glgears_end);
 #endif
-#if defined(__riscv)
+#if defined(__riscv) && __riscv_xlen == 64
     add("bench_rt",     g_mod_bench_rt_start, g_mod_bench_rt_end);
 #endif
 #if defined(__x86_64__) || defined(__i386__)

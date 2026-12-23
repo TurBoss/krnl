@@ -74,6 +74,10 @@ constexpr PciNicDriverEntry kPciNicDrivers[] = {
     {abi::kPciVendSun,     abi::kPciDevSunEri,          probe_sungem_pci},
     {abi::kPciVendSun,     abi::kPciDevSunGem,          probe_sungem_pci},
     {abi::kPciVendSun,     abi::kPciDevSunHme,          probe_sunhme_pci},
+    {abi::kPciVendDec,     abi::kPciDevDec21040,        probe_tulip_pci},
+    {abi::kPciVendDec,     abi::kPciDevDec21140,        probe_tulip_pci},
+    {abi::kPciVendDec,     abi::kPciDevDec21041,        probe_tulip_pci},
+    {abi::kPciVendDec,     abi::kPciDevDec21142,        probe_tulip_pci},
     {abi::kPciVendSgi,     abi::kPciDevSgiIoc3,         probe_ioc3_eth_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm5714,        probe_tg3_pci},
     {abi::kPciVendBroadcom, abi::kPciDevBcm5714S,       probe_tg3_pci},
@@ -206,6 +210,24 @@ struct Scan {
             }
             return true;
         }, abi::kPlatformBcmSdioWifi);
+        usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
+            if (!known(NicBus::kPlatform, i + 1u)) {
+                if (NicDev* nic = probe_amic_mace(ring, dev)) add(nic, NicBus::kPlatform, i + 1u);
+            }
+            return true;
+        }, abi::kPlatformPdmMace);
+        usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
+            if (!known(NicBus::kPlatform, i + 1u)) {
+                if (NicDev* nic = probe_next_mb8795(ring, dev)) add(nic, NicBus::kPlatform, i + 1u);
+            }
+            return true;
+        }, abi::kPlatformNextEnet);
+        usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
+            if (!known(NicBus::kPlatform, i + 1u)) {
+                if (NicDev* nic = probe_x68k_neptune(ring, dev)) add(nic, NicBus::kPlatform, i + 1u);
+            }
+            return true;
+        }, abi::kPlatformX68kNeptune);
     }
 
     // Drivers that run in a process of their own: /dev/ether0, /dev/ether1, ...

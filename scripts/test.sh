@@ -34,8 +34,8 @@ for arg in "$@"; do
     --smp) SMP=1 ;;
     --intel-pci) INTEL_PCI=1 ;;
     --limits) limits; exit 0 ;;
-    riscv64|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64) TARGETS+=("$arg") ONLY=1 ;;
-    *) echo "usage: $0 [--limits] [--intel-pci] [--smp] [riscv64|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64]..." >&2; exit 2 ;;
+    riscv64|riscv32|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64) TARGETS+=("$arg") ONLY=1 ;;
+    *) echo "usage: $0 [--limits] [--intel-pci] [--smp] [riscv64|riscv32|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64]..." >&2; exit 2 ;;
     esac
 done
 if [[ $INTEL_PCI == 1 ]]; then
@@ -44,7 +44,7 @@ if [[ $INTEL_PCI == 1 ]]; then
         make --no-print-directory ARCH="$arch" DISK_IMG=build/test-disk.img all > /dev/null
     done
 elif [[ $ONLY == 0 ]]; then
-    TARGETS=(riscv64 aarch64 x86 x86_64 ppc ppc64 sparc64 mips64)
+    TARGETS=(riscv64 riscv32 aarch64 x86 x86_64 ppc ppc64 sparc64 mips64)
 fi
 
 test_arch() {
@@ -215,7 +215,7 @@ test_arch() {
         fi
     done
 
-    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86_64" ]]; then
+    if [[ "${arch}" == "riscv64" || "${arch}" == "riscv32" || "${arch}" == "aarch64" || "${arch}" == "x86_64" ]]; then
         # Both CPUs now run the same scheduler. Check the boot-time IPI
         # test and actual user-mode activity on CPU 1 via /proc/perf.
         for pattern in \
@@ -230,7 +230,7 @@ test_arch() {
         done
     fi
 
-    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
+    if [[ "${arch}" == "riscv64" || "${arch}" == "riscv32" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" ]]; then
         if ! grep -Eq "\[sh\] Welcome to krnl planB ext2!" <<<"${out}"; then
             echo "FAIL (${arch}): missing sh cat /ext2/etc/motd output"
             echo "--- Full output ---"
@@ -318,7 +318,7 @@ test_arch() {
     fi
 
     # Verify the modified ext2 partition passes Linux e2fsck with zero errors on VirtIO-blk targets!
-    if [[ "${arch}" == "riscv64" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc" || "${arch}" == "ppc64" || "${arch}" == "sparc64" ]]; then
+    if [[ "${arch}" == "riscv64" || "${arch}" == "riscv32" || "${arch}" == "aarch64" || "${arch}" == "x86" || "${arch}" == "x86_64" || "${arch}" == "ppc" || "${arch}" == "ppc64" || "${arch}" == "sparc64" ]]; then
         dd if=build/test-disk.img of=build/test-ext2.img bs=512 skip=2048 status=none
         if ! /sbin/e2fsck -fn build/test-ext2.img >/dev/null 2>&1; then
             echo "FAIL (${arch}): host e2fsck reported errors on modified ext2 partition!"
@@ -334,7 +334,7 @@ for arch in "${TARGETS[@]}"; do
     test_arch "$arch"
     # A migrated boot service can fault even when the shell exits zero.
     # Repeat all checks on modern VirtIO in addition to the standalone SMP boot.
-    if [[ $SMP == 1 && ( $arch == riscv64 || $arch == aarch64 ) ]]; then
+    if [[ $SMP == 1 && ( $arch == riscv64 || $arch == riscv32 || $arch == aarch64 ) ]]; then
         test_arch "$arch" 4
     fi
 done

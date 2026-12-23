@@ -120,6 +120,69 @@ longjmp:
     csinc w0, w1, wzr, ne
     ret
 
+#elif defined(__riscv) && __riscv_xlen == 32
+
+setjmp:
+    sw ra, 0(a0)
+    sw sp, 4(a0)
+    sw s0, 8(a0)
+    sw s1, 12(a0)
+    sw s2, 16(a0)
+    sw s3, 20(a0)
+    sw s4, 24(a0)
+    sw s5, 28(a0)
+    sw s6, 32(a0)
+    sw s7, 36(a0)
+    sw s8, 40(a0)
+    sw s9, 44(a0)
+    sw s10, 48(a0)
+    sw s11, 52(a0)
+    fsd fs0, 56(a0)
+    fsd fs1, 64(a0)
+    fsd fs2, 72(a0)
+    fsd fs3, 80(a0)
+    fsd fs4, 88(a0)
+    fsd fs5, 96(a0)
+    fsd fs6, 104(a0)
+    fsd fs7, 112(a0)
+    fsd fs8, 120(a0)
+    fsd fs9, 128(a0)
+    fsd fs10, 136(a0)
+    fsd fs11, 144(a0)
+    li a0, 0
+    ret
+
+longjmp:
+    lw ra, 0(a0)
+    lw sp, 4(a0)
+    lw s0, 8(a0)
+    lw s1, 12(a0)
+    lw s2, 16(a0)
+    lw s3, 20(a0)
+    lw s4, 24(a0)
+    lw s5, 28(a0)
+    lw s6, 32(a0)
+    lw s7, 36(a0)
+    lw s8, 40(a0)
+    lw s9, 44(a0)
+    lw s10, 48(a0)
+    lw s11, 52(a0)
+    fld fs0, 56(a0)
+    fld fs1, 64(a0)
+    fld fs2, 72(a0)
+    fld fs3, 80(a0)
+    fld fs4, 88(a0)
+    fld fs5, 96(a0)
+    fld fs6, 104(a0)
+    fld fs7, 112(a0)
+    fld fs8, 120(a0)
+    fld fs9, 128(a0)
+    fld fs10, 136(a0)
+    fld fs11, 144(a0)
+    seqz a0, a1
+    add a0, a0, a1
+    ret
+
 #elif defined(__riscv)
 
 setjmp:
@@ -569,6 +632,34 @@ longjmp:
     ldi     1, %r28
 1:
     bv,n    %r0(%r2)
+
+#elif defined(__m68k__)
+
+setjmp:
+    move.l  4(%sp), %a0
+    movem.l %d2-%d7/%a2-%a6, (%a0)
+    move.l  %sp, 44(%a0)
+    move.l  (%sp), 48(%a0)
+    moveq   #0, %d0
+    rts
+
+longjmp:
+    move.l  4(%sp), %a0
+    move.l  8(%sp), %d0
+    bne.s   1f
+    moveq   #1, %d0
+1:
+    movem.l (%a0), %d2-%d7/%a2-%a6
+    move.l  44(%a0), %sp
+    move.l  48(%a0), (%sp)
+    rts
+
+.globl __m68k_read_tp
+.type __m68k_read_tp, @function
+__m68k_read_tp:
+    trap    #2
+    rts
+.size __m68k_read_tp, . - __m68k_read_tp
 
 #else
 #error "setjmp of this architecture"

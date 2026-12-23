@@ -9,8 +9,16 @@
 namespace fb::adreno::mmu {
 namespace {
 
+#if __SIZEOF_POINTER__ >= 8
 uint64_t ld(const uint64_t* e) { return abi::le64_to_cpu(__atomic_load_n(e, __ATOMIC_RELAXED)); }
 void st(uint64_t* e, uint64_t v) { __atomic_store_n(e, abi::cpu_to_le64(v), __ATOMIC_RELEASE); }
+#else
+uint64_t ld(const uint64_t* e) { return abi::le64_to_cpu(*reinterpret_cast<const volatile uint64_t*>(e)); }
+void st(uint64_t* e, uint64_t v) {
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    *reinterpret_cast<volatile uint64_t*>(e) = abi::cpu_to_le64(v);
+}
+#endif
 bool is_table(uint64_t d, uint32_t level) { return (d & 3u) == 3u && level < 3; }
 uint64_t level_bytes(uint32_t level) { return 1ull << (39 - 9 * level); }
 

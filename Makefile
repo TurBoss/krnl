@@ -40,6 +40,21 @@ ifeq ($(ARCH),riscv64)
                  -device virtio-blk-device,drive=hd0 \
                  -netdev $(QEMU_USER_NET) \
                  -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
+else ifeq ($(ARCH),riscv32)
+  PLATFORM    ?= qemu-virt
+  TRIPLE      := riscv32-unknown-none-elf
+  USER_TRIPLE := riscv32-unknown-none-elf
+  ARCHFLAGS       := -march=rv32imac -mabi=ilp32 -mcmodel=medany
+  USER_AFLAGS     := -march=rv32imafdc -mabi=ilp32d -mcmodel=medany
+  USER_PIE_AFLAGS := -march=rv32imafdc -mabi=ilp32d -mcmodel=medany
+  USER_LD     := user/user32.ld
+  QEMU        := qemu-system-riscv32
+  QEMUFLAGS   := -machine virt -smp $(VIRT_CPUS) -nographic -bios default -m 128M \
+                 -global virtio-mmio.force-legacy=false \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
+                 -device virtio-blk-device,drive=hd0 \
+                 -netdev $(QEMU_USER_NET) \
+                 -device virtio-net-device,netdev=net0,mac=52:54:00:12:34:56
 else ifeq ($(ARCH),aarch64)
   PLATFORM    ?= qemu-virt
   TRIPLE      := aarch64-unknown-none-elf
@@ -141,17 +156,31 @@ else ifeq ($(ARCH),ppc)
   PLATFORM    ?= mac99
   TRIPLE      := powerpc-unknown-none-elf
   USER_TRIPLE := powerpc-unknown-none-elf
-  ARCHFLAGS       := -mcpu=7400 -msoft-float -mbig-endian
-  USER_AFLAGS     := -mcpu=7400 -mno-altivec -mbig-endian
-  USER_PIE_AFLAGS := -mcpu=7400 -mno-altivec -mbig-endian
+  ARCHFLAGS       := -mcpu=603 -msoft-float -mbig-endian
+  USER_AFLAGS     := -mcpu=603 -mno-altivec -mbig-endian
+  USER_PIE_AFLAGS := -mcpu=603 -mno-altivec -mbig-endian
   USER_LD     := user/user32.ld
   RIVR_TARGET := ppc-krnl
   QEMU        := qemu-system-ppc
-  QEMUFLAGS   := -machine mac99 -nographic -m 128M \
+  ifeq ($(PLATFORM),chrp)
+    QEMUFLAGS := -machine pegasos2 -nographic -m 128M \
                  -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
                  -device virtio-blk-pci,drive=hd0,disable-modern=on \
                  -netdev $(QEMU_USER_NET) \
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
+  else ifeq ($(PLATFORM),prep)
+    HAL_PLATFORM_FLAGS += -DKRNL_COMPACT_BOOT_MODS
+    QEMUFLAGS := -machine 40p -nographic -no-reboot -m 128M
+  else ifeq ($(PLATFORM),nubus)
+    HAL_PLATFORM_FLAGS += -DKRNL_COMPACT_BOOT_MODS
+    QEMUFLAGS := -machine g3beige -nographic -m 128M
+  else
+    QEMUFLAGS := -machine mac99 -nographic -m 128M \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
+                 -device virtio-blk-pci,drive=hd0,disable-modern=on \
+                 -netdev $(QEMU_USER_NET) \
+                 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
+  endif
 else ifeq ($(ARCH),sparc64)
   PLATFORM    ?= sun4u
   TRIPLE      := sparc64-unknown-none-elf
@@ -275,8 +304,26 @@ else ifeq ($(ARCH),hppa)
   QEMU        := qemu-system-hppa
   QEMUFLAGS   := -machine B160L -nographic -m 256M \
                  -drive file=$(DISK_IMG),if=scsi,format=raw
+else ifeq ($(ARCH),m68k)
+  PLATFORM    ?= next
+  M68K_PREFIX ?= /home/ai/src/m68k/toolchain/bin/m68k-elf-
+  M68K_LIBGCC ?= $(dir $(M68K_PREFIX))../lib/gcc/m68k-elf/16.2.0/libgcc.a
+  CXX         := $(M68K_PREFIX)g++
+  AS          := $(M68K_PREFIX)gcc
+  LD          := $(M68K_PREFIX)ld
+  AR          := $(M68K_PREFIX)ar
+  OBJCOPY     := $(M68K_PREFIX)objcopy
+  BOOT_STRIP  := $(M68K_PREFIX)strip
+  TRIPLE      := m68k-unknown-none-elf
+  USER_TRIPLE := m68k-unknown-none-elf
+  ARCHFLAGS       := -mcpu=68030 -msoft-float -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_AFLAGS     := -mcpu=68030 -msoft-float -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_PIE_AFLAGS := -mcpu=68030 -msoft-float -fno-stack-protector -fno-common -Wno-stringop-overflow -Wno-array-bounds -Wno-restrict -Wno-address-of-packed-member -Wno-error
+  USER_LD     := user/user32.ld
+  QEMU        := qemu-system-m68k
+  QEMUFLAGS   := -machine next-cube -nographic -m 64M
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64, ia64, alpha, hppa)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, riscv32, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64, ia64, alpha, hppa, m68k)
 endif
 
 KERN_DIR := build/$(ARCH)/kern
@@ -312,6 +359,9 @@ HAL_PLATFORM_FLAGS := -DKRNL_RK3326_R36S
 endif
 ifeq ($(ARCH),aarch64)
 KRNL_BASE := $(if $(filter raspi4b rk3326-r36s,$(PLATFORM)),0x00080000,0x40200000)
+endif
+ifeq ($(ARCH),riscv32)
+KRNL_BASE := 0x80400000
 endif
 ifeq ($(ARCH),riscv64)
 # The boards share the HAL and add a board.cc
@@ -431,7 +481,7 @@ USER_PIC_CXXFLAGS := \
 	-ffunction-sections \
 	-fdata-sections
 
-ifneq ($(filter ia64 alpha hppa,$(ARCH)),)
+ifneq ($(filter ia64 alpha hppa m68k,$(ARCH)),)
 # GCC cross-compiler does not accept Clang's --target or -fno-c++-static-destructors.
 COMMON_FLAGS      := $(filter-out --target=%,$(COMMON_FLAGS))
 CXXFLAGS          := $(filter-out --target=% -fno-c++-static-destructors,$(CXXFLAGS)) -Wno-error
@@ -468,7 +518,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/sched.o \
 	$(KERN_DIR)/main.o
 
-ifneq ($(filter x86 ppc arm sparc ia64 hppa,$(ARCH)),)
+ifneq ($(filter x86 ppc arm sparc ia64 hppa m68k riscv32,$(ARCH)),)
 KERN_OBJS += $(KERN_DIR)/div64.o
 endif
 
@@ -544,8 +594,8 @@ ifneq ($(RIVR_SHELL),)
 USER_ELFS += $(USER_DIR)/ext2_ls.elf $(USER_DIR)/ext2_cat.elf
 endif
 
-ifeq ($(ARCH),sparc)
-# SPARC32 sun4m omits PCI 3D GPU modules from the compact boot image.
+ifneq ($(filter sparc m68k ppc:nubus ppc:prep,$(ARCH) $(ARCH):$(PLATFORM)),)
+# SPARC32 sun4m, m68k, NuBus PowerMac, and PReP omit PCI 3D GPU modules from the compact boot image.
 USER_ELFS := $(filter-out $(USER_DIR)/gpu-srv.elf $(USER_DIR)/gldemo.elf $(USER_DIR)/glgears.elf $(USER_DIR)/vkdemo.elf,$(USER_ELFS))
 endif
 
@@ -702,6 +752,10 @@ HAL_OBJS := \
 	$(BUILD_DIR)/hal/boot_mods.o \
 	$(BUILD_DIR)/hal/hal.o
 
+ifeq ($(ARCH),riscv32)
+LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
+endif
+
 ifeq ($(ARCH),riscv64)
 LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
 HAL_OBJS += $(BUILD_DIR)/hal/board.o
@@ -723,6 +777,18 @@ all: $(TARGET) $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 
 $(TARGET): $(HAL_OBJS) $(KERN_LIB) $(HAL_DIR)/linker.ld
 	$(LD) $(LDFLAGS) -o $@ $(HAL_OBJS) $(KERN_LIB)
+
+ifeq ($(ARCH)-$(PLATFORM),ppc-prep)
+$(BUILD_DIR)/mkprep: $(HAL_DIR)/mkprep.c
+	@mkdir -p $(dir $@)
+	cc -O2 -Wall -Wextra $< -o $@
+
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	llvm-objcopy -O binary $< $@
+
+$(BUILD_DIR)/krnl.prep: $(BUILD_DIR)/krnl.bin $(BUILD_DIR)/mkprep
+	$(BUILD_DIR)/mkprep $< $@
+endif
 
 ifeq ($(ARCH),ia64)
 $(BUILD_DIR)/krnl.bin: $(TARGET)
@@ -849,6 +915,33 @@ $(BUILD_DIR)/hal/bzimage_setup.bin: $(HAL_DIR)/bzimage_setup.S
 $(BUILD_DIR)/krnl.bzImage: $(BUILD_DIR)/hal/bzimage_setup.bin $(TARGET)
 	llvm-objcopy -O binary $(TARGET) $(BUILD_DIR)/krnl.bin
 	python3 -c 'import struct,sys; s=bytearray(open(sys.argv[1],"rb").read()); k=open(sys.argv[2],"rb").read(); e=open(sys.argv[3],"rb").read(); entry=struct.unpack_from("<I",e,24)[0]; struct.pack_into("<I",s,0x1F4,(len(k)+15)//16); struct.pack_into("<I",s,0x214,entry); open(sys.argv[4],"wb").write(s+k)' $(BUILD_DIR)/hal/bzimage_setup.bin $(BUILD_DIR)/krnl.bin $(TARGET) $@
+endif
+
+ifeq ($(ARCH):$(PLATFORM),m68k:x68030)
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	$(OBJCOPY) -O binary $< $@
+endif
+
+ifeq ($(ARCH):$(PLATFORM),m68k:next)
+all: $(BUILD_DIR)/nextboot $(BUILD_DIR)/next-disk.img
+
+$(BUILD_DIR)/mkaout: hal/m68k/next/boot/mkaout.c
+	@mkdir -p $(dir $@)
+	cc -O2 -Wall -Wextra -o $@ $<
+
+$(BUILD_DIR)/mkbootdisk: hal/m68k/next/boot/mkbootdisk.c
+	@mkdir -p $(dir $@)
+	cc -O2 -Wall -Wextra -o $@ $<
+
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	$(OBJCOPY) -O binary $< $@
+
+$(BUILD_DIR)/nextboot: $(BUILD_DIR)/krnl.bin $(BUILD_DIR)/mkaout
+	$(BUILD_DIR)/mkaout $(BUILD_DIR)/krnl.bin 0x04010000 $@
+
+$(BUILD_DIR)/next-disk.img: $(BUILD_DIR)/nextboot $(BUILD_DIR)/mkbootdisk
+	truncate -s 32M $@
+	$(BUILD_DIR)/mkbootdisk $@ $(BUILD_DIR)/nextboot
 endif
 
 $(BUILD_DIR)/hal/start.o: $(HAL_DIR)/start.S
@@ -982,7 +1075,7 @@ $(LIBC_LIB): $(USER_DIR)/libusr_context.o
 
 $(USER_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
-	$(CXX) $(if $(filter ia64 alpha hppa,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
+	$(CXX) $(if $(filter ia64 alpha hppa m68k,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
 
 ifeq ($(ARCH),alpha)
 LIBUSR_OBJS += $(USER_DIR)/libusr_div_alpha.o
@@ -1020,7 +1113,25 @@ $(KERN_DIR)/hppa_atomic.o: user/libusr/hppa_atomic.cc
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 endif
 
-ifneq ($(filter x86 ppc arm sparc ia64 hppa,$(ARCH)),)
+ifeq ($(ARCH),m68k)
+LIBUSR_OBJS += $(USER_DIR)/libusr_m68k_atomic.o $(USER_DIR)/libusr_m68k_fp.o
+$(LIBC_LIB): $(USER_DIR)/libusr_m68k_atomic.o $(USER_DIR)/libusr_m68k_fp.o
+KERN_OBJS += $(KERN_DIR)/m68k_atomic.o
+
+$(USER_DIR)/libusr_m68k_fp.o:
+	@mkdir -p $(dir $@) $(USER_DIR)/m68k_fp_tmp
+	cd $(USER_DIR)/m68k_fp_tmp && $(AR) x $(M68K_LIBGCC) _double.o _float.o _floatex.o fpgnulib.o xfgnulib.o _eqdf2.o _nedf2.o _gtdf2.o _gedf2.o _ltdf2.o _ledf2.o _eqsf2.o _nesf2.o _gtsf2.o _gesf2.o _ltsf2.o _lesf2.o _fixunssfsi.o _fixunsdfsi.o _fixsfdi.o _fixdfdi.o _fixunssfdi.o _fixunsdfdi.o _floatdisf.o _floatdidf.o _floatundisf.o _floatundidf.o _powisf2.o _powidf2.o && $(LD) -r -o ../libusr_m68k_fp.o *.o
+
+$(USER_DIR)/libusr_m68k_atomic.o: user/libusr/m68k_atomic.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -c $< -o $@
+
+$(KERN_DIR)/m68k_atomic.o: user/libusr/m68k_atomic.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+endif
+
+ifneq ($(filter x86 ppc arm sparc ia64 hppa m68k riscv32,$(ARCH)),)
 LIBUSR_OBJS += $(USER_DIR)/libusr_div64.o
 $(LIBC_LIB): $(USER_DIR)/libusr_div64.o
 
@@ -1038,7 +1149,7 @@ $(USER_DIR)/libusr_arm_aeabi.o: user/libusr/arm_aeabi.S
 	$(CXX) $(if $(filter ia64,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
 endif
 
-ifneq ($(filter ppc arm sparc,$(ARCH)),)
+ifneq ($(filter ppc arm sparc riscv32,$(ARCH)),)
 LIBUSR_OBJS += $(USER_DIR)/libusr_ppc_float.o
 $(LIBC_LIB): $(USER_DIR)/libusr_ppc_float.o
 
@@ -1053,6 +1164,12 @@ endif
 ifeq ($(ARCH),hppa)
 LIBC_PIC_OBJS += $(USER_DIR)/libusr_milli_hppa.o $(PIC_DIR)/libusr_hppa_atomic.o
 $(PIC_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
+endif
+ifeq ($(ARCH),m68k)
+LIBC_PIC_OBJS += $(USER_DIR)/libusr_m68k_fp.o $(PIC_DIR)/libusr_m68k_atomic.o
+$(PIC_DIR)/libusr_m68k_atomic.o: user/libusr/m68k_atomic.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 endif
@@ -1224,10 +1341,14 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_sdhci.o \
 	$(USER_DIR)/blk_dw_mmc.o \
 	$(USER_DIR)/blk_pata.o \
+	$(USER_DIR)/blk_f108_ata.o \
 	$(USER_DIR)/blk_floppy.o \
 	$(USER_DIR)/scsi_core.o \
 	$(USER_DIR)/scsi_virtio.o \
 	$(USER_DIR)/scsi_esp.o \
+	$(USER_DIR)/scsi_nubus_esp.o \
+	$(USER_DIR)/scsi_ncr5380.o \
+	$(USER_DIR)/scsi_x68k_spc.o \
 	$(USER_DIR)/scsi_lsi.o \
 	$(USER_DIR)/scsi_mptsas.o \
 	$(USER_DIR)/scsi_aic7xxx.o \
@@ -1284,6 +1405,10 @@ $(USER_DIR)/blk_pata.o: blk/drivers/pata/driver.cc blk/scsi/scsi.h $(BLK_DRV_H) 
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
+$(USER_DIR)/blk_f108_ata.o: blk/drivers/f108-ata/driver.cc blk/scsi/scsi.h $(BLK_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
 $(USER_DIR)/blk_floppy.o: blk/drivers/floppy/driver.cc $(BLK_DRV_H) user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
@@ -1317,6 +1442,18 @@ $(USER_DIR)/scsi_virtio.o: blk/scsi/virtio_scsi.cc blk/scsi/scsi.h $(BLK_DRV_H) 
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
 $(USER_DIR)/scsi_esp.o: blk/scsi/esp.cc blk/scsi/scsi.h $(BLK_DRV_H) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/scsi_nubus_esp.o: blk/scsi/nubus_esp.cc blk/scsi/scsi.h $(BLK_DRV_H) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/scsi_ncr5380.o: blk/scsi/ncr5380.cc blk/scsi/scsi.h $(BLK_DRV_H) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/scsi_x68k_spc.o: blk/scsi/x68k_spc.cc blk/scsi/scsi.h $(BLK_DRV_H) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -1361,7 +1498,7 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h user/common/mem.
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o $(BLK_DRV_OBJS) $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme ioc3-eth tg3 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune ioc3-eth tg3 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 NET_DRV_OBJS := $(USER_DIR)/net_nic.o $(USER_DIR)/net_probe.o $(USER_DIR)/net_usb-net.o $(NET_WIFI_OBJS) $(NET_DRVS:%=$(USER_DIR)/net_%.o) $(USB_CLIENT_OBJS)
@@ -1369,7 +1506,7 @@ NET_HDRS := net/drivers/nic.h net/drivers/usb-net.h $(NET_WIFI_HDRS) $(USB_HDRS)
 	user/common/klog.h \
 	user/common/mem.h user/common/vec.h include/usr/usr.h $(ABI_HDRS) $(wildcard include/crypto/*.h)
 
-$(USER_DIR)/net_wifi_crypto.o: net/wifi/crypto.cc net/wifi/crypto.h include/abi/vdso.h
+$(USER_DIR)/net_wifi_crypto.o: net/wifi/crypto.cc net/wifi/crypto.h $(ABI_HDRS) $(wildcard include/crypto/*.h)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Inet -c $< -o $@
 
@@ -1601,9 +1738,9 @@ $(USER_DIR)/nc.elf: user/nc/main.cc $(LIBC_LIB) $(USER_LD)
 
 $(USER_DIR)/pietest.elf: tests/pietest/main.cc user/common/file_position.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld $(USER_LD) $(USER_LIB)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64 alpha hppa,$(ARCH)),)
+ifneq ($(filter sparc sparc64 alpha hppa m68k,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
-	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc alpha hppa,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(if $(filter sparc alpha hppa m68k,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c tests/pietest/main.cc -o $(USER_DIR)/pietest.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/pietest.o $(USER_LIB)
@@ -1622,12 +1759,15 @@ endif
 ifeq ($(ARCH),hppa)
 LDSO_EXTRA := $(USER_DIR)/libusr_milli_hppa.o $(USER_DIR)/libusr_hppa_atomic.o
 endif
+ifeq ($(ARCH),m68k)
+LDSO_EXTRA := $(USER_DIR)/libusr_m68k_atomic.o $(USER_DIR)/libusr_m68k_fp.o
+endif
 
 $(USER_DIR)/ld.so.elf: user/ldso/main.cc include/abi/dyn.h user/common/ring_client.h $(ABI_HDRS) user/user_pie.ld user/user_pie_ia64.ld $(USER_LD) $(LDSO_EXTRA) $(USER_LIB)
 	@mkdir -p $(dir $@)
-ifneq ($(filter sparc sparc64 alpha hppa,$(ARCH)),)
+ifneq ($(filter sparc sparc64 alpha hppa m68k,$(ARCH)),)
 	$(CXX) $(USER_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
-	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc alpha hppa,$(ARCH)),$(USER_LIB))
+	$(LD) -T $(USER_LD) -z max-page-size=$(if $(filter sparc64 alpha,$(ARCH)),8192,4096) --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(if $(filter sparc alpha hppa m68k,$(ARCH)),$(USER_LIB))
 else ifeq ($(ARCH),ia64)
 	$(CXX) $(USER_PIE_CXXFLAGS) -c user/ldso/main.cc -o $(USER_DIR)/ldso.o
 	$(LD) -pie -T user/user_pie_ia64.ld -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ldso.o $(USER_LIB)
@@ -1640,13 +1780,13 @@ endif
 PIC_DIR := $(USER_DIR)/pic
 LIBC_PIC_SRCS := libc fltconv stdlib_ext math math_c99 fenv softquad scanf posix_ext calendar socket posix_std pthread
 LIBC_PIC_OBJS := $(patsubst %,$(PIC_DIR)/libc_%.o,$(LIBC_PIC_SRCS)) $(PIC_DIR)/libusr_alloc.o $(PIC_DIR)/libusr_context.o
-ifneq ($(filter x86 ppc arm sparc ia64 hppa,$(ARCH)),)
+ifneq ($(filter x86 ppc arm sparc ia64 hppa m68k riscv32,$(ARCH)),)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_div64.o
 endif
 ifeq ($(ARCH),arm)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_arm_aeabi.o
 endif
-ifneq ($(filter ppc arm sparc,$(ARCH)),)
+ifneq ($(filter ppc arm sparc riscv32,$(ARCH)),)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_ppc_float.o
 endif
 ifeq ($(ARCH),alpha)
@@ -1655,6 +1795,12 @@ endif
 ifeq ($(ARCH),hppa)
 LIBC_PIC_OBJS += $(USER_DIR)/libusr_milli_hppa.o $(PIC_DIR)/libusr_hppa_atomic.o
 $(PIC_DIR)/libusr_hppa_atomic.o: user/libusr/hppa_atomic.cc
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
+endif
+ifeq ($(ARCH),m68k)
+LIBC_PIC_OBJS += $(USER_DIR)/libusr_m68k_fp.o $(PIC_DIR)/libusr_m68k_atomic.o
+$(PIC_DIR)/libusr_m68k_atomic.o: user/libusr/m68k_atomic.cc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -c $< -o $@
 endif
@@ -1680,7 +1826,7 @@ $(PIC_DIR)/libusr_alloc.o: user/libusr/alloc.cc user/common/tlsf.h user/common/s
 
 $(PIC_DIR)/libusr_context.o: user/libusr/context.S
 	@mkdir -p $(dir $@)
-	$(CXX) $(if $(filter ia64 alpha hppa,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
+	$(CXX) $(if $(filter ia64 alpha hppa m68k,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_PIE_AFLAGS) -fPIC -c $< -o $@
 
 $(PIC_DIR)/libusr_div64.o: user/libusr/div64.cc
 	@mkdir -p $(dir $@)
@@ -2070,7 +2216,7 @@ $(USER_DIR)/btrfs-srv.elf: fs/btrfs-srv/main.cc fs/btrfs-srv/btrfs.h user/common
 	$(CXX) $(USER_CXXFLAGS) -c fs/btrfs-srv/main.cc -o $(USER_DIR)/btrfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/btrfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/smb-srv.elf: fs/smb-srv/main.cc user/common/mount_args.h user/common/open_files.h user/common/vec.h user/common/klog.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/smb-srv.elf: fs/smb-srv/main.cc $(wildcard include/crypto/*.h) user/common/mount_args.h user/common/open_files.h user/common/vec.h user/common/klog.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c fs/smb-srv/main.cc -o $(USER_DIR)/smb-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/smb-srv.o $(USER_LIB)
@@ -2244,8 +2390,7 @@ BT_HDRS := \
 	bt/profiles/a2dp.h \
 	bt/drivers/btmtk.h \
 	bt/drivers/usb_hci.h \
-	bt/drivers/uart_hci.h \
-	net/wifi/crypto.h
+	bt/drivers/uart_hci.h
 
 BT_CORE_OBJS := \
 	$(USER_DIR)/bt_hci.o \
@@ -2264,16 +2409,15 @@ BT_DRV_OBJS := \
 	$(USER_DIR)/bt_btmtk.o \
 	$(USER_DIR)/bt_usb_hci.o \
 	$(USER_DIR)/bt_uart_hci.o \
-	$(USB_CLIENT_OBJS) \
-	$(USER_DIR)/net_wifi_crypto.o
+	$(USB_CLIENT_OBJS)
 
 $(filter-out $(USER_DIR)/bt_smp.o,$(BT_CORE_OBJS)): $(USER_DIR)/bt_%.o: bt/core/%.cc $(BT_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -I. -Inet -c $< -o $@
 
-$(USER_DIR)/bt_smp.o: bt/core/smp.cc $(BT_HDRS)
+$(USER_DIR)/bt_smp.o: bt/core/smp.cc $(BT_HDRS) $(ABI_HDRS) $(wildcard include/crypto/*.h)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Wno-unused-function -I. -Inet -c $< -o $@
+	$(CXX) $(USER_CXXFLAGS) -Wno-unused-function -I. -c $< -o $@
 
 $(BT_PROFILE_OBJS): $(USER_DIR)/bt_%.o: bt/profiles/%.cc $(BT_HDRS)
 	@mkdir -p $(dir $@)
@@ -2315,7 +2459,7 @@ else ifeq ($(ARCH),aarch64)
 else ifeq ($(ARCH),arm)
   RIVR_JIT_BACKEND := arm32
   RIVR_JIT_DEFINE  := RIVR_BACKEND_ARM32
-else ifeq ($(ARCH),riscv64)
+else ifneq ($(filter riscv64 riscv32,$(ARCH)),)
   RIVR_JIT_BACKEND := riscv
   RIVR_JIT_DEFINE  := RIVR_BACKEND_RISCV
 else ifneq ($(filter ppc ppc64 ppc64le,$(ARCH)),)
@@ -2512,6 +2656,9 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_bcm_vc4.o \
 	$(BCM_V3D_OBJS) \
 	$(SUN_FFB_OBJS) \
+	$(USER_DIR)/fb_nubus_fb.o \
+	$(USER_DIR)/fb_next_fb.o \
+	$(USER_DIR)/fb_x68k_fb.o \
 	$(USER_DIR)/fb_sunxi_de2.o \
 	$(USER_DIR)/fb_rk_vop.o \
 	$(USER_DIR)/fb_mali400.o \
@@ -2801,6 +2948,18 @@ $(USER_DIR)/fb_sun_ffb_%.o: gpu/drivers/sun-ffb/%.cc $(SUN_FFB_HDRS)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_sunxi_de2.o: gpu/drivers/sunxi-de2/driver.cc $(FB_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_nubus_fb.o: gpu/drivers/nubus-fb/driver.cc $(FB_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_next_fb.o: gpu/drivers/next-fb/driver.cc $(FB_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_x68k_fb.o: gpu/drivers/x68k-fb/driver.cc $(FB_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
@@ -3530,11 +3689,17 @@ $(USER_DIR)/boot/%.elf: $(USER_DIR)/%.elf
 
 $(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(BOOT_ELFS) assets/font8x16.psf assets/font8x8.psf $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) $(RIVR_SHELL_FLAGS) -I$(USER_DIR)/boot -I$(USER_DIR) -Iassets -c $< -o $@
+	$(AS) $(ASFLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -I$(USER_DIR)/boot -I$(USER_DIR) -Iassets -Wa,-I$(USER_DIR)/boot -Wa,-I$(USER_DIR) -Wa,-Iassets -c $< -o $@
 
+ifeq ($(ARCH),m68k)
+$(BUILD_DIR)/hal/trap.o: hal/m68k/common/trap.S
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) -c $< -o $@
+else
 $(BUILD_DIR)/hal/trap.o: $(HAL_DIR)/trap.S
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -c $< -o $@
+endif
 
 # Rewritten only when the version or source revision changes, so the objects that print it are rebuilt then
 KRNL_REV_STAMP := $(BUILD_DIR)/krnl_rev
