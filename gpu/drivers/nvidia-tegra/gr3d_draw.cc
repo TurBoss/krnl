@@ -17,6 +17,9 @@ namespace P = gpu::pipe;
 namespace S = gpu::shader;
 using abi::PipeFmt;
 using abi::PipePrim;
+using fallback::line_prim;
+using fallback::outlines;
+using fallback::tri_prim;
 
 Gr3d g_gr3d;
 
@@ -63,12 +66,6 @@ bool stencil_writes(const P::Stencil& s) {
     return s.writemask && (s.fail != O::kKeep || s.zfail != O::kKeep || s.zpass != O::kKeep);
 }
 
-bool tri_prim(PipePrim p) {
-    return p == PipePrim::kTriangles || p == PipePrim::kTriangleStrip || p == PipePrim::kTriangleFan ||
-           p == PipePrim::kQuads || p == PipePrim::kQuadStrip || p == PipePrim::kPolygon;
-}
-bool line_prim(PipePrim p) { return p == PipePrim::kLines || p == PipePrim::kLineLoop || p == PipePrim::kLineStrip; }
-
 // Fill mode of the drawn faces: -1 when front and back differ (grate_draw.c unfilled_mode)
 int unfilled_mode(const P::Raster& rs) {
     if (rs.cull == abi::PipeCull::kBack) return static_cast<int>(rs.poly_front);
@@ -94,46 +91,6 @@ struct Source {
     uint32_t at(uint32_t i) const { return size ? read_index(idx, size, i) : first + i; }
     bool is_restart(uint32_t i) const { return size && restart && read_index(idx, size, i) == restart_index; }
 };
-
-// Primitives of a segment as outlines (vertex positions in the draw) with the position of the provoking vertex;
-// the outline keeps the orientation of the primitive (GL 2.1 2.6.1, ARB_provoking_vertex table 2.11a)
-template <class F> void outlines(PipePrim p, uint32_t s0, uint32_t n, bool last, F&& f) {
-    uint32_t o[4];
-    switch (p) {
-    case PipePrim::kPoints:
-        for (uint32_t i = 0; i < n; ++i) o[0] = s0 + i, f(o, 1u, 0u);
-        break;
-    case PipePrim::kLines:
-        for (uint32_t i = 0; i + 1u < n; i += 2) o[0] = s0 + i, o[1] = s0 + i + 1u, f(o, 2u, last ? 1u : 0u);
-        break;
-    case PipePrim::kLineStrip: case PipePrim::kLineLoop:
-        for (uint32_t i = 0; i + 1u < n; ++i) o[0] = s0 + i, o[1] = s0 + i + 1u, f(o, 2u, last ? 1u : 0u);
-        if (p == PipePrim::kLineLoop && n > 2) o[0] = s0 + n - 1u, o[1] = s0, f(o, 2u, last ? 1u : 0u);
-        break;
-    case PipePrim::kTriangles:
-        for (uint32_t i = 0; i + 2u < n; i += 3) o[0] = s0 + i, o[1] = s0 + i + 1u, o[2] = s0 + i + 2u, f(o, 3u, last ? 2u : 0u);
-        break;
-    case PipePrim::kTriangleStrip:
-        for (uint32_t i = 0; i + 2u < n; ++i) {
-            const bool odd = i & 1u;
-            o[0] = s0 + i + (odd ? 1u : 0u), o[1] = s0 + i + (odd ? 0u : 1u), o[2] = s0 + i + 2u;
-            f(o, 3u, last ? 2u : odd ? 1u : 0u);
-        }
-        break;
-    case PipePrim::kTriangleFan:
-        for (uint32_t i = 1; i + 1u < n; ++i) o[0] = s0, o[1] = s0 + i, o[2] = s0 + i + 1u, f(o, 3u, last ? 2u : 1u);
-        break;
-    case PipePrim::kQuads:
-        for (uint32_t i = 0; i + 3u < n; i += 4)
-            o[0] = s0 + i, o[1] = s0 + i + 1u, o[2] = s0 + i + 2u, o[3] = s0 + i + 3u, f(o, 4u, last ? 3u : 0u);
-        break;
-    case PipePrim::kQuadStrip:
-        for (uint32_t i = 0; i + 3u < n; i += 2)
-            o[0] = s0 + i, o[1] = s0 + i + 1u, o[2] = s0 + i + 3u, o[3] = s0 + i + 2u, f(o, 4u, last ? 2u : 0u);
-        break;
-    default: break;
-    }
-}
 
 // Converted draw: a list of points, lines or triangles in indices relative to `base`
 struct Converted {

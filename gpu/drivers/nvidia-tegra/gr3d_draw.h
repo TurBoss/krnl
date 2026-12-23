@@ -5,6 +5,7 @@
 #pragma once
 
 #include "drivers/fb_drv.h"
+#include "drivers/nvidia-tegra/fallback_geom.h"
 #include "drivers/nvidia-tegra/gr2d.h"
 #include "drivers/nvidia-tegra/gr3d_prog.h"
 #include "drivers/nvidia-tegra/gr3d_tex.h"
