@@ -24,6 +24,7 @@
 #include "drivers/qcom-adreno/mem.h"
 #include "drivers/qcom-adreno/prog.h"
 #include "drivers/qcom-adreno/surf.h"
+#include "drivers/qcom-adreno/queue.h"
 #include "drivers/qcom-adreno/desc.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
@@ -2576,6 +2577,71 @@ static void test_surf() {
     CHECK(!surf::planes(surf::shape(t), p));
 }
 
+static void test_queue() {
+    GpuRig rig;
+    Model& m = rig.m;
+    const ChipInfo& chip = *find_chip(0x43050a01);
+    {
+        Gpu g(chip, m.p);
+        CHECK(g.init() && g.start());
+        Context ctx;
+        CHECK(g.create_context(ctx));
+        Queue q;
+        CHECK(q.init(g, ctx, true));
+        CHECK_EQ(q.fence(), 0u);
+        CHECK(q.wait_idle(10));
+        q.cmd().reg(0x8e00, 0x55);
+        const uint64_t t1 = q.fence();
+        CHECK_EQ(t1, 1u);
+        CHECK(q.passed(t1));
+        CHECK_EQ(m.gpu[0x8e00], 0x55u);
+        CHECK(q.empty());
+        // Work held by WAIT_REG_MEM: its chunk stays in use, scratch moves to a new one
+        uint64_t va = 0;
+        uint8_t* cpu = nullptr;
+        CHECK(q.scratch(Queue::kChunkBytes - 4096, 64, va, cpu));
+        q.cmd().pkt(pm4::kWaitRegMem, 6);
+        for (uint32_t w : {uint32_t(pm4::kWaitEq), 0x8e01u, 0u, 1u, 1u, 0u}) q.cmd().put(w);
+        q.cmd().reg(0x8e02, 0x66);
+        const uint64_t t2 = q.fence();
+        CHECK_EQ(t2, 2u);
+        CHECK(!q.passed(t2) && q.passed(t1));
+        CHECK_EQ(m.gpu[0x8e02], 0u);
+        const uint32_t n = q.chunks();
+        CHECK(q.scratch(Queue::kChunkBytes / 2, 64, va, cpu));
+        CHECK_EQ(q.chunks(), n + 1);
+        // Another context's submission in between: tokens stay monotonic
+        Context other;
+        CHECK(g.create_context(other));
+        m.gpu[0x8e01] = 1;
+        q.cmd().reg(0x8e03, 0x77);
+        const uint64_t t3 = q.fence();
+        CHECK_EQ(t3, 3u);
+        CHECK(q.passed(t2) && q.passed(t3));
+        CHECK_EQ(m.gpu[0x8e02], 0x66u);
+        CHECK_EQ(m.gpu[0x8e03], 0x77u);
+        CHECK(q.wait_idle(10));
+        // Retired chunks are reused
+        const uint32_t n2 = q.chunks();
+        for (uint32_t i = 0; i < 8; ++i) {
+            CHECK(q.scratch(Queue::kChunkBytes / 2 + 1, 64, va, cpu));
+            q.cmd().reg(0x8e00, i);
+            CHECK(q.flush());
+        }
+        CHECK_EQ(q.chunks(), n2);
+        CHECK_EQ(m.gpu[0x8e00], 7u);
+        // Scratch larger than a chunk gets its own
+        CHECK(q.scratch(3 * Queue::kChunkBytes, 4096, va, cpu));
+        CHECK_EQ(va % 4096, 0u);
+        CHECK(!q.scratch(16, 3, va, cpu));
+        CHECK(q.wait_idle(10));
+        q.release();
+        g.destroy_context(other);
+        g.destroy_context(ctx);
+    }
+    CHECK_EQ(m.phys.live, 0u);
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -2599,6 +2665,7 @@ int main() {
     test_mem();
     test_prog();
     test_surf();
+    test_queue();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
