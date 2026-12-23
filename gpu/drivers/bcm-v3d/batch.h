@@ -39,14 +39,20 @@ struct Batch {
     enum Ez : uint8_t { kEzUndecided, kEzLtLe, kEzGtGe, kEzDisabled } ez = kEzUndecided, first_ez = kEzUndecided;
     bool ez_decided = false;
     bool cleared_color[kMaxRts] = {}, cleared_zs = false;
+    uint32_t x0 = 0, y0 = 0, x1 = ~0u, y1 = ~0u; // tiles rendered: those with pixels in [x0, x1) x [y0, y1)
 };
 
+// The image of a surface as the tile buffer loads and stores it; false: no V3D layout
+bool key_of(uint32_t ver, const gpu::pipe::Surface& s, TargetKey& k);
 // Why a batch could not take the state: the targets have no V3D format or layout
 bool batch_targets(uint32_t ver, const gpu::pipe::State& st, TargetKey* color, uint32_t& rts, TargetKey& zs);
 // Opens a batch for the targets of st, flushing the open one if they differ
 bool batch_use(Device& d, Queue& q, Arena& a, Batch& b, const gpu::pipe::State& st);
 // A clear of whole targets before any draw becomes the tile buffer clear; false: it needs a draw
 bool batch_clear(Device& d, Queue& q, Arena& a, Batch& b, const gpu::pipe::State& st, const gpu::pipe::Clear& c);
+// Copies rect r between colour images through the tile buffer, the same pixels in both, as its own job. False: the
+// formats differ inside the tile buffer, or r is not tile aligned where it does not reach the edge (Mesa v3d_tlb_blit)
+bool batch_copy(Device& d, Queue& q, Arena& a, Batch& b, const TargetKey& dst, const TargetKey& src, const gpu::pipe::Rect& r);
 // Early Z of a draw with this depth/stencil state into the batch; fs_z: the shader writes depth or discards
 bool batch_early_z(Batch& b, const gpu::pipe::State& st, bool fs_z);
 // Called with the job's seq (0: the batch was dropped) whenever a batch is submitted

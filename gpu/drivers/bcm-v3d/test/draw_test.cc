@@ -289,10 +289,18 @@ static void test_draw(uint32_t ver) {
     lin.mem = {rt - kVaBase, 64 * 256}, lin.fmt = abi::PipeFmt::kR8G8B8A8Unorm, lin.width = lin.height = 64, lin.pitch = 256;
     CHECK(fb.pipe_blit(&fb, lin, {0, 0, 64, 32}, c0, {10, 10, 128, 128}, abi::PipeFilter::kLinear, true, false));
     P::Surface lin_src = lin;
-    CHECK(!fb.pipe_blit(&fb, c0, {0, 0, 8, 8}, lin_src, {0, 0, 8, 8}, abi::PipeFilter::kNearest, false, false));
+    CHECK(!fb.pipe_blit(&fb, c0, {0, 0, 8, 8}, lin_src, {0, 0, 9, 8}, abi::PipeFilter::kNearest, false, false));
     CHECK(batch_flush(d, g_pipe.queue, g_pipe.arena, g_pipe.batch));
     validate_last(ver);
     CHECK(g_pipe.batch.color_key[0].addr == rt);
+    // The same pixels of a linear source go through the tile buffer, a job of its own
+    CHECK(fb.pipe_blit(&fb, lin, {0, 0, 8, 8}, c0, {0, 0, 8, 8}, abi::PipeFilter::kNearest, false, false));
+    CHECK(g_pipe.batch.open); // not tile aligned: drawn
+    const size_t blit_jobs = g_jobs.size();
+    CHECK(fb.pipe_blit(&fb, c0, {0, 0, 64, 64}, lin_src, {0, 0, 64, 64}, abi::PipeFilter::kNearest, false, false));
+    CHECK(g_jobs.size() == blit_jobs + 2 && !g_pipe.batch.open); // the open batch, then the copy
+    validate_last(ver);
+    CHECK(g_pipe.batch.color[0].load_src && g_pipe.batch.color[0].src.addr == rt && g_pipe.batch.color_key[0].addr == cbo);
 
     // CPU writes into memory of queued draws wait for them: the open batch is submitted first
     FbDev mem{};
@@ -311,6 +319,32 @@ static void test_draw(uint32_t ver) {
     CHECK(sys[16] == 7 && g_pipe.batch_bos.size() == 0);
     CHECK(mem.pipe_copy(&mem, sys_off + 32, sys_off + 16, 4) && sys[32] == 7);
     CHECK(!mem.pipe_write(&mem, sys_off + 4094, &word, 4));
+    // An upload of linear rows into a tiled texture level is one TLB copy job; only aligned regions
+    P::Texture tex;
+    tex.fmt = abi::PipeFmt::kR8G8B8A8Unorm, tex.width = tex.height = 128, tex.levels = 1, tex.driver_layout = true;
+    uint64_t tex_off = 0;
+    uint8_t* tex_cpu = nullptr;
+    const uint64_t tex_bytes = mem.pipe_tex_size(&mem, tex);
+    CHECK(tex_bytes && mem.hw_sys_take(&mem, tex_bytes, tex_off, tex_cpu));
+    tex.mem = {tex_off, tex_bytes};
+    uint64_t rows_off = 0;
+    uint8_t* rows_cpu = nullptr;
+    CHECK(mem.hw_sys_take(&mem, 128 * 512, rows_off, rows_cpu));
+    const size_t jobs = g_jobs.size();
+    CHECK(mem.pipe_tex_copy(&mem, tex, 0, 0, {0, 0, 128, 128}, 0, rows_off, 512, false));
+    CHECK(g_jobs.size() == jobs + 1);
+    validate_last(ver);
+    const Job& cj = g_jobs.back();
+    CHECK(count_op(ver, cj.bin_start, cj.bin_end, cl::kGlShaderState) == 0);
+    CHECK(count_op(ver, cj.render_start, cj.render_end, cl::kSupertileCoords) >= 1);
+    CHECK(sys_find(gpu_addr(tex_off), 1)->seq == g_pipe.queue.next_seq - 1);
+    CHECK(sys_find(gpu_addr(rows_off), 1)->seq == g_pipe.queue.next_seq - 1);
+    CHECK(mem.pipe_tex_copy(&mem, tex, 0, 0, {0, 0, 128, 128}, 0, rows_off, 512, true));
+    CHECK(!mem.pipe_tex_copy(&mem, tex, 0, 0, {0, 0, 20, 20}, 0, rows_off, 512, false));
+    CHECK(!mem.pipe_tex_copy(&mem, tex, 0, 0, {8, 0, 64, 64}, 0, rows_off, 512, false));
+    CHECK(!mem.pipe_tex_copy(&mem, tex, 0, 0, {0, 0, 128, 128}, abi::kPipeCopyDepth, rows_off, 512, false));
+    CHECK(g_jobs.size() == jobs + 2);
+    mem.hw_sys_give(&mem, rows_off), mem.hw_sys_give(&mem, tex_off);
     mem.hw_sys_give(&mem, sys_off);
     CHECK(g_pipe.sys.size() == 0 && mem.sys_used == 0);
     fb.pipe_shader_destroy(&fb, st.vs), fb.pipe_shader_destroy(&fb, st.fs);

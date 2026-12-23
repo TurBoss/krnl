@@ -155,6 +155,22 @@ bool tex_access(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer
     return true;
 }
 
+// pipe_tex_copy of colour images in the driver's layout through the tile buffer: uploads of whole level rows
+bool tex_copy_hook(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, const P::Rect& r, uint32_t aspect,
+                   uint64_t vram_off, uint32_t pitch, bool to_mem) {
+    Device& d = *g_pipe.dev;
+    if (aspect || t.samples != 1 || t.stencil || r.x || r.y || (!t.driver_layout && !t.tiling)) return false;
+    P::Surface s;
+    s.mem = t.mem, s.fmt = t.fmt, s.target = t.target, s.tiling = t.tiling, s.use = t.use;
+    s.tex_width = t.width, s.tex_height = t.height, s.depth = t.depth, s.levels = t.levels, s.level = level, s.layer = layer;
+    s.width = t.width >> level ? t.width >> level : 1, s.height = t.height >> level ? t.height >> level : 1;
+    TargetKey img;
+    const uint64_t rows_bytes = uint64_t{pitch} * (r.h - 1) + uint64_t{r.w} * P::fmt_info(t.fmt).bytes;
+    if (!r.w || !r.h || !key_of(d.ver(), s, img) || !sys_cpu(self, vram_off, rows_bytes)) return false;
+    const TargetKey rows{gpu_addr(vram_off), pitch, r.w, r.h, t.fmt, cl::kRaster};
+    return to_mem ? tlb_copy(rows, img, r) : tlb_copy(img, rows, r);
+}
+
 P::Texture zs_texture(abi::PipeFmt fmt, uint32_t width, uint32_t height) {
     P::Texture t;
     t.fmt = fmt, t.width = width, t.height = height, t.driver_zs = true;
@@ -232,6 +248,15 @@ bool clear(FbDev*, P::State& st, const P::Clear& c) {
 
 void wait_idle_hook(FbDev* self) { wait_idle(self); }
 
+bool tlb_copy(const TargetKey& dst, const TargetKey& src, const P::Rect& r) {
+    if (!batch_copy(*g_pipe.dev, g_pipe.queue, g_pipe.arena, g_pipe.batch, dst, src, r)) return false;
+    // The copy is the last job: later CPU access to either image waits for it
+    const uint64_t seq = last_seq(g_pipe.queue);
+    if (SysBo* b = sys_find(dst.addr, 1)) b->seq = seq;
+    if (SysBo* b = sys_find(src.addr, 1)) b->seq = seq;
+    return true;
+}
+
 SysBo* sys_find(uint32_t gpu, uint64_t bytes) {
     const uint32_t at = sys_lower(gpu + 1);
     if (!at) return nullptr;
@@ -269,7 +294,7 @@ void attach_memory(FbDev& fb, Device& d) {
     fb.sys_reach = d.va_bytes - (kVaBase + d.display_bytes);
     fb.hw_fence = fence, fb.hw_fence_passed = fence_passed;
     fb.hw_wait_idle = wait_idle, fb.hw_flush = hw_flush, fb.hw_work = work;
-    fb.pipe_write = pipe_write, fb.pipe_copy = pipe_copy;
+    fb.pipe_write = pipe_write, fb.pipe_copy = pipe_copy, fb.pipe_tex_copy = tex_copy_hook;
     g_batch_submitted = batch_submitted;
     fb.pipe_clear = clear;
     fb.pipe_zs_size = zs_size, fb.pipe_zs_align = zs_align;

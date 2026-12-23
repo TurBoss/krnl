@@ -37,6 +37,8 @@ extern Pipe g_pipe;
 SysBo* sys_find(uint32_t gpu, uint64_t bytes);
 // The open batch reads or writes [off, off + bytes) (offsets as in gpu::pipe::Mem)
 void batch_uses(uint64_t off, uint64_t bytes);
+// batch_copy as a job of its own, ordered with CPU access to both images
+bool tlb_copy(const TargetKey& dst, const TargetKey& src, const gpu::pipe::Rect& r);
 // Submits the open batch
 bool flush(Device& d);
 // Waits for all queued work (FbDev::hw_wait_idle)

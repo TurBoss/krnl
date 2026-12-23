@@ -74,6 +74,8 @@ struct Attachment {
     cl::RtCfg rt;         // colour only: internal format and clear colour
     uint32_t layer_stride = 0; // bytes from one layer to the next
     bool load = false, store = false, clear = false;
+    bool load_src = false; // loads read src instead of io: a copy through the tile buffer
+    cl::TileIo src;
 };
 
 struct Frame {
@@ -136,8 +138,8 @@ inline bool bcl_end(cl::Writer& w, uint32_t ver) {
 }
 
 // Per-tile list in indirect memory: loads, the binned primitives, stores
-inline cl::TileIo layer_io(const Attachment& a, uint32_t layer) {
-    cl::TileIo io = a.io;
+inline cl::TileIo layer_io(const Attachment& a, uint32_t layer, bool load = false) {
+    cl::TileIo io = load && a.load_src ? a.src : a.io;
     io.addr += layer * a.layer_stride;
     return io;
 }
@@ -146,7 +148,7 @@ inline bool generic_tile_list(cl::Writer& t, uint32_t ver, const Frame& f, uint3
     start = t.here();
     cl::simple(t, ver, cl::kTileCoordinatesImplicit);
     for (uint32_t i = 0; i < f.rts; ++i)
-        if (f.color[i].load) cl::tile_buffer_io(t, ver, false, layer_io(f.color[i], layer));
+        if (f.color[i].load) cl::tile_buffer_io(t, ver, false, layer_io(f.color[i], layer, true));
     if (f.zs && f.zs->load) cl::tile_buffer_io(t, ver, false, layer_io(*f.zs, layer));
     cl::simple(t, ver, cl::kEndOfLoads);
     cl::prim_list_format(t, ver, 2, false);

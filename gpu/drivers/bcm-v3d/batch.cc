@@ -11,8 +11,6 @@ namespace P = gpu::pipe;
 
 void (*g_batch_submitted)(uint64_t seq) = nullptr;
 
-namespace {
-
 // Linear rows, or a level/layer of a texture in the driver's layout (tiling.h); single sample
 bool key_of(uint32_t ver, const P::Surface& s, TargetKey& k) {
     k = {};
@@ -39,6 +37,8 @@ bool key_of(uint32_t ver, const P::Surface& s, TargetKey& k) {
     k = {gpu_addr(s.mem.vram + off), ub, s.width, s.height, s.fmt, static_cast<uint8_t>(lv.tiling)};
     return true;
 }
+
+namespace {
 
 cl::TileIo raster_io(uint32_t buffer, const TargetKey& k, uint32_t out_fmt, bool rb_swap) {
     cl::TileIo io;
@@ -148,6 +148,27 @@ bool batch_clear(Device& d, Queue& q, Arena& a, Batch& b, const P::State& st, co
     return true;
 }
 
+bool batch_copy(Device& d, Queue& q, Arena& a, Batch& b, const TargetKey& dst, const TargetKey& src, const P::Rect& r) {
+    const uint32_t ver = d.ver();
+    const RtFormat rd = rt_format(dst.fmt), rs = rt_format(src.fmt);
+    if (!rd.ok() || !rs.ok() || rd.out != rs.out || rd.type != rs.type || rd.bpp != rs.bpp || !r.w || !r.h) return false;
+    // The frame covers what both images hold, as the TLB load must not read past the source
+    TargetKey k = dst;
+    k.w = dst.w < src.w ? dst.w : src.w, k.h = dst.h < src.h ? dst.h : src.h;
+    if (r.x >= k.w || r.y >= k.h || r.w > k.w - r.x || r.h > k.h - r.y) return false;
+    // The render list names supertiles: each one rendered stores all its tiles
+    const TileSize t = choose_tile_size(ver, 1, rd.bpp, bpp_bytes(rd.bpp), false, false);
+    const cl::SupertileCfg st = supertiles((k.w + t.w - 1) / t.w, (k.h + t.h - 1) / t.h);
+    auto aligned = [](uint32_t at, uint32_t n, uint32_t unit, uint32_t edge) {
+        return !(at % unit) && (!(n % unit) || at + n == edge);
+    };
+    if (!aligned(r.x, r.w, t.w * st.st_w, dst.w) || !aligned(r.y, r.h, t.h * st.st_h, dst.h)) return false;
+    if (!batch_flush(d, q, a, b) || !begin(d, a, b, &k, 1, TargetKey{})) return false;
+    b.color[0].load_src = true, b.color[0].src = raster_io(cl::kRt0, src, rs.out, rs.rb_swap);
+    b.x0 = r.x, b.y0 = r.y, b.x1 = r.x + r.w, b.y1 = r.y + r.h;
+    return batch_flush(d, q, a, b);
+}
+
 bool batch_early_z(Batch& b, const P::State& st, bool fs_z) {
     using abi::PipeCompare;
     if (b.first_ez == Batch::kEzDisabled) return false;
@@ -185,7 +206,7 @@ bool batch_flush(Device& d, Queue& q, Arena& a, Batch& b, uint64_t* seq) {
     const uint32_t ver = d.ver();
     Frame& f = b.frame;
     f.draws = b.draws ? b.draws : 1;
-    f.draw_x0 = f.draw_y0 = 0, f.draw_x1 = f.width, f.draw_y1 = f.height;
+    f.draw_x0 = b.x0, f.draw_y0 = b.y0, f.draw_x1 = b.x1 < f.width ? b.x1 : f.width, f.draw_y1 = b.y1 < f.height ? b.y1 : f.height;
     f.early_z = b.ez_decided && b.first_ez != Batch::kEzDisabled, f.early_z_greater = b.first_ez == Batch::kEzGtGe;
     auto dropped = [] {
         if (g_batch_submitted) g_batch_submitted(0);

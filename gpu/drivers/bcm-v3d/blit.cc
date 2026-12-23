@@ -75,6 +75,11 @@ bool blit_hook(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::S
                abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
     if (!dst.valid() || !src.valid() || dst.samples != 1 || src.samples != 1) return false;
     if (P::fmt_info(dst.fmt).kind == P::kDepth || P::fmt_info(src.fmt).kind == P::kDepth) return false;
+    // Same pixels in both: a copy through the tile buffer, which also reads linear sources
+    const bool same = !mirror_x && !mirror_y && dr.x == sr.x && dr.y == sr.y && dr.w == sr.w && dr.h == sr.h;
+    TargetKey dk, sk;
+    const uint32_t ver = g_pipe.dev->ver();
+    if (same && key_of(ver, dst, dk) && key_of(ver, src, sk) && tlb_copy(dk, sk, dr)) return true;
     const uint32_t ret = ret_of(src.fmt);
     if (ret != ret_of(dst.fmt) || (ret && filter != abi::PipeFilter::kNearest)) return false;
     if (!rt_format(dst.fmt).ok() || !tex::format(src.fmt).ok()) return false;
