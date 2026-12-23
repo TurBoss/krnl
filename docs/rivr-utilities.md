@@ -103,7 +103,7 @@ The shared commands use the same `--target <isa>-krnl -Os` rule. The application
 | `yes` and commands used in pipelines | The kernel reserves standard descriptors for disk ELFs and reports a closed pipe reader. The shell supports binary pipelines, input redirection and output redirection. |
 | `cksum`, `cmp`, `cpio`, `dd`, `gzip`, `install`, `patch`, `split`, `vi` and other file I/O | The optional `kSqeFlagWaitReply` returns the server's byte count, EOF or error before Rivr reuses a shared page. The ext2 and console servers release the previous client mapping when switching buffers. |
 | `mktemp`, `install` | Exclusive creation and file/directory creation modes on ext2. |
-| `readlink`, `realpath`, `test` and symbolic links in archives | No-follow stat, link-target queries and relative link resolution on ext2. |
+| `readlink`, `realpath`, `test` and symbolic links in archives | No-follow stat, link-target queries and link resolution on ext2 and tmpfs. An absolute target names a path of the same file system, with or without its mount point; links do not lead into another mount. |
 
 The Rivr submodule supplies the runtime changes. The i386 entry point skips krnl's startup words to reach `argc`. The runtime reads existing clock, working directory and console endpoints for `date`, `cal`, `pwd` and `vi`. It uses `kSpawnElfBuf` and `kWait` for `xargs`, which splits batches to fit the argument limits. Smaller buffers keep `base64`, `seq`, `tac`, `gzip` and buffered streams within the guest's memory limits.
 
