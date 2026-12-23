@@ -39,11 +39,15 @@ inline constexpr intel::IdRange<Id> kIds[] = {
     {0x9bca, 0x9bca, ids::cfl}, {0x9bcc, 0x9bcc, ids::cfl}, {0x9be6, 0x9be6, ids::cfl}, {0x9bf6, 0x9bf6, ids::cfl},
     {0x8a51, 0x8a52, ids::icl}, {0x8a56, 0x8a56, ids::icl}, {0x8a58, 0x8a58, ids::icl}, {0x8a5a, 0x8a5a, ids::icl},
     {0x8a5c, 0x8a5c, ids::icl},
-    // ranges, not from the PRMs: unverified, CHV/GLK/EHL/JSL without any public ID list
+    // no public PRM ID list: Linux 7.3 include/drm/intel/pciids.h (CHV, GLK, EHL, JSL)
+    {0x22b0, 0x22b3, {Platform::kChv}}, {0x3184, 0x3185, {Platform::kGlk}},
+    {0x4541, 0x4541, {Platform::kEhl}}, {0x4551, 0x4551, {Platform::kEhl}}, {0x4555, 0x4555, {Platform::kEhl}},
+    {0x4557, 0x4557, {Platform::kEhl}}, {0x4570, 0x4571, {Platform::kEhl}},
+    {0x4e51, 0x4e51, {Platform::kEhl}}, {0x4e55, 0x4e55, {Platform::kEhl}}, {0x4e57, 0x4e57, {Platform::kEhl}}, // Jasper Lake
+    {0x4e61, 0x4e61, {Platform::kEhl}}, {0x4e71, 0x4e71, {Platform::kEhl}},
+    // ranges, not from the PRMs; Linux 7.3 pciids.h puts no ID of another platform inside them
     {0x1600, 0x16ff, {Platform::kBdw}}, {0x1900, 0x19ff, {Platform::kSkl}}, {0x5900, 0x59ff, {Platform::kKbl}},
     {0x3e00, 0x3eff, {Platform::kCfl}}, {0x9b00, 0x9bff, {Platform::kCfl}}, {0x8a00, 0x8aff, {Platform::kIcl}},
-    {0x22b0, 0x22b3, {Platform::kChv}}, {0x3184, 0x3185, {Platform::kGlk}},
-    {0x4500, 0x45ff, {Platform::kEhl}}, {0x4e00, 0x4eff, {Platform::kEhl}}, // Elkhart Lake, Jasper Lake
 };
 
 inline constexpr Id id_for(uint16_t device) { return intel::match_id(kIds, device, Id{}); }
