@@ -417,8 +417,8 @@ int32_t rx_mode(VirtioNetDev& d, abi::IoRing& ring, uint8_t command, bool on) {
     nic_mb();
     d.notify_queue(2);
     const uint64_t start = usr::clock_us(ring);
-    for (unsigned i = 0; *used != q.avail_idx; ++i) {
-        if (i >= 1024 || usr::clock_us(ring) - start >= 10000) return abi::kErrTimedOut;
+    while (*used != q.avail_idx) { // another thread of the host answers
+        if (usr::clock_us(ring) - start >= 100'000) return abi::kErrTimedOut;
         usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 0));
     }
     nic_mb();

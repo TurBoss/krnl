@@ -291,7 +291,7 @@ void send(Conn* c, uint32_t seq, uint32_t n, uint8_t flags, const Hop* pre_hop =
     if (flags & kAck) c->ack_due = false, c->ack_segs = 0, c->ack_at = 0, ++c->acks;
 
     NicDev* nic = hop.ifc->nic;
-    const bool can_sg = nic && !hop.ifc->captures && nic->tx_frame_iov &&
+    const bool can_sg = nic && !hop.ifc->watched() && nic->tx_frame_iov &&
                         (link_broadcast(hop.ifc, hop.next) || hop.next.multicast() || neigh_mac(hop.ifc, hop.next) != nullptr);
     const bool can_csum = can_sg && (nic->offloads & (v4 ? kNicOffloadTxCsum4 : kNicOffloadTxCsum6)) != 0u;
     const bool do_tso = can_csum && gso_mss > 0u && n > gso_mss &&
@@ -354,7 +354,7 @@ void output(Conn* c) {
     if (!hop_of(c, &hop)) return;
     const bool v4 = c->remote.v4();
     const NicDev* nic = hop.ifc->nic;
-    const bool can_tso = nic && !hop.ifc->captures && nic->tx_frame_iov &&
+    const bool can_tso = nic && !hop.ifc->watched() && nic->tx_frame_iov &&
                          nic->max_tso > c->mss &&
                          (nic->offloads & (v4 ? kNicOffloadTso4 : kNicOffloadTso6)) != 0u &&
                          neigh_mac(hop.ifc, hop.next) != nullptr;

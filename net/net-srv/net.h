@@ -121,6 +121,7 @@ struct IfAddr {
 
 struct DhcpLease;
 struct Capture;
+struct Port;
 struct WgTunnel;
 
 struct Iface {
@@ -141,7 +142,8 @@ struct Iface {
     Vec<Ip> static_dns;
     DhcpLease* dhcp = nullptr;
     Capture* captures = nullptr;
-    uint8_t promisc_readers = 0;
+    Port* ports = nullptr;
+    uint32_t promisc_readers = 0;
     bool restore_filter = false; // retry an unacknowledged reset on the next link poll
     uint8_t rs_left = 0; // router solicitations to send
     uint32_t rs_at = 0;
@@ -152,10 +154,26 @@ struct Iface {
     uint64_t rx_frames = 0, rx_bytes = 0, tx_frames = 0, tx_bytes = 0, dropped = 0;
     uint32_t rx6 = 0, tx6 = 0, ndp = 0;
     bool online() const { return up && link; }
+    bool watched() const { return captures || ports; } // whole frames with checksums are needed
     bool loopback() const { return kind == IfKind::kLoopback; }
     uint32_t metric() const { return loopback() ? 0u : (tunnel ? 50u : kind == IfKind::kWifi ? 600u : 100u) + unit; }
     uint32_t ip_mtu(bool v4) const { return v4 ? mtu4 : mtu6; }
 };
+
+int32_t iface_promisc(Iface* ifc, bool on); // counts its users
+void iface_input(Iface* ifc, const uint8_t* frame, size_t len);
+void iface_output(Iface* ifc, uint8_t* frame, size_t len); // as it is, at least kMinFrame
+
+// --- Ethernet ports, one for each open file (port.cc) ---
+
+int32_t port_open(Iface* ifc, Port** out);
+void port_close(Port* p);
+void port_detach(Iface* ifc);
+// Gives a frame to the ports it is for, except the sender's; true if it is for nobody else
+bool port_deliver(Iface* ifc, const uint8_t* frame, size_t len, const Port* from);
+uint32_t port_events(const Port* p);
+int32_t port_read(Port* p, uint8_t* dst, size_t n);
+int32_t port_write(Port* p, const uint8_t* src, size_t n);
 
 // --- Per-open capture streams (capture.cc) ---
 

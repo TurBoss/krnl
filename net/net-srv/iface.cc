@@ -42,10 +42,8 @@ void send_frame(Iface* ifc, uint8_t* frame, size_t len, const uint8_t* dst, uint
     __builtin_memcpy(frame + 6, ifc->mac, 6);
     wr_be16(frame + 12, type);
     while (len < kMinFrame) frame[len++] = 0;
-    ++ifc->tx_frames;
-    ifc->tx_bytes += len;
-    if (ifc->captures) capture_packet(ifc, frame, len, abi::CaptureDirection::kTx);
-    ifc->nic->tx_frame(ifc->nic, g_ring, frame, len);
+    if (ifc->ports && port_deliver(ifc, frame, len, nullptr)) return;
+    iface_output(ifc, frame, len);
 }
 
 void send_frame_iov(Iface* ifc, uint8_t* frame_hdr, size_t hdr_len,
@@ -146,16 +144,21 @@ void arp_input(Iface* ifc, const uint8_t* a, size_t len) {
     if (op == 1 && ours) send_arp(ifc, 2, target, mac, sender);
 }
 
-void frame_input(Iface* ifc, const uint8_t* f, size_t len, bool csum_ok) {
-    ++ifc->rx_frames;
-    ifc->rx_bytes += len;
-    if (ifc->captures) capture_packet(ifc, f, len, abi::CaptureDirection::kRx);
+void local_input(Iface* ifc, const uint8_t* f, size_t len, bool csum_ok) {
     if (len <= kEthHdr || !ifc->online()) return;
     const bool group = f[0] & 1u;
     if (!group && __builtin_memcmp(f, ifc->mac, 6) != 0) return;
     const uint16_t type = rd_be16(f + 12);
     if (type == kTypeArp) arp_input(ifc, f + kEthHdr, len - kEthHdr);
     else if (type == kTypeIp4 || type == kTypeIp6) ip_input(ifc, f + kEthHdr, len - kEthHdr, group, csum_ok);
+}
+
+void frame_input(Iface* ifc, const uint8_t* f, size_t len, bool csum_ok) {
+    ++ifc->rx_frames;
+    ifc->rx_bytes += len;
+    if (ifc->captures) capture_packet(ifc, f, len, abi::CaptureDirection::kRx);
+    if (ifc->ports && len > kEthHdr && port_deliver(ifc, f, len, nullptr)) return;
+    local_input(ifc, f, len, csum_ok);
 }
 
 void flush_neighs(const Iface* ifc) {
@@ -282,6 +285,31 @@ bool poll_loopback() {
 
 } // namespace
 
+void iface_input(Iface* ifc, const uint8_t* frame, size_t len) { local_input(ifc, frame, len, false); }
+
+void iface_output(Iface* ifc, uint8_t* frame, size_t len) {
+    ++ifc->tx_frames;
+    ifc->tx_bytes += len;
+    if (ifc->captures) capture_packet(ifc, frame, len, abi::CaptureDirection::kTx);
+    ifc->nic->tx_frame(ifc->nic, g_ring, frame, len);
+}
+
+// Only the first and last users change the device. A failed reset must
+// never extend the lifetime of a reader or expose extra frames to its peers.
+int32_t iface_promisc(Iface* ifc, bool on) {
+    if (!ifc->nic || !ifc->nic->set_promisc) return abi::kErrNotImpl;
+    if (on ? ifc->promisc_readers == 0 : ifc->promisc_readers == 1) {
+        const int32_t rc = ifc->nic->set_promisc(ifc->nic, g_ring, on);
+        if (on && rc == abi::kErrNotImpl) return rc; // the receive filter did not change
+        ifc->restore_filter = rc != abi::kErrOk;
+        if (on && rc != abi::kErrOk) return rc;
+        ifc->promisc_readers = on;
+        return rc;
+    }
+    ifc->promisc_readers += on ? 1 : -1;
+    return abi::kErrOk;
+}
+
 Packet* keep_packet(const uint8_t* pkt, size_t len) {
     const size_t room = kEthHdr + len < kMinFrame ? kMinFrame : kEthHdr + len;
     auto* p = static_cast<Packet*>(usr::malloc(sizeof(Packet) + room));
@@ -350,6 +378,7 @@ bool iface_remove(Iface* ifc) {
     tcp_detach(ifc);
     udp_detach(ifc);
     capture_detach(ifc);
+    port_detach(ifc);
     ip_detach(ifc);
     flush_neighs(ifc);
     route_drop(ifc, nullptr);

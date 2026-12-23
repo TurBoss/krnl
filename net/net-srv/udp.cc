@@ -36,7 +36,7 @@ bool output(const Hop& hop, const Ip& dst, uint16_t sport, uint16_t dport, const
     const bool v4 = dst.v4();
     const size_t ip_hl = v4 ? 20u : 40u;
     const NicDev* nic = hop.ifc->nic;
-    if (nic && !hop.ifc->captures && nic->tx_frame_iov && ip_hl + kHdr + len <= hop.ifc->ip_mtu(v4) &&
+    if (nic && !hop.ifc->watched() && nic->tx_frame_iov && ip_hl + kHdr + len <= hop.ifc->ip_mtu(v4) &&
         (link_broadcast(hop.ifc, hop.next) || hop.next.multicast() || neigh_mac(hop.ifc, hop.next) != nullptr)) {
         uint8_t uh[kHdr];
         wr_be16(uh, sport);

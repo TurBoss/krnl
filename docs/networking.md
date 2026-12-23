@@ -64,6 +64,7 @@ big, and fragments IPv4 without the DF bit. Rules for what may pass are describe
 |------|-----|
 | `/net/interfaces`, `/net/<if>/status` | state, addresses, counters, interrupt statistics |
 | `/net/<if>/capture` | binary packet stream, one queue per open (root only) |
+| `/net/<if>/port` | Ethernet frames of a station that shares a wired interface (root only) |
 | `/net/wgN/peers` | keys, peers and counters of a WireGuard interface |
 | `/net/<if>/addr`, `/net/<if>/ctl` | hardware address, commands |
 | `/net/route`, `/net/arp`, `/net/stats`, `/net/ctl` | routes, neighbours, IP counters, global commands |
@@ -85,6 +86,14 @@ ends that.
   a write of no bytes to `data` does the same for room to write. rivr builds `poll` on it, libc uses [kPoll](poll.md).
 - These files have no size. `kStat` reports them as kind 4 (`include/abi/ring.h`), so that a reader does not
   stop at a size of 0.
+
+### Ethernet ports
+
+Each open of `/net/<if>/port` is a station of its own on a wired interface, as the network card of a virtual machine. Reads
+return whole records as many as fit and writes take them, each a [NetPortFrame](../include/abi/net_port.h) and the frame.
+`net-srv` carries frames between the ports, the host and the wire. A port has the source address of the last frame
+it sent and gets what goes to that and to groups; 512 KiB wait for a reader, more is dropped. The interface receives in
+promiscuous mode meanwhile, and the stack does not use checksum and segmentation offloads of the card on it.
 
 ### Packet capture
 
