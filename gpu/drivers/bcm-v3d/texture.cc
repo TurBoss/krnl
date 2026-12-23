@@ -68,6 +68,12 @@ bool tex_layout(uint32_t ver, const P::Texture& t, Layout& l) {
     return tex::format(t.fmt).ok() && desc_of(t, d) && setup_layout(ver, d, l);
 }
 
+bool color_layout_of(uint32_t ver, abi::PipeFmt fmt, uint32_t width, uint32_t height, Layout& l) {
+    P::Texture t;
+    t.fmt = fmt, t.width = width, t.height = height;
+    return tex_layout(ver, t, l);
+}
+
 bool tex_copy(const Layout& l, uint8_t* tiled, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
               uint32_t h, void* rows, bool to_tex) {
     if (level >= l.levels) return false;

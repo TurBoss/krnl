@@ -18,6 +18,7 @@ struct Pipe {
     Arena arena;
     Batch batch;
     gpu::Vec<Bo> sys; // hw_sys_take memory
+    gpu::Vec<uint8_t> view; // the CPU's linear rows of a tiled colour BO (color_cpu_begin)
 };
 extern Pipe g_pipe;
 

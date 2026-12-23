@@ -19,4 +19,8 @@ bool tex_copy(const Layout& l, uint8_t* tiled, uint32_t level, uint32_t layer, u
 bool tex_state(uint32_t ver, const gpu::pipe::Texture& t, const Layout& l, uint32_t base, tex::State& s);
 void sampler(uint32_t ver, const gpu::pipe::Sampler& in, const gpu::pipe::Texture& t, tex::Sampler& out);
 
+// ColorSurf/Surface/Texture::tiling of colour BOs in the driver's layout: that of a one-level 2D texture
+constexpr uint32_t kColorTiling = 1;
+bool color_layout_of(uint32_t ver, abi::PipeFmt fmt, uint32_t width, uint32_t height, Layout& l);
+
 } // namespace fb::v3d

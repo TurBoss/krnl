@@ -15,8 +15,8 @@ namespace {
 bool key_of(uint32_t ver, const P::Surface& s, TargetKey& k) {
     k = {};
     if (!s.valid()) return true;
-    if (s.samples != 1 || s.tiling) return false;
-    if (s.pitch && !s.driver_zs) {
+    if (s.samples != 1 || (s.tiling && s.tiling != kColorTiling)) return false;
+    if (s.pitch && !s.driver_zs && !s.tiling) {
         // V3D keeps the stencil of D24S8 in the low byte, krnl's kZ24UnormS8Uint in the high one: driver layout only
         if (s.layers != 1 || s.fmt == abi::PipeFmt::kZ24UnormS8Uint) return false;
         k = {gpu_addr(s.mem.vram), s.pitch, s.width, s.height, s.fmt, cl::kRaster};
@@ -27,7 +27,8 @@ bool key_of(uint32_t ver, const P::Surface& s, TargetKey& k) {
     t.levels = s.levels, t.use = s.use;
     if (s.driver_zs) t.target = abi::PipeTexTarget::k2D, t.width = s.width, t.height = s.height, t.depth = 1, t.levels = 1;
     Layout l;
-    if (s.layers != 1 || !tex_layout(ver, t, l) || s.level >= l.levels) return false;
+    const bool ok = s.tiling ? color_layout_of(ver, s.fmt, s.width, s.height, l) : tex_layout(ver, t, l);
+    if (s.layers != 1 || !ok || s.level >= l.levels) return false;
     const Level& lv = l.level[s.level];
     const uint32_t off = layer_offset(l, s.level, s.layer);
     if (off + lv.size > s.mem.size) return false;

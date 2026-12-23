@@ -237,6 +237,22 @@ static void test_draw(uint32_t ver) {
     const Batch& bt = g_pipe.batch;
     CHECK(bt.color_key[0].tiling == static_cast<uint8_t>(l.level[1].tiling) && bt.color[0].io.format == bt.color_key[0].tiling);
     CHECK(bt.color_key[0].addr == rtt + l.level[1].offset && l.level[1].tiling != Tiling::Raster);
+    // A window colour BO in the driver's layout, sampled by the next draw
+    Layout cl_l;
+    CHECK(color_layout_of(ver, abi::PipeFmt::kB8G8R8A8Unorm, 300, 200, cl_l));
+    const uint32_t cbo = host_alloc(cl_l.alloc_size, cpu);
+    c0 = {};
+    c0.mem = {cbo - kVaBase, cl_l.alloc_size}, c0.fmt = abi::PipeFmt::kB8G8R8A8Unorm, c0.width = 300, c0.height = 200;
+    c0.tiling = kColorTiling, c0.pitch = cl_l.level[0].stride;
+    st.zs = {};
+    t = {};
+    t.fmt = abi::PipeFmt::kR8G8B8A8Unorm, t.width = 256, t.height = 256, t.tiling = kColorTiling;
+    t.mem = {rtt - kVaBase, l.alloc_size};
+    CHECK(fb.pipe_draw(&fb, st, dr));
+    CHECK(batch_flush(d, g_pipe.queue, g_pipe.arena, g_pipe.batch));
+    validate_last(ver);
+    CHECK(g_pipe.batch.color_key[0].addr == cbo && g_pipe.batch.color_key[0].tiling != cl::kRaster);
+    CHECK(g_pipe.batch.color[0].io.rb_swap);
     fb.pipe_shader_destroy(&fb, st.vs), fb.pipe_shader_destroy(&fb, st.fs);
     g_pipe.arena.release(d);
     g_pipe.queue = Queue{};

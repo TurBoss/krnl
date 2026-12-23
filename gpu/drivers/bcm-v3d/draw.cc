@@ -114,7 +114,8 @@ bool unit_records(Ctx& c, uint32_t stage, uint32_t unit, uint32_t& tex_rec, uint
         Layout l;
         tex::State ts;
         tex::Sampler ss;
-        if (!tb.bound() || !tb.tex.driver_layout || !tex_layout(c.ver, tb.tex, l)) return false;
+        const bool native = tb.tex.driver_layout || (tb.tex.tiling == kColorTiling && tb.tex.levels == 1);
+        if (!tb.bound() || !native || !tex_layout(c.ver, tb.tex, l)) return false;
         if (!tex_state(c.ver, tb.tex, l, gpu_addr(tb.tex.mem.vram), ts)) return false;
         sampler(c.ver, tb.samp, tb.tex, ss);
         uint8_t* cpu = nullptr;

@@ -151,6 +151,49 @@ bool tex_read(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, 
     return tex_access(self, t, level, layer, x, y, w, h, data, false);
 }
 
+// Colour BOs drawn to are tiled; the display shows linear rows only (whether the HVS scans out UIF is open)
+bool color_layout(FbDev*, ColorSurf& c) {
+    Layout l;
+    if (!(c.use & abi::kTexUseTarget) || !rt_format(c.fmt).ok()) return false;
+    if (!color_layout_of(g_pipe.dev->ver(), c.fmt, c.width, c.height, l)) return false;
+    c.tiling = kColorTiling, c.pitch = l.level[0].stride, c.align = l.align, c.bytes = l.alloc_size, c.shows = false;
+    return true;
+}
+
+bool color_show(FbDev* self, const ColorSurf& c, bool vsync) {
+    if (c.tiling || !self->hw_set_scanout) return false;
+    if (c.vram_off + uint64_t{c.pitch} * c.height > self->vram_bytes) return false;
+    return c.pitch == self->pitch && self->hw_set_scanout(self, static_cast<uint32_t>(c.vram_off), vsync);
+}
+
+bool color_rows(FbDev* self, const ColorSurf& c, const P::Rect& r, uint8_t* rows, bool write) {
+    Layout l;
+    if (c.tiling != kColorTiling || !color_layout_of(g_pipe.dev->ver(), c.fmt, c.width, c.height, l)) return false;
+    uint8_t* cpu = sys_cpu(self, c.vram_off, l.size);
+    return cpu && tex_copy(l, cpu, 0, 0, r.x, r.y, r.w, r.h, rows, write);
+}
+
+bool color_cpu_begin(FbDev* self, const ColorSurf& c, const P::Rect& r, bool keep, CpuRows& out) {
+    const uint32_t cpp = P::fmt_info(c.fmt).bytes;
+    if (c.tiling != kColorTiling || !r.w || !r.h || !g_pipe.view.resize(size_t{r.w} * r.h * cpp)) return false;
+    wait_idle(self);
+    if (keep && !color_rows(self, c, r, g_pipe.view.data(), false)) return false;
+    out.at = g_pipe.view.data(), out.pitch = r.w * cpp;
+    return true;
+}
+
+void color_cpu_end(FbDev* self, const ColorSurf& c, const P::Rect& r, bool written) {
+    if (written && g_pipe.view.size() >= size_t{r.w} * r.h * P::fmt_info(c.fmt).bytes)
+        color_rows(self, c, r, g_pipe.view.data(), true);
+}
+
+bool color_read(FbDev* self, const ColorSurf& c, const P::Rect& r, uint8_t* out, uint32_t pitch) {
+    const uint32_t cpp = P::fmt_info(c.fmt).bytes;
+    if (c.tiling != kColorTiling || pitch != r.w * cpp) return false;
+    wait_idle(self);
+    return color_rows(self, c, r, out, false);
+}
+
 bool clear(FbDev*, P::State& st, const P::Clear& c) {
     Device& d = *g_pipe.dev;
     return batch_clear(d, g_pipe.queue, g_pipe.arena, g_pipe.batch, st, c);
@@ -177,6 +220,8 @@ void attach_memory(FbDev& fb, Device& d) {
     fb.hw_wait_idle = wait_idle, fb.hw_flush = hw_flush, fb.hw_work = work;
     fb.pipe_clear = clear;
     fb.pipe_zs_size = zs_size, fb.pipe_zs_align = zs_align;
+    fb.color_layout = color_layout, fb.color_show = color_show, fb.color_cpu_begin = color_cpu_begin;
+    fb.color_cpu_end = color_cpu_end, fb.color_read = color_read;
     fb.pipe_tex_size = tex_size, fb.pipe_tex_align = tex_align, fb.pipe_tex_write = tex_write, fb.pipe_tex_read = tex_read;
 }
 
