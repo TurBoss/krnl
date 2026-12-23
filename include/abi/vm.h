@@ -49,6 +49,7 @@ enum VmExitReason : uint32_t {
     kVmExitShutdown = 8, // Triple fault / shutdown
     kVmExitVmmcall  = 9, // Hypercall (VMMCALL / VMCALL)
     kVmExitVendor   = 10, // Unabstracted backend-specific exit (see vendor_code/vendor_info*)
+    kVmExitFpu      = 11, // An x87 instruction waits with an error pending and CR0.NE = 0: a PC raises IRQ 13
 };
 
 inline const char* vm_backend_name(uint32_t backend) {

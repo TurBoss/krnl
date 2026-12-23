@@ -15,7 +15,7 @@ using namespace hw;
 namespace {
 
 constexpr uint16_t kRom = 0xF000;
-constexpr uint32_t kStub = 8, kVectors = 256, kHandlers = 0x900, kHandler = 16, kTimer = 0, kKeyboard = 1, kMasterEoi = 2, kSlaveEoi = 3;
+constexpr uint32_t kStub = 8, kVectors = 256, kHandlers = 0x900, kHandler = 16, kTimer = 0, kKeyboard = 1, kMasterEoi = 2, kSlaveEoi = 3, kFpu = 4;
 constexpr uint32_t kText = 0xB8000, kColumns = 80, kRows = 25, kGraphics = 0xA0000;
 
 // Data area
@@ -38,7 +38,7 @@ void Bios::install(Machine& machine) {
         const uint8_t stub[kStub] = {0xE6, kFirmwarePort, 0xCF, 0xFB, 0xF4, 0xEB, 0xF9, 0x90}; // OUT; IRET; and to wait: STI; HLT; JMP to the OUT
         vm_.put(linear(kRom, v * kStub), stub);
         const bool master = v >= 0x08 && v < 0x10, slave = v >= 0x70 && v < 0x78;
-        const uint32_t handler = v == 0x08 ? kTimer : v == 0x09 ? kKeyboard : master ? kMasterEoi : kSlaveEoi;
+        const uint32_t handler = v == 0x08 ? kTimer : v == 0x09 ? kKeyboard : v == 0x75 ? kFpu : master ? kMasterEoi : kSlaveEoi;
         const uint16_t to[2] = {static_cast<uint16_t>(master || slave ? kHandlers + handler * kHandler : v * kStub), kRom};
         vm_.put(v * 4u, to);
     }
@@ -47,6 +47,7 @@ void Bios::install(Machine& machine) {
         {0xE6, kFirmwarePort, 0x50, 0xB0, 0x20, 0xE6, 0x20, 0x58, 0xCF},
         {0x50, 0xB0, 0x20, 0xE6, 0x20, 0x58, 0xCF},
         {0x50, 0xB0, 0x20, 0xE6, 0xA0, 0xE6, 0x20, 0x58, 0xCF},
+        {0x50, 0xB0, 0x20, 0xE6, 0xF0, 0xE6, 0xA0, 0xE6, 0x20, 0x58, 0xCD, 0x02, 0xCF}, // as an NMI
     };
     vm_.put(linear(kRom, kHandlers), handlers);
     vm_.put(linear(kRom, 0xFFF5), "01/01/92"); // its zero falls onto the byte before the model
@@ -162,6 +163,13 @@ void Bios::keyboard_irq() {
 }
 
 // A byte of the terminal becomes keys pressed and released.
+// A person sees a full buffer, a paste does not. Programs with their own handler do not fill it.
+bool Bios::room(Machine& machine) const {
+    const uint32_t handler = static_cast<uint32_t>(kRom) << 16 | (kHandlers + kKeyboard * kHandler);
+    const uint32_t bytes = bda<uint16_t>(kKeysStop) - bda<uint16_t>(kKeysStart), used = vm_.get<uint32_t>(0x09 * 4u) == handler ? (bda<uint16_t>(kTail) + bytes - bda<uint16_t>(kHead)) % bytes / 2u : 0u;
+    return (machine.ps2().keys() + 1u) / 2u + used + 1u < bytes / 2u; // make and release
+}
+
 void Bios::type(Machine& machine, uint8_t c) {
     Ps2& ps2 = machine.ps2();
     auto stroke = [&ps2](uint8_t scan, uint8_t with = 0) {

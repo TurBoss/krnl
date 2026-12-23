@@ -20,7 +20,8 @@ namespace {
 
 // Segments. Programs begin at 64 KiB, as those packed by EXEPACK do not run below.
 constexpr uint16_t kDosData = 0x0060, kFirstBlock = 0x0100, kProgramArea = 0x0FFF, kMemoryTop = 0xA000;
-constexpr uint32_t kInDos = 0, kCountry = 0x10, kLists = 0x42; // in kDosData
+constexpr uint32_t kInDos = 0, kCountry = 0x10, kLists = 0x42, kUpper = 0x80, kCollate = 0x110, kNameChars = 0x220, kNoLeadBytes = 0x240; // in kDosData
+constexpr uint32_t kCountryBytes = 34;
 constexpr uint16_t kSystem = 8;                                // the owner of blocks of DOS itself
 
 struct [[gnu::packed]] Mcb { // the header of a memory block, one paragraph
@@ -40,6 +41,11 @@ constexpr uint16_t kExeMagic = 0x5A4D, kExeMagic2 = 0x4D5A;
 constexpr uint32_t kPspBytes = 0x100, kPspTop = 2, kPspVectors = 0x0A, kPspParent = 0x16, kPspHandles = 0x18, kPspEnv = 0x2C, kPspCount = 0x32, kPspTable = 0x34, kPspTail = 0x80;
 constexpr uint32_t kHandles = 20, kTailMax = 126;
 
+// Capital letters of code page 437 from 80h; the others have none
+constexpr uint8_t kCapitals[] = {0x80, 0x9A, 'E', 'A', 0x8E, 'A', 0x8F, 0x80, 'E', 'E', 'E', 'I', 'I', 'I', 0x8E, 0x8F, 0x90, 0x92, 0x92, 'O', 0x99, 'O', 'U', 'U', 'Y', 0x99, 0x9A,
+                                 0x9B, 0x9C, 0x9D, 0x9E, 0x9F, 'A', 'I', 'O', 'U', 0xA5};
+uint8_t capital(uint8_t c) { return c >= 'a' && c <= 'z' ? static_cast<uint8_t>(c - 32) : c >= 0x80 && c < 0x80 + sizeof(kCapitals) ? kCapitals[c - 0x80] : c; }
+
 } // namespace
 
 // Registers for the entry of a program
@@ -58,8 +64,18 @@ bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     vm_.put(linear(kProgramArea, 0), Mcb{'Z', 0, static_cast<uint16_t>(kMemoryTop - kProgramArea - 1u), {}, {}});
     vm_.put(linear(kDosData, kLists - 2u), kFirstBlock);
     // United States: date order, currency, separators of thousands, decimals, date and time
-    const uint8_t country[34] = {0, 0, '$', 0, 0, 0, 0, ',', 0, '.', 0, '-', 0, ':', 0, 0, 2, 0, 0, 0, 0, 0, ',', 0};
+    const uint8_t country[kCountryBytes] = {0, 0, '$', 0, 0, 0, 0, ',', 0, '.', 0, '-', 0, ':', 0, 0, 2, 0, 0, 0, 0, 0, ',', 0};
     vm_.put(linear(kDosData, kCountry), country);
+    // The tables of INT 21h, AX=65xxh, each behind its length
+    vm_.put(linear(kDosData, kUpper), static_cast<uint16_t>(128));
+    vm_.put(linear(kDosData, kCollate), static_cast<uint16_t>(256));
+    for (uint32_t c = 0; c < 256; ++c) {
+        if (c >= 128) vm_.put(linear(kDosData, kUpper + 2u + c - 128u), capital(static_cast<uint8_t>(c)));
+        vm_.put(linear(kDosData, kCollate + 2u + c), capital(static_cast<uint8_t>(c)));
+    }
+    const uint8_t name_chars[] = {22, 0, 1, 0, 0xFF, 0, 0, ' ', 2, 14, '.', '"', '/', '\\', '[', ']', ':', '|', '<', '>', '+', '=', ';', ','};
+    vm_.put(linear(kDosData, kNameChars), name_chars);
+    vm_.put(linear(kDosData, kNoLeadBytes), static_cast<uint32_t>(0));
 
     files_.resize(3);
     files_[0] = {File::kConsole, -1, 2, {}};
@@ -255,6 +271,7 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     for (size_t i = 0; i < sizeof(m.name); ++i) m.name[i] = file_at + i < name.size() && name[file_at + i] != '.' ? name[file_at + i] : '\0';
     vm_.put(linear(static_cast<uint16_t>(psp - 1u), 0), m);
 
+    if (psp_) vm_.put(0x22u * 4u, vm_.get<uint32_t>(linear(g_->ss.selector, g_->rsp))); // it ends behind this call
     make_psp(psp, psp_ ? psp_ : psp, static_cast<uint16_t>(psp + m.size));
     if (!psp_)
         for (uint32_t i = 0; i < 5; ++i) vm_.put(linear(psp, kPspHandles + i), static_cast<uint8_t>(i == 2 ? 2 : i < 2 ? 0 : 1));
@@ -287,7 +304,6 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
         psp_ = psp;
         return kOk;
     }
-    if (psp_) frames_.push_back({*g_, psp_, {dta_[0], dta_[1]}});
     psp_ = psp;
     dta_[0] = psp, dta_[1] = kPspTail;
     enter(*g_, psp, cs, ip, ss, sp);
@@ -334,16 +350,32 @@ void Dos::end(uint8_t code, uint8_t how, uint32_t keep) {
         resize(psp_, keep, largest);
     }
     for (uint32_t i = 0; i < 3; ++i) vm_.put((0x22u + i) * 4u, vm_.get<uint32_t>(linear(psp_, kPspVectors + i * 4u)));
-    if (frames_.empty()) {
+    // To the parent's last call of DOS, but to the terminate address (INT 22h) of the child
+    const uint16_t child = psp_, parent = vm_.get<uint16_t>(linear(child, kPspParent));
+    const uint32_t to = vm_.get<uint32_t>(linear(child, kPspVectors));
+    size_t i = 0;
+    while (i < frames_.size() && frames_[i].psp != parent) ++i;
+    if (parent == child || i == frames_.size()) {
         exit_code_ = code;
         return machine_->stop(Machine::Stop::kPowerOff);
     }
-    const Frame& f = frames_.back();
-    *g_ = f.regs;
-    psp_ = f.psp;
-    dta_[0] = f.dta[0], dta_[1] = f.dta[1];
-    frames_.pop_back();
-    set_flag(kEflagsCf, false);
+    psp_ = parent;
+    *g_ = frames_[i].regs;
+    dta_[0] = frames_[i].dta[0], dta_[1] = frames_[i].dta[1];
+    for (i = 0; i < frames_.size();)
+        if (frames_[i].psp == child) frames_[i] = frames_.back(), frames_.pop_back();
+        else ++i;
+    const uint32_t sp = linear(g_->ss.selector, g_->rsp);
+    vm_.put(sp, to);
+    vm_.put(sp + 4u, static_cast<uint16_t>(kEflagsFixed | kEflagsIf));
+}
+
+// The registers a process calls DOS with
+void Dos::remember() {
+    size_t i = 0;
+    while (i < frames_.size() && frames_[i].psp != psp_) ++i;
+    if (i == frames_.size()) frames_.emplace_back();
+    frames_[i] = {*g_, psp_, {dta_[0], dta_[1]}};
 }
 
 // --- Characters ---
@@ -400,19 +432,89 @@ void Dos::read_line() {
     }
 }
 
+// INT 21h, AH=65h
+void Dos::national() {
+    const uint32_t ds_dx = linear(g_->ds.selector, g_->rdx), to = linear(g_->es.selector, g_->rdi), room = static_cast<uint16_t>(g_->rcx);
+    const uint8_t what = al();
+    if (what == 0x20) return set_low(g_->rdx, capital(static_cast<uint8_t>(g_->rdx))), set_flag(kEflagsCf, false);
+    if (what == 0x21 || what == 0x22) {
+        const uint32_t n = what == 0x21 ? room : static_cast<uint32_t>(text(ds_dx).size());
+        for (uint32_t i = 0; i < n; ++i) vm_.put(ds_dx + i, capital(vm_.get<uint8_t>(ds_dx + i)));
+        return set_flag(kEflagsCf, false);
+    }
+    if (what == 0x23) {
+        const uint8_t c = capital(static_cast<uint8_t>(g_->rdx));
+        return result(c == 'Y' ? 1 : c == 'N' ? 0 : 2);
+    }
+    vm_.put(to, what);
+    if (what == 1) { // the country with its number and code page
+        constexpr uint16_t kHead[] = {kCountryBytes + 4u, 1, 437};
+        const uint32_t n = sizeof(kHead) + 1u + kCountryBytes;
+        if (room < 5) return fail(kBadFunction);
+        uint8_t all[n];
+        all[0] = what;
+        memcpy(all + 1, kHead, sizeof(kHead));
+        memcpy(all + 1 + sizeof(kHead), vm_.at(linear(kDosData, kCountry), kCountryBytes), kCountryBytes);
+        memcpy(vm_.at(to, n), all, room < n ? room : n);
+        set16(g_->rcx, room < n ? room : n);
+        return set_flag(kEflagsCf, false);
+    }
+    const uint32_t table = what == 2 || what == 4 ? kUpper : what == 5 ? kNameChars : what == 6 ? kCollate : what == 7 ? kNoLeadBytes : 0;
+    if (!table || room < 5) return fail(kBadFunction);
+    const uint16_t at[2] = {static_cast<uint16_t>(table), kDosData};
+    vm_.put(to + 1u, at);
+    set16(g_->rcx, 5);
+    set_flag(kEflagsCf, false);
+}
+
+// INT 21h, AH=29h: a file name at DS:SI into the control block at ES:DI
+void Dos::parse_name() {
+    const uint8_t how = al();
+    const uint32_t from = linear(g_->ds.selector, g_->rsi), to = linear(g_->es.selector, g_->rdi);
+    uint32_t at = 0;
+    auto c = [&] { return vm_.get<char>(from + at); };
+    auto is = [](char x, const char* set) { return x && strchr(set, x); };
+    if (how & 1u) while (is(c(), ":;,=+ \t")) ++at;
+    else while (is(c(), " \t")) ++at;
+    uint8_t drive = 0, answer_ = 0;
+    if (c() && vm_.get<char>(from + at + 1u) == ':') {
+        drive = static_cast<uint8_t>(capital(static_cast<uint8_t>(c())) - '@');
+        if (drive != 3) answer_ = 0xFF;
+        at += 2;
+    }
+    if (drive || !(how & 2u)) vm_.put(to, drive);
+    auto part = [&](uint32_t where, uint32_t size, bool keep) {
+        uint32_t n = 0;
+        for (; static_cast<uint8_t>(c()) > ' ' && !is(c(), ".\"/\\[]:|<>+=;,"); ++at) {
+            const bool star = c() == '*';
+            if ((star || c() == '?') && !answer_) answer_ = 1;
+            for (bool more = true; more && n < size; more = star) vm_.put(to + where + n++, star ? '?' : static_cast<char>(capital(static_cast<uint8_t>(c()))));
+        }
+        for (const bool any = n; n < size && (any || !keep); ++n) vm_.put(to + where + n, ' ');
+    };
+    part(1, 8, how & 4u);
+    const bool dot = c() == '.';
+    at += dot;
+    if (dot) part(9, 3, false);
+    else if (!(how & 8u)) memset(vm_.at(to + 9u, 3), ' ', 3);
+    set16(g_->rsi, static_cast<uint32_t>(g_->rsi) + at);
+    set_low(g_->rax, answer_);
+}
+
 // --- INT 21h ---
 
 void Dos::dos(uint32_t vector) {
     switch (vector) {
     case 0x00:
+    case 0x02:
     case 0x06: {
         const uint32_t sp = linear(g_->ss.selector, g_->rsp);
         console_.flush();
-        fprintf(stderr, "\r\nvrtl: %s at %04X:%04X\r\n", vector ? "invalid instruction" : "division error", vm_.get<uint16_t>(sp + 2u), vm_.get<uint16_t>(sp));
+        fprintf(stderr, "\r\nvrtl: %s at %04X:%04X\r\n", vector == 6 ? "invalid instruction" : vector ? "floating-point error" : "division error", vm_.get<uint16_t>(sp + 2u), vm_.get<uint16_t>(sp));
         return end(255, 2);
     }
     case 0x20: return end(0, 0);
-    case 0x21: return int21();
+    case 0x21: return remember(), int21();
     case 0x23: return end(0, 1);
     case 0x24: return set_low(g_->rax, 3); // fail
     case 0x27: return end(0, 3, static_cast<uint32_t>((g_->rdx & 0xFFFFu) + 15u) / 16u);
@@ -474,6 +576,7 @@ void Dos::int21() {
         return;
     }
     case 0x26: return make_psp(dx, psp_, vm_.get<uint16_t>(linear(psp_, kPspTop)));
+    case 0x29: return parse_name();
     case 0x2A:
     case 0x2C: {
         timespec now{};
@@ -508,7 +611,7 @@ void Dos::int21() {
         return set_low(g_->rax, 0);
     case 0x38:
         if (dx == 0xFFFF) return set_flag(kEflagsCf, false);
-        memcpy(vm_.at(ds_dx, 34), vm_.at(linear(kDosData, kCountry), 34), 34);
+        memcpy(vm_.at(ds_dx, kCountryBytes), vm_.at(linear(kDosData, kCountry), kCountryBytes), kCountryBytes);
         set16(g_->rbx, 1);
         return result(1);
     case 0x48: {
@@ -664,6 +767,25 @@ void Dos::int21() {
         memcpy(vm_.at(linear(g_->es.selector, g_->rdi), name.size() + 1u), name.c_str(), name.size() + 1u);
         return set_flag(kEflagsCf, false);
     }
+    case 0x55:
+        make_psp(dx, psp_, static_cast<uint16_t>(g_->rsi));
+        psp_ = dx;
+        return;
+    case 0x63:
+        if (al() == 0) set_seg(g_->ds, kDosData), set16(g_->rsi, kNoLeadBytes + 2u);
+        return set_low(g_->rax, 0);
+    case 0x65: return national();
+    case 0x69: { // the serial number of a drive
+        struct [[gnu::packed]] {
+            uint16_t level;
+            uint32_t serial;
+            char label[11], type[8];
+        } constexpr kInfo{0, 0, {'N', 'O', ' ', 'N', 'A', 'M', 'E', ' ', ' ', ' ', ' '}, {'F', 'A', 'T', '1', '6', ' ', ' ', ' '}};
+        if (al() != 0 || !vm_.at(ds_dx, sizeof(kInfo))) return fail(kBadFunction);
+        vm_.put(ds_dx, kInfo);
+        return set_flag(kEflagsCf, false);
+    }
+    case 0x71: return fail(0x7100); // no long file names
     case 0x67: { // a larger table of handles
         uint32_t at = 0;
         const uint16_t n = jft(psp_, at);

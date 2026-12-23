@@ -101,7 +101,7 @@ def test_dos(console, _peer):
         raise RuntimeError("The DOS program does not read a pipe")
     console.run("cd /dos")
     console.send(b"vrtl DOSTEST.EXE\r")
-    console.expect(b"dos: timer ok")
+    console.expect(b"dos: x87 ok")
     console.send(b"atyped line\r")
     if b"typed line\ntyped line\ndos: keyboard ok" not in console.receive():
         raise RuntimeError("The DOS test failed")

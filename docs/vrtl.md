@@ -5,7 +5,7 @@
 
 ```
 vrtl [-m MiB] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]... [-net user]
-vrtl FILE.com [ARGS]
+vrtl [-m MiB] FILE [ARGS]
 ```
 
 `-kernel` takes a Linux bzImage (boot protocol 2.02 or later, entered in 32-bit protected mode), which krnl's own bzImage
@@ -34,16 +34,38 @@ backend for hosts without such a CPU mode has to translate the code: it shall lo
 
 ## The machine
 
-One CPU, RAM from address 0, two 8259A, the 8254 with port 0x61, a 16550 at COM1, the CMOS clock and an 8042 without a
-keyboard. The register definitions are those of krnl's drivers (`include/hw/`). There is no local APIC or ACPI, and
+One CPU, RAM from address 0, two 8259A, the 8254 with port 0x61, a 16550 at COM1, the CMOS clock and an 8042 whose
+keyboard only DOS programs get. The register definitions are those of krnl's drivers (`include/hw/`). There is no local APIC or ACPI, and
 CPUID tells so. Each disk is a legacy VirtIO device on the PCI bus (configuration mechanism #1, I/O ports from 0xC000,
 level-triggered interrupts 11, 10, 9 and 5). A request is carried out while the guest waits at its notification. Ports and addresses without a device read as ones. CPUID leaf 0x40000010 has the TSC frequency in
 kHz. A guest ends the VM by a reset (8042, port 0xCF9 or 0x92, triple fault), by HLT with interrupts off, or by a write of
 0x2000 to port 0x604.
 
-DOS programs get a PSP with the command line and the functions of INT 10h, 16h, 1Ah, 20h, 21h and 29h that console
-programs use; there are no file functions. Each vector points to a stub of an `OUT` and `IRET`, and `vrtl` performs the
-service at that `OUT`: the same way on every backend.
+## DOS
+
+`vrtl FILE [ARGS]` runs a `.COM` or `.EXE` program (which of them, the file itself tells) with a BIOS and DOS 5 of
+`vrtl`'s own:
+
+```
+vrtl command.com
+vrtl sort.com < text.txt > sorted.txt
+```
+
+Each vector points to a stub of an `OUT` and `IRET` in ROM, and `vrtl` performs the service at that `OUT`: the same way
+on every backend. A service that has to wait goes back into its stub to `HLT`, so interrupts arrive meanwhile. The timer
+(IRQ 0, 18.2 Hz) and the keyboard (IRQ 1) are those of the machine, and programs may take over their vectors.
+
+- **Files**: drive C is the current directory of the host, and `..` does not lead out of it (symbolic links do). Names are
+  found in any case; new ones get small letters. Searches show only the names that DOS can have (8.3).
+- **Memory**: the chain of memory blocks in the lower 640 KiB. `-m` sets the size of the whole memory on backends with
+  protected mode, which INT 15h tells and moves; on VM86 it is 1 MiB + 64 KiB.
+- **Programs** start others (INT 21h, AH=4Bh), load them only, as debuggers do, or load overlays. The exit code of the
+  first one is that of `vrtl`.
+- **Input and output**: typed bytes become key strokes, escape sequences those of cursor and function keys. If the input is
+  a file or pipe, the functions of DOS read it directly. Output goes to the terminal, and to the text screen at B800:0000.
+
+There are no file control blocks (functions 0Fh to 24h), long names, extended memory manager, DPMI or access to disks by
+INT 13h. A function that is missing is reported.
 
 ## Network
 

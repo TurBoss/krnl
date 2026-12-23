@@ -13,7 +13,7 @@ inline constexpr uint64_t kCr4Pse = 1u << 4, kCr4Pae = 1u << 5, kCr4Vmxe = 1u <<
 inline constexpr uint64_t kEflagsFixed = 1u << 1, kEflagsCf = 1u << 0, kEflagsZf = 1u << 6, kEflagsIf = 1u << 9, kEflagsVm = 1u << 17;
 inline constexpr uint64_t kEferSce = 1u << 0, kEferLme = 1u << 8, kEferLma = 1u << 10, kEferNxe = 1u << 11, kEferSvme = 1u << 12;
 
-inline constexpr uint8_t kVecDb = 1, kVecNmi = 2, kVecUd = 6, kVecGp = 13, kVecPf = 14, kVecAc = 17, kVecMc = 18;
+inline constexpr uint8_t kVecDb = 1, kVecNmi = 2, kVecUd = 6, kVecGp = 13, kVecPf = 14, kVecMf = 16, kVecAc = 17, kVecMc = 18;
 
 inline constexpr uint32_t kMsrTsc = 0x10, kMsrApicBase = 0x1B, kMsrFeatureControl = 0x3A;
 inline constexpr uint32_t kMsrSysenterCs = 0x174, kMsrSysenterEsp = 0x175, kMsrSysenterEip = 0x176;

@@ -455,7 +455,7 @@ struct IntelVmx {
         vmwrite(kVmcsProcCtls, adjust_ctl(proc | (vm.unpaged ? kProcCr3 : 0u), true_ctls ? kMsrVmxTrueProcCtls : kMsrVmxProcCtls));
         if (paged && (cr4 & hw::kCr4Pae) && !(efer & hw::kEferLma)) load_pdptes(vm, cr3);
 
-        vmwrite(kVmcsExcBitmap, kExcBitmap | (vm.vm86_emul ? 1u << hw::kVecGp : 0u));
+        vmwrite(kVmcsExcBitmap, kExcBitmap | (vm.vm86_emul ? 1u << hw::kVecGp : 0u) | (cr0 & hw::kCr0Ne ? 0u : 1u << hw::kVecMf));
         if (!vm.vm86_emul) {
             vmwrite(kVmcsGuestRflags, (rflags & ~hw::kEflagsVm) | hw::kEflagsFixed);
             return;
@@ -900,6 +900,10 @@ private:
         switch (raw_reason) {
         case kExitException: {
             const uint32_t info = static_cast<uint32_t>(vmread(kVmcsExitIntInfo)), vector = info & 0xFFu;
+            if (vector == hw::kVecMf) { // the CPU itself runs with NE set
+                out->reason = abi::kVmExitFpu;
+                return false;
+            }
             if (vector == hw::kVecNmi) asm volatile("int $2");
             else if (vector == hw::kVecMc) asm volatile("int $18");
             else vm.pending = (info & kEventMask) | ((info & abi::kVmEventError) ? vmread(kVmcsExitIntError) << 32 : 0u);

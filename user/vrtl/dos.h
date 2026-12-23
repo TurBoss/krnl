@@ -23,6 +23,7 @@ public:
     void install(Machine& machine);
     void service(Machine& machine, abi::VmRegs& regs) final;
     void type(Machine& machine, uint8_t c) override;
+    bool room(Machine& machine) const override;
 
 protected:
     virtual void dos(uint32_t /*vector*/) {}
@@ -84,7 +85,7 @@ private:
         uint32_t refs = 0;
         std::string path; // of the host
     };
-    struct Frame { // of the program that waits for another one
+    struct Frame { // of a process: its last call of DOS
         abi::VmRegs regs;
         uint16_t psp, dta[2];
     };
@@ -97,6 +98,8 @@ private:
 
     void dos(uint32_t vector) override;
     void int21();
+    void national();
+    void parse_name();
     void result(uint16_t ax) { set16(g_->rax, ax), set_flag(hw::kEflagsCf, false); }
     void fail(uint16_t error);
     void answer(uint16_t error) { error ? fail(error) : set_flag(hw::kEflagsCf, false); }
@@ -117,6 +120,7 @@ private:
     uint16_t execute(const std::string& path, uint16_t environment, const std::string& tail, bool run, uint32_t block);
     uint16_t overlay(const std::string& path, uint16_t segment, uint16_t factor);
     void make_psp(uint16_t segment, uint16_t parent, uint16_t top);
+    void remember();
     void end(uint8_t code, uint8_t how, uint32_t keep = 0);
 
     // Files

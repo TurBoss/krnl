@@ -20,6 +20,7 @@ class Firmware {
 public:
     virtual void service(Machine& machine, abi::VmRegs& regs) = 0;
     virtual void type(Machine& machine, uint8_t c) = 0; // a byte of the terminal, which is the keyboard
+    virtual bool room(Machine& machine) const = 0;      // for such a byte
 
 protected:
     ~Firmware() = default;

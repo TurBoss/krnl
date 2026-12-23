@@ -14,9 +14,9 @@ namespace vrtl {
 
 using namespace hw;
 
-constexpr uint32_t kIrqTimer = 0, kIrqKbd = 1, kIrqUart = 4, kIrqAux = 12;
+constexpr uint32_t kIrqTimer = 0, kIrqKbd = 1, kIrqUart = 4, kIrqAux = 12, kIrqFpu = 13;
 constexpr int kFullMs = 100;
-constexpr uint16_t kResetPort = 0xCF9, kPort92 = 0x92;
+constexpr uint16_t kResetPort = 0xCF9, kPort92 = 0x92, kFpuBusy = 0xF0;
 constexpr uint16_t kAcpiPm1a = 0x604; // as QEMU's PC: S5 powers off
 constexpr uint32_t kAcpiSleep = 1u << 13;
 
@@ -42,15 +42,17 @@ static uint32_t measure_tsc_khz() {
 }
 
 bool Machine::take_input(int ms) {
-    // The UART's guest may not have read what came before; DOS reads a file or pipe itself.
-    const bool typing = !console_.at_end() && (firmware_ ? console_.is_terminal() : uart_.room() != 0);
+    // The guest may not have read what came before; DOS reads a file or pipe itself.
+    const bool input = !console_.at_end() && (!firmware_ || console_.is_terminal());
+    auto room = [this] { return firmware_ ? firmware_->room(*this) : uart_.room() != 0; };
+    const bool typing = input && room();
     fds_.clear();
     if (typing) fds_.push({0, POLLIN, 0});
     for (size_t i = 0; i < pci_.size(); ++i) pci_[i].add_fds(fds_);
-    if (!typing && !firmware_ && !console_.at_end() && (ms < 0 || ms > kFullMs)) ms = kFullMs;
+    if (!typing && input && (ms < 0 || ms > kFullMs)) ms = kFullMs;
     if (fds_.size() || ms) poll(fds_.data(), static_cast<nfds_t>(fds_.size()), ms);
     if (typing && fds_[0].revents) {
-        for (int c = 0; (firmware_ || uart_.room()) && (c = console_.read(0)) >= 0;) {
+        for (int c = 0; room() && (c = console_.read(0)) >= 0;) {
             if (firmware_) firmware_->type(*this, static_cast<uint8_t>(c));
             else uart_.receive(static_cast<uint8_t>(c));
         }
@@ -173,6 +175,12 @@ bool Machine::handle(abi::VmRun& r) {
         if (r.rflags & kEflagsIf) wait();
         else stop_ = Stop::kHalted;
         return true;
+    case abi::kVmExitFpu:
+        pics_.set_irq(kIrqFpu, true);
+        if (r.rflags & kEflagsIf) return true;
+        report(r);
+        stop_ = Stop::kHalted; // the CPU would wait for ever
+        return true;
     case abi::kVmExitCpuid:
         cpuid(r);
         r.flags |= abi::kVmRunGprs;
@@ -228,6 +236,10 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
     if (port == kPs2Data || port == kPs2Stat) {
         ps2_.io(port, in, v);
         if (ps2_.reset()) stop_ = Stop::kReset;
+        return true;
+    }
+    if (port == kFpuBusy) {
+        if (!in) pics_.set_irq(kIrqFpu, false);
         return true;
     }
     if (!in && port == kResetPort && (v & 4u)) stop_ = Stop::kReset;
@@ -338,6 +350,7 @@ void Machine::report(const abi::VmRun& r) {
     const abi::VmExit& ex = r.exit;
     auto x = [](uint64_t v) { return static_cast<unsigned long long>(v); };
     if (ex.reason == abi::kVmExitMmio) fprintf(stderr, "\r\nvrtl: cannot emulate the guest's %s 0x%llx", ex.io_is_in ? "read of" : "write to", x(ex.mmio_gpa));
+    else if (ex.reason == abi::kVmExitFpu) fprintf(stderr, "\r\nvrtl: x87 error with interrupts off");
     else fprintf(stderr, "\r\nvrtl: unhandled exit %u", ex.reason);
     fprintf(stderr, " (%s code 0x%llx info 0x%llx 0x%llx)\r\n", abi::vm_backend_name(vm_.caps().backend), x(ex.vendor_code), x(ex.vendor_info1), x(ex.vendor_info2));
     abi::VmRegs g{};

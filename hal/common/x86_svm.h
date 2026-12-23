@@ -131,6 +131,7 @@ struct AmdSvm {
     static constexpr uint32_t kIntInvlpga    = 1u << 26;
     static constexpr uint32_t kIntIoio       = 1u << 27;
     static constexpr uint32_t kIntMsr        = 1u << 28;
+    static constexpr uint32_t kIntFerrFreeze = 1u << 30;
     static constexpr uint32_t kIntShutdown   = 1u << 31;
 
     // Intercept misc2 bits (0x010): VMRUN, VMMCALL, VMLOAD, VMSAVE, STGI, CLGI, SKINIT; MONITOR, both MWAITs, XSETBV
@@ -150,7 +151,7 @@ struct AmdSvm {
     enum ExitCode : uint64_t {
         kExitReadDr0 = 0x20, kExitWriteDr0 = 0x30, kExitDr3 = 0x33, kExitExc0 = 0x40, kExitExcEnd = 0x60,
         kExitIntr = 0x60, kExitNmi = 0x61, kExitVintr = 0x64, kExitRdpmc = 0x6F, kExitCpuid = 0x72, kExitInvd = 0x76,
-        kExitHlt = 0x78, kExitInvlpga = 0x7A, kExitIoio = 0x7B, kExitMsr = 0x7C, kExitShutdown = 0x7F, kExitVmrun = 0x80,
+        kExitHlt = 0x78, kExitInvlpga = 0x7A, kExitIoio = 0x7B, kExitMsr = 0x7C, kExitFerrFreeze = 0x7E, kExitShutdown = 0x7F, kExitVmrun = 0x80,
         kExitVmmcall = 0x81, kExitSkinit = 0x86, kExitMonitor = 0x8A, kExitXsetbv = 0x8D, kExitNpf = 0x400,
     };
 
@@ -267,7 +268,7 @@ struct AmdSvm {
             vmcb->intercept_dr = kIntDr0to3;
             // Delivery of #AC and #DB can loop in the CPU forever; a machine check is the host's.
             vmcb->intercept_exc = (1u << hw::kVecDb) | (1u << hw::kVecAc) | (1u << hw::kVecMc);
-            vmcb->intercept_misc1 = kIntIntr | kIntNmi | kIntRdpmc | kIntCpuid | kIntInvd | kIntHlt | kIntInvlpga | kIntIoio | kIntMsr | kIntShutdown;
+            vmcb->intercept_misc1 = kIntIntr | kIntNmi | kIntRdpmc | kIntCpuid | kIntInvd | kIntHlt | kIntInvlpga | kIntIoio | kIntMsr | kIntFerrFreeze | kIntShutdown;
             vmcb->intercept_misc2 = kIntSvmInsns | kIntMonitor;
             vmcb->v_tpr_irq = kVintrMasking;
             vmcb->msrpm_base_pa = msrpm_pa;
@@ -499,6 +500,9 @@ private:
             out->io_is_in = info == 0 ? 1u : 0u;
             out->mmio_gpa = vm.regs.rcx & 0xFFFFFFFFu;
             out->insn_len = finish_insn(vmcb, 2u);
+            break;
+        case kExitFerrFreeze:
+            out->reason = abi::kVmExitFpu;
             break;
         case kExitShutdown:
             out->reason = abi::kVmExitShutdown;

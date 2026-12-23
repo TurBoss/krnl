@@ -1776,7 +1776,7 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
             return true;
         }
         if (f->vector != 13u) { // Other exception
-            out->reason = abi::kVmExitVendor;
+            out->reason = f->vector == 16u ? abi::kVmExitFpu : abi::kVmExitVendor;
             return true;
         }
 

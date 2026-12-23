@@ -1,4 +1,4 @@
-; DOS test program, an .EXE of two segments: files, directories, memory, child programs, timer and keyboard
+; DOS test program, an .EXE of two segments: files, directories, memory, child programs, x87 errors, timer and keyboard
 ; nasm -f bin -o DOSTEST.EXE dostest.asm; the same source with -DCHILD is the CHILD.COM it runs
 ; Copyright (C) 2026 René Rebe <rene@exactco.de>
 ; SPDX-License-Identifier: GPL-2.0-only
@@ -217,6 +217,24 @@ wait_:  hlt
         mov dx, ok_timer
         call print
 
+        push ds                         ; an x87 error by IRQ 13
+        mov ax, cs
+        mov ds, ax
+        mov ax, 0x2575
+        mov dx, OFF(fpu_irq)
+        int 0x21
+        pop ds
+        fninit
+        fldcw [divide]
+        fld1
+        fldz
+        fdivp st1, st0
+        fwait
+        cmp byte [cs:OFF(fpu_irqs)], 1
+        jne fail
+        mov dx, ok_fpu
+        call print
+
         mov ah, 0x00                    ; a key by the BIOS, then a line by DOS
         int 0x16
         cmp ax, 0x1E61                  ; a
@@ -245,6 +263,17 @@ fail:   push ax
 print:  mov ah, 9
         int 0x21
         ret
+fpu_irq:
+        push ax
+        inc byte [cs:OFF(fpu_irqs)]
+        out 0xF0, al
+        fnclex
+        mov al, 0x20
+        out 0xA0, al
+        out 0x20, al
+        pop ax
+        iret
+fpu_irqs: db 0
 psp:    dw 0
         align 16, db 0
 code_end:
@@ -264,6 +293,8 @@ ok_directories: db 'dos: directories ok', 13, 10, '$'
 ok_child:       db 'dos: child ok', 13, 10, '$'
 ok_flags:       db 'dos: flags ok', 13, 10, '$'
 ok_timer:       db 'dos: timer ok', 13, 10, '$'
+ok_fpu:         db 'dos: x87 ok', 13, 10, '$'
+divide:         dw 0x37B
 ok_keyboard:    db 'dos: keyboard ok', 13, 10, '$'
 failed:         db 'dos: FAILED', 13, 10, '$'
 buffer:         times 5000 db 0
