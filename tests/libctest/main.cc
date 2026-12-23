@@ -24,7 +24,7 @@ bool jump_ok();
 bool serve_ok();
 
 static bool copy_program(const char* from, const char* to) {
-    const int in = open(from, O_RDONLY), out = open(to, O_WRONLY | O_CREAT | O_TRUNC);
+    const int in = open(from, O_RDONLY), out = open(to, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     bool ok = in >= 0 && out >= 0;
     char buf[4096];
     for (ssize_t n; ok && (n = read(in, buf, sizeof(buf))) != 0;) ok = n > 0 && write(out, buf, static_cast<size_t>(n)) == n;
@@ -139,7 +139,7 @@ extern "C" int main(int argc, char** argv) {
     // Names with spaces keep their full spelling through the directory read ABI.
     bool fs_ok = false;
     if (mkdir("/var/tmp/lctmp", 0755) == 0) {
-        const int f = open("/var/tmp/lctmp/a", O_WRONLY | O_CREAT);
+        const int f = open("/var/tmp/lctmp/a", O_WRONLY | O_CREAT, 0666);
         if (f >= 0) {
             write(f, "posix-fs", 8);
             const bool synced = fsync(f) == 0;
@@ -147,7 +147,7 @@ extern "C" int main(int argc, char** argv) {
             struct stat st{};
             if (synced && stat("/var/tmp/lctmp/a", &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 8 &&
                 rename("/var/tmp/lctmp/a", "/var/tmp/lctmp/b") == 0) {
-                const int sf = open("/var/tmp/lctmp/space file", O_WRONLY | O_CREAT | O_TRUNC);
+                const int sf = open("/var/tmp/lctmp/space file", O_WRONLY | O_CREAT | O_TRUNC, 0666);
                 const bool space_file = sf >= 0 && write(sf, "space", 5) == 5;
                 if (sf >= 0) close(sf);
                 const bool space_dir = mkdir("/var/tmp/lctmp/space dir", 0755) == 0;
@@ -341,7 +341,7 @@ extern "C" int main(int argc, char** argv) {
         const size_t plen = strlen(payload);
         bool wr_ok = false, rd_ok = false, st_ok = false, cwd_ok = false, ren_ok = false, unl_ok = false;
 
-        int fd = open(long_file, O_CREAT | O_RDWR | O_TRUNC);
+        int fd = open(long_file, O_CREAT | O_RDWR | O_TRUNC, 0666);
         if (fd >= 0) {
             const ssize_t wn = write(fd, payload, plen);
             wr_ok = (wn == static_cast<ssize_t>(plen));

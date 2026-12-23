@@ -133,7 +133,7 @@ void dump_ppm(const char* path, int w, int h) {
     auto* rgb = static_cast<uint8_t*>(malloc(static_cast<size_t>(w) * static_cast<size_t>(h) * 3u));
     if (!rgb) return;
     glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, rgb);
-    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd >= 0) {
         char hdr[64]{};
         const int hl = snprintf(hdr, sizeof(hdr), "P6\n%d %d\n255\n", w, h);

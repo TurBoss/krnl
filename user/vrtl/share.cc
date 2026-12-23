@@ -247,7 +247,7 @@ int Share::create(Id directory, std::string_view name, int flags, uint32_t mode,
     if (const int error = path_in(directory, name, path)) return error;
     const bool exists = lstat(path.c_str(), &st) == 0;
     if (exists && (flags & O_EXCL || !S_ISREG(st.st_mode))) return EEXIST;
-    file = std::make_shared<ShareFile>(::open(path.c_str(), (flags & (O_ACCMODE | O_TRUNC)) | O_CLOEXEC | (exists ? 0 : O_CREAT | O_EXCL)));
+    file = std::make_shared<ShareFile>(::open(path.c_str(), (flags & (O_ACCMODE | O_TRUNC)) | O_CLOEXEC | (exists ? 0 : O_CREAT | O_EXCL), 0600));
     if (file->fd < 0) return errno;
     int error = exists ? 0 : own(path, mode, owner);
     if (!error) error = enter(directory, name, path, id, st);

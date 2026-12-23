@@ -515,6 +515,9 @@ void creation(const char* dir) {
     check(again >= 0 && close(again) == 0 && unlink(path) == 0, "without O_EXCL", again);
     FILE* created = fopen(path, "w+x");
     check(created && fclose(created) == 0 && unlink(path) == 0, "fopen with x of a new file", errno);
+    const int secret = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    check(secret >= 0 && fstat(secret, &st) == 0 && close(secret) == 0 && unlink(path) == 0 && (st.st_mode & 0777) == 0600,
+          "the permissions of a new file", static_cast<int>(st.st_mode & 0777));
 }
 
 // A terminal takes as much as fits: a short count, then EAGAIN.
@@ -978,7 +981,7 @@ int one_line() {
 void close_on_exec() {
     enum { kPlain, kMarked, kOpened, kCopy, kCopy2, kCopy3, kLow, kCleared, kSocket, kBound, kUdp, kPipe, kPipeOut, kTerminal, kCount };
     int fd[kCount];
-    fd[kPlain] = open(kFile, O_RDONLY | O_CREAT);
+    fd[kPlain] = open(kFile, O_RDONLY | O_CREAT, 0666);
     fd[kMarked] = dup(fd[kPlain]);
     check(flag(fd[kMarked]) == 0 && fcntl(fd[kMarked], F_SETFD, FD_CLOEXEC) == 0 && flag(fd[kMarked]) == FD_CLOEXEC, "F_SETFD", fd[kMarked]);
     check(flag(fd[kPlain]) == 0, "flag of the other descriptor", fd[kPlain]); // of the same open file

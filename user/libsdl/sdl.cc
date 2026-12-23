@@ -376,7 +376,7 @@ void dump_backbuffer_ppm(const char* path) {
     const int dw = (w >= 512) ? (w / 2) : w;
     const int dh = (h >= 384) ? (h / 2) : h;
     const int step = (w >= 512) ? 2 : 1;
-    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd >= 0) {
         char hdr[64]{};
         int p = 0;

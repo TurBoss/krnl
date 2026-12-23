@@ -844,9 +844,10 @@ void* memmove(void* dst, const void* src, size_t n) {
 
 int memcmp(const void* a, const void* b, size_t n) { return usr::memops::compare(a, b, n); }
 
-int open(const char* path, int flags, ...) {
+static int open_file(const char* path, int flags, mode_t mode) {
     if (!path) { errno = EINVAL; return -1; }
-    const uint32_t kf = to_kern_open_flags(flags);
+    uint32_t kf = to_kern_open_flags(flags);
+    if (flags & O_CREAT) kf |= abi::kCreateMode | ((mode & abi::kCreateModeMask) << abi::kCreateModeShift);
     const int32_t r = ring_call_retry(libc_ring(), usr::make_sqe(abi::OpCode::kOpen, 0,
                                                                  reinterpret_cast<uintptr_t>(path),
                                                                  static_cast<uint32_t>(strlen(path)),
@@ -861,11 +862,27 @@ int open(const char* path, int flags, ...) {
     return -1;
 }
 
+// Only with O_CREAT there is a mode to read.
+#define CREATION_MODE(mode)                              \
+    mode_t mode = 0;                                     \
+    if (flags & O_CREAT) {                               \
+        va_list ap;                                      \
+        va_start(ap, flags);                             \
+        mode = static_cast<mode_t>(va_arg(ap, int));     \
+        va_end(ap);                                      \
+    }
+
+int open(const char* path, int flags, ...) {
+    CREATION_MODE(mode)
+    return open_file(path, flags, mode);
+}
+
 int openat(int dirfd, const char* path, int flags, ...) {
+    CREATION_MODE(mode)
     JoinedPath jp;
     const char* resolved = jp.resolve(dirfd, path);
     if (!resolved) { errno = ENOENT; return -1; }
-    return open(resolved, flags);
+    return open_file(resolved, flags, mode);
 }
 
 ssize_t readfile(int dirfd, const char* pathname, void* buf, size_t count, int flags) {
@@ -935,7 +952,7 @@ ssize_t writefile(int dirfd, const char* pathname, const void* buf, size_t count
         if (!ring_batch_3(libc_ring(), s_open, s_write, s_close, res)) { errno = EIO; return -1; }
         return io_result(res[0] < 0 ? res[0] : res[1]);
     }
-    const int fd = open(path, oflags);
+    const int fd = open(path, oflags, 0666);
     if (fd < 0) return -1;
     const ssize_t n = write_at(fd, buf, count, 0);
     const int error = errno;
@@ -1773,7 +1790,7 @@ FILE* fopen(const char* path, const char* mode) {
     else if (mode[0] == 'a') flags |= O_CREAT | O_APPEND;
     else if (mode[0] != 'r') { errno = EINVAL; return nullptr; }
     if (strchr(mode, 'e')) flags |= O_CLOEXEC;
-    const int fd = open(path, flags);
+    const int fd = open(path, flags, 0666);
     if (fd < 0) return nullptr;
     FILE* f = new_stream(fd);
     if (!f) close(fd);

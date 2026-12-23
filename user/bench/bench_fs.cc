@@ -13,7 +13,7 @@ namespace {
 bool probe_writable_dir(const char* dir) {
     char path[96]{};
     snprintf(path, sizeof(path), "%s/.bf_probe", dir);
-    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) return false;
     const ssize_t wn = write(fd, "ok", 2);
     close(fd);
@@ -55,7 +55,7 @@ bool bench_seq_io(const char* dir) {
     if (!buf) return false;
 
     // Sequential write.
-    const int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    const int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (wfd < 0) {
         free(buf);
         printf("[bench_fs] seq open write failed: %s\n", path);
@@ -135,7 +135,7 @@ bool bench_bulk_4m(const char* dir) {
     if (!buf) return false;
     for (size_t i = 0; i < kChunk; ++i) buf[i] = static_cast<uint8_t>((i * 13u + 0x37u) & 0xFFu);
 
-    const int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    const int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (wfd < 0) {
         free(buf);
         return false;
@@ -206,7 +206,7 @@ bool bench_hot_cache(const char* dir) {
     uint8_t* buf = static_cast<uint8_t*>(malloc(kChunk));
     if (!buf) return false;
 
-    const int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+    const int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (wfd < 0) {
         free(buf);
         return false;
@@ -349,7 +349,7 @@ bool bench_concurrent_fs(const char* dir) {
             uint8_t* buf = static_cast<uint8_t*>(malloc(kChunk));
             if (!buf) _exit(1);
 
-            const int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC);
+            const int wfd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
             if (wfd < 0) _exit(2);
             for (uint32_t c = 0; c < kChunks; ++c) {
                 const uint8_t pat = static_cast<uint8_t>((w * 37u + c * 11u + 0x11u) & 0xFFu);
