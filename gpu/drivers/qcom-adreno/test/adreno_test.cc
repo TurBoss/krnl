@@ -13,6 +13,7 @@
 #include "drivers/qcom-adreno/gmu.h"
 #include "drivers/qcom-adreno/gpu.h"
 #include "drivers/qcom-adreno/cs.h"
+#include "drivers/qcom-adreno/desc.h"
 #include "drivers/qcom-adreno/layout.h"
 #include "drivers/qcom-adreno/hfi.h"
 #include "drivers/qcom-adreno/mmu.h"
@@ -1521,6 +1522,117 @@ static void test_cs() {
     CHECK(refused([](cs::Program& q, cs::Dispatch&) { q.pvt_iova = 0; }));
 }
 
+// ---- formats and descriptors ----
+
+static void test_desc() {
+    using P = abi::PipeFmt;
+    CHECK_EQ(fmt::info(P::kR8G8B8A8Unorm).tex, 0x30u);
+    CHECK(fmt::info(P::kB8G8R8A8Unorm).swap == fmt::Swap::kWxyz);
+    CHECK_EQ(fmt::info(P::kR10G10B10A2Unorm).rt, 0x37u);
+    CHECK_EQ(fmt::info(P::kR9G9B9E5Float).rt, fmt::kFmtNone);
+    CHECK_EQ(fmt::info(P::kBc3Unorm).block_w, 4u);
+    CHECK_EQ(fmt::info(P::kB2G3R3Unorm).cpp, 0u);
+    CHECK(fmt::info(P::kR8G8Unorm).flags & fmt::kRg8);
+    // Every supported format is consistent: a hardware format, and render formats only for single texel blocks
+    for (uint32_t i = 1; i < uint32_t(P::kCount); ++i) {
+        const fmt::Info fi = fmt::info(P(i));
+        if (!fi.cpp) continue;
+        CHECK(fi.tex != fmt::kFmtNone);
+        CHECK(fi.rt == fmt::kFmtNone || (fi.block_w == 1 && (fi.cpp & (fi.cpp - 1)) == 0));
+    }
+
+    uint32_t d[desc::kDwords];
+    layout::Layout L;
+    layout::Desc ld;
+    ld.width = ld.height = 64;
+    CHECK(layout::compute(ld, L));
+    desc::View v;
+    v.format = P::kR8G8B8A8Unorm;
+    CHECK(desc::image(d, L, 0x100000, v));
+    CHECK_EQ(d[0], 3u | (0u << 4 | 1u << 7 | 2u << 10 | 3u << 13) | 0x30u << 22);
+    CHECK_EQ(d[1], 64u | 64u << 15);
+    CHECK_EQ(d[2], 2u | 256u << 7 | 1u << 29);
+    CHECK_EQ(d[3], 4u | 1u << 28);
+    CHECK_EQ(d[4], 0x101000u);
+    CHECK_EQ(d[5], 1u << 17);
+    CHECK_EQ(d[7], 0x100000u);
+    CHECK_EQ(d[9], 64u);
+    CHECK_EQ(d[10], 1u | 2u << 8 | 4u << 12);
+    v.format = P::kR16Float; // other block size
+    CHECK(!desc::image(d, L, 0x100000, v));
+    v.format = P::kR8G8B8A8Unorm;
+    CHECK(!desc::image(d, L, 0x100010, v));
+    v.levels = 2;
+    CHECK(!desc::image(d, L, 0x100000, v));
+
+    // Linear BGRA keeps its swap; tiled ones always use WZYX
+    ld = layout::Desc{};
+    ld.width = 100, ld.height = 10, ld.tile = layout::Tile::kLinear;
+    CHECK(layout::compute(ld, L));
+    v = desc::View{};
+    v.format = P::kB8G8R8A8Unorm;
+    CHECK(desc::image(d, L, 0, v));
+    CHECK_EQ(d[0] >> 30, uint32_t(fmt::Swap::kWxyz));
+    CHECK_EQ(d[0] & 3u, 0u);
+    CHECK_EQ(d[3] >> 28 & 1u, 0u);
+    // RGB565 reads alpha as one, also through a view swizzle
+    ld = layout::Desc{};
+    ld.width = ld.height = 32, ld.cpp = 2;
+    CHECK(layout::compute(ld, L));
+    v.format = P::kB5G6R5Unorm;
+    v.swiz[0] = fmt::kW;
+    CHECK(desc::image(d, L, 0, v));
+    CHECK_EQ(d[0] >> 4 & 7u, uint32_t(fmt::kOne));
+    CHECK_EQ(d[0] >> 13 & 7u, uint32_t(fmt::kOne));
+    CHECK_EQ(d[0] >> 30, 0u);
+
+    // 3D: depth and the minimum slice size; cube: depth counts cubes
+    ld = layout::Desc{};
+    ld.width = 32, ld.height = 24, ld.depth = 8, ld.levels = 3, ld.is_3d = true;
+    CHECK(layout::compute(ld, L));
+    v = desc::View{};
+    v.format = P::kR8G8B8A8Unorm, v.type = desc::Type::k3d, v.levels = 3;
+    CHECK(desc::image(d, L, 0, v));
+    CHECK_EQ(d[5] >> 17, 8u);
+    CHECK_EQ(d[3], 2u | 1u << 23);
+    CHECK_EQ(d[2] >> 29, 3u);
+    ld = layout::Desc{};
+    ld.width = ld.height = 16, ld.layers = 12;
+    CHECK(layout::compute(ld, L));
+    v = desc::View{};
+    v.format = P::kR8G8B8A8Unorm, v.type = desc::Type::kCube, v.layers = 12;
+    CHECK(desc::image(d, L, 0, v));
+    CHECK_EQ(d[5] >> 17, 2u);
+    v.layers = 7;
+    CHECK(!desc::image(d, L, 0, v));
+
+    // Buffers: 64 byte base, texel offset; three component texels move the base further down
+    CHECK(desc::buffer(d, P::kR32G32B32A32Float, 0x10010, 160));
+    CHECK_EQ(d[4], 0x10000u);
+    CHECK_EQ(d[2], 1u << 16 | 4u << 29);
+    CHECK_EQ(d[1], 10u);
+    CHECK(desc::buffer(d, P::kR32G32B32Float, 0x10044, 120));
+    CHECK_EQ(d[4], 0xffc0u);
+    CHECK_EQ(d[2] >> 16 & 0x3fu, 11u);
+    CHECK(!desc::buffer(d, P::kBc1Unorm, 0, 64));
+
+    // Samplers
+    desc::Sampler sm;
+    sm.min = sm.mag = abi::PipeFilter::kLinear, sm.mip = sm.mip_linear = true;
+    sm.wrap[0] = abi::PipeWrap::kClampToEdge, sm.wrap[2] = abi::PipeWrap::kClamp;
+    sm.lod_bias = -1, sm.compare = true, sm.func = abi::PipeCompare::kLess, sm.max_aniso = 16, sm.border = 3;
+    uint32_t ss[desc::kSamplerDwords], sat = 0;
+    CHECK(desc::sampler(ss, sm, &sat));
+    CHECK_EQ(sat, 4u);
+    CHECK_EQ(ss[0], 1u | 2u << 1 | 2u << 3 | 1u << 5 | 0u << 8 | 3u << 11 | 4u << 14 | 0x1f00u << 19);
+    CHECK_EQ(ss[1], 1u << 1 | 4095u << 8);
+    CHECK_EQ(ss[2], 1u << 5 | 3u << 7);
+    sm = desc::Sampler{};
+    CHECK(desc::sampler(ss, sm, &sat));
+    CHECK_EQ(ss[0], 0u);
+    CHECK_EQ(ss[1], 1u << 6 | 4095u << 8);
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -1533,6 +1645,7 @@ int main() {
     test_gpu_failures();
     test_layout();
     test_cs();
+    test_desc();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

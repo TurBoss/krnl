@@ -1,0 +1,123 @@
+// Adreno 7xx formats of textures, render targets and vertex fetch
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Hardware format numbers from a6xx_enums.xml a6xx_format; pairing with API formats as freedreno's fd6 format table
+
+#include "drivers/qcom-adreno/fmt.h"
+
+namespace fb::adreno::fmt {
+
+namespace {
+
+constexpr Info make(uint8_t hw, uint8_t cpp, uint8_t flags, Swap swap = Swap::kWzyx, uint8_t rt = 0) {
+    Info i{};
+    i.tex = hw, i.cpp = cpp, i.flags = flags, i.swap = swap;
+    i.rt = flags & kRt ? (rt ? rt : hw) : kFmtNone;
+    if (flags & kAlphaOne) i.swiz[3] = kOne;
+    return i;
+}
+constexpr Info block(uint8_t hw, uint8_t cpp, uint8_t flags) {
+    Info i = make(hw, cpp, flags | kTex);
+    i.block_w = i.block_h = 4;
+    return i;
+}
+
+constexpr uint8_t kTRV = kTex | kRt | kVtx, kTR = kTex | kRt, kTV = kTex | kVtx;
+
+} // namespace
+
+Info info(abi::PipeFmt f) {
+    using P = abi::PipeFmt;
+    switch (f) {
+        case P::kR8Unorm: return make(0x03, 1, kTRV);
+        case P::kR8Snorm: return make(0x04, 1, kTRV);
+        case P::kR8Uint: return make(0x05, 1, kTRV);
+        case P::kR8Sint: return make(0x06, 1, kTRV);
+        case P::kB4G4R4A4Unorm: return make(0x08, 2, kTR, Swap::kWxyz);
+        case P::kB5G5R5A1Unorm: return make(0x0a, 2, kTR, Swap::kWxyz);
+        case P::kB5G6R5Unorm: return make(0x0e, 2, kTR | kAlphaOne, Swap::kWxyz);
+        case P::kR8G8Unorm: return make(0x0f, 2, kTRV | kRg8);
+        case P::kR8G8Snorm: return make(0x10, 2, kTRV | kRg8);
+        case P::kR8G8Uint: return make(0x11, 2, kTRV | kRg8);
+        case P::kR8G8Sint: return make(0x12, 2, kTRV | kRg8);
+        case P::kR16Unorm: return make(0x15, 2, kTRV);
+        case P::kR16Snorm: return make(0x16, 2, kTRV);
+        case P::kR16Float: return make(0x17, 2, kTRV);
+        case P::kR16Uint: return make(0x18, 2, kTRV);
+        case P::kR16Sint: return make(0x19, 2, kTRV);
+        case P::kB8G8R8Unorm: return make(0x21, 3, kTV | kAlphaOne, Swap::kWxyz);
+        case P::kR8G8B8A8Unorm: return make(0x30, 4, kTRV);
+        case P::kR8G8B8A8Srgb: return make(0x30, 4, kTR | kSrgb);
+        case P::kB8G8R8A8Unorm: return make(0x30, 4, kTRV, Swap::kWxyz);
+        case P::kB8G8R8A8Srgb: return make(0x30, 4, kTR | kSrgb, Swap::kWxyz);
+        case P::kX8B8G8R8Unorm: return make(0x30, 4, kTR | kAlphaOne, Swap::kXyzw);
+        case P::kR8G8B8A8Snorm: return make(0x32, 4, kTRV);
+        case P::kR8G8B8A8Uint: return make(0x33, 4, kTRV);
+        case P::kR8G8B8A8Sint: return make(0x34, 4, kTRV);
+        case P::kR9G9B9E5Float: return make(0x35, 4, kTex | kAlphaOne);
+        case P::kR10G10B10A2Unorm: return make(0x36, 4, kTRV, Swap::kWzyx, 0x37); // render targets: the _DEST format
+        case P::kR10G10B10A2Uint: return make(0x3a, 4, kTRV);
+        case P::kR11G11B10Float: return make(0x42, 4, kTRV | kAlphaOne);
+        case P::kR16G16Unorm: return make(0x43, 4, kTRV);
+        case P::kR16G16Snorm: return make(0x44, 4, kTRV);
+        case P::kR16G16Float: return make(0x45, 4, kTRV);
+        case P::kR16G16Uint: return make(0x46, 4, kTRV);
+        case P::kR16G16Sint: return make(0x47, 4, kTRV);
+        case P::kR32Float: return make(0x4a, 4, kTRV);
+        case P::kR32Uint: return make(0x4b, 4, kTRV);
+        case P::kR32Sint: return make(0x4c, 4, kTRV);
+        case P::kR16G16B16A16Unorm: return make(0x60, 8, kTRV);
+        case P::kR16G16B16A16Snorm: return make(0x61, 8, kTRV);
+        case P::kR16G16B16A16Float: return make(0x62, 8, kTRV);
+        case P::kR16G16B16A16Uint: return make(0x63, 8, kTRV);
+        case P::kR16G16B16A16Sint: return make(0x64, 8, kTRV);
+        case P::kR32G32Float: return make(0x67, 8, kTRV);
+        case P::kR32G32Uint: return make(0x68, 8, kTRV);
+        case P::kR32G32Sint: return make(0x69, 8, kTRV);
+        case P::kR32G32B32Uint: return make(0x72, 12, kTV | kAlphaOne);
+        case P::kR32G32B32Sint: return make(0x73, 12, kTV | kAlphaOne);
+        case P::kR32G32B32Float: return make(0x74, 12, kTV | kAlphaOne);
+        case P::kR32G32B32A32Float: return make(0x82, 16, kTRV);
+        case P::kR32G32B32A32Uint: return make(0x83, 16, kTRV);
+        case P::kR32G32B32A32Sint: return make(0x84, 16, kTRV);
+
+        case P::kZ16Unorm: return make(0x15, 2, kTR | kDepth);
+        case P::kZ24UnormS8Uint: return make(0xa0, 4, kTR | kDepth | kStencil);
+        case P::kZ32Float: return make(0x4a, 4, kTR | kDepth);
+        // Stencil view of Z24S8: four 8 bit integers in XYZW order put the stencil into X
+        case P::kS8Uint: {
+            Info i = make(0x33, 4, kTex, Swap::kXyzw);
+            i.swiz[1] = i.swiz[2] = kZero, i.swiz[3] = kOne;
+            return i;
+        }
+
+        case P::kBc1Unorm: return block(0xb3, 8, 0);
+        case P::kBc1Srgb: return block(0xb3, 8, kSrgb);
+        case P::kBc2Unorm: return block(0xb4, 16, 0);
+        case P::kBc2Srgb: return block(0xb4, 16, kSrgb);
+        case P::kBc3Unorm: return block(0xb5, 16, 0);
+        case P::kBc3Srgb: return block(0xb5, 16, kSrgb);
+        case P::kBc4Unorm: return block(0xb7, 8, 0); // the _FAST variants, as freedreno samples RGTC
+        case P::kBc4Snorm: return block(0xb9, 8, 0);
+        case P::kBc5Unorm: return block(0xbb, 16, 0);
+        case P::kBc5Snorm: return block(0xbd, 16, 0);
+        case P::kBc6hUfloat: return block(0xbe, 16, 0);
+        case P::kBc6hSfloat: return block(0xbf, 16, 0);
+        case P::kBc7Unorm: return block(0xc0, 16, 0);
+        case P::kBc7Srgb: return block(0xc0, 16, kSrgb);
+        case P::kEtc2Rgb8Unorm: return block(0xb0, 8, 0);
+        case P::kEtc2Rgb8Srgb: return block(0xb0, 8, kSrgb);
+        case P::kEtc2Rgb8A1Unorm: return block(0xb2, 8, 0);
+        case P::kEtc2Rgb8A1Srgb: return block(0xb2, 8, kSrgb);
+        case P::kEtc2Rgba8Unorm: return block(0xb1, 16, 0);
+        case P::kEtc2Rgba8Srgb: return block(0xb1, 16, kSrgb);
+        case P::kEacR11Unorm: return block(0xad, 8, 0);
+        case P::kEacR11Snorm: return block(0xae, 8, 0);
+        case P::kEacRg11Unorm: return block(0xab, 16, 0);
+        case P::kEacRg11Snorm: return block(0xac, 16, 0);
+        default: return Info{};
+    }
+}
+
+} // namespace fb::adreno::fmt

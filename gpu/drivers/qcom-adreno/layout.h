@@ -46,9 +46,12 @@ struct Layout {
     uint64_t meta_layer_stride = 0; // per layer and per 3D slice
     uint64_t min_slice = 0; // 3D: the slice size at which levels stop shrinking (TEX_CONST_3 MIN_LAYERSZ), 0: none
     uint32_t base_align = 64;
+    uint32_t width = 0, height = 0, depth = 0, samples = 1;
     uint32_t cpp = 0; // including samples
     bool ubwc = false;
     bool layer_first = true;
+    bool tile_all = false;    // descriptors: TILE_ALL
+    uint32_t pitch_log2 = 6;  // log2 of the pitch alignment in bytes
     uint32_t meta_block_w = 0, meta_block_h = 0;
 
     uint64_t surface_offset(uint32_t level, uint32_t layer) const {

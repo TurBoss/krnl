@@ -78,6 +78,7 @@ bool compute(const Desc& d, Layout& out) {
     if (d.force_ubwc && !ubwc) return false;
     const bool tile_all = d.depth_stencil || d.force_ubwc;
     out.cpp = cpp, out.ubwc = ubwc, out.layer_first = !d.is_3d;
+    out.width = d.width, out.height = d.height, out.depth = d.depth, out.samples = d.samples;
     out.meta_block_w = ubwc ? bw : 0, out.meta_block_h = ubwc ? bh : 0;
 
     // Three channel formats align their pitch as the matching four channel one
@@ -93,6 +94,7 @@ bool compute(const Desc& d, Layout& out) {
         out.base_align = 64;
     }
     const uint32_t pitch_align = 64u << pitch_shift;
+    out.pitch_log2 = 6 + pitch_shift, out.tile_all = tile_all && tile_level0;
     const uint64_t pitch0 = d.pitch ? d.pitch : align(uint64_t(div_up(d.width, d.block_w)) * cpp, pitch_align);
     if (pitch0 % pitch_align || pitch0 > 0xffffffffu) return false;
 
