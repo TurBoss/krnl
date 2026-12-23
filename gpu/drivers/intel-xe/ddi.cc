@@ -1,4 +1,4 @@
-// Intel Xe (DG1) DDI ports: combo PHY signal levels, hotplug, DP AUX channel, DPCD, EDID over AUX and DP link training
+// Intel Xe (DG1) DDI ports: combo PHY signal levels, hotplug and DP link training
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -11,9 +11,7 @@ namespace {
 
 using namespace reg;
 
-// DPCD and AUX request codes (DisplayPort 1.4, include/drm/display/drm_dp.h).
-constexpr uint8_t kAuxI2cWrite = 0x0, kAuxI2cRead = 0x1, kAuxI2cMot = 0x4, kAuxNativeWrite = 0x8, kAuxNativeRead = 0x9;
-constexpr uint8_t kAuxReplyAck = 0, kAuxReplyDefer = 2;
+// DPCD addresses (DisplayPort 1.4, include/drm/display/drm_dp.h).
 constexpr uint32_t kDpcdLinkBwSet = 0x100, kDpcdTrainingPatternSet = 0x102, kDpcdDownspreadCtrl = 0x107;
 constexpr uint32_t kDpcdLaneStatus = 0x202, kDpcdSetPower = 0x600;
 constexpr uint8_t kTpsScramblingDisable = 0x20, kMaxSwingReached = 0x04, kMaxPreemphReached = 0x20;
@@ -48,78 +46,6 @@ uint32_t dp_level(uint8_t vs, uint8_t pe) {
 
 uint32_t phy_reg(const PortInfo& p, uint32_t off) { return combo_phy_base(p.phy) + off; }
 
-bool aux_send(Device& d, uint32_t ch, const uint8_t* tx, uint32_t tx_len, uint8_t* rx, uint32_t& rx_len) {
-    const uint32_t ctl = dp_aux_ch_ctl(ch);
-    if (!d.wait(ctl, kAuxSendBusy, 0, 10000)) return false;
-    for (uint32_t i = 0; i < 5; ++i) {
-        uint32_t w = 0;
-        for (uint32_t b = 0; b < 4; ++b) w = w << 8 | (i * 4 + b < tx_len ? tx[i * 4 + b] : 0);
-        if (i * 4 < tx_len) d.wr(dp_aux_ch_data(ch, i), w);
-    }
-    // skl_get_aux_send_ctl(): fast wake sync 18 and sync 32 pulses (intel_dp_aux.c:153-235)
-    const uint32_t send = kAuxSendBusy | kAuxDone | bit(29) | kAuxTimeOutError | kAuxTimeOutMax | kAuxReceiveError |
-                          tx_len << kAuxSizeShift | (18 - 1) << kAuxFwSyncShift | (32 - 1);
-    uint32_t st = 0;
-    for (uint32_t attempt = 0; attempt < 5; ++attempt) {
-        d.wr(ctl, send);
-        if (!d.wait(ctl, kAuxSendBusy, 0, 10000)) return false;
-        st = d.rd(ctl);
-        d.wr(ctl, st | kAuxDone | kAuxTimeOutError | kAuxReceiveError);
-        if (st & kAuxTimeOutError) continue;
-        if (st & kAuxReceiveError) {
-            d.delay_us(500);
-            continue;
-        }
-        if (st & kAuxDone) break;
-    }
-    if (!(st & kAuxDone) || (st & (kAuxTimeOutError | kAuxReceiveError))) return false;
-    const uint32_t n = (st & kAuxSizeMask) >> kAuxSizeShift;
-    if (n == 0 || n > 20) return false;
-    rx_len = n < rx_len ? n : rx_len;
-    for (uint32_t i = 0; i < rx_len; i += 4) {
-        const uint32_t w = d.rd(dp_aux_ch_data(ch, i / 4));
-        for (uint32_t b = 0; b < 4 && i + b < rx_len; ++b) rx[i + b] = static_cast<uint8_t>(w >> (24 - 8 * b));
-    }
-    return true;
-}
-
-// One AUX request with DEFER retries (drm_dp_dpcd_access / drm_dp_i2c_do_msg); returns the payload length.
-int32_t aux_req(Device& d, const PortInfo& p, uint8_t req, uint32_t addr, const uint8_t* wbuf, uint32_t len,
-                uint8_t* rbuf) {
-    uint8_t tx[20];
-    tx[0] = static_cast<uint8_t>(req << 4 | (addr >> 16 & 0xf));
-    tx[1] = static_cast<uint8_t>(addr >> 8);
-    tx[2] = static_cast<uint8_t>(addr);
-    tx[3] = static_cast<uint8_t>(len ? len - 1 : 0);
-    const bool write = !(req & 1);
-    uint32_t tx_len = len ? 4 : 3;
-    if (write && len)
-        for (uint32_t i = 0; i < len; ++i) tx[tx_len++] = wbuf[i];
-    for (uint32_t retry = 0; retry < 32; ++retry) {
-        uint8_t rx[20];
-        uint32_t rx_len = sizeof(rx);
-        if (!aux_xfer(d, p, tx, tx_len, rx, rx_len)) return -1;
-        const uint8_t reply = req & 8 ? rx[0] >> 4 & 3 : rx[0] >> 6 & 3;
-        if ((req & 8) == 0 && (rx[0] >> 4 & 3) != kAuxReplyAck) { // native layer of an I2C reply
-            if ((rx[0] >> 4 & 3) == kAuxReplyDefer) {
-                d.delay_us(500);
-                continue;
-            }
-            return -1;
-        }
-        if (reply == kAuxReplyDefer) {
-            d.delay_us(500);
-            continue;
-        }
-        if (reply != kAuxReplyAck) return -1;
-        if (write) return static_cast<int32_t>(len);
-        const uint32_t got = rx_len - 1;
-        for (uint32_t i = 0; i < got && i < len; ++i) rbuf[i] = rx[1 + i];
-        return static_cast<int32_t>(got < len ? got : len);
-    }
-    return -1;
-}
-
 void set_train_levels(Device& d, Output& o, uint32_t lanes) {
     uint32_t levels[4];
     for (uint32_t ln = 0; ln < 4; ++ln) levels[ln] = dp_level(o.dp.vswing[ln < lanes ? ln : 0], o.dp.preemph[ln < lanes ? ln : 0]);
@@ -134,7 +60,7 @@ bool write_train_set(Device& d, Output& o, uint8_t pattern) {
         if (o.dp.vswing[ln] == 3) buf[1 + ln] |= kMaxSwingReached;
         if (o.dp.vswing[ln] + o.dp.preemph[ln] >= 3) buf[1 + ln] |= kMaxPreemphReached;
     }
-    return dpcd_write(d, *o.port, kDpcdTrainingPatternSet, buf, 1 + o.dp.lanes);
+    return intel::dpcd_write(d, aux_ch(*o.port), kDpcdTrainingPatternSet, buf, 1 + o.dp.lanes);
 }
 
 // intel_get_adjust_train(): the highest request of all lanes, capped by the level table (intel_dp_link_training.c).
@@ -211,64 +137,10 @@ void hpd_init(Device& d) {
 
 bool hpd_connected(Device& d, const PortInfo& p) { return (d.rd(kSdeIsr) & sde_ddi_hotplug(p.hpd)) != 0; }
 
-bool aux_xfer(Device& d, const PortInfo& p, const uint8_t* tx, uint32_t tx_len, uint8_t* rx, uint32_t& rx_len) {
-    return aux_send(d, p.port, tx, tx_len, rx, rx_len);
-}
-
-bool dpcd_read(Device& d, const PortInfo& p, uint32_t addr, uint8_t* buf, uint32_t len) {
-    for (uint32_t off = 0; off < len;) {
-        const uint32_t n = len - off > 16 ? 16 : len - off;
-        const int32_t got = aux_req(d, p, kAuxNativeRead, addr + off, nullptr, n, buf + off);
-        if (got <= 0) return false;
-        off += static_cast<uint32_t>(got);
-    }
-    return true;
-}
-
-bool dpcd_write(Device& d, const PortInfo& p, uint32_t addr, const uint8_t* buf, uint32_t len) {
-    for (uint32_t off = 0; off < len;) {
-        const uint32_t n = len - off > 16 ? 16 : len - off;
-        if (aux_req(d, p, kAuxNativeWrite, addr + off, buf + off, n, nullptr) != static_cast<int32_t>(n)) return false;
-        off += n;
-    }
-    return true;
-}
-
-// E-DDC over I2C-over-AUX: segment pointer 0x30, offset and 16 byte reads at 0x50 (drm_dp_i2c_xfer).
-bool aux_edid(Device& d, const PortInfo& p, gpu::Vec<uint8_t>& out) {
-    auto read_block = [&](uint32_t block, uint8_t* dst) {
-        const uint8_t seg = static_cast<uint8_t>(block / 2), off = static_cast<uint8_t>(block % 2 * 128);
-        if (seg) {
-            if (aux_req(d, p, kAuxI2cWrite | kAuxI2cMot, 0x30, nullptr, 0, nullptr) < 0) return false;
-            if (aux_req(d, p, kAuxI2cWrite | kAuxI2cMot, 0x30, &seg, 1, nullptr) != 1) return false;
-        }
-        bool ok = aux_req(d, p, kAuxI2cWrite | kAuxI2cMot, 0x50, nullptr, 0, nullptr) >= 0 &&
-                  aux_req(d, p, kAuxI2cWrite | kAuxI2cMot, 0x50, &off, 1, nullptr) == 1 &&
-                  aux_req(d, p, kAuxI2cRead | kAuxI2cMot, 0x50, nullptr, 0, nullptr) >= 0;
-        for (uint32_t i = 0; ok && i < 128;) {
-            const int32_t got = aux_req(d, p, kAuxI2cRead | kAuxI2cMot, 0x50, nullptr, 16, dst + i);
-            ok = got > 0;
-            i += got > 0 ? static_cast<uint32_t>(got) : 0;
-        }
-        (void)aux_req(d, p, kAuxI2cRead, 0x50, nullptr, 0, nullptr); // stop
-        return ok;
-    };
-    out.clear();
-    if (!out.resize(128) || !read_block(0, out.data())) return false;
-    const uint32_t ext = out[126];
-    if (ext && out.resize(128u * (1 + ext)))
-        for (uint32_t b = 1; b <= ext; ++b)
-            if (!read_block(b, out.data() + 128 * b)) {
-                (void)out.resize(128u * b);
-                break;
-            }
-    return true;
-}
-
 bool dp_sink_power_on(Device& d, const PortInfo& p) {
     const uint8_t d0 = 1;
     for (uint32_t i = 0; i < 3; ++i) {
-        if (dpcd_write(d, p, kDpcdSetPower, &d0, 1)) {
+        if (intel::dpcd_write(d, aux_ch(p), kDpcdSetPower, &d0, 1)) {
             d.delay_us(1000);
             return true;
         }
@@ -289,7 +161,8 @@ bool dp_link_train(Device& d, Output& o, uint32_t trans) {
 
     uint8_t cfg[2] = {static_cast<uint8_t>(o.dp.rate / 27000), static_cast<uint8_t>(lanes | (o.dp.enhanced ? 0x80 : 0))};
     const uint8_t spread[2] = {0, 1}; // DOWNSPREAD_CTRL 0, MAIN_LINK_CHANNEL_CODING_SET 8b/10b
-    if (!dpcd_write(d, p, kDpcdLinkBwSet, cfg, 2) || !dpcd_write(d, p, kDpcdDownspreadCtrl, spread, 2))
+    const intel::AuxCh ch = aux_ch(p);
+    if (!intel::dpcd_write(d, ch, kDpcdLinkBwSet, cfg, 2) || !intel::dpcd_write(d, ch, kDpcdDownspreadCtrl, spread, 2))
         return d.fail("dp: link configuration write failed");
 
     d.wr(dp_tp_ctl(trans), kDpTpEnable | kDpTpPat1 | (o.dp.enhanced ? kDpTpEnhancedFrame : 0));
@@ -304,7 +177,7 @@ bool dp_link_train(Device& d, Output& o, uint32_t trans) {
     for (uint32_t loop = 0, same = 0; loop < 10 && same < 5; ++loop) {
         if (!write_train_set(d, o, 1 | kTpsScramblingDisable)) return d.fail("dp: TPS1 write failed");
         d.delay_us(100);
-        if (!dpcd_read(d, p, kDpcdLaneStatus, st, 6)) return d.fail("dp: lane status read failed");
+        if (!intel::dpcd_read(d, aux_ch(p), kDpcdLaneStatus, st, 6)) return d.fail("dp: lane status read failed");
         if (lanes_ok(st, lanes, kLaneCrDone)) {
             cr = true;
             break;
@@ -328,7 +201,7 @@ bool dp_link_train(Device& d, Output& o, uint32_t trans) {
         if (!write_train_set(d, o, static_cast<uint8_t>(pattern | (pattern == 7 ? 0 : kTpsScramblingDisable))))
             return d.fail("dp: training pattern write failed");
         d.delay_us(interval ? interval * 4000 : 400);
-        if (!dpcd_read(d, p, kDpcdLaneStatus, st, 6)) return d.fail("dp: lane status read failed");
+        if (!intel::dpcd_read(d, aux_ch(p), kDpcdLaneStatus, st, 6)) return d.fail("dp: lane status read failed");
         if (!lanes_ok(st, lanes, kLaneCrDone)) break;
         if (lanes_ok(st, lanes, kLaneCrDone | kLaneEqDone | kLaneSymbolLocked) && (st[2] & kInterlaneAlignDone)) {
             eq = true;
@@ -338,7 +211,7 @@ bool dp_link_train(Device& d, Output& o, uint32_t trans) {
         set_train_levels(d, o, lanes);
     }
     const uint8_t off = 0;
-    (void)dpcd_write(d, p, kDpcdTrainingPatternSet, &off, 1);
+    (void)intel::dpcd_write(d, aux_ch(p), kDpcdTrainingPatternSet, &off, 1);
     if (!eq) return d.fail("dp: channel equalization failed");
     set_source_pattern(d, trans, kDpTpNormal);
     d.log("dp: link trained, rate kHz ", o.dp.rate, " lanes ", lanes);

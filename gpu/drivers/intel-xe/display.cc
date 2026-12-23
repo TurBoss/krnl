@@ -27,7 +27,7 @@ bool parse_edid(Output& o, gpu::Vec<uint8_t>& raw) {
 bool detect_dp(Device& d, Output& o) {
     const PortInfo& p = *o.port;
     if (!power_well_enable(d, kPwrWellCtlAux, p.port, 0)) return false;
-    if (!dpcd_read(d, p, 0x000, o.dp.dpcd, sizeof(o.dp.dpcd)) || !o.dp.dpcd[0] || !o.dp.dpcd[1]) {
+    if (!intel::dpcd_read(d, aux_ch(p), 0x000, o.dp.dpcd, sizeof(o.dp.dpcd)) || !o.dp.dpcd[0] || !o.dp.dpcd[1]) {
         power_well_disable(d, kPwrWellCtlAux, p.port);
         return false;
     }
@@ -38,7 +38,7 @@ bool detect_dp(Device& d, Output& o) {
     if (lanes > 4) lanes = 4;
     o.max_clock = rate * lanes / 3; // 24 bpp payload of an 8b/10b link, kB/s per pixel kHz
     gpu::Vec<uint8_t> raw;
-    if (aux_edid(d, p, raw)) (void)parse_edid(o, raw);
+    if (intel::aux_edid(d, aux_ch(p), raw)) (void)parse_edid(o, raw);
     d.log("display: DP sink on port ", p.port, " DPCD rev ", o.dp.dpcd[0]);
     return true;
 }

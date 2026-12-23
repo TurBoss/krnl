@@ -6,6 +6,7 @@
 
 #include "xe.h"
 #include "regs.h"
+#include "drivers/intel-common/dp_aux.h"
 #include "drivers/common/mode.h"
 
 namespace fb::xe {
@@ -117,10 +118,7 @@ uint32_t dp_required_rate(uint32_t pixel_khz, uint32_t hdisplay, uint32_t lanes,
 void dp_m_n(uint32_t pixel_khz, uint32_t bpp, uint32_t lanes, uint32_t rate, DpMn& out);
 bool hpd_connected(Device& d, const PortInfo& p);
 void hpd_init(Device& d);
-bool aux_xfer(Device& d, const PortInfo& p, const uint8_t* tx, uint32_t tx_len, uint8_t* rx, uint32_t& rx_len);
-bool dpcd_read(Device& d, const PortInfo& p, uint32_t addr, uint8_t* buf, uint32_t len);
-bool dpcd_write(Device& d, const PortInfo& p, uint32_t addr, const uint8_t* buf, uint32_t len);
-bool aux_edid(Device& d, const PortInfo& p, gpu::Vec<uint8_t>& out);
+inline intel::AuxCh aux_ch(const PortInfo& p) { return {intel::dp_aux_ctl(p.port), reg::kAuxSendSkl}; }
 bool dp_link_train(Device& d, Output& o, uint32_t trans);
 
 // modeset.cc
