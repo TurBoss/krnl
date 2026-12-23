@@ -139,6 +139,7 @@ struct CgOptions {
     // Texture channel selects per unit, 3 bits each for r g b a from bit 0: 0 zero, 1 one, 4..7 r g b a of the texel, with
     // kTexSwizzle set; 0 for the entry is r g b a. Only before Gfx7.5, which has: bits 12..15, gathers of r g b a give integer 1.
     static constexpr uint16_t kTexSwizzle = 1u << 12;
+    static constexpr uint16_t kGatherBlue = 1u << 13; // Gfx7: gathers of green read blue (R32G32 formats, Mesa crocus_program.c:200)
     uint16_t tex_swizzle[kMaxTexUnits] = {};
     // GS on Gfx6
     const gpu::Vec<StreamOut>* streams = nullptr; // stream output
@@ -183,7 +184,7 @@ struct Program {
     gpu::Vec<uint16_t> pull;      // constant buffer bindings read through the data port
     uint32_t sbuf_mask = 0;       // storage buffers declared
     uint32_t tex_mask = 0;        // texture units sampled
-    uint32_t gather_mask = 0;     // Gfx7.5: and of these, gathered from at kBtGather + unit
+    uint32_t gather_mask = 0;     // Gfx7 and Gfx7.5: and of these, gathered from at kBtGather + unit
     uint32_t rect_mask = 0;       // and of these, with coordinates in texels
     uint32_t grfs = 0;            // registers used
     uint32_t insts = 0;

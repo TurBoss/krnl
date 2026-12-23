@@ -72,8 +72,10 @@ void random_event(uint32_t source) {
     g_random_lock.unlock();
 }
 
+bool random_seeded() { return __atomic_load_n(&g_random_seeded, __ATOMIC_ACQUIRE); }
+
 bool random_ready() {
-    if (__atomic_load_n(&g_random_seeded, __ATOMIC_ACQUIRE)) return true;
+    if (random_seeded()) return true;
     kern::SpinLockGuard guard(g_random_lock);
     begin();
     return g_random_seeded;

@@ -111,7 +111,7 @@ enum class TargetAuth : uint8_t { kNone = 0, kOpen, kWep, kWpa };
 // Hardware-agnostic 802.11 Station (STA) engine.
 struct WifiSta {
     WifiRadio radio{};
-    uint32_t (*rng_fn)(void*) = nullptr;
+    bool (*rng_fn)(void* ctx, uint8_t* out, size_t len) = nullptr; // false while there are no good random numbers
     void* rng_ctx = nullptr;
 
     WifiState   state = WifiState::kIdle;
@@ -185,7 +185,7 @@ struct WifiSta {
     uint8_t    eth_rx_head = 0;
     uint8_t    eth_rx_tail = 0;
 
-    void init(const WifiRadio& r, uint32_t (*rng)(void*) = nullptr, void* rctx = nullptr);
+    void init(const WifiRadio& r, bool (*rng)(void*, uint8_t*, size_t) = nullptr, void* rctx = nullptr);
     int32_t start_scan(uint32_t now_ms);
     int32_t connect_open(const uint8_t* ssid, size_t ssid_len, uint32_t now_ms);
     int32_t connect_wep(const uint8_t* ssid, size_t ssid_len, const uint8_t* key, size_t key_len, uint32_t now_ms);

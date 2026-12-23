@@ -1765,6 +1765,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
         });
     }
 
+    (void)random_ready(); // from the CPU's generator, if there is one
     start_ticks(boot.boot_cpu_id);
 
     kwrite("[kern] starting multi-server user space...\n");

@@ -20,6 +20,7 @@ KRNL_MATCH_DT("bcm-bt-uart");
 #include "bt/profiles/a2dp.h"
 #include "bt/profiles/hid.h"
 #include "common/klog.h"
+#include "common/random.h"
 #include "common/ring_client.h"
 
 // Satisfy freestanding vtable deleting-destructor reference and placement-new
@@ -202,6 +203,12 @@ struct BtService {
         hci.set_transport(&transport);
         l2cap.attach(&hci);
         smp.attach(&hci, &l2cap);
+        smp.set_random([](void* ctx, uint8_t* out, size_t len) {
+            abi::IoRing& io = *static_cast<BtService*>(ctx)->ring;
+            const bool ok = usr::wait_random(io, out, len);
+            if (!ok) usr::KlogLine(io).s("[bt] no random numbers for pairing yet");
+            return ok;
+        }, this);
         sdp.attach(&l2cap);
         gatt.attach(&l2cap);
 

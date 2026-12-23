@@ -611,10 +611,11 @@ struct Builder {
     }
 };
 
-// Control flow shape; with barriers the per-group masks live in 16-byte slots of state_regs() registers after the outputs
+// Control flow shape; with barriers or votes the per-group masks live in 16-byte slots of state_regs() registers after the outputs
 struct CfShape {
-    uint32_t barriers = 0, loop_depth = 0, if_depth = 0;
+    uint32_t barriers = 0, votes = 0, loop_depth = 0, if_depth = 0;
     bool cf = false;
+    uint32_t syncs() const { return barriers + votes; }
     uint32_t slots() const { return 4 + 3 * loop_depth + 2 * if_depth; } // exec, done, kill, iteration and resume words
 };
 
@@ -640,10 +641,11 @@ static CfShape cf_shape(const Module& m) {
         case gpu::shader::Op::kKill:
         case gpu::shader::Op::kRet: s.cf = true; break;
         case gpu::shader::Op::kBarrier: ++s.barriers; break;
+        case gpu::shader::Op::kVoteAny: ++s.votes; break;
         default: break;
         }
     }
-    s.cf |= s.barriers != 0;
+    s.cf |= s.syncs() != 0;
     return s;
 }
 
@@ -671,7 +673,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
 
     const CfShape shape = cf_shape(m);
     const bool has_cf = shape.cf;
-    const uint32_t num_barriers = shape.barriers;
+    const uint32_t num_barriers = shape.barriers, num_sync = shape.syncs();
 
     // Create entry, group loop, and exit blocks.
     Block* bEntry = f->newBlock(nullptr);
@@ -680,11 +682,15 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     Block* bNextG = f->newBlock(nullptr);
     Block* bExit = f->newBlock(nullptr);
 
-    // Pre-create resume blocks for barriers so bBody can dispatch to them via the group's resume word.
-    ::Vec<Block*> barrierResume;
-    if (num_barriers) {
-        barrierResume.resize(num_barriers);
-        for (uint32_t i = 0; i < num_barriers; ++i) barrierResume[i] = f->newBlock(nullptr);
+    // Resume blocks of barriers and votes in program order, which bBody dispatches to by the group's resume word
+    ::Vec<Block*> syncResume;
+    ::Vec<uint8_t> syncVote;
+    if (num_sync) {
+        syncResume.resize(num_sync), syncVote.resize(num_sync);
+        uint32_t i = 0;
+        for (const gpu::shader::Inst& in : m.code)
+            if (in.op == gpu::shader::Op::kBarrier || in.op == gpu::shader::Op::kVoteAny)
+                syncResume[i] = f->newBlock(nullptr), syncVote[i++] = in.op == gpu::shader::Op::kVoteAny;
     }
 
     Builder B{f, bEntry, use_vec, partial};
@@ -697,7 +703,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     ::Inst* ngWord = B.load(IT_W, 4, false, B.ptrAdd(ctxPtr, offsetof(RunCtx, ng)));
     ::Inst* quadWord = B.load(IT_W, 4, false, B.ptrAdd(ctxPtr, offsetof(RunCtx, quad)));
     ::Inst* barriersFlag = num_barriers ? B.load(IT_W, 4, false, B.ptrAdd(ctxPtr, offsetof(RunCtx, barriers))) : nullptr;
-    ::Inst* barrierIdIn = num_barriers ? B.load(IT_W, 4, false, B.ptrAdd(ctxPtr, offsetof(RunCtx, barrier_id))) : nullptr;
+    ::Inst* barrierIdIn = num_sync ? B.load(IT_W, 4, false, B.ptrAdd(ctxPtr, offsetof(RunCtx, barrier_id))) : nullptr;
 
     // Clear waiting flag on entry.
     B.store(4, B.ptrAdd(ctxPtr, offsetof(RunCtx, waiting)), B.c64(0));
@@ -708,8 +714,8 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     ::Inst* scratchR = B.slot(64, 16);
     B.scratch = scratchR;
 
-    // Memory-backed CF state (valid across loop back-edges and blocks): stack slots, or with barriers registers
-    // of the group after the outputs, so a resume continues with the masks the group had at its barrier.
+    // Memory-backed CF state (valid across loop back-edges and blocks): stack slots, or with barriers or votes registers
+    // of the group after the outputs, so a resume continues with the masks the group had at its barrier or vote.
     struct CfSlot {
         ::Inst* stack = nullptr;
         i64 off = 0;
@@ -717,7 +723,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     uint32_t nextCf = 0;
     auto cfSlot = [&]() -> CfSlot {
         const uint32_t s = nextCf++;
-        if (!num_barriers) return {B.slot(16, 16), 0};
+        if (!num_sync) return {B.slot(16, 16), 0};
         return {nullptr, static_cast<i64>(total_regs + s / 4) * static_cast<i64>(interp::kGroups * sizeof(interp::Reg)) +
                              static_cast<i64>(s % 4 * 16)};
     };
@@ -726,9 +732,11 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
 
     CfSlot execSlot, doneSlot, killSlot, wordSlot;
     if (has_cf) execSlot = cfSlot(), doneSlot = cfSlot(), killSlot = cfSlot(), wordSlot = cfSlot();
-    // instructions of repeated loop bodies at +0, resume word at +4: 0 fresh, 1..N waiting at barrier N, N + 1 finished
+    // instructions of repeated loop bodies at +0, resume word at +4: 0 fresh, 1..N waiting at barrier or vote N,
+    // N + 1 finished; the channels a waiting vote counts at +8
     auto iterAddr = [&]() { return at(wordSlot); };
     auto resumeAddr = [&]() { return B.ptrAdd(at(wordSlot), 4); };
+    auto voteAddr = [&]() { return B.ptrAdd(at(wordSlot), 8); };
     ::Vec<CfSlot> loopSavedSlot, loopBreakSlot, loopContSlot, ifSavedSlot, ifAltSlot;
     loopSavedSlot.resize(shape.loop_depth), loopBreakSlot.resize(shape.loop_depth), loopContSlot.resize(shape.loop_depth);
     ifSavedSlot.resize(shape.if_depth), ifAltSlot.resize(shape.if_depth);
@@ -743,6 +751,10 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     if (has_cf) B.store(4, loopInstsSlot, B.c64(0));
     ::Inst* waitSlot = num_barriers ? B.slot(4, 4) : nullptr;
     if (num_barriers) B.store(4, waitSlot, B.c64(0));
+    // The vote all groups waiting at it continue from in this pass (0: none), and its result over their channels
+    ::Inst* relSlot = shape.votes ? B.slot(4, 4) : nullptr;
+    ::Inst* voteSlot = shape.votes ? B.slot(4, 4) : nullptr;
+    if (shape.votes) B.store(4, relSlot, B.c64(0)), B.store(4, voteSlot, B.c64(0));
 
     ::Inst* gSlot = B.slot(4, 4);
     B.store(4, gSlot, B.c64(0));
@@ -779,16 +791,21 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
         if (has_cf) B.storeI(at(killSlot), v);
     };
 
-    // A resumed group continues at its own barrier with its saved state, a finished one only counts its kills.
-    if (num_barriers) {
+    // A resumed group continues at its own barrier with its saved state, or at the vote released in this pass; a
+    // finished or still waiting one only counts its kills.
+    if (num_sync) {
         Block* bFresh = f->newBlock(nullptr);
         Block* bResume = f->newBlock(nullptr);
-        B.condBr(B.op2(::Op::Eq, IT_W, barrierIdIn, B.c64(0)), bFresh, bResume);
+        ::Inst* rel = shape.votes ? B.load(IT_W, 4, false, relSlot) : B.c64(0);
+        ::Inst* fresh = B.op2(::Op::Eq, IT_W, B.op2(::Op::Or, IT_W, barrierIdIn, rel), B.c64(0));
+        B.condBr(fresh, bFresh, bResume);
         B.bb = bResume;
         ::Inst* rid = B.load(IT_W, 4, false, resumeAddr());
-        for (uint32_t bi = 0; bi < num_barriers; ++bi) {
-            Block* bNext = (bi + 1 < num_barriers) ? f->newBlock(nullptr) : bNextG;
-            B.condBr(B.op2(::Op::Eq, IT_W, rid, B.c64(bi + 1)), barrierResume[bi], bNext);
+        for (uint32_t si = 0; si < num_sync; ++si) {
+            Block* bNext = (si + 1 < num_sync) ? f->newBlock(nullptr) : bNextG;
+            ::Inst* go = B.op2(::Op::And, IT_W, B.op2(::Op::Eq, IT_W, rid, B.c64(si + 1)),
+                               B.op2(::Op::Eq, IT_W, rel, B.c64(syncVote[si] ? si + 1 : 0)));
+            B.condBr(go, syncResume[si], bNext);
             B.bb = bNext;
         }
         B.bb = bFresh;
@@ -1072,7 +1089,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
         uint32_t depth, start;
     };
     ::Vec<LoopFrame> loopStack;
-    uint32_t nextBarrier = 0;
+    uint32_t nextSync = 0;
 
     for (const gpu::shader::Inst& in : m.code) {
         const OpInfo& oi = op_info(in.op);
@@ -1121,10 +1138,19 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                     return B.op1(::Op::Bitcast, IT_F64, u64);
                 };
                 auto storeD = [&](uint32_t k, uint32_t l, ::Inst* dv) {
-                    if (dbl & 4u) dv = B.op2(::Op::FMax, IT_F64, cf64(0.0), B.op2(::Op::FMin, IT_F64, cf64(1.0), dv));
+                    // FMax and FMin take their second operand for a NaN: sat of a NaN is 0
+                    if (dbl & 4u) dv = B.op2(::Op::FMin, IT_F64, B.op2(::Op::FMax, IT_F64, dv, cf64(0.0)), cf64(1.0));
                     ::Inst* u64 = B.op1(::Op::Bitcast, IT_W, dv);
                     B.store(4, B.ptrAdd(scratchR, (2 * k) * 16 + l * 4), u64);
                     B.store(4, B.ptrAdd(scratchR, (2 * k + 1) * 16 + l * 4), B.op2(::Op::ShrL, IT_W, u64, B.c64(32)));
+                };
+                // DMin and DMax as fMinMax: y where it is less (greater) or x is a NaN
+                auto minMaxD = [&](bool max, ::Inst* x, ::Inst* y) -> ::Inst* {
+                    ::Inst* take = B.op2(::Op::Or, IT_W, B.op2(::Op::FLt, IT_W, max ? x : y, max ? y : x), B.op2(::Op::FNe, IT_W, x, x));
+                    ::Inst* m = B.op2(::Op::Sub, IT_W, B.c64(0), take);
+                    ::Inst* r = B.op2(::Op::Or, IT_W, B.op2(::Op::And, IT_W, m, B.op1(::Op::Bitcast, IT_W, y)),
+                                      B.op2(::Op::And, IT_W, B.op1(::Op::Not, IT_W, m), B.op1(::Op::Bitcast, IT_W, x)));
+                    return B.op1(::Op::Bitcast, IT_F64, r);
                 };
                 for (uint32_t k = 0; k < 2; ++k) {
                     if (!(dbl >> k & 1)) continue;
@@ -1140,8 +1166,8 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                         case gpu::shader::Op::kDRcp: storeD(k, l, B.op2(::Op::FDiv, IT_F64, cf64(1.0), x)); break;
                         case gpu::shader::Op::kDSqrt: storeD(k, l, B.op1(::Op::FSqrt, IT_F64, x)); break;
                         case gpu::shader::Op::kDRsq: storeD(k, l, B.op2(::Op::FDiv, IT_F64, cf64(1.0), B.op1(::Op::FSqrt, IT_F64, x))); break;
-                        case gpu::shader::Op::kDMin: storeD(k, l, B.op2(::Op::FMin, IT_F64, x, y)); break;
-                        case gpu::shader::Op::kDMax: storeD(k, l, B.op2(::Op::FMax, IT_F64, x, y)); break;
+                        case gpu::shader::Op::kDMin: storeD(k, l, minMaxD(false, x, y)); break;
+                        case gpu::shader::Op::kDMax: storeD(k, l, minMaxD(true, x, y)); break;
                         case gpu::shader::Op::kF2D: {
                             ::Inst* fv = B.load(IT_F32, 4, false, B.ptrAdd(scratchA, k * 16 + l * 4));
                             storeD(k, l, B.op1(::Op::FConv, IT_F64, fv));
@@ -1619,13 +1645,27 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
                     }
                 break;
 
+            // The vote counts the active channels of all groups of the run: each group waits at it with its own
+            // channels, the pass after the last one continues every group waiting at the earliest vote with them all.
             case gpu::shader::Op::kVoteAny: {
                 writeI = true;
                 const Lane4 activeCond = B.iOp2(::Op::And, B.iCmp(::Op::Ne, false, fetchI(in.src[0], 0, false), getViZero()), loadExec());
                 B.storeI(scratchR, activeCond);
                 ::Inst* any = B.c64(0);
                 for (int l = 0; l < 4; ++l) any = B.op2(::Op::Or, IT_W, any, B.load(IT_W, 4, false, B.ptrAdd(scratchR, l * 4)));
-                ::Inst* bit = B.op2(::Op::Ne, IT_W, any, B.c64(0));
+                flushRange(0, total_regs, true);
+                const uint32_t sid = ++nextSync;
+                B.store(4, voteAddr(), any);
+                Block* bYield = f->newBlock(nullptr);
+                Block* bCont = syncResume[sid - 1];
+                // A group without active channels takes no part and writes nothing
+                B.condBr(B.op2(::Op::Ne, IT_W, computeExec4(), B.c64(0)), bYield, bCont);
+                B.bb = bYield;
+                B.store(4, resumeAddr(), B.c64(sid));
+                B.br(bNextG);
+                B.bb = bCont;
+                if (use_vec) B.vl = B.vlen4();
+                ::Inst* bit = B.op2(::Op::Ne, IT_W, B.load(IT_W, 4, false, voteSlot), B.c64(0));
                 ::Inst* maskW = B.op2(::Op::And, IT_W, B.op2(::Op::Sub, IT_W, B.c64(0), bit), B.c64(static_cast<i64>(0xffffffffu)));
                 const Lane4 v = B.splatI(maskW);
                 for (uint32_t c = 0; c < 4; ++c)
@@ -1846,10 +1886,10 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
 
             case gpu::shader::Op::kBarrier: {
                 flushRange(0, total_regs, true);
-                const uint32_t bid = ++nextBarrier;
+                const uint32_t bid = ++nextSync;
                 Block* bActive = f->newBlock(nullptr);
                 Block* bYield = f->newBlock(nullptr);
-                Block* bCont = barrierResume[bid - 1];
+                Block* bCont = syncResume[bid - 1];
                 B.condBr(barriersFlag, bActive, bCont);
                 // A group without active lanes does not take part: the whole workgroup skips a uniformly skipped barrier
                 B.bb = bActive;
@@ -1884,7 +1924,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
 
     // Flush dirty outputs back to ctx->regs.
     flushRange(out_base, total_regs, false);
-    if (num_barriers) B.store(4, resumeAddr(), B.c64(num_barriers + 1));
+    if (num_sync) B.store(4, resumeAddr(), B.c64(num_sync + 1));
     B.br(bNextG);
 
     B.bb = bNextG;
@@ -1906,6 +1946,34 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
     B.br(bLoop);
 
     B.bb = bExit;
+    // Groups waiting at votes: the earliest wait in program order goes first, a barrier before them returns
+    if (shape.votes) {
+        ::Inst* first = B.c64(num_sync + 1);
+        ::Vec<::Inst*> rids, votes;
+        for (uint32_t g = 0; g < interp::kGroups; ++g) {
+            ::Inst* word = B.ptrAdd(regsBase, static_cast<i64>(g) * 64 + wordSlot.off + 4);
+            ::Inst* r = B.op2(::Op::Mul, IT_W, B.load(IT_W, 4, false, word), B.op2(::Op::LtU, IT_W, B.c64(g), ngWord));
+            ::Inst* earlier = B.op2(::Op::And, IT_W, B.op2(::Op::Ne, IT_W, r, B.c64(0)), B.op2(::Op::LtU, IT_W, r, first));
+            first = B.op2(::Op::Xor, IT_W, first, B.op2(::Op::And, IT_W, B.op2(::Op::Xor, IT_W, first, r), B.op2(::Op::Sub, IT_W, B.c64(0), earlier)));
+            rids.push(r), votes.push(B.load(IT_W, 4, false, B.ptrAdd(word, 4)));
+        }
+        ::Inst* isVote = B.c64(0);
+        for (uint32_t si = 0; si < num_sync; ++si)
+            if (syncVote[si]) isVote = B.op2(::Op::Or, IT_W, isVote, B.op2(::Op::Eq, IT_W, first, B.c64(si + 1)));
+        Block* bRelease = f->newBlock(nullptr);
+        Block* bReturn = f->newBlock(nullptr);
+        B.condBr(isVote, bRelease, bReturn);
+        B.bb = bRelease;
+        ::Inst* any = B.c64(0);
+        for (uint32_t g = 0; g < interp::kGroups; ++g)
+            any = B.op2(::Op::Or, IT_W, any, B.op2(::Op::Mul, IT_W, votes[g], B.op2(::Op::Eq, IT_W, rids[g], first)));
+        B.store(4, voteSlot, any);
+        B.store(4, relSlot, first);
+        B.store(4, gSlot, B.c64(0));
+        B.br(bLoop);
+        B.bb = bReturn;
+        if (!num_barriers) B.store(4, B.ptrAdd(ctxPtr, offsetof(RunCtx, barrier_id)), B.c64(num_sync + 1));
+    }
     if (num_barriers) {
         Block* bWait = f->newBlock(nullptr);
         Block* bDone = f->newBlock(nullptr);
@@ -1916,7 +1984,7 @@ static bool emit_shader(IRModule& M, bool use_vec, bool partial, bool has_fround
         B.br(bOut);
         // Finished: another resume runs nothing
         B.bb = bDone;
-        B.store(4, B.ptrAdd(ctxPtr, offsetof(RunCtx, barrier_id)), B.c64(num_barriers + 1));
+        B.store(4, B.ptrAdd(ctxPtr, offsetof(RunCtx, barrier_id)), B.c64(num_sync + 1));
         B.br(bOut);
         B.bb = bOut;
     }
@@ -2100,7 +2168,7 @@ void destroy(Compiled* c) {
 
 uint32_t state_regs(const Module& m) {
     const CfShape s = cf_shape(m);
-    return s.barriers ? (s.slots() + 3) / 4 : 0;
+    return s.syncs() ? (s.slots() + 3) / 4 : 0;
 }
 
 void run(const Compiled* c, RunCtx* ctx) {

@@ -139,12 +139,75 @@ int quad_cmp(long double a, long double b, int unord_ret) {
     return aneg ? -mag : mag;
 }
 
+long double quad_pack(uint64_t hi, uint64_t lo) {
+    uint64_t w[2];
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    w[0] = hi;
+    w[1] = lo;
+#else
+    w[0] = lo;
+    w[1] = hi;
+#endif
+    long double x;
+    __builtin_memcpy(&x, w, sizeof(x));
+    return x;
+}
+
+uint64_t quad_to_u64(uint64_t hi, uint64_t lo) {
+    if (hi >> 63) return 0;
+    const int32_t exp = static_cast<int32_t>((hi >> 48) & 0x7fffu);
+    if (exp < 16383) return 0;
+    const unsigned shift = static_cast<unsigned>(exp - 16383);
+    if (shift >= 64u) return ~uint64_t{0};
+    const uint64_t sig_hi = (hi & ((uint64_t{1} << 48) - 1u)) | (uint64_t{1} << 48);
+    if (shift <= 48u) return sig_hi >> (48u - shift);
+    return (sig_hi << (shift - 48u)) | (lo >> (112u - shift));
+}
+
+long double u64_to_quad(uint64_t u, bool neg) {
+    if (u == 0) return quad_pack(neg ? (uint64_t{1} << 63) : 0u, 0u);
+    const unsigned lz = static_cast<unsigned>(__builtin_clzll(u));
+    const uint64_t exp = 16383u + (63u - lz);
+    const uint64_t frac = (u << lz) << 1;
+    const uint64_t sign = neg ? (uint64_t{1} << 63) : 0u;
+    return quad_pack(sign | (exp << 48) | (frac >> 16), frac << 48);
+}
+
 } // namespace
 
 extern "C" {
 
 double __trunctfdf2(long double x) { return quad_to_double(x); }
+float __trunctfsf2(long double x) { return static_cast<float>(quad_to_double(x)); }
 long double __extenddftf2(double x) { return double_to_quad(x); }
+long double __extendsftf2(float x) { return double_to_quad(static_cast<double>(x)); }
+long double __floatunditf(uint64_t u) { return u64_to_quad(u, false); }
+long double __floatditf(int64_t s) {
+    if (s >= 0) return u64_to_quad(static_cast<uint64_t>(s), false);
+    return u64_to_quad(uint64_t{0} - static_cast<uint64_t>(s), true);
+}
+long double __floatunsitf(uint32_t u) { return u64_to_quad(u, false); }
+long double __floatsitf(int32_t s) { return __floatditf(s); }
+uint64_t __fixunstfdi(long double x) {
+    uint64_t hi, lo;
+    quad_unpack(x, &hi, &lo);
+    return quad_to_u64(hi, lo);
+}
+int64_t __fixtfdi(long double x) {
+    uint64_t hi, lo;
+    quad_unpack(x, &hi, &lo);
+    const bool neg = (hi >> 63) != 0;
+    const uint64_t mag = quad_to_u64(hi & ~(uint64_t{1} << 63), lo);
+    if (!neg) return mag >= (uint64_t{1} << 63) ? INT64_MAX : static_cast<int64_t>(mag);
+    if (mag >= (uint64_t{1} << 63)) return INT64_MIN;
+    return -static_cast<int64_t>(mag);
+}
+uint32_t __fixunstfsi(long double x) { return static_cast<uint32_t>(__fixunstfdi(x)); }
+int32_t __fixtfsi(long double x) { return static_cast<int32_t>(__fixtfdi(x)); }
+long double __addtf3(long double a, long double b) { return double_to_quad(quad_to_double(a) + quad_to_double(b)); }
+long double __subtf3(long double a, long double b) { return double_to_quad(quad_to_double(a) - quad_to_double(b)); }
+long double __multf3(long double a, long double b) { return double_to_quad(quad_to_double(a) * quad_to_double(b)); }
+long double __divtf3(long double a, long double b) { return double_to_quad(quad_to_double(a) / quad_to_double(b)); }
 int __unordtf2(long double a, long double b) {
     uint64_t ahi, alo, bhi, blo;
     quad_unpack(a, &ahi, &alo);

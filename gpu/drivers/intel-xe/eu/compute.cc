@@ -50,7 +50,7 @@ const char* Isel::cs_prologue() {
     p.grf_start = push_base = 1;
     const bool old = g.verx10 < 70;
     if (const char* e = old ? cs6_start() : nullptr) return e;
-    if (m.shared_bytes && !old && g.verx10 < 80) { // the index of the shared memory goes from the header to the state register
+    if (m.shared_bytes && g.verx10 == 75) { // the index of the shared memory goes from the header to the state register
         const Opnd sr{arf(kArfState, Type::kUW, 4), kNoV};
         once(emit(Op::kMov, sr, Opnd{scalar(grf(0, Type::kUW, 2)), kNoV})).order = kOrderWrite;
     }
@@ -412,6 +412,8 @@ void Isel::image(const S::Inst& x) {
         emit(Op::kAnd, rest, at, imm((1u << kImageTexelBits) - 1, Type::kUD));
         at = rest;
     }
+    // Gfx7.0 images are raw buffers: typed messages would need the render cache and a header (IVB vol. 4 part 1 p.261)
+    if (!ia.bytes && g.verx10 == 70 && (st || atom || n)) return fail("typed surface messages on Gfx7.0");
     for (uint32_t s = 0; !ia.bytes && (st || atom || n) && s < ia.surfaces; ++s) {
         if (ia.surfaces > 1) cmp(kCmZ, part_of, imm(s, Type::kUD));
         const uint8_t bti = static_cast<uint8_t>(ia.bti + s);
