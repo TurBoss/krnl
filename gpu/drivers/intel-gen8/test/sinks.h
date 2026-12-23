@@ -21,6 +21,48 @@ inline std::vector<uint8_t> make_edid(uint32_t ext, uint8_t tag) {
     return e;
 }
 
+// One detailed timing: kHz, active, blank, sync offset, sync width per direction, sync polarities
+struct Dtd {
+    uint32_t khz;
+    uint16_t ha, hb, hso, hsw, va, vb, vso, vsw;
+    bool hpos, vpos;
+};
+
+inline void block_sum(uint8_t* b) {
+    uint8_t sum = 0;
+    for (uint32_t i = 0; i < 127; ++i) sum = static_cast<uint8_t>(sum + b[i]);
+    b[127] = static_cast<uint8_t>(-sum);
+}
+
+// EDID 1.4 of a digital sink with up to four detailed timings, the first preferred; hdmi adds a CTA-861 block with
+// the HDMI vendor data block
+inline std::vector<uint8_t> make_edid_modes(const std::vector<Dtd>& dtds, bool hdmi) {
+    std::vector<uint8_t> e(hdmi ? 256 : 128, 0);
+    static constexpr uint8_t kHeader[] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00};
+    for (uint32_t i = 0; i < 8; ++i) e[i] = kHeader[i];
+    e[18] = 1, e[19] = 4, e[20] = 0x80 | 0x20, e[24] = 0x02, e[126] = hdmi ? 1 : 0;
+    for (size_t n = 0; n < dtds.size() && n < 4; ++n) {
+        const Dtd& t = dtds[n];
+        uint8_t* p = &e[54 + 18 * n];
+        p[0] = static_cast<uint8_t>(t.khz / 10), p[1] = static_cast<uint8_t>(t.khz / 10 >> 8);
+        p[2] = static_cast<uint8_t>(t.ha), p[3] = static_cast<uint8_t>(t.hb), p[4] = static_cast<uint8_t>((t.ha >> 8) << 4 | t.hb >> 8);
+        p[5] = static_cast<uint8_t>(t.va), p[6] = static_cast<uint8_t>(t.vb), p[7] = static_cast<uint8_t>((t.va >> 8) << 4 | t.vb >> 8);
+        p[8] = static_cast<uint8_t>(t.hso), p[9] = static_cast<uint8_t>(t.hsw);
+        p[10] = static_cast<uint8_t>((t.vso & 0xf) << 4 | (t.vsw & 0xf));
+        p[11] = static_cast<uint8_t>((t.hso >> 8) << 6 | (t.hsw >> 8) << 4 | (t.vso >> 4) << 2 | t.vsw >> 4);
+        p[17] = static_cast<uint8_t>(0x18 | (t.vpos ? 0x04 : 0) | (t.hpos ? 0x02 : 0));
+    }
+    block_sum(e.data());
+    if (hdmi) {
+        uint8_t* c = &e[128];
+        c[0] = 0x02, c[1] = 3, c[2] = 4 + 6;
+        static constexpr uint8_t kVsdb[] = {0x65, 0x03, 0x0c, 0x00, 0x10, 0x00}; // tag 3, length 5, OUI 000c03, CEC 1.0.0.0
+        for (uint32_t i = 0; i < 6; ++i) c[4 + i] = kVsdb[i];
+        block_sum(c);
+    }
+    return e;
+}
+
 // A DP receiver: DPCD and EDID over I2C-over-AUX; answers only at divider `need_div` if set. Training: clock
 // recovery locks once every lane drives swing `want_vs` or reports MAX_SWING_REACHED, which it requests until then.
 struct DpSink {
@@ -29,6 +71,7 @@ struct DpSink {
     uint32_t need_div = 0;
     uint8_t i2c_off = 0, i2c_seg = 0;
     uint8_t want_vs = 0;
+    uint32_t fail_rate = 0;         // channel equalization never completes at this link rate (kHz)
     std::vector<uint8_t> lane_sets; // TRAINING_LANE0_SET of every pattern write
     bool trained = false;
 
@@ -39,7 +82,7 @@ struct DpSink {
         bool cr = pat != 1 ? (dpcd[0x202] & 1) != 0 : true;
         for (uint32_t ln = 0; pat == 1 && ln < lanes; ++ln)
             if ((dpcd[0x103 + ln] & 3) < want_vs && !(dpcd[0x103 + ln] & 4)) cr = false;
-        const bool eq = cr && pat != 1;
+        const bool eq = cr && pat != 1 && dpcd[0x100] * 27000u != fail_rate;
         trained = trained || eq;
         const uint8_t lane = static_cast<uint8_t>((cr ? 1 : 0) | (eq ? 6 : 0));
         dpcd[0x202] = static_cast<uint8_t>(lanes >= 2 ? lane | lane << 4 : lane);

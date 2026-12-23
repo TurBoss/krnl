@@ -10,6 +10,7 @@
 #include "sinks.h"
 
 #include <stdio.h>
+#include <utility>
 #include <vector>
 
 namespace gen8_test {
@@ -86,6 +87,12 @@ struct Model {
 
     void written(uint32_t r, uint32_t v) {
         sinks.written(r, v);
+        if (logging) (void)log.push_back({r, v});
+        // TRANS_CONF state follows enable, DDI_BUF_CTL idle status follows disable (BDW vol 2c)
+        if (r == reg::kPipeConf || r == reg::kPipeConf + reg::kPipeStride || r == reg::kPipeConf + 2 * reg::kPipeStride ||
+            r == reg::kPipeConf + reg::kTransEdp)
+            at(r) = (v & ~reg::kTransState) | (v & reg::kTransEnable ? reg::kTransState : 0);
+        if (r >= 0x64000 && r < 0x64500 && (r & 0xff) == 0) at(r) = (v & ~(1u << 7)) | (v & 1u << 31 ? 0 : 1u << 7);
         if (r == reg::kFwMt || r == reg::kFwRender || r == reg::kFwChvRender || r == reg::kFwChvMedia) {
             const uint32_t ack = r == reg::kFwMt ? reg::kFwMtAck : r == reg::kFwRender ? reg::kFwRenderAck : r + 4;
             at(ack) = (at(ack) & ~(v >> 16)) | (v & v >> 16 & 0xffff);
@@ -138,6 +145,8 @@ struct Model {
     // 60 Hz on every pipe; the double buffered plane address latches at the frame's start
     static constexpr uint64_t kFrameUs = 16667;
     uint64_t frames = 0, src_frame = ~0ull, mixed = 0;
+    bool logging = false;
+    std::vector<std::pair<uint32_t, uint32_t>> log; // register writes while logging
     void frame() {
         const uint64_t f = g_card.now / kFrameUs;
         if (f == frames) return;

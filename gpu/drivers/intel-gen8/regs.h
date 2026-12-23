@@ -106,6 +106,19 @@ inline constexpr uint32_t kAuxSendGen9 = 3u << 26 | (18 - 1) << 5 | (32 - 1), kA
 // RAWCLK_FREQ of the LPT PCH, the raw clock in MHz at 9:0 (BDW vol 2c p.1222)
 inline constexpr uint32_t kRawclkFreq = 0xc6204, kAuxDivMask = 0x7ff;
 
+// BDW transcoder timings, M/N and TRANS_CONF beside kHtotal, kVtotal, kPipeConf (vol 2c HBLANK p.649, HSYNC p.656,
+// VBLANK p.1649, VSYNC p.1754, VSYNCSHIFT p.1755, TRANS_DATAM1 TU size 30:25, TRANS_DATAN1, TRANS_LINKM1,
+// TRANS_LINKN1; TRANS_CONF p.1454 interlace 22:21)
+inline constexpr uint32_t kHblank = 0x60004, kHsync = 0x60008, kVblank = 0x60010, kVsync = 0x60014, kVsyncShift = 0x60028;
+inline constexpr uint32_t kDataM1 = 0x60030, kDataN1 = 0x60034, kLinkM1 = 0x60040, kLinkN1 = 0x60044, kTuShift = 25;
+inline constexpr uint32_t kTransInterlaceMask = 3u << 21;
+
+// BDW watermarks (vol 2c p.1786-1792): WM_PIPE per pipe (primary 23:16, sprite 15:8, cursor 5:0), WM_LP1-3
+// (enable 31, latency 30:24, FBC 23:19, primary 18:8, cursor 7:0), WM_LP1-3_SPR, WM_LINETIME per pipe (IPS line
+// time 24:16, line time 8:0, 0.125 us), WM_MISC data buffer partitioning 0; SSKPD the memory latencies (vol 11 p.191)
+inline constexpr uint32_t kWmPipe = 0x45100, kWmLp1 = 0x45108, kWmLpSpr1 = 0x45120, kWmLinetime = 0x45270;
+inline constexpr uint32_t kWmMisc = 0x45260, kWmLpEnable = 1u << 31, kSskpd = 0x145d10;
+
 // BDW panel fitter, one per pipe (vol 2c PF_CTRL): enable, pipe 30:29, medium filter 0
 inline constexpr uint32_t kPfWinPos = 0x68070, kPfWinSize = 0x68074, kPfCtl = 0x68080, kPfPipeStride = 0x800;
 // SKL, ICL pipe scaler 1 (vol 2c PS_CTRL): enable, binding 27:25 0 for the pipe, medium filter 0
