@@ -2282,7 +2282,7 @@ $(USER_DIR)/ext2_cpupower.elf: user/ext2bin/cpupower.cc $(ACPI_HDRS) $(USER_DIR)
 	$(CXX) $(USER_CXXFLAGS) -I. -c $< -o $(USER_DIR)/ext2_cpupower.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_cpupower.o $(USER_DIR)/power_cpu_perf.o $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/ext2_mkfs.ext2.elf: user/ext2bin/mkfs_ext2.h include/fs/ext2.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+$(USER_DIR)/ext2_mkfs.ext2.elf: user/common/disk_size.h user/common/vec.h user/ext2bin/mkfs_ext2.h include/fs/ext2.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 
 $(USER_DIR)/ext2_tcpdump.elf $(USER_DIR)/ext2_fw.elf: user/common/ring_client.h $(ABI_HDRS)
 $(USER_DIR)/ext2_df.elf: user/common/fs_space.h $(ABI_HDRS)
@@ -2324,7 +2324,7 @@ $(SYSINFO_TOOLS:%=$(USER_DIR)/ext2_%.elf): $(USER_DIR)/ext2_sysinfo.elf
 	cp $< $@
 
 # These have the heap of libusr besides libc.
-$(USER_DIR)/ext2_login.elf $(USER_DIR)/ext2_chown.elf $(USER_DIR)/ext2_sysinfo.elf: $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/ext2_login.elf $(USER_DIR)/ext2_chown.elf $(USER_DIR)/ext2_sysinfo.elf $(USER_DIR)/ext2_mkfs.ext2.elf: $(USER_DIR)/ext2_%.elf: user/ext2bin/%.cc $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/ext2_$*.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/ext2_$*.o $(LIBC_LIB) $(USER_LIB)

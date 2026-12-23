@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "common/disk_size.h"
 #include "common/ring_client.h"
 #include "libc/fcntl.h"
 #include "libc/getopt.h"
@@ -55,48 +56,6 @@ bool map_shm(Dev& d) {
     if (d.shm_id <= 0) return false;
     d.shm = reinterpret_cast<uint8_t*>(usr::shm_map(d.ring, static_cast<uint32_t>(d.shm_id), kXferBytes));
     return d.shm != nullptr;
-}
-
-// Partition sizes come from the "<disk>.parts" listing of blk-srv; whole disks report none.
-uint64_t partition_bytes(const char* dev) {
-    const size_t n = strlen(dev);
-    size_t p = n;
-    while (p > 0 && dev[p - 1] >= '0' && dev[p - 1] <= '9') --p;
-    if (p == n || p < 2 || dev[p - 1] != 'p' || dev[p - 2] < '0' || dev[p - 2] > '9') return 0;
-    char* parts = static_cast<char*>(malloc(p + 6));
-    if (!parts) return 0;
-    memcpy(parts, dev, p - 1);
-    memcpy(parts + p - 1, ".parts", 7);
-    const int fd = open(parts, O_RDONLY);
-    free(parts);
-    if (fd < 0) return 0;
-    size_t cap = 1024, len = 0;
-    char* txt = static_cast<char*>(malloc(cap + 1));
-    for (ssize_t r; txt && (r = read(fd, txt + len, cap - len)) > 0;) {
-        len += static_cast<size_t>(r);
-        if (len == cap) {
-            cap *= 2;
-            char* t = static_cast<char*>(realloc(txt, cap + 1));
-            if (!t) { free(txt); txt = nullptr; }
-            txt = t;
-        }
-    }
-    close(fd);
-    if (!txt) return 0;
-    txt[len] = '\0';
-    uint64_t bytes = 0;
-    for (char* line = txt; line && *line;) {
-        char* next = strchr(line, '\n');
-        if (next) *next++ = '\0';
-        const char* sec = strstr(line, " sectors=");
-        if (strncmp(line, dev, n) == 0 && line[n] == ' ' && sec) {
-            bytes = strtoull(sec + 9, nullptr, 10) * 512u;
-            break;
-        }
-        line = next;
-    }
-    free(txt);
-    return bytes;
 }
 
 bool parse_u32(const char* s, uint32_t lo, uint32_t hi, uint32_t* out) {
@@ -211,7 +170,7 @@ extern "C" int main(int argc, char** argv) {
         fprintf(stderr, "mkfs.ext2: cannot open %s\n", path);
         return 1;
     }
-    p.dev_bytes = partition_bytes(path);
+    p.dev_bytes = usr::disk_bytes(path);
 
     // Refuse to overwrite an existing ext2 superblock unless forced.
     if (!force && ring_io(d, abi::OpCode::kRead, ext2::kSuperOffset, ext2::kSuperSize) == static_cast<int32_t>(ext2::kSuperSize) &&

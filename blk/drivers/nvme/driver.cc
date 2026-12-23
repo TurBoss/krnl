@@ -491,6 +491,7 @@ BlkDev* probe_nvme_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         if (lbads == 9u || lbads == 11u || lbads == 12u) {
             d.lba_shift = lbads;
             d.base.sector_size = 1u << lbads;
+            d.base.sectors = abi::le64_to_cpu(*reinterpret_cast<const volatile uint64_t*>(d.data_va)); // NSZE
         }
     }
 

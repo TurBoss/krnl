@@ -440,9 +440,12 @@ AhciDev* ahci_activate(AhciDev& d, abi::IoRing& ring) {
 // TRIM belongs to the current disk. Never inherit it from the previous occupant.
 void ahci_identify(AhciDev& d, abi::IoRing& ring) {
     d.base.discard = nullptr;
+    d.base.sectors = 0;
     const SgSeg id_seg{d.dma_pa + kBounceOff, 512u};
     if (!ahci_command(&d, ring, 0xECu, false, 0, 0, &id_seg, 1u)) return;
     const auto* idw = reinterpret_cast<const volatile uint16_t*>(d.dma_va + kBounceOff);
+    const bool lba48 = abi::le16_to_cpu(idw[83]) & (1u << 10);
+    for (uint32_t i = lba48 ? 4 : 2; i-- > 0;) d.base.sectors = d.base.sectors << 16 | abi::le16_to_cpu(idw[(lba48 ? 100 : 60) + i]);
     if (abi::le16_to_cpu(idw[169]) & 1u) d.base.discard = ahci_discard;
 }
 

@@ -12,13 +12,7 @@ using usr::VirtqDesc;
 using usr::kVringDescFNext;
 using usr::kVringDescFWrite;
 
-using hw::kVirtioBlkFDiscard, hw::kVirtioBlkTDiscard, hw::VirtioBlkReqHdr;
-
-struct VirtioBlkDiscard {
-    uint64_t sector;
-    uint32_t num_sectors;
-    uint32_t flags;
-};
+using hw::kVirtioBlkFDiscard, hw::kVirtioBlkTDiscard, hw::VirtioBlkRange, hw::VirtioBlkReqHdr;
 
 struct VirtioBlkDev {
     BlkDev base;
@@ -387,7 +381,7 @@ bool vblk_discard(BlkDev* self, abi::IoRing& ring, uint64_t sector, uint64_t cou
     auto* avail_ring = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->avail_off + 4);
     auto* used_idx_ptr = reinterpret_cast<volatile uint16_t*>(d->dma_va + d->used_off + 2);
     auto* hdr  = reinterpret_cast<volatile VirtioBlkReqHdr*>(d->dma_va + d->buf_off);
-    auto* seg  = reinterpret_cast<volatile VirtioBlkDiscard*>(d->dma_va + d->buf_off + 0x100);
+    auto* seg  = reinterpret_cast<volatile VirtioBlkRange*>(d->dma_va + d->buf_off + 0x100);
     auto* stat = reinterpret_cast<volatile uint8_t*>(d->dma_va + d->buf_off + 0x300);
 
     while (count > 0u) {
@@ -396,7 +390,7 @@ bool vblk_discard(BlkDev* self, abi::IoRing& ring, uint64_t sector, uint64_t cou
         hdr->reserved = 0;
         hdr->sector = 0;
         seg->sector = abi::cpu_to_le64(sector);
-        seg->num_sectors = abi::cpu_to_le32(chunk);
+        seg->sectors     = abi::cpu_to_le32(chunk);
         seg->flags = 0;
         *stat = 0xFF;
 
@@ -406,7 +400,7 @@ bool vblk_discard(BlkDev* self, abi::IoRing& ring, uint64_t sector, uint64_t cou
         desc[0].next  = 1;
 
         desc[1].addr  = d->dma_pa + d->buf_off + 0x100;
-        desc[1].len   = sizeof(VirtioBlkDiscard);
+        desc[1].len   = sizeof(VirtioBlkRange);
         desc[1].flags = kVringDescFNext;
         desc[1].next  = 2;
 
@@ -437,6 +431,8 @@ void vblk_release(BlkDev* self, abi::IoRing& ring) {
 
 void bind_ops(VirtioBlkDev& d, abi::IoRing& ring, uint32_t irq) {
     d.base.name = "virtio-blk";
+    d.base.sectors = 0; // the capacity begins the configuration
+    for (uint32_t i = 0; i < sizeof(d.base.sectors); ++i) d.base.sectors |= static_cast<uint64_t>(d.io.cfg_r8(i)) << i * 8u;
     d.base.max_dma_bytes = (d.qsz >= 66u) ? 262144u : (d.qsz >= 18u ? 65536u : 4096u);
     d.base.read_sector = vblk_read_sector;
     d.base.write_sector = vblk_write_sector;
