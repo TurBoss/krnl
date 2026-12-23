@@ -4,9 +4,13 @@
 
 #include "elf.h"
 
+#include "abi/elf.h"
+
 namespace kern {
 
 namespace {
+
+using namespace abi::elf;
 
 constexpr uint16_t kEtExec = 2;
 constexpr uint16_t kEtDyn  = 3;
@@ -21,7 +25,6 @@ constexpr uint16_t kEmX86_64  = 62;
 constexpr uint16_t kEmAarch64 = 183;
 constexpr uint16_t kEmRiscv   = 243;
 
-constexpr uint32_t kPtLoad    = 1;
 constexpr uint32_t kPtDynamic = 2;
 constexpr uint32_t kPtInterp  = 3;
 constexpr uint32_t kPtPhdr    = 6;
@@ -38,88 +41,6 @@ constexpr uint64_t kDtRel            = 17;
 constexpr uint64_t kDtRelsz          = 18;
 constexpr uint64_t kDtRelent         = 19;
 constexpr uint64_t kDtMipsLocalGotno = 0x7000000aULL;
-
-struct Elf32Ehdr {
-    uint8_t  e_ident[16];
-    uint16_t e_type;
-    uint16_t e_machine;
-    uint32_t e_version;
-    uint32_t e_entry;
-    uint32_t e_phoff;
-    uint32_t e_shoff;
-    uint32_t e_flags;
-    uint16_t e_ehsize;
-    uint16_t e_phentsize;
-    uint16_t e_phnum;
-};
-
-struct Elf32Phdr {
-    uint32_t p_type;
-    uint32_t p_offset;
-    uint32_t p_vaddr;
-    uint32_t p_paddr;
-    uint32_t p_filesz;
-    uint32_t p_memsz;
-    uint32_t p_flags;
-    uint32_t p_align;
-};
-
-struct Elf32Dyn {
-    int32_t  d_tag;
-    uint32_t d_val;
-};
-
-struct Elf32Rel {
-    uint32_t r_offset;
-    uint32_t r_info;
-};
-
-struct Elf32Rela {
-    uint32_t r_offset;
-    uint32_t r_info;
-    int32_t  r_addend;
-};
-
-struct Elf64Ehdr {
-    uint8_t  e_ident[16];
-    uint16_t e_type;
-    uint16_t e_machine;
-    uint32_t e_version;
-    uint64_t e_entry;
-    uint64_t e_phoff;
-    uint64_t e_shoff;
-    uint32_t e_flags;
-    uint16_t e_ehsize;
-    uint16_t e_phentsize;
-    uint16_t e_phnum;
-};
-
-struct Elf64Phdr {
-    uint32_t p_type;
-    uint32_t p_flags;
-    uint64_t p_offset;
-    uint64_t p_vaddr;
-    uint64_t p_paddr;
-    uint64_t p_filesz;
-    uint64_t p_memsz;
-    uint64_t p_align;
-};
-
-struct Elf64Dyn {
-    int64_t  d_tag;
-    uint64_t d_val;
-};
-
-struct Elf64Rel {
-    uint64_t r_offset;
-    uint64_t r_info;
-};
-
-struct Elf64Rela {
-    uint64_t r_offset;
-    uint64_t r_info;
-    int64_t  r_addend;
-};
 
 bool is_relative_reloc(uint16_t machine, uint64_t r_info, bool is64) {
     const uint32_t r_type = is64 ? static_cast<uint32_t>(r_info & 0xFFFFFFFFULL)
