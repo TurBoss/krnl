@@ -163,6 +163,55 @@ static void test_copy() {
     CHECK(!tex_copy(l, mem.data(), 1, 1, 30, 0, 40, 20, in.data(), true)); // level 1 is 50 wide
 }
 
+// pipe_fmt_caps: every capability backed by the driver's tables on 4.2 and 7.1, every working entry reported
+static void test_fmt_caps() {
+    using F = abi::PipeFmt;
+    constexpr uint32_t kRender = abi::kFmtCapRender, kBlend = abi::kFmtCapBlend, kFilter = abi::kFmtCapFilter;
+    constexpr uint32_t kVertex = abi::kFmtCapVertex, kTexture = abi::kFmtCapTexture;
+    for (uint32_t i = 1; i < static_cast<uint32_t>(F::kCount); ++i) {
+        const F f = static_cast<F>(i);
+        const uint32_t c = fmt_caps(f);
+        const tex::Format tf = tex::format(f);
+        const RtFormat rt = rt_format(f);
+        const uint32_t kind = P::fmt_info(f).kind;
+        bool sampled = tf.ok(), color = rt.ok(), zs = zs_format(f).ok;
+        for (uint32_t ver : {42u, 71u}) {
+            P::Texture t;
+            t.fmt = f, t.width = t.height = 64;
+            Layout l;
+            tex::State s;
+            sampled = sampled && tex_layout(ver, t, l) && tex_state(ver, t, l, 0x400000, s) && s.type == tf.type;
+            color = color && color_layout_of(ver, f, 64, 64, l);
+            t.driver_zs = true;
+            zs = zs && tex_layout(ver, t, l);
+        }
+        rec::Attr a;
+        const bool vertex = rec::attr_format(f, a);
+        const bool stencil = f == F::kS8Uint && tex::view_format(F::kZ24UnormS8Uint, true).ok();
+        // Mesa v3dvx_formats.c:347 format_supports_blending: 8-bit unorm or 16-bit float tile buffers
+        const bool blend = color && (rt.type == k8 || rt.type == k16F) && kind != P::kUint && kind != P::kSint;
+        uint32_t want = (sampled && tf.filter ? kFilter : 0u) | ((sampled && color) || zs ? kRender : 0u);
+        want |= (blend ? kBlend : 0u) | (vertex ? kVertex : 0u);
+        want |= P::fmt_texture_by_caps(f) && (stencil || sampled) ? kTexture : 0u;
+        CHECK(c == want);
+        if (c != want) std::fprintf(stderr, "  format %u: caps 0x%x, tables 0x%x\n", i, c, want);
+        CHECK(!(c & kFilter) || (kind != P::kUint && kind != P::kSint && !tf.depth));
+        CHECK(!(c & kBlend) || (c & kRender));
+    }
+    // Spot checks against Mesa v3dvx_formats.c (rt, tex, return size, filtering)
+    CHECK(fmt_caps(F::kR32G32B32A32Float) == (kRender | kVertex));                  // :81 RGBA32F, 32, false
+    CHECK(fmt_caps(F::kR16G16B16A16Float) == (kRender | kBlend | kFilter | kVertex)); // :75 RGBA16F, 16, true
+    CHECK(fmt_caps(F::kR16Unorm) == (kFilter | kVertex));                           // :112 NO, R16, 32, true
+    CHECK(fmt_caps(F::kR8G8B8A8Uint) == (kRender | kVertex));                       // :73 RGBA8UI, 16, false
+    CHECK(fmt_caps(F::kB8G8R8A8Unorm) == (kRender | kBlend | kFilter | kVertex));   // :67 RGBA8, ZYXW
+    CHECK(fmt_caps(F::kBc1Unorm) == kFilter);                                       // :159 NO, BC1
+    CHECK(fmt_caps(F::kZ24UnormS8Uint) == kRender);                                 // :144 D24S8, 32, false
+    CHECK(fmt_caps(F::kS8Uint) == kTexture); // v3dx_format_table.c:151 S8X24_UINT as RGBA8UI
+    CHECK(fmt_caps(F::kX8B8G8R8Unorm) == (kRender | kBlend | kFilter | kTexture));
+    CHECK(fmt_caps(F::kB8G8R8Unorm) == 0 && fmt_caps(F::kB2G3R3Unorm) == 0 && fmt_caps(F::kB5G5R5A1Unorm) == 0);
+    CHECK(fmt_caps(F::kR32G32B32Float) == kVertex && fmt_caps(F::kZ32FloatS8X24Uint) == 0);
+}
+
 int main() {
     test_half();
     test_clear_color();
@@ -171,6 +220,7 @@ int main() {
     test_sampler();
     test_copy();
     test_byte_order();
+    test_fmt_caps();
     if (g_fail) return std::fprintf(stderr, "tex_test: %d failures\n", g_fail), 1;
     std::printf("tex_test: all passed\n");
     return 0;

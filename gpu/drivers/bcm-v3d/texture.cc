@@ -4,6 +4,7 @@
 
 #include "drivers/bcm-v3d/texture.h"
 #include "drivers/bcm-v3d/format.h"
+#include "drivers/bcm-v3d/records.h"
 
 namespace fb::v3d {
 
@@ -129,6 +130,23 @@ void sampler(uint32_t ver, const P::Sampler& in, const P::Texture& t, tex::Sampl
         s.max_aniso = in.max_aniso > 8 ? 3u : in.max_aniso > 4 ? 2u : in.max_aniso > 2 ? 1u : 0u;
     }
     border(ver, t.stencil ? abi::PipeFmt::kR8Uint : t.fmt, in.border, s);
+}
+
+// Filtering as tex.h (Mesa v3dvx_formats.c supports_filtering); no multisampling (PipeCaps::sample_counts 1), no
+// texel buffers (max_texel_buffer 0)
+uint32_t fmt_caps(abi::PipeFmt f) {
+    const tex::Format t = tex::format(f);
+    const RtFormat rt = rt_format(f);
+    rec::Attr a;
+    uint32_t c = rec::attr_format(f, a) ? abi::kFmtCapVertex : 0u;
+    if (t.ok() && t.filter) c |= abi::kFmtCapFilter;
+    if ((t.ok() && rt.ok()) || zs_format(f).ok) c |= abi::kFmtCapRender;
+    // Mesa v3dvx_formats.c:347 format_supports_blending: 8-bit unorm or 16-bit float tile buffers only
+    const bool ints = rt.num == kSint || rt.num == kUint;
+    if (t.ok() && rt.ok() && (rt.type == k8 || rt.type == k16F) && !ints) c |= abi::kFmtCapBlend;
+    const bool stencil = f == abi::PipeFmt::kS8Uint && tex::view_format(abi::PipeFmt::kZ24UnormS8Uint, true).ok();
+    if (gpu::pipe::fmt_texture_by_caps(f) && (t.ok() || stencil)) c |= abi::kFmtCapTexture;
+    return c;
 }
 
 } // namespace fb::v3d

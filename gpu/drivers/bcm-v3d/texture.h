@@ -23,4 +23,7 @@ void sampler(uint32_t ver, const gpu::pipe::Sampler& in, const gpu::pipe::Textur
 constexpr uint32_t kColorTiling = 1;
 bool color_layout_of(uint32_t ver, abi::PipeFmt fmt, uint32_t width, uint32_t height, Layout& l);
 
+// abi::kFmtCap* of a format (FbDev::pipe_fmt_caps); the same on 4.2 and 7.1
+uint32_t fmt_caps(abi::PipeFmt f);
+
 } // namespace fb::v3d

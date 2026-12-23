@@ -360,6 +360,59 @@ static void test_draw(uint32_t ver) {
     validate_last(ver);
     CHECK(g_pipe.batch.color[0].load_src && g_pipe.batch.color[0].src.addr == rt && g_pipe.batch.color_key[0].addr == cbo);
 
+    // pipe_fmt_caps: each reported vertex, target, blend and texture format is drawn with
+    CHECK(fb.pipe_fmt_caps != nullptr);
+    for (uint32_t i = 1; fb.pipe_fmt_caps && i < static_cast<uint32_t>(abi::PipeFmt::kCount); ++i) {
+        const abi::PipeFmt f = static_cast<abi::PipeFmt>(i);
+        const uint32_t c = fb.pipe_fmt_caps(&fb, f);
+        CHECK(c == fmt_caps(f));
+        if (c & abi::kFmtCapVertex) {
+            P::State vs = st;
+            vs.attrib[0].fmt = f, vs.vb[0].mem.size = 3 * 16, vs.vb[0].stride = 16;
+            CHECK(fb.pipe_draw(&fb, vs, dr));
+        }
+        const bool zs = zs_format(f).ok;
+        if ((c & abi::kFmtCapRender) && !zs) {
+            Layout fl;
+            CHECK(color_layout_of(ver, f, 64, 64, fl));
+            P::State rs = st;
+            P::Surface& s = rs.color[0];
+            s = {};
+            s.mem = {host_alloc(fl.alloc_size, cpu) - kVaBase, fl.alloc_size}, s.fmt = f, s.width = s.height = 64;
+            s.tiling = kColorTiling, s.pitch = fl.level[0].stride;
+            rs.blend[0].enable = c & abi::kFmtCapBlend;
+            rs.blend[0].dst_rgb = rs.blend[0].dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+            CHECK(fb.pipe_draw(&fb, rs, dr));
+        }
+        if ((c & abi::kFmtCapRender) && zs) {
+            P::Texture zt2;
+            zt2.fmt = f, zt2.width = zt2.height = 128, zt2.driver_zs = true;
+            Layout fl;
+            CHECK(tex_layout(ver, zt2, fl));
+            P::State rs = st;
+            rs.zs.mem = {host_alloc(fl.alloc_size, cpu) - kVaBase, fl.alloc_size}, rs.zs.fmt = f;
+            rs.zs.width = rs.zs.height = 128, rs.zs.driver_zs = true;
+            rs.ds.depth_test = rs.ds.depth_write = true, rs.ds.stencil = zs_format(f).stencil;
+            rs.color[0].width = rs.color[0].height = 128;
+            CHECK(fb.pipe_draw(&fb, rs, dr));
+        }
+        if (tex::format(f).ok() || (c & abi::kFmtCapTexture)) {
+            P::State ts = st;
+            P::TexBinding& b = ts.tex[1][0];
+            b.tex = {};
+            b.tex.stencil = f == abi::PipeFmt::kS8Uint;
+            b.tex.fmt = b.tex.stencil ? abi::PipeFmt::kZ24UnormS8Uint : f;
+            b.tex.width = b.tex.height = 16, b.tex.driver_layout = true;
+            Layout fl;
+            CHECK(tex_layout(ver, b.tex, fl));
+            b.tex.mem = {host_alloc(fl.alloc_size, cpu) - kVaBase, fl.alloc_size};
+            b.samp.min = b.samp.mag = c & abi::kFmtCapFilter ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
+            CHECK(fb.pipe_draw(&fb, ts, dr));
+        }
+        CHECK(batch_flush(d, g_pipe.queue, g_pipe.arena, g_pipe.batch));
+    }
+    validate_last(ver);
+
     // CPU writes into memory of queued draws wait for them: the open batch is submitted first
     FbDev mem{};
     d.va_bytes = 1u << 30;

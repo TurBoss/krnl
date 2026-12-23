@@ -533,6 +533,7 @@ void shader_free(FbDev* self, P::Shader* sh) { shader_destroy(self, sh); }
 
 void attach_draw(FbDev& fb) {
     fb.pipe_caps = caps;
+    fb.pipe_fmt_caps = [](FbDev*, abi::PipeFmt f) { return fmt_caps(f); };
     fb.pipe_shader_create = shader_create, fb.pipe_shader_destroy = shader_destroy;
     fb.pipe_draw = draw, fb.pipe_draw_supported = draw_supported, fb.pipe_clear = clear_hook;
     attach_queries(fb);
