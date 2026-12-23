@@ -34,8 +34,12 @@ char g_ctl_resp[128] = "ok\n";
 constexpr uint32_t kBlockBounceOff  = 0u;    // Dedicated 4 KiB block I/O bounce page
 constexpr uint32_t kSectorBounceOff = 4096u; // Dedicated 4 KiB sector I/O bounce page
 constexpr uint32_t kExt2ShmBytes    = 8192u;
-// Multi-block device reads land in a second SHM object.
+// Multi-block device reads and batched flushes land in a second SHM object.
+#if __SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)
+constexpr uint32_t kExt2RunBytes    = 262144u;
+#else
 constexpr uint32_t kExt2RunBytes    = 65536u;
+#endif
 constexpr uint32_t kExt2ClientWindow = 65536u;
 
 uint32_t read_rtc_epoch(abi::IoRing& ring) {
@@ -198,7 +202,7 @@ struct Ext2Fs {
         uint8_t* bounce = reinterpret_cast<uint8_t*>(shm_buf) + kBlockBounceOff;
         if (is_write) {
             if (read_only) return false;
-            for (size_t i = 0; i < block_size; ++i) bounce[i] = buf[i];
+            __builtin_memcpy(bounce, buf, block_size);
         }
         abi::Sqe sq = usr::make_sqe(is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
                                     static_cast<uint32_t>(blk_fd), 0, block_size, 0, is_write ? 301 : 300);
@@ -206,18 +210,10 @@ struct Ext2Fs {
         sq.aux[0] = shm_id;
         sq.offset = kBlockBounceOff;
         sq.aux[1] = static_cast<uint64_t>(start_sec) << 9;
-        int32_t r = abi::kErrAgain;
-        while (r == abi::kErrAgain) r = usr::ring_call(*ring, sq);
-        if (r < 0) return false;
-        if (is_write) {
-            abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
-            sync.flags = abi::kSqeFlagShm;
-            sync.aux[0] = shm_id;
-            sync.offset = 0;
-            if (usr::call_service(*ring, sync) < 0) return false;
-        } else {
-            if (r != static_cast<int32_t>(block_size)) return false;
-            for (size_t i = 0; i < block_size; ++i) buf[i] = bounce[i];
+        const int32_t r = usr::call_service(*ring, sq);
+        if (r != static_cast<int32_t>(block_size)) return false;
+        if (!is_write) {
+            __builtin_memcpy(buf, bounce, block_size);
         }
         return true;
     }
@@ -263,24 +259,77 @@ struct Ext2Fs {
         return r == static_cast<int32_t>(bytes);
     }
 
-    // Cached block lbn of a file; on a miss, also loads the following uncached blocks
-    // up to end_lbn that are contiguous on disk with the same device request.
+    // Cached block lbn of a file; on a miss, batches following uncached blocks up to end_lbn
+    // (coalescing contiguous runs and submitting up to 15 discontiguous extents in one sys_ring_enter).
     const uint8_t* cache_get_file(const uint8_t ino_raw[128], uint32_t lbn, uint32_t phys, uint32_t end_lbn) {
         if (!blk_cache.ready() || blk_cache.peek(phys) != usr::kCacheNil) return cache_get(phys);
-        const uint32_t max_run = kExt2RunBytes / block_size;
-        uint32_t n = 1;
-        uint32_t next;
-        while (n < max_run && lbn + n <= end_lbn && get_inode_block(ino_raw, lbn + n, next) &&
-               next == phys + n && blk_cache.peek(next) == usr::kCacheNil) {
-            ++n;
+        if (!run_buf || g_use_mem_disk) {
+            const uint32_t max_run = kExt2RunBytes / block_size;
+            uint32_t n = 1;
+            uint32_t next;
+            while (n < max_run && lbn + n <= end_lbn && get_inode_block(ino_raw, lbn + n, next) &&
+                   next == phys + n && blk_cache.peek(next) == usr::kCacheNil) {
+                ++n;
+            }
+            if (n > 1 && blk_read_run(phys, n)) {
+                for (uint32_t i = 0; i < n; ++i) {
+                    const uint32_t s = blk_cache.insert_or_acquire(phys + i, [&](uint64_t old_blk, uint8_t* old_data) {
+                        return blk_io_direct(true, static_cast<uint32_t>(old_blk), old_data);
+                    });
+                    if (s == usr::kCacheNil) break;
+                    __builtin_memcpy(blk_cache.slot_data(s), run_buf + static_cast<size_t>(i) * block_size, block_size);
+                }
+            }
+            return cache_get(phys);
         }
-        if (n > 1 && blk_read_run(phys, n)) {
-            for (uint32_t i = 0; i < n; ++i) {
-                const uint32_t s = blk_cache.insert_or_acquire(phys + i, [&](uint64_t old_blk, uint8_t* old_data) {
-                    return blk_io_direct(true, static_cast<uint32_t>(old_blk), old_data);
-                });
-                if (s == usr::kCacheNil) break;
-                __builtin_memcpy(blk_cache.slot_data(s), run_buf + static_cast<size_t>(i) * block_size, block_size);
+
+        constexpr size_t kMaxExtents = abi::kRingCapacity - 1u;
+        struct ExtentRun {
+            uint32_t phys_start;
+            uint32_t count;
+            uint32_t shm_off;
+        };
+        ExtentRun runs[kMaxExtents]{};
+        usr::BlkBatchReq breqs[kMaxExtents]{};
+        size_t nruns = 0;
+        uint32_t total_blocks = 0;
+        const uint32_t max_blocks = kExt2RunBytes / block_size;
+
+        uint32_t cur_lbn = lbn;
+        uint32_t cur_phys = phys;
+        while (nruns < kMaxExtents && total_blocks < max_blocks && cur_lbn <= end_lbn) {
+            uint32_t run_n = 1u;
+            uint32_t next_phys = 0;
+            while (total_blocks + run_n < max_blocks && cur_lbn + run_n <= end_lbn &&
+                   get_inode_block(ino_raw, cur_lbn + run_n, next_phys) &&
+                   next_phys == cur_phys + run_n && blk_cache.peek(next_phys) == usr::kCacheNil) {
+                ++run_n;
+            }
+            const uint32_t shm_off = total_blocks * block_size;
+            const uint32_t bytes = run_n * block_size;
+            runs[nruns] = ExtentRun{cur_phys, run_n, shm_off};
+            breqs[nruns] = usr::BlkBatchReq{false, shm_off, static_cast<uint64_t>(cur_phys * sec_per_blk) << 9, bytes};
+            ++nruns;
+            total_blocks += run_n;
+            cur_lbn += run_n;
+            if (cur_lbn > end_lbn) break;
+            if (!get_inode_block(ino_raw, cur_lbn, cur_phys) || cur_phys == 0 ||
+                blk_cache.peek(cur_phys) != usr::kCacheNil) {
+                break;
+            }
+        }
+
+        if (total_blocks > 1u && usr::blk_batch_io(*ring, blk_fd, run_shm_id, breqs, nruns)) {
+            for (size_t r = 0; r < nruns; ++r) {
+                for (uint32_t i = 0; i < runs[r].count; ++i) {
+                    const uint32_t s = blk_cache.insert_or_acquire(runs[r].phys_start + i, [&](uint64_t old_blk, uint8_t* old_data) {
+                        return blk_io_direct(true, static_cast<uint32_t>(old_blk), old_data);
+                    });
+                    if (s == usr::kCacheNil) break;
+                    __builtin_memcpy(blk_cache.slot_data(s),
+                                     run_buf + runs[r].shm_off + static_cast<size_t>(i) * block_size,
+                                     block_size);
+                }
             }
         }
         return cache_get(phys);
@@ -1548,13 +1597,81 @@ struct Ext2Fs {
         return ok;
     }
 
+    bool flush_dirty_blocks_batched() {
+        if (!blk_cache.ready() || blk_cache.stats().dirty_slots == 0) return true;
+        if (read_only) return false;
+        if (g_use_mem_disk || !run_buf) {
+            return blk_cache.flush_all([&](uint64_t blk, uint8_t* data) {
+                return blk_io_direct(true, static_cast<uint32_t>(blk), data);
+            });
+        }
+
+        struct DirtyBlk {
+            uint32_t blk;
+            uint32_t slot;
+        };
+        usr::Vec<DirtyBlk> dirty;
+        const uint32_t slots = blk_cache.slot_count();
+        for (uint32_t i = 0; i < slots; ++i) {
+            if (!blk_cache.is_valid(i) || !blk_cache.is_dirty(i)) continue;
+            if (!dirty.push(DirtyBlk{static_cast<uint32_t>(blk_cache.slot_key(i)), i})) {
+                return blk_cache.flush_all([&](uint64_t blk, uint8_t* data) {
+                    return blk_io_direct(true, static_cast<uint32_t>(blk), data);
+                });
+            }
+        }
+        if (dirty.empty()) return true;
+
+        // Shell-sort dirty blocks ascending so contiguous blocks coalesce into larger writes.
+        for (size_t gap = dirty.size() / 2u; gap > 0; gap /= 2u) {
+            for (size_t i = gap; i < dirty.size(); ++i) {
+                const DirtyBlk tmp = dirty[i];
+                size_t j = i;
+                while (j >= gap && dirty[j - gap].blk > tmp.blk) {
+                    dirty[j] = dirty[j - gap];
+                    j -= gap;
+                }
+                dirty[j] = tmp;
+            }
+        }
+
+        constexpr size_t kMaxChunk = abi::kRingCapacity - 1u;
+        const uint32_t max_blocks = kExt2RunBytes / block_size;
+        size_t pos = 0;
+        while (pos < dirty.size()) {
+            usr::BlkBatchReq breqs[kMaxChunk]{};
+            size_t nreqs = 0;
+            uint32_t used_blocks = 0;
+            const size_t batch_start = pos;
+
+            while (pos < dirty.size() && nreqs < kMaxChunk && used_blocks < max_blocks) {
+                const uint32_t start_blk = dirty[pos].blk;
+                uint32_t run = 1u;
+                while (pos + run < dirty.size() && used_blocks + run < max_blocks &&
+                       dirty[pos + run].blk == start_blk + run) {
+                    ++run;
+                }
+                const uint32_t shm_off = used_blocks * block_size;
+                for (uint32_t k = 0; k < run; ++k) {
+                    __builtin_memcpy(run_buf + shm_off + static_cast<size_t>(k) * block_size,
+                                     blk_cache.slot_data(dirty[pos + k].slot), block_size);
+                }
+                breqs[nreqs++] = usr::BlkBatchReq{
+                    true, shm_off, static_cast<uint64_t>(start_blk * sec_per_blk) << 9, run * block_size};
+                used_blocks += run;
+                pos += run;
+            }
+            if (!usr::blk_batch_io(*ring, blk_fd, run_shm_id, breqs, nreqs)) return false;
+            for (size_t k = batch_start; k < pos; ++k) blk_cache.mark_flushed(dirty[k].slot);
+        }
+        return true;
+    }
+
     bool fsync_all(uint32_t ino = 0) {
         if (!flush_pages(false, ino)) return false;
         flush_trim();
         bool ok = !sb_gd_dirty || flush_super_and_gd();
-        if (!blk_cache.flush_all([&](uint64_t blk, uint8_t* data) {
-                return blk_io_direct(true, static_cast<uint32_t>(blk), data);
-            })) ok = false;
+        if (!flush_dirty_blocks_batched()) ok = false;
         if (!g_use_mem_disk) {
             abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(blk_fd), 0, 0, 0, 302);
             sync.flags = abi::kSqeFlagShm;

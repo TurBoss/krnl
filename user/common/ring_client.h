@@ -283,6 +283,65 @@ inline int32_t call_service(abi::IoRing& ring, const abi::Sqe& sqe) {
     return r;
 }
 
+struct BlkBatchReq {
+    bool     is_write;
+    uint32_t shm_offset;
+    uint64_t file_offset;
+    uint32_t len;
+};
+
+// Submits 1..count SHM kRead/kWrite SQEs on an open block/service fd in chunks of up to
+// (abi::kRingCapacity - 1) SQEs per sys_ring_enter using kernel try_open_fd_io_batch().
+// Returns true iff every request completed with result == len.
+inline bool blk_batch_io(abi::IoRing& ring, int32_t fd, uint32_t shm_id,
+                         const BlkBatchReq* reqs, size_t count) {
+    if (!reqs || count == 0) return true;
+    constexpr size_t kMaxChunk = abi::kRingCapacity - 1u;
+    constexpr uint64_t kTagBase = 0x52420000ULL;
+    size_t pos = 0;
+    while (pos < count) {
+        const size_t n = (count - pos < kMaxChunk) ? (count - pos) : kMaxChunk;
+        if (n == 1u) {
+            const BlkBatchReq& r = reqs[pos];
+            abi::Sqe sq = make_sqe(r.is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
+                                   static_cast<uint32_t>(fd), 0, r.len, 0, kTagBase);
+            sq.flags = abi::kSqeFlagShm | (r.is_write ? abi::kSqeFlagWaitReply : 0u);
+            sq.offset = r.shm_offset;
+            sq.aux[0] = shm_id;
+            sq.aux[1] = r.file_offset;
+            if (call_service(ring, sq) != static_cast<int32_t>(r.len)) return false;
+            ++pos;
+            continue;
+        }
+        for (size_t i = 0; i < n; ++i) {
+            const BlkBatchReq& r = reqs[pos + i];
+            abi::Sqe sq = make_sqe(r.is_write ? abi::OpCode::kWrite : abi::OpCode::kRead,
+                                   static_cast<uint32_t>(fd), 0, r.len, 0, kTagBase + i);
+            sq.flags = abi::kSqeFlagShm | (r.is_write ? abi::kSqeFlagWaitReply : 0u);
+            sq.offset = r.shm_offset;
+            sq.aux[0] = shm_id;
+            sq.aux[1] = r.file_offset;
+            ring_push(ring, sq);
+        }
+        size_t got = 0;
+        bool ok = true;
+        while (got < n) {
+            abi::sys_ring_enter(&ring, 0);
+            abi::Cqe cqe;
+            while (ring_pop_cqe(ring, cqe)) {
+                if (cqe.user_data >= kTagBase && cqe.user_data < kTagBase + n) {
+                    const size_t idx = static_cast<size_t>(cqe.user_data - kTagBase);
+                    if (cqe.result != static_cast<int32_t>(reqs[pos + idx].len)) ok = false;
+                    ++got;
+                }
+            }
+        }
+        if (!ok) return false;
+        pos += n;
+    }
+    return true;
+}
+
 inline int32_t p9_open(abi::IoRing& ring, const char* path, uint32_t flags) {
     return call_service(ring, make_sqe(abi::OpCode::kOpen, 0, reinterpret_cast<uintptr_t>(path),
                                        static_cast<uint32_t>(cstr_len(path)), flags, 1));

@@ -62,6 +62,29 @@ public:
         return usr::call_service(ring_, q) == static_cast<int32_t>(bytes);
     }
 
+    bool transfer_batch(bool writes, uint64_t base_at, size_t bytes, unsigned qd) {
+        for (unsigned i = 0; i < qd; ++i) {
+            abi::Sqe q = usr::make_sqe(writes ? abi::OpCode::kWrite : abi::OpCode::kRead, static_cast<uint32_t>(fd_), 0,
+                                       static_cast<uint32_t>(bytes), 0, static_cast<uint64_t>(i + 1u));
+            q.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
+            q.offset = static_cast<uint64_t>(i) * bytes;
+            q.aux[0] = shm_;
+            q.aux[1] = base_at + static_cast<uint64_t>(i) * bytes;
+            usr::ring_push(ring_, q);
+        }
+        unsigned got = 0;
+        bool ok = true;
+        while (got < qd) {
+            abi::sys_ring_enter(&ring_, 0);
+            abi::Cqe cqe;
+            while (usr::ring_pop_cqe(ring_, cqe)) {
+                if (cqe.result != static_cast<int32_t>(bytes)) ok = false;
+                ++got;
+            }
+        }
+        return ok;
+    }
+
     bool flush() {
         const char cmd[] = "sync";
         abi::Sqe q = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(ctl_), reinterpret_cast<uintptr_t>(cmd), sizeof(cmd) - 1u, 0, 0);
@@ -111,6 +134,48 @@ extern "C" int main(int argc, char** argv) {
     }
     const uint64_t seed = static_cast<uint64_t>(atoi(argv[3]));
     Disk disk(argv[1]);
+    if (argv[2][0] == 'b') {
+        const unsigned qd = procs > (abi::kRingCapacity - 1u) ? (abi::kRingCapacity - 1u) : procs;
+        const size_t total_shm = static_cast<size_t>(qd) * bytes;
+        if (total_shm > 1024u * 1024u || !disk.open(total_shm)) return 2;
+        unsigned failed = 0, wrong = 0;
+        const uint64_t total_bytes = static_cast<uint64_t>(blocks) * total_shm;
+        const uint64_t tw0 = bench::now_us();
+        for (unsigned b = 0; b < blocks; ++b) {
+            const uint64_t base = static_cast<uint64_t>(b) * total_shm;
+            for (unsigned i = 0; i < qd; ++i) {
+                fill(disk.data() + (static_cast<size_t>(i) * bytes) / 8u, bytes, seed, (base + static_cast<uint64_t>(i) * bytes) / 512u);
+            }
+            if (!disk.transfer_batch(true, base, bytes, qd)) ++failed;
+        }
+        if (!disk.flush()) ++failed;
+        const uint64_t tw_us = bench::now_us() - tw0;
+
+        const uint64_t tr0 = bench::now_us();
+        for (unsigned b = 0; b < blocks; ++b) {
+            const uint64_t base = static_cast<uint64_t>(b) * total_shm;
+            if (!disk.transfer_batch(false, base, bytes, qd)) {
+                ++failed;
+            } else {
+                for (unsigned i = 0; i < qd; ++i) {
+                    if (!same(disk.data() + (static_cast<size_t>(i) * bytes) / 8u, bytes, seed, (base + static_cast<uint64_t>(i) * bytes) / 512u)) {
+                        ++wrong;
+                    }
+                }
+            }
+        }
+        const uint64_t tr_us = bench::now_us() - tr0;
+        const uint64_t w_x10 = tw_us ? ((total_bytes >> 10) * 9766ULL) / tw_us : 0ULL;
+        const uint64_t r_x10 = tr_us ? ((total_bytes >> 10) * 9766ULL) / tr_us : 0ULL;
+        printf("batch qd=%u %lluKiB (%zuKiB/req): write=%llu.%llums (%llu.%llu MiB/s) read=%llu.%llums (%llu.%llu MiB/s) failed=%u wrong=%u\n",
+               qd, static_cast<unsigned long long>(total_bytes >> 10), bytes >> 10,
+               static_cast<unsigned long long>(tw_us / 1000u), static_cast<unsigned long long>((tw_us % 1000u) / 100u),
+               static_cast<unsigned long long>(w_x10 / 10u), static_cast<unsigned long long>(w_x10 % 10u),
+               static_cast<unsigned long long>(tr_us / 1000u), static_cast<unsigned long long>((tr_us % 1000u) / 100u),
+               static_cast<unsigned long long>(r_x10 / 10u), static_cast<unsigned long long>(r_x10 % 10u),
+               failed, wrong);
+        return failed || wrong ? 1 : 0;
+    }
     if (argv[2][0] != 'r') {
         if (!disk.open(bytes)) return 2;
         const bool writes = argv[2][0] == 'f';

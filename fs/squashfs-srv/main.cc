@@ -119,7 +119,10 @@ struct SquashFs {
     bool           mounted;
 
     // 8-slot 2048-byte raw disk block cache inside 16 KiB SHM.
-    static constexpr size_t kDiskSlots = 8u;
+    static constexpr size_t   kDiskSlots    = 8u;
+    static constexpr uint32_t kBulkOff      = static_cast<uint32_t>(kDiskSlots) * 2048u;
+    static constexpr uint32_t kBulkBytes    = 65536u;
+    static constexpr uint32_t kTotalShmSize = kBulkOff + kBulkBytes;
     uint64_t disk_lba[kDiskSlots];
     uint32_t disk_age[kDiskSlots];
     bool     disk_valid[kDiskSlots];
@@ -167,6 +170,24 @@ struct SquashFs {
     }
 
     bool read_disk_bytes(uint64_t offset, uint8_t* dst, size_t len) {
+        if (len > 2048u && shm_buf) {
+            size_t done = 0u;
+            while (done < len) {
+                const uint64_t cur = offset + done;
+                const uint64_t sec_off = cur & ~511ULL;
+                const size_t in_sec = static_cast<size_t>(cur & 511ULL);
+                const size_t want = len - done;
+                size_t read_len = (in_sec + want + 511u) & ~static_cast<size_t>(511u);
+                if (read_len > kBulkBytes) read_len = kBulkBytes;
+                const usr::BlkBatchReq req{false, kBulkOff, sec_off, static_cast<uint32_t>(read_len)};
+                if (!usr::blk_batch_io(*ring, blk_fd, shm_id, &req, 1u)) return false;
+                size_t take = read_len - in_sec;
+                if (take > want) take = want;
+                __builtin_memcpy(dst + done, shm_buf + kBulkOff + in_sec, take);
+                done += take;
+            }
+            return true;
+        }
         size_t done = 0u;
         while (done < len) {
             const uint64_t cur = offset + done;
@@ -176,7 +197,7 @@ struct SquashFs {
             if (chunk > len - done) chunk = len - done;
             const uint8_t* blk = read_disk_lba(lba);
             if (!blk) return false;
-            for (size_t i = 0; i < chunk; ++i) dst[done + i] = blk[boff + i];
+            __builtin_memcpy(dst + done, blk + boff, chunk);
             done += chunk;
         }
         return true;
@@ -620,9 +641,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::ring_init(ring);
     usr::init_heap(&ring);
 
-    const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 16384u, 0, 100));
+    const int32_t shm_id = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, SquashFs::kTotalShmSize, 0, 100));
     char* shm_buf = shm_id > 0
-        ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(shm_id), 16384u))
+        ? reinterpret_cast<char*>(usr::shm_map(ring, static_cast<uint32_t>(shm_id), SquashFs::kTotalShmSize))
         : nullptr;
 
     static SquashFs fs{};

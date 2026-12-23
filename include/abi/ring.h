@@ -573,6 +573,8 @@ struct alignas(64) Sqe {
 
 static_assert(sizeof(Sqe) == 64, "Sqe must be 64 bytes");
 
+inline constexpr uint32_t kCqeFlagMore = 1u << 0; // kIpcRecv CQE: more messages are already queued on owned endpoints
+
 struct alignas(16) Cqe {
     uint64_t user_data;
     int32_t  result;
