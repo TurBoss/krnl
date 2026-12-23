@@ -43,14 +43,16 @@ bool next_frame(const Device& d) {
     return d.wait_for([&] { return rd(d, reg::kFrameCount) != f; }, kFrameUs);
 }
 
-// Three frame periods by the pipe's frame counter
+// The frame period from the pipe's vertical blank timestamps, not the polling: the shortest of three, so a vertical
+// blank the polling misses does not count
 uint32_t measure_refresh(const Device& d) {
-    if (!next_frame(d)) return 0;
-    const uint64_t t0 = d.sys.now_us();
-    for (int i = 0; i < 3; ++i)
-        if (!next_frame(d)) return 0;
-    const uint64_t dt = d.sys.now_us() - t0;
-    return dt ? static_cast<uint32_t>((3000000 + dt / 2) / dt) : 0;
+    uint32_t stamp = rd(d, reg::kFrameStamp), period = ~0u;
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t was = stamp;
+        if (!d.wait_for([&] { return (stamp = rd(d, reg::kFrameStamp)) != was; }, kFrameUs)) return 0;
+        if (i && stamp - was < period) period = stamp - was; // the first change may follow a stale value
+    }
+    return period ? (1000000 + period / 2) / period : 0;
 }
 
 // The transcoder EDP when its input is this pipe (vol 2c TRANS_DDI_FUNC_CTL EDP Input Select), else the pipe's own

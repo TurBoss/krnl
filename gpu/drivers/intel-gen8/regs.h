@@ -87,6 +87,9 @@ inline constexpr uint32_t kDspTiledGen8 = 1u << 10, kDspFormatGen8 = 0xfu << 26;
 inline constexpr uint32_t kPlaneTilingGen9 = 7u << 10, kPlaneFormatGen9 = 0xfu << 24;   // PLANE_CTL
 inline constexpr uint32_t kFmtXrgb8888Gen8 = 6u << 26, kFmtXrgb8888Gen9 = 4u << 24;
 inline constexpr uint32_t kFrameCount = 0x70040, kPlanePos = 0x7018c; // PIPE_FRMCNT, PLANE_POS
+// PIPE_FRMTMSTMP: TIMESTAMP_CTR (1 us) latched at each start of vertical blank (BDW, SKL part 2 p.540 and p.917,
+// ICL part 2 p.374 and p.1019)
+inline constexpr uint32_t kFrameStamp = 0x70048;
 
 // Transcoder timing (vol 2c HTOTAL, VTOTAL, TRANS_DDI_FUNC_CTL_EDP), transcoders A-C follow the pipes
 inline constexpr uint32_t kHtotal = 0x60000, kVtotal = 0x6000c, kTransEdp = 0xf000, kDdiFuncCtlEdp = 0x6f400;

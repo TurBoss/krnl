@@ -176,6 +176,7 @@ struct Model {
         frames = f;
         for (uint32_t p = 0; p < 3; ++p) {
             at(reg::kFrameCount + p * reg::kPipeStride) = static_cast<uint32_t>(f);
+            at(reg::kFrameStamp + p * reg::kPipeStride) = static_cast<uint32_t>(f * kFrameUs); // start of the frame
             at(reg::kPlaneSurfLive + p * reg::kPipeStride) = at(reg::kPlaneSurf + p * reg::kPipeStride);
         }
     }

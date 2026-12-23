@@ -245,6 +245,14 @@ void test_modes(Gpu& g) {
     const bool bdw = d.chip.platform == Platform::kBdw; // the EDID modes follow the firmware's
     CHECK(modes.size() == (bdw ? 3u : 1u) && modes[0].width == Gpu::kW && modes[0].height == Gpu::kH && modes[0].refresh_hz == 60);
     CHECK(!bdw || (modes[1].width == 1280 && modes[1].height == 720 && modes[1].refresh_hz == 60 && modes[2].width == 1920));
+    for (const uint32_t step : {50u, 333u, 1000u, 2000u}) // at any clock rate and any point within a frame
+        for (uint32_t phase = 0; phase < 16667; phase += 101) {
+            g_card.step = step, g_card.now += phase, d.disp.refresh = 0;
+            modes.clear();
+            d.hw_get_modes(&d, modes);
+            CHECK(modes.size() && modes[0].refresh_hz == 60);
+        }
+    g_card.step = 50;
     CHECK(!d.hw_set_mode(&d, Gpu::kW + 64, Gpu::kH, 32) && !d.hw_set_mode(&d, 320, 200, 16) && !d.hw_set_mode(&d, 32, 200, 32));
     CHECK(d.hw_set_mode(&d, 320, 200, 32));
     CHECK(d.width == 320 && d.height == 200 && d.pitch == 1280 && d.fb_bytes == 1280 * 200 && g.model.mixed == 0);
