@@ -8,13 +8,13 @@ namespace fb::mga {
 
 
 bool mga_ddc_get_sda(void* ctx) {
-    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
-    return (r_dac(mmio, kDacXGenIoData) & kMgaDdcSdaBit) != 0u;
+    const auto* m = static_cast<const MgaDev*>(ctx);
+    return (r_dac(m->mmio, kDacXGenIoData) & m->ddc_sda) != 0u;
 }
 
 bool mga_ddc_get_scl(void* ctx) {
-    const uintptr_t mmio = reinterpret_cast<uintptr_t>(ctx);
-    return (r_dac(mmio, kDacXGenIoData) & kMgaDdcSclBit) != 0u;
+    const auto* m = static_cast<const MgaDev*>(ctx);
+    return (r_dac(m->mmio, kDacXGenIoData) & m->ddc_scl) != 0u;
 }
 
 // --- Hardware KMS Modesetting (CRTC + CRTCEXT + MGA1064 Pixel PLL C) ---
@@ -175,12 +175,46 @@ void mga_g450_program_pixpllc(MgaDev* m, uint32_t clock_khz) {
     w_dac(mmio, kDacXPixClkCtrl, pixclk);
 }
 
+// The reference clock of the G200's pixel PLL: the manual names 14.31818 MHz, its reset values of sets A and B (25.172 and
+// 28.361 MHz) need 27.05 MHz, the one Linux takes unless the BIOS says otherwise. Set A as the BIOS left it decides.
+uint32_t mga_g200_ref_khz(uintptr_t mmio) {
+    static constexpr uint32_t kRefs[] = {27050u, 14318u};
+    const uint8_t m = r_dac(mmio, 0x44) & 0x1Fu, n = r_dac(mmio, 0x45) & 0x7Fu, p = r_dac(mmio, 0x46);
+    uint32_t best = kRefs[0];
+    uint64_t best_d = ~uint64_t{0};
+    for (const uint32_t ref : kRefs) {
+        const uint64_t hz = mga_g200_pll_hz(ref, m, n, p), d = hz > 25175000u ? hz - 25175000u : 25175000u - hz;
+        if (d < best_d) best_d = d, best = ref;
+    }
+    return best_d * 50u <= 25175000u ? best : kRefs[0];
+}
+
+// G200 manual 4.7.8.3: the pixel clock is off while the registers change, until the PLL locked
+bool mga_g200_program_pixpllc(MgaDev* m, uint32_t clock_khz) {
+    MgaPllRegs r;
+    if (!mga_pll_calc(MgaPll::kG200, clock_khz, m->pll_ref, r)) return false;
+    const uintptr_t mmio = m->mmio;
+    w_dac(mmio, kDacXPixClkCtrl, static_cast<uint8_t>(r_dac(mmio, kDacXPixClkCtrl) | 0x04u));
+    w8(mmio, kMgaMiscOut, static_cast<uint8_t>(r8(mmio, kMgaMiscIn) | 0x0Cu));
+    w_dac(mmio, kDacXPixPllCM, r.m);
+    w_dac(mmio, kDacXPixPllCN, r.n);
+    w_dac(mmio, kDacXPixPllCP, r.p);
+    const uint64_t start = mga_now_us();
+    while (!(r_dac(mmio, kDacXPixPllStat) & 0x40u) && mga_now_us() - start < 10000u) mga_udelay(10u);
+    w_dac(mmio, kDacXPixClkCtrl, static_cast<uint8_t>((r_dac(mmio, kDacXPixClkCtrl) & ~0x07u) | 0x01u));
+    return true;
+}
+
 void mga_program_pixpllc(MgaDev* m, uint32_t clock_khz) {
     if (m->is_g450_dac) {
         mga_g450_program_pixpllc(m, clock_khz);
         return;
     }
-    // G400/G450/G550 reference clock = 27.0 MHz; G200/Storm = 14.318 MHz (mgag200_g200.c).
+    if (mga_is_g200(m)) {
+        (void)mga_g200_program_pixpllc(m, clock_khz);
+        return;
+    }
+    // G400 reference clock 27.0 MHz, MGA-1064SG and 2164W 14.318 MHz
     const uint32_t ref_clk = mga_is_g400(m) ? 27000u : 14318u;
     const uint32_t vco_min = 50000u;
     uint32_t testp = 0;
@@ -217,6 +251,16 @@ void mga_program_pixpllc(MgaDev* m, uint32_t clock_khz) {
     w_dac(m->mmio, kDacXPixPllCP, static_cast<uint8_t>((s << 3) | (p - 1u)));
 }
 
+// DAC entry i as 0x00RRGGBB: true colour pixels address the LUT with each field at its low bits (G200 manual 4.7.1.3),
+// at 15 bpp bit 15 adds 128; 8 bpp is RGB332 through the palette
+uint32_t mga_lut(uint32_t depth, uint32_t i) {
+    auto rep = [](uint32_t v, uint32_t bits) { return (v << (8u - bits) | v >> (2u * bits - 8u)) & 0xFFu; };
+    if (depth == 8) return rgb332_palette(i);
+    if (depth == 15) return rep(i & 31u, 5) * 0x010101u;
+    if (depth == 16) return rep(i & 31u, 5) << 16 | rep(i & 63u, 6) << 8 | rep(i & 31u, 5);
+    return i * 0x010101u;
+}
+
 // What a text mode leaves behind in the VGA part and the DAC
 void mga_graphics_mode(MgaDev* m) {
     const uintptr_t mmio = m->mmio;
@@ -249,6 +293,19 @@ void mga_graphics_mode(MgaDev* m) {
     for (uint32_t i = 0; i < 768u; ++i) w8(mmio, kMgaPalData, static_cast<uint8_t>(i / 3u));
 }
 
+// mgag200_set_startadd(): startadd = byte_offset / 8; CRTCEXT0 written last (hardware latches at VBLANK).
+void mga_set_startadd(uintptr_t mmio, uint32_t vram_off) {
+    const uint32_t startadd = vram_off / 8u;
+    const uint8_t crtcc = static_cast<uint8_t>((startadd >> 8) & 0xFFu);
+    const uint8_t crtcd = static_cast<uint8_t>(startadd & 0xFFu);
+    uint8_t crtcext0 = r_ecrt(mmio, 0x00);
+    crtcext0 &= 0xB0u;
+    crtcext0 |= static_cast<uint8_t>(((startadd >> 14) & 0x40u) | ((startadd >> 16) & 0x0Fu));
+    w_crtc(mmio, 0x0C, crtcc);
+    w_crtc(mmio, 0x0D, crtcd);
+    w_ecrt(mmio, 0x00, crtcext0);
+}
+
 bool mga_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     if (vram_off >= m->base.vram_bytes) return false;
@@ -261,16 +318,7 @@ bool mga_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     } else {
         mga_wait_idle_mmio(mmio);
     }
-    // mgag200_set_startadd(): startadd = byte_offset / 8; CRTCEXT0 written last (hardware latches at VBLANK).
-    const uint32_t startadd = vram_off / 8u;
-    const uint8_t crtcc = static_cast<uint8_t>((startadd >> 8) & 0xFFu);
-    const uint8_t crtcd = static_cast<uint8_t>(startadd & 0xFFu);
-    uint8_t crtcext0 = r_ecrt(mmio, 0x00);
-    crtcext0 &= 0xB0u;
-    crtcext0 |= static_cast<uint8_t>(((startadd >> 14) & 0x40u) | ((startadd >> 16) & 0x0Fu));
-    w_crtc(mmio, 0x0C, crtcc);
-    w_crtc(mmio, 0x0D, crtcd);
-    w_ecrt(mmio, 0x00, crtcext0);
+    mga_set_startadd(mmio, vram_off);
     if (vsync && vram_off != m->scanout_vram_off) {
         mga_vsync_arm(m, false);
         m->flip_pending = true;
@@ -357,40 +405,21 @@ bool mga_crtc2_set_mode(MgaDev* m, uint32_t width, uint32_t height, uint32_t vra
     return true;
 }
 
-bool mga_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
-    auto* m = reinterpret_cast<MgaDev*>(self);
-    if (bpp != 32u) return false;
-    // If already in the requested mode, just ensure scanout origin & 2D engine are synced.
-    if (m->base.width == width && m->base.height == height && m->base.bpp == bpp) {
-        mga_init_2d(m);
-        return true;
-    }
-    const VesaModeTiming* mode = find_vesa_mode(width, height);
-    if (!mode) return false;
-
-    const uintptr_t mmio = m->mmio;
-    mga_wait_idle(self);
-
-    // Unlock CRTC 0..7
-    w_seq(mmio, 0x01, 0x21u); // 8 pixels per character, screen off
-    w_seq(mmio, 0x02, 0x0Fu);
-    w_seq(mmio, 0x03, 0x00u);
-    w_seq(mmio, 0x04, 0x0Eu);
-    uint8_t crtc11 = r_crtc(mmio, 0x11);
-    w_crtc(mmio, 0x11, static_cast<uint8_t>(crtc11 & ~0x80u));
-
-    uint32_t hdispend = mode->w / 8u - 1u;
-    uint32_t hsyncstr = mode->h_sync_start / 8u - 1u;
-    uint32_t hsyncend = mode->h_sync_end / 8u - 1u;
-    uint32_t htotal   = mode->h_total / 8u - 1u;
+// CRTC timing (mgag200_set_mode_regs); vidrst: a BMC restarts the counters with its syncs
+void mga_crtc_regs(uintptr_t mmio, uint32_t hdisplay, uint32_t hsync_start, uint32_t hsync_end, uint32_t htotal_px, uint32_t vdisplay,
+                   uint32_t vsync_start, uint32_t vsync_end, uint32_t vtotal_px, bool vidrst) {
+    uint32_t hdispend = hdisplay / 8u - 1u;
+    uint32_t hsyncstr = hsync_start / 8u - 1u;
+    uint32_t hsyncend = hsync_end / 8u - 1u;
+    uint32_t htotal   = htotal_px / 8u - 1u;
     if ((htotal & 0x07u) == 0x06u || (htotal & 0x07u) == 0x04u) ++htotal;
     uint32_t hblkstr  = hdispend;
     uint32_t hblkend  = htotal;
 
-    uint32_t vdispend = mode->h - 1u;
-    uint32_t vsyncstr = mode->v_sync_start - 1u;
-    uint32_t vsyncend = mode->v_sync_end - 1u;
-    uint32_t vtotal   = mode->v_total - 2u;
+    uint32_t vdispend = vdisplay - 1u;
+    uint32_t vsyncstr = vsync_start - 1u;
+    uint32_t vsyncend = vsync_end - 1u;
+    uint32_t vtotal   = vtotal_px - 2u;
     uint32_t vblkstr  = vdispend;
     uint32_t vblkend  = vtotal + 1u;
     uint32_t linecomp = vdispend;
@@ -419,7 +448,7 @@ bool mga_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
 
     const uint8_t crtcext1 = static_cast<uint8_t>(
         (((htotal - 4u) & 0x100u) >> 8) | ((hblkstr & 0x100u) >> 7) |
-        ((hsyncstr & 0x100u) >> 6) | (hblkend & 0x40u));
+        ((hsyncstr & 0x100u) >> 6) | (hblkend & 0x40u) | (vidrst ? 0x88u : 0u)); // VRSTEN, HRSTEN
     const uint8_t crtcext2 = static_cast<uint8_t>(
         ((vtotal & 0xC00u) >> 10) | ((vdispend & 0x400u) >> 8) |
         ((vblkstr & 0xC00u) >> 7) | ((vsyncstr & 0xC00u) >> 5) |
@@ -427,6 +456,33 @@ bool mga_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp)
     w_ecrt(mmio, 0x01, crtcext1);
     w_ecrt(mmio, 0x02, crtcext2);
     w_ecrt(mmio, 0x05, 0x00u);
+}
+
+bool mga_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp) {
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    if (bpp != 32u) return false;
+    // If already in the requested mode, just ensure scanout origin & 2D engine are synced.
+    if (m->base.width == width && m->base.height == height && m->base.bpp == bpp) {
+        mga_init_2d(m);
+        return true;
+    }
+    const VesaModeTiming* mode = find_vesa_mode(width, height);
+    MgaPllRegs pll;
+    if (!mode || (mga_is_g200(m) && !mga_pll_calc(MgaPll::kG200, mode->dotclk_khz, m->pll_ref, pll))) return false;
+
+    const uintptr_t mmio = m->mmio;
+    mga_wait_idle(self);
+
+    // Unlock CRTC 0..7
+    w_seq(mmio, 0x01, 0x21u); // 8 pixels per character, screen off
+    w_seq(mmio, 0x02, 0x0Fu);
+    w_seq(mmio, 0x03, 0x00u);
+    w_seq(mmio, 0x04, 0x0Eu);
+    uint8_t crtc11 = r_crtc(mmio, 0x11);
+    w_crtc(mmio, 0x11, static_cast<uint8_t>(crtc11 & ~0x80u));
+
+    mga_crtc_regs(mmio, mode->w, mode->h_sync_start, mode->h_sync_end, mode->h_total, mode->h, mode->v_sync_start, mode->v_sync_end,
+                  mode->v_total, false);
 
     // 32-bpp format: CRTCEXT3 MGAMODE (0x80) | scale=3 (32-bpp), DAC XMULCTRL=0x07 (32-bpp).
     uint8_t crtcext3 = r_ecrt(mmio, 0x03);
