@@ -10,6 +10,8 @@
 #include "drivers/matrox-mga/mga_display.cc"
 #include "drivers/matrox-mga/mga_2d.cc"
 #include "drivers/matrox-mga/mga_3d.cc"
+#include "drivers/matrox-mga/mga_pll.cc"
+#include "drivers/matrox-mga/mga_server.cc"
 namespace fb { using namespace mga; }
 #include "drivers/matrox-mga/test/emu.h"
 #include <set>
@@ -31,6 +33,11 @@ uint8_t r8(uintptr_t, uintptr_t) { return 0; }
 void w8(uintptr_t, uintptr_t, uint8_t) {}
 uint32_t r32(uintptr_t, uintptr_t off) { return g_emu.read(static_cast<uint32_t>(off)); }
 void w32(uintptr_t, uintptr_t off, uint32_t v) { g_emu.write(static_cast<uint32_t>(off), v); }
+void mga_udelay(uint32_t) {}
+void mga_msleep(abi::IoRing*, uint32_t) {}
+uint64_t mga_now_us() { return 0; }
+uint16_t vr16(volatile void*, size_t) { return 0; }
+void vw16(volatile void*, size_t, uint16_t) {}
 } // namespace fb::mga
 
 namespace {

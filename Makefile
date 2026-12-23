@@ -2500,6 +2500,8 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_visfx_visfx_display.o \
 	$(USER_DIR)/fb_matrox.o \
 	$(USER_DIR)/fb_matrox_mga_display.o \
+	$(USER_DIR)/fb_matrox_mga_pll.o \
+	$(USER_DIR)/fb_matrox_mga_server.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
 	$(USER_DIR)/fb_matrox_mga_3d.o \
 	$(USER_DIR)/fb_3dfx.o \
@@ -2820,7 +2822,7 @@ $(USER_DIR)/fb_visfx_%.o: gpu/drivers/hp-visfx/%.cc $(VISFX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-MATROX_HDRS := $(wildcard gpu/drivers/matrox-mga/*.h) gpu/drivers/common/firmware.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+MATROX_HDRS := $(wildcard gpu/drivers/matrox-mga/*.h) gpu/drivers/common/firmware.h gpu/drivers/common/mode.h gpu/drivers/common/tnl.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_matrox.o: gpu/drivers/matrox-mga/driver.cc $(MATROX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
