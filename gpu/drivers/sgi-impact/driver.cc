@@ -39,6 +39,48 @@ bool dma_alloc(ImpactDev* d, uint32_t bytes, DmaBuf& out) {
     return true;
 }
 
+// The system's page size: that of the mapping of a one-byte shared memory object
+uint32_t page_bytes(ImpactDev* d) {
+    if (d->sys_page) return d->sys_page;
+    const int32_t id = usr::ring_call(*d->ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 1, 0, 0));
+    if (id <= 0) return 0;
+    uint64_t va = 0, bytes = 0;
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(id), 0, 0, 0, 0);
+    q.aux[0] = reinterpret_cast<uintptr_t>(&va), q.aux[1] = reinterpret_cast<uintptr_t>(&bytes);
+    if (usr::ring_call(*d->ring, q) == 0 && bytes && !(bytes % kDmaPageSize)) d->sys_page = static_cast<uint32_t>(bytes);
+    usr::ring_call(*d->ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(id), 0, 0, 0, 0));
+    return d->sys_page;
+}
+
+uint8_t* sys_pages(ImpactDev* d, uint64_t bytes, gpu::Vec<uint64_t>& bus, uint32_t& page, uint32_t& handle) {
+    page = page_bytes(d);
+    if (!page || !bytes) return nullptr;
+    bytes = (bytes + page - 1) / page * page;
+    if (bytes > ~uint32_t{0} || !bus.resize(bytes / page)) return nullptr;
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(bytes), abi::kShmDmaPages, 0);
+    q.aux[2] = kSysMaxAddr;
+    const int32_t id = usr::ring_call(*d->ring, q);
+    if (id <= 0) return nullptr;
+    uint64_t va = 0;
+    q = usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(id), 0, 0, 0, 0);
+    q.aux[0] = reinterpret_cast<uintptr_t>(&va);
+    bool ok = usr::ring_call(*d->ring, q) == 0 && va;
+    q = usr::make_sqe(abi::OpCode::kDmaAlloc, static_cast<uint32_t>(id), 0, static_cast<uint32_t>(bytes), abi::kDmaShmPages, 0);
+    q.aux[0] = reinterpret_cast<uintptr_t>(bus.data());
+    ok = ok && usr::ring_call(*d->ring, q) == 0;
+    for (size_t i = 0; ok && i < bus.size(); ++i) ok = bus[i] + page <= kSysMaxAddr;
+    if (!ok) {
+        usr::ring_call(*d->ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(id), 0, 0, 0, 0));
+        return nullptr;
+    }
+    handle = static_cast<uint32_t>(id);
+    return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
+}
+
+void sys_free(ImpactDev* d, uint32_t handle) {
+    if (handle) usr::ring_call(*d->ring, usr::make_sqe(abi::OpCode::kShmUnmap, handle, 0, 0, 0, 0));
+}
+
 void fault(ImpactDev* d, const char* what) {
     if (d->hung) return;
     d->hung = true;

@@ -213,7 +213,7 @@ void echo_reply(const Rx& rx, const uint8_t* m, size_t len) {
 
 void icmp_input(const Rx& rx, const uint8_t* m, size_t len) {
     const bool v4 = rx.src.v4();
-    if (len < 8 || csum_end(csum_add(v4 ? 0 : csum_pseudo(rx.src, rx.dst, kProtoIcmp6, len), m, len))) return;
+    if (len < 8 || (!rx.csum_ok && csum_end(csum_add(v4 ? 0 : csum_pseudo(rx.src, rx.dst, kProtoIcmp6, len), m, len)))) return;
     const uint8_t type = m[0], code = m[1];
     if (type == (v4 ? 8 : 128)) return echo_reply(rx, m, len);
     if (type == (v4 ? 0 : 129)) return query_echo(rx, rd_be16(m + 4), rd_be16(m + 6));
@@ -271,21 +271,21 @@ bool for_us(const Iface* ifc, const Ip& dst) {
     return dst.multicast() || iface_of(dst) || link_broadcast(ifc, dst);
 }
 
-void input4(Iface* ifc, const uint8_t* p, size_t len, bool group) {
+void input4(Iface* ifc, const uint8_t* p, size_t len, bool group, bool csum_ok) {
     const size_t hl = (p[0] & 15u) * 4u;
     const size_t total = len >= kHdr4 ? rd_be16(p + 2) : 0;
     if (hl < kHdr4 || total < hl || total > len || csum_end(csum_add(0, p, hl))) {
         ++g_stats.malformed;
         return;
     }
-    Rx rx{ifc, ip_from(p + 12, true), ip_from(p + 16, true), p[9], p[8], group, p, total};
+    Rx rx{ifc, ip_from(p + 12, true), ip_from(p + 16, true), p[9], p[8], group, p, total, csum_ok};
     if (ifc->nic && (rx.src.loopback() || rx.src.multicast() || rx.src.broadcast())) return;
     const uint8_t* d = p + hl;
     const size_t n = total - hl;
     const uint16_t frag = rd_be16(p + 6);
     // Offers of a DHCP server reach the client before the interface has an address.
     if (ifc->nic && rx.proto == kProtoUdp && !(frag & 0x3FFFu) && n >= 8 && rd_be16(d + 2) == 68 && rd_be16(d) == 67) {
-        if (rd_be16(d + 4) >= 8 && rd_be16(d + 4) <= n && (!rd_be16(d + 6) || !csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoUdp, rd_be16(d + 4)), d, rd_be16(d + 4)))))
+        if (rd_be16(d + 4) >= 8 && rd_be16(d + 4) <= n && (!rd_be16(d + 6) || rx.csum_ok || !csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoUdp, rd_be16(d + 4)), d, rd_be16(d + 4)))))
             dhcp_input(ifc, d + 8, rd_be16(d + 4) - 8u);
         return;
     }
@@ -295,20 +295,21 @@ void input4(Iface* ifc, const uint8_t* p, size_t len, bool group) {
     deliver(rx, d, n);
 }
 
-void input6(Iface* ifc, const uint8_t* p, size_t len, bool group) {
+void input6(Iface* ifc, const uint8_t* p, size_t len, bool group, bool csum_ok) {
     const size_t payload = len >= kHdr6 ? rd_be16(p + 4) : 0;
     if (len < kHdr6 || kHdr6 + payload > len) {
         ++g_stats.malformed;
         return;
     }
     if (ifc->nic) ++ifc->rx6;
-    Rx rx{ifc, ip_from(p + 8, false), ip_from(p + 24, false), p[6], p[7], group, p, kHdr6 + payload};
+    Rx rx{ifc, ip_from(p + 8, false), ip_from(p + 24, false), p[6], p[7], group, p, kHdr6 + payload, csum_ok};
     if (rx.src.v4() || rx.dst.v4() || rx.src.multicast() || (ifc->nic && rx.src.loopback())) return;
     if (!for_us(ifc, rx.dst)) return forward(rx);
     rx.group = rx.dst.multicast();
     const uint8_t* d = p + kHdr6;
     size_t n = payload;
     while (rx.proto == kNextHop || rx.proto == kNextRouting || rx.proto == kNextDest || rx.proto == kNextFrag) {
+        rx.csum_ok = false;
         if (n < 8) return;
         const uint8_t next = d[0];
         if (rx.proto == kNextFrag) {
@@ -344,11 +345,38 @@ bool ip_output(const Hop& hop, const Ip& dst, uint8_t proto, size_t len, uint8_t
     return v4 ? fragment4(hop.ifc, hop.next, p, total, mtu) : fragment6(hop.ifc, hop.next, p, total, mtu);
 }
 
-void ip_input(Iface* ifc, const uint8_t* pkt, size_t len, bool group) {
+bool ip_output_iov(const Hop& hop, const Ip& dst, uint8_t proto,
+                   const uint8_t* l4_hdr, size_t l4_hdr_len,
+                   const uint8_t* p1, size_t len1, const uint8_t* p2, size_t len2,
+                   uint8_t ttl, bool dont_fragment, const TxOffload* offload) {
+    const bool v4 = dst.v4();
+    const size_t ip_hl = v4 ? kHdr4 : kHdr6;
+    const size_t l4_total = l4_hdr_len + len1 + len2;
+    const size_t total = ip_hl + l4_total;
+    if (total > 65535u || l4_hdr_len > 64u) return false;
+    const bool is_tso = offload && (offload->flags & TxOffload::kTso) != 0u;
+    const size_t mtu = hop.ifc->ip_mtu(v4);
+    if (!is_tso && total > mtu) {
+        if (dont_fragment || offload) return false;
+        uint8_t* d = tx_l4(v4);
+        copy_bytes(d, l4_hdr, l4_hdr_len);
+        if (len1) copy_bytes(d + l4_hdr_len, p1, len1);
+        if (len2) copy_bytes(d + l4_hdr_len + len1, p2, len2);
+        return ip_output(hop, dst, proto, l4_total, ttl, false);
+    }
+    alignas(8) uint8_t hdr[kEthHdr + kHdr6 + 64];
+    uint8_t* p = hdr + kEthHdr;
+    if (v4) header4(p, hop.src, dst, proto, total, ttl, is_tso || !dont_fragment ? ++g_ident : 0, dont_fragment ? 0x4000 : 0);
+    else header6(p, hop.src, dst, proto, l4_total, ttl);
+    copy_bytes(p + ip_hl, l4_hdr, l4_hdr_len);
+    return link_output_iov(hop.ifc, hop.next, p, ip_hl + l4_hdr_len, p1, len1, p2, len2, offload);
+}
+
+void ip_input(Iface* ifc, const uint8_t* pkt, size_t len, bool group, bool csum_ok) {
     ++g_stats.received;
     if (!len) return;
-    if ((pkt[0] >> 4) == 4) input4(ifc, pkt, len, group);
-    else if ((pkt[0] >> 4) == 6) input6(ifc, pkt, len, group);
+    if ((pkt[0] >> 4) == 4) input4(ifc, pkt, len, group, csum_ok);
+    else if ((pkt[0] >> 4) == 6) input6(ifc, pkt, len, group, csum_ok);
 }
 
 void icmp_error(const Rx& rx, IcmpErr err, uint32_t mtu) {

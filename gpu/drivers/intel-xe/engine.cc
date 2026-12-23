@@ -89,7 +89,7 @@ bool set_pte(Device& d, uint64_t va, uint64_t pte, bool big) {
         if (!parent) {
             if (!pte) return true;
             if (!(parent = gpu::make<PpgttPml4>()) || !(parent->mem = table_page(d))) return false;
-            wr_entry(d, g.root, i5, parent->mem.lmem | pde_flags);
+            wr_entry(d, g.root, i5, dev_addr(d, parent->mem.lmem) | pde_flags);
         }
         pml4 = parent;
     }
@@ -97,23 +97,23 @@ bool set_pte(Device& d, uint64_t va, uint64_t pte, bool big) {
     if (!pdp) {
         if (!pte) return true;
         if (!(pdp = gpu::make<PpgttPdp>()) || !(pdp->mem = table_page(d))) return false;
-        wr_entry(d, d.bmg ? pml4->mem : g.root, i4, pdp->mem.lmem | pde_flags);
+        wr_entry(d, d.bmg ? pml4->mem : g.root, i4, dev_addr(d, pdp->mem.lmem) | pde_flags);
     }
     PpgttPd*& pd = pdp->pd[i3];
     if (!pd) {
         if (!pte) return true;
         if (!(pd = gpu::make<PpgttPd>()) || !(pd->mem = table_page(d))) return false;
-        wr_entry(d, pdp->mem, i3, pd->mem.lmem | pde_flags);
+        wr_entry(d, pdp->mem, i3, dev_addr(d, pd->mem.lmem) | pde_flags);
     }
     Mem& pt = pd->pt[i2];
     if (big) { // a table from earlier small pages of this range comes back when the large one goes
-        wr_entry(d, pd->mem, i2, pte ? pte | kPdePs2M : pt ? pt.lmem | pde_flags : 0);
+        wr_entry(d, pd->mem, i2, pte ? pte | kPdePs2M : pt ? dev_addr(d, pt.lmem) | pde_flags : 0);
         return true;
     }
     if (!pt) {
         if (!pte) return true;
         if (!(pt = table_page(d))) return false;
-        wr_entry(d, pd->mem, i2, pt.lmem | pde_flags);
+        wr_entry(d, pd->mem, i2, dev_addr(d, pt.lmem) | pde_flags);
     }
     wr_entry(d, pt, i1, pte);
     return true;
@@ -124,15 +124,23 @@ void tlb_invalidate_all(Device& d) {
     if (d.rcs && d.rcs->ok) engine_tlb_invalidate(*d.rcs);
 }
 
-// Size of the page that maps offset off of m: 2 MiB wherever both addresses and the rest allow it.
-uint64_t page_at(const Mem& m, uint64_t off) {
-    return ((m.gtt + off) | (m.lmem + off)) & (kBigPage - 1) || m.size - off < kBigPage ? kPage : kBigPage;
+// Size of the page that maps offset off of m: 2 MiB wherever both addresses and the rest allow it, and on integrated
+// parts the system pages behind it are contiguous.
+uint64_t page_at(const Device& d, const Mem& m, uint64_t off) {
+    if (((m.gtt + off) | (m.lmem + off)) & (kBigPage - 1) || m.size - off < kBigPage) return kPage;
+    if (d.igpu) {
+        const uint64_t first = dev_addr(d, m.lmem + off);
+        if (first & (kBigPage - 1)) return kPage;
+        for (uint64_t at = kPage; at < kBigPage; at += kPage)
+            if (dev_addr(d, m.lmem + off + at) != first + at) return kPage;
+    }
+    return kBigPage;
 }
 
 bool ppgtt_map(Device& d, const Mem& m) {
     for (uint64_t off = 0, n; off < m.size; off += n) {
-        n = page_at(m, off);
-        const uint64_t pte = ((m.lmem + off) & kAddrMask) | kPteLm | lm_pat(d) | kPteRw | kPteP;
+        n = page_at(d, m, off);
+        const uint64_t pte = (dev_addr(d, m.lmem + off) & kAddrMask) | (d.igpu ? 0 : kPteLm) | lm_pat(d) | kPteRw | kPteP;
         if (!set_pte(d, m.gtt + off, pte, n == kBigPage)) return false;
     }
     tlb_invalidate_all(d);
@@ -140,7 +148,7 @@ bool ppgtt_map(Device& d, const Mem& m) {
 }
 
 void ppgtt_unmap(Device& d, const Mem& m) {
-    for (uint64_t off = 0, n; off < m.size; off += n) n = page_at(m, off), (void)set_pte(d, m.gtt + off, 0, n == kBigPage);
+    for (uint64_t off = 0, n; off < m.size; off += n) n = page_at(d, m, off), (void)set_pte(d, m.gtt + off, 0, n == kBigPage);
     tlb_invalidate_all(d);
 }
 
@@ -296,9 +304,10 @@ void lrc_init(Engine& e) {
     put(regs + kCtxRingTail + 1, 0);
     put(regs + kCtxRingStart + 1, static_cast<uint32_t>(e.ring.gtt));
     put(regs + kCtxRingCtl + 1, static_cast<uint32_t>(e.ring_bytes - kPage) | 1);
-    put(regs + kCtxPdp0Udw + 1, static_cast<uint32_t>(d.ppgtt->root.lmem >> 32));
+    const uint64_t root = dev_addr(d, d.ppgtt->root.lmem);
+    put(regs + kCtxPdp0Udw + 1, static_cast<uint32_t>(root >> 32));
     // Xe2 expects a PDE (present|RW|PAT) in CTX_PDP0 (xe_vm_pdp4_descriptor / xelp_pde_encode_bo).
-    put(regs + kCtxPdp0Ldw + 1, static_cast<uint32_t>(d.ppgtt->root.lmem) | (d.bmg ? kPteRw | kPteP | kPtePat3 : 0u));
+    put(regs + kCtxPdp0Ldw + 1, static_cast<uint32_t>(root) | (d.bmg ? kPteRw | kPteP | kPtePat3 : 0u));
     put(regs + kCtxMiMode + 1, reg::masked_dis(kStopRing));
     // RPCS: one slice, slice power gating only on gen12 (intel_sseu_make_rpcs(), gen12_sseu_info_init()).
     if (e.kind == EngineKind::kRender)
@@ -348,6 +357,45 @@ uint32_t mcr_multicast_read(Device& d, uint32_t reg) {
 namespace {
 
 // LNCFCMOCS, which the render domain reset clears (intel_mocs.c:615-684)
+// The MOCS table Intel requires on integrated Gen12 (TGL vol 6 "Required PAT & MOCS Tables", version 1);
+// reserved indices take the uncached entry 3.
+struct MocsReq {
+    uint8_t index, l3cc, lecc, lrum, daom, ersc, scc, sse;
+};
+constexpr MocsReq kMocsReq[] = {
+    {0, 3, 3, 3, 0, 0, 0, 0},  {2, 3, 3, 3, 0, 0, 0, 0},  {3, 1, 1, 0, 0, 0, 0, 0},  {4, 3, 1, 0, 0, 0, 0, 0},
+    {5, 1, 3, 3, 0, 0, 0, 0},  {6, 1, 3, 1, 0, 0, 0, 0},  {7, 3, 3, 1, 0, 0, 0, 0},  {8, 1, 3, 2, 0, 0, 0, 0},
+    {9, 3, 3, 2, 0, 0, 0, 0},  {10, 1, 3, 3, 1, 0, 0, 0}, {11, 3, 3, 3, 1, 0, 0, 0}, {12, 1, 3, 1, 1, 0, 0, 0},
+    {13, 3, 3, 1, 1, 0, 0, 0}, {14, 1, 3, 2, 1, 0, 0, 0}, {15, 3, 3, 2, 1, 0, 0, 0}, {18, 3, 3, 3, 0, 0, 0, 3},
+    {19, 3, 3, 3, 0, 0, 7, 0}, {20, 3, 3, 3, 0, 0, 3, 0}, {21, 3, 3, 3, 0, 0, 1, 0}, {22, 3, 3, 3, 0, 1, 3, 0},
+    {23, 3, 3, 3, 0, 1, 7, 0}, {48, 3, 3, 3, 0, 0, 0, 0}, {49, 3, 1, 0, 0, 0, 0, 0}, {50, 1, 3, 3, 0, 0, 0, 0},
+    {51, 1, 1, 0, 0, 0, 0, 0}, {60, 1, 3, 3, 0, 0, 0, 0}, {61, 3, 1, 0, 0, 0, 0, 0}, {62, 1, 3, 3, 0, 0, 0, 0},
+    {63, 1, 3, 3, 0, 0, 0, 0},
+};
+constexpr uint32_t kGlobMocs = 0x4000, kMocsUcIgpu = 3;
+
+const MocsReq& mocs_req(uint32_t idx) {
+    for (const MocsReq& e : kMocsReq)
+        if (e.index == idx) return e;
+    return mocs_req(kMocsUcIgpu);
+}
+
+// GLOB_MOCS_LECC_x with TC 01b (LLC only) and LNCFCMOCSx (TGL vol 6 "GLOB_MOCS_LECC_x", "LNCFCMOCSx")
+bool igpu_mocs(Device& d) {
+    uint32_t bad = ~0u, got = 0;
+    for (uint32_t i = 0; i < 64; ++i) {
+        const MocsReq& e = mocs_req(i);
+        const uint32_t v = e.lecc | 1u << 2 | uint32_t{e.lrum} << 4 | uint32_t{e.daom} << 6 | uint32_t{e.ersc} << 7 |
+                           uint32_t{e.scc} << 8 | uint32_t{e.sse} << 17;
+        d.wr(kGlobMocs + 4 * i, v);
+        if (const uint32_t r = d.rd(kGlobMocs + 4 * i); r != v && bad == ~0u) bad = i, got = r;
+    }
+    for (uint32_t i = 0; i < 32; ++i) d.wr(kLncfMocs + 4 * i, uint32_t{mocs_req(2 * i + 1).l3cc} << 20 | uint32_t{mocs_req(2 * i).l3cc} << 4);
+    if (bad == ~0u) return true;
+    d.log("gt: GLOB_MOCS readback mismatch at ", bad, " read ", got);
+    return false;
+}
+
 bool l3_mocs(Device& d) {
     if (d.mtl) return mtl_mocs(d);
     if (d.bmg) { // Xe2: GLOB_MOCS (MCR), 16 entries; UC is index 3, unused entries take index 4 (xe_mocs.c)
@@ -363,6 +411,7 @@ bool l3_mocs(Device& d) {
         d.log("gt: GLOBAL_MOCS readback mismatch at ", bad, " read ", got);
         return false;
     }
+    if (d.igpu) return igpu_mocs(d);
     auto l3cc = [](uint32_t idx, uint32_t unused) {
         for (const auto& e : tables::kDg1Mocs)
             if (e.index == idx) return e.l3cc;

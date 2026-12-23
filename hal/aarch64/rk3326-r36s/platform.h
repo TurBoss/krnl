@@ -34,14 +34,16 @@ constexpr uint32_t kDwc2Irq      = 32u + 62u; // SPI 62 = INTID 94
 constexpr uint32_t kSdmmc0Irq    = 32u + 64u; // SPI 64 = INTID 96
 constexpr uint32_t kSdmmc1Irq    = 32u + 65u; // SPI 65 = INTID 97
 
-inline hal::PlatformDevice g_devices[16]{};
+constexpr size_t kMaxDevices = 16;
+inline hal::PlatformDevice g_devices[kMaxDevices]{};
 inline size_t g_device_count = 0;
 
 inline void add_if_missing(const hal::PlatformDevice& dev) {
     for (size_t i = 0; i < g_device_count; ++i) {
         if (g_devices[i].kind == dev.kind && g_devices[i].phys == dev.phys) return;
     }
-    if (g_device_count < 16u) g_devices[g_device_count++] = dev;
+    if (g_device_count < kMaxDevices) g_devices[g_device_count++] = dev;
+    else ++hal::fdt::g_platform_dropped;
 }
 
 inline void init_clocks_and_devices(uintptr_t direct_base, const hal::fdt::FdtView* fdt) {
@@ -55,7 +57,7 @@ inline void init_clocks_and_devices(uintptr_t direct_base, const hal::fdt::FdtVi
 
     g_device_count = 0;
     if (fdt) {
-        (void)hal::fdt::discover_platform_devices(*fdt, g_devices, 16u, g_device_count);
+        (void)hal::fdt::discover_platform_devices(*fdt, g_devices, kMaxDevices, g_device_count);
     }
 
     // Combined GPIO0..3 + SARADC gamepad window (R36S board quirk) and DTB-absent fallbacks.

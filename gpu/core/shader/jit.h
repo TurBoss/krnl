@@ -23,6 +23,7 @@ struct RunCtx {
     uint32_t barriers;
     uint32_t barrier_id; // in/out: 0 at start, then nonzero: 1..N waiting at barrier N, N + 1 completed
     uint32_t waiting;    // out: 1 if a group yielded at a barrier, 0 if all completed
+    uint32_t loop_insts; // out: most instructions one group ran in loop iterations after the first, by the body sizes
     void* tex_user;
     interp::TexFn tex_fn;
     void* mem_user;

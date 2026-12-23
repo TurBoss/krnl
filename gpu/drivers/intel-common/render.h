@@ -442,7 +442,7 @@ bool shaders_trim(Device& d, size_t bytes); // frees unused shaders of the cache
 // render_state.cc: full pipeline state and the draw command of one DrawSetup
 // next: follows another draw into the same targets in this batch, the state they share is kept
 bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next = false, const UrbRows& rows = {});
-void emit_finish(Batch& b); // ends a batch of draws
+void emit_finish(Device& d, Batch& b); // ends a batch of draws
 bool scratch_ready(Device& d, const DrawSetup& s);
 bool scratch_grow(Device& d, ScratchStage stage, uint32_t need);
 // Stores rows of dwords at a GPU address after all earlier work; va, pitch and row are multiples of 4

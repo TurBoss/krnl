@@ -35,6 +35,7 @@ struct Kernel {
     std::map<uint32_t, std::vector<uint8_t>> shm;
     std::map<uint32_t, uint32_t> granted; // objects of the server: the client that may map them
     uint32_t next_shm = 5000;
+    uint64_t shm_max_addr = 0; // the highest page end that the last kShmCreate asked for
     std::map<std::string, uint32_t> endpoints;
     uint32_t next_req = 1;
     std::string log;            // /dev/cons
@@ -91,7 +92,7 @@ struct Kernel {
             return 0;
         }
         case abi::OpCode::kShmCreate:
-            shm[next_shm].resize((size_t{s.len} + 4095) & ~size_t{4095}), granted[next_shm] = s.handle;
+            shm[next_shm].resize((size_t{s.len} + 4095) & ~size_t{4095}), granted[next_shm] = s.handle, shm_max_addr = s.aux[2];
             return static_cast<int32_t>(next_shm++);
         case abi::OpCode::kShmUnmap: return shm_unmapped.push_back(s.handle), granted.erase(s.handle) ? shm.erase(s.handle), 0 : 0;
         case abi::OpCode::kDmaAlloc: { // pages at the addresses of the host

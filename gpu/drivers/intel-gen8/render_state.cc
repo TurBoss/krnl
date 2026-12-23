@@ -895,7 +895,7 @@ bool emit_draw(Device& d, Batch& b, const DrawSetup& s, bool next, const UrbRows
 }
 
 // The fence behind the batch flushes; the stall keeps the next batch from overtaking its draws
-void emit_finish(Batch& b) {
+void emit_finish(Device&, Batch& b) {
     uint32_t* p = b.dw(PIPE_CONTROL<80>::kLength);
     if (!p) return;
     PIPE_CONTROL<80> fin; // the same bits on all three

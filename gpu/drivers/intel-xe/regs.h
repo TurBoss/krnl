@@ -17,6 +17,10 @@ constexpr uint32_t masked_field(uint32_t mask, uint32_t v) { return mask << 16 |
 inline constexpr uint32_t kGuCntl = 0x101010, kGuCntlLmemInit = bit(7);
 inline constexpr uint32_t kGsmBase = 0x108100, kDsmBase = 0x1080c0;
 inline constexpr uint64_t kBdsmMask = 0xfffffffffff00000ull; // GEN11_BDSM_MASK, GENMASK_ULL(63, 20)
+// Integrated parts (TGL vol 2c "GMCH Graphics Control", "GFX_FLSH_CNT", "Mirror of GT VEBOX and VDBOX Disable")
+inline constexpr uint32_t kGgc = 0x108040, kGgcGgmsShift = 6, kGgcGmsShift = 8;
+inline constexpr uint32_t kGfxFlshCnt = 0x101008;
+inline constexpr uint32_t kVdboxVeboxDisable = 0x9140, kVeboxDisableShift = 16;
 // Command streamer timestamp clock (gen11_read_clock_frequency, intel_gt_clock_utils.c)
 inline constexpr uint32_t kRpmConfig0 = 0x0d00, kCtcMode = 0xa26c, kTimestampOverride = 0x44074;
 inline constexpr uint32_t kRcsTimestamp = 0x2358; // 36 bits, the high dword follows

@@ -46,6 +46,9 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformSunFfb = 49, // Sun Creator/Creator3D (SUNW,ffb) and Elite3D (SUNW,afb) on UPA
     kPlatformSgiImpact = 50,  // XIO widget part 0xc003, mmio_va: its small window
     kPlatformSgiOdyssey = 51, // XIO widget part 0xc013
+    kPlatformBcmV3d = 52,     // Broadcom V3D: hub, core 0 and its AXI bridge or power sequencer, compat names the SoC
+    kPlatformBcmPm = 53,      // BCM2711/2712 power manager, for the V3D power domain
+    kPlatformQcomAdreno = 54, // Adreno GPU node, compat: its compatible (qcom,adreno-*)
     kPlatformMaliValhall = 55, // Arm Mali CSF (arm,mali-valhall-csf), first irq: job
 };
 

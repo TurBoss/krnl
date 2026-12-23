@@ -510,6 +510,7 @@ void init_3d(FbDev& b) {
     b.pipe_tex_read = pipe_tex_read;
     b.pipe_tex_write = pipe_tex_write;
     b.pipe_native_only = true;
+    init_sys(b), b.pipe_tex_sys = true; // textures in system pages load straight from them
 }
 
 } // namespace fb::impact

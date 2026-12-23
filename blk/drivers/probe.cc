@@ -36,10 +36,14 @@ struct ClassDriver {
 constexpr ClassDriver kControllers[] = {
     {"cls=01:06", probe_ahci_pci},
     {"cls=01:08", probe_nvme_pci},
+    {"cls=01:07", scsi::probe_mptsas_pci},
     {"cls=01:00", scsi::probe_esp_pci},
     {"cls=01:00", scsi::probe_lsi53c8xx_pci},
+    {"cls=01:00", scsi::probe_mptsas_pci},
     {"cls=01:00", scsi::probe_aic7xxx_pci},
     {"cls=01:00", scsi::probe_qla1040_pci},
+    {"cls=01:00", scsi::probe_qla2xxx_pci},
+    {"cls=0c:04", scsi::probe_qla2xxx_pci},
     {"cls=08:05", probe_sdhci_pci},
 };
 constexpr ClassDriver kFireWire[] = {{"cls=0c:00", sbp2::probe_sbp2_pci}};

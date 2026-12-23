@@ -1,4 +1,4 @@
-// Broadcom BCM57762/57766/57765 (Tigon3) PCIe Gigabit Ethernet driver
+// Broadcom BCM5714/5715 (PCI-X) and BCM57762/57766/57765 (PCIe) Tigon3 Gigabit Ethernet driver
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -7,7 +7,7 @@
 #include "common/vec.h"
 #include "drivers/nic.h"
 
-// The BCM57765 class of the NetXtreme family: one transmit ring, one standard receive ring that hands buffers to the
+// Tigon3 NetXtreme family: one transmit ring, one standard receive ring that hands buffers to the
 // chip, one return ring that brings them back filled, and a status block with the ring indices of the chip.
 
 namespace net {
@@ -26,8 +26,10 @@ constexpr uint32_t kProductId = 0xFC;
 // Mailboxes (low half of the 64-bit registers)
 constexpr uint32_t kMboxInt = 0x204, kMboxRxStdProd = 0x26C, kMboxRxRetCons = 0x284, kMboxTxProd = 0x304;
 
-constexpr uint32_t kMacMode = 0x400;
-constexpr uint32_t kMacHalfDuplex = 1u << 1, kMacPortMii = 1u << 2, kMacPortGmii = 1u << 3, kMacTxDma = 1u << 21;
+constexpr uint32_t kMacMode = 0x400, kMacStatus = 0x404;
+constexpr uint32_t kMacHalfDuplex = 1u << 1, kMacPortMii = 1u << 2, kMacPortGmii = 1u << 3, kMacPortTbi = 3u << 2,
+                   kMacTxDma = 1u << 21;
+constexpr uint32_t kMacStatusPcsSynced = 1u << 4, kMacStatusSigDetect = 1u << 5;
 constexpr uint32_t kMacLinkBits = kMacHalfDuplex | kMacPortMii | kMacPortGmii;
 constexpr uint32_t kMacStatsAndDma = 0x00E0D800; // count and clear RX/TX statistics, TX, RX and header DMA engines
 constexpr uint32_t kMacEvent = 0x408, kMacLed = 0x40C, kMacAddrHi = 0x410, kMacAddrLo = 0x414;
@@ -80,7 +82,7 @@ constexpr uint32_t kSramSendRcb = 0x100, kSramReturnRcb = 0x200, kRcbSize = 16, 
 constexpr uint32_t kSramFwMbox = 0xB50, kSramSig = 0xB54, kSramConfig = 0xD38, kSramMacHi = 0xC14, kSramMacLo = 0xC18;
 constexpr uint32_t kSramMagic = 0x4B657654;
 constexpr uint32_t kConfigCapacitive = 1u << 17; // no transformer between PHY and cable
-constexpr uint32_t kSramRxDescs = 0x6000;
+constexpr uint32_t kSramTxDescs = 0x4000, kSramRxDescs = 0x6000;
 
 // PHY registers
 constexpr uint32_t kBmcr = 0, kBmcrReset = 1u << 15, kBmcrAutoneg = (1u << 12) | (1u << 9);
@@ -93,11 +95,11 @@ constexpr uint32_t kPhyAuxMdix = 1u << 9, kPhyAuxWireSpeed = 1u << 4;
 constexpr uint32_t kPhyAuxStatus = 0x19, kPhyIrqStatus = 0x1A, kPhyIrqMask = 0x1B;
 constexpr uint32_t kPhyShadow = 0x1C, kPhyShadowScr5 = 0x9400, kPhyShadowPowerDown = 0xA800;
 
-constexpr uint32_t kAsic57765 = 0x57785, kAsic57766 = 0x57766;
+constexpr uint32_t kAsic5714 = 0x5714, kAsic5715 = 0x5715, kAsic57765 = 0x57785, kAsic57766 = 0x57766;
 constexpr uint32_t kRev57765A0 = 0x57785000; // pre-production, needs other settings
 
 // Ring sizes are fixed by the chip, the number of buffers is not.
-constexpr uint32_t kRxStdRing = 512, kRxRetRing = 1024, kTxRing = 512;
+constexpr uint32_t kRxStdRing = 512, kRxRetRingMax = 1024, kRxRetRing5715 = 512, kTxRing = 512;
 constexpr uint32_t kRxBufSize = 2048, kRxMaxFrame = 1536, kTxBufSize = 1536, kRxChunk = 32;
 constexpr uint32_t kRxBufs = sizeof(void*) == 8 ? 256 : 64, kTxBufs = sizeof(void*) == 8 ? 64 : 16;
 static_assert(kRxBufs < kRxStdRing && kTxRing % kTxBufs == 0);
@@ -117,7 +119,7 @@ struct Status {
 };
 static_assert(sizeof(TxDesc) == 16 && sizeof(RxDesc) == 32);
 
-constexpr uint32_t kRxRetOff = kRxStdRing * sizeof(RxDesc), kTxOff = kRxRetOff + kRxRetRing * sizeof(RxDesc);
+constexpr uint32_t kRxRetOff = kRxStdRing * sizeof(RxDesc), kTxOff = kRxRetOff + kRxRetRingMax * sizeof(RxDesc);
 constexpr uint32_t kStatusOff = kTxOff + kTxRing * sizeof(TxDesc), kRingBytes = kStatusOff + 4096;
 
 struct DmaBuf {
@@ -132,6 +134,10 @@ struct Tg3 {
     uint32_t bdf = 0, pid = 0; // PCI function and the process that owns it
     uint32_t asic = 0;
     uint32_t config = 0;       // NIC_SRAM_DATA_CFG_2 of the boot code
+    uint32_t rx_ret_ring = kRxRetRingMax;
+    bool is_5715 = false;      // BCM5714 / BCM5715 PCI-X family (no CPMU/EEE, 512-entry return ring)
+    bool is_serdes = false;    // BCM5714S / BCM5715S fiber/SerDes
+    bool use_msi = false;
     bool gigabit = true;
     bool link = false;
     bool failed = false;       // could not be restarted
@@ -140,6 +146,7 @@ struct Tg3 {
     usr::Vec<DmaBuf> rx_bufs; // kRxChunk buffers each
     usr::Vec<uint8_t> rx_held; // per buffer: the stack still reads it
     uint32_t rx_prod = 0, rx_cons = 0, tx_prod = 0;
+    bool tx_dirty = false, rx_dirty = false;
 
     uint32_t rd(uint32_t reg) const { return abi::le32_to_cpu(*reinterpret_cast<volatile uint32_t*>(mmio + reg)); }
     void wr(uint32_t reg, uint32_t v) {
@@ -248,8 +255,12 @@ bool chip_reset(Tg3& d, abi::IoRing& ring) {
     }
 
     d.wr(kGrcFastBootPc, 0);
-    d.wr(kGrcMiscCfg, kGrcPcieReset);
-    d.wr(kGrcMiscCfg, kGrcPcieReset | kGrcCoreReset);
+    if (d.is_5715 || !pcie) {
+        d.wr(kGrcMiscCfg, kGrcCoreReset);
+    } else {
+        d.wr(kGrcMiscCfg, kGrcPcieReset);
+        d.wr(kGrcMiscCfg, kGrcPcieReset | kGrcCoreReset);
+    }
     sleep_ms(ring, 11); // at least one full timer tick; the chip may not answer at once
     uint32_t cmd_tmp = ~0u;
     (void)usr::pci_cfg_read32(ring, d.bdf, abi::kPciRegCommand, &cmd_tmp);
@@ -300,31 +311,40 @@ void mac_from(uint8_t* m, uint32_t hi, uint32_t lo) {
 }
 
 bool phy_start(Tg3& d) {
+    if (d.is_serdes) {
+        // SerDes/TBI fiber links (BCM5714S/BCM5715S) use MAC PCS instead of copper MDIO PHY.
+        return true;
+    }
     d.phy_wr(kBmcr, kBmcrReset);
     uint32_t v = kBmcrReset;
     for (uint32_t i = 0; i < 5000u && (v & kBmcrReset); ++i) if (!d.mdio(kMiRead, kBmcr, 0, &v)) return false;
     if (v & kBmcrReset) return false;
     d.delay_us(40);
 
-    d.phy_wr(kPhyShadow, kPhyShadowScr5 | 0x1Fu);     // no low power modes of the DLL and the 125 MHz clock
-    d.phy_wr(kPhyShadow, kPhyShadowPowerDown | 0x1u); // no power-down while there is no link
-    d.phy_wr(kPhyAux, kPhyAuxMisc << 12 | kPhyAuxMisc);
-    d.phy_wr(kPhyAux, d.phy_rd(kPhyAux) | kPhyAuxWrite | kPhyAuxMdix | kPhyAuxWireSpeed | kPhyAuxMisc);
-    d.phy_wr(kPhyAux, kPhyAuxPower);
-    (void)d.phy_rd(kPhyIrqStatus);
-    d.phy_wr(kPhyIrqMask, 0xFFFFu);
+    if (!d.is_5715) {
+        d.phy_wr(kPhyShadow, kPhyShadowScr5 | 0x1Fu);     // no low power modes of the DLL and the 125 MHz clock
+        d.phy_wr(kPhyShadow, kPhyShadowPowerDown | 0x1u); // no power-down while there is no link
+        d.phy_wr(kPhyAux, kPhyAuxMisc << 12 | kPhyAuxMisc);
+        d.phy_wr(kPhyAux, d.phy_rd(kPhyAux) | kPhyAuxWrite | kPhyAuxMdix | kPhyAuxWireSpeed | kPhyAuxMisc);
+        d.phy_wr(kPhyAux, kPhyAuxPower);
+        (void)d.phy_rd(kPhyIrqStatus);
+        d.phy_wr(kPhyIrqMask, 0xFFFFu);
 
-    if (d.config & kConfigCapacitive) {
-        d.phy_wr(kPhyAux, kPhyAuxTest << 12 | kPhyAuxMisc);
-        d.phy_wr(kPhyAux, d.phy_rd(kPhyAux) | 1u << 10 | kPhyAuxTest);
+        if (d.config & kConfigCapacitive) {
+            d.phy_wr(kPhyAux, kPhyAuxTest << 12 | kPhyAuxMisc);
+            d.phy_wr(kPhyAux, d.phy_rd(kPhyAux) | 1u << 10 | kPhyAuxTest);
+        }
+
+        // Energy Efficient Ethernet needs firmware on this chip, so do not offer it.
+        d.wr(kCpmuEeeMode, d.rd(kCpmuEeeMode) & ~(1u << 7));
+        d.phy_wr(kMmdCtrl, kMmdAutoneg);
+        d.phy_wr(kMmdData, kMmdEeeAdvertise);
+        d.phy_wr(kMmdCtrl, kMmdNoIncrement | kMmdAutoneg);
+        d.phy_wr(kMmdData, 0);
+    } else {
+        (void)d.phy_rd(kPhyIrqStatus);
+        d.phy_wr(kPhyIrqMask, 0xFFFFu);
     }
-
-    // Energy Efficient Ethernet needs firmware on this chip, so do not offer it.
-    d.wr(kCpmuEeeMode, d.rd(kCpmuEeeMode) & ~(1u << 7));
-    d.phy_wr(kMmdCtrl, kMmdAutoneg);
-    d.phy_wr(kMmdData, kMmdEeeAdvertise);
-    d.phy_wr(kMmdCtrl, kMmdNoIncrement | kMmdAutoneg);
-    d.phy_wr(kMmdData, 0);
 
     d.phy_wr(kAdvertise, kAdv10And100 | kAdvPause);
     d.phy_wr(kGigCtrl, d.gigabit ? kGigAdvertise : 0);
@@ -337,6 +357,18 @@ bool tg3_link_up(NicDev* self) {
     Tg3& d = dev(self);
     if (d.failed) return false;
     const bool was = d.link;
+    if (d.is_serdes) {
+        const uint32_t st = d.rd(kMacStatus);
+        const bool up = (st & (kMacStatusPcsSynced | kMacStatusSigDetect)) != 0u;
+        d.link = up;
+        if (d.link != was) {
+            usr::KlogLine(*d.ipc).s("tg3: SerDes link ").s(up ? "up, 1000 MBit/s" : "down");
+        }
+        if (!d.link) return false;
+        const uint32_t mode = (d.mac_mode & ~kMacLinkBits) | kMacPortTbi;
+        if (mode != d.mac_mode) d.wr_wait(kMacMode, d.mac_mode = mode, 40);
+        return true;
+    }
     (void)d.phy_rd(kBmsr); // a lost link is latched until read
     const bool up = (d.phy_rd(kBmsr) & kBmsrLink) != 0;
     const uint32_t speed = up ? d.phy_rd(kPhyAuxStatus) >> 8 & 7u : 0; // 1-2: 10, 3-5: 100, 6-7: 1000 MBit/s
@@ -389,20 +421,30 @@ uint32_t led_mode(uint32_t config) {
 // Register setup between the chip reset and the first frame.
 bool start(Tg3& d) {
     usr::pci_dma_on(*d.ipc, d.bdf); // all blocks stand still until they are enabled below
-    d.wr(kCpmuPadRing, d.rd(kCpmuPadRing) | 1u << 18); // prevents transmit hangs
-    const uint32_t grc = d.rd(kGrcMode);
-    d.wr(kGrcMode, (grc & ~kGrcPciePortMask) | kGrcPcieDataLink); // window to the PCIe data link registers
-    d.wr(kPcieDataLinkFts, (d.rd(kPcieDataLinkFts) & ~0xFFu) | 0x2Cu);
-    d.wr(kGrcMode, grc);
-    d.wr(kCpmu10MbClk, (d.rd(kCpmu10MbClk) & ~(0x1Fu << 16)) | 0x13u << 16);
-
-    d.wr(kDmaRwCtrl, d.rd(kDmaRwCtrl) | kDmaRwNoCacheAlign);
+    if (!d.is_5715) {
+        d.wr(kCpmuPadRing, d.rd(kCpmuPadRing) | 1u << 18); // prevents transmit hangs
+        const uint32_t grc = d.rd(kGrcMode);
+        d.wr(kGrcMode, (grc & ~kGrcPciePortMask) | kGrcPcieDataLink); // window to the PCIe data link registers
+        d.wr(kPcieDataLinkFts, (d.rd(kPcieDataLinkFts) & ~0xFFu) | 0x2Cu);
+        d.wr(kGrcMode, grc);
+        d.wr(kCpmu10MbClk, (d.rd(kCpmu10MbClk) & ~(0x1Fu << 16)) | 0x13u << 16);
+        d.wr(kDmaRwCtrl, d.rd(kDmaRwCtrl) | kDmaRwNoCacheAlign);
+    } else {
+        // BCM5714/BCM5715 PCI-X: keep 1-DMA watermark and clean PCI-X read/write bursts.
+        d.wr(kDmaRwCtrl, (d.rd(kDmaRwCtrl) & 0x0000FFFFu) | 0x76140000u);
+    }
     d.wr(kGrcMode, kGrcSwap | kGrcHostRings | kGrcNoTxPseudoSum | kGrcIrqOnMac);
     d.wr(kGrcMiscCfg, (d.rd(kGrcMiscCfg) & ~0xFEu) | 65u << 1); // timer prescaler: 66 MHz to 1 MHz
 
-    d.wr(kRdmaLowWater, 0);
-    d.wr(kMacRxLowWater, 0x2A);
-    d.wr(kMbufHighWater, 0xA0);
+    if (d.is_5715) {
+        d.wr(kRdmaLowWater, 0x10);
+        d.wr(kMacRxLowWater, 0x10);
+        d.wr(kMbufHighWater, 0x60);
+    } else {
+        d.wr(kRdmaLowWater, 0);
+        d.wr(kMacRxLowWater, 0x2A);
+        d.wr(kMbufHighWater, 0xA0);
+    }
     d.wr(kDmaLowWater, 5);
     d.wr(kDmaHighWater, 10);
     d.wr(kBufMgr, kEnable | kAttn);
@@ -412,20 +454,21 @@ bool start(Tg3& d) {
     __builtin_memset(reinterpret_cast<void*>(d.rings.va + kStatusOff), 0, sizeof(Status));
     const uint32_t bufs = d.rx_count();
     d.wr(kRcvStdThreshold, bufs / 8u);
-    d.wr(kStdReplenish, 128);
+    if (!d.is_5715) d.wr(kStdReplenish, 128);
     d.wr(kRcvStdBd, hi32(d.rings.pa));
     d.wr(kRcvStdBd + 4, lo32(d.rings.pa));
-    d.wr(kRcvStdBd + 8, kRxStdRing << 16 | kRxMaxFrame << 2);
+    d.wr(kRcvStdBd + 8, d.is_5715 ? (kRxStdRing << 16) : (kRxStdRing << 16 | kRxMaxFrame << 2));
     d.wr(kRcvStdBd + 12, kSramRxDescs);
-    d.wr(kRcvJumboBd + 8, kRcbDisabled);
+    if (!d.is_5715) d.wr(kRcvJumboBd + 8, kRcbDisabled);
     for (uint32_t i = 0; i < bufs; ++i) if (!d.rx_held[i]) post_rx(d, i);
     d.wr(kMboxRxStdProd, d.rx_prod);
 
-    auto rcb = [&](uint32_t at, uint32_t ring_off, uint32_t entries) {
+    auto rcb = [&](uint32_t at, uint32_t ring_off, uint32_t entries, uint32_t nic_addr = 0) {
         const uint64_t pa = d.rings.pa + ring_off;
         d.sram_wr(at, hi32(pa));
         d.sram_wr(at + 4, lo32(pa));
         d.sram_wr(at + 8, entries << 16);
+        if (nic_addr) d.sram_wr(at + 12, nic_addr);
     };
     d.sram_wr(kSramSendRcb + kRcbSize + 8, kRcbDisabled);
     for (uint32_t i = 1; i < 4; ++i) d.sram_wr(kSramReturnRcb + i * kRcbSize + 8, kRcbDisabled);
@@ -434,8 +477,8 @@ bool start(Tg3& d) {
     d.wr(kMboxRxRetCons, 0);
     d.wr(kStatusBlockHi, hi32(d.rings.pa + kStatusOff));
     d.wr(kStatusBlockLo, lo32(d.rings.pa + kStatusOff));
-    rcb(kSramSendRcb, kTxOff, kTxRing);
-    rcb(kSramReturnRcb, kRxRetOff, kRxRetRing);
+    rcb(kSramSendRcb, kTxOff, kTxRing, d.is_5715 ? kSramTxDescs : 0u);
+    rcb(kSramReturnRcb, kRxRetOff, d.rx_ret_ring);
 
     const uint8_t* m = d.base.mac;
     uint32_t seed = 0;
@@ -451,7 +494,7 @@ bool start(Tg3& d) {
     d.wr(kMacRxRuleCfg, 1u << 3);
     d.wr(kRcvLpcConfig, 0x181);
 
-    d.wr(kRdmaReserve, d.rd(kRdmaReserve) | kRdmaOverflowFix);
+    if (!d.is_5715) d.wr(kRdmaReserve, d.rd(kRdmaReserve) | kRdmaOverflowFix);
     d.wr(kRcvStatsEnable, d.rd(kRcvStatsEnable) & ~kRcvStatsDackFix);
     d.wr(kRcvStatsCtrl, 1);
     d.wr(kSndStatsEnable, 0xFFFFFF);
@@ -465,20 +508,27 @@ bool start(Tg3& d) {
     d.wr(kTxFrames, kTxBufs / 2u);
     d.wr(kRxFramesInt, 5);
     d.wr(kTxFramesInt, 5);
-    for (uint32_t i = 0; i < kExtraVectors; ++i)
-        for (uint32_t reg = 0; reg < kCoalesceVecStride; reg += 4u) d.wr(kCoalesceVec1 + i * kCoalesceVecStride + reg, 0);
+    if (!d.is_5715) {
+        for (uint32_t i = 0; i < kExtraVectors; ++i)
+            for (uint32_t reg = 0; reg < kCoalesceVecStride; reg += 4u) d.wr(kCoalesceVec1 + i * kCoalesceVecStride + reg, 0);
+    }
     d.wr(kHostCc, kEnable | kHostCc32Byte | kHostCcClearTicks);
 
     d.wr(kRcvCc, kEnable | kAttn);
     d.wr(kRcvLpc, kEnable);
-    d.mac_mode = kMacStatsAndDma | kMacPortGmii;
+    d.mac_mode = kMacStatsAndDma | (d.is_serdes ? kMacPortTbi : kMacPortGmii);
     d.wr_wait(kMacMode, d.mac_mode, 40);
     d.mac_mode &= ~(1u << 12 | 1u << 15); // the clear bits act once
     d.wr_wait(kGrcLocalCtrl, (d.rd(kGrcLocalCtrl) & kGrcGpio) | kGrcIrqOnAttn | kGrcUartSel | kGrcAutoSeeprom, 100);
-    d.wr(kMsiMode, (d.rd(kMsiMode) & ~kMsiOneShotOff) | kEnable);
+    if (d.use_msi) {
+        d.wr(kMsiMode, (d.rd(kMsiMode) & ~kMsiOneShotOff) | kEnable);
+    } else if (d.is_5715) {
+        d.wr(kMsiMode, 0);
+    }
 
-    d.wr_wait(kWrMac, kEnable | kDmaErrors | kWrStatusTagFix, 40);
-    d.wr_wait(kRdMac, kEnable | kDmaErrors | kRdLongBurst | kRdLso | (d.asic == kAsic57766 ? kRd2kRequests : 0), 40);
+    d.wr_wait(kWrMac, kEnable | kDmaErrors | (d.is_5715 ? 0u : kWrStatusTagFix), 40);
+    d.wr_wait(kRdMac, kEnable | kDmaErrors | kRdLongBurst |
+                      (d.is_5715 ? 0u : (kRdLso | (d.asic == kAsic57766 ? kRd2kRequests : 0u))), 40);
     d.wr(kRcvDcc, kEnable | kAttn);
     d.wr(kSndDataC, kEnable);
     d.wr(kSndBdC, kEnable | kAttn);
@@ -500,8 +550,25 @@ bool start(Tg3& d) {
     return true;
 }
 
+void tg3_tx_kick(NicDev* self) {
+    Tg3& d = dev(self);
+    if (!d.tx_dirty) return;
+    d.wr(kMboxTxProd, d.tx_prod);
+    d.tx_dirty = false;
+}
+
+void tg3_rx_kick(NicDev* self) {
+    Tg3& d = dev(self);
+    if (!d.rx_dirty) return;
+    d.wr(kMboxRxStdProd, d.rx_prod);
+    d.rx_dirty = false;
+}
+
 // Free slots show up in the status block; a register read paces the wait.
 bool tx_slot(Tg3& d) {
+    const uint32_t c0 = d.hw_indices() >> 16;
+    if ((d.tx_prod - c0) % kTxRing < kTxBufs) return true;
+    tg3_tx_kick(&d.base);
     for (uint32_t i = 0; i < 50000u; ++i) {
         const uint32_t cons = d.hw_indices() >> 16;
         if ((d.tx_prod - cons) % kTxRing < kTxBufs) return true;
@@ -526,12 +593,26 @@ void restart(Tg3& d, abi::IoRing& ring) {
     else open_irq(d);
 }
 
-void tg3_tx_frame(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t len) {
+bool tg3_tx_frame_iov(NicDev* self, abi::IoRing& ring,
+                      const uint8_t* hdr, size_t hdr_len,
+                      const uint8_t* p1, size_t len1,
+                      const uint8_t* p2, size_t len2,
+                      const TxOffload* /*offload*/) {
     Tg3& d = dev(self);
-    if (!d.link || !len || len > d.base.mtu + 14u) return;
-    if (!tx_slot(d)) return restart(d, ring);
+    const size_t len = hdr_len + len1 + len2;
+    if (!d.link || !len || len > d.base.mtu + 14u) return false;
+    if (!tx_slot(d)) { restart(d, ring); return false; }
     const uint32_t off = d.tx_prod % kTxBufs * kTxBufSize;
-    const uint32_t tx_len = nic_copy_pad_tx(reinterpret_cast<uint8_t*>(d.tx_bufs.va + off), frame, len);
+    auto* dst = reinterpret_cast<uint8_t*>(d.tx_bufs.va + off);
+    uint8_t* p = dst;
+    if (hdr_len) { nic_fast_copy(p, hdr, hdr_len); p += hdr_len; }
+    if (len1)    { nic_fast_copy(p, p1, len1);     p += len1; }
+    if (len2)    { nic_fast_copy(p, p2, len2);     p += len2; }
+    uint32_t tx_len = static_cast<uint32_t>(len);
+    if (tx_len < 60u) {
+        __builtin_memset(p, 0, 60u - tx_len);
+        tx_len = 60u;
+    }
     const uint64_t pa = d.tx_bufs.pa + off;
     volatile TxDesc& t = d.ring<TxDesc>(kTxOff)[d.tx_prod];
     t.addr_hi = abi::cpu_to_le32(hi32(pa));
@@ -539,7 +620,12 @@ void tg3_tx_frame(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t 
     t.len_flags = abi::cpu_to_le32(tx_len << 16 | kTxdEnd);
     t.vlan = 0;
     d.tx_prod = (d.tx_prod + 1u) % kTxRing;
-    d.wr(kMboxTxProd, d.tx_prod);
+    d.tx_dirty = true;
+    return true;
+}
+
+void tg3_tx_frame(NicDev* self, abi::IoRing& ring, const uint8_t* frame, size_t len) {
+    (void)tg3_tx_frame_iov(self, ring, frame, len, nullptr, 0, nullptr, 0, nullptr);
 }
 
 bool tg3_rx_has_pending(const NicDev* self) {
@@ -552,7 +638,7 @@ void tg3_rx_repost(NicDev* self, uint32_t token) {
     if (token >= d.rx_count()) return;
     d.rx_held[token] = 0;
     post_rx(d, token);
-    d.wr(kMboxRxStdProd, d.rx_prod);
+    d.rx_dirty = true;
     ++d.base.rx_reposted;
 }
 
@@ -563,7 +649,7 @@ bool tg3_rx_pop(NicDev* self, const volatile uint8_t** frame, uint32_t* len, uin
         const volatile RxDesc& r = d.ring<RxDesc>(kRxRetOff)[d.rx_cons];
         const uint32_t buf = abi::le32_to_cpu(r.opaque) & 0xFFFFu, n = abi::le32_to_cpu(r.idx_len) & 0xFFFFu;
         const bool bad = (abi::le32_to_cpu(r.err_vlan) & kRxdErrors) || n < 18u || n > kRxMaxFrame;
-        d.rx_cons = (d.rx_cons + 1u) % kRxRetRing;
+        d.rx_cons = (d.rx_cons + 1u) % d.rx_ret_ring;
         d.wr(kMboxRxRetCons, d.rx_cons);
         if (buf >= d.rx_count()) continue;
         if (bad) {
@@ -619,7 +705,17 @@ NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.mmio = mmio;
     d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     d.pid = pinfo.owner_pid;
+    d.is_5715 = (pinfo.device == abi::kPciDevBcm5714 || pinfo.device == abi::kPciDevBcm5714S ||
+                 pinfo.device == abi::kPciDevBcm5715 || pinfo.device == abi::kPciDevBcm5715S);
+    d.is_serdes = (pinfo.device == abi::kPciDevBcm5714S || pinfo.device == abi::kPciDevBcm5715S);
+    d.rx_ret_ring = d.is_5715 ? kRxRetRing5715 : kRxRetRingMax;
     d.gigabit = pinfo.device != abi::kPciDevBcm57791 && pinfo.device != abi::kPciDevBcm57795;
+
+    const uint16_t msi_cap = usr::pci_find_cap(ring, d.bdf, abi::kPciCapIdMsi);
+    uint32_t msi_hdr = 0;
+    if (msi_cap && usr::pci_cfg_read32(ring, d.bdf, msi_cap, &msi_hdr)) {
+        d.use_msi = !d.is_5715 || ((msi_hdr & (1u << 16)) != 0u);
+    }
 
     const uint16_t pm = usr::pci_find_cap(ring, d.bdf, abi::kPciCapIdPm);
     uint32_t pm_ctl = ~0u;
@@ -628,9 +724,16 @@ NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         sleep_ms(ring, 20);
     }
     uint32_t rev = ~0u;
-    (void)usr::pci_cfg_read32(ring, d.bdf, kProductId, &rev);
-    d.asic = rev >> 12;
-    if ((d.asic != kAsic57765 && d.asic != kAsic57766) || rev == kRev57765A0) return fail("unknown chip", rev);
+    if (d.is_5715) {
+        uint32_t mhc = ~0u;
+        (void)usr::pci_cfg_read32(ring, d.bdf, kMiscHostCtrl, &mhc);
+        rev = mhc >> 16;
+        d.asic = (pinfo.device == abi::kPciDevBcm5715 || pinfo.device == abi::kPciDevBcm5715S) ? kAsic5715 : kAsic5714;
+    } else {
+        (void)usr::pci_cfg_read32(ring, d.bdf, kProductId, &rev);
+        d.asic = rev >> 12;
+        if ((d.asic != kAsic57765 && d.asic != kAsic57766) || rev == kRev57765A0) return fail("unknown chip", rev);
+    }
 
     // Word order of the registers first: the firmware may have left another one.
     usr::pci_cfg_write_masked(ring, d.bdf, kMiscHostCtrl, kMiscHost | kMiscHostMaskInt, ~0u);
@@ -644,12 +747,13 @@ NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (!valid_mac(d.base.mac)) return fail("no MAC address, memory has", sram_hi);
     if (!phy_start(d)) return fail("PHY does not answer, MDIO", d.rd(kMiCom));
 
-    // The BCM57766 takes some status block addresses above 2 GiB for an overflow.
-    const uint64_t ring_limit = d.asic == kAsic57766 ? 1ull << 31 : 0;
+    // BCM57766 overflows status block addresses above 2 GiB; BCM5714/5715 has a 40-bit PCI-X DMA limit (kDma32 safe).
+    const uint64_t ring_limit = d.asic == kAsic57766 ? (1ull << 31) : (d.is_5715 ? kDma32 : 0ull);
+    const uint64_t buf_limit = d.is_5715 ? kDma32 : 0ull;
     if (!dma_alloc(d, ring, kRingBytes, &d.rings, ring_limit)) return fail("no memory for the rings", kRingBytes);
     DmaBuf chunk{};
-    if (dma_alloc(d, ring, kTxBufs * kTxBufSize, &d.tx_bufs)) {
-        while (d.rx_count() < kRxBufs && dma_alloc(d, ring, kRxChunk * kRxBufSize, &chunk) && d.rx_bufs.push(chunk)) {}
+    if (dma_alloc(d, ring, kTxBufs * kTxBufSize, &d.tx_bufs, buf_limit)) {
+        while (d.rx_count() < kRxBufs && dma_alloc(d, ring, kRxChunk * kRxBufSize, &chunk, buf_limit) && d.rx_bufs.push(chunk)) {}
     }
     if (d.rx_bufs.empty() || !d.rx_held.resize(d.rx_count())) return fail("no memory for buffers", d.rx_count());
     for (uint8_t& h : d.rx_held) h = 0;
@@ -664,6 +768,9 @@ NicDev* probe_tg3_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.rx_ring_size   = d.rx_count();
     d.base.needs_rx_poll_sleep = true;
     d.base.tx_frame       = tg3_tx_frame;
+    d.base.tx_frame_iov   = tg3_tx_frame_iov;
+    d.base.tx_kick        = tg3_tx_kick;
+    d.base.rx_kick        = tg3_rx_kick;
     d.base.rx_has_pending = tg3_rx_has_pending;
     d.base.rx_pop         = tg3_rx_pop;
     d.base.rx_repost      = tg3_rx_repost;

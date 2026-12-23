@@ -68,8 +68,6 @@ void x_copy(ImpactDev* d, uint64_t dst, uint64_t src, uint32_t pitch, uint32_t s
 }
 } // namespace
 
-uint8_t* host(ImpactDev* d, uint64_t off) { return reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(d->base.pixels)) + off; }
-
 // fbdev impact_rect: PP1 0x2300 with the buffer field, FILLMODE 0, the colour word
 bool fill_rect(ImpactDev* d, uint32_t bank, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t word) {
     if (!w || !h) return true;
@@ -134,8 +132,8 @@ int32_t slot_of(ImpactDev* d, uint64_t off, uint32_t pitch, PipeFmt fmt, bool cl
             if (!claim || !slot_flush(d, i)) return -1;
             d->slot[i].used = false;
         }
-    if (!claim || !fmt_ok(fmt) || pitch % 4 || !pitch || off % 4 || off >= d->base.vram_bytes) return -1;
-    const uint64_t fit = (d->base.vram_bytes - off) / pitch;
+    if (!claim || !fmt_ok(fmt) || pitch % 4 || !pitch || off % 4 || !host_room(d, off)) return -1;
+    const uint64_t fit = host_room(d, off) / pitch;
     if (!w) w = pitch / 4 < d->width ? pitch / 4 : d->width, h = fit < d->height ? static_cast<uint32_t>(fit) : d->height;
     if (w > d->width || h > d->height || h > fit || w > pitch / 4) return -1;
     // other views of these bytes go to host memory and load again
@@ -326,7 +324,7 @@ bool hw_set_scanout_hook(FbDev* self, uint32_t off, bool) {
 
 bool pipe_write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     ImpactDev* d = dev_of(self);
-    if (dst + bytes > d->base.vram_bytes) return false;
+    if (host_room(d, dst) < bytes) return false;
     hw_wait_idle_hook(self);
     __builtin_memcpy(host(d, dst), data, bytes);
     slots_wrote(d, dst, bytes);
@@ -335,7 +333,7 @@ bool pipe_write_hook(FbDev* self, uint64_t dst, const void* data, uint32_t bytes
 
 bool pipe_write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void* data, uint32_t row, uint32_t rows) {
     ImpactDev* d = dev_of(self);
-    if (!rows || dst + pitch * (rows - 1) + row > d->base.vram_bytes) return false;
+    if (!rows || host_room(d, dst) < pitch * (rows - 1) + row) return false;
     hw_wait_idle_hook(self);
     for (uint32_t r = 0; r < rows; ++r) __builtin_memcpy(host(d, dst + r * pitch), static_cast<const uint8_t*>(data) + size_t{r} * row, row);
     slots_wrote(d, dst, pitch * (rows - 1) + row);
@@ -344,7 +342,7 @@ bool pipe_write_rows_hook(FbDev* self, uint64_t dst, uint64_t pitch, const void*
 
 bool pipe_copy_hook(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
     ImpactDev* d = dev_of(self);
-    if (dst + bytes > d->base.vram_bytes || src + bytes > d->base.vram_bytes) return false;
+    if (host_room(d, dst) < bytes || host_room(d, src) < bytes) return false;
     hw_wait_idle_hook(self);
     __builtin_memmove(host(d, dst), host(d, src), bytes);
     slots_wrote(d, dst, bytes);
