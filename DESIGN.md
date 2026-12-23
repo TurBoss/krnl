@@ -300,10 +300,10 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
     - 4 KiB `ext2` (`mke2fs -t ext2 -b 4096`: `cat`, `cp`, `sync`, `cat`, `stat`) — **PASS**.
     - 4 KiB `ext4` (`mke2fs -t ext4 -b 4096`: `mkdir`, 42 KiB ELF `cp` across 11 × 4K extent blocks, `sync`, `stat`, `exec /ext2/ext4dir/uname_copy uname -m` → `x86_64` `exit=0`, `rm`) — **PASS**.
 - **FAT32 + VFAT LFN Server (`fs/fat-srv/main.cc`, mounted on request)**:
-  - Full read/write FAT32 server with VFAT Long File Name (LFN) UCS-2 decode/encode, 8.3 short-name generation + checksum, cluster chain allocation/freeing, 32-slot write-back sector cache, `.ctl sync`, and linked IPC batching (`op_flags=3`).
+  - Full read/write FAT32 server with VFAT Long File Name (LFN) UCS-2 decode/encode, 8.3 short-name generation + checksum, cluster chain allocation/freeing, a write-back sector cache sized by the memory, `.ctl sync`, and linked IPC batching (`op_flags=3`).
   - **Verification (`x86_64` QEMU, real FAT32 partition `/dev/blk0p3`)**: `mkdir /fat/LongDirName`, `cp`, `ls`, `cat`, `mv` to `/fat/RenamedLong.txt`, `stat`, `rm`, `rmdir` — **PASS**.
 - **ISO 9660 + Rock Ridge Server (`fs/iso9660-srv/main.cc`, mounted on request)**:
-  - Read-only ISO 9660 server with Primary Volume Descriptor parsing, Rock Ridge SUSP `NM` (long POSIX filenames) and `PX` (mode/nlink/uid/gid) extensions, 8-slot 2 KiB block cache, and linked IPC batching (`op_flags=3`).
+  - Read-only ISO 9660 server with Primary Volume Descriptor parsing, the Rock Ridge fields `NM` (names), `PX` (mode, owner), `SL` (links), `TF` (times), `SP` and `CE`, 8-slot 2 KiB block cache, and linked IPC batching (`op_flags=3`).
   - **Verification (`x86_64` QEMU, real `xorriso -as mkisofs -R` partition `/dev/blk0p4`)**: `ls /iso`, `ls /iso/docs`, `cat /iso/docs/HelloRockRidge.txt`, `stat` — **PASS**.
 - **VirtIO-9P / 9P2000.L Host-Share Server (`fs/p9-srv/main.cc`, mounted at `/host`)**:
   - Native VirtIO 1.0 Modern PCI transport (`1af4:1009` / `1af4:1049`, whitelisted in `kern/main.cc` for `kCapBlk`) and 9P2000.L client (`Tversion`, `Tattach`, `Twalk`, `Tlopen`, `Tlcreate`, `Tread`, `Twrite`, `Treaddir`, `Tgetattr`, `Tmkdir`, `Tunlinkat`, `Trenameat`, `Tclunk`) with linked IPC batching (`op_flags=3`).
@@ -671,6 +671,7 @@ Kernel/HAL groundwork for modern discrete GPUs (multi-GiB 64-bit prefetchable VR
 - **Kernel**: `kDevMap` op 3 grants port I/O to a driver bound to an SMBus function (class 0C:05) or an ISA/other bridge (06:80, SB800 PM ports). `kDevMapPciCfgWrite` (op 10) is an owner-only masked config-space write32 (`abi::PciCfgWrite{value, mask}`) for offsets ≥ 0x40 (`kPciCfgDevSpecific`), so standard header fields stay kernel-owned. Op 5 stays the legacy console I/O port grant; the EHCI USBLEGSUP handoff is `kDevMapEhciHandoff` (op 11).
 - **`devmgr`**: `kSmbusRule` (class 0C:05) is matched first. `i2c/busses/match.h` is shared between devmgr and i2c-srv so one ID table decides both binding and driver selection. i2c-srv is spawned on demand when a matching function or ACPI device appears; when it already runs, devmgr writes `scan` to `/dev/i2c/ctl`.
 - **i2c-srv nodes**:
+  - `/dev/i2c` is a directory of `ctl`, `spd` and the adapter numbers.
   - `/dev/i2c/ctl` lists adapters (`i2c-N name func=0x...`); writing `scan` (superuser) looks for new controllers.
   - `/dev/i2c/spd` holds a decoded DIMM snapshot.
   - `/dev/i2c/<n>` carries binary `I2cReq` + payload writes, then reads `I2cResp` + data, with sizes up to `kI2cIoMax`.
