@@ -33,6 +33,7 @@ static emu::Impact g_emu;
 static emu::Pcf8584 g_pcf;
 static std::vector<uint8_t> g_host;           // FbDev::pixels
 static std::deque<std::vector<uint8_t>> g_dma; // contiguous DMA memory
+static std::deque<std::vector<uint8_t>> g_sys; // system pages of sys_pages, the CPU's view of each object
 static uint64_t g_clock, g_next_pa;
 static std::vector<std::string> g_faults;
 // Microcode of the GE board: the IRIX files when found (IMPACT_UCODE, else the IRIX tree under ~/src/sgi), else synthetic
@@ -59,6 +60,24 @@ bool dma_alloc(ImpactDev*, uint32_t bytes, DmaBuf& out) {
     g_emu.map(g_next_pa, out.va, bytes);
     g_next_pa += bytes + 0x10000; // gaps: an access past the end is outside every range
     return true;
+}
+// Pages at bus addresses of their own, the last one lowest: the board reaches them through its table alone
+uint8_t* sys_pages(ImpactDev*, uint64_t bytes, gpu::Vec<uint64_t>& bus, uint32_t& page, uint32_t& handle) {
+    page = 4096;
+    const size_t n = (bytes + page - 1) / page;
+    if (!n || !bus.resize(n)) return nullptr;
+    g_sys.emplace_back(n * page, 0);
+    uint8_t* p = g_sys.back().data();
+    for (size_t i = 0; i < n; ++i) bus[i] = g_next_pa + (n - 1 - i) * 3 * page, g_emu.map(bus[i], p + i * page, page);
+    g_next_pa += n * 3 * page + 0x10000;
+    handle = static_cast<uint32_t>(g_sys.size());
+    return p;
+}
+void sys_free(ImpactDev*, uint32_t handle) {
+    if (!handle || handle > g_sys.size()) return;
+    std::vector<uint8_t>& v = g_sys[handle - 1];
+    g_emu.unmap(v.data(), v.size());
+    std::vector<uint8_t>().swap(v);
 }
 void fault(ImpactDev* d, const char* what) {
     d->hung = true;
@@ -140,7 +159,7 @@ void open_board(uint8_t cfg = 0x62, uint8_t clk = 0x00, bool ge = g_with_ge) {
     g_pcf = emu::Pcf8584{};
     g_emu.ddc_read = [](bool s1) { return g_pcf.read(s1); };
     g_emu.ddc_write = [](bool s1, uint8_t v) { g_pcf.write(s1, v); };
-    g_dma.clear(), g_faults.clear(), g_next_pa = 0x08000000, g_clock = 0;
+    g_dma.clear(), g_sys.clear(), g_faults.clear(), g_next_pa = 0x08000000, g_clock = 0;
     g_host.assign(kHost, 0);
     im::ImpactDev& d = g_impact;
     d = im::ImpactDev{};
@@ -629,6 +648,83 @@ void test_tex_tram(uint32_t rounds) {
 
 } // namespace
 
+// Textures in system pages of hw_sys_take and hw_sys_map load straight from their pages through selector 3, textures in
+// host memory still through the staging pool. Given back, the board's table and the texture are gone.
+void test_tex_sys() {
+    open_board(0x62, 0x00, true);
+    fb::FbDev& b = *dev();
+    g_where = "textures in system pages";
+    check(b.hw_sys_take && b.hw_sys_give && b.hw_sys_map && b.hw_sys_unmap && b.hw_sys_cpu && b.pipe_tex_sys && b.sys_max_addr == uint64_t{1} << 44, "%s: hooks", g_where.c_str());
+    b.sys_limit = 32u << 20;
+    auto direct = [&](const P::Texture& t, uint32_t levels, bool want) {
+        const uint64_t d0 = g_impact.tex_direct, s0 = g_impact.tex_staged;
+        P::TexBinding tb;
+        tb.tex = t, tb.samp.mip = abi::PipeMipFilter::kNearest, tb.samp.min = tb.samp.mag = abi::PipeFilter::kNearest;
+        const uint32_t bad = tex_quad(tb, 256, 128, 1, 1, 0);
+        check(!bad && g_impact.tex_direct - d0 == (want ? levels : 0) && g_impact.tex_staged - s0 == (want ? 0 : levels),
+              "%s: %u pixels differ, %llu levels from the pages, %llu staged", g_where.c_str(), bad, static_cast<unsigned long long>(g_impact.tex_direct - d0),
+              static_cast<unsigned long long>(g_impact.tex_staged - s0));
+    };
+    const P::Texture desc = tex_desc(PipeTexTarget::k2D, 256, 256, PipeFmt::kB8G8R8A8Unorm, 9);
+    const uint64_t size = b.pipe_tex_size(&b, desc);
+    uint64_t off = 0, used = b.sys_used;
+    uint8_t* cpu = nullptr;
+    if (!check(b.hw_sys_take(&b, size, off, cpu) && off >= b.vram_bytes && cpu && b.sys_used == used + ((size + 4095) & ~uint64_t{4095}), "%s: taken", g_where.c_str())) return;
+    check(b.hw_sys_cpu(&b, off, size) == cpu && !b.hw_sys_cpu(&b, off, size + 0x10000), "%s: CPU view", g_where.c_str());
+    const P::Texture ts = tex_new(PipeTexTarget::k2D, 256, 256, PipeFmt::kB8G8R8A8Unorm, 9, static_cast<uint32_t>(off));
+    direct(ts, 9, true);
+    direct(tex_new(PipeTexTarget::k2D, 256, 256, PipeFmt::kR8G8B8A8Unorm, 9, kTexAt), 9, false);
+    // rewritten texels load again from the pages
+    const std::vector<uint32_t> px(size_t{256} * 256, rnd(~0u));
+    check(b.pipe_tex_write(&b, ts, 0, 0, 0, 0, 256, 256, px.data()), "%s: write", g_where.c_str());
+    memcpy(g_mem + ts.mem.vram, px.data(), px.size() * 4);
+    direct(ts, 9, true);
+
+    // a shared buffer's pages, each below the board's limit
+    g_where = "texture in a shared buffer";
+    gpu::Vec<uint64_t> bus;
+    uint32_t page = 0, handle = 0;
+    uint8_t* sp = im::sys_pages(&g_impact, size, bus, page, handle);
+    uint64_t far = uint64_t{1} << 44, moff = 0;
+    check(sp && !b.hw_sys_map(&b, &far, 1, page, sp, moff), "%s: a page past 2^44 refused", g_where.c_str());
+    if (!check(b.hw_sys_map(&b, bus.data(), static_cast<uint32_t>(bus.size()), page, sp, moff) && moff >= b.vram_bytes && moff != off, "%s: mapped", g_where.c_str())) return;
+    // gpu-srv's kBufWrite and buffer copies of a shared buffer: the 2D hooks reach its pages at their offset
+    g_where = "writes and copies of a shared buffer";
+    const uint64_t mapped = uint64_t{page} * bus.size();
+    std::vector<uint8_t> src(3 * page + 100);
+    for (uint8_t& v : src) v = static_cast<uint8_t>(rnd(256));
+    bool wrote = b.pipe_write(&b, moff + 100, src.data(), static_cast<uint32_t>(src.size())) && !memcmp(sp + 100, src.data(), src.size());
+    wrote &= b.pipe_write_rows(&b, moff + 8, 1024, src.data(), 64, 3);
+    for (uint32_t r = 0; r < 3; ++r) wrote &= !memcmp(sp + 8 + r * 1024, src.data() + r * 64, 64);
+    check(wrote, "%s: written", g_where.c_str());
+    check(!b.pipe_write(&b, moff + mapped - 4, src.data(), 8) && !b.pipe_write_rows(&b, moff + mapped - 64, 64, src.data(), 64, 2),
+          "%s: nothing past its end", g_where.c_str());
+    // to host memory and back to the second page
+    const std::vector<uint8_t> was(sp + 100, sp + 100 + src.size());
+    check(b.pipe_copy(&b, kTexAt, moff + 100, src.size()) && !memcmp(g_host.data() + kTexAt, was.data(), was.size()) &&
+              b.pipe_copy(&b, moff + page, kTexAt, 256) && !memcmp(sp + page, was.data(), 256) && !b.pipe_copy(&b, moff + mapped - 16, kTexAt, 32),
+          "%s: copies", g_where.c_str());
+    g_where = "texture in a shared buffer";
+    direct(tex_new(PipeTexTarget::k2D, 256, 256, PipeFmt::kR8G8B8A8Unorm, 9, static_cast<uint32_t>(moff)), 9, true);
+    auto gone = [](uint64_t at) {
+        for (const im::TexRes& r : im::ge_of(&g_impact)->tex)
+            if (r.vram == at) return false;
+        return !g_impact.tbl[3].owner && !g_impact.tbl[3].entries;
+    };
+    b.hw_sys_unmap(&b, moff);
+    check(gone(moff) && b.sys_used == used + ((size + 4095) & ~uint64_t{4095}), "%s: unmapped", g_where.c_str());
+    im::sys_free(&g_impact, handle);
+
+    g_where = "textures in system pages";
+    const std::vector<uint32_t> px2(size_t{256} * 256, rnd(~0u));
+    check(b.pipe_tex_write(&b, ts, 0, 0, 0, 0, 256, 256, px2.data()), "%s: write", g_where.c_str());
+    memcpy(g_mem + ts.mem.vram, px2.data(), px2.size() * 4);
+    direct(ts, 9, true);
+    b.hw_sys_give(&b, off);
+    check(gone(off) && b.sys_used == used && g_impact.sys.empty() && g_impact.sys_bus.empty() && !b.hw_sys_cpu(&b, off, 4), "%s: given back", g_where.c_str());
+    g_rig.finish();
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IOLBF, 0);
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]); // the software pipe of the pictures
@@ -644,7 +740,7 @@ int main(int argc, char** argv) {
     test_color(rounds / 4), test_scanout();
     open_board();
     if (g_rig.caps.max_fs_units) {
-        test_tex_caps(), test_tex_transfers(rounds / 4), test_tex_loads(), test_tex_levels(), test_tex_tram(rounds / 4);
+        test_tex_caps(), test_tex_transfers(rounds / 4), test_tex_loads(), test_tex_levels(), test_tex_tram(rounds / 4), test_tex_sys();
         test_upload(), test_levels(), test_max_lod();
     } else {
         printf("  textures: none with the %s microcode (no pixel path tiles in its .u)\n", g_ucode_from.c_str());

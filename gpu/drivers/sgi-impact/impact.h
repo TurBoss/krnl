@@ -60,8 +60,16 @@ struct Table {
     uint32_t pool8 = 0; // the third teardown word, 1 and 5 in turn under the IRIX microcode
 };
 constexpr uint32_t kSelPool = 0;  // kernel staging pool, format conversions
-constexpr uint32_t kSelHost = 1;  // all of the host memory behind FbDev::pixels
-constexpr uint64_t kOwnerPool = 1, kOwnerHost = 2;
+constexpr uint64_t kOwnerPool = 1, kOwnerSys = 16; // of a table: the pool, kOwnerSys + n: system pages SysMem n
+constexpr uint64_t kSysMaxAddr = uint64_t{1} << 44; // table entries: 32-bit numbers of 4 KiB pages (IP30: bus = phys)
+
+// System pages of hw_sys_take and hw_sys_map at offsets past FbDev::pixels, the CPU's view contiguous, the board's
+// through a table of their bus addresses ImpactDev::sys_bus[first, first + pages)
+struct SysMem {
+    uint64_t off = 0, bytes = 0, owner = 0;
+    uint8_t* cpu = nullptr;
+    uint32_t first = 0, pages = 0, page = 0, handle = 0; // handle: of hw_sys_take's pages, 0: the caller's
+};
 
 // Pixels of a rectangle in host memory, as the transfers take them
 struct HostRect {
@@ -111,10 +119,11 @@ struct ImpactDev {
     uint32_t num_ge = 0, num_rss = 1, tram_mb = 0, board_class = 0, monitor_id = 0, ge_rev = 0;
     const char* board_name = "IMPACT";
     bool hung = false, was_reset = false, flow_active = false, alpha_primed = false, dma_flag_ok = true;
-    // Host memory behind FbDev::pixels, the board's view of it in kSelHost
-    uint32_t host_shm = 0, page = 4096;
-    gpu::Vec<uint64_t> host_bus;
     DmaBuf pool;
+    gpu::Vec<SysMem> sys; // by offset
+    gpu::Vec<uint64_t> sys_bus;
+    uint64_t sys_serial = 0;
+    uint32_t sys_page = 0; // bytes of the system's pages, 0: not asked yet
     Table tbl[kPools];
     // Display
     uint32_t width = 1280, height = 1024; // of the current timing
@@ -134,6 +143,7 @@ struct ImpactDev {
     uint64_t clock = 0; // LRU of the slots
     // Counters
     uint64_t fills = 0, monos = 0, copies = 0, uploads = 0, readbacks = 0, up_bytes = 0, rb_bytes = 0, triangles = 0;
+    uint64_t tex_direct = 0, tex_staged = 0; // texture levels loaded from their system pages, through the pool
     // Geometry engine (impact_ge.h): the platform's services for its bring-up, nullptr: none; its state when up
     const GeHost* ge_host = nullptr;
     Ge* ge = nullptr;
@@ -146,6 +156,9 @@ inline ImpactDev* dev_of(FbDev* self) { return reinterpret_cast<ImpactDev*>(self
 uint64_t now_us(ImpactDev* d);
 void sleep_ms(ImpactDev* d, uint32_t ms);
 bool dma_alloc(ImpactDev* d, uint32_t bytes, DmaBuf& out);
+// Zeroed system pages below kSysMaxAddr for at least bytes, the bus address of each in bus; sys_free gives them back
+uint8_t* sys_pages(ImpactDev* d, uint64_t bytes, gpu::Vec<uint64_t>& bus, uint32_t& page, uint32_t& handle);
+void sys_free(ImpactDev* d, uint32_t handle);
 void fault(ImpactDev* d, const char* what);
 bool board_start(ImpactDev* d); // impact_board.cc
 
@@ -239,8 +252,14 @@ void hw_get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out);
 bool ddc_read_edid(ImpactDev* d, gpu::Vec<uint8_t>& out);
 bool mode_boot_timing(ImpactDev* d); // the timing of the boot after a board reset, mode_set stays false
 
-// 2D and the frame buffer slots (impact_2d.cc)
+// System pages for BOs (impact_dma.cc): host memory and them at an offset, bytes from off to the end of its range
 uint8_t* host(ImpactDev* d, uint64_t off);
+uint64_t host_room(const ImpactDev* d, uint64_t off);
+const SysMem* sys_at(const ImpactDev* d, uint64_t off);
+bool sys_table(ImpactDev* d, uint32_t sel, const SysMem& m); // its pages in selector sel
+void init_sys(FbDev& b);
+
+// 2D and the frame buffer slots (impact_2d.cc)
 bool fill_rect(ImpactDev* d, uint32_t bank, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t word);
 bool mono_rect(ImpactDev* d, uint32_t bank, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t fg, uint32_t bg, const uint8_t* bits, uint32_t stride);
 bool copy_rect(ImpactDev* d, uint32_t sbank, uint32_t sx, uint32_t sy, uint32_t dbank, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);

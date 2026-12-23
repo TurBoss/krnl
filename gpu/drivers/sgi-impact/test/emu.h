@@ -33,6 +33,9 @@ struct Impact {
     };
     std::vector<Region> mem;
     void map(uint64_t pa, uint8_t* p, uint64_t n) { mem.push_back({pa, p, n}); }
+    void unmap(const uint8_t* p, uint64_t n) { // pages given back: no DMA reaches them any more
+        std::erase_if(mem, [&](const Region& r) { return r.p >= p && r.p < p + n; });
+    }
 
     // Registers
     uint32_t rss[0x200] = {}, hq[8][0x40] = {};
@@ -191,7 +194,8 @@ struct Impact {
         if (s != 3) return fail("host->GE DMA through selector " + std::to_string(s) + " (libGLcore: 3; 1 hung the board [T])");
         if (hq[4][0] != 0x80000000u || hq[4][5]) return fail("host->GE DMA without its mode and offset words [T]");
         const uint32_t rows = hq[4][7], bytes = hq[4][8], pitch = hq[4][4];
-        if (!rows || !bytes || bytes % 4 || hq[4][6] % 4) return fail("host->GE DMA of " + std::to_string(rows) + " rows of " + std::to_string(bytes) + " bytes");
+        // row starts of 8 bytes as those of host->RSS transfers [I]
+        if (!rows || !bytes || bytes % 4 || hq[4][6] % 8) return fail("host->GE DMA of " + std::to_string(rows) + " rows of " + std::to_string(bytes) + " bytes");
         std::vector<uint8_t> data(size_t{rows} * bytes);
         for (uint32_t r = 0; r < rows; ++r)
             for (uint32_t i = 0; i < bytes; i += 4) {

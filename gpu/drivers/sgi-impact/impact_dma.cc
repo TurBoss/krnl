@@ -1,8 +1,10 @@
-// SGI IMPACT DMA translation tables and host <-> frame buffer transfers
+// SGI IMPACT DMA translation tables, host <-> frame buffer transfers, and system pages for BOs (hw_sys_take,
+// hw_sys_map) that the board reaches through the tables page by page
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/sgi-impact/impact.h"
+#include "drivers/sgi-impact/impact_ge.h"
 
 namespace fb::impact {
 
@@ -327,6 +329,142 @@ bool get_rect(ImpactDev* d, uint8_t* dst, uint32_t pitch, PipeFmt fmt, uint32_t 
         done += n;
     }
     return true;
+}
+
+// --- system pages for BOs ---
+
+namespace {
+
+constexpr uint64_t kSysAlign = 4096; // of BOs in the driver's layout (gpu-srv's layout_align)
+
+// The lowest gap past the host memory for bytes, the index of the range it goes before
+uint64_t sys_place(const ImpactDev* d, uint64_t bytes, size_t& pos) {
+    uint64_t at = (d->base.vram_bytes + kSysAlign - 1) & ~(kSysAlign - 1);
+    for (pos = 0; pos < d->sys.size(); ++pos) {
+        const SysMem& m = d->sys[pos];
+        if (at + bytes <= m.off) break;
+        at = (m.off + m.bytes + kSysAlign - 1) & ~(kSysAlign - 1);
+    }
+    return at;
+}
+
+// A range at off for pages bus[0, pages) of page bytes each; false: no memory for the lists
+bool sys_add(ImpactDev* d, uint64_t bytes, const uint64_t* bus, uint32_t pages, uint32_t page, uint8_t* cpu, uint32_t handle, uint64_t& off) {
+    size_t pos = 0;
+    const uint64_t at = sys_place(d, bytes, pos);
+    const size_t first = d->sys_bus.size();
+    if (!d->sys_bus.resize(first + pages)) return false;
+    if (!d->sys.push({})) {
+        d->sys_bus.resize(first);
+        return false;
+    }
+    for (uint32_t i = 0; i < pages; ++i) d->sys_bus[first + i] = bus[i];
+    for (size_t i = d->sys.size() - 1; i > pos; --i) d->sys[i] = d->sys[i - 1];
+    SysMem& m = d->sys[pos];
+    m = SysMem{};
+    m.off = at, m.bytes = bytes, m.cpu = cpu, m.first = static_cast<uint32_t>(first), m.pages = pages, m.page = page, m.handle = handle;
+    m.owner = kOwnerSys + ++d->sys_serial;
+    off = at;
+    return true;
+}
+
+// The range at off out of the lists: the board reaches its pages no more, the textures in it are forgotten
+bool sys_remove(ImpactDev* d, uint64_t off, SysMem& out) {
+    for (size_t i = 0; i < d->sys.size(); ++i) {
+        if (d->sys[i].off != off) continue;
+        out = d->sys[i];
+        for (uint32_t s = 0; s < kPools; ++s)
+            if (d->tbl[s].owner == out.owner && wait_idle(d)) table_teardown(d, s);
+        tex_forget(d, out.off, out.bytes);
+        slots_forget(d, out.off, out.bytes);
+        for (size_t k = out.first; k + out.pages < d->sys_bus.size(); ++k) d->sys_bus[k] = d->sys_bus[k + out.pages];
+        d->sys_bus.resize(d->sys_bus.size() - out.pages);
+        for (SysMem& m : d->sys)
+            if (m.first > out.first) m.first -= out.pages;
+        for (; i + 1 < d->sys.size(); ++i) d->sys[i] = d->sys[i + 1];
+        d->sys.pop();
+        return true;
+    }
+    return false;
+}
+
+bool sys_take_hook(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
+    ImpactDev* d = dev_of(self);
+    gpu::Vec<uint64_t> bus;
+    uint32_t page = 0, handle = 0;
+    uint64_t size = (bytes + kSysAlign - 1) & ~(kSysAlign - 1);
+    if (!size || d->hung || size > self->sys_limit || self->sys_used > self->sys_limit - size) return false;
+    uint8_t* p = sys_pages(d, size, bus, page, handle);
+    if (!p) return false;
+    size = uint64_t{page} * bus.size();
+    if (size > self->sys_limit || self->sys_used > self->sys_limit - size || !sys_add(d, size, bus.data(), static_cast<uint32_t>(bus.size()), page, p, handle, off)) {
+        sys_free(d, handle);
+        return false;
+    }
+    self->sys_used += size;
+    cpu = p;
+    return true;
+}
+
+void sys_give_hook(FbDev* self, uint64_t off) {
+    ImpactDev* d = dev_of(self);
+    SysMem m;
+    if (!sys_remove(d, off, m)) return;
+    sys_free(d, m.handle);
+    self->sys_used -= m.bytes;
+}
+
+// Pages of a shared buffer: each below sys_max_addr, in whole table entries
+bool sys_map_hook(FbDev* self, const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, uint64_t& off) {
+    ImpactDev* d = dev_of(self);
+    if (d->hung || !count || !cpu || !page || page % kDmaPageSize) return false;
+    for (uint32_t i = 0; i < count; ++i)
+        if (bus[i] % kDmaPageSize || bus[i] + page > self->sys_max_addr) return false;
+    return sys_add(d, uint64_t{page} * count, bus, count, page, cpu, 0, off);
+}
+
+void sys_unmap_hook(FbDev* self, uint64_t off) {
+    SysMem m;
+    sys_remove(dev_of(self), off, m);
+}
+
+uint8_t* sys_cpu_hook(const FbDev* self, uint64_t off, uint64_t bytes) {
+    ImpactDev* d = dev_of(const_cast<FbDev*>(self));
+    return host_room(d, off) >= bytes ? host(d, off) : nullptr;
+}
+
+} // namespace
+
+const SysMem* sys_at(const ImpactDev* d, uint64_t off) {
+    size_t lo = 0, hi = d->sys.size();
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (d->sys[mid].off + d->sys[mid].bytes <= off) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo < d->sys.size() && d->sys[lo].off <= off ? &d->sys[lo] : nullptr;
+}
+
+uint8_t* host(ImpactDev* d, uint64_t off) {
+    if (off < d->base.vram_bytes) return reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(d->base.pixels)) + off;
+    const SysMem* m = sys_at(d, off);
+    return m ? m->cpu + (off - m->off) : nullptr;
+}
+
+uint64_t host_room(const ImpactDev* d, uint64_t off) {
+    if (off < d->base.vram_bytes) return d->base.vram_bytes - off;
+    const SysMem* m = sys_at(d, off);
+    return m ? m->off + m->bytes - off : 0;
+}
+
+bool sys_table(ImpactDev* d, uint32_t sel, const SysMem& m) {
+    return table_install(d, sel, &d->sys_bus[m.first], m.pages, m.page, m.owner, false);
+}
+
+void init_sys(FbDev& b) {
+    b.hw_sys_take = sys_take_hook, b.hw_sys_give = sys_give_hook;
+    b.hw_sys_map = sys_map_hook, b.hw_sys_unmap = sys_unmap_hook, b.hw_sys_cpu = sys_cpu_hook;
+    b.sys_max_addr = kSysMaxAddr;
 }
 
 } // namespace fb::impact
