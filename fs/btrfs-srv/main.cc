@@ -97,10 +97,9 @@ bool blk_sync(void* ctx) {
 uint64_t blk_now_sec(void* ctx) {
     auto* c = static_cast<BlkCtx*>(ctx);
     if (!c || !c->ring) return 0;
-    uint64_t sec = 0;
-    uint32_t nsec = 0;
-    if (usr::clock_monotonic(*c->ring, &sec, &nsec)) return sec;
-    return 0;
+    abi::ClockTime now{};
+    (void)usr::ring_call(*c->ring, usr::make_sqe(abi::OpCode::kClock, 0, reinterpret_cast<uintptr_t>(&now), sizeof(now), abi::kClockRealtime, 303));
+    return now.sec;
 }
 
 void blk_log(void* ctx, const char* msg) {
