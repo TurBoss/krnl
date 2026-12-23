@@ -44,28 +44,17 @@ bool one_buf(GLuint buf, Bufs& b) {
 void blend_func(Bufs b, GLenum src, GLenum dst, GLenum src_a, GLenum dst_a) {
     if (!valid_factor(src, false) || !valid_factor(dst, true) || !valid_factor(src_a, false) || !valid_factor(dst_a, true))
         return set_err(GL_INVALID_ENUM);
-    flush_tris();
     state_changed(kSgFrag);
     GlContext& g = ctx();
     for (uint32_t i = b.first; i < b.end; ++i)
         g.blend[i].src_rgb = src, g.blend[i].dst_rgb = dst, g.blend[i].src_a = src_a, g.blend[i].dst_a = dst_a;
-    const GlBlend& f = g.blend[0];
-    g.blend_add = f.src_rgb == GL_ONE && f.dst_rgb == GL_ONE;
-    g.blend_mul2x = f.src_rgb == GL_DST_COLOR && f.dst_rgb == GL_SRC_COLOR;
-    g.blend_mul = g.blend_mul2x || (f.src_rgb == GL_DST_COLOR && f.dst_rgb == GL_ZERO) ||
-                  (f.src_rgb == GL_ZERO && f.dst_rgb == GL_SRC_COLOR);
-    g.blend_srccol = f.src_rgb == GL_ONE_MINUS_DST_COLOR || f.dst_rgb == GL_ONE_MINUS_SRC_COLOR;
-    g.blend_dsta = f.src_rgb == GL_DST_ALPHA || f.dst_rgb == GL_ONE_MINUS_DST_ALPHA;
-    g.state_dirty = true;
 }
 
 void blend_equation(Bufs b, GLenum rgb, GLenum alpha) {
     if (!valid_equation(rgb) || !valid_equation(alpha)) return set_err(GL_INVALID_ENUM);
-    flush_tris();
     state_changed(kSgFrag);
     GlContext& g = ctx();
     for (uint32_t i = b.first; i < b.end; ++i) g.blend[i].eq = rgb, g.blend[i].eq_alpha = alpha;
-    g.state_dirty = true;
 }
 
 void write_mask(Bufs b, GLboolean r, GLboolean gr, GLboolean bl, GLboolean a) {
@@ -127,10 +116,8 @@ void blend_enable(uint32_t first, uint32_t end, bool on) {
     bool same = true;
     for (uint32_t i = first; i < end; ++i) same = same && g.blend[i].en == on;
     if (same) return;
-    flush_tris();
     state_changed(kSgFrag);
     for (uint32_t i = first; i < end; ++i) g.blend[i].en = on;
-    g.state_dirty = true;
 }
 
 bool blend_state_name(GLenum pname) {

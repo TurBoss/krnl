@@ -267,7 +267,7 @@ bool image_view(const GlImageUnit& u, GLenum type, ImageView& v) {
 namespace {
 
 void bind_image(GlImageUnit& to, const GlImageUnit& u) {
-    glsl_imm_flush(), flush_tris();
+    glsl_imm_flush();
     to = u;
     GlTexture* t = u.tex ? find_tex(ctx(), u.tex) : nullptr;
     if (t && t->target != GL_TEXTURE_BUFFER) t->rgba = true; // converted with the first use
@@ -352,7 +352,7 @@ void glBindImageTextures(GLuint first, GLsizei count, const GLuint* textures) {
 // Drivers order draws that use the same memory (kPipeFeat2TargetReads), geometry kept back must not join later one
 void glTextureBarrier() {
     if (gl_compile([] { glTextureBarrier(); })) return;
-    if (!begin_reject()) glsl_imm_flush(), flush_tris();
+    if (!begin_reject()) glsl_imm_flush();
 }
 void glTextureBarrierNV() { glTextureBarrier(); }
 

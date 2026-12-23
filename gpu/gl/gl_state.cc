@@ -31,59 +31,49 @@ void glint::set_gl_cap(GLenum cap, bool en, const char* where) {
     GlContext& g = ctx();
     state_changed(cap_groups(cap));
     if (g.in_begin) return set_err(GL_INVALID_OPERATION, where);
-    auto apply = [&](bool& field, bool mark_state, bool mark_fog = false) {
-        if (field == en) return;
-        flush_tris();
-        field = en;
-        if (mark_state) g.state_dirty = true;
-        if (mark_fog) g.fog_dirty = true;
-    };
-    if (cap == GL_DEPTH_TEST)                 apply(g.depth_test, true);
+    auto apply = [&](bool& field) { field = en; };
+    if (cap == GL_DEPTH_TEST)                 apply(g.depth_test);
     else if (cap == GL_STENCIL_TEST) {
         if (en) ensure_z24s8();
         if (g.stencil_test == en) return;
-        flush_tris();
         g.stencil_test = en;
-        g.state_dirty = true;
-        if (en) g.stencil_dirty = true;
     }
-    else if (tex_tgt(cap) < kTgtFixed && fixed_target_ok(tex_tgt(cap))) apply(g.tex_units[g.active_tex_unit].tex_en[tex_tgt(cap)], true);
-    else if (cap == GL_CULL_FACE)             apply(g.cull_en, false);
+    else if (tex_tgt(cap) < kTgtFixed && fixed_target_ok(tex_tgt(cap))) apply(g.tex_units[g.active_tex_unit].tex_en[tex_tgt(cap)]);
+    else if (cap == GL_CULL_FACE)             apply(g.cull_en);
     else if (cap == GL_BLEND)                 blend_enable(0, kMaxDrawBuffers, en);
     else if (cap == GL_SCISSOR_TEST)          scissor_enable(0, kMaxViewports, en);
-    else if (cap == GL_COLOR_SUM)             apply(g.color_sum_en, true);
-    else if (cap == GL_ALPHA_TEST)            apply(g.alpha_test, true);
-    else if (cap == GL_LIGHTING)              apply(g.lighting_en, false);
-    else if (cap == GL_COLOR_MATERIAL)        apply(g.color_mat_en, false), color_material_apply();
+    else if (cap == GL_COLOR_SUM)             apply(g.color_sum_en);
+    else if (cap == GL_ALPHA_TEST)            apply(g.alpha_test);
+    else if (cap == GL_LIGHTING)              apply(g.lighting_en);
+    else if (cap == GL_COLOR_MATERIAL)        apply(g.color_mat_en), color_material_apply();
     // Client array enables through glEnable, as compatibility profiles accept (Mesa _mesa_set_enable)
     else if (cap == GL_VERTEX_ARRAY || cap == GL_COLOR_ARRAY || cap == GL_NORMAL_ARRAY || cap == GL_TEXTURE_COORD_ARRAY ||
              cap == GL_SECONDARY_COLOR_ARRAY || cap == GL_FOG_COORD_ARRAY || cap == GL_EDGE_FLAG_ARRAY ||
              cap == GL_INDEX_ARRAY)
         en ? glEnableClientState(cap) : glDisableClientState(cap);
-    else if (cap == GL_NORMALIZE)             apply(g.normalize_en, false);
-    else if (cap == GL_RESCALE_NORMAL)        apply(g.rescale_norm_en, false);
-    else if (cap == GL_FOG)                   apply(g.fog_en, false, true);
-    else if (cap == GL_MULTISAMPLE)           apply(g.multisample_en, false);
+    else if (cap == GL_NORMALIZE)             apply(g.normalize_en);
+    else if (cap == GL_RESCALE_NORMAL)        apply(g.rescale_norm_en);
+    else if (cap == GL_FOG)                   apply(g.fog_en);
+    else if (cap == GL_MULTISAMPLE)           apply(g.multisample_en);
     else if (cap == GL_VERTEX_PROGRAM_POINT_SIZE) g.prog_point_size = en;
     else if (cap == GL_DEBUG_OUTPUT || cap == GL_DEBUG_OUTPUT_SYNCHRONOUS) debug_enable(cap, en);
-    else if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE) apply(g.sample_cov_en, false);
-    else if (cap == GL_POLYGON_OFFSET_FILL)    apply(g.poly_offset_fill, false);
-    else if (cap == GL_POLYGON_OFFSET_LINE)    apply(g.poly_offset_line, false);
-    else if (cap == GL_POLYGON_OFFSET_POINT)   apply(g.poly_offset_point, false);
+    else if (cap == GL_SAMPLE_ALPHA_TO_COVERAGE) apply(g.sample_cov_en);
+    else if (cap == GL_POLYGON_OFFSET_FILL)    apply(g.poly_offset_fill);
+    else if (cap == GL_POLYGON_OFFSET_LINE)    apply(g.poly_offset_line);
+    else if (cap == GL_POLYGON_OFFSET_POINT)   apply(g.poly_offset_point);
     else if (cap >= GL_CLIP_PLANE0 && cap < GL_CLIP_PLANE0 + kMaxClipPlanes) {
         const uint8_t bit = static_cast<uint8_t>(1u << (cap - GL_CLIP_PLANE0));
         if (en) g.clip_plane_mask |= bit;
         else    g.clip_plane_mask &= static_cast<uint8_t>(~bit);
     }
     else if (cap >= GL_LIGHT0 && cap < GL_LIGHT0 + kMaxGlLights) {
-        apply(g.lights[cap - GL_LIGHT0].enabled, false);
+        apply(g.lights[cap - GL_LIGHT0].enabled);
     } else {
         bool unit;
         const int b = misc_cap_bit(cap, unit);
         if (b < 0 || (cap == GL_FRAMEBUFFER_SRGB && !srgb_ok()) || (cap == GL_RASTERIZER_DISCARD && !xfb_ok()) ||
             (cap == GL_PRIMITIVE_RESTART && !restart_ok()) || (cap == GL_PRIMITIVE_RESTART_FIXED_INDEX && !es3_ok()) || (cap == GL_SAMPLE_SHADING && !sample_shading_ok())) return set_err(GL_INVALID_ENUM, where);
         uint8_t& u = g.tex_units[g.active_tex_unit].gen_en;
-        flush_tris();
         if (unit) u = static_cast<uint8_t>(en ? u | 1u << b : u & ~(1u << b));
         else g.misc_caps = en ? g.misc_caps | uint64_t{1} << b : g.misc_caps & ~(uint64_t{1} << b);
     }
@@ -175,9 +165,7 @@ void glDepthMask(GLboolean flag) {
     GlContext& g = ctx();
     const bool dw = (flag != GL_FALSE);
     if (g.depth_write == dw) return;
-    flush_tris();
     g.depth_write = dw;
-    g.state_dirty = true;
 }
 
 void glShadeModel(GLenum mode) {
@@ -186,14 +174,12 @@ void glShadeModel(GLenum mode) {
     if (dl_record(DlOp{DlOpKind::kShadeModel, mode, {}})) return;
     if (begin_reject()) return;
     if (mode != GL_FLAT && mode != GL_SMOOTH) { set_err(GL_INVALID_ENUM); return; }
-    flush_tris();
     ctx().shade_model = mode;
 }
 
 void glProvokingVertexEXT(GLenum mode) {
     if (gl_compile([=] { glProvokingVertexEXT(mode); })) return;
     if (mode != GL_FIRST_VERTEX_CONVENTION && mode != GL_LAST_VERTEX_CONVENTION) return set_err(GL_INVALID_ENUM);
-    flush_tris();
     state_changed(kSgRaster);
     ctx().provoking = mode;
 }
@@ -204,10 +190,8 @@ void glClampColor(GLenum target, GLenum clamp) {
     if (enum_removed(target) || target < GL_CLAMP_VERTEX_COLOR || target > GL_CLAMP_READ_COLOR ||
         (clamp != GL_TRUE && clamp != GL_FALSE && clamp != GL_FIXED_ONLY))
         return set_err(GL_INVALID_ENUM);
-    flush_tris();
     state_changed(kSgAll);
     ctx().clamp_color[target - GL_CLAMP_VERTEX_COLOR] = clamp;
-    ctx().state_dirty = true;
 }
 
 void glPolygonMode(GLenum face, GLenum mode) {
@@ -417,10 +401,9 @@ void glPushAttrib(GLbitfield mask) {
     for (uint32_t i = 0; i < kMaxDrawBuffers; ++i) s.draw_bufs[i] = g.draw_bufs[i];
     for (int i = 0; i < 4; ++i) { s.blend_color[i] = g.blend_color[i]; s.clear_color[i] = g.clear_color[i]; s.clear_int[i] = g.clear_int[i]; }
     s.logic_op = g.logic_op;
-    s.clear_rgb = g.clear_rgb, s.clear_index = g.clear_index, s.index_mask = g.index_mask;
+    s.clear_index = g.clear_index, s.index_mask = g.index_mask;
     for (int i = 0; i < 4; ++i) s.clear_accum[i] = g.clear_accum[i];
     s.depth_write = g.depth_write; s.depth_func = g.depth_func; s.clear_depth = g.clear_depth;
-    s.clear_z16 = g.clear_z16; s.clear_z24 = g.clear_z24;
     s.stencil_func = g.stencil_func; s.stencil_sfail = g.stencil_sfail;
     s.stencil_zfail = g.stencil_zfail; s.stencil_zpass = g.stencil_zpass;
     s.stencil_ref = g.stencil_ref; s.stencil_mask = g.stencil_mask;
@@ -451,7 +434,6 @@ void glPopAttrib() {
     if (gl_compile([=] { glPopAttrib(); })) return;
     GlContext& g = ctx();
     if (g.attrib_stack.count == 0u) { set_err(GL_STACK_UNDERFLOW); return; }
-    flush_tris();
     SavedAttrib& s = g.attrib_stack[--g.attrib_stack.count];
     const GLbitfield m = s.mask;
     // Enables of a group that live in misc_caps
@@ -543,14 +525,13 @@ void glPopAttrib() {
         fb_color_write();
         for (int i = 0; i < 4; ++i) { g.blend_color[i] = s.blend_color[i]; g.clear_color[i] = s.clear_color[i]; g.clear_int[i] = s.clear_int[i]; }
         g.logic_op = s.logic_op;
-        g.clear_rgb = s.clear_rgb, g.clear_index = s.clear_index, g.index_mask = s.index_mask;
-        g.alpha_dirty = true;
+        g.clear_index = s.clear_index, g.index_mask = s.index_mask;
     }
     if (m & GL_ACCUM_BUFFER_BIT)
         for (int i = 0; i < 4; ++i) g.clear_accum[i] = s.clear_accum[i];
     if (m & GL_DEPTH_BUFFER_BIT) {
         g.depth_test = s.depth_test; g.depth_write = s.depth_write; g.depth_func = s.depth_func;
-        g.clear_depth = s.clear_depth; g.clear_z16 = s.clear_z16; g.clear_z24 = s.clear_z24;
+        g.clear_depth = s.clear_depth;
     }
     if (m & GL_STENCIL_BUFFER_BIT) {
         g.stencil_test = s.stencil_test; g.stencil_func = s.stencil_func;
@@ -561,7 +542,6 @@ void glPopAttrib() {
         g.stencil_back_zfail = s.stencil_back_zfail, g.stencil_back_zpass = s.stencil_back_zpass;
         g.stencil_back_ref = s.stencil_back_ref, g.stencil_back_mask = s.stencil_back_mask;
         g.stencil_back_writemask = s.stencil_back_writemask;
-        g.stencil_dirty = true;
     }
     if (m & GL_POLYGON_BIT) {
         g.cull_en = s.cull_en; g.front_ccw = s.front_ccw; g.cull_mode = s.cull_mode; g.cull_face = s.cull_face;
@@ -592,7 +572,6 @@ void glPopAttrib() {
         g.fog_start = s.fog_start; g.fog_end = s.fog_end; g.fog_density = s.fog_density, g.fog_index = s.fog_index;
         for (int i = 0; i < 4; ++i) g.fog_color[i] = s.fog_color[i];
         g.color_sum_en = s.color_sum_en;
-        g.fog_dirty = true;
     }
     if (m & GL_TEXTURE_BIT) {
         g.active_tex_unit = s.active_tex_unit;
@@ -618,7 +597,6 @@ void glPopAttrib() {
                 if (t && s.params[u][k].min_filter) static_cast<GlTexParams&>(*t) = s.params[u][k];
             }
     }
-    g.state_dirty = true;
 }
 
 namespace {
@@ -637,11 +615,11 @@ void present_front() {
 
 void glFlush() {
     if (begin_reject()) return;
-    flush_tris(), present_front(), flush_cs(true);
+    present_front(), flush_cs(true);
 }
 void glFinish() {
     if (begin_reject()) return;
-    flush_tris(), present_front(), flush_cs(true);
+    present_front(), flush_cs(true);
     sync_finish();
     glsl_maps_sync();
 }
@@ -654,7 +632,7 @@ GLenum glGetError() {
     return ctx().no_error && e != GL_OUT_OF_MEMORY ? GL_NO_ERROR : e;
 }
 
-// Largest texture and viewport edge: the programmable pipeline's limit, else the fixed-function BO limit.
+// Largest texture and viewport edge: the limit of the pipe, else of the ABI
 uint32_t max_tex_size() {
     const GlContext& g = ctx();
     const uint32_t c = g.glsl ? g.pipe_caps.max_tex_size : 0u;
@@ -1334,7 +1312,6 @@ void glLineStipple(GLint factor, GLushort pattern) {
     if (core_rejects()) return;
     state_changed(kSgRaster);
     if (gl_compile([=] { glLineStipple(factor, pattern); })) return;
-    flush_tris();
     // factor is clamped to [1, 256] (GL 2.1 section 3.4.2)
     ctx().line_stipple_factor = static_cast<uint16_t>(factor < 1 ? 1 : factor > 256 ? 256 : factor);
     ctx().line_stipple_pattern = pattern;
@@ -1343,7 +1320,6 @@ void glLogicOp(GLenum opcode) {
     state_changed(kSgFrag);
     if (gl_compile([=] { glLogicOp(opcode); })) return;
     if (opcode < GL_CLEAR || opcode > GL_SET) return set_err(GL_INVALID_ENUM);
-    flush_tris();
     ctx().logic_op = opcode;
 }
 void glClearAccum(GLfloat r, GLfloat g_c, GLfloat b, GLfloat a) {
@@ -1371,7 +1347,6 @@ void glPolygonStipple(const GLubyte* mask) {
     if (!mask) return;
     uint8_t bits[32 * 32];
     unpack_bitmap(32, 32, mask, bits);
-    flush_tris();
     for (uint32_t y = 0; y < 32; ++y) {
         uint32_t r = 0;
         for (uint32_t x = 0; x < 32; ++x) r |= uint32_t{bits[y * 32 + x]} << (31 - x);
@@ -1407,7 +1382,6 @@ static void tex_gen(GLenum coord, GLenum pname, const GLfloat* p) {
     if (coord < GL_S || coord > GL_Q) return set_err(GL_INVALID_ENUM);
     const uint32_t c = coord - GL_S;
     GlTexUnit& tu = g.tex_units[g.active_tex_unit];
-    flush_tris();
     if (pname == GL_TEXTURE_GEN_MODE) {
         const GLenum m = static_cast<GLenum>(p[0]);
         const bool ok = m == GL_OBJECT_LINEAR || m == GL_EYE_LINEAR || (m == GL_SPHERE_MAP && c < 2) ||
@@ -1638,7 +1612,7 @@ void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint* p
             w = p.width, h = p.height, d = p.depth, base = p.base, ifmt = p.ifmt, samples = p.samples, fixed = !p.samples || p.fixed_samples;
     } else if (const GlTexture* t = find_tex(g, g.tex_units[g.active_tex_unit].bound[k]);
                t && t->width &&
-               (g.glsl && t->pipe_handle ? (tex_levels(*t, face) >> l & 1u) != 0u : l == 0u && t->gem_handle)) {
+               g.glsl && t->pipe_handle && (tex_levels(*t, face) >> l & 1u) != 0u) {
         auto dim = [&](uint32_t v) { return v >> l ? v >> l : 1u; };
         w = dim(t->width), h = dim(t->height), d = tex_slices(*t, t->depth, l);
         samples = t->samples, fixed = t->fixed_samples;
@@ -1848,8 +1822,6 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
     GlSampling unused = t; // multisampled textures have no sampling state
     if (sampling_set(ms ? unused : static_cast<GlSampling&>(t), pname, v, rect, ok)) {
         if (!ok || ms) return set_err(GL_INVALID_ENUM);
-        flush_tris();
-        ctx().state_dirty = true;
         return;
     }
     switch (pname) {
@@ -1879,8 +1851,6 @@ void glTexParameterfv(GLenum target, GLenum pname, const GLfloat* v) {
     default:                      ok = false; break;
     }
     if (!ok) { set_err(GL_INVALID_ENUM); return; }
-    flush_tris();
-    ctx().state_dirty = true;
 }
 
 void glTexParameterf(GLenum target, GLenum pname, GLfloat param) {
@@ -2296,7 +2266,6 @@ void glLightfv(GLenum light, GLenum pname, const GLfloat* params) {
     for (int i = 0; i < light_count(pname); ++i) op.f[i] = params[i];
     if (dl_record(op)) return;
     if (begin_reject()) return;
-    flush_tris();
     GlLight& L = ctx().lights[light - GL_LIGHT0];
     if (pname == GL_POSITION) {
         const Mat4& mv = ctx().mv_stack[ctx().mv_top];
@@ -2368,7 +2337,6 @@ void glLightModelfv(GLenum pname, const GLfloat* params) {
     if (pname == GL_LIGHT_MODEL_AMBIENT) for (int i = 1; i < 4; ++i) op.f[i] = params[i];
     if (dl_record(op)) return;
     if (begin_reject()) return;
-    flush_tris();
     GlContext& g = ctx();
     if (pname == GL_LIGHT_MODEL_AMBIENT) for (int i = 0; i < 4; ++i) g.light_model_amb[i] = params[i];
     else if (pname == GL_LIGHT_MODEL_LOCAL_VIEWER) g.light_local_viewer = params[0] != 0.0f;
@@ -2395,7 +2363,6 @@ void glMaterialfv(GLenum face, GLenum pname, const GLfloat* params) {
     GlContext& g = ctx();
     if (pname == GL_SHININESS && (params[0] < 0.0f || params[0] > 128.0f)) return set_err(GL_INVALID_VALUE);
     if (pname == GL_COLOR_INDEXES) return;
-    flush_tris();
     if (g.in_begin && (glsl_active() || ff_pipe_active())) glsl_imm_material();
     // Members tracking the current colour ignore glMaterial while GL_COLOR_MATERIAL is enabled
     const uint32_t tracked = g.color_mat_en ? color_mat_bits(g.color_mat_mode) : 0u;
@@ -2449,7 +2416,6 @@ void glColorMaterial(GLenum face, GLenum mode) {
     if (!face_ok(face) || !color_mat_bits(mode)) return set_err(GL_INVALID_ENUM);
     if (dl_record(DlOp{DlOpKind::kColorMaterial, face, {}, mode})) return;
     if (begin_reject()) return;
-    flush_tris();
     GlContext& g = ctx();
     g.color_mat_face = face, g.color_mat_mode = mode;
     color_material_apply();
@@ -2479,7 +2445,6 @@ void fog_set(GLenum pname, GLfloat v) {
     case GL_FOG_INDEX: g.fog_index = v; break;
     default: return set_err(GL_INVALID_ENUM);
     }
-    g.fog_dirty = true;
 }
 } // namespace
 
@@ -2502,13 +2467,11 @@ void glFogfv(GLenum pname, const GLfloat* params) {
     if (!params) return;
     if (pname != GL_FOG_COLOR) return fog_set(pname, params[0]);
     for (int i = 0; i < 4; ++i) ctx().fog_color[i] = params[i];
-    ctx().fog_dirty = true;
 }
 
 void glActiveTexture(GLenum texture) {
     if (gl_compile([=] { glActiveTexture(texture); })) return;
     if (texture < GL_TEXTURE0 || texture >= GL_TEXTURE0 + tex_unit_limit()) { set_err(GL_INVALID_ENUM); return; }
-    flush_tris();
     ctx().active_tex_unit = texture - GL_TEXTURE0;
 }
 

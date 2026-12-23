@@ -262,7 +262,6 @@ bool clear_args(bool kind_ok, GLenum buffer, GLint drawbuffer) {
     if (drawbuffer < 0 || drawbuffer >= static_cast<GLint>(buffer == GL_COLOR ? max_draw_buffers(ctx()) : 1u))
         return set_err(GL_INVALID_VALUE), false;
     if (!fb_raster_ok()) return false;
-    flush_tris();
     return true;
 }
 
@@ -273,7 +272,7 @@ void clear_zs(GLbitfield mask, float z, GLint s) {
     const bool f32 = active_zs_fmt(g) == abi::PipeFmt::kZ32FloatS8X24Uint;
     g.clear_depth = f32 ? z : z < 0.0f ? 0.0f : z > 1.0f ? 1.0f : z;
     g.clear_stencil = static_cast<decltype(g.clear_stencil)>(s);
-    glsl_clear(mask, true);
+    glsl_clear(mask);
     g.clear_depth = z0, g.clear_stencil = s0;
 }
 

@@ -1100,7 +1100,6 @@ abi::PipeFmt tex_pipe_fmt(const GlTexture& t) {
 // Full mip chain pipe texture with level 0 of w x h x d (1D, 2D and 3D targets)
 bool tex_pipe_alloc(GlTexture& t, uint32_t w, uint32_t h, uint32_t d) {
     state_changed(kSgTexObj);
-    flush_tris();
     uint32_t levels = 1;
     while ((w >> levels) || (h >> levels) || (t.target == GL_TEXTURE_3D && (d >> levels))) ++levels;
     const abi::PipeFmt fmt = tex_pipe_fmt(t);
@@ -1142,7 +1141,6 @@ void tex_pipe_grow(GlTexture& t) {
     const uint32_t levels = chain_levels(t);
     if (!t.pipe_handle || t.pipe_levels >= levels) return;
     state_changed(kSgTexObj);
-    flush_tris();
     abi::DrmReq r{};
     r.flags = abi::kGemFlagTexture, r.x = abi::kTexUseSampled;
     r.width = t.pipe_w, r.height = t.pipe_h, r.depth = t.pipe_d, r.levels = levels;
@@ -1253,7 +1251,6 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
         const uint32_t max_tex = g.pipe_caps.max_tex_size;
         if (max_tex && (w > max_tex || h > max_tex || dd > max_tex)) return;
         if (!t.pipe_handle || t.pipe_w != w || t.pipe_h != h || t.pipe_d != dd || t.pipe_fmt != fmt) {
-            flush_tris();
             tex_pipe_free(t);
             const abi::PipeTexTarget tgt = pipe_target(t.target);
             abi::DrmReq r{};
@@ -1302,7 +1299,6 @@ void glsl_tex_image(GlTexture& t, uint32_t level, uint32_t x, uint32_t y, uint32
 // Storage of a multisampled texture, whose contents come from rendering
 bool glsl_tex_image_ms(GlTexture& t, uint32_t w, uint32_t h, uint32_t d, uint32_t samples) {
     if (!ctx().glsl) return false;
-    flush_tris();
     tex_pipe_free(t);
     t.pipe_levels = t.pipe_defined = 0u;
     t.width = t.pipe_w = w, t.height = t.pipe_h = h, t.depth = t.pipe_d = d, t.samples = samples;
@@ -1393,18 +1389,15 @@ bool glsl_tex_to_rgba(GlTexture& t) {
 
 void glsl_tex_undefine(GlTexture& t, uint32_t level, uint32_t face) {
     if (!t.width) return;
-    flush_tris();
     tex_resolve(t);
     if (face >= kCubeFaces) t.pipe_defined &= ~(1u << level);
     tex_image_drop(t.serial, level, face);
     comp_drop(t.serial, level, face);
-    ctx().state_dirty = true;
     tex_changed(t);
 }
 
 bool glsl_tex_view(GlTexture& t, GlTexture& v, const ViewRange& r) {
     state_changed(kSgTexObj);
-    flush_tris();
     Vec<SharedImages>& all = S()->shared;
     size_t i = 0;
     while (t.shared && i < all.size() && all[i].handle != t.pipe_handle) ++i;
@@ -1480,7 +1473,6 @@ void tex_upload(const GlTexture& t, uint32_t dst, uint32_t dst_level, uint32_t z
                 uint32_t d) {
     GlContext& g = ctx();
     const bool is3d = tex_stacked(t);
-    flush_tris();
     const auto* src8 = reinterpret_cast<const uint8_t*>(pixels);
     const size_t src_bpp = px_bytes(format, type);
     const size_t row_px = (use_pixel_store && g.unpack_row_len > 0u) ? g.unpack_row_len : img_w;
@@ -1654,7 +1646,6 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
     S()->points = 0;
     if (hw_fixed(g)) {
         const ProgObj* units = ff_resolve_program();
-        g.state_dirty = g.stencil_dirty = true;
         return units && fixed_draw_image(kind, texels, w, h, x0, y0, x1, y1, UnitBases(*units).base);
     }
     // Colour fragments pass texturing, fog and the alpha test of the fixed-function pipe (GL 2.1 section 3.6.5)
@@ -1684,7 +1675,6 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
                                                                          : zdraw             ? PixDraw::kDepth : kind));
     }
     if (!p) return false;
-    flush_tris();
     const uint32_t tex = image_tex(fmt, w, h, texels, w, w, h);
     if (!tex) return false;
     const float z = g.raster_pos[2];
@@ -1717,7 +1707,6 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
     gem_close(tex);
     // The handle may come back for the next object: its binding must be sent again
     drop_key(kKeyTex + kMaxUnits + pix_image_slot(*p));
-    g.state_dirty = g.stencil_dirty = true; // fixed-function state is re-sent after the pipe draw
     return true;
 }
 
@@ -1827,7 +1816,7 @@ bool raster_vertex_gpu(ProgObj& p, const float pos[4], RasterVertex& out) {
     if (!(g.pipe_caps.features & abi::kPipeFeatStreamOut) || !g.ready || no > abi::kPipeMaxStreamDecls ||
         (g.bound_fbo && g.dfb.status != GL_FRAMEBUFFER_COMPLETE))
         return false;
-    glsl_imm_flush(), flush_tris();
+    glsl_imm_flush();
     if (st->probe_bytes < stride) {
         gem_close(st->probe_h);
         st->probe_h = gem_buffer(stride), st->probe_bytes = st->probe_h ? stride : 0u;
@@ -1931,7 +1920,6 @@ void glsl_blit(uint32_t dst, uint32_t dst_level, uint32_t src, uint32_t src_leve
                const uint32_t clip[4], uint32_t mask, bool linear, uint32_t dst_layer, uint32_t src_layer,
                abi::PipeFmt dst_fmt, abi::PipeFmt src_fmt) {
     if (!ctx().glsl) return;
-    flush_tris();
     const uint32_t n = dst_fmt != abi::PipeFmt::kNone || src_fmt != abi::PipeFmt::kNone ? 23u : 21u;
     uint32_t w[23];
     hdr(w, GpuCmdOp::kPipeBlitRegion, n);
@@ -1975,7 +1963,6 @@ void glsl_comp_upload(const GlTexture& t, const GlCompImage& im, uint32_t x, uin
 
 void glsl_tex_write(uint32_t dst, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t bytes,
                     uint32_t dim, const uint8_t* src, size_t stride) {
-    flush_tris();
     const uint32_t bw = (w + dim - 1u) / dim, bh = (h + dim - 1u) / dim, room = payload_room(uint64_t{bw} * bh * bytes);
     const uint32_t cols = room / bytes < bw ? room / bytes : bw, rows = cols < bw ? 1u : room / (bw * bytes);
     for (uint32_t r = 0; r < bh; r += rows)
@@ -1995,7 +1982,6 @@ void glsl_texel(const GlTexture& t, GLenum ifmt, abi::PipeFmt fmt, GLenum format
 }
 
 void glsl_clear_rect(uint32_t handle, uint32_t level, uint32_t layer, abi::PipeFmt fmt, const uint32_t r[4], const uint32_t texel[4]) {
-    flush_tris();
     const bool zs = fmt_is_ds(fmt);
     uint32_t w[10];
     hdr(w, GpuCmdOp::kPipeSetTargets, zs ? 5 : 9);
@@ -2023,7 +2009,6 @@ void glsl_tex_gen_mips(GlTexture& t) {
     const bool zs = fmt_is_ds(t.pipe_fmt), index = t.base_fmt == GL_STENCIL_INDEX;
     // 3D textures and other storage reduce on the CPU through float images
     if (t.target == GL_TEXTURE_3D || (!zs && !fmt_can(t.pipe_fmt, abi::kFmtCapRender | abi::kFmtCapFilter))) return tex_gen_mips_cpu(t);
-    flush_tris();
     // Levels base + 1 .. q from the base level (GL 2.1 section 3.8.8)
     const uint32_t base = t.base_level > 0 ? static_cast<uint32_t>(t.base_level) : 0u;
     const uint32_t q = t.max_level >= 0 && static_cast<uint32_t>(t.max_level) + 1u < t.pipe_levels
@@ -2065,9 +2050,8 @@ void glsl_tex_gen_mips(GlTexture& t) {
         }
 }
 
-void glsl_init_image(uint32_t tex, bool zs, uint32_t alpha) {
+void glsl_init_image(uint32_t tex, bool zs, uint32_t alpha, float depth, uint32_t stencil) {
     if (!tex || !ctx().glsl) return;
-    flush_tris();
     uint32_t w[10];
     hdr(w, GpuCmdOp::kPipeSetTargets, zs ? 5 : 8);
     w[1] = zs ? 0u : 1u, w[2] = zs ? tex : abi::kPipeNone, w[3] = w[4] = 0u, w[5] = tex, w[6] = w[7] = 0u;
@@ -2077,13 +2061,12 @@ void glsl_init_image(uint32_t tex, bool zs, uint32_t alpha) {
     emit(key_of(GpuCmdOp::kPipeSetScissor), w, 6);
     hdr(w, GpuCmdOp::kPipeClear, 8);
     w[1] = abi::kPipeClearNoMasks | (zs ? abi::kPipeClearDepth | abi::kPipeClearStencil : abi::kPipeClearColor);
-    w[2] = w[3] = w[4] = w[7] = 0u, w[5] = alpha, w[6] = fbits(1.0f);
+    w[2] = w[3] = w[4] = 0u, w[5] = alpha, w[6] = fbits(depth), w[7] = stencil;
     push_words(w, 8);
 }
 
 void glsl_fill_components(const GlImagePlace& at, abi::PipeFmt fmt, const uint32_t r[4], uint32_t mask) {
     if (!ctx().glsl) return;
-    flush_tris();
     uint32_t w[10];
     const uint32_t n = at.view != abi::PipeFmt::kNone ? 9u : 8u;
     hdr(w, GpuCmdOp::kPipeSetTargets, static_cast<uint16_t>(n));
@@ -2133,11 +2116,9 @@ void glsl_clear_color(uint32_t i, const uint32_t v[4]) {
     push_words(w, 8);
 }
 
-bool glsl_clear(GLbitfield mask, bool force) {
+bool glsl_clear(GLbitfield mask) {
     GlContext& g = ctx();
-    GlImagePlace color[kMaxDrawBuffers];
-    if (!g.glsl || !(force || window_in_part(g) || glsl_active() || ff_pipe_active() || g.scissor_en || color_write_mask(g, true) != 0xf || !g.depth_write ||
-                    g.stencil_writemask != 0xffu || draw_targets(color) > 1u)) return false;
+    if (!g.glsl) return false;
     emit_fragment_ops();
     emit_depth_stencil(true);
     bool clr_c = (mask & GL_COLOR_BUFFER_BIT) != 0u && color_write_mask(g) != 0u && fb_any_draw_buffer(g) && (!g.bound_fbo || g.dfb.ncolors);

@@ -74,10 +74,9 @@ struct NamedTexture : NamedCall {
 private:
     void swap(uint32_t from, uint32_t to) {
         if (from == to) return;
-        glsl_imm_flush(), flush_tris(); // earlier draws use what is bound
+        glsl_imm_flush(); // earlier draws use what is bound
         *bind = to;
         state_changed(kSgTex | kSgFf);
-        ctx().state_dirty = true;
     }
 };
 

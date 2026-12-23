@@ -195,7 +195,6 @@ void pipe_shader_destroy(uint32_t id) {
 }
 
 void release_link(ProgObj& p) {
-    flush_tris();
     // Cached commands may name the program's shaders and samplers; its address may be reused
     state_changed(kSgAll);
     p.sg_stale = kSgAll;
@@ -1076,7 +1075,6 @@ void install_program(ProgObj& p, sl::Program& np, bool keep, bool own_vs, bool o
     for (uint32_t i = 0; i < p.block_bind.size(); ++i)
         if (p.prg.blocks[i].binding != sl::kNoSlot) p.block_bind[i] = p.prg.blocks[i].binding;
     p.clash = -1;
-    flush_tris();
     if (!create_stages(p) || !cb_ok || p.units.failed() || p.block_bind.failed()) {
         release_link(p);
         return void(log_no_memory(p.log));

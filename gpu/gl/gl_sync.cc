@@ -138,7 +138,6 @@ GLsync glFenceSync(GLenum condition, GLbitfield flags) {
     while (i < g.syncs.count && g.syncs[i].allocated) ++i;
     if (i == g.syncs.count && !g.syncs.resize(i + 1u)) return set_err(GL_OUT_OF_MEMORY), nullptr;
     g.syncs[i] = GlSync{true, !has_glsl(g)}; // drivers without queries run synchronously
-    flush_tris();
     const GLsync s = reinterpret_cast<GLsync>(i + 1u);
     if (has_glsl(g)) {
         query_cmd(abi::GpuCmdOp::kPipeQueryBegin, sync_query(s), static_cast<uint32_t>(abi::PipeQueryType::kFence));

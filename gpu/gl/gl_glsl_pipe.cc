@@ -674,7 +674,6 @@ void refresh_images(const ProgObj& p) {
         const GLuint name = ctx().storage.image[i].tex;
         GlTexture* t = name ? find_tex(ctx(), name) : nullptr;
         if (!t || t->target == GL_TEXTURE_BUFFER) continue;
-        if (t->pipe_stale) tex_pipe_refresh(*t);
         (void)glsl_tex_base_ready(*t);
         (void)glsl_tex_to_rgba(*t);
     }
@@ -686,7 +685,7 @@ void mark_writes() {
     for (uint32_t id : st->wr_bufs)
         if (Mirror* m = st->mirrors.find(id)) m->gpu = true, m->gen = ++st->buf_seq;
     for (uint32_t id : st->wr_texs)
-        if (GlTexture* t = find_tex(ctx(), id)) t->gem_stale = true, ++t->gen, ctx().state_dirty = true;
+        if (GlTexture* t = find_tex(ctx(), id)) ++t->gen;
 }
 
 void emit_constants(ProgObj& p) {
@@ -899,10 +898,8 @@ void refresh_textures(const ProgObj& p) {
     GlContext& g = ctx();
     for (uint32_t i = 0; i < p.prg.samplers.size(); ++i)
         if (GlTexture* t = p.units[i] == kPixImageUnit ? nullptr : sampler_tex(g, p.units[i], sampler_tgt(p.prg.samplers[i]));
-            t) {
-            if (t->pipe_stale) tex_pipe_refresh(*t);
-            if (t->base_level > 0) (void)glsl_tex_base_ready(*t); // may replace the storage of a render target
-        }
+            t && t->base_level > 0)
+            (void)glsl_tex_base_ready(*t); // may replace the storage of a render target
 }
 
 // dFdy is written for top-down targets
@@ -1008,7 +1005,6 @@ void bind_shaders(ProgObj& p) {
 
 void emit_program_state(ProgObj& p) {
     GlslState* st = S();
-    flush_tris();
     const bool tex_prog = st->sg_tex_prog == &p, fixed = hw_fixed(ctx());
     if (!tex_prog || !sg_current(st->sg_tex, kSgTex)) refresh_textures(p);
     refresh_images(p);
@@ -1490,7 +1486,6 @@ AttrIn imm_input(uint32_t loc) {
 
 // Pipe shaders of a built program; destroys p on failure, which is one of memory
 ProgObj* finish_program(ProgObj* p) {
-    flush_tris();
     p->vs_id = create_vertex_shader(p->prg.vs, true);
     p->fs_id = create_pipe_shader(p->prg.fs);
     if (!p->vs_id || !p->fs_id) {
@@ -1842,7 +1837,7 @@ void glsl_dispatch(const uint32_t* groups, size_t indirect) {
     const Obj* o = st->cur_name ? nullptr : obj(pipeline_compute());
     ProgObj* p = st->cur_name ? st->cur : o && o->kind == kObjProgram ? o->p : nullptr;
     if (!p || !p->exec || !p->cs_id || units_clash(*p)) return set_err(GL_INVALID_OPERATION);
-    glsl_imm_flush(), flush_tris();
+    glsl_imm_flush();
     if (groups && (!groups[0] || !groups[1] || !groups[2])) return;
     const uint32_t ind = groups ? 0u : mirror(ctx().storage.dispatch_bound);
     if (!groups && !ind) return set_err(GL_OUT_OF_MEMORY);
@@ -2041,7 +2036,6 @@ void glsl_prog_ref(GLuint name, bool add) {
 void glsl_pipeline_changed() {
     GlslState* st = S();
     if (!st) return;
-    flush_tris();
     flush_cs();
     state_changed(kSgAll);
     if (st->cur_name) return;
@@ -2088,32 +2082,7 @@ bool units_invalid() {
 bool gs_active() { return glsl_active() && S()->cur->gs_id; }
 bool tess_active() { return glsl_active() && (S()->cur->te_id || S()->cur->tc_id); }
 
-// With the old triangle commands only, fixed function runs on the software pipe where they do not do what is asked for.
-// A fixed-function unit textures from a depth texture by comparison (ARB_shadow), an image the 8-bit copy does not
-// represent, through a swizzle or with a sampler object: pipe only
-bool ff_pipe_tex_bound(const GlContext& g) {
-    for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
-        const GlTexUnit& tu = g.tex_units[u];
-        const uint32_t k = tu.tex_en[kTgtCube] ? kTgtCube : tu.tex_en[kTgt3D] ? kTgt3D : tu.tex_en[kTgtRect] ? kTgtRect : tu.tex_en[kTgt2D] ? kTgt2D : tu.tex_en[kTgt1D] ? kTgt1D : kTgtCount;
-        const GlTexture* t = k < kTgtCount ? find_tex(g, tu.bound[k]) : nullptr;
-        if (t && tu.sampler) return true;
-        if (t && depth_base(t->base_fmt) && t->compare_mode == GL_COMPARE_R_TO_TEXTURE) return true;
-        if (t && !depth_base(t->base_fmt) && color_fmt(t->ifmt) != kColorFmt) return true;
-        for (uint32_t i = 0; t && i < 4; ++i)
-            if (t->swizzle[i] != GL_RED + i) return true;
-    }
-    return false;
-}
-
-bool ff_pipe_active() {
-    const GlContext& g = ctx();
-    const GlslState* st = S();
-    const bool counting = g.active_query[kQuerySamples] && query_counter_bits();
-    return g.ready && st != nullptr &&
-           (!old_3d(g) || counting || g.win_rgb || multi_target(g) || draw_wide(g) || draw_int(g) || (g.bound_fbo && g.dfb.any_srgb) || no_targets(g) || g.xfb.query[0][0] || misc_cap_on<GL_RASTERIZER_DISCARD>() || draw_samples(g) || ff_pipe_tex_bound(g) || arb_active()) &&
-           !glsl_active();
-}
-
+bool ff_pipe_active() { return ctx().ready && S() != nullptr && !glsl_active(); }
 
 uint32_t ff_alpha_code(const GlContext& g) {
     if (!g.alpha_test || (g.bound_fbo && fmt_is_int(g.dfb.fmts[0]))) return 0u; // not with integer colours

@@ -130,11 +130,9 @@ void bind_unit_texture(GLuint unit, GLuint texture) {
     GlTexUnit& u = g.tex_units[unit];
     const GlTexture* t = texture ? user_tex(texture) : nullptr;
     if (texture && !t) return set_err(GL_INVALID_OPERATION);
-    flush_tris();
     state_changed(kSgTex | kSgFf);
     for (uint32_t k = 0; !t && k < kTgtCount; ++k) u.bound[k] = kDefTex + k;
     if (t) u.bound[tex_tgt(t->target)] = texture;
-    g.state_dirty = true;
 }
 
 namespace {
@@ -203,14 +201,12 @@ void glBindTextures(GLuint first, GLsizei count, const GLuint* textures) {
 }
 void glBindSamplers(GLuint first, GLsizei count, const GLuint* samplers) {
     if (!bind_range(first, count, image_units())) return;
-    flush_tris();
     state_changed(kSgTexObj);
     for (GLuint i = 0; i < static_cast<GLuint>(count); ++i) {
         const GLuint s = samplers ? samplers[i] : 0u;
         if (s && !glIsSampler(s)) set_err(GL_INVALID_OPERATION);
         else ctx().tex_units[first + i].sampler = s;
     }
-    ctx().state_dirty = true;
 }
 void glBindVertexBuffers(GLuint first, GLsizei count, const GLuint* buffers, const GLintptr* offsets, const GLsizei* strides) {
     if (!begin_reject() && !vao_missing()) vertex_buffers(ctx().attribs, first, count, buffers, offsets, strides);

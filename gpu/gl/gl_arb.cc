@@ -54,7 +54,6 @@ float* param_ptr(GLenum target, GLuint index, bool local, bool write) {
 
 void set_param(GLenum target, GLuint index, bool local, float x, float y, float z, float w) {
     if (float* v = param_ptr(target, index, local, true)) {
-        flush_tris();
         state_changed(kSgArb);
         v[0] = x, v[1] = y, v[2] = z, v[3] = w;
     }
@@ -158,7 +157,6 @@ void glDeleteProgramsARB(GLsizei n, const GLuint* programs) {
         const GLuint name = programs[k];
         ArbProg* p = lookup(name);
         if (!p) continue;
-        flush_tris();
         // A deleted bound program reverts the target to program 0 (ARB_vertex_program section 2.14.1.9)
         for (uint32_t s = 0; s < 2; ++s)
             if (st->cur[s] == p) st->cur[s] = &st->def[s], st->cur_name[s] = 0;
@@ -194,7 +192,6 @@ void glBindProgramARB(GLenum target, GLuint program) {
         if (p->bound && p->target != target) return set_err(GL_INVALID_OPERATION);
         p->target = target, p->bound = true;
     }
-    if (st->cur[s] != p) flush_tris();
     st->cur[s] = p, st->cur_name[s] = program;
 }
 
@@ -217,7 +214,6 @@ void glProgramStringARB(GLenum target, GLenum format, GLsizei len, const void* s
     if (st->err.empty() || st->err.back() != '\0') st->err.push('\0');
     st->err_pos = ok ? -1 : static_cast<int32_t>(prg.err_pos);
     if (!ok) return set_err(GL_INVALID_OPERATION);
-    flush_tris();
     glsl_arb_forget(p);
     p.prg = static_cast<arb::Program&&>(prg);
     p.src.clear();
@@ -389,7 +385,6 @@ extern "C" int krnlFPBind(const char* source, unsigned bytes, const float (*env)
             __builtin_memcpy(constants[slots++], v, 16);
         }
     }
-    flush_tris();
     const uint32_t n = wire.size(), words = 3 + slots * 4 + (n + 3) / 4;
     if (words * 4 > kGlCsBytes) return 0;
     const GLenum saved_err = g.last_error;

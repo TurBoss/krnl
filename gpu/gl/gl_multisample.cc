@@ -55,7 +55,6 @@ void tex_image_ms(uint32_t k, bool proxy, GLsizei samples, GLenum ifmt, GLsizei 
     t->ifmt = ifmt, t->base_fmt = base;
     if (!glsl_tex_image_ms(*t, uw, uh, ud, n)) return set_err(GL_OUT_OF_MEMORY);
     t->fixed_samples = fixed != GL_FALSE, t->immutable = storage, t->imm_levels = storage;
-    g.state_dirty = true;
     tex_changed(*t);
 }
 
@@ -117,7 +116,6 @@ void glMinSampleShading(GLfloat value) {
     if (gl_compile([=] { glMinSampleShading(value); })) return;
     if (begin_reject()) return;
     if (!sample_shading_ok()) return set_err(GL_INVALID_OPERATION);
-    flush_tris();
     state_changed(kSgFrag);
     ctx().min_sample_shading = value > 0.0f ? (value < 1.0f ? value : 1.0f) : 0.0f;
 }
@@ -128,7 +126,6 @@ void glSampleMaski(GLuint maskNumber, GLbitfield mask) {
     if (maskNumber) return set_err(GL_INVALID_VALUE); // GL_MAX_SAMPLE_MASK_WORDS is 1
     GlContext& g = ctx();
     if (g.sample_mask == mask) return;
-    flush_tris();
     state_changed(kSgFrag);
     g.sample_mask = mask;
 }

@@ -72,10 +72,9 @@ void scissor_set(uint32_t first, uint32_t end, const int32_t box[4]) {
 
 void scissor_enable(uint32_t first, uint32_t end, bool on) {
     state_changed(kSgFrag);
-    flush_tris();
     GlContext& g = ctx();
     for (uint32_t i = first ? first : 1u; i < end; ++i) g.more_sc_en = on ? g.more_sc_en | 1u << i : g.more_sc_en & ~(1u << i);
-    if (!first && g.scissor_en != on) g.scissor_en = on, g.state_dirty = true;
+    if (!first && g.scissor_en != on) g.scissor_en = on;
 }
 
 float window_y(const GlContext& g, float ndc) {
@@ -134,7 +133,6 @@ template <class T> bool sizes_ok(const T* v, GLsizei count) {
 void glViewportArrayv(GLuint first, GLsizei count, const GLfloat* v) {
     if (gl_compile_data(v, array_bytes(count, 4u * sizeof(GLfloat)), [=](const void* d) { glViewportArrayv(first, count, static_cast<const GLfloat*>(d)); })) return;
     if (!range_ok(first, count) || !v || !sizes_ok(v, count)) return;
-    flush_tris();
     for (GLsizei i = 0; i < count; ++i, v += 4) viewport_set(first + static_cast<GLuint>(i), first + static_cast<GLuint>(i) + 1u, v[0], v[1], v[2], v[3]);
 }
 
@@ -148,7 +146,6 @@ void glViewportIndexedfv(GLuint index, const GLfloat* v) { glViewportArrayv(inde
 void glDepthRangeArrayv(GLuint first, GLsizei count, const GLclampd* v) {
     if (gl_compile_data(v, array_bytes(count, 2u * sizeof(GLclampd)), [=](const void* d) { glDepthRangeArrayv(first, count, static_cast<const GLclampd*>(d)); })) return;
     if (!range_ok(first, count) || !v) return;
-    flush_tris();
     for (GLsizei i = 0; i < count; ++i, v += 2) depth_range_set(first + static_cast<GLuint>(i), first + static_cast<GLuint>(i) + 1u, v[0], v[1]);
 }
 
@@ -162,7 +159,6 @@ void glClipControl(GLenum origin, GLenum depth) {
     if (gl_compile([=] { glClipControl(origin, depth); })) return;
     if (!has_glsl(ctx())) return set_err(GL_INVALID_OPERATION);
     if ((origin != GL_LOWER_LEFT && origin != GL_UPPER_LEFT) || (depth != GL_NEGATIVE_ONE_TO_ONE && depth != GL_ZERO_TO_ONE)) return set_err(GL_INVALID_ENUM);
-    flush_tris();
     state_changed(kSgRaster);
     ctx().clip_upper = origin == GL_UPPER_LEFT, ctx().clip_zero = depth == GL_ZERO_TO_ONE;
 }
@@ -170,7 +166,6 @@ void glClipControl(GLenum origin, GLenum depth) {
 void glScissorArrayv(GLuint first, GLsizei count, const GLint* v) {
     if (gl_compile_data(v, array_bytes(count, 4u * sizeof(GLint)), [=](const void* d) { glScissorArrayv(first, count, static_cast<const GLint*>(d)); })) return;
     if (!range_ok(first, count) || !v || !sizes_ok(v, count)) return;
-    flush_tris();
     for (GLsizei i = 0; i < count; ++i, v += 4) scissor_set(first + static_cast<GLuint>(i), first + static_cast<GLuint>(i) + 1u, v);
 }
 

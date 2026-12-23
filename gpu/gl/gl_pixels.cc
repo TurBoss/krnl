@@ -601,7 +601,7 @@ bool fmt_renderable(abi::PipeFmt f) {
 
 abi::PipeFmt target_fmt(GLenum base, GLenum ifmt, bool rbo) {
     const abi::PipeFmt f = image_fmt(base, ifmt);
-    return rbo || !fbo_direct(ctx()) ? f : store_fmt(base, f);
+    return rbo ? f : store_fmt(base, f);
 }
 
 uint32_t texel_bytes(abi::PipeFmt f) { return gpu::pipe::fmt_info(f).bytes; }

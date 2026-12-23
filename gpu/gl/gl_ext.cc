@@ -401,7 +401,7 @@ bool meets(uint32_t version) {
     switch (version) {
     case 30: return glsl_max_version() >= 130u;
     case 31: return glsl_max_version() >= 140u;
-    case 32: return glsl_max_version() >= 150u && fbo_direct(ctx()); // layers
+    case 32: return glsl_max_version() >= 150u;
     case 33: return glsl_max_version() >= 330u;
     default: return true;
     }

@@ -261,7 +261,7 @@ void glBeginTransformFeedback(GLenum mode) {
     if (g.xfb.active || !used) return set_err(GL_INVALID_OPERATION);
     for (uint32_t i = 0; used >> i; ++i)
         if ((used >> i & 1u) && !find_buf(g, g.xfb.bind[i].buf)) return set_err(GL_INVALID_OPERATION);
-    glsl_imm_flush(), flush_tris(); // earlier primitives are not recorded
+    glsl_imm_flush(); // earlier primitives are not recorded
     object_restart(g.xfb.object), xfb_count_close();
     if (g.xfb.appends == g.xfb.object + 1u) g.xfb.appends = 0u;
     glsl_programs_used(g.xfb.prog);
@@ -274,7 +274,7 @@ void glEndTransformFeedback() {
     if (gl_compile([] { glEndTransformFeedback(); })) return;
     GlContext& g = ctx();
     if (!g.xfb.active) return set_err(GL_INVALID_OPERATION);
-    glsl_imm_flush(), flush_tris();
+    glsl_imm_flush();
     xfb_count_close();
     g.xfb.active = g.xfb.paused = false, g.xfb.ended = true;
     for (GLuint& p : g.xfb.prog)
@@ -331,7 +331,7 @@ void glPauseTransformFeedback() {
     if (gl_compile([] { glPauseTransformFeedback(); })) return;
     GlContext& g = ctx();
     if (!g.xfb.recording()) return set_err(GL_INVALID_OPERATION);
-    glsl_imm_flush(), flush_tris(), xfb_count_close();
+    glsl_imm_flush(), xfb_count_close();
     g.xfb.paused = true;
 }
 
@@ -343,7 +343,7 @@ void glResumeTransformFeedback() {
     bool same = g.xfb.active && g.xfb.paused;
     for (uint32_t s = 0; s < kGlStages; ++s) same &= prog[s] == g.xfb.prog[s];
     if (!same) return set_err(GL_INVALID_OPERATION);
-    glsl_imm_flush(), flush_tris(), xfb_count_close(); // not recorded
+    glsl_imm_flush(), xfb_count_close(); // not recorded
     g.xfb.paused = false;
 }
 
@@ -380,7 +380,7 @@ void glDrawTransformFeedbackStreamInstanced(GLenum mode, GLuint id, GLuint strea
     if (instances < 0 || (id && !glIsTransformFeedback(id))) return set_err(GL_INVALID_VALUE);
     const GlXfbObject* o = xfb_object(id);
     if (!o || !o->ended) return set_err(GL_INVALID_OPERATION);
-    glsl_imm_flush(), flush_tris();
+    glsl_imm_flush();
     const uint64_t n = xfb_verts(*o, id, stream);
     glDrawArraysInstanced(mode, 0, n < 0x7fffffffu ? static_cast<GLsizei>(n) : 0x7fffffff, instances);
 }

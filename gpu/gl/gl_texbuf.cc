@@ -85,7 +85,6 @@ void tex_buffer(GLenum target, GLenum ifmt, GLuint buffer, GLintptr offset, GLsi
         return set_err(GL_INVALID_VALUE);
     GlTexture* t = ensure_tex(g, g.tex_units[g.active_tex_unit].bound[kTgtBuffer]);
     if (!t) return set_err(GL_OUT_OF_MEMORY);
-    flush_tris();
     state_changed(kSgTex);
     const uint32_t old = t->buffer;
     t->buffer = buffer, t->buf_off = b ? static_cast<size_t>(offset) : 0u, t->buf_size = b ? static_cast<size_t>(size) : 0u;

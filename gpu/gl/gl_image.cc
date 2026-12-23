@@ -48,7 +48,7 @@ bool size_has_samples(uint32_t bytes) {
 
 uint8_t image_caps() {
     GlContext& g = ctx();
-    if (!fbo_direct(g) || !g.ready) return 0u;
+    if (!g.glsl || !g.ready) return 0u;
     if (g.image_caps) return g.image_caps;
     bool raw = integer_ok(), same = raw;
     GLenum ifmt, cls;
@@ -135,12 +135,10 @@ bool slice_at(const GlTexture& t, uint32_t level, uint32_t z, Slice& s) {
 
 // Before its stored texels are accessed, and after they changed
 void sync_texels(GlTexture& t) {
-    flush_tris();
     tex_resolve(t);
 }
 void texels_changed(GlTexture& t) {
     state_changed(kSgTexObj);
-    ctx().state_dirty = true;
     tex_changed(t);
 }
 
@@ -313,7 +311,6 @@ struct Scratch {
         r.width = w, r.height = h, r.depth = r.levels = 1u, r.pitch = samples;
         r.fmt = static_cast<uint32_t>(fmt), r.target = static_cast<uint32_t>(abi::PipeTexTarget::k2D);
         abi::DrmResp resp{};
-        flush_tris();
         flush_cs();
         handle = drm_call(r, &resp) ? resp.handle : 0u;
         return handle != 0u || (set_err(GL_OUT_OF_MEMORY), false);
@@ -499,7 +496,6 @@ void texture_view(GLuint texture, GLenum target, GLuint orig, GLenum ifmt, GLuin
     v->ifmt = ifmt, v->base_fmt = base_internal_format(static_cast<GLint>(ifmt));
     sync_texels(*t);
     if (!glsl_tex_view(*t, *v, r)) *v = unused;
-    g.state_dirty = true;
 }
 
 } // namespace
@@ -582,10 +578,8 @@ void glCopyImageSubData(GLuint srcName, GLenum srcTarget, GLint srcLevel, GLint 
     if (!from.w || !from.h || !from.d) return;
     if (s.t) sync_texels(*s.t);
     if (d.t) sync_texels(*d.t);
-    flush_tris();
     copy_image(s, d, from, to);
     if (d.t) texels_changed(*d.t);
-    ctx().state_dirty = true;
 }
 
 void glInvalidateTexSubImage(GLuint texture, GLint level, GLint xoffset, GLint yoffset, GLint zoffset, GLsizei width,

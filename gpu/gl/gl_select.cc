@@ -347,7 +347,6 @@ GLint glRenderMode(GLenum mode) {
     if (mode != GL_RENDER && mode != GL_SELECT && mode != GL_FEEDBACK) return set_err(GL_INVALID_ENUM), 0;
     // Entering a mode needs its buffer (section 5.2, 5.3)
     if ((mode == GL_SELECT && !g.sel_buf) || (mode == GL_FEEDBACK && !g.fb_buf)) return set_err(GL_INVALID_OPERATION), 0;
-    flush_tris();
     GLint result = 0;
     if (g.render_mode == GL_SELECT) {
         write_hit_record();
