@@ -46,7 +46,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformSunFfb = 49, // Sun Creator/Creator3D (SUNW,ffb) and Elite3D (SUNW,afb) on UPA
     kPlatformSgiImpact = 50,  // XIO widget part 0xc003, mmio_va: its small window
     kPlatformSgiOdyssey = 51, // XIO widget part 0xc013
-    kPlatformQcomAdreno = 52, // Adreno GPU node, compat: its compatible (qcom,adreno-*)
+    kPlatformQcomAdreno = 54, // Adreno GPU node, compat: its compatible (qcom,adreno-*)
 };
 
 struct PlatformDevInfo {
