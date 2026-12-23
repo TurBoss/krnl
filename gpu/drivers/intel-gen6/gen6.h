@@ -238,6 +238,7 @@ bool irq_flip(Device& d, uint32_t at, uint32_t timeout_us);     // shows the sur
 // gtt.cc
 bool gtt_init(Device& d, uint32_t gmch, uint32_t bdsm);
 bool pool_init(Device& d, uint32_t fb_off, uint32_t fb_bytes, uint64_t aperture, uint64_t ram);
+bool scanout_map(Device& d, uint64_t bytes, uint64_t aperture); // a scanout at GTT 0 without a firmware one
 void cache_flush(const uint8_t* p, size_t n);
 bool sysmem_alloc(Device& d, Mem& m, uint64_t bytes, Cache cache = Cache::kLlc);
 void sysmem_free(Device& d, Mem& m);
@@ -371,6 +372,8 @@ bool display_take(Device& d, uint32_t fb);
 bool display_used(const Device& d, gpu::Vec<GttRange>& used);
 bool display_make_linear(Device& d, uint32_t fb, bool full); // full: a mode set rather than the firmware's timing
 bool display_init(Device& d, bool full);
+uint64_t display_cold_bytes(Device& d);    // no firmware framebuffer: sinks found, scanout bytes for the first mode
+bool display_cold(Device& d, uint64_t bytes); // and the mode set into the pool at GTT 0
 bool show_untiled(Device& d); // shows tiles as if they were rows, to test the checksums
 bool color_show_hook(FbDev* self, const ColorSurf& s, bool vsync);
 

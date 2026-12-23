@@ -51,34 +51,38 @@ bool start(abi::IoRing& ring, Device& d, const abi::PciDevInfo& p) {
     if (!abi::pci_bar_va(p, 0) || regs.map_size < regs.size || !abi::pci_bar_va(p, 2)) return d.fail("probe: register or aperture BAR not mapped");
     d.mmio = xe::Mmio(reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(p, 0)));
     d.pte_base = static_cast<uint32_t>(regs.size / 2);
-    const uint32_t bytes = p.fb_boot_pitch * p.fb_boot_height;
+    const bool cold = p.fb_boot_off == ~0ull; // no firmware framebuffer: the scanout comes from the pool at GTT 0
+    uint64_t bytes = uint64_t{p.fb_boot_pitch} * p.fb_boot_height;
     d.log("probe: device ", p.device, " revision ", cfg_read(ring, d, reg::kCfgRevision) & 0xff);
     d.log("probe: aperture mapped ", ap.map_size);
     d.log("probe: firmware framebuffer offset ", p.fb_boot_off, " pitch ", p.fb_boot_pitch);
-    if (p.fb_boot_off == ~0ull || p.fb_boot_bar != 2 || p.fb_boot_bpp != 32 || !bytes || p.fb_boot_off & (kPage - 1) ||
-        p.fb_boot_off + bytes > ap.map_size) return d.fail("probe: no firmware framebuffer in the aperture");
-    d.width = p.fb_boot_width, d.height = p.fb_boot_height, d.pitch = p.fb_boot_pitch, d.bpp = 32;
-    d.fb_bytes = bytes;
-    const auto fb = static_cast<uint32_t>(p.fb_boot_off);
+    if (!cold && (p.fb_boot_bar != 2 || p.fb_boot_bpp != 32 || !bytes || p.fb_boot_off & (kPage - 1) ||
+        p.fb_boot_off + bytes > ap.map_size)) return d.fail("probe: firmware framebuffer not usable in the aperture");
+    if (!cold) d.width = p.fb_boot_width, d.height = p.fb_boot_height, d.pitch = p.fb_boot_pitch, d.fb_bytes = bytes;
+    d.bpp = 32;
+    auto fb = cold ? 0u : static_cast<uint32_t>(p.fb_boot_off);
     // Validate the firmware display before pool_init rewrites any GTT entries.
     if (d.snb()) {
         if (ap.map_size != ap.size || ap.size > (256u << 20)) return d.fail("probe: unsupported Sandy Bridge aperture");
-        if (!snb_display_init(d, fb)) return false;
+        if (!cold && !snb_display_init(d, fb)) return false;
     }
     if (!forcewake_init(d)) return false;
     tiling_log(d); // before engines and fences are reset
     if (!engines_stop(d)) return d.fail("probe: an engine does not stop");
-    if (!gtt_init(d, cfg_read(ring, d, reg::kCfgGmch), cfg_read(ring, d, reg::kCfgBdsm)) || !display_take(d, fb)) return false;
+    if (!gtt_init(d, cfg_read(ring, d, reg::kCfgGmch), cfg_read(ring, d, reg::kCfgBdsm)) || (!cold && !display_take(d, fb))) return false;
     if (!tiled_planes(d)) fences_clear(d); // a reset of the engines keeps them, else only the firmware's is left
     // Neither engines nor planes use memory of an earlier driver now. They ignore the bus master bit.
     const int32_t kept = d.sys.dma_keep(d.bdf, true);
     if (kept == abi::kErrPerm) return d.fail("probe: another driver has the device");
     if (kept < 0) d.log("probe: memory is not kept after a crash, error ", static_cast<uint32_t>(-kept));
-    if (!pool_init(d, fb, bytes, ap.map_size, usr::query_system_ram_bytes(ring))) return false;
+    if (cold && (!(bytes = display_cold_bytes(d)) || !scanout_map(d, bytes, ap.map_size))) return false;
+    if (!pool_init(d, fb, static_cast<uint32_t>(bytes), ap.map_size, usr::query_system_ram_bytes(ring))) return false;
     d.aperture = reinterpret_cast<volatile uint8_t*>(abi::pci_bar_va(p, 2)) + fb;
     d.pixels = reinterpret_cast<volatile uint32_t*>(d.aperture);
     const bool full = usr::cmdline_has(ring, "intel_gen6_modeset=1");
-    if (!(d.snb() ? display_make_linear(d, fb, full) : display_init(d, full))) return false;
+    if (cold) {
+        if (!display_cold(d, bytes)) return false;
+    } else if (!(d.snb() ? display_make_linear(d, fb, full) : display_init(d, full))) return false;
     swizzle_off(d);
     return true;
 }
