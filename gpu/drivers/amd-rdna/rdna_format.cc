@@ -15,6 +15,7 @@ using F = abi::PipeFmt;
 constexpr FormatInfo kFormats[] = {
     {F::kB8G8R8A8Unorm, 56, 42, 10, 0, 1, 0xf2e}, // 8_8_8_8_UNORM
     {F::kR8G8B8A8Unorm, 56, 42, 10, 0, 0, 0xfac}, // 8_8_8_8_UNORM
+    {F::kX8B8G8R8Unorm, 56, 42, 0, 0, 0, 0x377},  // 8_8_8_8_UNORM, R G B from W Z Y, alpha one; sampled only
     {F::kB5G6R5Unorm, 133, 68, 16, 0, 2, 0x32e}, // 5_6_5_UNORM
     {F::kB4G4R4A4Unorm, 136, 71, 19, 0, 1, 0xf2e}, // 4_4_4_4_UNORM
     {F::kB5G5R5A1Unorm, 134, 69, 17, 0, 1, 0xf2e}, // 1_5_5_5_UNORM

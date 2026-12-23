@@ -1462,8 +1462,9 @@ void attach_pipe3d(Device& d) {
     };
     b.pipe_fmt_caps = [](FbDev* self, abi::PipeFmt f) {
         uint32_t caps = gpu::sw::sw_pipe_fmt_caps(f);
-        // RDNA has no 3-byte or 3-3-2 IMG_FORMAT (ISA format tables); kFormats leaves out the screen formats
-        if (f != abi::PipeFmt::kS8Uint && gpu::pipe::fmt_texture_by_caps(f) && !format_info(f)) caps &= abi::kFmtCapVertex;
+        // Screen formats: no 3-byte or 3-3-2 IMG_FORMAT (ISA format tables); X8B8G8R8 samples as 8_8_8_8 with DST_SEL
+        constexpr uint32_t kSampled = abi::kFmtCapVertex | abi::kFmtCapTexture | abi::kFmtCapFilter;
+        if (f != abi::PipeFmt::kS8Uint && gpu::pipe::fmt_texture_by_caps(f)) caps &= format_info(f) ? kSampled : abi::kFmtCapVertex;
         if (reinterpret_cast<Device*>(self)->isa != Isa::kGfx11) return caps;
         MsLayout ml;
         if (ms_layout(f, 4, 64, 64, 1, ml)) caps |= abi::kFmtCapMultisample;
