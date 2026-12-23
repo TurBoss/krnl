@@ -7,6 +7,7 @@ import std.io;
 import std.fs;
 
 fn isize main() {
+    sync();
     i64 fd = open("/dev/power", O_WRONLY);
     if fd < 0 {
         fprintf(stderr, "reboot: /dev/power unavailable\n");

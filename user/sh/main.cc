@@ -4,6 +4,7 @@
 
 #include "sh_internal.h"
 #include "../common/accounts.h"
+#include "common/sync.h"
 
 namespace sh_int {
 
@@ -464,6 +465,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
         const bool is_reboot = cmd_eq(cmd, "reboot");
         const char* act = is_reboot ? "reboot" : "poweroff";
         sh_print(ring, cons_fd, shm_id, shm_buf, is_reboot ? "[sh] rebooting...\n" : "[sh] powering off...\n");
+        (void)usr::sync_volumes(ring);
         const int32_t pfd = usr::p9_open(ring, "/dev/power", abi::kOpenWrite);
         if (pfd >= 0) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(pfd),
@@ -1047,21 +1049,7 @@ void print_job_end(abi::IoRing& ring, int32_t cons_fd, uint32_t shm_id, char* sh
     } else if (cmd_eq(cmd, "ipctest")) {
         run_ipctest(ring, cons_fd, shm_id, shm_buf);
     } else if (cmd_eq(cmd, "sync")) {
-        // Finish filesystem writeback before flushing the shared block cache.
-        auto sync_ctl = [&](const char* path) { // one that is not there has nothing to write
-            const int32_t fd = open_retry(ring, path, abi::kOpenWrite);
-            if (fd < 0) return fd == abi::kErrNoEnt;
-            static constexpr char request[] = "sync";
-            abi::Sqe wr = usr::make_sqe(abi::OpCode::kWrite, static_cast<uint32_t>(fd),
-                                        reinterpret_cast<uintptr_t>(request), sizeof(request) - 1, 0, 170);
-            wr.flags = abi::kSqeFlagWaitReply;
-            const int32_t n = ring_call_retry(ring, wr);
-            usr::close(ring, fd);
-            return n == static_cast<int32_t>(wr.len);
-        };
-        const bool root_ok = sync_ctl("/.ctl"), ext2_ok = sync_ctl("/.ctl"), fat_ok = sync_ctl("/fat/.ctl");
-        const bool disk_ok = sync_ctl("/dev/blk0.ctl");
-        g_last_status = root_ok && ext2_ok && fat_ok && disk_ok ? 0 : 1;
+        g_last_status = usr::sync_volumes(ring) ? 0 : 1;
         sh_print(ring, cons_fd, shm_id, shm_buf, g_last_status ? "[sh] sync FAIL\n" : "[sh] sync OK\n");
     } else if (starts_with(cmd, "nice ") && cmd[5] != '\0') {
         bool neg = (cmd[5] == '-');
