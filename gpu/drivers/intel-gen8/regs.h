@@ -130,6 +130,13 @@ constexpr uint32_t io_power_req(uint32_t port) { return port == 0 || port == 4 ?
 inline constexpr uint32_t kFuseStatus = 0x42000, kFusePg2Done = 1u << 25;
 inline constexpr uint32_t kCdclkCtl = 0x46000;
 
+// PCH panel power sequencer of eDP (SKL vol 2c part 2 p.619-625, BDW the same addresses): PP_CONTROL power state
+// target 0, backlight enable 2; PP_STATUS on 31, sequence progress 29:28 (01 up, 10 down); PP_ON_DELAYS T3 28:16 and
+// T8 12:0, PP_OFF_DELAYS T10 28:16 and T9 12:0 in 100 us; PP_DIVISOR T12 4:0 in 100 ms, one more than the delay
+inline constexpr uint32_t kPpStatus = 0xc7200, kPpControl = 0xc7204, kPpOnDelays = 0xc7208, kPpOffDelays = 0xc720c;
+inline constexpr uint32_t kPpDivisor = 0xc7210, kPpOn = 1u << 0, kPpBacklight = 1u << 2;
+inline constexpr uint32_t kPpStatusOn = 1u << 31, kPpSeqMask = 3u << 28, kPpSeqDown = 2u << 28;
+
 // SKL universal plane 1 and cursor of pipe A (vol 2c part 2 p.558, p.608-612): PLANE_WM levels 0-7 (enable 31,
 // lines 18:14, blocks 9:0), PLANE_WM_TRANS, PLANE_BUF_CFG and CUR_BUF_CFG (end 25:16 and start 9:0 in blocks)
 inline constexpr uint32_t kPlaneWm = 0x70240, kPlaneWmTrans = 0x70268, kPlaneBufCfg = 0x7027c, kCurBufCfg = 0x7017c;
