@@ -18,7 +18,7 @@ static bool copy32(FbDev* self, const Area& dst, const Area& src, uint32_t w, ui
     if (!valid(dst) || !valid(src)) return false;
     const uint32_t dx = dst.x, dy = dst.y, sx = src.x, sy = src.y;
     if (!i915_ring_wait_space(d, 10u)) return false;
-    if (d->last_engine == 2u) { i915_ring_emit(d, kMiFlush); d->cache_valid = false; }
+    if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush);
     i915_ring_emit(d, kXySrcCopyBlt | kBltWriteRgb | kBltWriteAlpha | 6u);
     i915_ring_emit(d, kBltDepth32 | (0xCCu << 16) | (dst.pitch));
     i915_ring_emit(d, (dy << 16) | (dx & 0xFFFFu));
@@ -75,7 +75,7 @@ bool i915_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
         const uint32_t data_dwords = ((payload_bytes + 7u) & ~7u) >> 2; // QWORD-aligned immediate data
         const uint32_t total_dwords = 7u + data_dwords;
         if (!i915_ring_wait_space(d, total_dwords + 4u)) return false;
-        if (d->last_engine == 2u) { i915_ring_emit(d, kMiFlush); d->cache_valid = false; }
+        if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush);
 
         i915_ring_emit(d, kXyMonoSrcCopyImm | kBltWriteRgb | kBltWriteAlpha | ((5u + data_dwords) & 0xFFu));
         i915_ring_emit(d, kBltDepth32 | (0xCCu << 16) | (pitch_bytes & 0xFFFFu));
@@ -117,69 +117,6 @@ bool i915_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
         row += band_h;
     }
     return true;
-}
-
-bool i915_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                       uint32_t w, uint32_t h, uint16_t z16) {
-    auto* d = reinterpret_cast<I915Dev*>(self);
-    if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u) return false;
-    const uint32_t pitch_bytes = pitch_px * 2u;
-    if (pitch_bytes > 0xFFFFu) return false;
-    if (static_cast<uint64_t>(z_vram_off) + static_cast<uint64_t>(h) * pitch_bytes > d->base.vram_bytes) {
-        return false;
-    }
-
-    if (!i915_ring_wait_space(d, 8u)) return false;
-    if (d->last_engine == 2u) { i915_ring_emit(d, kMiFlush); d->cache_valid = false; }
-    const uint32_t fill_val = static_cast<uint32_t>(z16) | (static_cast<uint32_t>(z16) << 16);
-    i915_ring_emit(d, kXyColorBlt | 4u);
-    i915_ring_emit(d, kBltDepth16 | (0xF0u << 16) | (pitch_bytes & 0xFFFFu));
-    i915_ring_emit(d, 0u);
-    i915_ring_emit(d, (h << 16) | (w & 0xFFFFu));
-    i915_ring_emit(d, z_vram_off);
-    i915_ring_emit(d, fill_val);
-    i915_ring_commit(d);
-    d->last_engine = 1u;
-    return true;
-}
-
-bool i915_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                         uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t clear_mask) {
-    auto* d = reinterpret_cast<I915Dev*>(self);
-    if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u) return false;
-    const uint32_t pitch_bytes = pitch_px * 4u;
-    if (pitch_bytes > 0xFFFFu) return false;
-    if (static_cast<uint64_t>(z_vram_off) + static_cast<uint64_t>(h) * pitch_bytes > d->base.vram_bytes) {
-        return false;
-    }
-
-    uint32_t ch_mask = 0u;
-    if ((clear_mask & 1u) != 0u) ch_mask |= kBltWriteRgb;   // Low 24 bits = Z24
-    if ((clear_mask & 2u) != 0u) ch_mask |= kBltWriteAlpha; // High 8 bits = S8
-    if (ch_mask == 0u) return true;
-
-    if (!i915_ring_wait_space(d, 8u)) return false;
-    if (d->last_engine == 2u) { i915_ring_emit(d, kMiFlush); d->cache_valid = false; }
-    i915_ring_emit(d, kXyColorBlt | ch_mask | 4u);
-    i915_ring_emit(d, kBltDepth32 | (0xF0u << 16) | (pitch_bytes & 0xFFFFu));
-    i915_ring_emit(d, 0u);
-    i915_ring_emit(d, (h << 16) | (w & 0xFFFFu));
-    i915_ring_emit(d, z_vram_off);
-    i915_ring_emit(d, z24_s8);
-    i915_ring_commit(d);
-    d->last_engine = 1u;
-    return true;
-}
-
-// --- 3D Pipeline State Hooks ---
-void i915_hw_set_3d_state(FbDev* self, uint32_t state_flags,
-                          uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) {
-    auto* d = reinterpret_cast<I915Dev*>(self);
-    d->state_flags = state_flags;
-    d->sc_x = sx;
-    d->sc_y = sy;
-    d->sc_w = sw;
-    d->sc_h = sh;
 }
 
 } // namespace fb::i915

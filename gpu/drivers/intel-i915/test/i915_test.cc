@@ -79,7 +79,6 @@ void open_gpu(Chip chip) {
     d.base.width = kW, d.base.height = kH, d.base.pitch = kW * 4, d.base.mode_missing = on_missing;
     // of the probe, which is not part of this test
     d.base.hw_fill_rect = fb::i915_hw_fill_rect, d.base.hw_blit_2d = fb::i915_hw_blit_2d, d.base.hw_blit_mono1bpp = fb::i915_hw_blit_mono1bpp;
-    d.base.hw_clear_z16 = fb::i915_hw_clear_z16, d.base.hw_clear_z24s8 = fb::i915_hw_clear_z24s8;
     fb::i915_init_pipe(d.base);
     check(fb::i915_ring_init(&d), "ring");
     g_rig.name = chip == kI915 ? "i915" : chip == kI945 ? "i945" : "G33", g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = fb::i915::kUnits;

@@ -24,7 +24,6 @@ bool i965_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, 
     i965_ring_emit(d, pitch_bytes & 0xFFFFu);
     i965_ring_emit(d, src_vram_off);
     i965_ring_commit(d);
-    d->last_engine = 1u;
     return true;
 }
 
@@ -61,41 +60,6 @@ bool i965_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
     }
     i965_ring_commit(d);
     return true;
-}
-
-bool i965_hw_clear_z16(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                       uint32_t w, uint32_t h, uint16_t z16) {
-    auto* d = reinterpret_cast<I965Dev*>(self);
-    if (!d->ring_ready || w == 0u || h == 0u || pitch_px == 0u) return false;
-    if (z_vram_off >= d->base.vram_bytes) return false;
-    if (!i965_ring_wait_space(d, 6u)) return false;
-
-    const uint32_t pitch_bytes = pitch_px * 2u;
-    const uint32_t fill = (static_cast<uint32_t>(z16) << 16) | z16;
-    i965_ring_emit(d, kXyColorBlt | 4u);
-    i965_ring_emit(d, kBltDepth16 | (0xF0u << 16) | (pitch_bytes & 0xFFFFu));
-    i965_ring_emit(d, 0u);
-    i965_ring_emit(d, ((h & 0xFFFFu) << 16) | (w & 0xFFFFu));
-    i965_ring_emit(d, z_vram_off);
-    i965_ring_emit(d, fill);
-    i965_ring_commit(d);
-    d->last_engine = 1u;
-    return true;
-}
-
-bool i965_hw_clear_z24s8(FbDev* self, uint32_t z_vram_off, uint32_t pitch_px,
-                         uint32_t w, uint32_t h, uint32_t z24_s8, uint32_t /*clear_mask*/) {
-    return i965_hw_fill_rect(self, z_vram_off, pitch_px, 0u, 0u, w, h, z24_s8);
-}
-
-// --- 3D State Setters ---
-void i965_hw_set_3d_state(FbDev* self, uint32_t state_flags,
-                          uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) {
-    auto* d = reinterpret_cast<I965Dev*>(self);
-    d->state_flags = state_flags;
-    d->scissor_x = sx; d->scissor_y = sy;
-    d->scissor_w = sw; d->scissor_h = sh;
-    d->state_dirty = true;
 }
 
 } // namespace fb::i965

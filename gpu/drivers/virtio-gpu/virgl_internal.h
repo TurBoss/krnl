@@ -75,9 +75,9 @@ constexpr uint32_t kPipeClearColor0  = 1u << 2;
 
 // Reserved resource & object ID ranges:
 //   Resources: 1..15 fixed legacy (front=1, back=2, depth=3, vbo=4, cursor=5, blit_tmp=6),
-//              1024+ unified dynamic allocator (legacy textures, pipe buffers/textures/RTs)
-//   Objects:   1..63 fixed legacy, 1024..1087 fixed pipe state,
-//              1088+ unified dynamic allocator (legacy sviews, pipe shaders/sviews/surfaces)
+//              1024+ unified dynamic allocator (pipe buffers/textures/RTs)
+//   Objects:   1..15 fixed legacy, 1024..1087 fixed pipe state,
+//              1088+ unified dynamic allocator (pipe shaders/sviews/surfaces)
 constexpr uint32_t kCtxId        = 1u;
 constexpr uint32_t kResFront     = 1u;
 constexpr uint32_t kResBack      = 2u;
@@ -112,7 +112,6 @@ void destroy_res_3d(FbDev* dev, uint32_t res_id);
 void emit_create_shader_text(FbDev* dev, uint32_t handle, uint32_t type, const char* tgsi);
 bool flush_legacy_for_pipe(FbDev* dev);
 void mark_front_back_dirty(FbDev* dev, uint32_t vram_off);
-void drop_legacy_texture(FbDev* dev, uint32_t vram_off);
 uint32_t alloc_res_id(FbDev* dev);
 uint32_t alloc_obj_id(FbDev* dev);
 void emit_blit(FbDev* dev, uint32_t dst_res, uint32_t dst_level, uint32_t dst_fmt,

@@ -283,7 +283,7 @@ bool i915_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     }
 
     if (!i915_ring_wait_space(d, 8u)) return false;
-    if (d->last_engine == 2u) { i915_ring_emit(d, kMiFlush); d->cache_valid = false; }
+    if (d->last_engine == 2u) i915_ring_emit(d, kMiFlush);
     i915_ring_emit(d, kXyColorBlt | kBltWriteRgb | kBltWriteAlpha | 4u);
     i915_ring_emit(d, kBltDepth32 | (0xF0u << 16) | (pitch_bytes & 0xFFFFu));
     i915_ring_emit(d, (y << 16) | (x & 0xFFFFu));

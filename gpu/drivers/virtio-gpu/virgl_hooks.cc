@@ -6,17 +6,13 @@
 
 namespace fb::virgl_drv {
 
-
 bool vgpu_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                            uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                            uint32_t fg_rgb, uint32_t bg_rgb,
                            const uint8_t* bits, size_t bits_len) {
     auto* d = reinterpret_cast<VirtioGpuDev*>(self);
     if (!bits || w == 0u || h == 0u || (w & 7u) != 0u || w > 2048u) return false;
-    if (pitch_px != d->base.width) {
-        vgpu_invalidate_tex_vram(d, dst_vram_off);
-        return false;
-    }
+    if (pitch_px != d->base.width) return false;
     if (x > d->base.width || w > d->base.width - x || y > d->base.height || h > d->base.height - y) return false;
     const size_t row_bytes = w / 8u;
     if (static_cast<uint64_t>(row_bytes) * static_cast<uint64_t>(h) > bits_len) return false;
@@ -65,10 +61,7 @@ bool vgpu_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px
 bool vgpu_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                        uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    if (pitch_px != d->base.width) {
-        vgpu_invalidate_tex_vram(d, dst_vram_off);
-        return false; // Offscreen FBO -> let gpu-srv render in guest RAM
-    }
+    if (pitch_px != d->base.width) return false; // Offscreen FBO -> let gpu-srv render in guest RAM
     const uint32_t csurf = csurf_for_vram_off(dst_vram_off);
     const float rf = static_cast<float>((rgb >> 16) & 0xFFu) / 255.0f,
                 gf = static_cast<float>((rgb >> 8) & 0xFFu) / 255.0f,
@@ -99,17 +92,8 @@ bool vgpu_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                 y0 = static_cast<float>(y) * inv_h - 1.0f,
                 x1 = static_cast<float>(x + w) * inv_w - 1.0f,
                 y1 = static_cast<float>(y + h) * inv_h - 1.0f;
-    if (d->vtx_cnt + 6u > kVboMaxVerts ||
-        (d->vtx_cnt > 0 && (d->batch_cbuf != csurf || d->batch_zbuf ||
-                            d->batch_fs != kObjFsGouraud || d->batch_dsa_s0 != 0u || d->batch_dsa_s1 != 0u))) {
-        vgpu_flush_verts(d);
-    }
-    d->batch_cbuf   = csurf;
-    d->batch_zbuf   = false;
-    d->batch_fs     = kObjFsGouraud;
-    d->batch_dsa_s0 = 0u;
-    d->batch_dsa_s1 = 0u;
-    d->batch_dsa_s3 = 0u;
+    if (d->vtx_cnt + 6u > kVboMaxVerts || (d->vtx_cnt > 0 && d->batch_cbuf != csurf)) vgpu_flush_verts(d);
+    d->batch_cbuf = csurf;
     const VirglVertex v0{x0, y0, 0.0f, 1.0f, rf, gf, bf, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
     const VirglVertex v1{x1, y0, 0.0f, 1.0f, rf, gf, bf, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
     const VirglVertex v2{x1, y1, 0.0f, 1.0f, rf, gf, bf, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f};
@@ -120,568 +104,6 @@ bool vgpu_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     d->verts[d->vtx_cnt++] = v0;
     d->verts[d->vtx_cnt++] = v2;
     d->verts[d->vtx_cnt++] = v3;
-    return true;
-}
-
-bool vgpu_hw_clear_z16(FbDev* self, uint32_t /*z_vram_off*/, uint32_t /*pitch_px*/,
-                       uint32_t /*w*/, uint32_t /*h*/, uint16_t z16) {
-    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    vgpu_flush_verts(d);
-    vgpu_restore_legacy_state(d);
-    const uint32_t csurf = d->bound_cbuf ? d->bound_cbuf : kSurfFront;
-    emit_set_fb(d, csurf, true);
-    union { double dv; uint32_t u[2]; } depth;
-    depth.dv = static_cast<double>(z16) / 65535.0;
-    cb_reserve(d, 9u);
-    cb_push(d, virgl_cmd0(kVirglCcmdClear, 0u, 8u));
-    cb_push(d, kPipeClearDepth);
-    cb_push(d, 0u);
-    cb_push(d, 0u);
-    cb_push(d, 0u);
-    cb_push(d, 0u);
-    cb_push(d, depth.u[0]);
-    cb_push(d, depth.u[1]);
-    cb_push(d, 0u);
-    return true;
-}
-
-bool vgpu_hw_clear_z24s8(FbDev* self, uint32_t /*z_vram_off*/, uint32_t /*pitch_px*/,
-                         uint32_t /*w*/, uint32_t /*h*/, uint32_t z24_s8, uint32_t clear_mask) {
-    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    vgpu_flush_verts(d);
-    vgpu_restore_legacy_state(d);
-    const uint32_t csurf = d->bound_cbuf ? d->bound_cbuf : kSurfFront;
-    emit_set_fb(d, csurf, true);
-    uint32_t bufs = 0u;
-    if ((clear_mask & 1u) != 0u) bufs |= kPipeClearDepth;
-    if ((clear_mask & 2u) != 0u) bufs |= kPipeClearStencil;
-    if (bufs == 0u) return true;
-    union { double dv; uint32_t u[2]; } depth;
-    depth.dv = static_cast<double>(z24_s8 & 0x00FFFFFFu) / 16777215.0;
-    const uint32_t sref = (z24_s8 >> 24) & 0xFFu;
-    cb_reserve(d, 9u);
-    cb_push(d, virgl_cmd0(kVirglCcmdClear, 0u, 8u));
-    cb_push(d, bufs);
-    cb_push(d, 0u);
-    cb_push(d, 0u);
-    cb_push(d, 0u);
-    cb_push(d, 0u);
-    cb_push(d, depth.u[0]);
-    cb_push(d, depth.u[1]);
-    cb_push(d, sref);
-    return true;
-}
-
-bool vgpu_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                        uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint32_t* pixels) {
-    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    if (!pixels || w == 0 || h == 0) return false;
-    VirglTexSlot* slot = vgpu_ensure_tex_res(d, tex_vram_off, tex_w, tex_h);
-    if (!slot) return false;
-    vgpu_flush_verts(d);
-    const uint32_t count = w * h;
-    cb_reserve(d, 12u + count);
-    cb_push(d, virgl_cmd0(kVirglCcmdResourceInlineWrite, 0u, 11u + count));
-    cb_push(d, slot->res_id);
-    cb_push(d, 0u);     // level
-    cb_push(d, 0u);     // usage
-    cb_push(d, w * 4u); // stride
-    cb_push(d, 0u);     // layer_stride
-    cb_push(d, x);
-    cb_push(d, y);
-    cb_push(d, 0u);     // z
-    cb_push(d, w);
-    cb_push(d, h);
-    cb_push(d, 1u);     // d
-    for (uint32_t i = 0; i < count; ++i) cb_push(d, pixels[i]);
-    return vgpu_submit_cb(d);
-}
-
-bool vgpu_hw_draw_gouraud_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                              uint32_t z_vram_off, bool z_write,
-                              int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0,
-                              int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1,
-                              int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2) {
-    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    if (pitch_px != d->base.width) {
-        vgpu_invalidate_tex_vram(d, dst_vram_off);
-        return false;
-    }
-    const uint32_t csurf = csurf_for_vram_off(dst_vram_off);
-    const bool use_z = (z_vram_off != 0xFFFFFFFFu) && ((d->state_flags & 1u) != 0u);
-    const bool need_ds = (z_vram_off != 0xFFFFFFFFu) || ((d->state_flags & (1u << 24)) != 0u);
-    uint32_t ds0 = 0u, ds1 = 0u, ds3 = 0u;
-    build_dsa_words(d, use_z, z_write, ds0, ds1, ds3);
-
-    const uint32_t want_fs = d->user_fs ? d->user_fs : kObjFsGouraud;
-    if (d->vtx_cnt + 3u > kVboMaxVerts ||
-        (d->vtx_cnt > 0 && (d->batch_cbuf != csurf || d->batch_zbuf != need_ds ||
-                            d->batch_fs != want_fs || d->batch_dsa_s0 != ds0 ||
-                            d->batch_dsa_s1 != ds1 || d->batch_dsa_s3 != ds3))) {
-        vgpu_flush_verts(d);
-    }
-    d->batch_cbuf   = csurf;
-    d->batch_zbuf   = need_ds;
-    d->batch_fs     = want_fs;
-    d->batch_dsa_s0 = ds0;
-    d->batch_dsa_s1 = ds1;
-    d->batch_dsa_s3 = ds3;
-
-    const float inv_w = 2.0f / static_cast<float>(d->base.width),
-                inv_h = 2.0f / static_cast<float>(d->base.height);
-    auto push_v = [&](int32_t x, int32_t y, int32_t z16, uint32_t rgb) {
-        const float zf = (z16 < 0) ? 0.0f : ((z16 > 65535) ? 1.0f : (static_cast<float>(z16) / 65535.0f));
-        const uint32_t a8 = (rgb >> 24) & 0xFFu;
-        const float af = (a8 == 0u) ? 1.0f : (static_cast<float>(a8) / 255.0f);
-        d->verts[d->vtx_cnt++] = VirglVertex{
-            static_cast<float>(x) * inv_w - 1.0f,
-            static_cast<float>(y) * inv_h - 1.0f,
-            zf, 1.0f,
-            static_cast<float>((rgb >> 16) & 0xFFu) / 255.0f,
-            static_cast<float>((rgb >> 8) & 0xFFu) / 255.0f,
-            static_cast<float>(rgb & 0xFFu) / 255.0f,
-            af,
-            0.0f, 0.0f, 0.0f, 1.0f,
-            0.0f, 0.0f, 0.0f, 1.0f,
-        };
-    };
-    push_v(x0, y0, z0, rgb0);
-    push_v(x1, y1, z1, rgb1);
-    push_v(x2, y2, z2, rgb2);
-    return true;
-}
-
-bool vgpu_hw_draw_tex_tri(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                          uint32_t z_vram_off, bool z_write,
-                          uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                          int32_t x0, int32_t y0, int32_t z0, uint32_t rgb0, int32_t u0, int32_t v0, int32_t q0,
-                          int32_t x1, int32_t y1, int32_t z1, uint32_t rgb1, int32_t u1, int32_t v1, int32_t q1,
-                          int32_t x2, int32_t y2, int32_t z2, uint32_t rgb2, int32_t u2, int32_t v2, int32_t q2) {
-    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    if (pitch_px != d->base.width) {
-        vgpu_invalidate_tex_vram(d, dst_vram_off);
-        return false;
-    }
-    VirglTexSlot* slot = vgpu_resolve_tex_slot(d, tex_vram_off, tex_w, tex_h);
-    if (!slot) return false;
-    if (d->bound_sview[0] != slot->sview_id) {
-        vgpu_flush_verts(d);
-        emit_bind_sviews(d, slot->sview_id, 0u);
-    }
-    const uint32_t csurf = csurf_for_vram_off(dst_vram_off);
-    const bool use_z = (z_vram_off != 0xFFFFFFFFu) && ((d->state_flags & 1u) != 0u);
-    const bool need_ds = (z_vram_off != 0xFFFFFFFFu) || ((d->state_flags & (1u << 24)) != 0u);
-    uint32_t ds0 = 0u, ds1 = 0u, ds3 = 0u;
-    build_dsa_words(d, use_z, z_write, ds0, ds1, ds3);
-
-    uint32_t want_fs = d->user_fs;
-    if (!want_fs) {
-        if ((d->state_flags & (1u << 22)) != 0u)      want_fs = kObjFsTexAdd;
-        else if ((d->state_flags & (1u << 21)) != 0u) want_fs = kObjFsTexMod2x;
-        else                                          want_fs = kObjFsTex;
-    }
-    if (d->vtx_cnt + 3u > kVboMaxVerts ||
-        (d->vtx_cnt > 0 && (d->batch_cbuf != csurf || d->batch_zbuf != need_ds ||
-                            d->batch_fs != want_fs || d->batch_dsa_s0 != ds0 ||
-                            d->batch_dsa_s1 != ds1 || d->batch_dsa_s3 != ds3))) {
-        vgpu_flush_verts(d);
-    }
-    d->batch_cbuf   = csurf;
-    d->batch_zbuf   = need_ds;
-    d->batch_fs     = want_fs;
-    d->batch_dsa_s0 = ds0;
-    d->batch_dsa_s1 = ds1;
-    d->batch_dsa_s3 = ds3;
-
-    const float inv_w = 2.0f / static_cast<float>(d->base.width),
-                inv_h = 2.0f / static_cast<float>(d->base.height);
-    auto push_v = [&](int32_t x, int32_t y, int32_t z16, uint32_t rgb, int32_t u16, int32_t v16, int32_t q16) {
-        const float w_clip = (q16 > 0) ? (65536.0f / static_cast<float>(q16)) : 1.0f;
-        const float xn = static_cast<float>(x) * inv_w - 1.0f,
-                    yn = static_cast<float>(y) * inv_h - 1.0f,
-                    zn = (z16 < 0) ? 0.0f : ((z16 > 65535) ? 1.0f : (static_cast<float>(z16) / 65535.0f));
-        const uint32_t a8 = (rgb >> 24) & 0xFFu;
-        const float af = (a8 == 0u) ? 1.0f : (static_cast<float>(a8) / 255.0f);
-        d->verts[d->vtx_cnt++] = VirglVertex{
-            xn * w_clip, yn * w_clip, zn * w_clip, w_clip,
-            static_cast<float>((rgb >> 16) & 0xFFu) / 255.0f,
-            static_cast<float>((rgb >> 8) & 0xFFu) / 255.0f,
-            static_cast<float>(rgb & 0xFFu) / 255.0f,
-            af,
-            static_cast<float>(u16) / 65536.0f,
-            static_cast<float>(v16) / 65536.0f,
-            0.0f, 1.0f,
-            0.0f, 0.0f, 0.0f, 1.0f,
-        };
-    };
-    push_v(x0, y0, z0, rgb0, u0, v0, q0);
-    push_v(x1, y1, z1, rgb1, u1, v1, q1);
-    push_v(x2, y2, z2, rgb2, u2, v2, q2);
-    return true;
-}
-
-bool vgpu_hw_draw_dual_tex_tris(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                uint32_t z_vram_off, bool z_write,
-                                uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                uint32_t tex1_flags,
-                                const abi::GpuDualTexVertex3dZ* verts, uint32_t tri_count) {
-    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    if (!verts || tri_count == 0u || pitch_px != d->base.width) {
-        if (pitch_px != d->base.width) vgpu_invalidate_tex_vram(d, dst_vram_off);
-        return false;
-    }
-    VirglTexSlot* s0 = vgpu_resolve_tex_slot(d, tex0_vram_off, tex0_w, tex0_h);
-    VirglTexSlot* s1 = vgpu_resolve_tex_slot(d, tex1_vram_off, tex1_w, tex1_h);
-    if (!s0 || !s1) return false;
-
-    const uint32_t samp0_idx = (((d->state_flags >> 9) & 1u) << 0) |
-                               (((d->state_flags >> 10) & 1u) << 1) |
-                               (((d->state_flags >> 8) & 1u) << 2);
-    const uint32_t samp1_idx = (((tex1_flags >> 4) & 1u) << 0) |
-                               (((tex1_flags >> 5) & 1u) << 1) |
-                               (((tex1_flags >> 3) & 1u) << 2);
-    const uint32_t samp0 = kObjSampBase + samp0_idx;
-    const uint32_t samp1 = kObjSampBase + samp1_idx;
-
-    if (d->bound_sview[0] != s0->sview_id || d->bound_sview[1] != s1->sview_id ||
-        d->bound_samp[0] != samp0 || d->bound_samp[1] != samp1) {
-        vgpu_flush_verts(d);
-        emit_bind_sviews(d, s0->sview_id, s1->sview_id);
-        emit_bind_samps(d, samp0, samp1);
-    }
-
-    uint32_t want_fs = kObjFsDualMod;
-    if ((tex1_flags & (1u << 2)) != 0u)      want_fs = kObjFsDualDecal;
-    else if ((tex1_flags & (1u << 1)) != 0u) want_fs = kObjFsDualAdd;
-    else if ((tex1_flags & (1u << 0)) != 0u) want_fs = kObjFsDualMod2x;
-
-    const uint32_t csurf = csurf_for_vram_off(dst_vram_off);
-    const bool use_z = (z_vram_off != 0xFFFFFFFFu) && ((d->state_flags & 1u) != 0u);
-    const bool need_ds = (z_vram_off != 0xFFFFFFFFu) || ((d->state_flags & (1u << 24)) != 0u);
-    uint32_t ds0 = 0u, ds1 = 0u, ds3 = 0u;
-    build_dsa_words(d, use_z, z_write, ds0, ds1, ds3);
-
-    const float inv_w = 2.0f / static_cast<float>(d->base.width),
-                inv_h = 2.0f / static_cast<float>(d->base.height);
-    for (uint32_t t = 0u; t < tri_count; ++t) {
-        if (d->vtx_cnt + 3u > kVboMaxVerts ||
-            (d->vtx_cnt > 0 && (d->batch_cbuf != csurf || d->batch_zbuf != need_ds ||
-                                d->batch_fs != want_fs || d->batch_dsa_s0 != ds0 ||
-                                d->batch_dsa_s1 != ds1 || d->batch_dsa_s3 != ds3))) {
-            vgpu_flush_verts(d);
-        }
-        d->batch_cbuf   = csurf;
-        d->batch_zbuf   = need_ds;
-        d->batch_fs     = want_fs;
-        d->batch_dsa_s0 = ds0;
-        d->batch_dsa_s1 = ds1;
-        d->batch_dsa_s3 = ds3;
-        for (uint32_t k = 0u; k < 3u; ++k) {
-            const abi::GpuDualTexVertex3dZ& v = verts[t * 3u + k];
-            const float w_clip = (v.q > 0) ? (65536.0f / static_cast<float>(v.q)) : 1.0f;
-            const float xn = static_cast<float>(v.x) * inv_w - 1.0f,
-                        yn = static_cast<float>(v.y) * inv_h - 1.0f,
-                        zn = (v.z < 0) ? 0.0f : ((v.z > 65535) ? 1.0f : (static_cast<float>(v.z) / 65535.0f));
-            const uint32_t a8 = (v.rgb >> 24) & 0xFFu;
-            const float af = (a8 == 0u) ? 1.0f : (static_cast<float>(a8) / 255.0f);
-            d->verts[d->vtx_cnt++] = VirglVertex{
-                xn * w_clip, yn * w_clip, zn * w_clip, w_clip,
-                static_cast<float>((v.rgb >> 16) & 0xFFu) / 255.0f,
-                static_cast<float>((v.rgb >> 8) & 0xFFu) / 255.0f,
-                static_cast<float>(v.rgb & 0xFFu) / 255.0f,
-                af,
-                static_cast<float>(v.u0) / 65536.0f,
-                static_cast<float>(v.v0) / 65536.0f,
-                static_cast<float>(v.u1) / 65536.0f,
-                static_cast<float>(v.v1) / 65536.0f,
-                0.0f, 0.0f, 0.0f, 1.0f,
-            };
-        }
-    }
-    return true;
-}
-
-bool vgpu_hw_draw_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                             uint32_t z_vram_off, bool z_write,
-                             uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h,
-                             const abi::GpuWarpVtx1F* verts, uint32_t tri_count) {
-    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    if (!verts || tri_count == 0u || pitch_px != d->base.width) {
-        if (pitch_px != d->base.width) vgpu_invalidate_tex_vram(d, dst_vram_off);
-        return false;
-    }
-    VirglTexSlot* slot = vgpu_resolve_tex_slot(d, tex_vram_off, tex_w, tex_h);
-    if (!slot) return false;
-    if (d->bound_sview[0] != slot->sview_id) {
-        vgpu_flush_verts(d);
-        emit_bind_sviews(d, slot->sview_id, 0u);
-    }
-    const uint32_t csurf = csurf_for_vram_off(dst_vram_off);
-    const bool use_z = (z_vram_off != 0xFFFFFFFFu) && ((d->state_flags & 1u) != 0u);
-    const bool need_ds = (z_vram_off != 0xFFFFFFFFu) || ((d->state_flags & (1u << 24)) != 0u);
-    uint32_t ds0 = 0u, ds1 = 0u, ds3 = 0u;
-    build_dsa_words(d, use_z, z_write, ds0, ds1, ds3);
-
-    uint32_t want_fs = d->user_fs;
-    if (!want_fs) {
-        if (d->fog_enabled) {
-            if ((d->state_flags & (1u << 22)) != 0u)      want_fs = kObjFsTexAddFog;
-            else if ((d->state_flags & (1u << 21)) != 0u) want_fs = kObjFsTexMod2xFog;
-            else                                          want_fs = kObjFsTexFog;
-        } else {
-            if ((d->state_flags & (1u << 22)) != 0u)      want_fs = kObjFsTexAdd;
-            else if ((d->state_flags & (1u << 21)) != 0u) want_fs = kObjFsTexMod2x;
-            else                                          want_fs = kObjFsTex;
-        }
-    }
-
-    const float inv_w = 2.0f / static_cast<float>(d->base.width),
-                inv_h = 2.0f / static_cast<float>(d->base.height);
-    for (uint32_t t = 0u; t < tri_count; ++t) {
-        if (d->vtx_cnt + 3u > kVboMaxVerts ||
-            (d->vtx_cnt > 0 && (d->batch_cbuf != csurf || d->batch_zbuf != need_ds ||
-                                d->batch_fs != want_fs || d->batch_dsa_s0 != ds0 ||
-                                d->batch_dsa_s1 != ds1 || d->batch_dsa_s3 != ds3))) {
-            vgpu_flush_verts(d);
-        }
-        d->batch_cbuf   = csurf;
-        d->batch_zbuf   = need_ds;
-        d->batch_fs     = want_fs;
-        d->batch_dsa_s0 = ds0;
-        d->batch_dsa_s1 = ds1;
-        d->batch_dsa_s3 = ds3;
-        for (uint32_t k = 0u; k < 3u; ++k) {
-            const abi::GpuWarpVtx1F& v = verts[t * 3u + k];
-            const float w_clip = (v.rhw > 0.0f) ? (1.0f / v.rhw) : 1.0f;
-            const float xn = v.x * inv_w - 1.0f,
-                        yn = v.y * inv_h - 1.0f,
-                        zn = (v.z < 0.0f) ? 0.0f : ((v.z > 1.0f) ? 1.0f : v.z);
-            d->verts[d->vtx_cnt++] = VirglVertex{
-                xn * w_clip, yn * w_clip, zn * w_clip, w_clip,
-                static_cast<float>((v.color >> 16) & 0xFFu) / 255.0f,
-                static_cast<float>((v.color >> 8) & 0xFFu) / 255.0f,
-                static_cast<float>(v.color & 0xFFu) / 255.0f,
-                static_cast<float>((v.color >> 24) & 0xFFu) / 255.0f,
-                v.u0, v.v0, 0.0f, 1.0f,
-                static_cast<float>((v.specular >> 16) & 0xFFu) / 255.0f,
-                static_cast<float>((v.specular >> 8) & 0xFFu) / 255.0f,
-                static_cast<float>(v.specular & 0xFFu) / 255.0f,
-                static_cast<float>((v.specular >> 24) & 0xFFu) / 255.0f,
-            };
-        }
-    }
-    return true;
-}
-
-bool vgpu_hw_draw_dual_tex_tris_f(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
-                                  uint32_t z_vram_off, bool z_write,
-                                  uint32_t tex0_vram_off, uint32_t tex0_w, uint32_t tex0_h,
-                                  uint32_t tex1_vram_off, uint32_t tex1_w, uint32_t tex1_h,
-                                  uint32_t tex1_flags,
-                                  const abi::GpuWarpVtx2F* verts, uint32_t tri_count) {
-    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    if (!verts || tri_count == 0u || pitch_px != d->base.width) {
-        if (pitch_px != d->base.width) vgpu_invalidate_tex_vram(d, dst_vram_off);
-        return false;
-    }
-    VirglTexSlot* s0 = vgpu_resolve_tex_slot(d, tex0_vram_off, tex0_w, tex0_h);
-    VirglTexSlot* s1 = vgpu_resolve_tex_slot(d, tex1_vram_off, tex1_w, tex1_h);
-    if (!s0 || !s1) return false;
-
-    const uint32_t samp0_idx = (((d->state_flags >> 9) & 1u) << 0) |
-                               (((d->state_flags >> 10) & 1u) << 1) |
-                               (((d->state_flags >> 8) & 1u) << 2);
-    const uint32_t samp1_idx = (((tex1_flags >> 4) & 1u) << 0) |
-                               (((tex1_flags >> 5) & 1u) << 1) |
-                               (((tex1_flags >> 3) & 1u) << 2);
-    const uint32_t samp0 = kObjSampBase + samp0_idx;
-    const uint32_t samp1 = kObjSampBase + samp1_idx;
-
-    if (d->bound_sview[0] != s0->sview_id || d->bound_sview[1] != s1->sview_id ||
-        d->bound_samp[0] != samp0 || d->bound_samp[1] != samp1) {
-        vgpu_flush_verts(d);
-        emit_bind_sviews(d, s0->sview_id, s1->sview_id);
-        emit_bind_samps(d, samp0, samp1);
-    }
-
-    uint32_t want_fs = d->fog_enabled ? kObjFsDualModFog : kObjFsDualMod;
-    if ((tex1_flags & (1u << 2)) != 0u)      want_fs = d->fog_enabled ? kObjFsDualDecalFog : kObjFsDualDecal;
-    else if ((tex1_flags & (1u << 1)) != 0u) want_fs = d->fog_enabled ? kObjFsDualAddFog   : kObjFsDualAdd;
-    else if ((tex1_flags & (1u << 0)) != 0u) want_fs = d->fog_enabled ? kObjFsDualMod2xFog : kObjFsDualMod2x;
-
-    const uint32_t csurf = csurf_for_vram_off(dst_vram_off);
-    const bool use_z = (z_vram_off != 0xFFFFFFFFu) && ((d->state_flags & 1u) != 0u);
-    const bool need_ds = (z_vram_off != 0xFFFFFFFFu) || ((d->state_flags & (1u << 24)) != 0u);
-    uint32_t ds0 = 0u, ds1 = 0u, ds3 = 0u;
-    build_dsa_words(d, use_z, z_write, ds0, ds1, ds3);
-
-    const float inv_w = 2.0f / static_cast<float>(d->base.width),
-                inv_h = 2.0f / static_cast<float>(d->base.height);
-    for (uint32_t t = 0u; t < tri_count; ++t) {
-        if (d->vtx_cnt + 3u > kVboMaxVerts ||
-            (d->vtx_cnt > 0 && (d->batch_cbuf != csurf || d->batch_zbuf != need_ds ||
-                                d->batch_fs != want_fs || d->batch_dsa_s0 != ds0 ||
-                                d->batch_dsa_s1 != ds1 || d->batch_dsa_s3 != ds3))) {
-            vgpu_flush_verts(d);
-        }
-        d->batch_cbuf   = csurf;
-        d->batch_zbuf   = need_ds;
-        d->batch_fs     = want_fs;
-        d->batch_dsa_s0 = ds0;
-        d->batch_dsa_s1 = ds1;
-        d->batch_dsa_s3 = ds3;
-        for (uint32_t k = 0u; k < 3u; ++k) {
-            const abi::GpuWarpVtx2F& v = verts[t * 3u + k];
-            const float w_clip = (v.rhw > 0.0f) ? (1.0f / v.rhw) : 1.0f;
-            const float xn = v.x * inv_w - 1.0f,
-                        yn = v.y * inv_h - 1.0f,
-                        zn = (v.z < 0.0f) ? 0.0f : ((v.z > 1.0f) ? 1.0f : v.z);
-            d->verts[d->vtx_cnt++] = VirglVertex{
-                xn * w_clip, yn * w_clip, zn * w_clip, w_clip,
-                static_cast<float>((v.color >> 16) & 0xFFu) / 255.0f,
-                static_cast<float>((v.color >> 8) & 0xFFu) / 255.0f,
-                static_cast<float>(v.color & 0xFFu) / 255.0f,
-                static_cast<float>((v.color >> 24) & 0xFFu) / 255.0f,
-                v.u0, v.v0, v.u1, v.v1,
-                static_cast<float>((v.specular >> 16) & 0xFFu) / 255.0f,
-                static_cast<float>((v.specular >> 8) & 0xFFu) / 255.0f,
-                static_cast<float>(v.specular & 0xFFu) / 255.0f,
-                static_cast<float>((v.specular >> 24) & 0xFFu) / 255.0f,
-            };
-        }
-    }
-    return true;
-}
-
-void vgpu_hw_set_fog(FbDev* self, bool enabled, uint32_t rgb) {
-    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    rgb &= 0x00FFFFFFu;
-    if (d->fog_enabled == enabled && d->fog_rgb == rgb) return;
-    vgpu_flush_verts(d);
-    d->fog_enabled  = enabled;
-    d->fog_rgb      = rgb;
-    d->fog_cb_dirty = true;
-}
-
-void vgpu_hw_set_alpha_func(FbDev* self, uint32_t func, uint8_t ref8) {
-    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    vgpu_flush_verts(d);
-    d->alpha_func = func & 7u;
-    d->alpha_ref  = ref8;
-}
-
-void vgpu_hw_set_stencil(FbDev* self, uint32_t func, uint8_t ref, uint8_t mask, uint8_t writemask,
-                         uint32_t sfail, uint32_t zfail, uint32_t zpass) {
-    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    vgpu_flush_verts(d);
-    d->stencil_func  = func & 7u;
-    d->stencil_ref   = ref;
-    d->stencil_mask  = mask;
-    d->stencil_wmask = writemask;
-    d->stencil_sfail = sfail;
-    d->stencil_zfail = zfail;
-    d->stencil_zpass = zpass;
-    cb_reserve(d, 2u);
-    cb_push(d, virgl_cmd0(kVirglCcmdSetStencilRef, 0u, 1u));
-    cb_push(d, static_cast<uint32_t>(ref) | (static_cast<uint32_t>(ref) << 8));
-}
-
-void vgpu_hw_set_3d_state(FbDev* self, uint32_t state_flags,
-                          uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh) {
-    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    vgpu_flush_verts(d);
-    vgpu_restore_legacy_state(d);
-    d->state_flags = state_flags;
-    if ((state_flags & (1u << 15)) != 0u)      d->depth_func = 7u; // ALWAYS
-    else if ((state_flags & (1u << 16)) != 0u) d->depth_func = 6u; // GEQUAL
-    else if ((state_flags & (1u << 17)) != 0u) d->depth_func = 4u; // GREATER
-    else if ((state_flags & (1u << 18)) != 0u) d->depth_func = 2u; // EQUAL
-    else if ((state_flags & (1u << 19)) != 0u) d->depth_func = 5u; // NOTEQUAL
-    else if ((state_flags & (1u << 5)) != 0u)  d->depth_func = 3u; // LEQUAL
-    else                                       d->depth_func = 1u; // LESS
-
-    uint32_t want_blend = kObjBlend;
-    if ((state_flags & (1u << 26)) != 0u) { // k3dStateNoColorWrite
-        want_blend = kObjBlendNoColor;
-    } else if ((state_flags & 4u) != 0u) {
-        if ((state_flags & (1u << 25)) != 0u)      want_blend = kObjBlendMul2x;
-        else if ((state_flags & 128u) != 0u)       want_blend = kObjBlendMul;
-        else if ((state_flags & 8u) != 0u)         want_blend = kObjBlendAdd;
-        else                                       want_blend = kObjBlendAlpha;
-    }
-    if (d->bound_blend != want_blend) {
-        cb_reserve(d, 2u);
-        cb_push(d, virgl_cmd0(kVirglCcmdBindObject, kVirglObjBlend, 1u));
-        cb_push(d, want_blend);
-        d->bound_blend = want_blend;
-    }
-
-    const uint32_t samp0_idx = (((state_flags >> 9) & 1u) << 0) |
-                               (((state_flags >> 10) & 1u) << 1) |
-                               (((state_flags >> 8) & 1u) << 2);
-    const uint32_t samp0 = kObjSampBase + samp0_idx;
-    emit_bind_samps(d, samp0, d->bound_samp[1] ? d->bound_samp[1] : kObjSampBase);
-
-    const bool sc_en = ((state_flags & 16u) != 0u);
-    const uint32_t want_rs = sc_en ? kObjRsScissor : kObjRs;
-    if (d->bound_rs != want_rs) {
-        cb_reserve(d, 2u);
-        cb_push(d, virgl_cmd0(kVirglCcmdBindObject, kVirglObjRasterizer, 1u));
-        cb_push(d, want_rs);
-        d->bound_rs = want_rs;
-    }
-    if (sc_en) {
-        const uint32_t x0 = (sx < d->base.width) ? sx : d->base.width;
-        const uint32_t y0 = (sy < d->base.height) ? sy : d->base.height;
-        const uint32_t x1 = (sx + sw <= d->base.width) ? (sx + sw) : d->base.width;
-        const uint32_t y1 = (sy + sh <= d->base.height) ? (sy + sh) : d->base.height;
-        // Viewport has negative Y scale for Y_0_TOP, so flip scissor Y into window space.
-        const uint32_t fy0 = d->base.height - y1;
-        const uint32_t fy1 = d->base.height - y0;
-        cb_reserve(d, 4u);
-        cb_push(d, virgl_cmd0(kVirglCcmdSetScissorState, 0u, 3u));
-        cb_push(d, 0u);
-        cb_push(d, (x0 & 0xFFFFu) | ((fy0 & 0xFFFFu) << 16));
-        cb_push(d, (x1 & 0xFFFFu) | ((fy1 & 0xFFFFu) << 16));
-    }
-}
-
-bool vgpu_hw_create_shader(FbDev* self, uint32_t shader_id, uint32_t stage,
-                           const char* tgsi, size_t len) {
-    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    if (!tgsi || len == 0u || len >= 1024u || shader_id == 0u || shader_id > kMaxUserShaders) return false;
-    vgpu_flush_verts(d);
-    const uint32_t slot = shader_id - 1u;
-    const uint32_t handle = kObjUserShaderBase + slot;
-    if (d->user_shader_created[slot]) {
-        cb_reserve(d, 2u);
-        cb_push(d, virgl_cmd0(kVirglCcmdDestroyObject, kVirglObjShader, 1u));
-        cb_push(d, handle);
-        d->user_shader_created[slot] = false;
-    }
-    char zbuf[1024];
-    for (size_t i = 0u; i < len; ++i) zbuf[i] = tgsi[i];
-    zbuf[len] = '\0';
-    const uint32_t ptype = (stage == 0u) ? kPipeShaderVertex : kPipeShaderFrag;
-    emit_create_shader(d, handle, ptype, zbuf);
-    if (!vgpu_submit_cb(d)) return false;
-    d->user_shader_created[slot] = true;
-    return true;
-}
-
-bool vgpu_hw_bind_shader(FbDev* self, uint32_t stage, uint32_t shader_id) {
-    auto* d = reinterpret_cast<VirtioGpuDev*>(self);
-    vgpu_flush_verts(d);
-    if (stage == 1u) {
-        if (shader_id == 0u) {
-            d->user_fs = 0u;
-        } else if (shader_id <= kMaxUserShaders && d->user_shader_created[shader_id - 1u]) {
-            d->user_fs = kObjUserShaderBase + (shader_id - 1u);
-        } else {
-            return false;
-        }
-    }
     return true;
 }
 
@@ -912,47 +334,31 @@ bool vgpu_init_virgl_pipeline(VirtioGpuDev* d) {
     create_surf(kSurfBack,  kResBack,  kVirglFmtB8G8R8X8Unorm);
     create_surf(kSurfDepth, kResDepth, kVirglFmtZ24S8Unorm);
 
-    // 4. Blend states: opaque, no-color-write, alpha, additive, mul, mul2x.
-    auto create_blend = [&](uint32_t handle, uint32_t s2_0) {
-        cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjBlend, 11u));
-        cb_push(d, handle);
-        cb_push(d, 0u); // S0
-        cb_push(d, 0u); // S1
-        cb_push(d, s2_0);
-        for (uint32_t i = 1; i < 8u; ++i) cb_push(d, 0u);
-    };
-    create_blend(kObjBlend,        0xFu << 27);
-    create_blend(kObjBlendNoColor, 0u); // colormask=0 (glColorMask(FALSE,...))
-    create_blend(kObjBlendAlpha,   1u | (3u << 4) | (0x13u << 9) | (1u << 17) | (0x13u << 22) | (0xFu << 27));
-    create_blend(kObjBlendAdd,     1u | (1u << 4) | (1u << 9)    | (1u << 17) | (1u << 22)    | (0xFu << 27));
-    // Multiplicative blend: SRC=PIPE_BLENDFACTOR_DST_COLOR(5), DST=PIPE_BLENDFACTOR_ZERO(0x11)
-    create_blend(kObjBlendMul,     1u | (5u << 4) | (0x11u << 9) | (1u << 17) | (0x11u << 22) | (0xFu << 27));
-    // 2x overbright multiply: SRC=DST_COLOR(5), DST=SRC_COLOR(2) -> 2 * src * dst
-    create_blend(kObjBlendMul2x,   1u | (5u << 4) | (2u << 9)    | (1u << 17) | (0x11u << 22) | (0xFu << 27));
+    // 4. Opaque blend state.
+    cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjBlend, 11u));
+    cb_push(d, kObjBlend);
+    cb_push(d, 0u); // S0
+    cb_push(d, 0u); // S1
+    cb_push(d, 0xFu << 27);
+    for (uint32_t i = 1; i < 8u; ++i) cb_push(d, 0u);
     cb_push(d, virgl_cmd0(kVirglCcmdBindObject, kVirglObjBlend, 1u));
     cb_push(d, kObjBlend);
-    d->bound_blend = kObjBlend;
 
-    // 5. Rasterizer states: normal and scissor-enabled (bit 14 = VIRGL_OBJ_RS_S0_SCISSOR).
-    auto create_rs = [&](uint32_t handle, bool scissor) {
-        cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjRasterizer, 9u));
-        cb_push(d, handle);
-        cb_push(d, (1u << 1) | (1u << 2) | (scissor ? (1u << 14) : 0u) | (1u << 29) | (1u << 30));
-        cb_push(d, f32_bits(1.0f)); // point_size
-        cb_push(d, 0u);             // sprite_coord_enable
-        cb_push(d, 0u);             // S3
-        cb_push(d, f32_bits(1.0f)); // line_width
-        cb_push(d, 0u);             // offset_units
-        cb_push(d, 0u);             // offset_scale
-        cb_push(d, 0u);             // offset_clamp
-    };
-    create_rs(kObjRs, false);
-    create_rs(kObjRsScissor, true);
+    // 5. Rasterizer state.
+    cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjRasterizer, 9u));
+    cb_push(d, kObjRs);
+    cb_push(d, (1u << 1) | (1u << 2) | (1u << 29) | (1u << 30));
+    cb_push(d, f32_bits(1.0f)); // point_size
+    cb_push(d, 0u);             // sprite_coord_enable
+    cb_push(d, 0u);             // S3
+    cb_push(d, f32_bits(1.0f)); // line_width
+    cb_push(d, 0u);             // offset_units
+    cb_push(d, 0u);             // offset_scale
+    cb_push(d, 0u);             // offset_clamp
     cb_push(d, virgl_cmd0(kVirglCcmdBindObject, kVirglObjRasterizer, 1u));
     cb_push(d, kObjRs);
-    d->bound_rs = kObjRs;
 
-    // 6. Default NoZ/NoAlpha/NoStencil DSA state (dynamic DSA handles depth/alpha/stencil).
+    // 6. NoZ/NoAlpha/NoStencil DSA state.
     cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjDsa, 5u));
     cb_push(d, kObjDsaNoZ);
     cb_push(d, 0u);
@@ -991,26 +397,9 @@ bool vgpu_init_virgl_pipeline(VirtioGpuDev* d) {
     cb_push(d, f32_bits(static_cast<float>(H) * 0.5f));
     cb_push(d, f32_bits(0.0f));
 
-    // 10. 8 Sampler states: (clampU | clampV<<1 | linear<<2), bound to FS slots 0 & 1.
-    for (uint32_t idx = 0u; idx < 8u; ++idx) {
-        const uint32_t ws  = (idx & 1u) ? 2u : 0u; // CLAMP_TO_EDGE=2, REPEAT=0
-        const uint32_t wt  = (idx & 2u) ? 2u : 0u;
-        const uint32_t flt = (idx & 4u) ? 1u : 0u; // LINEAR=1, NEAREST=0
-        const uint32_t s0  = (ws << 0) | (wt << 3) | (0u << 6) |
-                             (flt << 9) | (2u << 11) | (flt << 13); // mip=NONE(2)
-        cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjSamplerState, 9u));
-        cb_push(d, kObjSampBase + idx);
-        cb_push(d, s0);
-        cb_push(d, 0u); // lod_bias
-        cb_push(d, 0u); // min_lod
-        cb_push(d, 0u); // max_lod
-        for (uint32_t i = 0; i < 4u; ++i) cb_push(d, 0u); // border_color
-    }
-    emit_bind_samps(d, kObjSampBase, kObjSampBase);
-
     if (!vgpu_submit_cb(d)) return false;
 
-    // 11. Compile & bind TGSI shaders (shared IR + fixed-function texenv/dual-tex variants).
+    // 10. Compile & bind the TGSI shaders of the 2D fills.
     auto compile_and_emit = [&](uint32_t handle, gpu::core::ir::ShaderStage stage,
                                 const gpu::core::FixedFuncKey& key) -> bool {
         gpu::core::ir::IrModule mod{};
@@ -1026,11 +415,7 @@ bool vgpu_init_virgl_pipeline(VirtioGpuDev* d) {
     };
 
     const gpu::core::FixedFuncKey kFsGouraudKey{true, false, false, true};
-    const gpu::core::FixedFuncKey kFsTexKey{true, true, true, true};
-    if (!compile_and_emit(kObjFsGouraud, gpu::core::ir::ShaderStage::kFragment, kFsGouraudKey) ||
-        !compile_and_emit(kObjFsTex,     gpu::core::ir::ShaderStage::kFragment, kFsTexKey)) {
-        return false;
-    }
+    if (!compile_and_emit(kObjFsGouraud, gpu::core::ir::ShaderStage::kFragment, kFsGouraudKey)) return false;
     emit_create_shader(d, kObjVs, kPipeShaderVertex,
         "VERT\n"
         "DCL IN[0]\n"
@@ -1046,203 +431,6 @@ bool vgpu_init_virgl_pipeline(VirtioGpuDev* d) {
         "MOV OUT[2], IN[2]\n"
         "MOV OUT[3], IN[3]\n"
         "END\n");
-    emit_create_shader(d, kObjFsTexAdd, kPipeShaderFrag,
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL IN[1], GENERIC[0], PERSPECTIVE\n"
-        "DCL OUT[0], COLOR\n"
-        "DCL SAMP[0]\n"
-        "DCL TEMP[0]\n"
-        "TEX TEMP[0], IN[1], SAMP[0], 2D\n"
-        "ADD TEMP[0].xyz, TEMP[0], IN[0]\n"
-        "MUL TEMP[0].w, TEMP[0], IN[0]\n"
-        "MOV OUT[0], TEMP[0]\n"
-        "END\n");
-    emit_create_shader(d, kObjFsTexMod2x, kPipeShaderFrag,
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL IN[1], GENERIC[0], PERSPECTIVE\n"
-        "DCL OUT[0], COLOR\n"
-        "DCL SAMP[0]\n"
-        "DCL TEMP[0]\n"
-        "IMM[0] FLT32 {2.0, 2.0, 2.0, 1.0}\n"
-        "TEX TEMP[0], IN[1], SAMP[0], 2D\n"
-        "MUL TEMP[0], TEMP[0], IN[0]\n"
-        "MUL OUT[0], TEMP[0], IMM[0]\n"
-        "END\n");
-    emit_create_shader(d, kObjFsDualMod, kPipeShaderFrag,
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL IN[1], GENERIC[0], PERSPECTIVE\n"
-        "DCL OUT[0], COLOR\n"
-        "DCL SAMP[0]\n"
-        "DCL SAMP[1]\n"
-        "DCL TEMP[0..1]\n"
-        "TEX TEMP[0], IN[1].xyyy, SAMP[0], 2D\n"
-        "MUL TEMP[0], TEMP[0], IN[0]\n"
-        "TEX TEMP[1], IN[1].zwww, SAMP[1], 2D\n"
-        "MUL OUT[0], TEMP[0], TEMP[1]\n"
-        "END\n");
-    emit_create_shader(d, kObjFsDualMod2x, kPipeShaderFrag,
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL IN[1], GENERIC[0], PERSPECTIVE\n"
-        "DCL OUT[0], COLOR\n"
-        "DCL SAMP[0]\n"
-        "DCL SAMP[1]\n"
-        "DCL TEMP[0..1]\n"
-        "IMM[0] FLT32 {2.0, 2.0, 2.0, 1.0}\n"
-        "TEX TEMP[0], IN[1].xyyy, SAMP[0], 2D\n"
-        "MUL TEMP[0], TEMP[0], IN[0]\n"
-        "TEX TEMP[1], IN[1].zwww, SAMP[1], 2D\n"
-        "MUL TEMP[0], TEMP[0], TEMP[1]\n"
-        "MUL OUT[0], TEMP[0], IMM[0]\n"
-        "END\n");
-    emit_create_shader(d, kObjFsDualAdd, kPipeShaderFrag,
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL IN[1], GENERIC[0], PERSPECTIVE\n"
-        "DCL OUT[0], COLOR\n"
-        "DCL SAMP[0]\n"
-        "DCL SAMP[1]\n"
-        "DCL TEMP[0..1]\n"
-        "TEX TEMP[0], IN[1].xyyy, SAMP[0], 2D\n"
-        "MUL TEMP[0], TEMP[0], IN[0]\n"
-        "TEX TEMP[1], IN[1].zwww, SAMP[1], 2D\n"
-        "ADD TEMP[0].xyz, TEMP[0], TEMP[1]\n"
-        "MUL TEMP[0].w, TEMP[0], TEMP[1]\n"
-        "MOV OUT[0], TEMP[0]\n"
-        "END\n");
-    emit_create_shader(d, kObjFsDualDecal, kPipeShaderFrag,
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL IN[1], GENERIC[0], PERSPECTIVE\n"
-        "DCL OUT[0], COLOR\n"
-        "DCL SAMP[0]\n"
-        "DCL SAMP[1]\n"
-        "DCL TEMP[0..1]\n"
-        "TEX TEMP[0], IN[1].xyyy, SAMP[0], 2D\n"
-        "MUL TEMP[0], TEMP[0], IN[0]\n"
-        "TEX TEMP[1], IN[1].zwww, SAMP[1], 2D\n"
-        "LRP TEMP[0].xyz, TEMP[1].wwww, TEMP[1], TEMP[0]\n"
-        "MOV OUT[0], TEMP[0]\n"
-        "END\n");
-    emit_create_shader(d, kObjFsTexFog, kPipeShaderFrag,
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL IN[1], GENERIC[0], PERSPECTIVE\n"
-        "DCL IN[2], GENERIC[1], PERSPECTIVE\n"
-        "DCL OUT[0], COLOR\n"
-        "DCL SAMP[0]\n"
-        "DCL CONST[0][0]\n"
-        "DCL TEMP[0]\n"
-        "TEX TEMP[0], IN[1], SAMP[0], 2D\n"
-        "MUL TEMP[0], TEMP[0], IN[0]\n"
-        "LRP TEMP[0].xyz, IN[2].wwww, TEMP[0], CONST[0][0]\n"
-        "MOV OUT[0], TEMP[0]\n"
-        "END\n");
-    emit_create_shader(d, kObjFsTexAddFog, kPipeShaderFrag,
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL IN[1], GENERIC[0], PERSPECTIVE\n"
-        "DCL IN[2], GENERIC[1], PERSPECTIVE\n"
-        "DCL OUT[0], COLOR\n"
-        "DCL SAMP[0]\n"
-        "DCL CONST[0][0]\n"
-        "DCL TEMP[0]\n"
-        "TEX TEMP[0], IN[1], SAMP[0], 2D\n"
-        "ADD TEMP[0].xyz, TEMP[0], IN[0]\n"
-        "MUL TEMP[0].w, TEMP[0], IN[0]\n"
-        "LRP TEMP[0].xyz, IN[2].wwww, TEMP[0], CONST[0][0]\n"
-        "MOV OUT[0], TEMP[0]\n"
-        "END\n");
-    emit_create_shader(d, kObjFsTexMod2xFog, kPipeShaderFrag,
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL IN[1], GENERIC[0], PERSPECTIVE\n"
-        "DCL IN[2], GENERIC[1], PERSPECTIVE\n"
-        "DCL OUT[0], COLOR\n"
-        "DCL SAMP[0]\n"
-        "DCL CONST[0][0]\n"
-        "DCL TEMP[0]\n"
-        "IMM[0] FLT32 {2.0, 2.0, 2.0, 1.0}\n"
-        "TEX TEMP[0], IN[1], SAMP[0], 2D\n"
-        "MUL TEMP[0], TEMP[0], IN[0]\n"
-        "MUL TEMP[0], TEMP[0], IMM[0]\n"
-        "LRP TEMP[0].xyz, IN[2].wwww, TEMP[0], CONST[0][0]\n"
-        "MOV OUT[0], TEMP[0]\n"
-        "END\n");
-    emit_create_shader(d, kObjFsDualModFog, kPipeShaderFrag,
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL IN[1], GENERIC[0], PERSPECTIVE\n"
-        "DCL IN[2], GENERIC[1], PERSPECTIVE\n"
-        "DCL OUT[0], COLOR\n"
-        "DCL SAMP[0]\n"
-        "DCL SAMP[1]\n"
-        "DCL CONST[0][0]\n"
-        "DCL TEMP[0..1]\n"
-        "TEX TEMP[0], IN[1].xyyy, SAMP[0], 2D\n"
-        "MUL TEMP[0], TEMP[0], IN[0]\n"
-        "TEX TEMP[1], IN[1].zwww, SAMP[1], 2D\n"
-        "MUL TEMP[0], TEMP[0], TEMP[1]\n"
-        "LRP TEMP[0].xyz, IN[2].wwww, TEMP[0], CONST[0][0]\n"
-        "MOV OUT[0], TEMP[0]\n"
-        "END\n");
-    emit_create_shader(d, kObjFsDualMod2xFog, kPipeShaderFrag,
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL IN[1], GENERIC[0], PERSPECTIVE\n"
-        "DCL IN[2], GENERIC[1], PERSPECTIVE\n"
-        "DCL OUT[0], COLOR\n"
-        "DCL SAMP[0]\n"
-        "DCL SAMP[1]\n"
-        "DCL CONST[0][0]\n"
-        "DCL TEMP[0..1]\n"
-        "IMM[0] FLT32 {2.0, 2.0, 2.0, 1.0}\n"
-        "TEX TEMP[0], IN[1].xyyy, SAMP[0], 2D\n"
-        "MUL TEMP[0], TEMP[0], IN[0]\n"
-        "TEX TEMP[1], IN[1].zwww, SAMP[1], 2D\n"
-        "MUL TEMP[0], TEMP[0], TEMP[1]\n"
-        "MUL TEMP[0], TEMP[0], IMM[0]\n"
-        "LRP TEMP[0].xyz, IN[2].wwww, TEMP[0], CONST[0][0]\n"
-        "MOV OUT[0], TEMP[0]\n"
-        "END\n");
-    emit_create_shader(d, kObjFsDualAddFog, kPipeShaderFrag,
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL IN[1], GENERIC[0], PERSPECTIVE\n"
-        "DCL IN[2], GENERIC[1], PERSPECTIVE\n"
-        "DCL OUT[0], COLOR\n"
-        "DCL SAMP[0]\n"
-        "DCL SAMP[1]\n"
-        "DCL CONST[0][0]\n"
-        "DCL TEMP[0..1]\n"
-        "TEX TEMP[0], IN[1].xyyy, SAMP[0], 2D\n"
-        "MUL TEMP[0], TEMP[0], IN[0]\n"
-        "TEX TEMP[1], IN[1].zwww, SAMP[1], 2D\n"
-        "ADD TEMP[0].xyz, TEMP[0], TEMP[1]\n"
-        "MUL TEMP[0].w, TEMP[0], TEMP[1]\n"
-        "LRP TEMP[0].xyz, IN[2].wwww, TEMP[0], CONST[0][0]\n"
-        "MOV OUT[0], TEMP[0]\n"
-        "END\n");
-    emit_create_shader(d, kObjFsDualDecalFog, kPipeShaderFrag,
-        "FRAG\n"
-        "DCL IN[0], COLOR, COLOR\n"
-        "DCL IN[1], GENERIC[0], PERSPECTIVE\n"
-        "DCL IN[2], GENERIC[1], PERSPECTIVE\n"
-        "DCL OUT[0], COLOR\n"
-        "DCL SAMP[0]\n"
-        "DCL SAMP[1]\n"
-        "DCL CONST[0][0]\n"
-        "DCL TEMP[0..1]\n"
-        "TEX TEMP[0], IN[1].xyyy, SAMP[0], 2D\n"
-        "MUL TEMP[0], TEMP[0], IN[0]\n"
-        "TEX TEMP[1], IN[1].zwww, SAMP[1], 2D\n"
-        "LRP TEMP[0].xyz, TEMP[1].wwww, TEMP[1], TEMP[0]\n"
-        "LRP TEMP[0].xyz, IN[2].wwww, TEMP[0], CONST[0][0]\n"
-        "MOV OUT[0], TEMP[0]\n"
-        "END\n");
     cb_push(d, virgl_cmd0(kVirglCcmdBindShader, 0u, 2u));
     cb_push(d, kObjVs);
     cb_push(d, kPipeShaderVertex);
@@ -1251,7 +439,7 @@ bool vgpu_init_virgl_pipeline(VirtioGpuDev* d) {
 
     if (!vgpu_submit_cb(d)) return false;
 
-    // 12. Bind initial front scanout.
+    // 11. Bind initial front scanout.
     return vgpu_hw_set_scanout(&d->base, 0u, false);
 }
 

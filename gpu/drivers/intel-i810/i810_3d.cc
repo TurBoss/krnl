@@ -477,7 +477,6 @@ void init_pipe(FbDev& b) {
     b.pipe_tex_size = pipe_tex_size, b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read;
     b.pipe_zs_size = pipe_zs_size, b.pipe_zs_align = pipe_zs_align, b.pipe_tex_align = pipe_tex_align;
     b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = draw_tris;
-    b.hw_dual_tex = true;
     // DR4 and the vertices: the Mesa driver only sent positions inside the drawing rectangle, no guard band is known
     b.tnl_coord_min = 0.0f, b.tnl_coord_max = static_cast<float>(kMaxTarget);
 }

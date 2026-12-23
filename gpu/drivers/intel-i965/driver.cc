@@ -3,7 +3,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "i965_internal.h"
-#include "drivers/common/legacy_3d.h"
 
 namespace fb::i965 {
 
@@ -22,39 +21,68 @@ uint32_t i965_gtt_count_valid_pages(const I965Dev* d, uint32_t max_pages) {
     return valid;
 }
 
-uint32_t map_cmp_func(uint32_t f) {
-    switch (f) {
-        case 0u: return kCmpNever;
-        case 1u: return kCmpLess;
-        case 2u: return kCmpEqual;
-        case 3u: return kCmpLEqual;
-        case 4u: return kCmpGreater;
-        case 5u: return kCmpNotEqual;
-        case 6u: return kCmpGEqual;
-        default: return kCmpAlways;
+const char* i965_chip_name(uint16_t dev_id, I965Gen* out_gen) {
+    switch (dev_id) {
+        case abi::kPciDevIntelI946GZ:
+        case abi::kPciDevIntelQ965:
+            *out_gen = I965Gen::kGen4;
+            return "intel-gma3000";
+        case abi::kPciDevIntelG35:
+            *out_gen = I965Gen::kGen4;
+            return "intel-x3500";
+        case abi::kPciDevIntelG965:
+            *out_gen = I965Gen::kGen4;
+            return "intel-x3000";
+        case abi::kPciDevIntelGM965:
+        case abi::kPciDevIntelGME965:
+            *out_gen = I965Gen::kGen4;
+            return "intel-x3100";
+        case abi::kPciDevIntelGM45:
+        case abi::kPciDevIntelEgl:
+        case abi::kPciDevIntelQ45:
+        case abi::kPciDevIntelG45:
+        case abi::kPciDevIntelG41:
+        case abi::kPciDevIntelB43:
+        case abi::kPciDevIntelB43Rev:
+            *out_gen = I965Gen::kGen45;
+            return "intel-x4500";
+        default:
+            *out_gen = I965Gen::kGen4;
+            return "intel-i965";
     }
 }
 
-uint32_t map_stencil_op(uint32_t op) {
-    switch (op) {
-        case 1u: return kStencilZero;
-        case 2u: return kStencilReplace;
-        case 3u: return kStencilIncrSat;
-        case 4u: return kStencilDecrSat;
-        case 5u: return kStencilInvert;
-        case 6u: return kStencilIncrWrap;
-        case 7u: return kStencilDecrWrap;
-        default: return kStencilKeep;
-    }
-}
+bool i965_ring_init(I965Dev* d) {
+    if (d->dma_va == 0 || d->dma_pa == 0 || d->ring_va == 0) return false;
 
-uint32_t map_tex_format(uint8_t fmt) {
-    switch (fmt) {
-        case 1u: return kSurfFmtB5G6R5Unorm;
-        case 2u: return kSurfFmtB4G4R4A4Unorm;
-        case 3u: return kSurfFmtB5G5R5A1Unorm;
-        default: return kSurfFmtB8G8R8A8Unorm;
+    w32(d, kRegPrb0Ctl, 0u);
+    w32(d, kRegMiMode, kMiModeMaskStopRing | kMiModeStopRing);
+    for (uint32_t i = 0; i < 100000u; ++i) {
+        if ((r32(d, kRegMiMode) & kMiModeIdle) != 0u) break;
     }
+
+    auto* ring_mem = reinterpret_cast<volatile uint32_t*>(d->ring_va);
+    for (uint32_t i = 0; i < kRingDwords; ++i) ring_mem[i] = kMiNoop;
+    auto* hws = reinterpret_cast<volatile uint32_t*>(d->dma_va + kHwsOffset);
+    for (uint32_t i = 0; i < 1024u; ++i) hws[i] = 0u;
+
+    w32(d, kRegHwsPga, d->dma_pa + kHwsOffset);
+    w32(d, kRegHwstam, ~kIrqUserInterrupt);
+    w32(d, kRegIir, 0xFFFFFFFFu);
+    w32(d, kRegImr, ~kIrqUserInterrupt);
+    w32(d, kRegIer, kIrqUserInterrupt);
+
+    w32(d, kRegPrb0Head, 0u);
+    w32(d, kRegPrb0Tail, 0u);
+    w32(d, kRegPrb0Start, d->ring_gtt_off);
+    w32(d, kRegPrb0Ctl, (kRingBytes - 4096u) | kPrb0CtlValid);
+    w32(d, kRegMiMode, kMiModeMaskStopRing); // Resume ring
+    mmio_flush(d);
+
+    d->ring_tail = 0u;
+    d->fence_seq = 0u;
+    d->ring_ready = true;
+    return true;
 }
 
 void i965_ring_reset(I965Dev* d) {
@@ -202,19 +230,10 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.name        = name;
     d.base.hw_present  = true;
     d.base.hw_2d_accel = true;
-    d.base.hw_3d_accel = true;
-    d.base.hw_warp1    = true;
-    d.base.hw_dual_tex = true;
-    d.base.hw_tex16    = true;
-    d.base.hw_stencil  = true;
     d.base.hw_cursor   = true;
     d.base.pixels      = reinterpret_cast<volatile uint32_t*>(gmadr_va);
     d.base.vram_bytes  = tail_base;
 
-    d.vb_gtt_off     = tail_base + kVbPoolOffRel;
-    d.vb_va          = gmadr_va + d.vb_gtt_off;
-    d.state_gtt_off  = tail_base + kStatePoolOffRel;
-    d.state_va       = gmadr_va + d.state_gtt_off;
     d.ring_gtt_off   = tail_base + kRingOffRel;
     d.ring_va        = gmadr_va + d.ring_gtt_off;
     d.cursor_gtt_off = tail_base + kCursorOffRel;
@@ -225,20 +244,6 @@ FbDev* probe_intel_i965_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_set_mode             = i965_hw_set_mode;
     d.base.hw_set_scanout          = i965_hw_set_scanout;
     d.base.hw_wait_idle            = i965_wait_idle;
-    d.base.hw_clear_z16            = i965_hw_clear_z16;
-    d.base.hw_clear_z24s8          = i965_hw_clear_z24s8;
-    d.base.hw_draw_gouraud_tri     = i965_hw_draw_gouraud_tri;
-    d.base.hw_draw_tex_tri         = i965_hw_draw_tex_tri;
-    d.base.hw_draw_tex_tris        = i965_hw_draw_tex_tris;
-    d.base.hw_draw_dual_tex_tris   = i965_hw_draw_dual_tex_tris;
-    d.base.hw_draw_tex_tris_f      = i965_hw_draw_tex_tris_f;
-    d.base.hw_draw_dual_tex_tris_f = i965_hw_draw_dual_tex_tris_f;
-    d.base.hw_upload_tex           = i965_hw_upload_tex;
-    d.base.hw_set_3d_state         = i965_hw_set_3d_state;
-    legacy_3d_bind_hooks<I965Dev>(d.base);
-    d.base.hw_set_tex_meta         = i965_hw_set_tex_meta;
-    d.base.hw_create_shader        = i965_hw_create_shader;
-    d.base.hw_bind_shader          = i965_hw_bind_shader;
     d.base.hw_cursor_set           = i965_hw_cursor_set;
     d.base.hw_cursor_move          = i965_hw_cursor_move;
 

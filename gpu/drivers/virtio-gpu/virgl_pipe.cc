@@ -1070,8 +1070,7 @@ bool vgpu_pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes
     return true;
 }
 
-void vgpu_pipe_cpu_wrote(FbDev* self, uint64_t off, uint64_t bytes) {
-    drop_legacy_texture(self, static_cast<uint32_t>(off));
+void vgpu_pipe_cpu_wrote(FbDev*, uint64_t off, uint64_t bytes) {
     invalidate_vram_range(off, bytes);
 }
 

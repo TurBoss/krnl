@@ -221,85 +221,6 @@ void emit_create_shader(VirtioGpuDev* d, uint32_t handle, uint32_t type, const c
     }
 }
 
-void emit_bind_dsa_state(VirtioGpuDev* d, uint32_t s0, uint32_t s1, uint32_t s3) {
-    if (s0 == 0u && s1 == 0u) {
-        emit_bind_dsa(d, kObjDsaNoZ);
-        return;
-    }
-    if (!d->dsa_dyn_valid || d->dsa_dyn_s0 != s0 || d->dsa_dyn_s1 != s1 || d->dsa_dyn_s3 != s3) {
-        if (d->dsa_dyn_valid) {
-            if (d->bound_dsa == kObjDsaDyn) emit_bind_dsa(d, kObjDsaNoZ);
-            cb_reserve(d, 2u);
-            cb_push(d, virgl_cmd0(kVirglCcmdDestroyObject, kVirglObjDsa, 1u));
-            cb_push(d, kObjDsaDyn);
-        }
-        cb_reserve(d, 6u);
-        cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjDsa, 5u));
-        cb_push(d, kObjDsaDyn);
-        cb_push(d, s0);
-        cb_push(d, s1);
-        cb_push(d, s1); // S2 (apply same stencil state to back face regardless of winding)
-        cb_push(d, s3); // S3 (alpha ref float)
-        d->dsa_dyn_valid = true;
-        d->dsa_dyn_s0 = s0;
-        d->dsa_dyn_s1 = s1;
-        d->dsa_dyn_s3 = s3;
-    }
-    emit_bind_dsa(d, kObjDsaDyn);
-}
-
-void build_dsa_words(const VirtioGpuDev* d, bool use_z, bool z_write,
-                     uint32_t& out_s0, uint32_t& out_s1, uint32_t& out_s3) {
-    uint32_t s0 = 0u;
-    if (use_z) {
-        s0 |= 1u | (z_write ? 2u : 0u) | ((d->depth_func & 7u) << 2);
-    }
-    if ((d->state_flags & (1u << 6)) != 0u) { // k3dStateAlphaTest
-        s0 |= (1u << 8) | ((d->alpha_func & 7u) << 9);
-    }
-    uint32_t s1 = 0u;
-    if ((d->state_flags & (1u << 24)) != 0u) { // k3dStateStencilTest
-        auto map_op = [](uint32_t op) -> uint32_t {
-            return (op == 5u) ? 7u : (op & 7u); // INVERT=5 -> PIPE_STENCIL_OP_INVERT=7
-        };
-        s1 = 1u |
-             ((d->stencil_func & 7u) << 1) |
-             (map_op(d->stencil_sfail) << 4) |
-             (map_op(d->stencil_zpass) << 7) |
-             (map_op(d->stencil_zfail) << 10) |
-             (static_cast<uint32_t>(d->stencil_mask) << 13) |
-             (static_cast<uint32_t>(d->stencil_wmask) << 21);
-    }
-    out_s0 = s0;
-    out_s1 = s1;
-    out_s3 = f32_bits(static_cast<float>(d->alpha_ref) / 255.0f);
-}
-
-void emit_bind_sviews(VirtioGpuDev* d, uint32_t sv0, uint32_t sv1) {
-    if (d->bound_sview[0] == sv0 && d->bound_sview[1] == sv1) return;
-    const uint32_t cnt = (sv1 != 0u) ? 2u : 1u;
-    cb_reserve(d, 3u + cnt);
-    cb_push(d, virgl_cmd0(kVirglCcmdSetSamplerViews, 0u, 2u + cnt));
-    cb_push(d, kPipeShaderFrag);
-    cb_push(d, 0u);
-    cb_push(d, sv0);
-    if (cnt == 2u) cb_push(d, sv1);
-    d->bound_sview[0] = sv0;
-    d->bound_sview[1] = sv1;
-}
-
-void emit_bind_samps(VirtioGpuDev* d, uint32_t s0, uint32_t s1) {
-    if (d->bound_samp[0] == s0 && d->bound_samp[1] == s1) return;
-    cb_reserve(d, 5u);
-    cb_push(d, virgl_cmd0(kVirglCcmdBindSamplerStates, 0u, 4u));
-    cb_push(d, kPipeShaderFrag);
-    cb_push(d, 0u);
-    cb_push(d, s0);
-    cb_push(d, s1);
-    d->bound_samp[0] = s0;
-    d->bound_samp[1] = s1;
-}
-
 void vgpu_restore_legacy_state(VirtioGpuDev* d) {
     if (!d->pipe_state_active) return;
     d->pipe_state_active = false;
@@ -326,30 +247,14 @@ void vgpu_restore_legacy_state(VirtioGpuDev* d) {
     d->bound_zbuf = false;
     d->bound_fs   = 0u;
     d->bound_dsa  = 0u;
-    d->bound_blend = 0u;
-    d->bound_rs    = 0u;
-    d->bound_sview[0] = d->bound_sview[1] = 0u;
-    d->bound_samp[0]  = d->bound_samp[1]  = 0u;
-    d->fog_cb_dirty   = true;
 }
 
 void vgpu_flush_verts(VirtioGpuDev* d) {
     if (d->vtx_cnt == 0) return;
     vgpu_restore_legacy_state(d);
-    emit_set_fb(d, d->batch_cbuf, d->batch_zbuf);
-    emit_bind_fs(d, d->batch_fs);
-    emit_bind_dsa_state(d, d->batch_dsa_s0, d->batch_dsa_s1, d->batch_dsa_s3);
-    if (d->fog_enabled && d->fog_cb_dirty) {
-        cb_reserve(d, 7u);
-        cb_push(d, virgl_cmd0(kVirglCcmdSetConstantBuffer, 0u, 6u));
-        cb_push(d, kPipeShaderFrag);
-        cb_push(d, 0u);
-        cb_push(d, f32_bits(static_cast<float>((d->fog_rgb >> 16) & 0xFFu) / 255.0f));
-        cb_push(d, f32_bits(static_cast<float>((d->fog_rgb >> 8) & 0xFFu) / 255.0f));
-        cb_push(d, f32_bits(static_cast<float>(d->fog_rgb & 0xFFu) / 255.0f));
-        cb_push(d, f32_bits(1.0f));
-        d->fog_cb_dirty = false;
-    }
+    emit_set_fb(d, d->batch_cbuf, false);
+    emit_bind_fs(d, kObjFsGouraud);
+    emit_bind_dsa(d, kObjDsaNoZ);
 
     const uint32_t vbytes = d->vtx_cnt * static_cast<uint32_t>(sizeof(VirglVertex));
     const uint32_t vdwords = vbytes / 4u;
@@ -420,129 +325,6 @@ bool vgpu_create_res_3d(VirtioGpuDev* d, uint32_t res_id, uint32_t target, uint3
     return true;
 }
 
-VirglTexSlot* vgpu_find_tex_slot(VirtioGpuDev* d, uint32_t vram_off, uint32_t tw, uint32_t th) {
-    if (!d->tex_slots) return nullptr;
-    for (VirglTexSlot& slot : *d->tex_slots) {
-        if (slot.used && slot.vram_off == vram_off && slot.w == tw && slot.h == th) {
-            return &slot;
-        }
-    }
-    return nullptr;
-}
-
-VirglTexSlot* vgpu_ensure_tex_res(VirtioGpuDev* d, uint32_t vram_off, uint32_t tw, uint32_t th) {
-    if (!d->tex_slots) return nullptr;
-    if (VirglTexSlot* existing = vgpu_find_tex_slot(d, vram_off, tw, th)) return existing;
-    vgpu_flush_verts(d);
-    vgpu_submit_cb(d);
-
-    auto& slots = *d->tex_slots;
-    size_t idx = slots.size();
-    for (size_t i = 0u; i < slots.size(); ++i) {
-        if (slots[i].used && slots[i].vram_off == vram_off) { idx = i; break; }
-    }
-    if (idx == slots.size()) {
-        for (size_t i = 0u; i < slots.size(); ++i) {
-            if (!slots[i].used) { idx = i; break; }
-        }
-    }
-    if (idx == slots.size()) {
-        if (!slots.push(VirglTexSlot{})) return nullptr;
-    }
-
-    VirglTexSlot& slot = slots[idx];
-    if (slot.used) {
-        if (d->bound_sview[0] == slot.sview_id || d->bound_sview[1] == slot.sview_id) {
-            const uint32_t sv0 = (d->bound_sview[0] == slot.sview_id) ? 0u : d->bound_sview[0];
-            const uint32_t sv1 = (d->bound_sview[1] == slot.sview_id) ? 0u : d->bound_sview[1];
-            emit_bind_sviews(d, sv0, sv1);
-        }
-        cb_reserve(d, 2u);
-        cb_push(d, virgl_cmd0(kVirglCcmdDestroyObject, kVirglObjSamplerView, 1u));
-        cb_push(d, slot.sview_id);
-        vgpu_submit_cb(d);
-
-        VgpuCtrlHdr resp{};
-        VgpuCtxResource det{};
-        det.hdr.type    = abi::cpu_to_le32(kVgpuCmdCtxDetachResource);
-        det.hdr.ctx_id  = abi::cpu_to_le32(kCtxId);
-        det.resource_id = abi::cpu_to_le32(slot.res_id);
-        vgpu_send_cmd(d, &det, sizeof(det), &resp, sizeof(resp));
-
-        VgpuResourceUnref ur{};
-        ur.hdr.type    = abi::cpu_to_le32(kVgpuCmdResourceUnref);
-        ur.resource_id = abi::cpu_to_le32(slot.res_id);
-        vgpu_send_cmd(d, &ur, sizeof(ur), &resp, sizeof(resp));
-        slot.used = false;
-    }
-
-    const uint32_t res_id = d->next_res++;
-    const uint32_t sview_id = d->next_obj++;
-    if (!vgpu_create_res_3d(d, res_id, kPipeTexture2d, kVirglFmtB8G8R8A8Unorm,
-                            kVirglBindSamplerView, tw, th, 0u)) {
-        return nullptr;
-    }
-
-    cb_reserve(d, 11u);
-    cb_push(d, virgl_cmd0(kVirglCcmdCreateObject, kVirglObjSamplerView, 6u));
-    cb_push(d, sview_id);
-    cb_push(d, res_id);
-    cb_push(d, kVirglFmtB8G8R8A8Unorm);
-    cb_push(d, 0u);
-    cb_push(d, 0u);
-    cb_push(d, 0u | (1u << 3) | (2u << 6) | (3u << 9));
-
-    cb_push(d, virgl_cmd0(kVirglCcmdSetSamplerViews, 0u, 3u));
-    cb_push(d, kPipeShaderFrag);
-    cb_push(d, 0u);
-    cb_push(d, sview_id);
-    if (!vgpu_submit_cb(d)) return nullptr;
-
-    slot = VirglTexSlot{true, vram_off, tw, th, res_id, sview_id};
-    d->bound_sview[0] = sview_id;
-    return &slot;
-}
-
-void vgpu_invalidate_tex_vram(VirtioGpuDev* d, uint32_t vram_off) {
-    if (!d->tex_slots) return;
-    for (VirglTexSlot& slot : *d->tex_slots) {
-        if (slot.used && slot.vram_off == vram_off) {
-            slot.w = 0u;
-            slot.h = 0u;
-        }
-    }
-}
-
-VirglTexSlot* vgpu_resolve_tex_slot(VirtioGpuDev* d, uint32_t tex_vram_off, uint32_t tex_w, uint32_t tex_h) {
-    if (VirglTexSlot* slot = vgpu_find_tex_slot(d, tex_vram_off, tex_w, tex_h)) return slot;
-    // Auto-upload textures rendered into guest RAM (e.g. offscreen FBOs) on demand.
-    const uint64_t bytes = static_cast<uint64_t>(tex_w) * static_cast<uint64_t>(tex_h) * 4u;
-    if (tex_w == 0u || tex_h == 0u || !d->base.pixels ||
-        static_cast<uint64_t>(tex_vram_off) + bytes > d->base.vram_bytes) {
-        return nullptr;
-    }
-    const auto* src = reinterpret_cast<const uint32_t*>(
-        const_cast<const uint32_t*>(d->base.pixels) + (tex_vram_off >> 2));
-    uint32_t tmp[512];
-    const uint32_t tw = (tex_w <= 512u) ? tex_w : 512u;
-    const uint32_t srows = (tw > 0u) ? (512u / tw) : 1u;
-    for (uint32_t sy = 0u; sy < tex_h; sy += srows) {
-        const uint32_t rh = (sy + srows <= tex_h) ? srows : (tex_h - sy);
-        for (uint32_t sx = 0u; sx < tex_w; sx += tw) {
-            const uint32_t rw = (sx + tw <= tex_w) ? tw : (tex_w - sx);
-            for (uint32_t rr = 0u; rr < rh; ++rr) {
-                for (uint32_t rc = 0u; rc < rw; ++rc) {
-                    tmp[rr * rw + rc] = abi::le32_to_cpu(src[(sy + rr) * tex_w + (sx + rc)]);
-                }
-            }
-            if (!vgpu_hw_upload_tex(&d->base, tex_vram_off, tex_w, tex_h, sx, sy, rw, rh, tmp)) {
-                return nullptr;
-            }
-        }
-    }
-    return vgpu_find_tex_slot(d, tex_vram_off, tex_w, tex_h);
-}
-
 void vgpu_emit_blit(VirtioGpuDev* d, uint32_t dst_res, uint32_t dst_level, uint32_t dst_fmt,
                     uint32_t dx, uint32_t dy, uint32_t dz, uint32_t dw, uint32_t dh,
                     uint32_t src_res, uint32_t src_level, uint32_t src_fmt,
@@ -582,10 +364,7 @@ bool vgpu_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, 
                      uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     auto* d = reinterpret_cast<VirtioGpuDev*>(self);
     if (w == 0u || h == 0u) return true;
-    if (pitch_px != d->base.width) {
-        vgpu_invalidate_tex_vram(d, dst_vram_off);
-        return false;
-    }
+    if (pitch_px != d->base.width) return false;
     vgpu_flush_verts(d);
     const uint32_t dst_res = (dst_vram_off == 0u) ? kResFront : kResBack;
     const uint32_t src_res = (src_vram_off == 0u) ? kResFront : kResBack;
@@ -760,16 +539,10 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         }
     }
 
-    d.tex_slots = static_cast<gpu::Vec<VirglTexSlot>*>(usr::malloc(sizeof(gpu::Vec<VirglTexSlot>)));
-    if (!d.tex_slots) return nullptr;
-    __builtin_memset(static_cast<void*>(d.tex_slots), 0, sizeof(gpu::Vec<VirglTexSlot>));
-
     d.base.name               = "virtio-virgl";
     d.base.hw_present         = true;
     d.base.hw_2d_accel        = true;
     d.base.hw_3d_accel        = true;
-    d.base.hw_dual_tex        = true;
-    d.base.hw_warp1           = true;
     d.base.hw_stencil         = true;
     d.base.hw_cursor          = (d.cur_qsz > 0);
     d.base.width              = w;
@@ -782,20 +555,6 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_fill_rect       = vgpu_hw_fill_rect;
     d.base.hw_blit_2d         = vgpu_hw_blit_2d;
     d.base.hw_blit_mono1bpp   = vgpu_hw_blit_mono1bpp;
-    d.base.hw_clear_z16       = vgpu_hw_clear_z16;
-    d.base.hw_clear_z24s8     = vgpu_hw_clear_z24s8;
-    d.base.hw_upload_tex      = vgpu_hw_upload_tex;
-    d.base.hw_draw_gouraud_tri = vgpu_hw_draw_gouraud_tri;
-    d.base.hw_draw_tex_tri    = vgpu_hw_draw_tex_tri;
-    d.base.hw_draw_dual_tex_tris = vgpu_hw_draw_dual_tex_tris;
-    d.base.hw_draw_tex_tris_f = vgpu_hw_draw_tex_tris_f;
-    d.base.hw_draw_dual_tex_tris_f = vgpu_hw_draw_dual_tex_tris_f;
-    d.base.hw_set_3d_state    = vgpu_hw_set_3d_state;
-    d.base.hw_set_alpha_func  = vgpu_hw_set_alpha_func;
-    d.base.hw_set_fog         = vgpu_hw_set_fog;
-    d.base.hw_set_stencil     = vgpu_hw_set_stencil;
-    d.base.hw_create_shader   = vgpu_hw_create_shader;
-    d.base.hw_bind_shader     = vgpu_hw_bind_shader;
     d.base.hw_set_mode        = vgpu_hw_set_mode;
     if (d.edid_len >= 128u) {
         d.base.edid_data      = d.edid_buf;
@@ -922,10 +681,6 @@ bool flush_legacy_for_pipe(FbDev* dev) {
 void mark_front_back_dirty(FbDev* dev, uint32_t slot) {
     auto* d = reinterpret_cast<VirtioGpuDev*>(dev);
     if (slot < 2u) d->res_dirty[slot] = true;
-}
-
-void drop_legacy_texture(FbDev* dev, uint32_t vram_off) {
-    vgpu_invalidate_tex_vram(reinterpret_cast<VirtioGpuDev*>(dev), vram_off);
 }
 
 uint32_t alloc_res_id(FbDev* dev) {

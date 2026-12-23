@@ -114,7 +114,6 @@ bool i965_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp
     d->base.pitch    = pitch;
     d->base.bpp      = 32u;
     d->base.fb_bytes = fb_bytes;
-    d->state_dirty   = true;
     return true;
 }
 
@@ -185,7 +184,6 @@ bool i965_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     i965_ring_emit(d, dst_vram_off);
     i965_ring_emit(d, rgb);
     i965_ring_commit(d);
-    d->last_engine = 1u;
     return true;
 }
 

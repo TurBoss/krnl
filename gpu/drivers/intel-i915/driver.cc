@@ -6,7 +6,6 @@
 #include "i915_internal.h"
 #include "fragment.h"
 #include "common/klog.h"
-#include "drivers/common/legacy_3d.h"
 #include "core/mem.h"
 
 namespace fb::i915 {
@@ -14,22 +13,7 @@ namespace fb::i915 {
 I915Dev g_i915{};
 
 void i915_invalidate_cache(I915Dev* d) {
-    d->cache_valid    = false;
-    d->pipe_valid     = false;
-    d->last_ps_key    = 0xFFFFFFFFu;
-    d->last_dst_off   = 0xFFFFFFFFu;
-    d->last_pitch     = 0xFFFFFFFFu;
-    d->last_z_off     = 0xFFFFFFFFu;
-    d->last_fog_rgb   = 0xFFFFFFFFu;
-    d->last_sc_xy     = 0xFFFFFFFFu;
-    d->last_sc_wh     = 0xFFFFFFFFu;
-    d->last_tex0_off  = 0xFFFFFFFFu;
-    d->last_tex0_w    = 0u;
-    d->last_tex0_h    = 0u;
-    d->last_tex1_off  = 0xFFFFFFFFu;
-    d->last_tex1_w    = 0u;
-    d->last_tex1_h    = 0u;
-    d->last_tex_flags = 0xFFFFFFFFu;
+    d->pipe_valid = false;
 }
 
 bool i915_probe_edid_gpio(uintptr_t mmio, uintptr_t gpio_reg, EdidModeInfo* out) {
@@ -781,9 +765,6 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     d.base.hw_2d_accel = true;
     d.base.hw_3d_accel = true;
-    d.base.hw_warp1    = true;
-    d.base.hw_dual_tex = true;
-    d.base.hw_tex16    = true;
     d.base.hw_stencil  = true;
     d.base.hw_cursor   = true;
     d.base.pixels      = reinterpret_cast<volatile uint32_t*>(abi::pci_bar_va(pinfo, 2));
@@ -798,20 +779,6 @@ FbDev* probe_intel_i915_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.hw_set_mode             = i915_hw_set_mode;
     d.base.hw_set_scanout          = i915_hw_set_scanout;
     d.base.hw_wait_idle            = i915_wait_idle;
-    d.base.hw_clear_z16            = i915_hw_clear_z16;
-    d.base.hw_clear_z24s8          = i915_hw_clear_z24s8;
-    d.base.hw_draw_gouraud_tri     = i915_hw_draw_gouraud_tri;
-    d.base.hw_draw_tex_tri         = i915_hw_draw_tex_tri;
-    d.base.hw_draw_tex_tris        = i915_hw_draw_tex_tris;
-    d.base.hw_draw_dual_tex_tris   = i915_hw_draw_dual_tex_tris;
-    d.base.hw_draw_tex_tris_f      = i915_hw_draw_tex_tris_f;
-    d.base.hw_draw_dual_tex_tris_f = i915_hw_draw_dual_tex_tris_f;
-    d.base.hw_upload_tex           = i915_hw_upload_tex;
-    d.base.hw_set_3d_state         = i915_hw_set_3d_state;
-    legacy_3d_bind_hooks<I915Dev>(d.base);
-    d.base.hw_set_tex_meta         = i915_hw_set_tex_meta;
-    d.base.hw_create_shader        = i915_hw_create_shader;
-    d.base.hw_bind_shader          = i915_hw_bind_shader;
     d.base.hw_cursor_set           = i915_hw_cursor_set;
     d.base.hw_cursor_move          = i915_hw_cursor_move;
     i915_init_pipe(d.base);
