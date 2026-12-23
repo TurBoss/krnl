@@ -18,6 +18,8 @@ struct DrawBounds {
 bool state_supported(uint32_t ver, const gpu::pipe::State& st);
 bool emit_state(ClStream& cl, uint32_t ver, const gpu::pipe::State& st, const Batch& b, bool points_or_lines,
                 bool late_z, DrawBounds& bounds);
+// Viewport depth scale and offset (out) from clip to window z
+float viewport_z(const gpu::pipe::State& st, float& offset);
 // V3D primitive of a pipe primitive; false for those that need conversion first
 bool prim_of(abi::PipePrim p, uint32_t& out);
 

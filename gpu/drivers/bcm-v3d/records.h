@@ -109,6 +109,7 @@ inline bool attr_format(abi::PipeFmt f, Attr& a) {
         {F::kR16G16B16A16Float, 4, kHalf, false, false, false},
         {F::kR8Unorm, 1, kByte, false, true, false}, {F::kR8G8Unorm, 2, kByte, false, true, false},
         {F::kR8G8B8A8Unorm, 4, kByte, false, true, false}, {F::kR8Snorm, 1, kByte, true, true, false},
+        {F::kB8G8R8A8Unorm, 4, kByte, false, true, false}, // the vertex shader swaps R and B (VsKey::swap_rb)
         {F::kR8G8Snorm, 2, kByte, true, true, false}, {F::kR8G8B8A8Snorm, 4, kByte, true, true, false},
         {F::kR8G8B8A8Uscaled, 4, kByte, false, false, false}, {F::kR8Uint, 1, kByte, false, false, true},
         {F::kR8G8Uint, 2, kByte, false, false, true}, {F::kR8G8B8A8Uint, 4, kByte, false, false, true},

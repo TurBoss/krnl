@@ -32,13 +32,13 @@ bool has_alpha(abi::PipeFmt f) {
     return fi.comps == 4 && f != abi::PipeFmt::kX8B8G8R8Unorm;
 }
 
-float viewport_z_scale(const P::State& st, float& offset) {
+} // namespace
+
+float viewport_z(const P::State& st, float& offset) {
     const float n = st.vp.znear, f = st.vp.zfar;
     if (st.rs.flags & abi::kPipeRsClipHalfZ) return offset = n, f - n;
     return offset = (n + f) * 0.5f, (f - n) * 0.5f;
 }
-
-} // namespace
 
 bool prim_of(abi::PipePrim p, uint32_t& out) {
     using abi::PipePrim;
@@ -105,7 +105,7 @@ bool emit_state(ClStream& s, uint32_t ver, const P::State& st, const Batch& b, b
     const float hw = st.vp.w * 0.5f, hh = st.vp.h * 0.5f;
     cl::clipper_xy(s.w(), ver, hw, hh);
     float zoff = 0.0f;
-    const float zscale = viewport_z_scale(st, zoff);
+    const float zscale = viewport_z(st, zoff);
     cl::clipper_z(s.w(), ver, zscale, zoff, zscale < 0.01f && zscale > -0.01f);
     const float zmin = st.vp.znear < st.vp.zfar ? st.vp.znear : st.vp.zfar;
     const float zmax = st.vp.znear < st.vp.zfar ? st.vp.zfar : st.vp.znear;
