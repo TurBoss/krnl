@@ -198,6 +198,13 @@ bool dcb_parse(const Bios& b, gpu::Vec<DcbOutput>& out) {
         case kDcbDp:
             o.link = (conf >> 4) & 0x3;
             o.extdev = o.location ? (conf >> 8) & 0xff : 0;
+            if (o.type == kDcbDp) {
+                // DCB 4.x spec: MxLR 23:21, MxLM 27:24 (1: one lane, 2/3: two, 4/0xf: four)
+                static constexpr uint8_t kBw[4] = {0x06, 0x0a, 0x14, 0x1e};
+                const uint8_t lm = (conf >> 24) & 0xf;
+                o.dp_bw = kBw[(conf >> 21) & 0x3];
+                o.dp_lanes = lm == 1 ? 1 : lm == 2 || lm == 3 ? 2 : lm == 4 || lm == 0xf ? 4 : 0;
+            }
             break;
         default: break;
         }
@@ -287,6 +294,89 @@ bool ied_outp_match(const Bios& b, uint16_t type, uint16_t mask, OutpEntry& e) {
         if (e.type == type && (e.mask & mask) == mask) return true;
     }
     return false;
+}
+
+namespace {
+
+uint32_t dp_table(const Bios& b, uint8_t& ver, uint8_t& hdr, uint8_t& cnt, uint8_t& len) {
+    BitEntry d;
+    if (!bit_entry(b, 'd', d) || d.version != 1 || d.length < 2) return 0;
+    const uint16_t t = b.rd16(d.offset);
+    if (!t) return 0;
+    ver = b.rd8(t);
+    if (ver != 0x30 && (ver < 0x40 || ver > 0x42)) return 0;
+    hdr = b.rd8(t + 1), len = b.rd8(t + 2), cnt = b.rd8(t + 3);
+    return t;
+}
+
+} // namespace
+
+bool dp_outp_match(const Bios& b, uint16_t type, uint16_t mask, DpOutp& out) {
+    uint8_t ver = 0, hdr = 0, cnt = 0, len = 0;
+    const uint32_t t = dp_table(b, ver, hdr, cnt, len);
+    if (!t) return false;
+    for (uint32_t i = 0; i < cnt; ++i) {
+        const uint16_t data = b.rd16(t + hdr + i * len);
+        if (!data) continue;
+        DpOutp o;
+        o.table = t, o.data = data, o.ver = ver;
+        o.type = b.rd16(data), o.mask = b.rd16(data + 2);
+        if (ver == 0x30) {
+            // nouveau gates the optional fields by the configuration entry length of the table header
+            const uint8_t clen = b.rd8(t + 5);
+            o.flags = b.rd8(data + 5);
+            o.script[0] = b.rd16(data + 6), o.script[1] = b.rd16(data + 8);
+            if (clen >= 0x0c) o.lnkcmp = b.rd16(data + 0x0a);
+            if (clen >= 0x0f) o.script[2] = b.rd16(data + 0x0c), o.script[3] = b.rd16(data + 0x0e);
+            if (clen >= 0x11) o.script[4] = b.rd16(data + 0x10);
+        } else {
+            o.flags = b.rd8(data + 4);
+            o.script[0] = b.rd16(data + 5), o.script[1] = b.rd16(data + 7);
+            o.lnkcmp = b.rd16(data + 9);
+            o.script[2] = b.rd16(data + 0x0b), o.script[3] = b.rd16(data + 0x0d), o.script[4] = b.rd16(data + 0x0f);
+        }
+        if (o.type == type && (o.mask & mask) == mask) {
+            out = o;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool dp_cfg_match(const Bios& b, const DpOutp& o, uint8_t pc, uint8_t vs, uint8_t pe, DpCfg& out) {
+    static constexpr uint8_t kVsOff[4] = {0, 4, 7, 9};
+    if (pc > 3 || vs > 3 || pe > 3 || vs + pe > 3) return false;
+    uint32_t idx = pc * 10u + kVsOff[vs] + pe;
+    uint32_t at = 0, cnt = 0, len = 0;
+    const uint8_t ohdr = b.rd8(o.table + 4);
+    if (o.ver == 0x30) {
+        cnt = b.rd8(o.data + 4), len = b.rd8(o.table + 5);
+        at = o.data + ohdr;
+    } else {
+        if (o.ver <= 0x41 && ohdr >= 0x12) idx += b.rd8(o.data + 0x11) * 40u;
+        else if (o.ver == 0x42) idx += b.rd8(o.data + 0x11) * 10u;
+        const uint8_t thdr = b.rd8(o.table + 1), tlen = b.rd8(o.table + 2), tcnt = b.rd8(o.table + 3);
+        cnt = uint32_t{b.rd8(o.table + 7)} * b.rd8(o.table + 5), len = b.rd8(o.table + 6);
+        at = o.table + thdr + uint32_t{tlen} * tcnt;
+    }
+    if (idx >= cnt || !len) return false;
+    const uint32_t e = at + idx * len;
+    out = DpCfg{};
+    if (o.ver == 0x42) {
+        out.dc = b.rd8(e), out.pe = b.rd8(e + 1), out.tx_pu = b.rd8(e + 2);
+    } else {
+        out.pc = b.rd8(e), out.dc = b.rd8(e + 1), out.pe = b.rd8(e + 2), out.tx_pu = b.rd8(e + 3);
+    }
+    return true;
+}
+
+uint16_t dp_lnkcmp(const Bios& b, const DpOutp& o, uint8_t bw) {
+    uint32_t at = o.lnkcmp;
+    if (!at) return 0;
+    // entries of rate (u8, descending) and script (u16): the first one at or below `bw`
+    for (uint32_t i = 0; i < 16; ++i, at += 3)
+        if (bw >= b.rd8(at)) return b.rd16(at + 1);
+    return 0;
 }
 
 bool ied_ocfg_match(const Bios& b, const OutpEntry& o, uint8_t proto, uint8_t flags, OcfgEntry& e) {

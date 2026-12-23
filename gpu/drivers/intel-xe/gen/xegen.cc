@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <format>
 #include <fstream>
 #include <functional>
@@ -362,9 +363,14 @@ size_t parseList(const std::vector<std::string>& t, size_t i, Init& out) {
     ++i; // {
     while (i < t.size() && t[i] != "}") {
         Init e;
-        if (t[i] == ".") {
+        if (t[i] == ".") { // . name [index]... =
             e.designator = "." + t[i + 1];
-            i += 3; // . name =
+            for (i += 2; t[i] == "["; ++i) {
+                e.designator += "[";
+                for (++i; t[i] != "]"; ++i) e.designator += t[i];
+                e.designator += "]";
+            }
+            ++i;
         } else if (t[i] == "[") {
             size_t j = i + 1;
             std::string d;
@@ -532,6 +538,7 @@ uint64_t fieldOr0(const Init& list, const std::string& name, const std::map<std:
 }
 
 std::string hex(uint64_t v, int w = 0) { return w ? std::format("0x{:0{}x}", v, w) : std::format("0x{:x}", v); }
+int lineAt(const std::string& s, size_t at) { return 1 + static_cast<int>(std::count(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(at), '\n')); }
 
 // ---- tables ----
 
@@ -602,6 +609,124 @@ std::string genMocs(Linux& lx) {
         o += std::format("    {{{}, {}, {}}},\n", ev(idx), hex(ev(field(e, "control_value")), 8), hex(ev(field(e, "l3cc_value")), 4));
     }
     return o + "};\n\n";
+}
+
+// MTL: mtl_mocs_table with the settings get_mocs_settings() picks for 12.70-12.74, and xelpg_setup_private_ppat().
+std::string genMtl(Linux& lx) {
+    const std::string mf = kI915 + "gt/intel_mocs.c";
+    const Table t = lx.table(mf, "mtl_mocs_table", {});
+    std::string o = "// MTL MOCS entries {index, GLOBAL_MOCS, LNCFCMOCS half} (mtl_mocs_table).\n"
+                    "inline constexpr MocsEntry kMtlMocs[] = {\n";
+    for (const auto& e : t.root.list) {
+        if (e.designator.empty()) fail("MTL MOCS entry without index");
+        Init idx;
+        idx.expr = tokenize(e.designator.substr(1, e.designator.size() - 2));
+        o += std::format("    {{{}, {}, {}}},\n", ev(idx), hex(ev(field(e, "control_value")), 8), hex(ev(field(e, "l3cc_value")), 4));
+    }
+    o += "};\n";
+    const Source& s = lx.src(mf);
+    const size_t at = s.text.find("IP_VER(12, 70), IP_VER(12, 74)");
+    const size_t end = s.text.find("} else", at);
+    if (at == std::string::npos || end == std::string::npos) fail("get_mocs_settings MTL branch not found");
+    const std::string_view br = std::string_view(s.text).substr(at, end - at);
+    auto num = [&](const char* key) {
+        const size_t k = br.find(key);
+        if (k == std::string_view::npos) fail(std::string("get_mocs_settings MTL ") + key);
+        const size_t v = k + std::strlen(key), semi = br.find(';', v);
+        return lx.value({mf}, std::string(trim(br.substr(v, semi - v))));
+    };
+    if (br.find("table->table = mtl_mocs_table;") == std::string_view::npos) fail("get_mocs_settings MTL table changed");
+    lx.note(std::format("{}:{} get_mocs_settings", mf, lineAt(s.text, at)));
+    o += std::format("inline constexpr uint32_t kMtlMocsEntries = {}, kMtlMocsUc = {}, kMtlMocsUnused = {};\n\n",
+                     num("table->n_entries ="), num("table->uc_index ="), num("table->unused_entries_index ="));
+
+    // intel_gt_mcr_multicast_write(gt, XEHP_PAT_INDEX(n), value) calls
+    const std::string gf = kI915 + "gt/intel_gtt.c";
+    const Source& g = lx.src(gf);
+    const size_t fn = g.text.find("void xelpg_setup_private_ppat(");
+    const size_t open = g.text.find('{', fn), close = g.text.find("\n}", open);
+    if (fn == std::string::npos || open == std::string::npos || close == std::string::npos) fail("xelpg_setup_private_ppat not found");
+    const std::string_view body = std::string_view(g.text).substr(open, close - open);
+    std::map<uint64_t, uint64_t> pat;
+    constexpr std::string_view kCall = "intel_gt_mcr_multicast_write(gt, XEHP_PAT_INDEX(";
+    for (size_t c = 0; (c = body.find(kCall, c)) != std::string_view::npos; c += kCall.size()) {
+        const size_t i0 = c + kCall.size(), i1 = body.find(')', i0), comma = body.find(',', i1), semi = body.find(");", comma);
+        if (i1 == std::string_view::npos || comma == std::string_view::npos || semi == std::string_view::npos) fail("PAT call syntax");
+        const uint64_t idx = lx.value({gf}, std::string(trim(body.substr(i0, i1 - i0))));
+        pat[idx] = lx.value({kI915 + "gt/intel_gtt.h"}, std::string(trim(body.substr(comma + 1, semi - comma - 1))));
+    }
+    if (pat.empty() || pat.rbegin()->first + 1 != pat.size()) fail("xelpg PAT indices not contiguous");
+    lx.note(std::format("{}:{} xelpg_setup_private_ppat", gf, lineAt(g.text, fn)));
+    o += "// MTL PAT entries 0.. (xelpg_setup_private_ppat); the rest stay at the hardware default.\n"
+         "inline constexpr uint32_t kMtlPat[] = {";
+    for (const auto& [i, v] : pat) o += std::format("{}{}", i ? ", " : "", hex(v, 2));
+    return o + "};\n\n";
+}
+
+// Display 14 (MTL) C10 and C20 PHY PLL tables: rate, then the register values (intel_cx0_phy.c).
+std::string genCx0(Linux& lx) {
+    const std::string f = kI915 + "display/intel_cx0_phy.c";
+    auto words = [](const Init& l, size_t n, const std::string& what) {
+        if (!l.isList || l.list.size() != n) fail(what + " size");
+        std::string o;
+        for (size_t i = 0; i < n; ++i) o += std::format("{}{}", i ? ", " : "", hex(ev(l.list[i]), 4));
+        return o;
+    };
+    auto state = [](const Init& e, const char* member) { // & (( name )) after macro expansion
+        const Init& p = field(e, member);
+        std::string id;
+        for (const auto& x : p.expr)
+            if (x != "&" && x != "(" && x != ")") id = id.empty() && isIdent(x[0]) ? x : "?";
+        if (p.expr.empty() || p.expr[0] != "&" || id.empty() || id == "?") fail(std::string("PLL state reference .") + member);
+        return id;
+    };
+    std::string o;
+    for (const auto& [arr, out] : {std::pair{"mtl_c10_dp_tables", "kMtlC10Dp"}, {"mtl_c10_edp_tables", "kMtlC10Edp"},
+                                   {"mtl_c10_hdmi_tables", "kMtlC10Hdmi"}}) {
+        const Table t = lx.table(f, arr, {});
+        o += std::format("// C10 PLL states {{port clock kHz, tx, cmn, pll[20]}} ({}).\ninline constexpr C10Pll {}[] = {{\n", arr, out);
+        for (const auto& e : t.root.list) {
+            if (e.list.empty()) continue; // {} terminator
+            const Table st = lx.table(f, state(e, "c10"), {});
+            uint64_t pll[20] = {};
+            bool seen[20] = {};
+            for (const auto& v : st.root.list) {
+                if (!v.designator.starts_with(".pll[")) continue;
+                const uint64_t i = std::stoull(v.designator.substr(5));
+                if (i >= 20 || seen[i]) fail("C10 pll index");
+                pll[i] = ev(v), seen[i] = true;
+            }
+            for (bool b : seen)
+                if (!b) fail("C10 state without all pll[] entries");
+            o += std::format("    {{{}, {}, {}, {{", ev(field(e, "clock_rate")), hex(ev(field(st.root, "tx")), 2),
+                             hex(ev(field(st.root, "cmn")), 2));
+            for (size_t i = 0; i < 20; ++i) o += std::format("{}{}", i ? ", " : "", hex(pll[i], 2));
+            o += "}},\n";
+        }
+        o += "};\n\n";
+    }
+    for (const auto& [arr, out] : {std::pair{"mtl_c20_dp_tables", "kMtlC20Dp"}, {"mtl_c20_hdmi_tables", "kMtlC20Hdmi"}}) {
+        const Table t = lx.table(f, arr, {});
+        o += std::format("// C20 PLL states {{port clock kHz, tx[3], cmn[4], MPLLB, mpll[11] (MPLLA: 10)}} ({}).\n"
+                         "inline constexpr C20Pll {}[] = {{\n", arr, out);
+        for (const auto& e : t.root.list) {
+            if (e.list.empty()) continue;
+            const Table st = lx.table(f, state(e, "c20"), {});
+            bool b = false;
+            const Init* mp = nullptr;
+            for (const auto& v : st.root.list) {
+                if (v.designator == ".mpllb") mp = &v, b = true;
+                if (v.designator == ".mplla") mp = &v;
+                if (v.designator == ".vdr") fail("C20 vdr state in an MTL table");
+            }
+            if (!mp) fail("C20 state without MPLL");
+            o += std::format("    {{{}, {{{}}}, {{{}}}, {}, {{{}}}}},\n", ev(field(e, "clock_rate")),
+                             words(field(st.root, "tx"), 3, "C20 tx"), words(field(st.root, "cmn"), 4, "C20 cmn"),
+                             b ? "true" : "false", words(*mp, b ? 11 : 10, "C20 mpll"));
+        }
+        o += "};\n\n";
+    }
+    return o;
 }
 
 std::string genBufTrans(Linux& lx) {
@@ -686,16 +811,29 @@ std::string genProcmon(Linux& lx) {
 }
 
 std::string genLrcOffsets(Linux& lx) {
+    struct Lrc {
+        std::string file;
+        const char *arr, *out, *what;
+    };
+    const std::string kXe = "drivers/gpu/drm/xe/";
+    const Lrc kLrcs[] = {
+        {kI915 + "gt/intel_lrc.c", "gen12_xcs_offsets", "kGen12XcsOffsets", "Gen12 xCS"},
+        {kI915 + "gt/intel_lrc.c", "gen12_rcs_offsets", "kGen12RcsOffsets", "Gen12 RCS"},
+        {kI915 + "gt/intel_lrc.c", "dg2_xcs_offsets", "kDg2XcsOffsets", "Gfx12.55 and later xCS"},
+        {kI915 + "gt/intel_lrc.c", "mtl_rcs_offsets", "kMtlRcsOffsets", "12.70 and later RCS"},
+        {kXe + "xe_lrc.c", "xe2_rcs_offsets", "kXe2RcsOffsets", "Xe2 RCS"},
+        {kXe + "xe_lrc.c", "xe2_bcs_offsets", "kXe2BcsOffsets", "Xe2 BCS"},
+        {kXe + "xe_lrc.c", "xe2_xcs_offsets", "kXe2XcsOffsets", "Xe2 xCS"},
+    };
     std::string o;
-    for (const auto& [arr, out, what] : {std::tuple{"gen12_xcs_offsets", "kGen12XcsOffsets", "xCS"},
-                                         std::tuple{"gen12_rcs_offsets", "kGen12RcsOffsets", "RCS"}}) {
-        const Table t = lx.table(kI915 + "gt/intel_lrc.c", arr, {});
-        o += std::format("// Gen12 {} context image layout bytes for set_offsets() ({}).\n"
+    for (const Lrc& l : kLrcs) {
+        const Table t = lx.table(l.file, l.arr, {});
+        o += std::format("// {} context image layout bytes for set_offsets() ({}).\n"
                          "inline constexpr uint8_t {}[] = {{",
-                         what, arr, out);
+                         l.what, l.arr, l.out);
         size_t n = 0;
         for (const auto& e : t.root.list) o += std::format("{}{}", n++ % 12 ? " " : "\n    ", hex(ev(e), 2) + ",");
-        if (t.root.list.empty() || ev(t.root.list.back()) != 0) fail(std::string(arr) + " must end with END");
+        if (t.root.list.empty() || ev(t.root.list.back()) != 0) fail(std::string(l.arr) + " must end with END");
         o += "\n};\n\n";
     }
     return o;
@@ -735,6 +873,23 @@ std::string genI915Consts(Linux& lx) {
         "PIPE_CONTROL_DC_FLUSH_ENABLE", "PIPE_CONTROL_VF_CACHE_INVALIDATE", "PIPE_CONTROL_CONST_CACHE_INVALIDATE",
         "PIPE_CONTROL_STATE_CACHE_INVALIDATE", "PIPE_CONTROL_STALL_AT_SCOREBOARD", "PIPE_CONTROL_DEPTH_CACHE_FLUSH",
         "MI_LOAD_REGISTER_IMM(1)", "MI_LRI_LRM_CS_MMIO", "MI_BATCH_BUFFER_END", "MI_BATCH_BUFFER_START_GEN8",
+        // 12.70-12.74 GT workarounds and tuning (xelpg_gt_workarounds_init, gt_tuning_settings)
+        "RENDER_MOD_CTRL", "COMP_MOD_CTRL", "FORCE_MISS_FTLB", "GEN12_SQCNT1", "GEN12_STRICT_RAR_ENABLE", "SARB_CHICKEN1",
+        "COMP_CKN_IN", "XEHP_L3SCQREG7", "BLEND_FILL_CACHING_OPT_DIS", "XEHP_SQCM", "EN_32B_ACCESS",
+        // 12.70-12.74 RCS engine workarounds (rcs_engine_wa_init, general_render_compute_wa_init)
+        "GEN10_CACHE_MODE_SS", "ENABLE_EU_COUNT_FOR_TDL_FLUSH", "SC_DISABLE_POWER_OPTIMIZATION_EBB",
+        "GEN12_DISABLE_READ_SUPPRESSION", "XEHP_HDC_CHICKEN0", "DIS_ATOMIC_CHAINING_TYPED_WRITES", "RT_CTRL",
+        "STACKID_CTRL", "STACKID_CTRL_512", "GEN9_ROW_CHICKEN3", "MTL_DISABLE_FIX_FOR_EOT_FLUSH",
+        "XELPG_DISABLE_TDL_SVHS_GATING", "MTL_DISABLE_SAMPLER_SC_OOO", "DISABLE_PREFETCH_INTO_IC", "LSC_CHICKEN_BIT_0_UDW",
+        "DISABLE_128B_EVICTION_COMMAND_UDW", "VFG_PREEMPTION_CHICKEN", "POLYGON_TRIFAN_LINELOOP_DISABLE",
+        "LSC_CHICKEN_BIT_0", "DISABLE_D8_D16_COASLESCE",
+        // 12.70-12.74 context workarounds (xelpg_ctx_workarounds_init, dg2_ctx_gt_tuning_init, fakewa_disable_nestedbb_mode)
+        "CHICKEN_RASTER_2", "TBIMR_FAST_CLIP", "XEHP_L3SQCREG5", "L3_PWM_TIMER_INIT_VAL_MASK", "XEHP_FF_MODE2",
+        "FF_MODE2_TDS_TIMER_MASK", "DRAW_WATERMARK", "VERT_WM_VAL", "VF_PREEMPTION", "PREEMPTION_VERTEX_COUNT",
+        "XEHP_SLICE_COMMON_ECO_CHICKEN1", "MSC_MSAA_REODER_BUF_BYPASS_DISABLE", "VFLSKPD", "VF_PREFETCH_TLB_DIS",
+        "XEHP_PSS_MODE2", "SCOREBOARD_STALL_FLUSH_CONTROL", "CACHE_MODE_1", "MSAA_OPTIMIZATION_REDUC_DISABLE",
+        "XEHP_PSS_CHICKEN", "FD_END_COLLECT", "RING_MI_MODE(0)", "TGL_NESTED_BB_EN", "CMD_3DSTATE_MESH_CONTROL",
+        "PIPE_CONTROL_CCS_FLUSH",
     };
     std::string o = "// i915 register offsets, fields and command bits (intel_gt_regs.h, intel_engine_regs.h,\n"
                     "// intel_gpu_commands.h, i915_reg.h), named after their macros; engine registers at base 0.\n"
@@ -744,6 +899,27 @@ std::string genI915Consts(Linux& lx) {
         if (const size_t p = id.find('('); p != std::string::npos) id.resize(p);
         o += std::format("inline constexpr uint32_t {} = {};\n", id, hex(lx.value(files, n), 8));
     }
+    // Registers defined with MCR_REG(): multicast with steering from 12.55 on
+    o += "// Multicast/replicated registers among the above (defined with MCR_REG).\ninline constexpr uint32_t kMcrRegs[] = {";
+    size_t m = 0;
+    for (const char* n : kNames) {
+        const std::string id = n;
+        if (id.find('(') != std::string::npos) continue;
+        bool mcr = false;
+        for (const auto& f : files) {
+            const std::string& t = lx.src(f).text;
+            for (size_t at = 0; (at = t.find("#define " + id, at)) != std::string::npos; at += id.size()) {
+                const size_t e = at + 8 + id.size();
+                if (e < t.size() && (t[e] == ' ' || t[e] == '\t')) {
+                    const size_t eol = t.find('\n', e);
+                    mcr = trim(std::string_view(t).substr(e, eol - e)).starts_with("MCR_REG(");
+                    break;
+                }
+            }
+        }
+        if (mcr) o += std::format("{}{}", m++ % 8 ? " " : "\n    ", hex(lx.value(files, n), 5) + ",");
+    }
+    o += "\n};\n";
     lx.note(kI915 + "gt/intel_gt_regs.h, intel_engine_regs.h, intel_gpu_commands.h: register and command macros");
     return o + "} // namespace i915\n\n";
 }
@@ -795,7 +971,9 @@ int main(int argc, char** argv) {
         std::string body;
         body += genForcewake(lx);
         body += genMocs(lx);
+        body += genMtl(lx);
         body += genBufTrans(lx);
+        body += genCx0(lx);
         body += genCdclk(lx);
         body += genComboPll(lx);
         body += genProcmon(lx);
@@ -817,7 +995,9 @@ int main(int argc, char** argv) {
              "struct ComboBufTrans { uint8_t dw2_swing_sel, dw7_n_scalar, dw4_cursor_coeff, dw4_post_cursor_2, dw4_post_cursor_1; };\n"
              "struct CdclkVals { uint32_t refclk, cdclk; uint32_t divider, ratio; };\n"
              "struct ComboPll { uint32_t clock, dco_integer, dco_fraction, pdiv, kdiv, qdiv_mode, qdiv_ratio; };\n"
-             "struct Procmon { uint32_t dw1, dw9, dw10; };\n\n";
+             "struct Procmon { uint32_t dw1, dw9, dw10; };\n"
+             "struct C10Pll { uint32_t clock; uint8_t tx, cmn, pll[20]; };\n"
+             "struct C20Pll { uint32_t clock; uint16_t tx[3], cmn[4]; bool mpllb; uint16_t mpll[11]; };\n\n";
         o += body;
         o += "} // namespace fb::xe::tables\n";
         std::ofstream out(argv[2], std::ios::binary);

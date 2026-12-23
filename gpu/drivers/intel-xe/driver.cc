@@ -18,6 +18,13 @@ constexpr uint64_t kDriverLmem = 32ull << 20;      // CPU-visible LMEM kept for 
 constexpr uint64_t kDriverGgtt = 16ull << 20;      // GGTT space kept for driver objects
 constexpr uint64_t kPoolAlign = kBigPage;
 
+// MTL: DSM is all the CPU-visible memory there is, the driver keeps a quarter of it
+uint64_t driver_lmem(const Device& d) {
+    if (!d.mtl) return kDriverLmem;
+    const uint64_t q = (d.lmem_bar - d.lmem_lo) / 4 & ~(kBigPage - 1);
+    return q < kDriverLmem ? q : kDriverLmem;
+}
+
 size_t put_dec(char* out, size_t p, uint64_t v) {
     char t[20];
     size_t n = 0;
@@ -79,7 +86,7 @@ void adopt_gop_fb(Device& d, const abi::PciDevInfo& pinfo) {
     const uint64_t pages = (bytes + kPage - 1) / kPage;
     constexpr uint64_t kEntryMask = 0x00003ffffffff000ull;
     const uint64_t entries = (kRegBytes - kGsmOffset) / 8, ggtt_bytes = entries * kPage;
-    uint64_t gtt = 0;
+    uint64_t gtt = ~0ull;
     for (uint64_t e = 0; e + pages <= entries; ++e) {
         const uint64_t pte = d.mmio.rd64(static_cast<uint32_t>(kGsmOffset + e * 8));
         if ((pte & 3) != 3 || (pte & kEntryMask) != fw_off) continue;
@@ -93,11 +100,18 @@ void adopt_gop_fb(Device& d, const abi::PciDevInfo& pinfo) {
             break;
         }
     }
-    if (!gtt) {
+    if (gtt == ~0ull) {
         d.log("probe: firmware framebuffer found, but no GGTT scanout mapping");
         return;
     }
-    uint64_t pool = d.lmem_size - fw_off < (256ull << 20) ? d.lmem_size - fw_off : (256ull << 20);
+    if (!gtt) { // GGTT 0 stays unused: moving the plane needs the display engine
+        d.log("probe: firmware framebuffer at GGTT 0, not adopted");
+        return;
+    }
+    const uint64_t keep = d.mtl ? driver_lmem(d) : 0;
+    if (d.lmem_size - fw_off <= keep) return;
+    const uint64_t avail = d.lmem_size - fw_off - keep;
+    uint64_t pool = avail < (256ull << 20) ? avail : (256ull << 20);
     pool &= ~(kBigPage - 1);
     if (pool < bytes) pool = (bytes + kPage - 1) & ~(kPage - 1);
     if (pool < bytes) return;
@@ -119,13 +133,14 @@ bool pool_init(Device& d) {
         d.log("pool: firmware framebuffer bytes ", d.scanout.size);
         return true;
     }
-    const uint64_t cpu = d.lmem_bar - kLmemReserved;
+    const uint64_t cpu = d.lmem_bar - d.lmem_lo;
     uint64_t size = d.ggtt_size - 2 * kPage;
     if (cpu < size) size = cpu;
     // The pool is GGTT-mapped page by page; keep it modest so boot stays fast (and under the 4 GiB GGTT window).
     if (d.bmg && size > (256ull << 20)) size = 256ull << 20;
-    if (size <= kDriverLmem + kDriverGgtt + kPoolAlign) return d.fail("pool: CPU-visible LMEM too small");
-    size -= kDriverLmem + kDriverGgtt;
+    const uint64_t keep = driver_lmem(d) + kDriverGgtt;
+    if (size <= keep + kPoolAlign) return d.fail("pool: CPU-visible LMEM too small");
+    size -= keep;
     size &= ~(kPoolAlign - 1);
     d.scanout = lmem_alloc(d, size, kPoolAlign, true);
     if (!d.scanout || !ggtt_map(d, d.scanout, kPoolAlign)) return d.fail("pool: allocation failed");
@@ -134,6 +149,8 @@ bool pool_init(Device& d) {
 
 } // namespace
 } // namespace xe
+
+bool intel_xe_claims(uint16_t device) { return (device >= 0x4905u && device <= 0x4909u) || device == 0xE212u || device == 0xE223u; }
 
 FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     using namespace xe;
@@ -145,6 +162,8 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.devid = pinfo.device;
     d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     d.bmg = pinfo.device == 0xE212u || pinfo.device == 0xE223u;
+    d.mtl = mtl_device(pinfo.device);
+    if (d.bmg) d.gfx = 2000, d.uc_mocs = 3;
     if (!abi::pci_bar_va(pinfo, 0) || pinfo.bar[0].map_size < kRegBytes || !abi::pci_bar_va(pinfo, 2)) {
         d.log("probe: BAR0 address ", pinfo.bar[0].addr, " mapped ", pinfo.bar[0].map_size);
         d.log("probe: BAR2 address ", pinfo.bar[2].addr, " mapped ", pinfo.bar[2].map_size);
@@ -160,6 +179,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.log("probe: bar0 flags ", pinfo.bar[0].flags, " bar2 flags ", pinfo.bar[2].flags);
     if (d.bmg) d.log("probe: Battlemage GMD_ID ", d.rd(0x0d8c), d.vf ? " VF" : " PF");
     if (!(pinfo.bar[2].flags & abi::kPciBarWc)) d.log("probe: BAR2 is not write-combining, uploads are slow");
+    if (d.mtl && !mtl_identify(d)) return nullptr;
 
     // pcode reports uncore init complete; until then MMIO and LMEM accesses are blocked (xe_device.c:790-818).
     if (!d.vf) {
@@ -167,14 +187,15 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             d.log("probe: MMIO not alive, FORCEWAKE_MT ", d.rd(reg::kForcewakeMt));
             return nullptr;
         }
-        if (!pcode_wait_init(d, 10000)) {
+        if (!d.mtl && !pcode_wait_init(d, 10000)) {
             d.log("probe: pcode uncore init not ready, mailbox ", d.rd(reg::kPcodeMailbox),
                   " status ", d.rd(reg::kPcodeDg1Status));
             return nullptr;
         }
-        if (!lmem_ready(d)) return nullptr;
+        if (!d.mtl && !lmem_ready(d)) return nullptr;
     }
     fw_init(d);
+    if (d.mtl && !mtl_topology(d)) return nullptr;
     if (engines_stop(d)) { // the display only reads LMEM: nothing uses memory of an earlier driver now
         const int32_t kept = d.sys.dma_keep(d.bdf, true);
         if (kept == abi::kErrPerm) return d.fail("probe: another driver has the device"), nullptr;
@@ -182,7 +203,8 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     } else {
         d.log("probe: engines do not stop");
     }
-    if (!lmem_init(d)) return nullptr;
+    if (d.mtl ? !mtl_mem_init(d) : !lmem_init(d)) return nullptr;
+    if (d.mtl) adopt_gop_fb(d, pinfo);
     if (d.bmg) {
         adopt_gop_fb(d, pinfo);
         // Keeping the firmware console takes priority while the Xe2 display engine is not implemented: if the
@@ -200,7 +222,7 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     b.bpp = 32;
     b.pixels = reinterpret_cast<volatile uint32_t*>(cpu_ptr(d, d.scanout.lmem));
     b.vram_bytes = d.scanout.size;
-    set_info(d, d.bmg ? "bmg lmem " : "dg1 lmem ", d.lmem_size >> 20, " MiB");
+    set_info(d, d.mtl ? "mtl stolen " : d.bmg ? "bmg lmem " : "dg1 lmem ", (d.mtl ? d.lmem_size - d.lmem_lo : d.lmem_size) >> 20, " MiB");
     set_info(d, " pool ", d.scanout.size >> 20, " MiB");
 
     if (!display_init(d)) {
@@ -226,8 +248,8 @@ FbDev* probe_intel_xe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         sysmem_hook(d);
         if (rcs_init(d)) {
             set_info(d, " rcs");
-            if (d.bmg) {
-                set_info(d, " 3d sw"); // Xe2 3D pipeline state not implemented yet: gpu-srv software fallback
+            if (d.bmg || d.mtl) {
+                set_info(d, " 3d sw"); // Xe2 and Xe-LPG 3D pipeline state not implemented yet: gpu-srv software fallback
             } else if (render_init(d) && rect_init(d)) {
                 render_hook(d);
                 color_hooks(d);

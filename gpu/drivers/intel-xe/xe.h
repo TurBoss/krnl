@@ -18,9 +18,11 @@ struct Ppgtt;
 struct Engine;
 struct Render;
 
-// Forcewake domains, bit layout of tables::kFw*.
+// Forcewake domains, bit layout of tables::kFw*; the GT domain of the standalone media GT last.
 inline constexpr uint32_t kFwRender = 1u << 0, kFwGt = 1u << 1, kFwVdbox0 = 1u << 2, kFwVdbox2 = 1u << 3,
-                          kFwVebox0 = 1u << 4, kFwDomains = 5;
+                          kFwVebox0 = 1u << 4, kFwMediaGt = 1u << 5, kFwDomains = 6;
+// From 12.70 on the media GT has its own copy of the GT registers [0, 0x40000) at this offset (xe_gt_regs.h)
+inline constexpr uint32_t kMediaGsi = 0x380000;
 
 inline constexpr uint64_t kLmemReserved = 1ull << 20; // legacy low memory (intel_region_lmem.c:156-166)
 inline constexpr uint32_t kGsmOffset = 8u << 20;      // GGTT PTEs at BAR0 + 8 MiB (intel_ggtt.c:1190)
@@ -52,12 +54,21 @@ struct Device {
     uint16_t devid = 0;
     uint32_t bdf = 0; // PCI address
     bool bmg = false; // Battlemage (Xe2, 20.x): MTL+ forcewake ack, different engines/display
+    bool mtl = false; // Meteor/Arrow Lake (Xe-LPG, 12.70-12.74): integrated, stolen memory through LMEMBAR
+    uint16_t gfx = 1210;  // graphics IP version x100, from GMD_ID on MTL and later
+    uint8_t gfx_step = 0; // GMD_ID stepping: 0-3 A0-A3, 4 B0, ...
+    uint16_t media = 0;   // IP version x100 of the standalone media GT, 0 without one
+    uint16_t disp_ip = 0; // display IP version x100 where GMD_ID reports it
+    uint32_t dss = 0, eus = 0; // enabled DSS (Xe cores) and EUs per DSS from the fuses
+    uint32_t vdbox = 0, vebox = 0; // enabled media engines of the media GT
+    uint32_t uc_mocs = 1;          // MOCS index of the uncached entry, for commands and the CCTL defaults
     bool vf = false;  // SR-IOV VF: no pcode/forcewake access (Linux IS_SRIOV_VF)
     bool gop_fb = false; // scans out the firmware GOP framebuffer inside BAR2 (no Xe2 modeset yet)
     uint32_t gop_w = 0, gop_h = 0, gop_pitch = 0;
     volatile uint8_t* lmem_cpu = nullptr; // BAR2, CPU view of LMEM [0, lmem_bar)
     uint64_t lmem_end = 0;  // end of usable LMEM; above lmem_bar only the GPU reaches it
     uint64_t lmem_bar = 0;                // CPU-mapped bytes of BAR2
+    uint64_t lmem_lo = kLmemReserved;     // first usable LMEM offset
     uint64_t lmem_size = 0;               // usable LMEM: [0, GSMBASE)
     uint64_t dsm_base = 0, gsm_base = 0;  // stolen data / GTT memory inside LMEM
     gpu::RangeHeap cpu_heap;              // CPU-visible LMEM [1 MiB, lmem_bar)
@@ -103,6 +114,9 @@ struct Device {
     void delay_us(uint32_t us) const { sys.sleep_ms((us + 999) / 1000); }
     void log(const char* a, uint64_t v = ~0ull, const char* b = nullptr, uint64_t w = ~0ull) const;
     bool fail(const char* why);
+
+    // GMD_ID, MCR selector with steering semaphore, GT forcewake ack 0xdfc, standalone media GT (12.70 on)
+    [[nodiscard]] bool gmd() const { return gfx >= 1270; }
 };
 
 // uncore.cc
@@ -162,6 +176,12 @@ Mem sys_alloc(Device& d, uint64_t bytes); // zeroed system memory for the engine
 inline Mem pool_mem(const Device& d, uint64_t off, uint64_t bytes) { return {d.scanout.lmem + off, bytes, d.scanout.gtt + off, true}; }
 inline volatile uint8_t* mem_cpu(const Device& d, const Mem& m) { return m.sys ? m.sys : cpu_ptr(d, m.lmem); }
 inline void mem_free(Device& d, Mem& m) { lmem_free(d, m); }
+
+// mtl.cc
+bool mtl_device(uint16_t device);
+bool mtl_identify(Device& d); // before fw_init
+bool mtl_topology(Device& d);
+bool mtl_mem_init(Device& d);
 
 // display/*.cc
 bool display_init(Device& d);

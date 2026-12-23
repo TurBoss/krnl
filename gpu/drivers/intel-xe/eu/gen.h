@@ -87,6 +87,7 @@ struct Gen {
     uint32_t type_mask;        // operand types the execution units implement
     bool align16, align1_3src;
     bool has_lsc, has_dword_mul, has_systolic;
+    bool df_math;              // Xe-LPG: 64-bit float runs out of order in the math pipe (Mesa has_64bit_float_via_math_pipe)
     bool vec4_dispatch;        // vertex and geometry threads hold two vertices or primitives of four channels each (before Gfx8)
     bool split_send;           // messages take a second payload
     uint8_t scratch_bti;       // surface index of the scratch space
@@ -99,6 +100,7 @@ struct Gen {
 };
 
 const Gen* gen_for(uint32_t verx10); // nullptr when the generation is not described
+const Gen* gen_for_ip(uint32_t ip);  // by graphics IP version x100 (GMD_ID); tells Xe-LPG from Gfx12.5
 const Gen* gen_at(uint32_t index);   // enumeration for tests; nullptr past the end
 
 const char* op_name(Op op);
