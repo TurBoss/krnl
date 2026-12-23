@@ -3676,8 +3676,10 @@ $(USER_DIR)/glsuite.elf: tests/glsuite/main.cc tests/glsuite/gl4.cc tests/glsuit
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c tests/glsuite/precision.cc -o $(USER_DIR)/glsuite_precision.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/glsuite.o $(USER_DIR)/glsuite_gl4.o $(USER_DIR)/glsuite_gl43.o $(USER_DIR)/glsuite_precision.o $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB)
 
-# What drawing puts on the screen: OpenGL frames read back from /dev/fb0/data; deployed over NFS with 2dsuite and glbench
-all: $(USER_DIR)/fbsuite.elf $(USER_DIR)/2dsuite.elf $(USER_DIR)/glbench.elf
+# What drawing puts on the screen: OpenGL frames read back from /dev/fb0/data; deployed over NFS with 2dsuite and glbench.
+# GL programs need the rivr JIT for shading, so arches without a backend (m68k) leave them out.
+GL_JIT_ELFS := $(if $(RIVR_JIT_BACKEND),$(USER_DIR)/fbsuite.elf $(USER_DIR)/glbench.elf)
+all: $(USER_DIR)/2dsuite.elf $(GL_JIT_ELFS)
 
 $(USER_DIR)/fbsuite.elf: tests/fbsuite/main.cc user/common/fbshown.h include/GL/gl.h $(USER_GL_LIBS) $(LIBC_LIB) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -3883,7 +3885,7 @@ $(KERN_LIB): $(KERN_OBJS)
 
 NFS_DIR ?= /mnt
 
-deploy-nfs: all $(USER_DIR)/gltest.elf $(USER_DIR)/glsuite.elf
+deploy-nfs: all $(if $(RIVR_JIT_BACKEND),$(USER_DIR)/gltest.elf $(USER_DIR)/glsuite.elf)
 	@mkdir -p $(NFS_DIR)/$(ARCH)/bin
 	@if [ -f $(BUILD_DIR)/krnl.elf ]; then cp $(BUILD_DIR)/krnl.elf $(NFS_DIR)/$(ARCH)/krnl.elf; fi
 	@if [ -f $(BUILD_DIR)/krnl.bzImage ]; then cp $(BUILD_DIR)/krnl.bzImage $(NFS_DIR)/$(ARCH)/krnl.bzImage; fi
@@ -3908,7 +3910,7 @@ deploy-nfs: all $(USER_DIR)/gltest.elf $(USER_DIR)/glsuite.elf
 ifneq ($(ARCH),sparc)
 all: $(BUILD_DIR)/heap-ring.ok
 endif
-$(BUILD_DIR)/heap-ring.ok: $(USER_ELFS) $(EXT2_BIN_ELFS) $(USER_DIR)/fbsuite.elf $(USER_DIR)/glbench.elf $(USER_DIR)/vksuite.elf $(USER_DIR)/vklost.elf $(USER_DIR)/shmbuf.elf
+$(BUILD_DIR)/heap-ring.ok: $(USER_ELFS) $(EXT2_BIN_ELFS) $(GL_JIT_ELFS) $(USER_DIR)/vksuite.elf $(USER_DIR)/vklost.elf $(USER_DIR)/shmbuf.elf
 	@llvm-nm -A $(USER_DIR)/*.elf 2>/dev/null | awk '/ _ZN9krnl_libc6t_selfE$$/ { sub(/: .*/, ""); libc[$$0] = 1 } \
 		/ W _ZN3usr(9heap_ring|12heap_session)Ev$$/ { sub(/: .*/, ""); weak[$$0] = 1 } / T _ZN3usr9heap_ringEv$$/ { ++n } \
 		END { for (f in weak) if (f in libc) { print f ": heap_ring() or heap_session() is not that of libc"; bad = 1 } exit bad || !n }'
