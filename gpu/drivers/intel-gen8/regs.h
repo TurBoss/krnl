@@ -118,6 +118,26 @@ inline constexpr uint32_t kTransInterlaceMask = 3u << 21;
 // time 24:16, line time 8:0, 0.125 us), WM_MISC data buffer partitioning 0; SSKPD the memory latencies (vol 11 p.191)
 inline constexpr uint32_t kWmPipe = 0x45100, kWmLp1 = 0x45108, kWmLpSpr1 = 0x45120, kWmLinetime = 0x45270;
 inline constexpr uint32_t kWmMisc = 0x45260, kWmLpEnable = 1u << 31, kSskpd = 0x145d10;
+// HSW/BDW PWR_WELL_CTL2, the driver's request of the display power well (BDW vol 2c p.1198). Registers with Power
+// "off/on" in vol 2c are in it: transcoders A-C, pipes B and C, DP_TP_CTL and AUX of DDI B-E.
+inline constexpr uint32_t kPwrWellCtl2 = 0x45404, kPwrWellReq = 1u << 31, kPwrWellState = 1u << 30;
+// SKL PWR_WELL_CTL2 (vol 2c part 2 p.690-692): power well 2 request 31, state 30; IO power request and state of DDI
+// A and E 3:2, B 5:4, C 7:6, D 9:8. Power well 2 holds transcoders A-C, pipes B and C, DP_TP_CTL and AUX of DDI B-E
+// (Power PG2 in vol 2c); pipe A, transcoder EDP and DDI A are in power well 1.
+inline constexpr uint32_t kPw2Req = 1u << 31, kPw2State = 1u << 30;
+constexpr uint32_t io_power_req(uint32_t port) { return port == 0 || port == 4 ? 1u << 3 : 1u << (2 * port + 3); }
+// FUSE_STATUS PG2 distribution done 25: KBL vol 2c part 1 (the SKL PRM marks it reserved; the same display)
+inline constexpr uint32_t kFuseStatus = 0x42000, kFusePg2Done = 1u << 25;
+inline constexpr uint32_t kCdclkCtl = 0x46000;
+
+// SKL universal plane 1 and cursor of pipe A (vol 2c part 2 p.558, p.608-612): PLANE_WM levels 0-7 (enable 31,
+// lines 18:14, blocks 9:0), PLANE_WM_TRANS, PLANE_BUF_CFG and CUR_BUF_CFG (end 25:16 and start 9:0 in blocks)
+inline constexpr uint32_t kPlaneWm = 0x70240, kPlaneWmTrans = 0x70268, kPlaneBufCfg = 0x7027c, kCurBufCfg = 0x7017c;
+inline constexpr uint32_t kSklWmEnable = 1u << 31, kSklWmLinesShift = 14;
+// GT driver mailbox (SKL vol 12 p.135: interface 0x138124, data0 0x138128, data1 0x13812c; p.198 prints 0x13812c for
+// the interface): run/busy 31, the command 7:0, which reads back 0 on success
+inline constexpr uint32_t kPcodeMailbox = 0x138124, kPcodeData0 = 0x138128, kPcodeData1 = 0x13812c, kPcodeBusy = 1u << 31;
+inline constexpr uint32_t kPcodeReadLatency = 0x06, kPcodeSagv = 0x21;
 
 // BDW panel fitter, one per pipe (vol 2c PF_CTRL): enable, pipe 30:29, medium filter 0
 inline constexpr uint32_t kPfWinPos = 0x68070, kPfWinSize = 0x68074, kPfCtl = 0x68080, kPfPipeStride = 0x800;

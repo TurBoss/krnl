@@ -1,8 +1,10 @@
-// Intel Broadwell DDI mode set: HDMI/DVI from a WRPLL, DP from the LCPLL with link training, PRM watermarks
+// Intel Broadwell, Skylake, Kaby Lake and Coffee Lake DDI mode set: HDMI/DVI and DP with link training, PRM
+// watermarks; BDW references are to the BDW PRM, SKL ones to the SKL PRM
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "gen8.h"
+#include "pll.h"
 #include "regs.h"
 #include "drivers/intel-common/ddi.h"
 #include "drivers/intel-common/wrpll.h"
@@ -13,7 +15,7 @@ namespace ddi = intel::ddi;
 
 namespace {
 
-constexpr uint32_t kHdmiMaxKhz = 300000, kDviMaxKhz = 165000; // vol 11 p.111 Maximum Port Link Rate
+constexpr uint32_t kHdmiMaxKhz = 300000, kDviMaxKhz = 165000; // BDW vol 11 p.111, SKL vol 12 p.122
 constexpr uint32_t kTwoFramesUs = 100000;
 constexpr uint32_t kWmPipeMax = 255;                           // vol 11 p.185, primary plane
 constexpr uint32_t kWmLpMaxOne = 2047, kWmLpMaxMany = 1024;    // vol 11 p.186, primary plane without sprite
@@ -29,6 +31,18 @@ uint32_t wm_method2(const modes::ModeTiming& m, uint32_t lat10) {
 }
 
 bool is_dp(const Display& s) { return s.mode == reg::kDdiModeDpSst; }
+
+// Watermarks of either generation, and the SKL display buffer of the plane
+struct ModeWm {
+    BdwWm bdw;
+    SklWm skl;
+    uint32_t buf_cfg = 0;
+    bool one_pipe = true;
+};
+
+uint32_t cdclk_khz(const Device& d) {
+    return d.gen9() ? ddi::skl_cdclk_khz(d.rd(reg::kCdclkCtl)) : ddi::bdw_cdclk_khz(d.rd(ddi::kLcpllCtl));
+}
 
 uint32_t port_limit(const Display& s) {
     if (is_dp(s)) return (s.dpcd[1] * 27000u < 540000 ? s.dpcd[1] * 27000u : 540000) * (s.dpcd[2] & 0x1f) / 3; // 24 bpp
@@ -63,13 +77,21 @@ bool dp_pick(Display& s, const modes::ModeTiming& m, uint32_t start_rate) {
     return false;
 }
 
+// The driver's request of the display power well, left on (enable sequence step 1, vol 11 p.102: 20 us)
+bool power_well_on(const Device& d) {
+    if ((d.rd(reg::kPwrWellCtl2) & (reg::kPwrWellReq | reg::kPwrWellState)) == (reg::kPwrWellReq | reg::kPwrWellState)) return true;
+    d.rmw(reg::kPwrWellCtl2, 0, reg::kPwrWellReq);
+    return d.wait(reg::kPwrWellCtl2, reg::kPwrWellState, reg::kPwrWellState, 20);
+}
+
 bool clock_used(const Device& d, uint32_t clk) {
     for (uint32_t p = 0; p < 5; ++p)
         if (p != d.disp.port && (d.rd(ddi::port_clk_sel(p)) & ddi::kClkNone) == clk) return true;
     return false;
 }
 
-// Disable sequence (vol 11 p.105, p.107) for the transcoder and its port; the PLL goes off unless another port uses it
+// Disable sequence (BDW vol 11 p.105, p.107; SKL vol 12 p.113, p.115) for the transcoder and its port; the PLL goes
+// off unless another port uses it. The power wells stay on.
 void disable(Device& d) {
     const Display& s = d.disp;
     d.wr(reg::kPlaneCtl + s.pipe, 0);
@@ -77,14 +99,21 @@ void disable(Device& d) {
     d.rmw(reg::kPipeConf + s.trans, reg::kTransEnable, 0);
     if (!d.wait(reg::kPipeConf + s.trans, reg::kTransState, 0, kTwoFramesUs)) d.log("modeset: transcoder did not stop");
     d.wr(ddi::kFuncCtl + s.trans, 0); // DDI select none
-    const uint32_t pf = s.pipe / reg::kPipeStride * reg::kPfPipeStride;
-    d.wr(reg::kPfCtl + pf, 0);
-    d.wr(reg::kPfWinSize + pf, 0);
+    if (d.gen9()) {
+        const uint32_t ps = s.pipe / reg::kPipeStride * reg::kPsPipeStride;
+        d.wr(reg::kPsCtrl + ps, 0);
+        d.wr(reg::kPsWinSize + ps, 0);
+    } else {
+        const uint32_t pf = s.pipe / reg::kPipeStride * reg::kPfPipeStride;
+        d.wr(reg::kPfCtl + pf, 0);
+        d.wr(reg::kPfWinSize + pf, 0);
+    }
     d.wr(ddi::trans_clk_sel(s.trans / reg::kPipeStride), ddi::kTransClkNone);
     const uint32_t buf = d.rd(ddi::buf_ctl(s.port));
     d.wr(ddi::buf_ctl(s.port), buf & ~ddi::kBufEnable);
     d.rmw(ddi::dp_tp_ctl(s.port), ddi::kTpEnable, 0);
     if (buf & ddi::kBufEnable) (void)d.wait(ddi::buf_ctl(s.port), ddi::kBufIdle, ddi::kBufIdle, 100);
+    if (d.gen9()) return skl_dpll_off(d, s.port);
     const uint32_t clk = d.rd(ddi::port_clk_sel(s.port)) & ddi::kClkNone;
     d.wr(ddi::port_clk_sel(s.port), ddi::kClkNone);
     if (clock_used(d, clk)) return;
@@ -92,8 +121,8 @@ void disable(Device& d) {
     if (clk == ddi::kClkSpll) d.rmw(ddi::kSpllCtl, ddi::kSpllEnable, 0);
 }
 
-// Pipe source, transcoder timings, WM_PIPE and line time (enable sequence step 5f, vol 11 p.103)
-void timings(Device& d, const modes::ModeTiming& m, const BdwWm& wm) {
+// Pipe source, transcoder timings and the watermarks (BDW vol 11 p.103 step 5f, SKL vol 12 p.112 step 6f)
+void timings(Device& d, const modes::ModeTiming& m, const ModeWm& wm) {
     const Display& s = d.disp;
     const uint32_t t = s.trans, pipe = s.pipe / reg::kPipeStride;
     d.wr(reg::kPipeSrc + s.pipe, uint32_t(m.hdisplay - 1) << 16 | uint32_t(m.vdisplay - 1));
@@ -104,8 +133,9 @@ void timings(Device& d, const modes::ModeTiming& m, const BdwWm& wm) {
     d.wr(reg::kVblank + t, uint32_t(m.vtotal - 1) << 16 | uint32_t(m.vdisplay - 1));
     d.wr(reg::kVsync + t, uint32_t(m.vsync_end - 1) << 16 | uint32_t(m.vsync_start - 1));
     d.wr(reg::kVsyncShift + t, 0);
-    d.wr(reg::kWmLinetime + pipe * 4, wm.linetime);
-    d.wr(reg::kWmPipe + pipe * 4, wm.pipe);
+    if (d.gen9()) return skl_wm_write(d, wm.skl, wm.buf_cfg, wm.one_pipe);
+    d.wr(reg::kWmLinetime + pipe * 4, wm.bdw.linetime);
+    d.wr(reg::kWmPipe + pipe * 4, wm.bdw.pipe);
 }
 
 uint32_t func_ctl(const Display& s, const modes::ModeTiming& m, uint32_t mode) {
@@ -121,33 +151,66 @@ void trans_on(Device& d) {
     (void)d.rd(reg::kPipeConf + s.trans);
 }
 
-// HDMI and DVI enable sequence (vol 11 p.106): WRPLL, port clock, transcoder, then the port
-bool enable_tmds(Device& d, const modes::ModeTiming& m, const BdwWm& wm, uint32_t buf_keep) {
+// SKL port PLL and DDI IO power (vol 12 p.111 steps 3-4)
+bool skl_port_clock(Device& d, uint32_t ctrl1, uint32_t cfgcr1, uint32_t cfgcr2) {
+    return skl_dpll_on(d, d.disp.port, ddi::kCtrl1Override | ctrl1, cfgcr1, cfgcr2) && skl_io_power_on(d, d.disp.port);
+}
+
+void load_trans(Device& d, bool hdmi) {
+    if (d.gen9()) return skl_buf_trans(d, d.disp.port, hdmi);
+    ddi::load_buf_trans(d, d.disp.port, ddi::kBdwDp, ddi::kBdwHdmi[ddi::kBdwHdmiDefault]);
+}
+
+// HDMI/DVI port clock: a WRPLL on BDW, a DPLL in HDMI mode on SKL (vol 12 p.131)
+bool tmds_clock(Device& d, const modes::ModeTiming& m) {
     const Display& s = d.disp;
+    if (d.gen9()) {
+        SklWrpll w;
+        if (!skl_wrpll(m.clock, w)) return d.fail("modeset: no DPLL dividers for the pixel clock");
+        return skl_port_clock(d, ddi::kCtrl1Hdmi, w.cfgcr1, w.cfgcr2);
+    }
     intel::Wrpll w;
     if (!intel::wrpll(m.clock * 1000, w)) return d.fail("modeset: no WRPLL dividers for the pixel clock");
     const uint32_t n = clock_used(d, ddi::kClkWrpll1) ? 1 : 0;
     if (n && clock_used(d, ddi::kClkWrpll2)) return d.fail("modeset: both WRPLLs in use");
     ddi::wrpll_enable(d, n, w);
     d.wr(ddi::port_clk_sel(s.port), n ? ddi::kClkWrpll2 : ddi::kClkWrpll1);
+    return true;
+}
+
+// HDMI and DVI enable sequence (BDW vol 11 p.106, SKL vol 12 p.114): port clock, transcoder, then the port
+bool enable_tmds(Device& d, const modes::ModeTiming& m, const ModeWm& wm, uint32_t buf_keep) {
+    const Display& s = d.disp;
+    if (!tmds_clock(d, m)) return false;
     d.wr(ddi::trans_clk_sel(s.trans / reg::kPipeStride), ddi::trans_clk(s.port));
     timings(d, m, wm);
     d.wr(ddi::kFuncCtl + s.trans, func_ctl(s, m, s.info.hdmi ? ddi::kModeHdmi : ddi::kModeDvi));
     trans_on(d);
-    ddi::load_buf_trans(d, s.port, ddi::kBdwDp, ddi::kBdwHdmi[ddi::kBdwHdmiDefault]);
+    load_trans(d, true);
     d.wr(ddi::buf_ctl(s.port), ddi::kBufEnable | buf_keep);
     (void)d.rd(ddi::buf_ctl(s.port));
     return true;
 }
 
-// DP enable sequence (vol 11 p.102-103): LCPLL port clock, training, then the transcoder
-bool enable_dp(Device& d, const modes::ModeTiming& m, const BdwWm& wm, uint32_t buf_keep) {
-    Display& s = d.disp;
-    const uint32_t clk = ddi::dp_port_clk(s.link.rate);
+// DP port clock: an LCPLL output on BDW, a DPLL without SSC on SKL (vol 12 p.130)
+bool dp_clock(Device& d, uint32_t rate) {
+    if (d.gen9()) {
+        const uint32_t code = ddi::skl_rate_code(rate);
+        return code != ~0u ? skl_port_clock(d, code << 1, 0, 0) : d.fail("modeset: no DPLL link rate");
+    }
+    const uint32_t clk = ddi::dp_port_clk(rate);
     if (clk == ddi::kClkNone) return d.fail("modeset: no LCPLL output for the link rate");
-    d.wr(ddi::port_clk_sel(s.port), clk);
-    ddi::load_buf_trans(d, s.port, ddi::kBdwDp, ddi::kBdwHdmi[ddi::kBdwHdmiDefault]);
+    d.wr(ddi::port_clk_sel(d.disp.port), clk);
+    return true;
+}
+
+// DP enable sequence (BDW vol 11 p.102-103, SKL vol 12 p.111-112): port clock, training, then the transcoder
+bool enable_dp(Device& d, const modes::ModeTiming& m, const ModeWm& wm, uint32_t buf_keep) {
+    Display& s = d.disp;
+    if (!dp_clock(d, s.link.rate)) return false;
+    load_trans(d, false);
     ddi::DpPort<Device> port{d, s.port, buf_keep};
+    port.edp_late_normal = !d.gen9();
     if (!intel::dp_link_train(d, s.aux, s.link, port)) return false;
     d.wr(ddi::trans_clk_sel(s.trans / reg::kPipeStride), ddi::trans_clk(s.port));
     timings(d, m, wm);
@@ -190,26 +253,48 @@ bool bdw_watermarks(uint64_t sskpd, const modes::ModeTiming& m, uint32_t cdclk_k
     return true;
 }
 
-uint32_t bdw_max_clock(const Device& d) {
+uint32_t ddi_max_clock(const Device& d) {
     const Display& s = d.disp;
-    if (d.chip.platform != Platform::kBdw || !s.port || s.port > 3 || s.trans == reg::kTransEdp || !s.info.valid) return 0;
+    const Platform p = d.chip.platform;
+    if (p != Platform::kBdw && p != Platform::kSkl && p != Platform::kKbl && p != Platform::kCfl) return 0;
+    if (!s.port || s.port > 3 || s.trans == reg::kTransEdp || !s.info.valid) return 0;
     if (is_dp(s) ? !s.aux.ctl : !s.info.digital) return 0;
-    const uint32_t cdclk = ddi::bdw_cdclk_khz(d.rd(ddi::kLcpllCtl)), port = port_limit(s); // pipe ratio 1 (vol 11 p.110)
+    const uint32_t cdclk = cdclk_khz(d), port = port_limit(s); // pipe ratio 1 (BDW vol 11 p.110, SKL vol 12 p.121)
     return port < cdclk ? port : cdclk;
 }
 
-bool bdw_modeset(Device& d, const modes::ModeTiming& m) {
+namespace {
+
+// SKL: memory latencies, the plane's display buffer and its watermarks; SAGV only with one pipe that hides its block
+bool skl_mode_wm(Device& d, const modes::ModeTiming& m, ModeWm& wm) {
     Display& s = d.disp;
-    if (!m.clock || !m.htotal || !m.vtotal || (m.flags & modes::kModeInterlace) || m.clock > bdw_max_clock(d))
+    if (!s.lat_read && !(s.lat_read = skl_latencies(d, s.lat10))) return d.fail("modeset: no memory latencies from the mailbox");
+    uint32_t alloc = 0;
+    if (!skl_ddb(d, wm.one_pipe, wm.buf_cfg, alloc)) return d.fail("modeset: display buffer below the plane minimum");
+    if (!skl_watermarks(s.lat10, m, alloc, wm.skl)) return d.fail("modeset: level 0 watermark above the display buffer");
+    skl_sagv(d, wm.one_pipe && wm.skl.sagv);
+    return true;
+}
+
+} // namespace
+
+bool ddi_modeset(Device& d, const modes::ModeTiming& m) {
+    Display& s = d.disp;
+    if (!m.clock || !m.htotal || !m.vtotal || (m.flags & modes::kModeInterlace) || m.clock > ddi_max_clock(d))
         return d.fail("modeset: timing not supported on this port");
-    const bool one_pipe = !other_pipes(d);
-    uint64_t sskpd = d.rd(reg::kSskpd) | uint64_t{d.rd(reg::kSskpd + 4)} << 32;
-    BdwWm wm;
-    if (!bdw_watermarks(sskpd, m, ddi::bdw_cdclk_khz(d.rd(ddi::kLcpllCtl)), one_pipe, wm))
-        return d.fail("modeset: primary watermark above the WM_PIPE maximum");
+    ModeWm wm;
+    wm.one_pipe = !other_pipes(d);
+    if (d.gen9()) {
+        if (!skl_mode_wm(d, m, wm)) return false;
+    } else {
+        const uint64_t sskpd = d.rd(reg::kSskpd) | uint64_t{d.rd(reg::kSskpd + 4)} << 32;
+        if (!bdw_watermarks(sskpd, m, cdclk_khz(d), wm.one_pipe, wm.bdw))
+            return d.fail("modeset: primary watermark above the WM_PIPE maximum");
+    }
     if (!s.plane_ctl) s.plane_ctl = d.rd(reg::kPlaneCtl + s.pipe);
     const uint32_t buf_keep = d.rd(ddi::buf_ctl(s.port)) & 1u << 16; // port reversal as the firmware set it
-    lp_off(d);
+    if (d.gen9() ? !skl_power_on(d) : !power_well_on(d)) return d.fail("modeset: display power well did not enable");
+    if (!d.gen9()) lp_off(d);
     disable(d);
     bool ok = false;
     if (is_dp(s)) {
@@ -219,7 +304,7 @@ bool bdw_modeset(Device& d, const modes::ModeTiming& m) {
         disable(d);
     }
     if (!ok) return d.fail("modeset: the port did not come up");
-    for (uint32_t i = 0; i < 3; ++i) d.wr(reg::kWmLpSpr1 + i * 4, 0), d.wr(reg::kWmLp1 + i * 4, wm.lp[i]);
+    for (uint32_t i = 0; i < 3 && !d.gen9(); ++i) d.wr(reg::kWmLpSpr1 + i * 4, 0), d.wr(reg::kWmLp1 + i * 4, wm.bdw.lp[i]);
     s.timing = m, s.active_w = m.hdisplay, s.active_h = m.vdisplay, s.max_w = m.hdisplay, s.max_h = m.vdisplay;
     s.refresh = modes::mode_refresh(m);
     d.log("modeset: ", uint64_t{m.hdisplay} << 16 | m.vdisplay, " pixel clock kHz ", m.clock);

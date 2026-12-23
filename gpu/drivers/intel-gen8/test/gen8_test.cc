@@ -653,6 +653,7 @@ void check_pipe(BdwFw& f, const modes::ModeTiming& t) {
     CHECK(Model::at(reg::kWmPipe) == wm.pipe && Model::at(reg::kWmLinetime) == wm.linetime && wm.lp[0]);
     for (uint32_t i = 0; i < 3; ++i) CHECK(Model::at(reg::kWmLp1 + i * 4) == wm.lp[i]);
     const size_t lp_off = f.at(reg::kWmLp1, ~0u, 0), plane_off = f.at(reg::kPlaneCtl, ~0u, 0);
+    CHECK(Model::at(reg::kPwrWellCtl2) & reg::kPwrWellState);
     const size_t trans_off = f.at(reg::kPipeConf, reg::kTransEnable, 0), func_off = f.at(reg::kDdiFuncCtl, ~0u, 0);
     const size_t buf_off = f.at(ddi::buf_ctl(f.d.disp.port), ddi::kBufEnable, 0);
     const size_t clk_off = f.at(ddi::port_clk_sel(f.d.disp.port), ~0u, ddi::kClkNone);
@@ -668,13 +669,13 @@ void test_modeset_tmds(bool hdmi) {
     namespace ddi = intel::ddi;
     const uint32_t errors = g_card.errors, port = hdmi ? 1 : 2;
     BdwFw f(port, hdmi ? reg::kDdiModeHdmi : reg::kDdiModeDvi, make_edid_modes({k1080, k720, k1440}, hdmi));
-    CHECK(f.d.disp.info.hdmi == hdmi && bdw_max_clock(f.d) == (hdmi ? 300000u : 165000u));
+    CHECK(f.d.disp.info.hdmi == hdmi && ddi_max_clock(f.d) == (hdmi ? 300000u : 165000u));
     g_card.step = 10;
-    const bool big = bdw_modeset(f.d, timing(k1440)); // 241.5 MHz: HDMI only
+    const bool big = ddi_modeset(f.d, timing(k1440)); // 241.5 MHz: HDMI only
     CHECK(big == hdmi);
     f.m.log.clear();
     const modes::ModeTiming t = timing(k1080);
-    CHECK(bdw_modeset(f.d, t));
+    CHECK(ddi_modeset(f.d, t));
     g_card.step = 0;
     check_pipe(f, t);
     intel::Wrpll w;
@@ -699,10 +700,10 @@ void test_modeset_dp() {
     s.want_vs = 1, s.fail_rate = 162000;
     f.d.disp.aux = {0xe4210, ddi::aux_send(125000)};
     for (const auto& [a, v] : s.dpcd) f.d.disp.dpcd[a] = v;
-    CHECK(bdw_max_clock(f.d) == 270000 * 4 / 3);
+    CHECK(ddi_max_clock(f.d) == 270000 * 4 / 3);
     const modes::ModeTiming t = timing(k1080);
     g_card.step = 10;
-    CHECK(bdw_modeset(f.d, t));
+    CHECK(ddi_modeset(f.d, t));
     g_card.step = 0;
     check_pipe(f, t);
     CHECK(s.trained && s.dpcd[0x100] == 10 && (s.dpcd[0x101] & 0x1f) == 2 && f.d.disp.link.rate == 270000 && f.d.disp.link.lanes == 2);
@@ -713,10 +714,167 @@ void test_modeset_dp() {
     CHECK(Model::at(reg::kDataM1) == ((mn.tu - 1) << 25 | mn.data_m) && Model::at(reg::kDataN1) == mn.data_n);
     CHECK(Model::at(reg::kLinkM1) == mn.link_m && Model::at(reg::kLinkN1) == mn.link_n);
     CHECK((Model::at(ddi::dp_tp_ctl(2)) & ddi::kTpPatMask) == ddi::kTpNormal && (Model::at(ddi::buf_ctl(2)) & (1u << 16 | ddi::kBufEnable)));
+    CHECK(f.at(reg::kPwrWellCtl2, reg::kPwrWellReq, reg::kPwrWellReq) < f.at(reg::kWmLp1, ~0u, 0)); // the power well first
     // the port trains before TRANS_CLK_SEL and the transcoder (vol 11 p.102 step 4 before 5)
     const size_t buf_on = f.at(ddi::buf_ctl(2), ddi::kBufEnable, ddi::kBufEnable);
     CHECK(f.at(ddi::port_clk_sel(2), ~0u, ddi::kClkLcpll810) < buf_on && buf_on < f.at(ddi::trans_clk_sel(0), ~0u, ddi::trans_clk(2)));
     if (g_card.errors != errors) printf("modeset: DP failed\n");
+}
+
+// SKL watermarks: the PRM's example (vol 12 p.198, 7.5 us at 148.5 MHz, htotal 2200, 1920 wide: 10 blocks, 1 line)
+// and the levels above it: 19, 30 and 100 us, level 4 invalid
+void test_skl_wm() {
+    modes::ModeTiming m;
+    m.clock = 148500, m.htotal = 2200, m.hdisplay = 1920;
+    const uint16_t lat[8] = {75, 190, 300, 1000, 0, 400, 400, 400};
+    const auto wm = [](uint32_t lines, uint32_t blocks) { return reg::kSklWmEnable | lines << 14 | blocks; };
+    SklWm w;
+    CHECK(skl_watermarks(lat, m, 860, w) && w.linetime == 119 && w.sagv);
+    CHECK(w.level[0] == wm(1, 10) && w.level[1] == wm(2, 25) && w.level[2] == wm(3, 37) && w.level[3] == wm(7, 107));
+    CHECK(!w.level[4] && !w.level[5] && !w.level[7]);
+    // 30 blocks end it at level 2, which takes SAGV's 30 us with it
+    CHECK(skl_watermarks(lat, m, 30, w) && w.level[1] == wm(2, 25) && !w.level[2] && !w.level[3] && !w.sagv);
+    const uint16_t deep[8] = {75, 5000, 0, 0, 0, 0, 0, 0}; // 34 lines
+    CHECK(skl_watermarks(deep, m, 860, w) && w.level[0] && !w.level[1]);
+    CHECK(!skl_watermarks(lat, m, 10, w)); // level 0 needs 10 blocks below the allocation
+}
+
+// SKL memory latencies over the mailbox: level 5 reads 0, so 5-7 are invalid; level 0 reads 0, so 2 us more each
+void test_skl_latency() {
+    g_card.regs.assign(g_card.regs.size(), 0);
+    Model m(false);
+    Device d;
+    d.chip = {0x1912, Platform::kSkl, true, platform_info(Platform::kSkl).name};
+    d.info_hw = &platform_info(Platform::kSkl);
+    m.lat_sets[0] = 10u << 24 | 5u << 16 | 4u << 8, m.lat_sets[1] = 40u << 24 | 30u << 16 | 20;
+    uint16_t lat[8];
+    CHECK(skl_latencies(d, lat) && lat[0] == 20 && lat[1] == 60 && lat[2] == 70 && lat[3] == 120 && lat[4] == 220);
+    CHECK(!lat[5] && !lat[6] && !lat[7]);
+    m.lat_sets[0] = 7u | 9u << 8 | 11u << 16 | 13u << 24, m.lat_sets[1] = 15u | 17u << 8 | 19u << 16 | 21u << 24;
+    CHECK(skl_latencies(d, lat) && lat[0] == 70 && lat[7] == 210);
+}
+
+// What the firmware left on SKL/KBL: pipe A on DDI `port` from DPLL2, DDI D on DPLL1 in HDMI mode
+struct SklFw {
+    Model m{false};
+    Device d;
+    SklFw(Platform p, uint16_t device, uint32_t port, uint32_t mode, std::vector<uint8_t> edid, uint32_t cdclk_mhz2) {
+        namespace ddi = intel::ddi;
+        g_card.regs.assign(g_card.regs.size(), 0);
+        d.chip = {device, p, true, platform_info(p).name};
+        d.info_hw = &platform_info(p);
+        Model::at(reg::kPlaneCtl) = reg::kPlaneEnable | reg::kFmtXrgb8888Gen9;
+        Model::at(reg::kDdiFuncCtl) = reg::kDdiFuncEnable | port << reg::kDdiSelectShift | mode << reg::kDdiModeShift;
+        Model::at(reg::kPipeConf) = reg::kTransEnable | reg::kTransState;
+        Model::at(ddi::kDpllCtrl1) = (ddi::kCtrl1Override | 2u << 1) << ddi::ctrl1_shift(2) | (ddi::kCtrl1Override | ddi::kCtrl1Hdmi) << ddi::ctrl1_shift(1);
+        Model::at(ddi::kDpllCtrl2) = ddi::ctrl2_map(port, 2) | ddi::ctrl2_map(3, 1);
+        Model::at(ddi::kSklPllCtl[1]) = Model::at(ddi::kSklPllCtl[2]) = ddi::kSklPllEnable;
+        Model::at(ddi::kDpllStatus) = ddi::dpll_lock(0) | ddi::dpll_lock(1) | ddi::dpll_lock(2);
+        Model::at(ddi::buf_ctl(port)) = ddi::kBufEnable | 1u << 16; // port reversal
+        Model::at(reg::kFuseStatus) = reg::kFusePg2Done;
+        Model::at(reg::kCdclkCtl) = cdclk_mhz2 - 2; // CD Frequency Decimal: MHz less 1 in U10.1
+        m.lat_sets[0] = 19u << 8 | 30u << 16 | 100u << 24, m.lat_sets[1] = 0;
+        d.disp.port = port, d.disp.mode = mode, d.disp.edid.clear();
+        for (uint8_t b : edid) (void)d.disp.edid.push(b);
+        CHECK(modes::edid_parse(d.disp.edid.data(), d.disp.edid.size(), d.disp.info));
+        m.logging = true;
+    }
+    size_t at(uint32_t r, uint32_t mask, uint32_t v) const {
+        for (size_t i = 0; i < m.log.size(); ++i)
+            if (m.log[i].first == r && (m.log[i].second & mask) == v) return i;
+        return m.log.size();
+    }
+};
+
+// SKL transcoder, watermarks, power and the order shared by DP and HDMI (vol 12 p.111-115)
+void check_skl_pipe(SklFw& f, const modes::ModeTiming& t, uint32_t dpll) {
+    namespace ddi = intel::ddi;
+    const uint32_t port = f.d.disp.port;
+    CHECK(Model::at(reg::kPipeSrc) == (uint32_t(t.hdisplay - 1) << 16 | (t.vdisplay - 1)));
+    CHECK(Model::at(reg::kHtotal) == (uint32_t(t.htotal - 1) << 16 | (t.hdisplay - 1)));
+    CHECK((Model::at(reg::kPipeConf) & (reg::kTransEnable | reg::kTransState)) == (reg::kTransEnable | reg::kTransState));
+    CHECK(Model::at(ddi::trans_clk_sel(0)) == ddi::trans_clk(port));
+    // 19 us at level 0 (the mailbox's 0 us level reads 2 us more), 21, 32 and 102 us above it
+    const uint16_t lat[8] = {20, 210, 320, 1020, 0, 0, 0, 0};
+    SklWm wm;
+    CHECK(skl_watermarks(lat, t, 860, wm) && f.d.disp.lat_read);
+    for (uint32_t l = 0; l < 8; ++l) CHECK(Model::at(reg::kPlaneWm + l * 4) == wm.level[l]);
+    CHECK(Model::at(reg::kWmLinetime) == wm.linetime && !Model::at(reg::kPlaneWmTrans) && f.m.sagv == (wm.sagv ? 3 : 0));
+    CHECK(Model::at(reg::kPlaneBufCfg) == 859u << 16 && Model::at(reg::kCurBufCfg) == (891u << 16 | 860));
+    const uint32_t ctrl2 = Model::at(ddi::kDpllCtrl2);
+    CHECK((ctrl2 >> port * 3 & 7) == (1 | dpll << 1) && !(ctrl2 & ddi::ctrl2_off(port)) && (Model::at(ddi::kSklPllCtl[dpll]) >> 31));
+    CHECK((ctrl2 >> 9 & 7) == 3 && Model::at(ddi::kSklPllCtl[1]) >> 31); // DDI D keeps DPLL1
+    CHECK(!(Model::at(ddi::kSklPllCtl[2]) >> 31) || dpll == 2);           // the firmware's DPLL2 went off
+    const uint32_t io = reg::io_power_req(port);
+    CHECK((Model::at(reg::kPwrWellCtl2) & (reg::kPw2Req | reg::kPw2State | io | io >> 1)) == (reg::kPw2Req | reg::kPw2State | io | io >> 1));
+    const size_t pw2 = f.at(reg::kPwrWellCtl2, reg::kPw2Req, reg::kPw2Req), plane_off = f.at(reg::kPlaneCtl, ~0u, 0);
+    const size_t clk_off = f.at(ddi::kDpllCtrl2, ddi::ctrl2_off(port), ddi::ctrl2_off(port));
+    const size_t pll_on = f.at(ddi::kSklPllCtl[dpll], ddi::kSklPllEnable, ddi::kSklPllEnable);
+    const size_t map = f.at(ddi::kDpllCtrl2, ddi::ctrl2_mask(port) | ddi::ctrl2_off(port), ddi::ctrl2_map(port, dpll));
+    const size_t io_on = f.at(reg::kPwrWellCtl2, io, io), tclk = f.at(ddi::trans_clk_sel(0), ~0u, ddi::trans_clk(port));
+    const size_t wm0 = f.at(reg::kPlaneWm, ~0u, wm.level[0]), func = f.at(reg::kDdiFuncCtl, ddi::kFuncEnable, ddi::kFuncEnable);
+    const size_t trans_on = f.at(reg::kPipeConf, reg::kTransEnable, reg::kTransEnable);
+    CHECK(f.m.sagv >= 0 && pw2 < plane_off && plane_off < clk_off && clk_off < map && map < io_on && io_on < tclk);
+    CHECK((pll_on == f.m.log.size() || (clk_off < pll_on && pll_on < map)) && tclk < wm0 && wm0 < func && func < trans_on);
+    CHECK(trans_on < f.m.log.size() && f.d.disp.timing.clock == t.clock && f.d.disp.max_w == t.hdisplay);
+}
+
+// SKL DT HDMI on DDI B: DPLL1 shared with DDI D when it already runs the 148.5 MHz dividers, else DPLL3; entry 9 the
+// 800/1000 mV value with I_boost 1
+void test_skl_tmds(bool share) {
+    namespace ddi = intel::ddi;
+    const uint32_t errors = g_card.errors;
+    SklFw f(Platform::kSkl, 0x1912, 1, reg::kDdiModeHdmi, make_edid_modes({k1080, k720, k1440}, true), 675 * 2);
+    SklWrpll w;
+    CHECK(skl_wrpll(148500, w));
+    Model::at(ddi::dpll_cfgcr1(1)) = share ? w.cfgcr1 : w.cfgcr1 ^ 1, Model::at(ddi::dpll_cfgcr2(1)) = w.cfgcr2;
+    CHECK(ddi_max_clock(f.d) == 300000);
+    const modes::ModeTiming t = timing(k1080);
+    g_card.step = 10;
+    CHECK(ddi_modeset(f.d, t));
+    g_card.step = 0;
+    check_skl_pipe(f, t, share ? 1 : 3);
+    const uint32_t n = share ? 1 : 3;
+    CHECK(Model::at(ddi::dpll_cfgcr1(n)) == w.cfgcr1 && Model::at(ddi::dpll_cfgcr2(n)) == w.cfgcr2);
+    CHECK((Model::at(ddi::kDpllCtrl1) >> ddi::ctrl1_shift(n) & 0x3f) == (ddi::kCtrl1Override | ddi::kCtrl1Hdmi));
+    CHECK(f.at(ddi::dpll_cfgcr1(1), 0, 0) == f.m.log.size()); // DDI D's DPLL1 keeps its setup
+    CHECK(share == (f.at(ddi::dpll_cfgcr1(3), 0, 0) == f.m.log.size()));
+    CHECK(Model::at(ddi::buf_trans(1, 9)) == 0x80003015 && Model::at(ddi::buf_trans(1, 9) + 4) == 0xcd);
+    CHECK((Model::at(ddi::kDispioCrTxBmuCr0) & (ddi::kBalanceLegDisable | 7u << 11)) == 1u << 11);
+    CHECK(Model::at(reg::kDdiFuncCtl) == (ddi::kFuncEnable | 1u << 28 | ddi::kModeHdmi << 24 | 3u << 16));
+    const size_t trans_on = f.at(reg::kPipeConf, reg::kTransEnable, reg::kTransEnable);
+    const size_t trans9 = f.at(ddi::buf_trans(1, 9), ~0u, 0x80003015), buf_on = f.at(ddi::buf_ctl(1), ddi::kBufEnable, ddi::kBufEnable);
+    CHECK(trans_on < trans9 && trans9 < buf_on && buf_on < f.m.log.size() && (Model::at(ddi::buf_ctl(1)) & 1u << 16));
+    if (g_card.errors != errors) printf("modeset: SKL HDMI %s failed\n", share ? "shared DPLL" : "own DPLL");
+}
+
+// KBL U DP on DDI C: no EQ at 1.62 GHz, so 2 lanes at 2.7 GHz from DPLL3 (DPLL1 runs DDI D); the KBL U DP values
+// with I_boost 3; cdclk 337.5 MHz caps the pixel clock
+void test_skl_dp() {
+    namespace ddi = intel::ddi;
+    const uint32_t errors = g_card.errors;
+    SklFw f(Platform::kKbl, 0x5916, 2, reg::kDdiModeDpSst, make_edid_modes({k1080, k720}, false), 675);
+    DpSink& s = f.m.sinks.dp[0x64210] = dp_sink(0x12, 0x0a, 4, {});
+    s.want_vs = 1, s.fail_rate = 162000;
+    f.d.disp.aux = {0x64210, reg::kAuxSendGen9};
+    for (const auto& [a, v] : s.dpcd) f.d.disp.dpcd[a] = v;
+    CHECK(ddi_max_clock(f.d) == 337500);
+    const modes::ModeTiming t = timing(k1080);
+    g_card.step = 10;
+    CHECK(ddi_modeset(f.d, t));
+    g_card.step = 0;
+    check_skl_pipe(f, t, 3);
+    CHECK(s.trained && f.d.disp.link.rate == 270000 && f.d.disp.link.lanes == 2);
+    CHECK((Model::at(ddi::kDpllCtrl1) >> ddi::ctrl1_shift(3) & 0x3f) == (ddi::kCtrl1Override | 1u << 1));
+    CHECK(f.at(ddi::kDpllCtrl1, 0x3fu << ddi::ctrl1_shift(3), (ddi::kCtrl1Override | 2u << 1) << ddi::ctrl1_shift(3)) < f.m.log.size());
+    for (uint32_t e = 0; e < 9; ++e)
+        CHECK(Model::at(ddi::buf_trans(2, e)) == ddi::kKblDpU.e[e].dw0 && Model::at(ddi::buf_trans(2, e) + 4) == ddi::kKblDpU.e[e].dw1);
+    CHECK((Model::at(ddi::kDispioCrTxBmuCr0) & (ddi::kBalanceLegDisable | 7u << 14)) == 3u << 14);
+    CHECK(Model::at(reg::kDdiFuncCtl) == (ddi::kFuncEnable | 2u << 28 | ddi::kModeDpSst << 24 | 3u << 16 | ddi::port_width(2)));
+    // trained and in normal before TRANS_CLK_SEL (vol 12 p.112 step 5g before 6b)
+    const size_t normal = f.at(ddi::dp_tp_ctl(2), ddi::kTpPatMask, ddi::kTpNormal);
+    CHECK(normal < f.at(ddi::trans_clk_sel(0), ~0u, ddi::trans_clk(2)) && (Model::at(ddi::dp_tp_ctl(2)) & ddi::kTpPatMask) == ddi::kTpNormal);
+    if (g_card.errors != errors) printf("modeset: KBL DP failed\n");
 }
 
 int main() {
@@ -732,6 +890,11 @@ int main() {
     test_modeset_tmds(true);
     test_modeset_tmds(false);
     test_modeset_dp();
+    test_skl_wm();
+    test_skl_latency();
+    test_skl_tmds(true);
+    test_skl_tmds(false);
+    test_skl_dp();
     test_gpu(Platform::kBdw, 0x1616);
     test_gpu(Platform::kChv, 0x22b0);
     test_gpu(Platform::kSkl, 0x1912);

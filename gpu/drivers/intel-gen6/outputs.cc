@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "drivers/intel-common/ddi.h"
 #include "drivers/intel-common/dp_aux.h"
 #include "drivers/intel-common/gmbus.h"
 #include "gen6.h"
@@ -13,7 +14,10 @@ namespace {
 
 // intel_hdmi_source_max_tmds_clock(), hdmi_port_clock_limit() without an HDMI block, PCH DPLL dot limit
 constexpr uint32_t kHdmiMaxSnb = 225000, kHdmiMaxHsw = 300000, kDviMax = 165000, kDacMax = 350000;
-constexpr uint32_t kDpMaxRateSnb = 270000;
+constexpr uint32_t kDpMaxRateSnb = 270000, kDpMaxRateHsw = 540000, kDpMaxRateUlx = 270000;
+// Haswell: CRT DAC 180 MHz (PRM "Maximum Port Link Rate") and what 2 FDI lanes carry with 5 % spread headroom
+constexpr uint32_t kFdiMaxHsw = 2 * 270000 * 8 * 20 / (24 * 21), kCrtMaxHsw = kFdiMaxHsw < 180000 ? kFdiMaxHsw : 180000;
+constexpr uint32_t kDotMaxPch = 350000; // PCH DPLL
 
 // AUX send bits: 400 us timeout, the PRM default precharge (DP A 3, PCH 5 times 2 us), the 2 MHz bit clock divider
 constexpr uint32_t kAuxPrechargeA = 3u << 16, kAuxPrechargePch = 5u << 16;
@@ -49,6 +53,9 @@ Port pps_port(const Device& d) {
 }
 
 intel::AuxCh aux_ch(const Device& d, Port p) {
+    namespace ddi = intel::ddi;
+    if (d.hsw() && p == Port::kA) return {ddi::aux_ctl(0), ddi::aux_send(hsw_cdclk(d))};
+    if (d.hsw()) return {ddi::aux_ctl(static_cast<uint32_t>(p)), ddi::aux_send(d.disp.pch == Pch::kLpt ? ddi::kRawLptHKhz : ddi::kRawLptLpKhz)};
     if (p == Port::kA) return {reg::kAuxDpA, kAuxPrechargeA | (kCdclkSnbMhz + 1) / 2};
     const uint32_t raw = d.rd(reg::kRawclkFreq) & 0x3ff;
     return {reg::kAuxPchB + (static_cast<uint32_t>(p) - 1) * reg::kPchPortStride, kAuxPrechargePch | ((raw ? raw : 125) + 1) / 2};
@@ -58,26 +65,34 @@ bool detect_dp(Device& d, Port p, Output& o) {
     const bool edp = p == Port::kA || p == d.disp.pps_port;
     o.aux = aux_ch(d, p);
     const bool vdd = edp && panel_vdd(d, true);
-    const bool ok = intel::dpcd_read(d, o.aux, 0x000, o.dp.dpcd, sizeof(o.dp.dpcd)) && o.dp.dpcd[0] && o.dp.dpcd[1];
+    const auto dpcd = [&] { return intel::dpcd_read(d, o.aux, 0x000, o.dp.dpcd, sizeof(o.dp.dpcd)) && o.dp.dpcd[0] && o.dp.dpcd[1]; };
+    bool ok = dpcd();
+    if (!ok && d.hsw() && p != Port::kA && d.disp.pch == Pch::kLpt) // the PRM's second divider of the 125 MHz raw clock
+        o.aux.send = intel::ddi::aux_send_div(intel::ddi::kAuxDivLptHRetry), ok = dpcd();
     gpu::Vec<uint8_t> raw;
     if (ok && intel::aux_edid(d, o.aux, raw)) (void)parse_edid(o, raw);
     if (vdd) (void)panel_vdd(d, false);
     if (!ok) return false;
     o.sink = edp ? Sink::kEdp : Sink::kDp;
     o.dp.enhanced = (o.dp.dpcd[2] & 0x80) != 0;
-    o.dp.rate = o.dp.dpcd[1] * 27000u < kDpMaxRateSnb ? o.dp.dpcd[1] * 27000u : kDpMaxRateSnb;
-    o.dp.lanes = (o.dp.dpcd[2] & 0x1f) < 4 ? o.dp.dpcd[2] & 0x1f : 4;
+    const uint32_t max_rate = !d.hsw() ? kDpMaxRateSnb : d.ulx() ? kDpMaxRateUlx : kDpMaxRateHsw;
+    // DDI A has 4 lanes only with the lane capability control taking those of DDI E
+    const uint32_t max_lanes = d.hsw() && p == Port::kA && !(d.rd(intel::ddi::buf_ctl(0)) & intel::ddi::kBufLaneCapA) ? 2 : 4;
+    o.dp.rate = o.dp.dpcd[1] * 27000u < max_rate ? o.dp.dpcd[1] * 27000u : max_rate;
+    o.dp.lanes = (o.dp.dpcd[2] & 0x1f) < max_lanes ? o.dp.dpcd[2] & 0x1f : max_lanes;
     o.max_clock = o.dp.rate * o.dp.lanes / 3; // 24 bpp over 8b/10b lanes
     d.log("display: DP sink on port ", static_cast<uint32_t>(p), " DPCD rev ", o.dp.dpcd[0]);
     return true;
 }
 
-// Haswell: the DDI straps of the PCH fuses; the analog port goes through FDI on Lynx Point H only
-uint32_t lpt_connectors(const Device& d) {
+// Haswell: DDI A from its "init display detected" strap (DDI_BUF_CTL_A bit 0), B to D from the PCH fuses, any of them
+// DP; the analog port goes through FDI on Lynx Point H only
+uint32_t lpt_connectors(const Device& d, uint32_t& dp) {
     const uint32_t strap = d.rd(reg::kSfuseStrap);
     const bool h = d.disp.pch == Pch::kLpt;
-    return (strap & reg::kStrapDdiB ? bit(Port::kB) : 0) | (strap & reg::kStrapDdiC ? bit(Port::kC) : 0) |
-           (h && strap & reg::kStrapDdiD ? bit(Port::kD) : 0) | (h && !(strap & reg::kStrapCrtDisabled) ? bit(Port::kCrt) : 0);
+    dp = (d.rd(intel::ddi::buf_ctl(0)) & 1 ? bit(Port::kA) : 0) | (strap & reg::kStrapDdiB ? bit(Port::kB) : 0) |
+         (strap & reg::kStrapDdiC ? bit(Port::kC) : 0) | (h && strap & reg::kStrapDdiD ? bit(Port::kD) : 0);
+    return dp | (h && !(strap & reg::kStrapCrtDisabled) ? bit(Port::kCrt) : 0);
 }
 
 bool detect_gmbus(Device& d, Port p, Output& o) {
@@ -87,7 +102,7 @@ bool detect_gmbus(Device& d, Port p, Output& o) {
     if (p == Port::kLvds) o.sink = Sink::kLvds, o.max_clock = kDacMax;
     else if (p == Port::kCrt) {
         if (o.edid.digital) return false; // a DVI-D sink on a DVI-I connector
-        o.sink = Sink::kVga, o.max_clock = kDacMax;
+        o.sink = Sink::kVga, o.max_clock = d.hsw() ? kCrtMaxHsw : kDacMax;
     } else {
         if (!o.edid.digital) return false;
         o.sink = o.edid.hdmi ? Sink::kHdmi : Sink::kDvi;
@@ -121,7 +136,6 @@ abi::DrmModeInfo mode_info(const modes::ModeTiming& t) {
 void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
     static constexpr uint16_t kSizes[][2] = {{1920, 1440}, {1920, 1200}, {1920, 1080}, {1600, 1200}, {1600, 900}, {1440, 960},
                                              {1280, 1024}, {1280, 960}, {1280, 800}, {1280, 720}, {1080, 720}, {1024, 768}, {800, 600}, {640, 480}};
-    constexpr uint32_t kDotMax = 350000;
     const Device& d = dev(self);
     const Display& s = d.disp;
     const auto has = [&](uint32_t w, uint32_t h) {
@@ -136,7 +150,7 @@ void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
     if (o && modeset_wanted(d, 0, 0)) {
         for (const modes::ModeTiming& t : o->edid.modes) {
             const uint64_t bytes = uint64_t{(t.hdisplay * 4u + 63) & ~63u} * t.vdisplay;
-            if (t.clock > kDotMax || (o->max_clock && t.clock > o->max_clock) || t.flags & modes::kModeInterlace ||
+            if (t.clock > s.dot_max || (o->max_clock && t.clock > o->max_clock) || t.flags & modes::kModeInterlace ||
                 bytes > d.vram_bytes || has(t.hdisplay, t.vdisplay)) continue;
             (void)out.push(mode_info(t));
         }
@@ -188,8 +202,9 @@ void outputs_detect(Device& d) {
     Display& s = d.disp;
     s.pch = !d.hsw() ? Pch::kCpt : (d.chip->device & 0xff00) == 0x0a00 ? Pch::kLptLp : Pch::kLpt;
     uint32_t dp = 0;
-    const uint32_t conns = d.hsw() ? lpt_connectors(d) : cpt_connectors(d, dp);
-    s.pps_port = d.hsw() ? Port::kCount : pps_port(d);
+    const uint32_t conns = d.hsw() ? lpt_connectors(d, dp) : cpt_connectors(d, dp);
+    s.pps_port = !d.hsw() ? pps_port(d) : dp & bit(Port::kA) ? Port::kA : Port::kCount; // eDP is on DDI A only
+    s.dot_max = d.hsw() ? hsw_cdclk(d) : kDotMaxPch;
     Port lit = Port::kCount;
     if (!lit_port(d, lit)) lit = Port::kCount;
     uint32_t found = 0;

@@ -155,5 +155,16 @@ inline constexpr uint32_t kDpLevelsMask = 0x3fu << 22;
 // Lynx Point fuse straps of the DDIs and the analog port
 inline constexpr uint32_t kSfuseStrap = 0xc2014, kStrapCrtDisabled = 1u << 6, kStrapDdiB = 1u << 2, kStrapDdiC = 1u << 1, kStrapDdiD = 1u << 0;
 inline constexpr uint32_t kPowerWellBios = 0x45400, kPowerWellDriver = 0x45404, kPowerWellOn = 1u << 30;
+inline constexpr uint32_t kPowerWellReq = 1u << 31;
+// Haswell: line time per pipe in 0.125 us (8:0), IPS line time of pipe A (24:16); TX ICOMP of the display IO
+inline constexpr uint32_t kWmLinetime = 0x45270, kDispioBmuCr4 = 0x6c01c;
+// Lynx Point: FDI mPHY reset (SOUTH_CHICKEN2 12, acknowledged in 13), sideband to iCLK and mPHY, VGA pixel clock gate
+inline constexpr uint32_t kSouthChicken2 = 0xc2004, kMphyReset = 1u << 12, kMphyResetDone = 1u << 13;
+inline constexpr uint32_t kSbiAddr = 0xc6000, kSbiData = 0xc6004, kSbiCtl = 0xc6008, kPixclkGate = 0xc6020;
+inline constexpr uint32_t kSbiMphy = 1u << 16, kSbiBusy = 1u << 0, kSbiStatusMask = 3u << 1;
+inline constexpr uint32_t kSbiIoRd = 2u << 8, kSbiIoWr = 3u << 8, kSbiCrRd = 6u << 8, kSbiCrWr = 7u << 8;
+// FDI_RX_MISC: RX power down of lanes 1 and 0 (27:24, 10b each), TP1 to TP2 after 48 clocks, FDI delay
+inline constexpr uint32_t kFdiRxPwrdnMask = 0xfu << 24, kFdiRxPwrdn = 0xau << 24, kFdiTp1Tp2 = 2u << 20, kFdiDelay90 = 0x90;
+inline constexpr uint32_t kLcpllLock = 1u << 30; // in LCPLL_CTL (vol 11a "Package C8+")
 
 } // namespace fb::gen6::reg

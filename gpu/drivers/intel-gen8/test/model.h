@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "drivers/intel-common/ddi.h"
 #include "drivers/intel-gen8/gen8.h"
 #include "drivers/intel-gen8/lrc.h"
 #include "drivers/intel-gen8/regs.h"
@@ -92,6 +93,12 @@ struct Model {
         if (r == reg::kPipeConf || r == reg::kPipeConf + reg::kPipeStride || r == reg::kPipeConf + 2 * reg::kPipeStride ||
             r == reg::kPipeConf + reg::kTransEdp)
             at(r) = (v & ~reg::kTransState) | (v & reg::kTransEnable ? reg::kTransState : 0);
+        // power well and IO power states follow their requests (BDW vol 2c p.1198, SKL part 2 p.690)
+        if (r == reg::kPwrWellCtl2) at(r) = (v & 0xaaaaaaaau) | (v & 0xaaaaaaaau) >> 1;
+        for (uint32_t n = 0; n < 4; ++n) // SKL DPLL lock follows its enable
+            if (r == intel::ddi::kSklPllCtl[n])
+                at(intel::ddi::kDpllStatus) = (at(intel::ddi::kDpllStatus) & ~intel::ddi::dpll_lock(n)) | (v >> 31 ? intel::ddi::dpll_lock(n) : 0);
+        if (r == reg::kPcodeMailbox && (v & reg::kPcodeBusy)) pcode(v & 0xff);
         if (r >= 0x64000 && r < 0x64500 && (r & 0xff) == 0) at(r) = (v & ~(1u << 7)) | (v & 1u << 31 ? 0 : 1u << 7);
         if (r == reg::kFwMt || r == reg::kFwRender || r == reg::kFwChvRender || r == reg::kFwChvMedia) {
             const uint32_t ack = r == reg::kFwMt ? reg::kFwMtAck : r == reg::kFwRender ? reg::kFwRenderAck : r + 4;
@@ -114,6 +121,17 @@ struct Model {
         } else if (icl && off == reg::kElCtrl && v & reg::kElLoad) {
             submit(*e, uint64_t{at(e->base + reg::kElsq + 4)} << 32 | at(e->base + reg::kElsq), 0);
         }
+    }
+
+    // GT driver mailbox: memory latencies (SKL vol 12 p.199) and SAGV control (p.198)
+    uint32_t lat_sets[2]{};
+    int sagv = -1;            // last SAGV request: 0 off, 3 on
+    void pcode(uint32_t cmd) {
+        uint32_t& data0 = at(reg::kPcodeData0);
+        if (cmd == reg::kPcodeReadLatency && data0 < 2) data0 = lat_sets[data0];
+        else if (cmd == reg::kPcodeSagv) sagv = static_cast<int>(data0), data0 = 1;
+        else return void(at(reg::kPcodeMailbox) = 0xff);
+        at(reg::kPcodeMailbox) = 0;
     }
 
     void gdrst(uint32_t v) {

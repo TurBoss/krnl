@@ -107,6 +107,8 @@ struct Display {
     modes::ModeTiming timing; // of the transcoder, clock 0 while the firmware's
     intel::DpLink link;     // trained DP link
     uint32_t plane_ctl = 0; // the firmware's plane control, restored after a mode set
+    uint16_t lat10[8]{};    // SKL memory latencies in 0.1 us, read once
+    bool lat_read = false;
 };
 
 // BDW watermarks of one primary plane (BDW vol 11 p.183-191)
@@ -114,6 +116,13 @@ struct BdwWm {
     uint32_t pipe = 0;      // WM_PIPE
     uint32_t lp[3]{};       // WM_LP1-3, 0 if disabled
     uint32_t linetime = 0;  // WM_LINETIME
+};
+
+// SKL watermarks of one universal plane (SKL vol 12 p.192-199)
+struct SklWm {
+    uint32_t level[8]{};    // PLANE_WM levels 0-7
+    uint32_t linetime = 0;  // WM_LINETIME
+    bool sagv = false;      // a level of at least the SAGV block time is enabled
 };
 
 struct Device : FbDev, intel::Io {
@@ -215,11 +224,24 @@ bool display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used);
 void display_hooks(Device& d);
 void display_edid(Device& d, uint32_t gmbus0, uint32_t pin);
 void display_dp(Device& d);
-// BDW mode set on the firmware's DDI port B-D
-bool bdw_watermarks(uint64_t sskpd, const modes::ModeTiming& m, uint32_t cdclk_khz, bool one_pipe, BdwWm& out);
-uint32_t bdw_max_clock(const Device& d); // kHz, 0 if the transcoder cannot be mode set
-bool bdw_modeset(Device& d, const modes::ModeTiming& m);
 uint32_t chv_ddc_pin(const Device& d);
+
+// display_ddi.cc: BDW, SKL, KBL and CFL mode set on the firmware's DDI port B-D
+bool bdw_watermarks(uint64_t sskpd, const modes::ModeTiming& m, uint32_t cdclk_khz, bool one_pipe, BdwWm& out);
+uint32_t ddi_max_clock(const Device& d); // kHz, 0 if the transcoder cannot be mode set
+bool ddi_modeset(Device& d, const modes::ModeTiming& m);
+
+// display_skl.cc
+bool skl_watermarks(const uint16_t lat10[8], const modes::ModeTiming& m, uint32_t alloc, SklWm& out);
+bool skl_latencies(Device& d, uint16_t lat10[8]);
+void skl_sagv(Device& d, bool on);
+bool skl_ddb(const Device& d, bool one_pipe, uint32_t& buf_cfg, uint32_t& alloc);
+void skl_wm_write(Device& d, const SklWm& wm, uint32_t buf_cfg, bool one_pipe);
+bool skl_power_on(Device& d);
+bool skl_io_power_on(Device& d, uint32_t port);
+bool skl_dpll_on(Device& d, uint32_t port, uint32_t ctrl1, uint32_t cfgcr1, uint32_t cfgcr2);
+void skl_dpll_off(Device& d, uint32_t port);
+void skl_buf_trans(Device& d, uint32_t port, bool hdmi);
 
 // display_chv.cc
 bool chv_display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used, bool& found);

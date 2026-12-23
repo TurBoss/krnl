@@ -114,6 +114,9 @@ enum class Port : uint8_t { kA, kB, kC, kD, kE, kCrt, kLvds, kCount };
 enum class Sink : uint8_t { kNone, kVga, kDvi, kHdmi, kDp, kEdp, kLvds };
 enum class Pch : uint8_t { kCpt, kLpt, kLptLp }; // Cougar and Panther Point, Lynx Point H and LP
 
+inline bool is_panel(Sink s) { return s == Sink::kLvds || s == Sink::kEdp; }
+inline bool is_dp(Sink s) { return s == Sink::kDp || s == Sink::kEdp; }
+
 // A connector and what answers on it
 struct Output {
     Sink sink = Sink::kNone;
@@ -143,6 +146,7 @@ struct Display {
     uint64_t vdd_off_us = 0;              // when the driver last let it go
     Output   outputs[static_cast<uint32_t>(Port::kCount)]; // by port, the ports of the hardware
     Port     out = Port::kCount;          // the one on the pipe, kCount: not known
+    uint32_t dot_max = 0;                 // kHz of the fastest pixel clock of a pipe
 };
 
 struct Crc { uint32_t frame, sum[3]; };  // Sandy Bridge has a sum for each colour
@@ -185,6 +189,7 @@ struct Device : FbDev, intel::Io {
     bool snb() const { return chip->verx10 == 60; }
     bool gen7() const { return chip->verx10 >= 70; }
     bool hsw() const { return chip->verx10 == 75; }
+    bool ulx() const { return (chip->device & 0xff0f) == 0x0a0e; } // Haswell ULX, as the driver's ID table names them
 
     // The first access to a GT register wakes the GT, it may sleep again after rest_hook().
     [[nodiscard]] uint32_t rd(uint32_t reg) const {
@@ -334,8 +339,27 @@ bool panel_vdd(Device& d, bool on);   // panel VDD for AUX without the panel on
 bool pipe_port(const Device& d, uint32_t pipe, Port& p); // Sandy and Ivy Bridge: the port a pipe feeds
 uint32_t pch_dp(Port p);              // DP control of PCH port B, C or D
 // modeset.cc
-bool modeset(Device& d, Port port, const modes::ModeTiming& t); // Sandy and Ivy Bridge: all off on the pipe, then on
+bool modeset(Device& d, Port port, const modes::ModeTiming& t); // all off on the pipe and the port, then on
 bool modeset_wanted(const Device& d, uint32_t w, uint32_t h);   // a new timing rather than the fitter
+void planes_off(Device& d, uint32_t pipe);
+void fitter_off(Device& d, uint32_t pipe);
+bool panel_power(Device& d, bool on);
+void pipe_timing(Device& d, uint32_t base, const modes::ModeTiming& t); // at a pipe or transcoder timing block
+void link_mn(Device& d, uint32_t base, const intel::DpMn& mn);
+void plane_on(Device& d, uint32_t pipe, const modes::ModeTiming& t);
+bool dp_config(const Output& o, const modes::ModeTiming& t, intel::DpLink& l);
+// modeset_hsw.cc
+bool hsw_modeset(Device& d, Port port, const modes::ModeTiming& t);
+uint32_t hsw_cdclk(const Device& d); // kHz
+// iclk.cc: Lynx Point clocks over the sideband
+struct VgaDivs {
+    uint8_t divsel, phaseinc; // SSCDIVINTPHASE 7:1 and 14:8
+    bool div2;                // SSCAUXDIV finaldiv2sel
+};
+bool vga_divs(uint32_t khz, VgaDivs& o);
+bool vga_clock(Device& d, uint32_t khz); // 0: off
+bool clkout_dp_fdi(Device& d, bool on);  // the PCH SSC reference with the FDI mPHY set up
+bool pch_ssc_used(const Device& d);
 // watermark.cc
 void wm0_set(Device& d, uint32_t pipe, const modes::ModeTiming& t);
 
