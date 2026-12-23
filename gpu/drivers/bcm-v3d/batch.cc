@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/bcm-v3d/batch.h"
+#include "drivers/bcm-v3d/texture.h"
 
 namespace fb::v3d {
 
@@ -10,18 +11,35 @@ namespace P = gpu::pipe;
 
 namespace {
 
-// Linear surfaces only so far: single sample, one layer, rows in raster order
-bool key_of(const P::Surface& s, TargetKey& k) {
+// Linear rows, or a level/layer of a texture in the driver's layout (tiling.h); single sample
+bool key_of(uint32_t ver, const P::Surface& s, TargetKey& k) {
     k = {};
     if (!s.valid()) return true;
-    if (s.samples != 1 || s.layers != 1 || !s.pitch || s.tiling || s.driver_zs) return false;
-    k = {gpu_addr(s.mem.vram), s.pitch, s.width, s.height, s.fmt};
+    if (s.samples != 1 || s.tiling) return false;
+    if (s.pitch && !s.driver_zs) {
+        // V3D keeps the stencil of D24S8 in the low byte, krnl's kZ24UnormS8Uint in the high one: driver layout only
+        if (s.layers != 1 || s.fmt == abi::PipeFmt::kZ24UnormS8Uint) return false;
+        k = {gpu_addr(s.mem.vram), s.pitch, s.width, s.height, s.fmt, cl::kRaster};
+        return true;
+    }
+    P::Texture t;
+    t.fmt = s.fmt, t.target = s.target, t.width = s.tex_width, t.height = s.tex_height, t.depth = s.depth;
+    t.levels = s.levels, t.use = s.use;
+    if (s.driver_zs) t.target = abi::PipeTexTarget::k2D, t.width = s.width, t.height = s.height, t.depth = 1, t.levels = 1;
+    Layout l;
+    if (s.layers != 1 || !tex_layout(ver, t, l) || s.level >= l.levels) return false;
+    const Level& lv = l.level[s.level];
+    const uint32_t off = layer_offset(l, s.level, s.layer);
+    if (off + lv.size > s.mem.size) return false;
+    const bool uif = lv.tiling == Tiling::UifNoXor || lv.tiling == Tiling::UifXor;
+    const uint32_t ub = uif ? lv.padded_h / ub_h(l.cpp) : lv.tiling == Tiling::Raster ? lv.stride : 0;
+    k = {gpu_addr(s.mem.vram + off), ub, s.width, s.height, s.fmt, static_cast<uint8_t>(lv.tiling)};
     return true;
 }
 
 cl::TileIo raster_io(uint32_t buffer, const TargetKey& k, uint32_t out_fmt, bool rb_swap) {
     cl::TileIo io;
-    io.buffer = buffer, io.format = cl::kRaster, io.image_format = out_fmt, io.rb_swap = rb_swap;
+    io.buffer = buffer, io.format = k.tiling, io.image_format = out_fmt, io.rb_swap = rb_swap;
     io.height_in_ub_or_stride = k.pitch, io.addr = k.addr;
     return io;
 }
@@ -73,9 +91,9 @@ bool batch_targets(uint32_t ver, const P::State& st, TargetKey* color, uint32_t&
     rts = st.ncolor;
     if (rts > max_rts(ver)) return false;
     for (uint32_t i = 0; i < rts; ++i)
-        if (!key_of(st.color[i], color[i]) || (color[i].addr && !rt_format(color[i].fmt).ok())) return false;
+        if (!key_of(ver, st.color[i], color[i]) || (color[i].addr && !rt_format(color[i].fmt).ok())) return false;
     if (P::stencil_target(st).valid() && st.stencil.valid()) return false; // separate stencil: not yet
-    return key_of(st.zs, zs) && (!zs.addr || zs_format(zs.fmt).ok);
+    return key_of(ver, st.zs, zs) && (!zs.addr || zs_format(zs.fmt).ok);
 }
 
 bool batch_use(Device& d, Queue& q, Arena& a, Batch& b, const P::State& st) {

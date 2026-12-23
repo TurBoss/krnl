@@ -10,6 +10,7 @@
 #include "drivers/bcm-v3d/cl_decode.h"
 #include "drivers/bcm-v3d/draw.h"
 #include "drivers/bcm-v3d/pipe.h"
+#include "drivers/bcm-v3d/texture.h"
 
 namespace usr {
 void* malloc(size_t n) { return ::malloc(n); }
@@ -209,6 +210,33 @@ static void test_draw(uint32_t ver) {
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kIndexedPrimList) == 1);
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kBaseVertexBaseInstance) == 2);
     CHECK(count_op(ver, j.bin_start, j.bin_end, cl::kFlatShadeFlags) == 3);
+    // Render to level 1 of a mipmapped texture in the driver's layout: a UIF or UB-linear store
+    P::Texture rt_tex;
+    rt_tex.fmt = abi::PipeFmt::kR8G8B8A8Unorm, rt_tex.width = rt_tex.height = 256, rt_tex.levels = 3;
+    Layout l;
+    CHECK(tex_layout(ver, rt_tex, l));
+    const uint32_t rtt = host_alloc(l.alloc_size, cpu);
+    P::Surface& c0 = st.color[0];
+    c0 = {};
+    c0.mem = {rtt - kVaBase, l.alloc_size}, c0.fmt = rt_tex.fmt, c0.width = c0.height = 128, c0.level = 1;
+    c0.tex_width = c0.tex_height = 256, c0.levels = 3;
+    // with a depth/stencil buffer in the driver's layout
+    P::Texture zt;
+    zt.fmt = abi::PipeFmt::kZ24UnormS8Uint, zt.width = zt.height = 128, zt.driver_zs = true;
+    Layout zl;
+    CHECK(tex_layout(ver, zt, zl));
+    const uint32_t zb = host_alloc(zl.alloc_size, cpu);
+    st.zs.mem = {zb - kVaBase, zl.alloc_size}, st.zs.fmt = zt.fmt, st.zs.width = st.zs.height = 128, st.zs.driver_zs = true;
+    st.ds.depth_test = st.ds.depth_write = st.ds.stencil = true;
+    dr = {}, dr.count = 3;
+    CHECK(fb.pipe_draw(&fb, st, dr));
+    CHECK(batch_flush(d, g_pipe.queue, g_pipe.arena, g_pipe.batch));
+    validate_last(ver);
+    CHECK(g_pipe.batch.zs_key.addr == zb && g_pipe.batch.zs_key.tiling != cl::kRaster);
+    CHECK(count_op(ver, g_jobs.back().bin_start, g_jobs.back().bin_end, cl::kStencilCfg) == 2);
+    const Batch& bt = g_pipe.batch;
+    CHECK(bt.color_key[0].tiling == static_cast<uint8_t>(l.level[1].tiling) && bt.color[0].io.format == bt.color_key[0].tiling);
+    CHECK(bt.color_key[0].addr == rtt + l.level[1].offset && l.level[1].tiling != Tiling::Raster);
     fb.pipe_shader_destroy(&fb, st.vs), fb.pipe_shader_destroy(&fb, st.fs);
     g_pipe.arena.release(d);
     g_pipe.queue = Queue{};

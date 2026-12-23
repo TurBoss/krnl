@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/bcm-v3d/pipe.h"
+#include "drivers/bcm-v3d/format.h"
 #include "drivers/bcm-v3d/texture.h"
 #include "common/klog.h"
 #include "drivers/fb_drv.h"
@@ -99,6 +100,10 @@ uint64_t tex_align(FbDev*, const P::Texture& t) {
     return tex_layout(g_pipe.dev->ver(), t, l) ? l.align : 0;
 }
 
+// kZ24UnormS8Uint has depth in bits 0-23, V3D D24S8 in bits 8-31 (Mesa v3dx_format_table.c: S8_UINT_Z24_UNORM)
+uint32_t to_v3d_zs(uint32_t v) { return v << 8 | v >> 24; }
+uint32_t from_v3d_zs(uint32_t v) { return v >> 8 | v << 24; }
+
 // CPU access to a texture waits for the GPU work queued before
 bool tex_access(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
                 uint32_t h, void* rows, bool write) {
@@ -107,7 +112,33 @@ bool tex_access(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer
     uint8_t* cpu = sys_cpu(self, t.mem.vram, l.size);
     if (!cpu) return false;
     wait_idle(self);
-    return tex_copy(l, cpu, level, layer, x, y, w, h, rows, write);
+    if (t.fmt != abi::PipeFmt::kZ24UnormS8Uint || t.stencil) return tex_copy(l, cpu, level, layer, x, y, w, h, rows, write);
+    gpu::Vec<uint32_t> tmp;
+    const uint64_t n = uint64_t{w} * h;
+    if (!tmp.resize(n)) return false;
+    uint32_t* words = static_cast<uint32_t*>(rows);
+    if (write)
+        for (uint64_t i = 0; i < n; ++i) tmp[i] = to_v3d_zs(words[i]);
+    if (!tex_copy(l, cpu, level, layer, x, y, w, h, tmp.data(), write)) return false;
+    if (!write)
+        for (uint64_t i = 0; i < n; ++i) words[i] = from_v3d_zs(tmp[i]);
+    return true;
+}
+
+P::Texture zs_texture(abi::PipeFmt fmt, uint32_t width, uint32_t height) {
+    P::Texture t;
+    t.fmt = fmt, t.width = width, t.height = height, t.driver_zs = true;
+    return t;
+}
+
+uint64_t zs_size(FbDev*, abi::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t) {
+    Layout l;
+    return zs_format(fmt).ok && tex_layout(g_pipe.dev->ver(), zs_texture(fmt, width, height), l) ? l.alloc_size : 0;
+}
+
+uint64_t zs_align(FbDev*, abi::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t) {
+    Layout l;
+    return tex_layout(g_pipe.dev->ver(), zs_texture(fmt, width, height), l) ? l.align : 0;
 }
 
 bool tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
@@ -145,6 +176,7 @@ void attach_memory(FbDev& fb, Device& d) {
     fb.hw_fence = fence, fb.hw_fence_passed = fence_passed;
     fb.hw_wait_idle = wait_idle, fb.hw_flush = hw_flush, fb.hw_work = work;
     fb.pipe_clear = clear;
+    fb.pipe_zs_size = zs_size, fb.pipe_zs_align = zs_align;
     fb.pipe_tex_size = tex_size, fb.pipe_tex_align = tex_align, fb.pipe_tex_write = tex_write, fb.pipe_tex_read = tex_read;
 }
 

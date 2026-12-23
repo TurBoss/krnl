@@ -20,6 +20,8 @@ inline uint32_t gpu_addr(uint64_t off) { return static_cast<uint32_t>(kVaBase + 
 struct TargetKey {
     uint32_t addr = 0, pitch = 0, w = 0, h = 0;
     abi::PipeFmt fmt = abi::PipeFmt::kNone;
+    uint8_t tiling = cl::kRaster; // MemFormat; pitch is the height in UIF blocks for UIF
+
     bool operator==(const TargetKey&) const = default;
 };
 
