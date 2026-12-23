@@ -29,6 +29,11 @@ struct ShaderObj {
     bool kills = false;     // fragment programs with a discard
     bool colors_clamped = false; // vertex programs: every colour export clamped to [0, 1]
     gpu::Vec<Variant*> variants;
+    // vertex programs of the draw fallback: the program on the CPU, the pass-through programs of its outputs
+    gpu::shader::interp::Program* cpu = nullptr;
+    ShaderObj* pass = nullptr;
+    ShaderObj* pass_aa = nullptr; // with the coverage geometry of smooth lines as generic pass_aa_generic
+    int16_t pass_aa_generic = -1;
 };
 inline ShaderObj* obj(gpu::pipe::Shader* s) { return reinterpret_cast<ShaderObj*>(s); }
 
@@ -66,6 +71,8 @@ struct Gr3d {
                     uint32_t) = nullptr;
     bool (*fill_area)(FbDev*, const Area&, uint32_t, uint32_t, uint32_t, uint32_t) = nullptr;
     bool (*copy_area)(FbDev*, const Area&, const Area&, uint32_t, uint32_t, uint32_t) = nullptr;
+    gpu::pipe::State pass_state; // of the draw fallback's pass-through draws
+    fallback::Output fallback;
     gpu::Vec<uint32_t> consts;   // VP constant words of a draw
     gpu::Vec<uint8_t> staging;   // CPU view of a tiled colour buffer
     gpu::Vec<Shown> shown;
@@ -73,10 +80,12 @@ struct Gr3d {
 extern Gr3d g_gr3d;
 
 uint64_t new_id(Gr3d& g);
+const uint8_t* cbuf_cpu(const gpu::pipe::CBuf& c, uint32_t& bytes);
 // Vertex fetch format: ATTRIB_MODE type and size, false for packed and BGRA formats
 bool attrib_format(abi::PipeFmt f, uint32_t& type, uint32_t& comps);
-// The fragment program variant of the state
-Variant* fs_variant(Gr3d& g, const gpu::pipe::State& st, ShaderObj& fs, abi::PipePrim prim, const char** why);
+// The fragment program variant of the state; aaline: the coverage varying of smooth lines as quads, -1 without
+Variant* fs_variant(Gr3d& g, const gpu::pipe::State& st, ShaderObj& fs, abi::PipePrim prim, const char** why,
+                    int16_t aaline = -1);
 void build_key(const gpu::pipe::State& st, const ShaderObj& vs, const ShaderObj& fs, abi::PipePrim prim, fp::Key& key);
 
 // Both engines: before 2D work the 3D work it may depend on is waited for, and the other way round
@@ -85,6 +94,12 @@ void sync_before_3d(Gr3d& g);
 bool idle(Gr3d& g);
 
 bool draw_supported(Gr3d& g, const gpu::pipe::State& st, const gpu::pipe::Draw& d, const char** why, uint32_t& val);
-bool draw(Gr3d& g, gpu::pipe::State& st, const gpu::pipe::Draw& d, const char** why);
+// Vertices of a pass-through draw of the fallback in CPU memory: attribute i at word 4 i, four floats
+struct PassVerts {
+    const uint32_t* words = nullptr;
+    uint32_t count = 0, stride = 0; // stride in words
+    int16_t aaline = -1;
+};
+bool draw(Gr3d& g, const gpu::pipe::State& st, const gpu::pipe::Draw& d, const char** why, const PassVerts* pass = nullptr);
 
 } // namespace fb::tegra::gr3d

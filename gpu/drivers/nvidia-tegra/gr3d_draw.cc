@@ -38,14 +38,6 @@ float ceil_f(float v) {
 uint32_t clamp_px(float v, uint32_t hi) { return v <= 0.0f ? 0u : v >= static_cast<float>(hi) ? hi : static_cast<uint32_t>(v); }
 constexpr uint32_t minify(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1u; }
 
-const uint8_t* cbuf_cpu(const P::CBuf& c, uint32_t& bytes) {
-    bytes = c.bytes;
-    if (c.cpu) return c.cpu;
-    if (!c.mem.size) return bytes = 0, nullptr;
-    if (bytes > c.mem.size || !bytes) bytes = static_cast<uint32_t>(c.mem.size);
-    return g_gr3d.drv->cpu(c.mem.vram);
-}
-
 uint32_t compare_hw(abi::PipeCompare c) { return static_cast<uint32_t>(c) & 7u; } // GL order (tgr_3d.xml.h:88-95)
 
 uint32_t stencil_op(abi::PipeStencilOp o) {
@@ -225,6 +217,7 @@ struct DrawCtx {
     uint32_t tex_iova[fp::kNumSamplers] = {};
     uint32_t units = 0;
     uint32_t base_instance = 0;
+    uint32_t pass_iova = 0; // vertices of a pass-through draw of the fallback
 };
 
 
@@ -385,7 +378,8 @@ bool emit_attribs(Gr3d& g, Job& j, const DrawCtx& c, int64_t vertex_offset, uint
         uint32_t stride = vb.stride;
         if (vb.divisor) off += (uint64_t{c.base_instance} + instance / vb.divisor) * stride, stride = 0;
         else off += static_cast<uint64_t>(vertex_offset) * stride;
-        const uint32_t w[2] = {g.drv->iova(off), attrib_mode_val(type, comps, stride)};
+        const uint32_t iova = c.pass_iova ? c.pass_iova + static_cast<uint32_t>(off) : g.drv->iova(off);
+        const uint32_t w[2] = {iova, attrib_mode_val(type, comps, stride)};
         job_emit_regs(j, attrib_ptr(a.location), w, 2);
         bound |= 1u << a.location;
     }
@@ -566,6 +560,14 @@ bool attrib_format(PipeFmt f, uint32_t& type, uint32_t& comps) {
 
 uint64_t new_id(Gr3d& g) { return ++g.next_id; }
 
+const uint8_t* cbuf_cpu(const P::CBuf& c, uint32_t& bytes) {
+    bytes = c.bytes;
+    if (c.cpu) return c.cpu;
+    if (!c.mem.size) return bytes = 0, nullptr;
+    if (bytes > c.mem.size || !bytes) bytes = static_cast<uint32_t>(c.mem.size);
+    return g_gr3d.drv->cpu(c.mem.vram);
+}
+
 bool color_rt(const Driver& drv, const P::Surface& s, Rt& r) {
     r = {};
     if (s.samples > 1 || s.layers > 1 || !rt_format(s.fmt, s.tex_width != 0, r.hw, r.swizzle)) return false;
@@ -678,9 +680,10 @@ void build_key(const P::State& st, const ShaderObj& vs, const ShaderObj& fs, Pip
     }
 }
 
-Variant* fs_variant(Gr3d& g, const P::State& st, ShaderObj& fs, PipePrim prim, const char** why) {
+Variant* fs_variant(Gr3d& g, const P::State& st, ShaderObj& fs, PipePrim prim, const char** why, int16_t aaline) {
     fp::Key key;
     build_key(st, *obj(st.vs), fs, prim, key);
+    key.aaline = aaline;
     for (size_t i = 0; i < fs.variants.size(); ++i)
         if (fs.variants[i]->key == key) return fs.variants[i];
     if (!st.fs_ir) return *why = "no fragment IR", nullptr;
@@ -791,7 +794,7 @@ bool draw_supported(Gr3d& g, const P::State& st, const P::Draw& d, const char** 
     return true;
 }
 
-bool draw(Gr3d& g, P::State& st, const P::Draw& d, const char** why) {
+bool draw(Gr3d& g, const P::State& st, const P::Draw& d, const char** why, const PassVerts* pass) {
     uint32_t val = 0;
     if (!d.supported && !draw_supported(g, st, d, why, val)) return false;
     if (!d.count || !d.instances) return true;
@@ -801,7 +804,7 @@ bool draw(Gr3d& g, P::State& st, const P::Draw& d, const char** why) {
     DrawCtx c;
     c.st = &st;
     c.vs = obj(st.vs);
-    c.fs = fs_variant(g, st, *obj(st.fs), d.prim, why);
+    c.fs = fs_variant(g, st, *obj(st.fs), d.prim, why, pass ? pass->aaline : int16_t{-1});
     c.base_instance = d.base_instance;
     if (!c.fs) return false;
     if (!c.fs->ok) return *why = c.fs->why ? c.fs->why : "fragment program", false;
@@ -896,6 +899,15 @@ bool draw(Gr3d& g, P::State& st, const P::Draw& d, const char** why) {
         for (uint32_t i = 0; i < total; ++i)
             for (uint32_t b = 0; b < out_size; ++b) cpu[i * out_size + b] = static_cast<uint8_t>(cv.idx[i] >> (8u * b));
     }
+    if (pass) {
+        uint8_t* cpu = nullptr;
+        const uint32_t words = pass->count * pass->stride;
+        if (!j.arena.alloc(dev, dev.gr3d, words * 4u, 64, cpu, c.pass_iova)) return *why = "vertex memory", false;
+        for (uint32_t i = 0; i < words; ++i) {
+            const uint32_t w = abi::cpu_to_le32(pass->words[i]);
+            __builtin_memcpy(cpu + i * 4u, &w, 4);
+        }
+    }
     for (uint32_t inst = 0; inst < d.instances && ok; ++inst) {
         bool state = false;
         ok = split(prim, total, [&](uint32_t at, uint32_t n) {
@@ -906,6 +918,7 @@ bool draw(Gr3d& g, P::State& st, const P::Draw& d, const char** why) {
             if (!j.open || j.s.room() < need + 8u || j.draws >= kMaxJobDraws) {
                 if (!start_job()) return false;
                 if (upload) j.arena.hold(index_iova);
+                if (pass) j.arena.hold(c.pass_iova);
             }
             if (emit || j.serial != serial) {
                 if (!emit_state(g, j, c, vo, inst)) return false;
