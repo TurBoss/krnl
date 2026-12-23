@@ -764,7 +764,10 @@ void test_pictures(uint32_t rounds) {
         if (smax < 255 && st->ds.stencil) // the software's increments stop at 255: all bits written, cut back after each triangle
             for (P::Stencil* s : {&st->ds.front, &st->ds.back}) {
                 using O = abi::PipeStencilOp;
-                if (s->fail == O::kIncrSat || s->zfail == O::kIncrSat || s->zpass == O::kIncrSat) s->writemask = 255;
+                if (s->fail != O::kIncrSat && s->zfail != O::kIncrSat && s->zpass != O::kIncrSat) continue;
+                s->writemask = 255;
+                for (O* o : {&s->fail, &s->zfail, &s->zpass}) // one above the top would be a wrap or the top: one meaning only
+                    if (*o == O::kIncrWrap) *o = O::kIncrSat;
             }
         if (inexact) { // the scene may have replaced the operations the card has not
             auto has = [&](abi::PipeStencilOp o) { return caps.stencil_ops >> static_cast<uint32_t>(o) & 1; };

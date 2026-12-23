@@ -2789,6 +2789,8 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_i128_i128_3d.o \
 	$(USER_DIR)/fb_kyro.o \
 	$(USER_DIR)/fb_kyro_kyro_display.o \
+	$(USER_DIR)/fb_kyro_kyro_3d.o \
+	$(USER_DIR)/fb_kyro_kyro_render.o \
 	$(USER_DIR)/fb_wildcat.o \
 	$(USER_DIR)/fb_wildcat_wildcat_hw.o \
 	$(USER_DIR)/fb_wildcat_wildcat_engine.o \
@@ -3214,7 +3216,7 @@ $(USER_DIR)/fb_i128.o: gpu/drivers/number9-i128/driver.cc $(I128_HDRS)
 $(USER_DIR)/fb_i128_%.o: gpu/drivers/number9-i128/%.cc $(I128_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
-KYRO_HDRS := $(wildcard gpu/drivers/powervr-kyro/*.h) gpu/drivers/common/mode.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/pci_client.h
+KYRO_HDRS := $(wildcard gpu/drivers/powervr-kyro/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/fixed_util.h gpu/core/fixed.h gpu/drivers/common/mode.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h user/common/pci_client.h
 $(USER_DIR)/fb_kyro.o: gpu/drivers/powervr-kyro/driver.cc $(KYRO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
