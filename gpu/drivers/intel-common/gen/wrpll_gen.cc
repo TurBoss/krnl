@@ -1,8 +1,8 @@
-// Intel Gen8 to Gen11 table generator: converts Linux i915 sources to gen8_tables.h
+// Intel HSW/BDW WRPLL table generator: converts Linux i915 sources to wrpll_tables.h
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// usage: gen8gen <linux-tree> <output.h>
+// usage: wrpll_gen <linux-tree> <output.h>
 
 #include <cstdio>
 #include <format>
@@ -66,7 +66,7 @@ struct Budget {
 } // namespace
 
 int main(int argc, char** argv) try {
-    if (argc != 3) return fprintf(stderr, "usage: gen8gen <linux-tree> <output.h>\n"), 2;
+    if (argc != 3) return fprintf(stderr, "usage: wrpll_gen <linux-tree> <output.h>\n"), 2;
     const std::string tree = argv[1];
     const Src dpll = load(tree, "drivers/gpu/drm/i915/display/intel_dpll_mgr.c");
 
@@ -105,15 +105,15 @@ int main(int argc, char** argv) try {
     }
 
     std::ostringstream o;
-    o << "// Intel Gen8 to Gen11 display tables: BDW WRPLL divider limits and frequency budgets (generated from Linux i915)\n"
+    o << "// Intel HSW/BDW WRPLL divider limits and frequency budgets (generated from Linux i915)\n"
          "// Copyright (C) 2026 René Rebe <rene@exactco.de>\n"
          "// SPDX-License-Identifier: GPL-2.0-only\n//\n"
       << std::format("// Source: Linux {}:\n", version(tree))
       << std::format("//   {}:{} LC_FREQ .. VCO_MAX\n", dpll.rel, first_line)
       << std::format("//   {}:{} hsw_wrpll_get_budget_for_freq\n", dpll.rel, fn_line)
-      << "// Regenerate with gpu/drivers/intel-gen8/gen/gen8gen.cc; do not edit.\n//\n"
+      << "// Regenerate with gpu/drivers/intel-common/gen/wrpll_gen.cc; do not edit.\n//\n"
       << license(dpll)
-      << "\n#pragma once\n\n#include <stdint.h>\n\nnamespace fb::gen8::tables {\n\n"
+      << "\n#pragma once\n\n#include <stdint.h>\n\nnamespace fb::intel::wrpll_tables {\n\n"
          "// MHz, the post divider in steps of 2\n"
       << defs
       << std::format("\n// Allowed deviation in ppm of the pixel clocks listed, else kWrpllBudgetPpm\n"
@@ -121,14 +121,14 @@ int main(int argc, char** argv) try {
       << "struct WrpllBudget { uint32_t hz, ppm; };\ninline constexpr WrpllBudget kWrpllBudgets[] = {\n";
     for (size_t i = 0; i < budgets.size(); ++i)
         o << (i % 4 == 0 ? "    " : " ") << std::format("{{{}, {}}},", budgets[i].hz, budgets[i].ppm) << (i % 4 == 3 || i + 1 == budgets.size() ? "\n" : "");
-    o << "};\n\n} // namespace fb::gen8::tables\n";
+    o << "};\n\n} // namespace fb::intel::wrpll_tables\n";
 
     std::ofstream out(argv[2]);
     out << o.str();
     if (!out) fail(std::string("cannot write ") + argv[2]);
-    printf("gen8gen: %zu budgets, default %d ppm\n", budgets.size(), fallback);
+    printf("wrpll_gen: %zu budgets, default %d ppm\n", budgets.size(), fallback);
     return 0;
 } catch (const std::exception& e) {
-    fprintf(stderr, "gen8gen: %s\n", e.what());
+    fprintf(stderr, "wrpll_gen: %s\n", e.what());
     return 1;
 }

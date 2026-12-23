@@ -4,6 +4,8 @@
 
 #include "gen8.h"
 #include "regs.h"
+#include "drivers/intel-common/ddi.h"
+#include "drivers/intel-common/gmbus.h"
 
 namespace fb::gen8 {
 
@@ -57,6 +59,8 @@ void find_transcoder(Device& d) {
     const uint32_t edp = d.rd(reg::kDdiFuncCtlEdp), in = edp >> 12 & 7, pipe = s.pipe / reg::kPipeStride;
     const bool ours = (edp & reg::kDdiFuncEnable) && (in == 0 ? pipe == 0 : in == 5 ? pipe == 1 : in == 6 && pipe == 2);
     s.trans = ours ? reg::kTransEdp : s.pipe;
+    const uint32_t func = ours ? edp : d.rd(reg::kDdiFuncCtl + s.trans);
+    s.port = ours ? 0 : func >> reg::kDdiSelectShift & 7, s.mode = ours ? reg::kDdiModeDpSst : func >> reg::kDdiModeShift & 7;
     s.active_w = (d.rd(reg::kHtotal + s.trans) & 0x3fff) + 1, s.active_h = (d.rd(reg::kVtotal + s.trans) & 0x3fff) + 1;
     d.log("display: transcoder ", s.trans, " active size ", uint64_t{s.active_w} << 16 | s.active_h);
 }
@@ -70,6 +74,7 @@ void program(Device& d, uint32_t w, uint32_t h, uint32_t pitch) {
     else fw = static_cast<uint32_t>(uint64_t{w} * s.active_h / h) & ~1u;
     const uint32_t pos = scale ? (s.active_w - fw) / 2 << 16 | (s.active_h - fh) / 2 : 0, size = scale ? fw << 16 | fh : 0;
     const uint32_t sc = scaler(d);
+    if (!(rd(d, reg::kPlaneCtl) & reg::kPlaneEnable)) wr(d, reg::kPlaneCtl, s.plane_ctl); // off since a mode set
     (void)next_frame(d); // all of it lands in one vertical blank
     wr(d, reg::kPipeSrc, (w - 1) << 16 | (h - 1));
     if (d.gen9()) {
@@ -115,7 +120,44 @@ bool show_size(Device& d, uint32_t w, uint32_t h) {
     return true;
 }
 
-bool set_mode_hook(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) { return depth == 32 && show_size(dev(self), w, h); }
+// GMBUS pin of a DDI port by the platform's PCH, 0 for none
+uint32_t ddc_pin(const Device& d, uint32_t port) {
+    if (port > 3 && d.chip.platform != Platform::kIcl) return 0;
+    switch (d.chip.platform) {
+    case Platform::kBdw: case Platform::kSkl: case Platform::kKbl: return reg::kGmbusPinLpt[port];
+    case Platform::kCfl: return reg::kGmbusPinCnp[port];
+    case Platform::kBxt: case Platform::kGlk: return reg::kGmbusPinBxt[port];
+    case Platform::kIcl: return port < 2 ? reg::kGmbusPinCombo + port : port < 6 ? reg::kGmbusPinTc + port - 2 : 0; // TC C-F
+    case Platform::kEhl: return port < 3 ? reg::kGmbusPinCombo + port : 0;                         // combo A-C
+    default: return 0;
+    }
+}
+
+// BDW sets a timing of the sink's EDID for w x h; else, and on the other platforms, the plane scales to the transcoder
+bool set_mode_hook(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) {
+    Device& d = dev(self);
+    Display& s = d.disp;
+    if (depth != 32) return false;
+    const uint32_t max_clock = bdw_max_clock(d);
+    modes::ModeTiming m;
+    if (max_clock && (w != s.active_w || h != s.active_h) && modes::mode_pick(&s.info, w, h, max_clock, m) && m.hdisplay == w &&
+        m.vdisplay == h) {
+        if (uint64_t{(w * 4 + 63) & ~63u} * h > d.vram_bytes) return false;
+        if (!bdw_modeset(d, m)) {
+            modes::ModeTiming back;
+            if ((s.timing.clock && bdw_modeset(d, s.timing)) || (modes::mode_preferred(s.info, max_clock, back) && bdw_modeset(d, back)))
+                (void)show_size(d, s.active_w, s.active_h);
+            return false;
+        }
+    }
+    return show_size(d, w, h);
+}
+
+bool listed(const gpu::Vec<abi::DrmModeInfo>& out, uint32_t w, uint32_t h) {
+    for (const abi::DrmModeInfo& m : out)
+        if (m.width == w && m.height == h) return true;
+    return false;
+}
 
 void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
     static constexpr uint16_t kSizes[][2] = {{3840, 2160}, {2560, 1600}, {2560, 1440}, {1920, 1200}, {1920, 1080},
@@ -129,8 +171,17 @@ void get_modes_hook(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
     m.flags = abi::kDrmModeFlagPreferred;
     (void)out.push(m);
     m.flags = 0;
+    // BDW: the EDID timings the port and cdclk carry, the first one wins per size
+    if (const uint32_t max_clock = bdw_max_clock(d))
+        for (const modes::ModeTiming& t : s.info.modes) {
+            if (t.clock > max_clock || (t.flags & modes::kModeInterlace) || listed(out, t.hdisplay, t.vdisplay)) continue;
+            if (uint64_t{(t.hdisplay * 4u + 63) & ~63u} * t.vdisplay > d.vram_bytes) continue;
+            m.width = t.hdisplay, m.height = t.vdisplay, m.refresh_hz = modes::mode_refresh(t);
+            (void)out.push(m);
+        }
+    m.refresh_hz = s.refresh;
     for (const auto& z : kSizes) {
-        if (z[0] > s.max_w || z[1] > s.max_h || (z[0] == s.max_w && z[1] == s.max_h)) continue;
+        if (z[0] > s.max_w || z[1] > s.max_h || listed(out, z[0], z[1])) continue;
         if (z[0] > 4096 || uint64_t{(z[0] * 4u + 63) & ~63u} * z[1] > d.vram_bytes) continue;
         m.width = z[0], m.height = z[1];
         (void)out.push(m);
@@ -176,8 +227,57 @@ bool display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used) {
     return true;
 }
 
+void display_edid(Device& d, uint32_t gmbus0, uint32_t pin) {
+    Display& s = d.disp;
+    if (!pin || !intel::gmbus_edid(d, gmbus0, pin, s.edid)) {
+        s.edid.clear();
+        return d.log("display: no EDID, GMBUS pin ", pin);
+    }
+    d.edid_data = s.edid.data(), d.edid_len = s.edid.size();
+    d.log("display: EDID bytes ", s.edid.size(), " GMBUS pin ", pin);
+}
+
+// AUX channel of a DDI port. BDW: DDI A in the CPU from cdclk, B-D in the PCH from the raw clock (the firmware's
+// divider if RAWCLK_FREQ is unset); SKL+: all in the CPU with sync pulses, ICL keeps the IO select.
+intel::AuxCh aux_ch(const Device& d, uint32_t port) {
+    if (d.gen9()) {
+        const uint32_t ctl = intel::dp_aux_ctl(port);
+        return {ctl, reg::kAuxSendGen9 | (d.icl() ? d.rd(ctl) & reg::kAuxIoTbt : 0)};
+    }
+    const uint32_t ctl = intel::ddi::aux_ctl(port), raw_mhz = d.rd(reg::kRawclkFreq) & 0x3ff;
+    if (!port) return {ctl, intel::ddi::aux_send(intel::ddi::bdw_cdclk_khz(d.rd(intel::ddi::kLcpllCtl)))};
+    return {ctl, raw_mhz ? intel::ddi::aux_send(raw_mhz * 1000) : intel::ddi::aux_send_div(d.rd(ctl) & reg::kAuxDivMask)};
+}
+
+// Receiver capabilities and EDID of the DP sink on the transcoder's port
+void display_dp(Device& d) {
+    Display& s = d.disp;
+    intel::AuxCh ch = aux_ch(d, s.port);
+    bool ok = intel::dpcd_read(d, ch, 0, s.dpcd, sizeof(s.dpcd));
+    if (!ok && !d.gen9() && s.port && (ch.send & reg::kAuxDivMask) == (intel::ddi::aux_send(intel::ddi::kRawLptHKhz) & reg::kAuxDivMask)) {
+        ch.send = intel::ddi::aux_send_div(intel::ddi::kAuxDivLptHRetry);
+        ok = intel::dpcd_read(d, ch, 0, s.dpcd, sizeof(s.dpcd));
+    }
+    if (!ok || !s.dpcd[0]) {
+        s.aux = {}, s.edid.clear();
+        return d.log("display: no DP sink on DDI ", s.port);
+    }
+    s.aux = ch;
+    d.log("display: DP sink on DDI ", s.port, " DPCD rev ", s.dpcd[0]);
+    d.log("display: DP max rate ", s.dpcd[1], " lanes ", s.dpcd[2] & 0x1f);
+    if (!intel::aux_edid(d, ch, s.edid)) {
+        s.edid.clear();
+        return d.log("display: no EDID over AUX");
+    }
+    d.edid_data = s.edid.data(), d.edid_len = s.edid.size();
+    d.log("display: EDID bytes ", s.edid.size(), " over AUX");
+}
+
 void display_hooks(Device& d) {
     if (d.chip.platform == Platform::kChv) return chv_display_hooks(d);
+    if (d.disp.mode == reg::kDdiModeHdmi || d.disp.mode == reg::kDdiModeDvi) display_edid(d, intel::kGmbusPch, ddc_pin(d, d.disp.port));
+    else if (d.disp.mode == reg::kDdiModeDpSst) display_dp(d);
+    if (!d.disp.edid.empty() && !modes::edid_parse(d.disp.edid.data(), d.disp.edid.size(), d.disp.info)) d.disp.info.valid = false;
     d.scanout_align = d.gen9() ? kSurfAlignGen9 : kPage;
     d.hw_set_scanout = set_scanout_hook;
     const Display& s = d.disp;

@@ -2471,18 +2471,18 @@ GEN6_HDRS := $(wildcard gpu/drivers/intel-gen6/*.h) $(INTEL_RENDER_HDRS) gpu/dri
 	include/abi/pci.h user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 
 # fb_intel_io.o comes with GEN6_OBJS
-GEN8_OBJS := $(patsubst %,$(USER_DIR)/fb_gen8_%.o,driver uncore topology gtt ppgtt lrc engine blt display display_chv dpio_chv pll \
+GEN8_OBJS := $(patsubst %,$(USER_DIR)/fb_gen8_%.o,driver uncore topology gtt ppgtt lrc engine blt display display_bdw display_chv dpio_chv pll \
 	layout rcs render_state render_depth render_compute $(INTEL_RENDER))
-GEN8_HDRS := $(wildcard gpu/drivers/intel-gen8/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-common/hang.h gpu/drivers/intel-common/devid.h \
+GEN8_HDRS := $(wildcard gpu/drivers/intel-gen8/*.h) $(INTEL_RENDER_HDRS) gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-common/io.h gpu/drivers/intel-common/gmbus.h gpu/drivers/intel-common/dp_aux.h gpu/drivers/intel-common/ddi.h gpu/drivers/intel-common/dp_link.h gpu/drivers/intel-common/wrpll.h gpu/drivers/intel-common/wrpll_tables.h gpu/drivers/common/mode.h gpu/drivers/intel-common/hang.h gpu/drivers/intel-common/devid.h \
 	gpu/drivers/intel-xe/mmio.h gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h user/common/lru_cache.h \
 	$(FB_DRV_H) $(ABI_HDRS) include/abi/pci.h user/common/ring_client.h
 
-XE_SRCS := driver uncore mem mtl disp_core dpll ddi gmbus modeset display display_fw platform engine blt tiles rcs render_state render_depth render_compute layout $(INTEL_RENDER)
+XE_SRCS := driver uncore mem mtl disp_core dpll ddi modeset display display_fw platform engine blt tiles rcs render_state render_depth render_compute layout $(INTEL_RENDER)
 XE_EU_SRCS := gen encode flow msg swsb isel fp64 stage geom geom60 tess tess75 compute compute60 opt sched ra spill legalize cg
 XE_OBJS := $(patsubst %,$(USER_DIR)/fb_xe_%.o,$(XE_SRCS)) $(patsubst %,$(USER_DIR)/fb_xe_eu_%.o,$(XE_EU_SRCS))
 XE_HDRS := gpu/drivers/intel-xe/xe.h gpu/drivers/intel-xe/render_cmd.h gpu/drivers/intel-xe/eu/gen.h gpu/drivers/intel-xe/gt.h $(INTEL_RENDER_HDRS) \
 	gpu/drivers/intel-xe/xe_genxml.h gpu/drivers/intel-xe/eu/cg.h gpu/core/util/sw_fmt.h gpu/drivers/intel-xe/regs.h gpu/drivers/intel-xe/mmio.h \
-	gpu/drivers/intel-xe/display.h gpu/drivers/intel-xe/xe_tables.h gpu/drivers/intel-common/devid.h gpu/drivers/common/mode.h \
+	gpu/drivers/intel-xe/display.h gpu/drivers/intel-common/gmbus.h gpu/drivers/intel-common/dp_aux.h gpu/drivers/intel-common/dp_link.h gpu/drivers/intel-xe/xe_tables.h gpu/drivers/intel-common/devid.h gpu/drivers/common/mode.h \
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h gpu/core/pipe.h $(FB_DRV_H) \
 	$(ABI_HDRS) user/common/ring_client.h user/common/stop.h user/common/shm_map.h
 

@@ -8,6 +8,9 @@
 #include "core/vec.h"
 #include "drivers/fb_drv.h"
 #include "drivers/intel-common/hang.h"
+#include "drivers/common/mode.h"
+#include "drivers/intel-common/dp_aux.h"
+#include "drivers/intel-common/dp_link.h"
 #include "drivers/intel-common/io.h"
 #include "core/mem.h"
 #include "ids.h"
@@ -95,6 +98,22 @@ struct Display {
     uint32_t active_w = 0, active_h = 0; // timing of the transcoder
     uint32_t max_w = 0, max_h = 0;       // source sizes the firmware's watermarks hold
     uint32_t refresh = 0;   // Hz, 0 until measured
+    uint32_t port = 0;      // DDI A-E driving the transcoder
+    uint32_t mode = 0;      // TRANS_DDI_FUNC_CTL mode select
+    gpu::Vec<uint8_t> edid; // of the sink, empty if none answered
+    intel::AuxCh aux{};     // of a DP sink, ctl 0 if none
+    uint8_t dpcd[16]{};     // DP receiver capabilities (DPCD 0x000-0x00f)
+    modes::EdidInfo info;   // parsed edid, valid false if none
+    modes::ModeTiming timing; // of the transcoder, clock 0 while the firmware's
+    intel::DpLink link;     // trained DP link
+    uint32_t plane_ctl = 0; // the firmware's plane control, restored after a mode set
+};
+
+// BDW watermarks of one primary plane (BDW vol 11 p.183-191)
+struct BdwWm {
+    uint32_t pipe = 0;      // WM_PIPE
+    uint32_t lp[3]{};       // WM_LP1-3, 0 if disabled
+    uint32_t linetime = 0;  // WM_LINETIME
 };
 
 struct Device : FbDev, intel::Io {
@@ -194,6 +213,13 @@ bool rcs_init(Device& d); // creates the render engine, its setup runs in each n
 // display.cc
 bool display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used);
 void display_hooks(Device& d);
+void display_edid(Device& d, uint32_t gmbus0, uint32_t pin);
+void display_dp(Device& d);
+// BDW mode set on the firmware's DDI port B-D
+bool bdw_watermarks(uint64_t sskpd, const modes::ModeTiming& m, uint32_t cdclk_khz, bool one_pipe, BdwWm& out);
+uint32_t bdw_max_clock(const Device& d); // kHz, 0 if the transcoder cannot be mode set
+bool bdw_modeset(Device& d, const modes::ModeTiming& m);
+uint32_t chv_ddc_pin(const Device& d);
 
 // display_chv.cc
 bool chv_display_take(Device& d, uint32_t fb, gpu::Vec<GttRange>& used, bool& found);

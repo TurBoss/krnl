@@ -27,6 +27,7 @@ struct Card {
     uint32_t next_handle = 1;
     uint32_t errors = 0;
     void (*written)(uint32_t reg, uint32_t v) = nullptr; // after a write
+    bool (*read)(uint32_t reg, uint32_t& v) = nullptr;   // answers a read instead of regs
     void (*tick)() = nullptr;                            // when the driver yields
     uint64_t now = 0, step = 0;                          // us, and what each look at the clock adds
 
@@ -45,7 +46,10 @@ class Mmio {
 public:
     Mmio() = default;
     explicit Mmio(volatile uint8_t*) {}
-    [[nodiscard]] uint32_t rd(uint32_t reg) const { return g_card.regs[reg / 4]; }
+    [[nodiscard]] uint32_t rd(uint32_t reg) const {
+        uint32_t v = 0;
+        return g_card.read && g_card.read(reg, v) ? v : g_card.regs[reg / 4];
+    }
     void wr(uint32_t reg, uint32_t v) const { g_card.wr(reg, v); }
     void wr64(uint32_t off, uint64_t v) const { wr(off, static_cast<uint32_t>(v)), wr(off + 4, static_cast<uint32_t>(v >> 32)); }
     [[nodiscard]] uint64_t rd64(uint32_t off) const { return rd(off) | uint64_t{rd(off + 4)} << 32; }

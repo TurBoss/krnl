@@ -1,11 +1,11 @@
-// Intel Gen8 to Gen11 display tables: BDW WRPLL divider limits and frequency budgets (generated from Linux i915)
+// Intel HSW/BDW WRPLL divider limits and frequency budgets (generated from Linux i915)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // Source: Linux 7.3.0:
 //   drivers/gpu/drm/i915/display/intel_dpll_mgr.c:809 LC_FREQ .. VCO_MAX
 //   drivers/gpu/drm/i915/display/intel_dpll_mgr.c:826 hsw_wrpll_get_budget_for_freq
-// Regenerate with gpu/drivers/intel-gen8/gen/gen8gen.cc; do not edit.
+// Regenerate with gpu/drivers/intel-common/gen/wrpll_gen.cc; do not edit.
 //
 // Copyright © 2006-2016 Intel Corporation
 //
@@ -32,7 +32,7 @@
 
 #include <stdint.h>
 
-namespace fb::gen8::tables {
+namespace fb::intel::wrpll_tables {
 
 // MHz, the post divider in steps of 2
 inline constexpr uint32_t kWrpllLcMhz = 2700;
@@ -63,4 +63,4 @@ inline constexpr WrpllBudget kWrpllBudgets[] = {
     {291750000, 4000}, {267250000, 5000}, {268500000, 5000},
 };
 
-} // namespace fb::gen8::tables
+} // namespace fb::intel::wrpll_tables
