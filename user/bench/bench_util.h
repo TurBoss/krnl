@@ -9,6 +9,7 @@
 
 #include "abi/ring.h"
 #include "abi/syscall.h"
+#include "common/proc_value.h"
 #include "common/ring_client.h"
 #include "libc/errno.h"
 #include "libc/fcntl.h"
@@ -48,36 +49,15 @@ inline uint64_t ns_per_op(uint64_t elapsed_us, uint64_t ops) {
     return (elapsed_us * 1000ULL) / ops;
 }
 
-inline bool parse_kv_u64(const char* buf, const char* key, uint64_t& out) {
-    const size_t klen = strlen(key);
-    const char* p = buf;
-    while (*p != '\0') {
-        if ((p == buf || p[-1] == ' ' || p[-1] == '\n' || p[-1] == '\t') &&
-            strncmp(p, key, klen) == 0 && p[klen] == '=') {
-            p += klen + 1;
-            if (*p < '0' || *p > '9') return false;
-            uint64_t v = 0;
-            while (*p >= '0' && *p <= '9') {
-                v = v * 10ULL + static_cast<uint64_t>(*p - '0');
-                ++p;
-            }
-            out = v;
-            return true;
-        }
-        ++p;
-    }
-    return false;
-}
-
 inline uint64_t now_us() {
     char buf[128]{};
     const ssize_t n = readfile(AT_FDCWD, "/dev/time", buf, sizeof(buf) - 1, 0);
     if (n <= 0) return 0;
     buf[n] = '\0';
     uint64_t us = 0;
-    if (parse_kv_u64(buf, "us", us)) return us;
+    if (usr::proc_value(buf, "us", us)) return us;
     uint64_t ms = 0;
-    if (parse_kv_u64(buf, "uptime_ms", ms)) return ms * 1000ULL;
+    if (usr::proc_value(buf, "uptime_ms", ms)) return ms * 1000ULL;
     return 0;
 }
 
@@ -90,14 +70,14 @@ inline bool read_perf(PerfSnap& out) {
     // Only parse the first summary line to avoid matching per-CPU/per-task keys.
     char* nl = strchr(buf, '\n');
     if (nl) *nl = '\0';
-    (void)parse_kv_u64(buf, "ticks", out.ticks);
-    (void)parse_kv_u64(buf, "sw", out.sw);
-    (void)parse_kv_u64(buf, "sys", out.sys);
-    (void)parse_kv_u64(buf, "ipc", out.ipc);
-    (void)parse_kv_u64(buf, "zc", out.zc);
-    (void)parse_kv_u64(buf, "lspin", out.lspin);
-    (void)parse_kv_u64(buf, "cow", out.cow);
-    (void)parse_kv_u64(buf, "dem", out.dem);
+    (void)usr::proc_value(buf, "ticks", out.ticks);
+    (void)usr::proc_value(buf, "sw", out.sw);
+    (void)usr::proc_value(buf, "sys", out.sys);
+    (void)usr::proc_value(buf, "ipc", out.ipc);
+    (void)usr::proc_value(buf, "zc", out.zc);
+    (void)usr::proc_value(buf, "lspin", out.lspin);
+    (void)usr::proc_value(buf, "cow", out.cow);
+    (void)usr::proc_value(buf, "dem", out.dem);
     return true;
 }
 
@@ -120,8 +100,8 @@ inline bool read_meminfo(MemSnap& out) {
     const ssize_t n = readfile(AT_FDCWD, "/proc/meminfo", buf, sizeof(buf) - 1, 0);
     if (n <= 0) return false;
     buf[n] = '\0';
-    const bool ok_free = parse_kv_u64(buf, "free_pages", out.free_pages);
-    (void)parse_kv_u64(buf, "total_pages", out.total_pages);
+    const bool ok_free = usr::proc_value(buf, "free_pages", out.free_pages);
+    (void)usr::proc_value(buf, "total_pages", out.total_pages);
     return ok_free;
 }
 
@@ -131,10 +111,10 @@ inline uint32_t cpu_count() {
     if (n <= 0) return 1;
     buf[n] = '\0';
     uint64_t cpus = 0;
-    if (parse_kv_u64(buf, "online", cpus) && cpus >= 1 && cpus <= 64) {
+    if (usr::proc_value(buf, "online", cpus) && cpus >= 1 && cpus <= 64) {
         return static_cast<uint32_t>(cpus);
     }
-    if (parse_kv_u64(buf, "cpus", cpus) && cpus >= 1 && cpus <= 64) {
+    if (usr::proc_value(buf, "cpus", cpus) && cpus >= 1 && cpus <= 64) {
         return static_cast<uint32_t>(cpus);
     }
     return 1;

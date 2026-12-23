@@ -2103,7 +2103,7 @@ $(USER_DIR)/cxxtest.elf: tests/cxxtest/main.cc $(LIBCXX_HEADERS) $(LIBCXX_LIB) $
 	$(CXX) $(LIBCXX_CXXFLAGS) -fthreadsafe-statics -c tests/cxxtest/main.cc -o $(USER_DIR)/cxxtest.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cxxtest.o $(LIBCXX_LIB) $(LIBC_LIB)
 
-$(BENCH_ELFS): $(USER_DIR)/%.elf: user/bench/%.cc user/bench/bench_util.h $(LIBC_LIB) $(USER_LD)
+$(BENCH_ELFS): $(USER_DIR)/%.elf: user/bench/%.cc user/bench/bench_util.h user/common/proc_value.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c $< -o $(USER_DIR)/$*.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/$*.o $(LIBC_LIB)
@@ -2344,7 +2344,7 @@ $(USER_DIR)/ext2_wg.elf $(USER_DIR)/ext2_luks.elf: private USER_CXXFLAGS += -Iin
 $(USER_DIR)/ext2_luks.elf: user/common/luks.h user/common/json.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS)
 
 VRTL_OBJS := $(patsubst user/vrtl/%.cc,$(USER_DIR)/vrtl/%.o,$(wildcard user/vrtl/*.cc))
-$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h) assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/parse_num.h user/common/vec.h $(LIBCXX_HEADERS)
+$(USER_DIR)/vrtl/%.o: user/vrtl/%.cc $(wildcard user/vrtl/*.h user/vrtl/guest/*.h) assets/font8x8.psf assets/font8x16.psf user/common/drm2d.h $(HW_HDRS) $(ABI_HDRS) $(LIBC_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/json.h user/common/fs_space.h user/common/disk_size.h user/common/byte_queue.h user/common/parse_num.h user/common/proc_value.h user/common/sort.h user/common/vec.h $(LIBCXX_HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(LIBCXX_CXXFLAGS) $(GPU_JIT_FLAGS) -c $< -o $@
 

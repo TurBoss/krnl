@@ -7,6 +7,7 @@ import argparse
 import json
 from contextlib import contextmanager
 from pathlib import Path
+import re
 import shutil
 import socket
 import struct
@@ -187,6 +188,27 @@ BUNDLE = {"process": {"args": ["sh", "-c", "id -u; echo \u00e4$X; pwd; ls /v; to
           "root": {"path": "/image", "readonly": True}, "mounts": [{"type": "bind", "source": "/work", "destination": "/v", "options": ["rbind", "ro"]}]}
 
 
+def check_memory(console):
+    """A guest larger than the host takes memory as it uses it, and what it frees comes back."""
+    def present():
+        found = re.search(rb"present=(\d+)", console.run("cat /proc/shm"))
+        return int(found[1]) >> 8 if found else None  # MiB
+
+    def wait(what, reached):
+        end = time.monotonic() + 20
+        while (mib := present()) is None or not reached(mib):
+            if time.monotonic() > end:
+                raise RuntimeError(f"The guest {what}: {mib} MiB")
+            time.sleep(0.2)
+
+    script = "dd if=/dev/zero of=/x bs=1M count=150; while ! [ -e /v/seen ]; do sleep 0.1; done; rm /x; while ! [ -e /v/freed ]; do sleep 0.1; done"
+    console.run(f"vrtl run -m 600 -tty off -net none -volume /work:/v /image sh -c '{script}' < /dev/null &")
+    wait("did not get its memory", lambda mib: mib > 150)
+    console.run("echo > /work/seen")
+    wait("keeps its memory", lambda mib: mib < 80)
+    console.run("echo > /work/freed")
+
+
 def test_container(console, peer):
     def run(command, status, *texts, before="", options="-tty off", image="/image"):
         output = console.run(f"{before}vrtl run -m 256 -smp 2 {options} {image} {command}")
@@ -204,6 +226,7 @@ def test_container(console, peer):
         raise RuntimeError("Changes went to the wrong place")
     run("", 1, b"\n7\n", "\u00e41\n/usr\nfile".encode(), b"Read-only", image="/bundle")
     run("sh -c 'tty; stty size'", 0, b"/dev/pts/0", b"24 80", options="-net none")
+    check_memory(console)
     console.send(b"vrtl run -m 256 -smp 2 -net none /image\r")
     for keys, answer in ((b"echo $((6 * 7))\r", b"\n42"), (b"sleep 1000\r", b"sleep 1000\r"), (b"\x03", b"^C"), (b"exit 5\r", b"exit 5")):
         console.expect(b"/ # ")

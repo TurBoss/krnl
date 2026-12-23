@@ -352,8 +352,9 @@ struct AmdSvm {
 
     bool map(Vm& vm, uint64_t gpa, uint64_t hpa, size_t pages, bool writable) {
         const uint64_t leaf = kNptP | kNptUs | (writable ? kNptRw : 0ULL);
-        const bool ok = map_nested(*this, vm.npt_root_pa, {.table = kNptP | kNptRw | kNptUs, .leaf = leaf, .large = kNptLarge, .address = kNptAddrMask}, gpa, hpa, pages);
-        __atomic_fetch_add(&vm.map_changes, 1u, __ATOMIC_SEQ_CST);
+        bool stale = false;
+        const bool ok = map_nested(*this, vm.npt_root_pa, {.table = kNptP | kNptRw | kNptUs, .leaf = leaf, .large = kNptLarge, .address = kNptAddrMask}, gpa, hpa, pages, stale);
+        if (stale) __atomic_fetch_add(&vm.map_changes, 1u, __ATOMIC_SEQ_CST);
         return ok;
     }
 

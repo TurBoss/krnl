@@ -498,8 +498,9 @@ struct IntelVmx : Vmcs {
 
     bool map(Vm& vm, uint64_t gpa, uint64_t hpa, size_t pages, bool writable) {
         const uint64_t leaf = kEptR | (writable ? kEptW : 0ULL) | kEptX | kEptMemWb;
-        const bool ok = map_nested(*this, vm.ept_root_pa, {.table = kEptR | kEptW | kEptX, .leaf = leaf, .large = large_pages ? kEptLarge : 0, .address = kEptAddrMask}, gpa, hpa, pages);
-        __atomic_fetch_add(&vm.map_changes, 1u, __ATOMIC_SEQ_CST);
+        bool stale = false;
+        const bool ok = map_nested(*this, vm.ept_root_pa, {.table = kEptR | kEptW | kEptX, .leaf = leaf, .large = large_pages ? kEptLarge : 0, .address = kEptAddrMask}, gpa, hpa, pages, stale);
+        if (stale) __atomic_fetch_add(&vm.map_changes, 1u, __ATOMIC_SEQ_CST);
         return ok;
     }
 

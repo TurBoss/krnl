@@ -1293,14 +1293,14 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
 ShmObject* shm_obj_locked(uint32_t shm_id) {
     if (shm_id == 0 || shm_id > g_shm.size()) return nullptr;
     ShmObject& o = g_shm[shm_id - 1u];
-    return o.pa0 != 0 ? &o : nullptr;
+    return o.npages != 0 ? &o : nullptr;
 }
 
 size_t dma_kept_pages(const DmaKeep& k) {
     size_t n = k.pages.size();
     kern::SpinLockGuard sg(g_shm_lock);
     for (const kern::ShmRef& r : k.shms)
-        if (const ShmObject* o = shm_obj_locked(r.id)) n += o->npages;
+        if (const ShmObject* o = shm_obj_locked(r.id)) n += o->resident();
     return n;
 }
 
@@ -1357,9 +1357,13 @@ bool shm_can_access_locked(uint32_t task_slot, uint32_t shm_id) {
 }
 
 hal::PhysAddr shm_page_pa(uint32_t shm_id, size_t page) {
-    kern::SpinLockGuard sg(g_shm_lock);
-    const ShmObject* o = shm_obj_locked(shm_id);
-    return (o && page < o->npages) ? o->page(page) : 0;
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        const ShmObject* o = shm_obj_locked(shm_id);
+        if (!o || page >= o->npages) return 0;
+        if (o->page(page) != 0 || !o->lazy) return o->page(page);
+    }
+    return shm_fill(shm_id, page);
 }
 
 // User VA of SHM object sid in t's address space, or 0 when it is not mapped there.
@@ -2112,7 +2116,7 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         {
             kern::SpinLockGuard sg(g_shm_lock);
             for (const ShmObject& o : g_shm) {
-                if (o.pa0 != 0) ++shm_active;
+                if (o.npages != 0) ++shm_active;
             }
         }
         uint32_t active_tasks = 0;
@@ -2150,10 +2154,11 @@ int32_t handle_read(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         {
             kern::SpinLockGuard sg(g_shm_lock);
             for (size_t o = 0; o < g_shm.size(); ++o) {
-                if (g_shm[o].pa0 == 0) continue;
+                if (g_shm[o].npages == 0) continue;
                 const auto id = static_cast<uint32_t>(o + 1u);
                 out.fmt("id=%u pages=%u refs=%u owner=%u%s", id, g_shm[o].npages, g_shm[o].refs, g_shm[o].owner,
                         g_shm[o].owner == 0 || find_task_by_id(g_shm[o].owner) ? "" : "(ended)");
+                if (g_shm[o].lazy) out.fmt(" present=%u", g_shm[o].present);
                 for (size_t i = 0; i < g_task_count; ++i)
                     if (g_tasks[i].state != TaskState::kUnused && g_tasks[i].vm.shm(id)) out.fmt(" #%u:%s", g_tasks[i].id, g_tasks[i].name);
                 out += '\n';

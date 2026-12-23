@@ -101,10 +101,7 @@ void Machine::run_alone() {
         // With interrupts off the CPU would not tell about a POPF that opens them.
         if (_firmware->protected_mode() && !r.exit.irq_ready && cpu.interpreter().run(until, true)) continue;
         r.limit_us = until > now ? static_cast<uint32_t>((until - now) / 1000u + 1u) : 1u;
-        if (!cpu.run(r)) {
-            fprintf(stderr, "vrtl: the kernel cannot run the VM\n");
-            return stop(Stop::kError);
-        }
+        if (!cpu.run(r)) return stop(Stop::kError);
         r.flags = 0;
         r.event = 0;
         if (!cpu.handle(r, until)) {

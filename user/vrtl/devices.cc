@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "devices.h"
+#include "virtio_balloon.h"
 #include "virtio_blk.h"
 #include "virtio_net.h"
+#include "virtio_rng.h"
 
 #include "common/parse_num.h"
 #include "libc/fcntl.h"
@@ -50,6 +52,8 @@ bool Devices::add(PciDevice* d) {
     if (!pci.add(*d)) fputs("vrtl: too many devices\n", stderr);
     return pci.size() == all.size();
 }
+
+bool Devices::add_common(Vm& vm) { return add(VirtioRng::open(vm)) && add(VirtioBalloon::open(vm)); }
 
 bool Devices::add_disk(Vm& vm, const char* spec, uint32_t cpus) {
     constexpr std::string_view kReadOnly = ",ro";

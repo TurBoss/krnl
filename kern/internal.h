@@ -117,19 +117,23 @@ private:
     kern::Vec<uint32_t> more_;
 };
 
-// Shared memory object; shm_id is its index + 1 in g_shm, free slots have pa0 == 0.
+// Shared memory object; shm_id is its index + 1 in g_shm, free slots have no pages.
 struct ShmObject {
-    hal::PhysAddr pa0;
+    hal::PhysAddr pa0;             // absent pages of a lazy object are 0
     kern::Vec<hal::PhysAddr> more; // pages 1 .. npages - 1
     uint32_t npages;
     uint32_t refs;
     uint32_t owner;
+    uint32_t present;              // pages of a lazy object
+    bool lazy;                     // kShmLazy
     bool given_up;                 // its creator has dropped it
     bool sealed;                   // immutable shared code/rodata segment (world R/RX, never writable)
     uint64_t cache_tag;            // segment offset/size/index tag for kShmCache
     char cache_key[96];            // path key for kShmCache
     SlotList allowed;              // task slots, plus kShmCore1
     hal::PhysAddr page(size_t i) const { return i == 0 ? pa0 : more[i - 1u]; }
+    void set_page(size_t i, hal::PhysAddr pa) { (i == 0 ? pa0 : more[i - 1u]) = pa; }
+    uint32_t resident() const { return lazy ? present : npages; }
 };
 
 constexpr int32_t kBlockedAnyIrq = -2; // Task::blocked_irq: every line the task has claimed
@@ -1061,15 +1065,24 @@ struct VcpuObject {
     uint32_t cpu;     // + 1, that is in vcpu_run without the kernel lock; it clears this without the lock too
     uint32_t entries; // of such a CPU
 };
+struct VmLazyRange { // memory of a kShmLazy object in a guest
+    uint64_t gpa;
+    size_t first, pages; // of the object
+    uint32_t shm_id;
+    bool writable;
+};
 struct VmObject {
     uint32_t refs;                // descriptors, and the tasks that run its vCPUs
     hal::Vm* hal;
     uint32_t vcpu_count;
     kern::Table<VcpuObject> vcpus;
     kern::Vec<uint32_t> shms;     // memory mapped into the guest
+    kern::Vec<VmLazyRange> lazy;
 };
 extern kern::Table<VmObject> g_vms; // the first is not used
 void vm_release(uint32_t vm_id);
+void vm_unmap_shm(uint32_t shm_id, size_t first, size_t pages);
+uint32_t vm_shm_refs(uint32_t shm_id);
 void limit_timer(uint64_t at);
 extern IdleChoice* g_idle_choices;
 extern IdleUse* g_idle_use;
@@ -1351,6 +1364,8 @@ DmaKeep* dma_keep_of(uint32_t pid);
 int32_t set_dma_keep(const Task& t, const abi::Sqe& sqe);
 bool shm_can_access_locked(uint32_t task_slot, uint32_t shm_id);
 hal::PhysAddr shm_page_pa(uint32_t shm_id, size_t page);
+hal::PhysAddr shm_fill(uint32_t shm_id, size_t page);
+constexpr size_t kShmBlock = (2u << 20) / kern::Pmm::kPageSize; // pages of a lazy object that come together if possible
 hal::VirtAddr shm_user_va(Task* t, uint32_t sid);
 bool shm_can_access(uint32_t task_slot, uint32_t shm_id);
 void shm_grant(uint32_t task_slot, uint32_t shm_id);
@@ -1430,7 +1445,7 @@ int32_t dma_pin_shm(Task* t, const abi::Sqe& sqe);
 bool may_take(const Task* t, size_t pages);
 int32_t handle_dma_alloc(Task* t, const abi::Sqe& sqe);
 void shm_free_if_unreferenced(size_t idx);
-uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dma = false, uint64_t limit = 0);
+uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dma = false, uint64_t limit = 0, bool lazy = false);
 uint32_t alloc_path_shm(const ServiceEndpoint& svc, const char* p1, size_t len1,
                         const char* p2, size_t len2);
 void shm_unref(uint32_t shm_id, uint32_t n);

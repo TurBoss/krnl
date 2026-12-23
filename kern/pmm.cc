@@ -362,6 +362,29 @@ hal::PhysAddr Pmm::alloc_contiguous(size_t num_pages, PageUse use) {
     return pa;
 }
 
+hal::PhysAddr Pmm::alloc_aligned(size_t num_pages, PageUse use) {
+    auto all_free = [&](size_t idx, size_t end) {
+        for (size_t n; idx < end; idx += n) {
+            const size_t bit = idx % 32u;
+            n = end - idx < 32u - bit ? end - idx : 32u - bit;
+            if (~(bitmap_[idx / 32u] >> bit) << (32u - n)) return false;
+        }
+        return true;
+    };
+    lock();
+    hal::PhysAddr pa = 0;
+    for (size_t i = segment_count_; pa == 0 && i-- != 0;) { // high memory first: devices may need the other
+        const Segment& s = segments_[i];
+        size_t at = static_cast<size_t>(0u - static_cast<size_t>(s.base >> kPageShift)) & (num_pages - 1u);
+        while (at + num_pages <= s.pages && (s.first + at < dma_zone_.end || !all_free(s.first + at, s.first + at + num_pages))) at += num_pages;
+        if (at + num_pages > s.pages) continue;
+        take_run(s.first + at, num_pages, use);
+        pa = addr_of(s.first + at);
+    }
+    unlock();
+    return pa;
+}
+
 hal::PhysAddr Pmm::alloc_contiguous_below_locked(size_t num_pages, hal::PhysAddr max_pa, size_t boundary, PageUse use) {
     if (!bitmap_ || num_pages > managed_pages_) return 0;
     const hal::PhysAddr bytes = static_cast<hal::PhysAddr>(num_pages) << kPageShift;

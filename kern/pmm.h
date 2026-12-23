@@ -36,6 +36,7 @@ public:
     hal::PhysAddr alloc_contiguous(size_t num_pages, PageUse use = PageUse::kKernel);
     hal::PhysAddr alloc_contiguous_below(size_t num_pages, hal::PhysAddr max_pa, size_t boundary = 0,
                                          PageUse use = PageUse::kKernel);
+    hal::PhysAddr alloc_aligned(size_t num_pages, PageUse use); // a power of two, at a multiple of its size
     // One page that ends at or below max_pa. Searches on from where the last call left `from`, 0 at first.
     hal::PhysAddr alloc_page_below(hal::PhysAddr max_pa, size_t& from, PageUse use = PageUse::kKernel);
     void free_contiguous(hal::PhysAddr pa, size_t num_pages);

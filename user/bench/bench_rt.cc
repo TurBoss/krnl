@@ -130,8 +130,8 @@ extern "C" int main(int argc, char** argv) {
     const ssize_t tn = readfile(AT_FDCWD, "/dev/time", timebuf, sizeof(timebuf) - 1, 0);
     if (tn > 0) {
         timebuf[tn] = '\0';
-        (void)bench::parse_kv_u64(timebuf, "freq_hz", freq_hz);
-        (void)bench::parse_kv_u64(timebuf, "now", now_ticks);
+        (void)usr::proc_value(timebuf, "freq_hz", freq_hz);
+        (void)usr::proc_value(timebuf, "now", now_ticks);
     }
     if (freq_hz == 0) {
         printf("[bench_rt] FAIL (no /dev/time freq_hz)\n");

@@ -34,6 +34,7 @@ struct Devices {
 
     // They print why they cannot; a null device has done so.
     bool add(PciDevice* d);
+    bool add_common(Vm& vm); // what each guest with a kernel has
     bool add_disk(Vm& vm, const char* spec, uint32_t cpus); // FILE or FILE,ro
     bool add_net(Vm& vm, NetSpec& spec, uint32_t cpus);
 };

@@ -22,7 +22,7 @@ public:
     // For its own thread only
     bool get_regs(abi::VmRegs& r) { return _vm.call(_ring, abi::kVmGetRegs, &r, _index) == 0; }
     bool set_regs(abi::VmRegs& r) { return _vm.call(_ring, abi::kVmSetRegs, &r, _index) == 0; }
-    bool run(abi::VmRun& r) { return _vm.call(_ring, abi::kVmRun, &r, _index) == 0; }
+    bool run(abi::VmRun& r); // or prints why it cannot
     bool handle(abi::VmRun& r, uint64_t until); // the exit; false if it cannot
     bool interrupt(abi::VmRun& r, uint32_t vector); // to the firmware, if that delivers this vector
     void report(const abi::VmRun& r);

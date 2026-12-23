@@ -16,11 +16,13 @@ struct NestedBits {
 };
 
 // Maps contiguous pages of the host at gpa, or with hpa 0 none, in 2 MiB pages where it can. CPUs may be walking the
-// tables, so entries change at once and tables stay. Memory: T* at<T>(uint64_t hpa), uint64_t alloc_page() (0 = none)
+// tables, so entries change at once and tables stay. `stale` becomes true if a CPU may remember what was
+// there before. Memory: T* at<T>(uint64_t hpa), uint64_t alloc_page() (0 = none)
 template <class Memory>
-bool map_nested(Memory& m, uint64_t root, const NestedBits& bits, uint64_t gpa, uint64_t hpa, size_t pages) {
+bool map_nested(Memory& m, uint64_t root, const NestedBits& bits, uint64_t gpa, uint64_t hpa, size_t pages, bool& stale) {
     constexpr uint64_t kPage = 4096, kEntries = 512, kLarge = kPage * kEntries;
-    auto set = [](uint64_t& entry, uint64_t v) {
+    auto set = [&stale](uint64_t& entry, uint64_t v) {
+        stale |= entry != 0 && entry != v;
         if constexpr (sizeof(uintptr_t) == 8) {
             __atomic_store_n(&entry, v, __ATOMIC_RELEASE);
         } else { // not present while its halves differ

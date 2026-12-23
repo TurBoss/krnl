@@ -104,6 +104,15 @@ struct [[gnu::packed]] VirtioBlkConfig {
 };
 static_assert(sizeof(VirtioBlkConfig) == 60);
 
+// Balloon: queue 0 has the numbers of 4 KiB frames that the guest gives up, 1 of those it takes back, and with reporting only
+// 2 its free memory, as buffers to write to
+inline constexpr uint32_t kVirtioBalloonFDeflateOnOom = 1u << 2, kVirtioBalloonFReporting = 1u << 5;
+inline constexpr uint32_t kVirtioBalloonShift = 12;
+struct VirtioBalloonConfig {
+    uint32_t pages, actual; // that the host wants, and that the guest has given up
+    uint32_t free_page_hint, poison;
+};
+
 // 9P: the configuration is the length of the tag in 16 bits, and the tag
 inline constexpr uint32_t kVirtio9pFMountTag = 1u << 0;
 

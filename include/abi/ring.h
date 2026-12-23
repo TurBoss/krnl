@@ -25,6 +25,7 @@ inline constexpr uint32_t kIpcRecvWakeFutex = 16u; // kIpcRecvAny op_flags: a ch
 inline constexpr uint32_t kShmDma = 1u; // kShmCreate op_flags: contiguous memory, at most kDmaAllocMaxPages
 inline constexpr uint32_t kShmDmaPages = 2u; // kShmCreate op_flags: single pages that a device can reach, of any number
 inline constexpr uint32_t kShmPrivate = 4u; // kShmCreate: no implicit grant to a server's last client
+inline constexpr uint32_t kShmLazy = 8u; // kShmCreate: zeroed pages come with their first use, by a process or a VM; kAdvDontNeed gives them back
 inline constexpr uint32_t kShmPageBusy = 2u; // kShmUnmap: query only, is a file mapping holding the page?
 inline constexpr uint32_t kShmGivenUp = 1u; // kShmUnmap op_flags
 inline constexpr uint32_t kDmaShm = 1u, kDmaIsa = 2u, kDmaShmPages = 3u; // kDmaAlloc op_flags
@@ -225,7 +226,8 @@ enum ProtFlags : uint32_t {
 };
 
 enum AdviseOp : uint32_t {
-    kAdvDontNeed = 1, // Release resident anonymous pages back to PMM (re-fault as zero)
+    kAdvDontNeed = 1, // Release resident anonymous pages back to PMM (re-fault as zero), and pages of the caller's own
+                      // kShmLazy objects, also from VMs; kErrBusy if other processes or devices use the object
     kAdvWillNeed = 2, // Prefault lazy pages into physical memory
     kAdvSync     = 3, // Flush dirty MAP_SHARED file-backed pages
     kAdvCacheFlush = 4, // Write back CPU cache for mapped pages/devices that scanout reads directly

@@ -43,7 +43,7 @@ given. `vrtl run` without arguments lists the options. The guest has 512 MiB, up
 unless told otherwise. The exit code is 127 for a missing program, 126 for one that cannot run and 125 if the guest failed,
 with its last kernel messages; `-verbose on` shows them all.
 
-It needs `/lib/vrtl/linux` and `/lib/vrtl/initrd` (`-kernel`, `-initrd`): the x86_64 kernel and the `container-initrd` that
+It needs `/lib/vrtl/linux` and `/lib/vrtl/initrd` (or `-kernel`, `-initrd`): the x86_64 kernel and the `container-initrd` that
 `tests/vrtl/mk_linux.sh` builds. The latter holds only `/init` (`user/vrtl/guest/init.c`). It connects to `vrtl` by vsock,
 mounts the image, runs the program as process 1 of a namespace, and carries its input, output, signals and the size of the
 terminal in the messages of `user/vrtl/guest/agent.h`. The third SIGINT or SIGTERM ends a guest that does not react.
@@ -97,6 +97,13 @@ A DOS program has one CPU without a local APIC, and all of its machine runs in o
   and discards if it is a block device (`/dev/blkN`, `/dev/blkNpM`) whose drive can. A notification only wakes the threads
   (`virtio_workers.cc`), which the shared directories use as well. The kick register is a port, and in memory once more for
   drivers such as krnl's that map a single BAR.
+
+**Memory** comes with its first use: it is a `kShmLazy` object of the kernel (docs/memory-management.md), so `-m` may exceed
+what the host has free. The kernel fills in missing pages without an exit to `vrtl`, in blocks of 2 MiB with one nested
+page table entry each where it can. The balloon (`virtio_balloon.cc`) returns it: Linux reports memory it has freed about two
+seconds later, and when less than 1/16 of the host's memory is free, the guest is asked to give up more, such as its file
+caches, until 1/8 is. A guest that needs more than the host has left ends with a message. DOS programs in VM86 get all of
+their memory at the start.
 
 A lock guards the 8259A, 8254, UART, CMOS, 8042, VGA and I/O APIC; threads of PCI devices take it after their own locks,
 never before. With several CPUs the interpreter carries out one instruction at each exit and there is no JIT, since its
@@ -198,7 +205,7 @@ WiFi cannot do this, as an access point takes only the address that has associat
 `-vsock 7000:5000` leads connections to the TCP port 7000 of the host to port 5000 of the guest's vsock. The device
 (`virtio_vsock.cc`) has one thread; `vsock.cc` has the connections with their flow control, and those that `vrtl run` uses.
 
-Each Linux or krnl guest has a VirtIO source of random numbers, `/dev/urandom` of the host (`virtio_rng.cc`).
+Each guest with a kernel has a VirtIO source of random numbers, `/dev/urandom` of the host (`virtio_rng.cc`).
 
 ## Shared directories
 

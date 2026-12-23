@@ -8,7 +8,6 @@
 #include "machine.h"
 #include "virtio_9p.h"
 #include "virtio_fs.h"
-#include "virtio_rng.h"
 #include "virtio_vsock.h"
 #include "window.h"
 
@@ -101,7 +100,7 @@ extern "C" int main(int argc, char** argv) {
     for (const ShareSpec& s : shares_9p)
         if (!devices.add(Virtio9p::open(vm, s))) return 1;
     if (!devices.add_net(vm, net, static_cast<uint32_t>(cpus))) return 1;
-    if (!devices.add(VirtioRng::open(vm))) return 1;
+    if (!devices.add_common(vm)) return 1;
     if (vsock) {
         VirtioVsock* device = new VirtioVsock(vm);
         if (!devices.add(device)) return 1;

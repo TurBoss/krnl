@@ -44,6 +44,13 @@ the device can reach, of any size; `kShmDma` makes a contiguous one of at most
 `kDmaAllocMaxPages`. `kDmaAlloc` with `kDmaShmPages` pins an object and returns
 the addresses of a range in one call. Both need the rights of a driver.
 
+A `kShmLazy` object, for the memory of a virtual machine, begins without pages.
+A page comes with the first access of the process (`fault_shm_page`), of the
+kernel for it, or of a guest (`vm_fill`): with its whole block of 2 MiB if none
+of the block is there yet and an aligned one is free (`Pmm::alloc_aligned`),
+else alone. `kAdvise` with `kAdvDontNeed` takes pages out of the process and
+of all guests and frees them, unless others use the object. Devices cannot pin it.
+
 Storage grows on demand from the PMM and is returned by `VmMap::release()`
 when the process exits or is killed: the scheduler releases the address space,
 pages, SHM references, PCI bindings and IRQs of an exited process that no CPU

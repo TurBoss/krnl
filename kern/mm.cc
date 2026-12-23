@@ -803,7 +803,7 @@ int32_t dma_pin_shm(Task* t, const abi::Sqe& sqe) {
     {
         kern::SpinLockGuard sg(g_shm_lock);
         const ShmObject* o = shm_obj_locked(shm_id);
-        if (!o) return abi::kErrInval;
+        if (!o || o->lazy) return abi::kErrInval;
         if (!shm_can_access_locked(process_idx(), shm_id)) return abi::kErrPerm;
         const uint64_t size = static_cast<uint64_t>(o->npages) << page_shift;
         if (sqe.len == 0 || sqe.offset >= size || sqe.len > size - sqe.offset) return abi::kErrInval;
@@ -859,7 +859,7 @@ bool may_take(const Task* t, size_t pages) {
         if ((v.flags & kPageFlagLazy) == 0) n += static_cast<size_t>(v.end - v.start) / kern::Pmm::kPageSize;
     kern::SpinLockGuard sg(g_shm_lock);
     for (size_t i = 0; i < g_shm.size(); ++i)
-        if (g_shm[i].pa0 != 0 && g_shm[i].owner == t->pid) n += g_shm[i].npages;
+        if (g_shm[i].npages != 0 && g_shm[i].owner == t->pid) n += g_shm[i].resident();
     return n <= kSmall - pages;
 }
 
@@ -942,21 +942,23 @@ void shm_free_if_unreferenced(size_t idx) {
     ShmObject dead{};
     {
         kern::SpinLockGuard sg(g_shm_lock);
-        if (idx >= g_shm.size() || g_shm[idx].refs != 0 || g_shm[idx].pa0 == 0) return;
+        if (idx >= g_shm.size() || g_shm[idx].refs != 0 || g_shm[idx].npages == 0) return;
         dead = g_shm[idx];
         g_shm[idx] = ShmObject{};
         if (idx < g_shm_free_hint) g_shm_free_hint = idx;
     }
-    for (size_t p = 0; p < dead.npages; ++p) g_pmm.free_page(dead.page(p));
+    for (size_t p = 0; p < dead.npages; ++p)
+        if (dead.page(p) != 0) g_pmm.free_page(dead.page(p));
     dead.more.release();
     dead.allowed.release();
 }
 
 // Creates a zeroed SHM object of npages with one reference; returns its id, or 0 when out of memory.
-// All pages end at or below `limit` (0 = anywhere), with `dma` they are contiguous.
-uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dma, uint64_t limit) {
-    if (npages == 0 || npages > g_pmm.free_pages() || npages > 0xFFFFFFFFu) return 0;
+// All pages end at or below `limit` (0 = anywhere), with `dma` they are contiguous. A `lazy` one has none yet.
+uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dma, uint64_t limit, bool lazy) {
+    if (npages == 0 || (!lazy && npages > g_pmm.free_pages()) || npages > 0xFFFFFFFFu) return 0;
     ShmObject obj{};
+    obj.lazy = lazy;
     obj.npages = static_cast<uint32_t>(npages);
     obj.refs = 1;
     obj.owner = owner;
@@ -972,8 +974,9 @@ uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dm
         obj.more.release();
         return 0;
     }
+    for (size_t p = 1; lazy && p < npages; ++p) obj.more.push_back(0);
     size_t from = 0;
-    for (size_t p = 0; p < npages; ++p) {
+    for (size_t p = 0; !lazy && p < npages; ++p) {
         const hal::PhysAddr pa = dma ? base + static_cast<hal::PhysAddr>(p) * g_boot->page_size
                                      : dma_alloc_page(limit, from, kern::PageUse::kShm);
         if (pa == 0) {
@@ -987,7 +990,7 @@ uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dm
     {
         kern::SpinLockGuard sg(g_shm_lock);
         slot = g_shm_free_hint;
-        while (slot < g_shm.size() && g_shm[slot].pa0 != 0) ++slot;
+        while (slot < g_shm.size() && g_shm[slot].npages != 0) ++slot;
         if (slot == g_shm.size() && !g_shm.push_back(obj)) {
             slot = ~static_cast<size_t>(0);
         } else {
@@ -1000,6 +1003,53 @@ uint32_t shm_alloc(size_t npages, uint32_t owner, const SlotList& allow, bool dm
         return 0;
     }
     return static_cast<uint32_t>(slot + 1u);
+}
+
+// Allocates an absent page of a lazy object, where memory allows with its whole block at once (kern lock held).
+hal::PhysAddr shm_fill(uint32_t shm_id, size_t page) {
+    const size_t block = page & ~(kShmBlock - 1u);
+    bool whole;
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        const ShmObject* o = shm_obj_locked(shm_id);
+        whole = block + kShmBlock <= o->npages;
+        for (size_t i = 0; whole && i < kShmBlock; ++i) whole = o->page(block + i) == 0;
+    }
+    hal::PhysAddr pa = whole && g_pmm.can_spare(kShmBlock) ? g_pmm.alloc_aligned(kShmBlock, kern::PageUse::kShm) : 0;
+    const size_t first = pa ? block : page, count = pa ? kShmBlock : 1u;
+    if (pa == 0) pa = g_pmm.alloc_page(kern::PageUse::kShm);
+    if (pa == 0 && swap_try_reclaim_one()) pa = g_pmm.alloc_page(kern::PageUse::kShm);
+    if (pa == 0) return 0;
+    const size_t page_sz = g_boot->page_size;
+    g_hal->phys_zero(pa, count * page_sz);
+    kern::SpinLockGuard sg(g_shm_lock);
+    ShmObject* o = shm_obj_locked(shm_id);
+    for (size_t i = 0; i < count; ++i) o->set_page(first + i, pa + static_cast<hal::PhysAddr>(i) * page_sz);
+    o->present += static_cast<uint32_t>(count);
+    return pa + static_cast<hal::PhysAddr>(page - first) * page_sz;
+}
+
+// Frees pages of the process's own lazy object, which come back zeroed.
+static int32_t shm_give_back(Task* t, const kern::ShmRef& r, size_t first, size_t pages) {
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        const ShmObject* o = shm_obj_locked(r.id);
+        if (!o || !o->lazy) return abi::kErrOk;
+        if (r.dma || o->owner != process_of(t).pid || o->refs != 1u + r.owned + vm_shm_refs(r.id)) return abi::kErrBusy;
+    }
+    const size_t page_sz = g_boot->page_size;
+    for (size_t p = first; p < first + pages; ++p) g_hal->aspace_map_page(t->aspace, r.va + p * page_sz, 0, 0);
+    tlb_shootdown_broadcast(t->aspace);
+    vm_unmap_shm(r.id, first, pages);
+    kern::SpinLockGuard sg(g_shm_lock);
+    ShmObject* o = shm_obj_locked(r.id);
+    for (size_t p = first; p < first + pages; ++p) {
+        if (o->page(p) == 0) continue;
+        g_pmm.free_page(o->page(p));
+        o->set_page(p, 0);
+        --o->present;
+    }
+    return abi::kErrOk;
 }
 
 uint32_t alloc_path_shm(const ServiceEndpoint& svc, const char* p1, size_t len1,
@@ -1059,7 +1109,9 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
     const bool dma = (sqe.op_flags & abi::kShmDma) != 0, pages = (sqe.op_flags & abi::kShmDmaPages) != 0;
     if (dma && (pages || npages64 > abi::kDmaAllocMaxPages || sqe.aux[0] == 0)) return abi::kErrInval;
     if ((dma || pages) && (t->caps & (kCapConsole | kCapBlk | kCapNet)) == 0 && !task_owns_pci_dev(t->pid)) return abi::kErrPerm;
-    if (npages64 > ~size_t{0} || !may_take(t, static_cast<size_t>(npages64))) return abi::kErrNoMem;
+    const bool lazy = (sqe.op_flags & abi::kShmLazy) != 0 && g_hal->aspace_query_page != nullptr;
+    if (lazy && (dma || pages)) return abi::kErrInval;
+    if (npages64 > ~size_t{0} || (!lazy && !may_take(t, static_cast<size_t>(npages64)))) return abi::kErrNoMem;
     SlotList allow;
     (void)allow.add(static_cast<uint32_t>(process_idx()));
     if (dma || pages || sqe.handle != 0u) {
@@ -1074,7 +1126,7 @@ int32_t handle_shm_create(Task* t, const abi::Sqe& sqe) {
             }
         }
     }
-    const uint32_t sid = shm_alloc(static_cast<size_t>(npages64), t->pid, allow, dma, dma || pages ? sqe.aux[2] : 0); // takes over the list
+    const uint32_t sid = shm_alloc(static_cast<size_t>(npages64), t->pid, allow, dma, dma || pages ? sqe.aux[2] : 0, lazy); // takes over the list
     if (sid == 0) {
         allow.release();
         return abi::kErrNoMem;
@@ -1108,7 +1160,7 @@ void invalidate_pinned_rings(Task& leader, hal::VirtAddr start, hal::VirtAddr en
 int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
     const uint32_t sid = sqe.handle;
     size_t total_pages = 0;
-    bool is_sealed = false;
+    bool is_sealed = false, is_lazy = false;
     {
         kern::SpinLockGuard sg(g_shm_lock);
         const ShmObject* o = shm_obj_locked(sid);
@@ -1119,7 +1171,7 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
             return abi::kErrPerm;
         }
         total_pages = o->npages;
-        is_sealed = o->sealed;
+        is_sealed = o->sealed, is_lazy = o->lazy;
     }
     const uint32_t page_sz = g_boot->page_size;
     size_t map_pages = total_pages;
@@ -1173,13 +1225,13 @@ int32_t handle_shm_map(Task* t, const abi::Sqe& sqe) {
     if (!vm.shm_add(sid)) {
         return abi::kErrNoMem;
     }
-    const bool want_wc = !is_sealed && (sqe.op_flags & abi::kMapWc) != 0u &&
+    const bool want_wc = !is_sealed && !is_lazy && (sqe.op_flags & abi::kMapWc) != 0u &&
                          ((t->caps & (kCapConsole | kCapBlk | kCapNet)) != 0u || task_owns_pci_dev(t->pid));
     const uint32_t map_flags = is_sealed
         ? (hal::kMapRead | ((sqe.op_flags & abi::kProtExec) ? hal::kMapExec : 0u))
         : (hal::kMapRead | hal::kMapWrite | (want_wc ? (hal::kMapDevice | hal::kMapWriteCombine) : 0u));
     invalidate_pinned_rings(process_of(t), va, va + static_cast<hal::VirtAddr>(map_bytes));
-    for (size_t p = 0; p < map_pages; ++p) {
+    for (size_t p = 0; !is_lazy && p < map_pages; ++p) {
         const hal::PhysAddr pa = shm_page_pa(sid, p);
         if (pa == 0 || !g_hal->aspace_map_page(t->aspace, va + p * page_sz, pa, map_flags)) {
             for (size_t j = 0; j < p; ++j) g_hal->aspace_map_page(t->aspace, va + j * page_sz, 0, 0);
@@ -1466,7 +1518,7 @@ int32_t install_file_pages(Task& client, const abi::Sqe& reply) {
         {
             kern::SpinLockGuard guard(g_shm_lock);
             const ShmObject* o = shm_obj_locked(id);
-            if (!o || o->owner != g_tasks[process_idx()].pid || o->npages != 1 || o->sealed || o->given_up ||
+            if (!o || o->owner != g_tasks[process_idx()].pid || o->npages != 1 || o->lazy || o->sealed || o->given_up ||
                 !g_pmm.retain_page(o->pa0)) break;
             pa = o->pa0;
         }
@@ -2126,6 +2178,12 @@ int32_t handle_advise(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         }
         flush_deferred();
         if (!shot_down) tlb_shootdown_broadcast(t->aspace);
+        for (const kern::ShmRef& r : vm.shms) {
+            const hal::VirtAddr end = r.va + static_cast<hal::VirtAddr>(r.pages) * page_sz;
+            const hal::VirtAddr lo = start_va > r.va ? start_va : r.va, hi = end_va < end ? end_va : end;
+            if (r.va == 0 || lo >= hi) continue;
+            if (const int32_t e = shm_give_back(t, r, (lo - r.va) / page_sz, (hi - lo) / page_sz); e != abi::kErrOk) return e;
+        }
         return abi::kErrOk;
     }
     if (sqe.op_flags == abi::kAdvWillNeed) {
@@ -2259,6 +2317,29 @@ int32_t handle_thread_spawn(Task* parent, const abi::Sqe& sqe) {
     return static_cast<int32_t>(t.id);
 }
 
+// Maps a page of a lazy object, and the ones around it that are present.
+static PageFault fault_shm_page(Task* t, const kern::ShmRef& r, hal::VirtAddr page_va) {
+    constexpr size_t kAround = 16;
+    const size_t page_sz = g_boot->page_size, page = static_cast<size_t>(page_va - r.va) / page_sz;
+    {
+        kern::SpinLockGuard sg(g_shm_lock);
+        const ShmObject* o = shm_obj_locked(r.id);
+        if (!o || !o->lazy) return PageFault::kRefused;
+    }
+    if (g_hal->aspace_query_page(t->aspace, page_va, nullptr, nullptr)) return PageFault::kRefused;
+    if (shm_page_pa(r.id, page) == 0) return PageFault::kNoPage;
+    kern::SpinLockGuard sg(g_shm_lock);
+    const ShmObject* o = shm_obj_locked(r.id);
+    const size_t first = page & ~(kAround - 1u);
+    for (size_t p = first; p < first + kAround && p < r.pages; ++p) {
+        const hal::VirtAddr va = r.va + static_cast<hal::VirtAddr>(p) * page_sz;
+        if (o->page(p) == 0 || g_hal->aspace_query_page(t->aspace, va, nullptr, nullptr)) continue;
+        if (!g_hal->aspace_map_page(t->aspace, va, o->page(p), hal::kMapRead | hal::kMapWrite) && p == page) return PageFault::kNoPage;
+    }
+    ++g_demand_faults;
+    return PageFault::kResolved;
+}
+
 PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
     const uint32_t page_sz = g_boot->page_size;
     Task& vt = process_of(t);
@@ -2323,6 +2404,9 @@ PageFault fault_user_page(Task* t, hal::VirtAddr page_va, bool for_write) {
         }
         g_pmm.free_page(new_pa);
         return PageFault::kNoPage; // for the page table
+    }
+    if (const kern::ShmRef* r = vt.vm.shm_overlap(page_va, page_va + 1u, page_sz); r && page_va - r->va < static_cast<hal::VirtAddr>(r->pages) * page_sz) {
+        return fault_shm_page(t, *r, page_va);
     }
     for (size_t i = 0; i < vt.owned.size(); ++i) {
         if (vt.owned[i].pa != 0 && vt.owned[i].va == page_va &&

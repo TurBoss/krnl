@@ -10,7 +10,6 @@
 #include "session.h"
 #include "share.h"
 #include "virtio_fs.h"
-#include "virtio_rng.h"
 #include "virtio_vsock.h"
 
 #include "libc/errno.h"
@@ -205,7 +204,7 @@ int run_container(int argc, char** argv) {
     for (const ShareSpec& s : c.shares)
         if (!devices.add(VirtioFs::open(vm, s))) return kFailed;
     VirtioVsock* const vsock = new VirtioVsock(vm);
-    if (!devices.add(vsock) || !devices.add(VirtioRng::open(vm)) || !devices.add_net(vm, c.net, cpus)) return kFailed;
+    if (!devices.add(vsock) || !devices.add_common(vm) || !devices.add_net(vm, c.net, cpus)) return kFailed;
     Session session;
     Machine machine(vm, console, devices.pci);
     if (!machine.set_cpus(cpus) || !session.open(vsock->sockets(), c.program)) return kFailed;

@@ -40,6 +40,9 @@ public:
     // Maps RAM where it was, or takes it away: accesses exit then.
     bool map(uint64_t gpa, uint64_t bytes, bool present);
 
+    // Zeroes memory that at() gave, and frees its pages until their next use.
+    void give_back(abi::IoRing& ring, uint8_t* p, uint64_t bytes);
+
     bool set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors);
     bool get_regs(abi::VmRegs& r) { return op(abi::kVmGetRegs, &r) == 0; } // of the first vCPU
     bool set_regs(abi::VmRegs& r) { return op(abi::kVmSetRegs, &r) == 0; }

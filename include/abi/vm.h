@@ -11,12 +11,12 @@ namespace abi {
 enum VmOp : uint32_t {
     kVmQuery     = 0, // addr = VmCaps* -> 0
     kVmCreate    = 1, // addr = kVmCreate* flags -> vm fd, with vCPU 0 (requires kCapSuper / uid 0)
-    kVmMapMem    = 2, // handle = vm fd, addr = const VmMapReq* -> 0
+    kVmMapMem    = 2, // handle = vm fd, addr = const VmMapReq* -> 0. Absent pages of kShmLazy objects come without an exit
     kVmGetRegs   = 3, // handle = vm fd, addr = VmRegs*, aux[0] = vCPU -> 0
     kVmSetRegs   = 4, // handle = vm fd, addr = const VmRegs*, aux[0] = vCPU -> 0
-    kVmRun       = 5, // handle = vm fd, addr = VmRun* (in and out), aux[0] = vCPU -> 0, kErrInval for an event the guest cannot take
+    kVmRun       = 5, // handle = vm fd, addr = VmRun* (in and out), aux[0] = vCPU -> 0, kErrInval for an event the guest cannot take, kErrNoMem
     kVmSetLdt    = 7, // handle = vm fd, addr = const VmLdtReq* -> 0, kErrInval for a descriptor that is no code or data of ring 3
-    kVmAttachPci = 6, // handle = vm fd, aux[0] = PCI bdf -> 0 (binds IOMMU domain)
+    kVmAttachPci = 6, // handle = vm fd, aux[0] = PCI bdf -> 0 (binds IOMMU domain), kErrInval with kShmLazy memory
     kVmCreateVcpu = 8, // handle = vm fd -> number of the new vCPU, in real mode as after a reset
     kVmKick      = 9, // handle = vm fd, aux[0] = vCPU: its kVmRun, or the next one if there is none, exits with kVmExitIntr
     // kErrBusy for the registers of a vCPU that another thread runs; memory may change while they run

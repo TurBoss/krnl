@@ -38,6 +38,10 @@ bool Vm::map(uint64_t gpa, uint64_t bytes, bool present) {
     return op(abi::kVmMapMem, &req) == 0;
 }
 
+void Vm::give_back(abi::IoRing& ring, uint8_t* p, uint64_t bytes) {
+    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kAdvise, 0, reinterpret_cast<uintptr_t>(p), static_cast<uint32_t>(bytes), abi::kAdvDontNeed, 1));
+}
+
 bool Vm::set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors) {
     abi::VmLdtReq req{.first = first, .count = count, .descriptors = reinterpret_cast<uintptr_t>(descriptors)};
     return op(abi::kVmSetLdt, &req) == 0;
@@ -65,7 +69,7 @@ bool Vm::create(uint64_t bytes, bool user) {
         return false;
     }
     _fd = fd;
-    const int32_t shm = usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(bytes), 0, 1));
+    const int32_t shm = usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(bytes), user ? 0u : abi::kShmLazy, 1));
     _ram = shm > 0 ? reinterpret_cast<uint8_t*>(usr::shm_map(_ring, static_cast<uint32_t>(shm), static_cast<uint32_t>(bytes))) : nullptr;
     _shm = static_cast<uint32_t>(shm);
     if (!_ram || !map(0, bytes, true)) {

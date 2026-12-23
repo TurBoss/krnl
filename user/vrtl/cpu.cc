@@ -15,6 +15,13 @@ using namespace hw;
 
 static uint64_t min(uint64_t a, uint64_t b) { return a < b ? a : b; }
 
+bool Cpu::run(abi::VmRun& r) {
+    const int32_t e = _vm.call(_ring, abi::kVmRun, &r, _index);
+    if (e == abi::kErrNoMem) fprintf(stderr, "\r\nvrtl: the host has no memory left for the guest\r\n");
+    else if (e != 0) fprintf(stderr, "\r\nvrtl: the kernel cannot run CPU %u: error %d\r\n", _index, e);
+    return e == 0;
+}
+
 bool Cpu::handle(abi::VmRun& r, uint64_t until) {
     const abi::VmExit& ex = r.exit;
     Firmware* const firmware = _machine.firmware();
@@ -245,10 +252,7 @@ void Cpu::work() {
         }
         const bool ok = run(r);
         __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
-        if (!ok) {
-            fprintf(stderr, "\r\nvrtl: the kernel cannot run CPU %u\r\n", _index);
-            return _machine.stop(Machine::Stop::kError);
-        }
+        if (!ok) return _machine.stop(Machine::Stop::kError);
         r.flags = 0;
         r.event = 0;
         if (!handle(r, until) && !_machine.stopped()) {

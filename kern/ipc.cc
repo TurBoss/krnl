@@ -448,6 +448,7 @@ void vm_release(uint32_t vm_id) {
     g_hal->vm_destroy(*dead.hal);
     for (const uint32_t id : dead.shms) shm_unref(id, 1);
     dead.shms.release();
+    dead.lazy.release();
     dead.vcpus.release();
 }
 
@@ -1088,11 +1089,77 @@ void vm_sync(VmObject& vm) {
     }
 }
 
+uint32_t vm_shm_refs(uint32_t shm_id) {
+    uint32_t n = 0;
+    for (size_t i = 0; i < g_vms.size(); ++i)
+        for (const uint32_t id : g_vms[i].shms) n += id == shm_id;
+    return n;
+}
+
+// Takes pages of a lazy object away from all guests; they may come back.
+void vm_unmap_shm(uint32_t shm_id, size_t first, size_t pages) {
+    for (size_t i = 0; i < g_vms.size(); ++i) {
+        bool any = false;
+        for (const VmLazyRange& m : g_vms[i].lazy) {
+            const size_t lo = first > m.first ? first : m.first, end = first + pages, m_end = m.first + m.pages, hi = end < m_end ? end : m_end;
+            if (m.shm_id != shm_id || lo >= hi) continue;
+            any |= g_hal->vm_map(*g_vms[i].hal, m.gpa + (lo - m.first) * 4096u, 0, hi - lo, false);
+        }
+        if (any) vm_sync(g_vms[i]);
+    }
+}
+
+// Something else is at these addresses now.
+static bool vm_cut_lazy(VmObject& vm, uint64_t gpa, uint64_t pages) {
+    const uint64_t end = gpa + pages * 4096u;
+    for (size_t i = 0; i < vm.lazy.size();) {
+        const VmLazyRange m = vm.lazy[i];
+        const uint64_t m_end = m.gpa + m.pages * 4096u;
+        if (end <= m.gpa || gpa >= m_end) {
+            ++i;
+            continue;
+        }
+        VmLazyRange below = m, above = m;
+        below.pages = gpa > m.gpa ? static_cast<size_t>((gpa - m.gpa) / 4096u) : 0;
+        above.pages = m_end > end ? static_cast<size_t>((m_end - end) / 4096u) : 0;
+        above.gpa = end, above.first += m.pages - above.pages;
+        if (below.pages && above.pages && !vm.lazy.reserve(vm.lazy.size() + 1u)) return false;
+        if (below.pages) vm.lazy[i++] = below;
+        if (above.pages && !below.pages) vm.lazy[i++] = above;
+        else if (above.pages) vm.lazy.insert(i++, above);
+        else if (!below.pages) vm.lazy.erase(i);
+    }
+    return true;
+}
+
+// After an access of the guest to memory that is not mapped: 1 if it is now, 0 if none belongs there
+static int32_t vm_fill(VmObject& vm, uint64_t gpa, bool write) {
+    for (const VmLazyRange& m : vm.lazy) {
+        if (gpa < m.gpa || gpa - m.gpa >= m.pages * 4096u) continue;
+        if (write && !m.writable) return 0;
+        const size_t page = m.first + static_cast<size_t>((gpa - m.gpa) / 4096u), block = page & ~(kShmBlock - 1u);
+        hal::PhysAddr pa = shm_page_pa(m.shm_id, page);
+        if (pa == 0) return abi::kErrNoMem;
+        bool whole = block >= m.first && block + kShmBlock <= m.first + m.pages;
+        {
+            kern::SpinLockGuard sg(g_shm_lock);
+            const ShmObject* o = shm_obj_locked(m.shm_id);
+            for (size_t i = 0; whole && i < kShmBlock; ++i) whole = o->page(block + i) + (page - block) * 4096u == pa + i * 4096u;
+        }
+        const size_t first = whole ? block : page;
+        pa -= static_cast<hal::PhysAddr>(page - first) * 4096u;
+        return g_hal->vm_map(*vm.hal, m.gpa + (first - m.first) * 4096u, pa, whole ? kShmBlock : 1u, m.writable) ? 1 : abi::kErrNoMem;
+    }
+    return 0;
+}
+
 int32_t vm_map_shm(Task* t, VmObject& vm, const abi::VmMapReq& req) {
     if (((req.gpa | req.offset) & 0xFFFu) != 0) return abi::kErrInval;
     if (req.flags & abi::kVmMapNone) {
         if (req.size > UINT32_MAX) return abi::kErrInval;
-        const bool ok = g_hal->vm_map(*vm.hal, req.gpa, 0, static_cast<size_t>((req.size + 0xFFFu) / 4096u), false);
+        const size_t pages = static_cast<size_t>((req.size + 0xFFFu) / 4096u);
+        if (!vm_cut_lazy(vm, req.gpa, pages)) return abi::kErrNoMem;
+        const bool ok = g_hal->vm_map(*vm.hal, req.gpa, 0, pages, false);
         vm_sync(vm);
         return ok ? abi::kErrOk : abi::kErrInval;
     }
@@ -1110,8 +1177,12 @@ int32_t vm_map_shm(Task* t, VmObject& vm, const abi::VmMapReq& req) {
         if (!vm.shms.push_back(req.shm_id)) return abi::kErrNoMem;
         ++o->refs;
     }
-    bool ok = true;
-    for (uint64_t p = 0, run = 1; ok && p < npages; p += run, run = 1) {
+    bool ok = vm_cut_lazy(vm, req.gpa, npages);
+    if (ok && o->lazy) {
+        ok = vm.lazy.push_back({req.gpa, static_cast<size_t>(first), static_cast<size_t>(npages), req.shm_id, (req.flags & abi::kVmMapWritable) != 0}) &&
+             g_hal->vm_map(*vm.hal, req.gpa, 0, static_cast<size_t>(npages), false);
+    }
+    for (uint64_t p = 0, run = 1; ok && !o->lazy && p < npages; p += run, run = 1) {
         const hal::PhysAddr pa = o->page(static_cast<size_t>(first + p));
         while (p + run < npages && o->page(static_cast<size_t>(first + p + run)) == pa + run * 4096u) ++run;
         ok = g_hal->vm_map(*vm.hal, req.gpa + p * 4096u, pa, static_cast<size_t>(run), (req.flags & abi::kVmMapWritable) != 0);
@@ -1125,17 +1196,23 @@ int32_t vm_run(uint32_t vm_id, VcpuObject& v, hal::VirtAddr addr) {
     if (addr == 0 || !copy_from_user(&run, addr, sizeof(run))) return abi::kErrPerm;
     ++g_vms[vm_id].refs;
     v.running = true;
-    if (run.limit_us != 0 || v.kicked) {
-        limit_timer(g_hal->timer_now() + (v.kicked ? 0u : static_cast<uint64_t>(run.limit_us) * g_boot->timer_freq_hz / 1'000'000u) + 1u);
+    const uint64_t start = g_hal->timer_now(), limit = static_cast<uint64_t>(run.limit_us) * g_boot->timer_freq_hz / 1'000'000u;
+    bool ok = true;
+    int32_t filled = 1;
+    while (ok && filled > 0) {
+        if (limit != 0 || v.kicked) limit_timer((v.kicked ? g_hal->timer_now() : start + limit) + 1u);
+        __atomic_add_fetch(&v.entries, 1u, __ATOMIC_SEQ_CST);
+        __atomic_store_n(&v.cpu, current_cpu() + 1u, __ATOMIC_SEQ_CST);
+        kern_lock_release(); // other CPUs go on while the guest runs
+        ok = g_hal->vcpu_run(*v.hal, &run);
+        __atomic_store_n(&v.cpu, 0u, __ATOMIC_SEQ_CST);
+        kern_lock_acquire();
+        filled = ok && run.exit.reason == abi::kVmExitMmio ? vm_fill(g_vms[vm_id], run.exit.mmio_gpa, run.exit.io_is_in == 0) : 0;
+        if (filled > 0) run.event = 0; // the vCPU has it, also if the access interrupted its delivery
     }
-    __atomic_add_fetch(&v.entries, 1u, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&v.cpu, current_cpu() + 1u, __ATOMIC_SEQ_CST);
-    kern_lock_release(); // other CPUs go on while the guest runs
-    const bool ok = g_hal->vcpu_run(*v.hal, &run);
-    __atomic_store_n(&v.cpu, 0u, __ATOMIC_SEQ_CST);
-    kern_lock_acquire();
     v.running = v.kicked = false;
     vm_release(vm_id);
+    if (filled < 0) return filled;
     if (!ok) return abi::kErrInval;
     return copy_to_user(addr, &run, sizeof(run)) ? abi::kErrOk : abi::kErrPerm;
 }
@@ -1196,6 +1273,7 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe) {
     }
     case abi::kVmAttachPci:
         if (!g_hal->vm_attach_pci) return abi::kErrNotImpl;
+        if (vm.lazy.size() != 0) return abi::kErrInval; // the device would find pages missing
         return g_hal->vm_attach_pci(*vm.hal, static_cast<uint16_t>(sqe.aux[0])) ? abi::kErrOk : abi::kErrNoEnt;
     default:
         break;
