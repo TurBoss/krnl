@@ -143,7 +143,8 @@ def test_files(g):
     # Links do not lead around the check; the sticky bit
     g.user("bob", "usertest symlink /home/ann/private /var/tmp/way", True)
     g.user("bob", "cat /var/tmp/way", False)
-    g.user("ann", "cat /var/tmp/way", True, "of ann")
+    g.user("ann", "cat /var/tmp/way", False) # made by somebody else in a shared directory
+    g.user("ann", "readlink /var/tmp/way", True, "/home/ann/private")
     g.user("ann", "rm /var/tmp/way", False)
     g.user("ann", "echo a > /var/tmp/a", True)
     g.user("bob", "mv /var/tmp/a /var/tmp/b", False)
@@ -187,6 +188,7 @@ def test_files(g):
         g.user("ann", f"ln -s made {d}/gone; echo x > {d}/gone && cat {d}/made", True, "x")
         g.user("ann", f"rm -r {d}/all && cat {d}/links/f", True, "text")
         g.user("ann", f"rm {d}/in && cat {d}/links/f", True, "text")
+    test_links(g)
     # Devices and the system
     g.user("ann", "usertest /var/tmp/drop /etc/motd", True, "usertest: OK")
     g.user("ann", "cat /dev/blk0", False)
@@ -196,6 +198,52 @@ def test_files(g):
     g.user("ann", "echo stop ext2-srv > /proc/svc", False)
     g.user("ann", "su root -c id", False)
     g.user("ann", "passwd ann", False)
+
+
+def test_links(g):
+    """Symbolic links between the disk at / and the memory at /tmp"""
+    g.user("ann", "mkdir /home/ann/d && echo disk > /home/ann/d/f && mkdir /tmp/mem && echo memory > /tmp/mem/f", True)
+    g.user("ann", "ln -s /home/ann/d/f /tmp/abs && ln -s ../home/ann/d /tmp/rel && ln -s /tmp/mem /home/ann/abs && ln -s ../../tmp/mem/f /home/ann/rel", True)
+    g.user("ann", "cat /tmp/abs && cat /tmp/rel/f", True, "disk")
+    g.user("ann", "cat /home/ann/abs/f", True, "memory")
+    g.user("ann", "cat /home/ann/rel", True, "memory")
+    g.user("ann", "stat -L /tmp/abs", True, "egular file")
+    g.user("ann", "stat /tmp/abs", True, "ymbolic link")
+    g.user("ann", "ls /tmp/rel/", True, "f")
+    # Changes behind a link: at the place it leads to
+    g.user("ann", "echo new > /tmp/rel/new && cat /home/ann/d/new", True, "new")
+    g.user("ann", "ln -s /home/ann/d/made /tmp/dangling; echo made > /tmp/dangling && cat /home/ann/d/made", True, "made")
+    g.user("ann", "mkdir /tmp/rel/sub && touch /tmp/rel/sub/x && ls /home/ann/d/sub", True, "x")
+    g.user("ann", "chmod 640 /tmp/abs && stat /home/ann/d/f", True, "0640")
+    g.user("ann", "mv /tmp/rel/new /home/ann/d/renamed && cat /home/ann/d/renamed", True, "new")
+    g.user("ann", "mv /home/ann/d/renamed /tmp/rel/again && cat /home/ann/d/again", True, "new")
+    g.user("ann", "mv /tmp/rel/again /home/ann/abs/moved && cat /tmp/mem/moved && ls /home/ann/d", True, "new")
+    g.user("ann", "cat /home/ann/d/again", False)
+    g.user("ann", "echo r > /home/ann/r && usertest rename /home/ann/r /tmp/rel/r && usertest rename /tmp/rel/r /home/ann/r", True) # no copy
+    g.user("ann", "usertest rename /home/ann/r /home/ann/abs/r", False)
+    g.user("ann", "rm /tmp/rel/made && ls /home/ann/d/made", False)
+    g.user("ann", "rm /tmp/abs && cat /home/ann/d/f", True, "disk")
+    g.check("mv /tmp /elsewhere", False)
+    g.check("cd /home/ann/abs && cat f && cat ../../tmp/mem/f; cd /", True, "memory")
+    # The kernel's own files, a loop over both, and a long way
+    g.user("ann", "ln -s /dev/null /tmp/null && echo x > /tmp/null && ln -s /proc/version /home/ann/version && cat /home/ann/version", True, "rnl")
+    g.user("ann", "ln -s /home/ann/b /tmp/a2; ln -s /tmp/a2 /home/ann/b; cat /tmp/a2", False)
+    g.user("ann", "cd /home/ann; ln -s d/f l0; for i in 1 2 3 4 5 6 7 8 9; do ln -s l$((i-1)) l$i; done; cat l9", True, "disk")
+    # No way around the permissions
+    g.user("bob", "ln -s /home/ann/private /home/bob/p; cat /home/bob/p", False, "Permission denied")
+    g.user("bob", "mkdir /home/ann/no", False, "not permitted")
+    g.user("bob", "ln -s /etc/shadow /tmp/trap", True)
+    g.user("ann", "echo x > /tmp/trap", False)
+    g.check("echo x > /tmp/trap", False)
+    g.check("cat /etc/shadow", True, "$6$")
+    # Open, read and close in one call; binds keep the view of the process
+    g.user("ann", "usertest batch /home/ann/rel 1 && usertest batch /home/ann/l9 1 && usertest batch /home/ann/d/f 1", True)
+    g.user("ann", "usertest batch /tmp/a2 1", False)
+    g.check("usertest bind /jail /home/ann /jail/l1", True, "disk")
+    g.check("usertest bind /jail /home/ann /jail/abs/f", True, "memory")
+    g.check("usertest bind /one /home/ann/l1 /one", True, "disk")
+    g.check("ln -s ../etc/motd /home/ann/view; usertest bind /jail /home/ann /jail/view", True, "hello")
+    g.check("usertest bind /q /etc /home/ann/l9", True, "disk") # so many replies that the client sleeps in between
 
 
 def test_login(g, port):

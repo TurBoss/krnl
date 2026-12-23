@@ -20,6 +20,8 @@ The rules are those of POSIX:
 - Creating, removing and renaming need write and search permission of the directory. In a directory with the sticky bit, as `/tmp`, only the
   owner of the file or of the directory removes and renames.
 - A directory with the set-group-id bit passes its group on to new files.
+- In a directory with the sticky bit that all may write to, a symbolic link of another user is not followed, unless it belongs to the owner of the
+  directory. Nobody can lead root from `/tmp` to a file that it did not mean ([mounting.md](mounting.md#symbolic-links)).
 - Only the owner changes permissions and times. Only root gives a file away.
 
 The mode is checked when a file is opened. The check costs no extra message, except for the group bits of a file: then the server asks the

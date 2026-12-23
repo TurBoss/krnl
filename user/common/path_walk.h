@@ -18,19 +18,34 @@ template <class Node> struct Walked {
     char name[abi::kNameMax + 1u];
 };
 
-constexpr uint32_t kMaxLinks = 40;
+// The symbolic link at which walk() stopped with kErrLink
+struct FoundLink {
+    Vec<char> target;
+    size_t rest = 0; // bytes of the path behind it
+    bool second = false; // it is in the second path of kRename
+};
+inline FoundLink g_found_link;
+
+// Completes the reply to a request: with kErrLink the kernel takes the target and goes on there, maybe at another server.
+inline void reply_link(abi::Sqe& reply) {
+    if (static_cast<int32_t>(reply.op_flags) != abi::kErrLink) return;
+    reply.addr = reinterpret_cast<uintptr_t>(g_found_link.target.data());
+    reply.len = static_cast<uint32_t>(g_found_link.target.size());
+    reply.aux[0] = abi::kReplyLink;
+    reply.aux[1] = g_found_link.rest;
+    reply.aux[2] = g_found_link.second;
+}
 
 // Tree has: Node root(), bool is_dir(const Node&), bool same(const Node&, const Node&), Owner owner(const Node&) and
 // int32_t lookup(const Node& dir, const char* name, size_t len, Node& out), which also gets "..".
-// With symbolic links: bool is_link(const Node&), bool read_link(const Node&, Vec<char>&), const char* mount_point().
-// Returns 0 if the path exists, kErrNoEnt with has_dir if only its last component is missing, or another error.
+// With symbolic links: bool is_link(const Node&) and bool read_link(const Node&, Vec<char>&).
+// Returns 0 if the path exists, kErrNoEnt with has_dir if only its last component is missing, kErrLink at a symbolic link to
+// follow, or another error. Only the kernel knows what is mounted where, so it looks up the path behind a link.
 template <class Tree, class Node>
 int32_t walk(Tree& tree, const Client& who, const char* path, size_t len, bool follow_last, Walked<Node>& out) {
     out.has_dir = false;
-    Vec<char> linked; // what is left of the path after a symbolic link
-    uint32_t links = 0;
     const char* p = path;
-    const char* end = path + len;
+    const char* const end = path + len;
     for (Node cur = tree.root();;) {
         while (p < end && *p == '/') ++p;
         if (p == end) {
@@ -60,23 +75,44 @@ int32_t walk(Tree& tree, const Client& who, const char* path, size_t len, bool f
         if constexpr (requires { tree.is_link(next); }) {
             if (tree.is_link(next) && (rest != end || follow_last)) {
                 out.has_dir = false;
-                Vec<char> target;
-                if (++links > kMaxLinks || !tree.read_link(next, target) || target.empty()) return abi::kErrNoEnt;
-                if (target[0] == '/') cur = tree.root();
-                const char* const at = tree.mount_point();
-                const size_t at_len = cstr_len(at);
-                const bool below = target.size() >= at_len && __builtin_memcmp(target.data(), at, at_len) == 0 &&
-                                   (target.size() == at_len || target[at_len] == '/');
-                const size_t skip = below ? at_len : 0; // absolute targets name the mount point as well
-                if (!target.push('/') || !target.append(rest, static_cast<size_t>(end - rest))) return abi::kErrNoMem;
-                linked = static_cast<Vec<char>&&>(target);
-                p = linked.data() + skip;
-                end = linked.data() + linked.size();
-                continue;
+                // In a shared directory as /tmp nobody is led to a place that another user chose.
+                const Owner dir = tree.owner(cur);
+                const uint32_t maker = tree.owner(next).uid;
+                if ((dir.mode & 01002u) == 01002u && maker != who.uid() && maker != dir.uid) return abi::kErrPerm;
+                g_found_link.target.clear();
+                g_found_link.rest = static_cast<size_t>(end - rest);
+                g_found_link.second = false;
+                return tree.read_link(next, g_found_link.target) && !g_found_link.target.empty() ? abi::kErrLink : abi::kErrNoEnt;
             }
         }
         cur = next;
     }
+}
+
+// walk() for a path inside of other data, which the kernel does not see: links stay in this file system. The tree also has
+// const char* mount_point(), which absolute targets may name as well.
+template <class Tree, class Node>
+int32_t walk_inside(Tree& tree, const Client& who, const char* path, size_t len, bool follow_last, Walked<Node>& out) {
+    Vec<char> at;
+    if (!at.append(path, len)) return abi::kErrNoMem;
+    for (uint32_t links = 0; links <= 40; ++links) {
+        const int32_t status = walk(tree, who, at.data(), at.size(), follow_last, out);
+        if (status != abi::kErrLink) return status;
+        const Vec<char>& target = g_found_link.target;
+        size_t dir = at.size() - g_found_link.rest;
+        while (dir > 0 && at[dir - 1] == '/') --dir;
+        while (dir > 0 && at[dir - 1] != '/') --dir;
+        const char* const mount = tree.mount_point();
+        const size_t mount_len = cstr_len(mount);
+        const bool below = target.size() >= mount_len && __builtin_memcmp(target.data(), mount, mount_len) == 0 &&
+                           (target.size() == mount_len || target[mount_len] == '/');
+        const size_t skip = below ? mount_len : 0;
+        Vec<char> next;
+        if ((target[0] != '/' && !next.append(at.data(), dir)) || !next.append(target.data() + skip, target.size() - skip) ||
+            !next.push('/') || !next.append(at.data() + at.size() - g_found_link.rest, g_found_link.rest)) return abi::kErrNoMem;
+        at = static_cast<Vec<char>&&>(next);
+    }
+    return abi::kErrNoEnt;
 }
 
 // The rest takes the result of walk() and returns 0 if the operation may go on. kOpen creates the file if it is missing.
@@ -99,6 +135,18 @@ int32_t may_remove(Tree& tree, const Client& who, int32_t found, const Walked<No
     if (found != abi::kErrOk) return found;
     if (!at.has_dir) return abi::kErrInval;
     return who.may_remove(tree.owner(at.dir), tree.owner(at.node)) ? abi::kErrOk : abi::kErrPerm;
+}
+
+// Both paths of kRename: returns the result of the first and sets that of the second.
+template <class Tree, class Node>
+int32_t walk_rename(Tree& tree, const Client& who, const char* src, size_t src_len, const char* dst, size_t dst_len,
+                    Walked<Node>& from, Walked<Node>& to, int32_t& to_found) {
+    const int32_t found = walk(tree, who, src, src_len, false, from);
+    if (found == abi::kErrLink) return to_found = found;
+    to_found = walk(tree, who, dst, dst_len, false, to);
+    if (to_found != abi::kErrLink) return found;
+    g_found_link.second = true;
+    return to_found;
 }
 
 template <class Tree, class Node>

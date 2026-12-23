@@ -114,6 +114,7 @@ void release_task_strings(Task& t) {
     t.env.release();
     t.groups.release();
     t.cwd.release();
+    t.links.release();
 }
 
 // Environment, groups, umask and directory of a new process; without a parent the defaults of the first one
@@ -447,9 +448,8 @@ bool resolve_cwd_path(const Task* t, const char* raw, size_t raw_len, kern::Stri
     return true;
 }
 
-bool resolve_task_path(Task* t, const char* raw, size_t raw_len, kern::String& out) {
-    // H3: always normalize both relative and absolute paths (collapses '.' and '..').
-    if (!resolve_cwd_path(t, raw, raw_len, out)) return false;
+// Replaces a normalized path by what the namespace of the task binds there; false if it is hidden.
+bool apply_binds(Task* t, kern::String& out) {
     if (g_namespaces.size() == 0) return true; // nothing bound yet
     const Namespace& ns = g_namespaces[process_of(t).ns];
     for (const PathBind& b : ns.binds) {
@@ -482,6 +482,85 @@ bool resolve_task_path(Task* t, const char* raw, size_t raw_len, kern::String& o
         for (const PathBind& b : g_namespaces[0].binds)
             if (try_apply_bind(b)) break;
     return true;
+}
+
+static bool same_text(const kern::String& a, const kern::ByteBuf& b) {
+    return a.size() == b.size() && __builtin_memcmp(a.data(), b.data(), a.size()) == 0;
+}
+
+// A path of a call, normalized, or where symbolic links have led it. The binds come after that.
+int32_t call_path(Task* t, uint64_t addr, uint64_t len, kern::String& out, uint32_t which) {
+    if (len >= abi::kPathMax) return abi::kErrInval;
+    kern::String raw;
+    const int32_t status = copy_user_path(static_cast<hal::VirtAddr>(addr), static_cast<uint32_t>(len), raw);
+    if (status != abi::kErrOk) return status;
+    if (!resolve_cwd_path(t, raw.c_str(), raw.size(), out)) return abi::kErrNoEnt;
+    const PathLinks& l = t->links;
+    if (l.count != 0 && same_text(out, l.from[which]) && !out.assign(l.to[which].data(), l.to[which].size())) return abi::kErrNoMem;
+    return abi::kErrOk;
+}
+
+bool takes_path(uint8_t op) {
+    using Op = abi::OpCode;
+    static constexpr Op kWithPath[] = {Op::kOpen, Op::kStat, Op::kChdir, Op::kMkdir, Op::kUnlink, Op::kRename, Op::kFileControl};
+    for (const Op o : kWithPath)
+        if (op == static_cast<uint8_t>(o)) return true;
+    return false;
+}
+
+// Keeps the target of the symbolic link that a server found in the path of a request.
+bool take_link(Task& t, uint8_t op, const abi::Sqe* reply) {
+    if (!takes_path(op) || !reply || reply->aux[0] != abi::kReplyLink || reply->len == 0 || reply->len >= abi::kPathMax ||
+        reply->aux[1] >= abi::kPathMax || reply->aux[2] > 1 || !t.links.target.reserve(reply->len) ||
+        !copy_from_user(t.links.target.data(), static_cast<hal::VirtAddr>(reply->addr), reply->len)) return false;
+    t.links.target.set_size(reply->len);
+    t.links.rest = static_cast<uint32_t>(reply->aux[1]);
+    t.links.which = static_cast<uint32_t>(reply->aux[2]);
+    return true;
+}
+
+// After a reply with kErrLink: call_path() returns the way through that link from now on.
+int32_t follow_link(Task* t, const abi::Sqe& sqe) {
+    static constexpr uint32_t kMaxLinks = 40;
+    PathLinks& l = t->links;
+    const uint32_t which = l.which;
+    if (++l.count > kMaxLinks) return abi::kErrNoEnt;
+    if (l.target.empty() || (which != 0 && sqe.opcode != static_cast<uint8_t>(abi::OpCode::kRename))) return abi::kErrIo;
+    const uint64_t addr = which ? sqe.aux[0] : sqe.addr, len = which ? sqe.aux[1] : sqe.len;
+    kern::String path;
+    const int32_t status = call_path(t, addr, len, path, which);
+    if (status != abi::kErrOk) return status;
+    kern::String asked = path;
+    if (asked.size() != path.size()) return abi::kErrNoMem;
+    if (!apply_binds(t, asked)) return abi::kErrNoEnt;
+
+    // The server saw the end of the path behind the binds. It is that of the path itself unless the link is in the way to the bound place.
+    if (l.rest >= asked.size()) return abi::kErrIo;
+    size_t at = asked.size() - l.rest;
+    while (at > 0 && asked[at - 1] == '/') --at;
+    while (at > 0 && asked[at - 1] != '/') --at;
+    const size_t tail = asked.size() - at;
+    const bool alike = at > 0 && tail < path.size() && path[path.size() - tail - 1] == '/' &&
+                       __builtin_memcmp(path.data() + path.size() - tail, asked.data() + at, tail) == 0;
+    const kern::String& base = alike ? path : asked;
+
+    kern::String next, to;
+    const size_t dir = l.target.data()[0] == '/' ? 0 : base.size() - tail;
+    if (!next.reserve(dir + l.target.size() + 1 + l.rest)) return abi::kErrNoMem;
+    next.append(base.data(), dir);
+    next.append(l.target.data(), l.target.size());
+    next.push_back('/');
+    next.append(base.data() + base.size() - l.rest, l.rest);
+    if (!resolve_cwd_path(t, next.c_str(), next.size(), to)) return abi::kErrNoEnt;
+    if (!same_text(path, l.to[which]) && !l.from[which].assign(path.data(), path.size())) return abi::kErrNoMem;
+    return l.to[which].assign(to.data(), to.size()) ? abi::kErrOk : abi::kErrNoMem;
+}
+
+// A signal handler has calls of its own. The one it interrupts begins again with its first path.
+void restart_links(Task& t) {
+    if (t.pending_ipc_done && (t.links.asking || t.pending_ipc_status == abi::kErrLink)) t.pending_ipc_done = false;
+    if (t.batch_ready && t.batch_results[0] == abi::kErrLink) t.batch_ready = false, t.batch_count = t.batch_done = 0;
+    t.links.release();
 }
 
 // Queues kOpen for sub on a service and blocks the task until its reply (fid or error).
@@ -1478,24 +1557,20 @@ bool may_open_service(Task& t, const ServiceEndpoint& svc, uint32_t flags) {
 int32_t handle_open(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kOpen)) {
         release_pending_path_shm(t);
-        const int32_t fd = t->pending_ipc_status < 0 ? t->pending_ipc_status
+        const bool link = t->pending_ipc_status == abi::kErrLink;
+        const int32_t fd = link ? follow_link(t, sqe) : t->pending_ipc_status < 0 ? t->pending_ipc_status
                          : alloc_fd(t, FdKind::kService, t->pending_ipc_svc, t->pending_open_flags,
                                     static_cast<uint32_t>(t->pending_ipc_status), t->pending_open_epoch);
         if (fd < 0) give_up_open(*t);
-        else process_of(t).fds[fd].tty_generation = t->pending_tty_generation;
+        else if (!link) process_of(t).fds[fd].tty_generation = t->pending_tty_generation;
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
-        return fd;
-    }
-    kern::String raw_path;
-    const int32_t cerr = copy_user_path(static_cast<hal::VirtAddr>(sqe.addr), sqe.len, raw_path);
-    if (cerr != abi::kErrOk) {
-        return cerr;
+        if (!link || fd < 0) return fd;
     }
     kern::String norm_path;
-    if (!resolve_task_path(t, raw_path.c_str(), raw_path.size(), norm_path)) {
-        return abi::kErrNoEnt;
-    }
+    const int32_t cerr = call_path(t, sqe.addr, sqe.len, norm_path);
+    if (cerr != abi::kErrOk) return cerr;
+    if (!apply_binds(t, norm_path)) return abi::kErrNoEnt;
     const char* resolved = norm_path.c_str();
     const size_t resolved_len = norm_path.size();
 
@@ -1636,7 +1711,8 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
         release_pending_path_shm(t);
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
-        const int32_t st = t->pending_ipc_status;
+        const int32_t st = t->pending_ipc_status == abi::kErrLink ? follow_link(t, sqe) : t->pending_ipc_status;
+        if (t->pending_ipc_status == abi::kErrLink && st == abi::kErrOk) return handle_prefix_meta_op(t, sqe, op, should_resched);
         if (op == abi::OpCode::kFileControl && st == 0 &&
             sqe.op_flags <= static_cast<uint32_t>(abi::FileControl::kLstat))
             return static_cast<int32_t>(t->pending_ipc_svc + 1); // device identity within this boot
@@ -1658,15 +1734,10 @@ int32_t handle_prefix_meta_op(Task* t, const abi::Sqe& sqe, abi::OpCode op, bool
                             static_cast<uint32_t>(sqe.aux[0]));
     }
     if (op == abi::OpCode::kStat && sqe.addr == 0) return stat_open_file(t, sqe, should_resched);
-    kern::String raw_path;
-    const int32_t cerr = copy_user_path(static_cast<hal::VirtAddr>(sqe.addr), sqe.len, raw_path);
-    if (cerr != abi::kErrOk) {
-        return cerr;
-    }
     kern::String path_str;
-    if (!resolve_task_path(t, raw_path.c_str(), raw_path.size(), path_str)) {
-        return abi::kErrNoEnt;
-    }
+    const int32_t cerr = call_path(t, sqe.addr, sqe.len, path_str);
+    if (cerr != abi::kErrOk) return cerr;
+    if (!apply_binds(t, path_str)) return abi::kErrNoEnt;
     const char* path = path_str.c_str();
     const size_t plen = path_str.size();
     if (op == abi::OpCode::kStat) {
@@ -1710,38 +1781,50 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         release_pending_path_shm(t);
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
-        return t->pending_ipc_status;
+        const int32_t st = t->pending_ipc_status;
+        PathLinks& l = t->links;
+        const bool asking = l.asking, target = asking && l.asked == 3;
+        l.asking = false;
+        if (st == abi::kErrLink) {
+            if (asking) l.which = target, l.asked &= ~(1u << l.which);
+            const int32_t status = follow_link(t, sqe);
+            if (status != abi::kErrOk) return status;
+        } else if (!asking || (st < 0 && st != abi::kErrNotImpl && !(target && st == abi::kErrNoEnt))) {
+            return st;
+        }
     }
-    if (sqe.aux[1] == 0 || sqe.aux[1] >= abi::kPathMax) {
-        return abi::kErrInval;
-    }
-    kern::String raw_src, raw_dst;
-    const int32_t err_s = copy_user_path(static_cast<hal::VirtAddr>(sqe.addr), sqe.len, raw_src);
-    if (err_s != abi::kErrOk) return err_s;
-    const int32_t err_d = copy_user_path(static_cast<hal::VirtAddr>(sqe.aux[0]),
-                                         static_cast<uint32_t>(sqe.aux[1]), raw_dst);
-    if (err_d != abi::kErrOk) return err_d;
     kern::String src_str, dst_str;
-    if (!resolve_task_path(t, raw_src.c_str(), raw_src.size(), src_str) ||
-        !resolve_task_path(t, raw_dst.c_str(), raw_dst.size(), dst_str)) {
-        return abi::kErrNoEnt;
-    }
+    const int32_t err_s = call_path(t, sqe.addr, sqe.len, src_str);
+    if (err_s != abi::kErrOk) return err_s;
+    const int32_t err_d = call_path(t, sqe.aux[0], sqe.aux[1], dst_str, 1);
+    if (err_d != abi::kErrOk) return err_d;
+    if (!apply_binds(t, src_str) || !apply_binds(t, dst_str)) return abi::kErrNoEnt;
     const char* src = src_str.c_str();
     const size_t slen = src_str.size();
     const char* dst = dst_str.c_str();
     const size_t dlen = dst_str.size();
 
-    int32_t best_svc = -1;
-    size_t best_len = 0;
-    for (size_t i = 0; i < g_services.size(); ++i) {
-        if (g_services[i].active && g_services[i].is_prefix && g_services[i].path.size() > best_len &&
-            prefix_matches(src, slen, g_services[i].path.data(), g_services[i].path.size()) &&
-            prefix_matches(dst, dlen, g_services[i].path.data(), g_services[i].path.size())) {
-            best_svc = static_cast<int32_t>(i);
-            best_len = g_services[i].path.size();
+    const int32_t best_svc = prefix_service(src, slen), dst_svc = prefix_service(dst, dlen);
+    if (best_svc < 0 || dst_svc < 0) return abi::kErrNoEnt;
+    const size_t best_len = g_services[best_svc].path.size();
+    if (slen == best_len || dlen == g_services[dst_svc].path.size()) return abi::kErrBusy; // a mount point
+    if (best_svc != dst_svc) {
+        // Symbolic links may still lead to the same file system.
+        PathLinks& l = t->links;
+        if (l.asked == 3) return abi::kErrXDev;
+        const bool first = (l.asked & 1u) == 0;
+        const char* sub = nullptr;
+        size_t sub_len = 0u;
+        if (first) prefix_subpath(src, slen, best_len, sub, sub_len);
+        else prefix_subpath(dst, dlen, g_services[dst_svc].path.size(), sub, sub_len);
+        const int32_t status = send_meta_op(t, static_cast<uint32_t>(first ? best_svc : dst_svc), abi::OpCode::kStat, abi::kStatNoFollow,
+                                            sub, sub_len, 0, should_resched);
+        if (status == abi::kErrAgain && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kStat)) {
+            t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kRename);
+            if (t->blocked_space_svc1 == 0) l.asking = true, l.asked |= first ? 1u : 2u;
         }
+        return status;
     }
-    if (best_svc < 0) return abi::kErrNoEnt;
     if (best_len == 1u && (is_kernel_mount_path(src, slen) || is_kernel_mount_path(dst, dlen))) return abi::kErrPerm;
     ServiceEndpoint& svc = g_services[best_svc];
     if (!svc.room()) return wait_service_space(t, static_cast<uint32_t>(best_svc), abi::OpCode::kRename, should_resched);

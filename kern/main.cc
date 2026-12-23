@@ -511,6 +511,8 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, 
     } else {
         res = dispatch_sqe(t, sqe, should_resched);
     }
+    // The call is over; others may come between its repetitions.
+    if ((t->links.count | t->links.asked) != 0 && res != abi::kErrAgain && takes_path(sqe.opcode)) t->links.release();
 
     const bool wait_io = (sqe.flags & abi::kSqeFlagWaitReply) &&
                          (op == abi::OpCode::kRead || op == abi::OpCode::kWrite ||
@@ -689,12 +691,17 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
             t->batch_ready = false;
             return false;
         }
-        for (uint8_t k = 0; k < n; ++k) out_res[k] = t->batch_results[k];
-        *out_n = n;
+        const bool link = t->batch_results[0] == abi::kErrLink;
+        int32_t status = !link ? static_cast<int32_t>(abi::kErrOk) : starts_ipc_batch(sqes[0]) ? follow_link(t, sqes[0]) : static_cast<int32_t>(abi::kErrIo);
         t->batch_count = 0;
         t->batch_done = 0;
         t->batch_ready = false;
-        return true;
+        if (!link || status != abi::kErrOk) {
+            for (uint8_t k = 0; k < n; ++k) out_res[k] = link ? status : t->batch_results[k];
+            *out_n = n;
+            t->links.release();
+            return true;
+        }
     }
     if (avail < 2u) return false;
     const abi::Sqe& s0 = sqes[0];
@@ -720,10 +727,8 @@ bool try_linked_ipc_batch(Task* t, const abi::Sqe* sqes, uint32_t avail,
         return false;
     }
 
-    kern::String raw_path;
-    if (copy_user_path(static_cast<hal::VirtAddr>(s0.addr), s0.len, raw_path) != abi::kErrOk) return false;
     kern::String norm_str;
-    if (!resolve_task_path(t, raw_path.c_str(), raw_path.size(), norm_str)) return false;
+    if (call_path(t, s0.addr, s0.len, norm_str) != abi::kErrOk || !apply_binds(t, norm_str)) return false;
     const char* norm_path = norm_str.c_str();
     const size_t resolved_len = norm_str.size();
 

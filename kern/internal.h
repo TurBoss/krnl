@@ -550,6 +550,23 @@ struct TimedCall {
     bool operator==(const TimedCall&) const = default;
 };
 
+// Where symbolic links have led the paths of a call. The call starts over with each link, so its paths are looked up here.
+struct PathLinks {
+    kern::ByteBuf from[2], to[2]; // both absolute, before the binds; the second is that of kRename
+    kern::ByteBuf target;         // of the link in the last reply
+    uint32_t rest, which;         // aux[1] and aux[2] of that reply
+    uint32_t count;
+    uint32_t asked;               // kRename: the paths looked up on their own, 1 + 2
+    bool asking;                  // the reply is to such a lookup, of path `which`
+
+    void release() {
+        for (uint32_t i = 0; i < 2; ++i) from[i].release(), to[i].release();
+        target.release();
+        count = asked = 0;
+        asking = false;
+    }
+};
+
 struct Task {
     hal::TaskContext ctx;
     uint32_t slot;           // index in g_tasks
@@ -611,6 +628,7 @@ struct Task {
     uint32_t pending_open_flags, pending_open_epoch;
     uint32_t pending_tty_generation;
     uint32_t pending_path_shm;
+    PathLinks links;
     int32_t chain_fd_plus1;
     int32_t chain_err;
     bool chain_failed;
@@ -1267,13 +1285,18 @@ bool prefix_matches(const char* path, size_t path_len, const char* prefix, size_
 uint32_t alloc_path_shm(const ServiceEndpoint& svc, const char* p1, size_t len1,
                         const char* p2 = nullptr, size_t len2 = 0);
 int32_t copy_user_path(hal::VirtAddr uaddr, uint32_t ulen, kern::String& out);
+int32_t call_path(Task* t, uint64_t addr, uint64_t len, kern::String& out, uint32_t which = 0);
+bool apply_binds(Task* t, kern::String& path);
+bool takes_path(uint8_t op);
+bool take_link(Task& t, uint8_t op, const abi::Sqe* reply);
+int32_t follow_link(Task* t, const abi::Sqe& sqe);
+void restart_links(Task& t);
 bool fill_ipc_path(Task* t, const ServiceEndpoint& svc, abi::IpcMsg& msg,
                    const char* sub, size_t sub_len);
 bool fill_ipc_rename_paths(Task* t, const ServiceEndpoint& svc, abi::IpcMsg& msg,
                            const char* ssub, size_t sslen,
                            const char* dsub, size_t dslen);
 bool resolve_cwd_path(const Task* t, const char* raw, size_t raw_len, kern::String& out);
-bool resolve_task_path(Task* t, const char* raw, size_t raw_len, kern::String& out);
 int32_t forward_open(Task* t, uint32_t svc_idx, const char* sub, size_t sub_len, const abi::Sqe& sqe,
                      bool* should_resched, const ControllingTty* tty = nullptr);
 struct BuiltinEntry {

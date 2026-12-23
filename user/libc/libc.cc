@@ -264,6 +264,7 @@ ssize_t io_result(int32_t r) {
     case abi::kErrTooBig: errno = E2BIG; break;
     case abi::kErrExists: errno = EEXIST; break;
     case abi::kErrBusy: errno = EBUSY; break;
+    case abi::kErrXDev: errno = EXDEV; break;
     case abi::kErrWouldBlock: errno = EAGAIN; break;
     case abi::kErrBadFd: errno = EBADF; break;
     case abi::kErrPerm: errno = EPERM; break;
@@ -1276,10 +1277,7 @@ int rename(const char* oldpath, const char* newpath) {
                                 static_cast<uint32_t>(strlen(oldpath)), 0, 14);
     sq.aux[0] = reinterpret_cast<uintptr_t>(newpath);
     sq.aux[1] = strlen(newpath);
-    const int32_t r = ring_call_retry(libc_ring(), sq);
-    if (r == 0) return 0;
-    errno = (r == abi::kErrAgain) ? EAGAIN : EIO;
-    return -1;
+    return static_cast<int>(io_result(ring_call_retry(libc_ring(), sq)));
 }
 
 struct krnl_dir {
