@@ -230,20 +230,29 @@ void glint::fb_vertex(float x, float y, float z, float w) {
     const Mat4& pr = g.proj_stack[g.proj_top];
     for (int r = 0; r < 4; ++r)
         v.eye[r] = mv.m[r] * obj[0] + mv.m[4 + r] * obj[1] + mv.m[8 + r] * obj[2] + mv.m[12 + r] * obj[3];
+    // Feedback reports what vertex processing gives, before fog and colour sum (GL 2.1 5.3): the raster stage's program
+    RasterVertex rv{};
+    const bool staged = glsl_raster_vertex(obj, rv) && !rv.user_clipped;
     for (int r = 0; r < 4; ++r)
-        v.clip[r] = pr.m[r] * v.eye[0] + pr.m[4 + r] * v.eye[1] + pr.m[8 + r] * v.eye[2] + pr.m[12 + r] * v.eye[3];
+        v.clip[r] = staged ? rv.clip[r]
+                           : pr.m[r] * v.eye[0] + pr.m[4 + r] * v.eye[1] + pr.m[8 + r] * v.eye[2] + pr.m[12 + r] * v.eye[3];
     float col[4] = {g.cur_r, g.cur_g, g.cur_b, g.cur_a};
-    if (g.lighting_en) {
+    if (staged && rv.color_written[0]) {
+        for (int c = 0; c < 4; ++c) col[c] = rv.color[0][c];
+    } else if (g.lighting_en) {
         const float ow = w != 0.0f ? 1.0f / w : 1.0f;
         const GlImmVert s = shade_vertex(x * ow, y * ow, z * ow, g.cur_r, g.cur_g, g.cur_b, g.cur_a, g.cur_nx,
                                          g.cur_ny, g.cur_nz, 0.0f, 0.0f, 0.0f, 0.0f);
         col[0] = s.r, col[1] = s.g, col[2] = s.b, col[3] = s.a;
     }
-    for (int c = 0; c < 4; ++c) v.col[c] = col[c] < 0.0f ? 0.0f : col[c] > 1.0f ? 1.0f : col[c];
+    const bool vclamp = vertex_clamp(g);
+    for (int c = 0; c < 4; ++c) v.col[c] = vclamp ? (col[c] < 0.0f ? 0.0f : col[c] > 1.0f ? 1.0f : col[c]) : col[c];
     const GlTexUnit& tu = g.tex_units[0];
     const Mat4& tm = tu.tex_stack[tu.tex_top];
     const float tc[4] = {tu.cur_u, tu.cur_v, tu.cur_r, tu.cur_q};
-    for (int r = 0; r < 4; ++r) v.tc[r] = tm.m[r] * tc[0] + tm.m[4 + r] * tc[1] + tm.m[8 + r] * tc[2] + tm.m[12 + r] * tc[3];
+    for (int r = 0; r < 4; ++r)
+        v.tc[r] = staged && (rv.tex_written & 1u) ? rv.tex[0][r]
+                : tm.m[r] * tc[0] + tm.m[4 + r] * tc[1] + tm.m[8 + r] * tc[2] + tm.m[12 + r] * tc[3];
     v.edge = g.edge_flag;
     if (!g.fb_verts.resize(g.fb_verts.count + 1u)) return set_err(GL_OUT_OF_MEMORY);
     g.fb_verts[g.fb_verts.count - 1u] = v;

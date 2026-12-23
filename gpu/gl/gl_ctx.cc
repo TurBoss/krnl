@@ -176,88 +176,58 @@ const Mat4& get_mvp() {
     return g.mvp_cached;
 }
 
-// Evaluate GL 1.1/1.2/1.3 lighting, fog, and per-unit texture matrices on a model-space vertex.
+// Evaluate GL 1.1 lighting and per-unit texture matrices on a model-space vertex; fog and colour sum are per fragment
+// (GL 2.1 3.9, 3.10), so neither touches the colour here.
 GlImmVert shade_vertex(float x, float y, float z, float r, float g_c, float b, float a,
                        float nx, float ny, float nz, float u0, float v0, float u1, float v1) {
     GlContext& g = ctx();
-    uint8_t fog_f = 255u;
-    if (g.lighting_en || g.fog_en) {
+    if (g.lighting_en) {
         const Mat4& mv = g.mv_stack[g.mv_top];
         const float ex = mv.m[0] * x + mv.m[4] * y + mv.m[8]  * z + mv.m[12];
         const float ey = mv.m[1] * x + mv.m[5] * y + mv.m[9]  * z + mv.m[13];
         const float ez = mv.m[2] * x + mv.m[6] * y + mv.m[10] * z + mv.m[14];
+        const float enx = mv.m[0] * nx + mv.m[4] * ny + mv.m[8]  * nz;
+        const float eny = mv.m[1] * nx + mv.m[5] * ny + mv.m[9]  * nz;
+        const float enz = mv.m[2] * nx + mv.m[6] * ny + mv.m[10] * nz;
+        const float nlen = usr::sqrtf(enx * enx + eny * eny + enz * enz);
+        const float invn = (nlen > 1e-5f) ? (1.0f / nlen) : 1.0f;
+        const float nnx = enx * invn, nny = eny * invn, nnz = enz * invn;
 
-        if (g.lighting_en) {
-            const float enx = mv.m[0] * nx + mv.m[4] * ny + mv.m[8]  * nz;
-            const float eny = mv.m[1] * nx + mv.m[5] * ny + mv.m[9]  * nz;
-            const float enz = mv.m[2] * nx + mv.m[6] * ny + mv.m[10] * nz;
-            const float nlen = usr::sqrtf(enx * enx + eny * eny + enz * enz);
-            const float invn = (nlen > 1e-5f) ? (1.0f / nlen) : 1.0f;
-            const float nnx = enx * invn, nny = eny * invn, nnz = enz * invn;
+        const bool cm_amb = g.color_mat_en &&
+            (g.color_mat_mode == GL_AMBIENT || g.color_mat_mode == GL_AMBIENT_AND_DIFFUSE);
+        const bool cm_diff = g.color_mat_en &&
+            (g.color_mat_mode == GL_DIFFUSE || g.color_mat_mode == GL_AMBIENT_AND_DIFFUSE);
+        const bool cm_emis = g.color_mat_en && (g.color_mat_mode == GL_EMISSION);
+        const float ma[3] = {cm_amb ? r : g.mat.amb[0],
+                             cm_amb ? g_c : g.mat.amb[1],
+                             cm_amb ? b : g.mat.amb[2]};
+        const float md[3] = {cm_diff ? r : g.mat.diff[0],
+                             cm_diff ? g_c : g.mat.diff[1],
+                             cm_diff ? b : g.mat.diff[2]};
+        const float me[3] = {cm_emis ? r : g.mat.emis[0],
+                             cm_emis ? g_c : g.mat.emis[1],
+                             cm_emis ? b : g.mat.emis[2]};
 
-            const bool cm_amb = g.color_mat_en &&
-                (g.color_mat_mode == GL_AMBIENT || g.color_mat_mode == GL_AMBIENT_AND_DIFFUSE);
-            const bool cm_diff = g.color_mat_en &&
-                (g.color_mat_mode == GL_DIFFUSE || g.color_mat_mode == GL_AMBIENT_AND_DIFFUSE);
-            const bool cm_emis = g.color_mat_en && (g.color_mat_mode == GL_EMISSION);
-            const float ma[3] = {cm_amb ? r : g.mat.amb[0],
-                                 cm_amb ? g_c : g.mat.amb[1],
-                                 cm_amb ? b : g.mat.amb[2]};
-            const float md[3] = {cm_diff ? r : g.mat.diff[0],
-                                 cm_diff ? g_c : g.mat.diff[1],
-                                 cm_diff ? b : g.mat.diff[2]};
-            const float me[3] = {cm_emis ? r : g.mat.emis[0],
-                                 cm_emis ? g_c : g.mat.emis[1],
-                                 cm_emis ? b : g.mat.emis[2]};
+        float lr = me[0] + ma[0] * g.light_model_amb[0];
+        float lg = me[1] + ma[1] * g.light_model_amb[1];
+        float lb = me[2] + ma[2] * g.light_model_amb[2];
 
-            float lr = me[0] + ma[0] * g.light_model_amb[0];
-            float lg = me[1] + ma[1] * g.light_model_amb[1];
-            float lb = me[2] + ma[2] * g.light_model_amb[2];
-
-            for (size_t i = 0u; i < kMaxGlLights; ++i) {
-                if (!g.lights[i].enabled) continue;
-                const GlLight& L = g.lights[i];
-                float lx = L.pos[0], ly = L.pos[1], lz = L.pos[2];
-                if (L.pos[3] != 0.0f) { lx -= ex; ly -= ey; lz -= ez; }
-                const float llen = usr::sqrtf(lx * lx + ly * ly + lz * lz);
-                float ndotl = 0.0f;
-                if (llen > 1e-5f) {
-                    ndotl = (nnx * lx + nny * ly + nnz * lz) / llen;
-                    if (ndotl < 0.0f) ndotl = 0.0f;
-                }
-                lr += ma[0] * L.amb[0] + md[0] * L.diff[0] * ndotl;
-                lg += ma[1] * L.amb[1] + md[1] * L.diff[1] * ndotl;
-                lb += ma[2] * L.amb[2] + md[2] * L.diff[2] * ndotl;
+        for (size_t i = 0u; i < kMaxGlLights; ++i) {
+            if (!g.lights[i].enabled) continue;
+            const GlLight& L = g.lights[i];
+            float lx = L.pos[0], ly = L.pos[1], lz = L.pos[2];
+            if (L.pos[3] != 0.0f) { lx -= ex; ly -= ey; lz -= ez; }
+            const float llen = usr::sqrtf(lx * lx + ly * ly + lz * lz);
+            float ndotl = 0.0f;
+            if (llen > 1e-5f) {
+                ndotl = (nnx * lx + nny * ly + nnz * lz) / llen;
+                if (ndotl < 0.0f) ndotl = 0.0f;
             }
-            r = clamp01(lr); g_c = clamp01(lg); b = clamp01(lb);
+            lr += ma[0] * L.amb[0] + md[0] * L.diff[0] * ndotl;
+            lg += ma[1] * L.amb[1] + md[1] * L.diff[1] * ndotl;
+            lb += ma[2] * L.amb[2] + md[2] * L.diff[2] * ndotl;
         }
-
-        if (g.fog_en) {
-            const float dist = g.fog_coord_src == GL_FOG_COORD ? g.cur_fog_coord : (ez < 0.0f) ? -ez : ez;
-            float f = 1.0f;
-            if (g.fog_mode == GL_LINEAR) {
-                const float denom = g.fog_end - g.fog_start;
-                f = (denom > 1e-5f) ? ((g.fog_end - dist) / denom) : 0.0f;
-            } else if (g.fog_mode == GL_EXP) {
-                const float x_f = g.fog_density * dist;
-                f = 1.0f / (1.0f + x_f + 0.5f * x_f * x_f);
-            } else {
-                const float x_f = g.fog_density * dist;
-                f = 1.0f / (1.0f + x_f * x_f);
-            }
-            f = clamp01(f);
-            fog_f = clamp_u8(f);
-            r   = f * r   + (1.0f - f) * g.fog_color[0];
-            g_c = f * g_c + (1.0f - f) * g.fog_color[1];
-            b   = f * b   + (1.0f - f) * g.fog_color[2];
-        }
-    }
-
-    // GL 1.4 GL_COLOR_SUM: add secondary specular color post-lighting/fog.
-    if (g.color_sum_en) {
-        r   = clamp01(r   + g.cur_sec_r);
-        g_c = clamp01(g_c + g.cur_sec_g);
-        b   = clamp01(b   + g.cur_sec_b);
+        r = clamp01(lr); g_c = clamp01(lg); b = clamp01(lb);
     }
 
     // Apply per-unit GL_TEXTURE matrices only when non-identity.
@@ -272,7 +242,7 @@ GlImmVert shade_vertex(float x, float y, float z, float r, float g_c, float b, f
         tu1 = tm1.m[0] * u1 + tm1.m[4] * v1 + tm1.m[12];
         tv1 = tm1.m[1] * u1 + tm1.m[5] * v1 + tm1.m[13];
     }
-    return GlImmVert{x, y, z, 1.0f, r, g_c, b, a, tu0, tv0, tu1, tv1, fog_f};
+    return GlImmVert{x, y, z, 1.0f, r, g_c, b, a, tu0, tv0, tu1, tv1};
 }
 
 const uint8_t* resolve_vbo_elem(const void* ptr, uint32_t vbo_id, size_t idx, size_t stride, size_t elem_bytes) {

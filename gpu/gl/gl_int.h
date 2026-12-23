@@ -367,8 +367,7 @@ struct GlMaterial {
 };
 
 struct GlImmVert {
-    float   x, y, z, w, r, g, b, a, u, v, u1, v1;
-    uint8_t fog_f;
+    float x, y, z, w, r, g, b, a, u, v, u1, v1;
 };
 
 // Texture coordinate array of a client texture unit
