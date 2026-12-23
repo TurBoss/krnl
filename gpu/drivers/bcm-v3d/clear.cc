@@ -114,7 +114,9 @@ void clear_release(FbDev* self) {
 
 bool clear_hook(FbDev* self, P::State& st, const P::Clear& c) {
     Device& d = *g_pipe.dev;
-    return batch_clear(d, g_pipe.queue, g_pipe.arena, g_pipe.batch, st, c) || shader_clear(self, st, c);
+    if (!batch_clear(d, g_pipe.queue, g_pipe.arena, g_pipe.batch, st, c)) return shader_clear(self, st, c);
+    targets_used(st);
+    return true;
 }
 
 } // namespace fb::v3d

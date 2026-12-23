@@ -54,7 +54,6 @@ static uint32_t host_alloc(uint32_t bytes, uint8_t*& cpu) {
 }
 
 namespace fb::v3d {
-Pipe g_pipe;
 
 bool bo_alloc(Device&, uint32_t bytes, Bo& out, uint32_t) {
     out.bytes = (bytes + 4095u) & ~4095u;
@@ -73,8 +72,7 @@ uint64_t submit(Device&, Queue& q, const Job& j) {
 // The test's GPU finishes jobs once asked
 void progress(Device&, Queue& q) { q.done_seq = q.next_seq - 1; }
 bool wait(Device& d, Queue& q, uint64_t seq, uint64_t) { return progress(d, q), q.done_seq >= seq; }
-bool flush(Device& d) { return batch_flush(d, g_pipe.queue, g_pipe.arena, g_pipe.batch); }
-void wait_idle_hook(FbDev*) { flush(*g_pipe.dev), g_pipe.queue.done_seq = g_pipe.queue.next_seq - 1; }
+void stop_all(Device&, Queue&) {}
 
 #ifdef DRAW_TEST_STUB_COMPILER
 // Programs of the shape the compiler produces; the code is QPU nops
@@ -295,6 +293,26 @@ static void test_draw(uint32_t ver) {
     CHECK(batch_flush(d, g_pipe.queue, g_pipe.arena, g_pipe.batch));
     validate_last(ver);
     CHECK(g_pipe.batch.color_key[0].addr == rt);
+
+    // CPU writes into memory of queued draws wait for them: the open batch is submitted first
+    FbDev mem{};
+    d.va_bytes = 1u << 30;
+    attach_memory(mem, d);
+    uint64_t sys_off = 0;
+    uint8_t* sys = nullptr;
+    CHECK(mem.hw_sys_take(&mem, 4096, sys_off, sys));
+    st.vb[0].mem = {sys_off, 3 * 8};
+    dr = {}, dr.count = 3;
+    CHECK(fb.pipe_draw(&fb, st, dr) && g_pipe.batch.open);
+    CHECK(g_pipe.sys.size() == 1 && g_pipe.sys[0].in_batch);
+    const uint32_t word = 7;
+    CHECK(mem.pipe_write(&mem, sys_off + 16, &word, 4));
+    CHECK(!g_pipe.batch.open && !g_pipe.sys[0].in_batch && g_pipe.sys[0].seq == g_pipe.queue.next_seq - 1);
+    CHECK(sys[16] == 7 && g_pipe.batch_bos.size() == 0);
+    CHECK(mem.pipe_copy(&mem, sys_off + 32, sys_off + 16, 4) && sys[32] == 7);
+    CHECK(!mem.pipe_write(&mem, sys_off + 4094, &word, 4));
+    mem.hw_sys_give(&mem, sys_off);
+    CHECK(g_pipe.sys.size() == 0 && mem.sys_used == 0);
     fb.pipe_shader_destroy(&fb, st.vs), fb.pipe_shader_destroy(&fb, st.fs);
     clear_release(&fb), blit_release(&fb);
     g_pipe.arena.release(d);

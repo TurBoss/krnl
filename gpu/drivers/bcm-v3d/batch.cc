@@ -9,6 +9,8 @@ namespace fb::v3d {
 
 namespace P = gpu::pipe;
 
+void (*g_batch_submitted)(uint64_t seq) = nullptr;
+
 namespace {
 
 // Linear rows, or a level/layer of a texture in the driver's layout (tiling.h); single sample
@@ -185,20 +187,25 @@ bool batch_flush(Device& d, Queue& q, Arena& a, Batch& b, uint64_t* seq) {
     f.draws = b.draws ? b.draws : 1;
     f.draw_x0 = f.draw_y0 = 0, f.draw_x1 = f.width, f.draw_y1 = f.height;
     f.early_z = b.ez_decided && b.first_ez != Batch::kEzDisabled, f.early_z_greater = b.first_ez == Batch::kEzGtGe;
-    if (!bcl_end(b.bcl.w(), ver) || !b.bcl.ok()) return false;
+    auto dropped = [] {
+        if (g_batch_submitted) g_batch_submitted(0);
+        return false;
+    };
+    if (!bcl_end(b.bcl.w(), ver) || !b.bcl.ok()) return dropped();
     // Room for the configuration, the dummy tiles and every supertile of every layer
     const uint32_t rcl_bytes = 1024u + f.layers * (256u + 3u * kMaxSupertiles);
     const uint32_t tile_bytes = f.layers * (128u + 2u * 13u * (kMaxRts + 1u));
     uint8_t *rcpu = nullptr, *tcpu = nullptr;
     uint32_t rgpu = 0, tgpu = 0;
-    if (!a.alloc(d, rcl_bytes, 16, rcpu, rgpu) || !a.alloc(d, tile_bytes, 16, tcpu, tgpu)) return false;
+    if (!a.alloc(d, rcl_bytes, 16, rcpu, rgpu) || !a.alloc(d, tile_bytes, 16, tcpu, tgpu)) return dropped();
     cl::Writer rw(rcpu, rgpu, rcl_bytes), tw(tcpu, tgpu, tile_bytes);
-    if (!rcl(rw, tw, ver, f, b.layout)) return false;
+    if (!rcl(rw, tw, ver, f, b.layout)) return dropped();
     Job j;
     j.bin_start = b.bcl.start(), j.bin_end = b.bcl.end();
     j.tile_alloc = f.tile_alloc, j.tile_alloc_bytes = f.tile_alloc_bytes, j.tile_state = f.tile_state;
     j.render_start = rw.start(), j.render_end = rw.here();
     const uint64_t s = submit(d, q, j);
+    if (g_batch_submitted) g_batch_submitted(s);
     if (!s) return false;
     a.retire(s);
     if (seq) *seq = s;

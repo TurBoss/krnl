@@ -18,45 +18,77 @@ namespace {
 
 constexpr uint64_t kIdleUs = 30000000u; // longer than kJobLimitUs: the hang check ends a job before
 
-Bo* sys_at(uint64_t off) {
-    for (uint32_t i = 0; i < g_pipe.sys.size(); ++i)
-        if (g_pipe.sys[i].gpu == gpu_addr(off)) return &g_pipe.sys[i];
-    return nullptr;
+// Index of the first BO at or above gpu
+uint32_t sys_lower(uint32_t gpu) {
+    uint32_t lo = 0, hi = static_cast<uint32_t>(g_pipe.sys.size());
+    while (lo < hi) {
+        const uint32_t mid = (lo + hi) / 2;
+        if (g_pipe.sys[mid].bo.gpu < gpu) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
 }
 
 bool take(FbDev* self, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
     Device& d = *g_pipe.dev;
     if (!bytes || bytes > 0xffffffffu - pte::kPage) return false;
     if (self->sys_limit && (bytes > self->sys_limit || self->sys_used > self->sys_limit - bytes)) return false;
-    Bo bo;
-    if (!bo_alloc(d, static_cast<uint32_t>(bytes), bo)) {
+    SysBo sb;
+    if (!bo_alloc(d, static_cast<uint32_t>(bytes), sb.bo)) {
         // Memory held for finished work may be what is missing
         reclaim(d);
-        if (!bo_alloc(d, static_cast<uint32_t>(bytes), bo)) return false;
+        if (!bo_alloc(d, static_cast<uint32_t>(bytes), sb.bo)) return false;
     }
-    if (!g_pipe.sys.push(bo)) return bo_free(d, bo), false;
-    self->sys_used += bo.bytes;
-    off = bo.gpu - kVaBase, cpu = bo.cpu;
+    gpu::Vec<SysBo>& v = g_pipe.sys;
+    const uint32_t at = sys_lower(sb.bo.gpu);
+    if (!v.push(sb)) return bo_free(d, sb.bo), false;
+    for (uint32_t i = static_cast<uint32_t>(v.size()) - 1; i > at; --i) v[i] = v[i - 1];
+    v[at] = sb;
+    self->sys_used += sb.bo.bytes;
+    off = sb.bo.gpu - kVaBase, cpu = sb.bo.cpu;
     return true;
 }
 
+// gpu-srv frees memory once queued work is done with it (FbDev::hw_sys_give)
 void give(FbDev* self, uint64_t off) {
-    Bo* bo = sys_at(off);
-    if (!bo) return;
-    self->sys_used -= bo->bytes;
-    bo_free(*g_pipe.dev, *bo);
-    *bo = g_pipe.sys.back();
-    g_pipe.sys.resize(g_pipe.sys.size() - 1);
+    gpu::Vec<SysBo>& v = g_pipe.sys;
+    const uint32_t at = sys_lower(gpu_addr(off));
+    if (at >= v.size() || v[at].bo.gpu != gpu_addr(off)) return;
+    self->sys_used -= v[at].bo.bytes;
+    bo_free(*g_pipe.dev, v[at].bo);
+    for (uint32_t i = at; i + 1 < v.size(); ++i) v[i] = v[i + 1];
+    v.pop();
 }
 
 uint8_t* sys_cpu(const FbDev* self, uint64_t off, uint64_t bytes) {
     if (off + bytes <= self->vram_bytes) return reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(self->pixels)) + off;
-    for (uint32_t i = 0; i < g_pipe.sys.size(); ++i) {
-        const Bo& b = g_pipe.sys[i];
-        const uint64_t at = b.gpu - kVaBase;
-        if (off >= at && off - at <= b.bytes && bytes <= b.bytes - (off - at)) return b.cpu + (off - at);
-    }
-    return nullptr;
+    SysBo* b = sys_find(gpu_addr(off), bytes);
+    return b ? b->bo.cpu + (gpu_addr(off) - b->bo.gpu) : nullptr;
+}
+
+// CPU access to a range in order with queued GPU work: the jobs that use it finish first
+bool sys_ready(Device& d, SysBo& b) {
+    if (b.in_batch && !flush(d)) return false;
+    return !b.seq || wait(d, g_pipe.queue, b.seq, kIdleUs);
+}
+
+bool pipe_write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
+    uint8_t* cpu = sys_cpu(self, dst, bytes);
+    if (!cpu) return false;
+    // Display memory is outside the GPU's reach: nothing orders against it
+    if (dst + bytes > self->vram_bytes && !sys_ready(*g_pipe.dev, *sys_find(gpu_addr(dst), bytes))) return false;
+    __builtin_memcpy(cpu, data, bytes);
+    return true;
+}
+
+bool pipe_copy(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
+    uint8_t *to = sys_cpu(self, dst, bytes), *from = sys_cpu(self, src, bytes);
+    if (!to || !from) return false;
+    Device& d = *g_pipe.dev;
+    if (dst + bytes > self->vram_bytes && !sys_ready(d, *sys_find(gpu_addr(dst), bytes))) return false;
+    if (src + bytes > self->vram_bytes && !sys_ready(d, *sys_find(gpu_addr(src), bytes))) return false;
+    __builtin_memmove(to, from, bytes);
+    return true;
 }
 
 uint64_t fence(FbDev*) {
@@ -203,7 +235,27 @@ bool clear(FbDev*, P::State& st, const P::Clear& c) {
 
 void wait_idle_hook(FbDev* self) { wait_idle(self); }
 
+SysBo* sys_find(uint32_t gpu, uint64_t bytes) {
+    const uint32_t at = sys_lower(gpu + 1);
+    if (!at) return nullptr;
+    SysBo& b = g_pipe.sys[at - 1];
+    return gpu - b.bo.gpu < b.bo.bytes && bytes <= b.bo.bytes - (gpu - b.bo.gpu) ? &b : nullptr;
+}
+
+void batch_uses(uint64_t off, uint64_t bytes) {
+    SysBo* b = bytes ? sys_find(gpu_addr(off), 1) : nullptr;
+    if (!b || b->in_batch) return;
+    if (g_pipe.batch_bos.push(b->bo.gpu)) b->in_batch = true;
+}
+
 void reclaim(Device& d) { g_pipe.arena.reclaim(d, g_pipe.queue); }
+
+// The BOs the batch used belong to its job from now on (batch_flush calls back, wherever it flushes)
+void batch_submitted(uint64_t seq) {
+    for (uint32_t gpu : g_pipe.batch_bos)
+        if (SysBo* b = sys_find(gpu, 1)) b->in_batch = false, b->seq = seq ? seq : b->seq;
+    g_pipe.batch_bos.clear();
+}
 
 bool flush(Device& d) {
     if (!g_pipe.batch.open) return true;
@@ -220,6 +272,8 @@ void attach_memory(FbDev& fb, Device& d) {
     fb.sys_reach = d.va_bytes - (kVaBase + d.display_bytes);
     fb.hw_fence = fence, fb.hw_fence_passed = fence_passed;
     fb.hw_wait_idle = wait_idle, fb.hw_flush = hw_flush, fb.hw_work = work;
+    fb.pipe_write = pipe_write, fb.pipe_copy = pipe_copy;
+    g_batch_submitted = batch_submitted;
     fb.pipe_clear = clear;
     fb.pipe_zs_size = zs_size, fb.pipe_zs_align = zs_align;
     fb.color_layout = color_layout, fb.color_show = color_show, fb.color_cpu_begin = color_cpu_begin;

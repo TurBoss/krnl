@@ -118,6 +118,7 @@ bool unit_records(Ctx& c, uint32_t stage, uint32_t unit, uint32_t& tex_rec, uint
         const bool native = tb.tex.driver_layout || (tb.tex.tiling == kColorTiling && tb.tex.levels == 1);
         if (!tb.bound() || !native || !tex_layout(c.ver, tb.tex, l)) return false;
         if (!tex_state(c.ver, tb.tex, l, gpu_addr(tb.tex.mem.vram), ts)) return false;
+        batch_uses(tb.tex.mem.vram, tb.tex.mem.size);
         sampler(c.ver, tb.samp, tb.tex, ss);
         uint8_t* cpu = nullptr;
         uint32_t gpu = 0;
@@ -146,7 +147,7 @@ bool cbuf_word(Ctx& c, uint32_t stage, uint32_t binding, uint32_t off, uint32_t&
 bool cbuf_addr(Ctx& c, uint32_t stage, uint32_t binding, uint32_t& out) {
     if (binding >= P::kMaxCbufs) return false;
     const P::CBuf& cb = c.st.cb[stage][binding];
-    if (!cb.cpu && cb.mem.size) return out = gpu_addr(cb.mem.vram), true;
+    if (!cb.cpu && cb.mem.size) return batch_uses(cb.mem.vram, cb.mem.size), out = gpu_addr(cb.mem.vram), true;
     const uint32_t bytes = cb.bytes ? (cb.bytes + 15u) & ~15u : 16u;
     uint8_t* cpu = nullptr;
     if (!c.a.alloc(c.d, bytes, 16, cpu, out)) return false;
@@ -237,6 +238,7 @@ bool attr_formats(const P::State& st, VsKey& k, Attrs& at) {
         const P::VertexBuffer& vb = st.vb[a.slot];
         const P::FmtInfo& fi = P::fmt_info(a.fmt);
         r.addr = gpu_addr(vb.mem.vram + a.offset), r.stride = vb.stride, r.divisor = vb.divisor;
+        batch_uses(vb.mem.vram, vb.mem.size);
         const uint64_t elem = fi.bytes, size = vb.mem.size;
         r.max_index = size >= a.offset + elem ? (vb.stride ? static_cast<uint32_t>((size - a.offset - elem) / vb.stride) : 0) : 0;
         at.bound[a.location] = true;
@@ -425,6 +427,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     if (dr.indexed) {
         const uint32_t ib = st.ib.index_bytes;
         cl::index_buffer_setup(s.w(), ver, gpu_addr(st.ib.mem.vram), static_cast<uint32_t>(st.ib.mem.size));
+        batch_uses(st.ib.mem.vram, st.ib.mem.size);
         if (dr.instances > 1)
             cl::indexed_instanced(s.w(), ver, prim, index_type(ib), dr.count, st.ib.restart, dr.instances, dr.first * ib);
         else
@@ -435,6 +438,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
         cl::vertex_array_prims(s.w(), ver, prim, dr.count, dr.first);
     }
     if (!s.ok()) return false;
+    targets_used(st);
     ++b.draws;
     return true;
 }
@@ -471,6 +475,11 @@ void caps(FbDev*, abi::PipeCaps& c) {
 }
 
 } // namespace
+
+void targets_used(const P::State& st) {
+    for (uint32_t i = 0; i < st.ncolor; ++i) batch_uses(st.color[i].mem.vram, st.color[i].mem.size);
+    batch_uses(st.zs.mem.vram, st.zs.mem.size);
+}
 
 bool draw_state(FbDev* self, P::State& st, const P::Draw& dr) { return draw(self, st, dr); }
 P::Shader* shader_new(FbDev* self, const S::Module& ir) { return shader_create(self, ir); }

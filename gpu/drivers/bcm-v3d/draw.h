@@ -40,6 +40,8 @@ inline uint32_t vcm_cache_size(uint32_t vpm_bytes, uint32_t in_sectors, uint32_t
 }
 
 void attach_draw(FbDev& fb);
+// The open batch reads and writes the render targets of st
+void targets_used(const gpu::pipe::State& st);
 // pipe_draw and pipe_shader_create/destroy of the driver, for its own draws
 bool draw_state(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Draw& dr);
 gpu::pipe::Shader* shader_new(FbDev* self, const gpu::shader::Module& ir);

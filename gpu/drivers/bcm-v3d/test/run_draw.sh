@@ -9,6 +9,6 @@ mkdir -p "$out"
 v=gpu/drivers/bcm-v3d
 if [ "${STUB:-0}" = 1 ]; then cg="-DDRAW_TEST_STUB_COMPILER"; else cg="$(ls $v/cg_*.cc)"; fi
 ${CXX:-g++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -DKRNL_HOST_TEST -Iinclude -isystem user -Igpu \
-    $v/test/draw_test.cc $v/draw.cc $v/clear.cc $v/blit.cc $v/query.cc $v/batch.cc $v/arena.cc $v/state.cc $v/texture.cc $v/tiling.cc $v/cl_decode.cc \
+    $v/test/draw_test.cc $v/pipe.cc $v/draw.cc $v/clear.cc $v/blit.cc $v/query.cc $v/batch.cc $v/arena.cc $v/state.cc $v/texture.cc $v/tiling.cc $v/cl_decode.cc \
     gpu/core/pipe.cc gpu/core/shader/ir.cc $cg -o "$out/draw_test"
 "$out/draw_test"

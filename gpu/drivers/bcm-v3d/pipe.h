@@ -12,12 +12,20 @@ struct FbDev;
 
 namespace fb::v3d {
 
+// hw_sys_take memory and the GPU work that uses it
+struct SysBo {
+    Bo bo;
+    uint64_t seq = 0;      // last submitted job that uses it
+    bool in_batch = false; // a draw of the open batch uses it
+};
+
 struct Pipe {
     Device* dev = nullptr;
     Queue queue;
     Arena arena;
     Batch batch;
-    gpu::Vec<Bo> sys; // hw_sys_take memory
+    gpu::Vec<SysBo> sys; // sorted by GPU address
+    gpu::Vec<uint32_t> batch_bos; // GPU addresses of the BOs the open batch uses
     gpu::Vec<uint8_t> view; // the CPU's linear rows of a tiled colour BO (color_cpu_begin)
     gpu::Vec<Bo> oq_pages;       // occlusion counters
     gpu::Vec<uint32_t> oq_free;  // free counter slots
@@ -25,6 +33,10 @@ struct Pipe {
 };
 extern Pipe g_pipe;
 
+// The sys BO with [gpu, gpu + bytes), nullptr if none
+SysBo* sys_find(uint32_t gpu, uint64_t bytes);
+// The open batch reads or writes [off, off + bytes) (offsets as in gpu::pipe::Mem)
+void batch_uses(uint64_t off, uint64_t bytes);
 // Submits the open batch
 bool flush(Device& d);
 // Waits for all queued work (FbDev::hw_wait_idle)

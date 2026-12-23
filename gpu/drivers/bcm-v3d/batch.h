@@ -49,6 +49,8 @@ bool batch_use(Device& d, Queue& q, Arena& a, Batch& b, const gpu::pipe::State& 
 bool batch_clear(Device& d, Queue& q, Arena& a, Batch& b, const gpu::pipe::State& st, const gpu::pipe::Clear& c);
 // Early Z of a draw with this depth/stencil state into the batch; fs_z: the shader writes depth or discards
 bool batch_early_z(Batch& b, const gpu::pipe::State& st, bool fs_z);
+// Called with the job's seq (0: the batch was dropped) whenever a batch is submitted
+extern void (*g_batch_submitted)(uint64_t seq);
 // Submits the open batch; seq gets its job, 0 if nothing was open
 bool batch_flush(Device& d, Queue& q, Arena& a, Batch& b, uint64_t* seq = nullptr);
 
