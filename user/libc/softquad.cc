@@ -221,7 +221,7 @@ int __letf2(long double a, long double b) { return quad_cmp(a, b, 1); }
 int __gttf2(long double a, long double b) { return quad_cmp(a, b, -1); }
 int __getf2(long double a, long double b) { return quad_cmp(a, b, -1); }
 
-#if defined(__sparc__)
+#if defined(__sparc__) && defined(__arch64__)
 // The SPARC V9 ABI passes quad operands of its _Qp_* helpers by reference.
 double _Qp_qtod(const long double* x) { return quad_to_double(*x); }
 void _Qp_dtoq(long double* to, double x) { *to = double_to_quad(x); }
@@ -251,6 +251,36 @@ int _Qp_flt(const long double* a, const long double* b) { return _Qp_cmp(a, b) =
 int _Qp_fle(const long double* a, const long double* b) { const int r = _Qp_cmp(a, b); return r == 0 || r == 1; }
 int _Qp_fgt(const long double* a, const long double* b) { return _Qp_cmp(a, b) == 2; }
 int _Qp_fge(const long double* a, const long double* b) { const int r = _Qp_cmp(a, b); return r == 0 || r == 2; }
+#elif defined(__sparc__)
+// The SPARC V8 _Q_* helpers take and return long double as C functions do
+long double _Q_add(long double a, long double b) { return __addtf3(a, b); }
+long double _Q_sub(long double a, long double b) { return __subtf3(a, b); }
+long double _Q_mul(long double a, long double b) { return __multf3(a, b); }
+long double _Q_div(long double a, long double b) { return __divtf3(a, b); }
+double _Q_qtod(long double x) { return quad_to_double(x); }
+long double _Q_dtoq(double x) { return double_to_quad(x); }
+float _Q_qtos(long double x) { return __trunctfsf2(x); }
+long double _Q_stoq(float x) { return __extendsftf2(x); }
+int32_t _Q_qtoi(long double x) { return __fixtfsi(x); }
+uint32_t _Q_qtou(long double x) { return __fixunstfsi(x); }
+int64_t _Q_qtoll(long double x) { return __fixtfdi(x); }
+uint64_t _Q_qtoull(long double x) { return __fixunstfdi(x); }
+long double _Q_itoq(int32_t x) { return __floatsitf(x); }
+long double _Q_utoq(uint32_t x) { return __floatunsitf(x); }
+long double _Q_lltoq(int64_t x) { return __floatditf(x); }
+long double _Q_ulltoq(uint64_t x) { return __floatunditf(x); }
+// 0 equal, 1 less, 2 greater, 3 unordered: the values of an fcc field
+int _Q_cmp(long double a, long double b) {
+    const int r = quad_cmp(a, b, 3);
+    return r == 3 ? 3 : r < 0 ? 1 : r > 0 ? 2 : 0;
+}
+int _Q_cmpe(long double a, long double b) { return _Q_cmp(a, b); }
+int _Q_feq(long double a, long double b) { return _Q_cmp(a, b) == 0; }
+int _Q_fne(long double a, long double b) { return _Q_cmp(a, b) != 0; }
+int _Q_flt(long double a, long double b) { return _Q_cmp(a, b) == 1; }
+int _Q_fle(long double a, long double b) { const int r = _Q_cmp(a, b); return r == 0 || r == 1; }
+int _Q_fgt(long double a, long double b) { return _Q_cmp(a, b) == 2; }
+int _Q_fge(long double a, long double b) { const int r = _Q_cmp(a, b); return r == 0 || r == 2; }
 #endif
 
 }
