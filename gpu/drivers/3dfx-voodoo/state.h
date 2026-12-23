@@ -48,13 +48,15 @@ inline int64_t level_offset(uint32_t l, uint32_t aspect) {
     return off;
 }
 
+// tformat of textureMode (Voodoo3 spec 8.67), kTexNone for formats the TMU lacks
 inline uint32_t tex_format(PipeFmt f, bool vsa) {
     switch (f) {
+    case PipeFmt::kB2G3R3Unorm: return kTexRgb332;
     case PipeFmt::kB5G6R5Unorm: return kTexRgb565;
     case PipeFmt::kB5G5R5A1Unorm: return kTexArgb1555;
     case PipeFmt::kB4G4R4A4Unorm: return kTexArgb4444;
-    case PipeFmt::kB8G8R8A8Unorm: return vsa ? kTexArgb8888 : 0u;
-    default: return 0;
+    case PipeFmt::kB8G8R8A8Unorm: return vsa ? kTexArgb8888 : kTexNone;
+    default: return kTexNone;
     }
 }
 
@@ -62,7 +64,7 @@ inline uint32_t tex_format(PipeFmt f, bool vsa) {
 inline bool tex_layout(const pipe::Texture& t, bool vsa, TexLayout& o) {
     const bool flat = t.target == abi::PipeTexTarget::k2D || t.target == abi::PipeTexTarget::k1D;
     const uint32_t max = vsa ? 11u : 8u;
-    if (!flat || t.depth > 1 || t.samples > 1 || !tex_format(t.fmt, vsa) || !fixed::pow2(t.width) || !fixed::pow2(t.height)) return false;
+    if (!flat || t.depth > 1 || t.samples > 1 || tex_format(t.fmt, vsa) == kTexNone || !fixed::pow2(t.width) || !fixed::pow2(t.height)) return false;
     const uint32_t lw = fixed::log2_floor(t.width), lh = fixed::log2_floor(t.height);
     if (lw > max || lh > max) return false;
     o = {};
