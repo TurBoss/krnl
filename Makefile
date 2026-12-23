@@ -1084,7 +1084,7 @@ else
 EXT2_SHARED_LIBS :=
 EXT2_DYN_BINS :=
 endif
-$(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHARED_LIBS) $(EXT2_DYN_BINS) $(if $(RIVR_JIT_BACKEND),$(USER_DIR)/rivr_native.elf)
+$(DISK_IMG): Makefile $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS) $(BENCH_ELFS) $(EXT2_SHARED_LIBS) $(EXT2_DYN_BINS) $(if $(RIVR_TARGET),$(USER_DIR)/rivr_native.elf)
 	@rm -rf $@ $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img
 	@mkdir -p $(dir $@) $(IMAGE_DIR)/ext2root/etc $(IMAGE_DIR)/ext2root/tmp $(IMAGE_DIR)/ext2root/bin $(IMAGE_DIR)/ext2root/drv $(IMAGE_DIR)/ext2root/lib $(IMAGE_DIR)/ext2root/var/log $(IMAGE_DIR)/ext2root/dev $(IMAGE_DIR)/ext2root/proc $(IMAGE_DIR)/ext2root/boot $(IMAGE_DIR)/ext2root/srv $(IMAGE_DIR)/ext2root/mnt
 	@truncate -s $$((1 + $(EXT2_SIZE_MIB)))M $@
@@ -1110,7 +1110,7 @@ ifeq ($(TEST_IMAGE),1)
 	@cp $(USER_DIR)/hello_rivr.elf $(IMAGE_DIR)/ext2root/bin/hello_rivr
 	@if [ -n "$(DOS_FILES)" ]; then mkdir -p $(IMAGE_DIR)/ext2root/dos; cp $(DOS_FILES) $(IMAGE_DIR)/ext2root/dos/; fi
 endif
-	@if [ -n "$(RIVR_JIT_BACKEND)" ] && [ -f $(USER_DIR)/rivr_native.elf ]; then \
+	@if [ -n "$(RIVR_TARGET)" ] && [ -f $(USER_DIR)/rivr_native.elf ]; then \
 		$(BOOT_STRIP) -o $(IMAGE_DIR)/ext2root/bin/rivr $(USER_DIR)/rivr_native.elf; \
 		chmod 755 $(IMAGE_DIR)/ext2root/bin/rivr; \
 		mkdir -p $(IMAGE_DIR)/ext2root/lib/rivr $(IMAGE_DIR)/ext2root/usr/include; \
