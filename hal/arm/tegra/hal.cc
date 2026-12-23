@@ -87,22 +87,9 @@ void on_irq() {
     }
 }
 
-// ARMv7 WFI instruction: the ARMv6 CP15 form of the common HAL is not defined on Cortex-A9
-void wait_for_interrupt() {
-    hal::arm::dsb();
-    asm volatile("cpsie i\n wfi\n cpsid i" ::: "memory");
-}
-[[noreturn]] void halt() {
-    asm volatile("cpsid if" ::: "memory");
-    for (;;) {
-        hal::arm::dsb();
-        asm volatile("wfi" ::: "memory");
-    }
-}
-[[noreturn]] void cpu_idle() { halt(); }
 void reboot() {
     hal::tegra::reboot(Mmio{}, dev_va(kPmcPhys));
-    halt();
+    hal::arm::halt();
 }
 
 // Clean and invalidate the L1 data cache by set/way (CLIDR/CCSIDR walk of level 1)
@@ -296,13 +283,13 @@ extern "C" [[noreturn]] void hal_main(uintptr_t blob_pa, uint32_t ram_base, uint
         .cpu_id = hal::arm::cpu_id,
         .cpu_start = hal::arm::cpu_start,
         .ipi_send = hal::arm::ipi_send,
-        .cpu_idle = cpu_idle,
-        .halt = halt,
-        .shutdown = halt, // power off needs the PMIC on I2C
+        .cpu_idle = hal::arm::cpu_idle,
+        .halt = hal::arm::halt,
+        .shutdown = hal::arm::halt, // power off needs the PMIC on I2C
         .reboot = reboot,
         .aspace_query_page = hal::arm::aspace_query_page,
         .rtc_unix_secs = rtc_read_epoch,
-        .wait_for_interrupt = wait_for_interrupt,
+        .wait_for_interrupt = hal::arm::wait_for_interrupt,
     };
 
     const hal::BootInfo boot{
