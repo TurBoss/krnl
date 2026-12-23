@@ -89,6 +89,25 @@ bool emit_mrt(pm4::Writer& o, const Framebuffer& fb, uint32_t& layers) {
     return true;
 }
 
+// The separate stencil buffer: an S8 stencil-only target, or the stencil plane of Z32F_S8
+bool emit_stencil(pm4::Writer& o, const Framebuffer& fb, uint32_t& layers, const Surface* only = nullptr) {
+    const Surface& s = only ? *only : fb.stencil;
+    if (s.format != abi::PipeFmt::kS8Uint) return false;
+    Bound b;
+    if (!resolve(s, fb, 1, b)) return false;
+    const layout::Level& lv = *b.lv;
+    if (lv.tile != layout::Tile::kTiled || b.stride % 64 || lv.pitch >> 6 > 0xfff || b.stride >> 6 > 0xffffff)
+        return false;
+    if (s.layers < layers) layers = s.layers;
+    o.put(pm4::type4(kRbStencilBufferInfo, 6));
+    o.put(kStencilBufSeparate | uint32_t(layout::Tile::kTiled) << kStencilBufTileShift);
+    o.put(lv.pitch >> 6);
+    o.put(static_cast<uint32_t>(b.stride >> 6));
+    o.put(static_cast<uint32_t>(b.base)), o.put(static_cast<uint32_t>(b.base >> 32));
+    o.put(0); // RB_STENCIL_GMEM_BASE
+    return true;
+}
+
 bool emit_zs(pm4::Writer& o, const Framebuffer& fb, uint32_t& layers) {
     const Surface& s = fb.zs;
     const uint32_t tile = uint32_t(layout::Tile::kTiled);
@@ -108,26 +127,22 @@ bool emit_zs(pm4::Writer& o, const Framebuffer& fb, uint32_t& layers) {
         case abi::PipeFmt::kS8Uint: depth_fmt = kDepth6_32; break; // as freedreno: no depth buffer behind it
         default: return false;
     }
+    if (fb.stencil.layout && s.format != abi::PipeFmt::kZ32Float) return false;
+    if (stencil_only) {
+        o.put(pm4::type4(kRbDepthBufferInfo, 6));
+        o.put(depth_fmt | tile << kDepthBufTileShift);
+        for (uint32_t i = 0; i < 5; ++i) o.put(0);
+        o.reg(kGrasSuDepthBufferInfo, depth_fmt);
+        return emit_stencil(o, fb, layers, &s);
+    }
     Bound b;
-    if (!resolve(s, fb, stencil_only ? 1 : fmt::info(s.format).cpp, b)) return false;
+    if (!resolve(s, fb, fmt::info(s.format).cpp, b)) return false;
     const layout::Level& lv = *b.lv;
     if (lv.tile != layout::Tile::kTiled || b.stride % 64) return false;
     if (s.layers < layers) layers = s.layers;
     const uint32_t info = depth_fmt | tile << kDepthBufTileShift | (lv.ubwc ? kDepthBufLossless : 0);
     o.put(pm4::type4(kRbDepthBufferInfo, 6));
     o.put(info);
-    if (stencil_only) {
-        for (uint32_t i = 0; i < 5; ++i) o.put(0);
-        o.reg(kGrasSuDepthBufferInfo, depth_fmt);
-        if (lv.pitch >> 6 > 0xfff || b.stride >> 6 > 0xffffff) return false;
-        o.put(pm4::type4(kRbStencilBufferInfo, 6));
-        o.put(kStencilBufSeparate | tile << kStencilBufTileShift);
-        o.put(lv.pitch >> 6);
-        o.put(static_cast<uint32_t>(b.stride >> 6));
-        o.put(static_cast<uint32_t>(b.base)), o.put(static_cast<uint32_t>(b.base >> 32));
-        o.put(0); // RB_STENCIL_GMEM_BASE
-        return true;
-    }
     if (lv.pitch >> 6 > 0x3fff || b.stride >> 6 > 0xfffffff) return false;
     if (lv.ubwc && (lv.meta_pitch % 64 || lv.meta_pitch >> 6 > 0x7f || s.layout->meta_layer_stride >> 9 > 0x1ffff))
         return false;
@@ -139,8 +154,11 @@ bool emit_zs(pm4::Writer& o, const Framebuffer& fb, uint32_t& layers) {
     o.put(pm4::type4(kRbDepthFlagBufferBase, 3));
     o.put(static_cast<uint32_t>(b.flags)), o.put(static_cast<uint32_t>(b.flags >> 32));
     o.put(lv.ubwc ? flag_pitch(*s.layout, lv) : 0);
-    o.reg(kRbStencilBufferInfo, 0); // Z24S8 keeps its stencil in the depth buffer
-    return true;
+    if (!fb.stencil.layout) {
+        o.reg(kRbStencilBufferInfo, 0); // Z24S8 keeps its stencil in the depth buffer
+        return true;
+    }
+    return emit_stencil(o, fb, layers);
 }
 
 void emit_msaa(pm4::Writer& o, uint32_t samples) {

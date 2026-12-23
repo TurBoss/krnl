@@ -26,7 +26,8 @@ struct Surface {
 struct Framebuffer {
     uint32_t width = 0, height = 0, samples = 1;
     Surface color[kMaxColor];
-    Surface zs; // depth, Z24S8 with its stencil, or an S8 stencil-only surface
+    Surface zs;      // depth, Z24S8 with its stencil, or an S8 stencil-only surface
+    Surface stencil; // the separate S8 plane of a Z32F depth surface (Z32F_S8)
 };
 
 // Per chip GMEM split of the colour and depth caches in sysmem rendering

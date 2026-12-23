@@ -1819,6 +1819,27 @@ static void test_rt() {
     CHECK_EQ(r5.at(kGrasLrzMrtBufferInfo0), 0u);
     CHECK_EQ(r5.at(kGrasClArraySize), 0u);
 
+    // Z32F with its separate stencil plane (Z32F_S8)
+    layout::Layout z32;
+    ld = layout::Desc{};
+    ld.width = 256, ld.height = 128, ld.cpp = 4, ld.depth_stencil = true;
+    CHECK(layout::compute(ld, z32));
+    rt::Framebuffer zf;
+    zf.width = 200, zf.height = 100;
+    zf.zs = {&z32, 0x40000000, P::kZ32Float, 0, 0, 1};
+    zf.stencil = {&s8, 0x48000000, P::kS8Uint, 0, 0, 1};
+    ib = usr::Vec<uint32_t>{};
+    CHECK(rt::begin_sysmem(ib, *a740, zf));
+    Regs r5b;
+    CHECK(r5b.parse(ib));
+    CHECK_EQ(r5b.at(kRbDepthBufferInfo) & 7u, uint32_t(kDepth6_32));
+    CHECK_EQ(r5b.at(kRbDepthBufferBase), 0x40000000u + uint32_t(z32.surface_offset(0, 0)));
+    CHECK_EQ(r5b.at(kRbStencilBufferInfo), kStencilBufSeparate | 3u << 2);
+    CHECK_EQ(r5b.at(kRbStencilBufferBase), 0x48000000u);
+    zf.zs.format = P::kZ24UnormS8Uint; // has its own stencil
+    ib = usr::Vec<uint32_t>{};
+    CHECK(!rt::begin_sysmem(ib, *a740, zf));
+
     // MSAA
     layout::Layout ms;
     ld = layout::Desc{};
