@@ -71,6 +71,25 @@ void open_rig() {
     g_rig.tiled_color = true, g_rig.color_fmts = {PipeFmt::kB5G5R5A1Unorm};
     g_rig.tex_at = 0x140000, g_rig.depth_at = 0, g_rig.second_at = 0x3a0000;
     g_rig.caps = {}, dev()->pipe_caps(dev(), g_rig.caps);
+    // no depth buffer; patch edges lie within 0.75 px of the exact ones; cells are shaded in whole 5-bit steps, so
+    // logic ops get exact colours
+    g_rig.depth_readable = false, g_rig.edge_neighbours = true, g_rig.stipple4 = false, g_rig.color_start = true;
+    g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ16Unorm; };
+    g_rig.scene = [](P::State& st, P::Fixed& f) {
+        using F = abi::PipeBlendFactor;
+        st.ds.depth_test = false;
+        P::Blend& b = st.blend[0];
+        if (!b.enable) return;
+        static constexpr F kPairs[][2] = {{F::kSrcAlpha, F::kOneMinusSrcAlpha}, {F::kConstAlpha, F::kOneMinusConstAlpha}, {F::kOne, F::kZero}, {F::kZero, F::kOne}};
+        const uint32_t k = rnd(4);
+        b.src_rgb = b.src_a = kPairs[k][0], b.dst_rgb = b.dst_a = kPairs[k][1];
+        if (k) return;
+        for (uint32_t u = 0; u < N::kUnits; ++u) { // the betas come from the control points: the source alpha is that of the vertices
+            abi::PipeTexEnv& e = f.unit[u].env;
+            e.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace), e.src_a[0] = static_cast<uint32_t>(PipeEnvSrc::kPrevious), e.operand_a[0] = 2, e.shift_a = 0;
+            if (e.op_rgb == static_cast<uint32_t>(PipeEnvOp::kDot3Rgba)) e.op_rgb = static_cast<uint32_t>(PipeEnvOp::kDot3Rgb);
+        }
+    };
     g_rig.open = [] { open_rig(); };
     g_rig.finish = [] {
         N::nv1_wait_idle(dev());
@@ -339,134 +358,6 @@ void test_notes() {
     check(!dev()->draw_tris(dev(), *st, tri.b) && dev()->pipe_reason, "a 32-bit target is declined");
 }
 
-// --- pictures against the software pipe ---
-
-// Whether a card pixel is one of the software's 3x3 around it: edges of patches and snapped solid triangles may move by a pixel
-bool near(const std::vector<uint32_t>& hw, const std::vector<uint32_t>& sw, uint32_t i, uint32_t tol) {
-    const int x = static_cast<int>(i % kW), y = static_cast<int>(i / kW);
-    for (int dy = -1; dy <= 1; ++dy)
-        for (int dx = -1; dx <= 1; ++dx) {
-            const int u = x + dx, v = y + dy;
-            if (u < 0 || v < 0 || u >= static_cast<int>(kW) || v >= static_cast<int>(kH)) continue;
-            if (distance(PipeFmt::kB5G5R5A1Unorm, hw[i], sw[static_cast<size_t>(v) * kW + static_cast<size_t>(u)]) <= tol) return true;
-        }
-    return false;
-}
-
-void test_scenes(uint32_t rounds) {
-    open_rig();
-    std::vector<P::Texture> tex;
-    auto add = [&](PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt f, uint32_t levels) {
-        if (supported(target, w, h, f, levels)) tex.push_back(make_texture(target, w, h, f, levels, g_rig.tex_at + static_cast<uint32_t>(tex.size()) * kTexRoom));
-    };
-    add(PipeTexTarget::k2D, 64, 64, PipeFmt::kB8G8R8A8Unorm, 7), add(PipeTexTarget::k2D, 128, 32, PipeFmt::kB5G6R5Unorm, 8);
-    add(PipeTexTarget::k2D, 32, 64, PipeFmt::kB4G4R4A4Unorm, 7), add(PipeTexTarget::k2D, 16, 16, PipeFmt::kB5G5R5A1Unorm, 5);
-    add(PipeTexTarget::kRect, 75, 51, PipeFmt::kB8G8R8A8Unorm, 1), add(PipeTexTarget::kRect, 64, 33, PipeFmt::kB5G6R5Unorm, 1);
-    add(PipeTexTarget::k1D, 64, 1, PipeFmt::kB8G8R8A8Unorm, 7), add(PipeTexTarget::k2D, 45, 70, PipeFmt::kB8G8R8A8Unorm, 7);
-    add(PipeTexTarget::k2D, 33, 18, PipeFmt::kB5G6R5Unorm, 6);
-    check(tex.size() == 9, "textures: %u", static_cast<uint32_t>(tex.size()));
-    Totals t;
-    uint32_t worst_scene = 0;
-    auto f = std::make_unique<P::Fixed>();
-    for (uint32_t round = 0; round < rounds; ++round) {
-        g_where = "NV1, scene " + std::to_string(round);
-        std::unique_ptr<P::State> st(new_state(*f));
-        *f = {};
-        st->ncolor = 1, st->color[0] = window(PipeFmt::kB5G5R5A1Unorm, kColorAt);
-        P::Clear c;
-        c.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
-        rand4(c.color, 0, 1);
-        bool ok = clear_both(*st, c);
-        if (one_in(3)) {
-            c.mask &= ~abi::kPipeClearNoMasks, c.color[0] = frnd(0, 1);
-            st->scissor_en = true, st->scissor = {rnd(kW - 20), rnd(kH - 20), 20 + rnd(200), 20 + rnd(150)};
-            st->blend[0].color_mask = static_cast<uint8_t>(rnd(16));
-            ok &= clear_both(*st, c);
-            st->blend[0].color_mask = 15, st->scissor_en = false;
-        }
-        const uint32_t units = one_in(3) ? 0 : 1 + rnd(3);
-        double scale = 1;
-        for (uint32_t u = 0; u < N::kUnits; ++u) {
-            if (!(units >> u & 1)) continue;
-            f->unit[u].flags = abi::kPipeEnvEnable;
-            classic_env(f->unit[u].env, static_cast<Classic>(rnd(kClassics)), units);
-            abi::PipeTexEnv& e = f->unit[u].env;
-            scale *= e.op_rgb >= 6 ? 4 : 1 << std::max(e.shift_rgb, e.shift_a);
-            P::TexBinding& b = st->tex[1][u];
-            b.tex = tex[rnd(static_cast<uint32_t>(tex.size()))];
-            random_sampler(b.samp, b.tex);
-        }
-        if (rnd(2)) f->fog = abi::PipeFog::kLinear, rand_reg(f->fog_color);
-        if (rnd(2)) f->frag_flags = abi::kPipeFragColorSum;
-        if (one_in(3)) f->alpha_func = static_cast<PipeCompare>(rnd(8));
-        const uint32_t ref = f->alpha_func == PipeCompare::kEqual || f->alpha_func == PipeCompare::kNotEqual ? rnd(2) * 255 : rnd(256);
-        f->alpha_ref = static_cast<float>(ref) / 255;
-        P::Blend& b = st->blend[0];
-        const bool logic = !units && one_in(4) && f->fog == abi::PipeFog::kOff;
-        if (logic) {
-            b.logic = true, b.logic_op = static_cast<abi::PipeLogicOp>(rnd(16));
-        } else if (rnd(2)) {
-            using F = abi::PipeBlendFactor;
-            static constexpr F kPairs[][2] = {{F::kSrcAlpha, F::kOneMinusSrcAlpha}, {F::kConstAlpha, F::kOneMinusConstAlpha}, {F::kOne, F::kZero}, {F::kZero, F::kOne}};
-            const uint32_t k = rnd(4);
-            b.enable = true, b.src_rgb = b.src_a = kPairs[k][0], b.dst_rgb = b.dst_a = kPairs[k][1];
-            rand_reg(st->blend_color);
-            // betas come from the control points: the source alpha is that of the vertices
-            if (k == 0)
-                for (uint32_t u = 0; u < N::kUnits; ++u) {
-                    abi::PipeTexEnv& e = f->unit[u].env;
-                    e.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace), e.src_a[0] = static_cast<uint32_t>(PipeEnvSrc::kPrevious), e.operand_a[0] = 2, e.shift_a = 0;
-                    if (e.op_rgb == static_cast<uint32_t>(PipeEnvOp::kDot3Rgba)) e.op_rgb = static_cast<uint32_t>(PipeEnvOp::kDot3Rgb);
-                }
-        }
-        if (one_in(4)) b.color_mask = static_cast<uint8_t>(rnd(16));
-        if (one_in(3)) st->scissor_en = true, st->scissor = {rnd(kW), rnd(kH), 1 + rnd(kW), 1 + rnd(kH)};
-        Triangles tri;
-        const bool sum = f->frag_flags & abi::kPipeFragColorSum;
-        random_triangles(tri, one_in(6) ? 200 : 1 + rnd(12), units, *st, logic, sum, one_in(3));
-        tri.b.fill = rnd(2);
-        const std::vector<uint32_t> before = pixels(st->color[0], false);
-        g_notes.clear();
-        ok &= dev()->draw_tris(dev(), *st, tri.b);
-        check(ok, "%s: draw: %s", g_where.c_str(), dev()->pipe_reason ? dev()->pipe_reason : "");
-        for (const std::string& n : g_notes) check(false, "%s: %s reported missing", g_where.c_str(), n.c_str());
-        if (f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) { // thresholds between two steps of 8 bits
-            if (f->alpha_func == PipeCompare::kEqual) f->alpha_func = ref ? PipeCompare::kGreaterEqual : PipeCompare::kLessEqual;
-            if (f->alpha_func == PipeCompare::kNotEqual) f->alpha_func = ref ? PipeCompare::kLess : PipeCompare::kGreater;
-            const bool below = f->alpha_func == PipeCompare::kLess || f->alpha_func == PipeCompare::kGreaterEqual;
-            f->alpha_ref = (static_cast<float>(ref) + (below ? -0.5f : 0.5f)) / 255;
-        }
-        on_reference(*st, nullptr, &tri.b);
-        g_rig.finish();
-        const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
-        uint64_t differ = 0, drawn = 0;
-        uint32_t worst = 0, at = 0;
-        const uint32_t tol = static_cast<uint32_t>(18 * (logic ? 1 : scale) + (units ? 16 : 8)) * (b.enable ? 2 : 1);
-        for (uint32_t i = 0; i < kW * kH; ++i) {
-            drawn += sw[i] != before[i];
-            const uint32_t d = distance(PipeFmt::kB5G5R5A1Unorm, hw[i], sw[i]);
-            if (d > tol && !near(hw, sw, i, tol)) ++differ, worst = std::max(worst, d), at = i;
-        }
-        ++t.scenes, t.drawn += drawn, t.differ += differ;
-        worst_scene = std::max(worst_scene, static_cast<uint32_t>(differ * 1000 / std::max<uint64_t>(drawn, 1)));
-        if (!check(differ <= 12 + drawn / 200, "%s: %lu of %lu pixels differ, by up to %u (%u, %u), tolerance %u", g_where.c_str(), static_cast<unsigned long>(differ),
-                   static_cast<unsigned long>(drawn), worst, at % kW, at / kW, tol) && g_fail < 12) {
-            printf("  card %04x software %04x; units %u fog %u sum %u alpha %u blend %d %u %u logic %d %u mask %x scissor %d tris %u\n", hw[at], sw[at], units,
-                   static_cast<uint32_t>(f->fog), f->frag_flags, static_cast<uint32_t>(f->alpha_func), b.enable, static_cast<uint32_t>(b.src_rgb), static_cast<uint32_t>(b.dst_rgb), b.logic,
-                   static_cast<uint32_t>(b.logic_op), b.color_mask, st->scissor_en, tri.b.verts / 3);
-            for (uint32_t u = 0; u < N::kUnits; ++u)
-                if (units >> u & 1) {
-                    const P::TexBinding& q = st->tex[1][u];
-                    printf("  unit %u: target %u %ux%u format %u min %u mag %u mip %u wrap %u %u env %u/%u\n", u, static_cast<uint32_t>(q.tex.target), q.tex.width, q.tex.height,
-                           static_cast<uint32_t>(q.tex.fmt), static_cast<uint32_t>(q.samp.min), static_cast<uint32_t>(q.samp.mag), static_cast<uint32_t>(q.samp.mip),
-                           static_cast<uint32_t>(q.samp.wrap[0]), static_cast<uint32_t>(q.samp.wrap[1]), f->unit[u].env.op_rgb, f->unit[u].env.op_a);
-                }
-        }
-    }
-    printf("%-18s %lu scenes, %lu pixels drawn, %lu differ (worst scene %u/1000); %s\n", "NV1", static_cast<unsigned long>(t.scenes), static_cast<unsigned long>(t.drawn),
-           static_cast<unsigned long>(t.differ), worst_scene, g_rig.counts().c_str());
-}
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -475,7 +366,7 @@ int main(int argc, char** argv) {
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     test_probe(), test_display(), test_fifo(), test_2d_nv1(rounds), test_notes();
     open_rig(), test_env(std::max(rounds / 30, 2u));
-    test_scenes(rounds);
+    test_pictures(rounds);
     printf("NV1 TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);
