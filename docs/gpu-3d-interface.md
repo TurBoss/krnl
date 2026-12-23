@@ -3,7 +3,8 @@
 Status: the steps at the end say what is done.
 
 All 3D goes through the pipe commands (`GpuCmdOp::kPipe*`, 0x0200 and up). The triangle commands of the first drivers
-(`k3d*`, `kTexUpload*`, `kTexCopy`, `kTexGenMips`, 0x0100 to 0x0115) and their hooks in `fb_drv.h` go away.
+(`k3d*`, `kTexUpload*`, `kTexCopy`, `kTexGenMips`) and their hooks in `fb_drv.h` are removed; their numbers 0x0100 to
+0x0115 stay unused.
 
 ```
 libGL, Vulkan --> pipe commands --> gpu-srv --> cards with shaders:    driver
@@ -373,11 +374,11 @@ coordinates from 8 on. Cards with shaders never see this state, libGL generates 
 |---|---|---|
 | cards with shaders, displays without a GPU | generated shaders, or the program of the client | pipe |
 | fixed-function cards with the pipe | fixed-function state (`gl/gl_fixed.cc`) and the buffers | pipe |
-| cards with the triangle commands only | vertex work in libGL, triangle commands | plain buffers, and a copy for the pipe |
 
-`old_3d()` tells the last row, `hw_fixed()` the one before, `has_glsl()` whether there are shaders. Displays without
-a GPU (`sw_display()`) use the software pipe with Z24S8 because it is correct: `glsuite` passes 110 of 110 tests there, with the triangle commands
-it failed 13, and `gltest` 29 of 29, where 4 failed. It is slower for simple scenes:
+`hw_fixed()` tells the last row, `has_glsl()` whether there are shaders. A context needs the pipe; libGL has no other
+path. Displays without a GPU (`sw_display()`) use the software pipe with Z24S8 because it is correct: `glsuite` passed
+110 of 110 tests there, with the removed triangle commands it failed 13, and `gltest` 29 of 29, where 4 failed. It was
+slower for simple scenes:
 
 | QEMU with KVM, 1280x800, three runs each | triangle commands | software pipe |
 |---|---|---|
@@ -385,8 +386,8 @@ it failed 13, and `gltest` 29 of 29, where 4 failed. It is slower for simple sce
 | glgears --stress 4 | 297 to 305 fps | 201 to 207 fps (112 before) |
 | gldemo 200, GLSL in both cases | | 0.8 s (1.5 s before) |
 
-The two do not draw the same: the triangle commands have 16 bits of depth, no stencil, colours without perspective and
-texture coordinates that are exact every 16 pixels only.
+The triangle commands had 16 bits of depth, no stencil, colours without perspective and texture coordinates that were
+exact every 16 pixels only.
 
 On fixed-function cards:
 
@@ -460,8 +461,7 @@ two (`kPipeFixedRect` allows texture rectangles only), levels of cube maps, sepa
 back faces.
 
 Depth buffers of the R100 and RV200 are always tiled. The driver says so with `pipe_zs_size`, clears them with a
-rectangle of the 3D engine, and gpu-srv reads them for a client through `pipe_tex_read`. The triangle commands take them
-for linear, which is only right on the RV100 and for whole clears.
+rectangle of the 3D engine, and gpu-srv reads them for a client through `pipe_tex_read`.
 
 Tested on a model of the card only. Not certain are: coordinates far outside of the target, the corners of pixels (Mesa's
 offset of 1/8), the address of a tiled pixel seen by the CPU, the bit order of the polygon stipple, the layout of DXT
@@ -484,9 +484,6 @@ Tested on a model of the chips only, for the layouts of the i915 and the i945. N
 linear on the screen, the row order of the stipple, linear depth buffers (Mesa tiles them), targets at any level of a
 texture, 3D textures less than four texels wide and compressed cube maps less than four texels wide on the i915, overlapping
 2D copies, anisotropic filters, and where magnification ends with different filters.
-
-The triangle commands of this driver have wrong encodings in many places (vertex format, stencil, scissor, samplers, shader
-instructions). They are not corrected, as step 5 removes them.
 
 ## Reusing vertex and index data
 
@@ -536,10 +533,11 @@ The sizes are estimates from nv-tesla and amd-gcn (compilers of 2700 and 3300 li
 
 1. [x] State commands, caps, T&L layer with host tests against the software pipe
 2. [x] matrox-mga, without the old hooks
-3. [x] libGL sends the fixed-function state. Its CPU vertex path and the second copy of textures are left for the devices
-   of steps 4 and 5, see the table in libGL above
+3. [x] libGL sends the fixed-function state
 4. [ ] The other drivers: ati-radeon and intel-i915 done, host-tested only; amd-r300, amd-r600 and intel-i965 need a compiler
-5. [ ] tri3d uses OpenGL; old commands, hooks and their handling in gpu-srv and the pipe drivers are removed
+5. [x] tri3d uses OpenGL; old commands, hooks and their handling in gpu-srv and the pipe drivers are removed, with the
+   CPU vertex path and the plain texture buffers of libGL. amd-r300, amd-r600 and intel-i965 draw 2D only until step 4,
+   GL runs on the software pipe there
 
 Before and after: Quake timedemo on every card at hand, gltest, glsuite.
 

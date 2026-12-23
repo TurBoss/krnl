@@ -223,8 +223,7 @@ the CPU into a 2048-entry table; TIC_FLUSH/TSC_FLUSH and TEX_CACHE_CTL 0x20 prec
 (VP 0, GP 1, FP 2): BIND_TIC(s) 0x1448+8s = `id<<9 | unit<<1 | 1`, BIND_TSC(s) 0x1444+8s =
 `id<<12 | unit<<4 | 1` (R3:727-730, T:242-420).
 
-Mipmapped fixed-function textures (`k3dStateTexMipmap` / `kDualTex1Mipmap` with the levels of `hw_set_tex_meta`)
-sample a block-linear copy of the whole chain (`TexMip`), built by 2D blits from the pitch levels and rebuilt when
+Mipmapped textures sample a block-linear copy of the whole chain (`TexMip`), built by 2D blits from the pitch levels and rebuilt when
 a source level changes (`pad_dirty`). Every level uses GOB height 1 (tile mode 0): level l starts at
 the sum of `align(w_l * bpp, 64) * align(h_l, 4)` over the levels before it (Mesa nv50_miptree_init_layout_tiled
 with tile mode 0 on every level). Levels whose pitch is not a multiple of 64 bytes or whose base is not 256-byte
@@ -243,10 +242,6 @@ TSC word 1 selects MIP_FILTER_NEAREST (`2 << 6`), matching the other fixed-funct
 MEASURED on the G86: Quake `gl_linear_mipmap_nearest` and `gl_linear_mipmap_linear` render correctly (chains of up
 to 10 levels), timedemo 150.7 fps against 152.5 fps without mipmaps. UNVERIFIED: that the sampler keeps tile
 mode 0 for every level when the TIC gives tile mode 0 for level 0 (Mesa only ever sets the largest fitting mode).
-
-`hw_tex_downsample` blits 2:1 only when both pitches are multiples of 64 bytes and both bases are 256-byte
-aligned; smaller levels are box-filtered by gpu-srv on the CPU (MEASURED: a 32x32 chain's 8x8 level read black
-when blitted with a 32-byte pitch).
 
 ## 8. Uploads
 
@@ -304,12 +299,6 @@ Part S below.
   Quake timedemo 67.7 to 109 fps. UNVERIFIED: the picture was not inspected on the monitor in this
   session; the flip waits on the CPU instead of being ordered on the GPU (a semaphore-gated base channel flip
   would remove the stall).
-- Texture copies (`hw_tex_copy`, one 2D blit per row so GL row order needs no negative step) convert BGRA8
-  to B5G6R5 or BGR5_A1 in the 2D engine (Mesa NV50_ENG2D_SUPPORTED_FORMATS); ARGB4444 is not a 2D format and
-  stays in software. Mip levels (`hw_tex_downsample`) are 2:1 bilinear blits with centre origin, which
-  average each 2x2 block. The TIC is TWO_D_NO_MIPMAP, so the hardware samples level 0 only.
-- 16-bit texel uploads use SIFC with R16_UNORM (0xee) on both sides, two texels per word with the first in
-  bits 15:0; odd widths go one row per transfer.
 - Compression (ZETA_COMP_ENABLE, storage type 0x128) and ZCULL are not used.
 - Raw copies of 16-byte texels to or from native 3D slices (glCopyImageSubData uses RGBA32_UINT views) run
   on M2MF in tiled mode, as Mesa `nv50_resource_copy_region` does. Slice to slice copies go through the
@@ -328,12 +317,8 @@ Part S below.
 ### 11.1 Narrow pitch surfaces (measured on G86)
 
 The 2D engine writes only the first row of a SIFC transfer into a pitch surface whose pitch is below 64 bytes;
-the other rows stay unchanged. `sifc_rect`/`sifc_rect16` send such uploads one row at a time into a one-row
-surface (pitch 262144) at the 256-byte boundary below the row, with the rest as the x offset. Linear TICs need a
-64-byte pitch and a 256-byte aligned base (Mesa `nv50_miptree_init_layout_linear`), so fixed-function
-textures that miss either sample a padded copy (`TexPad`, `tex_pad`). The copy is made row by row the same way,
-kept until `pad_dirty` sees a write to the range (uploads, 2D, resolves, direct pitch draws), and evicted before
-colour copies when VRAM runs short.
+the other rows stay unchanged. Linear TICs need a 64-byte pitch and a 256-byte aligned base (Mesa
+`nv50_miptree_init_layout_linear`). A 2:1 blit of a 32x32 chain's 8x8 level read black with a 32-byte pitch.
 
 ## 12. Programmable tier (`pipe.cc`)
 
@@ -408,17 +393,14 @@ per draw:
 `pipe_write` writes through BAR1 when no queued pipe draw reads the range, no SIFC write to it is pending and
 no active copy covers it; otherwise SIFC R8 (Mesa nv50_sifc_linear_u8) orders it after the queued work.
 MEASURED: with SIFC only, libGL's per-upload GLSL texture mirror moved 113 MB through the push buffer during
-a Quake timedemo (83.5 fps against 108.9 fps); with the BAR1 path 105.9 fps. Fixed-function draws are not
-tracked as readers: they read their own texture BOs, not pipe BOs.
-`pipe_leave` restores the fixed-function defaults before an accel3d draw follows pipe work.
+a Quake timedemo (83.5 fps against 108.9 fps); with the BAR1 path 105.9 fps.
 
 MEASURED on the G86: `glsuite` 54/65 (main: 48/64; the 11 remaining failures are fixed-function texture
 and clip cases that fail on main too), `vksuite` 22/22 (main: 5/22), gldemo, vkdemo and `glgears --verify`
 without errors. MEASURED: glsuite 65/65 and vksuite 22/22 with every pipe draw on the GPU (`pipe_hw=33
 pipe_sw=0` in /dev/fb0/ctl; before the block-linear copies, 2x2 and 8x8 BGRA8 textures sent 6 draws to
 software). UNVERIFIED: multiple render targets, point sprites, non-2D textures, 16-bit
-render targets and Z16 stay in software; GPU writes by fixed-function draws into pipe BOs are not ordered
-against BAR1 writes.
+render targets and Z16 stay in software.
 
 Vulkan 1.0 limits (`pipe_caps`, libvk `vk_device.cc`):
 - Compute storage buffers (dense from g[0]) and storage images share the 14 free g[] slots: caps report 7 + 7, so

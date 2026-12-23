@@ -523,7 +523,6 @@ GPU memory corruption equals physical memory access.
   Matrox WARP = `i965:172`); failed probes do not free DMA.
 - Standalone `virtio-gpu/main.cc` is a stub that resets the device and reports `hw=1`.
 - TGSI register index unbounded in `common/gpu_util.h:163-166`.
-- `kTexUpload` command limited to 65529 texels by the u16 `words` field.
 - Quake on nv-tesla (2026-12-15): fixed the per-frame CPU readback of warp textures. libGL now sends
   `glCopyTexSubImage2D` (level 0) as `kTexCopy` and `glGenerateMipmap`/GL_GENERATE_MIPMAP as `kTexGenMips`;
   the GLSL pipe copy of such textures refreshes lazily when a program samples it. Clipped triangles go
@@ -570,13 +569,10 @@ GPU memory corruption equals physical memory access.
 - `gpu::core::GpuDriverOps`, `caps.h`, `variant_cache.h`, `PipelineDesc`/`DirtyMask`
   are unused; the real interface is the 40-hook `FbDev` table shaped after the
   Matrox G400 (fixed-function flag bits in the ABI).
-- All vertex processing runs on the client CPU, even on VirGL; the command
-  stream carries clipped screen-space 16.16 vertices, so DESIGN §3 tier 2/3 is
-  unreachable. Every request is write + read (two IPCs); CS submit is synchronous.
+- Every request is write + read (two IPCs); CS submit is synchronous.
 - Duplication: i915/i965 (ring, I2C, blitter, cursor, modes, already drifted),
   ati-radeon/r300 (DDC, CRTC/PPLL, 2D, CP reset), r300-R500/r600 (AVIVO mode set),
-  r600/GCN (VRAM layout, probe, alloc_vb, state maps), vk_core/gl_ctx (drm calls,
-  batcher), gpu-srv `SwRasterState` built inline 4x despite `make_sw_rs`.
+  r600/GCN (VRAM layout, probe, alloc_vb, state maps), vk_core/gl_ctx (drm calls).
 - DESIGN.md stale: `fb-srv`, missing r300/r600/GCN/i915/i965, nonexistent
   `parse_glsl.cc`/`vram_alloc.h`/`cmd_ring.h`, virtio resource ids, EDID
   preferred-mode claim, GL 1.5 / 64 VBO / 512 KiB numbers.

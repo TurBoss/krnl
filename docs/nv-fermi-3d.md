@@ -215,8 +215,7 @@ Fermi compute repeats the same TLS on the compute object (`NVC0_CP(TEMP_ADDRESS_
   CB_SIZE/CB_BIND, and its TIC/TSC through BIND_TIC/BIND_TSC with TIC/TSC_FLUSH after new entries;
 - launches as `nvc0_launch_grid`; indirect counts are read by the CPU after a fence, as Mesa's macro is not used;
 - ends with WAIT_FOR_IDLE (0x0110 on subc 1, cl90c0.h);
-- then drops the 3D constant buffer shadows and makes the fixed-function draws rebind theirs (`pipe_leave`), because of
-  the aliasing.
+- then drops the 3D constant buffer shadows (`pipe_leave`), because of the aliasing.
 kCsInvocations is counted by the CPU, as Mesa does. **UNVERIFIED on hardware:** whether our GR context accepts 0x90C0,
 the FLUSH bit meanings (Mesa names only CODE, GLOBAL and CB), and whether WAIT_FOR_IDLE on the COMPUTE object drains
 launches before later 3D work.
@@ -1684,77 +1683,8 @@ FP (`sph_fp`, P:438 `nvc0_fp_gen_header`):
 
 ## S.3 Built-in program conventions
 
-Vertex buffer (converted by the driver from every ABI vertex type). It is the same 32/40-byte layout as
-`GpuWarpVtx1F`/`GpuWarpVtx2F`:
-
-| VERTEX_ATTRIB_FORMAT idx | content | type |
-|---|---|---|
-| 0 `kAttrPos` | x_screen, y_screen, z (0..1), rhw | 4 x f32 |
-| 1 `kAttrColor0` | diffuse 0xAARRGGBB | 4 x u8 UNORM with BGRA swizzle |
-| 2 `kAttrColor1` | specular 0xAARRGGBB | 4 x u8 UNORM with BGRA swizzle |
-| 3 `kAttrTex0` | u0, v0 | 2 x f32 |
-| 4 `kAttrTex1` | u1, v1 | 2 x f32 |
-
-Driver conversion: 16.16 values (u, v, q) are divided by 65536. rhw = q, or 1.0 if q == 0 (same as
-`amd-r600/driver.cc` `r600_hw_draw_tex_tris`). z16 is divided by 65535. ABI 0x00RRGGBB colors without alpha must
-be ORed with 0xFF000000.
-
-VP (`nvf_build_vp`): `w = rcp(rhw)`, `clip.xyz = (pos.xyz * c0[0x00] + c0[0x10]) * w`, `clip.w = w`. It then copies
-color0 to generic 0, color1 to generic 1, tex0 to generic 2 and tex1 to generic 3.
-The viewport transform (VIEWPORT_TRANSFORM_EN = 1, Part A §3.1) divides by w and maps NDC to the window. The driver
-chooses scale/offset so that `ndc = pos * scale + offset` inverts the viewport. Recommended values for a W x H target:
-- VIEWPORT_SCALE = (W/2, H/2, 1) and VIEWPORT_TRANSLATE = (W/2, H/2, 0), with DEPTH_RANGE 0..1.
-- SCREEN_Y_CONTROL = 0, which keeps the init default of window origin upper-left with no flip (Part A §3.4).
-- c0 scale = (2/W, 2/H, 1) and offset = (-1, -1, 0).
-
-The viewport is then a plain linear map in window space: y = 0 is the top row, the same as the ABI screen
-coordinates. That Y direction is **UNVERIFIED** on hardware (Part A §3.1); if the image is flipped, negate scale.y
-and offset.y.
-
-z_win = z, with z in [0, 1] inside the clip volume because 0 <= z*w <= w. VIEW_VOLUME_CLIP_CTRL = 0x2 has no XY
-frustum clip (Part A §3.4), and the client has already clipped to the screen.
-Pixel centres: PIXEL_CENTER_INTEGER = 0 gives GL half-integer centres (Part A §4). The driver adds no offset;
-integer ABI coordinates are pixel corners, the same as in GL.
-
-Perspective correctness: the hardware interpolates varying/w. The FP gets `w = rcp(ipa.linear a[0x7c])`, which is
-Mesa's FP prologue (`codegen/nv50_ir_from_nir.cpp:1516-1518`, `nv50_ir_lowering_nvc0.cpp:2993-3001`). Each
-varying is then read with a perspective IPA multiplied by w. So u, v must be passed **undivided**, and rhw = q
-drives the correction.
-
-FP (`nvf_build_fp`):
-1. Prologue as above, then color0 (generic 0) goes into r0..r3, the output registers (`nvc0_fp_assign_output_slots`
-   P:136).
-2. For each texture t, uv = generic 2+t and `TEX texel_t = tex2d(TIC slot t, TSC slot t)`.
-3. env0 (texel0 with color) and then env1 (texel1 with the previous result):
-   - MODULATE: rgba *= T.
-   - MODULATE2X: rgb = sat(2*rgb*T.rgb) and a *= T.a.
-   - ADD: rgb = sat(rgb + T.rgb) and a *= T.a.
-   - REPLACE: rgba = T.
-   - DECAL: rgb = rgb + T.a*(T.rgb - rgb) and a is kept.
-4. Color sum: rgb = sat(rgb + generic1.rgb).
-5. Fog (linear): f = sat((c0[0x30] - c) * c0[0x34]) and rgb = fog + f*(rgb - fog), with fog = c0[0x20]. The fog
-   coordinate c is the fragment w (`FogSrc::kW`, eye distance for perspective input) or the window z a[0x78]
-   (`FogSrc::kZ`).
-6. Optional shader alpha kill: `FSETP.cmp P0, r3, c0[0x38]; @P0 KIL`. Fermi has a fixed-function alpha test
-   (Part A §4.3), so this is only a fallback.
-
-Constant buffer c0 (256 bytes, bound to stage 0 (VP) and stage 4 (FP) with CB_BIND index 0):
-
-| Offset | Content |
-|---|---|
-| 0x00 | vec4 VP scale (x, y, z, -) |
-| 0x10 | vec4 VP offset |
-| 0x20 | vec4 fog color (r, g, b, -) as float 0..1 |
-| 0x30 | fog end |
-| 0x34 | 1 / (fog end - fog start) |
-| 0x38 | alpha kill reference (0..1) |
-
-The ABI `k3dSetFog` only carries enable + rgb, so the driver must pick start/end. For example, use the start/end
-convention the other drivers use for z or w. That choice is not fixed by the ABI.
-
-Code size: VP <= 21 instructions, and the largest FP (2 tex, color sum, fog, kill) is 40 instructions. With the
-20-word SPH, `kMaxProgramWords` (212) is enough. GPR counts: VP 16, largest FP 25, minimum 4
-(P:681 `MAX2(4, maxGPR + 1)`).
+The built-in vertex and fragment programs of the removed triangle commands (`nvf_build_vp`, `nvf_build_fp`) are gone;
+all programs come from the pipe's shader compiler.
 
 ## S.4 Upload and binding (3D class, subchannel 0)
 
