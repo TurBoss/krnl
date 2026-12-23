@@ -319,6 +319,8 @@ void test_pm2_alpha(uint32_t rounds) {
             f->unit[0].flags = abi::kPipeEnvEnable;
             classic_env(f->unit[0].env, rnd(2) ? kModulateEnv : kReplaceEnv, 1);
             st->tex[1][0].tex = tex[rnd(2)], st->tex[1][0].samp.mip = abi::PipeMipFilter::kNone;
+            // the filter of the primitive's level of detail (Mesa pm2SelectTexLevel), not per pixel: one for both
+            st->tex[1][0].samp.min = st->tex[1][0].samp.mag;
         }
         using F = abi::PipeBlendFactor;
         static constexpr F kPairs[3][2] = {{F::kSrcAlpha, F::kOneMinusSrcAlpha}, {F::kOne, F::kOneMinusSrcAlpha}, {F::kZero, F::kOne}};
@@ -353,11 +355,19 @@ void test_pm2_alpha(uint32_t rounds) {
             f->alpha_ref = (static_cast<float>(ref) + (below ? -0.5f : 0.5f)) / 255;
         }
         g_rig.finish();
-        on_reference(*st, nullptr, &tri.b);
+        // the chroma test sees the filtered texel alpha in 8 bits: modulated, half a step of it is up to va / 255 of
+        // half a step of the fragment alpha
+        uint32_t va_max = 0;
+        for (uint32_t i = 0; i < tri.b.verts; ++i) va_max = std::max(va_max, tri.b.vertex(i).argb >> 24);
+        const bool filtered = textured && st->tex[1][0].samp.mag == abi::PipeFilter::kLinear && f->unit[0].env.op_a == static_cast<uint32_t>(PipeEnvOp::kModulate);
+        const auto reference = [&] { on_reference(*st, nullptr, &tri.b); };
+        const std::vector<bool> undecided = undecided_alpha(*st, *f, filtered ? 0.5f * static_cast<float>(va_max) / (255.0f * 255.0f) : 0.0f, reference);
+        reference();
         const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
         uint32_t differ = 0, at = 0;
         for (size_t i = 0; i < hw.size(); ++i)
-            if (distance(st->color[0].fmt, hw[i], sw[i]) > (st->color[0].fmt == PipeFmt::kB5G6R5Unorm ? 20u : 6u)) ++differ, at = static_cast<uint32_t>(i);
+            if ((undecided.empty() || !undecided[i]) && distance(st->color[0].fmt, hw[i], sw[i]) > (st->color[0].fmt == PipeFmt::kB5G6R5Unorm ? 20u : 6u))
+                ++differ, at = static_cast<uint32_t>(i);
         if (differ) printf("  card %08x software %08x at %u, %u; ref %u\n", hw[at], sw[at], at % kW, at / kW, ref);
         // texel alpha filtered linearly near the threshold, at edges
         bad_scenes += !check(differ <= 8 + hw.size() / 2000, "%s: %u pixels differ (blend %u, alpha %u, textured %d)", g_where.c_str(), differ, pair,

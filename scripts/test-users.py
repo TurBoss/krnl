@@ -169,8 +169,24 @@ def test_files(g):
         g.check(f"chown bob:audio {d}/m && stat {d}/m", True, "1001")
         g.user("ann", f"cat {d}/m", False)
         g.user("bob", f"cat {d}/m", True, "a")
-    g.user("bob", "ln -s /var/tmp/m /var/tmp/l && readlink /var/tmp/l", True, "/var/tmp/m")
-    g.user("bob", "ln -s /tmp/m /tmp/l 2>&1", False, "not permitted") # tmpfs has no links
+    # Symbolic links, on disk and in memory
+    for d in ("/var/tmp", "/tmp"):
+        g.user("ann", f"mkdir {d}/links && echo text > {d}/links/f", True)
+        g.user("ann", f"chmod 700 {d}/links && ln -s links/f {d}/in && ln -s {d}/links {d}/all", True)
+        g.user("ann", f"cat {d}/in && readlink {d}/all", True, f"{d}/links")
+        g.user("ann", f"cat {d}/all/f", True, "text")
+        g.user("ann", f"echo more >> {d}/in && cat {d}/links/f", True, "more")
+        g.user("ann", f"stat {d}/in", True, "ymbolic link")
+        g.user("ann", f"stat -L {d}/in", True, "egular file")
+        g.user("bob", f"cat {d}/in", False)
+        g.user("bob", f"rm {d}/in", False)
+        g.user("bob", f"readlink {d}/links", False)
+        g.user("bob", f"ln -s x {d}/in", False)
+        g.user("bob", f"ln -s loop {d}/loop; cat {d}/loop", False)
+        g.user("bob", f"mv {d}/loop {d}/round && readlink {d}/round && rm {d}/round", True, "loop")
+        g.user("ann", f"ln -s made {d}/gone; echo x > {d}/gone && cat {d}/made", True, "x")
+        g.user("ann", f"rm -r {d}/all && cat {d}/links/f", True, "text")
+        g.user("ann", f"rm {d}/in && cat {d}/links/f", True, "text")
     # Devices and the system
     g.user("ann", "usertest /var/tmp/drop /etc/motd", True, "usertest: OK")
     g.user("ann", "cat /dev/blk0", False)

@@ -27,13 +27,13 @@ constexpr uint32_t kMaxPacket = 262144; // also accept files made with a larger 
 volatile sig_atomic_t stopped = 0;
 void stop(int) { stopped = 1; }
 
-bool number(const char* s, unsigned max, unsigned& result) {
+template <typename T> bool number(const char* s, unsigned long max, T& result) {
     if (*s < '0' || *s > '9') return false;
     char* end;
     errno = 0;
     const unsigned long value = strtoul(s, &end, 10);
     if (errno || *end || value > max) return false;
-    result = static_cast<unsigned>(value);
+    result = static_cast<T>(value);
     return true;
 }
 
