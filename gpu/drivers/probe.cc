@@ -405,7 +405,8 @@ FbDev* probe_display(abi::IoRing& ring) {
         return d;
     }
 
-    // 0b. Platform-discovered native display engines (BCM2711 VC4 Mailbox/HDMI, Allwinner D1 DE2, Rockchip VOPB, Sun FFB/AFB).
+    // 0b. Platform-discovered native display engines (BCM2711 VC4 Mailbox/HDMI, Allwinner D1 DE2, Rockchip VOPB, Sun FFB/AFB,
+    // NVIDIA Tegra DC/HDMI).
     {
         FbDev* plat = nullptr;
         usr::for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& dev) {
@@ -419,6 +420,7 @@ FbDev* probe_display(abi::IoRing& ring) {
             else if (dev.kind == abi::kPlatformX68kFb) plat = probe_x68k_fb(ring, dev);
             else if (dev.kind == abi::kPlatformSgiOdyssey) plat = probe_sgi_vpro(ring, dev);
             else if (dev.kind == abi::kPlatformSgiImpact) plat = probe_sgi_impact(ring, dev);
+            else if (dev.kind == abi::kPlatformTegra) plat = probe_nvidia_tegra(ring, dev);
             return plat == nullptr;
         });
         if (plat) {

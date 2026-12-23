@@ -22,6 +22,8 @@ struct Driver {
     uint32_t iova(uint64_t vram_off) const { return vram.iova + static_cast<uint32_t>(vram_off); }
     uint8_t* cpu(uint64_t vram_off) const { return vram.cpu + vram_off; }
     bool gr3d_on = false; // 3D partition powered, clocks and resets set
+    // Set by the 3D part: the buffer at vram_off is in the 16x16 tiled layout (render targets), with its pitch
+    bool (*scanout_layout)(uint64_t vram_off, bool& tiled, uint32_t& pitch) = nullptr;
 };
 extern Driver g_drv;
 

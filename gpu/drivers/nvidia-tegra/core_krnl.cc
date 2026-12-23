@@ -18,7 +18,7 @@ void log_fail(abi::IoRing& ring, const char* what) { usr::KlogLine(ring).s("[nvi
 
 } // namespace
 
-bool core_init(abi::IoRing& ring, bool t30, uint32_t vram_bytes, Driver& drv) {
+bool core_map(abi::IoRing& ring, bool t30, Driver& drv) {
     abi::PlatformDevInfo host{}, car{}, pmc{}, mc{};
     if (!find_block(ring, "host1x", t30, host) || !find_block(ring, "car", t30, car) ||
         !find_block(ring, "pmc", t30, pmc) || !find_block(ring, t30 ? "mc" : "mc-gart", t30, mc))
@@ -37,6 +37,13 @@ bool core_init(abi::IoRing& ring, bool t30, uint32_t vram_bytes, Driver& drv) {
         delay_us(2);
         rst_assert(d.soc, clk, false);
     }
+    return true;
+}
+
+bool core_start(Driver& drv, uint32_t vram_bytes) {
+    abi::IoRing& ring = *drv.ring;
+    Device& d = drv.dev;
+    const bool t30 = d.soc.t30();
     if (!d.mmu.init(d.soc, krnl_tables(ring))) return log_fail(ring, "SMMU/GART setup failed"), false;
     if (!device_init(d)) return log_fail(ring, "host1x channels failed"), false;
     if (!bo_alloc(d, vram_bytes, drv.vram, 1u << 20)) return log_fail(ring, "video memory allocation failed"), false;
