@@ -172,6 +172,7 @@ bool make_plan(Device& d, Port port, const modes::ModeTiming& t, Plan& pl) {
 
 // DP_TP_CTL goes to idle after training (PRM DisplayPort enable step 10), normal follows apart
 struct HswDpPort : ddi::DpPort<Device> {
+    uint8_t max_preemph(uint8_t vs) const { return port == 2 ? 0 : DpPort::max_preemph(vs); } // DDI C: 0 dB only (vol. 2c p.614)
     void pattern(uint32_t n) const {
         if (n) return ddi::DpPort<Device>::pattern(n);
         d.rmw(ddi::dp_tp_ctl(port), ddi::kTpPatMask, ddi::kTpIdle);

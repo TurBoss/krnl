@@ -322,9 +322,9 @@ A failed mode set falls back to the EDID's preferred timing. The sequence is tha
 - WM0 latency from the new field of `SSKPD` (bits 63:56, else 3:0), cursor up to 63; `WM_LINETIME` (`0x45270`) gets the line
   time and on pipe A the IPS line time. With one other pipe running, the planes wait for 2 of its vertical blanks.
 - Open: backlight PWM (the firmware's is kept), interlaced modes, HDMI 12 bpc and audio, power well 2 is never released,
-  the HSW-X0 `TRANS_DDI_FUNC_CTL` workaround, LPT:H:A stepping (FDI RX power down always programmed), the vol. 2c
-  `DDI_BUF_CTL` note "Only the 0dB selections can be used for DDI C" without project tag (not implemented, not in BDW or i915),
-  hotplug.
+  the HSW-X0 `TRANS_DDI_FUNC_CTL` workaround, LPT:H:A stepping (FDI RX power down always programmed), hotplug.
+- DDI C trains at pre-emphasis 0 only: vol. 2c p.614 `DDI_BUF_CTL` "Only the 0dB selections can be used for DDI C" (no
+  project tag; not in the BDW PRM, i915 does not limit it).
 
 ## 3D on Haswell (`rcs.cc`, `render_state.cc`, `layout.cc`)
 
