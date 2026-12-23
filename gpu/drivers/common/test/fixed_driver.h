@@ -55,7 +55,7 @@ struct Rig {
     uint32_t vertex_color_bits = 0; // of the vertex colours the card interpolates, e.g. of clipped vertices; 0: exact
     uint32_t fog_bits = 0;      // precision of the card's fog factor, half a step of it allowed in fogged pictures; 0: exact
     double env_error = 1e-6;    // largest error of the fragment hook against the GL formulas, e.g. of constants in fewer bits
-    bool border_in_format = false; // the card stores TEXTURE_BORDER_COLOR in the texture's format (GL 4.6 8.14.2), the reference too
+    bool border_in_format = false; // the card keeps the border colour at the precision of the texture's components, the reference too
     // where the windows' depth, the textures and a second surface of copies go, within the memory the card addresses
     uint32_t depth_at = kDepthAt, tex_at = kTexAt, second_at = 12 << 20;
     float subpixel = 8;         // steps of a pixel in vertex positions
@@ -490,10 +490,11 @@ void ref_load(const P::Surface& s, const std::vector<uint8_t>& v) {
     if (!v.empty()) memcpy(g_mem + tight(s).mem.vram, v.data(), v.size());
 }
 
-// The border colour in a unorm texture format of up to 8 bits a component, rounded to the nearest step
-void stored_border(PipeFmt f, float* c) {
+// The border colour at the precision of the unorm components of up to 8 bits that give each output component through
+// the texture's swizzle, rounded to the nearest step
+void stored_border(const P::Texture& t, float* c) {
     uint32_t bits[4] = {8, 8, 8, 8};
-    switch (f) {
+    switch (t.fmt) {
     case PipeFmt::kB5G6R5Unorm: bits[0] = 5, bits[1] = 6, bits[2] = 5, bits[3] = 0; break;
     case PipeFmt::kB5G5R5A1Unorm: bits[0] = bits[1] = bits[2] = 5, bits[3] = 1; break;
     case PipeFmt::kB4G4R4A4Unorm: bits[0] = bits[1] = bits[2] = bits[3] = 4; break;
@@ -503,8 +504,9 @@ void stored_border(PipeFmt f, float* c) {
     default: return;
     }
     for (int k = 0; k < 4; ++k) {
-        if (!bits[k]) continue;
-        const float top = static_cast<float>((1u << bits[k]) - 1);
+        const uint32_t n = t.swizzle[k] <= abi::kPipeSwzA ? bits[t.swizzle[k]] : 0u;
+        if (!n) continue;
+        const float top = static_cast<float>((1u << n) - 1);
         c[k] = static_cast<float>(static_cast<int>(std::clamp(c[k], 0.0f, 1.0f) * top + 0.5f)) / top;
     }
 }
@@ -517,7 +519,7 @@ void on_reference(P::State& st, const P::Clear* c, const fb::tnl::Batch* b) {
     for (uint32_t u = 0; g_rig.border_in_format && u < g_rig.units; ++u) {
         P::Sampler& s = st.tex[1][u].samp;
         border.insert(border.end(), s.border, s.border + 4);
-        stored_border(st.tex[1][u].tex.fmt, s.border);
+        stored_border(st.tex[1][u].tex, s.border);
     }
     if (c) card_clear(nullptr, st, *c);
     if (b) card_draw(nullptr, st, *b);
