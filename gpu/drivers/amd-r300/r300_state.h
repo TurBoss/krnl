@@ -55,6 +55,17 @@ inline uint32_t cb_format(PipeFmt f) {
 }
 inline bool depth_fmt(PipeFmt f) { return f == PipeFmt::kZ16Unorm || f == PipeFmt::kZ24UnormS8Uint; }
 
+// Bytes of a row of the zs layout for rows of pitch bytes: whole tiles of 128 bytes
+inline uint32_t zs_row(uint32_t pitch) { return align_to(pitch, 128u); }
+
+// The words of Z24S8: "24-bit Integer Z, 8 bit Stencil (LSBs)" (r3xx and r5xx ZB_FORMAT), the depth rounded to nearest
+inline uint32_t z24_enc(float z) { return static_cast<uint32_t>(fm::iround(fm::clamp(z, 0.0f, 1.0f) * 16777215.0f)) << 8; }
+inline float z24_dec(uint32_t w) { return static_cast<float>(w >> 8) / 16777215.0f; }
+inline const pipe::DepthCodec kZ24S8Codec{z24_enc, z24_dec, 0xffffff00u, 0u, 8u, true};
+// A Z24S8 word of the card from PipeFmt::kZ24UnormS8Uint (depth in bits 23:0, stencil in 31:24) and back
+inline uint32_t z24s8_to_card(uint32_t v) { return v << 8 | v >> 24; }
+inline uint32_t z24s8_from_card(uint32_t v) { return v >> 8 | v << 24; }
+
 struct Layout {
     PipeFmt fmt;
     uint32_t width, height, levels, faces, depth; // depth: layers of a volume, else 1
@@ -68,7 +79,7 @@ struct Layout {
         : fmt(t.fmt), width(t.width), height(t.height), levels(t.levels ? t.levels : 1u), faces(t.target == PipeTexTarget::kCube ? 6u : 1u),
           depth(t.target == PipeTexTarget::k3D && t.depth ? t.depth : 1u),
           cpp(pipe::fmt_info(t.fmt).bytes), block(pipe::fmt_info(t.fmt).compressed ? 4u : 1u), rv350(rv350_mode),
-          stride(t.target == PipeTexTarget::kRect), zs_pitch(t.driver_zs ? t.pitch : 0u) {
+          stride(t.target == PipeTexTarget::kRect), zs_pitch(t.driver_zs ? zs_row(t.pitch) : 0u) {
         micro = levels == 1u && block == 1u && depth == 1u && (cpp == 2u || cpp == 4u);
     }
 
@@ -107,8 +118,8 @@ struct Layout {
 
 // Bytes the zs layout takes for a window of h rows of pitch bytes, 0: rows of other sizes stay linear
 inline uint64_t zs_bytes(PipeFmt f, uint32_t h, uint32_t pitch) {
-    if (!depth_fmt(f) || !pitch || (pitch & 127u)) return 0;
-    return uint64_t{pitch} * align_to(h, 16u);
+    if (!depth_fmt(f) || !pitch) return 0;
+    return uint64_t{zs_row(pitch)} * align_to(h, 16u);
 }
 
 // --- Draw registers ---

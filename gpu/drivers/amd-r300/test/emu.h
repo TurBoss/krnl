@@ -899,10 +899,10 @@ struct Card {
     uint32_t zpeek(int x, int y) {
         if ((R(0x4f1c) & 4) && R(0x4f20) == zowner) {
             const uint32_t slot = zslot(x, y, zgeom_pitch, zgeom_tile);
-            if (zstate[slot] == 0) return R(0x4f28) & 0xffffff;
-            if (zstate[slot] == 1) return zside[slot][uint32_t(y) % zgeom_tile * zgeom_tile + uint32_t(x) % zgeom_tile] & 0xffffff;
+            if (zstate[slot] == 0) return R(0x4f28) >> 8; // the clear value is a word of the buffer
+            if (zstate[slot] == 1) return zside[slot][uint32_t(y) % zgeom_tile * zgeom_tile + uint32_t(x) % zgeom_tile] >> 8;
         }
-        return load(zaddr(x, y), 4) & 0xffffff;
+        return load(zaddr(x, y), 4) >> 8;
     }
     int16_t* hblock(int x, int y) {
         const uint32_t hp = R(0x4f54) & 0x3ff0, p = pipes();
@@ -2351,7 +2351,8 @@ struct Card {
             // ZB_ZSTENCILCNTL lists names and bits apart; Mesa r300_reg.h:2568-2575), ZB_STENCILREFMASK_BF on the R500
             const bool bf = quad_back && (zc & 0x10);
             const uint32_t sops = bf ? zs >> 12 : zs;
-            const uint32_t old = load(at, zn), old_z = old & max, old_s = z24 ? old >> 24 : 0, sr = R(quad_back && (zc & 0x40) ? 0x4fd4 : 0x4f08);
+            // Z24: "24-bit Integer Z, 8 bit Stencil (LSBs)" (r3xx and r5xx ZB_FORMAT)
+            const uint32_t old = load(at, zn), old_z = z24 ? old >> 8 : old, old_s = z24 ? old & 255 : 0, sr = R(quad_back && (zc & 0x40) ? 0x4fd4 : 0x4f08);
             const auto nz = static_cast<uint32_t>(std::floor(sat(z01) * max + 0.5));
             const uint32_t ref = sr & 255, mask = sr >> 8 & 255, wm = sr >> 16 & 255;
             const bool sp = !stencil || compare_zs(sops >> 3, ref & mask, old_s & mask);
@@ -2359,7 +2360,7 @@ struct Card {
             uint32_t s = old_s;
             if (stencil) s = stencil_op(!sp ? sops >> 6 : zpass ? sops >> 9 : sops >> 12, old_s, ref), s = (s & wm) | (old_s & ~wm);
             const uint32_t nv = sp && zpass && ztest && (zc & 4) ? nz : old_z;
-            if (nv != old_z || s != old_s) store(at, z24 ? nv | s << 24 : nv, zn), depth_dirty = true;
+            if (nv != old_z || s != old_s) store(at, z24 ? nv << 8 | s : nv, zn), depth_dirty = true;
             if (nv != old_z && R(0x4f1c) & 1) hiz_update(x, y);
             else if (nv != old_z && R(0x4f20) == howner) hstale = true;
             else if (nv != old_z && howner == ~uint64_t{0} && std::find(hwritten.begin(), hwritten.end(), R(0x4f20)) == hwritten.end())

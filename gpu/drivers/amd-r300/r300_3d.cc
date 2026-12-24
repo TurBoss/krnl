@@ -32,8 +32,10 @@ bool target_of(const R300Dev* d, const pipe::Surface& s, Target& t) {
     t.off = static_cast<uint32_t>(s.mem.vram);
     if (s.driver_zs || s.tiling) {
         if (s.tiling && s.tiling != kTilingMacroMicro) return false;
-        t.pitch = s.pitch, t.macro = t.micro = true;
+        t.pitch = s.driver_zs ? zs_row(s.pitch) : s.pitch, t.macro = t.micro = true;
     } else if (s.pitch) {
+        // linear Z24S8 rows, which others read as PipeFmt::kZ24UnormS8Uint
+        if (s.fmt == PipeFmt::kZ24UnormS8Uint) return false;
         t.pitch = s.pitch;
     } else {
         const pipe::Texture tex = texture_of(s);
@@ -641,7 +643,7 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
         idle_z();
         r300_cp_reserve(d, 4u);
         r300_cp_push(d, pm4_type3(kPm4ClearZmask, 3u)), r300_cp_push(d, 0u), r300_cp_push(d, zm.dwords), r300_cp_push(d, 0u);
-        g.zmask_zs = zs, g.zmask = zm, g.zmask_clear = z24 | c.stencil << 24, g.zmask_live = true, g.valid = false;
+        g.zmask_zs = zs, g.zmask = zm, g.zmask_clear = z24 << 8 | c.stencil, g.zmask_live = true, g.valid = false;
         z = false, planes = 0u;
     }
     if (color || z || planes) {
@@ -777,7 +779,25 @@ bool tex_rows(R300Dev* d, const pipe::Texture& t, uint32_t level, uint32_t layer
     if (tiled) hdp_map(d, start, span, pitch, l.tiled_micro(level));
     const uint32_t base = start + layer * l.face_size(level);
     x /= block, y /= block;
-    for (uint32_t j = 0; j < rows; ++j, data += row) vram_bytes(d, base + (y + j) * pitch + x * cpp, data, row, write);
+    const bool z24 = t.fmt == PipeFmt::kZ24UnormS8Uint; // the card's words (z24s8_to_card)
+    for (uint32_t j = 0; j < rows; ++j, data += row) {
+        const uint32_t at = base + (y + j) * pitch + x * cpp;
+        if (!z24) {
+            vram_bytes(d, at, data, row, write);
+        } else if (write) {
+            for (uint32_t i = 0; i < w; ++i) {
+                uint32_t v;
+                __builtin_memcpy(&v, data + i * 4u, 4u), v = z24s8_to_card(v);
+                vram_bytes(d, at + i * 4u, reinterpret_cast<uint8_t*>(&v), 4u, true);
+            }
+        } else {
+            vram_bytes(d, at, data, row, false);
+            for (uint32_t i = 0; i < w; ++i) {
+                uint32_t v;
+                __builtin_memcpy(&v, data + i * 4u, 4u), v = z24s8_from_card(v), __builtin_memcpy(data + i * 4u, &v, 4u);
+            }
+        }
+    }
     if (tiled) hdp_unmap(d);
     r300_mb();
     return true;

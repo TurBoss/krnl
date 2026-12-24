@@ -243,9 +243,8 @@ void test_window_depth(CardKind kind) {
         v.flags = cpp == 2 ? abi::kGemFlagDepth : abi::kGemFlagDepth24S8;
         const uint64_t bytes = gpusrv::zs_layout_bytes(dev(), fmt, kW, kH, pitch, pc);
         v.size = std::max(bytes, uint64_t{pitch} * kH);
-        // tiles of 128 bytes a row for a pitch of whole tiles, rows to a whole tile (Mesa r300_texture_desc.c:25-60)
-        check(bytes == (pitch % 128 ? 0 : uint64_t{pitch} * ((kH + 15) / 16 * 16)) && gpusrv::bo_driver_zs(dev(), v, pc) == (bytes != 0), "%s: depth of a window", kCard[kind].name);
-        if (!bytes) continue;
+        // rows of whole tiles of 128 bytes, rows to a whole tile (Mesa r300_texture_desc.c:25-60)
+        check(bytes == uint64_t{(pitch + 127) / 128 * 128} * ((kH + 15) / 16 * 16) && gpusrv::bo_driver_zs(dev(), v, pc), "%s: depth of a window", kCard[kind].name);
         st->zs = window(fmt, kDepthAt), st->scissor_en = true;
         P::Clear c;
         c.mask = abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
@@ -267,6 +266,18 @@ void test_window_depth(CardKind kind) {
         for (uint32_t y = 0; y < part.h; ++y)
             for (uint32_t x = 0; x < part.w; ++x) bad += distance(fmt, got[y * part.w + x], want[(part.y + y) * kW + part.x + x]) > 1;
         check(ok && !bad, "%s: part of the depth of a window", kCard[kind].name);
+        if (cpp != 4) continue;
+        // Z24S8 words of the card: "24-bit Integer Z, 8 bit Stencil (LSBs)" (r3xx and r5xx ZB_FORMAT), as is
+        // ZB_DEPTHCLEARVALUE, the word of a tile with zmask 0 (r5xx ZB_DEPTHCLEARVALUE); the CPU reads PipeFmt words
+        st->scissor_en = false, c.depth = 0.375f, c.stencil = 0x5a;
+        dev()->pipe_clear(dev(), *st, c);
+        const uint32_t word = 6291456u << 8 | 0x5a; // 0.375 * (2^24 - 1) rounded
+        const auto& g = *g_r300.pipe;
+        check(!g.zmask_live || g.zmask_clear == word, "%s: fast clear word %08x, want %08x", kCard[kind].name, g.zmask_clear, word);
+        ok = gpusrv::bo_read_zs(dev(), v, {5, 7, 1, 1}, got.data()); // the clear in memory
+        const uint32_t zp = (pitch + 127) / 128 * 128, raw = g_emu.load(g_r300.mc_fb_base + kDepthAt + emu::tile_at(7u * zp + 5u * 4u, zp, true, true), 4);
+        check(ok && raw == word && got[0] == (6291456u | 0x5au << 24) && fb::r300::kZ24S8Codec.enc(0.375f) == (word & ~255u),
+              "%s: Z24S8 word %08x, read %08x, want %08x", kCard[kind].name, raw, got[0], word);
     }
 }
 
