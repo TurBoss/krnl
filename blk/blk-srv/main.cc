@@ -29,6 +29,7 @@ KRNL_MATCH_DT("dw-mmc");
 #include "common/ring_client.h"
 #include "crypto/wipe.h"
 #include "drivers/blk_drv.h"
+#include "blk-srv/tape_stream.h"
 #include "usr/usr.h"
 
 namespace {
@@ -646,6 +647,63 @@ void remove_disk(Disk* d) {
     usr::destroy(d);
 }
 
+// A tape drive is /dev/tape<n>, which rewinds when it is closed, and /dev/tape<n>.nr, which stays where it is.
+struct Tape {
+    uint32_t number = 0;
+    blk::BlkDev* dev = nullptr;
+    int32_t ep = -1, ep_nr = -1;
+    usr::Vec<char> mem; // one record
+    blk::TapeStream stream;
+    uint32_t record = 0; // asked for with "record", 0: the default
+    uint32_t fid = 0;    // of the one open, 0: free
+    bool rewind = false;
+};
+usr::Vec<Tape*> g_tapes;
+uint32_t g_tape_fid = 0;
+char g_tape_reply[160]{};
+
+struct TapeIo {
+    blk::BlkDev* dev;
+    int32_t read(char* buf, uint32_t len) { return dev->tape->read(dev, g_ring, buf, len); }
+    int32_t write(const char* buf, uint32_t len) { return dev->tape->write(dev, g_ring, buf, len); }
+};
+
+Tape* find_tape(uint32_t number) {
+    for (Tape* t : g_tapes) if (t->number == number) return t;
+    return nullptr;
+}
+
+void add_tape(blk::BlkDev* dev) {
+    auto* t = usr::make<Tape>();
+    if (!t || !t->mem.resize(dev->tape->max_record) || !g_tapes.push(t)) {
+        usr::destroy(t);
+        if (dev->release) dev->release(dev, g_ring);
+        return;
+    }
+    while (find_tape(t->number) != t) ++t->number;
+    t->dev = dev;
+    t->stream.data = t->mem.data();
+    t->stream.room = static_cast<uint32_t>(t->mem.size());
+    char path[32];
+    // a movement of the tape takes as long as it takes
+    (void)usr::fmt_buf(path, "/dev/tape%u", t->number);
+    t->ep = serve(path, abi::kServeOpenNotify | abi::kServeStreaming);
+    (void)usr::fmt_buf(path, "/dev/tape%u.nr", t->number);
+    t->ep_nr = serve(path, abi::kServeOpenNotify | abi::kServeStreaming);
+    usr::KlogLine(g_ring).s("tape").u(t->number).s(": ").s(dev->name ? dev->name : "tape").s(", records up to ").u(dev->tape->max_record).s(" bytes");
+}
+
+void remove_tape(Tape* t) {
+    unserve(t->ep);
+    unserve(t->ep_nr);
+    usr::KlogLine(g_ring).s("tape").u(t->number).s(": removed");
+    size_t k = 0;
+    for (Tape* o : g_tapes) if (o != t) g_tapes[k++] = o;
+    g_tapes.pop();
+    if (t->dev->release) t->dev->release(t->dev, g_ring);
+    usr::destroy(t);
+}
+
 // Keep the slot number reserved when empty, even if another disk arrives.
 // Unserve and discard the old disk before the controller can accept new media.
 bool reserved(uint32_t number) {
@@ -670,6 +728,7 @@ void serve_empty(Slot& slot, bool on) {
 }
 
 void register_device(blk::BlkDev* dev) {
+    if (dev->tape) return add_tape(dev);
     const uint32_t number = next_number();
     if (dev->media_ready) {
         if (!g_slots.push(Slot{number, dev})) {
@@ -736,6 +795,7 @@ bool update_disks(bool scan) {
     usr::Vec<blk::BlkDev*> devs;
     if (scan) {
         for (const Disk* d : g_disks) if (d->dev && !devs.push(d->dev)) return false;
+        for (const Tape* t : g_tapes) if (!devs.push(t->dev)) return false;
         for (const Slot& slot : g_slots) if (!find_disk(slot.number) && !devs.push(slot.dev)) return false;
     }
     const size_t known = devs.size();
@@ -744,6 +804,10 @@ bool update_disks(bool scan) {
     for (size_t i = 0; i < g_disks.size();) {
         Disk* d = g_disks[i];
         if (d->dev && d->dev->usb_id && !blk::usb_disk_present(d->dev)) remove_disk(d), i = 0;
+        else ++i;
+    }
+    for (size_t i = 0; i < g_tapes.size();) {
+        if (g_tapes[i]->dev->usb_id && !blk::usb_disk_present(g_tapes[i]->dev)) remove_tape(g_tapes[i]), i = 0;
         else ++i;
     }
     // An unplugged drive takes its slot along; its disk went above.
@@ -782,6 +846,13 @@ int32_t detach_disk(uint32_t number) {
         }
     }
     const uint32_t bdf = d->dev->pci_bdf;
+    // A tape drive on the same adapter keeps that bound.
+    for (const Tape* t : g_tapes) {
+        if (bdf == blk::kNoPci || t->dev->pci_bdf != bdf) continue;
+        if (!d->dev->own_release) return abi::kErrBusy;
+        remove_disk(d);
+        return abi::kErrOk;
+    }
     if (bdf != blk::kNoPci) {
         for (const Disk* other : g_disks) {
             if (other == d || !other->dev || other->dev->pci_bdf != bdf) continue;
@@ -950,16 +1021,82 @@ int32_t read_ctl(const abi::IpcMsg& msg) {
     if (g_trims) t.s(" trims=").u(g_trims).s(" trim_sectors=").u(g_trim_sectors);
     for (const Disk* d : g_disks) if (d->number) t.s(" blk").u(d->number).s("=").s(d->name());
     if (g_optical_reply[0]) t.s(" optical=[").s(g_optical_reply).s("]");
+    for (const Tape* tape : g_tapes) t.s(" tape").u(tape->number).s("=").s(tape->dev->name ? tape->dev->name : "tape");
+    if (g_tape_reply[0]) t.s(" tape=[").s(g_tape_reply).s("]");
     return t.s("\n").read(msg);
 }
 
-// "detach blk<n>", "scan", "lvm resync", "lvm scan", "crypt close <name>", "optical <n> <cmd>", or sync all disks.
+// "tape <n> record <bytes>" sets the length of the records that are written; every other command is the drive's.
+int32_t tape_ctl(const char* text, size_t len) {
+    size_t i = 0;
+    uint32_t number = 0;
+    for (; i < len && text[i] >= '0' && text[i] <= '9' && number < 100000u; ++i) number = number * 10u + static_cast<uint32_t>(text[i] - '0');
+    if (i == 0 || i >= len || text[i] != ' ') return abi::kErrInval;
+    ++i;
+    while (len > i && (text[len - 1u] == '\n' || text[len - 1u] == '\r' || text[len - 1u] == '\0')) --len;
+    Tape* t = find_tape(number);
+    if (!t) return abi::kErrNoEnt;
+    if (t->fid) return abi::kErrBusy;
+    g_tape_reply[0] = '\0';
+    static constexpr char kRecord[] = "record ";
+    if (len - i > sizeof(kRecord) - 1u && __builtin_memcmp(text + i, kRecord, sizeof(kRecord) - 1u) == 0) {
+        uint32_t bytes = 0;
+        size_t k = i + sizeof(kRecord) - 1u;
+        for (; k < len && text[k] >= '0' && text[k] <= '9' && bytes <= t->stream.room; ++k) bytes = bytes * 10u + static_cast<uint32_t>(text[k] - '0');
+        if (k != len || !bytes || bytes > t->stream.room) return abi::kErrInval;
+        t->record = bytes;
+        return abi::kErrOk;
+    }
+    return t->dev->tape->command(t->dev, g_ring, text + i, len - i, g_tape_reply, sizeof(g_tape_reply));
+}
+
+int32_t handle_tape(Tape& t, int32_t ep, const abi::IpcMsg& msg) {
+    const auto op = static_cast<abi::OpCode>(msg.op);
+    const blk::TapeOps* ops = t.dev->tape;
+    TapeIo io{t.dev};
+    if (op == abi::OpCode::kOpen) {
+        if (t.fid) return abi::kErrBusy;
+        const int32_t r = ops->open(t.dev, g_ring);
+        if (r != abi::kErrOk) return r;
+        t.stream.begin(t.record, ops->block(t.dev));
+        if (!t.stream.usable()) return abi::kErrIo;
+        do g_tape_fid = (g_tape_fid + 1u) & 0x7fffffffu; while (!g_tape_fid);
+        t.fid = g_tape_fid;
+        t.rewind = ep == t.ep;
+        return static_cast<int32_t>(t.fid);
+    }
+    if (op == abi::OpCode::kClose) {
+        if (!t.fid || msg.fid != t.fid) return abi::kErrOk;
+        const int32_t r = t.stream.end(io);
+        if (r != abi::kErrOk) usr::KlogLine(g_ring).s("tape").u(t.number).s(": the last record was not written");
+        (void)ops->close(t.dev, g_ring, t.rewind);
+        t.fid = 0;
+        return abi::kErrOk;
+    }
+    if (!t.fid || msg.fid != t.fid) return abi::kErrBadFd;
+    if (!msg.len || msg.len > kRequestBytes) return abi::kErrInval;
+    if (op == abi::OpCode::kRead) {
+        char* dst = client_data(msg);
+        return dst ? t.stream.read(io, dst, msg.len) : static_cast<int32_t>(abi::kErrInval);
+    }
+    if (op == abi::OpCode::kWrite) {
+        const char* src = msg.shm_id ? client_data(msg) : msg.len <= sizeof(msg.data) ? msg.data : nullptr;
+        return src ? t.stream.write(io, src, msg.len) : static_cast<int32_t>(abi::kErrInval);
+    }
+    return abi::kErrInval;
+}
+
+// "detach blk<n>", "scan", "lvm resync", "lvm scan", "crypt close <name>", "optical <n> <cmd>", "tape <n> <cmd>", or sync all disks.
 int32_t write_ctl(const abi::IpcMsg& msg) {
     static constexpr char kDetach[] = "detach blk", kScan[] = "scan", kOptical[] = "optical ",
                           kLvmResync[] = "lvm resync", kLvmScan[] = "lvm scan", kCryptClose[] = "crypt close ";
     constexpr size_t kPrefix = sizeof(kDetach) - 1u;
     const auto len = static_cast<int32_t>(msg.len);
     const char* text = msg.shm_id ? client_data(msg) : msg.len <= sizeof(msg.data) ? msg.data : nullptr;
+    if (text && msg.len > 5u && __builtin_memcmp(text, "tape ", 5u) == 0) {
+        const int32_t r = tape_ctl(text + 5u, msg.len - 5u);
+        return r == abi::kErrOk ? len : r;
+    }
     if (text && msg.len >= sizeof(kLvmResync) - 1u && __builtin_memcmp(text, kLvmResync, sizeof(kLvmResync) - 1u) == 0) {
         bool ok = true;
         for (Disk* d : g_disks) {
@@ -1093,6 +1230,7 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
     const auto op = static_cast<abi::OpCode>(msg.op);
     const bool read = op == abi::OpCode::kRead, write = op == abi::OpCode::kWrite, close = op == abi::OpCode::kClose;
     if (ep == ep_ctl) return read ? read_ctl(msg) : write ? write_ctl(msg) : close ? abi::kErrOk : abi::kErrInval;
+    for (Tape* t : g_tapes) if (ep == t->ep || ep == t->ep_nr) return handle_tape(*t, ep, msg);
     for (const Slot& slot : g_slots) {
         if (ep != slot.ep_empty) continue;
         if (close) return abi::kErrOk;
@@ -1249,6 +1387,11 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
                 if (d->dev && !d->dev->media_ready && d->dev->release) d->dev->release(d->dev, g_ring);
             for (const Slot& slot : g_slots)
                 if (slot.dev->release) slot.dev->release(slot.dev, g_ring);
+            for (Tape* t : g_tapes) {
+                TapeIo io{t->dev};
+                if (t->fid) (void)t->stream.end(io), (void)t->dev->tape->close(t->dev, g_ring, false);
+                if (t->dev->release) t->dev->release(t->dev, g_ring);
+            }
             usr::exit(g_ring, ok ? 0 : 1);
         }
         abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msgs[0]), sizeof(abi::IpcMsg), 0, 241);

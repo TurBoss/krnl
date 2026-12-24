@@ -4,6 +4,7 @@
 
 #include "scsi/scsi.h"
 #include "scsi/mmc.h"
+#include "scsi/ssc.h"
 #include "common/klog.h"
 #include "common/mem.h"
 #include "common/vec.h"
@@ -587,6 +588,158 @@ ScsiDiskDev* make_unit(ScsiHba* hba, uint8_t target, bool is_optical) {
     return d;
 }
 
+struct ScsiTapeDev {
+    BlkDev    base;
+    ScsiHba*  hba = nullptr;
+    uint8_t   target = 0;
+    ssc::Tape tape{};
+    TapeOps   ops{};
+    DmaMem    bounce{}; // records go through it where the adapter moves more with addresses than by copy
+};
+
+// One try per command: a tape command that is sent again would move the tape twice.
+struct TapeExec {
+    ScsiTapeDev*  d;
+    abi::IoRing&  ring;
+    ssc::Reply operator()(const uint8_t* cdb, uint8_t cdb_len, ScsiDir dir, void* buf, uint32_t len) {
+        ScsiCmd c = make_cmd(cdb, cdb_len, dir, buf, len);
+        ScsiHba* hba = d->hba;
+        if (!len || !d->bounce.bytes || buf != reinterpret_cast<void*>(d->bounce.va)) {
+            (void)exec_once(hba, ring, d->target, 0u, c);
+            return ssc::reply_of(c);
+        }
+        const SgSeg seg{d->bounce.pa, len};
+        hba->sense_valid = false;
+        (void)hba->exec_cdb_sg(hba, ring, d->target, 0u, cdb, cdb_len, dir, &seg, 1u, &c.status);
+        if (c.status != kScsiStatusCheckCondition) return ssc::reply_of(c);
+        if (hba->sense_valid) {
+            __builtin_memcpy(c.sense, hba->sense, sizeof(c.sense));
+        } else {
+            const uint8_t sense_cdb[6] = {kScsiOpRequestSense, 0u, 0u, 0u, 18u, 0u};
+            uint8_t st2 = 0xFFu;
+            (void)hba->exec_cdb(hba, ring, d->target, 0u, sense_cdb, 6u, ScsiDir::kIn, c.sense, 18u, &st2);
+        }
+        return ssc::reply_of(c);
+    }
+};
+
+ScsiTapeDev* tape_of(BlkDev* self) { return reinterpret_cast<ScsiTapeDev*>(self); }
+
+int32_t tape_open(BlkDev* self, abi::IoRing& ring) {
+    TapeExec exec{tape_of(self), ring};
+    return ssc::open(exec, tape_of(self)->tape);
+}
+
+int32_t tape_read(BlkDev* self, abi::IoRing& ring, char* buf, uint32_t len) {
+    ScsiTapeDev* d = tape_of(self);
+    TapeExec exec{d, ring};
+    if (len > d->ops.max_record) return abi::kErrInval;
+    if (!d->bounce.bytes) return ssc::read(exec, d->tape, buf, len);
+    const int32_t r = ssc::read(exec, d->tape, reinterpret_cast<char*>(d->bounce.va), len);
+    if (r > 0) __builtin_memcpy(buf, reinterpret_cast<const char*>(d->bounce.va), static_cast<size_t>(r));
+    return r;
+}
+
+int32_t tape_write(BlkDev* self, abi::IoRing& ring, const char* buf, uint32_t len) {
+    ScsiTapeDev* d = tape_of(self);
+    TapeExec exec{d, ring};
+    if (len > d->ops.max_record) return abi::kErrInval;
+    if (!d->bounce.bytes) return ssc::write(exec, d->tape, buf, len);
+    __builtin_memcpy(reinterpret_cast<char*>(d->bounce.va), buf, len);
+    return ssc::write(exec, d->tape, reinterpret_cast<const char*>(d->bounce.va), len);
+}
+
+uint32_t tape_block(BlkDev* self) { return tape_of(self)->tape.block; }
+
+int32_t tape_close(BlkDev* self, abi::IoRing& ring, bool rewind) {
+    TapeExec exec{tape_of(self), ring};
+    return ssc::close(exec, tape_of(self)->tape, rewind);
+}
+
+int32_t tape_command(BlkDev* self, abi::IoRing& ring, const char* cmd, size_t len, char* out, size_t out_cap) {
+    ScsiTapeDev* d = tape_of(self);
+    TapeExec exec{d, ring};
+    ssc::Tape& t = d->tape;
+    if (out && out_cap) out[0] = '\0';
+    size_t word = 0;
+    while (word < len && cmd[word] != ' ') ++word;
+    auto is = [&](const char* name) { return usr::cstr_len(name) == word && __builtin_memcmp(cmd, name, word) == 0; };
+    uint32_t count = 1u;
+    size_t i = word;
+    while (i < len && cmd[i] == ' ') ++i;
+    if (i < len) {
+        count = 0u;
+        for (; i < len && cmd[i] >= '0' && cmd[i] <= '9' && count < 0x800000u; ++i) count = count * 10u + static_cast<uint32_t>(cmd[i] - '0');
+        if (i != len || count >= 0x800000u) return abi::kErrInval;
+    }
+    const auto n = static_cast<int32_t>(count);
+    if (is("rewind")) return ssc::move(exec, t, ssc::Move::kRewind);
+    if (is("offline")) return ssc::move(exec, t, ssc::Move::kUnload);
+    if (is("load")) return ssc::move(exec, t, ssc::Move::kLoad);
+    if (is("retension")) return ssc::move(exec, t, ssc::Move::kRetension);
+    if (is("erase")) return ssc::move(exec, t, ssc::Move::kErase);
+    if (is("fsf")) return ssc::space(exec, t, ssc::kSpaceFilemarks, n);
+    if (is("bsf")) return ssc::space(exec, t, ssc::kSpaceFilemarks, -n);
+    if (is("fsr")) return ssc::space(exec, t, ssc::kSpaceBlocks, n);
+    if (is("bsr")) return ssc::space(exec, t, ssc::kSpaceBlocks, -n);
+    if (is("eod")) return ssc::space(exec, t, ssc::kSpaceEndOfData, 0);
+    if (is("weof")) return ssc::write_filemarks(exec, t, count);
+    if (!is("status")) return abi::kErrInval;
+    const int32_t st = ssc::ready(exec);
+    size_t p = 0;
+    auto app_s = [&](const char* s) {
+        while (out && *s && p + 1u < out_cap) out[p++] = *s++;
+    };
+    auto app_u = [&](uint64_t v) {
+        char tmp[24];
+        const size_t digits = usr::append_uint(tmp, 0, v);
+        for (size_t k = 0; out && k < digits && p + 1u < out_cap; ++k) out[p++] = tmp[k];
+    };
+    app_s(st == abi::kErrOk ? "ready" : st == abi::kErrBusy ? "busy" : st == abi::kErrNoMedium ? "empty" : "error");
+    if (st == abi::kErrOk) {
+        const ssc::Position pos = ssc::position(exec);
+        if (pos.known) {
+            app_s(" block="); app_u(pos.block);
+            if (pos.at_start) app_s(" bot");
+            if (pos.at_end) app_s(" eot");
+        }
+        if (t.end_of_data) app_s(" eod");
+        if (t.protect) app_s(" protected");
+        app_s(" record=");
+        if (t.block) app_u(t.block);
+        else app_s("variable");
+    }
+    if (out && out_cap) out[p] = '\0';
+    return abi::kErrOk;
+}
+
+void tape_release(BlkDev* self, abi::IoRing& ring) {
+    ScsiTapeDev* d = tape_of(self);
+    ScsiHba* hba = d->hba;
+    d->bounce.free(ring);
+    usr::destroy(d);
+    if (--hba->units == 0u && hba->release) hba->release(hba, ring);
+}
+
+BlkDev* make_tape(ScsiHba* hba, abi::IoRing& ring, uint8_t target) {
+    constexpr uint32_t kBounceBytes = 65536u;
+    auto* d = usr::make<ScsiTapeDev>();
+    if (!d) return nullptr;
+    d->hba = hba;
+    d->target = target;
+    uint32_t most = hba->max_cmd_bytes;
+    if (hba->exec_cdb_sg && hba->max_dma_bytes > most && d->bounce.alloc(ring, kBounceBytes, hba->dma32 ? kDma32 : 0u))
+        most = hba->max_dma_bytes < kBounceBytes ? hba->max_dma_bytes : kBounceBytes;
+    d->ops = TapeOps{tape_open, tape_read, tape_write, tape_close, tape_command, tape_block, most};
+    d->base.name = hba->name;
+    d->base.tape = &d->ops;
+    if (hba->release) {
+        d->base.release     = tape_release;
+        d->base.own_release = true;
+    }
+    return &d->base;
+}
+
 } // namespace
 
 BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
@@ -601,11 +754,20 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
         uint8_t inq[36]{};
         ScsiCmd c = make_cmd(inq_cdb, 6u, ScsiDir::kIn, inq, sizeof(inq));
         if (!scsi_exec(hba, ring, t, 0u, c) || !c.moved) continue;
-        // Peripheral Device Type: 0x00 = Direct-Access Disk, 0x05 = CD/DVD-ROM
+        // Peripheral Device Type: 0x00 = Direct-Access Disk, 0x01 = tape, 0x05 = CD/DVD-ROM
         const uint8_t pdt = inq[0] & 0x1Fu;
         const uint8_t qual = (inq[0] >> 5) & 0x07u;
-        if (qual != 0u || (pdt != 0x00u && pdt != 0x05u)) continue;
+        if (qual != 0u || (pdt != 0x00u && pdt != 0x01u && pdt != 0x05u)) continue;
         const bool is_cdrom = (pdt == 0x05u);
+        if (pdt == 0x01u) {
+            BlkDev* tape = make_tape(hba, ring, t);
+            if (!tape) break;
+            tape->unit = hba->units++;
+            if (last) last->next_unit = tape;
+            else first = tape;
+            last = tape;
+            continue;
+        }
 
         ScsiDiskDev* d = make_unit(hba, t, is_cdrom);
         if (!d) break;

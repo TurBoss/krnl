@@ -99,7 +99,7 @@ struct ScsiHba {
                         uint8_t* scsi_status) = nullptr;
 };
 
-// Scans targets 0..max_targets-1 (skipping host_id) for disks and optical drives, the latter also without a disc.
+// Scans targets 0..max_targets-1 (skipping host_id) for disks, tape drives and optical drives, the latter two also when empty.
 // Returns the first unit, the further ones follow in next_unit.
 BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring);
 // The same for an adapter of its own, which is released if it has no unit.

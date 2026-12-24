@@ -177,7 +177,26 @@ A removable drive keeps its name while it is empty, as its number stays reserved
 for floppy drives and for optical drives (SCSI and ATAPI), which are found at the start without a disc, too. Such a drive is not asked by
 the clock: an open asks it (`media_look` of the driver), takes up the disk that is in and then opens that one; a command that finds its
 medium gone retires the disk. `optical <n> load` and `eject` in `/dev/blk0.ctl` reach a drive without a disc as well. A SCSI adapter
-gives every disk and optical drive of its bus (LUN 0 of each target); it is released with the last of them. No server writes to fixed raw sectors of a disk: file systems are found
+gives every disk, optical drive and tape drive of its bus (LUN 0 of each target); it is released with the last of them.
+
+### Tapes
+
+A SCSI tape drive (peripheral type 1, `blk/scsi/ssc.h`) is not a block device. `blk-srv` serves it as `/dev/tape<n>`, which rewinds when
+it is closed, and `/dev/tape<n>.nr`, which stays where it is; one client has it open at a time. An open without a tape says `ENOMEDIUM`,
+one while the drive rewinds or loads `EBUSY`.
+
+- The node is a stream of bytes, because the client libraries move data in pieces of a few KiB. `blk-srv` forms the records
+  (`blk/blk-srv/tape_stream.h`): writes are collected to records of 10240 bytes, as tar writes them, the last one of a file is shorter;
+  a read hands out the bytes of one record of any length up to what the adapter moves in one command (at most 64 KiB), and returns 0
+  at a filemark and at the end of the data. `tape <n> record <bytes>` in `/dev/blk0.ctl` sets another length.
+- A drive that takes records of any length is used that way; one with a single block length gets records that are multiples of it,
+  the last block filled up with zeros.
+- A close after writing ends the file with one filemark. A write at the end of the tape says `ENOSPC`, the first time after the
+  early warning of the drive, so that a trailer still fits.
+- `mt` moves the tape through `tape <n> <command>` in the control file: `rewind`, `fsf`, `bsf`, `fsr`, `bsr`, `eod`, `weof`, `erase`,
+  `offline`, `load`, `retension` and `status`. Rewind, load, retension and erase return at once and the drive is busy until it is
+  done; `mt` waits for that. Spacing, reading and writing keep `blk-srv` busy until the drive answers.
+- `tests/host/tape-test/build.sh` runs the commands and the record layer against a model of a drive. QEMU emulates no tape. No server writes to fixed raw sectors of a disk: file systems are found
 through the partition table and mounted only on request ([mounting.md](mounting.md)), so disks of other systems keep their data.
 
 `ext2-srv` mounts an ext2, ext3 or ext4 volume without writing to it. It stays read only, with the reason in the kernel log ("[ext2]

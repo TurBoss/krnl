@@ -52,6 +52,26 @@ struct IrqLine {
 
 constexpr uint32_t kNoPci = ~0u;
 
+struct BlkDev;
+
+// A tape drive: records in sequence, no sectors. Results are byte counts or abi::kErr* values.
+struct TapeOps {
+    // kErrNoMedium without a tape, kErrBusy while it rewinds or loads
+    int32_t (*open)(BlkDev* self, abi::IoRing& ring);
+    // One record, 0 at a filemark and at the end of the data, kErrNoMem if the record is longer than len
+    int32_t (*read)(BlkDev* self, abi::IoRing& ring, char* buf, uint32_t len);
+    // One record of len bytes, kErrNoMem at the end of the tape
+    int32_t (*write)(BlkDev* self, abi::IoRing& ring, const char* buf, uint32_t len);
+    // Writes a filemark after what was written, and starts to rewind if asked
+    int32_t (*close)(BlkDev* self, abi::IoRing& ring, bool rewind);
+    // "rewind", "fsf <n>", "bsf <n>", "fsr <n>", "bsr <n>", "eod", "weof <n>", "erase", "offline", "load",
+    // "retension", "status"; the latter fills `out` with text
+    int32_t (*command)(BlkDev* self, abi::IoRing& ring, const char* cmd, size_t len, char* out, size_t out_cap);
+    // After open: the length that records are multiples of, 0 if the drive takes any length
+    uint32_t (*block)(BlkDev* self);
+    uint32_t max_record; // bytes that one read or write moves
+};
+
 struct BlkDev {
     const char* name = nullptr;
     IrqLine irq;
@@ -61,6 +81,7 @@ struct BlkDev {
     uint32_t unit = 0;    // index among the units that its adapter was found with
     BlkDev*  next_unit = nullptr; // the further ones, for the hand-over from the scan
     bool     own_release = false; // release frees this unit, the adapter goes with its last one
+    const TapeOps* tape = nullptr; // set for a tape drive, which has none of the sector operations
     uint32_t sector_size = 512u;    // native logical sector size (512, 2048, or 4096 bytes)
     uint32_t max_dma_bytes = 4096u; // of a command, in up to one segment per 4 KiB of it
     uint32_t max_copy_bytes = 512u; // largest read_sector/write_sector, a multiple of sector_size
