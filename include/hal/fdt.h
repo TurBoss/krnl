@@ -626,6 +626,8 @@ public:
     // Walk every node in the FDT in pre-order. Callback signature: `void(const Node&)`.
     // Returns false without calling on_node for a malformed block. Constant stack: one loop with a depth count;
     // a parent's cells and interrupt-parent come back by a scan of the block where a subtree ends.
+    // Cost: each scan reads the block up to the node, the interrupt-parent search once per ancestor, so the worst case
+    // is O(nodes x depth x block size) (Node::ancestor: O(block size) per call); runtime hot paths keep their results.
     template <typename Fn>
     bool walk(Fn&& on_node) const {
         if (!base_) return false;
