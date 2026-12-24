@@ -33,6 +33,7 @@ constexpr uint32_t kSurfMacro = 1u << 16, kSurfMicro = 2u << 16; // UNVERIFIED: 
 constexpr uintptr_t kRegVapCntl = 0x2080, kRegVapVfCntl = 0x2084, kRegVapOutVtxFmt0 = 0x2090, kRegVapOutVtxFmt1 = 0x2094;
 constexpr uintptr_t kRegVapVteCntl = 0x20b0, kRegVapVtxSize = 0x20b4, kRegVapCntlStatus = 0x2140;
 constexpr uintptr_t kRegVapProgStreamCntl0 = 0x2150, kRegVapVtxStateCntl = 0x2180, kRegVapPscSgnNormCntl = 0x21dc;
+constexpr uintptr_t kRegGaColorControlPs3 = 0x4258; // R5xx
 constexpr uintptr_t kRegVapProgStreamCntlExt0 = 0x21e0, kRegVapClipCntl = 0x221c, kRegVapGbVertClipAdj = 0x2220;
 constexpr uintptr_t kRegVapTexToColorCntl = 0x2218, kRegVapPvsStateFlush = 0x2284, kRegVapPvsVtxTimeout = 0x2288;
 constexpr uintptr_t kRegVapVport0 = 0x2098; // XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET
@@ -80,6 +81,8 @@ constexpr uintptr_t kRegScClipRule = 0x43d0, kRegScScissor0 = 0x43e0, kRegScScis
 // and Mesa take 1/12 (UNVERIFIED on hardware)
 constexpr uint32_t kTileEnable = 1u << 0, kTileSize16 = 1u << 4, kTileSubpixel16 = 1u << 16;
 constexpr uint32_t kGouraud = 2u | 2u << 2 | 2u << 4 | 2u << 6 | 2u << 8 | 2u << 10 | 2u << 12 | 2u << 14; // GA_COLOR_CONTROL
+constexpr uint32_t kGouraudPs3 = kGouraud; // GA_COLOR_CONTROL_PS3 textures 0-7, 1 flat
+constexpr uint32_t kTexFlatFunc = 3u;      // VAP_TEX_TO_COLOR_CNTL RGB and ALPHA shade functions of a texture, 4 bits each
 // SC_EDGERULE for triangles: left and top edges in (L-in, R-out, HT-in, HB-out)
 constexpr uint32_t kEdgeTopLeft = 5u;
 // non-AA sample positions at the pixel centre, 8/16; MSBD0_X takes 7 for a distance of 8 (r5xx 10.4.6)

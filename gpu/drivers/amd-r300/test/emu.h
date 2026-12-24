@@ -638,7 +638,7 @@ struct Card {
         if (in(0x4e2c, 0x4e34) || in(0x4e3c, 0x4e44)) return true; // RB3D_COLOROFFSET1-3, COLORPITCH1-3 (r5xx 10.3.2.2)
         if (r400_up() && off == 0x42c8) return true;
         if (r500())
-            return off == 0x208c || off == 0x2218 || off == 0x4250 || off == 0x4254 || off == 0x4624 || off == 0x4630 || off == 0x4634 || off == 0x4638 ||
+            return off == 0x208c || off == 0x2218 || off == 0x4258 || off == 0x4250 || off == 0x4254 || off == 0x4624 || off == 0x4630 || off == 0x4634 || off == 0x4638 ||
                    off == 0x4ef8 || off == 0x4efc || off == 0x4fd4 || in(0x4074, 0x40b0) || in(0x4320, 0x435c) || in(0x4640, 0x467c);
         return off == 0x4608 || in(0x4310, 0x434c) || in(0x4610, 0x469c) || in(0x46c0, 0x4abc) || in(0x4c00, 0x4dfc);
     }
@@ -1758,7 +1758,17 @@ struct Card {
         for (uint32_t k = 0; k < 8; ++k)
             if ((cc >> (2 * k) & 3) != 1 && (cc >> (2 * k) & 3) != 2) failf("GA_COLOR_CONTROL %x: shading of field %u, the model has flat and Gouraud", cc, k);
         if (cc >> 18) failf("GA_COLOR_CONTROL %x", cc);
-        if (r500() && R(0x2218)) failf("VAP_TEX_TO_COLOR_CNTL %x not modelled", R(0x2218));
+        // R5xx flat texture vectors 0-7 (7.4.16): GA_COLOR_CONTROL_PS3 flat (1) or Gouraud (2) for the GA, with
+        // VAP_TEX_TO_COLOR_CNTL RGB and ALPHA shade functions for the clipper; both or neither (UNVERIFIED: 1 is flat)
+        if (r500()) {
+            const uint32_t ps3 = R(0x4258), t2c = R(0x2218);
+            if (ps3 >> 16) failf("GA_COLOR_CONTROL_PS3 %x: textures 8-10 or colour overrides not modelled", ps3);
+            for (uint32_t k = 0; k < 8; ++k) {
+                const uint32_t sh = ps3 >> 2 * k & 3, fn = t2c >> 4 * k & 15;
+                if (sh != 1 && sh != 2) failf("GA_COLOR_CONTROL_PS3 %x: shading %u of texture %u", ps3, sh, k);
+                else if (fn != (sh == 1 ? 3u : 0u)) failf("VAP_TEX_TO_COLOR_CNTL %x: texture %u against GA shading %u not modelled", t2c, k, sh);
+            }
+        }
         // GA_POLY_MODE: POLY_MODE 1:0 (2, 3 reserved), FRONT_PTYPE 6:4, BACK_PTYPE 9:7 (3-7 reserved)
         const uint32_t pm = R(0x4288);
         if ((pm & ~0x3f3u) || (pm & 3) > 1 || ((pm & 3) && ((pm >> 4 & 7) > 2 || (pm >> 7 & 7) > 2))) failf("GA_POLY_MODE %x", pm);
@@ -2173,11 +2183,15 @@ struct Card {
         // GL's provoking vertices, r300_render.c:63-97, fits it). Lines: FIRST the first end, the others the second
         // (UNVERIFIED for THIRD); a loop closes from the last vertex to the first.
         const uint32_t prim = vf & 15, color = R(0x4278), pv = std::min(color >> 16 & 3, 2u);
+        const uint32_t ps3 = r500() ? R(0x4258) : 0xaaaau;
         auto flat = [&](Vtx* v, uint32_t nv, const Vtx& p) {
-            for (uint32_t i = 0; i < nv; ++i)
+            for (uint32_t i = 0; i < nv; ++i) {
                 for (uint32_t k = 0; k < vcol; ++k)
                     for (uint32_t c = 0; c < 4; ++c)
                         if ((color >> (4 * k + (c == 3 ? 2 : 0)) & 3) == 1) v[i].col[k].v[c] = p.col[k].v[c];
+                for (uint32_t k = 0; k < 8; ++k)
+                    if ((ps3 >> 2 * k & 3) == 1) v[i].tex[k] = p.tex[k];
+            }
         };
         if ((R(0x4238) & 3) == 2) reg[0x4260 / 4] = 0; // stipple reset per packet
         if (prim == 1) {

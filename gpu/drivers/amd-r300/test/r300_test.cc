@@ -295,6 +295,9 @@ const char* const kProgVs =
     "#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1; uniform vec4 vk[2]; varying vec4 v0, v1;\n"
     "void main() { gl_Position = a_pos; gl_FrontColor = a_col; gl_TexCoord[0] = a_tc0; gl_TexCoord[1] = a_tc1;\n"
     " v0 = a_tc0 * vk[0] + vk[1]; v1 = a_col.wzyx; gl_PointSize = 1.0 + floor(abs(a_tc1.x) * 48.0) / 8.0; }\n";
+const char* const kInterpVs = // noperspective and flat generic varyings (GLSL 1.30)
+    "#version 130\nin vec4 a_pos, a_col, a_tc0, a_tc1; noperspective out vec4 lin; flat out vec4 fl; out vec4 sm;\n"
+    "void main() { gl_Position = a_pos; gl_FrontColor = a_col; lin = a_tc0; fl = a_tc1; sm = a_tc0; }\n";
 const char* const kTwoVs =
     "#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1;\n"
     "void main() { gl_Position = a_pos; gl_FrontColor = a_col; gl_BackColor = a_col.zxyw; gl_FrontSecondaryColor = a_tc0;\n"
@@ -408,6 +411,14 @@ const ProgCase kProgCases[] = {
      abi::kPipeRsFlatShade | abi::kPipeRsFlatFirst, 0, abi::PipePolyMode::kLine, abi::PipePolyMode::kPoint},
     {"fan flat first", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangleFan, 0, false,
      abi::kPipeRsFlatShade | abi::kPipeRsFlatFirst},
+    // noperspective: written times w by the vertex stage, times 1 / w in the program; flat: R5xx GA_COLOR_CONTROL_PS3
+    {"noperspective", kInterpVs, "#version 130\nnoperspective in vec4 lin; in vec4 sm;\nvoid main() { gl_FragColor = vec4(lin.xy, sm.xy) * 0.5 + 0.25; }",
+     PipePrim::kTriangles, 0},
+    {"noperspective lines", kInterpVs, "#version 130\nnoperspective in vec4 lin;\nvoid main() { gl_FragColor = lin * 0.5 + 0.25; }", PipePrim::kLineStrip, 0},
+    {"flat varying", kInterpVs, "#version 130\nflat in vec4 fl; noperspective in vec4 lin;\nvoid main() { gl_FragColor = fl * 0.5 + lin.x * 0.25; }",
+     PipePrim::kTriangleStrip, 0},
+    {"flat varying first", kInterpVs, "#version 130\nflat in vec4 fl;\nvoid main() { gl_FragColor = fl * 0.5 + gl_Color * 0.25; }",
+     PipePrim::kTriangleFan, 0, false, abi::kPipeRsFlatFirst},
     {"culled", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangles, 0, false, 0, 0,
      abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kBack},
     {"offset", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangles, 0, false, abi::kPipeRsOffsetFill, 0,
@@ -541,7 +552,8 @@ void test_programs(CardKind kind, uint32_t rounds) {
         const bool r5xx = kind == kRv515 || kind == kR520;
         const bool fs_offset = pc.offset && ((pc.rs & abi::kPipeRsDepthClamp) || pc.offset_clamp != 0.0f);
         const bool strip_stipple = (pc.rs & abi::kPipeRsLineStipple) && (pc.prim == PipePrim::kLineStrip || pc.prim == PipePrim::kLineLoop);
-        const bool tcl = kind != kRs480 && !(strstr(pc.fs, "gl_FragCoord") && pc.prim == PipePrim::kLines) && !edges_stipple &&
+        const bool flat_tex = strstr(pc.fs, "flat in") && !r5xx; // R3xx/R4xx shade colours flat only
+        const bool tcl = kind != kRs480 && !(strstr(pc.fs, "gl_FragCoord") && pc.prim == PipePrim::kLines) && !edges_stipple && !flat_tex &&
                          !(fs_offset && !r5xx) && !strip_stipple;
         check((g_emu.tcl_vertices > tcl_before) == tcl, "%s: vertex stage on the %s", g_where.c_str(), tcl ? "PVS" : "CPU");
         const std::vector<uint32_t> got = pixels(st->color[0], true), want = pixels(st->color[0], false);

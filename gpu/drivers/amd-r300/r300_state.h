@@ -115,7 +115,7 @@ enum RegId : uint32_t {
     kColorOffset, kColorPitch = kColorOffset + kTargets, kDepthOffset = kColorPitch + kTargets, kDepthPitch, kZbFormat, kZbBwCntl, kZPeqConfig, kZmaskPitch, kHizPitch, kTargetRegs,
     kScissor0 = kTargetRegs, kScissor1,
     kVapCntl, kVapStatus, kVteCntl, kClipCntl, kCullMode, kVport0, // VAP mode, viewport scale and offset of x, y, z
-    kGaPointS0 = kVport0 + 6, kGaPointSize = kGaPointS0 + 4, kGaPointMinmax, kGaLineCntl, kGaLineStipple, kGaColorCntl, kGaPolyMode,
+    kGaPointS0 = kVport0 + 6, kGaPointSize = kGaPointS0 + 4, kGaPointMinmax, kGaLineCntl, kGaLineStipple, kGaColorCntl, kGaColorPs3, kTexToColor, kGaPolyMode,
     kSuOffsetEnable, kSuOffset0, kGbEnable = kSuOffset0 + 4, // points, lines, shading, polygon mode, offset, coordinate stuffing
     kVtxSize, kVtxStateCntl, kVsmVtxAssm, kOutVtxFmt0, kOutVtxFmt1, kPsc0, kPscExt0 = kPsc0 + 8, kRsCount = kPscExt0 + 8, kRsInstCount,
     kRsIp0, kRsInst0 = kRsIp0 + kRsSlots, kTxEnable = kRsInst0 + kRsSlots,
@@ -165,6 +165,8 @@ inline uint32_t reg_addr(uint32_t i, bool r500, bool us_format) {
     case kGaLineCntl: return kRegGaLineCntl;
     case kGaLineStipple: return kRegGaLineStippleConfig;
     case kGaColorCntl: return kRegGaColorControl;
+    case kGaColorPs3: return r500 ? kRegGaColorControlPs3 : 0u;
+    case kTexToColor: return r500 ? kRegVapTexToColorCntl : 0u;
     case kGaPolyMode: return kRegGaPolyMode;
     case kSuOffsetEnable: return kRegSuPolyOffsetEnable;
     case kGbEnable: return kRegGbEnable;

@@ -112,6 +112,7 @@ struct Compiler {
     uint32_t vregs = 0;
     gpu::Vec<Loc> temp, outl;       // IR temps and outputs, four each
     gpu::Vec<uint32_t> in_vreg;     // of IR inputs, kNone until read
+    gpu::Vec<CRef> in_lin;          // noperspective input components times 1 / w, inline until read
     gpu::Vec<uint32_t> input_vreg;  // of out.inputs
     gpu::Vec<uint32_t> last_read;   // IR temp component: last instruction reading it
     gpu::Vec<uint32_t> sect_end;    // IR instruction: end of the innermost branch section holding it
@@ -164,11 +165,12 @@ struct Compiler {
     // --- reading IR operands ---
     Loc input(uint32_t i, uint8_t comp) {
         const S::Io& io = m.inputs[i];
-        if (io.sem == S::Sem::kFragCoord) return wpos_input(comp);
+        if (io.sem == S::Sem::kFragCoord) return out.frag_xy |= comp < 2, wpos_input(comp);
         if (io.sem != S::Sem::kColor && io.sem != S::Sem::kTexCoord && io.sem != S::Sem::kGeneric && io.sem != S::Sem::kFog &&
             io.sem != S::Sem::kPointCoord && io.sem != S::Sem::kClipDist)
             return fail("fragment shader input"), Loc{};
-        if (io.interp == S::Interp::kNoPerspective || io.sample) return fail("interpolation qualifier"), Loc{};
+        // noperspective colours times w would leave the colour range of the interpolators
+        if (io.sample || (io.interp == S::Interp::kNoPerspective && io.sem == S::Sem::kColor)) return fail("interpolation qualifier"), Loc{};
         if (in_vreg[i] == kNone) {
             in_vreg[i] = vreg();
             Input in;
@@ -177,6 +179,16 @@ struct Compiler {
         }
         for (uint32_t k = 0; k < out.inputs.size(); ++k)
             if (out.inputs[k].io == i) out.inputs[k].mask |= static_cast<uint8_t>(1u << comp);
+        if (io.interp == S::Interp::kNoPerspective) { // the vertex stage wrote it times w
+            CRef& l = in_lin[i * 4u + comp];
+            if (!l.reg()) {
+                const CRef rw = wpos_input(3).r;
+                Vs a;
+                a.c[comp] = vref(in_vreg[i], comp);
+                l = res(us::kMad, static_cast<uint8_t>(1u << comp), false, a, splat(rw), splat(inl(4))).c[comp];
+            }
+            return {l, kFloat};
+        }
         return {vref(in_vreg[i], comp), kFloat};
     }
     // Window position of the interpolated clip position: (xyz / w) * scale + offset, 1 / w
@@ -1153,9 +1165,10 @@ struct Compiler {
         for (const S::Inst& i : m.code)
             if (i.op == Op::kLoop) return fail("loops");
         if (!analyse()) return false;
-        ok &= temp.resize(m.temps * 4u) && outl.resize(m.outputs.size() * 4u) && in_vreg.resize(m.inputs.size());
+        ok &= temp.resize(m.temps * 4u) && outl.resize(m.outputs.size() * 4u) && in_vreg.resize(m.inputs.size()) && in_lin.resize(m.inputs.size() * 4u);
         if (!ok) return false;
         for (uint32_t i = 0; i < m.inputs.size(); ++i) in_vreg[i] = kNone;
+        for (CRef& l : in_lin) l = CRef{};
         for (uint32_t at = 0; at < m.code.size(); ++at) {
             if (m.code[at].op == Op::kRet && preds.empty()) break;
             if (!inst(at) || why) return false;

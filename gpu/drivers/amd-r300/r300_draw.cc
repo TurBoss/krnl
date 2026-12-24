@@ -25,12 +25,45 @@ struct Variant {
     const char* why = nullptr;
 };
 
+// A PVS program of a vertex shader: with a copy of the position for gl_FragCoord, depth clamp, linear outputs
+struct CardVs {
+    bool wpos = false, depth_clamp = false;
+    gpu::Vec<uint32_t> linear;
+    tcl::Vs* vs = nullptr;
+};
+
 struct Shader {
     S::Stage stage = S::Stage::kVertex;
-    ip::Program* cpu = nullptr; // vertex shader: the CPU's program
-    tcl::Vs* card[4] = {};      // and the PVS's: bit 0 with a copy of the position for gl_FragCoord, bit 1 with depth clamp
+    ip::Program* cpu = nullptr;  // vertex shader: the CPU's program
+    gpu::Vec<CardVs*> card;      // and the PVS's
     gpu::Vec<Variant*> variants;
 };
+
+// The VS outputs that feed noperspective fragment inputs
+bool linear_outputs(const pipe::State& st, gpu::Vec<uint32_t>& o) {
+    o.clear();
+    for (const S::Io& in : st.fs_ir->inputs)
+        if (in.interp == S::Interp::kNoPerspective)
+            for (uint32_t i = 0; i < st.vs_ir->outputs.size(); ++i)
+                if (st.vs_ir->outputs[i].sem == in.sem && st.vs_ir->outputs[i].index == in.index) (void)o.push(i);
+    return !o.failed();
+}
+
+// The shader's PVS program for the draw, made on first use
+tcl::Vs* card_vs(R300Dev* d, const pipe::State& st, Shader* vs, bool wpos, bool clamp) {
+    gpu::Vec<uint32_t>& lin = d->pipe->linear;
+    if (!linear_outputs(st, lin)) return nullptr;
+    for (CardVs* c : vs->card) {
+        bool same = c->wpos == wpos && c->depth_clamp == clamp && c->linear.size() == lin.size();
+        for (uint32_t i = 0; same && i < lin.size(); ++i) same = c->linear[i] == lin[i];
+        if (same) return c->vs;
+    }
+    CardVs* c = usr::make<CardVs>();
+    if (!c) return nullptr;
+    c->wpos = wpos, c->depth_clamp = clamp;
+    if (!c->linear.copy_from(lin) || !vs->card.push(c)) return usr::destroy(c), nullptr;
+    return c->vs = tcl::create(*st.vs_ir, d->is_r500, wpos, clamp, lin);
+}
 
 Shader* obj(pipe::Shader* s) { return reinterpret_cast<Shader*>(s); }
 
@@ -115,6 +148,7 @@ enum Src : uint8_t { kOutput, kWpos, kPointCoord, kStippleOn, kNone }; // kStipp
 struct Slot {
     Src src = kNone;
     uint32_t out = 0, back = ~0u; // words of the output in a vertex of fallback::Output, of the back colour
+    bool linear = false;          // noperspective: times w, the program takes 1 / w
 };
 
 struct Plan {
@@ -299,7 +333,7 @@ void link(const pipe::State& st, const fallback::Output& o, Plan& pl) {
             continue;
         }
         s.out = out_word(*st.vs_ir, o, io.sem, io.index);
-        s.src = s.out != ~0u ? kOutput : kNone;
+        s.src = s.out != ~0u ? kOutput : kNone, s.linear = io.interp == S::Interp::kNoPerspective;
         if (io.sem == S::Sem::kColor && pl.two_side) s.back = out_word(*st.vs_ir, o, S::Sem::kBackColor, io.index);
     }
     pl.psize = (st.rs.flags & abi::kPipeRsProgPointSize) ? out_word(*st.vs_ir, o, S::Sem::kPointSize, 0) : ~0u;
@@ -328,7 +362,7 @@ bool put(R300Pipe& g, const Plan& pl, const uint32_t* v, const Win& p, const flo
         switch (s.src) {
         case kOutput: {
             const uint32_t at = back && s.back != ~0u ? s.back : s.out;
-            for (uint32_t k = 0; k < 4; ++k) c[k] = fw(v[at + k]);
+            for (uint32_t k = 0; k < 4; ++k) c[k] = fw(v[at + k]) * (s.linear ? p.w : 1.0f);
             break;
         }
         case kWpos: // the clip position of the window position
@@ -464,7 +498,7 @@ void shader_destroy(FbDev*, pipe::Shader* sh) {
     Shader* s = obj(sh);
     if (!s) return;
     if (s->cpu) ip::destroy(s->cpu);
-    for (tcl::Vs* c : s->card) tcl::destroy(c);
+    for (CardVs* c : s->card) tcl::destroy(c->vs), usr::destroy(c);
     for (Variant* v : s->variants) usr::destroy(v);
     usr::destroy(s);
 }
@@ -490,8 +524,7 @@ bool draw(FbDev* self, pipe::State& st, const pipe::Draw& dr) {
     if (skip) return true;
     // the vertex stage on the card's PVS, else on the CPU
     const bool wpos = tcl::wants_wpos(pl.v->fs);
-    tcl::Vs*& card = vs->card[(wpos ? 1u : 0u) | (pl.v->fs.depth_clamp ? 2u : 0u)];
-    if (d->chip->vert_fpus && !card) card = tcl::create(*st.vs_ir, d->is_r500, wpos, pl.v->fs.depth_clamp);
+    tcl::Vs* card = d->chip->vert_fpus ? card_vs(d, st, vs, wpos, pl.v->fs.depth_clamp) : nullptr;
     if (tcl::usable(d, st, dr, card, pl.v->fs, why) && tcl::draw(d, st, dr, *card, pl.v->fs, pl.regs)) return true;
     if (!vs->cpu && !(vs->cpu = ip::create(*st.vs_ir))) return pipe_decline(d->base, "draw: out of memory");
     fallback::Params fp;

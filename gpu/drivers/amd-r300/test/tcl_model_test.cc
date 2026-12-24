@@ -88,6 +88,7 @@ struct Rig {
             };
         g_error.clear();
         w(0x43d0, 0xffff), w(0x43e8, 0xffffff), w(0x42c0, 0x4b7fffff), w(0x4278, 0xaaaa | 2u << 16);
+        if (card.r500()) w(0x4258, 0xaaaa); // GA_COLOR_CONTROL_PS3: Gouraud textures
         w(0x46a8, 15), w(0x46ac, 15), w(0x46b0, 15);
         w(0x2140, 0), w(0x2080, 10 | 5 << 4 | 4 << 8 | 12 << 18), w(0x20b0, 0x43f);
         wf(0x2098, 100), wf(0x209c, 100), wf(0x20a0, 100), wf(0x20a4, 100), wf(0x20a8, 0.5f), wf(0x20ac, 0.5f);

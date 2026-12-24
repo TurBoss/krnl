@@ -66,6 +66,7 @@ struct Program {
     uint8_t clip = 0;               // Key::clip
     bool depth_clamp = false;       // Key::depth_clamp
     bool offset = false;            // Key::offset
+    bool frag_xy = false;           // reads gl_FragCoord.xy, not only z and 1 / w
 };
 
 // false with the reason in why when the hardware cannot run the module
