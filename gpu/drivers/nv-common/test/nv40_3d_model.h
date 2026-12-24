@@ -106,6 +106,8 @@ private:
     std::vector<uint32_t> fp_mem_;
     uint32_t fp_off_ = ~0u;
     uint32_t prim_ = 0;
+    enum Kind { kTri, kPoint, kLine } kind_ = kTri; // of the primitive being rastered
+    float pt_x_ = 0, pt_y_ = 0, pt_size_ = 1;     // point centre and size, for the sprite coordinates
     bool in_prim_ = false;
 
     static float fl(uint32_t u) {
@@ -521,9 +523,9 @@ private:
         ++draws;
         fp_off_ = ~0u;
         const uint32_t p = prim_;
-        if (p == n::kPrimPoints || p == n::kPrimLines || p == n::kPrimLineLoop || p == n::kPrimLineStrip)
-            return fail("points and lines are not modelled");
-        if (st_[n::kPolygonOffsetFillEnable / 4]) return fail("polygon offset is not modelled");
+        if (st_[n::kPolygonOffsetFillEnable / 4] || st_[n::kPolygonOffsetLineEnable / 4] || st_[n::kPolygonOffsetPointEnable / 4])
+            return fail("polygon offset is not modelled");
+        if (st_[n::kLineSmoothEnable / 4]) return fail("smooth lines are not modelled");
         if (st_[n::kPolygonModeFront / 4] && st_[n::kPolygonModeFront / 4] != 0x1b02) return fail("polygon mode");
         std::vector<Vtx> vs(batch_.size());
         for (size_t i = 0; i < batch_.size(); ++i)
@@ -531,7 +533,21 @@ private:
         const uint32_t nv = uint32_t(vs.size());
         const bool first = st_[n::kFlatshadeFirst / 4];
         auto tri = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t provoke) { return triangle(vs[a], vs[b], vs[c], vs[provoke]); };
+        auto line = [&](uint32_t a, uint32_t b) { return segment(vs[a], vs[b], vs[first ? a : b]); };
         switch (p) {
+        case n::kPrimPoints:
+            for (uint32_t i = 0; i < nv; ++i)
+                if (!point(vs[i])) return false;
+            break;
+        case n::kPrimLines:
+            for (uint32_t i = 0; i + 1 < nv; i += 2)
+                if (!line(i, i + 1)) return false;
+            break;
+        case n::kPrimLineStrip: case n::kPrimLineLoop:
+            for (uint32_t i = 0; i + 1 < nv; ++i)
+                if (!line(i, i + 1)) return false;
+            if (p == n::kPrimLineLoop && nv > 2 && !segment(vs[nv - 1], vs[0], vs[first ? nv - 1 : 0])) return false;
+            break;
         case n::kPrimTriangles:
             for (uint32_t i = 0; i + 2 < nv; i += 3)
                 if (!tri(i, i + 1, i + 2, first ? i : i + 2)) return false;
@@ -555,6 +571,71 @@ private:
         default: break;
         }
         return true;
+    }
+
+    Win window(const Vtx& v, const Vtx& provoke) const {
+        float sc[3], tr[3];
+        for (int k = 0; k < 3; ++k) sc[k] = fl(st_[n::kViewportScale / 4 + k]), tr[k] = fl(st_[n::kViewportTranslate / 4 + k]);
+        Win w;
+        const float iw = 1.0f / v.clip[3];
+        w.x = v.clip[0] * iw * sc[0] + tr[0], w.y = v.clip[1] * iw * sc[1] + tr[1], w.z = v.clip[2] * iw * sc[2] + tr[2], w.w = iw;
+        for (int e = 0; e < 23; ++e)
+            for (int k = 0; k < 4; ++k) w.v[e][k] = v.out[e][k] * iw, w.flat[e][k] = provoke.out[e][k];
+        return w;
+    }
+
+    // Aliased points: a square of the point size around the centre, dropped when the centre is clipped (GL); the size
+    // from the vertex program with RESULT_EN bit 5, else POINT_SIZE (UNVERIFIED)
+    bool point(const Vtx& v) {
+        const float w = v.clip[3];
+        for (int k = 0; k < 3; ++k)
+            if (!(v.clip[k] >= -w && v.clip[k] <= w)) return true;
+        const float size = st_[n::kVpResultEn / 4] & n::kResultEnPointSize ? v.out[6][0] : fl(st_[n::kPointSize / 4]);
+        if (!(size > 0)) return true;
+        Win c = window(v, v);
+        const float h = size * 0.5f;
+        Win q[4] = {c, c, c, c};
+        q[0].x -= h, q[0].y -= h, q[1].x += h, q[1].y -= h, q[2].x += h, q[2].y += h, q[3].x -= h, q[3].y += h;
+        kind_ = kPoint, pt_x_ = c.x, pt_y_ = c.y, pt_size_ = size;
+        const bool ok = raster(q[0], q[1], q[2]) && raster(q[0], q[2], q[3]);
+        kind_ = kTri;
+        return ok;
+    }
+
+    // Aliased lines: the segment clipped, then the parallelogram of the width along the minor axis, both ends one
+    // 1/256 pixel back along the major axis: the first pixel column in, the last out (GL diamond exit, UNVERIFIED)
+    bool segment(const Vtx& a0, const Vtx& b0, const Vtx& provoke) {
+        float t0 = 0, t1 = 1;
+        for (int plane = 0; plane < 6; ++plane) {
+            const int ax = plane / 2;
+            const float da = plane & 1 ? a0.clip[3] - a0.clip[ax] : a0.clip[3] + a0.clip[ax];
+            const float db = plane & 1 ? b0.clip[3] - b0.clip[ax] : b0.clip[3] + b0.clip[ax];
+            if (da < 0 && db < 0) return true;
+            if (da < 0) t0 = std::fmax(t0, da / (da - db));
+            else if (db < 0) t1 = std::fmin(t1, da / (da - db));
+        }
+        if (!(t0 < t1)) return true;
+        auto lerp = [&](float t) {
+            Vtx r;
+            for (int k = 0; k < 4; ++k) r.clip[k] = a0.clip[k] + t * (b0.clip[k] - a0.clip[k]);
+            for (int e = 0; e < 23; ++e)
+                for (int k = 0; k < 4; ++k) r.out[e][k] = a0.out[e][k] + t * (b0.out[e][k] - a0.out[e][k]);
+            return r;
+        };
+        const Win a = window(t0 > 0 ? lerp(t0) : a0, provoke), b = window(t1 < 1 ? lerp(t1) : b0, provoke);
+        const float dx = b.x - a.x, dy = b.y - a.y;
+        if (dx == 0 && dy == 0) return true;
+        const float h = float(st_[n::kLineWidth / 4] & 0xff) / 16.0f;
+        const bool xmajor = std::fabs(dx) >= std::fabs(dy);
+        const float ox = xmajor ? 0 : h, oy = xmajor ? h : 0;
+        const float bx = xmajor ? (dx > 0 ? 1.0f / 256 : -1.0f / 256) : 0, by = xmajor ? 0 : (dy > 0 ? 1.0f / 256 : -1.0f / 256);
+        Win q[4] = {a, b, b, a};
+        const float sgn[4] = {-1, -1, 1, 1};
+        for (int k = 0; k < 4; ++k) q[k].x += sgn[k] * ox - bx, q[k].y += sgn[k] * oy - by;
+        kind_ = kLine;
+        const bool ok = raster(q[0], q[1], q[2]) && raster(q[0], q[2], q[3]);
+        kind_ = kTri;
+        return ok;
     }
 
     // Sutherland-Hodgman against -w <= x, y, z <= w (z from 0 with DEPTH_CONTROL's clamp bits off: D3D range)
@@ -622,8 +703,8 @@ private:
         if (area == 0.0f) return true;
         // the surface's rows go down: a counter-clockwise triangle on screen has a negative area here
         const bool ccw = area < 0;
-        const bool front = (st_[n::kFrontFace / 4] == n::kGlCw) ? !ccw : ccw;
-        if (st_[n::kCullFaceEnable / 4]) {
+        const bool front = kind_ != kTri || ((st_[n::kFrontFace / 4] == n::kGlCw) ? !ccw : ccw); // points and lines face front
+        if (kind_ == kTri && st_[n::kCullFaceEnable / 4]) {
             const uint32_t cf = st_[n::kCullFace / 4];
             if (cf == n::kGlFrontAndBack || (cf == n::kGlFront && front) || (cf == n::kGlBack && !front)) return true;
         }
@@ -688,6 +769,14 @@ private:
                 }
                 if (in == 3) q.in[3][l][1] = q.in[3][l][2] = q.in[3][l][3] = NAN;
             }
+            // sprites: (s, t, 0, 1) across the point from its upper left corner in the texcoords POINT_SPRITE names
+            const uint32_t sprite = st_[n::kPointSprite / 4];
+            if (kind_ == kPoint && (sprite & n::kPointSpriteEnable))
+                for (uint32_t tc = 0; tc < 8; ++tc) {
+                    if (!(sprite >> (8 + tc) & 1)) continue;
+                    q.in[4 + tc][l][0] = (px + 0.5f - pt_x_) / pt_size_ + 0.5f, q.in[4 + tc][l][1] = (py + 0.5f - pt_y_) / pt_size_ + 0.5f;
+                    q.in[4 + tc][l][2] = 0.0f, q.in[4 + tc][l][3] = 1.0f;
+                }
             q.in[14][l][0] = front ? 1.0f : -1.0f;
             q.in[14][l][1] = q.in[14][l][2] = q.in[14][l][3] = NAN;
         }

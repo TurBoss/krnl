@@ -67,6 +67,8 @@ enum : uint32_t {
 };
 
 constexpr uint32_t kNi = 0x40000000; // header bit: the words go to one method
+constexpr uint32_t kPointSpriteEnable = 1;     // POINT_SPRITE; bits 8-15: texcoords the point coordinate replaces
+constexpr uint32_t kResultEnPointSize = 1u << 5; // VP_RESULT_EN: point size of the vertex program (nv30_draw.c PSIZE)
 
 // RT_FORMAT
 enum : uint32_t {

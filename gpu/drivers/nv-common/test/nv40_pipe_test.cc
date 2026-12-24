@@ -755,6 +755,64 @@ void case_misc() {
     compare(sc, "clears, constant attributes, FragCoord", 8);
 }
 
+// Aliased points of several sizes, from POINT_SIZE and from the vertex program, sprites with both origins; lines,
+// strips and loops of widths 1 to 4, some crossing the view volume
+void case_points_lines() {
+    std::vector<float> pos;
+    for (uint32_t i = 0; i < 48; ++i) {
+        const float x = frand(-1.1f, 1.1f), y = frand(-1.1f, 1.1f);
+        pos.insert(pos.end(), {x, y, frand(-0.9f, 0.9f), 1.0f, frand(0, 1), frand(0, 1), frand(0, 1), 1.0f, frand(1.0f, 9.0f)});
+    }
+    const P::Mem vb = buf(pos, 4);
+    {
+        Prog pr;
+        if (!program(pr, kVsColor, kFsColor)) return;
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        sc.vbuf(0, vb, 36);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 0, PipeFmt::kR32G32B32A32Float, 16);
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.st.rs.point_size = float(1 + rnd() % 6);
+        sc.draw(PipePrim::kPoints, 12, 0);
+        compare(sc, "points", 12);
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.st.rs.line_width = 1.0f;
+        sc.draw(PipePrim::kLines, 8, 12);
+        sc.draw(PipePrim::kLineStrip, 6, 20);
+        compare(sc, "lines", 10);
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.st.rs.line_width = float(2 + rnd() % 3);
+        sc.draw(PipePrim::kLineLoop, 5, 26);
+        sc.st.rs.flags |= abi::kPipeRsFlatShade;
+        sc.draw(PipePrim::kLines, 6, 31);
+        compare(sc, "wide lines", 16);
+    }
+    for (uint32_t lower = 0; lower < 2; ++lower) {
+        Prog pr;
+        const char* vs = "attribute vec4 pos; attribute float psz; void main() { gl_PointSize = psz; gl_Position = pos; }\n";
+        const char* fs = "void main() { gl_FragColor = vec4(gl_PointCoord, 0.5, 1.0); }\n";
+        if (!program(pr, vs, fs)) return;
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        sc.vbuf(0, vb, 36);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("psz", 0, PipeFmt::kR32Float, 32);
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.st.rs.flags |= abi::kPipeRsPointSprite | (lower ? abi::kPipeRsPointSpriteLowerLeft : 0u);
+        if (g_cfg->curie) { // NV3x declines the program's point size
+            sc.st.rs.flags |= abi::kPipeRsProgPointSize;
+            sc.draw(PipePrim::kPoints, 10, 37);
+            compare(sc, lower ? "sprites, lower left" : "sprites", 12);
+        }
+        sc.st.rs.flags &= ~abi::kPipeRsProgPointSize; // the program's size is ignored
+        sc.st.rs.point_size = 4.0f;
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.draw(PipePrim::kPoints, 10, 37);
+        compare(sc, "sprites, fixed size", 12);
+    }
+}
+
 void run_device(const DevCfg& c, uint32_t seed) {
     g_where = std::string(c.name) + " seed " + std::to_string(seed);
     g_rng = seed;
@@ -777,6 +835,7 @@ void run_device(const DevCfg& c, uint32_t seed) {
     run("uniforms", case_uniforms);
     run("mrt", case_mrt);
     run("misc", case_misc);
+    run("points and lines", case_points_lines);
 }
 
 } // namespace

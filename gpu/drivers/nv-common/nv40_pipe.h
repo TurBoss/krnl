@@ -110,6 +110,7 @@ inline bool vtx_format(PipeFmt f, uint32_t& type, uint32_t& size, uint32_t& elem
 // ---- texture layout (nv30_miptree.c) ----
 
 constexpr uint32_t kMaxTexSize = 4096, kMaxTex3dSize = 512; // nv30_screen.c: 13 2D levels, 10 3D levels
+constexpr float kMaxPointSize = 64.0f, kMaxLineWidth = 10.0f; // nv30_screen.c nv30_screen_get_paramf
 
 struct TexLayout {
     bool swizzled = false;
@@ -218,6 +219,7 @@ struct DrawPlan {
     uint32_t prim = 0;
     uint32_t color_mask = 0, mrt_mask = 0;
     uint32_t shade = kGlSmooth;
+    uint32_t point_sprite = 0; // POINT_SPRITE: enable, the texcoord the point coordinate replaces
     bool stencil = false, empty = false;
     UnitPlan units[16];
     uint32_t nunits = 0, units_mask = 0;
@@ -344,17 +346,15 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     if (st.gfx_stores) return refuse(why, "draw: storage");
     if (st.views > 1 || P::target_samples(st) > 1) return refuse(why, "draw: viewports or samples");
     if (dr.instances != 1 || dr.base_instance) return refuse(why, "draw: instances");
-    switch (dr.prim) {
-    case abi::PipePrim::kTriangles: case abi::PipePrim::kTriangleStrip: case abi::PipePrim::kTriangleFan:
-    case abi::PipePrim::kQuads: case abi::PipePrim::kQuadStrip: case abi::PipePrim::kPolygon:
-        p.prim = static_cast<uint32_t>(dr.prim) + 1; // BEGIN_END: GL order from 1
-        break;
-    default: return refuse(why, "draw: points and lines");
-    }
+    if (dr.prim > abi::PipePrim::kPolygon) return refuse(why, "draw: primitive");
+    p.prim = static_cast<uint32_t>(dr.prim) + 1; // BEGIN_END: GL order from 1
     const P::Raster& rs = st.rs;
-    constexpr uint32_t kRsRefused = abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp | abi::kPipeRsLineStipple | abi::kPipeRsPolyStipple;
+    constexpr uint32_t kRsRefused = abi::kPipeRsClipHalfZ | abi::kPipeRsDepthClamp | abi::kPipeRsLineStipple | abi::kPipeRsPolyStipple |
+                                    abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth;
     if (rs.flags & kRsRefused) return refuse(why, "draw: raster mode");
     if ((rs.flags & abi::kPipeRsTwoSide) && !c40) return refuse(why, "draw: two-sided colours");
+    // NV3x has no VP_RESULT_EN: how it picks the program's point size is not known (Mesa NV30 sets none)
+    if (!c40 && dr.prim == abi::PipePrim::kPoints && (rs.flags & abi::kPipeRsProgPointSize)) return refuse(why, "draw: program point size (NV30)");
     if (rs.clip_mask) return refuse(why, "draw: clip distances");
     if (rs.poly_front != abi::PipePolyMode::kFill || rs.poly_back != abi::PipePolyMode::kFill) return refuse(why, "draw: polygon mode");
     if ((rs.flags & abi::kPipeRsOffsetFill) && (rs.offset_factor != 0.0f || rs.offset_units != 0.0f)) return refuse(why, "draw: polygon offset");
@@ -399,6 +399,9 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     if (vs->vp.int_attribs) return refuse(why, "draw: integer attributes");
     p.vs = vs;
     fp::Key key;
+    bool pcoord = false;
+    for (size_t i = 0; i < st.fs_ir->inputs.size(); ++i) pcoord = pcoord || st.fs_ir->inputs[i].sem == S::Sem::kPointCoord;
+    key.pcoord_flip = pcoord && (rs.flags & abi::kPipeRsPointSpriteLowerLeft);
     const bool all = st.fs_ir->color0_all && st.ncolor > 1;
     if (all && trait_no_rt_broadcast(d)) key.targets = static_cast<uint8_t>(st.ncolor);
     for (uint32_t i = 0; i < st.ncolor && r8b8; ++i)
@@ -406,6 +409,8 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     if (!(p.fv = fp_variant(d, fs, *st.fs_ir, key, why))) return false;
     const fp::Program& fpr = p.fv->prog;
     t.broadcast = all && key.targets == 1;
+    // sprites: the point coordinate replaces its texcoord across each point (nv30_state_validate.c point coord)
+    if (dr.prim == abi::PipePrim::kPoints && fpr.pcoord != fp::kNoTexcoord) p.point_sprite = kPointSpriteEnable | 1u << (8 + fpr.pcoord);
     // targets the program writes no colour to keep their pixels
     const uint32_t written = t.broadcast ? (1u << st.ncolor) - 1u : fpr.colors;
     if (!c40 && st.ncolor > 1 && (written & 3) != 3) return refuse(why, "draw: target without a colour (NV30)");
@@ -555,13 +560,14 @@ template <typename D> bool send_vp(D* d, const P::State& st, const ShaderObj* vs
     }
     // and the texcoords the fragment program reads (nv30_vertprog.c vp_or)
     uint32_t results = v.result_en;
+    if (!(st.rs.flags & abi::kPipeRsProgPointSize)) results &= ~kResultEnPointSize; // POINT_SIZE instead
     for (uint32_t i = 0; i < 10; ++i)
         if (fp_texcoords >> i & 1) results |= vp::result_en_texcoord(static_cast<uint8_t>(i));
     start_vp(d, 0, v.attribs, results);
     return true;
 }
 
-template <typename D> bool send_fp(D* d, const P::State& st, const FpVariant* fv, uint32_t height) {
+template <typename D> bool send_fp(D* d, const P::State& st, const FpVariant* fv, uint32_t height, uint32_t point_sprite) {
     PipeCtx& c = d->p3d;
     const fp::Program& f = fv->prog;
     const uint32_t n = static_cast<uint32_t>(f.words.size());
@@ -583,7 +589,7 @@ template <typename D> bool send_fp(D* d, const P::State& st, const FpVariant* fv
     const P::Raster& rs = st.rs;
     const bool lower_left = rs.flags & abi::kPipeRsFragCoordLowerLeft;
     const uint32_t at = rs.coord_row != abi::kPipeNone ? rs.coord_row : height;
-    set_coords(d, lower_left ? at : 0u, lower_left ? 0x1000u : 0u, 0); // COORD_CONVENTIONS ORIGIN_INVERTED
+    set_coords(d, lower_left ? at : 0u, lower_left ? 0x1000u : 0u, point_sprite); // COORD_CONVENTIONS ORIGIN_INVERTED
     return true;
 }
 
@@ -624,7 +630,7 @@ template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan&
         add(d, m + 20, gl_stencil_op(s.fail)), add(d, m + 24, gl_stencil_op(s.zfail)), add(d, m + 28, gl_stencil_op(s.zpass));
     }
     const bool z = p.t.has_zeta;
-    add(d, kPolygonOffsetFillEnable, 0);
+    add(d, kPolygonOffsetPointEnable, 0), add(d, kPolygonOffsetLineEnable, 0), add(d, kPolygonOffsetFillEnable, 0);
     // depth writes without the test: a test that always passes
     add(d, kDepthFunc, z && !ds.depth_test ? kGlNever + 7 : gl_compare(ds.depth_func));
     add(d, kDepthWriteEnable, z && ds.depth_write ? 1u : 0u);
@@ -638,6 +644,11 @@ template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan&
     add(d, kFlatshadeFirst, rs.flags & abi::kPipeRsFlatFirst ? 1u : 0u);
     if (c40) add(d, 0x142c, rs.flags & abi::kPipeRsTwoSide ? 1u : 0u); // VERTEX_TWO_SIDE_ENABLE
     add(d, kDepthControl, 0);
+    // aliased points and lines: sizes in the hardware's limits (nv30_screen.c), the width in 1/8 pixel (nv30_state.c)
+    const float ps = rs.point_size < 1.0f ? 1.0f : rs.point_size > kMaxPointSize ? kMaxPointSize : rs.point_size;
+    const float lw = rs.line_width < 1.0f ? 1.0f : rs.line_width > kMaxLineWidth ? kMaxLineWidth : rs.line_width;
+    add(d, kPointSize, fbits(ps));
+    add(d, kLineWidth, static_cast<uint32_t>(lw * 8.0f)), add(d, kLineSmoothEnable, 0);
     nv40::send_state(d, c.state.data(), static_cast<uint32_t>(c.state.size()));
 }
 
@@ -661,7 +672,7 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
     set_viewport(d, sc, tr, vp.znear, vp.zfar, 0, 0, p.rt_w, p.rt_h);
     send_scissor(d, st, p.rt_w, p.rt_h);
     send_raster(d, st, p);
-    if (!send_vp(d, st, p.vs, p.fv->prog.texcoords) || !send_fp(d, st, p.fv, p.rt_h)) return refuse(why, "draw: program memory");
+    if (!send_vp(d, st, p.vs, p.fv->prog.texcoords) || !send_fp(d, st, p.fv, p.rt_h, p.point_sprite)) return refuse(why, "draw: program memory");
     for (uint32_t i = 0; i < p.nunits; ++i) set_texture(d, p.units[i].unit, p.units[i].t);
     for (uint32_t u = 0; u < 16; ++u)
         if ((c.tex_on & ~p.units_mask) >> u & 1) disable_texture(d, u);
@@ -830,7 +841,7 @@ template <typename D> struct PipeHooks {
         c.max_vs_insts = c40 ? vp::kNv40.insns : vp::kNv30.insns;
         c.max_fs_insts = (c40 ? fp::kNv40.slots : fp::kNv30.slots) / 2; // an inline constant takes a slot
         c.max_temps = c40 ? vp::kNv40.temps : vp::kNv30.temps;
-        c.max_point_size = c.max_line_width = fbits(1.0f);
+        c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
         c.sample_counts = 1;
     }
     static uint32_t fmt_caps(FbDev* b, PipeFmt f) {
