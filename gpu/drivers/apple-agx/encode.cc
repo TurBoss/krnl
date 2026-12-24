@@ -382,10 +382,23 @@ bool border_colour(const pp::Sampler& s, desc::BorderColour& b) {
 
 namespace fm = gpu::fmath;
 
+// Border channel bits where they are not the format's (agx_border.c:33-84, 114): sRGB colour channels 12,
+// compressed formats their decoded precision
+uint32_t border_bits(const fmt::Info& fi, int comp, uint32_t n) {
+    namespace ch = desc::channels;
+    if (fi.srgb && comp < 3) return 12;
+    switch (fi.channels) {
+    case ch::kEacR11: case ch::kEacRg11: return 11;
+    case ch::kBc4: case ch::kBc5: return 14;
+    case ch::kBc6h: case ch::kBc6hUfloat: return 16;
+    default: return fi.block_compressed ? 8 : n;
+    }
+}
+
 // Custom border in the memory channels of the texture format, each in its own type (agx_border.c:115-175)
 bool custom_border(const pp::Sampler& s, abi::PipeFmt f, uint32_t out[4]) {
     fmt::Info fi;
-    if (!fmt::info(f, fi) || fi.block_compressed) return false;
+    if (!fmt::info(f, fi)) return false;
     uint8_t mem[4] = {};
     for (uint32_t c = 0; c < 4; ++c)
         if (static_cast<uint32_t>(fi.swz[c]) < 4) mem[static_cast<uint32_t>(fi.swz[c])] = fi.bits[c];
@@ -394,8 +407,9 @@ bool custom_border(const pp::Sampler& s, abi::PipeFmt f, uint32_t out[4]) {
         int comp = -1; // the first component the format's swizzle reads from channel m
         for (int c = 3; c >= 0; --c)
             if (static_cast<int>(fi.swz[c]) == m) comp = c;
-        const uint32_t n = mem[m];
-        if (comp < 0 || !n) continue;
+        if (comp < 0) continue;
+        const uint32_t n = border_bits(fi, comp, mem[m]);
+        if (!n) continue;
         uint32_t raw;
         __builtin_memcpy(&raw, &s.border[comp], 4);
         // Z24 is kept as Z32F, which is not clamped (agx_state.c:481-494)

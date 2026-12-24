@@ -176,8 +176,9 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   bytes, followed by the border in the format's memory channels and their types (unorm and snorm rounded to even,
   integers clamped, 16-bit floats as halves; agx_border.c), with the sampler state count "8/16 extended"
   (agx_state.c:2797-2838, agx_helpers.h:20-40). The F11/F10/F9 channels of R11G11B10F and RGB9E5 take halves as
-  Mesa's float channels of up to 16 bits (u_format.yaml:829-840, agx_border.c:139-141), the exponent 0. Compressed
-  formats are declined: their descriptions have no channels and Mesa writes 0.
+  Mesa's float channels of up to 16 bits (u_format.yaml:829-840, agx_border.c:139-141), the exponent 0. The colour
+  channels of sRGB formats take 12 bits (agx_border.c:114), compressed formats their decoded precision
+  (agx_border.c:33-84): EAC 11 bits, RGTC 14, BPTC float halves, the others unorm 8 (sRGB colour 12).
 - Depth/stencil textures: BOs in the driver layout (`Texture::driver_zs`) sample their depth plane as R16 unorm or
   R32 float (Z24 kept as Z32F) and the S8 plane of a stencil view as R8 uint, GPU tiled, single level, with the
   R001 swizzle of the ZS rows (formats.c); custom borders follow Mesa's `fixup_border_zs` (Z24 clamped). Format
@@ -308,8 +309,12 @@ sampler bit and the cull word (hand mutations 6/6). GL 3.0 formats: integer text
 renderable, as Mesa (agx_pipe.c:2265-2267). encode_test `t_integer` runs integer texel fetches into integer targets
 of 8, 16 and 32-bit channels and RGB10A2UI on the interpreter (raw words in the tile, blending ignored, XOR logic
 op applied, descriptor and PBE type, end-of-tile store format against formats.c:87-135), `t_gl30_formats` the
-RGTC descriptors and float depth layouts; hand mutations of the integer paths 9/9. BC1-3, BC6H/BC7 and ETC2 are in
-the format table but not claimed (`kPipeFeatTexCompressed`, `kPipeFeat2TexBptc`, `kPipeFeat2TexEtc2`).
+float depth layouts; hand mutations of the integer paths 9/9. Block-compressed formats are claimed as Mesa does
+(`kPipeFeatTexCompressed` BC1-3, `kPipeFeatTexRgtc`, `kPipeFeat2TexBptc`, `kPipeFeat2TexEtc2` with EAC): encode_test
+`t_compressed` checks every one's descriptor (channels against formats.c:204-275, type, swizzle, size in texels,
+sRGB bit), its caps, and `pipe_tex_write`/`pipe_tex_read` of sub-rectangles in texels landing as whole blocks where a
+read of the full level finds them (partial edge blocks, two levels); `t_border` their custom borders; hand
+mutations of the border precision 6/6 and the claims 3/3.
 
 ## Conformance gaps (2026-12-24)
 
@@ -492,6 +497,9 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
    GL_EXT_texture_integer), arb_texture_float and arb_color_buffer_float filtering, ext_packed_float,
    ext_texture_shared_exponent (sampling only), arb_depth_buffer_float (fbo-depth-formats, depthstencil-render-miplevels
    with 32F_8), ext_texture_compression_rgtc and arb_texture_gather tests: against the software path.
+   Compressed formats: piglit ext_texture_compression_s3tc (s3tc-texsubimage, s3tc-teximage), arb_texture_compression_bptc
+   (bptc-modes, bptc-float-modes), oes_compressed_etc2_texture (etc2 miptree), texture border colour tests of
+   compressed and sRGB formats (texwrap formats-s3tc, texwrap GL_EXT_texture_sRGB).
 8. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
 9. Without the options the firmware is not touched and gpu-srv renders in software.
 
@@ -579,6 +587,8 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 - Storage: the `atomic` encoding (applegpu models bits 45-46 as one field that selects 64-bit min/max with
   cmpxchg; Mesa's reading is used), the hardware dropping helper stores, NaN depth under ALWAYS for NEVER, the
   barrier sequence, and that writes of a pass are visible to later passes without more than the pass end.
+- Compressed formats: decoding of BC1-7, ETC2 and EAC by the texture unit as Mesa claims it, the border precisions
+  of agx_border.c (12-bit sRGB colour, 14-bit RGTC, 11-bit EAC) and that BC1 three-colour blocks read alpha 0.
 - GL 3.0 formats: texture_load of integer formats returning 32-bit words (sint sign-extended, assumed by the
   integer test's texel model), the PBE packing RGB10A2UI from I16 tile channels and truncating 8 and 16-bit
   integers, BC4/BC5 decoding and 32-bit float filtering as Mesa claims them.

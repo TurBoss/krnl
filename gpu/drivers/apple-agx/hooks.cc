@@ -203,6 +203,8 @@ void caps(FbDev*, abi::PipeCaps& c) {
     // (agx_pipe.c:2054-2055), Z32F with S8, BC4/BC5 (encode_test t_integer, t_gl30_formats)
     c.features |= abi::kPipeFeatInteger | abi::kPipeFeatFmtWide | abi::kPipeFeatTexFloat | abi::kPipeFeatDepthFloat |
                   abi::kPipeFeatTexRgtc;
+    // BC1-3, BPTC, ETC2 and EAC sampled as Mesa claims them (formats.c:204-275; encode_test t_compressed)
+    c.features |= abi::kPipeFeatTexCompressed;
     c.max_gather_comps = 4; // Tg4 on every target with offsets, Lodq (agx_pipe.c:2141)
     // Mesa agx_pipe.c: 16384 2D and cube, 2048 layers and 3D
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
@@ -218,7 +220,8 @@ void caps(FbDev*, abi::PipeCaps& c) {
     // and image_write
     c.features2 = abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores | abi::kPipeFeat2FloatExchange |
                   abi::kPipeFeat2CullDistance | // cull distances by discard (agx_nir_lower_cull_distance.c)
-                  abi::kPipeFeat2StencilTarget; // ZLS loads and stores the S8 plane from its own address
+                  abi::kPipeFeat2StencilTarget | // ZLS loads and stores the S8 plane from its own address
+                  abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2;
     c.max_gfx_storage_bufs = pp::kMaxGfxStorageBufs, c.max_gfx_images = pp::kMaxGfxImages;
     if (g_pipe->b.submit_compute) {
         c.features |= abi::kPipeFeatCompute;

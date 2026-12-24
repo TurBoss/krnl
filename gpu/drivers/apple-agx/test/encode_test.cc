@@ -1168,6 +1168,16 @@ void t_border() {
         {"b5g6r5 unorm", abi::PipeFmt::kB5G6R5Unorm, {1.0f, 0.5f, 0.0f, 1.0f}, {0, 32, 31, 0}},
         {"r11g11b10 float", abi::PipeFmt::kR11G11B10Float, {0.5f, -2.0f, 65504.0f, 0.25f}, {0x3800, 0xc000, 0x7bff, 0}},
         {"r9g9b9e5 float", abi::PipeFmt::kR9G9B9E5Float, {1.0f, 0.0f, 3.0f, 0.5f}, {0x3c00, 0, 0x4200, 0}},
+        // agx_border.c:33-84, 114: sRGB colour channels in 12 bits, compressed formats in their decoded precision
+        {"rgba8 srgb", abi::PipeFmt::kR8G8B8A8Srgb, {0.5f, 0.25f, 1.0f, 0.6f}, {2048, 1024, 4095, 153}},
+        {"bgra8 srgb", abi::PipeFmt::kB8G8R8A8Srgb, {1.0f, 0.0f, 0.2f, 0.6f}, {819, 0, 4095, 153}},
+        {"bc1 unorm", abi::PipeFmt::kBc1Unorm, {0.5f, 0.25f, 1.0f, 0.0f}, {128, 64, 255, 0}},
+        {"bc3 srgb", abi::PipeFmt::kBc3Srgb, {0.5f, 0.25f, 1.0f, 0.6f}, {2048, 1024, 4095, 153}},
+        {"bc4 snorm", abi::PipeFmt::kBc4Snorm, {-0.5f, 1.0f, 1.0f, 1.0f}, {0x3000, 0, 0, 0}},
+        {"bc5 unorm", abi::PipeFmt::kBc5Unorm, {0.5f, 1.0f, 1.0f, 1.0f}, {8192, 16383, 0, 0}},
+        {"eac rg11 snorm", abi::PipeFmt::kEacRg11Snorm, {1.0f, -1.0f, 0, 0}, {1023, 0x401, 0, 0}},
+        {"bc6h ufloat", abi::PipeFmt::kBc6hUfloat, {0.5f, -2.0f, 1.0f, 0.25f}, {0x3800, 0xc000, 0x3c00, 0}},
+        {"etc2 rgb8a1 unorm", abi::PipeFmt::kEtc2Rgb8A1Unorm, {0.2f, 0.4f, 0.6f, 1.0f}, {51, 102, 153, 255}},
     };
     for (const Case& c : cs) {
         Fixture fx;
@@ -1209,7 +1219,7 @@ void t_border() {
         st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
         enc::shader_destroy(fx.g, fs);
     }
-    // Black and white borders stay compact; compressed formats have no known custom form
+    // Black and white borders stay compact
     Fixture fx;
     pp::State& st = *fx.st;
     sh::Module m = tex_fs(0);
@@ -1224,7 +1234,7 @@ void t_border() {
     const char* why = nullptr;
     check("opaque black border", enc::supported(fx.g, st, d, &why));
     tb.samp.border[0] = 0.5f;
-    check("custom border of a compressed format declined", !enc::supported(fx.g, st, d, &why));
+    check("custom border of a compressed format", enc::supported(fx.g, st, d, &why));
     st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
     enc::shader_destroy(fx.g, fs);
 }
@@ -1348,42 +1358,6 @@ void t_integer() {
 
 // GL 3.0 formats beyond 2.1: RGTC and float depth descriptors (EXT_texture_compression_rgtc, ARB_depth_buffer_float)
 void t_gl30_formats() {
-    using desc::TexType;
-    struct Case {
-        abi::PipeFmt fmt;
-        uint32_t channels;
-        TexType type;
-    };
-    const Case cs[] = {
-        {abi::PipeFmt::kBc4Unorm, desc::channels::kBc4, TexType::kUnorm}, {abi::PipeFmt::kBc4Snorm, desc::channels::kBc4, TexType::kSnorm},
-        {abi::PipeFmt::kBc5Unorm, desc::channels::kBc5, TexType::kUnorm}, {abi::PipeFmt::kBc5Snorm, desc::channels::kBc5, TexType::kSnorm},
-    };
-    for (const Case& c : cs) {
-        Fixture fx;
-        pp::State& st = *fx.st;
-        sh::Module m = tex_fs(0);
-        enc::Shader* fs = enc::shader_create(m);
-        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
-        pp::TexBinding& tb = st.tex[pp::kStageFs][0];
-        tb.tex.fmt = c.fmt, tb.tex.mem = {0x20000, 1024}, tb.tex.width = tb.tex.height = 16;
-        tb.samp.min = tb.samp.mag = abi::PipeFilter::kLinear;
-        pp::Draw d;
-        d.count = 3;
-        enc::Pass pass;
-        const char* why = nullptr;
-        const bool drew = enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why);
-        check("rgtc draw", drew);
-        enc::PassWords w;
-        const uint8_t* stream = drew && enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
-        Vdm vd;
-        if (stream) decode_draw(stream, vd);
-        const uint8_t* pw = stream ? fx.mock.at(vd.ppp, vd.ppp_words * 4) : nullptr;
-        const Usc fu = pw ? decode_usc(fx.mock, kUscBase + (uint64_t{decode_ppp(pw).fs[1]} >> 6 << 6)) : Usc{};
-        const uint8_t* td = fu.textures.size() == 1 ? fx.mock.at(fu.textures[0].buffer, 24) : nullptr;
-        check("rgtc descriptor", td && bits(td, 6, 7) == c.channels && bits(td, 13, 3) == static_cast<uint32_t>(c.type));
-        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
-        enc::shader_destroy(fx.g, fs);
-    }
     // Z32F with and without a stencil plane as depth targets: ZLS format 32F
     for (abi::PipeFmt f : {abi::PipeFmt::kZ32Float, abi::PipeFmt::kZ32FloatS8X24Uint}) {
         enc::ZsLayout zl;
@@ -2439,6 +2413,121 @@ struct FakeBackend {
 };
 FakeBackend* g_be = nullptr;
 
+// Block-compressed formats: descriptors against formats.c:204-275 and cmdbuf.xml (Channels 0x58-0x5c, 0x74-0x7b),
+// sampling swizzles of their Gallium descriptions, the caps, and pipe_tex_write/read in blocks at their place
+void t_compressed() {
+    using desc::TexType;
+    using C = desc::Channel;
+    struct Case {
+        abi::PipeFmt fmt;
+        uint32_t channels, bytes;
+        TexType type;
+        bool srgb;
+        C swz[4];
+    };
+    const C kRgba[4] = {C::kR, C::kG, C::kB, C::kA}, kRgb1[4] = {C::kR, C::kG, C::kB, C::k1};
+    const C kR001[4] = {C::kR, C::k0, C::k0, C::k1}, kRg01[4] = {C::kR, C::kG, C::k0, C::k1};
+    auto mk = [](abi::PipeFmt f, uint32_t ch, uint32_t by, TexType t, bool srgb, const C* sw) {
+        Case c{f, ch, by, t, srgb, {}};
+        for (uint32_t i = 0; i < 4; ++i) c.swz[i] = sw[i];
+        return c;
+    };
+    using F = abi::PipeFmt;
+    const TexType U = TexType::kUnorm, S = TexType::kSnorm, Fl = TexType::kFloat;
+    const Case cs[] = {
+        mk(F::kBc1Unorm, 0x74, 8, U, false, kRgba), mk(F::kBc1Srgb, 0x74, 8, U, true, kRgba),
+        mk(F::kBc2Unorm, 0x75, 16, U, false, kRgba), mk(F::kBc2Srgb, 0x75, 16, U, true, kRgba),
+        mk(F::kBc3Unorm, 0x76, 16, U, false, kRgba), mk(F::kBc3Srgb, 0x76, 16, U, true, kRgba),
+        mk(F::kBc4Unorm, 0x77, 8, U, false, kR001), mk(F::kBc4Snorm, 0x77, 8, S, false, kR001),
+        mk(F::kBc5Unorm, 0x78, 16, U, false, kRg01), mk(F::kBc5Snorm, 0x78, 16, S, false, kRg01),
+        mk(F::kBc6hSfloat, 0x79, 16, Fl, false, kRgb1), mk(F::kBc6hUfloat, 0x7a, 16, Fl, false, kRgb1),
+        mk(F::kBc7Unorm, 0x7b, 16, U, false, kRgba), mk(F::kBc7Srgb, 0x7b, 16, U, true, kRgba),
+        mk(F::kEtc2Rgb8Unorm, 0x58, 8, U, false, kRgb1), mk(F::kEtc2Rgb8Srgb, 0x58, 8, U, true, kRgb1),
+        mk(F::kEtc2Rgb8A1Unorm, 0x5a, 8, U, false, kRgba), mk(F::kEtc2Rgb8A1Srgb, 0x5a, 8, U, true, kRgba),
+        mk(F::kEtc2Rgba8Unorm, 0x59, 16, U, false, kRgba), mk(F::kEtc2Rgba8Srgb, 0x59, 16, U, true, kRgba),
+        mk(F::kEacR11Unorm, 0x5b, 8, U, false, kR001), mk(F::kEacR11Snorm, 0x5b, 8, S, false, kR001),
+        mk(F::kEacRg11Unorm, 0x5c, 16, U, false, kRg01), mk(F::kEacRg11Snorm, 0x5c, 16, S, false, kRg01),
+    };
+    Fixture fx;
+    Backend b;
+    b.gpu = fx.g;
+    b.submit = [](void*, const enc::Pass&, const enc::PassWords&, uint64_t& seq) { return seq = 1, true; };
+    b.passed = [](void*, uint64_t) { return true; };
+    b.wait = [](void*, uint64_t) {};
+    b.cpu = [](void*, uint64_t vram) { return g_fx_vram + vram; };
+    g_fx_vram = fx.mock.vram.data();
+    fb::FbDev dev{};
+    check("compressed: hooks attach", attach_pipe(dev, b));
+    abi::PipeCaps caps{};
+    dev.pipe_caps(&dev, caps);
+    check_eq("BC1-3 claimed", caps.features & abi::kPipeFeatTexCompressed, abi::kPipeFeatTexCompressed);
+    check_eq("BPTC claimed", caps.features2 & abi::kPipeFeat2TexBptc, abi::kPipeFeat2TexBptc);
+    check_eq("ETC2 and EAC claimed", caps.features2 & abi::kPipeFeat2TexEtc2, abi::kPipeFeat2TexEtc2);
+    std::mt19937 rng(77);
+    for (const Case& c : cs) {
+        const std::string n = "compressed fmt " + std::to_string(static_cast<uint32_t>(c.fmt));
+        check_eq((n + " caps").c_str(), dev.pipe_fmt_caps(&dev, c.fmt) & (abi::kFmtCapRender | abi::kFmtCapFilter), abi::kFmtCapFilter);
+        // 21x13: partial blocks at the right and bottom edges; level 1 is 10x6
+        pp::State& st = *fx.st;
+        sh::Module m = tex_fs(0);
+        enc::Shader* fs = enc::shader_create(m);
+        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+        pp::TexBinding& tb = st.tex[pp::kStageFs][0];
+        tb = pp::TexBinding{};
+        tb.tex.fmt = c.fmt, tb.tex.width = 21, tb.tex.height = 13, tb.tex.levels = 2, tb.tex.driver_layout = true;
+        layout::Layout l;
+        check((n + " layout").c_str(), enc::tex_layout(tb.tex, l) && l.levels >= 2);
+        tb.tex.mem = {0x20000, l.size};
+        tb.samp.min = tb.samp.mag = abi::PipeFilter::kLinear;
+        pp::Draw d;
+        d.count = 3;
+        enc::Pass pass;
+        const char* why = nullptr;
+        const bool drew = enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why);
+        check((n + " draw").c_str(), drew);
+        enc::PassWords w;
+        const uint8_t* stream = drew && enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+        Vdm vd;
+        if (stream) decode_draw(stream, vd);
+        const uint8_t* pw = stream ? fx.mock.at(vd.ppp, vd.ppp_words * 4) : nullptr;
+        const Usc fu = pw ? decode_usc(fx.mock, kUscBase + (uint64_t{decode_ppp(pw).fs[1]} >> 6 << 6)) : Usc{};
+        const uint8_t* td = fu.textures.size() == 1 ? fx.mock.at(fu.textures[0].buffer, 24) : nullptr;
+        check((n + " descriptor").c_str(), td != nullptr);
+        if (td) {
+            check_eq((n + " channels").c_str(), bits(td, 6, 7), c.channels);
+            check_eq((n + " type").c_str(), bits(td, 13, 3), static_cast<uint32_t>(c.type));
+            for (uint32_t k = 0; k < 4; ++k) check_eq((n + " swizzle").c_str(), bits(td, 16 + 3 * k, 3), static_cast<uint32_t>(c.swz[k]));
+            check_eq((n + " width in texels").c_str(), bits(td, 28, 14) + 1, 21);
+            check_eq((n + " height in texels").c_str(), bits(td, 42, 14) + 1, 13);
+            check_eq((n + " sRGB").c_str(), bits(td, 108, 1), c.srgb);
+            check_eq((n + " gpu layout").c_str(), bits(td, 4, 2), 2);
+            check_eq((n + " address").c_str(), bits(td, 66, 36) << 4, kVramVa + 0x20000);
+        }
+        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+        enc::shader_destroy(fx.g, fs);
+        // Writes of sub-rectangles in texels land as whole blocks where a full level read finds them
+        std::memset(fx.mock.vram.data() + 0x20000, 0, l.size);
+        for (uint32_t lv = 0; lv < 2; ++lv) {
+            const uint32_t bw = lv ? 3 : 6, bh = lv ? 2 : 4; // blocks of 10x6 and 21x13
+            std::vector<uint8_t> want(bw * bh * c.bytes, 0);
+            const uint32_t rx[2] = {4, lv ? 8u : 20u}, rw[2] = {lv ? 4u : 16u, lv ? 2u : 1u};
+            for (uint32_t r = 0; r < 2; ++r) {
+                const uint32_t x = rx[r], y = r ? 4 : 0, wd = rw[r], ht = lv ? (r ? 2u : 4u) : (r ? 9u : 4u);
+                const uint32_t bx = x / 4, by = y / 4, nbx = (wd + 3) / 4, nby = (ht + 3) / 4;
+                std::vector<uint8_t> src(nbx * nby * c.bytes);
+                for (uint8_t& v : src) v = static_cast<uint8_t>(rng());
+                check((n + " write").c_str(), dev.pipe_tex_write(&dev, tb.tex, lv, 0, x, y, wd, ht, src.data()));
+                for (uint32_t j = 0; j < nby; ++j)
+                    std::memcpy(&want[((by + j) * bw + bx) * c.bytes], &src[j * nbx * c.bytes], nbx * c.bytes);
+            }
+            std::vector<uint8_t> got(want.size(), 0xee);
+            check((n + " read").c_str(), dev.pipe_tex_read(&dev, tb.tex, lv, 0, 0, 0, lv ? 10 : 21, lv ? 6 : 13, got.data()));
+            check((n + " blocks in place").c_str(), got == want);
+        }
+    }
+    g_fx_vram = nullptr;
+}
+
 void t_queries() {
     Fixture fx;
     FakeBackend be;
@@ -2606,6 +2695,7 @@ void t_queries() {
 
 int main() {
     t_queries();
+    t_compressed();
     t_integer();
     t_gl30_formats();
     t_draw_end_to_end(false);
