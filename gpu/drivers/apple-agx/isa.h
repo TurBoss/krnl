@@ -99,6 +99,7 @@ enum class Sr : uint8_t {
     kActiveThread = 63, // 0 in fragment helper invocations
     kThreadgroupPosX = 0, kThreadPosInThreadgroupX = 48, // + 1, + 2 for y and z (applegpu.py:24-58)
     kCoreIndex = 20,
+    kLayerId = 2, // threadgroup z: the layer in background and end-of-tile programs (agx_compile.c:1506-1507)
     // Helper programs: request and its argument (applegpu.py:56-58 opfifo, Mesa agx_opcodes.py:145-147)
     kHelperOp = 144, kHelperArgLo = 146, kHelperArgHi = 147,
 };
@@ -213,8 +214,9 @@ public:
     void zs_emit_depth(uint32_t reg);
     void wait_pix(uint32_t i, uint32_t j);
     // End-of-tile store of a target through the PBE descriptor in texture state register pbe (below 64); off_reg:
-    // 32-bit register with the tile buffer byte offset; implicit pixel coordinates (applegpu.py:5815, agx_pack.c:989)
-    void block_image_store(MemFmt fmt, uint32_t pbe, uint32_t off_reg, TexDim dim);
+    // 32-bit register with the tile buffer byte offset; implicit pixel coordinates (applegpu.py:5815, agx_pack.c:989);
+    // array dims: the 16-bit layer at half coord_half, after a 16-bit 0 for multisampled ones (agx_compile.c:898-911)
+    void block_image_store(MemFmt fmt, uint32_t pbe, uint32_t off_reg, TexDim dim, uint32_t coord_half = 0);
     // Image store of four 32-bit registers from r at 32-bit coordinates (x, y, layer or z per dim) of level lod (an
     // immediate) through the PBE descriptor in texture state register pbe (applegpu.py:5894, agx_pack.c:946-987)
     void image_write(Src r, Src coords, uint32_t lod, uint32_t pbe, TexDim dim);

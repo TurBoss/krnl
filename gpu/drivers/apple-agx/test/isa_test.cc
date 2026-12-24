@@ -108,6 +108,11 @@ static void test_encodings() {
     // i32 (2), PBE 7, r40 (half 80: 16 and 1 << 6), 2D multisampled
     expect_bytes("block_image_store ms", [](Emitter& e) { e.block_image_store(MemFmt::kI32, 7, 40, TexDim::k2DMs); },
                  {0xb1, 0xa0, 0x00, 0x80, 0x07, 0x4c, 0x00, 0x01, 0x09, 0x00});
+    // agx_pack.c:1017-1030: layer at half 70 (6 at 16, 1 at 58), i32, PBE 2, r1, 2D array, then 2D multisampled array
+    expect_bytes("block_image_store array", [](Emitter& e) { e.block_image_store(MemFmt::kI32, 2, 1, TexDim::k2DArray, 70); },
+                 {0xb1, 0x84, 0x06, 0x80, 0x02, 0x4b, 0x00, 0x04, 0x09, 0x00});
+    expect_bytes("block_image_store ms array", [](Emitter& e) { e.block_image_store(MemFmt::kI32, 2, 1, TexDim::k2DMsArray, 5); },
+                 {0xb1, 0x84, 0x05, 0x80, 0x02, 0x48, 0x80, 0x00, 0x09, 0x00});
     // agx_pack.c:1140-1150 with R = register half, O = byte offset, F i32, L set
     expect_bytes("stack_store", [](Emitter& e) { e.stack_store(MemFmt::kI32, 0x1, r32(3), 0x124); },
                  {0xb5, 0x1a, 0x40, 0x05, 0x02, 0xc0, 0x12, 0x01});

@@ -119,7 +119,7 @@ struct SoDecl {
     uint16_t offset = 0; // bytes in the buffer's vertex
 };
 struct SoKey {
-    uint8_t vpp = 0; // vertices per primitive, 0: no stream output variant
+    uint8_t vpp = 0; // vertices per primitive, 0: no stream output variant; above so_vpp(prim): adjacency included
     abi::PipePrim prim = abi::PipePrim::kPoints;
     bool flat_first = false; // provoking vertex first: the strip and fan orders of put()
     uint8_t index_bytes = 0; // indexed draws: 1, 2 or 4
@@ -128,12 +128,14 @@ struct SoKey {
     uint8_t nbuf = 0;
     gpu::Vec<SoDecl> decls;
 };
-// Vertices per primitive of a topology when stream output captures it, 0 for those it cannot
-uint32_t so_vpp(abi::PipePrim p);
+// Vertices per primitive of a topology when stream output captures it, with adj every vertex of an adjacency
+// primitive (geometry shader input); 0 for those it cannot
+uint32_t so_vpp(abi::PipePrim p, bool adj = false);
+bool is_adj(abi::PipePrim p);
 // Primitives a draw of n vertices assembles (sw_pipe_geom.cc put())
 uint32_t so_prims(abi::PipePrim p, uint32_t n);
 // Vertex of the draw (0 .. n - 1) at vertex j of primitive p, as the stream output variant computes it
-uint32_t so_vertex(abi::PipePrim prim, bool flat_first, uint32_t n, uint32_t p, uint32_t j);
+uint32_t so_vertex(abi::PipePrim prim, bool flat_first, uint32_t n, uint32_t p, uint32_t j, bool adj = false);
 
 struct Key {
     VertexAttrib attribs[kMaxAttribs];
@@ -143,6 +145,7 @@ struct Key {
     bool clip_z_minus_one = false; // vertex shaders: clip z in [-w, w] (GL), written as (z + w) / 2
     bool flat_colors = false;      // fragment shaders: colour inputs take the provoking vertex value (GL flat shading)
     bool points = false;           // vertex shaders of points: point size written, at least 1 or the fixed size
+    bool layered = false;          // vertex shaders: layered targets, the layer output goes to its UVS slot
     uint32_t lod_bias = 0;         // texture units whose sampler adds an LOD bias (kLodBias)
     uint8_t clip_planes = 0;       // vertex shaders: enabled clip distances (Raster::clip_mask)
     // Cull distances the vertex shader writes (bit 4 index + c): it writes d >= 0 as 1.0 or 0.0 into linear varyings

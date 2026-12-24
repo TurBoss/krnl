@@ -71,7 +71,20 @@ dropping passed write records, which only bounds the list); geometry shaders 34/
 t_gs_hooks: the steps, draw, bindings and memory in `hooks.cc` 9/9); timer queries 48/49 (`fw_iface_test`
 test_timestamps: the operations, user pointers and sizes in `submit.cc` 16/16, decoded with m1n1's TimestampCmd;
 `encode_test` t_timers: intervals, timestamps, memory and lifetime in `hooks.cc` 32/33; equivalent: the latest
-end as a maximum, as submissions complete in order; an unreachable guard removed).
+end as a maximum, as submissions complete in order; an unreachable guard removed); geometry completeness 68/71
+(`encode_test` t_so_order, t_stream_out, t_adjacency_draws, t_gs_hooks, t_gs_capture, `gs_test`: adjacency patterns,
+strip fixups and the remap variant in `cg.cc` 20/22, the remap draw in `encode.cc` 6/7, count words, `static_prims`
+and the capture step in `gs.cc` 25/25, gives, prefix sums, room, queries and settling in `hooks.cc` 17/17, four of
+them killed after tests for instanced adjacency draws, threads without vertices, discarded draws and adjacency index
+reads were added; equivalent: the pivot test on strip adjacency entries (-2, never the -1 a pivot takes; the test
+now names -1), the stage of the remap variant (it only reserves the id registers, which the variant reads), the
+list draw's base instance (the uniforms come from the source draw)); layered targets 32/35 (`isa_test`,
+`encode_test` t_layered and t_gs_hooks, `fw_iface_test` test_layers: the coordinate field 2/2, descriptors, tile
+programs, pass layers and the vertex key in `encode.cc` 25/28, the layer slot in `cg.cc` 3/3, the render command
+in `submit.cc` 2/2, four killed after the descriptor dimension check, garbage registers, the coordinate half and a
+fragment shader without inputs were added; equivalent: the linear test of the PBE (the background descriptor
+declines the same targets), the register count of the end-of-tile program (allocated in groups of 8 halves), and
+the page alignment check of layered depth, removed as layouts of more than one layer are page aligned).
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -308,8 +321,15 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   (i P + p) vpp + j after each buffer's start. Primitives written are counted on the CPU: whole primitives while
   they fit in every buffer after `StreamOut::vertices`, so append and pause/resume need no counter in device
   memory and `PrimsGenerated`/`PrimsWritten` queries are exact at once. The hooks flush the open pass first (it may
-  read the buffers), skip the render draw under rasterizer discard, and advance `StreamOut::vertices`. Declined:
-  vertex streams other than 0, patches and adjacency.
+  read the buffers), skip the render draw under rasterizer discard, and advance `StreamOut::vertices`. Adjacency
+  primitives (GL 3.2 2.6.1, table 2.4 for strips) are captured as the triangles or lines they draw. Declined:
+  vertex streams other than 0 and patches.
+- Adjacency draws without a geometry shader: the adjacent vertices are only shader inputs, so the draw becomes a
+  non-indexed line or triangle list of P vpp vertices whose vertex shader is a variant (`SoKey::vpp` set, no
+  buffers, vertex stage) that maps the hardware vertex id through the same decomposition, index buffer and restart
+  runs (`Remap` in `encode.cc`). Strip adjacency rows (0-based from 2i, even {0, -2, 2, 6, 4, 3}, odd
+  {2, -2, 0, 3, 4, 6}) take the first and last primitive fixups of the table in the IR. UNVERIFIED on hardware:
+  the vertex and instance id registers of the variant.
 - Primitive restart with stream output or primitive queries (GL 3.1 2.8): each run between restart indices
   assembles on its own (`sw_pipe_geom.cc` restart()), so the counts need the indices. `enc::restart_runs` reads
   the index buffer in place through `Gpu::cpu` (no copy) and builds a table of the runs with primitives (first
@@ -320,6 +340,19 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   captures, storage buffers and images that the shaders declare written (gfx and compute), flush queued ones and
   wait for the last overlapping submission; others are pruned once passed. The vertex shader runs twice for captured draws that are also drawn, which GL
   allows (vertex shader invocations are implementation dependent).
+- Layered targets (GL 3.2 4.4.7): a pass renders `Pass::layers` layers, the fewest of its attachments (up to 2048,
+  agx_pipe.c:2098). The render command gets them with its tilemap and TPC per layer, layer metadata after the heap
+  metadata, tile config bit 0 and 0xe000 | (layers - 1) in unk_28 (the layered fields of queue/render.rs that
+  `submit.cc` already followed). The tile programs take the layer from threadgroup z (SR 2, agx_compile.c:1506):
+  the end-of-tile program stores through 2D array PBEs of the pass's layers from the attachment's first layer
+  with the layer as 16-bit coordinate after a 0 for multisampled targets (agx_bg_eot.c:142-183,
+  agx_compile.c:898-911), the background program loads 2D array texels (the layer half after the sample half).
+  Depth and stencil step layers in pages (agx_pipe.c:1281-1284); linear layered colour targets are declined.
+  Vertex shaders (and the draw of a geometry shader) write layer | viewport 0 << 16 to the UVS slot after the
+  point size with both output select bits (agx_nir_lower_uvs.c:119-130, 205-217) only when the targets are
+  layered (`Key::layered`); otherwise the layer output is dropped, as GL ignores it. UNVERIFIED on hardware: the
+  render command's layered fields, the out-of-range layers (GL leaves them undefined), the layer coordinate of
+  `block_image_store`.
 - The pipe hooks are installed by `attach_pipe` once a `Backend` submits render commands; until then gpu-srv keeps
   its software pipeline (`driver.cc` leaves `hw_3d_accel` off).
 
@@ -342,7 +375,7 @@ Integer division by reciprocal with two corrections; min/max with the IR's NaN r
 sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 
 Refused with an error: buffer images, multisampled images, VoteAny, interpolation ops, per-sample inputs and sample shading, clip distances as fragment
-inputs, layer and viewport outputs,
+inputs, layer fragment inputs, viewport outputs,
 geometry/tessellation stages, compute input sets (`lower_cs_sets`). Primitive, statistics and timer queries are
 not offered (the hooks count samples and fences only).
 
@@ -369,7 +402,11 @@ The caps as libGL sees them: `tests/host/run_tests.sh agx_caps` (with `gl_glsl_t
 `AGX_CAPS_OUT=<file> gpu/drivers/apple-agx/test/run_encode.sh` and checks the GL version and extensions with
 `gl_glsl_test caps`.
 On 2026-12-24, with stream output, it reports GL 3.0 with GLSL 1.30 and GL_EXT_transform_feedback; with buffer
-textures GL 3.1 with GLSL 1.40; with timer queries also GL_ARB_timer_query.
+textures GL 3.1 with GLSL 1.40; with timer queries also GL_ARB_timer_query; with geometry shaders, adjacency,
+layered targets and their primitive queries (`kPipeFeatGeometry`, limits of agx_pipe.c: 256 output vertices, 256
+output vec4s over all of them, 32 vec4s per input and output vertex) GL 3.3 with GLSL 3.30, which
+`tests/host/run_tests.sh agx_caps` requires (`-v33`). The claim needs compute submissions and the query hooks'
+memory (`mem_take`, `mem_give`, `losses`).
 
 - GL 3.0: reached with transform feedback (Draw encoder, stream output). Conditional rendering
   (NV_conditional_render) is offered with the occlusion queries: libGL waits for the result in the WAIT modes and
@@ -379,8 +416,12 @@ textures GL 3.1 with GLSL 1.40; with timer queries also GL_ARB_timer_query.
   KiB, 12 per stage and 24 combined, rectangle textures of 16384, 2^28 texel buffer elements, 4087 uniform components,
   64 varying components, 16 texture units per stage), instancing, copy buffer and snorm formats; primitive restart
   also with transform feedback and primitive queries (Shader ABI).
-- GL 3.2: geometry shaders (design above), layered targets and layer outputs.
-- GL 3.3: timer queries are in (GL_ARB_timer_query, `timer_bits` 64); GL 3.3 itself waits for 3.2. While a
+- GL 3.2: reached with geometry shaders (Geometry shaders below), layered targets and layer outputs (Draw
+  encoder); seamless cube maps, depth clamp, multisample textures, provoking vertex, fragment coordinate
+  conventions and sync objects were in before. Vertex streams above 0 stay declined (GL 4.0).
+- GL 3.3: reached with 3.2: dual source blending, RGB10_A2UI, sampler objects, explicit attribute locations,
+  instanced arrays (attribute divisors in the vertex fetch), texture swizzles, boolean occlusion queries and timer
+  queries (GL_ARB_timer_query, `timer_bits` 64) were in. While a
   kTimeElapsed or kTimestamp query exists, every render and compute command carries `Timestamp` operations
   (microseq.rs:117-123, 153-170): after the start and after the wait for idle in the vertex, fragment and compute
   microsequences (queue/render.rs:1025-1061, 514-551; queue/compute.rs:153-190), with the command's
@@ -401,7 +442,7 @@ textures GL 3.1 with GLSL 1.40; with timer queries also GL_ARB_timer_query.
   on one polygon face drawn as points, scaled multisampled blits and overlapping blits. gpu-srv takes these to
   software only where software reaches the driver's layouts.
 
-## Geometry shaders (on the compute path, not claimed yet)
+## Geometry shaders (on the compute path)
 
 `gs.h`/`gs.cc` lower a geometry shader to two programs, `hooks.cc` runs them in three steps on one buffer from
 `Backend::mem_take` (given back once the draw's submission passed):
@@ -420,13 +461,26 @@ textures GL 3.1 with GLSL 1.40; with timer queries also GL_ARB_timer_query.
 
 No count pass, prefix sum or indirect draw: the regions have a fixed size and restart entries fill the gaps
 (asahi's count and prefix-sum programs, poly_nir_lower_gs.c:488-525, avoid that waste; documentation only).
-Declined for now: stream output and primitive queries together with a geometry shader, vertex streams above 0,
-adjacency, tessellation, layered targets (`kLayer` outputs). `kPipeFeatGeometry` (geometry shaders, adjacency,
-layered targets and geometry primitive queries) is not claimed until those are in. Tests: `gs_test` (the lowered
+
+The geometry step also stores the primitives each thread emitted to a count word (`gs::Param::kCntOff`).
+`gs::static_prims` finds shaders whose count is fixed (every Emit and EndPrimitive at the top level, no return or
+kill before the last one); then the counts are g x k and no one waits. Otherwise:
+- Primitive queries alone: the counts are summed on the CPU once the draw's submission passed (`reclaim`), and a
+  result waits for it (`query_result`).
+- Stream output: the CPU waits for the geometry step, turns the counts into exclusive prefix sums in place and
+  limits the primitives written to the room in every buffer (`so_room`) before the capture step runs.
+- The capture step (`gs::lower_capture`, one thread per geometry thread) walks its index region, assembles the
+  strips as `sw_pipe_geom.cc` emit() (odd triangles in the provoking order), and stores the declared components of
+  primitive prefix + n at (prim vpp + j) stride + offset after `StreamOut::vertices`; primitives past the room are
+  not stored. Adjacency inputs read the 4 or 6 vertices of the primitive (`Layout::adj`).
+Declined: vertex streams above 0 (GL 4.0), tessellation. Tests: `gs_test` (the lowered
 programs on `gpu/core/shader/interp` against the shader itself with sw_pipe's strip assembly: triangle strips with
 invocations and both provoking orders, line strips from a loop with relative vertex indices, EndPrimitive inside it
-and twice in a row, early return, points beyond max_vertices) and `encode_test` t_gs_hooks (the steps as one compute
-submission on the simulator, the draw words, the regions in memory, the memory given back).
+and twice in a row, early return, points beyond max_vertices, adjacency inputs, the count words, `static_prims`, the
+capture step against the reference order with odd strip triangles in both provoking orders and dynamic prefixes)
+and `encode_test` t_gs_hooks (the steps as one compute submission on the simulator, the draw words, the regions in
+memory, the memory given back and when) and t_gs_capture (static and dynamic captures with the CPU prefix, queries
+alone). UNVERIFIED on hardware: the wait for the geometry step before the capture.
 
 ## Tessellation, and asahi's geometry programs (design, not implemented)
 
@@ -722,3 +776,6 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
   the GPU wrote rely on the write-combined view after the wait (as every CPU read of GPU results).
 - Depth/stencil textures: sampling the ZS planes with the colour texture descriptor (Mesa samples them through the
   same ail layouts, but the zs flag of the layout is not checked against the descriptor here).
+- Geometry: adjacency draws through the remap vertex variant (the hardware vertex and instance id registers as
+  its inputs), the CPU wait for the geometry step before a dynamic capture, `device_load` of the count words
+  written by the step before in the same compute submission.

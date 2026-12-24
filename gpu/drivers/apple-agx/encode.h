@@ -67,6 +67,7 @@ void shader_destroy(const Gpu& g, Shader* s);
 // One render pass: its targets, the tile buffer and what the firmware render command points at
 struct Pass {
     uint32_t width = 0, height = 0, samples = 1;
+    uint32_t layers = 1; // layered targets (GL 3.2 4.4.7): the firmware renders each, tile programs get the layer
     uint32_t ncolor = 0;
     gpu::pipe::Surface color[kMaxRenderTargets];
     gpu::pipe::Surface zs;
@@ -169,6 +170,7 @@ bool pass_end(const Gpu& g, Pass& p, PassWords& w, const char** why);
 
 // Compute (Mesa agx_pipe.c PIPE_COMPUTE_CAP limits): threads and shared bytes of a workgroup
 constexpr uint32_t kMaxCsThreads = 1024, kMaxCsShared = 32768;
+constexpr uint32_t kMaxLayers = 2048; // array layers and layered targets (agx_pipe.c:2098)
 // Dispatches of one firmware compute command: a CDM stream of launches, each followed by a full barrier
 struct ComputePass {
     uint64_t cdm = 0;        // GPU address of the stream, 0 before the first dispatch
@@ -194,9 +196,11 @@ struct SoRun {
 // The runs of an indexed draw with restart from the index buffer as the CPU reads it in place (Gpu::cpu), which the
 // caller makes sure the GPU no longer writes; prims: per instance
 bool restart_runs(const Gpu& g, const gpu::pipe::State& st, const gpu::pipe::Draw& d, gpu::Vec<SoRun>& runs, uint32_t& prims);
-bool stream_out_supported(const Gpu& g, const gpu::pipe::State& st, const gpu::pipe::Draw& d, const char** why);
+// adj: every vertex of adjacency primitives, for a geometry shader (so_vpp)
+bool stream_out_supported(const Gpu& g, const gpu::pipe::State& st, const gpu::pipe::Draw& d, const char** why, bool adj = false);
 // With restart it reads the indices as restart_runs
-bool stream_out(const Gpu& g, ComputePass& p, const gpu::pipe::State& st, const gpu::pipe::Draw& d, SoResult& r, const char** why);
+bool stream_out(const Gpu& g, ComputePass& p, const gpu::pipe::State& st, const gpu::pipe::Draw& d, SoResult& r, const char** why,
+                bool adj = false);
 // Primitives a draw generates (GL_PRIMITIVES_GENERATED); with restart from the indices as restart_runs
 bool draw_prims(const Gpu& g, const gpu::pipe::State& st, const gpu::pipe::Draw& d, uint64_t& prims);
 

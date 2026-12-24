@@ -94,6 +94,13 @@ struct ImgWrite {
 };
 using ImgWriteFn = std::function<void(const ImgWrite&)>;
 
+// block_image_store of one lane's pixel: PBE descriptor, dim, format, tile byte offset, layer of array dims
+struct BlockStore {
+    uint32_t pbe = 0, dim = 0, fmt = 0, offset = 0, lane = 0, layer = 0;
+    uint32_t coord = 0; // the coordinate half
+};
+using BlockStoreFn = std::function<void(const BlockStore&)>;
+
 struct Machine {
     uint32_t lanes = 4;
     uint16_t r[256][kMaxLanes] = {};
@@ -111,6 +118,7 @@ struct Machine {
     bool helper[kMaxLanes] = {};
     bool write_before_test = false;
     ImgWriteFn img_write; // a lane wrote memory before its samples' depth/stencil tests
+    BlockStoreFn block_store;
     TexFn tex;
     // Results
     std::map<uint32_t, uint32_t> vary[kMaxLanes];   // st_var index -> value
@@ -878,6 +886,10 @@ struct Machine {
                 sized(6, 8); // image_write (applegpu.py:5894) with Mesa's constants (agx_pack.c:946-987)
                 w.get(0, 8);
                 image_write(w);
+            } else if (op8 == 0xb1) {
+                sized(8, 10); // block_image_store (applegpu.py:5815) as Mesa packs it (agx_pack.c:989-1034)
+                w.get(0, 8);
+                block_image_store(w);
             } else if (op8 == 0x31 || op8 == 0x71) {
                 sized(8, 12); // texture_sample / texture_load (applegpu.py:5538)
                 w.get(0, 8);
@@ -1286,6 +1298,30 @@ struct Machine {
             for (uint32_t c = 0; c < 4; ++c) iw.data[c] = g32(rv + 2 * c, l);
             if (img_write) img_write(iw);
             else fail("image_write without a model");
+        }
+    }
+
+    // Implicit pixel coordinates; array dims read the layer half at C, after a 0 half when multisampled
+    void block_image_store(const Bits& w) {
+        const uint32_t fmt = static_cast<uint32_t>(w.get(8, 1) | w.get(64, 3) << 1);
+        const uint32_t rv = static_cast<uint32_t>(w.get(9, 6) | w.get(56, 2) << 6);
+        const uint32_t cv = static_cast<uint32_t>(w.get(16, 6) | w.get(58, 2) << 6);
+        const uint32_t pbe = static_cast<uint32_t>(w.get(32, 6));
+        const uint32_t dim = static_cast<uint32_t>(w.get(40, 3) | w.get(55, 1) << 3);
+        if (w.get(15, 1) != 1 || w.get(22, 1) || w.get(23, 1) || w.get(31, 1) != 1 || w.get(38, 2) || w.get(43, 4) != 9 ||
+            w.get(47, 1) || w.get(48, 5) || w.get(67, 1) != 1 || (rv & 1))
+            fail("block_image_store constants");
+        const bool array = dim == 1 || dim == 3 || dim == 7 || dim == 8, ms = dim == 4 || dim == 8;
+        check_pending(rv, 32);
+        if (array) check_pending(cv, ms ? 32 : 16);
+        for (uint32_t l = 0; l < lanes && err.empty(); ++l) {
+            if (!(exec >> l & 1)) continue;
+            BlockStore b;
+            b.pbe = pbe, b.dim = dim, b.fmt = fmt, b.offset = g32(rv, l), b.lane = l, b.coord = cv;
+            if (array && ms && r[cv & 255][l]) fail("block_image_store sample half not 0");
+            if (array) b.layer = r[(cv + (ms ? 1 : 0)) & 255][l];
+            if (block_store) block_store(b);
+            else fail("block_image_store without a model");
         }
     }
 

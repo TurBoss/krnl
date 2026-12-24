@@ -5,6 +5,7 @@
 
 #include "drivers/apple-agx/encode.h"
 #include "drivers/apple-agx/format.h"
+#include "drivers/apple-agx/gs.h"
 #include "drivers/apple-agx/hooks.h"
 #include "agx_sim.h"
 #include "../../../../tests/host/caps_file.h"
@@ -1568,15 +1569,17 @@ struct TexModel {
     void operator()(const agxsim::TexCall& c, uint32_t out[4]) {
         ++calls;
         const uint8_t* d = m.at(descs + 24 * c.texture, 24);
-        if (!d || !c.load || c.dim != 2 || c.lod_mode != 6 || c.lod_raw != 0) {
+        // 2D, or 2D arrays of layered passes (the layer after x and y)
+        if (!d || !c.load || (c.dim != 2 && c.dim != 3) || bits(d, 0, 4) != c.dim || c.lod_mode != 6 || c.lod_raw != 0) {
             ++bad;
             return;
         }
+        const uint32_t layer = c.dim == 3 ? c.coord[2] : 0, depth = uint32_t(bits(d, 110, 14)) + 1;
         const uint32_t lay = uint32_t(bits(d, 4, 2)), ch = uint32_t(bits(d, 6, 7)), type = uint32_t(bits(d, 13, 3));
         const uint32_t w = uint32_t(bits(d, 28, 14)) + 1, h = uint32_t(bits(d, 42, 14)) + 1, first = uint32_t(bits(d, 56, 4));
         const uint64_t addr = bits(d, 66, 36) << 4;
         const uint32_t bytes = ch == 0x28 || ch == 0x21 ? 4 : ch == 0x38 ? 16 : 0, x = c.coord[0], y = c.coord[1];
-        if (!bytes || x >= w || y >= h) {
+        if (!bytes || x >= w || y >= h || (lay == 0 && layer)) {
             ++bad;
             return;
         }
@@ -1586,13 +1589,13 @@ struct TexModel {
         } else {
             layout::Desc ld;
             ld.width = w, ld.height = h, ld.bytes = bytes, ld.renderable = true;
-            ld.levels = first + 1;
+            ld.levels = first + 1, ld.depth = depth;
             layout::Layout l;
-            if (lay != 2 || !layout::make(ld, l)) {
+            if (lay != 2 || layer >= depth || !layout::make(ld, l) || l.page_aligned_layers != (bits(d, 126, 1) != 0)) {
                 ++bad;
                 return;
             }
-            off = layout::offset(l, 0, first, x, y);
+            off = layout::offset(l, layer, first, x, y);
         }
         const uint8_t* p = m.at(addr + off, bytes);
         if (!p) {
@@ -2050,6 +2053,203 @@ void t_load_pass() {
         check_eq("rgba8 cleared red", cs.tile[1][p2.tib.offset[0]], 64);
         check_eq("rgba8 cleared alpha", cs.tile[1][p2.tib.offset[0] + 3], 255);
         check_eq("rgba32f cleared red", cs.tile[1][p2.tib.offset[1]], u(0.25f));
+    }
+}
+
+// Layered targets (GL 3.2 4.4.7): layers 1-2 of a 3-layer RGBA8 array. The tile programs take the layer from the
+// threadgroup z (srv 2): the background loads it from a 2D array descriptor at the first layer, the end-of-tile
+// program stores through a 2D array PBE of the pass's layers; the vertex shader's layer goes to the UVS slot after
+// the varyings with both output select bits, only when the targets are layered
+void t_layered() {
+    constexpr uint32_t kTiled = 0x40000, kLayers = 3;
+    auto texel = [](uint32_t x, uint32_t y, uint32_t l, uint32_t c) { return static_cast<uint8_t>(texel8(x, y, c) + 50 * l); };
+    for (uint32_t ns : {1u, 2u}) {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        layout::Layout tl;
+        const abi::PipeTexTarget tgt = ns > 1 ? abi::PipeTexTarget::k2DMSArray : abi::PipeTexTarget::k2DArray;
+        check("layered target layout", enc::tex_layout(abi::PipeFmt::kR8G8B8A8Unorm, tgt, kW, kH, kLayers, 1, ns, tl));
+        pp::Surface& t0 = st.color[0];
+        t0 = pp::Surface{};
+        t0.mem = {kTiled, tl.size};
+        t0.width = t0.tex_width = kW, t0.height = t0.tex_height = kH, t0.fmt = abi::PipeFmt::kR8G8B8A8Unorm, t0.levels = 1;
+        t0.target = tgt, t0.depth = kLayers, t0.layer = 1, t0.layers = 2, t0.samples = ns;
+        if (ns == 1)
+            for (uint32_t l = 0; l < kLayers; ++l)
+                for (uint32_t y = 0; y < kH; ++y)
+                    for (uint32_t x = 0; x < kW; ++x)
+                        for (uint32_t c = 0; c < 4; ++c) fx.mock.vram[kTiled + layout::offset(tl, l, 0, x, y) + c] = texel(x, y, l, c);
+        enc::Pass pass;
+        const char* why = nullptr;
+        check("layered pass begin", enc::pass_begin(st, pass, &why));
+        check_eq("pass layers", pass.layers, 2);
+        check("same layers match", enc::pass_matches(pass, st));
+        t0.layers = 3;
+        check("other layers do not match", !enc::pass_matches(pass, st));
+        t0.layers = 2;
+        // Layer output: 0x10001 keeps the low 16 bits, viewport 0 above
+        sh::Module vm = vs_module();
+        const uint32_t lo = vm.output(sh::Sem::kLayer, 0, 0x1);
+        vm.emit(Op::kMov, sh::odst(lo, 0x1), sh::msrc(vm.imm_u(0x10001, 0, 0, 0), sh::swz_rep(0)));
+        enc::Shader* vs = enc::shader_create(vm);
+        st.vs = reinterpret_cast<pp::Shader*>(vs), st.vs_ir = &vm;
+        pp::Draw d;
+        d.count = 3;
+        check("layered draw", enc::draw(fx.g, pass, st, d, &why));
+        enc::PassWords w;
+        check("layered pass end", enc::pass_end(fx.g, pass, w, &why));
+        const uint8_t* stream = fx.mock.at(w.vdm, 8);
+        if (stream) {
+            Vdm v;
+            decode_draw(stream, v);
+            const uint8_t* pw = fx.mock.at(v.ppp, v.ppp_words * 4);
+            const Ppp pp_ = pw ? decode_ppp(pw) : Ppp{};
+            check("output select viewport and render target", pw && (pp_.osel >> 19 & 3) == 3);
+            check_eq("output size with the layer", pp_.output_size, 17);
+            const Usc vu = decode_usc(fx.mock, kUscBase + v.vs_pipeline);
+            agxsim::Machine vsim;
+            vsim.lanes = 3;
+            map_memory(fx.mock, vsim);
+            load_uniforms(fx.mock, vu, vsim);
+            for (uint32_t l = 0; l < 3; ++l) vsim.s32(2 * kVsVertexIdReg, l, l), vsim.s32(2 * kVsInstanceIdReg, l, 0);
+            check("layer vertex shader runs", vsim.run(code_at(fx.mock, kUscBase + vu.code)));
+            for (uint32_t l = 0; l < 3; ++l) check_eq("layer slot", vsim.vary[l].count(16) ? vsim.vary[l][16] : ~0u, 1);
+        } else {
+            check("layered stream", false);
+        }
+        // End of tile: PBE and the stores of each lane at its layer
+        const Usc eu = decode_usc(fx.mock, kUscBase + w.eot_usc);
+        check("layered eot usc", eu.ok && eu.textures.size() == 1);
+        if (!eu.textures.empty()) {
+            const uint8_t* pbe = fx.mock.at(eu.textures[0].buffer, 16);
+            check("layered pbe", pbe);
+            if (pbe) {
+                check_eq("pbe 2D array", bits(pbe, 0, 4), ns > 1 ? 8 : 3);
+                check_eq("pbe layers", bits(pbe, 108, 14) + 1, 2);
+                check_eq("pbe at the first layer", bits(pbe, 64, 36) << 4, kVramVa + kTiled + tl.layer_stride);
+            }
+            agxsim::Machine es;
+            es.lanes = 4;
+            es.garbage(3);
+            for (uint32_t l = 0; l < 4; ++l) es.srv[2][l] = l & 1;
+            std::vector<agxsim::BlockStore> stores;
+            es.block_store = [&](const agxsim::BlockStore& b) { stores.push_back(b); };
+            check("layered eot runs", es.run(code_at(fx.mock, kUscBase + eu.code)));
+            bool ok = stores.size() == 4;
+            for (const agxsim::BlockStore& b : stores) ok &= b.dim == (ns > 1 ? 8u : 3u) && b.layer == (b.lane & 1) && b.pbe == 0;
+            check("eot stores at the lane's layer", ok);
+            check_eq("eot layer coordinate in r2", stores.empty() ? ~0u : stores[0].coord, 4);
+        }
+        if (ns == 1) {
+            // Background: texels of the lane's layer from the first one on
+            const Usc bu = decode_usc(fx.mock, kUscBase + w.bg_usc);
+            if (bu.textures.empty()) {
+                check("layered background textures", false);
+            } else {
+                TexModel tm{fx.mock, bu.textures[0].buffer};
+                agxsim::Machine sim;
+                sim.lanes = 8;
+                for (uint32_t l = 0; l < 8; ++l) sim.sr_pos[0][l] = 3 + 5 * l, sim.sr_pos[1][l] = 1 + 3 * l, sim.srv[2][l] = l & 1;
+                sim.tex = std::ref(tm);
+                check("layered background runs", sim.run(code_at(fx.mock, kUscBase + bu.code)));
+                check("layered loads as the descriptor selects", tm.calls == 8 && !tm.bad);
+                for (uint32_t l = 0; l < 8; ++l) {
+                    auto a = sim.tile[l].find(pass.tib.offset[0] + 2);
+                    check_eq("layer restored", a != sim.tile[l].end() ? a->second : ~0u,
+                             texel(sim.sr_pos[0][l], sim.sr_pos[1][l], 1 + (l & 1), 2));
+                }
+            }
+        } else {
+            const Usc bu = decode_usc(fx.mock, kUscBase + w.bg_usc);
+            agxsim::Machine sim;
+            sim.lanes = 4, sim.samples = ns;
+            for (uint32_t l = 0; l < 4; ++l) sim.srv[2][l] = 1 + (l & 1);
+            int bad = 0, calls = 0;
+            sim.tex = [&](const agxsim::TexCall& c, uint32_t out[4]) {
+                ++calls;
+                bad += c.dim != 8 || !c.array || c.coord[2] != 1 + (c.lane & 1) || c.sample >= 2;
+                for (uint32_t k = 0; k < 4; ++k) out[k] = 0;
+            };
+            const bool ran = bu.ok && sim.run(code_at(fx.mock, kUscBase + bu.code));
+            check("layered multisampled background runs", ran);
+            if (!ran) std::printf("  sim: %s\n", sim.err.c_str());
+            check("multisampled layer after the sample", calls == 8 && !bad);
+        }
+        // A fragment shader without inputs: the layer is no user varying
+        {
+            sh::Module cf;
+            cf.stage = sh::Stage::kFragment;
+            const uint32_t o = cf.output(sh::Sem::kColor, 0);
+            cf.emit(Op::kMov, O(o), sh::msrc(cf.imm_f(1.0f, 0.5f, 0.25f, 1.0f)));
+            enc::Shader* fs = enc::shader_create(cf);
+            st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &cf;
+            enc::Pass pc;
+            enc::PassWords wc;
+            check("layered draw without varyings", enc::pass_begin(st, pc, &why) && enc::draw(fx.g, pc, st, d, &why) &&
+                                                       enc::pass_end(fx.g, pc, wc, &why));
+            const uint8_t* sc = fx.mock.at(wc.vdm, 8);
+            if (sc) {
+                Vdm v;
+                decode_draw(sc, v);
+                const uint8_t* pw = fx.mock.at(v.ppp, v.ppp_words * 4);
+                check_eq("output size: position, varyings and layer", pw ? decode_ppp(pw).output_size : 0, 17);
+            }
+            st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+            enc::shader_destroy(fx.g, fs);
+        }
+        // Not layered: the layer output is dropped
+        t0.layers = 1;
+        enc::Pass p1;
+        check("single layer pass", enc::pass_begin(st, p1, &why) && enc::draw(fx.g, p1, st, d, &why) && p1.layers == 1);
+        enc::PassWords w1;
+        check("single layer pass end", enc::pass_end(fx.g, p1, w1, &why));
+        const uint8_t* s1 = fx.mock.at(w1.vdm, 8);
+        if (s1) {
+            Vdm v;
+            decode_draw(s1, v);
+            const uint8_t* pw = fx.mock.at(v.ppp, v.ppp_words * 4);
+            const Ppp pp_ = pw ? decode_ppp(pw) : Ppp{};
+            check("no layer output select", pw && !(pp_.osel >> 19 & 3));
+            check_eq("output size without the layer", pp_.output_size, 16);
+        }
+        st.vs = reinterpret_cast<pp::Shader*>(fx.vs), st.vs_ir = &fx.vsm;
+        enc::shader_destroy(fx.g, vs);
+    }
+    // Layers of the fewest attachment, layered depth at its first layer, linear layered colour declined
+    {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        enc::ZsLayout zl;
+        check("layered depth layout", enc::zs_layout(abi::PipeFmt::kZ32Float, kW, kH, zl, 1, 4, 1));
+        layout::Layout tl;
+        check("colour array layout", enc::tex_layout(abi::PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::k2DArray, kW, kH, 4, 1, 1, tl));
+        pp::Surface& t0 = st.color[0];
+        t0 = pp::Surface{};
+        t0.mem = {kTiled, tl.size};
+        t0.width = t0.tex_width = kW, t0.height = t0.tex_height = kH, t0.fmt = abi::PipeFmt::kR8G8B8A8Unorm, t0.levels = 1;
+        t0.target = abi::PipeTexTarget::k2DArray, t0.depth = 4, t0.layers = 4;
+        pp::Surface& z = st.zs;
+        z.fmt = abi::PipeFmt::kZ32Float, z.mem = {0x80000, zl.size}, z.width = kW, z.height = kH;
+        z.tex_width = kW, z.tex_height = kH, z.depth = 4, z.levels = 1, z.layer = 1, z.layers = 3;
+        z.target = abi::PipeTexTarget::k2DArray;
+        enc::Pass pass;
+        const char* why = nullptr;
+        check("layered depth pass", enc::pass_begin(st, pass, &why));
+        check_eq("layers of the fewest attachment", pass.layers, 3);
+        enc::PassWords w;
+        check("layered depth pass end", enc::pass_end(fx.g, pass, w, &why));
+        check_eq("layered depth base", w.zls.z_base, kVramVa + 0x80000 + zl.z.layer_stride);
+        check_eq("layered depth stride", w.zls.z_stride, ((zl.z.layer_stride / layout::kPage - 1) << 14) | 1);
+        st.zs = pp::Surface{};
+        st.color[0] = pp::Surface{};
+        st.color[0].mem = {kTarget, kW * 16 * kH * 2};
+        st.color[0].width = kW, st.color[0].height = kH, st.color[0].pitch = kW * 16;
+        st.color[0].fmt = abi::PipeFmt::kR32G32B32A32Float, st.color[0].layers = 2, st.color[0].layer_stride = kW * 16 * kH;
+        enc::Pass lp;
+        enc::PassWords lw;
+        check("linear layered target declined", !(enc::pass_begin(st, lp, &why) && enc::pass_end(fx.g, lp, lw, &why)));
+        st.color[0].layers = enc::kMaxLayers + 1;
+        check("too many layers declined", !enc::pass_begin(st, lp, &why));
     }
 }
 
@@ -2666,10 +2866,49 @@ void t_compressed() {
 // Stream output: the variant's vertex order against a walk of the draw as sw_pipe_geom.cc put() assembles it
 struct RefPrims {
     uint32_t vpp = 0;
-    std::vector<std::array<uint32_t, 3>> p;
+    std::vector<std::array<uint32_t, 6>> p;
 };
-RefPrims ref_prims(abi::PipePrim prim, bool ff, uint32_t n) {
+// Adjacency primitives from GL 3.2 2.6.1 and table 2.4 (1-based there): adj every vertex in geometry shader input order,
+// else the primitive's lines and triangles as sw_pipe_geom.cc put_adj() captures them
+RefPrims ref_adj(abi::PipePrim prim, bool ff, uint32_t n, bool adj) {
     using P = abi::PipePrim;
+    RefPrims r;
+    const bool lines = prim == P::kLinesAdj || prim == P::kLineStripAdj;
+    r.vpp = adj ? (lines ? 4 : 6) : lines ? 2 : 3;
+    auto add = [&](std::array<uint32_t, 6> v) {
+        if (adj) return r.p.push_back(v);
+        if (lines) return r.p.push_back({v[1], v[2]});
+        r.p.push_back({v[0], v[2], v[4]});
+    };
+    if (prim == P::kLinesAdj) for (uint32_t i = 0; 4 * i + 4 <= n; ++i) add({4 * i, 4 * i + 1, 4 * i + 2, 4 * i + 3});
+    if (prim == P::kLineStripAdj) for (uint32_t i = 0; i + 4 <= n; ++i) add({i, i + 1, i + 2, i + 3});
+    if (prim == P::kTrianglesAdj) for (uint32_t i = 0; 6 * i + 6 <= n; ++i) add({6 * i, 6 * i + 1, 6 * i + 2, 6 * i + 3, 6 * i + 4, 6 * i + 5});
+    if (prim == P::kTriangleStripAdj && n >= 6) {
+        const uint32_t tris = (n - 4) / 2;
+        for (uint32_t i = 0; i < tris; ++i) {
+            // 1-based table rows: primitive vertices 1st 2nd 3rd, adjacent 1/2 2/3 3/1
+            uint32_t v[6];
+            const bool last = i + 1 == tris, odd = i & 1;
+            if (tris == 1) v[0] = 1, v[2] = 3, v[4] = 5, v[1] = 2, v[3] = 6, v[5] = 4;
+            else if (!i) v[0] = 1, v[2] = 3, v[4] = 5, v[1] = 2, v[3] = 7, v[5] = 4;
+            else if (odd) v[0] = 2 * i + 3, v[2] = 2 * i + 1, v[4] = 2 * i + 5, v[1] = 2 * i - 1, v[3] = 2 * i + 4, v[5] = last ? 2 * i + 6 : 2 * i + 7;
+            else v[0] = 2 * i + 1, v[2] = 2 * i + 3, v[4] = 2 * i + 5, v[1] = 2 * i - 1, v[3] = last ? 2 * i + 6 : 2 * i + 7, v[5] = 2 * i + 4;
+            std::array<uint32_t, 6> z;
+            for (uint32_t k = 0; k < 6; ++k) z[k] = v[k] - 1;
+            // captured odd triangles lead with their provoking vertex under the first vertex convention
+            if (!adj && odd && ff) r.p.push_back({z[2], z[4], z[0]});
+            else add(z);
+        }
+    }
+    return r;
+}
+bool ref_is_adj(abi::PipePrim p) {
+    using P = abi::PipePrim;
+    return p == P::kLinesAdj || p == P::kLineStripAdj || p == P::kTrianglesAdj || p == P::kTriangleStripAdj;
+}
+RefPrims ref_prims(abi::PipePrim prim, bool ff, uint32_t n, bool adj = false) {
+    using P = abi::PipePrim;
+    if (ref_is_adj(prim)) return ref_adj(prim, ff, n, adj);
     RefPrims r;
     r.vpp = prim == P::kPoints ? 1 : prim == P::kLines || prim == P::kLineStrip || prim == P::kLineLoop ? 2 : 3;
     auto add = [&](uint32_t a, uint32_t b, uint32_t c) { r.p.push_back({a, b, c}); };
@@ -2715,6 +2954,9 @@ constexpr abi::PipePrim kSoPrims[] = {abi::PipePrim::kPoints, abi::PipePrim::kLi
                                       abi::PipePrim::kTriangleFan, abi::PipePrim::kQuads, abi::PipePrim::kQuadStrip,
                                       abi::PipePrim::kPolygon};
 
+constexpr abi::PipePrim kAdjPrims[] = {abi::PipePrim::kLinesAdj, abi::PipePrim::kLineStripAdj, abi::PipePrim::kTrianglesAdj,
+                                       abi::PipePrim::kTriangleStripAdj};
+
 void t_so_order() {
     uint32_t bad = 0, cases = 0;
     for (abi::PipePrim prim : kSoPrims)
@@ -2729,6 +2971,21 @@ void t_so_order() {
     check_eq("stream output vertex order as put()", bad, 0);
     check("topologies", cases == 280);
     check_eq("no capture of patches", so_vpp(abi::PipePrim::kPatches), 0);
+    // adjacency: captured lines and triangles, and every vertex for a geometry shader
+    bad = 0, cases = 0;
+    for (abi::PipePrim prim : kAdjPrims)
+        for (int adj = 0; adj < 2; ++adj)
+            for (int ff = 0; ff < 2; ++ff)
+                for (uint32_t n = 0; n <= 17; ++n) {
+                    const RefPrims r = ref_prims(prim, ff, n, adj);
+                    ++cases;
+                    bad += so_vpp(prim, adj) != r.vpp || so_prims(prim, n) != r.p.size() || !is_adj(prim);
+                    for (uint32_t p = 0; p < r.p.size(); ++p)
+                        for (uint32_t j = 0; j < r.vpp; ++j) bad += so_vertex(prim, ff, n, p, j, adj) != r.p[p][j];
+                }
+    check_eq("adjacency vertex order as GL 3.2 table 2.4", bad, 0);
+    check("adjacency topologies", cases == 288);
+    check_eq("no adjacency of other topologies", so_vpp(abi::PipePrim::kTriangles, true), 0);
 }
 
 // Runs the launches of a CDM stream on the interpreter, threads in workgroups of SIMD groups of 32
@@ -2812,6 +3069,7 @@ struct SoCase {
     uint32_t room0;       // buffer 0 capacity in vertices
     uint32_t base_instance = 0;
     uint64_t restart = 0; // positions after first holding the restart index (primitive restart on)
+    bool adj = false;     // every vertex of adjacency primitives (geometry shader input)
 };
 
 constexpr uint64_t kSoVb0 = 0x20000, kSoVb1 = 0x24000, kSoIb = 0x28000, kSoBuf0 = 0x30000, kSoBuf1 = 0x40000;
@@ -2859,10 +3117,13 @@ void so_setup(Fixture& fx, pp::State& st, const SoCase& c) {
 uint32_t so_expect(const SoCase& c, std::vector<uint32_t>& b0, std::vector<uint32_t>& b1, uint64_t* generated = nullptr) {
     b0.assign(kSoVerts * kSoStride0 / 4, 0xeeeeeeeeu), b1.assign(kSoVerts * kSoStride1 / 4, 0xddddddddu);
     // each run between restart indices assembles from its start (sw_pipe_geom.cc restart())
-    RefPrims r = ref_prims(c.prim, c.ff, 0);
+    RefPrims r = ref_prims(c.prim, c.ff, 0, c.adj);
     for (uint32_t s = 0, k = 0; k <= c.count; ++k)
         if (k == c.count || (k < 64 && (c.restart >> k & 1))) {
-            for (auto q : ref_prims(c.prim, c.ff, k - s).p) r.p.push_back({q[0] + s, q[1] + s, q[2] + s});
+            for (auto q : ref_prims(c.prim, c.ff, k - s, c.adj).p) {
+                for (uint32_t& v : q) v += s;
+                r.p.push_back(q);
+            }
             s = k + 1;
         }
     const uint32_t total = static_cast<uint32_t>(r.p.size()) * c.instances;
@@ -2918,6 +3179,13 @@ void t_stream_out() {
     cases.push_back({abi::PipePrim::kPoints, false, 0, 61, 1, 2, 0, 0, kSoVerts, 0, 0x0aaaaaaaaaaaaaaaull}); // 30 runs
     cases.push_back({abi::PipePrim::kTriangles, false, 0, 9, 1, 2, 0, 0, kSoVerts, 0, 0x1ffu});            // no run
     cases.push_back({abi::PipePrim::kLineStrip, false, 0, 40, 2, 2, 0, 10, 20, 0, 1u << 9 | 1u << 21});   // room for some
+    // Adjacency: captured as lines and triangles, and every vertex for a geometry shader, also with restart
+    for (abi::PipePrim prim : kAdjPrims)
+        for (int ff = 0; ff < 2; ++ff)
+            for (int adj = 0; adj < 2; ++adj) {
+                cases.push_back({prim, bool(ff), 1, 14, 1, 0, 0, 0, kSoVerts, 0, 0, bool(adj)});
+                cases.push_back({prim, bool(ff), 0, 25, 2, 2, 3, 2, kSoVerts, 0, 1u << 3 | 1u << 11, bool(adj)});
+            }
     uint32_t bad_words = 0, bad_counts = 0, bad_launch = 0;
     for (const SoCase& c : cases) {
         so_setup(fx, st, c);
@@ -2927,7 +3195,7 @@ void t_stream_out() {
         const char* why = nullptr;
         enc::ComputePass cp;
         enc::SoResult r;
-        const bool ok = enc::stream_out_supported(fx.g, st, d, &why) && enc::stream_out(fx.g, cp, st, d, r, &why);
+        const bool ok = enc::stream_out_supported(fx.g, st, d, &why, c.adj) && enc::stream_out(fx.g, cp, st, d, r, &why, c.adj);
         if (!ok) {
             std::printf("  stream out prim %u: %s\n", unsigned(c.prim), why ? why : "?");
             check("stream out", false);
@@ -2936,7 +3204,7 @@ void t_stream_out() {
         std::vector<uint32_t> e0, e1;
         uint64_t gen = 0;
         const uint32_t w = so_expect(c, e0, e1, &gen);
-        const uint32_t vpp = so_vpp(c.prim);
+        const uint32_t vpp = so_vpp(c.prim, c.adj);
         bad_counts += r.generated != gen || r.written != w || r.vertices != w * vpp;
         if (r.generated != gen || r.written != w)
             std::printf("  prim %u restart %llx: generated %llu written %llu, want %llu %u\n", unsigned(c.prim),
@@ -2986,6 +3254,88 @@ void t_stream_out() {
     d.prim = abi::PipePrim::kPatches;
     check("patches declined", !enc::stream_out_supported(fx.g, st, d, &why));
     st.so = pp::StreamOut{};
+    st.vs = reinterpret_cast<pp::Shader*>(fx.vs), st.vs_ir = &fx.vsm;
+    enc::shader_destroy(fx.g, vs);
+}
+
+// Adjacency draws without a geometry shader: a list of their lines or triangles whose vertex shader variant fetches
+// the source draw's vertex (GL 3.2 2.6.1): positions against the reference assembly, with restart and instances
+void t_adjacency_draws() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    sh::Module vsm = so_vs();
+    enc::Shader* vs = enc::shader_create(vsm);
+    st.vs = reinterpret_cast<pp::Shader*>(vs), st.vs_ir = &vsm;
+    uint32_t bad_draw = 0, bad_vtx = 0, runs = 0;
+    for (abi::PipePrim prim : kAdjPrims)
+        for (int ff = 0; ff < 2; ++ff)
+            for (int ib = 0; ib < 3; ++ib) {
+                const uint32_t ibytes = ib == 0 ? 0 : ib == 1 ? 2 : 4;
+                const SoCase c{prim, bool(ff), 2, 27, ib == 1 ? 2u : 1u, ibytes, ibytes ? 3 : 0, 0, kSoVerts, 1,
+                               ib == 2 ? (1u << 4 | 1u << 12 | 1u << 13) : 0};
+                so_setup(fx, st, c);
+                st.so = pp::StreamOut{};
+                pp::Draw d;
+                d.prim = prim, d.indexed = ibytes != 0, d.first = c.first, d.count = c.count, d.instances = c.instances;
+                d.base_vertex = c.base_vertex, d.base_instance = c.base_instance;
+                enc::Pass pass;
+                const char* why = nullptr;
+                if (!enc::supported(fx.g, st, d, &why) || !enc::pass_begin(st, pass, &why) || !enc::draw(fx.g, pass, st, d, &why)) {
+                    std::printf("  adjacency prim %u: %s\n", unsigned(prim), why ? why : "?");
+                    ++bad_draw;
+                    continue;
+                }
+                enc::PassWords w;
+                const uint8_t* stream = enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+                if (!stream) {
+                    ++bad_draw;
+                    continue;
+                }
+                Vdm v;
+                decode_draw(stream, v);
+                RefPrims r = ref_prims(prim, c.ff, 0);
+                for (uint32_t s = 0, k = 0; k <= c.count; ++k)
+                    if (k == c.count || (c.restart >> k & 1)) {
+                        for (auto q : ref_prims(prim, c.ff, k - s).p) {
+                            for (uint32_t& x : q) x += s;
+                            r.p.push_back(q);
+                        }
+                        s = k + 1;
+                    }
+                const uint32_t n = static_cast<uint32_t>(r.p.size()) * r.vpp;
+                // lines 1, triangles 6 (cmdbuf.xml Primitive); a list from vertex 0 without indices or restart
+                bad_draw += v.prim != (r.vpp == 2 ? 1u : 6u) || v.indexed || v.has_restart || v.count != n || v.start != 0 ||
+                            v.instances != c.instances;
+                const Usc vu = decode_usc(fx.mock, kUscBase + v.vs_pipeline);
+                const std::vector<uint8_t> code = code_at(fx.mock, kUscBase + vu.code);
+                for (uint32_t inst = 0; inst < c.instances; ++inst)
+                    for (uint32_t at = 0; at < n; at += 32) {
+                        agxsim::Machine vsim;
+                        vsim.lanes = std::min(32u, n - at);
+                        map_memory(fx.mock, vsim);
+                        load_uniforms(fx.mock, vu, vsim);
+                        for (uint32_t l = 0; l < vsim.lanes; ++l) vsim.s32(2 * kVsVertexIdReg, l, at + l), vsim.s32(2 * kVsInstanceIdReg, l, inst);
+                        ++runs;
+                        if (!vsim.run(code)) {
+                            std::printf("  sim: %s\n", vsim.err.c_str());
+                            ++bad_vtx;
+                            continue;
+                        }
+                        for (uint32_t l = 0; l < vsim.lanes; ++l) {
+                            const uint32_t k = r.p[(at + l) / r.vpp][(at + l) % r.vpp], src = c.first + k;
+                            const uint32_t vid = ibytes ? so_index(src) + static_cast<uint32_t>(c.base_vertex) : src;
+                            bad_vtx += vsim.vary[l][0] != so_a0(vid, 0) || vsim.vary[l][1] != so_a0(vid, 1);
+                            // generic 0: vertex and instance ids
+                            bool ids = false;
+                            for (uint32_t sl = 4; sl < 16; sl += 4)
+                                ids |= vsim.vary[l].count(sl) && vsim.vary[l][sl] == vid && vsim.vary[l][sl + 1] == inst;
+                            bad_vtx += !ids;
+                        }
+                    }
+            }
+    check_eq("adjacency list draws", bad_draw, 0);
+    check_eq("adjacency list vertices", bad_vtx, 0);
+    check("adjacency vertex shaders ran", runs > 24);
     st.vs = reinterpret_cast<pp::Shader*>(fx.vs), st.vs_ir = &fx.vsm;
     enc::shader_destroy(fx.g, vs);
 }
@@ -3205,7 +3555,18 @@ void t_so_hooks() {
     st.count_prims = false;
     dev.pipe_query_destroy(&dev, gen), dev.pipe_query_destroy(&dev, wr);
     dev.hw_flush(&dev);
+    // adjacency draws with restart read the indices on the CPU also without queries
+    st.so = so, st.so.vertices[0] = 0;
+    st.vs = reinterpret_cast<pp::Shader*>(vs), st.vs_ir = &vsm;
+    d.indexed = false, d.prim = abi::PipePrim::kPoints, d.count = 3;
+    check("capture before an adjacency draw", dev.pipe_draw(&dev, st, d));
+    st.so = pp::StreamOut{};
     st.vs = reinterpret_cast<pp::Shader*>(fx.vs), st.vs_ir = &fx.vsm;
+    st.ib.mem = {kSoBuf1, kSoVerts * kSoStride1};
+    d.indexed = true, d.prim = abi::PipePrim::kTriangleStripAdj, d.count = 8;
+    check("adjacency draw of captured indices", dev.pipe_draw(&dev, st, d));
+    check_eq("adjacency draw waited for the capture", g_so_waits, g_so_order.rfind('c') + 1);
+    dev.hw_flush(&dev);
     enc::shader_destroy(fx.g, vs);
     g_be = nullptr;
 }
@@ -3274,7 +3635,18 @@ void t_gs_hooks() {
     b.sample_counts = 1;
     g_fx_vram = fx.mock.vram.data();
     fb::FbDev dev{};
+    // the claim needs the query hooks' memory
+    abi::PipeCaps gc{};
+    auto losses = b.losses;
+    b.losses = nullptr;
     check("hooks attach", attach_pipe(dev, b));
+    dev.pipe_caps(&dev, gc);
+    check("no geometry shaders without the query hooks", !(gc.features & abi::kPipeFeatGeometry));
+    b.losses = losses;
+    check("hooks attach", attach_pipe(dev, b));
+    dev.pipe_caps(&dev, gc);
+    check("geometry shaders claimed", (gc.features & abi::kPipeFeatGeometry) && gc.max_gs_vertices == 256 && gc.max_gs_vec4s == 256 &&
+                                          gc.max_gs_inputs == 32 && gc.max_gs_outputs == 32);
     pp::State& st = *fx.st;
     sh::Module vsm = so_vs();
     enc::Shader* vs = enc::shader_create(vsm);
@@ -3314,8 +3686,8 @@ void t_gs_hooks() {
         check_eq("all index regions", v.count, threads * slots);
         check_eq("one instance", v.instances, 1);
     }
-    // vertex step at 32, the vertices after it, then the index regions
-    const uint64_t base = 0x80000, in_off = 32, vtx_off = in_off + prims * c.instances * 3 * 2 * 16;
+    // vertex step after the parameter words, the vertices after it, then the index regions
+    const uint64_t base = 0x80000, in_off = gs::kParamWords * 4, vtx_off = in_off + prims * c.instances * 3 * 2 * 16;
     const uint64_t idx_off = vtx_off + threads * 4 * 3 * 16;
     const uint8_t* mem = sim.mem[kVramVa].data() + base;
     uint32_t bad_v = 0, bad_i = 0;
@@ -3343,20 +3715,304 @@ void t_gs_hooks() {
     }
     check_eq("geometry vertices", bad_v, 0);
     check_eq("index regions", bad_i, 0);
-    // memory back once the draw passed
+    // memory back once the draw passed, not when the compute steps before it did
+    g_so_waits = 1;
+    check("second geometry draw", dev.pipe_draw(&dev, st, d));
+    dev.hw_flush(&dev);
+    check_eq("memory kept while its draw runs", g_gs_gives, 0);
     g_so_waits = 100;
     dev.hw_wait_idle(&dev);
-    check_eq("memory given back", g_gs_gives, 1);
-    // declined: with stream output, with a primitive query, another input topology
+    check_eq("memory given back", g_gs_gives, 2);
+    // under rasterizer discard only the compute submission dates the memory: given back at the next one
+    st.rs.flags |= abi::kPipeRsDiscard;
+    check("discarded geometry draw", dev.pipe_draw(&dev, st, d));
+    dev.hw_flush(&dev);
+    g_so_waits = 1000;
+    check("second discarded geometry draw", dev.pipe_draw(&dev, st, d));
+    dev.hw_flush(&dev);
+    check_eq("discarded draw's memory back after its compute submission", g_gs_gives, 3);
+    dev.hw_wait_idle(&dev);
+    st.rs.flags &= ~abi::kPipeRsDiscard;
+    // a primitive query: the shader fixes one triangle per invocation, counted at once
+    pp::Query* q = dev.pipe_query_create(&dev, abi::PipeQueryType::kPrimsGenerated, 0);
+    uint64_t qv = 0;
     st.count_prims = true;
-    check("with a primitive query declined", !dev.pipe_draw_supported(&dev, st, d));
+    check("geometry draw with a primitive query", q && dev.pipe_query_begin(&dev, q) && dev.pipe_draw_supported(&dev, st, d) &&
+                                                     dev.pipe_draw(&dev, st, d) && dev.pipe_query_end(&dev, q));
+    check("fixed primitive count ready", q && dev.pipe_query_result(&dev, q, false, qv) == fb::QueryState::kReady);
+    check_eq("geometry primitives generated", qv, threads);
     st.count_prims = false;
+    if (q) dev.pipe_query_destroy(&dev, q);
+    dev.hw_wait_idle(&dev);
+    // gl_Layer = invocation id into a layered RGBA32F array: the draw's vertex shader writes it to the layer slot
+    {
+        sh::Module lm = gs_hooks_module();
+        const uint32_t ol = lm.output(sh::Sem::kLayer, 0, 0x1);
+        uint32_t iid = 0;
+        for (uint32_t k = 0; k < lm.inputs.size(); ++k)
+            if (lm.inputs[k].sem == sh::Sem::kInvocationId) iid = k;
+        sh::Module lg;
+        lg.copy_header(lm);
+        for (const sh::Inst& in : lm.code) {
+            if (in.op == Op::kEmit) {
+                sh::Src r = sh::isrc(iid, sh::swz_rep(0));
+                r.buf = 0;
+                lg.emit(Op::kMov, O(ol, 0x1), r);
+            }
+            lg.code.push(in);
+        }
+        pp::Shader* lgh = dev.pipe_shader_create(&dev, lg);
+        layout::Layout tl;
+        check("layered geometry target", lgh && enc::tex_layout(abi::PipeFmt::kR32G32B32A32Float, abi::PipeTexTarget::k2DArray, kW, kH, 2, 1, 1, tl));
+        const pp::Surface keep = st.color[0];
+        pp::Surface& t0 = st.color[0];
+        t0 = pp::Surface{};
+        t0.mem = {0x40000, tl.size}, t0.width = t0.tex_width = kW, t0.height = t0.tex_height = kH;
+        t0.fmt = abi::PipeFmt::kR32G32B32A32Float, t0.levels = 1, t0.target = abi::PipeTexTarget::k2DArray;
+        t0.depth = 2, t0.layers = 2;
+        st.gs = lgh, st.gs_ir = &lg;
+        const size_t s0 = g_so_subs.size(), r0 = be.subs.size();
+        check("layered geometry draw", lgh && dev.pipe_draw_supported(&dev, st, d) && dev.pipe_draw(&dev, st, d));
+        dev.hw_flush(&dev);
+        if (g_so_subs.size() > s0 && be.subs.size() > r0) {
+            agxsim::Machine ls;
+            map_memory(fx.mock, ls);
+            check("layered steps run", run_cdm(fx.mock, g_so_subs[s0].cdm, ls));
+            Vdm v;
+            const uint8_t* stream = fx.mock.at(be.subs[r0].w.vdm, 8);
+            if (stream) decode_draw(stream, v);
+            const uint8_t* pw = stream ? fx.mock.at(v.ppp, v.ppp_words * 4) : nullptr;
+            check("geometry layer output select", pw && (decode_ppp(pw).osel >> 19 & 3) == 3);
+            const Usc vu = decode_usc(fx.mock, kUscBase + v.vs_pipeline);
+            ls.lanes = 8;
+            load_uniforms(fx.mock, vu, ls);
+            // thread t's vertices from index t maxv + 1 on: threads 0 and 1 are invocations 0 and 1
+            for (uint32_t l = 0; l < 8; ++l) ls.s32(2 * kVsVertexIdReg, l, l + 1), ls.s32(2 * kVsInstanceIdReg, l, 0);
+            const bool ran = ls.run(code_at(fx.mock, kUscBase + vu.code));
+            check("layered draw vertex shader runs", ran);
+            if (!ran) std::printf("  sim: %s\n", ls.err.c_str());
+            uint32_t bad = 0;
+            for (uint32_t l = 0; ran && l < 8; ++l) bad += !ls.vary[l].count(16) || ls.vary[l][16] != l / 4;
+            check_eq("geometry layers", bad, 0);
+        } else {
+            check("layered geometry submissions", false);
+        }
+        g_so_waits = 1000;
+        dev.hw_wait_idle(&dev);
+        t0 = keep;
+        st.gs = gsh, st.gs_ir = &gsm;
+        if (lgh) dev.pipe_shader_destroy(&dev, lgh);
+    }
+    // declined: another input topology
     d.prim = abi::PipePrim::kLines;
     check("lines into a triangle shader declined", !dev.pipe_draw_supported(&dev, st, d));
     dev.pipe_shader_destroy(&dev, gsh);
     st.gs = nullptr, st.gs_ir = nullptr;
     enc::shader_destroy(fx.g, vs);
     g_be = nullptr;
+}
+
+// Geometry shaders with stream output and primitive queries through the hooks: the capture step after the compute
+// step, its primitives against the shader's strips in thread order; counts fixed by the shader at once, others read
+// after a wait (stream output) or once the draw passed (a query alone). The backend's wait runs the compute submissions
+// on the simulator into mock memory.
+Mock* g_gs_mock = nullptr;
+size_t g_gs_ran = 0;
+void gs_run_pending() {
+    agxsim::Machine sim;
+    map_memory(*g_gs_mock, sim);
+    for (; g_gs_ran < g_so_subs.size(); ++g_gs_ran)
+        if (!run_cdm(*g_gs_mock, g_so_subs[g_gs_ran].cdm, sim)) check("geometry steps run", false);
+    std::memcpy(g_gs_mock->vram.data(), sim.mem[kVramVa].data(), g_gs_mock->vram.size());
+}
+
+// A strip of two triangles from vertices 0 1 2 0, then with dynamic another triangle on odd primitives
+sh::Module gs_capture_module(bool dynamic) {
+    sh::Module m;
+    m.stage = sh::Stage::kGeometry;
+    m.gs_in = sh::GsPrim::kTriangles, m.gs_out = sh::GsPrim::kTriangles, m.gs_max_vertices = 7, m.gs_invocations = 2;
+    const uint32_t pos = m.input(sh::Sem::kPosition), g0 = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t pid = m.input(sh::Sem::kPrimitiveId), iid = m.input(sh::Sem::kInvocationId);
+    const uint32_t op = m.output(sh::Sem::kPosition), og = m.output(sh::Sem::kGeneric, 0), oi = m.output(sh::Sem::kGeneric, 1, 0x3);
+    const uint32_t k = m.imm_f(0.5f, 1.0f, 2.0f, 4.0f), t = m.temp();
+    auto vin = [](uint32_t i, uint16_t v, uint8_t sw = sh::kSwzId) {
+        sh::Src r = sh::isrc(i, sw);
+        r.buf = v;
+        return r;
+    };
+    for (uint16_t v = 0; v < 7; ++v) {
+        if (v == 4) {
+            if (!dynamic) break;
+            m.emit(Op::kAnd, D(t, 0x1), vin(pid, 0, sh::swz_rep(0)), sh::msrc(m.imm_u(1, 1, 1, 1)));
+            m.emit(Op::kIf, {}, R(t, sh::swz_rep(0)));
+            m.emit(Op::kEndPrim);
+        }
+        m.emit(Op::kAdd, O(op), vin(pos, v % 3), sh::msrc(k));
+        m.emit(Op::kMov, O(og), vin(g0, v % 3));
+        m.emit(Op::kMov, O(oi, 0x1), vin(pid, 0, sh::swz_rep(0)));
+        m.emit(Op::kMov, O(oi, 0x2), vin(iid, 0, sh::swz_rep(0)));
+        m.emit(Op::kEmit);
+    }
+    if (dynamic) m.emit(Op::kEndIf);
+    return m;
+}
+
+void t_gs_capture() {
+    Fixture fx;
+    FakeBackend be;
+    g_be = &be;
+    g_gs_mock = &fx.mock, g_gs_ran = 0;
+    g_so_subs.clear(), g_so_order.clear(), g_so_waits = 0, g_gs_next = 0x80000, g_gs_gives = 0;
+    Backend b;
+    b.gpu = fx.g;
+    b.submit = [](void*, const enc::Pass&, const enc::PassWords& w, uint64_t& seq) {
+        g_be->subs.push_back({w, false});
+        g_so_order += 'r';
+        seq = g_be->subs.size() + g_so_subs.size();
+        return true;
+    };
+    b.submit_compute = [](void*, const enc::ComputePass& p, uint64_t& seq) {
+        g_so_subs.push_back(p);
+        g_so_order += 'c';
+        seq = g_be->subs.size() + g_so_subs.size();
+        return true;
+    };
+    b.passed = [](void*, uint64_t seq) { return seq <= g_so_waits; };
+    b.wait = [](void*, uint64_t seq) {
+        g_so_waits = std::max<uint32_t>(g_so_waits, uint32_t(seq));
+        gs_run_pending();
+    };
+    b.cpu = [](void*, uint64_t vram) { return g_fx_vram + vram; };
+    b.mem_take = [](void*, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
+        off = g_gs_next, g_gs_next += (bytes + 255) & ~uint64_t{255}, cpu = g_fx_vram + off;
+        std::memset(cpu, 0xa5, bytes);
+        return true;
+    };
+    b.mem_give = [](void*, uint64_t) { ++g_gs_gives; };
+    b.losses = [](void*) { return g_be->lost; };
+    b.sample_counts = 1;
+    g_fx_vram = fx.mock.vram.data();
+    fb::FbDev dev{};
+    check("hooks attach", attach_pipe(dev, b));
+    pp::State& st = *fx.st;
+    sh::Module vsm = so_vs();
+    enc::Shader* vs = enc::shader_create(vsm);
+    st.vs = reinterpret_cast<pp::Shader*>(vs), st.vs_ir = &vsm;
+    SoCase c{abi::PipePrim::kTriangleStrip, false, 0, 6, 2, 2, 0, 0, kSoVerts};
+    RefPrims rp = ref_prims(c.prim, c.ff, c.count);
+    const uint32_t prims = static_cast<uint32_t>(rp.p.size()), threads = prims * 2 * c.instances;
+    pp::Draw d;
+    d.prim = c.prim, d.indexed = true, d.count = c.count, d.instances = c.instances;
+    // buffer 0: position at 0, Generic 1 .xy at 16, stride 24; buffer 1: Generic 0 .y at 4, stride 12
+    static const pp::StreamDecl kDecls[] = {
+        {sh::Sem::kPosition, 0, 0, 4, 0, 0, 0}, {sh::Sem::kGeneric, 1, 0, 2, 0, 16, 0}, {sh::Sem::kGeneric, 0, 1, 1, 1, 4, 0}};
+    constexpr uint32_t kS0 = 24, kS1 = 12, kDone = 3;
+    // the vertex the shader emits n-th in thread t
+    auto vertex = [&](uint32_t t, uint32_t n, uint32_t* w) {
+        const uint32_t q = t % 2, p = t / 2 % prims, i = t / 2 / prims, vid = so_index(rp.p[p][n % 3]);
+        static const float kAdd[4] = {0.5f, 1.0f, 2.0f, 4.0f};
+        for (uint32_t e = 0; e < 4; ++e) w[e] = std::bit_cast<uint32_t>(std::bit_cast<float>(so_a0(vid, e)) + kAdd[e]);
+        w[4] = vid, w[5] = i, w[6] = so_a1(i, 0), w[7] = so_a1(i, 1), w[8] = p, w[9] = q;
+    };
+    for (int dyn = 0; dyn < 3; ++dyn) {
+        const bool dynamic = dyn != 0, capture = dyn != 2;
+        c.ff = dyn == 1; // the strip's odd triangle in the order of the provoking vertex
+        rp = ref_prims(c.prim, c.ff, c.count);
+        so_setup(fx, st, c);
+        st.so.nbuf = capture ? 2 : 0, st.so.ndecl = 3, st.so.decl = kDecls;
+        st.so.buf[0].mem = {kSoBuf0, 7 * 3 * kS0}, st.so.buf[0].stride = kS0; // room for 6 after the 3 written
+        st.so.buf[1].mem = {kSoBuf1, kSoVerts * kS1}, st.so.buf[1].stride = kS1;
+        st.so.vertices[0] = kDone;
+        std::memset(fx.mock.vram.data() + kSoBuf0, 0xee, 7 * 3 * kS0 + 64);
+        sh::Module gsm = gs_capture_module(dynamic);
+        pp::Shader* gsh = dev.pipe_shader_create(&dev, gsm);
+        check("geometry shader created", gsh);
+        if (!gsh) return;
+        st.gs = gsh, st.gs_ir = &gsm;
+        pp::Query* gen = dev.pipe_query_create(&dev, abi::PipeQueryType::kPrimsGenerated, 0);
+        pp::Query* wr = dev.pipe_query_create(&dev, abi::PipeQueryType::kPrimsWritten, 0);
+        st.count_prims = true;
+        g_so_order.clear();
+        const size_t subs0 = g_so_subs.size();
+        g_so_waits = uint32_t(g_be->subs.size() + g_so_subs.size()); // the earlier cases passed
+        check("capture draw supported", dev.pipe_draw_supported(&dev, st, d));
+        check("capture draw", dev.pipe_query_begin(&dev, gen) && dev.pipe_query_begin(&dev, wr) && dev.pipe_draw(&dev, st, d) &&
+                                  dev.pipe_query_end(&dev, gen) && dev.pipe_query_end(&dev, wr));
+        dev.hw_flush(&dev);
+        // the shader's triangles in thread order: thread, emitted vertices (sw_pipe_geom.cc emit())
+        std::vector<std::array<uint32_t, 4>> want;
+        for (uint32_t t = 0; t < threads; ++t) {
+            want.push_back({t, 0, 1, 2});
+            want.push_back(c.ff ? std::array<uint32_t, 4>{t, 1, 3, 2} : std::array<uint32_t, 4>{t, 2, 1, 3});
+            if (dynamic && (t / 2 % prims) & 1) want.push_back({t, 4, 5, 6});
+        }
+        const uint32_t room = 6, written = capture ? std::min<uint32_t>(uint32_t(want.size()), room) : 0;
+        uint64_t vg = 0, vw = 0;
+        const bool pending = dyn == 2 && dev.pipe_query_result(&dev, gen, false, vg) == fb::QueryState::kPending;
+        check(dyn == 2 ? "counts from memory wait for the draw" : "counts at once", dyn == 2 ? pending :
+              dev.pipe_query_result(&dev, gen, false, vg) == fb::QueryState::kReady);
+        check("generated", dev.pipe_query_result(&dev, gen, true, vg) == fb::QueryState::kReady && vg == want.size());
+        check("written", dev.pipe_query_result(&dev, wr, false, vw) == fb::QueryState::kReady && vw == written);
+        if (vg != want.size() || vw != written) std::printf("  case %d: generated %llu written %llu\n", dyn, (unsigned long long)vg, (unsigned long long)vw);
+        check_eq("position advanced", st.so.vertices[0], capture ? kDone + 3 * written : kDone);
+        check(dyn == 1 ? "steps, the wait, capture and draw" : capture ? "steps and capture, then the draw" : "steps, then the draw",
+              g_so_order == (dyn == 1 ? "ccr" : "cr"));
+        if (g_so_order != (dyn == 1 ? "ccr" : "cr")) std::printf("  case %d: order %s\n", dyn, g_so_order.c_str());
+        g_so_waits = 1000;
+        gs_run_pending();
+        if (capture) {
+            uint32_t launches = 0;
+            for (size_t k = subs0; k < g_so_subs.size(); ++k) {
+                agxsim::Machine sim;
+                map_memory(fx.mock, sim);
+                uint32_t n = 0;
+                (void)run_cdm(fx.mock, g_so_subs[k].cdm, sim, &n); // already applied; counts the launches
+                launches += n;
+            }
+            check_eq("vertex, geometry and capture launches", launches, 3);
+            uint32_t bad = 0;
+            const uint8_t* m0 = fx.mock.vram.data() + kSoBuf0;
+            const uint8_t* m1 = fx.mock.vram.data() + kSoBuf1;
+            for (uint32_t g = 0; g < written; ++g)
+                for (uint32_t j = 0; j < 3; ++j) {
+                    uint32_t w[10];
+                    vertex(want[g][0], want[g][1 + j], w);
+                    const uint32_t vi = kDone + 3 * g + j;
+                    uint32_t got[6], g1;
+                    std::memcpy(got, m0 + vi * kS0, 24), std::memcpy(&g1, m1 + vi * kS1 + 4, 4);
+                    for (uint32_t e = 0; e < 4; ++e) bad += got[e] != w[e];
+                    bad += got[4] != w[8] || got[5] != w[9] || g1 != w[5];
+                }
+            for (uint32_t k = (kDone + 3 * written) * kS0; k < 7 * 3 * kS0 + 64; ++k) bad += m0[k] != 0xee;
+            check_eq("captured geometry primitives", bad, 0);
+            if (bad) std::printf("  case %d: %u words differ\n", dyn, bad);
+        }
+        st.count_prims = false;
+        dev.pipe_query_destroy(&dev, gen), dev.pipe_query_destroy(&dev, wr);
+        dev.hw_wait_idle(&dev);
+        dev.pipe_shader_destroy(&dev, gsh);
+        st.gs = nullptr, st.gs_ir = nullptr;
+    }
+    // adjacency input takes adjacency draws only
+    sh::Module adj;
+    adj.stage = sh::Stage::kGeometry;
+    adj.gs_in = sh::GsPrim::kTrianglesAdj, adj.gs_out = sh::GsPrim::kPoints, adj.gs_max_vertices = 1;
+    const uint32_t ap = adj.input(sh::Sem::kPosition), ao = adj.output(sh::Sem::kPosition);
+    sh::Src a5 = sh::isrc(ap);
+    a5.buf = 5;
+    adj.emit(Op::kMov, O(ao), a5);
+    adj.emit(Op::kEmit);
+    st.so = pp::StreamOut{};
+    pp::Shader* ash = dev.pipe_shader_create(&dev, adj);
+    st.gs = ash, st.gs_ir = &adj;
+    d.prim = abi::PipePrim::kTriangleStripAdj, d.count = 12;
+    check("adjacency input with a strip with adjacency", ash && dev.pipe_draw_supported(&dev, st, d));
+    d.prim = abi::PipePrim::kTriangles;
+    check("adjacency input with triangles declined", ash && !dev.pipe_draw_supported(&dev, st, d));
+    if (ash) dev.pipe_shader_destroy(&dev, ash);
+    st.gs = nullptr, st.gs_ir = nullptr;
+    enc::shader_destroy(fx.g, vs);
+    g_be = nullptr, g_gs_mock = nullptr;
 }
 
 void t_queries() {
@@ -3763,6 +4419,8 @@ int main() {
     t_stream_out();
     t_so_hooks();
     t_gs_hooks();
+    t_adjacency_draws();
+    t_gs_capture();
     t_integer();
     t_gl30_formats();
     t_draw_end_to_end(false);
@@ -3793,6 +4451,7 @@ int main() {
     t_targets();
     t_layer_views();
     t_load_pass();
+    t_layered();
     t_zls();
     t_zs_copy();
     t_zs_layers();

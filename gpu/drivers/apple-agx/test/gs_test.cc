@@ -137,7 +137,17 @@ void mem_access(void* user, const ip::MemReq& q) {
     }
 }
 
-void run_case(const char* name, const sh::Module& g, uint32_t prims, uint32_t instances, bool flat_first) {
+// Stream output of the capture step: two buffers, declarations of parts of outputs, one the shader does not write
+struct CapCase {
+    uint32_t stride[2];
+    uint32_t room; // primitives that fit
+    bool dynamic_prefix;
+};
+void run_capture(const char* name, const sh::Module& g, const gs::Layout& l, const std::vector<Thread>& ref, std::vector<uint8_t> buf,
+                 uint32_t total, bool flat_first, const CapCase& cc);
+
+void run_case(const char* name, const sh::Module& g, uint32_t prims, uint32_t instances, bool flat_first,
+              const CapCase* cc = nullptr) {
     sh::Module cs, vs;
     gs::Layout l;
     const char* err = gs::lower(g, cs, vs, l);
@@ -176,8 +186,9 @@ void run_case(const char* name, const sh::Module& g, uint32_t prims, uint32_t in
     const uint32_t in_off = gs::kParamWords * 4, in_bytes = instances * prims * l.vpp * l.nin * 16;
     const uint32_t vtx_off = in_off + in_bytes, vtx_bytes = total * l.maxv * l.nout * 16;
     const uint32_t idx_off = vtx_off + vtx_bytes, idx_bytes = total * gs::index_slots(l) * 4;
-    std::vector<uint8_t> buf(idx_off + idx_bytes, 0xa5);
-    const uint32_t prm[gs::kParamWords] = {prims, threads, in_off, vtx_off, idx_off, 0, 0, 0};
+    const uint32_t cnt_off = idx_off + idx_bytes;
+    std::vector<uint8_t> buf(cnt_off + total * 4, 0xa5);
+    const uint32_t prm[gs::kParamWords] = {prims, threads, in_off, vtx_off, idx_off, cnt_off, total};
     std::memcpy(buf.data(), prm, sizeof(prm));
     for (uint32_t i = 0; i < instances; ++i)
         for (uint32_t p = 0; p < prims; ++p)
@@ -206,7 +217,7 @@ void run_case(const char* name, const sh::Module& g, uint32_t prims, uint32_t in
     ip::destroy(cp);
     check("compute memory accesses", !mem.bad);
 
-    uint32_t bad_prims = 0, bad_verts = 0, bad_tail = 0;
+    uint32_t bad_prims = 0, bad_verts = 0, bad_tail = 0, bad_cnt = 0, bad_static = 0;
     for (uint32_t t = 0; t < total; ++t) {
         const uint32_t* idx = reinterpret_cast<const uint32_t*>(buf.data() + idx_off + t * gs::index_slots(l) * 4);
         const auto got = strips(idx, gs::index_slots(l), l.out, flat_first, t * l.maxv);
@@ -222,7 +233,13 @@ void run_case(const char* name, const sh::Module& g, uint32_t prims, uint32_t in
                 }
         }
         for (uint32_t k = static_cast<uint32_t>(ref[t].verts.size()) * 2; k < gs::index_slots(l); ++k) bad_tail += idx[k] != 0;
+        uint32_t cnt;
+        std::memcpy(&cnt, buf.data() + cnt_off + 4 * t, 4);
+        bad_cnt += cnt != ref[t].prims.size();
+        bad_static += l.prims != gs::kDynamic && l.prims != ref[t].prims.size();
     }
+    check("primitive count words", !bad_cnt);
+    check("static primitive counts", !bad_static);
     check("primitives of the index regions", !bad_prims);
     check("stored vertices", !bad_verts);
     if (bad_verts) std::printf("  %s: %u words differ\n", name, bad_verts);
@@ -246,6 +263,111 @@ void run_case(const char* name, const sh::Module& g, uint32_t prims, uint32_t in
         }
     ip::destroy(vp);
     check("draw vertex shader outputs", !bad_vs && !vmem.bad);
+    if (cc) run_capture(name, g, l, ref, buf, total, flat_first, *cc);
+}
+
+void run_capture(const char* name, const sh::Module& g, const gs::Layout& l, const std::vector<Thread>& ref, std::vector<uint8_t> buf,
+                 uint32_t total, bool flat_first, const CapCase& cc) {
+    // buffer 0: output 0 .xyzw at 0 and output 1 .yz at 16; buffer 1: output 1 .x at 4, an unwritten output at 8
+    std::vector<gpu::pipe::StreamDecl> decls;
+    decls.push_back({g.outputs[0].sem, g.outputs[0].index, 0, 4, 0, 0});
+    decls.push_back({g.outputs[1].sem, g.outputs[1].index, 1, 2, 0, 16});
+    decls.push_back({g.outputs[1].sem, g.outputs[1].index, 0, 1, 1, 4});
+    decls.push_back({sh::Sem::kGeneric, 30, 0, 2, 1, 8});
+    sh::Module cap;
+    const char* err = gs::lower_capture(l, decls.data(), static_cast<uint32_t>(decls.size()), 2, cap);
+    if (err) std::printf("  %s capture: %s\n", name, err);
+    check("capture lowered", !err);
+    if (err) return;
+    // the prefix sums the CPU writes over the counts for a dynamic count
+    gs::Layout dl;
+    const gs::Layout* lp = &l;
+    uint32_t prm[gs::kParamWords];
+    std::memcpy(prm, buf.data(), sizeof(prm));
+    if (cc.dynamic_prefix && l.prims != gs::kDynamic) {
+        for (const sh::Io& o : l.outs) dl.outs.push(o);
+        dl.nout = l.nout, dl.maxv = l.maxv, dl.out = l.out, dl.prims = gs::kDynamic;
+        lp = &dl;
+        err = gs::lower_capture(dl, decls.data(), static_cast<uint32_t>(decls.size()), 2, cap);
+        check("dynamic capture lowered", !err);
+        if (err) return;
+    }
+    uint64_t generated = 0;
+    for (uint32_t t = 0; t < total; ++t) {
+        uint32_t n;
+        std::memcpy(&n, buf.data() + prm[gs::kCntOff] + 4 * t, 4);
+        const uint32_t at = static_cast<uint32_t>(generated);
+        std::memcpy(buf.data() + prm[gs::kCntOff] + 4 * t, &at, 4);
+        generated += n;
+    }
+    if (lp->prims != gs::kDynamic) std::memset(buf.data() + prm[gs::kCntOff], 0x5a, total * 4); // unread
+    const uint32_t vpp = gs::out_vpp(l), written = static_cast<uint32_t>(generated < cc.room ? generated : cc.room);
+    prm[gs::kWritten] = written, prm[gs::kFlatFirst] = flat_first, prm[gs::kStride0] = cc.stride[0], prm[gs::kStride0 + 1] = cc.stride[1];
+    std::memcpy(buf.data(), prm, sizeof(prm));
+    std::vector<uint8_t> so[2];
+    for (uint32_t b = 0; b < 2; ++b) so[b].assign(size_t{cc.room} * vpp * cc.stride[b], 0xee);
+    struct CapMem {
+        std::vector<uint8_t>* buf;
+        std::vector<uint8_t>* so;
+        bool bad = false;
+    } cm{&buf, so};
+    ip::Program* cp = ip::create(cap);
+    check("capture program", cp);
+    if (!cp) return;
+    ip::Machine m;
+    m.bind(cp);
+    m.set_mem([](void* user, const ip::MemReq& q) {
+        CapMem& c = *static_cast<CapMem*>(user);
+        std::vector<uint8_t>* v = q.unit == gs::kBinding ? c.buf : q.unit == gs::kCapBinding ? &c.so[0] : q.unit == gs::kCapBinding + 1 ? &c.so[1] : nullptr;
+        if (!v || (q.op != Op::kLdG && q.op != Op::kStG) || (q.op == Op::kStG) == (q.unit == gs::kBinding)) return void(c.bad = true);
+        for (uint32_t ln = 0; ln < ip::kLanes; ++ln) {
+            if (!(q.lanes >> ln & 1)) continue;
+            const uint32_t a = q.src[0]->v[0][ln];
+            for (uint32_t k = 0; k < 4; ++k) {
+                if (!(q.mask >> k & 1)) continue;
+                if (uint64_t{a} + 4 * k + 4 > v->size()) return void(c.bad = true);
+                if (q.op == Op::kLdG) std::memcpy(&q.dst->v[k][ln], v->data() + a + 4 * k, 4);
+                else std::memcpy(v->data() + a + 4 * k, &q.src[1]->v[k][ln], 4);
+            }
+        }
+    }, &cm);
+    const uint32_t gid = 0;
+    for (uint32_t x = 0; x < (total + 3) / 4 * 4 + 4; x += 4) {
+        for (uint32_t ln = 0; ln < 4; ++ln) m.in(gid)->v[0][ln] = x + ln, m.in(gid)->v[1][ln] = m.in(gid)->v[2][ln] = 0;
+        m.start(0xf, false, false);
+        while (!m.resume()) {
+        }
+    }
+    ip::destroy(cp);
+    check("capture memory accesses", !cm.bad);
+    // reference: sw_pipe_geom.cc capture() of the primitives in thread order while they fit
+    uint32_t gp = 0, bad = 0;
+    for (uint32_t t = 0; t < total; ++t)
+        for (const auto& pr : ref[t].prims) {
+            const bool in = gp < written;
+            for (uint32_t j = 0; j < vpp; ++j) {
+                const Vertex& vx = ref[t].verts[pr[j]];
+                const uint32_t vi = gp * vpp + j;
+                auto word = [&](uint32_t b, uint32_t off) {
+                    uint32_t w = 0xeeeeeeee;
+                    if (size_t{vi} * cc.stride[b] + off + 4 <= so[b].size()) std::memcpy(&w, so[b].data() + size_t{vi} * cc.stride[b] + off, 4);
+                    return w;
+                };
+                if (!in) continue;
+                const uint8_t m0 = g.outputs[0].mask, m1 = g.outputs[1].mask; // unwritten components are undefined
+                for (uint32_t c = 0; c < 4; ++c) bad += (m0 >> c & 1) && word(0, 4 * c) != vx[c];
+                for (uint32_t c = 0; c < 2; ++c) bad += (m1 >> (1 + c) & 1) && word(0, 16 + 4 * c) != vx[4 + 1 + c];
+                bad += (m1 & 1) && word(1, 4) != vx[4];
+                bad += word(1, 8) != 0 || word(1, 12) != 0;
+                bad += word(1, 0) != 0xeeeeeeee; // not declared
+            }
+            ++gp;
+        }
+    // nothing past the primitives written
+    for (uint32_t b = 0; b < 2; ++b)
+        for (size_t k = size_t{written} * vpp * cc.stride[b]; k < so[b].size(); ++k) bad += so[b][k] != 0xee;
+    check("captured primitives", !bad);
+    if (bad) std::printf("  %s capture: %u words differ (%u written of %llu)\n", name, bad, written, (unsigned long long)generated);
 }
 
 // Triangles to a strip of their vertices, a second strip cut by max_vertices; ids in a varying
@@ -351,13 +473,90 @@ sh::Module gs_points() {
     return m;
 }
 
+// Adjacency input: lines with adjacency to the line of their inner vertices and one of the outer ones; triangles with
+// adjacency to their triangle and the one of the adjacent vertices, ids in a varying
+sh::Module gs_adjacency(bool tris) {
+    sh::Module m;
+    m.stage = sh::Stage::kGeometry;
+    m.gs_in = tris ? sh::GsPrim::kTrianglesAdj : sh::GsPrim::kLinesAdj;
+    m.gs_out = tris ? sh::GsPrim::kTriangles : sh::GsPrim::kLines, m.gs_max_vertices = 6;
+    const uint32_t pos = m.input(sh::Sem::kPosition), col = m.input(sh::Sem::kColor, 0);
+    const uint32_t pid = m.input(sh::Sem::kPrimitiveId);
+    const uint32_t op = m.output(sh::Sem::kPosition), oc = m.output(sh::Sem::kGeneric, 3);
+    const uint16_t lines[4] = {1, 2, 0, 3}, tri[6] = {0, 2, 4, 1, 3, 5};
+    const uint32_t n = tris ? 6 : 4;
+    for (uint32_t k = 0; k < n; ++k) {
+        const uint16_t v = tris ? tri[k] : lines[k];
+        m.emit(Op::kMov, sh::odst(op), in(pos, v));
+        m.emit(Op::kMov, sh::odst(oc, 0x7), in(col, v));
+        m.emit(Op::kMov, sh::odst(oc, 0x8), in(pid, 0, sh::swz_rep(0)));
+        m.emit(Op::kEmit);
+        if (k + 1 == n / 2) m.emit(Op::kEndPrim);
+    }
+    return m;
+}
+
+// Odd primitives return before any vertex: their count word is 0, not left as it was
+sh::Module gs_skip_odd() {
+    sh::Module m;
+    m.stage = sh::Stage::kGeometry;
+    m.gs_in = sh::GsPrim::kTriangles, m.gs_out = sh::GsPrim::kTriangles, m.gs_max_vertices = 3;
+    const uint32_t pos = m.input(sh::Sem::kPosition), col = m.input(sh::Sem::kColor, 0), pid = m.input(sh::Sem::kPrimitiveId);
+    const uint32_t op = m.output(sh::Sem::kPosition), oc = m.output(sh::Sem::kColor, 0);
+    const uint32_t t = m.temp(), k = m.imm_u(1, 0, 0, 0);
+    m.emit(Op::kAnd, sh::rdst(t, 0x1), in(pid, 0, sh::swz_rep(0)), sh::msrc(k, sh::swz_rep(0)));
+    m.emit(Op::kIf, {}, rs(t, sh::swz_rep(0)));
+    m.emit(Op::kRet);
+    m.emit(Op::kEndIf);
+    for (uint16_t v = 0; v < 3; ++v) {
+        m.emit(Op::kMov, sh::odst(op), in(pos, v));
+        m.emit(Op::kMov, sh::odst(oc), in(col, v));
+        m.emit(Op::kEmit);
+    }
+    return m;
+}
+
+// A strip of five vertices: odd triangles in both provoking orders
+sh::Module gs_strip5() {
+    sh::Module m;
+    m.stage = sh::Stage::kGeometry;
+    m.gs_in = sh::GsPrim::kTriangles, m.gs_out = sh::GsPrim::kTriangles, m.gs_max_vertices = 5;
+    const uint32_t pos = m.input(sh::Sem::kPosition), col = m.input(sh::Sem::kColor, 0);
+    const uint32_t op = m.output(sh::Sem::kPosition), oc = m.output(sh::Sem::kColor, 0);
+    for (uint16_t v = 0; v < 5; ++v) {
+        m.emit(Op::kAdd, sh::odst(op), in(pos, v % 3), sh::msrc(m.imm_f(float(v), 0, 0, 0)));
+        m.emit(Op::kMov, sh::odst(oc), in(col, v % 3));
+        m.emit(Op::kEmit);
+    }
+    return m;
+}
+
 } // namespace
 
 int main() {
-    run_case("triangle strips", gs_triangles(1), 5, 2, false);
-    run_case("triangle strips, provoking first, invocations", gs_triangles(3), 4, 2, true);
-    run_case("line strips", gs_lines(), 6, 2, false);
-    run_case("points", gs_points(), 3, 3, false);
+    const CapCase all{{32, 20}, 1000, false}, cut{{24, 16}, 7, false}, cut_dyn{{28, 16}, 9, true};
+    run_case("triangle strips", gs_triangles(1), 5, 2, false, &cut);
+    run_case("triangle strips, provoking first, invocations", gs_triangles(3), 4, 2, true, &cut_dyn);
+    run_case("line strips", gs_lines(), 6, 2, false, &cut);
+    run_case("line strips, all captured", gs_lines(), 6, 2, false, &all);
+    run_case("points", gs_points(), 3, 3, false, &cut);
+    run_case("lines with adjacency", gs_adjacency(false), 5, 2, false, &cut_dyn);
+    run_case("triangles with adjacency", gs_adjacency(true), 4, 2, true, &all);
+    run_case("triangles with adjacency, cut", gs_adjacency(true), 4, 2, false, &cut);
+    run_case("odd primitives return first", gs_skip_odd(), 4, 2, false, &cut_dyn);
+    run_case("strips of five", gs_strip5(), 3, 2, false, &all);
+    run_case("strips of five, provoking first", gs_strip5(), 3, 2, true, &cut);
+    check("static counts: fixed", gs::static_prims(gs_triangles(1)) == 1 && gs::static_prims(gs_adjacency(true)) == 2 &&
+                                      gs::static_prims(gs_strip5()) == 3);
+    sh::Module ret = gs_strip5();
+    std::vector<sh::Inst> code(ret.code.begin(), ret.code.end());
+    ret.code.clear();
+    for (size_t i = 0; i < code.size(); ++i) {
+        if (i == 3) ret.emit(Op::kRet);
+        ret.code.push(code[i]);
+    }
+    check("static counts: return before a vertex", gs::static_prims(ret) == gs::kDynamic);
+    check("static counts: loops", gs::static_prims(gs_lines()) == gs::kDynamic && gs::static_prims(gs_points()) == gs::kDynamic);
     // declined
     sh::Module cs, vs;
     gs::Layout l;

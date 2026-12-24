@@ -37,6 +37,7 @@ constexpr uint32_t kStageVs = 0;
 constexpr uint32_t kUserSlotBase = 2;   // CF binding slots: 0 W, 1 Z, then the user varyings (agx_nir_lower_uvs.c:320)
 constexpr uint32_t kVsUserFirst = 4;    // vertex output slots: position 0..3, then the user varyings
 constexpr uint32_t kEotOffsetReg = 1;   // 32-bit register with the tile buffer offset in the end-of-tile program
+constexpr uint32_t kEotLayerReg = 2;    // its layer coordinate halves in layered passes
 
 bool fail(const char** why, const char* msg) {
     if (why) *why = msg;
@@ -89,6 +90,7 @@ bool same_so(const SoKey& v, const SoKey& k) {
 }
 bool same_key(const Key& v, const Key& k) {
     if (v.clip_z_minus_one != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.points != k.points ||
+        v.layered != k.layered ||
         v.lod_bias != k.lod_bias || v.clip_planes != k.clip_planes || v.cull_mask != k.cull_mask ||
         v.alpha_to_coverage != k.alpha_to_coverage || v.alpha_to_one != k.alpha_to_one || v.samples != k.samples ||
         v.sample_mask != k.sample_mask || v.depth_never != k.depth_never || v.img_slice != k.img_slice ||
@@ -109,6 +111,7 @@ bool copy_key(Key& d, const Key& k) {
     for (uint32_t i = 0; i < kMaxAttribs; ++i) d.attribs[i] = k.attribs[i];
     for (uint32_t i = 0; i < kMaxRenderTargets; ++i) d.rts[i] = k.rts[i];
     d.clip_z_minus_one = k.clip_z_minus_one, d.flat_colors = k.flat_colors, d.points = k.points, d.lod_bias = k.lod_bias;
+    d.layered = k.layered;
     d.clip_planes = k.clip_planes, d.cull_mask = k.cull_mask, d.samples = k.samples, d.sample_mask = k.sample_mask;
     d.img_slice = k.img_slice, d.alpha_to_coverage = k.alpha_to_coverage, d.alpha_to_one = k.alpha_to_one;
     d.depth_never = k.depth_never, d.two_side = k.two_side, d.clamp_color = k.clamp_color;
@@ -288,11 +291,22 @@ bool gpu_layout(const pp::Surface& s) { return s.tiling || (!s.pitch && s.tex_wi
 // Multisampled depth/stencil textures come in the driver layout of pipe_tex_size, not pipe_zs_size
 bool zs_fmt(PipeFmt f) { return pp::fmt_info(f).kind == pp::kDepth || f == PipeFmt::kS8Uint; }
 bool zs_driver_texture(const pp::Texture& t) { return t.driver_layout && zs_fmt(t.fmt); }
-// Depth/stencil BOs, or one layer and level of a depth/stencil texture in the driver layout
-bool zs_target(const pp::Surface& s) { return s.driver_zs || (gpu_layout(s) && zs_fmt(s.fmt) && s.layers == 1); }
+// Depth/stencil BOs, or layers of a level of a depth/stencil texture in the driver layout
+bool zs_target(const pp::Surface& s) { return s.driver_zs || (gpu_layout(s) && zs_fmt(s.fmt)); }
 bool zs_surface_layout(const pp::Surface& s, ZsLayout& l) {
     if (s.driver_zs) return zs_layout(s.fmt, s.width, s.height, l);
     return s.level < s.levels && s.layer < s.depth && zs_layout(s.fmt, s.tex_width, s.tex_height, l, s.samples, s.depth, s.levels);
+}
+
+// Layers of a layered framebuffer (GL 3.2 4.4.7): the fewest of its attachments, 1 if not layered
+uint32_t target_layers(const pp::State& st) {
+    uint32_t n = 0;
+    auto at = [&](const pp::Surface& s) {
+        if (s.valid()) n = !n || s.layers < n ? s.layers : n;
+    };
+    for (uint32_t i = 0; i < st.ncolor && i < kMaxRenderTargets; ++i) at(st.color[i]);
+    at(st.zs), at(st.stencil);
+    return n ? n : 1;
 }
 
 // Standard sample positions of the PPP multisample control, x | y << 4 per byte in 1/16 pixel (agx_state.c:3258)
@@ -682,6 +696,13 @@ struct SoArgs {
     uint32_t prims = 0, written = 0;
     uint64_t runs_va = 0; // restart: the run table
     uint32_t runs = 0;
+};
+// Draw of adjacency primitives without a geometry shader: a list of their lines or triangles whose vertex shader
+// variant maps its vertex index through the stream output pattern of the source draw (SoKey with nbuf 0)
+struct Remap {
+    const pp::Draw* src = nullptr;
+    SoArgs so;
+    uint8_t run_steps = 0;
 };
 // grid: compute, the address of the dispatch's three u32 workgroup counts
 bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp::Draw& d, const Program& p,
@@ -1144,7 +1165,7 @@ bool writes_memory(const sh::Module& m) {
     return false;
 }
 
-bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr, const char** why) {
+bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr, const char** why, const Remap* rm = nullptr) {
     if (!state_ok(st, d, why) || !tib_of(st, pr.tib, why)) return false;
     Shader& vs = *reinterpret_cast<Shader*>(st.vs);
     Shader& fs = *reinterpret_cast<Shader*>(st.fs);
@@ -1159,8 +1180,14 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     vk.points = is_points(d.prim) || (!is_lines(d.prim) && (st.rs.poly_front == abi::PipePolyMode::kPoint ||
                                                             st.rs.poly_back == abi::PipePolyMode::kPoint));
     vk.clip_planes = static_cast<uint8_t>(st.rs.clip_mask);
+    vk.layered = target_layers(st) > 1;
     vk.img_slice = slice_images(st, 0);
     vk.cull_mask = cm;
+    if (rm) {
+        vk.so.vpp = static_cast<uint8_t>(so_vpp(rm->src->prim)), vk.so.prim = rm->src->prim;
+        vk.so.flat_first = st.rs.flags & abi::kPipeRsFlatFirst, vk.so.run_steps = rm->run_steps;
+        vk.so.index_bytes = static_cast<uint8_t>(rm->src->indexed ? st.ib.index_bytes : 0);
+    }
     bool ok = true;
     for (const sh::Io& l : pr.link) ok &= vk.link.push(l);
     Key fk;
@@ -1196,11 +1223,15 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     return borders_ok(st, 0, pr.vs->prog.tex_units, why) && borders_ok(st, pp::kStageFs, pr.fs->prog.tex_units, why);
 }
 
-bool pbe_desc(const Gpu& g, const pp::Surface& s, uint32_t samples, uint8_t out[desc::kPbeBytes], const char** why) {
+// Layered passes: a 2D array of the pass's layers from the surface's (agx_state.c:1146-1235)
+bool pbe_desc(const Gpu& g, const pp::Surface& s, uint32_t samples, uint32_t layers, uint8_t out[desc::kPbeBytes],
+              const char** why) {
     fmt::Info fi;
     if (!fmt::info(s.fmt, fi) || !fi.renderable) return fail(why, "render target format");
     desc::Pbe p;
-    p.dim = samples > 1 ? desc::TexDim::k2DMs : desc::TexDim::k2D;
+    p.dim = layers > 1 ? (samples > 1 ? desc::TexDim::k2DArrayMs : desc::TexDim::k2DArray)
+                       : samples > 1 ? desc::TexDim::k2DMs : desc::TexDim::k2D;
+    p.layers = layers;
     p.channels = fi.channels, p.type = fi.type, p.srgb = fi.srgb, p.samples = samples;
     for (uint32_t c = 0; c < 4; ++c) p.swz[c] = fi.pbe_swz[c];
     p.width = s.width, p.height = s.height;
@@ -1215,7 +1246,7 @@ bool pbe_desc(const Gpu& g, const pp::Surface& s, uint32_t samples, uint8_t out[
         p.page_aligned_layers = l.page_aligned_layers;
         p.buffer = base + uint64_t{s.layer} * l.layer_stride;
     } else {
-        if (samples > 1) return fail(why, "linear multisampled target");
+        if (samples > 1 || layers > 1) return fail(why, "linear multisampled or layered target");
         p.layout = desc::Layout::kLinear;
         p.linear_stride = s.pitch;
         p.buffer = base;
@@ -1229,13 +1260,17 @@ uint64_t align_code(gpu::Vec<uint8_t>& code) {
     return code.resize(align_up(n, kCodeAlign)) ? code.size() : 0;
 }
 
-// Texture descriptor of a render target for the background program's loads: the surface's level and layer
-bool surface_texture(const Gpu& g, const pp::Surface& s, uint8_t out[desc::kTextureBytes], const char** why) {
+// Texture descriptor of a render target for the background program's loads: the surface's level and layer, a 2D
+// array of layers from there in layered passes
+bool surface_texture(const Gpu& g, const pp::Surface& s, uint32_t layers, uint8_t out[desc::kTextureBytes],
+                     const char** why) {
     fmt::Info fi;
     if (!fmt::info(s.fmt, fi) || !fi.renderable) return fail(why, "render target format");
     desc::Texture d;
     const uint32_t ns = s.samples ? s.samples : 1;
-    d.dim = ns > 1 ? desc::TexDim::k2DMs : desc::TexDim::k2D, d.samples = ns;
+    d.dim = layers > 1 ? (ns > 1 ? desc::TexDim::k2DArrayMs : desc::TexDim::k2DArray)
+                       : ns > 1 ? desc::TexDim::k2DMs : desc::TexDim::k2D;
+    d.samples = ns, d.depth = layers;
     d.channels = fi.channels, d.type = fi.type, d.srgb = fi.srgb;
     d.srgb_2ch = fi.srgb && pp::fmt_info(s.fmt).comps == 2;
     static constexpr uint8_t kIdentity[4] = {abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA};
@@ -1252,7 +1287,7 @@ bool surface_texture(const Gpu& g, const pp::Surface& s, uint8_t out[desc::kText
         d.mipmapped = l.levels > 1, d.page_aligned_layers = l.page_aligned_layers;
         d.address = base + uint64_t{s.layer} * l.layer_stride;
     } else {
-        if (ns > 1) return fail(why, "linear multisampled target");
+        if (ns > 1 || layers > 1) return fail(why, "linear multisampled or layered target");
         d.layout = desc::Layout::kLinear;
         d.linear_stride = s.pitch;
         d.address = base;
@@ -1270,13 +1305,15 @@ bool background(const Gpu& g, const Pass& p, uint32_t load, uint32_t clear, uint
     if (!load && !clear) return true;
     gpu::Vec<uint8_t> code;
     isa::Emitter e(code);
-    // r1-r2 position, r3 sample index (multisampled coordinates), r4-r7 texel, r8-r11 colour, r12l LOD
+    // r1-r2 position, r3 sample index and layer (halves after the coordinates), r4-r7 texel, r8-r11 colour, r12l LOD
     constexpr uint32_t kPos = 1, kSample = 3, kTexel = 4, kColour = 8, kLodHalf = 24;
     const uint32_t ns = p.samples > 1 ? p.samples : 1;
+    const bool layered = p.layers > 1;
     if (load) {
         e.get_sr(isa::d32(kPos), isa::Sr::kThreadPosInGridX);
         e.get_sr(isa::d32(kPos + 1), isa::Sr::kThreadPosInGridY);
         if (ns == 1) e.mov_imm(isa::d16(kLodHalf), 0);
+        if (layered) e.get_sr(isa::d16(2 * kSample + (ns > 1 ? 1 : 0)), isa::Sr::kLayerId); // agx_bg_eot.c:67-80
     }
     if (clear)
         for (uint32_t k = 0; k < 4; ++k) e.mov_imm(isa::d32(kColour + k), p.clear_bits[k]);
@@ -1304,15 +1341,18 @@ bool background(const Gpu& g, const Pass& p, uint32_t load, uint32_t clear, uint
             store(fi.tib, mask, kColour, p.tib.offset[i], 0xff);
             continue;
         }
-        if (!surface_texture(g, p.color[i], tex_cpu + i * desc::kTextureBytes, why)) return false;
+        if (!surface_texture(g, p.color[i], p.layers, tex_cpu + i * desc::kTextureBytes, why)) return false;
         for (uint32_t smp = 0; smp < ns; ++smp) {
             isa::Emitter::Tex t;
             t.load = true, t.d = isa::d32(kTexel), t.mask = mask, t.coords = isa::r32(kPos), t.texture = i, t.sampler = 0;
             if (ns > 1) {
-                e.mov_imm(isa::d32(kSample), smp);
-                t.dim = isa::TexDim::k2DMs; // single level: LOD mode auto (agx_compile.c:1168-1172)
+                if (layered) e.mov_imm(isa::d16(2 * kSample), smp);
+                else e.mov_imm(isa::d32(kSample), smp);
+                // single level: LOD mode auto (agx_compile.c:1168-1172)
+                t.dim = layered ? isa::TexDim::k2DMsArray : isa::TexDim::k2DMs;
             } else {
-                t.dim = isa::TexDim::k2D, t.lod = isa::LodMode::kLodReg, t.lod_reg = isa::r16(kLodHalf);
+                t.dim = layered ? isa::TexDim::k2DArray : isa::TexDim::k2D;
+                t.lod = isa::LodMode::kLodReg, t.lod_reg = isa::r16(kLodHalf);
             }
             e.texture(t);
             e.wait(0);
@@ -1369,7 +1409,8 @@ bool blit_background(const Gpu& g, const Pass& p, uint64_t& usc, uint32_t& count
     if (!g.alloc(g.ctx, 2 * desc::kTextureBytes, kDescAlign, false, tex_va, tex_cpu) ||
         !g.alloc(g.ctx, desc::kSamplerBytes, kDescAlign, false, samp_va, samp_cpu))
         return fail(why, "out of pass memory");
-    if (!surface_texture(g, k.src, tex_cpu, why) || !surface_texture(g, ds, tex_cpu + desc::kTextureBytes, why)) return false;
+    if (!surface_texture(g, k.src, 1, tex_cpu, why) || !surface_texture(g, ds, 1, tex_cpu + desc::kTextureBytes, why))
+        return false;
     desc::Sampler sd;
     sd.min_lod = 0.0f, sd.max_lod = 14.0f, sd.mag = desc::Filter::kNearest, sd.min = desc::Filter::kNearest;
     for (desc::Wrap& w : sd.wrap) w = desc::Wrap::kClampToEdge;
@@ -1475,6 +1516,7 @@ bool zls(const Gpu& g, const Pass& p, Zls& z, const char** why) {
     if (p.stencil.valid()) {
         l.stencil = true, l.s = sl.s, s_base = at(p.stencil, sl.s, sl.s_offset);
     }
+    // The firmware steps layers in pages (agx_pipe.c:1281-1284): layouts of more than one layer are page aligned
     desc::ZlsControl c;
     if (l.depth) {
         c.z_store = true, c.z_load = !(p.clear & abi::kPipeClearDepth);
@@ -1650,6 +1692,9 @@ bool pass_begin(const pp::State& st, Pass& p, const char** why) {
         if (!p.height || z->height < p.height) p.height = z->height;
     }
     if (!p.width || !p.height) return fail(why, "no render target");
+    // agx_pipe.c:2098: 2048 layers
+    p.layers = target_layers(st);
+    if (p.layers > kMaxLayers) return fail(why, "render target layers");
     p.vdm.clear(), p.scissors.clear(), p.depth_bias.clear(), p.draws = 0, p.scratch_vs = p.scratch_fs = 0;
     p.oq_slots = 0, p.oq_run = false;
     p.clear = 0, p.clear_depth = 1.0f, p.clear_stencil = 0;
@@ -1703,7 +1748,8 @@ bool pass_blit(const pp::Surface& ds, const pp::Surface& ss, const pp::Blit& b, 
 bool pass_matches(const Pass& p, const pp::State& st) {
     auto same = [](const pp::Surface& a, const pp::Surface& b) {
         return a.fmt == b.fmt && a.mem.vram == b.mem.vram && a.level == b.level && a.layer == b.layer &&
-               a.width == b.width && a.height == b.height && a.pitch == b.pitch && a.samples == b.samples;
+               a.layers == b.layers && a.width == b.width && a.height == b.height && a.pitch == b.pitch &&
+               a.samples == b.samples;
     };
     const uint32_t n = st.ncolor < kMaxRenderTargets ? st.ncolor : kMaxRenderTargets;
     if (n != p.ncolor || !same(p.zs, st.zs) || !same(p.stencil, st.stencil)) return false;
@@ -1766,24 +1812,69 @@ uint32_t blend_color_word(const pp::State& st, const Uniform& u) {
     return __builtin_bit_cast(uint32_t, c);
 }
 
+namespace {
+
+// The list draw of an adjacency draw's primitives (so_pattern), run table uploaded for restart
+bool remap_of(const Gpu& g, const pp::State& st, const pp::Draw& d, pp::Draw& list, Remap& rm, bool upload_runs, const char** why) {
+    const uint32_t vpp = so_vpp(d.prim);
+    uint32_t prims = so_prims(d.prim, d.count);
+    rm = Remap{};
+    rm.src = &d;
+    if (d.indexed && st.ib.restart) {
+        gpu::Vec<SoRun> runs;
+        if (upload_runs && !restart_runs(g, st, d, runs, prims)) return fail(why, "restart runs");
+        uint32_t s = 0;
+        while (s < 32 && (1u << s) < runs.size()) ++s;
+        rm.run_steps = static_cast<uint8_t>(1 + s);
+        rm.so.runs = static_cast<uint32_t>(runs.size());
+        if (upload_runs && !runs.empty() && !upload(g, runs.data(), runs.size() * sizeof(SoRun), 16, false, rm.so.runs_va))
+            return fail(why, "out of pass memory");
+    }
+    if (uint64_t{prims} * vpp >> 32) return fail(why, "draw size");
+    rm.so.prims = prims;
+    list = pp::Draw{};
+    list.prim = vpp == 2 ? abi::PipePrim::kLines : abi::PipePrim::kTriangles;
+    list.count = prims * vpp, list.instances = d.instances, list.base_instance = d.base_instance;
+    return true;
+}
+
+bool draw_list(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const char** why, const Remap* rm);
+
+} // namespace
+
+// Adjacency primitives without a geometry shader draw their lines and triangles (GL 3.2 2.6.1); the variant only
+// depends on the run count's power of two, so supported() takes no indices
 bool supported(const Gpu& g, const pp::State& st, const pp::Draw& d, const char** why) {
     Prepared pr;
-    return prepare(g, st, d, pr, why);
+    if (!is_adj(d.prim)) return prepare(g, st, d, pr, why);
+    pp::Draw list;
+    Remap rm;
+    return remap_of(g, st, d, list, rm, false, why) && prepare(g, st, list, pr, why, &rm);
 }
 
 bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const char** why) {
+    if (!is_adj(d.prim)) return draw_list(g, p, st, d, why, nullptr);
+    pp::Draw list;
+    Remap rm;
+    if (!remap_of(g, st, d, list, rm, true, why)) return false;
+    return !rm.so.prims || draw_list(g, p, st, list, why, &rm);
+}
+
+namespace {
+
+bool draw_list(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const char** why, const Remap* rm) {
     Prepared pr;
-    if (!prepare(g, st, d, pr, why)) return false;
+    if (!prepare(g, st, d, pr, why, rm)) return false;
     if (!d.count || !d.instances) return true;
     const Program& vp = pr.vs->prog;
     const Program& fp = pr.fs->prog;
 
-    // Vertex stage
+    // Vertex stage; adjacency lists take the source draw's uniforms
     Uniforms vu, fu;
     Bindings vb, fb;
     uint64_t vs_off = 0, fs_off = 0, cf_off = 0;
     uint32_t ncf = 0;
-    if (!upload_uniforms(g, st, kStageVs, d, vp, vu, why) || !bind_textures(g, st, kStageVs, vp.tex_units, vp.images, vb, why) ||
+    if (!upload_uniforms(g, st, kStageVs, rm ? *rm->src : d, vp, vu, why, 0, 0, rm ? &rm->so : nullptr) || !bind_textures(g, st, kStageVs, vp.tex_units, vp.images, vb, why) ||
         !vs_usc(g, *pr.vs, vu, vb, vs_off, why))
         return false;
     if (!upload_uniforms(g, st, pp::kStageFs, d, fp, fu, why, 0, p.height) ||
@@ -1850,8 +1941,10 @@ bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const c
     bool psize = false;
     for (const Varying& v : vp.varyings) psize |= v.sem == sh::Sem::kPointSize;
     ppp.output_select.varyings = true, ppp.output_select.frag_coord_z = true, ppp.output_select.point_size = psize;
-    for (const Varying& v : vp.varyings) // agx_nir_lower_uvs.c:210-217
+    for (const Varying& v : vp.varyings) { // agx_nir_lower_uvs.c:205-217
         if (v.sem == sh::Sem::kClipDist) ppp.output_select.clip_planes = (1u << v.comps) - 1u;
+        if (v.sem == sh::Sem::kLayer) ppp.output_select.viewport_target = ppp.output_select.render_target = true;
+    }
     ppp.vary32[0] = link_count(pr.link, sh::Interp::kSmooth);
     ppp.vary32[1] = link_count(pr.link, sh::Interp::kFlat);
     ppp.vary32[2] = link_count(pr.link, sh::Interp::kNoPerspective);
@@ -1906,6 +1999,8 @@ bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const c
     return true;
 }
 
+} // namespace
+
 bool pass_end(const Gpu& g, Pass& p, PassWords& w, const char** why) {
     if (!desc::vdm_terminate(p.vdm)) return fail(why, "out of memory");
     if (!upload(g, p.vdm.data(), p.vdm.size(), kDataAlign, false, w.vdm) ||
@@ -1923,14 +2018,19 @@ bool pass_end(const Gpu& g, Pass& p, PassWords& w, const char** why) {
     uint8_t* pbe_cpu = nullptr;
     if (pbe_n && !g.alloc(g.ctx, uint64_t{pbe_n} * desc::kPbeBytes, kPbeAlign, false, pbe_va, pbe_cpu))
         return fail(why, "out of pass memory");
-    const isa::TexDim dim = p.samples > 1 ? isa::TexDim::k2DMs : isa::TexDim::k2D;
+    // Layered: the layer as 16-bit coordinate, after a 0 when multisampled (agx_bg_eot.c:161-171, agx_compile.c:898-911)
+    const bool layered = p.layers > 1, ms = p.samples > 1;
+    const isa::TexDim dim = layered ? (ms ? isa::TexDim::k2DMsArray : isa::TexDim::k2DArray) : ms ? isa::TexDim::k2DMs : isa::TexDim::k2D;
+    const uint32_t coord = layered ? 2 * kEotLayerReg : 0;
+    if (layered && ms) e.mov_imm(isa::d16(coord), 0);
+    if (layered) e.get_sr(isa::d16(coord + (ms ? 1 : 0)), isa::Sr::kLayerId);
     for (uint32_t i = 0; i < pbe_n; ++i) {
         if (!p.color[i].valid()) continue;
         fmt::Info fi;
         if (!fmt::info(p.color[i].fmt, fi)) return fail(why, "render target format");
-        if (!pbe_desc(g, p.color[i], p.samples, pbe_cpu + i * desc::kPbeBytes, why)) return false;
+        if (!pbe_desc(g, p.color[i], p.samples, p.layers, pbe_cpu + i * desc::kPbeBytes, why)) return false;
         e.mov_imm(isa::d32(kEotOffsetReg), p.tib.offset[i]);
-        e.block_image_store(fi.tib, i, kEotOffsetReg, dim);
+        e.block_image_store(fi.tib, i, kEotOffsetReg, dim, coord);
     }
     e.stop();
     uint64_t code_va = 0, code_off = 0;
@@ -1943,7 +2043,7 @@ bool pass_end(const Gpu& g, Pass& p, PassWords& w, const char** why) {
     if (pbe_n) u.texture(0, pbe_n, pbe_va);
     u.shared(tib_shared(p.tib));
     u.shader(code_off, false, desc::UscStage::kBackgroundEot);
-    u.registers(2 * (kEotOffsetReg + 1), false, false);
+    u.registers(2 * ((layered ? kEotLayerReg : kEotOffsetReg) + 1), false, false);
     u.no_preshader();
     if (!finish_usc(g, u, words, w.eot_usc, why)) return false;
     desc::Counts c;
@@ -2001,7 +2101,8 @@ bool cs_usc(const Gpu& g, const Variant& v, const Uniforms& un, const Bindings& 
 
 // The vertex shader's stream output variant (SoKey) for this draw: stream 0, whole primitives; restart searches
 // runs (1 + the steps for that many runs in run_steps)
-bool so_variant(const Gpu& g, const pp::State& st, const pp::Draw& d, Variant*& v, const char** why, uint32_t runs = 1) {
+bool so_variant(const Gpu& g, const pp::State& st, const pp::Draw& d, Variant*& v, const char** why, uint32_t runs = 1,
+                bool adj = false) {
     const pp::StreamOut& so = st.so;
     if (!st.vs || !st.vs_ir) return fail(why, "no vertex shader");
     if (!so.nbuf || so.nbuf > abi::kPipeMaxStreamBuffers || so.ndecl > abi::kPipeMaxStreamDecls || (so.ndecl && !so.decl))
@@ -2010,7 +2111,7 @@ bool so_variant(const Gpu& g, const pp::State& st, const pp::Draw& d, Variant*& 
     Key k;
     if (!vs_key(st, *st.vs_ir, k, why)) return false;
     k.img_slice = slice_images(st, kStageVs);
-    k.so.vpp = static_cast<uint8_t>(so_vpp(d.prim));
+    k.so.vpp = static_cast<uint8_t>(so_vpp(d.prim, adj));
     if (!k.so.vpp) return fail(why, "stream output of this topology");
     k.so.prim = d.prim, k.so.flat_first = st.rs.flags & abi::kPipeRsFlatFirst;
     k.so.index_bytes = static_cast<uint8_t>(d.indexed ? st.ib.index_bytes : 0), k.so.nbuf = static_cast<uint8_t>(so.nbuf);
@@ -2136,23 +2237,23 @@ bool draw_prims(const Gpu& g, const pp::State& st, const pp::Draw& d, uint64_t& 
     return true;
 }
 
-bool stream_out_supported(const Gpu& g, const pp::State& st, const pp::Draw& d, const char** why) {
+bool stream_out_supported(const Gpu& g, const pp::State& st, const pp::Draw& d, const char** why, bool adj) {
     Variant* v = nullptr;
-    return so_variant(g, st, d, v, why);
+    return so_variant(g, st, d, v, why, 1, adj);
 }
 
 // Whole primitives in instance order while they fit in every buffer after the vertices written (sw_pipe_geom.cc
 // capture()), one launch of P vpp x instances threads
-bool stream_out(const Gpu& g, ComputePass& p, const pp::State& st, const pp::Draw& d, SoResult& r, const char** why) {
+bool stream_out(const Gpu& g, ComputePass& p, const pp::State& st, const pp::Draw& d, SoResult& r, const char** why, bool adj) {
     r = SoResult{};
     Variant* v = nullptr;
     const bool restart = d.indexed && st.ib.restart;
     gpu::Vec<SoRun> runs;
     uint32_t prims = so_prims(d.prim, d.count);
     if (restart && !restart_runs(g, st, d, runs, prims)) return fail(why, "restart runs");
-    if (!so_variant(g, st, d, v, why, static_cast<uint32_t>(runs.size()))) return false;
+    if (!so_variant(g, st, d, v, why, static_cast<uint32_t>(runs.size()), adj)) return false;
     const Program& vp = v->prog;
-    const uint32_t vpp = so_vpp(d.prim);
+    const uint32_t vpp = so_vpp(d.prim, adj);
     const uint64_t total = uint64_t{prims} * d.instances;
     const uint64_t done = st.so.vertices[0];
     uint64_t room = total;

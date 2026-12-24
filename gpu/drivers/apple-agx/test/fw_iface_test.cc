@@ -1285,6 +1285,52 @@ void test_msaa(Rig& r) {
     check(!r.fw.submit_render(in.p, in.w, seq, &why) && why && std::strstr(why, "sample"), "8 samples refused");
 }
 
+// Layered renders: tilemap and TPC per layer, layer metadata, tile config bit 0 and the layer count in unk_28
+// (queue/render.rs as submit.cc cites it)
+void test_layers(Rig& r) {
+    FakeFw& f = r.e.fw;
+    const bool g14x = r.c->mg == am::G::k14x;
+    const fw::Layouts& L = r.fw.layouts();
+    for (uint32_t layers : {1u, 3u}) {
+        Inputs in;
+        make_inputs(in, 1, true, 0);
+        in.p.layers = layers;
+        const size_t c0 = f.cmds.size();
+        uint64_t seq = 0;
+        const char* why = nullptr;
+        check(r.fw.submit_render(in.p, in.w, seq, &why) && r.fw.passed(seq), why ? why : "layered render");
+        const FakeFw::Cmd* ta = find_cmd(f, "WorkCommandTA", c0);
+        const FakeFw::Cmd* d3 = find_cmd(f, "WorkCommand3D", c0);
+        if (!ta || !d3) return check(false, "layered render ran");
+        const fw::Obj rv{const_cast<uint8_t*>(ta->b.data()), ta->va, L.get(fw::RunVertex::kSchema)};
+        const fw::Obj rf{const_cast<uint8_t*>(d3->b.data()), d3->va, L.get(fw::RunFragment::kSchema)};
+        if (!rv.ok() || !rf.ok()) return check(false, "command layouts");
+        const uint32_t unk28 = layers > 1 ? 0xe000 | (layers - 1) : 0x8000;
+        if (!g14x) {
+            const fw::Obj j = rf.sub(fw::RunFragment::job_params1), vj = rv.sub(fw::RunVertex::job_params1);
+            EQ(rv.sub(fw::RunVertex::tiling_params).r32(fw::TilingParameters::unk_28), unk28, "layer count");
+            EQ(j.r64(fw::FragJobParameters1::tile_config) & 1, layers > 1 ? 1u : 0u, "layered tile config");
+            EQ(rf.sub(fw::RunFragment::job_params3).r64(fw::FragJobParameters3::tile_config) & 1, layers > 1 ? 1u : 0u,
+               "layered tile config 3");
+            EQ(j.r64(fw::FragJobParameters1::tvb_layermeta), vj.r64(fw::VtxJobParameters1::tvb_layermeta), "layer metadata");
+            EQ(j.r64(fw::FragJobParameters1::tvb_layermeta), (vj.r64(fw::VtxJobParameters1::tvb_heapmeta) & ~(1ull << 63)) + 0x200,
+               "layer metadata after the heap metadata");
+        } else {
+            auto t = regs(*ta, "register_count"), d = regs(*d3, "struct_3.register_count");
+            EQ(t[0x10169], unk28, "layer count register");
+            EQ(t[0x1c9e8], unk28 & 0x4fff, "layer count register 2");
+            EQ(d[0x10039] & 1, layers > 1 ? 1u : 0u, "layered tile config register");
+            EQ((d[0x16068] >> 32) & 1, layers > 1 ? 1u : 0u, "layered fragment tile config");
+        }
+    }
+    Inputs in;
+    make_inputs(in, 1, false, 0);
+    in.p.layers = 2049;
+    uint64_t seq = 0;
+    const char* why = nullptr;
+    check(!r.fw.submit_render(in.p, in.w, seq, &why) && why && std::strstr(why, "layers"), "2049 layers refused");
+}
+
 void test_rejects(Rig& r) {
     Inputs in;
     make_inputs(in, 1, false, 0);
@@ -1309,6 +1355,7 @@ void run_combo(const Combo& c) {
     test_scratch(r);
     test_query_slots(r);
     test_msaa(r);
+    test_layers(r);
     test_timestamps(r);
     test_stamps(r);
     test_grow_tvb(r);

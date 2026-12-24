@@ -455,8 +455,9 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
     if (w.samples != 1 && w.samples != 2 && w.samples != 4) return fail(why, "sample count");
     const bool g13 = b_.ver.g == G::k13, g14x = b_.ver.g == G::k14x, v13 = b_.ver.v >= V::k13_0b4;
 
-    // Tiling (queue/render.rs:46-181, 369-452); one layer, no vertex clustering
-    const uint32_t layers = 1;
+    if (!p.layers || p.layers > enc::kMaxLayers) return fail(why, "render layers");
+    // Tiling (queue/render.rs:46-181, 369-452), per layer; no vertex clustering
+    const uint32_t layers = p.layers;
     const uint32_t tile_px = p.tib.tile_px;
     const uint32_t uw = tile_px >= 32 * 16 ? 32 : 16, uh = tile_px <= 32 * 16 ? 16 : 32; // agx_tilebuffer.h:65-66
     const uint64_t tiles_x = div_up(p.width, 32), tiles_y = div_up(p.height, 32), tiles = tiles_x * tiles_y;

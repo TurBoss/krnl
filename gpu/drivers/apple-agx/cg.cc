@@ -11,11 +11,14 @@ namespace {
 // put(): strips alternate the order, fans and polygons pivot on vertex 0, quads split through the provoking vertex)
 struct SoPattern {
     uint32_t vpp = 0, shift = 0, mul = 1;
-    int8_t row[2][3] = {};
-    bool wrap = false; // line loops: vertex n is vertex 0
+    int8_t row[2][6] = {};
+    bool wrap = false;      // line loops: vertex n is vertex 0
+    bool strip_adj = false; // triangle strips with adjacency: the first and last triangles' exceptions (strip_adj_fix)
 };
 
-bool so_pattern(abi::PipePrim prim, bool ff, SoPattern& o) {
+// adj: geometry shader input, every vertex of adjacency primitives (GL 3.2 2.6.1 table 2.4, sw_pipe_geom.cc put_adj());
+// otherwise the primitives stream output captures (GL 3.2 table 2.9)
+bool so_pattern(abi::PipePrim prim, bool ff, bool adj, SoPattern& o) {
     using P = abi::PipePrim;
     auto rows = [&](uint32_t vpp, uint32_t shift, uint32_t mul, int a0, int a1, int a2, int b0, int b1, int b2) {
         o.vpp = vpp, o.shift = shift, o.mul = mul;
@@ -24,7 +27,27 @@ bool so_pattern(abi::PipePrim prim, bool ff, SoPattern& o) {
             for (uint32_t j = 0; j < 3; ++j) o.row[i][j] = static_cast<int8_t>(r[i][j]);
         return true;
     };
+    auto seq = [&](uint32_t vpp, uint32_t mul) {
+        o.vpp = vpp, o.mul = mul;
+        for (uint32_t j = 0; j < vpp; ++j) o.row[0][j] = o.row[1][j] = static_cast<int8_t>(j);
+        return true;
+    };
     o = SoPattern{};
+    if (adj) {
+        switch (prim) {
+        case P::kLinesAdj: return seq(4, 4);
+        case P::kLineStripAdj: return seq(4, 1);
+        case P::kTrianglesAdj: return seq(6, 6);
+        case P::kTriangleStripAdj: {
+            // triangle i from vertex 2i: even (0, -2, 2, 6, 4, 3), odd (2, -2, 0, 3, 4, 6)
+            static constexpr int8_t kRow[2][6] = {{0, -2, 2, 6, 4, 3}, {2, -2, 0, 3, 4, 6}};
+            o.vpp = 6, o.mul = 2, o.strip_adj = true;
+            __builtin_memcpy(o.row, kRow, sizeof(kRow));
+            return true;
+        }
+        default: return false;
+        }
+    }
     switch (prim) {
     case P::kPoints: return rows(1, 0, 1, 0, 0, 0, 0, 0, 0);
     case P::kLines: return rows(2, 0, 2, 0, 1, 0, 0, 1, 0);
@@ -36,15 +59,31 @@ bool so_pattern(abi::PipePrim prim, bool ff, SoPattern& o) {
     case P::kQuads: return ff ? rows(3, 1, 4, 0, 1, 2, 0, 2, 3) : rows(3, 1, 4, 0, 1, 3, 1, 2, 3);
     case P::kQuadStrip: return ff ? rows(3, 1, 2, 0, 1, 3, 0, 3, 2) : rows(3, 1, 2, 0, 1, 3, 2, 0, 3);
     case P::kPolygon: return rows(3, 0, 1, -1, 1, 2, -1, 1, 2);
+    case P::kLinesAdj: return rows(2, 0, 4, 1, 2, 0, 1, 2, 0);
+    case P::kLineStripAdj: return rows(2, 0, 1, 1, 2, 0, 1, 2, 0);
+    case P::kTrianglesAdj: return rows(3, 0, 6, 0, 2, 4, 0, 2, 4);
+    case P::kTriangleStripAdj: return ff ? rows(3, 0, 2, 0, 2, 4, 0, 4, 2) : rows(3, 0, 2, 0, 2, 4, 2, 0, 4);
     default: return false;
     }
 }
 
+// Triangle strips with adjacency: the first triangle's vertex 1 is the draw's vertex 1, the last triangle takes
+// vertex 2i + 5 after it (even: j 3, odd: j 5)
+int strip_adj_fix(uint32_t p, uint32_t j, bool last, int k) {
+    if (!p && j == 1) return 1;
+    return last && j == ((p & 1) ? 5u : 3u) ? k - 1 : k;
+}
+
 } // namespace
 
-uint32_t so_vpp(abi::PipePrim p) {
+bool is_adj(abi::PipePrim p) {
+    using P = abi::PipePrim;
+    return p == P::kLinesAdj || p == P::kLineStripAdj || p == P::kTrianglesAdj || p == P::kTriangleStripAdj;
+}
+
+uint32_t so_vpp(abi::PipePrim p, bool adj) {
     SoPattern s;
-    return so_pattern(p, false, s) ? s.vpp : 0;
+    return so_pattern(p, false, adj, s) ? s.vpp : 0;
 }
 
 uint32_t so_prims(abi::PipePrim p, uint32_t n) {
@@ -58,14 +97,19 @@ uint32_t so_prims(abi::PipePrim p, uint32_t n) {
     case P::kTriangleStrip: case P::kTriangleFan: case P::kPolygon: return n >= 3 ? n - 2 : 0;
     case P::kQuads: return n / 4 * 2;
     case P::kQuadStrip: return n >= 4 ? (n / 2 - 1) * 2 : 0;
+    case P::kLinesAdj: return n / 4;
+    case P::kLineStripAdj: return n >= 4 ? n - 3 : 0;
+    case P::kTrianglesAdj: return n / 6;
+    case P::kTriangleStripAdj: return n >= 6 ? n / 2 - 2 : 0;
     default: return 0;
     }
 }
 
-uint32_t so_vertex(abi::PipePrim prim, bool flat_first, uint32_t n, uint32_t p, uint32_t j) {
+uint32_t so_vertex(abi::PipePrim prim, bool flat_first, uint32_t n, uint32_t p, uint32_t j, bool adj) {
     SoPattern s;
-    if (!so_pattern(prim, flat_first, s) || j >= s.vpp) return 0;
+    if (!so_pattern(prim, flat_first, adj, s) || j >= s.vpp) return 0;
     const int e = s.row[p & 1][j];
+    if (s.strip_adj) return static_cast<uint32_t>(strip_adj_fix(p, j, p + 1 == so_prims(prim, n), static_cast<int>(2 * p) + e));
     const uint32_t k = e < 0 ? 0 : (p >> s.shift) * s.mul + static_cast<uint32_t>(e);
     return s.wrap && k == n ? 0 : k;
 }
@@ -1232,11 +1276,16 @@ struct Isel {
 
     // Stream output: primitive p, vertex j and instance i of thread (t, i) and the draw's vertex and instance index;
     // threads past the primitives shade a vertex of the last one and store nothing
-    bool so_ids(uint32_t& vid, uint32_t& iid) {
+    // remap: a vertex shader drawing a list, t and i its vertex and instance index
+    bool so_ids(uint32_t& vid, uint32_t& iid, uint32_t t = kNoV, uint32_t i = kNoV) {
         SoPattern pat;
-        if (!so_pattern(key.so.prim, key.so.flat_first, pat) || pat.vpp != key.so.vpp) return fail("stream output topology");
-        const uint32_t t = A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kThreadPosInGridX));
-        so_i = A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kThreadPosInGridY));
+        const bool adj = key.so.vpp > so_vpp(key.so.prim);
+        if (!so_pattern(key.so.prim, key.so.flat_first, adj, pat) || pat.vpp != key.so.vpp) return fail("stream output topology");
+        if (t == kNoV) {
+            t = A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kThreadPosInGridX));
+            i = A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kThreadPosInGridY));
+        }
+        so_i = i;
         uint32_t p = t, j = kNoV;
         if (pat.vpp > 1) udivmod(ov(t), kint(pat.vpp), &p, &j);
         else j = movi(0);
@@ -1275,7 +1324,7 @@ struct Isel {
         bool pivot = false;
         auto entry = [&](uint32_t c) {
             const int a = pat.row[0][c], b = pat.row[1][c];
-            pivot |= a < 0 || b < 0;
+            pivot |= a == -1 || b == -1;
             const Opd oa = kint(static_cast<uint32_t>(a)), ob = kint(static_cast<uint32_t>(b));
             return a == b ? oa : ov(icsel(ICond::kUeq, ov(par), oimm(0), oa, ob));
         };
@@ -1287,6 +1336,13 @@ struct Isel {
         uint32_t k = iadd(base, e);
         if (pivot) k = icsel(ICond::kUeq, e, kint(~0u), oimm(0), ov(k));
         if (pat.wrap) k = icsel(ICond::kUeq, ov(k), count, oimm(0), ov(k));
+        if (pat.strip_adj) {
+            // strip_adj_fix: the last triangle of a run has lp + 3 = positions / 2
+            k = icsel(ICond::kUeq, ov(j), oimm(1), ov(icsel(ICond::kUeq, ov(lp), oimm(0), oimm(1), ov(k))), ov(k));
+            const uint32_t jl = icsel(ICond::kUeq, ov(par), oimm(0), oimm(3), oimm(5));
+            const uint32_t last = icsel(ICond::kUeq, ov(iadd(ov(lp), oimm(3))), ov(asr(count, oimm(1))), ov(iadd(ov(k), oimm(1), true)), ov(k));
+            k = icsel(ICond::kUeq, ov(j), ov(jl), ov(last), ov(k));
+        }
         const uint32_t at = iadd(ov(k), first);
         if (!key.so.index_bytes) {
             vid = at;
@@ -1501,11 +1557,12 @@ struct Isel {
     }
 
     bool vs_outputs() {
-        uint32_t pos = kNoV, psz = kNoV, clip[2] = {kNoV, kNoV}, cull[2] = {kNoV, kNoV};
+        uint32_t pos = kNoV, psz = kNoV, layer = kNoV, clip[2] = {kNoV, kNoV}, cull[2] = {kNoV, kNoV};
         for (uint32_t o = 0; o < m.outputs.size(); ++o) {
             const sh::Sem s = m.outputs[o].sem;
             if (s == sh::Sem::kPosition) pos = o;
             else if (s == sh::Sem::kPointSize) psz = o;
+            else if (s == sh::Sem::kLayer) layer = o;
             else if (s == sh::Sem::kClipDist && m.outputs[o].index < 2) clip[m.outputs[o].index] = o;
             else if (s == sh::Sem::kCullDist && m.outputs[o].index < 2) cull[m.outputs[o].index] = o;
             else if (!io_varying(s) || s == sh::Sem::kPointCoord) return fail("vertex shader output");
@@ -1556,7 +1613,7 @@ struct Isel {
             }
         } else {
             for (uint32_t o = 0; o < m.outputs.size(); ++o)
-                if (o != pos && o != psz && m.outputs[o].sem != sh::Sem::kClipDist) add(o, m.outputs[o]);
+                if (o != pos && o != psz && o != layer && m.outputs[o].sem != sh::Sem::kClipDist) add(o, m.outputs[o]);
         }
         // agx_nir_lower_point_size.c:18-60: the shader's size at least 1 unless a fixed size overrides it
         uint32_t psv = psz != kNoV ? outs[psz * 4] : kNoV;
@@ -1574,6 +1631,14 @@ struct Isel {
             Varying v;
             v.sem = sh::Sem::kPointSize, v.slot = slot, v.comps = 1;
             ok &= out.varyings.push(v) && st.push({psv, slot});
+            ++slot;
+        }
+        // Layered targets: layer | viewport 0 << 16 after the point size (agx_nir_lower_uvs.c:119-130); others ignore it
+        if (key.layered) {
+            Varying v;
+            v.sem = sh::Sem::kLayer, v.slot = slot, v.comps = 1;
+            const uint32_t lv = layer != kNoV ? bitop(kTtAnd, ov(outs[layer * 4]), kint(0xffff)) : movi(0);
+            ok &= out.varyings.push(v) && st.push({lv, slot});
             ++slot;
         }
         // Clip distances after the point size (agx_uvs.h:15-21), planes 0 to the highest enabled one; disabled or
@@ -1870,7 +1935,8 @@ struct Isel {
             return fail("only vertex, fragment and compute shaders");
         fs = m.stage == sh::Stage::kFragment, cs = m.stage == sh::Stage::kCompute;
         so = !fs && !cs && key.so.vpp;
-        out.stage = so ? sh::Stage::kCompute : m.stage;
+        const bool remap = so && !key.so.nbuf;
+        out.stage = so && !remap ? sh::Stage::kCompute : m.stage;
         if (!temps.resize(m.temps * 4) || !outs.resize(m.outputs.size() * 4) || !ins.resize(m.inputs.size() * 4))
             return fail("out of memory");
         for (uint32_t& v : temps) v = nv();
@@ -1879,9 +1945,13 @@ struct Isel {
         if (cs) {
             if (!cs_inputs()) return false;
         } else if (so) {
-            uint32_t vid = kNoV, iid = kNoV;
+            uint32_t vid = kNoV, iid = kNoV, t = kNoV, i = kNoV;
             L.fixed_until = 0;
-            if (!so_ids(vid, iid) || !vs_inputs(vid, iid)) return false;
+            if (remap) {
+                t = mov(ophys(kVsVertexIdReg)), i = mov(ophys(kVsInstanceIdReg));
+                L.fixed_until = static_cast<uint32_t>(L.code.size());
+            }
+            if (!so_ids(vid, iid, t, i) || !vs_inputs(vid, iid)) return false;
         } else if (!fs) {
             const uint32_t vid = mov(ophys(kVsVertexIdReg)), iid = mov(ophys(kVsInstanceIdReg));
             L.fixed_until = static_cast<uint32_t>(L.code.size());
@@ -1917,7 +1987,7 @@ struct Isel {
             if (!inst(in)) return false;
         L.end_at = static_cast<uint32_t>(L.code.size());
         if (ret) emit(LOp::kPop)->aux = 1;
-        if (!cs && !(fs ? fs_outputs() : so ? so_outputs() : vs_outputs())) return false;
+        if (!cs && !(fs ? fs_outputs() : so && !remap ? so_outputs() : vs_outputs())) return false;
         emit(LOp::kStop);
         L.any_cf = any_cf;
         return !oom || fail("out of memory");

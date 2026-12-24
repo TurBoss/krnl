@@ -756,13 +756,15 @@ void Emitter::image_write(Src r, Src coords, uint32_t lod, uint32_t pbe, TexDim 
 }
 
 // Long form always (agx_pack.c:1017-1034): bit 31 marks an immediate LOD 0, bit 67 Mesa's unk3, 9 at bit 43 as there
-void Emitter::block_image_store(MemFmt fmt, uint32_t pbe, uint32_t off_reg, TexDim dim) {
-    const uint32_t f = static_cast<uint32_t>(fmt), d = static_cast<uint32_t>(dim), r = off_reg * 2u;
+void Emitter::block_image_store(MemFmt fmt, uint32_t pbe, uint32_t off_reg, TexDim dim, uint32_t coord_half) {
+    const uint32_t f = static_cast<uint32_t>(fmt), d = static_cast<uint32_t>(dim), r = off_reg * 2u, c = coord_half;
     Word w;
     w.set(0, 8, 0xb1);
     w.set(8, 1, f & 1u);
     w.set(9, 6, r & 63u);
     w.set(15, 1, 1);
+    w.set(16, 6, c & 63u);
+    w.set(58, 2, c >> 6);
     w.set(31, 1, 1);
     w.set(32, 6, pbe & 63u);
     w.set(40, 3, d & 7u);
