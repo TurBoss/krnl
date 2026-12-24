@@ -1074,11 +1074,37 @@ uint32_t mga_pipe_fmt_caps(FbDev* self, PipeFmt f) {
     return mga_depth_fmt(reinterpret_cast<const MgaDev*>(self), f) ? c | abi::kFmtCapRender : c;
 }
 
+// FbDev::fixed_exact: the notes of the state translation, except closest modes of common paths (docs/gpu-3d-interface.md)
+bool mga_fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"fog without WARP microcode", nullptr};
+    auto* m = reinterpret_cast<MgaDev*>(self);
+    const bool warp = m->warp_enabled && m->dma_enabled && m->warp_pipe_pa[4] && (mga_is_g200(m) || m->warp_pipe_pa[5]);
+    return fixed_exact_by_notes(*self, [&] {
+        const tnl::Batch b; // filled polygons: the stipple applies
+        MgaDraw d;
+        bool failed;
+        mga_prepare_uncached(m, st, b, warp, d, failed);
+    }, kKept);
+}
+
+// FbDev::cpu_tex_view: levels after each other in rows, cube faces one after the other
+bool mga_cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    const bool target = t.fmt == PipeFmt::kB8G8R8A8Unorm || t.fmt == PipeFmt::kB5G6R5Unorm;
+    if (!t.driver_layout || !(sampled_fmt(t.fmt) || target) || level >= t.levels) return false;
+    const uint32_t cpp = pipe::fmt_info(t.fmt).bytes;
+    v.off = t.mem.vram + level_offset(t, level), v.pitch = level_pitch(t, level) * cpp, v.fmt = t.fmt;
+    v.width = level_dim(t.width, level), v.height = level_dim(t.height, level);
+    v.slice = t.target == abi::PipeTexTarget::kCube ? face_size(t) : level_size(t, level);
+    const uint32_t faces = t.target == abi::PipeTexTarget::kCube ? 6u : 1u;
+    return v.off + (faces - 1u) * v.slice + level_size(t, level) <= self->vram_bytes;
+}
+
 void mga_init_pipe(FbDev& b) {
     b.pipe_caps = mga_pipe_caps, b.pipe_fmt_caps = mga_pipe_fmt_caps;
     b.pipe_tex_size = mga_pipe_tex_size, b.pipe_tex_write = mga_pipe_tex_write, b.pipe_tex_write_shm = mga_pipe_tex_write_shm, b.pipe_tex_read = mga_pipe_tex_read;
     b.pipe_zs_size = mga_pipe_zs_size;
     b.pipe_clear = mga_pipe_clear, b.pipe_blit = mga_pipe_blit, b.draw_tris = mga_draw_tris, b.draw_begin = mga_draw_begin;
+    b.fixed_exact = mga_fixed_exact, b.cpu_tex_view = mga_cpu_tex_view;
 }
 
 bool mga_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y) {

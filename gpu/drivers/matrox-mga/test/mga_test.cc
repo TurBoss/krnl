@@ -71,7 +71,7 @@ void open_card(CardKind k) {
     m.mmio = 0x1000, m.chipset = k == kG400 ? fb::MgaChipset::kG400 : k == kStorm ? fb::MgaChipset::kStorm1064 : fb::MgaChipset::kG200;
     m.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), m.base.vram_bytes = g_emu.vram.size();
     m.base.width = kW, m.base.height = kH, m.base.pitch = kW * 4, m.cur_pitch_px = kW;
-    m.base.mode_missing = on_missing;
+    m.base.mode_missing = on_missing, m.base.hw_wait_idle = fb::mga_wait_idle; // as the probe: gpu-srv waits before software draws
     m.dma_va = reinterpret_cast<uintptr_t>(g_dma), m.dma_pa = g_emu.dma_pa, m.dma_enabled = k != kTrapMmio;
     // the smallest layout, to see the buffers start again
     m.prim_bytes = 16384, m.warp_ucode_off = 16384, m.vtx_off = 24576, m.vtx_bytes = 40960;
@@ -322,6 +322,7 @@ P::Surface surface(PipeFmt fmt, uint32_t at) {
     P::Surface s;
     s.fmt = fmt, s.width = s.tex_width = kW, s.height = s.tex_height = kH, s.pitch = kW * P::fmt_info(fmt).bytes;
     s.mem = {at, uint64_t{s.pitch} * kH};
+    s.driver_zs = fmt == PipeFmt::kZ24UnormS8Uint; // stencil in the low byte, as gpu-srv has it from mga_pipe_zs_size
     return s;
 }
 
@@ -332,6 +333,7 @@ struct Triangles {
 float grid(float lo, float hi) { return std::floor(frnd(lo, hi) * 16) / 16 + 1.0f / 32; } // off the pixel centres
 void random_triangles(Triangles& t, uint32_t n, uint32_t units, bool whole, bool extreme, bool sum, bool flat_color) {
     t.b = {}, t.b.units = units ? 32 - static_cast<uint32_t>(__builtin_clz(units)) : 0, t.b.stride = 6 + 4 * t.b.units, t.b.verts = n * 3;
+    t.b.fill = true; // filled triangles, as tnl makes them
     t.data.assign(size_t{t.b.verts} * t.b.stride, 0);
     for (uint32_t i = 0; i < n; ++i) {
         const bool persp = t.b.units && rnd(2);
@@ -474,7 +476,7 @@ void limit_levels(P::TexBinding& b, bool g400) {
 }
 
 struct Totals {
-    uint64_t scenes = 0, drawn = 0, differ = 0, skipped = 0, edge = 0;
+    uint64_t scenes = 0, drawn = 0, differ = 0, skipped = 0, edge = 0, software = 0;
 };
 
 void test_pictures(CardKind kind, uint32_t rounds) {
@@ -512,7 +514,7 @@ void test_pictures(CardKind kind, uint32_t rounds) {
 
         const uint32_t units = one_in(4) ? 0 : g400 ? 1 + rnd(3) : 1;
         double scale = 1;
-        for (uint32_t tries = 0;; ++tries) { // environments this chip has; the others are in test_env
+        for (uint32_t tries = 0;; ++tries) { // mostly environments this chip has; the others are in test_env
             scale = 1;
             for (uint32_t u = 0; u < 2; ++u) {
                 if (!(units >> u & 1)) continue;
@@ -533,11 +535,11 @@ void test_pictures(CardKind kind, uint32_t rounds) {
             }
             g_notes.clear();
             const fb::mga::Combine m = g400 ? fb::mga::combine_g400(&g_mga.base, *st, units, true) : fb::mga::combine_g200(&g_mga.base, *st, units);
-            if (g_notes.empty() && !(trap && m.double_color)) break;
+            if ((g_notes.empty() || (!trap && one_in(5))) && !(trap && m.double_color)) break; // noted ones are drawn in software
         }
         if (!trap && rnd(2)) f->fog = abi::PipeFog::kLinear, rand4(f->fog_color, 0, 1, 3);
         if (rnd(2)) f->frag_flags = abi::kPipeFragColorSum;
-        if (trap && units) f->frag_flags = 0;
+        if (trap && units && one_in(2)) f->frag_flags = 0; // the others in software
         // trapezoids have whole pixel corners: with a texture the outline the alpha test leaves moves as well
         if (one_in(3) && !(trap && units)) f->alpha_func = static_cast<PipeCompare>(rnd(8));
         const uint32_t ref = f->alpha_func == PipeCompare::kEqual || f->alpha_func == PipeCompare::kNotEqual ? rnd(2) * 255 : rnd(256);
@@ -591,20 +593,24 @@ void test_pictures(CardKind kind, uint32_t rounds) {
                 }
         g_notes.clear();
         const bool twice = st->ds.depth_func == PipeCompare::kEqual;
+        // as gpu-srv draws: state the card lacks (FbDev::fixed_exact) in software
+        const uint64_t sw_before = gpusrv::g_pipe_sw_draws;
         if (twice) st->ds.depth_func = PipeCompare::kAlways;
-        ok &= g_mga.base.draw_tris(&g_mga.base, *st, tri.b);
+        ok &= gpusrv::pipe_fixed_tris(&g_mga.base, *st, tri.b, {});
         if (twice) st->ds.depth_func = PipeCompare::kEqual;
-        if (twice) ok &= g_mga.base.draw_tris(&g_mga.base, *st, tri.b); // equal depth: the same triangles again
+        if (twice) ok &= gpusrv::pipe_fixed_tris(&g_mga.base, *st, tri.b, {}); // equal depth: the same triangles again
+        const bool soft = gpusrv::g_pipe_sw_draws != sw_before;
+        t.software += soft;
         check(ok, "%s: draw: %s", g_where.c_str(), g_mga.base.pipe_reason ? g_mga.base.pipe_reason : "");
         for (const std::string& n : g_notes) check(false, "%s: %s reported missing", g_where.c_str(), n.c_str());
         // the card compares alpha in 8 bits: thresholds between two steps make the software do the same
-        if (f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
+        if (!soft && f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
             if (f->alpha_func == PipeCompare::kEqual) f->alpha_func = ref ? PipeCompare::kGreaterEqual : PipeCompare::kLessEqual;
             if (f->alpha_func == PipeCompare::kNotEqual) f->alpha_func = ref ? PipeCompare::kLess : PipeCompare::kGreater;
             const bool below = f->alpha_func == PipeCompare::kLess || f->alpha_func == PipeCompare::kGreaterEqual;
             f->alpha_ref = (static_cast<float>(ref) + (below ? -0.5f : 0.5f)) / 255;
         }
-        for (uint32_t u = 0; u < 2; ++u)
+        for (uint32_t u = 0; u < 2 && !soft; ++u)
             if (units >> u & 1) limit_levels(st->tex[1][u], g400);
         if (twice) st->ds.depth_func = PipeCompare::kAlways;
         card_draw(nullptr, *st, tri.b);
@@ -650,11 +656,11 @@ void test_pictures(CardKind kind, uint32_t rounds) {
         if (!check(differ <= 12 + drawn / 200, "%s: %lu of %lu pixels differ, by up to %u (%u, %u), tolerance %u", g_where.c_str(), static_cast<unsigned long>(differ),
                    static_cast<unsigned long>(drawn), worst, wx, wy, tol) && g_fail < 12) {
             const P::Surface& col = st->color[0];
-            printf("  card %08x software %08x, depth %08x %08x; format %u units %u fog %u sum %u alpha %u blend %d %u %u logic %d %u mask %x depth %d %d %u stencil %d tris %u\n",
+            printf("  card %08x software %08x, depth %08x %08x; format %u units %u fog %u sum %u alpha %u blend %d %u %u logic %d %u mask %x depth %d %d %u stencil %d tris %u%s\n",
                    pixel(g_emu.vram.data(), col, wx, wy), pixel(ref_bytes(), col, wx, wy), card_pixel(st->zs, wx, wy), pixel(ref_bytes(), st->zs, wx, wy),
                    static_cast<uint32_t>(col.fmt), units, static_cast<uint32_t>(f->fog), f->frag_flags, static_cast<uint32_t>(f->alpha_func), b.enable,
                    static_cast<uint32_t>(b.src_rgb), static_cast<uint32_t>(b.dst_rgb), b.logic, static_cast<uint32_t>(b.logic_op), b.color_mask, st->ds.depth_test,
-                   st->ds.depth_write, static_cast<uint32_t>(st->ds.depth_func), st->ds.stencil, tri.b.verts / 3);
+                   st->ds.depth_write, static_cast<uint32_t>(st->ds.depth_func), st->ds.stencil, tri.b.verts / 3, soft ? ", in software" : "");
             for (uint32_t u = 0; u < 2; ++u)
                 if (units >> u & 1) {
                     const P::TexBinding& q = st->tex[1][u];
@@ -668,8 +674,8 @@ void test_pictures(CardKind kind, uint32_t rounds) {
         if (one_in(3)) test_blit(st->color[0]);
         if (one_in(5)) check(desktop() == desk, "%s: the 2D hooks draw something else", g_where.c_str());
     }
-    printf("%-22s %lu scenes, %lu pixels drawn, %lu differ%s; %lu triangles, %lu DMA buffers, %lu pipe switches, %lu fills, %lu blits, %lu uploads\n", kName[kind],
-           static_cast<unsigned long>(t.scenes), static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ),
+    printf("%-22s %lu scenes (%lu in software), %lu pixels drawn, %lu differ%s; %lu triangles, %lu DMA buffers, %lu pipe switches, %lu fills, %lu blits, %lu uploads\n", kName[kind],
+           static_cast<unsigned long>(t.scenes), static_cast<unsigned long>(t.software), static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ),
            trap ? (" and " + std::to_string(t.edge) + " on outlines").c_str() : "", static_cast<unsigned long>(g_emu.triangles), static_cast<unsigned long>(g_emu.kicks),
            static_cast<unsigned long>(g_emu.switches), static_cast<unsigned long>(g_emu.fills), static_cast<unsigned long>(g_emu.blits), static_cast<unsigned long>(g_emu.loads));
 }
