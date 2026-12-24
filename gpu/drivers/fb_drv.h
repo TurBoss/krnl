@@ -410,6 +410,12 @@ struct FbDev {
     // needed. One view at a time; false: no view now, gpu-srv copies through a linear BO.
     bool (*color_cpu_begin)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool keep, CpuRows& out) = nullptr;
     void (*color_cpu_end)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, bool written) = nullptr;
+    // Optional: tiles of view_tile_w bytes by view_tile_h rows, at multiples of their size, in which color_cpu_begin gives
+    // an in-place view of any rectangle (e.g. no detiling aperture); 0 for any rectangle. gpu-srv cuts the CPU's accesses
+    // to tiled colour at those edges (SwLayouts in pipe_srv.cc) when a tile holds a whole, even number of pixels of the
+    // format; other targets it cannot reach in place are staged once for all pieces. A piece refused after the first
+    // leaves the pieces before it written and the access fails, as a hardware draw lost midway.
+    uint32_t view_tile_w = 0, view_tile_h = 0;
     // Optional: pixels of r to rows of the CPU that are `pitch` apart, for large reads. False: through a view.
     bool (*color_read)(FbDev* self, const ColorSurf& s, const gpu::pipe::Rect& r, uint8_t* out, uint32_t pitch) = nullptr;
     // Optional: the 2D engine, if dst or src is tiled; queued in order with other work. Copies handle overlap like memmove

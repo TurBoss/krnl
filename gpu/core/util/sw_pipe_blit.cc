@@ -269,6 +269,13 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
     if (!blit_span(b.dst[0], b.dst[2], b.clip.x, b.clip.w, dw, x0, x1) ||
         !blit_span(b.dst[1], b.dst[3], b.clip.y, b.clip.h, dh, y0, y1))
         return true;
+    // the pixels written: within b.cut, sampled as for all of the clip
+    int32_t wx0 = x0, wx1 = x1, wy0 = y0, wy1 = y1;
+    if (b.cut.w) {
+        wx0 = int64_t{b.cut.x} > x0 ? int32_t(b.cut.x) : x0, wy0 = int64_t{b.cut.y} > y0 ? int32_t(b.cut.y) : y0;
+        wx1 = int64_t{b.cut.x} + b.cut.w < x1 ? int32_t(b.cut.x + b.cut.w) : x1, wy1 = int64_t{b.cut.y} + b.cut.h < y1 ? int32_t(b.cut.y + b.cut.h) : y1;
+        if (wx0 >= wx1 || wy0 >= wy1) return true;
+    }
     const BlitAxis ax(b.dst[0], b.dst[2], b.src[0], b.src[2]), ay(b.dst[1], b.dst[3], b.src[1], b.src[3]);
     uint8_t* const db = mem_at(vram, dst.mem.vram);
     const uint8_t* const sb = mem_at(static_cast<const uint8_t*>(vram), src.mem.vram);
@@ -293,12 +300,12 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
                 const size_t row_bytes = size_t(rw) * dbpp;
                 if (row_bytes >= 64) {
                     if (const sw2d::jit::CopyRowFn cfn = sw2d::jit::lookup_copy()) {
-                        const uint8_t* sbase = sb + uint64_t(sy0) * src.pitch + uint64_t(sx0) * sbpp;
-                        uint8_t* dbase = db + uint64_t(y0) * dst.pitch + uint64_t(x0) * dbpp;
+                        const uint8_t* sbase = sb + uint64_t(sy0 + (wy0 - y0)) * src.pitch + uint64_t(sx0 + (wx0 - x0)) * sbpp;
+                        uint8_t* dbase = db + uint64_t(wy0) * dst.pitch + uint64_t(wx0) * dbpp;
                         const bool back = dbase > sbase;
-                        for (int32_t i = 0; i < rh; ++i) {
-                            const int32_t r = back ? rh - 1 - i : i;
-                            cfn(dbase + uint64_t(r) * dst.pitch, sbase + uint64_t(r) * src.pitch, row_bytes);
+                        for (int32_t i = 0; i < wy1 - wy0; ++i) {
+                            const int32_t r = back ? wy1 - wy0 - 1 - i : i;
+                            cfn(dbase + uint64_t(r) * dst.pitch, sbase + uint64_t(r) * src.pitch, size_t(wx1 - wx0) * dbpp);
                         }
                         return true;
                     }
@@ -333,7 +340,8 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
                 q.x = uint32_t(x0), q.y = uint32_t(y0), q.w = uint32_t(x1 - x0), q.h = uint32_t(y1 - y0);
                 q.s[0] = {fx0, ax.scale, 0, sw};
                 q.s[1] = {fy0, ay.scale, 0, sh};
-                if (sw2d::composite(sD, p, sS, {}, &q, 1)) return true;
+                const sw2d::Box cut{uint32_t(wx0), uint32_t(wy0), uint32_t(wx1), uint32_t(wy1)};
+                if (sw2d::composite(sD, p, sS, {}, &q, 1, b.cut.w ? &cut : nullptr)) return true;
             }
         }
     }
@@ -352,12 +360,12 @@ bool sw_pipe_blit_region(uint8_t* vram, uint64_t vram_size, const pipe::Surface&
         x = x < 0 ? 0 : (x >= sw ? sw - 1 : x), y = y < 0 ? 0 : (y >= sh ? sh - 1 : y);
         unpack(sb + uint64_t(y) * src.pitch + uint64_t(x) * sbpp, o);
     };
-    for (int32_t y = y0; y < y1; ++y) {
+    for (int32_t y = wy0; y < wy1; ++y) {
         const double fy = ay.at(y);
         const int64_t sy = floor_i64(fy);
         if (sy < 0 || sy >= sh) continue;
         uint8_t* row = db + uint64_t(y) * dst.pitch;
-        for (int32_t x = x0; x < x1; ++x) {
+        for (int32_t x = wx0; x < wx1; ++x) {
             const double fx = ax.at(x);
             const int64_t sx = floor_i64(fx);
             if (sx < 0 || sx >= sw) continue;

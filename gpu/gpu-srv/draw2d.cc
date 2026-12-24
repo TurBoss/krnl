@@ -202,8 +202,19 @@ void cpu_view(fb::FbDev* dev, const BoView& v) {
         (void)dev->hw_sync_front(dev, static_cast<uint32_t>(v.vram), 0, 0, dev->width, dev->height);
 }
 
-// What a view of a tiled surface covers, addressed by the surface's own pixel positions
-sw2d::Surf viewed(const ColorView& v, const Surf& s) { return {v.origin(), s.v.width, s.v.height, v.pitch(), s.fmt}; }
+// Rows of rectangle r of a tiled surface for the CPU, pitch bytes apart from its first pixel on, piece by piece through
+// the driver's views
+bool tiled_rows(fb::FbDev* dev, const Surf& s, const pipe::Rect& r, uint8_t* to, uint32_t pitch) {
+    const uint32_t b = s.info().bpp / 8;
+    return color_pieces(dev, s.v.color, r, [&](const pipe::Rect& p) {
+        ColorView v;
+        if (!v.open(dev, s.v.color, p, true)) return false;
+        const sw2d::Surf from{v.at(), p.w * b, p.h, v.pitch(), Fmt2d::kA8},
+            dst{to + size_t{p.y - r.y} * pitch + size_t{p.x - r.x} * b, p.w * b, p.h, pitch, Fmt2d::kA8};
+        sw2d::copy(dst, 0, 0, from, 0, 0, p.w * b, p.h);
+        return v.close(false);
+    });
+}
 
 bool temp_reserve(fb::FbDev* dev, Temp& t, uint64_t bytes, uint64_t align) {
     if (t.bytes >= bytes && !(t.off & (align - 1u))) return true;
@@ -260,15 +271,17 @@ bool staged(fb::FbDev* dev, Context& c, Temp& temp, const Surf& s, Region r, Sam
         if (dev->pipe_blit(dev, ts, {0, 0, w, h}, ss, {x0, r.y0, w, h}, abi::PipeFilter::kNearest, false, false))
             return true;
     }
-    ColorView view;
-    if (s.tiled() && !view.open(dev, s.v.color, r.rect(), true)) return false;
     cpu_view(dev, s.v);
     if (!small && dev->pipe_cpu_upload) wait_idle(dev); // the copy may still be in use
     const uint32_t pitch = laid_out ? row : ts.pitch;
     if (!c.rows.resize(size_t{pitch} * h)) return false;
-    sw2d::Surf from = s.tiled() ? viewed(view, s) : s.cpu(), to{c.rows.data(), w, h, pitch, Fmt2d::kA8};
-    from.fmt = Fmt2d::kA8; // byte copy
-    sw2d::copy(to, 0, 0, from, x0 * bytes, r.y0, row, h);
+    if (s.tiled()) {
+        if (!tiled_rows(dev, s, r.rect(), c.rows.data(), pitch)) return false;
+    } else {
+        sw2d::Surf from = s.cpu(), to{c.rows.data(), w, h, pitch, Fmt2d::kA8};
+        from.fmt = Fmt2d::kA8; // byte copy
+        sw2d::copy(to, 0, 0, from, x0 * bytes, r.y0, row, h);
+    }
     if (laid_out) return dev->pipe_tex_write && dev->pipe_tex_write(dev, t, 0, 0, 0, 0, w, h, c.rows.data());
     return fresh_write(dev, t.mem.vram, c.rows.data(), uint64_t{pitch} * h);
 }
@@ -568,6 +581,14 @@ struct Snapshot {
         s.pitch = pitch;
         return true;
     }
+    // The same of a tiled surface, through the driver's views
+    bool take(fb::FbDev* dev, const Surf& t, const Region& r, sw2d::Surf& s) {
+        const uint32_t b = t.info().bpp / 8, row = (r.x1 - r.x0) * b, pitch = (row + 7) & ~7u;
+        if (!data.resize(size_t{pitch} * (r.y1 - r.y0)) || !tiled_rows(dev, t, r.rect(), data.data(), pitch)) return false;
+        s = {reinterpret_cast<volatile uint8_t*>(reinterpret_cast<uintptr_t>(data.data()) - uintptr_t{r.y0} * pitch - uintptr_t{r.x0} * b),
+             t.v.width, t.v.height, pitch, t.fmt};
+        return true;
+    }
 };
 
 // The format of the same layout whose alpha takes the place of padding bits.
@@ -598,10 +619,7 @@ int32_t send_pixels(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint3
 
 // Source pixels for the CPU, copied when the command also writes them or when the driver has to show them.
 bool cpu_source(fb::FbDev* dev, const Surf& s, const Region& r, const Surf& d, const Region& dr, Snapshot& keep, sw2d::Surf& out) {
-    if (s.tiled()) {
-        ColorView v;
-        return v.open(dev, s.v.color, r.rect(), true) && (out = viewed(v, s), keep.take(out, r));
-    }
+    if (s.tiled()) return keep.take(dev, s, r, out);
     cpu_view(dev, s.v);
     out = s.cpu();
     return !overlaps(s, r, d, dr) || keep.take(out, r);
@@ -632,6 +650,22 @@ public:
         sw2d::copy(view.cpu(), 0, 0, d_.cpu(), 0, 0, d_.v.width, d_.v.height);
         return true;
     }
+    // op(view, clip) over r: view is the surface as the CPU writes it, tiled ones in place piece by piece inside one tile
+    // of the driver's views (color_pieces), clip the piece when r is cut, else null. Without keep the CPU writes all of r.
+    template <class Op> int32_t run(const Region& r, bool keep, Op op) {
+        if (!d_.tiled()) return !begin(r, keep) ? abi::kErrNoMem : op(view.cpu(), nullptr) ? finish(r) : abi::kErrNoMem;
+        const pipe::Rect all = r.rect();
+        int32_t rc = 0;
+        color_pieces(dev_, d_.v.color, all, [&](const pipe::Rect& p) {
+            if (!tiles_.open(dev_, d_.v.color, p, keep)) return rc = abi::kErrNoMem, false;
+            view.v.in_vram = false, view.v.color = {}, view.v.cpu = tiles_.origin(), view.v.pitch = tiles_.pitch();
+            const sw2d::Box clip{p.x, p.y, p.x + p.w, p.y + p.h};
+            const bool whole = p.x == all.x && p.y == all.y && p.w == all.w && p.h == all.h;
+            if (!op(view.cpu(), whole ? nullptr : &clip)) return (void)tiles_.close(false), rc = abi::kErrNoMem, false;
+            return tiles_.close(true) || (rc = abi::kErrIo, false);
+        });
+        return rc;
+    }
     int32_t finish(const Region& r) {
         if (d_.tiled()) return tiles_.close(true) ? 0 : abi::kErrIo;
         if (!host_only(dev_, d_.v)) {
@@ -650,8 +684,7 @@ int32_t composite_cpu(fb::FbDev* dev, const Surf& d, const Paint& p, const Surf&
     if (p.has_src && !cpu_source(dev, src, read_region(q, n, false), d, dr, sc, s)) return abi::kErrNoMem;
     if (p.has_mask && !cpu_source(dev, mask, read_region(q, n, true), d, dr, mc, m)) return abi::kErrNoMem;
     CpuTarget t(dev, d);
-    if (!t.begin(dr)) return abi::kErrNoMem;
-    return sw2d::composite(t.view.cpu(), p, s, m, q, n) ? t.finish(dr) : abi::kErrNoMem;
+    return t.run(dr, true, [&](const sw2d::Surf& v, const sw2d::Box* c) { return sw2d::composite(v, p, s, m, q, n, c); });
 }
 
 // ---- commands ----
@@ -833,9 +866,12 @@ int32_t fill_fmt(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t
     if (r != kCpuPath) return ++g_2d_hw, tiled_rc(d, r);
     ++g_2d_sw;
     CpuTarget t(dev, d);
-    if (!t.begin(dr, false)) return tiled_rc(d, abi::kErrNoMem);
-    sw2d::fill(t.view.cpu(), x, y, w, h, px);
-    return tiled_rc(d, t.finish(dr));
+    return tiled_rc(d, t.run(dr, false, [&](const sw2d::Surf& v, const sw2d::Box* c) {
+        const uint32_t x0 = c && c->x0 > x ? c->x0 : x, y0 = c && c->y0 > y ? c->y0 : y;
+        const uint32_t x1 = c && c->x1 < x + w ? c->x1 : x + w, y1 = c && c->y1 < y + h ? c->y1 : y + h;
+        if (x0 < x1 && y0 < y1) sw2d::fill(v, x0, y0, x1 - x0, y1 - y0, px);
+        return true;
+    }));
 }
 
 int32_t blit_fmt(fb::FbDev* dev, const Surf& d, const Surf& s, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w,
@@ -942,9 +978,7 @@ int32_t run_text(fb::FbDev* dev, const Surf& d, const Surf& atlas, bool backgrou
     Snapshot glyphs;
     if (!ar.empty() && !cpu_source(dev, atlas, ar, d, dr, glyphs, from)) return abi::kErrNoMem;
     CpuTarget t(dev, d);
-    if (!t.begin(dr)) return abi::kErrNoMem;
-    sw2d::text(t.view.cpu(), from, background, g, n);
-    return t.finish(dr);
+    return t.run(dr, true, [&](const sw2d::Surf& v, const sw2d::Box* c) { return sw2d::text(v, from, background, g, n, c), true; });
 }
 
 int32_t mono_1bpp(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t fg, uint32_t bg,
@@ -986,13 +1020,15 @@ int32_t mono_1bpp(fb::FbDev* dev, const Surf& d, uint32_t x, uint32_t y, uint32_
     if (ok && text_pipe(dev, d, a, true, &g, 1, dr, 0x7) == 0) return ++g_2d_hw, 0;
     ++g_2d_sw;
     CpuTarget t(dev, d);
-    if (!t.begin(dr, false)) return tiled_rc(d, abi::kErrNoMem);
     const uint32_t f = fmt2d_pack_rgb(d.fmt, fg), b = fmt2d_pack_rgb(d.fmt, bg);
-    const sw2d::Surf s = t.view.cpu();
-    for (uint32_t r = 0; r < h; ++r)
-        for (uint32_t i = 0; i < w; ++i)
-            sw2d::fill(s, x + i, y + r, 1, 1, bits[size_t{r} * (w / 8) + i / 8] >> (7 - i % 8) & 1 ? f : b);
-    return tiled_rc(d, t.finish(dr));
+    return tiled_rc(d, t.run(dr, false, [&](const sw2d::Surf& s, const sw2d::Box* c) {
+        const uint32_t r0 = c && c->y0 > y ? c->y0 - y : 0, r1 = c && c->y1 < y + h ? c->y1 - y : h;
+        const uint32_t i0 = c && c->x0 > x ? c->x0 - x : 0, i1 = c && c->x1 < x + w ? c->x1 - x : w;
+        for (uint32_t r = r0; r < r1; ++r)
+            for (uint32_t i = i0; i < i1; ++i)
+                sw2d::fill(s, x + i, y + r, 1, 1, bits[size_t{r} * (w / 8) + i / 8] >> (7 - i % 8) & 1 ? f : b);
+        return true;
+    }));
 }
 
 struct Args {

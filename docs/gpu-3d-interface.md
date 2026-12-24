@@ -523,6 +523,26 @@ their vertices; for programs it is, per viewport, the scissor within the targets
 lines, without the viewport when points may be drawn. Staged boxes are read before the driver's view of the held target
 opens and written after it closes, since a driver has one CPU view at a time.
 
+**Views within a tile.** A driver whose CPU views of tiled colour are in place only within one tile (no detiling
+aperture, as on the SGI O2 CRIME) sets `FbDev::view_tile_w` (bytes) and `view_tile_h` (rows). `SwLayouts::run` then
+cuts the box of a draw, a declined clear or a CPU blit into colour at the tile edges, only the tiles the box touches, and
+runs the operation once per piece: the held target opened in place for the piece, its rows as the tile has them
+(`pipe::Surface::tile_view`), the scissor cut to the piece. Targets staged otherwise (depth of `pipe_zs_words`,
+`pipe_tex_read`, further tiled targets) are read once for the whole box before the first piece and written once after
+the last; their rows are decoded and encoded once. A piece refused after the first leaves the pieces before it written,
+and the access fails, as a hardware draw lost midway. The edges in pixels must be even in x and y, so the 2x2 quads and the mipmap level stay those of
+the whole target; a format whose tile is not a whole, even number of pixels is not cut. Everything else stays where it is
+for the whole target: coordinates, the line stipple counter (it counts from the primitive's first pixel, not from the
+first one written), point sprite coordinates (from the point's centre) and the polygon stipple (anchored to the window).
+Primitive and statistics queries count the vertex stages once, in the first piece, fragments and samples per piece; draws
+with stream output or stores of their shaders are refused (`kErrNotImpl`) when their box crosses a tile, they would
+repeat; within one tile they run at once. Copies through `color_rows`, the CPU 2D
+paths (`CpuTarget::run` in draw2d.cc, clipped per piece by `sw2d::composite` and `sw2d::text`) and readbacks take the
+same pieces (`color_pieces` in color_view.h).
+
+A CPU blit into tiled colour goes through `SwLayouts` also without `view_tile_w`: one view of the box, read and written
+back, instead of a copy read before and written after; the pixels are the same.
+
 Copies of the box are temporary, made for one draw and dropped after it; nothing is kept per texture or target.
 `cpu_tex_view` may open apertures for its views (the HDP surfaces of the R300, which show macro tiles as rows);
 `FbDev::cpu_views_end` closes them after each series of views. Memory without a CPU mapping (high heaps of the Wildcat,
@@ -572,7 +592,7 @@ random scenes through `gpusrv::pipe_fixed_tris`, as gpu-srv does, and count the 
 | Driver | Colour | Depth | Textures | Hooks |
 |---|---|---|---|---|
 | gpu-srv test card (`fixed_test`, `FIXED_SW=1`, `FIXED_TEXEL=1`) | linear, tiled | linear, `driver_zs` | rows or texels | both |
-| gpu-srv programmable test card (`swlay_test`) | tiled | Z24S8 words (`pipe_zs_words`) | tiles as `texel` or padded rows | `sw_layouts`: dispatches, declined clears, geometry stage textures, feedback loops, all through the command path |
+| gpu-srv programmable test card (`swlay_test`) | tiled | Z24S8 words (`pipe_zs_words`) | tiles as `texel` or padded rows | `sw_layouts`: dispatches, declined clears, geometry stage textures, feedback loops, accesses cut at tiles of in-place views (`view_tile_w`), all through the command path |
 | ati-radeon R100 to RV280 | linear | `driver_zs` (RV100 linear) | rows (`Layout`) | both; R100 dot products with a scale and the next unit textured |
 | ati-mach64 | linear | linear | packed levels in rows | both; keeps the closest modes below |
 | amd-r300 R300 to R4xx | tiled (macro and micro tiles) | `driver_zs` in place through an HDP surface: Z24S8 in the card's words (`kZ24S8Codec`), its zmask resolved first, Z16 in the pipe's | rows, macro tiled levels through HDP surfaces 1 to 7 until `cpu_views_end` | `cpu_tex_view` and `sw_layouts`, no `fixed_exact`: programs with derivatives (`r300_test`, "derivatives in software") |
@@ -857,7 +877,7 @@ client's row length, and Vulkan's linear images live in client memory, tight, as
 | `color_layout` | tiling, pitch, alignment, size, and if the display can show it (`shows`); false: linear |
 | `color_show` | shows such a buffer, with its own tiling and pitch; `hw_set_scanout` stays for linear rows |
 | `color_2d` | fills, copies and 1 bpp text with the 2D engine |
-| `color_cpu_begin`, `color_cpu_end` | linear rows of a rectangle for the CPU |
+| `color_cpu_begin`, `color_cpu_end` | linear rows of a rectangle for the CPU; with `view_tile_w`/`view_tile_h` only within one tile |
 
 - The layout never changes while the buffer lives, as queued work and views refer to it. `pipe::Surface` and `pipe::Texture`
   get the `tiling`, so that the driver can draw to the buffer, sample and copy it.

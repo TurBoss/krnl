@@ -190,9 +190,15 @@ P::Rect g_stage_r;
 bool g_open, g_lose_in_read;
 constexpr size_t kMargin = 64;
 
-bool card_begin(fb::FbDev*, const fb::ColorSurf& s, const P::Rect& r, bool keep, fb::CpuRows& out) {
+uint32_t g_cut_views; // views within one tile of FbDev::view_tile_w
+bool card_begin(fb::FbDev* d, const fb::ColorSurf& s, const P::Rect& r, bool keep, fb::CpuRows& out) {
     known(s, "color_cpu_begin"), check(!g_open, "a second view");
     check(r.w && r.h && r.x + r.w <= s.width && r.y + r.h <= s.height, "the rectangle of a view: %u %u %u %u", r.x, r.y, r.w, r.h);
+    const uint32_t pb = pixel_bytes(s.fmt), tw = d->view_tile_w, th = d->view_tile_h;
+    if (tw && !(tw % pb) && !(tw / pb & 1)) { // gpu-srv cuts its views at the tiles of formats with whole, even tiles
+        const bool one = r.x * pb / tw == ((r.x + r.w) * pb - 1) / tw && r.y / th == (r.y + r.h - 1) / th;
+        g_cut_views += one, check(one, "a view across tiles of %u bytes by %u rows: %u %u %u %u", tw, th, r.x, r.y, r.w, r.h);
+    }
     if (declines(kView) || (keep && g_card.hw_lost)) return false;
     const uint32_t b = pixel_bytes(s.fmt), row = r.w * b;
     g_open = true, g_stage_r = r, g_stage_pitch = (row + 4 * kMargin) & ~63u, ++g_views;
@@ -1052,6 +1058,9 @@ int main(int argc, char** argv) {
     g_card.pipe_tex_linear = true, full_pool();
     g_pairs_sys = true, commands(26), g_pairs_sys = false;
     pages_back("commands"), check(g_sys_takes > 80, "only %u times system pages", g_sys_takes);
+    // views within tiles of 128 bytes by 32 rows (FbDev::view_tile_w), after full_pool that wants all of video memory
+    g_card.view_tile_w = 128, g_card.view_tile_h = 32, g_card.pipe_tex_linear = true, commands(13);
+    g_card.view_tile_w = g_card.view_tile_h = 0, check(g_cut_views > 0, "views within a tile: %u", g_cut_views);
     check(g_fills && g_copies2d && g_monos && g_tiled_draws && g_tiled_blits && g_views && g_reads, "each path ran: %u %u %u %u %u %u", g_fills, g_copies2d, g_monos, g_tiled_draws, g_tiled_blits, g_views);
     printf("color_test: %d checks, %d failed; %u fills, %u copies, %u mono, %u draws, %u blits, %u views, %u reads\n", g_pass + g_fail, g_fail, g_fills, g_copies2d, g_monos, g_tiled_draws, g_tiled_blits, g_views, g_reads);
     fflush(stdout);

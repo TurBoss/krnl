@@ -39,6 +39,11 @@ struct Paint {
     bool has_src = false, has_mask = false;
 };
 
+// Destination pixels [x0, x1) x [y0, y1)
+struct Box {
+    uint32_t x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+};
+
 struct Glyph {
     uint32_t x = 0, y = 0, w = 0, h = 0; // destination after clipping
     uint32_t ax = 0, ay = 0;             // atlas pixel of the first destination pixel
@@ -52,8 +57,9 @@ constexpr double kNearestBias = 1.0 / 1024;
 void fill(const Surf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t pixel);
 // Bit copy between surfaces of equal pixel size with memmove semantics.
 void copy(const Surf& d, uint32_t dx, uint32_t dy, const Surf& s, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
-bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask, const Quad* q, size_t n);
-void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, size_t n);
+// clip: only destination pixels in it are written, sampled at the positions of the whole rectangles
+bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask, const Quad* q, size_t n, const Box* clip = nullptr);
+void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, size_t n, const Box* clip = nullptr);
 
 // One pixel as 0xAARRGGBB, components rounded to 8 bits, alpha 0xff for formats without it.
 uint32_t read_argb(const Surf& s, uint32_t x, uint32_t y);

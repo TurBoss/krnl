@@ -425,7 +425,7 @@ bool surface_extent(const pipe::Surface& s, uint64_t vram_size, uint32_t bpp, in
     if (!s.valid() || !s.width || !s.height || s.mem.vram >= vram_size || !bpp) return false;
     const uint64_t size = s.mem.size < vram_size - s.mem.vram ? s.mem.size : vram_size - s.mem.vram;
     uint64_t ww = s.width < uint32_t{kMaxDim} ? s.width : kMaxDim;
-    if (uint64_t{s.pitch} < ww * bpp) ww = s.pitch / bpp;
+    if (uint64_t{s.pitch} < ww * bpp && !s.tile_view) ww = s.pitch / bpp;
     if (!ww || size < ww * bpp) return false;
     uint64_t rows = 1, hh = s.height < uint32_t{kMaxDim} ? s.height : kMaxDim;
     while (rows < hh && rows * s.pitch + ww * bpp <= size) ++rows; // bounded by kMaxDim

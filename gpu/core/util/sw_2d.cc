@@ -231,7 +231,7 @@ void copy(const Surf& d, uint32_t dx, uint32_t dy, const Surf& s, uint32_t sx, u
     }
 }
 
-bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask, const Quad* q, size_t n) {
+bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask, const Quad* q, size_t n, const Box* clip) {
     const Fmt2dInfo &df = fmt2d(d.fmt), &sf = fmt2d(src.fmt);
     if (p.op == CompOp::kDst) return true;
     const bool straight = p.flags & abi::kCompStraight, linear = p.flags & abi::kCompLinear;
@@ -240,14 +240,22 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
     const Px c = p.has_src || straight ? premultiply(p.color) : Px{widen(p.color, {16, 8}, 0), widen(p.color, {8, 8}, 0),
                                                                    widen(p.color, {0, 8}, 0), widen(p.color, {24, 8}, 0)};
     for (; n; --n, ++q) {
+        // the part of the quad within clip from (cx, cy) on, positions sampled as for all of it
+        uint32_t cx = 0, cy = 0, cw = q->w, ch = q->h;
+        if (clip) {
+            const uint32_t x0 = q->x > clip->x0 ? q->x : clip->x0, y0 = q->y > clip->y0 ? q->y : clip->y0;
+            const uint32_t x1 = q->x + q->w < clip->x1 ? q->x + q->w : clip->x1, y1 = q->y + q->h < clip->y1 ? q->y + q->h : clip->y1;
+            if (x0 >= x1 || y0 >= y1) continue;
+            cx = x0 - q->x, cy = y0 - q->y, cw = x1 - x0, ch = y1 - y0;
+        }
         if (clear) {
-            fill(d, q->x, q->y, q->w, q->h, p.op == CompOp::kClear ? 0 : pack(c, df));
+            fill(d, q->x + cx, q->y + cy, cw, ch, p.op == CompOp::kClear ? 0 : pack(c, df));
             continue;
         }
         uint32_t ux = 0, uy = 0, mx0 = 0, my0 = 0;
         if (plain && inside(*q, ux, uy)) {
             if (p.op == CompOp::kSrc && fmt2d_same_layout(d.fmt, src.fmt) && (!df.a.bits || sf.a.bits)) {
-                copy(d, q->x, q->y, src, ux, uy, q->w, q->h);
+                copy(d, q->x + cx, q->y + cy, src, ux + cx, uy + cy, cw, ch);
                 continue;
             }
         }
@@ -290,18 +298,18 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
         auto run_rows = [&](uint32_t y0, uint32_t y1) {
             for (uint32_t y = y0; y < y1; ++y) {
                 jit::SpanArgs args{};
-                args.dst = at(d, q->x, q->y + y);
+                args.dst = at(d, q->x + cx, q->y + y);
                 args.color = col8;
-                args.n = q->w;
+                args.n = cw;
                 if (p.has_src) {
                     if (src1to1) {
-                        args.src0 = sf.bpp == 1 ? src.p + size_t{uy + y} * src.pitch : at(src, ux, uy + y);
-                        args.src_x0 = ux;
+                        args.src0 = sf.bpp == 1 ? src.p + size_t{uy + y} * src.pitch : at(src, ux + cx, uy + y);
+                        args.src_x0 = ux + cx;
                     } else {
                         const Tap sy = tap(q->s[1], y, linear);
                         args.src0 = src.p + size_t{sy.i0} * src.pitch;
                         args.src1 = src.p + size_t{sy.i1} * src.pitch;
-                        args.s_u0 = s_u0;
+                        args.s_u0 = s_u0 + int64_t{cx} * s_du;
                         args.s_du = s_du;
                         args.s_lo = q->s[0].lo;
                         args.s_hi = q->s[0].hi;
@@ -310,13 +318,13 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
                 }
                 if (p.has_mask) {
                     if (msk1to1) {
-                        args.msk0 = mf.bpp == 1 ? mask.p + size_t{my0 + y} * mask.pitch : at(mask, mx0, my0 + y);
-                        args.msk_x0 = mx0;
+                        args.msk0 = mf.bpp == 1 ? mask.p + size_t{my0 + y} * mask.pitch : at(mask, mx0 + cx, my0 + y);
+                        args.msk_x0 = mx0 + cx;
                     } else {
                         const Tap my = tap(q->m[1], y, mlin);
                         args.msk0 = mask.p + size_t{my.i0} * mask.pitch;
                         args.msk1 = mask.p + size_t{my.i1} * mask.pitch;
-                        args.m_u0 = m_u0;
+                        args.m_u0 = m_u0 + int64_t{cx} * m_du;
                         args.m_du = m_du;
                         args.m_lo = q->m[0].lo;
                         args.m_hi = q->m[0].hi;
@@ -326,21 +334,21 @@ bool composite(const Surf& d, const Paint& p, const Surf& src, const Surf& mask,
                 span(&args);
             }
         };
-        const int nt = (uint64_t{q->w} * q->h >= 65536 && q->h >= 32) ? sw_pool::ncpus() : 1;
+        const int nt = (uint64_t{cw} * ch >= 65536 && ch >= 32) ? sw_pool::ncpus() : 1;
         if (nt > 1) {
             sw_pool::parallel(nt, [&](int tid) {
-                const uint32_t y0 = (uint32_t(tid) * q->h) / uint32_t(nt);
-                const uint32_t y1 = (uint32_t(tid + 1) * q->h) / uint32_t(nt);
+                const uint32_t y0 = cy + (uint32_t(tid) * ch) / uint32_t(nt);
+                const uint32_t y1 = cy + (uint32_t(tid + 1) * ch) / uint32_t(nt);
                 run_rows(y0, y1);
             });
         } else {
-            run_rows(0, q->h);
+            run_rows(cy, cy + ch);
         }
     }
     return true;
 }
 
-void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, size_t n) {
+void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, size_t n, const Box* clip) {
     const Fmt2dInfo &df = fmt2d(d.fmt), &af = fmt2d(atlas.fmt);
     if (!n) return;
     // Hoist JIT span lookups out of the per-glyph loop (eliminates per-glyph cache lock).
@@ -348,7 +356,13 @@ void text(const Surf& d, const Surf& atlas, bool background, const Glyph* g, siz
     const jit::SpanFn spanMask = jit::lookup_or_compile(CompOp::kOver, d.fmt, Fmt2d::kNative, atlas.fmt,
                                                         static_cast<uint16_t>(jit::kFlagHasMask | bgFlag));
     const jit::SpanFn spanBlank = background ? jit::lookup_or_compile(CompOp::kOver, d.fmt, Fmt2d::kNative, atlas.fmt, bgFlag) : nullptr;
-    auto draw_glyph = [&](const Glyph& gl) {
+    auto draw_glyph = [&](Glyph gl) {
+        if (clip) { // the part within clip, atlas positions along
+            const uint32_t x0 = gl.x > clip->x0 ? gl.x : clip->x0, y0 = gl.y > clip->y0 ? gl.y : clip->y0;
+            const uint32_t x1 = gl.x + gl.w < clip->x1 ? gl.x + gl.w : clip->x1, y1 = gl.y + gl.h < clip->y1 ? gl.y + gl.h : clip->y1;
+            if (x0 >= x1 || y0 >= y1) return;
+            gl.ax += x0 - gl.x, gl.ay += y0 - gl.y, gl.x = x0, gl.y = y0, gl.w = x1 - x0, gl.h = y1 - y0;
+        }
         const Px fg = premultiply(gl.fg), bg = background ? premultiply(gl.bg) : Px{0, 0, 0, 0};
         const uint32_t bpx = pack(bg, df);
         const bool solid = background && bg.a == 65535;

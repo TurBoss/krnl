@@ -16,6 +16,37 @@ inline gpu::pipe::Surface color_surface(const fb::ColorSurf& c) {
     return s;
 }
 
+// Width in pixels of bpp bytes of the tiles in which the driver's CPU views are in place (FbDev::view_tile_w); 0: no
+// tiles, or a tile is not a whole, even number of pixels and accesses are not cut (2x2 quads stay whole)
+inline uint32_t view_tile_px(const fb::FbDev* dev, uint32_t bpp) {
+    if (!dev->view_tile_w || !dev->view_tile_h || (dev->view_tile_h & 1) || !bpp || dev->view_tile_w % bpp) return 0;
+    const uint32_t w = dev->view_tile_w / bpp;
+    return w & 1 ? 0 : w;
+}
+
+// f(piece) for the parts of r inside one tile of each width in w[0, n) pixels and FbDev::view_tile_h rows, row of tiles
+// after row of tiles, only those r touches; r at once without widths. False as soon as f is.
+template <class F> bool view_pieces(const fb::FbDev* dev, const gpu::pipe::Rect& r, const uint32_t* w, uint32_t n, F f) {
+    if (!n || !r.w || !r.h) return f(r);
+    const uint32_t th = dev->view_tile_h, x1 = r.x + r.w, y1 = r.y + r.h;
+    for (uint32_t y = r.y, ye; y < y1; y = ye) {
+        ye = y1 - y > th - y % th ? y + (th - y % th) : y1;
+        for (uint32_t x = r.x, xe; x < x1; x = xe) {
+            xe = x1;
+            for (uint32_t k = 0; k < n; ++k)
+                if (x1 - x > w[k] - x % w[k] && x + (w[k] - x % w[k]) < xe) xe = x + (w[k] - x % w[k]);
+            if (!f(gpu::pipe::Rect{x, y, xe - x, ye - y})) return false;
+        }
+    }
+    return true;
+}
+
+// The same for a tiled colour buffer s
+template <class F> bool color_pieces(const fb::FbDev* dev, const fb::ColorSurf& s, const gpu::pipe::Rect& r, F f) {
+    const uint32_t w = s.tiling ? view_tile_px(dev, gpu::pipe::fmt_info(s.fmt).bytes) : 0;
+    return view_pieces(dev, r, &w, w ? 1u : 0u, f);
+}
+
 // Linear rows of a rectangle for the CPU: the driver's view, else a copy that the GPU makes in video memory. One at a time.
 class ColorView {
     fb::FbDev* dev_ = nullptr; // open

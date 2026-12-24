@@ -221,16 +221,27 @@ bool color_read(fb::FbDev* dev, const gpusrv::BoView& v, const gpu::pipe::Rect& 
         for (size_t i = 0; !raw && i < size_t{r.w} * r.h; ++i) out[i] = abi::le32_to_cpu(out[i]);
         return true;
     }
+    const uint32_t b = v.bpp / 8u, stride = raw ? pitch / 4u : r.w; // words per row of out
     for (uint32_t at = 0, n; at < r.h; at += n) {
         n = r.h - at < most ? r.h - at : most;
-        gpusrv::ColorView from;
-        if (!from.open(dev, v.color, {r.x, r.y + at, r.w, n}, true)) return false;
-        SurfaceView t;
-        t.pixels = reinterpret_cast<volatile uint32_t*>(from.at()), t.bpp = v.bpp, t.tex_fmt = v.tex_fmt;
-        for (uint32_t y = 0; y < n; ++y, out += raw ? pitch / 4u : r.w) {
-            if (raw || v.bpp == 32u) __builtin_memcpy(out, from.at() + size_t{y} * from.pitch(), row);
-            for (uint32_t x = 0; !raw && x < r.w; ++x) out[x] = v.bpp == 32u ? abi::le32_to_cpu(out[x]) : tex_read(t, y * from.pitch(), x);
-        }
+        const bool ok = gpusrv::color_pieces(dev, v.color, {r.x, r.y + at, r.w, n}, [&](const gpu::pipe::Rect& p) {
+            gpusrv::ColorView from;
+            if (!from.open(dev, v.color, p, true)) return false;
+            SurfaceView t;
+            t.pixels = reinterpret_cast<volatile uint32_t*>(from.at()), t.bpp = v.bpp, t.tex_fmt = v.tex_fmt;
+            for (uint32_t y = 0; y < p.h; ++y) {
+                uint32_t* o = out + size_t{p.y - r.y + y} * stride;
+                if (raw) {
+                    __builtin_memcpy(reinterpret_cast<uint8_t*>(o) + size_t{p.x - r.x} * b, from.at() + size_t{y} * from.pitch(), size_t{p.w} * b);
+                    continue;
+                }
+                o += p.x - r.x;
+                if (v.bpp == 32u) __builtin_memcpy(o, from.at() + size_t{y} * from.pitch(), size_t{p.w} * 4u);
+                for (uint32_t x = 0; x < p.w; ++x) o[x] = v.bpp == 32u ? abi::le32_to_cpu(o[x]) : tex_read(t, y * from.pitch(), x);
+            }
+            return true;
+        });
+        if (!ok) return false;
     }
     return true;
 }
@@ -242,14 +253,17 @@ bool color_rows(fb::FbDev* dev, const GemBo& bo, size_t off, size_t n, char* out
     for (size_t i = 0; i < n; ++i) out[i] = 0;
     if (y0 >= bo.height) return true;
     const uint32_t h = (y1 < bo.height ? y1 + 1u : bo.height) - y0;
-    gpusrv::ColorView from;
-    if (!from.open(dev, bo.color, {0, y0, w, h}, true)) return false;
-    for (uint32_t y = 0; y < h; ++y) {
-        const size_t at = size_t{y0 + y} * dev->pitch, end = at + size_t{w} * (bo.bpp / 8u);
-        const size_t a = at > off ? at : off, b = end < off + n ? end : off + n;
-        if (a < b) __builtin_memcpy(out + (a - off), from.at() + size_t{y} * from.pitch() + (a - at), b - a);
-    }
-    return true;
+    const uint32_t bytes = bo.bpp / 8u;
+    return gpusrv::color_pieces(dev, bo.color, {0, y0, w, h}, [&](const gpu::pipe::Rect& p) {
+        gpusrv::ColorView from;
+        if (!from.open(dev, bo.color, p, true)) return false;
+        for (uint32_t y = 0; y < p.h; ++y) {
+            const size_t at = size_t{p.y + y} * dev->pitch + size_t{p.x} * bytes, end = at + size_t{p.w} * bytes;
+            const size_t a = at > off ? at : off, b = end < off + n ? end : off + n;
+            if (a < b) __builtin_memcpy(out + (a - off), from.at() + size_t{y} * from.pitch() + (a - at), b - a);
+        }
+        return true;
+    });
 }
 
 // Runs the commands from off on, resume: after finishing the one the last call left with kPipeMore.

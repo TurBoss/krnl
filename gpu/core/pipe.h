@@ -99,6 +99,8 @@ struct Surface {
     uint64_t layer_stride = 0;  // linear: bytes from one of these to the next
     const DepthCodec* codec = nullptr; // software pipe: linear depth words of a driver's encoding
     PipeFmt storage_fmt = PipeFmt::kNone; // fmt views the texture in another format: the format it was created with
+    // software pipe: the CPU's view of one tile of the target, pitch maybe below a row; the scissor keeps all accesses in it
+    bool tile_view = false;
     bool valid() const { return fmt != PipeFmt::kNone; }
 };
 // One sample of a linear surface as a surface of its own
@@ -332,6 +334,7 @@ struct View {
 struct Blit {
     int32_t dst[4] = {}, src[4] = {}; // x0, y0, x1, y1
     Rect clip;
+    Rect cut; // software, w 0: all of clip; else only the pixels of clip within cut are written, sampled as for all of it
     uint32_t mask = abi::kPipeBlitColor;
     abi::PipeFilter filter = abi::PipeFilter::kNearest;
 };
