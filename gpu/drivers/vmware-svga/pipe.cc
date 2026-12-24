@@ -1333,7 +1333,7 @@ bool strip_scan(SvgaDev& d, P::State& st, const P::Draw& dr, uint32_t vid_bias, 
             return false;
         if (!(inst > 1 ? put3d(d, true, kCmdDxDrawInstanced, segs, inst, 0u, 0u) : put3d(d, true, kCmdDxDraw, segs, 0u)))
             return false;
-        sv->sh.vars[0]->used = ++p.stamp; // the scan VS stays for its next pass
+        ++p.stamp;
         res_wrote(*p.scan_res[src ^ 1]);
     }
     last = src;
@@ -1704,7 +1704,7 @@ bool blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surfac
     P::TexBinding& tb = bs->tex[P::kStageFs][0];
     tb.tex.mem = src.mem, tb.tex.fmt = src.fmt, tb.tex.target = cube ? T::k2DArray : src.target, tb.tex.width = src.tex_width;
     tb.tex.height = src.tex_height, tb.tex.depth = src.depth, tb.tex.levels = src.levels, tb.tex.driver_layout = true;
-    tb.tex.base_level = tb.tex.max_level = sl, tb.tex.first_layer = vol ? 0 : slay, tb.tex.layers = vol ? 0 : 1;
+    tb.tex.base_level = tb.tex.max_level = sl, tb.tex.first_layer = slay, tb.tex.layers = vol ? 0 : 1;
     if (cube) tb.tex.storage_target = src.target;
     tb.samp.min = tb.samp.mag = lin ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest, tb.samp.mip = abi::PipeMipFilter::kNone;
     for (auto& w : tb.samp.wrap) w = abi::PipeWrap::kClampToEdge;
@@ -1932,6 +1932,9 @@ void caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatShadow | abi::kPipeFeatTexOffset | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | (sm41 ? abi::kPipeFeatTexCubeArray : 0u);
     c.features2 = abi::kPipeFeat2CullDistance | abi::kPipeFeat2SrgbRender;
+    // Multisampled textures fetched with ld2dms (SM4.1 as multisampling itself); no kPipeFeat2SampleShading, whose
+    // interpolation ops are SM5
+    if (d.gb.px && px(d).ms_counts > 1) c.features |= abi::kPipeFeatTexMs;
     const uint32_t tw = d.gb.devcaps.size() > kDevCapMaxTextureWidth ? d.gb.devcaps[kDevCapMaxTextureWidth] : 0u;
     c.max_tex_size = c.max_cube_size = tw ? tw : 8192u;
     c.max_tex3d_size = 2048u, c.max_layers = 512u; // D3D10 limits

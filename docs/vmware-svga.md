@@ -129,11 +129,12 @@ Done, host-tested, not verified on VMware:
   get `kFmtCapMultisample`. The standard pattern is D3D's standard sample positions, which `gpu::pipe::sample_positions`
   has. Draws: targets of one sample count, `multisampleEnable` from `kPipeRsMultisample`, the sample mask and alpha to
   coverage of the blend state, sample shading (`Multisample::min_shading` above one sample) as an FS variant whose
-  varyings and position are interpolated per sample and that declares `SV_SampleIndex`, so the device runs it per
-  sample. Shaders fetch from multisampled textures (`ld2dms`, SM4.1) through 2D views. Declined: alpha to one (D3D
-  has none), multisampled draws without targets (`forcedSampleCount` is SM5), and with multisample rasterization
-  round points (circles over the samples, GL 4.6 section 14.4.3), smooth lines (GL draws them as other lines, the
-  software pipe still smooths them) and lines the driver's GS stipples (by pixels, not samples).
+  varyings, point coordinate and position (the stipples' too) are interpolated per sample and that declares
+  `SV_SampleIndex`, so the device runs it per sample; the caps leave out `kPipeFeat2SampleShading`, whose interpolation
+  ops are SM5. Shaders fetch from multisampled textures (`ld2dms`, SM4.1, `kPipeFeatTexMs`) through 2D views. Declined:
+  alpha to one (D3D has none), multisampled draws without targets (`forcedSampleCount` is SM5), and with multisample
+  rasterization round points (circles over the samples, GL 4.6 section 14.4.3), smooth lines (GL draws them as other
+  lines, the software pipe still smooths them) and lines the driver's GS stipples (by pixels, not samples).
 - **`pipe_blit_region`:** resolves of multisampled colour (GL 4.6 section 18.3.2: rectangles of one size, unmirrored):
   whole surfaces of one non-integer format with `DX_RESOLVE_COPY` (D:677-683), others by a draw whose FS averages
   the samples with `ld2dms` (sample 0 of integers); depth and everything else returns false.
@@ -257,40 +258,42 @@ SM4 decoder (`test/sm4_decode.h`, written from the token documents, translating 
 shared software pipe (`gpu::sw::sw_pipe_draw`) over copies of its surfaces, D3D's viewport and conventions converted
 back. `svga_test.cc` draws random scenes (targets of several formats, depth/stencil, mipmapped 2D textures by every
 texture op, 2D array, cube, 3D and shadow textures on a second unit, swizzles, random states, primitives, indices,
-restart, instances, clears, point sizes from the state and the VS, PointCoord, wide and stippled lines, polygon stipple,
-stencil reference and masks and fill modes per face, which the reference draws as the driver's two face passes, polygon
-modes line and point per face on every triangle primitive, edge flags with strides 0, 1 and 4, polygon offset with
-integer units up to 2048 and half of them with depth writes, clip and cull distances, matrices whose w goes through 0 or
-whose z is constant, FS reading the front face and the primitive id, smooth lines and points, stippled strips and loops)
-through the driver and the model and the same scenes straight on the software pipe. A fifth of the scenes place their
-vertices on, or a sub-pixel beside, pixel centres of a viewport over the target, many of them stippled lines, strips and
-loops. Each scene runs once with a device without line widths and stipple (the driver's GS draws them) and once with
-`LINE_STIPPLE` and `MAX_LINE_WIDTH` 6, and once more with bounds of 3 state objects per table (1 sampler) and 4 shader
-variants (`dx-evict`: something is destroyed, never more is defined, nothing bound is destroyed), and once on a device
-with SM4.1, `CAP2_DX2` and 2x and 4x multisampling (`dx-msaa`: every scene on 2x or 4x targets cleared first, with
-multisample rasterization in three of four draws, random sample masks, alpha to coverage and sample shading, each target
-resolved whole or as a rectangle elsewhere into a texture of random content and compared with the software pipe's
-per-sample planes resolved by it; depth is not compared; no alpha to coverage with smooth lines or points, as the
-software pipe takes it before the smoothing's alpha, which GL applies first, in rasterization; UNVERIFIED reading of the
-compatibility profile's antialiasing application); random blits and copies the same way; and random vertex programs
-through emitter, decoder and interpreter. A draw the driver leaves out (no whole primitive) must leave the reference
-unchanged. Draws with smooth lines write no depth: their lines overlap by a pixel's fringe at shared vertices and
-crossings, at depths that differ in the last bits in either pipeline.
+restart, instances (some moved by the instance id), clears, point sizes from the state and the VS, PointCoord, wide and
+stippled lines, polygon stipple, stencil reference and masks and fill modes per face, which the reference draws as the
+driver's two face passes, polygon modes line and point per face on every triangle primitive, edge flags with strides 0,
+1 and 4, polygon offset with integer units up to 2048 and half of them with depth writes, clip and cull distances,
+matrices whose w goes through 0 or whose z is constant, FS reading the front face and the primitive id, smooth lines and
+points, stippled strips and loops) through the driver and the model and the same scenes straight on the software pipe. A
+fifth of the scenes place their vertices on, or a sub-pixel beside, pixel centres of a viewport over the target, many of
+them stippled lines, strips and loops. Each scene runs once with a device without line widths and stipple (the driver's
+GS draws them) and once with `LINE_STIPPLE` and `MAX_LINE_WIDTH` 6, and once more with bounds of 3 state objects per
+table (1 sampler) and 1 shader variant (`dx-evict`: something is destroyed, never more is defined, nothing bound is
+destroyed, no driver shader listed after its destruction), and once on a device with SM4.1, `CAP2_DX2` and 2x and 4x
+multisampling (`dx-msaa`: every scene on 2x or 4x targets, a quarter on a later layer of an array, cleared first, with
+multisample rasterization in three of four draws, random sample masks, alpha to coverage and sample shading (its FS at
+the sample with every interpolated input), each target resolved whole or as a rectangle elsewhere into a texture of
+random content and compared with the software pipe's per-sample planes resolved by it; depth is not compared; no alpha
+to coverage with smooth lines or points, as the software pipe takes it before the smoothing's alpha, which GL applies
+first, in rasterization; UNVERIFIED reading of the compatibility profile's antialiasing application); random blits and
+copies the same way; and random vertex programs through emitter, decoder and interpreter. A draw the driver leaves out
+(no whole primitive) must leave the reference unchanged. Draws with smooth lines write no depth: their lines overlap by
+a pixel's fringe at shared vertices and crossings, at depths that differ in the last bits in either pipeline.
 `test/run_sm4.sh` tests the decoder alone (1252 checks, 16000 fuzzed streams, a GS run on the interpreter).
-`run_svga.sh 3000 5` (59181 checks): 750 scenes, 1876 draws (1103 through the driver's GS, 55 in two face passes, 244
+`run_svga.sh 3000 5` (61371 checks): 750 scenes, 1876 draws (1103 through the driver's GS, 55 in two face passes, 244
 stippled strips and loops, 700 draws with stream output), 749 exact, 4 of 3.3 M pixels apart; 187 scenes with the line
 devcaps, 448 draws (121 through the GS, 14 in two face passes, 57 stippled strips), all 0.8 M pixels the same; 187
-scenes under eviction (1790 objects and shaders destroyed for others), all exact; 187 multisampled scenes, 364 draws
-(118 declined, nearly all for smooth lines and points), 239 resolves (67 by `DX_RESOLVE_COPY`), 186 exact, 1 pixel
-apart; 1311 blits (543 from cube map faces, cube array faces and 3D slices), none differ; 3000 programs the same. Seeds
-1 and 11 pass as well; seed 7 fails a scene whose fragment shader turns the GS's polygon offset of a line mode (1e-5
-from the reference's) into 0.01 of a float colour. Other seeds may flip a depth test of equal depths by an ulp of a
-polygon offset. Depth compares allow a few steps of 24-bit z and 4e-6 of float z (other order of operations) plus 1/64
-of the step to a neighbour pixel (a vertex of the driver's GS a sub-pixel elsewhere after the way through D3D's clip
-space): the steeper step along the flatter axis, so along a thin line, or the steepest in scenes with a polygon offset
-factor on unfilled triangles (the GS's m of clipped triangles, times 1 + 4 factor), plus a step of the float depth's r
-times the units; a scene fails above 16 differing pixels (a wide line's end column), all scenes together above 2 in
-10000; blits none (the reference takes nearest texels exactly in integers, floor(s0 + q) or floor(s1 - q)).
+scenes under eviction (1911 objects and shaders destroyed for others), all exact; 187 multisampled scenes (43 on a layer
+of an array), 364 draws (118 declined, nearly all for smooth lines and points, 95 shaded per sample), 239 resolves (65
+by `DX_RESOLVE_COPY`), 186 exact, 1 pixel apart; 1311 blits (543 from cube map faces, cube array faces and 3D slices),
+none differ; 3000 programs the same. Seeds 1 and 11 pass as well; seed 7 fails a scene whose fragment shader turns the
+GS's polygon offset of a line mode (1e-5 from the reference's) into 0.01 of a float colour. Other seeds may flip a depth
+test of equal depths by an ulp of a polygon offset. Depth compares allow a few steps of 24-bit z and 4e-6 of float z
+(other order of operations) plus 1/64 of the step to a neighbour pixel (a vertex of the driver's GS a sub-pixel
+elsewhere after the way through D3D's clip space): the steeper step along the flatter axis, so along a thin line, or the
+steepest in scenes with a polygon offset factor on unfilled triangles (the GS's m of clipped triangles, times 1 + 4
+factor), plus a step of the float depth's r times the units; a scene fails above 16 differing pixels (a wide line's end
+column), all scenes together above 2 in 10000; blits none (the reference takes nearest texels exactly in integers,
+floor(s0 + q) or floor(s1 - q)).
 
 UNVERIFIED (only the model answers them):
 

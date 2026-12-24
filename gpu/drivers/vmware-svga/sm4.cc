@@ -509,7 +509,9 @@ bool Emitter::declare() {
                 uint32_t r = io.sem == Sem::kPointCoord ? linked(kSm4SpriteVar.sem, kSm4SpriteVar.index) : linked(io.sem, io.index);
                 if (r == ~0u) r = extra++; // not written by the VS: undefined, as in GL
                 in_reg[i] = r;
-                const uint32_t interp = io.sem == Sem::kPointCoord ? kInterpNoPersp : varying_interp(io, key.flat_color, key.per_sample);
+                const uint32_t interp = io.sem != Sem::kPointCoord ? varying_interp(io, key.flat_color, key.per_sample)
+                                        : key.per_sample                ? kInterpNoPerspSample
+                                                                        : kInterpNoPersp;
                 dcl_io(kDclInputPs, kOpdInput, r, io.mask, interp << 11, 0);
                 const uint32_t back = io.sem == Sem::kColor && key.two_side && !key.all_front ? linked(Sem::kBackColor, io.index) : ~0u;
                 if (back != ~0u) {
@@ -556,7 +558,8 @@ bool Emitter::declare() {
         if ((key.poly_stipple || key.line_stipple || key.aa) && pos_in == ~0u) {
             const uint32_t r = linked(Sem::kPosition, 0);
             pos_in = r != ~0u ? r : extra++;
-            dcl_io(kDclInputPsSiv, kOpdInput, pos_in, 0xf, kInterpNoPersp << 11, kNamePosition);
+            dcl_io(kDclInputPsSiv, kOpdInput, pos_in, 0xf, (key.per_sample ? kInterpNoPerspSample : kInterpNoPersp) << 11,
+                   kNamePosition);
         }
         if (key.line_stipple) {
             stipple_in = linked(kSm4StippleVar.sem, kSm4StippleVar.index);
