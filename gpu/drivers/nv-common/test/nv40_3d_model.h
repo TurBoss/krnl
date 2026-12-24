@@ -51,28 +51,32 @@ public:
         vs_.cfg = c.curie ? vpsim::kNv40 : vpsim::kNv30;
         vp_code_.assign(size_t(vs_.cfg.insns) * 4, 0);
         vp_const_.assign(size_t(vs_.cfg.consts) * 4, 0.0f);
+        for (auto& a : attr_value_) a[3] = 1.0f; // UNVERIFIED: the reset value
     }
 
-    // Runs ring words get .. put (word indices of the ring); false on an error (err)
+    // Runs ring words get .. put (word indices of the ring) as the pusher does: a method's data may continue in a later
+    // run; false on an error (err)
     bool run(uint32_t get, uint32_t put, uint32_t ring_words) {
         uint32_t at = get;
         for (uint32_t guard = 0; at != put; ++guard) {
             if (guard > (1u << 26)) return fail("push buffer does not end at PUT");
             if (at >= ring_words) return fail("GET beyond the ring");
-            const uint32_t h = ring(at);
-            if ((h & 0xe0000003u) == 0x20000000u) { // old jump
-                const uint32_t to = h & 0x1ffffffcu;
+            const uint32_t w = ring(at++);
+            if (pend_left_) {
+                --pend_left_;
+                if (!method(pend_subc_, pend_mthd_, w)) return false;
+                if (!pend_ni_) pend_mthd_ += 4;
+                continue;
+            }
+            if ((w & 0xe0000003u) == 0x20000000u) { // old jump
+                const uint32_t to = w & 0x1ffffffcu;
                 if (to < cfg.push_base || (to - cfg.push_base) / 4 >= ring_words) return fail("jump outside of the ring");
                 at = (to - cfg.push_base) / 4;
                 continue;
             }
-            if (h & 0xa0030003u) return fail("push header kind the model does not know: " + hex(h));
-            const uint32_t count = h >> 18 & 0x7ff, subc = h >> 13 & 7, mthd = h & 0x1ffc;
-            const bool ni = h & n::kNi;
-            if (at + 1 + count > ring_words) return fail("method data beyond the ring end");
-            for (uint32_t i = 0; i < count; ++i)
-                if (!method(subc, ni ? mthd : mthd + 4 * i, ring(at + 1 + i))) return false;
-            at += 1 + count;
+            if (w & 0xa0030003u) return fail("push header kind the model does not know: " + hex(w));
+            pend_left_ = w >> 18 & 0x7ff, pend_subc_ = w >> 13 & 7, pend_mthd_ = w & 0x1ffc, pend_ni_ = w & n::kNi;
+            if (at + pend_left_ > ring_words) return fail("method data beyond the ring end");
         }
         return true;
     }
@@ -96,6 +100,11 @@ private:
     std::vector<uint32_t> vp_code_;
     std::vector<float> vp_const_;
     uint32_t vp_upload_ = 0, vp_const_id_ = 0, vp_const_word_ = 0;
+    float attr_value_[16][4] = {};
+    uint32_t pend_left_ = 0, pend_subc_ = 0, pend_mthd_ = 0;
+    bool pend_ni_ = false;
+    std::vector<uint32_t> fp_mem_;
+    uint32_t fp_off_ = ~0u;
     uint32_t prim_ = 0;
     bool in_prim_ = false;
 
@@ -180,6 +189,10 @@ private:
         if (m >= n::kVpUploadInst && m < n::kVpUploadInst + 0x80) {
             if (vp_upload_ >= vp_code_.size()) return fail("vertex program upload beyond the instruction memory");
             vp_code_[vp_upload_++] = v;
+            return true;
+        }
+        if (m >= 0x1c00 && m < 0x1d00) { // VTX_ATTR_4F: the value of a location without an array
+            std::memcpy(&attr_value_[(m - 0x1c00) / 16][(m >> 2) & 3], &v, 4);
             return true;
         }
         if (m >= 0x1f00 && m < 0x1f80) {
@@ -442,13 +455,13 @@ private:
     };
 
     bool fetch(uint32_t index, Vtx& o) {
-        for (auto& a : vs_.attr)
-            for (int k = 0; k < 4; ++k) a[k] = k == 3 ? 1.0f : 0.0f;
+        std::memcpy(vs_.attr, attr_value_, sizeof(attr_value_));
         const bool be = cfg.vertex_fetch_be;
         for (uint32_t i = 0; i < 16; ++i) {
             const uint32_t fmt = st_[n::kVtxFmt / 4 + i], buf = st_[n::kVtxBuf / 4 + i];
             const uint32_t type = fmt & 15, size = fmt >> 4 & 15, stride = fmt >> 8 & 0xff;
             if (!size) continue;
+            for (int k = 0; k < 4; ++k) vs_.attr[i][k] = k == 3 ? 1.0f : 0.0f;
             const std::vector<uint8_t>& mem = buf & n::kVtxBufDma1 ? gart : vram;
             const uint64_t base = uint64_t(buf & 0x0fffffff) + uint64_t(index) * stride;
             auto u8 = [&](uint64_t o2) { return o2 < mem.size() ? mem[o2] : uint8_t(0); };
@@ -506,6 +519,7 @@ private:
     bool flush_prim() {
         if (batch_.empty()) return true;
         ++draws;
+        fp_off_ = ~0u;
         const uint32_t p = prim_;
         if (p == n::kPrimPoints || p == n::kPrimLines || p == n::kPrimLineLoop || p == n::kPrimLineStrip)
             return fail("points and lines are not modelled");
@@ -682,8 +696,11 @@ private:
         if ((fpa & 3) != 1) return fail("FP_ACTIVE_PROGRAM not in video memory (DMA0)");
         const uint32_t off = fpa & ~3u;
         if (off & 63) return fail("fragment program not 64-byte aligned");
-        std::vector<uint32_t> mem;
-        for (uint64_t o = off; o + 4 <= vram.size() && mem.size() < 4096u * 4; o += 4) mem.push_back(rd32(vram, o, cfg.gpu_be));
+        if (fp_off_ != off) { // read once per primitive batch: the program cannot change within one
+            fp_mem_.clear(), fp_off_ = off;
+            for (uint64_t o = off; o + 4 <= vram.size() && fp_mem_.size() < 4096u * 4; o += 4) fp_mem_.push_back(rd32(vram, o, cfg.gpu_be));
+        }
+        const std::vector<uint32_t>& mem = fp_mem_;
         fpsim::Machine m;
         m.cfg.nv40 = cfg.curie, m.cfg.big_endian = cfg.gpu_be;
         const fpsim::TexFn tex = [&](uint32_t unit, uint8_t op, const float (*co)[4], const float (*a1)[4], const float (*a2)[4],
@@ -934,15 +951,37 @@ private:
             for (int l = 0; l < 4; ++l) res[l][0] = res[l][1] = res[l][2] = 0, res[l][3] = 1; // UNVERIFIED
             return;
         }
-        if (!cfg.curie) return void(fail("NV30 textures are not modelled"));
-        const uint32_t code = fmt >> 8 & 0x1f, bpp = tex_bpp(code);
+        // NV3x: own codes with rectangle (linear) variants, log2 sizes, a mipmap bit, the rectangle pitch in TEX_SWIZZLE
+        // and LOD clamps one bit lower (rnndb, nv30_texture.c, nv30_fragtex.c)
+        uint32_t code = fmt >> 8 & 0x1f, levels = fmt >> 16 & 15, pitch = size1 & 0xffff;
+        bool linear_layout = fmt & n::kTexLinear, rect = fmt & n::kTexRect;
+        uint32_t min_q = en >> 19 & 0xfff, max_q = en >> 7 & 0xfff;
+        const uint32_t w0 = npot >> 16, h0 = npot & 0xffff;
+        uint32_t d0 = size1 >> 20;
+        if (!cfg.curie) {
+            static const uint8_t kCodes[][3] = {{0x06, n::kTexA8R8G8B8, 0}, {0x12, n::kTexA8R8G8B8, 1}, {0x05, n::kTexR5G6B5, 0},
+                                                {0x11, n::kTexR5G6B5, 1},   {0x04, n::kTexA4R4G4B4, 0}, {0x1d, n::kTexA4R4G4B4, 1},
+                                                {0x02, n::kTexA1R5G5B5, 0}, {0x10, n::kTexA1R5G5B5, 1}, {0x00, n::kTexL8, 0},
+                                                {0x13, n::kTexL8, 1},       {0x1a, n::kTexA8L8, 0},     {0x20, n::kTexA8L8, 1}};
+            const uint32_t c30 = fmt >> 8 & 0xff;
+            code = 0;
+            for (const auto& k : kCodes)
+                if (k[0] == c30) code = k[1], rect = linear_layout = k[2];
+            if (!code) return void(fail("NV30 texture format " + hex(c30)));
+            if (!(fmt & 0x10000)) return void(fail("NV30 texture format bit 16"));
+            const uint32_t lw = fmt >> 20 & 15, lh = fmt >> 24 & 15, ld = fmt >> 28;
+            if (!rect && ((1u << lw) != w0 || (1u << lh) != h0)) return void(fail("NV30 texture log2 size"));
+            d0 = 1u << ld;
+            levels = fmt & 0x80000 ? std::max({lw, lh, ld}) + 1 : 1;
+            pitch = swz >> 16;
+            min_q = en >> 18 & 0xfff, max_q = en >> 6 & 0xfff;
+        }
+        const uint32_t bpp = tex_bpp(code);
         if (!bpp) return void(fail("texture format " + hex(code)));
         if ((fmt & 3) == 0 || (fmt & 3) == 3) return void(fail("texture DMA select"));
         const std::vector<uint8_t>& mem = (fmt & 3) == 2 ? gart : vram;
         const uint32_t dims = fmt >> 4 & 15;
-        const bool cube = fmt & n::kTexCubic, linear_layout = fmt & n::kTexLinear, rect = fmt & n::kTexRect;
-        const uint32_t levels = fmt >> 16 & 15, w0 = npot >> 16, h0 = npot & 0xffff, d0 = size1 >> 20;
-        const uint32_t pitch = size1 & 0xffff;
+        const bool cube = fmt & n::kTexCubic;
         if (linear_layout && !pitch) return void(fail("linear texture without a pitch"));
         if (!linear_layout && ((w0 & (w0 - 1)) || (h0 & (h0 - 1)))) return void(fail("swizzled texture of non power of two size"));
         // level offsets as nv30_miptree.c lays them out
@@ -993,9 +1032,11 @@ private:
             }
             const int bias = int(int16_t(uint16_t((filt & 0x1fff) << 3))) >> 3;
             lod += float(bias) / 256.0f;
-            const float min_lod = float(en >> 19 & 0xfff) / 256.0f, max_lod = float(en >> 7 & 0xfff) / 256.0f;
-            lod = std::fmin(std::fmax(lod, min_lod), max_lod);
+            const float min_lod = float(min_q) / 256.0f, max_lod = float(max_q) / 256.0f;
+            // magnification on the unclamped level of detail: Mesa clamps min and max to the base level for samplers
+            // without mipmaps (nv30_fragtex.c), which minify all the same (UNVERIFIED)
             const bool mag = lod <= 0;
+            lod = std::fmin(std::fmax(lod, min_lod), max_lod);
             const uint32_t f = mag ? (magf == 2 ? 2u : 1u) : minf;
             const bool lin = f == 2 || f == 4 || f == 6;
             const bool mip = f >= 3 && levels > 1;
