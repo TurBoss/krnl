@@ -77,12 +77,17 @@ bool exec_once(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun, Scs
         hba->exec_queue(hba, ring, target, lun, &c, 1u);
         return c.status == kScsiStatusGood;
     }
+    hba->sense_valid = false;
     if (hba->exec_cdb(hba, ring, target, lun, c.cdb, c.cdb_len, c.dir, c.buf, c.len, &c.status) &&
         c.status == kScsiStatusGood) {
         c.moved = c.len;
         return true;
     }
     if (c.status != kScsiStatusCheckCondition) return false;
+    if (hba->sense_valid) {
+        __builtin_memcpy(c.sense, hba->sense, sizeof(c.sense));
+        return false;
+    }
     uint8_t sense_cdb[6] = {kScsiOpRequestSense, 0u, 0u, 0u, 18u, 0u};
     uint8_t st2 = 0xFFu;
     (void)hba->exec_cdb(hba, ring, target, lun, sense_cdb, 6u, ScsiDir::kIn, c.sense, 18u, &st2);
@@ -157,6 +162,7 @@ bool scsi_exec_sg_retry(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t
                         const SgSeg* segs, size_t seg_count, bool* changed) {
     for (int tries = 0; tries < 3; ++tries) {
         uint8_t status = 0xFFu;
+        hba->sense_valid = false;
         if (hba->exec_cdb_sg(hba, ring, target, lun, cdb, cdb_len, dir, segs, seg_count, &status) &&
             status == kScsiStatusGood) {
             return true;
@@ -166,7 +172,8 @@ bool scsi_exec_sg_retry(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t
             uint8_t sense_cdb[6] = {kScsiOpRequestSense, 0u, 0u, 0u, 18u, 0u};
             uint8_t sense_buf[18]{};
             uint8_t st2 = 0xFFu;
-            (void)hba->exec_cdb(hba, ring, target, lun, sense_cdb, 6u, ScsiDir::kIn, sense_buf, 18u, &st2);
+            if (hba->sense_valid) __builtin_memcpy(sense_buf, hba->sense, sizeof(sense_buf));
+            else (void)hba->exec_cdb(hba, ring, target, lun, sense_cdb, 6u, ScsiDir::kIn, sense_buf, 18u, &st2);
             if (medium_gone(sense_buf)) *changed = true;
         } else {
             return false;
@@ -291,8 +298,9 @@ bool scsi_sync(BlkDev* self, abi::IoRing& ring) {
 
 void scsi_release(BlkDev* self, abi::IoRing& ring) {
     auto* d = reinterpret_cast<ScsiDiskDev*>(self);
-    d->hba->release(d->hba, ring);
+    ScsiHba* hba = d->hba;
     usr::destroy(d);
+    if (--hba->units == 0u && hba->release) hba->release(hba, ring);
 }
 
 bool cmd_starts_with(const char* s, size_t len, const char* pre) {
@@ -568,7 +576,10 @@ ScsiDiskDev* make_unit(ScsiHba* hba, uint8_t target, bool is_optical) {
         d->base.media_ready   = scsi_media_ready;
         d->base.media_look    = scsi_media_look;
     }
-    if (hba->release) d->base.release = scsi_release;
+    if (hba->release) {
+        d->base.release     = scsi_release;
+        d->base.own_release = true;
+    }
     if (hba->exec_cdb_sg != nullptr) {
         d->base.io_direct_sg    = scsi_io_direct_sg;
         d->base.io_direct_batch = scsi_io_direct_batch;
@@ -581,8 +592,8 @@ ScsiDiskDev* make_unit(ScsiHba* hba, uint8_t target, bool is_optical) {
 BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
     if (!hba || (!hba->exec_cdb && !hba->exec_queue)) return nullptr;
 
-    constexpr uint32_t kNone = ~0u;
-    uint32_t empty_drive = kNone;
+    BlkDev* first = nullptr;
+    BlkDev* last = nullptr;
     for (uint8_t t = 0; t < hba->max_targets; ++t) {
         if (t == hba->host_id) continue;
 
@@ -596,18 +607,19 @@ BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring) {
         if (qual != 0u || (pdt != 0x00u && pdt != 0x05u)) continue;
         const bool is_cdrom = (pdt == 0x05u);
 
-        if (wait_ready(hba, ring, t)) {
-            ScsiDiskDev* d = make_unit(hba, t, is_cdrom);
-            if (!d) return nullptr;
-            if (load_medium(d, ring)) return &d->base;
+        ScsiDiskDev* d = make_unit(hba, t, is_cdrom);
+        if (!d) break;
+        // An optical drive is a unit without a disc, too.
+        if (!(wait_ready(hba, ring, t) && load_medium(d, ring)) && !is_cdrom) {
             usr::destroy(d);
+            continue;
         }
-        if (is_cdrom && empty_drive == kNone) empty_drive = t;
+        d->base.unit = hba->units++;
+        if (last) last->next_unit = &d->base;
+        else first = &d->base;
+        last = &d->base;
     }
-    // The adapter has one unit: a drive without a disc is it if no other unit is ready.
-    if (empty_drive == kNone) return nullptr;
-    ScsiDiskDev* d = make_unit(hba, static_cast<uint8_t>(empty_drive), true);
-    return d ? &d->base : nullptr;
+    return first;
 }
 
 BlkDev* attach_scsi_adapter(ScsiHba* hba, abi::IoRing& ring) {

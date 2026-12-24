@@ -241,6 +241,7 @@ bool mpt_submit_scsi(MptHba& d, abi::IoRing& ring, uint8_t target, uint8_t lun,
     req[3] = kMpiFuncScsiIo;
     req[4] = cdb_len;
     req[5] = sizeof(d.dma->sense);
+    d.dma->sense[0] = 0u;
     abi::wr_le32(req + 8, ctx);
     req[13] = lun; // SAM-2 8-byte LUN (byte 1 = single-level LUN)
 
@@ -276,6 +277,7 @@ bool mpt_submit_scsi(MptHba& d, abi::IoRing& ring, uint8_t target, uint8_t lun,
         return false;
     }
     if (out_status) *out_status = scsi_sts;
+    if (scsi_sts == kScsiStatusCheckCondition && d.dma->sense[0]) d.base.take_sense(d.dma->sense, sizeof(d.dma->sense));
     return (ioc_sts == kIocStsSuccess || ioc_sts == kIocStsDataUnderrun) &&
            (scsi_sts == kScsiStatusGood);
 }

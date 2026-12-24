@@ -58,6 +58,9 @@ struct BlkDev {
     uint32_t pci_bdf = kNoPci; // pci_encode_bdf() of the controller
     uint32_t ahci_port = 0; // bit for this socket, zero for non-AHCI devices
     uint32_t usb_id = 0;  // device of the USB service, which can be unplugged
+    uint32_t unit = 0;    // index among the units that its adapter was found with
+    BlkDev*  next_unit = nullptr; // the further ones, for the hand-over from the scan
+    bool     own_release = false; // release frees this unit, the adapter goes with its last one
     uint32_t sector_size = 512u;    // native logical sector size (512, 2048, or 4096 bytes)
     uint32_t max_dma_bytes = 4096u; // of a command, in up to one segment per 4 KiB of it
     uint32_t max_copy_bytes = 512u; // largest read_sector/write_sector, a multiple of sector_size

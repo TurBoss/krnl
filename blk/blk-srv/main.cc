@@ -792,7 +792,9 @@ int32_t detach_disk(uint32_t number) {
                 remove_disk(d);
                 return abi::kErrOk;
             }
-            return abi::kErrBusy;
+            if (!d->dev->own_release) return abi::kErrBusy;
+            remove_disk(d);
+            return abi::kErrOk;
         }
     }
     remove_disk(d);

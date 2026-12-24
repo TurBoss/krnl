@@ -60,7 +60,7 @@ struct Finder {
         // Several ports of the same PCI function share one controller.
         for (size_t i = 0; i < out->size(); ++i) {
             const BlkDev* d = (*out)[i];
-            if (d->usb_id) continue;
+            if (d->usb_id || d->unit) continue;
             bool counted = false;
             if (d->pci_bdf != kNoPci)
                 for (size_t j = 0; j < i; ++j) if ((*out)[j]->pci_bdf == d->pci_bdf) counted = true;
@@ -72,16 +72,22 @@ struct Finder {
         for (const BlkDev* d : *out) if (d->pci_bdf == bdf) return true;
         return false;
     }
-    // Takes a disk if its controller can be bound to this server.
+    // Takes the units of a controller if that can be bound to this server.
     bool add(BlkDev* d, uint32_t bdf) {
         if (!d) return false;
-        d->pci_bdf = bdf;
         char row[8];
         if (bdf != kNoPci) usr::pci_format_bdf(row, bdf);
         const bool ours = bdf == kNoPci || usr::pci_bind(ring, row, "blk-srv", pid) >= 0 || !d->release;
-        if (ours && out->push(d)) return true;
-        if (d->release) d->release(d, ring);
-        return false;
+        bool any = false;
+        while (d) {
+            BlkDev* next = d->next_unit;
+            d->next_unit = nullptr;
+            d->pci_bdf = bdf;
+            if (ours && out->push(d)) any = true;
+            else if (d->release) d->release(d, ring);
+            d = next;
+        }
+        return any;
     }
     uint32_t ports(uint32_t bdf) const {
         uint32_t mask = 0;

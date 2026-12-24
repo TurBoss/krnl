@@ -122,7 +122,8 @@ bool lsi_exec_cdb_sg(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lu
     const uint32_t data_ph = (dir == ScsiDir::kIn) ? 0x01u : 0x00u;
 
     // 1. Select target, send IDENTIFY, send CDB
-    emit(0x43000000u | (static_cast<uint32_t>(target & 0x0Fu) << 16), err_pa);
+    // SELECT ATN with the target in the instruction; bit 25 would take it from a table at DSA
+    emit(0x41000000u | (static_cast<uint32_t>(target & 0x0Fu) << 16), err_pa);
     emit(0x06000001u, msg_out_pa);                                // MOVE 1, msg_out, WHEN MSG_OUT
     emit(0x02000000u | static_cast<uint32_t>(cdb_len), cdb_pa);   // MOVE cdb_len, cdb, WHEN CMD
 

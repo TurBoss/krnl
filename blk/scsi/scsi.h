@@ -68,11 +68,21 @@ struct ScsiHba {
     uint32_t    queue_depth = 1u;     // commands exec_queue runs at the same time
     bool        cdb16 = false;        // takes 16-byte CDBs
     bool        dma32 = false;        // exec_cdb_sg takes addresses below 4 GiB only
+    uint32_t    units = 0;            // attached ones: release runs with the last
+    // An adapter that gets the sense data with the status stores that of a check condition here,
+    // the core asks the unit for it otherwise.
+    uint8_t     sense[18]{};
+    bool        sense_valid = false;
+
+    void take_sense(const volatile uint8_t* from, size_t len) {
+        for (size_t i = 0; i < sizeof(sense); ++i) sense[i] = i < len ? from[i] : 0u;
+        sense_valid = true;
+    }
 
     // Optional: runs up to queue_depth commands of a unit at the same time and stores their results with the sense data.
     void (*exec_queue)(ScsiHba* hba, abi::IoRing& ring, uint8_t target, uint8_t lun, ScsiCmd* cmds, size_t count) = nullptr;
 
-    // Optional: stops and frees the adapter with its only disk.
+    // Optional: stops and frees the adapter, once its last unit is released.
     void (*release)(ScsiHba* hba, abi::IoRing& ring) = nullptr;
 
     // Execute a single SCSI CDB on (target, lun).
@@ -89,10 +99,10 @@ struct ScsiHba {
                         uint8_t* scsi_status) = nullptr;
 };
 
-// Shared SCSI disk attachment: scans targets 0..max_targets-1 (skipping host_id)
-// for a Direct-Access Block Device (type 0x00) and wraps it as a blk::BlkDev*.
+// Scans targets 0..max_targets-1 (skipping host_id) for disks and optical drives, the latter also without a disc.
+// Returns the first unit, the further ones follow in next_unit.
 BlkDev* attach_scsi_disk(ScsiHba* hba, abi::IoRing& ring);
-// The same for an adapter of its own, which is released if it has no disk.
+// The same for an adapter of its own, which is released if it has no unit.
 BlkDev* attach_scsi_adapter(ScsiHba* hba, abi::IoRing& ring);
 
 // SCSI HBA PCI and platform probe entry points (blk/scsi/)
