@@ -2400,6 +2400,26 @@ void t_queries() {
     check_eq("one chunk of slot memory", be.takes, 1);
     dev.pipe_query_destroy(&dev, q1);
     dev.pipe_query_destroy(&dev, f);
+    // A scaled blit takes the draw path and caches its programs; attaching another backend frees them
+    pp::Surface src = st.color[0], dst = st.color[0];
+    src.mem.vram = 0x200000, dst.mem.vram = 0x300000;
+    pp::Blit bl;
+    bl.mask = abi::kPipeBlitColor, bl.filter = abi::PipeFilter::kNearest;
+    bl.src[2] = static_cast<int32_t>(src.width / 2), bl.src[3] = static_cast<int32_t>(src.height / 2);
+    bl.dst[2] = static_cast<int32_t>(dst.width), bl.dst[3] = static_cast<int32_t>(dst.height);
+    bl.clip = {0, 0, dst.width, dst.height};
+    const size_t subs = be.subs.size();
+    const int allocs = fx.mock.code_allocs;
+    check("scaled blit through the hook", dev.pipe_blit_region(&dev, dst, src, bl) && be.subs.size() == subs + 1);
+    check("blit programs made", fx.mock.code_allocs > allocs);
+    check("blit programs cached", dev.pipe_blit_region(&dev, dst, src, bl) && fx.mock.code_allocs == allocs + 2);
+    const int frees = fx.mock.code_frees;
+    check("same backend keeps them", attach_pipe(dev, b) && fx.mock.code_frees == frees);
+    Mock other;
+    Backend b2 = b;
+    b2.gpu = other.gpu();
+    check("reattach", attach_pipe(dev, b2));
+    check_eq("blit programs freed with the old backend", fx.mock.code_frees - frees, 2);
     g_be = nullptr;
 }
 

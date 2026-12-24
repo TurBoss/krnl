@@ -1956,4 +1956,252 @@ bool dispatch(const Gpu& g, ComputePass& p, const pp::State& st, const pp::Dispa
     return true;
 }
 
+// Blits through draws (Mesa util/u_blitter.c): a triangle over the destination from the vertex index and fragment
+// programs that fetch the source texels: scaled colour (nearest, or bilinear as sw_pipe_blit.cc), depth (nearest,
+// bilinear when converting), stencil one bit per draw by kill and REPLACE under a write mask
+// (util_blitter_stencil_fallback), after a draw that zeroes the bits
+namespace {
+
+enum BlitFs : uint32_t { kBlitFloat, kBlitSint, kBlitUint, kBlitLinear, kBlitDepth, kBlitDepthLinear, kBlitBit, kBlitZero, kBlitFsCount };
+
+} // namespace
+
+struct BlitProgs {
+    sh::Module vs, fs[kBlitFsCount];
+    Shader* vsh = nullptr;
+    Shader* fsh[kBlitFsCount] = {};
+};
+
+namespace {
+
+// Constant buffer 0 of the fragment programs, nearest: c0 = (origin x, y, first x, y), c1 = (step x, y, rest x, y),
+// c2 = (div x, y, stencil bit, 0) of pipe::blit_steps; bilinear: c0 = (a x, y, scale x, y) with source = a + scale
+// FragCoord, c1 = (last texel x, y)
+void blit_vs(sh::Module& m) {
+    using sh::Op;
+    m.stage = sh::Stage::kVertex;
+    const uint32_t vid = m.input(sh::Sem::kVertexId, 0, sh::Interp::kSmooth, 0x1), pos = m.output(sh::Sem::kPosition);
+    const uint32_t t = m.temp();
+    // vertices 0, 1, 2 at (-1, -1), (3, -1), (-1, 3)
+    m.emit(Op::kAnd, sh::rdst(t, 0x1), sh::isrc(vid, sh::swz_rep(0)), sh::msrc(m.imm_u(1, 1, 1, 1)));
+    m.emit(Op::kUShr, sh::rdst(t, 0x2), sh::isrc(vid, sh::swz_rep(0)), sh::msrc(m.imm_u(1, 1, 1, 1)));
+    m.emit(Op::kI2F, sh::rdst(t, 0x3), sh::rsrc(t));
+    m.emit(Op::kMad, sh::odst(pos, 0x3), sh::rsrc(t), sh::msrc(m.imm_f(4, 4, 4, 4)), sh::msrc(m.imm_f(-1, -1, -1, -1)));
+    m.emit(Op::kMov, sh::odst(pos, 0xc), sh::msrc(m.imm_f(0, 0, 0, 1)));
+}
+
+void blit_fs(sh::Module& m, BlitFs k) {
+    using sh::Op;
+    using sh::TexRet;
+    m.stage = sh::Stage::kFragment;
+    if (k == kBlitZero) return;
+    const bool linear = k == kBlitLinear || k == kBlitDepthLinear;
+    const TexRet ret = k == kBlitSint ? TexRet::kInt : k == kBlitUint || k == kBlitBit ? TexRet::kUint : TexRet::kFloat;
+    m.cbuf(0, 3);
+    m.sampler(0, sh::TexTarget::k2D, ret);
+    const uint32_t fc = m.input(sh::Sem::kFragCoord, 0, sh::Interp::kNoPerspective, 0x3);
+    const uint32_t o = k == kBlitBit ? ~0u : m.output(k == kBlitDepth || k == kBlitDepthLinear ? sh::Sem::kDepth : sh::Sem::kColor);
+    const uint32_t zero = m.imm_u(0, 0, 0, 0);
+    const sh::Src c0 = sh::csrc(0, 0), c1 = sh::csrc(0, 1), c2 = sh::csrc(0, 2);
+    auto txf = [&](uint32_t dst, uint32_t coords) {
+        sh::Inst& i = m.emit(Op::kTxf, sh::rdst(dst), sh::rsrc(coords), sh::msrc(zero));
+        i.unit = 0, i.target = sh::TexTarget::k2D;
+    };
+    if (!linear) {
+        const uint32_t t = m.temp(), v = m.temp();
+        m.emit(Op::kF2I, sh::rdst(t, 0x3), sh::isrc(fc));
+        m.emit(Op::kISub, sh::rdst(t, 0x3), sh::rsrc(t), c0);
+        m.emit(Op::kIAbs, sh::rdst(t, 0x3), sh::rsrc(t));
+        m.emit(Op::kIMul, sh::rdst(t, 0x3), sh::rsrc(t), c1);
+        m.emit(Op::kIAdd, sh::rdst(t, 0x3), sh::rsrc(t), sh::swizzled(c1, sh::swz(2, 3, 2, 3)));
+        m.emit(Op::kUDiv, sh::rdst(t, 0x3), sh::rsrc(t), c2);
+        m.emit(Op::kIAdd, sh::rdst(t, 0x3), sh::rsrc(t), sh::swizzled(c0, sh::swz(2, 3, 2, 3)));
+        m.emit(Op::kMov, sh::rdst(t, 0xc), sh::msrc(zero));
+        txf(v, t);
+        if (k == kBlitBit) {
+            m.emit(Op::kUShr, sh::rdst(v, 0x1), sh::rsrc(v, sh::swz_rep(0)), sh::swizzled(c2, sh::swz_rep(2)));
+            m.emit(Op::kAnd, sh::rdst(v, 0x1), sh::rsrc(v, sh::swz_rep(0)), sh::msrc(m.imm_u(1, 1, 1, 1)));
+            m.emit(Op::kIEq, sh::rdst(v, 0x1), sh::rsrc(v, sh::swz_rep(0)), sh::msrc(zero));
+            m.emit(Op::kKill, sh::Dst{}, sh::rsrc(v, sh::swz_rep(0)));
+        } else {
+            m.emit(Op::kMov, sh::odst(o, k == kBlitDepth ? 0x1 : sh::kMaskAll), sh::rsrc(v));
+        }
+        return;
+    }
+    // sw_pipe_blit.cc: u = source - 0.5, texels floor(u) and + 1 clamped to the edge, weights u - floor(u)
+    const uint32_t u = m.temp(), lo = m.temp(), w = m.temp(), i0 = m.temp(), i1 = m.temp(), q = m.temp();
+    const uint32_t t00 = m.temp(), t10 = m.temp(), t01 = m.temp(), t11 = m.temp(), top = m.temp(), bot = m.temp();
+    sh::Inst& mul = m.emit(Op::kMul, sh::rdst(u, 0x3), sh::isrc(fc), sh::swizzled(c0, sh::swz(2, 3, 2, 3)));
+    mul.exact = true;
+    sh::Inst& add = m.emit(Op::kAdd, sh::rdst(u, 0x3), sh::rsrc(u), c0);
+    add.exact = true;
+    m.emit(Op::kAdd, sh::rdst(u, 0x3), sh::rsrc(u), sh::msrc(m.imm_f(-0.5f, -0.5f, -0.5f, -0.5f)));
+    m.emit(Op::kFloor, sh::rdst(lo, 0x3), sh::rsrc(u));
+    m.emit(Op::kAdd, sh::rdst(w, 0x3), sh::rsrc(u), sh::neg(sh::rsrc(lo)));
+    m.emit(Op::kF2I, sh::rdst(i0, 0x3), sh::rsrc(lo));
+    m.emit(Op::kIAdd, sh::rdst(i1, 0x3), sh::rsrc(i0), sh::msrc(m.imm_u(1, 1, 1, 1)));
+    const uint32_t ends[2] = {i0, i1};
+    for (uint32_t r : ends) {
+        m.emit(Op::kIMax, sh::rdst(r, 0x3), sh::rsrc(r), sh::msrc(zero));
+        m.emit(Op::kIMin, sh::rdst(r, 0x3), sh::rsrc(r), c1);
+        m.emit(Op::kMov, sh::rdst(r, 0xc), sh::msrc(zero));
+    }
+    auto at = [&](uint32_t dst, uint32_t xs, uint32_t ys) {
+        m.emit(Op::kMov, sh::rdst(q, 0x1), sh::rsrc(xs, sh::swz_rep(0)));
+        m.emit(Op::kMov, sh::rdst(q, 0x2), sh::rsrc(ys, sh::swz_rep(1)));
+        m.emit(Op::kMov, sh::rdst(q, 0xc), sh::msrc(zero));
+        txf(dst, q);
+    };
+    at(t00, i0, i0), at(t10, i1, i0), at(t01, i0, i1), at(t11, i1, i1);
+    // top = t00 + (t10 - t00) wx, bot alike, top + (bot - top) wy, unfused as sw_pipe computes them
+    const uint32_t diff = m.temp(), res = m.temp();
+    auto lerp = [&](uint32_t d, uint32_t a, uint32_t b, uint8_t c) {
+        m.emit(Op::kAdd, sh::rdst(diff), sh::rsrc(b), sh::neg(sh::rsrc(a))).exact = true;
+        m.emit(Op::kMul, sh::rdst(diff), sh::rsrc(diff), sh::rsrc(w, sh::swz_rep(c))).exact = true;
+        m.emit(Op::kAdd, sh::rdst(d), sh::rsrc(diff), sh::rsrc(a)).exact = true;
+    };
+    lerp(top, t00, t10, 0), lerp(bot, t01, t11, 0), lerp(res, top, bot, 1);
+    m.emit(Op::kMov, sh::odst(o, k == kBlitDepthLinear ? 0x1 : sh::kMaskAll), sh::rsrc(res));
+}
+
+BlitProgs* blit_progs_make() {
+    BlitProgs* b = usr::make<BlitProgs>();
+    if (!b) return nullptr;
+    blit_vs(b->vs);
+    bool ok = !b->vs.failed() && sh::validate(b->vs, nullptr) && (b->vsh = shader_create(b->vs));
+    for (uint32_t k = 0; ok && k < kBlitFsCount; ++k) {
+        blit_fs(b->fs[k], static_cast<BlitFs>(k));
+        ok = !b->fs[k].failed() && sh::validate(b->fs[k], nullptr) && (b->fsh[k] = shader_create(b->fs[k]));
+    }
+    if (ok) return b;
+    // shaders hold no code before their first draw
+    if (b->vsh) usr::destroy(b->vsh);
+    for (Shader* s : b->fsh)
+        if (s) usr::destroy(s);
+    usr::destroy(b);
+    return nullptr;
+}
+
+// A surface as a texture of its single level and layer (the source of the blit draws)
+bool surface_tex(const pp::Surface& s, pp::Texture& t) {
+    t = pp::Texture{};
+    t.mem = s.mem, t.fmt = s.fmt;
+    if ((s.samples ? s.samples : 1) > 1 || s.target == abi::PipeTexTarget::k3D) return false;
+    if (s.driver_zs) {
+        t.driver_zs = true, t.width = s.width, t.height = s.height, t.pitch = s.pitch;
+    } else if (gpu_layout(s)) {
+        t.driver_layout = true, t.width = s.tex_width, t.height = s.tex_height, t.depth = s.depth, t.levels = s.levels;
+        t.base_level = t.max_level = s.level, t.first_layer = s.layer, t.layers = 1;
+    } else {
+        t.width = s.width, t.height = s.height, t.pitch = s.pitch;
+    }
+    return true;
+}
+
+} // namespace
+
+void blit_progs_destroy(const Gpu& g, BlitProgs* b) {
+    if (!b) return;
+    shader_destroy(g, b->vsh);
+    for (Shader* s : b->fsh) shader_destroy(g, s);
+    usr::destroy(b);
+}
+
+bool blit_needs_draws(const pp::Blit& b) { return b.mask != abi::kPipeBlitColor || !pp::unscaled(b); }
+
+bool pass_blit_draws(const Gpu& g, BlitProgs*& progs, const pp::Surface& ds, const pp::Surface& ss, const pp::Blit& b,
+                     Pass& p, bool& empty, const char** why) {
+    empty = false;
+    const bool color = b.mask == abi::kPipeBlitColor, depth = b.mask & abi::kPipeBlitDepth, stencil = b.mask & abi::kPipeBlitStencil;
+    if (color == (depth || stencil) || (b.mask & ~(abi::kPipeBlitColor | abi::kPipeBlitDepth | abi::kPipeBlitStencil)))
+        return fail(why, "blit mask");
+    const uint32_t dn = ds.samples ? ds.samples : 1, sn = ss.samples ? ss.samples : 1;
+    if (dn > 1 || sn > 1 || ds.layers != 1 || ss.layers != 1) return fail(why, "blit draw samples or layers");
+    if (ds.mem.vram < ss.mem.vram + ss.mem.size && ss.mem.vram < ds.mem.vram + ds.mem.size) return fail(why, "overlapping blit");
+    const bool linear = b.filter == abi::PipeFilter::kLinear && !pp::unscaled(b);
+    BlitFs fsk = kBlitFloat;
+    if (color) {
+        fmt::Info di, si;
+        if (!fmt::info(ds.fmt, di) || !fmt::info(ss.fmt, si) || !di.renderable) return fail(why, "blit format");
+        const bool di_int = pp::fmt_is_integer(ds.fmt), si_int = pp::fmt_is_integer(ss.fmt);
+        if (di_int != si_int) return fail(why, "blit between integer and other formats");
+        fsk = si_int ? (si.type == desc::TexType::kSint ? kBlitSint : kBlitUint) : linear ? kBlitLinear : kBlitFloat;
+    } else {
+        // sw_pipe_blit.cc: depth converts and filters, stencil only between formats with stencil and nearest
+        if (!zs_fmt(ds.fmt) || !zs_fmt(ss.fmt)) return fail(why, "blit format");
+        auto has_depth = [](PipeFmt f) { return pp::fmt_info(f).kind == pp::kDepth && f != PipeFmt::kS8Uint; };
+        if (depth && (!has_depth(ds.fmt) || !has_depth(ss.fmt))) return fail(why, "depth blit format");
+        const bool zconv = depth && (ds.fmt != ss.fmt || b.filter == abi::PipeFilter::kLinear);
+        auto has_stencil = [](PipeFmt f) { return pp::fmt_has_stencil(f) || f == PipeFmt::kS8Uint; };
+        if (stencil && (!has_stencil(ds.fmt) || !has_stencil(ss.fmt) || (zconv && linear)))
+            return fail(why, "stencil blit format");
+        fsk = linear && zconv ? kBlitDepthLinear : kBlitDepth;
+    }
+    const pp::BlitSpan bx = pp::blit_span(b, 0, ds.width, ss.width), by = pp::blit_span(b, 1, ds.height, ss.height);
+    if (bx.empty() || by.empty()) return empty = true;
+    if (!progs && !(progs = blit_progs_make())) return fail(why, "blit programs");
+    const BlitProgs& bp = *progs;
+    pp::State* st = usr::make<pp::State>();
+    if (!st) return fail(why, "out of memory");
+    // Constants: integer steps of nearest blits, the source coordinate of bilinear ones (sw_pipe_blit.cc BlitAxis)
+    uint32_t cw[12] = {};
+    if (fsk == kBlitLinear || fsk == kBlitDepthLinear) {
+        for (uint32_t a = 0; a < 2; ++a) {
+            const double d0 = b.dst[a], d1 = b.dst[a + 2], s0 = b.src[a], s1 = b.src[a + 2], scale = (s1 - s0) / (d1 - d0);
+            const float fa = static_cast<float>(s0 - d0 * scale), fs = static_cast<float>(scale);
+            __builtin_memcpy(&cw[a], &fa, 4), __builtin_memcpy(&cw[2 + a], &fs, 4);
+            cw[4 + a] = (a ? ss.height : ss.width) - 1;
+        }
+    } else {
+        const pp::BlitSteps sx = pp::blit_steps(b, 0, bx.p0, bx.p1, ss.width), sy = pp::blit_steps(b, 1, by.p0, by.p1, ss.height);
+        cw[0] = static_cast<uint32_t>(sx.origin), cw[1] = static_cast<uint32_t>(sy.origin);
+        cw[2] = static_cast<uint32_t>(sx.first), cw[3] = static_cast<uint32_t>(sy.first);
+        cw[4] = sx.step, cw[5] = sy.step, cw[6] = sx.rest, cw[7] = sy.rest, cw[8] = sx.div, cw[9] = sy.div;
+    }
+    pp::State& s = *st;
+    s.vs = reinterpret_cast<pp::Shader*>(bp.vsh), s.vs_ir = &bp.vs;
+    s.vp = {0, 0, static_cast<float>(ds.width), static_cast<float>(ds.height), 0.0f, 1.0f};
+    s.scissor_en = true, s.scissor = {bx.p0, by.p0, bx.p1 - bx.p0, by.p1 - by.p0};
+    s.rs.flags |= abi::kPipeRsDepthClamp;
+    pp::Draw d;
+    d.count = 3;
+    pp::TexBinding& tb = s.tex[pp::kStageFs][0];
+    bool ok = surface_tex(ss, tb.tex);
+    s.cb[pp::kStageFs][0].cpu = reinterpret_cast<const uint8_t*>(cw), s.cb[pp::kStageFs][0].bytes = sizeof(cw);
+    auto draw_fs = [&](BlitFs k) {
+        s.fs = reinterpret_cast<pp::Shader*>(bp.fsh[k]), s.fs_ir = &bp.fs[k];
+        return draw(g, p, s, d, why);
+    };
+    if (!ok) {
+        fail(why, "blit source");
+    } else if (color) {
+        s.ncolor = 1, s.color[0] = ds;
+        ok = pass_begin(s, p, why) && draw_fs(fsk);
+    } else {
+        s.zs = ds;
+        ok = pass_begin(s, p, why);
+        if (ok && depth) {
+            s.ds.depth_test = s.ds.depth_write = true, s.ds.depth_func = abi::PipeCompare::kAlways;
+            ok = draw_fs(fsk);
+            s.ds.depth_test = s.ds.depth_write = false;
+        }
+        if (ok && stencil) {
+            tb.tex.stencil = true;
+            s.ds.stencil = true;
+            pp::Stencil z;
+            z.func = abi::PipeCompare::kAlways, z.zpass = abi::PipeStencilOp::kReplace, z.ref = 0, z.writemask = 0xff;
+            s.ds.front = s.ds.back = z;
+            ok = draw_fs(kBlitZero);
+            z.ref = 0xff;
+            for (uint32_t bit = 0; ok && bit < 8; ++bit) {
+                z.writemask = static_cast<uint8_t>(1u << bit), cw[10] = bit;
+                s.ds.front = s.ds.back = z;
+                ok = draw_fs(kBlitBit);
+            }
+        }
+    }
+    usr::destroy(st);
+    return ok;
+}
+
 } // namespace fb::apple_agx::enc

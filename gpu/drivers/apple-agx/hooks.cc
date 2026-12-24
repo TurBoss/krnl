@@ -53,6 +53,7 @@ struct PipeState {
     gpu::Vec<Seg> open_segs;    // its ranges in the open pass, from queries ended there
     gpu::Vec<PassRec*> recs;
     gpu::Vec<OqChunk*> chunks;
+    enc::BlitProgs* blit_progs = nullptr; // programs of the blits drawn (enc::pass_blit_draws), for the backend's life
 };
 PipeState* g_pipe = nullptr; // pointer: no global destructor
 
@@ -257,12 +258,16 @@ bool clear(FbDev*, pp::State& st, const pp::Clear& c) {
     return enc::pass_clear(p.pass, st, c);
 }
 
-// Resolves and unscaled colour copies as a pass without draws (enc::pass_blit), in order with the queued passes
+// Resolves and unscaled colour copies as a pass without draws (enc::pass_blit), scaled, depth and stencil blits as
+// draws (enc::pass_blit_draws), in order with the queued passes
 bool blit_region(FbDev*, const pp::Surface& ds, const pp::Surface& ss, const pp::Blit& b) {
     PipeState& p = *g_pipe;
     const char* why = nullptr;
     bool empty = false;
-    if (!flush() || !enc::pass_blit(ds, ss, b, p.pass, empty, &why)) return false;
+    const bool drawn = enc::blit_needs_draws(b);
+    if (!flush() || !(drawn ? enc::pass_blit_draws(p.b.gpu, p.blit_progs, ds, ss, b, p.pass, empty, &why)
+                            : enc::pass_blit(ds, ss, b, p.pass, empty, &why)))
+        return false;
     return empty || submit_pass(p.pass, false);
 }
 
@@ -433,6 +438,9 @@ bool attach_pipe(FbDev& dev, const Backend& b) {
         g_pipe = usr::make<PipeState>();
         if (!g_pipe) return false;
     }
+    // the blit programs live in the previous backend's code memory
+    if (g_pipe->blit_progs && g_pipe->b.gpu.ctx != b.gpu.ctx)
+        enc::blit_progs_destroy(g_pipe->b.gpu, g_pipe->blit_progs), g_pipe->blit_progs = nullptr;
     g_pipe->b = b;
     dev.pipe_caps = caps, dev.pipe_fmt_caps = fmt_caps;
     dev.pipe_shader_create = shader_create, dev.pipe_shader_destroy = shader_destroy;

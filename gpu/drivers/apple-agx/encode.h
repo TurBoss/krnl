@@ -141,6 +141,13 @@ bool pass_matches(const Pass& p, const gpu::pipe::State& st);
 // multisampled surfaces as sw_pipe_blit_region does; empty: nothing to do. False with why for what it cannot do.
 bool pass_blit(const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src, const gpu::pipe::Blit& b, Pass& p,
                bool& empty, const char** why);
+// Blits other than pass_blit's (scaled colour, depth and stencil) as draws of internal programs, which progs caches
+// (created at the first, freed by blit_progs_destroy); single-sampled, nearest or bilinear as sw_pipe_blit_region
+struct BlitProgs;
+bool blit_needs_draws(const gpu::pipe::Blit& b);
+bool pass_blit_draws(const Gpu& g, BlitProgs*& progs, const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src,
+                     const gpu::pipe::Blit& b, Pass& p, bool& empty, const char** why);
+void blit_progs_destroy(const Gpu& g, BlitProgs* b);
 // Records a clear of the whole targets; false once the pass has draws or for a partial (scissored) clear
 bool pass_clear(Pass& p, const gpu::pipe::State& st, const gpu::pipe::Clear& c);
 // At query begin and end: later counting draws use a new slot, whose index is returned

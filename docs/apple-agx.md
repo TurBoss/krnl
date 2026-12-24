@@ -39,7 +39,7 @@ shader IR (`gpu/core/shader`), encoders of the descriptors and command words, im
 | `test/cg_test.cc`, `run_cg.sh` | Compiled shaders against `gpu/core/shader/interp`, random IR, mutation check (below); spilled programs take their stack from the helper program |
 | `test/scratch_test.cc`, `run_scratch.sh`, `test/scratch_rig.h` | Spill stack sizes and layout, block words, the helper program's protocol on the interpreter with its own mutation check, a spilling program on handed-out blocks |
 | `test/blend_test.cc`, `run_blend.sh` | Blending, logic ops and colour masks on the interpreter's tile buffer against `gpu::sw::sw_pipe_draw` of the same state: every factor and equation per format, all logic ops, all masks, 400 random one- and two-target states, 400 random coverage states on 1, 2 and 4 samples (sample mask, alpha to coverage and one, per-sample blending) against the per-sample planes |
-| `test/blit_test.cc`, `run_blit.sh` | Blit passes (resolves, sample copies, broadcasts, plain copies; mirrored and clipped) on the interpreter against `gpu::sw::sw_pipe_blit_region`; shares the objects of `run_blend.sh` |
+| `test/blit_test.cc`, `run_blit.sh` | Blit passes (resolves, sample copies, broadcasts, plain copies; mirrored and clipped) on the interpreter against `gpu::sw::sw_pipe_blit_region`; blits as draws (scaled colour nearest and bilinear, depth with conversion and filtering, stencil per bit): scissor, vertex positions, depth and stencil state of each draw, the programs on the interpreter. Tolerances: bilinear float targets 1e-5 relative and Z24 64 LSB (the coordinate in float), nearest pixels on an exact texel edge skipped (the reference rounds it in double); shares the objects of `run_blend.sh` |
 
 ## Mutation check
 
@@ -52,7 +52,9 @@ after multisampling 93% (530/570) and 89% (2578/2912), after texture ops 92% (56
 91% (996/1090; the survivors left are mostly select conditions at bounds no test value hits), after images 90%
 (1250/1390), after compute 88% (1622/1835) and 89% (2578/2912), after cull distances 88% (1703/1925).
 Hand mutations of the encoder (`encode_test`): two-sided colour, clamping, polygon stipple, smooth points,
-separate stencil and layered depth textures 24/24 (one equivalent mutant left out, its line removed).
+separate stencil and layered depth textures 24/24 (one equivalent mutant left out, its line removed); blit draws
+(`blit_test`) 20/20 (UDiv/IDiv on non-negative values equivalent; a dead sampler setup removed); blit routing and
+the program cache across backends in the hooks (`encode_test`) 4/4.
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -228,7 +230,15 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   background program reads the source at sx = a + x (a - x mirrored) inside the clipped rectangle and the previous
   destination outside: the average of the samples when resolving (sample 0 of integers, the sum times 0.5 or 0.25
   as `sw_pipe_blit_region` divides), sample s for copies between equal counts, the one sample to every sample of a
-  multisampled destination. Scaled, depth/stencil and overlapping blits are declined.
+  multisampled destination.
+- Scaled colour, depth and stencil blits (single-sampled) are draws of internal programs (`pass_blit_draws`, as
+  u_blitter): a triangle over the target from the vertex index, scissored to the clipped destination rectangle
+  (`pipe::blit_span`). Nearest blits fetch texel first + (|p - origin| x step + rest) / div per axis in integers
+  (`pipe::blit_steps`), bilinear ones the four texels around a + scale x FragCoord - 0.5, clamped to the edge,
+  weighted as `sw_pipe_blit_region`. Depth is the depth output under ALWAYS (bilinear when converting alone);
+  stencil, which programs cannot write, is a zeroing draw and one REPLACE draw per bit with that bit as write mask,
+  the program discarding where the source bit is clear (util_blitter_stencil_fallback). Overlapping blits are
+  declined. The programs are cached per pipe (`BlitProgs`).
 - Smooth lines and line stipple (lines, and faces drawn as lines) are declined: they need geometry expansion
   (quads per line segment with coverage, `line_aa_gs`, or a stipple counter along strips) that AGX only has
   through the compute geometry path below; Mesa asahi ignores both (no `lower_line_stipple`/smooth flags). Depth
@@ -303,8 +313,8 @@ What libGL and Vulkan need beyond the caps, by the level they would open. GL sta
 - GL 4.0: sample shading and interpolation ops, tessellation, doubles; `max_gather_comps` (Tg4 is compiled; libGL
   needs the integer claim for gathers, so it is set with that).
 - Declined draws that a 2.1 context can reach: line stipple and smooth lines (see Draw encoder), smooth points
-  on one polygon face drawn as points, scaled and depth/stencil blits. gpu-srv takes these to software only where
-  software reaches the driver's layouts.
+  on one polygon face drawn as points, scaled multisampled blits and overlapping blits. gpu-srv takes these to
+  software only where software reaches the driver's layouts.
 
 ## Geometry and tessellation (design, not implemented)
 
@@ -442,7 +452,8 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 6. GL 2.1 conversions against the software path: piglit two-sided colour (vp-two-side, glsl-gl_FrontColor and
    back colour tests), clamping (arb_color_buffer_float clamp), polygon stipple (gl-1.0-polygon-stipple, with a
    window y flip), point smooth (point-sprite and smooth point tests), depth cube and array textures
-   (fbo-depth-array, texture shadow cube), separate stencil attachments (fbo-stencil, fbo-depthstencil).
+   (fbo-depth-array, texture shadow cube), separate stencil attachments (fbo-stencil, fbo-depthstencil), scaled
+   and depth/stencil blits (fbo-blit-stretch, fbo-depthstencil blit, fbo-blit-d24s8).
 7. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
 8. Without the options the firmware is not touched and gpu-srv renders in software.
 
@@ -530,6 +541,8 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 - Storage: the `atomic` encoding (applegpu models bits 45-46 as one field that selects 64-bit min/max with
   cmpxchg; Mesa's reading is used), the hardware dropping helper stores, NaN depth under ALWAYS for NEVER, the
   barrier sequence, and that writes of a pass are visible to later passes without more than the pass end.
+- Blit draws: the stencil REPLACE per bit under the write mask, depth output of converted formats, texture_load
+  of depth and stencil planes in the blit programs.
 - GL 2.1 conversions: `get_sr` 62 as backfacing with the PPP winding (two-sided colour), the polygon stipple
   `device_load` from the pattern upload with the window y flip, discards ahead of the early test trigger for
   culled and stippled pixels, smooth point coverage from point coordinate derivatives, ZLS addresses and the layer
