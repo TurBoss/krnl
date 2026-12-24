@@ -820,7 +820,9 @@ void test_pictures(uint32_t rounds) {
             do kind = rnd(kClassics);
             while (!(g_rig.classics >> kind & 1));
             classic_env(e, static_cast<Classic>(kind), units);
-            scale *= e.op_rgb >= 6 ? 4 : 1 << std::max(e.shift_rgb, e.shift_a);
+            // DOT3 gains 4; alpha follows op_a with its own shift, except DOT3_RGBA (GL 2.1 3.8.13)
+            const bool dot = e.op_rgb >= static_cast<uint32_t>(PipeEnvOp::kDot3Rgb), dot_a = e.op_rgb == static_cast<uint32_t>(PipeEnvOp::kDot3Rgba);
+            scale *= std::max((dot ? 4u : 1u) << e.shift_rgb, (dot_a ? 4u : 1u) << e.shift_a);
             P::TexBinding& b = st->tex[1][u];
             b.tex = tex[rnd(static_cast<uint32_t>(tex.size()))];
             random_sampler(b.samp, b.tex);
