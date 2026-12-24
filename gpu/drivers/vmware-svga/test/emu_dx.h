@@ -48,6 +48,18 @@ inline PipeFmt pipe_fmt(uint32_t f) {
     }
 }
 
+// Sample shading: the sample index read and every interpolated input at the sample
+inline bool sample_shaded(const gpu::shader::Module& m) {
+    namespace SH = gpu::shader;
+    bool sid = false;
+    for (const SH::Io& i : m.inputs) {
+        sid |= i.sem == SH::Sem::kSampleId;
+        if ((i.sem == SH::Sem::kGeneric || i.sem == SH::Sem::kFragCoord) &&
+            i.interp != SH::Interp::kFlat && !i.sample) return false;
+    }
+    return sid;
+}
+
 struct DxModel {
     static constexpr uint32_t kInvalid = Gb3d::kInvalid;
     Gb3d& g;
@@ -74,7 +86,7 @@ struct DxModel {
     std::map<uint32_t, std::vector<uint32_t>> obj[12]; // definitions by table, D:1492-1506 order
     std::map<uint32_t, Shader> shaders;
     State st;
-    uint32_t draws = 0, decoded = 0, gs_draws = 0, so_draws = 0, resolves = 0, ms_draws = 0;
+    uint32_t draws = 0, decoded = 0, gs_draws = 0, so_draws = 0, resolves = 0, ms_draws = 0, sample_draws = 0;
     size_t most[12] = {}, most_shaders = 0; // the most objects of each table, and shaders, defined at once
     std::string decode_error;
 
@@ -586,6 +598,7 @@ struct DxModel {
         for (uint32_t k = 0; k < s.so.nbuf; ++k)
             if (s.so.buf[k].stride) memcpy(&g.surfaces[st.sot[k].sid].img[st.sot[k].off], &vram[s.so.buf[k].mem.vram], st.sot[k].size);
         so_draws += st.so != kInvalid, ms_draws += P::target_samples(s) > 1;
+        sample_draws += ns > 1 && s.fs_ir && sample_shaded(*s.fs_ir);
         ++draws;
         return true;
     }

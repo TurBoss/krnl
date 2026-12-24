@@ -637,14 +637,23 @@ SH::Module make_vs(uint32_t kind) {
     m.stage = SH::Stage::kVertex;
     const uint32_t ip = m.input(SH::Sem::kGeneric, 0), ic = m.input(SH::Sem::kGeneric, 1), it = m.input(SH::Sem::kGeneric, 2);
     const uint32_t op = m.output(SH::Sem::kPosition), oc = m.output(SH::Sem::kGeneric, 0), ot = m.output(SH::Sem::kGeneric, 3);
+    SH::Src pos = SH::isrc(ip);
+    if (kind & 16) { // each instance moved: position + w (0.13, -0.07) instance
+        const uint32_t ii = m.input(SH::Sem::kInstanceId, 0, SH::Interp::kFlat, 1), f = m.temp(), q = m.temp();
+        m.emit(SH::Op::kI2F, SH::rdst(f, 1), SH::isrc(ii, SH::swz(0, 0, 0, 0)));
+        m.emit(SH::Op::kMul, SH::rdst(f, 3), SH::rsrc(f, SH::swz(0, 0, 0, 0)), SH::isrc(ip, SH::swz(3, 3, 3, 3)));
+        m.emit(SH::Op::kMov, SH::rdst(q), SH::isrc(ip));
+        m.emit(SH::Op::kMad, SH::rdst(q, 3), SH::rsrc(f), SH::msrc(m.imm_f(0.13f, -0.07f, 0, 0)), SH::isrc(ip));
+        pos = SH::rsrc(q);
+    }
     if (kind & 1) {
         m.cbuf(0, 5);
         const uint32_t t = m.temp();
-        for (uint32_t r = 0; r < 4; ++r) m.emit(SH::Op::kDp4, SH::rdst(t, static_cast<uint8_t>(1u << r)), SH::isrc(ip), SH::csrc(0, r));
+        for (uint32_t r = 0; r < 4; ++r) m.emit(SH::Op::kDp4, SH::rdst(t, static_cast<uint8_t>(1u << r)), pos, SH::csrc(0, r));
         m.emit(SH::Op::kMov, SH::odst(op), SH::rsrc(t));
         m.emit(SH::Op::kMul, SH::odst(oc), SH::isrc(ic), SH::csrc(0, 4));
     } else {
-        m.emit(SH::Op::kMov, SH::odst(op), SH::isrc(ip));
+        m.emit(SH::Op::kMov, SH::odst(op), pos);
         m.emit(SH::Op::kMov, SH::odst(oc), SH::isrc(ic));
     }
     m.emit(SH::Op::kMov, SH::odst(ot), SH::isrc(it));
@@ -779,7 +788,8 @@ template <class T> T pick(std::mt19937& rng, std::initializer_list<T> l) { retur
 struct DrawStats {
     uint32_t draws = 0, face_passes = 0, left_out = 0, declined = 0, clears = 0, pixels = 0, differ = 0, zdiffer = 0, exact_scenes = 0, scenes = 0, worst = 0;
     uint32_t strips = 0, strips_declined = 0; // stippled line strips and loops
-    uint32_t ms_counts = 0, ms_scenes = 0, resolves = 0; // multisampled scenes: the sample counts they take
+    uint32_t unstamped = 0; // shaders of the last draw without its stamp
+    uint32_t ms_counts = 0, ms_scenes = 0, ms_layered = 0, resolves = 0, shaded = 0; // multisampled scenes: sample counts, sample shading
 };
 
 // One scene: targets, a texture, vertices and indices, then a few draws with random state on both sides
@@ -794,6 +804,8 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     if (ds.ms_counts > 1)
         do ns = 2u << mss() % 3; while (!(ds.ms_counts & ns));
     ds.ms_scenes += ns > 1;
+    const uint32_t mslay = ns > 1 && mss() % 4 == 0 ? 1 + mss() % 2 : 0; // targets: a later layer of a 2D array
+    ds.ms_layered += mslay > 0;
     struct Target { PipeFmt fmt; Buf* buf; P::Texture tex; uint32_t bpp; };
     std::vector<Target> tg(ncolor);
     P::State st, rs; // the driver's and the reference's
@@ -803,6 +815,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         t.fmt = pick(rng, {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR8G8B8A8Unorm, PipeFmt::kR32G32B32A32Float, PipeFmt::kB5G6R5Unorm});
         t.bpp = P::fmt_info(t.fmt).bytes;
         t.tex.fmt = t.fmt, t.tex.width = W, t.tex.height = H, t.tex.driver_layout = true, t.tex.samples = ns;
+        if (mslay) t.tex.target = abi::PipeTexTarget::k2DArray, t.tex.depth = mslay + 1;
         const uint64_t bytes = b->pipe_tex_size(b, t.tex);
         check(bytes >= uint64_t{W} * H * t.bpp * ns, "target size %llu", static_cast<unsigned long long>(bytes));
         t.buf = &sc.take(bytes);
@@ -815,6 +828,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         memcpy(&sc.arena[t.buf->ref], init.data(), init.size());
         P::Surface& s = st.color[i];
         s.mem = t.tex.mem, s.width = W, s.height = H, s.fmt = t.fmt, s.tex_width = W, s.tex_height = H, s.samples = ns;
+        s.target = t.tex.target, s.depth = t.tex.depth, s.layer = mslay;
         P::Surface& r = rs.color[i];
         r.mem = {t.buf->ref, size_t{W} * H * t.bpp * ns}, r.width = W, r.height = H, r.pitch = W * t.bpp, r.fmt = t.fmt;
         r.samples = ns, r.sample_stride = size_t{W} * H * t.bpp;
@@ -826,6 +840,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         zf = pick(rng, {PipeFmt::kZ24UnormS8Uint, PipeFmt::kZ32Float, PipeFmt::kZ16Unorm, PipeFmt::kZ32Float});
         const uint32_t zbpp = P::fmt_info(zf).bytes;
         const uint64_t bytes = b->pipe_zs_size(b, zf, W, H, ns);
+        check(bytes >= uint64_t{W} * H * zbpp * ns, "depth size %llu", static_cast<unsigned long long>(bytes));
         zb = &sc.take(std::max(bytes, uint64_t{W} * H * zbpp * ns));
         std::vector<uint8_t> init(size_t{W} * H * zbpp);
         for (size_t k = 0; k < init.size(); k += zbpp) {
@@ -967,7 +982,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     sc.put(cbuf, 512, fconst, sizeof(fconst));
 
     // Shaders
-    const uint32_t vk = rng() % 16, fk = rng() % 128, fx = rng() % 4;
+    const uint32_t vk = rng() % 32, fk = rng() % 128, fx = rng() % 4;
     SH::Module vs = make_vs(vk), fs = make_fs(fk, ncolor, top, u1, fx);
     const char* err = nullptr;
     check(SH::validate(vs, &err) && SH::validate(fs, &err), "scene shaders: %s", err ? err : "");
@@ -1180,6 +1195,11 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         rdr.supported = false;
         // A draw the driver leaves out (no whole primitive) draws nothing in the reference either
         const bool left_out = S::px(d).draws == ran;
+        ds.shaded += ns > 1 && st.ms.per_sample(ns) && !left_out;
+        // What the draw bound carries its stamp, so the next definitions keep it
+        const S::Px& p = S::px(d);
+        for (const S::Variant* v = p.vlru.oldest; v && !left_out; v = v->newer)
+            for (uint32_t t = 0; t < 3; ++t) ds.unstamped += v->shid == p.bound_sh[t] && v->used + 1 != p.stamp;
         std::vector<uint8_t> before;
         if (left_out) before = sc.arena;
         std::vector<uint8_t> prev; // target 0 before the draw, for SVGA_DRAW_GRID
@@ -1273,7 +1293,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         P::Texture rtex = t.tex;
         uint64_t wref = t.buf->ref;
         if (ns > 1) { // a resolve into a texture of random content: whole, or a rectangle elsewhere
-            rtex.samples = 1;
+            rtex.samples = 1, rtex.target = abi::PipeTexTarget::k2D, rtex.depth = 1;
             const uint64_t rbytes = b->pipe_tex_size(b, rtex);
             Buf& rb = sc.take(std::max(rbytes, uint64_t{W} * H * t.bpp));
             rtex.mem = {rb.bo->off, rbytes}, wref = rb.ref;
@@ -1460,6 +1480,7 @@ void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
         check(b->pipe_blit(b, ds, dr, ss, sr, filter, mx, my), "blit %ux%u to %ux%u, formats %u to %u", sr.w, sr.h, dr.w, dr.h,
               static_cast<uint32_t>(sf), static_cast<uint32_t>(df));
         copies += copy, drawn += !copy;
+        check(src.bo->res.size() == 1, "%zu surfaces over a blit source of target %u", src.bo->res.size(), static_cast<uint32_t>(st_));
         // The reference: glBlitFramebuffer on linear copies, a mirrored axis as a reversed pair. Nearest texels are
         // floor(s0 + q) or floor(s1 - q) of q = (2 p + 1) size / (2 dsize), exact in integers, as an unscaled blit
         const bool scaled = sr.w != dr.w || sr.h != dr.h;
@@ -1558,7 +1579,7 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
     fb::FbDev* b = open(dx_config());
     check(b && b->pipe_draw && b->pipe_shader_create, "pipe hooks");
     if (!b || !b->pipe_draw) return;
-    constexpr uint32_t kObjMax = 3, kVarMax = 4; // a draw keeps what it uses: up to 6 more shaders
+    constexpr uint32_t kObjMax = 3, kVarMax = 1; // a draw keeps what it uses: up to 6 more shaders
     S::Px& px = S::px(S::dev(b));
     if (evict) {
         for (uint32_t t = 0; t < S::kCoCount; ++t)
@@ -1570,21 +1591,33 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
     abi::PipeCaps caps{};
     b->pipe_caps(b, caps);
     check(caps.sample_counts == (msaa ? 7u : 1u), "sample counts 0x%x", caps.sample_counts);
+    check(!(caps.features & abi::kPipeFeatTexMs) == !msaa, "multisampled textures in the caps");
     if (msaa) ds.ms_counts = caps.sample_counts;
     // SVGA_CAPS_OUT=file: the caps of the SM4.1 device for gl_glsl_test caps
     if (const char* out = getenv("SVGA_CAPS_OUT"); out && msaa)
         check(write_caps_file(out, caps, [b](abi::PipeFmt f) { return b->pipe_fmt_caps(b, f); }), "caps written to %s", out);
-    for (uint32_t i = 0; i < scenes; ++i) draw_scene(b, rng, ds);
+    uint32_t stale = 0; // driver shaders listed without their variant
+    for (uint32_t i = 0; i < scenes; ++i) {
+        draw_scene(b, rng, ds);
+        size_t live = 0;
+        for (const S::Variant* v = px.vlru.oldest; v; v = v->newer) live += v->ex != nullptr;
+        stale += px.expands.size() > live;
+    }
+    check(!stale && !ds.unstamped, "%u scenes with driver shaders destroyed but listed, %u shaders of draws not stamped",
+          stale, ds.unstamped);
     if (msaa) {
         check((dx.ms_draws && dx.resolves) || scenes < 8, "multisampled draws and resolves");
-        printf("%-12s %u multisampled scenes, %u draws on them, %u resolves (%u copies of the device)\n", "dx-msaa", ds.ms_scenes,
-               dx.ms_draws, ds.resolves, dx.resolves);
+        // Each draw with sample shading has an FS that runs per sample (two face passes and strips: more draws)
+        check(dx.sample_draws >= ds.shaded, "%u of %u draws with sample shading per sample", dx.sample_draws, ds.shaded);
+        printf("%-12s %u multisampled scenes (%u on a layer of an array), %u draws on them (%u shaded per sample), %u resolves "
+               "(%u copies of the device)\n", "dx-msaa", ds.ms_scenes, ds.ms_layered, dx.ms_draws, dx.sample_draws, ds.resolves,
+               dx.resolves);
     }
     check(dx.draws + ds.left_out >= ds.draws, "the model ran %u of %u draws", dx.draws, ds.draws);
     if (evict) {
         bool within = dx.most_shaders <= kVarMax + 6;
         for (uint32_t t = 0; t < S::kCoCount; ++t) within &= !S::Px::evictable(t) || dx.most[t] <= (t == S::kCoSampler ? 2 : kObjMax);
-        check((px.evicted || scenes < 8) && within, "%u evicted, at most %zu shaders, %zu blend, %zu depth, %zu rasterizer, %zu sampler states, "
+        check(((px.evicted && px.evicted_expands) || scenes < 8) && within, "%u evicted, at most %zu shaders, %zu blend, %zu depth, %zu rasterizer, %zu sampler states, "
               "%zu layouts", px.evicted, dx.most_shaders, dx.most[S::kCoBlendState], dx.most[S::kCoDepthStencil],
               dx.most[S::kCoRasterizerState], dx.most[S::kCoSampler], dx.most[S::kCoElementLayout]);
         // Least recently used first: of A, B and C, used again A, D takes B's place

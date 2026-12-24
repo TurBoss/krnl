@@ -79,7 +79,7 @@ struct Px {
     // objects of a type per device (D3D11_REQ_*_OBJECT_COUNT_PER_DEVICE); shaders bounded alike for their MOBs
     uint32_t obj_max[kCoCount], var_max = 4096;
     uint32_t stamp = 1; // advances with every draw command: what the next one uses is not destroyed
-    uint32_t evicted = 0;
+    uint32_t evicted = 0, evicted_expands = 0;
     // What the context binds, unbound before it is destroyed: element layout and the states by type, shaders and
     // samplers by stage
     uint32_t bound[kCoCount], bound_sh[3], bound_samp[3][kSm4Units];
@@ -353,6 +353,7 @@ void variant_evict(SvgaDev& d) {
     if (!v) return;
     ++p.evicted;
     if (Expand* e = v->ex) {
+        ++p.evicted_expands;
         for (uint32_t i = 0; i < p.expands.size(); ++i)
             if (p.expands[i] == e) p.expands[i] = p.expands[p.expands.size() - 1], p.expands.pop();
         return expand_free(d, e);
