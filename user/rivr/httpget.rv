@@ -1,4 +1,4 @@
-// httpget: native rivr HTTP/1.1 client over Plan 9 /net/tcp/clone
+// httpget: native rivr HTTP/1.1 client over Plan 9 /dev/net/tcp/clone
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -37,7 +37,7 @@ fn isize main(isize argc, **u8 argv) {
 
     i64 cfd = open("/dev/net/tcp/clone");
     if cfd < 0 {
-        print("httpget: cannot open /net/tcp/clone");
+        print("httpget: cannot open /dev/net/tcp/clone");
         return 1;
     }
     [16]u8 cid_buf;
@@ -105,8 +105,6 @@ fn isize main(isize argc, **u8 argv) {
             break;
         write(1, &resp[0], r);
         total += r;
-        if (r < 1024)
-            break;
     }
 
     close(dfd);
