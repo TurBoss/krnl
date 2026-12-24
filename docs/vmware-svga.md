@@ -199,9 +199,6 @@ UNVERIFIED (only the model answers them):
 - the decoder's own list: resinfo past the last level, rcp of 0, the sample_b clamp, integer neg as two's complement,
   movc modifiers, ld on a comparison sampler, separate comparison and default samplers.
 
-The shared software pipe takes the provoking vertex of the second triangle of quads and quad strips with the first
-vertex convention from v1 / v2, GL 3.2 table 2.12 says v0 / v(2i+2): the test clears the flat-first flag for those.
-
 Not supported by the decoder yet (the emitter does not produce them): umul/umad, imul high, immediate constant buffers,
 `dcl_index_range`, relatively indexed inputs.
 

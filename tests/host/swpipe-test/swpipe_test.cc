@@ -970,9 +970,10 @@ static void test_poly_mode_offset() {
     CHECKM(n == 0, "one offset unit: %d pixels not behind", n);
 }
 
-// Quads, quad strips and polygons: outlines without the split diagonals, one point per vertex
-static void test_quad_prims() {
+// Quads, quad strips and polygons: outlines without the split diagonals, one point per vertex, in both conventions
+static void test_quad_prims(bool first) {
     Scene sc(64, 64, PipeFmt::kR32Float);
+    if (first) sc.st.rs.flags |= abi::kPipeRsFlatFirst; // the split differs, the outline not
     sc.shaders(vs_pass(0), fs_const(1, 0, 0, 1));
     sc.st.blend[0].enable = true, sc.st.blend[0].dst_rgb = abi::PipeBlendFactor::kOne;
     auto P = [](std::vector<float>& v, float x, float y) { v.insert(v.end(), {x / 32 - 1, y / 32 - 1, 0, 1}); };
@@ -1037,6 +1038,45 @@ static void test_quad_prims() {
     sc.clear(0, 0, 0, 0);
     sc.draw(abi::PipePrim::kQuads, 4);
     CHECK(count(mx) == 32 * 32 && mx == 1);
+}
+
+// Flat shading of quads and quad strips: both halves of a quad take its first vertex, or its last (GL 3.2 table 2.12)
+static void test_quad_provoking() {
+    for (int first = 0; first < 2; ++first)
+        for (abi::PipePrim p : {abi::PipePrim::kQuads, abi::PipePrim::kQuadStrip}) {
+            Scene sc(64, 64);
+            sc.shaders(vs_pass(1), fs_vary(0, Interp::kFlat));
+            if (first) sc.st.rs.flags |= abi::kPipeRsFlatFirst;
+            const bool strip = p == abi::PipePrim::kQuadStrip;
+            std::vector<float> v;
+            auto V = [&](float x, float y) {
+                const float id = float(v.size() / 8);
+                v.insert(v.end(), {x / 32 - 1, y / 32 - 1, 0, 1, id, 0, 0, 1});
+            };
+            // three quads side by side: strips share their vertical edges
+            for (int q = 0; q < 3; ++q) {
+                const float x0 = 4.0f + 19.0f * float(q), x1 = x0 + (strip ? 19.0f : 17.0f);
+                if (strip) {
+                    if (!q) V(x0, 8), V(x0, 56);
+                    V(x1, 8), V(x1, 56);
+                } else V(x0, 8), V(x1, 10), V(x1, 54), V(x0, 56);
+            }
+            sc.verts(v, 2);
+            const uint32_t n = uint32_t(v.size() / 8);
+            CHECK(sc.draw(p, n));
+            int bad = 0, hit = 0;
+            for (uint32_t y = 0; y < 64; ++y)
+                for (uint32_t x = 0; x < 64; ++x) {
+                    float o[4];
+                    sc.c(x, y, o);
+                    if (o[3] != 1) continue;
+                    ++hit;
+                    const int q = int(x - 4) / 19;
+                    const float want = strip ? float(first ? 2 * q : 2 * q + 3) : float(first ? 4 * q : 4 * q + 3);
+                    bad += o[0] != want && (strip || (x - 4) % 19 < 17);
+                }
+            CHECKM(bad == 0 && hit > 2000, "prim %u first %d: %d of %d pixels from another vertex", unsigned(p), first, bad, hit);
+        }
 }
 
 // Indexed draws with restart, base vertex, instancing, divisors, attribute values, ids and OOB fetches
@@ -2206,7 +2246,9 @@ int main(int argc, char** argv) {
     test_mrt();
     test_points_lines();
     test_poly_mode_offset();
-    test_quad_prims();
+    test_quad_prims(false);
+    test_quad_prims(true);
+    test_quad_provoking();
     test_indexed_instanced();
     test_fragcoord_kill_derivs();
     test_budget();

@@ -402,14 +402,17 @@ void Ctx::put(int32_t s, bool last) {
         if (!an) af = s;
         else if ((done = an >= 2)) flat_first ? tri(ab, s, af) : tri(af, ab, s);
         break;
-    // Split along the diagonal to the last vertex; the diagonal is no boundary edge
+    // Split along a diagonal through the provoking vertex, the quad's first or last (GL 3.2 table 2.12), which leads
+    // each triangle with the first vertex convention; the diagonal is no boundary edge
     case PipePrim::kQuads:
         if (an % 4 == 0) af = s;
         else if (an % 4 == 1) aa = s;
-        else if ((done = an % 4 == 3)) tri(af, aa, s, edge_bits(af, aa, s, 5)), tri(aa, ab, s, edge_bits(aa, ab, s, 3));
+        else if ((done = an % 4 == 3) && flat_first)
+            tri(af, aa, ab, edge_bits(af, aa, ab, 3)), tri(af, ab, s, edge_bits(af, ab, s, 6));
+        else if (done) tri(af, aa, s, edge_bits(af, aa, s, 5)), tri(aa, ab, s, edge_bits(aa, ab, s, 3));
         break;
     case PipePrim::kQuadStrip:
-        if ((done = an >= 3 && (an & 1))) tri(af, aa, s, 3), tri(ab, af, s, 5);
+        if ((done = an >= 3 && (an & 1))) tri(af, aa, s, 3), flat_first ? tri(af, s, ab, 6) : tri(ab, af, s, 5);
         af = aa, aa = ab;
         break;
     case PipePrim::kPolygon:

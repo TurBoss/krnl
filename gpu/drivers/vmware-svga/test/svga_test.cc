@@ -1041,9 +1041,6 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
             dr.first = rng() % 3, dr.count = std::min(nv - dr.first, 1 + static_cast<uint32_t>(rng() % nv));
         }
         if (rng() % 4 == 0) dr.instances = 1 + rng() % 3;
-        // The software pipe takes the second triangle's provoking vertex from v1 / v2 there, GL v0 (and leaves the split open)
-        if (dr.prim == abi::PipePrim::kQuads || dr.prim == abi::PipePrim::kQuadStrip)
-            st.rs.flags &= ~abi::kPipeRsFlatFirst, rs.rs.flags &= ~abi::kPipeRsFlatFirst;
         const bool ok_sup = b->pipe_draw_supported(b, st, dr);
         if (!ok_sup) { ++ds.declined; continue; }
         dr.supported = true;
