@@ -62,6 +62,7 @@ int* __errno_location(void) __attribute__((const)); // of the calling thread
 #define EISCONN      106
 #define ENOTCONN     107
 #define ETIMEDOUT    110
+#define ENOMEDIUM    123
 #define ECONNREFUSED 111
 #define EHOSTUNREACH 113
 #define EINPROGRESS  115

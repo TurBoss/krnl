@@ -858,7 +858,7 @@ static int open_file(const char* path, int flags, mode_t mode) {
         return static_cast<int>(r);
     }
     errno = r == abi::kErrAgain ? ETIMEDOUT : r == abi::kErrNoMem ? EMFILE :
-            r == abi::kErrNoXio ? ENXIO : r == abi::kErrBusy ? EBUSY : r == abi::kErrExists ? EEXIST : r == abi::kErrPerm ? EACCES : r == abi::kErrNotDir ? ENOTDIR : ENOENT;
+            r == abi::kErrNoXio ? ENXIO : r == abi::kErrNoMedium ? ENOMEDIUM : r == abi::kErrIo ? EIO : r == abi::kErrBusy ? EBUSY : r == abi::kErrExists ? EEXIST : r == abi::kErrPerm ? EACCES : r == abi::kErrNotDir ? ENOTDIR : ENOENT;
     return -1;
 }
 

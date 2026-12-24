@@ -189,6 +189,7 @@ struct Slot {
     uint32_t number;
     blk::BlkDev* dev;
     bool detached = false;
+    int32_t ep_empty = -1; // serves the path of the disk while none is in: opens get kErrNoMedium
 };
 usr::Vec<Slot> g_slots; // persistent controllers, including empty sockets
 OpenTable g_opens;
@@ -654,6 +655,16 @@ uint32_t next_number() {
     return number;
 }
 
+// An empty drive keeps its name, as its number stays reserved.
+void serve_empty(Slot& slot, bool on) {
+    if (on && slot.ep_empty < 0 && slot.number != kUnnumbered && !slot.detached)
+        slot.ep_empty = serve(Path(slot.number).text, abi::kServeOpenNotify | abi::kServeBlock);
+    if (!on && slot.ep_empty >= 0) {
+        unserve(slot.ep_empty);
+        slot.ep_empty = -1;
+    }
+}
+
 void register_device(blk::BlkDev* dev) {
     const uint32_t number = next_number();
     if (dev->media_ready) {
@@ -664,6 +675,7 @@ void register_device(blk::BlkDev* dev) {
         if (!dev->media_ready(dev, g_ring, false)) {
             // Do not leave gaps for unused SATA sockets at boot.
             if (dev->pci_bdf != blk::kNoPci) g_slots[g_slots.size() - 1].number = kUnnumbered;
+            serve_empty(g_slots[g_slots.size() - 1], true);
             return;
         }
     }
@@ -697,15 +709,20 @@ void probe_lvm2() {
 void poll_slots() {
     bool added = false;
     for (Slot& slot : g_slots) {
-        if (slot.detached) continue;
+        if (slot.detached) {
+            serve_empty(slot, false);
+            continue;
+        }
         Disk* disk = find_disk(slot.number);
         const bool ready = slot.dev->media_ready(slot.dev, g_ring, disk != nullptr);
         if (disk && !ready) remove_disk(disk);
         if (!disk && ready) {
             if (slot.number == kUnnumbered) slot.number = next_number();
+            serve_empty(slot, false);
             add_disk(slot.dev, nullptr, slot.number);
             added = true;
         }
+        serve_empty(slot, !ready);
     }
     if (added) probe_lvm2();
 }
@@ -758,6 +775,7 @@ int32_t detach_disk(uint32_t number) {
             for (Slot& slot : g_slots) {
                 if (slot.dev != d->dev) continue;
                 slot.detached = true;
+                serve_empty(slot, false);
                 remove_disk(d);
                 return abi::kErrOk;
             }
@@ -770,6 +788,7 @@ int32_t detach_disk(uint32_t number) {
     for (size_t i = 0; i < g_slots.size();) {
         auto* dev = g_slots[i].dev;
         if (dev->pci_bdf != bdf) { ++i; continue; }
+        serve_empty(g_slots[i], false);
         g_slots[i] = g_slots[g_slots.size() - 1];
         g_slots.pop();
         if (dev->release) dev->release(dev, g_ring);
@@ -1056,6 +1075,7 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
     const auto op = static_cast<abi::OpCode>(msg.op);
     const bool read = op == abi::OpCode::kRead, write = op == abi::OpCode::kWrite, close = op == abi::OpCode::kClose;
     if (ep == ep_ctl) return read ? read_ctl(msg) : write ? write_ctl(msg) : close ? abi::kErrOk : abi::kErrInval;
+    for (const Slot& slot : g_slots) if (ep == slot.ep_empty) return close ? abi::kErrOk : static_cast<int32_t>(abi::kErrNoMedium);
     for (const Disk* d : g_disks) {
         if (ep == d->ep_parts) return read ? read_parts(*d, msg) : close ? abi::kErrOk : abi::kErrInval;
         if (ep == d->ep_cdda && d->dev && d->dev->read_cdda) {

@@ -575,6 +575,7 @@ enum ErrCode : int32_t {
     kErrLink     = -18, // only from a file server to the kernel, with kReplyLink
     kErrNotEmpty = -19, // the directory to remove or to replace has entries (ENOTEMPTY)
     kErrNotDir   = -20, // ENOTDIR, for kUnlinkDir
+    kErrNoMedium = -21, // no disk in the drive (ENOMEDIUM)
     kErrTimedOut = -110,
 };
 

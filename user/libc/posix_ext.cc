@@ -191,6 +191,7 @@ char* strerror(int errnum) {
     case EPIPE:        return const_cast<char*>("Broken pipe");
     case ECONNREFUSED: return const_cast<char*>("Connection refused");
     case ETIMEDOUT:    return const_cast<char*>("Connection timed out");
+    case ENOMEDIUM:    return const_cast<char*>("No medium found");
     default:           return const_cast<char*>("Unknown error");
     }
 }

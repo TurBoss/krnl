@@ -159,7 +159,10 @@ A page that the disk refused stays in the cache while that disk is attached, so 
 disk goes: `blk1: floppy removed, 120 KiB were not written`. A floppy drive shows a change only while it is selected, so the change is
 found at the next access. Reads, writes and syncs through descriptors of the old disk fail with `kErrIo`. An open that finds the disk
 changed is held back: `blk-srv` retires the old disk, takes up the one that is in the drive now and then answers `kErrAgain`, so the
-client asks again and opens the new disk. No server writes to fixed raw sectors of a disk: file systems are found
+client asks again and opens the new disk.
+
+A removable drive keeps its name while it is empty, as its number stays reserved (SATA sockets that were empty at boot have none yet):
+`blk-srv` serves `/dev/blk1` itself then and answers an open with `kErrNoMedium`, which is `ENOMEDIUM`, "No medium found". No server writes to fixed raw sectors of a disk: file systems are found
 through the partition table and mounted only on request ([mounting.md](mounting.md)), so disks of other systems keep their data.
 
 `ext2-srv` mounts an ext2, ext3 or ext4 volume without writing to it. It stays read only, with the reason in the kernel log ("[ext2]
