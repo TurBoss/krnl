@@ -74,6 +74,8 @@ inline Color combine(uint32_t td, const Color& tex, const Color& diffuse, const 
 
 struct Card {
     enum Chip { kStorm, kG200, kG400 } chip = kG400;
+    std::vector<uint32_t> lin_pitches; // Storm: PITCH values the engine linearizes, empty: all
+    bool has_tmu = true;
     std::vector<uint8_t> vram;
     uint8_t* dma = nullptr; // system memory at bus address dma_pa
     uint32_t dma_pa = 0, dma_bytes = 0;
@@ -84,6 +86,7 @@ struct Card {
         uint32_t ctl, ctl2, filter, border, org[5], width, height;
     } tmu[2] = {};
     uint32_t prim = 0, prim_end = 0, il_left = 0, il_x = 0, il_y = 0;
+    int il_row = 0;
     bool pending = false; // primary DMA runs as late as it may
     uint64_t triangles = 0, pixels = 0, fills = 0, blits = 0, loads = 0, kicks = 0, switches = 0;
     uint32_t pipe = ~0u;
@@ -139,6 +142,9 @@ struct Card {
         if (exec) off -= 0x100;
         if (off >= 0x4000) return fail("register %x", off);
         if (chip == kStorm && ((off >= 0x2c40 && off < 0x2c48) || (off >= 0x1dc0 && off < 0x1e00) || off == 0x2cb4 || off == 0x2cb8)) return;
+        if (!has_tmu && ((off >= 0x2c00 && off < 0x2c40) || off == 0x2c58 || off == 0x2c5c || (off >= 0x2ca4 && off < 0x2cb4)))
+            return fail("texture register %x without a texture unit", off);
+        if (off == 0x1c88 && ylin()) return fail("YDSTLEN with a linear y");
         reg[off / 4] = v;
         Tmu& t = tmu[R(0x2c3c) >> 31];
         switch (off) {
@@ -166,8 +172,33 @@ struct Card {
         return kBytes[R(0x1c04) & 3];
     }
     int64_t origin() const { return chip == kStorm ? int64_t{R(0x1c94)} * cpp() : R(0x2cb8) & ~3u; }
+    bool ylin() const { return chip == kStorm && (R(0x1c8c) & 0x8000); }
+    int64_t pitch() const { return R(0x1c8c) & (chip == kStorm ? 0xfff : 0x1fff); }
+    // Storm PITCH: multiples of 32 up to 2048, linearized by the engine only for its list, else ylin
+    void check_pitch() {
+        if (chip != kStorm) return;
+        const uint32_t p = static_cast<uint32_t>(pitch());
+        if (!p || p % 32 || p > 2048 || (R(0x1c8c) & ~0x8fffu)) return fail("PITCH %x", R(0x1c8c));
+        if (!ylin() && !lin_pitches.empty() && std::find(lin_pitches.begin(), lin_pitches.end(), p) == lin_pitches.end())
+            fail("pitch %u the engine does not linearize", p);
+    }
+    // Row of YDST: in linear format (y * pitch) >> 5 with sellin the three low bits of y
+    int ydst() {
+        const uint32_t r = R(0x1c90);
+        if (!ylin()) return static_cast<int32_t>(r);
+        const int64_t lin = static_cast<int64_t>(static_cast<int32_t>(r << 9) >> 9) * 32;
+        if (lin % pitch()) return fail("linear YDST %x off the rows of pitch %u", r, static_cast<uint32_t>(pitch())), 0;
+        const int y = static_cast<int>(lin / pitch());
+        if ((r >> 29) != static_cast<uint32_t>(y & 7)) fail("sellin %u of row %u", r >> 29, static_cast<uint32_t>(y));
+        if (r & 0x1f800000u) fail("reserved bits of YDST %x", r);
+        return y;
+    }
+    void set_ydst(int y) {
+        reg[0x1c90 / 4] = !ylin() ? static_cast<uint32_t>(y)
+                                  : (static_cast<uint32_t>(y * pitch() >> 5) & 0x7fffffu) | (static_cast<uint32_t>(y) & 7u) << 29;
+    }
     bool clipped(int x, int y) const {
-        const int64_t row = int64_t{y} * R(0x1c8c) + (chip == kStorm ? R(0x1c94) : 0);
+        const int64_t row = int64_t{y} * pitch() + (chip == kStorm ? R(0x1c94) : 0);
         return x < static_cast<int>(R(0x1c80) & 0xfff) || x > static_cast<int>(R(0x1c80) >> 16 & 0xfff) || row < R(0x1c98) || row > R(0x1c9c);
     }
     // system: at is a bus address
@@ -196,7 +227,7 @@ struct Card {
     void put(int x, int y, uint32_t v) { // raster operation and plane mask
         if (clipped(x, y)) return;
         const uint32_t n = cpp();
-        const int64_t at = origin() + (int64_t{y} * R(0x1c8c) + x) * n;
+        const int64_t at = origin() + (int64_t{y} * pitch() + x) * n;
         const bool sys = chip != kStorm && (R(0x2cb8) & 1);
         const uint32_t d = load(at, n, sys), bop = R(0x1c00) >> 16 & 15, m = R(0x1c1c);
         uint32_t r = 0;
@@ -212,11 +243,12 @@ struct Card {
         const uint32_t dwg = R(0x1c00), op = dwg & 15;
         if (!(R(0x1c5c) & 0xffff)) return;
         if (dwg == 0x0f0c3076) return put(0, 0, 0xdeadbeef); // MGA_DWGCTL_FLUSH, with any texture
+        check_pitch();
         if (op == 4 || op == 6 || op == 7) return trapezoid();
-        const int x0 = static_cast<int16_t>(R(0x1c84)), x1 = static_cast<int16_t>(R(0x1c84) >> 16), y = static_cast<int>(R(0x1c90));
+        const int x0 = static_cast<int16_t>(R(0x1c84)), x1 = static_cast<int16_t>(R(0x1c84) >> 16), y = ydst();
         const int lines = static_cast<int>(R(0x1c5c) & 0xffff), w = x1 - x0 + 1;
         if (op == 9) {
-            il_left = static_cast<uint32_t>(w * lines), il_x = 0, il_y = 0, ++loads;
+            il_left = static_cast<uint32_t>(w * lines), il_x = 0, il_y = 0, il_row = y, ++loads;
             if (R(0x1c60) != il_left - 1) fail("ILOAD of %u words, %u pixels", R(0x1c60) + 1, il_left);
             return;
         }
@@ -238,7 +270,7 @@ struct Card {
         const int x0 = static_cast<int16_t>(R(0x1c84)), w = static_cast<int16_t>(R(0x1c84) >> 16) - x0 + 1;
         const bool mono = (R(0x1c00) >> 25 & 15) == 4; // BMONOWF: a bit per pixel, each byte from its highest
         for (uint32_t i = 0; i < (mono ? 32 : 1) && il_left; ++i, --il_left) {
-            put(x0 + static_cast<int>(il_x), static_cast<int>(R(0x1c90)) + static_cast<int>(il_y), !mono ? v : R(v >> (i ^ 7) & 1 ? 0x1c24 : 0x1c20));
+            put(x0 + static_cast<int>(il_x), il_row + static_cast<int>(il_y), !mono ? v : R(v >> (i ^ 7) & 1 ? 0x1c24 : 0x1c20));
             if (++il_x == static_cast<uint32_t>(w)) il_x = 0, ++il_y;
         }
     }
@@ -369,7 +401,10 @@ struct Card {
         const bool atype_z = (dwg & 0x70) == 0x30;
         if (zmode || atype_z || stencil) {
             const uint32_t zn = z24 ? 4 : 2, max = z24 ? 0xffffff : 0xffff;
-            const int64_t at = R(0x1c0c) + (int64_t{y} * R(0x1c8c) + x) * zn;
+            // Storm: ZORG counts from YDSTORG in depth units, in 24 address bits (2164W manual ZORG)
+            if (chip == kStorm && (R(0x1c0c) & 511)) fail("ZORG %x not a multiple of 512", R(0x1c0c));
+            const int64_t at = chip == kStorm ? (R(0x1c0c) + (R(0x1c94) + int64_t{y} * pitch() + x) * zn) & 0xffffff
+                                              : R(0x1c0c) + (int64_t{y} * pitch() + x) * zn;
             const uint32_t old = load(at, zn), old_z = z24 ? old >> 8 : old, old_s = z24 ? old & 255 : 0; // stencil in the low byte
             const uint32_t nz = static_cast<uint32_t>(std::min(std::floor(f.z * (max + 1.0) + 0.5), double(max)));
             if (stencil && !z24) fail("stencil without a stencil buffer");
@@ -394,7 +429,7 @@ struct Card {
         }
 
         const uint32_t n = cpp(), sf = ac & 15, df = ac >> 4 & 15;
-        const uint32_t dv = load(origin() + (int64_t{y} * R(0x1c8c) + x) * n, n);
+        const uint32_t dv = load(origin() + (int64_t{y} * pitch() + x) * n, n);
         const Color d = n == 4 ? unpack(dv) : Color{{(dv >> 11) / 31.0, (dv >> 5 & 63) / 63.0, (dv & 31) / 31.0, 1}};
         Color o;
         for (int k = 0; k < 4; ++k) {
@@ -415,7 +450,8 @@ struct Card {
     void trap_start() { fresh = true; }
     void trapezoid() {
         const uint32_t dwg = R(0x1c00), lines = R(0x1c5c) & 0xffff;
-        int y = static_cast<int32_t>(R(0x1c90)), xl = static_cast<int32_t>(R(0x1ca8)), xr = static_cast<int32_t>(R(0x1cac));
+        int y = ydst(), xl = static_cast<int32_t>(R(0x1ca8)), xr = static_cast<int32_t>(R(0x1cac));
+        if ((dwg & 15) == 6 && !has_tmu) fail("textured trapezoid without a texture unit");
         if (dwg & 0x800) ++fills;
         if (fresh) tx = xl, ty = y, fresh = false;
         const bool still = dwg & 0x1000; // ARZERO
@@ -454,7 +490,7 @@ struct Card {
             step(ar1, ar0, ar2, xl, sgn & 2), step(ar4, ar6, ar5, xr, sgn & 0x20);
         }
         ++triangles;
-        reg[0x1c90 / 4] = static_cast<uint32_t>(y), reg[0x1ca8 / 4] = static_cast<uint32_t>(xl), reg[0x1cac / 4] = static_cast<uint32_t>(xr);
+        set_ydst(y), reg[0x1ca8 / 4] = static_cast<uint32_t>(xl), reg[0x1cac / 4] = static_cast<uint32_t>(xr);
         reg[0x1c64 / 4] = static_cast<uint32_t>(ar1), reg[0x1c70 / 4] = static_cast<uint32_t>(ar4);
     }
 
@@ -617,7 +653,6 @@ struct Display {
     uint8_t pll_regs[3] = {}; // m, n, p as written last
     std::vector<std::string> events;
     std::function<void(const std::string&)> error;
-
     void fail(const std::string& s) { error(s); }
     bool sequencer_runs() const { return seq[0] & 2; }
     bool pll_drives_display() const { // the G200 and G200SE have three sets, clksel 3 takes set C
@@ -744,6 +779,8 @@ struct Display {
         if (off >= bar_bytes || (off + 2 > card.vram.size() && !aliasing)) return;
         memcpy(&card.vram[off % card.vram.size()], &v, 2);
     }
+    uint32_t vr32(size_t off) const { return vr16(off) | uint32_t{vr16(off + 2)} << 16; }
+    void vw32(size_t off, uint32_t v) { vw16(off, static_cast<uint16_t>(v)), vw16(off + 2, static_cast<uint16_t>(v >> 16)); }
     PllOut clock(uint32_t ref_khz = 27050) const { return pll_decode(pll, pll_regs[0], pll_regs[1], pll_regs[2], ref_khz); }
 };
 

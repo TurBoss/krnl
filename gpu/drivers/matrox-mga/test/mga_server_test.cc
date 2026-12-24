@@ -1,6 +1,6 @@
 // Host test of the G200 server chips of the Matrox driver: PLL settings against Linux mgag200 and the chips' VCO ranges,
 // the mode set with its BMC handshake on a model of the display, mode limits, memory size, DDC, scanout and 2D at each
-// depth; the DDC lines of the G200 to G550
+// depth; the DDC lines of the G200 to G550; the memory probe
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -44,6 +44,8 @@ void mga_msleep(abi::IoRing*, uint32_t ms) { g_us += uint64_t{ms} * 1000u; }
 uint64_t mga_now_us() { return ++g_us; }
 uint16_t vr16(volatile void*, size_t off) { return g_disp.vr16(off); }
 void vw16(volatile void*, size_t off, uint16_t v) { g_disp.vw16(off, v); }
+uint32_t vr32(volatile void*, size_t off) { return g_disp.vr32(off); }
+void vw32(volatile void*, size_t off, uint32_t v) { g_disp.vw32(off, v); }
 } // namespace fb::mga
 
 namespace {
@@ -464,6 +466,31 @@ void test_ddc_g400() {
 
 } // namespace
 
+// The memory probe of the other chips: in steps of 2 MiB up to the aperture, with and without repeated memory
+void test_probe_vram() {
+    struct Case {
+        fb::MgaChipset chipset;
+        uint32_t vram, bar;
+    };
+    static constexpr Case kCases[] = {{fb::MgaChipset::kG200, 8u << 20, 16u << 20}, {fb::MgaChipset::kG200, 16u << 20, 16u << 20},
+                                      {fb::MgaChipset::kG400, 32u << 20, 32u << 20}, {fb::MgaChipset::kG400, 16u << 20, 32u << 20},
+                                      {fb::MgaChipset::kStorm1064, 2u << 20, 8u << 20}, {fb::MgaChipset::kStorm1064, 6u << 20, 8u << 20}};
+    for (const Case& c : kCases)
+        for (const bool aliasing : {true, false}) {
+            g_disp = emu::Display{};
+            g_disp.card.vram.assign(c.vram, 0);
+            g_disp.bar_bytes = c.bar, g_disp.aliasing = aliasing;
+            for (size_t i = 0; i < c.vram; i += 4096) g_disp.card.vram[i] = static_cast<uint8_t>(i >> 12);
+            const std::vector<uint8_t> before = g_disp.card.vram;
+            fb::MgaDev& m = fb::g_mga;
+            m = fb::MgaDev{};
+            m.mmio = 0x1000, m.chipset = c.chipset;
+            const size_t got = fb::mga::mga_probe_vram(&m, g_disp.card.vram.data(), c.bar);
+            check(got == c.vram && g_disp.card.vram == before, "memory probe: %u MiB in %u MiB%s: %zu, contents kept %d", c.vram >> 20, c.bar >> 20,
+                  aliasing ? "" : " without aliasing", got, g_disp.card.vram == before);
+        }
+}
+
 int main() {
     test_ddc_g400();
     test_g200_ref();
@@ -474,6 +501,7 @@ int main() {
     test_no_monitor();
     test_bmc_timeout();
     test_limits();
+    test_probe_vram();
     printf("MGA SERVER TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

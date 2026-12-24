@@ -69,13 +69,13 @@ void mga_fill(MgaDev* m, uint32_t off, uint32_t pitch, uint32_t cpp, const pipe:
     const uint32_t org = mga_storm_org(m, off, cpp);
     mga_set_clip(m, 0, 0, r.x + r.w, r.y + r.h, pitch, org);
     mga_set_reg(m, m->last_maccess, kMgaMAccess, mga_maccess(cpp));
-    mga_set_reg(m, m->last_pitch, kMgaPitch, pitch);
+    mga_set_reg(m, m->last_pitch, kMgaPitch, mga_pitch_reg(m, pitch));
     mga_set_reg(m, m->last_dst_off, kMgaDstOrg, off);
     mga_set_reg(m, m->last_dwgctl, kMgaDwgCtl, kDwgTrap | kDwgSolid | kDwgArZero | kDwgSgnZero | kDwgShiftZero | kDwgReplace);
     mga_set_reg(m, m->last_fcol, kMgaFCol, pixel);
     mga_begin(m, planes, org);
     mga_emit(m, kMgaFxBndry, (r.x + r.w) << 16 | r.x);
-    mga_emit(m, kMgaYDstLen | kMgaExec, r.y << 16 | r.h);
+    mga_ydst_len(m, pitch, r.y, r.h);
     mga_end(m, planes, org);
     if (!m->dma_enabled) mga_mb();
 }
@@ -89,7 +89,7 @@ void mga_copy(MgaDev* m, uint32_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy
     mga_warp_suspend(m);
     mga_set_clip(m, 0, 0, dx + w, dy + h, dpitch, org);
     mga_set_reg(m, m->last_maccess, kMgaMAccess, mga_maccess(cpp));
-    mga_set_reg(m, m->last_pitch, kMgaPitch, dpitch);
+    mga_set_reg(m, m->last_pitch, kMgaPitch, mga_pitch_reg(m, dpitch));
     mga_set_reg(m, m->last_src_off, kMgaSrcOrg, src);
     mga_set_reg(m, m->last_dst_off, kMgaDstOrg, dst);
     mga_set_reg(m, m->last_dwgctl, kMgaDwgCtl, kDwgBitBlt | kDwgShiftZero | (back ? 0u : kDwgSgnZero) | kDwgBfCol | kDwgReplace);
@@ -100,11 +100,21 @@ void mga_copy(MgaDev* m, uint32_t dst, uint32_t dpitch, uint32_t dx, uint32_t dy
     mga_emit(m, kMgaAr0, back ? left : right);
     mga_emit(m, kMgaAr3, back ? right : left);
     mga_emit(m, kMgaFxBndry, (dx + w - 1u) << 16 | dx);
-    mga_emit(m, kMgaYDstLen | kMgaExec, (dy + (back ? h - 1u : 0u)) << 16 | h);
+    mga_ydst_len(m, dpitch, dy + (back ? h - 1u : 0u), h);
     mga_end(m, ~0u, org);
     m->tex_stages = 0;
     m->tex_valid_mask = 0u;
     if (!m->dma_enabled) mga_mb();
+}
+
+// PITCH of the Storm: multiples of 32 up to 2048
+static bool storm_pitch_bad(const MgaDev* m, uint32_t pitch) { return mga_is_storm(m) && !mga_pitch_ok(m, pitch); }
+
+// The start of an ILOAD by MMIO, as mga_ydst_len
+static void iload_start(const MgaDev* m, uint32_t pitch, uint32_t y, uint32_t h) {
+    if (!mga_ylin(m, pitch)) return w32(m->mmio, kMgaYDstLen | kMgaExec, y << 16 | (h & 0xFFFFu));
+    w32(m->mmio, kMgaYDst, mga_ydst(m, pitch, static_cast<int32_t>(y)));
+    w32(m->mmio, kMgaLen | kMgaExec, h & 0xFFFFu);
 }
 
 // Hardware ILOAD 32-bit texture upload (avoids slow uncached PCI MMIO VRAM writes for large textures).
@@ -130,7 +140,7 @@ bool mga_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint3
     w32(mmio, kMgaYTop, org);
     w32(mmio, kMgaYBot, (tex_h - 1u) * tex_w + org);
     w32(mmio, kMgaMAccess, 0x00000002u); // PW32
-    w32(mmio, kMgaPitch, tex_w);
+    w32(mmio, kMgaPitch, mga_pitch_reg(m, tex_w));
     w32(mmio, kMgaDstOrg, tex_vram_off);
     w32(mmio, kMgaYDstOrg, org);
     w32(mmio, kMgaPlnWt, 0xFFFFFFFFu);
@@ -139,7 +149,7 @@ bool mga_hw_upload_tex(FbDev* self, uint32_t tex_vram_off, uint32_t tex_w, uint3
     w32(mmio, kMgaFxBndry, ((x + w - 1u) << 16) | (x & 0xFFFFu));
     w32(mmio, kMgaAr0, w * h - 1u);
     w32(mmio, kMgaAr3, 0u);
-    w32(mmio, kMgaYDstLen | kMgaExec, (y << 16) | (h & 0xFFFFu));
+    iload_start(m, tex_w, y, h);
 
     const size_t total = static_cast<size_t>(w) * static_cast<size_t>(h);
     uint32_t avail = 0u;
@@ -191,7 +201,7 @@ bool mga_hw_fill_rect(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                       uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t rgb) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     if (w == 0 || h == 0) return true;
-    if (pitch_px == 0 || pitch_px > 4096u || x > pitch_px || w > pitch_px - x || y > 4095u || h > 4095u - y) {
+    if (pitch_px == 0 || pitch_px > 4096u || x > pitch_px || w > pitch_px - x || y > 4095u || h > 4095u - y || storm_pitch_bad(m, pitch_px)) {
         return false;
     }
     const uint32_t cpp = self->bpp / 8u;
@@ -207,7 +217,7 @@ bool mga_hw_blit_2d(FbDev* self, uint32_t dst_vram_off, uint32_t src_vram_off, u
                     uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     if (w == 0 || h == 0) return true;
-    if (pitch_px == 0 || pitch_px > 4096u ||
+    if (pitch_px == 0 || pitch_px > 4096u || storm_pitch_bad(m, pitch_px) ||
         dx > pitch_px || w > pitch_px - dx || sx > pitch_px || w > pitch_px - sx ||
         dy > 4095u || h > 4095u - dy || sy > 4095u || h > 4095u - sy) {
         return false;
@@ -227,7 +237,7 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
                           uint32_t fg_rgb, uint32_t bg_rgb,
                           const uint8_t* bits, size_t bits_len) {
     auto* m = reinterpret_cast<MgaDev*>(self);
-    if (!bits || w == 0 || h == 0 || (w & 7u) != 0u || pitch_px == 0 || pitch_px > 4096u) return false;
+    if (!bits || w == 0 || h == 0 || (w & 7u) != 0u || pitch_px == 0 || pitch_px > 4096u || storm_pitch_bad(m, pitch_px)) return false;
     if (x > m->base.width || w > m->base.width - x || y > m->base.height || h > m->base.height - y) return false;
     const uint32_t cpp = self->bpp / 8u;
     if (static_cast<uint64_t>(dst_vram_off) + static_cast<uint64_t>(y + h) * pitch_px * cpp > m->base.vram_bytes) {
@@ -291,7 +301,7 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     // Hardware 1-bpp monochrome expansion via ILOAD (32x less PCI bus traffic than 32-bpp writes).
     mga_fifo(mmio, 11);
     w32(mmio, kMgaMAccess, mga_maccess(cpp));
-    w32(mmio, kMgaPitch, pitch_px);
+    w32(mmio, kMgaPitch, mga_pitch_reg(m, pitch_px));
     w32(mmio, kMgaDstOrg, dst_vram_off);
     w32(mmio, kMgaYDstOrg, org);
     w32(mmio, kMgaDwgCtl, kDwgILoad | kDwgSgnZero | kDwgShiftZero |
@@ -301,7 +311,7 @@ bool mga_hw_blit_mono1bpp(FbDev* self, uint32_t dst_vram_off, uint32_t pitch_px,
     w32(mmio, kMgaFxBndry, ((x + w - 1u) << 16) | (x & 0xFFFFu));
     w32(mmio, kMgaAr0, h * w - 1u);
     w32(mmio, kMgaAr3, 0u);
-    w32(mmio, kMgaYDstLen | kMgaExec, (y << 16) | (h & 0xFFFFu));
+    iload_start(m, pitch_px, y, h);
 
     uint32_t avail = 0;
     auto push_iload = [&](uint32_t word) {

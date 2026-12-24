@@ -181,7 +181,7 @@ bool mga_warp_hw_init(MgaDev* m) {
 // --- PipeLevel::kFixed: triangles of the shared T&L layer, clears, textures and blits of the pipe commands ---
 
 // Pixel (0, 0) of a surface and its pitch in pixels
-bool mga_surface(const pipe::Surface& s, uint32_t& off, uint32_t& pitch) {
+bool mga_surface(const MgaDev* m, const pipe::Surface& s, uint32_t& off, uint32_t& pitch) {
     const uint32_t cpp = pipe::fmt_info(s.fmt).bytes;
     if (s.pitch) {
         off = static_cast<uint32_t>(s.mem.vram), pitch = s.pitch / cpp;
@@ -190,7 +190,7 @@ bool mga_surface(const pipe::Surface& s, uint32_t& off, uint32_t& pitch) {
         t.target = s.target, t.fmt = s.fmt, t.width = s.tex_width, t.height = s.tex_height, t.levels = s.levels;
         off = static_cast<uint32_t>(s.mem.vram) + s.layer * face_size(t) + level_offset(t, s.level), pitch = level_pitch(t, s.level);
     }
-    return pitch && !(pitch & 31u) && pitch < 4096u && s.height < 4096u;
+    return mga_pitch_ok(m, pitch) && s.height < 4096u;
 }
 
 bool mga_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
@@ -199,7 +199,7 @@ bool mga_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     uint32_t off, pitch;
     pipe::Rect r;
     if (const pipe::Surface& s = st.color[0]; (c.mask & abi::kPipeClearColor) && st.ncolor && s.valid()) {
-        if (!mga_surface(s, off, pitch)) return pipe_decline(*self, "clear: colour pitch", s.width);
+        if (!mga_surface(m, s, off, pitch)) return pipe_decline(*self, "clear: colour pitch", s.width);
         const uint32_t cpp = pipe::fmt_info(s.fmt).bytes, v = pack_constant(c.color);
         uint32_t px = v;
         if (cpp == 2) {
@@ -209,7 +209,7 @@ bool mga_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
         if (clip_rect(st, s.width, s.height, r)) mga_fill(m, off, pitch, cpp, r, px, plane_mask(s.fmt, all ? 15u : st.blend[0].color_mask));
     }
     if (const pipe::Surface& s = st.zs; (c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil)) && s.valid()) {
-        if (!mga_surface(s, off, pitch)) return pipe_decline(*self, "clear: depth pitch", s.width);
+        if (!mga_surface(m, s, off, pitch)) return pipe_decline(*self, "clear: depth pitch", s.width);
         const bool z = (c.mask & abi::kPipeClearDepth) && (all || st.ds.depth_write), z16 = s.fmt == PipeFmt::kZ16Unorm;
         const double d = static_cast<double>(fm::clamp(c.depth, 0.0f, 1.0f));
         const uint32_t sten = !z16 && (c.mask & abi::kPipeClearStencil) ? (all ? 255u : st.ds.front.writemask) : 0u;
@@ -228,8 +228,8 @@ bool mga_prepare_uncached(MgaDev* m, const pipe::State& st, const tnl::Batch& b,
     const bool has_color = st.ncolor && color.valid();
     uint32_t zpitch = 0;
     failed = true;
-    if (has_color && !mga_surface(color, d.dst, d.pitch)) return pipe_decline(*dev, "draw: colour pitch", color.width);
-    if (zs.valid() && !mga_surface(zs, d.z, zpitch)) return pipe_decline(*dev, "draw: depth pitch", zs.width);
+    if (has_color && !mga_surface(m, color, d.dst, d.pitch)) return pipe_decline(*dev, "draw: colour pitch", color.width);
+    if (zs.valid() && !mga_surface(m, zs, d.z, zpitch)) return pipe_decline(*dev, "draw: depth pitch", zs.width);
     if (has_color && zs.valid() && zpitch != d.pitch) return pipe_decline(*dev, "draw: depth pitch differs from colour", zpitch);
     if (!has_color && !zs.valid()) return pipe_decline(*dev, "draw: no target");
     failed = false;
@@ -245,8 +245,13 @@ bool mga_prepare_uncached(MgaDev* m, const pipe::State& st, const tnl::Batch& b,
     if (has_color) d.planes = plane_mask(color.fmt, st.blend[0].color_mask);
     d.use_z = zs.valid(), d.zscale = z24 ? 16777215.0f / 16777216.0f : 65535.0f / 65536.0f;
     d.maccess = (pipe::fmt_info(has_color ? color.fmt : zs.fmt).bytes == 2 ? 1u : 2u) | (z24 ? kMgaMaZWidth24 : 0u);
+    if (mga_is_storm(m) && d.use_z) { // ZORG counts from YDSTORG in units of the depth (2164W manual ZORG)
+        d.z = (d.z - mga_storm_org(m, d.dst, d.maccess & 2u ? 4u : 2u) * 2u) & 0xFFFFFFu;
+        if (d.z & 511u) return failed = true, pipe_decline(*dev, "draw: depth offset", d.z);
+    }
 
     uint32_t units = tnl::tex_units(st);
+    if (units && !mga_has_tmu(m)) note(dev, "textures"), units = 0;
     for (uint32_t n = units; n; n &= n - 1) {
         const auto u = static_cast<uint32_t>(__builtin_ctz(n));
         const pipe::Texture& t = st.tex[1][u].tex;
@@ -311,7 +316,7 @@ void mga_draw_state(MgaDev* m, const MgaDraw& d) {
         mga_set_reg(m, m->last_stencil, kMgaStencil, d.stencil);
         mga_set_reg(m, m->last_stencilctl, kMgaStencilCtl, d.stencilctl);
     }
-    mga_set_reg(m, m->last_pitch, kMgaPitch, d.pitch);
+    mga_set_reg(m, m->last_pitch, kMgaPitch, mga_pitch_reg(m, d.pitch));
     mga_set_reg(m, m->last_src_off, kMgaSrcOrg, d.dst);
     mga_set_reg(m, m->last_dst_off, kMgaDstOrg, d.dst);
     mga_set_reg(m, m->last_fcol, kMgaFCol, d.c.fcol);
@@ -572,7 +577,7 @@ void mga_trapezoids(MgaDev* m, const MgaDraw& d, const tnl::Batch& b, uint32_t f
     }
     const MgaEdge e02 = make_edge(c[0].x, c[0].y, c[2].x, c[2].y), e01 = make_edge(c[0].x, c[0].y, c[1].x, c[1].y),
                   e12 = make_edge(c[1].x, c[1].y, c[2].x, c[2].y);
-    mga_emit(m, kMgaYDst, static_cast<uint32_t>(c[0].y));
+    mga_emit(m, kMgaYDst, mga_ydst(m, d.pitch, c[0].y));
     if (cross > 0) {
         emit_left_edge(m, e02);
         if (dy1) emit_right_edge(m, e01), emit_trap_run(m, e02, e01, dy1);
@@ -988,7 +993,7 @@ bool mga_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, c
                    abi::PipeFilter filter, bool mirror_x, bool mirror_y) {
     auto* m = reinterpret_cast<MgaDev*>(self);
     uint32_t dst, dpitch, src, spitch;
-    if (!mga_surface(ds, dst, dpitch) || !mga_surface(ss, src, spitch)) return pipe_decline(*self, "blit: pitch");
+    if (!mga_surface(m, ds, dst, dpitch) || !mga_surface(m, ss, src, spitch)) return pipe_decline(*self, "blit: pitch");
     if (!mirror_x && ds.fmt == ss.fmt && dr.w == sr.w && dr.h == sr.h) {
         if (mirror_y && dst == src) return pipe_decline(*self, "blit: mirrored in place");
         mga_copy(m, dst, dpitch, dr.x, dr.y, src, spitch, sr.x, sr.y, sr.w, sr.h, pipe::fmt_info(ds.fmt).bytes, mirror_y);
@@ -996,7 +1001,7 @@ bool mga_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, c
     }
     const bool dst_ok = ds.fmt == PipeFmt::kB8G8R8A8Unorm || ds.fmt == PipeFmt::kB5G6R5Unorm;
     const bool src_pow2 = spitch >= 32u && spitch <= 2048u && !(spitch & (spitch - 1u)) && ss.height <= 2048u;
-    if (!dst_ok || !sampled_fmt(ss.fmt) || !src_pow2 || dst == src || (src & 31u))
+    if (!dst_ok || !sampled_fmt(ss.fmt) || !src_pow2 || dst == src || (src & 31u) || !mga_has_tmu(m))
         return pipe_decline(*self, "blit: scaled, mirrored or converting");
     uint32_t th = 8u;
     while (th < ss.height) th <<= 1u;
@@ -1067,21 +1072,22 @@ void mga_pipe_caps(FbDev* self, abi::PipeCaps& c) {
     const auto* m = reinterpret_cast<const MgaDev*>(self);
     const bool g400 = mga_is_g400(m);
     c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed), c.features = abi::kPipeFeatHw | (g400 ? abi::kPipeFeatTexCube : 0u);
-    c.max_tex_size = 2048, c.max_fs_units = mga_dual(m) ? 2 : 1, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
+    const bool tmu = mga_has_tmu(m);
+    c.max_tex_size = tmu ? 2048 : 0, c.max_fs_units = !tmu ? 0 : mga_dual(m) ? 2 : 1, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
     c.max_point_size = c.max_line_width = fm::bits(64.0f);
     auto bit = [](auto e) { return 1u << static_cast<uint32_t>(e); };
-    c.env_ops = bit(PipeEnvOp::kReplace) | bit(PipeEnvOp::kModulate) | bit(PipeEnvOp::kInterpolate);
+    c.env_ops = !tmu ? 0u : bit(PipeEnvOp::kReplace) | bit(PipeEnvOp::kModulate) | bit(PipeEnvOp::kInterpolate);
     if (g400) c.env_ops |= bit(PipeEnvOp::kAdd) | bit(PipeEnvOp::kAddSigned) | bit(PipeEnvOp::kSubtract) | (mga_dual(m) ? bit(PipeEnvOp::kBump) : 0u);
     c.blend_src = 0x43f3, c.blend_dst = 0x3cf; // the factors alphactrl() has
     c.blend_eqs = bit(abi::PipeBlendEq::kAdd), c.stencil_ops = mga_dual(m) ? 0xffu : 0u;
-    c.tex_wraps = bit(abi::PipeWrap::kRepeat) | bit(abi::PipeWrap::kClampToEdge) | bit(abi::PipeWrap::kClamp);
+    c.tex_wraps = !tmu ? 0u : bit(abi::PipeWrap::kRepeat) | bit(abi::PipeWrap::kClampToEdge) | bit(abi::PipeWrap::kClamp);
     c.fixed_flags = abi::kPipeFixedLogicOp | abi::kPipeFixedColorMask;
     c.target_align = 32; // PITCH
 }
 
 uint32_t mga_pipe_fmt_caps(FbDev* self, PipeFmt f) {
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u; // the CPU reads vertices
-    if (sampled_fmt(f)) c |= abi::kFmtCapFilter;
+    if (sampled_fmt(f) && mga_has_tmu(reinterpret_cast<const MgaDev*>(self))) c |= abi::kFmtCapFilter;
     if (f == PipeFmt::kB8G8R8A8Unorm || f == PipeFmt::kB5G6R5Unorm) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     return mga_depth_fmt(reinterpret_cast<const MgaDev*>(self), f) ? c | abi::kFmtCapRender : c;
 }
@@ -1169,32 +1175,6 @@ bool mga_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
     w8(m->mmio, kMgaCurPosYH, static_cast<uint8_t>((py >> 8) & 0x0F));
     w_dac(m->mmio, kDacXCurCtrl, visible ? 0x03u : 0x00u);
     return true;
-}
-
-size_t mga_probe_vram_bytes(abi::IoRing& ring, volatile uint32_t* fb, size_t max_bytes) {
-    if (!fb || max_bytes <= 2u * 1024u * 1024u) return max_bytes;
-    constexpr uint32_t kPat0 = 0xA55A5678u;
-    constexpr uint32_t kPatP = 0x55AA1234u;
-    size_t detected = 2u * 1024u * 1024u;
-    for (size_t probe = 2u * 1024u * 1024u; probe < max_bytes; probe <<= 1) {
-        const size_t idx = probe >> 2;
-        const uint32_t orig0 = fb[0];
-        const uint32_t origP = fb[idx];
-        fb[0] = kPat0;
-        fb[idx] = kPatP;
-        mga_mb();
-        const uint32_t v0 = fb[0];
-        const uint32_t vP = fb[idx];
-        fb[idx] = origP;
-        fb[0] = orig0;
-        mga_mb();
-        if (vP != kPatP || v0 != kPat0) {
-            usr::KlogLine(ring).s("[mga] vram probe stopped at ").u(probe >> 20).s(" MiB (v0=0x").x(v0).s(" vP=0x").x(vP).s(")");
-            return probe;
-        }
-        detected = probe << 1;
-    }
-    return (detected < max_bytes) ? detected : max_bytes;
 }
 
 } // namespace fb::mga

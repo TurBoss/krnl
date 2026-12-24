@@ -48,6 +48,7 @@ constexpr uintptr_t kMgaCxBndry     = 0x1C80; // Clipping X Boundary
 constexpr uintptr_t kMgaFxBndry     = 0x1C84; // Fill X Boundary
 constexpr uintptr_t kMgaYDstLen     = 0x1C88; // Y Destination & Length
 constexpr uintptr_t kMgaPitch       = 0x1C8C; // Destination Pitch (in pixels)
+constexpr uint32_t  kMgaPitchYLin   = 0x8000u; // Storm: YDST holds a linear address
 constexpr uintptr_t kMgaYDst        = 0x1C90; // Y Destination start (trapezoid)
 constexpr uintptr_t kMgaYDstOrg     = 0x1C94; // Y Destination Origin (legacy)
 constexpr uintptr_t kMgaYTop        = 0x1C98; // Clipping Y Top
@@ -136,6 +137,23 @@ enum class MgaChipset : uint8_t {
     kG200      = 2, // Millennium G200 (1 TMU, G200 WARP)
     kG400      = 3, // Millennium G400 / G450 (2 TMUs, G400 WARP)
     kG550      = 4, // Millennium G550 (2 TMUs, G400 WARP)
+    kStorm2064 = 5, // Millennium 2064W (no texture unit)
+};
+
+// What differs between the PCI chips of the native path (driver.cc kMgaChips)
+constexpr uint8_t kMgaTvp3026  = 1u << 0; // external TI TVP3026 RAMDAC
+constexpr uint8_t kMgaRegsBar0 = 1u << 1; // registers in BAR 0, the frame buffer in BAR 1
+constexpr uint8_t kMgaNoDma    = 1u << 2; // registers by MMIO only
+constexpr uint8_t kMgaIdleFix  = 1u << 3; // MACCESS written 8 times before an idle wait (Win9x HAL)
+constexpr uint8_t kMgaNoTmu    = 1u << 4; // no texture unit
+struct MgaChip {
+    uint16_t device;
+    MgaChipset chipset;
+    const char* name;
+    uint8_t flags;
+    const uint16_t* pitches; // Storm: those the engine linearizes, 0-terminated
+    uint32_t max_vram;
+    uint32_t max_pixclk;     // kHz, TVP3026 boards
 };
 
 // VGA / CRTC / CRTCEXT / RAMDAC registers (MMIO mapped inside BAR1)
@@ -293,6 +311,7 @@ struct MgaDev {
     bool       irq_claimed = false;
     bool       is_g450_dac = false;
     MgaChipset chipset = MgaChipset::kG400;
+    const MgaChip* info = nullptr;
     uint32_t  scanout_vram_off = 0;
     bool      flip_pending = false; // the last buffer shown may still be on the screen
     // G400/G450/G550 DualHead CRTC2 state
@@ -378,6 +397,10 @@ struct MgaDev {
     uint32_t  srv_rev = 0u;       // G200SE unique revision
     uint32_t  max_h = 2048u, max_v = 2048u, max_bw = 0u;
     bool      no_startadd = false; // the display only starts at offset 0
+    // TVP3026 boards
+    bool      interleave = false;  // 64-bit memory bus: more than 2 MiB
+    uint8_t   tvp_rev = 0;
+    uint32_t  mclk_khz = 0;
     modes::EdidInfo edid;
     modes::ModeTiming mode;
 };
@@ -498,7 +521,7 @@ void mga_emit_warp_pipe(MgaDev* m, uint32_t pipe);
 bool mga_install_warp(MgaDev* m, const uint8_t* fw, size_t len);
 bool mga_load_warp_fw(abi::IoRing& ring, MgaDev* m);
 bool mga_warp_hw_init(MgaDev* m);
-bool mga_surface(const pipe::Surface& s, uint32_t& off, uint32_t& pitch);
+bool mga_surface(const MgaDev* m, const pipe::Surface& s, uint32_t& off, uint32_t& pitch);
 bool mga_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c);
 bool mga_prepare_uncached(MgaDev* m, const pipe::State& st, const tnl::Batch& b, bool warp, MgaDraw& d, bool& failed);
 bool mga_prepare(MgaDev* m, const pipe::State& st, const tnl::Batch& b, bool warp, MgaDraw& d, bool& failed);
@@ -537,7 +560,9 @@ uint32_t mga_pipe_fmt_caps(FbDev* self, PipeFmt f);
 void mga_init_pipe(FbDev& b);
 bool mga_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y);
 bool mga_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible);
-size_t mga_probe_vram_bytes(abi::IoRing& ring, volatile uint32_t* fb, size_t max_bytes);
+size_t mga_probe_vram(MgaDev* m, volatile void* fb, size_t max_bytes);
+const MgaChip* mga_chip(uint16_t device);
+void mga_idle_fix(MgaDev* m);
 void mga_dma_begin(MgaDev* m);
 int32_t mga_dma_keep(MgaDev* m, bool keep);
 void mga_take_over(MgaDev* m);
@@ -559,7 +584,24 @@ inline uint8_t mga_dmareg(uintptr_t reg) {
 }
 
 inline bool mga_is_storm(const MgaDev* m) {
-    return m->chipset == MgaChipset::kStorm1064 || m->chipset == MgaChipset::kStorm2164;
+    return m->chipset == MgaChipset::kStorm1064 || m->chipset == MgaChipset::kStorm2164 || m->chipset == MgaChipset::kStorm2064;
+}
+inline bool mga_flag(const MgaDev* m, uint8_t f) { return m->info && (m->info->flags & f); }
+inline bool mga_has_tmu(const MgaDev* m) { return !mga_flag(m, kMgaNoTmu); }
+
+// Storm: pitches the engine does not linearize take linear y addresses (2164W manual PITCH, YDST)
+inline bool mga_ylin(const MgaDev* m, uint32_t pitch) {
+    if (!mga_is_storm(m)) return false;
+    for (const uint16_t* p = m->info ? m->info->pitches : nullptr; p && *p; ++p)
+        if (*p == pitch) return false;
+    return true;
+}
+inline uint32_t mga_pitch_reg(const MgaDev* m, uint32_t pitch) { return mga_ylin(m, pitch) ? pitch | kMgaPitchYLin : pitch; }
+inline bool mga_pitch_ok(const MgaDev* m, uint32_t pitch) { return pitch && !(pitch & 31u) && pitch <= (mga_is_storm(m) ? 2048u : 4095u); }
+// YDST of row y: linear (y * pitch) >> 5 with sellin, the low bits of y, for dithering and patterns
+inline uint32_t mga_ydst(const MgaDev* m, uint32_t pitch, int32_t y) {
+    if (!mga_ylin(m, pitch)) return static_cast<uint32_t>(y);
+    return (static_cast<uint32_t>(y * static_cast<int32_t>(pitch) >> 5) & 0x7FFFFFu) | (static_cast<uint32_t>(y) & 7u) << 29;
 }
 inline bool mga_is_g200(const MgaDev* m) { return m->chipset == MgaChipset::kG200; }
 inline bool mga_is_g400(const MgaDev* m) {
@@ -632,6 +674,13 @@ inline void mga_set_reg(MgaDev* m, uint32_t& cached, uintptr_t reg, uint32_t val
     if (cached == val) return;
     cached = val;
     mga_emit(m, reg, val);
+}
+
+// Starts a draw of len rows from row y; YDSTLEN has no room for a linear y
+inline void mga_ydst_len(MgaDev* m, uint32_t pitch, uint32_t y, uint32_t len) {
+    if (!mga_ylin(m, pitch)) return mga_emit(m, kMgaYDstLen | kMgaExec, y << 16 | len);
+    mga_emit(m, kMgaYDst, mga_ydst(m, pitch, static_cast<int32_t>(y)));
+    mga_emit(m, kMgaLen | kMgaExec, len);
 }
 
 // --- Hardware 2D Acceleration Engine ---

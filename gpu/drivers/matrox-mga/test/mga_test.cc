@@ -38,6 +38,8 @@ void mga_msleep(abi::IoRing*, uint32_t) {}
 uint64_t mga_now_us() { return 0; }
 uint16_t vr16(volatile void*, size_t) { return 0; }
 void vw16(volatile void*, size_t, uint16_t) {}
+uint32_t vr32(volatile void* fb, size_t off) { return *reinterpret_cast<volatile uint32_t*>(static_cast<volatile uint8_t*>(fb) + off); }
+void vw32(volatile void* fb, size_t off, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(static_cast<volatile uint8_t*>(fb) + off) = v; }
 } // namespace fb::mga
 
 namespace {
@@ -48,8 +50,8 @@ using abi::PipeEnvOperand;
 using abi::PipeEnvSrc;
 using fb::g_mga;
 
-enum CardKind { kG400, kG200, kTrapDma, kTrapMmio, kStorm };
-const char* const kName[] = {"G400", "G200", "G200 trapezoids, DMA", "G200 trapezoids, MMIO", "Storm trapezoids"};
+enum CardKind { kG400, kG200, kTrapDma, kTrapMmio, kStorm, kMill };
+const char* const kName[] = {"G400", "G200", "G200 trapezoids, DMA", "G200 trapezoids, MMIO", "Storm trapezoids", "2064W, no texture unit"};
 
 std::set<std::string> g_notes;
 void on_missing(const fb::FbDev*, const char* mode) { g_notes.insert(mode); }
@@ -60,7 +62,8 @@ alignas(4096) uint8_t g_dma[kDmaBytes];
 void open_card(CardKind k) {
     g_emu.run();
     g_emu = emu::Card{};
-    g_emu.chip = k == kG400 ? emu::Card::kG400 : k == kStorm ? emu::Card::kStorm : emu::Card::kG200;
+    const bool storm = k == kStorm || k == kMill;
+    g_emu.chip = k == kG400 ? emu::Card::kG400 : storm ? emu::Card::kStorm : emu::Card::kG200;
     g_emu.tw_add = k == kG400 ? 11 : k == kG200 ? 28 : 4;
     g_emu.vram.assign(16u << 20, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
     g_emu.dma = g_dma, g_emu.dma_pa = 0x01000000, g_emu.dma_bytes = kDmaBytes;
@@ -68,11 +71,16 @@ void open_card(CardKind k) {
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
     fb::MgaDev& m = g_mga;
     m = fb::MgaDev{};
-    m.mmio = 0x1000, m.chipset = k == kG400 ? fb::MgaChipset::kG400 : k == kStorm ? fb::MgaChipset::kStorm1064 : fb::MgaChipset::kG200;
+    m.mmio = 0x1000, m.chipset = k == kG400 ? fb::MgaChipset::kG400 : storm ? fb::MgaChipset::kStorm1064 : fb::MgaChipset::kG200;
+    if (storm) { // the chip table: pitches the engine linearizes, the texture unit
+        m.info = fb::mga::mga_chip(k == kMill ? abi::kPciDevMatrox2064W : abi::kPciDevMatrox1064SG), m.chipset = m.info->chipset;
+        for (const uint16_t* p = m.info->pitches; *p; ++p) g_emu.lin_pitches.push_back(*p);
+        g_emu.has_tmu = !(m.info->flags & fb::mga::kMgaNoTmu);
+    }
     m.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), m.base.vram_bytes = g_emu.vram.size();
     m.base.width = kW, m.base.height = kH, m.base.pitch = kW * 4, m.cur_pitch_px = kW;
     m.base.mode_missing = on_missing, m.base.hw_wait_idle = fb::mga_wait_idle; // as the probe: gpu-srv waits before software draws
-    m.dma_va = reinterpret_cast<uintptr_t>(g_dma), m.dma_pa = g_emu.dma_pa, m.dma_enabled = k != kTrapMmio;
+    m.dma_va = reinterpret_cast<uintptr_t>(g_dma), m.dma_pa = g_emu.dma_pa, m.dma_enabled = k != kTrapMmio && k != kMill;
     // the smallest layout, to see the buffers start again
     m.prim_bytes = 16384, m.warp_ucode_off = 16384, m.vtx_off = 24576, m.vtx_bytes = 40960;
     if (m.dma_enabled) fb::mga_dma_begin(&m);
@@ -434,7 +442,9 @@ void test_2d(CardKind kind, uint32_t rounds) {
     fb::FbDev* d = &g_mga.base;
     std::vector<uint8_t> want = g_emu.vram;
     for (uint32_t round = 0; round < rounds; ++round) {
-        const uint32_t op = rnd(4), pitch = 32 * (2 + rnd(9)), at = 32 * (1 + rnd(100000)), from = one_in(2) ? at : 32 * (1 + rnd(100000));
+        // listed pitches the Storm engine linearizes itself, the others through linear y
+        const uint32_t lp = g_emu.lin_pitches.empty() ? 512u * (1 + rnd(4)) : g_emu.lin_pitches[rnd(static_cast<uint32_t>(g_emu.lin_pitches.size()))];
+        const uint32_t op = rnd(4), pitch = one_in(2) ? lp : 32 * (2 + rnd(9)), at = 32 * (1 + rnd(100000)), from = one_in(2) ? at : 32 * (1 + rnd(100000));
         const uint32_t w = op == 2 ? 8 * (1 + rnd(pitch / 8 - 1)) : 4 + rnd(pitch - 4), h = 4 + rnd(150), c = rnd(0x1000000), c2 = rnd(0x1000000);
         const uint32_t x = rnd(pitch - w + 1), y = rnd(50), sx = rnd(pitch - w + 1), sy = rnd(50);
         auto row = [&](std::vector<uint8_t>& v, uint32_t base, uint32_t l) { return &v[base + l * pitch * 4]; };
@@ -518,7 +528,7 @@ void test_pictures(CardKind kind, uint32_t rounds) {
             st->blend[0].color_mask = 15, st->ds.front.writemask = 255, st->scissor_en = false;
         }
 
-        const uint32_t units = one_in(4) ? 0 : g400 ? 1 + rnd(3) : 1;
+        const uint32_t units = !g_emu.has_tmu ? (one_in(8) ? 1u : 0u) : one_in(4) ? 0 : g400 ? 1 + rnd(3) : 1; // without texture unit mostly untextured
         double scale = 1;
         for (uint32_t tries = 0;; ++tries) { // mostly environments this chip has; the others are in test_env
             scale = 1;
@@ -747,7 +757,7 @@ int main(int argc, char** argv) {
     test_small_submissions();
     test_env(20);
     test_pattern();
-    for (const CardKind k : {kG400, kG200, kTrapDma, kTrapMmio, kStorm}) test_2d(k, rounds), test_pictures(k, rounds);
+    for (const CardKind k : {kG400, kG200, kTrapDma, kTrapMmio, kStorm, kMill}) test_2d(k, rounds), test_pictures(k, rounds);
     g_emu.run();
     printf("MGA TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);

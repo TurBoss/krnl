@@ -20,5 +20,7 @@ void mga_msleep(abi::IoRing* ring, uint32_t ms);
 uint64_t mga_now_us();
 uint16_t vr16(volatile void* fb, size_t off);
 void vw16(volatile void* fb, size_t off, uint16_t v);
+uint32_t vr32(volatile void* fb, size_t off);
+void vw32(volatile void* fb, size_t off, uint32_t v);
 
 } // namespace fb::mga
