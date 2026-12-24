@@ -107,7 +107,7 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     const uint64_t key = fk.state;
     const uint32_t af = (key >> kFfAlphaShift) & 7u;
     const uint32_t fm = (key >> kFfFogShift) & 3u;
-    const bool lit = ((key >> 13) & 1u) != 0u;
+    const bool lit = (key & kFfLighting) != 0u;
     const uint32_t lm = (key >> 14) & 0xFFu;
     const bool cm = ((key >> 22) & 1u) != 0u;
     const bool nrm = ((key >> 23) & 1u) != 0u;

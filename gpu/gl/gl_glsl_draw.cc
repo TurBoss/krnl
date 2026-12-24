@@ -59,7 +59,7 @@ FfKey arb_ff_key(const ArbProg* vp, const ArbProg* fp) {
     for (uint32_t u = 0; u < kMaxTexCoords; ++u) k.gen[u] = io >> u & 1u ? ff_gen_codes(g.tex_units[u]) : 0u;
     k.state &= ~(uint64_t{7} << 8 | uint64_t{3} << 11); // alpha test and fog belong to the fragment program
     if (io & kFfIoFog) k.state |= uint64_t{1} << 11;
-    if ((io & kFfIoSecondary) && !(k.state >> 13 & 1u)) k.state |= kFfColorSum;
+    if ((io & kFfIoSecondary) && !(k.state & kFfLighting)) k.state |= kFfColorSum;
     k.io = io;
     return k;
 }

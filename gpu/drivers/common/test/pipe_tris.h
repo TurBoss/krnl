@@ -1,6 +1,8 @@
 // Fixed-function rig scenes on a programmable driver: the draw_tris gpusrv::pipe_fixed_tris calls goes through the
 // driver's pipe_shader_create/pipe_draw with the program libGL generates (build_ff_sources) for the state, as GL 1.x on
-// the GPU; soft_card.h's GLSL for states libGL has no program for (more than its kFfPipeUnits texture units)
+// the GPU; soft_card.h's GLSL for states libGL has no program for (more than its kFfPipeUnits texture units).
+// Not covered here, as vertices come after tnl: ff_state_key from GL state and libGL's lighting and texgen vertex
+// code; gl_glsl_test covers them on the libGL side
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 

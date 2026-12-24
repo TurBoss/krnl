@@ -2183,7 +2183,7 @@ FfKey ff_state_key(uint32_t pix, uint32_t pvm) {
     const uint32_t sum = g.color_sum_en ? 1u : 0u;
     for (uint32_t u = 0; u < kFfPipeUnits; ++u)
         if (k.unit[u].mode) k.gen[u] = ff_gen_codes(g.tex_units[u]);
-    k.state = (af << kFfAlphaShift) | (fm << kFfFogShift) | (lit << 13) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum ? kFfColorSum : 0u) | (clip << 25) |
+    k.state = (af << kFfAlphaShift) | (fm << kFfFogShift) | (lit ? kFfLighting : 0u) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum ? kFfColorSum : 0u) | (clip << 25) |
               uint64_t{sum} << 31 | lmodel << 32 | uint64_t{S()->points && point_attenuated(g)} << 44 |
               (g.fog_coord_src == GL_FOG_COORD ? kFfFogCoord : 0u) | noclamp;
     return k;
