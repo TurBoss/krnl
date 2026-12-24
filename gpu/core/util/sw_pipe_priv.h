@@ -188,6 +188,7 @@ struct Frags {
 struct Setup {
     float z0, dz1, dz2, q0, q1, q2;
     float b1x, b1y, b2x, b2y; // barycentric steps of a pixel
+    bool zclamp;              // offset depth, clamped to [0, 1] (GL 4.6 section 14.6.5)
 };
 
 // Viewport transform, guard band planes in NDC and render areas of one viewport index

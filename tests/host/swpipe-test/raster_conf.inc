@@ -135,9 +135,34 @@ static void test_line_batch_interp() {
     }
 }
 
+// Fragment depth is clamped to [0, 1] after the polygon offset is added, also for a floating-point depth buffer (GL 4.6
+// section 14.6.5), and gl_FragCoord.z is that depth (section 15.2.2)
+static void test_offset_depth_clamp() {
+    for (PipeFmt zf : {PipeFmt::kZ16Unorm, PipeFmt::kZ32Float}) {
+        for (float units : {1e8f, -1e8f}) {
+            Scene sc(16, 16, PipeFmt::kR32G32B32A32Float, zf);
+            sc.shaders(vs_pass(0), fs_custom([](Module& m) {
+                const uint32_t fc = m.input(Sem::kFragCoord), o = m.output(Sem::kColor, 0);
+                m.emit(Op::kMov, odst(o), isrc(fc, swz_rep(2)));
+            }));
+            sc.verts({-1, -1, 0.8f, 1, 3, -1, 0.8f, 1, -1, 3, 0.8f, 1}, 1); // window depth 0.9
+            sc.st.ds.depth_test = true, sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kAlways;
+            sc.st.rs.flags |= abi::kPipeRsOffsetFill, sc.st.rs.offset_units = units;
+            sc.clear(0, 0, 0, 0, 0.5f);
+            sc.draw(abi::PipePrim::kTriangles, 3);
+            float o[4];
+            sc.c(8, 8, o);
+            const float want = units > 0 ? 1.0f : 0.0f;
+            CHECKM(o[0] == want && rdz(sc.st.zs, 8, 8) == want, "depth format %u units %g: FragCoord.z %g, stored %g", unsigned(zf), units, o[0],
+                   rdz(sc.st.zs, 8, 8));
+        }
+    }
+}
+
 static void test_raster_conformance() {
     test_degenerate_polygon();
     test_restart_index();
     test_line_interp();
     test_line_batch_interp();
+    test_offset_depth_clamp();
 }

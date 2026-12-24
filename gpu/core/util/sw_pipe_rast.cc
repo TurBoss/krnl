@@ -538,7 +538,7 @@ void Ctx::raster(Tri& t) {
     }
     prim_setup(t);
     Setup s;
-    s.z0 = t.z[0] + t.offset, s.dz1 = t.z[1] - t.z[0], s.dz2 = t.z[2] - t.z[0];
+    s.z0 = t.z[0] + t.offset, s.dz1 = t.z[1] - t.z[0], s.dz2 = t.z[2] - t.z[0], s.zclamp = t.offset != 0.0f;
     s.q0 = t.q[0], s.q1 = t.q[1], s.q2 = t.q[2];
     const float inv = 1.0f / fm::i64f(area);
     s.b1x = float(sxs[2]) * inv, s.b1y = float(sys[2]) * inv, s.b2x = float(sxs[0]) * inv, s.b2y = float(sys[0]) * inv;
@@ -719,7 +719,8 @@ void Ctx::quad(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t co
     if (!(cov = coverage(t, qx, qy, cov, frags.aa[frags.n]))) return;
     const uint32_t g = frags.n;
     float* const z = frags.z[g];
-    const VF zv = s.z0 + b1 * s.dz1 + b2 * s.dz2;
+    VF zv = s.z0 + b1 * s.dz1 + b2 * s.dz2;
+    if (s.zclamp) zv = vclamp(zv, splat(0.0f), splat(1.0f));
     __builtin_memcpy(z, &zv, 16);
     uint32_t mask = cov;
     if (early && !(mask = depth_stencil(z, qx, qy, mask, t.front))) return;
@@ -871,7 +872,8 @@ void Ctx::quad_w(const Tri& t, const Setup& s, int32_t qx, int32_t qy, uint32_t 
     if (!(cov = coverage(t, qx, qy, cov, wfrags.aa[wfrags.n]))) return;
     const uint32_t g = wfrags.n;
     float* const z = wfrags.z[g];
-    const VF zv = s.z0 + b1 * s.dz1 + b2 * s.dz2;
+    VF zv = s.z0 + b1 * s.dz1 + b2 * s.dz2;
+    if (s.zclamp) zv = vclamp(zv, splat(0.0f), splat(1.0f));
     __builtin_memcpy(z, &zv, 16);
     uint32_t mask = cov;
     if (early && !(mask = depth_stencil(z, qx, qy, mask, t.front))) return;
