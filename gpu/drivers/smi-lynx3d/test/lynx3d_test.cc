@@ -54,20 +54,23 @@ void dbg_from_env() {
 uint8_t vga_in(void*, uintptr_t a) { return g_emu.vga_in(static_cast<uint32_t>(a - 0x3c0)); }
 void vga_out(void*, uintptr_t a, uint8_t v) { g_emu.vga_out(static_cast<uint32_t>(a - 0x3c0), v); }
 
-// What the engine has: one filter for both directions, one wrap mode, levels down to 8 texels, no bias or clamps
+// What the engine has: one filter for both directions, one wrap mode, levels down to 8 texels, no bias or clamps.
+// One scene in four leaves the notes the driver does not keep to the software draws.
 void scene(P::State& st, P::Fixed& f) {
-    if (!g_lx.c0720() && f.alpha_func != PipeCompare::kNever) f.alpha_func = PipeCompare::kAlways;
+    const bool hw = !one_in(4);
+    if (hw && !g_lx.c0720() && f.alpha_func != PipeCompare::kNever) f.alpha_func = PipeCompare::kAlways;
     P::Blend& b = st.blend[0];
-    b.src_a = b.src_rgb, b.dst_a = b.dst_rgb;
+    if (hw) b.src_a = b.src_rgb, b.dst_a = b.dst_rgb;
     if (!(f.unit[0].flags & abi::kPipeEnvEnable)) return;
     P::TexBinding& tb = st.tex[1][0];
     P::Sampler& s = tb.samp;
-    s.min = s.mag, s.lod_bias = 0, s.min_lod = -1000, s.max_lod = 1000, s.max_aniso = 1;
+    s.max_aniso = 1;
+    if (hw) s.min = s.mag, s.lod_bias = 0, s.min_lod = -1000, s.max_lod = 1000;
     for (auto& w : s.wrap) {
-        if (w == abi::PipeWrap::kClampToBorder || w == abi::PipeWrap::kMirrorClampToEdge || (w == abi::PipeWrap::kClamp && s.mag == abi::PipeFilter::kLinear))
+        if ((hw && (w == abi::PipeWrap::kClampToBorder || w == abi::PipeWrap::kMirrorClampToEdge)) || (w == abi::PipeWrap::kClamp && (s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear)))
             w = abi::PipeWrap::kClampToEdge;
     }
-    if (tb.tex.target != PipeTexTarget::k1D) s.wrap[1] = s.wrap[0];
+    if (hw && tb.tex.target != PipeTexTarget::k1D) s.wrap[1] = s.wrap[0];
     const uint32_t base = std::min(tb.tex.base_level, tb.tex.levels - 1), bw = std::max(tb.tex.width >> base, 1u);
     const uint32_t bh = tb.tex.target == PipeTexTarget::k1D ? bw : std::max(tb.tex.height >> base, 1u), side = std::min(bw, bh);
     const uint32_t s8 = side > 8 ? fb::fixed::log2_floor(side) - 3 : 0;
@@ -97,7 +100,7 @@ void open_card(bool c0720 = true) {
     g_rig.color_fmts = {PipeFmt::kB5G6R5Unorm, PipeFmt::kB8G8R8A8Unorm};
     g_rig.target_alpha = false, g_rig.second_at = 3u << 20;
     g_rig.vertex_color_bits = 8; // clipped vertices get 8-bit colours
-    g_rig.lod_clamps = g_rig.lod_bias = g_rig.stipple4 = g_rig.mixed_clamps = false;
+    g_rig.stipple4 = false;
     g_rig.classics = c0720 ? (1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kAddEnv) : (1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal);
     g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ16Unorm; };
     g_rig.scene = scene;
@@ -234,6 +237,7 @@ void test_notes() {
     run("texture level of detail bias", &tex, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.lod_bias = 1; });
     run("texture levels below 8 texels", &tex, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.mip = abi::PipeMipFilter::kNearest; });
     run("GL_CLAMP with a linear filter", &tex, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = s.tex[1][0].samp.wrap[1] = abi::PipeWrap::kClamp; });
+    printf("notes: %u states drawn in software\n", g_note_software);
 }
 
 // Many draws after a mode change, all through the vertex registers

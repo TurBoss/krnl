@@ -9,6 +9,7 @@
 #include "drivers/smi-lynx3d/lynx3d.h"
 
 #include "core/shader/fmath.h"
+#include "core/util/sw_tex.h"
 
 namespace fb::lynx3d {
 
@@ -373,8 +374,8 @@ uint32_t side8_level(uint32_t w, uint32_t h) { // the level whose smaller side i
     return s > kMinTexLog2 ? s - kMinTexLog2 : 0u;
 }
 
-// The texture of a unit into CMD0, CMD2, DPRC8 and DPRCC; false: not with this texture
-bool setup_texture(LxDev* d, const pipe::State& st, uint32_t u, Draw& g, uint32_t& cmd0, uint32_t& cmd2) {
+// The texture of a unit into CMD0, CMD2, DPRC8 and DPRCC; false: not with this texture. query: the padding stays
+bool setup_texture(LxDev* d, const pipe::State& st, uint32_t u, Draw& g, uint32_t& cmd0, uint32_t& cmd2, bool query) {
     const FbDev* dev = &d->base;
     const pipe::TexBinding& b = st.tex[1][u];
     const pipe::Texture& t = b.tex;
@@ -420,7 +421,7 @@ bool setup_texture(LxDev* d, const pipe::State& st, uint32_t u, Draw& g, uint32_
     }
     const uint32_t lw = fixed::log2_floor(bw), lh = fixed::log2_floor(one_d ? 1u : bh);
     cmd0 |= kC0Texture | c0_wrap(ws) | c0_filter(code) | c0_texfmt(f.code) | c0_log2(lw > kMinTexLog2 ? lw : kMinTexLog2, lh > kMinTexLog2 ? lh : kMinTexLog2);
-    if (pad_of(d, f, t) != ws) {
+    if (!query && pad_of(d, f, t) != ws) {
         bool small = false;
         for (uint32_t l = 0; l < t.levels; ++l) small |= dim(t.width, l) < 8u || dim(t.height, l) < 8u;
         if (small) repad(d, f, t, ws);
@@ -450,8 +451,8 @@ bool setup_texture(LxDev* d, const pipe::State& st, uint32_t u, Draw& g, uint32_
     return true;
 }
 
-// False: nothing to draw, or with `failed` set nothing the hardware can do
-bool prepare(LxDev* d, const pipe::State& st, Draw& g, bool& failed) {
+// False: nothing to draw, or with `failed` set nothing the hardware can do. query: no memory is written
+bool prepare(LxDev* d, const pipe::State& st, Draw& g, bool& failed, bool query = false) {
     const FbDev* dev = &d->base;
     const pipe::Surface &cs = st.color[0], &zs = st.zs;
     Target ct, zt;
@@ -507,7 +508,7 @@ bool prepare(LxDev* d, const pipe::State& st, Draw& g, bool& failed) {
     if (units) {
         const auto u = static_cast<uint32_t>(__builtin_ctz(units));
         if (units & (units - 1u)) note(dev, "second texture unit");
-        setup_texture(d, st, u, g, cmd0, cmd2);
+        setup_texture(d, st, u, g, cmd0, cmd2, query);
     }
     if (!g.tex) {
         if (!d->c0720()) cmd0 |= kC0820Untextured;
@@ -730,10 +731,40 @@ uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
 
 } // namespace
 
+// FbDev::fixed_exact: the notes of prepare, except closest modes of common paths (docs/gpu-3d-interface.md); units a
+// chip lacks (caps3d) stay closest modes
+bool fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"texture", "depth buffer", "bilinear filter", "mipmaps", "blending", "depth test without depth writes",
+                                        "texture levels below 8 texels", "GL_CLAMP with a linear filter", nullptr};
+    return fixed_exact_by_notes(*self, [&] {
+        Draw g;
+        bool failed;
+        prepare(dev_of(self), st, g, failed, true);
+    }, kKept);
+}
+
+// A texel of a level in tiles of 16 bytes by 8 rows
+void tile_texel(const pipe::TexelView& v, uint32_t x, uint32_t y, uint32_t, float out[4]) {
+    TexFmt f;
+    tex_fmt(v.fmt, f);
+    const uint8_t* at = vram(static_cast<LxDev*>(const_cast<void*>(v.ctx)), v.off) + texel_offset(f, stored(v.width), x, y);
+    if (!gpu::sw::texel_unpack(v.fmt, at, out)) out[0] = out[1] = out[2] = 0.0f, out[3] = 1.0f;
+}
+
+// FbDev::cpu_tex_view: levels of at least 8 x 8 texels in tiles, decoded per texel
+bool cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    TexFmt f;
+    if (!t.driver_layout || !tex_ok(t, f) || level >= t.levels || t.mem.vram + tex_size(f, t) > self->vram_bytes) return false;
+    v.off = t.mem.vram + level_offset(f, t, level), v.width = dim(t.width, level), v.height = dim(t.height, level), v.fmt = t.fmt;
+    v.slice = level_bytes(f, v.width, v.height), v.texel = tile_texel, v.ctx = dev_of(self);
+    return true;
+}
+
 void init_pipe(FbDev& b) {
     b.pipe_caps = pipe_caps, b.pipe_fmt_caps = pipe_fmt_caps;
     b.pipe_tex_size = pipe_tex_size, b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read;
     b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = draw_tris;
+    b.fixed_exact = fixed_exact, b.cpu_tex_view = cpu_tex_view;
     b.tex_pitch_align = 16;
 }
 
