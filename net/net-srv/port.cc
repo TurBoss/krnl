@@ -146,10 +146,13 @@ int32_t bridge_add(const char* name, size_t n) {
     if (!starts_with(name, n, "br") || n > 7 || !parse_num(name + 2, n - 2, 65535, &unit) || (n > 3 && name[2] == '0')) return abi::kErrInval;
     if (iface_named(name, n)) return abi::kErrExists;
     Iface* ifc = make<Iface>();
-    if (!ifc || !secure_random(ifc->mac, sizeof(ifc->mac)) || !g_ifaces.push(ifc)) {
+    if (!ifc || !g_ifaces.push(ifc)) {
         destroy(ifc);
         return abi::kErrNoMem;
     }
+    const uint32_t low = random32(), high = random32();
+    __builtin_memcpy(ifc->mac, &low, 4);
+    __builtin_memcpy(ifc->mac + 4, &high, 2);
     ifc->mac[0] = static_cast<uint8_t>((ifc->mac[0] & 0xFCu) | 2u); // of this computer's own choice, for one station
     __builtin_memcpy(ifc->name, name, n);
     ifc->kind = IfKind::kBridge;

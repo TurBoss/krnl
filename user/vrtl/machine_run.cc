@@ -12,16 +12,6 @@ namespace vrtl {
 
 static uint64_t min(uint64_t a, uint64_t b) { return a < b ? a : b; }
 
-const char* Machine::stop_name(Stop s) {
-    switch (s) {
-    case kPowerOff: return "powered off";
-    case kReset: return "reset";
-    case kHalted: return "halted";
-    case kQuit: return "ended";
-    default: return "failed";
-    }
-}
-
 void Machine::stop(Stop why) {
     Stop none = Stop::kNone;
     if (!__atomic_compare_exchange_n(&_stop, &none, why, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST) || !_apic) return;

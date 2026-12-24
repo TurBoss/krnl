@@ -72,6 +72,7 @@ struct Platform {
     uint32_t boot_hart_idx = 0;
     uintptr_t ecam_base;
     uint32_t ecam_buses; // 0 without PCI
+    uintptr_t pci_io = 0; // where port 0 of PCI I/O space is in memory, 0: nowhere
     uint32_t cpu_features = 0;
     bool vector = false;
     bool vector_07 = false; // RVV 0.7.1 draft (XTheadVector, e.g. T-Head C906)
@@ -217,6 +218,7 @@ void read_platform(const hal::fdt::FdtView& fdt, uint64_t boot_hart, Platform& h
     if (hal::fdt::discover_ecam(fdt, ecam)) {
         hw.ecam_base = static_cast<uintptr_t>(ecam.base);
         hw.ecam_buses = ecam.buses;
+        if (ecam.io_size) hw.pci_io = static_cast<uintptr_t>(ecam.io_cpu - ecam.io_bus);
     }
     hw.cpu_features = found_boot ? common : 0;
     hw.vector = found_boot && all_vector;

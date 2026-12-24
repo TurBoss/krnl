@@ -83,7 +83,7 @@ bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
 
 bool Vm::map(uint64_t gpa, uint64_t bytes, bool present) {
     hide(gpa);
-    abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = _shm, .flags = present ? abi::kVmMapWritable : abi::kVmMapNone, .offset = gpa};
+    abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = _shm, .flags = present ? abi::kVmMapWritable : abi::kVmMapNone, .offset = gpa - _ram_base};
     if (op(abi::kVmMapMem, &req) != 0) return false;
     __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
     return true;
@@ -105,7 +105,7 @@ bool Vm::set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors) {
     return op(abi::kVmSetLdt, &req) == 0;
 }
 
-bool Vm::create(uint64_t bytes, bool user) {
+bool Vm::create(uint64_t bytes, bool user, uint64_t base) {
     usr::ring_init(_ring);
     if (op(abi::kVmQuery, &_caps) != 0 || _caps.backend == abi::kVmBackendNone) {
         fprintf(stderr, "vrtl: this CPU or kernel has no virtualization\n");
@@ -117,7 +117,7 @@ bool Vm::create(uint64_t bytes, bool user) {
         _caps.backend = abi::kVmBackendVm86;
         _caps.caps = abi::kVmCapRealMode | abi::kVmCapUser32 | abi::kVmCapIrqInject;
     }
-    if (bytes > _caps.max_gpa) {
+    if (bytes > _caps.max_gpa || base > _caps.max_gpa - bytes) {
         fprintf(stderr, "vrtl: %s is limited to %llu KiB of memory\n", abi::vm_backend_name(_caps.backend), static_cast<unsigned long long>(_caps.max_gpa >> 10));
         return false;
     }
@@ -130,7 +130,8 @@ bool Vm::create(uint64_t bytes, bool user) {
     const int32_t shm = usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(bytes), user ? 0u : abi::kShmLazy, 1));
     _ram = shm > 0 ? reinterpret_cast<uint8_t*>(usr::shm_map(_ring, static_cast<uint32_t>(shm), static_cast<uint32_t>(bytes))) : nullptr;
     _shm = static_cast<uint32_t>(shm);
-    if (!_ram || !map(0, bytes, true)) {
+    _ram_base = base;
+    if (!_ram || !map(base, bytes, true)) {
         fprintf(stderr, "vrtl: no memory for a guest of %llu KiB\n", static_cast<unsigned long long>(bytes >> 10));
         return false;
     }

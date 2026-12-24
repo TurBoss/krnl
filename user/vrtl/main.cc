@@ -72,12 +72,8 @@ extern "C" int main(int argc, char** argv) {
     signal(SIGPIPE, SIG_IGN);
     if (argc > 1 && !strcmp(argv[1], "run")) return run_container(argc - 1, argv + 1);
     const char *kernel = nullptr, *append = "", *initrd = nullptr;
-    NetSpec net;
-    std::vector<PublishedPort> vsock_ports;
-    bool vsock = false, vsock_connect = false;
-    std::vector<ShareSpec> shares, shares_9p;
-    std::vector<const char*> disks;
-    bool window = true, window_text = false, term = false, jit = true, sound = true;
+    GuestSpec spec;
+    bool window = true, window_text = false, term = false, jit = true;
     unsigned long mib = 128, cpus = 1, ems = 8;
     constexpr unsigned long kMinMib = 2;
     const char *name = nullptr, *value = nullptr;
@@ -88,21 +84,13 @@ extern "C" int main(int argc, char** argv) {
         if (is("kernel")) kernel = value;
         else if (is("append")) append = value;
         else if (is("initrd")) initrd = value;
-        else if (is("disk")) disks.push_back(value);
-        else if (parse_switch(name, "jit", jit) || net.parse(name, value)) continue;
-        else if (ShareSpec s; (is("share") || is("9p")) && s.parse(value)) (is("share") ? shares : shares_9p).push_back(s);
-        else if (PublishedPort p; is("vsock") && (!strcmp(value, "on") || (p.parse(value) && !p.udp))) {
-            vsock = true;
-            if (!strcmp(value, "on")) vsock_connect = true;
-            else if (p.guest) vsock_ports.push_back(p);
-        }
+        else if (parse_switch(name, "jit", jit) || spec.parse(name, value)) continue;
         else if (is("screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "term") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w', term = value[0] == 't';
-        else if (is("sound") && (!strcmp(value, "auto") || !strcmp(value, "none"))) sound = value[0] == 'a';
         else if ((is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) || (is("smp") && parse_number(name, value, 1, kMaxCpus, cpus)) || (is("ems") && parse_number(name, value, 0, Ems::kMostMib, ems))) continue;
         else return bad_option(name, value), 2;
     }
     if ((kernel == nullptr) == (optind == argc)) return usage(stderr);
-    if (!net.valid()) return fputs("vrtl: the options of the network do not fit together\n", stderr), 2;
+    if (!spec.net.valid()) return fputs("vrtl: the options of the network do not fit together\n", stderr), 2;
 
     Vm vm;
     Console console;
@@ -112,14 +100,14 @@ extern "C" int main(int argc, char** argv) {
         if (!vm.create(extended ? static_cast<uint64_t>(mib) << 20 : kRealMemory, true)) return 1;
         PciBus none;
         Dos dos(vm, console);
-        for (const char* spec : disks)
-            if (!dos.add_disk(spec)) return 1;
+        for (const char* disk : spec.disks)
+            if (!dos.add_disk(disk)) return 1;
         VgaScreen graphics(vm.ring(), argv[optind], window_text);
         TermScreen text(console);
         Screens screen(term ? &text : nullptr, &graphics);
         Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
         machine.translate(jit);
-        if (sound && Sb16::available()) machine.add_sound();
+        if (spec.sound && Sb16::available()) machine.add_sound();
         dos.set_ems(static_cast<uint32_t>(ems));
         console.open();
         if (!dos.start(machine, argv[optind], argc - optind - 1, argv + optind + 1)) return 1;
@@ -134,22 +122,7 @@ extern "C" int main(int argc, char** argv) {
     if (!can_run_kernel(vm, static_cast<uint32_t>(cpus)) || !load_kernel(vm, image, ramdisk, append)) return 1;
     Devices devices;
     VirtioInput* input = nullptr;
-    for (const char* spec : disks)
-        if (!devices.add_disk(vm, spec, static_cast<uint32_t>(cpus))) return 1;
-    for (const ShareSpec& s : shares)
-        if (!devices.add(VirtioFs::open(vm, s))) return 1;
-    for (const ShareSpec& s : shares_9p)
-        if (!devices.add(Virtio9p::open(vm, s))) return 1;
-    if (!devices.add_net(vm, net, static_cast<uint32_t>(cpus))) return 1;
-    if (!devices.add_common(vm)) return 1;
-    if (sound && SoundOut::available() && !devices.add(new VirtioSound(vm))) return 1;
-    if (vsock) {
-        VirtioVsock* device = new VirtioVsock(vm);
-        if (!devices.add(device)) return 1;
-        if (vsock_connect) device->sockets().allow_connections();
-        for (const PublishedPort& p : vsock_ports)
-            if (!device->sockets().publish(p)) return 1;
-    }
+    if (!spec.add(vm, devices, static_cast<uint32_t>(cpus))) return 1;
     VirtioGpu* gpu = nullptr;
     if (window && VirtioGpu::possible(vm)) {
         gpu = new VirtioGpu(vm, kernel), input = new VirtioInput(vm);

@@ -23,6 +23,9 @@ vrtl -m 128 --kernel krnl.bzImage --disk root.img --append root=/dev/blk0
 
 Ctrl-A x ends the guest, Ctrl-A Ctrl-A sends a Ctrl-A. `vrtl` returns the exit code of a DOS program.
 
+Guests are of the host's architecture. All of the above is the PC of an x86 host; a RISC-V host has
+[a machine of its own](#the-risc-v-machine), with kernels only.
+
 ## Containers
 
 `vrtl run` starts a program of a container image in a Linux guest of its own, and ends with its exit code:
@@ -105,6 +108,31 @@ their memory at the start.
 A lock guards the 8259A, 8254, UART, CMOS, 8042, VGA and I/O APIC; threads of PCI devices take it after their own locks,
 never before. With several CPUs the interpreter carries out one instruction at each exit and there is no JIT, since its
 accesses to RAM are not atomic.
+
+## The RISC-V machine
+
+On `riscv64` with the hypervisor extension `vrtl --kernel FILE` runs a Linux `Image` (entered at its start with the
+hart in `a0` and the device tree in `a1`) or an ELF kernel as krnl's, with `--memory`, `--append`, `--initrd`, `--smp`,
+`--disk`, `--share`, `--9p`, `--net`, `--mac`, `--publish`, `--vsock` and `--sound` as above. The sources are in
+`user/vrtl/riscv/`; the devices, the network, the PCI bus and the console are the files the PC uses.
+
+| Address | What |
+|---|---|
+| `0x03000000` | PCI I/O ports, 64 KiB |
+| `0x0C000000` | PLIC: 64 sources, one supervisor context per hart |
+| `0x10000000` | 16550 UART, source 10 |
+| `0x30000000` | PCI configuration space (ECAM), one bus |
+| `0x40000000` | PCI memory |
+| `0x80000000` | RAM; the initrd at its end, the device tree below it |
+
+The VirtIO devices are PCI devices, with their interrupts at the PLIC from source 32 on. The guest's supervisor calls
+`vrtl` as its SBI (`riscv/sbi.cc`, version 1.0): Base, TIME, IPI, RFENCE, HSM, SRST, DBCN and the legacy console and
+timer calls. Each hart is a thread: it serves the timer from the host's counter, waits in `wfi` for an interrupt that
+the guest has enabled, and starts and stops with the HSM calls. The device tree names `rv64imafdc` without `sstc`,
+so the guest sets its timer by SBI.
+
+Not there: a screen and input devices (the files of both include the PC), console input by SBI (the UART has it), and
+message interrupts.
 
 ## DOS
 
@@ -313,6 +341,14 @@ scripts/test-vrtl.py --arch x86 --linux bzImage --bochs .../bin/bochs   # a Core
 Bochs has to be configured with `--enable-x86-64 --enable-cpu-level=6 --enable-pci --enable-avx --enable-vmx=2
 --with-nogui`. VT-x has not run on a real Intel CPU yet, and several CPUs, or their start without unrestricted guest, are not verified on it. The Bochs of a
 distribution may lack VT-x (T2's does): the kernel then reports only VM86.
+
+```
+make ARCH=riscv64 INTERACTIVE=1
+scripts/test-vrtl.py --arch riscv64                      # the H extension emulated by QEMU: krnl in krnl, 2 harts
+```
+
+The RISC-V test runs the interface test, a krnl guest with two harts (disk, 9P, network behind the NAT) and one on a
+bridge. Linux has not run as a RISC-V guest yet.
 
 `tests/vrtl/mk_linux.sh LINUX-SOURCE OBJECT-DIR` builds the Linux guest: a small i386 kernel with
 `tests/vrtl/init.c` as its only program. With `x86_64` as a third argument it builds an SMP kernel with what containers

@@ -11,7 +11,7 @@ namespace vrtl {
 constexpr uint64_t kNever = ~0ull;
 
 uint64_t now_ns(); // CLOCK_MONOTONIC
-uint64_t rdtsc();
+uint64_t rdtsc();           // x86 (tsc.cc)
 uint32_t measure_tsc_khz();
 
 } // namespace vrtl

@@ -81,6 +81,7 @@ struct VmCaps {
     uint64_t max_gpa;      // Maximum guest physical address (e.g. 1 MiB for VM86, 256 TiB for SVM/VT-x)
     uint32_t iommu_units;  // Active IOMMU hardware units
     uint32_t iommu_faults; // Recorded IOMMU fault count
+    uint64_t counter_hz;   // of the counter that guests read without an exit (RISC-V time); 0: none, or not known
 };
 
 struct VmMapReq {

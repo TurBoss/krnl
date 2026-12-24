@@ -16,9 +16,10 @@ class Console;
 // Guest output goes to a buffer that flush() writes to the console.
 class Uart {
 public:
-    explicit Uart(Console& console) : _console(console) {}
+    // pc: OUT2 of the modem control register gates the interrupt, as the wiring of a PC has it
+    explicit Uart(Console& console, bool pc = true) : _console(console), _pc(pc) {}
     void io(uint32_t reg, bool in, uint8_t& v);
-    bool irq() const { return (_mcr & hw::kUartMcrOut2) != 0 && iir() != hw::kUartIirNone; }
+    bool irq() const { return (!_pc || (_mcr & hw::kUartMcrOut2) != 0) && iir() != hw::kUartIirNone; }
     bool waiting() const { return _tx_count != 0; } // for flush()
     size_t room() const { return sizeof(_rx) - _rx_count; }
     void receive(uint8_t c);
@@ -29,6 +30,7 @@ private:
     uint8_t msr() const;
 
     Console& _console;
+    bool _pc;
     uint8_t _ier = 0, _lcr = 0, _mcr = 0, _scr = 0, _fcr = 0;
     uint16_t _divisor = 1;
     bool _thre_irq = false;

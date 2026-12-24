@@ -8,6 +8,7 @@
 #include "console.h"
 #include "cpu.h"
 #include "dma.h"
+#include "image.h"
 #include "ioapic.h"
 #include "kvm_clock.h"
 #include "pci.h"
@@ -16,6 +17,7 @@
 #include "ps2.h"
 #include "rtc.h"
 #include "sb16.h"
+#include "stop.h"
 #include "screen.h"
 #include "sync.h"
 #include "uart.h"
@@ -56,8 +58,9 @@ struct Interrupt {
 
 class Machine final : public IrqSink {
 public:
-    enum Stop : uint32_t { kNone, kPowerOff, kReset, kHalted, kQuit, kError };
-    static const char* stop_name(Stop s);
+    using Stop = vrtl::Stop;
+    using enum vrtl::Stop;
+    static const char* stop_name(Stop s) { return vrtl::stop_name(s); }
 
     // With one CPU and no local APIC, which only DOS programs do with
     Machine(Vm& vm, Console& console, PciBus& pci, Firmware* firmware = nullptr, Screen* screen = nullptr);
@@ -165,12 +168,6 @@ private:
 };
 
 // Load a guest and set the registers for its entry; print why they cannot.
-struct Image {
-    uint8_t* data = nullptr;
-    size_t size = 0;
-    ~Image();
-    bool read(const char* path);
-};
 constexpr unsigned long kMaxMib = 3072; // of RAM, below the PCI hole
 constexpr unsigned long kMaxCpus = 254; // with 8 bits of an APIC ID
 bool can_run_kernel(Vm& vm, uint32_t cpus); // prints why not

@@ -44,7 +44,11 @@ guest would execute it (compressed loads and stores included); other instruction
 loads, exit with `mmio_size` 0. Interrupts are levels: `irq_set` and `irq_clear` with `kVmRunIrqs` change `hvip`
 (`kVmIrqSoft`, `kVmIrqTimer`, `kVmIrqExt`), and `sip` returns it, since the guest clears its software interrupt itself.
 The timer of a guest is the caller's: it serves the SBI timer call with `limit_us` and the timer interrupt. `time` of
-the guest is the host's plus `time_delta`.
+the guest is the host's plus `time_delta`, and `VmCaps::counter_hz` its rate. `VmRun::sie` returns what the guest has
+enabled, in the bits of `sip`, for the wait of a `wfi`. `kVmRunFlush` makes the hart forget its translations before it
+runs, for the SBI calls of a remote fence.
+
+[vrtl's RISC-V machine](vrtl.md#the-risc-v-machine) is the user of it: SBI, PLIC and devices in user space.
 
 Not there yet: the vector unit in guests (`sstatus.VS` stays off), Sstc and AIA guest interrupt files, VMIDs, PCI
 passthrough, and hosts described by ACPI alone (no ISA string is read there). Tested in QEMU (TCG) only, which gave

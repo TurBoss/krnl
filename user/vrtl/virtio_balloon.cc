@@ -47,7 +47,7 @@ void VirtioBalloon::config_write(uint32_t at, uint32_t size, uint32_t v) {
 size_t VirtioBalloon::request(uint32_t queue, Chain& chain) {
     if (queue == kInflate) inflate(chain);
     if (queue == kReport) {
-        uint8_t* const base = _vm.ram_at(0, _vm.ram_size());
+        uint8_t* const base = _vm.ram_at(_vm.ram_base(), _vm.ram_size());
         const size_t ram_size = static_cast<size_t>(_vm.ram_size());
         if (base) {
             const uintptr_t bp = reinterpret_cast<uintptr_t>(base);

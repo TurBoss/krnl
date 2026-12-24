@@ -3,10 +3,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "devices.h"
+#include "sound_out.h"
+#include "virtio_9p.h"
 #include "virtio_balloon.h"
 #include "virtio_blk.h"
 #include "virtio_net.h"
+#include "virtio_fs.h"
 #include "virtio_rng.h"
+#include "virtio_snd.h"
+#include "virtio_vsock.h"
 
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
@@ -75,6 +80,37 @@ bool Devices::add_net(Vm& vm, NetSpec& spec, uint32_t cpus) {
         if (!ok) return false;
     }
     return add(VirtioNet::bridged(vm, mac, spec.kind + sizeof(kBridge) - 1u));
+}
+
+bool GuestSpec::parse(const char* option, const char* value) {
+    auto is = [option](const char* name) { return !strcmp(option, name); };
+    if (is("disk")) disks.push_back(value);
+    else if (ShareSpec s; (is("share") || is("9p")) && s.parse(value)) (is("share") ? shares : shares_9p).push_back(s);
+    else if (PublishedPort p; is("vsock") && (!strcmp(value, "on") || (p.parse(value) && !p.udp))) {
+        vsock = true;
+        if (!strcmp(value, "on")) vsock_connect = true;
+        else if (p.guest) vsock_ports.push_back(p);
+    } else if (is("sound") && (!strcmp(value, "auto") || !strcmp(value, "none"))) sound = value[0] == 'a';
+    else return net.parse(option, value);
+    return true;
+}
+
+bool GuestSpec::add(Vm& vm, Devices& devices, uint32_t cpus) {
+    for (const char* spec : disks)
+        if (!devices.add_disk(vm, spec, cpus)) return false;
+    for (const ShareSpec& s : shares)
+        if (!devices.add(VirtioFs::open(vm, s))) return false;
+    for (const ShareSpec& s : shares_9p)
+        if (!devices.add(Virtio9p::open(vm, s))) return false;
+    if (!devices.add_net(vm, net, cpus) || !devices.add_common(vm)) return false;
+    if (sound && SoundOut::available() && !devices.add(new VirtioSound(vm))) return false;
+    if (!vsock) return true;
+    VirtioVsock* const device = new VirtioVsock(vm);
+    if (!devices.add(device)) return false;
+    if (vsock_connect) device->sockets().allow_connections();
+    for (const PublishedPort& p : vsock_ports)
+        if (!device->sockets().publish(p)) return false;
+    return true;
 }
 
 } // namespace vrtl

@@ -25,27 +25,6 @@ using namespace hw;
 constexpr uint32_t kGdt = 0x9000, kBootInfo = 0x10000, kCmdline = 0x20000, kCmdlineMax = 0x10000, kLowEnd = 0x9FC00, kBiosStart = 0xF0000, kHigh = 0x100000;
 constexpr uint16_t kBootCs = 0x10, kBootDs = 0x18;
 
-Image::~Image() { free(data); }
-
-bool Image::read(const char* path) {
-    errno = 0;
-    const int fd = open(path, O_RDONLY);
-    struct stat st{};
-    if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size > 0) {
-        data = static_cast<uint8_t*>(malloc(static_cast<size_t>(st.st_size)));
-        while (data && size < static_cast<size_t>(st.st_size)) {
-            const ssize_t n = ::read(fd, data + size, static_cast<size_t>(st.st_size) - size);
-            if (n <= 0) break;
-            size += static_cast<size_t>(n);
-        }
-    }
-    const int error = errno;
-    if (fd >= 0) close(fd);
-    if (data && size == static_cast<size_t>(st.st_size)) return true;
-    fprintf(stderr, "vrtl: cannot read %s: %s\n", path, error ? strerror(error) : "no data");
-    return false;
-}
-
 template <class T> static T load(const Image& image, size_t at) {
     T v{};
     if (at + sizeof(v) <= image.size) memcpy(&v, image.data + at, sizeof(v));

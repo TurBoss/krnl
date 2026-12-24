@@ -370,12 +370,18 @@ def qemu(kernel, disk, options, forward):
     spare = disk.with_name("spare.img")
     with spare.open("wb") as image:
         image.truncate(4 << 20)
-    args = ["qemu-system-x86_64", "-accel", options.accel, "-cpu", options.cpu, "-smp", "4", "-m", "512M", "-display", "none",
-            "-serial", "stdio", "-monitor", "none", "-no-reboot",
-            "-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", "virtio-blk-pci,drive=hd0,disable-modern=on",
-            "-drive", f"file={spare},format=raw,if=none,id=hd1,discard=unmap", "-device", "virtio-blk-pci,drive=hd1,disable-modern=on",
-            "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{forward}-:{PUBLISHED},hostfwd=udp:127.0.0.1:{forward}-:{PUBLISHED}", "-device", "virtio-net-pci,netdev=net0,disable-modern=on",
-            "-kernel", kernel, "-append", CMDLINE]
+    net = f"user,id=net0,hostfwd=tcp:127.0.0.1:{forward}-:{PUBLISHED},hostfwd=udp:127.0.0.1:{forward}-:{PUBLISHED}"
+    if options.arch == "riscv64":  # emulated, with the hypervisor extension
+        args = ["qemu-system-riscv64", "-machine", "virt", "-cpu", "rv64,h=true", "-smp", "4", "-m", "1G", "-display", "none",
+                "-serial", "stdio", "-monitor", "none", "-no-reboot", "-bios", "default", "-global", "virtio-mmio.force-legacy=false",
+                "-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", "virtio-blk-device,drive=hd0",
+                "-netdev", net, "-device", "virtio-net-device,netdev=net0", "-kernel", kernel, "-append", "root=/dev/blk0"]
+    else:
+        args = ["qemu-system-x86_64", "-accel", options.accel, "-cpu", options.cpu, "-smp", "4", "-m", "512M", "-display", "none",
+                "-serial", "stdio", "-monitor", "none", "-no-reboot",
+                "-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", "virtio-blk-pci,drive=hd0,disable-modern=on",
+                "-drive", f"file={spare},format=raw,if=none,id=hd1,discard=unmap", "-device", "virtio-blk-pci,drive=hd1,disable-modern=on",
+                "-netdev", net, "-device", "virtio-net-pci,netdev=net0,disable-modern=on", "-kernel", kernel, "-append", CMDLINE]
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as vm:
         try:
             yield vm
@@ -432,25 +438,27 @@ def make_disk(path, contents, size):
 
 def test(options, directory):
     arch = options.arch
-    protected = arch == "x86_64" or options.bochs
-    build = Path("build") / ("x86_64-efi" if arch == "x86_64" else "x86-pc-bios")
+    pc = arch != "riscv64"
+    protected = arch != "x86" or options.bochs
+    build = Path("build") / {"x86_64": "x86_64-efi", "x86": "x86-pc-bios", "riscv64": "riscv64-qemu-virt"}[arch]
     root = directory / "root"
     (root / "bin").mkdir(parents=True)
     for tool in ("vrtl", "cat", "cp", "mkdir", "sleep"):
         shutil.copy(Path("build") / arch / f"user/ext2_{tool}.elf", root / "bin" / tool)
     (root / "guest.txt").write_bytes(DISK_TEXT + b"\n")
-    (root / "hello.com").write_bytes(HELLO_COM)
-    (root / "tail.com").write_bytes(TAIL_COM)
-    (root / "echo.com").write_bytes(ECHO_COM)
-    (root / "dos").mkdir()
-    for name, define in (("DOSTEST.EXE", []), ("child.com", ["-DCHILD"])):
-        subprocess.run(["nasm", "-f", "bin", *define, "-o", root / "dos" / name, "tests/vrtl/dostest.asm"], check=True)
-    (root / "dos/DISK.IMG").write_bytes(b"".join(struct.pack("<I", n).ljust(512, b"\0") for n in range(4096)))
-    for name in ("vidtest", "emstest", "xmstest", "termtest", "nametest", "disktest"):
-        subprocess.run(["nasm", "-f", "bin", "-o", root / f"dos/{name.upper()}.COM", f"tests/vrtl/{name}.asm"], check=True)
-    subprocess.run(["nasm", "-f", "bin", "-o", root / "dos/MOUSETST.COM", "tests/vrtl/mousetest.asm"], check=True)
+    if pc:
+        (root / "hello.com").write_bytes(HELLO_COM)
+        (root / "tail.com").write_bytes(TAIL_COM)
+        (root / "echo.com").write_bytes(ECHO_COM)
+        (root / "dos").mkdir()
+        for name, define in (("DOSTEST.EXE", []), ("child.com", ["-DCHILD"])):
+            subprocess.run(["nasm", "-f", "bin", *define, "-o", root / "dos" / name, "tests/vrtl/dostest.asm"], check=True)
+        (root / "dos/DISK.IMG").write_bytes(b"".join(struct.pack("<I", n).ljust(512, b"\0") for n in range(4096)))
+        for name in ("vidtest", "emstest", "xmstest", "termtest", "nametest", "disktest"):
+            subprocess.run(["nasm", "-f", "bin", "-o", root / f"dos/{name.upper()}.COM", f"tests/vrtl/{name}.asm"], check=True)
+        subprocess.run(["nasm", "-f", "bin", "-o", root / "dos/MOUSETST.COM", "tests/vrtl/mousetest.asm"], check=True)
     kernel = build / ("krnl.bzImage" if arch == "x86_64" else "krnl.elf")
-    tests = [test_interface, test_dos]
+    tests = [test_interface, test_dos] if pc else [test_interface]
     if protected:
         if options.linux:
             shutil.copyfile(options.linux, root / "linux")
@@ -468,7 +476,7 @@ def test(options, directory):
                 (root / "bundle/config.json").write_text(json.dumps(BUNDLE))
                 tests.append(test_container)
         shutil.copyfile(kernel, root / "krnl")
-        tests += [test_krnl, test_bridge, test_screen]
+        tests += [test_krnl, test_bridge, test_screen] if pc else [test_krnl, test_bridge]
         guest = directory / "guest"
         guest.mkdir()
         (guest / "bin").mkdir()
@@ -492,7 +500,7 @@ def test(options, directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arch", choices=("x86", "x86_64"), default="x86_64", help="x86 tests the VM86 backend, with --bochs also VT-x")
+    parser.add_argument("--arch", choices=("x86", "x86_64", "riscv64"), default="x86_64", help="x86 tests the VM86 backend, with --bochs also VT-x; riscv64 the H extension as QEMU emulates it")
     parser.add_argument("--linux", help="also start this 32-bit Linux bzImage, built with tests/vrtl/init.c as its /init")
     parser.add_argument("--linux64", help="also start this x86_64 one with several CPUs")
     parser.add_argument("--image", help="also run programs of this container image, a directory with Alpine Linux")

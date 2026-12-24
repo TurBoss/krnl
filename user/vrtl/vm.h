@@ -18,12 +18,13 @@ public:
     ~Vm();
 
     static bool query(abi::VmCaps& caps);
-    // Creates the VM with bytes of RAM from address 0; prints why it cannot.
-    bool create(uint64_t bytes, bool user = false); // user: for a DOS program, by VM86 if the kernel has it
+    // Creates the VM with bytes of RAM from address base; prints why it cannot.
+    bool create(uint64_t bytes, bool user = false, uint64_t base = 0); // user: for a DOS program, by VM86 if the kernel has it
 
     abi::IoRing& ring() { return _ring; } // of the process
     const abi::VmCaps& caps() const { return _caps; }
     uint64_t ram_size() const { return _ram_size; }
+    uint64_t ram_base() const { return _ram_base; }
 
     // Memory of a device that the guest can use like RAM
     struct Memory {
@@ -69,7 +70,7 @@ public:
     }
     // Guest main RAM only (excludes device-shown regions such as VBE/EMS windows).
     uint8_t* ram_at(uint64_t gpa, uint64_t bytes) const {
-        return _ram && bytes <= _ram_size && gpa <= _ram_size - bytes ? _ram + gpa : nullptr;
+        return _ram && gpa >= _ram_base && bytes <= _ram_size && gpa - _ram_base <= _ram_size - bytes ? _ram + (gpa - _ram_base) : nullptr;
     }
     bool copy_to(uint64_t gpa, const void* src, uint64_t bytes) {
         if (bytes == 0) return true;
@@ -134,7 +135,7 @@ private:
     int32_t _fd = -1;
     uint32_t _shm = 0;
     uint8_t* _ram = nullptr;
-    uint64_t _ram_size = 0;
+    uint64_t _ram_size = 0, _ram_base = 0;
     Shown _shown[kMaxShown]{};
     uint32_t _shown_count = 0;
     uint32_t _shown_seq = 0;

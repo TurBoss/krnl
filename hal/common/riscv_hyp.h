@@ -224,6 +224,7 @@ struct Hyp {
             v.pc += v.access.len;
         }
         v.access.size = 0;
+        if (run->flags & abi::kVmRunFlush) v.cpu = ~0u;
         if (run->flags & abi::kVmRunIrqs) v.pending = ((v.pending & ~run->irq_clear) | run->irq_set) & kVsInterrupts;
 
         const uint64_t sstatus = KRNL_CSR_READ("sstatus");
@@ -292,7 +293,7 @@ struct Hyp {
         KRNL_CSR_WRITE(KRNL_CSR_HSTATUS, 0);
         KRNL_CSR_WRITE("sstatus", sstatus);
         for (size_t i = 0; i < 8; ++i) run->a[i] = v.x[10 + i];
-        run->pc = v.pc, run->sip = v.pending;
+        run->pc = v.pc, run->sip = v.pending, run->sie = v.sie << 1; // vsie has the supervisor's bits, one below hvip's
     }
 };
 

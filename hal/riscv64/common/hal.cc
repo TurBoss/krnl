@@ -966,6 +966,7 @@ bool vm_query_op(abi::VmCaps* out) {
     out->caps = abi::kVmCapNative | abi::kVmCapNestedPaging | abi::kVmCapIrqInject;
     out->max_vcpus = ~0u;
     out->max_gpa = hal::riscv::Hyp::kMaxGpa;
+    out->counter_hz = g_hw.timer_hz;
     return true;
 }
 
@@ -1340,6 +1341,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t hart_id, uintptr_t dtb_addr) {
         .fb_bpp = boot_fb.phys ? boot_fb.bpp : g_fdt_fb.bpp,
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
+        .pci_io_phys = g_hw.pci_io,
         .phys_map_base = g_direct_base,
         .acpi_ecam_base = g_have_acpi ? static_cast<hal::PhysAddr>(g_acpi.ecam_base) : 0,
         .acpi_ecam_end_bus = g_have_acpi ? g_acpi.ecam_end_bus : 0,

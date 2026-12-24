@@ -86,7 +86,13 @@ private:
 class PciBus {
 public:
     static constexpr uint32_t kFirstPort = 0xC000, kLastSlot = 31;
-    static constexpr uint32_t kMemory = 0xE0000000, kMemoryEnd = 0xF0000000;
+    static constexpr uint32_t kMemory = 0xE0000000, kMemoryEnd = 0xF0000000; // of a PC
+    static constexpr uint32_t kPortsEnd = 0x10000, kEcamBytes = 1u << 20;       // of one bus
+
+    // first_irq: the interrupts of the slots are four lines from it, not those of a PC
+    explicit PciBus(uint32_t memory = kMemory, uint8_t first_irq = 0) : _memory(memory), _first_irq(first_irq) {}
+    uint32_t memory_base() const { return _memory; }
+    uint32_t memory_bytes() const { return (kLastSlot + 1u) * kMemoryPerDevice; }
 
     // The bus does not own its devices. Each gets a slot, addresses and an interrupt; false if none are left.
     bool add(PciDevice& device);
@@ -97,8 +103,11 @@ public:
     // The configuration ports and those of the devices; false if the port is neither
     bool io(uint16_t port, bool in, uint32_t size, uint32_t& v);
     bool memory(uint64_t gpa, bool in, uint32_t size, uint32_t& v);
+    void ecam(uint32_t at, bool in, uint32_t size, uint32_t& v); // the configuration of bus 0 as memory
     uint16_t level_irqs() const { return _level_irqs; }
-    static uint8_t irq_of(uint32_t slot);
+    static uint8_t irq_of(uint32_t slot); // of a PC
+    uint8_t irq_for(uint32_t slot) const { return _first_irq ? static_cast<uint8_t>(_first_irq + (slot - 1u) % kLines) : irq_of(slot); }
+    static constexpr uint32_t kLines = 4;
 
 private:
     static constexpr uint32_t kPortsPerDevice = 0x100, kMemoryPerDevice = 0x10000;
@@ -107,8 +116,9 @@ private:
 
     usr::Vec<PciDevice*> _devices; // slot 1 and up
     Mutex _mutex;                  // for the configuration
-    uint32_t _address = 0;
+    uint32_t _address = 0, _memory;
     uint16_t _level_irqs = 0;
+    uint8_t _first_irq;
 };
 
 } // namespace vrtl

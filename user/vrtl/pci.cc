@@ -124,9 +124,9 @@ bool PciBus::add(PciDevice& device) { return _devices.size() < kLastSlot && _dev
 
 void PciBus::connect(IrqSink& sink) {
     for (uint32_t n = 0; n < _devices.size(); ++n) {
-        const uint8_t irq = irq_of(n + 1u);
-        _devices[n]->assign(sink, static_cast<uint16_t>(kFirstPort + n * kPortsPerDevice), kMemory + n * kMemoryPerDevice, irq);
-        _level_irqs |= static_cast<uint16_t>(1u << irq);
+        const uint8_t irq = irq_for(n + 1u);
+        _devices[n]->assign(sink, static_cast<uint16_t>(kFirstPort + n * kPortsPerDevice), _memory + n * kMemoryPerDevice, irq);
+        if (!_first_irq) _level_irqs |= static_cast<uint16_t>(1u << irq);
     }
 }
 
@@ -157,6 +157,15 @@ bool PciBus::io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
         return true;
     }
     return false;
+}
+
+void PciBus::ecam(uint32_t at, bool in, uint32_t size, uint32_t& v) {
+    Guard guard(_mutex);
+    const uint32_t saved = _address;
+    _address = kPciConfigEnable | (at >> 12 << 8 & 0xFFFF00u) | (at & 0xFCu); // bus, device and function are bits 27..12
+    if (in) v = ~0u; // nothing there, and no extended registers
+    if (!(at & 0xF00u)) config(at & 3u, in, size, v);
+    _address = saved;
 }
 
 bool PciBus::memory(uint64_t gpa, bool in, uint32_t size, uint32_t& v) {
