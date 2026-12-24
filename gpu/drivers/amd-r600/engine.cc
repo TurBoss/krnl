@@ -213,8 +213,9 @@ void emit_defaults(Commands& c) {
     // Vertices in screen coordinates: XY and Z as given, W0 is 1/W (PA_CL_VTE_CNTL), no clipping
     c.set(kPaClVteCntl, 1u << 8 | 1u << 9);
     c.set(kPaClClipCntl, 1u << 16);
-    // Pixel centres at 0.5 as GL, round to even, 1/256 subpixels (PA_SU_VTX_CNTL)
-    c.set(kPaSuVtxCntl, 1u | 2u << 1 | 5u << 3);
+    // Pixel centres at 0.5 as GL, ties rounded away from zero as the software pipe (UNVERIFIED for negative
+    // coordinates; GL leaves the rule open), 1/256 subpixels (PA_SU_VTX_CNTL)
+    c.set(kPaSuVtxCntl, 1u | 1u << 1 | 5u << 3);
     c.set(kVgtMaxVtxIndx, 0xffffffu);
     c.set(kVgtMinVtxIndx, 0u);
     c.set(kVgtIndxOffset, 0u);

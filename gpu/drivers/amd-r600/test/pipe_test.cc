@@ -685,8 +685,9 @@ void case_primitives() {
         float size;
         uint32_t allowed;
     } const prims[] = {
-        {PipePrim::kPoints, 40, 1, 0},       {PipePrim::kPoints, 40, 5, 4},       {PipePrim::kLines, 40, 1, 32},
-        {PipePrim::kLines, 40, 3, 40},       {PipePrim::kLineStrip, 30, 1, 20},   {PipePrim::kLineLoop, 20, 1, 20},
+        // lines: the end columns differ where the software pipe's diamond exit and the model's quad disagree
+        {PipePrim::kPoints, 40, 1, 0},       {PipePrim::kPoints, 40, 5, 4},       {PipePrim::kLines, 40, 1, 10},
+        {PipePrim::kLines, 40, 3, 10},       {PipePrim::kLineStrip, 30, 1, 10},   {PipePrim::kLineLoop, 20, 1, 10},
         {PipePrim::kTriangleStrip, 20, 1, 8}, {PipePrim::kTriangleFan, 12, 1, 8}, {PipePrim::kQuads, 24, 1, 8},
         {PipePrim::kQuadStrip, 14, 1, 8},     {PipePrim::kPolygon, 8, 1, 6},
     };
@@ -737,8 +738,7 @@ void case_primitives() {
         sc.st.rs.flags |= abi::kPipeRsFlatFirst;
         sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
         sc.draw(p.prim, p.count);
-        // wide lines: the parameters of the pixels beside the line come from different points of it (UNVERIFIED model)
-        compare(sc, "primitive", p.allowed, p.size > 1 && p.prim != PipePrim::kPoints ? 4.0 : 1.0);
+        compare(sc, "primitive", p.allowed);
     }
     g_where = base;
 }
@@ -1453,8 +1453,7 @@ void case_formats() {
         bl.enable = true, bl.src_rgb = bl.src_a = abi::PipeBlendFactor::kSrcAlpha, bl.dst_rgb = bl.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
         sc.clear(abi::kPipeClearColor, {0.3f, 0.5f, 0.7f, 0.5f});
         sc.draw(PipePrim::kTriangles, 3 * 8);
-        // float32: vertices snap to 1/256 pixel (PA_SU_VTX_CNTL), the software pipe's do not: steep gradients differ
-        compare(sc, "target format", 8, f == PipeFmt::kR32G32B32A32Float ? 100.0 : 1.0);
+        compare(sc, "target format", 8);
     }
     g_where = base;
 }

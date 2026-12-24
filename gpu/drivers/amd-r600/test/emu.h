@@ -767,18 +767,20 @@ private:
         const uint32_t vte = R(kPaClVteCntl), mode = R(kPaSuScModeCntl), vtx = R(kPaSuVtxCntl), wo = R(kWindowOffset);
         float vp[6];
         for (int i = 0; i < 6; ++i) vp[i] = sqi::uf(R(kPaClVportXscale + 4 * i));
+        // UNVERIFIED: IEEE single precision up to the fixed-point conversion (QUANT_MODE "from IEEE to fixed-point")
         const float* p = v.pos;
-        rw = vte >> 10 & 1 ? 1.0 / p[3] : p[3];
-        x = vte >> 8 & 1 ? p[0] : p[0] * rw, y = vte >> 8 & 1 ? p[1] : p[1] * rw;
-        z = vte >> 9 & 1 ? p[2] : p[2] * rw;
-        if (vte & 1) x *= vp[0];
-        if (vte & 2) x += vp[1];
-        if (vte & 4) y *= vp[2];
-        if (vte & 8) y += vp[3];
-        if (vte & 16) z *= vp[4];
-        if (vte & 32) z += vp[5];
-        if (mode >> 16 & 1) x += sext(wo & 0x7fff, 15), y += sext(wo >> 16 & 0x7fff, 15);
-        if (!(vtx & 1)) x += 0.5, y += 0.5; // PIX_CENTER 0: centres at 0.0 move onto the grid of .5
+        const float w = vte >> 10 & 1 ? 1.0f / p[3] : p[3];
+        float fx = vte >> 8 & 1 ? p[0] : p[0] * w, fy = vte >> 8 & 1 ? p[1] : p[1] * w;
+        float fz = vte >> 9 & 1 ? p[2] : p[2] * w;
+        if (vte & 1) fx *= vp[0];
+        if (vte & 2) fx += vp[1];
+        if (vte & 4) fy *= vp[2];
+        if (vte & 8) fy += vp[3];
+        if (vte & 16) fz *= vp[4];
+        if (vte & 32) fz += vp[5];
+        if (mode >> 16 & 1) fx += static_cast<float>(sext(wo & 0x7fff, 15)), fy += static_cast<float>(sext(wo >> 16 & 0x7fff, 15));
+        if (!(vtx & 1)) fx += 0.5f, fy += 0.5f; // PIX_CENTER 0: centres at 0.0 move onto the grid of .5
+        x = fx, y = fy, z = fz, rw = w;
     }
 
     // UNVERIFIED: primitives with a NaN or infinite window coordinate are dropped (PA_CL_NANINF_CNTL is not modelled)
@@ -1915,7 +1917,8 @@ private:
     // A line: clipped in clip space, then PA_SU_LINE_CNTL WIDTH 15:0 "1/2 width of line, in subpixels; (16.0)
     // fixed" (UNVERIFIED: a subpixel is 1/16 pixel, mesa r600_state.c:569 writes 12.4). PA_SC_LINE_CNTL
     // EXPAND_LINE_WIDTH 9 "expanded by the 1/cos(a)": a rectangle of the width; without it the width along the minor
-    // axis. UNVERIFIED, GL rule: no extension at the ends, attributes of the pixel centre projected onto the line.
+    // axis. UNVERIFIED: no extension at the ends; the quad's corners carry the parameters of their end vertex, so
+    // parameters follow the major axis (parallelogram, as Vulkan non-strict lines) instead of GL's projection.
     void line(const Vtx* a, const Vtx* b, const Vtx* provoking, bool front = true, const double* dz = nullptr) {
         using namespace mm;
         ++count.lines;
@@ -1961,34 +1964,13 @@ private:
         double off = dz ? *dz : 0;
         if (!dz && R(kPaSuScModeCntl) >> 13 & 1) off = poly_offset(0, std::max(std::fabs(z0), std::fabs(z1)), false);
         const int64_t cx[4] = {X0 - ox, X0 + ox, X1 + ox, X1 - ox}, cy[4] = {Y0 - oy, Y0 + oy, Y1 + oy, Y1 - oy};
-        const double len2 = static_cast<double>(dx) * static_cast<double>(dx) + static_cast<double>(dy) * static_cast<double>(dy);
-        std::array<Vtx, 4> cv;
         SVtx q[4];
         for (int k = 0; k < 4; ++k) {
-            const double t = (static_cast<double>(cx[k] - X0) * static_cast<double>(dx) +
-                              static_cast<double>(cy[k] - Y0) * static_cast<double>(dy)) / len2;
-            const double rw = rw0 + t * (rw1 - rw0);
-            cv[k] = line_vtx(*a, *b, t, rw0, rw1, rw);
-            q[k] = {cx[k], cy[k], z0 + t * (z1 - z0) + off, rw, &cv[k]};
+            const bool end = k >= 2;
+            q[k] = {cx[k], cy[k], (end ? z1 : z0) + off, end ? rw1 : rw0, end ? b : a};
         }
         prim_ = PrimCtx{PrimCtx::kLine};
         quad_raster(q, front, provoking);
-    }
-
-    // Parameters at t along a window-space line: perspective correct, or linear for linear parameters
-    Vtx line_vtx(const Vtx& a, const Vtx& b, double t, double rwa, double rwb, double rw) const {
-        auto mix = [](double x, double y, double u) { return x + u * (y - x); };
-        Vtx r;
-        r.params = a.params & b.params, r.has_pos = true;
-        for (uint32_t k = 0; k < 32; ++k) {
-            if (!(r.params >> k & 1)) continue;
-            const bool lin = cl_.linear_params >> k & 1 || rw == 0;
-            for (int c = 0; c < 4; ++c) {
-                const double pa = sqi::uf(a.param[k][c]), pb = sqi::uf(b.param[k][c]);
-                r.param[k][c] = sqi::fu(static_cast<float>(lin ? mix(pa, pb, t) : mix(pa * rwa, pb * rwb, t) / rw));
-            }
-        }
-        return r;
     }
 
     // A point: dropped when its vertex is outside a plane (no clipping). Square of PA_SU_POINT_SIZE HEIGHT 15:0,
