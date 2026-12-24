@@ -160,20 +160,20 @@ bool Ctx::setup_targets() {
         ++nrt;
     }
     ds_on = false;
-    if (s.zs.valid() && select_ds(s.zs.fmt)) {
+    if (s.zs.valid() && (s.zs.codec || select_ds(s.zs.fmt))) {
         int32_t w, h;
-        const uint32_t bpp = pipe::fmt_info(s.zs.fmt).bytes;
+        const uint32_t bpp = s.zs.codec ? 4u : pipe::fmt_info(s.zs.fmt).bytes;
         if (surface_extent(s.zs, vram_size, bpp, w, h)) {
             any = true;
             fbw = w < fbw ? w : fbw, fbh = h < fbh ? h : fbh;
             auto plane = [&](const pipe::Surface& a, uint32_t offset) {
                 limit_layers(a);
                 auto* base = mem_at(vram, a.mem.vram) + offset;
-                return DsPlane{base, base, a.layer_stride, a.pitch, pipe::fmt_info(a.fmt).bytes};
+                return DsPlane{base, base, a.layer_stride, a.pitch, a.codec ? 4u : pipe::fmt_info(a.fmt).bytes};
             };
-            ds.z = plane(s.zs, 0);
+            ds.z = plane(s.zs, 0), ds.codec = s.zs.codec;
             ds.test = s.ds.depth_test, ds.write = s.ds.depth_write, ds.zfunc = s.ds.depth_func;
-            ds.stencil = s.ds.stencil && pipe::fmt_has_stencil(pipe::stencil_target(s).fmt);
+            ds.stencil = s.ds.stencil && (s.zs.codec && !s.stencil.valid() ? s.zs.codec->s_bits != 0 : pipe::fmt_has_stencil(pipe::stencil_target(s).fmt));
             ds.separate = {};
             if (ds.stencil && s.stencil.valid()) {
                 const auto& a = s.stencil;
@@ -183,8 +183,8 @@ bool Ctx::setup_targets() {
             }
             ds.face[0] = s.ds.front, ds.face[1] = s.ds.back;
             ds.bounds = s.ds.bounds, ds.zmin = s.ds.zmin, ds.zmax = s.ds.zmax;
-            ds.quad = select_ds(s.zs.fmt, ds.stencil || ds.bounds); // z_quad has no bounds test
-            if (!ds.stencil && !ds.bounds && ds.test) {
+            ds.quad = ds.codec ? ds_codec_quad : select_ds(s.zs.fmt, ds.stencil || ds.bounds); // z_quad has no bounds test
+            if (!ds.codec && !ds.stencil && !ds.bounds && ds.test) {
                 if (DsFn jds = jit_rop::lookup_ds(s.zs.fmt, ds.zfunc, ds.write)) {
                     ds.quad = jds;
                     ds_clamped_01 = (s.zs.fmt == PipeFmt::kZ24UnormS8Uint || s.zs.fmt == PipeFmt::kZ16Unorm);
@@ -192,7 +192,7 @@ bool Ctx::setup_targets() {
             }
             ds_on = ds.test || ds.stencil || ds.bounds;
             // Two unorm steps: one step at z >= 0.5 can round to the same stored value (rounded conversion)
-            zres = s.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : s.zs.fmt == PipeFmt::kZ24UnormS8Uint ? 2.0f / 16777216.0f : 0.0f;
+            zres = ds.codec ? 0.0f : s.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : s.zs.fmt == PipeFmt::kZ24UnormS8Uint ? 2.0f / 16777216.0f : 0.0f;
         }
     }
     if (!ds_on && s.zs.fmt != PipeFmt::kZ32Float && s.zs.fmt != PipeFmt::kZ32FloatS8X24Uint) zres = zres ? zres : 2.0f / 16777216.0f;

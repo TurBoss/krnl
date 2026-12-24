@@ -336,6 +336,48 @@ float point_coverage(const Tri& t, int32_t x, int32_t y) {
 
 } // namespace
 
+// Depth words of a driver's encoding (pipe::DepthCodec): the fragment depth rounded to its bits, the stencil in its bits
+uint32_t ds_codec_quad(const Ds& ds, int32_t qx, int32_t qy, const float z[4], uint32_t mask, bool front) {
+    const pipe::DepthCodec& c = *ds.codec;
+    uint8_t* px = ds.z.at(qx, qy);
+    uint8_t* sx = ds.separate.base ? ds.separate.at(qx, qy) : nullptr;
+    const pipe::Stencil& sf = ds.face[front ? 0 : 1];
+    const uint32_t smax = sx ? 255u : (1u << c.s_bits) - 1u, sfield = smax << c.s_shift;
+    const uint32_t ref = uint32_t{sf.ref} & smax, smask = uint32_t{sf.mask} & smax, wmask = uint32_t{sf.writemask} & smax;
+    uint32_t pass = 0;
+    for (uint32_t l = 0; l < 4; ++l) {
+        if (!(mask >> l & 1)) continue;
+        uint8_t* p = quad_px(px, ds.z.pitch, 4, l);
+        uint8_t* sp = sx ? quad_px(sx, ds.separate.pitch, ds.separate.bpp, l) : nullptr;
+        const uint32_t word = ld32(p), zs = word & c.mask, zi = c.enc(fm::clamp(z[l], 0.0f, 1.0f)) & c.mask;
+        const uint32_t sv = sp ? *sp : c.s_bits ? (word & sfield) >> c.s_shift : 0u;
+        if (ds.bounds) {
+            const float zb = c.dec(zs);
+            if (!(zb >= ds.zmin && zb <= ds.zmax)) continue;
+        }
+        // fewer stencil bits: an increment above the top saturates, other results keep their low bits
+        auto op = [&](PipeStencilOp o) {
+            const uint32_t n = stencil_op(o, sv, ref);
+            return n > smax ? (n == smax + 1 && o == PipeStencilOp::kIncrSat ? smax : n & smax) : n;
+        };
+        bool ok = true;
+        uint32_t nsv = sv;
+        if (ds.stencil && !cmp(sf.func, ref & smask, sv & smask)) nsv = op(sf.fail), ok = false;
+        if (ok && ds.test && !(c.ordered ? cmp(ds.zfunc, zi, zs) : cmp(ds.zfunc, c.dec(zi), c.dec(zs)))) {
+            if (ds.stencil) nsv = op(sf.zfail);
+            ok = false;
+        }
+        if (ok && ds.stencil) nsv = op(sf.zpass);
+        const uint32_t s2 = (sv & ~wmask) | (nsv & wmask);
+        if (sp && s2 != sv) *sp = static_cast<uint8_t>(s2);
+        uint32_t nw = ok && ds.test && ds.write ? (word & ~c.mask) | zi : word;
+        if (!sp && c.s_bits) nw = (nw & ~sfield) | s2 << c.s_shift;
+        if (nw != word) st32(p, nw);
+        if (ok) pass |= 1u << l;
+    }
+    return pass;
+}
+
 // Logic op on normalized targets: bitwise on the packed values, then the write mask (GL 2.1 section 4.1.10)
 void rt_logic(const Rt& rt, uint8_t* px, uint32_t pitch, const ip::Reg& col, const ip::Reg& src1, uint32_t mask) {
     uint8_t src[64];

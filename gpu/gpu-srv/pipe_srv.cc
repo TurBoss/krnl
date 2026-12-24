@@ -1665,11 +1665,13 @@ pipe::Texture target_texture(const pipe::Surface& s) {
     return t;
 }
 
-// Rows of a driver-layout target the CPU writes in place: the level's view, offsets from pixels
+// Rows of a driver-layout target the CPU writes in place: the level's view, offsets from pixels; depth of the driver's
+// layout in its own encoding (TexelView::codec)
 bool target_view(fb::FbDev* dev, const pipe::Surface& s, pipe::TexelView& v) {
-    if (s.driver_zs || s.pitch || !dev->cpu_tex_view || !dev->cpu_tex_view(dev, target_texture(s), s.level, v)) return false;
-    const uint64_t end = v.off + v.slice * s.layer + uint64_t{v.pitch} * (s.height - 1) + uint64_t{s.width} * pipe::fmt_info(s.fmt).bytes;
-    return !v.texel && v.pitch && v.fmt == s.fmt && end <= dev->vram_bytes;
+    if ((s.pitch && !s.driver_zs) || !dev->cpu_tex_view || !dev->cpu_tex_view(dev, target_texture(s), s.level, v)) return false;
+    const uint32_t bpp = v.codec ? 4u : pipe::fmt_info(s.fmt).bytes;
+    const uint64_t end = v.off + v.slice * s.layer + uint64_t{v.pitch} * (s.height - 1) + uint64_t{s.width} * bpp;
+    return !v.texel && v.pitch && (v.codec || (!s.driver_zs && v.fmt == s.fmt)) && end <= dev->vram_bytes;
 }
 
 // A software target the CPU reaches: linear surfaces and driver layouts with a view in place, tiled colour through the
@@ -1694,7 +1696,7 @@ bool fixed_sw_texture(fb::FbDev* dev, const pipe::Texture& t, Vec<pipe::TexelVie
         pipe::TexelView v;
         if (!dev->cpu_tex_view(dev, t, l, v) || (l && (v.texel != nullptr) != decode)) return false;
         decode = v.texel != nullptr;
-        if (!v.texel && (!v.pitch || !g_sw_backend.fmt_caps || !(g_sw_backend.fmt_caps(v.fmt) & abi::kFmtCapFilter))) return false;
+        if (v.codec || (!v.texel && (!v.pitch || !g_sw_backend.fmt_caps || !(g_sw_backend.fmt_caps(v.fmt) & abi::kFmtCapFilter)))) return false;
         if (views && !views->push(v)) return false;
     }
     return true;
@@ -1772,7 +1774,7 @@ bool fixed_sw_tris(fb::FbDev* dev, const pipe::State& st, const fb::tnl::Batch& 
     uint8_t* const vram = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(dev->pixels));
     // targets as the box of them, sharing its origin
     auto view = [&](pipe::Surface& t, uint8_t* at, uint32_t pitch) {
-        const uint32_t bpp = pipe::fmt_info(t.fmt).bytes;
+        const uint32_t bpp = t.codec ? 4u : pipe::fmt_info(t.fmt).bytes;
         t.mem = {reinterpret_cast<uintptr_t>(at), uint64_t{pitch} * (box.h - 1) + uint64_t{box.w} * bpp};
         t.width = box.w, t.height = box.h, t.pitch = pitch, t.tiling = 0, t.driver_zs = false, t.sample_stride = t.mem.size;
     };
@@ -1787,8 +1789,8 @@ bool fixed_sw_tris(fb::FbDev* dev, const pipe::State& st, const fb::tnl::Batch& 
             return view(to, cv.at(), cv.pitch()), true;
         }
         if (target_view(dev, t, v)) {
-            const uint64_t at = v.off + v.slice * t.layer + uint64_t{box.y} * v.pitch + uint64_t{box.x} * bpp;
-            return view(to, vram + at, v.pitch), true;
+            const uint64_t at = v.off + v.slice * t.layer + uint64_t{box.y} * v.pitch + uint64_t{box.x} * (v.codec ? 4u : bpp);
+            return to.codec = v.codec, view(to, vram + at, v.pitch), true;
         }
         if (!t.driver_zs && t.pitch) return view(to, vram + t.mem.vram + uint64_t{box.y} * t.pitch + uint64_t{box.x} * bpp, t.pitch), true;
         if (!f.rows[i].resize(size_t{box.w} * box.h * bpp) ||

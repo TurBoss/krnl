@@ -73,6 +73,16 @@ struct Mem {
 
 // Linear surfaces: mem starts at the level/layer, pitch in bytes. A texture in a driver layout
 // (FbDev::pipe_tex_size) has pitch 0: mem is the whole texture and the other fields locate the level.
+// Depth words in a driver's own encoding, which the software pipe tests and writes in place (FbDev::cpu_tex_view of a
+// driver_zs target): floating depth with a short mantissa, packed stencil
+struct DepthCodec {
+    uint32_t (*enc)(float z) = nullptr;    // the depth bits of a window depth in [0, 1], rounded as the hardware does
+    float (*dec)(uint32_t bits) = nullptr; // the window depth of stored depth bits
+    uint32_t mask = 0;                     // the depth bits of a 32-bit word
+    uint32_t s_shift = 0, s_bits = 0;      // the stencil bits of the word, none for 0
+    bool ordered = true;                   // depth bits compare as unsigned integers, else as dec() values
+};
+
 struct Surface {
     Mem mem;
     uint32_t width = 0, height = 0, pitch = 0;
@@ -87,6 +97,7 @@ struct Surface {
     uint64_t sample_stride = 0; // linear: bytes from one sample's plane to the next
     uint32_t layers = 1;        // render targets: above 1, the geometry shader selects one from layer on
     uint64_t layer_stride = 0;  // linear: bytes from one of these to the next
+    const DepthCodec* codec = nullptr; // software pipe: linear depth words of a driver's encoding
     bool valid() const { return fmt != PipeFmt::kNone; }
 };
 // One sample of a linear surface as a surface of its own
@@ -143,6 +154,7 @@ struct TexelView {
     // Texel (x, y) of layer or slice z as RGBA floats, for layouts without rows; ctx is the driver's
     void (*texel)(const TexelView& v, uint32_t x, uint32_t y, uint32_t z, float out[4]) = nullptr;
     const void* ctx = nullptr;
+    const DepthCodec* codec = nullptr; // a depth target: rows of 32-bit words in this encoding
 };
 
 struct TexBinding {

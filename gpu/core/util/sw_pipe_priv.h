@@ -161,12 +161,14 @@ struct Ds {
     float zmin, zmax;
     pipe::Stencil face[2]; // front, back
     DsFn quad;
+    const pipe::DepthCodec* codec = nullptr; // depth words of a driver's encoding
 };
 
 // Shared fragment / surface helpers (defined in sw_pipe_rast.cc)
 void rt_logic(const Rt& rt, uint8_t* px, uint32_t pitch, const ip::Reg& col, const ip::Reg& src1, uint32_t mask);
 bool select_rt(PipeFmt fmt, bool blend, RtFn& fn, bool& unorm);
 DsFn select_ds(PipeFmt fmt, bool stencil = true);
+uint32_t ds_codec_quad(const Ds& ds, int32_t qx, int32_t qy, const float z[4], uint32_t mask, bool front);
 bool surface_extent(const pipe::Surface& s, uint64_t vram_size, uint32_t bpp, int32_t& w, int32_t& h);
 
 struct HashEnt {

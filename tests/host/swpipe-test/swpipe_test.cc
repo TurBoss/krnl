@@ -515,6 +515,106 @@ static void test_depth() {
     }
 }
 
+// Depth words of a driver's encoding (pipe::DepthCodec), tested and written in place
+static uint32_t ub(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static uint32_t ld32(const uint8_t* p) { uint32_t u; memcpy(&u, p, 4); return u; }
+static uint32_t codec_unorm24(float z) { return sw::unorm24(z); }
+static float codec_unorm24_z(uint32_t b) { return float(b / 16777215.0); }
+static uint32_t codec_e7m17(float z) { // unsigned float of SiS 315 Z24S8 buffers, mantissa truncated
+    if (!(z > 0.0f)) return 0;
+    if (z >= 1.0f) return 64u << 17;
+    const uint32_t b = ub(z);
+    const int32_t e = int32_t(b >> 23 & 0xff) - 127 + 64;
+    return e <= 0 ? 0 : uint32_t(e) << 17 | (b & 0x7fffff) >> 6;
+}
+static float codec_e7m17_z(uint32_t w) { return w >> 17 ? bf((((w >> 17) - 64 + 127) << 23) | (w & 0x1ffff) << 6) : 0.0f; }
+static uint32_t codec_d28(float z) { // D28S4 of the Kyro: a zero marker above every depth, so words are not ordered
+    const uint32_t b = ub(z);
+    if (!(b & 0x7fffffff)) return 0x80800000u;
+    return (((b >> 23) - 101) & 511) << 23 | (b >> 1 & 0x3ffff0);
+}
+static float codec_d28_z(uint32_t w) {
+    int32_t e = int32_t(w >> 23);
+    if (e == 257 || e == 511) return 0.0f;
+    if (e & 256) e -= 512;
+    e += 101;
+    return e <= 0 ? 0.0f : bf(uint32_t(e < 255 ? e : 254) << 23 | (w & 0x3ffff0) << 1);
+}
+
+static void test_depth_codec() {
+    static const pipe::DepthCodec unorm24{codec_unorm24, codec_unorm24_z, 0xffffffu, 24, 8, true};
+    static const pipe::DepthCodec e7m17{codec_e7m17, codec_e7m17_z, 0xffffffu, 24, 8, true};
+    static const pipe::DepthCodec d28{codec_d28, codec_d28_z, 0xfffffff0u, 0, 4, false};
+    auto quads = [](Scene& sc, uint32_t seed) { // overlapping quads at random depths, depth funcs and stencil operations
+        sc.shaders(vs_pass(1), fs_vary(0));
+        for (uint32_t i = 0; i < 24; ++i) {
+            seed = seed * 1103515245u + 12345u;
+            const float x0 = float(seed >> 8 & 15) / 16 * 2 - 1, y0 = float(seed >> 12 & 15) / 16 * 2 - 1, zz = float(seed >> 16 & 1023) / 1024 * 2 - 1;
+            const float r = float(i) / 24, x1 = x0 + 0.75f, y1 = y0 + 0.75f;
+            sc.st.ds.depth_func = static_cast<abi::PipeCompare>(1 + (seed >> 26) % 6);
+            sc.st.ds.front.zpass = sc.st.ds.back.zpass = static_cast<abi::PipeStencilOp>(seed >> 29);
+            sc.verts({x0, y0, zz, 1, r, 1 - r, 0, 1, x1, y0, zz, 1, r, 1 - r, 0, 1, x0, y1, zz, 1, r, 1 - r, 0, 1, x1, y1, zz, 1, r, 1 - r, 0, 1}, 2);
+            sc.draw(abi::PipePrim::kTriangleStrip, 4);
+        }
+    };
+    auto setup = [](Scene& sc, const pipe::DepthCodec* c) {
+        sc.st.ds.depth_test = sc.st.ds.depth_write = sc.st.ds.stencil = true;
+        sc.st.ds.front = sc.st.ds.back = {abi::PipeCompare::kAlways, abi::PipeStencilOp::kKeep, abi::PipeStencilOp::kKeep, abi::PipeStencilOp::kIncrSat, 3, 0xff, 0xff};
+        sc.clear(0, 0, 0, 0, 1.0f, 0);
+        if (c) { // the clear in the codec's words
+            for (uint32_t y = 0; y < sc.h; ++y)
+                for (uint32_t x = 0; x < sc.w; ++x) {
+                    const uint32_t w = c->enc(1.0f);
+                    memcpy(px(sc.st.zs, x, y), &w, 4);
+                }
+            sc.st.zs.codec = c;
+        }
+    };
+    // unorm24 as a codec draws what Z24S8 draws
+    for (uint32_t seed = 1; seed < 6; ++seed) {
+        Scene a(48, 48, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kZ24UnormS8Uint), b(48, 48, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kZ24UnormS8Uint);
+        setup(a, nullptr), setup(b, &unorm24);
+        quads(a, seed), quads(b, seed);
+        uint32_t bad = 0;
+        for (uint32_t y = 0; y < 48; ++y)
+            bad += memcmp(px(a.st.color[0], 0, y), px(b.st.color[0], 0, y), 48 * 4) != 0 || memcmp(px(a.st.zs, 0, y), px(b.st.zs, 0, y), 48 * 4) != 0;
+        CHECKM(bad == 0, "unorm24 codec seed %u: %u rows differ", seed, bad);
+    }
+    // floating depth: a second pass with EQUAL meets the first one's words, LESS keeps the nearer quad
+    for (const pipe::DepthCodec* c : {&e7m17, &d28}) {
+        Scene sc(32, 32, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kZ24UnormS8Uint);
+        setup(sc, c);
+        sc.st.ds.stencil = false;
+        auto quad = [&](float z0, float z1, float g) {
+            sc.shaders(vs_pass(1), fs_vary(0));
+            sc.verts({-1, -1, z0, 1, 0, g, 0, 1, 1, -1, z0, 1, 0, g, 0, 1, -1, 1, z1, 1, 0, g, 0, 1, 1, 1, z1, 1, 0, g, 0, 1}, 2);
+            sc.draw(abi::PipePrim::kTriangleStrip, 4);
+        };
+        sc.st.ds.depth_func = abi::PipeCompare::kLess;
+        quad(-0.99f, 0.3f, 0.5f);
+        sc.st.ds.depth_func = abi::PipeCompare::kEqual;
+        quad(-0.99f, 0.3f, 1.0f);
+        uint32_t miss = 0;
+        for (uint32_t y = 0; y < 32; ++y)
+            for (uint32_t x = 0; x < 32; ++x) miss += (ld32(px(sc.st.color[0], x, y)) >> 8 & 255) != 255;
+        CHECKM(miss == 0, "codec %s: %u pixels failed the equal pass", c == &d28 ? "D28S4" : "E7M17", miss);
+        sc.st.ds.depth_func = abi::PipeCompare::kLess;
+        quad(0.5f, 0.5f, 0.0f); // behind
+        quad(-1.0f, -1.0f, 0.25f); // window z 0: the D28S4 zero marker sorts first through dec()
+        const uint32_t g = ld32(px(sc.st.color[0], 16, 16)) >> 8 & 255;
+        CHECKM(g == 64, "codec %s: green %u after the nearer and farther quads", c == &d28 ? "D28S4" : "E7M17", g);
+    }
+    // four stencil bits: increments saturate at 15, the bits above the stencil stay
+    Scene sc(16, 16, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kZ24UnormS8Uint);
+    setup(sc, &d28);
+    sc.st.ds.depth_test = false;
+    sc.shaders(vs_pass(1), fs_vary(0));
+    sc.verts({-1, -1, 0, 1, 1, 1, 1, 1, 1, -1, 0, 1, 1, 1, 1, 1, -1, 1, 0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1}, 2);
+    for (int i = 0; i < 20; ++i) sc.draw(abi::PipePrim::kTriangleStrip, 4);
+    const uint32_t w = ld32(px(sc.st.zs, 8, 8));
+    CHECKM((w & 15) == 15 && (w & ~15u) == (codec_d28(1.0f) & ~15u), "D28S4 word %08x after 20 increments", w);
+}
+
 static void test_stencil(PipeFmt zfmt) {
     Scene sc(32, 32, PipeFmt::kR32G32B32A32Float, zfmt);
     sc.clear(0, 0, 0, 0, 1.0f, 0);
@@ -2609,6 +2709,7 @@ int main(int argc, char** argv) {
     test_user_clip();
     test_guard_band();
     test_depth();
+    test_depth_codec();
     test_stencil(PipeFmt::kZ24UnormS8Uint);
     test_stencil(PipeFmt::kZ32FloatS8X24Uint);
     test_blend();
