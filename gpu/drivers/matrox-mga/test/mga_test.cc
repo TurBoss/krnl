@@ -15,6 +15,7 @@
 #include "drivers/matrox-mga/mga_tvp3026.cc"
 namespace fb { using namespace mga; }
 #include "drivers/matrox-mga/test/emu.h"
+#include "core/util/sw_pipe_fixed.h"
 #include <set>
 
 // The probe, which is not part of this test, refers to these
@@ -635,12 +636,15 @@ void test_pictures(CardKind kind, uint32_t rounds) {
             }
         }
         for (const std::string& n : g_notes) check(kept(n), "%s: %s reported missing", g_where.c_str(), n.c_str());
-        // the card compares alpha in 8 bits: thresholds between two steps make the software do the same
-        if (!soft && f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
+        // the card compares alpha in 8 bits, the software route in the target's fixed point (alpha_test_steps(), GL 2.1
+        // sections 4.1.4 and 2.14.9): thresholds between two steps make the reference do the same
+        const float sw_steps = soft ? std::fabs(gpu::sw::alpha_test_steps(st->color[0].fmt)) : 0.0f;
+        if ((!soft || sw_steps != 0.0f) && f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
             if (f->alpha_func == PipeCompare::kEqual) f->alpha_func = ref ? PipeCompare::kGreaterEqual : PipeCompare::kLessEqual;
             if (f->alpha_func == PipeCompare::kNotEqual) f->alpha_func = ref ? PipeCompare::kLess : PipeCompare::kGreater;
             const bool below = f->alpha_func == PipeCompare::kLess || f->alpha_func == PipeCompare::kGreaterEqual;
-            f->alpha_ref = (static_cast<float>(ref) + (below ? -0.5f : 0.5f)) / 255;
+            const uint32_t top = soft ? static_cast<uint32_t>(sw_steps) : 255, step = (2 * ref * top + 255) / 510;
+            f->alpha_ref = (static_cast<float>(step) + (below ? -0.5f : 0.5f)) / static_cast<float>(top);
         }
         for (uint32_t u = 0; u < 2 && !soft; ++u)
             if (units >> u & 1) limit_levels(st->tex[1][u], g400);
