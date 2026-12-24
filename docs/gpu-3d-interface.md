@@ -542,6 +542,10 @@ which runs its triangles without sending them), colour sums above one (3dfx-vood
 results above the top of fewer bits saturate for increments and keep their low bits otherwise. The SiS 315 stores Z24S8
 as an unsigned float E7M17 (in place), the VPro EyeZ24 of its scaled depth beside a stencil plane (staged with the
 stencil in bits 31:24), the Kyro D28S4 with a zero marker that sorts above every depth (`ordered` false, staged).
+gpu-srv never assumes the place of the depth bits in a word of the driver: staged rows of `pipe_tex_read`/
+`pipe_tex_write` are in the pipe format (Z24S8: depth in bits 23:0), views in place and the staged words of
+`pipe_zs_words` carry the driver's codec, which software draws and clears both honour (R3xx Z24S8: depth in bits 31:8,
+stencil in 7:0).
 
 **Drivers.** A driver needs `fixed_exact`, and `cpu_tex_view` when it samples textures in its own layout.
 `fixed_exact_by_notes()` (fb_drv.h) runs the driver's state translation with the `mode_missing` notes taken; state

@@ -461,10 +461,25 @@ bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, con
     }
     auto clear_zs = [&](const pipe::Surface& z, bool cd, uint8_t smask) {
         int32_t w, h;
-        const uint32_t zb = pipe::fmt_info(z.fmt).bytes;
-        if ((!cd && !smask) || !select_ds(z.fmt) || !surface_extent(z, vram_size, zb, w, h)) return;
+        const uint32_t zb = z.codec ? 4u : pipe::fmt_info(z.fmt).bytes;
+        if ((!cd && !smask) || !(z.codec || select_ds(z.fmt)) || !surface_extent(z, vram_size, zb, w, h)) return;
         uint8_t px[8] = {}, wm[8] = {};
         const float d = fm::clamp(clear.depth, 0.0f, 1.0f);
+        if (z.codec) {
+            // words in the driver's encoding: its depth bits and stencil field
+            const pipe::DepthCodec& c = *z.codec;
+            const uint32_t smax = c.s_bits ? (1u << c.s_bits) - 1u : 0u;
+            const uint32_t m = (cd ? c.mask : 0u) | (uint32_t{smask} & smax) << c.s_shift;
+            const uint32_t v = ((c.enc(d) & c.mask) | (uint32_t{clear.stencil} & smax) << c.s_shift) & m;
+            const Rect32 r = clear_rect(st, w, h);
+            uint8_t* base = mem_at(vram, z.mem.vram);
+            for (int32_t y = r.y0; m && y < r.y1; ++y)
+                for (int32_t x = r.x0; x < r.x1; ++x) {
+                    uint8_t* p = base + uint64_t(y) * z.pitch + uint64_t(x) * 4u;
+                    st32(p, (ld32(p) & ~m) | v);
+                }
+            return;
+        }
         if (z.fmt == PipeFmt::kZ16Unorm) {
             st16(px, static_cast<uint16_t>(unorm(d, 65535)));
             wm[0] = wm[1] = cd ? 0xff : 0;

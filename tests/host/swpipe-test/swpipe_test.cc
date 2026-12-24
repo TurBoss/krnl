@@ -613,6 +613,25 @@ static void test_depth_codec() {
     for (int i = 0; i < 20; ++i) sc.draw(abi::PipePrim::kTriangleStrip, 4);
     const uint32_t w = ld32(px(sc.st.zs, 8, 8));
     CHECKM((w & 15) == 15 && (w & ~15u) == (codec_d28(1.0f) & ~15u), "D28S4 word %08x after 20 increments", w);
+    // clears in the codec's words: Z24 above the stencil (R3xx ZB_FORMAT), scissored, depth or stencil alone
+    static const pipe::DepthCodec z24s8_hi{[](float z) { return sw::unorm24(z) << 8; }, [](uint32_t b) { return float((b >> 8) / 16777215.0); },
+                                           0xffffff00u, 0, 8, true};
+    Scene cs(16, 16, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kZ24UnormS8Uint);
+    cs.st.zs.codec = &z24s8_hi;
+    cs.st.ds.depth_write = true, cs.st.ds.front.writemask = 0xff;
+    cs.clear(0, 0, 0, 0, 1.0f, 0x5a, 7);
+    cs.st.scissor_en = true, cs.st.scissor = {4, 4, 8, 8};
+    cs.clear(0, 0, 0, 0, 0.5f, 0, abi::kPipeClearDepth);
+    cs.st.scissor = {6, 6, 2, 2};
+    cs.clear(0, 0, 0, 0, 0.0f, 0x13, abi::kPipeClearStencil);
+    uint32_t cbad = 0;
+    for (uint32_t y = 0; y < 16; ++y)
+        for (uint32_t x = 0; x < 16; ++x) {
+            const bool in = x >= 4 && x < 12 && y >= 4 && y < 12, sin = x >= 6 && x < 8 && y >= 6 && y < 8;
+            const uint32_t want = (in ? sw::unorm24(0.5f) << 8 : 0xffffff00u) | (sin ? 0x13u : 0x5au);
+            cbad += ld32(px(cs.st.zs, x, y)) != want;
+        }
+    CHECKM(cbad == 0, "clears in the R3xx Z24S8 words: %u pixels differ", cbad);
 }
 
 static void test_stencil(PipeFmt zfmt) {
