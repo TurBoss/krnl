@@ -960,7 +960,7 @@ bool reads_ddy(const gpu::shader::Module& m) {
 // the point sprite coordinates lowered into variants
 uint32_t fs_variant_id(ProgObj& p) {
     const GlContext& g = ctx();
-    const uint32_t af = p.user_fs && !(p.prg.int_outputs & 1u) ? ff_alpha_code(g) : 0u;
+    const uint32_t af = p.user_fs && !(p.prg.int_outputs & 1u) ? ff_alpha_code(g) : 0u, abits = af ? alpha_test_bits(g) : 0u;
     const uint32_t coords = S()->points && misc_cap_on<GL_POINT_SPRITE>() ? g.coord_replace : 0u;
     const uint32_t faces = coords ? S()->points : 0u;
     // Fixed-point buffers clamp on their own; the alpha test tells both cases apart
@@ -980,14 +980,14 @@ uint32_t fs_variant_id(ProgObj& p) {
     if (af) {
         Vec<uint32_t>& cb = p.cb[1];
         if (cb.size() <= at && !cb.resize((at / 4u + 1u) * 4u)) return set_err(GL_OUT_OF_MEMORY), p.fs_id;
-        const uint32_t ref = fbits(clamp ? sat(g.alpha_ref) : g.alpha_ref);
+        const uint32_t ref = fbits(alpha_test_ref(g, abits, clamp));
         if (cb[at] != ref) cb[at] = ref, ++p.cb_gen[1];
     }
     for (const FsVariant& v : p.fs_variants)
-        if (v.af == af && v.coords == coords && v.faces == faces && v.clamp == clamp && v.flat == flat && v.up == up && v.unmask == unmask) return v.id ? v.id : p.fs_id;
+        if (v.af == af && v.abits == abits && v.coords == coords && v.faces == faces && v.clamp == clamp && v.flat == flat && v.up == up && v.unmask == unmask) return v.id ? v.id : p.fs_id;
     constexpr uint32_t kSame = ~0u;
     uint32_t id = create_edited_shader(p.prg.fs, kSame, [&](gpu::shader::Module& m) {
-        const bool sprite = coords && lower_point_coords(m, coords, faces), alpha = af && lower_alpha_test(m, af, at, clamp);
+        const bool sprite = coords && lower_point_coords(m, coords, faces), alpha = af && lower_alpha_test(m, af, at, clamp, abits);
         const bool sat_out = clamp && draw_unclamped(g) && lower_color_clamp(m, p.prg.int_outputs);
         for (gpu::shader::Io& in : m.inputs)
             if (flat && in.sem == gpu::shader::Sem::kColor && in.index < 2 && !p.prg.color_qualified[in.index])
@@ -1004,7 +1004,7 @@ uint32_t fs_variant_id(ProgObj& p) {
     });
     if (!id) return p.fs_id; // the next draw tries again
     if (id == kSame) id = 0;
-    if (!p.fs_variants.push(FsVariant{af, coords, faces, clamp, flat, up, unmask, id})) {
+    if (!p.fs_variants.push(FsVariant{af, abits, coords, faces, clamp, flat, up, unmask, id})) {
         pipe_shader_destroy(id);
         return set_err(GL_OUT_OF_MEMORY), p.fs_id;
     }
@@ -2197,10 +2197,11 @@ bool ff_state_key(FfKey& k, uint32_t pix, uint32_t pvm) {
             f.src_rgb[i] = tu.src_rgb[i], f.src_a[i] = tu.src_alpha[i], f.op_rgb[i] = tu.op_rgb[i], f.op_a[i] = tu.op_alpha[i];
     }
     const uint32_t af = ff_alpha_code(g);
+    const uint64_t abits = af ? uint64_t{alpha_test_bits(g)} << kFfAlphaBitsShift : 0u;
     const uint32_t fm = ff_fog_code(g);
     const uint64_t noclamp = fragment_clamp(g) ? 0u : kFfNoClamp;
     if (pix) {
-        k.state = (af << kFfAlphaShift) | (fm << kFfFogShift) | noclamp | uint64_t{pix} << 48;
+        k.state = (af << kFfAlphaShift) | (fm << kFfFogShift) | noclamp | uint64_t{pix} << 48 | abits;
         return true;
     }
     const uint32_t lit = g.lighting_en ? 1u : 0u;
@@ -2228,7 +2229,7 @@ bool ff_state_key(FfKey& k, uint32_t pix, uint32_t pvm) {
         if (k.unit[u].mode) k.gen[u] = ff_gen_codes(g.tex_units[u]);
     k.state = (af << kFfAlphaShift) | (fm << kFfFogShift) | (lit ? kFfLighting : 0u) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum ? kFfColorSum : 0u) | (clip << 25) |
               uint64_t{sum} << 31 | lmodel << 32 | uint64_t{S()->points && point_attenuated(g)} << 44 |
-              (g.fog_coord_src == GL_FOG_COORD ? kFfFogCoord : 0u) | noclamp;
+              (g.fog_coord_src == GL_FOG_COORD ? kFfFogCoord : 0u) | noclamp | abits;
     return true;
 }
 
@@ -2305,7 +2306,8 @@ void ff_fixed_prog(const FfKey& key, ProgObj& p) {
 void set_alpha_ref(ProgObj& p, uint32_t alpha_off) {
     Vec<uint32_t>& cb = p.cb[1];
     if (alpha_off == sl::kNoSlot || alpha_off >= cb.size()) return;
-    const uint32_t nv = fbits(fragment_clamp(ctx()) ? sat(ctx().alpha_ref) : ctx().alpha_ref);
+    const GlContext& g = ctx();
+    const uint32_t nv = fbits(alpha_test_ref(g, ff_alpha_code(g) ? alpha_test_bits(g) : 0u, fragment_clamp(g)));
     if (cb[alpha_off] != nv) cb[alpha_off] = nv, ++p.cb_gen[1];
 }
 

@@ -2074,6 +2074,28 @@ inline bool base_lum(GLenum b) { return b == GL_LUMINANCE || b == GL_LUMINANCE_A
 void color_bits(GLenum base, abi::PipeFmt fmt, GLint out[4]); // of the components a base format has
 bool fmt_is_float(abi::PipeFmt f);
 bool fmt_is_snorm(abi::PipeFmt f);
+// Fixed-point alpha test of draw buffer 0 (GL 4.6 compatibility section 17.3.2): its alpha bits b, at least 2 and 8
+// without a buffer, with kAlphaSnorm for signed normalized ones; 0 for floating-point buffers, which compare as they are
+constexpr uint32_t kAlphaSnorm = 1u << 5;
+inline uint32_t alpha_test_bits(const GlContext& g) {
+    GLint bits[4] = {0, 0, 0, 8};
+    uint32_t snorm = 0u;
+    if (!g.bound_fbo) {
+        window_color_bits(g, bits);
+    } else if (g.dfb.colors[0]) {
+        if (fmt_is_float(g.dfb.fmts[0])) return 0u;
+        color_bits(g.dfb.bases[0], g.dfb.fmts[0], bits);
+        snorm = fmt_is_snorm(g.dfb.fmts[0]) ? kAlphaSnorm : 0u;
+    }
+    return (bits[3] < 2 ? 2u : static_cast<uint32_t>(bits[3]) & 31u) | snorm;
+}
+// Largest fixed-point value of alpha_test_bits() a: 2^b - 1, or 2^(b - 1) - 1 when signed
+inline float alpha_steps(uint32_t a) { return static_cast<float>((1u << ((a & 31u) - (a & kAlphaSnorm ? 1u : 0u))) - 1u); }
+// The reference value the test compares with: converted by equation 2.3 (2.4 when signed) when fixed-point
+inline float alpha_test_ref(const GlContext& g, uint32_t a, bool clamp) {
+    const float v = g.alpha_ref, r = clamp || a ? (v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f) : v;
+    return a ? static_cast<float>(static_cast<uint32_t>(r * alpha_steps(a) + 0.5f)) : r;
+}
 bool fmt_wide(abi::PipeFmt f); // colours with more range or precision than 8-bit normalized components
 bool norm_wide_ok(); // the device has the normalized ones of them, GL_EXT_texture_snorm
 bool fmt_is_sint(abi::PipeFmt f);

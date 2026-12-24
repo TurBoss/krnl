@@ -52,7 +52,7 @@ struct BuiltinRef {
 struct FsVariant {
     // clamp: colour outputs to [0, 1]; flat: the unqualified one of two colours; up: dFdy for bottom-up targets;
     // unmask: gl_SampleMask has no effect, of gl_SampleMaskIn only bit 0 is left
-    uint32_t af, coords, faces, clamp, flat, up, unmask, id;
+    uint32_t af, abits, coords, faces, clamp, flat, up, unmask, id;
 };
 
 constexpr uint32_t kFragIndex1 = 1u << 31;
@@ -164,6 +164,7 @@ constexpr uint32_t kFfIoSecondary = 1u << 8, kFfIoFog = 1u << 9;
 constexpr uint32_t kFfAlphaShift = 8, kFfFogShift = 11;
 constexpr uint64_t kFfLighting = uint64_t{1} << 13, kFfColorSum = uint64_t{1} << 24;
 constexpr uint64_t kFfFogCoord = uint64_t{1} << 46, kFfNoClamp = uint64_t{1} << 47;
+constexpr uint32_t kFfAlphaBitsShift = 56; // alpha_test_bits() of the alpha test, 6 bits
 // Fixed-function program key: state bits, texgen mode codes per coordinate set (3 bits per coordinate) and the
 // environments of the units up to the last one that samples, of the fixed_units()
 struct FfKey {
@@ -606,7 +607,7 @@ bool lower_color_clamp(gpu::shader::Module& m, uint32_t ints = 0);
 uint32_t create_vertex_shader(const gpu::shader::Module& vs, bool clamp);
 bool lower_position_clip(gpu::shader::Module& m, uint32_t slot);
 uint32_t vs_variant_id(ProgObj& p, bool full = false);
-bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t ref, bool clamp);
+bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t ref, bool clamp, uint32_t abits); // abits: alpha_test_bits()
 bool lower_point_coords(gpu::shader::Module& m, uint32_t sets, uint32_t faces);
 bool compile_ff(gpu::shader::Stage stage, sl::Shader& out);
 uint32_t stage_of(GLenum type);

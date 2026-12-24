@@ -11333,6 +11333,7 @@ namespace {
 #include "subroutine_tests.inc"
 #include "gl46_tests.inc"
 #include "gl45b_tests.inc"
+#include "conf_tests.inc"
 #include "fp64_tests.inc"
 #include "binary_tests.inc"
 #include "version_tests.inc"
@@ -11591,6 +11592,7 @@ int main(int argc, char** argv) {
     test_gpu_shader5();
     test_subroutines();
     test_gl46();
+    test_conformance();
     test_fp64();
     test_program_binaries();
     test_atomic_counters();

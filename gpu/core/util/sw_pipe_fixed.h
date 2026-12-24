@@ -24,12 +24,17 @@ struct FixedTris {
 
 // Constant buffer 0 of fixed_fragment(): the environment colour of each unit, the fog colour, the alpha reference in x
 constexpr uint32_t kFixedFogSlot = abi::kPipeFixedUnits, kFixedAlphaSlot = kFixedFogSlot + 1, kFixedSlots = kFixedAlphaSlot + 1;
-void fixed_constants(const pipe::Fixed& f, float (*out)[4]);
+// steps: alpha_test_steps() of the target, the reference value is converted to its fixed point
+void fixed_constants(const pipe::Fixed& f, float (*out)[4], float steps);
+
+// Largest fixed-point alpha of colour target fmt the alpha test compares in (GL 4.6 compatibility section 17.3.2):
+// 2^b - 1 of b >= 2 alpha bits, 255 without a target; negated 2^(b - 1) - 1 when signed normalized; 0 for floating point
+float alpha_test_steps(abi::PipeFmt fmt);
 
 // The fragment stage of GL 1.3 with ARB_texture_env_crossbar (sections 3.8.13 to 3.10, 4.1.4): texture environments of
 // the units in the mask `units`, sampling tex[u] (targets, depth comparison), colour sum, fog and alpha test.
 // Inputs: kColor 0 and 1, kTexCoord u, kFog (the factor in x). False: an environment without a GL formula (kBump).
-bool fixed_fragment(const pipe::Fixed& f, uint32_t units, const pipe::TexBinding* tex, shader::Module& out);
+bool fixed_fragment(const pipe::Fixed& f, uint32_t units, const pipe::TexBinding* tex, shader::Module& out, float steps);
 
 // Whether fixed_fragment() has the units of st
 bool sw_pipe_fixed_ok(const pipe::State& st, uint32_t units);

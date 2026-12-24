@@ -282,13 +282,21 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     if (csum || (lit && (sep || sum)))
         sb_add(fs, noclamp ? "  c.rgb += gl_SecondaryColor.rgb;\n" : "  c.rgb = clamp(c.rgb + gl_SecondaryColor.rgb, 0.0, 1.0);\n");
     if (af != 0u) {
+        // Fixed-point buffers compare the alpha rounded to their representation (GL 4.6 compatibility section 17.3.2)
+        const uint32_t abits = static_cast<uint32_t>(key >> kFfAlphaBitsShift) & 63u;
+        if (abits) {
+            sb_add(fs, abits & kAlphaSnorm ? "  float aq = floor(clamp(c.a, -1.0, 1.0) * " : "  float aq = floor(clamp(c.a, 0.0, 1.0) * ");
+            sb_add_u(fs, static_cast<uint32_t>(alpha_steps(abits))), sb_add(fs, ".0 + 0.5);\n");
+        } else {
+            sb_add(fs, "  float aq = c.a;\n");
+        }
         const char* cond = "true";
-        if (af == 2u) cond = "c.a >= ff_alpha_ref";      // LESS -> discard if >=
-        else if (af == 3u) cond = "c.a != ff_alpha_ref"; // EQUAL
-        else if (af == 4u) cond = "c.a > ff_alpha_ref";  // LEQUAL
-        else if (af == 5u) cond = "c.a <= ff_alpha_ref"; // GREATER
-        else if (af == 6u) cond = "c.a == ff_alpha_ref"; // NOTEQUAL
-        else if (af == 7u) cond = "c.a < ff_alpha_ref";  // GEQUAL
+        if (af == 2u) cond = "aq >= ff_alpha_ref";      // LESS -> discard if >=
+        else if (af == 3u) cond = "aq != ff_alpha_ref"; // EQUAL
+        else if (af == 4u) cond = "aq > ff_alpha_ref";  // LEQUAL
+        else if (af == 5u) cond = "aq <= ff_alpha_ref"; // GREATER
+        else if (af == 6u) cond = "aq == ff_alpha_ref"; // NOTEQUAL
+        else if (af == 7u) cond = "aq < ff_alpha_ref";  // GEQUAL
         sb_add(fs, "  if ("); sb_add(fs, cond); sb_add(fs, ") discard;\n");
     }
     if (fm != 0u) sb_add(fs, "  float fc = abs(gl_FogFragCoord);\n");

@@ -5,6 +5,7 @@
 #include "core/util/sw_pipe_fixed.h"
 #include "core/fixed.h"
 #include "core/mem.h"
+#include "core/util/sw_fmt.h"
 #include "core/util/sw_pipe.h"
 
 namespace gpu::sw {
@@ -54,6 +55,7 @@ uint32_t blending_units(const pipe::Fixed& f, uint32_t units) {
 struct Fs {
     Module& m;
     const pipe::Fixed& f;
+    float steps; // alpha_test_steps() of the target
     uint32_t prim = 0, cur = 0, one = 0, half = 0;
     uint32_t tex[abi::kPipeFixedUnits] = {};
 
@@ -160,7 +162,23 @@ struct Fs {
             // kill where the test fails
             constexpr Op kFail[] = {Op::kNop, Op::kSge, Op::kSne, Op::kSgt, Op::kSle, Op::kSeq, Op::kSlt};
             const uint32_t t = m.temp();
-            m.emit(kFail[static_cast<uint32_t>(f.alpha_func)], rdst(t, 1), rsrc(cur, kW), csrc(0, kFixedAlphaSlot, kX));
+            Src a = rsrc(cur, kW);
+            if (steps != 0.0f) { // fixed-point targets compare the alpha rounded to their representation
+                const float n = steps < 0.0f ? -steps : steps;
+                if (steps < 0.0f) {
+                    m.emit(Op::kMax, rdst(t, 1), a, msrc(m.imm_f(-1.0f, 0.0f, 0.0f, 0.0f), kX));
+                    m.emit(Op::kMin, rdst(t, 1), rsrc(t, kX), msrc(one, kX));
+                } else {
+                    Dst d = rdst(t, 1);
+                    d.sat = true;
+                    m.emit(Op::kMov, d, a);
+                }
+                const uint32_t k = m.imm_f(n, 0.5f, 0.0f, 0.0f);
+                m.emit(Op::kMad, rdst(t, 1), rsrc(t, kX), msrc(k, kX), msrc(k, swz_rep(1)));
+                m.emit(Op::kFloor, rdst(t, 1), rsrc(t, kX));
+                a = rsrc(t, kX);
+            }
+            m.emit(kFail[static_cast<uint32_t>(f.alpha_func)], rdst(t, 1), a, csrc(0, kFixedAlphaSlot, kX));
             m.emit(Op::kKill, {}, rsrc(t, kX));
         }
         m.emit(Op::kMov, odst(m.output(Sem::kColor)), rsrc(cur));
@@ -188,6 +206,7 @@ bool tris_vertex(uint32_t units, Module& m) {
 // What the programs depend on
 struct Key {
     uint32_t units, tris_units, fog, sum, alpha;
+    float steps;
     uint8_t target[abi::kPipeFixedUnits];
     abi::PipeTexEnv env[abi::kPipeFixedUnits]; // without the constant
     bool operator==(const Key& o) const { return !__builtin_memcmp(this, &o, sizeof(Key)); }
@@ -216,6 +235,7 @@ Key make_key(const pipe::State& st, uint32_t units, uint32_t tris_units) {
     const pipe::Fixed& f = *st.ff;
     k.units = units, k.tris_units = tris_units, k.fog = f.fog != abi::PipeFog::kOff, k.sum = pipe::color_sum(f);
     k.alpha = static_cast<uint32_t>(f.alpha_func);
+    k.steps = alpha_test_steps(st.ncolor ? st.color[0].fmt : abi::PipeFmt::kNone);
     for (uint32_t u = 0; u < abi::kPipeFixedUnits; ++u) {
         if (!(units >> u & 1)) continue;
         TexTarget t = TexTarget::k2D;
@@ -234,7 +254,7 @@ const Entry* programs(const pipe::State& st, uint32_t units, uint32_t tris_units
     Entry e{};
     e.key = k;
     e.vs_ir = gpu::make<Module>(), e.fs_ir = gpu::make<Module>();
-    bool ok = e.vs_ir && e.fs_ir && tris_vertex(tris_units, *e.vs_ir) && fixed_fragment(*st.ff, units, st.tex[1], *e.fs_ir) &&
+    bool ok = e.vs_ir && e.fs_ir && tris_vertex(tris_units, *e.vs_ir) && fixed_fragment(*st.ff, units, st.tex[1], *e.fs_ir, k.steps) &&
               validate(*e.vs_ir) && validate(*e.fs_ir);
     ok = ok && (e.vs = sw_shader_create(*e.vs_ir)) && (e.fs = sw_shader_create(*e.fs_ir));
     if (!ok) return drop(e), nullptr;
@@ -247,16 +267,28 @@ const Entry* programs(const pipe::State& st, uint32_t units, uint32_t tris_units
 
 } // namespace
 
-void fixed_constants(const pipe::Fixed& f, float (*out)[4]) {
+float alpha_test_steps(abi::PipeFmt fmt) {
+    if (fmt == abi::PipeFmt::kNone) return 255.0f;
+    const pipe::FmtInfo& fi = pipe::fmt_info(fmt);
+    if (fi.kind != pipe::kUnorm && fi.kind != pipe::kSnorm) return 0.0f;
+    ChanLayout l;
+    uint32_t b = chan_layout(fmt, l) ? l.bits[3] : fi.comps == 4 ? 8u * fi.bytes / 4u : 0u;
+    b = b < 2 ? 2 : b;
+    return fi.kind == pipe::kSnorm ? -static_cast<float>((1u << (b - 1)) - 1u) : static_cast<float>((1u << b) - 1u);
+}
+
+void fixed_constants(const pipe::Fixed& f, float (*out)[4], float steps) {
     for (uint32_t u = 0; u < abi::kPipeFixedUnits; ++u) __builtin_memcpy(out[u], f.unit[u].env.constant, 16);
     out[kFixedFogSlot][0] = f.fog_color[0], out[kFixedFogSlot][1] = f.fog_color[1], out[kFixedFogSlot][2] = f.fog_color[2];
     out[kFixedFogSlot][3] = 0.0f;
-    out[kFixedAlphaSlot][0] = f.alpha_ref, out[kFixedAlphaSlot][1] = out[kFixedAlphaSlot][2] = out[kFixedAlphaSlot][3] = 0.0f;
+    const float r = fmath::clamp(f.alpha_ref, 0.0f, 1.0f), n = steps < 0.0f ? -steps : steps;
+    out[kFixedAlphaSlot][0] = steps != 0.0f ? static_cast<float>(static_cast<uint32_t>(r * n + 0.5f)) : f.alpha_ref;
+    out[kFixedAlphaSlot][1] = out[kFixedAlphaSlot][2] = out[kFixedAlphaSlot][3] = 0.0f;
 }
 
-bool fixed_fragment(const pipe::Fixed& f, uint32_t units, const pipe::TexBinding* tex, Module& out) {
+bool fixed_fragment(const pipe::Fixed& f, uint32_t units, const pipe::TexBinding* tex, Module& out, float steps) {
     out = Module{};
-    Fs fs{out, f};
+    Fs fs{out, f, steps};
     return fs.build(units, tex);
 }
 
@@ -278,7 +310,7 @@ bool sw_pipe_fixed_draw(pipe::State& st, uint32_t units, const FixedTris& t) {
     const Entry* e = programs(st, units, t.units);
     if (!e) return false;
     float constants[kFixedSlots][4];
-    fixed_constants(*st.ff, constants);
+    fixed_constants(*st.ff, constants, e->key.steps);
     st.ff = nullptr, st.edge = {}, st.ib = {}, st.so = {};
     st.gs = st.tcs = st.tes = nullptr, st.gs_ir = st.tcs_ir = st.tes_ir = nullptr;
     st.vs = e->vs, st.fs = e->fs, st.vs_ir = e->vs_ir, st.fs_ir = e->fs_ir;

@@ -843,7 +843,7 @@ uint32_t vs_variant_id(ProgObj& p, bool full) {
 // Fragment program with the alpha test (GL 2.1 section 4.1.4) of alpha function code af (ff_alpha_code) on
 // colour output 0 against word ref of constant buffer 0, like Mesa's nir_lower_alpha_test: the colour goes to a temporary
 // that is tested and stored before every return and at the end. False when the program writes no testable colour.
-bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t ref, bool clamp) {
+bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t ref, bool clamp, uint32_t abits) {
     namespace S = gpu::shader;
     uint32_t o = 0;
     while (o < out.outputs.size() && !(out.outputs[o].sem == S::Sem::kColor && out.outputs[o].index == 0)) ++o;
@@ -861,7 +861,16 @@ bool lower_alpha_test(gpu::shader::Module& out, uint32_t af, uint32_t ref, bool 
             out.emit(S::Op::kKill);
         } else {
             // With fragment clamping the test sees the clamped colour (GL 3.0 section 3.8)
-            out.emit(S::Op::kMov, S::rdst(cmp, 1), S::rsrc(col, S::swz_rep(3))).dst.sat = clamp;
+            out.emit(S::Op::kMov, S::rdst(cmp, 1), S::rsrc(col, S::swz_rep(3))).dst.sat = clamp || (abits && !(abits & kAlphaSnorm));
+            if (abits) { // fixed-point buffers compare the alpha rounded to the buffer's representation (compatibility 17.3.2)
+                if (abits & kAlphaSnorm) {
+                    out.emit(S::Op::kMax, S::rdst(cmp, 1), S::rsrc(cmp, S::swz_rep(0)), S::msrc(out.imm_f(-1.0f, 0.0f, 0.0f, 0.0f), S::swz_rep(0)));
+                    out.emit(S::Op::kMin, S::rdst(cmp, 1), S::rsrc(cmp, S::swz_rep(0)), S::msrc(out.imm_f(1.0f, 0.0f, 0.0f, 0.0f), S::swz_rep(0)));
+                }
+                const uint32_t k = out.imm_f(alpha_steps(abits), 0.5f, 0.0f, 0.0f);
+                out.emit(S::Op::kMad, S::rdst(cmp, 1), S::rsrc(cmp, S::swz_rep(0)), S::msrc(k, S::swz_rep(0)), S::msrc(k, S::swz_rep(1)));
+                out.emit(S::Op::kFloor, S::rdst(cmp, 1), S::rsrc(cmp, S::swz_rep(0)));
+            }
             out.emit(kFail[af], S::rdst(cmp, 1), S::rsrc(cmp, S::swz_rep(0)), S::csrc(0, slot, S::swz_rep(static_cast<uint8_t>(ref % 4u))));
             out.emit(S::Op::kKill, {}, S::rsrc(cmp, S::swz_rep(0)));
         }
