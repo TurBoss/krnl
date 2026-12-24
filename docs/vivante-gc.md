@@ -281,7 +281,10 @@ samplers take unnormalized coordinates (clamped, one filter, no mipmaps, as Vulk
 the face coordinates of a random face to directions that may reach the neighbouring faces, array layers change by
 1/8 a pixel with centres 3/32 off the rounding points. Samplers vary wraps (a quarter of them CLAMP_TO_BORDER,
 mirror-clamp or GL_CLAMP, with a random border colour; rectangles the clamps), filters, mip filters, bias, LOD range
-and seamless or separate cube faces; the combinations the driver declines are predicted.
+and seamless or separate cube faces; the combinations the driver declines are predicted. Directed scenes follow the
+random ones (a tenth of their number per core): TXS and TXF of 3D textures and 1D and 2D arrays with every level and a
+level above the base (3D depth and layers that minify or not), and TXD of rectangles with different minification and
+magnification filters at LODs below 0, where unscaled derivatives would pick the other filter.
 They check the format caps, the uploads read back and the declines of what the TE cannot sample; their colour matches
 within 1 everywhere (both filter in float); at most 2 pixels may differ (TXD's positions lose bits in the difference). Some get a second pass of the same vertices that meets the first in depth ties, and
 some ask for something the driver has to decline. Vertices lie on the 1/16 pixel grid and w is a power of two, so

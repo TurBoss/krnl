@@ -75,7 +75,7 @@ void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0,
 struct Stats {
     uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0, smooth = 0, lower_left = 0, zout = 0, zclamp = 0, stipple = 0, instanced = 0, inst_id = 0;
     uint32_t tex_kinds[8] = {};
-    uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_mirror = 0, level_targets = 0;
+    uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_mirror = 0, level_targets = 0, focused = 0;
 };
 
 // Textured scenes: both filter in float, the 8-bit rounding of a result differs by 1 at most. Coordinates are
@@ -567,10 +567,17 @@ S::TexTarget ir_target(abi::PipeTexTarget t, bool shadow) {
     }
 }
 
+// Directed textured scenes: a target and operation, all levels with a deeper one fetched or queried (3D depth and
+// array layers that minify or not), magnification and minification filters apart with LODs below 0
+struct TexFocus {
+    int tgt = -1, op = -1;
+    bool deep = false, split = false;
+};
+
 // One textured scene: a quad whose texture coordinates give a chosen LOD, sampled in the fragment shader (TEX, TXB,
 // TXL, TXP) or the vertex shader, from a texture in the driver's layout (1D, 2D, 3D, cube map, 1D or 2D array), a
 // colour target or a depth target; depth textures with or without comparison
-void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
+void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats, const TexFocus& fc = {}) {
     using T = abi::PipeTexTarget;
     Rig r(chip);
     check(attach_draw(r.fb, r.d), "attach draw");
@@ -592,11 +599,12 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         check(!(r.fb.pipe_fmt_caps(&r.fb, f) & abi::kFmtCapTexture) == !samples(chip, f), "texture format caps", static_cast<uint32_t>(f));
 
     // The texture: a colour or depth target (single level, the target's tiling) or one in the driver's layout
-    const bool target = rnd(4) == 0, zs_target = target && rnd(3) == 0;
+    const bool target = fc.tgt < 0 && rnd(4) == 0, zs_target = target && rnd(3) == 0;
     T tgt = T::k2D;
     if (!target) {
         constexpr T kTargets[] = {T::k2D, T::k2D, T::k2D, T::k1D, T::k3D, T::kCube, T::k2DArray, T::k1DArray, T::kRect};
         tgt = kTargets[rnd(9)];
+        if (fc.tgt >= 0) tgt = static_cast<T>(fc.tgt);
     }
     const bool cube = tgt == T::kCube, vol = tgt == T::k3D, arr = tgt == T::k1DArray || tgt == T::k2DArray;
     const bool rect = tgt == T::kRect;
@@ -615,10 +623,14 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     t.width = dim(small ? 5 : cube ? 6 : 7), t.height = one_d ? 1 : cube ? t.width : dim(small ? 5 : 6);
     t.depth = vol ? dim(4) : cube ? 6 : arr ? 1 + rnd(tgt == T::k1DArray ? 8 : 6) : 1;
     if (target) t.width = std::max(t.width, 8u), t.height = std::max(t.height, 8u);
+    if (fc.deep && (vol || arr)) t.depth = std::max(t.depth, vol ? 4u : 2u);
+    if (fc.split) t.width = std::max(t.width, 16u), t.height = one_d ? 1 : std::max(t.height, 16u);
     uint32_t full = 1;
     while ((std::max({t.width, t.height, vol ? t.depth : 1u}) >> full) != 0) ++full;
     t.levels = target || rect ? 1 : rnd(3) == 0 ? 1 : rnd(2) ? full : 1 + rnd(full);
+    if (fc.deep && !rect) t.levels = full;
     if (!target && t.levels > 1 && rnd(4) == 0) t.base_level = rnd(t.levels), t.max_level = t.base_level + rnd(t.levels);
+    if (fc.deep && t.levels > 1) t.base_level = rnd(t.levels - 1), t.max_level = P::Texture{}.max_level;
     if (rnd(3) == 0)
         for (uint8_t& z : t.swizzle) z = static_cast<uint8_t>(rnd(6));
     const P::FmtInfo& fi = P::fmt_info(tf);
@@ -686,7 +698,7 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
 
     // Views: a range of the layers of an array, or one layer of a 2D array as a 2D texture
     T vtgt = tgt;
-    if (arr && t.depth > 1 && rnd(3) == 0) {
+    if (arr && t.depth > 1 && !fc.deep && rnd(3) == 0) {
         t.first_layer = rnd(t.depth), t.layers = 1 + rnd(t.depth - t.first_layer);
         if (tgt == T::k2DArray && rnd(2)) vtgt = T::k2D, t.layers = 1;
         t.target = vtgt, rt.first_layer = t.first_layer, rt.layers = t.layers, rt.target = vtgt;
@@ -713,6 +725,11 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     if (rnd(3) == 0) sm.lod_bias = grid(-64, 64);
     if (rnd(3) == 0) sm.min_lod = grid(-32, 96);
     if (rnd(3) == 0) sm.max_lod = std::max(sm.min_lod, grid(-16, 160));
+    if (fc.split) {
+        for (abi::PipeWrap& w : sm.wrap) w = abi::PipeWrap::kClampToEdge;
+        sm.min_lod = P::Sampler{}.min_lod, sm.max_lod = P::Sampler{}.max_lod;
+        sm.mag = sm.min == abi::PipeFilter::kLinear ? abi::PipeFilter::kNearest : abi::PipeFilter::kLinear;
+    }
     // Depth textures compare, or sample with a shadow sampler that does not; the shader compares one texel before
     // HALTI2 (nearest filters and levels), which the reference gets as its sampler
     const bool shadow = depth_fmt && !vol && rnd(4) != 0;
@@ -730,7 +747,7 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
 
     // Shaders: VS position, texture coordinate and LOD; the FS samples (or outputs what the VS sampled)
     const uint32_t vs_units = chip.halti >= 1 ? 16 : chip.model == 0x400 ? 0 : 4;
-    const bool vs_tex = vs_units && rnd(5) == 0;
+    const bool vs_tex = fc.op < 0 && vs_units && rnd(5) == 0;
     // TEX, TXB, TXL, TXP (not on arrays and shadow cube maps, the reference is in .w), TXD; in the fragment shader
     // TXF (not on cube maps and shadow samplers) and TXS, which need HALTI2
     const uint32_t fs_ops = vtgt == T::k1DArray || vtgt == T::k2DArray || (shadow && cube) ? 3 : 4;
@@ -739,6 +756,7 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     if (pick == 0) op = S::Op::kTxd;
     else if (pick == 1 && !vs_tex && !cube && !shadow) op = S::Op::kTxf;
     else if (pick == 2 && !vs_tex) op = S::Op::kTxs;
+    if (fc.op >= 0 && !(static_cast<S::Op>(fc.op) == S::Op::kTxf && (cube || shadow))) op = static_cast<S::Op>(fc.op);
     const bool fetch = op == S::Op::kTxf, query = op == S::Op::kTxs;
     const uint8_t unit = static_cast<uint8_t>(rnd(vs_tex ? vs_units : chip.halti >= 1 ? 16 : 8));
     S::Module vs, fs;
@@ -783,7 +801,7 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     }
     P::Shader* dvs = r.fb.pipe_shader_create(&r.fb, vs);
     P::Shader* dfs = r.fb.pipe_shader_create(&r.fb, fs);
-    ++stats.scenes, ++stats.textured;
+    ++stats.scenes, ++stats.textured, stats.focused += fc.tgt >= 0;
     // 3D and array textures need HALTI0, TXF and TXS HALTI2: the compiler declines them before
     const bool varr = vtgt == T::k1DArray || vtgt == T::k2DArray;
     if (((vol || varr) && chip.halti < 0) || ((fetch || query) && chip.halti < 2)) {
@@ -803,7 +821,7 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     // switches at 0 and .5) minus the bias; TXB / TXL add or set the LOD, TXP divides by .w. 3D textures change r
     // along the minor axis, below the LOD; cube maps map face coordinates of a face to directions (they may reach
     // the neighbours); array layers change by 1/8 a pixel, centres 3/32 off the rounding points
-    const float lod = static_cast<float>(static_cast<int>(rnd(8)) - 3) + (rnd(2) ? 0.15f : 0.65f) + 0.2f * frand();
+    const float lod = static_cast<float>(static_cast<int>(rnd(fc.split ? 3 : 8)) - 3) + (rnd(2) ? 0.15f : 0.65f) + 0.2f * frand();
     const float extra = op == S::Op::kTxb || op == S::Op::kTxl ? grid(-48, 48) : 0.0f;
     const float base = op == S::Op::kTxl ? 0.0f : lod - sm.lod_bias - extra;
     const uint32_t bl = std::min(t.base_level, t.levels - 1);
@@ -857,7 +875,8 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
             quad[i].dy[k] = gf * (quad[2].coord[k] - quad[0].coord[k]) / (y1 - y0);
         }
     // TXF: texels of a level at 2^-k a pixel from its corner, a constant layer or slice; TXF and TXS: level + 1/2
-    const uint32_t avail = std::min(std::max(t.max_level, bl), t.levels - 1) - bl + 1, flv = rnd(avail);
+    const uint32_t avail = std::min(std::max(t.max_level, bl), t.levels - 1) - bl + 1;
+    const uint32_t flv = fc.deep && avail > 1 ? 1 + rnd(avail - 1) : rnd(avail);
     if (fetch || query) {
         const uint32_t lw = std::max(t.width >> (bl + flv), 1u), lh = std::max(t.height >> (bl + flv), 1u);
         const uint32_t ld = std::max(t.depth >> (bl + flv), 1u);
@@ -1110,7 +1129,15 @@ int main(int argc, char** argv) {
     Stats st;
     for (uint32_t i = 0; i < n; ++i)
         for (const Chip& c : chips) scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st);
-    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u depth clamped, %u writing the depth, %u stippled, %u instanced (%u by the instance id), %u into texture levels, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
-                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.zclamp, st.zout, st.stipple, st.instanced, st.inst_id, st.level_targets, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
+    using T = abi::PipeTexTarget;
+    for (uint32_t i = 0; i < std::max(n / 10, 1u); ++i)
+        for (const Chip& c : chips) {
+            for (const T tgt : {T::k3D, T::k1DArray, T::k2DArray})
+                for (const S::Op op : {S::Op::kTxs, S::Op::kTxf})
+                    if (c.halti >= 2) tex_scene(c, rng, st, {static_cast<int>(tgt), static_cast<int>(op), true, false});
+            tex_scene(c, rng, st, {static_cast<int>(T::kRect), static_cast<int>(S::Op::kTxd), false, true});
+        }
+    std::printf("vivante-gc draws: %u scenes (%u textured (%u directed), %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u depth clamped, %u writing the depth, %u stippled, %u instanced (%u by the instance id), %u into texture levels, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
+                st.scenes, st.textured, st.focused, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.zclamp, st.zout, st.stipple, st.instanced, st.inst_id, st.level_targets, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
     return g_fails ? 1 : 0;
 }
