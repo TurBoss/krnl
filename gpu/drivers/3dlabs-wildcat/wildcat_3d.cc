@@ -78,7 +78,7 @@ uint32_t stencil_op(const Dev& d, abi::PipeStencilOp op) {
 // g3[10]: blend factors in the pipe's order up to SRC_ALPHA_SATURATE, equations ADD .. MAX at bits 20 and 28
 uint32_t blend_word(const Dev& d, const pipe::Blend& b) {
     using F = abi::PipeBlendFactor;
-    auto factor = [&](F f, bool dst) {
+    auto factor = [&](F f, bool dst) -> uint32_t {
         const auto i = static_cast<uint32_t>(f);
         if (i > static_cast<uint32_t>(F::kSrcAlphaSaturate) || (dst && f == F::kSrcAlphaSaturate))
             return note(&d.base, "blend factor"), 1u;
