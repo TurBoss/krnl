@@ -71,9 +71,10 @@ struct Program {
 // Fails with a reason in *why for what the hardware cannot run exactly; out is undefined then.
 bool compile(const gpu::shader::Module& fs, const Target& t, const Key& k, Program& out, const char** why);
 
-// Word as the GPU reads it from memory: halfwords swapped on big-endian hosts (nouveau nv30_fragprog.c:44-58,
-// René Rebe's RSX Mesa patch nv30_fragprog_word()); patched constants the same as instructions
-constexpr uint32_t gpu_word(uint32_t w, bool big_endian_host) { return big_endian_host ? w >> 16 | w << 16 : w; }
+// Word as a 32-bit word of the program's memory: a GPU in big-endian mode (nouveau on big-endian hosts, the RSX)
+// fetches the program in 16-bit halves, so the halfwords are swapped (nouveau nv30_fragprog.c:44-58, René Rebe's RSX
+// Mesa patch nv30_fragprog_word()); patched constants the same as instructions
+constexpr uint32_t gpu_word(uint32_t w, bool big_endian_gpu) { return big_endian_gpu ? w >> 16 | w << 16 : w; }
 
 // Value of a patch for the raw 32-bit uniform component
 inline uint32_t patch_value(const Patch& p, uint32_t raw) {

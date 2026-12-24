@@ -27,7 +27,7 @@ namespace isa = fb::nv::fp::isa;
 
 struct Config {
     bool nv40 = true;
-    bool big_endian = false; // the host wrote the memory image
+    bool big_endian = false; // a big-endian GPU: the 32-bit words of the image hold halfword swapped program words
 };
 
 using Vec4 = float[4];
