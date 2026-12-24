@@ -865,6 +865,7 @@ bool cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::Tex
     if (start + span > self->vram_bytes) return false;
     v.off = start, v.slice = l.face_size(level), v.pitch = l.pitch(level), v.fmt = t.fmt;
     v.width = Layout::dim(t.width, level), v.height = Layout::dim(t.height, level), v.texel = nullptr;
+    v.codec = t.fmt == PipeFmt::kZ24UnormS8Uint ? &kZ24S8Codec : nullptr; // the card's words, stencil in the LSBs
     if (!l.macro(level)) return true;
     CpuViews& c = g_cpu_views;
     const uint32_t lo = static_cast<uint32_t>(start), hi = static_cast<uint32_t>(start + span - 1u);
