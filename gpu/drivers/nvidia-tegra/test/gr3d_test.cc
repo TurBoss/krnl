@@ -752,6 +752,9 @@ void test_textures() {
     CHECK(back == px);
     P::Draw d;
     d.prim = PipePrim::kTriangles, d.count = 3;
+    // the binding of gpu-srv's kPipeSetTexture (pipe_srv.cc): all layers of the texture are a range, not a view
+    b.tex.first_layer = 0, b.tex.layers = b.tex.depth;
+    CHECK(r.fb.pipe_draw_supported(&r.fb, s.st, d));
     CHECK(run(r, s, d));
     if (r.g3.draws.empty()) return;
     const auto& g = r.g3.draws[0].regs;
@@ -1347,6 +1350,16 @@ void test_declines() {
     s.st.vs_ir = &p.p->vs;
     s.st.rs.clip_mask = 0;
     CHECK(r.fb.pipe_draw_supported(&r.fb, s.st, d));
+    // a view of one cube face is declined, the whole cube as gpu-srv binds it is not
+    P::TexBinding& tb = s.st.tex[1][0];
+    tb.tex.fmt = PipeFmt::kR8G8B8A8Unorm, tb.tex.target = abi::PipeTexTarget::kCube, tb.tex.width = tb.tex.height = 16;
+    tb.tex.depth = 6, tb.tex.levels = 1, tb.tex.driver_layout = true, tb.tex.layers = 6;
+    const uint64_t cb = r.fb.pipe_tex_size(&r.fb, tb.tex);
+    tb.tex.mem = {r.take(cb, r.fb.pipe_tex_align(&r.fb, tb.tex)), cb};
+    CHECK(r.fb.pipe_draw_supported(&r.fb, s.st, d));
+    tb.tex.target = abi::PipeTexTarget::k2D, tb.tex.first_layer = 2, tb.tex.layers = 1;
+    CHECK(!r.fb.pipe_draw_supported(&r.fb, s.st, d));
+    tb = P::TexBinding{};
     // caps and formats
     abi::PipeCaps caps{};
     r.fb.pipe_caps(&r.fb, caps);

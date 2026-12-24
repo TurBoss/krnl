@@ -721,7 +721,9 @@ bool draw_supported(Gr3d& g, const P::State& st, const P::Draw& d, const char** 
         if (!b.bound()) continue;
         TexFmt tf;
         if (!b.tex.driver_layout || !tex_format(b.tex.fmt, tf)) return *why = "texture format", val = u, false;
-        if (b.tex.first_layer || b.tex.layers || b.samp.unnormalized || b.tex.stencil) return *why = "texture view", false;
+        // gpu-srv binds every texture with layers = its layer count: only a subrange is a view
+        const bool range = b.tex.first_layer || (b.tex.layers && b.tex.layers != b.tex.depth);
+        if (range || b.samp.unnormalized || b.tex.stencil) return *why = "texture view", false;
         for (uint32_t a = 0; a < 2; ++a)
             if (b.samp.wrap[a] == abi::PipeWrap::kMirrorClampToEdge) return *why = "mirror clamp", false;
     }
