@@ -977,9 +977,42 @@ gets both, a second one system memory, a linear buffer is refused, released wind
 heap, and a client that leaves releases what it held. `FIXED_HIGH=1 objs/fixed-test/fixed_test` runs the fixed-function test
 with the textures and the depth buffer in a GPU-only heap.
 
+## One gpu-srv per card
+
+Each display device has its own gpu-srv process, which serves `/dev/dri/cardN` and `/dev/fbN` (`ctl`, `data`, `modes`,
+`edid`). A crash, a reset or a reload of one card leaves the others alone, and each instance knows only its own device: its
+buffers, clients, losses and hooks such as `hw_last_client` are those of that card.
+
+init reads `/dev/pci` and counts the display devices: class 03, and the 3dfx Voodoo Graphics and Voodoo2 add-ons, which
+have class 04. With fewer than two, one gpu-srv starts without arguments as before: it probes every device and serves
+card 0. With two or more, init starts one instance per device (`user/init/main.cc` `plan_gpus`):
+
+- card 0 is the console card: the first VGA-class device to which legacy VGA is routed (I/O and memory decoding on, VGA
+  enable set in every bridge above it), else the first device. It gets `pci=BB:SS.F card=0 console`. Only the console
+  instance may also take the firmware framebuffer, the platform displays, a render add-on (PowerVR PCX2) and the headless
+  fallback, so a console card without a driver still shows the boot framebuffer.
+- the other devices follow in `/dev/pci` order as card 1, 2, ... with `pci=BB:SS.F card=N`. An instance probes its device
+  in the one probe table (`gpu/drivers/probe.cc`, native drivers, then the fallback ones) and ends with status 0 and
+  "no driver for BB:SS.F" if none takes it. The number stays with the device: card N is the Nth device found, so a
+  device without a driver leaves a gap.
+
+`gpu/drivers/probe_scope.h` parses the arguments into `fb::g_probe_scope`; `tests/host/probe-scope` checks the parser and
+that an instance maps only its device. The console card is chosen in user space; the firmware framebuffer's device would be
+a better hint, but no interface tells its address yet. All instances get `kCapConsole`, because the kernel grants port
+I/O only with it and many drivers use I/O BARs or the VGA ports on any card. A platform display beside two PCI cards is
+reachable only through the console instance's fallback.
+
+`/proc/svc` commands take `gpu-srv` for every instance and `gpu-srv@N` for the one of card N: `start`, `stop` and
+`load gpu-srv@1 /nfs/x86_64/bin/gpu-srv` (each instance is reloaded with its own arguments). init reaps the instances of
+cards 1 and up and restarts them after a crash like other daemons; card 0 is handled as before.
+
+Clients use card `GPU_CARD` from the environment, 0 without it: libGL, libvk, `Drm2d`, term, libSDL and glbench open
+`/dev/dri/card$GPU_CARD` and `/dev/fb$GPU_CARD`. libGL uses wm-srv only on card 0, where the desktop is. Programs that
+follow the console, wm-srv among them, keep card 0. `GPU_CARD=1 gldemo` draws on the second card.
+
 ## Clients
 
-A client of gpu-srv is an open of `/dev/dri/card0`, not a process. The server serves the path with `kServeOpenNotify`,
+A client of gpu-srv is an open of `/dev/dri/cardN`, not a process. The server serves the path with `kServeOpenNotify`,
 answers each `kOpen` with a new fid and gets one `kClose` when the last descriptor of that open is closed, also when a
 fork inherited it and closes last. Buffers, pipe state, shaders, queries and losses belong to the open
 (`gpusrv::FileId`); handles are numbered for all clients but only the open that made one can use it. Two opens of one

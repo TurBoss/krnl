@@ -823,6 +823,54 @@ do
 done
 echo "PASS (x86_64-pxe)"
 
+echo "=== Testing x86_64 with two displays (one gpu-srv each, GL on card 1) ==="
+make -s ARCH=x86_64 INTERACTIVE=1 GUI=0 -j4
+two_out="$(python3 - <<'PYEOF'
+import os, re, subprocess, threading, time
+cmd = ["qemu-system-x86_64", "-machine", "pc", "-smp", "2", "-no-reboot", "-m", "256M", "-nographic",
+       "-drive", f"if=pflash,format=raw,readonly=on,file={os.environ['OVMF']}",
+       "-drive", "format=raw,file=fat:rw:build/x86_64-efi/esp,if=ide", "-vga", "std", "-device", "bochs-display,addr=0x5"]
+proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+out = bytearray()
+def collect():
+    while chunk := os.read(proc.stdout.fileno(), 8192):
+        out.extend(chunk)
+reader = threading.Thread(target=collect)
+reader.start()
+def command(line, done=b"$ ", limit=60):
+    deadline, seen = time.monotonic() + limit, out.count(done)
+    if line:
+        proc.stdin.write(line + b"\n"); proc.stdin.flush()
+    while out.count(done) <= seen and time.monotonic() < deadline and proc.poll() is None:
+        time.sleep(0.05)
+command(b"")
+command(b"echo start gpu-srv > /proc/svc", b"serving /dev/fb1")
+for line in (b"GPU_CARD=1 gldemo 1", b"cat /dev/fb1/ctl", b"cat /dev/fb0/ctl"):
+    command(line)
+proc.kill()
+reader.join()
+# Kernel lines split the others
+print(re.sub(r"\[kern\][^\n]*\n", "", out.decode(errors="replace")))
+PYEOF
+)"
+for pat in \
+    '\[init\] gpu-srv card0 pci=00:02\.0 console' \
+    '\[init\] gpu-srv card1 pci=00:05\.0' \
+    '\[gpu-srv\] serving /dev/fb0 /dev/dri/card0 pci=00:02\.0 console drv=boot-fb' \
+    '\[gpu-srv\] serving /dev/fb1 /dev/dri/card1 pci=00:05\.0 drv=bochs-vbe' \
+    '\[gldemo\] drv=bochs-vbe 320x200 ' \
+    '\[gldemo\] done rendered=1 .* err=0' \
+    '320x200x32 .*drv=bochs-vbe .* pipe_sw=[1-9]' \
+    '1280x800x32 .*drv=boot-fb .* pipe_sw=0 '
+do
+    if ! grep -Eq "${pat}" <<<"${two_out}"; then
+        echo "FAIL (x86_64-two-displays): missing expected pattern: ${pat}"
+        echo "${two_out}"
+        exit 1
+    fi
+done
+echo "PASS (x86_64-two-displays)"
+
 if [ -r /dev/dri/renderD128 ]; then
     echo "=== Testing x86_64 VirtIO-GPU VirGL 3D (OpenGL gldemo/glgears + Vulkan SPIR-V vkdemo) ==="
     make -s ARCH=x86_64 INTERACTIVE=1 GUI=0 -j8
