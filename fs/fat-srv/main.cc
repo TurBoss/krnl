@@ -26,12 +26,13 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint3
     return w.map(ring, shm_id, off, len);
 }
 
-bool name_eq_ci(const char* a, size_t alen, const char* b, size_t blen) {
-    if (alen != blen) return false;
-    for (size_t i = 0; i < alen; ++i) {
-        if (to_upper(a[i]) != to_upper(b[i])) return false;
-    }
-    return true;
+bool same_name(const char* a, size_t alen, const char* b, size_t blen) { return upcase::same_name(a, alen, b, blen, upcase::upper); }
+
+// The units of a long name; false if a volume cannot have it.
+bool long_name(const char* name, size_t len, usr::Vec<uint16_t>& out) {
+    bool ok = true;
+    out.clear();
+    return utf8::to_utf16(name, len, [&](uint16_t c) { ok = ok && upcase::is_name_char(c) && out.push(c); }) && ok && !out.empty() && out.size() <= 255u;
 }
 
 bool is_valid_83_char(char c) {
@@ -49,6 +50,7 @@ bool make_short_name(const char* name, size_t len, uint32_t uniq_num, uint8_t ou
     bool exact = true;
     size_t bi = 0;
     for (size_t i = 0; i < dot; ++i) {
+        if (utf8::is_tail(name[i])) continue; // one "_" for a character
         char c = to_upper(name[i]);
         if (c != name[i] || !is_valid_83_char(c)) exact = false;
         if (c == ' ' || c == '.') { exact = false; continue; }
@@ -60,6 +62,7 @@ bool make_short_name(const char* name, size_t len, uint32_t uniq_num, uint8_t ou
     size_t ei = 0;
     if (dot < len) {
         for (size_t i = dot + 1; i < len; ++i) {
+            if (utf8::is_tail(name[i])) continue;
             char c = to_upper(name[i]);
             if (c != name[i] || !is_valid_83_char(c)) exact = false;
             if (c == ' ' || c == '.') { exact = false; continue; }
@@ -438,10 +441,10 @@ struct Fat32Fs : Geometry {
                     continue;
                 }
                 if (e[11] & kAttrVolumeId) { lfn.clear(); continue; }
-                char sname[16];
+                char sname[kShortText];
                 const size_t slen = format_short_name(e, sname);
                 const bool had_lfn = lfn.belongs_to(e);
-                const bool matched = name_eq_ci(sname, slen, name, nlen) || (had_lfn && name_eq_ci(lfn.text, lfn.length(), name, nlen));
+                const bool matched = same_name(sname, slen, name, nlen) || (had_lfn && same_name(lfn.text, lfn.length(), name, nlen));
                 lfn.clear();
                 if (matched) {
                     out->dir_clus      = dir_clus;
@@ -557,7 +560,8 @@ struct Fat32Fs : Geometry {
     // Create a new file or directory entry (with VFAT LFN entries if needed).
     bool dir_add_entry(uint32_t dir_clus, const char* name, size_t nlen,
                        uint8_t attr, uint32_t first_clus, uint32_t size, DirEntryLoc* out) {
-        if (nlen == 0 || nlen > 255) return false;
+        usr::Vec<uint16_t> units;
+        if (!long_name(name, nlen, units)) return false;
         uint8_t sname[11];
         bool exact = make_short_name(name, nlen, 0, sname);
         if (!exact) {
@@ -566,13 +570,13 @@ struct Fat32Fs : Geometry {
             for (size_t i = 0; i < nlen; ++i) hash = (hash ^ static_cast<uint8_t>(name[i])) * 16777619u;
             for (uint32_t u = 1;; ++u) {
                 make_short_name(name, nlen, u < 5 ? u : 100000 + (hash + u) % 900000, sname);
-                char tmp[16];
+                char tmp[kShortText];
                 const size_t tl = format_short_name(sname, tmp);
                 DirEntryLoc dummy{};
                 if (!dir_lookup(dir_clus, tmp, tl, &dummy)) break;
             }
         }
-        const uint32_t lfn_cnt = exact ? 0u : static_cast<uint32_t>((nlen + kLfnChars - 1u) / kLfnChars);
+        const uint32_t lfn_cnt = exact ? 0u : static_cast<uint32_t>((units.size() + kLfnChars - 1u) / kLfnChars);
         const uint32_t need = lfn_cnt + 1u;
 
         // Find `need` contiguous free slots in dir_clus chain.
@@ -610,8 +614,8 @@ struct Fat32Fs : Geometry {
             const size_t base_ch = static_cast<size_t>(seq - 1u) * 13u;
             for (size_t j = 0; j < 13; ++j) {
                 uint16_t ch = 0xFFFFu;
-                if (base_ch + j < nlen) ch = static_cast<uint8_t>(name[base_ch + j]);
-                else if (base_ch + j == nlen) ch = 0x0000u;
+                if (base_ch + j < units.size()) ch = units[base_ch + j];
+                else if (base_ch + j == units.size()) ch = 0x0000u;
                 wr_le16(le + kLfnAt[j], ch);
             }
             if (!dir_write_at(dir_clus, run_start + k, le)) return false;
@@ -668,7 +672,7 @@ struct Fat32Fs : Geometry {
                 const uint8_t* e = sec + off;
                 if (e[0] == 0x00u) return true;
                 if (e[0] == 0xE5u || e[11] == kAttrLfn || (e[11] & kAttrVolumeId)) continue;
-                char sn[16];
+                char sn[kShortText];
                 const size_t sl = format_short_name(e, sn);
                 if (!is_dot_or_dotdot(sn, sl)) return false;
             }
@@ -713,7 +717,7 @@ struct Fat32Fs : Geometry {
                     continue;
                 }
                 if (e[11] & kAttrVolumeId) { lfn.clear(); continue; }
-                char sname[16];
+                char sname[kShortText];
                 const size_t slen = format_short_name(e, sname);
                 const bool is_long = lfn.belongs_to(e);
                 const char* const disp = is_long ? lfn.text : sname;
@@ -901,6 +905,8 @@ int32_t make_directory(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
         find_open(parent, &parent); // it may have grown
         return status;
     }
+    usr::Vec<uint16_t> units;
+    if (!long_name(leaf, len, units)) return abi::kErrInval;
     const uint32_t clus = fs.alloc_cluster();
     if (clus == 0) return abi::kErrNoMem;
     uint8_t dot[32]{};
@@ -984,6 +990,8 @@ int32_t rename_file(Fat32Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
         find_open(src, &to);
         return freed ? abi::kErrOk : abi::kErrIo;
     }
+    usr::Vec<uint16_t> units;
+    if (!long_name(leaf, len, units)) return abi::kErrInval;
     if (replaces) {
         fs.dir_mark_deleted(old);
         forget_file(fs, old);
@@ -1082,7 +1090,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         if (fs.ex.fat) {
                             missing = fs.ex.create(fs, parent, leaf, llen, loc, exfat_stamp(ring));
                             find_open(parent, &parent); // it may have grown
-                        } else missing = fs.dir_add_entry(pclus, leaf, llen, kAttrArchive, 0u, 0u, &loc) ? abi::kErrOk : abi::kErrNoMem;
+                        } else if (usr::Vec<uint16_t> units; !long_name(leaf, llen, units)) missing = abi::kErrInval;
+                        else missing = fs.dir_add_entry(pclus, leaf, llen, kAttrArchive, 0u, 0u, &loc) ? abi::kErrOk : abi::kErrNoMem;
                         found = missing == abi::kErrOk;
                     }
                 }

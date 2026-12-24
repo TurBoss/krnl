@@ -159,12 +159,12 @@ struct Maker {
 // A label from UTF-8, or false if it is too long or has characters that must not be in one
 inline bool make_label(const char* text, size_t len, MakeParams& p) {
     p.label_len = 0;
-    for (const char *s = text, *const end = text + len; s < end;) {
-        uint32_t c;
-        if (!take_utf8(s, end, c) || !is_name_char(c)) return false;
-        if (!put_utf16(c, [&](uint16_t unit) { return p.label_len < kMostLabelChars && (p.label[p.label_len++] = unit, true); })) return false;
-    }
-    return true;
+    bool fits = true;
+    const bool valid = utf8::to_utf16(text, len, [&](uint16_t c) {
+        fits = fits && p.label_len < kMostLabelChars && is_name_char(c);
+        if (fits) p.label[p.label_len++] = c;
+    });
+    return valid && fits;
 }
 
 } // namespace exfat

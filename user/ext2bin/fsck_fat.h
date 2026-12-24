@@ -228,9 +228,9 @@ struct Checker {
             if (lfn_count && !lfn.belongs_to(e)) drop_parts();
             const uint32_t parts = lfn_count, parts_from = lfn_count ? lfn_from : i;
             lfn_count = 0;
-            char short_text[16];
+            char short_text[kShortText];
             const size_t short_len = format_short_name(e, short_text);
-            for (size_t k = 0; k < short_len; ++k) if (short_text[k] < ' ' || short_text[k] > '~') short_text[k] = '?';
+            for (size_t k = 0; k < short_len; ++k) if (utf8::is_control(static_cast<uint8_t>(short_text[k])) && !utf8::is_tail(short_text[k])) short_text[k] = '?';
             if ((e[kDirAttr] & kAttrVolumeId) != 0) {
                 const bool is_empty = g.entry_clus(e) == 0u && rd_le32(e + kDirSize) == 0u && (e[kDirAttr] & kAttrDir) == 0;
                 if (is_empty && is_root && !has_label && is_valid_label(e)) {
@@ -312,7 +312,7 @@ struct Checker {
         });
         for (size_t i = 1; i < names.size(); ++i) {
             if (__builtin_memcmp(names[i].name, names[i - 1].name, kNameSize) != 0) continue;
-            char short_text[16];
+            char short_text[kShortText];
             uint32_t number = 0;
             uint8_t fresh[kNameSize];
             (void)format_short_name(names[i].name, short_text);

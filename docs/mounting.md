@@ -167,7 +167,9 @@ root is taken as FAT32 with any count, as nothing else can read it.
 - The root of FAT12 and FAT16 is a fixed region: with all its entries in use, creating a name in it fails, as it does on a full disk
   (`kErrNoMem`: the ABI has no code of its own for it). A rename inside a full directory reuses the entries of the old name. Other
   directories grow by one cluster.
-- A long name is stored for every name that is not upper case 8.3; characters beyond ASCII read as `?`.
+- A long name is stored for every name that is not upper case 8.3. Names are UTF-8 for programs and UTF-16 on the volume, and compare
+  without case as the up-case table of exFAT folds it. Short names without a long one are read in code page 437. A name that is not UTF-8,
+  that has more than 255 units or one of `" * : < > ? \ |` or a control character cannot be created: EINVAL.
 - Bad cluster marks stay and their clusters are not used. Free space is counted from the FAT; the FSInfo sector of FAT32 is marked as
   unknown at the first change.
 - The service neither reads nor writes the flags for a clean shutdown (in FAT[1] of FAT16 and FAT32, FAT12 has none; and the state

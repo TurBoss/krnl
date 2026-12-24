@@ -286,18 +286,16 @@ struct WritableVolume : Volume {
             __builtin_memset(data[2], 0, sizeof(data) - sizeof(data[0]) * 2);
             uint16_t hash = 0;
             unsigned n = 0;
-            auto put = [&](uint16_t c) {
-                if (n == kMostNameChars) return false;
+            bool fits = true;
+            const bool valid = utf8::to_utf16(text, len, [&](uint16_t c) {
+                fits = fits && n < kMostNameChars && is_name_char(c) && (c < 128 || v.has_folds);
+                if (!fits) return;
                 auto* part = data[2 + n / kEntryChars];
                 part[0] = kTypeName;
                 wr_le16(part + kNameChars + 2 * (n++ % kEntryChars), c);
                 hash = name_hash(hash, v.upper(c));
-                return true;
-            };
-            for (const char *p = text, *const end = text + len; p < end;) {
-                uint32_t c;
-                if (!take_utf8(p, end, c) || !is_name_char(c) || (c >= 128 && !v.has_folds) || !put_utf16(c, put)) return false;
-            }
+            });
+            if (!valid || !fits) return false;
             data[0][kFileSecondaries] = static_cast<uint8_t>(1 + (n + kEntryChars - 1) / kEntryChars);
             data[1][kStreamNameLen] = static_cast<uint8_t>(n);
             wr_le16(data[1] + kStreamNameHash, hash);

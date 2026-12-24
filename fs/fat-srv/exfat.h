@@ -26,13 +26,7 @@ struct Volume : Geometry {
     uint16_t upper(uint16_t c) const { return exfat::upper(folds, fold_count, c); }
 
     bool same_name(const char* a, size_t alen, const char* b, size_t blen) const {
-        const char *const aend = a + alen, *const bend = b + blen;
-        while (a < aend && b < bend) {
-            uint32_t x, y;
-            if (!take_utf8(a, aend, x) || !take_utf8(b, bend, y)) return false;
-            if (x != y && (x > 0xffff || y > 0xffff || upper(static_cast<uint16_t>(x)) != upper(static_cast<uint16_t>(y)))) return false;
-        }
-        return a == aend && b == bend;
+        return upcase::same_name(a, alen, b, blen, [&](uint32_t c) { return c > 0xffff ? c : upper(static_cast<uint16_t>(c)); });
     }
 
     uint32_t sector(uint32_t c) const { return heap + (c - kFirstCluster) * sectors; }

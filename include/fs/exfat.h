@@ -5,6 +5,8 @@
 #pragma once
 
 #include "abi/endian.h"
+#include "abi/utf8.h"
+#include "fs/upcase.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -127,9 +129,7 @@ inline uint16_t entry_sum(uint16_t sum, const uint8_t* e, bool is_primary) {
 
 constexpr uint16_t name_hash(uint16_t hash, uint16_t upper) { return add16(add16(hash, static_cast<uint8_t>(upper)), static_cast<uint8_t>(upper >> 8)); }
 
-constexpr bool is_name_char(uint32_t c) {
-    return c >= 32 && c != '"' && c != '*' && c != '/' && c != ':' && c != '<' && c != '>' && c != '?' && c != '\\' && c != '|';
-}
+using upcase::is_name_char;
 
 struct Geometry {
     uint64_t length = 0; // in sectors, as the next three
@@ -202,28 +202,6 @@ struct FoldReader {
     }
 };
 
-// Takes one character off UTF-8 text; false if that is not valid.
-inline bool take_utf8(const char*& p, const char* end, uint32_t& c) {
-    c = static_cast<uint8_t>(*p++);
-    if (c < 0x80) return true;
-    const int tail = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : 1;
-    if (c < 0xc2 || c > 0xf4 || end - p < tail) return false;
-    c &= 0x3fu >> tail;
-    for (int i = 0; i < tail; ++i) {
-        const uint8_t next = static_cast<uint8_t>(*p++);
-        if ((next & 0xc0) != 0x80) return false;
-        c = c << 6 | (next & 0x3fu);
-    }
-    return c >= (tail == 1 ? 0x80u : tail == 2 ? 0x800u : 0x10000u) && c <= 0x10ffff && (c < 0xd800 || c > 0xdfff);
-}
-
-// Passes a character on as one or two units of UTF-16.
-template<class Put>
-bool put_utf16(uint32_t c, Put&& put) {
-    if (c < 0x10000) return put(static_cast<uint16_t>(c));
-    return put(static_cast<uint16_t>(0xd800 + ((c - 0x10000) >> 10))) && put(static_cast<uint16_t>(0xdc00 + (c & 0x3ff)));
-}
-
 // UTF-8 text of the units of a name
 struct NameText {
     char name[kMostNameChars * 3];
@@ -238,12 +216,7 @@ struct NameText {
             surrogate = c;
             return true;
         } else if ((c >= 0xdc00 && c <= 0xdfff) || c < 32 || c == '/' || c == '\\') return false;
-        if (c < 128) name[used++] = static_cast<char>(c);
-        else {
-            const unsigned tail = c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
-            name[used++] = static_cast<char>((0xffu << (7 - tail)) | (c >> (6 * tail)));
-            for (unsigned i = tail; i; --i) name[used++] = static_cast<char>(0x80 | ((c >> (6 * (i - 1))) & 63));
-        }
+        used += static_cast<uint32_t>(utf8::encode(c, name + used));
         return true;
     }
 };

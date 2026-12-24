@@ -9,6 +9,7 @@
 #include "common/ring_client.h"
 #include "abi/calendar.h"
 #include "abi/endian.h"
+#include "abi/utf8.h"
 #include "usr/usr.h"
 
 namespace {
@@ -153,41 +154,18 @@ bool valid_tag(const uint8_t* p, uint16_t expected_id) {
     return (sum & 0xFFu) == p[4];
 }
 
-// Append a Unicode code point (BMP) as UTF-8 into out[pos..cap-1].
-void append_utf8(char* out, size_t cap, size_t& pos, uint16_t cp) {
-    if (cp < 0x80u) {
-        if (pos + 1u < cap) out[pos++] = static_cast<char>(cp);
-    } else if (cp < 0x800u) {
-        if (pos + 2u < cap) {
-            out[pos++] = static_cast<char>(0xC0u | (cp >> 6));
-            out[pos++] = static_cast<char>(0x80u | (cp & 0x3Fu));
-        }
-    } else {
-        if (pos + 3u < cap) {
-            out[pos++] = static_cast<char>(0xE0u | (cp >> 12));
-            out[pos++] = static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu));
-            out[pos++] = static_cast<char>(0x80u | (cp & 0x3Fu));
-        }
-    }
-}
-
-constexpr size_t kNameBytes = 3u * 255u + 1u; // an identifier of 255 bytes in UTF-8
+constexpr size_t kNameBytes = 3u * 255u + utf8::kMostBytes + 1u; // an identifier of 255 bytes in UTF-8
 
 // Decode OSTA Compressed Unicode (CS0: comp_id 8 or 16) into UTF-8.
 size_t decode_cs0(const uint8_t* src, size_t slen, char* out, size_t cap) {
     size_t pos = 0;
     if (slen == 0 || cap == 0) return 0;
-    const uint8_t comp_id = src[0];
-    if (comp_id == 8u) {
-        for (size_t i = 1; i < slen; ++i) {
-            append_utf8(out, cap, pos, src[i]);
-        }
-    } else if (comp_id == 16u) {
-        for (size_t i = 1; i + 1u < slen; i += 2u) {
-            const uint16_t cp = static_cast<uint16_t>((static_cast<uint16_t>(src[i]) << 8) | src[i + 1u]);
-            append_utf8(out, cap, pos, cp);
-        }
-    }
+    const uint32_t bytes = src[0] == 8u ? 1u : src[0] == 16u ? 2u : 0u; // of a unit
+    if (bytes != 0) utf8::from_utf16((slen - 1u) / bytes, [&](size_t i) {
+        return bytes == 1u ? uint32_t{src[1u + i]} : uint32_t{abi::rd_be16(src + 1u + i * 2u)};
+    }, [&](uint32_t c) {
+        if (pos + utf8::kMostBytes < cap) pos += utf8::encode(c, out + pos);
+    });
     out[pos] = '\0';
     return pos;
 }

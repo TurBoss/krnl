@@ -7,6 +7,8 @@
 #include "common/mount_args.h"
 #include "abi/endian.h"
 #include "abi/ring.h"
+#include "abi/utf8.h"
+#include "fs/compose.h"
 #include "common/open_files.h"
 #include "common/path_walk.h"
 #include "common/ring_client.h"
@@ -188,19 +190,15 @@ bool probe_hfs_dev(abi::IoRing& ring, int32_t fd) {
     return true;
 }
 
-// A name in UTF-8, decomposed as it is stored
+// A name in UTF-8, composed as it is typed: letters and marks are stored apart
 void name_text(const uint8_t* key, uint32_t chars, usr::Vec<char>& out) {
     out.clear();
-    auto put = [&](uint32_t c) { (void)out.push(static_cast<char>(c)); };
-    for (uint32_t i = 0; i < chars; ++i) {
-        uint32_t c = abi::rd_be16(key + i * 2u);
-        const uint32_t low = i + 1u < chars ? abi::rd_be16(key + i * 2u + 2u) : 0u;
-        if ((c & 0xFC00u) == 0xD800u && (low & 0xFC00u) == 0xDC00u) c = 0x10000u + ((c & 0x3FFu) << 10) + (low & 0x3FFu), ++i;
-        if (c < 0x80u) put(c == '/' ? ':' : c); // the Finder shows the ":" of paths as "/", and stores that
-        else if (c < 0x800u) put(0xC0u | c >> 6), put(0x80u | (c & 0x3Fu));
-        else if (c < 0x10000u) put(0xE0u | c >> 12), put(0x80u | (c >> 6 & 0x3Fu)), put(0x80u | (c & 0x3Fu));
-        else put(0xF0u | c >> 18), put(0x80u | (c >> 12 & 0x3Fu)), put(0x80u | (c >> 6 & 0x3Fu)), put(0x80u | (c & 0x3Fu));
-    }
+    utf8::Composer text([&](uint32_t c) {
+        char b[utf8::kMostBytes];
+        (void)out.append(b, utf8::encode(c == '/' ? ':' : c, b)); // the Finder shows the ":" of paths as "/", and stores that
+    });
+    utf8::from_utf16(chars, [&](size_t i) { return uint32_t{abi::rd_be16(key + i * 2u)}; }, [&](uint32_t c) { text.feed(c); });
+    text.flush();
 }
 
 struct HfsNode {
@@ -266,10 +264,16 @@ template <class Visit> bool each_child(abi::IoRing& ring, uint32_t parent, Visit
 
 int32_t lookup_child(abi::IoRing& ring, uint32_t parent_cnid, const char* name, size_t nlen, HfsNode* out) {
     bool bad = false;
-    usr::Vec<char> text;
+    usr::Vec<char> text, wanted;
+    utf8::Composer composed([&](uint32_t c) {
+        char b[utf8::kMostBytes];
+        (void)wanted.append(b, utf8::encode(c, b));
+    });
+    utf8::decode(name, nlen, [&](uint32_t c) { composed.feed(c); });
+    composed.flush();
     const bool ok = each_child(ring, parent_cnid, [&](const uint8_t* key, uint32_t chars, const uint8_t* data, uint32_t room, uint16_t type) {
         name_text(key, chars, text);
-        if (text.size() != nlen || __builtin_memcmp(text.data(), name, nlen) != 0) return false;
+        if (text.size() != wanted.size() || __builtin_memcmp(text.data(), wanted.data(), wanted.size()) != 0) return false;
         const bool is_dir = type == 1u;
         bad = room < (is_dir ? 48u : 168u);
         if (bad) return true;

@@ -15,6 +15,7 @@
 #include "crypto/md4.h"
 #include "crypto/md5.h"
 #include "crypto/sha256.h"
+#include "fs/upcase.h"
 
 namespace {
 
@@ -77,30 +78,21 @@ void copy_cstr(char* dst, size_t cap, const char* src) {
     copy_str(dst, cap, src, usr::cstr_len(src));
 }
 
-void append_utf16le(usr::Vec<uint8_t>& out, const char* s, size_t len, bool upper = false, bool slash_to_bs = false) {
-    for (size_t i = 0; i < len; ++i) {
-        uint8_t c = static_cast<uint8_t>(s[i]);
+// False if the text is not valid.
+bool append_utf16le(usr::Vec<uint8_t>& out, const char* s, size_t len, bool upper = false, bool slash_to_bs = false) {
+    return utf8::to_utf16(s, len, [&](uint16_t c) {
         if (slash_to_bs && c == '/') c = '\\';
-        if (upper && c >= 'a' && c <= 'z') c = static_cast<uint8_t>(c - 'a' + 'A');
-        (void)out.push(c);
-        (void)out.push(0u);
-    }
+        if (upper) c = static_cast<uint16_t>(upcase::upper(c));
+        (void)out.push(static_cast<uint8_t>(c));
+        (void)out.push(static_cast<uint8_t>(c >> 8));
+    });
 }
 
 void decode_utf16le_to_utf8(const uint8_t* src, size_t byte_len, usr::Vec<char>& out) {
-    for (size_t i = 0; i + 1u < byte_len; i += 2u) {
-        const uint16_t ch = abi::rd_le16(src + i);
-        if (ch < 0x80u) {
-            (void)out.push(static_cast<char>(ch));
-        } else if (ch < 0x800u) {
-            (void)out.push(static_cast<char>(0xC0u | (ch >> 6)));
-            (void)out.push(static_cast<char>(0x80u | (ch & 0x3Fu)));
-        } else {
-            (void)out.push(static_cast<char>(0xE0u | (ch >> 12)));
-            (void)out.push(static_cast<char>(0x80u | ((ch >> 6) & 0x3Fu)));
-            (void)out.push(static_cast<char>(0x80u | (ch & 0x3Fu)));
-        }
-    }
+    utf8::from_utf16(byte_len / 2u, [&](size_t i) { return uint32_t{abi::rd_le16(src + i * 2u)}; }, [&](uint32_t c) {
+        char b[utf8::kMostBytes];
+        (void)out.append(b, utf8::encode(c, b));
+    });
 }
 
 void der_wrap(uint8_t tag, const uint8_t* body, size_t body_len, usr::Vec<uint8_t>& out) {
@@ -932,7 +924,7 @@ struct SmbClient {
         if (plen == 1u && path[0] == '.') plen = 0u;
 
         usr::Vec<uint8_t> name_u16;
-        if (plen > 0u) append_utf16le(name_u16, path, plen, /*upper=*/false, /*slash_to_bs=*/true);
+        if (!append_utf16le(name_u16, path, plen, /*upper=*/false, /*slash_to_bs=*/true)) return false;
         const size_t buf_bytes = name_u16.empty() ? 1u : name_u16.size();
 
         usr::Vec<uint8_t> req, resp;
@@ -1172,7 +1164,10 @@ struct SmbClient {
         }
 
         usr::Vec<uint8_t> dst_u16;
-        append_utf16le(dst_u16, dst, dlen, /*upper=*/false, /*slash_to_bs=*/true);
+        if (!append_utf16le(dst_u16, dst, dlen, /*upper=*/false, /*slash_to_bs=*/true)) {
+            smb_close(ring, fid);
+            return false;
+        }
 
         // FILE_RENAME_INFORMATION_TYPE_2 (SMB2/SMB3): 20-byte header + UTF-16LE FileName
         usr::Vec<uint8_t> info;

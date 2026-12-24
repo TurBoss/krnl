@@ -7,7 +7,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "abi/cp437.h"
 #include "abi/endian.h"
+#include "fs/upcase.h"
 
 namespace fat {
 
@@ -199,21 +201,25 @@ inline uint8_t lfn_checksum(const uint8_t sname[kNameSize]) {
     return sum;
 }
 
-// "NAME.EXT" with a NUL, at most 13 bytes
+constexpr size_t kShortText = (kNameSize + 1) * 3 + 1; // "NAME.EXT" in UTF-8 with a NUL
+
 inline size_t format_short_name(const uint8_t raw[kNameSize], char* out) {
     size_t n = 0, base_end = 8, ext_end = 3;
+    // The first byte 0x05 stands for 0xe5, which marks a free entry.
+    const auto put = [&](uint8_t c) { n += utf8::encode(cp437::decode(n == 0 && c == 0x05u ? 0xE5u : c), out + n); };
     while (base_end > 0 && raw[base_end - 1] == ' ') --base_end;
     while (ext_end > 0 && raw[8 + ext_end - 1] == ' ') --ext_end;
-    for (size_t i = 0; i < base_end; ++i) out[n++] = static_cast<char>(raw[i]);
+    for (size_t i = 0; i < base_end; ++i) put(raw[i]);
     if (ext_end > 0) out[n++] = '.';
-    for (size_t i = 0; i < ext_end; ++i) out[n++] = static_cast<char>(raw[8 + i]);
+    for (size_t i = 0; i < ext_end; ++i) put(raw[8 + i]);
     out[n] = '\0';
     return n;
 }
 
 // Collects the entries of a long name, which come before the short one from the last part to the first.
 struct LongName {
-    char     text[kLfnMostParts * kLfnChars + 1u];
+    char     text[kLfnMostParts * kLfnChars * 3u + 1u]; // in UTF-8, once all parts are there
+    uint16_t units[kLfnMostParts * kLfnChars];
     uint32_t start = 0; // index of its first entry
     uint32_t parts = 0;
     uint32_t seen = 0; // the number of the part that came last, 0: none
@@ -229,7 +235,7 @@ struct LongName {
             return false;
         }
         if (first) {
-            __builtin_memset(text, 0, sizeof(text));
+            __builtin_memset(units, 0, sizeof(units));
             start = index;
             parts = part;
             sum = e[kLfnChecksum];
@@ -238,7 +244,13 @@ struct LongName {
         for (size_t k = 0; k < kLfnChars; ++k) {
             const uint16_t c = rd_le16(e + kLfnAt[k]);
             if (c == 0 || c == 0xFFFFu) break;
-            text[(part - 1u) * kLfnChars + k] = c < 128u ? static_cast<char>(c) : '?';
+            units[(part - 1u) * kLfnChars + k] = c;
+        }
+        if (part == 1u) {
+            size_t count = 0, n = 0;
+            while (count < parts * kLfnChars && units[count] != 0) ++count;
+            utf8::from_utf16(count, [&](size_t i) { return uint32_t{units[i]}; }, [&](uint32_t c) { n += utf8::encode(c, text + n); });
+            text[n] = '\0';
         }
         return true;
     }

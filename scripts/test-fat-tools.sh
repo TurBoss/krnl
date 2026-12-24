@@ -14,9 +14,9 @@ c++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -Iinclude -Iuse
 tool=$work/tools
 fail() { echo "FAIL: $*"; exit 1; }
 
-mkdir -p "$work/files/A directory with a long name/below" "$work/files/empty"
-i=0; while [ $i -lt 24 ]; do seq $i $((i * 40)) > "$work/files/f$i"; seq 1 $((i * 90)) > "$work/files/A directory with a long name/a file number $i"; i=$((i + 1)); done
-seq 1 9000 > "$work/files/A directory with a long name/below/numbers"
+mkdir -p "$work/files/A directory with a löng näme €/below" "$work/files/empty"
+i=0; while [ $i -lt 24 ]; do seq $i $((i * 40)) > "$work/files/f$i"; seq 1 $((i * 90)) > "$work/files/A directory with a löng näme €/a file number $i"; i=$((i + 1)); done
+seq 1 9000 > "$work/files/A directory with a löng näme €/below/numbers"
 
 fill() { mcopy -s -i "$1" "$work"/files/* ::/ < /dev/null; }
 
