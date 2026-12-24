@@ -46,7 +46,7 @@ bool integer(P f) {
 bool target_of(const gpu::pipe::Surface& s, bool stencil_plane, Target& t) {
     if (!s.valid() || !s.layers) return false;
     if (!s.pitch) {
-        return surf::planes(surf::shape(s), t.planes) &&
+        return surf::planes(surf::shape(s), t.planes) && surf::format_view_ok(t.planes, s.storage_fmt, s.fmt) &&
                surf::target(s, t.planes, mem::Space::iova(s.mem.vram), stencil_plane, t.rt);
     }
     // Linear surfaces of gpu-srv: one image at mem
@@ -420,6 +420,7 @@ void Driver::hook(FbDev& d) {
     };
     d.pipe_fmt_caps = [](FbDev*, abi::PipeFmt f) { return fmt::caps(f); };
     d.pipe_caps = [](FbDev*, abi::PipeCaps& c) { g_driver->caps(c); };
+    d.pipe_tex_views = true;
     d.pipe_draw_supported = [](FbDev* self, const gpu::pipe::State& st, const gpu::pipe::Draw& dr) {
         return g_driver->draw_supported(st, dr) || (self->pipe_reason = g_driver->reason, false);
     };

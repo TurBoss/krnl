@@ -36,7 +36,7 @@ desc::Sampler sampler_of(const gpu::pipe::Sampler& s) {
     return d;
 }
 
-// Image descriptor of a bound texture: driver layouts, buffer textures, single-level linear 2D textures
+// Image descriptor of a bound texture: driver layouts, buffer textures, one level of linear textures
 bool image_of(const gpu::pipe::Texture& t, uint32_t d[desc::kDwords]) {
     const uint64_t iova = mem::Space::iova(t.mem.vram);
     if (t.target == abi::PipeTexTarget::kBuffer) return desc::buffer(d, t.fmt, iova, uint32_t(t.mem.size));
@@ -45,16 +45,23 @@ bool image_of(const gpu::pipe::Texture& t, uint32_t d[desc::kDwords]) {
     if (!surf::view(t, v, stencil_plane)) return false;
     if (t.driver_layout) {
         surf::Planes p;
-        if (!surf::planes(surf::shape(t), p)) return false;
+        if (!surf::planes(surf::shape(t), p) || !surf::format_view_ok(p, t.storage_fmt, t.fmt)) return false;
         return desc::image(d, stencil_plane ? p.stencil : p.main, iova + (stencil_plane ? p.stencil_offset : 0), v);
     }
+    // gpu-srv's linear layout keeps the layers of a level together: one level, layers at its linear layer stride
     const fmt::Info fi = fmt::info(t.fmt);
-    if (t.levels != 1 || t.target != abi::PipeTexTarget::k2D || t.samples > 1 || !fi.cpp || stencil_plane) return false;
+    if (v.levels != 1 || v.type == desc::Type::k3d || t.samples > 1 || !fi.cpp || stencil_plane) return false;
+    const uint32_t level = v.base_level;
     layout::Desc ld;
-    ld.width = t.width, ld.height = t.height, ld.cpp = fi.cpp, ld.block_w = fi.block_w, ld.block_h = fi.block_h;
-    ld.tile = layout::Tile::kLinear, ld.ubwc = false, ld.pitch = gpu::pipe::linear_pitch(t, 0);
+    ld.width = minify(t.width, level), ld.height = minify(t.height, level);
+    ld.cpp = fi.cpp, ld.block_w = fi.block_w, ld.block_h = fi.block_h;
+    ld.tile = layout::Tile::kLinear, ld.ubwc = false, ld.pitch = gpu::pipe::linear_pitch(t, level);
     layout::Layout l;
-    return layout::compute(ld, l) && desc::image(d, l, iova, v);
+    if (!ld.pitch || !layout::compute(ld, l)) return false;
+    if (v.layers > 1) l.layer_stride = gpu::pipe::linear_level_bytes(t, level);
+    desc::View lv = v;
+    lv.base_level = 0, lv.base_layer = 0;
+    return desc::image(d, l, iova + gpu::pipe::linear_offset(t, level, v.base_layer), lv);
 }
 
 } // namespace
@@ -246,6 +253,12 @@ bool Driver::draw_supported(const gpu::pipe::State& st, const gpu::pipe::Draw& d
             if (o.slot >= b0 && o.slot <= b1) return fail("two-sided colour");
     }
     if (d.prim >= abi::PipePrim::kLinesAdj) return fail("adjacency and patches");
+    const uint32_t units[2] = {vs->code.prog.ntex, fs->code.prog.ntex};
+    for (uint32_t s = 0; s < 2; ++s)
+        for (uint32_t i = 0; i < units[s] && i < gpu::pipe::kMaxUnits; ++i) {
+            uint32_t dw[desc::kDwords];
+            if (st.tex[s][i].bound() && !image_of(st.tex[s][i].tex, dw)) return fail("texture view");
+        }
     return true;
 }
 

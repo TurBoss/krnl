@@ -33,14 +33,47 @@ bool plane(const Shape& s, P f, layout::Layout& out) {
     return layout::compute(d, out);
 }
 
+// Formats sharing a UBWC compression mode (freedreno fd6_ubwc_compat_mode, UNORM apart from INT), 0: only itself
+uint32_t ubwc_class(P f) {
+    switch (f) {
+        case P::kR8G8Unorm: return 1;
+        case P::kR8G8Uint: case P::kR8G8Sint: return 2;
+        case P::kR8G8B8A8Unorm: case P::kR8G8B8A8Srgb: return 3;
+        case P::kR8G8B8A8Uint: case P::kR8G8B8A8Sint: return 4;
+        case P::kB8G8R8A8Unorm: case P::kB8G8R8A8Srgb: return 5;
+        case P::kR16G16Unorm: return 6;
+        case P::kR16G16Uint: case P::kR16G16Sint: return 7;
+        case P::kR16G16B16A16Unorm: return 8;
+        case P::kR16G16B16A16Uint: case P::kR16G16B16A16Sint: return 9;
+        case P::kR32Uint: case P::kR32Sint: return 10;
+        case P::kR32G32Uint: case P::kR32G32Sint: return 11;
+        case P::kR32G32B32A32Uint: case P::kR32G32B32A32Sint: return 12;
+        default: return 0;
+    }
+}
+
+P layout_fmt(P fmt, P storage) { return storage != P::kNone ? storage : fmt; }
+
 } // namespace
 
 Shape shape(const gpu::pipe::Texture& t) {
-    return {t.fmt, t.target, t.width, t.height, t.depth, t.levels, t.samples, t.use};
+    return {layout_fmt(t.fmt, t.storage_fmt), t.target, t.width, t.height, t.depth, t.levels, t.samples, t.use};
 }
 
 Shape shape(const gpu::pipe::Surface& s) {
-    return {s.fmt, s.target, s.tex_width, s.tex_height, s.depth, s.levels, s.samples, s.use};
+    return {layout_fmt(s.fmt, s.storage_fmt), s.target, s.tex_width, s.tex_height, s.depth, s.levels, s.samples, s.use};
+}
+
+bool format_view_ok(const Planes& p, P storage, P view) {
+    if (storage == P::kNone || storage == view) return true;
+    if (p.stencil_offset) return false;
+    const layout::Layout& l = p.main;
+    bool tiled = false;
+    for (const layout::Level& lv : l.levels) tiled |= lv.tile == layout::Tile::kTiled;
+    const uint8_t sf = fmt::info(storage).flags, vf = fmt::info(view).flags;
+    if (tiled && (sf & fmt::kRg8) != (vf & fmt::kRg8)) return false;
+    const uint32_t c = ubwc_class(storage);
+    return !l.ubwc || (c && c == ubwc_class(view));
 }
 
 bool planes(const Shape& s, Planes& out) {

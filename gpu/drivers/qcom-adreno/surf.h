@@ -22,6 +22,7 @@ struct Shape {
 
 Shape shape(const gpu::pipe::Texture& t);
 Shape shape(const gpu::pipe::Surface& s); // surfaces in the driver layout (pitch 0)
+// Both describe the storage: a format view keeps the layout of storage_fmt
 
 // The planes of a texture in one BO: Z32F_S8 keeps its stencil in a second plane (stencil_offset > 0)
 struct Planes {
@@ -34,6 +35,9 @@ constexpr uint64_t kAlign = 4096;
 
 // False for shapes without a driver layout: gpu-srv keeps those linear
 bool planes(const Shape& s, Planes& out);
+
+// A view in format view of planes laid out for format storage (kNone: the same): same tiles and UBWC mode
+bool format_view_ok(const Planes& p, abi::PipeFmt storage, abi::PipeFmt view);
 
 // Texture view for the descriptors; false for views the hardware cannot sample
 bool view(const gpu::pipe::Texture& t, desc::View& v, bool& stencil_plane);

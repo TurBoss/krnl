@@ -3346,6 +3346,159 @@ static void test_render() {
     CHECK_EQ(m.phys.live, 0u);
 }
 
+// Array layers and views: linear and native layouts, several levels; sampled, rendered and copied at layer N
+static void test_layers() {
+    using P = abi::PipeFmt;
+    using namespace reg;
+    GpuRig rig;
+    Model& m = rig.m;
+    const ChipInfo& chip = *find_chip(0x43050a01);
+    DmaBuf vram{};
+    CHECK(m.phys.alloc(8u << 20, vram));
+    {
+        Gpu g(chip, m.p);
+        CHECK(g.init() && g.start());
+        Driver drv;
+        CHECK(drv.init(g, chip, m.p, vram.pa, 8u << 20, 16u << 20));
+        fb::FbDev d;
+        d.pixels = reinterpret_cast<volatile uint32_t*>(vram.cpu);
+        d.vram_bytes = 8u << 20;
+        drv.hook(d);
+        CHECK(d.pipe_tex_views);
+        static gpu::pipe::State st;
+        st = gpu::pipe::State{};
+        // The descriptor of t bound to fragment unit 0
+        auto desc_of = [&](const gpu::pipe::Texture& t, uint32_t* out) {
+            st.tex[1][0] = {};
+            st.tex[1][0].tex = t;
+            draw::Stage fs;
+            usr::Vec<uint8_t> border;
+            if (!drv.stage_textures(st, 1, 1, fs, border)) return false;
+            const uint64_t pa = walk(m.phys, g.global().root_pa(), 48, fs.textures & mmu::kVaMask);
+            if (pa == ~0ull) return false;
+            std::memcpy(out, m.phys.cpu(pa), desc::kDwords * 4);
+            return true;
+        };
+        auto base = [](const uint32_t* w) { return uint64_t(w[4]) | uint64_t(w[5] & 0x1ffffu) << 32; };
+        auto depth = [](const uint32_t* w) { return w[5] >> 17; };
+        auto type = [](const uint32_t* w) { return desc::Type(w[2] >> 29); };
+        uint32_t w[desc::kDwords];
+
+        // gpu-srv's linear layout: layers of a level at its linear layer stride
+        gpu::pipe::Texture lt;
+        lt.fmt = P::kR8G8B8A8Unorm, lt.target = abi::PipeTexTarget::k2D, lt.width = 48, lt.height = 20, lt.depth = 4;
+        lt.mem = {0x100000, gpu::pipe::linear_size(lt.fmt, abi::PipeTexTarget::k2DArray, 48, 20, 4, 1)};
+        lt.first_layer = 2, lt.layers = 1;
+        CHECK(desc_of(lt, w));
+        CHECK_EQ(base(w), mem::Space::iova(0x100000) + gpu::pipe::linear_offset(lt, 0, 2));
+        CHECK(type(w) == desc::Type::k2d && depth(w) == 1);
+        lt.target = abi::PipeTexTarget::k2DArray, lt.first_layer = 0, lt.layers = 2; // 3840 byte layers
+        CHECK(!desc_of(lt, w));
+        lt.width = 64, lt.height = 16, lt.first_layer = 1; // 4 KiB layers
+        lt.mem.size = gpu::pipe::linear_size(lt.fmt, lt.target, 64, 16, 4, 1);
+        CHECK(desc_of(lt, w));
+        CHECK_EQ(base(w), mem::Space::iova(0x100000) + 4096);
+        CHECK(type(w) == desc::Type::k2d && depth(w) == 2 && (w[3] & 0x7fffffu) == 1);
+        // One level of a mipmapped linear array
+        lt.target = abi::PipeTexTarget::k2D, lt.width = 64, lt.height = 32, lt.levels = 3, lt.first_layer = 3, lt.layers = 1;
+        lt.mem.size = gpu::pipe::linear_size(lt.fmt, abi::PipeTexTarget::k2DArray, 64, 32, 4, 3);
+        lt.base_level = lt.max_level = 1;
+        CHECK(desc_of(lt, w));
+        CHECK_EQ(base(w), mem::Space::iova(0x100000) + gpu::pipe::linear_offset(lt, 1, 3));
+        CHECK_EQ(w[1], 32u | 16u << 15);
+        CHECK_EQ((w[2] >> 7) & 0x3fffffu, gpu::pipe::linear_pitch(lt, 1));
+        lt.max_level = 2; // the linear layout has no chain of levels per layer
+        CHECK(!desc_of(lt, w));
+
+        // Native layouts: UBWC tiled and linear levels
+        for (uint32_t size : {64u, 8u}) {
+            gpu::pipe::Texture t;
+            t.fmt = P::kR8G8B8A8Unorm, t.target = abi::PipeTexTarget::k2DArray, t.width = t.height = size;
+            t.depth = 12, t.levels = 3, t.driver_layout = true, t.mem = {0x200000, 0};
+            t.mem.size = d.pipe_tex_size(&d, t);
+            surf::Planes p;
+            CHECK(surf::planes(surf::shape(t), p));
+            const layout::Layout& l = p.main;
+            CHECK_EQ(l.ubwc, size == 64);
+            const uint64_t iova = mem::Space::iova(0x200000);
+            gpu::pipe::Texture v = t;
+            v.target = abi::PipeTexTarget::k2D, v.first_layer = 5, v.layers = 1, v.base_level = v.max_level = 1;
+            CHECK(desc_of(v, w));
+            CHECK_EQ(base(w), iova + l.surface_offset(1, 5));
+            CHECK(type(w) == desc::Type::k2d && depth(w) == 1 && w[1] == ((size / 2) | (size / 2) << 15));
+            if (l.levels[1].ubwc) CHECK_EQ(uint64_t(w[7]) | uint64_t(w[8]) << 32, iova + l.meta_offset(1, 5));
+            v = t;
+            v.first_layer = 3, v.layers = 4; // a subrange of the layers
+            CHECK(desc_of(v, w));
+            CHECK_EQ(base(w), iova + l.surface_offset(0, 3));
+            CHECK(type(w) == desc::Type::k2d && depth(w) == 4 && (w[0] >> 16 & 0xfu) == 2);
+            v.target = abi::PipeTexTarget::kCube, v.first_layer = 6, v.layers = 6; // a cube of the array
+            CHECK(desc_of(v, w));
+            CHECK_EQ(base(w), iova + l.surface_offset(0, 6));
+            CHECK(type(w) == desc::Type::kCube && depth(w) == 1);
+            v.target = abi::PipeTexTarget::kCubeArray, v.first_layer = 0, v.layers = 12;
+            CHECK(desc_of(v, w));
+            CHECK(type(w) == desc::Type::kCube && depth(w) == 2 && base(w) == iova + l.surface_offset(0, 0));
+            // Format views keep the storage layout: other UBWC modes are refused
+            v = t;
+            v.storage_fmt = t.fmt, v.fmt = P::kR8G8B8A8Srgb;
+            CHECK(desc_of(v, w));
+            CHECK_EQ(base(w), iova + l.surface_offset(0, 0));
+            v.fmt = P::kR32Uint;
+            CHECK_EQ(desc_of(v, w), size != 64);
+            if (size != 64) CHECK_EQ(base(w), iova + l.surface_offset(0, 0));
+        }
+
+        // Rendered and copied at layer 3 of level 1
+        gpu::pipe::Texture t;
+        t.fmt = P::kR8G8B8A8Unorm, t.target = abi::PipeTexTarget::k2DArray, t.width = t.height = 64;
+        t.depth = 12, t.levels = 3, t.driver_layout = true, t.mem = {0x200000, 0};
+        t.mem.size = d.pipe_tex_size(&d, t);
+        surf::Planes p;
+        CHECK(surf::planes(surf::shape(t), p));
+        const uint64_t iova = mem::Space::iova(0x200000);
+        gpu::pipe::Surface s;
+        s.fmt = t.fmt, s.mem = t.mem, s.target = t.target, s.tex_width = s.tex_height = 64, s.depth = 12, s.levels = 3;
+        s.level = 1, s.layer = 3, s.layers = 1, s.width = s.height = 32;
+        st.tex[1][0] = {};
+        st.ncolor = 1, st.color[0] = s;
+        gfx::Targets tg;
+        drv.queue().words().clear();
+        CHECK(drv.begin_pass(st, tg));
+        Regs r;
+        CHECK(r.parse(drv.queue().words()));
+        CHECK_EQ(r.at(kRbMrt + kRbMrtBase), uint32_t(iova + p.main.surface_offset(1, 3)));
+        CHECK_EQ(r.at(kRbMrt + kRbMrtArrayPitch), uint32_t(p.main.layer_stride >> 6));
+        d.hw_wait_idle(&d);
+        static uint32_t texels[32 * 32];
+        drv.queue().words().clear();
+        CHECK(d.pipe_tex_write(&d, t, 1, 3, 0, 0, 32, 32, texels));
+        Regs r2;
+        CHECK(r2.parse(drv.queue().words()));
+        CHECK_EQ(r2.at(kRbA2dDestBufferInfo + 1), uint32_t(iova + p.main.surface_offset(1, 3)));
+        d.hw_wait_idle(&d);
+        // Layer 3 to layer 7 of another array
+        gpu::pipe::Surface s2 = s;
+        s2.mem = {0x600000, t.mem.size}, s2.layer = 7;
+        gpu::pipe::Blit b;
+        b.mask = abi::kPipeBlitColor;
+        b.dst[2] = b.src[2] = 32, b.dst[3] = b.src[3] = 32;
+        b.clip = {0, 0, 32, 32};
+        drv.queue().words().clear();
+        CHECK(d.pipe_blit_region(&d, s2, s, b));
+        Regs r3;
+        CHECK(r3.parse(drv.queue().words()));
+        CHECK_EQ(r3.at(kTpl1A2dSrcTextureBase), uint32_t(iova + p.main.surface_offset(1, 3)));
+        CHECK_EQ(r3.at(kRbA2dDestBufferInfo + 1), uint32_t(mem::Space::iova(0x600000) + p.main.surface_offset(1, 7)));
+        d.hw_wait_idle(&d);
+        CHECK(!m.cp_bad);
+        if (m.cp_bad) std::printf("cp: %s\n", m.cp_error.c_str());
+        drv.release();
+    }
+    m.phys.free(vram);
+    CHECK_EQ(m.phys.live, 0u);
+}
+
 int main() {
     test_chip();
     test_pm4();
@@ -3374,6 +3527,7 @@ int main() {
     test_draw();
     test_compute();
     test_render();
+    test_layers();
     std::printf("adreno: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
