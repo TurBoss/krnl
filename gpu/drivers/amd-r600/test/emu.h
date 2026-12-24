@@ -1073,6 +1073,7 @@ private:
             !compare(at, sqi::uf(o.c[0][3]), sqi::uf(R(kSxAlphaRef))))
             return;
         if (db_.ok && !db_test(x, y, o)) return;
+        if (db_.copy) return db_copy(x, y);
         const uint32_t cc = R(kCbColorControl);
         const uint32_t special = cc >> 4 & 7;
         if (special == 1) return;
@@ -1108,7 +1109,7 @@ private:
         const std::string name = "CB_COLOR" + std::to_string(n);
         cs.info = info;
         cs.fmt = sqi::fmt_info(format);
-        if (!cs.fmt.bytes || cs.fmt.bc || cs.fmt.pf == 2 || format == 17 || format == 19) return fail(name + "_INFO FORMAT " + std::to_string(format) + " is not modelled"), false;
+        if (!cs.fmt.bytes || cs.fmt.bc || cs.fmt.pf == 2 || (format == 17 && !(n == 0 && R(kDbRenderControl) & 4)) || format == 19) return fail(name + "_INFO FORMAT " + std::to_string(format) + " is not modelled"), false;
         if (number == 2 || number == 3) return fail(name + "_INFO NUMBER_TYPE " + std::to_string(number) + " is not modelled"), false;
         if (number == 6 && format != 26) return fail(name + "_INFO NUMBER_SRGB: only COLOR_8_8_8_8 allows sRGB (R6xx registers)"), false;
         if ((format == 13 || format == 29 || format == 34) && number != 4 && number != 5 && number != 7)
@@ -1369,6 +1370,7 @@ private:
         Surf surf;
         uint32_t format = 0;
         bool ok = false, stencil = false;
+        bool copy = false; // DB_RENDER_CONTROL DEPTH_COPY: the surface's words go to CB_COLOR0
     } db_;
 
     // DB_DEPTH_* and DB_SHADER_CONTROL of the R6xx registers, checked at each draw
@@ -1381,11 +1383,22 @@ private:
             fail("DB_SHADER_CONTROL Z_EXPORT_ENABLE does not match the Z export of SQ_PGM_EXPORTS_PS");
         if (sc & (1u << 1 | 1u << 7 | 1u << 8)) fail("DB_SHADER_CONTROL stencil reference, coverage and mask exports are not modelled");
         if (dc & 4 && !(dc & 2)) fail("DB_DEPTH_CONTROL Z_WRITE_ENABLE without Z_ENABLE: the documents leave open whether Z is written");
-        if (!format || !(dc & 3)) return; // DEPTH_INVALID: tests disabled (DB_DEPTH_CONTROL)
+        const uint32_t rc = R(kDbRenderControl);
+        if (rc & 3) fail("DB_RENDER_CONTROL depth and stencil clears are not modelled");
+        const bool copy = rc & 0xc;
+        if (copy && !format) return fail("DB_RENDER_CONTROL DEPTH_COPY without a depth surface");
+        if (!format || (!(dc & 3) && !copy)) return; // DEPTH_INVALID: tests disabled (DB_DEPTH_CONTROL)
         // Z_ORDER is a "preference": undocumented whether the DB falls back to late Z for shader depth or kills
         if ((sc & 1 || sc >> 6 & 1) && sc >> 4 & 3)
             fail("DB_SHADER_CONTROL Z_ORDER other than LATE_Z with Z_EXPORT_ENABLE or KILL_ENABLE (early Z of the documents)");
-        if (R(kDbRenderControl) & 0xf) fail("DB_RENDER_CONTROL depth/stencil clear and copy are not modelled");
+        if (copy) {
+            // UNVERIFIED: the copy of each covered pixel's words, depth in the CB format's first channel and stencil
+            // in its second (R6xx registers: "CB must be programmed to the desired destination format")
+            if (dc & 4 || (dc & 1 && R(kDbStencilRefMask) >> 16 & 0xff && dc >> 17 & 7))
+                fail("DEPTH_COPY with Z or stencil writes is not modelled");
+            if ((rc >> 2 & 1) != 1 || (rc >> 3 & 1) != (format == 3 ? 1u : 0u))
+                fail("DB_RENDER_CONTROL DEPTH_COPY and STENCIL_COPY other than both of DEPTH_8_24 or depth alone are not modelled");
+        }
         const uint32_t at = R(kSxAlphaTestControl);
         if (at & 8 && !(at >> 8 & 1) && (sc >> 4 & 3) && dc & 5)
             fail("alpha test with DB_SHADER_CONTROL Z_ORDER other than LATE_Z (UNVERIFIED: mesa r600_state.c:2876 lockups)");
@@ -1405,7 +1418,29 @@ private:
         s.bpe = format == 1 ? 2 : 4, s.t = tiling();
         std::string why;
         if (!surf_check(s, why)) return fail("DB: " + why);
-        db_.format = format, db_.stencil = format == 3, db_.ok = true;
+        db_.format = format, db_.stencil = format == 3, db_.ok = (dc & 3) != 0, db_.copy = copy;
+    }
+
+    // DEPTH_COPY: the DB word of the pixel into CB_COLOR0 of the matching format (COLOR_16, COLOR_8_24, COLOR_32_FLOAT)
+    void db_copy(int32_t x, int32_t y) {
+        using namespace mm;
+        const Surf& s = db_.surf;
+        const CbSurf& cs = cb_[0];
+        if (!cs.ok) return fail("DEPTH_COPY without CB_COLOR0");
+        const uint32_t cf = cs.info >> 2 & 0x3f, want = db_.format == 1 ? 5u : db_.format == 3 ? 17u : 14u;
+        if (cf != want || cs.surf.bpe != s.bpe) return fail("DEPTH_COPY into CB_COLOR0 FORMAT " + std::to_string(cf) + " is not modelled");
+        if ((R(kCbShaderMask) & 15) != 15 || (R(kCbTargetMask) & 15) != 15 || R(kCbColorControl) >> 16 != 0xcc || R(kCbColorControl) >> 8 & 1)
+            return fail("DEPTH_COPY with CB masks, blending or ROP3 is not modelled");
+        if (x < 0 || y < 0 || static_cast<uint32_t>(x) >= s.pitch || static_cast<uint32_t>(y) >= s.height ||
+            static_cast<uint32_t>(x) >= cs.surf.pitch || static_cast<uint32_t>(y) >= cs.surf.height)
+            return fail("DEPTH_COPY: pixels beyond the surfaces");
+        const uint64_t from = surf_offset(s, static_cast<uint32_t>(x), static_cast<uint32_t>(y), 0);
+        const uint64_t to = surf_offset(cs.surf, static_cast<uint32_t>(x), static_cast<uint32_t>(y), 0);
+        uint8_t *p = at(from, s.bpe), *q = at(to, s.bpe);
+        if (!p || !q) return fail("DEPTH_COPY: pixels outside VRAM");
+        cache_read(dbc_, "DB", 1, from, s.bpe);
+        std::memcpy(q, p, s.bpe);
+        cache_wrote(0, to, s.bpe, cs.surf.array_mode >= k1DTiledThin1 ? 1 : 0);
     }
 
     // Late Z after the SX alpha test (R6xx registers DB_DEPTH_CONTROL, DB_STENCILREFMASK); false drops the pixel

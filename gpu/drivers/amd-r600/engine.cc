@@ -258,6 +258,23 @@ void emit_defaults(Commands& c) {
 }
 
 // CB_COLOR0 for img (R6xx_3D_Registers CB_COLOR*_INFO, _SIZE)
+uint32_t comp_bits(uint32_t format) {
+    switch (format) {
+    case kFmt16: case kFmt16_16: case kFmt16_16_16_16: case kFmt16Float: case kFmt16_16Float: case kFmt16_16_16_16Float:
+        return 16;
+    case kFmt8_24: return 24;
+    case kFmt32: case kFmt32_32: case kFmt32_32_32_32: case kFmt32Float: case kFmt32_32Float: case kFmt32_32_32_32Float:
+        return 32;
+    default: return 8;
+    }
+}
+
+// CB_COLOR_INFO BLEND_FLOAT32: "must be one for floating point components larger than 16-bits or non-floating
+// components larger than 12-bits, otherwise it must be 0" (R6xx_3D_Registers CB_COLOR0_INFO)
+bool blend_float32(const Image& img) {
+    return img.number != kNumUint && img.number != kNumSint && comp_bits(img.format) > (img.number == kNumFloat ? 16u : 12u);
+}
+
 void emit_target(Commands& c, const Image& img, uint32_t slot) {
     const uint64_t at = mc(&c.d, img.off);
     const uint32_t r = slot * 4;
@@ -265,6 +282,7 @@ void emit_target(Commands& c, const Image& img, uint32_t slot) {
     const bool integer = img.number == kNumUint || img.number == kNumSint;
     uint32_t info = cb_format(img.format) | cb_array_mode(img.mode) | cb_number_type(img.number) | cb_comp_swap(img.swap);
     info |= integer ? kCbBlendBypass : kCbBlendClamp;
+    if (blend_float32(img)) info |= 1u << 23;
     c.set(kCbColor0Base + r, static_cast<uint32_t>(at >> 8));
     c.set(kCbColor0Size + r, (img.pitch / 8 - 1) | (tiles - 1) << 10);
     c.set(kCbColor0View + r, 0u);
@@ -336,8 +354,25 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
     c.set(kCbColorControl, ps.rop3 << 16);
     c.set(kCbBlendControl, 1u | 1u << 16);
     c.set(kCbTargetMask, 0xfu); // undo what pipe draws left: masks, depth/stencil, alpha test, face
-    c.set(kDbDepthInfo, 0u);
-    c.set(kDbDepthControl, 0u);
+    if (ps.zs) {
+        const Image& z = *ps.zs;
+        c.set(kDbDepthBase, static_cast<uint32_t>(mc(&c.d, z.off) >> 8));
+        c.set(kDbDepthSize, (z.pitch / 8 - 1) | (z.pitch * z.rows / 64 - 1) << 10);
+        c.set(kDbDepthView, 0u);
+        c.set(kDbDepthInfo, db_format(ps.zs_format) | db_array_mode(z.mode));
+        c.base_update(1u);
+        c.set(kDbRenderControl, kDbDepthCopy | (ps.zs_format == kDepth8_24 ? kDbStencilCopy : 0u) | kDbCopyCentroid);
+    } else {
+        c.set(kDbDepthInfo, 0u);
+    }
+    const Family fam = c.d.family;
+    if (ps.zs && (fam == Family::kRv610 || fam == Family::kRv620 || fam == Family::kRv630 || fam == Family::kRv635)) {
+        // Copies with Z LEQUAL at Z 0 and stencil ALWAYS, zfail INCR (UNVERIFIED: Mesa r600_state.c:2836 quirk)
+        c.set(kDbDepthControl, 1u | 1u << 1 | 3u << 4 | 7u << 8 | 3u << 17);
+        c.set(kDbStencilRefMask, 0xffu << 16);
+    } else {
+        c.set(kDbDepthControl, 0u);
+    }
     c.set(kDbShaderControl, 0u);
     c.set(kSxAlphaTestControl, 0u);
     c.set(kPaSuScModeCntl, 0u);
@@ -352,6 +387,7 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
     vertex_buffer(c, vb, bytes, kVertexStride);
     draw_list(c, kPrimTriList, n * 6);
     c.sync(kCoherCbAction | kCoherCb0DestBase, dst.off, uint64_t{dst.pitch} * dst.rows * dst.bpe);
+    if (ps.zs) c.set(kDbRenderControl, 0u);
     return c.post();
 }
 

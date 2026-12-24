@@ -110,6 +110,8 @@ constexpr uint32_t kPaScLineCntl = 0x28c00, kPaScAaConfig = 0x28c04, kPaSuVtxCnt
                    kPaScAaMask = 0x28c48, kVgtVertexReuseBlockCntl = 0x28c58, kVgtOutDeallocCntl = 0x28c5c;
 constexpr uint32_t kDbRenderControl = 0x28d0c, kDbRenderOverride = 0x28d10, kDbHtileSurface = 0x28d24,
                    kDbSresultsCompareState1 = 0x28d2c, kDbPreloadControl = 0x28d30, kDbPrefetchLimit = 0x28d34;
+// DB_RENDER_CONTROL: Z and stencil expansion to colour target 0, the first lit sample of each pixel
+constexpr uint32_t kDbDepthCopy = 1u << 2, kDbStencilCopy = 1u << 3, kDbCopyCentroid = 1u << 7;
 constexpr uint32_t kPaSuPolyOffsetDbFmtCntl = 0x28df8, kPaSuPolyOffsetClamp = 0x28dfc;
 
 // Constant files

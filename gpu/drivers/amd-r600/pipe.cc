@@ -258,6 +258,7 @@ void sampler_words(const P::Sampler& s, uint32_t levels, uint32_t* w) {
     const uint32_t mip = !mips ? 0 : s.mip == abi::PipeMipFilter::kLinear ? 2 : 1;
     w[0] = sampler_wrap(s.wrap[0]) | sampler_wrap(s.wrap[1]) << 3 | sampler_wrap(s.wrap[2]) << 6 | mag << 9 | min << 12 |
            mip << 17 | 3u << 22;
+    if (s.compare != abi::kPipeNone) w[0] |= (s.compare & 7) << 26; // DEPTH_COMPARE_FUNCTION in PipeCompare's order
     // Without mipmaps the clamped LOD still selects the min or mag filter (GL 2.1 3.8.8): no clamp to 0
     const float top = mips ? static_cast<float>(levels - 1) : 15.0f;
     w[1] = lod_fixed(s.min_lod, 0, top, 10) | lod_fixed(s.max_lod, 0, top, 10) << 10 |
@@ -301,6 +302,7 @@ void emit_depth(Commands& c, const Draw& dr) {
         return;
     }
     const Image& z = dr.z.img;
+    zs_written(&c.d, z.off, uint64_t{z.pitch} * z.rows * z.bpe);
     c.set(kDbDepthBase, static_cast<uint32_t>(mc(&c.d, z.off) >> 8));
     c.set(kDbDepthSize, (z.pitch / 8 - 1) | (z.pitch * z.rows / 64 - 1) << 10);
     c.set(kDbDepthView, 0u);
@@ -754,6 +756,7 @@ void init_pipe(R600Dev* d) {
     b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read, b.pipe_tex_copy = pipe_tex_copy;
     b.pipe_zs_size = pipe_zs_size, b.pipe_zs_align = pipe_zs_align;
     b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = pipe_draw_tris;
+    b.hw_vram_free = [](FbDev* self, uint64_t off, uint64_t bytes) { zs_forget(reinterpret_cast<R600Dev*>(self), off, bytes); };
     // PA_SU_VTX_CNTL QUANT_MODE 1/256: positions of 16.8 fixed point (UNVERIFIED range, kept within +-8192)
     b.tnl_coord_min = -8192.0f, b.tnl_coord_max = 8192.0f;
 }

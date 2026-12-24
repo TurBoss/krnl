@@ -99,6 +99,15 @@ struct Retired {
     uint32_t seq;
 };
 
+// Colour copy of a Z24S8 texture for sampling, laid out like it: the texture unit reads DEPTH_8_24 only from
+// COLOR_8_24 tiles (UNVERIFIED in AMD documents; Mesa r600_texture.c:985 samples only Z16/Z32F in place)
+struct ZsCopy {
+    uint64_t tex = 0, tex_bytes = 0; // the depth texture
+    uint64_t off = 0;                // the copy, tex_bytes long
+    uint32_t width = 0, height = 0, depth = 0, levels = 0;
+    bool dirty = true;               // the DB wrote the texture after the last copy
+};
+
 struct R600Dev {
     FbDev base{};
     uintptr_t mmio = 0;
@@ -121,6 +130,8 @@ struct R600Dev {
     uint32_t vertex_mark = ~0u; // vertex_at where the data of the draw being built starts, ~0u: none
     gpu::Vec<Retired> retired;  // VRAM to give back once its fence passed
     const char* state = "off";
+    gpu::Vec<ZsCopy> zs_copies;
+    bool zs_direct = false; // r600.zs_direct=1: Z24S8 sampled in its DB tiles, a hardware-run experiment
 
     // Shaders of the engine in the shader area, after them those of fixed-function state
     uint32_t shader_at = 0, engine_end = 0;
@@ -199,8 +210,12 @@ struct RectShader {
     uint32_t nconst = 0;           // at most 4
     const Image* tex = nullptr;    // resource and sampler 0
     uint32_t rop3 = 0xcc;
+    const Image* zs = nullptr;     // DEPTH_COPY and STENCIL_COPY of this DB surface instead of the PS colour
+    uint32_t zs_format = 0;
 };
 bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32_t* rects, uint32_t n);
+uint32_t comp_bits(uint32_t format);
+bool blend_float32(const Image& img);
 
 // fixed.cc
 bool fixed_vs(R600Dev* d, uint32_t mask, uint32_t& off, uint8_t& gprs);
@@ -230,6 +245,9 @@ struct Depth {
     bool stencil = false;
 };
 bool depth_image(const R600Dev* d, const gpu::pipe::Surface& s, Depth& z);
+// Z24S8 copies: the DB wrote [off, off + bytes), the BO there goes away
+void zs_written(R600Dev* d, uint64_t off, uint64_t bytes);
+void zs_forget(R600Dev* d, uint64_t off, uint64_t bytes);
 uint32_t rop3(abi::PipeLogicOp op);
 uint32_t blend_half(abi::PipeBlendFactor src, abi::PipeBlendFactor dst, abi::PipeBlendEq eq);
 uint32_t stencil_op(abi::PipeStencilOp op);

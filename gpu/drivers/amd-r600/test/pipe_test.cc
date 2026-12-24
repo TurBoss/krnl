@@ -1178,6 +1178,92 @@ void case_depth_stencil() {
     g_where = base;
 }
 
+// Depth textures the DB wrote, read plain and through shadow samplers: Z16 and Z32F in the DB's tiles, Z24S8 from
+// the driver's COLOR_8_24 copy (and in place with zs_direct); depth drawn again after a read must reach the next read
+void case_shadow() {
+    const std::string base = g_where;
+    const char* kFsShadow = "#version 130\nuniform sampler2D d; uniform sampler2DShadow s; in vec4 v; out vec4 c;\n"
+                            "void main() { c = vec4(texture(d, v.xy).r, texture(s, v.xyz), 0.0, 1.0); }\n";
+    struct Run {
+        PipeFmt fmt;
+        bool direct;
+    };
+    const Run runs[] = {{PipeFmt::kZ16Unorm, false}, {PipeFmt::kZ24UnormS8Uint, false}, {PipeFmt::kZ32Float, false},
+                        {PipeFmt::kZ24UnormS8Uint, true}};
+    for (const Run& r : runs) {
+        g_where = base + ", shadow format " + std::to_string(static_cast<uint32_t>(r.fmt)) + (r.direct ? " in place" : "");
+        fb::g_r600.zs_direct = r.direct;
+        const uint32_t w = 64, h = 48, bpe = r.fmt == PipeFmt::kZ16Unorm ? 2 : 4;
+        Tex t;
+        t.card.fmt = r.fmt, t.card.target = abi::PipeTexTarget::k2D, t.card.width = w, t.card.height = h;
+        t.card.driver_layout = true;
+        const uint64_t bytes = dev()->pipe_tex_size(dev(), t.card);
+        if (!check(bytes != 0, "depth texture size")) continue;
+        t.card.mem = {alloc(bytes, dev()->pipe_tex_align(dev(), t.card)), bytes};
+        t.ref = t.card, t.ref.driver_layout = false, t.ref.mem = {alloc(uint64_t{w} * h * bpe), uint64_t{w} * h * bpe};
+        Zs z;
+        z.card.fmt = z.ref.fmt = r.fmt, z.card.width = z.ref.width = w, z.card.height = z.ref.height = h;
+        z.card.mem = t.card.mem, z.card.tex_width = w, z.card.tex_height = h;
+        z.ref.mem = t.ref.mem, z.ref.pitch = w * bpe;
+        Prog pd, ps;
+        if (!program(pd, kVsColor, kFsColor) || !program(ps, kVsColor, kFsShadow)) return;
+        // Depth of random triangles over a cleared texture
+        Scene sz(w, h);
+        sz.prog = &pd;
+        sz.color(0, PipeFmt::kB8G8R8A8Unorm);
+        sz.zs = &z;
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        for (uint32_t k = 0; k < 3 * 24; ++k) {
+            pos.insert(pos.end(), {frand(-1.1f, 1.1f), frand(-1.1f, 1.1f), frand(-0.9f, 0.9f), 1});
+            col.push_back(rnd() | 0xff000000u);
+        }
+        sz.vbuf(0, buf(pos), 16), sz.vbuf(1, buf(col), 4);
+        sz.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sz.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sz.clear(abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil, {0, 0, 0, 1}, 0.8f, 0x5a);
+        sz.st.ds.depth_test = sz.st.ds.depth_write = true, sz.st.ds.depth_func = abi::PipeCompare::kLess;
+        sz.draw(PipePrim::kTriangles, 3 * 12);
+        // A quad over the texture: the depth, and the shadow test of a reference across it
+        std::vector<float> quad, uvr;
+        const float corner[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, -1}, {1, 1}, {-1, 1}};
+        for (const auto& k : corner) {
+            const float u = (k[0] + 1) / 2, v = (k[1] + 1) / 2;
+            quad.insert(quad.end(), {k[0], k[1], 0, 1}), uvr.insert(uvr.end(), {u, v, 0.1f + 0.4f * u + 0.4f * v, 1});
+        }
+        const P::Mem qm = buf(quad), um = buf(uvr);
+        P::Sampler near;
+        near.min = near.mag = abi::PipeFilter::kNearest, near.mip = abi::PipeMipFilter::kNone;
+        near.wrap[0] = near.wrap[1] = near.wrap[2] = abi::PipeWrap::kClampToEdge;
+        P::Sampler cmp = near;
+        cmp.compare = static_cast<uint32_t>(abi::PipeCompare::kLessEqual);
+        auto read = [&](const char* what) {
+            Scene sr(w, h);
+            sr.prog = &ps;
+            sr.color(0, PipeFmt::kR32G32B32A32Float);
+            sr.vbuf(0, qm, 16), sr.vbuf(1, um, 16);
+            sr.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sr.attrib("col", 1, PipeFmt::kR32G32B32A32Float);
+            sr.sampler("d", t, near), sr.sampler("s", t, cmp);
+            sr.clear(abi::kPipeClearColor, {0, 0, 0, 0});
+            sr.draw(PipePrim::kTriangles, 6);
+            compare(sr, what, 8, r.fmt == PipeFmt::kZ16Unorm ? 3.0 : 1.0); // depth within 4 steps of Z16
+        };
+        read("shadow read");
+        // More depth after the read: the next read sees it
+        sz.st.ds.depth_func = abi::PipeCompare::kAlways;
+        sz.draw(PipePrim::kTriangles, 3 * 6, 3 * 12);
+        read("shadow read after depth writes");
+        if (r.fmt == PipeFmt::kZ24UnormS8Uint) {
+            const bool held = !fb::g_r600.zs_copies.empty();
+            check(held != r.direct, "a colour copy %s", r.direct ? "in place" : "missing");
+            finish();
+            dev()->hw_vram_free(dev(), t.card.mem.vram, t.card.mem.size);
+            check(fb::g_r600.zs_copies.empty(), "the copy outlives its texture");
+        }
+    }
+    fb::g_r600.zs_direct = false;
+    g_where = base;
+}
+
 // Clip distances, primitives crossing every plane of the view volume, the D3D depth range
 void case_clipping() {
     const std::string base = g_where;
@@ -1367,7 +1453,8 @@ void case_formats() {
         bl.enable = true, bl.src_rgb = bl.src_a = abi::PipeBlendFactor::kSrcAlpha, bl.dst_rgb = bl.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
         sc.clear(abi::kPipeClearColor, {0.3f, 0.5f, 0.7f, 0.5f});
         sc.draw(PipePrim::kTriangles, 3 * 8);
-        compare(sc, "target format", 8);
+        // float32: vertices snap to 1/256 pixel (PA_SU_VTX_CNTL), the software pipe's do not: steep gradients differ
+        compare(sc, "target format", 8, f == PipeFmt::kR32G32B32A32Float ? 100.0 : 1.0);
     }
     g_where = base;
 }
@@ -1559,6 +1646,7 @@ int main(int argc, char** argv) {
             run(case_formats);
             run(case_images);
             run(case_depth_stencil);
+            run(case_shadow);
             run(case_clipping);
             run(case_flow);
             run(case_raster);

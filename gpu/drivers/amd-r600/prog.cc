@@ -107,20 +107,6 @@ bool vtx_fmt(PipeFmt f, VsAttr& a) {
 }
 
 bool integer_number(uint32_t n) { return n == kNumUint || n == kNumSint; }
-uint32_t comp_bits(uint32_t format) {
-    switch (format) {
-    case kFmt16: case kFmt16_16: case kFmt16_16_16_16: case kFmt16Float: case kFmt16_16Float: case kFmt16_16_16_16Float:
-        return 16;
-    case kFmt32: case kFmt32_32: case kFmt32_32_32_32: case kFmt32Float: case kFmt32_32Float: case kFmt32_32_32_32Float:
-        return 32;
-    default: return 8;
-    }
-}
-// CB_COLOR_INFO BLEND_FLOAT32: "must be one for floating point components larger than 16-bits or non-floating
-// components larger than 12-bits, otherwise it must be 0" (R6xx_3D_Registers CB_COLOR0_INFO)
-bool blend_float32(const Image& img) {
-    return !integer_number(img.number) && comp_bits(img.format) > (img.number == kNumFloat ? 16u : 12u);
-}
 
 // --- caps ---
 
@@ -132,7 +118,7 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatTexArray | abi::kPipeFeatTexCompressed | abi::kPipeFeatInstancing |
                  abi::kPipeFeatIndepEnable | abi::kPipeFeatTexOffset | abi::kPipeFeatCubeFaces |
                  abi::kPipeFeatFmtWide | abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexRgtc |
-                 abi::kPipeFeatSrgb;
+                 abi::kPipeFeatSrgb | abi::kPipeFeatShadow;
     // CB_BLEND0-7_CONTROL with PER_MRT_BLEND; UNVERIFIED that the R600 itself lacks them (Mesa r600_state.c:331)
     if (d->family != Family::kR600) c.features |= abi::kPipeFeatIndepBlend;
     c.max_tex_size = kMaxDim, c.max_cube_size = kMaxDim, c.max_layers = kMaxDim;
@@ -159,7 +145,7 @@ uint32_t prog_fmt_caps(FbDev* self, PipeFmt f) {
         if (!fd.prog) c |= pipe_fmt_caps(self, f) & (abi::kFmtCapFilter | abi::kFmtCapBlend);
     }
     uint32_t db, bpe;
-    if (depth_fmt(f, db, bpe)) c |= abi::kFmtCapRender;
+    if (depth_fmt(f, db, bpe)) c |= abi::kFmtCapRender | abi::kFmtCapTexture | abi::kFmtCapFilter;
     return c;
 }
 
@@ -357,19 +343,90 @@ uint32_t vgt_prim(abi::PipePrim p) {
 
 bool filled(abi::PipePrim p) { return p >= abi::PipePrim::kTriangles && p <= abi::PipePrim::kPolygon; }
 
-// Texture of a sampler unit: the whole chain from its base level, with the format's DST_SEL after the view swizzle
-bool bind_image(const R600Dev* d, const P::Texture& t, Image& img) {
+} // namespace
+
+void zs_written(R600Dev* d, uint64_t off, uint64_t bytes) {
+    for (ZsCopy& z : d->zs_copies)
+        if (off < z.tex + z.tex_bytes && z.tex < off + bytes) z.dirty = true;
+}
+
+void zs_forget(R600Dev* d, uint64_t off, uint64_t bytes) {
+    for (uint32_t i = 0; i < d->zs_copies.size();) {
+        const ZsCopy z = d->zs_copies[i];
+        if (z.tex >= off && z.tex < off + bytes) {
+            retire_later(d, z.off, z.tex_bytes);
+            d->zs_copies[i] = d->zs_copies.back();
+            d->zs_copies.pop();
+        } else {
+            ++i;
+        }
+    }
+}
+
+namespace {
+
+// The COLOR_8_24 copy of a Z24S8 texture at off: DEPTH_COPY of each level and layer the DB wrote since the last one
+bool zs_copy(R600Dev* d, const P::Texture& t, const Surf& s, uint64_t& off) {
+    ZsCopy* z = nullptr;
+    for (ZsCopy& e : d->zs_copies)
+        if (e.tex == t.mem.vram) z = &e;
+    if (z && (z->width != t.width || z->height != t.height || z->depth != t.depth || z->levels != t.levels)) {
+        zs_forget(d, t.mem.vram, 1);
+        z = nullptr;
+    }
+    if (!z) {
+        ZsCopy n;
+        n.tex = t.mem.vram, n.tex_bytes = s.bytes, n.width = t.width, n.height = t.height, n.depth = t.depth;
+        n.levels = t.levels;
+        if (!d->base.vram_take || !d->base.vram_take(&d->base, s.bytes, pipe_tex_align(&d->base, t), n.off)) return false;
+        if (!d->zs_copies.push(n)) return d->base.vram_give(&d->base, n.off, s.bytes), false;
+        z = &d->zs_copies.back();
+    }
+    if (z->dirty) {
+        const float black[4] = {};
+        for (uint32_t level = 0; level < s.levels; ++level)
+            for (uint32_t layer = 0; layer < s.layers; ++layer) {
+                Image src, dst;
+                if (!tex_image(d, t, level, layer, true, src)) return false;
+                dst = src;
+                dst.off = z->off + (src.off - t.mem.vram), dst.tile_type = 0;
+                dst.format = kFmt8_24, dst.number = kNumUnorm, dst.swap = 0;
+                RectShader ps;
+                ps.off = d->ps_fill, ps.gprs = d->ps_fill_gprs, ps.consts = black, ps.nconst = 1;
+                ps.zs = &src, ps.zs_format = kDepth8_24;
+                const uint32_t rect[6] = {0, 0, src.width, src.height, 0, 0};
+                if (!draw_rects(d, dst, ps, rect, 1)) return false;
+            }
+        z->dirty = false;
+    }
+    off = z->off;
+    return true;
+}
+
+// Texture of a sampler unit: the whole chain from its base level, with the format's DST_SEL after the view swizzle.
+// Depth reads as R: Z16 and Z32F in the DB's tiles (TILE_TYPE 1, UNVERIFIED in AMD documents: Mesa
+// r600_texture.c:974), Z24S8 from its colour copy
+bool bind_image(R600Dev* d, const P::Texture& t, Image& img) {
     using T = abi::PipeTexTarget;
     if (t.stencil || t.samples > 1 || t.first_layer || (t.layers && t.layers != t.depth) || (!t.driver_layout && !t.driver_zs)) return false;
     FmtDesc f;
     Surf s;
     uint32_t db, bpe;
-    if (depth_fmt(t.fmt, db, bpe) || !fmt_desc(t.fmt, f) || !tex_surf(d, t, s)) return false;
+    const bool depth = depth_fmt(t.fmt, db, bpe);
+    if (depth) {
+        const PipeFmt as = db == kDepth16 ? PipeFmt::kR16Unorm : db == kDepth32Float ? PipeFmt::kR32Float : PipeFmt::kNone;
+        if (as != PipeFmt::kNone) fmt_desc(as, f);
+        else f = {kFmt8_24, kNumUnorm, ~0u, {kSelX, kSel0, kSel0, kSel1}, 4, 1, true};
+    }
+    if ((!depth && !fmt_desc(t.fmt, f)) || !tex_surf(d, t, s)) return false;
+    uint64_t at = t.mem.vram;
+    const bool copy = depth && db == kDepth8_24 && !d->zs_direct;
+    if (copy && !zs_copy(d, t, s, at)) return false;
     const SurfLevel& l = s.level[0];
-    img.off = t.mem.vram, img.mode = l.mode, img.bpe = s.bpe, img.rows = l.height;
+    img.off = at, img.mode = l.mode, img.bpe = s.bpe, img.rows = l.height;
     img.pitch = l.pitch * s.block, img.width = t.width;
     img.height = t.target == T::k1D || t.target == T::k1DArray ? 1 : t.height;
-    img.format = f.format, img.number = f.number, img.swap = 0, img.tile_type = 0;
+    img.format = f.format, img.number = f.number, img.swap = 0, img.tile_type = depth && !copy ? 1 : 0;
     for (uint32_t c = 0; c < 4; ++c) {
         const uint8_t sw = t.swizzle[c];
         img.sel[c] = sw <= abi::kPipeSwzA ? f.sel[sw] : sw == abi::kPipeSwz0 ? uint8_t{kSel0} : uint8_t{kSel1};
@@ -386,8 +443,8 @@ bool bind_image(const R600Dev* d, const P::Texture& t, Image& img) {
     const uint32_t top = t.levels - 1;
     const uint32_t base = t.base_level < top ? t.base_level : top, last = t.max_level < top ? t.max_level : top;
     img.base_level = static_cast<uint8_t>(base), img.last_level = static_cast<uint8_t>(last > base ? last : base);
-    img.mip_off = t.mem.vram + (s.levels > 1 ? s.level[1].offset : 0);
-    return img.off + s.bytes <= t.mem.vram + t.mem.size || s.bytes <= t.mem.size;
+    img.mip_off = at + (s.levels > 1 ? s.level[1].offset : 0);
+    return copy || img.off + s.bytes <= t.mem.vram + t.mem.size || s.bytes <= t.mem.size;
 }
 
 struct Unit {
@@ -403,7 +460,7 @@ bool prepare_units(R600Dev* d, const P::State& st, uint32_t stage, uint32_t mask
         if (!(mask >> i & 1)) continue;
         const P::TexBinding& tb = st.tex[stage][i];
         if (!tb.bound() || !bind_image(d, tb.tex, u[i].img)) return pipe_decline(d->base, "draw: texture", i);
-        if (tb.samp.compare != abi::kPipeNone || tb.samp.unnormalized) return pipe_decline(d->base, "draw: sampler", i);
+        if (tb.samp.unnormalized) return pipe_decline(d->base, "draw: sampler", i);
         sampler_words(tb.samp, tb.tex.levels, u[i].samp);
         if (tb.tex.target == abi::PipeTexTarget::kCube) {
             const bool lin = tb.samp.min == abi::PipeFilter::kLinear || tb.samp.mag == abi::PipeFilter::kLinear;
@@ -520,6 +577,7 @@ void emit_target_prog(Commands& c, const Image& img, uint32_t slot) {
 void emit_depth_prog(Commands& c, const Frame& f) {
     if (!f.has_z) return c.set(kDbDepthInfo, 0u);
     const Image& z = f.z.img;
+    zs_written(&c.d, z.off, uint64_t{z.pitch} * z.rows * z.bpe);
     c.set(kDbDepthBase, static_cast<uint32_t>(mc(&c.d, z.off) >> 8));
     c.set(kDbDepthSize, (z.pitch / 8 - 1) | (z.pitch * z.rows / 64 - 1) << 10);
     c.set(kDbDepthView, 0u);

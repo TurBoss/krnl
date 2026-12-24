@@ -4,6 +4,7 @@
 
 #include "r600_internal.h"
 #include "drivers/common/amd_fw.h"
+#include "common/cmdline.h"
 
 namespace fb::r600 {
 
@@ -109,6 +110,7 @@ FbDev* probe_amd_r600_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.base.vram_bytes = d.area;
     d.cursor_vram_off = d.area + kAreaCursor;
     d.cursor_va = reinterpret_cast<uintptr_t>(d.vram + d.cursor_vram_off);
+    d.zs_direct = usr::cmdline_has(ring, "r600.zs_direct=1");
     d.base.hw_set_mode = r600_hw_set_mode;
     d.base.hw_set_scanout = r600_hw_set_scanout;
     d.base.hw_cursor_set = r600_hw_cursor_set;
