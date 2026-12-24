@@ -60,7 +60,7 @@ struct Rig {
     // where the windows' depth, the textures and a second surface of copies go, within the memory the card addresses
     uint32_t depth_at = kDepthAt, tex_at = kTexAt, second_at = 12 << 20;
     float subpixel = 8;         // steps of a pixel in vertex positions
-    uint32_t subpixel_bits = 0; // the card's documented grid of 2^-bits pixel: references snap polygon vertices to it
+    uint32_t subpixel_bits = 0; // the card's documented grid of 2^-bits pixel: references snap the vertices of polygons, lines and points to it
     // the card's own precision where its setup is coarser than GL's, each stated by the rig with its reason (0: none)
     float edge_band = 0;   // pixels within this many rows or columns of a triangle's edges may differ
     float texel_slack = 0; // texels (below 1) texture coordinates may be off: a neighbouring texel's colour is accepted

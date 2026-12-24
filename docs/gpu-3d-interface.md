@@ -453,8 +453,9 @@ instead:
 - The host rigs run with the switch on, so that the exact path stays tested; `FIXED_CLOSEST=1` runs them with the
   default, where a noted scene is drawn in the closest mode, not compared, and must have logged its notes.
 - `Rig::subpixel_bits` (fixed_driver.h) names a card's documented vertex grid of 2^-bits pixel: the rig's states carry it
-  as `pipe::Raster::subpixel_bits`, and the software pipe snaps polygon vertices to that grid instead of its 1/256, so
-  vertices clipping moves off the grid land where the card puts them. 0 (default) keeps 1/256; drivers ignore the field.
+  as `pipe::Raster::subpixel_bits`, and the software pipe snaps the vertices of polygons, lines and points to that grid
+  instead of its 1/256, so vertices clipping moves off the grid land where the card puts them; lines snap before the
+  span of their stipple counter (`gr::line_span`), as hardware does. 0 (default) keeps 1/256; drivers ignore the field.
 - `FbDev::fixed_exact(dev, st)` is false when `draw_tris` would draw `st` in a closest mode, with the mode as
   `pipe_reason`. A driver runs its state translation with `mode_missing` noted and does not touch the hardware. gpu-srv asks
   once per render state (`State::gen_render` and the fragment program) and keeps the answer.

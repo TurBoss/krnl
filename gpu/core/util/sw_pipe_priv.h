@@ -351,6 +351,7 @@ struct Ctx {
     void point_prim(int32_t i0);
     Vtx* new_vtx();
     Vtx* lerp_vtx(const Vtx* a, const Vtx* b, float t);
+    float on_grid(float w) const;
     void polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov);
     void emit_geom(PipePrim prim, Vtx* const* v, uint32_t n);
     void line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat);

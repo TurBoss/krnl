@@ -779,6 +779,14 @@ void Ctx::point_prim(int32_t i0) {
 // ---------------------------------------------------------------------------------------------
 // Polygons, lines and points to triangles
 
+// A window coordinate on the card's grid of rs.subpixel_bits, as polygon() snaps its vertices; else unchanged
+float Ctx::on_grid(float w) const {
+    const uint32_t bits = st->rs.subpixel_bits;
+    if (!bits || bits >= kSubBits) return w;
+    const int32_t sh = kSubBits - static_cast<int32_t>(bits), half = 1 << (sh - 1);
+    return static_cast<float>(((gr::snap(w) + half) >> sh) * (1 << sh)) / kSub;
+}
+
 void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov) {
     int32_t* X = snap.data();
     int32_t* Y = X + n;
@@ -903,7 +911,10 @@ void Ctx::edge(Vtx* a, Vtx* b, bool front, float offset, const float* flat) {
 // Lines are parallelograms extended along the minor axis (GL aliased / Vulkan non-strict lines):
 // one pixel per major-axis column for width 1, half-open at the end point.
 void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat) {
-    const float dx = b->win[0] - a->win[0], dy = b->win[1] - a->win[1];
+    // ends on the card's grid (rs.subpixel_bits) before the stipple counter's span, as the hardware snaps them
+    const float xa = on_grid(a->win[0]), ya = on_grid(a->win[1]), xb = on_grid(b->win[0]), yb = on_grid(b->win[1]);
+    const float ex[4] = {xa, xb, xb, xa}, ey[4] = {ya, yb, yb, ya};
+    const float dx = xb - xa, dy = yb - ya;
     if (dx == 0.0f && dy == 0.0f) return;
     const float h = line_w * 0.5f;
     const float ox = fm::fabs(dx) >= fm::fabs(dy) ? 0.0f : h, oy = ox == 0.0f ? h : 0.0f;
@@ -914,27 +925,27 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
     // direction (diamond exit at pixel centres), independent of the edge fill rule
     const int32_t bx = ox == 0.0f ? (dx > 0.0f ? 1 : -1) : 0, by = ox == 0.0f ? 0 : (dy > 0.0f ? 1 : -1);
     for (int k = 0; k < 4; ++k) {
-        X[k] = fm::iround(fm::clamp(ends[k]->win[0] + sgn[k] * ox, -kCoordClamp, kCoordClamp) * kSub) - bx;
-        Y[k] = fm::iround(fm::clamp(ends[k]->win[1] + sgn[k] * oy, -kCoordClamp, kCoordClamp) * kSub) - by;
+        X[k] = fm::iround(fm::clamp(ex[k] + sgn[k] * ox, -kCoordClamp, kCoordClamp) * kSub) - bx;
+        Y[k] = fm::iround(fm::clamp(ey[k] + sgn[k] * oy, -kCoordClamp, kCoordClamp) * kSub) - by;
     }
     Tri t;
     t.flat = flat, t.front = front, t.kind = kPrimLine, t.offset = offset, t.rect = &views[cur_view].line;
     t.px = t.py = t.psize = 0.0f;
-    t.lx = a->win[0], t.ly = a->win[1], t.lcount = static_cast<uint32_t>(stip), t.ymajor = ox != 0.0f;
+    t.lx = xa, t.ly = ya, t.lcount = static_cast<uint32_t>(stip), t.ymajor = ox != 0.0f;
     if (line_aa) {
         // Antialiased: the rectangle of the line's width around the segment, grown one pixel for partial coverage
         const float len = fm::sqrt(dx * dx + dy * dy), ux = dx / len, uy = dy / len, ah = line_aw * 0.5f;
         t.aa = true, t.ux = ux, t.uy = uy, t.len = len, t.lh = ah, t.lstip = stip;
         stip += len;
-        const float ex = ux, ey = uy, nx = -uy * (ah + 1.0f), ny = ux * (ah + 1.0f);
-        const float cxs[4] = {a->win[0] - ex - nx, b->win[0] + ex - nx, b->win[0] + ex + nx, a->win[0] - ex + nx};
-        const float cys[4] = {a->win[1] - ey - ny, b->win[1] + ey - ny, b->win[1] + ey + ny, a->win[1] - ey + ny};
+        const float nx = -uy * (ah + 1.0f), ny = ux * (ah + 1.0f);
+        const float cxs[4] = {xa - ux - nx, xb + ux - nx, xb + ux + nx, xa - ux + nx};
+        const float cys[4] = {ya - uy - ny, yb + uy - ny, yb + uy + ny, ya - uy + ny};
         for (int k = 0; k < 4; ++k) {
             X[k] = fm::iround(fm::clamp(cxs[k], -kCoordClamp, kCoordClamp) * kSub);
             Y[k] = fm::iround(fm::clamp(cys[k], -kCoordClamp, kCoordClamp) * kSub);
         }
     } else {
-        const gr::LineSpan sp = t.ymajor ? gr::line_span(a->win[1], b->win[1]) : gr::line_span(a->win[0], b->win[0]);
+        const gr::LineSpan sp = t.ymajor ? gr::line_span(ya, yb) : gr::line_span(xa, xb);
         t.lfirst = sp.first, t.lstep = sp.step;
         stip += static_cast<float>(sp.count);
     }
@@ -950,7 +961,7 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
 
 // flat: the provoking vertex's attributes for the points of an unfilled polygon (GL 3.2 section 2.19.7)
 void Ctx::point(const Vtx* v, bool front, float offset, const float* flat) {
-    const float s = v->psize, h = s * 0.5f + (point_aa ? 1.0f : 0.0f), x = v->win[0], y = v->win[1];
+    const float s = v->psize, h = s * 0.5f + (point_aa ? 1.0f : 0.0f), x = on_grid(v->win[0]), y = on_grid(v->win[1]);
     const float cxs[4] = {x - h, x + h, x + h, x - h}, cys[4] = {y - h, y - h, y + h, y + h};
     Tri t;
     t.flat = flat ? flat : attr(v), t.front = front, t.kind = kPrimPoint, t.offset = offset, t.rect = &views[cur_view].point;
