@@ -81,16 +81,20 @@ void open_card(CardKind k) {
     g_rig.depth_at = 3u << 19, g_rig.tex_at = 2u << 20, g_rig.second_at = 3u << 20;
     // what the engine draws exactly: the nearest level, one filter where the level stays, one wrap mode, an opaque border, alpha blending over the target,
     // fog by the vertex alpha where blending leaves it free, no secondary colour, alpha test or stencil
+    // One scene in four keeps the noted modes that are not closest modes for the software draws.
     g_rig.scene = [](P::State& st, P::Fixed& f) {
+        const bool soft = one_in(4);
         for (P::TexBinding& b : st.tex[1]) {
             P::Sampler& m = b.samp;
             if (m.mip == abi::PipeMipFilter::kLinear) m.mip = abi::PipeMipFilter::kNearest;
             if (m.mip == abi::PipeMipFilter::kNone) m.mag = m.min; // one filter per triangle, perspective ones change between them
-            m.wrap[1] = m.wrap[0], m.border[3] = 1;
+            m.wrap[1] = m.wrap[0];
+            if (!soft) m.border[3] = 1;
             // the border colour register has the precision of the texels
             const float steps = b.tex.fmt == PipeFmt::kB4G4R4A4Unorm ? 15 : b.tex.fmt == PipeFmt::kB5G5R5A1Unorm ? 31 : 255;
             for (int k = 0; k < 3; ++k) m.border[k] = std::round(m.border[k] * steps) / steps;
         }
+        if (soft) return;
         using F = abi::PipeBlendFactor;
         P::Blend& bl = st.blend[0];
         if (bl.enable && !(bl.src_rgb == F::kOne && bl.dst_rgb == F::kZero)) bl.src_rgb = bl.src_a = F::kSrcAlpha, bl.dst_rgb = bl.dst_a = F::kOneMinusSrcAlpha;
@@ -366,6 +370,7 @@ void note_virge(const char* name, const P::Texture* tex, const std::function<voi
     const bool ok = dev()->draw_tris(dev(), *st, tri.b);
     g_rig.finish();
     check(ok && g_notes.size() == 1 && g_notes.count(name), "note \"%s\"", name);
+    note_in_software(name, *st, tri);
 }
 
 void test_notes() {
@@ -384,6 +389,7 @@ void test_notes() {
     note_virge("different wrap modes for s and t", &t, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[1] = abi::PipeWrap::kClampToBorder; });
     note_virge("linear filter between levels", &t, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.mip = abi::PipeMipFilter::kLinear; });
     note_virge("fog", &t, [](P::State& s, P::Fixed& f) { f.fog = abi::PipeFog::kLinear, s.blend[0].enable = true, s.blend[0].src_rgb = F::kSrcAlpha, s.blend[0].dst_rgb = F::kOneMinusSrcAlpha; });
+    printf("notes: %u states drawn in software\n", g_note_software);
 }
 
 } // namespace

@@ -191,8 +191,8 @@ struct Draw {
 
 enum : uint32_t { kZBase, kDstBase, kClipLr, kClipTb, kStride, kZStride, kTexBase, kTexBorder, kFog, kColor0, kColor1, kCmd };
 
-// False: nothing to draw, or with `failed` set nothing the hardware can do
-bool prepare(VirgeDev* s, const pipe::State& st, Draw& d, bool& failed) {
+// False: nothing to draw, or with `failed` set nothing the hardware can do; query: the padding stays as it is
+bool prepare(VirgeDev* s, const pipe::State& st, Draw& d, bool& failed, bool query = false) {
     const FbDev* dev = &s->base;
     const pipe::Surface &cs = st.color[0], &zs = st.zs;
     Target ct, zt;
@@ -268,7 +268,7 @@ bool prepare(VirgeDev* s, const pipe::State& st, Draw& d, bool& failed) {
         // the padding of non-square levels follows the wrap mode and border colour
         const Pad want{kPadMagic | (d.wrap ? kPadRepeat : 0u), border_texel(d.f, m.border)};
         const Pad have = pad_of(s, d.f, t);
-        if (have.mode != want.mode || (!d.wrap && have.border != want.border)) repad(s, d.f, t, want);
+        if (!query && (have.mode != want.mode || (!d.wrap && have.border != want.border))) repad(s, d.f, t, want);
         cmd |= d.f.cmd | (d.wrap ? kTexWrap : 0u) | d.st.blend;
         d.state[kTexBorder] = d.f.cmd == kTexArgb8888 ? want.border & 0xffffffu : want.border; // the texels of the padding have its alpha
     }
@@ -532,12 +532,33 @@ uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     return f == PipeFmt::kZ16Unorm ? c | abi::kFmtCapRender : c;
 }
 
+// FbDev::fixed_exact: the notes of prepare, except closest modes of common paths (docs/gpu-3d-interface.md)
+bool fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"linear filter between levels", "texture wrap mode", "different wrap modes for s and t", nullptr};
+    return fixed_exact_by_notes(*self, [&] {
+        Draw d;
+        bool failed;
+        prepare(dev_of(self), st, d, failed, true);
+    }, kKept);
+}
+
+// FbDev::cpu_tex_view: a level is the top left of its square, in rows
+bool cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    TexFmt f;
+    if (t.driver_zs || !t.driver_layout || !tex_ok(t, f) || level >= t.levels || t.mem.vram + tex_size(f, t) > self->vram_bytes) return false;
+    const uint32_t pw = dim(t.width, level), ph = dim(t.height, level), sq = square_log2(f, pw, ph);
+    v.off = t.mem.vram + tex_level_offset(f, t, level), v.pitch = f.bytes << sq, v.slice = square_bytes(f, sq);
+    v.width = pw, v.height = ph, v.fmt = t.fmt;
+    return true;
+}
+
 } // namespace
 
 void virge_init_pipe(FbDev& b) {
     b.pipe_caps = pipe_caps, b.pipe_fmt_caps = pipe_fmt_caps;
     b.pipe_tex_size = pipe_tex_size, b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read, b.pipe_zs_size = pipe_zs_size;
     b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = draw_tris;
+    b.fixed_exact = fixed_exact, b.cpu_tex_view = cpu_tex_view;
     b.tex_pitch_align = 8;
     // S11.20 x and 11-bit rows from the top: tnl keeps vertices on the target's side of the origin
     b.tnl_coord_min = 0.0f, b.tnl_coord_max = static_cast<float>(kMaxCoord - 1u);
