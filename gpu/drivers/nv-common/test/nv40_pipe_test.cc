@@ -927,6 +927,16 @@ void case_indices() {
         compare(sc, k == 0 ? "restart, 8-bit" : k == 1 ? "restart, 16-bit" : "restart, 32-bit", 7);
     }
     sc.st.ib.restart = false;
+    // indices the engine wrote: a cleared target as the 8-bit index buffer of the next draw, read while the clear may
+    // still be queued (the RSX's target words are big-endian, the reference's not: little-endian devices only)
+    if (g_cfg->be) return;
+    Scene ix(16, 1);
+    ix.color(0, PipeFmt::kB8G8R8A8Unorm);
+    ix.clear(abi::kPipeClearColor, {12 / 255.0f, 7 / 255.0f, 3 / 255.0f, 20 / 255.0f}); // bytes 3, 7, 12, 20
+    sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+    sc.st.ib.mem = ix.st.color[0].mem, sc.st.ib.index_bytes = 1;
+    sc.draw(PipePrim::kTriangles, 12, 4, true);
+    compare(sc, "indices from a cleared target", 7);
 }
 
 void run_device(const DevCfg& c, uint32_t seed) {

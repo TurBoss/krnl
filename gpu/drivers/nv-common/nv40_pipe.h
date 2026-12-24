@@ -203,6 +203,7 @@ struct PipeCtx {
     gpu::Vec<MethodValue> state;
     gpu::Vec<uint32_t> floats;
     bool busy = false; // GPU work since the last idle wait
+    uint64_t wr_lo = ~0ull, wr_hi = 0; // the VRAM range draws and clears wrote since the last idle wait
 };
 
 // ---- the draw plan: everything checked and translated before anything is sent ----
@@ -531,7 +532,23 @@ template <typename D> bool fp_place(D* d, uint32_t bytes, uint32_t& off) {
     return !d->dead;
 }
 
-// One index as the vertex fetch reads it; the buffer is client data like the constant buffers (no engine sync)
+template <typename D> void idle(D* d) {
+    if (!d->p3d.busy) return;
+    if (d->base.hw_wait_idle) d->base.hw_wait_idle(&d->base);
+    d->p3d.busy = false, d->p3d.wr_lo = ~0ull, d->p3d.wr_hi = 0;
+}
+// Targets the engine writes: the only engine writes of this pipe (buffer copies are CPU copies after an idle wait)
+inline void note_writes(PipeCtx& c, const P::State& st) {
+    auto add = [&](const P::Surface& s) {
+        const uint64_t n = s.mem.size ? s.mem.size : uint64_t{s.pitch} * s.height;
+        if (s.mem.vram < c.wr_lo) c.wr_lo = s.mem.vram;
+        if (s.mem.vram + n > c.wr_hi) c.wr_hi = s.mem.vram + n;
+    };
+    for (uint32_t i = 0; i < st.ncolor; ++i) add(st.color[i]);
+    if (st.zs.valid()) add(st.zs);
+}
+
+// One index as the vertex fetch reads it
 template <typename D> uint32_t index_at(D* d, uint64_t at, uint32_t bytes) {
     const volatile uint8_t* m = vram_cpu(d, static_cast<uint32_t>(at));
     const bool be = trait_vertex_fetch_be(d);
@@ -545,6 +562,8 @@ template <typename D> uint32_t index_at(D* d, uint64_t at, uint32_t bytes) {
 template <typename D> void draw_split(D* d, const P::State& st, const DrawPlan& p, const P::Draw& dr) {
     const uint64_t base = st.ib.mem.vram;
     const uint32_t ib = p.idx_bytes, end = dr.first + dr.count;
+    // indices a queued draw or clear may still write: an index buffer that was also a target
+    if (base + uint64_t{dr.first} * ib < d->p3d.wr_hi && base + uint64_t{end} * ib > d->p3d.wr_lo) idle(d);
     if (ib != 1) m1(d, kIdxBufOffset, p.idx_off), m1(d, kIdxBufFormat, p.idx_fmt);
     for (uint32_t s = dr.first; s < end && !d->dead;) {
         uint32_t e = s;
@@ -749,6 +768,7 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
         draw_indexed(d, p.prim, p.idx_off, p.idx_fmt, dr.first, dr.count);
     } else draw_split(d, st, p, dr);
     c.busy = true;
+    note_writes(c, st);
     return !d->dead || refuse(why, "draw: engine lost");
 }
 
@@ -812,16 +832,11 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
     send_scissor(d, st, w, h);
     nv40::clear(d, buffers, color, zs);
     d->p3d.busy = true;
+    note_writes(d->p3d, st);
     return !d->dead || refuse(why, "clear: engine lost");
 }
 
 // ---- CPU access to textures and depth buffers ----
-
-template <typename D> void idle(D* d) {
-    if (!d->p3d.busy) return;
-    if (d->base.hw_wait_idle) d->base.hw_wait_idle(&d->base);
-    d->p3d.busy = false;
-}
 
 // A texel between host order and the GPU's, element by element
 inline void texel_store(volatile uint8_t* dst, const uint8_t* src, uint32_t bpp, uint32_t elem, bool be) {
