@@ -189,7 +189,21 @@ uint32_t tex_fix(const Ident& id, const P::TexBinding& b) {
         if (w == W::kClamp && linear) un |= kTexGlClamp << k;
         if (w == W::kMirrorClampToEdge) un |= kTexMirror << k;
     }
-    if (un & (kTexBorder * 7)) un |= tex_swizzle(swz) | (linear ? kTexLinear : 0);
+    if (un & (kTexBorder * 7)) {
+        // Levels or filters that change with the LOD change the weight inside the level: the shader picks them
+        const bool one_texel = cmp && id.halti() < 2;
+        const bool lmin = b.samp.min == abi::PipeFilter::kLinear && !one_texel, lmag = b.samp.mag == abi::PipeFilter::kLinear && !one_texel;
+        const P::Texture& t = b.tex;
+        const uint32_t base = t.base_level < t.levels ? t.base_level : t.levels - 1;
+        const uint32_t last = t.max_level < t.levels - 1 ? t.max_level : t.levels - 1;
+        const bool levels = b.samp.mip != abi::PipeMipFilter::kNone && last > base;
+        un |= tex_swizzle(swz);
+        if (tt != T::kCube && (lmin != lmag || levels))
+            un |= kTexLevels | (lmag ? kTexLinear : 0) | (lmin ? kTexMinLinear : 0) |
+                  (levels && b.samp.mip == abi::PipeMipFilter::kLinear && !one_texel ? kTexMipLinear : 0);
+        else
+            un |= linear ? kTexLinear : 0;
+    }
     // HALTI2 compares in the TE (Mesa etnaviv_context.c etna_get_fs), the shader the border colour
     if (cmp)
         return un | (id.halti() >= 2 && !(un & kTexBorder * 7) ? kTexHwCompare : b.samp.compare << 16 |
@@ -239,11 +253,10 @@ const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& 
     const bool one_texel = fix & kTexCompare;
     const bool lmin = sm.min == abi::PipeFilter::kLinear && !one_texel, lmag = sm.mag == abi::PipeFilter::kLinear && !one_texel;
     if (cube && !seamless && (fix & ((kTexBorder | kTexMirror) * 7))) return "border colour or mirror-clamp on cube map faces";
-    if (!cube && (fix & (kTexBorder * 7))) {
-        // the weight inside the level is one filter's of one level
-        if (lmin != lmag) return "border colour with different minification and magnification filters";
-        if (sm.mip != abi::PipeMipFilter::kNone && last > t.base_level) return "border colour with mipmaps";
-    }
+    // kTexLevels: TEXLDL at the levels the shader picks, nearest between them, without bias or LOD clamps
+    const bool own_levels = !cube && (fix & kTexLevels);
+    if (!cube && (fix & (kTexBorder * 7)) && !own_levels && (lmin != lmag || (sm.mip != abi::PipeMipFilter::kNone && last > t.base_level)))
+        return "border colour without the shader's levels";
     const bool lin = lmin || lmag;
     if (seamless && lin && !id.has(Feat::kSeamlessCubeMap)) return "seamless cube filtering without SEAMLESS_CUBE_MAP";
     const uint32_t nlod = last - t.base_level + 1;
@@ -254,7 +267,7 @@ const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& 
         return "non-power-of-two texture with repeat or mipmaps";
     const uint32_t min = lmin ? te::kFilterLinear : te::kFilterNearest, mag = lmag ? te::kFilterLinear : te::kFilterNearest;
     const uint32_t mipf = !mip ? te::kFilterNone
-                               : sm.mip == abi::PipeMipFilter::kLinear && !one_texel ? te::kFilterLinear : te::kFilterNearest;
+                          : sm.mip == abi::PipeMipFilter::kLinear && !one_texel && !own_levels ? te::kFilterLinear : te::kFilterNearest;
     // LOD range in levels from the base: without mipmaps 0 or 1/32, so that the sign of the LOD still picks the filter
     int32_t lo = 0, hi = 0;
     if (!mip) {
@@ -265,8 +278,9 @@ const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& 
         lo = lod(sm.min_lod), hi = lod(sm.max_lod);
         lo = lo < top ? lo : top, hi = hi < top ? hi : top;
     }
+    if (own_levels) lo = 0, hi = mip ? static_cast<int32_t>(nlod - 1) * 32 : 1;
     hi = hi < lo ? lo : hi;
-    const float bias = sm.lod_bias < -16.0f ? -16.0f : sm.lod_bias > 15.96875f ? 15.96875f : sm.lod_bias;
+    const float bias = own_levels ? 0.0f : sm.lod_bias < -16.0f ? -16.0f : sm.lod_bias > 15.96875f ? 15.96875f : sm.lod_bias;
     const uint32_t fbias = static_cast<uint32_t>(fixp55(bias)) & 0x3ffu;
     const uint32_t type = cube ? te::kTypeCube : vol || arr ? te::kType3d : te::kType2d;
     s.config0 = type | wu << 3 | wv << 5 | min << 7 | mipf << 9 | mag << 11 | (l.fmt.ext ? 0u : l.fmt.fmt << 13);

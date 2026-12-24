@@ -34,7 +34,9 @@ namespace {
 
 constexpr uint32_t kOneOverPi = 0x3ea2f983u, kTwoOverPi = 0x3f22f983u, kHalf = 0x3f000000u, kOne = 0x3f800000u;
 Src negated(Src s) {
-    s.neg = !s.neg;
+    // an immediate's neg bit is one of its value bits: a float immediate flips its sign bit (bit 19, in amode)
+    if (s.group == isa::Group::kImm) s.amode ^= (s.amode >> 1) == static_cast<uint8_t>(isa::ImmKind::kF20) ? 1u : 0u;
+    else s.neg = !s.neg;
     return s;
 }
 
@@ -230,7 +232,8 @@ bool Cg::layout() {
             return fail("out of memory");
         const uint32_t fx = _o.tex[unit];
         if ((fx & kTexBorder * 7) && in.op != sh::Op::kTxs && in.op != sh::Op::kTxf &&
-            (!need(Shader::kDrvBorder, unit) || ((fx & kTexLinear) && !need(Shader::kDrvTexDims, unit))))
+            (!need(Shader::kDrvBorder, unit) || ((fx & (kTexLinear | kTexLevels)) && !need(Shader::kDrvTexDims, unit)) ||
+             ((fx & kTexLevels) && !need(Shader::kDrvTexLod, unit))))
             return fail("out of memory");
         bool have = in.op != sh::Op::kTxf;
         for (const Shader::Fetch& f : _s.fetch) have |= f.unit == unit;
@@ -737,6 +740,9 @@ bool Cg::tex(const sh::Inst& in) {
         if (wraps & (kTexGlClamp << k)) clampm |= static_cast<uint8_t>(1u << k);
         if (wraps & (kTexMirror << k)) mirrorm |= static_cast<uint8_t>(1u << k);
     }
+    // kTexLevels: the shader's LOD, TEXLDL at the levels it picks
+    const bool levels = (fix & kTexLevels) && (wraps & kTexBorder * 7) && in.op != sh::Op::kTxf;
+    if (levels) op = Opc::kTexldl;
     if (mirrorm && op == Opc::kTexldb) return fail("mirror-clamp with a LOD bias");
     const bool mdd = mirrorm && op == Opc::kTexld;
     const bool gpcf = hwc && (op == Opc::kTexldd || mdd);
@@ -770,6 +776,63 @@ bool Cg::tex(const sh::Inst& in) {
         }
         if (one) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, 0x2), {}, {}, konst(kHalf)));
         coord = isa::temp(t);
+    }
+    // GL 4.6 section 8.14: lv.x lambda, lv.y 1.0 where it minifies (lambda > 0, c = 0 as in the TE and sw_pipe), lv.z
+    // the level (mipmap linear: the lower one, lv.w the upper one and lf.x its weight)
+    const uint32_t lv = levels ? scratch() : 0, lf = levels && (fix & kTexMipLinear) ? scratch() : 0;
+    if (levels) {
+        const Src n = drv_src(Shader::kDrvTexDims, in.unit), lp = drv_src(Shader::kDrvTexLod, in.unit);
+        auto at = [](uint32_t reg, uint8_t c) { return isa::temp(reg, isa::swiz_rep(c)); };
+        const Dst lx = isa::temp_dst(lv, 0x1);
+        if (in.op == sh::Op::kTxl || (!fs && in.op != sh::Op::kTxd)) {
+            const Src l = in.op == sh::Op::kTxl ? opnd(in.src[1]) : konst(0);
+            emit(alu(Opc::kMov, Type::kF32, lx, {}, {}, with_swz(l, rep_of(l.swz, 0))));
+        } else {
+            const uint32_t r2 = scratch();
+            for (uint32_t k = 0; k < 2; ++k) {
+                const uint32_t dd = scratch();
+                if (in.op == sh::Op::kTxd) {
+                    const Src dv = opnd(in.src[1 + k]);
+                    if (scaled) emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(dd, spatial), dv, scale, {}));
+                    else emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(dd, spatial), {}, {}, dv));
+                } else {
+                    emit(alu(k ? Opc::kDsy : Opc::kDsx, Type::kF32, isa::temp_dst(dd, spatial), coord, {}, coord));
+                }
+                emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(dd, spatial), isa::temp(dd), n, {}));
+                if (spatial != 0x7) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(dd, 0x7 & ~spatial), {}, {}, konst(0)));
+                emit(alu(Opc::kDp3, Type::kF32, isa::temp_dst(r2, static_cast<uint8_t>(1u << k)), isa::temp(dd), isa::temp(dd), {}));
+            }
+            emit(alu(Opc::kSelect, Type::kF32, isa::temp_dst(r2, 0x1), at(r2, 0), at(r2, 1), at(r2, 0), Cond::kLt));
+            scalar(Opc::kLog, lx, false, at(r2, 0), _l.fast_transcendentals);
+            emit(alu(Opc::kMul, Type::kF32, lx, at(lv, 0), konst(kHalf), {}));
+            if (in.op == sh::Op::kTxb) {
+                const Src b = opnd(in.src[1]);
+                emit(alu(Opc::kAdd, Type::kF32, lx, at(lv, 0), {}, with_swz(b, rep_of(b.swz, 0))));
+            }
+        }
+        emit(alu(Opc::kAdd, Type::kF32, lx, at(lv, 0), {}, with_swz(lp, rep_of(lp.swz, 0))));
+        emit(alu(Opc::kSelect, Type::kF32, lx, at(lv, 0), with_swz(lp, rep_of(lp.swz, 1)), at(lv, 0), Cond::kLt));
+        emit(alu(Opc::kSelect, Type::kF32, lx, at(lv, 0), with_swz(lp, rep_of(lp.swz, 2)), at(lv, 0), Cond::kGt));
+        emit(alu(Opc::kSet, Type::kF32, isa::temp_dst(lv, 0x2), at(lv, 0), konst(0), {}, Cond::kGt));
+        // lambda where it minifies, else 0 (the base level); q the last level
+        const uint32_t m = scratch();
+        const Src q = with_swz(n, rep_of(n.swz, 3));
+        emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(m, 0x1), at(lv, 0), at(lv, 1), {}));
+        if (lf) {
+            floor_to(m, at(m, 0), false);
+            emit(alu(Opc::kFrc, Type::kF32, isa::temp_dst(lf, 0x1), {}, {}, at(lv, 0)));
+            emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(lf, 0x1), at(lf, 0), at(lv, 1), {}));
+            emit(alu(Opc::kSelect, Type::kF32, isa::temp_dst(lv, 0x4), at(m, 0), q, at(m, 0), Cond::kGt));
+            emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(m, 0x1), at(lv, 2), {}, konst(kOne)));
+            emit(alu(Opc::kSelect, Type::kF32, isa::temp_dst(lv, 0x8), at(m, 0), q, at(m, 0), Cond::kGt));
+        } else {
+            // ceil(lambda + 1/2) - 1, at least 0
+            emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(m, 0x1), at(m, 0), {}, konst(kHalf)));
+            floor_to(m, at(m, 0), true);
+            emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(m, 0x1), at(m, 0), {}, konst(0xbf800000u)));
+            emit(alu(Opc::kSelect, Type::kF32, isa::temp_dst(m, 0x1), at(m, 0), konst(0), at(m, 0), Cond::kLt));
+            emit(alu(Opc::kSelect, Type::kF32, isa::temp_dst(lv, 0x4), at(m, 0), q, at(m, 0), Cond::kGt));
+        }
     }
     Inst ti;
     uint32_t dp[2] = {0, 0};
@@ -806,23 +869,22 @@ bool Cg::tex(const sh::Inst& in) {
     uint8_t borderm = 0;
     for (uint32_t k = 0; k < naxes; ++k)
         if (wraps & (kTexBorder << k)) borderm |= static_cast<uint8_t>(1u << k);
-    uint32_t wt = 0;
-    if (borderm) {
-        wt = scratch();
+    // into wt.x for a level of n texels per axis, linear or nearest
+    auto weight = [&](uint32_t wt, Src n, bool linear) {
         const uint32_t q = scratch();
-        if (fix & kTexLinear) {
+        if (linear) {
             // min(t + 1/2, n + 1/2 - t) of the texel coordinate t = coord * n, in [0, 1]
-            const Src n = drv_src(Shader::kDrvTexDims, in.unit);
             emit(alu(Opc::kMad, Type::kF32, isa::temp_dst(wt, borderm), coord, n, konst(kHalf)));
             emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(q, borderm), n, {}, negated(isa::temp(wt))));
             emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(q, borderm), isa::temp(q), {}, konst(kOne)));
             emit(alu(Opc::kSelect, Type::kF32, isa::temp_dst(wt, borderm), isa::temp(wt), isa::temp(q), isa::temp(wt), Cond::kGt));
             emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(wt, borderm), {}, {}, isa::temp(wt), Cond::kTrue, true));
         } else {
-            // 0 <= coord < 1
+            // 0 <= coord < 1; GL_CLAMP's nearest texel is inside
             emit(alu(Opc::kSet, Type::kF32, isa::temp_dst(wt, borderm), coord, konst(0), {}, Cond::kGe));
             emit(alu(Opc::kSet, Type::kF32, isa::temp_dst(q, borderm), coord, konst(kOne), {}, Cond::kLt));
             emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(wt, borderm), isa::temp(wt), isa::temp(q), {}));
+            if (clampm & borderm) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(wt, clampm & borderm), {}, {}, konst(kOne)));
         }
         const uint32_t lo = static_cast<uint32_t>(__builtin_ctz(borderm));
         if (lo) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(wt, 0x1), {}, {}, isa::temp(wt, isa::swiz_rep(lo))));
@@ -830,6 +892,34 @@ bool Cg::tex(const sh::Inst& in) {
             if (borderm >> k & 1)
                 emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(wt, 0x1), isa::temp(wt, isa::swiz_rep(0)),
                          isa::temp(wt, isa::swiz_rep(k)), {}));
+    };
+    // kTexLevels: level l has max(floor(n / 2^l), 1) texels per axis, the filter of lv.y
+    auto level_weight = [&](uint32_t wt, uint8_t l) {
+        const uint32_t nl = scratch();
+        const Src n = drv_src(Shader::kDrvTexDims, in.unit);
+        scalar(Opc::kExp, isa::temp_dst(nl, 0x1), false, negated(isa::temp(lv, isa::swiz_rep(l))), false);
+        emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(nl, 0x7), n, isa::temp(nl, isa::swiz_rep(0)), {}));
+        floor_to(nl, isa::temp(nl), false);
+        emit(alu(Opc::kSelect, Type::kF32, isa::temp_dst(nl, 0x7), isa::temp(nl), konst(kOne), isa::temp(nl), Cond::kLt));
+        const bool lmin = fix & kTexMinLinear, lmag = fix & kTexLinear;
+        weight(wt, isa::temp(nl), lmag);
+        if (lmin == lmag) return;
+        // the minification filter's weight where lv.y is 1.0
+        const uint32_t wm = scratch();
+        weight(wm, isa::temp(nl), lmin);
+        emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(wm, 0x1), isa::temp(wm, isa::swiz_rep(0)), {}, negated(isa::temp(wt, isa::swiz_rep(0)))));
+        emit(alu(Opc::kMad, Type::kF32, isa::temp_dst(wt, 0x1), isa::temp(wm, isa::swiz_rep(0)), isa::temp(lv, isa::swiz_rep(1)),
+                 isa::temp(wt, isa::swiz_rep(0))));
+    };
+    uint32_t wt = 0, wt2 = 0;
+    if (borderm) {
+        wt = scratch();
+        if (levels) {
+            level_weight(wt, 2);
+            if (lf) wt2 = scratch(), level_weight(wt2, 3);
+        } else {
+            weight(wt, fix & kTexLinear ? drv_src(Shader::kDrvTexDims, in.unit) : Src{}, fix & kTexLinear);
+        }
     }
     const bool fixup = fix & kTexSwizzle;
     const uint32_t s = fixup ? scratch() : 0;
@@ -843,6 +933,12 @@ bool Cg::tex(const sh::Inst& in) {
     if (in.op == sh::Op::kTxf)
         for (const Shader::Fetch& f : _s.fetch)
             if (f.unit == in.unit) ti.tex_id = f.tex_id;
+    // kTexLevels: TEXLDL at level l, 1/16 over it where it minifies, so that the TE takes the minification filter
+    auto at_level = [&](uint8_t l) {
+        emit(alu(Opc::kMad, Type::kF32, isa::temp_dst(coord.reg, 0x8), isa::temp(lv, isa::swiz_rep(1)), konst(0x3d800000u),
+                 isa::temp(lv, isa::swiz_rep(l))));
+    };
+    if (levels) at_level(2);
     emit(ti);
     if (!fixup) {
         if (in.dst.sat) emit(alu(Opc::kMov, Type::kF32, d, {}, {}, isa::temp(d.reg), Cond::kTrue, true));
@@ -866,15 +962,24 @@ bool Cg::tex(const sh::Inst& in) {
         else one1 |= static_cast<uint8_t>(1u << k);
     }
     // with a border colour the swizzled texel goes to x, mixed into d after
-    const uint32_t x = wt ? scratch() : 0;
-    const Dst to = wt ? isa::temp_dst(x, d.mask) : d;
-    auto part = [&](uint8_t mask, Src v) {
-        Dst y = to;
-        y.mask = mask;
-        if (mask) emit(alu(Opc::kMov, Type::kF32, y, {}, {}, v, Cond::kTrue, in.dst.sat && !wt));
+    const uint32_t x = wt ? scratch() : 0, x2 = wt2 ? scratch() : 0;
+    auto parts = [&](Dst to) {
+        auto part = [&](uint8_t mask, Src v) {
+            Dst y = to;
+            y.mask = mask;
+            if (mask) emit(alu(Opc::kMov, Type::kF32, y, {}, {}, v, Cond::kTrue, in.dst.sat && !wt));
+        };
+        part(from, isa::temp(s, swz)), part(zero, konst(0)), part(one1, konst(kOne));
     };
-    part(from, isa::temp(s, swz)), part(zero, konst(0)), part(one1, konst(kOne));
+    parts(wt ? isa::temp_dst(x, d.mask) : d);
     if (!wt) return true;
+    if (wt2) {
+        // the upper level's texel
+        at_level(3);
+        emit(ti);
+        if (swc) compare(isa::temp_dst(s, 0x1), isa::temp(s, isa::swiz_rep(0)));
+        parts(isa::temp_dst(x2, d.mask));
+    }
     // The colour swizzled by the driver; comparing samplers compare it where the texel's depth went
     Src bc = drv_src(Shader::kDrvBorder, in.unit);
     if ((hwc || swc) && from) {
@@ -883,11 +988,17 @@ bool Cg::tex(const sh::Inst& in) {
         compare(isa::temp_dst(b, from), bc);
         bc = isa::temp(b);
     }
-    // d = x * w + border * (1 - w)
-    const uint32_t r = scratch();
-    emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(r, 0x1), konst(kOne), {}, negated(isa::temp(wt, isa::swiz_rep(0)))));
-    emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(r, d.mask), bc, isa::temp(r, isa::swiz_rep(0)), {}));
-    emit(alu(Opc::kMad, Type::kF32, d, isa::temp(x), isa::temp(wt, isa::swiz_rep(0)), isa::temp(r), Cond::kTrue, in.dst.sat));
+    // d = x * w + border * (1 - w); two levels: d = d1 + f * (d2 - d1)
+    auto mix = [&](Dst to, uint32_t xv, uint32_t w, bool sat) {
+        const uint32_t r = scratch();
+        emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(r, 0x1), konst(kOne), {}, negated(isa::temp(w, isa::swiz_rep(0)))));
+        emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(r, d.mask), bc, isa::temp(r, isa::swiz_rep(0)), {}));
+        emit(alu(Opc::kMad, Type::kF32, to, isa::temp(xv), isa::temp(w, isa::swiz_rep(0)), isa::temp(r), Cond::kTrue, sat));
+    };
+    if (!wt2) return mix(d, x, wt, in.dst.sat), true;
+    mix(isa::temp_dst(x, d.mask), x, wt, false), mix(isa::temp_dst(x2, d.mask), x2, wt2, false);
+    emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(x2, d.mask), isa::temp(x2), {}, negated(isa::temp(x))));
+    emit(alu(Opc::kMad, Type::kF32, d, isa::temp(x2), isa::temp(lf, isa::swiz_rep(0)), isa::temp(x), Cond::kTrue, in.dst.sat));
     return true;
 }
 

@@ -160,11 +160,17 @@ same plan. A draw:
   value of the coordinate (implicit LODs become TEXLDD with positions from the unfolded derivatives); GL_CLAMP
   saturates it; the border colour is mixed in by the weight the filter gives the texels inside the level, per axis
   min(t + 1/2, n + 1/2 - t) in [0, 1] with t the coordinate in texels (linear), or 0 <= coordinate < 1 (nearest),
-  their product. That is exact as the TE repeats the edge texels where the border's would be. The colour comes as a
-  driver uniform with the texture's swizzle applied, the shader applying the swizzle to the texel too; comparing
-  samplers compare it to the reference. Colour and depth target BOs sample in place when the TE reads their layout:
-  tiled (rows padded to 16 need TEXTURE_HALIGN) or supertiled (SUPERTILED_TEXTURE); their cleared tiles are resolved
-  first. Unused units get CONFIG0 0;
+  their product (GL_CLAMP's nearest texel is always inside). That is exact as the TE repeats the edge texels where
+  the border's would be. Where mipmaps or minification and magnification filters that differ change that weight
+  (CgOptions kTexLevels), the shader computes the LOD itself (GL 4.6 section 8.14: rho from the derivatives of the
+  coordinates in texels of the base level, or TXD's, or TXL's LOD, plus the biases, clamped to the sampler's range),
+  picks the filter by lambda > 0 (c = 0 as the TE and the software pipe have it) and the level (nearest, or two
+  with the fraction for linear mipmaps), and fetches each level with TEXLDL at the level (+1/16 where it minifies,
+  so the TE takes the minification filter; the TE set to nearest levels without bias or LOD clamps); each level's
+  weight takes its size max(floor(n / 2^l), 1). The colour comes as a driver uniform with the texture's swizzle
+  applied, the shader applying the swizzle to the texel too; comparing samplers compare it to the reference. Colour
+  and depth target BOs sample in place when the TE reads their layout: tiled (rows padded to 16 need TEXTURE_HALIGN)
+  or supertiled (SUPERTILED_TEXTURE); their cleared tiles are resolved first. Unused units get CONFIG0 0;
 - polygon stipple (Mesa util_pstipple): a 32 × 32 B8G8R8A8 texture of the pattern (texels 0 or all ones; rows from
   the bottom of the target with kPipeRsFragCoordLowerLeft) on the highest FS sampler unit no sampler takes, nearest and
   repeated; the FS prologue samples it at FragCoord / 32 and kills where it reads 0. One texture per pattern and
@@ -227,10 +233,11 @@ restart before HALTI0, linear or foreign targets, shaders the compiler declines,
 Textures: 3D and array textures before HALTI0 (Mesa etnaviv_screen.c:423-428), cube map arrays, seamless cube map
 filtering without SEAMLESS_CUBE_MAP, views whose layers do not start 64-byte aligned, linear textures, split (two-pipe)
 colour and depth targets without a copy the TE reads, stencil views, comparison without a shadow sampler, the border colour (CLAMP_TO_BORDER,
-GL_CLAMP with linear filters) with mipmaps, with different (effective) minification and magnification filters or on
-cube map faces filtered separately, mirror-clamp on such faces or with a LOD bias, and without NON_POWER_OF_TWO other wraps than clamp to edge or mipmaps on such textures. The caps report 8 fragment and
-4 vertex units (none on GC400), or 16 and 16 from HALTI1, cube maps, 3D and array textures from HALTI0, shadow
-samplers, and the TE formats (Z16 and Z24S8 included) as texture and filter formats.
+GL_CLAMP with linear filters) on cube map faces filtered separately, mirror-clamp on such faces or with a LOD bias
+(without the shader's levels), and without NON_POWER_OF_TWO other wraps than clamp to edge or mipmaps on such
+textures. The caps report 8 fragment and 4 vertex units (none on GC400), or 16 and 16 from HALTI1, cube maps, 3D
+and array textures from HALTI0, shadow samplers, and the TE formats (Z16 and Z24S8 included) as texture and filter
+formats.
 
 ## Shader compiler
 
@@ -336,7 +343,9 @@ samplers take unnormalized coordinates (clamped, one filter, no mipmaps, as Vulk
 the face coordinates of a random face to directions that may reach the neighbouring faces, array layers change by
 1/8 a pixel with centres 3/32 off the rounding points. Samplers vary wraps (a quarter of them CLAMP_TO_BORDER,
 mirror-clamp or GL_CLAMP, with a random border colour; rectangles the clamps), filters, mip filters, bias, LOD range
-and seamless or separate cube faces; the combinations the driver declines are predicted. Directed scenes follow the
+and seamless or separate cube faces; the combinations the driver declines are predicted. The border colour with
+mipmaps or filters that differ takes the shader's LOD (fine derivatives in the model, coarse ones in the reference:
+the scenes keep the LOD away from the switches). Directed scenes follow the
 random ones (a tenth of their number per core): TXS and TXF of 3D textures and 1D and 2D arrays with every level and a
 level above the base (3D depth and layers that minify or not), and TXD of rectangles with different minification and
 magnification filters at LODs below 0, where unscaled derivatives would pick the other filter.
@@ -429,6 +438,8 @@ the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer f
   and RS copies between split and one-piece layouts in both directions (sampled targets, levels drawn in a split copy),
   between tiled and supertiled layouts too.
 - SUPER_TILED_NEW on CACHE128B256BPERLINE cores (GC7000) is not handled.
+- The shader's levels: TEXLDL at an integer level + 1/16 with nearest levels picks that level and the
+  minification filter, and the TE's level sizes follow GL's max(floor(n / 2^l), 1), 3D depth included.
 - Multisampling: UNK00E10 as sample positions (x | y << 4 per sample byte) and all-centre positions (0x88) with
   multisample rasterization off; which pixel of the 2 × 1 or 2 × 2 block holds which sample; one PS run per pixel at
   its centre; the extra PS input's content; how the RS downsample rounds. Cores with MSAA_FRAGMENT_OPERATION (only in

@@ -795,6 +795,11 @@ bool uniforms(const P::State& st, const S::Module& ir, const Shader& sh, uint32_
         }
         if (sh.drv[i].kind == Shader::kDrvTexDims) {
             w[0] = fbits(static_cast<float>(tw)), w[1] = fbits(static_cast<float>(th)), w[2] = fbits(static_cast<float>(td));
+            w[3] = fbits(b.samp.mip != abi::PipeMipFilter::kNone && last > base ? static_cast<float>(last - base) : 0.0f);
+            continue;
+        }
+        if (sh.drv[i].kind == Shader::kDrvTexLod) {
+            w[0] = fbits(b.samp.lod_bias), w[1] = fbits(b.samp.min_lod), w[2] = fbits(b.samp.max_lod);
             continue;
         }
         if (sh.drv[i].kind == Shader::kDrvBorder) {

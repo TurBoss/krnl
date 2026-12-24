@@ -38,8 +38,9 @@ struct Shader {
     // Driver uniforms, a vec4 each, of a sampler unit of the module: kDrvTexSize the base level's width, height
     // (1D arrays: layers), depth or layers, and the level count as integers (TXS at LOD 0); kDrvTexScale 1 / width,
     // 1 / height of the base level as floats
-    // kDrvTexDims the base level's width, height and depth as floats; kDrvBorder the border colour as a texel
-    enum : uint8_t { kDrvTexSize, kDrvTexScale, kDrvTexDims, kDrvBorder, kDrvDepth, kDrvDepthOffset };
+    // kDrvTexDims the base level's width, height and depth as floats and the last mipmap level from the base;
+    // kDrvBorder the border colour as a texel; kDrvTexLod the sampler's LOD bias, minimum and maximum LOD
+    enum : uint8_t { kDrvTexSize, kDrvTexScale, kDrvTexDims, kDrvBorder, kDrvDepth, kDrvDepthOffset, kDrvTexLod };
     struct Drv {
         uint8_t kind, unit;
     };
@@ -93,7 +94,11 @@ struct CgOptions {
 // coordinates in texels scaled with kTexUnnormalized. Wraps the state TE lacks, per axis k (s, t, r), the TE clamping
 // to the edge: kTexBorder << k mixes the border colour by the filter's weight inside the level (kTexLinear: linear,
 // else nearest), kTexGlClamp << k clamps the coordinate to [0, 1] first (GL_CLAMP), kTexMirror << k takes its
-// absolute value (mirror-clamp; implicit LODs become TEXLDD with the derivatives of the coordinates)
+// absolute value (mirror-clamp; implicit LODs become TEXLDD with the derivatives of the coordinates). kTexLevels: the
+// shader computes the LOD and picks the levels and filters (border colour with mipmaps or minification and
+// magnification filters that differ), fetching each level with TEXLDL; kTexLinear is then the magnification filter,
+// kTexMinLinear the minification one, kTexMipLinear blends two levels
+constexpr uint32_t kTexLevels = 1u << 29, kTexMinLinear = 1u << 30, kTexMipLinear = 1u << 31;
 constexpr uint32_t kTexSwizzle = 1u << 12, kTexHwCompare = 1u << 13, kTexCompare = 1u << 14, kTexUnnormalized = 1u << 15;
 constexpr uint32_t kTexBorder = 1u << 19, kTexGlClamp = 1u << 22, kTexMirror = 1u << 25, kTexLinear = 1u << 28;
 constexpr uint32_t kTexWraps = 0x1ffu << 19;
