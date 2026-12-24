@@ -80,7 +80,8 @@ resolves the cleared tiles in place (an RS copy of the surface onto itself throu
   same images. Levels are 4×4 tiles, or 64×64 supertiles where the core has SUPER_TILED and SUPERTILED_TEXTURE and the
   texture fills one; compressed formats are rows of 4×4 blocks. Each level starts 64-byte aligned (Mesa
   etnaviv_resource.c). Uploads and read-backs tile on the CPU after the GPU work on the BO; other textures stay linear
-  and are not sampled. Depth textures keep the depth layout (driver_zs).
+  and are not sampled. Depth textures (Z16 as D16, Z24S8 as D24X8 with the depth moved to bits 8-31 on upload and
+  back on read) take the same layout; depth targets (driver_zs) keep the depth layout and sample in place.
 - color_2d: RS copies of a whole tiled BO to linear rows or to the same layout, through its tile status, and RS fills
   of whole tiled BOs. The window has to be a multiple of 16 × 4. Split sources only at their padded height.
 - Display BOs get the native layout too (FbDev::tile_scanout): the display shows linear rows only, so presenting is
@@ -108,7 +109,11 @@ same plan. A draw:
   units from 8, or 16 from HALTI1). SIZE and LOG_SIZE are those of the base level, the LOD addresses start there, and
   the LOD range is clamped to the levels in 5.5 fixed point. Without mipmaps the range is 0 or 1/32, so that the sign
   of the LOD still picks the minification or magnification filter. The texture swizzle (HALTI0) is composed with the
-  format's own (R8 is L8 with green and blue 0). Colour target BOs sample in place when the TE reads their layout:
+  format's own (R8 is L8 with green and blue 0, depth (d, 0, 0, 1)); before HALTI0 the shader applies it
+  (CgOptions::tex). Depth comparison: from HALTI2 in the TE, NTE_SAMPLER_BASELOD COMPARE_ENABLE and COMPARE_FUNC
+  (Mesa etnaviv_texture_state.c:156-158); before, the shader compares one texel, which the TE then filters and picks
+  nearest, the mip filter nearest as well (Mesa forces the filters, etnaviv_texture_state.c:160-168; GL leaves the
+  combination of compared texels to the implementation). Colour and depth target BOs sample in place when the TE reads their layout: Colour target BOs sample in place when the TE reads their layout:
   tiled (rows padded to 16 need TEXTURE_HALIGN) or supertiled (SUPERTILED_TEXTURE); their cleared tiles are resolved
   first. Unused units get CONFIG0 0;
 - PA: viewport in 16.16 and float, provoking vertex, cull of CW/CCW (front faces are CCW with kPipeRsFrontCcw, y
@@ -136,11 +141,11 @@ depth clamp, polygon stipple, rasterizer discard, polygon offset clamp, clip dis
 dual source blending, separate stencil targets, FragCoord from the bottom, 32-bit indices without the feature, primitive
 restart before HALTI0, linear or foreign targets, shaders the compiler declines, and memory the GPU cannot reach.
 Textures: 3D and array textures before HALTI0 (Mesa etnaviv_screen.c:423-428), cube map arrays, seamless cube map
-filtering without SEAMLESS_CUBE_MAP, views whose layers do not start 64-byte aligned, linear textures, split (two-pipe) colour targets, shadow
-comparison, unnormalized coordinates, CLAMP_TO_BORDER, GL_CLAMP and mirror-clamp (the state TE has no border colour),
+filtering without SEAMLESS_CUBE_MAP, views whose layers do not start 64-byte aligned, linear textures, split (two-pipe)
+colour and depth targets, stencil views, comparison without a shadow sampler, unnormalized coordinates, CLAMP_TO_BORDER, GL_CLAMP and mirror-clamp (the state TE has no border colour),
 and without NON_POWER_OF_TWO other wraps than clamp to edge or mipmaps on such textures. The caps report 8 fragment and
-4 vertex units (none on GC400), or 16 and 16 from HALTI1, cube maps, 3D and array textures from HALTI0, and the TE
-formats as texture and filter formats.
+4 vertex units (none on GC400), or 16 and 16 from HALTI1, cube maps, 3D and array textures from HALTI0, shadow
+samplers, and the TE formats (Z16 and Z24S8 included) as texture and filter formats.
 
 ## Shader compiler
 
@@ -165,9 +170,12 @@ Per generation (`shader_limits()` from the feature bits):
 
 Textures: TEX becomes TEXLD; TXB and TXL become TEXLDB and TEXLDL with the bias or LOD in .w of the coordinate
 (Mesa etnaviv_nir_lower_texture.c); TXP divides by an RCP and MUL first; 1D textures sample row 0.5 of a 2D one;
-3D textures and cube maps take (s, t, r), array layers go to .z (3D and array targets need HALTI0).
+3D textures and cube maps take (s, t, r), array layers go to .z (3D and array targets need HALTI0). Shadow
+samplers: the reference, divided by q for TXP and clamped to [0, 1], goes to src2 where the TE compares, TEXLDL then
+becomes TEXLDLPCF with the LOD in src1 as well as in .w (its form has src1, Mesa etnaviv.xml); else the shader compares
+it with SET against the texel's x and applies the swizzle, as Mesa's nir_lower_tex_shadow.
 Vertex shaders have no derivatives: TEX becomes TEXLDL with LOD 0, TEX_ID is the unit plus the vertex base.
-Declined: TXD, TXF, TXS, gather, LOD queries, texel offsets, integer, shadow and cube map array targets.
+Declined: TXD, TXF, TXS, gather, LOD queries, texel offsets, integer, rectangle and cube map array targets.
 
 The vertex id input (HALTI2 and later) holds the float the FE fetched; the prologue converts it with F2I.
 The front face comes from internal register 0, 1.0 on the PA's CW faces (Mesa etnaviv_compiler_nir.c,
@@ -260,11 +268,13 @@ PA and PE states) keep their old value. A draw goes through:
   formats X4R4G4B4 to A8R8G8B8, tiled, supertiled and split (two pixel pipes) layouts, colour and depth tile status.
 - TE (`test/model_tex.h`): the units of TE_SAMPLER (before HALTI1) or NTE_SAMPLER, for the TEX_IDs of the stage.
   Formats of TEXTURE_FORMAT and TEXTURE_FORMAT_EXT (8888, 565, 4444, 1555, L8, A8, I8, A8L8, G8R8, A2B10G10R10,
-  the snorm formats, DXT1/3/5, ETC2 and EAC), sRGB, CONFIG1 swizzles, HALIGN four, sixteen and supertiled, wrap
+  the snorm formats, DXT1/3/5, ETC2 and EAC, D16 and D24X8 with the depth in every component), sRGB, CONFIG1 swizzles, HALIGN four, sixteen and supertiled, wrap
   repeat, mirror and clamp to edge, nearest and linear filters, mipmaps none, nearest and linear, LOD from the coarse
   derivatives of the quad, bias and range of LOD_CONFIG, TEXLDB and TEXLDL. Types 2D, 3D (3D_CONFIG depth and r wrap,
   trilinear filtering) and cube map (face by the major axis, GL 4.6 table 8.19; SEAMLESS_CUBE_MAP), arrays as the 3D
-  type with TEXTURE_ARRAY (r rounded to a layer). Errors: TEXLD in a vertex shader, sampling a
+  type with TEXTURE_ARRAY (r rounded to a layer). Depth comparison of NTE_SAMPLER_BASELOD from HALTI2: the reference
+  from src2.x clamped to [0, 1], compared with each texel's x before filtering; TEXLDLPCF takes its LOD from src1.x.
+  Errors: TEXLD in a vertex shader, TEXLDL on a comparing unit and TEXLDLPCF on one that does not, sampling a
   unit that is off or without a texture cache flush since the last draw, LOG_SIZE that does not match SIZE, features
   the core lacks.
 
@@ -319,7 +329,11 @@ the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer f
     TEXTURE_ARRAY and r a layer index rounded as GL does (Mesa etnaviv_texture_state.c); 1D arrays as 2D arrays of one
     row (Mesa uses the 2D type with the layers as the height instead); the LOD of cube maps from the face
     coordinates' derivatives (quotient rule) on each lane's face; seamless filtering takes a texel beyond the face from
-    the face the direction through its centre selects, corners too (Vulkan's rule; GL leaves corners open).
+    the face the direction through its centre selects, corners too (Vulkan's rule; GL leaves corners open);
+  - depth textures: what D16 and D24X8 return in y, z and w (the driver uses x only), D24X8 reading bits 8-31; the
+    compare of BASELOD with the reference in src2.x (Mesa passes the comparator there), clamped, per texel before
+    filtering, its result in x; TEXLDLPCF's LOD from src1 (Mesa puts it in .w and leaves src1 out before HALTI5,
+    the driver writes both).
 - Not implemented:
   - the BLT engine (GC7000 copies and clears; these cores have no RS and are not attached yet);
   - the PPU flop reset of some cores;

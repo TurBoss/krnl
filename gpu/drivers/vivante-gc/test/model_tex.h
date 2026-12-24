@@ -32,6 +32,8 @@ inline bool te_format(uint32_t config0, uint32_t config1, bool has_ext, TeFmt& f
         case 0x01: case 0x02: case 0x03: f.bytes = 1; return true;               // A8, L8, I8
         case 0x04: case 0x05: case 0x06: case 0x0b: case 0x0c: case 0x0d: f.bytes = 2; return true;
         case 0x07: case 0x08: case 0x09: case 0x0a: f.bytes = 4; return true;
+        case 0x10: f.bytes = 2; return true;                                      // D16
+        case 0x11: f.bytes = 4; return true;                                      // D24X8
         case 0x13: f.bytes = 8, f.block = true; return true;                     // DXT1
         case 0x14: case 0x15: f.bytes = 16, f.block = true; return true;         // DXT2/3, DXT4/5
         default: return false;
@@ -105,6 +107,9 @@ inline void te_texel(const TeFmt& f, const uint8_t* p, uint32_t x, uint32_t y, f
             o[0] = un(v >> 10 & 31u, 5), o[1] = un(v >> 5 & 31u, 5), o[2] = un(v & 31u, 5);
             if (f.id == 0x0c) o[3] = un(v >> 15, 1);
             break;
+        // Depth in every component: the driver may rely on x only (UNVERIFIED what the TE returns in y, z, w)
+        case 0x10: o[0] = o[1] = o[2] = o[3] = static_cast<float>(static_cast<double>(v & 0xffffu) / 65535.0); break;
+        case 0x11: o[0] = o[1] = o[2] = o[3] = static_cast<float>(static_cast<double>(v >> 8) / 16777215.0); break;
         case 0x13: dxt_color(p, i, false, o); break;
         case 0x14: dxt_color(p + 8, i, true, o), o[3] = un(p[i / 2] >> (4 * (i % 2)) & 15u, 4); break;
         case 0x15: dxt_color(p + 8, i, true, o), o[3] = dxt5_alpha(p, i); break;
@@ -161,6 +166,7 @@ inline bool Gpu::te_regs(uint32_t unit, m3::TeRegs& r) const {
     r.log_size = st((nte ? 0x10100 : 0x2080) + u), r.lod = st((nte ? 0x10180 : 0x20c0) + u);
     r.config3d = st((nte ? 0x10300 : 0x2180) + u), r.config1 = st((nte ? 0x10380 : 0x21c0) + u);
     r.linear_stride = st((nte ? 0x10280 : 0x2c00) + u);
+    r.baselod = nte ? st(0x10700 + u) : 0;
     for (uint32_t l = 0; l < 14; ++l) r.addr[l] = st(nte ? 0x10800 + 0x40 * unit + 4 * l : 0x2400 + u + 0x40 * l);
     return true;
 }
@@ -240,7 +246,16 @@ inline void Gpu::texture(const gcsim::TexReq& q, uint32_t out[4][gcsim::kLanes],
     const uint32_t q_last = static_cast<uint32_t>(std::ceil(lod_max));
     if (mipf && q_last > 13) return fail("LOD maximum beyond the LOD addresses");
     const uint32_t op = q.opcode;
-    if (op != 0x18 && op != 0x19 && op != 0x1b) return fail("texture opcode " + std::to_string(op) + " is not modelled");
+    if (op != 0x18 && op != 0x19 && op != 0x1b && op != 0x6f) return fail("texture opcode " + std::to_string(op) + " is not modelled");
+    // Depth compare of NTE_SAMPLER_BASELOD from HALTI2 (Mesa etnaviv_context.c etna_get_fs), the reference in src2.x
+    // (Mesa etnaviv_compiler_nir.c emit_tex); the result replaces x of each texel before filtering
+    if (r.baselod & ~0x00710000u) return fail("BASELOD bits besides the compare are not modelled");
+    const bool cmp = r.baselod & 0x10000u;
+    const uint32_t cfunc = r.baselod >> 20 & 7u;
+    if (cmp && core.halti < 2) return fail("depth compare before HALTI2");
+    if (cmp && f.id != 0x10 && f.id != 0x11) return fail("depth compare of a colour format");
+    if (cmp != (op == 0x6f) && (op == 0x6f || op == 0x1b)) return fail("TEXLDL and TEXLDLPCF on a unit that does or does not compare");
+    if (cmp && !q.use[2]) return fail("depth compare without a reference in src2");
 
     // Per lane: texel space coordinates of the base level (cube maps: of the face the direction selects), the layer
     auto coord = [&](uint32_t c, uint32_t l) {
@@ -270,7 +285,7 @@ inline void Gpu::texture(const gcsim::TexReq& q, uint32_t out[4][gcsim::kLanes],
     auto rho2 = [](const float dx[3], const float dy[3]) {
         return std::max(dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2], dy[0] * dy[0] + dy[1] * dy[1] + dy[2] * dy[2]);
     };
-    if (op != 0x1b) {
+    if (op != 0x1b && op != 0x6f) {
         if (!ps) return fail("implicit LOD in a vertex shader");
         if (q.lanes != 0xfu) return fail("implicit LOD with lanes of the quad missing");
         for (uint32_t l = 0; l < gcsim::kLanes; ++l) {
@@ -297,7 +312,8 @@ inline void Gpu::texture(const gcsim::TexReq& q, uint32_t out[4][gcsim::kLanes],
             lam[l] = (r2 > 0.0f ? 0.5f * std::log2(r2) : -128.0f) + (op == 0x19 ? f32(q.src[0][3][l]) : 0.0f);
         }
     } else {
-        for (uint32_t l = 0; l < gcsim::kLanes; ++l) lam[l] = f32(q.src[0][3][l]);
+        // TEXLDLPCF: the LOD from src1.x, which its form has (Mesa etnaviv.xml; UNVERIFIED)
+        for (uint32_t l = 0; l < gcsim::kLanes; ++l) lam[l] = f32(op == 0x6f ? q.src[1][0][l] : q.src[0][3][l]);
     }
 
     for (uint32_t l = 0; l < gcsim::kLanes; ++l) {
@@ -317,6 +333,19 @@ inline void Gpu::texture(const gcsim::TexReq& q, uint32_t out[4][gcsim::kLanes],
             lv[0] = std::min(static_cast<uint32_t>(std::floor(c)), q_last), lv[1] = std::min(lv[0] + 1, q_last);
             wl = c - std::floor(c);
         }
+        const float ref = cmp ? std::min(std::max(f32(q.src[2][0][l]), 0.0f), 1.0f) : 0.0f;
+        auto compare = [&](float d) {
+            switch (cfunc) {
+            case 0: return ref <= d;
+            case 1: return ref >= d;
+            case 2: return ref < d;
+            case 3: return ref > d;
+            case 4: return ref == d;
+            case 5: return ref != d;
+            case 6: return true;
+            default: return false;
+            }
+        };
         float res[4] = {};
         for (uint32_t li = 0; li < (mipf == 2 ? 2u : 1u); ++li) {
             const uint32_t d = lv[li];
@@ -360,6 +389,7 @@ inline void Gpu::texture(const gcsim::TexReq& q, uint32_t out[4][gcsim::kLanes],
                 vrd(r.addr[d] + image * img + at, b, f.bytes);
                 float raw[4];
                 te_texel(f, b, ux, uy, raw);
+                if (cmp) raw[0] = compare(raw[0]) ? 1.0f : 0.0f;
                 if (srgb)
                     for (uint32_t k = 0; k < 3; ++k) raw[k] = srgb_to_linear(raw[k]);
                 for (uint32_t k = 0; k < 4; ++k) o[k] = swz[k] < 4 ? raw[swz[k]] : swz[k] == 4 ? 0.0f : 1.0f;

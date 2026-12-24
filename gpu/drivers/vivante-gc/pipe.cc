@@ -268,7 +268,16 @@ bool layout_rows(const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t
     if (x > lw || w > lw - x || y > lh || h > lh - y || tex.mem.size < l.size) return false;
     uint8_t* img = cpu_of(tex.mem.vram, l.size);
     if (!img || !ready(tex.mem.vram, l.size)) return false;
-    tex_rows(l, img, level, layer, x, y, w, h, rows, write);
+    if (!l.fmt.d24) return tex_rows(l, img, level, layer, x, y, w, h, rows, write), true;
+    // D24X8 through a copy, the caller's rows stay as they are
+    gpu::Vec<uint32_t> tmp;
+    if (!tmp.resize(uint64_t{w} * h)) return false;
+    uint32_t* in = reinterpret_cast<uint32_t*>(rows);
+    if (write)
+        for (uint64_t i = 0; i < tmp.size(); ++i) tmp[i] = to_pe_zs(in[i]);
+    tex_rows(l, img, level, layer, x, y, w, h, reinterpret_cast<uint8_t*>(tmp.data()), write);
+    if (!write)
+        for (uint64_t i = 0; i < tmp.size(); ++i) in[i] = from_pe_zs(tmp[i]);
     return true;
 }
 

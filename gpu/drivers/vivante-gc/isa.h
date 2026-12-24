@@ -17,7 +17,7 @@ enum class Opc : uint8_t {
     kTexldd = 0x1a, kTexldl = 0x1b, kSqrt = 0x21, kSin = 0x22, kCos = 0x23, kFloor = 0x25, kCeil = 0x26,
     kSign = 0x27, kI2f = 0x2d, kF2i = 0x2e, kCmp = 0x31, kImullo0 = 0x3c, kTxf = 0x49, kMovai = 0x56, kIabs = 0x57,
     kLeadzero = 0x58, kLshift = 0x59, kRshift = 0x5a, kOr = 0x5c, kAnd = 0x5d, kXor = 0x5e, kNot = 0x5f,
-    kDp2 = 0x73,
+    kTexldlpcf = 0x6f, kDp2 = 0x73,
 };
 
 enum class Cond : uint8_t {
@@ -77,7 +77,8 @@ constexpr Src immediate(ImmKind kind, uint32_t v) {
 constexpr Dst temp_dst(uint32_t reg, uint8_t mask = 0xf) { return {true, static_cast<uint8_t>(reg), mask, 0}; }
 
 constexpr bool is_tex(Opc o) {
-    return o == Opc::kTexld || o == Opc::kTexldb || o == Opc::kTexldd || o == Opc::kTexldl || o == Opc::kTxf;
+    return o == Opc::kTexld || o == Opc::kTexldb || o == Opc::kTexldd || o == Opc::kTexldl || o == Opc::kTxf ||
+           o == Opc::kTexldlpcf;
 }
 constexpr bool is_cf(Opc o) { return o == Opc::kBranch || o == Opc::kCall; }
 

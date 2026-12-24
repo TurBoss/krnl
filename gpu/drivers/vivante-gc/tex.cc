@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/vivante-gc/tex.h"
+#include "drivers/vivante-gc/cg.h"
 #include "core/shader/fmath.h"
 
 namespace fb::viv {
@@ -37,6 +38,11 @@ bool tex_format(const Ident& id, abi::PipeFmt f, TexFmt& o) {
     case F::kR8Unorm: // L8 with green and blue swizzled to 0
         if (!set(0x02, 1, halti >= 0)) return false;
         o.swz[1] = o.swz[2] = 4;
+        return true;
+    case F::kZ16Unorm: // depth in R as the pipe reads it: (d, 0, 0, 1)
+    case F::kZ24UnormS8Uint:
+        set(f == F::kZ16Unorm ? 0x10 : 0x11, f == F::kZ16Unorm ? 2 : 4, true);
+        o.swz[1] = o.swz[2] = 4, o.swz[3] = 5, o.d24 = f == F::kZ24UnormS8Uint;
         return true;
     case F::kR8G8Unorm: return set(0x06, 2, halti >= 0, true);
     case F::kR10G10B10A2Unorm: return set(0x0c, 4, halti >= 0, true);
@@ -146,7 +152,24 @@ void tex_rows(const TexLayout& l, uint8_t* img, uint32_t level, uint32_t layer, 
     surf_copy(s, at, bx, by, bw, bh, rows, bw * s.cpp, to_img);
 }
 
-const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& l, uint32_t gpu, TexState& s) {
+uint32_t tex_fix(const Ident& id, const P::TexBinding& b) {
+    TexFmt f;
+    if (!tex_format(id, b.tex.fmt, f)) return 0;
+    uint8_t swz[4];
+    bool identity = true;
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint8_t sel = b.tex.swizzle[k];
+        swz[k] = sel <= abi::kPipeSwzA ? f.swz[sel] : sel == abi::kPipeSwz0 ? 4 : 5;
+        identity &= swz[k] == k;
+    }
+    // HALTI2 compares in the TE (Mesa etnaviv_context.c etna_get_fs)
+    if (b.samp.compare <= static_cast<uint32_t>(abi::PipeCompare::kAlways))
+        return id.halti() >= 2 ? kTexHwCompare : kTexCompare | b.samp.compare << 16 | tex_swizzle(swz);
+    return !identity && id.halti() < 0 ? tex_swizzle(swz) : 0;
+}
+
+const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& l, uint32_t gpu, uint32_t fix,
+                      TexState& s) {
     using T = abi::PipeTexTarget;
     const P::Texture& t = b.tex;
     const P::Sampler& sm = b.samp;
@@ -162,25 +185,23 @@ const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& 
         return "texture view";
     if ((vol || arr) && id.halti() < 0) return "3D and array textures before HALTI0";
     if (sm.unnormalized) return "unnormalized texture coordinates";
-    if (sm.compare != abi::kPipeNone) return "shadow comparison";
     const uint32_t w = minify(t.width, t.base_level), h = one ? 1 : minify(t.height, t.base_level);
     const uint32_t d = vol ? minify(t.depth, t.base_level) : arr ? count : 1;
-    // Composed swizzle: the format's own, then the texture's; cores before HALTI0 have none (Mesa: R8 needs HALTI0)
+    // Composed swizzle: the format's own, then the texture's; the shader applies it where the TE has none (before
+    // HALTI0, Mesa: R8 needs HALTI0) or compares
     uint32_t swz[4];
-    bool identity = true;
     for (uint32_t k = 0; k < 4; ++k) {
         const uint8_t sel = t.swizzle[k];
-        swz[k] = sel <= abi::kPipeSwzA ? l.fmt.swz[sel] : sel == abi::kPipeSwz0 ? 4u : 5u;
-        identity &= swz[k] == k;
+        swz[k] = fix & kTexSwizzle ? k : sel <= abi::kPipeSwzA ? l.fmt.swz[sel] : sel == abi::kPipeSwz0 ? 4u : 5u;
     }
-    if (!identity && id.halti() < 0) return "texture swizzle";
+    if (id.halti() < 0 && (swz[0] != 0 || swz[1] != 1 || swz[2] != 2 || swz[3] != 3)) return "texture swizzle";
     // Seamless cube maps clamp on each face; the state TE has no border colour (that comes with the texture
     // descriptors of HALTI5)
     const bool seamless = cube && !sm.cube_faces;
     uint32_t wu = te::kWrapClamp, wv = te::kWrapClamp, wr = te::kWrapClamp;
     if (!seamless && (!wrap_mode(sm.wrap[0], wu) || (!one && !wrap_mode(sm.wrap[1], wv)) || (vol && !wrap_mode(sm.wrap[2], wr))))
         return "texture wrap mode";
-    const bool lin = sm.min == abi::PipeFilter::kLinear || sm.mag == abi::PipeFilter::kLinear;
+    const bool lin = (sm.min == abi::PipeFilter::kLinear || sm.mag == abi::PipeFilter::kLinear) && !(fix & kTexCompare);
     if (seamless && lin && !id.has(Feat::kSeamlessCubeMap)) return "seamless cube filtering without SEAMLESS_CUBE_MAP";
     const uint32_t nlod = last - t.base_level + 1;
     const bool mip = sm.mip != abi::PipeMipFilter::kNone && nlod > 1;
@@ -188,9 +209,12 @@ const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& 
     if (!id.has(Feat::kNonPowerOfTwo) && (!pot(t.width) || !pot(t.height) || (vol && !pot(t.depth))) &&
         (wu != te::kWrapClamp || wv != te::kWrapClamp || wr != te::kWrapClamp || mip))
         return "non-power-of-two texture with repeat or mipmaps";
-    const uint32_t min = sm.min == abi::PipeFilter::kLinear ? te::kFilterLinear : te::kFilterNearest;
-    const uint32_t mag = sm.mag == abi::PipeFilter::kLinear ? te::kFilterLinear : te::kFilterNearest;
-    const uint32_t mipf = !mip ? te::kFilterNone : sm.mip == abi::PipeMipFilter::kLinear ? te::kFilterLinear : te::kFilterNearest;
+    // The shader compares one texel: nearest filters (Mesa etnaviv_texture_state.c:160-168), and nearest levels
+    const bool one_texel = fix & kTexCompare;
+    const bool lmin = sm.min == abi::PipeFilter::kLinear && !one_texel, lmag = sm.mag == abi::PipeFilter::kLinear && !one_texel;
+    const uint32_t min = lmin ? te::kFilterLinear : te::kFilterNearest, mag = lmag ? te::kFilterLinear : te::kFilterNearest;
+    const uint32_t mipf = !mip ? te::kFilterNone
+                               : sm.mip == abi::PipeMipFilter::kLinear && !one_texel ? te::kFilterLinear : te::kFilterNearest;
     // LOD range in levels from the base: without mipmaps 0 or 1/32, so that the sign of the LOD still picks the filter
     int32_t lo = 0, hi = 0;
     if (!mip) {
@@ -214,6 +238,10 @@ const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& 
     s.config3d = d | log55(d) << 16 | wr << 28;
     s.config1 = (l.fmt.ext ? l.fmt.fmt : 0u) | swz[0] << 8 | swz[1] << 12 | swz[2] << 16 | swz[3] << 20 | l.halign << 26 |
                 (arr ? te::kArray : 0u) | (seamless && id.has(Feat::kSeamlessCubeMap) ? te::kSeamless : 0u);
+    if (fix & kTexHwCompare) {
+        static constexpr uint8_t kFunc[] = {7, 2, 4, 0, 3, 5, 1, 6}; // PipeCompare to TEXTURE_COMPARE_FUNC
+        s.baselod = te::kCompareEnable | uint32_t{kFunc[sm.compare & 7]} << te::kCompareShift;
+    }
     s.nlod = nlod;
     for (uint32_t i = 0; i < nlod; ++i) {
         // LOD addresses 64-byte aligned, as Mesa places its levels (etnaviv_resource.c setup_miptree)

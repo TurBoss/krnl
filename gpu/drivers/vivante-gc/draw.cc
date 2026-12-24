@@ -74,7 +74,8 @@ constexpr uint32_t kMaxIdent = 1u << 24; // exact in float
 Variant* variant(ShaderObj& o, const S::Module& ir, const CgOptions& opt) {
     for (Variant* v : o.variants)
         if (v->opt.clip_halfz == opt.clip_halfz && v->opt.swap_rb == opt.swap_rb && v->opt.uniform_inputs == opt.uniform_inputs &&
-            v->opt.front_ccw == opt.front_ccw && v->opt.two_side == opt.two_side && v->opt.psize_max == opt.psize_max)
+            v->opt.front_ccw == opt.front_ccw && v->opt.two_side == opt.two_side && v->opt.psize_max == opt.psize_max &&
+            !__builtin_memcmp(v->opt.tex, opt.tex, sizeof(opt.tex)))
             return v;
     Variant* v = gpu::make<Variant>();
     if (!v) return nullptr;
@@ -319,16 +320,28 @@ bool plan_varyings(FbDev* self, const P::State& st, const S::Module& vs_ir, cons
 abi::PipeTexTarget tex_target(S::TexTarget t) {
     using T = abi::PipeTexTarget;
     switch (t) {
-    case S::TexTarget::k1D: return T::k1D;
+    case S::TexTarget::k1D: case S::TexTarget::kShadow1D: return T::k1D;
     case S::TexTarget::k3D: return T::k3D;
-    case S::TexTarget::kCube: return T::kCube;
-    case S::TexTarget::k1DArray: return T::k1DArray;
-    case S::TexTarget::k2DArray: return T::k2DArray;
+    case S::TexTarget::kCube: case S::TexTarget::kShadowCube: return T::kCube;
+    case S::TexTarget::k1DArray: case S::TexTarget::kShadow1DArray: return T::k1DArray;
+    case S::TexTarget::k2DArray: case S::TexTarget::kShadow2DArray: return T::k2DArray;
     default: return T::k2D;
     }
 }
 
-// Samplers of both stages: textures in the driver's layout, or colour targets in a layout the TE reads
+bool shadow(S::TexTarget t) {
+    using TT = S::TexTarget;
+    return t == TT::kShadow1D || t == TT::kShadow2D || t == TT::kShadowCube || t == TT::kShadow2DArray ||
+           t == TT::kShadow1DArray || t == TT::kShadowRect || t == TT::kShadowCubeArray;
+}
+
+// What the shaders do for the TE on the bound textures
+void tex_fixes(const Device& d, const P::State& st, const S::Module& m, uint32_t stage, CgOptions& o) {
+    for (const S::Sampler& smp : m.samplers)
+        if (smp.unit < P::kMaxUnits && st.tex[stage][smp.unit].bound()) o.tex[smp.unit] = tex_fix(d.id, st.tex[stage][smp.unit]);
+}
+
+// Samplers of both stages: textures in the driver's layout, or colour targets and depth targets in a layout the TE reads
 bool plan_textures(FbDev* self, const Device& d, const P::State& st, Plan& p) {
     p.ntex = 0;
     for (uint32_t pass = 0; pass < 2; ++pass) {
@@ -343,23 +356,28 @@ bool plan_textures(FbDev* self, const Device& d, const P::State& st, Plan& p) {
             const P::TexBinding& b = st.tex[stage][smp.unit];
             if (!b.bound()) return decline(self, "texture unit without a texture", smp.unit);
             if (b.tex.target != tex_target(smp.target)) return decline(self, "texture target", static_cast<uint32_t>(b.tex.target));
+            if (b.samp.compare != abi::kPipeNone && !shadow(smp.target)) return decline(self, "comparison without a shadow sampler");
+            if (b.tex.stencil) return decline(self, "stencil view");
             TexUse& u = p.tex[p.ntex];
             u = TexUse{};
             TexLayout l;
             if (b.tex.driver_layout) {
                 if (!tex_layout(d.id, b.tex, l) || b.tex.mem.size < l.size) return decline(self, "texture layout");
                 u.bytes = l.size;
-            } else if ((b.tex.tiling & ~0xffu) == kTilingTag && b.tex.levels == 1 && b.tex.target == abi::PipeTexTarget::k2D) {
+            } else if ((b.tex.driver_zs || (b.tex.tiling & ~0xffu) == kTilingTag) && b.tex.levels == 1 &&
+                       b.tex.target == abi::PipeTexTarget::k2D) {
                 P::Surface s;
                 s.mem = b.tex.mem, s.fmt = b.tex.fmt, s.width = b.tex.width, s.height = b.tex.height, s.tiling = b.tex.tiling;
-                if (!target_of(s, false, u.tgt) || !target_tex_layout(d.id, b.tex.fmt, u.tgt.s, l))
-                    return decline(self, "colour target in a layout the TE cannot read");
+                s.driver_zs = b.tex.driver_zs;
+                if (!target_of(s, b.tex.driver_zs, u.tgt) || !target_tex_layout(d.id, b.tex.fmt, u.tgt.s, l))
+                    return decline(self, "render target in a layout the TE cannot read");
                 u.target = true, u.bytes = u.tgt.bytes;
             } else {
                 return decline(self, "linear texture");
             }
             const uint32_t gpu = u.target ? u.tgt.gpu : gpu_addr(b.tex.mem.vram);
-            if (const char* why = tex_state(d.id, b, l, gpu, u.s)) return decline(self, why);
+            const uint32_t fix = (pass ? p.fs : p.vs)->opt.tex[smp.unit];
+            if (const char* why = tex_state(d.id, b, l, gpu, fix, u.s)) return decline(self, why);
             u.hw = hw, u.off = u.target ? u.tgt.off : b.tex.mem.vram;
             if (!reachable(u.off, u.bytes)) return decline(self, "display memory not mapped");
             ++p.ntex;
@@ -446,6 +464,7 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     fo.two_side = (st.rs.flags & abi::kPipeRsTwoSide) && reads(*st.fs_ir, S::Sem::kColor);
     if (p.prim == r3::kPrimPoints && (st.rs.flags & abi::kPipeRsProgPointSize)) vo.psize_max = kMaxPointSize;
     fo.front_ccw = (fo.two_side || reads(*st.fs_ir, S::Sem::kFrontFace)) && (st.rs.flags & abi::kPipeRsFrontCcw);
+    tex_fixes(d, st, *st.vs_ir, 0, vo), tex_fixes(d, st, *st.fs_ir, P::kStageFs, fo);
     p.vs = variant(*obj(st.vs), *st.vs_ir, vo);
     p.fs = p.vs ? variant(*obj(st.fs), *st.fs_ir, fo) : nullptr;
     if (!p.vs || !p.fs) return decline(self, "out of memory");
@@ -721,7 +740,7 @@ void emit_textures(Cmds& c, const Device& d, const Plan& p) {
         const uint32_t u = 4 * p.tex[i].hw;
         if (nte) {
             c.state(te::kNSize + u, s.size), c.state(te::kNLogSize + u, s.log_size), c.state(te::kNLodConfig + u, s.lod);
-            c.state(te::kNConfig3d + u, s.config3d), c.state(te::kNConfig1 + u, s.config1), c.state(te::kNBaseLod + u, 0);
+            c.state(te::kNConfig3d + u, s.config3d), c.state(te::kNConfig1 + u, s.config1), c.state(te::kNBaseLod + u, s.baselod);
             c.state(te::kNLinearStride + u, 0);
             c.states(te::kNAddr + 16 * u, s.addr, s.nlod);
         } else {
@@ -824,7 +843,7 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.level = c.hw_level = static_cast<uint32_t>(abi::PipeLevel::kSm3);
     c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl |
                  (g_lim.ints() ? abi::kPipeFeatInteger : 0u) | (d.id.has(Feat::kNonPowerOfTwo) ? abi::kPipeFeatNpot : 0u) |
-                 abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces |
+                 abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces | abi::kPipeFeatShadow |
                  (d.id.halti() >= 0 ? abi::kPipeFeatTex3d | abi::kPipeFeatTexArray : 0u);
     // 3D and array textures from HALTI0 (Mesa etnaviv_screen.c:319-324, 423-428), no cube map arrays
     c.max_tex_size = c.max_cube_size = d.id.has(Feat::kTexture8k) ? 8192 : 2048;

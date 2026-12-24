@@ -17,6 +17,8 @@ constexpr uint32_t kConfig1 = 0x21c0, kLodAddr = 0x2400, kLinearStride = 0x2c00;
 constexpr uint32_t kUnits = 12;
 constexpr uint32_t kNConfig0 = 0x10000, kNSize = 0x10080, kNLogSize = 0x10100, kNLodConfig = 0x10180;
 constexpr uint32_t kNLinearStride = 0x10280, kNConfig3d = 0x10300, kNConfig1 = 0x10380, kNBaseLod = 0x10700;
+// NTE_SAMPLER_BASELOD (M state_3d.xml)
+constexpr uint32_t kCompareEnable = 0x10000, kCompareShift = 20;
 constexpr uint32_t kNAddr = 0x10800; // + 0x40 * unit + 4 * level
 constexpr uint32_t kNUnits = 32;
 constexpr uint32_t kLevels = 14; // LOD addresses per unit
@@ -40,6 +42,7 @@ struct TexFmt {
     bool ext = false, block = false, srgb = false;
     uint32_t bytes = 0; // a texel, or a 4x4 block
     uint8_t swz[4] = {0, 1, 2, 3}; // TEXTURE_SWIZZLE_* that give the pipe format's components
+    bool d24 = false; // D24X8: the pipe format's depth in bits 0-23 goes to bits 8-31
 };
 bool tex_format(const Ident& id, abi::PipeFmt f, TexFmt& out);
 
@@ -67,11 +70,15 @@ void tex_rows(const TexLayout& l, uint8_t* img, uint32_t level, uint32_t layer, 
 
 // The states of one unit
 struct TexState {
-    uint32_t config0 = 0, size = 0, log_size = 0, lod = 0, config3d = 0, config1 = 0;
+    uint32_t config0 = 0, size = 0, log_size = 0, lod = 0, config3d = 0, config1 = 0, baselod = 0;
     uint32_t nlod = 0;
     uint32_t addr[te::kLevels] = {};
 };
-// The states of binding b whose texture lies at GPU address gpu in layout l; nullptr, or why the TE cannot sample it
-const char* tex_state(const Ident& id, const gpu::pipe::TexBinding& b, const TexLayout& l, uint32_t gpu, TexState& s);
+// What the shader does for the TE on binding b (CgOptions::tex): compare before HALTI2, swizzle before HALTI0
+uint32_t tex_fix(const Ident& id, const gpu::pipe::TexBinding& b);
+// The states of binding b whose texture lies at GPU address gpu in layout l, with the shader doing fix (tex_fix);
+// nullptr, or why the TE cannot sample it
+const char* tex_state(const Ident& id, const gpu::pipe::TexBinding& b, const TexLayout& l, uint32_t gpu, uint32_t fix,
+                      TexState& s);
 
 } // namespace fb::viv

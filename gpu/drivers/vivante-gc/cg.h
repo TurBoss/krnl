@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "core/pipe.h"
 #include "core/shader/ir.h"
 #include "core/vec.h"
 #include "drivers/vivante-gc/hwdb.h"
@@ -50,7 +51,16 @@ struct CgOptions {
     bool front_ccw = false;  // fragment shader: front faces are counter-clockwise
     bool two_side = false;   // fragment shader: colour inputs take varyings of the back colours on back faces
     float psize_max = 0.0f;  // vertex shader: point size clamped to [1, psize_max], 0: not
+    uint32_t tex[gpu::pipe::kMaxUnits] = {}; // per sampler unit of the module: kTex* below
 };
+
+// What the shader does for the TE (Mesa etnaviv_nir_lower_texture.c: nir_lower_tex_shadow, swizzle_result): bits 0-11
+// the result components from the texel, 3 bits each (0-3 x-w, 4 zero, 5 one) with kTexSwizzle; the reference to src2
+// and TEXLDLPCF for TEXLDL with kTexHwCompare; the compare in the shader (PipeCompare in bits 16-18) with kTexCompare
+constexpr uint32_t kTexSwizzle = 1u << 12, kTexHwCompare = 1u << 13, kTexCompare = 1u << 14;
+constexpr uint32_t tex_swizzle(const uint8_t s[4]) {
+    return kTexSwizzle | s[0] | uint32_t{s[1]} << 3 | uint32_t{s[2]} << 6 | uint32_t{s[3]} << 9;
+}
 
 // nullptr when done, else why the module does not compile for these cores
 const char* cg_compile(const ShaderLimits& lim, const gpu::shader::Module& m, Shader& out, const CgOptions& opt = {});

@@ -34,7 +34,7 @@ struct Core3d {
 namespace m3 {
 // Registers of a TE unit (M state_3d.xml TE_SAMPLER / NTE_SAMPLER)
 struct TeRegs {
-    uint32_t config0, size, log_size, lod, config3d, config1, linear_stride;
+    uint32_t config0, size, log_size, lod, config3d, config1, linear_stride, baselod;
     uint32_t addr[14];
 };
 struct Vert {
