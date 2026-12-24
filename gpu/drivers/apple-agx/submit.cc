@@ -140,6 +140,19 @@ bool ring_push(uint8_t* ring, uint64_t& wptr_u, uint32_t doneptr, uint64_t va) {
     wptr_u = next;
     return true;
 }
+
+// Stamp of the firmware at its place in the microsequence into the command's user pointers (microseq.rs:117-123,
+// 153-170; queue/render.rs:1025-1061); start: bit 31
+void timestamp_op(const Obj& t, bool start, const Obj& cmd_ts, const Obj& user_ts, uint64_t command_time, uint64_t unk_ts,
+                  uint64_t work_queue) {
+    t.u32(Timestamp::header, kOpTimestamp | (start ? 1u << 31 : 0u));
+    t.u64(Timestamp::command_time, command_time);
+    t.u64(Timestamp::ts_pointers, cmd_ts.gpu);
+    t.u64(Timestamp::update_ts, cmd_ts.va(start ? TimestampPointers::start_addr : TimestampPointers::end_addr));
+    t.u64(Timestamp::work_queue, work_queue);
+    t.u64(Timestamp::user_ts_pointers, user_ts.gpu);
+    t.u64(Timestamp::unk_ts, unk_ts);
+}
 } // namespace
 
 bool Firmware::barrier(Sub& s, const Wq& waiter, const Wq& on, uint32_t value, uint32_t type, uint32_t stamp_self,
@@ -309,6 +322,11 @@ uint8_t* Firmware::cpu(uint64_t off) const {
         if (va >= m.va && va < m.va + m.bytes) return m.cpu + (va - m.va);
     return nullptr;
 }
+
+bool Firmware::stamp_take(uint64_t bytes, uint64_t& va, uint8_t*& cpu) {
+    return ready_ && !lost_ && bytes && kalloc_raw(kShared, bytes, 0x80, cpu, va);
+}
+void Firmware::stamp_give(uint64_t va, uint64_t bytes) { free_alloc(Alloc{va, bytes, kShared}); }
 
 bool Firmware::sys_take(uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
     if (!ready_ || lost_ || !bytes) return false;
@@ -561,10 +579,11 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
     // Commands (fw/vertex.rs, fw/fragment.rs)
     Obj rv, rf, msv, msf;
     const Layout *lsv = L_->get(StartVertex::kSchema), *lfv = L_->get(FinalizeVertex::kSchema),
-                 *lsf = L_->get(StartFragment::kSchema), *lff = L_->get(FinalizeFragment::kSchema);
-    if (!lsv || !lfv || !lsf || !lff) return abort_submit(), fail(why, "out of memory");
-    const uint32_t wfi = 4, ret = 4;
-    const uint32_t vms = lsv->size + wfi + lfv->size + ret, fms = lsf->size + wfi + lff->size + ret;
+                 *lsf = L_->get(StartFragment::kSchema), *lff = L_->get(FinalizeFragment::kSchema),
+                 *lts = L_->get(Timestamp::kSchema);
+    if (!lsv || !lfv || !lsf || !lff || !lts) return abort_submit(), fail(why, "out of memory");
+    const uint32_t wfi = 4, ret = 4, tsz = w.ts_base ? lts->size : 0;
+    const uint32_t vms = lsv->size + 2 * tsz + wfi + lfv->size + ret, fms = lsf->size + 2 * tsz + wfi + lff->size + ret;
     if (!sub_alloc(kGpuRo, &RunVertex::kSchema, 0, 0x80, rv) || !sub_alloc(kGpuRo, &RunFragment::kSchema, 0, 0x80, rf) ||
         !sub_alloc(kPriv, nullptr, vms, 0x80, msv) || !sub_alloc(kPriv, nullptr, fms, 0x80, msf))
         return abort_submit(), fail(why, "out of memory");
@@ -593,8 +612,17 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
         sv.u64(StartVertex::counter, count_vtx);
         sv.u64(StartVertex::notifier_buf, notifier_buf);
         sv.u32(StartVertex::unk_178, v13 ? 1 : 0); // !clustering
-        abi::wr_le32(msv.cpu + lsv->size, wfi_hdr);
-        const Obj fv{msv.cpu + lsv->size + wfi, msv.gpu + lsv->size + wfi, lfv};
+        const uint32_t at_wfi = lsv->size + tsz, at_fin = at_wfi + wfi + tsz;
+        abi::wr_le32(msv.cpu + at_wfi, wfi_hdr);
+        if (tsz)
+            for (uint32_t k = 0; k < 2; ++k) {
+                const bool start = k == 0;
+                const uint32_t at = start ? lsv->size : at_wfi + wfi;
+                timestamp_op(Obj{msv.cpu + at, msv.gpu + at, lts}, start, rv.sub(RunVertex::timestamp_pointers),
+                             rv.sub(RunVertex::user_timestamp_pointers), rv.va(RunVertex::command_time),
+                             rv.va(RunVertex::unk_ts), vq.info.gpu);
+            }
+        const Obj fv{msv.cpu + at_fin, msv.gpu + at_fin, lfv};
         fv.u32(FinalizeVertex::header, kOpFinalizeVertex);
         fv.u64(FinalizeVertex::scene, scene.gpu);
         fv.u64(FinalizeVertex::buffer, bm_info_.gpu);
@@ -604,7 +632,7 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
         fv.u64(FinalizeVertex::unk_pointer, rv.va(RunVertex::unk_pointee));
         fv.u64(FinalizeVertex::fw_stamp, fw_stamps_va_ + vq.slot * 4);
         fv.u32(FinalizeVertex::stamp_value, vval);
-        fv.u32(FinalizeVertex::restart_branch_offset, static_cast<uint32_t>(-static_cast<int32_t>(lsv->size + wfi)));
+        fv.u32(FinalizeVertex::restart_branch_offset, static_cast<uint32_t>(-static_cast<int32_t>(at_fin)));
         fv.u32(FinalizeVertex::has_attachments, 0);
         abi::wr_le32(msv.cpu + vms - ret, kRetireStampHeader);
     }
@@ -632,8 +660,17 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
         attachments(sf.sub(StartFragment::attachments), true);
         sf.u64(StartFragment::counter, count_frag);
         sf.u64(StartFragment::notifier_buf, notifier_buf);
-        abi::wr_le32(msf.cpu + lsf->size, wfi_hdr_f);
-        const Obj ff{msf.cpu + lsf->size + wfi, msf.gpu + lsf->size + wfi, lff};
+        const uint32_t at_wfi = lsf->size + tsz, at_fin = at_wfi + wfi + tsz;
+        abi::wr_le32(msf.cpu + at_wfi, wfi_hdr_f);
+        if (tsz)
+            for (uint32_t k = 0; k < 2; ++k) {
+                const bool start = k == 0;
+                const uint32_t at = start ? lsf->size : at_wfi + wfi;
+                timestamp_op(Obj{msf.cpu + at, msf.gpu + at, lts}, start, rf.sub(RunFragment::timestamp_pointers),
+                             rf.sub(RunFragment::user_timestamp_pointers), rf.va(RunFragment::command_time),
+                             rf.va(RunFragment::unk_ts), fq.info.gpu);
+            }
+        const Obj ff{msf.cpu + at_fin, msf.gpu + at_fin, lff};
         ff.u32(FinalizeFragment::header, kOpFinalizeFragment);
         ff.u64(FinalizeFragment::fw_stamp, fw_stamps_va_ + fq.slot * 4);
         ff.u32(FinalizeFragment::stamp_value, fval);
@@ -647,7 +684,7 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
         ff.u64(FinalizeFragment::work_item, rf.gpu);
         ff.u32(FinalizeFragment::vm_slot, kUserSlot);
         ff.u64(FinalizeFragment::unk_758_flag, rf.va(RunFragment::unk_758_flag));
-        ff.u32(FinalizeFragment::restart_branch_offset, static_cast<uint32_t>(-static_cast<int32_t>(lsf->size + wfi)));
+        ff.u32(FinalizeFragment::restart_branch_offset, static_cast<uint32_t>(-static_cast<int32_t>(at_fin)));
         ff.u32(FinalizeFragment::has_attachments, natt ? 1 : 0);
         abi::wr_le32(msf.cpu + fms - ret, kRetireStampHeader);
     }
@@ -777,6 +814,10 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
     const Obj vts = rv.sub(RunVertex::timestamp_pointers);
     vts.u64(TimestampPointers::start_addr, ts.sub(RenderTimestamps::vtx).va(JobTimestamps::start));
     vts.u64(TimestampPointers::end_addr, ts.sub(RenderTimestamps::vtx).va(JobTimestamps::end));
+    if (w.ts_base) {
+        const Obj u = rv.sub(RunVertex::user_timestamp_pointers);
+        u.u64(TimestampPointers::start_addr, w.ts_base), u.u64(TimestampPointers::end_addr, w.ts_base + 8);
+    }
     rv.u8(RunVertex::client_sequence, kQueueId & 0xff);
 
     // RunFragment (queue/render.rs:601-926)
@@ -964,6 +1005,10 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
     const Obj fts = rf.sub(RunFragment::timestamp_pointers);
     fts.u64(TimestampPointers::start_addr, ts.sub(RenderTimestamps::frag).va(JobTimestamps::start));
     fts.u64(TimestampPointers::end_addr, ts.sub(RenderTimestamps::frag).va(JobTimestamps::end));
+    if (w.ts_base) {
+        const Obj u = rf.sub(RunFragment::user_timestamp_pointers);
+        u.u64(TimestampPointers::start_addr, w.ts_base + 16), u.u64(TimestampPointers::end_addr, w.ts_base + 24);
+    }
     rf.u8(RunFragment::client_sequence, kQueueId & 0xff);
 
     // Queue entries: vertex after the previous fragment and compute work, fragment after this vertex work
@@ -1023,9 +1068,10 @@ bool Firmware::submit_compute(const enc::ComputePass& cp, uint64_t& seq, const c
     // queue/compute.rs:80-355
     const uint64_t P = cfw_->compute_preempt1;
     Obj cpmt, rc, ms, ts;
-    const Layout *lsc = L_->get(StartCompute::kSchema), *lfc = L_->get(FinalizeCompute::kSchema);
-    if (!lsc || !lfc) return abort_submit(), fail(why, "out of memory");
-    const uint32_t wfi = 4, ret = 4, mss = lsc->size + wfi + lfc->size + ret;
+    const Layout *lsc = L_->get(StartCompute::kSchema), *lfc = L_->get(FinalizeCompute::kSchema),
+                 *lts = L_->get(Timestamp::kSchema);
+    if (!lsc || !lfc || !lts) return abort_submit(), fail(why, "out of memory");
+    const uint32_t wfi = 4, ret = 4, tsz = cp.ts_base ? lts->size : 0, mss = lsc->size + 2 * tsz + wfi + lfc->size + ret;
     if (!sub_alloc(kUser, nullptr, P + 32, kUserAlign, cpmt) || !sub_alloc(kGpuRo, &RunCompute::kSchema, 0, 0x80, rc) ||
         !sub_alloc(kPriv, nullptr, mss, 0x80, ms) || !sub_alloc(kShared, &JobTimestamps::kSchema, 0, 0x80, ts))
         return abort_submit(), fail(why, "out of memory");
@@ -1046,8 +1092,17 @@ bool Firmware::submit_compute(const enc::ComputePass& cp, uint64_t& seq, const c
         sc.u64(StartCompute::unk_flag, rc.va(RunCompute::unk_flag));
         sc.u64(StartCompute::counter, count);
         sc.u64(StartCompute::notifier_buf, notifier_buf);
-        abi::wr_le32(ms.cpu + lsc->size, g14x ? kOpWaitForIdle2 : wait_for_idle_header(kIdleCompute));
-        const Obj fc{ms.cpu + lsc->size + wfi, ms.gpu + lsc->size + wfi, lfc};
+        const uint32_t at_wfi = lsc->size + tsz, at_fin = at_wfi + wfi + tsz;
+        abi::wr_le32(ms.cpu + at_wfi, g14x ? kOpWaitForIdle2 : wait_for_idle_header(kIdleCompute));
+        if (tsz)
+            for (uint32_t k = 0; k < 2; ++k) {
+                const bool start = k == 0;
+                const uint32_t at = start ? lsc->size : at_wfi + wfi;
+                timestamp_op(Obj{ms.cpu + at, ms.gpu + at, lts}, start, rc.sub(RunCompute::timestamp_pointers),
+                             rc.sub(RunCompute::user_timestamp_pointers), rc.va(RunCompute::command_time),
+                             rc.va(RunCompute::context_store_req), cq.info.gpu);
+            }
+        const Obj fc{ms.cpu + at_fin, ms.gpu + at_fin, lfc};
         fc.u32(FinalizeCompute::header, kOpFinalizeCompute);
         fc.u64(FinalizeCompute::stats, stats_comp_.gpu);
         fc.u64(FinalizeCompute::work_queue, cq.info.gpu);
@@ -1055,7 +1110,7 @@ bool Firmware::submit_compute(const enc::ComputePass& cp, uint64_t& seq, const c
         fc.u64(FinalizeCompute::job_params2, rc.va(RunCompute::job_params2));
         fc.u64(FinalizeCompute::fw_stamp, fw_stamps_va_ + cq.slot * 4);
         fc.u32(FinalizeCompute::stamp_value, cval);
-        fc.u32(FinalizeCompute::restart_branch_offset, static_cast<uint32_t>(-static_cast<int32_t>(lsc->size + wfi)));
+        fc.u32(FinalizeCompute::restart_branch_offset, static_cast<uint32_t>(-static_cast<int32_t>(at_fin)));
         fc.u64(FinalizeCompute::unk_flag, rc.va(RunCompute::unk_flag));
         abi::wr_le32(ms.cpu + mss - ret, kRetireStampHeader);
     }
@@ -1105,6 +1160,10 @@ bool Firmware::submit_compute(const enc::ComputePass& cp, uint64_t& seq, const c
     const Obj cts = rc.sub(RunCompute::timestamp_pointers);
     cts.u64(TimestampPointers::start_addr, ts.va(JobTimestamps::start));
     cts.u64(TimestampPointers::end_addr, ts.va(JobTimestamps::end));
+    if (cp.ts_base) {
+        const Obj u = rc.sub(RunCompute::user_timestamp_pointers);
+        u.u64(TimestampPointers::start_addr, cp.ts_base), u.u64(TimestampPointers::end_addr, cp.ts_base + 8);
+    }
     rc.u8(RunCompute::client_sequence, kQueueId & 0xff);
 
     // After the previous render and compute work (agx_batch.c agx_cmd_header barriers)

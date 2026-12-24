@@ -103,6 +103,10 @@ public:
     bool sys_map(const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, uint64_t& off);
     void sys_unmap(uint64_t off);
     uint64_t sys_off_base() const { return sys_off0_; }
+    // Firmware memory for the stamps of Timestamp operations: the firmware writes user stamps in its own VM
+    // (drm/asahi maps them with KernelMapping, fw/job.rs:146-159)
+    bool stamp_take(uint64_t bytes, uint64_t& va, uint8_t*& cpu);
+    void stamp_give(uint64_t va, uint64_t bytes);
 
     // Commands; seq: fence value, passes in order
     bool submit_render(const enc::Pass& p, const enc::PassWords& w, uint64_t& seq, const char** why);

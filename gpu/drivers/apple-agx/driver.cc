@@ -405,6 +405,19 @@ void be_wait(void* ctx, uint64_t seq) {
 
 bool be_mem_take(void* ctx, uint64_t bytes, uint64_t& off, uint8_t*& cpu) { return dev_of(ctx).fw.sys_take(bytes, off, cpu); }
 void be_mem_give(void* ctx, uint64_t off) { dev_of(ctx).fw.sys_give(off); }
+#if defined(__aarch64__)
+bool be_stamp_take(void* ctx, uint64_t bytes, uint64_t& va, uint8_t*& cpu) { return dev_of(ctx).fw.stamp_take(bytes, va, cpu); }
+void be_stamp_give(void* ctx, uint64_t va, uint64_t bytes) { dev_of(ctx).fw.stamp_give(va, bytes); }
+// The generic timer in ns at the rate it reports, as drm/asahi's clock (file.rs:1108-1130). UNVERIFIED: the firmware
+// stamps count the same time
+uint64_t be_now(void*) {
+    uint64_t t, f;
+    asm volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    if (!f) return 0;
+    return t / f * 1000000000ull + t % f * 1000000000ull / f;
+}
+#endif
 // Commands the firmware failed or lost
 uint64_t be_losses(void* ctx) {
     const AgxDevice& d = dev_of(ctx);
@@ -426,6 +439,9 @@ bool attach(AgxDevice& d, const char*& why) {
     b.gpu.va = be_va, b.gpu.cpu = be_cpu_const, b.gpu.usc_base = uva::kUscBase;
     b.submit = be_submit, b.submit_compute = be_submit_compute, b.passed = be_passed, b.wait = be_wait, b.cpu = be_cpu;
     b.mem_take = be_mem_take, b.mem_give = be_mem_give, b.losses = be_losses;
+#if defined(__aarch64__)
+    b.stamp_take = be_stamp_take, b.stamp_give = be_stamp_give, b.now = be_now;
+#endif
     b.sample_counts = sample_counts(d.chip->gen);
     if (!attach_pipe(f, b)) return why = "pipe hooks", false;
     f.hw_sys_take = sys_take, f.hw_sys_give = sys_give, f.hw_sys_map = sys_map, f.hw_sys_unmap = sys_unmap;

@@ -93,6 +93,7 @@ struct FakeFw {
         bool has(const std::string& p) const { return l.find(p) != nullptr; }
     };
     std::vector<Cmd> cmds;
+    uint64_t clock = 0; // stamps the Timestamp operations write
     std::map<uint64_t, uint32_t> wq_rptr; // QueueInfo -> next entry
     std::vector<uint64_t> pending_wq;     // queues with entries to run
     uint32_t ev_wptr = 0;
@@ -176,6 +177,7 @@ struct Env {
         return x;
     }
     void w32(uint64_t va, uint32_t x, uint32_t slot = 0) { wr(slot, va, &x, 4); }
+    void w64(uint64_t va, uint64_t x, uint32_t slot = 0) { wr(slot, va, &x, 8); }
 };
 
 Env* g_env = nullptr;
@@ -274,14 +276,22 @@ bool fw_run_queue(Env& e, uint64_t cq) {
             c.msb.resize(c.get("microsequence_size"));
             e.rd(0, ms, c.msb.data(), c.msb.size());
             am::decode_microseq(c.msb.data(), static_cast<uint32_t>(c.msb.size()), f.v, f.g, c.ms);
-            // Finalize writes the firmware stamp, the end of the sequence the shared one
-            for (const am::Op& op : c.ms)
+            // Timestamp writes the time to the command's user pointer, Finalize the firmware stamp, the end of the
+            // sequence the shared one
+            for (const am::Op& op : c.ms) {
+                if (op.cls == "TimestampCmd") {
+                    const uint8_t* ob = c.msb.data() + op.offset;
+                    const uint64_t up = am::get(op.layout, ob, "user_ts_pointers_addr");
+                    const bool start = am::get(op.layout, ob, "unk_3") & 0x80;
+                    if (const uint64_t at = e.r64(up + (start ? 0 : 8))) e.w64(at, ++f.clock);
+                }
                 if (op.cls.rfind("Finalize", 0) == 0) {
                     const am::Field* sa = op.layout.find("stamp_addr");
                     if (!sa) sa = op.layout.find("stamp");
                     const uint64_t at = am::get(op.layout, c.msb.data() + op.offset, sa->path);
                     e.w32(at, static_cast<uint32_t>(am::get(op.layout, c.msb.data() + op.offset, "stamp_value")));
                 }
+            }
             const char* pre = c.cls == "WorkCommandTA" ? "struct_3." : c.cls == "WorkCommand3D" ? "struct_7." : "job_meta.";
             const std::string p = pre;
             const uint64_t shared = c.get(p + (c.cls == "WorkCommandCP" ? "stamp_addr" : "stamp1_addr"));
@@ -1155,6 +1165,73 @@ void test_query_slots(Rig& r) {
     r.fw.sys_give(off);
 }
 
+// Timer stamps: Timestamp operations after the start and after the wait (queue/render.rs:1025-1061, 514-551,
+// queue/compute.rs:153-190), decoded with m1n1's TimestampCmd, into the stamps of the hooks
+void check_ts_ops(const FakeFw::Cmd& c, uint64_t base, bool v13, const char* what) {
+    check(c.ms.size() == 6 && c.ms[1].cls == "TimestampCmd" && c.ms[3].cls == "TimestampCmd", what, c.ms.size());
+    if (c.ms.size() != 6) return;
+    auto at = [&](const char* fld) { return c.va + c.l.find(fld)->offset; };
+    for (const bool start : {true, false}) {
+        const am::Op& op = c.ms[start ? 1 : 3];
+        const uint8_t* ob = c.msb.data() + op.offset;
+        auto get = [&](const char* fld) { return am::get(op.layout, ob, fld); };
+        EQ(get("unk_3"), start ? 0x80u : 0u, "start flag");
+        EQ(get("ts0_addr"), at("ts1"), "command time");
+        EQ(get("ts_pointers_addr"), at("ts_pointers.start_addr"), "the command's stamp pointers");
+        EQ(get("unk_addr"), at(start ? "ts_pointers.start_addr" : "ts_pointers.end_addr"), "its start or end pointer");
+        EQ(get("user_ts_pointers_addr"), at("user_ts_pointers.start_addr"), "the user stamp pointers");
+        EQ(get("cmdqueue_ptr"), am::get(c.ms[0].layout, c.msb.data() + c.ms[0].offset, "cmdqueue_ptr"), "work queue");
+        if (v13) EQ(get("unk_ts_addr"), at("unk_ts"), "V13 stamp");
+        EQ(get("uuid"), 0, "uuid");
+    }
+    EQ(c.get("user_ts_pointers.start_addr"), base, "start stamp of the hooks");
+    EQ(c.get("user_ts_pointers.end_addr"), base + 8, "end stamp of the hooks");
+    const am::Op& fin = c.ms[4];
+    EQ(static_cast<int32_t>(am::get(fin.layout, c.msb.data() + fin.offset, "restart_branch_offset")),
+       -static_cast<int32_t>(fin.offset), "branch back over the stamps");
+}
+
+void test_timestamps(Rig& r) {
+    Env& e = r.e;
+    FakeFw& f = e.fw;
+    const bool v13 = r.c->mv == am::V::k13_5;
+    uint64_t base = 0;
+    uint8_t* cpu = nullptr;
+    check(r.fw.stamp_take(0x400, base, cpu), "stamp memory");
+    const uint64_t va = base + 0x200;
+    uint64_t pa = 0;
+    check(e.xlate(0, va, pa) && e.ph.at(pa) == cpu + 0x200, "stamps in the firmware VM", va);
+    Inputs in;
+    make_inputs(in, 1, false, 0);
+    in.w.ts_base = va;
+    size_t c0 = f.cmds.size();
+    uint64_t seq = 0;
+    const char* why = nullptr;
+    check(r.fw.submit_render(in.p, in.w, seq, &why) && r.fw.passed(seq), why ? why : "render with stamps");
+    const FakeFw::Cmd* ta = find_cmd(f, "WorkCommandTA", c0);
+    const FakeFw::Cmd* d3 = find_cmd(f, "WorkCommand3D", c0);
+    if (!ta || !d3) return check(false, "stamped commands");
+    check_ts_ops(*ta, va, v13, "vertex microsequence with stamps");
+    check_ts_ops(*d3, va + 16, v13, "fragment microsequence with stamps");
+    uint64_t st[4];
+    std::memcpy(st, cpu + 0x200, sizeof(st));
+    check(st[0] && st[0] < st[1] && st[1] < st[2] && st[2] < st[3], "vertex then fragment stamps written", st[0], st[3]);
+    // compute
+    enc::ComputePass cp;
+    uint64_t cva = 0;
+    uint8_t* ccpu = nullptr;
+    check(r.fw.pass_alloc(0x200, 0x100, false, cva, ccpu), "CDM memory");
+    cp.cdm = cva, cp.tail = ccpu + 0x40, cp.dispatches = 1, cp.ts_base = va + 0x40;
+    c0 = f.cmds.size();
+    check(r.fw.submit_compute(cp, seq, &why) && r.fw.passed(seq), why ? why : "compute with stamps");
+    const FakeFw::Cmd* cc = find_cmd(f, "WorkCommandCP", c0);
+    if (!cc) return check(false, "stamped compute command");
+    check_ts_ops(*cc, va + 0x40, v13, "compute microsequence with stamps");
+    std::memcpy(st, cpu + 0x240, 16);
+    check(st[0] && st[0] < st[1], "compute stamps written", st[0], st[1]);
+    r.fw.stamp_give(base, 0x400);
+}
+
 // Multisampled renders: utile size and sample count, tile buffer blocks, sample size and PPP control in both
 // commands (render.rs:384-403, 625-643, 728, 855, 1142, 1209), read through the driver's layouts
 void test_msaa(Rig& r) {
@@ -1232,6 +1309,7 @@ void run_combo(const Combo& c) {
     test_scratch(r);
     test_query_slots(r);
     test_msaa(r);
+    test_timestamps(r);
     test_stamps(r);
     test_grow_tvb(r);
     test_grow_held(r);

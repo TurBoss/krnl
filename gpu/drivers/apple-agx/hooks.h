@@ -26,6 +26,11 @@ struct Backend {
     bool (*mem_take)(void* ctx, uint64_t bytes, uint64_t& off, uint8_t*& cpu) = nullptr;
     void (*mem_give)(void* ctx, uint64_t off) = nullptr;
     uint64_t (*losses)(void* ctx) = nullptr;
+    // Optional, timer queries with the query memory above: firmware memory (va in the firmware's VM) for the stamps
+    // the firmware writes (PassWords::ts_base, ComputePass::ts_base), and their clock in ns
+    bool (*stamp_take)(void* ctx, uint64_t bytes, uint64_t& va, uint8_t*& cpu) = nullptr;
+    void (*stamp_give)(void* ctx, uint64_t va, uint64_t bytes) = nullptr;
+    uint64_t (*now)(void* ctx) = nullptr;
 };
 
 // Installs the pipe hooks; the platform layer calls it once render submission works

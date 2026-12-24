@@ -2499,11 +2499,24 @@ struct FakeBackend {
     struct Sub {
         enc::PassWords w;
         bool done = false;
+        uint64_t ts = 0; // stamps: render four, compute two (enc ts_base)
+        bool compute = false;
     };
     std::vector<Sub> subs;
     std::map<uint64_t, std::vector<uint8_t>> chunks; // gpu-srv offset -> memory
     uint64_t next_off = 0x10000000, lost = 0;
     int takes = 0, gives = 0;
+    bool stamps = true; // the firmware writes them
+    std::map<uint64_t, std::vector<uint8_t>> fw; // firmware memory: va -> memory
+    uint64_t next_fw = 0xf000000000ull;
+    int fw_takes = 0, fw_gives = 0;
+    uint8_t* fw_at(uint64_t va) {
+        auto it = fw.upper_bound(va);
+        if (it == fw.begin()) return nullptr;
+        --it;
+        return va + 8 <= it->first + it->second.size() ? it->second.data() + (va - it->first) : nullptr;
+    }
+    static uint64_t stamp(size_t sub, uint32_t k) { return 1000000 * (sub + 1) + 1000 * k + 5; }
     static uint64_t count(size_t sub, uint32_t slot) { return 1000 * (sub + 1) + 3 * slot + 1; }
     uint8_t* at(uint64_t va) {
         const uint64_t off = va - kVramVa;
@@ -2523,6 +2536,12 @@ struct FakeBackend {
             uint64_t v;
             std::memcpy(&v, p, 8);
             v += count(i, k);
+            std::memcpy(p, &v, 8);
+        }
+        for (uint32_t k = 0; stamps && s.ts && k < (s.compute ? 2u : 4u); ++k) {
+            uint8_t* p = fw_at(s.ts + 8 * k);
+            if (!p) return check("stamp memory", false);
+            const uint64_t v = stamp(i, k);
             std::memcpy(p, &v, 8);
         }
     }
@@ -3364,6 +3383,12 @@ void t_queries() {
     b.mem_give = [](void*, uint64_t off) { g_be->gives += g_be->chunks.erase(off) ? 1 : 0; };
     b.losses = [](void*) { return g_be->lost; };
     b.submit_compute = [](void*, const enc::ComputePass&, uint64_t& seq) { return seq = g_be->subs.size(), true; }; // as driver.cc
+    b.stamp_take = [](void*, uint64_t bytes, uint64_t& va, uint8_t*& cpu) {
+        va = g_be->next_fw, g_be->next_fw += bytes;
+        return (cpu = (g_be->fw[va] = std::vector<uint8_t>(bytes, 0)).data()) != nullptr;
+    };
+    b.stamp_give = [](void*, uint64_t va, uint64_t) { g_be->fw.erase(va); };
+    b.now = [](void*) { return uint64_t{1}; };
     b.sample_counts = 1 | 2 | 4 | 8;
     g_fx_vram = fx.mock.vram.data();
     fb::FbDev dev{};
@@ -3377,6 +3402,7 @@ void t_queries() {
         check("caps written", write_caps_file(out, fc, [&](abi::PipeFmt f) { return dev.pipe_fmt_caps(&dev, f); }));
     }
     check_eq("samples bits", caps.samples_bits, 64);
+    check_eq("timer bits", caps.timer_bits, 64);
     check_eq("sample counts of the GPU the encoder supports", caps.sample_counts, 1 | 2 | 4);
     constexpr uint32_t kTargets = abi::kPipeFeatTex3d | abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                                   abi::kPipeFeatTexCubeArray | abi::kPipeFeatCubeFaces | abi::kPipeFeatShadow |
@@ -3404,8 +3430,8 @@ void t_queries() {
     };
     auto result = [&](pp::Query* q, bool wait, uint64_t& v) { return dev.pipe_query_result(&dev, q, wait, v); };
     using QT = abi::PipeQueryType;
-    check("unsupported types declined", !dev.pipe_query_create(&dev, QT::kTimeElapsed, 0) &&
-                                            !dev.pipe_query_create(&dev, QT::kSamplesPassed, 1));
+    check("other streams declined", !dev.pipe_query_create(&dev, QT::kTimeElapsed, 1) &&
+                                        !dev.pipe_query_create(&dev, QT::kSamplesPassed, 1));
     pp::Query* q1 = dev.pipe_query_create(&dev, QT::kSamplesPassed, 0);
     pp::Query* q2 = dev.pipe_query_create(&dev, QT::kSamplesPassed, 0);
     // Two queries in one pass, a draw between them uncounted: slots 0 and 1
@@ -3508,7 +3534,229 @@ void t_queries() {
     g_be = nullptr;
 }
 
+// Timer queries: firmware stamps of the submissions in an interval (earliest start to latest end), timestamps
+uint64_t g_now = 0;
+void t_timers() {
+    Fixture fx;
+    FakeBackend be;
+    g_be = &be;
+    Backend b;
+    b.gpu = fx.g;
+    b.submit = [](void*, const enc::Pass&, const enc::PassWords& w, uint64_t& seq) {
+        g_be->subs.push_back({w, false, w.ts_base, false});
+        seq = g_be->subs.size();
+        return true;
+    };
+    b.submit_compute = [](void*, const enc::ComputePass& p, uint64_t& seq) {
+        g_be->subs.push_back({enc::PassWords{}, false, p.ts_base, true});
+        seq = g_be->subs.size();
+        return true;
+    };
+    b.passed = [](void*, uint64_t seq) { return !seq || g_be->subs[seq - 1].done; };
+    b.wait = [](void*, uint64_t seq) {
+        for (uint64_t i = 0; i < seq; ++i) g_be->run(i);
+    };
+    b.cpu = [](void*, uint64_t vram) { return g_fx_vram + vram; };
+    b.mem_take = [](void*, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
+        off = g_be->next_off, g_be->next_off += bytes, ++g_be->takes;
+        cpu = (g_be->chunks[off] = std::vector<uint8_t>(bytes, 0xa5)).data();
+        return true;
+    };
+    b.mem_give = [](void*, uint64_t off) { g_be->gives += g_be->chunks.erase(off) ? 1 : 0; };
+    b.losses = [](void*) { return g_be->lost; };
+    b.stamp_take = [](void*, uint64_t bytes, uint64_t& va, uint8_t*& cpu) {
+        va = g_be->next_fw, g_be->next_fw += bytes, ++g_be->fw_takes;
+        cpu = (g_be->fw[va] = std::vector<uint8_t>(bytes, 0x5a)).data();
+        return true;
+    };
+    b.stamp_give = [](void*, uint64_t va, uint64_t) { g_be->fw_gives += g_be->fw.erase(va) ? 1 : 0; };
+    g_fx_vram = fx.mock.vram.data();
+    using QT = abi::PipeQueryType;
+    fb::FbDev dev{};
+    abi::PipeCaps caps{};
+    check("hooks attach", attach_pipe(dev, b));
+    dev.pipe_caps(&dev, caps);
+    b.now = [](void*) { return g_now; };
+    auto stamp_take = b.stamp_take;
+    b.stamp_take = nullptr;
+    check("hooks attach", attach_pipe(dev, b));
+    dev.pipe_caps(&dev, caps);
+    check("no stamp memory, no timers", !caps.timer_bits && !dev.pipe_timestamp && !dev.pipe_query_create(&dev, QT::kTimestamp, 0));
+    b.stamp_take = stamp_take, b.now = nullptr;
+    check("hooks attach", attach_pipe(dev, b));
+    dev.pipe_caps(&dev, caps);
+    check("no clock, no timers", !caps.timer_bits && !dev.pipe_timestamp && !dev.pipe_query_create(&dev, QT::kTimeElapsed, 0) &&
+                                     !dev.pipe_query_create(&dev, QT::kTimestamp, 0));
+    b.now = [](void*) { return g_now; };
+    check("hooks attach", attach_pipe(dev, b));
+    dev.pipe_caps(&dev, caps);
+    g_now = 777;
+    check_eq("timer bits", caps.timer_bits, 64);
+    check("the clock", dev.pipe_timestamp && dev.pipe_timestamp(&dev) == 777);
+    pp::State& st = *fx.st;
+    pp::Draw d;
+    d.count = 3;
+    auto draw = [&] { check("timed draw", dev.pipe_draw(&dev, st, d)); };
+    auto result = [&](pp::Query* q, bool wait, uint64_t& v) { return dev.pipe_query_result(&dev, q, wait, v); };
+    draw();
+    pp::Query* t = dev.pipe_query_create(&dev, QT::kTimeElapsed, 0);
+    pp::Query* t2 = dev.pipe_query_create(&dev, QT::kTimeElapsed, 0);
+    check("time query", t && t2);
+    // The draw before the begin is submitted on its own, two passes in the interval
+    check("begin", dev.pipe_query_begin(&dev, t));
+    check("one interval open", !dev.pipe_query_begin(&dev, t2));
+    check_eq("work before the begin submitted", be.subs.size(), 1);
+    draw(), draw();
+    dev.hw_flush(&dev);
+    draw();
+    check("end", dev.pipe_query_end(&dev, t));
+    check_eq("passes", be.subs.size(), 3);
+    check("stamped in firmware memory", be.fw_at(be.subs[0].ts) && be.fw_at(be.subs[1].ts) && be.fw_at(be.subs[2].ts) &&
+                                            be.subs[1].ts != be.subs[2].ts);
+    uint64_t v = 0;
+    check("pending", result(t, false, v) == fb::QueryState::kPending);
+    be.run(0), be.run(1);
+    check("pending until the last pass", result(t, false, v) == fb::QueryState::kPending);
+    be.run(2);
+    check("ready", result(t, false, v) == fb::QueryState::kReady);
+    check_eq("first start to last end", v, FakeBackend::stamp(2, 3) - FakeBackend::stamp(1, 0));
+    uint64_t total = v;
+    // A second interval with a dispatch adds its compute stamps
+    sh::Module cm;
+    cm.stage = sh::Stage::kCompute;
+    cm.local_size[0] = cm.local_size[1] = cm.local_size[2] = 1;
+    cm.sbuf(0, true);
+    sh::Dst one;
+    one.mask = 0x1;
+    cm.emit(Op::kStG, one, sh::msrc(cm.imm_u(0, 0, 0, 0)), sh::msrc(cm.imm_u(0, 0, 0, 0))).unit = 0;
+    enc::Shader* cs = enc::shader_create(cm);
+    st.cs = reinterpret_cast<pp::Shader*>(cs), st.cs_ir = &cm;
+    st.sbuf[0] = {0x7f000, 64};
+    pp::Dispatch dp;
+    dp.groups[0] = dp.groups[1] = dp.groups[2] = 1;
+    check("begin 2", dev.pipe_query_begin(&dev, t));
+    check("dispatch", dev.pipe_dispatch(&dev, st, dp));
+    check("end 2", dev.pipe_query_end(&dev, t));
+    check("compute submitted", be.subs.size() == 4 && be.subs[3].compute && be.subs[3].ts);
+    check("waited", result(t, true, v) == fb::QueryState::kReady);
+    total += FakeBackend::stamp(3, 1) - FakeBackend::stamp(3, 0);
+    check_eq("intervals add", v, total);
+    // No work in the interval: nothing added; stamps the firmware did not write are not counted
+    check("empty interval", dev.pipe_query_begin(&dev, t) && dev.pipe_query_end(&dev, t) &&
+                                result(t, false, v) == fb::QueryState::kReady && v == total);
+    be.stamps = false;
+    check("begin unstamped", dev.pipe_query_begin(&dev, t));
+    draw();
+    check("end unstamped", dev.pipe_query_end(&dev, t));
+    check("unstamped", result(t, true, v) == fb::QueryState::kReady && v == total);
+    be.stamps = true;
+    // One pass of two without stamps (stale memory): only the other counts
+    check("begin half", dev.pipe_query_begin(&dev, t));
+    draw();
+    dev.hw_flush(&dev);
+    draw();
+    check("end half", dev.pipe_query_end(&dev, t));
+    const size_t h = be.subs.size() - 2;
+    be.stamps = false, be.run(h), be.stamps = true;
+    check("half stamped", result(t, true, v) == fb::QueryState::kReady);
+    total += FakeBackend::stamp(h + 1, 3) - FakeBackend::stamp(h + 1, 0);
+    check_eq("the stamped pass", v, total);
+    // A samples query in the interval: slots in gpu-srv memory, stamps in firmware memory
+    pp::Query* sq = dev.pipe_query_create(&dev, QT::kSamplesPassed, 0);
+    check("timed samples", dev.pipe_query_begin(&dev, t) && dev.pipe_query_begin(&dev, sq));
+    st.count_samples = true;
+    draw();
+    st.count_samples = false;
+    check("timed samples end", dev.pipe_query_end(&dev, sq) && dev.pipe_query_end(&dev, t));
+    check("samples ready", result(sq, true, v) == fb::QueryState::kReady && v == FakeBackend::count(be.subs.size() - 1, 0));
+    check("timed samples ready", result(t, true, v) == fb::QueryState::kReady);
+    total += FakeBackend::stamp(be.subs.size() - 1, 3) - FakeBackend::stamp(be.subs.size() - 1, 0);
+    check_eq("timed samples value", v, total);
+    dev.pipe_query_destroy(&dev, sq);
+    // Many intervals: the stamp memory is reused (64 granules in a chunk)
+    for (int i = 0; i < 100; ++i) {
+        check("loop begin", dev.pipe_query_begin(&dev, t));
+        draw();
+        check("loop end", dev.pipe_query_end(&dev, t));
+        check("loop result", result(t, true, v) == fb::QueryState::kReady);
+        total += FakeBackend::stamp(be.subs.size() - 1, 3) - FakeBackend::stamp(be.subs.size() - 1, 0);
+    }
+    check_eq("loop value", v, total);
+    check_eq("one chunk of stamp memory for many passes", be.fw_takes, 1);
+    // Two intervals before the result
+    const size_t s0 = be.subs.size();
+    for (int i = 0; i < 2; ++i) {
+        check("begin n", dev.pipe_query_begin(&dev, t));
+        draw();
+        check("end n", dev.pipe_query_end(&dev, t));
+    }
+    check("two intervals", result(t, true, v) == fb::QueryState::kReady);
+    total += FakeBackend::stamp(s0, 3) - FakeBackend::stamp(s0, 0) + FakeBackend::stamp(s0 + 1, 3) - FakeBackend::stamp(s0 + 1, 0);
+    check_eq("two intervals add", v, total);
+    // Timestamps: the end stamp of the last pass, the clock when there is none or it passed unstamped
+    pp::Query* ts = dev.pipe_query_create(&dev, QT::kTimestamp, 0);
+    draw();
+    check("timestamp", ts && dev.pipe_query_begin(&dev, ts) && dev.pipe_query_end(&dev, ts));
+    const size_t last = be.subs.size() - 1;
+    check("timestamp pending", result(ts, false, v) == fb::QueryState::kPending);
+    be.run(last);
+    check("timestamp ready", result(ts, false, v) == fb::QueryState::kReady);
+    check_eq("end stamp of the pass", v, FakeBackend::stamp(last, 3));
+    // two passes queued: the last one's end
+    draw();
+    dev.hw_flush(&dev);
+    draw();
+    check("timestamp of two", dev.pipe_query_begin(&dev, ts) && dev.pipe_query_end(&dev, ts));
+    check("timestamp of two ready", result(ts, true, v) == fb::QueryState::kReady);
+    check_eq("end stamp of the last pass", v, FakeBackend::stamp(be.subs.size() - 1, 3));
+    g_now = 123456789;
+    check("idle timestamp", dev.pipe_query_begin(&dev, ts) && dev.pipe_query_end(&dev, ts));
+    g_now = 5;
+    check("idle timestamp ready", result(ts, false, v) == fb::QueryState::kReady && v == 123456789);
+    dev.pipe_query_destroy(&dev, ts);
+    dev.pipe_query_destroy(&dev, t2);
+    dev.pipe_query_destroy(&dev, t);
+    // Without timer queries, an unstamped pass still queued: the clock once it passed
+    draw();
+    dev.hw_flush(&dev);
+    check_eq("unstamped once no timer query is left", be.subs.back().ts, 0);
+    ts = dev.pipe_query_create(&dev, QT::kTimestamp, 0);
+    check("late timestamp", dev.pipe_query_begin(&dev, ts) && dev.pipe_query_end(&dev, ts));
+    g_now = 999;
+    check("late timestamp pending", result(ts, false, v) == fb::QueryState::kPending);
+    g_now = 1001;
+    check("late timestamp waits", result(ts, true, v) == fb::QueryState::kReady && v == 1001 && be.subs.back().done);
+    // A reset loses them
+    t = dev.pipe_query_create(&dev, QT::kTimeElapsed, 0);
+    check("lost begin", dev.pipe_query_begin(&dev, t));
+    draw();
+    check("lost end", dev.pipe_query_end(&dev, t));
+    ++be.lost;
+    check("lost", result(t, true, v) == fb::QueryState::kLost);
+    dev.pipe_query_destroy(&dev, t);
+    // after the reset a new query works; one destroyed while its pass is queued is left out
+    t = dev.pipe_query_create(&dev, QT::kTimeElapsed, 0);
+    t2 = dev.pipe_query_create(&dev, QT::kTimeElapsed, 0);
+    check("destroyed begin", dev.pipe_query_begin(&dev, t2));
+    draw();
+    check("destroyed end", dev.pipe_query_end(&dev, t2));
+    dev.pipe_query_destroy(&dev, t2);
+    check("after reset", dev.pipe_query_begin(&dev, t));
+    draw();
+    check("after reset end", dev.pipe_query_end(&dev, t));
+    check("after reset ready", result(t, true, v) == fb::QueryState::kReady);
+    check_eq("after reset value", v, FakeBackend::stamp(be.subs.size() - 1, 3) - FakeBackend::stamp(be.subs.size() - 1, 0));
+    dev.pipe_query_destroy(&dev, t);
+    dev.pipe_query_destroy(&dev, ts);
+    check_eq("one chunk of stamp memory", be.fw_takes, 1);
+    check_eq("one chunk of slot memory", be.takes, 1);
+    st.cs = nullptr, st.cs_ir = nullptr;
+    enc::shader_destroy(fx.g, cs);
+    g_be = nullptr;
+}
+
 int main() {
+    t_timers();
     t_queries();
     t_compressed();
     t_so_order();

@@ -68,7 +68,10 @@ drops, a type test of a mutant that does not compile, and the target test of a u
 t_restart_index: run search and assembly in `cg.cc` 10/10, runs, key and restart index in `encode.cc` 10/11, write
 tracking in `hooks.cc` 10/11; equivalent: runs without primitives left in the table, which the search skips, and
 dropping passed write records, which only bounds the list); geometry shaders 34/34 (`gs_test`: the lowering in `gs.cc` 25/25, `encode_test`
-t_gs_hooks: the steps, draw, bindings and memory in `hooks.cc` 9/9).
+t_gs_hooks: the steps, draw, bindings and memory in `hooks.cc` 9/9); timer queries 48/49 (`fw_iface_test`
+test_timestamps: the operations, user pointers and sizes in `submit.cc` 16/16, decoded with m1n1's TimestampCmd;
+`encode_test` t_timers: intervals, timestamps, memory and lifetime in `hooks.cc` 32/33; equivalent: the latest
+end as a maximum, as submissions complete in order; an unreachable guard removed).
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -366,7 +369,7 @@ The caps as libGL sees them: `tests/host/run_tests.sh agx_caps` (with `gl_glsl_t
 `AGX_CAPS_OUT=<file> gpu/drivers/apple-agx/test/run_encode.sh` and checks the GL version and extensions with
 `gl_glsl_test caps`.
 On 2026-12-24, with stream output, it reports GL 3.0 with GLSL 1.30 and GL_EXT_transform_feedback; with buffer
-textures GL 3.1 with GLSL 1.40.
+textures GL 3.1 with GLSL 1.40; with timer queries also GL_ARB_timer_query.
 
 - GL 3.0: reached with transform feedback (Draw encoder, stream output). Conditional rendering
   (NV_conditional_render) is offered with the occlusion queries: libGL waits for the result in the WAIT modes and
@@ -377,18 +380,21 @@ textures GL 3.1 with GLSL 1.40.
   64 varying components, 16 texture units per stage), instancing, copy buffer and snorm formats; primitive restart
   also with transform feedback and primitive queries (Shader ABI).
 - GL 3.2: geometry shaders (design above), layered targets and layer outputs.
-- GL 3.3: GPU timer queries (gpu-srv reports its CPU clock; no timer query in the hooks). The firmware stamps allow
-  them: every vertex, fragment and compute command has `timestamp_pointers` (start and end addresses) that
-  `submit.cc` already points at a `RenderTimestamps` block per pass, and a second `user_timestamp_pointers` pair.
-  A query would record the passes between its begin and end and take the earliest start and latest end once they
-  passed, as asahi (agx_query.c:410-418, agx_batch.c:1063-1069). The firmware writes the stamps only where the
-  microsequence has `Timestamp` ops (microseq.rs:153, `fwstructs.h` `Timestamp`, unused so far): drm/asahi adds
-  one after StartFragment and one after the fragment WaitForIdle when user timestamps are requested
-  (queue_render.rs:514-551), so the pointers alone yield nothing. The rate: drm/asahi reports
-  `command_timestamp_frequency_hz` 1 GHz, "User timestamps always in nanoseconds" (file.rs:332), and converts
-  CNTPCT at `base_clock_hz` 24 MHz (hw/t8103.rs:15, hw/t602x.rs:55) to ns for its CPU-side clock
-  (file.rs:1108-1130); krnl lets EL0 read cntvct_el0, so `pipe_timestamp` can be that counter in ns. UNVERIFIED:
-  the ns unit and the shared time base of firmware and CPU stamps.
+- GL 3.3: timer queries are in (GL_ARB_timer_query, `timer_bits` 64); GL 3.3 itself waits for 3.2. While a
+  kTimeElapsed or kTimestamp query exists, every render and compute command carries `Timestamp` operations
+  (microseq.rs:117-123, 153-170): after the start and after the wait for idle in the vertex, fragment and compute
+  microsequences (queue/render.rs:1025-1061, 514-551; queue/compute.rs:153-190), with the command's
+  `user_timestamp_pointers` at 32 bytes of the hooks (vertex start and end, fragment start and end; compute start
+  and end). The firmware writes user stamps in its own VM (drm/asahi maps them with KernelMapping, fw/job.rs:146-159),
+  so the stamps come from `Firmware::stamp_take` (shared firmware heap), not from gpu-srv memory. An interval
+  submits the open work at its begin and end, so a pass is either in it or not, and adds the earliest start to the
+  latest end of its submissions (asahi takes the batch span as well, agx_query.c:410-418); intervals since the
+  query's creation add up. A kTimestamp is the end stamp of the last submission, or the clock if there is none or
+  it passed; a submission queued before the first timer query has no stamps, then the result is the clock once it
+  passed (late by the polling). The clock (`pipe_timestamp`) is cntvct_el0 in ns at cntfrq_el0, as drm/asahi
+  converts CNTPCT (file.rs:1108-1130); drm/asahi reports user stamps in ns (`command_timestamp_frequency_hz` 1 GHz,
+  file.rs:332). UNVERIFIED: the ns unit, the time base shared with cntvct_el0 (CNTVOFF 0), and that the firmware
+  writes through `user_timestamp_pointers` without other setup.
 - GL 4.0: sample shading and interpolation ops, tessellation, doubles; `max_gather_comps` (Tg4 is compiled; libGL
   needs the integer claim for gathers, so it is set with that).
 - Declined draws that a 2.1 context can reach: line stipple and smooth lines (see Draw encoder), smooth points
@@ -537,7 +543,8 @@ against a fake firmware written from m1n1's layouts, which walks the UAT itself 
 boot messages and Initialize tag, TTB slots, InitData UAT level info, HwDataB io mappings and the G14X SRAM
 window, buffer manager control at both addresses; every `PassWords` field in its firmware field by m1n1 name (the
 register lists on G14X), attachments resolving to video memory, the zeroed occlusion slots, microsequences
-(start, wait, finalize with the branch back, end); compute encoder and end address; pass, code, video memory and
+(start, wait, finalize with the branch back, end), with `ts_base` the `Timestamp` operations around the wait,
+whose user stamps the fake firmware writes into the firmware VM; compute encoder and end address; pass, code, video memory and
 system memory resolving to their pages; barriers, stamp steps of 0x100, `passed`/`wait` and
 `pending_submissions`; GrowTVB ack and the new blocks, also for a held frame served by `service()` alone; spilling renders and compute: helper fields or registers,
 the helper program in the code heap; 2- and 4-sample renders (utile configuration, tile buffer blocks, sample
@@ -588,8 +595,15 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
    restart, arb_transform_feedback2 draw-auto after an indexed restart draw, glsuite restart counts on strips, fans
    and loops; indices written by a compute shader or a capture just before must be waited for (stale counts show
    an ordering fault). Check the VDM restart index with an 8- and 16-bit index buffer and index 0xffffffff.
-11. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
-12. Without the options the firmware is not touched and gpu-srv renders in software.
+11. Geometry shaders once claimed (not before adjacency and layered targets): the compute step's stores and the
+   strip draw against the software path (piglit glsl-1.50 geometry tests, emit and end-primitive counts beyond
+   max_vertices, invocations); stale vertices from a previous draw show the region reuse is wrong.
+12. Timer queries: piglit arb_timer_query (timestamp-get, time-elapsed, query-lifetime) and
+   ext_timer_query time-elapsed; nonzero increasing stamps in the 32 bytes of a pass mean the firmware writes the
+   user pointers; a GL_TIMESTAMP query compared with glGetInteger64v(GL_TIMESTAMP) checks the shared time base
+   (an offset or a factor of 24e6/1e9 shows the unit or CNTVOFF is wrong).
+13. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
+14. Without the options the firmware is not touched and gpu-srv renders in software.
 
 ### Firmware UNVERIFIED (nothing here has run on hardware)
 
@@ -611,6 +625,9 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
   `submit`/`passed`/`wait` or within 50 ms by `hw_rest` polling. That the firmware sends a mailbox message for every
   event it posts (gpu.rs:363-378) and that the line drops once the AP drains the mailbox.
 - The 127-job limit counted over all queues (Asahi counts per queue; ours is stricter).
+- `Timestamp` operations: the start flag in bit 31, `update_ts` at the command's own pointer, `unk_ts` at the
+  render commands' `unk_ts` and the compute command's `context_store_req` from 13.0b4 (as drm/asahi), uuid 0; the
+  user stamps in the shared firmware heap.
 - Spilling: `helper_program` as the offset from `usc_base` (Mesa passes the low 32 bits of the address; equal
   here), `helper_cfg` 0, one buffer per stage shared by the vertex work of one render and the fragment work of the
   previous, 128 SIMD groups per core, block alignment to the block size (Mesa's; the words need only 2^(9 + log4)).

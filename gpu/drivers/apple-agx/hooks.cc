@@ -19,10 +19,17 @@ namespace sh = gpu::shader;
 // Occlusion queries: the encoder numbers visibility slots per pass (pass_query_boundary); each submitted pass gets
 // its zeroed slots in query memory, summed into the queries that counted there once the pass passed. Mesa keeps one
 // slot per query that the hardware adds to across passes instead (agx_query.c).
+// Interval of a kTimeElapsed query: earliest start and latest end stamp of the submissions in it
+struct Span {
+    uint64_t lo = ~0ull, hi = 0;
+    uint32_t refs = 0; // submissions not collected yet
+    bool open = true;
+};
 struct QueryObj {
     abi::PipeQueryType type;
+    gpu::Vec<Span> spans;
     uint64_t total = 0;
-    bool open = false, failed = false, fence_flush = false;
+    bool open = false, failed = false, fence_flush = false, timer = false;
     uint32_t start = 0;  // first slot of the open pass still to count
     uint32_t refs = 0;   // slot ranges not summed yet
     uint64_t losses = 0; // Backend::losses when the oldest unsummed range began
@@ -36,12 +43,25 @@ struct OqChunk {
     uint64_t off = 0, va = 0, bytes = 0;
     uint8_t* cpu = nullptr;
     gpu::RangeHeap free;
+    bool fw = false; // firmware memory (Backend::stamp_take)
 };
+// Stamps of a submission for a span of q, or with kEndStamp its end for a kTimestamp query
+struct TimeSeg {
+    QueryObj* q;
+    uint32_t span;
+};
+constexpr uint32_t kEndStamp = ~0u;
+// Query memory of a submission: occlusion slots, and firmware stamps (four, two for compute: enc ts_base)
 struct PassRec {
     uint64_t seq = 0, va = 0, bytes = 0;
     uint8_t* cpu = nullptr;
     OqChunk* chunk = nullptr;
     gpu::Vec<Seg> segs;
+    uint64_t ts_va = 0;
+    uint8_t* ts = nullptr;
+    OqChunk* ts_chunk = nullptr;
+    bool compute = false;
+    gpu::Vec<TimeSeg> times;
 };
 
 // GPU writes not known to have passed, for CPU reads of buffers the GPU may write (restart indices); seq 0: in the
@@ -73,6 +93,8 @@ struct PipeState {
     QueryObj* active = nullptr; // the open kSamplesPassed query
     QueryObj* prims[2] = {};    // the open kPrimsGenerated and kPrimsWritten queries
     gpu::Vec<Seg> open_segs;    // its ranges in the open pass, from queries ended there
+    QueryObj* timer = nullptr;  // the open kTimeElapsed query
+    uint32_t timers = 0;        // timer queries: submissions carry stamps while there are any
     gpu::Vec<PassRec*> recs;
     gpu::Vec<OqChunk*> chunks;
     enc::BlitProgs* blit_progs = nullptr; // programs of the blits drawn (enc::pass_blit_draws), for the backend's life
@@ -143,46 +165,96 @@ void note_stage_writes(const pp::State& st, const sh::Module* m, uint32_t stage)
     }
 }
 
-bool flush_compute() {
-    PipeState& p = *g_pipe;
-    if (!p.cpass.dispatches) return true;
-    uint64_t seq = 0;
-    const bool ok = p.b.submit_compute(p.b.gpu.ctx, p.cpass, seq);
-    p.cpass = enc::ComputePass{};
-    if (ok) p.seq = seq, writes_submitted(seq);
-    return ok;
-}
-
+bool timer_type(abi::PipeQueryType t) { return t == abi::PipeQueryType::kTimeElapsed || t == abi::PipeQueryType::kTimestamp; }
+bool timers_ok() { return g_pipe->b.now && g_pipe->b.stamp_take && g_pipe->b.stamp_give; }
 uint64_t losses() { return g_pipe->b.losses ? g_pipe->b.losses(g_pipe->b.gpu.ctx) : 0; }
 
-// Slots of one pass: 256-byte granules of chunks taken as needed
-bool oq_take(PassRec& r, uint32_t slots) {
+// 256-byte granules of chunks taken as needed: gpu-srv memory, or with fw firmware memory for stamps
+bool chunk_take(bool fw, uint64_t bytes, uint64_t& va, uint8_t*& cpu, OqChunk*& chunk) {
     PipeState& p = *g_pipe;
-    r.bytes = (uint64_t{slots} * 8 + 255) & ~uint64_t{255};
     for (OqChunk* c : p.chunks)
-        if ((r.va = c->free.alloc(r.bytes, 256))) {
-            r.chunk = c, r.cpu = c->cpu + (r.va - c->va);
+        if (c->fw == fw && (va = c->free.alloc(bytes, 256))) {
+            chunk = c, cpu = c->cpu + (va - c->va);
             return true;
         }
     auto* c = usr::make<OqChunk>();
     if (!c) return false;
-    c->bytes = r.bytes > 0x10000 ? (r.bytes + 0x3fff) & ~uint64_t{0x3fff} : 0x10000;
-    if (!p.b.mem_take(p.b.gpu.ctx, c->bytes, c->off, c->cpu) || !(c->va = p.b.gpu.va(p.b.gpu.ctx, c->off)) ||
-        !c->free.init(c->va, c->bytes) || !p.chunks.push(c)) {
-        if (c->cpu) p.b.mem_give(p.b.gpu.ctx, c->off);
+    c->fw = fw;
+    c->bytes = bytes > 0x10000 ? (bytes + 0x3fff) & ~uint64_t{0x3fff} : fw ? 0x4000 : 0x10000;
+    const bool ok = fw ? p.b.stamp_take(p.b.gpu.ctx, c->bytes, c->va, c->cpu)
+                       : p.b.mem_take(p.b.gpu.ctx, c->bytes, c->off, c->cpu) && (c->va = p.b.gpu.va(p.b.gpu.ctx, c->off));
+    if (!ok || !c->free.init(c->va, c->bytes) || !p.chunks.push(c)) {
+        if (c->cpu && fw) p.b.stamp_give(p.b.gpu.ctx, c->va, c->bytes);
+        else if (c->cpu) p.b.mem_give(p.b.gpu.ctx, c->off);
         c->free.reset();
         usr::destroy(c);
         return false;
     }
-    r.va = c->free.alloc(r.bytes, 256);
-    r.chunk = c, r.cpu = c->cpu + (r.va - c->va);
-    return r.va != 0;
+    va = c->free.alloc(bytes, 256);
+    chunk = c, cpu = c->cpu + (va - c->va);
+    return va != 0;
 }
 
 void rec_free(PassRec* r) {
     if (r->chunk) r->chunk->free.release(r->va, r->bytes);
+    if (r->ts_chunk) r->ts_chunk->free.release(r->ts_va, 256);
     r->segs.reset();
+    r->times.reset();
     usr::destroy(r);
+}
+
+// Zeroed query memory for slots and, with stamps, the firmware stamps; nullptr when out of memory
+PassRec* rec_make(uint32_t slots, bool stamps, bool compute) {
+    PassRec* r = usr::make<PassRec>();
+    if (!r) return nullptr;
+    r->bytes = (uint64_t{slots} * 8 + 255) & ~uint64_t{255};
+    if ((slots && !chunk_take(false, r->bytes, r->va, r->cpu, r->chunk)) ||
+        (stamps && !chunk_take(true, 256, r->ts_va, r->ts, r->ts_chunk))) {
+        rec_free(r);
+        return nullptr;
+    }
+    if (slots) __builtin_memset(r->cpu, 0, slots * 8u);
+    if (stamps) __builtin_memset(r->ts, 0, 32), r->compute = compute;
+    return r;
+}
+
+// The open kTimeElapsed query spans the submission of r
+void time_seg(PassRec& r) {
+    QueryObj* t = g_pipe->timer;
+    if (!t) return;
+    if (!r.times.push(TimeSeg{t, static_cast<uint32_t>(t->spans.size() - 1)})) t->failed = true;
+    else ++t->spans[t->spans.size() - 1].refs;
+}
+
+// The queries of a record never collected
+void drop_times(PassRec& r) {
+    for (const TimeSeg& t : r.times) {
+        if (!t.q) continue;
+        if (t.span == kEndStamp) --t.q->refs;
+        else --t.q->spans[t.span].refs;
+        t.q->failed = true;
+    }
+    r.times.clear();
+}
+
+// Earliest start and latest end of r into its spans; without both stamps r adds nothing
+void collect_times(const PassRec& r) {
+    if (!r.ts) return;
+    const volatile uint64_t* ts = reinterpret_cast<const volatile uint64_t*>(r.ts);
+    const uint64_t start = ts[0], end = r.compute ? ts[1] : ts[3];
+    for (const TimeSeg& t : r.times) {
+        if (!t.q) continue;
+        if (t.span == kEndStamp) {
+            --t.q->refs, t.q->total = end;
+            if (!end) t.q->failed = true;
+            continue;
+        }
+        Span& s = t.q->spans[t.span];
+        --s.refs;
+        if (!start || !end) continue;
+        if (start < s.lo) s.lo = start;
+        if (end > s.hi) s.hi = end;
+    }
 }
 
 // Sums the slots of passed passes into their queries
@@ -201,6 +273,7 @@ void oq_collect() {
             for (uint32_t k = s.first; k < s.last; ++k) s.q->total += slot[k];
             --s.q->refs;
         }
+        collect_times(*r);
         rec_free(r);
     }
     p.recs.resize(keep);
@@ -221,17 +294,19 @@ bool submit_pass(enc::Pass& pass, bool counted) {
     }
     if (a) a->start = 0;
     PassRec* r = nullptr;
-    if (w.oq_slots && p.b.mem_take) {
-        r = usr::make<PassRec>();
-        if (!r || !oq_take(*r, w.oq_slots)) {
-            if (r) rec_free(r);
+    const bool stamps = p.timers != 0;
+    const uint32_t slots = p.b.mem_take ? w.oq_slots : 0;
+    if (slots || stamps) {
+        r = rec_make(slots, stamps, false);
+        if (!r && slots) {
             for (const Seg& s : p.open_segs)
                 if (s.q) --s.q->refs, s.q->failed = true;
             p.open_segs.clear();
             return false;
         }
-        __builtin_memset(r->cpu, 0, w.oq_slots * 8u);
-        w.oq_base = r->va;
+        if (!r && p.timer) p.timer->failed = true;
+        if (r && slots) w.oq_base = r->va;
+        if (r && stamps) w.ts_base = r->ts_va;
     }
     const bool ok = p.b.submit(p.b.gpu.ctx, pass, w, seq);
     if (ok) p.seq = seq, writes_submitted(seq);
@@ -239,12 +314,32 @@ bool submit_pass(enc::Pass& pass, bool counted) {
         r->seq = seq;
         for (const Seg& s : p.open_segs)
             if (s.q && !r->segs.push(s)) --s.q->refs, s.q->failed = true;
+        time_seg(*r);
         if (!ok || !p.recs.push(r)) {
             for (const Seg& s : r->segs) --s.q->refs, s.q->failed = true;
+            drop_times(*r);
             rec_free(r);
         }
     }
     p.open_segs.clear();
+    return ok;
+}
+
+bool flush_compute() {
+    PipeState& p = *g_pipe;
+    if (!p.cpass.dispatches) return true;
+    PassRec* r = p.timers ? rec_make(0, true, true) : nullptr;
+    if (p.timers && !r && p.timer) p.timer->failed = true;
+    if (r) p.cpass.ts_base = r->ts_va;
+    uint64_t seq = 0;
+    const bool ok = p.b.submit_compute(p.b.gpu.ctx, p.cpass, seq);
+    p.cpass = enc::ComputePass{};
+    if (ok) p.seq = seq, writes_submitted(seq);
+    if (r) {
+        r->seq = seq;
+        time_seg(*r);
+        if (!ok || !p.recs.push(r)) drop_times(*r), rec_free(r);
+    }
     return ok;
 }
 
@@ -327,6 +422,7 @@ void caps(FbDev*, abi::PipeCaps& c) {
     // The encoder resolves and places samples for 2 and 4 at the standard positions (agx_state.c:3258)
     c.sample_counts = g_pipe->b.sample_counts & (1u | 2u | 4u);
     c.samples_bits = g_pipe->b.mem_take ? 64 : 0; // 64-bit slots (mesa/main/queryobj.c:1333)
+    c.timer_bits = g_pipe->b.mem_take && timers_ok() ? 64 : 0;
     c.max_aniso = 16;
     // Storage buffers and images in both graphics stages through device loads, stores and atomics, texture_load
     // and image_write
@@ -636,13 +732,18 @@ QueryObj** prims_slot(const QueryObj& o) {
     return o.type == QT::kPrimsGenerated ? &g_pipe->prims[0] : o.type == QT::kPrimsWritten ? &g_pipe->prims[1] : nullptr;
 }
 
+uint64_t now() { return g_pipe->b.now(g_pipe->b.gpu.ctx); }
+
 pp::Query* query_create(FbDev*, abi::PipeQueryType type, uint32_t stream) {
     using QT = abi::PipeQueryType;
-    if (stream || (type != QT::kSamplesPassed && type != QT::kFence && type != QT::kPrimsGenerated && type != QT::kPrimsWritten))
+    const bool timer = timer_type(type) && timers_ok();
+    if (stream || (type != QT::kSamplesPassed && type != QT::kFence && type != QT::kPrimsGenerated &&
+                   type != QT::kPrimsWritten && !timer))
         return nullptr;
     QueryObj* o = usr::make<QueryObj>();
     if (!o) return nullptr;
     o->type = type;
+    if (timer) ++g_pipe->timers, o->timer = true;
     return reinterpret_cast<pp::Query*>(o);
 }
 
@@ -653,6 +754,13 @@ bool query_begin(FbDev*, pp::Query* q) {
     if (QueryObj** pq = prims_slot(o)) {
         if (*pq) return false;
         o.open = true, *pq = &o;
+        return true;
+    }
+    if (o.type == abi::PipeQueryType::kTimeElapsed) {
+        // work before the begin is not timed
+        if (p.timer || !flush() || !o.spans.push(Span{})) return false;
+        if (o.spans.size() == 1 && !o.refs) o.losses = losses();
+        o.open = true, p.timer = &o;
         return true;
     }
     o.open = true;
@@ -677,6 +785,26 @@ bool query_end(FbDev*, pp::Query* q) {
         o.fence = p.seq, o.losses = losses();
         return true;
     }
+    if (o.type == abi::PipeQueryType::kTimeElapsed) {
+        if (!flush()) o.failed = true;
+        p.timer = nullptr, o.spans[o.spans.size() - 1].open = false;
+        return true;
+    }
+    if (o.type == abi::PipeQueryType::kTimestamp) {
+        // the end stamp of the last submission, the clock when it passed or there is none
+        if (!flush()) return o.failed = true, false;
+        if (!o.refs) o.losses = losses();
+        o.fence = 0;
+        for (PassRec* r : p.recs)
+            if (r->seq == p.seq && r->ts) {
+                if (!r->times.push(TimeSeg{&o, kEndStamp})) return o.failed = true, false;
+                ++o.refs;
+                return true;
+            }
+        if (p.seq && !p.b.passed(p.b.gpu.ctx, p.seq)) o.fence = p.seq;
+        else o.total = now();
+        return true;
+    }
     p.active = nullptr;
     const uint32_t e = p.open ? enc::pass_query_boundary(p.pass) : 0;
     if (e > o.start) {
@@ -694,19 +822,34 @@ void query_destroy(FbDev* self, pp::Query* q) {
     if (o->open) query_end(self, q);
     for (Seg& s : p.open_segs)
         if (s.q == o) s.q = nullptr;
-    for (PassRec* r : p.recs)
+    for (PassRec* r : p.recs) {
         for (Seg& s : r->segs)
             if (s.q == o) s.q = nullptr;
+        for (TimeSeg& t : r->times)
+            if (t.q == o) t.q = nullptr;
+    }
+    if (o->timer) --p.timers;
+    o->spans.reset();
     usr::destroy(o);
 }
 
 // The last pass with slots of o; 0 when none is left
 uint64_t last_seq(const QueryObj& o) {
     uint64_t seq = 0;
-    for (const PassRec* r : g_pipe->recs)
+    for (const PassRec* r : g_pipe->recs) {
         for (const Seg& s : r->segs)
             if (s.q == &o && r->seq > seq) seq = r->seq;
+        for (const TimeSeg& t : r->times)
+            if (t.q == &o && r->seq > seq) seq = r->seq;
+    }
     return seq;
+}
+
+// Submissions of o not collected yet
+uint32_t pending(const QueryObj& o) {
+    uint32_t n = o.refs;
+    for (const Span& s : o.spans) n += s.refs;
+    return n;
 }
 
 QueryState query_result(FbDev*, pp::Query* q, bool wait, uint64_t& value) {
@@ -735,15 +878,46 @@ QueryState query_result(FbDev*, pp::Query* q, bool wait, uint64_t& value) {
             break;
         }
     oq_collect();
-    if (o.refs) {
+    if (pending(o)) {
         if (!wait) return QueryState::kPending;
         if (const uint64_t seq = last_seq(o)) p.b.wait(p.b.gpu.ctx, seq);
         oq_collect();
-        if (o.refs) return QueryState::kLost;
+        if (pending(o)) return QueryState::kLost;
+    }
+    if (o.type == abi::PipeQueryType::kTimestamp && o.fence) {
+        if (!p.b.passed(p.b.gpu.ctx, o.fence)) {
+            if (!wait) return QueryState::kPending;
+            p.b.wait(p.b.gpu.ctx, o.fence);
+        }
+        o.fence = 0, o.total = now();
     }
     if (o.failed || losses() != o.losses) return QueryState::kLost;
-    value = o.total;
+    // closed intervals add, an open one is left for later
+    uint64_t closed = 0;
+    bool open = false;
+    for (const Span& s : o.spans) {
+        if (s.open) open = true;
+        else if (s.hi > s.lo) closed += s.hi - s.lo;
+    }
+    if (!open) o.total += closed, o.spans.clear(), closed = 0;
+    value = o.total + closed;
     return QueryState::kReady;
+}
+
+// Another backend: the memory of the previous one is gone, and the queries counting there are lost
+void drop_backend_memory() {
+    PipeState& p = *g_pipe;
+    for (PassRec* r : p.recs) {
+        for (const Seg& s : r->segs)
+            if (s.q) --s.q->refs, s.q->failed = true;
+        drop_times(*r);
+        r->chunk = r->ts_chunk = nullptr;
+        rec_free(r);
+    }
+    p.recs.clear();
+    for (OqChunk* c : p.chunks) c->free.reset(), usr::destroy(c);
+    p.chunks.clear();
+    p.gives.clear();
 }
 
 } // namespace
@@ -758,6 +932,7 @@ bool attach_pipe(FbDev& dev, const Backend& b) {
     // the blit programs live in the previous backend's code memory
     if (g_pipe->blit_progs && g_pipe->b.gpu.ctx != b.gpu.ctx)
         enc::blit_progs_destroy(g_pipe->b.gpu, g_pipe->blit_progs), g_pipe->blit_progs = nullptr;
+    if (g_pipe->b.gpu.ctx != b.gpu.ctx || g_pipe->b.mem_take != b.mem_take) drop_backend_memory();
     g_pipe->b = b;
     dev.pipe_caps = caps, dev.pipe_fmt_caps = fmt_caps;
     dev.pipe_shader_create = shader_create, dev.pipe_shader_destroy = shader_destroy;
@@ -778,6 +953,8 @@ bool attach_pipe(FbDev& dev, const Backend& b) {
     if (b.mem_take && b.mem_give && b.losses) {
         dev.pipe_query_create = query_create, dev.pipe_query_destroy = query_destroy;
         dev.pipe_query_begin = query_begin, dev.pipe_query_end = query_end, dev.pipe_query_result = query_result;
+        dev.pipe_timestamp = nullptr;
+        if (timers_ok()) dev.pipe_timestamp = [](FbDev*) { return now(); };
     }
     dev.pipe_native_only = true; // twiddled textures cannot be drawn in software
     return true;

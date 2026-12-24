@@ -131,6 +131,8 @@ struct PassWords {
     uint64_t oq_base = 0; // zeroed slots the caller keeps for reading back; 0: the backend allocates them per pass
     // Render command: samples per pixel, tile buffer bytes of a sample, PPP multisample control (agx_pipe.c:1381-1385)
     uint32_t samples = 1, sample_bytes = 0, sample_ctl = 0;
+    // Stamps of the firmware in ns (four u64: vertex start, end, fragment start, end), 0: none (queue/render.rs:1025-1061)
+    uint64_t ts_base = 0;
 };
 
 // False with why set for targets the encoder cannot render to
@@ -173,6 +175,7 @@ struct ComputePass {
     uint8_t* tail = nullptr; // terminate block of the last launch; the next dispatch links from there
     uint32_t dispatches = 0;
     uint32_t scratch = 0;    // largest Program::scratch_dwords: the command's helper program provides that stack
+    uint64_t ts_base = 0;    // stamps of the firmware in ns (two u64: start, end), 0: none (queue/compute.rs:153-190)
 };
 bool dispatch_supported(const Gpu& g, const gpu::pipe::State& st, const gpu::pipe::Dispatch& d, const char** why);
 // Appends a dispatch of State::cs; groups of 0 add nothing
