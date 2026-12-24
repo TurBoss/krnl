@@ -418,6 +418,7 @@ struct Isel {
     Slots slots;
     const char* why = nullptr;
     Vec<uint8_t> in_reg, slot_of; // IR input -> PVS input register, IR output -> output vector
+    uint8_t wpos_vec = kNoSlot;   // output vector of the position copy
     Vec<uint32_t> shadow;         // IR output -> vreg collecting its masked writes (R300)
     Vec<uint8_t> merge_reg;       // per vreg of a web: joined at a phi
     Vec<uint32_t> def_of, loop_in; // web id -> defining instruction; instruction -> innermost loop (a loop: its parent)
@@ -464,6 +465,12 @@ struct Isel {
         }
         if (x.kind == K::kLoop || x.kind == K::kEnd) a0_valid = false, pred_mask = kNone, sel_mask = kNone;
         code.push(x);
+        // every position write repeated to the copy, with the same mask and predicate
+        if (x.dfile == D::kOut && x.dst == 0 && wpos_vec != kNoSlot) {
+            LI c = x;
+            c.dst = wpos_vec;
+            code.push(c);
+        }
     }
     Opnd materialize(const Opnd& o, uint8_t positions) {
         const uint32_t t = reg();
@@ -1523,7 +1530,7 @@ bool layout(const Vec<LI>& code, const Vec<uint32_t>& phys, bool r500, const Lim
 }
 
 // Output vectors in the order of VAP_OUT_VTX_FMT: position, point size, colours 0-3, texcoords (7.5.1)
-bool outputs(const ir::Module& m, Program& p, Vec<uint8_t>& slot_of, const char*& why) {
+bool outputs(const ir::Module& m, bool want_wpos, Program& p, Vec<uint8_t>& slot_of, uint8_t& wpos_vec, const char*& why) {
     int pos = -1, psize = -1, color[4] = {-1, -1, -1, -1};
     Vec<uint32_t> tex;
     Vec<uint8_t> written;
@@ -1573,12 +1580,19 @@ bool outputs(const ir::Module& m, Program& p, Vec<uint8_t>& slot_of, const char*
         const uint32_t cnt = mk ? 32u - static_cast<uint32_t>(__builtin_clz(mk)) : 1u;
         p.out_fmt1 |= cnt << (3 * t);
     }
+    if (want_wpos) {
+        const uint32_t t = static_cast<uint32_t>(tex.size());
+        if (t >= 8) return why = "no texture coordinate slot left for the gl_FragCoord position copy", false;
+        p.wpos_tex = static_cast<uint8_t>(t), wpos_vec = static_cast<uint8_t>(v++);
+        p.tex[t] = Slot{ir::Sem::kPosition, 0, 0xf};
+        p.out_fmt1 |= 4u << (3 * t);
+    }
     return true;
 }
 
 } // namespace
 
-bool compile(const ir::Module& vs, bool r500, Program& p, const char*& why) {
+bool compile(const ir::Module& vs, bool r500, Program& p, const char*& why, const Options& opt) {
     why = nullptr;
     p = Program{};
     const Limits& lim = r500 ? kR500 : kR300;
@@ -1589,7 +1603,8 @@ bool compile(const ir::Module& vs, bool r500, Program& p, const char*& why) {
         for (uint32_t k = 0; k < ir::op_info(in.op).srcs; ++k)
             if (in.src[k].file == ir::File::kOutput) return why = "vertex output read back", false;
     Vec<uint8_t> slot_of;
-    if (!outputs(vs, p, slot_of, why)) return false;
+    uint8_t wpos_vec = kNoSlot;
+    if (!outputs(vs, opt.want_wpos, p, slot_of, wpos_vec, why)) return false;
     // PVS input registers for the generic inputs read
     Vec<uint8_t> in_reg, read;
     if (!in_reg.resize(vs.inputs.size()) || !read.resize(vs.inputs.size())) return why = "out of memory", false;
@@ -1607,6 +1622,7 @@ bool compile(const ir::Module& vs, bool r500, Program& p, const char*& why) {
     if (!f.run()) return why = f.why, false;
     Isel sel(vs, f, r500, lim, p);
     sel.in_reg.swap(in_reg), sel.slot_of.swap(slot_of);
+    sel.wpos_vec = wpos_vec;
     if (!sel.run()) return why = sel.why, false;
     Vec<uint32_t> phys;
     if (!allocate(sel.code, sel.regs, lim.temps, phys, p.temps, why)) return false;

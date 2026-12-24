@@ -48,13 +48,18 @@ struct Program {
     Slot color[4], tex[8];                     // what feeds each colour / texcoord slot
     bool psize = false;
     uint8_t clip_tex = kNoSlot;                // first texcoord slot holding clip distances, consecutive ones follow
+    uint8_t wpos_tex = kNoSlot;                // texcoord slot holding a copy of the clip-space position (Options::want_wpos)
     gpu::Vec<Const> consts;                    // in PVS constant order; PVS_MAX_CONST_ADDR is consts.size() - 1
     // Flow control: VAP_PVS_FLOW_CNTL_OPC, ADDRS_n (R300) or ADDRS_LW_n / ADDRS_UW_n (R500), LOOP_INDEX_n
     uint32_t fc_opc = 0, fc_addr[kFcOps] = {}, fc_uw[kFcOps] = {}, fc_loop_index[kFcOps] = {};
     uint32_t insts() const { return static_cast<uint32_t>(code.size() / 4); }
 };
 
+struct Options {
+    bool want_wpos = false; // copy the position to a texcoord slot after all others, for gl_FragCoord
+};
+
 // false: declined, with the reason in why
-bool compile(const gpu::shader::Module& vs, bool r500, Program& p, const char*& why);
+bool compile(const gpu::shader::Module& vs, bool r500, Program& p, const char*& why, const Options& opt = {});
 
 } // namespace fb::r300::pvs

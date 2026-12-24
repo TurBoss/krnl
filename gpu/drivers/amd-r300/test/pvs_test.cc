@@ -131,8 +131,9 @@ bool close(float a, float b, float rel, float abs_tol) {
 }
 
 // Output vector of each IR output, from the slots and VAP_OUT_VTX_FMT alone (7.5.1: position, point size, colours,
-// texcoords packed in that order); checks that the format registers and slots agree
-std::vector<int> output_vectors(const S::Module& m, const pvs::Program& p) {
+// texcoords packed in that order); checks that the format registers and slots agree. wvec: the position copy's vector
+std::vector<int> output_vectors(const S::Module& m, const pvs::Program& p, int& wvec) {
+    wvec = -1;
     std::vector<int> ov(m.outputs.size(), -1);
     EXPECT(p.out_fmt0 & 1, "position not present: %08x", p.out_fmt0);
     EXPECT(bool(p.out_fmt0 >> 16 & 1) == p.psize, "point size bit %08x", p.out_fmt0);
@@ -159,6 +160,11 @@ std::vector<int> output_vectors(const S::Module& m, const pvs::Program& p) {
         EXPECT((cnt != 0) == (p.tex[t].mask != 0), "texcoord %u count %u mask %x", t, cnt, p.tex[t].mask);
         if (!cnt) continue;
         EXPECT(cnt == 32u - uint32_t(__builtin_clz(p.tex[t].mask)), "texcoord %u count %u for mask %x", t, cnt, p.tex[t].mask);
+        if (t == p.wpos_tex) {
+            EXPECT(cnt == 4 && p.tex[t].sem == S::Sem::kPosition, "position copy in texcoord %u: count %u", t, cnt);
+            wvec = v++;
+            continue;
+        }
         const int o = find(p.tex[t].sem, p.tex[t].index);
         EXPECT(o >= 0, "texcoord slot %u names no output", t);
         if (o >= 0) ov[o] = v;
@@ -206,10 +212,11 @@ uint8_t written_mask(const S::Module& m, uint32_t o) {
 }
 
 // Compiles for one chip, runs both sides on the vertices and compares every output component the module writes
-bool diff(const S::Module& m, bool r500, const Env& e, const std::vector<Vtx>& vs, float tol, bool expect_ok = true) {
+bool diff(const S::Module& m, bool r500, const Env& e, const std::vector<Vtx>& vs, float tol, bool expect_ok = true,
+          const pvs::Options& opt = {}) {
     pvs::Program p;
     const char* why = nullptr;
-    const bool ok = pvs::compile(m, r500, p, why);
+    const bool ok = pvs::compile(m, r500, p, why, opt);
     if (!expect_ok) return ok;
     if (!ok && !r500 && size_ok && why && std::strstr(why, "256 instructions")) { // R300 code limit: a valid decline
         ++declined;
@@ -221,7 +228,16 @@ bool diff(const S::Module& m, bool r500, const Env& e, const std::vector<Vtx>& v
         return false;
     }
     check_program(m, p, r500);
-    const std::vector<int> ov = output_vectors(m, p);
+    int wvec;
+    const std::vector<int> ov = output_vectors(m, p, wvec);
+    int pos_out = -1;
+    for (uint32_t o = 0; o < m.outputs.size(); ++o)
+        if (m.outputs[o].sem == S::Sem::kPosition) pos_out = int(o);
+    // the copy follows every other texcoord slot
+    uint32_t other_tex = 0;
+    for (uint32_t t = 0; t < 8; ++t) other_tex += p.tex[t].mask != 0 && t != p.wpos_tex;
+    EXPECT(opt.want_wpos ? p.wpos_tex == other_tex && wvec > 0 : p.wpos_tex == pvs::kNoSlot && wvec < 0, "position copy in texcoord %u",
+           p.wpos_tex);
     std::vector<Outputs> ref;
     if (!run_ir(m, e, vs, ref)) return true; // the interpreter's budget: no reference
     bool good = true;
@@ -244,6 +260,13 @@ bool diff(const S::Module& m, bool r500, const Env& e, const std::vector<Vtx>& v
                 EXPECT(same, "%s vertex %zu output %u.%c: %.9g, interpreter %.9g", r500 ? "R500" : "R300", vi, o, "xyzw"[c], got, want);
                 if (!same) good = false;
             }
+        }
+        for (uint32_t c = 0; c < 4 && wvec > 0 && good; ++c) {
+            const float got = s.out[wvec][c];
+            const bool same = close(got, s.out[0][c], 0.0f, 0.0f) &&
+                              (pos_out < 0 || !(written_mask(m, uint32_t(pos_out)) >> c & 1) || close(got, ref[vi].v[pos_out][c], tol, tol));
+            EXPECT(same, "%s vertex %zu position copy .%c: %.9g, position %.9g", r500 ? "R500" : "R300", vi, "xyzw"[c], got, s.out[0][c]);
+            if (!same) good = false;
         }
     }
     if (!good && verbose) {
@@ -540,7 +563,9 @@ void test_random() {
                         continue;
                     }
                 }
-                if (!diff(g.m, r500, e, vs, 2e-4f)) {
+                pvs::Options opt;
+                opt.want_wpos = r & 1;
+                if (!diff(g.m, r500, e, vs, 2e-4f, true, opt)) {
                     ++bad;
                     if (verbose) std::printf("round %u\n", r);
                 }
@@ -693,7 +718,9 @@ void test_glsl() {
                     EXPECT(!pvs::compile(m, false, p, why) && why && std::strstr(why, "nest"), "R300: %s", why ? why : "compiled");
                     continue;
                 }
-                diff(m, r500, e, vs, c.tol);
+                pvs::Options opt;
+                opt.want_wpos = r & 1;
+                diff(m, r500, e, vs, c.tol, true, opt);
             }
         }
     }
@@ -710,11 +737,11 @@ S::Module base_module() {
     return m;
 }
 
-void expect_decline(const char* name, const S::Module& m, bool r500, const char* reason) {
+void expect_decline(const char* name, const S::Module& m, bool r500, const char* reason, const pvs::Options& opt = {}) {
     begin(name);
     pvs::Program p;
     const char* why = nullptr;
-    const bool ok = pvs::compile(m, r500, p, why);
+    const bool ok = pvs::compile(m, r500, p, why, opt);
     EXPECT(!ok && why && std::strstr(why, reason), "%s: %s", r500 ? "R500" : "R300", ok ? "compiled" : why);
 }
 
@@ -807,6 +834,20 @@ void test_limits() {
         for (uint8_t i = 1; i < 9; ++i) m.output(S::Sem::kGeneric, i);
         for (uint32_t o = 0; o < m.outputs.size(); ++o) m.emit(S::Op::kMov, S::odst(o), S::isrc(0));
         expect_decline("limit 9 texcoords", m, false, "8 texture");
+        // 8 texcoords leave no slot for the position copy, 7 do
+        pvs::Options w;
+        w.want_wpos = true;
+        S::Module full = base_module(), seven = base_module();
+        for (uint8_t i = 1; i < 8; ++i) full.output(S::Sem::kGeneric, i);
+        for (uint8_t i = 1; i < 7; ++i) seven.output(S::Sem::kGeneric, i);
+        for (S::Module* k : {&full, &seven})
+            for (uint32_t o = 0; o < k->outputs.size(); ++o) k->emit(S::Op::kMov, S::odst(o), S::isrc(0, uint8_t(o * 27)));
+        for (bool r500 : {false, true}) {
+            expect_decline(r500 ? "limit wpos 8 texcoords R500" : "limit wpos 8 texcoords R300", full, r500, "gl_FragCoord", w);
+            begin(r500 ? "limit wpos 7 texcoords R500" : "limit wpos 7 texcoords R300");
+            diff(full, r500, e, vs, 0.0f);
+            diff(seven, r500, e, vs, 0.0f, true, w);
+        }
         S::Module t = base_module();
         t.input(S::Sem::kVertexId);
         t.emit(S::Op::kI2F, S::odst(0), S::isrc(1, S::swz_rep(0)));
@@ -845,6 +886,19 @@ void test_interface() {
     std::mt19937 rng(seed);
     diff(m, false, random_env(rng, 1), random_vertices(rng, 4), 0.0f);
     diff(m, true, random_env(rng, 1), random_vertices(rng, 4), 0.0f);
+    // gl_FragCoord: the position copy after the clip distances, 4 components
+    pvs::Options w;
+    w.want_wpos = true;
+    for (bool r500 : {false, true}) {
+        begin(r500 ? "interface wpos R500" : "interface wpos R300");
+        const bool wok = pvs::compile(m, r500, p, why, w);
+        EXPECT(wok, "%s", why ? why : "");
+        if (!wok) continue;
+        EXPECT(p.out_fmt1 == (4u | 1u << 3 | 4u << 6 | 4u << 9) && p.wpos_tex == 3 && p.clip_tex == 2 && p.tex[3].sem == S::Sem::kPosition &&
+                   p.tex[3].mask == 0xf,
+               "VAP_OUT_VTX_FMT_1 %08x wpos_tex %u", p.out_fmt1, p.wpos_tex);
+        diff(m, r500, random_env(rng, 1), random_vertices(rng, 4), 0.0f, true, w);
+    }
 }
 
 } // namespace
