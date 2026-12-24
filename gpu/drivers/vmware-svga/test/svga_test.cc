@@ -629,8 +629,8 @@ struct Scene {
 
 float frand(std::mt19937& rng, float lo, float hi) { return lo + (hi - lo) * static_cast<float>(rng() % 100001) / 100000.0f; }
 
-// VS: position (optionally by a matrix of constant buffer 0), colour and texture coordinates passed on, clip distance,
-// a point size from the texture coordinates
+// VS: position (optionally by a matrix of constant buffer 0), colour and texture coordinates passed on, clip and cull
+// distances, a point size from the texture coordinates
 SH::Module make_vs(uint32_t kind) {
     SH::Module m;
     m.stage = SH::Stage::kVertex;
@@ -651,6 +651,10 @@ SH::Module make_vs(uint32_t kind) {
         const uint32_t cd = m.output(SH::Sem::kClipDist, 0, 1);
         m.emit(SH::Op::kAdd, SH::odst(cd, 1), SH::isrc(ip, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_f(0.5f, 0, 0, 0)));
     }
+    if (kind & 8) { // a cull distance: y + 0.4
+        const uint32_t cd = m.output(SH::Sem::kCullDist, 0, 1);
+        m.emit(SH::Op::kAdd, SH::odst(cd, 1), SH::isrc(ip, SH::swz(1, 1, 1, 1)), SH::msrc(m.imm_f(0.4f, 0, 0, 0)));
+    }
     if (kind & 4) { // point size 0.5 + 6 |s|
         const uint32_t ps = m.output(SH::Sem::kPointSize, 0, 1);
         m.emit(SH::Op::kMad, SH::odst(ps, 1), SH::abs(SH::isrc(it, SH::swz(0, 0, 0, 0))), SH::msrc(m.imm_f(6, 0, 0, 0)),
@@ -664,7 +668,8 @@ SH::Module make_vs(uint32_t kind) {
 // Unit 0: a 2D texture by one of the texture ops (top); unit 1 (u1 < 4): a 2D array, cube, 3D or shadow 2D texture
 constexpr SH::TexTarget kUnit1[4] = {SH::TexTarget::k2DArray, SH::TexTarget::kCube, SH::TexTarget::k3D, SH::TexTarget::kShadow2D};
 
-SH::Module make_fs(uint32_t kind, uint32_t ncolor, uint32_t top = 0, uint32_t u1 = 4) {
+// extra bit 0: blue halved on back faces, bit 1: green from the primitive id
+SH::Module make_fs(uint32_t kind, uint32_t ncolor, uint32_t top = 0, uint32_t u1 = 4, uint32_t extra = 0) {
     SH::Module m;
     m.stage = SH::Stage::kFragment;
     const uint32_t ic = m.input(SH::Sem::kGeneric, 0, kind & 16 ? SH::Interp::kFlat : kind & 64 ? SH::Interp::kNoPerspective : SH::Interp::kSmooth);
@@ -745,6 +750,17 @@ SH::Module make_fs(uint32_t kind, uint32_t ncolor, uint32_t top = 0, uint32_t u1
         const uint32_t pc = m.input(SH::Sem::kPointCoord, 0, SH::Interp::kNoPerspective, 3);
         m.emit(SH::Op::kMad, SH::rdst(c, 3), SH::isrc(pc), SH::msrc(m.imm_f(0.75f, 0.75f, 0, 0)), SH::rsrc(c, SH::swz(1, 0, 2, 3)));
     }
+    if (extra & 1) {
+        const uint32_t ff = m.input(SH::Sem::kFrontFace, 0, SH::Interp::kFlat, 1), t = m.temp();
+        m.emit(SH::Op::kSel, SH::rdst(t, 4), SH::isrc(ff, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_f(0, 0, 1, 0)), SH::msrc(m.imm_f(0, 0, 0.5f, 0)));
+        m.emit(SH::Op::kMul, SH::rdst(c, 4), SH::rsrc(c), SH::rsrc(t));
+    }
+    if (extra & 2) { // (id mod 7) / 8
+        const uint32_t pid = m.input(SH::Sem::kPrimitiveId, 0, SH::Interp::kFlat, 1), t = m.temp();
+        m.emit(SH::Op::kUMod, SH::rdst(t, 1), SH::isrc(pid, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_u(7, 0, 0, 0)));
+        m.emit(SH::Op::kU2F, SH::rdst(t, 1), SH::rsrc(t, SH::swz(0, 0, 0, 0)));
+        m.emit(SH::Op::kMul, SH::rdst(c, 2), SH::rsrc(t, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_f(0, 0.125f, 0, 0)));
+    }
     if (kind & 8) { // discard where red is below a quarter
         const uint32_t k = m.temp();
         m.emit(SH::Op::kSlt, SH::rdst(k, 1), SH::rsrc(c, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_f(0.25f, 0, 0, 0)));
@@ -757,7 +773,7 @@ SH::Module make_fs(uint32_t kind, uint32_t ncolor, uint32_t top = 0, uint32_t u1
     return m;
 }
 
-PipeFmt pick(std::mt19937& rng, std::initializer_list<PipeFmt> l) { return l.begin()[rng() % l.size()]; }
+template <class T> T pick(std::mt19937& rng, std::initializer_list<T> l) { return l.begin()[rng() % l.size()]; }
 
 struct DrawStats {
     uint32_t draws = 0, face_passes = 0, left_out = 0, declined = 0, clears = 0, pixels = 0, differ = 0, zdiffer = 0, exact_scenes = 0, scenes = 0, worst = 0;
@@ -797,7 +813,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     Buf* zb = nullptr;
     PipeFmt zf = PipeFmt::kNone;
     if (rng() % 3) {
-        zf = pick(rng, {PipeFmt::kZ24UnormS8Uint, PipeFmt::kZ32Float, PipeFmt::kZ16Unorm});
+        zf = pick(rng, {PipeFmt::kZ24UnormS8Uint, PipeFmt::kZ32Float, PipeFmt::kZ16Unorm, PipeFmt::kZ32Float});
         const uint32_t zbpp = P::fmt_info(zf).bytes;
         const uint64_t bytes = b->pipe_zs_size(b, zf, W, H, 1);
         zb = &sc.take(bytes);
@@ -912,10 +928,19 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     }
     Buf& ibuf = sc.take(ib.size());
     sc.put(ibuf, 0, ib.data(), static_cast<uint32_t>(ib.size()));
+    // Edge flags of up to four bytes per vertex, mostly boundary edges
+    std::vector<uint8_t> ef(size_t{nv} * 4);
+    for (uint8_t& e : ef) e = rng() % 3 ? static_cast<uint8_t>(1 + rng() % 255) : 0;
+    Buf& ebuf = sc.take(ef.size());
+    sc.put(ebuf, 0, ef.data(), static_cast<uint32_t>(ef.size()));
     // Constants: a matrix and a colour scale for the VS, scale and bias for the FS; a BO at a random offset
     float vconst[20], fconst[8];
     for (int k = 0; k < 16; ++k) vconst[k] = (k % 5 == 0 ? 1.0f : 0.0f) + frand(rng, -0.3f, 0.3f);
     for (int k = 16; k < 20; ++k) vconst[k] = frand(rng, 0.3f, 1.2f);
+    if (rng() % 4 == 0) // w of the matrix through 0 inside the scene
+        for (int k = 12; k < 16; ++k) vconst[k] = k == 15 ? 0.5f : frand(rng, -0.9f, 0.9f);
+    else if (rng() % 4 == 0) // z of the matrix constant: no depth slope, the polygon offset units alone
+        for (int k = 8; k < 12; ++k) vconst[k] = k == 11 ? frand(rng, -0.8f, 0.8f) : 0.0f;
     for (int k = 0; k < 8; ++k) fconst[k] = frand(rng, k < 4 ? 0.5f : -0.2f, k < 4 ? 1.2f : 0.3f);
     const uint32_t cb_off = (rng() % 2) * 256 + (rng() % 2) * 16;
     Buf& cbuf = sc.take(512 + 128);
@@ -923,8 +948,8 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     sc.put(cbuf, 512, fconst, sizeof(fconst));
 
     // Shaders
-    const uint32_t vk = rng() % 8, fk = rng() % 128;
-    SH::Module vs = make_vs(vk), fs = make_fs(fk, ncolor, top, u1);
+    const uint32_t vk = rng() % 16, fk = rng() % 128, fx = rng() % 2;
+    SH::Module vs = make_vs(vk), fs = make_fs(fk, ncolor, top, u1, fx);
     const char* err = nullptr;
     check(SH::validate(vs, &err) && SH::validate(fs, &err), "scene shaders: %s", err ? err : "");
     P::Shader* pvs = b->pipe_shader_create(b, vs);
@@ -978,6 +1003,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         }
 
     const uint32_t draws = 1 + rng() % 4;
+    bool offset_slope = false; // polygon offset factor of unfilled triangles (the GS's m, see below)
     for (uint32_t k = 0; k < draws; ++k) {
         // State of this draw
         P::State& s = st;
@@ -991,8 +1017,27 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         s.rs.flags = (rng() % 2 ? abi::kPipeRsFrontCcw : 0u) | (rng() % 2 ? abi::kPipeRsFlatFirst : 0u) |
                      (rng() % 2 ? abi::kPipeRsClipHalfZ : 0u) | (rng() % 4 == 0 ? abi::kPipeRsDepthClamp : 0u);
         s.rs.cull = static_cast<abi::PipeCull>(rng() % 7 / 2); // both faces now and then
-        if (rng() % 5 == 0) s.rs.poly_front = s.rs.poly_back = abi::PipePolyMode::kLine;
-        else if (rng() % 5 == 0) (rng() % 2 ? s.rs.poly_front : s.rs.poly_back) = abi::PipePolyMode::kLine;
+        auto unfilled = [&]() { return rng() % 3 ? abi::PipePolyMode::kLine : abi::PipePolyMode::kPoint; };
+        if (rng() % 5 == 0) s.rs.poly_front = s.rs.poly_back = unfilled();
+        else if (rng() % 5 == 0) (rng() % 2 ? s.rs.poly_front : s.rs.poly_back) = unfilled();
+        if (rng() % 2 && s.rs.poly_front != s.rs.poly_back && rng() % 2) // line on one face, points on the other
+            (s.rs.poly_front == abi::PipePolyMode::kFill ? s.rs.poly_front : s.rs.poly_back) = unfilled();
+        const uint32_t estride = rng() % 3 == 0 ? pick(rng, {0u, 1u, 4u}) : ~0u;
+        s.edge = {}, rs.edge = {};
+        if (estride != ~0u) {
+            s.edge.on = rs.edge.on = true, s.edge.stride = rs.edge.stride = estride;
+            s.edge.mem = {ebuf.bo->off, ef.size()}, rs.edge.mem = {ebuf.ref, ef.size()};
+        }
+        const bool unfill = s.rs.poly_front != abi::PipePolyMode::kFill || s.rs.poly_back != abi::PipePolyMode::kFill;
+        if (rng() % (unfill ? 2 : 4) == 0) { // polygon offset: integer units, D3D's depth bias has no others
+            s.rs.flags |= (rng() % 2 ? abi::kPipeRsOffsetFill : 0u) | (rng() % 2 ? abi::kPipeRsOffsetLine : 0u) |
+                          (rng() % 2 ? abi::kPipeRsOffsetPoint : 0u);
+            s.rs.offset_factor = rng() % 3 ? frand(rng, -2.0f, 4.0f) : 0.0f;
+            s.rs.offset_units = static_cast<float>(static_cast<int>(rng() % 13) - 4);
+            offset_slope |= unfill && s.rs.offset_factor != 0.0f;
+            if (rng() % 2) s.rs.offset_units *= 256.0f;
+            s.rs.offset_clamp = rng() % 2 ? 0.0f : frand(rng, -0.01f, 0.01f);
+        }
         if (vk & 2) s.rs.clip_mask = rng() % 2;
         // Wide and sprite points, wide and stippled lines, polygon stipple
         if (rng() % 2) s.rs.point_size = frand(rng, 0.5f, 12.0f);
@@ -1010,6 +1055,9 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         s.ds = P::DepthStencil{};
         if (zb) {
             s.ds.depth_test = rng() % 3 != 0, s.ds.depth_write = rng() % 2, s.ds.depth_func = static_cast<abi::PipeCompare>(rng() % 8);
+            const uint32_t offs = abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint;
+            if ((s.rs.flags & offs) && rng() % 2) // the offset depth itself
+                s.ds.depth_test = s.ds.depth_write = true, s.ds.depth_func = abi::PipeCompare::kAlways;
             if (zf == PipeFmt::kZ24UnormS8Uint && rng() % 2) {
                 s.ds.stencil = true;
                 P::Stencil f;
@@ -1222,14 +1270,16 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
             return zf == PipeFmt::kZ32Float ? static_cast<double>(__builtin_bit_cast(float, v))
                                             : static_cast<double>(zf == PipeFmt::kZ24UnormS8Uint ? v & 0xffffff : v);
         };
+        // the steeper step along the axis of the flatter neighbours: along a thin line, not across to the background.
+        // The GS's m of clipped triangles is the plane's, the reference's that of the snapped clipped polygon: any step
         auto slope = [&](uint32_t q) {
             const uint32_t x = q % W, y = q / W;
-            double m = 0;
-            if (x > 0) m = std::max(m, std::fabs(zref(q) - zref(q - 1)));
-            if (x + 1 < W) m = std::max(m, std::fabs(zref(q) - zref(q + 1)));
-            if (y > 0) m = std::max(m, std::fabs(zref(q) - zref(q - W)));
-            if (y + 1 < H) m = std::max(m, std::fabs(zref(q) - zref(q + W)));
-            return m;
+            double mx = 0, my = 0;
+            if (x > 0) mx = std::max(mx, std::fabs(zref(q) - zref(q - 1)));
+            if (x + 1 < W) mx = std::max(mx, std::fabs(zref(q) - zref(q + 1)));
+            if (y > 0) my = std::max(my, std::fabs(zref(q) - zref(q - W)));
+            if (y + 1 < H) my = std::max(my, std::fabs(zref(q) - zref(q + W)));
+            return offset_slope ? std::max(mx, my) : std::min(mx, my);
         };
         for (uint32_t p = 0; p < W * H; ++p) {
             uint32_t a = 0, b2 = 0;

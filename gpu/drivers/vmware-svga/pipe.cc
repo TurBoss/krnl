@@ -51,8 +51,9 @@ struct Px {
     float hw_line_width = 1.0f, hw_aa_line_width = 1.0f; // SVGA3D_DEVCAP_MAX_LINE_WIDTH, _MAX_AA_LINE_WIDTH
     gpu::Vec<Expand*> expands;
     uint32_t gs_set = kInvalidId; // the shader bound to the GS stage
+    uint32_t words_view = kInvalidId; // the ring's uints, the triangle words of the driver's GS (expand.h)
     uint32_t draws = 0; // draw commands issued
-    uint32_t fdrv[kSm4DriverVec4s * 4] = {}; // the FS's driver constants of the last draw, for its face passes
+    uint32_t fdrv[kSm4DriverVec4s * 4] = {}; // the FS's driver constants (large: not on the stack)
     // Surfaces bound to the context, unbound before they are destroyed
     uint32_t cb_sid[3][kSm4Units], vb_sid[P::kMaxVertexBuffers + 1], ib_sid = kInvalidId;
     P::Shader *clear_vs = nullptr, *clear_fs = nullptr; // the rectangle of masked and scissored clears
@@ -446,6 +447,10 @@ bool hw_lines(const Px& p, const P::Raster& r) {
 bool line_prim(abi::PipePrim p) {
     return p == abi::PipePrim::kLines || p == abi::PipePrim::kLineStrip || p == abi::PipePrim::kLineLoop;
 }
+bool tri_prim(abi::PipePrim p) { return p >= abi::PipePrim::kTriangles && p <= abi::PipePrim::kPolygon; }
+bool split_prim(abi::PipePrim p) {
+    return p == abi::PipePrim::kQuads || p == abi::PipePrim::kQuadStrip || p == abi::PipePrim::kPolygon;
+}
 
 bool writes(const S::Module& m, S::Sem s) {
     for (const S::Io& io : m.outputs)
@@ -458,14 +463,24 @@ bool reads(const S::Module& m, S::Sem s) {
     return false;
 }
 
-// Points other than D3D10's single pixel, and lines the device cannot draw as GL does, go through a GS of the driver
-uint8_t expansion(const Px& p, const P::State& st, abi::PipePrim prim, const S::Module& vs, const S::Module& fs) {
+// Points other than D3D10's single pixel, lines the device cannot draw as GL does and triangles in polygon mode point,
+// or line where D3D's wireframe differs, go through a GS of the driver. mode: that of the faces drawn
+uint8_t expansion(const Px& p, const P::State& st, abi::PipePrim prim, abi::PipePolyMode mode, const S::Module& vs,
+                  const S::Module& fs) {
     const P::Raster& r = st.rs;
     if (prim == abi::PipePrim::kPoints)
         return r.point_size > 1.0f || ((r.flags & abi::kPipeRsProgPointSize) && writes(vs, S::Sem::kPointSize)) ||
                        reads(fs, S::Sem::kPointCoord) ? kExpandPoints : kExpandNone;
+    if (tri_prim(prim)) {
+        if (mode == abi::PipePolyMode::kPoint) return kExpandTriPoints;
+        // D3D's wireframe draws every edge: GL's inner edges of split primitives and edge flags stay hidden
+        return mode == abi::PipePolyMode::kLine && (split_prim(prim) || st.edge.on || !hw_lines(p, r)) ? kExpandTriLines
+                                                                                                       : kExpandNone;
+    }
     return line_prim(prim) && !hw_lines(p, r) ? kExpandLines : kExpandNone;
 }
+
+bool tri_expansion(uint8_t xk) { return xk == kExpandTriLines || xk == kExpandTriPoints; }
 
 // expanded: triangles of the driver's GS, clipped by it already, all filled. Line width and stipple go to the device
 // only as far as its devcaps offer them; the stipple factor is GL's - 1 (as Mesa's svga gives it, UNVERIFIED)
@@ -556,6 +571,61 @@ template <class Out> void expand(abi::PipePrim p, bool first, const uint32_t* v,
         for (uint32_t i = 0; i + 3 < n; i += 2) tri(i, i + 1, i + 3, first ? i : i + 3), tri(i + 2, i, i + 3, first ? i : i + 3);
         break;
     default: break;
+    }
+}
+
+// Triangles of the driver's GS in polygon mode line or point, in the order of the software pipe (put() in
+// sw_pipe_geom.cc, which keeps the provoking vertex first or last) with their boundary edges, bit k from vertex k:
+// diagonals of split primitives are none, edge flags (flag(i) of v[i]) apply to triangles, quads and polygons.
+// put(a, b, c, edges, GL primitive of the run)
+template <class Flag, class Out> void outline(abi::PipePrim p, bool first, const uint32_t* v, uint32_t n, Flag&& flag, Out&& put) {
+    using Q = abi::PipePrim;
+    auto e = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t m) { return m & (flag(a) | flag(b) << 1 | flag(c) << 2); };
+    switch (p) {
+    case Q::kTriangles: for (uint32_t i = 0; i + 2 < n; i += 3) put(v[i], v[i + 1], v[i + 2], e(i, i + 1, i + 2, 7), i / 3); break;
+    case Q::kTriangleStrip:
+        for (uint32_t i = 0; i + 2 < n; ++i) {
+            if (!(i & 1)) put(v[i], v[i + 1], v[i + 2], 7u, i);
+            else if (first) put(v[i], v[i + 2], v[i + 1], 7u, i);
+            else put(v[i + 1], v[i], v[i + 2], 7u, i);
+        }
+        break;
+    case Q::kTriangleFan:
+        for (uint32_t i = 1; i + 1 < n; ++i) {
+            if (first) put(v[i], v[i + 1], v[0], 7u, i - 1);
+            else put(v[0], v[i], v[i + 1], 7u, i - 1);
+        }
+        break;
+    case Q::kQuads:
+        for (uint32_t i = 0; i + 3 < n; i += 4) {
+            if (first) put(v[i], v[i + 1], v[i + 2], e(i, i + 1, i + 2, 3), i / 4), put(v[i], v[i + 2], v[i + 3], e(i, i + 2, i + 3, 6), i / 4);
+            else put(v[i], v[i + 1], v[i + 3], e(i, i + 1, i + 3, 5), i / 4), put(v[i + 1], v[i + 2], v[i + 3], e(i + 1, i + 2, i + 3, 3), i / 4);
+        }
+        break;
+    case Q::kQuadStrip:
+        for (uint32_t i = 0; i + 3 < n; i += 2) {
+            put(v[i], v[i + 1], v[i + 3], 3u, i / 2);
+            if (first) put(v[i], v[i + 3], v[i + 2], 6u, i / 2);
+            else put(v[i + 2], v[i], v[i + 3], 5u, i / 2);
+        }
+        break;
+    case Q::kPolygon:
+        for (uint32_t i = 1; i + 1 < n; ++i) put(v[0], v[i], v[i + 1], e(0, i, i + 1, (i == 1 ? 1u : 0u) | 2u | (i + 2 == n ? 4u : 0u)), 0u);
+        break;
+    default: break;
+    }
+}
+
+// GL primitives of a run of n vertices
+uint32_t gl_prims(abi::PipePrim p, uint32_t n) {
+    using Q = abi::PipePrim;
+    switch (p) {
+    case Q::kTriangles: return n / 3;
+    case Q::kTriangleStrip: case Q::kTriangleFan: return n > 2 ? n - 2 : 0;
+    case Q::kQuads: return n / 4;
+    case Q::kQuadStrip: return n >= 4 ? (n - 2) / 2 : 0;
+    case Q::kPolygon: return n > 2 ? 1 : 0;
+    default: return 0;
     }
 }
 
@@ -680,6 +750,8 @@ Expand* expand_variant(SvgaDev& d, const P::State& st, abi::PipePrim prim, uint8
     const P::Raster& r = st.rs;
     ExpandKey k;
     k.kind = kind, k.stipple = stipple, k.first = provoking_first(r, prim);
+    k.offset = (kind == kExpandTriLines && (r.flags & abi::kPipeRsOffsetLine)) ||
+               (kind == kExpandTriPoints && (r.flags & abi::kPipeRsOffsetPoint));
     k.sprite_lower = r.flags & abi::kPipeRsPointSpriteLowerLeft;
     if (vv.outputs.size() > 64 || vv.outputs.size() != vs.outputs.size() || !k.vin.reserve(vv.outputs.size())) return nullptr;
     for (uint32_t i = 0; i < vv.outputs.size(); ++i) {
@@ -707,41 +779,33 @@ Expand* expand_variant(SvgaDev& d, const P::State& st, abi::PipePrim prim, uint8
     return e;
 }
 
-// Everything but the draw command itself; false before anything the device would draw
-// Depth-stencil and rasterizer state of a draw (cull GL's) or of its pass of one face (cull the other face)
-bool face_state(SvgaDev& d, const P::State& st, abi::PipePrim prim, bool expanded, abi::PipeCull cull) {
+// Depth-stencil and rasterizer state of a draw (cull GL's) or of its pass of one face (cull the other face); the
+// driver's GS culls triangles itself and keeps their facing, its points and lines face front
+bool face_state(SvgaDev& d, const P::State& st, abi::PipePrim prim, uint8_t xk, abi::PipeCull cull) {
     const P::DepthStencil& z = st.ds;
-    const bool tri = prim >= abi::PipePrim::kTriangles && prim <= abi::PipePrim::kPolygon; // points and lines face front
+    const bool tri = tri_prim(prim);
     const P::Stencil& fr = tri && cull == abi::PipeCull::kFront ? z.back : z.front;
-    const P::Stencil& bk = expanded || !tri || cull != abi::PipeCull::kNone ? fr : z.back;
-    const uint32_t dss = ds_state(d, st, fr, bk), rs = rs_state(d, st, prim, expanded, cull);
+    const bool one = xk == kExpandPoints || xk == kExpandLines || !tri || cull != abi::PipeCull::kNone;
+    const P::Stencil& bk = one ? fr : z.back;
+    const uint32_t dss = ds_state(d, st, fr, bk), rs = rs_state(d, st, prim, xk != kExpandNone, cull);
     return dss != kInvalidId && rs != kInvalidId && put3d(d, true, kCmdDxSetDepthStencilState, dss, uint32_t{fr.ref}) &&
            put3d(d, true, kCmdDxSetRasterizerState, rs);
-}
-
-// The polygon stipple of a face pass: the pattern when it fills, all ones when it draws lines
-bool face_stipple(SvgaDev& d, const P::State& st, abi::PipePolyMode mode) {
-    Px& p = px(d);
-    for (uint32_t k = 0; k < 32; ++k) p.fdrv[4 * (kSm4RowStipple + k)] = mode == abi::PipePolyMode::kFill ? st.rs.poly_stipple[k] : ~0u;
-    uint32_t off;
-    uint8_t* c = ring_alloc(d, sizeof(p.fdrv), off);
-    if (!c) return false;
-    __builtin_memcpy(c, p.fdrv, sizeof(p.fdrv));
-    return ring_push(d, p.ring_cb, off, sizeof(p.fdrv)) && set_cb(d, kSm4DriverCb, kShaderPs, p.ring_cb->sid, off, sizeof(p.fdrv));
 }
 
 // D3D10 has one stencil reference and mask and one fill mode for both faces: GL's that differ per face draw the front
 // faces, then the back faces (the order of overlapping front and back fragments changes, the vertices run twice)
 bool face_passes(const P::State& st, abi::PipePrim prim) {
     const P::DepthStencil& z = st.ds;
-    const bool tri = prim >= abi::PipePrim::kTriangles && prim <= abi::PipePrim::kPolygon;
-    if (!tri || st.rs.cull != abi::PipeCull::kNone) return false; // the driver's GS expands points and lines only
+    if (!tri_prim(prim) || st.rs.cull != abi::PipeCull::kNone) return false;
     const bool stencil = z.stencil && st.zs.valid() && P::fmt_has_stencil(st.zs.fmt);
     return st.rs.poly_front != st.rs.poly_back ||
            (stencil && (z.front.ref != z.back.ref || z.front.mask != z.back.mask || z.front.writemask != z.back.writemask));
 }
 
-bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias, Bound& b) {
+// Everything but the draw command itself for the faces a pass draws (cull, their polygon mode); xk the expansion
+// (expansion()), words the first ring element of its triangle words. False before anything the device would draw
+bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias, Bound& b, abi::PipeCull cull,
+                abi::PipePolyMode mode, uint8_t xk, uint32_t words) {
     Px& p = px(d);
     Shader* vs = reinterpret_cast<Shader*>(st.vs);
     Shader* fs = reinterpret_cast<Shader*>(st.fs);
@@ -772,18 +836,14 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
 
     // Shaders: the FS variant links to the outputs of the stage before it, the driver's GS where it expands primitives
     const P::Raster& r = st.rs;
-    const uint8_t xk = expansion(p, st, prim, vs->ir, fs->ir);
-    const bool tri = prim >= abi::PipePrim::kTriangles && prim <= abi::PipePrim::kPolygon;
-    using M = abi::PipePolyMode;
-    const bool fills = (r.poly_front == M::kFill && r.cull != abi::PipeCull::kFront) ||
-                       (r.poly_back == M::kFill && r.cull != abi::PipeCull::kBack);
+    const bool tri = tri_prim(prim), pl = xk == kExpandPoints || xk == kExpandLines;
     Sm4Key vkey, fkey;
     sm4_key_init(vkey), sm4_key_init(fkey);
     vkey.sm41 = fkey.sm41 = p.sm41, vkey.raw_pos = xk != kExpandNone;
-    fkey.two_side = !xk && (r.flags & abi::kPipeRsTwoSide), fkey.flat_color = r.flags & abi::kPipeRsFlatShade;
-    fkey.all_front = xk != kExpandNone;
-    fkey.line_stipple = xk == kExpandLines && (r.flags & abi::kPipeRsLineStipple);
-    fkey.poly_stipple = tri && (r.flags & abi::kPipeRsPolyStipple) && fills; // a line pass gets a pattern of ones
+    fkey.two_side = !pl && (r.flags & abi::kPipeRsTwoSide), fkey.flat_color = r.flags & abi::kPipeRsFlatShade;
+    fkey.all_front = pl;
+    fkey.line_stipple = (xk == kExpandLines || xk == kExpandTriLines) && (r.flags & abi::kPipeRsLineStipple);
+    fkey.poly_stipple = tri && (r.flags & abi::kPipeRsPolyStipple) && mode == abi::PipePolyMode::kFill;
     if (!bind_textures(d, st, 0, vs->ir, kShaderVs, vkey, b) || !bind_textures(d, st, P::kStageFs, fs->ir, kShaderPs, fkey, b))
         return false;
     Variant* vv = variant(d, *vs, vkey);
@@ -806,17 +866,41 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     drv[4 * kSm4RowBias + 2] = fb32(half_z ? 0.0f : 0.5f);
     for (uint32_t k = 0; k < 8; ++k) drv[4 * kSm4RowClip + k] = r.clip_mask >> k & 1 ? ~0u : 0u;
     if (!upload_consts(d, st, 0, vs->ir, kShaderVs, drv, b)) return false;
+    // The driver's GS: D3D's depth range (expand.h)
+    namespace fm = gpu::fmath;
+    const float zn = fm::clamp(vp.znear, 0.0f, 1.0f), zf = fm::clamp(vp.zfar, 0.0f, 1.0f);
+    const bool zclamp = r.flags & abi::kPipeRsDepthClamp;
+    const float zlo = zclamp ? fm::min(zn, zf) : 0.0f, zhi = zclamp ? fm::max(zn, zf) : 1.0f;
     if (gv) {
-        // The GL viewport in rows of the target, its size, the depth of D3D (expand.h)
+        // The GL viewport in rows of the target, its size, its depth in D3D's range, polygon offset and facing
         float* g = reinterpret_cast<float*>(drv + 4 * kSm4RowGs);
         g[0] = vp.x + vp.w * 0.5f, g[1] = vp.y + vp.h * 0.5f, g[2] = vp.w * 0.5f, g[3] = vp.h * 0.5f;
         const float pw = r.point_size < 1.0f ? 1.0f : r.point_size > 4096.0f ? 4096.0f : r.point_size;
-        const float lw = gpu::fmath::round_even(r.line_width), lw1 = lw < 1.0f ? 1.0f : lw > 4096.0f ? 4096.0f : lw;
+        const float lw = fm::round_even(r.line_width), lw1 = lw < 1.0f ? 1.0f : lw > 4096.0f ? 4096.0f : lw;
         g[4] = 2.0f / static_cast<float>(tw), g[5] = -2.0f / static_cast<float>(th);
-        g[6] = xk == kExpandPoints ? pw : lw1 * 0.5f, g[7] = 1.0f / 256.0f;
-        g[8] = half_z ? 1.0f : 0.5f, g[9] = half_z ? 0.0f : 0.5f, g[10] = half_z ? 0.0f : 1.0f;
-        drv[4 * kSm4RowGs + 11] = r.flags & abi::kPipeRsDepthClamp ? ~0u : 0u;
+        g[6] = xk == kExpandPoints || xk == kExpandTriPoints ? pw : lw1 * 0.5f, g[7] = 1.0f / 256.0f;
+        const float sz = half_z ? zf - zn : (zf - zn) * 0.5f, cz = half_z ? zn : zn + sz;
+        g[8] = sz, g[9] = cz - zlo, g[10] = half_z ? 0.0f : 1.0f, drv[4 * kSm4RowGs + 11] = zclamp ? ~0u : 0u;
+        g[12] = zhi > zlo ? 1.0f / (zhi - zlo) : 0.0f, g[13] = r.offset_factor, g[14] = r.offset_units, g[15] = r.offset_clamp;
+        // r of the offset as the software pipe takes it: 2 steps of fixed-point depth, 0 for float depth
+        const PipeFmt zfmt = st.zs.valid() ? st.zs.fmt : PipeFmt::kNone;
+        const bool zfloat = zfmt == PipeFmt::kZ32Float || zfmt == PipeFmt::kZ32FloatS8X24Uint;
+        g[16] = zfmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : zfloat ? 0.0f : 2.0f / 16777216.0f;
+        // front: the sign of the window area GL calls front (y down, negative counter-clockwise), and of det(x, y, w)
+        const bool ccw = r.flags & abi::kPipeRsFrontCcw;
+        g[23] = ccw ? -1.0f : 1.0f, g[17] = g[23] * (vp.h < 0 ? -1.0f : 1.0f) * (vp.w < 0 ? -1.0f : 1.0f);
+        drv[4 * kSm4RowGs + 18] = cull == abi::PipeCull::kFront ? 1u : cull == abi::PipeCull::kBack ? 2u : 0u;
+        drv[4 * kSm4RowGs + 19] = words;
+        g[20] = vp.w != 0.0f ? fm::fabs(sz / g[2]) : 0.0f, g[21] = vp.h != 0.0f ? fm::fabs(sz / g[3]) : 0.0f, g[22] = cz;
         if (!upload_consts(d, st, P::kStageGs, ge->sh.ir, kShaderGs, drv, b)) return false;
+        if (tri_expansion(xk)) { // the triangle words: one view of the whole ring as uints
+            if (p.words_view == kInvalidId) {
+                const uint32_t w[] = {p.ring_vb->sid, svga_fmt(PipeFmt::kR32Uint), kResBuffer, 0u, kRingBytes / 4u, 0u, 0u};
+                p.words_view = obj_get(d, kCoSrView, w, 7, p.ring_vb->sid);
+            }
+            const uint32_t body[3] = {0u, kShaderGs, p.words_view};
+            if (p.words_view == kInvalidId || !put3dv(d, true, kCmdDxSetShaderResources, body, 3)) return false;
+        }
     }
     // FS: FragCoord.y = row * x + y of SV_Position.y, the row's centre; stipple rows and the line pattern
     const P::CoordRows cr = P::coord_rows(r.flags, r.coord_row, th);
@@ -878,17 +962,16 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
         return false;
 
     // Fixed-function state
-    const bool xd = xk != kExpandNone;
     const uint32_t bs = blend_state(d, st);
     if (bs == kInvalidId || !put3d(d, true, kCmdDxSetBlendState, bs, fb32(st.blend_color[0]), fb32(st.blend_color[1]),
                                    fb32(st.blend_color[2]), fb32(st.blend_color[3]), st.ms.mask))
         return false;
-    if (!face_state(d, st, prim, xd, xd ? abi::PipeCull::kNone : st.rs.cull)) return false;
+    if (!face_state(d, st, prim, xk, cull)) return false;
     // D:553-570 viewport and scissor; GL's upward viewports become D3D's with the VS flipping y, the driver's GS places
     // its triangles in a viewport of the whole target
     const float top = up ? vp.y + vp.h : vp.y, h = up ? -vp.h : vp.h;
     const bool vok = gv ? put3d(d, true, kCmdDxSetViewports, 0u, fb32(0.0f), fb32(0.0f), fb32(static_cast<float>(tw)),
-                                fb32(static_cast<float>(th)), fb32(vp.znear), fb32(vp.zfar))
+                                fb32(static_cast<float>(th)), fb32(zlo), fb32(zhi))
                         : put3d(d, true, kCmdDxSetViewports, 0u, fb32(vp.x), fb32(top), fb32(vp.w), fb32(h), fb32(vp.znear),
                                 fb32(vp.zfar));
     if (!vok) return false;
@@ -912,21 +995,28 @@ bool use_all(SvgaDev& d, Bound& b) {
     return true;
 }
 
+// Scalars of the outputs of the driver's GS for triangles: twelve vertices within SM4's 1024
+bool tri_gs_fits(const P::State& st) {
+    uint32_t n = 4 + 3 + 4 + 1; // position, stipple start, sprite coordinate, primitive id
+    for (const S::Io& io : reinterpret_cast<Shader*>(st.vs)->ir.outputs)
+        if (io.sem != S::Sem::kPosition && io.sem != S::Sem::kPointSize) n += static_cast<uint32_t>(__builtin_popcount(io.mask));
+    return n * 12 <= 1024;
+}
+
 bool supported(const Px& p, const P::State& st, const P::Draw& dr) {
     const P::Raster& r = st.rs;
     if (!st.vs || !st.fs || st.gs || st.tcs || st.ff || st.views > 1 || st.so.nbuf || st.gfx_stores) return false;
     if (!topology(dr.prim).topo) return false;
     if (r.flags & (abi::kPipeRsClampFragColor | abi::kPipeRsPointSmooth)) return false;
-    // Lines the driver's GS draws: aliased ones, a stipple counter that restarts with each line
-    const bool tri = dr.prim >= abi::PipePrim::kTriangles && dr.prim <= abi::PipePrim::kPolygon;
-    const bool lines = line_prim(dr.prim) || (tri && (r.poly_front == abi::PipePolyMode::kLine || r.poly_back == abi::PipePolyMode::kLine));
-    if (lines && !hw_lines(p, r) && (tri || (r.flags & abi::kPipeRsLineSmooth) ||
-                                     ((r.flags & abi::kPipeRsLineStipple) && dr.prim != abi::PipePrim::kLines)))
+    // Lines the driver's GS draws: aliased ones; strips and loops stippled by the device only
+    using M = abi::PipePolyMode;
+    const bool tri = tri_prim(dr.prim);
+    const bool tri_lines = tri && (r.poly_front == M::kLine || r.poly_back == M::kLine);
+    if (line_prim(dr.prim) && !hw_lines(p, r) &&
+        ((r.flags & abi::kPipeRsLineSmooth) || ((r.flags & abi::kPipeRsLineStipple) && dr.prim != abi::PipePrim::kLines)))
         return false;
-    if (r.poly_front == abi::PipePolyMode::kPoint || r.poly_back == abi::PipePolyMode::kPoint) return false;
-    // D3D's wireframe draws every edge of a triangle: GL's inner edges of split primitives and edge flags stay hidden
-    const bool split = dr.prim == abi::PipePrim::kQuads || dr.prim == abi::PipePrim::kQuadStrip || dr.prim == abi::PipePrim::kPolygon;
-    if ((r.poly_front == abi::PipePolyMode::kLine || r.poly_back == abi::PipePolyMode::kLine) && (split || st.edge.on)) return false;
+    if (tri_lines && (r.flags & abi::kPipeRsLineSmooth) && (split_prim(dr.prim) || st.edge.on || !hw_lines(p, r))) return false;
+    if (tri && (tri_lines || r.poly_front == M::kPoint || r.poly_back == M::kPoint) && !tri_gs_fits(st)) return false;
     const P::DepthStencil& z = st.ds;
     if (z.bounds) return false;
     if (dr.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4) return false;
@@ -937,24 +1027,21 @@ bool draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) {
     return dev(self).gb.px && supported(px(dev(self)), st, dr);
 }
 
-bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
-    SvgaDev& d = dev(self);
-    if (!d.gb.px || !supported(px(d), st, dr)) return false;
-    const bool tri = dr.prim >= abi::PipePrim::kTriangles && dr.prim <= abi::PipePrim::kPolygon;
-    if (!dr.count || !dr.instances || (tri && st.rs.cull == abi::PipeCull::kFrontAndBack) || (st.rs.flags & abi::kPipeRsDiscard))
-        return true; // culling leaves points and lines
+// The faces of a draw with one polygon mode and cull (draw() below)
+bool draw_pass(SvgaDev& d, P::State& st, const P::Draw& dr, abi::PipeCull cull, abi::PipePolyMode mode) {
     Px& p = px(d);
     const Prims pr = topology(dr.prim);
     const P::IndexBuffer& ib = st.ib;
+    const uint8_t xk = expansion(p, st, dr.prim, mode, reinterpret_cast<Shader*>(st.vs)->ir, reinterpret_cast<Shader*>(st.fs)->ir);
+    const bool tgs = tri_expansion(xk);
     const uint32_t full = ib.index_bytes == 2 ? 0xffffu : 0xffffffffu;
-    // D3D10 cuts strips at the all-ones index only and knows neither byte indices nor restart in lists
+    // D3D10 cuts strips at the all-ones index only and knows neither byte indices nor restart in lists; the driver's
+    // GS for triangles takes lists with a word per triangle
     const bool strip = dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kTriangleStrip;
-    const bool tr = pr.translate || (dr.indexed && (ib.index_bytes == 1 || (ib.restart && (!strip || ib.restart_index != full))));
+    const bool tr = tgs || pr.translate ||
+                    (dr.indexed && (ib.index_bytes == 1 || (ib.restart && (!strip || ib.restart_index != full))));
     Bound b;
-    // UNVERIFIED: SV_VertexID counts without BaseVertexLocation and StartVertexLocation (as Mesa's svga assumes)
-    const uint32_t vid_bias = dr.indexed ? static_cast<uint32_t>(dr.base_vertex) : tr ? 0u : dr.first;
-    if (!draw_state(d, st, dr.prim, vid_bias, b)) return false;
-    uint32_t topo = pr.topo, count = dr.count, first = dr.first;
+    uint32_t topo = pr.topo, count = dr.count, first = dr.first, words = 0;
     bool indexed = dr.indexed;
     Res* ires = nullptr;
     uint32_t ifmt = ib.index_bytes == 2 ? 89u : 77u, ioff = 0; // R16_UINT, R32_UINT
@@ -973,29 +1060,56 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
             return ib.index_bytes == 1 ? q[0] : ib.index_bytes == 2 ? uint32_t{q[0]} | q[1] << 8
                                                                      : uint32_t{q[0]} | q[1] << 8 | q[2] << 16 | uint32_t{q[3]} << 24;
         };
+        // Edge flags by vertex id, a boundary edge where they lie outside their buffer (as the software pipe)
+        const uint8_t* ef = nullptr;
+        uint64_t ef_size = 0;
+        if (tgs && st.edge.on) {
+            SysBo* bo = bo_at(d, st.edge.mem.vram, st.edge.mem.size);
+            if (!bo || !bo_cpu_read(d, *bo)) return false;
+            ef = bo->cpu + (st.edge.mem.vram - bo->off), ef_size = st.edge.mem.size;
+        }
+        const int64_t vbase = dr.indexed ? dr.base_vertex : 0;
+        auto flag = [&](uint32_t v) -> uint32_t {
+            const uint64_t at = static_cast<uint64_t>(static_cast<int64_t>(v) + vbase) * st.edge.stride;
+            return !ef || at >= ef_size || ef[at] != 0 ? 1u : 0u;
+        };
         gpu::Vec<uint32_t> run;
-        uint32_t n = 0;
+        uint32_t n = 0, nw = 0, prims = 0;
         // Restart splits the indices into runs, each expanded on its own
-        const uint64_t most = uint64_t{expanded(dr.prim, dr.count)} + uint64_t{dr.count} * 2;
-        if (most * 4 > kRingBytes / 2) return false; // UNVERIFIED limit: larger translated draws need a BO of their own
-        uint8_t* dst = ring_alloc(d, static_cast<uint32_t>(most * 4), ioff);
+        const uint64_t most = tgs ? uint64_t{dr.count} * 3 : uint64_t{expanded(dr.prim, dr.count)} + uint64_t{dr.count} * 2;
+        if ((most + (tgs ? dr.count : 0)) * 4 > kRingBytes / 2) return false; // UNVERIFIED limit: larger ones need a BO
+        uint32_t woff = 0;
+        uint8_t* wdst = tgs ? ring_alloc(d, dr.count * 4u, woff) : nullptr;
+        uint8_t* dst = !tgs || wdst ? ring_alloc(d, static_cast<uint32_t>(most * 4), ioff) : nullptr;
         if (!dst) return false;
         auto put = [&](uint32_t v) {
             __builtin_memcpy(dst + 4u * n++, &v, 4); // little-endian hosts; BE: open (docs/coding-style.md)
         };
+        auto put_tri = [&](uint32_t a, uint32_t bb, uint32_t c, uint32_t edges, uint32_t prim) {
+            const uint32_t w = edges | (prims + prim) << 3;
+            put(a), put(bb), put(c), __builtin_memcpy(wdst + 4u * nw++, &w, 4);
+        };
+        const bool pfirst = provoking_first(st.rs, dr.prim);
         for (uint32_t i = 0; i <= dr.count; ++i) {
             const bool end = i == dr.count;
             const uint32_t v = end ? 0u : fetch(i);
             if (end || (dr.indexed && ib.restart && v == ib.restart_index)) {
-                expand(dr.prim, provoking_first(st.rs, dr.prim), run.data(), static_cast<uint32_t>(run.size()), put);
+                const uint32_t rn = static_cast<uint32_t>(run.size());
+                if (tgs) outline(dr.prim, pfirst, run.data(), rn, [&](uint32_t k) { return flag(run[k]); }, put_tri);
+                else expand(dr.prim, pfirst, run.data(), rn, put);
+                prims += gl_prims(dr.prim, rn);
                 run.clear();
             } else if (!run.push(v)) return false;
         }
-        if (!ring_push(d, p.ring_vb, ioff, n * 4u)) return false;
-        ires = p.ring_vb, ifmt = 77u, indexed = true, count = n, first = 0;
-        topo = dr.prim == abi::PipePrim::kTriangleStrip ? kPrimTriList : topo;
+        if (!ring_push(d, p.ring_vb, ioff, n * 4u) || (nw && !ring_push(d, p.ring_vb, woff, nw * 4u))) return false;
+        ires = p.ring_vb, ifmt = 77u, indexed = true, count = n, first = 0, words = woff / 4u;
+        topo = tgs || dr.prim == abi::PipePrim::kTriangleStrip ? kPrimTriList : topo;
         if (!count) return true;
-    } else if (indexed) {
+    }
+    // UNVERIFIED: SV_VertexID counts without BaseVertexLocation and StartVertexLocation (as Mesa's svga assumes)
+    const uint32_t vid_bias = dr.indexed ? static_cast<uint32_t>(dr.base_vertex) : tr ? 0u : dr.first;
+    if (!draw_state(d, st, dr.prim, vid_bias, b, cull, mode, xk, words)) return false;
+    if (indexed && !tr) {
         ires = buffer_res(d, ib.mem, kBufFlags, ioff);
         if (!ires || !b.add(ires)) return false;
     }
@@ -1004,22 +1118,32 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     if (indexed) p.ib_sid = ires->sid;
     if (!use_all(d, b)) return false;
     const uint32_t start = tr ? 0u : first;
+    bool ok;
+    if (dr.instances > 1 || dr.base_instance)
+        ok = indexed ? put3d(d, true, kCmdDxDrawIndexedInstanced, count, dr.instances, start, static_cast<uint32_t>(dr.base_vertex),
+                             dr.base_instance)
+                     : put3d(d, true, kCmdDxDrawInstanced, count, dr.instances, start, dr.base_instance);
+    else ok = indexed ? put3d(d, true, kCmdDxDrawIndexed, count, start, static_cast<uint32_t>(dr.base_vertex))
+                      : put3d(d, true, kCmdDxDraw, count, start);
+    if (!ok) return false;
+    ++p.draws;
+    for (uint32_t i = 0; i < b.nw; ++i) res_wrote(*b.wrote[i]);
+    return true;
+}
+
+// D3D10 has one stencil reference and mask and one fill mode for both faces: GL's that differ per face draw the front
+// faces, then the back faces (face_passes())
+bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
+    SvgaDev& d = dev(self);
+    if (!d.gb.px || !supported(px(d), st, dr)) return false;
+    if (!dr.count || !dr.instances || (tri_prim(dr.prim) && st.rs.cull == abi::PipeCull::kFrontAndBack) ||
+        (st.rs.flags & abi::kPipeRsDiscard))
+        return true; // culling leaves points and lines
     const bool two = face_passes(st, dr.prim);
     for (uint32_t pass = 0; pass < (two ? 2u : 1u); ++pass) {
-        if (two && !face_state(d, st, dr.prim, false, pass ? abi::PipeCull::kFront : abi::PipeCull::kBack)) return false;
-        if (two && (st.rs.flags & abi::kPipeRsPolyStipple) && !face_stipple(d, st, pass ? st.rs.poly_back : st.rs.poly_front))
-            return false;
-        bool ok;
-        if (dr.instances > 1 || dr.base_instance)
-            ok = indexed ? put3d(d, true, kCmdDxDrawIndexedInstanced, count, dr.instances, start,
-                                 static_cast<uint32_t>(dr.base_vertex), dr.base_instance)
-                         : put3d(d, true, kCmdDxDrawInstanced, count, dr.instances, start, dr.base_instance);
-        else ok = indexed ? put3d(d, true, kCmdDxDrawIndexed, count, start, static_cast<uint32_t>(dr.base_vertex))
-                          : put3d(d, true, kCmdDxDraw, count, start);
-        if (!ok) return false;
-        ++p.draws;
+        const abi::PipeCull cull = two ? (pass ? abi::PipeCull::kFront : abi::PipeCull::kBack) : st.rs.cull;
+        if (!draw_pass(d, st, dr, cull, cull == abi::PipeCull::kFront ? st.rs.poly_back : st.rs.poly_front)) return false;
     }
-    for (uint32_t i = 0; i < b.nw; ++i) res_wrote(*b.wrote[i]);
     return true;
 }
 
@@ -1418,7 +1542,7 @@ void pipe_hooks(FbDev& b) {
     }
     p->ring = bo_take(d, kRingBytes);
     p->ring_cb = p->ring ? res_get(d, *p->ring, buffer_desc(kRingBytes, kSurfBindConstantBuffer)) : nullptr;
-    p->ring_vb = p->ring ? res_get(d, *p->ring, buffer_desc(kRingBytes, kSurfBindVertexBuffer | kSurfBindIndexBuffer)) : nullptr;
+    p->ring_vb = p->ring ? res_get(d, *p->ring, buffer_desc(kRingBytes, kBufFlags)) : nullptr;
     if (!p->ring_cb || !p->ring_vb) return pipe_fini(d);
     mem_hooks(b);
     display_hooks(b);
