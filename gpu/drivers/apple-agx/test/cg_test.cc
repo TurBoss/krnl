@@ -467,6 +467,7 @@ void sim_images(agxsim::Machine& s, const Env& env, const Program& p, const sh::
             s.fail("image load state");
             return;
         }
+        if (s.pbe_dirty || s.atom_dirty) s.fail("image load before the image fence");
         uint32_t cw[3] = {c.coord[0], c.coord[1], c.coord[2]};
         if (c.array) cw[c.comps] = c.coord[c.comps];
         const uint8_t* px = texel(un, c.dim, cw, "image load");
@@ -1862,6 +1863,42 @@ void t_images(sh::TexTarget tg, bool slice, sh::AtomOp aop, bool flt_atom, bool 
     else run_fs(name, m, k, e, op);
 }
 
+// Loads of an image after its own store and atomic see them: the image fences
+void t_images_rw(int mutations) {
+    using T = sh::TexTarget;
+    sh::Module m;
+    m.stage = sh::Stage::kFragment;
+    const uint32_t fc = m.input(sh::Sem::kFragCoord, 0);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    const uint32_t a = m.temp(), v = m.temp(), w = m.temp(), x = m.temp();
+    m.image(0, T::k2D, sh::TexRet::kUint, true);
+    m.image(1, T::k2D, sh::TexRet::kUint, true);
+    m.emit(Op::kF2I, D(a), I(fc));
+    m.emit(Op::kIMul, D(v), R(a, sh::swz_rep(1)), sh::msrc(m.imm_u(8, 8, 8, 8)));
+    m.emit(Op::kIAdd, D(v), R(v), R(a, sh::swz_rep(0)));
+    sh::Inst& st = m.emit(Op::kStImg, sh::Dst{}, R(a), R(v));
+    st.unit = 0, st.target = T::k2D;
+    sh::Inst& ld = m.emit(Op::kLdImg, D(w), R(a));
+    ld.unit = 0, ld.target = T::k2D;
+    sh::Inst& at = m.emit(Op::kAtomImg, D(x, 0x1), R(a), R(v), R(v));
+    at.unit = 1, at.target = T::k2D, at.atom = sh::AtomOp::kAdd;
+    sh::Inst& l2 = m.emit(Op::kLdImg, D(x), R(a));
+    l2.unit = 1, l2.target = T::k2D;
+    m.emit(Op::kIAdd, D(w, 0x2), R(w, sh::swz_rep(0)), R(x, sh::swz_rep(0)));
+    m.emit(Op::kMov, O(o), R(w));
+    Env e;
+    for (uint32_t u = 0; u < 2; ++u) {
+        Env::Img im;
+        im.w = 8, im.h = 2, im.d = 1, im.comps = 1, im.ltw = 2, im.lth = 1;
+        for (uint32_t i = 0; i < 16; ++i) im.texels.push_back(i * 77u + u);
+        e.img[static_cast<uint8_t>(u)] = im;
+    }
+    Opts op;
+    op.mutations = mutations;
+    op.is_float = false;
+    run_fs("fs images read after write", m, key_rts(), e, op);
+}
+
 void t_images_all() {
     using T = sh::TexTarget;
     using A = sh::AtomOp;
@@ -1878,6 +1915,7 @@ void t_images_all() {
     t_images(T::k2D, false, A::kAdd, true, false, 0, "fs images float add refused");
     t_images(T::k2DArray, false, A::kUMin, false, true, 40, "vs images 2d array");
     t_images(T::k1D, false, A::kAdd, false, false, 60, "fs images 1d wide tiles", true);
+    t_images_rw(60);
 }
 
 // Device atomics of every op on one storage buffer, some lanes on one word, some out of range

@@ -81,6 +81,7 @@ struct Isel {
     bool oom = false, any_cf = false, ret = false;
     bool fs = false;
     bool early = false, stores = false; // FS: depth/stencil tests at the start; memory writes
+    uint32_t img_read = 0;              // image units the shader loads from
     Opd live_mask; // FS after early tests: samples st_tile may write (16-bit), none: all
     LInst dummy;
 
@@ -624,6 +625,14 @@ struct Isel {
         mb(2, 1, 10), mb(3, 1, 10);
     }
 
+    // Texture reads after image writes: PBE stores, or device memory with mem (fence_pbe/mem_to_tex_agx)
+    void image_fence(bool mem) {
+        auto mb = [&](uint32_t a, uint32_t b, uint32_t c) { emit(LOp::kBarrier).aux = a << 8 | b << 4 | c; };
+        if (mem) emit(LOp::kWait).aux = 0, mb(1, 2, 9), mb(2, 2, 9);
+        mb(2, 2, 10), mb(3, 2, 10), mb(2, 1, 10), mb(3, 1, 10);
+        if (mem) mb(0, 0, 4);
+    }
+
     // Image coordinates: a group of 32-bit words (x, y, layer or z per dim), the bounds test as 1 inside / 0
     struct ImgAccess {
         uint32_t g = kNoV, n = 0;
@@ -712,6 +721,7 @@ struct Isel {
             LInst& st = emit(LOp::kImgStore);
             st.s[0] = ov(dg), st.s[1] = ov(a.g), st.aux = static_cast<uint32_t>(a.dim), st.aux2 = u;
             emit(LOp::kEndIf);
+            if (img_read >> u & 1) image_fence(false); // later loads see the store (agx_nir_lower_texture.c:24-38)
             return true;
         }
         // Atomics on the texel address (agx_nir_lower_texture.c:723-729 over libagx texture.cl:126-205), R32 formats
@@ -740,6 +750,7 @@ struct Isel {
         ma.lo = oimm(0), ma.hi = ok;
         const Opd val = isrc(in.src[1], 0), cmp = in.atom == sh::AtomOp::kCmpXchg ? isrc(in.src[2], 0) : Opd{};
         const uint32_t old = atomic(ma, in.atom, val, cmp, in.dst.mask & 0xf);
+        if (img_read >> u & 1) image_fence(true); // agx_compile.c:1566-1579
         for (uint32_t c = 0; c < 4; ++c)
             if (in.dst.mask >> c & 1) res[c] = R(c ? movi(0) : old);
         return true;
@@ -1477,8 +1488,10 @@ struct Isel {
         } else if (!fs_inputs()) {
             return false;
         }
-        for (const sh::Inst& in : m.code)
+        for (const sh::Inst& in : m.code) {
             stores |= in.op == sh::Op::kStG || in.op == sh::Op::kAtomG || in.op == sh::Op::kStImg || in.op == sh::Op::kAtomImg;
+            if (in.op == sh::Op::kLdImg && in.unit < 32) img_read |= 1u << in.unit;
+        }
         // Early fragment tests that matter run at the start (agx_nir_lower_sample_mask.c:182-206)
         if (fs && m.early_depth) {
             bool kills = stores || key.alpha_to_coverage || (key.sample_mask & ((1u << key.samples) - 1u)) != (1u << key.samples) - 1u;

@@ -130,6 +130,8 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   (as Mesa's libagx texture.cl:126-205): level base + z layer stride + tile row, tile and Morton offset in 4-byte
   elements from `kImgAtom` (layout.cc offset()), only for R32 integer formats and R32 float exchange; helpers and
   texels outside go to the scratch bytes.
+  Stores and atomics on an image the shader also loads are followed by Mesa's fences (image_barrier_1-4, for
+  atomics memory_barrier and flush_memory_to_texture around them, agx_compile.c:1558-1579).
 - Fragment memory writes: without `early_depth` a depth output of the interpolated Z forces late tests
   (agx_nir_lower_frag_sidefx.c), under depth func NEVER a NaN with ALWAYS in the face words (hk_cmd_draw.c:2417,
   2684). With `early_depth` and writes, kills or a depth output, `sample_mask 0xff, 0xff` runs the tests at the start

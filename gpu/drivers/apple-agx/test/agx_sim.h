@@ -131,6 +131,9 @@ struct Machine {
     // Loads in flight: registers (halves) per wait slot that may not be read before a wait
     std::vector<uint32_t> pending[2];
     bool stores_pending[2] = {}; // per slot: stores and atomics without a return value, settled by a wait
+    // Writes texture loads may not see yet: image_write until image_barrier_1 .. 4, atomics until memory_barrier
+    // .. flush_memory_to_texture (agx_compile.c:1558-1579)
+    bool pbe_dirty = false, atom_dirty = false, seen_mb = false, seen_ib1 = false;
 
     std::map<uint32_t, uint32_t>& tile_of(uint32_t l, uint32_t s) { return s ? xtile[(s - 1) % 3][l] : tile[l]; }
     const std::map<uint32_t, uint32_t>& tile_of(uint32_t l, uint32_t s) const { return s ? xtile[(s - 1) % 3][l] : tile[l]; }
@@ -645,6 +648,11 @@ struct Machine {
             } else if (op8 == 0xf5) {
                 size = 2; // memory_barrier family (applegpu.py:6042): no slot may be pending (agx_insert_waits.c)
                 w.get(0, 16);
+                const uint32_t abc = static_cast<uint32_t>(w.get(10, 2) << 8 | w.get(8, 2) << 4 | w.get(12, 4));
+                if (abc == 0x129) seen_mb = true;
+                if (abc == 0x22a) seen_ib1 = true;
+                if (abc == 0x31a && seen_ib1) pbe_dirty = false;
+                if (abc == 0x004 && seen_mb) atom_dirty = false;
                 if (!pending[0].empty() || !pending[1].empty() || stores_pending[0] || stores_pending[1]) fail("barrier with memory operations pending");
             } else if (op8 == 0x68) {
                 size = 2; // threadgroup_barrier (applegpu.py:5623)
@@ -1001,6 +1009,7 @@ struct Machine {
         }
         if (ret) pending[slot].push_back(rv), pending[slot].push_back(rv + 1);
         else stores_pending[slot] = true;
+        atom_dirty = true, seen_mb = false;
     }
 
     void image_write(const Bits& w) {
@@ -1017,6 +1026,7 @@ struct Machine {
         const uint32_t n = kComps[dim];
         check_pending(rv, 128);
         check_pending(cv, 32 * n + 16 * kArray[dim]);
+        pbe_dirty = true, seen_ib1 = false;
         for (uint32_t l = 0; l < lanes && err.empty(); ++l) {
             if (!(exec >> l & 1) || helper[l]) continue;
             if (!(tested_s[l] & all_samples())) write_before_test = true;
