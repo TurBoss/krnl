@@ -44,7 +44,8 @@ struct Insn {
     bool cc_set = false;               // condition register cc_reg takes the result
     bool pred = false;                 // writes only where the condition holds (not set on branches)
     uint8_t cc_reg = 0, cond = kTr, cc_swz = kSwzId;
-    uint8_t attr = 0, cidx = 0;        // the instruction's single attribute and constant fetch
+    uint8_t attr = 0;                  // the instruction's single attribute fetch
+    uint16_t cidx = 0;                 // and constant fetch, 10 bits
     bool attr_rel = false, const_rel = false, exp_rel = false;
     uint8_t addr = 0;                  // A0 component added by relative addressing
     Src s[3];                          // A, B, C
@@ -71,7 +72,7 @@ inline void encode(const Insn& in, uint8_t branch_bits, uint32_t w[4]) {
            static_cast<uint32_t>(in.vdst & 63) << 15 | (in.pred ? 1u << 13 : 0) | static_cast<uint32_t>(in.cond & 7) << 10 |
            ccs | (in.addr & 3u);
     w[1] = static_cast<uint32_t>(in.sop & 31) << 27 | static_cast<uint32_t>(in.vop & 31) << 22 |
-           static_cast<uint32_t>(in.cidx) << 12 | static_cast<uint32_t>(in.attr & 15) << 8 | a >> 9;
+           static_cast<uint32_t>(in.cidx & 0x3ff) << 12 | static_cast<uint32_t>(in.attr & 15) << 8 | a >> 9;
     w[2] = (a & 0x1ff) << 23 | b << 6 | c >> 11;
     w[3] = (c & 0x7ff) << 21 | hw_mask(in.smask) << 17 | hw_mask(in.vmask) << 13 | static_cast<uint32_t>(in.sdst & 63) << 7 |
            static_cast<uint32_t>(in.exp & 31) << 2 | (in.const_rel ? 2u : 0) | (in.end ? 1u : 0);

@@ -1,4 +1,4 @@
-// Host model of the Tegra 2/3 vertex processor: executes instruction words of one vertex
+// Host model of the NV40-format vertex processors of Tegra 2/3 and NV4x: executes instruction words of one vertex
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -9,6 +9,10 @@
 // with an 8-entry stack. It decodes the raw words by bit position, independent of the encoder in vp/isa.h.
 // Arithmetic is IEEE fp32 with the host's libm for the scalar unit (the hardware precision is unverified).
 // Unused temps start as NaN, so reads of values the program did not write show.
+// The NV4x configuration (Config::nv40) follows nouveau nv40_vertprog.h and RPCS3's RSX decompiler
+// (rpcs3/Emu/RSX/Program/VertexProgramDecompiler.cpp:40-95): a scalar result goes to a temp or to the output,
+// never both; 17 result registers. What the hardware does with relative constant reads outside of the constant
+// memory is unknown, the model rejects them.
 
 #include <cmath>
 #include <cstdint>
@@ -22,14 +26,21 @@ namespace vpsim {
 inline float f(uint32_t u) { float v; std::memcpy(&v, &u, 4); return v; }
 inline uint32_t u(float v) { uint32_t x; std::memcpy(&x, &v, 4); return x; }
 
+struct Config {
+    uint32_t insns = 256, consts = 1024, exports = 16, branch_bits = 8;
+    bool nv40 = false;
+};
+inline constexpr Config kTegra{}, kNv40{512, 468, 17, 9, true};
+
 struct Machine {
+    Config cfg;
     std::vector<uint32_t> words;  // 4 per instruction, word 0 = bits 127..96
     std::vector<float> consts;    // 4 per slot
     float attr[16][4] = {};
     float temp[32][4];
-    float exports[16][4] = {};
-    uint16_t written = 0;         // export registers written
-    uint8_t written_comp[16] = {};
+    float exports[17][4] = {};
+    uint32_t written = 0;         // export registers written
+    uint8_t written_comp[17] = {};
     float cc[2][4] = {};          // "equal to 0" at the start
     int a0[4] = {};
     std::vector<uint32_t> stack;
@@ -69,6 +80,7 @@ struct Machine {
         } else if (type == 3) {
             int idx = int(field(hw, 76, 10));
             if (field(hw, 1, 1)) idx += a0[field(hw, 96, 2)];
+            if (cfg.nv40 && (idx < 0 || uint32_t(idx) >= cfg.consts)) return fail("constant outside of the constant memory", pc);
             if (idx > 1023) for (float& x : in) x = 0.0f;
             else {
                 if (idx < 0) idx = 1;
@@ -106,6 +118,7 @@ struct Machine {
     bool run() {
         const uint32_t n = uint32_t(words.size() / 4);
         if (!n) return fail("empty program", 0);
+        if (n > cfg.insns) return fail("program longer than the instruction memory", n);
         for (uint32_t pc = 0; pc < n;) {
             const uint32_t* hw = &words[size_t(pc) * 4];
             if (++steps > max_steps) return fail("step limit", pc);
@@ -116,7 +129,8 @@ struct Machine {
             const uint32_t vdst = field(hw, 111, 6), sdst = field(hw, 7, 6);
             const uint32_t vmask = field(hw, 13, 4), smask = field(hw, 17, 4), exp = field(hw, 2, 5);
             if ((vdst >= 32 && vdst != 63) || (sdst >= 32 && sdst != 63)) return fail("destination 32..62", pc);
-            if (exp != 31 && exp >= 16) return fail("export 16..30", pc);
+            if (exp != 31 && exp >= cfg.exports) return fail("export beyond the result registers", pc);
+            if (cfg.nv40 && exp != 31 && !field(hw, 126, 1) && sop && sdst != 63) return fail("scalar result to a temp and an output", pc);
             switch (vop) {
             case 0: break;
             case 1: std::memcpy(r, a, sizeof(r)); break;
@@ -175,9 +189,9 @@ struct Machine {
                 const bool vec = field(hw, 126, 1);
                 int e = int(exp);
                 if (field(hw, 124, 1)) e += a0[field(hw, 96, 2)];
-                if (e < 0 || e > 15) return fail("relative export out of range", pc);
+                if (e < 0 || uint32_t(e) >= cfg.exports) return fail("relative export out of range", pc);
                 write(hw, exports[e], vec ? vmask : smask, vec ? r : s, sat);
-                written |= uint16_t(1u << e);
+                written |= 1u << e;
                 const uint32_t m = vec ? vmask : smask;
                 for (uint32_t k = 0; k < 4; ++k)
                     if (m & (8 >> k)) written_comp[e] |= uint8_t(1u << k);
@@ -197,7 +211,7 @@ struct Machine {
                         if (stack.size() >= 8) return fail("stack overflow", pc);
                         stack.push_back(pc + 1);
                     }
-                    const uint32_t target = field(hw, 29, 8);
+                    const uint32_t target = field(hw, 29, cfg.branch_bits);
                     if (target >= n) return fail("branch target outside of the program", pc);
                     pc = target;
                     continue;
@@ -214,7 +228,7 @@ struct Machine {
 };
 
 // Text of an instruction for failure dumps
-inline std::string disasm(const uint32_t* hw) {
+inline std::string disasm(const uint32_t* hw, uint32_t branch_bits = 8) {
     static const char* const vn[32] = {"nop", "mov", "mul", "add", "mad", "dp3", "dph", "dp4", "dst", "min", "max",
                                        "slt", "sge", "arl", "frc", "flr", "seq", "sfl", "sgt", "sle", "sne", "str",
                                        "ssg", "arr", "ara", "v25", "v26", "v27", "v28", "v29", "v30", "v31"};
@@ -258,7 +272,7 @@ inline std::string disasm(const uint32_t* hw) {
         t += b;
     }
     if (sop == 9 || sop == 11 || sop == 12) {
-        std::snprintf(b, sizeof(b), " | %s(%s) %u", sn[sop], &"fl\0lt\0eq\0le\0gt\0ne\0ge\0tr"[3 * F(106, 3)], F(29, 8));
+        std::snprintf(b, sizeof(b), " | %s(%s) %u", sn[sop], &"fl\0lt\0eq\0le\0gt\0ne\0ge\0tr"[3 * F(106, 3)], F(29, branch_bits));
         t += b;
     } else if (sop) {
         std::snprintf(b, sizeof(b), " | %s r%u.%s, %s", sn[sop], F(7, 6), mask(F(17, 4)).c_str(), src(2).c_str());

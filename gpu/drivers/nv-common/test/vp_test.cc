@@ -38,6 +38,9 @@ std::string cur_test;
 bool verbose = false;
 const char* only = nullptr; // -t: cases whose name contains this
 uint32_t seed = 1;
+const vp::Target* tgt = &vp::kTegra;
+const vpsim::Config* scfg = &vpsim::kTegra;
+bool tegra() { return tgt == &vp::kTegra; }
 
 #define EXPECT(c, ...)                                                                                                 \
     do {                                                                                                               \
@@ -61,7 +64,7 @@ void begin(const std::string& name) {
 }
 
 void dump(const vp::Program& p) {
-    for (uint32_t i = 0; i < p.insns(); ++i) std::printf("  %3u: %s\n", i, vpsim::disasm(&p.words[i * 4]).c_str());
+    for (uint32_t i = 0; i < p.insns(); ++i) std::printf("  %3u: %s\n", i, vpsim::disasm(&p.words[i * 4], scfg->branch_bits).c_str());
     for (uint32_t s = 0; s < p.consts.size(); ++s) {
         const vp::Const& c = p.consts[s];
         if (c.kind == vp::ConstKind::kUniform) std::printf("  c%u = cbuf%u[%u] int %x\n", s, c.buf, c.index, c.to_float);
@@ -254,7 +257,7 @@ bool build(const std::string& vs, Built& b) {
         return b.err = std::string("fs: ") + (fr->log.data() ? fr->log.data() : "?") + "\n" + fs, false;
     if (!S::glsl::link(*v, *fr, nullptr, 0, *b.prog))
         return b.err = std::string("link: ") + (b.prog->log.data() ? b.prog->log.data() : "?"), false;
-    b.ok = vp::compile(b.prog->vs, vp::kTegra, b.vp, &b.why);
+    b.ok = vp::compile(b.prog->vs, *tgt, b.vp, &b.why);
     return true;
 }
 
@@ -352,6 +355,7 @@ bool run_ir(const S::Module& m, const Env& e, const std::vector<Vtx>& vs, std::v
 }
 
 void sim_setup(const vp::Program& p, const Env& e, const Vtx& v, vpsim::Machine& s) {
+    s.cfg = *scfg;
     s.words.assign(p.words.begin(), p.words.end());
     for (const vp::Const& c : p.consts)
         for (uint32_t k = 0; k < 4; ++k) {
@@ -369,6 +373,34 @@ void sim_setup(const vp::Program& p, const Env& e, const Vtx& v, vpsim::Machine&
         for (uint32_t c = 0; c < 4; ++c) s.attr[a][c] = (p.int_attribs >> a & 1) ? float(v.ia[a][c]) : v.a[a][c];
     for (auto& x : s.exports)
         for (float& y : x) y = NAN;
+}
+
+// Export register of an output; one the program writes first (unused NV4x registers keep the default)
+int export_of(const vp::Program& p, S::Sem sem, uint8_t index = 0) {
+    int first = -1;
+    for (uint32_t x = 0; x < p.exports.size(); ++x)
+        if (p.exports[x].sem == sem && p.exports[x].index == index) {
+            if (p.exports[x].mask) return int(x);
+            if (first < 0) first = int(x);
+        }
+    return first;
+}
+
+// Result of component c of output (sem, index), false where the program does not write it
+bool out_comp(const vp::Program& p, const vpsim::Machine& s, S::Sem sem, uint8_t index, uint32_t c, float& v) {
+    int x = -1;
+    uint32_t k = c;
+    if (sem == S::Sem::kClipDist && tgt->outputs == vp::Outputs::kNv40) {
+        const uint32_t d = 4u * index + c;
+        for (uint32_t r = 0; r < p.exports.size() && x < 0; ++r)
+            if (p.exports[r].clip != 0xff && d >= p.exports[r].clip && d < p.exports[r].clip + 3u) x = int(r), k = d - p.exports[r].clip + 1;
+    } else {
+        x = export_of(p, sem, index);
+        if (x >= 0 && p.exports[x].clip != 0xff && k) return false; // .yzw: clip distances
+    }
+    if (x < 0 || !(p.exports[x].mask >> k & 1)) return false;
+    v = s.exports[x][k];
+    return true;
 }
 
 bool close(float a, float b, float rel, float abs_tol) {
@@ -434,22 +466,15 @@ bool diff(const Case& cs, Built* keep = nullptr) {
                 if (test_fails <= 1) dump(b.vp);
                 return false;
             }
-            for (uint32_t x = 0; x < b.vp.exports.size(); ++x) {
-                const vp::Export& ex = b.vp.exports[x];
-                const uint32_t o = [&] {
-                    for (uint32_t k = 0; k < m.outputs.size(); ++k)
-                        if (m.outputs[k].sem == ex.sem && m.outputs[k].index == ex.index) return k;
-                    return ~0u;
-                }();
-                if (o == ~0u) continue;
+            for (uint32_t o = 0; o < m.outputs.size(); ++o)
                 for (uint32_t c = 0; c < 4; ++c) {
-                    if (!(ex.mask >> c & 1)) continue;
-                    const float want = ref[vi].v[o][c], got = s.exports[x][c];
-                    EXPECT(close(got, want, cs.rel, cs.abs_tol), "vertex %zu export %u.%c: %.9g, interpreter %.9g", vi, x,
+                    float got = 0;
+                    if (!out_comp(b.vp, s, m.outputs[o].sem, m.outputs[o].index, c, got)) continue;
+                    const float want = ref[vi].v[o][c];
+                    EXPECT(close(got, want, cs.rel, cs.abs_tol), "vertex %zu output %u.%c: %.9g, interpreter %.9g", vi, o,
                            "xyzw"[c], got, want);
                     if (!close(got, want, cs.rel, cs.abs_tol) && test_fails == 1 && !verbose) dump(b.vp);
                 }
-            }
         }
     }
     return true;
@@ -513,15 +538,11 @@ bool run_fixed(Built& b, const Fixed& fx, vpsim::Machine& s) {
 }
 
 // Export register of the IR output with this semantic, or -1
-int export_of(const vp::Program& p, S::Sem sem, uint8_t index = 0) {
-    for (uint32_t x = 0; x < p.exports.size(); ++x)
-        if (p.exports[x].sem == sem && p.exports[x].index == index) return int(x);
-    return -1;
-}
 
 void expect_vec(const vpsim::Machine& s, int x, std::initializer_list<float> want, uint8_t mask = 0xf, float tol = 1e-5f) {
-    EXPECT(x >= 0 && x < 16, "no export");
-    if (x < 0 || x >= 16) return;
+    const int n = int(sizeof(s.exports) / sizeof(s.exports[0]));
+    EXPECT(x >= 0 && x < n, "no export");
+    if (x < 0 || x >= n) return;
     uint32_t c = 0;
     for (float w : want) {
         if (mask >> c & 1)
@@ -536,7 +557,7 @@ void diff_ir(const std::string& name, const S::Module& m, std::function<void(Env
     begin(name);
     vp::Program p;
     const char* why = nullptr;
-    const bool ok = vp::compile(m, vp::kTegra, p, &why);
+    const bool ok = vp::compile(m, *tgt, p, &why);
     EXPECT(ok, "refused: %s", why ? why : "?");
     if (!ok) return;
     if (verbose) {
@@ -569,16 +590,15 @@ void diff_ir(const std::string& name, const S::Module& m, std::function<void(Env
             const bool run = sm.run();
             EXPECT(run, "vertex %zu: %s", vi, sm.err.c_str());
             if (!run) return;
-            for (uint32_t o = 0; o < m.outputs.size(); ++o) {
-                const int x = export_of(p, m.outputs[o].sem, m.outputs[o].index);
+            for (uint32_t o = 0; o < m.outputs.size(); ++o)
                 for (uint32_t c = 0; c < 4; ++c) {
-                    if (x < 0 || !(p.exports[x].mask >> c & 1)) continue;
-                    const float want = ref[vi].v[o][c], got = sm.exports[x][c];
-                    EXPECT(close(got, want, 2e-5f, 2e-5f), "vertex %zu export %d.%c: %.9g, interpreter %.9g", vi, x, "xyzw"[c],
+                    float got = 0;
+                    if (!out_comp(p, sm, m.outputs[o].sem, m.outputs[o].index, c, got)) continue;
+                    const float want = ref[vi].v[o][c];
+                    EXPECT(close(got, want, 2e-5f, 2e-5f), "vertex %zu output %u.%c: %.9g, interpreter %.9g", vi, o, "xyzw"[c],
                            got, want);
                     if (!close(got, want, 2e-5f, 2e-5f) && test_fails == 1) dump(p);
                 }
-            }
         }
     }
 }
@@ -603,6 +623,20 @@ S::Module vs_module(uint32_t temps, uint32_t inputs, uint32_t cbuf_vec4s) {
     return m;
 }
 
+// NV4x fields beyond Tegra's: the 9-bit branch address and constants above 255
+void test_words_nv40() {
+    begin("nv40 words");
+    uint32_t w[4];
+    isa::Insn b;
+    b.sop = isa::kSBra, b.target = 0x1ab;
+    isa::encode(b, vp::kNv40.branch_bits, w);
+    EXPECT(vpsim::Machine::field(w, 29, 9) == 0x1ab, "branch address %x", vpsim::Machine::field(w, 29, 9));
+    isa::Insn c;
+    c.vop = isa::kVMov, c.vdst = 0, c.vmask = 0xf, c.cidx = 467, c.s[0].type = isa::kConst;
+    isa::encode(c, vp::kNv40.branch_bits, w);
+    EXPECT(vpsim::Machine::field(w, 76, 10) == 467, "constant %u", vpsim::Machine::field(w, 76, 10));
+}
+
 } // namespace
 
 void test_cases();
@@ -613,10 +647,22 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "-t") && i + 1 < argc) only = argv[++i];
         else seed = uint32_t(std::atoi(argv[i]));
     }
-    test_words();
-    test_cases();
-    std::printf("vp_test: %d cases, %d checks, %d failures\n", cases, checks, failures);
-    return failures ? 1 : 0;
+    struct Run {
+        const char* name;
+        const vp::Target* t;
+        const vpsim::Config* c;
+    };
+    int total = 0;
+    for (const Run& r : {Run{"tegra", &vp::kTegra, &vpsim::kTegra}, Run{"nv40", &vp::kNv40, &vpsim::kNv40}}) {
+        tgt = r.t, scfg = r.c;
+        cases = checks = failures = 0;
+        if (tegra()) test_words();
+        else test_words_nv40();
+        test_cases();
+        std::printf("vp_test %s: %d cases, %d checks, %d failures\n", r.name, cases, checks, failures);
+        total += failures;
+    }
+    return total ? 1 : 0;
 }
 
 void test_cases() {
@@ -667,13 +713,16 @@ void test_cases() {
                          "void main() { gl_Position = p; g = p.wzyx; gl_PointSize = 8.0; }\n";
         if (built(vs, b)) {
             EXPECT(b.vp.writes_psize, "writes point size");
-            EXPECT(b.vp.exports_written == 0x7, "exports written %x", b.vp.exports_written);
-            EXPECT(b.vp.exports[vp::kPointSizeExport].sem == S::Sem::kPointSize, "point size export 1");
-            EXPECT(export_of(b.vp, S::Sem::kGeneric) == 2, "generic after the point size");
+            // NV4x: point size register 6, generic varying 0 in texcoord 9 (register 16)
+            const uint32_t ps = tegra() ? vp::kPointSizeExport : vp::kNv40PointSize, gen = tegra() ? 2 : vp::kNv40Tex + 9;
+            EXPECT(b.vp.exports_written == (1u | 1u << ps | 1u << gen), "exports written %x", b.vp.exports_written);
+            EXPECT(b.vp.exports[ps].sem == S::Sem::kPointSize, "point size export %u", ps);
+            EXPECT(export_of(b.vp, S::Sem::kGeneric) == int(gen), "generic varying in export %u", gen);
+            if (!tegra()) EXPECT(b.vp.result_en == (1u << 5 | vp::result_en_texcoord(9)), "result enable %x", b.vp.result_en);
             vpsim::Machine s;
             if (run_fixed(b, {{}, {{"p", {1, 2, 3, 4}}}}, s)) {
-                expect_vec(s, vp::kPointSizeExport, {8.0f}, 1);
-                expect_vec(s, 2, {4, 3, 2, 1});
+                expect_vec(s, int(ps), {8.0f}, 1);
+                expect_vec(s, int(gen), {4, 3, 2, 1});
             }
         }
     }
@@ -897,7 +946,7 @@ void test_cases() {
         m.output(S::Sem::kViewport);
         vp::Program p;
         const char* why = nullptr;
-        EXPECT(!vp::compile(m, vp::kTegra, p, &why) && why, "viewport index output compiled");
+        EXPECT(!vp::compile(m, *tgt, p, &why) && why, "viewport index output compiled");
     }
 
     // ---- Differential tests against the IR interpreter
@@ -1081,10 +1130,43 @@ void test_cases() {
           "  vec4 b6 = b5 * 0.25 + a8, b7 = b6 + a9, b8 = b7 - a10;\n"
           "  g = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8; }\n",
           nullptr, nullptr, 1e-3f, 1e-3f});
-    diff({"many varyings",
-          "#version 120\nuniform mat4 m;\nattribute vec4 p;\nvarying vec4 v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13;\n"
-          "void main() { gl_Position = m * p; v0 = p; v1 = p * 2.0; v2 = p.wzyx; v3 = m[0]; v4 = m[1]; v5 = m[2] * p.x;\n"
-          "  v6 = vec4(1.0); v7 = -p; v8 = abs(p); v9 = p + 1.0; v10 = m[3]; v11 = p * p; v12 = p.xxyy; v13 = p.zzww; }\n"});
+    {
+        const char* many = "#version 120\nuniform mat4 m;\nattribute vec4 p;\nvarying vec4 v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13;\n"
+                           "void main() { gl_Position = m * p; v0 = p; v1 = p * 2.0; v2 = p.wzyx; v3 = m[0]; v4 = m[1]; v5 = m[2] * p.x;\n"
+                           "  v6 = vec4(1.0); v7 = -p; v8 = abs(p); v9 = p + 1.0; v10 = m[3]; v11 = p * p; v12 = p.xxyy; v13 = p.zzww; }\n";
+        if (tegra()) diff({"many varyings", many});
+        else refuse("many varyings", many, "more varyings than texcoords"); // NV4x: 10 texcoords
+    }
+    diff({"clip distances",
+          "#version 130\nuniform vec4 pl[6];\nin vec4 p;\nout vec4 g;\n"
+          "void main() { gl_Position = p; g = p.wzyx; gl_ClipDistance[0] = dot(p, pl[0]); gl_ClipDistance[1] = dot(p, pl[1]);\n"
+          "  gl_ClipDistance[2] = dot(p, pl[2]); gl_ClipDistance[3] = dot(p, pl[3]); gl_ClipDistance[4] = dot(p, pl[4]);\n"
+          "  gl_ClipDistance[5] = dot(p, pl[5]); }\n"});
+    diff({"clip distances, fog and point size",
+          "#version 130\nuniform vec4 pl[4];\nin vec4 p;\n"
+          "void main() { gl_Position = p; gl_FogFragCoord = p.w * 2.0; gl_PointSize = abs(p.x) + 1.0;\n"
+          "  gl_ClipDistance[3] = dot(p, pl[3]); gl_ClipDistance[1] = dot(p, pl[1]);\n"
+          "  if (p.y > 0.5) { gl_ClipDistance[0] = -1.0; return; }\n  gl_ClipDistance[0] = dot(p, pl[0]); }\n"});
+    if (!tegra()) {
+        refuse("seven clip distances",
+               "#version 130\nin vec4 p;\nvoid main() { gl_Position = p; gl_ClipDistance[0] = p.x; gl_ClipDistance[6] = p.y; }\n",
+               "clip distances");
+        std::string vs = "#version 120\nuniform int n;\nattribute vec4 p;\nvarying vec4 g;\nvoid main() { vec4 a = p;\n";
+        for (int i = 0; i < 140; ++i) vs += "  a = a * a.yzwx + p.wzyx;\n";
+        vs += "  for (int i = 0; i < n + 4; ++i) a = a * 0.5 + p;\n  g = a; gl_Position = p; }\n";
+        diff({"branch beyond instruction 255", vs, nullptr, nullptr, 1e-3f, 1e-3f});
+    }
+    if (!tegra()) {
+        diff({"ten varyings and colours",
+              "#version 120\nuniform mat4 m;\nattribute vec4 p;\nvarying vec4 v0, v1, v2, v3, v4, v5, v6, v7, v8, v9;\n"
+              "void main() { gl_Position = m * p; v0 = p; v1 = p * 2.0; v2 = p.wzyx; v3 = m[0]; v4 = m[1]; v5 = m[2] * p.x;\n"
+              "  v6 = vec4(1.0); v7 = -p; v8 = abs(p); v9 = p + 1.0; gl_FrontColor = p.yxzw; gl_FrontSecondaryColor = m[3];\n"
+              "  gl_BackColor = -p; gl_BackSecondaryColor = p * 0.5; gl_FogFragCoord = p.z; }\n"});
+        refuse("varyings collide with texcoords",
+               "#version 120\nattribute vec4 p;\nvarying vec4 v0, v1, v2, v3, v4, v5, v6, v7, v8, v9;\n"
+               "void main() { gl_Position = p; v0 = p; v1 = p * 2.0; v2 = -p; v3 = p.yxwz; v4 = p * p; v5 = p.xxyy; v6 = p.zzww;\n"
+               "  v7 = p + 1.0; v8 = abs(p); v9 = p - 1.0; gl_TexCoord[0] = p * 3.0; }\n", "texcoord");
+    }
 
     // ---- Hand-built IR
     {
@@ -1177,7 +1259,7 @@ void test_cases() {
     refuse("bit reinterpretation", "#version 130\nin vec4 p;\nvoid main() { gl_Position = p * float(int(p.x) ^ int(p.y)); }\n", "");
     {
         std::string vs = "#version 120\nattribute vec4 p;\nvarying vec4 g;\nvoid main() { vec4 a = p;\n";
-        for (int i = 0; i < 300; ++i) vs += "  a = a * a.yzwx + p.wzyx;\n";
+        for (int i = 0; i < (tegra() ? 300 : 600); ++i) vs += "  a = a * a.yzwx + p.wzyx;\n";
         vs += "  g = a; gl_Position = p; }\n";
         refuse("too long", vs, "instruction memory");
     }
@@ -1189,7 +1271,10 @@ void test_cases() {
         vs += "  g = s; gl_Position = p; }\n";
         refuse("out of temps", vs, "temporaries");
     }
-    refuse("relative constants beyond 256", "#version 120\nuniform vec4 c[300];\nattribute vec4 p;\n"
-                                             "void main() { gl_Position = c[int(p.x)]; }\n",
-           "constant memory");
+    refuse("relative constants beyond the memory",
+           std::string("#version 120\nuniform vec4 c[") + (tegra() ? "300" : "500") + "];\nattribute vec4 p;\n"
+           "void main() { gl_Position = c[int(p.x)]; }\n", "constant memory");
+    if (!tegra())
+        diff({"relative constants beyond 256", "#version 120\nuniform vec4 c[400];\nattribute vec4 p;\n"
+              "void main() { gl_Position = c[int(abs(p.x) * 190.0)] + c[399]; }\n"});
 }

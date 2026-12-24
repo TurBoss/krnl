@@ -98,7 +98,7 @@ isa::Src hw_src(const Opnd& o, isa::Insn& h) {
     case File::kReg: s.type = isa::kTemp, s.reg = static_cast<uint8_t>(o.index); break;
     case File::kAttr: s.type = isa::kAttr, h.attr = static_cast<uint8_t>(o.index); break;
     case File::kConst:
-        s.type = isa::kConst, h.cidx = static_cast<uint8_t>(o.index);
+        s.type = isa::kConst, h.cidx = static_cast<uint16_t>(o.index);
         if (o.rel) h.const_rel = true;
         break;
     default: s = isa::Src{}; break;

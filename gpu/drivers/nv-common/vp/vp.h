@@ -14,19 +14,37 @@
 // are kept as floats and stay exact within +-2^24; booleans are 1.0 / 0.0.
 namespace fb::nv::vp {
 
-constexpr uint32_t kAttribs = 16, kTemps = 32, kMaxExports = 16;
+constexpr uint32_t kAttribs = 16, kTemps = 32;
 constexpr uint32_t kPositionExport = 0, kPointSizeExport = 1; // point size in .x, right after the position
 
 // How module outputs take output registers
 enum class Outputs : uint8_t {
     kList, // position 0, point size 1 when written, the others in module order after them (Tegra)
+    // NV4x result registers (nouveau nv40_vertprog.h:95-104): position 0, colours 1-2, back colours 3-4, fog 5 .x,
+    // point size 6 .x, clip distances 0-2 in 5 .yzw and 3-5 in 6 .yzw, texcoords from 7, see texcoord_reg()
+    kNv40,
 };
 struct Target {
     uint32_t insns, consts, exports;
     uint8_t branch_bits; // width of the branch and call address, from instruction bit 29 up
     Outputs outputs;
+    uint8_t texcoords; // kNv40: texcoord result registers
 };
-inline constexpr Target kTegra{256, 256, 16, 8, Outputs::kList};
+inline constexpr Target kTegra{256, 256, 16, 8, Outputs::kList, 0};
+// 512 instructions and 468 constants: nouveau nv30_screen.c (PIPE_SHADER_CAP_MAX_INSTRUCTIONS, const buffer size)
+inline constexpr Target kNv40{512, 468, 17, 9, Outputs::kNv40, 10};
+
+constexpr uint8_t kNv40Fog = 5, kNv40PointSize = 6, kNv40Tex = 7, kNoTexcoord = 0xff;
+// Texcoord of a varying: fixed-function texcoord n in n, generic varying g from the last one down, so that both
+// shader stages place them alike without linking. kNoTexcoord when they collide or run out.
+constexpr uint8_t texcoord_of(gpu::shader::Sem sem, uint8_t index, uint8_t texcoords) {
+    if (sem == gpu::shader::Sem::kTexCoord) return index < texcoords ? index : kNoTexcoord;
+    if (sem == gpu::shader::Sem::kGeneric) return index < texcoords ? static_cast<uint8_t>(texcoords - 1 - index) : kNoTexcoord;
+    return kNoTexcoord;
+}
+// NV40_3D_VP_RESULT_EN bits (nouveau nvfx_vertprog.c:258-262, nvfx_fragprog.c:881-914)
+constexpr uint32_t result_en_texcoord(uint8_t tc) { return tc < 8 ? 0x4000u << tc : 0x1000u << (tc - 8); }
+constexpr uint32_t kResultEnClip0 = 1u << 6;
 
 // Constant slot: the driver uploads slot i to VP constant i (from address 0) before the draw
 enum class ConstKind : uint8_t {
@@ -49,6 +67,7 @@ struct Export {
     uint8_t index = 0;
     uint8_t mask = 0;     // components written (bit 0 = x)
     bool clamped = false; // every write was clamped to [0, 1]
+    uint8_t clip = 0xff;  // kNv40: .yzw hold clip distances clip .. clip + 2 (of those written), .x the output, if any
 };
 
 struct Program {
@@ -59,7 +78,9 @@ struct Program {
     // fetch converts to floats without normalizing (the shader expects their value, not raw bits)
     uint16_t attribs = 0, int_attribs = 0;
     gpu::Vec<Export> exports; // index = export register, entries 0 .. exports.size() - 1
-    uint16_t exports_written = 0;
+    uint32_t exports_written = 0;
+    uint32_t result_en = 0; // kNv40: result registers the program writes, as NV40_3D_VP_RESULT_EN
+    uint8_t clip_dists = 0; // clip distances written
     bool writes_psize = false;
     uint32_t insns() const { return static_cast<uint32_t>(words.size() / 4); }
 };
