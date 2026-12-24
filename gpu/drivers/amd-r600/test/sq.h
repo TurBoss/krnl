@@ -351,6 +351,7 @@ inline Fmt fmt_info(uint32_t f)
     case 25: return m(4, {10, 10, 10, 2});
     case 26: return m(4, {8, 8, 8, 8});
     case 27: return m(4, {2, 10, 10, 10});
+    case 28: return m(8, {32, 8, 24}, true); // X24_8_32_FLOAT: the float, then stencil; read through X only
     case 29: return m(8, {32, 32});
     case 30: return m(8, {32, 32}, true);
     case 31: return m(8, {16, 16, 16, 16});

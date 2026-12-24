@@ -1111,7 +1111,7 @@ private:
         const std::string name = "CB_COLOR" + std::to_string(n);
         cs.info = info;
         cs.fmt = sqi::fmt_info(format);
-        if (!cs.fmt.bytes || cs.fmt.bc || cs.fmt.pf == 2 || (format == 17 && !(n == 0 && R(kDbRenderControl) & 4)) || format == 19) return fail(name + "_INFO FORMAT " + std::to_string(format) + " is not modelled"), false;
+        if (!cs.fmt.bytes || cs.fmt.bc || cs.fmt.pf == 2 || ((format == 17 || format == 28) && !(n == 0 && R(kDbRenderControl) & 4)) || format == 19) return fail(name + "_INFO FORMAT " + std::to_string(format) + " is not modelled"), false;
         if (number == 2 || number == 3) return fail(name + "_INFO NUMBER_TYPE " + std::to_string(number) + " is not modelled"), false;
         if (number == 6 && format != 26) return fail(name + "_INFO NUMBER_SRGB: only COLOR_8_8_8_8 allows sRGB (R6xx registers)"), false;
         if ((format == 13 || format == 29 || format == 34) && number != 4 && number != 5 && number != 7)
@@ -1398,13 +1398,13 @@ private:
             // in its second (R6xx registers: "CB must be programmed to the desired destination format")
             if (dc & 4 || (dc & 1 && R(kDbStencilRefMask) >> 16 & 0xff && dc >> 17 & 7))
                 fail("DEPTH_COPY with Z or stencil writes is not modelled");
-            if ((rc >> 2 & 1) != 1 || (rc >> 3 & 1) != (format == 3 ? 1u : 0u))
-                fail("DB_RENDER_CONTROL DEPTH_COPY and STENCIL_COPY other than both of DEPTH_8_24 or depth alone are not modelled");
+            if ((rc >> 2 & 1) != 1 || (rc >> 3 & 1) != (format == 3 || format == 7 ? 1u : 0u))
+                fail("DB_RENDER_CONTROL DEPTH_COPY and STENCIL_COPY other than both with stencil or depth alone are not modelled");
         }
         const uint32_t at = R(kSxAlphaTestControl);
         if (at & 8 && !(at >> 8 & 1) && (sc >> 4 & 3) && dc & 5)
             fail("alpha test with DB_SHADER_CONTROL Z_ORDER other than LATE_Z (UNVERIFIED: mesa r600_state.c:2876 lockups)");
-        if (format == 4 || format == 5 || format == 7) return fail("DB_DEPTH_INFO FORMAT " + std::to_string(format) + " is not modelled");
+        if (format == 4 || format == 5) return fail("DB_DEPTH_INFO FORMAT " + std::to_string(format) + " is not modelled");
         if (0xa88bu >> mode & 1) return fail("DB_DEPTH_INFO ARRAY_MODE " + std::to_string(mode) + ": the DB does not support it (R6xx registers)");
         if (mode != k1DTiledThin1 && mode != k2DTiledThin1) return fail("DB_DEPTH_INFO ARRAY_MODE " + std::to_string(mode) + " is not modelled");
         if (info >> 25 & 1) return fail("DB_DEPTH_INFO TILE_SURFACE_ENABLE (HTILE) is not modelled");
@@ -1417,10 +1417,10 @@ private:
         // SLICE_TILE_MAX may exceed the slice "to be able to rotate the tile pattern" (R6xx registers DB_DEPTH_SIZE)
         s.height = static_cast<uint32_t>((uint64_t{size >> 10 & 0xfffff} + 1) * 64 / s.pitch);
         s.height &= ~(s.array_mode == k2DTiledThin1 ? 8 * tiling().pipes - 1 : 7u);
-        s.bpe = format == 1 ? 2 : 4, s.t = tiling();
+        s.bpe = format == 1 ? 2 : format == 7 ? 8 : 4, s.t = tiling();
         std::string why;
         if (!surf_check(s, why)) return fail("DB: " + why);
-        db_.format = format, db_.stencil = format == 3, db_.ok = (dc & 3) != 0, db_.copy = copy;
+        db_.format = format, db_.stencil = format == 3 || format == 7, db_.ok = (dc & 3) != 0, db_.copy = copy;
     }
 
     // DEPTH_COPY: the DB word of the pixel into CB_COLOR0 of the matching format (COLOR_16, COLOR_8_24, COLOR_32_FLOAT)
@@ -1429,7 +1429,8 @@ private:
         const Surf& s = db_.surf;
         const CbSurf& cs = cb_[0];
         if (!cs.ok) return fail("DEPTH_COPY without CB_COLOR0");
-        const uint32_t cf = cs.info >> 2 & 0x3f, want = db_.format == 1 ? 5u : db_.format == 3 ? 17u : 14u;
+        const uint32_t cf = cs.info >> 2 & 0x3f;
+        const uint32_t want = db_.format == 1 ? 5u : db_.format == 3 ? 17u : db_.format == 7 ? 28u : 14u;
         if (cf != want || cs.surf.bpe != s.bpe) return fail("DEPTH_COPY into CB_COLOR0 FORMAT " + std::to_string(cf) + " is not modelled");
         if ((R(kCbShaderMask) & 15) != 15 || (R(kCbTargetMask) & 15) != 15 || R(kCbColorControl) >> 16 != 0xcc || R(kCbColorControl) >> 8 & 1)
             return fail("DEPTH_COPY with CB masks, blending or ROP3 is not modelled");
@@ -1457,11 +1458,12 @@ private:
         if (!p) return fail("DB: pixels outside VRAM"), false;
         cache_read(dbc_, "DB", 1, addr, s.bpe);
         const uint32_t dc = R(kDbDepthControl);
-        const bool flt = db_.format == 6;
+        const bool flt = db_.format == 6 || db_.format == 7, wide = db_.format == 7;
         const uint32_t old = s.bpe == 2 ? abi::rd_le16(p) : abi::rd_le32(p);
-        // UNVERIFIED: DEPTH_8_24 holds depth in bits 23:0 and stencil in 31:24, as CB COLOR_8_24 names it
+        // UNVERIFIED: DEPTH_8_24 holds depth in bits 23:0 and stencil in 31:24, as CB COLOR_8_24 names it;
+        // DEPTH_X24_8_32_FLOAT the float in the first word and stencil in bits 7:0 of the second (COLOR_X24_8_32_FLOAT)
         const uint32_t zmax = db_.format == 1 ? 0xffffu : 0xffffffu;
-        const uint32_t oz = flt ? old : old & zmax, os = db_.stencil ? old >> 24 : 0;
+        const uint32_t oz = flt ? old : old & zmax, os = wide ? p[4] : db_.stencil ? old >> 24 : 0;
         double z = o.depth ? sqi::uf(o.z) : o.zi;
         if (!(R(kDbRenderOverride) >> 16 & 1)) // DISABLE_VIEWPORT_CLAMP
             z = std::max<double>(sqi::uf(R(kPaScVportZmin0)), std::min<double>(z, sqi::uf(R(kPaScVportZmax0))));
@@ -1503,6 +1505,8 @@ private:
             const uint32_t z2 = zw ? nz : oz;
             if (s.bpe == 2) {
                 abi::wr_le16(p, static_cast<uint16_t>(z2));
+            } else if (wide) {
+                abi::wr_le32(p, z2), p[4] = static_cast<uint8_t>(ns);
             } else {
                 abi::wr_le32(p, flt ? z2 : z2 | (db_.stencil ? ns : old >> 24) << 24);
             }
@@ -1885,7 +1889,7 @@ private:
         const int32_t bits = sext(fmt & 0xff, 8);
         if (db_.ok) {
             // "for fixed point formats ... -16, -24, for float formats ... mantissa bits (i.e. -23)"
-            const bool flt = db_.format == 6;
+            const bool flt = db_.format == 6 || db_.format == 7;
             const int32_t want = flt ? -23 : db_.format == 1 ? -16 : -24;
             if (bits != want || static_cast<bool>(fmt >> 8 & 1) != flt)
                 fail("PA_SU_POLY_OFFSET_DB_FMT_CNTL does not match DB_DEPTH_INFO FORMAT " + std::to_string(db_.format));

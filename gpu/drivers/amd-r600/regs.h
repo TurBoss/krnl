@@ -138,13 +138,14 @@ enum ArrayMode : uint32_t { kLinearGeneral = 0, kLinearAligned = 1, k1dTiledThin
 // NUMBER_TYPE / NUM_FORMAT
 enum NumberType : uint32_t { kNumUnorm = 0, kNumSnorm = 1, kNumUint = 4, kNumSint = 5, kNumSrgb = 6, kNumFloat = 7 };
 // DB formats
-enum DepthFormat : uint32_t { kDepthInvalid = 0, kDepth16 = 1, kDepthX8_24 = 2, kDepth8_24 = 3, kDepth32Float = 6 };
+enum DepthFormat : uint32_t { kDepthInvalid = 0, kDepth16 = 1, kDepthX8_24 = 2, kDepth8_24 = 3, kDepth32Float = 6,
+                              kDepthX24_8_32Float = 7 };
 
 // Colour and texture data formats (CB FORMAT; SQ_TEX_RESOURCE_WORD1 and VTX DATA_FORMAT: R700 ISA VTX_WORD1)
 enum DataFormat : uint32_t {
     kFmtInvalid = 0, kFmt8 = 1, kFmt4_4 = 2, kFmt3_3_2 = 3, kFmt16 = 5, kFmt16Float = 6, kFmt8_8 = 7,
     kFmt5_6_5 = 8, kFmt6_5_5 = 9, kFmt1_5_5_5 = 10, kFmt4_4_4_4 = 11, kFmt5_5_5_1 = 12, kFmt32 = 13,
-    kFmt32Float = 14, kFmt16_16 = 15, kFmt16_16Float = 16, kFmt8_24 = 17, kFmt24_8 = 19, kFmt10_11_11 = 21,
+    kFmt32Float = 14, kFmt16_16 = 15, kFmt16_16Float = 16, kFmt8_24 = 17, kFmtX24_8_32Float = 28, kFmt24_8 = 19, kFmt10_11_11 = 21,
     kFmt11_11_10 = 23, kFmt2_10_10_10 = 25, kFmt8_8_8_8 = 26, kFmt10_10_10_2 = 27, kFmt32_32 = 29,
     kFmt32_32Float = 30, kFmt16_16_16_16 = 31, kFmt16_16_16_16Float = 32, kFmt32_32_32_32 = 34,
     kFmt32_32_32_32Float = 35, kFmt32_32_32Float = 48, kFmtBc1 = 49, kFmtBc2 = 50, kFmtBc3 = 51,

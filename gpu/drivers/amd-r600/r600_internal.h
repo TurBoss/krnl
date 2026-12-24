@@ -99,8 +99,8 @@ struct Retired {
     uint32_t seq;
 };
 
-// Colour copy of a Z24S8 texture for sampling, laid out like it: the texture unit reads DEPTH_8_24 only from
-// COLOR_8_24 tiles (UNVERIFIED in AMD documents; Mesa r600_texture.c:985 samples only Z16/Z32F in place)
+// Colour copy of a Z24S8 or Z32F_S8X24 texture for sampling, laid out like it: the texture unit reads them only from
+// COLOR_8_24 / COLOR_X24_8_32_FLOAT tiles (UNVERIFIED in AMD documents; Mesa r600_texture.c:985 samples only Z16/Z32F in place)
 struct ZsCopy {
     uint64_t tex = 0, tex_bytes = 0; // the depth texture
     uint64_t off = 0;                // the copy, tex_bytes long

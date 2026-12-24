@@ -118,7 +118,7 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatTexArray | abi::kPipeFeatTexCompressed | abi::kPipeFeatInstancing |
                  abi::kPipeFeatIndepEnable | abi::kPipeFeatTexOffset | abi::kPipeFeatCubeFaces |
                  abi::kPipeFeatFmtWide | abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexRgtc |
-                 abi::kPipeFeatSrgb | abi::kPipeFeatShadow;
+                 abi::kPipeFeatSrgb | abi::kPipeFeatShadow | abi::kPipeFeatDepthFloat;
     // CB_BLEND0-7_CONTROL with PER_MRT_BLEND; UNVERIFIED that the R600 itself lacks them (Mesa r600_state.c:331)
     if (d->family != Family::kR600) c.features |= abi::kPipeFeatIndepBlend;
     c.max_tex_size = kMaxDim, c.max_cube_size = kMaxDim, c.max_layers = kMaxDim;
@@ -365,8 +365,9 @@ void zs_forget(R600Dev* d, uint64_t off, uint64_t bytes) {
 
 namespace {
 
-// The COLOR_8_24 copy of a Z24S8 texture at off: DEPTH_COPY of each level and layer the DB wrote since the last one
-bool zs_copy(R600Dev* d, const P::Texture& t, const Surf& s, uint64_t& off) {
+// The colour copy of a Z24S8 or Z32F_S8X24 texture at off: DEPTH_COPY of each level and layer the DB wrote since
+// the last one, in COLOR_8_24 or COLOR_X24_8_32_FLOAT
+bool zs_copy(R600Dev* d, const P::Texture& t, const Surf& s, uint32_t db, uint64_t& off) {
     ZsCopy* z = nullptr;
     for (ZsCopy& e : d->zs_copies)
         if (e.tex == t.mem.vram) z = &e;
@@ -390,10 +391,11 @@ bool zs_copy(R600Dev* d, const P::Texture& t, const Surf& s, uint64_t& off) {
                 if (!tex_image(d, t, level, layer, true, src)) return false;
                 dst = src;
                 dst.off = z->off + (src.off - t.mem.vram), dst.tile_type = 0;
-                dst.format = kFmt8_24, dst.number = kNumUnorm, dst.swap = 0;
+                const bool flt = db == kDepthX24_8_32Float;
+                dst.format = flt ? kFmtX24_8_32Float : kFmt8_24, dst.number = flt ? kNumFloat : kNumUnorm, dst.swap = 0;
                 RectShader ps;
                 ps.off = d->ps_fill, ps.gprs = d->ps_fill_gprs, ps.consts = black, ps.nconst = 1;
-                ps.zs = &src, ps.zs_format = kDepth8_24;
+                ps.zs = &src, ps.zs_format = db;
                 const uint32_t rect[6] = {0, 0, src.width, src.height, 0, 0};
                 if (!draw_rects(d, dst, ps, rect, 1)) return false;
             }
@@ -405,7 +407,7 @@ bool zs_copy(R600Dev* d, const P::Texture& t, const Surf& s, uint64_t& off) {
 
 // Texture of a sampler unit: the whole chain from its base level, with the format's DST_SEL after the view swizzle.
 // Depth reads as R: Z16 and Z32F in the DB's tiles (TILE_TYPE 1, UNVERIFIED in AMD documents: Mesa
-// r600_texture.c:974), Z24S8 from its colour copy
+// r600_texture.c:974), Z24S8 and Z32F_S8X24 from their colour copies
 bool bind_image(R600Dev* d, const P::Texture& t, Image& img) {
     using T = abi::PipeTexTarget;
     if (t.stencil || t.samples > 1 || t.first_layer || (t.layers && t.layers != t.depth) || (!t.driver_layout && !t.driver_zs)) return false;
@@ -416,12 +418,13 @@ bool bind_image(R600Dev* d, const P::Texture& t, Image& img) {
     if (depth) {
         const PipeFmt as = db == kDepth16 ? PipeFmt::kR16Unorm : db == kDepth32Float ? PipeFmt::kR32Float : PipeFmt::kNone;
         if (as != PipeFmt::kNone) fmt_desc(as, f);
-        else f = {kFmt8_24, kNumUnorm, ~0u, {kSelX, kSel0, kSel0, kSel1}, 4, 1, true};
+        else if (db == kDepth8_24) f = {kFmt8_24, kNumUnorm, ~0u, {kSelX, kSel0, kSel0, kSel1}, 4, 1, true};
+        else f = {kFmtX24_8_32Float, kNumFloat, ~0u, {kSelX, kSel0, kSel0, kSel1}, 8, 1, true};
     }
     if ((!depth && !fmt_desc(t.fmt, f)) || !tex_surf(d, t, s)) return false;
     uint64_t at = t.mem.vram;
-    const bool copy = depth && db == kDepth8_24 && !d->zs_direct;
-    if (copy && !zs_copy(d, t, s, at)) return false;
+    const bool copy = depth && (db == kDepth8_24 || db == kDepthX24_8_32Float) && !d->zs_direct;
+    if (copy && !zs_copy(d, t, s, db, at)) return false;
     const SurfLevel& l = s.level[0];
     img.off = at, img.mode = l.mode, img.bpe = s.bpe, img.rows = l.height;
     img.pitch = l.pitch * s.block, img.width = t.width;
@@ -706,7 +709,7 @@ void emit_raster(Commands& c, const P::State& st, const P::Draw& draw, const Fra
     float units = rs.offset_units;
     uint32_t fmt = 0;
     if (f.has_z && f.z.format == kDepth16) fmt = 0xf0u, units *= 4.0f;            // -16 bits
-    else if (f.has_z && f.z.format == kDepth32Float) fmt = 0xe9u | 1u << 8;       // -23, float
+    else if (f.has_z && (f.z.format == kDepth32Float || f.z.format == kDepthX24_8_32Float)) fmt = 0xe9u | 1u << 8; // -23, float
     else fmt = 0xe8u, units *= 2.0f;                                              // -24 bits
     c.set(kPaSuPolyOffsetDbFmtCntl, fmt);
     c.set(kPaSuPolyOffsetClamp, f2u(rs.offset_clamp));

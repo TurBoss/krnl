@@ -265,6 +265,7 @@ uint32_t comp_bits(uint32_t format) {
         return 16;
     case kFmt8_24: return 24;
     case kFmt32: case kFmt32_32: case kFmt32_32_32_32: case kFmt32Float: case kFmt32_32Float: case kFmt32_32_32_32Float:
+    case kFmtX24_8_32Float:
         return 32;
     default: return 8;
     }
@@ -282,7 +283,7 @@ void emit_target(Commands& c, const Image& img, uint32_t slot) {
     const uint32_t tiles = img.pitch / 8 * (img.rows / 8);
     const bool integer = img.number == kNumUint || img.number == kNumSint;
     uint32_t info = cb_format(img.format) | cb_array_mode(img.mode) | cb_number_type(img.number) | cb_comp_swap(img.swap);
-    info |= integer ? kCbBlendBypass : kCbBlendClamp;
+    info |= integer ? kCbBlendBypass : img.number == kNumFloat ? 0u : kCbBlendClamp;
     if (blend_float32(img)) info |= 1u << 23;
     c.set(kCbColor0Base + r, static_cast<uint32_t>(at >> 8));
     c.set(kCbColor0Size + r, (img.pitch / 8 - 1) | (tiles - 1) << 10);
@@ -362,7 +363,7 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
         c.set(kDbDepthView, 0u);
         c.set(kDbDepthInfo, db_format(ps.zs_format) | db_array_mode(z.mode));
         c.base_update(1u);
-        c.set(kDbRenderControl, kDbDepthCopy | (ps.zs_format == kDepth8_24 ? kDbStencilCopy : 0u) | kDbCopyCentroid);
+        c.set(kDbRenderControl, kDbDepthCopy | (ps.zs_format == kDepth8_24 || ps.zs_format == kDepthX24_8_32Float ? kDbStencilCopy : 0u) | kDbCopyCentroid);
     } else {
         c.set(kDbDepthInfo, 0u);
     }

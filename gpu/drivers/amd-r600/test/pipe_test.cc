@@ -229,7 +229,7 @@ struct Zs {
 
 Zs depth_target(PipeFmt fmt, uint32_t w, uint32_t h) {
     Zs z;
-    const uint32_t bpe = fmt == PipeFmt::kZ16Unorm ? 2 : 4;
+    const uint32_t bpe = P::fmt_info(fmt).bytes;
     z.card.fmt = z.ref.fmt = fmt, z.card.width = z.ref.width = w, z.card.height = z.ref.height = h;
     const uint64_t bytes = dev()->pipe_zs_size(dev(), fmt, w, h, w * bpe);
     check(bytes != 0, "pipe_zs_size");
@@ -1089,7 +1089,7 @@ void case_blend() {
 // Depth tests on each depth format, stencil writes then tests, polygon offset
 void case_depth_stencil() {
     const std::string base = g_where;
-    for (PipeFmt zf : {PipeFmt::kZ16Unorm, PipeFmt::kZ24UnormS8Uint, PipeFmt::kZ32Float}) {
+    for (PipeFmt zf : {PipeFmt::kZ16Unorm, PipeFmt::kZ24UnormS8Uint, PipeFmt::kZ32Float, PipeFmt::kZ32FloatS8X24Uint}) {
         g_where = base + ", depth format " + std::to_string(static_cast<uint32_t>(zf));
         Prog pr;
         if (!program(pr, kVsColor, kFsColor)) return;
@@ -1108,7 +1108,7 @@ void case_depth_stencil() {
         sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
         sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil, {0, 0, 0, 1}, 0.9f, 0);
         sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kLess;
-        const bool stencil = zf == PipeFmt::kZ24UnormS8Uint;
+        const bool stencil = P::fmt_has_stencil(zf);
         if (stencil) {
             sc.st.ds.stencil = true;
             sc.st.ds.front.func = abi::PipeCompare::kAlways, sc.st.ds.front.zpass = abi::PipeStencilOp::kIncrSat;
@@ -1127,7 +1127,7 @@ void case_depth_stencil() {
         }
         sc.draw(PipePrim::kTriangles, 3 * 4, 3 * 12);
         compare(sc, "depth and stencil", 12);
-        if (zf != PipeFmt::kZ32Float) { // the words of the depth buffer as the pipe defines them (Z24S8: Z in bits 23:0)
+        if (zf == PipeFmt::kZ16Unorm || zf == PipeFmt::kZ24UnormS8Uint) { // the words of the depth buffer as the pipe defines them (Z24S8: Z in bits 23:0)
             finish();
             P::Texture zt;
             fb::r600::zs_texture(z.card, zt);
@@ -1178,8 +1178,8 @@ void case_depth_stencil() {
     g_where = base;
 }
 
-// Depth textures the DB wrote, read plain and through shadow samplers: Z16 and Z32F in the DB's tiles, Z24S8 from
-// the driver's COLOR_8_24 copy (and in place with zs_direct); depth drawn again after a read must reach the next read
+// Depth textures the DB wrote, read plain and through shadow samplers: Z16 and Z32F in the DB's tiles, Z24S8 and
+// Z32F_S8X24 from the driver's colour copy (and in place with zs_direct); depth drawn again must reach the next read
 void case_shadow() {
     const std::string base = g_where;
     const char* kFsShadow = "#version 130\nuniform sampler2D d; uniform sampler2DShadow s; in vec4 v; out vec4 c;\n"
@@ -1188,12 +1188,12 @@ void case_shadow() {
         PipeFmt fmt;
         bool direct;
     };
-    const Run runs[] = {{PipeFmt::kZ16Unorm, false}, {PipeFmt::kZ24UnormS8Uint, false}, {PipeFmt::kZ32Float, false},
-                        {PipeFmt::kZ24UnormS8Uint, true}};
+    const Run runs[] = {{PipeFmt::kZ16Unorm, false},          {PipeFmt::kZ24UnormS8Uint, false}, {PipeFmt::kZ32Float, false},
+                        {PipeFmt::kZ32FloatS8X24Uint, false}, {PipeFmt::kZ24UnormS8Uint, true},  {PipeFmt::kZ32FloatS8X24Uint, true}};
     for (const Run& r : runs) {
         g_where = base + ", shadow format " + std::to_string(static_cast<uint32_t>(r.fmt)) + (r.direct ? " in place" : "");
         fb::g_r600.zs_direct = r.direct;
-        const uint32_t w = 64, h = 48, bpe = r.fmt == PipeFmt::kZ16Unorm ? 2 : 4;
+        const uint32_t w = 64, h = 48, bpe = P::fmt_info(r.fmt).bytes;
         Tex t;
         t.card.fmt = r.fmt, t.card.target = abi::PipeTexTarget::k2D, t.card.width = w, t.card.height = h;
         t.card.driver_layout = true;
@@ -1252,7 +1252,7 @@ void case_shadow() {
         sz.st.ds.depth_func = abi::PipeCompare::kAlways;
         sz.draw(PipePrim::kTriangles, 3 * 6, 3 * 12);
         read("shadow read after depth writes");
-        if (r.fmt == PipeFmt::kZ24UnormS8Uint) {
+        if (P::fmt_has_stencil(r.fmt)) {
             const bool held = !fb::g_r600.zs_copies.empty();
             check(held != r.direct, "a colour copy %s", r.direct ? "in place" : "missing");
             finish();

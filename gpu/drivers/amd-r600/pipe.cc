@@ -98,6 +98,7 @@ bool depth_fmt(PipeFmt f, uint32_t& db, uint32_t& bpe) {
     if (f == PipeFmt::kZ16Unorm) return db = kDepth16, bpe = 2, true;
     if (f == PipeFmt::kZ24UnormS8Uint) return db = kDepth8_24, bpe = 4, true;
     if (f == PipeFmt::kZ32Float) return db = kDepth32Float, bpe = 4, true;
+    if (f == PipeFmt::kZ32FloatS8X24Uint) return db = kDepthX24_8_32Float, bpe = 8, true;
     return false;
 }
 
@@ -188,7 +189,7 @@ bool depth_image(const R600Dev* d, const P::Surface& s, Depth& z) {
     P::Texture t;
     zs_texture(s, t);
     if (!tex_image(d, t, s.driver_zs ? 0 : s.level, s.driver_zs ? 0 : s.layer, true, z.img)) return false;
-    z.stencil = z.format == kDepth8_24;
+    z.stencil = z.format == kDepth8_24 || z.format == kDepthX24_8_32Float;
     return true;
 }
 
@@ -744,7 +745,7 @@ uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
         if (fd.swap != ~0u) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     }
     uint32_t db, bpe;
-    return depth_fmt(f, db, bpe) && f != PipeFmt::kZ32Float ? c | abi::kFmtCapRender : c;
+    return depth_fmt(f, db, bpe) && f != PipeFmt::kZ32Float && f != PipeFmt::kZ32FloatS8X24Uint ? c | abi::kFmtCapRender : c;
 }
 
 void init_pipe(R600Dev* d) {
