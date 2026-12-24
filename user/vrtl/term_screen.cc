@@ -57,10 +57,12 @@ void TermScreen::frame(Machine& machine, uint64_t /*now*/) {
         _shown.assign(t.cells.size(), 0xFFFF), _row = _column = _attribute = _cursor = kNone;
         for (size_t i = 0; i < t.cells.size(); ++i) _shown[i] = static_cast<uint16_t>(~t.cells[i]);
     }
+    _row = _column = _attribute = kNone; // something else may have written to the terminal since the last frame
+    bool drawn = false;
     for (uint32_t i = 0; i < t.cells.size(); ++i) {
         const uint16_t cell = t.cells[i];
         if (cell == _shown[i]) continue;
-        _shown[i] = cell;
+        _shown[i] = cell, drawn = true;
         move(i / t.columns, i % t.columns);
         if (static_cast<uint8_t>(cell >> 8) != _attribute) set_colors(static_cast<uint8_t>(cell >> 8), t.blinks);
         const uint32_t c = cp437::glyph(static_cast<uint8_t>(cell));
@@ -70,7 +72,7 @@ void TermScreen::frame(Machine& machine, uint64_t /*now*/) {
         _column = _column + 1u < t.columns ? _column + 1u : kNone; // at the edge it stays where it is
     }
     const uint32_t cursor = t.cursor ? t.cursor_row * t.columns + t.cursor_column : kNone;
-    if (cursor == _cursor && (cursor == kNone || (_row == t.cursor_row && _column == t.cursor_column))) return;
+    if (cursor == _cursor && !drawn) return;
     if (cursor != kNone) move(t.cursor_row, t.cursor_column);
     if ((cursor == kNone) != (_cursor == kNone) || _cursor == kNone) put(cursor == kNone ? "\x1b[?25l" : "\x1b[?25h");
     _cursor = cursor;

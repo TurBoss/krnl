@@ -156,11 +156,12 @@ def check_terminal(console):
     shown = console.receive(15, b"Z")  # the last cell
     time.sleep(0.3)
     console.send(b"q")
-    cells = terminal_cells(shown + b"Z" + console.receive())
+    output = shown + b"Z" + console.receive()
+    cells = terminal_cells(output)
     want = {(0, 0): ("\u2554", 93, 40), (2, 5): ("H", 97, 44), (2, 6): ("i", 97, 44), (24, 79): ("Z", 97, 41), (3, 7): ("o", 37, 40), (3, 8): ("k", 37, 40), (10, 10): (" ", 37, 40)}
     wrong = {at: (cells.get(at), cell) for at, cell in want.items() if cells.get(at) != cell}
     if wrong:
-        raise RuntimeError(f"The text screen on the terminal is wrong (has, expected): {wrong}")
+        raise RuntimeError(f"The text screen on the terminal is wrong (has, expected): {wrong} in {output!r}")
 
 
 def check_inbound(peer):
