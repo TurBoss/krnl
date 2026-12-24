@@ -5,4 +5,4 @@
 cd "$(dirname "$0")/../../.." || exit 1
 O=objs/host/agp-gart; mkdir -p $O; rm -f $O/*
 clang++ -std=c++20 -O1 -g -Wall -Wextra -fsanitize=undefined -fsanitize-trap=all -Iinclude -I. \
-    tests/host/agp-gart/agp_gart_test.cc kern/agp.cc kern/agp/intel.cc kern/agp/ali.cc kern/agp/amd_k7.cc -o $O/agp_gart_test
+    tests/host/agp-gart/agp_gart_test.cc kern/agp.cc kern/agp/*.cc -o $O/agp_gart_test

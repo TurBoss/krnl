@@ -8,11 +8,15 @@
 // it. Families build as Linux 7.3 drivers/char/agp/Kconfig gates them: X86_32 only, X86, PPC_PMAC.
 
 #include "agp.h"
+#include "abi/ring.h"
 
 namespace kern::agp {
 
 #if defined(__i386__) || defined(__x86_64__)
-extern const Family kIntel, kAmdK7, kAli;
+extern const Family kIntel;
+#endif
+#if defined(__i386__)
+extern const Family kAli, kAmdK7;
 #endif
 
 namespace {
@@ -26,6 +30,10 @@ constexpr const Family* kFamilies[] = {
 #endif
     nullptr,
 };
+
+// agp3_generic_sizes :1401-1414
+constexpr SizeCode kAgp3Sizes[] = {{4096, 0x000}, {2048, 0x800}, {1024, 0xc00}, {512, 0xe00}, {256, 0xf00}, {128, 0xf20},
+                                   {64, 0xf30},   {32, 0xf38},   {16, 0xf3c},   {8, 0xf3e},   {4, 0xf3f}};
 
 } // namespace
 
@@ -47,6 +55,48 @@ void read_version(Ctx& c) {
         c.major = static_cast<uint8_t>(hdr >> 20 & 0xfu), c.minor = static_cast<uint8_t>(hdr >> 16 & 0xfu);
     }
     c.mode3 = (c.hw->cfg_read(c.agp, static_cast<uint16_t>(c.cap + kCapStatus)) & kMode3) != 0;
+}
+
+uint8_t find_cap(const Hw& hw, Bdf d, uint8_t id) {
+    if (!(hw.cfg_read(d, 4) >> 16 & 0x10u)) return 0; // capability list in the status register
+    uint8_t cp = static_cast<uint8_t>(hw.cfg_read(d, 0x34) & 0xfcu);
+    for (int hops = 0; hops < 48 && cp >= 0x40u; ++hops) {
+        const uint32_t w = hw.cfg_read(d, cp);
+        if ((w & 0xffu) == id) return cp;
+        cp = static_cast<uint8_t>(w >> 8 & 0xfcu);
+    }
+    return 0;
+}
+
+Sizes agp3_sizes() { return sizes(kAgp3Sizes); }
+
+int32_t agp3_probe(Ctx& c) {
+    const int32_t i = sizes(kAgp3Sizes).find(cfg16(*c.hw, c.agp, static_cast<uint16_t>(c.cap + kCapApSize)));
+    if (i < 0 || !c.bar[0]) return abi::kErrNoEnt;
+    c.size_index = i;
+    c.geo.aper_bus = c.bar[0];
+    c.geo.aper_size = uint64_t{kAgp3Sizes[i].mib} << 20;
+    c.geo.entries = c.geo.table_entries = static_cast<uint32_t>(c.geo.aper_size / kPage);
+    return 0;
+}
+
+void agp3_enable(const Ctx& c, const Tables& t) {
+    c.hw->cfg_write16(c.agp, static_cast<uint16_t>(c.cap + kCapApSize), static_cast<uint16_t>(kAgp3Sizes[c.size_index].code), 0);
+    c.hw->cfg_write(c.agp, static_cast<uint16_t>(c.cap + kCapGartLo), static_cast<uint32_t>(t.table));
+    const uint16_t ctrl = static_cast<uint16_t>(c.cap + kCapCtrl);
+    c.hw->cfg_write(c.agp, ctrl, c.hw->cfg_read(c.agp, ctrl) | kCtrlAperture | kCtrlGtlb);
+}
+
+void agp3_flush(const Ctx& c) {
+    const uint16_t ctrl = static_cast<uint16_t>(c.cap + kCapCtrl);
+    const uint32_t v = c.hw->cfg_read(c.agp, ctrl);
+    c.hw->cfg_write(c.agp, ctrl, v & ~kCtrlGtlb);
+    c.hw->cfg_write(c.agp, ctrl, v);
+}
+
+void agp3_disable(const Ctx& c) {
+    const uint16_t ctrl = static_cast<uint16_t>(c.cap + kCapCtrl);
+    c.hw->cfg_write(c.agp, ctrl, c.hw->cfg_read(c.agp, ctrl) & ~kCtrlAperture);
 }
 
 uint32_t negotiate(uint32_t bridge_status, uint32_t dev_status, uint32_t allowed, bool mode3, uint32_t errata) {

@@ -57,19 +57,28 @@ void hw_delay_us(uint32_t us) {
     while (g_hal->timer_now() < end) {}
 }
 
-bool hw_msr_read(uint32_t msr, uint64_t* v) { return cpu_reg_on(current_cpu(), msr, v, false, hal::LlcOp::kNone, true) == 0; }
-// Every online CPU gets the same value
-bool hw_msr_write_all(uint32_t msr, uint64_t v) {
-    bool ok = true;
-    for (const uint32_t cpu : g_online_cpus) {
-        uint64_t w = v;
-        ok &= cpu_reg_on(cpu, msr, &w, true, hal::LlcOp::kNone, true) == 0;
-    }
-    return ok;
+uint32_t hw_cpu_count() {
+    uint32_t n = 0;
+    for (const uint32_t cpu : g_online_cpus) (void)cpu, ++n;
+    return n;
+}
+// Online CPU number i
+bool hw_msr(uint32_t i, uint32_t msr, uint64_t* v, bool write) {
+    for (const uint32_t cpu : g_online_cpus)
+        if (!i--) return cpu_reg_on(cpu, msr, v, write, hal::LlcOp::kNone, true) == 0;
+    return false;
+}
+void* hw_alloc(size_t bytes) {
+    const hal::PhysAddr pa = g_pmm.alloc_contiguous((bytes + kern::Pmm::kPageSize - 1u) / kern::Pmm::kPageSize, kern::PageUse::kKernel);
+    return pa ? reinterpret_cast<void*>(kern::PageHeap::direct_base + static_cast<uintptr_t>(pa)) : nullptr;
+}
+void hw_release(void* p, size_t bytes) {
+    g_pmm.free_contiguous(static_cast<hal::PhysAddr>(reinterpret_cast<uintptr_t>(p) - kern::PageHeap::direct_base),
+                          (bytes + kern::Pmm::kPageSize - 1u) / kern::Pmm::kPageSize);
 }
 
-constexpr agp::Hw g_hw{hw_cfg_read, hw_cfg_write, hw_cfg_write16, hw_cfg_write8, hw_present, hw_mmio_read, hw_mmio_write, hw_map, hw_unmap,
-                       hw_delay_us, hw_msr_read, hw_msr_write_all, nullptr};
+constexpr agp::Hw g_hw{hw_cfg_read,  hw_cfg_write, hw_cfg_write16, hw_cfg_write8, hw_present, hw_mmio_read, hw_mmio_write, hw_map,
+                       hw_unmap,     hw_delay_us,  hw_cpu_count,   hw_msr,        hw_alloc,   hw_release,   nullptr};
 
 struct Gart {
     uint32_t pid = 0;
@@ -86,6 +95,26 @@ struct Gart {
     agp::Table t;
 };
 Gart g_gart;
+
+// Tables of a chipset that cannot turn translation off (Ops::keeps_translation), every entry at the scratch page, from
+// revoke until another enable has pointed the bridge elsewhere; the aperture stays closed to everyone meanwhile
+struct Sealed {
+    hal::PhysAddr table = 0, scratch = 0, scratch_leaf = 0;
+    size_t table_pages = 0;
+    kern::Vec<uint64_t> leaf_pa;
+    agp::Aperture ap; // owner 0: closed to everyone
+};
+Sealed g_sealed;
+
+void free_sealed() {
+    Sealed& s = g_sealed;
+    if (s.table) g_pmm.free_contiguous(s.table, s.table_pages);
+    for (uint64_t pa : s.leaf_pa) g_pmm.free_page(static_cast<hal::PhysAddr>(pa));
+    if (s.scratch) g_pmm.free_page(s.scratch);
+    if (s.scratch_leaf) g_pmm.free_page(s.scratch_leaf);
+    s.leaf_pa.release();
+    s.table = s.scratch = s.scratch_leaf = 0, s.table_pages = 0, s.ap = agp::Aperture{};
+}
 
 uint8_t agp_cap(const PciDevice& d) {
     if (!d.caps_ptr) return 0;
@@ -115,9 +144,11 @@ const PciDevice* chipset_dev(const agp::Chipset** row) {
     return nullptr;
 }
 
-// The display device sits at the AGP port of this chipset: directly behind a PCI-PCI bridge on its bus, or on its bus
+// The display device sits at the AGP port of this chipset: directly behind a PCI-PCI bridge on its bus, on its bus, or
+// on a root bus of its own
 bool at_port(const PciDevice& d, const PciDevice& chip, uint32_t flags) {
     if (flags & agp::kSameBus) return d.bus == chip.bus && d.parent == chip.parent;
+    if (flags & agp::kPeerRoot) return d.parent < 0 && chip.parent < 0 && d.bus != chip.bus;
     if (!(flags & agp::kBehindPort) || d.parent < 0 || static_cast<size_t>(d.parent) >= g_pci_devs.size()) return false;
     const PciDevice& up = g_pci_devs[static_cast<size_t>(d.parent)];
     return d.bus != chip.bus && up.bus == chip.bus && up.parent == chip.parent && up.cls == abi::kPciClassBridge && up.sub == 4;
@@ -153,16 +184,14 @@ void sync_pages(uint32_t page, uint32_t n) {
 }
 
 void unbind(uint32_t page, uint32_t n) {
-    sync_pages(page, n);
-    g_gart.t.clear(page, n);
-    sync(page, n);
-    g_gart.t.untag(page, n, [](uint32_t shm, uint32_t pages) { shm_unref(shm, pages); });
+    g_gart.t.unbind(page, n, sync_pages, sync, [](uint32_t shm, uint32_t pages) { shm_unref(shm, pages); });
 }
 
 void free_tables() {
     Gart& g = g_gart;
     if (g.c.regs) g.c.hw->unmap(g.c.regs, g.c.regs_len);
     if (g.c.aper_map) g.c.hw->unmap(g.c.aper_map, g.c.aper_map_len);
+    if (g.c.saved) g.c.hw->release(g.c.saved, g.c.saved_bytes);
     if (g.table) g_pmm.free_contiguous(g.table, g.table_pages);
     for (uint64_t pa : g.leaf_pa) g_pmm.free_page(static_cast<hal::PhysAddr>(pa));
     if (g.tags) g_pmm.free_contiguous(g.tags, g.tag_pages);
@@ -171,6 +200,17 @@ void free_tables() {
     g.leaf_pa.release(), g.leaf.release();
     g.pid = 0, g.dev = -1, g.dev_cap = 0, g.c = agp::Ctx{}, g.table = g.tags = g.scratch = g.scratch_leaf = 0;
     g.table_pages = g.tag_pages = 0, g.aper_cpu = 0, g.t = agp::Table{};
+}
+
+// After unbind of everything: every entry at the scratch page, flushed, no shm reference left. The table levels and
+// the scratch pages move to g_sealed; free_tables then leaves them alone
+void seal() {
+    Gart& g = g_gart;
+    Sealed& s = g_sealed;
+    s.table = g.table, s.table_pages = g.table_pages, s.scratch = g.scratch, s.scratch_leaf = g.scratch_leaf;
+    s.leaf_pa.swap(g.leaf_pa);
+    s.ap = agp::Aperture{g.aper_cpu, g.c.geo.cpu_view ? g.c.geo.aper_size : 0, 0};
+    g.table = g.scratch = g.scratch_leaf = 0, g.table_pages = 0;
 }
 
 // Everything bound goes, then AGP and translation are off (the device first, then the bridge), then no directory
@@ -185,10 +225,15 @@ void revoke() {
     }
     c.hw->cfg_write(c.agp, static_cast<uint16_t>(c.cap + agp::kCapCommand), 0);
     c.ops->disable(c);
-    g_gart.t.teardown_dir();
-    if (g_gart.c.geo.dir == agp::Dir::kMemAbsolute || g_gart.c.geo.dir == agp::Dir::kMemRelative) clean(g_gart.table, agp::kPage);
+    if (c.ops->unclaim) c.ops->unclaim(c);
+    if (c.ops->keeps_translation) {
+        seal();
+    } else {
+        g_gart.t.teardown_dir();
+        if (g_gart.c.geo.dir == agp::Dir::kMemAbsolute || g_gart.c.geo.dir == agp::Dir::kMemRelative) clean(g_gart.table, agp::kPage);
+    }
     cache_wb_other_cpus();
-    kwrite("[kern] agp: GART of pid %u off\n", g_gart.pid);
+    kwrite("[kern] agp: GART of pid %u off%s\n", g_gart.pid, c.ops->keeps_translation ? ", its tables kept and the aperture closed" : "");
     free_tables();
 }
 
@@ -275,16 +320,22 @@ int32_t enable(Task* t, const PciDevice& d, int32_t dev, abi::AgpGart& a) {
     const uint32_t cmd = rc ? 0 : agp::command(c, c.hw->cfg_read(c.agp, static_cast<uint16_t>(c.cap + agp::kCapStatus)),
                                                g_hal->pci_read32(d.bus, d.slot, d.func, static_cast<uint16_t>(dev_cap + agp::kCapStatus)), a.mode);
     if (rc == 0 && !cmd) rc = abi::kErrNotImpl;
+    if (rc == 0 && c.ops->claim) rc = c.ops->claim(c);
     if (rc) {
         free_tables();
         return rc;
     }
     c.ops->enable(c, agp::Tables{g.table, g.leaf_pa.begin(), static_cast<uint32_t>(g.leaf_pa.size()), g.scratch});
+    if (g_sealed.table || g_sealed.scratch) {
+        c.ops->flush(c); // the bridge reads the new tables only
+        free_sealed();
+    }
     agp::write_command(c, agp::Bdf{d.bus, d.slot, d.func}, dev_cap, cmd | agp::kEnable);
     g.pid = t->pid, g.dev = dev, g.dev_cap = dev_cap;
     a.aper_pa = c.geo.aper_bus, a.aper_size = c.geo.aper_size, a.command = cmd | agp::kEnable;
-    kwrite("[kern] agp: %s GART for %02x:%02x.%u, aperture 0x%llx %llu KiB, command 0x%x\n", row->name, d.bus, d.slot, d.func,
-           static_cast<unsigned long long>(c.geo.aper_bus), static_cast<unsigned long long>(c.geo.aper_size >> 10), a.command);
+    kwrite("[kern] agp: %s GART for %02x:%02x.%u, aperture 0x%llx %llu KiB, command 0x%x%s\n", row->name, d.bus, d.slot, d.func,
+           static_cast<unsigned long long>(c.geo.aper_bus), static_cast<unsigned long long>(c.geo.aper_size >> 10), a.command,
+           row->flags & agp::kUnverified ? " (UNVERIFIED chipset entry)" : "");
     return abi::kErrOk;
 }
 
@@ -334,8 +385,8 @@ int32_t agp_gart_op(Task* t, const abi::Sqe& sqe) {
         const kern::ShmRef* r = process_of(t).vm.shm(a.shm);
         if (!r || !r->owned || !r->dma) return abi::kErrPerm;
     }
-    if (!g_gart.pid) return abi::kErrNoEnt;
-    if (g_gart.pid != t->pid || g_gart.dev != dev) return abi::kErrPerm;
+    if (!g_gart.pid) return abi::kErrNoEnt; // sealed tables bind nothing either
+    if (!agp::Aperture{0, 0, g_gart.pid}.binds(t->pid) || g_gart.dev != dev) return abi::kErrPerm;
     switch (a.action) {
     case abi::kAgpGartBind: return bind(a);
     case abi::kAgpGartUnbind:
@@ -354,8 +405,8 @@ void agp_gart_unbound(const PciDevice& d) {
 
 // Whether CPU addresses [pa, pa + bytes) meet the aperture of the GART of another process
 bool agp_aperture_closed(uint32_t pid, uint64_t pa, uint64_t bytes) {
-    return g_gart.pid && g_gart.c.geo.cpu_view && g_gart.pid != pid && pa < g_gart.aper_cpu + g_gart.c.geo.aper_size &&
-           g_gart.aper_cpu < pa + bytes;
+    const agp::Aperture on{g_gart.aper_cpu, g_gart.c.geo.cpu_view ? g_gart.c.geo.aper_size : 0, g_gart.pid};
+    return g_sealed.ap.closed_to(pid, pa, bytes) || (g_gart.pid && on.closed_to(pid, pa, bytes));
 }
 
 } // namespace kern_int

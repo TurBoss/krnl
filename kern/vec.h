@@ -59,6 +59,12 @@ public:
 
     void clear() { size_ = 0; }
 
+    // Exchanges the storage of two vectors
+    void swap(Vec& o) {
+        Vec t = *this;
+        *this = o, o = t;
+    }
+
     // Returns the storage pages; the vector is empty and reusable afterwards.
     void release() {
         if (pa_ != 0 && PageHeap::pmm) PageHeap::pmm->free_contiguous(pa_, pages_);
