@@ -7,6 +7,7 @@
 #include "core/mem.h"
 #include "core/shader/fmath.h"
 #include "core/shader/interp.h"
+#include "core/util/geom_rules.h"
 #include "core/util/sw_fmt.h"
 #include "core/util/sw_mem.h"
 #include "core/util/sw_pipe.h"
@@ -23,6 +24,7 @@ namespace detail {
 
 namespace fm = gpu::fmath;
 namespace ip = gpu::shader::interp;
+namespace gr = gpu::geom_rules;
 using abi::PipeBlendEq;
 using abi::PipeBlendFactor;
 using abi::PipeCompare;
@@ -34,7 +36,7 @@ using shader::Sem;
 
 // Window coordinates are snapped to 1/256 pixel; the guard band keeps x/y clipping rare and
 // all edge function products below 2^53.
-constexpr int32_t kSubBits = 8, kSub = 1 << kSubBits, kHalf = kSub / 2;
+constexpr int32_t kSubBits = gr::kSubBits, kSub = gr::kSub, kHalf = kSub / 2;
 constexpr float kGuard = 65536.0f, kCoordClamp = 131072.0f, kMaxWide = 4096.0f;
 constexpr float kWMin = 1e-30f;
 constexpr int32_t kMaxDim = 16384;
@@ -350,7 +352,6 @@ struct Ctx {
     void emit_geom(PipePrim prim, Vtx* const* v, uint32_t n);
     void line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat);
     void point(const Vtx* v, bool front, float offset, const float* flat = nullptr);
-    float poly_offset(const float* x, const float* y, const float* z, float zmax) const;
 
     void raster(Tri& t);
     void prim_setup(const Tri& t);

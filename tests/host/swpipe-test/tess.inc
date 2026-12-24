@@ -76,9 +76,9 @@ static void test_tessellation() {
                     int bad = 0;
                     for (size_t i = 0; i < 2 * n; ++i) {
                         const tess::Point& p = ref.points[ref.index[i % n]];
-                        bad += o[4 * i] != p.u || o[4 * i + 1] != p.v || o[4 * i + 2] != (d ? 0 : 1 - p.u - p.v) || fb(o[4 * i + 3]) != i / n;
+                        bad += o[4 * i] != p.u || o[4 * i + 1] != p.v || o[4 * i + 2] != (d ? 0 : 1 - p.u - p.v) || f2u(o[4 * i + 3]) != i / n;
                     }
-                    CHECKM(!bad && fb(o[8 * n]) == 0, "domain %u spacing %u points %u: %d of %zu", d, s, pt, bad, 2 * n);
+                    CHECKM(!bad && f2u(o[8 * n]) == 0, "domain %u spacing %u points %u: %d of %zu", d, s, pt, bad, 2 * n);
                     if (pt || d == 2) continue;
                     // interior pixels once per patch
                     int miss = 0;
@@ -181,7 +181,7 @@ static void test_tess_geometry() {
     CHECK(sc.draw(abi::PipePrim::kPatches, patches * 32));
     const float* r = reinterpret_cast<const float*>(vram.data() + so.vram);
     int bad = 0;
-    for (uint32_t i = 0; i < patches; ++i) bad += r[4 * i] != 32 * i || r[4 * i + 1] != 32 * i + 31 || fb(r[4 * i + 2]) != i;
+    for (uint32_t i = 0; i < patches; ++i) bad += r[4 * i] != 32 * i || r[4 * i + 1] != 32 * i + 31 || f2u(r[4 * i + 2]) != i;
     CHECKM(!bad, "%d wrong", bad);
 }
 

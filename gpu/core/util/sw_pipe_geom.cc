@@ -777,38 +777,12 @@ void Ctx::point_prim(int32_t i0) {
 // ---------------------------------------------------------------------------------------------
 // Polygons, lines and points to triangles
 
-float Ctx::poly_offset(const float* x, const float* y, const float* z, float zmax) const {
-    const float ax = x[1] - x[0], ay = y[1] - y[0], bx = x[2] - x[0], by = y[2] - y[0];
-    const float area = ax * by - bx * ay;
-    float m = 0.0f;
-    if (area != 0.0f) {
-        const float dzdx = ((z[1] - z[0]) * by - (z[2] - z[0]) * ay) / area;
-        const float dzdy = ((z[2] - z[0]) * ax - (z[1] - z[0]) * bx) / area;
-        m = fm::max(fm::fabs(dzdx), fm::fabs(dzdy));
-    }
-    float r = zres;
-    if (!r) { // float depth: 2^(e - 23) for the largest depth exponent of the primitive
-        const int32_t e = static_cast<int32_t>((fm::bits(zmax) >> 23) & 0xff) - 23;
-        r = fm::from_bits(static_cast<uint32_t>(e > 1 ? e : 1) << 23);
-    }
-    float o = m * st->rs.offset_factor + r * st->rs.offset_units;
-    const float c = st->rs.offset_clamp;
-    if (c > 0.0f) o = fm::min(o, c);
-    else if (c < 0.0f) o = fm::max(o, c);
-    return fm::isnan(o) ? 0.0f : o;
-}
-
 void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov) {
     int32_t* X = snap.data();
     int32_t* Y = X + n;
-    for (uint32_t i = 0; i < n; ++i) X[i] = fm::iround(pv[i]->win[0] * kSub), Y[i] = fm::iround(pv[i]->win[1] * kSub);
-    int64_t area = 0, best = 0;
-    uint32_t bi = 1;
-    for (uint32_t i = 1; i + 1 < n; ++i) {
-        const int64_t a = int64_t{X[i] - X[0]} * (Y[i + 1] - Y[0]) - int64_t{X[i + 1] - X[0]} * (Y[i] - Y[0]);
-        area += a;
-        if ((a < 0 ? -a : a) > best) best = a < 0 ? -a : a, bi = i;
-    }
+    for (uint32_t i = 0; i < n; ++i) X[i] = gr::snap(pv[i]->win[0]), Y[i] = gr::snap(pv[i]->win[1]);
+    uint32_t bi;
+    const int64_t area = gr::fan_area(X, Y, n, bi);
     if (!area) return;
     const bool front = (area < 0) == front_ccw; // negative area is counter-clockwise with y down
     const abi::PipeCull cull = st->rs.cull;
@@ -821,12 +795,11 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
                                                          : abi::kPipeRsOffsetPoint;
     float offset = 0.0f;
     if (st->rs.flags & oflag) {
-        const float x[3] = {pv[0]->win[0], pv[bi]->win[0], pv[bi + 1]->win[0]};
-        const float y[3] = {pv[0]->win[1], pv[bi]->win[1], pv[bi + 1]->win[1]};
+        const int32_t tx[3] = {X[0], X[bi], X[bi + 1]}, ty[3] = {Y[0], Y[bi], Y[bi + 1]};
         const float z[3] = {pv[0]->win[2], pv[bi]->win[2], pv[bi + 1]->win[2]};
         float zmax = 0.0f;
         for (uint32_t i = 0; i < n; ++i) zmax = fm::max(zmax, fm::fabs(pv[i]->win[2]));
-        offset = poly_offset(x, y, z, zmax);
+        offset = gr::offset(tx, ty, z, zres, zmax, st->rs);
     }
     const float* flat = attr(prov);
     if (mode == PipePolyMode::kFill) {

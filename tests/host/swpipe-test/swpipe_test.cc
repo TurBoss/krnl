@@ -2,6 +2,8 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include "core/shader/interp.h"
+#include "core/util/fallback_geom.h"
+#include "core/util/geom_rules.h"
 #include "core/util/sw_fmt.h"
 #include "core/util/sw_pipe.h"
 #include "core/util/sw_tex.h"
@@ -12,6 +14,7 @@
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <string>
 #include <vector>
@@ -41,7 +44,7 @@ static int fails, checks;
         }                                                                                                              \
     } while (0)
 
-static uint32_t fb(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static uint32_t f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static float bf(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 
 // ---------------------------------------------------------------------------------------------
@@ -715,7 +718,7 @@ static void test_formats() {
             uint32_t u = rng() % 0x3f800001u;
             if (i < 512 && max == 255) { // floats adjacent to k + 0.5 boundaries
                 const float b = float((i / 2 + 0.5) / 255.0);
-                u = fb(b) + (i & 1) - 1 + (i % 3 == 0);
+                u = f2u(b) + (i & 1) - 1 + (i % 3 == 0);
             }
             const float f = bf(u);
             if (sw::unorm(f, max) != uint32_t(std::floor(double(f) * max + 0.5))) ++ubad;
@@ -1003,6 +1006,138 @@ static void test_poly_mode_offset() {
     CHECKM(n == 0, "one offset unit: %d pixels not behind", n);
 }
 
+// Polygon offset of the software pipe against the CPU geometry fallback re-rasterised without offset: slivers below a
+// pixel, zero area and ordinary triangles on the 1/16 grid of the hardware, some leaving the depth range in part. The
+// fallback either leaves the clamp to the rasterizer or splits the triangle where the depth leaves the range.
+static void test_offset_paths() {
+    constexpr uint32_t kW = 512, kH = 256;
+    Scene sc(kW, kH, PipeFmt::kR32Float, PipeFmt::kZ32Float);
+    pipe::Shader* vs = vs_pass(0);
+    const Module& vm = *shaders.back()->m;
+    ip::Program* prog = ip::create(vm);
+    CHECK(prog);
+    if (!prog) return;
+    sc.shaders(vs, fs_const(1, 0, 0, 1));
+    sc.st.vs_ir = &vm;
+    sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kAlways;
+    sc.st.rs.flags |= abi::kPipeRsOffsetFill;
+    sc.st.rs.offset_factor = 1.5f, sc.st.rs.offset_units = 64.0f;
+    fb::fallback::Params fp;
+    fp.mem = [](const pipe::Mem& m) -> const uint8_t* { return vram.data() + m.vram; };
+    fp.cbuf = [](const pipe::CBuf&, uint32_t& bytes) -> const uint8_t* { return bytes = 0, nullptr; };
+    fb::fallback::Output out;
+    std::vector<float> za(kW * kH), zb(kW * kH), ca(kW * kH), cb(kW * kH);
+    auto grab = [&](std::vector<float>& z, std::vector<float>& c) {
+        for (uint32_t y = 0; y < kH; ++y)
+            for (uint32_t x = 0; x < kW; ++x) {
+                float o[4];
+                sc.c(x, y, o);
+                z[y * kW + x] = rdz(sc.st.zs, x, y), c[y * kW + x] = o[0];
+            }
+    };
+    for (int split = 0; split < 2; ++split) {
+        fp.clamps_depth = !split;
+        std::mt19937 rng(23);
+        auto grid = [&](float lo, float hi) { return std::round(std::uniform_real_distribution<float>(lo, hi)(rng) * 16.0f) / 16.0f; };
+        int tested = 0, culled = 0, clamped = 0, partial = 0, bad_cov = 0, bad_z = 0, nonfinite = 0;
+        double worst = 0.0;
+        for (int t = 0; t < 400; ++t) {
+            float x[3], y[3], z[3];
+            const int kind = t % 4;
+            x[0] = grid(8, kW - 8), y[0] = grid(8, kH - 8);
+            if (kind == 3) { // general
+                for (int k = 1; k < 3; ++k) x[k] = grid(8, kW - 8), y[k] = grid(8, kH - 8);
+            } else {
+                // a long edge, the third vertex on it (zero area) or up to half a pixel off it
+                const float ex = grid(-400, 400), ey = grid(-20, 20);
+                x[1] = std::fmin(std::fmax(x[0] + ex, 0.0f), float(kW)), y[1] = std::fmin(std::fmax(y[0] + ey, 0.0f), float(kH));
+                const float dx = (x[1] - x[0]) * 16.0f, dy = (y[1] - y[0]) * 16.0f;
+                if (kind == 0) {
+                    const int g = std::gcd(int(dx), int(dy));
+                    const int j = g > 1 ? int(rng() % uint32_t(g - 1)) + 1 : 0;
+                    x[2] = x[0] + (g ? dx / float(g) * float(j) : 0.0f) / 16.0f, y[2] = y[0] + (g ? dy / float(g) * float(j) : 0.0f) / 16.0f;
+                } else {
+                    const float s = std::uniform_real_distribution<float>(0.1f, 0.9f)(rng);
+                    x[2] = std::round((x[0] + s * (x[1] - x[0])) * 16.0f) / 16.0f;
+                    y[2] = std::round((y[0] + s * (y[1] - y[0])) * 16.0f) / 16.0f + float(int(rng() % 17) - 8) / (kind == 1 ? 16.0f : 64.0f);
+                    y[2] = std::round(y[2] * 16.0f) / 16.0f;
+                }
+            }
+            for (int k = 0; k < 3; ++k) z[k] = std::round(std::uniform_real_distribution<float>(0.25f, 0.75f)(rng) * 4096.0f) / 4096.0f;
+            // the slope and whether the offset moves some vertices out of the depth range
+            int32_t X[3], Y[3];
+            for (int k = 0; k < 3; ++k) X[k] = geom_rules::snap(x[k]), Y[k] = geom_rules::snap(y[k]);
+            uint32_t bi;
+            const int64_t area = geom_rules::fan_area(X, Y, 3, bi);
+            int out_of_range = 0;
+            double m = 0.0;
+            if (area) {
+                const float o = geom_rules::offset(X, Y, z, 0.0f, 0.75f, sc.st.rs);
+                nonfinite += !std::isfinite(o);
+                for (int k = 0; k < 3; ++k) out_of_range += z[k] + o > 1.0f || z[k] + o < 0.0f;
+                const double a = (double(x[1]) - x[0]) * (double(y[2]) - y[0]) - (double(x[2]) - x[0]) * (double(y[1]) - y[0]);
+                const double gx = ((double(z[1]) - z[0]) * (double(y[2]) - y[0]) - (double(z[2]) - z[0]) * (double(y[1]) - y[0])) / a;
+                const double gy = ((double(z[2]) - z[0]) * (double(x[1]) - x[0]) - (double(z[1]) - z[0]) * (double(x[2]) - x[0])) / a;
+                m = std::fmax(std::fabs(gx), std::fabs(gy));
+            }
+            const std::vector<float> v = {x[0] / 256 - 1, y[0] / 128 - 1, 2 * z[0] - 1, 1, x[1] / 256 - 1, y[1] / 128 - 1, 2 * z[1] - 1, 1,
+                                          x[2] / 256 - 1, y[2] / 128 - 1, 2 * z[2] - 1, 1};
+            sc.verts(v, 1);
+            sc.clear(0, 0, 0, 0, 0.0f);
+            CHECK(sc.draw(abi::PipePrim::kTriangles, 3));
+            grab(za, ca);
+            pipe::Draw d;
+            d.prim = abi::PipePrim::kTriangles, d.count = 3;
+            CHECK(fb::fallback::run(sc.st, d, prog, fp, out));
+            const pipe::State keep = sc.st;
+            const uint32_t nv = out.stride ? uint32_t(out.words.size() / out.stride) : 0u;
+            sc.st.vb[0].mem = buf(out.words.data(), out.words.size() * 4), sc.st.vb[0].stride = out.stride * 4;
+            sc.st.rs.flags &= ~abi::kPipeRsOffsetFill;
+            if (!split) sc.st.rs.flags |= abi::kPipeRsDepthClamp; // a rasterizer that clamps each fragment
+            sc.clear(0, 0, 0, 0, 0.0f);
+            if (nv) CHECK(sc.draw(abi::PipePrim::kTriangles, nv));
+            grab(zb, cb);
+            sc.st = keep;
+            if (!area) {
+                ++culled;
+                bool any = nv != 0;
+                for (size_t i = 0; i < ca.size(); ++i) any |= ca[i] != 0.0f;
+                CHECKM(!any, "zero area triangle %d drawn", t);
+                continue;
+            }
+            const bool part = out_of_range && out_of_range < 3;
+            partial += part, clamped += out_of_range == 3;
+            ++tested;
+            // both interpolate in float, (z1 + o) - (z0 + o) against z1 - z0; split cut vertices are snapped by up to
+            // 1/512 pixel in x and y, which moves the depth by up to m / 256
+            const double tol = out_of_range == 3 ? 0.0 : 0x1p-22 + (split && part ? m / 256.0 : 0.0);
+            // and the edges of the pieces with them: a pixel centre that close to an edge may change sides
+            auto at_edge = [&](size_t i) {
+                const double px = double(i % kW) + 0.5, py = double(i / kW) + 0.5;
+                double dmin = 1e30;
+                for (int k = 0; k < 3; ++k) {
+                    const double ex = double(x[(k + 1) % 3]) - x[k], ey = double(y[(k + 1) % 3]) - y[k], len = std::hypot(ex, ey);
+                    if (len > 0.0) dmin = std::fmin(dmin, std::fabs(ex * (py - y[k]) - ey * (px - x[k])) / len);
+                }
+                return dmin <= std::sqrt(2.0) / 512.0;
+            };
+            for (size_t i = 0; i < ca.size(); ++i) {
+                if (ca[i] != cb[i] && !(split && part && at_edge(i)) && ++bad_cov <= 4)
+                    printf("  %s, triangle %d pixel %zu,%zu: covered %g fallback %g\n", split ? "split" : "clamping", t, i % kW, i / kW, ca[i], cb[i]);
+                if (ca[i] == 0.0f || cb[i] == 0.0f) continue;
+                const double e = std::fabs(double(za[i]) - double(zb[i]));
+                worst = std::fmax(worst, e);
+                if (e > tol && ++bad_z <= 4)
+                    printf("  %s, triangle %d pixel %zu,%zu: depth %.9g fallback %.9g\n", split ? "split" : "clamping", t, i % kW, i / kW, za[i], zb[i]);
+            }
+        }
+        CHECKM(bad_cov == 0 && bad_z == 0 && nonfinite == 0 && tested > 200 && culled > 50 && clamped > 20 && partial > 5,
+               "%s: %d tested (%d clamped, %d partly), %d culled: %d pixels covered differently, %d depths differ (worst %g), %d non-finite",
+               split ? "split" : "clamping", tested, clamped, partial, culled, bad_cov, bad_z, worst, nonfinite);
+    }
+    ip::destroy(prog);
+}
+
 // Quads, quad strips and polygons: outlines without the split diagonals, one point per vertex, in both conventions
 static void test_quad_prims(bool first) {
     Scene sc(64, 64, PipeFmt::kR32Float);
@@ -1140,7 +1275,7 @@ static void test_indexed_instanced() {
     sc.st.nattrib = 2;
     sc.st.attrib[0] = {0, 0, PipeFmt::kR32G32B32A32Float, 0};
     sc.st.attrib[1] = {1, 1, PipeFmt::kR32G32B32A32Float, 0};
-    sc.st.attrib_value[2][0] = fb(0.75f);
+    sc.st.attrib_value[2][0] = f2u(0.75f);
     // Two quads per instance as strips separated by restart; second strip uses indices 4..7 via base_vertex trick
     const uint16_t idx[] = {0, 1, 2, 3, 0xffff, 0, 1, 2, 3};
     sc.st.ib.mem = buf(idx, sizeof idx), sc.st.ib.index_bytes = 2, sc.st.ib.restart = true;
@@ -1521,12 +1656,12 @@ struct TexEnv {
                 TexRet ret = TexRet::kFloat, const float* ddx = nullptr, const float* ddy = nullptr, const int8_t* off = nullptr) {
         ip::Reg a{}, b{}, cc{}, r{};
         for (int k = 0; k < 4; ++k)
-            for (int l = 0; l < 4; ++l) a.v[k][l] = fb(c[l][k]);
+            for (int l = 0; l < 4; ++l) a.v[k][l] = f2u(c[l][k]);
         for (int l = 0; l < 4; ++l)
             for (int k = 0; k < 4; ++k) {
-                if (s1) b.v[k][l] = fb(s1[l]);
-                if (ddx) b.v[k][l] = fb(ddx[k]);
-                if (ddy) cc.v[k][l] = fb(ddy[k]);
+                if (s1) b.v[k][l] = f2u(s1[l]);
+                if (ddx) b.v[k][l] = f2u(ddx[k]);
+                if (ddy) cc.v[k][l] = f2u(ddy[k]);
             }
         ip::TexReq q{op, 0, tgt, ret, 0xf, quad, {&a, &b, &cc}, &r, off};
         sw::tex_sample(ts.get(), q);
@@ -1764,7 +1899,7 @@ static void test_seamless_cube_lowering() {
                     const float e = cs.op == Op::kTxd ? uf(-1.0f, 1.0f) * std::exp2(uf(-9.0f, 0.0f)) : uf(-1.0f, 4.0f);
                     const float e2 = uf(-1.0f, 1.0f) * std::exp2(uf(-9.0f, 0.0f));
                     for (ip::Machine* m : {&ma, &mb}) {
-                        m->in(in0)->v[k][l] = fb(d[l][k]), m->in(in1)->v[k][l] = fb(e), m->in(in2)->v[k][l] = fb(e2);
+                        m->in(in0)->v[k][l] = f2u(d[l][k]), m->in(in1)->v[k][l] = f2u(e), m->in(in2)->v[k][l] = f2u(e2);
                     }
                 }
             CHECK(ma.run(0xf, true) == 0xf && mb.run(0xf, true) == 0xf);
@@ -2279,6 +2414,7 @@ int main(int argc, char** argv) {
     test_mrt();
     test_points_lines();
     test_poly_mode_offset();
+    test_offset_paths();
     test_quad_prims(false);
     test_quad_prims(true);
     test_quad_provoking();

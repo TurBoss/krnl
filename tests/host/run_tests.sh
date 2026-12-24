@@ -46,7 +46,7 @@ run ir_test tests/host/shader-test/ir_test.cc gpu/core/shader/ir.cc tests/host/s
 # Doubles in the interpreter and in both lowerings against the host
 run fp64_test -O2 $UB tests/host/fp64-test/fp64_test.cc gpu/core/shader/doubles.cc $CORE -lm
 run interp_test -O2 -ftrapv tests/host/swpipe-test/interp_test.cc $CORE
-run swpipe_test -O2 -ftrapv tests/host/swpipe-test/swpipe_test.cc $CORE $SW
+run swpipe_test -O2 -ftrapv tests/host/swpipe-test/swpipe_test.cc gpu/core/util/fallback_geom.cc $CORE $SW
 run glsl_test $UB tests/host/glsl-test/glsl_test.cc $GLSL $CORE
 # Constant folder math as built for i686 userland (x87 extended precision)
 run x87_eval -O2 -m32 -march=i686 -mno-sse -mno-sse2 tests/host/x87/x87_eval.cc gpu/core/shader/ir.cc tests/host/shader-test/host_usr.cc

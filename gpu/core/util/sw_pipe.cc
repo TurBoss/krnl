@@ -399,7 +399,8 @@ void Ctx::setup_view(const pipe::View& s, View& w) const {
     w.sx = vw * 0.5f, w.cx = vx + w.sx, w.sy = vh * 0.5f, w.cy = vy + w.sy;
     const float zn = fm::clamp(v.znear, 0.0f, 1.0f), zf = fm::clamp(v.zfar, 0.0f, 1.0f);
     w.sz = half_z ? zf - zn : (zf - zn) * 0.5f, w.cz = half_z ? zn : zn + w.sz;
-    w.zlo = depth_clamp ? fm::min(zn, zf) : 0.0f, w.zhi = depth_clamp ? fm::max(zn, zf) : 1.0f;
+    const gr::Range zr = gr::depth_range(zn, zf, depth_clamp);
+    w.zlo = zr.lo, w.zhi = zr.hi;
     w.gxlo = (-kGuard - w.cx) / w.sx, w.gxhi = (kGuard - w.cx) / w.sx;
     const float ya = (-kGuard - w.cy) / w.sy, yb = (kGuard - w.cy) / w.sy;
     w.gylo = fm::min(ya, yb), w.gyhi = fm::max(ya, yb);

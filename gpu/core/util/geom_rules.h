@@ -1,0 +1,63 @@
+// Rasterisation rules shared by the software pipe and the CPU geometry fallback: snapping, culling, polygon offset
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "core/pipe.h"
+#include "core/shader/fmath.h"
+
+namespace gpu::geom_rules {
+
+// The subpixel grid of the software rasteriser: facing, culling and the depth slope come from the snapped triangle
+constexpr int32_t kSubBits = 8, kSub = 1 << kSubBits;
+constexpr float kSnapMax = 131072.0f; // window coordinates beyond the guard band, products of two below 2^53
+
+inline int32_t snap(float w) { return fmath::iround(fmath::clamp(w, -kSnapMax, kSnapMax) * kSub); }
+
+// Twice the signed area of the fan of n snapped vertices (y down: negative is counter-clockwise), bi the first vertex
+// of its triangle (0, bi, bi + 1) of the largest area
+inline int64_t fan_area(const int32_t* X, const int32_t* Y, uint32_t n, uint32_t& bi) {
+    int64_t area = 0, best = 0;
+    bi = 1;
+    for (uint32_t i = 1; i + 1 < n; ++i) {
+        const int64_t a = int64_t{X[i] - X[0]} * (Y[i + 1] - Y[0]) - int64_t{X[i + 1] - X[0]} * (Y[i] - Y[0]);
+        area += a;
+        if ((a < 0 ? -a : a) > best) best = a < 0 ? -a : a, bi = i;
+    }
+    return area;
+}
+
+// o = m factor + r units of a triangle of nonzero snapped area, m = max(|dz/dx|, |dz/dy|) in double from the snapped
+// positions; r is the window depth of one unit, 0 for float depth with zmax the largest depth magnitude of the primitive
+inline float offset(const int32_t* X, const int32_t* Y, const float* z, float r, float zmax, const pipe::Raster& rs) {
+    const double ax = X[1] - X[0], ay = Y[1] - Y[0], bx = X[2] - X[0], by = Y[2] - Y[0];
+    const double area = ax * by - bx * ay;
+    double m = 0.0;
+    if (area != 0.0) {
+        const double z1 = double(z[1]) - double(z[0]), z2 = double(z[2]) - double(z[0]);
+        const double dzdx = (z1 * by - z2 * ay) * kSub / area, dzdy = (z2 * ax - z1 * bx) * kSub / area;
+        const double mx = dzdx < 0.0 ? -dzdx : dzdx, my = dzdy < 0.0 ? -dzdy : dzdy;
+        m = mx > my ? mx : my;
+    }
+    if (!r) { // float depth: 2^(e - 23) for the largest depth exponent of the primitive
+        const int32_t e = static_cast<int32_t>((fmath::bits(zmax) >> 23) & 0xff) - 23;
+        r = fmath::from_bits(static_cast<uint32_t>(e > 1 ? e : 1) << 23);
+    }
+    float o = static_cast<float>(m * rs.offset_factor + double(r) * rs.offset_units);
+    const float c = rs.offset_clamp;
+    if (c > 0.0f) o = fmath::min(o, c);
+    else if (c < 0.0f) o = fmath::max(o, c);
+    return fmath::isnan(o) ? 0.0f : o;
+}
+
+// Window depth after the offset is clamped to [lo, hi]: [0, 1], or the depth range with depth clamping
+struct Range {
+    float lo, hi;
+};
+inline Range depth_range(float znear, float zfar, bool depth_clamp) {
+    const float zn = fmath::clamp(znear, 0.0f, 1.0f), zf = fmath::clamp(zfar, 0.0f, 1.0f);
+    return depth_clamp ? Range{fmath::min(zn, zf), fmath::max(zn, zf)} : Range{0.0f, 1.0f};
+}
+
+} // namespace gpu::geom_rules

@@ -5,6 +5,7 @@
 #include "core/util/fallback_geom.h"
 #include "abi/endian.h"
 #include "common/mem.h"
+#include "core/util/geom_rules.h"
 #include "core/util/sw_fmt.h"
 
 namespace fb::fallback {
@@ -13,6 +14,7 @@ namespace P = gpu::pipe;
 namespace S = gpu::shader;
 namespace ip = gpu::shader::interp;
 namespace fm = gpu::fmath;
+namespace gr = gpu::geom_rules;
 using abi::PipeFmt;
 using abi::PipePrim;
 
@@ -56,6 +58,10 @@ struct Ctx {
     gpu::Vec<uint32_t> keys, slots;   // indexed draws: vertex id to shaded vertex
     gpu::Vec<uint32_t> cur, nxt;      // polygon being clipped
     gpu::Vec<uint8_t> fl, nfl;        // its edge flags: the edge to the next vertex is a boundary edge
+    gpu::Vec<int32_t> snapped;        // its window x, then y, on the subpixel grid of the software pipe
+    gpu::Vec<uint32_t> part[4];       // its pieces on either side of the depth range bounds
+    gr::Range zr{0.0f, 1.0f};         // the depth range the offset vertices are clamped to, with zclamp
+    bool zclamp = false;
     const uint8_t *ib = nullptr, *edge = nullptr;
     uint32_t instance = 0, counter = 0;
     float sx = 0, sy = 0, sz = 0, tx = 0, ty = 0, tz = 0;
@@ -115,6 +121,8 @@ struct Ctx {
     void point(uint32_t a);
     void line(uint32_t a, uint32_t b, uint32_t pv, bool reset);
     void polygon(const uint32_t* v, uint32_t n, uint32_t pv);
+    bool split(const gpu::Vec<uint32_t>& in, float d, gpu::Vec<uint32_t>& lo, gpu::Vec<uint32_t>& hi);
+    void fill();
 };
 
 bool Ctx::setup() {
@@ -349,10 +357,10 @@ void Ctx::put(uint32_t s, Kind k, float ox, float oy, const float* geo) {
     uint32_t* v = sv(s);
     uint32_t c[8];
     __builtin_memcpy(c, v, 32);
-    if (ox != 0.0f || oy != 0.0f) {
-        c[4] = u(f(c[4]) + ox), c[5] = u(f(c[5]) + oy);
-        to_clip(c, 3);
-    }
+    uint32_t mask = 0;
+    if (ox != 0.0f || oy != 0.0f) c[4] = u(f(c[4]) + ox), c[5] = u(f(c[5]) + oy), mask = 3;
+    if (zclamp) c[6] = u(fm::clamp(f(c[6]), zr.lo, zr.hi)), mask |= 4;
+    if (mask) to_clip(c, mask);
     __builtin_memcpy(w, c, 16);
     __builtin_memcpy(w + 4, v + kOut, size_t{nout} * 16u);
     if (p.coverage)
@@ -380,8 +388,29 @@ void Ctx::emit_line(uint32_t a, uint32_t b) {
     // down it: such a line moves a subpixel step up (grate_draw_fallback.c correct_line)
     const bool ymajor = fm::fabs(dx) < fm::fabs(dy);
     const float n = (ymajor ? dy : dx) < 0.0f ? p.line_nudge : 0.0f;
-    put(a, Kind::kLines, ymajor ? 0.0f : n, ymajor ? n : 0.0f);
-    put(b, Kind::kLines, ymajor ? 0.0f : n, ymajor ? n : 0.0f);
+    uint32_t seg[4] = {a, b, kNone, kNone}, ns = 2;
+    if (zclamp) {
+        // the half-open pieces of an offset line light its pixels, each clamping its depth as the fragments
+        const float za = f(sv(a)[6]), zb = f(sv(b)[6]);
+        const float bound[2] = {zr.lo, zr.hi};
+        float t[2];
+        uint32_t nt = 0;
+        for (float d : bound)
+            if ((za < d && zb > d) || (za > d && zb < d)) t[nt++] = (d - za) / (zb - za);
+        if (nt == 2 && t[1] < t[0]) {
+            const float k = t[0];
+            t[0] = t[1], t[1] = k;
+        }
+        for (uint32_t i = 0; i < nt; ++i) {
+            const uint32_t x = screen_lerp(a, b, t[i]);
+            if (x == kNone) return;
+            seg[ns - 1] = x, seg[ns++] = b;
+        }
+    }
+    for (uint32_t i = 0; i + 1u < ns; ++i) {
+        put(seg[i], Kind::kLines, ymajor ? 0.0f : n, ymajor ? n : 0.0f);
+        put(seg[i + 1u], Kind::kLines, ymajor ? 0.0f : n, ymajor ? n : 0.0f);
+    }
 }
 
 // Line stipple as draw's stipple stage does it: one pattern bit per pixel of the major axis (the length for smooth
@@ -478,18 +507,14 @@ void Ctx::polygon(const uint32_t* v, uint32_t n, uint32_t prov) {
     }
     n = static_cast<uint32_t>(cur.size());
     for (uint32_t s : cur) window(s);
-    // facing from the area in window space, zero area is a back face (draw_pipe_cull.c)
-    float area = 0.0f, best = 0.0f;
-    uint32_t bi = 1;
-    const float x0 = f(sv(cur[0])[4]), y0 = f(sv(cur[0])[5]);
-    for (uint32_t i = 1; i + 1u < n; ++i) {
-        const float ax = f(sv(cur[i])[4]) - x0, ay = f(sv(cur[i])[5]) - y0;
-        const float bx = f(sv(cur[i + 1u])[4]) - x0, by = f(sv(cur[i + 1u])[5]) - y0;
-        const float a = ax * by - bx * ay;
-        area += a;
-        if (fm::fabs(a) > best) best = fm::fabs(a), bi = i;
-    }
-    const bool front = area != 0.0f && (area < 0.0f) == front_ccw;
+    // facing and culling of zero area from the snapped positions, as the software pipe
+    if (!snapped.resize(size_t{n} * 2u)) return void(oom = true);
+    int32_t *X = snapped.data(), *Y = X + n;
+    for (uint32_t i = 0; i < n; ++i) X[i] = gr::snap(f(sv(cur[i])[4])), Y[i] = gr::snap(f(sv(cur[i])[5]));
+    uint32_t bi;
+    const int64_t area = gr::fan_area(X, Y, n, bi);
+    if (!area) return;
+    const bool front = (area < 0) == front_ccw;
     const abi::PipeCull cull = st.rs.cull;
     if (cull == abi::PipeCull::kFrontAndBack || (cull == abi::PipeCull::kFront && front) ||
         (cull == abi::PipeCull::kBack && !front))
@@ -503,25 +528,17 @@ void Ctx::polygon(const uint32_t* v, uint32_t n, uint32_t prov) {
                            : mode == abi::PipePolyMode::kLine ? abi::kPipeRsOffsetLine
                                                               : abi::kPipeRsOffsetPoint;
     if (st.rs.flags & oflag) {
-        // draw_pipe_offset.c: the depth slope of a triangle of the polygon, e = v0 - v2, f = v1 - v2
-        const uint32_t *v0 = sv(cur[0]), *v1 = sv(cur[bi]), *v2 = sv(cur[bi + 1u]);
-        const float ex = f(v0[4]) - f(v2[4]), ey = f(v0[5]) - f(v2[5]), ez = f(v0[6]) - f(v2[6]);
-        const float fx = f(v1[4]) - f(v2[4]), fy = f(v1[5]) - f(v2[5]), fz = f(v1[6]) - f(v2[6]);
-        const float det = ex * fy - ey * fx;
-        float slope = 0.0f;
-        if (det != 0.0f) slope = fm::max(fm::fabs((ey * fz - ez * fy) / det), fm::fabs((ez * fx - ex * fz) / det));
-        float o = st.rs.offset_units * p.zres + slope * st.rs.offset_factor;
-        const float c = st.rs.offset_clamp;
-        if (c != 0.0f) o = c < 0.0f ? fm::max(o, c) : fm::min(o, c);
-        if (fm::isfinite(o))
-            for (uint32_t s : cur) {
-                uint32_t* w = sv(s);
-                w[6] = u(fm::clamp(f(w[6]) + o, 0.0f, 1.0f));
-                to_clip(w, 4);
-            }
+        const int32_t tx[3] = {X[0], X[bi], X[bi + 1u]}, ty[3] = {Y[0], Y[bi], Y[bi + 1u]};
+        const float z[3] = {f(sv(cur[0])[6]), f(sv(cur[bi])[6]), f(sv(cur[bi + 1u])[6])};
+        float zmax = 0.0f;
+        for (uint32_t s : cur) zmax = fm::max(zmax, fm::fabs(f(sv(s)[6])));
+        const float o = gr::offset(tx, ty, z, p.zres, zmax, st.rs);
+        for (uint32_t s : cur) sv(s)[6] = u(f(sv(s)[6]) + o), to_clip(sv(s), 4);
+        zr = gr::depth_range(st.vp.znear, st.vp.zfar, st.rs.flags & abi::kPipeRsDepthClamp);
+        zclamp = !(p.clamps_depth && zr.lo == 0.0f && zr.hi == 1.0f);
     }
     if (mode == abi::PipePolyMode::kFill) {
-        for (uint32_t i = 1; i + 1u < n; ++i) put(cur[0], Kind::kTriangles), put(cur[i], Kind::kTriangles), put(cur[i + 1u], Kind::kTriangles);
+        fill();
     } else if (mode == abi::PipePolyMode::kLine) {
         counter = 0;
         for (uint32_t i = 0; i < n; ++i)
@@ -530,6 +547,40 @@ void Ctx::polygon(const uint32_t* v, uint32_t n, uint32_t prov) {
         for (uint32_t i = 0; i < n; ++i)
             if (fl[i]) put(cur[i], Kind::kPoints);
     }
+    zclamp = false;
+}
+
+// The pieces of polygon in with window depth at most d (lo) and at least d (hi), sharing the vertices of the cut at
+// depth d, interpolated from the end below d
+bool Ctx::split(const gpu::Vec<uint32_t>& in, float d, gpu::Vec<uint32_t>& lo, gpu::Vec<uint32_t>& hi) {
+    lo.clear(), hi.clear();
+    bool below = false, above = false;
+    for (uint32_t s : in) below |= f(sv(s)[6]) < d, above |= f(sv(s)[6]) > d;
+    for (uint32_t i = 0; i < in.size(); ++i) {
+        const uint32_t a = in[i], b = in[(i + 1u) % in.size()];
+        const float da = f(sv(a)[6]) - d, db = f(sv(b)[6]) - d;
+        if (!above || !below) {
+            if (!(above ? hi : lo).push(a)) return false;
+            continue;
+        }
+        if ((da <= 0.0f && !lo.push(a)) || (da >= 0.0f && !hi.push(a))) return false;
+        if ((da < 0.0f && db > 0.0f) || (da > 0.0f && db < 0.0f)) {
+            const uint32_t x = da < 0.0f ? screen_lerp(a, b, da / (da - db)) : screen_lerp(b, a, db / (db - da));
+            if (x == kNone || !lo.push(x) || !hi.push(x)) return false;
+            sv(x)[6] = u(d);
+        }
+    }
+    return true;
+}
+
+// Filled polygons; with the offset split where the depth leaves its range, so that each piece clamps as the fragments
+void Ctx::fill() {
+    auto fan = [&](const gpu::Vec<uint32_t>& v) {
+        for (uint32_t i = 1; i + 1u < v.size(); ++i) put(v[0], Kind::kTriangles), put(v[i], Kind::kTriangles), put(v[i + 1u], Kind::kTriangles);
+    };
+    if (!zclamp) return fan(cur);
+    if (!split(cur, zr.hi, part[0], part[1]) || !split(part[0], zr.lo, part[2], part[3])) return void(oom = true);
+    fan(part[2]), fan(part[3]), fan(part[1]);
 }
 
 void Ctx::segment(uint32_t s0, uint32_t n) {

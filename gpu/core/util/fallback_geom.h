@@ -30,6 +30,7 @@ struct Params {
     const uint8_t* (*cbuf)(const gpu::pipe::CBuf& c, uint32_t& bytes); // CPU view of a constant buffer
     float zres = 0.0f;       // window depth of one polygon offset unit
     float line_nudge = 0.0f; // lines running down their major axis move up it by this much (the rasterizer's line ends)
+    bool clamps_depth = false; // the rasterizer clamps the depth of each fragment to [0, 1]: offset vertices unclamped
     bool coverage = false;   // vertices end with the coverage geometry of smooth lines (aaline_quad)
 };
 
