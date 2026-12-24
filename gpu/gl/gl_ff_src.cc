@@ -92,7 +92,8 @@ void ff_tex_env(Vec<char>& fs, const FfKey& key, uint32_t u) {
         else func(f.comb_a, true);
         add(";\n");
         if (f.rgb_scale != 1.0f) add(f.rgb_scale == 2.0f ? "    c.rgb *= 2.0;\n" : "    c.rgb *= 4.0;\n");
-        if (f.a_scale != 1.0f && !dot4) add(f.a_scale == 2.0f ? "    c.a *= 2.0;\n" : "    c.a *= 4.0;\n");
+        // ALPHA_SCALE applies to the dot product in alpha too (GL 2.1 section 3.8.13)
+        if (f.a_scale != 1.0f) add(f.a_scale == 2.0f ? "    c.a *= 2.0;\n" : "    c.a *= 4.0;\n");
         break;
     }
     default: // GL_MODULATE

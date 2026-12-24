@@ -5827,6 +5827,16 @@ void test_ff_texenv() {
     CHECK(v == GL_CONSTANT && take_err() == GL_NO_ERROR);
     glTexEnvf(GL_TEXTURE_ENV, GL_RGB_SCALE, 3.0f);
     CHECK(take_err() == GL_INVALID_VALUE);
+    // DOT3_RGBA: the alpha is the dot product times ALPHA_SCALE (GL 2.1 section 3.8.13)
+    const uint8_t texel[4] = {0xbf, 0xa0, 0x80, 0x10};
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    glColor4f(0.75f, 0.75f, 0.75f, 1);
+    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_DOT3_RGBA);
+    glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_PRIMARY_COLOR);
+    glTexEnvf(GL_TEXTURE_ENV, GL_ALPHA_SCALE, 2.0f);
+    draw();
+    CHECK(near(read_px(kW / 2, kH / 2), 0xc1606060u)); // dot 0.378, alpha 0.756
     init_tex_unit(g.tex_units[0]);
     glDisable(GL_TEXTURE_2D);
     glDeleteTextures(1, &tex);
