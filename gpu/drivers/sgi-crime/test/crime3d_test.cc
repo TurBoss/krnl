@@ -72,6 +72,7 @@ void open_card() {
     g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ24UnormS8Uint; };
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv;
     g_rig.subpixel = 64, g_rig.subpixel_bits = 6, g_rig.in_range = true;
+    g_rig.color_start = true; // colour planes in 9.12 from rounded starts: a step off GL's rounding
     g_rig.open = [] { open_card(); };
     // three scenes in four without what the RE has not: the colour sum after texturing, wrapping stencil operations
     g_rig.scene = [](P::State& st, P::Fixed& f) {
