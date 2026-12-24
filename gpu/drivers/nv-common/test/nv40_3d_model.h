@@ -34,6 +34,7 @@ struct Config {
     bool curie = true;
     bool gpu_be = false;          // memory read as big-endian words (RSX)
     bool vertex_fetch_be = false; // attributes and indices big-endian
+    bool psize_params = false;    // the VP point size only with POINT_PARAMETERS_ENABLE (RSX)
     uint32_t obj_3d = 0, dma_vram = 0, dma_gart = 0, dma_sem = 0;
     uint32_t push_base = 0; // push address of ring word 0, which jumps give
     uint32_t push_off = 0;  // ring word 0 in vram or gart
@@ -618,7 +619,8 @@ private:
         const float w = v.clip[3];
         for (int k = 0; k < 3; ++k)
             if (!(v.clip[k] >= -w && v.clip[k] <= w)) return true;
-        const float size = st_[n::kVpResultEn / 4] & n::kResultEnPointSize ? v.out[6][0] : fl(st_[n::kPointSize / 4]);
+        const bool vp_size = (st_[n::kVpResultEn / 4] & n::kResultEnPointSize) && (!cfg.psize_params || st_[n::kPointParametersEnable / 4]);
+        const float size = vp_size ? v.out[6][0] : fl(st_[n::kPointSize / 4]);
         if (!(size > 0)) return true;
         Win c = window(v, provoke ? *provoke : v);
         const float h = size * 0.5f;

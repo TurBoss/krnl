@@ -727,6 +727,8 @@ template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan&
     const float ps = rs.point_size < 1.0f ? 1.0f : rs.point_size > kMaxPointSize ? kMaxPointSize : rs.point_size;
     const float lw = rs.line_width < 1.0f ? 1.0f : rs.line_width > kMaxLineWidth ? kMaxLineWidth : rs.line_width;
     add(d, kPointSize, fbits(ps));
+    // the RSX takes the program's point size only with POINT_PARAMETERS_ENABLE (mesa 545f6881ea8, ps3 rsx tree)
+    if (trait_vp_psize_params(d)) add(d, kPointParametersEnable, (rs.flags & abi::kPipeRsProgPointSize) != 0);
     add(d, kLineWidth, static_cast<uint32_t>(lw * 8.0f)), add(d, kLineSmoothEnable, 0);
     nv40::send_state(d, c.state.data(), static_cast<uint32_t>(c.state.size()));
 }

@@ -83,6 +83,7 @@ bool gpu_big_endian(const Dev* d) { return d->c->be; }
 bool vertex_fetch_be(const Dev* d) { return d->c->be; }
 bool rt_r8_as_b8(const Dev* d) { return d->c->be; }
 bool no_rt_broadcast(const Dev* d) { return d->c->no_broadcast; }
+bool vp_psize_params(const Dev* d) { return d->c->be; } // the RSX
 
 } // namespace rig
 
@@ -136,7 +137,7 @@ void open_dev(const DevCfg& c) {
     delete g_dev;
     delete g_m;
     nv40model::Config mc;
-    mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be;
+    mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be, mc.psize_params = c.be;
     mc.obj_3d = 0x31337000, mc.dma_vram = 0xfeed0000, mc.dma_gart = 0xfeed0001, mc.dma_sem = 0x66626660;
     mc.push_base = c.push_base, mc.push_in_gart = c.push_in_gart, mc.push_off = c.push_in_gart ? 0x8000 : kPushOff;
     g_m = new nv40model::Model(mc);

@@ -19,6 +19,7 @@
 //   green and blue (fp::Remap)
 //   bool no_rt_broadcast(const D*): colour 0 is not broadcast to several targets without the MRT bit (RSX libgcm
 //   modes); the fragment program copies it (fp::Key::targets)
+//   bool vp_psize_params(const D*): the vertex program's point size needs POINT_PARAMETERS_ENABLE (RSX)
 //   bool gpu_big_endian(const D*): the GPU reads memory as big-endian words (RSX; nouveau's mode on big-endian
 //   hosts). nv-curie leaves the GPU little-endian on every host (PMC BOOT_1 = 0)
 
@@ -62,7 +63,7 @@ enum : uint32_t {
     kFpControl = 0x1d60, kSemOffset = 0x1d6c, kSemRelease = 0x1d70, kDepthControl = 0x1d78,
     kMultisampleControl = 0x1d7c, kCoordConventions = 0x1d88, kClearDepthValue = 0x1d8c, kClearColorValue = 0x1d90,
     kClearBuffers = 0x1d94, kPrimitiveRestartEnable = 0x1dac, kPrimitiveRestartIndex = 0x1db0,
-    kEngine = 0x1e94, kVpUploadFromId = 0x1e9c, kVpStartFromId = 0x1ea0, kPointSize = 0x1ee0,
+    kEngine = 0x1e94, kVpUploadFromId = 0x1e9c, kVpStartFromId = 0x1ea0, kPointParametersEnable = 0x1ee4, kPointSize = 0x1ee0,
     kPointSprite = 0x1ee8, kVpUploadConstId = 0x1efc, kTexCacheCtl = 0x1fd8, kVpAttribEn = 0x1ff0, kVpResultEn = 0x1ff4,
 };
 
@@ -154,6 +155,10 @@ template <typename D> bool trait_rt_r8_as_b8(const D* d) {
 }
 template <typename D> bool trait_no_rt_broadcast(const D* d) {
     if constexpr (requires { no_rt_broadcast(d); }) return no_rt_broadcast(d);
+    else return false;
+}
+template <typename D> bool trait_vp_psize_params(const D* d) {
+    if constexpr (requires { vp_psize_params(d); }) return vp_psize_params(d);
     else return false;
 }
 
