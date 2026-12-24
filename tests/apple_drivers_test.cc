@@ -103,16 +103,16 @@ struct MockPagePool {
         const size_t idx = static_cast<size_t>((phys - kBasePa) / 16384ULL);
         return idx < 8u ? p->pages[idx] : nullptr;
     }
-    static bool uat_alloc(void* ctx, fb::apple_agx::uat::TablePage& out) {
+    static bool uat_alloc(void* ctx, uint64_t& pa) {
         auto* p = static_cast<MockPagePool*>(ctx);
         if (p->used >= 8u) return false;
         const size_t idx = p->used++;
         std::memset(p->pages[idx], 0, 16384u);
-        out.cpu = reinterpret_cast<uint64_t*>(p->pages[idx]);
-        out.pa = kBasePa + idx * 16384ULL;
+        pa = kBasePa + idx * 16384ULL;
         return true;
     }
-    static void uat_release(void*, const fb::apple_agx::uat::TablePage&) {}
+    static uint64_t* uat_cpu(void* ctx, uint64_t pa) { return static_cast<uint64_t*>(dart_p2v(ctx, pa)); }
+    static void uat_release(void*, uint64_t) {}
 };
 
 void test_dart() {
@@ -266,24 +266,19 @@ void test_dcp_and_agx() {
     check(m2max && m2max->gen == fb::apple_agx::Gen::kG14, "agx lookup t6021");
 
     MockPagePool uat_pool{};
-    fb::apple_agx::uat::UatPageTable pt{};
-    check(pt.init(MockPagePool::uat_alloc, MockPagePool::uat_release, &uat_pool), "agx uat init");
-    check(pt.map_page(0x1000000ULL, 0xA00040000ULL, fb::apple_agx::uat::kAttrsUserRw), "agx uat map 16K");
+    fb::apple_agx::uat::PageTable pt{};
+    const fb::apple_agx::uat::TableOps ops{&uat_pool, MockPagePool::uat_cpu, MockPagePool::uat_alloc,
+                                           MockPagePool::uat_release};
+    check(pt.init(ops, 0, true, 40), "agx uat init");
+    check(pt.map(0x1000000ULL, 0xA00040000ULL, 16384u, fb::apple_agx::uat::kGpuSharedRw), "agx uat map 16K");
     uint64_t out_pa = 0;
     check(pt.translate(0x1000000ULL, out_pa) && out_pa == 0xA00040000ULL, "agx uat translate");
-    check(pt.unmap_page(0x1000000ULL), "agx uat unmap");
+    pt.unmap(0x1000000ULL, 16384u);
     check(!pt.translate(0x1000000ULL, out_pa), "agx uat unmapped");
 
-    // M3/M4/M5 AGX G15/G16/G17 & DCPext verification
-    const auto* m3max = fb::apple_agx::lookup_chip("apple,agx-t6031");
-    const auto* m4 = fb::apple_agx::lookup_chip("apple,agx-t8132");
-    const auto* m5pro = fb::apple_agx::lookup_chip("apple,agx-t6050");
-    check(m3max && m3max->gen == fb::apple_agx::Gen::kG15 &&
-          fb::apple_agx::has_cap(*m3max, fb::apple_agx::kCapHwRayTracing), "agx lookup t6031 G15 RT");
-    check(m4 && m4->gen == fb::apple_agx::Gen::kG16 && m4->uat_va_bits == 48u, "agx lookup t8132 G16");
-    check(m5pro && m5pro->gen == fb::apple_agx::Gen::kG17, "agx lookup t6050 G17");
-    check(fb::apple_agx::is_supported_fw_abi(fb::apple_agx::kFwAbi15_0) &&
-          fb::apple_agx::is_supported_fw_abi(fb::apple_agx::kFwAbi16_0), "agx fw abi 15/16");
+    // M3 and later: no AGX firmware interface is known
+    check(!fb::apple_agx::lookup_chip("apple,agx-t6031") && !fb::apple_agx::lookup_chip("apple,agx-t8132"),
+          "agx no G15+");
 
     fb::apple_dcp::DcpSession ext{};
     ext.reset(true);

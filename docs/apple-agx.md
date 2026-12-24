@@ -4,8 +4,8 @@ Copyright (C) 2026 René Rebe <rene@exactco.de>
 
 The GPU side of `gpu/drivers/apple-agx` (G13, M1 / M2): an instruction encoder, a compiler from the shared
 shader IR (`gpu/core/shader`), encoders of the descriptors and command words, image layouts, a draw encoder from
-`gpu::pipe::State`, the pipe hooks over it, and host tests. Platform, UAT and firmware queues are in `driver.cc`,
-`regs.h`, `uat.h` (see `docs/apple-silicon.md`).
+`gpu::pipe::State`, the pipe hooks over it, and host tests. Platform, UAT and the firmware command interface are in
+`driver.cc`, `regs.h`, `uat.h`, `fwmem.*`, `fw.*`, `submit.cc` (section "Firmware interface", `docs/apple-silicon.md`).
 
 ## Sources
 
@@ -265,23 +265,107 @@ device memory (src/poly, shared with Honeykrisp); the plan follows its structure
 
 ## Open before attach_pipe
 
-- Firmware render command (TA + 3D) from the pass words: VDM stream, scissor and depth bias arrays, tile size,
-  background, partial background and end-of-tile USC (Mesa ORs 4, or 8 for four targets and more, into the
-  background USC address, 4 into the others), ZLS words, tiled vertex buffer and buffer manager; the backend memory
-  model (pass memory, shader heap window, gpu-srv buffers in the UAT).
-- Lossless compression of targets and depth (kept off while the CPU copies tile and detile).
 - Spilled programs: the render command's vertex and fragment helper programs and the per-core scratch buffer that
-  back the stack (Mesa agx_scratch.c with the libagx helper), sized from `PassWords::scratch_vs/fs`.
-- Occlusion queries: the visibility buffer of `PassWords::oq_slots` slots in the render command, query objects
-  recording their slot ranges from `pass_query_boundary()` and summing them after the pass.
-- Multisampling: the render command's samples, sample size and multisample control from `PassWords`; caps keep
-  `samples_bits` 0 until occlusion query hooks exist.
+  back the stack (Mesa agx_scratch.c with the libagx helper), sized from `PassWords::scratch_vs/fs`; until then
+  `submit_render` refuses passes with scratch, and compute ignores `ComputePass::scratch` only when it is 0.
+- Lossless compression of targets and depth (kept off while the CPU copies tile and detile).
+- Occlusion query objects: the render command carries the zeroed visibility buffer of `PassWords::oq_slots`
+  slots; query objects recording their slot ranges from `pass_query_boundary()` and summing them are missing.
+- Multisampling: caps keep `samples_bits` 0 until the occlusion query hooks exist.
 - Primitive and statistics queries, after the occlusion queries and with the geometry stages: Mesa counts them
   into query memory with shader atomics (fragment invocations in the FS prolog), a compute kernel over the draw
   parameters for the input assembly and vertex counts and the geometry emulation for clipping primitives
   (agx_state.c:3835-3870, 4930-4960, agx_query.c:256-330).
-- Compute: the firmware compute command from `ComputePass` (CDM stream base, the helper program and scratch for
-  `ComputePass::scratch`), ordered with the render commands.
+
+## Firmware interface
+
+Sources: drm/asahi (Linux `drivers/gpu/drm/asahi`, cited as `<file>.rs:<line>`), m1n1 `proxyclient/m1n1/fw/agx`
+for the structure layouts of the host model, the Asahi GPU documentation; documentation only, no code copied. The
+firmware is loaded and started by the bootloader (m1n1 with its reserved-memory regions and the UAT handoff);
+nothing is embedded.
+
+Supported firmware (driver.rs:181-196), read from the DT property `apple,firmware-compat` (falling back to
+`apple,firmware-version`) and selected by `fw::select_ver` (`fwlayout.h`):
+
+| Firmware | GPUs |
+| :--- | :--- |
+| 12.3 | G13 (t8103, t6000-t6002) |
+| 12.4 | G14G (t8112) |
+| 13.5 | G13, G14G, G14X (t6020-t6022) |
+
+Other versions and G15 and later refuse to boot the firmware (`agx=failed:<reason>` in the status). The
+structures are data-driven per version and GPU (`fwstructs.h` schemas, `fwlayout.h` offsets per (V, G)).
+
+| File | Contents |
+| :--- | :--- |
+| `uat.h` | UAT page tables (16 KiB pages, 3 levels), protections (pgtable.rs:72-134), handoff lock, TTB slots |
+| `regs.h`, `hwcfg.h` | Chip table, ID registers, mailbox/ASC constants, firmware MMIO windows, preemption sizes per chip |
+| `fwmem.h`, `fwmem.cc` | DMA buffers in contiguous 16 KiB groups, firmware/GPU IOVA heaps with garbage lists |
+| `fw.h`, `fw.cc` | Boot (VMs, heaps, channels, InitData), device control, events (fault, timeout, GrowTVB, channel error), stamps, retire, recover |
+| `submit.cc` | Work queues, barriers, TVB/buffer manager, render (TA + 3D) and compute commands, gpu-srv memory |
+| `driver.cc` | DT/RTKit platform side, backend callbacks for `hooks.cc`, status |
+| `test/fw_model.*`, `run_fw_model.sh` | m1n1 structure model: layouts by name per (V, G), microsequence and command decoders |
+| `test/fw_cross_test.cc`, `run_fw_cross.sh` | `fwstructs.h` offsets against the m1n1 model for every version and GPU |
+| `test/uat_mem_test.cc`, `run_uat_mem.sh` | Page tables, handoff, heaps |
+| `test/fw_iface_test.cc`, `run_fw_iface.sh` | Fake firmware over the real `fw.cc`/`submit.cc` (below) |
+
+Memory: the firmware VM (TTB slot 0, the bootloader's upper tables plus our lower half) holds the firmware
+structures; gpu-srv's VM is slot 1 with the code window [4 GiB, 6 GiB) above `usc_base` = 4 GiB, USC pass memory
+[6, 8) GiB, pass memory [8, 16) GiB, the display carveout at 16 GiB (page phase kept), system memory at 32 GiB.
+Pass memory and code are allocated in the driver and mapped once (zero copy for the encoder); gpu-srv's buffers
+are mapped from their own pages in contiguous 16 KiB groups. CPU views of driver memory are write-combined,
+`agx.cached=1` maps the gpu-srv side cached.
+
+Ordering: one work queue per pipe (vertex, fragment, compute) on priority 2; the fragment command waits for its
+vertex stamp (internal barrier), compute waits for the last fragment, vertex for the last compute (queue
+barriers, uuid 0xffffbbbb). At most 127 submissions are outstanding (workqueue.rs:64). Events are drained in
+`submit`, `passed` and `wait`; a GrowTVB request is answered at the next of these calls (+10 blocks).
+
+Faults halt the firmware: the pending stamps name the failed slot and value, the submission is marked failed
+(`gpu_reset` with `guilty`), and `halted`/`resume` restart it (gpu.rs:1005-1105). A wait over 5 s or a firmware
+crash declares the device lost (`hw_lost`); all outstanding work then counts as passed and submits are refused.
+
+### Host test
+
+`run_fw_iface.sh` boots `fw.cc` and `submit.cc` for 12.3/G13, 12.4/G14, 13.5/G13, 13.5/G14 and 13.5/G14X
+against a fake firmware written from m1n1's layouts, which walks the UAT itself and executes the work queues:
+boot messages and Initialize tag, TTB slots, InitData UAT level info, HwDataB io mappings and the G14X SRAM
+window, buffer manager control at both addresses; every `PassWords` field in its firmware field by m1n1 name (the
+register lists on G14X), attachments resolving to video memory, the zeroed occlusion slots, microsequences
+(start, wait, finalize with the branch back, end); compute encoder and end address; pass, code, video memory and
+system memory resolving to their pages; barriers, stamp steps of 0x100, `passed`/`wait` and
+`pending_submissions`; GrowTVB ack and the new blocks; a fault with pending stamps; a timeout; the blob checks;
+DestroyContext at teardown. At 2026-12-24 1495 checks; mutation check of `fw.cc`/`submit.cc`/`fwmem.cc` 38/38
+killed (first run 32/34: the survivors led to the doorbell routing check and the refusal reasons in the blob test)
+and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
+
+### First hardware run
+
+1. Boot with `agx.fw=1` only. `cat /dev/fb0/ctl` must show `agx=ready` with the expected `fw=`, `clusters=` and
+   `cores=`; `agx=failed:<reason>` names the step. Check the log for firmware log lines (`fwlog=` counts them).
+2. Then `agx.fw=1 agx.3d=1`: `agx=3d`, `hw_3d_accel` set. Run one clear-only pass, then a triangle, then a
+   compute dispatch; `submits=` and `done=` must match, `faults=`, `timeouts=` and `chan_err=` stay 0.
+3. A resolution increase (TPC regrow) and a scene large enough for `tvb_grow=` to count.
+4. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
+5. Without the options the firmware is not touched and gpu-srv renders in software.
+
+### Firmware UNVERIFIED (nothing here has run on hardware)
+
+- All firmware structures, values and the boot order are drm/asahi's; only the layouts are cross-checked
+  against m1n1. ver_info of 13.5, the RuntimePointers buffer sizes, preemption buffer sizes and the G14X SRAM
+  window come from drm/asahi tables.
+- The bootloader handoff: m1n1's page tables adopted as the firmware's upper half, the TTB slot page and the
+  handoff region from reserved-memory; the copied hw-cal-a/b and globals blobs are only checked for their size,
+  chip id, `unk_30` and the timestamp area, not `uat_ttb_base`.
+- Write-combined CPU views of uncached GPU mappings as the coherency model; cached firmware heaps flushed by
+  DestroyContext with `ctx_0 = ctx_1 = 0xff` before freed memory is reused.
+- The display carveout mapped as whole 16 KiB pages: the partial pages around it are reachable by the GPU at
+  addresses the driver never hands out.
+- Fault address `<< 6`, pending-stamp slot field (`>> 4` on 13.5, `>> 3` before), `halted`/`resume` handshake
+  with a 100 ms wait; timeouts of 1 s (Initialize, ring full, device control) and 5 s (wait).
+- GrowTVB answered only when gpu-srv next calls `submit`/`passed`/`wait` (gpu-srv waits on its renders, so the
+  firmware's request is seen within the wait).
+- The 127-job limit counted over all queues (Asahi counts per queue; ours is stricter).
 
 ## UNVERIFIED
 

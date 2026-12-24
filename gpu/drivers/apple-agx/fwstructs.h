@@ -146,6 +146,11 @@ AGX_FW_STRUCT(DcGrowTvbAck, AGX_DcGrowTvbAck)
     X(gpu_context, P64, 1, kAll)
 AGX_FW_STRUCT(DcDestroyContext, AGX_DcDestroyContext)
 
+// channels.rs:178 (RecoverChannel; gpu.rs:1446-1529)
+#define AGX_DcRecoverChannel(X)                                                                             \
+    X(tag, U32, 1, kAll) X(pipe_type, U32, 1, kAll) X(work_queue, P64, 1, kAll) X(event_value, U32, 1, kAll)
+AGX_FW_STRUCT(DcRecoverChannel, AGX_DcRecoverChannel)
+
 // channels.rs:237
 #define AGX_FwCtlMsg(X)                                                                                     \
     X(addr, P64, 1, kAll) X(unk_8, U32, 1, kAll) X(slot, U32, 1, kAll) X(page_count, U16, 1, kAll)         \
@@ -645,6 +650,7 @@ constexpr uint32_t wait_for_idle_header(uint32_t pipe) { return kOpWaitForIdle |
 inline uint32_t dc_tag_grow_tvb_ack(Ver v) { return v.v >= V::k13_3 ? 0x0e : 0x0d; }
 inline uint32_t dc_tag_destroy_context(Ver v) { return v.v >= V::k13_3 ? 0x18 : 0x17; }
 inline uint32_t dc_tag_initialize(Ver v) { return v.v >= V::k13_3 ? 0x1a : 0x19; }
+inline uint32_t dc_tag_recover_channel(Ver v) { return v.v >= V::k13_3 ? 0x0f : 0x0e; }
 // Event message tags (channels.rs:261)
 enum EventTag : uint32_t { kEvFault = 0, kEvFlag = 1, kEvTimeout = 4, kEvGrowTvb = 7, kEvChannelError = 8 };
 

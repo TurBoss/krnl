@@ -2972,7 +2972,7 @@ FB_PLATFORM_i860 := samsung-magic2-fb
 
 # Apple DCP and AGX are probed from gpu-srv main.cc through weak symbols
 FB_OBJS_apple-dcp := $(USER_DIR)/fb_apple_dcp.o
-FB_OBJS_apple-agx := $(USER_DIR)/fb_apple_agx.o $(patsubst %,$(USER_DIR)/fb_apple_agx_%.o,isa cg cg_ra desc format layout encode hooks)
+FB_OBJS_apple-agx := $(USER_DIR)/fb_apple_agx.o $(patsubst %,$(USER_DIR)/fb_apple_agx_%.o,isa cg cg_ra desc format layout encode hooks fwmem fw submit)
 FB_OBJS_bcm-vc4 := $(USER_DIR)/fb_bcm_vc4.o
 FB_PROBE_bcm-vc4 := X(kPlatformBcmVc4Disp,probe_bcm_vc4)
 FB_OBJS_bcm-v3d := $(BCM_V3D_OBJS)
@@ -3335,11 +3335,11 @@ $(USER_DIR)/fb_apple_dcp.o: gpu/drivers/apple-dcp/driver.cc gpu/drivers/apple-dc
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_apple_agx.o: gpu/drivers/apple-agx/driver.cc gpu/drivers/apple-agx/regs.h gpu/drivers/apple-agx/uat.h $(FB_DRV_H) user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
+# Shader compiler, descriptors, layouts and firmware interface of the AGX driver
+APPLE_AGX_HDRS := $(wildcard gpu/drivers/apple-agx/*.h) gpu/core/shader/ir.h gpu/core/pipe.h gpu/core/vec.h gpu/core/util/range_heap.h gpu/drivers/fb_drv.h user/common/vec.h user/common/apple_rtkit.h user/common/fdt_prop.h user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
+$(USER_DIR)/fb_apple_agx.o: gpu/drivers/apple-agx/driver.cc $(APPLE_AGX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
-# Shader compiler, descriptors and layouts of the AGX driver
-APPLE_AGX_HDRS := $(wildcard gpu/drivers/apple-agx/*.h) gpu/core/shader/ir.h gpu/core/pipe.h gpu/core/vec.h gpu/drivers/fb_drv.h user/common/vec.h $(ABI_HDRS)
 $(USER_DIR)/fb_apple_agx_%.o: gpu/drivers/apple-agx/%.cc $(APPLE_AGX_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@

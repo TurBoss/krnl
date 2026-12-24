@@ -1,67 +1,66 @@
-// Apple Silicon AGX (G13-G17) GPU driver: chip detection, UAT/TTBAT, ASC/M3 mailbox, and work queues
+// Apple AGX GPU driver: devicetree resources, firmware boot over RTKit and the gpu-srv backend of the encoder
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
+//
+// The firmware is the one m1n1 left loaded with its initdata blobs; it is never part of this driver. Boot and command
+// protocol as documented by Asahi Linux drm/asahi; see fw.cc and submit.cc.
 
 #include "abi/endian.h"
 #include "abi/platform.h"
+#include "common/apple_rtkit.h"
+#include "common/cmdline.h"
 #include "common/fdt_prop.h"
 #include "common/hwio.h"
 #include "common/klog.h"
 #include "common/mem.h"
 #include "common/pci_client.h"
-#include "common/vec.h"
+#include "common/ring_client.h"
+#include "drivers/apple-agx/fw.h"
+#include "drivers/apple-agx/hooks.h"
 #include "drivers/apple-agx/regs.h"
-#include "drivers/apple-agx/uat.h"
 #include "drivers/fb_drv.h"
-#include "usr/usr.h"
 
 namespace fb {
 namespace {
 
 using namespace apple_agx;
 
-constexpr uint32_t kDmaPoolChunkBytes = 64u * 1024u; // 64 KiB DMA chunks -> yields at least three 16 KiB-aligned pages
-constexpr uint32_t kQueueDmaBytes     = 16384u;      // One 16 KiB UAT page per work queue (ring + state + stamp + microseq)
-constexpr uint64_t kFwQueueVaBase     = 0x0000010000000000ULL >> 4; // 64 GiB mark inside 40-bit kernel UAT VA space
+constexpr uint32_t kCpuPage = 4096;
+constexpr uint32_t kGroupPages = uat::kPage / kCpuPage;
 
-struct DmaChunk {
-    uint8_t* cpu = nullptr;
-    uint64_t pa = 0u;
-    uint32_t bytes = 0u;
-    uint32_t next_off = 0u;
+struct AppMsg {
+    uint8_t ep;
+    uint64_t msg;
+};
+
+// Blob of a reserved region, copied out of its device mapping
+struct Blob {
+    uint8_t* data = nullptr;
+    uint64_t bytes = 0;
 };
 
 struct AgxDevice {
     abi::IoRing* ring = nullptr;
+    uint32_t dev_index = abi::kDtNotPlatform;
     const ChipInfo* chip = nullptr;
-    uintptr_t sgx_va = 0u;
-    uint32_t  sgx_size = 0u;
-    uintptr_t asc_va = 0u;
-    uint32_t  asc_size = 0u;
-    MboxKind  mbox_kind = MboxKind::kAscV4;
-
-    usr::Vec<DmaChunk> dma_pool{};
-    uat::Ttbat ttbat{};
-    uat::UatPageTable kern_pt{}; // TTBR1 (context 0 firmware/kernel VA space)
-    uat::UatPageTable user_pt{}; // TTBR0 (context 0 default user VA space)
-
-    WorkQueueDesc ta_queue{};
-    WorkQueueDesc render_queue{};
-    WorkQueueDesc compute_queue{};
-    MicroseqSubmit microseq{};
-
-    uint32_t fw_abi = kFwAbiUnknown;
-    uint64_t rtkit_eps = 0u;
-    bool uat_ready = false;
-    bool queues_ready = false;
-    bool fw_ready = false; // True only when ASC GPU firmware boots and validates ABI
-
-    // Previous display status hook chained when attaching to an existing FbDev.
+    uintptr_t asc_va = 0, sgx_va = 0;
+    uint64_t sgx_size = 0;
+    uint32_t compat[3] = {};
+    uint32_t id_version = 0, cores = 0;
+    apple::Rtkit rtk;
+    gpu::Vec<AppMsg> inbox;
+    Firmware fw;
+    BootInfo boot;
+    Blob blobs[3];
+    FbDev* display = nullptr;
     void (*prev_status)(FbDev*, gpu::Vec<char>&) = nullptr;
+    const char* state = "off";
+    const char* why = nullptr;
+    bool fw_on = false, pipe_on = false, cached = false, reported_lost = false;
+    uint32_t reported_failed = 0;
 };
 
-// Pointer avoids a global destructor (required by -fno-c++-static-destructors).
-AgxDevice* g_agx = nullptr;
+AgxDevice* g_agx = nullptr; // a pointer: no global destructor
 
 void append_str(gpu::Vec<char>& out, const char* s) {
     while (s && *s) (void)out.push(*s++);
@@ -69,261 +68,359 @@ void append_str(gpu::Vec<char>& out, const char* s) {
 
 void append_u64(gpu::Vec<char>& out, uint64_t v) {
     char tmp[24];
-    uint32_t n = 0u;
-    do tmp[n++] = static_cast<char>('0' + (v % 10u)); while (v /= 10u);
+    uint32_t n = 0;
+    do tmp[n++] = static_cast<char>('0' + v % 10); while (v /= 10);
     while (n) (void)out.push(tmp[--n]);
 }
 
-void append_hex32(gpu::Vec<char>& out, uint32_t v) {
-    for (int i = 28; i >= 0; i -= 4) {
-        (void)out.push("0123456789abcdef"[(v >> i) & 15u]);
+void append_hex(gpu::Vec<char>& out, uint64_t v) {
+    append_str(out, "0x");
+    bool any = false;
+    for (int i = 60; i >= 0; i -= 4) {
+        const uint32_t d = (v >> i) & 15;
+        if (!d && !any && i) continue;
+        any = true;
+        (void)out.push("0123456789abcdef"[d]);
     }
 }
 
-uint64_t asc_r64(uintptr_t addr) {
-#if __SIZEOF_POINTER__ == 8
-    return abi::le64_to_cpu(*reinterpret_cast<volatile uint64_t*>(addr));
-#else
-    const uint32_t lo = usr::mmio_le_r32(addr);
-    const uint32_t hi = usr::mmio_le_r32(addr + 4u);
-    return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
-#endif
-}
+// ---------------------------------------------------------------------------------------------------------------
+// Platform for the firmware layer
 
-void asc_w64(uintptr_t addr, uint64_t val) {
-#if __SIZEOF_POINTER__ == 8
-    *reinterpret_cast<volatile uint64_t*>(addr) = abi::cpu_to_le64(val);
-#else
-    usr::mmio_le_w32(addr, static_cast<uint32_t>(val & 0xFFFFFFFFu));
-    usr::mmio_le_w32(addr + 4u, static_cast<uint32_t>(val >> 32));
-#endif
-}
-
-bool asc_can_send(const AgxDevice& d) {
-    const MboxRegs r = mbox_regs(d.mbox_kind);
-    return d.asc_va && d.asc_size >= r.min_mmio_bytes &&
-           (usr::mmio_le_r32(d.asc_va + r.a2i_ctrl) & kAscMboxFull) == 0u;
-}
-
-bool asc_has_msg(const AgxDevice& d) {
-    const MboxRegs r = mbox_regs(d.mbox_kind);
-    return d.asc_va && d.asc_size >= r.min_mmio_bytes &&
-           (usr::mmio_le_r32(d.asc_va + r.i2a_ctrl) & kAscMboxEmpty) == 0u;
-}
-
-bool asc_send(const AgxDevice& d, uint8_t ep, uint64_t msg0) {
-    if (!asc_can_send(d)) return false;
-    const MboxRegs r = mbox_regs(d.mbox_kind);
-    usr::io_mb();
-    asc_w64(d.asc_va + r.a2i_send0, msg0);
-    asc_w64(d.asc_va + r.a2i_send1, static_cast<uint64_t>(ep));
-    usr::io_mb();
-    return true;
-}
-
-bool asc_recv(const AgxDevice& d, uint8_t& ep, uint64_t& msg0) {
-    if (!asc_has_msg(d)) return false;
-    const MboxRegs r = mbox_regs(d.mbox_kind);
-    usr::io_mb();
-    msg0 = asc_r64(d.asc_va + r.i2a_recv0);
-    const uint64_t msg1 = asc_r64(d.asc_va + r.i2a_recv1);
-    ep = static_cast<uint8_t>(msg1 & 0xFFu);
-    usr::io_mb();
-    return true;
-}
-
-bool asc_poll_recv(const AgxDevice& d, uint8_t& ep, uint64_t& msg0, uint32_t timeout_ms) {
-    if (!d.asc_va) return false;
-    for (uint32_t t = 0u; t <= timeout_ms; ++t) {
-        if (asc_recv(d, ep, msg0)) return true;
-        if (t < timeout_ms && d.ring) usr::sleep_ms(*d.ring, 1u);
+bool dma_alloc(void* ctx, uint64_t bytes, bool wc, DmaBuf& out) {
+    auto& d = *static_cast<AgxDevice*>(ctx);
+    out = {};
+    bytes = (bytes + uat::kPageMask) & ~uat::kPageMask;
+    if (!bytes || bytes > 0x80000000ull) return false;
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(bytes),
+                               abi::kShmDmaPages | abi::kShmDmaGroup, 0x4a1);
+    q.aux[1] = kGroupPages;
+    q.aux[2] = uint64_t{1} << d.chip->uat_oas;
+    const int32_t id = usr::ring_call(*d.ring, q);
+    if (id <= 0) return false;
+    uint64_t va = 0;
+    const uint32_t cpu_pages = static_cast<uint32_t>(bytes / kCpuPage);
+    gpu::Vec<uint64_t> bus;
+    q = usr::make_sqe(abi::OpCode::kShmMap, static_cast<uint32_t>(id), 0, 0, wc || !d.cached ? abi::kMapWc : 0, 0x4a2);
+    q.aux[0] = reinterpret_cast<uintptr_t>(&va);
+    bool ok = usr::ring_call(*d.ring, q) == 0 && va && bus.resize(cpu_pages);
+    if (ok) {
+        q = usr::make_sqe(abi::OpCode::kDmaAlloc, static_cast<uint32_t>(id), 0, static_cast<uint32_t>(bytes),
+                          abi::kDmaShmPages, 0x4a3);
+        q.aux[0] = reinterpret_cast<uintptr_t>(bus.data());
+        ok = usr::ring_call(*d.ring, q) == 0;
     }
-    return false;
-}
-
-// Allocate a zeroed 16 KiB physically aligned DMA page from the dynamic DMA chunk pool.
-bool alloc_16k_dma_page(void* ctx, uat::TablePage& out) {
-    auto* d = static_cast<AgxDevice*>(ctx);
-    if (!d || !d->ring) return false;
-
-    for (size_t i = 0u; i < d->dma_pool.size(); ++i) {
-        DmaChunk& c = d->dma_pool[i];
-        if (c.next_off + uat::kPageSize <= c.bytes) {
-            out.cpu = reinterpret_cast<uint64_t*>(c.cpu + c.next_off);
-            out.pa = c.pa + c.next_off;
-            c.next_off += static_cast<uint32_t>(uat::kPageSize);
-            __builtin_memset(out.cpu, 0, uat::kPageSize);
-            return true;
-        }
+    // Every 16 KiB GPU page has to be one physically contiguous, aligned group
+    for (uint32_t i = 0; ok && i < cpu_pages; i += kGroupPages) {
+        ok = !(bus[i] & uat::kPageMask);
+        for (uint32_t j = 1; ok && j < kGroupPages; ++j) ok = bus[i + j] == bus[i] + uint64_t{j} * kCpuPage;
+        ok = ok && out.pages.push(bus[i]);
     }
-
-    uint64_t pa = 0u, va = 0u;
-    abi::Sqe sqe = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, 0, kDmaPoolChunkBytes, abi::kDmaWc, 185);
-    sqe.aux[0] = reinterpret_cast<uintptr_t>(&pa);
-    sqe.aux[1] = reinterpret_cast<uintptr_t>(&va);
-    if (usr::ring_call(*d->ring, sqe) != 0 || !pa || !va) return false;
-
-    // Align up inside the 64 KiB DMA allocation to a 16 KiB physical boundary.
-    const uint64_t aligned_pa = (pa + uat::kPageMask) & ~uat::kPageMask;
-    const uint32_t lead = static_cast<uint32_t>(aligned_pa - pa);
-    if (lead + uat::kPageSize > kDmaPoolChunkBytes) return false;
-
-    DmaChunk chunk{};
-    chunk.cpu = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va)) + lead;
-    chunk.pa = aligned_pa;
-    chunk.bytes = (kDmaPoolChunkBytes - lead) & ~static_cast<uint32_t>(uat::kPageMask);
-    chunk.next_off = static_cast<uint32_t>(uat::kPageSize);
-    if (!d->dma_pool.push(chunk)) return false;
-
-    out.cpu = reinterpret_cast<uint64_t*>(chunk.cpu);
-    out.pa = chunk.pa;
-    __builtin_memset(out.cpu, 0, uat::kPageSize);
+    if (!ok) {
+        usr::ring_call(*d.ring, usr::make_sqe(abi::OpCode::kShmUnmap, static_cast<uint32_t>(id), 0, 0, 0, 0x4a4));
+        out = {};
+        return false;
+    }
+    out.cpu = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va));
+    out.bytes = bytes;
+    out.handle = static_cast<uint32_t>(id);
     return true;
 }
 
-void release_16k_dma_page(void*, const uat::TablePage&) {
-    // Pages stay owned by AgxDevice::dma_pool for the lifetime of gpu-srv.
+void dma_free(void* ctx, DmaBuf& b) {
+    auto& d = *static_cast<AgxDevice*>(ctx);
+    if (b.handle) usr::ring_call(*d.ring, usr::make_sqe(abi::OpCode::kShmUnmap, b.handle, 0, 0, 0, 0x4a4));
+    b.pages.reset();
+    b.cpu = nullptr, b.bytes = 0, b.handle = 0;
 }
 
-bool resolve_asc_mailbox(abi::IoRing& ring, const abi::PlatformDevInfo& dev, const ChipInfo& chip,
-                         uintptr_t& asc_va, uint32_t& asc_size, MboxKind& mbox_kind) {
-    uint32_t agx_idx = abi::kDtNotPlatform;
-    usr::for_each_platform_dev(ring, [&](uint32_t idx, const abi::PlatformDevInfo& info) {
-        if (info.kind == abi::kPlatformAppleAgx && info.mmio_phys == dev.mmio_phys) {
-            agx_idx = idx;
-            return false;
-        }
-        return true;
+void tlbi(void* ctx, uint32_t asid, uint64_t va, uint64_t bytes) {
+    auto& d = *static_cast<AgxDevice*>(ctx);
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapGpuTlbi, 0x4a5);
+    q.aux[0] = d.dev_index;
+    q.aux[1] = asid;
+    q.aux[2] = va;
+    q.offset = bytes;
+    usr::ring_call(*d.ring, q);
+}
+
+uint64_t now_us(void* ctx) { return usr::clock_us(*static_cast<AgxDevice*>(ctx)->ring); }
+
+void delay_us(void* ctx, uint32_t us) {
+    auto& d = *static_cast<AgxDevice*>(ctx);
+    if (us >= 1000) return usr::sleep_ms(*d.ring, us / 1000);
+    const uint64_t end = usr::clock_us(*d.ring) + us;
+    while (usr::clock_us(*d.ring) < end) {}
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Firmware link over RTKit
+
+void on_app_msg(void* ctx, uint8_t ep, uint64_t msg) { (void)static_cast<AgxDevice*>(ctx)->inbox.push(AppMsg{ep, msg}); }
+
+bool link_send(void* ctx, uint8_t ep, uint64_t msg) { return static_cast<AgxDevice*>(ctx)->rtk.send_msg(ep, msg); }
+
+bool link_recv(void* ctx, uint8_t& ep, uint64_t& msg) {
+    auto& d = *static_cast<AgxDevice*>(ctx);
+    for (uint32_t n = 0; d.inbox.empty() && n < 64; ++n)
+        if (d.rtk.poll_once() == apple::Rtkit::PollStatus::kEmpty) break;
+    if (d.inbox.empty()) return false;
+    ep = d.inbox[0].ep, msg = d.inbox[0].msg;
+    for (size_t i = 1; i < d.inbox.size(); ++i) d.inbox[i - 1] = d.inbox[i];
+    d.inbox.pop();
+    return true;
+}
+
+uint64_t link_sgx_read64(void* ctx, uint32_t off) {
+    auto& d = *static_cast<AgxDevice*>(ctx);
+    if (off + 8 > d.sgx_size) return 0;
+    const uint64_t lo = usr::mmio_le_r32(d.sgx_va + off), hi = usr::mmio_le_r32(d.sgx_va + off + 4);
+    return lo | hi << 32;
+}
+
+bool link_crashed(void* ctx) { return static_cast<AgxDevice*>(ctx)->rtk.crashed(); }
+
+bool rtk_buf(void* ctx, uint8_t, size_t size, uint64_t* dva, uintptr_t* va) {
+    auto& d = *static_cast<AgxDevice*>(ctx);
+    uint8_t* cpu = nullptr;
+    if (!d.fw.rtkit_buf(size, *dva, cpu)) return false;
+    *va = reinterpret_cast<uintptr_t>(cpu);
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Devicetree
+
+bool map_region(AgxDevice& d, const char* name, Region& r) {
+    const int32_t idx = usr::dt_name_index(*d.ring, d.dev_index, "memory-region-names", name);
+    abi::PlatformDevInfo info{};
+    if (idx < 0 || usr::dt_map_region(*d.ring, d.dev_index, static_cast<uint32_t>(idx), info) != 0 || !info.mmio_va)
+        return false;
+    r.cpu = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(info.mmio_va));
+    r.pa = info.mmio_phys;
+    r.bytes = info.mmio_size;
+    return true;
+}
+
+// Device memory takes aligned accesses only
+bool copy_blob(AgxDevice& d, const char* name, Blob& b, Region& out) {
+    Region r;
+    if (!map_region(d, name, r) || !r.bytes) return false;
+    b.data = static_cast<uint8_t*>(usr::malloc(r.bytes));
+    if (!b.data) return false;
+    b.bytes = r.bytes;
+    uint64_t i = 0;
+    for (; i + 4 <= r.bytes; i += 4) abi::wr_le32(b.data + i, usr::mmio_le_r32(reinterpret_cast<uintptr_t>(r.cpu + i)));
+    for (; i < r.bytes; ++i) b.data[i] = *reinterpret_cast<volatile uint8_t*>(r.cpu + i);
+    out = {b.data, r.pa, r.bytes};
+    return true;
+}
+
+bool map_reg(AgxDevice& d, const char* name, uintptr_t& va, uint64_t& bytes) {
+    const int32_t idx = usr::dt_name_index(*d.ring, d.dev_index, "reg-names", name);
+    abi::PlatformDevInfo info{};
+    if (idx < 0 || usr::dt_map_reg(*d.ring, d.dev_index, static_cast<uint32_t>(idx), info) != 0 || !info.mmio_va)
+        return false;
+    va = static_cast<uintptr_t>(info.mmio_va), bytes = info.mmio_size;
+    return true;
+}
+
+bool find_dev_index(AgxDevice& d, const abi::PlatformDevInfo& dev) {
+    usr::for_each_platform_dev(*d.ring, [&](uint32_t idx, const abi::PlatformDevInfo& info) {
+        if (info.mmio_phys != dev.mmio_phys) return true;
+        d.dev_index = idx;
+        return false;
     }, abi::kPlatformAppleAgx);
-
-    if (agx_idx != abi::kDtNotPlatform) {
-        abi::DtPhandleTarget target{};
-        usr::Vec<uint32_t> cells;
-        if (usr::dt_phandle(ring, agx_idx, "mboxes", "#mbox-cells", 0u, target, cells) >= 0 &&
-            target.dev_index != abi::kDtNotPlatform) {
-            abi::PlatformDevInfo mdev{};
-            abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&mdev), sizeof(mdev),
-                                       abi::kDevMapPlatform, 186);
-            q.aux[0] = target.dev_index;
-            q.aux[1] = target.kind;
-            if (usr::ring_call(ring, q) == 0 && mdev.mmio_va) {
-                MboxKind kind = MboxKind::kAscV4;
-                if (mdev.compat[0] != '\0') {
-                    kind = mbox_kind_from_compat(mdev.compat);
-                } else if (chip.gen >= Gen::kG15 &&
-                           mdev.mmio_size >= kM3MinMmioBytes && mdev.mmio_size < kAscMinMmioBytes) {
-                    kind = MboxKind::kM3V2;
-                }
-                if (mdev.mmio_size >= mbox_regs(kind).min_mmio_bytes) {
-                    asc_va = static_cast<uintptr_t>(mdev.mmio_va);
-                    asc_size = mdev.mmio_size;
-                    mbox_kind = kind;
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
+    return d.dev_index != abi::kDtNotPlatform;
 }
 
-bool init_work_queue(AgxDevice& d, WorkQueueDesc& q, QueueType type, uint32_t channel_id, uint64_t gpu_va) {
-    uat::TablePage page{};
-    if (!alloc_16k_dma_page(&d, page)) return false;
-    if (!d.kern_pt.map_page(gpu_va, page.pa, uat::kAttrsKernelUncached)) return false;
-
-    auto* base = reinterpret_cast<uint8_t*>(page.cpu);
-    // Partition the 16 KiB page:
-    //   [0x0000 .. 0x03FF]: WorkQueue ring entries (128 * 8B = 1024B)
-    //   [0x0400 .. 0x043F]: Shared rptr/wptr queue state block
-    //   [0x0440 .. 0x047F]: Stamp counter value word
-    //   [0x1000 .. 0x3FFF]: Microsequence scratch buffer (12 KiB)
-    q.type = type;
-    q.channel_id = channel_id;
-    q.capacity = kWorkQueueRingEntries;
-    q.wptr = 0u;
-    q.rptr = 0u;
-    q.ring_gpu_va = gpu_va;
-    q.ring_cpu = base;
-    q.state_gpu_va = gpu_va + 0x0400u;
-    q.state_cpu = base + 0x0400u;
-    q.stamp.gpu_va = gpu_va + 0x0440u;
-    q.stamp.cpu = reinterpret_cast<uint32_t*>(base + 0x0440u);
-    q.stamp.submitted = 0u;
-
-    if (type == QueueType::k3d) {
-        d.microseq.reset(gpu_va + 0x1000u, base + 0x1000u, kQueueDmaBytes - 0x1000u);
-    }
+bool map_mailbox(AgxDevice& d, uintptr_t& va, apple::MboxKind& kind) {
+    abi::DtPhandleTarget target{};
+    usr::Vec<uint32_t> cells;
+    if (usr::dt_phandle(*d.ring, d.dev_index, "mboxes", "#mbox-cells", 0, target, cells) < 0 ||
+        target.dev_index == abi::kDtNotPlatform)
+        return false;
+    abi::PlatformDevInfo m{};
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&m), sizeof(m),
+                               abi::kDevMapPlatform, 0x4a6);
+    q.aux[0] = target.dev_index;
+    q.aux[1] = target.kind;
+    if (usr::ring_call(*d.ring, q) != 0 || !m.mmio_va) return false;
+    va = static_cast<uintptr_t>(m.mmio_va);
+    kind = apple::mbox_kind_from_compat(m.compat);
     return true;
 }
 
-// Probe ASC/M3 GPU firmware over RTKit mailbox with a bounded timeout.
-// Validates firmware ABI version before setting fw_ready.
-bool probe_asc_firmware(AgxDevice& d) {
-    if (!d.asc_va || d.asc_size < mbox_regs(d.mbox_kind).min_mmio_bytes) return false;
-
-    uint8_t ep = 0u;
-    uint64_t msg0 = 0u;
-    if (!asc_poll_recv(d, ep, msg0, 10u)) return false;
-
-    bool have_fw_ep = false;
-    for (uint32_t step = 0u; step < 16u; ++step) {
-        if (step > 0u && !asc_poll_recv(d, ep, msg0, 5u)) break;
-        if (ep != kEpMgmt) continue;
-
-        const uint8_t mtype = static_cast<uint8_t>((msg0 >> 52) & 0xFFu);
-        if (mtype == kRtkitHello) {
-            const uint16_t max_v = static_cast<uint16_t>((msg0 >> 16) & 0xFFFFu);
-            const uint64_t ack = (static_cast<uint64_t>(kRtkitHelloAck) << 52) |
-                                 static_cast<uint64_t>(max_v) | (static_cast<uint64_t>(max_v) << 16);
-            (void)asc_send(d, kEpMgmt, ack);
-        } else if (mtype == kRtkitEpMap) {
-            const uint32_t base = static_cast<uint32_t>((msg0 >> 32) & 0x7u);
-            const uint32_t mask = static_cast<uint32_t>(msg0 & 0xFFFFFFFFu);
-            const bool last = ((msg0 >> 51) & 1u) != 0u;
-            if (base < 2u) d.rtkit_eps |= (static_cast<uint64_t>(mask) << (base * 32u));
-            const uint64_t ack = (static_cast<uint64_t>(kRtkitEpMap) << 52) |
-                                 (static_cast<uint64_t>(base) << 32) | (last ? (1ULL << 51) : 0ULL);
-            (void)asc_send(d, kEpMgmt, ack);
-            if (last) {
-                have_fw_ep = ((d.rtkit_eps >> kEpFwControl) & 1u) != 0u;
-                break;
-            }
-        }
-    }
-
-    if (!have_fw_ep) return false;
-
-    // Start the firmware control endpoint and wait for an explicit validated ABI announcement.
-    const uint64_t start_msg = (static_cast<uint64_t>(kRtkitStartEp) << 52) |
-                               (static_cast<uint64_t>(kEpFwControl) << 32) | 1ULL;
-    (void)asc_send(d, kEpMgmt, start_msg);
-
-    if (asc_poll_recv(d, ep, msg0, 10u) && ep == kEpFwControl) {
-        const uint32_t announced_abi = static_cast<uint32_t>(msg0 & 0xFFFFFFu);
-        if (is_supported_fw_abi(announced_abi)) {
-            d.fw_abi = announced_abi;
-            return true;
-        }
-    }
-    return false;
+// "apple,firmware-compat": the firmware interface m1n1 found (driver.rs:181-196)
+bool read_compat(AgxDevice& d) {
+    usr::Vec<uint8_t> v;
+    if (usr::dt_prop(*d.ring, d.dev_index, "apple,firmware-compat", v) < 12 &&
+        usr::dt_prop(*d.ring, d.dev_index, "apple,firmware-version", v) < 12)
+        return false;
+    for (uint32_t i = 0; i < 3; ++i) d.compat[i] = abi::rd_be32(v.data() + 4 * i);
+    return true;
 }
 
-void append_caps(gpu::Vec<char>& out, ChipCaps caps) {
-    if (caps == kCapNone) {
-        append_str(out, "none");
+uint32_t sgx_r32(const AgxDevice& d, uint32_t off) { return off + 4 <= d.sgx_size ? usr::mmio_le_r32(d.sgx_va + off) : 0; }
+
+// Clusters and core masks of the ID registers (regs.rs:208-330)
+bool read_ids(AgxDevice& d) {
+    d.id_version = sgx_r32(d, kIdVersion);
+    const uint32_t gen = d.id_version >> 24, counts1 = sgx_r32(d, kIdCounts1);
+    d.cores = counts1 & 0xff;
+    uint32_t clusters = 0, n = 0;
+    if (gen == 4 || gen == 5) {
+        d.boot.core_masks[0] = sgx_r32(d, kCoreMask0), d.boot.core_masks[1] = sgx_r32(d, kCoreMask1);
+        clusters = (sgx_r32(d, kIdClusters) >> 12) & 0xff, n = 2;
+    } else if (gen == 6) {
+        for (uint32_t i = 0; i < 3; ++i) d.boot.core_masks[i] = sgx_r32(d, kCoreMasksG14x + 4 * i);
+        clusters = ((counts1 >> 8) & 0xff) * ((counts1 >> 16) & 0xf), n = 3;
+    }
+    if (!clusters || !d.cores || d.cores > 32 || d.cores * clusters > n * 32) return false;
+    if ((gen == 6) != (d.chip->gen == Gen::kG14 && d.chip->variant != Variant::kG)) return false;
+    d.boot.num_clusters = clusters;
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Firmware boot
+
+bool boot_firmware(AgxDevice& d, const char*& why) {
+    fw::Ver ver;
+    if (!read_compat(d)) return why = "no apple,firmware-compat", false;
+    if (!fw::select_ver(*d.chip, d.compat, ver)) return why = "unsupported firmware version", false;
+    uintptr_t mbox = 0;
+    apple::MboxKind kind = apple::MboxKind::kAscV4;
+    if (!map_reg(d, "asc", d.asc_va, d.sgx_size) || !map_reg(d, "sgx", d.sgx_va, d.sgx_size))
+        return why = "asc/sgx registers", false;
+    if (!map_mailbox(d, mbox, kind)) return why = "mailbox", false;
+    if (!read_ids(d)) return why = "GPU ID registers do not match the chip", false;
+    BootInfo& b = d.boot;
+    b.chip = d.chip, b.ver = ver;
+    if (!map_region(d, "handoff", b.handoff) || !map_region(d, "ttbs", b.ttbs) ||
+        !map_region(d, "pagetables", b.pagetables))
+        return why = "UAT reserved memory", false;
+    if (!copy_blob(d, "hw-cal-a", d.blobs[0], b.hwdata_a) || !copy_blob(d, "hw-cal-b", d.blobs[1], b.hwdata_b) ||
+        !copy_blob(d, "globals", d.blobs[2], b.globals))
+        return why = "m1n1 initdata blobs", false;
+    if (d.display && d.display->vram_bus && d.display->vram_bytes) {
+        b.vram_pa = d.display->vram_bus;
+        b.vram_bytes = d.display->vram_bytes;
+    }
+
+    // The ASC CPU runs before the handoff (regs.rs:197-203)
+    const uintptr_t ctl = d.asc_va + kAscCpuControl;
+    usr::mmio_le_w32(ctl, usr::mmio_le_r32(ctl) | kAscCpuRun);
+
+    Platform p;
+    p.ctx = &d, p.dma_alloc = dma_alloc, p.dma_free = dma_free, p.tlbi = tlbi, p.delay_us = delay_us, p.now_us = now_us;
+    Link l;
+    l.ctx = &d, l.send = link_send, l.recv = link_recv, l.sgx_read64 = link_sgx_read64, l.crashed = link_crashed;
+    if (!d.fw.init(p, l, b, &why)) return false;
+
+    d.rtk.init(mbox, kind);
+    d.rtk.set_buf_alloc(rtk_buf, &d);
+    d.rtk.set_app_handler(on_app_msg, &d);
+    if (!d.rtk.boot()) return why = "RTKit boot", false;
+    if (!d.rtk.start_endpoint(kEpFirmware) || !d.rtk.start_endpoint(kEpDoorbell)) return why = "firmware endpoints", false;
+    return d.fw.start(&why);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// gpu-srv backend
+
+void report(AgxDevice& d) {
+    FbDev* f = d.display;
+    if (!f) return;
+    if (d.fw.lost() && !d.reported_lost) {
+        d.reported_lost = true;
+        f->hw_lost = true;
+        d.state = "lost";
+        usr::KlogLine(*d.ring).s("[apple-agx] GPU lost: faults=").u(d.fw.stats().faults).s(" timeouts=")
+            .u(d.fw.stats().timeouts).s(" addr=0x").x(static_cast<uint32_t>(d.fw.stats().last_fault_addr >> 32))
+            .x(static_cast<uint32_t>(d.fw.stats().last_fault_addr));
+        if (f->gpu_reset) f->gpu_reset(f, GpuReset{false, false, 0, 0, 0});
         return;
     }
-    const char* sep = "";
-    auto add = [&](ChipCaps bit, const char* name) {
-        if ((caps & bit) == 0u) return;
-        append_str(out, sep);
-        append_str(out, name);
-        sep = ",";
-    };
-    add(kCapDynamicCaching, "dyn-cache");
-    add(kCapHwRayTracing,   "rt");
-    add(kCapMeshShaders,    "mesh");
-    add(kCapUat48Bit,       "uat48");
+    // Commands the firmware recovered from: their results are lost, the GPU works on
+    const uint32_t failed = d.fw.stats().failed;
+    if (failed != d.reported_failed) {
+        d.reported_failed = failed;
+        usr::KlogLine(*d.ring).s("[apple-agx] command failed: faults=").u(d.fw.stats().faults).s(" info=0x")
+            .x(d.fw.stats().last_fault_info).s(" addr=0x").x(static_cast<uint32_t>(d.fw.stats().last_fault_addr >> 32))
+            .x(static_cast<uint32_t>(d.fw.stats().last_fault_addr));
+        if (f->gpu_reset) f->gpu_reset(f, GpuReset{true, false, 0, 0, 0});
+    }
+}
+
+AgxDevice& dev_of(void* ctx) { return *static_cast<AgxDevice*>(ctx); }
+
+bool be_alloc(void* ctx, uint64_t bytes, uint32_t align, bool usc, uint64_t& va, uint8_t*& cpu) {
+    return dev_of(ctx).fw.pass_alloc(bytes, align, usc, va, cpu);
+}
+bool be_code_alloc(void* ctx, uint64_t bytes, uint64_t& va, uint8_t*& cpu) { return dev_of(ctx).fw.code_alloc(bytes, va, cpu); }
+void be_code_free(void* ctx, uint64_t va) { dev_of(ctx).fw.code_free(va); }
+uint64_t be_va(void* ctx, uint64_t vram) { return dev_of(ctx).fw.vram_va(vram); }
+
+uint8_t* be_cpu(void* ctx, uint64_t vram) {
+    AgxDevice& d = dev_of(ctx);
+    if (vram < d.boot.vram_bytes) return reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(d.display->pixels)) + vram;
+    return d.fw.cpu(vram);
+}
+const uint8_t* be_cpu_const(void* ctx, uint64_t vram) { return be_cpu(ctx, vram); }
+
+bool be_submit(void* ctx, const enc::Pass& p, const enc::PassWords& w, uint64_t& seq) {
+    AgxDevice& d = dev_of(ctx);
+    const char* why = nullptr;
+    const bool ok = d.fw.submit_render(p, w, seq, &why);
+    if (!ok && why) usr::KlogLine(*d.ring).s("[apple-agx] render: ").s(why);
+    report(d);
+    return ok;
+}
+
+bool be_submit_compute(void* ctx, const enc::ComputePass& p, uint64_t& seq) {
+    AgxDevice& d = dev_of(ctx);
+    const char* why = nullptr;
+    const bool ok = d.fw.submit_compute(p, seq, &why);
+    if (!ok && why) usr::KlogLine(*d.ring).s("[apple-agx] compute: ").s(why);
+    report(d);
+    return ok;
+}
+
+bool be_passed(void* ctx, uint64_t seq) {
+    AgxDevice& d = dev_of(ctx);
+    const bool ok = d.fw.passed(seq);
+    report(d);
+    return ok;
+}
+
+void be_wait(void* ctx, uint64_t seq) {
+    AgxDevice& d = dev_of(ctx);
+    (void)d.fw.wait(seq);
+    report(d);
+}
+
+bool sys_take(FbDev*, uint64_t bytes, uint64_t& off, uint8_t*& cpu) { return g_agx->fw.sys_take(bytes, off, cpu); }
+void sys_give(FbDev*, uint64_t off) { g_agx->fw.sys_give(off); }
+bool sys_map(FbDev*, const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, uint64_t& off) {
+    return g_agx->fw.sys_map(bus, count, page, cpu, off);
+}
+void sys_unmap(FbDev*, uint64_t off) { g_agx->fw.sys_unmap(off); }
+uint8_t* sys_cpu(const FbDev*, uint64_t off, uint64_t) { return g_agx->fw.cpu(off); }
+
+bool attach(AgxDevice& d, const char*& why) {
+    FbDev& f = *d.display;
+    Backend b;
+    b.gpu.ctx = &d, b.gpu.alloc = be_alloc, b.gpu.code_alloc = be_code_alloc, b.gpu.code_free = be_code_free;
+    b.gpu.va = be_va, b.gpu.cpu = be_cpu_const, b.gpu.usc_base = uva::kUscBase;
+    b.submit = be_submit, b.submit_compute = be_submit_compute, b.passed = be_passed, b.wait = be_wait, b.cpu = be_cpu;
+    if (!attach_pipe(f, b)) return why = "pipe hooks", false;
+    f.hw_sys_take = sys_take, f.hw_sys_give = sys_give, f.hw_sys_map = sys_map, f.hw_sys_unmap = sys_unmap;
+    f.hw_sys_cpu = sys_cpu;
+    f.sys_max_addr = uint64_t{1} << d.chip->uat_oas;
+    f.sys_reach = uva::kSysTop - uva::kSys;
+    f.hw_3d_accel = true;
+    return true;
 }
 
 void agx_status(FbDev* self, gpu::Vec<char>& out) {
@@ -331,106 +428,83 @@ void agx_status(FbDev* self, gpu::Vec<char>& out) {
     if (!g_agx || !g_agx->chip) return;
     const AgxDevice& d = *g_agx;
     append_str(out, " gpu=apple-agx-");
-    append_str(out, d.chip->gpu_name);
+    append_str(out, d.chip->soc_name);
     append_str(out, " gen=");
     append_str(out, gen_name(d.chip->gen));
-    append_str(out, " cores=");
-    append_u64(out, d.chip->max_cores);
-    append_str(out, " clusters=");
-    append_u64(out, d.chip->clusters);
-    append_str(out, " dies=");
-    append_u64(out, d.chip->dies);
-    append_str(out, " va=");
-    append_u64(out, d.chip->uat_va_bits);
-    append_str(out, " caps=");
-    append_caps(out, d.chip->caps);
-    append_str(out, " mbox=");
-    append_str(out, d.asc_va ? mbox_kind_name(d.mbox_kind) : "none");
-    append_str(out, " uat=");
-    append_str(out, d.uat_ready ? "ok" : "off");
-    append_str(out, " queues=");
-    append_u64(out, d.queues_ready ? 3u : 0u);
     append_str(out, " fw=");
-    if (d.fw_ready) {
-        append_str(out, "0x");
-        append_hex32(out, d.fw_abi);
-    } else {
-        append_str(out, "sw-fallback");
+    append_u64(out, d.compat[0]);
+    (void)out.push('.');
+    append_u64(out, d.compat[1]);
+    append_str(out, " clusters=");
+    append_u64(out, d.boot.num_clusters);
+    append_str(out, " cores=");
+    append_u64(out, d.cores);
+    append_str(out, " agx=");
+    append_str(out, d.state);
+    if (d.why) {
+        append_str(out, ":");
+        append_str(out, d.why);
+    }
+    if (!d.fw_on) return;
+    const FwStats& s = d.fw.stats();
+    append_str(out, " submits=");
+    append_u64(out, d.fw.last_seq());
+    append_str(out, " done=");
+    append_u64(out, d.fw.done_seq());
+    append_str(out, " faults=");
+    append_u64(out, s.faults);
+    append_str(out, " timeouts=");
+    append_u64(out, s.timeouts);
+    append_str(out, " chan_err=");
+    append_u64(out, s.channel_errors);
+    append_str(out, " tvb_grow=");
+    append_u64(out, s.grows);
+    append_str(out, " fwlog=");
+    append_u64(out, s.fw_log);
+    if (s.last_fault_info) {
+        append_str(out, " fault=");
+        append_hex(out, s.last_fault_info);
+        append_str(out, "@");
+        append_hex(out, s.last_fault_addr);
     }
 }
 
 } // namespace
 
+// Booted only on request: agx.fw=1 starts the firmware, agx.3d=1 also offers the GPU to gpu-srv
 FbDev* probe_apple_agx(abi::IoRing& ring, const abi::PlatformDevInfo& dev, FbDev* display) {
     if (dev.kind != abi::kPlatformAppleAgx) return nullptr;
-
     const ChipInfo* chip = lookup_chip(dev.compat);
     if (!chip) {
-        usr::KlogLine(ring).s("[apple-agx] unrecognized compatible: ").s(dev.compat[0] ? dev.compat : "(empty)");
+        usr::KlogLine(ring).s("[apple-agx] unsupported: ").s(dev.compat[0] ? dev.compat : "(empty)");
         return nullptr;
     }
-
-    if (!g_agx) {
-        g_agx = usr::make<AgxDevice>();
-        if (!g_agx) return nullptr;
-    }
+    if (!g_agx && !(g_agx = usr::make<AgxDevice>())) return nullptr;
     AgxDevice& d = *g_agx;
-    d.ring = &ring;
-    d.chip = chip;
-    d.sgx_va = static_cast<uintptr_t>(dev.mmio_va);
-    d.sgx_size = dev.mmio_size;
-
-    // 1. Initialize TTBAT (64 contexts) + kernel (TTBR1) & user (TTBR0) 16 KiB 3-level UAT page tables.
-    uat::TablePage ttbat_page{};
-    if (alloc_16k_dma_page(&d, ttbat_page) &&
-        d.ttbat.init(ttbat_page) &&
-        d.kern_pt.init(alloc_16k_dma_page, release_16k_dma_page, &d) &&
-        d.user_pt.init(alloc_16k_dma_page, release_16k_dma_page, &d) &&
-        d.ttbat.set_context(0u, d.user_pt.root_pa(), d.kern_pt.root_pa())) {
-        d.uat_ready = true;
-        if (d.sgx_va && d.sgx_size >= kRegUatTlbStatus + 4u) {
-            d.ttbat.program_hw(d.sgx_va);
-            (void)d.kern_pt.flush_tlb(d.sgx_va, 0u, true);
+    d.ring = &ring, d.chip = chip, d.display = display;
+    if (!find_dev_index(d, dev)) return nullptr;
+    (void)read_compat(d);
+    const bool want_3d = usr::cmdline_has(ring, "agx.3d=1");
+    d.cached = usr::cmdline_has(ring, "agx.cached=1");
+    if (want_3d || usr::cmdline_has(ring, "agx.fw=1")) {
+        const char* why = nullptr;
+        d.fw_on = boot_firmware(d, why);
+        d.state = d.fw_on ? "ready" : "failed";
+        d.why = why;
+        if (d.fw_on && want_3d && display) {
+            d.pipe_on = attach(d, why);
+            d.state = d.pipe_on ? "3d" : "failed";
+            d.why = why;
         }
     }
-
-    // 2. Allocate and UAT-map firmware work-queue rings (TA, 3D, Compute) + stamp counters + microsequence buffer.
-    if (d.uat_ready) {
-        const bool q_ta = init_work_queue(d, d.ta_queue, QueueType::kTa, 0u, kFwQueueVaBase + 0u * kQueueDmaBytes);
-        const bool q_3d = init_work_queue(d, d.render_queue, QueueType::k3d, 1u, kFwQueueVaBase + 1u * kQueueDmaBytes);
-        const bool q_cs = init_work_queue(d, d.compute_queue, QueueType::kCompute, 2u, kFwQueueVaBase + 2u * kQueueDmaBytes);
-        d.queues_ready = q_ta && q_3d && q_cs;
-        if (d.queues_ready && d.sgx_va && d.sgx_size >= kRegUatTlbStatus + 4u) {
-            (void)d.kern_pt.flush_tlb(d.sgx_va, 0u, true);
-        }
+    if (display && display->hw_status != agx_status) {
+        d.prev_status = display->hw_status;
+        display->hw_status = agx_status;
     }
-
-    // 3. Probe companion ASC v4 / M3 v2 RTKit mailbox channel and validate firmware ABI version.
-    (void)resolve_asc_mailbox(ring, dev, *chip, d.asc_va, d.asc_size, d.mbox_kind);
-    d.fw_ready = d.uat_ready && d.queues_ready && probe_asc_firmware(d);
-
-    // Per coding-style ("Offer it only when it works"): never advertise incomplete HW 3D acceleration.
-    // Attach diagnostic status to the active display FbDev while keeping hw_3d_accel=false so gpu-srv
-    // cleanly uses the software 3D pipeline over DCP / DCPext / boot-fb until full ASC firmware bring-up is active.
-    if (display) {
-        display->hw_3d_accel = false;
-        if (display->hw_status != agx_status) {
-            d.prev_status = display->hw_status;
-            display->hw_status = agx_status;
-        }
-    }
-
-    usr::KlogLine(ring).s("[apple-agx] ").s(chip->soc_name).s(" ").s(chip->gpu_name)
-        .s(" gen=").s(gen_name(chip->gen))
-        .s(" cores=").u(chip->max_cores).s(" clusters=").u(chip->clusters).s(" dies=").u(chip->dies)
-        .s(" va=").u(chip->uat_va_bits).s(" caps=0x").x(chip->caps)
-        .s(" mbox=").s(d.asc_va ? mbox_kind_name(d.mbox_kind) : "none")
-        .s(" uat=").s(d.uat_ready ? "ok" : "err")
-        .s(" queues=").u(d.queues_ready ? 3u : 0u)
-        .s(" fw=").s(d.fw_ready ? "ready" : "unavailable(sw-3d)");
-
-    // AGX is a render-only GPU; display scanout stays owned by apple-dcp or boot-fb.
-    return nullptr;
+    usr::KlogLine(ring).s("[apple-agx] ").s(chip->soc_name).s(" gen=").s(gen_name(chip->gen)).s(" fw=").u(d.compat[0])
+        .s(".").u(d.compat[1]).s(" clusters=").u(d.boot.num_clusters).s(" state=").s(d.state).s(d.why ? ": " : "")
+        .s(d.why ? d.why : "");
+    return nullptr; // render only: scanout stays with apple-dcp or the boot framebuffer
 }
 
 } // namespace fb
