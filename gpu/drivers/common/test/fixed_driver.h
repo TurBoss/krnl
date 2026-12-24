@@ -1209,6 +1209,43 @@ void test_max_lod() {
         }
 }
 
+// DOT3_RGBA with ALPHA_SCALE 2 on unit 0: the alpha is the scaled dot product (GL 2.1 3.8.13), seen in the
+// pixels whose dot product lies between 0 and 0.5
+void test_dot3_alpha() {
+    if (jumping() || !g_rig.dot3_alpha_scale) return;
+    g_rig.open(), g_where = g_rig.name + ", DOT3_RGBA alpha scale";
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    *f = {};
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+    st->tex[1][0].tex = make_texture(PipeTexTarget::k2D, 16, 16, PipeFmt::kB8G8R8A8Unorm, 1, g_rig.tex_at);
+    st->tex[1][0].samp.mip = abi::PipeMipFilter::kNone, st->tex[1][0].samp.mag = st->tex[1][0].samp.min = abi::PipeFilter::kNearest;
+    f->unit[0].flags = abi::kPipeEnvEnable;
+    abi::PipeTexEnv& e = f->unit[0].env;
+    plain_env(e), e.op_rgb = static_cast<uint32_t>(PipeEnvOp::kDot3Rgba), e.shift_a = 1;
+    e.src_rgb[0] = static_cast<uint32_t>(PipeEnvSrc::kTexture), e.src_rgb[1] = static_cast<uint32_t>(PipeEnvSrc::kPrimary);
+    e.operand_rgb[0] = e.operand_rgb[1] = static_cast<uint32_t>(PipeEnvOperand::kColor);
+    float tc[4][3] = {};
+    corners(st->tex[1][0].tex, 0, 0, tc);
+    std::vector<float> data;
+    quad(data, 1, 0, 64, 64, 0, 0xffc0c0c0u, tc); // primary 0.75: the dot product is the sum of the texel's rgb - 1.5
+    fb::tnl::Batch tri;
+    tri.data = data.data(), tri.verts = 6, tri.stride = 10, tri.units = 1;
+    g_notes.clear();
+    check(dev()->draw_tris(dev(), *st, tri), "%s: draw", g_where.c_str());
+    on_reference(*st, nullptr, &tri);
+    g_rig.finish();
+    const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
+    uint32_t bad = 0, between = 0;
+    for (uint32_t y = 0; y < 64; ++y)
+        for (uint32_t x = 0; x < 64; ++x) {
+            const uint32_t a = sw[y * kW + x] >> 24;
+            between += a > 0 && a < 255;
+            bad += distance(PipeFmt::kB8G8R8A8Unorm, hw[y * kW + x], sw[y * kW + x]) > 2;
+        }
+    check(!bad && g_notes.empty() && between > 64, "%s: %u pixels differ, %u with the alpha between 0 and 1", g_where.c_str(), bad, between);
+}
+
 // Every level, face and slice one to one after all of them were written: they are where the hardware looks for them
 void test_levels() {
     if (jumping()) return;
