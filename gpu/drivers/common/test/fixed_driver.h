@@ -1059,10 +1059,10 @@ void test_pictures(uint32_t rounds) {
         t.drawn += drawn, t.differ += differ;
         if (!check(differ <= 12 + drawn / 200 + static_cast<uint64_t>(band), "%s: %lu of %lu pixels differ, by up to %u (%u, %u), tolerance %u", g_where.c_str(), static_cast<unsigned long>(differ),
                    static_cast<unsigned long>(drawn), worst, at % kW, at / kW, tol) && g_fail < 12) {
-            printf("  card %08x software %08x, depth %08x %08x; format %u units %u fog %u sum %u alpha %u blend %d %u %u %u logic %d %u mask %x depth %d %d %u stencil %d stipple %d tris %u\n",
+            printf("  card %08x software %08x, depth %08x %08x; format %u units %u fog %u sum %u alpha %u blend %d %u %u %u logic %d %u mask %x depth %d %d %u stencil %d stipple %d tris %u%s\n",
                    hw[at], sw[at], hz[at], sz[at], static_cast<uint32_t>(col.fmt), units, static_cast<uint32_t>(f->fog), f->frag_flags, static_cast<uint32_t>(f->alpha_func), b.enable,
                    static_cast<uint32_t>(b.src_rgb), static_cast<uint32_t>(b.dst_rgb), static_cast<uint32_t>(b.eq_rgb), b.logic, static_cast<uint32_t>(b.logic_op), b.color_mask,
-                   st->ds.depth_test, st->ds.depth_write, static_cast<uint32_t>(st->ds.depth_func), st->ds.stencil, stipple, tri.b.verts / 3);
+                   st->ds.depth_test, st->ds.depth_write, static_cast<uint32_t>(st->ds.depth_func), st->ds.stencil, stipple, tri.b.verts / 3, soft ? ", in software" : "");
             for (uint32_t u = 0; u < g_rig.units; ++u)
                 if (units >> u & 1) {
                     const P::TexBinding& q = st->tex[1][u];
