@@ -314,8 +314,9 @@ the format table but not claimed (`kPipeFeatTexCompressed`, `kPipeFeat2TexBptc`,
 ## Conformance gaps (2026-12-24)
 
 What libGL and Vulkan need beyond the caps, by the level they would open. GL stays 2.1 until the first group.
-The caps as libGL sees them: `AGX_CAPS_OUT=<file> gpu/drivers/apple-agx/test/run_encode.sh`, then
-`objs/host/bin/gl_glsl_test caps <file> -v30 <extensions>` (built by `tests/host/run_tests.sh gl_glsl_test`).
+The caps as libGL sees them: `tests/host/run_tests.sh agx_caps` (with `gl_glsl_test` built) writes them with
+`AGX_CAPS_OUT=<file> gpu/drivers/apple-agx/test/run_encode.sh` and checks the GL version and extensions with
+`gl_glsl_test caps`.
 On 2026-12-24 it reports GL 2.1 with GLSL 1.30 and every 3.0 extension except GL_EXT_transform_feedback; with the
 stream-out bit added to the file the version is 3.0.
 
