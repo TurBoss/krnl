@@ -169,7 +169,7 @@ bool sampling_set(GlSampling& s, GLenum pname, const float* v, bool rect, bool& 
     case GL_TEXTURE_COMPARE_MODE: if ((ok = e == GL_NONE || e == GL_COMPARE_R_TO_TEXTURE)) s.compare_mode = e; return true;
     case GL_TEXTURE_COMPARE_FUNC: if ((ok = e >= GL_NEVER && e <= GL_ALWAYS)) s.compare_func = e; return true;
     case GL_TEXTURE_SRGB_DECODE_EXT:
-        if ((ok = srgb_ok() && (e == GL_DECODE_EXT || e == GL_SKIP_DECODE_EXT))) s.srgb_decode = e;
+        if ((ok = srgb_tex_ok() && (e == GL_DECODE_EXT || e == GL_SKIP_DECODE_EXT))) s.srgb_decode = e;
         return true;
     default: return false;
     }
@@ -189,7 +189,7 @@ uint32_t sampling_get(const GlSampling& s, GLenum pname, float* v) {
     case GL_TEXTURE_MAX_ANISOTROPY_EXT: return max_aniso() ? put(s.max_aniso) : 0u;
     case GL_TEXTURE_COMPARE_MODE: return put(s.compare_mode);
     case GL_TEXTURE_COMPARE_FUNC: return put(s.compare_func);
-    case GL_TEXTURE_SRGB_DECODE_EXT: return srgb_ok() ? put(s.srgb_decode) : 0u;
+    case GL_TEXTURE_SRGB_DECODE_EXT: return srgb_tex_ok() ? put(s.srgb_decode) : 0u;
     case GL_TEXTURE_BORDER_COLOR:
         for (int i = 0; i < 4; ++i) {
             const float c = s.border[i];

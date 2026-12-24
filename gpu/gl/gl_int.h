@@ -2045,7 +2045,8 @@ inline abi::PipeFmt tex_view_fmt(const GlTexture& t) { return t.shared && !fmt_i
 // Storage of colour images: 8 bits per component, sRGB encoded for the GL_EXT_texture_sRGB formats, half / float
 // RGBA for the GL_ARB_texture_float formats, the packed float formats, 16-bit or 10/10/10/2-bit normalized, or signed
 constexpr abi::PipeFmt kColorFmt = abi::PipeFmt::kB8G8R8A8Unorm, kSrgbFmt = abi::PipeFmt::kB8G8R8A8Srgb;
-bool srgb_ok();
+bool srgb_tex_ok(); // sRGB textures (GL_EXT_texture_sRGB)
+bool srgb_ok();     // and sRGB rendering (GL_FRAMEBUFFER_SRGB); without it sRGB targets take stored values
 bool packed_float_ok(); // GL_EXT_packed_float and GL_EXT_texture_shared_exponent
 // What framebuffer completeness and the format queries answer: GL leaves only the signed normalized formats to the pipe
 bool fmt_renderable(abi::PipeFmt f);

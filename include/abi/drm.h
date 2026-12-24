@@ -477,7 +477,7 @@ constexpr uint32_t kPipeFeatShadow       = 1u << 16; // depth compare sampling
 constexpr uint32_t kPipeFeatTexCubeArray = 1u << 17; // cube map arrays
 constexpr uint32_t kPipeFeatIndepEnable  = 1u << 19; // per render target blend enables and colour masks, one blend function
 constexpr uint32_t kPipeFeatDepthFloat   = 1u << 24; // kZ32Float and kZ32FloatS8X24Uint
-constexpr uint32_t kPipeFeatSrgb         = 1u << 25; // sRGB formats filter, blend and render in linear space
+constexpr uint32_t kPipeFeatSrgb         = 1u << 25; // sRGB textures decode to linear space when sampled
 constexpr uint32_t kPipeFeatStreamOut    = 1u << 27; // kPipeSetStreamOut, kPipeRsDiscard
 constexpr uint32_t kPipeFeatTexRgtc      = 1u << 28; // BC4 and BC5, unsigned and signed
 constexpr uint32_t kPipeFeatCubeFaces   = 1u << 18; // kPipeSamplerCubeFaces is followed
@@ -524,6 +524,8 @@ constexpr uint32_t kPipeFeat2Glsl150 = 1u << 22;
 constexpr uint32_t kPipeFeat2ProgramBatch = 1u << 23;
 // max_gfx_storage_bufs and max_gfx_images hold for fragment shaders only, the other graphics stages have no slots
 constexpr uint32_t kPipeFeat2FragmentStorage = 1u << 24;
+// sRGB targets encode from and blend in linear space (GL_FRAMEBUFFER_SRGB); without it they take stored values
+constexpr uint32_t kPipeFeat2SrgbRender = 1u << 25;
 
 // Limits of the executing backend; 0 = no fixed limit. Point size and line width are f32 bits.
 struct PipeCaps {

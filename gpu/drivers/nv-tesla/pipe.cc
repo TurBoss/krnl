@@ -786,7 +786,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     // cull distances through CLIP_DISTANCE_MODE (Mesa nv50 cull_distance)
     c.features2 |= abi::kPipeFeat2EmptySamples | abi::kPipeFeat2MultiViewport | abi::kPipeFeat2CullDistance;
     c.features2 |= abi::kPipeFeat2DepthBounds | abi::kPipeFeat2PipelineStats; // Mesa nv50: depth_bounds_test, PIPELINE_STATISTICS
-    c.features2 |= abi::kPipeFeat2MirrorClamp; // TSC MIRROR_ONCE_CLAMP_TO_EDGE (make_tsc)
+    c.features2 |= abi::kPipeFeat2MirrorClamp | abi::kPipeFeat2SrgbRender; // TSC MIRROR_ONCE_CLAMP_TO_EDGE (make_tsc)
     c.features2 |= abi::kPipeFeat2FineDerivatives | abi::kPipeFeat2TargetReads;
     // r32f image exchange (images in compute only); no vote before G200 (envydis F_SM12) and no helper lane
     // source in G80 fragment programs (Mesa nv50 reads gl_HelperInvocation as false)

@@ -10,7 +10,7 @@ namespace glint {
 namespace {
 
 // Requirements besides the programmable pipeline (kGlsl)
-enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kPackedFloat, kTexArray,
+enum Need : uint8_t { kNone, kGlsl, kCube, kQuery, kNpot, kShadow, kTex3d, kInstancing, kIndepBlend, kIndepEnable, kDualSrc, kDepthClamp, kDepthFloat, kColorFloat, kSrgb, kSrgbTex, kPackedFloat, kTexArray,
                       kInteger, kXfb, kTexLod, kRgtc, kSamples, kNormWide, kTexMs, kCubeFaces, kTexBuffer, kTimer, kCompat, kGather, kCubeArray, kRgb10Ui, kAniso, kImgRaw, kImgCopy, kTexView, kEnhanced, kDrawParams, kSampleShading, kViewports, kVertexLayer, kVertexView, kBptc, kCull, kStencilTex, kNoAttach, kSsbo, kCounters, kImages, kCompute, kTess, kGpuShader5, kSubroutine, kMirrorClamp, kTexBufferRgb, kPrecision, kEs3, kEs31, kFineDeriv, kTargetReads, kStats, kFp64, kAttrib64, kSpirv };
 
 struct Ext {
@@ -205,8 +205,8 @@ constexpr Ext kExts[] = {
     {"GL_ARB_texture_filter_anisotropic", kAniso},
     {"GL_EXT_texture_lod_bias", kGlsl, true},
     {"GL_EXT_texture_rectangle", kGlsl, true},
-    {"GL_EXT_texture_sRGB", kSrgb},
-    {"GL_EXT_texture_sRGB_decode", kSrgb},
+    {"GL_EXT_texture_sRGB", kSrgbTex},
+    {"GL_EXT_texture_sRGB_decode", kSrgbTex},
     {"GL_EXT_texture_shared_exponent", kPackedFloat},
     {"GL_EXT_texture_snorm", kNormWide},
     {"GL_EXT_texture_swizzle", kGlsl},
@@ -285,7 +285,8 @@ bool has(Need n) {
     case kCubeFaces: return f & abi::kPipeFeatCubeFaces;
     case kTexLod: return f & abi::kPipeFeatInteger;
     case kTexArray: return max_tex_layers() != 0u;
-    case kSrgb: return f & abi::kPipeFeatSrgb;
+    case kSrgb: return srgb_ok();
+    case kSrgbTex: return srgb_tex_ok();
     case kColorFloat: return (f & abi::kPipeFeatTexFloat) && (f & abi::kPipeFeatRtFloat);
     default: return true;
     }

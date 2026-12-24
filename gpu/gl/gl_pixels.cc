@@ -503,7 +503,8 @@ bool px_plain() {
     return ident;
 }
 
-bool srgb_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatSrgb); }
+bool srgb_tex_ok() { return ctx().glsl && (ctx().pipe_caps.features & abi::kPipeFeatSrgb); }
+bool srgb_ok() { return srgb_tex_ok() && (ctx().pipe_caps.features2 & abi::kPipeFeat2SrgbRender); }
 
 bool packed_float_ok() { return color_float() && (ctx().pipe_caps.features & abi::kPipeFeatFmtWide); }
 
@@ -517,7 +518,7 @@ abi::PipeFmt color_fmt(GLenum ifmt) {
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT:
     case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM:
     case GL_COMPRESSED_SRGB8_ETC2: case GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2: case GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC:
-        return srgb_ok() ? kSrgbFmt : kColorFmt;
+        return srgb_tex_ok() ? kSrgbFmt : kColorFmt;
     case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT:
     case GL_COMPRESSED_R11_EAC: case GL_COMPRESSED_SIGNED_R11_EAC: case GL_COMPRESSED_RG11_EAC: case GL_COMPRESSED_SIGNED_RG11_EAC:
         return abi::PipeFmt::kR16G16B16A16Float;

@@ -166,7 +166,8 @@ VkFormatProperties format_props(const Conn& c, VkFormat f) {
     bool rt = fi.render && (!fl || (feat & abi::kPipeFeatRtFloat));
     // a software pipe implements every listed format; hardware tiers report float and compressed support, and the
     // remaining formats need draws to fall back to software
-    const bool wide = feat & (abi::kPipeFeatFallback | (fi.srgb ? abi::kPipeFeatSrgb : abi::kPipeFeatFmtWide));
+    const bool srgb = (feat & abi::kPipeFeatSrgb) && (c.pipe.features2 & abi::kPipeFeat2SrgbRender); // sampled and rendered
+    const bool wide = (feat & abi::kPipeFeatFallback) || (fi.srgb ? srgb : (feat & abi::kPipeFeatFmtWide) != 0u);
     if (fi.soft && !wide) tex = rt = false;
     // vertex formats as the pipe reports them; without a report the newer ones need wide formats or a fallback
     bool vtx = fi.vertex && (!fi.vertex_ext || wide);

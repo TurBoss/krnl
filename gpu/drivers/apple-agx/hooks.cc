@@ -220,7 +220,7 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.max_aniso = 16;
     // Storage buffers and images in both graphics stages through device loads, stores and atomics, texture_load
     // and image_write
-    c.features2 = abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores | abi::kPipeFeat2FloatExchange |
+    c.features2 = abi::kPipeFeat2SrgbRender | abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores | abi::kPipeFeat2FloatExchange |
                   abi::kPipeFeat2CullDistance | // cull distances by discard (agx_nir_lower_cull_distance.c)
                   abi::kPipeFeat2StencilTarget | // ZLS loads and stores the S8 plane from its own address
                   abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2;

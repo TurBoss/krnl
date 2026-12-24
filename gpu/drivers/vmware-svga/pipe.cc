@@ -1524,7 +1524,7 @@ void caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatIndepEnable | abi::kPipeFeatDepthClamp |
                  abi::kPipeFeatShadow | abi::kPipeFeatTexOffset | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb |
                  abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | (sm41 ? abi::kPipeFeatTexCubeArray : 0u);
-    c.features2 = abi::kPipeFeat2CullDistance;
+    c.features2 = abi::kPipeFeat2CullDistance | abi::kPipeFeat2SrgbRender;
     const uint32_t tw = d.gb.devcaps.size() > kDevCapMaxTextureWidth ? d.gb.devcaps[kDevCapMaxTextureWidth] : 0u;
     c.max_tex_size = c.max_cube_size = tw ? tw : 8192u;
     c.max_tex3d_size = 2048u, c.max_layers = 512u; // D3D10 limits

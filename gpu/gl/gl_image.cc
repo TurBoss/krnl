@@ -71,7 +71,7 @@ uint8_t image_caps() {
 bool view_ok() {
     if (!(ctx().pipe_caps.features & abi::kPipeFeatTexView) || !classes_ok()) return false;
     const uint32_t need = abi::kFmtCapRender | abi::kFmtCapBlend | abi::kFmtCapFilter | (tex_ms_ok() ? uint32_t{abi::kFmtCapMultisample} : 0u);
-    return (glsl_fmt_caps(PipeFmt::kR8G8B8A8Unorm, 0u) & need) == need && (!srgb_ok() || (glsl_fmt_caps(PipeFmt::kR8G8B8A8Srgb, 0u) & need) == need);
+    return (glsl_fmt_caps(PipeFmt::kR8G8B8A8Unorm, 0u) & need) == need && (!srgb_tex_ok() || (glsl_fmt_caps(PipeFmt::kR8G8B8A8Srgb, 0u) & need) == need);
 }
 bool raw_images_ok() { return image_caps() & kImgRaw; }
 bool classes_ok() { return image_caps() & kImgClasses; }

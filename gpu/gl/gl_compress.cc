@@ -196,14 +196,14 @@ abi::PipeFmt comp_fmt(GLint ifmt) {
     case GL_COMPRESSED_RG_RGTC2: return rgtc_ok() ? PipeFmt::kBc5Unorm : PipeFmt::kNone;
     case GL_COMPRESSED_SIGNED_RG_RGTC2: return rgtc_ok() ? PipeFmt::kBc5Snorm : PipeFmt::kNone;
     case GL_COMPRESSED_RGBA_BPTC_UNORM: return bptc_ok() ? PipeFmt::kBc7Unorm : PipeFmt::kNone;
-    case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: return !bptc_ok() ? PipeFmt::kNone : srgb_ok() ? PipeFmt::kBc7Srgb : PipeFmt::kBc7Unorm;
+    case GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM: return !bptc_ok() ? PipeFmt::kNone : srgb_tex_ok() ? PipeFmt::kBc7Srgb : PipeFmt::kBc7Unorm;
     case GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT: return bptc_ok() ? PipeFmt::kBc6hSfloat : PipeFmt::kNone;
     case GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT: return bptc_ok() ? PipeFmt::kBc6hUfloat : PipeFmt::kNone;
     case GL_COMPRESSED_RGB8_ETC2: case GL_COMPRESSED_SRGB8_ETC2: case GL_COMPRESSED_RGB8_PUNCHTHROUGH_ALPHA1_ETC2:
     case GL_COMPRESSED_SRGB8_PUNCHTHROUGH_ALPHA1_ETC2: case GL_COMPRESSED_RGBA8_ETC2_EAC: case GL_COMPRESSED_SRGB8_ALPHA8_ETC2_EAC: {
         if (!etc2_ok()) return PipeFmt::kNone;
         const PipeFmt f = static_cast<PipeFmt>(static_cast<uint32_t>(PipeFmt::kEtc2Rgb8Unorm) + (static_cast<GLenum>(ifmt) - GL_COMPRESSED_RGB8_ETC2));
-        return srgb_ok() ? f : gpu::bc::linear_fmt(f);
+        return srgb_tex_ok() ? f : gpu::bc::linear_fmt(f);
     }
     case GL_COMPRESSED_R11_EAC: return etc2_ok() ? PipeFmt::kEacR11Unorm : PipeFmt::kNone;
     case GL_COMPRESSED_SIGNED_R11_EAC: return etc2_ok() ? PipeFmt::kEacR11Snorm : PipeFmt::kNone;
@@ -212,9 +212,9 @@ abi::PipeFmt comp_fmt(GLint ifmt) {
     case GL_COMPRESSED_RGB_S3TC_DXT1_EXT: case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT: return PipeFmt::kBc1Unorm;
     case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT: return PipeFmt::kBc2Unorm;
     case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT: return PipeFmt::kBc3Unorm;
-    case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: return srgb_ok() ? PipeFmt::kBc1Srgb : PipeFmt::kBc1Unorm;
-    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT: return srgb_ok() ? PipeFmt::kBc2Srgb : PipeFmt::kBc2Unorm;
-    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: return srgb_ok() ? PipeFmt::kBc3Srgb : PipeFmt::kBc3Unorm;
+    case GL_COMPRESSED_SRGB_S3TC_DXT1_EXT: case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT: return srgb_tex_ok() ? PipeFmt::kBc1Srgb : PipeFmt::kBc1Unorm;
+    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT: return srgb_tex_ok() ? PipeFmt::kBc2Srgb : PipeFmt::kBc2Unorm;
+    case GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT: return srgb_tex_ok() ? PipeFmt::kBc3Srgb : PipeFmt::kBc3Unorm;
     default: return PipeFmt::kNone;
     }
 }

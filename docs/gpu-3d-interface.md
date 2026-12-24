@@ -51,6 +51,8 @@ libGL offers an extension when the caps have what it needs, and nothing has to b
 | ARB_framebuffer_object, depth and stencil attachments from two images | `kPipeFeat2StencilTarget`, else `GL_FRAMEBUFFER_UNSUPPORTED`; only level 0, images of the same size and layer, not layered |
 | ARB_framebuffer_no_attachments | `kPipeFeat2EmptySamples` |
 | ARB_texture_compression_bptc | `kPipeFeat2TexBptc`, two- and three-dimensional images |
+| EXT_texture_sRGB, EXT_texture_sRGB_decode | `kPipeFeatSrgb`: sRGB textures decode before filtering; without it sRGB internal formats are stored linear |
+| ARB_framebuffer_sRGB, EXT_framebuffer_sRGB (OpenGL 3.0) | also `kPipeFeat2SrgbRender`: sRGB targets encode and blend in linear space; without it `GL_FRAMEBUFFER_SRGB` cannot be enabled and sRGB attachments take stored values (raw views) |
 | ARB_ES3_compatibility | OpenGL 3.3; without `kPipeFeat2TexEtc2` libGL decodes ETC2 and EAC textures when they are loaded |
 | ARB_ES3_1_compatibility | the former, compute shaders, atomic counters, ARB_gpu_shader5, storage buffers of 128 MiB, `kPipeFeat2HelperInput`, `kPipeFeat2FloatExchange` |
 | ARB_shader_draw_parameters | instancing, buffer textures |
