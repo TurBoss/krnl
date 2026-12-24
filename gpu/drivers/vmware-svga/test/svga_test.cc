@@ -1327,19 +1327,37 @@ void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
         check(b->pipe_blit(b, ds, dr, ss, sr, filter, mx, my), "blit %ux%u to %ux%u, formats %u to %u", sr.w, sr.h, dr.w, dr.h,
               static_cast<uint32_t>(sf), static_cast<uint32_t>(df));
         copies += copy, drawn += !copy;
-        // The reference: glBlitFramebuffer on linear copies, a mirrored axis as a reversed pair
+        // The reference: glBlitFramebuffer on linear copies, a mirrored axis as a reversed pair. Nearest texels are
+        // floor(s0 + q) or floor(s1 - q) of q = (2 p + 1) size / (2 dsize), exact in integers, as an unscaled blit
+        const bool scaled = sr.w != dr.w || sr.h != dr.h;
+        const bool nearest = !scaled || filter == abi::PipeFilter::kNearest || P::fmt_is_integer(sf);
+        if (nearest) {
+            auto texel = [](uint32_t p, uint32_t s0, uint32_t size, uint32_t dsize, bool mirror) {
+                const uint64_t num = (2ull * p + 1) * size, den = 2ull * dsize;
+                return mirror ? s0 + size - static_cast<uint32_t>((num + den - 1) / den) : s0 + static_cast<uint32_t>(num / den);
+            };
+            std::vector<uint8_t> near(size_t{dr.w} * dr.h * sbpp);
+            for (uint32_t y = 0; y < dr.h; ++y)
+                for (uint32_t x = 0; x < dr.w; ++x)
+                    memcpy(&near[(size_t{y} * dr.w + x) * sbpp],
+                           &simg[(size_t{texel(y, sr.y, sr.h, dr.h, my)} * sw + texel(x, sr.x, sr.w, dr.w, mx)) * sbpp], sbpp);
+            simg = std::move(near);
+        }
         std::vector<uint8_t> arena(simg.size() + dimg.size() + 512);
         const uint64_t so = 0, dof = (simg.size() + 255) & ~size_t{255};
         memcpy(&arena[so], simg.data(), simg.size()), memcpy(&arena[dof], dimg.data(), dimg.size());
         P::Surface rd, rs;
         rd.mem = {dof, dimg.size()}, rd.width = ds.width, rd.height = ds.height, rd.pitch = ds.width * dbpp, rd.fmt = df;
-        rs.mem = {so, simg.size()}, rs.width = sw, rs.height = sh, rs.pitch = sw * sbpp, rs.fmt = sf;
+        rs.mem = {so, simg.size()}, rs.width = nearest ? dr.w : sw, rs.height = nearest ? dr.h : sh;
+        rs.pitch = rs.width * sbpp, rs.fmt = sf;
         P::Blit bl;
-        const int32_t sx0 = static_cast<int32_t>(sr.x), sy0 = static_cast<int32_t>(sr.y);
-        const int32_t sx1 = sx0 + static_cast<int32_t>(sr.w), sy1 = sy0 + static_cast<int32_t>(sr.h);
+        const int32_t sx0 = nearest ? 0 : static_cast<int32_t>(sr.x), sy0 = nearest ? 0 : static_cast<int32_t>(sr.y);
+        const int32_t sx1 = sx0 + static_cast<int32_t>(dr.w), sy1 = sy0 + static_cast<int32_t>(dr.h);
+        const int32_t lx1 = sx0 + static_cast<int32_t>(sr.w), ly1 = sy0 + static_cast<int32_t>(sr.h);
         bl.dst[0] = static_cast<int32_t>(dr.x), bl.dst[1] = static_cast<int32_t>(dr.y);
         bl.dst[2] = static_cast<int32_t>(dr.x + dr.w), bl.dst[3] = static_cast<int32_t>(dr.y + dr.h);
-        bl.src[0] = mx ? sx1 : sx0, bl.src[2] = mx ? sx0 : sx1, bl.src[1] = my ? sy1 : sy0, bl.src[3] = my ? sy0 : sy1;
+        if (nearest) bl.src[0] = sx0, bl.src[1] = sy0, bl.src[2] = sx1, bl.src[3] = sy1;
+        else bl.src[0] = mx ? lx1 : sx0, bl.src[2] = mx ? sx0 : lx1, bl.src[1] = my ? ly1 : sy0, bl.src[3] = my ? sy0 : ly1;
         bl.clip = {0, 0, ds.width, ds.height}, bl.filter = filter;
         check(gpu::sw::sw_pipe_blit_region(arena.data(), arena.size(), rd, rs, bl), "reference blit");
         std::vector<uint8_t> got(dimg.size());
@@ -1378,8 +1396,7 @@ void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
         differ += bad, pixels += ds.width * ds.height;
         S::bo_give(d, src.bo), S::bo_give(d, dst.bo);
     }
-    // The reference maps pixel centres in doubles: at exact texel edges it may round down where the driver's integers do not
-    check(differ * 100000ull <= pixels, "blits: %u of %u pixels differ", differ, pixels);
+    check(!differ, "blits: %u of %u pixels differ", differ, pixels);
     printf("%-12s %u copies, %u drawn, %u of %u pixels differ, worst %u\n", "dx-blit", copies, drawn, differ, pixels, worst);
 }
 

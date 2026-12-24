@@ -216,8 +216,7 @@ emitter, decoder and interpreter. A draw the driver leaves out (no whole primiti
 3000 programs the same. Depth compares allow a few steps of 24-bit z and 4e-6 of float z (other order of operations)
 plus 1/64 of the steepest step to a neighbour pixel (a vertex of the driver's GS a sub-pixel elsewhere after the way
 through D3D's clip space); a scene fails above 16 differing pixels (a wide line's end column), all scenes together
-above 2 in 10000; blits one pixel in 100000 (the reference rounds pixel centres in doubles; 1 of 24 seeds at 400 ops
-has a mirrored nearest blit with a column on an exact texel edge above that).
+above 2 in 10000; blits none (the reference takes nearest texels exactly in integers, floor(s0 + q) or floor(s1 - q)).
 
 UNVERIFIED (only the model answers them):
 
