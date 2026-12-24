@@ -875,7 +875,8 @@ struct CpuViews {
 } g_cpu_views;
 bool cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
     auto* d = reinterpret_cast<R300Dev*>(self);
-    if (!(t.driver_layout || t.driver_zs) || level >= (t.levels ? t.levels : 1u) || (t.driver_zs && level)) return false;
+    if (!(t.driver_layout || t.driver_zs) || level >= (t.levels ? t.levels : 1u) || (t.driver_zs && (level || t.fmt != PipeFmt::kZ24UnormS8Uint)))
+        return false;
     const Layout l = layout_of(d, t);
     const uint64_t start = t.mem.vram + (l.zs_pitch ? 0u : l.offset(level)), span = uint64_t{l.face_size(level)} * l.layers(level);
     if (start + span > self->vram_bytes) return false;
