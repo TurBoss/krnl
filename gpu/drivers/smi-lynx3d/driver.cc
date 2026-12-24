@@ -184,7 +184,7 @@ FbDev* probe_smi_lynx3d_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
     if (!regs_alive(d.vga)) {
 #if defined(__i386__) || defined(__x86_64__)
         const vga::Io io = vga::port_io();
-        io.sr_rmw(kSrLinear, 0xff, 0x11), io.sr_rmw(kSrDisable, static_cast<uint8_t>(~kSr21Regs), 0);
+        if (io.ok()) io.sr_rmw(kSrLinear, 0xff, 0x11), io.sr_rmw(kSrDisable, static_cast<uint8_t>(~kSr21Regs), 0);
 #endif
         if (!regs_alive(d.vga)) {
             usr::KlogLine(ring).s("[lynx3d] ").s(c->name).s(": registers not decoded");

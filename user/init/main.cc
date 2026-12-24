@@ -66,6 +66,7 @@ struct ManagedSvc {
     bool        exited_clean = false;
     bool        gave_up = false;
     const char* args = nullptr;
+    const char* pci = nullptr; // BB:SS.F bound to it before it runs
 };
 
 bool str_eq(const char* a, const char* b) {
@@ -92,6 +93,22 @@ int32_t spawn_with_caps(abi::IoRing& ring, const char* name, uint32_t caps, uint
 }
 
 int32_t spawn_daemon(abi::IoRing& ring, const ManagedSvc& d, uint32_t op_flags);
+
+// A daemon with a PCI function starts stopped, gets the function bound and then runs (devmgr's order)
+uint32_t spawn_flags(const ManagedSvc& d, uint32_t op_flags) { return d.pci ? op_flags | abi::kSpawnStopped : op_flags; }
+
+int32_t bind_and_run(abi::IoRing& ring, const ManagedSvc& d, int32_t pid) {
+    if (!d.pci || pid <= 0) return pid;
+    const int32_t rc = usr::pci_bind(ring, d.pci, d.name, static_cast<uint32_t>(pid));
+    if (rc >= 0 && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSignal, static_cast<uint32_t>(pid), 0, 0, abi::kSigCont, 36)) == 0) {
+        usr::KlogLine(ring).s("[init] ").s(d.name).s(" #").u(static_cast<uint32_t>(pid)).s(" runs with pci=").s(d.pci).s(" bound");
+        return pid;
+    }
+    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kKill, static_cast<uint32_t>(pid), 0, 0, 0, 37));
+    const auto wait = usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(pid), 0, 0, 0, 38);
+    while (usr::ring_call(ring, wait) == abi::kErrAgain) {}
+    return rc < 0 ? rc : abi::kErrPerm;
+}
 
 // The known task in /proc/ps ("#<id> <name> <state> ..."), or one of that name, which has not exited; otherwise -1.
 // A program from a file has another name there.
@@ -201,10 +218,11 @@ bool remote_login_configured(abi::IoRing& ring) {
 struct GpuInstance {
     ManagedSvc svc;
     char args[48];
+    char pci[8];
 };
 
-// Port I/O comes with kCapConsole only (task_grant_io), and many drivers use it on any card.
-constexpr uint32_t kGpuCaps = abi::kCapConsole | abi::kCapServer;
+// The other cards get the I/O BARs of their device from the binding, and no legacy VGA ports
+constexpr uint32_t kGpuCaps = abi::kCapServer;
 constexpr char kGpuName[] = "gpu-srv";
 
 // A 3D add-on of another class beside a VGA card, without VGA decode (3dfx Voodoo Graphics, Voodoo2)
@@ -270,13 +288,14 @@ void plan_gpus(abi::IoRing& ring, ManagedSvc& card0, char (&card0_args)[48], usr
     }
     for (size_t i = 0; i < cand.size(); ++i) {
         if (!plan.own_instance(i)) continue;
-        GpuInstance g{{kGpuName, kGpuCaps, -1}, {}};
+        GpuInstance g{{kGpuName, kGpuCaps, -1}, {}, {}};
         usr::pci_format_bdf(bdf, found[i]);
+        usr::pci_format_bdf(g.pci, found[i]);
         usr::fmt_append(g.args, 0, "%s pci=%s card=%u", kGpuName, bdf, static_cast<unsigned>(more.size() + 1u));
         if (!more.push(g)) break;
         usr::KlogLine(ring).s("[init] gpu-srv card").u(more.size()).s(" pci=").s(bdf);
     }
-    for (GpuInstance& g : more) g.svc.args = g.args; // stable now
+    for (GpuInstance& g : more) g.svc.args = g.args, g.svc.pci = g.pci; // stable now
 }
 
 // "gpu-srv" names every instance, "gpu-srv@N" the one of card N, other names one daemon
@@ -341,8 +360,9 @@ int32_t spawn_elf_daemon(abi::IoRing& ring, const char* path, uint32_t caps,
 
 // A daemon that the boot image does not hold starts from the bin directory of the root file system.
 int32_t spawn_daemon(abi::IoRing& ring, const ManagedSvc& d, uint32_t op_flags) {
+    op_flags = spawn_flags(d, op_flags);
     const int32_t pid = spawn_with_caps(ring, d.name, d.caps, op_flags, d.args);
-    if (pid >= 0) return pid;
+    if (pid >= 0) return bind_and_run(ring, d, pid);
     usr::Vec<char> words;
     usr::Vec<const char*> argv;
     const size_t name_len = usr::cstr_len(d.name), args_len = d.args ? usr::cstr_len(d.args) : 0u;
@@ -355,7 +375,8 @@ int32_t spawn_daemon(abi::IoRing& ring, const ManagedSvc& d, uint32_t op_flags) 
     for (const char* dir : kDirs) {
         usr::Vec<char> path;
         if (!path.append(dir, usr::cstr_len(dir)) || !path.append(d.name, name_len + 1u)) return pid;
-        if (file_exists(ring, path.data())) return spawn_elf_daemon(ring, path.data(), d.caps, argv.data(), argv.size(), op_flags);
+        if (file_exists(ring, path.data()))
+            return bind_and_run(ring, d, spawn_elf_daemon(ring, path.data(), d.caps, argv.data(), argv.size(), op_flags));
     }
     return pid;
 }
@@ -1128,13 +1149,13 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                         failed = true;
                                         continue;
                                     }
-                                    const uint32_t sfl = abi::kSpawnElfBuf |
-                                        (((svc->caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u);
+                                    const uint32_t sfl = spawn_flags(*svc, abi::kSpawnElfBuf |
+                                        (((svc->caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u));
                                     abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, svc->caps,
                                                                 reinterpret_cast<uintptr_t>(elf_buf),
                                                                 static_cast<uint32_t>(total), sfl, 30);
                                     if (svc->args) sp.aux[0] = reinterpret_cast<uintptr_t>(svc->args), sp.aux[1] = usr::cstr_len(svc->args) + 1u;
-                                    svc->pid = usr::ring_call(ring, sp);
+                                    svc->pid = bind_and_run(ring, *svc, usr::ring_call(ring, sp));
                                     svc->exited_clean = false;
                                     svc->gave_up = false;
                                     failed |= svc->pid < 0;

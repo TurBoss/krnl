@@ -113,6 +113,7 @@ FbDev* probe_bochs_vbe_pci(abi::IoRing& /*ring*/, const abi::PciDevInfo& pinfo) 
     if (abi::pci_bar_va(pinfo, 0) == 0) return nullptr;
     g_bochs = BochsVbeDev{};
     g_bochs.mmio_regs = abi::pci_bar_va(pinfo, 2);
+    if (!g_bochs.mmio_regs && !g_probe_scope.console) return nullptr; // the VBE ports 0x1ce/0x1cf belong to the console card
 
     const uint16_t id = g_bochs.vbe_read(kVbeIdxId);
     if ((id & 0xFFF0u) != 0xB0C0u) return nullptr;

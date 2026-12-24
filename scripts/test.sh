@@ -847,7 +847,8 @@ def command(line, done=b"$ ", limit=60):
         time.sleep(0.05)
 command(b"")
 command(b"echo start gpu-srv > /proc/svc", b"serving /dev/fb1")
-for line in (b"GPU_CARD=1 gldemo 1", b"cat /dev/fb1/ctl", b"cat /dev/fb0/ctl"):
+card1 = re.search(rb"\[init\] gpu-srv #(\d+) runs with pci=00:05\.0 bound", out)
+for line in (b"GPU_CARD=1 gldemo 1", b"cat /dev/fb1/ctl", b"cat /dev/fb0/ctl") + ((b"cat /proc/" + card1[1] + b"/status",) if card1 else ()):
     command(line)
 proc.kill()
 reader.join()
@@ -863,7 +864,8 @@ for pat in \
     '\[gldemo\] drv=bochs-vbe 320x200 ' \
     '\[gldemo\] done rendered=1 .* err=0' \
     '320x200x32 .*drv=bochs-vbe .* pipe_sw=[1-9]' \
-    '1280x800x32 .*drv=boot-fb .* pipe_sw=0 '
+    '1280x800x32 .*drv=boot-fb .* pipe_sw=0 ' \
+    'pid=[0-9]+ name=gpu-srv .* caps=0x2 '
 do
     if ! grep -Eq "${pat}" <<<"${two_out}"; then
         echo "FAIL (x86_64-two-displays): missing expected pattern: ${pat}"

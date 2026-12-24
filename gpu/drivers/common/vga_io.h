@@ -10,6 +10,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "../probe_scope.h"
+
 namespace fb::vga {
 
 inline constexpr uint16_t kAttr = 0x00, kAttrR = 0x01, kMiscW = 0x02, kSrIdx = 0x04, kPelMask = 0x06, kDacRIdx = 0x07,
@@ -81,10 +83,12 @@ inline uint8_t mmio_in(void*, uintptr_t a) { return *reinterpret_cast<volatile u
 inline void mmio_out(void*, uintptr_t a, uint8_t v) { *reinterpret_cast<volatile uint8_t*>(a) = v; }
 } // namespace detail
 
-// Port I/O where 0x3c0 sits at base (x86 only: elsewhere the result is not ok())
+// Port I/O where 0x3c0 sits at base (x86 only: elsewhere the result is not ok()). The legacy ports decode on the
+// console card only, and only its instance may use them; others get them through an I/O BAR alias, if any.
 inline Io port_io(uint16_t base = kLegacyBase) {
     Io io;
     io.base = base;
+    if (base == kLegacyBase && !g_probe_scope.console) return io;
 #if defined(__i386__) || defined(__x86_64__)
     io.in = detail::port_in;
     io.out = detail::port_out;

@@ -383,8 +383,12 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     // Fails when another process drives the function. Its owner keeps bus mastering when an earlier driver ends late.
     if (usr::pci_bind(ring, ln, "gpu-srv", pid) < 0) return nullptr;
     FbDev* const d = usr::ring_call(ring, q) == 0 && pinfo.present ? probe(ring, pinfo) : nullptr;
-    if (!d) (void)usr::pci_unbind(ring, ln);
-    else if (!d->vram_bus) d->vram_bus = bar_bus_address(pinfo, reinterpret_cast<uintptr_t>(d->pixels));
+    // A card other than the console one was bound by init and cannot bind itself again
+    if (!d) {
+        if (g_probe_scope.console) (void)usr::pci_unbind(ring, ln);
+    } else if (!d->vram_bus) {
+        d->vram_bus = bar_bus_address(pinfo, reinterpret_cast<uintptr_t>(d->pixels));
+    }
     return d;
 }
 

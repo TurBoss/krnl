@@ -256,6 +256,10 @@ FbDev* probe_via_unichrome_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) 
     if (vram < (8u << 20)) return nullptr;
     // MMIO access to the VGA registers (openchrome viaMMIOEnable), then the extended registers unlocked
     const vga::Io port = vga::port_io();
+    if (!port.ok() && !g_probe_scope.console) {
+        usr::KlogLine(ring).s("[unichrome] ").s(info->name).s(": MMIO VGA registers need the legacy ports, not on another card than the console one");
+        return nullptr;
+    }
     if (port.ok()) port.sr_rmw(0x1a, info->chip == Chip::kCx700 ? 0xf7 : 0x97, info->chip == Chip::kCx700 ? 0x08 : 0x68);
     d.vga = vga::mmio_io(mmio + kVgaBase + vga::kLegacyBase);
     d.vga.sr_rmw(0x10, 0xfe, 0x01);

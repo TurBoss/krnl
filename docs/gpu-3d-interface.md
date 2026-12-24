@@ -998,9 +998,29 @@ card 0. With two or more, init starts one instance per device (`user/init/main.c
 
 `gpu/drivers/probe_scope.h` parses the arguments into `fb::g_probe_scope`; `tests/host/probe-scope` checks the parser and
 that an instance maps only its device. The console card is chosen in user space; the firmware framebuffer's device would be
-a better hint, but no interface tells its address yet. All instances get `kCapConsole`, because the kernel grants port
-I/O only with it and many drivers use I/O BARs or the VGA ports on any card. A platform display beside two PCI cards is
-reachable only through the console instance's fallback.
+a better hint, but no interface tells its address yet. A platform display beside two PCI cards is reachable only through
+the console instance's fallback.
+
+Rights: only the card 0 instance has `kCapConsole`, with all ports, the boot framebuffer and the legacy VGA ports.
+- init starts the others stopped with `kCapServer` only. It binds their device to them (`bind BB:SS.F gpu-srv <pid>`)
+  and then continues them, as devmgr does with drivers (`ManagedSvc::pci`, `bind_and_run`). This also holds for restarts
+  and for `load`. `/proc/<pid>/status` shows `caps=0x2`.
+- The binding gives them their device's interrupt, DMA, configuration space, and the ports of its I/O BARs
+  (docs/device-model.md).
+- Such an instance cannot bind its device again. After a failed probe it therefore keeps the binding, where the console
+  instance would unbind it.
+- `vga::port_io()` without an I/O BAR base (`gpu/drivers/common/vga_io.h`) is not `ok()` on other cards than card 0.
+  This is how the drivers that need the legacy ports behave there:
+  - cirrus-laguna leaves SR07, GR06-0B and MISC alone, as on non-x86. Its MMIO covers the rest of the mode.
+  - via-unichrome refuses the card: the MMIO VGA registers need SR1A through the ports.
+  - trident-3dimage and smi-lynx3d need the ports only when the firmware left their MMIO undecoded; they refuse the
+    card then.
+  - bochs-vbe refuses a device without its BAR2 MMIO, because its VBE ports 0x1CE/0x1CF would reach card 0.
+- Drivers that reach the VGA registers through an I/O BAR alias (3dfx Banshee and Voodoo3 BAR2 + 0xc0, SiS BAR2 + 0x40,
+  number9-i128, vmware-svga BAR0) or through MMIO work on every card.
+- The two-display test checks the rights of card 1. QEMU cannot test a second card with an I/O BAR: its vmware-svga, cirrus
+  and ati-vga have their own VGA core, and a second VGA core is refused ("duplicate SaveStateEntry id=vga"). The tasktest
+  covers the I/O BAR grant with `pci-testdev`.
 
 `/proc/svc` commands take `gpu-srv` for every instance and `gpu-srv@N` for the one of card N: `start`, `stop` and
 `load gpu-srv@1 /nfs/x86_64/bin/gpu-srv` (each instance is reloaded with its own arguments). init reaps the instances of
