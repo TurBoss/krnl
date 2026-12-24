@@ -28,9 +28,10 @@ constexpr uint64_t kPdsCapVa = fw::kPdsExecHeapBase + 0x0000004000ULL;
 constexpr uint64_t kUscCapVa = fw::kUscExecHeapBase + 0x0000018000ULL;
 constexpr uint64_t kPdsCsVa = fw::kPdsExecHeapBase + 0x0000008000ULL;
 constexpr uint64_t kUscCsVa = fw::kUscExecHeapBase + 0x0000020000ULL;
-// USC buffer: vertex and EOT programs in page 0, the fragment program behind it
-constexpr uint32_t kUscPages = 2u;
+// USC buffer: vertex and EOT programs in page 0, the fragment program behind it up to the context-switch page
+constexpr uint32_t kUscPages = 8u;
 constexpr uint32_t kUscFragOff = 0x1000u;
+static_assert(kUscCapVa + kUscPages * 0x1000ull == kUscCsVa);
 static_assert(kUscFragOff + usc::FragProgram::kMaxBytes == kUscPages * 0x1000u);
 constexpr uint64_t kGenVdmStateVa = kGeneralVa + 0x34000ULL;
 constexpr uint64_t kGenTaStateVa = kGeneralVa + 0x35000ULL;

@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <array>
 #include <cstring>
 
 namespace usr {
@@ -171,6 +172,38 @@ void test_fragment_ir() {
         if (p.code[i] == 0x48 && p.code[i + 1] == 0x4a) olchk = true;
     }
     assert(ditr == 4u && end && olchk);
+
+    // Straight-line programs up to the seven code pages behind the pixel kick, declined beyond
+    for (const uint32_t n : std::array<uint32_t, 2>{300u, 1000u}) {
+        gpu::shader::Module ml;
+        ml.stage = gpu::shader::Stage::kFragment;
+        const uint32_t li = ml.input(gpu::shader::Sem::kColor, 0), lo = ml.output(gpu::shader::Sem::kColor, 0);
+        const uint32_t acc = ml.temp();
+        ml.emit(gpu::shader::Op::kMov, gpu::shader::rdst(acc), gpu::shader::isrc(li));
+        for (uint32_t k = 0; k < n; ++k)
+            ml.emit(gpu::shader::Op::kMad, gpu::shader::rdst(acc), gpu::shader::rsrc(acc), gpu::shader::isrc(li),
+                    gpu::shader::isrc(li, gpu::shader::swz_rep(static_cast<uint8_t>(k & 3u))));
+        ml.emit(gpu::shader::Op::kMov, gpu::shader::odst(lo), gpu::shader::rsrc(acc));
+        usc::FragProgram pl{};
+        const bool ok = usc::compile_fragment(ml, pl);
+        if (n == 300u) assert(ok && pl.bytes() > 4096u && pl.bytes() <= usc::FragProgram::kMaxBytes);
+        else assert(!ok && !std::strcmp(pl.why, "fragment code too large"));
+    }
+
+    // Lowest free run of temps, the rest of the pool kept in order
+    {
+        uint8_t pool[8] = {5, 3, 4, 9, 10, 1, 11};
+        uint32_t n = 7;
+        assert(usc::take_free_run(pool, n, 11u, 3u) == 3u && n == 4u);
+        assert(pool[0] == 9 && pool[1] == 10 && pool[2] == 1 && pool[3] == 11);
+        assert(usc::take_free_run(pool, n, 11u, 2u) == 9u && n == 2u && pool[0] == 1 && pool[1] == 11);
+        assert(usc::take_free_run(pool, n, 11u, 2u) == 0xffu && n == 2u);
+        assert(usc::take_free_run(pool, n, 11u, 1u) == 1u && n == 1u && pool[0] == 11);
+        assert(usc::take_free_run(pool, n, 11u, 1u) == 0xffu && n == 1u);
+        uint8_t low[3] = {2, 0, 1};
+        n = 3;
+        assert(usc::take_free_run(low, n, 3u, 2u) == 0u && n == 1u && low[0] == 2);
+    }
 
     // Constant color shader.
     gpu::shader::Module mc;

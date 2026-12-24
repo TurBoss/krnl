@@ -872,6 +872,26 @@ namespace {
 constexpr uint32_t kMaxIrTemps = 64u;
 constexpr uint32_t kMaxTempRegs = 240u;
 
+} // namespace
+
+uint8_t take_free_run(uint8_t* pool, uint32_t& n, uint32_t next_temp, uint32_t count) {
+    bool fr[kMaxTempRegs]{};
+    for (uint32_t i = 0; i < n; ++i) fr[pool[i]] = true;
+    for (uint32_t t = 0, run = 0; t < next_temp; ++t) {
+        run = fr[t] ? run + 1u : 0u;
+        if (run < count) continue;
+        const uint32_t base = t + 1u - count;
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < n; ++i)
+            if (pool[i] < base || pool[i] > t) pool[k++] = pool[i];
+        n = k;
+        return static_cast<uint8_t>(base);
+    }
+    return 0xffu;
+}
+
+namespace {
+
 // Code buffer of a program under construction
 struct Sink {
     gpu::Vec<uint8_t>& code;
@@ -1199,6 +1219,12 @@ struct Compiler {
     }
 
     uint8_t alloc_temp_contiguous(uint32_t count) {
+        const uint8_t run = take_free_run(free_pool, free_count, next_temp, count);
+        return run != 0xffu ? run : bump_temps(count);
+    }
+
+    // A group at next_temp, behind every temp in use
+    uint8_t bump_temps(uint32_t count) {
         if (next_temp + count > kMaxTempRegs) {
             fail("too many temps");
             return 0xffu;
@@ -1206,6 +1232,26 @@ struct Compiler {
         const uint8_t base = static_cast<uint8_t>(next_temp);
         next_temp += count;
         return base;
+    }
+
+    // After each IR instruction every temp from pool_base on that holds neither an IR value nor a cached value is free
+    uint32_t pool_base = kMaxTempRegs;
+    void recycle_scratch() {
+        bool pinned[kMaxTempRegs]{};
+        auto pin = [&](uint8_t t) {
+            if (t < kMaxTempRegs) pinned[t] = true;
+        };
+        for (uint32_t i = 0; i < kMaxIrTemps; ++i)
+            for (uint32_t c = 0; c < 4u; ++c) pin(temp_map[i][c]);
+        for (uint32_t i = 0; i < 4u; ++i)
+            for (uint32_t c = 0; c < 4u; ++c)
+                if (input_loaded[i][c]) pin(input_temp[i][c]);
+        for (uint32_t i = 0; i < imm_cache_n; ++i) pin(imm_cache_reg[i]);
+        for (uint32_t i = 0; i < blend_const_n; ++i) pin(blend_const_tmp[i]);
+        pin(one_tmp), pin(zero_tmp), pin(kill_t);
+        free_count = 0;
+        for (uint32_t t = next_temp; t-- > pool_base;)
+            if (!pinned[t]) free_pool[free_count++] = static_cast<uint8_t>(t);
     }
 
     void reclaim_dead_temps(uint32_t pc) {
@@ -1804,16 +1850,8 @@ struct Compiler {
         } else {
             if (!load_tex_coords(in.src[0], coord_base)) return false;
         }
-        uint8_t res_base = alloc_temp();
+        const uint8_t res_base = alloc_temp_contiguous(4u);
         if (res_base == 0xffu) return false;
-        for (uint32_t c = 1u; c < 4u; ++c) {
-            const uint8_t t = alloc_temp();
-            if (t == 0xffu) return false;
-            if (t != res_base + c) {
-                fail("temp allocation");
-                return false;
-            }
-        }
         uint8_t ins[32]{};
         const uint32_t shared_base = sm->unit * 8u;
         const bool nncoords = sm->target == gpu::shader::TexTarget::kRect ||
@@ -2201,7 +2239,7 @@ struct Compiler {
             return false;
         }
         next_temp = base;
-        if (alloc_temp_contiguous(6u) == 0xffu) return false;
+        if (bump_temps(6u) == 0xffu) return false;
         const uint8_t d = static_cast<uint8_t>(base + 4u), x = static_cast<uint8_t>(base + 5u);
         uint8_t b[16];
         if (!emit(b, enc_unpck_u8888(b, temp(static_cast<uint16_t>(base)))) ||
@@ -2248,7 +2286,7 @@ struct Compiler {
         }
         // the group past every temp in use: freed temps below it must not take its place
         next_temp = base;
-        if (alloc_temp_contiguous(4u) == 0xffu) return false;
+        if (bump_temps(4u) == 0xffu) return false;
         {
             uint8_t ins[16];
             const uint32_t n0 = enc_unpck_u8888(ins, temp(static_cast<uint16_t>(base)));
@@ -2428,6 +2466,7 @@ struct Compiler {
                 break;
             }
 
+        pool_base = next_temp;
         for (uint32_t pc = 0; pc < ir.code.size(); ++pc) {
             const auto& ins = ir.code[pc];
             if (failed) break;
@@ -2557,6 +2596,7 @@ struct Compiler {
             }
             if (hazard_ && !finish_hazard(ins.dst)) return false;
             reclaim_dead_temps(pc);
+            recycle_scratch();
         }
         if (failed) return false;
         if (flow.open()) {
@@ -2947,7 +2987,13 @@ bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
     for (uint32_t i = 0; i < kMaxIrTemps; ++i)
         for (uint32_t c = 0; c < 4u; ++c) tmap[i][c] = 0xffu;
 
+    // Temps come from the scratch pool, refilled after each IR instruction
+    uint8_t free_pool[kMaxTempRegs];
+    uint32_t free_count = 0u, pool_base = kMaxTempRegs;
     auto alloc_t = [&](uint32_t n = 1u) -> uint8_t {
+        if (n == 1u && free_count) return free_pool[--free_count];
+        const uint8_t run = n > 1u ? take_free_run(free_pool, free_count, next_temp, n) : 0xffu;
+        if (run != 0xffu) return run;
         if (next_temp + n > kMaxTempRegs) {
             out.why = "too many compute temps";
             return 0xffu;
@@ -2955,6 +3001,15 @@ bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
         const uint8_t t = static_cast<uint8_t>(next_temp);
         next_temp += n;
         return t;
+    };
+    auto recycle_scratch = [&]() {
+        bool pinned[kMaxTempRegs]{};
+        for (uint32_t i = 0; i < kMaxIrTemps; ++i)
+            for (uint32_t c = 0; c < 4u; ++c)
+                if (tmap[i][c] < kMaxTempRegs) pinned[tmap[i][c]] = true;
+        free_count = 0u;
+        for (uint32_t t = next_temp; t-- > pool_base;)
+            if (!pinned[t]) free_pool[free_count++] = static_cast<uint8_t>(t);
     };
 
     auto get_temp = [&](uint32_t idx, uint32_t comp) -> uint8_t {
@@ -3040,6 +3095,7 @@ bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
         if (e == 0xffu || !flow_ok(flow.begin(sink, temp(e)))) return false;
     }
 
+    pool_base = next_temp;
     for (size_t pc = 0; pc < ir.code.size(); ++pc) {
         const auto& ins = ir.code[pc];
         uint8_t buf[40]{};
@@ -3213,6 +3269,7 @@ bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
             const uint8_t t = aside[k] == 0xffu ? 0xffu : get_temp(ins.dst.index, k);
             if (aside[k] != 0xffu && (t == 0xffu || !put(buf, enc_mbyp(buf, temp(t), temp(aside[k]))))) return false;
         }
+        recycle_scratch();
     }
     if (flow.open()) {
         out.why = "unterminated control flow";

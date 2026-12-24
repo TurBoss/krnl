@@ -29,6 +29,10 @@ constexpr Reg shared(uint16_t n) { return {4u, n}; }
 
 // Low-level instruction encoders. Each writes the full template (including
 // padding bytes) and returns its byte count.
+// Lowest run of count temps among the n free temps below next_temp (pool entries < 240), taken out of the pool;
+// 0xff if there is none
+uint8_t take_free_run(uint8_t* pool, uint32_t& n, uint32_t next_temp, uint32_t count);
+
 uint32_t enc_end_frag(uint8_t* out);
 uint32_t enc_end_vert(uint8_t* out);
 // WDF control group; `pad` (even, up to 14) appends pco-style align padding
@@ -197,9 +201,9 @@ struct FragInfo {
     const char* why = nullptr;
 };
 
-// Move-only; copy_from duplicates the code
+// Move-only; copy_from duplicates the code. Fragment code takes USC buffer pages 1..7 behind the pixel kick (raster.cc).
 struct FragProgram : FragInfo {
-    static constexpr uint32_t kMaxBytes = 4096u;
+    static constexpr uint32_t kMaxBytes = 7u * 4096u;
     gpu::Vec<uint8_t> code;
     uint32_t bytes() const { return static_cast<uint32_t>(code.size()); }
     bool copy_from(const FragProgram& o) {
@@ -217,7 +221,7 @@ constexpr uint32_t frag_shared_dwords(const FragProgram& p) {
 }
 
 struct ComputeProgram {
-    static constexpr uint32_t kMaxBytes = 4096u;
+    static constexpr uint32_t kMaxBytes = 32u * 1024u;
     gpu::Vec<uint8_t> code;
     uint32_t bytes() const { return static_cast<uint32_t>(code.size()); }
     uint32_t temps = 0;

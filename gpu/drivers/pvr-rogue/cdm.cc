@@ -25,12 +25,12 @@ CdmRuntime g_cdm{};
 
 // Arena layout inside one 64 KiB GPU-mapped scratch buffer for CDM kicks.
 constexpr uint32_t kArenaBytes     = 64u * 1024u;
-constexpr uint32_t kOffUscCode     = 0x0000u; // 4 KiB
 constexpr uint32_t kOffPdsCode     = 0x1000u; // 4 KiB
 constexpr uint32_t kOffPdsData     = 0x2000u; // 4 KiB
 constexpr uint32_t kOffSharedData  = 0x3000u; // 4 KiB
 constexpr uint32_t kOffCtrlStream  = 0x4000u; // 4 KiB
-static_assert(kOffUscCode + usc::ComputeProgram::kMaxBytes <= kOffPdsCode);
+constexpr uint32_t kOffUscCode     = 0x8000u; // 32 KiB
+static_assert(kOffUscCode + usc::ComputeProgram::kMaxBytes <= kArenaBytes);
 
 } // namespace
 
@@ -146,7 +146,7 @@ bool dispatch(const usc::ComputeProgram& prog, const Binding& bind,
     if (!kw) return false;
     cs_words += kw;
 
-    if (!rt::flush_gpu_range(g_cdm.arena_gva, kOffCtrlStream + cs_words * 4u)) return false;
+    if (!rt::flush_gpu_range(g_cdm.arena_gva, kOffUscCode + prog.bytes())) return false;
     if (!rt::submit_cdm(g_cdm.arena_gva + kOffCtrlStream)) return false;
     ++g_cdm.dispatches;
     return true;

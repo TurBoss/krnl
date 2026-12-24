@@ -867,21 +867,42 @@ only. **Discard** collects a kill flag in a temp; the program ends with
 ISPA words select the punch through pass type (`ppp.xml:115-123,252`,
 `pvr_arch_pipeline.c`).
 
-**Code size:** fragment, vertex and compute programs are limited to 4 KiB
-by the USC buffer layout (fragment code at `+0x1000` of the 2 page USC
-buffer, `cdm.cc`); larger programs are refused ("fragment code too
-large"). A larger upload is the way out, not splitting: the USC buffer
-at `kUscCapVa` (`+0x18000` of the USC heap) has room for 8 pages up to
-`kUscCsVa` (`+0x20000`), so the fragment program could take 28 KiB with
-`alloc_dma(..., 8, ...)`, 8 PTEs in `map_region` and the flush of all
-pages; the DOUTU address of the pixel kick stays `+0x1000`. Splitting a
-program needs a second USC task with the state in registers that
-survive it, which the PDS pixel kick cannot express. `FragProgram::code`
-then has to become a `gpu::Vec` (the fragment cache keeps 32 programs;
-fixed 28 KiB arrays would be 896 KiB); `FragProgram` is copied by value
-in the tests and the blit path, so this is its own change. Branch
-offsets of the control flow encoders are byte offsets and reach
-across 28 KiB. Not done yet.
+**Code size:** the USC buffer at `kUscCapVa` (`+0x18000` of the USC heap)
+has 8 pages up to the context-switch page at `kUscCsVa` (`+0x20000`):
+page 0 holds the vertex passthrough and the EOT program of the capture,
+the fragment program follows at `+0x1000` (the DOUTU address of the pixel
+kick) and takes up to 28 KiB; larger programs are refused ("fragment code
+too large"). Splitting a program instead would need a second USC task
+with the state in registers that survive it, which the PDS pixel kick
+cannot express. Compute code moved to `+0x8000` of the CDM arena and may
+take 32 KiB; the vertex compiler (no hardware vertex stage yet) keeps
+4 KiB. Program code and the PDS program segments are `gpu::Vec`s
+(`FragProgram` is move-only, `copy_from` duplicates it), and the PDS
+builders refuse operands outside their instruction fields instead of
+truncating them. Branch offsets of the control flow encoders are byte
+offsets and reach across 28 KiB.
+
+Longer programs need temps that are reused: the fragment and compute
+compilers return every temp that holds neither an IR value nor a cached
+value (immediates, inputs, blend constants, the discard flag) to the
+pool after each IR instruction (`recycle_scratch`), and contiguous groups
+(sampler results, coordinates) take the lowest free run first. Before,
+immediates inside control flow and scratch temps were never freed and
+programs of a few KiB ran out of the 240 temps. `test/isa_test.sh` runs
+1/30 of its program count again as long random programs (fragment and
+compute, all above 4 KiB, up to about 20 KiB) against the interpreter;
+`test/usc_test.sh` checks the refusal above 28 KiB and the free run
+search. Mutation check of the run search, the code sink and both
+recycling paths (`isa_test` 150 and `usc_test`): 76 compiling, 62 killed
+(81.6 %); the survivors are equivalent (padding array size, single temps
+through the run search, range guards of the pin lists, a run start that
+yields the same refusal) or limits no test reaches exactly (code at
+exactly 28 KiB, exactly 240 temps; the sink limit sits behind the
+per-instruction "fragment code too large" check).
+
+UNVERIFIED on hardware: fragment programs above 4 KiB (USC pages 2..7 of
+the buffer, the instruction cache across them) and compute code at
+`+0x8000` of the arena.
 
 ### Converted primitives
 
@@ -1026,7 +1047,8 @@ pipe notices, never silently. Refused today, with the reason given:
   3D textures, projective cube and array lookups, cube `texelFetch` and
   gradients.
 - Fragment storage buffers, images and arrays; relative addressing;
-  `return` inside control flow; programs above 4 KiB or out of temps.
+  `return` inside control flow; fragment programs above 28 KiB, compute
+  programs above 32 KiB, programs out of temps.
 - Compute is not advertised: invocation IDs need a PDS input program;
   images, arrays, shared memory, compare-and-exchange and barriers over
   32 invocations are refused.
@@ -1099,6 +1121,10 @@ polygon stipple, smooth lines and points, point sprites, logic ops, front
 facing) and compare with the runs above; the decline counters
 `vertex_or_primitive_setup` and `fragment_shader_inputs` should drop to
 the cases of "Refused state".
+
+After the code growth: a fragment program above 4 KiB (the `isa_test`
+large programs, or a long shader of `glsuite`) against the software
+result, and a compute dispatch with code at `+0x8000` of the arena.
 
 Blending and colour mask stay on hardware for the supported factors and
 equations; logic ops run in the fragment program on single targets;

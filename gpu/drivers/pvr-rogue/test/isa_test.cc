@@ -7,6 +7,7 @@
 #include "drivers/pvr-rogue/test/rogue_model.h"
 #include "core/shader/interp.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +32,7 @@ using rogue_model::u32;
 std::mt19937 g_rng(20261224u);
 bool g_verbose = false;
 uint32_t g_budget = 0; // IR ops per random program, 0 random
+uint32_t g_large = 0;  // programs of at least this many IR ops, blocks repeated
 bool g_flow = true;
 int g_only = -1; // program to dump
 
@@ -44,7 +46,7 @@ void dump(const S::Module& m, const rogue_model::Quad& q) {
 uint32_t rnd(uint32_t n) { return n ? static_cast<uint32_t>(g_rng() % n) : 0u; }
 
 struct Stats {
-    uint32_t programs = 0, declined = 0, failed = 0, model_errors = 0, taken = 0, killed = 0;
+    uint32_t programs = 0, declined = 0, failed = 0, model_errors = 0, taken = 0, killed = 0, above4k = 0, max_bytes = 0;
     uint64_t groups = 0;
 };
 
@@ -175,6 +177,12 @@ struct Gen {
         }
     }
 
+    void body() {
+        if (g_large) budget = g_large + rnd(g_large);
+        do block();
+        while (g_large && ops < budget);
+    }
+
     uint32_t depth = 0;
     void block() {
         const uint32_t n = 1u + rnd(6u);
@@ -277,6 +285,11 @@ void model_stats(Stats& st, const rogue_model::Quad& q) {
 const S::Module* g_mod = nullptr;
 const rogue_model::Quad* g_quad = nullptr;
 
+void code_stats(Stats& st, uint32_t bytes) {
+    st.above4k += bytes > 4096u;
+    st.max_bytes = std::max(st.max_bytes, bytes);
+}
+
 bool report(Stats& st, const char* stage, uint32_t n, const char* what) {
     ++st.failed;
     if (g_only == static_cast<int>(n) && g_mod && g_quad) dump(*g_mod, *g_quad);
@@ -301,7 +314,7 @@ bool run_fragment(Stats& st, uint32_t n) {
         m.emit(S::Op::kMov, S::rdst(g.bnd[d]), S::msrc(m.imm_u(0, 0, 0, 0)));
     }
     m.emit(S::Op::kMov, S::rdst(g.cond), S::msrc(m.imm_u(0, 0, 0, 0)));
-    g.block();
+    g.body();
     const uint32_t acc = g.cond;
     m.emit(S::Op::kF2I, S::rdst(acc), S::rsrc(g.tf[0]));
     for (uint32_t i = 1; i < Gen::kFloats; ++i) {
@@ -324,6 +337,7 @@ bool run_fragment(Stats& st, uint32_t n) {
     ++st.programs;
     usc::FragProgram p{};
     const bool compiled = usc::compile_fragment(m, p);
+    code_stats(st, p.bytes());
     if (g_verbose) std::printf("fragment %u: %u IR instructions, %u bytes\n", n, static_cast<uint32_t>(m.code.size()), p.bytes());
     if (!compiled) {
         ++st.declined;
@@ -408,7 +422,7 @@ bool run_vertex(Stats& st, uint32_t n) {
         m.emit(S::Op::kMov, S::rdst(g.bnd[d]), S::msrc(m.imm_u(0, 0, 0, 0)));
     }
     m.emit(S::Op::kMov, S::rdst(g.cond), S::msrc(m.imm_u(0, 0, 0, 0)));
-    g.block();
+    g.body();
     for (uint32_t k = 0; k < Gen::kInts + Gen::kFloats; ++k)
         m.emit(S::Op::kMov, S::odst(out[k]), S::rsrc(k < Gen::kInts ? g.ti[k] : g.tf[k - Gen::kInts]));
     const char* err = nullptr;
@@ -487,7 +501,7 @@ bool run_compute(Stats& st, uint32_t n) {
         m.emit(S::Op::kMov, S::rdst(g.bnd[d]), S::msrc(m.imm_u(0, 0, 0, 0)));
     }
     m.emit(S::Op::kMov, S::rdst(g.cond), S::msrc(m.imm_u(0, 0, 0, 0)));
-    g.block();
+    g.body();
     // Own region: kRegion + id * 16 * temps
     const uint32_t base = g.bnd[2];
     m.emit(S::Op::kIMul, S::rdst(base, 1u), S::rsrc(id), S::msrc(m.imm_u(16u * (Gen::kInts + Gen::kFloats), 0, 0, 0)));
@@ -500,7 +514,9 @@ bool run_compute(Stats& st, uint32_t n) {
     if (m.failed() || !S::validate(m, &err)) return report(st, "compute", n, err ? err : "IR");
     ++st.programs;
     usc::ComputeProgram p{};
-    if (!usc::compile_compute(m, p)) {
+    const bool compiled = usc::compile_compute(m, p);
+    code_stats(st, p.bytes());
+    if (!compiled) {
         ++st.declined;
         if (g_verbose) std::printf("declined compute %u: %s\n", n, p.why);
         return false;
@@ -568,6 +584,16 @@ int main(int argc, char** argv) {
                     names[s], st.programs, st.declined, st.failed, st.model_errors, st.taken, st.killed,
                     static_cast<unsigned long long>(st.groups));
         fail |= st.failed != 0u || st.declined != 0u;
+    }
+    // Programs beyond the first USC page of code
+    g_large = 120u;
+    for (uint32_t s = 0; s < 3u; s += 2u) {
+        Stats st;
+        for (uint32_t n = 0; n < (count + 29u) / 30u; ++n)
+            if (!runs[s](st, n) && failfast) return 1;
+        std::printf("rogue isa %s large: %u programs, %u declined, %u failed, %u above 4 KiB, %u bytes at most\n",
+                    names[s], st.programs, st.declined, st.failed, st.above4k, st.max_bytes);
+        fail |= st.failed != 0u || st.declined != 0u || st.above4k == 0u;
     }
     return fail ? 1 : 0;
 }
