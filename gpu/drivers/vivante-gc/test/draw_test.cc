@@ -46,7 +46,7 @@ void build(Shaders& s, bool flat, bool scale) {
 }
 
 struct Stats {
-    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0;
+    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0;
 };
 
 // Textured scenes: both filter in float, the 8-bit rounding of a result differs by 1 at most. Coordinates are
@@ -245,6 +245,26 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     cl.depth = rnd(2) ? 1.0f : unit(), cl.stencil = static_cast<uint8_t>(rng());
     check(r.fb.pipe_clear(&r.fb, cst, cl), "driver clear");
     check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), crs, cl), "reference clear");
+    // Some scenes clear again inside a scissor with the write masks of the scene: a quad where the RS cannot
+    if (rnd(3) == 0) {
+        P::State mst = st, mrs = rs;
+        mst.scissor_en = mrs.scissor_en = rnd(4) != 0;
+        mst.scissor.x = rnd(kW), mst.scissor.y = rnd(kH), mst.scissor.w = 1 + rnd(kW), mst.scissor.h = 1 + rnd(kH);
+        mrs.scissor = mst.scissor;
+        mst.ds.front.writemask = mrs.ds.front.writemask = rnd(2) ? 0xff : static_cast<uint8_t>(rng());
+        mst.ds.depth_write = mrs.ds.depth_write = rnd(3) != 0;
+        P::Clear mc;
+        mc.mask = (rnd(2) ? abi::kPipeClearColor : 0u) | (rnd(2) ? abi::kPipeClearDepth : 0u) | (rnd(2) ? abi::kPipeClearStencil : 0u);
+        for (float& c : mc.color) c = static_cast<float>(rnd(256)) / 255.0f;
+        mc.depth = unit(), mc.stencil = static_cast<uint8_t>(rng());
+        const uint64_t draws = r.g.draws;
+        check(r.fb.pipe_clear(&r.fb, mst, mc), "scissored and masked clear");
+        r.fb.hw_wait_idle(&r.fb);
+        stats.quad_clears += r.g.draws != draws;
+        if (r.fb.pipe_reason && !r.g.errors.empty()) std::printf("  %s: %s\n", chip.name, r.fb.pipe_reason);
+        check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), mrs, mc), "reference scissored and masked clear");
+        ++stats.masked_clears;
+    }
 
     ++stats.scenes;
     // Some scenes ask for what the PA cannot do: the driver declines them with a reason and draws nothing
@@ -732,7 +752,7 @@ int main(int argc, char** argv) {
     Stats st;
     for (uint32_t i = 0; i < n; ++i)
         for (const Chip& c : chips) scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st);
-    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u declined as asked), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
-                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.declined, st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
+    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u declined as asked, %u scissored or masked clears, %u of them drawn), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
+                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.declined, st.masked_clears, st.quad_clears, st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

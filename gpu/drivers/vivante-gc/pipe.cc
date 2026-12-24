@@ -164,6 +164,9 @@ bool clear(FbDev* self, P::State& st, const P::Clear& c) {
     if (d.id.has(Feat::kBltEngine)) return pipe_decline(*self, "clears of BLT engine cores are not implemented");
     display_sync(self);
     const bool masks = !(c.mask & abi::kPipeClearNoMasks);
+    auto by_draw = [&](const char* why, uint32_t v = FbDev::kPipeNoReasonVal) {
+        return g_pipe.clear_quad ? g_pipe.clear_quad(self, st, c) : pipe_decline(*self, why, v);
+    };
     ClearJob jobs[P::kMaxTargets + 1];
     uint32_t n = 0;
     auto whole = [&](const P::Surface& s) {
@@ -176,9 +179,9 @@ bool clear(FbDev* self, P::State& st, const P::Clear& c) {
         if (!s.valid() || !cm) continue;
         ClearJob& j = jobs[n];
         if (!target_of(s, false, j.t)) return pipe_decline(*self, "colour target not in the driver's layout");
-        if (!whole(s)) return pipe_decline(*self, "scissored clear");
+        if (!whole(s)) return by_draw("scissored clear");
         j.value = pack_color(j.t, c.color), j.lanes = color_lanes(j.t, cm);
-        if (!j.lanes) return pipe_decline(*self, "masked clear of a 16-bit target");
+        if (!j.lanes) return by_draw("masked clear of a 16-bit target");
         ++n;
     }
     const P::Surface& z = st.zs;
@@ -189,7 +192,7 @@ bool clear(FbDev* self, P::State& st, const P::Clear& c) {
         const bool cd = (c.mask & abi::kPipeClearDepth) && (!masks || st.ds.depth_write);
         const uint32_t sm = (c.mask & abi::kPipeClearStencil) ? (masks ? st.ds.front.writemask : 0xffu) : 0u;
         if (j.t.d24) {
-            if (sm && sm != 0xff) return pipe_decline(*self, "partial stencil write mask", sm);
+            if (sm && sm != 0xff) return by_draw("partial stencil write mask", sm);
             j.lanes = (cd ? 0xeeeeu : 0u) | (sm ? 0x1111u : 0u);
             j.value = unorm(c.depth, 0xffffff) << 8 | c.stencil;
         } else {
@@ -197,7 +200,7 @@ bool clear(FbDev* self, P::State& st, const P::Clear& c) {
             j.lanes = cd ? 0xffffu : 0u, j.value = v | v << 16;
         }
         if (j.lanes) {
-            if (!whole(z)) return pipe_decline(*self, "scissored clear");
+            if (!whole(z)) return by_draw("scissored clear");
             ++n;
         }
     }

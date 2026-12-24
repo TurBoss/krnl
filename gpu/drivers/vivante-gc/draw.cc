@@ -764,6 +764,76 @@ uint32_t fmt_caps(FbDev*, abi::PipeFmt f) {
     return c;
 }
 
+// Clears as a quad over the targets: the clear colour from a fragment uniform, depth from a vertex uniform with the
+// D3D clip range, stencil replaced with the clear value, under the scissor and the write masks
+struct ClearQuad {
+    S::Module vs, fs;
+    P::Shader *dvs = nullptr, *dfs = nullptr;
+    uint64_t vb = 0; // four corners, two floats each, in a sys BO
+};
+ClearQuad* g_clear = nullptr;
+
+bool clear_quad(FbDev* self, P::State& st, const P::Clear& c) {
+    const ClearQuad& q = *g_clear;
+    const bool masks = !(c.mask & abi::kPipeClearNoMasks);
+    P::State s;
+    s.ncolor = st.ncolor;
+    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
+        s.color[i] = st.color[i];
+        s.blend[i].color_mask = c.mask & abi::kPipeClearColor ? (masks ? st.blend[i].color_mask & 0xfu : 0xfu) : 0u;
+    }
+    s.zs = st.zs, s.stencil = st.stencil, s.views = st.views;
+    s.scissor_en = st.scissor_en, s.scissor = st.scissor;
+    const P::Surface& t = st.ncolor && st.color[0].valid() ? st.color[0] : st.zs;
+    s.vp = {0, 0, static_cast<float>(t.width), static_cast<float>(t.height), 0.0f, 1.0f};
+    s.rs.flags = abi::kPipeRsClipHalfZ;
+    if (st.zs.valid()) {
+        s.ds.depth_test = s.ds.depth_write = (c.mask & abi::kPipeClearDepth) && (!masks || st.ds.depth_write);
+        s.ds.depth_func = abi::PipeCompare::kAlways;
+        if (c.mask & abi::kPipeClearStencil) {
+            s.ds.stencil = true;
+            P::Stencil* both[2] = {&s.ds.front, &s.ds.back};
+            for (P::Stencil* x : both) {
+                x->func = abi::PipeCompare::kAlways, x->ref = c.stencil, x->mask = 0xff;
+                x->fail = x->zfail = x->zpass = abi::PipeStencilOp::kReplace;
+                x->writemask = masks ? st.ds.front.writemask : 0xff;
+            }
+        }
+    }
+    const float depth[4] = {c.depth < 0.0f ? 0.0f : c.depth > 1.0f ? 1.0f : c.depth, 0.0f, 0.0f, 1.0f};
+    s.cb[0][0].cpu = reinterpret_cast<const uint8_t*>(depth), s.cb[0][0].bytes = sizeof(depth);
+    s.cb[P::kStageFs][0].cpu = reinterpret_cast<const uint8_t*>(c.color), s.cb[P::kStageFs][0].bytes = sizeof(c.color);
+    s.vs = q.dvs, s.fs = q.dfs, s.vs_ir = &q.vs, s.fs_ir = &q.fs;
+    s.vb[0].mem = {q.vb, 32}, s.vb[0].stride = 8;
+    s.attrib[0] = {0, 0, abi::PipeFmt::kR32G32Float, 0}, s.nattrib = 1;
+    P::Draw dr;
+    dr.prim = abi::PipePrim::kTriangleStrip, dr.count = 4;
+    return draw(self, s, dr);
+}
+
+bool attach_clear(FbDev& fb) {
+    if (!g_clear && !(g_clear = gpu::make<ClearQuad>())) return false;
+    ClearQuad& q = *g_clear;
+    if (q.dvs) shader_destroy(&fb, q.dvs);
+    if (q.dfs) shader_destroy(&fb, q.dfs);
+    q = ClearQuad{};
+    q.vs.stage = S::Stage::kVertex, q.fs.stage = S::Stage::kFragment;
+    S::ConstBuf cb;
+    cb.binding = 0, cb.vec4s = 1;
+    q.vs.cbufs.push(cb), q.fs.cbufs.push(cb);
+    const uint32_t in = q.vs.input(S::Sem::kGeneric, 0), pos = q.vs.output(S::Sem::kPosition);
+    q.vs.emit(S::Op::kMov, S::odst(pos, 0x3), S::isrc(in));
+    q.vs.emit(S::Op::kMov, S::odst(pos, 0xc), S::csrc(0, 0, S::swz(0, 0, 0, 3)));
+    q.fs.emit(S::Op::kMov, S::odst(q.fs.output(S::Sem::kColor, 0)), S::csrc(0, 0));
+    q.dvs = shader_create(&fb, q.vs), q.dfs = shader_create(&fb, q.fs);
+    uint8_t* cpu = nullptr;
+    if (!q.dvs || !q.dfs || !fb.hw_sys_take(&fb, kPage, q.vb, cpu)) return false;
+    const float corners[8] = {-1, -1, 1, -1, -1, 1, 1, 1};
+    __builtin_memcpy(cpu, corners, sizeof(corners));
+    g_pipe.clear_quad = clear_quad;
+    return true;
+}
+
 } // namespace
 
 bool attach_draw(FbDev& fb, Device& d) {
@@ -773,7 +843,7 @@ bool attach_draw(FbDev& fb, Device& d) {
     fb.pipe_caps = caps, fb.pipe_fmt_caps = fmt_caps;
     fb.pipe_shader_create = shader_create, fb.pipe_shader_destroy = shader_destroy;
     fb.pipe_draw = draw, fb.pipe_draw_supported = draw_supported;
-    return true;
+    return attach_clear(fb);
 }
 
 } // namespace fb::viv

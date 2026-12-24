@@ -65,9 +65,11 @@ A new BO is zero and so reads as "no cleared tiles". Everything that reads or wr
 resolves the cleared tiles in place (an RS copy of the surface onto itself through its tile status) and marks it clean.
 
 - pipe_clear: whole targets with all byte lanes become a tile status clear. Otherwise the RS clears the pixels with
-  byte lanes: component masks of 32-bit colour, depth (0xeeee) and stencil (0x1111) of D24S8. It declines a scissor
-  inside the target, component masks of 16-bit targets, partial stencil write masks, separate stencil targets and
-  layered clears.
+  byte lanes: component masks of 32-bit colour, depth (0xeeee) and stencil (0x1111) of D24S8. A scissor inside the
+  target, component masks of 16-bit targets and partial stencil write masks are drawn as a quad over the targets
+  (draw.cc, once draws are attached): the colour from a fragment uniform, depth from a vertex uniform with the depth
+  test always passing, stencil replaced under the front write mask. Separate stencil targets and layered clears are
+  declined.
 - CPU views (color_cpu_begin/end, color_read, pipe_tex_read/write of depth BOs) wait for the BO, then tile and untile
   on the CPU. Depth converts between the ABI's kZ24UnormS8Uint (depth in bits 0-23) and the PE's D24S8 (bits 8-31).
 - Textures (pipe_tex_size, pipe_tex_write/read): 1D and 2D textures of the formats the TE samples are placed by the
@@ -183,7 +185,8 @@ clip range, depth range, polygon offset, scissor, depth functions and writes, tw
 colour, component masks, logic ops, flat varyings, a uniform factor, the vertex format of the colour (float, half,
 8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and
 depth formats (none, D16, D24S8). Scenes without vertex buffers place vertices on a grid by the vertex id
-(indexed with a base vertex, or from a first vertex) or have no input at all. Textured scenes draw a quad whose texture coordinates give a chosen LOD (away from
+(indexed with a base vertex, or from a first vertex) or have no input at all. Some scenes clear a second time
+inside a scissor with the write masks, which the driver draws as a quad where the RS cannot. Textured scenes draw a quad whose texture coordinates give a chosen LOD (away from
 the level switches at 0 and ½), sampled with TEX, TXB, TXL or TXP in the fragment shader or TEX/TXL in the vertex
 shader, from a texture in the driver's layout (every format the chip samples, power-of-two or not, partial mip chains,
 base and max level, swizzles) or from a colour target BO. Samplers vary wraps, filters, mip filters, bias and LOD range.

@@ -52,6 +52,8 @@ struct Pipe {
     uint64_t display_bytes = 0;   // VA kept for FbDev::vram_bytes
     uint64_t display_bus = 0;     // mapped there, 0: unmapped
     gpu::Vec<uint8_t> view;       // linear rows of a tiled BO for the CPU (color_cpu_begin)
+    // Clears the RS cannot do (scissored, masked 16-bit, partial stencil masks) as a draw (draw.cc), nullptr: none
+    bool (*clear_quad)(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& c) = nullptr;
 };
 extern Pipe g_pipe;
 
