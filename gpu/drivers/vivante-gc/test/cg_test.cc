@@ -798,23 +798,30 @@ void texture_cases() {
                 }
             }
     }
-    // The vertex id: an F2I of the float the FE fetched, from HALTI2 where the cores have integers
+    // Vertex and instance id: F2I of the floats the FE fetched, from HALTI2 where the cores have integers
     for (const Core& core : cores()) {
         sh::Module v;
         v.stage = sh::Stage::kVertex;
-        const uint32_t vid = v.input(sh::Sem::kVertexId), pos = v.output(sh::Sem::kPosition);
-        v.emit(sh::Op::kI2F, sh::odst(pos), sh::isrc(vid, sh::swz(0, 0, 0, 0)));
+        const uint32_t vid = v.input(sh::Sem::kVertexId), iid = v.input(sh::Sem::kInstanceId), pos = v.output(sh::Sem::kPosition);
+        v.emit(sh::Op::kI2F, sh::odst(pos, 0x3), sh::isrc(vid, sh::swz(0, 0, 0, 0)));
+        v.emit(sh::Op::kI2F, sh::odst(pos, 0xc), sh::isrc(iid, sh::swz(0, 0, 0, 0)));
         Shader vs;
         const char* why = fb::viv::cg_compile(core.lim, v, vs);
-        if (!check(!why == core.lim.ints(), std::string(core.name) + ": vertex id compiles from HALTI2") || why) continue;
+        if (!check(!why == core.lim.ints(), std::string(core.name) + ": vertex and instance id compile from HALTI2") || why) continue;
+        check(vs.in_reg[0] != vs.in_reg[1] && vs.in_reg[1] != Shader::kNoReg, std::string(core.name) + ": instance id fetched");
         gcsim::Machine sim;
         sim.cfg = sim_config(core.lim);
         sim.uniforms.assign(size_t{vs.uniforms} * 4, 0);
         sim.reset();
-        for (uint32_t ln = 0; ln < 4; ++ln) sim.reg(vs.in_reg[0], 0, ln) = f2u(static_cast<float>(ln * 1000 + 7));
+        for (uint32_t ln = 0; ln < 4; ++ln) {
+            sim.reg(vs.in_reg[0], 0, ln) = f2u(static_cast<float>(ln * 1000 + 7));
+            sim.reg(vs.in_reg[1], 0, ln) = f2u(static_cast<float>(ln * 3 + 70000));
+        }
         check(sim.run(vs.code.data(), vs.instructions(), 0xf), std::string(core.name) + ": vertex id runs");
-        for (uint32_t ln = 0; ln < 4; ++ln)
+        for (uint32_t ln = 0; ln < 4; ++ln) {
             check(u2f(sim.reg(vs.out_reg[0], 1, ln)) == static_cast<float>(ln * 1000 + 7), std::string(core.name) + ": vertex id value");
+            check(u2f(sim.reg(vs.out_reg[0], 3, ln)) == static_cast<float>(ln * 3 + 70000), std::string(core.name) + ": instance id value");
+        }
     }
     // The front face as a boolean: ~0 with integers, else 1.0; internal register 0 is 1.0 on clockwise faces
     for (const Core& core : cores())

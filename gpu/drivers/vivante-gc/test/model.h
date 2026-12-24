@@ -199,6 +199,7 @@ struct Gpu {
                 return;
             case 3: fe_pc = pc + 8; break;
             case 5: case 6: draw(pc, op == 6); fe_pc = pc + (op == 6 ? 24 : 16); break;
+            case 12: draw_instanced(pc); fe_pc = pc + 16; break;
             case 7: // WAIT: an idle loop when the LINK behind jumps back here
                 if ((vrd32(pc + 8) >> 27) == 8 && vrd32(pc + 12) == pc) {
                     waiting = true, wait_at = pc;
@@ -319,7 +320,7 @@ struct Gpu {
 
     // 3D pipe (model3d.h)
     Core3d core;
-    uint32_t draws = 0, triangles = 0, lines = 0, points = 0, fragments = 0;
+    uint32_t draws = 0, instanced = 0, instances = 0, triangles = 0, lines = 0, points = 0, fragments = 0;
     struct Frag {
         int32_t x = 0, y = 0;
         float x_c = 0, y_c = 0, z = 0;
@@ -332,6 +333,9 @@ struct Gpu {
     Layout pe_layout(bool depth, uint32_t cpp, uint32_t rt = 0) const;
     void pe_ts_touch(bool depth, uint64_t addr, bool write);
     void draw(uint64_t pc, bool indexed);
+    void draw_instanced(uint64_t pc);
+    void draw_prims(uint32_t prim, uint32_t start, uint32_t count, uint32_t offset, bool indexed, uint32_t ninst);
+    uint32_t instance = 0; // of the draw, for streams with a divisor
     bool te_regs(uint32_t unit, m3::TeRegs& r) const;
     void texture(const gcsim::TexReq& q, uint32_t out[4][gcsim::kLanes], bool ps);
     // Texture caches flushed since the last draw (flushed), and so before this one (ok)

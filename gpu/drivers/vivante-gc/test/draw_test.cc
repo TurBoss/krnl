@@ -73,7 +73,7 @@ void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0,
 }
 
 struct Stats {
-    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0, smooth = 0, lower_left = 0, zout = 0, zclamp = 0, stipple = 0, instanced = 0, inst_id = 0, mrt_drawn = 0, mrt_targets = 0;
+    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0, smooth = 0, lower_left = 0, zout = 0, zclamp = 0, stipple = 0, instanced = 0, inst_far = 0, vid_far = 0, inst_id = 0, mrt_drawn = 0, mrt_targets = 0;
     uint32_t tex_kinds[8] = {};
     uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_mirror = 0, level_targets = 0, focused = 0;
 };
@@ -308,7 +308,10 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     const bool second = chip.streams > 1 && rnd(3) == 0, constant = rnd(10) == 0;
     const uint32_t csize = colfmt == F::kR32G32B32A32Float ? 16 : colfmt == F::kR32G32B32Float ? 12
                            : colfmt == F::kR16G16B16A16Unorm || colfmt == F::kR16G16B16A16Float ? 8 : 4;
-    const uint32_t cstride = second ? csize + 4 * rnd(3) : 0;
+    // Per-instance colours 4 KiB or more apart (HALTI2): the instances are draws of their own then
+    const bool far = second && !constant && chip.halti >= 2 && rnd(4) == 0;
+    const uint32_t cstride = far ? 0x1000 + 4 * rnd(64) : second ? csize + 4 * rnd(3) : 0;
+    const uint32_t ncol = far ? static_cast<uint32_t>((kIb - kVb2 - csize) / cstride + 1) : nv; // elements that fit
     std::vector<uint8_t> col(nv * 16);
     for (uint32_t i = 0; i < nv; ++i) {
         uint8_t* o = col.data() + 16 * i;
@@ -329,11 +332,12 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     st.vb[0].mem = {kVb, v.size() * sizeof(Vtx)}, st.vb[0].stride = sizeof(Vtx);
     st.attrib[0] = {0, 0, F::kR32G32B32A32Float, 0}, st.attrib[1] = {1, 0, colfmt, 16}, st.nattrib = constant ? 1 : 2;
     if (second) {
-        for (uint32_t i = 0; i < nv; ++i) {
+        for (uint32_t i = 0; i < nv && i < ncol; ++i) {
             std::memcpy(r.display.data() + kVb2 + i * cstride, col.data() + 16 * i, csize);
             std::memcpy(ref.data() + kVb2 + i * cstride, col.data() + 16 * i, csize);
         }
-        st.vb[1].mem = {kVb2, uint64_t{nv} * cstride}, st.vb[1].stride = cstride, st.attrib[1].slot = 1, st.attrib[1].offset = 0;
+        st.vb[1].mem = {kVb2, far ? kIb - kVb2 : uint64_t{nv} * cstride}, st.vb[1].stride = cstride, st.attrib[1].slot = 1;
+        st.attrib[1].offset = 0;
     }
     for (uint32_t c = 0; c < 4; ++c) {
         const float x = unit();
@@ -343,10 +347,12 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     dr.prim = prim;
     dr.count = nv;
     // Instances of the same vertices, their colour per instance from the second buffer
-    if (second && !constant && rnd(3) == 0) {
+    if (far || (second && !constant && rnd(3) == 0)) {
         st.vb[1].divisor = 1 + rnd(2), dr.instances = 2 + rnd(2);
-        dr.base_instance = rnd(nv - (dr.instances - 1) / st.vb[1].divisor);
-        ++stats.instanced;
+        dr.base_instance = rnd(std::min(nv, ncol) - (dr.instances - 1) / st.vb[1].divisor);
+        ++stats.instanced, stats.inst_far += far;
+        // the later instances of the same vertices pass the depth test too, which shows their colours
+        if (st.ds.depth_test && st.ds.depth_func == abi::PipeCompare::kLess) st.ds.depth_func = abi::PipeCompare::kLessEqual;
     }
     // Lines of few vertices rarely draw no segment twice: those few tries stay non-indexed
     std::vector<uint16_t> idx(nv + rnd(8));
@@ -358,11 +364,15 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         indexed = tri || tries < 64;
     }
     if (indexed) {
+        // some draws start further into the buffer, behind indices out of range
+        const uint32_t skip = rnd(3) == 0 ? 1 + rnd(6) : 0;
+        std::vector<uint16_t> buf(skip, static_cast<uint16_t>(nv + 100));
+        buf.insert(buf.end(), idx.begin(), idx.end());
         st.ib.index_bytes = 2, st.ib.restart = restart, st.ib.restart_index = 0xfffe;
-        std::memcpy(r.display.data() + kIb, idx.data(), idx.size() * 2);
-        std::memcpy(ref.data() + kIb, idx.data(), idx.size() * 2);
-        st.ib.mem = {kIb, idx.size() * 2};
-        dr.indexed = true, dr.count = static_cast<uint32_t>(idx.size()), dr.max_index = nv - 1;
+        std::memcpy(r.display.data() + kIb, buf.data(), buf.size() * 2);
+        std::memcpy(ref.data() + kIb, buf.data(), buf.size() * 2);
+        st.ib.mem = {kIb, buf.size() * 2};
+        dr.indexed = true, dr.first = skip, dr.count = static_cast<uint32_t>(idx.size()), dr.max_index = nv - 1;
     }
 
     // The same state with linear targets for the reference, polygon vertices on the model's 1/16 grid after clipping
@@ -426,7 +436,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     // Restarted lists whose last primitive is partial: the primitive count of the draw commands misses the indices
     // that restarts shift into whole primitives
     const uint32_t per = dr.prim == abi::PipePrim::kLines ? 2 : dr.prim == abi::PipePrim::kTriangles ? 3 : 1;
-    const bool partial = dr.indexed && st.ib.restart && dr.count % per;
+    const bool partial = dr.indexed && st.ib.restart && dr.count % per && chip.halti < 2;
     if ((unsup >= 1 && unsup <= 4) || emu || sides || partial) {
         check(!r.fb.pipe_draw_supported(&r.fb, ust, udr) && r.fb.pipe_reason, "unsupported draw declined", unsup);
         check(!r.fb.pipe_draw(&r.fb, ust, udr), "declined draw not drawn", unsup);
@@ -1243,6 +1253,8 @@ void vid_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     st.vp = {0, 0, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
     std::vector<uint8_t> ref(kDisplayBytes, 0);
     const bool none = rnd(4) == 0; // no input at all: every vertex at the same place
+    // HALTI2: some instances take their colour from a buffer 4 KiB or more apart, drawn one by one
+    const bool far = !none && chip.halti >= 2 && rnd(3) == 0;
     S::Module vs, fs;
     vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment;
     const uint32_t pos = vs.output(S::Sem::kPosition), col = vs.output(S::Sem::kGeneric, 0);
@@ -1264,7 +1276,13 @@ void vid_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         vs.emit(S::Op::kMad, S::rdst(u), S::rsrc(t + 1, S::swz(0, 1, 0, 1)), S::csrc(0, 0), S::csrc(0, 1));
         vs.emit(S::Op::kI2F, S::rdst(u + 1), S::isrc(iid, xxxx));
         vs.emit(S::Op::kMad, S::odst(pos), S::rsrc(u + 1), S::csrc(0, 2), S::rsrc(u));
-        vs.emit(S::Op::kMul, S::odst(col), S::rsrc(t + 1, S::swz(2, 3, 2, 3)), S::msrc(vs.imm_f(1.0f / 7, 1.0f / 7, 0.5f, 1.0f)));
+        // the colour shows the low bits of the instance id
+        const uint32_t w = vs.temp(1);
+        vs.emit(S::Op::kAnd, S::rdst(w), S::isrc(iid, xxxx), S::msrc(vs.imm_u(7, 7, 7, 7)));
+        vs.emit(S::Op::kI2F, S::rdst(w), S::rsrc(w));
+        vs.emit(S::Op::kMul, S::rdst(u), S::rsrc(t + 1, S::swz(2, 3, 2, 3)), S::msrc(vs.imm_f(1.0f / 7, 1.0f / 7, 0.5f, 1.0f)));
+        if (far) vs.emit(S::Op::kMov, S::odst(col), S::isrc(vs.input(S::Sem::kGeneric, 0)));
+        else vs.emit(S::Op::kMad, S::odst(col), S::rsrc(w, xxxx), S::msrc(vs.imm_f(0.0f, 0.125f, 0.0f, 0.0f)), S::rsrc(u));
     }
     const uint32_t c = fs.input(S::Sem::kGeneric, 0), o = fs.output(S::Sem::kColor, 0);
     fs.emit(S::Op::kMov, S::odst(o), S::isrc(c));
@@ -1283,9 +1301,14 @@ void vid_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     const float a = static_cast<float>(8 + rnd(24)), b = static_cast<float>(rnd(16));
     const float ay = static_cast<float>(4 + rnd(12)), by = static_cast<float>(rnd(8));
     // some more instances than a command batch holds, which stay in place (their offsets would leave the 1/16 grid)
-    const bool inst = rnd(2), many = inst && rnd(16) == 0;
+    const bool inst = far || rnd(2), many = inst && !far && rnd(16) == 0;
     const uint32_t ninst = many ? 3000 + rnd(1000) : inst ? rnd(4) : 1, binst = inst ? rnd(4) : 0;
-    const float ix = many ? 0.0f : static_cast<float>(rnd(9)) - 4.0f, iy = many ? 0.0f : static_cast<float>(rnd(9)) - 4.0f;
+    float ix = many ? 0.0f : static_cast<float>(rnd(9)) - 4.0f, iy = many ? 0.0f : static_cast<float>(rnd(9)) - 4.0f;
+    // every instance stays on the target: the model clips to the view volume, the reference to its guard band
+    if (const float m = static_cast<float>(binst + ninst) - 1.0f; m > 0.0f) {
+        ix = std::min(std::max(ix, -std::floor(b / m)), std::floor((kW - b - 3 * a) / m));
+        iy = std::min(std::max(iy, -std::floor(by / m)), std::floor((kH - by - 3 * ay) / m));
+    }
     const float k[12] = {a * 2 / kW, ay * 2 / kH, 0.0f, 0.0f, b * 2 / kW - 1, by * 2 / kH - 1, 0.25f, 1.0f,
                          ix * 2 / kW, iy * 2 / kH, 0.0f, 0.0f};
     st.cb[0][0].cpu = reinterpret_cast<const uint8_t*>(k), st.cb[0][0].bytes = sizeof(k);
@@ -1301,6 +1324,17 @@ void vid_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         dr.indexed = true, dr.first = 0, dr.base_vertex = static_cast<int32_t>(rnd(20)), dr.max_index = 39;
     }
     dr.instances = ninst, dr.base_instance = binst;
+    if (far) {
+        const uint32_t stride = 0x1000 + 4 * rnd(64), div = 1 + rnd(3);
+        for (uint32_t e = 0; e < binst + ninst; ++e) {
+            float c4[4];
+            for (float& x : c4) x = static_cast<float>(rnd(256)) / 255.0f;
+            std::memcpy(r.display.data() + kVb2 + e * stride, c4, 16), std::memcpy(ref.data() + kVb2 + e * stride, c4, 16);
+        }
+        st.vb[0].mem = {kVb2, kIb - kVb2}, st.vb[0].stride = stride, st.vb[0].divisor = div;
+        st.attrib[0] = {0, 0, F::kR32G32B32A32Float, 0}, st.nattrib = 1;
+        stats.vid_far += ninst > 1;
+    }
     stats.inst_id += !none && dr.instances > 1;
     P::State rs = st;
     rs.vs = rs.fs = nullptr;
@@ -1315,11 +1349,16 @@ void vid_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     {
         check(r.fb.pipe_draw_supported(&r.fb, st, dr), "draw without vertex buffers supported");
         if (r.fb.pipe_reason) std::printf("  %s: %s\n", chip.name, r.fb.pipe_reason);
-        const uint64_t before = r.g.draws;
+        const uint64_t before = r.g.draws, before_inst = r.g.instances, before_cmd = r.g.instanced;
         check(r.fb.pipe_draw(&r.fb, st, dr), "draw without vertex buffers");
         check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), rs, dr), "reference draw without vertex buffers");
         r.fb.hw_wait_idle(&r.fb);
-        check(r.g.draws == before + dr.instances, "the model drew each instance");
+        check(r.g.instances == before_inst + dr.instances, "the model drew each instance");
+        // HALTI2 draws the instances with one DRAW_INSTANCED, earlier cores with a draw each
+        const uint32_t one = dr.instances ? 1 : 0;
+        if (chip.halti >= 2 && !far) check(r.g.draws == before + one && r.g.instanced == before_cmd + one, "one instanced draw");
+        else if (far) check(r.g.draws == before + dr.instances && r.g.instanced == before_cmd + dr.instances, "DRAW_INSTANCED per instance");
+        else check(r.g.draws == before + dr.instances, "a draw per instance");
         ++stats.vid_drawn;
     }
     std::vector<uint8_t> got(size_t{kW} * kH * 4);
@@ -1362,7 +1401,7 @@ int main(int argc, char** argv) {
                     if (c.halti >= 2) tex_scene(c, rng, st, {static_cast<int>(tgt), static_cast<int>(op), true, false});
             tex_scene(c, rng, st, {static_cast<int>(T::kRect), static_cast<int>(S::Op::kTxd), false, true});
         }
-    std::printf("vivante-gc draws: %u scenes (%u textured (%u directed), %u of them drawn, %u without vertex buffers drawn on %u pixels, %u with several render targets drawn (%u targets), %u depth clipped, %u depth clamped, %u writing the depth, %u stippled, %u instanced (%u by the instance id), %u into texture levels, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
-                st.scenes, st.textured, st.focused, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.mrt_drawn, st.mrt_targets, st.clipped, st.zclamp, st.zout, st.stipple, st.instanced, st.inst_id, st.level_targets, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
+    std::printf("vivante-gc draws: %u scenes (%u textured (%u directed), %u of them drawn, %u without vertex buffers drawn on %u pixels, %u with several render targets drawn (%u targets), %u depth clipped, %u depth clamped, %u writing the depth, %u stippled, %u instanced (%u of strides past 4 KiB, %u by the instance id, %u of them past 4 KiB), %u into texture levels, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
+                st.scenes, st.textured, st.focused, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.mrt_drawn, st.mrt_targets, st.clipped, st.zclamp, st.zout, st.stipple, st.instanced, st.inst_far, st.inst_id, st.vid_far, st.level_targets, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

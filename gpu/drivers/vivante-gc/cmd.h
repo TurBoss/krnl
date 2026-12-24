@@ -57,6 +57,13 @@ public:
         if (!fits(6)) return;
         put(op::header(op::kDrawIndexed)), put(prim), put(start), put(count), put(offset), put(0);
     }
+    // HALTI2: instances and vertices of 24 bits; start is the first vertex, or the index bias of indexed draws
+    // (L cmdstream.xml.h:248-275, Mesa etnaviv_emit.h:131-148)
+    void draw_instanced(uint32_t prim, bool indexed, uint32_t instances, uint32_t count, uint32_t start) {
+        if (!fits(4)) return;
+        put(op::header(op::kDrawInstanced) | (indexed ? 0x100000u : 0u) | (prim & 0xfu) << 16 | (instances & 0xffffu));
+        put((instances >> 16) << 24 | (count & 0xffffffu)), put(start), put(0);
+    }
     // Rewrites the two words of a command already in the buffer, the second first (Linux etnaviv_buffer_replace_wait)
     static void patch(uint32_t* at, uint32_t head, uint32_t arg) {
         usr::dma_wmb();

@@ -172,9 +172,18 @@ inline bool Gpu::fetch(uint32_t vertex, float in[16][4]) {
         if (stream >= core.streams) return error("vertex element of a missing stream"), false;
         if (norm == 1) return error("vertex normalize SIGN_EXTEND is not modelled"), false;
         uint32_t base = 0, ctl = 0;
-        if (core.halti >= 2) base = st(0x14600 + 4 * stream), ctl = st(0x14640 + 4 * stream) & 0xfffu;
-        else if (core.streams > 1) base = st(0x0680 + 4 * stream), ctl = st(0x06a0 + 4 * stream) & 0xffu;
-        else base = st(0x064c), ctl = st(0x0650) & 0xffu;
+        // HALTI2 streams with a divisor fetch element instance / divisor (L state.xml NFE_VERTEX_STREAMS_VERTEX_DIVISOR)
+        uint32_t at_vertex = vertex;
+        // Strides beyond their field (L state.xml.h NFE_VERTEX_STREAMS_CONTROL, FE_VERTEX_STREAM_CONTROL) are errors,
+        // as is the divisor of FE_VERTEX_STREAM_CONTROL (bits 16-23), which the driver does not use
+        if (core.halti >= 2) {
+            base = st(0x14600 + 4 * stream), ctl = st(0x14640 + 4 * stream);
+            if (const uint32_t div = st(0x14680 + 4 * stream)) at_vertex = instance / div;
+            if (ctl & ~0xfffu) return error("NFE_VERTEX_STREAMS_CONTROL " + hex(ctl)), false;
+        } else {
+            base = core.streams > 1 ? st(0x0680 + 4 * stream) : st(0x064c), ctl = core.streams > 1 ? st(0x06a0 + 4 * stream) : st(0x0650);
+            if (ctl & ~0xffu) return error("FE_VERTEX_STREAM_CONTROL " + hex(ctl)), false;
+        }
         static const uint8_t kSize[16] = {1, 1, 2, 2, 4, 4, 0, 0, 4, 2, 0, 4, 0, 0, 0, 0};
         const uint32_t sz = kSize[type];
         if (!sz || type == 0xb) return error("vertex data type " + std::to_string(type) + " is not modelled"), false;
@@ -183,7 +192,7 @@ inline bool Gpu::fetch(uint32_t vertex, float in[16][4]) {
         if (start < stretch || start + num * sz > stretch + end || end > 255)
             return error("vertex element outside its fetched stretch"), false;
         fresh = c & 0x80u;
-        const uint64_t at = uint64_t{base} + uint64_t{vertex} * ctl + start;
+        const uint64_t at = uint64_t{base} + uint64_t{at_vertex} * ctl + start;
         for (uint32_t k = 0; k < 4; ++k) {
             float v = k == 3 ? 1.0f : 0.0f;
             if (k < num) {
@@ -279,14 +288,30 @@ inline void Gpu::pe_ts_touch(bool depth, uint64_t addr, bool write) {
 
 // The count is of primitives (Mesa etnaviv_context.c:404 and 652): the vertices that make them
 inline void Gpu::draw(uint64_t pc, bool indexed) {
+    draw_prims(vrd32(pc + 4) & 0xffu, vrd32(pc + 8), vrd32(pc + 12), indexed ? vrd32(pc + 16) : 0, indexed, 0);
+}
+
+// DRAW_INSTANCED (HALTI2): 24 bits of instances and vertices; indexed draws start at the index base with the index
+// bias in the third word (L cmdstream.xml.h:248-275, Mesa etnaviv_context.c:501 and etnaviv_emit.h:131-148)
+inline void Gpu::draw_instanced(uint64_t pc) {
+    if (core.halti < 2) return error("DRAW_INSTANCED before HALTI2");
+    const uint32_t h = vrd32(pc), w1 = vrd32(pc + 4), w2 = vrd32(pc + 8);
+    const bool indexed = h & 0x100000u;
+    const uint32_t n = (h & 0xffffu) | (w1 >> 24) << 16;
+    if (h & 0x07e00000u) return error("DRAW_INSTANCED header bits " + hex(h));
+    if (!n) return error("DRAW_INSTANCED without instances");
+    ++instanced;
+    draw_prims(h >> 16 & 0xfu, indexed ? 0 : w2, w1 & 0xffffffu, indexed ? w2 : 0, indexed, n);
+}
+
+// ninst 0: DRAW_PRIMITIVES / DRAW_INDEXED_PRIMITIVES, n primitives of instance 0; else n vertices of each instance
+inline void Gpu::draw_prims(uint32_t prim, uint32_t start, uint32_t n, uint32_t offset, bool indexed, uint32_t ninst) {
     ++draws;
     tex_ok_ps = tex_flushed_ps, tex_ok_vs = tex_flushed_vs, tex_flushed_ps = tex_flushed_vs = false;
-    const uint32_t prim = vrd32(pc + 4) & 0xffu, start = vrd32(pc + 8), prims = vrd32(pc + 12);
-    const uint32_t offset = indexed ? vrd32(pc + 16) : 0;
     if (st(0x3800) != 0) return error("draw with the 2D pipe selected");
     if (prim < 1 || prim > 7) return error("primitive type " + std::to_string(prim) + " is not modelled");
-    if (!prims) return error("draw of no primitives");
-    const uint32_t count = prim == 1 || prim == 7 ? prims : prim == 2 ? 2 * prims : prim == 3 ? prims + 1 : prim == 4 ? 3 * prims : prims + 2;
+    if (!n) return error(ninst ? "DRAW_INSTANCED of no vertices" : "draw of no primitives");
+    const uint32_t count = ninst ? n : prim == 1 || prim == 7 ? n : prim == 2 ? 2 * n : prim == 3 ? n + 1 : prim == 4 ? 3 * n : n + 2;
     if (prim == 7 && !core.line_loop) return error("line loop without LINE_LOOP");
     const bool psz = st(0x0a34) & 4u;
     if ((st(0x0a34) & 0x400000u) && !core.wide_line) return error("PA_CONFIG WIDE_LINE without the feature");
@@ -354,40 +379,46 @@ inline void Gpu::draw(uint64_t pc, bool indexed) {
     std::vector<uint32_t> todo;
     for (uint32_t v : idx)
         if (v != ~0u && !cache.count(v)) cache[v], todo.push_back(v);
-    cache.clear();
-    if (!shade(todo)) return;
+    // Each instance shades the vertices anew: streams with a divisor fetch its elements
+    const uint32_t reps = ninst ? ninst : 1;
+    for (instance = 0; instance < reps; ++instance) {
+        ++instances;
+        cache.clear();
+        if (!shade(todo)) return;
 
-    // Primitive assembly in GL's vertex order; the provoking vertex is the last unless PA_SYSTEM_MODE says first
-    const bool last = st(0x0a28) & 1u;
-    uint32_t run_start = 0;
-    for (uint32_t i = 0; i <= count; ++i) {
-        if (i < count && idx[i] != ~0u) continue;
-        const uint32_t n = i - run_start;
-        const uint32_t* rr = idx.data() + run_start;
-        for (uint32_t k = 0; prim == 1 && k < n; ++k) point(cache[rr[k]]);
-        for (uint32_t k = 0; prim >= 2 && prim <= 3 && k + 1 < n; k += prim == 2 ? 2 : 1)
-            line(cache[rr[k]], cache[rr[k + 1]], cache[last ? rr[k + 1] : rr[k]]);
-        for (uint32_t k = 0; prim == 7 && n >= 2 && k < n; ++k) {
-            const uint32_t a = rr[k], b = rr[(k + 1) % n];
-            line(cache[a], cache[b], cache[last ? b : a]);
-        }
-        if (errors.size() > 4) return;
-        for (uint32_t k = 0; prim >= 4 && prim <= 6 && n >= 3 && k + 2 < n; ++k) {
-            uint32_t a, b, c, p;
-            const uint32_t* r = idx.data() + run_start;
-            if (prim == 4) {
-                if (k % 3) continue;
-                a = r[k], b = r[k + 1], c = r[k + 2], p = last ? c : a;
-            } else if (prim == 5) {
-                a = k & 1u ? r[k + 1] : r[k], b = k & 1u ? r[k] : r[k + 1], c = r[k + 2], p = last ? r[k + 2] : r[k];
-            } else {
-                a = r[0], b = r[k + 1], c = r[k + 2], p = last ? c : r[k + 1];
+        // Primitive assembly in GL's vertex order; the provoking vertex is the last unless PA_SYSTEM_MODE says first
+        const bool last = st(0x0a28) & 1u;
+        uint32_t run_start = 0;
+        for (uint32_t i = 0; i <= count; ++i) {
+            if (i < count && idx[i] != ~0u) continue;
+            const uint32_t n = i - run_start;
+            const uint32_t* rr = idx.data() + run_start;
+            for (uint32_t k = 0; prim == 1 && k < n; ++k) point(cache[rr[k]]);
+            for (uint32_t k = 0; prim >= 2 && prim <= 3 && k + 1 < n; k += prim == 2 ? 2 : 1)
+                line(cache[rr[k]], cache[rr[k + 1]], cache[last ? rr[k + 1] : rr[k]]);
+            for (uint32_t k = 0; prim == 7 && n >= 2 && k < n; ++k) {
+                const uint32_t a = rr[k], b = rr[(k + 1) % n];
+                line(cache[a], cache[b], cache[last ? b : a]);
             }
-            triangle(cache[a], cache[b], cache[c], cache[p]);
             if (errors.size() > 4) return;
+            for (uint32_t k = 0; prim >= 4 && prim <= 6 && n >= 3 && k + 2 < n; ++k) {
+                uint32_t a, b, c, p;
+                const uint32_t* r = idx.data() + run_start;
+                if (prim == 4) {
+                    if (k % 3) continue;
+                    a = r[k], b = r[k + 1], c = r[k + 2], p = last ? c : a;
+                } else if (prim == 5) {
+                    a = k & 1u ? r[k + 1] : r[k], b = k & 1u ? r[k] : r[k + 1], c = r[k + 2], p = last ? r[k + 2] : r[k];
+                } else {
+                    a = r[0], b = r[k + 1], c = r[k + 2], p = last ? c : r[k + 1];
+                }
+                triangle(cache[a], cache[b], cache[c], cache[p]);
+                if (errors.size() > 4) return;
+            }
+            run_start = i + 1;
         }
-        run_start = i + 1;
     }
+    instance = 0;
 }
 
 // Clipping against -w <= x, y <= w, 0 <= z <= w and w >= PA_W_CLIP_LIMIT, then setup

@@ -106,16 +106,21 @@ same plan. A draw:
   attributes need neither a stream nor an upload;
 - vertex streams: per vertex buffer one stream for attributes within 255 bytes, else a stream per attribute; each
   element is a stretch of its own (NONCONSECUTIVE, END = its size). Up to 10 elements (16 with HALTI0), strides up
-  to 255 bytes (4095 with HALTI2), as many streams as the core has. The vertex id (HALTI2, where shaders have
-  integers) is a stream of its own over a driver buffer of the floats 0, 1, 2, … that grows to the largest index of
-  the draw (at most 2^24); the shader converts it with F2I. A shader without fetched inputs gets a dummy element.
-  Vertex and instance id need integers, which the cores have from HALTI2 (Mesa etnaviv_screen.c:189 exposes integers,
-  and so GLSL 1.30's gl_VertexID, only there); before they are declined;
-- instancing: each instance is a draw of its own, as many as fit a command batch after one emission of the states;
-  before each the bases of the per-instance streams (stride 0, moved by the buffer's stride every divisor instances
-  from the base instance) and the instance id, a VS uniform, are written. Mesa uses DRAW_INSTANCED with
-  NFE_VERTEX_STREAMS_VERTEX_DIVISOR on HALTI2 and the instance id of FE_HALTI5_ID_CONFIG (etnaviv_context.c:636-660,
-  etnaviv_shader.c:483-495), which the model does not have;
+  to 255 bytes (4095 with HALTI2), as many streams as the core has. Vertex and instance id (HALTI2, where shaders
+  have integers) are streams of their own over a driver buffer of the floats 0, 1, 2, … that grows to the largest
+  index or instance of the draw (at most 2^24): the vertex id per vertex, the instance id per instance without the
+  base instance; the shader converts them with F2I. Before HALTI2 they are declined (Mesa etnaviv_screen.c:189 exposes
+  integers, and so GLSL 1.30's gl_VertexID, only there). FE_HALTI5_ID_CONFIG, which Mesa uses for both
+  (etnaviv_shader.c:483-495), is a HALTI5 state, and these cores are not attached. A shader without fetched inputs
+  gets a dummy element;
+- instancing: HALTI2 draws with DRAW_INSTANCED only, as the blob does (Mesa etnaviv_context.c:644-648): all
+  instances in one command, per-instance streams at their stride with NFE_VERTEX_STREAMS_VERTEX_DIVISOR and the base
+  instance added to their base. Indexed draws move FE_INDEX_STREAM_BASE_ADDR to the first index and give the base
+  vertex in the command (Mesa etnaviv_context.c:501). Where a per-instance stride exceeds 4095 bytes or there are more
+  than 2^24 instances, and on earlier cores, each instance is a draw of its own (DRAW_INSTANCED of one instance on
+  HALTI2), as many as fit a command batch after one emission of the states, before each the bases of the
+  per-instance streams written (stride 0, moved by the buffer's stride every divisor instances from the base
+  instance), the instance id stream's too;
 - flushes colour and depth caches and stalls RA→PE ahead of each draw, as resolves of the same batch may precede it;
   draws that sample also flush both texture caches, after an FE→PE stall (Mesa etnaviv_emit.c does so before HALTI5);
 - samplers: TE type 2D (1D textures are 2D ones of one row), 3D, or cube map (5) with SEAMLESS_CUBE_MAP where the
@@ -287,7 +292,9 @@ depth formats (none, D16, D24S8), the targets target BOs or images of levels of 
 (2D, array layers, 3D slices at levels 0 to 2, some wider than compared so that the RS cannot clear them; read back
 with pipe_tex_read; declined on split cores). Scenes without vertex buffers place vertices on a grid by the vertex id
 (indexed with a base vertex, or from a first vertex) or have no input at all, some of them instanced: moved by the instance id, or
-up to 4000 instances in place (more than a command batch holds); other scenes draw instances with a per-instance colour. Some scenes clear a second time
+up to 4000 instances in place (more than a command batch holds; one DRAW_INSTANCED on HALTI2, checked); other scenes
+draw instances with a per-instance colour, on HALTI2 some 4 KiB or more apart (an instance per draw, divisors 1 to 3, checked).
+Some indexed draws start behind indices out of range (a first index above 0). Some scenes clear a second time
 inside a scissor with the write masks, which the driver draws as a quad where the RS cannot. Textured scenes draw a quad whose texture coordinates give a chosen LOD (away from
 the level switches at 0 and ½), sampled with TEX, TXB, TXL, TXP or TXD (the quad's derivatives by ½, 1 or 2) in the
 fragment shader or TEX/TXL/TXD in the vertex shader, TXF (texels 2^-k a pixel apart, coordinates off the integers
@@ -329,9 +336,12 @@ target resolved through its tile status.
 cmdstream.xml) and Mesa's documented use of the states, not from the driver. Masked fields (the `*_MASK` bits of the
 PA and PE states) keep their old value. A draw goes through:
 
-- FE: DRAW_PRIMITIVES and DRAW_INDEXED_PRIMITIVES (start, primitive count, index offset added to each index), 8/16/32-bit
-  indices with primitive restart; vertex elements from FE_VERTEX_ELEMENT_CONFIG (byte, short, int, their unsigned
-  forms, normalized or not, float, half), streams at 0x064c (one stream), 0x0680 (several) or 0x14600 (HALTI2).
+- FE: DRAW_PRIMITIVES and DRAW_INDEXED_PRIMITIVES (start, primitive count, index offset added to each index),
+  DRAW_INSTANCED on HALTI2 (vertex and instance counts of 24 bits, the first vertex or the index bias; the header's
+  other bits are errors), 8/16/32-bit indices with primitive restart; streams with a NFE_VERTEX_STREAMS_VERTEX_DIVISOR
+  fetch element instance / divisor, the vertices shaded again for each instance; vertex elements from FE_VERTEX_ELEMENT_CONFIG (byte, short, int, their unsigned
+  forms, normalized or not, float, half), streams at 0x064c (one stream), 0x0680 (several) or 0x14600 (HALTI2);
+  stream control bits beyond the stride field, and the old streams' divisor, are errors.
   A stretch of NONCONSECUTIVE-terminated elements must lie within its END bytes.
 - VS on `gc_sim.h`, four vertices a run; code at 0x4000, or 0xc000 with VS_RANGE on cores with more than 256
   instructions (NEWRANGE on instruction cache cores); uniforms at 0x5000, or 0x30000 from VS_UNIFORM_BASE (HALTI1).
@@ -365,7 +375,7 @@ PA and PE states) keep their old value. A draw goes through:
   the core lacks.
 
 Not modelled (the model reports an error): fill modes other than solid, W depth, dithering,
-vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, instanced draws; the 1D texture type, arrays of
+vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, FE_HALTI5_ID_CONFIG; the 1D texture type, arrays of
 the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer filtering, ASTC and TS.
 
 ## Unverified on hardware
@@ -408,7 +418,10 @@ the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer f
   - the cache flush and RA→PE stall ahead of every draw (may be more than needed);
   - draws without any fetched vertex input fetch one float of a dummy buffer with stride 0 into t0, as Mesa does;
   - the vertex id comes from a stream of the vertex indices as floats, which the FE fetches at index + base vertex
-    like an attribute (the FE_HALTI5_ID_CONFIG vertex id needs HALTI5);
+    like an attribute, the instance id from a stream with divisor 1 (the FE_HALTI5_ID_CONFIG ids need HALTI5);
+  - DRAW_INSTANCED: the divisor's element instance / divisor counted from 0 in each command, the indexed form reading
+    from FE_INDEX_STREAM_BASE_ADDR with the bias added, restarts within the vertex count; DRAW_PRIMITIVES and
+    DRAW_INDEXED_PRIMITIVES reading the indices of whole primitives;
   - textures: the per-level layout (each level padded to its own HALIGN), the 64-byte level alignment, the meaning of
     HALIGN sixteen and of LOG_SIZE, sampling colour targets in place, enabling the LOD bias without mipmaps;
   - layered textures: the images of a level one image size (padded width × height padded to 4 or 64 × bytes) apart,
@@ -427,7 +440,8 @@ the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer f
   - the PE taking the depth from t0.z after the shader (Mesa's placement of the depth output; the model takes it when
     the shader changed t0.z); points and lines facing either way (the driver gives both stencil faces the front state);
   - POINTCOORD over a point grown by 2 for smooth points, its derivative 1 / size.
-  - instances: uniform and stream base writes between draws taking effect for the next draw only, streams of stride 0.
+  - instances drawn one by one: stream base writes between draws taking effect for the next draw only, streams of
+    stride 0.
 - Not implemented:
   - the BLT engine (GC7000 copies and clears; these cores have no RS and are not attached yet);
   - the PPU flop reset of some cores;

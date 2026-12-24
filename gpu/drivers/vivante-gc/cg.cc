@@ -156,17 +156,11 @@ bool Cg::layout() {
             continue;
         }
         if (fs && io.sem == sh::Sem::kFrontFace) continue;
-        // The vertex id comes as a float from a stream of the vertex indices (draw.cc), converted in the prologue
-        // Vertex and instance id are integers, which the cores have from HALTI2 (Mesa etnaviv_screen.c:189)
-        if (!fs && io.sem == sh::Sem::kVertexId) {
-            if (!_l.ints()) return fail("vertex id before HALTI2 (integers)");
+        // Vertex and instance id come as floats from streams of the indices (draw.cc), converted in the prologue;
+        // they are integers, which the cores have from HALTI2 (Mesa etnaviv_screen.c:189)
+        if (!fs && (io.sem == sh::Sem::kVertexId || io.sem == sh::Sem::kInstanceId)) {
+            if (!_l.ints()) return fail(io.sem == sh::Sem::kVertexId ? "vertex id before HALTI2 (integers)" : "instance id before HALTI2 (integers)");
             _s.in_reg[i] = static_cast<uint8_t>(regs++);
-            continue;
-        }
-        // The instance id is a uniform input, which the driver writes before the draw of each instance
-        if (!fs && io.sem == sh::Sem::kInstanceId) {
-            if (!_l.ints()) return fail("instance id before HALTI2 (integers)");
-            _s.in_reg[i] = Shader::kNoReg;
             continue;
         }
         if (io.sem == sh::Sem::kVertexId || io.sem == sh::Sem::kInstanceId || io.sem == sh::Sem::kFrontFace ||
@@ -959,10 +953,10 @@ const char* Cg::run() {
     return nullptr;
 }
 
-// Input fixups: the vertex id to an integer, the front face to a boolean, two-sided colour
+// Input fixups: vertex and instance id to integers, the front face to a boolean, two-sided colour
 void Cg::prologue() {
     for (uint32_t i = 0; i < _m.inputs.size(); ++i)
-        if (_m.stage == sh::Stage::kVertex && _m.inputs[i].sem == sh::Sem::kVertexId)
+        if (_m.stage == sh::Stage::kVertex && (_m.inputs[i].sem == sh::Sem::kVertexId || _m.inputs[i].sem == sh::Sem::kInstanceId))
             emit(alu(Opc::kF2i, Type::kS32, isa::temp_dst(_s.in_reg[i], 0x1), isa::temp(_s.in_reg[i]), {}, {}));
     if (_m.stage != sh::Stage::kFragment) return;
     // Internal register 0 holds 1.0 on clockwise faces, 0.0 on the others
