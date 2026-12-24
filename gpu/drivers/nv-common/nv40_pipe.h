@@ -220,6 +220,7 @@ struct DrawPlan {
     uint32_t color_mask = 0, mrt_mask = 0;
     uint32_t shade = kGlSmooth;
     uint32_t point_sprite = 0; // POINT_SPRITE: enable, the texcoord the point coordinate replaces
+    bool points = false;       // points, or polygons in mode point
     bool stencil = false, empty = false;
     UnitPlan units[16];
     uint32_t nunits = 0, units_mask = 0;
@@ -353,11 +354,15 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
                                     abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth;
     if (rs.flags & kRsRefused) return refuse(why, "draw: raster mode");
     if ((rs.flags & abi::kPipeRsTwoSide) && !c40) return refuse(why, "draw: two-sided colours");
+    const bool polys = dr.prim >= abi::PipePrim::kTriangles;
+    const bool front_pts = polys && rs.poly_front == abi::PipePolyMode::kPoint, back_pts = polys && rs.poly_back == abi::PipePolyMode::kPoint;
+    p.points = dr.prim == abi::PipePrim::kPoints || front_pts || back_pts;
     // NV3x has no VP_RESULT_EN: how it picks the program's point size is not known (Mesa NV30 sets none)
-    if (!c40 && dr.prim == abi::PipePrim::kPoints && (rs.flags & abi::kPipeRsProgPointSize)) return refuse(why, "draw: program point size (NV30)");
+    if (!c40 && p.points && (rs.flags & abi::kPipeRsProgPointSize)) return refuse(why, "draw: program point size (NV30)");
     if (rs.clip_mask) return refuse(why, "draw: clip distances");
-    if (rs.poly_front != abi::PipePolyMode::kFill || rs.poly_back != abi::PipePolyMode::kFill) return refuse(why, "draw: polygon mode");
-    if ((rs.flags & abi::kPipeRsOffsetFill) && (rs.offset_factor != 0.0f || rs.offset_units != 0.0f)) return refuse(why, "draw: polygon offset");
+    if (rs.poly_front > abi::PipePolyMode::kPoint || rs.poly_back > abi::PipePolyMode::kPoint) return refuse(why, "draw: polygon mode");
+    if (rs.offset_clamp != 0.0f && (rs.flags & (abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint)))
+        return refuse(why, "draw: polygon offset clamp");
     if (st.ms.alpha_to_coverage || st.ms.alpha_to_one) return refuse(why, "draw: alpha to coverage");
     if (st.ds.bounds) return refuse(why, "draw: depth bounds");
     // targets: one colour format, the smallest size of them all
@@ -410,7 +415,13 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     const fp::Program& fpr = p.fv->prog;
     t.broadcast = all && key.targets == 1;
     // sprites: the point coordinate replaces its texcoord across each point (nv30_state_validate.c point coord)
-    if (dr.prim == abi::PipePrim::kPoints && fpr.pcoord != fp::kNoTexcoord) p.point_sprite = kPointSpriteEnable | 1u << (8 + fpr.pcoord);
+    if (p.points && fpr.pcoord != fp::kNoTexcoord) {
+        // POINT_SPRITE applies to every primitive: polygons as points only when filled faces cannot appear (UNVERIFIED)
+        const bool filled = dr.prim >= abi::PipePrim::kTriangles &&
+                            (rs.poly_front != abi::PipePolyMode::kPoint || rs.poly_back != abi::PipePolyMode::kPoint);
+        if (filled) return refuse(why, "draw: point coordinate with mixed polygon modes");
+        p.point_sprite = kPointSpriteEnable | 1u << (8 + fpr.pcoord);
+    }
     // targets the program writes no colour to keep their pixels
     const uint32_t written = t.broadcast ? (1u << st.ncolor) - 1u : fpr.colors;
     if (!c40 && st.ncolor > 1 && (written & 3) != 3) return refuse(why, "draw: target without a colour (NV30)");
@@ -630,14 +641,18 @@ template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan&
         add(d, m + 20, gl_stencil_op(s.fail)), add(d, m + 24, gl_stencil_op(s.zfail)), add(d, m + 28, gl_stencil_op(s.zpass));
     }
     const bool z = p.t.has_zeta;
-    add(d, kPolygonOffsetPointEnable, 0), add(d, kPolygonOffsetLineEnable, 0), add(d, kPolygonOffsetFillEnable, 0);
+    const P::Raster& rs = st.rs;
+    // polygon offset: Mesa nv30_state.c sends twice the GL units
+    add(d, kPolygonOffsetPointEnable, (rs.flags & abi::kPipeRsOffsetPoint) != 0);
+    add(d, kPolygonOffsetLineEnable, (rs.flags & abi::kPipeRsOffsetLine) != 0);
+    add(d, kPolygonOffsetFillEnable, (rs.flags & abi::kPipeRsOffsetFill) != 0);
+    add(d, kPolygonOffsetFactor, fbits(rs.offset_factor)), add(d, kPolygonOffsetUnits, fbits(rs.offset_units * 2.0f));
     // depth writes without the test: a test that always passes
     add(d, kDepthFunc, z && !ds.depth_test ? kGlNever + 7 : gl_compare(ds.depth_func));
     add(d, kDepthWriteEnable, z && ds.depth_write ? 1u : 0u);
     add(d, kDepthTestEnable, z && (ds.depth_test || ds.depth_write) ? 1u : 0u);
     add(d, kVpClipPlanesEnable, 0);
-    add(d, kPolygonModeFront, 0x1b02), add(d, kPolygonModeBack, 0x1b02); // GL_FILL
-    const P::Raster& rs = st.rs;
+    add(d, kPolygonModeFront, kGlFill - static_cast<uint32_t>(rs.poly_front)), add(d, kPolygonModeBack, kGlFill - static_cast<uint32_t>(rs.poly_back));
     add(d, kCullFace, rs.cull == abi::PipeCull::kFront ? kGlFront : rs.cull == abi::PipeCull::kBack ? kGlBack : kGlFrontAndBack);
     add(d, kFrontFace, rs.flags & abi::kPipeRsFrontCcw ? kGlCcw : kGlCw);
     add(d, kCullFaceEnable, rs.cull != abi::PipeCull::kNone ? 1u : 0u);

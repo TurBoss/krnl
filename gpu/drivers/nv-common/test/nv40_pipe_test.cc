@@ -444,7 +444,7 @@ void compare(const Scene& sc, const char* what, uint32_t allowed = 0, double tol
                 if (std::memcmp(r, &g_ref[s.mem.vram], fi.bytes)) ++changed;
                 ++g_pixels;
                 if (same) continue;
-                if (++bad > allowed && shown++ < 4) {
+                if (++bad > allowed && shown++ < (std::getenv("NV3D_SHOW") ? 200u : 4u)) {
                     std::string cs, rs;
                     for (uint32_t k = 0; k < comps; ++k) {
                         double tol;
@@ -813,6 +813,73 @@ void case_points_lines() {
     }
 }
 
+// Polygon offset of filled, line and point faces over coplanar copies; polygon modes on triangles, quads and polygons
+// (no diagonals), both faces, flat shading; hidden lines. Allowances: the corner grid (case_points_lines) moves a whole
+// near-axis edge, plus depth ties where planes cross; maxima over 10 seeds x 80 rounds of the full run, plus one.
+void case_polygon(PipeFmt zfmt) {
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, zfmt == PipeFmt::kZ16Unorm ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm); // Z16 needs 16-bit colour
+    Zs z = depth_target(zfmt, sc.w, sc.h);
+    sc.zs = &z;
+    std::vector<float> pos;
+    float cx = 0, cy = 0, r = 0, pz = 0, px = 0, py = 0;
+    for (uint32_t i = 0; i < 48; ++i) { // groups of 8 on a circle in order, each on its own plane: convex planar quads, polygons
+        if (i % 8 == 0)
+            cx = frand(-0.5f, 0.5f), cy = frand(-0.5f, 0.5f), r = frand(0.3f, 0.6f), pz = frand(-0.4f, 0.4f), px = frand(-0.4f, 0.4f),
+            py = frand(-0.4f, 0.4f);
+        const float a = float(i % 8) * 0.785f + frand(0, 0.5f);
+        float x = cx + r * std::cos(a), y = cy + r * std::sin(a);
+        if (i / 8 == 4) // the quad strip zigzags, edges off the axes: a grid tie would move a whole edge
+            x = cx + float(i % 8 / 2) * 0.2f - 0.3f + frand(-0.04f, 0.04f), y = cy + (i & 1 ? r : -r) + frand(-0.04f, 0.04f);
+        pos.insert(pos.end(), {x, y, pz + px * (x - cx) + py * (y - cy), 1.0f});
+    }
+    std::vector<uint32_t> col[3];
+    for (auto& c : col)
+        for (uint32_t i = 0; i < 48; ++i) c.push_back(rnd() | 0xff000000u);
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col[0], 1), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    P::DepthStencil& ds = sc.st.ds;
+    P::Raster& rs = sc.st.rs;
+    ds.depth_test = ds.depth_write = true, ds.depth_func = abi::PipeCompare::kLess;
+    rs.cull = abi::PipeCull::kNone;
+    sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0, 0, 0, 1}, 1.0f);
+    sc.draw(PipePrim::kTriangles, 15);
+    sc.vbuf(1, buf(col[1], 1), 4); // towards the viewer: the copy wins
+    rs.flags |= abi::kPipeRsOffsetFill, rs.offset_factor = -1.0f, rs.offset_units = -2.0f;
+    sc.draw(PipePrim::kTriangles, 15);
+    sc.vbuf(1, buf(col[2], 1), 4); // away: it loses
+    rs.offset_factor = 1.5f, rs.offset_units = 4.0f;
+    sc.draw(PipePrim::kTriangles, 15);
+    compare(sc, "polygon offset", 3);
+    // polygon modes, line and point faces offset towards the viewer over the filled copies
+    sc.vbuf(1, buf(col[1], 1), 4);
+    rs.flags = abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint, rs.offset_factor = -1.0f, rs.offset_units = -2.0f;
+    rs.poly_front = abi::PipePolyMode::kLine, rs.poly_back = abi::PipePolyMode::kPoint;
+    rs.line_width = float(1 + rnd() % 3), rs.point_size = float(2 + rnd() % 3);
+    sc.draw(PipePrim::kTriangles, 15);
+    sc.draw(PipePrim::kQuads, 8, 16);
+    sc.draw(PipePrim::kPolygon, 6, 24);
+    rs.flags |= abi::kPipeRsFlatShade;
+    rs.poly_front = abi::PipePolyMode::kPoint, rs.poly_back = abi::PipePolyMode::kLine;
+    sc.draw(PipePrim::kQuadStrip, 8, 32);
+    sc.draw(PipePrim::kTriangleFan, 6, 40);
+    compare(sc, "polygon modes", 27);
+    // hidden lines: the filled faces pushed back, the edges of the same faces on top
+    rs.flags = abi::kPipeRsOffsetFill, rs.offset_factor = 1.0f, rs.offset_units = 1.0f, rs.line_width = 1.0f;
+    rs.poly_front = rs.poly_back = abi::PipePolyMode::kFill;
+    sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0, 0, 0, 1}, 1.0f);
+    sc.vbuf(1, buf(col[0], 1), 4);
+    sc.draw(PipePrim::kQuads, 16, 16);
+    rs.flags = 0, rs.poly_front = rs.poly_back = abi::PipePolyMode::kLine;
+    ds.depth_func = abi::PipeCompare::kLessEqual;
+    sc.vbuf(1, buf(col[2], 1), 4);
+    sc.draw(PipePrim::kQuads, 16, 16);
+    compare(sc, zfmt == PipeFmt::kZ16Unorm ? "hidden lines Z16" : "hidden lines", 21);
+}
+
 void run_device(const DevCfg& c, uint32_t seed) {
     g_where = std::string(c.name) + " seed " + std::to_string(seed);
     g_rng = seed;
@@ -836,6 +903,8 @@ void run_device(const DevCfg& c, uint32_t seed) {
     run("mrt", case_mrt);
     run("misc", case_misc);
     run("points and lines", case_points_lines);
+    run("polygon", [] { case_polygon(PipeFmt::kZ24UnormS8Uint); });
+    run("polygon Z16", [] { case_polygon(PipeFmt::kZ16Unorm); });
 }
 
 } // namespace

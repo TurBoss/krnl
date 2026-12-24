@@ -108,6 +108,8 @@ private:
     uint32_t prim_ = 0;
     enum Kind { kTri, kPoint, kLine } kind_ = kTri; // of the primitive being rastered
     float pt_x_ = 0, pt_y_ = 0, pt_size_ = 1;     // point centre and size, for the sprite coordinates
+    bool face_front_ = true;                      // facing of the edges and points of an unfilled polygon
+    float offset_ = 0;                            // polygon offset of the primitive being rastered
     bool in_prim_ = false;
 
     static float fl(uint32_t u) {
@@ -523,16 +525,18 @@ private:
         ++draws;
         fp_off_ = ~0u;
         const uint32_t p = prim_;
-        if (st_[n::kPolygonOffsetFillEnable / 4] || st_[n::kPolygonOffsetLineEnable / 4] || st_[n::kPolygonOffsetPointEnable / 4])
-            return fail("polygon offset is not modelled");
         if (st_[n::kLineSmoothEnable / 4]) return fail("smooth lines are not modelled");
-        if (st_[n::kPolygonModeFront / 4] && st_[n::kPolygonModeFront / 4] != 0x1b02) return fail("polygon mode");
+        for (const uint32_t m : {st_[n::kPolygonModeFront / 4], st_[n::kPolygonModeBack / 4]})
+            if (m && (m < n::kGlPoint || m > n::kGlFill)) return fail("polygon mode");
         std::vector<Vtx> vs(batch_.size());
         for (size_t i = 0; i < batch_.size(); ++i)
             if (!fetch(index_of(batch_[i]), vs[i])) return false;
         const uint32_t nv = uint32_t(vs.size());
         const bool first = st_[n::kFlatshadeFirst / 4];
-        auto tri = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t provoke) { return triangle(vs[a], vs[b], vs[c], vs[provoke]); };
+        // edges: bit k for the boundary edge from vertex k to k + 1, drawn in polygon mode line
+        auto tri = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t provoke, uint32_t edges = 7) {
+            return triangle(vs[a], vs[b], vs[c], vs[provoke], edges);
+        };
         auto line = [&](uint32_t a, uint32_t b) { return segment(vs[a], vs[b], vs[first ? a : b]); };
         switch (p) {
         case n::kPrimPoints:
@@ -558,15 +562,16 @@ private:
             break;
         case n::kPrimTriangleFan: case n::kPrimPolygon:
             for (uint32_t i = 1; i + 1 < nv; ++i)
-                if (!tri(0, i, i + 1, p == n::kPrimPolygon ? 0 : first ? i : i + 1)) return false;
+                if (!(p == n::kPrimPolygon ? tri(0, i, i + 1, 0, (i == 1 ? 1u : 0u) | 2u | (i + 2 == nv ? 4u : 0u))
+                                           : tri(0, i, i + 1, first ? i : i + 1))) return false;
             break;
         case n::kPrimQuads:
             for (uint32_t i = 0; i + 3 < nv; i += 4)
-                if (!tri(i, i + 1, i + 3, first ? i : i + 3) || !tri(i + 1, i + 2, i + 3, first ? i : i + 3)) return false;
+                if (!tri(i, i + 1, i + 3, first ? i : i + 3, 5) || !tri(i + 1, i + 2, i + 3, first ? i : i + 3, 3)) return false;
             break;
         case n::kPrimQuadStrip:
             for (uint32_t i = 0; i + 3 < nv; i += 2)
-                if (!tri(i, i + 1, i + 2, first ? i : i + 3) || !tri(i + 1, i + 3, i + 2, first ? i : i + 3)) return false;
+                if (!tri(i, i + 1, i + 2, first ? i : i + 3, 5) || !tri(i + 1, i + 3, i + 2, first ? i : i + 3, 3)) return false;
             break;
         default: break;
         }
@@ -586,13 +591,13 @@ private:
 
     // Aliased points: a square of the point size around the centre, dropped when the centre is clipped (GL); the size
     // from the vertex program with RESULT_EN bit 5, else POINT_SIZE (UNVERIFIED)
-    bool point(const Vtx& v) {
+    bool point(const Vtx& v, const Vtx* provoke = nullptr) {
         const float w = v.clip[3];
         for (int k = 0; k < 3; ++k)
             if (!(v.clip[k] >= -w && v.clip[k] <= w)) return true;
         const float size = st_[n::kVpResultEn / 4] & n::kResultEnPointSize ? v.out[6][0] : fl(st_[n::kPointSize / 4]);
         if (!(size > 0)) return true;
-        Win c = window(v, v);
+        Win c = window(v, provoke ? *provoke : v);
         const float h = size * 0.5f;
         Win q[4] = {c, c, c, c};
         q[0].x -= h, q[0].y -= h, q[1].x += h, q[1].y -= h, q[2].x += h, q[2].y += h, q[3].x -= h, q[3].y += h;
@@ -639,10 +644,11 @@ private:
     }
 
     // Sutherland-Hodgman against -w <= x, y, z <= w (z from 0 with DEPTH_CONTROL's clamp bits off: D3D range)
-    bool triangle(const Vtx& a, const Vtx& b, const Vtx& c, const Vtx& provoke) {
+    bool triangle(const Vtx& a, const Vtx& b, const Vtx& c, const Vtx& provoke, uint32_t edges) {
         std::vector<Vtx> poly{a, b, c}, next;
+        std::vector<bool> edge{(edges & 1) != 0, (edges & 2) != 0, (edges & 4) != 0}, next_edge; // a new edge on a plane is none
         for (int plane = 0; plane < 6; ++plane) {
-            next.clear();
+            next.clear(), next_edge.clear();
             auto dist = [&](const Vtx& v) {
                 const int ax = plane / 2;
                 return plane & 1 ? v.clip[3] - v.clip[ax] : v.clip[3] + v.clip[ax];
@@ -651,17 +657,17 @@ private:
                 const Vtx& p = poly[i];
                 const Vtx& q = poly[(i + 1) % poly.size()];
                 const float dp = dist(p), dq = dist(q);
-                if (dp >= 0) next.push_back(p);
+                if (dp >= 0) next.push_back(p), next_edge.push_back(edge[i]);
                 if ((dp >= 0) != (dq >= 0)) {
                     const float t = dp / (dp - dq);
                     Vtx r;
                     for (int k = 0; k < 4; ++k) r.clip[k] = p.clip[k] + t * (q.clip[k] - p.clip[k]);
                     for (int e = 0; e < 23; ++e)
                         for (int k = 0; k < 4; ++k) r.out[e][k] = p.out[e][k] + t * (q.out[e][k] - p.out[e][k]);
-                    next.push_back(r);
+                    next.push_back(r), next_edge.push_back(dp < 0 && edge[i]);
                 }
             }
-            poly.swap(next);
+            poly.swap(next), edge.swap(next_edge);
             if (poly.size() < 3) return true;
         }
         std::vector<Win> w(poly.size());
@@ -676,9 +682,52 @@ private:
             for (int e = 0; e < 23; ++e)
                 for (int k = 0; k < 4; ++k) w[i].v[e][k] = poly[i].out[e][k] * iw, w[i].flat[e][k] = provoke.out[e][k];
         }
-        for (size_t i = 1; i + 1 < w.size(); ++i)
-            if (!raster(w[0], w[i], w[i + 1])) return false;
-        return true;
+        // facing, culling, the polygon mode and offset of the face (GL 4.6 sections 14.6.1, 14.6.4, 14.6.5)
+        float area = 0;
+        size_t big = 1;
+        float big_area = 0;
+        for (size_t i = 0; i < w.size(); ++i) area += w[i].x * w[(i + 1) % w.size()].y - w[(i + 1) % w.size()].x * w[i].y;
+        for (size_t i = 1; i + 1 < w.size(); ++i) {
+            const float t = (w[i].x - w[0].x) * (w[i + 1].y - w[0].y) - (w[i].y - w[0].y) * (w[i + 1].x - w[0].x);
+            if (std::fabs(t) > std::fabs(big_area)) big_area = t, big = i;
+        }
+        if (area == 0 || big_area == 0) return true;
+        const bool front = (st_[n::kFrontFace / 4] == n::kGlCw) ? area > 0 : area < 0; // rows go down
+        if (st_[n::kCullFaceEnable / 4]) {
+            const uint32_t cf = st_[n::kCullFace / 4];
+            if (cf == n::kGlFrontAndBack || (cf == n::kGlFront && front) || (cf == n::kGlBack && !front)) return true;
+        }
+        const uint32_t set = st_[(front ? n::kPolygonModeFront : n::kPolygonModeBack) / 4], mode = set ? set : n::kGlFill;
+        const uint32_t en = mode == n::kGlFill ? n::kPolygonOffsetFillEnable : mode == n::kGlLine ? n::kPolygonOffsetLineEnable
+                                                                                                  : n::kPolygonOffsetPointEnable;
+        offset_ = st_[en / 4] ? depth_offset(w[0], w[big], w[big + 1], big_area) : 0.0f;
+        bool ok = true;
+        if (mode == n::kGlFill) {
+            for (size_t i = 1; ok && i + 1 < w.size(); ++i) ok = raster(w[0], w[i], w[i + 1]);
+        } else {
+            face_front_ = front;
+            if (mode == n::kGlLine) {
+                for (size_t i = 0; ok && i < poly.size(); ++i)
+                    if (edge[i]) ok = segment(poly[i], poly[(i + 1) % poly.size()], provoke);
+            } else {
+                const Vtx* v[3] = {&a, &b, &c};
+                for (int i = 0; ok && i < 3; ++i)
+                    if (edges >> i & 1) ok = point(*v[i], &provoke);
+            }
+            face_front_ = true;
+        }
+        offset_ = 0;
+        return ok;
+    }
+
+    // factor x the largest depth slope in x or y plus units of the depth buffer's resolution; units in 2^-bits
+    // (Mesa nv30_state.c sends twice the GL units, UNVERIFIED), no clamp
+    float depth_offset(const Win& a, const Win& b, const Win& c, float area) {
+        const float ax = b.x - a.x, ay = b.y - a.y, bx = c.x - a.x, by = c.y - a.y, z1 = b.z - a.z, z2 = c.z - a.z;
+        const float m = std::fmax(std::fabs((z1 * by - z2 * ay) / area), std::fabs((z2 * ax - z1 * bx) / area));
+        Target z;
+        const bool z16 = zeta(z) && z.on && z.bpp == 2;
+        return fl(st_[n::kPolygonOffsetFactor / 4]) * m + fl(st_[n::kPolygonOffsetUnits / 4]) * std::ldexp(1.0f, z16 ? -16 : -24);
     }
 
     // Input register of the fragment program from the result registers of the vertex program
@@ -703,7 +752,7 @@ private:
         if (area == 0.0f) return true;
         // the surface's rows go down: a counter-clockwise triangle on screen has a negative area here
         const bool ccw = area < 0;
-        const bool front = kind_ != kTri || ((st_[n::kFrontFace / 4] == n::kGlCw) ? !ccw : ccw); // points and lines face front
+        const bool front = kind_ != kTri ? face_front_ : ((st_[n::kFrontFace / 4] == n::kGlCw) ? !ccw : ccw);
         if (kind_ == kTri && st_[n::kCullFaceEnable / 4]) {
             const uint32_t cf = st_[n::kCullFace / 4];
             if (cf == n::kGlFrontAndBack || (cf == n::kGlFront && front) || (cf == n::kGlBack && !front)) return true;
@@ -752,7 +801,7 @@ private:
         for (int l = 0; l < 4; ++l) {
             const float* br = bary[l];
             const float iw = br[0] * a.w + br[1] * b.w + br[2] * c.w;
-            z[l] = br[0] * a.z + br[1] * b.z + br[2] * c.z;
+            z[l] = br[0] * a.z + br[1] * b.z + br[2] * c.z + offset_;
             const float px = float(qx + (l & 1)), py = float(qy + (l >> 1));
             const bool integer = conv & 0x10000;
             q.in[0][l][0] = px + (integer ? 0.0f : 0.5f);

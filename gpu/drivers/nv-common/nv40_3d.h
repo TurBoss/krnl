@@ -96,6 +96,7 @@ constexpr uint32_t kClearRgba = 0xf0;
 // GL enum values of the state methods (compare, blend, stencil, faces)
 constexpr uint32_t kGlNever = 0x200; // + PipeCompare order: never, less, equal, lequal, greater, notequal, gequal, always
 constexpr uint32_t kGlFront = 0x404, kGlBack = 0x405, kGlFrontAndBack = 0x408, kGlCw = 0x900, kGlCcw = 0x901;
+constexpr uint32_t kGlPoint = 0x1b00, kGlLine = 0x1b01, kGlFill = 0x1b02; // POLYGON_MODE
 constexpr uint32_t kGlFlat = 0x1d00, kGlSmooth = 0x1d01;
 
 // TEX_FORMAT (NV40)
