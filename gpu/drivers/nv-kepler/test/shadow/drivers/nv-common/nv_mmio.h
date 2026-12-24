@@ -24,6 +24,8 @@ public:
 
     [[nodiscard]] uint32_t rd(uint32_t reg) const { return sim_rd(reg); }
     void wr(uint32_t reg, uint32_t v) const { sim_wr(reg, v); }
+    [[nodiscard]] uint8_t rd8(uint32_t reg) const { return reinterpret_cast<volatile uint8_t*>(base())[reg]; }
+    void wr8(uint32_t reg, uint8_t v) const { reinterpret_cast<volatile uint8_t*>(base())[reg] = v; }
     uint32_t mask(uint32_t reg, uint32_t clr, uint32_t set) const {
         const uint32_t old = rd(reg);
         wr(reg, (old & ~clr) | set);

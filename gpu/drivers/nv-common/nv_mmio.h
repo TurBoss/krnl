@@ -21,6 +21,9 @@ public:
 
     [[nodiscard]] uint32_t rd(uint32_t reg) const { return abi::le32_to_cpu(base_[reg >> 2]); }
     void wr(uint32_t reg, uint32_t v) const { base_[reg >> 2] = abi::cpu_to_le32(v); }
+    // byte registers: the legacy VGA ports
+    [[nodiscard]] uint8_t rd8(uint32_t reg) const { return reinterpret_cast<volatile uint8_t*>(base_)[reg]; }
+    void wr8(uint32_t reg, uint8_t v) const { reinterpret_cast<volatile uint8_t*>(base_)[reg] = v; }
     uint32_t mask(uint32_t reg, uint32_t clr, uint32_t set) const {
         const uint32_t old = rd(reg);
         wr(reg, (old & ~clr) | set);

@@ -1,4 +1,4 @@
-// NVIDIA Tesla/Fermi VBIOS: image shadowing, BIT, DCB 4.x, CCB, connector, GPIO and output device tables
+// NVIDIA NV30 to Fermi VBIOS: image shadowing, BIT, DCB 2.x to 4.x, CCB, connector, GPIO and output device tables
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -41,9 +41,10 @@ struct DcbOutput {
 };
 bool dcb_parse(const Bios& b, gpu::Vec<DcbOutput>& out);
 
-inline constexpr uint8_t kCcbUnused = 0xff, kCcbNvioBit = 0x05, kCcbNvioAux = 0x06, kCcbPmgr = 0x80;
+inline constexpr uint8_t kCcbUnused = 0xff, kCcbNv04Bit = 0x00, kCcbNv4eBit = 0x04, kCcbNvioBit = 0x05, kCcbNvioAux = 0x06, kCcbPmgr = 0x80;
+// NV04_BIT: drive and sense are VGA CRTC indices; NV4E_BIT: drive is the register 0x600800 + drive
 struct CcbEntry {
-    uint8_t type = kCcbUnused, drive = kCcbUnused, share = kCcbUnused, auxch = kCcbUnused;
+    uint8_t type = kCcbUnused, drive = kCcbUnused, share = kCcbUnused, auxch = kCcbUnused, sense = kCcbUnused;
 };
 bool ccb_entry(const Bios& b, uint8_t idx, CcbEntry& e);
 uint8_t ccb_default(const Bios& b, bool secondary); // CCB index of the primary/secondary bus

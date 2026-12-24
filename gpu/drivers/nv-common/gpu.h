@@ -32,8 +32,8 @@ struct PllLimits;
 struct Disp;
 struct DispGf119;
 
-// PLL limit table versions 0x20/0x21 address PLLs through a per-chipset register map (nouveau bios/pll.c).
-enum class PllMap : uint8_t { kNone, kNv50, kG84 };
+// PLL limit table versions 0x10-0x21 address PLLs through a per-chipset register map (nouveau bios/pll.c).
+enum class PllMap : uint8_t { kNone, kNv04, kNv40, kNv50, kG84 };
 
 // Per-generation hooks for the code shared between the Tesla and Fermi drivers.
 struct ChipOps {
@@ -46,6 +46,7 @@ struct ChipOps {
     bool (*pll_prog)(Gpu& g, const Bios& b, const PllLimits& l, uint32_t khz);
     // VBIOS script register filter (devinit mmio): returns ~0u to skip an access.
     uint32_t (*init_mmio)(Gpu& g, uint32_t reg);
+    bool pre_nv50 = false; // NV30 to NV4x: VGA ports per head (nvkm_rdport), PROM through the PCI mirror, no PRAMIN VBIOS
 };
 
 struct Gpu {

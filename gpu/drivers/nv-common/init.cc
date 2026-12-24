@@ -1,4 +1,4 @@
-// NVIDIA Tesla/Fermi VBIOS init script interpreter, devinit POST and GPIO reset
+// NVIDIA NV30 to Fermi VBIOS init script interpreter, devinit POST and GPIO reset
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -66,21 +66,32 @@ private:
         return m_.mask(reg, clr, set);
     }
 
-    // ---- legacy VGA ports, byte-wide at 0x601000 on NV50+ (engine/disp/vga.c) ----
-    volatile uint8_t* port(uint16_t p) { return reinterpret_cast<volatile uint8_t*>(m_.base()) + 0x601000 + p; }
-    uint8_t rdport(uint16_t p) { return on() ? *port(p) : 0; }
+    // ---- legacy VGA ports, byte-wide at 0x601000 on NV50+; before per head in PRMCIO and PRMVIO, NV4x with the
+    // sequencer and graphics registers of both heads (engine/disp/vga.c) ----
+    uint32_t port(uint16_t p) {
+        if (!g_.ops || !g_.ops->pre_nv50) return 0x601000u + p;
+        const uint32_t h = static_cast<uint32_t>(a_.head > 0 ? a_.head : 0);
+        if (p == 0x3c0 || p == 0x3c1 || p == 0x3c2 || p == 0x3da || p == 0x3d4 || p == 0x3d5) return 0x601000u + h * 0x2000 + p;
+        if (p == 0x3cc || p == 0x3c4 || p == 0x3c5 || p == 0x3ce || p == 0x3cf) return 0x0c0000u + (g_.chipset >= 0x40 ? h * 0x2000 : 0) + p;
+        return 0;
+    }
+    uint8_t rdport(uint16_t p) {
+        const uint32_t a = on() ? port(p) : 0;
+        return a ? m_.rd8(a) : 0;
+    }
     void wrport(uint16_t p, uint8_t v) {
-        if (on()) *port(p) = v;
+        if (const uint32_t a = on() ? port(p) : 0) m_.wr8(a, v);
     }
     uint8_t rdvgai(uint16_t p, uint8_t idx) {
         if (!on() || (p != 0x3c4 && p != 0x3ce && p != 0x3d4)) return 0;
-        *port(p) = idx;
-        return *port(static_cast<uint16_t>(p + 1));
+        m_.wr8(port(p), idx);
+        return m_.rd8(port(static_cast<uint16_t>(p + 1)));
     }
     void wrvgai(uint16_t p, uint8_t idx, uint8_t v) {
+        if (g_.ops && g_.ops->pre_nv50 && p == 0x3d4 && idx == 0x44) a_.head = 0; // CR44 exists on the first head only
         if (!on() || (p != 0x3c4 && p != 0x3ce && p != 0x3d4)) return;
-        *port(p) = idx;
-        *port(static_cast<uint16_t>(p + 1)) = v;
+        m_.wr8(port(p), idx);
+        m_.wr8(port(static_cast<uint16_t>(p + 1)), v);
     }
 
     // ---- I2C (init_i2c bus index mapping) ----
@@ -689,10 +700,9 @@ bool bios_init_run(Gpu& g, const Bios& b, uint16_t offset, const InitArgs& a) {
 }
 
 bool devinit_needed(const Gpu& g) {
-    volatile uint8_t* vga = reinterpret_cast<volatile uint8_t*>(g.mmio.base()) + 0x601000;
     auto crtc = [&](uint8_t idx) {
-        vga[0x3d4] = idx;
-        return vga[0x3d5];
+        g.mmio.wr8(0x6013d4, idx);
+        return g.mmio.rd8(0x6013d5);
     };
     return !crtc(0x00) && !crtc(0x1a);
 }

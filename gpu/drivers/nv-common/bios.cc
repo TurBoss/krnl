@@ -1,4 +1,4 @@
-// NVIDIA Tesla/Fermi VBIOS: shadowing, BIT/DCB/CCB/connector/GPIO, init, RAM config and output device tables
+// NVIDIA NV30 to Fermi VBIOS: shadowing, BIT/DCB/CCB/connector/GPIO, init, RAM config and output device tables
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -130,26 +130,30 @@ bool bit_entry(const Bios& b, uint8_t id, BitEntry& e) {
 bool bios_shadow(Gpu& g, Bios& b) {
     const Mmio& m = g.mmio;
     bool ok = false;
+    const bool pre = g.ops->pre_nv50;
     // PRAMIN: the VBIOS copy the display engine points at (nouveau shadowramin.c); GF100 checks 0x022500.
-    const uint32_t ptr = m.rd(0x619f04);
+    const uint32_t ptr = pre ? 0 : m.rd(0x619f04);
     if (!(g.ops->rom_disp_check && (m.rd(0x022500) & 1)) && (ptr & 8) && (ptr & 3) == 1) {
         uint64_t addr = static_cast<uint64_t>(ptr & 0xffffff00u) << 8;
         if (!addr) addr = (static_cast<uint64_t>(m.rd(0x001700)) << 16) + 0xf0000;
         if (addr + kRomWindow <= g.vram_size)
             ok = shadow_from(b, [&](uint32_t off) { return g.pramin.rd32(addr + off); }) && bios_parse(b);
     }
-    // PROM through BAR0 with the PCI ROM shadow disabled (nouveau shadowrom.c); IFR images are not handled.
-    if (!ok) {
-        const uint32_t cfg = m.mask(0x088050, 1, 0);
+    // PROM through BAR0 with the PCI ROM shadow disabled (nouveau shadowrom.c, pci/nv04.c, nv40.c); IFR images are
+    // not handled; NV4x IGPs have none.
+    const bool igp = pre && g.chipset >= 0x4c;
+    if (!ok && !igp) {
+        const uint32_t pci = pre && g.chipset < 0x40 ? 0x001850 : 0x088050;
+        const uint32_t cfg = m.mask(pci, 1, 0);
         if (m.rd(0x300000) != 0x4947564e)
             ok = shadow_from(b, [&](uint32_t off) { return m.rd(0x300000 + off); }) && bios_parse(b);
-        m.wr(0x088050, cfg);
+        m.wr(pci, cfg);
     }
     if (!ok) b.data.reset();
     return ok;
 }
 
-// ---- DCB 4.x ----
+// ---- DCB 2.x to 4.x ----
 
 namespace {
 
@@ -157,14 +161,29 @@ uint32_t dcb_table(const Bios& b, uint8_t& ver, uint8_t& hdr, uint8_t& cnt, uint
     const uint16_t dcb = b.rd16(0x36);
     if (!dcb) return 0;
     ver = b.rd8(dcb);
-    if (ver < 0x30 || ver >= 0x42 || b.rd32(dcb + 6) != 0x4edcbdcb) return 0;
-    hdr = b.rd8(dcb + 1), cnt = b.rd8(dcb + 2), len = b.rd8(dcb + 3);
-    return dcb;
+    if (ver >= 0x30 && ver < 0x42 && b.rd32(dcb + 6) == 0x4edcbdcb) {
+        hdr = b.rd8(dcb + 1), cnt = b.rd8(dcb + 2), len = b.rd8(dcb + 3);
+        return dcb;
+    }
+    if (ver >= 0x20 && ver < 0x30 && b.rd32(dcb + 4) == 0x4edcbdcb) {
+        const uint16_t i2c = b.rd16(dcb + 2);
+        if (i2c <= dcb) return 0;
+        hdr = 8, cnt = static_cast<uint8_t>((i2c - dcb) / 8 < 0xff ? (i2c - dcb) / 8 : 0xff), len = 8;
+        return dcb;
+    }
+    return 0;
 }
 
+// dcb_i2c_table(): DCB 2.x tables have no header, 16 entries of 4 bytes and the DCB version
 uint32_t ccb_table(const Bios& b, uint8_t& ver, uint8_t& hdr, uint8_t& cnt, uint8_t& len) {
     const uint32_t dcb = dcb_table(b, ver, hdr, cnt, len);
-    const uint16_t i2c = dcb ? b.rd16(dcb + 4) : 0;
+    if (!dcb) return 0;
+    if (ver < 0x30) {
+        const uint16_t i2c = b.rd16(dcb + 2);
+        hdr = 0, cnt = 16, len = 4;
+        return i2c;
+    }
+    const uint16_t i2c = b.rd16(dcb + 4);
     if (!i2c) return 0;
     ver = b.rd8(i2c), hdr = b.rd8(i2c + 1), cnt = b.rd8(i2c + 2), len = b.rd8(i2c + 3);
     return ver >= 0x30 && ver < 0x42 ? i2c : 0;
@@ -176,11 +195,12 @@ bool dcb_parse(const Bios& b, gpu::Vec<DcbOutput>& out) {
     out.clear();
     uint8_t ver = 0, hdr = 0, cnt = 0, len = 0;
     const uint32_t dcb = dcb_table(b, ver, hdr, cnt, len);
-    // nv50_disp_oneinit() only accepts DCB 4.x on this display class.
-    if (!dcb || (ver & 0xf0) != 0x40 || len < 8) return false;
+    if (!dcb || len < 8) return false;
+    const bool v4 = ver >= 0x40;
     for (uint32_t i = 0; i < cnt; ++i) {
         const uint32_t ent = dcb + hdr + i * len;
         const uint32_t conn = b.rd32(ent), conf = b.rd32(ent + 4);
+        if (!v4 && (conn == 0 || conn == ~0u)) break; // olddcb_outp_foreach
         DcbOutput o;
         o.index = static_cast<uint8_t>(i);
         o.or_mask = (conn >> 24) & 0xf;
@@ -191,7 +211,7 @@ bool dcb_parse(const Bios& b, gpu::Vec<DcbOutput>& out) {
         o.i2c_index = (conn >> 4) & 0xf;
         o.type = conn & 0xf;
         if (o.type == kDcbEol) break;
-        switch (o.type) {
+        switch (v4 ? o.type : kDcbUnused) {
         case kDcbAnalog: o.crt_maxfreq = (conf & 0xff) * 10000u; break;
         case kDcbTmds:
         case kDcbLvds:
@@ -208,7 +228,14 @@ bool dcb_parse(const Bios& b, gpu::Vec<DcbOutput>& out) {
             break;
         default: break;
         }
-        o.duallink = o.link == 3;
+        if (!v4) {
+            // parse_dcb20_entry(): dual link outputs have the next OR bit set as well
+            if (o.type == kDcbAnalog) o.crt_maxfreq = ver < 0x30 ? (conf & 0xffff) * 10u : (conf & 0xff) * 10000u;
+            if (o.type == kDcbLvds && ver >= 0x22) o.link = (conf >> 4) & 0x3;
+            o.duallink = o.or_mask && (o.or_mask & -o.or_mask) * 3u == o.or_mask;
+        } else {
+            o.duallink = o.link == 3;
+        }
         o.hasht = static_cast<uint16_t>(o.extdev << 8 | o.location << 4 | o.type);
         o.hashm = static_cast<uint16_t>(o.heads << 8 | o.link << 6 | o.or_mask);
         if (!out.push(o)) return false;
@@ -233,7 +260,14 @@ bool ccb_entry(const Bios& b, uint8_t idx, CcbEntry& e) {
         return true;
     }
     e.type = b.rd8(ent + 3);
+    if (ver < 0x30 && (e.type &= 7) == 7) e.type = kCcbUnused;
     switch (e.type) {
+    case kCcbNv04Bit:
+        e.drive = b.rd8(ent), e.sense = b.rd8(ent + 1);
+        break;
+    case kCcbNv4eBit:
+        e.drive = b.rd8(ent + 1);
+        break;
     case kCcbNvioBit:
         e.drive = b.rd8(ent) & 0x0f;
         if (b.rd8(ent + 1) & 1) e.share = b.rd8(ent + 1) >> 1;
@@ -243,7 +277,7 @@ bool ccb_entry(const Bios& b, uint8_t idx, CcbEntry& e) {
         if (b.rd8(ent + 1) & 1) e.share = e.auxch;
         break;
     default:
-        e.type = kCcbUnused; // pre-NV50 types do not occur with DCB 4.x
+        e.type = kCcbUnused;
         break;
     }
     return true;
@@ -252,7 +286,7 @@ bool ccb_entry(const Bios& b, uint8_t idx, CcbEntry& e) {
 uint8_t ccb_default(const Bios& b, bool secondary) {
     uint8_t ver = 0, hdr = 0, cnt = 0, len = 0;
     const uint32_t i2c = ccb_table(b, ver, hdr, cnt, len);
-    if (!i2c) return 2;
+    if (!i2c || ver < 0x30) return 2;
     const uint8_t v = b.rd8(i2c + 4);
     return secondary ? v >> 4 : v & 0x0f;
 }

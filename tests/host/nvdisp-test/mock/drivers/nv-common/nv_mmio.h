@@ -16,6 +16,9 @@ inline constexpr uint64_t kMsec = 1'000'000ull;
 uint32_t mock_rd(uint32_t reg);
 void mock_wr(uint32_t reg, uint32_t v);
 volatile uint32_t* mock_base();
+// Byte accesses (the VGA windows): a test with a model sets these, others read and write mock_base()
+inline uint8_t (*mock_rd8)(uint32_t reg) = nullptr;
+inline void (*mock_wr8)(uint32_t reg, uint8_t v) = nullptr;
 
 class Mmio {
 public:
@@ -48,6 +51,11 @@ public:
         return wait(timeout_ns, [&] { return (rd(reg) & m) == v; });
     }
     [[nodiscard]] volatile uint32_t* base() const { return mock_base(); }
+    [[nodiscard]] uint8_t rd8(uint32_t reg) const { return mock_rd8 ? mock_rd8(reg) : reinterpret_cast<volatile uint8_t*>(base())[reg]; }
+    void wr8(uint32_t reg, uint8_t v) const {
+        if (mock_wr8) mock_wr8(reg, v);
+        else reinterpret_cast<volatile uint8_t*>(base())[reg] = v;
+    }
 };
 
 class Pramin {

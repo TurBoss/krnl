@@ -1,4 +1,4 @@
-// NVIDIA Tesla/Fermi PLLs: VBIOS limits, NV04 two-stage and GT215 fractional coefficient search, programming
+// NVIDIA NV30 to Fermi PLLs: VBIOS limits, NV04 two-stage and GT215 fractional coefficient search, programming
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -36,6 +36,7 @@ bool pll_calc_gt215(const PllLimits& l, uint32_t khz, PllCoef& c);
 uint32_t pll_calc_nv04(const PllLimits& l, uint8_t bios_chip, uint8_t bios_major, uint32_t khz, PllCoef& c);
 
 // Per-generation PLL programming (devinit pll_set) for ChipOps::pll_prog.
+bool pll_prog_nv04(Gpu& g, const Bios& b, const PllLimits& l, uint32_t khz);
 bool pll_prog_nv50(Gpu& g, const Bios& b, const PllLimits& l, uint32_t khz);
 bool pll_prog_gt215(Gpu& g, const Bios& b, const PllLimits& l, uint32_t khz);
 bool pll_prog_gf100(Gpu& g, const Bios& b, const PllLimits& l, uint32_t khz);
