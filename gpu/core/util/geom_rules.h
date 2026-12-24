@@ -14,6 +14,10 @@ constexpr int32_t kSubBits = 8, kSub = 1 << kSubBits;
 constexpr float kSnapMax = 131072.0f; // window coordinates beyond the guard band, products of two below 2^53
 
 inline int32_t snap(float w) { return fmath::iround(fmath::clamp(w, -kSnapMax, kSnapMax) * kSub); }
+// On a card's grid of 2^-bits pixel (1 - 7) in steps of 1/256: rounded once from the float, not through 1/256
+inline int32_t snap(float w, uint32_t bits) {
+    return fmath::iround(fmath::clamp(w, -kSnapMax, kSnapMax) * static_cast<float>(1 << bits)) * (1 << (kSubBits - static_cast<int32_t>(bits)));
+}
 
 // Twice the signed area of the fan of n snapped vertices (y down: negative is counter-clockwise), bi the first vertex
 // of its triangle (0, bi, bi + 1) of the largest area
