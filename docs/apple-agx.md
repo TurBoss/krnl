@@ -168,6 +168,10 @@ geometry/tessellation/compute stages, logic ops on sRGB targets.
   back the stack (Mesa agx_scratch.c with the libagx helper), sized from `PassWords::scratch_vs/fs`.
 - Occlusion queries: the visibility buffer of `PassWords::oq_slots` slots in the render command, query objects
   recording their slot ranges from `pass_query_boundary()` and summing them after the pass.
+- Multisampling (caps keep `samples_bits` 0): the tile buffer already lays out samples, missing are the sample
+  mask of `st_tile` and `sample_mask` from `ms.mask` and alpha to coverage, multisampled PBE stores and background
+  loads per sample, 2D MS texture fetches in the compiler and interpreter, and a hardware resolve (`pipe_blit`):
+  with `pipe_native_only` gpu-srv cannot resolve twiddled targets in software.
 
 ## UNVERIFIED
 
