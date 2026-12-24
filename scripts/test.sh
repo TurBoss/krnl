@@ -367,7 +367,7 @@ for pat in \
     'e1000-net\(pci=0x[0-9a-f]+,irq=[0-9]+\)' \
     'dma memory of a driver that did not stop its device ok' \
     'io ports of a driver are its I/O BARs ok' \
-    'smbus ports of a driver are its SMBus base 0x[0-9a-f]+\+16 ok' \
+    'smbus ports of a driver are its SMBus base 0x[0-9a-f]+\+16, PM -1 ok' \
     '\[sh\] 52:54:00:12:34:56 \(tx=[0-9]+ rx=[0-9]+\)' \
     '\[sh\] gw=10\.0\.2\.2 mac=52:55:0a:00:02:02' \
     '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok' \

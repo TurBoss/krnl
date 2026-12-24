@@ -3,15 +3,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "busses/busses.h"
+#include "common/ring_client.h"
+#include "hw/amd_fch_pm.h"
 
 namespace i2c {
 namespace {
 
 constexpr uint16_t kCfgSmbBa = 0x90, kCfgHstCfg = 0xD2, kCfgRev = 0xD6, kCfgSb700Aux = 0x58;
-constexpr uint16_t kPmIdx = 0xCD6, kPmData = 0xCD7;   // SB800/FCH power-management index/data
-constexpr uint16_t kImcIdx = 0x3E, kImcData = 0x3F;   // KERNCZ IMC mailbox
-constexpr uint8_t kPmPortSel = 0x2c, kPmPortSelAlt = 0x2e, kPmPortSelSel = 0x2f;
-constexpr uint8_t kPmPortSelKerncz = 0x02, kPortMaskKerncz = 0x18, kPortShiftKerncz = 3;
+constexpr uint16_t kImcIdx = hw::fch::kImcIndex, kImcData = hw::fch::kImcData;   // KERNCZ IMC mailbox
 constexpr uint8_t kSlvCntSemReq = 0x10, kSlvCntSemRel = 0x20;
 constexpr uint8_t kI2cCfgOff = 0x10;
 
@@ -19,10 +18,10 @@ enum class Imc : uint8_t { kAbsent, kActive, kUnknown };
 
 // Per-controller multiplexing state shared by the main-bus port adapters.
 struct Sb800 {
-    uint8_t sel_reg = 0;
-    uint8_t sel_mask = 0;
-    uint8_t sel_shift = 0;
-    Imc     imc = Imc::kAbsent;
+    abi::IoRing*     ring = nullptr;
+    uint32_t         bdf = 0;
+    hw::fch::SmbusPm pm;
+    Imc              imc = Imc::kAbsent;
 };
 
 struct Sb800Port {
@@ -33,14 +32,13 @@ struct Sb800Port {
     bool    imc_slept = false;
 };
 
-uint8_t pm_read(uint8_t reg) {
-    port_out8(kPmIdx, reg);
-    return port_in8(kPmData);
-}
-
-void pm_write(uint8_t reg, uint8_t v) {
-    port_out8(kPmIdx, reg);
-    port_out8(kPmData, v);
+// PM registers through the kernel, which keeps 0xCD6/0xCD7 (kDevMapSmbusPm); mask 0 reads. Returns the previous value.
+int32_t pm_update(abi::IoRing& ring, uint32_t bdf, uint8_t reg, uint8_t value, uint8_t mask) {
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapSmbusPm, 0);
+    q.aux[0] = bdf;
+    q.aux[1] = reg;
+    q.aux[2] = value | static_cast<uint32_t>(mask) << 8;
+    return usr::ring_call(ring, q);
 }
 
 void imc_write(uint8_t idx, uint8_t v) {
@@ -82,19 +80,21 @@ int32_t sb800_acquire(SmbusHost& h, SmbusOp op, bool) {
             p.ctl->imc = Imc::kAbsent;
         }
     }
-    const uint8_t cur = pm_read(p.ctl->sel_reg);
-    p.prev = cur & p.ctl->sel_mask;
-    const uint8_t val = static_cast<uint8_t>((cur & ~p.ctl->sel_mask) | p.port);
-    if (val != cur) pm_write(p.ctl->sel_reg, val);
+    const Sb800& c = *p.ctl;
+    const int32_t cur = pm_update(*c.ring, c.bdf, c.pm.sel_reg, p.port, c.pm.sel_mask);
+    if (cur < 0) {
+        h.wr(kSmbSlvCnt, static_cast<uint8_t>(p.slvcnt | kSlvCntSemRel));
+        if (p.imc_slept) (void)imc_mailbox(0xB5);
+        return abi::kI2cErrBusy;
+    }
+    p.prev = static_cast<uint8_t>(cur) & c.pm.sel_mask;
     return 0;
 }
 
 void sb800_release(SmbusHost& h, SmbusOp, bool) {
     auto& p = *static_cast<Sb800Port*>(h.chip);
     // Restore the previous port selection; some systems rely on it (Linux piix4_access_sb800).
-    const uint8_t cur = pm_read(p.ctl->sel_reg);
-    const uint8_t val = static_cast<uint8_t>((cur & ~p.ctl->sel_mask) | p.prev);
-    if (val != cur) pm_write(p.ctl->sel_reg, val);
+    (void)pm_update(*p.ctl->ring, p.ctl->bdf, p.ctl->pm.sel_reg, p.prev, p.ctl->pm.sel_mask);
     h.wr(kSmbSlvCnt, static_cast<uint8_t>(p.slvcnt | kSlvCntSemRel));
     if (p.imc_slept) (void)imc_mailbox(0xB5);
 }
@@ -152,13 +152,15 @@ size_t setup_piix4(PciFn& fn, Vec<SmbusHost*>& out) {
 }
 
 // SB800 and later: base and enable live in PM registers (Linux piix4_setup_sb800_smba).
-bool sb800_base(const abi::PciDevInfo& p, bool aux, uint16_t* base) {
-    const bool new_layout =
-        (p.vendor == piix4::kVendorIdAmd && p.device == piix4::kDeviceIdAmdHudson2Smbus && p.rev >= 0x41) ||
-        (p.vendor == piix4::kVendorIdAmd && p.device == piix4::kDeviceIdAmdKernczSmbus && p.rev >= 0x49) ||
-        (p.vendor == piix4::kVendorIdHygon && p.device == piix4::kDeviceIdAmdKernczSmbus);
-    const uint8_t smb_en = new_layout ? 0x00 : (aux ? 0x28 : 0x2c);
-    const uint8_t lo = pm_read(smb_en), hi = pm_read(static_cast<uint8_t>(smb_en + 1));
+bool sb800_base(PciFn& fn, const hw::fch::SmbusPm& pm, bool aux, uint16_t* base) {
+    const abi::PciDevInfo& p = fn.info;
+    const uint8_t smb_en = hw::fch::smbus_pm_base_reg(pm, aux);
+    const int32_t rlo = pm_update(*fn.ring, fn.bdf, smb_en, 0, 0), rhi = pm_update(*fn.ring, fn.bdf, static_cast<uint8_t>(smb_en + 1), 0, 0);
+    if (rlo < 0 || rhi < 0) {
+        Line().s("[i2c] piix4 ").bdf(p).s(": PM registers refused, error ").u(static_cast<uint32_t>(-(rlo < 0 ? rlo : rhi))).log();
+        return false;
+    }
+    const uint8_t lo = static_cast<uint8_t>(rlo), hi = static_cast<uint8_t>(rhi);
     if (lo == 0xFF && hi == 0xFF) {
         // KERNCZ rev >= 0x51 may disable CD6h/CD7h decode; its ACPIMMIO PM block (0xFED80300)
         // has no user-space mapping path yet.
@@ -166,7 +168,7 @@ bool sb800_base(const abi::PciDevInfo& p, bool aux, uint16_t* base) {
         return false;
     }
     bool enabled;
-    if (!smb_en) {
+    if (pm.new_layout) {
         enabled = (lo & 0x10u) != 0;
         *base = static_cast<uint16_t>((hi << 8) | (aux ? 0x20u : 0u));
     } else {
@@ -184,27 +186,20 @@ size_t setup_sb800(PciFn& fn, Vec<SmbusHost*>& out) {
     const abi::PciDevInfo& p = fn.info;
     if (!port_io_available()) return 0;
     const bool amd = p.vendor == piix4::kVendorIdAmd || p.vendor == piix4::kVendorIdHygon;
-    const bool kerncz_like = p.device == piix4::kDeviceIdAmdKernczSmbus ||
-                             (p.device == piix4::kDeviceIdAmdHudson2Smbus && p.rev >= 0x1F);
+    hw::fch::SmbusPm pm = hw::fch::smbus_pm(p.vendor, p.device, p.rev, 0);
+    if (pm.ati) {
+        const int32_t r = pm_update(*fn.ring, fn.bdf, hw::fch::kPmSelSel, 0, 0);
+        pm = hw::fch::smbus_pm(p.vendor, p.device, p.rev, r < 0 ? 0 : static_cast<uint8_t>(r));
+    }
     uint16_t base = 0;
-    if (!sb800_base(p, false, &base)) return 0;
+    if (!sb800_base(fn, pm, false, &base)) return 0;
 
     auto* ctl = static_cast<Sb800*>(usr::malloc(sizeof(Sb800)));
     if (!ctl) return 0;
     *ctl = Sb800{};
-    if (amd && kerncz_like) {
-        ctl->sel_reg = kPmPortSelKerncz;
-        ctl->sel_mask = kPortMaskKerncz;
-        ctl->sel_shift = kPortShiftKerncz;
-    } else if (amd) {
-        ctl->sel_reg = kPmPortSelAlt;
-        ctl->sel_mask = 0x06;
-        ctl->sel_shift = 1;
-    } else {
-        ctl->sel_reg = (pm_read(kPmPortSelSel) & 0x01u) ? kPmPortSelAlt : kPmPortSel;
-        ctl->sel_mask = 0x06;
-        ctl->sel_shift = 1;
-    }
+    ctl->ring = fn.ring;
+    ctl->bdf = fn.bdf;
+    ctl->pm = pm;
     // IMC presence is bit 7 of config 0x40 on device 00:14.3 (coreboot AMD IMC notes).
     if (amd && p.device == piix4::kDeviceIdAmdKernczSmbus) {
         uint8_t imc = 0;
@@ -215,7 +210,7 @@ size_t setup_sb800(PciFn& fn, Vec<SmbusHost*>& out) {
         }
     }
     const uint8_t i2ccfg = port_in8(static_cast<uint16_t>(base + kI2cCfgOff));
-    const uint32_t ports = (amd && kerncz_like) ? 2 : 4;
+    const uint32_t ports = pm.ports;
     static constexpr const char* kPortNames[] = {" port 0", " port 2", " port 3", " port 4"};
     size_t added = 0;
     for (uint32_t i = 0; i < ports; ++i) {
@@ -227,7 +222,7 @@ size_t setup_sb800(PciFn& fn, Vec<SmbusHost*>& out) {
         }
         *sp = Sb800Port{};
         sp->ctl = ctl;
-        sp->port = static_cast<uint8_t>(i << ctl->sel_shift);
+        sp->port = static_cast<uint8_t>(i << pm.sel_shift);
         h->chip = sp;
         h->hooks = &kSb800Hooks;
         h->ad.port = static_cast<uint8_t>(i == 0 ? 0 : i + 1);
@@ -244,7 +239,7 @@ size_t setup_sb800(PciFn& fn, Vec<SmbusHost*>& out) {
     }
     Line l;
     l.s("[i2c] ").bdf(p).s(" SB800/FCH SMBus at ").hex(base, 4).s(" revision ").u(i2ccfg >> 4).s(", ").u(added);
-    l.s(" ports via PM ").hex(ctl->sel_reg, 2).s((i2ccfg & 1u) ? ", IRQ" : ", SMI#");
+    l.s(" ports via PM ").hex(pm.sel_reg, 2).s((i2ccfg & 1u) ? ", IRQ" : ", SMI#");
     l.s(ctl->imc == Imc::kActive ? ", IMC active" : ctl->imc == Imc::kUnknown ? ", IMC state unknown (block data disabled)" : "");
     l.log();
     if (!added) usr::free(ctl);
@@ -258,7 +253,7 @@ size_t setup_aux(PciFn& fn, Vec<SmbusHost*>& out, bool sb800) {
         if (p.rev < 0x40) {
             if (!pci_cfg_read16(*fn.ring, fn.bdf, kCfgSb700Aux, &base) || !(base & 1u)) return 0;
             base &= 0xFFF0u;
-        } else if (!sb800_base(p, true, &base)) {
+        } else if (!sb800_base(fn, hw::fch::smbus_pm(p.vendor, p.device, p.rev, 0), true, &base)) {
             return 0;
         }
     } else if (p.vendor == piix4::kVendorIdAmd &&
