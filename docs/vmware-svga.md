@@ -344,7 +344,11 @@ Next:
    same draw must see the depth an earlier one wrote. Without `kPipeFeat2DepthBounds` the stack exposes nothing:
    Vulkan reports `depthBounds` VK_FALSE (vk_device.cc), libGL has no EXT_depth_bounds_test, gpu-srv refuses
    `kPipeDsDepthBounds` (pipe_srv.cc), and `pipe_draw_supported` declines the flag.
-2. Geometry shaders and streamout (SM4 has them); multisampled round points and stippled lines (coverage per sample
+2. GL 3.x: libGL on the SM4.1 caps (`SVGA_CAPS_OUT=file svga_test`, then `gl_glsl_test caps file`) gives GL 2.1 and
+   GLSL 1.30. 3.0 waits for `GL_EXT_transform_feedback` (`kPipeFeatStreamOut`: user stream output), `GL_EXT_gpu_shader4`,
+   `GL_EXT_texture_integer`, `GL_EXT_packed_float`, `GL_EXT_texture_shared_exponent` and `GL_NV_conditional_render`;
+   3.1 for buffer textures and snorm formats; 3.2 for user geometry shaders (`kPipeFeatGeometry`, GLSL 1.50) and
+   seamless cube maps. Multisampled round points and stippled lines (coverage per sample
    in the FS through `SV_Coverage`), and smooth lines once the software pipe ignores their smoothing there; the
    software pipe's alpha to coverage before the alpha of smooth lines and points (sw_pipe_rast.cc) wants a look.
 3. The shared `fixed_driver.h` rig does not apply: the driver has no fixed-function hooks, libGL's generated shaders
