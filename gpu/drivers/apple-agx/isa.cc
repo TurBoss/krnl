@@ -420,6 +420,50 @@ void Emitter::device_store(MemFmt fmt, uint32_t mask, Src r, Src base, Src offse
     device_mem(_out, true, fmt, mask, r, base, offset, offset_unsigned, shift, slot);
 }
 
+// Constants as Mesa on single-cluster G13 (agx_opcodes.py:311-314); bit 45 is the multi-cluster coherency bit
+void Emitter::atomic(AtomicOp op, Src r, Src base, Src index, bool index_unsigned, Src s, uint32_t slot) {
+    Word w;
+    w.set(0, 6, 0x15);
+    w.set(6, 4, static_cast<uint32_t>(op));
+    const bool ret = r.k != Src::K::kNone;
+    const uint32_t rv = ret ? r.half() : 0;
+    w.set(10, 6, rv & 63u);
+    w.set(40, 2, rv >> 6);
+    w.set(47, 1, ret);
+    const uint32_t bv = base.half();
+    w.set(16, 4, bv & 15u);
+    w.set(36, 4, bv >> 4);
+    w.set(27, 1, base.k == Src::K::kUreg);
+    const uint32_t ov = index.k == Src::K::kImm ? index.n : index.half();
+    w.set(20, 4, ov & 15u);
+    w.set(32, 4, (ov >> 4) & 15u);
+    w.set(56, 8, ov >> 8);
+    w.set(24, 1, index.k == Src::K::kImm);
+    w.set(25, 1, index_unsigned);
+    w.set(26, 1, 1);
+    w.set(30, 1, slot);
+    w.set(31, 1, 1);
+    w.set(44, 1, 1);
+    w.set(46, 1, 1);
+    w.set(48, 8, s.half());
+    put(_out, w, 8);
+}
+
+void Emitter::memory_barrier(uint32_t a, uint32_t b, uint32_t c) {
+    Word w;
+    w.set(0, 8, 0xf5);
+    w.set(8, 2, b);
+    w.set(10, 2, a);
+    w.set(12, 4, c);
+    put(_out, w, 2);
+}
+
+void Emitter::threadgroup_barrier() {
+    Word w;
+    w.set(0, 8, 0x68);
+    put(_out, w, 2);
+}
+
 namespace {
 
 // Long form always, as Mesa: i1 1 at 26, i2 0 at 36, i5 4 at 44

@@ -901,6 +901,71 @@ void t_lod_bias() {
     enc::shader_destroy(fx.g, fs);
 }
 
+// Fragment storage writes: the binding's address and limit as uniforms, late Z of a NaN under NEVER with ALWAYS
+// in the face words (hk_cmd_draw.c:2417, 2684), tri merging off
+void t_storage() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    sh::Module m;
+    m.stage = sh::Stage::kFragment;
+    const uint32_t fc = m.input(sh::Sem::kFragCoord, 0);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    const uint32_t a = m.temp();
+    m.sbuf(2, true);
+    m.emit(Op::kF2I, D(a), I(fc));
+    m.emit(Op::kIMul, D(a, 0x1), R(a), sh::msrc(m.imm_u(4, 0, 0, 0)));
+    sh::Dst one;
+    one.mask = 1;
+    sh::Inst& sg = m.emit(Op::kStG, one, R(a, sh::swz_rep(0)), I(fc, sh::swz_rep(1)));
+    sg.unit = 2;
+    m.emit(Op::kMov, O(o), I(fc));
+    enc::Shader* fs = enc::shader_create(m);
+    st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+    constexpr uint64_t kBuf = 0x30000;
+    st.gfx_sbuf[pp::kStageFs][2] = {kBuf, 8};
+    enc::ZsLayout zl;
+    check("Z32F layout", enc::zs_layout(abi::PipeFmt::kZ32Float, kW, kH, zl));
+    st.zs.mem = {0x80000, zl.size};
+    st.zs.width = kW, st.zs.height = kH, st.zs.fmt = abi::PipeFmt::kZ32Float, st.zs.driver_zs = true;
+    st.ds.depth_test = true, st.ds.depth_func = abi::PipeCompare::kNever;
+    pp::Draw d;
+    d.count = 3;
+    enc::Pass pass;
+    const char* why = nullptr;
+    const bool drew = enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why);
+    check("storage draw", drew);
+    if (!drew) std::printf("  why: %s\n", why ? why : "?");
+    enc::PassWords w;
+    const uint8_t* stream = drew && enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+    Vdm v;
+    if (stream) decode_draw(stream, v);
+    const uint8_t* pw = stream ? fx.mock.at(v.ppp, v.ppp_words * 4) : nullptr;
+    check("storage ppp", pw);
+    if (pw) {
+        const Ppp s = decode_ppp(pw);
+        check_eq("tri merging off", s.fc >> 26 & 1, 1);
+        check_eq("NEVER as ALWAYS", s.face >> 24 & 7, 7);
+        const Usc fu = decode_usc(fx.mock, kUscBase + (uint64_t{s.fs[1]} >> 6 << 6));
+        agxsim::Machine sim;
+        sim.lanes = 4;
+        map_memory(fx.mock, sim);
+        load_uniforms(fx.mock, fu, sim);
+        sim.cf.assign(64, std::vector<uint32_t>(agxsim::kMaxLanes, 0));
+        for (uint32_t l = 0; l < 4; ++l) sim.sr_pos[0][l] = l, sim.sr_pos[1][l] = 5 + l;
+        check("storage fragment runs", sim.run(code_at(fx.mock, kUscBase + fu.code)));
+        const std::vector<uint8_t>& vr = sim.mem[kVramVa];
+        for (uint32_t l = 0; l < 4; ++l) {
+            uint32_t got = 0;
+            std::memcpy(&got, vr.data() + kBuf + 4 * l, 4);
+            check_eq("stored inside, dropped past the end", got, l < 2 ? u(5.5f + float(l)) : 0u);
+        }
+        for (uint32_t l = 0; l < 4; ++l)
+            check("NaN depth", sim.depth_written[l] && std::isnan(f(sim.depth[l])));
+    }
+    st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+    enc::shader_destroy(fx.g, fs);
+}
+
 // texture_load as the descriptor decoded by hand (cmdbuf.xml:283) selects: texel (x, y) of its first level
 struct TexModel {
     const Mock& m;
@@ -1296,6 +1361,7 @@ int main() {
     t_alpha_coverage();
     t_multisample();
     t_srgb();
+    t_storage();
     t_zs_texture();
     t_vertex_formats();
     t_tex_layout();

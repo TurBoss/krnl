@@ -80,6 +80,8 @@ struct Isel {
     const char* why = nullptr;
     bool oom = false, any_cf = false, ret = false;
     bool fs = false;
+    bool early = false, stores = false; // FS: depth/stencil tests at the start; memory writes
+    Opd live_mask; // FS after early tests: samples st_tile may write (16-bit), none: all
     LInst dummy;
 
     Vec<uint32_t> temps, outs, ins;
@@ -564,6 +566,105 @@ struct Isel {
         return ov(fma(ov(fun(FUnop::kLog2, l2m)), kflt(0.5f), kflt(-1.0f)));
     }
 
+    // Storage buffer dword at byte address a of binding b: the buffer's address and word index when the dword lies
+    // inside (aligned, below the limit), else the scratch bytes and index 0 (sw_compute.cc dword())
+    struct MemAddr {
+        uint32_t base;
+        Opd idx, inside;
+    };
+    MemAddr sbuf_addr(uint32_t b, Opd a) {
+        const Opd lim = ou(uni(UniformKind::kSbufLimit, b, 0, 0));
+        const Opd m = ov(icsel(ICond::kUeq, ov(bitop(kTtAnd, a, oimm(3))), oimm(0), a, kconst(~0u)));
+        const uint32_t sb = uni_addr(UniformKind::kSbufAddrLo, UniformKind::kSbufAddrHi, b);
+        const uint32_t nb = uni_addr(UniformKind::kNullAddrLo, UniformKind::kNullAddrHi, 0);
+        const uint32_t g = L.new_group(2);
+        for (uint32_t k = 0; k < 2; ++k) icsel(ICond::kUlt, m, lim, ou(sb + k), ou(nb + k), g + k);
+        const Opd idx = ov(icsel(ICond::kUlt, m, lim, ov(bfeil(oimm(0), m, oimm(2))), oimm(0)));
+        return {g, idx, m};
+    }
+
+    static isa::AtomicOp atomic_op(sh::AtomOp a) {
+        using A = sh::AtomOp;
+        using H = isa::AtomicOp;
+        switch (a) {
+        case A::kAdd: return H::kAdd;
+        case A::kIMin: return H::kIMin;
+        case A::kIMax: return H::kIMax;
+        case A::kUMin: return H::kUMin;
+        case A::kUMax: return H::kUMax;
+        case A::kAnd: return H::kAnd;
+        case A::kOr: return H::kOr;
+        case A::kXor: return H::kXor;
+        case A::kXchg: return H::kXchg;
+        case A::kCmpXchg: return H::kCmpXchg;
+        }
+        return H::kAdd;
+    }
+
+    // Old value of a 32-bit device atomic; out of range it goes to the scratch bytes and reads 0
+    uint32_t atomic(const MemAddr& ma, Opd lim, sh::AtomOp op, Opd x, Opd cmp, bool ret) {
+        const bool cx = op == sh::AtomOp::kCmpXchg;
+        const uint32_t data = L.new_group(cx ? 2 : 1);
+        mov(x, data);
+        if (cx) mov(cmp, data + 1);
+        const uint32_t d = ret ? L.new_group(1) : kNoV;
+        LInst& i = emit(LOp::kAtomic);
+        i.d = d, i.s[0] = ov(ma.base), i.s[1] = ma.idx, i.s[2] = ov(data), i.aux = static_cast<uint32_t>(atomic_op(op));
+        if (!ret) return kNoV;
+        emit(LOp::kWait).aux = 0;
+        return icsel(ICond::kUlt, ma.inside, lim, ov(d), oimm(0));
+    }
+
+    // Memory ordering of earlier device and image accesses (agx_compile.c:1509-1556 sequence), then the threadgroup
+    void barrier(bool exec) {
+        emit(LOp::kWait).aux = 0;
+        auto mb = [&](uint32_t a, uint32_t b, uint32_t c) { emit(LOp::kBarrier).aux = a << 8 | b << 4 | c; };
+        mb(1, 2, 9), mb(2, 2, 10), mb(3, 2, 10);
+        if (exec) emit(LOp::kBarrier).aux = 0;
+        mb(2, 1, 10), mb(3, 1, 10);
+    }
+
+    bool mem(const sh::Inst& in, Res* res) {
+        using O = sh::Op;
+        if (in.op != O::kLdG && in.op != O::kStG && in.op != O::kAtomG) return fail("operation not supported by the AGX backend");
+        if (in.unit >= gpu::pipe::kMaxGfxStorageBufs) return fail("storage buffer binding");
+        if (in.op == O::kAtomG) {
+            out.stores = true;
+            const Opd lim = ou(uni(UniformKind::kSbufLimit, in.unit, 0, 0));
+            Opd a = isrc(in.src[0], 0, Use::kNoImm);
+            // Helper invocations: the hardware drops their plain stores only (agx_nir_lower_frag_sidefx.c:67-72)
+            if (fs) a = ov(icsel(ICond::kUeq, ov(A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kActiveThread))), oimm(0),
+                                 kconst(~0u), a));
+            const MemAddr ma = sbuf_addr(in.unit, a);
+            const Opd x = isrc(in.src[1], 0), cmp = in.atom == sh::AtomOp::kCmpXchg ? isrc(in.src[2], 0) : Opd{};
+            const uint32_t old = atomic(ma, lim, in.atom, x, cmp, in.dst.mask & 0xf);
+            for (uint32_t c = 0; c < 4; ++c)
+                if (in.dst.mask >> c & 1) res[c] = R(c ? movi(0) : old);
+            return true;
+        }
+        const bool st = in.op == O::kStG;
+        if (st) out.stores = true;
+        const uint32_t mask = st ? in.dst.mask : in.dst.mask & 0xfu;
+        const Opd a = isrc(in.src[0], 0, Use::kNoImm);
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(mask >> c & 1)) continue;
+            const Opd ac = c ? ov(iadd(a, oimm(4 * c))) : a;
+            const MemAddr ma = sbuf_addr(in.unit, ac);
+            if (st) {
+                LInst& i = emit(LOp::kStore);
+                i.s[0] = ov(ma.base), i.s[1] = ma.idx, i.s[2] = asrc(in.src[1], c, Use::kReg).o;
+                i.aux = static_cast<uint32_t>(isa::MemFmt::kI32), i.aux2 = 1;
+                continue;
+            }
+            const uint32_t g = L.new_group(1);
+            LInst& i = emit(LOp::kLoad);
+            i.d = g, i.s[0] = ov(ma.base), i.s[1] = ma.idx, i.aux = static_cast<uint32_t>(isa::MemFmt::kI32), i.aux2 = 1;
+            emit(LOp::kWait).aux = 0;
+            res[c] = R(icsel(ICond::kUlt, ma.inside, ou(uni(UniformKind::kSbufLimit, in.unit, 0, 0)), ov(g), oimm(0)));
+        }
+        return true;
+    }
+
     bool inst(const sh::Inst& in) {
         using O = sh::Op;
         Res res[4];
@@ -576,7 +677,7 @@ struct Isel {
         const bool sat = in.dst.sat;
         bool fl = true;
         switch (in.op) {
-        case O::kNop: case O::kMemBar: return true;
+        case O::kNop: return true;
         case O::kMov:
             if (sat) each([&](uint32_t c) { return RS(fadd(fsrc(*s0, c), oimm(0), true)); });
             else each([&](uint32_t c) { return asrc(*s0, c, Use::kInt); });
@@ -790,7 +891,7 @@ struct Isel {
             if (!fs) return fail("kill outside fragment shaders");
             any_cf = true, out.kills = true;
             if (s0->file != sh::File::kNone) emit(LOp::kIf).s[0] = isrc(*s0, 0);
-            emit(LOp::kDiscard);
+            if (!early) emit(LOp::kDiscard); // after early tests the exit alone keeps the colour
             r0l(kKilledMask);
             emit(LOp::kExit);
             if (s0->file != sh::File::kNone) emit(LOp::kEndIf);
@@ -800,6 +901,13 @@ struct Isel {
             r0l(depth() + 1);
             emit(LOp::kExit);
             return true;
+        case O::kMemBar: case O::kBarrier:
+            barrier(in.op == O::kBarrier && !fs && m.stage == sh::Stage::kCompute);
+            return true;
+        case O::kLdG: case O::kStG: case O::kAtomG:
+            fl = false;
+            if (!mem(in, res)) return false;
+            break;
         default: return fail("operation not supported by the AGX backend");
         }
         return commit(in, res, fl);
@@ -1107,7 +1215,9 @@ struct Isel {
         // Tile contents are read one sample at a time (agx_nir_lower_tilebuffer.c:149-158): a pass per sample
         const uint32_t ns = key.samples > 1 ? key.samples : 1, passes = reads ? ns : 1;
         for (uint32_t smp = 0; smp < passes; ++smp) {
-            const Opd sm = reads && ns > 1 ? oimm(1u << smp) : Opd{};
+            Opd sm = reads && ns > 1 ? oimm(1u << smp) : Opd{};
+            if (live_mask.k == Opd::K::kImm) sm = oimm((sm.k == Opd::K::kImm ? sm.v : 0xffu) & live_mask.v);
+            else if (live_mask.k != Opd::K::kNone) sm = sm.k == Opd::K::kImm ? ov16(bitop(kTtAnd, live_mask, sm)) : live_mask;
             uint32_t mask = mask0;
             Opd v[4];
             for (uint32_t c = 0; c < 4; ++c) v[c] = ov(outs[o * 4 + c]);
@@ -1174,6 +1284,11 @@ struct Isel {
         Opd kill;
         if (a2c != kNoV) kill = ov16(bitop(kTtXor, api == all ? ov(a2c) : ov(bitop(kTtAnd, ov(a2c), kint(api))), kint(all)));
         else if (api != all) kill = oimm(all & ~api);
+        // Samples tested at the start may not be killed: st_tile masks them (agx_nir_lower_sample_mask.c:52-60)
+        if (early && kill.k != Opd::K::kNone) {
+            live_mask = kill.k == Opd::K::kImm ? oimm(~kill.v & 0xffu) : ov16(bitop(kTtXor, kill, kint(0xff)));
+            kill = {};
+        }
         if (kill.k != Opd::K::kNone) {
             out.kills = true;
             LInst& sm = emit(LOp::kSampleMask);
@@ -1186,6 +1301,7 @@ struct Isel {
         for (uint32_t o = 0; o < m.outputs.size(); ++o) {
             const sh::Sem s = m.outputs[o].sem;
             if (s == sh::Sem::kDepth) {
+                if (early) continue; // GL 4.6 15.2.4: the shader's depth has no effect after early tests
                 out.writes_depth = true;
                 emit(LOp::kZs).s[0] = ov(outs[o * 4]);
             } else if (s == sh::Sem::kColor1 && m.outputs[o].index == 0) {
@@ -1194,8 +1310,22 @@ struct Isel {
                 return fail("fragment shader output");
             }
         }
+        // Memory writes test late: a depth output of the interpolated Z, NaN to keep the hardware's func NEVER
+        // (agx_nir_lower_frag_sidefx.c:20-38)
+        if (stores && !early && !out.writes_depth) {
+            out.writes_depth = true;
+            uint32_t z = kNoV;
+            if (key.depth_never) {
+                z = movi(0x7fc00000u);
+            } else {
+                z = L.new_group(1);
+                LInst& it = emit(LOp::kIter);
+                it.d = z, it.aux = kFsCfZ, it.aux2 = 1, it.aux3 = 0;
+            }
+            emit(LOp::kZs).s[0] = ov(z);
+        }
         // Samples not killed run their tests once, zs_emit does that itself (agx_nir_lower_sample_mask.c:36-66, 155-176)
-        if (out.kills && !out.writes_depth) {
+        if (out.kills && !out.writes_depth && !early) {
             LInst& sm = emit(LOp::kSampleMask);
             sm.s[0] = oimm(0xff), sm.s[1] = oimm(0xff);
         }
@@ -1225,6 +1355,19 @@ struct Isel {
             if (!vs_inputs(vid, iid)) return false;
         } else if (!fs_inputs()) {
             return false;
+        }
+        for (const sh::Inst& in : m.code)
+            stores |= in.op == sh::Op::kStG || in.op == sh::Op::kAtomG || in.op == sh::Op::kStImg || in.op == sh::Op::kAtomImg;
+        // Early fragment tests that matter run at the start (agx_nir_lower_sample_mask.c:182-206)
+        if (fs && m.early_depth) {
+            bool kills = stores || key.alpha_to_coverage || (key.sample_mask & ((1u << key.samples) - 1u)) != (1u << key.samples) - 1u;
+            for (const sh::Inst& in : m.code) kills |= in.op == sh::Op::kKill;
+            for (const sh::Io& o : m.outputs) kills |= o.sem == sh::Sem::kDepth;
+            if (kills) {
+                early = out.kills = true;
+                LInst& sm = emit(LOp::kSampleMask);
+                sm.s[0] = oimm(0xff), sm.s[1] = oimm(0xff);
+            }
         }
         for (const sh::Inst& in : m.code)
             if (!inst(in)) return false;
@@ -1276,7 +1419,7 @@ bool compile(const gpu::shader::Module& m, const Key& key, Program& out) {
         out.uniforms.clear();
         out.varyings.clear();
         out.error = nullptr;
-        out.kills = out.writes_depth = out.derivs = out.reads_tib = false;
+        out.kills = out.writes_depth = out.derivs = out.reads_tib = out.stores = false;
         out.tex_units = out.vs_slots = out.gprs = out.scratch_dwords = 0;
         cg::Lir L;
         cg::Isel s(m, key, out, L, mode >= 1, mode >= 2);

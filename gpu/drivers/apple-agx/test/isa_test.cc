@@ -68,6 +68,17 @@ static void test_encodings() {
     // applegpu.py:6021: targets 9 (6) + 24 (2), immediate bit 8; live 16 (6) + 26 (2), immediate bit 23
     expect_bytes("sample_mask r3l, 0", [](Emitter& e) { e.sample_mask(r16(6), imm8(0)); }, {0xc1, 0x0c, 0x80, 0x00});
     expect_bytes("sample_mask 0xff, 0xff", [](Emitter& e) { e.sample_mask(0xff, 0xff); }, {0xc1, 0x7f, 0xbf, 0x0f});
+    // applegpu.py:5685 atomic: op 6..9, R 10 + 40 with Rt 47, A 16 + 36 with At 27, O 20 + 32 + 56 with Ot 24 / Ou 25,
+    // g 30, S 48; constants 26, 31, 44, 46 as agx_opcodes.py:311-314; checked with applegpu's disassembler
+    expect_bytes("atomic add ret", [](Emitter& e) { e.atomic(AtomicOp::kAdd, r32(1), u64(4), r32(3), false, r32(4), 1); },
+                 {0x15, 0x08, 0x68, 0xcc, 0x00, 0xd0, 0x08, 0x00});
+    expect_bytes("atomic cmpxchg", [](Emitter& e) { e.atomic(AtomicOp::kCmpXchg, r32(2), r64(10), r32(40), true, r32(6), 0); },
+                 {0xd5, 0x10, 0x04, 0x86, 0x15, 0xd0, 0x0c, 0x00});
+    expect_bytes("atomic umax noret imm", [](Emitter& e) { e.atomic(AtomicOp::kUMax, Src{}, u64(100), imm16(-3), false, r32(5), 0); },
+                 {0x95, 0x01, 0xd8, 0x8d, 0xcf, 0x50, 0x0a, 0xff});
+    expect_bytes("memory_barrier", [](Emitter& e) { e.memory_barrier(1, 2, 9); }, {0xf5, 0x96});
+    expect_bytes("image_barrier_4", [](Emitter& e) { e.memory_barrier(3, 1, 10); }, {0xf5, 0xad});
+    expect_bytes("threadgroup_barrier", [](Emitter& e) { e.threadgroup_barrier(); }, {0x68, 0x00});
     expect_bytes("uniform src", [](Emitter& e) { e.fmul(d32(0), u32(130), r16(3)); },
                  {0x1a, 0x81, 0xc4, 0x31, 0x04, 0x00});
     // applegpu.py:5815 image_write_block: F 8 + Fx 64..66, R 9..14 + 56, L 15, D imm (31) 0, T 32..37, n 40..42 + 55,

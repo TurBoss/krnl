@@ -46,7 +46,8 @@ left out: instructions whose skipped effect changes nothing, bits outside the fi
 under which the instruction alone computes the same on eight register files (four from a small value pool, so that
 equal operands occur, four random). Random programs fold every temp and the array into the outputs. Gates: 85% of
 the directed and 80% of the random flips; at 2026-12-24 94% (421/450, with spilled programs) and 88% (2589/2929),
-after multisampling 93% (530/570) and 89% (2578/2912).
+after multisampling 93% (530/570) and 89% (2578/2912), after texture ops 92% (562/610), after storage buffers
+91% (996/1090; the survivors left are mostly select conditions at bounds no test value hits) and 89% (2578/2912).
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -112,6 +113,18 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   with `stack_adjust` of the slots plus 40 bytes in dwords aligned to 4 (agx_compile.c:3415-3418), the USC registers
   word carries the spill size bucket (agx_linker.c:195), passes report the largest stack per stage
   (`PassWords::scratch_vs/fs`).
+- Storage buffers (LdG/StG/AtomG): per dword a select of the binding's address and word index, or of 16 scratch
+  bytes and index 0 when the byte address is misaligned or past `limit` = size - 3 (sw_compute.cc dword()); loads
+  and atomic results out of range read 0. Stores are `device_store` i32, atomics the `atomic` instruction
+  (applegpu.py:5685, Mesa constants agx_opcodes.py:311-314, bit 45 the multi-cluster coherency bit left 0; cmpxchg
+  takes the new value then the comparand). Fragment helper invocations: the hardware drops their plain stores
+  (agx_nir_lower_frag_sidefx.c:67-71), atomics are sent to the scratch bytes when `get_sr 63` is 0. MemBar and
+  Barrier: wait, then memory_barrier and image_barrier_1-4 around the threadgroup barrier (agx_compile.c:1509-1556).
+- Fragment memory writes: without `early_depth` a depth output of the interpolated Z forces late tests
+  (agx_nir_lower_frag_sidefx.c), under depth func NEVER a NaN with ALWAYS in the face words (hk_cmd_draw.c:2417,
+  2684). With `early_depth` and writes, kills or a depth output, `sample_mask 0xff, 0xff` runs the tests at the start
+  (agx_nir_lower_sample_mask.c:182-206); later discards only exit, sample mask and alpha to coverage mask the
+  `st_tile` samples, the depth output is ignored (GL 4.6 15.2.4). Tri merging is off for writing shaders.
 - Uniforms: `Program::uniforms` names each 32-bit word (constant, constant buffer word, buffer address, texture
   size). Past 256 words the compiler loads constant buffer words, then materialises constants with moves.
 
@@ -180,12 +193,13 @@ arrays, shadow and rect targets; FragCoord, FrontFace, Depth output, up to 8 ren
 blending, dual source, logic ops and colour masks per target; sampler LOD bias, custom border colours, points
 without a shader point size, up to 8 clip distances, 2 and 4 samples with sample mask, alpha to coverage and
 one, Txf/Txs of multisampled textures, unscaled blits and resolves, depth and stencil textures in the driver layout.
-Txd/Tg4/Lodq and texel offsets of sampled lookups.
+Txd/Tg4/Lodq and texel offsets of sampled lookups. Storage buffer loads, stores and atomics in both stages
+(16 bindings each), MemBar, early fragment tests.
 Integer division by reciprocal with two corrections; min/max with the IR's NaN rule by two `fcmpsel`;
 sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 
-Refused with an error: buffer textures, memory,
-images, atomics, VoteAny, interpolation ops, per-sample inputs and sample shading, cull distances, clip distances as fragment
+Refused with an error: buffer textures, shared memory,
+images, VoteAny, interpolation ops, per-sample inputs and sample shading, cull distances, clip distances as fragment
 inputs, layer and viewport outputs,
 geometry/tessellation/compute stages, logic ops on sRGB targets.
 
@@ -250,5 +264,8 @@ geometry/tessellation/compute stages, logic ops on sRGB targets.
   operands, the test trigger `sample_mask 0xff, 0xff` without depth output, the MS texture_load coordinate word,
   ZLS of multisampled depth (the layout with samples, no sample count in the ZLS words), the blit pass without
   draws (Mesa resolves with a draw, u_blitter), texture_load of a sRGB source as linear before averaging.
+- Storage: the `atomic` encoding (applegpu models bits 45-46 as one field that selects 64-bit min/max with
+  cmpxchg; Mesa's reading is used), the hardware dropping helper stores, NaN depth under ALWAYS for NEVER, the
+  barrier sequence, and that writes of a pass are visible to later passes without more than the pass end.
 - Depth/stencil textures: sampling the ZS planes with the colour texture descriptor (Mesa samples them through the
   same ail layouts, but the zs flag of the layout is not checked against the descriptor here).

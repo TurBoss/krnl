@@ -76,6 +76,8 @@ enum class Conv : uint8_t {
 enum class Round : uint8_t { kRtz = 0, kRte = 1 };
 
 // Memory formats of device and tile loads and stores (applegpu.py:4482)
+enum class AtomicOp : uint8_t { kAdd = 0, kSub, kXchg, kCmpXchg, kUMin, kIMin, kUMax, kIMax, kAnd, kOr, kXor };
+
 enum class MemFmt : uint8_t {
     kI8 = 0, kI16 = 1, kI32 = 2, kF16 = 3, kU8Norm = 4, kS8Norm = 5, kU16Norm = 6, kS16Norm = 7, kRgb10a2 = 8,
     kSrgba8 = 10, kRg11b10f = 12, kRgb9e5 = 13,
@@ -94,6 +96,7 @@ enum class LodMode : uint8_t { kAuto = 0, kGrad = 4, kBiasReg = 5, kLodReg = 6, 
 // Special registers of get_sr (applegpu.py:24-50, docs.html "Move From Special Register")
 enum class Sr : uint8_t {
     kThreadPosInGridX = 80, kThreadPosInGridY = 81, kBackfacing = 62, kThreadIndexInThreadgroup = 51,
+    kActiveThread = 63, // 0 in fragment helper invocations
 };
 
 // Writes instructions as little-endian bytes. Branches are emitted with offset 0 and patched later.
@@ -140,6 +143,13 @@ public:
                      uint32_t slot);
     void device_store(MemFmt fmt, uint32_t mask, Src r, Src base, Src offset, bool offset_unsigned, uint32_t shift,
                       uint32_t slot);
+
+    // 32-bit device atomic at base + index * 4 (applegpu.py:5685-5710, agx_pack.c:795-827): data in s (cmpxchg:
+    // s new value, s + 1 comparand), old value into r unless r is none (Src{})
+    void atomic(AtomicOp op, Src r, Src base, Src index, bool index_unsigned, Src s, uint32_t slot);
+    // Barriers (applegpu.py:5623, 6042-6066): memory_barrier, image_barrier_1..4, threadgroup_barrier
+    void memory_barrier(uint32_t a, uint32_t b, uint32_t c);
+    void threadgroup_barrier();
 
     // Thread-private stack of spilled registers (applegpu.py:5204-5286 fields, agx_pack.c:1119-1173 constants):
     // mask's elements at byte offset off (agx_lower_spill.c:41), after stack_adjust reserved dwords

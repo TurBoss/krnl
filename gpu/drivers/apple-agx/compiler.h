@@ -36,6 +36,11 @@ enum class UniformKind : uint8_t {
     kBlendColor,   // component a of the blend constant, clamped as RtKind b
     kLodBias,      // unit a: the sampler's LOD bias as f32
     kPointSize,    // fixed point size: b 1 always, b 0 only without the per-vertex point size (else 0)
+    kSbufAddrLo,   // GPU address of storage buffer binding a, kNullAddr when unbound
+    kSbufAddrHi,
+    kSbufLimit,    // storage buffer binding a: bytes - 3, 0 below 4 bytes (dword at byte a in range: a < limit)
+    kNullAddrLo,   // 16 scratch bytes that accesses out of range go to; loads from them are discarded
+    kNullAddrHi,
 };
 
 struct Uniform {
@@ -81,6 +86,7 @@ struct Key {
     uint8_t samples = 1, sample_mask = 0xff;
     // Samples whose coverage value (s + 0.5) / samples colour 0 alpha does not reach are killed; colour alphas 1
     bool alpha_to_coverage = false, alpha_to_one = false;
+    bool depth_never = false; // fragment shaders writing memory: the depth function is NEVER (late test of NaN)
 };
 
 // Vertex shader output or fragment shader input: 4 coefficient slots from slot
@@ -102,6 +108,7 @@ struct Program {
     bool kills = false, writes_depth = false, derivs = false;
     bool reads_tib = false;     // FS: reads or partially writes the tile buffer (translucent pass)
     uint32_t tex_units = 0;     // highest texture unit + 1
+    bool stores = false;        // writes storage buffers or images
     const char* error = nullptr;
 };
 

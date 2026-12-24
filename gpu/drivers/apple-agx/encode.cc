@@ -25,6 +25,7 @@ struct Variant {
     uint8_t clip_planes = 0;
     bool alpha_to_coverage = false, alpha_to_one = false;
     uint8_t samples = 1, sample_mask = 0xff;
+    bool depth_never = false;
     gpu::Vec<sh::Io> link;
     bool compiled = false; // compile() ran; prog.error set when it failed
     Program prog;
@@ -84,7 +85,7 @@ bool matches(const Variant& v, const Key& k) {
     if (v.clip_z != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.points != k.points ||
         v.lod_bias != k.lod_bias || v.clip_planes != k.clip_planes || v.alpha_to_coverage != k.alpha_to_coverage ||
         v.alpha_to_one != k.alpha_to_one || v.samples != k.samples || v.sample_mask != k.sample_mask ||
-        v.link.size() != k.link.size())
+        v.depth_never != k.depth_never || v.link.size() != k.link.size())
         return false;
     for (uint32_t i = 0; i < kMaxAttribs; ++i)
         if (!same_attrib(v.attribs[i], k.attribs[i])) return false;
@@ -107,7 +108,7 @@ Variant* variant(const Gpu& g, Shader& s, const sh::Module& m, const Key& k, con
         for (uint32_t i = 0; i < kMaxRenderTargets; ++i) v->rts[i] = k.rts[i];
         v->clip_z = k.clip_z_minus_one, v->flat_colors = k.flat_colors, v->points = k.points, v->lod_bias = k.lod_bias;
         v->clip_planes = k.clip_planes, v->alpha_to_coverage = k.alpha_to_coverage, v->alpha_to_one = k.alpha_to_one;
-        v->samples = k.samples, v->sample_mask = k.sample_mask;
+        v->samples = k.samples, v->sample_mask = k.sample_mask, v->depth_never = k.depth_never;
         bool ok = true;
         for (const sh::Io& io : k.link) ok &= v->link.push(io);
         if (!ok) {
@@ -485,6 +486,11 @@ bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp
     if (!g.alloc(g.ctx, uint64_t{n} * 4, kDataAlign, false, out.va, cpu)) return fail(why, "out of pass memory");
     uint64_t cbuf_va[pp::kMaxCbufs] = {};
     uint64_t attr_va[kMaxAttribs] = {};
+    uint64_t null_va = 0;
+    auto null_buf = [&]() {
+        uint8_t* cpu0 = nullptr;
+        return null_va || g.alloc(g.ctx, 16, 16, false, null_va, cpu0);
+    };
     for (uint32_t k = 0; k < n; ++k) {
         const Uniform& u = p.uniforms[k];
         uint32_t v = 0;
@@ -543,6 +549,26 @@ bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp
             if (u.a >= 4) return fail(why, "blend constant");
             v = blend_color_word(st, u);
             break;
+        case UniformKind::kSbufAddrLo:
+        case UniformKind::kSbufAddrHi:
+        case UniformKind::kNullAddrLo:
+        case UniformKind::kNullAddrHi: {
+            const bool sb = u.kind == UniformKind::kSbufAddrLo || u.kind == UniformKind::kSbufAddrHi;
+            if (sb && u.a >= pp::kMaxGfxStorageBufs) return fail(why, "storage buffer binding");
+            const pp::Mem& mb = sb ? st.gfx_sbuf[stage][u.a] : pp::Mem{};
+            uint64_t va = 0;
+            if (mb.size) va = g.va(g.ctx, mb.vram);
+            else if (!null_buf()) return fail(why, "out of pass memory");
+            else va = null_va;
+            v = static_cast<uint32_t>(u.kind == UniformKind::kSbufAddrLo || u.kind == UniformKind::kNullAddrLo ? va : va >> 32);
+            break;
+        }
+        case UniformKind::kSbufLimit: {
+            if (u.a >= pp::kMaxGfxStorageBufs) return fail(why, "storage buffer binding");
+            const uint64_t n = st.gfx_sbuf[stage][u.a].size;
+            v = n >= 4 ? static_cast<uint32_t>((n > 0xffffffffull ? 0xffffffffull : n) - 3) : 0;
+            break;
+        }
         case UniformKind::kPointSize: {
             // agx_state.c:5075; GL clamps to the supported range (caps: 1 to 511.95)
             float ps = st.rs.point_size < 1.0f ? 1.0f : st.rs.point_size > 511.95f ? 511.95f : st.rs.point_size;
@@ -769,7 +795,6 @@ bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
     if (st.gs || st.tcs || st.tes || st.ff) return fail(why, "geometry, tessellation or fixed function stage");
     if (st.so.nbuf) return fail(why, "stream output");
     if (st.count_prims || st.count_stats) return fail(why, "primitive and statistics queries");
-    if (st.gfx_stores) return fail(why, "storage writes");
     if (st.rs.clip_mask >> 8) return fail(why, "clip distances past 8");
     if (st.ds.bounds) return fail(why, "depth bounds");
     if (st.stencil.valid()) return fail(why, "separate stencil target");
@@ -802,6 +827,12 @@ uint32_t lod_bias_units(const pp::State& st, uint32_t stage, uint32_t sampled) {
     return m;
 }
 
+bool writes_memory(const sh::Module& m) {
+    for (const sh::Inst& in : m.code)
+        if (in.op == sh::Op::kStG || in.op == sh::Op::kAtomG || in.op == sh::Op::kStImg || in.op == sh::Op::kAtomImg) return true;
+    return false;
+}
+
 bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr, const char** why) {
     if (!state_ok(st, d, why) || !tib_of(st, pr.tib, why)) return false;
     Shader& vs = *reinterpret_cast<Shader*>(st.vs);
@@ -822,6 +853,8 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     fk.alpha_to_coverage = st.ms.alpha_to_coverage, fk.alpha_to_one = st.ms.alpha_to_one;
     fk.samples = static_cast<uint8_t>(pp::target_samples(st));
     fk.sample_mask = static_cast<uint8_t>(st.ms.mask & ((1u << fk.samples) - 1u));
+    // hk_cmd_draw.c:2684-2686: memory writes run under ALWAYS with a NaN depth instead of the skipping NEVER
+    fk.depth_never = st.zs.valid() && st.ds.depth_test && st.ds.depth_func == abi::PipeCompare::kNever && writes_memory(*st.fs_ir);
     vk.lod_bias = lod_bias_units(st, 0, vs.sampled), fk.lod_bias = lod_bias_units(st, pp::kStageFs, fs.sampled);
     for (const sh::Io& l : pr.link) ok &= fk.link.push(l);
     if (!ok) return fail(why, "out of memory");
@@ -1424,7 +1457,7 @@ bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const c
     fc.scissor = true, fc.depth_bias = bias;
     fc.stencil = fc.two_sided_stencil = st.ds.stencil;
     fc.tag_write_disable = st.rs.flags & abi::kPipeRsDiscard;
-    fc.disable_tri_merging = points || lines;
+    fc.disable_tri_merging = points || lines || fp.stores; // agx_compile.c:3806-3810
     // agx_state.c:3565-3700: counting visibility into the pass slot of the open query
     ppp.has_occlusion_query = true;
     if (st.count_samples) {
@@ -1448,7 +1481,7 @@ bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const c
         face.stencil_ref = s.ref, face.line_width = line_width(st.rs.line_width);
         face.polygon = poly_mode(f ? st.rs.poly_back : st.rs.poly_front);
         face.disable_depth_write = !st.ds.depth_test || !st.ds.depth_write;
-        face.depth_func = st.ds.depth_test ? static_cast<desc::ZsFunc>(st.ds.depth_func) : desc::ZsFunc::kAlways;
+        face.depth_func = st.ds.depth_test && !pr.fs->depth_never ? static_cast<desc::ZsFunc>(st.ds.depth_func) : desc::ZsFunc::kAlways;
         // agx_helpers.h:175-191: disables ANDed with the face words
         face2.disable_depth_write = true, face2.depth_func = desc::ZsFunc::kAlways;
         face2.conservative = fp.writes_depth ? desc::ConservativeDepth::kAny : desc::ConservativeDepth::kUnchanged;

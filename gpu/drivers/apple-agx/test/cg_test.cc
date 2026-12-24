@@ -62,12 +62,17 @@ void dump(const Program& p) {
 struct TexDims {
     uint32_t w = 16, h = 8, d = 4, layers = 3, levels = 4;
 };
+using Sbufs = std::map<uint8_t, std::vector<uint32_t>>;
+
 struct Env {
     std::map<uint16_t, std::vector<uint32_t>> cbuf;
     TexDims tex[16];
     bool vs = false;
     float fixed_point_size = 0.0f; // kPointSize b 0; b 1 reads kPointSizeAlways
     float lod_bias[16] = {};       // sampler LOD bias per unit, the key's lod_bias has to match
+    Sbufs sbuf; // storage buffers by binding
+    uint64_t sbuf_addr(uint32_t b) const { return 0x540000000ull + b * 0x100000ull; }
+    static constexpr uint64_t kNullAddr = 0x73ff00000ull;
     uint64_t cbuf_addr(uint32_t b) const { return 0x10000000ull + b * 0x100000ull; }
     uint64_t attr_addr(uint32_t a) const { return 0x200000000ull + a * 0x1000000ull; }
 };
@@ -91,6 +96,15 @@ uint32_t resolve(const Uniform& un, const Env& e) {
     case UniformKind::kBaseInstance: return 0;
     case UniformKind::kBlendColor: return 0;
     case UniformKind::kPointSize: return u(un.b ? kPointSizeAlways : e.fixed_point_size);
+    case UniformKind::kSbufAddrLo: return static_cast<uint32_t>(e.sbuf.count(uint8_t(un.a)) ? e.sbuf_addr(un.a) : Env::kNullAddr);
+    case UniformKind::kSbufAddrHi: return static_cast<uint32_t>((e.sbuf.count(uint8_t(un.a)) ? e.sbuf_addr(un.a) : Env::kNullAddr) >> 32);
+    case UniformKind::kSbufLimit: {
+        auto it = e.sbuf.find(static_cast<uint8_t>(un.a));
+        const uint64_t n = it != e.sbuf.end() ? it->second.size() * 4 : 0;
+        return n >= 4 ? static_cast<uint32_t>(n - 3) : 0;
+    }
+    case UniformKind::kNullAddrLo: return static_cast<uint32_t>(Env::kNullAddr);
+    case UniformKind::kNullAddrHi: return static_cast<uint32_t>(Env::kNullAddr >> 32);
     }
     return 0xdeadbeef;
 }
@@ -270,6 +284,7 @@ struct Opts {
     bool is_float = true;
     bool expect_fail = false;
     uint32_t back = 0; // back facing lanes
+    uint32_t helpers = 0; // fragment helper lanes: no memory writes, outputs not compared
     int mutations = 0; // mutation check: bit flips of executed instructions
     int scratch = -1;  // 1: registers must spill to the stack, 0: they must not
 };
@@ -283,6 +298,86 @@ struct Outcome {
 uint64_t mut_steps = 1u << 17; // step limit of mutant runs: a multiple of the original's
 
 // One run of a compiled fragment shader on the interpreter against the IR
+// sw_compute.cc mem_access for storage buffers: aligned dwords inside, else loads 0 and stores dropped
+uint32_t atom_model(sh::AtomOp op, uint32_t old, uint32_t x, uint32_t cmp) {
+    using A = sh::AtomOp;
+    switch (op) {
+    case A::kAdd: return old + x;
+    case A::kIMin: return static_cast<uint32_t>(std::min(static_cast<int32_t>(old), static_cast<int32_t>(x)));
+    case A::kIMax: return static_cast<uint32_t>(std::max(static_cast<int32_t>(old), static_cast<int32_t>(x)));
+    case A::kUMin: return std::min(old, x);
+    case A::kUMax: return std::max(old, x);
+    case A::kAnd: return old & x;
+    case A::kOr: return old | x;
+    case A::kXor: return old ^ x;
+    case A::kXchg: return x;
+    case A::kCmpXchg: return old == cmp ? x : old;
+    }
+    return old;
+}
+
+// Storage of the IR side: buffers, and the lanes that write (sw_compute.cc mem_access "writers")
+struct IrMem {
+    Sbufs bufs;
+    uint32_t writers = ~0u;
+    const ip::Machine* m = nullptr;
+};
+
+void ir_mem(void* user, const ip::MemReq& q) {
+    IrMem& im = *static_cast<IrMem*>(user);
+    Sbufs& bufs = im.bufs;
+    auto it = bufs.find(q.unit);
+    const uint32_t writers = im.writers >> (ip::kLanes * im.m->group());
+    for (uint32_t l = 0; l < ip::kLanes; ++l) {
+        if (!(q.lanes >> l & 1)) continue;
+        const bool w = writers >> l & 1;
+        if (q.op == sh::Op::kAtomG) {
+            const uint32_t a = q.src[0]->v[0][l];
+            const bool in = it != bufs.end() && !(a & 3) && uint64_t{a} + 4 <= it->second.size() * 4;
+            uint32_t old = 0;
+            if (in) old = it->second[a / 4];
+            if (in && w) it->second[a / 4] = atom_model(q.atom, old, q.src[1]->v[0][l], q.src[2]->v[0][l]);
+            q.dst->v[0][l] = old;
+            continue;
+        }
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(q.mask >> c & 1)) continue;
+            const uint32_t a = q.src[0]->v[0][l] + 4 * c;
+            const bool in = it != bufs.end() && !(a & 3) && uint64_t{a} + 4 <= it->second.size() * 4;
+            if (q.op == sh::Op::kStG) {
+                if (in && w) it->second[a / 4] = q.src[1]->v[c][l];
+            } else {
+                q.dst->v[c][l] = in ? it->second[a / 4] : 0;
+            }
+        }
+    }
+}
+
+void sim_sbufs(agxsim::Machine& s, const Env& env) {
+    for (auto& [b, words] : env.sbuf) {
+        std::vector<uint8_t> bytes(words.size() * 4);
+        std::memcpy(bytes.data(), words.data(), bytes.size());
+        s.mem[env.sbuf_addr(b)] = bytes;
+    }
+    s.mem[Env::kNullAddr] = std::vector<uint8_t>(16);
+}
+
+bool same_sbufs(const agxsim::Machine& s, const Env& env, const Sbufs& want, bool report) {
+    bool ok = true;
+    for (auto& [b, words] : want) {
+        auto it = s.mem.find(env.sbuf_addr(b));
+        const bool same = it != s.mem.end() && it->second.size() == words.size() * 4 &&
+                          !std::memcmp(it->second.data(), words.data(), it->second.size());
+        ok &= same;
+        for (size_t i = 0; !same && report && it != s.mem.end() && i < words.size(); ++i) {
+            uint32_t g;
+            std::memcpy(&g, it->second.data() + 4 * i, 4);
+            if (g != words[i]) EXPECT(false, "storage buffer %u word %zu: got %08x want %08x", b, i, g, words[i]);
+        }
+    }
+    return ok;
+}
+
 struct FsRun {
     const sh::Module& m;
     const Key& key;
@@ -294,6 +389,7 @@ struct FsRun {
     std::vector<std::vector<uint32_t>> cf;
     uint32_t done = 0;
     uint32_t want_rt[kMaxRenderTargets][4][kLanes] = {}, want_z[kLanes] = {};
+    IrMem irm; // storage buffers after the IR run
     bool have_rt[kMaxRenderTargets] = {}, have_z = false;
 
     void prepare(ip::Machine& mach) {
@@ -334,6 +430,8 @@ struct FsRun {
         mach.bind(prog);
         for (auto& [b, words] : env.cbuf) mach.set_cbuf(b, reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
         mach.set_tex(ir_tex, &env);
+        irm.bufs = env.sbuf, irm.writers = ~opt.helpers, irm.m = &mach;
+        mach.set_mem(ir_mem, &irm);
         prepare(mach);
         done = mach.run(0xffff, true);
         for (uint32_t rt = 0; rt < kMaxRenderTargets; ++rt) {
@@ -352,14 +450,27 @@ struct FsRun {
                     if (!(f(mach.out(o, l / 4)->v[3][l % 4]) >= 0.5f)) done &= ~(1u << l);
         for (uint32_t rt = 0; key.alpha_to_one && rt < kMaxRenderTargets; ++rt)
             for (uint32_t l = 0; l < kLanes; ++l) want_rt[rt][3][l] = u(1.0f);
-        for (uint32_t o = 0; o < m.outputs.size(); ++o)
+        // Early tests ignore the shader's depth (GL 4.6 15.2.4); memory writes force late tests of the interpolated Z
+        bool stores = false, kills = key.alpha_to_coverage || (key.sample_mask & ((1u << key.samples) - 1u)) != (1u << key.samples) - 1u;
+        for (const sh::Inst& in : m.code) {
+            stores |= in.op == sh::Op::kStG || in.op == sh::Op::kAtomG || in.op == sh::Op::kStImg || in.op == sh::Op::kAtomImg;
+            kills |= in.op == sh::Op::kKill;
+        }
+        for (uint32_t o = 0; o < m.outputs.size(); ++o) kills |= m.outputs[o].sem == sh::Sem::kDepth;
+        early = m.early_depth && (stores || kills);
+        for (uint32_t o = 0; o < m.outputs.size() && !early; ++o)
             if (m.outputs[o].sem == sh::Sem::kDepth) {
                 have_z = true;
                 for (uint32_t l = 0; l < kLanes; ++l) want_z[l] = mach.out(o, l / 4)->v[0][l % 4];
             }
+        if (stores && !early && !have_z) {
+            have_z = true;
+            for (uint32_t l = 0; l < kLanes; ++l) want_z[l] = key.depth_never ? 0x7fc00000u : cf[kFsCfZ][l];
+        }
         ip::destroy(prog);
         return true;
     }
+    bool early = false;
 
     agxsim::Machine sim(const std::vector<uint8_t>& code, Outcome& r, bool report, size_t skip = SIZE_MAX, agxsim::Machine* init = nullptr) {
         agxsim::Machine s;
@@ -375,8 +486,10 @@ struct FsRun {
                 for (int k = 0; k < 4; ++k) bytes[4 * i + k] = static_cast<uint8_t>(words[i] >> (8 * k));
             s.mem[env.cbuf_addr(b)] = bytes;
         }
+        sim_sbufs(s, env);
         s.cf = cf;
-        for (uint32_t l = 0; l < kLanes; ++l) s.sr_pos[0][l] = lane_x(l), s.sr_pos[1][l] = lane_y(l), s.backfacing[l] = opt.back >> l & 1;
+        for (uint32_t l = 0; l < kLanes; ++l)
+            s.sr_pos[0][l] = lane_x(l), s.sr_pos[1][l] = lane_y(l), s.backfacing[l] = opt.back >> l & 1, s.helper[l] = opt.helpers >> l & 1;
         s.tex = sim_tex;
         if (init) *init = s;
         r.ran = s.run(code, report ? 1u << 22 : mut_steps);
@@ -385,9 +498,14 @@ struct FsRun {
             r.match = false;
             return s;
         }
+        if (early && s.write_before_test) {
+            r.match = false;
+            if (report) EXPECT(false, "memory written before the early tests");
+        }
         for (uint32_t l = 0; l < kLanes; ++l) {
             const bool alive = done >> l & 1;
-            if (alive == s.killed[l]) {
+            if (opt.helpers >> l & 1) continue;
+            if ((alive || early) == s.killed[l]) {
                 r.match = false;
                 if (report) EXPECT(false, "lane %u discard: interp %d sim %d", l, alive, !s.killed[l]);
             }
@@ -415,6 +533,7 @@ struct FsRun {
                 if (report) EXPECT(false, "depth lane %u: got %g want %g", l, f(s.depth[l]), f(want_z[l]));
             }
         }
+        if (!same_sbufs(s, env, irm.bufs, report)) r.match = false;
         return s;
     }
 };
@@ -591,6 +710,9 @@ void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, con
     mach.bind(prog);
     for (auto& [b, words] : env.cbuf) mach.set_cbuf(b, reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
     mach.set_tex(ir_tex, &env);
+    IrMem irm;
+    irm.bufs = env.sbuf, irm.m = &mach;
+    mach.set_mem(ir_mem, &irm);
     for (uint32_t i = 0; i < m.inputs.size(); ++i) {
         const sh::Io& io = m.inputs[i];
         for (uint32_t l = 0; l < kLanes; ++l)
@@ -639,6 +761,7 @@ void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, con
             s.s32(2 * kVsVertexIdReg, l, vid(l));
             s.s32(2 * kVsInstanceIdReg, l, iid(l));
         }
+        sim_sbufs(s, env);
         s.tex = sim_tex;
         if (init) *init = s;
         r.ran = s.run(code, report ? 1u << 22 : mut_steps);
@@ -646,7 +769,7 @@ void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, con
             EXPECT(r.ran, "sim: %s", s.err.c_str());
             EXPECT(s.final_seen || !r.ran, "no final st_var");
         }
-        r.match = r.ran && s.final_seen;
+        r.match = r.ran && s.final_seen && same_sbufs(s, env, irm.bufs, report);
         if (!r.ran) return s;
         auto out = [&](uint32_t o, uint32_t c, uint32_t l) { return mach.out(o, l / 4)->v[c][l % 4]; };
         for (uint32_t l = 0; l < kLanes; ++l) {
@@ -1125,6 +1248,54 @@ void t_fs_tex_ops() {
     }
 }
 
+// Storage buffers: loads and stores of dwords inside, misaligned and out-of-range ones read 0 and are dropped
+// mode 0 plain, 1 discard and helpers, 2 early tests with discard, 3 depth function NEVER
+void t_fs_storage(uint32_t mode) {
+    const bool kill = mode == 1 || mode == 2;
+    sh::Module m = fs_module();
+    m.early_depth = mode == 2;
+    const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    const uint32_t t = m.temp(), v = m.temp(), w = m.temp();
+    m.sbuf(1, false);
+    m.sbuf(2, true);
+    // byte addresses 0 .. ~80, every fourth lane misaligned by 2
+    m.emit(Op::kMul, D(t), sh::abs(I(a)), sh::msrc(m.imm_f(24.0f, 24.0f, 24.0f, 24.0f)));
+    m.emit(Op::kF2I, D(t), R(t));
+    m.emit(Op::kAnd, D(t), R(t), sh::msrc(m.imm_u(~3u, ~3u, ~1u, ~3u)));
+    sh::Inst& ld = m.emit(Op::kLdG, D(v), R(t, sh::swz_rep(0)));
+    ld.unit = 1;
+    sh::Inst& ld2 = m.emit(Op::kLdG, D(w, 0x3), R(t, sh::swz_rep(2)));
+    ld2.unit = 1;
+    m.emit(Op::kAdd, D(v, 0x3), R(v), R(w));
+    // stores 16 bytes apart per pixel: no two lanes write one dword
+    const uint32_t fc = m.input(sh::Sem::kFragCoord, 0), sa = m.temp();
+    m.emit(Op::kMad, D(sa, 0x1), I(fc, sh::swz_rep(1)), sh::msrc(m.imm_f(8, 8, 8, 8)), I(fc, sh::swz_rep(0)));
+    m.emit(Op::kAdd, D(sa, 0x1), R(sa), sh::msrc(m.imm_f(-4.5f, 0, 0, 0)));
+    m.emit(Op::kF2I, D(sa, 0x1), R(sa));
+    m.emit(Op::kIMul, D(sa, 0x1), R(sa), sh::msrc(m.imm_u(16, 0, 0, 0)));
+    if (kill) {
+        const uint32_t c = m.temp();
+        m.emit(Op::kSlt, D(c), I(a), sh::msrc(m.imm_f(0, 0, 0, 0)));
+        m.emit(Op::kKill, {}, sh::rsrc(c, sh::swz_rep(1)));
+    }
+    sh::Dst none;
+    none.mask = 0xb;
+    sh::Inst& st = m.emit(Op::kStG, none, R(sa, sh::swz_rep(0)), R(v));
+    st.unit = 2;
+    m.emit(Op::kMov, O(o), R(v));
+    Env e;
+    for (uint32_t i = 0; i < 16; ++i) e.sbuf[1].push_back(u(0.5f * float(i) - 3.0f));
+    e.sbuf[2].assign(34, 0xa5a5a5a5u);
+    Opts op;
+    op.mutations = 60;
+    op.helpers = mode == 1 ? 0x1248u : 0;
+    Key k = key_rts();
+    k.depth_never = mode == 3;
+    const char* names[] = {"fs storage buffers", "fs storage buffers discard", "fs storage buffers early", "fs storage buffers never"};
+    run_fs(names[mode], m, k, e, op);
+}
+
 void t_fs_tex() {
     using T = sh::TexTarget;
     struct Case {
@@ -1434,6 +1605,97 @@ void t_vs_pressure() {
     op.tol = 1e-5f;
     op.scratch = 1;
     run_vs("vs pressure spilled", m, k, e, op);
+}
+
+// Early fragment tests with discard, a depth output and alpha to coverage: colour masked, depth ignored
+void t_fs_early() {
+    for (uint32_t v = 0; v < 2; ++v) {
+        sh::Module m = fs_module();
+        m.early_depth = true;
+        const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+        const uint32_t o = m.output(sh::Sem::kColor, 0), z = m.output(sh::Sem::kDepth, 0);
+        const uint32_t c = m.temp();
+        m.emit(Op::kSlt, D(c), I(a), sh::msrc(m.imm_f(0, 0, 0, 0)));
+        if (!v) m.emit(Op::kKill, {}, sh::rsrc(c, sh::swz_rep(2)));
+        m.emit(Op::kMov, O(o), I(a));
+        m.emit(Op::kMov, O(z), sh::abs(I(a)));
+        Key k = key_rts();
+        k.alpha_to_coverage = v == 1;
+        Env e;
+        Opts op;
+        op.mutations = 40;
+        run_fs(v ? "fs early tests a2c" : "fs early tests discard", m, k, e, op);
+    }
+}
+
+// Device atomics of every op on one storage buffer, some lanes on one word, some out of range
+void t_fs_atomics() {
+    const sh::AtomOp ops[] = {sh::AtomOp::kAdd, sh::AtomOp::kIMin, sh::AtomOp::kIMax, sh::AtomOp::kUMin, sh::AtomOp::kUMax,
+                              sh::AtomOp::kAnd, sh::AtomOp::kOr, sh::AtomOp::kXor, sh::AtomOp::kXchg, sh::AtomOp::kCmpXchg};
+    for (uint32_t k = 0; k < 10; ++k) {
+        sh::Module m = fs_module();
+        const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+        const uint32_t o = m.output(sh::Sem::kColor, 0);
+        const uint32_t t = m.temp(), v = m.temp(), w = m.temp(), q = m.temp();
+        m.sbuf(4, true);
+        // bytes 0 .. 30 for the first atomic, 32 .. 94 for the second (the IR runs lane groups one after the other):
+        // misaligned lanes, words past the end of the 16; op 4 all past the end
+        m.emit(Op::kMul, D(t), sh::abs(I(a)), sh::msrc(m.imm_f(3.0f, 1000.0f, 7.0f, 1.0f)));
+        m.emit(Op::kF2I, D(t), R(t));
+        m.emit(Op::kAnd, D(t, 0x1), R(t), sh::msrc(m.imm_u(0x1e, 0, 0, 0)));
+        m.emit(Op::kIAdd, D(t, 0x1), R(t), sh::msrc(m.imm_u(k & 1 ? 4 : 0, 0, 0, 0)));
+        m.emit(Op::kIAdd, D(t, 0x4), R(t, sh::swz_rep(1)), sh::msrc(m.imm_u(0, 0, 0xfffffff0u, 0)));
+        m.emit(Op::kIAdd, D(t, 0x1), R(t), sh::msrc(m.imm_u(k == 4 ? 64 : 0, 0, 0, 0)));
+        sh::Inst& at = m.emit(Op::kAtomG, D(v), R(t, sh::swz_rep(0)), R(t, sh::swz_rep(2)), R(t, sh::swz_rep(3)));
+        at.unit = 4, at.atom = ops[k];
+        m.emit(Op::kIMul, D(q, 0x1), R(t, sh::swz_rep(0)), sh::msrc(m.imm_u(2, 0, 0, 0)));
+        m.emit(Op::kAnd, D(q, 0x2), R(t, sh::swz_rep(0)), sh::msrc(m.imm_u(0, 2, 0, 0)));
+        m.emit(Op::kIAdd, D(q, 0x1), R(q), R(q, sh::swz_rep(1)));
+        m.emit(Op::kIAdd, D(t, 0x8), R(q, sh::swz_rep(0)), sh::msrc(m.imm_u(0, 0, 0, 32)));
+        sh::Inst& at2 = m.emit(Op::kAtomG, D(w, 0x1), R(t, sh::swz_rep(3)), R(t, sh::swz_rep(1)), R(v));
+        at2.unit = 4, at2.atom = ops[k];
+        m.emit(Op::kIAdd, D(v, 0x1), R(v), R(w));
+        m.emit(Op::kMov, O(o), R(v));
+        Env e;
+        for (uint32_t i = 0; i < 16; ++i) e.sbuf[4].push_back(i * 0x9e3779b9u ^ 0xfffffff0u * (i & 1));
+        Opts op;
+        op.mutations = k == 9 ? 60 : k == 0 ? 40 : 0;
+        op.helpers = k & 1 ? 0x8421u : 0;
+        char name[48];
+        std::snprintf(name, sizeof(name), "fs atomic %u", k);
+        run_fs(name, m, key_rts(), e, op);
+    }
+}
+
+// Vertex shader storage: per-vertex stores, loads past the end read 0, an unbound buffer reads 0 and drops stores
+void t_vs_storage() {
+    sh::Module m;
+    m.stage = sh::Stage::kVertex;
+    const uint32_t vid = m.input(sh::Sem::kVertexId, 0);
+    const uint32_t p = m.output(sh::Sem::kPosition, 0);
+    const uint32_t a = m.temp(), v = m.temp(), w = m.temp();
+    m.sbuf(0, false);
+    m.sbuf(3, true);
+    m.sbuf(5, true);
+    m.emit(Op::kIMul, D(a), sh::isrc(vid, sh::swz_rep(0)), sh::msrc(m.imm_u(4, 8, 12, 0)));
+    sh::Inst& ld = m.emit(Op::kLdG, D(v), R(a, sh::swz_rep(1)));
+    ld.unit = 0;
+    sh::Inst& ld2 = m.emit(Op::kLdG, D(w, 0x1), R(a, sh::swz_rep(0)));
+    ld2.unit = 5;
+    m.emit(Op::kIAdd, D(v, 0x1), R(v), R(w));
+    sh::Dst none;
+    sh::Inst& st = m.emit(Op::kStG, none, R(a, sh::swz_rep(2)), R(v));
+    st.unit = 3;
+    sh::Inst& st2 = m.emit(Op::kStG, none, R(a, sh::swz_rep(0)), R(v));
+    st2.unit = 5;
+    m.emit(Op::kI2F, O(p), R(v));
+    Key k;
+    Env e;
+    for (uint32_t i = 0; i < 40; ++i) e.sbuf[0].push_back(i * 0x01010101u + 7);
+    e.sbuf[3].assign(150, 0x5a5a5a5au);
+    Opts op;
+    op.mutations = 60;
+    run_vs("vs storage buffers", m, k, e, op);
 }
 
 // ---- random programs: typed temps (0-3 float, 4-7 int), control flow, relative access
@@ -1791,6 +2053,10 @@ int main(int argc, char** argv) {
         t_vs_pressure();
         t_lod_bias();
         t_fs_tex_ops();
+        for (uint32_t mode = 0; mode < 4; ++mode) t_fs_storage(mode);
+        t_fs_early();
+        t_vs_storage();
+        t_fs_atomics();
         t_clip_distances();
         t_alpha_coverage();
         t_vs_points();

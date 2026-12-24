@@ -95,6 +95,9 @@ struct Machine {
     std::vector<std::vector<uint32_t>> cf;
     uint32_t sr_pos[2][kMaxLanes] = {}; // thread_position_in_grid x / y
     uint32_t backfacing[kMaxLanes] = {};
+    // Fragment helper invocations: device stores of them are dropped (agx_nir_lower_frag_sidefx.c:67-71), atomics run
+    bool helper[kMaxLanes] = {};
+    bool write_before_test = false; // a lane wrote memory before its samples' depth/stencil tests
     TexFn tex;
     // Results
     std::map<uint32_t, uint32_t> vary[kMaxLanes];   // st_var index -> value
@@ -117,6 +120,7 @@ struct Machine {
     bool record = true;        // fill insts and fields
     // Loads in flight: registers (halves) per wait slot that may not be read before a wait
     std::vector<uint32_t> pending[2];
+    bool stores_pending[2] = {}; // per slot: stores and atomics without a return value, settled by a wait
 
     std::map<uint32_t, uint32_t>& tile_of(uint32_t l, uint32_t s) { return s ? xtile[(s - 1) % 3][l] : tile[l]; }
     const std::map<uint32_t, uint32_t>& tile_of(uint32_t l, uint32_t s) const { return s ? xtile[(s - 1) % 3][l] : tile[l]; }
@@ -389,7 +393,8 @@ struct Machine {
             } else if (op8 == 0x38) {
                 size = 2; // wait (applegpu.py:4475)
                 w.get(0, 8);
-                pending[w.get(8, 1)].clear();
+                const uint32_t ws = static_cast<uint32_t>(w.get(8, 1));
+                pending[ws].clear(), stores_pending[ws] = false;
             } else if (op7 == 0x62) {
                 // mov_imm (applegpu.py:2311, 2341)
                 w.get(0, 7);
@@ -411,6 +416,7 @@ struct Machine {
                     if (sr == 80) v = sr_pos[0][l];
                     else if (sr == 81) v = sr_pos[1][l];
                     else if (sr == 62) v = backfacing[l];
+                    else if (sr == 63) v = !helper[l]; // is_active_thread (agx_compile.c:1436-1442)
                     else fail("special register " + std::to_string(sr));
                     write(d, l, v);
                 }
@@ -622,6 +628,18 @@ struct Machine {
                     fail("stack_adjust constants");
                 stack_dwords += static_cast<int32_t>(sext(w.get(20, 4) | w.get(32, 4) << 4 | w.get(56, 8) << 8, 16));
                 if (stack_dwords < 0) fail("stack_adjust below 0");
+            } else if (op6 == 0x15) {
+                size = 8; // atomic (applegpu.py:5685)
+                w.get(0, 6);
+                atomic(w);
+            } else if (op8 == 0xf5) {
+                size = 2; // memory_barrier family (applegpu.py:6042): no slot may be pending (agx_insert_waits.c)
+                w.get(0, 16);
+                if (!pending[0].empty() || !pending[1].empty() || stores_pending[0] || stores_pending[1]) fail("barrier with memory operations pending");
+            } else if (op8 == 0x68) {
+                size = 2; // threadgroup_barrier (applegpu.py:5623)
+                w.get(0, 16);
+                if (!pending[0].empty() || !pending[1].empty() || stores_pending[0] || stores_pending[1]) fail("barrier with memory operations pending");
             } else if (op7 == 0x05 || op7 == 0x45) {
                 sized(6, 8, 47); // device_load / device_store (applegpu.py:4896)
                 w.get(0, 7);
@@ -863,7 +881,7 @@ struct Machine {
         if (shift == 3) shift = 2;
         const uint32_t slot = static_cast<uint32_t>(w.get(30, 1));
         if (av & 1) fail("odd memory base");
-        if (!ot && (ov & 1)) fail("odd memory index register");
+        if (!ot && ((ov & 1) || ov >> 8)) fail("odd memory index register or high bits");
         if (w.get(26, 1) != 1 || w.get(28, 2) != 0 || w.get(50, 2) != 0 || (store ? w.get(45, 2) != 2 || w.get(44, 1) : w.get(44, 3) != 4))
             fail("memory constants");
         const uint32_t item = fmt == 1 || fmt == 3 || fmt == 6 || fmt == 7 ? 2 : fmt == 2 ? 4 : 1;
@@ -892,7 +910,8 @@ struct Machine {
                 if (store) {
                     check_pending(dh, r32 ? 32 : 16);
                     const uint32_t v = r32 ? g32(dh, l) : r[dh & 255][l];
-                    for (uint32_t i = 0; i < item; ++i) (*b)[o + i] = static_cast<uint8_t>(v >> (8 * i));
+                    for (uint32_t i = 0; i < item && !helper[l]; ++i) (*b)[o + i] = static_cast<uint8_t>(v >> (8 * i));
+                    if (!helper[l] && !(tested_s[l] & all_samples())) write_before_test = true;
                 } else {
                     uint32_t raw = 0;
                     for (uint32_t i = 0; i < item; ++i) raw |= static_cast<uint32_t>((*b)[o + i]) << (8 * i);
@@ -915,6 +934,59 @@ struct Machine {
         }
         if (!store)
             for (uint32_t i = 0; i < k * (r32 ? 2 : 1); ++i) pending[slot].push_back(rv + i);
+        else
+            stores_pending[slot] = true;
+    }
+
+    // applegpu.py:5685-5710 with Mesa's constants (agx_opcodes.py:311-314): bit 45 coherency 0, 46 set
+    void atomic(const Bits& w) {
+        const uint32_t op = static_cast<uint32_t>(w.get(6, 4));
+        const uint32_t rv = static_cast<uint32_t>(w.get(10, 6) | w.get(40, 2) << 6);
+        const bool ret = w.get(47, 1);
+        const uint32_t av = static_cast<uint32_t>(w.get(16, 4) | w.get(36, 4) << 4), at = static_cast<uint32_t>(w.get(27, 1));
+        const uint32_t ov = static_cast<uint32_t>(w.get(20, 4) | w.get(32, 4) << 4 | w.get(56, 8) << 8);
+        const bool ot = w.get(24, 1), ou = w.get(25, 1);
+        const uint32_t slot = static_cast<uint32_t>(w.get(30, 1)), sv = static_cast<uint32_t>(w.get(48, 8));
+        if (w.get(26, 1) != 1 || w.get(28, 2) || w.get(31, 1) != 1 || w.get(42, 3) != 4 || w.get(45, 2) != 2) fail("atomic constants");
+        if (op == 1 || op > 10) fail("atomic op not modelled");
+        if ((av & 1) || (sv & 1) || (ret && (rv & 1)) || (!ot && ((ov & 1) || ov >> 8))) fail("odd atomic register");
+        if (!ret && rv) fail("atomic destination without return");
+        for (uint32_t l = 0; l < lanes && err.empty(); ++l) {
+            if (!(exec >> l & 1)) continue;
+            const uint64_t base = at ? u64(av) : (check_pending(av, 64), static_cast<uint64_t>(g32(av, l)) | static_cast<uint64_t>(g32(av + 2, l)) << 32);
+            int64_t idx;
+            if (ot) idx = sext(ov, 16);
+            else {
+                check_pending(ov, 32);
+                idx = ou ? static_cast<int64_t>(g32(ov, l)) : sext(g32(ov, l), 32);
+            }
+            const uint64_t addr = (base & ~uint64_t{3}) + static_cast<uint64_t>(idx * 4);
+            uint64_t o = 0;
+            std::vector<uint8_t>* b = buffer_at(addr, 4, o);
+            if (!b) { fail("atomic outside buffers"); return; }
+            check_pending(sv, op == 3 ? 64 : 32);
+            const uint32_t x = g32(sv, l), cmp = op == 3 ? g32(sv + 2, l) : 0;
+            uint32_t old = 0;
+            for (uint32_t i = 0; i < 4; ++i) old |= static_cast<uint32_t>((*b)[o + i]) << (8 * i);
+            uint32_t nv = old;
+            switch (op) {
+            case 0: nv = old + x; break;
+            case 2: nv = x; break;
+            case 3: nv = old == cmp ? x : old; break;
+            case 4: nv = std::min(old, x); break;
+            case 5: nv = static_cast<uint32_t>(std::min(static_cast<int32_t>(old), static_cast<int32_t>(x))); break;
+            case 6: nv = std::max(old, x); break;
+            case 7: nv = static_cast<uint32_t>(std::max(static_cast<int32_t>(old), static_cast<int32_t>(x))); break;
+            case 8: nv = old & x; break;
+            case 9: nv = old | x; break;
+            case 10: nv = old ^ x; break;
+            }
+            for (uint32_t i = 0; i < 4; ++i) (*b)[o + i] = static_cast<uint8_t>(nv >> (8 * i));
+            if (!(tested_s[l] & all_samples())) write_before_test = true;
+            if (ret) write({rv, 32}, l, old);
+        }
+        if (ret) pending[slot].push_back(rv), pending[slot].push_back(rv + 1);
+        else stores_pending[slot] = true;
     }
 
     // applegpu.py:5322-5620

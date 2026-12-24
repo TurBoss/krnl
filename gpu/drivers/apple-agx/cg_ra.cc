@@ -33,6 +33,13 @@ bool tuple_def(const LInst& i) {
            i.d64;
 }
 
+// Sources read as a whole register group
+bool group_src(const LInst& i, uint32_t k) {
+    if (i.op == LOp::kTex) return k < 3;
+    if (i.op == LOp::kAtomic) return k == 0 || k == 2;
+    return k == 0 && (i.op == LOp::kStTile || i.op == LOp::kLoad || i.op == LOp::kStore);
+}
+
 template <class F> void members(const Lir& L, uint32_t v, F f) {
     const uint32_t g = L.vregs[v].group;
     if (g == kNoV) return f(v);
@@ -49,7 +56,7 @@ template <class F> void uses(const Lir& L, const LInst& i, F f) {
     for (uint32_t k = 0; k < 4; ++k) {
         const Opd& o = i.s[k];
         if (o.k != Opd::K::kV && o.k != Opd::K::kV16) continue;
-        if ((k == 0 && i.op == LOp::kStTile) || i.op == LOp::kTex) members(L, o.v, f);
+        if (group_src(i, k)) members(L, o.v, f);
         else f(o.v);
     }
 }
@@ -267,6 +274,8 @@ struct Ra {
         s.abs = o.abs, s.neg = o.neg, s.sx = o.sx;
         return s;
     }
+    // 64-bit address: a uniform pair or a register pair group
+    isa::Src base64(const Opd& o) const { return o.k == Opd::K::kV ? isa::r64(phys[o.v]) : isa::u64(o.v); }
     isa::Src samples(const Opd& o) const { return o.k == Opd::K::kNone ? isa::imm8(0xff) : src(o); }
     isa::Dst dst(const LInst& i) const {
         if (i.d16) return isa::d16(phys[i.d] * 2);
@@ -312,9 +321,21 @@ struct Ra {
             case LOp::kLoad: {
                 const bool reg = i.s[1].k == Opd::K::kV;
                 const isa::Src off = reg ? src(i.s[1]) : isa::imm16(static_cast<int32_t>(i.aux3));
-                e.device_load(static_cast<isa::MemFmt>(i.aux), i.aux2, isa::r32(phys[i.d]), isa::u64(i.s[0].v), off, reg, 0, 0);
+                e.device_load(static_cast<isa::MemFmt>(i.aux), i.aux2, isa::r32(phys[i.d]), base64(i.s[0]), off, reg, 0, 0);
                 break;
             }
+            case LOp::kAtomic: {
+                const isa::Src r = i.d != kNoV ? isa::r32(phys[i.d]) : isa::Src{};
+                e.atomic(static_cast<isa::AtomicOp>(i.aux), r, base64(i.s[0]), src(i.s[1]), true, isa::r32(phys[i.s[2].v]), 0);
+                break;
+            }
+            case LOp::kBarrier:
+                if (i.aux == 0) e.threadgroup_barrier();
+                else e.memory_barrier(i.aux >> 8 & 3, i.aux >> 4 & 3, i.aux & 15);
+                break;
+            case LOp::kStore:
+                e.device_store(static_cast<isa::MemFmt>(i.aux), i.aux2, isa::r32(phys[i.s[2].v]), base64(i.s[0]), src(i.s[1]), true, 0, 0);
+                break;
             case LOp::kWait: e.wait(i.aux); break;
             case LOp::kIter: e.iter(isa::d32(phys[i.d]), i.aux2, i.aux, i.aux3, kFsCfW); break;
             case LOp::kLdcf: e.ldcf(isa::d32(phys[i.d]), i.aux2, i.aux); break;
@@ -397,8 +418,8 @@ bool choose(const Lir& L, const Ra& ra, Spills& sp, Vec<uint32_t>& victims, cons
     Vec<uint8_t> whole;
     if (!whole.resize(L.groups.size()) || !sp.grow(static_cast<uint32_t>(L.vregs.size()))) return why = "out of memory", false;
     for (const LInst& i : L.code)
-        for (uint32_t k = 0; k < (i.op == LOp::kTex ? 3u : i.op == LOp::kStTile ? 1u : 0u); ++k)
-            if (i.s[k].k == Opd::K::kV && L.vregs[i.s[k].v].group != kNoV) whole[L.vregs[i.s[k].v].group] = 1;
+        for (uint32_t k = 0; k < 4; ++k)
+            if (group_src(i, k) && i.s[k].k == Opd::K::kV && L.vregs[i.s[k].v].group != kNoV) whole[L.vregs[i.s[k].v].group] = 1;
     const uint32_t s = ra.fail_at;
     Vec<uint32_t> cand;
     for (uint32_t v = 0; v < ra.nv; ++v) {
@@ -478,7 +499,7 @@ bool rewrite(Lir& L, const Ra& ra, Spills& sp, const Vec<uint32_t>& victims, con
             o.v = t;
         }
         ok &= code.push(in);
-        const bool async = in.op == LOp::kLoad || in.op == LOp::kTex;
+        const bool async = in.op == LOp::kLoad || in.op == LOp::kTex || in.op == LOp::kAtomic;
         defs(L, in, [&](uint32_t v) {
             if (v >= now.size() || !now[v]) return;
             if (async) ok &= after_wait.push(v);

@@ -34,6 +34,9 @@ enum class LOp : uint8_t {
     kIter,    // d group of count, aux cf, aux2 persp
     kLdcf,    // d group of 3 * count, aux cf
     kStVar,   // s0, aux index
+    kStore,   // s0 base (kU pair or 64-bit group), s1 32-bit word index, s2 value, aux fmt, aux2 mask
+    kAtomic,  // d old value or kNoV, s0 base as kStore, s1 word index, s2 data group (cmpxchg: new, comparand), aux op
+    kBarrier, // aux 0 threadgroup_barrier, else memory_barrier a << 8 | b << 4 | c
     kTex,     // d group, s0 coords group, s1 lod (kV16) or gradient group, s2 compare ref and offset group;
               // aux dim | mask << 4 | load << 8 | LOD mode << 12 | compare << 16 | offset << 17 | gather << 18 | lodq << 21
     kStTile,  // s0 group, aux fmt, aux2 mask, aux3 offset, s1 sample mask (kImm, kNone all samples)
