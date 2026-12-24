@@ -90,7 +90,7 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
 - **Console**: UART4 (the `stdout-path` of Linux' `ci20.dts`), 115200 8N1. The HAL opens its clock
   gate, selects the pin function and sets the divisor, so it does not depend on the boot loader.
   The Ingenic UART is a 16550 with 32-bit registers that stops when bit 4 of the FIFO control
-  register is cleared; `cons-srv` knows it as `kConsoleIngenicMmio`.
+  register is cleared: the HAL reports `kConsoleIngenicMmio`, served by the `ns-16550` driver.
 - **Interrupts**: the INTC with two banks of 32 level-triggered sources on IP2. A source is masked
   when it is delivered and unmasked by the kernel after its owner serviced the device.
   GPIO pins follow as interrupt 64 + port * 32 + pin; the HAL serves the six port sources of the

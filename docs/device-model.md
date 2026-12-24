@@ -254,7 +254,29 @@ reordered or torn, and compares the replay with the requests and with `e2fsck`. 
 clock of their own (`scripts/fake-kernel.h`). `/ext2/bin/bench_disk` reads and writes a known pattern from several processes; to see late
 answers, slow the disk of QEMU down once it is loaded (`block_set_io_throttle`).
 
+## Serial ports
+
+`cons-srv` holds no UART code. The drivers in `serial/drivers/<vendor>-<function>` are linked into
+it and hand out `serial::SerialDev` instances (`serial/drivers/serial_drv.h`): send one byte or
+report the transmitter busy, take one received byte, and optionally enable the receive interrupt,
+set speed and format, or move to another port of the bus. `probe_ports()` in
+`serial/drivers/probe.cc` turns the console the kernel reports (`abi::ConsoleDevInfo`, filled by
+the HAL) into the first port and adds the further ones of the machine; `cons-srv` serves them as
+`/dev/ttyS<n>` with its line discipline and uses the first as `/dev/cons`. Without a port, or with
+one that does not answer, console text goes to the kernel log.
+
+| Driver | Hardware |
+|---|---|
+| `ns-16550` | 16450/16550 in memory with a register spacing of 1, 4, 8 or 256 bytes, 8-bit or 32-bit accesses (DW-APB, Ingenic), and the PC ports COM1 to COM4 |
+| `arm-pl011` | ARM PrimeCell PL011 |
+| `zilog-z8530` | Z8530 SCC and Z85C30 ESCC channels (Power Mac, Sun4m, NeXT, X68030) |
+| `apple-s5l` | Apple Silicon UART |
+
+Only the PC ports take a speed and format so far: the other drivers have no clock rate to compute
+a divisor from and keep what the firmware or the HAL set. `cons-srv` serves at most four ports.
+
 ## 3. Planned Next Step: Scoped Per-Device Hardware Capabilities
+
 To move device register I/O completely out of the HAL into standalone user-space PCI drivers (`virtio-blk-drv`, `virtio-net-drv`, `e1000-drv`, `fb-drv`):
 1. `kMapMmio` — map only a bound device's BAR physical range (uncached/device memory) into the driver's address space.
 2. `kAllocDma` — allocate contiguous physical pages returning `(va, pa)` for descriptor rings / virtqueues.

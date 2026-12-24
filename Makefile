@@ -1530,10 +1530,22 @@ $(LIBCXX_LIB): $(USER_DIR)/libcxx_new.o $(USER_DIR)/libcxx_cxa_abi.o $(USER_DIR)
 	rm -f $@ && $(AR) rcs $@ $^
 
 # Core system servers (srv/), block subsystem (blk/), and networking subsystem (net/).
-$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc user/common/open_files.h $(HW_HDRS) include/abi/tty.h user/common/memops.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h user/common/terminal_input.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
+SERIAL_DRVS := ns-16550 arm-pl011 zilog-z8530 apple-s5l
+SERIAL_DRV_H := serial/drivers/serial_drv.h user/common/mem.h user/common/vec.h
+SERIAL_DRV_OBJS := $(USER_DIR)/serial_probe.o $(SERIAL_DRVS:%=$(USER_DIR)/serial_%.o)
+
+$(SERIAL_DRVS:%=$(USER_DIR)/serial_%.o): $(USER_DIR)/serial_%.o: serial/drivers/%/driver.cc $(SERIAL_DRV_H) $(HW_HDRS) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -c srv/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o $(USER_LIB)
+	$(CXX) $(USER_CXXFLAGS) -Iserial -c $< -o $@
+
+$(USER_DIR)/serial_probe.o: serial/drivers/probe.cc $(SERIAL_DRV_H) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iserial -c $< -o $@
+
+$(USER_DIR)/cons-srv.elf: srv/cons-srv/main.cc $(SERIAL_DRV_OBJS) $(SERIAL_DRV_H) user/common/open_files.h include/abi/tty.h user/common/memops.h user/common/ring_client.h user/common/ready_files.h user/common/shm_map.h user/common/terminal_input.h $(ABI_HDRS) gpu/core/vec.h user/common/vec.h gpu/core/mem.h user/common/mem.h $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iserial -c srv/cons-srv/main.cc -o $(USER_DIR)/cons-srv.o
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/cons-srv.o $(SERIAL_DRV_OBJS) $(USER_LIB)
 
 $(USER_DIR)/parport-drv.elf: srv/parport-drv/main.cc srv/parport-drv/parport.h include/abi/modinfo.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)

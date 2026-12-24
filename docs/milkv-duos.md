@@ -75,7 +75,7 @@ The board's U-Boot numbers the microSD card as `mmc 0` on a standard Duo S image
   (`01110`) for RAM and strongly-ordered IO (`10010`) for MMIO. Without them C906
   atomics (`amoswap.w`) fault, and PTE-to-physical conversion masks PPN bits `[53:10]`.
 - Drives the DW-APB UART with 32-bit stride-4 accesses and advertises
-  `kConsoleDwApbMmio` to `cons-srv`.
+  `kConsoleDwApbMmio`, served by the `ns-16550` serial driver.
 - Routes PLIC interrupts through the hart-0 S-mode context (context 1).
 - Enables `scounteren.TM` for user-mode `rdtime`.
 - Leaves networking to a future SG2000 DWMAC 3.70a driver (`net_mmio_phys = 0`).

@@ -17,7 +17,7 @@ make ARCH=aarch64 PLATFORM=apple-silicon all
 | Subsystem | Compatible(s) | Implementation |
 | :--- | :--- | :--- |
 | **Interrupt Controller** | `apple,aic`, `apple,aic2`, `apple,aic3` | `hal/common/apple_aic.h` (AIC v1, multi-die AIC v2/v3, Fast IPI MSRs, FIQ timer) |
-| **Serial Console** | `apple,s5l-uart` | `hal/common/apple_s5l_uart.h`, `srv/cons-srv/main.cc` (`kConsoleAppleS5lMmio`) |
+| **Serial Console** | `apple,s5l-uart` | `hal/common/apple_s5l_uart.h`, `serial/drivers/apple-s5l/driver.cc` (`kConsoleAppleS5lMmio`) |
 | **IOMMU (DART)** | `apple,t8103/t6000/t8110/t8122/t8132/t8142-dart` | `hal/common/apple_dart.h` (t8020 4K/16K, t6000/t8110–t8142 256-stream, 44-bit PA, unlock) |
 | **PMGR & Watchdog** | `apple,pmgr`, `apple,wdt` (`t8103`–`t8142`) | `hal/aarch64/apple-silicon/platform.h` (power domains, SoC gen M1–M5, hardware reboot) |
 | **PCIe Root Complex** | `apple,pcie`, `apple,t8122/t8132/t8142-pcie` | `hal/aarch64/apple-silicon/pcie.h` (ECAM, decoupled `phy%d`, gen-aware REFCLK, RID2SID, MSI) |
