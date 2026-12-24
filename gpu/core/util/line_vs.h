@@ -1,0 +1,52 @@
+// Smooth and stippled lines for drivers without a geometry stage: each segment is an instance, the vertex stage reads
+// the inputs of both ends, runs the user's code for each and places the corners; fragment variants cover and stipple
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "core/pipe.h"
+#include "core/shader/ir.h"
+#include <stdint.h>
+
+namespace gpu::core::util {
+
+// Generic vertex inputs the vertex stage adds: those of the segment's end at location | kLineEndLoc (the user's at
+// their location are the start's), the corner number in .x of kLineCornerLoc (float: 0 to 3, or 0 and 1)
+inline constexpr uint8_t kLineEndLoc = 0x80, kLineCornerLoc = 0x7f;
+// Flat varying: the window positions of the clipped segment's start (.xy) and end (.zw) on the rasterizer's grid
+inline constexpr uint8_t kLineSegVarying = 0xfe;
+inline constexpr uint32_t kLineVsVec4s = 2, kLineFsVec4s = 5;
+
+struct LineVs {
+    // Quads: corners 0 to 3 are a triangle strip (start and end on one side, then on the other) of the window
+    // rectangle half the width plus one pixel to each side and one pixel beyond the ends, with the values of the
+    // clipped ends. Else two corners, the ends as the user's code gives them, for the rasterizer's own lines
+    bool quad = false;
+    bool halfz = false, zclip = true; // clip range [0, w] or [-w, w] of z; near and far planes clip
+    uint32_t subpixel_bits = 4;       // window positions on the grid of 2^-bits pixel (1 to 7), else of 1/256
+    uint64_t flat = 0;                // outputs from the provoking end (bit per output of the user's module)
+    bool first = false;               // the provoking end is the start
+    uint16_t binding = 0;             // constant buffer of line_vs_params()
+};
+
+// vec4 0 = (viewport scale x, y, centre x, y), vec4 1 = (1 / scale x, 1 / scale y, half width, 0); width at least 1
+void line_vs_params(const pipe::Viewport& vp, float width, uint32_t* w);
+
+// Vertex module for the segments of module vs. Clips each segment as GL clips lines (view volume, w > 0), the
+// near and far planes with zclip. False for inputs other than generic ones, outputs of layers, viewports, clip or
+// cull distances, memory operations, relative input or output addressing, returns inside loops.
+bool line_vs(const gpu::shader::Module& vs, const LineVs& o, gpu::shader::Module& out);
+
+// vec4 0-3: the 16 stipple pattern bits as 0.0 / 1.0, vec4 4 = (factor, 1 / factor, half width, 0); factor at least 1
+void line_fs_params(uint32_t factor, uint32_t pattern, float width, uint32_t* w);
+
+// Fragment variant of module in for the segments of line_vs(): `quad` multiplies the alpha of the colour outputs by the
+// coverage of the pixel square (GL 2.1 section 3.4.2) and kills pixels it does not cover, else the rasterizer drew
+// the line. With stipple, pixels are killed by the pattern (aliased: one counter step per pixel along the major axis,
+// GL 2.1 section 3.4.2) or their coverage weighted with it, the counter restarting at each segment. Constants at
+// binding *b (the first free one). FragCoord has to be the window position of line_vs_params' viewport (y down).
+// False when in reads kLineSegVarying or addresses colour outputs relatively.
+bool line_fs(const gpu::shader::Module& in, bool quad, bool stipple, gpu::shader::Module& out, uint16_t* b);
+
+} // namespace gpu::core::util

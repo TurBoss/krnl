@@ -3016,6 +3016,7 @@ GPU_CORE_OBJS := \
 	$(USER_DIR)/gpu_ir_tgsi.o \
 	$(USER_DIR)/gpu_sw_tnl.o \
 	$(USER_DIR)/gpu_prim_aa.o \
+	$(USER_DIR)/gpu_line_vs.o \
 	$(USER_DIR)/gpu_fallback_geom.o
 
 # Code shared by the NVIDIA drivers: VBIOS, init scripts, PLLs, DDC/AUX, the NV50 and GF119 EVO
@@ -3415,6 +3416,10 @@ $(USER_DIR)/gpu_sw_tnl.o: gpu/core/util/sw_tnl.cc gpu/core/util/sw_tnl.h gpu/cor
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/gpu_prim_aa.o: gpu/core/util/prim_aa.cc gpu/core/util/prim_aa.h $(GPU_CORE_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/gpu_line_vs.o: gpu/core/util/line_vs.cc gpu/core/util/line_vs.h gpu/core/util/prim_aa.h $(GPU_CORE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

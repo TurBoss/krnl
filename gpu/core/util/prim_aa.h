@@ -40,6 +40,16 @@ uint64_t line_aa_flat(const gpu::Vec<gpu::shader::Io>& vs_out, const gpu::Vec<gp
 // Raster state of the quads: neither culled, offset nor two-sided, the fragment program has the stipple
 void line_aa_raster(pipe::Raster& rs);
 
+// Copy of fragment module in after the code cov_code(out, ctx) emits ahead of it, which leaves a coverage in .x of the
+// temp it returns (kNoRel: fails). Before each return the colour outputs' alpha is multiplied by it (scale) and pixels
+// of coverage <= 0 are killed (kill); front facing reads true (front_true). False when colour outputs are addressed
+// relatively.
+struct CovVariant {
+    bool front_true = false, scale = true, kill = false;
+};
+bool coverage_variant(const gpu::shader::Module& in, gpu::shader::Module& out, const CovVariant& o,
+                      uint32_t (*cov_code)(gpu::shader::Module&, const void*), const void* ctx);
+
 // Smooth points the rasterizer draws as squares of their size with PointCoord across them: the copy of fragment
 // module in that multiplies the alpha of its colour outputs by clamp(size / 2 - distance from the centre, 0, 1),
 // Mesa's approximation of the covered area; the size comes from the PointCoord derivative. False when it

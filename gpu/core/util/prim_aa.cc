@@ -174,31 +174,32 @@ bool line_aa_gs(const gpu::Vec<S::Io>& vs_out, uint64_t flat, bool first, S::Mod
     return !m.failed();
 }
 
-namespace {
-
-// The coverage variant of fragment module in: cov(out) emits the coverage into the .x of a temp it returns, the
-// colour outputs then go to temps and are written with their alpha times it before each return. Front facing
-// reads true for front_true.
-template <class Cov> bool cov_variant(const S::Module& in, S::Module& out, bool front_true, Cov cov_code) {
+bool coverage_variant(const S::Module& in, S::Module& out, const CovVariant& o, uint32_t (*cov_code)(S::Module&, const void*),
+                      const void* ctx) {
     using S::Op;
-    const uint32_t cov = cov_code(out);
+    const uint32_t cov = cov_code(out, ctx);
     if (cov == S::kNoRel) return false;
     const uint32_t yes = out.imm_u(~0u, ~0u, ~0u, ~0u);
     gpu::Vec<uint32_t> shadow;
     gpu::Vec<uint8_t> wmask;
     for (const S::Io& io : in.outputs)
-        if (!shadow.push(io.sem == S::Sem::kColor ? out.temp() : S::kNoRel) || !wmask.push(0)) return false;
+        if (!shadow.push(io.sem == S::Sem::kColor && o.scale ? out.temp() : S::kNoRel) || !wmask.push(0)) return false;
     for (const S::Inst& i : in.code) {
         if (i.dst.file == S::File::kOutput && i.dst.index < shadow.size() && shadow[i.dst.index] != S::kNoRel) {
             if (i.dst.rel != S::kNoRel) return false;
             wmask[i.dst.index] |= i.dst.mask;
         }
     }
+    const uint32_t dead = o.kill ? out.temp() : 0;
     auto epilogue = [&] {
-        for (uint32_t o = 0; o < shadow.size(); ++o) {
-            if (shadow[o] == S::kNoRel || !wmask[o]) continue;
-            if (wmask[o] & 7) out.emit(Op::kMov, S::odst(o, wmask[o] & 7), S::rsrc(shadow[o]));
-            if (wmask[o] & 8) out.emit(Op::kMul, S::odst(o, 8), S::rsrc(shadow[o]), S::rsrc(cov, S::swz_rep(0)));
+        for (uint32_t k = 0; k < shadow.size(); ++k) {
+            if (shadow[k] == S::kNoRel || !wmask[k]) continue;
+            if (wmask[k] & 7) out.emit(Op::kMov, S::odst(k, wmask[k] & 7), S::rsrc(shadow[k]));
+            if (wmask[k] & 8) out.emit(Op::kMul, S::odst(k, 8), S::rsrc(shadow[k]), S::rsrc(cov, S::swz_rep(0)));
+        }
+        if (o.kill) {
+            out.emit(Op::kSle, S::rdst(dead, 0x1), S::rsrc(cov, S::swz_rep(0)), S::msrc(out.imm_f(0.0f, 0.0f, 0.0f, 0.0f)));
+            out.emit(Op::kKill, {}, S::rsrc(dead, S::swz_rep(0)));
         }
     };
     int depth = 0;
@@ -212,15 +213,13 @@ template <class Cov> bool cov_variant(const S::Module& in, S::Module& out, bool 
         if (i.dst.file == S::File::kOutput && i.dst.index < shadow.size() && shadow[i.dst.index] != S::kNoRel)
             i.dst.file = S::File::kTemp, i.dst.index = shadow[i.dst.index];
         for (S::Src& x : i.src)
-            if (front_true && x.file == S::File::kInput && x.index < in.inputs.size() && in.inputs[x.index].sem == S::Sem::kFrontFace)
+            if (o.front_true && x.file == S::File::kInput && x.index < in.inputs.size() && in.inputs[x.index].sem == S::Sem::kFrontFace)
                 x.file = S::File::kImm, x.index = yes, x.rel = S::kNoRel;
-        out.code.push(i);
+        if (!out.code.push(i)) return false;
     }
     if (!last_ret) epilogue();
     return !out.failed();
 }
-
-} // namespace
 
 bool line_aa_fs(const S::Module& in, S::Module& out, uint16_t* b) {
     using S::Op;
@@ -232,7 +231,10 @@ bool line_aa_fs(const S::Module& in, S::Module& out, uint16_t* b) {
     for (const S::ConstBuf& cb : in.cbufs)
         if (cb.binding >= bind) bind = static_cast<uint16_t>(cb.binding + 1);
     *b = bind;
-    return cov_variant(in, out, true, [bind](S::Module& o) {
+    CovVariant cv;
+    cv.front_true = true;
+    return coverage_variant(in, out, cv, [](S::Module& o, const void* ctx) {
+        const uint16_t bind = *static_cast<const uint16_t*>(ctx);
         o.cbuf(bind, kLineAaVec4s);
         const uint32_t lv = o.input(S::Sem::kGeneric, kLineVarying, S::Interp::kNoPerspective, 0xf);
         const S::Src lvs = S::isrc(lv), c1 = S::csrc(bind, 1);
@@ -267,14 +269,14 @@ bool line_aa_fs(const S::Module& in, S::Module& out, uint16_t* b) {
         cs.dst.sat = true;
         o.emit(Op::kMul, S::rdst(cov, 0x1), S::rsrc(a, S::swz_rep(2)), S::rsrc(s, S::swz_rep(2)));
         return cov;
-    });
+    }, &bind);
 }
 
 bool point_aa_fs(const S::Module& in, S::Module& out) {
     using S::Op;
     out = S::Module{};
     if (in.stage != S::Stage::kFragment || !out.copy_header(in)) return false;
-    return cov_variant(in, out, false, [](S::Module& o) {
+    return coverage_variant(in, out, CovVariant{}, [](S::Module& o, const void*) {
         const uint32_t pc = o.input(S::Sem::kPointCoord, 0, S::Interp::kSmooth, 0x3);
         const uint32_t cov = o.temp(), t = o.temp();
         // size = 1 / |d PointCoord.x / dx|; coverage = clamp(size / 2 - |PointCoord - 0.5| size, 0, 1)
@@ -288,7 +290,7 @@ bool point_aa_fs(const S::Module& in, S::Module& out) {
                             S::neg(S::rsrc(t, S::swz_rep(3))));
         c.dst.sat = true;
         return cov;
-    });
+    }, nullptr);
 }
 
 bool poly_stipple_fs(const S::Module& in, S::Module& out, uint32_t units, uint8_t* unit) {
