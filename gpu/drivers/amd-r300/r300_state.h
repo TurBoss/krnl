@@ -6,6 +6,7 @@
 #pragma once
 
 #include "core/shader/fmath.h"
+#include "core/util/sw_fmt.h"
 #include "drivers/common/fixed_util.h"
 #include "drivers/common/tnl.h"
 #include "drivers/fb_drv.h"
@@ -33,15 +34,15 @@ inline uint32_t tx_format(PipeFmt f, bool r500 = false) {
     switch (f) {
     case PipeFmt::kZ16Unorm: return kTx16;
     case PipeFmt::kZ24UnormS8Uint: return r500 ? kTx24_8 : kTx16_16;
-    case PipeFmt::kB8G8R8A8Unorm: case PipeFmt::kR8G8B8A8Unorm: return kTx8888;
+    case PipeFmt::kB8G8R8A8Unorm: case PipeFmt::kR8G8B8A8Unorm: case PipeFmt::kB8G8R8A8Srgb: case PipeFmt::kR8G8B8A8Srgb: return kTx8888;
     case PipeFmt::kB5G6R5Unorm: return kTx565;
     case PipeFmt::kB4G4R4A4Unorm: return kTx4444;
     case PipeFmt::kB5G5R5A1Unorm: return kTx1555;
     case PipeFmt::kR8Unorm: return kTxI8;
     case PipeFmt::kR8G8Unorm: return 3u;
-    case PipeFmt::kBc1Unorm: return kTxDxt1;
-    case PipeFmt::kBc2Unorm: return kTxDxt3;
-    case PipeFmt::kBc3Unorm: return kTxDxt5;
+    case PipeFmt::kBc1Unorm: case PipeFmt::kBc1Srgb: return kTxDxt1;
+    case PipeFmt::kBc2Unorm: case PipeFmt::kBc2Srgb: return kTxDxt3;
+    case PipeFmt::kBc3Unorm: case PipeFmt::kBc3Srgb: return kTxDxt5;
     default: return 0xffu;
     }
 }
@@ -242,11 +243,11 @@ inline uint32_t tx_selects(PipeFmt f, bool dxt_swizzle, bool r500 = false) {
     auto sel = [](uint32_t r, uint32_t g, uint32_t b, uint32_t a) { return a << 9 | r << 12 | g << 15 | b << 18; };
     switch (f) {
     case PipeFmt::kZ16Unorm: case PipeFmt::kZ24UnormS8Uint: return sel(tx_depth_comp(f, r500), kTxSelZero, kTxSelZero, kTxSelOne);
-    case PipeFmt::kR8G8B8A8Unorm: return sel(0, 1, 2, 3);
+    case PipeFmt::kR8G8B8A8Unorm: case PipeFmt::kR8G8B8A8Srgb: return sel(0, 1, 2, 3);
     case PipeFmt::kB5G6R5Unorm: return sel(2, 1, 0, kTxSelOne);
     case PipeFmt::kR8Unorm: return sel(0, kTxSelZero, kTxSelZero, kTxSelOne);
     case PipeFmt::kR8G8Unorm: return sel(0, 1, kTxSelZero, kTxSelOne);
-    case PipeFmt::kBc1Unorm: case PipeFmt::kBc2Unorm: case PipeFmt::kBc3Unorm:
+    case PipeFmt::kBc1Unorm: case PipeFmt::kBc2Unorm: case PipeFmt::kBc3Unorm: case PipeFmt::kBc1Srgb: case PipeFmt::kBc2Srgb: case PipeFmt::kBc3Srgb:
         return dxt_swizzle ? sel(2, 1, 0, 3) : sel(0, 1, 2, 3); // UNVERIFIED: Mesa r300_texture.c:161-176
     default: return sel(2, 1, 0, 3);
     }
@@ -267,21 +268,24 @@ inline uint32_t tx_swizzle(uint32_t selects, const uint8_t* swizzle) {
 
 // TX_BORDER_COLOR in the texture's format (r5xx 11.9), as GL 4.6 8.14.2 (GL 2.1 3.8.8) asks: "the values of
 // TEXTURE_BORDER_COLOR are interpreted as an RGBA color to match the texture's internal format"; DXT in the order
-// of its decoded components, RGBA without the swizzle of the R400 (UNVERIFIED)
+// of its decoded components, RGBA without the swizzle of the R400 (UNVERIFIED); sRGB encoded, as GAMMA decodes the
+// border colour with the texels (UNVERIFIED)
 inline uint32_t tx_border(PipeFmt f, const float* rgba, bool dxt_swizzle, bool r500 = false) {
     float c[4];
     pipe::fmt_border(f, rgba, c);
+    if (pipe::fmt_info(f).srgb)
+        for (uint32_t k = 0; k < 3; ++k) c[k] = ::gpu::sw::srgb_encode(fm::clamp(c[k], 0.0f, 1.0f));
     auto q = [&c](uint32_t i, uint32_t bits) { return static_cast<uint32_t>(fm::iround(fm::clamp(c[i], 0.0f, 1.0f) * float((1u << bits) - 1u))); };
     switch (f) {
     case PipeFmt::kZ16Unorm: return q(0, 16);
     case PipeFmt::kZ24UnormS8Uint: return r500 ? q(0, 24) << 8 : q(0, 16) << 16;
-    case PipeFmt::kR8G8B8A8Unorm: return q(0, 8) | q(1, 8) << 8 | q(2, 8) << 16 | q(3, 8) << 24;
+    case PipeFmt::kR8G8B8A8Unorm: case PipeFmt::kR8G8B8A8Srgb: return q(0, 8) | q(1, 8) << 8 | q(2, 8) << 16 | q(3, 8) << 24;
     case PipeFmt::kB5G6R5Unorm: return q(2, 5) | q(1, 6) << 5 | q(0, 5) << 11;
     case PipeFmt::kB5G5R5A1Unorm: return q(2, 5) | q(1, 5) << 5 | q(0, 5) << 10 | q(3, 1) << 15;
     case PipeFmt::kB4G4R4A4Unorm: return q(2, 4) | q(1, 4) << 4 | q(0, 4) << 8 | q(3, 4) << 12;
     case PipeFmt::kR8Unorm: return q(0, 8);
     case PipeFmt::kR8G8Unorm: return q(0, 8) | q(1, 8) << 8;
-    case PipeFmt::kBc1Unorm: case PipeFmt::kBc2Unorm: case PipeFmt::kBc3Unorm:
+    case PipeFmt::kBc1Unorm: case PipeFmt::kBc2Unorm: case PipeFmt::kBc3Unorm: case PipeFmt::kBc1Srgb: case PipeFmt::kBc2Srgb: case PipeFmt::kBc3Srgb:
         if (!dxt_swizzle) return q(0, 8) | q(1, 8) << 8 | q(2, 8) << 16 | q(3, 8) << 24;
         [[fallthrough]];
     default: return q(2, 8) | q(1, 8) << 8 | q(0, 8) << 16 | q(3, 8) << 24;
@@ -352,7 +356,7 @@ inline TexRegs texture_regs(const pipe::TexBinding& b, uint32_t unit, uint32_t b
     r.format0 = ((w - 1u) & 0x7ffu) | ((h - 1u) & 0x7ffu) << 11 | txdepth | (last - first) << 26 | (pitched ? kTxPitchEn : 0u);
     const uint32_t dc = tx_depth_comp(t.fmt, r500);
     const uint32_t sel = raw && depth_fmt(t.fmt) ? dc << 9 | dc << 12 | dc << 15 | dc << 18 : tx_swizzle(tx_selects(t.fmt, r400_up, r500), t.swizzle);
-    r.format1 = tx_format(t.fmt, r500) | sel | (cube ? kTxCube : volume ? kTx3d : 0u);
+    r.format1 = tx_format(t.fmt, r500) | sel | (cube ? kTxCube : volume ? kTx3d : 0u) | (pipe::fmt_info(t.fmt).srgb ? kTxGamma : 0u);
     r.format2 = (pitched ? (pitch_texels - 1u) & 0x3fffu : 0u) | ((w - 1u) >> 11 & 1u) << 15 | ((h - 1u) >> 11 & 1u) << 16 | tx_format_msb(t.fmt, r500);
     const uint32_t at = base + static_cast<uint32_t>(t.mem.vram) + layout.offset(first);
     r.offset = at | (layout.macro(first) ? kTxOffsetMacro : 0u) | (layout.tiled_micro(first) ? kTxOffsetMicro : 0u);

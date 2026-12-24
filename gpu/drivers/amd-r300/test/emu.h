@@ -1026,6 +1026,7 @@ struct Card {
         uint32_t f0, f1, fmt, cpp, block, w, h, levels, faces, depth; // depth: layers of a volume, else 1
         uint32_t sel[4], border;
         bool dxt_bgra, micro, pitched, msb; // msb: R5xx TX_FORMAT2.TXFORMAT_MSB
+        bool gamma;                         // TX_FORMAT1.GAMMA: colour of texels and border sRGB decoded (UNVERIFIED)
         uint64_t base, size, off[16], face[16];
         uint32_t pitch[16];
         bool macro[16];
@@ -1044,6 +1045,9 @@ struct Card {
         if (t.msb && (!r500() || t.fmt != 6)) return fail("unit %u: texture format %u with TXFORMAT_MSB", u, t.fmt), false;
         if (t.fmt >= 18 || kCpp[t.fmt] < 0) return fail("unit %u: texture format %u", u, t.fmt), false;
         t.block = t.fmt >= 15 ? 4 : 1, t.cpp = t.msb ? 4u : static_cast<uint32_t>(kCpp[t.fmt]);
+        // "Only apply to 8bit or less components"
+        t.gamma = fm1 >> 21 & 1;
+        if (t.gamma && (t.msb || t.fmt == 1 || t.fmt == 4)) return fail("unit %u: GAMMA with texture format %u", u, t.fmt), false;
         for (int k = 0; k < 4; ++k) t.sel[k] = fm1 >> (k == 3 ? 9 : 12 + 3 * k) & 7;
         const uint32_t coord = fm1 >> 25 & 3;
         if (coord == 3) return fail("unit %u: TX_FORMAT1 %x", u, fm1), false;
@@ -1100,7 +1104,13 @@ struct Card {
         case 11: c[0] = f(0, 5), c[1] = f(5, 5), c[2] = f(10, 5), c[3] = f(15, 1); break;
         default: c[0] = f(0, 8), c[1] = f(8, 8), c[2] = f(16, 8), c[3] = f(24, 8); break;
         }
+        degamma(t, c);
         return select(t, c);
+    }
+    // GL 2.1 3.8.15 on red, green and blue before filtering, alpha linear (UNVERIFIED: the manual names no curve)
+    static void degamma(const Unit& t, double* c) {
+        if (!t.gamma) return;
+        for (int k = 0; k < 3; ++k) c[k] = c[k] <= 0.04045 ? c[k] / 12.92 : std::pow((c[k] + 0.055) / 1.055, 2.4);
     }
     static Color select(const Unit& t, const double* c) {
         Color o;
@@ -1132,7 +1142,8 @@ struct Card {
         const uint64_t at = t.base + t.off[level] + uint64_t(face) * t.face[level] + tile_at(lin, t.pitch[level], t.macro[level], t.micro);
         if (t.block == 1) return decode(t, &vram[place(at, t.cpp)], false);
         const Color d = dxt_texel(&vram[place(at, t.cpp)], t.fmt == 15 ? 1 : t.fmt == 16 ? 3 : 5, (y & 3) * 4 + (x & 3));
-        const double c[4] = {d.c[t.dxt_bgra ? 2 : 0], d.c[1], d.c[t.dxt_bgra ? 0 : 2], d.c[3]};
+        double c[4] = {d.c[t.dxt_bgra ? 2 : 0], d.c[1], d.c[t.dxt_bgra ? 0 : 2], d.c[3]};
+        degamma(t, c);
         return select(t, c);
     }
     // r: the third coordinate of a volume

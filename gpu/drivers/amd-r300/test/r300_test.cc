@@ -531,6 +531,7 @@ void test_programs(CardKind kind, uint32_t rounds) {
     fb::r300::r300_init_programmable(&g_r300);
     namespace S = gpu::shader;
     constexpr uint32_t kVbAt = 10u << 20, kF = 16;
+    uint32_t textures = 0, srgb_tex = 0;
     auto f = std::make_unique<P::Fixed>();
     // Depth of t on the card through a clear and triangles of a plain program; the reference takes it after the draw
     const std::unique_ptr<soft::Prog> plain = soft::build(kProgVs, "void main() { gl_FragColor = gl_Color; }");
@@ -630,9 +631,18 @@ void test_programs(CardKind kind, uint32_t rounds) {
                     for (abi::PipeWrap& w : b.samp.wrap) w = kWraps[rnd(3)];
                     continue;
                 }
-                b.tex = make_texture(PipeTexTarget::k2D, 32, 16, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt + u * kTexRoom);
+                // every other one sRGB (GL_EXT_texture_sRGB), DXT of each kind among them
+                constexpr PipeFmt kSrgb[5] = {PipeFmt::kB8G8R8A8Srgb, PipeFmt::kR8G8B8A8Srgb, PipeFmt::kBc1Srgb, PipeFmt::kBc2Srgb, PipeFmt::kBc3Srgb};
+                const PipeFmt tf = textures % 2 ? PipeFmt::kB8G8R8A8Unorm : kSrgb[rnd(5)];
+                srgb_tex += P::fmt_info(tf).srgb, textures++;
+                b.tex = make_texture(PipeTexTarget::k2D, 32, 16, tf, 1, kTexAt + u * kTexRoom);
                 b.samp.mip = abi::PipeMipFilter::kNone;
                 b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kRepeat;
+                // the border colour, which the card stores in the format and decodes with the texels: values it holds
+                if (P::fmt_info(tf).srgb && rnd(2)) {
+                    b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kClampToBorder;
+                    for (uint32_t k = 0; k < 4; ++k) b.samp.border[k] = k < 3 ? gpu::sw::srgb8(rnd(256)) : static_cast<float>(rnd(256)) / 255.0f;
+                }
             }
         if (pc.draw & kDrawDepthPass) st->zs = {}; // which would take the zmask to memory
         // uniforms: random vec4s for every constant buffer of both stages
@@ -821,6 +831,8 @@ void test_programs(CardKind kind, uint32_t rounds) {
         for (P::Shader* h : hw) dev()->pipe_shader_destroy(dev(), h);
         for (void* p : sw) gpusrv::g_sw_backend.shader_destroy(p);
     }
+    printf("%-10s program textures: %u, %u of them sRGB\n", kCard[kind].name, textures, srgb_tex);
+    check(srgb_tex > 0, "%s: no sRGB textures", kCard[kind].name);
     for (P::Shader* h : plain_hw) dev()->pipe_shader_destroy(dev(), h);
 }
 
