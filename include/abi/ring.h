@@ -275,7 +275,7 @@ enum OpenFlags : uint32_t {
     kOpenAppend = 1u << 3,
     kOpenTrunc  = 1u << 4,
     kOpenExclusive = 1u << 5, // with kOpenCreate, fail if the directory entry exists
-    kOpenNoFollow  = 1u << 6, // do not follow a trailing symbolic link
+    kOpenNoFollow  = 1u << 7, // do not follow a trailing symbolic link
     kOpenCloseOnExec = 1u << 17, // kExec closes the descriptor; copies do not have the flag, except those of kFork
 };
 
@@ -297,6 +297,8 @@ enum PositionOp : uint32_t { kPositionGet = 0, kPositionHold = 1, kPositionSet =
 inline constexpr uint32_t kCreateMode = 1u << 6;
 inline constexpr uint32_t kCreateModeShift = 8;
 inline constexpr uint32_t kCreateModeMask = 0777u;
+static_assert(((kCreateMode | kCreateModeMask << kCreateModeShift) &
+               (kOpenRead | kOpenWrite | kOpenCreate | kOpenAppend | kOpenTrunc | kOpenExclusive | kOpenNoFollow | kOpenCloseOnExec)) == 0);
 inline constexpr uint32_t kUnlinkDir = 1u << 0; // kUnlink: only if it is a directory
 inline constexpr uint32_t kStatNoFollow = 1u << 0;
 // Optional aux[1] points to a ClockTime for mtime. Keeps the original StatInfo size.
