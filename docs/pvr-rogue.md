@@ -964,7 +964,9 @@ pixel (`rs.subpixel_bits = 4`: `simple_internal_parameter_format`, Mesa
 - Polygon stipple (filled faces only): `prim_aa.h` `poly_stipple_fs`
   discards where a 32x32 R8 texture (twiddled system BO, one per
   pattern, repeat/nearest) at `FragCoord.xy / 32` reads below 0.5; the
-  texture takes the first sampler unit the shader leaves free.
+  texture takes the first sampler unit the shader leaves free; without
+  one, or with early fragment tests (depth and stencil would be written
+  before the discard), the draw is declined.
 - Polygon offset of line and point modes is in the vertex depth
   (`offset_baked`); the ISP depth bias stays for filled triangles only.
 - Inputs mix flat, perspective and noperspective interpolation in one draw:
@@ -1003,9 +1005,14 @@ card culls nothing and the facing is the CPU's) and the vertex depth:
 the model has no ISP, so the interpolated depth and the baked polygon
 offset of lines and points are checked by construction only. The other
 survivors are register range checks and temp group sizes no program
-reaches, `persp_ctl` 2 against 3 (the same values in the model), and
-untested paths: the free sampler unit search with a textured program
-under the stipple and the decline with early fragment tests.
+reaches and `persp_ctl` 2 against 3 (the same values in the model).
+The stipple texture on a textured program (units 0 and 1, or unit 1
+alone, user textures in the model's memory), a program with samplers on
+all eight units and one with early fragment tests (both declined) are
+cases of their own since; the free unit search in `poly_stipple_fs`
+then kills 21 of 34 (61.8 %), the survivors are equivalent (swizzle and
+immediate components the program never reads, limits behind the unit
+count).
 
 UNVERIFIED on hardware: the 1/16 vertex grid and the top-left fill rule
 of the ISP, coefficients from the snapped positions, `persp_ctl` 2/3 and
@@ -1063,7 +1070,9 @@ pipe notices, never silently. Refused today, with the reason given:
   multisampling, alpha to coverage, shader stores, smooth line strips and
   loops with line stipple ("vertex or primitive setup"); polygon stipple
   together with polygon modes line or point ("polygon stipple with line or
-  point polygon modes"); smooth lines and points in one draw. Points,
+  point polygon modes"); polygon stipple when the program uses all eight
+  sampler units or early fragment tests ("polygon stipple fragment
+  shader"); smooth lines and points in one draw. Points,
   lines and the rest are converted to triangles (see "Converted
   primitives").
 - Draws with an active primitive or statistics query ("primitive or

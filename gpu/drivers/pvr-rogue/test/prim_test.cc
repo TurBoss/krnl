@@ -128,11 +128,14 @@ Sh* vs_shader(bool psize) {
     return finish(s);
 }
 
-enum class Fs { kColor, kPointCoord, kMixed, kFragCoord, kFrontFace };
-Sh* fs_shader(Fs k, S::Interp gen = S::Interp::kSmooth) {
+// kTex2: the product of units 0 and 1 at generic 0; kTexU1: unit 1 alone times the colour; kAllUnits: samplers declared on
+// every unit of the driver
+enum class Fs { kColor, kPointCoord, kMixed, kFragCoord, kFrontFace, kTex2, kTexU1, kAllUnits };
+Sh* fs_shader(Fs k, S::Interp gen = S::Interp::kSmooth, bool early = false) {
     Sh* s = new Sh;
     S::Module& m = s->m;
     m.stage = S::Stage::kFragment;
+    m.early_depth = early;
     const uint32_t out = m.output(S::Sem::kColor, 0);
     const uint32_t col = m.input(S::Sem::kColor, 0);
     switch (k) {
@@ -155,6 +158,28 @@ Sh* fs_shader(Fs k, S::Interp gen = S::Interp::kSmooth) {
         m.emit(S::Op::kSel, S::odst(out), S::isrc(ff, S::swz_rep(0)), S::isrc(col), S::msrc(back));
         break;
     }
+    case Fs::kTex2: {
+        const uint32_t g = m.input(S::Sem::kGeneric, 0, gen), a = m.temp(), b = m.temp();
+        for (uint8_t u = 0; u < 2; ++u) {
+            m.sampler(u, S::TexTarget::k2D);
+            S::Inst& tx = m.emit(S::Op::kTex, S::rdst(u ? b : a), S::isrc(g, S::swz(0, 1, 1, 1)));
+            tx.unit = u, tx.target = S::TexTarget::k2D;
+        }
+        m.emit(S::Op::kMul, S::odst(out), S::rsrc(a), S::rsrc(b));
+        break;
+    }
+    case Fs::kTexU1: {
+        const uint32_t g = m.input(S::Sem::kGeneric, 0, gen), a = m.temp();
+        m.sampler(1, S::TexTarget::k2D);
+        S::Inst& tx = m.emit(S::Op::kTex, S::rdst(a), S::isrc(g, S::swz(0, 1, 1, 1)));
+        tx.unit = 1, tx.target = S::TexTarget::k2D;
+        m.emit(S::Op::kMul, S::odst(out), S::rsrc(a), S::isrc(col));
+        break;
+    }
+    case Fs::kAllUnits:
+        for (uint8_t u = 0; u < R::usc::kMaxTextureUnits; ++u) m.sampler(u, S::TexTarget::k2D);
+        m.emit(S::Op::kMov, S::odst(out), S::isrc(col));
+        break;
     case Fs::kFragCoord: {
         const uint32_t fc = m.input(S::Sem::kFragCoord, 0, S::Interp::kNoPerspective);
         const uint32_t k64 = m.imm_f(1.0f / 64.0f, 1.0f / 64.0f, 1.0f, 1.0f);
@@ -188,8 +213,20 @@ struct Case {
     uint32_t bad_ok = 0; // pixels allowed beyond tol
     abi::PipeFmt fmt = abi::PipeFmt::kR8G8B8A8Unorm;
     const char* decline = nullptr; // the reason hook_raster has to decline with
+    bool early = false;            // early fragment tests
     uint32_t pitch_pad = 0;        // pixels past the width in a row
 };
+
+// Linear RGBA8 8x8 textures of the kTex2 program on units 0 and 1, nearest and repeating, in the model's memory
+uint32_t* g_texels[2];
+P::TexBinding user_texture(uint32_t u) {
+    P::TexBinding tb;
+    tb.tex.fmt = abi::PipeFmt::kR8G8B8A8Unorm, tb.tex.target = abi::PipeTexTarget::k2D;
+    tb.tex.width = tb.tex.height = 8, tb.tex.pitch = 32, tb.tex.levels = 1, tb.tex.max_level = 0;
+    tb.tex.mem = {reinterpret_cast<uintptr_t>(g_texels[u]), 64 * 4};
+    tb.samp.min = tb.samp.mag = abi::PipeFilter::kNearest, tb.samp.mip = abi::PipeMipFilter::kNone;
+    return tb;
+}
 
 // Plane A x + B y + C through three values at the hardware vertex positions
 void plane(const gpu::sw::RasterVertex* t, const float* f, float* abc) {
@@ -339,7 +376,10 @@ bool run_case(const Case& c, const std::vector<float>& verts) {
     st.rs = c.rs;
     st.rs.subpixel_bits = 4; // the reference on the card's grid
     Sh* vs = vs_shader(c.psize);
-    Sh* fs = fs_shader(c.fs, c.gen);
+    Sh* fs = fs_shader(c.fs, c.gen, c.early);
+    if (c.fs == Fs::kTex2)
+        for (uint32_t u = 0; u < 2; ++u) st.tex[1][u] = user_texture(u);
+    if (c.fs == Fs::kTexU1) st.tex[1][1] = user_texture(1);
     st.vs = vs->h, st.fs = fs->h, st.vs_ir = &vs->m, st.fs_ir = &fs->m;
     st.vb[0].mem = {reinterpret_cast<uintptr_t>(verts.data()), verts.size() * 4};
     st.vb[0].stride = 48;
@@ -516,6 +556,32 @@ void polygon_stipple() {
     }
 }
 
+// The stipple texture takes the lowest unit the program leaves free; none free or early fragment tests: declined
+void stipple_units() {
+    for (uint32_t u = 0; u < 2; ++u) {
+        uint64_t off;
+        uint8_t* cpu;
+        if (!R::rt::sys_take(64 * 4, off, cpu)) return void(++g_fail);
+        g_texels[u] = reinterpret_cast<uint32_t*>(cpu);
+        for (uint32_t k = 0; k < 64; ++k) g_texels[u][k] = static_cast<uint32_t>(g_rng()) | 0xff000000u;
+    }
+    for (int i = 0; i < 10; ++i) {
+        Case c("stipple on a textured program");
+        c.prim = abi::PipePrim::kTriangles, c.count = 3 * (1 + rnd(3)), c.fs = i % 2 ? Fs::kTexU1 : Fs::kTex2, c.bad_ok = 4;
+        c.rs.flags |= abi::kPipeRsPolyStipple;
+        for (uint32_t r = 0; r < 32; ++r) c.rs.poly_stipple[r] = 0x9e3779b9u * (r + 1) ^ (r & 1 ? 0x0ff00ff0u : 0u);
+        run_case(c, random_verts(c.count, true, 1.0f, 1, 1));
+    }
+    Case full("stipple without a free unit");
+    full.prim = abi::PipePrim::kTriangles, full.count = 3, full.fs = Fs::kAllUnits, full.decline = "polygon stipple fragment shader";
+    full.rs.flags |= abi::kPipeRsPolyStipple;
+    run_case(full, random_verts(3, true, 1.0f, 1, 1));
+    Case early("stipple with early fragment tests");
+    early.prim = abi::PipePrim::kTriangles, early.count = 3, early.early = true, early.decline = "polygon stipple fragment shader";
+    early.rs.flags |= abi::kPipeRsPolyStipple;
+    run_case(early, random_verts(3, true, 1.0f, 1, 1));
+}
+
 void logic_front() {
     for (int i = 0; i < 48; ++i) {
         Case c("logic ops");
@@ -638,6 +704,7 @@ int main(int argc, char** argv) {
     logic_front();
     mixed_inputs();
     formats();
+    stipple_units();
     for (Sh* s : g_shaders) gpu::sw::sw_shader_destroy(s->h), delete s;
     std::printf("prim_test: %d cases, %d failed, %llu quads, %llu pixels on the model\n", g_checks, g_fail,
                 static_cast<unsigned long long>(g_quads), static_cast<unsigned long long>(g_pixels));
