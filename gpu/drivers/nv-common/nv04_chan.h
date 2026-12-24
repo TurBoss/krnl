@@ -9,7 +9,8 @@
 // and these functions found by argument-dependent lookup:
 //   uint32_t ring_get(D*) and void ring_put(D*, uint32_t words): GET and PUT of channel 0 in words; ring_put orders
 //   the push words before it; void ring_word(D*, uint32_t v): stores v at cur and advances it; uint32_t ring_words(const
-//   D*): words of the ring without its last one, kept for the jump; uint64_t now_us(D*), void sleep_ms(D*, uint32_t),
+//   D*): words of the ring without its last one, kept for the jump; optional uint32_t ring_base(const D*): the push
+//   address of the ring's first word if not 0; uint64_t now_us(D*), void sleep_ms(D*, uint32_t),
 //   void lockup(D*, const char* where) (sets dead); uint64_t vram_usable(const D*) for the 2D range check.
 
 #pragma once
@@ -124,6 +125,13 @@ template <typename D, typename F> bool wait_for(D* d, F cond, const char* where)
     return true;
 }
 
+// Push address of the ring's first word for the jump back: 0, or what a ring_base(D*) of the driver gives (PS3 RSX:
+// the ring's IO address)
+template <typename D> uint32_t ring_start(D* d) {
+    if constexpr (requires { ring_base(d); }) return ring_base(d);
+    else return 0;
+}
+
 // Room for words more; wraps to the start with a jump as the X driver does (NVDmaWait)
 template <typename D> void push_wait(D* d, uint32_t words) {
     ++words;
@@ -134,7 +142,7 @@ template <typename D> void push_wait(D* d, uint32_t words) {
         if (g <= d->cur) {
             d->free = ring - d->cur;
             if (d->free < words) {
-                ring_word(d, kPushJump);
+                ring_word(d, kPushJump | ring_start(d));
                 if (g <= kPushSkips) {
                     if (d->put <= kPushSkips) ring_put(d, kPushSkips + 1); // the engine would idle on the jump target
                     if (!wait_for(d, [](D* x) { return ring_get(x) > kPushSkips; }, "wrap")) return;
