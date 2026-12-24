@@ -225,6 +225,7 @@ void test_notes() {
         run("blend factor", false, [](P::State& s, P::Fixed&) { s.blend[0].dst_rgb = s.blend[0].dst_a = abi::PipeBlendFactor::kSrcAlphaSaturate; });
         run("separate alpha blending", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_a = abi::PipeBlendEq::kMax; });
         run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kBump); });
+        run("alpha scale of DOT3_RGBA", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kDot3Rgba), f.unit[0].env.shift_a = 1; });
         run("depth buffer of another size than the colour pixels", false, [](P::State& s, P::Fixed&) { s.zs = window(PipeFmt::kZ16Unorm, kDepthAt), s.ds.depth_test = true; });
         printf("notes: %u states drawn in software\n", g_note_software);
         return;

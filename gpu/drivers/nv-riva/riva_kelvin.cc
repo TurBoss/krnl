@@ -203,8 +203,10 @@ void combiners(const FbDev* dev, const pipe::Fixed& f, uint32_t units, bool sum,
         const abi::PipeTexEnv& e = f.unit[s].env;
         Combiner cb{s};
         cb.build(e.op_rgb, e.src_rgb, e.operand_rgb, e.shift_rgb, false, c.rc_in_rgb[s], c.rc_out_rgb[s]);
-        if (static_cast<PipeEnvOp>(e.op_rgb) == PipeEnvOp::kDot3Rgba) c.rc_in_a[s] = c.rc_out_a[s] = 0; // alpha comes from the dot product
-        else cb.build(e.op_a, e.src_a, e.operand_a, e.shift_a, true, c.rc_in_a[s], c.rc_out_a[s]);
+        if (static_cast<PipeEnvOp>(e.op_rgb) == PipeEnvOp::kDot3Rgba) { // alpha comes from the dot product, at the colour scale
+            c.rc_in_a[s] = c.rc_out_a[s] = 0;
+            if (e.shift_a != e.shift_rgb) note(dev, "alpha scale of DOT3_RGBA");
+        } else cb.build(e.op_a, e.src_a, e.operand_a, e.shift_a, true, c.rc_in_a[s], c.rc_out_a[s]);
         if (!cb.ok) note(dev, "texture environment");
         c.rc_const[s] = fixed::pack_constant(e.constant);
     }
@@ -499,6 +501,20 @@ bool kelvin_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
     const uint32_t smask = all ? 0xffu : st.ds.front.writemask & 0xffu;
     const bool want_s = (clr.mask & abi::kPipeClearStencil) && st.zs.valid() && st.zs.fmt == PipeFmt::kZ24UnormS8Uint && smask;
     if (!want_c && !want_z && !want_s) return true;
+    // the engine pairs depth only with colour of its size, else zeta is the colour: two clears
+    const bool colour = st.ncolor && st.color[0].valid();
+    if ((want_z || want_s) && colour && st.zs.fmt != (pipe::fmt_info(st.color[0].fmt).bytes == 4 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm)) {
+        const pipe::Surface zs = st.zs;
+        const uint32_t n = st.ncolor;
+        pipe::Clear cc = clr, zc = clr;
+        cc.mask &= ~(abi::kPipeClearDepth | abi::kPipeClearStencil), zc.mask &= ~abi::kPipeClearColor;
+        st.zs = {};
+        bool ok = !want_c || kelvin_pipe_clear(self, st, cc);
+        st.zs = zs, st.ncolor = 0;
+        ok = ok && kelvin_pipe_clear(self, st, zc);
+        st.ncolor = n;
+        return ok;
+    }
     // without a colour target, the depth buffer stands in for it and its channels stay
     pipe::Surface cs = want_c || (st.ncolor && st.color[0].valid()) ? st.color[0] : st.zs;
     if (!st.ncolor || !st.color[0].valid()) cs.fmt = st.zs.fmt == PipeFmt::kZ16Unorm ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm;
