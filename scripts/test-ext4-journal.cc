@@ -25,6 +25,7 @@
 #include <mutex>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace usr {
@@ -104,7 +105,7 @@ constexpr int32_t kFdArgs = 10, kFdDisk = 20, kFdMem = 21, kFdLog = 22;
 std::mutex g_lock;
 std::condition_variable g_turn;
 bool g_have = false, g_idle = false, g_nap = false, g_ended = false;
-uint32_t g_naps = 0;
+usr::WakeTimer* g_timer = nullptr; // of the file system that runs: its thread does not, receive() lets the time pass
 abi::IpcMsg g_msg;
 int32_t g_status = 0;
 bool g_syncs = false;
@@ -114,12 +115,12 @@ int32_t receive(const abi::Sqe& q) {
     for (;;) {
         if (g_have) break;
         if (g_nap) {
-            if (q.op_flags & abi::kIpcRecvTimeout) {
-                CHECK(q.handle == abi::kIpcRecvAny && q.aux[1] <= 5001);
-                fake::now_us += q.aux[1] * 1000u;
-                if (++g_naps < 2) return abi::kErrAgain; // the call that blocked, and the one that tells why
-                g_naps = 0;
-                return abi::kErrAgain;
+            CHECK(q.handle == abi::kIpcRecvAny);
+            if (g_timer && g_timer->running()) {
+                CHECK(g_timer->ms() == 5000 && (q.op_flags & abi::kIpcRecvWakeFutex) && *reinterpret_cast<uint32_t*>(q.aux[2]) == q.offset);
+                fake::now_us += g_timer->ms() * 1000u;
+                g_timer->end();
+                return 0;
             }
             g_nap = false; // nothing left to commit
         }
@@ -136,6 +137,8 @@ bool kernel(const abi::Sqe& q, int32_t& r) {
     auto* at = reinterpret_cast<char*>(static_cast<uintptr_t>(q.addr));
     switch (static_cast<abi::OpCode>(q.opcode)) {
     case abi::OpCode::kIpcRecv: r = receive(q); return true;
+    case abi::OpCode::kThreadSpawn: g_timer = reinterpret_cast<usr::WakeTimer*>(q.aux[1]); return r = 0, true;
+    case abi::OpCode::kFutexWake: return r = 0, true;
     case abi::OpCode::kIpcReply:
         g_status = static_cast<int32_t>(q.op_flags);
         if (g_syncs && g_status >= 0) g_disk.synced = g_disk.op;
@@ -311,6 +314,7 @@ struct Mounted {
     Bytes shm, run;
     std::unique_ptr<Ext2Fs> fs{new Ext2Fs{}};
     std::map<uint64_t, size_t> outer;
+    usr::WakeTimer* const outer_timer = std::exchange(g_timer, nullptr);
     bool ok;
 
     explicit Mounted(bool rw) {
@@ -328,6 +332,7 @@ struct Mounted {
         fs.reset();
         for (const auto& [p, n] : g_maps) free(reinterpret_cast<void*>(p));
         g_maps.swap(outer);
+        g_timer = outer_timer;
         delete g_shm[1001];
         delete g_shm[1002];
         g_shm.erase(1001), g_shm.erase(1002);

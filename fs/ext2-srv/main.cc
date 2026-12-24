@@ -2751,17 +2751,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         static_cast<uint32_t>(usr::cstr_len(at)), abi::kServePrefix | abi::kServeBatch | abi::kServeFiles |
         abi::kServeFileControl | abi::kServeMap | abi::kServeFsSpace | (fs.read_only ? abi::kServeReadOnly : 0u), 102);
     usr::set_serve_fstype(serve, "ext2");
-    const int32_t ep_root = usr::ring_call(ring, serve);
+    if (usr::ring_call(ring, serve) < 0) usr::exit(ring, 1);
 
     Locks locks;
     usr::Vec<uint32_t> map_ids;
     abi::IpcMsg msg;
     for (bool ending = false;;) {
         fs.journal.end_op();
-        const uint32_t wait = fs.journal.wait_ms();
-        auto recv = usr::make_sqe(abi::OpCode::kIpcRecv, wait ? abi::kIpcRecvAny : static_cast<uint32_t>(ep_root),
-                                  reinterpret_cast<uintptr_t>(&msg), sizeof(msg), wait ? abi::kIpcRecvTimeout : 0u, 103);
-        recv.aux[1] = wait;
+        auto recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 103);
+        fs.journal.ends_wait(recv);
         if (usr::ipc_recv(ring, recv) <= 0) continue;
 
         int32_t reply_status = abi::kErrOk;

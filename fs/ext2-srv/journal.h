@@ -8,6 +8,7 @@
 #include "common/crc32c.h"
 #include "common/klog.h"
 #include "common/sort.h"
+#include "common/wake_timer.h"
 #include "fs/ext2.h"
 #include "fs/jbd2.h"
 
@@ -114,6 +115,7 @@ public:
     // Before the first change of a volume: stores what load() found and marks the volume as in need of its journal.
     bool start() {
         if (!usable_ || active_) return true;
+        if (!timer_ && !(timer_ = usr::WakeTimer::make(*fs_->ring, kCommitMs))) return abort("no memory for its journal");
         if (!map_.empty() && !(copy_home() && fs_->flush_device())) return abort("its journal could not be replayed");
         map_.clear();
         ++sequence_; // no block of an earlier use has it
@@ -184,7 +186,7 @@ public:
         if (!b || !running_.reserve(running_.size() + 1u)) return (void)abort("no memory for its journal");
         if (b->flags & JournalBlock::kRunning) return;
         b->flags |= JournalBlock::kRunning;
-        if (running_.empty()) deadline_ = usr::clock_us(*fs_->ring) + kCommitUs;
+        if (running_.empty()) timer_->start(*fs_->ring);
         running_.push(blk);
     }
 
@@ -207,16 +209,15 @@ public:
 
     // Between two requests, where the file system is consistent
     void end_op() {
+        const bool due = timer_ && timer_->take_ended();
         if (!active_ || (running_.empty() && freed_.empty())) return;
         const bool space = pending_ && fs_->free_blocks_count < pending_ + kRequestBlocks + fs_->run_blocks();
-        if (running_.size() >= limit_ || space || usr::clock_us(*fs_->ring) >= deadline_) (void)commit();
+        if (running_.size() >= limit_ || space || due) (void)commit();
     }
 
-    // Time until end_op() has something to do, 0: no limit
-    uint32_t wait_ms() const {
-        if (!active_ || running_.empty()) return 0;
-        const uint64_t now = usr::clock_us(*fs_->ring);
-        return now >= deadline_ ? 1u : static_cast<uint32_t>((deadline_ - now) / 1000u) + 1u;
+    // Ends the wait for a request when end_op() has something to do.
+    void ends_wait(abi::Sqe& recv) const {
+        if (timer_) timer_->ends_wait(recv);
     }
 
     // Everything done so far survives a power cut once this returns true.
@@ -262,7 +263,7 @@ public:
     }
 
 private:
-    static constexpr uint64_t kCommitUs = 5000000;
+    static constexpr uint32_t kCommitMs = 5000;
     static constexpr uint32_t kRequestBlocks = 128; // what a request changes at most, without bitmaps and group descriptors
     static constexpr const char* kWriteError = "its journal could not be written";
 
@@ -665,7 +666,7 @@ private:
     usr::Vec<Range> freed_;
     uint32_t pending_ = 0;                    // blocks in freed_
     uint32_t limit_ = 0;
-    uint64_t deadline_ = 0;
+    usr::WakeTimer* timer_ = nullptr; // runs from the first change of a transaction
 };
 
 } // namespace ext2
