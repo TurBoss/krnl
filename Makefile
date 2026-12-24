@@ -247,6 +247,9 @@ else ifneq ($(filter mipsel mips,$(ARCH)),)
   ARCHFLAGS       := -march=mips32r2 -mabi=32 -msoft-float $(MIPS_ENDIAN) -mno-abicalls -G 0
   USER_AFLAGS     := -march=mips32r2 -mabi=32 -mhard-float $(MIPS_ENDIAN) -mno-abicalls -G 0
   USER_PIE_AFLAGS := -march=mips32r2 -mabi=32 -mhard-float $(MIPS_ENDIAN) -G 0
+  ifeq ($(PLATFORM)-$(ARCH),ci20-mips)
+    $(error PLATFORM=ci20 needs ARCH=mipsel: the JZ4780 is little endian)
+  endif
   USER_LD     := user/user32.ld
   RIVR_TARGET := $(ARCH)-krnl
   RIVR_CPU    ?= mips32r2
@@ -863,6 +866,22 @@ LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
 endif
 ifneq ($(filter mipsel mips,$(ARCH)),)
 $(BUILD_DIR)/hal/start.o $(BUILD_DIR)/hal/trap.o: $(wildcard hal/mips/common/*.S hal/mips/common/*.h)
+endif
+
+ifeq ($(PLATFORM),ci20)
+# Legacy U-Boot image for bootm: make ARCH=mipsel PLATFORM=ci20 INTERACTIVE=1 ci20-uimage
+$(BUILD_DIR)/mkuimage: $(HAL_DIR)/mkuimage.cc
+	@mkdir -p $(dir $@)
+	c++ -O2 -Wall -Wextra $< -o $@
+
+$(BUILD_DIR)/krnl.bin: $(TARGET)
+	llvm-objcopy -O binary $< $@
+
+$(BUILD_DIR)/uImage: $(BUILD_DIR)/krnl.bin $(BUILD_DIR)/mkuimage
+	$(BUILD_DIR)/mkuimage $< $@ $(KRNL_BASE) 0x$$(llvm-nm $(TARGET) | awk '$$3 == "_start" { print $$1 }')
+
+.PHONY: ci20-uimage
+ci20-uimage: $(BUILD_DIR)/uImage
 endif
 
 ifeq ($(ARCH),i860)

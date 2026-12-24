@@ -7,6 +7,7 @@ board next to it. `PLATFORM=malta` is the default and the one that runs in QEMU.
 | Platform | Machine | State |
 |---|---|---|
 | `malta` | MIPS Malta, GT-64120 system controller, PIIX4 | self-test passes in QEMU for both byte orders |
+| `ci20` | MIPS Creator CI20, Ingenic JZ4780 (XBurst), `mipsel` only | builds; **not run yet**: QEMU has no model of it |
 
 ## Build and run
 
@@ -73,6 +74,38 @@ with `-e _start`.
 - **Boot**: `-kernel` passes the YAMON arguments: `argc`, `argv`, and an environment of name and
   value pairs with `memsize`.
 - **Reset and power off**: SOFTRES register, PIIX4 power management.
+
+## Creator CI20
+
+    make ARCH=mipsel PLATFORM=ci20 INTERACTIVE=1 ci20-uimage   # build/mipsel-ci20/uImage
+
+This platform has not run on hardware or in an emulator. Addresses, interrupt numbers and register
+sequences come from the Linux sources named at the constants in `hal/mips/ci20/hal.cc`.
+
+- **Boot**: `uImage` is a legacy U-Boot image (written by `hal/mips/ci20/mkuimage.cc`), loaded and
+  entered at 0x80010000 by `bootm`. The command line comes from `bootargs` of a device tree
+  (`a0` = -2, `a1` = its address) or from `argv`.
+- **Memory**: the 256 MiB below the devices at 0x10000000. The other 768 MiB of the board sit at
+  0x30000000, beyond KSEG0, and stay unused.
+- **Console**: UART4 (the `stdout-path` of Linux' `ci20.dts`), 115200 8N1. The HAL opens its clock
+  gate, selects the pin function and sets the divisor, so it does not depend on the boot loader.
+  The Ingenic UART is a 16550 with 32-bit registers that stops when bit 4 of the FIFO control
+  register is cleared; `cons-srv` knows it as `kConsoleIngenicMmio`.
+- **Interrupts**: the INTC with two banks of 32 level-triggered sources on IP2. A source is masked
+  when it is delivered and unmasked by the kernel after its owner serviced the device.
+- **Timers**: the XBurst has no CP0 Count. The 64-bit OST counts at 3 MHz for `timer_now`; TCU
+  channel 0 gives the next tick as a one-shot. That channel has 16 bits, so the HAL picks the
+  smallest clock divider that holds the delay; beyond 1.4 s the tick comes early and the kernel
+  sets the next one.
+- **Caches**: the instruction cache is tagged with the virtual address and the ASID. Hit
+  operations through KSEG0 do not reach user code there, so `icache_sync` invalidates the whole
+  instruction cache by index, and so does a new ASID generation. Device mappings with
+  write combining use cache attribute 1.
+- **Clock, reset**: seconds of the RTC, if its scratchpad says they were set. Reboot goes through
+  the watchdog. There is no power off: `shutdown` halts.
+
+Not there yet: the second core, the SD card (MSC) and Ethernet (DM9000) drivers, USB, HDMI and
+the PowerVR SGX540. Without a storage driver the system comes up from the boot modules only.
 
 ## Byte order
 

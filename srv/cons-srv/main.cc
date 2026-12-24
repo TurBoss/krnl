@@ -245,7 +245,7 @@ void hw_putc_raw(const abi::ConsoleDevInfo& dev, char c, ByteQueue* rx_stage = n
             pull();
         }
         if (lsr != 0xFFu) *reinterpret_cast<volatile uint8_t*>(base) = static_cast<uint8_t>(c);
-    } else if (dev.kind == abi::kConsoleDwApbMmio) {
+    } else if (dev.kind == abi::kConsoleDwApbMmio || dev.kind == abi::kConsoleIngenicMmio) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         if (base == 0) return;
         uint32_t lsr = 0;
@@ -371,7 +371,7 @@ bool hw_getc_nonblock(const abi::ConsoleDevInfo& dev, char* out) {
             *out = static_cast<char>(*reinterpret_cast<volatile uint8_t*>(base));
             return true;
         }
-    } else if (dev.kind == abi::kConsoleDwApbMmio) {
+    } else if (dev.kind == abi::kConsoleDwApbMmio || dev.kind == abi::kConsoleIngenicMmio) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         if (base == 0) return false;
         const uint32_t lsr = *reinterpret_cast<volatile uint32_t*>(base + (hw::kUartLsr << 2));
@@ -433,10 +433,11 @@ void hw_enable_rx_irq(const abi::ConsoleDevInfo& dev) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         if (base == 0) return;
         *reinterpret_cast<volatile uint8_t*>(base + (hw::kUartIer << 3)) = hw::kUartIerRx; // a 16450 has no FIFO
-    } else if (dev.kind == abi::kConsoleDwApbMmio) {
+    } else if (dev.kind == abi::kConsoleDwApbMmio || dev.kind == abi::kConsoleIngenicMmio) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);
         if (base == 0) return;
-        *reinterpret_cast<volatile uint32_t*>(base + 0x08) = 0x81u; // FCR: FIFO on, trigger 8
+        // FCR: FIFO on, trigger 8; bit 4 is the unit enable of the Ingenic UART
+        *reinterpret_cast<volatile uint32_t*>(base + 0x08) = dev.kind == abi::kConsoleIngenicMmio ? 0x91u : 0x81u;
         *reinterpret_cast<volatile uint32_t*>(base + 0x04) = 0x01u; // IER: ERBFI
     } else if (dev.kind == abi::kConsoleAppleS5lMmio) {
         const auto base = static_cast<uintptr_t>(dev.mmio_va);

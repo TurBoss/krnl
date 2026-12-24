@@ -378,6 +378,7 @@ enum ConsoleDevKind : uint32_t {
     kConsoleZ8530Stride4   = 9, // Zilog Z85C30 SCC with 4-byte stride: Channel A ctrl=+0, data=+4 (NuBus PowerMac)
     kConsole16550Stride8   = 10, // 16450 with 8-byte register stride (Samsung MAGIC Station II)
     kConsoleAppleS5lMmio   = 11, // Apple Silicon Samsung S5L-derived UART (apple,s5l-uart)
+    kConsoleIngenicMmio    = 12, // Ingenic JZ47xx UART: 16550 with 32-bit registers, reg-shift=2; FCR bit 4 keeps it running
 };
 
 inline constexpr uint32_t kConsoleScreenKeyboard = 1u << 0;

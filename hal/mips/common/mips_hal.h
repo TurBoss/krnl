@@ -61,6 +61,7 @@ struct Platform {
     uint32_t status_im = kCauseIp7;   // interrupt lines enabled in Status
     bool cp0_timer = true;            // Count/Compare on IP7 give the tick
     uint32_t cca_write_combine = kCacheUncached;
+    bool icache_vtag = false;         // instruction cache tagged with virtual address and ASID (XBurst)
     void (*irq)(uint32_t pending) = nullptr; // lines of Cause that are pending and enabled
     void (*console_write)(const char* s, size_t len) = nullptr;
 };
@@ -73,6 +74,7 @@ struct AspaceRec {
 struct Caches {
     uint32_t iline = 0, dline = 0, sline = 0; // line sizes in bytes, 0 without that cache
     uint32_t dway = 0;                        // bytes of one way of the data cache
+    uint32_t isize = 0;                       // bytes of the instruction cache
 };
 
 struct State {
@@ -211,7 +213,10 @@ inline void cache_probe() {
     const uint32_t config = MIPS_MFC0(16, 0);
     if (!(config >> 31)) return;
     const uint32_t c1 = MIPS_MFC0(16, 1);
-    if (const uint32_t il = c1 >> 19 & 7u) g_state.cache.iline = 2u << il;
+    if (const uint32_t il = c1 >> 19 & 7u) {
+        g_state.cache.iline = 2u << il;
+        g_state.cache.isize = (64u << (c1 >> 22 & 7u)) * g_state.cache.iline * ((c1 >> 16 & 7u) + 1u);
+    }
     if (const uint32_t dl = c1 >> 10 & 7u) {
         g_state.cache.dline = 2u << dl;
         g_state.cache.dway = (64u << (c1 >> 13 & 7u)) * g_state.cache.dline;
@@ -228,12 +233,18 @@ inline void cache_probe() {
     for (uintptr_t a_ = (start) & ~static_cast<uintptr_t>((line) - 1u); (line) && a_ < (end); a_ += (line)) \
         asm volatile("cache " #op ", 0(%0)" : : "r"(a_) : "memory")
 
+inline void icache_invalidate_all() {
+    MIPS_CACHE_RANGE(0x00, g_state.cache.iline, kKseg0Base, kKseg0Base + g_state.cache.isize); // Index_Invalidate_I
+}
+
 // Code written through KSEG0 reaches memory and the instruction cache drops its copy.
+// A virtually tagged cache holds user code under addresses a hit operation here cannot name.
 inline void icache_sync(hal::PhysAddr pa, size_t len) {
     const uintptr_t start = direct_ptr(pa), end = start + len;
     if (!start || !len) return;
     MIPS_CACHE_RANGE(0x19, g_state.cache.dline, start, end); // Hit_Writeback_D
-    MIPS_CACHE_RANGE(0x10, g_state.cache.iline, start, end); // Hit_Invalidate_I
+    if (g_state.plat.icache_vtag) icache_invalidate_all();
+    else MIPS_CACHE_RANGE(0x10, g_state.cache.iline, start, end); // Hit_Invalidate_I
     asm volatile("sync" ::: "memory");
 }
 
@@ -298,6 +309,7 @@ inline uint32_t asid_get(AspaceRec* r) {
             g_state.asid_gen += kAsidMask + 1u;
             g_state.asid_next = 1;
             tlb_flush_all();
+            if (g_state.plat.icache_vtag) icache_invalidate_all(); // its tags hold the ASIDs handed out anew
         }
         r->asid = g_state.asid_gen | g_state.asid_next++;
     }
@@ -636,7 +648,9 @@ inline void init_common(const Platform& plat) {
     vector(0x180, hal_vec_general);
     vector(0x200, hal_vec_general); // interrupts, should Cause.IV be set
     if (g_state.user_local) MIPS_MTC0(7, 0, MIPS_MFC0(7, 0) | 1u << 29); // HWREna: rdhwr $29 in user mode
-    MIPS_MTC0(11, 0, 0);
+    if (plat.cp0_timer) MIPS_MTC0(11, 0, 0);
+    // release 2 and later: a boot loader may have moved the vectors
+    if (MIPS_MFC0(16, 0) >> 10 & 7u) MIPS_MTC0(15, 1, kKseg0Base);
     MIPS_MTC0(12, 0, (g_state.fpu ? kStatusCu1 : 0u) | plat.status_im);
 }
 
