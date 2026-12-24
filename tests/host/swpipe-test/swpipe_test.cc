@@ -649,6 +649,41 @@ static void test_blend() {
     float fv[4];
     lf.c(1, 1, fv);
     CHECK(fv[0] == 0.25f);
+    // GL 4.6 17.3.9: float and sRGB targets take no logic op and stay unblended, the colour is stored
+    const auto logic_blend = [](Scene& sc, abi::PipeLogicOp op) {
+        pipe::Blend& b = sc.st.blend[0];
+        b.enable = true, b.src_rgb = b.dst_rgb = b.src_a = b.dst_a = abi::PipeBlendFactor::kOne;
+        b.logic = true, b.logic_op = op;
+    };
+    for (PipeFmt f : {PipeFmt::kR32Float, PipeFmt::kR16G16B16A16Float, PipeFmt::kR32G32B32A32Float}) {
+        Scene lb(4, 4, f);
+        lb.shaders(vs, fs_const(0.25f, 0.5f, 1, 0.75f));
+        lb.verts({-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1}, 1);
+        lb.clear(0.5f, 0.5f, 0.5f, 0.5f);
+        logic_blend(lb, abi::PipeLogicOp::kXor);
+        lb.draw(abi::PipePrim::kTriangles, 3);
+        lb.c(1, 1, fv);
+        const bool one = f == PipeFmt::kR32Float;
+        CHECKM(fv[0] == 0.25f && (one || (fv[1] == 0.5f && fv[2] == 1 && fv[3] == 0.75f)), "float logic fmt %u: %g %g %g %g",
+               static_cast<unsigned>(f), fv[0], fv[1], fv[2], fv[3]);
+    }
+    Scene ls(4, 4, PipeFmt::kR8G8B8A8Srgb);
+    ls.shaders(vs, fs_const(1, 0.25f, 0, 0.25f)); // encodes to 0xff 0x89 0x00, linear alpha 0x40
+    ls.verts({-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1}, 1);
+    ls.clear(0, 0, 1, 1);
+    logic_blend(ls, abi::PipeLogicOp::kXor);
+    ls.draw(abi::PipePrim::kTriangles, 3);
+    p = px(ls.st.color[0], 1, 1);
+    CHECKM(p[0] == 0xff && p[1] == 0x89 && p[2] == 0 && p[3] == 0x40, "srgb logic %02x %02x %02x %02x", p[0], p[1], p[2], p[3]);
+    // Signed normalized targets take it on the packed bits
+    Scene ln(4, 4, PipeFmt::kR8G8B8A8Snorm);
+    ln.shaders(vs, fs_const(1, -1, 0, 1)); // packs to 0x7f 0x81 0x00 0x7f
+    ln.verts({-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1}, 1);
+    ln.clear(0, 0, 0, 0);
+    logic_blend(ln, abi::PipeLogicOp::kCopyInverted);
+    ln.draw(abi::PipePrim::kTriangles, 3);
+    p = px(ln.st.color[0], 1, 1);
+    CHECKM(p[0] == 0x80 && p[1] == 0x7e && p[2] == 0xff && p[3] == 0x80, "snorm logic %02x %02x %02x %02x", p[0], p[1], p[2], p[3]);
 }
 
 // Every render target format: clear, solid draw, exact packing of known values

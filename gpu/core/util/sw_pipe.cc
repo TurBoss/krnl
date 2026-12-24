@@ -131,7 +131,11 @@ bool Ctx::setup_targets() {
         uint32_t out = kNone;
         for (uint32_t o = 0; fi && o < fi->outputs; ++o)
             if (ip::output(fsp, o).sem == Sem::kColor && ip::output(fsp, o).index == (fi->color0_all ? 0u : i)) out = o;
-        const pipe::Blend& b = s.blend[i];
+        // GL 4.6 17.3.9: a logic op has no effect on float and sRGB targets, blending stays disabled
+        pipe::Blend b = s.blend[i];
+        const pipe::FmtInfo& info = pipe::fmt_info(sf.fmt);
+        const bool logic = b.logic && info.kind != pipe::kFloat && !info.srgb;
+        b.enable = b.enable && !b.logic;
         uint8_t all[16]; // whole pixels: bits of no channel (X) are kept
         Rt& r = rt[nrt];
         for (uint32_t k = 0; k < 16; ++k) all[k] = k < bpp ? 0xff : 0;
@@ -141,7 +145,7 @@ bool Ctx::setup_targets() {
         bool unorm = false;
         if (out == kNone || !used || !select_rt(sf.fmt, b.enable, r.quad, unorm)) continue;
         r.group = nullptr;
-        if (b.logic && (unorm || pipe::fmt_is_integer(sf.fmt))) {
+        if (logic) {
             select_rt(sf.fmt, false, r.store, unorm);
             r.quad = rt_logic;
         } else if (RtFn jfn = jit_rop::lookup_rt(sf.fmt, b, full)) {
@@ -151,7 +155,7 @@ bool Ctx::setup_targets() {
         r.base = r.base0 = mem_at(vram, sf.mem.vram), r.layer_stride = sf.layer_stride;
         limit_layers(sf);
         r.pitch = sf.pitch, r.bpp = bpp, r.out = out, r.blend = b, r.full = full;
-        const bool snorm = pipe::fmt_info(sf.fmt).kind == pipe::kSnorm;
+        const bool snorm = info.kind == pipe::kSnorm;
         for (int k = 0; k < 4; ++k) r.bc[k] = unorm || snorm ? fm::clamp(s.blend_color[k], snorm ? -1.0f : 0.0f, 1.0f) : s.blend_color[k];
         ++nrt;
     }

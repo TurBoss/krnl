@@ -217,7 +217,7 @@ All IR ALU ops of vertex and fragment shaders except doubles; If/Else/Loop/Break
 (select chains) and constants (bounded load); Tex/Txb/Txl/Txp/Txf (with offsets)/Txs on 1D, 2D, 3D, cube,
 arrays, shadow and rect targets; FragCoord, FrontFace, Depth output, up to 8 render targets, `color0_all`;
 blending, dual source, logic ops and colour masks per target (sRGB and float targets are written unchanged by a
-logic op and unblended, GL 4.6 17.3.9 and Vulkan 29.2, where `sw_pipe` applies it to the sRGB bytes); sampler LOD bias, custom border colours, points
+logic op and unblended, GL 4.6 17.3.9 and Vulkan 29.2); sampler LOD bias, custom border colours, points
 without a shader point size, up to 8 clip and 8 cull distances, 2 and 4 samples with sample mask, alpha to coverage and
 one, Txf/Txs of multisampled textures, unscaled blits and resolves, depth and stencil textures in the driver layout.
 Txd/Tg4/Lodq and texel offsets of sampled lookups. Storage buffer loads, stores and atomics in both stages

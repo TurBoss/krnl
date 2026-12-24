@@ -288,9 +288,6 @@ void run(const Case& k) {
     }
     pp::Draw d;
     d.prim = abi::PipePrim::kTriangles, d.count = 3;
-    // GL 4.6 17.3.9: sRGB targets unchanged by a logic op and unblended, where sw_pipe applies it to the bytes
-    for (uint32_t i = 0; i < k.n; ++i)
-        if (st.blend[i].logic && pp::fmt_info(k.fmt[i]).srgb) st.blend[i].logic = st.blend[i].enable = false;
     const bool drawn = sw::sw_pipe_draw(nullptr, ~uint64_t{0}, st, d);
 
     ++checks;
