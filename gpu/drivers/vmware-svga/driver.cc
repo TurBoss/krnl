@@ -142,6 +142,7 @@ bool set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) {
 void hw_flush(FbDev* self) {
     SvgaDev& d = dev(self);
     if (!d.lost && !d.gb.st_on) (void)update(d, 0, 0, self->width, self->height);
+    if (d.gb.px) mem_submit_end(d);
     if (d.gb.cb) (void)cb_flush(d);
 }
 
@@ -154,7 +155,11 @@ void hw_status(FbDev* self, gpu::Vec<char>& out) {
     if (d.gb.dx) (void)out.fmt(" cap2=0x%x dx=1 dx3d=%u", d.gb.cap2, d.gb.ready);
 }
 
-void hw_wait_idle(FbDev* self) { (void)sync_idle(dev(self)); }
+void hw_wait_idle(FbDev* self) {
+    SvgaDev& d = dev(self);
+    if (d.gb.px) (void)mem_read_all(d); // what the device drew goes back into the pages
+    (void)sync_idle(d);
+}
 
 uint64_t hw_fence(FbDev* self) {
     SvgaDev& d = dev(self);
@@ -290,6 +295,10 @@ bool init(SvgaDev& d, uint64_t vram_map, uint64_t fifo_map) {
     b.hw_2d_accel = (d.caps & (kCapRectFill | kCapRectCopy)) != 0;
     b.hw_cursor = (d.caps & kCapCursor) && ((d.caps & kCapCursorBypass2) || (d.fifo_caps & kFifoCapCursorBypass3));
     if (b.hw_cursor) b.hw_cursor_set = hw_cursor_set, b.hw_cursor_move = hw_cursor_move;
+    if (d.gb.dx && gb_init(d)) {
+        pipe_hooks(b);
+        if (d.gb.px) b.hw_info = "vmware-svga: SVGA II, DX 3D", b.hw_3d_accel = true;
+    }
     const uint32_t depth = b.depths & kDepth32 ? 32 : b.depths & kDepth24 ? 24 : b.depths & kDepth16 ? 16 : b.depths & kDepth15 ? 15 : 8;
     const bool big = d.max_w >= 1024 && d.max_h >= 768 && uint64_t{1024} * 768 * depth_bpp(depth) / 8 <= d.vram_size;
     return big ? set_mode(&b, 1024, 768, depth) : set_mode(&b, 640, 480, depth);

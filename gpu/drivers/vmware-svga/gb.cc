@@ -58,6 +58,8 @@ bool otable_create(SvgaDev& d, uint32_t t) {
     return put3d(d, false, kCmdSetOtableBase64, t, lo(m.root), hi(m.root), bytes, 0u, m.depth);
 }
 
+} // namespace
+
 // vmwgfx_cotable.c:270-300: the device writes the table back, the new one starts with its contents
 bool cotable_grow(SvgaDev& d, uint32_t type, uint32_t bytes) {
     Gb& g = d.gb;
@@ -75,8 +77,6 @@ bool cotable_grow(SvgaDev& d, uint32_t type, uint32_t bytes) {
     old = static_cast<Mob&&>(next);
     return true;
 }
-
-} // namespace
 
 // vmwgfx_devcaps.c:62-74, vmwgfx_drv.c:1086-1089: a DX context needs guest-backed objects and the DXCONTEXT devcap
 bool gb_probe(SvgaDev& d) {
@@ -121,6 +121,7 @@ bool gb_init(SvgaDev& d) {
 // Commands go out even after a failure: what the device has must be torn down before the memory goes
 void gb_fini(SvgaDev& d) {
     Gb& g = d.gb;
+    pipe_fini(d);
     while (g.bos.size()) bo_give(d, g.bos[g.bos.size() - 1]);
     if (g.cid != kInvalidId) {
         (void)put3d(d, false, kCmdDxBindContext, g.cid, kInvalidId, 0u);

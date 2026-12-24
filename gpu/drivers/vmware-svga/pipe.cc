@@ -1,0 +1,1293 @@
+// VMware SVGA3D: the programmable pipe of gpu-srv on the DX context
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "common/mem.h"
+#include "core/pipe.h"
+#include "drivers/vmware-svga/format.h"
+#include "drivers/vmware-svga/sm4.h"
+#include "drivers/vmware-svga/svga.h"
+
+namespace fb::svga {
+
+namespace P = gpu::pipe;
+namespace S = gpu::shader;
+using abi::PipeFmt;
+
+// DX state objects and views by what defines them, so that equal state reuses one; w = id, then the body
+struct Obj {
+    uint32_t type = 0, id = kInvalidId, sid = kInvalidId, hash = 0;
+    gpu::Vec<uint32_t> w;
+};
+
+struct Variant {
+    Sm4Key key;
+    uint32_t shid = kInvalidId;
+    Mob mob;
+    gpu::Vec<Sm4Var> outputs;
+};
+
+struct Shader {
+    S::Module ir;
+    gpu::Vec<Variant*> vars;
+};
+
+struct Px {
+    IdPool ids[kCoCount];
+    gpu::Vec<Obj*> objs;
+    SysBo* ring = nullptr;
+    Res *ring_cb = nullptr, *ring_vb = nullptr;
+    uint32_t ring_at = 0;
+    uint64_t half_seq[2] = {};
+    bool sm41 = false;
+    // Surfaces bound to the context, unbound before they are destroyed
+    uint32_t cb_sid[2][kSm4Units], vb_sid[P::kMaxVertexBuffers + 1], ib_sid = kInvalidId;
+    P::Shader *clear_vs = nullptr, *clear_fs = nullptr; // the rectangle of masked and scissored clears
+    // Scaled blits: nearest by result type and linear, of 2D and 2D array sources
+    P::Shader *blit_vs = nullptr, *blit_fs[4][2] = {};
+    Px() {
+        for (auto& t : cb_sid) for (uint32_t& v : t) v = kInvalidId;
+        for (uint32_t& v : vb_sid) v = kInvalidId;
+    }
+};
+
+namespace {
+
+constexpr uint32_t kRingBytes = 1u << 20, kRingAlign = 256;
+constexpr uint32_t kConstSlot = P::kMaxVertexBuffers; // vertex buffer of the values of unbound attributes
+constexpr uint32_t kBufFlags = kSurfBindVertexBuffer | kSurfBindIndexBuffer | kSurfBindShaderResource;
+
+uint32_t fb32(float f) { return __builtin_bit_cast(uint32_t, f); }
+uint32_t b4(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return (a & 255) | (b & 255) << 8 | (c & 255) << 16 | d << 24; }
+Px& px(SvgaDev& d) { return *d.gb.px; }
+
+ResDesc buffer_desc(uint32_t bytes, uint32_t flags) {
+    ResDesc r;
+    r.fmt = kFmtBuffer, r.flags = flags, r.w = bytes;
+    return r;
+}
+
+// V:180-356: the DXFMT devcap of a surface format, those follow the formats
+uint32_t dxfmt(SvgaDev& d, uint32_t fmt) {
+    const uint32_t i = fmt >= 1 && fmt <= 144 ? fmt + 99u : fmt >= 147 && fmt <= 151 ? fmt + 105u : 0u;
+    return i && i < d.gb.devcaps.size() ? d.gb.devcaps[i] : 0u;
+}
+
+// Surface of a texture in the device's layout, one for sampling and drawing; depth formats sampled through views
+ResDesc tex_desc(SvgaDev& d, const P::Texture& t) {
+    ResDesc r;
+    r.fmt = svga_fmt(t.fmt);
+    if (!r.fmt) return r;
+    using T = abi::PipeTexTarget;
+    const bool depth = svga_depth_fmt(r.fmt);
+    r.flags = kSurfBindShaderResource | (depth ? kSurfBindDepthStencil : 0u);
+    if (!depth && (dxfmt(d, r.fmt) & kDxFmtColorTarget)) r.flags |= kSurfBindRenderTarget;
+    r.w = t.width, r.h = t.height, r.levels = t.levels ? t.levels : 1;
+    switch (t.target) {
+    case T::k3D: r.depth = t.depth, r.flags |= kSurfVolume; break;
+    case T::kCube: case T::kCubeArray: r.layers = t.depth, r.flags |= kSurfCubemap | (t.target == T::kCubeArray ? kSurfArray : 0u); break;
+    case T::k1DArray: case T::k2DArray: case T::k2DMSArray: r.layers = t.depth, r.flags |= kSurfArray; break;
+    case T::kBuffer: return buffer_desc(t.width * P::fmt_info(t.fmt).bytes, kSurfBindShaderResource);
+    default: break;
+    }
+    if (t.target == T::k1D || t.target == T::k1DArray) r.h = 1;
+    if (t.samples > 1) r.fmt = 0; // multisampled surfaces: not yet
+    return r;
+}
+
+uint32_t pad16(uint32_t v) { return (v + kRingAlign - 1) & ~(kRingAlign - 1); }
+
+// --- object tables ---
+
+uint32_t co_take(SvgaDev& d, uint32_t type) {
+    Gb& g = d.gb;
+    IdPool& pool = px(d).ids[type];
+    if (!pool.limit && g.cotable[type].id == kInvalidId && !cotable_grow(d, type, kPage)) return kInvalidId;
+    pool.limit = g.cotable[type].data.bytes / kCoEntryBytes[type];
+    uint32_t id = pool.take();
+    if (id != kInvalidId) return id;
+    if (!cotable_grow(d, type, g.cotable[type].data.bytes * 2u)) return kInvalidId;
+    pool.limit = g.cotable[type].data.bytes / kCoEntryBytes[type];
+    return pool.take();
+}
+
+constexpr uint32_t kDestroyOf[kCoCount] = {kCmdDxDestroyRenderTargetView, kCmdDxDestroyDsView, kCmdDxDestroySrView,
+                                           kCmdDxDestroyElementLayout, kCmdDxDestroyBlendState,
+                                           kCmdDxDestroyDepthStencilState, kCmdDxDestroyRasterizerState,
+                                           kCmdDxDestroySamplerState, 0, 0, kCmdDxDestroyShader, 0};
+constexpr uint32_t kDefineOf[kCoCount] = {kCmdDxDefineRenderTargetView, kCmdDxDefineDsView, kCmdDxDefineSrView,
+                                          kCmdDxDefineElementLayout, kCmdDxDefineBlendState,
+                                          kCmdDxDefineDepthStencilState, kCmdDxDefineRasterizerState,
+                                          kCmdDxDefineSamplerState, 0, 0, 0, 0};
+
+// The id of an object of the type with this body (the words after the id), defined when new
+uint32_t obj_get(SvgaDev& d, uint32_t type, const uint32_t* w, uint32_t n, uint32_t sid = kInvalidId) {
+    Px& p = px(d);
+    uint32_t h = 2166136261u ^ type;
+    for (uint32_t i = 0; i < n; ++i) h = (h ^ w[i]) * 16777619u;
+    for (Obj* o : p.objs)
+        if (o->hash == h && o->type == type && o->w.size() == n + 1u && __builtin_memcmp(o->w.data() + 1, w, n * 4u) == 0)
+            return o->id;
+    if (!p.objs.reserve(p.objs.size() + 1)) return kInvalidId;
+    Obj* o = usr::make<Obj>();
+    if (!o) return kInvalidId;
+    o->type = type, o->sid = sid, o->hash = h;
+    if (!o->w.resize(n + 1u)) {
+        usr::destroy(o);
+        return kInvalidId;
+    }
+    __builtin_memcpy(o->w.data() + 1, w, n * 4u);
+    o->id = type == kCoRtView ? d.gb.rt_views.take() : co_take(d, type);
+    if (type == kCoRtView && o->id == kInvalidId) {
+        if (cotable_grow(d, kCoRtView, d.gb.cotable[kCoRtView].data.bytes * 2u)) {
+            d.gb.rt_views.limit = d.gb.cotable[kCoRtView].data.bytes / kCoEntryBytes[kCoRtView];
+            o->id = d.gb.rt_views.take();
+        }
+    }
+    o->w.data()[0] = o->id;
+    if (o->id == kInvalidId || !put3dv(d, true, kDefineOf[type], o->w.data(), n + 1)) {
+        if (o->id != kInvalidId) (type == kCoRtView ? d.gb.rt_views : p.ids[type]).give(o->id);
+        usr::destroy(o);
+        return kInvalidId;
+    }
+    (void)p.objs.push(o);
+    return o->id;
+}
+
+void obj_destroy(SvgaDev& d, size_t i) {
+    Px& p = px(d);
+    Obj* o = p.objs[i];
+    (void)put3d(d, true, kDestroyOf[o->type], o->id);
+    (o->type == kCoRtView ? d.gb.rt_views : p.ids[o->type]).give(o->id);
+    usr::destroy(o);
+    p.objs[i] = p.objs[p.objs.size() - 1];
+    p.objs.pop();
+}
+
+// --- upload ring: constants, translated indices and the values of unbound attributes ---
+
+// n bytes in the ring; the device takes them with UPDATE_GB_IMAGE before the commands that follow
+uint8_t* ring_alloc(SvgaDev& d, uint32_t n, uint32_t& off) {
+    Px& p = px(d);
+    Gb& g = d.gb;
+    constexpr uint32_t kHalf = kRingBytes / 2;
+    n = pad16(n ? n : 1);
+    if (n > kHalf) return nullptr;
+    uint32_t at = p.ring_at % kRingBytes;
+    if (at % kHalf + n > kHalf) at = (at / kHalf + 1) * kHalf % kRingBytes;
+    if (at / kHalf != p.ring_at / kHalf || at < p.ring_at) {
+        const uint32_t k = at / kHalf;
+        p.half_seq[1 - k] = g.seq_last + 1u; // what used the half we leave is queued by now
+        if (p.half_seq[k] > g.seq_done && !cb_wait(d, p.half_seq[k])) return nullptr;
+    }
+    off = at, p.ring_at = at + n;
+    return p.ring->cpu + at;
+}
+
+bool ring_push(SvgaDev& d, Res* r, uint32_t off, uint32_t n) {
+    // C:1263-1267 UPDATE_GB_IMAGE of a buffer: x and w in bytes
+    return put3d(d, false, kCmdUpdateGbImage, r->sid, 0u, 0u, off, 0u, 0u, n, 1u, 1u);
+}
+
+// --- shaders ---
+
+bool module_copy(const S::Module& in, S::Module& out) {
+    return out.copy_header(in) && out.code.append(in.code.data(), in.code.size()) && !out.failed();
+}
+
+void variant_free(SvgaDev& d, Variant* v) {
+    if (v->shid != kInvalidId) {
+        (void)put3d(d, true, kCmdDxDestroyShader, v->shid);
+        px(d).ids[kCoDxShader].give(v->shid);
+    }
+    if (v->mob.id != kInvalidId) mob_destroy(d, v->mob);
+    usr::destroy(v);
+}
+
+Variant* variant(SvgaDev& d, Shader& sh, const Sm4Key& key) {
+    for (Variant* v : sh.vars)
+        if (v->key.same(key)) return v;
+    gpu::Vec<uint32_t> tok;
+    Variant* v = usr::make<Variant>();
+    if (!v || !v->key.copy(key) || !sh.vars.reserve(sh.vars.size() + 1)) return usr::destroy(v), nullptr;
+    if (sm4_emit(sh.ir, key, tok, &v->outputs)) return usr::destroy(v), nullptr;
+    const uint32_t bytes = static_cast<uint32_t>(tok.size() * 4u);
+    v->shid = co_take(d, kCoDxShader);
+    if (v->shid == kInvalidId || !mob_create(d, bytes, v->mob)) return variant_free(d, v), nullptr;
+    for (size_t i = 0; i < tok.size(); ++i) {
+        const uint32_t le = abi::cpu_to_le32(tok[i]);
+        __builtin_memcpy(v->mob.data.cpu + i * 4u, &le, 4);
+    }
+    // D:1385-1405 the shader, then the MOB that holds its tokens
+    const uint32_t type = sh.ir.stage == S::Stage::kVertex ? kShaderVs : kShaderPs;
+    if (!put3d(d, true, kCmdDxDefineShader, v->shid, type, bytes) ||
+        !put3d(d, true, kCmdDxBindShader, d.gb.cid, v->shid, v->mob.id, 0u))
+        return variant_free(d, v), nullptr;
+    (void)sh.vars.push(v);
+    return v;
+}
+
+P::Shader* shader_create(FbDev* self, const S::Module& ir) {
+    SvgaDev& d = dev(self);
+    if (!d.gb.px || (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kFragment)) return nullptr;
+    Shader* sh = usr::make<Shader>();
+    if (!sh || !module_copy(ir, sh->ir)) return usr::destroy(sh), nullptr;
+    // What SM4 cannot express fails here already; the variants differ only in what the state adds
+    Sm4Key key;
+    sm4_key_init(key);
+    key.sm41 = px(d).sm41;
+    gpu::Vec<uint32_t> tok;
+    if (sm4_emit(sh->ir, key, tok)) return usr::destroy(sh), nullptr;
+    return reinterpret_cast<P::Shader*>(sh);
+}
+
+void shader_destroy(FbDev* self, P::Shader* p) {
+    SvgaDev& d = dev(self);
+    Shader* sh = reinterpret_cast<Shader*>(p);
+    if (!sh) return;
+    for (Variant* v : sh->vars) variant_free(d, v);
+    usr::destroy(sh);
+}
+
+// --- surfaces of the state ---
+
+Res* buffer_res(SvgaDev& d, const P::Mem& m, uint32_t flags, uint32_t& off) {
+    SysBo* bo = m.size ? bo_at(d, m.vram, m.size) : nullptr;
+    if (!bo) return nullptr;
+    off = static_cast<uint32_t>(m.vram - bo->off);
+    return res_get(d, *bo, buffer_desc(bo->bytes, flags));
+}
+
+Res* tex_res(SvgaDev& d, const P::Texture& t) {
+    if (!t.driver_layout && !t.driver_zs) return nullptr;
+    SysBo* bo = bo_at(d, t.mem.vram, t.mem.size ? t.mem.size : 1);
+    const ResDesc desc = tex_desc(d, t);
+    return bo && desc.fmt && bo->off == t.mem.vram ? res_get(d, *bo, desc) : nullptr;
+}
+
+// A render target: a colour BO in the device layout, or a level and layer of a texture in it
+Res* target_res(SvgaDev& d, const P::Surface& s, uint32_t& level, uint32_t& layer) {
+    level = layer = 0;
+    if (s.tiling) {
+        SysBo* bo = bo_at(d, s.mem.vram, s.mem.size ? s.mem.size : 1);
+        const ResDesc desc = color_desc(d, s.fmt, s.width, s.height);
+        return bo && desc.fmt && bo->off == s.mem.vram ? res_get(d, *bo, desc) : nullptr;
+    }
+    if (s.pitch && !s.driver_zs) return nullptr; // linear, the frame buffer in BAR 1 among them
+    P::Texture t;
+    t.mem = s.mem, t.fmt = s.fmt, t.target = s.target, t.width = s.tex_width, t.height = s.tex_height;
+    t.depth = s.depth, t.levels = s.levels, t.driver_layout = !s.driver_zs, t.driver_zs = s.driver_zs;
+    if (s.driver_zs) t.width = s.width, t.height = s.height, t.target = abi::PipeTexTarget::k2D, t.depth = 1, t.levels = 1;
+    level = s.level, layer = s.layer;
+    return tex_res(d, t);
+}
+
+uint32_t rtv(SvgaDev& d, const Res& r, uint32_t level, uint32_t layer) {
+    // D:939-947 dimension, then mip slice, first slice, slices
+    const bool vol = r.desc.flags & kSurfVolume;
+    const uint32_t w[] = {r.sid, r.desc.fmt, vol ? kResTexture3d : kResTexture2d, level, layer, 1u};
+    return obj_get(d, kCoRtView, w, 6, r.sid);
+}
+
+uint32_t dsv(SvgaDev& d, const Res& r, uint32_t level, uint32_t layer) {
+    const uint32_t w[] = {r.sid, r.desc.fmt, kResTexture2d, level, layer, 1u, 0u};
+    return obj_get(d, kCoDsView, w, 7, r.sid);
+}
+
+// Sampled formats of depth surfaces (T:226-254)
+uint32_t view_fmt(uint32_t fmt) {
+    switch (fmt) {
+    case 80: return 81;  // D24_UNORM_S8_UINT -> R24_UNORM_X8
+    case 76: return 131; // D32_FLOAT -> R32_FLOAT
+    case 61: return 62;  // D32_FLOAT_S8X24_UINT -> R32_FLOAT_X8X24
+    case 134: return 88; // D16_UNORM -> R16_UNORM
+    default: return fmt;
+    }
+}
+
+uint32_t srv(SvgaDev& d, const Res& r, const P::Texture& t) {
+    using T = abi::PipeTexTarget;
+    uint32_t dim = kResTexture2d, first = t.first_layer, layers = P::view_layers(t);
+    switch (t.target) {
+    case T::k1D: case T::k1DArray: dim = kResTexture1d; break;
+    case T::k3D: dim = kResTexture3d, first = 0, layers = 1; break;
+    case T::kCube: case T::kCubeArray: dim = kResTextureCube; break;
+    case T::kBuffer: {
+        const uint32_t n = t.width;
+        const uint32_t w[] = {r.sid, svga_fmt(t.fmt), kResBuffer, 0u, n, 0u, 0u};
+        return obj_get(d, kCoSrView, w, 7, r.sid);
+    }
+    default: break;
+    }
+    const uint32_t top = r.desc.levels - 1, last = t.max_level < top ? t.max_level : top;
+    const uint32_t base = t.base_level < r.desc.levels ? t.base_level : top;
+    const uint32_t w[] = {r.sid, view_fmt(r.desc.fmt), dim, base, first, last >= base ? last - base + 1 : 1u, layers};
+    return obj_get(d, kCoSrView, w, 7, r.sid);
+}
+
+uint32_t wrap(abi::PipeWrap w) { // T:1020-1027
+    switch (w) {
+    case abi::PipeWrap::kRepeat: return 1;
+    case abi::PipeWrap::kMirroredRepeat: return 2;
+    case abi::PipeWrap::kClampToBorder: return 4;
+    case abi::PipeWrap::kMirrorClampToEdge: return 5;
+    default: return 3; // GL_CLAMP as clamp to edge (UNVERIFIED difference at the border with linear filtering)
+    }
+}
+
+// Without mipmaps GL samples the base level and still minifies where the clamped LOD is above 0; D3D picks the nearest
+// level of a LOD it clamps to [MinLOD, MaxLOD]: limits of at most a quarter keep level 0 and the sign of the LOD
+float base_lod(float l) { return l > 0.25f ? 0.25f : l; }
+
+uint32_t sampler(SvgaDev& d, const P::Sampler& s) {
+    // D:1340-1356
+    uint32_t filter = (s.mip == abi::PipeMipFilter::kLinear ? 1u : 0u) | (s.mag == abi::PipeFilter::kLinear ? 4u : 0u) |
+                      (s.min == abi::PipeFilter::kLinear ? 16u : 0u);
+    if (s.max_aniso > 1) filter |= 64u;
+    if (s.compare != abi::kPipeNone) filter |= 128u;
+    const bool nomip = s.mip == abi::PipeMipFilter::kNone;
+    const uint32_t cmp = s.compare != abi::kPipeNone ? s.compare + 1u : 1u;
+    const uint32_t w[] = {filter, b4(wrap(s.wrap[0]), wrap(s.wrap[1]), wrap(s.wrap[2]), 0), fb32(s.lod_bias),
+                          b4(s.max_aniso > 16 ? 16 : s.max_aniso, cmp, 0, 0), fb32(s.border[0]), fb32(s.border[1]),
+                          fb32(s.border[2]), fb32(s.border[3]), fb32(nomip ? base_lod(s.min_lod) : s.min_lod),
+                          fb32(nomip ? base_lod(s.max_lod) : s.max_lod)};
+    return obj_get(d, kCoSampler, w, 10);
+}
+
+// --- fixed-function state ---
+
+uint32_t blend_factor(abi::PipeBlendFactor f) { // T:757-777
+    using F = abi::PipeBlendFactor;
+    switch (f) {
+    case F::kZero: return 1;
+    case F::kOne: return 2;
+    case F::kSrcColor: return 3;
+    case F::kOneMinusSrcColor: return 4;
+    case F::kSrcAlpha: return 5;
+    case F::kOneMinusSrcAlpha: return 6;
+    case F::kDstAlpha: return 7;
+    case F::kOneMinusDstAlpha: return 8;
+    case F::kDstColor: return 9;
+    case F::kOneMinusDstColor: return 10;
+    case F::kSrcAlphaSaturate: return 11;
+    case F::kConstColor: return 12;
+    case F::kOneMinusConstColor: return 13;
+    case F::kSrc1Color: return 14;
+    case F::kOneMinusSrc1Color: return 15;
+    case F::kSrc1Alpha: return 16;
+    case F::kOneMinusSrc1Alpha: return 17;
+    case F::kConstAlpha: return 18;
+    case F::kOneMinusConstAlpha: return 19;
+    }
+    return 2;
+}
+// D3D11.1 logic ops (T:793-809) by GL order
+constexpr uint8_t kLogicOps[16] = {0, 6, 12, 2, 13, 4, 10, 8, 9, 11, 5, 14, 3, 15, 7, 1};
+
+uint32_t blend_state(SvgaDev& d, const P::State& st) {
+    uint32_t w[1 + 3 * 8] = {};
+    w[0] = b4(st.ms.alpha_to_coverage, 1, 0, 0);
+    for (uint32_t i = 0; i < 8; ++i) {
+        const P::Blend& b = st.blend[i < st.ncolor ? i : 0];
+        const bool on = b.enable && !b.logic;
+        auto eq = [](abi::PipeBlendEq e) { return static_cast<uint32_t>(e) + 1u; };
+        w[1 + 3 * i] = b4(on, blend_factor(b.src_rgb), blend_factor(b.dst_rgb), eq(b.eq_rgb));
+        w[2 + 3 * i] = b4(blend_factor(b.src_a), blend_factor(b.dst_a), eq(b.eq_a), b.color_mask & 15u);
+        w[3 + 3 * i] = b4(b.logic, kLogicOps[static_cast<uint32_t>(b.logic_op) & 15u], 0, 0);
+    }
+    return obj_get(d, kCoBlendState, w, 25);
+}
+
+uint32_t ds_state(SvgaDev& d, const P::State& st) {
+    const P::DepthStencil& z = st.ds;
+    auto f = [](abi::PipeCompare c) { return static_cast<uint32_t>(c) + 1u; };
+    auto o = [](abi::PipeStencilOp s) { return static_cast<uint32_t>(s) + 1u; };
+    const bool zs = st.zs.valid(), stencil = z.stencil && zs && P::fmt_has_stencil(st.zs.fmt);
+    const uint32_t w[] = {b4(z.depth_test && zs, z.depth_write, f(z.depth_func), stencil),
+                          b4(1, 1, z.front.mask, z.front.writemask),
+                          b4(o(z.front.fail), o(z.front.zfail), o(z.front.zpass), f(z.front.func)),
+                          b4(o(z.back.fail), o(z.back.zfail), o(z.back.zpass), f(z.back.func))};
+    return obj_get(d, kCoDepthStencil, w, 4);
+}
+
+// Polygons take the first vertex whatever the convention: their triangles keep GL's order then
+bool provoking_first(const P::Raster& r, abi::PipePrim prim) {
+    return (r.flags & abi::kPipeRsFlatFirst) || prim == abi::PipePrim::kPolygon;
+}
+
+uint32_t rs_state(SvgaDev& d, const P::State& st, abi::PipePrim prim) {
+    const P::Raster& r = st.rs;
+    using M = abi::PipePolyMode;
+    const bool tri = prim >= abi::PipePrim::kTriangles && prim <= abi::PipePrim::kPolygon;
+    const M mode = r.cull == abi::PipeCull::kFront ? r.poly_back : r.poly_front;
+    const uint32_t fill = mode == M::kLine ? 2u : 3u;
+    const uint32_t on = !tri ? (prim == abi::PipePrim::kPoints ? abi::kPipeRsOffsetPoint : abi::kPipeRsOffsetLine)
+                             : mode == M::kLine ? abi::kPipeRsOffsetLine : abi::kPipeRsOffsetFill;
+    const bool offset = r.flags & on;
+    const uint32_t cull = r.cull == abi::PipeCull::kFront ? 2u : r.cull == abi::PipeCull::kBack ? 3u : 1u;
+    const int32_t units = offset ? static_cast<int32_t>(r.offset_units) : 0;
+    const uint32_t w[] = {b4(fill, cull, r.flags & abi::kPipeRsFrontCcw ? 1 : 0, provoking_first(r, prim) ? 0 : 1),
+                          static_cast<uint32_t>(units), fb32(offset ? r.offset_clamp : 0.0f),
+                          fb32(offset ? r.offset_factor : 0.0f),
+                          b4(!(r.flags & abi::kPipeRsDepthClamp), st.scissor_en, (r.flags & abi::kPipeRsMultisample) != 0,
+                             (r.flags & abi::kPipeRsLineSmooth) != 0),
+                          fb32(r.line_width),
+                          b4(r.flags & abi::kPipeRsLineStipple ? 1 : 0, r.line_factor, 0, 0) | uint32_t{r.line_pattern} << 16};
+    return obj_get(d, kCoRasterizerState, w, 7);
+}
+
+// --- index translation: what D3D10 lacks of GL's primitives, restart and 8-bit indices ---
+
+struct Prims {
+    uint32_t topo = 0;
+    bool translate = false;
+};
+
+Prims topology(abi::PipePrim p) {
+    using Q = abi::PipePrim;
+    switch (p) {
+    case Q::kPoints: return {kPrimPointList, false};
+    case Q::kLines: return {kPrimLineList, false};
+    case Q::kLineStrip: return {kPrimLineStrip, false};
+    case Q::kTriangles: return {kPrimTriList, false};
+    case Q::kTriangleStrip: return {kPrimTriStrip, false};
+    case Q::kLineLoop: return {kPrimLineList, true};
+    case Q::kTriangleFan: case Q::kQuads: case Q::kQuadStrip: case Q::kPolygon: return {kPrimTriList, true};
+    default: return {0, false};
+    }
+}
+
+// Lists of whole primitives from runs of vertices, GL's provoking vertex (GL 3.2 table 2.12) first or last in each as
+// the rasterizer state takes it; quads split at the diagonal through it with the first vertex convention
+template <class Out> void expand(abi::PipePrim p, bool first, const uint32_t* v, uint32_t n, Out&& put) {
+    using Q = abi::PipePrim;
+    auto tri = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t pv) { // positions in GL's winding, pv one of them
+        if (first ? pv == b : pv == a) put(v[b]), put(v[c]), put(v[a]);
+        else if (first ? pv == c : pv == b) put(v[c]), put(v[a]), put(v[b]);
+        else put(v[a]), put(v[b]), put(v[c]);
+    };
+    switch (p) {
+    case Q::kPoints: for (uint32_t i = 0; i < n; ++i) put(v[i]); break;
+    case Q::kLines: for (uint32_t i = 0; i + 1 < n; i += 2) put(v[i]), put(v[i + 1]); break;
+    case Q::kLineStrip: for (uint32_t i = 0; i + 1 < n; ++i) put(v[i]), put(v[i + 1]); break;
+    case Q::kLineLoop:
+        for (uint32_t i = 0; i + 1 < n; ++i) put(v[i]), put(v[i + 1]);
+        if (n > 1) put(v[n - 1]), put(v[0]);
+        break;
+    case Q::kTriangles: for (uint32_t i = 0; i + 2 < n; i += 3) tri(i, i + 1, i + 2, first ? i : i + 2); break;
+    case Q::kTriangleStrip:
+        for (uint32_t i = 0; i + 2 < n; ++i) {
+            if (i & 1) tri(i + 1, i, i + 2, first ? i : i + 2);
+            else tri(i, i + 1, i + 2, first ? i : i + 2);
+        }
+        break;
+    case Q::kTriangleFan: for (uint32_t i = 1; i + 1 < n; ++i) tri(0, i, i + 1, first ? i : i + 1); break;
+    case Q::kPolygon: for (uint32_t i = 1; i + 1 < n; ++i) tri(0, i, i + 1, 0); break;
+    case Q::kQuads:
+        for (uint32_t i = 0; i + 3 < n; i += 4) {
+            if (first) tri(i, i + 1, i + 2, i), tri(i, i + 2, i + 3, i);
+            else tri(i, i + 1, i + 3, i + 3), tri(i + 1, i + 2, i + 3, i + 3);
+        }
+        break;
+    case Q::kQuadStrip:
+        for (uint32_t i = 0; i + 3 < n; i += 2) tri(i, i + 1, i + 3, first ? i : i + 3), tri(i + 2, i, i + 3, first ? i : i + 3);
+        break;
+    default: break;
+    }
+}
+
+uint32_t expanded(abi::PipePrim p, uint32_t n) {
+    using Q = abi::PipePrim;
+    switch (p) {
+    case Q::kLineLoop: return n > 1 ? 2 * n : 0;
+    case Q::kLineStrip: return n > 1 ? 2 * (n - 1) : 0;
+    case Q::kTriangleStrip: case Q::kTriangleFan: case Q::kPolygon: return n > 2 ? 3 * (n - 2) : 0;
+    case Q::kQuads: return n / 4 * 6;
+    case Q::kQuadStrip: return n >= 4 ? (n - 2) / 2 * 6 : 0;
+    default: return n;
+    }
+}
+
+// --- draws ---
+
+struct Bound {
+    Res* res[64];
+    uint32_t n = 0;
+    Res* wrote[9];
+    uint32_t nw = 0;
+    bool add(Res* r) {
+        if (!r || n >= 64) return false;
+        res[n++] = r;
+        return true;
+    }
+};
+
+uint32_t vertex_fmt(PipeFmt f) {
+    const P::FmtInfo& fi = P::fmt_info(f);
+    if (fi.kind == P::kUscaled || fi.kind == P::kSscaled || fi.compressed) return 0;
+    return svga_fmt(f);
+}
+
+bool set_cb(SvgaDev& d, uint32_t slot, uint32_t type, uint32_t sid, uint32_t off, uint32_t bytes) {
+    px(d).cb_sid[type - kShaderVs][slot] = sid;
+    return put3d(d, true, kCmdDxSetSingleConstantBuffer, slot, type, sid, off, bytes);
+}
+
+bool upload_consts(SvgaDev& d, const P::State& st, uint32_t stage, const S::Module& ir, uint32_t type, const uint32_t* drv,
+                   Bound& b) {
+    Px& p = px(d);
+    uint32_t off;
+    uint8_t* c = ring_alloc(d, kSm4DriverVec4s * 16u, off);
+    if (!c) return false;
+    __builtin_memcpy(c, drv, kSm4DriverVec4s * 16u);
+    if (!ring_push(d, p.ring_cb, off, kSm4DriverVec4s * 16u) ||
+        !set_cb(d, kSm4DriverCb, type, p.ring_cb->sid, off, kSm4DriverVec4s * 16u))
+        return false;
+    for (const S::ConstBuf& cbd : ir.cbufs) {
+        const P::CBuf& cb = st.cb[stage][cbd.binding];
+        const uint32_t bytes = cbd.vec4s * 16u;
+        if (cb.cpu || !cb.mem.size || (cb.mem.vram & (kRingAlign - 1))) {
+            // inline constants, or a buffer range at an offset the device may not bind: a copy in the ring
+            const uint8_t* src = cb.cpu;
+            SysBo* bo = nullptr;
+            if (!src && cb.mem.size) {
+                bo = bo_at(d, cb.mem.vram, cb.mem.size);
+                if (!bo || !bo_cpu_read(d, *bo)) return false;
+                src = bo->cpu + (cb.mem.vram - bo->off);
+            }
+            uint8_t* dst = ring_alloc(d, bytes, off);
+            if (!dst) return false;
+            const uint32_t have = cb.cpu ? cb.bytes : static_cast<uint32_t>(cb.mem.size);
+            const uint32_t n = have < bytes ? have : bytes;
+            if (src) __builtin_memcpy(dst, src, n);
+            __builtin_memset(dst + n, 0, bytes - n);
+            if (!ring_push(d, p.ring_cb, off, bytes) ||
+                !set_cb(d, cbd.binding, type, p.ring_cb->sid, off, bytes))
+                return false;
+            continue;
+        }
+        uint32_t o;
+        Res* r = buffer_res(d, cb.mem, kSurfBindConstantBuffer, o);
+        if (!r || !b.add(r)) return false;
+        const uint32_t n = cb.mem.size < bytes ? static_cast<uint32_t>(cb.mem.size + 15) & ~15u : bytes;
+        if (!set_cb(d, cbd.binding, type, r->sid, o, n)) return false;
+    }
+    return true;
+}
+
+bool bind_textures(SvgaDev& d, const P::State& st, uint32_t stage, const S::Module& ir, uint32_t type, Sm4Key& key,
+                   Bound& b) {
+    uint32_t views[kSm4Units], samps[kSm4Units], n = 0;
+    for (uint32_t u = 0; u < kSm4Units; ++u) views[u] = samps[u] = kInvalidId;
+    for (const S::Sampler& sm : ir.samplers) {
+        const P::TexBinding& tb = st.tex[stage][sm.unit];
+        if (!tb.bound()) continue;
+        Res* r;
+        if (tb.tex.target == abi::PipeTexTarget::kBuffer) {
+            uint32_t o;
+            r = buffer_res(d, tb.tex.mem, kBufFlags, o);
+            if (o) return false; // texel buffers from the start of their BO only (UNVERIFIED element offsets)
+        } else r = tex_res(d, tb.tex);
+        if (!r || !b.add(r)) return false;
+        views[sm.unit] = srv(d, *r, tb.tex);
+        if (sm.target != S::TexTarget::kBuffer && !S::is_ms(sm.target)) samps[sm.unit] = sampler(d, tb.samp);
+        if (views[sm.unit] == kInvalidId) return false;
+        for (uint32_t c = 0; c < 4; ++c) key.swz[sm.unit][c] = tb.tex.swizzle[c];
+        if (sm.unit + 1u > n) n = sm.unit + 1u;
+    }
+    if (!n) return true;
+    uint32_t body[2 + kSm4Units];
+    body[0] = 0, body[1] = type;
+    __builtin_memcpy(body + 2, views, n * 4u);
+    if (!put3dv(d, true, kCmdDxSetShaderResources, body, 2 + n)) return false; // D:520-528, the ids follow
+    __builtin_memcpy(body + 2, samps, n * 4u);
+    return put3dv(d, true, kCmdDxSetSamplers, body, 2 + n);
+}
+
+// Everything but the draw command itself; false before anything the device would draw
+bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias, Bound& b) {
+    Px& p = px(d);
+    Shader* vs = reinterpret_cast<Shader*>(st.vs);
+    Shader* fs = reinterpret_cast<Shader*>(st.fs);
+    if (!vs || !fs || st.gs || st.tcs || st.ff || st.views > 1) return false;
+
+    // Targets
+    uint32_t rt[8], nrt = 0, level, layer;
+    for (uint32_t i = 0; i < st.ncolor && i < 8; ++i) {
+        rt[i] = kInvalidId;
+        if (!st.color[i].valid()) continue;
+        if (st.color[i].layers > 1 || st.color[i].samples > 1) return false;
+        Res* r = target_res(d, st.color[i], level, layer);
+        if (!r || !b.add(r) || b.nw >= 9) return false;
+        b.wrote[b.nw++] = r;
+        rt[i] = rtv(d, *r, level, layer);
+        if (rt[i] == kInvalidId) return false;
+        nrt = i + 1;
+    }
+    uint32_t ds = kInvalidId;
+    if (st.zs.valid()) {
+        if (st.stencil.valid() && st.stencil.mem.vram != st.zs.mem.vram) return false;
+        Res* r = target_res(d, st.zs, level, layer);
+        if (!r || !b.add(r)) return false;
+        b.wrote[b.nw++] = r;
+        ds = dsv(d, *r, level, layer);
+        if (ds == kInvalidId) return false;
+    }
+
+    // Shaders: the FS variant links to the outputs of the VS variant
+    Sm4Key vkey, fkey;
+    sm4_key_init(vkey), sm4_key_init(fkey);
+    vkey.sm41 = fkey.sm41 = p.sm41;
+    fkey.two_side = st.rs.flags & abi::kPipeRsTwoSide, fkey.flat_color = st.rs.flags & abi::kPipeRsFlatShade;
+    if (!bind_textures(d, st, 0, vs->ir, kShaderVs, vkey, b) || !bind_textures(d, st, P::kStageFs, fs->ir, kShaderPs, fkey, b))
+        return false;
+    Variant* vv = variant(d, *vs, vkey);
+    if (!vv || !fkey.link.append(vv->outputs.data(), vv->outputs.size())) return false;
+    Variant* fv = variant(d, *fs, fkey);
+    if (!fv) return false;
+
+    // Constants: the driver's, then the IR's
+    const P::Viewport& vp = st.vp;
+    const bool up = vp.h < 0, half_z = st.rs.flags & abi::kPipeRsClipHalfZ;
+    uint32_t vdrv[kSm4DriverVec4s * 4] = {fb32(up ? 1.0f : -1.0f), fb32(half_z ? 1.0f : 0.5f), fb32(half_z ? 0.0f : 0.5f),
+                                          vid_bias};
+    for (uint32_t k = 0; k < 8; ++k) vdrv[4 + k] = st.rs.clip_mask >> k & 1 ? ~0u : 0u;
+    uint32_t th = 0;
+    for (uint32_t i = 0; i < nrt; ++i)
+        if (st.color[i].valid()) th = st.color[i].height;
+    if (!th && st.zs.valid()) th = st.zs.height;
+    const P::CoordRows cr = P::coord_rows(st.rs.flags, st.rs.coord_row, th);
+    const uint32_t fdrv[kSm4DriverVec4s * 4] = {fb32(cr.scale), fb32(cr.offset)}; // of SV_Position.y, the row's centre
+    if (!upload_consts(d, st, 0, vs->ir, kShaderVs, vdrv, b) || !upload_consts(d, st, P::kStageFs, fs->ir, kShaderPs, fdrv, b))
+        return false;
+
+    // Vertex input: one element per VS input register, unbound locations from a constant buffer of the ring
+    gpu::Vec<uint32_t> el, cvals;
+    uint32_t vbs[3 * (P::kMaxVertexBuffers + 1)] = {};
+    uint32_t nel = 0, nvb = 0, ncv = 0;
+    if (!el.resize(6 * vs->ir.inputs.size()) || !cvals.resize(4 * vs->ir.inputs.size())) return false;
+    for (uint32_t i = 0; i < vs->ir.inputs.size(); ++i) {
+        const S::Io& io = vs->ir.inputs[i];
+        if (io.sem != S::Sem::kGeneric) continue;
+        const P::Attrib* a = nullptr;
+        for (uint32_t k = 0; k < st.nattrib; ++k)
+            if (st.attrib[k].location == io.index) a = &st.attrib[k];
+        uint32_t* e = el.data() + 6 * nel++;
+        if (a && a->slot < P::kMaxVertexBuffers && st.vb[a->slot].mem.size) {
+            const P::VertexBuffer& vb = st.vb[a->slot];
+            const uint32_t f = vertex_fmt(a->fmt);
+            if (!f) return false;
+            e[0] = a->slot, e[1] = a->offset, e[2] = f, e[3] = vb.divisor ? 1u : 0u, e[4] = vb.divisor, e[5] = i;
+            if (a->slot + 1u > nvb) nvb = a->slot + 1u;
+        } else {
+            __builtin_memcpy(cvals.data() + 4 * ncv, st.attrib_value[io.index < P::kMaxAttribs ? io.index : 0], 16);
+            e[0] = kConstSlot, e[1] = 16 * ncv++, e[2] = 47, e[3] = 1, e[4] = 0, e[5] = i; // R32G32B32A32_UINT, per instance
+        }
+    }
+    for (uint32_t s = 0; s < nvb; ++s) {
+        uint32_t o = 0;
+        Res* r = st.vb[s].mem.size ? buffer_res(d, st.vb[s].mem, kBufFlags, o) : nullptr;
+        if (st.vb[s].mem.size && (!r || !b.add(r))) return false;
+        vbs[3 * s] = r ? r->sid : kInvalidId, vbs[3 * s + 1] = st.vb[s].stride, vbs[3 * s + 2] = o;
+    }
+    if (ncv) {
+        uint32_t off;
+        uint8_t* c = ring_alloc(d, ncv * 16u, off);
+        if (!c) return false;
+        __builtin_memcpy(c, cvals.data(), ncv * 16u);
+        if (!ring_push(d, p.ring_vb, off, ncv * 16u)) return false;
+        for (uint32_t s = nvb; s < kConstSlot; ++s) vbs[3 * s] = kInvalidId;
+        vbs[3 * kConstSlot] = p.ring_vb->sid, vbs[3 * kConstSlot + 1] = 0, vbs[3 * kConstSlot + 2] = off;
+        nvb = kConstSlot + 1;
+    }
+    const uint32_t layout = nel ? obj_get(d, kCoElementLayout, el.data(), 6 * nel) : kInvalidId;
+    if (nel && layout == kInvalidId) return false;
+    uint32_t vbody[1 + 3 * (P::kMaxVertexBuffers + 1)];
+    vbody[0] = 0;
+    __builtin_memcpy(vbody + 1, vbs, nvb * 12u);
+    for (uint32_t s = 0; s < nvb; ++s) p.vb_sid[s] = vbs[3 * s];
+    if (!put3d(d, true, kCmdDxSetInputLayout, layout) || (nvb && !put3dv(d, true, kCmdDxSetVertexBuffers, vbody, 1 + 3 * nvb)))
+        return false;
+
+    // Fixed-function state
+    const uint32_t bs = blend_state(d, st), dss = ds_state(d, st), rs = rs_state(d, st, prim);
+    if (bs == kInvalidId || dss == kInvalidId || rs == kInvalidId) return false;
+    const P::Stencil& fr = st.ds.front;
+    if (!put3d(d, true, kCmdDxSetBlendState, bs, fb32(st.blend_color[0]), fb32(st.blend_color[1]), fb32(st.blend_color[2]),
+               fb32(st.blend_color[3]), st.ms.mask) ||
+        !put3d(d, true, kCmdDxSetDepthStencilState, dss, uint32_t{fr.ref}) || !put3d(d, true, kCmdDxSetRasterizerState, rs))
+        return false;
+    // D:553-570 viewport and scissor; GL's upward viewports become D3D's with the VS flipping y
+    const float top = up ? vp.y + vp.h : vp.y, h = up ? -vp.h : vp.h;
+    if (!put3d(d, true, kCmdDxSetViewports, 0u, fb32(vp.x), fb32(top), fb32(vp.w), fb32(h), fb32(vp.znear), fb32(vp.zfar)))
+        return false;
+    const P::Rect& sc = st.scissor;
+    if (st.scissor_en && !put3d(d, true, kCmdDxSetScissorRects, 0u, sc.x, sc.y, sc.x + sc.w, sc.y + sc.h)) return false;
+
+    uint32_t tb[1 + 8];
+    tb[0] = ds;
+    __builtin_memcpy(tb + 1, rt, nrt * 4u);
+    return put3dv(d, true, kCmdDxSetRenderTargets, tb, 1 + nrt) && put3d(d, true, kCmdDxSetShader, vv->shid, kShaderVs) &&
+           put3d(d, true, kCmdDxSetShader, fv->shid, kShaderPs);
+}
+
+// Every surface the draw reads is current on the device, the targets hold the device's newest copy after it
+bool use_all(SvgaDev& d, Bound& b) {
+    for (uint32_t i = 0; i < b.n; ++i)
+        if (!res_use(d, *b.res[i])) return false;
+    return true;
+}
+
+bool supported(const P::State& st, const P::Draw& dr) {
+    const P::Raster& r = st.rs;
+    if (!st.vs || !st.fs || st.gs || st.tcs || st.ff || st.views > 1 || st.so.nbuf || st.gfx_stores) return false;
+    if (!topology(dr.prim).topo) return false;
+    if (dr.prim == abi::PipePrim::kPoints && (r.point_size != 1.0f || (r.flags & (abi::kPipeRsProgPointSize |
+                                                                                   abi::kPipeRsPointSprite))))
+        return false; // D3D10 points are one pixel
+    if (r.flags & (abi::kPipeRsPolyStipple | abi::kPipeRsClampFragColor)) return false;
+    if (r.poly_front == abi::PipePolyMode::kPoint || r.poly_back == abi::PipePolyMode::kPoint) return false;
+    if (r.poly_front != r.poly_back && r.cull != abi::PipeCull::kFront && r.cull != abi::PipeCull::kBack) return false;
+    // D3D's wireframe draws every edge of a triangle: GL's inner edges of split primitives and edge flags stay hidden
+    const bool split = dr.prim == abi::PipePrim::kQuads || dr.prim == abi::PipePrim::kQuadStrip || dr.prim == abi::PipePrim::kPolygon;
+    if ((r.poly_front == abi::PipePolyMode::kLine || r.poly_back == abi::PipePolyMode::kLine) && (split || st.edge.on)) return false;
+    const P::DepthStencil& z = st.ds;
+    if (z.bounds) return false;
+    if (z.stencil && (z.front.ref != z.back.ref || z.front.mask != z.back.mask || z.front.writemask != z.back.writemask))
+        return false; // D3D10 has one reference and mask for both faces
+    if (dr.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4) return false;
+    return true;
+}
+
+bool draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) { return dev(self).gb.px && supported(st, dr); }
+
+bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
+    SvgaDev& d = dev(self);
+    if (!d.gb.px || !supported(st, dr)) return false;
+    if (!dr.count || !dr.instances || st.rs.cull == abi::PipeCull::kFrontAndBack || (st.rs.flags & abi::kPipeRsDiscard))
+        return true;
+    Px& p = px(d);
+    const Prims pr = topology(dr.prim);
+    const P::IndexBuffer& ib = st.ib;
+    const uint32_t full = ib.index_bytes == 2 ? 0xffffu : 0xffffffffu;
+    // D3D10 cuts strips at the all-ones index only and knows neither byte indices nor restart in lists
+    const bool strip = dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kTriangleStrip;
+    const bool tr = pr.translate || (dr.indexed && (ib.index_bytes == 1 || (ib.restart && (!strip || ib.restart_index != full))));
+    Bound b;
+    // UNVERIFIED: SV_VertexID counts without BaseVertexLocation and StartVertexLocation (as Mesa's svga assumes)
+    const uint32_t vid_bias = dr.indexed ? static_cast<uint32_t>(dr.base_vertex) : tr ? 0u : dr.first;
+    if (!draw_state(d, st, dr.prim, vid_bias, b)) return false;
+    uint32_t topo = pr.topo, count = dr.count, first = dr.first;
+    bool indexed = dr.indexed;
+    Res* ires = nullptr;
+    uint32_t ifmt = ib.index_bytes == 2 ? 89u : 77u, ioff = 0; // R16_UINT, R32_UINT
+    if (tr) {
+        // Indices for whole primitives in the ring
+        const uint8_t* src = nullptr;
+        if (dr.indexed) {
+            SysBo* bo = bo_at(d, ib.mem.vram, ib.mem.size);
+            if (!bo || !bo_cpu_read(d, *bo)) return false;
+            src = bo->cpu + (ib.mem.vram - bo->off);
+            if (uint64_t{dr.first + dr.count} * ib.index_bytes > ib.mem.size) return false;
+        }
+        auto fetch = [&](uint32_t i) -> uint32_t {
+            if (!src) return dr.first + i;
+            const uint8_t* q = src + uint64_t{dr.first + i} * ib.index_bytes;
+            return ib.index_bytes == 1 ? q[0] : ib.index_bytes == 2 ? uint32_t{q[0]} | q[1] << 8
+                                                                     : uint32_t{q[0]} | q[1] << 8 | q[2] << 16 | uint32_t{q[3]} << 24;
+        };
+        gpu::Vec<uint32_t> run;
+        uint32_t n = 0;
+        // Restart splits the indices into runs, each expanded on its own
+        const uint64_t most = uint64_t{expanded(dr.prim, dr.count)} + (dr.prim == abi::PipePrim::kLineLoop ? dr.count : 0u) +
+                              uint64_t{dr.count} * 2;
+        if (most * 4 > kRingBytes / 2) return false; // UNVERIFIED limit: larger translated draws need a BO of their own
+        uint8_t* dst = ring_alloc(d, static_cast<uint32_t>(most * 4), ioff);
+        if (!dst) return false;
+        auto put = [&](uint32_t v) {
+            __builtin_memcpy(dst + 4u * n++, &v, 4); // little-endian hosts; BE: open (docs/coding-style.md)
+        };
+        for (uint32_t i = 0; i <= dr.count; ++i) {
+            const bool end = i == dr.count;
+            const uint32_t v = end ? 0u : fetch(i);
+            if (end || (dr.indexed && ib.restart && v == ib.restart_index)) {
+                expand(dr.prim, provoking_first(st.rs, dr.prim), run.data(), static_cast<uint32_t>(run.size()), put);
+                run.clear();
+            } else if (!run.push(v)) return false;
+        }
+        if (!ring_push(d, p.ring_vb, ioff, n * 4u)) return false;
+        ires = p.ring_vb, ifmt = 77u, indexed = true, count = n, first = 0;
+        topo = dr.prim == abi::PipePrim::kLineStrip ? kPrimLineList : dr.prim == abi::PipePrim::kTriangleStrip ? kPrimTriList : topo;
+        if (!count) return true;
+    } else if (indexed) {
+        ires = buffer_res(d, ib.mem, kBufFlags, ioff);
+        if (!ires || !b.add(ires)) return false;
+    }
+    if (!put3d(d, true, kCmdDxSetTopology, topo)) return false;
+    if (indexed && !put3d(d, true, kCmdDxSetIndexBuffer, ires->sid, ifmt, ioff)) return false;
+    if (indexed) p.ib_sid = ires->sid;
+    if (!use_all(d, b)) return false;
+    const uint32_t start = tr ? 0u : first;
+    bool ok;
+    if (dr.instances > 1 || dr.base_instance)
+        ok = indexed ? put3d(d, true, kCmdDxDrawIndexedInstanced, count, dr.instances, start,
+                             static_cast<uint32_t>(dr.base_vertex), dr.base_instance)
+                     : put3d(d, true, kCmdDxDrawInstanced, count, dr.instances, start, dr.base_instance);
+    else ok = indexed ? put3d(d, true, kCmdDxDrawIndexed, count, start, static_cast<uint32_t>(dr.base_vertex))
+                      : put3d(d, true, kCmdDxDraw, count, start);
+    if (!ok) return false;
+    for (uint32_t i = 0; i < b.nw; ++i) res_wrote(*b.wrote[i]);
+    return true;
+}
+
+
+// --- clears, copies and texture transfers ---
+
+// The clear rectangle: a strip of four vertices from SV_VertexID at the depth of VS constant 0, every target's value
+// from FS constant buffer 0 as it is (float bits, or the integers of integer targets)
+bool clear_shaders(FbDev* self) {
+    Px& p = px(dev(self));
+    if (p.clear_vs && p.clear_fs) return true;
+    S::Module vs, fs;
+    vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment;
+    const uint32_t vid = vs.input(S::Sem::kVertexId, 0, S::Interp::kFlat, 1), pos = vs.output(S::Sem::kPosition);
+    vs.cbuf(0, 1);
+    const uint32_t t = vs.temp();
+    // x = (vid & 1) * 2 - 1, y = (vid >> 1) * 2 - 1, z from the constants, w = 1
+    vs.emit(S::Op::kAnd, S::rdst(t, 1), S::isrc(vid, S::swz(0, 0, 0, 0)), S::msrc(vs.imm_u(1, 0, 0, 0)));
+    vs.emit(S::Op::kUShr, S::rdst(t, 2), S::isrc(vid, S::swz(0, 0, 0, 0)), S::msrc(vs.imm_u(1, 1, 1, 1)));
+    vs.emit(S::Op::kU2F, S::rdst(t, 3), S::rsrc(t));
+    vs.emit(S::Op::kMad, S::odst(pos, 3), S::rsrc(t), S::msrc(vs.imm_f(2, 2, 0, 0)), S::msrc(vs.imm_f(-1, -1, 0, 0)));
+    vs.emit(S::Op::kMov, S::odst(pos, 12), S::csrc(0, 0, S::swz(0, 0, 0, 1)));
+    fs.cbuf(0, P::kMaxTargets);
+    for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+        fs.emit(S::Op::kMov, S::odst(fs.output(S::Sem::kColor, static_cast<uint8_t>(i))), S::csrc(0, i));
+    if (vs.failed() || fs.failed()) return false;
+    if (!p.clear_vs) p.clear_vs = shader_create(self, vs);
+    if (!p.clear_fs) p.clear_fs = shader_create(self, fs);
+    return p.clear_vs && p.clear_fs;
+}
+
+bool clear_draw(FbDev* self, const P::State& st, const P::Clear& c) {
+    if (!clear_shaders(self)) return false;
+    Px& p = px(dev(self));
+    P::State* cs = usr::make<P::State>(); // large: not on the stack
+    if (!cs) return false;
+    const bool nomask = c.mask & abi::kPipeClearNoMasks;
+    cs->ncolor = st.ncolor, cs->zs = st.zs, cs->stencil = st.stencil;
+    uint32_t w = 0, h = 0;
+    float colors[4 * P::kMaxTargets] = {};
+    for (uint32_t i = 0; i < st.ncolor; ++i) {
+        cs->color[i] = st.color[i];
+        if (!st.color[i].valid()) continue;
+        w = st.color[i].width, h = st.color[i].height;
+        cs->blend[i].color_mask = !(c.mask & abi::kPipeClearColor) ? 0 : nomask ? 15 : st.blend[i].color_mask;
+        if (P::fmt_is_integer(st.color[i].fmt)) __builtin_memcpy(colors + 4 * i, c.color_bits, 16);
+        else __builtin_memcpy(colors + 4 * i, c.color, 16);
+    }
+    if (st.zs.valid()) w = st.zs.width, h = st.zs.height;
+    const bool depth = (c.mask & abi::kPipeClearDepth) && st.zs.valid() && P::fmt_info(st.zs.fmt).kind == P::kDepth;
+    const bool stencil = (c.mask & abi::kPipeClearStencil) && st.zs.valid() && P::fmt_has_stencil(st.zs.fmt);
+    cs->ds.depth_test = depth, cs->ds.depth_write = depth && (nomask || st.ds.depth_write);
+    cs->ds.depth_func = abi::PipeCompare::kAlways;
+    if (stencil) {
+        cs->ds.stencil = true;
+        P::Stencil& s = cs->ds.front;
+        s.func = abi::PipeCompare::kAlways, s.zpass = s.zfail = s.fail = abi::PipeStencilOp::kReplace;
+        s.ref = c.stencil, s.mask = 0xff, s.writemask = nomask ? 0xff : st.ds.front.writemask;
+        cs->ds.back = s;
+    }
+    const float z[4] = {c.depth < 0.0f ? 0.0f : c.depth > 1.0f ? 1.0f : c.depth, 1, 0, 0};
+    cs->cb[0][0].cpu = reinterpret_cast<const uint8_t*>(z), cs->cb[0][0].bytes = 16;
+    cs->cb[P::kStageFs][0].cpu = reinterpret_cast<const uint8_t*>(colors), cs->cb[P::kStageFs][0].bytes = sizeof(colors);
+    cs->vs = p.clear_vs, cs->fs = p.clear_fs;
+    cs->vp = {0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
+    cs->scissor_en = st.scissor_en, cs->scissor = st.scissor;
+    cs->rs.flags = abi::kPipeRsClipHalfZ | abi::kPipeRsFrontCcw;
+    P::Draw dr;
+    dr.prim = abi::PipePrim::kTriangleStrip, dr.count = 4;
+    const bool ok = draw(self, *cs, dr);
+    usr::destroy(cs);
+    return ok;
+}
+
+// Whole views without masks clear on the device; the rest draws a rectangle with the clear's values
+bool clear(FbDev* self, P::State& st, const P::Clear& c) {
+    SvgaDev& d = dev(self);
+    if (!d.gb.px) return false;
+    uint32_t level, layer;
+    auto full = [&](const P::Surface& s) {
+        return !st.scissor_en || (st.scissor.x == 0 && st.scissor.y == 0 && st.scissor.w >= s.width && st.scissor.h >= s.height);
+    };
+    const bool nomask = c.mask & abi::kPipeClearNoMasks;
+    const uint32_t zmask = c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil);
+    bool fast = true;
+    for (uint32_t i = 0; (c.mask & abi::kPipeClearColor) && i < st.ncolor; ++i)
+        fast &= !st.color[i].valid() || (full(st.color[i]) && (nomask || (st.blend[i].color_mask & 15u) == 15u));
+    if (zmask && st.zs.valid()) {
+        fast &= full(st.zs) && (nomask || !(c.mask & abi::kPipeClearStencil) || st.ds.front.writemask == 0xff) &&
+                (nomask || !(c.mask & abi::kPipeClearDepth) || st.ds.depth_write);
+    }
+    if (!fast) {
+        for (uint32_t i = 0; i < st.ncolor; ++i)
+            if (st.color[i].valid() && st.color[i].layers > 1) return false; // UNVERIFIED: layered clears by rectangle
+        return clear_draw(self, st, c);
+    }
+    if (c.mask & abi::kPipeClearColor)
+        for (uint32_t i = 0; i < st.ncolor; ++i) {
+            const P::Surface& s = st.color[i];
+            if (!s.valid()) continue;
+            Res* r = target_res(d, s, level, layer);
+            if (!r || !res_use(d, *r)) return false;
+            const bool integer = P::fmt_is_integer(s.fmt);
+            uint32_t w[4];
+            for (uint32_t k = 0; k < 4; ++k) w[k] = integer ? fb32(static_cast<float>(c.color_bits[k])) : fb32(c.color[k]);
+            for (uint32_t l = 0; l < (s.layers ? s.layers : 1); ++l) {
+                const uint32_t v = rtv(d, *r, level, layer + l);
+                if (v == kInvalidId || !put3d(d, true, kCmdDxClearRenderTargetView, v, w[0], w[1], w[2], w[3])) return false;
+            }
+            res_wrote(*r);
+        }
+    if (zmask && st.zs.valid()) {
+        Res* r = target_res(d, st.zs, level, layer);
+        const uint32_t v = r ? dsv(d, *r, level, layer) : kInvalidId;
+        if (v == kInvalidId || !res_use(d, *r)) return false;
+        // D:572-577, flags: depth 1, stencil 2
+        const uint32_t flags = (c.mask & abi::kPipeClearDepth ? 1u : 0u) | (c.mask & abi::kPipeClearStencil ? 2u : 0u);
+        if (!put3d(d, true, kCmdDxClearDepthStencilView, flags | uint32_t{c.stencil} << 16, v, fb32(c.depth))) return false;
+        res_wrote(*r);
+    }
+    return true;
+}
+
+// --- blits ---
+
+// The rectangle of a blit: a strip from SV_VertexID with texture coordinates (u0, v0) + (vid & 1, vid >> 1) * (du, dv) of
+// VS constant 0. Linear filters sample unit 0 there; nearest ones fetch the texel of each pixel centre in integers:
+// base + sign * (((2 (p - d0) + 1) * size + bias) / den) per axis from FS constants (d0, size), (den, bias), (base, sign)
+P::Shader* blit_fs(FbDev* self, uint32_t kind, bool array) {
+    Px& p = px(dev(self));
+    P::Shader*& sh = p.blit_fs[kind][array];
+    if (sh) return sh;
+    S::Module fs;
+    fs.stage = S::Stage::kFragment;
+    const uint32_t o = fs.output(S::Sem::kColor, 0);
+    const S::TexTarget target = array ? S::TexTarget::k2DArray : S::TexTarget::k2D;
+    fs.sampler(0, target, kind == 1 ? S::TexRet::kUint : kind == 2 ? S::TexRet::kInt : S::TexRet::kFloat);
+    const uint32_t t = fs.temp();
+    fs.emit(S::Op::kMov, S::rdst(t), S::msrc(fs.imm_u(0, 0, 0, 0)));
+    if (kind == 3) {
+        const uint32_t tc = fs.input(S::Sem::kGeneric, 0, S::Interp::kNoPerspective, 3);
+        fs.emit(S::Op::kMov, S::rdst(t, 3), S::isrc(tc));
+        S::Inst& i = fs.emit(S::Op::kTex, S::odst(o), S::rsrc(t));
+        i.unit = 0, i.target = target;
+    } else {
+        const uint32_t fc = fs.input(S::Sem::kFragCoord, 0, S::Interp::kNoPerspective, 3);
+        fs.cbuf(0, 3);
+        const S::Src lo = S::csrc(0, 0), mid = S::csrc(0, 1), hi = S::csrc(0, 2);
+        fs.emit(S::Op::kF2U, S::rdst(t, 3), S::isrc(fc));
+        fs.emit(S::Op::kISub, S::rdst(t, 3), S::rsrc(t), lo);
+        fs.emit(S::Op::kIMul, S::rdst(t, 3), S::rsrc(t), S::msrc(fs.imm_u(2, 2, 2, 2)));
+        fs.emit(S::Op::kIAdd, S::rdst(t, 3), S::rsrc(t), S::msrc(fs.imm_u(1, 1, 1, 1)));
+        fs.emit(S::Op::kIMul, S::rdst(t, 3), S::rsrc(t), S::swizzled(lo, S::swz(2, 3, 2, 3)));
+        fs.emit(S::Op::kIAdd, S::rdst(t, 3), S::rsrc(t), S::swizzled(mid, S::swz(2, 3, 2, 3)));
+        fs.emit(S::Op::kUDiv, S::rdst(t, 3), S::rsrc(t), mid);
+        fs.emit(S::Op::kIMul, S::rdst(t, 3), S::rsrc(t), S::swizzled(hi, S::swz(2, 3, 2, 3)));
+        fs.emit(S::Op::kIAdd, S::rdst(t, 3), S::rsrc(t), hi);
+        fs.emit(S::Op::kMov, S::rdst(t, 4), S::msrc(fs.imm_u(0, 0, 0, 0)));
+        S::Inst& i = fs.emit(S::Op::kTxf, S::odst(o), S::rsrc(t), S::msrc(fs.imm_u(0, 0, 0, 0)));
+        i.unit = 0, i.target = target;
+    }
+    if (fs.failed()) return nullptr;
+    return sh = shader_create(self, fs);
+}
+
+P::Shader* blit_vs(FbDev* self) {
+    Px& p = px(dev(self));
+    if (p.blit_vs) return p.blit_vs;
+    S::Module vs;
+    vs.stage = S::Stage::kVertex;
+    const uint32_t vid = vs.input(S::Sem::kVertexId, 0, S::Interp::kFlat, 1), pos = vs.output(S::Sem::kPosition);
+    const uint32_t tc = vs.output(S::Sem::kGeneric, 0, 3);
+    vs.cbuf(0, 1);
+    const uint32_t t = vs.temp();
+    vs.emit(S::Op::kAnd, S::rdst(t, 1), S::isrc(vid, S::swz(0, 0, 0, 0)), S::msrc(vs.imm_u(1, 0, 0, 0)));
+    vs.emit(S::Op::kUShr, S::rdst(t, 2), S::isrc(vid, S::swz(0, 0, 0, 0)), S::msrc(vs.imm_u(1, 1, 1, 1)));
+    vs.emit(S::Op::kU2F, S::rdst(t, 3), S::rsrc(t));
+    vs.emit(S::Op::kMad, S::odst(pos, 3), S::rsrc(t), S::msrc(vs.imm_f(2, 2, 0, 0)), S::msrc(vs.imm_f(-1, -1, 0, 0)));
+    vs.emit(S::Op::kMov, S::odst(pos, 12), S::msrc(vs.imm_f(0, 0, 0, 1)));
+    vs.emit(S::Op::kMad, S::odst(tc, 3), S::rsrc(t), S::csrc(0, 0, S::swz(2, 3, 2, 3)), S::csrc(0, 0));
+    if (vs.failed()) return nullptr;
+    return p.blit_vs = shader_create(self, vs);
+}
+
+bool blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr, abi::PipeFilter filter,
+          bool mirror_x, bool mirror_y) {
+    SvgaDev& d = dev(self);
+    if (!d.gb.px) return false;
+    if (!dr.w || !dr.h || !sr.w || !sr.h) return true;
+    uint32_t dl, dlay, sl, slay;
+    Res* rd = target_res(d, dst, dl, dlay);
+    Res* rs = rd ? target_res(d, src, sl, slay) : nullptr;
+    if (!rd || !rs) return false;
+    const bool same = rd == rs && dl == sl && dlay == slay;
+    if (dst.fmt == src.fmt && dr.w == sr.w && dr.h == sr.h && !mirror_x && !mirror_y) {
+        if (same && dr.x < sr.x + sr.w && sr.x < dr.x + dr.w && dr.y < sr.y + sr.h && sr.y < dr.y + dr.h) return false;
+        // D:581-587 PRED_COPY_REGION: subresources are layer * levels + level, volume slices are z
+        const bool dv = rd->desc.flags & kSurfVolume, sv = rs->desc.flags & kSurfVolume;
+        const uint32_t dsub = (dv ? 0 : dlay) * rd->desc.levels + dl, ssub = (sv ? 0 : slay) * rs->desc.levels + sl;
+        if (!res_use(d, *rs) || !res_use(d, *rd) ||
+            !put3d(d, true, kCmdDxPredCopyRegion, rd->sid, dsub, rs->sid, ssub, dr.x, dr.y, dv ? dlay : 0u, dr.w, dr.h, 1u, sr.x,
+                   sr.y, sv ? slay : 0u))
+            return false;
+        res_wrote(*rd);
+        return true;
+    }
+    // Scaled, mirrored or converting: a draw sampling the source, from a 2D or 2D array texture of the driver's layout
+    using T = abi::PipeTexTarget;
+    const P::FmtInfo& si = P::fmt_info(src.fmt);
+    if (same || src.tiling || src.driver_zs || (src.target != T::k2D && src.target != T::k2DArray) || si.kind == P::kDepth ||
+        P::fmt_info(dst.fmt).kind == P::kDepth || P::fmt_is_integer(src.fmt) != P::fmt_is_integer(dst.fmt))
+        return false;
+    const bool scaled = dr.w != sr.w || dr.h != sr.h;
+    const bool lin = filter == abi::PipeFilter::kLinear && scaled && !P::fmt_is_integer(src.fmt);
+    const uint32_t kind = lin ? 3 : si.kind == P::kUint ? 1 : si.kind == P::kSint ? 2 : 0;
+    const bool array = src.target == T::k2DArray;
+    P::Shader* vs = blit_vs(self);
+    P::Shader* fs = vs ? blit_fs(self, kind, array) : nullptr;
+    P::State* bs = fs ? usr::make<P::State>() : nullptr;
+    if (!bs) return false;
+    bs->ncolor = 1, bs->color[0] = dst, bs->vs = vs, bs->fs = fs;
+    bs->vp = {static_cast<float>(dr.x), static_cast<float>(dr.y), static_cast<float>(dr.w), static_cast<float>(dr.h), 0, 1};
+    bs->rs.flags = abi::kPipeRsClipHalfZ | abi::kPipeRsFrontCcw;
+    P::TexBinding& tb = bs->tex[P::kStageFs][0];
+    tb.tex.mem = src.mem, tb.tex.fmt = src.fmt, tb.tex.target = src.target, tb.tex.width = src.tex_width;
+    tb.tex.height = src.tex_height, tb.tex.depth = src.depth, tb.tex.levels = src.levels, tb.tex.driver_layout = true;
+    tb.tex.base_level = tb.tex.max_level = sl, tb.tex.first_layer = slay, tb.tex.layers = 1;
+    tb.samp.min = tb.samp.mag = lin ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest, tb.samp.mip = abi::PipeMipFilter::kNone;
+    for (auto& w : tb.samp.wrap) w = abi::PipeWrap::kClampToEdge;
+    // Source rectangle in the level's normalized coordinates, a mirrored axis from its far edge
+    const float lw = static_cast<float>(src.width), lh = static_cast<float>(src.height);
+    float u0 = static_cast<float>(sr.x) / lw, u1 = static_cast<float>(sr.x + sr.w) / lw;
+    float v0 = static_cast<float>(sr.y) / lh, v1 = static_cast<float>(sr.y + sr.h) / lh;
+    if (mirror_x) { const float x = u0; u0 = u1, u1 = x; }
+    if (mirror_y) { const float y = v0; v0 = v1, v1 = y; }
+    const float c[4] = {u0, v0, u1 - u0, v1 - v0};
+    bs->cb[0][0].cpu = reinterpret_cast<const uint8_t*>(c), bs->cb[0][0].bytes = 16;
+    // Nearest texels: a mirrored axis counts down from its far edge, floor(s1 - q) = s1 - ceil(q)
+    const uint32_t f[12] = {dr.x, dr.y, sr.w, sr.h, 2 * dr.w, 2 * dr.h, mirror_x ? 2 * dr.w - 1 : 0u, mirror_y ? 2 * dr.h - 1 : 0u,
+                            mirror_x ? sr.x + sr.w : sr.x, mirror_y ? sr.y + sr.h : sr.y, mirror_x ? ~0u : 1u,
+                            mirror_y ? ~0u : 1u};
+    bs->cb[P::kStageFs][0].cpu = reinterpret_cast<const uint8_t*>(f), bs->cb[P::kStageFs][0].bytes = sizeof(f);
+    P::Draw dw;
+    dw.prim = abi::PipePrim::kTriangleStrip, dw.count = 4;
+    const bool ok = draw(self, *bs, dw);
+    usr::destroy(bs);
+    return ok;
+}
+
+// Writes and copies in order with the device's work: the pages once it is done with them
+bool write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
+    SvgaDev& d = dev(self);
+    SysBo* bo = bo_at(d, dst, bytes);
+    if (!bo || !bo_cpu_write(d, *bo, true)) return false;
+    __builtin_memcpy(bo->cpu + (dst - bo->off), data, bytes);
+    bo_cpu_wrote(*bo);
+    return true;
+}
+
+bool copy(FbDev* self, uint64_t dst, uint64_t src, uint64_t bytes) {
+    SvgaDev& d = dev(self);
+    uint32_t doff, soff;
+    SysBo* bd = bytes >> 32 ? nullptr : bo_at(d, dst, bytes);
+    if (bd && bd == bo_at(d, src, bytes)) { // within one BO: the CPU, once the device is done with it
+        if (!bo_cpu_read(d, *bd) || !bo_cpu_write(d, *bd, true)) return false;
+        __builtin_memmove(bd->cpu + (dst - bd->off), bd->cpu + (src - bd->off), bytes);
+        bo_cpu_wrote(*bd);
+        return true;
+    }
+    Res* rd = bd ? buffer_res(d, P::Mem{dst, bytes}, kBufFlags, doff) : nullptr;
+    Res* rs = rd ? buffer_res(d, P::Mem{src, bytes}, kBufFlags, soff) : nullptr;
+    if (!rd || !rs || !res_use(d, *rs) || !res_use(d, *rd)) return false;
+    // D:1590-1600 BUFFER_COPY {dest, src, destX, srcX, width}
+    if (!put3d(d, true, kCmdDxBufferCopy, rd->sid, rs->sid, doff, soff, static_cast<uint32_t>(bytes))) return false;
+    res_wrote(*rd);
+    return true;
+}
+
+uint64_t tex_size(FbDev* self, const P::Texture& t) {
+    const ResDesc r = tex_desc(dev(self), t);
+    const uint32_t bytes = r.fmt && dev(self).gb.px ? res_bytes(r) : ~0u;
+    return bytes == ~0u ? 0 : (uint64_t{bytes} + kPage - 1) & ~uint64_t{kPage - 1};
+}
+
+uint64_t tex_align(FbDev*, const P::Texture&) { return 64u << 10; }
+
+uint64_t zs_size(FbDev* self, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t) {
+    P::Texture t;
+    t.fmt = fmt, t.width = w, t.height = h;
+    return tex_size(self, t);
+}
+
+uint64_t zs_align(FbDev*, PipeFmt, uint32_t, uint32_t, uint32_t) { return 64u << 10; }
+
+// The rows of a region of one image in the device layout
+bool tex_rows(SvgaDev& d, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
+              uint32_t h, SysBo*& bo, uint8_t*& at, uint32_t& pitch, uint32_t& row) {
+    const ResDesc r = tex_desc(d, t);
+    bo = r.fmt ? bo_at(d, t.mem.vram, 1) : nullptr;
+    if (!bo || bo->off != t.mem.vram || level >= r.levels) return false;
+    uint32_t bw, bh;
+    const uint32_t bpb = fmt_block(r.fmt, bw, bh);
+    const uint32_t slices = r.flags & kSurfVolume ? 1u : r.layers;
+    const uint32_t img = layer < slices ? layer : 0, z = r.flags & kSurfVolume ? layer : 0;
+    pitch = res_pitch(r, level);
+    const uint32_t lh = ((r.h >> level ? r.h >> level : 1) + bh - 1) / bh;
+    const uint64_t off = uint64_t{res_offset(r, level, img)} + uint64_t{z} * pitch * lh + uint64_t{y / bh} * pitch + x / bw * bpb;
+    row = (w + bw - 1) / bw * bpb;
+    (void)h;
+    if (off + row > bo->bytes) return false;
+    at = bo->cpu + off;
+    return true;
+}
+
+bool tex_write(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
+               uint32_t h, const void* data) {
+    SvgaDev& d = dev(self);
+    SysBo* bo;
+    uint8_t* at;
+    uint32_t pitch, row, bw, bh;
+    if (!tex_rows(d, t, level, layer, x, y, w, h, bo, at, pitch, row) || !bo_cpu_write(d, *bo, true)) return false;
+    (void)fmt_block(svga_fmt(t.fmt), bw, bh);
+    const uint32_t rows = (h + bh - 1) / bh;
+    if (at + uint64_t{rows - 1} * pitch + row > bo->cpu + bo->bytes) return false;
+    for (uint32_t i = 0; i < rows; ++i) __builtin_memcpy(at + uint64_t{i} * pitch, static_cast<const uint8_t*>(data) + uint64_t{i} * row, row);
+    bo_cpu_wrote(*bo);
+    return true;
+}
+
+bool tex_read(FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
+              uint32_t h, void* data) {
+    SvgaDev& d = dev(self);
+    SysBo* bo;
+    uint8_t* at;
+    uint32_t pitch, row, bw, bh;
+    if (!tex_rows(d, t, level, layer, x, y, w, h, bo, at, pitch, row) || !bo_cpu_read(d, *bo)) return false;
+    (void)fmt_block(svga_fmt(t.fmt), bw, bh);
+    const uint32_t rows = (h + bh - 1) / bh;
+    if (at + uint64_t{rows - 1} * pitch + row > bo->cpu + bo->bytes) return false;
+    for (uint32_t i = 0; i < rows; ++i) __builtin_memcpy(static_cast<uint8_t*>(data) + uint64_t{i} * row, at + uint64_t{i} * pitch, row);
+    return true;
+}
+
+bool sync_read(FbDev* self, uint64_t off, uint32_t, uint32_t, uint32_t, uint32_t) {
+    SysBo* bo = bo_at(dev(self), off, 1);
+    return bo && bo_cpu_read(dev(self), *bo);
+}
+
+uint32_t fmt_caps(FbDev* self, PipeFmt f) {
+    SvgaDev& d = dev(self);
+    const uint32_t s = svga_fmt(f), dx = s ? dxfmt(d, s) : 0u;
+    uint32_t c = 0;
+    if (!(dx & kDxFmtSupported)) return 0;
+    if (dx & kDxFmtSample) c |= abi::kFmtCapTexture | abi::kFmtCapFilter;
+    if (dx & (kDxFmtColorTarget | kDxFmtDepthTarget)) c |= abi::kFmtCapRender | (dx & kDxFmtColorTarget ? abi::kFmtCapBlend : 0u);
+    if (vertex_fmt(f) && P::fmt_is_vertex(f)) c |= abi::kFmtCapVertex;
+    if (P::fmt_is_texel(f) && (dx & kDxFmtSample)) c |= abi::kFmtCapTexBuffer;
+    return c;
+}
+
+void caps(FbDev* self, abi::PipeCaps& c) {
+    SvgaDev& d = dev(self);
+    const bool sm41 = d.gb.px && px(d).sm41;
+    c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
+    c.hw_level = c.level;
+    c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture |
+                 abi::kPipeFeatInteger | abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube |
+                 abi::kPipeFeatTexArray | abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexCompressed |
+                 abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatIndepEnable | abi::kPipeFeatDepthClamp |
+                 abi::kPipeFeatShadow | abi::kPipeFeatTexOffset | abi::kPipeFeatTexRgtc | abi::kPipeFeatSrgb |
+                 abi::kPipeFeatDepthFloat | abi::kPipeFeatDualSrc | (sm41 ? abi::kPipeFeatTexCubeArray : 0u);
+    c.features2 = abi::kPipeFeat2CullDistance;
+    const uint32_t tw = d.gb.devcaps.size() > kDevCapMaxTextureWidth ? d.gb.devcaps[kDevCapMaxTextureWidth] : 0u;
+    c.max_tex_size = c.max_cube_size = tw ? tw : 8192u;
+    c.max_tex3d_size = 2048u, c.max_layers = 512u; // D3D10 limits
+    c.max_fs_units = c.max_vs_units = kSm4Units, c.max_tex_bindings = kSm4Units;
+    c.max_targets = 8, c.max_attribs = 16, c.max_varyings = sm41 ? 32u : 16u, c.max_cbuf_vec4s = 4096;
+    c.max_point_size = fb32(1.0f), c.max_line_width = fb32(1.0f);
+    c.sample_counts = 1, c.max_aniso = 16;
+}
+
+} // namespace
+
+void pipe_hooks(FbDev& b) {
+    SvgaDev& d = dev(&b);
+    if (!d.gb.ready || d.gb.px) return;
+    Px* p = usr::make<Px>();
+    if (!p) return;
+    d.gb.px = p;
+    p->sm41 = d.gb.devcaps.size() > kDevCapSm41 && d.gb.devcaps[kDevCapSm41];
+    p->ring = bo_take(d, kRingBytes);
+    p->ring_cb = p->ring ? res_get(d, *p->ring, buffer_desc(kRingBytes, kSurfBindConstantBuffer)) : nullptr;
+    p->ring_vb = p->ring ? res_get(d, *p->ring, buffer_desc(kRingBytes, kSurfBindVertexBuffer | kSurfBindIndexBuffer)) : nullptr;
+    if (!p->ring_cb || !p->ring_vb) return pipe_fini(d);
+    mem_hooks(b);
+    display_hooks(b);
+    b.pipe_caps = caps, b.pipe_fmt_caps = fmt_caps;
+    b.pipe_shader_create = shader_create, b.pipe_shader_destroy = shader_destroy;
+    b.pipe_draw = draw, b.pipe_draw_supported = draw_supported, b.pipe_clear = clear;
+    b.pipe_write = write, b.pipe_copy = copy, b.pipe_blit = blit;
+    b.pipe_tex_size = tex_size, b.pipe_tex_align = tex_align, b.pipe_zs_size = zs_size, b.pipe_zs_align = zs_align;
+    b.pipe_tex_write = tex_write, b.pipe_tex_read = tex_read;
+    b.hw_sync_read = sync_read;
+    b.pipe_native_only = true, b.pipe_2d_pitch = 0;
+}
+
+// Views of a surface that goes away; cached ones would name a new surface of the same id later
+void pipe_drop_sid(SvgaDev& d, uint32_t sid) {
+    if (!d.gb.px) return;
+    Px& p = px(d);
+    // Views of the surface go; the context forgets them and the buffers bound from it first (as vmwgfx scrubs bindings)
+    bool views = false;
+    for (const Obj* o : p.objs) views |= o->sid == sid;
+    if (views) {
+        uint32_t none[2 + kSm4Units];
+        for (uint32_t& v : none) v = kInvalidId;
+        none[0] = 0;
+        (void)put3dv(d, true, kCmdDxSetRenderTargets, none + 1, 1);
+        for (uint32_t type = kShaderVs; type <= kShaderPs; ++type)
+            none[1] = type, (void)put3dv(d, true, kCmdDxSetShaderResources, none, 2 + kSm4Units);
+        none[1] = kInvalidId;
+    }
+    for (uint32_t t = 0; t < 2; ++t)
+        for (uint32_t k = 0; k < kSm4Units; ++k)
+            if (p.cb_sid[t][k] == sid) (void)set_cb(d, k, kShaderVs + t, kInvalidId, 0, 0);
+    for (uint32_t k = 0; k <= P::kMaxVertexBuffers; ++k)
+        if (p.vb_sid[k] == sid) {
+            p.vb_sid[k] = kInvalidId;
+            (void)put3d(d, true, kCmdDxSetVertexBuffers, k, kInvalidId, 0u, 0u);
+        }
+    if (p.ib_sid == sid) p.ib_sid = kInvalidId, (void)put3d(d, true, kCmdDxSetIndexBuffer, kInvalidId, 77u, 0u);
+    for (size_t i = p.objs.size(); i-- > 0;)
+        if (p.objs[i]->sid == sid) obj_destroy(d, i);
+}
+
+void pipe_fini(SvgaDev& d) {
+    Px* p = d.gb.px;
+    if (!p) return;
+    P::Shader* own[11] = {p->clear_vs, p->clear_fs, p->blit_vs};
+    for (uint32_t k = 0; k < 8; ++k) own[3 + k] = p->blit_fs[k / 2][k % 2];
+    for (P::Shader* sh : own)
+        if (sh) {
+            Shader* x = reinterpret_cast<Shader*>(sh);
+            for (Variant* v : x->vars) variant_free(d, v);
+            usr::destroy(x);
+        }
+    while (p->objs.size()) obj_destroy(d, p->objs.size() - 1);
+    SysBo* ring = p->ring;
+    d.gb.px = nullptr;
+    if (ring) bo_give(d, ring);
+    usr::destroy(p);
+}
+
+} // namespace fb::svga

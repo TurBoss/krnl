@@ -16,8 +16,12 @@
 #include "drivers/vmware-svga/cmdbuf.cc"
 #include "drivers/vmware-svga/mem.cc"
 #include "drivers/vmware-svga/display.cc"
+#include "drivers/vmware-svga/sm4.cc"
+#include "drivers/vmware-svga/pipe.cc"
 #include "drivers/vmware-svga/test/emu.h"
 #include "drivers/vmware-svga/test/emu3d.h"
+#include "drivers/vmware-svga/test/emu_dx.h"
+#include "core/shader/interp.h"
 
 namespace {
 
@@ -40,11 +44,6 @@ void check(bool ok, const char* fmt, ...) {
 }
 
 } // namespace
-
-namespace usr { // the allocator of gpu::Vec
-void* malloc(size_t n) { return ::malloc(n); }
-void free(void* p) { ::free(p); }
-} // namespace usr
 
 namespace fb::svga {
 uint32_t port_in32(uint16_t p) {
@@ -329,7 +328,8 @@ void test_3d(uint32_t seed) {
     check(b != nullptr, "probe");
     if (!b) return;
     S::SvgaDev& d = S::dev(b);
-    check(d.gb.dx && !d.gb.ready && status_of(b).find(" dx=1 dx3d=0") != std::string::npos, "DX found: %s", status_of(b).c_str());
+    check(d.gb.dx && d.gb.ready && d.gb.px && status_of(b).find(" dx=1 dx3d=1") != std::string::npos, "DX set up: %s",
+          status_of(b).c_str());
     check(S::gb_init(d), "set up");
     check(g_gb.running[0] && g_gb.contexts.size() == 1 && g_gb.contexts.begin()->second.mob != svgaemu::Gb3d::kInvalid &&
               g_gb.contexts.begin()->second.cot_bytes[0] == 4096, "queue, context and view table");
@@ -346,7 +346,7 @@ void test_3d(uint32_t seed) {
                             {S::kFmtR32Float, kRt, 9, 7, 5, 3, 1},            {136, S::kSurfBindShaderResource, 64, 36, 1, 7, 3}};
     std::vector<S::SysBo*> bo(std::size(shapes));
     std::vector<S::Res*> surf(std::size(shapes));
-    uint64_t used = 0;
+    uint64_t used = d.base.sys_used; // the upload ring of the pipe
     auto model_img = [&](const S::Res* r) -> std::vector<uint8_t>& { return g_gb.surfaces[r->sid].img; };
     for (size_t i = 0; i < surf.size(); ++i) {
         const Shape& sh = shapes[i];
@@ -568,7 +568,7 @@ void test_3d(uint32_t seed) {
     for (uint32_t v : views) S::rt_view_destroy(d, v);
     for (S::SysBo* p : bo) S::bo_give(d, p);
     S::cb_idle(d);
-    check(rt.empty() && g_gb.surfaces.empty() && g_gb.live_mobs() == 2, "%zu views, %zu surfaces, %zu MOBs left", rt.size(),
+    check(rt.empty() && g_gb.surfaces.size() == 2 && g_gb.live_mobs() == 3, "%zu views, %zu surfaces, %zu MOBs left", rt.size(),
           g_gb.surfaces.size(), g_gb.live_mobs());
     S::gb_fini(d);
     S::cb_fini(d);
@@ -590,6 +590,991 @@ void test_3d(uint32_t seed) {
               g_gb.ot[0].depth == svgaemu::Gb3d::kInvalid, "no DX context offered");
 }
 
+
+// --- pipe_draw against the software pipe: random scenes, the model runs what the driver sends with D3D's rules ---
+
+namespace P = gpu::pipe;
+namespace SH = gpu::shader;
+using abi::PipeFmt;
+
+// Memory of a scene: a BO of the driver and the same bytes in the arena of the reference
+struct Buf {
+    S::SysBo* bo = nullptr;
+    uint64_t ref = 0, bytes = 0;
+};
+struct Scene {
+    fb::FbDev* b;
+    S::SvgaDev& d;
+    std::vector<uint8_t> arena;
+    std::vector<Buf> bufs;
+    Buf& take(uint64_t bytes) {
+        Buf x;
+        x.bytes = bytes;
+        x.bo = S::bo_take(d, static_cast<uint32_t>(bytes));
+        x.ref = (arena.size() + 4095) & ~uint64_t{4095};
+        arena.resize(x.ref + bytes);
+        bufs.push_back(x);
+        return bufs.back();
+    }
+    void put(const Buf& x, uint64_t off, const void* p, uint32_t n) {
+        check(b->pipe_write(b, x.bo->off + off, p, n), "pipe_write of %u bytes", n);
+        memcpy(&arena[x.ref + off], p, n);
+    }
+    void release() {
+        for (Buf& x : bufs) S::bo_give(d, x.bo);
+        bufs.clear();
+    }
+};
+
+float frand(std::mt19937& rng, float lo, float hi) { return lo + (hi - lo) * static_cast<float>(rng() % 100001) / 100000.0f; }
+
+// VS: position (optionally by a matrix of constant buffer 0), colour and texture coordinates passed on, clip distance
+SH::Module make_vs(uint32_t kind) {
+    SH::Module m;
+    m.stage = SH::Stage::kVertex;
+    const uint32_t ip = m.input(SH::Sem::kGeneric, 0), ic = m.input(SH::Sem::kGeneric, 1), it = m.input(SH::Sem::kGeneric, 2);
+    const uint32_t op = m.output(SH::Sem::kPosition), oc = m.output(SH::Sem::kGeneric, 0), ot = m.output(SH::Sem::kGeneric, 3);
+    if (kind & 1) {
+        m.cbuf(0, 5);
+        const uint32_t t = m.temp();
+        for (uint32_t r = 0; r < 4; ++r) m.emit(SH::Op::kDp4, SH::rdst(t, static_cast<uint8_t>(1u << r)), SH::isrc(ip), SH::csrc(0, r));
+        m.emit(SH::Op::kMov, SH::odst(op), SH::rsrc(t));
+        m.emit(SH::Op::kMul, SH::odst(oc), SH::isrc(ic), SH::csrc(0, 4));
+    } else {
+        m.emit(SH::Op::kMov, SH::odst(op), SH::isrc(ip));
+        m.emit(SH::Op::kMov, SH::odst(oc), SH::isrc(ic));
+    }
+    m.emit(SH::Op::kMov, SH::odst(ot), SH::isrc(it));
+    if (kind & 2) { // a clip distance: x + 0.5 >= 0
+        const uint32_t cd = m.output(SH::Sem::kClipDist, 0, 1);
+        m.emit(SH::Op::kAdd, SH::odst(cd, 1), SH::isrc(ip, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_f(0.5f, 0, 0, 0)));
+    }
+    return m;
+}
+
+// FS: the colour, modulated by a texture, by FragCoord, by constants, with discard or a flat colour
+// Unit 0: a 2D texture by one of the texture ops (top); unit 1 (u1 < 4): a 2D array, cube, 3D or shadow 2D texture
+constexpr SH::TexTarget kUnit1[4] = {SH::TexTarget::k2DArray, SH::TexTarget::kCube, SH::TexTarget::k3D, SH::TexTarget::kShadow2D};
+
+SH::Module make_fs(uint32_t kind, uint32_t ncolor, uint32_t top = 0, uint32_t u1 = 4) {
+    SH::Module m;
+    m.stage = SH::Stage::kFragment;
+    const uint32_t ic = m.input(SH::Sem::kGeneric, 0, kind & 16 ? SH::Interp::kFlat : SH::Interp::kSmooth);
+    const uint32_t c = m.temp();
+    m.emit(SH::Op::kMov, SH::rdst(c), SH::isrc(ic));
+    if (kind & 1) {
+        const uint32_t it = m.input(SH::Sem::kGeneric, 3), t = m.temp(), q = m.temp();
+        m.sampler(0, SH::TexTarget::k2D);
+        SH::Inst* i = nullptr;
+        using O = SH::Op;
+        switch (top) {
+        case 1: i = &m.emit(O::kTxb, SH::rdst(t), SH::isrc(it), SH::msrc(m.imm_f(-1.5f, 0, 0, 0))); break;
+        case 2: i = &m.emit(O::kTxl, SH::rdst(t), SH::isrc(it), SH::msrc(m.imm_f(1.25f, 0, 0, 0))); break;
+        case 3: // projective: (s q, t q, 0, q)
+            m.emit(O::kMul, SH::rdst(q), SH::isrc(it, SH::swz(0, 1, 2, 2)), SH::msrc(m.imm_f(1.5f, 1.5f, 0, 0)));
+            m.emit(O::kMov, SH::rdst(q, 8), SH::msrc(m.imm_f(0, 0, 0, 1.5f)));
+            i = &m.emit(O::kTxp, SH::rdst(t), SH::rsrc(q));
+            break;
+        case 4: { // explicit derivatives, twice those of the coordinates
+            const uint32_t dx = m.temp(), dy = m.temp();
+            m.emit(O::kDdx, SH::rdst(dx), SH::isrc(it));
+            m.emit(O::kDdy, SH::rdst(dy), SH::isrc(it));
+            m.emit(O::kAdd, SH::rdst(dx), SH::rsrc(dx), SH::rsrc(dx));
+            i = &m.emit(O::kTxd, SH::rdst(t), SH::isrc(it), SH::rsrc(dx), SH::rsrc(dy));
+            break;
+        }
+        case 5: { // a texel fetch inside the level: min(size * fract(coordinates), size - 1)
+            m.emit(O::kMov, SH::rdst(q), SH::msrc(m.imm_u(0, 0, 0, 0)));
+            i = &m.emit(O::kTxs, SH::rdst(q), SH::rsrc(q));
+            i->unit = 0, i->target = SH::TexTarget::k2D;
+            const uint32_t f = m.temp();
+            m.emit(O::kFract, SH::rdst(f, 3), SH::isrc(it));
+            m.emit(O::kU2F, SH::rdst(t, 3), SH::rsrc(q));
+            m.emit(O::kMul, SH::rdst(f, 3), SH::rsrc(f), SH::rsrc(t));
+            m.emit(O::kF2U, SH::rdst(f, 3), SH::rsrc(f));
+            m.emit(O::kIAdd, SH::rdst(q, 3), SH::rsrc(q), SH::msrc(m.imm_u(~0u, ~0u, 0, 0)));
+            m.emit(O::kUMin, SH::rdst(f, 3), SH::rsrc(f), SH::rsrc(q));
+            m.emit(O::kMov, SH::rdst(f, 12), SH::msrc(m.imm_u(0, 0, 0, 0)));
+            i = &m.emit(O::kTxf, SH::rdst(t), SH::rsrc(f), SH::msrc(m.imm_u(0, 0, 0, 0)));
+            break;
+        }
+        case 6: // texel offsets
+            i = &m.emit(O::kTex, SH::rdst(t), SH::isrc(it));
+            i->offset[0] = 3, i->offset[1] = -2;
+            break;
+        default: i = &m.emit(O::kTex, SH::rdst(t), SH::isrc(it)); break;
+        }
+        i->unit = 0, i->target = SH::TexTarget::k2D;
+        m.emit(SH::Op::kMul, SH::rdst(c), SH::rsrc(c), SH::rsrc(t));
+        if (u1 < 4) { // unit 1 at coordinates made from the same ones
+            const SH::TexTarget tg = kUnit1[u1];
+            m.sampler(1, tg);
+            const uint32_t k = m.temp(), r = m.temp();
+            static const float kScale[4][4] = {{1, 1, 4, 0}, {2, 2, 0, 0}, {1, 1, 0.7f, 0}, {1, 1, 0.8f, 0}};
+            static const float kBias[4][4] = {{0, 0, 0, 0}, {-1, -1, 0.3f, 0}, {0, 0, 0.1f, 0}, {0, 0, 0.1f, 0}};
+            m.emit(SH::Op::kMad, SH::rdst(k), SH::isrc(it, SH::swz(0, 1, 0, 0)),
+                   SH::msrc(m.imm_f(kScale[u1][0], kScale[u1][1], kScale[u1][2], kScale[u1][3])),
+                   SH::msrc(m.imm_f(kBias[u1][0], kBias[u1][1], kBias[u1][2], kBias[u1][3])));
+            if (u1 == 3) m.emit(SH::Op::kMad, SH::rdst(k, 4), SH::isrc(it, SH::swz(1, 1, 1, 1)), SH::msrc(m.imm_f(0, 0, 0.8f, 0)),
+                                SH::msrc(m.imm_f(0, 0, 0.1f, 0)));
+            SH::Inst& j = m.emit(SH::Op::kTex, SH::rdst(r), SH::rsrc(k));
+            j.unit = 1, j.target = tg;
+            m.emit(SH::Op::kMad, SH::rdst(c), SH::rsrc(c), SH::rsrc(r), SH::rsrc(r, SH::swz(3, 3, 3, 3)));
+            m.emit(SH::Op::kMul, SH::rdst(c), SH::rsrc(c), SH::msrc(m.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
+        }
+    }
+    if (kind & 2) {
+        const uint32_t fc = m.input(SH::Sem::kFragCoord, 0, SH::Interp::kNoPerspective), t = m.temp();
+        m.emit(SH::Op::kMul, SH::rdst(t, 3), SH::isrc(fc), SH::msrc(m.imm_f(1 / 64.0f, 1 / 32.0f, 0, 0)));
+        m.emit(SH::Op::kFract, SH::rdst(c, 3), SH::rsrc(t));
+        m.emit(SH::Op::kMov, SH::rdst(c, 4), SH::isrc(fc, SH::swz(2, 2, 2, 2)));
+    }
+    if (kind & 4) {
+        m.cbuf(0, 2);
+        m.emit(SH::Op::kMad, SH::rdst(c), SH::rsrc(c), SH::csrc(0, 0), SH::csrc(0, 1));
+    }
+    if (kind & 8) { // discard where red is below a quarter
+        const uint32_t k = m.temp();
+        m.emit(SH::Op::kSlt, SH::rdst(k, 1), SH::rsrc(c, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_f(0.25f, 0, 0, 0)));
+        m.emit(SH::Op::kKill, {}, SH::rsrc(k, SH::swz(0, 0, 0, 0)));
+    }
+    for (uint32_t i = 0; i < ncolor; ++i) {
+        const uint32_t o = m.output(SH::Sem::kColor, static_cast<uint8_t>(i));
+        m.emit(SH::Op::kMov, SH::odst(o), SH::rsrc(c, i ? SH::swz(2, 1, 0, 3) : SH::kSwzId));
+    }
+    return m;
+}
+
+PipeFmt pick(std::mt19937& rng, std::initializer_list<PipeFmt> l) { return l.begin()[rng() % l.size()]; }
+
+struct DrawStats {
+    uint32_t draws = 0, declined = 0, clears = 0, pixels = 0, differ = 0, zdiffer = 0, exact_scenes = 0, scenes = 0, worst = 0;
+};
+
+// One scene: targets, a texture, vertices and indices, then a few draws with random state on both sides
+void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
+    S::SvgaDev& d = S::dev(b);
+    Scene sc{b, d, {}, {}};
+    sc.bufs.reserve(16);
+    const uint32_t W = 8 + rng() % 90, H = 8 + rng() % 70, ncolor = 1 + (rng() % 4 == 0);
+    struct Target { PipeFmt fmt; Buf* buf; P::Texture tex; uint32_t bpp; };
+    std::vector<Target> tg(ncolor);
+    P::State st, rs; // the driver's and the reference's
+    st.ncolor = rs.ncolor = ncolor;
+    for (uint32_t i = 0; i < ncolor; ++i) {
+        Target& t = tg[i];
+        t.fmt = pick(rng, {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR8G8B8A8Unorm, PipeFmt::kR32G32B32A32Float, PipeFmt::kB5G6R5Unorm});
+        t.bpp = P::fmt_info(t.fmt).bytes;
+        t.tex.fmt = t.fmt, t.tex.width = W, t.tex.height = H, t.tex.driver_layout = true;
+        const uint64_t bytes = b->pipe_tex_size(b, t.tex);
+        check(bytes >= uint64_t{W} * H * t.bpp, "target size %llu", static_cast<unsigned long long>(bytes));
+        t.buf = &sc.take(bytes);
+        t.tex.mem = {t.buf->bo->off, bytes};
+        std::vector<uint8_t> init(size_t{W} * H * t.bpp);
+        if (t.fmt == PipeFmt::kR32G32B32A32Float)
+            for (size_t k = 0; k < init.size(); k += 4) { const float f = frand(rng, 0, 1); memcpy(&init[k], &f, 4); }
+        else for (uint8_t& v : init) v = static_cast<uint8_t>(rng());
+        check(b->pipe_tex_write(b, t.tex, 0, 0, 0, 0, W, H, init.data()), "target written");
+        memcpy(&sc.arena[t.buf->ref], init.data(), init.size());
+        P::Surface& s = st.color[i];
+        s.mem = t.tex.mem, s.width = W, s.height = H, s.fmt = t.fmt, s.tex_width = W, s.tex_height = H;
+        P::Surface& r = rs.color[i];
+        r.mem = {t.buf->ref, size_t{W} * H * t.bpp}, r.width = W, r.height = H, r.pitch = W * t.bpp, r.fmt = t.fmt;
+    }
+    // Depth and stencil
+    Buf* zb = nullptr;
+    PipeFmt zf = PipeFmt::kNone;
+    if (rng() % 3) {
+        zf = pick(rng, {PipeFmt::kZ24UnormS8Uint, PipeFmt::kZ32Float, PipeFmt::kZ16Unorm});
+        const uint32_t zbpp = P::fmt_info(zf).bytes;
+        const uint64_t bytes = b->pipe_zs_size(b, zf, W, H, 1);
+        zb = &sc.take(bytes);
+        std::vector<uint8_t> init(size_t{W} * H * zbpp);
+        for (size_t k = 0; k < init.size(); k += zbpp) {
+            const float z = frand(rng, 0.2f, 1.0f);
+            if (zf == PipeFmt::kZ32Float) memcpy(&init[k], &z, 4);
+            else if (zf == PipeFmt::kZ16Unorm) { const uint16_t v = static_cast<uint16_t>(z * 65535.0f); memcpy(&init[k], &v, 2); }
+            else { const uint32_t v = static_cast<uint32_t>(z * 16777215.0f) | (rng() & 255u) << 24; memcpy(&init[k], &v, 4); }
+        }
+        sc.put(*zb, 0, init.data(), static_cast<uint32_t>(init.size()));
+        st.zs.mem = {zb->bo->off, bytes}, st.zs.width = W, st.zs.height = H, st.zs.fmt = zf, st.zs.driver_zs = true;
+        rs.zs.mem = {zb->ref, init.size()}, rs.zs.width = W, rs.zs.height = H, rs.zs.fmt = zf, rs.zs.pitch = W * zbpp;
+    }
+    // A texture with mipmaps in the device layout, the reference's in the linear one
+    P::Texture tx;
+    tx.fmt = pick(rng, {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR32Float});
+    tx.width = 1 + rng() % 40, tx.height = 1 + rng() % 40;
+    tx.levels = 1 + rng() % (32 - static_cast<uint32_t>(__builtin_clz(std::max(tx.width, tx.height))));
+    tx.driver_layout = true;
+    const uint64_t tbytes = b->pipe_tex_size(b, tx);
+    Buf& tb = sc.take(tbytes);
+    tx.mem = {tb.bo->off, tbytes};
+    P::Texture rt = tx;
+    rt.driver_layout = false;
+    const uint64_t rbytes = P::linear_size(tx.fmt, tx.target, tx.width, tx.height, 1, tx.levels);
+    Buf& rtb = sc.take(rbytes); // only the arena part is used
+    rt.mem = {rtb.ref, rbytes};
+    for (uint32_t l = 0; l < tx.levels; ++l) {
+        const uint32_t lw = std::max(tx.width >> l, 1u), lh = std::max(tx.height >> l, 1u);
+        std::vector<uint8_t> px(size_t{lw} * lh * P::fmt_info(tx.fmt).bytes);
+        if (tx.fmt == PipeFmt::kR32Float)
+            for (size_t k = 0; k < px.size(); k += 4) { const float f = frand(rng, 0, 1); memcpy(&px[k], &f, 4); }
+        else for (uint8_t& v : px) v = static_cast<uint8_t>(rng());
+        check(b->pipe_tex_write(b, tx, l, 0, 0, 0, lw, lh, px.data()), "texture level %u written", l);
+        memcpy(&sc.arena[rtb.ref + P::linear_offset(rt, l, 0)], px.data(), px.size());
+        if (rng() % 4 == 0) { // read back through the hook
+            std::vector<uint8_t> back(px.size());
+            check(b->pipe_tex_read(b, tx, l, 0, 0, 0, lw, lh, back.data()) && back == px, "texture level %u read back", l);
+        }
+    }
+    // Unit 1: a 2D array, cube, 3D or shadow 2D texture
+    const uint32_t u1 = rng() % 5, top = rng() % 7;
+    P::Texture t2, r2;
+    if (u1 < 4) {
+        using T = abi::PipeTexTarget;
+        t2.fmt = u1 == 3 ? pick(rng, {PipeFmt::kZ32Float, PipeFmt::kZ24UnormS8Uint, PipeFmt::kZ16Unorm})
+                         : pick(rng, {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR32Float});
+        t2.target = u1 == 0 ? T::k2DArray : u1 == 1 ? T::kCube : u1 == 2 ? T::k3D : T::k2D;
+        t2.width = 1 + rng() % 20, t2.height = u1 == 1 ? t2.width : 1 + rng() % 20;
+        t2.depth = u1 == 0 ? 1 + rng() % 4 : u1 == 1 ? 6 : u1 == 2 ? 1 + rng() % 12 : 1;
+        const uint32_t big = std::max({t2.width, t2.height, u1 == 2 ? t2.depth : 1u});
+        t2.levels = 1 + rng() % (32 - static_cast<uint32_t>(__builtin_clz(big)));
+        t2.driver_layout = true;
+        const uint64_t b2 = b->pipe_tex_size(b, t2);
+        check(b2 != 0, "unit 1 texture size");
+        Buf& tb2 = sc.take(b2);
+        t2.mem = {tb2.bo->off, b2};
+        r2 = t2, r2.driver_layout = false;
+        const uint64_t rb2 = P::linear_size(t2.fmt, t2.target, t2.width, t2.height, t2.depth, t2.levels);
+        Buf& rtb2 = sc.take(rb2);
+        r2.mem = {rtb2.ref, rb2};
+        const uint32_t bpp2 = P::fmt_info(t2.fmt).bytes;
+        for (uint32_t l = 0; l < t2.levels; ++l) {
+            const uint32_t lw = std::max(t2.width >> l, 1u), lh = std::max(t2.height >> l, 1u);
+            const uint32_t nz = u1 == 2 ? std::max(t2.depth >> l, 1u) : t2.depth;
+            for (uint32_t z = 0; z < nz; ++z) {
+                std::vector<uint8_t> px(size_t{lw} * lh * bpp2);
+                for (size_t k = 0; k < px.size(); k += bpp2) {
+                    const float f = frand(rng, 0, 1);
+                    if (t2.fmt == PipeFmt::kZ32Float || t2.fmt == PipeFmt::kR32Float) memcpy(&px[k], &f, 4);
+                    else if (t2.fmt == PipeFmt::kZ16Unorm) { const uint16_t v = static_cast<uint16_t>(f * 65535); memcpy(&px[k], &v, 2); }
+                    else for (uint32_t q = 0; q < bpp2; ++q) px[k + q] = static_cast<uint8_t>(rng());
+                }
+                check(b->pipe_tex_write(b, t2, l, z, 0, 0, lw, lh, px.data()), "unit 1 level %u layer %u written", l, z);
+                memcpy(&sc.arena[rtb2.ref + P::linear_offset(r2, l, z)], px.data(), px.size());
+            }
+        }
+    }
+    // Vertices: position, colour (float or unorm bytes), texture coordinates; a second buffer of per-instance colours
+    const uint32_t nv = 3 + rng() % 40, stride = 48 + 4 * (rng() % 4);
+    std::vector<uint8_t> vb(size_t{nv} * stride);
+    const bool bytes_color = rng() % 2;
+    for (uint32_t v = 0; v < nv; ++v) {
+        float p[4] = {frand(rng, -1.3f, 1.3f), frand(rng, -1.3f, 1.3f), frand(rng, -1.2f, 1.2f), frand(rng, 0.6f, 1.6f)};
+        for (int k = 0; k < 3; ++k) p[k] *= p[3];
+        const float c[4] = {frand(rng, 0, 1), frand(rng, 0, 1), frand(rng, 0, 1), frand(rng, 0, 1)};
+        const float t[2] = {frand(rng, -0.5f, 1.5f), frand(rng, -0.5f, 1.5f)};
+        uint8_t* o = &vb[size_t{v} * stride];
+        memcpy(o, p, 16), memcpy(o + 32, t, 8);
+        if (bytes_color) for (int k = 0; k < 4; ++k) o[16 + k] = static_cast<uint8_t>(c[k] * 255.0f);
+        else memcpy(o + 16, c, 16);
+    }
+    const uint32_t vb_off = (rng() % 4) * 16;
+    Buf& vbuf = sc.take(vb.size() + vb_off);
+    sc.put(vbuf, vb_off, vb.data(), static_cast<uint32_t>(vb.size()));
+    // Indices
+    const uint32_t ni = 3 + rng() % 60, ib_bytes = 1u << (rng() % 3);
+    std::vector<uint8_t> ib(size_t{ni} * ib_bytes + 8);
+    const uint32_t restart = ib_bytes == 1 ? 0xffu : ib_bytes == 2 ? 0xffffu : 0xffffffffu;
+    const bool use_restart = rng() % 3 == 0;
+    for (uint32_t i = 0; i < ni; ++i) {
+        uint32_t v = rng() % nv;
+        if (use_restart && rng() % 9 == 0) v = restart;
+        memcpy(&ib[size_t{i} * ib_bytes], &v, ib_bytes);
+    }
+    Buf& ibuf = sc.take(ib.size());
+    sc.put(ibuf, 0, ib.data(), static_cast<uint32_t>(ib.size()));
+    // Constants: a matrix and a colour scale for the VS, scale and bias for the FS; a BO at a random offset
+    float vconst[20], fconst[8];
+    for (int k = 0; k < 16; ++k) vconst[k] = (k % 5 == 0 ? 1.0f : 0.0f) + frand(rng, -0.3f, 0.3f);
+    for (int k = 16; k < 20; ++k) vconst[k] = frand(rng, 0.3f, 1.2f);
+    for (int k = 0; k < 8; ++k) fconst[k] = frand(rng, k < 4 ? 0.5f : -0.2f, k < 4 ? 1.2f : 0.3f);
+    const uint32_t cb_off = (rng() % 2) * 256 + (rng() % 2) * 16;
+    Buf& cbuf = sc.take(512 + 128);
+    sc.put(cbuf, cb_off, vconst, sizeof(vconst));
+    sc.put(cbuf, 512, fconst, sizeof(fconst));
+
+    // Shaders
+    const uint32_t vk = rng() % 4, fk = rng() % 32;
+    SH::Module vs = make_vs(vk), fs = make_fs(fk, ncolor, top, u1);
+    const char* err = nullptr;
+    check(SH::validate(vs, &err) && SH::validate(fs, &err), "scene shaders: %s", err ? err : "");
+    P::Shader* pvs = b->pipe_shader_create(b, vs);
+    P::Shader* pfs = b->pipe_shader_create(b, fs);
+    check(pvs && pfs, "shaders compiled (vs %u, fs %u)", vk, fk);
+    if (!pvs || !pfs) return sc.release();
+    st.vs = pvs, st.fs = pfs, st.vs_ir = rs.vs_ir = &vs, st.fs_ir = rs.fs_ir = &fs;
+    auto cb_of = [&](P::State& s, bool ref, uint32_t stage, uint64_t off, uint32_t n, const void* cpu) {
+        P::CBuf& c = s.cb[stage][0];
+        if (cpu && rng() % 2 == 0) c.cpu = static_cast<const uint8_t*>(cpu), c.bytes = n;
+        else c.mem = {(ref ? cbuf.ref : cbuf.bo->off) + off, n}, c.bytes = n;
+    };
+    const bool inline_cb = rng() % 2;
+    cb_of(st, false, 0, cb_off, sizeof(vconst), inline_cb ? vconst : nullptr), cb_of(rs, true, 0, cb_off, sizeof(vconst), nullptr);
+    cb_of(st, false, P::kStageFs, 512, sizeof(fconst), nullptr), cb_of(rs, true, P::kStageFs, 512, sizeof(fconst), nullptr);
+    // Texture binding
+    P::Sampler sm;
+    sm.min = rng() % 2 ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
+    sm.mag = rng() % 2 ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
+    sm.mip = static_cast<abi::PipeMipFilter>(rng() % 3);
+    for (auto& w : sm.wrap) w = static_cast<abi::PipeWrap>(rng() % 2 ? 0 : 1 + rng() % 3);
+    if (rng() % 3 == 0) for (float& c : sm.border) c = frand(rng, 0, 1);
+    if (rng() % 4 == 0) for (uint8_t& w : tx.swizzle) w = static_cast<uint8_t>(rng() % 6);
+    rt.swizzle[0] = tx.swizzle[0], rt.swizzle[1] = tx.swizzle[1], rt.swizzle[2] = tx.swizzle[2], rt.swizzle[3] = tx.swizzle[3];
+    st.tex[P::kStageFs][0] = {tx, sm}, rs.tex[P::kStageFs][0] = {rt, sm};
+    if (u1 < 4) {
+        P::Sampler s2;
+        s2.min = rng() % 2 ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
+        s2.mag = rng() % 2 ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
+        s2.mip = static_cast<abi::PipeMipFilter>(rng() % 3);
+        for (auto& w : s2.wrap) w = static_cast<abi::PipeWrap>(rng() % 3);
+        if (u1 == 3) s2.compare = rng() % 8;
+        if (rng() % 4 == 0) for (uint8_t& w : t2.swizzle) w = static_cast<uint8_t>(rng() % 6);
+        memcpy(r2.swizzle, t2.swizzle, 4);
+        st.tex[P::kStageFs][1] = {t2, s2}, rs.tex[P::kStageFs][1] = {r2, s2};
+    }
+    // Vertex input
+    for (P::State* s : {&st, &rs}) {
+        const bool ref = s == &rs;
+        s->vb[0].mem = {(ref ? vbuf.ref : vbuf.bo->off) + vb_off, vb.size()}, s->vb[0].stride = stride;
+        s->nattrib = 3;
+        s->attrib[0] = {0, 0, PipeFmt::kR32G32B32A32Float, 0};
+        s->attrib[1] = {1, 0, bytes_color ? PipeFmt::kR8G8B8A8Unorm : PipeFmt::kR32G32B32A32Float, 16};
+        s->attrib[2] = {2, 0, PipeFmt::kR32G32Float, 32};
+        s->ib.mem = {ref ? ibuf.ref : ibuf.bo->off, ib.size()}, s->ib.index_bytes = ib_bytes;
+    }
+    if (rng() % 4 == 0) // an unbound attribute: its current value
+        for (P::State* s : {&st, &rs}) {
+            s->nattrib = 2;
+            for (int k = 0; k < 4; ++k) s->attrib_value[2][k] = __builtin_bit_cast(uint32_t, k == 0 ? 0.25f : 0.75f);
+        }
+
+    const uint32_t draws = 1 + rng() % 4;
+    for (uint32_t k = 0; k < draws; ++k) {
+        // State of this draw
+        P::State& s = st;
+        s.vp = {frand(rng, -4, 8), frand(rng, -4, 8), frand(rng, W * 0.5f, W * 1.2f), frand(rng, H * 0.5f, H * 1.2f), 0, 1};
+        if (rng() % 2) s.vp.y += s.vp.h, s.vp.h = -s.vp.h;
+        if (rng() % 3 == 0) s.vp.znear = frand(rng, 0, 0.4f), s.vp.zfar = frand(rng, 0.6f, 1);
+        s.scissor_en = rng() % 3 == 0;
+        s.scissor = {static_cast<uint32_t>(rng() % W), static_cast<uint32_t>(rng() % H), static_cast<uint32_t>(1 + rng() % W), static_cast<uint32_t>(1 + rng() % H)};
+        s.rs = P::Raster{};
+        s.rs.flags = (rng() % 2 ? abi::kPipeRsFrontCcw : 0u) | (rng() % 2 ? abi::kPipeRsFlatFirst : 0u) |
+                     (rng() % 2 ? abi::kPipeRsClipHalfZ : 0u) | (rng() % 4 == 0 ? abi::kPipeRsDepthClamp : 0u);
+        s.rs.cull = static_cast<abi::PipeCull>(rng() % 3);
+        if (rng() % 5 == 0) s.rs.poly_front = s.rs.poly_back = abi::PipePolyMode::kLine;
+        if (vk & 2) s.rs.clip_mask = rng() % 2;
+        s.ds = P::DepthStencil{};
+        if (zb) {
+            s.ds.depth_test = rng() % 3 != 0, s.ds.depth_write = rng() % 2, s.ds.depth_func = static_cast<abi::PipeCompare>(rng() % 8);
+            if (zf == PipeFmt::kZ24UnormS8Uint && rng() % 2) {
+                s.ds.stencil = true;
+                P::Stencil f;
+                f.func = static_cast<abi::PipeCompare>(rng() % 8), f.ref = static_cast<uint8_t>(rng());
+                f.mask = static_cast<uint8_t>(rng() % 2 ? 0xff : rng()), f.writemask = static_cast<uint8_t>(rng() % 2 ? 0xff : rng());
+                f.fail = static_cast<abi::PipeStencilOp>(rng() % 8), f.zfail = static_cast<abi::PipeStencilOp>(rng() % 8);
+                f.zpass = static_cast<abi::PipeStencilOp>(rng() % 8);
+                s.ds.front = s.ds.back = f;
+                s.ds.back.func = static_cast<abi::PipeCompare>(rng() % 8), s.ds.back.zpass = static_cast<abi::PipeStencilOp>(rng() % 8);
+            }
+        }
+        for (uint32_t i = 0; i < 8; ++i) s.blend[i] = P::Blend{};
+        for (uint32_t i = 0; i < ncolor; ++i) {
+            P::Blend& bl = s.blend[i];
+            bl.color_mask = static_cast<uint8_t>(rng() % 3 ? 15 : rng() % 16);
+            if (rng() % 2) {
+                bl.enable = true;
+                bl.src_rgb = static_cast<abi::PipeBlendFactor>(rng() % 15), bl.dst_rgb = static_cast<abi::PipeBlendFactor>(rng() % 14);
+                bl.src_a = static_cast<abi::PipeBlendFactor>(rng() % 15), bl.dst_a = static_cast<abi::PipeBlendFactor>(rng() % 14);
+                bl.eq_rgb = static_cast<abi::PipeBlendEq>(rng() % 5), bl.eq_a = static_cast<abi::PipeBlendEq>(rng() % 5);
+            }
+        }
+        for (float& c : s.blend_color) c = frand(rng, 0, 1);
+        if (P::fmt_info(tg[0].fmt).kind == P::kUnorm && rng() % 6 == 0 && ncolor == 1) // logic ops on unorm targets
+            s.blend[0].enable = s.blend[0].logic = true, s.blend[0].logic_op = static_cast<abi::PipeLogicOp>(rng() % 16);
+        // Copy to the reference: everything but the surfaces and memory
+        rs.vp = s.vp, rs.scissor_en = s.scissor_en, rs.scissor = s.scissor, rs.rs = s.rs, rs.ds = s.ds;
+        memcpy(rs.blend, s.blend, sizeof(s.blend)), memcpy(rs.blend_color, s.blend_color, sizeof(s.blend_color));
+
+        if (rng() % 3 == 0) { // a clear: whole views on the device, masked or scissored ones by a rectangle
+            P::Clear c;
+            c.mask = (rng() % 4 ? abi::kPipeClearColor : 0u) | (rng() % 2 ? abi::kPipeClearDepth : 0u) |
+                     (rng() % 2 ? abi::kPipeClearStencil : 0u) | (rng() % 3 == 0 ? abi::kPipeClearNoMasks : 0u);
+            for (int q = 0; q < 4; ++q) c.color[q] = frand(rng, 0, 1), c.color_bits[q] = __builtin_bit_cast(uint32_t, c.color[q]);
+            c.depth = frand(rng, 0, 1), c.stencil = static_cast<uint8_t>(rng());
+            if (rng() % 2) s.scissor_en = false, rs.scissor_en = false;
+            check(b->pipe_clear(b, st, c), "pipe_clear 0x%x (scissor %u)", c.mask, st.scissor_en);
+            check(gpu::sw::sw_pipe_clear(sc.arena.data(), sc.arena.size(), rs, c), "reference clear");
+            ++ds.clears;
+        }
+        P::Draw dr;
+        static constexpr abi::PipePrim kPrims[] = {abi::PipePrim::kPoints, abi::PipePrim::kLines, abi::PipePrim::kLineLoop,
+                                                   abi::PipePrim::kLineStrip, abi::PipePrim::kTriangles,
+                                                   abi::PipePrim::kTriangleStrip, abi::PipePrim::kTriangleFan,
+                                                   abi::PipePrim::kQuads, abi::PipePrim::kQuadStrip, abi::PipePrim::kPolygon};
+        dr.prim = kPrims[rng() % 10];
+        if (dr.prim == abi::PipePrim::kPoints && rng() % 2) dr.prim = abi::PipePrim::kTriangles;
+        dr.indexed = rng() % 2;
+        if (dr.indexed) {
+            dr.first = rng() % 4, dr.count = std::min(ni - dr.first, 1 + static_cast<uint32_t>(rng() % ni));
+            dr.base_vertex = static_cast<int32_t>(rng() % 3) - 0;
+            for (P::State* p : {&st, &rs}) p->ib.restart = use_restart, p->ib.restart_index = restart;
+            // vertices beyond the buffer read zeros on both: keep them inside
+            uint32_t top = 0;
+            for (uint32_t i = 0; i < dr.count; ++i) {
+                uint32_t v = 0;
+                memcpy(&v, &ib[size_t{dr.first + i} * ib_bytes], ib_bytes);
+                if (v != restart || !use_restart) top = std::max(top, v);
+            }
+            if (top + static_cast<uint32_t>(dr.base_vertex) >= nv) dr.base_vertex = 0;
+        } else {
+            dr.first = rng() % 3, dr.count = std::min(nv - dr.first, 1 + static_cast<uint32_t>(rng() % nv));
+        }
+        if (rng() % 4 == 0) dr.instances = 1 + rng() % 3;
+        // The software pipe takes the second triangle's provoking vertex from v1 / v2 there, GL v0 (and leaves the split open)
+        if (dr.prim == abi::PipePrim::kQuads || dr.prim == abi::PipePrim::kQuadStrip)
+            st.rs.flags &= ~abi::kPipeRsFlatFirst, rs.rs.flags &= ~abi::kPipeRsFlatFirst;
+        const bool ok_sup = b->pipe_draw_supported(b, st, dr);
+        if (!ok_sup) { ++ds.declined; continue; }
+        dr.supported = true;
+        check(b->pipe_draw(b, st, dr), "pipe_draw (prim %u, indexed %u)", static_cast<uint32_t>(dr.prim), dr.indexed);
+        P::Draw rdr = dr;
+        rdr.supported = false;
+        check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr), "reference draw");
+        ++ds.draws;
+        if (getenv("SVGA_DRAW_DEBUG")) { // the first draw that differs, with its state
+            b->hw_wait_idle(b);
+            std::vector<uint8_t> got(size_t{W} * H * tg[0].bpp);
+            (void)b->pipe_tex_read(b, tg[0].tex, 0, 0, 0, 0, W, H, got.data());
+            uint32_t n = 0, first = ~0u;
+            for (size_t q = 0; q < got.size(); ++q)
+                if (std::abs(got[q] - sc.arena[tg[0].buf->ref + q]) > 1) n++, first = std::min<uint32_t>(first, static_cast<uint32_t>(q));
+            if (zb) {
+                const uint32_t zbpp = P::fmt_info(zf).bytes;
+                (void)S::bo_cpu_read(d, *zb->bo);
+                uint32_t zn = 0, zfirst = ~0u;
+                for (uint32_t q = 0; q < W * H; ++q)
+                    if (memcmp(zb->bo->cpu + q * zbpp, &sc.arena[zb->ref + q * zbpp], zbpp)) zn++, zfirst = std::min(zfirst, q);
+                if (zn) {
+                    uint32_t a = 0, r = 0;
+                    memcpy(&a, zb->bo->cpu + zfirst * zbpp, zbpp), memcpy(&r, &sc.arena[zb->ref + zfirst * zbpp], zbpp);
+                    printf("scene %u draw %u: %u depth pixels differ, first (%u,%u) got %08x want %08x fmt %u ztest %u func %u write %u "
+                           "stencil %u flags 0x%x prim %u poly %u vp z %g %g cull %u\n", ds.scenes, k, zn, zfirst % W, zfirst / W, a, r,
+                           static_cast<uint32_t>(zf), s.ds.depth_test, static_cast<uint32_t>(s.ds.depth_func), s.ds.depth_write,
+                           s.ds.stencil, s.rs.flags, static_cast<uint32_t>(dr.prim), static_cast<uint32_t>(s.rs.poly_front),
+                           s.vp.znear, s.vp.zfar, static_cast<uint32_t>(s.rs.cull));
+                    memcpy(&sc.arena[zb->ref], zb->bo->cpu, size_t{W} * H * zbpp);
+                }
+            }
+            if (n) {
+                printf("scene %u draw %u: %u bytes differ, first at pixel (%u,%u) fmt %u ncolor %u vk %u fk %u prim %u idx %u ib %u "
+                       "restart %u inst %u count %u first %u bv %d vp %g %g %g %g z %g %g flags 0x%x cull %u poly %u zs %u ztest %u "
+                       "func %u stencil %u blend %u logic %u mask %x scissor %u\n", ds.scenes, k, n,
+                       first / tg[0].bpp % W, first / tg[0].bpp / W, static_cast<uint32_t>(tg[0].fmt), ncolor, vk, fk,
+                       static_cast<uint32_t>(dr.prim), dr.indexed, ib_bytes, use_restart, dr.instances, dr.count, dr.first,
+                       dr.base_vertex, s.vp.x, s.vp.y, s.vp.w, s.vp.h, s.vp.znear, s.vp.zfar, s.rs.flags,
+                       static_cast<uint32_t>(s.rs.cull), static_cast<uint32_t>(s.rs.poly_front), static_cast<uint32_t>(zf),
+                       s.ds.depth_test, static_cast<uint32_t>(s.ds.depth_func), s.ds.stencil, s.blend[0].enable,
+                       s.blend[0].logic, s.blend[0].color_mask, s.scissor_en);
+                printf("  tex fmt %u %ux%u levels %u min %u mag %u mip %u wrap %u %u border %g lod %g..%g\n",
+                       static_cast<uint32_t>(tx.fmt), tx.width, tx.height, tx.levels, static_cast<uint32_t>(sm.min),
+                       static_cast<uint32_t>(sm.mag), static_cast<uint32_t>(sm.mip), static_cast<uint32_t>(sm.wrap[0]),
+                       static_cast<uint32_t>(sm.wrap[1]), sm.border[0], sm.min_lod, sm.max_lod);
+                const uint32_t q = first / tg[0].bpp * tg[0].bpp;
+                printf("  got");
+                for (uint32_t c = 0; c < tg[0].bpp; ++c) printf(" %02x", got[q + c]);
+                printf(" want");
+                for (uint32_t c = 0; c < tg[0].bpp; ++c) printf(" %02x", sc.arena[tg[0].buf->ref + q + c]);
+                printf("\n");
+                memcpy(&sc.arena[tg[0].buf->ref], got.data(), got.size()); // go on from the driver's picture
+            }
+        }
+    }
+
+    // Compare: colour through tex_read, depth through the BO after the device is idle
+    b->hw_wait_idle(b);
+    bool exact = true;
+    for (uint32_t i = 0; i < ncolor; ++i) {
+        const Target& t = tg[i];
+        std::vector<uint8_t> got(size_t{W} * H * t.bpp);
+        check(b->pipe_tex_read(b, t.tex, 0, 0, 0, 0, W, H, got.data()), "target read");
+        const uint8_t* want = &sc.arena[t.buf->ref];
+        uint32_t differ = 0, worst = 0;
+        for (uint32_t p = 0; p < W * H; ++p) {
+            uint32_t dmax = 0;
+            if (t.fmt == PipeFmt::kR32G32B32A32Float) {
+                for (int c = 0; c < 4; ++c) {
+                    float a, b2;
+                    memcpy(&a, &got[p * 16 + c * 4], 4), memcpy(&b2, &want[p * 16 + c * 4], 4);
+                    // relative to the magnitude (blends may grow values), as unorm8 steps
+                    const float e = std::fabs(a - b2) / std::fmax(1.0f, std::fmax(std::fabs(a), std::fabs(b2)));
+                    const bool same = a == b2 || (std::isnan(a) && std::isnan(b2));
+                    dmax = std::max(dmax, same ? 0u : !(e < 1.0f) ? 256u : static_cast<uint32_t>(e * 255.0f) + 1);
+                }
+            } else if (t.fmt == PipeFmt::kB5G6R5Unorm) {
+                uint16_t a, b2;
+                memcpy(&a, &got[p * 2], 2), memcpy(&b2, &want[p * 2], 2);
+                const int da[3] = {std::abs((a >> 11) - (b2 >> 11)), std::abs(((a >> 5) & 63) - ((b2 >> 5) & 63)), std::abs((a & 31) - (b2 & 31))};
+                dmax = static_cast<uint32_t>(std::max({da[0], da[1], da[2]}));
+            } else {
+                for (int c = 0; c < 4; ++c) dmax = std::max(dmax, static_cast<uint32_t>(std::abs(got[p * 4 + c] - want[p * 4 + c])));
+            }
+            if (dmax > 1) ++differ; // one step: rounding of differently ordered arithmetic
+            worst = std::max(worst, dmax);
+        }
+        ds.pixels += W * H, ds.differ += differ, ds.worst = std::max(ds.worst, worst);
+        if (differ && getenv("SVGA_DRAW_TRACE")) printf("scene %u target %u: %u pixels differ, worst %u\n", ds.scenes, i, differ, worst);
+        exact &= differ == 0;
+    }
+    if (zb) {
+        const uint32_t zbpp = P::fmt_info(zf).bytes;
+        check(S::bo_cpu_read(d, *zb->bo), "depth read");
+        uint32_t differ = 0;
+        for (uint32_t p = 0; p < W * H; ++p) {
+            uint32_t a = 0, b2 = 0;
+            memcpy(&a, zb->bo->cpu + p * zbpp, zbpp), memcpy(&b2, &sc.arena[zb->ref + p * zbpp], zbpp);
+            if (zf == PipeFmt::kZ32Float) {
+                float fa, fb;
+                memcpy(&fa, &a, 4), memcpy(&fb, &b2, 4);
+                differ += std::fabs(fa - fb) > 4e-6f;
+            } else if (zf == PipeFmt::kZ24UnormS8Uint) { // z through another equivalent order of operations: a few steps
+                differ += (a >> 24) != (b2 >> 24) || std::abs(static_cast<int>(a & 0xffffff) - static_cast<int>(b2 & 0xffffff)) > 8;
+            } else differ += std::abs(static_cast<int>(a) - static_cast<int>(b2)) > 1;
+        }
+        if (differ && getenv("SVGA_DRAW_TRACE")) {
+            uint32_t zmax = 0, sdiff = 0;
+            for (uint32_t p = 0; p < W * H && zf == PipeFmt::kZ24UnormS8Uint; ++p) {
+                uint32_t a = 0, b2 = 0;
+                memcpy(&a, zb->bo->cpu + p * 4, 4), memcpy(&b2, &sc.arena[zb->ref + p * 4], 4);
+                zmax = std::max(zmax, static_cast<uint32_t>(std::abs(static_cast<int>(a & 0xffffff) - static_cast<int>(b2 & 0xffffff))));
+                sdiff += (a >> 24) != (b2 >> 24);
+            }
+            printf("scene %u depth: %u pixels differ, fmt %u, z24 worst %u, stencil %u\n", ds.scenes, differ, static_cast<uint32_t>(zf), zmax, sdiff);
+        }
+        ds.pixels += W * H, ds.differ += differ, ds.zdiffer += differ;
+        exact &= differ == 0;
+    }
+    ++ds.scenes, ds.exact_scenes += exact;
+    b->pipe_shader_destroy(b, pvs), b->pipe_shader_destroy(b, pfs);
+    sc.release();
+}
+
+
+// Blits between textures of the driver's layout against the software blit of linear copies of their images
+void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
+    S::SvgaDev& d = S::dev(b);
+    uint32_t copies = 0, drawn = 0, differ = 0, pixels = 0, worst = 0;
+    struct Tex { P::Texture t; S::SysBo* bo; };
+    auto make = [&](PipeFmt f, abi::PipeTexTarget target, uint32_t w, uint32_t h, uint32_t layers, uint32_t levels) {
+        Tex x;
+        x.t.fmt = f, x.t.target = target, x.t.width = w, x.t.height = h, x.t.depth = layers, x.t.levels = levels;
+        x.t.driver_layout = true;
+        const uint64_t bytes = b->pipe_tex_size(b, x.t);
+        x.bo = S::bo_take(d, static_cast<uint32_t>(bytes));
+        x.t.mem = {x.bo->off, bytes};
+        return x;
+    };
+    auto fill = [&](std::vector<uint8_t>& px, PipeFmt f) {
+        if (P::fmt_info(f).kind == P::kFloat)
+            for (size_t k = 0; k + 4 <= px.size(); k += 4) { const float v = frand(rng, -0.2f, 1.2f); memcpy(&px[k], &v, 4); }
+        else for (uint8_t& v : px) v = static_cast<uint8_t>(rng());
+    };
+    for (uint32_t n = 0; n < count; ++n) {
+        const bool ints = rng() % 6 == 0;
+        const PipeFmt sf = ints ? PipeFmt::kR8G8B8A8Uint : pick(rng, {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR32Float,
+                                                                         PipeFmt::kR32G32B32A32Float});
+        const PipeFmt df = ints || rng() % 3 == 0 ? sf : pick(rng, {PipeFmt::kR8G8B8A8Unorm, PipeFmt::kB8G8R8A8Unorm,
+                                                                      PipeFmt::kR32G32B32A32Float, PipeFmt::kB5G6R5Unorm});
+        const uint32_t layers = rng() % 3 == 0 ? 1 + rng() % 3 : 1;
+        const abi::PipeTexTarget st_ = layers > 1 ? abi::PipeTexTarget::k2DArray : abi::PipeTexTarget::k2D;
+        Tex src = make(sf, st_, 1 + rng() % 70, 1 + rng() % 50, layers, 1 + rng() % 2);
+        Tex dst = make(df, abi::PipeTexTarget::k2D, 1 + rng() % 70, 1 + rng() % 50, 1, 1);
+        const uint32_t sl = rng() % src.t.levels, slay = rng() % layers;
+        const uint32_t sw = std::max(src.t.width >> sl, 1u), sh = std::max(src.t.height >> sl, 1u);
+        const uint32_t sbpp = P::fmt_info(sf).bytes, dbpp = P::fmt_info(df).bytes;
+        std::vector<uint8_t> simg(size_t{sw} * sh * sbpp), dimg(size_t{dst.t.width} * dst.t.height * dbpp);
+        for (uint32_t l = 0; l < src.t.levels; ++l)
+            for (uint32_t z = 0; z < layers; ++z) {
+                std::vector<uint8_t> px(size_t{std::max(src.t.width >> l, 1u)} * std::max(src.t.height >> l, 1u) * sbpp);
+                fill(px, sf);
+                check(b->pipe_tex_write(b, src.t, l, z, 0, 0, std::max(src.t.width >> l, 1u), std::max(src.t.height >> l, 1u), px.data()),
+                      "blit source written");
+                if (l == sl && z == slay) simg = px;
+            }
+        fill(dimg, df);
+        check(b->pipe_tex_write(b, dst.t, 0, 0, 0, 0, dst.t.width, dst.t.height, dimg.data()), "blit target written");
+        P::Rect sr, dr;
+        const bool unscaled = rng() % 3 == 0;
+        sr.w = 1 + rng() % sw, sr.h = 1 + rng() % sh;
+        dr.w = unscaled ? std::min(sr.w, dst.t.width) : 1 + static_cast<uint32_t>(rng() % dst.t.width);
+        dr.h = unscaled ? std::min(sr.h, dst.t.height) : 1 + static_cast<uint32_t>(rng() % dst.t.height);
+        if (unscaled) sr.w = dr.w, sr.h = dr.h;
+        sr.x = rng() % (sw - sr.w + 1), sr.y = rng() % (sh - sr.h + 1);
+        dr.x = rng() % (dst.t.width - dr.w + 1), dr.y = rng() % (dst.t.height - dr.h + 1);
+        const bool mx = rng() % 4 == 0, my = rng() % 4 == 0;
+        const abi::PipeFilter filter = rng() % 2 ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
+        P::Surface ds, ss;
+        ds.mem = dst.t.mem, ds.width = dst.t.width, ds.height = dst.t.height, ds.fmt = df, ds.tex_width = dst.t.width;
+        ds.tex_height = dst.t.height;
+        ss.mem = src.t.mem, ss.width = sw, ss.height = sh, ss.fmt = sf, ss.tex_width = src.t.width, ss.tex_height = src.t.height;
+        ss.depth = layers, ss.levels = src.t.levels, ss.level = sl, ss.layer = slay, ss.target = st_;
+        const bool copy = sf == df && dr.w == sr.w && dr.h == sr.h && !mx && !my;
+        check(b->pipe_blit(b, ds, dr, ss, sr, filter, mx, my), "blit %ux%u to %ux%u, formats %u to %u", sr.w, sr.h, dr.w, dr.h,
+              static_cast<uint32_t>(sf), static_cast<uint32_t>(df));
+        copies += copy, drawn += !copy;
+        // The reference: glBlitFramebuffer on linear copies, a mirrored axis as a reversed pair
+        std::vector<uint8_t> arena(simg.size() + dimg.size() + 512);
+        const uint64_t so = 0, dof = (simg.size() + 255) & ~size_t{255};
+        memcpy(&arena[so], simg.data(), simg.size()), memcpy(&arena[dof], dimg.data(), dimg.size());
+        P::Surface rd, rs;
+        rd.mem = {dof, dimg.size()}, rd.width = ds.width, rd.height = ds.height, rd.pitch = ds.width * dbpp, rd.fmt = df;
+        rs.mem = {so, simg.size()}, rs.width = sw, rs.height = sh, rs.pitch = sw * sbpp, rs.fmt = sf;
+        P::Blit bl;
+        const int32_t sx0 = static_cast<int32_t>(sr.x), sy0 = static_cast<int32_t>(sr.y);
+        const int32_t sx1 = sx0 + static_cast<int32_t>(sr.w), sy1 = sy0 + static_cast<int32_t>(sr.h);
+        bl.dst[0] = static_cast<int32_t>(dr.x), bl.dst[1] = static_cast<int32_t>(dr.y);
+        bl.dst[2] = static_cast<int32_t>(dr.x + dr.w), bl.dst[3] = static_cast<int32_t>(dr.y + dr.h);
+        bl.src[0] = mx ? sx1 : sx0, bl.src[2] = mx ? sx0 : sx1, bl.src[1] = my ? sy1 : sy0, bl.src[3] = my ? sy0 : sy1;
+        bl.clip = {0, 0, ds.width, ds.height}, bl.filter = filter;
+        check(gpu::sw::sw_pipe_blit_region(arena.data(), arena.size(), rd, rs, bl), "reference blit");
+        std::vector<uint8_t> got(dimg.size());
+        b->hw_wait_idle(b);
+        check(b->pipe_tex_read(b, dst.t, 0, 0, 0, 0, dst.t.width, dst.t.height, got.data()), "blit target read");
+        uint32_t bad = 0;
+        for (uint32_t p = 0; p < ds.width * ds.height; ++p) {
+            uint32_t dm = 0;
+            const uint8_t* g = &got[size_t{p} * dbpp];
+            const uint8_t* w = &arena[dof + size_t{p} * dbpp];
+            if (df == PipeFmt::kR32G32B32A32Float || df == PipeFmt::kR32Float)
+                for (uint32_t c = 0; c < dbpp / 4; ++c) {
+                    float a, e;
+                    memcpy(&a, g + 4 * c, 4), memcpy(&e, w + 4 * c, 4);
+                    dm = std::max(dm, a == e ? 0u : static_cast<uint32_t>(std::fabs(a - e) * 255.0f) + 1);
+                }
+            else if (df == PipeFmt::kB5G6R5Unorm) {
+                uint16_t a, e;
+                memcpy(&a, g, 2), memcpy(&e, w, 2);
+                dm = static_cast<uint32_t>(std::max({std::abs((a >> 11) - (e >> 11)), std::abs(((a >> 5) & 63) - ((e >> 5) & 63)),
+                                                      std::abs((a & 31) - (e & 31))}));
+            } else for (uint32_t c = 0; c < dbpp; ++c) dm = std::max(dm, static_cast<uint32_t>(std::abs(g[c] - w[c])));
+            if (dm > 1 && !bad && getenv("SVGA_DRAW_DEBUG")) {
+                printf("  pixel (%u,%u) got", p % ds.width, p / ds.width);
+                for (uint32_t c = 0; c < dbpp; ++c) printf(" %02x", g[c]);
+                printf(" want");
+                for (uint32_t c = 0; c < dbpp; ++c) printf(" %02x", w[c]);
+                printf("\n");
+            }
+            bad += dm > 1, worst = std::max(worst, dm);
+        }
+        if (bad && getenv("SVGA_DRAW_DEBUG"))
+            printf("blit %u: %u pixels differ: %ux%u+%u+%u of %ux%u level %u layer %u to %ux%u+%u+%u of %ux%u, fmt %u to %u, filter %u "
+                   "mirror %u %u\n", n, bad, sr.w, sr.h, sr.x, sr.y, sw, sh, sl, slay, dr.w, dr.h, dr.x, dr.y, ds.width, ds.height,
+                   static_cast<uint32_t>(sf), static_cast<uint32_t>(df), static_cast<uint32_t>(filter), mx, my);
+        differ += bad, pixels += ds.width * ds.height;
+        S::bo_give(d, src.bo), S::bo_give(d, dst.bo);
+    }
+    // The reference maps pixel centres in doubles: at exact texel edges it may round down where the driver's integers do not
+    check(differ * 100000ull <= pixels, "blits: %u of %u pixels differ", differ, pixels);
+    printf("%-12s %u copies, %u drawn, %u of %u pixels differ, worst %u\n", "dx-blit", copies, drawn, differ, pixels, worst);
+}
+
+void test_draw(uint32_t seed, uint32_t scenes) {
+    std::mt19937 rng(seed * 7919u + 3);
+    g_where = "dx-draw";
+    svgaemu::Gb3dConfig gc;
+    gc.queue_depth = 3;
+    g_gb.init(gc);
+    g_gb.error = [](const std::string& s) { check(false, "%s", s.c_str()); };
+    svgaemu::DxModel dx(g_gb);
+    g_gb.dx = [&dx](uint32_t id, const uint32_t* w, uint32_t n, svgaemu::Gb3d::Context* c) { return dx.command(id, w, n, c); };
+    fb::FbDev* b = open(dx_config());
+    check(b && b->pipe_draw && b->pipe_shader_create, "pipe hooks");
+    if (!b || !b->pipe_draw) return;
+    DrawStats ds;
+    for (uint32_t i = 0; i < scenes; ++i) draw_scene(b, rng, ds);
+    check(dx.draws >= ds.draws, "the model ran %u of %u draws", dx.draws, ds.draws);
+    if (!dx.decode_error.empty()) check(false, "decoder: %s", dx.decode_error.c_str());
+
+    // Writes and copies between BOs and within one, in order with the device
+    S::SvgaDev& dd = S::dev(b);
+    S::SysBo* x = S::bo_take(dd, 3 * 4096 + 100);
+    S::SysBo* y = S::bo_take(dd, 2 * 4096);
+    std::vector<uint8_t> mx(x->bytes), my(y->bytes);
+    for (uint8_t& v : mx) v = static_cast<uint8_t>(rng());
+    for (uint8_t& v : my) v = static_cast<uint8_t>(rng());
+    check(b->pipe_write(b, x->off, mx.data(), static_cast<uint32_t>(mx.size())) &&
+              b->pipe_write(b, y->off, my.data(), static_cast<uint32_t>(my.size())), "writes");
+    for (uint32_t k = 0; k < 40; ++k) {
+        const bool same = rng() % 3 == 0;
+        S::SysBo* to = same ? x : rng() % 2 ? x : y;
+        S::SysBo* from = same ? x : to == x ? y : x;
+        std::vector<uint8_t>& mt = to == x ? mx : my;
+        std::vector<uint8_t>& mf = from == x ? mx : my;
+        const uint32_t n = 1 + static_cast<uint32_t>(rng() % std::min(mt.size(), mf.size()) / 2);
+        const uint32_t dof = static_cast<uint32_t>(rng() % (mt.size() - n + 1)), sof = static_cast<uint32_t>(rng() % (mf.size() - n + 1));
+        check(b->pipe_copy(b, to->off + dof, from->off + sof, n), "copy of %u bytes%s", n, same ? " within one BO" : "");
+        memmove(&mt[dof], &mf[sof], n);
+        if (rng() % 4 == 0) {
+            const uint32_t at = static_cast<uint32_t>(rng() % (mt.size() - 16));
+            uint8_t w[16];
+            for (uint8_t& v : w) v = static_cast<uint8_t>(rng());
+            check(b->pipe_write(b, to->off + at, w, 16), "write after a copy");
+            memcpy(&mt[at], w, 16);
+        }
+    }
+    b->hw_wait_idle(b);
+    check(S::bo_cpu_read(dd, *x) && S::bo_cpu_read(dd, *y) && memcmp(x->cpu, mx.data(), mx.size()) == 0 &&
+              memcmp(y->cpu, my.data(), my.size()) == 0, "BOs after copies and writes");
+    S::bo_give(dd, x), S::bo_give(dd, y);
+    test_blits(b, rng, scenes);
+    // Differences come from rounding where the D3D path computes the same values in another order (y flip, depth range,
+    // vertex order of split primitives): edge pixels and depth ties
+    const double rate = ds.pixels ? static_cast<double>(ds.differ) / ds.pixels : 0;
+    check(rate < 0.0002, "%u of %u pixels differ", ds.differ, ds.pixels);
+    printf("%-12s %u scenes (%u exact), %u draws, %u declined, %u clears, %u shaders decoded, %u of %u pixels differ (%u depth), "
+           "worst %u\n", "dx-draw", ds.scenes, ds.exact_scenes, ds.draws, ds.declined, ds.clears, dx.decoded, ds.differ, ds.pixels,
+           ds.zdiffer, ds.worst);
+    S::SvgaDev& d = S::dev(b);
+    S::gb_fini(d);
+    S::cb_fini(d);
+}
+
+// --- SM4 emitter against the decoder of the model: random vertex programs give the same outputs both ways ---
+
+namespace IP = gpu::shader::interp;
+
+struct RoundGen {
+    std::mt19937& rng;
+    SH::Module m;
+    static constexpr uint32_t kF = 6, kI = 6; // float temps 0..5, integer temps 6..11
+    uint32_t r(uint32_t n) { return static_cast<uint32_t>(rng() % n); }
+    uint8_t swz() { return SH::swz(static_cast<uint8_t>(r(4)), static_cast<uint8_t>(r(4)), static_cast<uint8_t>(r(4)), static_cast<uint8_t>(r(4))); }
+    uint8_t mask() { return static_cast<uint8_t>(1 + r(15)); }
+    SH::Src fsrc() {
+        SH::Src s;
+        switch (r(5)) {
+        case 0: s = SH::isrc(r(4), swz()); break;
+        case 1: s = SH::csrc(0, r(4), swz()); break;
+        case 2: s = SH::msrc(m.imm_f(frand(rng, -3, 3), frand(rng, -3, 3), static_cast<float>(r(5)), 0.5f), swz()); break;
+        default: s = SH::rsrc(r(kF), swz()); break;
+        }
+        if (r(4) == 0) s = SH::neg(s);
+        if (r(5) == 0) s = SH::abs(s);
+        return s;
+    }
+    SH::Src isrc() {
+        switch (r(4)) {
+        case 0: return SH::msrc(m.imm_u(rng(), r(40), static_cast<uint32_t>(-static_cast<int32_t>(r(9))), 0x80000000u), swz());
+        case 1: return SH::csrc(0, 4 + r(4), swz());
+        default: return SH::rsrc(kF + r(kI), swz());
+        }
+    }
+    // Bounded floats: no infinities, so no NaN either
+    void clamp(uint32_t t, uint8_t mk) {
+        const uint32_t lim = m.imm_f(1e4f, 1e4f, 1e4f, 1e4f);
+        m.emit(SH::Op::kMin, SH::rdst(t, mk), SH::rsrc(t), SH::msrc(lim));
+        m.emit(SH::Op::kMax, SH::rdst(t, mk), SH::rsrc(t), SH::neg(SH::msrc(lim)));
+    }
+    void inst() {
+        using O = SH::Op;
+        static constexpr O kFops[] = {O::kAdd, O::kMul, O::kMad, O::kMin, O::kMax, O::kFloor, O::kCeil, O::kFract, O::kTrunc,
+                                      O::kRound, O::kSign, O::kDp2, O::kDp3, O::kDp4, O::kMov, O::kDiv, O::kSqrt, O::kSel};
+        static constexpr O kIops[] = {O::kIAdd, O::kISub, O::kIMul, O::kINeg, O::kIAbs, O::kIMin, O::kIMax, O::kUMin, O::kUMax,
+                                      O::kIDiv, O::kUDiv, O::kIMod, O::kUMod, O::kShl, O::kIShr, O::kUShr, O::kAnd, O::kOr,
+                                      O::kXor, O::kNot, O::kILt, O::kIGe, O::kIEq, O::kINe, O::kULt, O::kUGe, O::kMov, O::kSel};
+        static constexpr O kCmp[] = {O::kSlt, O::kSle, O::kSeq, O::kSne, O::kSge, O::kSgt};
+        const uint8_t mk = mask();
+        switch (r(11)) {
+        case 0: case 1: case 2: case 3: { // float
+            const O op = kFops[r(std::size(kFops))];
+            const uint32_t t = r(kF);
+            if (op == O::kDiv) { // by |y| + 1
+                const uint32_t k = r(kF);
+                m.emit(O::kAdd, SH::rdst(k, mk), SH::abs(fsrc()), SH::msrc(m.imm_f(1, 1, 1, 1)));
+                m.emit(O::kDiv, SH::rdst(t, mk), fsrc(), SH::rsrc(k));
+            } else if (op == O::kSqrt) m.emit(op, SH::rdst(t, mk), SH::abs(fsrc()));
+            else if (op == O::kSel) m.emit(op, SH::rdst(t, mk), SH::rsrc(kF + r(kI), swz()), fsrc(), fsrc());
+            else {
+                const uint8_t ns = SH::op_info(op).srcs;
+                m.emit(op, SH::rdst(t, mk), fsrc(), ns > 1 ? fsrc() : SH::Src{}, ns > 2 ? fsrc() : SH::Src{});
+            }
+            clamp(t, mk);
+            break;
+        }
+        case 4: case 5: case 6: { // integer
+            const O op = kIops[r(std::size(kIops))];
+            if (op == O::kSel) m.emit(op, SH::rdst(kF + r(kI), mk), isrc(), isrc(), isrc());
+            else m.emit(op, SH::rdst(kF + r(kI), mk), isrc(), SH::op_info(op).srcs > 1 ? isrc() : SH::Src{});
+            break;
+        }
+        case 7: m.emit(kCmp[r(std::size(kCmp))], SH::rdst(kF + r(kI), mk), fsrc(), fsrc()); break;
+        case 8: { // conversions
+            const O op = r(4) == 0 ? O::kF2I : r(3) == 0 ? O::kF2U : r(2) ? O::kI2F : O::kU2F;
+            if (op == O::kF2I || op == O::kF2U) m.emit(op, SH::rdst(kF + r(kI), mk), fsrc());
+            else m.emit(op, SH::rdst(r(kF), mk), isrc()), void();
+            break;
+        }
+        case 9: { // a temp array of 4 at an index from an integer temp, at times beyond it: reads 0, writes dropped
+            const uint32_t k = kF + r(kI);
+            m.emit(O::kAnd, SH::rdst(k, 1), SH::rsrc(k, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_u(7, 7, 7, 7)));
+            if (r(2)) {
+                SH::Dst d = SH::rdst(kF + kI + (r(2) ? 0 : r(4)), mk);
+                d.rel = k, d.rel_comp = 0;
+                m.emit(O::kMov, d, fsrc());
+            } else {
+                SH::Src a = SH::rsrc(kF + kI, swz());
+                a.rel = k, a.rel_comp = 0;
+                m.emit(O::kMov, SH::rdst(r(kF), mk), a);
+            }
+            break;
+        }
+        default: { // a constant read at an index from an integer temp, in the buffer
+            const uint32_t k = kF + r(kI), t = r(kF);
+            m.emit(O::kAnd, SH::rdst(k, 1), SH::rsrc(k, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_u(3, 3, 3, 3)));
+            SH::Src s = SH::csrc(0, 0, swz());
+            s.rel = k, s.rel_comp = 0;
+            m.emit(O::kMov, SH::rdst(t, mk), s);
+            break;
+        }
+        }
+    }
+    // printable form of a failing program
+    void dump() {
+        for (const SH::Inst& i : m.code) {
+            printf("  %s.%x d%u:%u", SH::op_info(i.op).name, i.dst.mask, static_cast<uint32_t>(i.dst.file), i.dst.index);
+            for (uint32_t k = 0; k < SH::op_info(i.op).srcs; ++k)
+                printf(" %s%s%u:%u.%02x%s", i.src[k].neg ? "-" : "", i.src[k].abs ? "|" : "", static_cast<uint32_t>(i.src[k].file),
+                       i.src[k].index, i.src[k].swizzle, i.src[k].rel != SH::kNoRel ? "[rel]" : "");
+            printf("\n");
+        }
+    }
+    void block(uint32_t depth, uint32_t n) {
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t k = r(12);
+            if (depth < 2 && k == 0) { // if / else
+                m.emit(SH::Op::kIf, {}, SH::rsrc(kF + r(kI), SH::swz(0, 0, 0, 0)));
+                block(depth + 1, 1 + r(4));
+                if (r(2)) m.emit(SH::Op::kElse), block(depth + 1, 1 + r(4));
+                m.emit(SH::Op::kEndIf);
+            } else if (depth < 2 && k == 1) { // a counted loop with a conditional break or continue
+                const uint32_t c = m.temp();
+                m.emit(SH::Op::kMov, SH::rdst(c, 1), SH::msrc(m.imm_u(0, 0, 0, 0)));
+                m.emit(SH::Op::kLoop);
+                m.emit(SH::Op::kIAdd, SH::rdst(c, 1), SH::rsrc(c, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_u(1, 1, 1, 1)));
+                m.emit(SH::Op::kIGe, SH::rdst(c, 2), SH::rsrc(c, SH::swz(0, 0, 0, 0)), SH::msrc(m.imm_u(1 + r(4), 0, 0, 0)));
+                m.emit(SH::Op::kIf, {}, SH::rsrc(c, SH::swz(1, 1, 1, 1)));
+                m.emit(SH::Op::kBreak);
+                m.emit(SH::Op::kEndIf);
+                block(depth + 1, 1 + r(4));
+                if (r(3) == 0) {
+                    m.emit(SH::Op::kIf, {}, SH::rsrc(kF + r(kI), SH::swz(0, 0, 0, 0)));
+                    m.emit(SH::Op::kCont);
+                    m.emit(SH::Op::kEndIf);
+                    block(depth + 1, 1);
+                }
+                m.emit(SH::Op::kEndLoop);
+            } else inst();
+        }
+    }
+    bool build() {
+        m.stage = SH::Stage::kVertex;
+        for (uint8_t i = 0; i < 4; ++i) m.input(SH::Sem::kGeneric, i);
+        m.cbuf(0, 8);
+        m.temp(kF + kI + 4);
+        m.array(kF + kI, 4);
+        for (uint32_t t = 0; t < 4; ++t) m.emit(SH::Op::kMov, SH::rdst(kF + kI + t), SH::isrc(t, swz()));
+        for (uint32_t t = 0; t < kF; ++t) m.emit(SH::Op::kMov, SH::rdst(t), SH::isrc(t % 4));
+        for (uint32_t t = 0; t < kI; ++t) m.emit(SH::Op::kF2I, SH::rdst(kF + t), SH::isrc(t % 4, swz()));
+        block(0, 6 + r(20));
+        const uint32_t pos = m.output(SH::Sem::kPosition);
+        m.emit(SH::Op::kMov, SH::odst(pos), SH::rsrc(r(kF)));
+        for (uint8_t g = 0; g < 4; ++g) {
+            const uint32_t o = m.output(SH::Sem::kGeneric, static_cast<uint8_t>(g * 3 + r(3)));
+            m.emit(SH::Op::kMov, SH::odst(o), SH::rsrc(g < 2 ? r(kF) : kF + r(kI)));
+        }
+        return !m.failed();
+    }
+};
+
+void test_sm4_round(uint32_t seed, uint32_t count) {
+    g_where = "sm4-round";
+    std::mt19937 rng(seed * 31u + 17);
+    uint32_t ok = 0, emitted = 0, bad = 0;
+    for (uint32_t n = 0; n < count; ++n) {
+        RoundGen gen{rng, {}};
+        const char* err = nullptr;
+        if (!gen.build() || !SH::validate(gen.m, &err)) { check(false, "generated module: %s", err ? err : "?"); continue; }
+        S::Sm4Key key;
+        S::sm4_key_init(key);
+        key.sm41 = rng() % 2;
+        gpu::Vec<uint32_t> tok;
+        if (const char* e = S::sm4_emit(gen.m, key, tok)) { check(false, "emit: %s", e); continue; }
+        ++emitted;
+        SH::Module dm;
+        if (const char* e = svgaemu::sm4::decode(tok.data(), tok.size(), dm)) { check(false, "decode: %s", e); continue; }
+        // Inputs, the test's constants and the driver's (y and z as they are, no clip distances)
+        float in[4][4][4];
+        uint32_t cb[32];
+        for (auto& a : in) for (auto& b2 : a) for (float& v : b2) v = frand(rng, -4, 4);
+        for (uint32_t k = 0; k < 16; ++k) { const float f = frand(rng, -4, 4); memcpy(&cb[k], &f, 4); }
+        for (uint32_t k = 16; k < 32; ++k) cb[k] = rng() % 3 ? rng() % 64 : static_cast<uint32_t>(rng());
+        const float drv[12] = {1, 1, 0, 0};
+        auto run = [&](const SH::Module& mod, bool decoded, std::vector<uint32_t>& out, IP::Program*& prog) {
+            prog = IP::create(mod);
+            if (!prog) return false;
+            IP::Machine mc;
+            mc.bind(prog);
+            mc.set_cbuf(0, reinterpret_cast<const uint8_t*>(cb), sizeof(cb));
+            if (decoded) mc.set_cbuf(S::kSm4DriverCb, reinterpret_cast<const uint8_t*>(drv), sizeof(drv));
+            for (uint32_t i = 0; i < mod.inputs.size(); ++i) {
+                const uint32_t src = decoded ? mod.inputs[i].index : i; // the emitter's register is the input's index
+                for (uint32_t c = 0; c < 4; ++c)
+                    for (uint32_t l = 0; l < 4; ++l) mc.in(i)->v[c][l] = __builtin_bit_cast(uint32_t, in[src < 4 ? src : 0][c][l]);
+            }
+            mc.run(0xf, false);
+            out.assign(gen.m.outputs.size() * 16, 0);
+            for (uint32_t o = 0; o < gen.m.outputs.size(); ++o) {
+                const SH::Io& io = gen.m.outputs[o];
+                const uint32_t at = !decoded ? o : io.sem == SH::Sem::kPosition ? IP::find_output(prog, SH::Sem::kPosition, 0)
+                                                                                : IP::find_output(prog, SH::Sem::kGeneric, static_cast<uint8_t>(o));
+                if (at == ~0u) return false;
+                for (uint32_t c = 0; c < 4; ++c)
+                    for (uint32_t l = 0; l < 4; ++l) out[(o * 4 + c) * 4 + l] = mc.out(at)->v[c][l];
+            }
+            return true;
+        };
+        std::vector<uint32_t> a, b2;
+        IP::Program *pa = nullptr, *pb = nullptr;
+        const bool ra = run(gen.m, false, a, pa), rb = run(dm, true, b2, pb);
+        if (pa) IP::destroy(pa);
+        if (pb) IP::destroy(pb);
+        bool same = ra && rb;
+        for (size_t k = 0; same && k < a.size(); ++k)
+            same = a[k] == b2[k] || ((a[k] | b2[k]) == 0x80000000u && k < 16); // the position's z may lose a negative zero
+        if (same) ++ok;
+        else if (++bad <= 3) {
+            for (size_t k = 0; ra && rb && k < a.size(); ++k)
+                if (a[k] != b2[k]) {
+                    printf("sm4-round program %u: output %zu comp %zu lane %zu: IR %08x, SM4 %08x\n", n, k / 16, k / 4 % 4, k % 4, a[k], b2[k]);
+                    break;
+                }
+            if (getenv("SVGA_ROUND_DUMP")) gen.dump();
+        }
+    }
+    check(bad == 0 && emitted == count, "%u of %u programs differ, %u emitted", bad, count, emitted);
+    printf("%-12s %u random programs, %u the same\n", "sm4-round", count, ok);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -601,6 +1586,8 @@ int main(int argc, char** argv) {
     old.name = "svga-id-1", old.versions = 1;
     check(open(old) == nullptr, "a device without SVGA_ID_2 taken");
     test_3d(seed);
+    test_sm4_round(seed, ops);
+    test_draw(seed, ops / 4);
     printf("[svga] SUMMARY: %u checks, %u failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

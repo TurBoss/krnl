@@ -95,7 +95,8 @@ Done, host-tested, not verified on VMware:
 
 - **Probe:** a DX context needs `SVGA_CAP_GBOBJECTS`, `COMMAND_BUFFERS`, `DX`, `CAP2_REGISTER` and the `DXCONTEXT` devcap
   (vmwgfx_drv.c:1086). The driver reads `SVGA_REG_CAP2` and all devcaps through `SVGA_REG_DEV_CAP` at probe;
-  `hw_status` then shows ` cap2= dx=1 dx3d=` (objects set up). The objects wait for a first user of `gb_init`.
+  `hw_status` then shows ` cap2= dx=1 dx3d=` (objects set up). `gb_init` runs at probe on such a device and attaches
+  the pipe hooks; `hw_info` then reads "DX 3D".
 - **Command buffers:** with `SVGA_CAP_COMMAND_BUFFERS` every command goes through them, the FIFO ones too
   (vmwgfx_cmd.c `vmw_cmd_reserve`); without it (QEMU) the FIFO stays. A 64-byte `SVGACBHeader` in front of the
   commands in contiguous memory, started with `SVGA_REG_COMMAND_HIGH` then `COMMAND_LOW` (address | queue). Queue 0 is
@@ -141,15 +142,71 @@ Done, host-tested, not verified on VMware:
 - **Teardown:** BOs with their surfaces, views, the context, its tables, the object tables; queue 0 when command
   buffers go.
 
+- **Pipe** (`pipe.cc`): one DX context for all gpu-srv clients. Blend, depth/stencil, rasterizer and sampler states,
+  render target, depth and shader resource views, element layouts and shaders are defined once per description and
+  reused (found by a hash of the description, ids from pools that grow the context tables by doubling). Views and
+  bindings of a surface are dropped before it goes (as vmwgfx unbinds), cached views of an id would name a new surface
+  otherwise.
+  Small data (driver constants, translated indices and vertices, uniform blocks given by pointer) goes into a 1 MiB
+  ring BO in halves, one fence per half.
+- **Shaders** (`sm4.cc`): the shared IR (`gpu/core/shader/ir.h`) becomes SM4 tokens (VGPU10ShaderTokens.h layout,
+  written from Microsoft's D3D10/11 token documents): typeless registers, so the IR's temporaries map one to one and no
+  register allocation (`webs.h`) is needed. Driver constants in cb15: VS y sign, z scale and bias, the SV_VertexID bias
+  and the clip-plane masks; FS the FragCoord y scale and offset. The IR's ops without an SM4 one are lowered there
+  (`rcp` as `div`, `pow` as `log`/`mul`/`exp`, double ops by the IR's own lowering).
+- **`pipe_draw`:** GL's y-down viewport with ysign, D3D's `provokingVertexLast` from the flat convention, DX
+  topologies directly; quads, quad strips, polygons, line loops, byte indices and restart other than the all-ones index
+  of strips are translated into whole primitives in the ring, GL's provoking vertex first or last in each (GL 3.2
+  table 2.12). `pipe_draw_supported` declines only what D3D10 can't do: geometry and tessellation stages, streamout,
+  multiview, points larger than one pixel or sprites, polygon stipple, point polygon mode, different polygon modes
+  without culling, line mode on split primitives or with edge flags (D3D's wireframe draws every edge), depth bounds,
+  two-face stencil reference or masks. Samplers without mipmaps clamp the LOD to 0.25, which keeps level 0 and D3D's
+  choice of minification or magnification.
+- **`pipe_clear`:** `DX_CLEAR_RENDERTARGET_VIEW` / `DX_CLEAR_DEPTHSTENCIL_VIEW` per layer when unscissored and
+  unmasked, else a rectangle drawn by internal shaders (stencil replace, masks and scissor kept; integer targets get
+  their bits).
+- **`pipe_blit`:** same format, unscaled and unmirrored: `PRED_COPY_REGION`. Else a textured rectangle: linear filters
+  sample, nearest ones fetch the texel of each pixel centre computed in integers (exact at texel edges). Sources: 2D and
+  2D array surfaces; others return false. `pipe_copy`: `DX_BUFFER_COPY` between BOs, the CPU within one.
+
 The host test checks every command against the model, which walks the page tables through separately mapped pages
 (reversed and between inaccessible pages), keeps MOB records and the view table in guest memory, refuses commands in the
 wrong buffer or order, holds three buffers before it answers `QUEUE_FULL`, reads buffers only when the driver yields,
 checks that a queued buffer stays unchanged, runs the FIFO commands found in buffers through the 2D model, halts the
 context at a refused command until it is preempted and started again.
 
+The DX part of the model (`test/emu_dx.h`) keeps the object tables, decodes every shader at `BIND_SHADER` with its own
+SM4 decoder (`test/sm4_decode.h`, written from the token documents, translating back to the IR), and runs draws on the
+shared software pipe (`gpu::sw::sw_pipe_draw`) over copies of its surfaces, D3D's viewport and conventions converted
+back. `svga_test.cc` draws random scenes (targets of several formats, depth/stencil, mipmapped 2D textures by every
+texture op, 2D array, cube, 3D and shadow textures on a second unit, swizzles, random states, primitives, indices,
+restart, instances, clears) through the driver and the model and the same scenes straight on the software pipe;
+random blits and copies the same way; and random vertex programs through emitter, decoder and interpreter.
+`test/run_sm4.sh` tests the decoder alone (1129 checks, 12000 fuzzed streams).
+`run_svga.sh 3000 5`: 750 scenes, 1753 draws, all 3.2 M pixels the same; 750 blits, none differ; 3000 programs the
+same. Depth compares allow a few steps of 24-bit z and 4e-6 of float z (other order of operations); blits one pixel in
+100000 (the reference rounds pixel centres in doubles).
+
+UNVERIFIED (only the model answers them):
+
+- SV_VertexID without BaseVertexLocation and StartVertexLocation; SV_Position.w as the clip w;
+- clip distances numbered by register rank; GL_CLAMP taken as clamp to edge; texel buffer offsets;
+- layered clears and layered targets on the draw path (declined); translated draws over 512 KiB (declined);
+- no eviction of state objects or shaders from the context tables;
+- USCALED/SSCALED and three-component vertex formats; integer clears through float values;
+- that the device rasterizes lines like GL, as the model does;
+- the LOD clamp for samplers without mipmaps (the model emulates D3D's threshold at 0);
+- the decoder's own list: resinfo past the last level, rcp of 0, the sample_b clamp, integer neg as two's complement,
+  movc modifiers, ld on a comparison sampler, separate comparison and default samplers.
+
+The shared software pipe takes the provoking vertex of the second triangle of quads and quad strips with the first
+vertex convention from v1 / v2, GL 3.2 table 2.12 says v0 / v(2i+2): the test clears the flat-first flag for those.
+
+Not supported by the decoder yet (the emitter does not produce them): umul/umad, imul high, immediate constant buffers,
+`dcl_index_range`, relatively indexed inputs.
+
 Next:
 
-1. The remaining view, state object and shader tables; `DX_DEFINE_SHADER` with SM4 tokens (`svga3d_shaderdefs.h`)
-   generated from the shared IR in `gpu/core/shader`; input layouts, vertex and index buffers; `pipe_draw`, then
-   `pipe_clear` and `pipe_blit`; fixed function through libGL's generated shaders.
-2. The model grows with each command; then the shared `fixed_driver.h` rig and the programmable pipe tests.
+1. Multisampling, cube and 3D blit sources, geometry shaders and streamout (SM4 has them), state object eviction.
+2. The shared `fixed_driver.h` rig does not apply: the driver has no fixed-function hooks, libGL's generated shaders
+   take that path.

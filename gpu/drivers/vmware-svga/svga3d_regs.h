@@ -45,7 +45,21 @@ enum Cmd3d : uint32_t {
     kCmdDxClearRenderTargetView = 1176, kCmdDxDefineRenderTargetView = 1187, kCmdDxDestroyRenderTargetView = 1188,
     kCmdDxSetCotable = 1207, kCmdDxReadbackCotable = 1208, kCmdDefineGbScreentarget = 1124,
     kCmdDestroyGbScreentarget = 1125, kCmdBindGbScreentarget = 1126, kCmdUpdateGbScreentarget = 1127,
+    kCmdDxSetSingleConstantBuffer = 1148, kCmdDxSetShaderResources = 1149, kCmdDxSetShader = 1150,
+    kCmdDxSetSamplers = 1151, kCmdDxDraw = 1152, kCmdDxDrawIndexed = 1153, kCmdDxDrawInstanced = 1154,
+    kCmdDxDrawIndexedInstanced = 1155, kCmdDxSetInputLayout = 1157, kCmdDxSetVertexBuffers = 1158,
+    kCmdDxSetIndexBuffer = 1159, kCmdDxSetTopology = 1160, kCmdDxSetBlendState = 1162, kCmdDxSetDepthStencilState = 1163,
+    kCmdDxSetRasterizerState = 1164, kCmdDxSetScissorRects = 1175, kCmdDxClearDepthStencilView = 1177,
+    kCmdDxPredCopyRegion = 1178, kCmdDxDefineSrView = 1185, kCmdDxDestroySrView = 1186, kCmdDxDefineDsView = 1189,
+    kCmdDxDestroyDsView = 1190, kCmdDxDefineElementLayout = 1191, kCmdDxDestroyElementLayout = 1192,
+    kCmdDxDefineBlendState = 1193, kCmdDxDestroyBlendState = 1194, kCmdDxDefineDepthStencilState = 1195,
+    kCmdDxDestroyDepthStencilState = 1196, kCmdDxDefineRasterizerState = 1197, kCmdDxDestroyRasterizerState = 1198,
+    kCmdDxDefineSamplerState = 1199, kCmdDxDestroySamplerState = 1200, kCmdDxDefineShader = 1201,
+    kCmdDxDestroyShader = 1202, kCmdDxBindShader = 1203, kCmdDxBufferCopy = 1209,
 };
+// T:1240-1247 shader types; T:1145-1157 primitives
+constexpr uint32_t kShaderVs = 1, kShaderPs = 2;
+constexpr uint32_t kPrimTriList = 1, kPrimPointList = 2, kPrimLineList = 3, kPrimLineStrip = 4, kPrimTriStrip = 5;
 constexpr uint32_t kStFlagPrimary = 1u << 0; // C:983
 
 // T:1471-1489 object tables, with their record sizes (C:938-997, D:132-136)
@@ -74,7 +88,7 @@ constexpr uint32_t kSurfCubemap = 1u << 0, kSurfHintTexture = 1u << 5, kSurfHint
                    kSurfBindShaderResource = 1u << 23, kSurfBindRenderTarget = 1u << 24, kSurfBindDepthStencil = 1u << 25,
                    kSurfBindStreamOutput = 1u << 26;
 // T:42-50 resource dimensions
-constexpr uint32_t kResBuffer = 1, kResTexture2d = 3;
+constexpr uint32_t kResBuffer = 1, kResTexture1d = 2, kResTexture2d = 3, kResTexture3d = 4, kResTextureCube = 5;
 
 constexpr uint32_t kInvalidId = 0xffffffffu; // SVGA3D_INVALID_ID
 

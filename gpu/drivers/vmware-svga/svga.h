@@ -96,6 +96,7 @@ struct Gb {
     Mob otable[kOtCount];
     uint32_t ot_entries[kOtCount] = {};
     IdPool mobs, surfaces, dx_contexts, rt_views;
+    struct Px* px = nullptr; // the pipe's objects (pipe.cc)
     gpu::Vec<SysBo*> bos; // by offset
     uint64_t sys_base = 0, sys_end = 0;
     bool st_on = false;     // screen target 0 shows a surface, the frame buffer in BAR 1 is hidden
@@ -166,6 +167,15 @@ template <class... W> bool put3d(SvgaDev& d, bool dx, uint32_t id, W... body) {
     return true;
 }
 
+inline bool put3dv(SvgaDev& d, bool dx, uint32_t id, const uint32_t* body, uint32_t n) {
+    uint32_t* w = cmd_space(d, dx, 2u + n);
+    if (!w) return false;
+    w[0] = abi::cpu_to_le32(id), w[1] = abi::cpu_to_le32(n * 4u);
+    for (uint32_t i = 0; i < n; ++i) w[2 + i] = abi::cpu_to_le32(body[i]);
+    return true;
+}
+
+bool cotable_grow(SvgaDev& d, uint32_t type, uint32_t bytes);
 bool gb_probe(SvgaDev& d);
 bool gb_init(SvgaDev& d);
 void gb_fini(SvgaDev& d);
@@ -197,6 +207,11 @@ uint32_t fmt_block(uint32_t fmt, uint32_t& bw, uint32_t& bh); // bytes of a bloc
 // Display of surfaces through screen target 0 (display.cc)
 ResDesc color_desc(const SvgaDev& d, abi::PipeFmt fmt, uint32_t w, uint32_t h);
 void display_hooks(FbDev& b);
+
+// The programmable pipe (pipe.cc)
+void pipe_hooks(FbDev& b);
+void pipe_fini(SvgaDev& d);
+void pipe_drop_sid(SvgaDev& d, uint32_t sid); // views of a surface that goes
 void display_legacy(SvgaDev& d); // back to the frame buffer in BAR 1
 uint32_t rt_view_create(SvgaDev& d, const Res& s);
 void rt_view_destroy(SvgaDev& d, uint32_t view);

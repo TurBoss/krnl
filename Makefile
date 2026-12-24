@@ -3014,7 +3014,7 @@ $(USER_DIR)/fb_probe.o: private USER_CXXFLAGS += '-DFB_PLATFORM_DRIVERS(X)=$(for
 	'-DFB_PLATFORM_RENDER(X)=$(foreach d,$(FB_PLATFORM_$(ARCH)),$(FB_RENDER_$(d)))'
 $(USER_DIR)/fb_probe.o: Makefile
 
-VMWARE_SVGA_OBJS := $(patsubst %,$(USER_DIR)/fb_vmware_svga_%.o,driver gb cmdbuf mem display)
+VMWARE_SVGA_OBJS := $(patsubst %,$(USER_DIR)/fb_vmware_svga_%.o,driver gb cmdbuf mem display sm4 pipe)
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \

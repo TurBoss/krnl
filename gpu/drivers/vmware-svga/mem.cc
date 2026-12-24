@@ -51,6 +51,7 @@ bool mob_over(SvgaDev& d, const uint64_t* bus, uint32_t count, uint32_t page, ui
 }
 
 void res_destroy(SvgaDev& d, Res* r) {
+    pipe_drop_sid(d, r->sid);
     (void)put3d(d, false, kCmdBindGbSurface, r->sid, kInvalidId);
     (void)put3d(d, false, kCmdDestroyGbSurface, r->sid);
     d.gb.surfaces.give(r->sid);

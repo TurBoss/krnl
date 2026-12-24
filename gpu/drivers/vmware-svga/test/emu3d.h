@@ -41,6 +41,8 @@ struct Gb3d {
     struct Pending { uint64_t pa; uint32_t queue; uint64_t id, sum; };
     std::vector<Pending> pending;
     std::function<uint32_t(const uint32_t*, uint32_t)> legacy; // FIFO commands in a buffer: words taken, 0 refused
+    struct Context;
+    std::function<bool(uint32_t, const uint32_t*, uint32_t, Context*)> dx; // the DX pipeline (emu_dx.h)
 
     struct Table { uint64_t root = 0; uint32_t bytes = 0, depth = kInvalid; };
     Table ot[6];
@@ -60,7 +62,7 @@ struct Gb3d {
         }
     };
     std::map<uint32_t, Surface> surfaces;
-    struct View { uint32_t sid, fmt; };
+    struct View { uint32_t sid, fmt, dim = 3, level = 0, layer = 0; };
     struct Context { uint32_t mob = kInvalid, cot_mob[12], cot_bytes[12] = {}; std::map<uint32_t, View> rt; };
     std::map<uint32_t, Context> contexts;
     // Screen targets (C:1416-1446): what target 0 shows after its last update, as 32-bit pixels
@@ -81,6 +83,12 @@ struct Gb3d {
         devcaps[77] = c.max_contexts;
         devcaps[78] = c.max_surfaces;
         devcaps[95] = 1;                   // V:171 DXCONTEXT
+        for (uint32_t f = 1; f <= 151; ++f) { // V:180-356 DXFMT: what the model knows the size of
+            const uint32_t i = f <= 144 ? f + 99 : f >= 147 ? f + 105 : 0, bw = cpp_of(f) ? block_of(f) : 0;
+            if (!i || !bw) continue;
+            const bool depth = f == 61 || f == 76 || f == 80 || f == 134;
+            devcaps[i] = 1 | 2 | (depth ? 8u : bw == 1 && f != 37 ? 4u : 0u);
+        }
     }
     void fail(const char* what, uint64_t v = 0) {
         char b[160];
@@ -217,6 +225,10 @@ struct Gb3d {
                 return f.bytes;
             }
         return 0;
+    }
+    static uint32_t block_of(uint32_t fmt) {
+        uint32_t bw = 0, bh = 0;
+        return cpp_of(fmt, &bw, &bh) ? bw : 0;
     }
     static uint8_t unorm8(float f) { return static_cast<uint8_t>(std::lround(std::fmin(std::fmax(f, 0.0f), 1.0f) * 255.0f)); }
     static uint32_t unorm(float f, uint32_t bits) {
@@ -463,7 +475,7 @@ struct Gb3d {
                 for (uint32_t v = 0; v + 1 <= b[3] / 32; ++v) {
                     uint8_t e[32];
                     if (!mob_rw(b[1], v * 32, e, 32, false)) return false;
-                    if (rd32(e) != kInvalid) c.rt[v] = View{rd32(e), rd32(e + 4)};
+                    if (rd32(e) != kInvalid) c.rt[v] = View{rd32(e), rd32(e + 4), rd32(e + 8), rd32(e + 12), rd32(e + 16)};
                 }
             }
             return true;
@@ -476,7 +488,9 @@ struct Gb3d {
                 for (uint32_t v = 0; v < c.cot_bytes[0] / 32; ++v) {
                     uint32_t e[8] = {kInvalid, 0, 0, 0, 0, 0, 0, 0};
                     auto it = c.rt.find(v);
-                    if (it != c.rt.end()) e[0] = it->second.sid, e[1] = it->second.fmt, e[2] = 3, e[5] = 1;
+                    if (it != c.rt.end())
+                        e[0] = it->second.sid, e[1] = it->second.fmt, e[2] = it->second.dim, e[3] = it->second.level,
+                        e[4] = it->second.layer, e[5] = 1;
                     if (!mob_rw(c.cot_mob[0], v * 32, reinterpret_cast<uint8_t*>(e), 32, true)) return false;
                 }
             return true;
@@ -485,8 +499,12 @@ struct Gb3d {
             if (!ctx || !want(n, 7, id)) return fail("view outside a DX buffer", id), false;
             if (uint64_t{b[0]} * 32 + 32 > ctx->cot_bytes[0]) return fail("view beyond its table", b[0]), false;
             if (ctx->rt.count(b[0]) || !surfaces.count(b[1])) return fail("view to define", b[0]), false;
-            if (b[2] != surfaces[b[1]].fmt || b[3] != 3 || b[4] || b[5] || b[6] != 1) return fail("view description", b[0]), false;
-            ctx->rt[b[0]] = View{b[1], b[2]};
+            const Surface& vs = surfaces[b[1]];
+            const bool vol = b[3] == 4;
+            if (b[2] != vs.fmt || (b[3] != 3 && b[3] != 4) || b[4] >= vs.levels || b[6] != 1 ||
+                (vol ? b[5] >= vs.ld(b[4]) : b[5] >= vs.layers))
+                return fail("view description", b[0]), false;
+            ctx->rt[b[0]] = View{b[1], b[2], b[3], b[4], b[5]};
             return true;
         }
         case 1188: // DX_DESTROY_RENDERTARGET_VIEW
@@ -494,6 +512,7 @@ struct Gb3d {
             return true;
         case 1176: { // DX_CLEAR_RENDERTARGET_VIEW {view, rgba float} D:566-569
             if (!ctx || !want(n, 5, id) || !ctx->rt.count(b[0])) return fail("view to clear", b[0]), false;
+            if (dx) return ++clears, dx(id, b, n, ctx); // every format and image of the view
             const View v = ctx->rt[b[0]];
             if (!surfaces.count(v.sid)) return fail("view of a destroyed surface", v.sid), false;
             Surface& s = surfaces[v.sid];
@@ -506,6 +525,7 @@ struct Gb3d {
             return true;
         }
         default:
+            if (dx) return dx(id, b, n, ctx);
             fail("unknown command", id);
             return false;
         }
