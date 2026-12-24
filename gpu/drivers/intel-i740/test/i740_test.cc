@@ -34,7 +34,8 @@ struct Entry {
 };
 std::vector<Entry> g_gtt(kAperBytes / fb::i740::kPage);
 uint64_t g_binds = 0, g_unbinds = 0;
-bool g_no_gart = false;
+bool g_no_gart = false, g_no_pages = false;
+uint64_t g_closes = 0;
 
 uint8_t* agp_host(uint64_t bus, uint32_t n) {
     const uint64_t page = fb::i740::kPage;
@@ -56,6 +57,7 @@ void w32(uintptr_t, uintptr_t off, uint32_t v) { g_emu.write32(static_cast<uint3
 uint8_t r8(uintptr_t, uintptr_t off) { return g_emu.read8(static_cast<uint32_t>(off)); }
 void w8(uintptr_t, uintptr_t off, uint8_t v) { g_emu.write8(static_cast<uint32_t>(off), v); }
 uint8_t* sys_pages(abi::IoRing*, uint32_t pages, uint64_t* bus, uint32_t& handle) {
+    if (g_no_pages) return nullptr;
     HostPages& h = g_host[handle = ++g_handles];
     h.mem.reset(new uint8_t[size_t{pages} * kPage]()), h.pages = pages;
     for (uint32_t i = 0; i < pages; ++i) bus[i] = 0x40000000u + uint64_t{handle} * 0x1000000u + uint64_t{pages - 1 - i} * kPage; // not in order
@@ -69,6 +71,10 @@ bool gart_open(abi::IoRing*, uint32_t, agp::AgpBridge& b) {
     if (g_no_gart) return false;
     b = {}, b.present = b.on = true, b.aper_pa = kAperBus, b.aper_size = kAperBytes;
     return true;
+}
+void gart_close(abi::IoRing*, agp::AgpBridge& b) {
+    if (b.on) ++g_closes;
+    b.on = false;
 }
 // As the kernel's op: free pages of the aperture, pages of a block the caller holds
 bool gart_bind(abi::IoRing*, const agp::AgpBridge&, uint32_t page, uint32_t shm, uint32_t n) {
@@ -378,6 +384,12 @@ void test_gart() {
     open_card(8, 0, true);
     check(!I::init_3d(&g_i740) && !card()->draw_tris && !card()->hw_sys_take, "%s: no 3D without a GART", g_where.c_str());
     g_no_gart = false;
+    g_no_pages = true;
+    open_card(8, 0, true);
+    const uint64_t closes = g_closes;
+    check(!I::init_3d(&g_i740) && !card()->draw_tris && !g_i740.agp_on && !g_i740.agp.on && g_closes == closes + 1,
+          "%s: no command pages, the GART goes off again", g_where.c_str());
+    g_no_pages = false;
     open_card(8, 0, true);
     fb::FbDev& b = *card();
     check(I::init_3d(&g_i740) && b.draw_tris && b.pipe_tex_sys && b.sys_limit == kAperBytes, "%s: 3D hooks", g_where.c_str());

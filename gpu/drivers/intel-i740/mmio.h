@@ -52,6 +52,9 @@ inline void sys_free(abi::IoRing* ring, uint32_t handle) {
 
 // The kernel's GART of the host bridge for this card (bdf), AGP on; the kernel picks the chipset
 inline bool gart_open(abi::IoRing* ring, uint32_t bdf, agp::AgpBridge& b) { return ring && agp::enable(*ring, &b, bdf); }
+inline void gart_close(abi::IoRing* ring, agp::AgpBridge& b) {
+    if (ring) agp::disable(*ring, &b);
+}
 // Aperture pages from `page` to the pages of shared memory shm (pinned by sys_pages)
 inline bool gart_bind(abi::IoRing* ring, const agp::AgpBridge& b, uint32_t page, uint32_t shm, uint32_t n) {
     return ring && agp::bind(*ring, &b, page, shm, 0, n);

@@ -692,12 +692,12 @@ bool init_3d(I740Dev* d) {
     if (!gart_open(d->ring, d->bdf, d->agp)) return false;
     d->aper_bus = d->agp.aper_pa;
     g_gart.reset();
-    if (!g_gart.init(kSysOff, d->agp.aper_size)) return false;
+    if (!g_gart.init(kSysOff, d->agp.aper_size)) return gart_close(d->ring, d->agp), false;
     d->agp_on = true;
     FbDev& b = d->base;
     b.sys_limit = d->agp.aper_size;
     uint8_t* cpu = nullptr;
-    if (!sys_take(&b, kCmdBytes, d->cmd_off, cpu)) return d->agp_on = false, false;
+    if (!sys_take(&b, kCmdBytes, d->cmd_off, cpu)) return d->agp_on = false, b.sys_limit = 0, gart_close(d->ring, d->agp), false;
     d->cmd = cpu;
     init_pipe(d);
     return true;

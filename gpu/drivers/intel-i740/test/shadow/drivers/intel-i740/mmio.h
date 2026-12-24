@@ -18,6 +18,7 @@ void w32(uintptr_t mmio, uintptr_t off, uint32_t v);
 uint8_t* sys_pages(abi::IoRing* ring, uint32_t pages, uint64_t* bus, uint32_t& handle);
 void sys_free(abi::IoRing* ring, uint32_t handle);
 bool gart_open(abi::IoRing* ring, uint32_t bdf, agp::AgpBridge& b);
+void gart_close(abi::IoRing* ring, agp::AgpBridge& b);
 bool gart_bind(abi::IoRing* ring, const agp::AgpBridge& b, uint32_t page, uint32_t shm, uint32_t n);
 void gart_unbind(abi::IoRing* ring, const agp::AgpBridge& b, uint32_t page, uint32_t n);
 
