@@ -210,7 +210,9 @@ flushed, up to 60 times a second, with the guest's cursor. Keys and the mouse co
 distance that the pointer of the host has moved, so the two pointers are at different places. Closing the window ends the
 guest. `--screen none` leaves the devices out.
 
-krnl as a guest uses the card by `gpu/drivers/virtio-gpu/scanout_2d.cc`. A Linux guest has not been tried.
+krnl as a guest uses the card by `gpu/drivers/virtio-gpu/scanout_2d.cc`. Linux 7.3 uses it by `virtio_gpu` with the console of
+its frame buffer, and the input device by `virtio_input` (`tests/vrtl/linux-x86_64.config` has them; `input` of
+`tests/vrtl/init.c` prints the events). The card has no EDID.
 
 ## Sound
 

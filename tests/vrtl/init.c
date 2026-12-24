@@ -1,4 +1,4 @@
-// First program of the Linux guests: echoes lines typed on the console, "disk" tests the first disk, "net PORT" the network, "serve PORT" connections to the guest, "share TYPE NAME" files of the host, "clear" discards and zeroes on the second disk, "cpus" all CPUs, "reset" ends it
+// First program of the Linux guests: echoes lines typed on the console, "disk" tests the first disk, "net PORT" the network, "serve PORT" connections to the guest, "share TYPE NAME" files of the host, "clear" discards and zeroes on the second disk, "cpus" all CPUs, "reset" ends it, "input" shows what the input devices send
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -7,6 +7,8 @@
 #include <string.h>
 #include <linux/fs.h>
 #include <linux/in.h>
+#include <linux/input.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <stdlib.h>
@@ -280,6 +282,29 @@ static const char *cpus(void) {
     return bad ? "wrong" : "OK";
 }
 
+// "input": the events of all input devices, until none has come for three seconds
+static const char *input(void) {
+    struct pollfd fds[8];
+    char name[32];
+    int n = 0, count = 0;
+    for (; n < (int)(sizeof(fds) / sizeof(fds[0])); ++n) {
+        snprintf(name, sizeof(name), "/dev/input/event%d", n);
+        if ((fds[n].fd = open(name, O_RDONLY)) < 0) break;
+        fds[n].events = POLLIN;
+    }
+    if (!n) return "no device";
+    printf("init: %d input devices\n", n);
+    while (poll(fds, n, 3000) > 0)
+        for (int i = 0; i < n; ++i) {
+            struct input_event e;
+            if (!(fds[i].revents & POLLIN) || read(fds[i].fd, &e, sizeof(e)) != sizeof(e)) continue;
+            printf("init: event%d type %u code %u value %d\n", i, e.type, e.code, e.value);
+            ++count;
+        }
+    for (int i = 0; i < n; ++i) close(fds[i].fd);
+    return count ? "OK" : "nothing came";
+}
+
 int main(void) {
     mount("dev", "/dev", "devtmpfs", 0, 0);
     struct utsname u;
@@ -313,6 +338,7 @@ int main(void) {
             *name = 0;
             printf("init: share %s\n", share(line + 6, name + 1));
         } else if (!strcmp(line, "clear")) printf("init: clear %s\n", clear());
+        else if (!strcmp(line, "input")) printf("init: input %s\n", input());
         else if (!strcmp(line, "cpus")) printf("init: cpus %s\n", cpus());
         else printf("init: echo %s\n", line);
     }
