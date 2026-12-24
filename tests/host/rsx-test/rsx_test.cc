@@ -1,5 +1,5 @@
 // PS3 RSX channel on simulated dma_control, reports and ring memory: push words, the wrap jump to the ring's IO address,
-// fences on the reference and the M2MF notifier, copy limits
+// fences on the reference and the M2MF notifier, copy limits, the register recovery
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -119,6 +119,38 @@ void test_copy() {
     expect("past memory refused", m2mf_copy(s.d, fb::Area{(64u << 20) - 4096, 4096, 0, 0}, src, 1024, 2, 4), 0);
 }
 
+void test_regs() {
+    Sim s;
+    std::vector<uint8_t> gr(0x1000), fifo(0x2000), bus(0x1000);
+    s.d.regs[kRegsPgraph] = gr.data(), s.d.regs[kRegsPfifo] = fifo.data(), s.d.regs[kRegsPbus] = bus.data();
+    s.d.hw_channel = 3;
+    s.d.intr_en[kRegsPgraph] = 0xffffffff, s.d.intr_en[kRegsPfifo] = 0x017d1111, s.d.intr_en[kRegsPbus] = 0xfffbffef;
+    regs_chan_enable(s.d);
+    expect("DMA mode bit of our channel", rd_be32(fifo.data(), kPfifoDmaMode), 1u << 3);
+    wr_be32(fifo.data(), kPfifoCache1Push0, 1), wr_be32(fifo.data(), kPfifoCache1Pull0, 1);
+    expect("running FIFO needs no continue", fifo_unstall(s.d), 0);
+
+    // a dead channel's methods left in CACHE1 are skipped, a latched IOIF error stays masked
+    s.d.dead = true;
+    wr_be32(fifo.data(), kPfifoCache1Push1, 5);
+    wr_be32(fifo.data(), kPfifoCache1Put, 0x40), wr_be32(fifo.data(), kPfifoCache1Get, 0x10);
+    wr_be32(bus.data(), kPbusIntr, 0x40);
+    regs_recover(s.d);
+    expect("CACHE1 GET = PUT", rd_be32(fifo.data(), kPfifoCache1Get), 0x40);
+    expect("puller on", rd_be32(fifo.data(), kPfifoCache1Pull0), 1);
+    expect("PGRAPH FIFO access", rd_be32(gr.data(), kPgraphFifo) & 1, 1);
+    expect("PGRAPH enables", rd_be32(gr.data(), 0x013c), 0xffffffff);
+    expect("PFIFO enables", rd_be32(fifo.data(), 0x0140), 0x017d1111);
+    expect("PBUS enables without the stuck bit", rd_be32(bus.data(), 0x0140), 0xfffbffef & ~0x40u);
+
+    // our live channel's methods stay
+    s.d.dead = false;
+    wr_be32(fifo.data(), kPfifoCache1Push1, 3);
+    wr_be32(fifo.data(), kPfifoCache1Put, 0x80), wr_be32(fifo.data(), kPfifoCache1Get, 0x40);
+    regs_recover(s.d);
+    expect("live channel keeps CACHE1", rd_be32(fifo.data(), kPfifoCache1Get), 0x40);
+}
+
 } // namespace
 
 int main() {
@@ -126,6 +158,7 @@ int main() {
     test_wrap();
     test_fence();
     test_copy();
+    test_regs();
     std::printf("%s: %u checks, %u failed\n", g_failed ? "FAIL" : "PASS", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

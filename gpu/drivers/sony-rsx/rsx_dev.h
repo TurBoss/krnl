@@ -14,7 +14,11 @@ namespace fb::rsx {
 constexpr uint32_t kCursorDim = 64;
 
 // Regions of the HAL's platform device, kDevMapPlatform aux[2]
-enum Region : uint32_t { kRegionDriverInfo = 1, kRegionDmaControl = 2, kRegionReports = 3, kRegionXdr = 4 };
+enum Region : uint32_t {
+    kRegionDriverInfo = 1, kRegionDmaControl = 2, kRegionReports = 3, kRegionXdr = 4,
+    kRegionPgraph = 5, kRegionPfifo = 6, kRegionPbus = 7, // register pages, when LV1 maps them
+};
+enum Regs : uint32_t { kRegsPgraph, kRegsPfifo, kRegsPbus, kRegsCount };
 
 struct RsxDev {
     FbDev base{};
@@ -49,6 +53,13 @@ struct RsxDev {
     uint32_t fence_seq = 0, fence_done = 0;
     uint32_t notify_seq[8]{}; // fence each reports notifier was armed for
     uint64_t kicks = 0, words = 0, copies = 0, lockups = 0;
+    // GPU errors: this context's PFIFO channel, the recovery rate limit
+    uint32_t hw_channel = 0;
+    uint64_t err_window_us = 0;
+    uint32_t err_count = 0;
+    uint64_t resets = 0;
+    volatile uint8_t* regs[kRegsCount]{};
+    uint32_t intr_en[kRegsCount]{};
 };
 
 inline RsxDev* dev_of(FbDev* self) { return reinterpret_cast<RsxDev*>(self); }

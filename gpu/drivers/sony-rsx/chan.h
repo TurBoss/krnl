@@ -15,7 +15,7 @@ namespace fb::rsx {
 constexpr uint32_t kFifoPut = 0x40, kFifoGet = 0x44, kFifoRef = 0x48;
 constexpr uint32_t kHandleDmaVram = 0xfeed0000, kHandleDmaXdr = 0xfeed0001, kHandleSwDriver = 0xcafebabe;
 constexpr uint32_t kHandleM2mf = 0x3137c0de;
-constexpr uint32_t kAttrFifoSetup = 0x001;
+constexpr uint32_t kAttrFifoSetup = 0x001, kAttrFifoContinue = 0x003, kAttrGraphResume = 0x201;
 constexpr uint32_t kRingBytes = 64u << 10;
 constexpr uint32_t kFifoAddrLimit = 0x20000000; // jump and call offsets have 29 bits
 
@@ -56,6 +56,82 @@ inline void lockup(RsxDev* d, const char* where) {
 }
 inline uint64_t vram_usable(const RsxDev* d) { return d->base.vram_bytes; }
 
+// GPU register pages (ps3rsx_error.c:114-137): device id order of the HAL's regions 5-7, interrupt enable register and
+// LV1's boot value of it
+constexpr uint32_t kPgraphIntr = 0x0100, kPgraphIntrError = 0x00100000, kPgraphFifo = 0x0720;
+constexpr uint32_t kPfifoDmaMode = 0x0504, kPfifoCache1Push0 = 0x1200, kPfifoCache1Push1 = 0x1204, kPfifoCache1Put = 0x1210;
+constexpr uint32_t kPfifoCache1Pull0 = 0x1250, kPfifoCache1Get = 0x1270, kPbusIntr = 0x0100;
+constexpr uint32_t kTrapDrainMax = 4096, kFifoContinueMax = 256;
+struct RegsDesc {
+    uint32_t region, intr_en, boot;
+};
+constexpr RegsDesc kRegsDesc[kRegsCount] = {
+    {kRegionPgraph, 0x013c, 0xffffffff}, {kRegionPfifo, 0x0140, 0x017d1111}, {kRegionPbus, 0x0140, 0xfffbffef}};
+
+// Every LV1 error report clears the interrupt enables and only LV1's boot init sets them (ps3rsx_regs_init)
+inline void regs_init(RsxDev& d) {
+    for (uint32_t i = 0; i < kRegsCount; ++i) {
+        d.regs[i] = map_region(d, static_cast<Region>(kRegsDesc[i].region), kRegsDesc[i].intr_en + 4);
+        if (!d.regs[i]) {
+            for (auto& r : d.regs) r = nullptr;
+            return;
+        }
+        const uint32_t en = rd_be32(d.regs[i], kRegsDesc[i].intr_en);
+        d.intr_en[i] = en ? en : kRegsDesc[i].boot; // zero after an error under an earlier instance
+    }
+}
+
+// LV1 clears a faulting channel's DMA mode bit and does not set it again when the number is reused
+inline void regs_chan_enable(RsxDev& d) {
+    volatile uint8_t* fifo = d.regs[kRegsPfifo];
+    if (fifo && d.hw_channel < 32) wr_be32(fifo, kPfifoDmaMode, rd_be32(fifo, kPfifoDmaMode) | 1u << d.hw_channel);
+}
+
+// A paused FIFO has CACHE1 PUSH0 or PULL0 bit 0 clear, which a continue sets; true if it was stopped (ps3rsx_fifo_unstall)
+inline bool fifo_unstall(RsxDev& d) {
+    volatile uint8_t* fifo = d.regs[kRegsPfifo];
+    if (!fifo) return false;
+    uint32_t n = 0;
+    for (; n < kFifoContinueMax && !(rd_be32(fifo, kPfifoCache1Push0) & rd_be32(fifo, kPfifoCache1Pull0) & 1); ++n)
+        (void)attribute(d, kAttrFifoContinue, 0, 0);
+    return n != 0;
+}
+
+// Trapped methods dropped, PGRAPH's FIFO access back, a dead channel's methods out of CACHE1, the latched IOIF error
+// acknowledged, the interrupt enables restored (ps3rsx_regs_recover)
+inline void regs_recover(RsxDev& d) {
+    volatile uint8_t* gr = d.regs[kRegsPgraph];
+    volatile uint8_t* fifo = d.regs[kRegsPfifo];
+    volatile uint8_t* bus = d.regs[kRegsPbus];
+    for (uint32_t n = 0; n < kTrapDrainMax && (rd_be32(gr, kPgraphIntr) & kPgraphIntrError); ++n) {
+        wr_be32(gr, kPgraphIntr, rd_be32(gr, kPgraphIntr));
+        wr_be32(gr, kPgraphFifo, rd_be32(gr, kPgraphFifo) | 1);
+        for (const uint64_t t = now_us(&d); d.ring && now_us(&d) - t < 10;) {}
+    }
+    wr_be32(gr, kPgraphFifo, rd_be32(gr, kPgraphFifo) | 1);
+    const bool live = !d.dead && d.ring_cpu && (rd_be32(fifo, kPfifoCache1Push1) & 0xff) == d.hw_channel;
+    if (!d.dead) regs_chan_enable(d);
+    if (!live && rd_be32(fifo, kPfifoCache1Put) != rd_be32(fifo, kPfifoCache1Get)) {
+        wr_be32(fifo, kPfifoCache1Pull0, 0);
+        wr_be32(fifo, kPfifoCache1Get, rd_be32(fifo, kPfifoCache1Put));
+        wr_be32(fifo, kPfifoCache1Pull0, 1);
+    }
+    wr_be32(bus, kPbusIntr, rd_be32(bus, kPbusIntr));
+    const uint32_t pbus = rd_be32(bus, kPbusIntr);
+    for (uint32_t i = 0; i < kRegsCount; ++i)
+        wr_be32(d.regs[i], kRegsDesc[i].intr_en, d.intr_en[i] & (i == kRegsPbus ? ~pbus : ~0u));
+}
+
+// PGRAPH back on its FIFO (attribute 0x201); without the register pages one FIFO continue per error report LV1 may
+// have paused it for: a continue on a running FIFO only enables it again (ps3rsx_gpu_resume)
+inline void gpu_resume(RsxDev& d, uint32_t fifo_pauses) {
+    if (d.regs[kRegsPgraph]) regs_recover(d);
+    (void)attribute(d, kAttrGraphResume, 0, 0);
+    if (d.regs[kRegsPfifo]) (void)fifo_unstall(d);
+    else
+        while (fifo_pauses--) (void)attribute(d, kAttrFifoContinue, 0, 0);
+}
+
 // GET = PUT = ring start, the skip words no-ops, then the SCE driver object on subchannel 0 (ps3rsx_chan_create)
 inline bool chan_init(RsxDev& d) {
     uint32_t xdr_size = 0;
@@ -69,8 +145,24 @@ inline bool chan_init(RsxDev& d) {
     for (uint32_t i = 0; i < d.ring_dw; ++i) d.ring_cpu[i] = 0;
     usr::io_mb();
     if (!attribute(d, kAttrFifoSetup, d.ring_gpu, d.ring_gpu)) return false;
+    regs_chan_enable(d);
+    (void)fifo_unstall(d);
     d.fence_seq = d.fence_done = rd_be32(d.dma_control, kFifoRef);
     d.last_get = 0, d.put = d.cur = nv04::kPushSkips, d.free = 0, d.dead = false;
+    nv04::push1(&d, kSubcSw, nv04::kMthdObject, kHandleSwDriver);
+    nv04::push_kick(&d);
+    return !d.dead;
+}
+
+// Drops the queued work with GET = PUT = ring start (ps3rsx_chan_kill); its fences count as passed, then the SCE driver
+// object again (ps3rsx_chan_revive)
+inline bool chan_reset(RsxDev& d) {
+    if (!d.ring_cpu || !attribute(d, kAttrFifoSetup, d.ring_gpu, d.ring_gpu)) return false;
+    regs_chan_enable(d);
+    (void)fifo_unstall(d);
+    d.last_get = 0, d.put = d.cur = nv04::kPushSkips, d.free = 0, d.dead = false;
+    d.fence_done = d.fence_seq;
+    ++d.resets;
     nv04::push1(&d, kSubcSw, nv04::kMthdObject, kHandleSwDriver);
     nv04::push_kick(&d);
     return !d.dead;
