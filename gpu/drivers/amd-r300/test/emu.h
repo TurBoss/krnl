@@ -1300,11 +1300,11 @@ struct Card {
     }
     void triangle(const Vtx* v) {
         ++triangles;
-        raster(v, 3);
+        raster(v, 3, R(0x43a8) & 31);
     }
     // A convex polygon of n vertices, a triangle or the parallelogram of a point or line, by the rules of the rasterizer;
-    // attributes from the plane of the first three
-    void raster(const Vtx* v, size_t n) {
+    // attributes from the plane of the first three. er: the SC_EDGERULE field of the primitive
+    void raster(const Vtx* v, size_t n, uint32_t er) {
         for (size_t i = 0; i < n; ++i)
             if (v[i].x < -1440 || v[i].x > 6751 || v[i].y < -1440 || v[i].y > 6751) return fail("vertex outside of the range");
         auto edge = [](const Vtx& a, const Vtx& b, double x, double y) { return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x); };
@@ -1320,7 +1320,12 @@ struct Card {
             lx = std::min(lx, v[i].x), hx = std::max(hx, v[i].x), ly = std::min(ly, v[i].y), hy = std::max(hy, v[i].y), lz = std::min(lz, v[i].z), hz = std::max(hz, v[i].z);
         const int x0 = std::max(static_cast<int>(std::floor(lx)), sx0) & ~1, y0 = std::max(static_cast<int>(std::floor(ly)), sy0) & ~1;
         const int x1 = std::min(static_cast<int>(std::ceil(hx)), sx1), y1 = std::min(static_cast<int>(std::ceil(hy)), sy1);
-        const uint32_t er = R(0x43a8) & 15; // a sample on an edge: bit 3 left, 2 right, 1 top, 0 bottom out
+        // a sample on an edge, set bits out. 0-15: bit 3 left, 2 right, 1 horizontal top, 0 horizontal bottom; 16-31: bit 3
+        // bottom, 2 top, 1 vertical left, 0 vertical right (the POSSIBLE VALUES table; the field text swaps top and bottom)
+        auto keep = [er](double ex, double ey) {
+            if (er < 16) return ey < 0 ? !(er & 8) : ey > 0 ? !(er & 4) : ex > 0 ? !(er & 2) : !(er & 1);
+            return ex > 0 ? !(er & 4) : ex < 0 ? !(er & 8) : ey < 0 ? !(er & 2) : !(er & 1);
+        };
         const double sign = area > 0 ? 1 : -1;
         for (int qy = y0; qy <= y1; qy += 2)
             for (int qx = x0; qx <= x1; qx += 2) {
@@ -1334,8 +1339,7 @@ struct Card {
                     for (size_t i = 0; i < n && in; ++i) {
                         const Vtx &a = v[i], &b = v[(i + 1) % n];
                         const double e = edge(a, b, x + ox, y + oy) * sign, ex = (b.x - a.x) * sign, ey = (b.y - a.y) * sign;
-                        const bool keep = ey < 0 ? !(er & 8) : ey > 0 ? !(er & 4) : ex > 0 ? !(er & 2) : !(er & 1);
-                        in = e > 0 || (e == 0 && keep);
+                        in = e > 0 || (e == 0 && keep(ex, ey));
                     }
                     cover[l] = in, any |= in;
                 }
@@ -1574,8 +1578,8 @@ struct Card {
         if ((vf & 1u << 14) && !r500()) return failf("VAP_VF_CNTL %x: USE_ALT_NUM_VERTS of the R500", vf);
         const uint32_t n = vf & 1u << 14 ? R(0x2088) & 0xffffff : vf >> 16;
         // quads, quad strips and polygons: the documents give no decomposition or provoking vertex
-        if (!prim || prim == 7 || prim > 12 || (prim > 6 && prim < 12)) return failf("primitive type %u not modelled in TCL mode", prim);
-        if (!n || (prim == 4 && n % 3) || (prim == 2 && n % 2)) return failf("VAP_VF_CNTL %x: %u vertices", vf, n);
+        if (!prim || (prim > 6 && prim < 12)) return failf("primitive type %u not modelled in TCL mode", prim);
+        if (!n || (prim == 4 && n % 3) || (prim == 2 && n % 2) || (prim == 13 && n % 4) || (prim == 14 && n % 2)) return failf("VAP_VF_CNTL %x: %u vertices", vf, n);
         std::vector<uint32_t> idx;
         if (walk == 1) {
             if (dwords == 1) {
@@ -1914,7 +1918,7 @@ struct Card {
         for (Vtx& v : q) v.z += dz;
         if (ga_tap && !ga_tap(q, 4, 0)) return;
         ++ga_points;
-        raster(q, 4);
+        raster(q, 4, R(0x43a8) >> 5 & 31);
     }
     // GA line a to b: half width o in subpixels along the ends, END_TYPE 0 in x, 1 in y, 2 in y if |dx| >= |dy| else x, 3
     // perpendicular; V0 a - o, V1 a + o, V2 b + o, V3 b - o. S from LINE_S0 at V0 to S1 at V2, across; T the accumulator in
@@ -1944,7 +1948,9 @@ struct Card {
         for (Vtx& v : q) v.z += dz;
         if (ga_tap && !ga_tap(q, 4, 1)) return;
         ++ga_lines;
-        raster(q, 4);
+        // ER_LINE_LR, RL, TB, BT by the direction of the major axis (UNVERIFIED: the doc does not say how lines classify)
+        const uint32_t ers = std::fabs(dx) >= std::fabs(dy) ? (dx > 0 ? 10 : 15) : (dy > 0 ? 20 : 25);
+        raster(q, 4, R(0x43a8) >> ers & 31);
     }
     // A filled triangle after facing: colours, offset, the test's tap, the rasterizer
     void fill_triangle(const Vtx* t, bool back) {
@@ -1959,9 +1965,10 @@ struct Card {
     // A triangle: clipping with edge flags, VTE, filled, or with GA_POLY_MODE the FRONT/BACK_PTYPE of the clipped polygon's
     // facing: points and lines of set edge flags with its colours and offset, front with PARA (UNVERIFIED beyond 7.4.3;
     // GL 2.1 3.5.4-3.5.5, Mesa r300_state.c:1537-1543 enables FRONT/BACK offset for point and line mode)
-    void tcl_triangle(const Vtx* in, const ClipSetup& cs) {
+    void tcl_triangle(const Vtx* in, const ClipSetup& cs, const uint8_t* edges = nullptr) {
         std::vector<Vtx> poly(in, in + 3);
-        std::vector<uint8_t> flag(3, 1); // 7.4.3: all three set for triangles
+        std::vector<uint8_t> flag(3, 1); // 7.4.3: all three set for triangles, the exterior ones of quads and polygons
+        if (edges) flag.assign(edges, edges + 3);
         if (cs.on) {
             for (const Vec4& p : cs.discard)
                 if (plane(p, poly[0]) < 0 && plane(p, poly[1]) < 0 && plane(p, poly[2]) < 0) {
@@ -2181,6 +2188,34 @@ struct Card {
                 Vtx e[2] = {cv[prim == 2 ? 2 * l : l], cv[prim == 2 ? 2 * l + 1 : (l + 1) % n]};
                 flat(e, 2, e[pv ? 1 : 0]);
                 tcl_line(e[0], e[1], cs);
+            }
+        } else if (prim >= 13) {
+            // quads, quad strips, polygons (VAP_VF_CNTL PRIM_TYPE 13-15): fans from the first vertex of each polygon with
+            // the edge flags of its exterior edges (7.4.3; UNVERIFIED: the split is not documented). Provoking vertex
+            // only LAST: a quad's fourth vertex in the order sent, a polygon's first (UNVERIFIED, Mesa r300_render.c:66-79)
+            if ((color >> 16 & 3) != 3) return failf("GA_COLOR_CONTROL %x: provoking vertex of quads and polygons other than LAST not modelled", color);
+            auto polygon = [&](const uint32_t* s, uint32_t nv, uint32_t prov) {
+                for (uint32_t i = 1; i + 1 < nv; ++i) {
+                    Vtx tri[3] = {cv[s[0]], cv[s[i]], cv[s[i + 1]]};
+                    const uint8_t e[3] = {static_cast<uint8_t>(i == 1), 1, static_cast<uint8_t>(i + 2 == nv)};
+                    flat(tri, 3, cv[prov]);
+                    tcl_triangle(tri, cs, e);
+                }
+            };
+            if (prim == 13)
+                for (uint32_t q = 0; q + 4 <= n; q += 4) {
+                    const uint32_t s[4] = {q, q + 1, q + 2, q + 3};
+                    polygon(s, 4, q + 3);
+                }
+            else if (prim == 14)
+                for (uint32_t q = 0; q + 4 <= n; q += 2) {
+                    const uint32_t s[4] = {q, q + 1, q + 3, q + 2};
+                    polygon(s, 4, q + 3);
+                }
+            else if (n >= 3) {
+                std::vector<uint32_t> s(n);
+                for (uint32_t i = 0; i < n; ++i) s[i] = i;
+                polygon(s.data(), n, 0);
             }
         } else {
             const uint32_t tris = prim == 4 ? n / 3 : n >= 3 ? n - 2 : 0;

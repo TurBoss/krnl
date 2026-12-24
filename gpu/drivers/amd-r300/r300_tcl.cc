@@ -188,7 +188,15 @@ struct Prim {
     bool poly = false;
     bool is_split() const { return split != PipePrim::kPatches; }
 };
-bool prim_of(PipePrim p, Prim& o) {
+// Unfilled quads, quad strips and polygons go as VF primitives 13-15, which set the edge flags of their exterior edges
+// (r5xx 7.4.3); the GA's LAST picks the fourth vertex of a quad, the first of a polygon (UNVERIFIED, Mesa
+// r300_render.c:66-79). For first-vertex flat quads the driver rotates each quad to end on its first vertex
+bool prim_of(const pipe::State& st, PipePrim p, Prim& o) {
+    const bool fill = st.rs.poly_front == abi::PipePolyMode::kFill && st.rs.poly_back == abi::PipePolyMode::kFill;
+    const bool first = st.rs.flags & abi::kPipeRsFlatFirst;
+    if (!fill && p == PipePrim::kPolygon) return o = {15, 3, PipePrim::kPatches, true}, true;
+    if (!fill && (p == PipePrim::kQuads || p == PipePrim::kQuadStrip))
+        return o = first ? Prim{13, 4, p, true} : Prim{p == PipePrim::kQuads ? 13u : 14u, 4, PipePrim::kPatches, true}, true;
     switch (p) {
     case PipePrim::kPoints: return o = {1, 1}, true;
     case PipePrim::kLines: return o = {2, 2}, true;
@@ -222,6 +230,16 @@ bool split_tris(PipePrim p, const uint32_t* ix, uint32_t n, bool first, gpu::Vec
     else
         for (uint32_t i = 1; i + 1u < n; ++i) first ? tri(ix[0], ix[i], ix[i + 1]) : tri(ix[i], ix[i + 1], ix[0]);
     return !t.failed();
+}
+
+// Unfilled first-vertex quads and quad strips as a quad list (VF 13) whose quads end on GL's provoking vertex, same edges
+bool rotate_quads(PipePrim p, const uint32_t* ix, uint32_t n, gpu::Vec<uint32_t>& q) {
+    auto quad = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t d) { (void)q.push(b), (void)q.push(c), (void)q.push(d), (void)q.push(a); };
+    if (p == PipePrim::kQuads)
+        for (uint32_t i = 0; i + 3u < n; i += 4) quad(ix[i], ix[i + 1], ix[i + 2], ix[i + 3]);
+    else
+        for (uint32_t i = 0; i + 3u < n; i += 2) quad(ix[i], ix[i + 1], ix[i + 3], ix[i + 2]);
+    return !q.failed();
 }
 
 // SU_POLY_OFFSET_ENABLE FRONT, BACK from the polygon mode of each face (GL 4.6 14.6.5); points and lines have none
@@ -341,7 +359,10 @@ bool rs_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, con
         }
         r[kRsIp0 + i] = ip, r[kRsInst0 + i] = inst;
     }
-    r[kGaColorCntl] = shade | (st.rs.flags & abi::kPipeRsFlatFirst ? 0u : 3u) << kGaProvokingShift; // the first or the last vertex
+    // the first or the last vertex; GL's first of a fan triangle is its second (GL 4.6 Table 13.2)
+    const bool first = st.rs.flags & abi::kPipeRsFlatFirst;
+    const uint32_t prov = pr.vf >= 13u || !first ? 3u : pr.vf == 5u ? 1u : 0u;
+    r[kGaColorCntl] = shade | prov << kGaProvokingShift;
     // corners: V0 lower left (largest y) S0, T0; V2 upper right S1, T1; the point coordinate's t from the top or bottom
     const bool lower = st.rs.flags & abi::kPipeRsPointSpriteLowerLeft;
     r[kGaPointS0] = 0u, r[kGaPointS0 + 1] = fm::bits(lower ? 0.0f : 1.0f), r[kGaPointS0 + 2] = fm::bits(1.0f), r[kGaPointS0 + 3] = fm::bits(lower ? 1.0f : 0.0f);
@@ -354,7 +375,7 @@ bool rs_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, con
     return true;
 }
 
-void vap_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, const Out& o, const Draw& dw, Regs& r) {
+void vap_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, const Out& o, const Draw& dw, const fs::Program& f, Regs& r) {
     const uint32_t fpus = d->chip->vert_fpus;
     const bool halfz = st.rs.flags & abi::kPipeRsClipHalfZ;
     r[kVapCntl] = vap_cntl(p.vap_cntl_slots, p.vap_cntl_cntlrs, fpus, 12) | (halfz ? kVapDxClipSpace : 0u); // 12: Mesa r300_emit.c:1259, UNVERIFIED
@@ -385,7 +406,7 @@ void vap_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, co
     r[kGaPolyMode] = pf != abi::PipePolyMode::kFill || pb != abi::PipePolyMode::kFill ? kGaPolyDual | ptype(pf) << 4 | ptype(pb) << 7 : 0u;
     // offset in the SU's 0..2^24-1 depth after the slope per subpixel (SU_POLY_OFFSET_*); a unit is two depth steps
     // (r of GL 4.6 14.6.5, as the software pipe and Mesa r300_state.c:1636-1650)
-    r[kSuOffsetEnable] = st.zs.valid() ? offset_enable(st) : 0u;
+    r[kSuOffsetEnable] = st.zs.valid() && !f.offset ? offset_enable(st) : 0u;
     const float res = 2.0f * 16777215.0f / (st.zs.fmt == PipeFmt::kZ16Unorm ? 65536.0f : 16777216.0f);
     const uint32_t scale = fm::bits(st.rs.offset_factor * static_cast<float>(kSubpixels)), units = fm::bits(st.rs.offset_units * res);
     r[kSuOffset0] = r[kSuOffset0 + 2] = scale, r[kSuOffset0 + 1] = r[kSuOffset0 + 3] = units;
@@ -504,8 +525,9 @@ void send_indices(R300Dev* d, const Prim& pr, const uint32_t* ix, uint32_t n, bo
         for (uint32_t i = 0; i < na; ++i) out(a[i]);
         if (have) r300_cp_push(d, half);
     };
-    const bool whole = pr.vf == 1 || pr.vf == 2 || pr.vf == 4; // lists: an incomplete last primitive is not drawn
+    const bool whole = pr.vf == 1 || pr.vf == 2 || pr.vf == 4 || pr.vf == 13; // lists: an incomplete last primitive is not drawn
     if (whole) n = n / pr.min * pr.min;
+    if (pr.vf == 14) n &= ~1u;
     if (n <= per) return packet(pr.vf, ix, n, ~0u);
     switch (pr.vf) {
     case 3: case 12: // line strips and loops
@@ -515,8 +537,9 @@ void send_indices(R300Dev* d, const Prim& pr, const uint32_t* ix, uint32_t n, bo
             packet(2, close, 2, ~0u);
         }
         break;
+    case 14:
     case 6: // even steps keep the winding
-        for (uint32_t at = 0; at + 2u < n; at += per - 2u) packet(6, ix + at, n - at < per ? n - at : per, ~0u);
+        for (uint32_t at = 0; at + 2u < n; at += per - 2u) packet(pr.vf, ix + at, n - at < per ? n - at : per, ~0u);
         break;
     case 5:
         for (uint32_t at = 1; at + 1u < n; at += per - 2u) packet(5, ix + at, n - at < per - 1u ? n - at : per - 1u, ix[0]);
@@ -533,12 +556,11 @@ bool usable(const R300Dev* d, const pipe::State& st, const pipe::Draw& dr, const
     Out o;
     if (!d->chip->vert_fpus) return why = "tcl: no vertex engines", false;
     if (!v || !v->ok) return why = tcl::why(v), false;
-    if (!prim_of(dr.prim, pr)) return why = "tcl: primitive", false;
-    const bool fill = st.rs.poly_front == abi::PipePolyMode::kFill && st.rs.poly_back == abi::PipePolyMode::kFill;
-    if (pr.is_split() && !fill) return why = "tcl: unfilled quads and polygons", false;
+    if (!prim_of(st, dr.prim, pr)) return why = "tcl: primitive", false;
+    if (pr.vf == 15 && dr.count > 16380u) return why = "tcl: polygon beyond one packet", false;
     // depth clamp in the fragment program, whose depth output leaves out the SU's offset
     const bool clamp = st.rs.flags & abi::kPipeRsDepthClamp;
-    if (f.depth_clamp != clamp || (clamp && offset_enable(st))) return why = "tcl: depth clamp", false;
+    if (f.depth_clamp != clamp || (clamp && offset_enable(st) && !f.offset)) return why = "tcl: depth clamp", false;
     // stipples the fragment program takes: polygon stipple of filled faces, line stipple of lines
     const bool fills = pr.poly && (st.rs.poly_front == abi::PipePolyMode::kFill || st.rs.poly_back == abi::PipePolyMode::kFill);
     // the GA restarts the stipple per segment or packet, GL per polygon outline (GL 2.1 3.5.4)
@@ -546,7 +568,7 @@ bool usable(const R300Dev* d, const pipe::State& st, const pipe::Draw& dr, const
     if ((st.rs.flags & abi::kPipeRsPolyStipple) && fills && f.stipple != fs::kStipplePoly) return why = "tcl: polygon stipple", false;
     if ((st.rs.flags & abi::kPipeRsLineStipple) && edges) return why = "tcl: stipple of polygon edges", false;
     if ((st.rs.flags & abi::kPipeRsLineStipple) && !pr.poly && pr.vf != 1 && f.stipple != fs::kStippleLine) return why = "tcl: line stipple", false;
-    if (offset_enable(st) && st.rs.offset_clamp != 0.0f) return why = "tcl: offset clamp", false;
+    if (offset_enable(st) && st.rs.offset_clamp != 0.0f && !f.offset) return why = "tcl: offset clamp", false;
     if (st.rs.clip_mask > 0xffu || f.clip != st.rs.clip_mask) return why = "tcl: clip distances", false;
     if (dr.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4) return why = "tcl: indices", false;
     if (!out_of(v->p, st.rs.flags & abi::kPipeRsTwoSide, o, why)) return false;
@@ -563,15 +585,15 @@ bool draw(R300Dev* d, const pipe::State& st, const pipe::Draw& dr, const Vs& v, 
     Draw dw;
     Prim pr;
     Out o;
-    if (!prim_of(dr.prim, pr) || !out_of(v.p, st.rs.flags & abi::kPipeRsTwoSide, o, why)) return false;
+    if (!prim_of(st, dr.prim, pr) || !out_of(v.p, st.rs.flags & abi::kPipeRsTwoSide, o, why)) return false;
     if (!elements(d, st, v, dw, why, true) || !rs_regs(d, st, v.p, o, pr, f, r, why)) return false;
-    vap_regs(d, st, v.p, o, dw, r);
+    vap_regs(d, st, v.p, o, dw, f, r);
     // the indices: of the index buffer with the base vertex, restarts as primitives of their own
     gpu::Vec<uint32_t>& ix = g.indices;
     ix.clear();
     uint32_t max = 0;
     const bool list = !dr.indexed && dr.count <= kMaxVerts && !pr.is_split();
-    const uint32_t count = pr.vf == 1 || pr.vf == 2 || pr.vf == 4 ? dr.count / pr.min * pr.min : dr.count;
+    const uint32_t count = pr.vf == 1 || pr.vf == 2 || pr.vf == 4 || pr.vf == 13 ? dr.count / pr.min * pr.min : pr.vf == 14 ? dr.count & ~1u : dr.count;
     if (!dr.indexed && count < pr.min) return true;
     if (list) {
         max = count - 1u;
@@ -597,7 +619,10 @@ bool draw(R300Dev* d, const pipe::State& st, const pipe::Draw& dr, const Vs& v, 
     g.tris.clear();
     for (uint32_t at = 0, end; pr.is_split() && at < ix.size(); at = end + 1u) {
         for (end = at; end < ix.size() && ix[end] != ~0u;) ++end;
-        if (!split_tris(pr.split, ix.data() + at, end - at, st.rs.flags & abi::kPipeRsFlatFirst, g.tris)) return false;
+        const bool first = st.rs.flags & abi::kPipeRsFlatFirst;
+        if (!(pr.vf == 13 ? rotate_quads(pr.split, ix.data() + at, end - at, g.tris) : split_tris(pr.split, ix.data() + at, end - at, first, g.tris)))
+            return false;
+        if (end < ix.size() && !g.tris.push(~0u)) return false;
     }
     const gpu::Vec<uint32_t>& sent = pr.is_split() ? g.tris : ix;
     // vertices past a buffer's end take the CPU's vertex stage

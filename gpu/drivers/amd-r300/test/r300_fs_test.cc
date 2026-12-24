@@ -115,7 +115,15 @@ const Case kCases[] = {
                    " vec4 i = b * c + g, j = h - e * c; gl_FragColor = a + b + c + d + e + f + g + h + i + j; }", 0},
     {"loop", "varying vec4 v0; uniform float n;\n"
              "void main() { vec4 c = vec4(0.0); for (float i = 0.0; i < n; i += 1.0) c += v0; gl_FragColor = c; }", 3},
-    {"derivative", "varying vec4 v0;\nvoid main() { gl_FragColor = vec4(dFdx(v0.x), dFdy(v0.y), fwidth(v0.z), 1.0); }", 3},
+    {"dot scaled", "varying vec4 v0, v1;\nvoid main() { vec3 d = vec3(4.0 * dot(v0.rgb * 0.25, v1.rgb * 0.25 - 0.1));\n"
+                   " gl_FragColor = vec4(clamp(d, 0.0, 1.0), clamp(d * 2.0, 0.0, 1.0).r); }", 0},
+    {"dot scaled tex", "uniform sampler2D t3;\nvoid main() { vec4 x3 = texture2DProj(t3, gl_TexCoord[3]); vec4 c;\n"
+     " { vec3 rgb = clamp((vec3(4.0 * dot(vec3(vec4(0.0588235296,0.941176474,0.0274509806,0.70588237).a) - 0.5, (1.0 - x3.rgb) - 0.5))) * 1.0, 0.0, 1.0);\n"
+     "   float a = clamp((vec3(4.0 * dot(vec3(vec4(0.0588235296,0.941176474,0.0274509806,0.70588237).a) - 0.5, (1.0 - x3.rgb) - 0.5))) * 2.0, 0.0, 1.0).r;\n"
+     "   c = vec4(rgb, a); }\n gl_FragColor = c; }", 0},
+    // R500 MDH/MDV of linear inputs, where coarse and fine derivatives agree; R3xx/R4xx have none
+    {"derivative", "varying vec4 v0;\nvoid main() { gl_FragColor = vec4(dFdx(v0.x), dFdy(v0.y), fwidth(v0.z), 1.0); }", 1},
+    {"derivative alpha", "varying vec4 v0, v1;\nvoid main() { vec4 a = v0 * 2.0 - v1; gl_FragColor = vec4(dFdy(-a.wzx), abs(dFdx(a.w))) + v1; }", 1},
 };
 
 // --- the reference and the card ---
@@ -246,10 +254,14 @@ void run_case(const Case& c, int rounds) {
                 for (float& x : b) x = frand(-2, 2);
                 mc.set_cbuf(cb.binding, reinterpret_cast<const uint8_t*>(b.data()), b.size() * 4);
             }
+            // inputs planar across the quad (lane = x + 2 y), as interpolated ones are: coarse and fine derivatives agree
             Lane lane[4];
+            for (size_t i = 0; i < std::size(lane[0].in); ++i)
+                for (int k = 0; k < 4; ++k) {
+                    const float b = frand(-2, 2), dx = frand(-1, 1), dy = frand(-1, 1);
+                    for (int l = 0; l < 4; ++l) lane[l].in[i][k] = b + static_cast<float>(l & 1) * dx + static_cast<float>(l >> 1) * dy;
+                }
             for (Lane& l : lane) {
-                for (auto& in : l.in)
-                    for (float& x : in) x = frand(-2, 2);
                 l.clip[0] = frand(-2, 2), l.clip[1] = frand(-2, 2), l.clip[2] = frand(-1, 1), l.clip[3] = frand(0.5f, 3);
             }
             for (uint32_t i = 0; i < m.inputs.size(); ++i)

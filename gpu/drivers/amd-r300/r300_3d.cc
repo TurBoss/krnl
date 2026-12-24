@@ -766,7 +766,9 @@ bool r300_init_pipe(R300Dev* d) {
     r300_emit_reg(d, kRegSuDepthOffset, 0u);
     r300_emit_reg(d, kRegSuCullMode, 0u);
     r300_emit_reg(d, kRegSuPolyOffsetEnable, 0u);
-    r300_emit_reg(d, kRegScEdgeRule, 0x2da49525u); // top-left for triangles
+    // top-left for triangles and points; lines half-open at the end, sides vertical or horizontal top-left: LR 5,
+    // RL 26 (T-in B-out VL-out VR-in), TB 5, BT 6 (HT-out HB-in)
+    r300_emit_reg(d, kRegScEdgeRule, 0x0c5d14a5u);
     r300_emit_reg(d, kRegScHyperzEn, 0u);
     r300_emit_reg(d, kRegScClipRule, 0xffffu);
     r300_emit_reg(d, kRegScScreenDoor, 0xffffffu);

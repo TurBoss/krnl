@@ -23,6 +23,7 @@ struct Key {
     uint8_t stipple = kStippleNone, stipple_unit = 0;
     uint8_t clip = 0; // clip distances: the fragment is killed where an interpolated one is negative
     bool depth_clamp = false; // the depth written clamped to the depth range, from the unclipped window z without output
+    bool offset = false;      // R500: polygon offset of filled faces in the program, from the derivatives of window z
     bool operator==(const Key&) const = default;
 };
 
@@ -34,6 +35,7 @@ enum class ConstKind : uint8_t {
     kWposScale,  // viewport: window x, y, z per normalized device coordinate
     kWposOffset, // and the window coordinates of the origin
     kDepthRange, // the smaller and the larger of the near and far depth
+    kOffset,     // polygon offset: factor, units in depth, the clamp as lower and upper bound of the offset
 };
 struct Const {
     ConstKind kind = ConstKind::kImm;
@@ -63,6 +65,7 @@ struct Program {
     uint8_t stipple = kStippleNone; // Key::stipple
     uint8_t clip = 0;               // Key::clip
     bool depth_clamp = false;       // Key::depth_clamp
+    bool offset = false;            // Key::offset
 };
 
 // false with the reason in why when the hardware cannot run the module

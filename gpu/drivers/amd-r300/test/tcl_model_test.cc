@@ -522,8 +522,10 @@ void test_errors(emu::Card::Chip chip, const char* name) {
     std::vector<uint32_t> d{4 | 2u << 4 | 3u << 16};
     r.card.packet3(0x35, d.data(), 1);
     check(failed_with("PRIM_WALK 2 in packet 35"), "%s errors: PRIM_WALK: %s", name, g_error.c_str());
-    r.reset(), d[0] = 13 | 3u << 4 | 4u << 16, r.card.packet3(0x35, d.data(), 1);
-    check(failed_with("primitive type 13 not modelled"), "%s errors: quads: %s", name, g_error.c_str());
+    r.reset(), d[0] = 8 | 3u << 4 | 4u << 16, r.card.packet3(0x35, d.data(), 1);
+    check(failed_with("primitive type 8 not modelled"), "%s errors: prim 8: %s", name, g_error.c_str());
+    r.reset(), d[0] = 13 | 3u << 4 | 6u << 16, r.card.packet3(0x35, d.data(), 1);
+    check(failed_with("6 vertices"), "%s errors: quad list of 6: %s", name, g_error.c_str());
     r.reset(), d[0] = 2 | 3u << 4 | 3u << 16, r.card.packet3(0x35, d.data(), 1);
     check(failed_with("3 vertices"), "%s errors: line list of 3: %s", name, g_error.c_str());
     r.reset(), d[0] = 4 | 3u << 4 | 4u << 16, r.card.packet3(0x35, d.data(), 1);

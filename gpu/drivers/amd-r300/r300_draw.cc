@@ -64,6 +64,8 @@ fs::Key key_of(const R300Dev* d, const pipe::State& st, PipePrim prim) {
     if (k.stipple == fs::kStippleNone) k.stipple_unit = 0;
     if (d->chip->vert_fpus) k.clip = static_cast<uint8_t>(st.rs.clip_mask); // the CPU's vertex stage clips itself
     k.depth_clamp = f & abi::kPipeRsDepthClamp;
+    // offset the SU cannot do: clamped, or into the program's depth with depth clamp; filled faces only
+    k.offset = d->is_r500 && polygons(prim) && fill && (f & abi::kPipeRsOffsetFill) && (st.rs.offset_clamp != 0.0f || k.depth_clamp);
     return k;
 }
 
@@ -122,7 +124,9 @@ struct Plan {
     Slot slot[kRsSlots];
     uint32_t nslots = 0, vsize = 0, psize = ~0u; // words of the point size output
     bool two_side = false;
+    bool cpu = false; // the CPU's vertex stage, which offsets the vertices itself
     float sx = 0, sy = 0, sz = 0, tx = 0, ty = 0, tz = 0; // viewport
+    pipe::Rect fb;
 };
 
 // Words of VS output (sem, index) in a vertex of o, ~0u: not carried
@@ -176,6 +180,12 @@ void fill_consts(const pipe::State& st, const pipe::Rect& fb, fs::Program& p, co
         }
         case fs::ConstKind::kWposScale: k[0] = pl.sx, k[1] = cr.scale * pl.sy, k[2] = pl.sz; break;
         case fs::ConstKind::kWposOffset: k[0] = pl.tx, k[1] = cr.scale * pl.ty + cr.offset, k[2] = pl.tz; break;
+        case fs::ConstKind::kOffset: {
+            const float c = st.rs.offset_clamp, inf = 3.0e38f, r = st.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : 2.0f / 16777216.0f;
+            k[0] = pl.cpu ? 0.0f : st.rs.offset_factor, k[1] = pl.cpu ? 0.0f : st.rs.offset_units * r;
+            k[2] = c < 0.0f ? c : -inf, k[3] = c > 0.0f ? c : inf;
+            break;
+        }
         case fs::ConstKind::kDepthRange: {
             const float n = st.rs.flags & abi::kPipeRsClipHalfZ ? pl.tz : pl.tz - pl.sz, f = pl.tz + pl.sz;
             k[0] = n < f ? n : f, k[1] = n < f ? f : n;
@@ -251,7 +261,8 @@ bool plan(R300Dev* d, const pipe::State& st, PipePrim prim, Plan& pl, const char
     }
     r[kTxEnable] = p.units;
     // program, its constants and outputs
-    fill_consts(st, {0, 0, w, h}, p, pl);
+    pl.fb = {0, 0, w, h};
+    fill_consts(st, pl.fb, p, pl);
     if (!p.prog.ok || !program_regs(d, p.prog, r)) return why = "draw: fragment program", false;
     for (uint32_t i = 1; i < st.ncolor; ++i) r[kUsOutFmt0 + i] = us_out_fmt(st.color[i].fmt);
     if (p.depth) r[kUsWFmt] = 1u, r[kFgDepthSrc] = 1u; // W24 from the shader (r3xx US_W_FMT, FG_DEPTH_SRC)
@@ -490,6 +501,10 @@ bool draw(FbDev* self, pipe::State& st, const pipe::Draw& dr) {
     fallback::Output& o = g.fallback;
     if (!fallback::run(st, dr, vs->cpu, fp, o)) return pipe_decline(d->base, "draw: vertices");
     if (o.runs.empty()) return true;
+    if (pl.v->fs.offset) {
+        pl.cpu = true, fill_consts(st, pl.fb, pl.v->fs, pl);
+        if (!program_regs(d, pl.v->fs.prog, pl.regs)) return pipe_decline(d->base, "draw: fragment program");
+    }
     link(st, o, pl);
     vertex_regs(d, pl.v->fs, pl);
     if (!expand(g, st, pl, o)) return pipe_decline(d->base, "draw: out of memory");

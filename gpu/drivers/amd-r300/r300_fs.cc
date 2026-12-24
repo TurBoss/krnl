@@ -374,6 +374,21 @@ struct Compiler {
         push(i);
         return vref(h.dst, 3);
     }
+    // R500 MDH / MDV: the top right or bottom left minus the top left pixel of the quad, in the component of the value
+    // (A and C are src0 without selects); UNVERIFIED that bottom left is the next row in memory, as the reference's lanes
+    CRef derivative(bool y, CRef c, uint8_t mod) {
+        if (c.file != kV) return inl(4);
+        HInst i;
+        const bool alpha = c.comp == 3;
+        HHalf& h = i.h[alpha ? 1 : 0];
+        Vs v;
+        v.c[c.comp] = c, v.mod = mod;
+        h.on = true, h.op = y ? us::kMdv : us::kMdh, h.dst = vreg(), h.wmask = alpha ? 1u : static_cast<uint8_t>(1u << c.comp);
+        make_arg(v, static_cast<uint8_t>(1u << c.comp), alpha, h.a);
+        h.b.kind = us::kOne, h.b.mod = us::kNeg, h.c = h.a;
+        push(i);
+        return vref(h.dst, c.comp);
+    }
     // DP3 or DP4 into component x of a new register
     CRef dot(us::Op op, Vs a, Vs b) {
         Vs* ab[2] = {&a, &b};
@@ -737,7 +752,14 @@ struct Compiler {
         case Op::kEndIf: preds.pop(); return true;
         case Op::kRet: return preds.empty() || fail("return in a branch");
         case Op::kLoop: case Op::kEndLoop: case Op::kBreak: case Op::kCont: return fail("loops");
-        case Op::kDdx: case Op::kDdy: return fail("derivatives");
+        case Op::kDdx: case Op::kDdy: {
+            if (!key.r500) return fail("derivatives");
+            const Vs a = arg(in.src[0], mask);
+            Vs r;
+            for (uint8_t k = 0; k < 4; ++k)
+                if (mask >> k & 1u) r.c[k] = derivative(in.op == Op::kDdy, a.c[k], a.mod);
+            return define(in, at, r, kFloat);
+        }
         default: return fail("shader operation");
         }
     }
@@ -773,6 +795,24 @@ struct Compiler {
         return ok;
     }
 
+    // Window z with the polygon offset (GL 4.6 14.6.5): m = max(|dz/dx|, |dz/dy|), o = m factor + r units clamped,
+    // z + o within [0, 1]
+    CRef offset_z() {
+        const CRef z = wpos_input(2).r;
+        Vs dx, dy, k[4];
+        dx.c[0] = derivative(false, z, us::kNop), dy.c[0] = derivative(true, z, us::kNop);
+        for (uint8_t j = 0; j < 4; ++j) k[j].c[0] = special(ConstKind::kOffset, 0, j);
+        dx.mod = dy.mod = us::kAbs;
+        Vs m;
+        m.c[0] = res1(us::kMax, dx, dy);
+        Vs o;
+        o.c[0] = res1(us::kMad, m, k[0], k[1]);
+        o.c[0] = res1(us::kMax, o, k[2]);
+        o.c[0] = res1(us::kMin, o, k[3]);
+        Vs zz;
+        zz.c[0] = z;
+        return res(us::kMad, 1, true, zz, splat(inl(6)), o).c[0];
+    }
     // W24 depth, clamped to the depth range with depth clamp (GL 4.6 17.3.4)
     void depth_out(CRef z) {
         if (key.depth_clamp) {
@@ -796,7 +836,7 @@ struct Compiler {
         uint8_t targets = 0;
         bool wrote_depth = false;
         for (const S::Io& io : m.outputs) wrote_depth |= io.sem == S::Sem::kDepth;
-        if (key.depth_clamp && !wrote_depth) depth_out(wpos_input(2).r);
+        if ((key.depth_clamp || key.offset) && !wrote_depth) depth_out(key.offset ? offset_z() : wpos_input(2).r);
         for (uint32_t o = 0; o < m.outputs.size(); ++o) {
             const S::Io& io = m.outputs[o];
             Vs v;
@@ -917,6 +957,10 @@ struct Compiler {
                     return true;
                 };
                 int at = -1;
+                if ((h.op == us::kMdh || h.op == us::kMdv) && a == &h.a) { // src0 (us::place_half)
+                    if (!fits(0)) return false;
+                    at = 0;
+                }
                 for (uint32_t s = 0; s < 3 && at < 0; ++s)
                     if (fits(s) && ((m & 1u && part[0][s] == id) || (m & 2u && part[1][s] == id))) at = static_cast<int>(s);
                 for (uint32_t s = 0; s < 3 && at < 0; ++s)
@@ -1163,7 +1207,10 @@ bool prologue(const S::Module& m, const Key& key, S::Module& o, uint32_t& coord)
     o.sampler(key.stipple_unit, S::TexTarget::k2D);
     const uint32_t t = o.temp(2), at = o.imm_f(1.0f / 32.0f, 1.0f / 32.0f, 0.0f, 0.0f), half = o.imm_f(0.5f, 0.5f, 0.5f, 0.5f);
     if (key.stipple == kStipplePoly) inst(S::Op::kMul, S::rdst(t, 3), S::isrc(coord), S::msrc(at)), inst(S::Op::kTex, S::rdst(t), S::rsrc(t));
-    else inst(S::Op::kTex, S::rdst(t), S::isrc(coord, S::swz(1, 1, 1, 1)));
+    else { // a 1/256 of a pattern bit up: pixel centres exactly on a bit's start take it, as GL's counter, not the one before
+        const uint32_t eps = o.imm_f(1.0f / 4096.0f, 1.0f / 4096.0f, 1.0f / 4096.0f, 1.0f / 4096.0f);
+        inst(S::Op::kAdd, S::rdst(t), S::isrc(coord, S::swz(1, 1, 1, 1)), S::msrc(eps)), inst(S::Op::kTex, S::rdst(t), S::rsrc(t));
+    }
     inst(S::Op::kSlt, S::rdst(t + 1, 1), S::rsrc(t, S::swz(0, 0, 0, 0)), S::msrc(half));
     inst(S::Op::kKill, S::Dst{}, S::rsrc(t + 1, S::swz(0, 0, 0, 0)));
     for (const S::Inst& in : m.code) (void)o.code.push(in);
@@ -1182,7 +1229,7 @@ bool compile(const gpu::shader::Module& m, const Key& key, Program& out, const c
     if (pro && !prologue(m, key, st, coord)) return *why = "out of memory", false;
     Compiler c(pro ? st : m, key, out);
     if (!c.run()) return *why = c.why ? c.why : "out of memory", false;
-    out.stipple = key.stipple, out.clip = key.clip, out.depth_clamp = key.depth_clamp;
+    out.stipple = key.stipple, out.clip = key.clip, out.depth_clamp = key.depth_clamp, out.offset = key.offset;
     for (Input& in : out.inputs) {
         if (key.stipple == kStippleLine && in.io == coord) in.io = kStipple;
         else if (in.io >= m.inputs.size() && in.io < st.inputs.size() && st.inputs[in.io].sem == S::Sem::kClipDist) in.io = static_cast<uint8_t>(kClip0 + st.inputs[in.io].index);

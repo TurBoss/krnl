@@ -63,7 +63,10 @@ bool place_half(Slots& s, const Half& h, Part own, uint8_t* slot) {
         if (h.pre != kBias && h.pre != kInv && !place(s, own, code(h.p1), 1, dummy)) return false;
     }
     const Arg* in[3] = {&h.a, &h.b, &h.c};
-    for (int i = 0; i < 3; ++i)
+    // MDH and MDV take A and C from src0 of their unit's table, whatever the selects say (r5xx US_OP_RGB_MDH)
+    const bool md = h.op == kMdh || h.op == kMdv;
+    if (md && (!reg(h.a) || !place(s, own, code(h.a), 0, slot[0]))) return false;
+    for (int i = md ? 1 : 0; i < 3; ++i)
         if (reg(*in[i]) && !place_parts(s, parts_of(*in[i], own), code(*in[i]), slot[i])) return false;
     return true;
 }
@@ -75,9 +78,11 @@ bool allocate(const Alu& a, Slots& s, uint8_t* rgb_slot, uint8_t* alpha_slot) {
 
 bool reads(const Half& h, uint8_t t) {
     auto is = [t](const Arg& a) { return a.kind == kTemp && a.index == t; };
+    if (h.used() && (h.op == kMdh || h.op == kMdv) && is(h.a)) return true;
     return h.pre != kNoPre && (is(h.p0) || (h.pre != kBias && h.pre != kInv && is(h.p1)));
 }
-// The next instruction's presubtract reads a register this one writes (r3xx US_ALU_RGB_INST.NOP, r5xx 8.4.2)
+// The next instruction's presubtract, MDH or MDV reads a register this one writes (r3xx US_ALU_RGB_INST.NOP, r5xx 8.4.2,
+// US_OP_RGB_MDH)
 bool needs_nop(const Alu& a, const Alu* next) {
     if (!next) return false;
     const Half* half[2] = {&a.rgb, &a.alpha};
