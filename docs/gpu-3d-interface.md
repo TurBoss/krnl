@@ -474,6 +474,7 @@ picture at the speed of the CPU (docs/coding-style.md, "Standards Conformance").
 | tiled colour (`ColorSurf`) | the driver's CPU view, `color_cpu_begin`/`end`, of the box only |
 | depth in the driver's layout without rows (`driver_zs`) | `pipe_tex_read` of the box before, `pipe_tex_write` after when depth or stencil is written |
 | depth in rows of the driver's own encoding (`TexelView::codec`) | in place: the software pipe rounds the fragment depth with the driver's `pipe::DepthCodec`, compares and writes its words |
+| depth the CPU reaches only through the driver, in its own encoding (`FbDev::pipe_zs_words`) | the box as words of the driver's `pipe::DepthCodec`, read before and written after; untouched words come back unchanged |
 | texture in the driver's layout | `FbDev::cpu_tex_view`: the level in place, as rows (`TexelView::pitch`) or as texels the driver decodes (`TexelView::texel`, for swizzled or packed layouts) |
 | linear texture | in place |
 
@@ -500,8 +501,8 @@ which runs its triangles without sending them), colour sums above one (3dfx-vood
 `pipe::DepthCodec` has the driver's rounding of a window depth to its depth bits (`enc`), the depth of stored bits
 (`dec`, for the bounds test and for words that do not sort as integers), and the place and width of the stencil. Stencil
 results above the top of fewer bits saturate for increments and keep their low bits otherwise. The SiS 315 stores Z24S8
-as an unsigned float E7M17, the VPro EyeZ24 of its scaled depth beside a stencil plane, the Kyro D28S4 with a zero
-marker that sorts above every depth (`ordered` false).
+as an unsigned float E7M17 (in place), the VPro EyeZ24 of its scaled depth beside a stencil plane (staged with the
+stencil in bits 31:24), the Kyro D28S4 with a zero marker that sorts above every depth (`ordered` false, staged).
 
 **Drivers.** A driver needs `fixed_exact`, and `cpu_tex_view` when it samples textures in its own layout.
 `fixed_exact_by_notes()` (fb_drv.h) runs the driver's state translation with the `mode_missing` notes taken; state
@@ -525,7 +526,8 @@ random scenes through `gpusrv::pipe_fixed_tris`, as gpu-srv does, and count the 
 | 3dfx-voodoo | tiled | tiled (`pipe_tex_read`) | rows, levels stretched to 8:1 as `texel` | both |
 | nv-nv1 | canvas | none | rows | both; the query writes no registers |
 | sis-315 | linear | Z24S8 as E7M17 words in place (`DepthCodec`), Z16 linear | rows | both |
-| sgi-vpro, powervr-kyro | | EyeZ24 words with a stencil plane, D28S4 | | closest mode: the VPro keeps depth in host copies it DMAs to the board, rows from the bottom; the Kyro has D28S4 words only between scenes. `DepthCodec` describes both encodings |
+| sgi-vpro | linear (host copy, written back before) | EyeZ24 and the stencil plane of the host copy, rows from the bottom, as words (`pipe_zs_words`) | host rows, BC1 - BC3 in rows of blocks | `fixed_exact` |
+| powervr-kyro | linear | D28S4 words, which exist between scenes only: the scene ends first (`pipe_zs_words`) | none: textured draws keep the closest mode | both; fog and two-texture batches checked |
 | 3dlabs-glint, 3dlabs-wildcat, sun-ffb | | | | memory without CPU mapping: closest mode |
 | trident-3dimage, powervr-pcx | | | | lossy at draw time or no depth buffer: closest mode |
 

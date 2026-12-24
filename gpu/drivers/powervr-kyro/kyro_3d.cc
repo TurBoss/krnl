@@ -567,6 +567,24 @@ uint32_t uv_round(float f) {
     return fbits(fm::fabs(b - f) < fm::fabs(a - f) ? b : a);
 }
 
+// The closest mode of the folded fog over a triangle, null for none
+const char* fog_note(const Draw& dr, const CVert* const v[3]) {
+    // the folded fog is linear per vertex: exact where the factor or the colours it scales hold still over the triangle
+    bool still_f = true, still_c = true;
+    for (uint32_t j = 1; j < 3; ++j) {
+        still_f &= fm::fabs(v[j]->a[kAttrSpec] - v[0]->a[kAttrSpec]) < 0.5f / 255;
+        for (uint32_t c = 1; c < 4; ++c)
+            still_c &= v[j]->a[kAttrCol + c] == v[0]->a[kAttrCol + c] && (!dr.spec || v[j]->a[kAttrSpec + c] == v[0]->a[kAttrSpec + c]);
+    }
+    if (!still_f && !still_c) return "fog factor across a triangle";
+    // GL clamps the colour sum before the fog, the card after it: equal while the sum stays below one
+    for (uint32_t j = 0; dr.spec && j < 3; ++j)
+        for (uint32_t c = 1; c < 4; ++c)
+            if ((dr.fold == kFoldReplace ? 1.0f : v[j]->a[kAttrCol + c]) + v[j]->a[kAttrSpec + c] > 1.0f + 0.5f / 255)
+                return "fog after a saturated secondary colour";
+    return nullptr;
+}
+
 // One triangle of clipped vertices for the card: 16.16 positions in the target, 1/w scaled to the largest being one, the
 // coordinates of repeated and mirrored textures moved by whole periods to the start of their range
 bool card_tri(KyroDev* d, const Draw& dr, const CVert* v[3], drm_kyro_triangle_state& t, drm_kyro_triangle_uv& uv,
@@ -588,24 +606,9 @@ bool card_tri(KyroDev* d, const Draw& dr, const CVert* v[3], drm_kyro_triangle_s
             const float period = w == 1 ? 2.0f : 1.0f, shift = fm::floor(lo / period) * period;
             for (uint32_t j = 0; j < 3; ++j) u[s][j][c] -= shift;
         }
-    // the folded fog is linear per vertex: exact where the factor or the colours it scales hold still over the triangle
     if (dr.fog && !dr.fog_noted) {
-        bool still_f = true, still_c = true;
-        for (uint32_t j = 1; j < 3; ++j) {
-            still_f &= fm::fabs(v[j]->a[kAttrSpec] - v[0]->a[kAttrSpec]) < 0.5f / 255;
-            for (uint32_t c = 1; c < 4; ++c)
-                still_c &= v[j]->a[kAttrCol + c] == v[0]->a[kAttrCol + c] && (!dr.spec || v[j]->a[kAttrSpec + c] == v[0]->a[kAttrSpec + c]);
-        }
-        if (!still_f && !still_c) note(&d->base, "fog factor across a triangle"), dr.fog_noted = true;
+        if (const char* why = fog_note(dr, v)) note(&d->base, why), dr.fog_noted = true;
     }
-    // GL clamps the colour sum before the fog, the card after it: equal while the sum stays below one
-    if (dr.fog && dr.spec && !dr.fog_noted)
-        for (uint32_t j = 0; j < 3 && !dr.fog_noted; ++j)
-            for (uint32_t c = 1; c < 4; ++c)
-                if ((dr.fold == kFoldReplace ? 1.0f : v[j]->a[kAttrCol + c]) + v[j]->a[kAttrSpec + c] > 1.0f + 0.5f / 255) {
-                    note(&d->base, "fog after a saturated secondary colour"), dr.fog_noted = true;
-                    break;
-                }
     for (uint32_t j = 0; j < 3; ++j) {
         drm_kyro_vertex_state& o = t.v[j];
         const float* a = v[j]->a;
@@ -677,6 +680,12 @@ bool scene_ready(KyroDev* d, const pipe::State& st, bool& empty_rect, pipe::Rect
     return true;
 }
 
+bool two_q(const Draw& dr, const tnl::Batch& b) {
+    for (uint32_t i = 0; dr.stages == 2 && i < b.verts; ++i)
+        if (b.tex(i, dr.unit[0])[3] != b.tex(i, dr.unit[1])[3]) return true;
+    return false;
+}
+
 bool kyro_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     KyroDev* d = dev_of(self);
     bool empty = false;
@@ -686,12 +695,7 @@ bool kyro_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     if (b.verts < 3 || empty) return true;
     Draw dr;
     if (!build_state(d, st, dr)) return false;
-    if (dr.stages == 2)
-        for (uint32_t i = 0; i < b.verts; ++i)
-            if (b.tex(i, dr.unit[0])[3] != b.tex(i, dr.unit[1])[3]) {
-                note(self, "projective coordinates of two textures"); // one 1/w for both
-                break;
-            }
+    if (two_q(dr, b)) note(self, "projective coordinates of two textures"); // one 1/w for both
     const Scene& s = d->scene;
     bool open = s.items.empty() || !same_item(s.items.back(), dr.item);
     for (uint32_t i = 0; i + 3 <= b.verts; i += 3) {
@@ -922,6 +926,52 @@ bool kyro_pipe_tex_read(FbDev* self, const pipe::Texture& t, uint32_t level, uin
     return tex_rows(dev_of(self), t, level, layer, x, y, w, h, static_cast<uint8_t*>(data), false);
 }
 
+// D28S4 words as the software pipe takes them (FbDev::pipe_zs_words): depth through binary32, the zero marker above all
+uint32_t d28_enc(float z) { return kyro_depth_pack(fbits(z), 0); }
+float d28_dec(uint32_t w) { return fm::from_bits(kyro_depth_unpack(w)); }
+const pipe::DepthCodec kD28S4{d28_enc, d28_dec, ~15u, 0, 4, false}, kD28{d28_enc, d28_dec, ~15u, 0, 0, false};
+
+// FbDev::pipe_zs_words: the words of a depth buffer, which hold them only between scenes
+const pipe::DepthCodec* kyro_pipe_zs_words(FbDev* self, const pipe::Texture& t, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t* words, bool write) {
+    KyroDev* d = dev_of(self);
+    Scene& s = d->scene;
+    if (!kyro_pipe_zs_size(self, t.fmt, t.width, t.height, 0) || x + w > t.width || y + h > t.height || !cpu_access(d, t.mem.vram, t.mem.size)) return nullptr;
+    if (s.zclear && s.zs.vram == t.mem.vram) zs_fill(d, s.zs, kyro_depth_pack(s.zclear_depth, s.zclear_stencil)), s.zclear = false;
+    const uint32_t pitch = zs_pitch(t.width) / 4;
+    volatile uint32_t* base = d->base.pixels + t.mem.vram / 4;
+    for (uint32_t j = 0; j < h; ++j)
+        for (uint32_t i = 0; i < w; ++i) {
+            volatile uint32_t& word = base[size_t{y + j} * pitch + x + i];
+            if (write) word = words[size_t{j} * w + i];
+            else words[size_t{j} * w + i] = word;
+        }
+    return t.fmt == PipeFmt::kZ24UnormS8Uint ? &kD28S4 : &kD28;
+}
+
+// FbDev::fixed_exact: the state without closest modes; batches with two textures or fog need their vertices
+bool kyro_fixed_exact(FbDev* self, const pipe::State& st) {
+    return fixed_exact_by_notes(*self, [&] {
+        Draw dr;
+        if (build_state(dev_of(self), st, dr)) self->fixed_batch_check = dr.stages == 2 || dr.fog;
+    });
+}
+
+// FbDev::fixed_batch_exact: the closest modes the vertices of b choose
+bool kyro_fixed_batch_exact(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    Draw dr;
+    bool on = false;
+    fixed_exact_by_notes(*self, [&] { on = build_state(dev_of(self), st, dr); });
+    if (!on) return true;
+    if (two_q(dr, b)) return pipe_decline(*self, "projective coordinates of two textures");
+    for (uint32_t i = 0; dr.fog && i + 3 <= b.verts; i += 3) {
+        CVert p[3];
+        for (uint32_t j = 0; j < 3; ++j) cvert_of(b, i + j, dr, p[j]);
+        const CVert* v[3] = {&p[0], &p[1], &p[2]};
+        if (const char* why = fog_note(dr, v)) return pipe_decline(*self, why);
+    }
+    return true;
+}
+
 // --- the device ---
 
 void kyro_flush(FbDev* self) { (void)render_scene(dev_of(self), false); }
@@ -989,6 +1039,7 @@ void init_pipe(KyroDev* d) {
     b.pipe_zs_size = kyro_pipe_zs_size;
     b.tnl_coord_min = -2.0f * kMaxRender, b.tnl_coord_max = 3.0f * kMaxRender; // clipped to the target here
     b.pipe_clear = kyro_pipe_clear, b.draw_tris = kyro_draw_tris;
+    b.fixed_exact = kyro_fixed_exact, b.fixed_batch_exact = kyro_fixed_batch_exact, b.pipe_zs_words = kyro_pipe_zs_words;
     b.hw_flush = kyro_flush, b.hw_wait_idle = kyro_wait_idle, b.hw_stop = kyro_wait_idle, b.hw_vram_free = kyro_vram_free;
     b.hw_set_scanout = kyro_set_scanout_3d;
     b.target_row_align = kTileH;

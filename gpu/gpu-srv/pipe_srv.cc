@@ -1683,7 +1683,7 @@ bool fixed_sw_target(fb::FbDev* dev, const pipe::Surface& s, const fb::ColorSurf
     if (s.samples > 1 || s.layers > 1 || !g_sw_backend.fmt_caps || (g_sw_backend.fmt_caps(s.fmt) & need) != need) return false;
     if (s.tiling) return c.tiling && dev->color_cpu_begin;
     pipe::TexelView v;
-    if (s.driver_zs || !s.pitch) return target_view(dev, s, v) || (dev->pipe_tex_read && dev->pipe_tex_write);
+    if (s.driver_zs || !s.pitch) return target_view(dev, s, v) || dev->pipe_zs_words || (dev->pipe_tex_read && dev->pipe_tex_write);
     return sw_visible(dev, s.mem);
 }
 
@@ -1808,6 +1808,12 @@ bool fixed_sw_tris(fb::FbDev* dev, const pipe::State& st, const fb::tnl::Batch& 
             return to.codec = v.codec, view(to, vram + at, v.pitch), true;
         }
         if (!t.driver_zs && t.pitch) return view(to, vram + t.mem.vram + uint64_t{box.y} * t.pitch + uint64_t{box.x} * bpp, t.pitch), true;
+        if (i && dev->pipe_zs_words) { // words of the driver's encoding
+            if (!f.rows[i].resize(size_t{box.w} * box.h * 4)) return false;
+            uint32_t* words = reinterpret_cast<uint32_t*>(f.rows[i].data());
+            if (!(to.codec = dev->pipe_zs_words(dev, target_texture(t), box.x, box.y, box.w, box.h, words, false))) return false;
+            return staged[i] = true, view(to, f.rows[i].data(), box.w * 4), true;
+        }
         if (!f.rows[i].resize(size_t{box.w} * box.h * bpp) ||
             !dev->pipe_tex_read(dev, target_texture(t), t.level, t.layer, box.x, box.y, box.w, box.h, f.rows[i].data()))
             return false;
@@ -1835,7 +1841,9 @@ bool fixed_sw_tris(fb::FbDev* dev, const pipe::State& st, const fb::tnl::Batch& 
     const pipe::Surface* t[2] = {&color, &zs};
     for (uint32_t i = 0; i < 2; ++i) {
         if (!t[i]->valid() || t[i]->tiling || (i && !zs_writes)) continue;
-        if (staged[i]) back &= dev->pipe_tex_write(dev, target_texture(*t[i]), t[i]->level, t[i]->layer, box.x, box.y, box.w, box.h, f.rows[i].data());
+        if (staged[i] && i && s.zs.codec)
+            back &= dev->pipe_zs_words(dev, target_texture(*t[i]), box.x, box.y, box.w, box.h, reinterpret_cast<uint32_t*>(f.rows[i].data()), true) != nullptr;
+        else if (staged[i]) back &= dev->pipe_tex_write(dev, target_texture(*t[i]), t[i]->level, t[i]->layer, box.x, box.y, box.w, box.h, f.rows[i].data());
         else if (dev->pipe_cpu_wrote) dev->pipe_cpu_wrote(dev, t[i]->mem.vram, t[i]->mem.size);
     }
     return ok && back;

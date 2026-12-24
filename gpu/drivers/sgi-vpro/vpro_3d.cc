@@ -416,6 +416,23 @@ bool build(VproDev* d, const pipe::State& st, Ctx& c, bool fill) {
     return true;
 }
 
+// FbDev::fixed_exact: the state as the board draws it, no closest mode
+bool vpro_fixed_exact(FbDev* self, const pipe::State& st) {
+    return fixed_exact_by_notes(*self, [&] {
+        Ctx c;
+        build(dev_of(self), st, c, true);
+    });
+}
+
+// FbDev::cpu_tex_view: the host copy of a level in rows, of blocks for BC1 - BC3
+bool vpro_cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    Layout l;
+    if (!t.driver_layout || t.depth != 1 || !tex_fmt_ok(t.fmt) || !layout(t.fmt, t.width, t.height, t.levels, l) || level >= l.n) return false;
+    v.off = t.mem.vram + l.off[level], v.pitch = l.pitch[level], v.slice = uint64_t{v.pitch} * l.rows[level];
+    v.width = fm::max(t.width >> level, 1u), v.height = fm::max(t.height >> level, 1u), v.fmt = t.fmt;
+    return v.off + v.slice <= self->vram_bytes;
+}
+
 // --- board words ---
 
 // The drawable of the GL paths with the flush and preamble (Mesa ody_emit_buffer); a window names its base in w3
@@ -892,6 +909,36 @@ void zs_rows(VproDev* d, const pipe::Texture& t, uint32_t x, uint32_t y, uint32_
         }
 }
 
+// EyeZ24 words as the software pipe takes them (FbDev::pipe_zs_words), the stencil of Z24S8 in bits 31:24
+uint32_t eyez24_enc(float z) { return depth_word(z); }
+float eyez24_dec(uint32_t w) { return w & 0xffffff ? static_cast<float>(eyez24_value(w) / kDepthScale) : 0.0f; }
+const pipe::DepthCodec kEyeZ24S8{eyez24_enc, eyez24_dec, 0xffffffu, 24, 8, true}, kEyeZ24{eyez24_enc, eyez24_dec, 0xffffffu, 0, 0, true};
+
+// FbDev::pipe_zs_words: rows of the host planes from the top, depth and stencil in one word
+const pipe::DepthCodec* vpro_pipe_zs_words(FbDev* self, const pipe::Texture& t, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t* words, bool write) {
+    VproDev* d = dev_of(self);
+    const uint32_t tw = t.width, th = t.height;
+    const uint64_t size = zs_bytes(tw, th);
+    if (!zs_fmt(t.fmt) || !(t.driver_zs || t.driver_layout) || x + w > tw || y + h > th || t.mem.vram + size > d->base.vram_bytes) return nullptr;
+    hw_wait_idle_hook(self);
+    uint8_t* z = host(d, t.mem.vram);
+    uint8_t* s = z + uint64_t{tw} * th * 4;
+    const bool z24 = t.fmt == PipeFmt::kZ24UnormS8Uint;
+    for (uint32_t j = 0; j < h; ++j)
+        for (uint32_t i = 0; i < w; ++i) {
+            const size_t at = size_t{th - 1 - (y + j)} * tw + x + i;
+            uint32_t& v = words[size_t{j} * w + i];
+            if (!write) {
+                v = (abi::rd_be32(z + at * 4) & 0xffffff) | (z24 ? uint32_t{s[at]} << 24 : 0u);
+                continue;
+            }
+            abi::wr_be32(z + at * 4, v & 0xffffff);
+            if (z24) s[at] = static_cast<uint8_t>(v >> 24);
+        }
+    if (write) cpu_wrote(d, t.mem.vram, size);
+    return d->dead ? nullptr : z24 ? &kEyeZ24S8 : &kEyeZ24;
+}
+
 bool tex_rows(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t* data,
               bool write) {
     VproDev* d = dev_of(self);
@@ -1026,6 +1073,7 @@ void init_pipe(FbDev& b) {
     b.pipe_tex_size = vpro_pipe_tex_size, b.pipe_tex_write = vpro_pipe_tex_write, b.pipe_tex_read = vpro_pipe_tex_read;
     b.pipe_zs_size = vpro_pipe_zs_size;
     b.pipe_clear = vpro_pipe_clear, b.pipe_blit = vpro_pipe_blit, b.draw_tris = vpro_draw_tris;
+    b.fixed_exact = vpro_fixed_exact, b.cpu_tex_view = vpro_cpu_tex_view, b.pipe_zs_words = vpro_pipe_zs_words;
 }
 
 } // namespace fb::vpro

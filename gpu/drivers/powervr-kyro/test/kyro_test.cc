@@ -604,9 +604,10 @@ void setup_rig() {
         }
         if (st.ds.stencil) f.alpha_func = PipeCompare::kAlways;
     };
-    // the fog folded into the vertex colours is exact with one fog factor per triangle
+    // the fog folded into the vertex colours is exact with one fog factor per triangle; untextured scenes draw a third of
+    // the other triangles, whose batches go to software
     g_rig.triangle = [](const P::State& st, fb::tnl::Vertex* v) {
-        if (st.ff->fog == abi::PipeFog::kOff) return;
+        if (st.ff->fog == abi::PipeFog::kOff || (!fb::tnl::tex_units(st) && one_in(3))) return;
         for (int k = 1; k < 3; ++k) v[k].spec = (v[k].spec & 0xffffffu) | (v[0].spec & 0xff000000u);
         for (int k = 0; k < 3; ++k) // colour sums below one
             for (int b = 0; b < 24; b += 8) {
