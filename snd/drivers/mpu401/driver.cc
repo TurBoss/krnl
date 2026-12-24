@@ -4,6 +4,7 @@
 
 #include "drivers/snd_drv.h"
 #include "common/klog.h"
+#include "hw/mpu401.h"
 
 namespace snd {
 namespace {
@@ -24,11 +25,7 @@ inline void io_delay() {
     (void)inb(0x80u);
 }
 
-constexpr uint8_t kMpuStatusDsr = 0x80u; // 0 = RX data available
-constexpr uint8_t kMpuStatusDrr = 0x40u; // 0 = TX ready for command/data
-constexpr uint8_t kMpuCmdUart   = 0x3Fu; // Enter dumb UART mode
-constexpr uint8_t kMpuCmdReset  = 0xFFu; // Reset MPU-401
-constexpr uint8_t kMpuAck       = 0xFEu;
+using namespace hw;
 
 struct Mpu401State {
     MidiDev  base{};
@@ -36,7 +33,7 @@ struct Mpu401State {
 
     bool wait_tx_ready() const {
         for (int i = 0; i < 4096; ++i) {
-            if ((inb(static_cast<uint16_t>(io_base + 1u)) & kMpuStatusDrr) == 0u) return true;
+            if ((inb(static_cast<uint16_t>(io_base + 1u)) & kMpuBusy) == 0u) return true;
             io_delay();
         }
         return false;
@@ -44,7 +41,7 @@ struct Mpu401State {
 
     bool wait_rx_ready() const {
         for (int i = 0; i < 4096; ++i) {
-            if ((inb(static_cast<uint16_t>(io_base + 1u)) & kMpuStatusDsr) == 0u) return true;
+            if ((inb(static_cast<uint16_t>(io_base + 1u)) & kMpuNoInput) == 0u) return true;
             io_delay();
         }
         return false;
@@ -79,7 +76,7 @@ int32_t mpu_read(MidiDev*, uint8_t* out, size_t max_len) {
     size_t got = 0;
     while (got < max_len) {
         const uint8_t st = inb(static_cast<uint16_t>(g_mpu.io_base + 1u));
-        if ((st & kMpuStatusDsr) != 0u) break;
+        if ((st & kMpuNoInput) != 0u) break;
         out[got++] = inb(g_mpu.io_base);
     }
     g_mpu.base.rx_bytes += got;
@@ -96,14 +93,14 @@ MidiDev* probe_mpu401_isa(abi::IoRing& ring) {
         return nullptr;
     }
 
-    constexpr uint16_t kPorts[] = {0x330u, 0x300u};
+    constexpr uint16_t kPorts[] = {kMpuBase, kMpuBase2};
     for (uint16_t port : kPorts) {
         // Floating ISA bus reads 0xFF on status port.
         if (inb(static_cast<uint16_t>(port + 1u)) == 0xFFu) continue;
         g_mpu = Mpu401State{};
         g_mpu.io_base = port;
-        if (!g_mpu.send_cmd_ack(kMpuCmdReset)) continue;
-        if (!g_mpu.send_cmd_ack(kMpuCmdUart)) continue;
+        if (!g_mpu.send_cmd_ack(kMpuReset)) continue;
+        if (!g_mpu.send_cmd_ack(kMpuUart)) continue;
 
         g_mpu.base.name = "mpu401-uart";
         g_mpu.base.hw_present = true;

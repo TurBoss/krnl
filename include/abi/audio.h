@@ -39,9 +39,13 @@ struct PcmRing {
 
 // What /dev/snd/opl3 takes besides text: each open has a chip of its own, the real one or an emulated one
 struct OplWrite {
-    uint8_t bank; // 0 or 1; text begins with a letter
+    uint8_t bank; // 0 or 1, or kOplLevel; text begins with a letter
     uint8_t reg, value, reserved;
     uint32_t at_us; // time of the write, from any start: the distances count
 };
+inline constexpr uint8_t kOplLevel = 2; // as a bank: `reg` is the volume of the left side and `value` that of the right, 255 at first
+
+// /dev/snd/midi takes MIDI messages as a cable does. The first program has the real port, if there is one, and all others a
+// General MIDI synthesizer.
 
 } // namespace abi

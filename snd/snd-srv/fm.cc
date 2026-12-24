@@ -13,21 +13,26 @@ void FmVoice::set(uint32_t bank, uint8_t reg, uint8_t value) {
     else if (!bank || chip->is_opl3) chip->write_reg(chip, static_cast<uint8_t>(bank), reg, value);
 }
 
-bool FmVoice::add(const abi::OplWrite* w, size_t n) {
-    if (chip) {
-        for (size_t i = 0; i < n; ++i) set(w[i].bank, w[i].reg, w[i].value);
-        return true;
-    }
-    if (!n) return true;
-    if (_next == _writes.size()) _writes.clear(), _next = 0;
-    // The first write, one that comes too late, and one from a clock that runs ahead set the time.
-    const int32_t ahead = static_cast<int32_t>(w[0].at_us - _now_us);
-    if (!playing || ahead < 0 || ahead > static_cast<int32_t>(4 * kDelayUs)) _now_us = w[0].at_us - kDelayUs;
-    return _writes.append(w, n);
+bool FmVoice::write(const abi::OplWrite* w, size_t n) {
+    if (!chip) return add(w, n);
+    for (size_t i = 0; i < n; ++i)
+        if (w[i].bank < 2u) set(w[i].bank, w[i].reg, w[i].value); // the real one has its own mixer
+    return true;
+}
+
+void FmVoice::take(const abi::OplWrite& w) {
+    if (w.bank == abi::kOplLevel) _level[0] = w.reg, _level[1] = w.value;
+    else _synth.write(w.bank, w.reg, w.value);
+}
+
+void FmVoice::make(int16_t* out, size_t frames) {
+    _synth.render(out, frames);
+    if (_level[0] == 255u && _level[1] == 255u) return;
+    for (size_t i = 0; i < frames * 2u; ++i) out[i] = static_cast<int16_t>(out[i] * _level[i % 2u] / 255);
 }
 
 void FmVoice::reset() {
-    _writes.clear(), _next = 0;
+    drop();
     if (!chip) {
         _synth = Opl3Synth{};
         return;
@@ -55,41 +60,6 @@ void FmVoice::note(uint32_t channel, uint32_t hz, bool on) {
     while ((fnum = static_cast<uint32_t>((uint64_t{hz} << (20u - block)) / Opl3Synth::kRate)) > 1023u && block < 7u) ++block;
     if (fnum > 1023u) fnum = 1023u;
     put(0xA0u + local, fnum & 0xFFu), put(0xB0u + local, 0x20u | block << 2 | fnum >> 8);
-}
-
-bool FmVoice::begin(uint32_t rate, uint32_t channels) {
-    _channels = channels, _at = kBlock;
-    return playing = _reader.set({Opl3Synth::kRate, 2, 16}, rate, channels);
-}
-
-void FmVoice::render(int16_t* out, size_t frames) {
-    while (frames) {
-        size_t n = frames;
-        for (; _next < _writes.size(); ++_next) {
-            const abi::OplWrite& w = _writes[_next];
-            const int32_t left = static_cast<int32_t>(w.at_us - _now_us);
-            if (left > 0) {
-                const uint64_t until = uint64_t{static_cast<uint32_t>(left)} * Opl3Synth::kRate / 1'000'000u + 1u;
-                if (until < n) n = static_cast<size_t>(until);
-                break;
-            }
-            _synth.write(w.bank, w.reg, w.value);
-        }
-        _synth.render(out, n);
-        out += n * 2u, frames -= n;
-        const uint64_t us = uint64_t{n} * 1'000'000u + _part;
-        _now_us += static_cast<uint32_t>(us / Opl3Synth::kRate), _part = static_cast<uint32_t>(us % Opl3Synth::kRate);
-    }
-}
-
-bool FmVoice::mix(int32_t* sum, size_t frames, uint32_t gain) {
-    while (frames) {
-        if (_at == kBlock) render(_block, kBlock), _at = 0;
-        size_t used = 0;
-        const size_t n = _reader.add(reinterpret_cast<const uint8_t*>(_block + _at * 2u), (kBlock - _at) * 4u, gain, sum, frames, used);
-        _at += used / 4u, sum += n * _channels, frames -= n;
-    }
-    return playing = _next < _writes.size() || !_synth.silent();
 }
 
 // --- All ---
@@ -131,12 +101,12 @@ void Fm::close(abi::IoRing& /*ring*/, uint32_t id) {
 int32_t Fm::write(abi::IoRing& ring, uint32_t id, const char* p, size_t n) {
     FmVoice* const v = find(id);
     if (!v || !n) return abi::kErrInval;
-    if (static_cast<uint8_t>(p[0]) < 2u) {
+    if (static_cast<uint8_t>(p[0]) <= abi::kOplLevel) {
         if (n % sizeof(abi::OplWrite)) return abi::kErrInval;
         usr::Vec<abi::OplWrite> w;
         if (!w.resize(n / sizeof(abi::OplWrite))) return abi::kErrNoMem;
         __builtin_memcpy(w.data(), p, n);
-        if (!v->add(w.data(), w.size())) return abi::kErrNoMem;
+        if (!v->write(w.data(), w.size())) return abi::kErrNoMem;
     } else {
         constexpr size_t kNumbers = 3;
         uint32_t number[kNumbers]{};

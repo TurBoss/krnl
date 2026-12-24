@@ -6,6 +6,7 @@
 #include "common/shm_map.h"
 #include "snd-srv/card.h"
 #include "snd-srv/fm.h"
+#include "snd-srv/midi.h"
 
 KRNL_MOD_NAME("snd-srv");
 KRNL_MOD_ROLE("snd");
@@ -28,6 +29,12 @@ struct Endpoint {
     uint8_t card;
 };
 
+uint64_t now_us(abi::IoRing& ring) {
+    abi::ClockTime t{};
+    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClock, 0, reinterpret_cast<uintptr_t>(&t), sizeof(t), 0, 258));
+    return t.sec * 1'000'000u + t.nsec / 1000u;
+}
+
 class Server {
 public:
     explicit Server(abi::IoRing& ring) : _ring(ring) {}
@@ -46,7 +53,7 @@ private:
     snd::Card _cards[snd::kMaxSndCards]{};
     size_t _card_count = 0;
     snd::Fm _fm{};
-    snd::MidiDev* _midi = nullptr;
+    snd::Midi _midi{};
     usr::Vec<Endpoint> _endpoints{};
     uint32_t _seq_card = 0, _seq_events = 0;
 };
@@ -61,7 +68,7 @@ void Server::serve(Node node, uint32_t card) {
     case Node::kControl: n = usr::fmt_buf(path, "/dev/snd/controlC%u", card); break;
     case Node::kSeq: n = usr::fmt_buf(path, "/dev/snd/seq"); break;
     case Node::kOpl3: n = usr::fmt_buf(path, "/dev/snd/opl3"), flags = abi::kServeOpenNotify; break;
-    case Node::kMidi: n = usr::fmt_buf(path, "/dev/snd/midi"); break;
+    case Node::kMidi: n = usr::fmt_buf(path, "/dev/snd/midi"), flags = abi::kServeOpenNotify; break;
     }
     const int32_t handle = usr::ring_call(_ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(path), static_cast<uint32_t>(n), flags, 240), 0660, abi::kGidAudio));
     if (handle >= 0) (void)_endpoints.push({handle, node, static_cast<uint8_t>(card)});
@@ -73,14 +80,14 @@ bool Server::init() {
     for (size_t i = 0; i < found; ++i)
         if (_cards[_card_count].init(probed[i], static_cast<uint32_t>(_card_count))) ++_card_count;
     _fm.init(snd::probe_opl3_isa(_ring), _card_count ? &_cards[0] : nullptr);
-    _midi = snd::probe_mpu401_isa(_ring);
+    _midi.init(snd::probe_mpu401_isa(_ring), _card_count ? &_cards[0] : nullptr);
     for (uint32_t i = 0; i < _card_count; ++i) {
         serve(Node::kPcm, i);
         if (_cards[i].drv->read_pcm) serve(Node::kCapture, i);
         serve(Node::kControl, i);
     }
     if (_fm.available()) serve(Node::kOpl3);
-    if (_midi) serve(Node::kMidi);
+    if (_midi.available()) serve(Node::kMidi);
     if (_endpoints.empty()) return false;
     serve(Node::kSeq);
     return true;
@@ -155,25 +162,21 @@ int32_t Server::answer(const Endpoint& e, const abi::IpcMsg& msg) {
     if (e.node == Node::kCapture) return card.capture(_ring, msg, buf);
     if (e.node == Node::kOpl3 && op == abi::OpCode::kOpen) return _fm.open();
     if (e.node == Node::kOpl3 && op == abi::OpCode::kClose) return _fm.close(_ring, msg.fid), 0;
+    if (e.node == Node::kMidi && op == abi::OpCode::kOpen) return _midi.open();
+    if (e.node == Node::kMidi && op == abi::OpCode::kClose) return _midi.close(msg.fid), 0;
     if (!buf || !msg.len) return abi::kErrInval;
     if (op == abi::OpCode::kRead) {
         if (e.node != Node::kMidi) return read_text(e, msg, buf);
-        return _midi->read ? _midi->read(_midi, reinterpret_cast<uint8_t*>(buf), msg.len) : abi::kErrInval;
+        return _midi.read(msg.fid, reinterpret_cast<uint8_t*>(buf), msg.len);
     }
     if (op != abi::OpCode::kWrite) return abi::kErrInval;
     switch (e.node) {
     case Node::kControl: return card.control(_ring, buf, msg.len, msg.client_uid == 0);
     case Node::kSeq: return seq(buf, msg.len);
     case Node::kOpl3: return _fm.write(_ring, msg.fid, buf, msg.len);
-    case Node::kMidi: return _midi->write ? _midi->write(_midi, reinterpret_cast<const uint8_t*>(buf), msg.len) : abi::kErrInval;
+    case Node::kMidi: return _midi.write(_ring, msg.fid, reinterpret_cast<const uint8_t*>(buf), msg.len, now_us(_ring));
     default: return abi::kErrInval;
     }
-}
-
-uint64_t now_us(abi::IoRing& ring) {
-    abi::ClockTime t{};
-    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClock, 0, reinterpret_cast<uintptr_t>(&t), sizeof(t), 0, 258));
-    return t.sec * 1'000'000u + t.nsec / 1000u;
 }
 
 void Server::run() {

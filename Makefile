@@ -2657,11 +2657,11 @@ $(USER_DIR)/snd_opl3.o: snd/drivers/opl3/driver.cc $(HW_HDRS) $(SND_DRV_H) user/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-$(USER_DIR)/snd_mpu401.o: snd/drivers/mpu401/driver.cc $(SND_DRV_H) user/common/klog.h $(ABI_HDRS)
+$(USER_DIR)/snd_mpu401.o: snd/drivers/mpu401/driver.cc $(HW_HDRS) $(SND_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-SND_SRV_OBJS := $(patsubst %,$(USER_DIR)/snd-srv_%.o,main card fm opl3 output stream)
+SND_SRV_OBJS := $(patsubst %,$(USER_DIR)/snd-srv_%.o,main card fm midi midi_synth opl3 output stream)
 
 $(SND_SRV_OBJS): $(USER_DIR)/snd-srv_%.o: snd/snd-srv/%.cc $(wildcard snd/snd-srv/*.h) user/common/vec.h user/common/mem.h $(SND_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)

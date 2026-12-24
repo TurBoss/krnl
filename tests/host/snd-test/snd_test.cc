@@ -3,8 +3,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "snd-srv/convert.h"
+#include "snd-srv/midi_synth.h"
 #include "snd-srv/opl3.h"
 #include "common/pcm_position.h"
+
+#include "vrtl/sb_adpcm.h"
 
 #include <cmath>
 #include <cstdio>
@@ -217,13 +220,113 @@ void opl3() {
     }
 }
 
+std::vector<double> render(snd::MidiSynth& s, double seconds) {
+    std::vector<int16_t> v(static_cast<size_t>(seconds * snd::Opl3Synth::kRate) * 2u);
+    s.render(v.data(), v.size() / 2u);
+    std::vector<double> d;
+    for (size_t i = 0; i < v.size(); i += 2) d.push_back((v[i] + v[i + 1]) / 8168.0);
+    return d;
+}
+
+void send(snd::MidiSynth& s, std::initializer_list<int> bytes) {
+    for (const int b : bytes) s.write(static_cast<uint8_t>(b));
+}
+
+// The compressed formats of the Sound Blaster. ffmpeg has the same samples at half the scale.
+void adpcm() {
+    constexpr uint8_t kBytes[] = {128, 0x47, 0xE1, 0x7F, 0x00, 0x9C, 0xF3};
+    const std::vector<int> want[] = {{128, 132, 139, 127, 131, 159, 103, 103, 103, 101, 93, 79, 91}, {128, 130, 131, 130, 124, 124, 126, 138, 114, 106, 106, 106, 106, 106, 103, 103, 100, 100, 99}, {128, 132, 132, 136, 128, 112, 112, 112, 120, 136, 104, 72, 40, 40, 40, 40, 40, 40, 44, 36, 36, 28, 12, 12, 0}};
+    for (uint32_t codes = 2; codes <= 4; ++codes) {
+        vrtl::SbAdpcm a;
+        a.start(codes, true);
+        std::vector<int> got;
+        for (const uint8_t b : kBytes)
+            for (a.put(b); !a.empty();) got.push_back(a.next());
+        check(got == want[codes - 2], "ADPCM", codes);
+    }
+}
+
+// The loudest 50 ms
+double loudness(const std::vector<double>& s) {
+    double most = 0;
+    for (size_t at = 0; at + 2486 <= s.size(); at += 1243) most = std::max(most, rms({s.begin() + static_cast<long>(at), s.begin() + static_cast<long>(at) + 2486}));
+    return most;
+}
+
+void midi(bool table) {
+    constexpr double kRate = snd::Opl3Synth::kRate, kA4 = 440;
+    for (int program = 0; program < 128; ++program) { // each instrument sounds at its pitch, about as loud as the others, and ends
+        snd::MidiSynth s;
+        send(s, {0xC0, program, 0x90, 69, 100});
+        const std::vector<double> d = render(s, 1);
+        const double loud = loudness(d);
+        // The share of the energy that harmonics have where it is loudest
+        const long n = static_cast<long>(kRate / 10);
+        std::vector<double> best;
+        for (long at = 0; at + n <= static_cast<long>(d.size()); at += n / 2)
+            if (std::vector<double> w(d.begin() + at, d.begin() + at + n); rms(w) > rms(best.empty() ? std::vector<double>(1) : best)) best = w;
+        double mean = 0; // some waves have an offset
+        for (const double v : best) mean += v / n;
+        for (double& v : best) v -= mean;
+        double tuned = 0;
+        const double hz = kA4 * std::pow(2, snd::kGmPatches[program].transpose / 12.0) / 2;
+        for (int k = 1; k < 48; ++k) tuned += std::pow(part(best, kRate, hz * k), 2) / 2;
+        tuned /= std::pow(rms(best), 2);
+        send(s, {0x80, 69, 0});
+        render(s, 6);
+        if (table) printf("%3d loud %.3f tuned %.3f %s\n", program, loud, tuned, s.silent() ? "" : "goes on");
+        check(loud > 0.05 && loud < 0.8, "instrument's loudness", program + loud);
+        if (program < 118) check(tuned > (program == 116 ? 0.2 : 0.35), "instrument's pitch", program + tuned);
+        check(s.silent(), "instrument ends", program);
+    }
+    for (int drum = 35; drum <= 81; ++drum) {
+        snd::MidiSynth s;
+        send(s, {0x99, drum, 100});
+        const double loud = loudness(render(s, 0.5));
+        if (table) printf("drum %d loud %.3f\n", drum, loud);
+        check(loud > 0.04 && loud < 0.8, "drum", drum + loud);
+    }
+    { // running status, a clock within a message, volume, bend, and the pedal
+        snd::MidiSynth s;
+        send(s, {0xF0, 0x7E, 0x7F, 0x09, 0x01, 0xF7, 0xC0, 73, 0x90, 60, 0xF8, 100, 69, 100, 60, 0});
+        render(s, 0.3);
+        std::vector<double> d = render(s, 1);
+        const double before = part(d, kRate, kA4);
+        check(before > 0.05 && part(d, kRate, 261.63) < before / 20, "running status", before);
+        send(s, {0xB0, 7, 50});
+        const double quiet = part(render(s, 1), kRate, kA4);
+        check(std::abs(20 * std::log10(before / quiet) - 40 * std::log10(100 / 50.0)) < 1.5, "volume", 20 * std::log10(before / quiet));
+        send(s, {0xE0, 0, 0});
+        d = render(s, 1);
+        check(part(d, kRate, 392) > quiet / 2 && part(d, kRate, kA4) < quiet / 10, "bend by two semitones");
+        send(s, {0xB0, 64, 127, 0x80, 69, 0});
+        check(rms(render(s, 1)) > quiet / 4, "held by the pedal");
+        send(s, {0xB0, 64, 0});
+        render(s, 3);
+        check(s.silent(), "pedal up");
+    }
+    { // more notes than voices: the last ones sound
+        snd::MidiSynth s;
+        send(s, {0xC0, 16});
+        for (int n = 40; n < 64; ++n) send(s, {0x90, n, 100});
+        render(s, 0.2);
+        check(part(render(s, 1), kRate, 440 * std::pow(2, (63 - 69) / 12.0)) > 0.04, "last note");
+        send(s, {0xB0, 123, 0});
+        render(s, 2);
+        check(s.silent(), "all notes off");
+    }
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool table = argc > 1 && !strcmp(argv[1], "--instruments");
     positions();
     conversion();
     mixing();
     opl3();
+    midi(table);
+    adpcm();
     printf("snd_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }

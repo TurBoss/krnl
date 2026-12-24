@@ -5,37 +5,27 @@
 #pragma once
 
 #include "snd-srv/card.h"
-#include "snd-srv/opl3.h"
+#include "snd-srv/timed_synth.h"
 
 namespace snd {
 
-class FmVoice final : public Source {
+class FmVoice final : public TimedSynth<abi::OplWrite, FmVoice> {
 public:
     uint32_t id = 0;
     Opl3Dev* chip = nullptr; // nullptr: emulated
 
-    // By the distances between the times of the writes
-    bool add(const abi::OplWrite* w, size_t n);
+    bool write(const abi::OplWrite* w, size_t n); // by the distances between their times
     void set(uint32_t bank, uint8_t reg, uint8_t value); // at once
     void reset();
     void note(uint32_t channel, uint32_t hz, bool on);
 
-    bool begin(uint32_t rate, uint32_t channels) override;
-    bool mix(int32_t* sum, size_t frames, uint32_t gain) override;
+    void take(const abi::OplWrite& w);
+    void make(int16_t* out, size_t frames);
+    bool silent() const { return _synth.silent(); }
 
 private:
-    static constexpr uint32_t kDelayUs = 25'000; // of a write, as the mixer asks for several ms at once
-    static constexpr size_t kBlock = 64;         // frames
-    void render(int16_t* out, size_t frames);
-
     Opl3Synth _synth{};
-    PcmReader _reader{};
-    uint32_t _channels = 2;
-    usr::Vec<abi::OplWrite> _writes{};
-    size_t _next = 0;          // of them
-    uint32_t _now_us = 0, _part = 0; // time of the next frame, and its fraction in 1 / kRate us
-    int16_t _block[kBlock * 2] = {};
-    size_t _at = kBlock; // in it
+    uint8_t _level[2] = {255, 255}; // of both sides
 };
 
 class Fm {

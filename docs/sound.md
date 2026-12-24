@@ -9,6 +9,7 @@
 | `controlC<N>` | state of the card; commands `vol 0..100`, `mute 0/1`, `toggle`, `louder`, `quieter`, `beep` |
 | `seq` | simple tones: `note HZ MS` |
 | `opl3` | an FM synthesizer for each open |
+| `midi` | the MIDI port, or a General MIDI synthesizer for each open |
 
 The interface is in `include/abi/audio.h`, a client for C++ in `user/common/pcm_stream.h`.
 
@@ -45,10 +46,18 @@ same rings.
 A program writes registers to `/dev/snd/opl3`, either as `OplWrite` records with the time of each, or as text:
 `reg BANK REGISTER VALUE`, `note CHANNEL HZ 0/1`, `reset`. The first program has the real chip if the machine has an OPL3.
 All others, and all programs on other machines, have an emulated OPL3 each (`snd/snd-srv/opl3.cc`), which is mixed into
-card 0. Without a card, a real OPL2 is used, too.
+card 0. Without a card, a real OPL2 is used, too. An `OplWrite` with the bank `kOplLevel` sets the volume of an emulated one.
+
+## MIDI
+
+`/dev/snd/midi` takes the bytes of a MIDI cable. The first program has the MPU-401 of the machine, if there is one; it does
+not tell whether something is connected to it. All others have a synthesizer (`snd/snd-srv/midi_synth.cc`) of 18 voices with
+two operators each on an emulated OPL3: the 128 instruments and the drums of General MIDI, volume, expression, pan, pitch
+bend and its range, vibrato and the pedal. Bytes play in the distances in which they came. The instruments
+(`gm_bank.h`) have been made for it; `tests/host/snd-test/build.sh --instruments` measures their loudness and pitch.
 
 ## Tests
 
-`tests/host/snd-test/build.sh` tests conversion, mixing and the synthesizer on the host. `scripts/test-snd.py` plays
+`tests/host/snd-test/build.sh` tests conversion, mixing and the synthesizers on the host. `scripts/test-snd.py` plays
 several programs at a time on HDA, AC'97, USB, Sound Blaster 16 and VirtIO cards of QEMU and measures their tones in what
 the card has played.
