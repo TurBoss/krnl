@@ -4,7 +4,7 @@
 
 #include "drivers/apple-agx/cg_lir.h"
 
-namespace fb::agx::cg {
+namespace fb::apple_agx::cg {
 namespace {
 
 using gpu::Vec;
@@ -371,4 +371,4 @@ bool allocate_and_emit(Lir& lir, Program& out) {
     return false;
 }
 
-} // namespace fb::agx::cg
+} // namespace fb::apple_agx::cg

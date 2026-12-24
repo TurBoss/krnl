@@ -4,7 +4,7 @@
 
 #include "drivers/apple-agx/isa.h"
 
-namespace fb::agx::isa {
+namespace fb::apple_agx::isa {
 
 namespace {
 
@@ -572,4 +572,4 @@ void Emitter::wait_pix(uint32_t i, uint32_t j) {
     put(_out, w, 4);
 }
 
-} // namespace fb::agx::isa
+} // namespace fb::apple_agx::isa

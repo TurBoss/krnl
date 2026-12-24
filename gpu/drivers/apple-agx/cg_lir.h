@@ -10,7 +10,7 @@
 #include "drivers/apple-agx/compiler.h"
 #include "drivers/apple-agx/isa.h"
 
-namespace fb::agx::cg {
+namespace fb::apple_agx::cg {
 
 inline constexpr uint32_t kNoV = ~0u;
 
@@ -92,4 +92,4 @@ struct Lir {
 // Liveness, allocation within the 128 registers (r0 reserved for the mask stack) and encoding
 bool allocate_and_emit(Lir& lir, Program& out);
 
-} // namespace fb::agx::cg
+} // namespace fb::apple_agx::cg

@@ -13,7 +13,7 @@
 // rendered at dougallj.github.io/applegpu/docs.html), cited per instruction as "applegpu.py:<line>" of revision
 // main as of 2026-12-24. Fields no public source explains carry the values Mesa's early asahi compiler emits
 // (src/asahi/compiler/agx_pack.c, agx_compile.c) and are marked UNVERIFIED.
-namespace fb::agx::isa {
+namespace fb::apple_agx::isa {
 
 // Register file: 128 32-bit GPRs r0..r127 (halves r0l/r0h numbered 0, 1, ...), r0l is the execution mask
 // stack counter; 256 32-bit uniform registers (512 halves). Thread groups are 32 wide.
@@ -175,4 +175,4 @@ private:
     gpu::Vec<uint8_t>& _out;
 };
 
-} // namespace fb::agx::isa
+} // namespace fb::apple_agx::isa

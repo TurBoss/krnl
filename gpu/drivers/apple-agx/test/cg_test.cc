@@ -20,7 +20,7 @@ void* malloc(size_t n) { return std::malloc(n); }
 void free(void* p) { std::free(p); }
 } // namespace usr
 
-using namespace fb::agx;
+using namespace fb::apple_agx;
 namespace sh = gpu::shader;
 namespace ip = gpu::shader::interp;
 using agxsim::f;

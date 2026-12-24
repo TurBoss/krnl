@@ -4,7 +4,7 @@
 
 #include "drivers/apple-agx/cg_lir.h"
 
-namespace fb::agx {
+namespace fb::apple_agx {
 namespace cg {
 namespace {
 
@@ -962,4 +962,4 @@ bool compile(const gpu::shader::Module& m, const Key& key, Program& out) {
     return false;
 }
 
-} // namespace fb::agx
+} // namespace fb::apple_agx

@@ -15,7 +15,7 @@ void* malloc(size_t n) { return std::malloc(n); }
 void free(void* p) { std::free(p); }
 } // namespace usr
 
-using namespace fb::agx::isa;
+using namespace fb::apple_agx::isa;
 
 static int g_fail = 0, g_pass = 0;
 

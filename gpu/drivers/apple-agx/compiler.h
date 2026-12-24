@@ -15,7 +15,7 @@
 // r5 and r6 (agx_compile.c:155), outputs go to varying slots with st_var, position first. Fragment shaders read
 // coefficient register 0 as 1/w and 1 as z (agx_compile.c:378, agx_remap_varyings_fs), their inputs from slot 2 on.
 // Vertex attributes are loaded by the shader (agx_compile.c:150 "AGX appears to lack support for vertex attributes").
-namespace fb::agx {
+namespace fb::apple_agx {
 
 inline constexpr uint32_t kMaxAttribs = 16, kMaxRenderTargets = 8, kMaxTexUnits = 16;
 inline constexpr uint32_t kVsVertexIdReg = 5, kVsInstanceIdReg = 6; // UNVERIFIED beyond Mesa's use
@@ -87,4 +87,4 @@ struct Program {
 // Compiles a validated module; false with Program::error set when the module needs what this backend lacks
 bool compile(const gpu::shader::Module& m, const Key& key, Program& out);
 
-} // namespace fb::agx
+} // namespace fb::apple_agx
