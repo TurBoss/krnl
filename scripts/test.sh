@@ -60,6 +60,10 @@ test_arch() {
     local dl_pattern='\[dltest\] PASS \(needed=OK ctor=OK tls=OK pthread_tls=OK dlopen=OK fork=OK\)'
     # ld.lld creates no relocatable programs for it
     [[ $arch == sparc64 ]] && pie_pattern='\[sh\] pie SKIP' && dl_pattern='\[sh\] dltest SKIP'
+    # Arches that boot with a device tree in QEMU: the HAL has to pass it
+    local fdt_pattern=''
+    [[ $arch == ppc || $arch == ppc64 || $arch == aarch64 || $arch == riscv64 || $arch == riscv32 || $arch == sparc64 ]] &&
+        fdt_pattern='\[kern\] fdt: nodes=[1-9]'
     rm -f build/test-disk.img
     echo "=== Testing ARCH=${arch}${2:+ -smp $cpus} ==="
     if [[ "${arch}" == "mips64" ]]; then
@@ -149,6 +153,7 @@ test_arch() {
         '\[sh\] socketpair OK \(duplex=OK shm_pass=OK hup=OK exit=0\)' \
         "$pie_pattern" \
         "$dl_pattern" \
+        "$fdt_pattern" \
         '\[sh\] demand_paging OK \(lazy=OK stack_grow=OK guard=OK exit=0\)' \
         '\[sh\] lost_memory OK \(perf=OK init=OK blk=OK killed=OK\)' \
         '\[sh\] dyn_args OK \(argc=24 exit=0\)' \
