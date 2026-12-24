@@ -1,5 +1,5 @@
 // Host test: each open of /dev/dri/card0 is a client of its own, with its objects and losses; the process keeps the screen,
-// its memory objects and the refusal after three guilty resets
+// its memory objects and the refusal after three guilty resets; the driver hears of the last file's close
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -21,6 +21,7 @@ std::vector<uint32_t> g_vram(kVram / 4);
 fb::FbDev g_card;
 std::atomic<uint64_t> g_token, g_done;
 fb::GpuWork g_engine; // one engine: each copy is one request
+std::atomic<uint32_t> g_last_clients, g_bos_at_last; // hw_last_client calls, the BOs then
 
 // One open of the device, by its opener or by a process that inherited it
 struct File {
@@ -90,6 +91,7 @@ struct File {
         r.op = static_cast<uint32_t>(abi::DrmOp::kModeSetCrtc), r.handle = abi::kDrmHandleScanout;
         return call(r);
     }
+    int32_t fill(uint32_t rgb) { return submit({abi::kDrmHandleScanout, 0, 0, 8, 8, rgb}, GpuCmdOp::kFillRect); }
     void leave() { mock::g_kernel.close_drm(pid, fid); }
 };
 
@@ -190,6 +192,23 @@ void screen() {
     n.leave(), o.leave();
 }
 
+// A forked client draws into the screen and is killed with the last descriptor of the file: the kernel's close at its
+// exit (kern finish_exit, close_task_fds) is the last close, the driver hears of it once its objects are gone
+void last_client() {
+    const uint32_t before = g_last_clients;
+    File a(50), o(52);
+    File c(a, 51);
+    const uint32_t x = c.buffer(0x7777);
+    check(x && c.fill(0x00ff00) >= 0 && c.holds(x, 0x7777) && g_vram[0] == 0x00ff00, "the child draws into the screen");
+    o.leave();
+    check(g_last_clients == before, "another file still open: no last client");
+    mock::g_kernel.close_drm(51, a.fid); // the parent closed its descriptor, the child is killed
+    check(g_last_clients == before + 1 && g_bos_at_last == 0, "the last file closed at the exit: hw_last_client once, after its objects");
+    File n(53);
+    n.leave();
+    check(g_last_clients == before + 2, "each time no file is left");
+}
+
 } // namespace
 
 fb::FbDev* fb::probe_fb(abi::IoRing&) {
@@ -204,6 +223,11 @@ fb::FbDev* fb::probe_fb(abi::IoRing&) {
         return true;
     };
     d.hw_work = [](fb::FbDev*, uint32_t n, fb::GpuWork& w) { return !n && (w = g_engine, true); };
+    d.hw_last_client = [](fb::FbDev*) {
+        uint32_t n = 0;
+        for (const GemBo& bo : g_gem_bos) n += bo.used;
+        g_bos_at_last = n, ++g_last_clients;
+    };
     d.pipe_draw = [](fb::FbDev*, gpu::pipe::State&, const gpu::pipe::Draw&) { return false; };
     d.pipe_copy = [](fb::FbDev*, uint64_t to, uint64_t from, uint64_t n) {
         memmove(reinterpret_cast<uint8_t*>(g_vram.data()) + to, reinterpret_cast<uint8_t*>(g_vram.data()) + from, n);
@@ -221,6 +245,7 @@ int main() {
     inherited();
     guilty();
     screen();
+    last_client();
     printf("file_test: %d checks, %d failed\n", g_checks, g_failed);
     fflush(stdout);
     _Exit(g_failed != 0);

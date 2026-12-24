@@ -200,6 +200,9 @@ struct FbDev {
     // Optional driver-specific mode list (appends to `out`; nullptr = gpu-srv synthesizes from EDID/VESA).
     void (*hw_get_modes)(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) = nullptr;
     bool (*hw_set_scanout)(FbDev* self, uint32_t vram_off, bool vsync) = nullptr;
+    // The last DRM file closed (also at the client's exit), after its objects were released: an add-on display gives
+    // the monitor back. Only when the client count reaches 0; waits for the GPU no longer than hw_set_scanout.
+    void (*hw_last_client)(FbDev* self) = nullptr;
     // A display-side fence. Queue a completed frame, poll the latch, then
     // retire it with hw_set_scanout on the same offset before reusing either BO.
     bool (*hw_queue_scanout)(FbDev* self, uint32_t vram_off) = nullptr;

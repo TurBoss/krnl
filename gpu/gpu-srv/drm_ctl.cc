@@ -665,6 +665,7 @@ void close_drm_file(abi::IoRing& ring, fb::FbDev* dev, gpusrv::FileId file) {
     for (uint32_t u : c->users)
         if (!has_drm_file(u)) release_client_shms(ring, u);
     usr::destroy(c);
+    if (g_drm_clients.size() == 0u && dev && dev->hw_last_client) dev->hw_last_client(dev);
 }
 
 void handle_drm_req(abi::IoRing& ring, fb::FbDev* dev, DrmClientCtx& cctx, const char* buf, size_t len, int32_t pass_fd) {
