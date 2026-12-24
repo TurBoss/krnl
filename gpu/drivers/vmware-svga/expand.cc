@@ -253,6 +253,27 @@ const char* lines(const ExpandKey& k, S::Module& m) {
     g.op(Op::kSel, S::rdst(sh, 0x3), S::rsrc(sh), g.c(kSm4RowGs + 1, S::swz_rep(3)), S::neg(g.c(kSm4RowGs + 1, S::swz_rep(3))));
     g.op(Op::kSel, S::rdst(sh, 0x1), S::rsrc(xm, S::swz_rep(0)), S::rsrc(sh, S::swz_rep(0)), g.f1(0));
     g.op(Op::kSel, S::rdst(sh, 0x2), S::rsrc(xm, S::swz_rep(0)), g.f1(0), S::rsrc(sh, S::swz_rep(1)));
+    const uint32_t sp = m.temp();
+    if (g.stip != ~0u) { // the centre of the first pixel the rasteriser lights along the major axis (geom_rules.h line_span)
+        g.op(Op::kSel, S::rdst(sp, 0x1), S::rsrc(xm, S::swz_rep(0)), S::rsrc(wa, S::swz_rep(0)), S::rsrc(wa, S::swz_rep(1)));
+        g.op(Op::kSel, S::rdst(sp, 0x2), S::rsrc(xm, S::swz_rep(0)), S::rsrc(dd, S::swz_rep(0)), S::rsrc(dd, S::swz_rep(1)));
+        g.op(Op::kMax, S::rdst(sp, 0x1), S::rsrc(sp, S::swz_rep(0)), g.f1(-131072.0f));
+        g.op(Op::kMin, S::rdst(sp, 0x1), S::rsrc(sp, S::swz_rep(0)), g.f1(131072.0f));
+        // snapped to sub-pixels, halves away from zero
+        g.op(Op::kMad, S::rdst(sp, 0x4), S::abs(S::rsrc(sp, S::swz_rep(0))), g.f1(256.0f), g.f1(0.5f));
+        g.op(Op::kFloor, S::rdst(sp, 0x4), S::rsrc(sp, S::swz_rep(2)));
+        g.op(Op::kSlt, S::rdst(sp, 0x8), S::rsrc(sp, S::swz_rep(0)), g.f1(0));
+        g.op(Op::kSel, S::rdst(sp, 0x4), S::rsrc(sp, S::swz_rep(3)), S::neg(S::rsrc(sp, S::swz_rep(2))), S::rsrc(sp, S::swz_rep(2)));
+        // the end a sub-pixel back: forward ceil((s - 129) / 256), backward floor((s - 128) / 256)
+        g.op(Op::kSlt, S::rdst(sp, 0x8), g.f1(0), S::rsrc(sp, S::swz_rep(1)));
+        g.op(Op::kSel, S::rdst(sp, 0x2), S::rsrc(sp, S::swz_rep(3)), g.f1(-129.0f), g.f1(-128.0f));
+        g.op(Op::kAdd, S::rdst(sp, 0x2), S::rsrc(sp, S::swz_rep(2)), S::rsrc(sp, S::swz_rep(1)));
+        g.op(Op::kMul, S::rdst(sp, 0x2), S::rsrc(sp, S::swz_rep(1)), g.f1(1.0f / 256.0f));
+        g.op(Op::kCeil, S::rdst(sp, 0x4), S::rsrc(sp, S::swz_rep(1)));
+        g.op(Op::kFloor, S::rdst(sp, 0x1), S::rsrc(sp, S::swz_rep(1)));
+        g.op(Op::kSel, S::rdst(sp, 0x1), S::rsrc(sp, S::swz_rep(3)), S::rsrc(sp, S::swz_rep(2)), S::rsrc(sp, S::swz_rep(0)));
+        g.op(Op::kAdd, S::rdst(sp, 0x1), S::rsrc(sp, S::swz_rep(0)), g.f1(0.5f));
+    }
     // b - o, a - o, b + o, a + o
     const uint32_t prov = k.first ? 0 : 1;
     for (uint32_t v = 0; v < 4; ++v) {
@@ -269,7 +290,7 @@ const char* lines(const ExpandKey& k, S::Module& m) {
         if (g.prim_out != ~0u) g.op(Op::kMov, S::odst(g.prim_out), S::isrc(g.prim_in));
         if (g.sprite != ~0u) g.op(Op::kMov, S::odst(g.sprite), g.f(0, 0, 0, 1)); // kPointCoord of lines
         if (g.stip != ~0u) { // the start along the major axis, y major, the counter there: 0, each line restarts it
-            g.op(Op::kSel, S::rdst(cw, 0x1), S::rsrc(xm, S::swz_rep(0)), S::rsrc(wa, S::swz_rep(0)), S::rsrc(wa, S::swz_rep(1)));
+            g.op(Op::kMov, S::rdst(cw, 0x1), S::rsrc(sp, S::swz_rep(0)));
             g.op(Op::kNot, S::rdst(cw, 0x2), S::rsrc(xm, S::swz_rep(0)));
             g.op(Op::kMov, S::rdst(cw, 0x4), g.u1(0));
             g.op(Op::kMov, S::odst(g.stip, 0x7), S::rsrc(cw));

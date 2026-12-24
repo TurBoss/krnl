@@ -760,7 +760,7 @@ SH::Module make_fs(uint32_t kind, uint32_t ncolor, uint32_t top = 0, uint32_t u1
 PipeFmt pick(std::mt19937& rng, std::initializer_list<PipeFmt> l) { return l.begin()[rng() % l.size()]; }
 
 struct DrawStats {
-    uint32_t draws = 0, left_out = 0, declined = 0, clears = 0, pixels = 0, differ = 0, zdiffer = 0, exact_scenes = 0, scenes = 0, worst = 0;
+    uint32_t draws = 0, face_passes = 0, left_out = 0, declined = 0, clears = 0, pixels = 0, differ = 0, zdiffer = 0, exact_scenes = 0, scenes = 0, worst = 0;
 };
 
 // One scene: targets, a texture, vertices and indices, then a few draws with random state on both sides
@@ -881,8 +881,14 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     const uint32_t nv = 3 + rng() % 40, stride = 48 + 4 * (rng() % 4);
     std::vector<uint8_t> vb(size_t{nv} * stride);
     const bool bytes_color = rng() % 2;
+    const bool grid = rng() % 5 == 0; // vertices on pixel centres of a viewport over the target: ties of the line rules
     for (uint32_t v = 0; v < nv; ++v) {
         float p[4] = {frand(rng, -1.3f, 1.3f), frand(rng, -1.3f, 1.3f), frand(rng, -1.2f, 1.2f), frand(rng, 0.6f, 1.6f)};
+        if (grid) { // on a centre, a sub-pixel either side of it, or on a pixel border
+            static constexpr float kAt[4] = {0.5f, 0.5f + 1.0f / 256, 0.5f - 1.0f / 256, 0.0f};
+            p[0] = 2.0f * (static_cast<float>(rng() % W) + kAt[rng() % 4]) / static_cast<float>(W) - 1.0f;
+            p[1] = 2.0f * (static_cast<float>(rng() % H) + kAt[rng() % 4]) / static_cast<float>(H) - 1.0f, p[3] = 1.0f;
+        }
         for (int k = 0; k < 3; ++k) p[k] *= p[3];
         const float c[4] = {frand(rng, 0, 1), frand(rng, 0, 1), frand(rng, 0, 1), frand(rng, 0, 1)};
         const float t[2] = {frand(rng, -0.5f, 1.5f), frand(rng, -0.5f, 1.5f)};
@@ -976,6 +982,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         // State of this draw
         P::State& s = st;
         s.vp = {frand(rng, -4, 8), frand(rng, -4, 8), frand(rng, W * 0.5f, W * 1.2f), frand(rng, H * 0.5f, H * 1.2f), 0, 1};
+        if (grid) s.vp.x = s.vp.y = 0, s.vp.w = static_cast<float>(W), s.vp.h = static_cast<float>(H);
         if (rng() % 2) s.vp.y += s.vp.h, s.vp.h = -s.vp.h;
         if (rng() % 3 == 0) s.vp.znear = frand(rng, 0, 0.4f), s.vp.zfar = frand(rng, 0.6f, 1);
         s.scissor_en = rng() % 3 == 0;
@@ -985,6 +992,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
                      (rng() % 2 ? abi::kPipeRsClipHalfZ : 0u) | (rng() % 4 == 0 ? abi::kPipeRsDepthClamp : 0u);
         s.rs.cull = static_cast<abi::PipeCull>(rng() % 7 / 2); // both faces now and then
         if (rng() % 5 == 0) s.rs.poly_front = s.rs.poly_back = abi::PipePolyMode::kLine;
+        else if (rng() % 5 == 0) (rng() % 2 ? s.rs.poly_front : s.rs.poly_back) = abi::PipePolyMode::kLine;
         if (vk & 2) s.rs.clip_mask = rng() % 2;
         // Wide and sprite points, wide and stippled lines, polygon stipple
         if (rng() % 2) s.rs.point_size = frand(rng, 0.5f, 12.0f);
@@ -1011,6 +1019,11 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
                 f.zpass = static_cast<abi::PipeStencilOp>(rng() % 8);
                 s.ds.front = s.ds.back = f;
                 s.ds.back.func = static_cast<abi::PipeCompare>(rng() % 8), s.ds.back.zpass = static_cast<abi::PipeStencilOp>(rng() % 8);
+                if (rng() % 2) { // per face reference and masks: the driver's two passes
+                    s.ds.back.ref = static_cast<uint8_t>(rng());
+                    if (rng() % 2) s.ds.back.mask = static_cast<uint8_t>(rng());
+                    if (rng() % 2) s.ds.back.writemask = static_cast<uint8_t>(rng());
+                }
             }
         }
         for (uint32_t i = 0; i < 8; ++i) s.blend[i] = P::Blend{};
@@ -1048,6 +1061,10 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
                                                    abi::PipePrim::kTriangleStrip, abi::PipePrim::kTriangleFan,
                                                    abi::PipePrim::kQuads, abi::PipePrim::kQuadStrip, abi::PipePrim::kPolygon};
         dr.prim = kPrims[rng() % 10];
+        if (grid && rng() % 2) { // stippled lines from pixel centres
+            dr.prim = abi::PipePrim::kLines;
+            for (P::State* q : {&st, &rs}) q->rs.flags |= abi::kPipeRsLineStipple, q->rs.line_pattern = 0x5555;
+        }
         dr.indexed = rng() % 2;
         if (dr.indexed) {
             dr.first = rng() % 4, dr.count = std::min(ni - dr.first, 1 + static_cast<uint32_t>(rng() % ni));
@@ -1078,7 +1095,19 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         if (left_out) before = sc.arena;
         std::vector<uint8_t> prev; // target 0 before the draw, for SVGA_DRAW_GRID
         if (getenv("SVGA_DRAW_GRID")) prev.assign(&sc.arena[tg[0].buf->ref], &sc.arena[tg[0].buf->ref] + size_t{W} * H * tg[0].bpp);
-        check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr), "reference draw");
+        // Stencil or fill mode per face: the reference draws front faces, then back faces as the driver does
+        const P::DepthStencil& z = rs.ds;
+        const bool tri = dr.prim >= abi::PipePrim::kTriangles && dr.prim <= abi::PipePrim::kPolygon;
+        const bool faces = tri && rs.rs.cull == abi::PipeCull::kNone &&
+                           (rs.rs.poly_front != rs.rs.poly_back ||
+                            (z.stencil && (z.front.ref != z.back.ref || z.front.mask != z.back.mask || z.front.writemask != z.back.writemask)));
+        if (faces) {
+            rs.rs.cull = abi::PipeCull::kBack;
+            check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr), "reference draw of the front faces");
+            rs.rs.cull = abi::PipeCull::kFront;
+            check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr), "reference draw of the back faces");
+            rs.rs.cull = abi::PipeCull::kNone, ++ds.face_passes;
+        } else check(gpu::sw::sw_pipe_draw(sc.arena.data(), sc.arena.size(), rs, rdr), "reference draw");
         if (left_out) check(before == sc.arena, "draw left out (prim %u, count %u)", static_cast<uint32_t>(dr.prim), dr.count);
         ++ds.draws, ds.left_out += left_out;
         if (getenv("SVGA_DRAW_DEBUG")) { // the first draw that differs, with its state
@@ -1098,21 +1127,22 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
                     uint32_t a = 0, r = 0;
                     memcpy(&a, zb->bo->cpu + zfirst * zbpp, zbpp), memcpy(&r, &sc.arena[zb->ref + zfirst * zbpp], zbpp);
                     printf("scene %u draw %u: %u depth pixels differ, first (%u,%u) got %08x want %08x fmt %u ztest %u func %u write %u "
-                           "stencil %u flags 0x%x prim %u poly %u vp z %g %g cull %u\n", ds.scenes, k, zn, zfirst % W, zfirst / W, a, r,
+                           "stencil %u flags 0x%x prim %u poly %u/%u vp z %g %g cull %u\n", ds.scenes, k, zn, zfirst % W, zfirst / W, a, r,
                            static_cast<uint32_t>(zf), s.ds.depth_test, static_cast<uint32_t>(s.ds.depth_func), s.ds.depth_write,
                            s.ds.stencil, s.rs.flags, static_cast<uint32_t>(dr.prim), static_cast<uint32_t>(s.rs.poly_front),
-                           s.vp.znear, s.vp.zfar, static_cast<uint32_t>(s.rs.cull));
+                           static_cast<uint32_t>(s.rs.poly_back), s.vp.znear, s.vp.zfar, static_cast<uint32_t>(s.rs.cull));
                     memcpy(&sc.arena[zb->ref], zb->bo->cpu, size_t{W} * H * zbpp);
                 }
             }
             if (n) {
                 printf("scene %u draw %u: %u bytes differ, first at pixel (%u,%u) fmt %u ncolor %u vk %u fk %u prim %u idx %u ib %u "
-                       "restart %u inst %u count %u first %u bv %d vp %g %g %g %g z %g %g flags 0x%x cull %u poly %u zs %u ztest %u "
+                       "restart %u inst %u count %u first %u bv %d vp %g %g %g %g z %g %g flags 0x%x cull %u poly %u/%u zs %u ztest %u "
                        "func %u stencil %u blend %u logic %u mask %x scissor %u\n", ds.scenes, k, n,
                        first / tg[0].bpp % W, first / tg[0].bpp / W, static_cast<uint32_t>(tg[0].fmt), ncolor, vk, fk,
                        static_cast<uint32_t>(dr.prim), dr.indexed, ib_bytes, use_restart, dr.instances, dr.count, dr.first,
                        dr.base_vertex, s.vp.x, s.vp.y, s.vp.w, s.vp.h, s.vp.znear, s.vp.zfar, s.rs.flags,
-                       static_cast<uint32_t>(s.rs.cull), static_cast<uint32_t>(s.rs.poly_front), static_cast<uint32_t>(zf),
+                       static_cast<uint32_t>(s.rs.cull), static_cast<uint32_t>(s.rs.poly_front), static_cast<uint32_t>(s.rs.poly_back),
+                       static_cast<uint32_t>(zf),
                        s.ds.depth_test, static_cast<uint32_t>(s.ds.depth_func), s.ds.stencil, s.blend[0].enable,
                        s.blend[0].logic, s.blend[0].color_mask, s.scissor_en);
                 printf("  point %g line %g factor %u pattern %04x clip %x\n", s.rs.point_size, s.rs.line_width, s.rs.line_factor,
@@ -1411,8 +1441,9 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines) {
     // vertex order of split primitives): edge pixels and depth ties
     const double rate = ds.pixels ? static_cast<double>(ds.differ) / ds.pixels : 0;
     check(rate < 0.0002, "%u of %u pixels differ", ds.differ, ds.pixels);
-    printf("%-12s %u scenes (%u exact), %u draws (%u by the driver's GS), %u declined, %u clears, %u shaders decoded, %u of %u "
-           "pixels differ (%u depth), worst %u\n", g_where.c_str(), ds.scenes, ds.exact_scenes, ds.draws, dx.gs_draws, ds.declined,
+    printf("%-12s %u scenes (%u exact), %u draws (%u by the driver's GS, %u in two face passes), %u declined, %u clears, %u "
+           "shaders decoded, %u of %u pixels differ (%u depth), worst %u\n", g_where.c_str(), ds.scenes, ds.exact_scenes, ds.draws,
+           dx.gs_draws, ds.face_passes, ds.declined,
            ds.clears, dx.decoded, ds.differ, ds.pixels, ds.zdiffer, ds.worst);
     S::SvgaDev& d = S::dev(b);
     S::gb_fini(d);

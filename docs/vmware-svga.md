@@ -160,10 +160,15 @@ Done, host-tested, not verified on VMware:
   of strips are translated into whole primitives in the ring, GL's provoking vertex first or last in each (GL 3.2
   table 2.12); line loops and translated line strips stay strips cut at the all-ones index, so a line stipple goes on
   over their segments. Culling with both faces leaves points and lines.
+  D3D10 has one stencil reference, one read and write mask and one fill mode for both faces: triangles whose GL state
+  differs per face (and are not culled) are drawn twice, the front faces with a rasterizer state culling back faces and
+  the front stencil, then the back faces the other way round (the polygon stipple rows all ones in a pass of lines).
+  That runs the vertices twice and draws all front fragments of a draw before its back fragments, which changes the
+  result where front and back faces overlap with an order-dependent stencil op, blending or depth test (GL draws them in
+  primitive order); points and lines face front.
   `pipe_draw_supported` declines: geometry and tessellation stages, streamout, multiview, smooth points, point polygon
-  mode, different polygon modes without culling, line mode on split primitives or with edge flags (D3D's wireframe draws
-  every edge), line mode or smooth lines wider than the device draws them, stippled line strips and loops the device
-  cannot stipple, depth bounds, two-face stencil reference or masks.
+  mode, line mode on split primitives or with edge flags (D3D's wireframe draws every edge), line mode or smooth lines
+  wider than the device draws them, stippled line strips and loops the device cannot stipple, depth bounds.
 - **Driver GS** (`expand.cc`): points of any size, point sprites and lines wider than `MAX_LINE_WIDTH` or stippled
   without `LINE_STIPPLE` (devcaps 88-90) become triangle strips of a GS the driver builds as IR and emits through
   `sm4.cc`, following the rules of the shared software pipe (GL 3.2 sections 3.4 and 3.5): the VS before it passes
@@ -173,11 +178,12 @@ Done, host-tested, not verified on VMware:
   clip space over a viewport of the whole target. Values without perspective are taken at the clipped ends' window
   parameter, flat ones from the provoking vertex. Such draws use a rasterizer state without culling, bias or depth
   clip, back-face stencil operations equal to the front ones, and an FS whose front-facing is true. The line stipple of
-  `GL_LINES` restarts in each line: the GS passes its start and the FS discards by the pattern; strips and loops need
+  `GL_LINES` restarts in each line: the GS passes the centre of the first pixel the rasterizer lights along the major
+  axis (`geom_rules.h` `line_span`, one count per fragment) and the FS discards by the pattern; strips and loops need
   the counter of the strip and are declined unless the device stipples. The polygon stipple is an FS discard by
   SV_Position over the 32 rows in cb15 (filled polygons only). SM4's `discard` keeps the pixel running for the
-  derivatives of the others (Microsoft's "discard (sm4 - asm)"), as GL's helper pixels of the stipple. Samplers without mipmaps clamp the LOD to 0.25, which keeps level 0 and D3D's
-  choice of minification or magnification.
+  derivatives of the others (Microsoft's "discard (sm4 - asm)"), as GL's helper pixels of the stipple. Samplers
+  without mipmaps clamp the LOD to 0.25, which keeps level 0 and D3D's choice of minification or magnification.
 - **`pipe_clear`:** `DX_CLEAR_RENDERTARGET_VIEW` / `DX_CLEAR_DEPTHSTENCIL_VIEW` per layer when unscissored and
   unmasked, else a rectangle drawn by internal shaders (stencil replace, masks and scissor kept; integer targets get
   their bits).
@@ -197,13 +203,16 @@ shared software pipe (`gpu::sw::sw_pipe_draw`) over copies of its surfaces, D3D'
 back. `svga_test.cc` draws random scenes (targets of several formats, depth/stencil, mipmapped 2D textures by every
 texture op, 2D array, cube, 3D and shadow textures on a second unit, swizzles, random states, primitives, indices,
 restart, instances, clears, point sizes from the state and the VS, PointCoord, wide and stippled lines, polygon
-stipple) through the driver and the model and the same scenes straight on the software pipe, once with a device without
-line widths and stipple (the driver's GS draws them) and once with `LINE_STIPPLE` and `MAX_LINE_WIDTH` 6; random blits
-and copies the same way; and random vertex programs through emitter, decoder and interpreter. A draw the driver leaves
-out (no whole primitive) must leave the reference unchanged.
+stipple, stencil reference and masks and fill modes per face, which the reference draws as the driver's two face
+passes) through the driver and the model and the same scenes straight on the software pipe. A fifth of the scenes
+place their vertices on, or a sub-pixel beside, pixel centres of a viewport over the target, many of them stippled
+lines. Each scene runs once with a device without line widths and stipple (the driver's GS draws them) and once with
+`LINE_STIPPLE` and `MAX_LINE_WIDTH` 6; random blits and copies the same way; and random vertex programs through
+emitter, decoder and interpreter. A draw the driver leaves out (no whole primitive) must leave the reference unchanged.
 `test/run_sm4.sh` tests the decoder alone (1252 checks, 16000 fuzzed streams, a GS run on the interpreter).
-`run_svga.sh 3000 5` (33947 checks): 750 scenes, 1598 draws (383 through the driver's GS), all 3.3 M pixels the same;
-187 scenes with the line devcaps, 427 draws (55 through the GS), all 0.8 M pixels the same; 937 blits, none differ;
+`run_svga.sh 3000 5` (34087 checks): 750 scenes, 1465 draws (549 through the driver's GS, 16 in two face passes), all
+3.3 M pixels the same; 187 scenes with the line devcaps, 414 draws (54 through the GS, 3 in two face passes), 1 of
+0.8 M pixels differs; 937 blits, none differ;
 3000 programs the same. Depth compares allow a few steps of 24-bit z and 4e-6 of float z (other order of operations)
 plus 1/64 of the steepest step to a neighbour pixel (a vertex of the driver's GS a sub-pixel elsewhere after the way
 through D3D's clip space); a scene fails above 16 differing pixels (a wide line's end column), all scenes together
@@ -232,6 +241,8 @@ Next:
 
 1. Polygon modes line and point on split primitives and with edge flags through the GS; stippled strips and loops
    without the device's stipple; smooth lines and points wider than the device draws them.
-2. Multisampling, cube and 3D blit sources, geometry shaders and streamout (SM4 has them), state object eviction.
-3. The shared `fixed_driver.h` rig does not apply: the driver has no fixed-function hooks, libGL's generated shaders
+2. Depth bounds: no devcap; an FS discard needs the depth surface as a shader resource beside a read-only depth
+   view (`SVGA3D_DXDSVIEW_CREATE_READ_ONLY_DEPTH`), which holds without depth writes only.
+3. Multisampling, cube and 3D blit sources, geometry shaders and streamout (SM4 has them), state object eviction.
+4. The shared `fixed_driver.h` rig does not apply: the driver has no fixed-function hooks, libGL's generated shaders
    take that path.

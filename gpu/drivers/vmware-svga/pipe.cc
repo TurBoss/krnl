@@ -52,6 +52,7 @@ struct Px {
     gpu::Vec<Expand*> expands;
     uint32_t gs_set = kInvalidId; // the shader bound to the GS stage
     uint32_t draws = 0; // draw commands issued
+    uint32_t fdrv[kSm4DriverVec4s * 4] = {}; // the FS's driver constants of the last draw, for its face passes
     // Surfaces bound to the context, unbound before they are destroyed
     uint32_t cb_sid[3][kSm4Units], vb_sid[P::kMaxVertexBuffers + 1], ib_sid = kInvalidId;
     P::Shader *clear_vs = nullptr, *clear_fs = nullptr; // the rectangle of masked and scissored clears
@@ -410,17 +411,15 @@ uint32_t blend_state(SvgaDev& d, const P::State& st) {
     return obj_get(d, kCoBlendState, w, 25);
 }
 
-// front: the triangles of the driver's GS face either way, they are points and lines of the front
-uint32_t ds_state(SvgaDev& d, const P::State& st, bool front) {
+// The masks and front ops of fr, back ops of bk: the triangles of the driver's GS face either way (points and lines of
+// the front), a pass of one face takes that face's stencil for both
+uint32_t ds_state(SvgaDev& d, const P::State& st, const P::Stencil& fr, const P::Stencil& bk) {
     const P::DepthStencil& z = st.ds;
-    const P::Stencil& bk = front ? z.front : z.back;
     auto f = [](abi::PipeCompare c) { return static_cast<uint32_t>(c) + 1u; };
     auto o = [](abi::PipeStencilOp s) { return static_cast<uint32_t>(s) + 1u; };
     const bool zs = st.zs.valid(), stencil = z.stencil && zs && P::fmt_has_stencil(st.zs.fmt);
-    const uint32_t w[] = {b4(z.depth_test && zs, z.depth_write, f(z.depth_func), stencil),
-                          b4(1, 1, z.front.mask, z.front.writemask),
-                          b4(o(z.front.fail), o(z.front.zfail), o(z.front.zpass), f(z.front.func)),
-                          b4(o(bk.fail), o(bk.zfail), o(bk.zpass), f(bk.func))};
+    const uint32_t w[] = {b4(z.depth_test && zs, z.depth_write, f(z.depth_func), stencil), b4(1, 1, fr.mask, fr.writemask),
+                          b4(o(fr.fail), o(fr.zfail), o(fr.zpass), f(fr.func)), b4(o(bk.fail), o(bk.zfail), o(bk.zpass), f(bk.func))};
     return obj_get(d, kCoDepthStencil, w, 4);
 }
 
@@ -470,7 +469,8 @@ uint8_t expansion(const Px& p, const P::State& st, abi::PipePrim prim, const S::
 
 // expanded: triangles of the driver's GS, clipped by it already, all filled. Line width and stipple go to the device
 // only as far as its devcaps offer them; the stipple factor is GL's - 1 (as Mesa's svga gives it, UNVERIFIED)
-uint32_t rs_state(SvgaDev& d, const P::State& st, abi::PipePrim prim, bool expanded) {
+// cull: GL's, or that of a pass of one face
+uint32_t rs_state(SvgaDev& d, const P::State& st, abi::PipePrim prim, bool expanded, abi::PipeCull cull) {
     const P::Raster& r = st.rs;
     const bool ms = (r.flags & abi::kPipeRsMultisample) != 0;
     if (expanded) {
@@ -480,14 +480,14 @@ uint32_t rs_state(SvgaDev& d, const P::State& st, abi::PipePrim prim, bool expan
     const Px& p = px(d);
     using M = abi::PipePolyMode;
     const bool tri = prim >= abi::PipePrim::kTriangles && prim <= abi::PipePrim::kPolygon;
-    const M mode = r.cull == abi::PipeCull::kFront ? r.poly_back : r.poly_front;
+    const M mode = cull == abi::PipeCull::kFront ? r.poly_back : r.poly_front;
     const uint32_t fill = mode == M::kLine ? 2u : 3u;
     const uint32_t on = !tri ? (prim == abi::PipePrim::kPoints ? abi::kPipeRsOffsetPoint : abi::kPipeRsOffsetLine)
                              : mode == M::kLine ? abi::kPipeRsOffsetLine : abi::kPipeRsOffsetFill;
     const bool offset = r.flags & on;
-    const uint32_t cull = r.cull == abi::PipeCull::kFront ? 2u : r.cull == abi::PipeCull::kBack ? 3u : 1u;
+    const uint32_t dcull = cull == abi::PipeCull::kFront ? 2u : cull == abi::PipeCull::kBack ? 3u : 1u;
     const int32_t units = offset ? static_cast<int32_t>(r.offset_units) : 0;
-    const uint32_t w[] = {b4(fill, cull, r.flags & abi::kPipeRsFrontCcw ? 1 : 0, provoking_first(r, prim) ? 0 : 1),
+    const uint32_t w[] = {b4(fill, dcull, r.flags & abi::kPipeRsFrontCcw ? 1 : 0, provoking_first(r, prim) ? 0 : 1),
                           static_cast<uint32_t>(units), fb32(offset ? r.offset_clamp : 0.0f),
                           fb32(offset ? r.offset_factor : 0.0f),
                           b4(!(r.flags & abi::kPipeRsDepthClamp), st.scissor_en, ms, (r.flags & abi::kPipeRsLineSmooth) != 0),
@@ -708,6 +708,39 @@ Expand* expand_variant(SvgaDev& d, const P::State& st, abi::PipePrim prim, uint8
 }
 
 // Everything but the draw command itself; false before anything the device would draw
+// Depth-stencil and rasterizer state of a draw (cull GL's) or of its pass of one face (cull the other face)
+bool face_state(SvgaDev& d, const P::State& st, abi::PipePrim prim, bool expanded, abi::PipeCull cull) {
+    const P::DepthStencil& z = st.ds;
+    const bool tri = prim >= abi::PipePrim::kTriangles && prim <= abi::PipePrim::kPolygon; // points and lines face front
+    const P::Stencil& fr = tri && cull == abi::PipeCull::kFront ? z.back : z.front;
+    const P::Stencil& bk = expanded || !tri || cull != abi::PipeCull::kNone ? fr : z.back;
+    const uint32_t dss = ds_state(d, st, fr, bk), rs = rs_state(d, st, prim, expanded, cull);
+    return dss != kInvalidId && rs != kInvalidId && put3d(d, true, kCmdDxSetDepthStencilState, dss, uint32_t{fr.ref}) &&
+           put3d(d, true, kCmdDxSetRasterizerState, rs);
+}
+
+// The polygon stipple of a face pass: the pattern when it fills, all ones when it draws lines
+bool face_stipple(SvgaDev& d, const P::State& st, abi::PipePolyMode mode) {
+    Px& p = px(d);
+    for (uint32_t k = 0; k < 32; ++k) p.fdrv[4 * (kSm4RowStipple + k)] = mode == abi::PipePolyMode::kFill ? st.rs.poly_stipple[k] : ~0u;
+    uint32_t off;
+    uint8_t* c = ring_alloc(d, sizeof(p.fdrv), off);
+    if (!c) return false;
+    __builtin_memcpy(c, p.fdrv, sizeof(p.fdrv));
+    return ring_push(d, p.ring_cb, off, sizeof(p.fdrv)) && set_cb(d, kSm4DriverCb, kShaderPs, p.ring_cb->sid, off, sizeof(p.fdrv));
+}
+
+// D3D10 has one stencil reference and mask and one fill mode for both faces: GL's that differ per face draw the front
+// faces, then the back faces (the order of overlapping front and back fragments changes, the vertices run twice)
+bool face_passes(const P::State& st, abi::PipePrim prim) {
+    const P::DepthStencil& z = st.ds;
+    const bool tri = prim >= abi::PipePrim::kTriangles && prim <= abi::PipePrim::kPolygon;
+    if (!tri || st.rs.cull != abi::PipeCull::kNone) return false; // the driver's GS expands points and lines only
+    const bool stencil = z.stencil && st.zs.valid() && P::fmt_has_stencil(st.zs.fmt);
+    return st.rs.poly_front != st.rs.poly_back ||
+           (stencil && (z.front.ref != z.back.ref || z.front.mask != z.back.mask || z.front.writemask != z.back.writemask));
+}
+
 bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias, Bound& b) {
     Px& p = px(d);
     Shader* vs = reinterpret_cast<Shader*>(st.vs);
@@ -741,14 +774,16 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     const P::Raster& r = st.rs;
     const uint8_t xk = expansion(p, st, prim, vs->ir, fs->ir);
     const bool tri = prim >= abi::PipePrim::kTriangles && prim <= abi::PipePrim::kPolygon;
-    const abi::PipePolyMode mode = r.cull == abi::PipeCull::kFront ? r.poly_back : r.poly_front;
+    using M = abi::PipePolyMode;
+    const bool fills = (r.poly_front == M::kFill && r.cull != abi::PipeCull::kFront) ||
+                       (r.poly_back == M::kFill && r.cull != abi::PipeCull::kBack);
     Sm4Key vkey, fkey;
     sm4_key_init(vkey), sm4_key_init(fkey);
     vkey.sm41 = fkey.sm41 = p.sm41, vkey.raw_pos = xk != kExpandNone;
     fkey.two_side = !xk && (r.flags & abi::kPipeRsTwoSide), fkey.flat_color = r.flags & abi::kPipeRsFlatShade;
     fkey.all_front = xk != kExpandNone;
     fkey.line_stipple = xk == kExpandLines && (r.flags & abi::kPipeRsLineStipple);
-    fkey.poly_stipple = tri && (r.flags & abi::kPipeRsPolyStipple) && mode == abi::PipePolyMode::kFill;
+    fkey.poly_stipple = tri && (r.flags & abi::kPipeRsPolyStipple) && fills; // a line pass gets a pattern of ones
     if (!bind_textures(d, st, 0, vs->ir, kShaderVs, vkey, b) || !bind_textures(d, st, P::kStageFs, fs->ir, kShaderPs, fkey, b))
         return false;
     Variant* vv = variant(d, *vs, vkey);
@@ -785,7 +820,9 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     }
     // FS: FragCoord.y = row * x + y of SV_Position.y, the row's centre; stipple rows and the line pattern
     const P::CoordRows cr = P::coord_rows(r.flags, r.coord_row, th);
-    uint32_t fdrv[kSm4DriverVec4s * 4] = {fb32(cr.scale), fb32(cr.offset)};
+    uint32_t* fdrv = p.fdrv;
+    __builtin_memset(fdrv, 0, sizeof(p.fdrv));
+    fdrv[0] = fb32(cr.scale), fdrv[1] = fb32(cr.offset);
     const bool lower = r.flags & abi::kPipeRsFragCoordLowerLeft;
     fdrv[2] = lower ? ~0u : 1u, fdrv[3] = lower ? th - 1u : 0u;
     fdrv[4] = r.line_pattern, fdrv[5] = r.line_factor ? r.line_factor : 1u;
@@ -841,13 +878,12 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
         return false;
 
     // Fixed-function state
-    const uint32_t bs = blend_state(d, st), dss = ds_state(d, st, xk != kExpandNone), rs = rs_state(d, st, prim, xk != kExpandNone);
-    if (bs == kInvalidId || dss == kInvalidId || rs == kInvalidId) return false;
-    const P::Stencil& fr = st.ds.front;
-    if (!put3d(d, true, kCmdDxSetBlendState, bs, fb32(st.blend_color[0]), fb32(st.blend_color[1]), fb32(st.blend_color[2]),
-               fb32(st.blend_color[3]), st.ms.mask) ||
-        !put3d(d, true, kCmdDxSetDepthStencilState, dss, uint32_t{fr.ref}) || !put3d(d, true, kCmdDxSetRasterizerState, rs))
+    const bool xd = xk != kExpandNone;
+    const uint32_t bs = blend_state(d, st);
+    if (bs == kInvalidId || !put3d(d, true, kCmdDxSetBlendState, bs, fb32(st.blend_color[0]), fb32(st.blend_color[1]),
+                                   fb32(st.blend_color[2]), fb32(st.blend_color[3]), st.ms.mask))
         return false;
+    if (!face_state(d, st, prim, xd, xd ? abi::PipeCull::kNone : st.rs.cull)) return false;
     // D:553-570 viewport and scissor; GL's upward viewports become D3D's with the VS flipping y, the driver's GS places
     // its triangles in a viewport of the whole target
     const float top = up ? vp.y + vp.h : vp.y, h = up ? -vp.h : vp.h;
@@ -888,14 +924,11 @@ bool supported(const Px& p, const P::State& st, const P::Draw& dr) {
                                      ((r.flags & abi::kPipeRsLineStipple) && dr.prim != abi::PipePrim::kLines)))
         return false;
     if (r.poly_front == abi::PipePolyMode::kPoint || r.poly_back == abi::PipePolyMode::kPoint) return false;
-    if (r.poly_front != r.poly_back && r.cull != abi::PipeCull::kFront && r.cull != abi::PipeCull::kBack) return false;
     // D3D's wireframe draws every edge of a triangle: GL's inner edges of split primitives and edge flags stay hidden
     const bool split = dr.prim == abi::PipePrim::kQuads || dr.prim == abi::PipePrim::kQuadStrip || dr.prim == abi::PipePrim::kPolygon;
     if ((r.poly_front == abi::PipePolyMode::kLine || r.poly_back == abi::PipePolyMode::kLine) && (split || st.edge.on)) return false;
     const P::DepthStencil& z = st.ds;
     if (z.bounds) return false;
-    if (z.stencil && (z.front.ref != z.back.ref || z.front.mask != z.back.mask || z.front.writemask != z.back.writemask))
-        return false; // D3D10 has one reference and mask for both faces
     if (dr.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4) return false;
     return true;
 }
@@ -971,15 +1004,21 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     if (indexed) p.ib_sid = ires->sid;
     if (!use_all(d, b)) return false;
     const uint32_t start = tr ? 0u : first;
-    bool ok;
-    if (dr.instances > 1 || dr.base_instance)
-        ok = indexed ? put3d(d, true, kCmdDxDrawIndexedInstanced, count, dr.instances, start,
-                             static_cast<uint32_t>(dr.base_vertex), dr.base_instance)
-                     : put3d(d, true, kCmdDxDrawInstanced, count, dr.instances, start, dr.base_instance);
-    else ok = indexed ? put3d(d, true, kCmdDxDrawIndexed, count, start, static_cast<uint32_t>(dr.base_vertex))
-                      : put3d(d, true, kCmdDxDraw, count, start);
-    if (!ok) return false;
-    ++p.draws;
+    const bool two = face_passes(st, dr.prim);
+    for (uint32_t pass = 0; pass < (two ? 2u : 1u); ++pass) {
+        if (two && !face_state(d, st, dr.prim, false, pass ? abi::PipeCull::kFront : abi::PipeCull::kBack)) return false;
+        if (two && (st.rs.flags & abi::kPipeRsPolyStipple) && !face_stipple(d, st, pass ? st.rs.poly_back : st.rs.poly_front))
+            return false;
+        bool ok;
+        if (dr.instances > 1 || dr.base_instance)
+            ok = indexed ? put3d(d, true, kCmdDxDrawIndexedInstanced, count, dr.instances, start,
+                                 static_cast<uint32_t>(dr.base_vertex), dr.base_instance)
+                         : put3d(d, true, kCmdDxDrawInstanced, count, dr.instances, start, dr.base_instance);
+        else ok = indexed ? put3d(d, true, kCmdDxDrawIndexed, count, start, static_cast<uint32_t>(dr.base_vertex))
+                          : put3d(d, true, kCmdDxDraw, count, start);
+        if (!ok) return false;
+        ++p.draws;
+    }
     for (uint32_t i = 0; i < b.nw; ++i) res_wrote(*b.wrote[i]);
     return true;
 }
