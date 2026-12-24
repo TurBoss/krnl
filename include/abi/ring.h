@@ -96,7 +96,9 @@ enum class OpCode : uint8_t {
     kMount       = 37, // Plan 9 dynamic mount: addr/len = mountpoint, aux[0]/aux[1] = /srv/<name> -> 0
     kUnmount     = 38, // Plan 9 dynamic unmount: addr/len = mountpoint -> 0 or kErrNoEnt
     kSetUid      = 39, // sets/queries task credentials: handle=uid (or 0xFFFFFFFF to query), op_flags=gid. Another uid than 0
-                       // leaves the process without capabilities, except kCapSpawn and kCapBind; kGroups keeps its groups
+                       // leaves the process without capabilities, except kCapSpawn and kCapBind; kGroups keeps its groups.
+                       // aux[0] = request that waits for a server of uid 0: its client changes instead, with the groups
+                       // uint16_t[len] at addr, and as uid 0 gets kCapSuper, kCapSpawn and kCapBind if the server has them
     kAlarm       = 40, // schedules SIGALRM after op_flags ms (0 cancels) -> 0
     kFork        = 41, // clones current task (aspace, pages, fds, creds): parent gets child tid, child gets 0
     kExec        = 42, // replaces current task image in-place from boot module/ELF buffer (preserving PID & fds without kOpenCloseOnExec)

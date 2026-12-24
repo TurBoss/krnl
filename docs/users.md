@@ -2,7 +2,7 @@
 
 Every process has a uid, a gid and supplementary groups (`kSetUid`, `kGroups`). The kernel puts uid and gid into each request to a server, so
 a client cannot claim to be somebody else. uid 0 may do everything; any other uid loses the capabilities of root with `kSetUid` and cannot get
-them back. There are no set-uid programs.
+them back by itself. There are no set-uid programs; `su` asks a [service](#su).
 
 ## Files
 
@@ -53,12 +53,22 @@ have 16 bits. Passwords are SHA-512 hashes (`$6$`), as from `openssl passwd -6`.
 | Command | Use |
 |---------|-----|
 | `login` | asks for name and password and starts the shell of the user; for uid 0 only |
-| `su [user] [-c command]` | the same from a shell of root, without a password |
+| `su [-] [user] [-c command]` | the same from a running shell; root needs no password. Without `-` it stays in the current directory |
 | `passwd [user]` | sets a password; for uid 0 only |
 | `chown`, `chgrp`, `chmod`, `id`, `whoami` | as usual |
 
-With `rshd.login` on the kernel command line, `rshd` starts `login` for each connection ([remote-login.md](remote-login.md)). The console still starts
-with a shell of root.
+The serial console, the screen console and the terminal of a graphical boot start `login` if an account of the volume at `/` (`root=`) has such a
+password, and again after each session. Without one nobody could log in, so they start a shell of root, as they do with `login.disable` on the kernel command
+line. Who can change the command line or the disk is root anyway. This needs the POSIX shell of rivr (`INTERACTIVE=1`).
+
+`rshd` still has its own shared password; with `rshd.login` it starts `login` for each connection ([remote-login.md](remote-login.md)).
+
+### su
+
+`init` starts `login -s` together with the accounts. It serves `/dev/auth`, which everybody may write to: the name of an account, a zero byte and the
+password in one request. If they are right, the kernel changes the user of the process that waits for the answer (`kSetUid` with the request in `aux[0]`), so
+`su` keeps its terminal, files and place in the shell's job. The service knows the uid that asks from the kernel. The answer to a wrong password comes after
+3 seconds; until then the same uid gets `kErrBusy` for other tries. Each try is in the kernel log. A process under a debugger cannot change its user.
 
 ## Tests
 

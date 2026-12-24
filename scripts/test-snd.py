@@ -66,7 +66,7 @@ def status(g):
 
 
 def wait_for_card(g, start=False):
-    g.ready()
+    g.ready(None) # no passwords, no login
     if start:
         g.run("echo start snd-srv > /proc/svc")  # started at boot for PCI cards only
     for _ in range(10):  # the drivers start in the background

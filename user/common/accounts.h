@@ -77,6 +77,11 @@ public:
         return find([&](const Account& a) { return a.uid == uid; }, out);
     }
 
+    template <class Match> bool any(Match match) const {
+        Account a;
+        return find(match, a);
+    }
+
     // The hash of the password, or null
     const char* hash(const char* name) const {
         for (size_t i = 0; i < shadow_.size(); ++i) if (same_text(shadow_[i][0], name)) return shadow_[i][1];

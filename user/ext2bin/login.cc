@@ -1,4 +1,4 @@
-// login: starts a user's shell; su: the same from a running shell of root; passwd: sets a password
+// login: starts a user's shell; su: the same from a running shell; passwd: sets a password
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -7,14 +7,18 @@
 #include "common/random.h"
 #include "crypto/sha512_crypt.h"
 #include "crypto/wipe.h"
+#include "libc/errno.h"
 #include "libc/fcntl.h"
+#include "libc/signal.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/sys/stat.h"
 #include "libc/termios.h"
+#include "libc/sys/wait.h"
 #include "libc/unistd.h"
 #include "../libc/internal.h"
+#include "auth_service.h"
 
 namespace {
 
@@ -47,32 +51,38 @@ bool ask(const char* prompt, bool echo, usr::Vec<char>& out) {
     return out.push('\0') && ok;
 }
 
-bool password_ok(const usr::Vec<char>& password, const char* hash) {
+bool password_ok(const char* password, size_t len, const char* hash) {
     // Takes the same time for users that do not exist or have no password.
     static constexpr char kNobody[] = "$6$........$"
         "......................................................................................";
     const bool known = hash && !strncmp(hash, "$6$", 3);
-    return Sha512Crypt::verify(password.data(), password.size() - 1, known ? hash : kNobody) && known;
+    return Sha512Crypt::verify(password, len, known ? hash : kNobody) && known;
 }
 
 void time_limit(unsigned seconds) {
     usr::ring_call(krnl_libc::ring(), usr::make_sqe(abi::OpCode::kAlarm, 0, 0, 0, seconds * 1000u, 0));
 }
 
-// Gives up the rights of root for good and starts the shell, with -c if there is a command.
-int start_shell(const usr::Accounts& accounts, const usr::Account& a, const char* command) {
+// Gives up the rights of root for good.
+bool become(const usr::Accounts& accounts, const usr::Account& a) {
     usr::Vec<uint16_t> groups;
-    if (!accounts.groups(a.name, groups)) return 1;
-    uint32_t owner = a.uid;
-    (void)krnl_libc::tty_control(0, abi::TtyControl::kSetOwner, &owner, sizeof(owner), true); // only pseudo-terminals have one
+    if (!accounts.groups(a.name, groups)) return false;
     abi::IoRing& ring = krnl_libc::ring();
     if (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGroups, 0, reinterpret_cast<uintptr_t>(groups.data()),
-                                           static_cast<uint32_t>(groups.size()), abi::kGroupsSet, 0)) != abi::kErrOk ||
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, a.uid, 0, 0, a.gid, 0)) != abi::kErrOk) {
-        fputs("login: cannot change the user\n", stderr);
-        return 1;
-    }
-    if (!a.home[0] || chdir(a.home) != 0) (void)chdir("/");
+                                           static_cast<uint32_t>(groups.size()), abi::kGroupsSet, 0)) == abi::kErrOk &&
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSetUid, a.uid, 0, 0, a.gid, 0)) == abi::kErrOk) return true;
+    fputs("login: cannot change the user\n", stderr);
+    return false;
+}
+
+// Only pseudo-terminals have an owner, who may open them.
+void own_terminal(uint32_t uid) {
+    (void)krnl_libc::tty_control(0, abi::TtyControl::kSetOwner, &uid, sizeof(uid), true);
+}
+
+// Starts the shell of the user that the process has become, with -c if there is a command.
+int start_shell(const usr::Account& a, bool at_home, const char* command) {
+    if (at_home && (!a.home[0] || chdir(a.home) != 0)) (void)chdir("/");
     setenv("HOME", a.home[0] ? a.home : "/", 1);
     setenv("USER", a.name, 1);
     setenv("LOGNAME", a.name, 1);
@@ -88,21 +98,24 @@ int start_shell(const usr::Accounts& accounts, const usr::Account& a, const char
     return 1;
 }
 
-int login(const usr::Accounts& accounts) {
+// On the console the time limit starts with the name.
+int login(const usr::Accounts& accounts, bool console) {
     usr::Vec<char> name, password;
-    time_limit(kLoginTimeout);
+    if (!console) time_limit(kLoginTimeout);
     for (unsigned i = 0; i < kTries; ++i) {
         do {
             if (!ask("login: ", true, name)) return 1;
         } while (name.size() == 1);
+        if (console) time_limit(kLoginTimeout);
         if (!ask("Password: ", false, password)) return 1;
         usr::Account a;
         const bool known = accounts.by_name(name.data(), a);
-        const bool ok = password_ok(password, known ? accounts.hash(a.name) : nullptr);
+        const bool ok = password_ok(password.data(), password.size() - 1, known ? accounts.hash(a.name) : nullptr);
         crypto::wipe(password.data(), password.size());
         if (ok) {
             time_limit(0);
-            return start_shell(accounts, a, nullptr);
+            own_terminal(a.uid);
+            return become(accounts, a) ? start_shell(a, true, nullptr) : 1;
         }
         sleep(kFailDelay);
         puts("Login incorrect");
@@ -111,13 +124,60 @@ int login(const usr::Accounts& accounts) {
     return 1;
 }
 
+// A new login after the end of each session. It is spawned, as a fork has not all rights of its parent.
+int login_loop() {
+    static constexpr char kName[] = "login", kFile[] = "/bin/login", kArgs[] = "login -c";
+    signal(SIGINT, SIG_IGN);
+    signal(SIGQUIT, SIG_IGN);
+    abi::IoRing& ring = krnl_libc::ring();
+    for (;;) {
+        abi::Sqe sq = usr::make_sqe(abi::OpCode::kSpawn, ~0u, reinterpret_cast<uintptr_t>(kName), sizeof(kName) - 1, abi::kSpawnTty, 0);
+        sq.aux[0] = reinterpret_cast<uintptr_t>(kArgs), sq.aux[1] = sizeof(kArgs) - 1;
+        sq.aux[2] = abi::spawn_stdio(0, 0, 0);
+        int32_t pid = usr::ring_call(ring, sq);
+        usr::Vec<char> elf;
+        if (pid < 0 && usr::read_all(ring, kFile, elf)) { // not in the boot image
+            sq.addr = reinterpret_cast<uintptr_t>(elf.data()), sq.len = static_cast<uint32_t>(elf.size() - 1), sq.op_flags |= abi::kSpawnElfBuf;
+            pid = usr::ring_call(ring, sq);
+        }
+        int status = 0;
+        if (pid < 0) perror("login: cannot start");
+        else while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+        if (pid < 0 || status != 0) sleep(1);
+        puts("");
+        fflush(stdout);
+    }
+}
+
+// Asks for the password of the account; the service at /dev/auth then changes the user of this process.
+bool authenticate(const usr::Account& a) {
+    const int fd = open(auth::kPath, O_WRONLY);
+    if (fd < 0) {
+        fputs("su: the service for passwords does not run\n", stderr);
+        return false;
+    }
+    usr::Vec<char> password, request;
+    bool ok = ask("Password: ", false, password) && request.reserve(auth::kRequestMax) &&
+              request.append(a.name, strlen(a.name) + 1) && request.append(password.data(), password.size() - 1);
+    if (ok && write(fd, request.data(), request.size()) != static_cast<ssize_t>(request.size())) {
+        fputs(errno == EBUSY ? "su: another try is not finished\n" : errno == EPERM || errno == EACCES ? "su: wrong password\n" : "su: refused\n", stderr);
+        ok = false;
+    }
+    crypto::wipe(password.data(), password.size());
+    crypto::wipe(request.data(), request.size());
+    close(fd);
+    return ok;
+}
+
 int su(const usr::Accounts& accounts, int argc, char** argv) {
     const char *name = "root", *command = nullptr;
+    bool at_home = false;
     for (int i = 1; i < argc; ++i) {
         if (!strcmp(argv[i], "-c") && i + 1 < argc) command = argv[++i];
         else if (argv[i][0] != '-') name = argv[i];
-        else if (strcmp(argv[i], "-")) {
-            fputs("usage: su [user] [-c command]\n", stderr);
+        else if (!strcmp(argv[i], "-")) at_home = true;
+        else {
+            fputs("usage: su [-] [user] [-c command]\n", stderr);
             return 1;
         }
     }
@@ -126,7 +186,9 @@ int su(const usr::Accounts& accounts, int argc, char** argv) {
         fprintf(stderr, "su: no user %s\n", name);
         return 1;
     }
-    return start_shell(accounts, a, command);
+    if (getuid() != 0) return authenticate(a) ? start_shell(a, at_home, command) : 1;
+    own_terminal(a.uid);
+    return become(accounts, a) ? start_shell(a, at_home, command) : 1;
 }
 
 // The new shadow file takes the place of the old one at once.
@@ -187,16 +249,25 @@ int passwd(const usr::Accounts& accounts, const char* name) {
 extern "C" int main(int argc, char** argv) {
     const char* const slash = argc ? strrchr(argv[0], '/') : nullptr;
     const char* const name = slash ? slash + 1 : argc ? argv[0] : "login";
-    if (getuid() != 0) {
+    const auto option = [&](const char* o) {
+        for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], o)) return true;
+        return false;
+    };
+    const bool is_su = !strcmp(name, "su");
+    if (getuid() != 0 && !is_su) {
         fprintf(stderr, "%s: only root may do that\n", name);
         return 1;
     }
+    if (!is_su && option("-s")) { // the service of su
+        return auth::Service(krnl_libc::ring(), password_ok).run() < 0;
+    }
+    if (!is_su && option("-l")) return login_loop();
     usr::Accounts accounts;
     if (!accounts.load(krnl_libc::ring())) {
         fprintf(stderr, "%s: no users in /etc/passwd\n", name);
         return 1;
     }
-    if (!strcmp(name, "su")) return su(accounts, argc, argv);
+    if (is_su) return su(accounts, argc, argv);
     if (!strcmp(name, "passwd")) return passwd(accounts, argc > 1 ? argv[1] : "root");
-    return login(accounts);
+    return login(accounts, option("-c"));
 }

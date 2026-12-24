@@ -569,7 +569,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     }
 
     // Read /proc/args to detect "--once" (self-test mode) vs interactive GUI loop.
-    bool once_mode = false;
+    bool once_mode = false, login = false; // --login: asks who it is instead of starting a shell of its own user
     {
         const int32_t afd = usr::p9_open(ring, "/proc/args", abi::kOpenRead);
         if (afd >= 0) {
@@ -578,6 +578,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             close_fd(ring, afd);
             if (an > 0) {
                 abuf[an] = '\0';
+                for (int32_t i = 0; i + 6 < an; ++i) login |= __builtin_memcmp(abuf + i, "--login", 7) == 0;
                 for (int32_t i = 0; i + 5 < an; ++i) {
                     if (abuf[i] == '-' && abuf[i + 1] == '-' && abuf[i + 2] == 'o' &&
                         abuf[i + 3] == 'n' && abuf[i + 4] == 'c' && abuf[i + 5] == 'e') {
@@ -738,9 +739,11 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     if (!once_mode) publish_size();
     int32_t sh_pid = -1;
     if (!once_mode && pty_m >= 0) {
-        static constexpr char kShMod[] = "sh";
-        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(kShMod),
-                                    sizeof(kShMod) - 1, 2u, 27);
+        static constexpr char kLoginArgs[] = "login -l";
+        const char* const shell = login ? "login" : "sh";
+        abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, 0, reinterpret_cast<uintptr_t>(shell),
+                                    static_cast<uint32_t>(usr::cstr_len(shell)), 2u, 27);
+        if (login) sp.aux[0] = reinterpret_cast<uintptr_t>(kLoginArgs), sp.aux[1] = sizeof(kLoginArgs) - 1;
         const int32_t slave = open_pty("slave");
         if (slave >= 0) {
             sp.op_flags |= abi::kSpawnTty;

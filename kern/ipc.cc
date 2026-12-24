@@ -289,19 +289,19 @@ bool finish_request(size_t i, uint32_t req_id, int32_t reply_status, uint32_t ca
     return true;
 }
 
-// Whether a client still waits for the answer of server `owner` to this request.
-bool request_waits(uint32_t req_id, uint32_t owner) {
+// The client that waits for the answer of server `owner` to this request, or null
+Task* waiting_client(uint32_t req_id, uint32_t owner) {
     const auto waits = [&](const Task& t) {
         if (t.state != TaskState::kBlocked || t.blocked_req_owner != owner) return false;
         for (uint8_t k = 0; k < t.batch_count; ++k) if (t.batch_req_ids[k] == req_id) return true;
         return t.blocked_req_id == req_id;
     };
     const ReqSender& sender = g_req_senders[req_id & g_req_sender_mask];
-    if (sender.req_id == req_id) return sender.slot < g_task_count && waits(g_tasks[sender.slot]);
+    if (sender.req_id == req_id) return sender.slot < g_task_count && waits(g_tasks[sender.slot]) ? &g_tasks[sender.slot] : nullptr;
     for (uint32_t i : tasks_in(TaskState::kBlocked)) {
-        if (waits(g_tasks[i])) return true;
+        if (waits(g_tasks[i])) return &g_tasks[i];
     }
-    return false;
+    return nullptr;
 }
 
 // The task will not take the file that it asked a server to open or map.
@@ -1040,7 +1040,7 @@ int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe) {
     if (sqe.handle == 0) {
         return abi::kErrInval;
     }
-    if (sqe.aux[0] == abi::kReplyQuery) return request_waits(sqe.handle, static_cast<uint32_t>(process_idx())) ? 1 : 0;
+    if (sqe.aux[0] == abi::kReplyQuery) return waiting_client(sqe.handle, static_cast<uint32_t>(process_idx())) ? 1 : 0;
     uint32_t pass_cap = 0;
     if (sqe.aux[0] == abi::kReplyPassFd) {
         const uint32_t cfd = static_cast<uint32_t>(sqe.aux[1]);

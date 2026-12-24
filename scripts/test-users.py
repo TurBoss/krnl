@@ -34,7 +34,7 @@ def free_port():
 
 def make_disk(work, passwords, size="32M"):
     root = work / "root"
-    for name in ("bin", "etc", "var/tmp", "home/ann", "home/bob", "project"):
+    for name in ("bin", "etc", "var/tmp", "home/ann", "home/bob", "project", "root"):
         (root / name).mkdir(parents=True)
     for name in TOOLS:
         shutil.copy(f"build/x86_64/user/ext2_{name}.elf", root / "bin" / name)
@@ -90,8 +90,8 @@ class Guest:
         self.vm = subprocess.Popen(args + list(more_args), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.failed = self.passed = 0
 
-    def ready(self):
-        self.console = RivrConsole(self.vm)
+    def ready(self, login=("root", "secret-root")):
+        self.console = RivrConsole(self.vm, login)
         for left in reversed(range(3)):  # a driver that starts late may write into the echo
             try:
                 self.console.command("export PATH=/bin:/boot")
@@ -348,6 +348,73 @@ def test_login(g, port):
     t.sock.close()
 
 
+def test_su(g):
+    """su of users with the password of the other account; the service at /dev/auth changes the user"""
+    def su(user, line, *answers, ok=True, expected=""):
+        g.console.send(f"su {user} -c '{line}'\r".encode())
+        for password in answers:
+            g.console.receive(15, b"Password: ")
+            g.console.send(password.encode() + b"\r")
+        out = g.console.receive(20).decode(errors="replace")
+        status = g.console.status()
+        good = (status == 0) == ok and expected in out and not any(p and p in out for p in answers)
+        g.passed += good
+        g.failed += not good
+        if not good:
+            print(f"FAIL: su {user} -c {line!r} with {answers}: status {status}, {out[-400:]!r}")
+        return out
+
+    su("ann", "su -c id", "secret-root", expected="uid=0")
+    su("ann", "su -c \"cat /etc/shadow\"", "secret-root", expected="$6$")
+    su("ann", "su -c \"echo changed > /etc/motd && cat /etc/motd\"", "secret-root", expected="changed")
+    su("bob", "su ann -c \"id; whoami; cat /home/ann/private; id\"", "secret-ann", expected="project")
+    su("bob", "cd /project; su ann -c \"cat plan\"; su - ann -c \"cat private\"", "secret-ann", "secret-ann", expected="of ann")
+    su("ann", "su bob -c id", "secret-ann", ok=False, expected="wrong password")  # has none
+    su("ann", "su -c id", "secret-ann", ok=False, expected="wrong password")
+    su("ann", "su -c id", "", ok=False, expected="wrong password")
+    su("ann", "su -c id", "secret-root" + "x" * 300, ok=False, expected="wrong password")
+    g.user("ann", "su nobody -c id", False, "no user")
+    # The service takes nothing from a file or from others, and one wrong password at a time
+    g.user("ann", "cat /dev/auth", False)
+    g.user("ann", "echo root > /dev/auth; id", True, "uid=1000")
+    g.user("ann", "for i in 1 2 3; do echo wrong | su -c id & done; wait; id", True, "another try")
+
+
+def test_console(g):
+    """The console asks again after the end of a session, and after an interrupt"""
+    def log_in(user, password):
+        g.console.receive(20, b"login: ")
+        g.console.log_in(user, password)
+
+    g.console.send(b"exit\r")
+    log_in("ann", "wrong")
+    g.console.receive(15, b"Login incorrect")
+    log_in("bob", "")
+    g.console.receive(15, b"Login incorrect")
+    g.console.receive(20, b"login: ")
+    g.console.send(b"half a na\x03") # drops the line
+    g.console.log_in("ann", "secret-ann")
+    g.console.receive(20, b"\r$ \x1b[K")
+    g.console.send(b"PS1='krnl-test$ '\r")
+    g.console.receive()
+    g.check("id", True, "uid=1000")
+    g.check("pwd", True, "/home/ann")
+    g.check("cat /etc/shadow", False)
+    g.check("echo x > /etc/new", False)
+    g.check("poweroff", False)
+    g.check("echo to the terminal > /dev/tty", True, "to the terminal")
+    g.console.send(b"sleep 30\r")
+    time.sleep(1)
+    g.console.send(b"\x03")
+    g.console.receive(10)
+    g.console.send(b"exit\r")
+    log_in("root", "secret-root")
+    g.console.receive(20, b"\r$ \x1b[K")
+    g.console.send(b"PS1='krnl-test$ '; export PATH=/bin:/boot\r")
+    g.console.receive()
+    g.check("id", True, "uid=0")
+
+
 def test_passwd(g):
     g.console.send(b"passwd bob\r")
     g.console.receive(15, b"New password: ")
@@ -397,6 +464,8 @@ def main():
             g.ready()
             test_files(g)
             test_login(g, port)
+            test_su(g)
+            test_console(g)
             test_passwd(g)
             g.run("sync")
         finally:

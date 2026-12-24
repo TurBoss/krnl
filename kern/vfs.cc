@@ -958,6 +958,21 @@ bool in_group(Task& t, uint32_t gid) {
     return false;
 }
 
+// The supplementary groups in uint16_t[len] at addr
+static int32_t set_groups(kern::ByteBuf& groups, const abi::Sqe& sqe) {
+    if (sqe.len > 0x10000u) return abi::kErrInval;
+    const size_t bytes = size_t{sqe.len} * sizeof(uint16_t);
+    kern::ByteBuf next{};
+    ByteBufGuard guard{next};
+    if (bytes != 0) {
+        if (!next.reserve(bytes)) return abi::kErrNoMem;
+        next.set_size(bytes);
+        if (!copy_from_user(next.data(), static_cast<hal::VirtAddr>(sqe.addr), bytes)) return abi::kErrInval;
+    }
+    groups.release();
+    return groups.assign(next) ? abi::kErrOk : abi::kErrNoMem;
+}
+
 int32_t handle_groups(Task* t, const abi::Sqe& sqe) {
     kern::ByteBuf& groups = process_of(t).groups;
     const size_t bytes = size_t{sqe.len} * sizeof(uint16_t);
@@ -970,17 +985,34 @@ int32_t handle_groups(Task* t, const abi::Sqe& sqe) {
             !copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), groups.data(), groups.size())))) return abi::kErrInval;
         return static_cast<int32_t>(groups.size() / sizeof(uint16_t));
     }
-    if (sqe.op_flags != abi::kGroupsSet || sqe.len > 0x10000u) return abi::kErrInval;
+    if (sqe.op_flags != abi::kGroupsSet) return abi::kErrInval;
     if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
-    kern::ByteBuf next{};
-    ByteBufGuard guard{next};
-    if (bytes != 0) {
-        if (!next.reserve(bytes)) return abi::kErrNoMem;
-        next.set_size(bytes);
-        if (!copy_from_user(next.data(), static_cast<hal::VirtAddr>(sqe.addr), bytes)) return abi::kErrInval;
+    return set_groups(groups, sqe);
+}
+
+int32_t handle_set_uid(Task* t, const abi::Sqe& sqe) {
+    if (sqe.handle == 0xFFFFFFFFu) return static_cast<int32_t>((static_cast<uint32_t>(t->gid) << 16) | t->uid);
+    if (t->uid != 0 && (t->caps & kCapSuper) == 0) return abi::kErrPerm;
+    if (sqe.handle > 0xFFFFu || sqe.op_flags > 0xFFFFu) return abi::kErrInval;
+    constexpr uint32_t kUserCaps = kCapSpawn | kCapBind;
+    Task* who = &process_of(t);
+    uint32_t more = 0;
+    if (sqe.aux[0] != 0) {
+        Task* const client = waiting_client(static_cast<uint32_t>(sqe.aux[0]), static_cast<uint32_t>(process_idx()));
+        if (!client) return abi::kErrNoEnt;
+        who = &process_of(client);
+        if (who->debug != 0) return abi::kErrBusy; // its debugger would get the rights, too
+        if (const int32_t rc = set_groups(who->groups, sqe); rc != abi::kErrOk) return rc;
+        if (sqe.handle == 0) more = t->caps & (kCapSuper | kUserCaps);
     }
-    groups.release();
-    return groups.assign(next) ? abi::kErrOk : abi::kErrNoMem;
+    const auto set_ids = [&](Task& th) {
+        th.uid = static_cast<uint16_t>(sqe.handle);
+        th.gid = static_cast<uint16_t>(sqe.op_flags);
+        th.caps = th.uid != 0 ? th.caps & kUserCaps : th.caps | more;
+    };
+    set_ids(*who);
+    for_threads(*who, set_ids);
+    return abi::kErrOk;
 }
 
 uint32_t masked_mode(const Task* t, uint32_t flags, abi::OpCode op) {

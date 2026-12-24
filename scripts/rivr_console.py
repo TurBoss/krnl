@@ -10,13 +10,22 @@ import time
 class RivrConsole:
     prompt = b"krnl-test$ "
 
-    def __init__(self, guest):
+    def __init__(self, guest, login=None):
+        """login: name and password, if the console asks who it is"""
         self.guest = guest
         self.pending = bytearray()
+        if login:
+            self.receive(45, b"login: ")
+            self.log_in(*login)
         # An empty raw-mode prompt starts with CR and ends with erase-to-EOL.
         self.boot = self.receive(45, b"\r$ \x1b[K")
         self.send(b"PS1='krnl-test$ '; export PATH=/ext2/bin:/boot; export TMPDIR=/ext2/tmp\r")
         self.receive()
+
+    def log_in(self, user, password):
+        self.send(user.encode() + b"\r")
+        self.receive(15, b"Password: ")
+        self.send(password.encode() + b"\r")
 
     def mount_disk(self, device):
         # With a tmpfs root, replace the empty boot-time ext2 instance with

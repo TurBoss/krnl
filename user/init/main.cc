@@ -2,6 +2,7 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include "../common/accounts.h"
 #include "../common/klog.h"
 #include "../common/pci_client.h"
 #include "../common/read_all.h"
@@ -83,16 +84,25 @@ bool starts_with(const char* s, const char* pfx) {
     return true;
 }
 
-int32_t spawn_with_caps(abi::IoRing& ring, const char* name, uint32_t caps, uint32_t op_flags, const char* args = nullptr) {
+// The program gets the terminal `tty` as its standard input and output.
+void set_terminal(abi::Sqe& spawn, int32_t tty) {
+    if (tty < 0) return;
+    spawn.aux[2] = abi::spawn_stdio(tty, tty, tty);
+    spawn.op_flags |= abi::kSpawnTty;
+    spawn.offset = static_cast<uint64_t>(tty);
+}
+
+int32_t spawn_with_caps(abi::IoRing& ring, const char* name, uint32_t caps, uint32_t op_flags, const char* args = nullptr, int32_t tty = -1) {
     abi::Sqe sq = usr::make_sqe(abi::OpCode::kSpawn, caps,
                                 reinterpret_cast<uintptr_t>(name),
                                 static_cast<uint32_t>(usr::cstr_len(name)),
                                 op_flags, 10);
     if (args) sq.aux[0] = reinterpret_cast<uintptr_t>(args), sq.aux[1] = usr::cstr_len(args);
+    set_terminal(sq, tty);
     return usr::ring_call(ring, sq);
 }
 
-int32_t spawn_daemon(abi::IoRing& ring, const ManagedSvc& d, uint32_t op_flags);
+int32_t spawn_daemon(abi::IoRing& ring, const ManagedSvc& d, uint32_t op_flags, int32_t tty = -1);
 
 // A daemon with a PCI function starts stopped, gets the function bound and then runs (devmgr's order)
 uint32_t spawn_flags(const ManagedSvc& d, uint32_t op_flags) { return d.pci ? op_flags | abi::kSpawnStopped : op_flags; }
@@ -196,6 +206,22 @@ bool file_contains(abi::IoRing& ring, const char* path, const char* tag) {
     for (size_t i = 0; i + len < text.size(); ++i)
         if (__builtin_memcmp(text.data() + i, tag, len) == 0) return true;
     return false;
+}
+
+#ifdef KRNL_POSIX_SHELL
+constexpr bool kPosixShell = true; // the shell that a login starts
+#else
+constexpr bool kPosixShell = false;
+#endif
+
+// Whether a user can log in: an account has a password that `login` can check
+bool has_password(abi::IoRing& ring) {
+    usr::Accounts accounts;
+    if (!accounts.load(ring)) return false;
+    return accounts.any([&](const usr::Account& a) {
+        const char* const hash = accounts.hash(a.name);
+        return hash && starts_with(hash, "$6$");
+    });
 }
 
 // Remote login is enabled by default (default password "test") unless rshd.disable is set.
@@ -339,7 +365,7 @@ bool file_exists(abi::IoRing& ring, const char* path) {
 }
 
 int32_t spawn_elf_daemon(abi::IoRing& ring, const char* path, uint32_t caps,
-                         const char* const* argv, size_t argc, uint32_t op_flags = abi::kSpawnServer) {
+                         const char* const* argv, size_t argc, uint32_t op_flags = abi::kSpawnServer, int32_t tty = -1) {
     usr::Vec<char> elf;
     if (!usr::read_all(ring, path, elf) || elf.size() < 52u) return -1;
     // read_all appends a synthetic NUL byte; strip it for the exact ELF size.
@@ -355,13 +381,14 @@ int32_t spawn_elf_daemon(abi::IoRing& ring, const char* path, uint32_t caps,
                                 abi::kSpawnElfBuf | abi::kSpawnArgv | op_flags, 10);
     sq.aux[0] = reinterpret_cast<uintptr_t>(args.data());
     sq.aux[1] = static_cast<uint64_t>(args.size());
+    set_terminal(sq, tty);
     return usr::ring_call(ring, sq);
 }
 
 // A daemon that the boot image does not hold starts from the bin directory of the root file system.
-int32_t spawn_daemon(abi::IoRing& ring, const ManagedSvc& d, uint32_t op_flags) {
+int32_t spawn_daemon(abi::IoRing& ring, const ManagedSvc& d, uint32_t op_flags, int32_t tty) {
     op_flags = spawn_flags(d, op_flags);
-    const int32_t pid = spawn_with_caps(ring, d.name, d.caps, op_flags, d.args);
+    const int32_t pid = spawn_with_caps(ring, d.name, d.caps, op_flags, d.args, tty);
     if (pid >= 0) return bind_and_run(ring, d, pid);
     usr::Vec<char> words;
     usr::Vec<const char*> argv;
@@ -376,7 +403,7 @@ int32_t spawn_daemon(abi::IoRing& ring, const ManagedSvc& d, uint32_t op_flags) 
         usr::Vec<char> path;
         if (!path.append(dir, usr::cstr_len(dir)) || !path.append(d.name, name_len + 1u)) return pid;
         if (file_exists(ring, path.data()))
-            return bind_and_run(ring, d, spawn_elf_daemon(ring, path.data(), d.caps, argv.data(), argv.size(), op_flags));
+            return bind_and_run(ring, d, spawn_elf_daemon(ring, path.data(), d.caps, argv.data(), argv.size(), op_flags, tty));
     }
     return pid;
 }
@@ -750,6 +777,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     bool vga_console = false;
     bool pine_graphical_opt = false;
     bool pine_audio_opt = false;
+    bool login_opt = true;
     if (usr::read_all(ring, "/proc/cmdline", cmdline)) {
         for (const char* p = cmdline.data(); *p; ++p) {
             if (p != cmdline.data() && p[-1] != ' ') continue;
@@ -762,6 +790,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 pine_graphical_opt = true;
             if (starts_with(p, "pine.audio=1") && (!p[12] || p[12] == ' ' || p[12] == '\n'))
                 pine_audio_opt = true;
+            if (starts_with(p, "login.disable") && (!p[13] || p[13] == ' ' || p[13] == '\n'))
+                login_opt = false;
         }
         while (root_spec && root_spec[root_len] && root_spec[root_len] != ' ' && root_spec[root_len] != '\n') ++root_len;
         while (nfs_spec && nfs_spec[nfs_len] && nfs_spec[nfs_len] != ' ' && nfs_spec[nfs_len] != '\n') ++nfs_len;
@@ -845,6 +875,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         for (;;) {}
     }
 
+    // With accounts on the root volume the console asks who it is, and su gets its service.
+    ManagedSvc auth{"login", abi::kCapServer | abi::kCapSuper | abi::kCapSpawn | abi::kCapBind, -1};
+    auth.args = "login -s";
+    bool login = false;
+    if (kPosixShell && has_password(ring)) {
+        auth.pid = spawn_daemon(ring, auth, abi::kSpawnServer);
+        login = login_opt;
+    } else if (kPosixShell && login_opt && root_len) {
+        usr::KlogLine(ring).s("[init] no account in /etc/shadow has a SHA-512 password: the console gives a shell of root");
+    }
+
     // Graphical desktop/terminal boot: start the devices, then term (-> sh over PTY).
     // If no display device is available (e.g. legacy VGA text mode), fall back to sh on /dev/cons.
 #ifdef KRNL_GUI
@@ -866,10 +907,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const int32_t dri_fd = usr::p9_open(ring, "/dev/dri/card0", abi::kOpenRead);
             if (dri_fd >= 0) {
                 (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(dri_fd), 0, 0, 0, 13));
-                terminal_started = spawn_with_caps(ring, "term", abi::kCapSpawn | abi::kCapBind, 0) >= 0;
+                terminal_started = spawn_with_caps(ring, "term", abi::kCapSpawn | abi::kCapBind, 0, login ? "term --login" : nullptr) >= 0;
             }
         } else if (gpu.pid >= 0 && file_contains(ring, "/dev/fb0/ctl", "drv=boot-fb")) {
-            terminal_started = spawn_with_caps(ring, "term", abi::kCapSpawn | abi::kCapBind, 0) >= 0;
+            terminal_started = spawn_with_caps(ring, "term", abi::kCapSpawn | abi::kCapBind, 0, login ? "term --login" : nullptr) >= 0;
         } else if (gpu.pid >= 0 && stop_service(ring, gpu.name, gpu.pid)) {
             gpu.pid = -1;
         }
@@ -882,18 +923,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     // Spawn hello and the text shell; attach /dev/cons to stdio (0, 1, 2) for sh.
     if (!terminal_started) {
         static constexpr char kHello[] = "hello";
-        static constexpr char kSh[] = "sh";
         (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSpawn | abi::kCapBind,
                                                  reinterpret_cast<uintptr_t>(kHello), sizeof(kHello) - 1, 0, 10));
         const int32_t cfd = usr::p9_open(ring, "/dev/cons", abi::kOpenRead | abi::kOpenWrite);
-        abi::Sqe s2 = usr::make_sqe(abi::OpCode::kSpawn, abi::kCapSuper | abi::kCapSpawn | abi::kCapBind,
-                                    reinterpret_cast<uintptr_t>(kSh), sizeof(kSh) - 1, 0, 11);
-        if (cfd >= 0) {
-            s2.aux[2] = abi::spawn_stdio(cfd, cfd, cfd);
-            s2.op_flags |= abi::kSpawnTty;
-            s2.offset = cfd;
-        }
-        (void)usr::ring_call(ring, s2);
+        const ManagedSvc shell{login ? "login" : "sh", abi::kCapSuper | abi::kCapSpawn | abi::kCapBind, -1, 0, false, false, login ? "login -l" : nullptr};
+        const int32_t pid = spawn_daemon(ring, shell, 0, cfd);
+        if (pid < 0) usr::KlogLine(ring).s("[init] cannot start ").s(shell.name).s(" on the console");
         if (cfd >= 0) usr::close(ring, cfd);
     }
     // Started as a server like the other resident daemons, so it does not keep a client session alive.
@@ -933,6 +968,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (r <= 0) {
             supervise_core_svcs(ring, svcs, restarts);
             supervise_daemon(ring, daemons[2], restarts);
+            supervise_daemon(ring, auth, restarts);
             supervise_daemon(ring, usb, restarts);
             for (GpuInstance& g : gpus) supervise_daemon(ring, g.svc, restarts); // also reaps one without a driver
             continue;
@@ -943,6 +979,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 supervise_core_svcs(ring, svcs, restarts);
             }
             supervise_daemon(ring, daemons[2], restarts);
+            supervise_daemon(ring, auth, restarts);
             for (GpuInstance& g : gpus) supervise_daemon(ring, g.svc, restarts);
             size_t pos = 0;
             for (size_t i = 0; i < kCoreSvcs; ++i) {
