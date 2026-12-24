@@ -3,22 +3,18 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "abi/platform.h"
-#include "abi/sony_rsx.h"
-#include "common/hwio.h"
 #include "common/klog.h"
-#include "common/pci_client.h"
-#include "drivers/fb_drv.h"
+#include "drivers/sony-rsx/chan.h"
 #include "drivers/sony-rsx/modes.h"
 
-namespace fb {
+namespace fb::rsx {
 namespace {
 
 namespace av = hw::ps3av;
 
 constexpr uint64_t kAttrFlip = 0x102, kAttrCursor = 0x10b, kAttrCursorEnable = 0x10c;
 constexpr uint64_t kCursorInit = 1, kCursorOffset = 2, kCursorPos = 3, kCursorOn = 1, kCursorOff = 2;
-constexpr uint32_t kCursorDim = 64, kHeads = 2;
+constexpr uint32_t kHeads = 2;
 constexpr uint64_t kCursorBytes = kCursorDim * kCursorDim * 4u, kCursorReserve = 64u << 10;
 
 // driver_info layout and interrupt bits [ps3rsx_drv.h:65-104]; ps3rsx watches head 1
@@ -26,55 +22,10 @@ constexpr uint32_t kDiSize = 128u << 10, kDiHead = 0x10b8, kDiHeadStride = 0x40,
 constexpr uint32_t kIrqHead = 1;
 constexpr uint32_t kIrqVsync = 1u << kIrqHead, kIrqGraphError = 1u << 2, kIrqFlip = 1u << (3 + kIrqHead);
 constexpr uint32_t kFlipWaitMs = 100; // five frames at 50 Hz
-constexpr uint32_t kRegionDriverInfo = 1; // kDevMapPlatform aux[2] of the HAL's regions 1-4
-
-struct RsxDev {
-    FbDev base{};
-    abi::IoRing* ring = nullptr;
-    uint32_t index = 0;
-    uintptr_t vram = 0;
-    uint64_t vram_size = 0;
-    uint32_t mode_id = 0;
-    uint64_t cursor_off = 0;
-    uint32_t cursor_image[kCursorDim * kCursorDim]{};
-    uint32_t hot_x = 0, hot_y = 0;
-    int32_t shift_x = -1, shift_y = -1; // of the image now in local memory
-    bool cursor_on = false;
-    char info[96]{};
-    volatile uint8_t* di = nullptr; // driver_info, big-endian
-    uint32_t irq = 0;               // claimed line, 0: polled
-    uint32_t irq_mask = 0;
-    bool flip_pending = false;
-    uint32_t flip_off = 0;
-    uint64_t flip_vblank = 0;
-    uint64_t vblanks = 0, flips = 0, flips_irq = 0, flips_vblank = 0, flips_timeout = 0, graph_errors = 0;
-};
 
 RsxDev g_rsx;
 
-int32_t rsx_call(RsxDev& d, abi::PlatformCall& pc) {
-    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&pc), sizeof(pc),
-                               abi::kDevMapPlatformCall, 100);
-    q.aux[0] = d.index;
-    return usr::ring_call(*d.ring, q);
-}
-
-bool attribute(RsxDev& d, uint64_t attr, uint64_t a, uint64_t b, uint64_t c = 0, uint64_t e = 0) {
-    abi::PlatformCall pc{};
-    pc.op = abi::kRsxAttribute;
-    pc.arg[0] = attr, pc.arg[1] = a, pc.arg[2] = b, pc.arg[3] = c, pc.arg[4] = e;
-    return rsx_call(d, pc) == abi::kErrOk;
-}
-
-constexpr uint32_t be32(uint32_t v) {
-#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
-    return __builtin_bswap32(v);
-#else
-    return v;
-#endif
-}
-
-uint32_t di_read32(const RsxDev& d, uint32_t off) { return be32(*reinterpret_cast<const volatile uint32_t*>(d.di + off)); }
+uint32_t di_read32(const RsxDev& d, uint32_t off) { return rd_be32(d.di, off); }
 
 uint64_t head_vblank(const RsxDev& d) {
     const uint32_t at = kDiHead + kIrqHead * kDiHeadStride + kDiHeadVblank;
@@ -84,7 +35,7 @@ uint64_t head_vblank(const RsxDev& d) {
 // LV1 raises the context outlet only for bits set in driver_info's mask
 void irq_mask_set(RsxDev& d, uint32_t mask) {
     if (!d.di || mask == d.irq_mask) return;
-    *reinterpret_cast<volatile uint32_t*>(d.di + kDiIrqMask) = be32(mask);
+    wr_be32(d.di, kDiIrqMask, mask);
     usr::io_mb();
     d.irq_mask = mask;
 }
@@ -214,6 +165,8 @@ void rsx_status(FbDev* self, gpu::Vec<char>& out) {
     s(" mode="), u(d.mode_id & av::kModeMask), s(" irq="), s(d.irq ? "plug" : "poll"), s(" flips="), u(d.flips);
     s(" flips_irq="), u(d.flips_irq), s(" flips_vblank="), u(d.flips_vblank), s(" flips_timeout="), u(d.flips_timeout);
     s(" vblanks="), u(d.vblanks), s(" graph_errors="), u(d.graph_errors);
+    s(" chan="), s(!d.ring_cpu ? "none" : d.dead ? "dead" : "up"), s(" kicks="), u(d.kicks), s(" words="), u(d.words);
+    s(" copies="), u(d.copies), s(" fence="), u(d.fence_seq), s(" lockups="), u(d.lockups);
 }
 
 // Broadcast modes are always driven at their native resolution (ps3rsx_kms.c atomic_enable)
@@ -288,9 +241,20 @@ void put_info(RsxDev& d, const av::Mode& m, bool tiles) {
     d.base.hw_info = d.info;
 }
 
+uint64_t rsx_fence(FbDev* self) { return fence_emit(*dev_of(self)); }
+bool rsx_fence_passed(FbDev* self, uint64_t token) { return fence_passed(*dev_of(self), static_cast<uint32_t>(token)); }
+void rsx_flush(FbDev* self) { nv04::push_kick(dev_of(self)); }
+void rsx_wait_idle(FbDev* self) {
+    RsxDev& d = *dev_of(self);
+    if (d.ring_cpu) (void)fence_wait(d, fence_emit(d));
+}
+bool rsx_copy_area(FbDev* self, const Area& dst, const Area& src, uint32_t w, uint32_t h, uint32_t bytes) {
+    return m2mf_copy(*dev_of(self), dst, src, w, h, bytes);
+}
+
 } // namespace
 
-FbDev* probe_sony_rsx(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
+FbDev* probe(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     if (dev.kind != abi::kPlatformSonyRsx || !dev.mmio_va || dev.mmio_size <= kCursorReserve) return nullptr;
     RsxDev& d = g_rsx;
     d = RsxDev{};
@@ -354,8 +318,22 @@ FbDev* probe_sony_rsx(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     b.hw_cursor_set = rsx_cursor_set;
     b.hw_cursor_move = rsx_cursor_move;
 
+    if (chan_init(d)) {
+        b.hw_fence = rsx_fence, b.hw_fence_passed = rsx_fence_passed;
+        b.hw_flush = rsx_flush, b.hw_wait_idle = rsx_wait_idle;
+        b.hw_copy_area = rsx_copy_area;
+    } else {
+        usr::KlogLine(ring).s("sony-rsx: no channel, display only");
+    }
+
     put_info(d, *m, tiles);
     return &b;
 }
+
+} // namespace fb::rsx
+
+namespace fb {
+
+FbDev* probe_sony_rsx(abi::IoRing& ring, const abi::PlatformDevInfo& dev) { return rsx::probe(ring, dev); }
 
 } // namespace fb

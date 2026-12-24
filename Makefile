@@ -3362,7 +3362,7 @@ $(USER_DIR)/fb_samsung_magic2_fb.o: gpu/drivers/samsung-magic2-fb/driver.cc $(FB
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
-$(USER_DIR)/fb_sony_rsx.o: gpu/drivers/sony-rsx/driver.cc gpu/drivers/sony-rsx/modes.h include/hw/ps3av.h $(FB_DRV_H) user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
+$(USER_DIR)/fb_sony_rsx.o: gpu/drivers/sony-rsx/driver.cc gpu/drivers/sony-rsx/modes.h gpu/drivers/sony-rsx/rsx_dev.h gpu/drivers/sony-rsx/chan.h gpu/drivers/nv-common/nv04_chan.h include/hw/ps3av.h $(FB_DRV_H) user/common/klog.h user/common/pci_client.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

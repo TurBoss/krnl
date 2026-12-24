@@ -125,7 +125,7 @@ fi
 run sqrt_test -O2 -D__powerpc__ tests/host/fmath-test/sqrt_test.cc
 run ulp_test -O2 tests/host/fmath-test/ulp_test.cc
 # Display/driver tests with their own build scripts (mock MMIO, reference sources).
-for t in nvdisp nvt; do built ${t}_test tests/host/$t-test/build.sh && check ${t}_test objs/host/$t-test/${t}_test; done
+for t in nvdisp nvt rsx; do built ${t}_test tests/host/$t-test/build.sh && check ${t}_test objs/host/$t-test/${t}_test; done
 # JIT barriers in loops and branches, run per group and in sw_compute; a hang shows as HANG
 built jit_barrier_test tests/host/jit-barrier-test/build.sh && check jit_barrier_test $B/jit_barrier_test
 built vote_jit_test tests/host/vote-jit-test/build.sh && check vote_jit_test $B/vote_jit_test
