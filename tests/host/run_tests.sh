@@ -123,6 +123,8 @@ built vote_jit_test tests/host/vote-jit-test/build.sh && check vote_jit_test $B/
 if built vrtl_test tests/host/vrtl-test/build.sh; then check vrtl_jit_test $B/vrtl_jit_test 3000; check vrtl_video_test $B/vrtl_video_test; fi
 # Intel: device IDs, EU encoder and instruction layer against Mesa, shader compilers, the DG1 and Gen6/7.5 batch tests
 built intel_ids tests/host/intel-ids/build.sh && check intel_ids objs/host/intel-ids/ids_test
+# gpu-srv instances: arguments, the PCI probe of one device
+built probe_scope tests/host/probe-scope/build.sh && check probe_scope objs/host/probe-scope/scope_test
 built eu_test tests/host/eu-test/build.sh && check eu_test objs/host/eu-test/eu_test
 if built eu_isa tests/host/eu-isa/build.sh; then
     for t in isa msg elk swsb mtl_cg flow msg_old; do check "eu_isa ${t}_test" objs/host/eu-isa/${t}_test; done

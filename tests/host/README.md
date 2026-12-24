@@ -39,6 +39,7 @@ and i915 reference sources. Rebuild a Mesa library by removing its directory.
 | `vrtl_jit_test` | vrtl-test | vrtl's x86 JIT against its interpreter on random programs (`M32=1 build.sh`: the i386 code generator) |
 | `vrtl_video_test` | vrtl-test | vrtl's VGA and VBE modes: what INT 10h, the ports and the memory give as pictures |
 | `intel_ids` | intel-ids | every Intel PCI ID claimed by at most one driver |
+| `probe_scope` | probe-scope | gpu-srv instance arguments, an instance probes only its PCI device |
 | `eu_test` | eu-test | intel-xe EU encoder and SWSB against Mesa 21.3.9 |
 | `eu_isa` | eu-isa | EU instruction layer against Mesa's gen/elk (isa, msg, elk, swsb, mtl_cg, flow, msg_old) |
 | `xe_cg_test` | xe-cg-test | Gfx12 shader compiler (cg, opt, cs; also words_test, fp64_cost) |

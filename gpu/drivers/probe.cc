@@ -401,6 +401,9 @@ FbDev* probe_pci_table(abi::IoRing& ring, const PciFbDriverEntry* table, size_t 
         const size_t ll = static_cast<size_t>(p - ln);
         if (*p == '\n') ++p;
         if (ll < 17 || ln[2] != ':' || ln[5] != '.' || ln[12] != ':') continue;
+        if (!g_probe_scope.takes(abi::pci_encode_bdf(static_cast<uint8_t>(parse_hex_n(ln, 2)), static_cast<uint8_t>(parse_hex_n(ln + 3, 2)),
+                                                     static_cast<uint8_t>(ln[6] - '0'))))
+            continue;
         const uint16_t vend = parse_hex_n(ln + 8, 4);
         const uint16_t did  = parse_hex_n(ln + 13, 4);
         bool listed = false;
@@ -451,7 +454,7 @@ FbDev* probe_display(abi::IoRing& ring) {
 
     // 0b. Platform-discovered native display engines (BCM2711 VC4 Mailbox/HDMI, Allwinner D1 DE2, Rockchip VOPB, Sun FFB/AFB,
     // NVIDIA Tegra DC/HDMI).
-    {
+    if (g_probe_scope.console) {
         FbDev* plat = nullptr;
         usr::for_each_platform_dev(ring, [&](uint32_t, [[maybe_unused]] const abi::PlatformDevInfo& dev) {
 #define FB_PROBE_PLATFORM(kind_, probe_) \
@@ -467,7 +470,7 @@ FbDev* probe_display(abi::IoRing& ring) {
     }
 
     // 1. Firmware/bootloader-initialized framebuffer (e.g., UEFI GOP, Multiboot VBE).
-    if (FbDev* d = probe_boot_fb(ring)) {
+    if (FbDev* d = g_probe_scope.console ? probe_boot_fb(ring) : nullptr) {
         attach_render(ring, *d, kOnBootFb);
         return d;
     }
@@ -481,6 +484,7 @@ FbDev* probe_display(abi::IoRing& ring) {
 #endif
 
     // 3. Headless fallback: demand-mapped 320x200x32 virtual framebuffer in user VA.
+    if (!g_probe_scope.console) return nullptr;
     constexpr uint32_t kW = 320;
     constexpr uint32_t kH = 200;
     constexpr size_t kBytes = static_cast<size_t>(kW) * kH * 4u;
@@ -509,7 +513,7 @@ FbDev* probe_display(abi::IoRing& ring) {
 FbDev* probe_fb(abi::IoRing& ring) {
     FbDev* d = probe_display(ring);
 #if FB_BUS_DRIVERS
-    if (d && d->hw_present) attach_powervr_pcx(ring, *d);
+    if (d && d->hw_present && g_probe_scope.console) attach_powervr_pcx(ring, *d);
 #endif
     return d;
 }

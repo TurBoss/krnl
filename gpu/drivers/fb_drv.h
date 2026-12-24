@@ -12,6 +12,7 @@
 #include "core/fmt2d.h"
 #include "core/pipe.h"
 #include "core/vec.h"
+#include "drivers/probe_scope.h"
 
 namespace fb {
 
@@ -551,6 +552,7 @@ FbDev* probe_smi_lynx3d_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_bochs_vbe_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_hp_visfx_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 FbDev* probe_dec_tga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+// The devices of g_probe_scope
 FbDev* probe_fb(abi::IoRing& ring);
 
 } // namespace fb

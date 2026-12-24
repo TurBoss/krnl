@@ -4,6 +4,7 @@
 
 #include "abi/modinfo.h"
 #include "common/pci_client.h"
+#include "common/read_all.h"
 #include "pnv_profile.h"
 #include "srv_internal.h"
 #include "drivers/common/tnl.h"
@@ -572,8 +573,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     usr::init_heap(&ring); // drivers allocate dynamic state during probe
     i2c::clock_init(ring);  // calibrated delays for DDC bit-banging
 
+    if (usr::Vec<char> args; usr::read_all(ring, "/proc/args", args) && !fb::parse_probe_scope(args.data(), args.size() - 1u, fb::g_probe_scope)) {
+        cons_log(ring, "malformed arguments: ", nullptr, nullptr, 0, args.data());
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 1, 0));
+    }
+    const fb::ProbeScope& scope = fb::g_probe_scope;
+    char pci_name[8] = "all";
+    if (scope.bdf != fb::kAnyPci) usr::pci_format_bdf(pci_name, scope.bdf);
+
     fb::FbDev* dev = nullptr;
-    if (auto* dcp_probe = &fb::probe_apple_dcp) {
+    if (auto* dcp_probe = scope.console ? &fb::probe_apple_dcp : nullptr) {
         abi::PlatformDevInfo dcp_dev{};
         if (usr::find_platform_dev(ring, abi::kPlatformAppleDcp, dcp_dev)) {
             dev = dcp_probe(ring, dcp_dev);
@@ -583,12 +592,16 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     }
     if (!dev) dev = fb::probe_fb(ring);
-    if (auto* agx_probe = &fb::probe_apple_agx) {
+    if (auto* agx_probe = scope.console ? &fb::probe_apple_agx : nullptr) {
         abi::PlatformDevInfo agx_dev{};
         if (usr::find_platform_dev(ring, abi::kPlatformAppleAgx, agx_dev)) {
             fb::FbDev* agx_fb = agx_probe(ring, agx_dev, dev);
             if (!dev && agx_fb) dev = agx_fb;
         }
+    }
+    if (!dev && !scope.console) { // another instance has the console
+        cons_log(ring, "no driver for ", nullptr, nullptr, 0, pci_name);
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kExit, 0, 0, 0, 0, 0));
     }
     if (dev) dev->vram_take = vram_take, dev->vram_give = vram_give, dev->mode_missing = gpusrv::mode_missing;
     if (dev) g_tile_scanout = dev->tile_scanout;
@@ -600,26 +613,29 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (dev->sys_reach && dev->sys_reach < dev->sys_limit) dev->sys_limit = dev->sys_reach;
     }
 
-    static constexpr char kCtlPath[]   = "/dev/fb0/ctl";
-    static constexpr char kDataPath[]  = "/dev/fb0/data";
-    static constexpr char kModesPath[] = "/dev/fb0/modes";
-    static constexpr char kEdidPath[]  = "/dev/fb0/edid";
-    static constexpr char kDrmPath[]   = "/dev/dri/card0";
-
+    const unsigned card = scope.card;
+    char fb_dir[24], ctl_path[32], data_path[32], modes_path[32], edid_path[32], drm_path[32];
+    usr::fmt_append(fb_dir, 0, "/dev/fb%u", card);
+    const size_t ctl_n = usr::fmt_append(ctl_path, 0, "%s/ctl", fb_dir), data_n = usr::fmt_append(data_path, 0, "%s/data", fb_dir);
+    const size_t modes_n = usr::fmt_append(modes_path, 0, "%s/modes", fb_dir), edid_n = usr::fmt_append(edid_path, 0, "%s/edid", fb_dir);
+    const size_t drm_n = usr::fmt_append(drm_path, 0, "/dev/dri/card%u", card);
+    auto serve = [&](const char* path, size_t n, uint32_t flags, uint64_t tag) {
+        return usr::ring_call(ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(path),
+                                                                 static_cast<uint32_t>(n), flags, tag), 0660, abi::kGidVideo));
+    };
     // Register ctl first so control writes drain ahead of data reads in kIpcRecvAny.
-    const int32_t ep_ctl = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kCtlPath), sizeof(kCtlPath) - 1, 0, 100), 0660, abi::kGidVideo));
-    const int32_t ep_data = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDataPath), sizeof(kDataPath) - 1, 0, 101), 0660, abi::kGidVideo));
-    const int32_t ep_modes = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kModesPath), sizeof(kModesPath) - 1, 0, 106), 0660, abi::kGidVideo));
-    const int32_t ep_edid = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kEdidPath), sizeof(kEdidPath) - 1, 0, 107), 0660, abi::kGidVideo));
-    const int32_t ep_drm = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kDrmPath), sizeof(kDrmPath) - 1, abi::kServeOpenNotify, 102), 0660, abi::kGidVideo));
+    const int32_t ep_ctl = serve(ctl_path, ctl_n, 0, 100);
+    const int32_t ep_data = serve(data_path, data_n, 0, 101);
+    const int32_t ep_modes = serve(modes_path, modes_n, 0, 106);
+    const int32_t ep_edid = serve(edid_path, edid_n, 0, 107);
+    const int32_t ep_drm = serve(drm_path, drm_n, abi::kServeOpenNotify, 102);
     if (ep_ctl < 0 || ep_data < 0 || ep_modes < 0 || ep_edid < 0 || ep_drm < 0)
         cons_log(ring, "cannot register every device path", nullptr, nullptr, 0, "");
-    cons_log(ring, "serving /dev/fb0 /dev/dri/card0 drv=", nullptr, nullptr, 0, dev && dev->name ? dev->name : "none");
+    {
+        char line[96];
+        usr::fmt_append(line, 0, "serving %s %s pci=%s%s drv=", fb_dir, drm_path, pci_name, scope.console ? " console" : "");
+        cons_log(ring, line, nullptr, nullptr, 0, dev && dev->name ? dev->name : "none");
+    }
 
     uint64_t next_display_poll = 0;
     constexpr uint32_t kRestMs = 50; // longer than a frame
