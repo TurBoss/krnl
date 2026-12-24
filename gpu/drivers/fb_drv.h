@@ -438,7 +438,7 @@ struct FbDev {
     mutable bool fixed_batch_check = false;
     // Optional, for those software draws and those of sw_layouts: level `level` of a texture or colour target in the
     // driver's layout as the CPU reads it in place, offsets from pixels. False: the CPU cannot (no CPU mapping); the draw
-    // stays with draw_tris.
+    // stays with draw_tris. A view of driver_zs depth without TexelView::codec has the words of the pipe's format.
     bool (*cpu_tex_view)(FbDev* self, const gpu::pipe::Texture& tex, uint32_t level, gpu::pipe::TexelView& out) = nullptr;
     // Optional: rows [y, y + h) of a driver_zs depth target from the top as w words each in the driver's encoding, read
     // into or written from words (the software draw's copy of its box); returns the encoding, null when it cannot

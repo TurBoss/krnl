@@ -1684,12 +1684,12 @@ pipe::Texture target_texture(const pipe::Surface& s) {
 }
 
 // Rows of a driver-layout target the CPU writes in place: the level's view, offsets from pixels; depth of the driver's
-// layout in its own encoding (TexelView::codec)
+// layout in its own encoding (TexelView::codec), or in the words of s.fmt when a view of driver_zs depth has none
 bool target_view(fb::FbDev* dev, const pipe::Surface& s, pipe::TexelView& v) {
     if ((s.pitch && !s.driver_zs) || !dev->cpu_tex_view || !dev->cpu_tex_view(dev, target_texture(s), s.level, v)) return false;
     const uint32_t bpp = v.codec ? 4u : pipe::fmt_info(s.fmt).bytes;
     const uint64_t end = v.off + v.slice * s.layer + uint64_t{v.pitch} * (s.height - 1) + uint64_t{s.width} * bpp;
-    return !v.texel && v.pitch && (v.codec || (!s.driver_zs && v.fmt == s.fmt)) && end <= dev->vram_bytes;
+    return !v.texel && v.pitch && (v.codec || v.fmt == s.fmt) && end <= dev->vram_bytes;
 }
 
 void end_views(fb::FbDev* dev) {
