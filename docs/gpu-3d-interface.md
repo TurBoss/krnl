@@ -465,6 +465,8 @@ instead:
 - When the answer is false and software reaches every target and texture of the draw, `fixed_draw` passes the T&L batches
   to `fixed_sw_tris` instead of `draw_tris`. Otherwise the draw stays in the closest mode with `mode_missing`, as before.
   Draws with a fragment program of the client, several colour targets or a separate stencil buffer stay with the hardware.
+  Each such render state is counted as `pipe_sw[kept:<why>]` in the statistics, with why software cannot draw it (e.g.
+  "texture level without CPU view"); the first of each reason goes to the console.
 - `core/util/sw_pipe_fixed.cc` makes an IR program of `State::ff`: the texture environments of GL 2.1 3.8.13 (all
   combiner modes, crossbar, DOT3 with `ALPHA_SCALE` on its alpha), colour sum, fog and the alpha test. A vertex program
   passes the window coordinates, 1/w, both colours, fog and texture coordinates of the batch on. The programs are kept for

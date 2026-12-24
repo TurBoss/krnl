@@ -196,7 +196,9 @@ static void keyed_vram_free(fb::FbDev*, uint64_t off, uint64_t) { g_key_freed +=
 static const bool g_fixed_closest = [] { return !(gpusrv::g_fixed_exact_sw = getenv("FIXED_CLOSEST") == nullptr); }();
 // FIXED_SW=1: the card reports the state of every picture as one it lacks: gpu-srv draws them in software
 static const bool g_force_sw = getenv("FIXED_SW") != nullptr;
+static bool g_kept_test; // every state approximated, textures out of the CPU's reach (test_kept)
 static bool card_exact(fb::FbDev* d, const P::State&) {
+    if (g_kept_test) return fb::pipe_decline(*d, "every state (test_kept)");
     return !g_force_sw || !g_raster || fb::pipe_decline(*d, "every state (FIXED_SW)");
 }
 // FIXED_TEXEL=1: views of 8888 and 565 textures decode texels one by one (TexelView::texel)
@@ -214,6 +216,7 @@ static void card_texel(const P::TexelView& v, uint32_t x, uint32_t y, uint32_t z
     for (int k = 0; k < 4; ++k) out[k] = p[x * 4 + (k == 3 ? 3 : 2 - k)] / 255.0f;
 }
 static bool card_tex_view(fb::FbDev*, const P::Texture& t, uint32_t level, P::TexelView& v) {
+    if (g_kept_test) return false;
     const uint64_t at = soft::texels_at(t.mem.vram);
     if (at >= g_card.vram_bytes) return false; // the GPU-only heap
     v.off = at + P::linear_offset(t, level, 0), v.pitch = P::linear_pitch(t, level), v.fmt = t.fmt;
@@ -955,6 +958,43 @@ static void test_images(const Objects& fo, const Objects& ro, uint32_t rounds, c
 }
 
 // The pattern runs on over the pixels of a strip, whatever the fractions of its vertices are
+// An approximated state whose texture software cannot read stays in hardware, noted once per render state; without
+// the texture it goes to software
+static void test_kept(const Objects& o) {
+    if (g_fixed_closest) return;
+    auto kept = [] {
+        gpu::Vec<char> v;
+        gpusrv::pipe_sw_stats(v), (void)v.push('\0');
+        const char* k = strstr(v.data(), "pipe_sw[kept:texture");
+        const char* n = k ? strstr(k, "]=") : nullptr;
+        return n ? static_cast<uint32_t>(atoi(n + 2)) : 0u;
+    };
+    Scene s;
+    plain_env(s.ff);
+    s.units = 1, s.ff.unit[0].flags = abi::kPipeEnvEnable;
+    for (int i = 0; i < 3; ++i) {
+        Vtx v{};
+        v.pos[0] = i == 1 ? 0.8f : -0.8f, v.pos[1] = i == 2 ? 0.8f : -0.8f, v.pos[3] = 1;
+        for (float& c : v.col) c = 1;
+        v.tc[0][0] = v.pos[0], v.tc[0][1] = v.pos[1], v.tc[0][3] = 1;
+        s.v.push_back(v);
+    }
+    g_kept_test = true;
+    const uint32_t before = kept();
+    const uint64_t sw = gpusrv::g_pipe_sw_draws;
+    emit_scene(g_fix, o, s, true, nullptr);
+    g_fix.cmd(GpuCmdOp::kPipeDraw).u(static_cast<uint32_t>(s.prim)).u(0).u(3).u(1).u(0); // the same state again
+    check(!g_fix.submit() && kept() == before + 1 && gpusrv::g_pipe_sw_draws == sw, "kept: one note for two draws of one state, %u", kept() - before);
+    s.ff.unit[0].env.constant[0] = 0.5f;
+    emit_scene(g_fix, o, s, true, nullptr);
+    check(!g_fix.submit() && kept() == before + 2 && gpusrv::g_pipe_sw_draws == sw, "kept: a note for the next state, %u", kept() - before);
+    s.units = 0, s.ff.unit[0].flags = 0;
+    emit_scene(g_fix, o, s, true, nullptr);
+    check(!g_fix.submit() && kept() == before + 2 && gpusrv::g_pipe_sw_draws > sw, "kept: without the texture in software");
+    g_kept_test = false;
+    printf("kept: %u states in hardware that software cannot draw\n", kept() - before);
+}
+
 static void test_stipple(const Objects& o, uint32_t rounds) {
     for (uint32_t r = 0; r < rounds; ++r) {
         Scene s;
@@ -1683,7 +1723,7 @@ int main(int argc, char** argv) {
         test_images(fo, ro, rounds, out);
         test_stipple(fo, rounds), test_offset(fo, rounds), test_range(fo, std::max(rounds * 20, 4000u));
         test_slices(fo, rounds);
-        test_copies(fo);
+        test_copies(fo), test_kept(fo);
         test_tiles(fo, std::max(rounds / 10, 3u));
         test_validation(fo, rounds * 40);
         // a rasterizer with a range of coordinates just beyond the target: tnl cuts to it, the pictures stay the same
