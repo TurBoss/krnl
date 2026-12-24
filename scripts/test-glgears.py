@@ -15,12 +15,12 @@ import tempfile
 import time
 
 
-def prompt(proc, command=None):
+def prompt(proc, command=None, strict=True):
     if command:
         proc.stdin.write((command + "\n").encode())
     deadline = time.monotonic() + 60
     output = bytearray()
-    while b"krnl$ " not in output:
+    while not re.search(rb"(krnl)?\$ (\x1b\[K)?$", output):  # the C++ shell's prompt or that of rivr's sh
         remaining = deadline - time.monotonic()
         if remaining <= 0 or not select.select([proc.stdout], [], [], remaining)[0]:
             raise SystemExit(f"Timeout waiting for shell after {command or 'boot'}")
@@ -30,7 +30,7 @@ def prompt(proc, command=None):
         sys.stdout.buffer.write(data)
         sys.stdout.buffer.flush()
         output.extend(data)
-    if re.search(rb"exited \(code=[1-9]", output):
+    if strict and re.search(rb"exited \(code=[1-9]", output):
         raise SystemExit(f"Guest command failed after {command or 'boot'}")
     # The kernel can print the exit notification in the middle of a serial line.
     return re.sub(r"\[kern\] task #\d+ exited \(code=0\)\r?\n", "", output.decode(errors="replace"))
@@ -70,7 +70,7 @@ def check(proc, virgl):
     else:
         raise SystemExit("Service manager did not publish /proc/svc")
     for _ in range(20):
-        if "drv=" in prompt(proc, "cat /dev/fb0/ctl"):
+        if "drv=" in prompt(proc, "cat /dev/fb0/ctl", strict=False):
             break
         time.sleep(0.1)
     else:
