@@ -657,9 +657,34 @@ void test_notes() {
     run("filter across cube map edges", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.cube_faces = false, s.tex[1][0].samp.mag = s.tex[1][0].samp.min = abi::PipeFilter::kLinear; });
 }
 
+// R300_CAPS_OUT=file [card]: PipeCaps, the PipeFmt count and the caps of each format of the card with its programmable
+// hooks (gl_glsl_test caps)
+int dump_caps(const char* path, const char* card) {
+    int k = 0;
+    while (k < kCards && strcmp(kCard[k].name, card) && !(strncmp(kCard[k].name, card, strlen(card)) == 0 && kCard[k].name[strlen(card)] == ' ')) ++k;
+    if (k == kCards) return printf("caps: no card %s\n", card), 1;
+    open_card(static_cast<CardKind>(k));
+    fb::r300::r300_init_programmable(&g_r300);
+    abi::PipeCaps caps{};
+    dev()->pipe_caps(dev(), caps);
+    FILE* f = fopen(path, "wb");
+    if (!f) return 1;
+    const uint32_t n = static_cast<uint32_t>(PipeFmt::kCount);
+    fwrite(&caps, sizeof(caps), 1, f), fwrite(&n, 4, 1, f);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t fc = dev()->pipe_fmt_caps(dev(), static_cast<PipeFmt>(i));
+        fwrite(&fc, 4, 1, f);
+    }
+    return fclose(f) ? 1 : 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (const char* out = getenv("R300_CAPS_OUT")) {
+        g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
+        return dump_caps(out, argc > 1 ? argv[1] : "R300");
+    }
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 200;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
