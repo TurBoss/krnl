@@ -528,6 +528,7 @@ random scenes through `gpusrv::pipe_fixed_tris`, as gpu-srv does, and count the 
 | sis-315 | linear | Z24S8 as E7M17 words in place (`DepthCodec`), Z16 linear | rows | both |
 | sgi-vpro | linear (host copy, written back before) | EyeZ24 and the stencil plane of the host copy, rows from the bottom, as words (`pipe_zs_words`) | host rows, BC1 - BC3 in rows of blocks | `fixed_exact` |
 | powervr-kyro | linear | D28S4 words, which exist between scenes only: the scene ends first (`pipe_zs_words`) | none: textured draws keep the closest mode | both; fog and two-texture batches checked |
+| sgi-impact | tiled (driver's view) | board Z buffer, no CPU path: draws with depth keep the closest mode | TRAM: textured draws keep the closest mode | `fixed_exact` |
 | 3dlabs-glint, 3dlabs-wildcat, sun-ffb | | | | memory without CPU mapping: closest mode |
 | trident-3dimage, powervr-pcx | | | | lossy at draw time or no depth buffer: closest mode |
 

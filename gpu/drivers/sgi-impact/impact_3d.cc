@@ -253,23 +253,29 @@ void depth_state(Stream& s, const pipe::State& st, const Target& t) {
     s.op(ge_cmd(kOpStencilMask, 4), f.writemask);
 }
 
+// The GL blend factors and equation of b, closest modes noted
+void blend_words(const FbDev* self, const pipe::Blend& b, uint32_t (&bf)[2], uint32_t& eq) {
+    uint32_t src = gl_factor(b.src_rgb), dst = gl_factor(b.dst_rgb);
+    if (b.enable) {
+        if (!(kSrcFactors & bit(b.src_rgb)) || src == ~0u) fixed::note(self, "blend source factor"), src = kGlOne;
+        if (!(kDstFactors & bit(b.dst_rgb)) || dst == ~0u) fixed::note(self, "blend destination factor"), dst = kGlZero;
+        if (b.src_a != b.src_rgb || b.dst_a != b.dst_rgb || b.eq_a != b.eq_rgb) fixed::note(self, "separate alpha blending");
+    }
+    eq = kGlFuncAdd;
+    if (b.eq_rgb == PipeBlendEq::kMin) eq = kGlMin;
+    else if (b.eq_rgb == PipeBlendEq::kMax) eq = kGlMax;
+    else if (b.enable && b.eq_rgb != PipeBlendEq::kAdd) fixed::note(self, "blend equation subtract");
+    bf[0] = src, bf[1] = dst;
+}
+
 void color_state(ImpactDev* d, Stream& s, const pipe::State& st) {
     const pipe::Blend& b = st.blend[0];
     const pipe::Fixed* ff = st.ff;
     const uint32_t af[2] = {static_cast<uint32_t>(ff ? ff->alpha_func : PipeCompare::kAlways),
                             static_cast<uint32_t>(static_cast<int32_t>(gpu::fmath::clamp(ff ? ff->alpha_ref : 0.0f, 0.0f, 1.0f) * 4095.0f + 0.5f))};
     s.op(ge_cmd(kOpAlphaEnable, 4), ff && ff->alpha_func != PipeCompare::kAlways).opv(ge_cmd(kOpAlphaFunc, 8), af, 2);
-    uint32_t src = gl_factor(b.src_rgb), dst = gl_factor(b.dst_rgb);
-    if (b.enable) {
-        if (!(kSrcFactors & bit(b.src_rgb)) || src == ~0u) fixed::note(&d->base, "blend source factor"), src = kGlOne;
-        if (!(kDstFactors & bit(b.dst_rgb)) || dst == ~0u) fixed::note(&d->base, "blend destination factor"), dst = kGlZero;
-        if (b.src_a != b.src_rgb || b.dst_a != b.dst_rgb || b.eq_a != b.eq_rgb) fixed::note(&d->base, "separate alpha blending");
-    }
-    uint32_t eq = kGlFuncAdd;
-    if (b.eq_rgb == PipeBlendEq::kMin) eq = kGlMin;
-    else if (b.eq_rgb == PipeBlendEq::kMax) eq = kGlMax;
-    else if (b.enable && b.eq_rgb != PipeBlendEq::kAdd) fixed::note(&d->base, "blend equation subtract");
-    const uint32_t bf[2] = {src, dst};
+    uint32_t bf[2], eq;
+    blend_words(&d->base, b, bf, eq);
     const uint32_t bc[4] = {fui(st.blend_color[0]), fui(st.blend_color[1]), fui(st.blend_color[2]), fui(st.blend_color[3])};
     s.op(ge_cmd(kOpBlendEnable, 4), b.enable).opv(ge_cmd(kOpBlendFunc, 8), bf, 2);
     s.op(ge_cmd(kOpBlendEquation, 4), eq).opv(ge_cmd(kOpBlendColor, 16), bc, 4);
@@ -315,17 +321,8 @@ Fit make_target(ImpactDev* d, const pipe::State& st, Target& t, pipe::Rect& clip
     return fixed::clip_rect(st, t.w, t.h, clip) ? Fit::kDraw : Fit::kEmpty;
 }
 
-// Vertices: Color4ub {r << 24 | g << 16 | b << 8 | a} when it changed, Vertex3f in normalised device coordinates. With
-// a texture: its coordinates before each vertex, TexCoord2f, or TexCoord4f {s, t, 0, q} when a q is not 1; Vertex4f
-// {x w, y w, z w, w} with w = 1 / rhw when the batch has perspective, so the GE interpolates them with it [S]
-bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
-    ImpactDev* d = dev_of(self);
-    if (!usable(d)) return pipe_decline(*self, "impact: no geometry engine");
-    Target t;
-    pipe::Rect clip;
-    if (const Fit f = make_target(d, st, t, clip); f != Fit::kDraw) return f == Fit::kEmpty;
-    if (!target_slot(d, st.color[0], clip, false, t.slot)) return slot_decline(self, d);
-    if (t.depth) depth_owner(d, st.zs, false);
+// Closest modes of the fragment state outside the texture unit and the blender
+void draw_notes(const FbDev* self, const pipe::State& st) {
     if (st.ff && st.ff->fog != abi::PipeFog::kOff) fixed::note(self, "fog");
     if (st.ff && pipe::color_sum(*st.ff)) fixed::note(self, "secondary colour per pixel (added per vertex)");
     if (st.ds.stencil && (st.ds.back.func != st.ds.front.func || st.ds.back.ref != st.ds.front.ref ||
@@ -337,6 +334,30 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
         if (f.fail >= PipeStencilOp::kIncrWrap || f.zfail >= PipeStencilOp::kIncrWrap || f.zpass >= PipeStencilOp::kIncrWrap)
             fixed::note(self, "stencil operation");
     }
+}
+
+// FbDev::fixed_exact. The board Z buffer has no CPU path and textures live in TRAM: draws with either keep their
+// closest modes, as software cannot reach them
+bool fixed_exact(FbDev* self, const pipe::State& st) {
+    if (st.zs.valid() || (st.ff && tnl::tex_units(st))) return true;
+    return fixed_exact_by_notes(*self, [&] {
+        uint32_t bf[2], eq;
+        draw_notes(self, st), blend_words(self, st.blend[0], bf, eq);
+    });
+}
+
+// Vertices: Color4ub {r << 24 | g << 16 | b << 8 | a} when it changed, Vertex3f in normalised device coordinates. With
+// a texture: its coordinates before each vertex, TexCoord2f, or TexCoord4f {s, t, 0, q} when a q is not 1; Vertex4f
+// {x w, y w, z w, w} with w = 1 / rhw when the batch has perspective, so the GE interpolates them with it [S]
+bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
+    ImpactDev* d = dev_of(self);
+    if (!usable(d)) return pipe_decline(*self, "impact: no geometry engine");
+    Target t;
+    pipe::Rect clip;
+    if (const Fit f = make_target(d, st, t, clip); f != Fit::kDraw) return f == Fit::kEmpty;
+    if (!target_slot(d, st.color[0], clip, false, t.slot)) return slot_decline(self, d);
+    if (t.depth) depth_owner(d, st.zs, false);
+    draw_notes(self, st);
     if (!ge_gl_ctx(d)) return false;
     TexDraw td;
     if (!tex_prepare(d, st, td)) return false;
@@ -503,7 +524,7 @@ void init_3d(FbDev& b) {
     b.hw_vram_free = vram_free_x;
     b.pipe_caps = pipe_caps;
     b.pipe_fmt_caps = pipe_fmt_caps;
-    b.draw_tris = draw_tris;
+    b.draw_tris = draw_tris, b.fixed_exact = fixed_exact;
     b.pipe_clear = pipe_clear;
     b.pipe_zs_size = pipe_zs_size;
     b.pipe_tex_size = pipe_tex_size;

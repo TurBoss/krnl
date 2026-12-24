@@ -139,8 +139,9 @@ bool g_with_ge = false; // the default board of the tests: with the geometry eng
 
 // What the pictures' scene has that the GE path notes: no fog, the secondary colour per vertex, CLAMP_TO_EDGE as GL_CLAMP
 // with linear filters; border colours in the 12-bit fractions of 0x184 / 0x185. 2D between the scenes: the X role and back.
+// Without depth and texture half the scenes keep fog and colour sums, drawn in software.
 void ge_scene(P::State& st, P::Fixed& f) {
-    f.fog = abi::PipeFog::kOff, f.frag_flags &= ~abi::kPipeFragColorSum;
+    if (st.zs.valid() || (f.unit[0].flags & abi::kPipeEnvEnable) || one_in(2)) f.fog = abi::PipeFog::kOff, f.frag_flags &= ~abi::kPipeFragColorSum;
     if (f.unit[0].flags & abi::kPipeEnvEnable) {
         P::Sampler& s = st.tex[1][0].samp;
         for (float& c : s.border) c = static_cast<float>(rnd(16)) / 16;
@@ -180,7 +181,7 @@ void open_board(uint8_t cfg = 0x62, uint8_t clk = 0x00, bool ge = g_with_ge) {
     // one texture unit, no level of detail bias, GL_CLAMP and the border clamp share bit 14 of 0x180, no ADD
     g_rig.units = 1, g_rig.lod_bias = false, g_rig.mixed_clamps = false, g_rig.cube_levels = false;
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv;
-    g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ24UnormS8Uint; };
+    g_rig.depth_for = [](PipeFmt) { return one_in(4) ? PipeFmt::kNone : PipeFmt::kZ24UnormS8Uint; };
     // the GE's single-precision viewport transform moves vertices by up to 1e-4 pixels: steep depth slopes then differ
     g_rig.z24_tolerance = ge ? 64 : 8;
     // the model rounds interpolated colours to 8 bits (the board's iterator precision is not known)
