@@ -1,0 +1,1018 @@
+// Apple AGX draw encoder: pipe state to programs, descriptors, USC, PPP and VDM words in GPU memory
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/apple-agx/encode.h"
+
+#include "common/mem.h"
+#include "drivers/apple-agx/format.h"
+#include "drivers/apple-agx/isa.h"
+
+namespace fb::apple_agx::enc {
+
+namespace sh = gpu::shader;
+namespace pp = gpu::pipe;
+using abi::PipeFmt;
+
+struct Variant {
+    Variant* next = nullptr;
+    VertexAttrib attribs[kMaxAttribs];
+    RenderTarget rts[kMaxRenderTargets];
+    bool clip_z = false, flat_colors = false;
+    gpu::Vec<sh::Io> link;
+    bool compiled = false; // compile() ran; prog.error set when it failed
+    Program prog;
+    uint64_t code = 0;     // GPU address of the uploaded code
+};
+
+namespace {
+
+constexpr uint32_t kCodeAlign = 0x80; // agx_compile.c:33
+constexpr uint32_t kUscAlign = 64;    // pipeline words (agx_state.c:2888)
+constexpr uint32_t kDescAlign = 64;   // texture and sampler descriptors (agx_state.c:3138, 3187)
+constexpr uint32_t kPbeAlign = 256;   // agx_state.c:3143
+constexpr uint32_t kCfAlign = 16;     // agx_state.c:3450
+constexpr uint32_t kDataAlign = 64;   // PPP updates, uniforms, control stream
+constexpr uint32_t kStageVs = 0;
+constexpr uint32_t kUserSlotBase = 2;   // CF binding slots: 0 W, 1 Z, then the user varyings (agx_nir_lower_uvs.c:320)
+constexpr uint32_t kVsUserFirst = 4;    // vertex output slots: position 0..3, then the user varyings
+constexpr uint32_t kEotOffsetReg = 1;   // 32-bit register with the tile buffer offset in the end-of-tile program
+
+bool fail(const char** why, const char* msg) {
+    if (why) *why = msg;
+    return false;
+}
+uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
+uint32_t rd32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | static_cast<uint32_t>(p[3]) << 24; }
+void wr32(uint8_t* p, uint32_t v) {
+    for (int i = 0; i < 4; ++i) p[i] = static_cast<uint8_t>(v >> (8 * i));
+}
+
+bool upload(const Gpu& g, const void* data, size_t bytes, uint32_t align, bool usc, uint64_t& va) {
+    uint8_t* cpu = nullptr;
+    if (!g.alloc(g.ctx, bytes ? bytes : 4, align, usc, va, cpu)) return false;
+    __builtin_memcpy(cpu, data, bytes);
+    return true;
+}
+
+bool user_varying(sh::Sem s) {
+    return s == sh::Sem::kGeneric || s == sh::Sem::kColor || s == sh::Sem::kBackColor || s == sh::Sem::kTexCoord ||
+           s == sh::Sem::kFog;
+}
+bool colour_sem(sh::Sem s) { return s == sh::Sem::kColor || s == sh::Sem::kBackColor; }
+
+bool same_attrib(const VertexAttrib& a, const VertexAttrib& b) {
+    return a.used == b.used && a.fmt == b.fmt && a.comps == b.comps && a.conv == b.conv && a.alpha_int == b.alpha_int &&
+           a.stride == b.stride && a.divisor == b.divisor;
+}
+bool same_rt(const RenderTarget& a, const RenderTarget& b) {
+    return a.used == b.used && a.fmt == b.fmt && a.offset == b.offset;
+}
+bool matches(const Variant& v, const Key& k) {
+    if (v.clip_z != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.link.size() != k.link.size()) return false;
+    for (uint32_t i = 0; i < kMaxAttribs; ++i)
+        if (!same_attrib(v.attribs[i], k.attribs[i])) return false;
+    for (uint32_t i = 0; i < kMaxRenderTargets; ++i)
+        if (!same_rt(v.rts[i], k.rts[i])) return false;
+    for (size_t i = 0; i < k.link.size(); ++i)
+        if (v.link[i].sem != k.link[i].sem || v.link[i].index != k.link[i].index || v.link[i].interp != k.link[i].interp)
+            return false;
+    return true;
+}
+
+// Compiled once per key; compile errors stay cached so that later draws decline at once
+Variant* variant(const Gpu& g, Shader& s, const sh::Module& m, const Key& k, const char** why) {
+    Variant* v = s.variants;
+    while (v && !matches(*v, k)) v = v->next;
+    if (!v) {
+        v = usr::make<Variant>();
+        if (!v) return fail(why, "out of memory"), nullptr;
+        for (uint32_t i = 0; i < kMaxAttribs; ++i) v->attribs[i] = k.attribs[i];
+        for (uint32_t i = 0; i < kMaxRenderTargets; ++i) v->rts[i] = k.rts[i];
+        v->clip_z = k.clip_z_minus_one, v->flat_colors = k.flat_colors;
+        bool ok = true;
+        for (const sh::Io& io : k.link) ok &= v->link.push(io);
+        if (!ok) {
+            usr::destroy(v);
+            return fail(why, "out of memory"), nullptr;
+        }
+        v->next = s.variants, s.variants = v;
+    }
+    if (!v->compiled) {
+        v->compiled = true;
+        if (!compile(m, k, v->prog) && !v->prog.error) v->prog.error = "shader compile";
+    }
+    if (v->prog.error) return fail(why, v->prog.error), nullptr;
+    if (!v->code) {
+        uint8_t* cpu = nullptr;
+        const uint64_t bytes = align_up(v->prog.code.size(), kCodeAlign);
+        if (!g.code_alloc(g.ctx, bytes, v->code, cpu)) return v->code = 0, fail(why, "no shader memory"), nullptr;
+        __builtin_memcpy(cpu, v->prog.code.data(), v->prog.code.size());
+        __builtin_memset(cpu + v->prog.code.size(), 0, bytes - v->prog.code.size());
+    }
+    return v;
+}
+
+// Vertex fetch format: whole components of 1, 2 or 4 bytes, or the packed 10:10:10:2 format
+bool attrib_fmt(PipeFmt f, VertexAttrib& a) {
+    const pp::FmtInfo& fi = pp::fmt_info(f);
+    if (fi.compressed || fi.bgra || fi.kind == pp::kDepth || !fi.comps) return false;
+    a.used = true, a.comps = fi.comps, a.conv = AttribConv::kNone, a.alpha_int = false;
+    if (f == PipeFmt::kR10G10B10A2Unorm) return a.fmt = isa::MemFmt::kRgb10a2, true;
+    if (fi.bytes % fi.comps) return false;
+    const uint32_t cb = fi.bytes / fi.comps;
+    switch (fi.kind) {
+    case pp::kFloat:
+        if (cb != 2 && cb != 4) return false;
+        a.fmt = cb == 2 ? isa::MemFmt::kF16 : isa::MemFmt::kI32;
+        return true;
+    case pp::kUnorm:
+    case pp::kSnorm:
+        if (cb != 1 && cb != 2) return false;
+        a.fmt = fi.kind == pp::kUnorm ? (cb == 1 ? isa::MemFmt::kU8Norm : isa::MemFmt::kU16Norm)
+                                      : (cb == 1 ? isa::MemFmt::kS8Norm : isa::MemFmt::kS16Norm);
+        return true;
+    case pp::kUint:
+    case pp::kSint:
+    case pp::kUscaled:
+    case pp::kSscaled:
+        if (cb != 1 && cb != 2 && cb != 4) return false;
+        a.fmt = cb == 1 ? isa::MemFmt::kI8 : cb == 2 ? isa::MemFmt::kI16 : isa::MemFmt::kI32;
+        a.conv = fi.kind == pp::kUint ? AttribConv::kNone : fi.kind == pp::kSint ? AttribConv::kSext
+               : fi.kind == pp::kUscaled ? AttribConv::kU2F : AttribConv::kI2F;
+        a.alpha_int = fi.kind == pp::kUint || fi.kind == pp::kSint;
+        return true;
+    default: return false;
+    }
+}
+
+const pp::Attrib* find_attrib(const pp::State& st, uint32_t location) {
+    for (uint32_t i = 0; i < st.nattrib && i < pp::kMaxAttribs; ++i)
+        if (st.attrib[i].location == location && st.attrib[i].fmt != PipeFmt::kNone) return &st.attrib[i];
+    return nullptr;
+}
+
+bool vs_key(const pp::State& st, const sh::Module& vs, Key& k, const char** why) {
+    for (const sh::Io& io : vs.inputs) {
+        if (io.sem != sh::Sem::kGeneric) continue;
+        if (io.index >= kMaxAttribs) return fail(why, "attribute location");
+        VertexAttrib& a = k.attribs[io.index];
+        const pp::Attrib* at = find_attrib(st, io.index);
+        if (!at) {
+            a.used = true, a.fmt = isa::MemFmt::kI32, a.comps = 4, a.stride = 0, a.divisor = 0; // State::attrib_value
+            continue;
+        }
+        if (at->slot >= pp::kMaxVertexBuffers || !attrib_fmt(at->fmt, a)) return fail(why, "vertex format");
+        const pp::VertexBuffer& vb = st.vb[at->slot];
+        const uint32_t item = isa::mem_fmt_item(a.fmt);
+        if (vb.stride % item || (vb.mem.vram + at->offset) % item) return fail(why, "misaligned vertex attribute");
+        a.stride = vb.stride, a.divisor = vb.divisor;
+    }
+    k.clip_z_minus_one = !(st.rs.flags & abi::kPipeRsClipHalfZ);
+    return true;
+}
+
+// Varyings in vertex output order: smooth, flat, then linear ones, as the varying counts group them
+// (agx_nir_lower_uvs.c:258-278)
+bool fs_link(const sh::Module& fs, bool flat_colors, gpu::Vec<sh::Io>& link) {
+    for (uint32_t cls = 0; cls < 3; ++cls)
+        for (const sh::Io& io : fs.inputs) {
+            if (!user_varying(io.sem)) continue;
+            const sh::Interp in = flat_colors && colour_sem(io.sem) ? sh::Interp::kFlat : io.interp;
+            if (static_cast<uint32_t>(in) != cls) continue;
+            sh::Io l;
+            l.sem = io.sem, l.index = io.index, l.interp = in;
+            if (!link.push(l)) return false;
+        }
+    return true;
+}
+uint32_t link_count(const gpu::Vec<sh::Io>& link, sh::Interp cls) {
+    uint32_t n = 0;
+    for (const sh::Io& l : link) n += l.interp == cls ? 4u : 0u;
+    return n;
+}
+
+desc::SamplerStates sampler_states(uint32_t n) {
+    return !n ? desc::SamplerStates::kNone : n <= 4 ? desc::SamplerStates::k4Compact
+         : n <= 8 ? desc::SamplerStates::k8Compact : n <= 12 ? desc::SamplerStates::k12Compact
+                  : desc::SamplerStates::k16Compact;
+}
+
+bool tex_dim(abi::PipeTexTarget t, desc::TexDim& d) {
+    using T = abi::PipeTexTarget;
+    switch (t) {
+    case T::k1D: d = desc::TexDim::k1D; return true;
+    case T::k2D: case T::kRect: d = desc::TexDim::k2D; return true;
+    case T::k3D: d = desc::TexDim::k3D; return true;
+    case T::kCube: d = desc::TexDim::kCube; return true;
+    case T::k1DArray: d = desc::TexDim::k1DArray; return true;
+    case T::k2DArray: d = desc::TexDim::k2DArray; return true;
+    case T::kCubeArray: d = desc::TexDim::kCubeArray; return true;
+    case T::k2DMS: d = desc::TexDim::k2DMs; return true;
+    case T::k2DMSArray: d = desc::TexDim::k2DArrayMs; return true;
+    default: return false;
+    }
+}
+
+uint32_t view_last_level(const pp::Texture& t) {
+    const uint32_t top = t.levels ? t.levels - 1 : 0;
+    return t.max_level < top ? t.max_level : top;
+}
+
+bool texture_desc(const Gpu& g, const pp::Texture& t, uint8_t out[desc::kTextureBytes], const char** why) {
+    fmt::Info fi;
+    if (t.stencil || !fmt::info(t.fmt, fi) || fi.depth || fi.stencil) return fail(why, "texture format");
+    desc::Texture d;
+    if (!tex_dim(t.target, d.dim)) return fail(why, "texture target");
+    d.channels = fi.channels, d.type = fi.type, d.srgb = fi.srgb;
+    d.srgb_2ch = fi.srgb && pp::fmt_info(t.fmt).comps == 2;
+    fmt::compose(fi, t.swizzle, d.swz);
+    d.width = t.width, d.height = t.height, d.samples = t.samples;
+    const uint64_t base = g.va(g.ctx, t.mem.vram);
+    if (t.driver_layout) {
+        layout::Layout l;
+        if (!tex_layout(t, l)) return fail(why, "texture layout");
+        d.layout = desc::Layout::kGpu;
+        d.first_level = t.base_level, d.last_level = view_last_level(t);
+        if (d.first_level > d.last_level) return fail(why, "texture levels");
+        d.mipmapped = l.levels > 1, d.page_aligned_layers = l.page_aligned_layers;
+        d.address = base + uint64_t{t.first_layer} * l.layer_stride;
+        const bool cube = t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray;
+        d.depth = t.target == abi::PipeTexTarget::k3D ? t.depth : pp::view_layers(t) / (cube ? 6u : 1u);
+    } else {
+        // Linear: one level of one layer (agx_state.c:731-745 keeps linear arrays for later)
+        if (t.levels > 1 || pp::view_layers(t) > 1 || d.dim != desc::TexDim::k2D) return fail(why, "linear texture");
+        d.layout = desc::Layout::kLinear;
+        d.linear_stride = pp::linear_pitch(t, 0);
+        d.address = base;
+    }
+    if (!desc::pack_texture(d, out)) return fail(why, "texture descriptor");
+    return true;
+}
+
+desc::Wrap wrap(abi::PipeWrap w) {
+    switch (w) {
+    case abi::PipeWrap::kRepeat: return desc::Wrap::kRepeat;
+    case abi::PipeWrap::kMirroredRepeat: return desc::Wrap::kMirroredRepeat;
+    case abi::PipeWrap::kClampToEdge: return desc::Wrap::kClampToEdge;
+    case abi::PipeWrap::kClampToBorder: return desc::Wrap::kClampToBorder;
+    case abi::PipeWrap::kMirrorClampToEdge: return desc::Wrap::kMirroredClampToEdge;
+    case abi::PipeWrap::kClamp: return desc::Wrap::kClampGl;
+    }
+    return desc::Wrap::kRepeat;
+}
+
+// PipeCompare order is that of the ZS functions; the sampler compare functions differ (cmdbuf.xml:13-22, 184)
+desc::CompareFunc compare_func(uint32_t c) {
+    static constexpr desc::CompareFunc kMap[8] = {desc::CompareFunc::kNever,   desc::CompareFunc::kLess,
+                                                  desc::CompareFunc::kEqual,   desc::CompareFunc::kLequal,
+                                                  desc::CompareFunc::kGreater, desc::CompareFunc::kNotEqual,
+                                                  desc::CompareFunc::kGequal,  desc::CompareFunc::kAlways};
+    return kMap[c & 7u];
+}
+
+bool border_colour(const pp::Sampler& s, desc::BorderColour& b) {
+    const float* c = s.border;
+    if (c[0] == 0.0f && c[1] == 0.0f && c[2] == 0.0f) {
+        if (c[3] == 0.0f) return b = desc::BorderColour::kTransparentBlack, true;
+        if (c[3] == 1.0f) return b = desc::BorderColour::kOpaqueBlack, true;
+    }
+    if (c[0] == 1.0f && c[1] == 1.0f && c[2] == 1.0f && c[3] == 1.0f) return b = desc::BorderColour::kOpaqueWhite, true;
+    return false;
+}
+
+bool uses_border(const pp::Sampler& s) {
+    for (abi::PipeWrap w : s.wrap)
+        if (w == abi::PipeWrap::kClampToBorder || w == abi::PipeWrap::kClamp) return true;
+    return false;
+}
+
+bool sampler_desc(const pp::Sampler& s, uint8_t out[desc::kSamplerBytes], const char** why) {
+    desc::Sampler d;
+    if (uses_border(s) && !border_colour(s, d.border)) return fail(why, "custom border colour");
+    d.min_lod = s.min_lod < 0.0f ? 0.0f : s.min_lod;
+    d.max_lod = s.max_lod < d.min_lod ? d.min_lod : s.max_lod;
+    uint32_t aniso = 1;
+    while (aniso * 2 <= s.max_aniso && aniso < 16) aniso *= 2;
+    d.max_aniso = aniso;
+    d.mag = s.mag == abi::PipeFilter::kLinear ? desc::Filter::kLinear : desc::Filter::kNearest;
+    d.min = s.min == abi::PipeFilter::kLinear ? desc::Filter::kLinear : desc::Filter::kNearest;
+    d.mip = s.mip == abi::PipeMipFilter::kNone ? desc::MipFilter::kNone
+          : s.mip == abi::PipeMipFilter::kNearest ? desc::MipFilter::kNearest : desc::MipFilter::kLinear;
+    for (uint32_t i = 0; i < 3; ++i) d.wrap[i] = wrap(s.wrap[i]);
+    d.pixel_coords = s.unnormalized, d.seamful_cube = s.cube_faces;
+    if (s.compare != abi::kPipeNone) d.compare = true, d.compare_func = compare_func(s.compare);
+    if (!desc::pack_sampler(d, out)) return fail(why, "sampler descriptor");
+    return true;
+}
+
+// Texture and sampler state registers of a stage, units 0 .. n - 1
+struct Bindings {
+    uint64_t tex = 0, samp = 0;
+    uint32_t n = 0;
+};
+bool bind_textures(const Gpu& g, const pp::State& st, uint32_t stage, uint32_t n, Bindings& b, const char** why) {
+    b.n = n;
+    if (!n) return true;
+    if (n > pp::kMaxUnits) return fail(why, "texture units");
+    uint8_t *tc = nullptr, *sc = nullptr;
+    if (!g.alloc(g.ctx, uint64_t{n} * desc::kTextureBytes, kDescAlign, false, b.tex, tc) ||
+        !g.alloc(g.ctx, uint64_t{n} * desc::kSamplerBytes, kDescAlign, false, b.samp, sc))
+        return fail(why, "out of pass memory");
+    for (uint32_t u = 0; u < n; ++u) {
+        const pp::TexBinding& tb = st.tex[stage][u];
+        if (!tb.bound()) continue; // unbound units read zeros
+        if (!texture_desc(g, tb.tex, tc + u * desc::kTextureBytes, why) ||
+            !sampler_desc(tb.samp, sc + u * desc::kSamplerBytes, why))
+            return false;
+    }
+    return true;
+}
+
+uint32_t tex_size(const pp::Texture& t, uint32_t which) {
+    auto lv = [&](uint32_t v) { return t.base_level < 32 && (v >> t.base_level) ? v >> t.base_level : 1u; };
+    switch (which) {
+    case 0: return lv(t.width);
+    case 1: return lv(t.height);
+    case 2: {
+        if (t.target == abi::PipeTexTarget::k3D) return lv(t.depth);
+        const uint32_t l = pp::view_layers(t);
+        return t.target == abi::PipeTexTarget::kCubeArray ? l / 6 : l;
+    }
+    default: return view_last_level(t) >= t.base_level ? view_last_level(t) - t.base_level + 1 : 0;
+    }
+}
+
+// Uniform registers of a program, uploaded; halves bound in groups of 64 (agx_usc_uniform)
+struct Uniforms {
+    uint64_t va = 0;
+    uint32_t halves = 0;
+};
+bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp::Draw& d, const Program& p,
+                     Uniforms& out, const char** why) {
+    const uint32_t n = static_cast<uint32_t>(p.uniforms.size());
+    out.halves = 2 * n;
+    if (!n) return true;
+    if (out.halves > 512) return fail(why, "uniform registers");
+    uint8_t* cpu = nullptr;
+    if (!g.alloc(g.ctx, uint64_t{n} * 4, kDataAlign, false, out.va, cpu)) return fail(why, "out of pass memory");
+    uint64_t cbuf_va[pp::kMaxCbufs] = {};
+    uint64_t attr_va[kMaxAttribs] = {};
+    for (uint32_t k = 0; k < n; ++k) {
+        const Uniform& u = p.uniforms[k];
+        uint32_t v = 0;
+        switch (u.kind) {
+        case UniformKind::kConstant: v = u.value; break;
+        case UniformKind::kCbufWord: {
+            if (u.a >= pp::kMaxCbufs) return fail(why, "constant buffer");
+            const pp::CBuf& c = st.cb[stage][u.a];
+            const uint8_t* src = c.cpu ? c.cpu : c.mem.size ? g.cpu(g.ctx, c.mem.vram) : nullptr;
+            v = src && u.b + 4 <= c.bytes ? rd32(src + u.b) : 0;
+            break;
+        }
+        case UniformKind::kCbufAddrLo:
+        case UniformKind::kCbufAddrHi: {
+            if (u.a >= pp::kMaxCbufs) return fail(why, "constant buffer");
+            const pp::CBuf& c = st.cb[stage][u.a];
+            uint64_t& va = cbuf_va[u.a];
+            if (!va) {
+                if (c.cpu) {
+                    if (!upload(g, c.cpu, c.bytes, kDataAlign, false, va)) return fail(why, "out of pass memory");
+                } else {
+                    va = g.va(g.ctx, c.mem.vram);
+                }
+            }
+            v = static_cast<uint32_t>(u.kind == UniformKind::kCbufAddrLo ? va : va >> 32);
+            break;
+        }
+        case UniformKind::kAttribAddrLo:
+        case UniformKind::kAttribAddrHi: {
+            if (u.a >= kMaxAttribs) return fail(why, "attribute location");
+            uint64_t& va = attr_va[u.a];
+            if (!va) {
+                if (const pp::Attrib* at = find_attrib(st, u.a)) {
+                    va = g.va(g.ctx, st.vb[at->slot].mem.vram + at->offset);
+                } else {
+                    uint8_t words[16];
+                    for (uint32_t c = 0; c < 4; ++c) wr32(words + 4 * c, st.attrib_value[u.a][c]);
+                    if (!upload(g, words, sizeof(words), 16, false, va)) return fail(why, "out of pass memory");
+                }
+            }
+            v = static_cast<uint32_t>(u.kind == UniformKind::kAttribAddrLo ? va : va >> 32);
+            break;
+        }
+        case UniformKind::kTexSize:
+            if (u.a >= pp::kMaxUnits) return fail(why, "texture unit");
+            v = tex_size(st.tex[stage][u.a].tex, u.b);
+            break;
+        case UniformKind::kBaseInstance: v = d.base_instance; break;
+        }
+        wr32(cpu + 4 * k, v);
+    }
+    return true;
+}
+
+void bind_uniforms(desc::Usc& u, const Uniforms& un) {
+    for (uint32_t h = 0; h < un.halves; h += 64) u.uniform(h, un.halves - h < 64 ? un.halves - h : 64, un.va + 2 * h);
+}
+
+desc::Counts counts(const Program& p, const Uniforms& un, uint32_t cf_bindings) {
+    desc::Counts c;
+    c.uniforms = un.halves, c.textures = p.tex_units, c.samplers = sampler_states(p.tex_units);
+    c.cf_bindings = cf_bindings;
+    return c;
+}
+
+bool usc_offset(const Gpu& g, uint64_t va, uint64_t& off) {
+    off = va - g.usc_base;
+    return va >= g.usc_base && off >> 32 == 0;
+}
+
+desc::Shared tib_shared(const layout::Tib& t) {
+    desc::Shared s;
+    s.used = true, s.samples = t.samples, s.sample_stride8 = t.sample_bytes / 8, s.bytes_per_group = t.total();
+    s.layout = t.tile_px == 32 * 32 ? desc::SharedLayout::k32x32
+             : t.tile_px == 32 * 16 ? desc::SharedLayout::k32x16 : desc::SharedLayout::k16x16;
+    return s;
+}
+
+bool finish_usc(const Gpu& g, desc::Usc& u, const gpu::Vec<uint8_t>& words, uint64_t& off, const char** why) {
+    uint64_t va = 0;
+    if (!u.ok()) return fail(why, "USC words");
+    if (!upload(g, words.data(), words.size(), kUscAlign, true, va) || !usc_offset(g, va, off))
+        return fail(why, "out of pass memory");
+    return true;
+}
+
+bool vs_usc(const Gpu& g, const Variant& v, const Uniforms& un, const Bindings& b, uint64_t& off, const char** why) {
+    gpu::Vec<uint8_t> words;
+    desc::Usc u(words);
+    uint64_t code = 0;
+    if (!usc_offset(g, v.code, code)) return fail(why, "shader outside the USC window");
+    if (b.n) u.texture(0, b.n, b.tex), u.sampler(0, b.n, b.samp);
+    bind_uniforms(u, un);
+    desc::Shared none; // agx_usc_shared_none
+    u.shared(none);
+    u.shader(code, false, desc::UscStage::kVertex);
+    u.registers(2 * v.prog.gprs, false);
+    u.no_preshader();
+    return finish_usc(g, u, words, off, why);
+}
+
+bool fs_usc(const Gpu& g, const Variant& v, const Uniforms& un, const Bindings& b, const layout::Tib& tib, uint64_t& off,
+            const char** why) {
+    gpu::Vec<uint8_t> words;
+    desc::Usc u(words);
+    uint64_t code = 0;
+    if (!usc_offset(g, v.code, code)) return fail(why, "shader outside the USC window");
+    if (b.n) u.texture(0, b.n, b.tex), u.sampler(0, b.n, b.samp);
+    bind_uniforms(u, un);
+    u.shared(tib_shared(tib));
+    u.shader(code, true, desc::UscStage::kFragment);
+    u.registers(2 * v.prog.gprs, true);
+    desc::FragmentProps fp;
+    fp.early_z = !v.prog.kills && !v.prog.writes_depth; // agx_linker.c:201
+    u.fragment_props(fp);
+    u.no_preshader();
+    return finish_usc(g, u, words, off, why);
+}
+
+desc::ShadeModel flat_model(const pp::State& st) {
+    return st.rs.flags & abi::kPipeRsFlatFirst ? desc::ShadeModel::kFlat0 : desc::ShadeModel::kFlat2;
+}
+
+// W and Z, then the fragment shader's inputs (agx_nir_lower_uvs.c:308-381)
+bool cf_bindings(const Gpu& g, const pp::State& st, const Program& vs, const Program& fs, const gpu::Vec<sh::Io>& link,
+                 uint64_t& off, uint32_t& count, const char** why) {
+    gpu::Vec<desc::CfBinding> b;
+    desc::CfBinding w;
+    w.comps = 1, w.shade = desc::ShadeModel::kLinear, w.base_slot = 0, w.base_cf = kFsCfW;
+    desc::CfBinding z = w;
+    z.source = desc::CfSource::kFragCoordZ, z.base_slot = 1, z.base_cf = kFsCfZ;
+    bool ok = b.push(w) && b.push(z);
+    uint32_t cf_regs = kFsCfFirst;
+    for (const Varying& v : fs.varyings) {
+        desc::CfBinding c;
+        c.base_cf = v.slot;
+        if (v.sem == sh::Sem::kPointCoord) {
+            c.comps = 2, c.shade = desc::ShadeModel::kLinear, c.source = desc::CfSource::kPointCoord;
+        } else {
+            uint32_t vslot = 0;
+            for (const Varying& o : vs.varyings)
+                if (o.sem == v.sem && o.index == v.index && o.slot >= kVsUserFirst) vslot = o.slot;
+            if (!vslot) return fail(why, "unlinked fragment input");
+            c.base_slot = kUserSlotBase + (vslot - kVsUserFirst);
+            c.shade = v.interp == sh::Interp::kFlat ? flat_model(st)
+                    : v.interp == sh::Interp::kNoPerspective ? desc::ShadeModel::kLinear : desc::ShadeModel::kPerspective;
+        }
+        if (v.slot + 4 > cf_regs) cf_regs = v.slot + 4;
+        ok &= b.push(c);
+    }
+    gpu::Vec<uint8_t> words;
+    if (!ok || !desc::pack_cf_bindings(kUserSlotBase + 4 * static_cast<uint32_t>(link.size()), cf_regs, b, words))
+        return fail(why, "CF bindings");
+    uint64_t va = 0;
+    if (!upload(g, words.data(), words.size(), kCfAlign, true, va) || !usc_offset(g, va, off))
+        return fail(why, "out of pass memory");
+    count = static_cast<uint32_t>(b.size());
+    return true;
+}
+
+bool primitive(abi::PipePrim p, desc::Primitive& out) {
+    using P = abi::PipePrim;
+    switch (p) {
+    case P::kPoints: out = desc::Primitive::kPoints; return true;
+    case P::kLines: out = desc::Primitive::kLines; return true;
+    case P::kLineStrip: out = desc::Primitive::kLineStrip; return true;
+    case P::kLineLoop: out = desc::Primitive::kLineLoop; return true;
+    case P::kTriangles: out = desc::Primitive::kTriangles; return true;
+    case P::kTriangleStrip: out = desc::Primitive::kTriangleStrip; return true;
+    case P::kTriangleFan: out = desc::Primitive::kTriangleFan; return true;
+    case P::kQuads: out = desc::Primitive::kQuads; return true;
+    case P::kQuadStrip: out = desc::Primitive::kQuadStrip; return true;
+    default: return false;
+    }
+}
+bool is_points(abi::PipePrim p) { return p == abi::PipePrim::kPoints; }
+bool is_lines(abi::PipePrim p) {
+    return p == abi::PipePrim::kLines || p == abi::PipePrim::kLineStrip || p == abi::PipePrim::kLineLoop;
+}
+
+desc::PolygonMode poly_mode(abi::PipePolyMode m) {
+    return m == abi::PipePolyMode::kLine ? desc::PolygonMode::kLine
+         : m == abi::PipePolyMode::kPoint ? desc::PolygonMode::kPoint : desc::PolygonMode::kFill;
+}
+
+void stencil_face(const pp::Stencil& s, desc::FragmentStencil& f) {
+    f.write_mask = s.writemask, f.read_mask = s.mask;
+    f.pass = static_cast<desc::StencilOp>(s.zpass), f.depth_fail = static_cast<desc::StencilOp>(s.zfail);
+    f.fail = static_cast<desc::StencilOp>(s.fail), f.compare = static_cast<desc::ZsFunc>(s.func);
+}
+
+uint32_t line_width(float w) { // agx_helpers.h:204-211
+    const float f = w * 16.0f;
+    const uint32_t v = f >= 1.0f ? static_cast<uint32_t>(f) - 1u : 0u;
+    return v < 0xff ? v : 0xff;
+}
+
+int32_t clampi(float v, int32_t lo, int32_t hi) {
+    if (!(v > static_cast<float>(lo))) return lo;
+    return v < static_cast<float>(hi) ? static_cast<int32_t>(v) : hi;
+}
+
+bool depth_bias_on(const pp::State& st, abi::PipePrim prim) {
+    const uint32_t f = st.rs.flags;
+    if (is_points(prim)) return f & abi::kPipeRsOffsetPoint;
+    if (is_lines(prim)) return f & abi::kPipeRsOffsetLine;
+    return f & abi::kPipeRsOffsetFill; // polygon modes other than fill: UNVERIFIED which flag the hardware takes
+}
+
+// Viewports, scissors and region clips of every viewport index in use (agx_state.c:911-1027)
+bool views(const pp::State& st, const Pass& p, desc::Ppp& ppp, gpu::Vec<uint8_t>& scissors) {
+    const uint32_t n = st.views ? st.views : 1u;
+    for (uint32_t i = 0; i < n; ++i) {
+        const pp::View v = pp::view(st, i);
+        desc::Viewport vp;
+        vp.sx = v.vp.w * 0.5f, vp.tx = v.vp.x + vp.sx;
+        vp.sy = v.vp.h * 0.5f, vp.ty = v.vp.y + vp.sy;
+        vp.tz = v.vp.znear, vp.sz = v.vp.zfar - v.vp.znear; // clip z is [0, w]: GL is converted in the vertex shader
+        const float ax = vp.sx < 0 ? -vp.sx : vp.sx, ay = vp.sy < 0 ? -vp.sy : vp.sy;
+        uint32_t x0 = clampi(vp.tx - ax, 0, p.width), y0 = clampi(vp.ty - ay, 0, p.height);
+        uint32_t x1 = clampi(vp.tx + ax, 0, p.width), y1 = clampi(vp.ty + ay, 0, p.height);
+        if (v.scissor_en) {
+            const uint64_t sx1 = uint64_t{v.scissor.x} + v.scissor.w, sy1 = uint64_t{v.scissor.y} + v.scissor.h;
+            x0 = x0 > v.scissor.x ? x0 : v.scissor.x, y0 = y0 > v.scissor.y ? y0 : v.scissor.y;
+            x1 = x1 < sx1 ? x1 : static_cast<uint32_t>(sx1), y1 = y1 < sy1 ? y1 : static_cast<uint32_t>(sy1);
+        }
+        if (x1 < x0) x1 = x0;
+        if (y1 < y0) y1 = y0;
+        desc::Scissor s;
+        s.min_x = x0, s.max_x = x1, s.min_y = y0, s.max_y = y1;
+        s.min_z = v.vp.znear < v.vp.zfar ? v.vp.znear : v.vp.zfar;
+        s.max_z = v.vp.znear < v.vp.zfar ? v.vp.zfar : v.vp.znear;
+        const size_t at = scissors.size();
+        if (!scissors.resize(at + desc::kScissorBytes) || !desc::pack_scissor(s, scissors.data() + at)) return false;
+        desc::RegionClip rc;
+        rc.enable = true, rc.min_x = x0 / 32, rc.min_y = y0 / 32;
+        rc.max_x = ((x1 ? x1 : 1u) + 31) / 32, rc.max_y = ((y1 ? y1 : 1u) + 31) / 32;
+        if (!ppp.viewports.push(vp) || !ppp.region_clips.push(rc)) return false;
+    }
+    return true;
+}
+
+// Programs and register bindings of a draw
+struct Prepared {
+    Variant* vs = nullptr;
+    Variant* fs = nullptr;
+    gpu::Vec<sh::Io> link;
+    layout::Tib tib;
+};
+
+bool tib_of(const pp::State& st, layout::Tib& tib, const char** why) {
+    PipeFmt fmts[kMaxRenderTargets] = {};
+    const uint32_t n = st.ncolor < kMaxRenderTargets ? st.ncolor : kMaxRenderTargets;
+    for (uint32_t i = 0; i < n; ++i) fmts[i] = st.color[i].valid() ? st.color[i].fmt : PipeFmt::kNone;
+    if (!layout::tilebuffer(fmts, n, pp::target_samples(st), tib)) return fail(why, "tile buffer");
+    for (uint32_t i = 0; i < n; ++i)
+        if (st.color[i].valid() && tib.spilled[i]) return fail(why, "render targets spill the tile buffer");
+    return true;
+}
+
+bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
+    desc::Primitive prim;
+    if (!primitive(d.prim, prim)) return fail(why, "primitive type");
+    if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir) return fail(why, "needs vertex and fragment shaders");
+    if (st.gs || st.tcs || st.tes || st.ff) return fail(why, "geometry, tessellation or fixed function stage");
+    if (st.so.nbuf) return fail(why, "stream output");
+    if (st.count_samples || st.count_prims || st.count_stats) return fail(why, "queries");
+    if (st.gfx_stores) return fail(why, "storage writes");
+    if (st.rs.clip_mask) return fail(why, "clip distances");
+    if (st.ds.bounds) return fail(why, "depth bounds");
+    if (st.stencil.valid()) return fail(why, "separate stencil target");
+    constexpr uint32_t kUnsupportedRs = abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth | abi::kPipeRsLineStipple |
+                                        abi::kPipeRsPolyStipple | abi::kPipeRsTwoSide | abi::kPipeRsClampFragColor;
+    if (st.rs.flags & kUnsupportedRs) return fail(why, "rasterizer mode");
+    if (st.ms.alpha_to_coverage || st.ms.alpha_to_one || st.ms.per_sample(pp::target_samples(st)) ||
+        (st.ms.mask & ((1u << pp::target_samples(st)) - 1u)) != ((1u << pp::target_samples(st)) - 1u))
+        return fail(why, "multisample state");
+    for (uint32_t i = 0; i < st.ncolor && i < kMaxRenderTargets; ++i) {
+        if (!st.color[i].valid()) continue;
+        const pp::Blend& b = st.blend[i];
+        if (b.enable || b.logic || (b.color_mask & 0xfu) != 0xfu) return fail(why, "blending in the shader");
+    }
+    for (uint32_t s = 0; s < pp::kGfxStages; ++s)
+        for (uint32_t u = 0; u < pp::kMaxUnits; ++u)
+            if (st.tex[s][u].bound() && st.tex[s][u].samp.lod_bias != 0.0f) return fail(why, "sampler LOD bias");
+    if (d.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4)
+        return fail(why, "index size");
+    return true;
+}
+
+bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr, const char** why) {
+    if (!state_ok(st, d, why) || !tib_of(st, pr.tib, why)) return false;
+    Shader& vs = *reinterpret_cast<Shader*>(st.vs);
+    Shader& fs = *reinterpret_cast<Shader*>(st.fs);
+    if (vs.stage != sh::Stage::kVertex || fs.stage != sh::Stage::kFragment) return fail(why, "shader stages");
+    const bool flat_colors = st.rs.flags & abi::kPipeRsFlatShade;
+    if (!fs_link(*st.fs_ir, flat_colors, pr.link)) return fail(why, "out of memory");
+    Key vk;
+    if (!vs_key(st, *st.vs_ir, vk, why)) return false;
+    bool ok = true;
+    for (const sh::Io& l : pr.link) ok &= vk.link.push(l);
+    Key fk;
+    fk.flat_colors = flat_colors;
+    for (const sh::Io& l : pr.link) ok &= fk.link.push(l);
+    if (!ok) return fail(why, "out of memory");
+    for (uint32_t i = 0; i < st.ncolor && i < kMaxRenderTargets; ++i) {
+        if (!st.color[i].valid()) continue;
+        fmt::Info fi;
+        if (!fmt::info(st.color[i].fmt, fi) || !fi.renderable) return fail(why, "render target format");
+        fk.rts[i].used = true, fk.rts[i].fmt = fi.tib, fk.rts[i].offset = pr.tib.offset[i];
+    }
+    pr.vs = variant(g, vs, *st.vs_ir, vk, why);
+    if (!pr.vs) return false;
+    pr.fs = variant(g, fs, *st.fs_ir, fk, why);
+    if (!pr.fs) return false;
+    if (is_points(d.prim)) {
+        bool psize = false;
+        for (const Varying& v : pr.vs->prog.varyings) psize |= v.sem == sh::Sem::kPointSize;
+        if (!psize) return fail(why, "points without a vertex shader point size");
+    }
+    return true;
+}
+
+bool pbe_desc(const Gpu& g, const pp::Surface& s, uint32_t samples, uint8_t out[desc::kPbeBytes], const char** why) {
+    fmt::Info fi;
+    if (!fmt::info(s.fmt, fi) || !fi.renderable) return fail(why, "render target format");
+    desc::Pbe p;
+    p.dim = samples > 1 ? desc::TexDim::k2DMs : desc::TexDim::k2D;
+    p.channels = fi.channels, p.type = fi.type, p.srgb = fi.srgb, p.samples = samples;
+    for (uint32_t c = 0; c < 4; ++c) p.swz[c] = fi.pbe_swz[c];
+    p.width = s.width, p.height = s.height;
+    const uint64_t base = g.va(g.ctx, s.mem.vram);
+    if (s.tiling) {
+        layout::Layout l;
+        if (!tex_layout(s.fmt, s.target, s.tex_width, s.tex_height, s.depth, s.levels, samples, l))
+            return fail(why, "render target layout");
+        p.layout = desc::Layout::kGpu;
+        p.width = s.tex_width, p.height = s.tex_height;
+        p.level = s.level, p.levels = l.levels, p.mipmapped = l.levels > 1;
+        p.page_aligned_layers = l.page_aligned_layers;
+        p.buffer = base + uint64_t{s.layer} * l.layer_stride;
+    } else {
+        if (samples > 1) return fail(why, "linear multisampled target");
+        p.layout = desc::Layout::kLinear;
+        p.linear_stride = s.pitch;
+        p.buffer = base;
+    }
+    if (!desc::pack_pbe(p, out)) return fail(why, "PBE descriptor");
+    return true;
+}
+
+uint64_t align_code(gpu::Vec<uint8_t>& code) {
+    const size_t n = code.size();
+    return code.resize(align_up(n, kCodeAlign)) ? code.size() : 0;
+}
+
+// Background program of a colour clear: the clear value into every target's tile buffer bytes, written as the
+// fragment shaders write (agx_compile.c agx_emit_fragment_out); UNVERIFIED on hardware
+bool background(const Gpu& g, const Pass& p, PassWords& w, const char** why) {
+    w.bg_usc = w.bg_counts = 0;
+    if (!(p.clear & abi::kPipeClearColor)) return true;
+    gpu::Vec<uint8_t> code;
+    isa::Emitter e(code);
+    constexpr uint32_t kColour = 2; // r2..r5
+    for (uint32_t k = 0; k < 4; ++k) e.mov_imm(isa::d32(kColour + k), p.clear_bits[k]);
+    bool first = true;
+    for (uint32_t i = 0; i < p.ncolor; ++i) {
+        if (!p.color[i].valid()) continue;
+        fmt::Info fi;
+        if (!fmt::info(p.color[i].fmt, fi)) return fail(why, "render target format");
+        if (first) e.wait_pix(0x200, 3), e.wait_pix(0xc, 0);
+        else e.wait_pix(0x4, 0);
+        first = false;
+        e.st_tile(fi.tib, 0xf, isa::r32(kColour), p.tib.offset[i]);
+    }
+    e.stop();
+    uint64_t va = 0, off = 0;
+    if (code.failed() || !align_code(code)) return fail(why, "out of memory");
+    if (!upload(g, code.data(), code.size(), kCodeAlign, true, va) || !usc_offset(g, va, off))
+        return fail(why, "out of pass memory");
+    gpu::Vec<uint8_t> words;
+    desc::Usc u(words);
+    u.shared(tib_shared(p.tib));
+    u.shader(off, false, desc::UscStage::kBackgroundEot);
+    u.registers(2 * (kColour + 4), false, false);
+    u.no_preshader();
+    if (!finish_usc(g, u, words, w.bg_usc, why)) return false;
+    desc::Counts c;
+    desc::Pack err{nullptr, 0};
+    w.bg_counts = desc::counts_word(c, &err);
+    return err.ok ? true : fail(why, "background counts");
+}
+
+} // namespace
+
+bool tex_layout(PipeFmt f, abi::PipeTexTarget target, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels,
+                uint32_t samples, layout::Layout& l) {
+    fmt::Info fi;
+    if (!fmt::info(f, fi) || fi.depth || fi.stencil || target == abi::PipeTexTarget::kBuffer) return false;
+    layout::Desc d;
+    d.tiling = layout::Tiling::kGpu;
+    d.width = w ? w : 1, d.height = h ? h : 1, d.depth = depth ? depth : 1;
+    d.levels = levels ? levels : 1;
+    d.bytes = fi.bytes, d.block_w = fi.block_w, d.block_h = fi.block_h;
+    d.samples = samples ? samples : 1;
+    d.renderable = fi.renderable;
+    d.mipmapped_z = target == abi::PipeTexTarget::k3D;
+    return layout::make(d, l);
+}
+
+bool tex_layout(const pp::Texture& t, layout::Layout& l) {
+    return tex_layout(t.fmt, t.target, t.width, t.height, t.depth, t.levels, t.samples, l);
+}
+
+Shader* shader_create(const sh::Module& m) {
+    if (m.stage != sh::Stage::kVertex && m.stage != sh::Stage::kFragment) return nullptr;
+    Shader* s = usr::make<Shader>();
+    if (s) s->stage = m.stage;
+    return s;
+}
+
+void shader_destroy(const Gpu& g, Shader* s) {
+    if (!s) return;
+    while (Variant* v = s->variants) {
+        s->variants = v->next;
+        if (v->code && g.code_free) g.code_free(g.ctx, v->code);
+        usr::destroy(v);
+    }
+    usr::destroy(s);
+}
+
+bool pass_begin(const pp::State& st, Pass& p, const char** why) {
+    p.ncolor = st.ncolor < kMaxRenderTargets ? st.ncolor : kMaxRenderTargets;
+    p.samples = pp::target_samples(st);
+    p.width = p.height = 0;
+    for (uint32_t i = 0; i < p.ncolor; ++i) {
+        p.color[i] = st.color[i];
+        if (!st.color[i].valid()) continue;
+        if (!p.width || st.color[i].width < p.width) p.width = st.color[i].width;
+        if (!p.height || st.color[i].height < p.height) p.height = st.color[i].height;
+    }
+    p.zs = st.zs;
+    if (st.zs.valid()) {
+        if (!p.width || st.zs.width < p.width) p.width = st.zs.width;
+        if (!p.height || st.zs.height < p.height) p.height = st.zs.height;
+    }
+    if (!p.width || !p.height) return fail(why, "no render target");
+    p.vdm.clear(), p.scissors.clear(), p.depth_bias.clear(), p.draws = 0;
+    p.clear = 0, p.clear_depth = 1.0f, p.clear_stencil = 0;
+    return tib_of(st, p.tib, why);
+}
+
+bool pass_matches(const Pass& p, const pp::State& st) {
+    auto same = [](const pp::Surface& a, const pp::Surface& b) {
+        return a.fmt == b.fmt && a.mem.vram == b.mem.vram && a.level == b.level && a.layer == b.layer &&
+               a.width == b.width && a.height == b.height && a.pitch == b.pitch && a.samples == b.samples;
+    };
+    const uint32_t n = st.ncolor < kMaxRenderTargets ? st.ncolor : kMaxRenderTargets;
+    if (n != p.ncolor || !same(p.zs, st.zs)) return false;
+    for (uint32_t i = 0; i < n; ++i)
+        if (!same(p.color[i], st.color[i])) return false;
+    return true;
+}
+
+bool pass_clear(Pass& p, const pp::State& st, const pp::Clear& c) {
+    if (p.draws || st.scissor_en) return false;
+    p.clear |= c.mask;
+    if (c.mask & abi::kPipeClearColor) {
+        bool integer = false;
+        for (uint32_t i = 0; i < p.ncolor; ++i) integer |= p.color[i].valid() && pp::fmt_is_integer(p.color[i].fmt);
+        for (uint32_t k = 0; k < 4; ++k) {
+            uint32_t bits;
+            __builtin_memcpy(&bits, &c.color[k], 4);
+            p.clear_bits[k] = integer ? c.color_bits[k] : bits;
+        }
+    }
+    if (c.mask & abi::kPipeClearDepth) p.clear_depth = c.depth;
+    if (c.mask & abi::kPipeClearStencil) p.clear_stencil = c.stencil;
+    return true;
+}
+
+bool vertex_format(PipeFmt f) {
+    VertexAttrib a;
+    return attrib_fmt(f, a);
+}
+
+bool supported(const Gpu& g, const pp::State& st, const pp::Draw& d, const char** why) {
+    Prepared pr;
+    return prepare(g, st, d, pr, why);
+}
+
+bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const char** why) {
+    Prepared pr;
+    if (!prepare(g, st, d, pr, why)) return false;
+    if (!d.count || !d.instances) return true;
+    const Program& vp = pr.vs->prog;
+    const Program& fp = pr.fs->prog;
+
+    // Vertex stage
+    Uniforms vu, fu;
+    Bindings vb, fb;
+    uint64_t vs_off = 0, fs_off = 0, cf_off = 0;
+    uint32_t ncf = 0;
+    if (!upload_uniforms(g, st, kStageVs, d, vp, vu, why) || !bind_textures(g, st, kStageVs, vp.tex_units, vb, why) ||
+        !vs_usc(g, *pr.vs, vu, vb, vs_off, why))
+        return false;
+    if (!upload_uniforms(g, st, pp::kStageFs, d, fp, fu, why) ||
+        !bind_textures(g, st, pp::kStageFs, fp.tex_units, fb, why) || !fs_usc(g, *pr.fs, fu, fb, p.tib, fs_off, why) ||
+        !cf_bindings(g, st, vp, fp, pr.link, cf_off, ncf, why))
+        return false;
+
+    // PPP state, every block each draw
+    desc::Ppp ppp;
+    const bool points = is_points(d.prim), lines = is_lines(d.prim);
+    const bool bias = depth_bias_on(st, d.prim);
+    const uint32_t scissor_index = static_cast<uint32_t>(p.scissors.size() / desc::kScissorBytes);
+    if (!views(st, p, ppp, p.scissors)) return fail(why, "out of memory");
+    uint32_t bias_index = 0;
+    if (bias) {
+        bias_index = static_cast<uint32_t>(p.depth_bias.size() / desc::kDepthBiasBytes);
+        const size_t at = p.depth_bias.size();
+        if (!p.depth_bias.resize(at + desc::kDepthBiasBytes)) return fail(why, "out of memory");
+        desc::pack_depth_bias(st.rs.offset_units, st.rs.offset_factor, st.rs.offset_clamp, p.depth_bias.data() + at);
+    }
+    ppp.has_fragment_control = ppp.has_front_face = ppp.has_front_face2 = ppp.has_front_stencil = true;
+    ppp.has_back_face = ppp.has_back_face2 = ppp.has_back_stencil = ppp.has_depth_bias_scissor = true;
+    ppp.has_region_clip = ppp.has_viewport = ppp.has_output_select = true;
+    ppp.has_varying_counts32 = ppp.has_varying_counts16 = ppp.has_cull = ppp.has_cull2 = true;
+    ppp.has_fragment_shader = ppp.has_output_size = true;
+    desc::FragmentControl& fc = ppp.fragment_control;
+    fc.scissor = true, fc.depth_bias = bias;
+    fc.stencil = fc.two_sided_stencil = st.ds.stencil;
+    fc.tag_write_disable = st.rs.flags & abi::kPipeRsDiscard;
+    fc.disable_tri_merging = points || lines;
+    fc.pass = fp.kills ? desc::PassType::kPunchThrough : desc::PassType::kOpaque;
+    ppp.scissor_index = scissor_index, ppp.depth_bias_index = bias_index;
+    for (uint32_t f = 0; f < 2; ++f) {
+        desc::FragmentFace& face = f ? ppp.back_face : ppp.front_face;
+        desc::FragmentFace2& face2 = f ? ppp.back_face2 : ppp.front_face2;
+        desc::FragmentStencil& sten = f ? ppp.back_stencil : ppp.front_stencil;
+        const pp::Stencil& s = f ? st.ds.back : st.ds.front;
+        face.stencil_ref = s.ref, face.line_width = line_width(st.rs.line_width);
+        face.polygon = poly_mode(f ? st.rs.poly_back : st.rs.poly_front);
+        face.disable_depth_write = !st.ds.depth_test || !st.ds.depth_write;
+        face.depth_func = st.ds.depth_test ? static_cast<desc::ZsFunc>(st.ds.depth_func) : desc::ZsFunc::kAlways;
+        // agx_helpers.h:175-191: disables ANDed with the face words
+        face2.disable_depth_write = true, face2.depth_func = desc::ZsFunc::kAlways;
+        face2.conservative = fp.writes_depth ? desc::ConservativeDepth::kAny : desc::ConservativeDepth::kUnchanged;
+        face2.object = lines ? desc::ObjectType::kLine
+                     : points ? (st.rs.flags & abi::kPipeRsPointSpriteLowerLeft ? desc::ObjectType::kPointSpriteUv01
+                                                                                 : desc::ObjectType::kPointSpriteUv10)
+                              : desc::ObjectType::kTriangle;
+        if (st.ds.stencil) stencil_face(s, sten);
+    }
+    bool psize = false;
+    for (const Varying& v : vp.varyings) psize |= v.sem == sh::Sem::kPointSize;
+    ppp.output_select.varyings = true, ppp.output_select.frag_coord_z = true, ppp.output_select.point_size = psize;
+    ppp.vary32[0] = link_count(pr.link, sh::Interp::kSmooth);
+    ppp.vary32[1] = link_count(pr.link, sh::Interp::kFlat);
+    ppp.vary32[2] = link_count(pr.link, sh::Interp::kNoPerspective);
+    desc::Cull& cull = ppp.cull;
+    cull.front = st.rs.cull == abi::PipeCull::kFront || st.rs.cull == abi::PipeCull::kFrontAndBack;
+    cull.back = st.rs.cull == abi::PipeCull::kBack || st.rs.cull == abi::PipeCull::kFrontAndBack;
+    cull.depth_clamp = st.rs.flags & abi::kPipeRsDepthClamp, cull.depth_clip = !cull.depth_clamp;
+    cull.msaa = st.rs.flags & abi::kPipeRsMultisample;
+    cull.ccw = st.rs.flags & abi::kPipeRsFrontCcw; // as Mesa: the framebuffer's y points down
+    cull.rast_discard = st.rs.flags & abi::kPipeRsDiscard;
+    cull.flat_vertex = st.rs.flags & abi::kPipeRsFlatFirst ? 0u : 2u;
+    ppp.cull2.clamp_w = true; // agx_state.c:3662
+    ppp.fs.counts = counts(fp, fu, ncf);
+    ppp.fs.pipeline = fs_off, ppp.fs.cf_bindings = cf_off;
+    ppp.fs.unknown3 = fp.tex_units >= 4; // agx_state.c:3689
+    ppp.output_size = vp.vs_slots;
+    gpu::Vec<uint8_t> ppp_words;
+    uint64_t ppp_va = 0;
+    if (!desc::pack_ppp(ppp, ppp_words)) return fail(why, "PPP state");
+    if (!upload(g, ppp_words.data(), ppp_words.size(), kDataAlign, false, ppp_va)) return fail(why, "out of pass memory");
+
+    // VDM: vertex shader state, the PPP update and the draw
+    desc::VdmState vs;
+    vs.has_vs = vs.has_outputs = vs.has_vertex_unknown = true;
+    vs.has_restart = d.indexed && st.ib.restart;
+    vs.restart_index = st.ib.restart_index;
+    vs.vs_counts = counts(vp, vu, 0);
+    vs.vs_pipeline = vs_off;
+    vs.outputs1 = vs.outputs2 = vp.vs_slots;
+    vs.flat_vertex = cull.flat_vertex;
+    desc::Draw dr;
+    if (!primitive(d.prim, dr.prim)) return fail(why, "primitive type");
+    dr.count = d.count, dr.instances = d.instances;
+    if (d.indexed) {
+        const uint32_t ib = st.ib.index_bytes;
+        const uint64_t skip = uint64_t{d.first} * ib;
+        if (skip >= st.ib.mem.size) return fail(why, "index buffer range");
+        dr.indexed = true, dr.restart = st.ib.restart;
+        dr.index_size = ib == 1 ? desc::IndexSize::kU8 : ib == 2 ? desc::IndexSize::kU16 : desc::IndexSize::kU32;
+        dr.index_buffer = g.va(g.ctx, st.ib.mem.vram) + skip;
+        dr.index_buffer_bytes = static_cast<uint32_t>(align_up(st.ib.mem.size - skip, 4));
+        dr.start = static_cast<uint32_t>(d.base_vertex);
+    } else {
+        dr.start = d.first;
+    }
+    if (!desc::vdm_state(vs, p.vdm) || !desc::vdm_ppp_update(ppp_va, static_cast<uint32_t>(ppp_words.size()), p.vdm) ||
+        !desc::vdm_draw(dr, p.vdm))
+        return fail(why, "VDM words");
+    ++p.draws;
+    return true;
+}
+
+bool pass_end(const Gpu& g, Pass& p, PassWords& w, const char** why) {
+    if (!desc::vdm_terminate(p.vdm)) return fail(why, "out of memory");
+    if (!upload(g, p.vdm.data(), p.vdm.size(), kDataAlign, false, w.vdm) ||
+        !upload(g, p.scissors.data(), p.scissors.size(), kDataAlign, false, w.scissors) ||
+        !upload(g, p.depth_bias.data(), p.depth_bias.size(), kDataAlign, false, w.depth_bias))
+        return fail(why, "out of pass memory");
+
+    // End-of-tile program: every target from the tile buffer through its PBE descriptor (agx_bg_eot.c:142-183)
+    gpu::Vec<uint8_t> code;
+    isa::Emitter e(code);
+    uint32_t pbe_n = 0;
+    for (uint32_t i = 0; i < p.ncolor; ++i)
+        if (p.color[i].valid()) pbe_n = i + 1;
+    uint64_t pbe_va = 0;
+    uint8_t* pbe_cpu = nullptr;
+    if (pbe_n && !g.alloc(g.ctx, uint64_t{pbe_n} * desc::kPbeBytes, kPbeAlign, false, pbe_va, pbe_cpu))
+        return fail(why, "out of pass memory");
+    const isa::TexDim dim = p.samples > 1 ? isa::TexDim::k2DMs : isa::TexDim::k2D;
+    for (uint32_t i = 0; i < pbe_n; ++i) {
+        if (!p.color[i].valid()) continue;
+        fmt::Info fi;
+        if (!fmt::info(p.color[i].fmt, fi)) return fail(why, "render target format");
+        if (!pbe_desc(g, p.color[i], p.samples, pbe_cpu + i * desc::kPbeBytes, why)) return false;
+        e.mov_imm(isa::d32(kEotOffsetReg), p.tib.offset[i]);
+        e.block_image_store(fi.tib, i, kEotOffsetReg, dim);
+    }
+    e.stop();
+    uint64_t code_va = 0, code_off = 0;
+    if (code.failed()) return fail(why, "out of memory");
+    if (!align_code(code)) return fail(why, "out of memory");
+    if (!upload(g, code.data(), code.size(), kCodeAlign, true, code_va) || !usc_offset(g, code_va, code_off))
+        return fail(why, "out of pass memory");
+    gpu::Vec<uint8_t> words;
+    desc::Usc u(words);
+    if (pbe_n) u.texture(0, pbe_n, pbe_va);
+    u.shared(tib_shared(p.tib));
+    u.shader(code_off, false, desc::UscStage::kBackgroundEot);
+    u.registers(2 * (kEotOffsetReg + 1), false, false);
+    u.no_preshader();
+    if (!finish_usc(g, u, words, w.eot_usc, why)) return false;
+    desc::Counts c;
+    c.textures = pbe_n;
+    desc::Pack err{nullptr, 0};
+    w.eot_counts = desc::counts_word(c, &err);
+    if (!err.ok) return fail(why, "end-of-tile counts");
+    return background(g, p, w, why);
+}
+
+} // namespace fb::apple_agx::enc

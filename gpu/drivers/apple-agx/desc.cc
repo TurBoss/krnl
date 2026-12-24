@@ -572,19 +572,21 @@ void Usc::shared(const Shared& s) {
     good &= k.ok;
 }
 
-void Usc::shader(uint64_t code, bool loads_varyings) {
+void Usc::shader(uint64_t code, bool loads_varyings, UscStage stage) {
     Pack k = put(6);
     k.f(0, 8, 0x0d);
     k.b(8, loads_varyings);
+    k.f(10, 6, static_cast<uint32_t>(stage));
     k.f(16, 32, code);
     good &= k.ok;
 }
 
-void Usc::registers(uint32_t gprs, bool unk1) {
+void Usc::registers(uint32_t gprs, bool fragment, bool linked) {
     Pack k = put(4);
     k.f(0, 8, 0x8d);
     k.groups(8, 5, gprs, 8); // 16-bit registers (agx_compile.h:149)
-    k.b(13, unk1);
+    k.b(13, fragment);
+    k.f(24, 8, linked ? 1u : 0u); // agx_linker.c:196; background and end-of-tile programs 0 (agx_bg_eot.c:278)
     good &= k.ok;
 }
 
@@ -597,8 +599,11 @@ void Usc::fragment_props(const FragmentProps& p) {
     Pack k = put(4);
     k.f(0, 8, 0x58);
     k.b(8, p.early_z);
+    k.b(9, true); // unk 2, 3 and 4 as agx_linker.c:202-204
     k.b(10, p.discard1);
     k.b(11, p.discard2);
+    k.f(12, 4, 0xf);
+    k.f(16, 8, 0x2);
     good &= k.ok;
 }
 

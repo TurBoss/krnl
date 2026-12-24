@@ -62,6 +62,13 @@ static void test_encodings() {
                  {0x09, 0x09, 0x00, 0x02, 0xf0, 0xfc, 0x80, 0x03});
     expect_bytes("uniform src", [](Emitter& e) { e.fmul(d32(0), u32(130), r16(3)); },
                  {0x1a, 0x81, 0xc4, 0x31, 0x04, 0x00});
+    // applegpu.py:5815 image_write_block: F 8 + Fx 64..66, R 9..14 + 56, L 15, D imm (31) 0, T 32..37, n 40..42 + 55,
+    // q1 43..46 = 9, q2 67 = 1; unorm8 (4), PBE 1, offset in r3 (half 6), 2D
+    expect_bytes("block_image_store", [](Emitter& e) { e.block_image_store(MemFmt::kU8Norm, 1, 3, TexDim::k2D); },
+                 {0xb1, 0x8c, 0x00, 0x80, 0x01, 0x4a, 0x00, 0x00, 0x0a, 0x00});
+    // i32 (2), PBE 7, r40 (half 80: 16 and 1 << 6), 2D multisampled
+    expect_bytes("block_image_store ms", [](Emitter& e) { e.block_image_store(MemFmt::kI32, 7, 40, TexDim::k2DMs); },
+                 {0xb1, 0xa0, 0x00, 0x80, 0x07, 0x4c, 0x00, 0x01, 0x09, 0x00});
 }
 
 static agxsim::Machine run(const gpu::Vec<uint8_t>& code, agxsim::Machine m) {

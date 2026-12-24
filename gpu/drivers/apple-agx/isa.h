@@ -170,6 +170,9 @@ public:
     // Depth (32-bit register) of all samples (applegpu.py:6030)
     void zs_emit_depth(uint32_t reg);
     void wait_pix(uint32_t i, uint32_t j);
+    // End-of-tile store of a target through the PBE descriptor in texture state register pbe (below 64); off_reg:
+    // 32-bit register with the tile buffer byte offset; implicit pixel coordinates (applegpu.py:5815, agx_pack.c:989)
+    void block_image_store(MemFmt fmt, uint32_t pbe, uint32_t off_reg, TexDim dim);
 
 private:
     gpu::Vec<uint8_t>& _out;

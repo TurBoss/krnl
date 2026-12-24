@@ -783,10 +783,11 @@ struct Isel {
             if (!io_varying(io.sem)) return fail("fragment shader input");
             if (io.sample) return fail("per-sample interpolation");
             const uint32_t slot = link_slot(io, extra);
+            const bool flat = io.interp == sh::Interp::kFlat ||
+                              (key.flat_colors && (io.sem == sh::Sem::kColor || io.sem == sh::Sem::kBackColor));
             Varying v;
-            v.sem = io.sem, v.index = io.index, v.interp = io.interp, v.slot = slot, v.comps = 4;
+            v.sem = io.sem, v.index = io.index, v.interp = flat ? sh::Interp::kFlat : io.interp, v.slot = slot, v.comps = 4;
             if (!out.varyings.push(v)) return fail("out of memory");
-            const bool flat = io.interp == sh::Interp::kFlat;
             const uint32_t g = L.new_group(flat ? 12 : 4);
             LInst& it = emit(flat ? LOp::kLdcf : LOp::kIter);
             it.d = g, it.aux = slot, it.aux2 = 4;
@@ -808,6 +809,8 @@ struct Isel {
         Vec<St> st;
         bool ok = true;
         for (uint32_t c = 0; c < 4; ++c) ok &= st.push({pos != kNoV ? outs[pos * 4 + c] : movi(c == 3 ? f2u(1.0f) : 0u), c});
+        // GL clip z in [-w, w] to the hardware's [0, w] (nir_lower_clip_halfz)
+        if (key.clip_z_minus_one && pos != kNoV) st[2].v = fmul(ov(fadd(ov(outs[pos * 4 + 2]), ov(outs[pos * 4 + 3]))), kflt(0.5f));
         uint32_t slot = 4;
         auto add = [&](uint32_t o, const sh::Io& io) {
             Varying v;

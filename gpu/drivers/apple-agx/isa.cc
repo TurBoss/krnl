@@ -536,6 +536,25 @@ void Emitter::ld_tile(MemFmt fmt, uint32_t mask, Dst d, uint32_t off) {
     tile(_out, true, fmt, mask, d.size == Size::k16 ? d.n : d.n * 2u, d.size != Size::k16, off);
 }
 
+// Long form always (agx_pack.c:1017-1034): bit 31 marks an immediate LOD 0, bit 67 Mesa's unk3, 9 at bit 43 as there
+void Emitter::block_image_store(MemFmt fmt, uint32_t pbe, uint32_t off_reg, TexDim dim) {
+    const uint32_t f = static_cast<uint32_t>(fmt), d = static_cast<uint32_t>(dim), r = off_reg * 2u;
+    Word w;
+    w.set(0, 8, 0xb1);
+    w.set(8, 1, f & 1u);
+    w.set(9, 6, r & 63u);
+    w.set(15, 1, 1);
+    w.set(31, 1, 1);
+    w.set(32, 6, pbe & 63u);
+    w.set(40, 3, d & 7u);
+    w.set(43, 4, 9);
+    w.set(55, 1, d >> 3 & 1u);
+    w.set(56, 2, r >> 6);
+    w.set(64, 3, f >> 1);
+    w.set(67, 1, 1);
+    put(_out, w, 10);
+}
+
 // applegpu.py:6021 (SampleMaskDesc flags_type 1: type 1 immediate; DiscardMaskDesc: type 1 immediate)
 void Emitter::sample_mask(uint32_t targets, uint32_t live) {
     Word w;

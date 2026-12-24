@@ -269,6 +269,8 @@ struct Shared {
 struct FragmentProps {
     bool early_z = false, discard1 = false, discard2 = false;
 };
+// USC Shader "Unk 2" (agx_linker.c:186, agx_state.c:3218)
+enum class UscStage : uint8_t { kBackgroundEot = 0, kFragment = 2, kVertex = 3 };
 class Usc {
 public:
     explicit Usc(gpu::Vec<uint8_t>& out) : o(out) {}
@@ -276,8 +278,8 @@ public:
     void texture(uint32_t start, uint32_t count, uint64_t buffer);       // count 1..127 descriptors, 8-byte aligned
     void sampler(uint32_t start, uint32_t count, uint64_t buffer);
     void shared(const Shared& s);
-    void shader(uint64_t code, bool loads_varyings); // code: 32-bit offset from the USC code base (UNVERIFIED)
-    void registers(uint32_t gprs, bool unk1 = false);
+    void shader(uint64_t code, bool loads_varyings, UscStage stage); // code: 32-bit offset from the USC code base
+    void registers(uint32_t gprs, bool fragment, bool linked = true); // gprs: 16-bit registers
     void no_preshader();
     void fragment_props(const FragmentProps& p);
     bool ok() const { return good && !o.failed(); }

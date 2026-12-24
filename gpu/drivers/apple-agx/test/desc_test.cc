@@ -423,8 +423,8 @@ void t_usc() {
     desc::Shared sh;
     sh.used = true, sh.layout = desc::SharedLayout::k32x32, sh.samples = 1, sh.sample_stride8 = 1, sh.bytes_per_group = 8192;
     u.shared(sh);
-    u.shader(0x123456, true);
-    u.registers(256);
+    u.shader(0x123456, true, desc::UscStage::kFragment);
+    u.registers(256, true);
     u.no_preshader();
     desc::FragmentProps fp;
     fp.early_z = true;
@@ -436,10 +436,10 @@ void t_usc() {
         0xdd, 0x00, 0x30, 0x00, 0x40, 0x00, 0x00, 0x00, // texture 3 at 0x4000: 0x800 << 27
         0x9d, 0x01, 0x20, 0x88, 0x00, 0x00, 0x00, 0x00, // sampler 2 at 0x88: 0x11 << 27
         0x4d, 0xbd, 0x10, 0x20,                         // shared: used, layout 0x2f, stride 1, 32 groups
-        0x0d, 0x01, 0x56, 0x34, 0x12, 0x00,             // shader loads varyings
-        0x8d, 0x00, 0x00, 0x00,                         // 256 halves: 32 groups is 0
+        0x0d, 0x09, 0x56, 0x34, 0x12, 0x00,             // shader loads varyings, unk 2 = 2 (fragment)
+        0x8d, 0x20, 0x00, 0x01,                         // 256 halves: 32 groups is 0, unk 1, unk 4 = 1
         0x88, 0x00,                                     // no preshader
-        0x58, 0x01, 0x00, 0x00,                         // early z
+        0x58, 0xf3, 0x02, 0x00,                         // early z, unk 2 = 1, unk 3 = 0xf, unk 4 = 2
     });
     gpu::Vec<uint8_t> o2;
     desc::Usc bad(o2);

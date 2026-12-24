@@ -1,0 +1,25 @@
+// Apple AGX pipe hooks: gpu-srv's programmable pipeline on the draw encoder
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "drivers/apple-agx/encode.h"
+#include "drivers/fb_drv.h"
+
+namespace fb::apple_agx {
+
+// Render submission of the platform layer: one firmware render command (TA and 3D work) per pass
+struct Backend {
+    enc::Gpu gpu;
+    // Queues a finished pass with the pass memory allocated since the previous submit; seq: its fence value
+    bool (*submit)(void* ctx, const enc::Pass& p, const enc::PassWords& w, uint64_t& seq) = nullptr;
+    bool (*passed)(void* ctx, uint64_t seq) = nullptr;
+    void (*wait)(void* ctx, uint64_t seq) = nullptr;
+    uint8_t* (*cpu)(void* ctx, uint64_t vram) = nullptr; // writable CPU view of gpu-srv memory
+};
+
+// Installs the pipe hooks; the platform layer calls it once render submission works
+bool attach_pipe(FbDev& dev, const Backend& b);
+
+} // namespace fb::apple_agx

@@ -62,6 +62,8 @@ struct Key {
     RenderTarget rts[kMaxRenderTargets];
     // Fragment shaders: varyings in the vertex shader's slot order (sem, index); empty: the inputs' order
     gpu::Vec<gpu::shader::Io> link;
+    bool clip_z_minus_one = false; // vertex shaders: clip z in [-w, w] (GL), written as (z + w) / 2
+    bool flat_colors = false;      // fragment shaders: colour inputs take the provoking vertex value (GL flat shading)
 };
 
 // Vertex shader output or fragment shader input: 4 coefficient slots from slot

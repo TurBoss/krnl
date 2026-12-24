@@ -508,7 +508,10 @@ void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, con
                 if (slot == ~0u) continue;
                 for (uint32_t c = 0; c < n; ++c) {
                     auto it = s.vary[l].find(slot + c);
-                    const uint32_t got = it != s.vary[l].end() ? it->second : 0xfeedfaceu, want = out(o, c, l);
+                    uint32_t want = out(o, c, l);
+                    if (key.clip_z_minus_one && io.sem == sh::Sem::kPosition && c == 2)
+                        want = u((f(out(o, 2, l)) + f(out(o, 3, l))) * 0.5f);
+                    const uint32_t got = it != s.vary[l].end() ? it->second : 0xfeedfaceu;
                     EXPECT(close(got, want, opt.is_float, opt.tol), "output %u comp %u lane %u: got %08x (%g) want %08x (%g)", o, c, l,
                            got, f(got), want, f(want));
                 }
@@ -1228,6 +1231,10 @@ void t_vs_basic() {
     l0.sem = sh::Sem::kTexCoord, l0.index = 2, l1.sem = sh::Sem::kGeneric;
     kl.link.push(l0), kl.link.push(l1);
     run_vs("vs linked", m, kl, e, op, nullptr, nullptr, 4);
+    Key kz;
+    for (uint32_t i = 0; i < kMaxAttribs; ++i) kz.attribs[i] = k.attribs[i];
+    kz.clip_z_minus_one = true;
+    run_vs("vs clip z", m, kz, e, op, nullptr, nullptr, 4);
 }
 
 void t_vs_formats() {
