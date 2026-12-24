@@ -1253,8 +1253,25 @@ void case_targets() {
 
 } // namespace
 
+// R600_CAPS_OUT=file: PipeCaps, the PipeFmt count and the caps of each format of the card (gl_glsl_test caps)
+static int dump_caps(const char* path, CardKind k) {
+    if (!open_card(k)) return 1;
+    abi::PipeCaps caps{};
+    dev()->pipe_caps(dev(), caps);
+    FILE* f = fopen(path, "wb");
+    if (!f) return 1;
+    const uint32_t n = static_cast<uint32_t>(abi::PipeFmt::kCount);
+    fwrite(&caps, sizeof(caps), 1, f), fwrite(&n, 4, 1, f);
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t fc = dev()->pipe_fmt_caps ? dev()->pipe_fmt_caps(dev(), static_cast<abi::PipeFmt>(i)) : 0u;
+        fwrite(&fc, 4, 1, f);
+    }
+    return fclose(f) ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (const char* out = getenv("R600_CAPS_OUT")) return dump_caps(out, argc > 1 && !strcmp(argv[1], "RV730") ? kRv730 : kRv670);
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 1;
     g_rng = argc > 2 ? static_cast<uint32_t>(atoi(argv[2])) : 1;
     for (uint32_t round = 0; round < rounds; ++round)
