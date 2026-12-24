@@ -1,5 +1,6 @@
 // Host test of the 3dfx Voodoo driver: the command FIFO it writes drives a model of Banshee, Voodoo3 and VSA-100, whose
-// pictures are compared with the software pipe drawing the same state and triangles
+// pictures are compared with the software pipe drawing the same state and triangles; Voodoo Graphics and Voodoo2 setup
+// against their model
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -11,15 +12,24 @@
 #include "drivers/3dfx-voodoo/voodoo_2d.cc"
 #include "drivers/3dfx-voodoo/voodoo_3d.cc"
 #include "drivers/3dfx-voodoo/voodoo_tiles.cc"
+#include "drivers/3dfx-voodoo/sst_init.cc"
+#include "drivers/3dfx-voodoo/sst_display.cc"
 namespace fb { using namespace voodoo; }
-#include "drivers/3dfx-voodoo/test/emu.h"
+#include "drivers/3dfx-voodoo/test/sst_emu.h"
 #include "drivers/common/test/fixed_driver.h"
 
 static emu::Card g_emu;
+static emu::SstCard g_sst;
+static emu::Card* g_model = &g_emu;
 
 namespace fb::voodoo {
-uint32_t r32(uintptr_t, uintptr_t off) { return g_emu.read(static_cast<uint32_t>(off)); }
-void w32(uintptr_t, uintptr_t off, uint32_t v) { g_emu.write(static_cast<uint32_t>(off), v); }
+uint32_t r32(uintptr_t, uintptr_t off) { return g_model->read(static_cast<uint32_t>(off)); }
+void w32(uintptr_t, uintptr_t off, uint32_t v) { g_model->write(static_cast<uint32_t>(off), v); }
+uint16_t r16(uintptr_t, uintptr_t off) { return g_sst.read16(static_cast<uint32_t>(off)); }
+void w16(uintptr_t, uintptr_t off, uint16_t v) { g_sst.write16(static_cast<uint32_t>(off), v); }
+uint32_t cfg_r32(abi::IoRing*, uint32_t, uint16_t off) { return g_sst.cfg_read(off); }
+void cfg_w32(abi::IoRing*, uint32_t, uint16_t off, uint32_t v) { g_sst.cfg_write(off, v); }
+void delay_us(uint32_t) {}
 } // namespace fb::voodoo
 
 namespace {
@@ -53,6 +63,7 @@ void scene(P::State& st, P::Fixed& f) {
 }
 
 void open_card(CardKind k) {
+    g_model = &g_emu;
     g_emu = emu::Card{};
     g_emu.chip = k == kBanshee ? emu::Card::kBanshee : k == kVoodoo3 ? emu::Card::kVoodoo3 : emu::Card::kVsa100;
     g_emu.tmus = k == kBanshee ? 1 : 2;
@@ -485,12 +496,139 @@ void test_edid() {
     check(g_voodoo.base.edid_len == 128 && pref && m.hdisplay == 1024 && m.vdisplay == 768, "EDID over DDC: %u bytes", static_cast<uint32_t>(g_voodoo.base.edid_len));
 }
 
+// --- Voodoo Graphics and Voodoo2 ---
+
+struct SstBoard {
+    const char* name;
+    emu::Card::Chip chip;
+    emu::SstCard::Dac dac;
+    uint32_t fb_mb, tmus, tmu_mb[2];
+    uint16_t width; // of the mode taken, 0: none
+};
+
+void sst_power_on(const SstBoard& b) {
+    g_sst = emu::SstCard{};
+    g_sst.chip = b.chip, g_sst.dac = b.dac, g_sst.tmus = b.tmus, g_sst.fb_size = b.fb_mb << 20;
+    for (uint32_t t = 0; t < 2; ++t) g_sst.tmu_size[t] = (t < b.tmus ? b.tmu_mb[t] : 1) << 20;
+    g_sst.power_on();
+    g_sst.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
+    std::fill(g_sst.vram.begin(), g_sst.vram.end(), 0xa5);
+    g_model = &g_sst;
+}
+
+V::VoodooDev& sst_dev(const SstBoard& b) {
+    V::VoodooDev& d = g_voodoo;
+    d = V::VoodooDev{};
+    d.chip = b.chip == emu::Card::kCvg ? V::Chip::kCvg : V::Chip::kSst1, d.base.name = b.name, d.rev = 2;
+    d.mmio = reinterpret_cast<uintptr_t>(g_sst.view.data()) - fb::kSstLfb; // the LFB is the model's view of the screen
+    return d;
+}
+
+void test_sst_pll() {
+    uint32_t worst = 0;
+    for (uint32_t khz = 16000; khz <= 135000; khz += 125) {
+        uint32_t m, n, p;
+        const int32_t got = V::sst_calc_pll(khz, m, n, p);
+        const double f = 14318.18 * (m + 2) / (n + 2) / (1 << p); // sstfb, the ICS5342 and ATT20C409 data sheets
+        const uint32_t err = static_cast<uint32_t>(std::fabs(f - khz) * 1000 / khz);
+        worst = std::max(worst, err);
+        if (!check(got > 0 && m < 128 && n < 32 && p < 4 && khz * (1u << p) <= 260000 && err <= 5 && std::fabs(f - got) < 3, "Voodoo pll %u kHz: m %u n %u p %u is %g kHz", khz, m, n, p, f))
+            return;
+    }
+    printf("Voodoo pixel clocks within %u per mille\n", worst);
+}
+
+// Memory, TMUs and DAC as the driver finds them; the mode it takes, its registers and the buffers it clears
+void test_sst_board(const SstBoard& b) {
+    g_where = b.name;
+    sst_power_on(b);
+    V::VoodooDev& d = sst_dev(b);
+    fb::FbDev* dv = V::sst_open(d);
+    if (!b.width) {
+        check(!dv && !g_sst.shown(), "%s: taken without a usable configuration", b.name);
+        return;
+    }
+    if (!check(dv, "%s: not opened", b.name)) return;
+    const uint32_t want_dac = b.dac == emu::SstCard::kIcs ? 1 : b.dac == emu::SstCard::kAtt ? 2 : 3;
+    check(static_cast<uint32_t>(d.sst.dac) == want_dac && d.sst.fb_size == g_sst.fb_size && d.tmus == b.tmus && d.sst.tmu_size[0] == g_sst.tmu_size[0] &&
+              (b.tmus < 2 || d.sst.tmu_size[1] == g_sst.tmu_size[1]),
+          "%s: DAC %u, %u KiB, %u TMUs of %u and %u KiB", b.name, static_cast<uint32_t>(d.sst.dac), d.sst.fb_size >> 10, d.tmus, d.sst.tmu_size[0] >> 10,
+          d.sst.tmu_size[1] >> 10);
+    const fb::modes::ModeTiming m = d.sst.mode;
+    if (!check(dv->width == b.width && m.hdisplay == b.width && dv->pitch == 2048 && dv->bpp == 16, "%s: mode %ux%u pitch %u", b.name, dv->width, dv->height, dv->pitch)) return;
+    const uint32_t tiles = (b.width + 63) / 64 * 2, offset = tiles * ((m.vdisplay + 31) / 32) / 2;
+    check(g_sst.tiles_x() == tiles && (g_sst.reg(0x218) >> 11 & 0x1ff) == offset && (g_sst.reg(0x20c) & 0xfff) == m.hdisplay - 1u &&
+              (g_sst.reg(0x20c) >> 16 & 0xfff) == m.vdisplay,
+          "%s: %u tiles, buffer offset %u, dimensions %x", b.name, g_sst.tiles_x(), g_sst.reg(0x218) >> 11 & 0x1ff, g_sst.reg(0x20c));
+    const uint32_t hs = m.hsync_end - m.hsync_start, vs = m.vsync_end - m.vsync_start;
+    check(g_sst.reg(0x220) == ((m.htotal - hs - 1u) << 16 | (hs - 1u)) && g_sst.reg(0x224) == ((m.vtotal - vs) << 16 | vs) &&
+              g_sst.reg(0x208) == ((m.vtotal - m.vsync_end) << 16 | (m.htotal - m.hsync_end - 2u)),
+          "%s: sync %x %x, back porch %x", b.name, g_sst.reg(0x220), g_sst.reg(0x224), g_sst.reg(0x208));
+    const uint32_t vk = g_sst.video_khz, gk = g_sst.gfx_khz, want_gfx = b.chip == emu::Card::kCvg ? d.sst.grxclk * 1000 : 50000;
+    check(std::abs(static_cast<int32_t>(vk - m.clock)) * 200 <= static_cast<int32_t>(m.clock) && std::abs(static_cast<int32_t>(gk - want_gfx)) * 200 <= static_cast<int32_t>(want_gfx) &&
+              d.sst.grxclk >= 50,
+          "%s: pixel clock %u kHz of %u, graphics clock %u kHz of %u", b.name, vk, m.clock, gk, want_gfx);
+    const bool bpp16 = b.dac == emu::SstCard::kIcs ? g_sst.ics_cmd == 0x50 : (g_sst.cr0 & 0xf0) == 0x30 && !(g_sst.cr0 & 9);
+    check(bpp16 && g_sst.shown() && d.sst.relay, "%s: DAC 16 bpp %d, relay %d", b.name, bpp16, g_sst.shown());
+    check(g_sst.gamma[32] == 0xffffff && g_sst.gamma[16] == 0x808080, "%s: gamma %x %x", b.name, g_sst.gamma[16], g_sst.gamma[32]);
+
+    // all three buffers of the mode cleared
+    uint32_t dirty = 0;
+    for (uint32_t buf = 0; buf < 3; ++buf)
+        for (uint32_t y = 0; y < m.vdisplay; ++y)
+            for (uint32_t x = 0; x < m.hdisplay; ++x) dirty += g_sst.mem_get(g_sst.phys(buf, x, y)) != 0;
+    check(!dirty, "%s: %u pixels of the buffers not cleared", b.name, dirty);
+
+    // the screen through the LFB: CPU rows of 2048 bytes land in the front buffer's tiles
+    g_sst.viewing = true, g_sst.view_out();
+    volatile uint16_t* px = reinterpret_cast<volatile uint16_t*>(dv->pixels);
+    for (uint32_t y = 0; y < m.vdisplay; y += 7)
+        for (uint32_t x = 0; x < m.hdisplay; x += 3) px[y * 1024 + x] = static_cast<uint16_t>(x * 31 + y);
+    g_sst.view_in();
+    uint32_t wrong = 0;
+    for (uint32_t y = 0; y < m.vdisplay; y += 7)
+        for (uint32_t x = 0; x < m.hdisplay; x += 3) wrong += g_sst.pixel(0, x, y) != static_cast<uint16_t>(x * 31 + y);
+    check(!wrong, "%s: %u pixels written through the LFB are wrong", b.name, wrong);
+    g_sst.viewing = false;
+
+    // the modes the memory and the chip carry
+    gpu::Vec<abi::DrmModeInfo> modes;
+    dv->hw_get_modes(dv, modes);
+    uint32_t largest = 0, preferred = 0;
+    for (const abi::DrmModeInfo& o : modes) largest = std::max(largest, o.width), preferred += (o.flags & abi::kDrmModeFlagPreferred) != 0;
+    check(largest == b.width && preferred == 1 && !dv->hw_set_mode(dv, 1024, 768, 16) && !dv->hw_set_mode(dv, 640, 480, 32), "%s: largest mode %u, %u preferred", b.name,
+          largest, preferred);
+    fb::modes::ModeTiming il;
+    check(fb::modes::mode_dmt(640, 480, 60, false, il) && (il.flags |= fb::modes::kModeInterlace, !V::sst_mode_fits(&d, il)), "%s: interlaced mode taken", b.name);
+    if (b.width > 640) check(dv->hw_set_mode(dv, 640, 480, 16) && d.sst.mode.hdisplay == 640 && g_sst.tiles_x() == 20 && g_sst.shown(), "%s: 640x480 after %u", b.name, b.width);
+
+    // gpu-srv ends: the monitor back to the VGA card
+    dv->hw_stop(dv);
+    check(!g_sst.shown() && !d.sst.relay, "%s: relay still on the Voodoo", b.name);
+    printf("%s: %u KiB, %u TMUs, %ux%u at %u kHz, graphics clock %u MHz, %lu triangles\n", b.name, d.sst.fb_size >> 10, d.tmus, b.width, m.vdisplay, m.clock, d.sst.grxclk,
+           static_cast<unsigned long>(g_sst.triangles));
+}
+
+void test_sst() {
+    test_sst_pll();
+    static const SstBoard kBoards[] = {
+        {"Voodoo Graphics ICS5342 2 MiB, 1 TMU", emu::Card::kSst1, emu::SstCard::kIcs, 2, 1, {1, 0}, 640},
+        {"Voodoo Graphics ATT20C409 4 MiB, 2 TMUs", emu::Card::kSst1, emu::SstCard::kAtt, 4, 2, {2, 4}, 800},
+        {"Voodoo Graphics 1 MiB", emu::Card::kSst1, emu::SstCard::kIcs, 1, 1, {2, 0}, 0},
+        {"Voodoo Graphics without DAC", emu::Card::kSst1, emu::SstCard::kNoDac, 4, 1, {2, 0}, 0},
+        {"Voodoo2 TVP3409 4 MiB, 2 TMUs", emu::Card::kCvg, emu::SstCard::kTi, 4, 2, {4, 4}, 800},
+        {"Voodoo2 ICS5342 2 MiB, 1 TMU", emu::Card::kCvg, emu::SstCard::kIcs, 2, 1, {2, 0}, 640},
+    };
+    for (const SstBoard& b : kBoards) test_sst_board(b);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
+    test_sst();
     test_pll(), test_edid(), test_notes();
     for (int i = 0; i < kCards; ++i) {
         const auto k = static_cast<CardKind>(i);

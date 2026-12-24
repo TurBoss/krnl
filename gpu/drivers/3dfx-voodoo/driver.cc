@@ -1,4 +1,4 @@
-// 3dfx Voodoo Banshee, Voodoo3 and VSA-100 driver: probe, command FIFO, fences and engine reset
+// 3dfx Voodoo driver: probe, command FIFO, fences and engine reset
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 //
@@ -258,9 +258,10 @@ namespace fb {
 using namespace voodoo;
 
 FbDev* probe_3dfx_voodoo_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
+    if (pinfo.device == abi::kPciDev3dfxVoodoo1 || pinfo.device == abi::kPciDev3dfxVoodoo2) return sst_probe(ring, pinfo);
     // BAR0 registers, BAR1 the linear frame buffer, BAR2 I/O space with the VGA registers
     if (!abi::pci_bar_va(pinfo, 0) || !abi::pci_bar_va(pinfo, 1)) return nullptr;
-    if (pinfo.device == abi::kPciDev3dfxVoodoo2 || pinfo.func != 0) return nullptr; // VSA-100: only the first chip
+    if (pinfo.func != 0) return nullptr; // VSA-100: only the first chip
     VoodooDev& d = g_voodoo;
     d = VoodooDev{};
     d.ring = &ring, d.mmio = abi::pci_bar_va(pinfo, 0), d.device = pinfo.device, d.rev = pinfo.rev;

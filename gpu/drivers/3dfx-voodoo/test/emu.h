@@ -24,7 +24,7 @@
 namespace emu {
 
 struct Card {
-    enum Chip { kBanshee, kVoodoo3, kVsa100 } chip = kBanshee;
+    enum Chip { kBanshee, kVoodoo3, kVsa100, kSst1, kCvg } chip = kBanshee;
     uint32_t tmus = 1;
     std::vector<uint8_t> vram;
     std::function<void(const std::string&)> error;
@@ -41,6 +41,8 @@ struct Card {
     uint64_t triangles = 0, pixels = 0, fills = 0, blits = 0, fastfills = 0, bumps = 0, flushes = 0, tiled_px = 0;
     uint32_t vid_cfg = 0, vid_start = 0, vid_stride = 0; // vidProcCfg, vidDesktopStartAddr, vidDesktopOverlayStride
 
+    virtual ~Card() = default;
+
     // combineMode of the VSA-100 as a Glide program may leave it: the extended combine on
     void reset() {
         for (auto& r : r3d) r[0x82] = 1u << 31;
@@ -53,7 +55,7 @@ struct Card {
     bool vsa() const { return chip == kVsa100; }
 
     // --- registers of BAR0 ---
-    uint32_t read(uint32_t off) {
+    virtual uint32_t read(uint32_t off) {
         if (off == 0x000) return 0x3f; // idle, the FIFO free
         if (off == 0x010) return misc0;
         if (off == 0x014) return misc1;
@@ -72,7 +74,7 @@ struct Card {
         }
         return 0;
     }
-    void write(uint32_t off, uint32_t v) {
+    virtual void write(uint32_t off, uint32_t v) {
         if (off == 0x010) return (void)(misc0 = v);
         if (off == 0x014) return (void)(misc1 = v);
         if (off == 0x05c) return (void)(vid_cfg = v);
@@ -267,18 +269,18 @@ struct Card {
     }
 
     // --- 3D: fastfillCMD ---
-    uint32_t color_cpp() const { return vsa() && (r3d[0][0x78] & 3) == 2 ? 4 : 2; }
-    void target_check() {
+    virtual uint32_t color_cpp() const { return vsa() && (r3d[0][0x78] & 3) == 2 ? 4 : 2; }
+    virtual void target_check() {
         buffer_check(0x7b, "colour buffer");
         if (vsa() && (F(0x78) & ~(3u | 0x1e0000u))) fail("renderMode %x", F(0x78));
         if (vsa() && (F(0x80) || F(0x81))) fail("secondary clip rectangle %x %x", F(0x80), F(0x81));
     }
-    void combine_check() {
+    virtual void combine_check() {
         if (!vsa()) return;
         for (uint32_t c = 0; c <= tmus; ++c)
             if (r3d[c][0x82]) fail("combineMode %x of chip %u", r3d[c][0x82], c);
     }
-    uint32_t channel_masks() const { return vsa() ? r3d[0][0x78] >> 17 & 15 : 15; }
+    virtual uint32_t channel_masks() const { return vsa() ? r3d[0][0x78] >> 17 & 15 : 15; }
     void fastfill() {
         ++fastfills, target_check();
         const uint32_t fbz = F(0x44);
@@ -291,12 +293,29 @@ struct Card {
             for (uint32_t x = x0; x < x1; ++x) put_color(x, y, v, cpp);
     }
     void put_color(uint32_t x, uint32_t y, uint32_t v, uint32_t cpp) {
-        const uint64_t at = buffer_at(0x7b, x, y, cpp, "colour buffer");
         // the channel write enables of renderMode, assumed to work at 16 bpp too (Glide sets them alike)
         const uint32_t m = channel_masks();
         const uint32_t keep = cpp == 4 ? (m & 1 ? 0 : 0xff0000u) | (m & 2 ? 0 : 0xff00u) | (m & 4 ? 0 : 0xffu) | (m & 8 ? 0 : 0xff000000u)
                                        : (m & 1 ? 0 : 0xf800u) | (m & 2 ? 0 : 0x07e0u) | (m & 4 ? 0 : 0x001fu);
-        store(at, (v & ~keep) | (load(at, cpp) & keep), cpp);
+        color_set(x, y, keep ? (v & ~keep) | (color_get(x, y, cpp) & keep) : v, cpp);
+    }
+    // The buffers the pixel pipeline draws to: colBufferAddr and auxBufferAddr here, the fixed buffers on SST-1 and CVG
+    virtual uint32_t color_get(uint32_t x, uint32_t y, uint32_t cpp) { return load(buffer_at(0x7b, x, y, cpp, "colour buffer"), cpp); }
+    virtual void color_set(uint32_t x, uint32_t y, uint32_t v, uint32_t cpp) { store(buffer_at(0x7b, x, y, cpp, "colour buffer"), v, cpp); }
+    virtual uint32_t aux_get(uint32_t x, uint32_t y, uint32_t cpp) {
+        buffer_check(0x7d, "aux buffer");
+        return load(buffer_at(0x7d, x, y, cpp, "aux buffer"), cpp);
+    }
+    virtual void aux_set(uint32_t x, uint32_t y, uint32_t v, uint32_t cpp) { store(buffer_at(0x7d, x, y, cpp, "aux buffer"), v, cpp); }
+    // fbzMode bits the driver never sets on this chip
+    virtual uint32_t fbz_rejected() const {
+        return 1u << 3 | 1u << 8 | 1u << 11 | 3u << 14 | 1u << 16 | 1u << 17 | 1u << 18 | 1u << 19 | 1u << 20 | 0xffe00000u | 1u << 1 | 1u << 13;
+    }
+    // The colour as the buffer stores it: truncated without dither
+    virtual uint32_t to_buffer(int x, int y, const Color& c, uint32_t cpp) {
+        (void)x, (void)y;
+        auto q = [](double v, int m) { return static_cast<uint32_t>(std::floor(v * 255 + 0.5)) >> (8 - m); };
+        return cpp == 4 ? q(c.c[3], 8) << 24 | q(c.c[0], 8) << 16 | q(c.c[1], 8) << 8 | q(c.c[2], 8) : q(c.c[0], 5) << 11 | q(c.c[1], 6) << 5 | q(c.c[2], 5);
     }
 
     // --- triangles ---
@@ -414,10 +433,29 @@ struct Card {
         else for (uint32_t i = 9; i <= l; ++i) off -= static_cast<int64_t>(texels(i));
         if (fmt == 15 && !vsa()) fail("ARGB8888 textures on this chip");
         if (big && !vsa()) fail("tBig on this chip");
+        const uint32_t px = texel_raw(t, l, off, static_cast<uint32_t>(x), static_cast<uint32_t>(y), w, cpp);
+        auto f = [px](int shift, int bits) { return (px >> shift & ((1u << bits) - 1)) / static_cast<double>((1u << bits) - 1); };
+        switch (fmt) {
+        case 0: return {{f(5, 3), f(2, 3), f(0, 2), 1}};
+        case 2: return {{1, 1, 1, f(0, 8)}};
+        case 10: return {{f(11, 5), f(5, 6), f(0, 5), 1}};
+        case 11: return {{f(10, 5), f(5, 5), f(0, 5), f(15, 1)}};
+        case 12: return {{f(8, 4), f(4, 4), f(0, 4), f(12, 4)}};
+        case 3: return {{f(0, 8), f(0, 8), f(0, 8), 1}};
+        case 4: return {{f(0, 4), f(0, 4), f(0, 4), f(4, 4)}};
+        case 13: return {{f(0, 8), f(0, 8), f(0, 8), f(8, 8)}};
+        case 15: return unpack(px);
+        default: return fail("texture format %u", fmt), Color{};
+        }
+    }
+    // The texel of a level whose side is 2^l and which starts off texels after the 256x256 one
+    virtual uint32_t texel_raw(uint32_t t, uint32_t l, int64_t off, uint32_t x, uint32_t y, uint32_t w, uint32_t cpp) {
+        (void)l;
+        const uint32_t* R = r3d[1 + t];
         if (R[0xc3] & 1) fail("texture in tiles: the spec leaves the packing of its levels open");
         const uint64_t base = (R[0xc3] & 0xfffff0) | (vsa() && (R[0xc3] & 2) ? 0x1000000u : 0u);
         const int64_t at = static_cast<int64_t>(base) + (off + int64_t{y} * w + x) * cpp;
-        if (at < 0 || !inside(static_cast<uint64_t>(at), cpp)) return fail("texel at %x outside of the memory", static_cast<uint32_t>(at)), Color{};
+        if (at < 0 || !inside(static_cast<uint64_t>(at), cpp)) return fail("texel at %x outside of the memory", static_cast<uint32_t>(at)), 0;
         uint32_t px = 0;
         for (uint32_t i = 0; i < cpp; ++i) { // through the texel cache: what it holds stays until a flush
             const uint32_t a = static_cast<uint32_t>(at) + i;
@@ -426,16 +464,7 @@ struct Card {
             else if (it->second != vram[a]) fail("texel cache of TMU %u holds old data at %x", t, a), it->second = vram[a]; // once
             px |= uint32_t{it->second} << 8 * i;
         }
-        auto f = [px](int shift, int bits) { return (px >> shift & ((1u << bits) - 1)) / static_cast<double>((1u << bits) - 1); };
-        switch (fmt) {
-        case 0: return {{f(5, 3), f(2, 3), f(0, 2), 1}};
-        case 2: return {{1, 1, 1, f(0, 8)}};
-        case 10: return {{f(11, 5), f(5, 6), f(0, 5), 1}};
-        case 11: return {{f(10, 5), f(5, 5), f(0, 5), f(15, 1)}};
-        case 12: return {{f(8, 4), f(4, 4), f(0, 4), f(12, 4)}};
-        case 15: return unpack(px);
-        default: return fail("texture format %u", fmt), Color{};
-        }
+        return px;
     }
     // A level sampled at (s, v) in texels of the largest level, the narrow side in its own texels
     Color filtered(uint32_t t, uint32_t level, double s, double v, bool lin) {
@@ -558,8 +587,7 @@ struct Card {
     void shade(int x, int y, const double* wt, double z, double wb, const Color& iter, const Color& tex) {
         (void)wt;
         const uint32_t cp = F(0x41), fbz = F(0x44), am = F(0x43), fm = F(0x42);
-        if (fbz & (1u << 3 | 1u << 8 | 1u << 11 | 3u << 14 | 1u << 16 | 1u << 17 | 1u << 18 | 1u << 19 | 1u << 20 | 0xffe00000u | 1u << 1 | 1u << 13))
-            fail("fbzMode %x", fbz);
+        if (fbz & fbz_rejected()) fail("fbzMode %x", fbz);
         if (cp & (1u << 7 | 1u << 26 | 3u << 28)) fail("fbzColorPath %x", cp);
         if (fbz & 4) {
             if (!(fbz & 1u << 12)) fail("stipple rotate mode");
@@ -584,9 +612,7 @@ struct Card {
         const bool depth = fbz & 16, z24 = cpp == 4, stencil = vsa() && (F(0x79) & 1u << 24);
         if (depth || stencil) {
             if (stencil && (!z24 || !depth)) fail("stencil without the aux buffer");
-            buffer_check(0x7d, "aux buffer");
-            const uint64_t at = buffer_at(0x7d, static_cast<uint32_t>(x), static_cast<uint32_t>(y), cpp, "aux buffer");
-            const uint32_t old = load(at, cpp), max = z24 ? 0xffffff : 0xffff, oz = old & max, os = z24 ? old >> 24 : 0;
+            const uint32_t old = aux_get(static_cast<uint32_t>(x), static_cast<uint32_t>(y), cpp), max = z24 ? 0xffffff : 0xffff, oz = old & max, os = z24 ? old >> 24 : 0;
             const double zc = std::clamp(z, 0.0, static_cast<double>(max));
             const auto nz = static_cast<uint32_t>(zc);
             const uint32_t sm = F(0x79), so = F(0x7a), ref = sm & 255, mask = sm >> 8 & 255, wm = sm >> 16 & 255;
@@ -595,13 +621,12 @@ struct Card {
             if (stencil) s = stencil_op(!sp ? so : !zp ? so >> 4 : so >> 8, os, ref), s = (s & wm) | (os & ~wm);
             else if (z24) s = (ref & wm) | (os & ~wm); // off, the stencil unit replaces under the write mask (Glide h3defs.h)
             const uint32_t nv = sp && zp && (fbz & 1u << 10) ? nz : oz;
-            if (nv != oz || s != os) store(at, z24 ? nv | s << 24 : nv, cpp);
+            if (nv != oz || s != os) aux_set(static_cast<uint32_t>(x), static_cast<uint32_t>(y), z24 ? nv | s << 24 : nv, cpp);
             if (!sp || !zp) return;
         }
 
         if (!(fbz & 1u << 9)) return;
-        const uint64_t cat = buffer_at(0x7b, static_cast<uint32_t>(x), static_cast<uint32_t>(y), cpp, "colour buffer");
-        const uint32_t dv = load(cat, cpp);
+        const uint32_t dv = color_get(static_cast<uint32_t>(x), static_cast<uint32_t>(y), cpp);
         const Color d = cpp == 4 ? unpack(dv) : Color{{(dv >> 11) / 31.0, (dv >> 5 & 63) / 63.0, (dv & 31) / 31.0, 1}};
         if (am & 16) {
             const Color s = c;
@@ -613,10 +638,7 @@ struct Card {
                 c.c[k] = sat(eq == 0 ? p + q : eq == 2 ? p - q : eq == 3 ? q - p : (fail("blend equation %u", eq), 0.0));
             }
         }
-        // the colour is truncated to the buffer without dither
-        auto q = [](double v, int m) { return static_cast<uint32_t>(std::floor(v * 255 + 0.5)) >> (8 - m); };
-        const uint32_t v = cpp == 4 ? q(c.c[3], 8) << 24 | q(c.c[0], 8) << 16 | q(c.c[1], 8) << 8 | q(c.c[2], 8) : q(c.c[0], 5) << 11 | q(c.c[1], 6) << 5 | q(c.c[2], 5);
-        ++pixels, put_color(static_cast<uint32_t>(x), static_cast<uint32_t>(y), v, cpp);
+        ++pixels, put_color(static_cast<uint32_t>(x), static_cast<uint32_t>(y), to_buffer(x, y, c, cpp), cpp);
     }
 };
 

@@ -1,4 +1,4 @@
-// Internal state of the 3dfx Voodoo Banshee, Voodoo3 and VSA-100 driver
+// Internal state of the 3dfx Voodoo driver: Voodoo Graphics, Voodoo2, Banshee, Voodoo3 and VSA-100
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -13,11 +13,34 @@
 #include "drivers/fb_drv.h"
 #include "drivers/3dfx-voodoo/mmio.h"
 #include "drivers/3dfx-voodoo/regs.h"
+#include "drivers/3dfx-voodoo/sst_regs.h"
 #include "drivers/3dfx-voodoo/state.h"
 
 namespace fb::voodoo {
 
-enum class Chip : uint8_t { kBanshee, kVoodoo3, kVsa100 };
+enum class Chip : uint8_t { kBanshee, kVoodoo3, kVsa100, kSst1, kCvg };
+
+enum class SstDac : uint8_t { kNone, kIcs5342, kAtt20c409, kTvp3409 };
+inline constexpr uint32_t kSstGammaSize = 33; // entry 32 ends the interpolation of the top values
+
+// Voodoo Graphics and Voodoo2: the chip set up by the driver, three fixed buffers of the mode in frame buffer memory
+struct SstState {
+    uint32_t bdf = 0;
+    SstDac dac = SstDac::kNone;
+    uint32_t grxclk = 0;   // MHz
+    uint32_t fbiinit6 = 0; // write only, shadowed
+    uint32_t tmuinit0[2] = {}, tmuinit1[2] = {};
+    uint32_t tmu_config = 0;
+    uint32_t tmu_size[2] = {}; // bytes of texture memory per TMU
+    uint32_t fb_size = 0;      // bytes of frame buffer memory
+    modes::ModeTiming mode;    // hdisplay 0: none
+    uint32_t mem_offset = 0;   // 4 KiB pages per buffer (fbiInit2 video buffer offset)
+    uint32_t tiles = 0;        // 32x32 tiles in x, even
+    uint32_t front = 0;        // physical colour buffer in the front role
+    uint32_t lfbmode = ~0u;    // last lfbMode written, ~0 unknown
+    uint32_t gamma[kSstGammaSize] = {};
+    bool relay = false; // the Voodoo drives the monitor, not the VGA card passed through
+};
 
 // A run of the ring the engine executes after one bump
 struct Batch {
@@ -82,11 +105,15 @@ struct VoodooDev {
     uint32_t vidproc = 0;
     bool doubled = false; // 2X mode: horizontal timings halved
     bool shown_tiled = false;
+
+    SstState sst;
 };
 
 inline VoodooDev* dev_of(FbDev* b) { return reinterpret_cast<VoodooDev*>(b); }
 inline const VoodooDev* dev_of(const FbDev* b) { return reinterpret_cast<const VoodooDev*>(b); }
 inline bool is_vsa(const VoodooDev* d) { return d->chip == Chip::kVsa100; }
+inline bool is_sst(const VoodooDev* d) { return d->chip == Chip::kSst1 || d->chip == Chip::kCvg; }
+inline bool is_cvg(const VoodooDev* d) { return d->chip == Chip::kCvg; }
 
 // A pixel through the aperture, in accesses of its size
 inline void px_io(volatile uint8_t* px, uint8_t* mem, uint32_t cpp, bool write) {
@@ -153,6 +180,22 @@ bool vd_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint3
 bool vd_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible);
 void read_edid(VoodooDev* d);
 extern const i2c::BitBangOps kDdcOps;
+
+// sst_init.cc: Voodoo Graphics and Voodoo2 chip setup
+bool sst_init(VoodooDev* d);
+bool sst_idle(VoodooDev* d);
+bool sst_mode_fits(const VoodooDev* d, const modes::ModeTiming& m);
+bool sst_apply_mode(VoodooDev* d, const modes::ModeTiming* m);
+void sst_relay(VoodooDev* d, bool voodoo);
+void sst_shutdown(VoodooDev* d);
+uint32_t sst_tiles(uint32_t width);
+uint32_t sst_mem_offset(uint32_t width, uint32_t height);
+int32_t sst_calc_pll(uint32_t khz, uint32_t& m, uint32_t& n, uint32_t& p);
+void sst_lfb_mode(VoodooDev* d, uint32_t mode);
+
+// sst_display.cc
+FbDev* sst_probe(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+FbDev* sst_open(VoodooDev& d);
 
 // voodoo_2d.cc
 bool vd_fill_area(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel);

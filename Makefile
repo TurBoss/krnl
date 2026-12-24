@@ -3036,6 +3036,8 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_3dfx_voodoo_2d.o \
 	$(USER_DIR)/fb_3dfx_voodoo_3d.o \
 	$(USER_DIR)/fb_3dfx_voodoo_tiles.o \
+	$(USER_DIR)/fb_3dfx_sst_init.o \
+	$(USER_DIR)/fb_3dfx_sst_display.o \
 	$(USER_DIR)/fb_s3_savage.o \
 	$(USER_DIR)/fb_s3_savage_savage_display.o \
 	$(USER_DIR)/fb_s3_savage_savage_2d.o \
