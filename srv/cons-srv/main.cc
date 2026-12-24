@@ -972,7 +972,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     for (;;) {
         drain_klog();
         // Leave HID events for the graphical terminal when nobody is reading the console.
-        if (!uarts[0].parked.empty() || input_polled(uarts[0]) || uarts[0].fg_pid != 0) drain_keyboard();
+        const bool kbd_wanted = keys && (!uarts[0].parked.empty() || input_polled(uarts[0]) || uarts[0].fg_pid != 0);
+        if (kbd_wanted) drain_keyboard();
         // Poll UART RX on all present ports even while no task is reading so Ctrl-C
         // terminates the running foreground process immediately and secondary ports don't overrun.
         bool parked = false;
@@ -994,9 +995,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             recv.aux[0] = uarts[0].dev->irq;
         }
         if (kcons_fd >= 0) recv.op_flags |= abi::kIpcRecvWakeKlog;
-        if (keys || (parked && rx_wait_ms)) {
+        if (kbd_wanted || (parked && rx_wait_ms)) {
             recv.op_flags |= abi::kIpcRecvTimeout;
-            recv.aux[1] = keys ? kRxPollMs : rx_wait_ms;
+            recv.aux[1] = kbd_wanted ? kRxPollMs : rx_wait_ms;
         }
         r = usr::ipc_recv(ring, recv);
         // Kernel lines logged before this request was sent print before its text.

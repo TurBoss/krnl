@@ -156,6 +156,9 @@ A wrong voltage can damage a K8 or K10, so there are two checks:
 ## Tests
 
 - `tasktest` in the boot test: the quietest CPU may wake up 50 times a second at most. A tick would wake it 100 times.
+  A service that polls with a short timeout breaks it now and then, depending on which CPU takes the alarm: until
+  2026-12-24 cons-srv read `/dev/kbd` every 10 ms on any machine with a screen and rivr's `poll()` slept in 10 ms
+  steps, which woke sshd 100 times a second. With both fixed the quietest CPU wakes once a second in QEMU.
 - `tasktest`: a lazy timeout ends while a CPU has work.
 - `scripts/test-acpi.cc`: which idle states are taken on different CPUs.
 - `scripts/test-cpu-speed.cc`, a part of it: registers and PCC against a modelled platform, the K8 steps against a CPU model that checks
