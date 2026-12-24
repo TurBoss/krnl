@@ -44,6 +44,8 @@ struct Device {
     std::vector<uint8_t> vram;
     std::vector<uint32_t> fifo;
     std::function<void(const std::string&)> error = [](const std::string&) {};
+    std::function<bool(uint32_t, uint32_t&)> ext_read;   // registers of an attached SVGA3D model
+    std::function<bool(uint32_t, uint32_t)> ext_write;
 
     uint32_t index = 0, id = kMagic, enable = 0, config_done = 0, width = 640, height = 480, bpp = 32, pitchlock = 0;
     uint32_t palette[768]{};
@@ -120,6 +122,7 @@ struct Device {
         case 32: return pitchlock;
         default:
             if (r >= 1024 && r < 1024 + 768) return palette[r - 1024];
+            if (uint32_t v = 0; ext_read && ext_read(r, v)) return v;
             fail("read of register", r);
             return 0;
         }
@@ -152,6 +155,7 @@ struct Device {
                 palette[r - 1024] = v;
                 return;
             }
+            if (ext_write && ext_write(r, v)) return;
             fail("write of register", r);
         }
     }

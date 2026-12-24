@@ -70,26 +70,51 @@ change). Position through the `SVGA_FIFO_CURSOR_*` registers with `SVGA_FIFO_CAP
   (8-bit emulation, alpha cursor, extended FIFO with fences, reservations and cursor bypass 3, a slow host) and an old
   one (depth 15, packed 24 bpp, padded pitch, a minimal FIFO). Random fills, copies and CPU writes are compared with a
   reference image; FIFO wrap-around, commands larger than the ring, palettes, both cursor forms and fences are checked.
+  A fourth device adds SVGA3D (see below).
 - **QEMU:** `-vga vmware` (2D only). The selftest's `fb_gfx` line reports `drv=vmware-svga` and ` svga_caps= fifo_caps=
   rects=` (rect commands sent).
 
 ## Not verified on a VMware host
 
 Everything beyond QEMU's subset: 8-bit emulation, pitch lock, the extended FIFO, reservations, fences, cursor bypass 3,
-the alpha cursor.
+the alpha cursor, and all of SVGA3D.
 
-## SVGA3D plan
+## SVGA3D
 
-QEMU has no SVGA3D; this part rests on the host model until a VMware host is at hand.
+QEMU has no SVGA3D: this part runs against the host model (`test/emu3d.h`) only, until a VMware host is at hand.
+`svga3d_regs.h` holds the numbers with their header lines; `gb.cc` the code.
 
-1. Device capabilities through `SVGA_REG_DEV_CAP` (`svga3d_devcaps.h`), command buffers (`SVGA_CAP_COMMAND_BUFFERS`,
-   `SVGACBHeader` in DMA memory, `SVGA_REG_COMMAND_HIGH/LOW`), the device context for `SVGA_DC_CMD_*`.
-2. Guest-backed objects: object tables (`SVGA_3D_CMD_SET_OTABLE_BASE64`), MOBs with page tables of depth 0 to 2
-   (`DEFINE_GB_MOB64`), GB surfaces (`DEFINE_GB_SURFACE_V4`, `BIND_GB_SURFACE`) placed in gpu-srv memory so that BOs
-   are the device's surfaces without copies.
-3. Screen targets (`DEFINE_GB_SCREENTARGET`, `BIND_GB_SCREENTARGET`, `UPDATE_GB_SCREENTARGET`) for the display, page
+Done, host-tested, not verified on VMware:
+
+- **Probe:** a DX context needs `SVGA_CAP_GBOBJECTS`, `COMMAND_BUFFERS`, `DX`, `CAP2_REGISTER` and the `DXCONTEXT` devcap
+  (vmwgfx_drv.c:1086). The driver reads `SVGA_REG_CAP2` and all devcaps through `SVGA_REG_DEV_CAP` at probe;
+  `hw_status` then shows ` cap2= dx=1 dx3d=` (objects set up). Nothing else happens before a first user calls `gb_init`.
+- **Command buffers:** a 64-byte `SVGACBHeader` in front of the commands in contiguous memory, started with
+  `SVGA_REG_COMMAND_HIGH` then `COMMAND_LOW` (address | queue). Queue 0 is started with `SVGA_DC_CMD_START_STOP_CONTEXT`
+  on the device queue (0x3f). The driver waits for the status of each buffer; `QUEUE_FULL` is sent again. DX commands go
+  in buffers with `SVGA_CB_FLAG_DX_CONTEXT` and the context id, all others without.
+- **Object tables:** the six tables up to the DX contexts, sized as vmwgfx_drv.h:62-71 and bounded by the
+  `MAX_SURFACE_IDS` and `MAX_CONTEXT_IDS` devcaps (one MOB per other object), each in pages anywhere with its page table.
+- **MOBs:** pages anywhere, PT64 tables of 512 page numbers: depth 0 for one page, 1 up to 512 pages, 2 up to 1 GiB.
+  The device keeps MOB records in the MOB table.
+- **Surfaces:** `DEFINE_GB_SURFACE_V2` with one level and layer, bound to a MOB with rows of `w * bytes per pixel`;
+  `UPDATE_GB_IMAGE` for a box written by the CPU, `READBACK_GB_IMAGE` before the CPU reads.
+- **DX context:** defined, bound to an 8 KiB MOB, a render target view table that grows by doubling (read back,
+  copied, set again with its valid size, as vmwgfx_cotable.c:270-300), views of 2D surfaces, `DX_CLEAR_RENDERTARGET_VIEW`.
+- **Teardown:** views, surfaces, the context, its tables, the object tables and queue 0, in that order.
+
+The host test checks every command against the model, which walks the page tables through separately mapped pages
+(reversed and between inaccessible pages), keeps MOB records and the view table in guest memory, refuses commands in the
+wrong buffer or order, answers every seventh submission with `QUEUE_FULL` and reads buffers only when the driver waits.
+
+Next:
+
+1. A ring of command buffers with fences instead of waiting for each, and `hw_fence` / `hw_fence_passed` on them.
+2. gpu-srv buffers as MOBs: `hw_sys_take` / `hw_sys_map` give page addresses for zero-copy MOB page tables; the frame
+   buffer stays in BAR 1.
+3. Screen targets (`DEFINE_GB_SCREENTARGET`, `BIND_GB_SCREENTARGET`, `UPDATE_GB_SCREENTARGET`) for the display and page
    flips through `hw_set_scanout`.
-4. A DX context (`DX_DEFINE_CONTEXT`, `DX_BIND_CONTEXT`, the cotables of `svga3d_dx.h`), views, state objects.
-5. Shaders: SM4 tokens (`svga3d_shaderdefs.h`, the DX bytecode of `DX_DEFINE_SHADER`) generated from the shared IR in
-   `gpu/core/shader`; `pipe_draw` first, fixed function through libGL's generated shaders.
-6. Host model: the same commands in `test/emu.h`, then the shared `fixed_driver.h` rig and the programmable pipe tests.
+4. The remaining view, state object and shader tables; `DX_DEFINE_SHADER` with SM4 tokens (`svga3d_shaderdefs.h`)
+   generated from the shared IR in `gpu/core/shader`; input layouts, vertex and index buffers; `pipe_draw`, then
+   `pipe_clear` and `pipe_blit`; fixed function through libGL's generated shaders.
+5. The model grows with each command; then the shared `fixed_driver.h` rig and the programmable pipe tests.

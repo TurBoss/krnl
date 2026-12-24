@@ -146,6 +146,7 @@ void hw_flush(FbDev* self) {
 void hw_status(FbDev* self, gpu::Vec<char>& out) {
     const SvgaDev& d = dev(self);
     (void)out.fmt(" svga_caps=0x%x fifo_caps=0x%x rects=%u%s", d.caps, d.fifo_caps, d.rects, d.lost ? " lost=1" : "");
+    if (d.gb.dx) (void)out.fmt(" cap2=0x%x dx=1 dx3d=%u", d.gb.cap2, d.gb.ready);
 }
 
 void hw_wait_idle(FbDev* self) { (void)sync_idle(dev(self)); }
@@ -266,6 +267,7 @@ bool init(SvgaDev& d, uint64_t vram_map, uint64_t fifo_map) {
     FbDev& b = d.base;
     b.depths = probe_depths(d);
     if (!b.depths || !fifo_init(d)) return false;
+    (void)gb_probe(d); // SVGA3D objects are set up by their first user
     b.name = "vmware-svga";
     b.hw_present = true;
     b.hw_info = "vmware-svga: SVGA II, 2D";

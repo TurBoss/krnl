@@ -1,18 +1,25 @@
 // Host test of the VMware SVGA II driver against a model of the device: id and depth negotiation, modes, the FIFO with
-// wrap-around and a slow host, fences, 2D commands against a reference image, the cursor in both forms
+// wrap-around and a slow host, fences, 2D commands against a reference image, the cursor in both forms; SVGA3D command
+// buffers, object tables, MOBs, surfaces and DX render target views
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <random>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "drivers/vmware-svga/driver.cc"
+#include "drivers/vmware-svga/gb.cc"
 #include "drivers/vmware-svga/test/emu.h"
+#include "drivers/vmware-svga/test/emu3d.h"
 
 namespace {
 
 svgaemu::Device g_dev;
+svgaemu::Gb3d g_gb;
 std::string g_where;
 uint32_t g_checks = 0, g_failed = 0;
 constexpr uint16_t kPort = 0x1070;
@@ -50,10 +57,55 @@ void port_out32(uint16_t p, uint32_t v) {
 void host_yield() {
     g_dev.run();
     g_dev.poll_cursor();
+    g_gb.poll();
 }
 uint64_t host_clock() {
     static uint64_t t = 0;
     return t += 10000; // 10 ms a call
+}
+
+// A memfd mapped in order for the CPU and page by page for the device, reversed and between inaccessible pages
+struct HostMem {
+    int fd;
+    uint8_t *cpu, *dev;
+    size_t bytes, dev_bytes;
+};
+std::map<uint32_t, HostMem> g_mem;
+uint32_t g_shm = 0;
+
+bool host_mem_alloc(uint32_t bytes, bool contiguous, DevMem& m) {
+    bytes = (bytes + 4095u) & ~4095u;
+    const uint32_t n = bytes / 4096u;
+    const int fd = memfd_create("svga", 0);
+    if (!n || fd < 0 || ftruncate(fd, bytes) != 0 || !m.bus.resize(n)) return false;
+    HostMem h{fd, static_cast<uint8_t*>(mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)), nullptr, bytes, 0};
+    if (h.cpu == MAP_FAILED) return false;
+    if (contiguous) {
+        for (uint32_t i = 0; i < n; ++i) m.bus[i] = reinterpret_cast<uintptr_t>(h.cpu) + uint64_t{i} * 4096u;
+    } else {
+        h.dev_bytes = size_t{2} * n * 4096u;
+        h.dev = static_cast<uint8_t*>(mmap(nullptr, h.dev_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        for (uint32_t i = 0; i < n; ++i) {
+            void* p = mmap(h.dev + size_t{2} * (n - 1 - i) * 4096u, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
+                           off_t{i} * 4096);
+            m.bus[i] = reinterpret_cast<uintptr_t>(p);
+        }
+    }
+    m.shm = ++g_shm, m.cpu = h.cpu, m.bytes = bytes;
+    g_mem[m.shm] = h;
+    return true;
+}
+
+void host_mem_free(DevMem& m) {
+    auto it = g_mem.find(m.shm);
+    if (it != g_mem.end()) {
+        munmap(it->second.cpu, it->second.bytes);
+        if (it->second.dev) munmap(it->second.dev, it->second.dev_bytes);
+        close(it->second.fd);
+        g_mem.erase(it);
+    }
+    m.shm = 0, m.bytes = 0, m.cpu = nullptr;
+    m.bus.clear();
 }
 } // namespace fb::svga
 
@@ -92,6 +144,10 @@ std::vector<Case> all_cases() {
 fb::FbDev* open(const Config& c) {
     g_dev.init(c);
     g_dev.error = [](const std::string& s) { check(false, "device: %s", s.c_str()); };
+    if (c.caps & (1u << 27)) { // SVGA_CAP_GBOBJECTS: the SVGA3D model answers its registers
+        g_dev.ext_read = [](uint32_t r, uint32_t& v) { return g_gb.reg_read(r, v); };
+        g_dev.ext_write = [](uint32_t r, uint32_t v) { return g_gb.reg_write(r, v); };
+    }
     abi::PciDevInfo p{};
     p.vendor = 0x15ad, p.device = 0x0405;
     p.bar[0].flags = abi::kPciBarIo, p.bar[0].addr = kPort, p.bar[0].size = 16;
@@ -241,6 +297,127 @@ void run_case(const Case& c, uint32_t ops, uint32_t seed) {
            __builtin_popcount(c.depths), g_dev.words_read, g_dev.wraps, g_dev.fills, g_dev.copies, g_dev.dropped, g_dev.syncs);
 }
 
+constexpr uint32_t kGbCaps = 1u << 24 | 1u << 27 | 1u << 28 | 1u << 31; // command buffers, GB objects, DX, CAP2 (S:419-426)
+
+Config dx_config() {
+    Config c;
+    c.name = "dx";
+    c.caps = Device::kCapRectCopy | Device::kCapCursor | Device::kCapCursorBypass2 | Device::kCapExtFifo | kGbCaps;
+    c.fifo_caps = Device::kFifoCapFence | Device::kFifoCapReserve;
+    c.mem_regs = 291;
+    return c;
+}
+
+std::string status_of(fb::FbDev* b) {
+    gpu::Vec<char> out;
+    b->hw_status(b, out);
+    return std::string(out.data(), out.size());
+}
+
+// A surface's image after a readback, row by row as the device wrote it
+bool image_is(const S::GbSurface& s, const std::vector<uint8_t>& want) {
+    return memcmp(s.mob.data.cpu, want.data(), want.size()) == 0;
+}
+
+void test_3d(uint32_t seed) {
+    std::mt19937 rng(seed);
+    g_where = "dx";
+    svgaemu::Gb3dConfig gc;
+    gc.queue_full_every = 7;
+    g_gb.init(gc);
+    g_gb.error = [](const std::string& s) { check(false, "%s", s.c_str()); };
+    fb::FbDev* b = open(dx_config());
+    check(b != nullptr, "probe");
+    if (!b) return;
+    S::SvgaDev& d = S::dev(b);
+    check(d.gb.dx && !d.gb.ready && status_of(b).find(" dx=1 dx3d=0") != std::string::npos, "DX found: %s", status_of(b).c_str());
+    check(S::gb_init(d), "set up");
+    check(g_gb.running[0] && g_gb.contexts.size() == 1 && g_gb.contexts.begin()->second.mob != svgaemu::Gb3d::kInvalid &&
+              g_gb.contexts.begin()->second.cot_bytes[0] == 4096, "queue, context and view table");
+    for (uint32_t t = 0; t < 6; ++t) check(g_gb.ot[t].depth != svgaemu::Gb3d::kInvalid, "object table %u", t);
+
+    // One page, one table page, two levels; 16-bit too
+    struct Shape { uint32_t fmt, w, h; };
+    const Shape shapes[] = {{S::kFmtB8G8R8A8Unorm, 32, 32}, {S::kFmtR8G8B8A8Unorm, 300, 200}, {S::kFmtB8G8R8X8Unorm, 1024, 600},
+                            {S::kFmtR5G6B5, 64, 48}, {S::kFmtR32Float, 17, 9}};
+    std::vector<S::GbSurface> surf(std::size(shapes));
+    for (size_t i = 0; i < surf.size(); ++i) {
+        const Shape& sh = shapes[i];
+        check(S::surface_create(d, sh.fmt, sh.w, sh.h, S::kSurfBindRenderTarget | S::kSurfBindShaderResource, surf[i]),
+              "surface %ux%u format %u", sh.w, sh.h, sh.fmt);
+        S::GbSurface& s = surf[i];
+        if (s.sid == S::kInvalidId) continue;
+        const size_t bytes = size_t{s.w} * s.h * s.cpp;
+        std::vector<uint8_t> want(bytes);
+        for (uint8_t& v : want) v = static_cast<uint8_t>(rng());
+        memcpy(s.mob.data.cpu, want.data(), bytes);
+        check(S::surface_update(d, s, 0, 0, s.w, s.h), "update");
+        memset(s.mob.data.cpu, 0, bytes);
+        check(S::surface_readback(d, s) && image_is(s, want), "round trip of %ux%u", s.w, s.h);
+        const uint32_t bx = rng() % s.w, by = rng() % s.h, bw = 1 + rng() % (s.w - bx), bh = 1 + rng() % (s.h - by);
+        for (uint32_t y = by; y < by + bh; ++y)
+            for (uint32_t x = bx * s.cpp; x < (bx + bw) * s.cpp; ++x)
+                s.mob.data.cpu[size_t{y} * s.w * s.cpp + x] = want[size_t{y} * s.w * s.cpp + x] = static_cast<uint8_t>(rng());
+        check(S::surface_update(d, s, bx, by, bw, bh), "update of a box");
+        memset(s.mob.data.cpu, 0, bytes);
+        check(S::surface_readback(d, s) && image_is(s, want), "box %u,%u %ux%u of %ux%u", bx, by, bw, bh, s.w, s.h);
+    }
+    check(!S::surface_update(d, surf[0], 1, 0, surf[0].w, 1), "update past the edge taken");
+    check(g_gb.depth_seen[0] && g_gb.depth_seen[1] && g_gb.depth_seen[2], "page tables of depth 0, 1 and 2 (%u %u %u)",
+          g_gb.depth_seen[0], g_gb.depth_seen[1], g_gb.depth_seen[2]);
+
+    // More views than one page of the table holds: it grows twice and keeps the older ones
+    std::vector<uint32_t> views, of;
+    for (uint32_t i = 0; i < 300; ++i) {
+        const uint32_t k = i % static_cast<uint32_t>(surf.size());
+        const uint32_t v = S::rt_view_create(d, surf[k]);
+        check(v != S::kInvalidId, "view %u", i);
+        views.push_back(v), of.push_back(k);
+    }
+    auto& rt = g_gb.contexts.begin()->second.rt;
+    uint32_t bad = 0;
+    for (size_t i = 0; i < views.size(); ++i) bad += !rt.count(views[i]) || rt[views[i]].sid != surf[of[i]].sid;
+    check(rt.size() == views.size() && bad == 0 && g_gb.contexts.begin()->second.cot_bytes[0] == 16384,
+          "%zu views, %u wrong, table of %u bytes", rt.size(), bad, g_gb.contexts.begin()->second.cot_bytes[0]);
+    for (size_t i : {size_t{0}, size_t{3}, size_t{4}, size_t{151}, size_t{297}}) {
+        const S::GbSurface& s = surf[of[i]];
+        float c[4] = {static_cast<float>(rng() % 256) / 255.0f, 0.5f, static_cast<float>(rng() % 1000) / 999.0f, 1.0f};
+        check(S::rt_view_clear(d, views[i], c) && S::surface_readback(d, s), "clear of view %u", views[i]);
+        uint8_t px[4];
+        svgaemu::Gb3d::encode(s.fmt, c, px);
+        uint32_t wrong = 0;
+        for (size_t p = 0; p < size_t{s.w} * s.h; ++p) wrong += memcmp(s.mob.data.cpu + p * s.cpp, px, s.cpp) != 0;
+        check(wrong == 0, "%u pixels wrong after the clear of format %u", wrong, s.fmt);
+    }
+
+    // A command the device refuses: the buffer reports it, the driver says so
+    uint32_t refused = 0;
+    g_gb.error = [&](const std::string&) { ++refused; };
+    const float c0[4] = {};
+    check(!S::rt_view_clear(d, 4000, c0) && d.gb.cb_status == svgaemu::Gb3d::kCommandError && refused == 1, "refused clear");
+    g_gb.error = [](const std::string& s) { check(false, "%s", s.c_str()); };
+
+    for (uint32_t v : views) S::rt_view_destroy(d, v);
+    for (S::GbSurface& s : surf) S::surface_destroy(d, s);
+    check(rt.empty() && g_gb.surfaces.empty() && g_gb.live_mobs() == 2, "%zu views, %zu surfaces, %zu MOBs left", rt.size(),
+          g_gb.surfaces.size(), g_gb.live_mobs());
+    S::gb_fini(d);
+    bool tables = false;
+    for (auto& t : g_gb.ot) tables |= t.depth != svgaemu::Gb3d::kInvalid;
+    check(!tables && g_gb.contexts.empty() && !g_gb.running[0] && fb::svga::g_mem.empty(), "teardown: %zu allocations left",
+          fb::svga::g_mem.size());
+    check(g_gb.queue_full > 0 && g_gb.cmd_errors == 1, "%u full queues, %u refused", g_gb.queue_full, g_gb.cmd_errors);
+    printf("%-12s %u buffers, %u commands, %u updates, %u readbacks, %u clears, %u tables set, %u full\n", "dx", g_gb.buffers,
+           g_gb.commands, g_gb.updates, g_gb.readbacks, g_gb.clears, g_gb.cotables, g_gb.queue_full);
+
+    // Without the DXCONTEXT devcap nothing is set up
+    g_where = "dx-none";
+    g_gb.init(gc);
+    g_gb.devcaps[95] = 0;
+    b = open(dx_config());
+    check(b && !S::dev(b).gb.dx && !S::gb_init(S::dev(b)) && S::g_mem.empty(), "no DX context offered");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -251,6 +428,7 @@ int main(int argc, char** argv) {
     Config old;
     old.name = "svga-id-1", old.versions = 1;
     check(open(old) == nullptr, "a device without SVGA_ID_2 taken");
+    test_3d(seed);
     printf("[svga] SUMMARY: %u checks, %u failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }
