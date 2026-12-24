@@ -22,6 +22,7 @@
 #include "core/util/jit_vlen.h"
 
 #include <atomic>
+#include <memory>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -2075,7 +2076,8 @@ Compiled* compile(const Module& m, const uint32_t* cb_bases, const uint16_t* cb_
 
     const char* targetName = hostTarget();
     if (!targetName) return nullptr;
-    Target* T = targetByName(targetName);
+    const std::unique_ptr<Target> owned(targetByName(targetName)); // keeps state: one for each compilation
+    Target* const T = owned.get();
     if (!T) return nullptr;
     enableHostExts(*T, false);
 

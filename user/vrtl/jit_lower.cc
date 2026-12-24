@@ -7,6 +7,7 @@
 #include "codegen/jit.h"
 #include "comp/compile.h"
 
+#include <memory>
 #include <stddef.h>
 #include <utility>
 
@@ -216,7 +217,8 @@ void Region::drop() {
 
 bool compile(Region& r) {
     const char* const host = hostTarget();
-    Target* const t = host ? targetByName(host) : nullptr; // one for each compilation, as they keep state
+    const std::unique_ptr<Target> owned(host ? targetByName(host) : nullptr); // one for each compilation, as they keep state
+    Target* const t = owned.get();
     if (!t) return false;
     IRModule m;
     m.wordBits = t->wordBits();

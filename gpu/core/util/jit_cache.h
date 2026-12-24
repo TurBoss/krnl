@@ -11,6 +11,7 @@
 #include "core/mem.h"
 
 #include <atomic>
+#include <memory>
 #include <stdint.h>
 
 namespace gpu::sw {
@@ -50,7 +51,8 @@ public:
         if (!e) return nullptr;
         e->key = key;
         const char* name = hostTarget();
-        if (Target* T = name ? targetByName(name) : nullptr) { // one per compilation: a reused one crashed (x86 vecPoolEntry)
+        const std::unique_ptr<Target> owned(name ? targetByName(name) : nullptr); // one per compilation: a reused one crashed (x86 vecPoolEntry)
+        if (Target* const T = owned.get()) {
             enableHostExts(*T, false);
             IRModule M;
             M.wordBits = T->wordBits();

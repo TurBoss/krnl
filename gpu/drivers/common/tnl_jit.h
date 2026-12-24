@@ -10,6 +10,8 @@
 #include "comp/ir.h"
 #endif
 
+#include <memory>
+
 namespace fb::tnl::mvp_jit {
 
 // Process four consecutive xyz vertices per call. Only stride is specialized;
@@ -30,7 +32,8 @@ struct Program {
 
 inline ProjKernel compile_proj(Program& p) {
     const char* name = hostTarget();
-    auto* target = name ? targetByName(name) : nullptr;
+    const std::unique_ptr<Target> owned(name ? targetByName(name) : nullptr); // keeps state: one for each compilation
+    Target* const target = owned.get();
     if (!target) return nullptr;
     enableHostExts(*target, false);
     if (!(target->features & FT_VEC) || target->vec.partial || target->vec.width(IT_VF32) != 16)
@@ -123,7 +126,8 @@ inline ProjKernel compile_proj(Program& p) {
 
 inline Kernel compile(Program& p) {
     const char* name = hostTarget();
-    auto* target = name ? targetByName(name) : nullptr;
+    const std::unique_ptr<Target> owned(name ? targetByName(name) : nullptr); // keeps state: one for each compilation
+    Target* const target = owned.get();
     if (!target) return nullptr;
     enableHostExts(*target, false);
     if (!(target->features & FT_VEC) || target->vec.partial || target->vec.width(IT_VF32) != 16)
