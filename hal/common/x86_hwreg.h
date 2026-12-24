@@ -52,7 +52,7 @@ inline int32_t cpu_reg_read_op(uint32_t reg, uint64_t* out) {
 }
 
 // The AMD K7's SYSCFG and IORRs, which an nForce AGP aperture needs (Linux 7.3 drivers/char/agp/nvidia-agp.c
-// nvidia_init_iorr :97-124); for the kernel only, never from a user request. SYSCFG: only MtrrVarDramEn (bit 20) changes.
+// nvidia_init_iorr :66-104); for the kernel only, never from a user request. SYSCFG: only MtrrVarDramEn (bit 20) changes.
 constexpr uint32_t kMsrK7Syscfg = 0xC0010010u, kMsrK7IorrFirst = 0xC0010016u, kMsrK7IorrLast = 0xC0010019u;
 constexpr int32_t k7_reg_check(bool amd, uint32_t family, uint32_t reg, bool write, uint64_t cur, uint64_t val) {
     if (reg != kMsrK7Syscfg && (reg < kMsrK7IorrFirst || reg > kMsrK7IorrLast)) return kHwRegDenied;
