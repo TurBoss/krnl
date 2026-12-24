@@ -75,6 +75,7 @@ struct DxModel {
     std::map<uint32_t, Shader> shaders;
     State st;
     uint32_t draws = 0, decoded = 0, gs_draws = 0, so_draws = 0;
+    size_t most[12] = {}, most_shaders = 0; // the most objects of each table, and shaders, defined at once
     std::string decode_error;
 
     explicit DxModel(Gb3d& gb) : g(gb) {}
@@ -89,10 +90,19 @@ struct DxModel {
         auto define = [&](uint32_t type, uint32_t words) {
             if (!c || n < words || !fit(c, type, b[0]) || obj[type].count(b[0])) return g.fail("object to define", id), false;
             obj[type][b[0]] = std::vector<uint32_t>(b + 1, b + n);
+            most[type] = std::max(most[type], obj[type].size());
             return true;
         };
+        // What the context binds is unbound before it goes (as vmwgfx scrubs bindings)
+        auto bound = [&](uint32_t type, uint32_t v) {
+            bool on = (type == 3 && st.layout == v) || (type == 4 && st.blend == v) || (type == 5 && st.ds == v) ||
+                      (type == 6 && st.rs == v) || (type == 8 && st.so == v);
+            for (const auto& t : st.samp)
+                for (uint32_t u : t) on |= type == 7 && u == v;
+            return on;
+        };
         auto destroy = [&](uint32_t type) {
-            if (!c || n != 1 || !obj[type].erase(b[0])) return g.fail("object to destroy", id), false;
+            if (!c || n != 1 || bound(type, b[0]) || !obj[type].erase(b[0])) return g.fail("object to destroy", id), false;
             return true;
         };
         switch (id) {
@@ -119,7 +129,7 @@ struct DxModel {
             }
             return define(8, 263);
         }
-        case 1205: if (st.so == b[0]) st.so = kInvalid; return destroy(8);
+        case 1205: return destroy(8);
         case 1206: // DX_SET_STREAMOUTPUT {soid}
             if (n != 1 || (b[0] != kInvalid && !obj[8].count(b[0]))) return g.fail("stream output to set", b[0]), false;
             st.so = b[0];
@@ -139,9 +149,11 @@ struct DxModel {
             if (!c || n != 3 || !fit(c, 10, b[0]) || shaders.count(b[0]) || b[1] < 1 || b[1] > 3)
                 return g.fail("shader to define", b[0]), false;
             shaders[b[0]].type = b[1], shaders[b[0]].bytes = b[2];
+            most_shaders = std::max(most_shaders, shaders.size());
             return true;
         case 1202:
-            if (!c || n != 1 || !shaders.erase(b[0])) return g.fail("shader to destroy", b[0]), false;
+            if (!c || n != 1 || st.vs == b[0] || st.ps == b[0] || st.gs == b[0] || !shaders.erase(b[0]))
+                return g.fail("shader to destroy", b[0]), false;
             return true;
         case 1203: { // DX_BIND_SHADER {cid, shid, mobid, offset}: the tokens are read and decoded now
             if (n != 4 || !g.contexts.count(b[0]) || !shaders.count(b[1])) return g.fail("shader to bind", b[1]), false;

@@ -1468,10 +1468,11 @@ void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
     printf("%-12s %u copies, %u drawn, %u of %u pixels differ, worst %u\n", "dx-blit", copies, drawn, differ, pixels, worst);
 }
 
-// hw_lines: the device offers line stipple and widths (V:159-161), else the driver's GS draws them
-void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines) {
-    std::mt19937 rng(seed * 7919u + 3 + hw_lines);
-    g_where = hw_lines ? "dx-draw-hw" : "dx-draw";
+// hw_lines: the device offers line stipple and widths (V:159-161), else the driver's GS draws them. evict: bounds of
+// state objects and shaders small enough for the driver to destroy and define them again all the time
+void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false) {
+    std::mt19937 rng(seed * 7919u + 3 + hw_lines + 2 * evict);
+    g_where = evict ? "dx-evict" : hw_lines ? "dx-draw-hw" : "dx-draw";
     svgaemu::Gb3dConfig gc;
     gc.queue_depth = 3;
     g_gb.init(gc);
@@ -1485,9 +1486,25 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines) {
     fb::FbDev* b = open(dx_config());
     check(b && b->pipe_draw && b->pipe_shader_create, "pipe hooks");
     if (!b || !b->pipe_draw) return;
+    constexpr uint32_t kObjMax = 3, kVarMax = 9;
+    S::Px& px = S::px(S::dev(b));
+    if (evict) {
+        for (uint32_t t = 0; t < S::kCoCount; ++t)
+            if (S::Px::evictable(t)) px.obj_max[t] = kObjMax;
+        px.var_max = kVarMax;
+    }
     DrawStats ds;
     for (uint32_t i = 0; i < scenes; ++i) draw_scene(b, rng, ds);
     check(dx.draws + ds.left_out >= ds.draws, "the model ran %u of %u draws", dx.draws, ds.draws);
+    if (evict) {
+        bool within = dx.most_shaders <= kVarMax;
+        for (uint32_t t = 0; t < S::kCoCount; ++t) within &= !S::Px::evictable(t) || dx.most[t] <= kObjMax;
+        check(px.evicted && within, "%u evicted, at most %zu shaders, %zu blend, %zu depth, %zu rasterizer, %zu sampler states, "
+              "%zu layouts", px.evicted, dx.most_shaders, dx.most[S::kCoBlendState], dx.most[S::kCoDepthStencil],
+              dx.most[S::kCoRasterizerState], dx.most[S::kCoSampler], dx.most[S::kCoElementLayout]);
+        printf("%-12s %u objects and shaders destroyed for others, at most %zu shaders and %zu samplers defined\n", "dx-evict",
+               px.evicted, dx.most_shaders, dx.most[S::kCoSampler]);
+    }
     if (!dx.decode_error.empty()) check(false, "decoder: %s", dx.decode_error.c_str());
 
     // Writes and copies between BOs and within one, in order with the device
@@ -1777,6 +1794,7 @@ int main(int argc, char** argv) {
     test_sm4_round(seed, ops);
     test_draw(seed, ops / 4, false);
     test_draw(seed, ops / 16, true);
+    test_draw(seed, ops / 16, false, true);
     printf("[svga] SUMMARY: %u checks, %u failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

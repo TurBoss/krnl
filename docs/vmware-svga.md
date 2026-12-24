@@ -144,7 +144,12 @@ Done, host-tested, not verified on VMware:
 
 - **Pipe** (`pipe.cc`): one DX context for all gpu-srv clients. Blend, depth/stencil, rasterizer and sampler states,
   render target, depth and shader resource views, element layouts and shaders are defined once per description and
-  reused (found by a hash of the description, ids from pools that grow the context tables by doubling). Views and
+  reused (found in a hash map by a hash of the description, ids from pools that grow the context tables by doubling).
+  Element layouts, blend, depth-stencil, rasterizer and sampler states are bounded per table at 4096, D3D11's limit
+  of state objects of a type per device (`D3D11_REQ_*_OBJECT_COUNT_PER_DEVICE`), shader variants at 4096 for their
+  MOBs: beyond, the least recently used one goes (a driver GS with its variant) unless the next draw uses it, unbound
+  first where the context binds it (as vmwgfx scrubs bindings); its id is defined again by the next description that
+  needs one, an evicted description again when it comes back. Views and
   bindings of a surface are dropped before it goes (as vmwgfx unbinds), cached views of an id would name a new surface
   otherwise.
   Small data (driver constants, translated indices and vertices, uniform blocks given by pointer) goes into a 1 MiB
@@ -244,7 +249,8 @@ whose w goes through 0 or whose z is constant, FS reading the front face and the
 stippled strips and loops) through the driver and the model and the same scenes straight on the software pipe. A fifth of the scenes
 place their vertices on, or a sub-pixel beside, pixel centres of a viewport over the target, many of them stippled
 lines, strips and loops. Each scene runs once with a device without line widths and stipple (the driver's GS draws them) and once with
-`LINE_STIPPLE` and `MAX_LINE_WIDTH` 6; random blits and copies the same way; and random vertex programs through
+`LINE_STIPPLE` and `MAX_LINE_WIDTH` 6, and once more with bounds of 3 state objects per table and 9 shader variants
+(`dx-evict`: something is destroyed, never more is defined, nothing bound is destroyed); random blits and copies the same way; and random vertex programs through
 emitter, decoder and interpreter. A draw the driver leaves out (no whole primitive) must leave the reference unchanged.
 Draws with smooth lines write no depth: their lines overlap by a pixel's fringe at shared vertices and crossings, at
 depths that differ in the last bits in either pipeline.
@@ -266,7 +272,7 @@ UNVERIFIED (only the model answers them):
 - SV_VertexID without BaseVertexLocation and StartVertexLocation; SV_Position.w as the clip w;
 - clip distances numbered by register rank; GL_CLAMP taken as clamp to edge; texel buffer offsets;
 - layered clears and layered targets on the draw path (declined); translated draws over 512 KiB (declined);
-- no eviction of state objects or shaders from the context tables;
+- destroying state objects and shaders the context binds after unbinding them in the same buffer;
 - the rasterizer state's line width and stipple (`lineStippleFactor` sent as GL's factor minus one, as Mesa's svga
   does) and how the host rasterizes them; that a strip cut restarts the stipple counter;
 - stream output: the layouts of `DX_DEFINE_STREAMOUTPUT` and `DX_SET_SOTARGETS` (svga3d_dx.h:1466-1527, 521-533),
@@ -305,6 +311,6 @@ Next:
    same draw must see the depth an earlier one wrote. Without `kPipeFeat2DepthBounds` the stack exposes nothing:
    Vulkan reports `depthBounds` VK_FALSE (vk_device.cc), libGL has no EXT_depth_bounds_test, gpu-srv refuses
    `kPipeDsDepthBounds` (pipe_srv.cc), and `pipe_draw_supported` declines the flag.
-2. Multisampling, cube and 3D blit sources, geometry shaders and streamout (SM4 has them), state object eviction.
+2. Multisampling, cube and 3D blit sources, geometry shaders and streamout (SM4 has them).
 3. The shared `fixed_driver.h` rig does not apply: the driver has no fixed-function hooks, libGL's generated shaders
    take that path.

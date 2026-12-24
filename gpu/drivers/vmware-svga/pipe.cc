@@ -16,17 +16,25 @@ namespace P = gpu::pipe;
 namespace S = gpu::shader;
 using abi::PipeFmt;
 
-// DX state objects and views by what defines them, so that equal state reuses one; w = id, then the body
+// DX state objects and views by what defines them, so that equal state reuses one; w = id, then the body. In a hash
+// map, and from the least recently used on per type (used: the draw stamp of the last use)
 struct Obj {
-    uint32_t type = 0, id = kInvalidId, sid = kInvalidId, hash = 0;
+    uint32_t type = 0, id = kInvalidId, sid = kInvalidId, hash = 0, used = 0;
+    Obj* next = nullptr;                    // in its bucket
+    Obj *older = nullptr, *newer = nullptr; // of its type
     gpu::Vec<uint32_t> w;
 };
 
+struct Shader;
+struct Expand;
 struct Variant {
     Sm4Key key;
-    uint32_t shid = kInvalidId;
+    uint32_t shid = kInvalidId, used = 0;
     Mob mob;
     gpu::Vec<Sm4Var> outputs;
+    Shader* owner = nullptr;
+    Expand* ex = nullptr; // a shader of the driver, which goes with it
+    Variant *older = nullptr, *newer = nullptr;
 };
 
 struct Shader {
@@ -41,9 +49,40 @@ struct Expand {
     Shader sh;
 };
 
+// A least recently used list: oldest first
+template <class T> struct Lru {
+    T *oldest = nullptr, *newest = nullptr;
+    uint32_t n = 0;
+    void unlink(T* x) {
+        (x->older ? x->older->newer : oldest) = x->newer;
+        (x->newer ? x->newer->older : newest) = x->older;
+        x->older = x->newer = nullptr, --n;
+    }
+    void push(T* x) {
+        x->older = newest, x->newer = nullptr;
+        (newest ? newest->newer : oldest) = x;
+        newest = x, ++n;
+    }
+    void touch(T* x, uint32_t stamp) {
+        x->used = stamp;
+        if (x != newest) unlink(x), push(x);
+    }
+};
+
 struct Px {
     IdPool ids[kCoCount];
-    gpu::Vec<Obj*> objs;
+    gpu::Vec<Obj*> buckets; // a power of two of them
+    uint32_t nobjs = 0;
+    Lru<Obj> lru[kCoCount];
+    Lru<Variant> vlru;
+    // Bounds of state objects per type and of shader variants, LRU-destroyed beyond: the D3D11 limit of 4096 state
+    // objects of a type per device (D3D11_REQ_*_OBJECT_COUNT_PER_DEVICE); shaders bounded alike for their MOBs
+    uint32_t obj_max[kCoCount], var_max = 4096;
+    uint32_t stamp = 1; // advances with every draw command: what the next one uses is not destroyed
+    uint32_t evicted = 0;
+    // What the context binds, unbound before it is destroyed: element layout and the states by type, shaders and
+    // samplers by stage
+    uint32_t bound[kCoCount], bound_sh[3], bound_samp[3][kSm4Units];
     SysBo* ring = nullptr;
     Res *ring_cb = nullptr, *ring_vb = nullptr;
     uint32_t ring_at = 0;
@@ -51,7 +90,6 @@ struct Px {
     bool sm41 = false, hw_stipple = false; // SVGA3D_DEVCAP_LINE_STIPPLE
     float hw_line_width = 1.0f, hw_aa_line_width = 1.0f; // SVGA3D_DEVCAP_MAX_LINE_WIDTH, _MAX_AA_LINE_WIDTH
     gpu::Vec<Expand*> expands;
-    uint32_t gs_set = kInvalidId; // the shader bound to the GS stage
     uint32_t words_view = kInvalidId; // the ring's uints, the triangle words of the driver's GS (expand.h)
     // Stippled strips: the stream output buffers of the counts and scan passes, their views of uints, the stream
     // output definitions of the counting GS and the scan VS
@@ -68,6 +106,13 @@ struct Px {
     Px() {
         for (auto& t : cb_sid) for (uint32_t& v : t) v = kInvalidId;
         for (uint32_t& v : vb_sid) v = kInvalidId;
+        for (uint32_t& v : bound) v = kInvalidId;
+        for (uint32_t& v : bound_sh) v = kInvalidId;
+        for (auto& t : bound_samp) for (uint32_t& v : t) v = kInvalidId;
+        for (uint32_t t = 0; t < kCoCount; ++t) obj_max[t] = evictable(t) ? 4096u : ~0u;
+    }
+    static bool evictable(uint32_t t) {
+        return t == kCoElementLayout || t == kCoBlendState || t == kCoDepthStencil || t == kCoRasterizerState || t == kCoSampler;
     }
 };
 
@@ -140,18 +185,71 @@ constexpr uint32_t kDefineOf[kCoCount] = {kCmdDxDefineRenderTargetView, kCmdDxDe
                                           kCmdDxDefineDepthStencilState, kCmdDxDefineRasterizerState,
                                           kCmdDxDefineSamplerState, kCmdDxDefineStreamOutput, 0, 0, 0};
 
+constexpr uint32_t kSetOf[kCoCount] = {0, 0, 0, kCmdDxSetInputLayout, kCmdDxSetBlendState, kCmdDxSetDepthStencilState,
+                                      kCmdDxSetRasterizerState, 0, 0, 0, 0, 0};
+
+// Takes an object from the context: what binds it binds none from now on (vmwgfx scrubs bindings alike)
+void unbind_obj(SvgaDev& d, const Obj& o) {
+    Px& p = px(d);
+    if (kSetOf[o.type] && p.bound[o.type] == o.id) {
+        p.bound[o.type] = kInvalidId;
+        if (o.type == kCoBlendState) (void)put3d(d, true, kCmdDxSetBlendState, kInvalidId, 0u, 0u, 0u, 0u, ~0u);
+        else if (o.type == kCoDepthStencil) (void)put3d(d, true, kCmdDxSetDepthStencilState, kInvalidId, 0u);
+        else (void)put3d(d, true, kSetOf[o.type], kInvalidId);
+    }
+    for (uint32_t t = 0; t < 3 && o.type == kCoSampler; ++t)
+        for (uint32_t u = 0; u < kSm4Units; ++u)
+            if (p.bound_samp[t][u] == o.id)
+                p.bound_samp[t][u] = kInvalidId, (void)put3d(d, true, kCmdDxSetSamplers, u, kShaderVs + t, kInvalidId);
+}
+
+void obj_destroy(SvgaDev& d, Obj* o) {
+    Px& p = px(d);
+    for (Obj** at = &p.buckets[o->hash & (p.buckets.size() - 1)]; *at; at = &(*at)->next)
+        if (*at == o) {
+            *at = o->next;
+            break;
+        }
+    p.lru[o->type].unlink(o), --p.nobjs;
+    unbind_obj(d, *o);
+    (void)put3d(d, true, kDestroyOf[o->type], o->id);
+    (o->type == kCoRtView ? d.gb.rt_views : p.ids[o->type]).give(o->id);
+    usr::destroy(o);
+}
+
+// Room for one more object of an evictable type: its least recently used one goes unless the next draw uses it
+void obj_evict(SvgaDev& d, uint32_t type) {
+    Px& p = px(d);
+    if (p.lru[type].n < p.obj_max[type]) return;
+    Obj* o = p.lru[type].oldest;
+    while (o && o->used == p.stamp) o = o->newer;
+    if (o) obj_destroy(d, o), ++p.evicted;
+}
+
+bool obj_rehash(Px& p, uint32_t n) {
+    gpu::Vec<Obj*> nb;
+    if (!nb.resize(n)) return false;
+    for (Obj*& b : nb) b = nullptr;
+    for (Obj* o : p.buckets)
+        for (Obj* nx; o; o = nx) nx = o->next, o->next = nb[o->hash & (n - 1)], nb[o->hash & (n - 1)] = o;
+    p.buckets.swap(nb);
+    return true;
+}
+
 // The id of an object of the type with this body (the words after the id), defined when new
 uint32_t obj_get(SvgaDev& d, uint32_t type, const uint32_t* w, uint32_t n, uint32_t sid = kInvalidId) {
     Px& p = px(d);
     uint32_t h = 2166136261u ^ type;
     for (uint32_t i = 0; i < n; ++i) h = (h ^ w[i]) * 16777619u;
-    for (Obj* o : p.objs)
+    if (!p.buckets.size() && !obj_rehash(p, 64)) return kInvalidId;
+    for (Obj* o = p.buckets[h & (p.buckets.size() - 1)]; o; o = o->next)
         if (o->hash == h && o->type == type && o->w.size() == n + 1u && __builtin_memcmp(o->w.data() + 1, w, n * 4u) == 0)
-            return o->id;
-    if (!p.objs.reserve(p.objs.size() + 1)) return kInvalidId;
+            return p.lru[type].touch(o, p.stamp), o->id;
+    if (p.nobjs >= p.buckets.size() && !obj_rehash(p, static_cast<uint32_t>(p.buckets.size() * 2))) return kInvalidId;
+    if (Px::evictable(type)) obj_evict(d, type);
     Obj* o = usr::make<Obj>();
     if (!o) return kInvalidId;
-    o->type = type, o->sid = sid, o->hash = h;
+    o->type = type, o->sid = sid, o->hash = h, o->used = p.stamp;
     if (!o->w.resize(n + 1u)) {
         usr::destroy(o);
         return kInvalidId;
@@ -170,18 +268,24 @@ uint32_t obj_get(SvgaDev& d, uint32_t type, const uint32_t* w, uint32_t n, uint3
         usr::destroy(o);
         return kInvalidId;
     }
-    (void)p.objs.push(o);
+    Obj*& b = p.buckets[h & (p.buckets.size() - 1)];
+    o->next = b, b = o, ++p.nobjs;
+    p.lru[type].push(o);
     return o->id;
 }
 
-void obj_destroy(SvgaDev& d, size_t i) {
+// Binds a state object or element layout to the context (unbind_obj takes it back); rest: the words after the id
+bool bind_obj(SvgaDev& d, uint32_t type, uint32_t id, const uint32_t* rest = nullptr, uint32_t nrest = 0) {
+    uint32_t body[8] = {id};
+    if (nrest) __builtin_memcpy(body + 1, rest, nrest * 4u);
+    px(d).bound[type] = id;
+    return put3dv(d, true, kSetOf[type], body, 1 + nrest);
+}
+
+bool bind_shader(SvgaDev& d, uint32_t type, uint32_t shid) {
     Px& p = px(d);
-    Obj* o = p.objs[i];
-    (void)put3d(d, true, kDestroyOf[o->type], o->id);
-    (o->type == kCoRtView ? d.gb.rt_views : p.ids[o->type]).give(o->id);
-    usr::destroy(o);
-    p.objs[i] = p.objs[p.objs.size() - 1];
-    p.objs.pop();
+    p.bound_sh[type - kShaderVs] = shid;
+    return put3d(d, true, kCmdDxSetShader, shid, type);
 }
 
 // --- upload ring: constants, translated indices and the values of unbound attributes ---
@@ -215,18 +319,47 @@ bool module_copy(const S::Module& in, S::Module& out) {
     return out.copy_header(in) && out.code.append(in.code.data(), in.code.size()) && !out.failed();
 }
 
+// A variant goes: unbound where the context binds it, out of the LRU (not yet in it while it is made)
 void variant_free(SvgaDev& d, Variant* v) {
+    Px& p = px(d);
     if (v->shid != kInvalidId) {
+        for (uint32_t t = 0; t < 3; ++t)
+            if (p.bound_sh[t] == v->shid) (void)bind_shader(d, kShaderVs + t, kInvalidId);
         (void)put3d(d, true, kCmdDxDestroyShader, v->shid);
-        px(d).ids[kCoDxShader].give(v->shid);
+        p.ids[kCoDxShader].give(v->shid);
     }
     if (v->mob.id != kInvalidId) mob_destroy(d, v->mob);
+    if (v->owner) p.vlru.unlink(v);
     usr::destroy(v);
 }
 
-Variant* variant(SvgaDev& d, Shader& sh, const Sm4Key& key) {
+void expand_free(SvgaDev& d, Expand* e);
+
+// Room for one more variant: the least recently used one goes unless the next draw uses it, a shader of the driver
+// with it
+void variant_evict(SvgaDev& d) {
+    Px& p = px(d);
+    if (p.vlru.n < p.var_max) return;
+    Variant* v = p.vlru.oldest;
+    while (v && v->used == p.stamp) v = v->newer;
+    if (!v) return;
+    ++p.evicted;
+    if (Expand* e = v->ex) {
+        for (uint32_t i = 0; i < p.expands.size(); ++i)
+            if (p.expands[i] == e) p.expands[i] = p.expands[p.expands.size() - 1], p.expands.pop();
+        return expand_free(d, e);
+    }
+    gpu::Vec<Variant*>& vs = v->owner->vars;
+    for (uint32_t i = 0; i < vs.size(); ++i)
+        if (vs[i] == v) vs[i] = vs[vs.size() - 1], vs.pop();
+    variant_free(d, v);
+}
+
+Variant* variant(SvgaDev& d, Shader& sh, const Sm4Key& key, Expand* ex = nullptr) {
+    Px& p = px(d);
     for (Variant* v : sh.vars)
-        if (v->key.same(key)) return v;
+        if (v->key.same(key)) return p.vlru.touch(v, p.stamp), v;
+    variant_evict(d);
     gpu::Vec<uint32_t> tok;
     Variant* v = usr::make<Variant>();
     if (!v || !v->key.copy(key) || !sh.vars.reserve(sh.vars.size() + 1)) return usr::destroy(v), nullptr;
@@ -244,6 +377,8 @@ Variant* variant(SvgaDev& d, Shader& sh, const Sm4Key& key) {
         !put3d(d, true, kCmdDxBindShader, d.gb.cid, v->shid, v->mob.id, 0u))
         return variant_free(d, v), nullptr;
     (void)sh.vars.push(v);
+    v->owner = &sh, v->ex = ex, v->used = p.stamp;
+    p.vlru.push(v);
     return v;
 }
 
@@ -760,6 +895,7 @@ bool bind_textures(SvgaDev& d, const P::State& st, uint32_t stage, const S::Modu
     __builtin_memcpy(body + 2, views, n * 4u);
     if (!put3dv(d, true, kCmdDxSetShaderResources, body, 2 + n)) return false; // D:520-528, the ids follow
     __builtin_memcpy(body + 2, samps, n * 4u);
+    __builtin_memcpy(px(d).bound_samp[type - kShaderVs], samps, n * 4u);
     return put3dv(d, true, kCmdDxSetSamplers, body, 2 + n);
 }
 
@@ -772,13 +908,14 @@ void expand_free(SvgaDev& d, Expand* e) {
 Expand* expand_get(SvgaDev& d, const ExpandKey& k, const Variant* vv) {
     Px& p = px(d);
     for (Expand* e : p.expands)
-        if (e->key.same(k)) return e;
+        if (e->key.same(k)) return p.vlru.touch(e->sh.vars[0], p.stamp), e;
+    variant_evict(d);
     Expand* e = usr::make<Expand>();
     if (!e || !p.expands.reserve(p.expands.size() + 1) || !e->key.copy(k) || expand_gs(k, e->sh.ir)) return usr::destroy(e), nullptr;
     Sm4Key gk;
     sm4_key_init(gk);
     gk.sm41 = p.sm41, gk.raw_pos = true;
-    if ((vv && !gk.link.append(vv->outputs.data(), vv->outputs.size())) || !variant(d, e->sh, gk)) return expand_free(d, e), nullptr;
+    if ((vv && !gk.link.append(vv->outputs.data(), vv->outputs.size())) || !variant(d, e->sh, gk, e)) return expand_free(d, e), nullptr;
     (void)p.expands.push(e);
     return e;
 }
@@ -821,8 +958,9 @@ bool face_state(SvgaDev& d, const P::State& st, abi::PipePrim prim, uint8_t xk, 
     const bool one = xk == kExpandPoints || xk == kExpandLines || !tri || cull != abi::PipeCull::kNone;
     const P::Stencil& bk = one ? fr : z.back;
     const uint32_t dss = ds_state(d, st, fr, bk), rs = rs_state(d, st, prim, xk != kExpandNone, cull);
-    return dss != kInvalidId && rs != kInvalidId && put3d(d, true, kCmdDxSetDepthStencilState, dss, uint32_t{fr.ref}) &&
-           put3d(d, true, kCmdDxSetRasterizerState, rs);
+    const uint32_t ref = fr.ref;
+    return dss != kInvalidId && rs != kInvalidId && bind_obj(d, kCoDepthStencil, dss, &ref, 1) &&
+           bind_obj(d, kCoRasterizerState, rs);
 }
 
 // D3D10 has one stencil reference and mask and one fill mode for both faces: GL's that differ per face draw the front
@@ -1023,14 +1161,14 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     vbody[0] = 0;
     __builtin_memcpy(vbody + 1, vbs, nvb * 12u);
     for (uint32_t s = 0; s < nvb; ++s) p.vb_sid[s] = vbs[3 * s];
-    if (!put3d(d, true, kCmdDxSetInputLayout, layout) || (nvb && !put3dv(d, true, kCmdDxSetVertexBuffers, vbody, 1 + 3 * nvb)))
+    if (!bind_obj(d, kCoElementLayout, layout) || (nvb && !put3dv(d, true, kCmdDxSetVertexBuffers, vbody, 1 + 3 * nvb)))
         return false;
 
     // Fixed-function state
     const uint32_t bs = blend_state(d, st);
-    if (bs == kInvalidId || !put3d(d, true, kCmdDxSetBlendState, bs, fb32(st.blend_color[0]), fb32(st.blend_color[1]),
-                                   fb32(st.blend_color[2]), fb32(st.blend_color[3]), st.ms.mask))
-        return false;
+    const uint32_t brest[5] = {fb32(st.blend_color[0]), fb32(st.blend_color[1]), fb32(st.blend_color[2]),
+                               fb32(st.blend_color[3]), st.ms.mask};
+    if (bs == kInvalidId || !bind_obj(d, kCoBlendState, bs, brest, 5)) return false;
     if (!face_state(d, st, prim, xk, cull)) return false;
     // D:553-570 viewport and scissor; GL's upward viewports become D3D's with the VS flipping y, the driver's GS places
     // its triangles in a viewport of the whole target
@@ -1047,10 +1185,9 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     tb[0] = ds;
     __builtin_memcpy(tb + 1, rt, nrt * 4u);
     const uint32_t gid = gv ? gv->shid : kInvalidId;
-    if (gid != p.gs_set && !put3d(d, true, kCmdDxSetShader, gid, kShaderGs)) return false;
-    p.gs_set = gid;
-    return put3dv(d, true, kCmdDxSetRenderTargets, tb, 1 + nrt) && put3d(d, true, kCmdDxSetShader, vv->shid, kShaderVs) &&
-           put3d(d, true, kCmdDxSetShader, fv ? fv->shid : kInvalidId, kShaderPs);
+    if (gid != p.bound_sh[2] && !bind_shader(d, kShaderGs, gid)) return false;
+    return put3dv(d, true, kCmdDxSetRenderTargets, tb, 1 + nrt) && bind_shader(d, kShaderVs, vv->shid) &&
+           bind_shader(d, kShaderPs, fv ? fv->shid : kInvalidId);
 }
 
 // Every surface the draw reads is current on the device, the targets hold the device's newest copy after it
@@ -1143,6 +1280,7 @@ bool strip_scan(SvgaDev& d, P::State& st, const P::Draw& dr, uint32_t vid_bias, 
     if (!(inst > 1 || dr.base_instance ? put3d(d, true, kCmdDxDrawIndexedInstanced, 2 * segs, inst, 0u, bv, dr.base_instance)
                                        : put3d(d, true, kCmdDxDrawIndexed, 2 * segs, 0u, bv)))
         return false;
+    ++p.stamp;
     res_wrote(*p.scan_res[0]);
     ExpandKey sk;
     sk.kind = kExpandScan, sk.aa = aa;
@@ -1154,11 +1292,10 @@ bool strip_scan(SvgaDev& d, P::State& st, const P::Draw& dr, uint32_t vid_bias, 
         if (v.outputs[i].sem == kSm4CountVar.sem && v.outputs[i].index == kSm4CountVar.index) reg = i;
     if (p.so_scan == kInvalidId) p.so_scan = so_define(d, reg);
     if (p.so_scan == kInvalidId || !put3d(d, true, kCmdDxSetStreamOutput, p.so_scan) ||
-        !put3d(d, true, kCmdDxSetShader, kInvalidId, kShaderGs) || !put3d(d, true, kCmdDxSetShader, kInvalidId, kShaderPs) ||
-        !put3d(d, true, kCmdDxSetShader, v.shid, kShaderVs) || !put3d(d, true, kCmdDxSetInputLayout, kInvalidId) ||
+        !bind_shader(d, kShaderGs, kInvalidId) || !bind_shader(d, kShaderPs, kInvalidId) ||
+        !bind_shader(d, kShaderVs, v.shid) || !bind_obj(d, kCoElementLayout, kInvalidId) ||
         !put3d(d, true, kCmdDxSetTopology, kPrimPointList) || !words_view(d))
         return false;
-    p.gs_set = kInvalidId;
     uint32_t src = 0;
     for (uint64_t step = 1; step < longest; step *= kExpandScanRadix, src ^= 1) {
         uint32_t drv[kSm4DriverVec4s * 4] = {};
@@ -1171,6 +1308,7 @@ bool strip_scan(SvgaDev& d, P::State& st, const P::Draw& dr, uint32_t vid_bias, 
             return false;
         if (!(inst > 1 ? put3d(d, true, kCmdDxDrawInstanced, segs, inst, 0u, 0u) : put3d(d, true, kCmdDxDraw, segs, 0u)))
             return false;
+        sv->sh.vars[0]->used = ++p.stamp; // the scan VS stays for its next pass
         res_wrote(*p.scan_res[src ^ 1]);
     }
     last = src;
@@ -1292,7 +1430,7 @@ bool draw_pass(SvgaDev& d, P::State& st, const P::Draw& dr, abi::PipeCull cull, 
     else ok = indexed ? put3d(d, true, kCmdDxDrawIndexed, count, start, static_cast<uint32_t>(dr.base_vertex))
                       : put3d(d, true, kCmdDxDraw, count, start);
     if (!ok) return false;
-    ++p.draws;
+    ++p.draws, ++p.stamp;
     for (uint32_t i = 0; i < b.nw; ++i) res_wrote(*b.wrote[i]);
     return true;
 }
@@ -1728,7 +1866,8 @@ void pipe_drop_sid(SvgaDev& d, uint32_t sid) {
     Px& p = px(d);
     // Views of the surface go; the context forgets them and the buffers bound from it first (as vmwgfx scrubs bindings)
     bool views = false;
-    for (const Obj* o : p.objs) views |= o->sid == sid;
+    for (const Obj* b : p.buckets)
+        for (const Obj* o = b; o; o = o->next) views |= o->sid == sid;
     if (views) {
         uint32_t none[2 + kSm4Units];
         for (uint32_t& v : none) v = kInvalidId;
@@ -1747,8 +1886,9 @@ void pipe_drop_sid(SvgaDev& d, uint32_t sid) {
             (void)put3d(d, true, kCmdDxSetVertexBuffers, k, kInvalidId, 0u, 0u);
         }
     if (p.ib_sid == sid) p.ib_sid = kInvalidId, (void)put3d(d, true, kCmdDxSetIndexBuffer, kInvalidId, 77u, 0u);
-    for (size_t i = p.objs.size(); i-- > 0;)
-        if (p.objs[i]->sid == sid) obj_destroy(d, i);
+    for (Obj* b : p.buckets)
+        for (Obj *o = b, *nx; o; o = nx)
+            if (nx = o->next, o->sid == sid) obj_destroy(d, o);
 }
 
 void pipe_fini(SvgaDev& d) {
@@ -1764,7 +1904,8 @@ void pipe_fini(SvgaDev& d) {
         }
     for (Expand* e : p->expands) expand_free(d, e);
     for (SysBo* bo : p->scan_bo) bo_give(d, bo);
-    while (p->objs.size()) obj_destroy(d, p->objs.size() - 1);
+    for (Obj* b : p->buckets)
+        for (Obj *o = b, *nx; o; o = nx) nx = o->next, obj_destroy(d, o);
     SysBo* ring = p->ring;
     d.gb.px = nullptr;
     if (ring) bo_give(d, ring);
