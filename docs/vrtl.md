@@ -158,6 +158,11 @@ With planes the window at A0000h is taken out of the guest's memory (`kVmMapNone
 they keep using the VGA, which saves an exit for each pixel. Instructions that it does not know, or that fault, stay
 with the CPU.
 
+A DOS program's accesses to the planes go from the interpreter's page straight to the VGA, and REP STOS and REP MOVS do a
+run of them within a page at once. `tests/vrtl/planebench.asm` times them: 64 million bytes take 0.3 s as a fill or copy
+and 1.0 s by single instructions of translated code, on the machine where memory takes less than 0.05 s. Translated code
+still calls a function for each access; DOOM, which copies each frame to the planes, makes 2.7 million a second.
+
 ## The JIT
 
 Code that the interpreter has carried out often is translated: `Jit` (`jit.cc`) follows the direct branches from there,

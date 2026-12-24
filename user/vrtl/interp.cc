@@ -90,6 +90,40 @@ bool Interpreter::port(const Insn& in, uint16_t port, bool input) {
     return true;
 }
 
+constexpr uint64_t kPage = 1ull << JitState::kPageShift;
+
+// Rounds of REP STOS or MOVS upwards into the VGA's planes, as far as source and target stay in their pages: how many it did.
+// 0: none, the single rounds do it.
+uint32_t Interpreter::plane_run(const Insn& in, bool from, uint32_t most) {
+    const uint64_t si = _g.rsi & low(in.address), di = _g.rdi & low(in.address), target = linear(kEs, di, in.size, true);
+    const Page* const t = _ok ? page(target, true) : nullptr;
+    uint64_t n = std::min<uint64_t>({_g.rcx & low(in.address), (kPage - target % kPage) / in.size, most});
+    const uint64_t source = from && t ? linear(in.seg, si, in.size, false) : 0;
+    const Page* const s = from && t && _ok ? page(source, false) : nullptr;
+    if (s) n = std::min<uint64_t>(n, (kPage - source % kPage) / in.size);
+    bool run = t && t->planes && n > 1 && (!from || (s && (s->host || s->planes)));
+    if (run) { // the last round is within the segments, too
+        (void)linear(kEs, di + (n - 1u) * in.size, in.size, true);
+        if (from) (void)linear(in.seg, si + (n - 1u) * in.size, in.size, false);
+        run = _ok;
+    }
+    _ok = true; // what fails does so again in a single round
+    if (!run) return 0;
+    const uint32_t to_at = static_cast<uint32_t>(t->gpa + target % kPage - Vga::kWindow), from_at = static_cast<uint32_t>(source % kPage);
+    const uint64_t value = reg(kAx, in.size, true);
+    for (uint32_t i = 0; i < n * in.size; i += in.size) {
+        uint8_t bytes[8];
+        for (uint32_t b = 0; b < in.size; ++b)
+            bytes[b] = !from ? static_cast<uint8_t>(value >> b * 8u) : s->planes ? s->planes->load(static_cast<uint32_t>(s->gpa - Vga::kWindow) + from_at + i + b) : s->host[from_at + i + b];
+        for (uint32_t b = 0; b < in.size; ++b) t->planes->store(to_at + i + b, bytes[b]);
+    }
+    _device = true;
+    if (from) set_reg(kSi, in.address, true, si + n * in.size);
+    set_reg(kDi, in.address, true, di + n * in.size);
+    set_reg(kCx, in.address, true, _g.rcx - n);
+    return static_cast<uint32_t>(n);
+}
+
 // MOVS, CMPS, STOS, LODS and SCAS. Each round is complete: what stops one leaves the others done.
 bool Interpreter::string(const Insn& in) {
     constexpr uint32_t kRounds = 4096;
@@ -99,7 +133,13 @@ bool Interpreter::string(const Insn& in) {
     Alu alu{_g.rflags, in.size};
     for (uint32_t round = 0;; ++round) {
         if (in.rep && (_g.rcx & low(in.address)) == 0) break;
-        if (round == kRounds) return true;
+        if (round >= kRounds) return true;
+        if (in.rep && to && !compares && !(_g.rflags & kEflagsDf)) {
+            if (const uint32_t done = plane_run(in, from, kRounds)) {
+                round += done - 1u;
+                continue;
+            }
+        }
         const uint64_t si = _g.rsi & low(in.address), di = _g.rdi & low(in.address);
         const uint64_t source = from ? linear(in.seg, si, in.size, false) : 0, target = to ? linear(kEs, di, in.size, !compares) : 0;
         const uint64_t a = from ? load(source, in.size) : reg(kAx, in.size, true), b = compares ? load(target, in.size) : 0;

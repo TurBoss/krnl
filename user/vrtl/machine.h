@@ -86,6 +86,8 @@ public:
     const KvmClock& clock() const { return _clock; }
 
     // Memory of a device, or of nothing, and the ports; true if the devices' memory has changed its place
+    // The VGA, if the page at gpa has its planes and only one thread uses the machine: no lock is needed then.
+    Vga* planes(uint64_t gpa) { return !_apic && in_window(gpa) ? &_vga : nullptr; }
     bool device(uint64_t gpa) const { return in_window(gpa) || (gpa >= _vm.ram_size() && !_vm.at(gpa, 1)); }
     uint64_t device_load(uint64_t gpa, uint32_t bytes);
     void device_store(uint64_t gpa, uint32_t bytes, uint64_t v);

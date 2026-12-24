@@ -35,10 +35,18 @@ void JitState::settle() {
     }
 }
 
+constexpr uint64_t kPage = 1ull << JitState::kPageShift;
+
 uintptr_t JitCalls::load(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t bytes) {
     Interpreter& i = *s->interpreter;
     const uint32_t n = static_cast<uint32_t>(bytes);
-    const uint64_t va = i.linear(static_cast<Seg>(seg), offset, n, false), v = i.load(va, n);
+    const uint64_t va = i.linear(static_cast<Seg>(seg), offset, n, false);
+    if (const Interpreter::Page* const p = i.planes(va, n, false)) {
+        uint64_t v = 0;
+        for (uint32_t b = 0; b < n; ++b) v |= uint64_t{p->planes->load(static_cast<uint32_t>(p->gpa + va % kPage - Vga::kWindow) + b)} << b * 8u;
+        return static_cast<uintptr_t>(v);
+    }
+    const uint64_t v = i.load(va, n);
     s->failed = !i._ok;
     if (i._ok) i.fill(va);
     i._ok = true;
@@ -49,8 +57,11 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
     Interpreter& i = *s->interpreter;
     const uint32_t n = static_cast<uint32_t>(bytes);
     const uint64_t va = i.linear(static_cast<Seg>(seg), offset, n, true);
+    if (const Interpreter::Page* const p = i.planes(va, n, true)) {
+        for (uint32_t b = 0; b < n; ++b) p->planes->store(static_cast<uint32_t>(p->gpa + va % kPage - Vga::kWindow) + b, static_cast<uint8_t>(v >> b * 8u));
+        return;
+    }
     // The CPU would run the changed code from the next jump on.
-    constexpr uint64_t kPage = 1ull << JitState::kPageShift;
     for (uint32_t done = 0; done < n && i._ok;) {
         const Interpreter::Page* const p = i.page(va + done, true);
         if (!p) break;

@@ -54,8 +54,15 @@ const Interpreter::Page* Interpreter::page(uint64_t va, bool write) {
         _ok = false;
         return nullptr;
     }
-    p = Page{va, gpa, _cpu.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes), write};
+    p = Page{va, gpa, _cpu.device(gpa) ? nullptr : _machine.vm().at(gpa, kPageBytes), write, _machine.planes(gpa)};
     return &p;
+}
+
+const Interpreter::Page* Interpreter::planes(uint64_t va, uint32_t bytes, bool write) {
+    const Page* const p = _ok && va % kPageBytes + bytes <= kPageBytes ? page(va, write) : nullptr;
+    if (!p || !p->planes) return nullptr;
+    _device = true;
+    return p;
 }
 
 uint64_t Interpreter::linear(Seg seg, uint64_t offset, uint32_t bytes, bool write) {
@@ -78,7 +85,10 @@ uint64_t Interpreter::load(uint64_t va, uint32_t bytes) {
         const uint64_t at = (va + done) % kPageBytes;
         const uint32_t n = kPageBytes - at < bytes - done ? static_cast<uint32_t>(kPageBytes - at) : bytes - done;
         if (p->host) memcpy(reinterpret_cast<uint8_t*>(&v) + done, p->host + at, n);
-        else {
+        else if (p->planes) {
+            _device = true;
+            for (uint32_t i = 0; i < n; ++i) v |= uint64_t{p->planes->load(static_cast<uint32_t>(p->gpa + at - Vga::kWindow) + i)} << (done + i) * 8u;
+        } else {
             _device = true;
             v |= (_cpu.device_load(p->gpa + at, n) & ~0ull >> (64u - n * 8u)) << done * 8u;
         }
@@ -97,8 +107,10 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
             if (_state.region && Jit::overlaps(*_state.region, p->host + at, n)) _region_changed = true;
             if (_jit.code_page(p->gpa)) _jit.invalidate_code();
             memcpy(p->host + at, reinterpret_cast<const uint8_t*>(&v) + done, n);
-        }
-        else {
+        } else if (p->planes) {
+            _device = true;
+            for (uint32_t i = 0; i < n; ++i) p->planes->store(static_cast<uint32_t>(p->gpa + at - Vga::kWindow) + i, static_cast<uint8_t>(v >> (done + i) * 8u));
+        } else {
             _device = true;
             _cpu.device_store(p->gpa + at, n, v >> done * 8u);
         }

@@ -13,6 +13,8 @@
 
 namespace vrtl {
 
+class Vga;
+
 class Cpu;
 class Machine;
 
@@ -43,6 +45,7 @@ private:
         uint64_t va = ~0ull, gpa = 0;
         uint8_t* host = nullptr; // or a device
         bool write = false;
+        Vga* planes = nullptr; // the device, if it is the VGA's planes and needs no lock
     };
     struct Cached {
         uint64_t va = ~0ull;
@@ -61,6 +64,7 @@ private:
     // Memory; these clear _ok where the CPU would fault.
     bool translate(uint64_t va, bool write, uint64_t& gpa);
     const Page* page(uint64_t va, bool write);
+    const Page* planes(uint64_t va, uint32_t bytes, bool write); // of an access that is all in the VGA's planes, else nullptr
     uint64_t linear(Seg seg, uint64_t offset, uint32_t bytes, bool write);
     uint64_t load(uint64_t va, uint32_t bytes);
     void store(uint64_t va, uint32_t bytes, uint64_t v);
@@ -77,6 +81,7 @@ private:
     bool step(const Insn& in);
     bool step_0f(const Insn& in);
     bool string(const Insn& in);
+    uint32_t plane_run(const Insn& in, bool from, uint32_t most);
     bool string_io(const Insn& in);
     bool multiply(const Insn& in, const Operand& o);
     bool ports_allowed() const;

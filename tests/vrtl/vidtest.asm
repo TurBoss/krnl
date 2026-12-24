@@ -53,6 +53,43 @@ start:
         cmp byte [fs:255], 0xAB
         je near fail
 
+        step 15                         ; words over the end of a page, and a copy of all planes by the latches
+        mov dx, 0x3C4
+        mov ax, 0x0302                  ; planes 0 and 1
+        out dx, ax
+        mov di, 0x0FF1
+        mov cx, 16
+        mov ax, 0x5AC3
+        rep stosw
+        mov dx, 0x3CE
+        mov ax, 0x0105                  ; write mode 1
+        out dx, ax
+        mov dx, 0x3C4
+        mov ax, 0x0F02
+        out dx, ax
+        push ds
+        push fs
+        pop ds
+        mov si, 0x0FF0
+        mov di, 0x2FF9
+        mov cx, 34
+        rep movsb
+        pop ds
+        mov dx, 0x3CE
+        mov ax, 0x0005
+        out dx, ax
+        mov ax, 0x0104                  ; reads plane 1
+        out dx, ax
+        expect byte [fs:0x2FF9], 0      ; from before the words
+        expect word [fs:0x2FFA], 0x5AC3
+        expect word [fs:0x3018], 0x5AC3 ; the last one
+        expect byte [fs:0x301A], 0
+        expect word [fs:0x2FFF], 0xC35A ; over the end of the page
+        mov ax, 0x0204                  ; plane 2 has what the first 256 bytes got, and nothing of the words
+        out dx, ax
+        expect byte [fs:0x2FFA], 0
+        expect word [fs:0x100F], 0
+
         mov dx, 0x3C8                   ; two colors by OUTS, one back by INS
         xor al, al
         out dx, al
