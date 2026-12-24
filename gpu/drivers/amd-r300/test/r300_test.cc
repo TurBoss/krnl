@@ -132,6 +132,7 @@ void open_card(CardKind k) {
     g_rig.open = [k] { open_card(k); };
     g_rig.units = fb::r300::kUnits, g_rig.cube_levels = true, g_rig.cube_border = true, g_rig.any_level = true;
     g_rig.bias_below = g_rig.bias_above = 32, g_rig.stipple4 = false, g_rig.subpixel = fb::r300::kSubpixels, g_rig.tiled_color = true;
+    g_rig.subpixel_bits = k == kRs480 ? 4 : 0; // the PVS chips snap before they clip, which the reference does not
     g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kB5G5R5A1Unorm, PipeFmt::kB4G4R4A4Unorm};
     g_rig.fragment = fragment;
     g_rig.border_in_format = true;
@@ -761,9 +762,6 @@ void test_programs(CardKind kind, uint32_t rounds) {
             drawn += want[i] != 0u;
             uint32_t e = err(got[i], want[i]);
             if (e > tol && edges && near(got, want, i) && near(want, got, i)) e = 0, ++moved;
-            // clip slivers: clipped vertices off the grid land on the card's 1/16 subpixels, the reference's 1/256; on the
-            // PVS the card's KIL decides centres on the plane by the interpolated distance
-            if (e > tol && pc.clip) e = 0, ++moved;
             if (e > tol && ++bad <= 4 && getenv("R300_DIFF")) printf("  %zu,%zu: %08x want %08x\n", i % kW, i / kW, got[i], want[i]);
             if (e > tol) worst = std::max(worst, e);
         }
