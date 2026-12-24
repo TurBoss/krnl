@@ -215,8 +215,8 @@ inline uint32_t flatten_tree_to_fdt(uint8_t* buf, size_t cap, TreeOps&& ops) {
     return static_cast<uint32_t>(total);
 }
 
-// A pointer as a client interface cell, computed when called: an argument array of constants would otherwise become
-// a table of absolute addresses, which ppc32's position independent prom_init cannot use before relocation
+// A pointer as a client interface cell, computed when called. ppc32's prom_init runs before start.S's relocation
+// and has no data relocation, so constant pointer arrays would carry link-time addresses.
 template <typename Cell>
 inline Cell cell_of(const void* p) {
     asm("" : "+r"(p));

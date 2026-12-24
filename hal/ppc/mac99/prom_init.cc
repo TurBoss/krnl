@@ -26,5 +26,5 @@ extern "C" void hal_prom_init(uint32_t of, uint32_t kern_lo, uint32_t kern_hi) {
     const hal::ofw::ClaimRange range{0x5000u, 128u << 20, kern_lo, kern_hi};
     const hal::ofw::ClaimedTree t =
         hal::ofw::flatten_claimed<uint32_t>([entry](uint32_t* a) { entry(a); }, kern_hi, range);
-    hal_prom_fdt_phys = t.base, hal_prom_fdt_size = t.size, hal_prom_fdt_tried = t.tried;
+    hal_prom_fdt_phys = static_cast<uint32_t>(t.base), hal_prom_fdt_size = t.size, hal_prom_fdt_tried = t.tried;
 }

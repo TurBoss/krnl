@@ -211,9 +211,8 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
     const uint64_t kern_end = (reinterpret_cast<uint64_t>(_kernel_end) + 0xFFFFFu) & ~0xFFFFFULL;
     hal::ofw::ClaimedTree tree;
     if (of_entry) {
-        const hal::ofw::ClaimRange range{0x4000u, 0xfffff000u, static_cast<uint32_t>(reinterpret_cast<uint64_t>(_kernel_start)),
-                                         static_cast<uint32_t>(kern_end)};
-        tree = hal::ofw::flatten_claimed<uint32_t>(hal_ofw_call, static_cast<uint32_t>(kern_end), range);
+        const hal::ofw::ClaimRange range{0x4000u, 0xfffff000u, reinterpret_cast<uint64_t>(_kernel_start), kern_end};
+        tree = hal::ofw::flatten_claimed<uint32_t>(hal_ofw_call, kern_end, range);
         if (tree.size && tree.base != kern_end)
             memmove(reinterpret_cast<void*>(kern_end), reinterpret_cast<const void*>(uintptr_t{tree.base}), tree.size);
     }
