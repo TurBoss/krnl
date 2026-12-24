@@ -913,12 +913,13 @@ void test_pictures(uint32_t rounds) {
         if (twice) st->ds.depth_func = PipeCompare::kEqual;
         if (twice) ok &= gpusrv::pipe_fixed_tris(dev(), *st, tri.b, cs); // equal depth: the same triangles again
         check(ok, "%s: draw: %s", g_where.c_str(), dev()->pipe_reason ? dev()->pipe_reason : "");
-        if (gpusrv::g_pipe_sw_draws != sw_before) ++t.software, inexact = false;
+        const bool soft = gpusrv::g_pipe_sw_draws != sw_before;
+        if (soft) ++t.software, inexact = false;
         if (caps.stencil_ops != 0xff && st->ds.stencil) check(g_notes.count("stencil operation") == inexact, "%s: note of the stencil operation", g_where.c_str());
         g_notes.erase("stencil operation");
         for (const std::string& n : g_notes) check(false, "%s: %s reported missing", g_where.c_str(), n.c_str());
         // the card compares alpha in alpha_bits: thresholds between two steps make the software do the same
-        if (f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
+        if (!soft && f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
             if (f->alpha_func == PipeCompare::kEqual) f->alpha_func = ref ? PipeCompare::kGreaterEqual : PipeCompare::kLessEqual;
             if (f->alpha_func == PipeCompare::kNotEqual) f->alpha_func = ref ? PipeCompare::kLess : PipeCompare::kGreater;
             const bool below = f->alpha_func == PipeCompare::kLess || f->alpha_func == PipeCompare::kGreaterEqual;
@@ -1313,7 +1314,37 @@ void test_render_to_texture(uint32_t rounds) {
     }
 }
 
-// What the hardware has not is named and the triangles are drawn. textured: with tex on unit 0
+uint32_t g_note_software; // notes note_in_software() saw drawn in software
+
+// A noted state the driver does not keep as a closest mode (FbDev::fixed_exact) drawn as gpu-srv does, in software,
+// and compared with the reference
+void note_in_software(const char* name, P::State& state, const Triangles& tri) {
+    if (!dev()->fixed_exact || dev()->fixed_exact(dev(), state)) return;
+    P::State st = state; // without a depth buffer the card has not
+    if (st.zs.valid() && !(dev()->pipe_fmt_caps(dev(), st.zs.fmt) & abi::kFmtCapRender)) st.zs = {};
+    P::Clear c;
+    c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks, c.depth = 1, rand4(c.color, 0, 1);
+    bool drawn = clear_both(st, c);
+    const std::vector<uint32_t> clear = pixels(st.color[0], false);
+    const uint64_t sw = gpusrv::g_pipe_sw_draws;
+    drawn &= gpusrv::pipe_fixed_tris(dev(), st, tri.b, color_surf(st.color[0]));
+    g_rig.finish();
+    if (gpusrv::g_pipe_sw_draws == sw) return; // software does not reach the memory: the closest mode
+    on_reference(st, nullptr, &tri.b);
+    std::vector<uint32_t> hw = pixels(st.color[0], true), ref = pixels(st.color[0], false);
+    const uint32_t tol = P::fmt_info(st.color[0].fmt).bytes == 2 ? 9 : 2; // a step of 5 bits
+    uint32_t differ = 0;
+    for (uint32_t i = 0; i < hw.size(); ++i) {
+        const uint32_t y = i / kW, row = st.rs.flags & abi::kPipeRsFragCoordLowerLeft ? kH - 1 - y : y;
+        if (st.rs.flags & abi::kPipeRsPolyStipple && !(st.rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1)) ref[i] = clear[i]; // the reference has no stipple
+        differ += distance(st.color[0].fmt, hw[i], ref[i]) > tol;
+    }
+    check(drawn && differ <= 4, "\"%s\" in software: %u pixels differ%s", name, differ, drawn ? "" : ", not drawn");
+    ++g_note_software;
+}
+
+// What the hardware has not is named and the triangles are drawn. textured: with tex on unit 0. Notes the driver does
+// not keep are drawn again in software.
 void expect_note(const char* name, const P::Texture* tex, const std::function<uint64_t()>& triangles, const std::function<void(P::State&, P::Fixed&)>& set) {
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
@@ -1326,13 +1357,14 @@ void expect_note(const char* name, const P::Texture* tex, const std::function<ui
     }
     set(*st, *f);
     Triangles tri;
-    random_triangles(tri, 1, tex ? 1 : 0, *st, false, false, false);
+    random_triangles(tri, 1, fb::tnl::tex_units(*st), *st, false, false, false); // coordinates of each unit, as tnl makes them
     tri.b.fill = true;
     g_notes.clear(), g_where = name;
     const uint64_t before = triangles();
     const bool ok = dev()->draw_tris(dev(), *st, tri.b);
     g_rig.finish();
     check(ok && g_notes.size() == 1 && g_notes.count(name) && triangles() == before + 1, "note \"%s\"", name);
+    note_in_software(name, *st, tri);
 }
 
 } // namespace

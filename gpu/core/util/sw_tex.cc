@@ -725,6 +725,24 @@ const TexUnit& unit_of(TexStage& ts, uint32_t un) {
 
 } // namespace
 
+bool texel_unpack(PipeFmt f, const uint8_t* p, float o[4], uint32_t i) {
+    switch (f) {
+#define SW_UNPACK_FMT(x)                                                                                               \
+    case PipeFmt::x: Px<PipeFmt::x>::unpack(p, o); return true;
+        SW_COLOR_FORMATS(SW_UNPACK_FMT)
+#undef SW_UNPACK_FMT
+    default: break;
+    }
+    FmtFns fn;
+    if (!pipe::fmt_info(f).compressed || !select_fns(f, fn)) return false;
+    TexUnit u; // the fetch of a block reads base only
+    u.base = p;
+    TexLevel lv;
+    lv.off = lv.slice = 0, lv.pitch = 0;
+    fn.fetch(u, lv, i & 3u, i >> 2 & 3u, 0, o);
+    return true;
+}
+
 void tex_stage_init(TexStage& ts, const uint8_t* vram, uint64_t vram_size, const pipe::TexBinding* binds) {
     ts.vram = vram, ts.vram_size = vram_size, ts.binds = binds, ts.ready = 0;
 }
