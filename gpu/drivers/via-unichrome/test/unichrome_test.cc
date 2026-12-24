@@ -49,7 +49,8 @@ void trace_map() {
     }
 }
 
-// Sources of a stage: the texture of its own unit, no other one; the combiner has no DOT3 and no 4x scale (Mesa)
+// Sources of a stage: the texture of its own unit, no other one; the combiner has no DOT3. A 4x scale is drawn in
+// software.
 void stage_env(abi::PipeTexEnv& e, uint32_t u) {
     auto fix = [u](uint32_t& s) {
         if (s >= static_cast<uint32_t>(PipeEnvSrc::kTexture0))
@@ -57,7 +58,6 @@ void stage_env(abi::PipeTexEnv& e, uint32_t u) {
     };
     for (int i = 0; i < 3; ++i) fix(e.src_rgb[i]), fix(e.src_a[i]);
     if (e.op_rgb >= static_cast<uint32_t>(PipeEnvOp::kDot3Rgb)) e.op_rgb = static_cast<uint32_t>(PipeEnvOp::kModulate);
-    e.shift_rgb = std::min(e.shift_rgb, 1u), e.shift_a = std::min(e.shift_a, 1u);
 }
 
 // A random scene the chip draws without notes (see the notes of prepare())
@@ -106,7 +106,7 @@ void open_card(uint16_t device = 0x3108) {
     };
     g_rig.name = d.info->name, g_rig.dev = &b, g_rig.vram = &g_emu.vram;
     g_rig.caps = {}, b.pipe_caps(dev(), g_rig.caps);
-    g_rig.units = U::kTexStages, g_rig.cube_levels = false, g_rig.lod_clamps = g_rig.lod_bias = false, g_rig.stipple4 = false;
+    g_rig.units = U::kTexStages, g_rig.cube_levels = false, g_rig.stipple4 = false; // LOD clamps and bias in software
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv | 1u << kAddEnv | 1u << kCombine;
     g_rig.in_range = true, g_rig.scene = scene;
     g_rig.open = [device] { open_card(device); }, g_rig.fragment = fragment, g_rig.old_hooks = nullptr;
@@ -225,6 +225,7 @@ void test_notes() {
         g_rig.finish();
         check(ok && g_notes.size() == 1 && g_notes.count(g_where) && g_emu.triangles == before + 1, "note \"%s\"", g_where.c_str());
     }
+    printf("notes: %u states drawn in software\n", g_note_software);
 }
 
 // The depth buffer of a window in the engine's Z24S8: gpu-srv sizes it and reads it back through the driver

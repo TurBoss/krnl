@@ -535,10 +535,30 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     return true;
 }
 
+// FbDev::fixed_exact: the notes of prepare, except closest modes of common paths (docs/gpu-3d-interface.md)
+bool fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"GL_CLAMP with linear filtering", nullptr};
+    return fixed_exact_by_notes(*self, [&] {
+        const tnl::Batch b; // filled polygons: the stipple applies
+        Draw d;
+        bool failed;
+        prepare(reinterpret_cast<UniDev*>(self), st, b, d, failed);
+    }, kKept);
+}
+
+// FbDev::cpu_tex_view: levels after each other in rows; depth above the stencil byte is not a format of the CPU
+bool cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    if (!t.driver_layout || hw_zs(t) || !flat_target(t.target) || level >= t.levels) return false;
+    v.off = t.mem.vram + level_offset(t, level), v.pitch = level_pitch(t, level), v.fmt = t.fmt;
+    v.width = level_dim(t.width, level), v.height = level_dim(t.height, level), v.slice = uint64_t{v.pitch} * v.height;
+    return v.off + v.slice <= self->vram_bytes;
+}
+
 void init_pipe(FbDev& b) {
     b.pipe_caps = pipe_caps, b.pipe_fmt_caps = pipe_fmt_caps;
     b.pipe_tex_size = pipe_tex_size, b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read, b.pipe_zs_size = pipe_zs_size;
     b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = draw_tris;
+    b.fixed_exact = fixed_exact, b.cpu_tex_view = cpu_tex_view;
     b.hw_stencil = true;
     // Mesa clipped all vertices to the viewport: what the engine does with others is not known
     b.tnl_coord_min = 0.0f, b.tnl_coord_max = kCoordMax;
