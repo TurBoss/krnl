@@ -12,8 +12,12 @@ flags="-std=c++20 -O1 -g -Wall -Wextra -Werror -fno-rtti -DKRNL_HOST_TEST -Iincl
 files="$src/test/draw_test.cc $src/draw.cc $src/pipe.cc $src/batch.cc $src/hwdb.cc $src/cg.cc $src/tex.cc gpu/core/pipe.cc \
 gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/util/sw_pipe.cc $(ls gpu/core/util/sw_pipe_*.cc) \
 gpu/core/util/sw_tex.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_compute.cc gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc"
-for f in $files; do echo "$f"; done | xargs -P 4 -I{} sh -c \
-    'o='$out'/$(echo {} | tr / _).o; [ "$o" -nt {} ] && [ -z "$(find '$src' -name "*.h" -newer "$o")" ] || '"${CXX:-g++} $flags"' -c {} -o $o' || exit 1
+# Objects stay while they are newer than every file of their dependency list (-MD, the shared headers too)
+export out flags CXX
+for f in $files; do echo "$f"; done | xargs -P 4 -n 1 sh -c '
+    o=$out/$(echo "$1" | tr / _).o
+    [ "$o" -nt "$1" ] && [ -f "$o.d" ] && [ -z "$(find $(sed -e "s/^[^:]*://" -e "s/[\\\\]//g" "$o.d") -newer "$o" 2>/dev/null | head -n 1)" ] && exit 0
+    exec ${CXX:-g++} $flags -MD -MF "$o.d" -c "$1" -o "$o"' sh || exit 1
 objs=""
 for f in $files; do objs="$objs $out/$(echo "$f" | tr / _).o"; done
 ${CXX:-g++} -fsanitize=address,undefined $objs rivr/build/librivr.a -lpthread -o $out/draw_test || exit 1
