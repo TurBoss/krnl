@@ -73,7 +73,7 @@ void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0,
 }
 
 struct Stats {
-    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0, smooth = 0, lower_left = 0, zout = 0, zclamp = 0;
+    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0, smooth = 0, lower_left = 0, zout = 0, zclamp = 0, stipple = 0;
     uint32_t tex_kinds[8] = {};
     uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_mirror = 0, level_targets = 0;
 };
@@ -209,6 +209,12 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     st.rs.flags = (rnd(2) ? abi::kPipeRsFrontCcw : 0u) | (rnd(4) == 0 ? abi::kPipeRsFlatFirst : 0u) |
                   (rnd(4) == 0 ? abi::kPipeRsClipHalfZ : 0u);
     st.rs.cull = static_cast<abi::PipeCull>(rnd(3));
+    // Polygon stipple, its rows from the top or the bottom
+    if (rnd(6) == 0) {
+        st.rs.flags |= abi::kPipeRsPolyStipple | (rnd(2) ? abi::kPipeRsFragCoordLowerLeft : 0u);
+        for (uint32_t& row : st.rs.poly_stipple) row = static_cast<uint32_t>(rng()) | (rnd(4) == 0 ? 0xf0f0f0f0u : 0u);
+        stats.stipple += tri;
+    }
     if (rnd(4) == 0) st.rs.flags |= abi::kPipeRsOffsetFill, st.rs.offset_factor = unit() * 2.0f, st.rs.offset_units = unit() * 4.0f;
     st.vp = {0, 0, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
     if (rnd(4) == 0) st.vp.znear = unit() * 0.3f, st.vp.zfar = 1.0f - unit() * 0.3f;
@@ -407,7 +413,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     if (emu) udr.prim = abi::PipePrim::kLines, ust.rs.line_width = 3.0f;
     if (sides) ust.rs.flags |= rnd(2) ? abi::kPipeRsLineSmooth : abi::kPipeRsLineStipple, ust.rs.line_pattern = 0xf0f0, ust.rs.line_factor = 1;
     if (unsup == 2) ust.rs.flags |= abi::kPipeRsDiscard;
-    if (unsup == 3) ust.rs.flags |= abi::kPipeRsPolyStipple;
+    if (unsup == 3) ust.rs.flags |= abi::kPipeRsDiscard | abi::kPipeRsPolyStipple;
     if (unsup == 4) ust.rs.poly_front = abi::PipePolyMode::kLine;
     r.fb.pipe_reason = nullptr;
     if ((unsup >= 1 && unsup <= 4) || emu || sides) {
@@ -432,6 +438,8 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
                 xb.enable = true, xb.logic = false, xb.eq_rgb = xb.eq_a = abi::PipeBlendEq::kAdd;
                 xb.src_rgb = xb.dst_rgb = xb.src_a = xb.dst_a = abi::PipeBlendFactor::kOne;
             }
+            // another stipple pattern with the same first row
+            for (uint32_t y = 1; y < 32; ++y) st.rs.poly_stipple[y] = rs.rs.poly_stipple[y] = static_cast<uint32_t>(rng());
             check(r.fb.pipe_draw(&r.fb, st, dr), "driver second pass");
             check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), rs, dr), "reference second pass");
         }
@@ -1085,7 +1093,7 @@ int main(int argc, char** argv) {
     Stats st;
     for (uint32_t i = 0; i < n; ++i)
         for (const Chip& c : chips) scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st);
-    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u depth clamped, %u writing the depth, %u into texture levels, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
-                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.zclamp, st.zout, st.level_targets, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
+    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u depth clamped, %u writing the depth, %u stippled, %u into texture levels, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
+                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.zclamp, st.zout, st.stipple, st.level_targets, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

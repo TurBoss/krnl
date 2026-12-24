@@ -244,6 +244,17 @@ bool Cg::layout() {
         if (spare == units) return fail("no spare sampler unit for TXF");
         if (!_s.fetch.push({unit, static_cast<uint8_t>(base + spare)})) return fail("out of memory");
     }
+    if (fs && _o.stipple) {
+        uint32_t spare = units;
+        for (uint32_t k = units; k-- > 0 && spare == units;) {
+            bool used = false;
+            for (const sh::Sampler& smp : _m.samplers) used |= smp.unit == k;
+            for (const Shader::Fetch& f : _s.fetch) used |= f.tex_id == k;
+            if (!used) spare = k;
+        }
+        if (spare == units) return fail("no spare sampler unit for the polygon stipple");
+        _s.stipple_unit = static_cast<uint8_t>(spare);
+    }
     u += static_cast<uint32_t>(_s.drv.size());
     _s.imm_base = u;
     if (!_s.imm.copy_from(_m.imm)) return fail("out of memory");
@@ -961,6 +972,17 @@ void Cg::prologue() {
         else emit(alu(Opc::kSet, Type::kF32, d, face, konst(0), {}, front));
     }
     if (_o.depth_clamp) depth_prologue();
+    if (_o.stipple) {
+        const uint32_t t = scratch();
+        emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(t, 0x3), isa::temp(0), konst(0x3d000000u), {}));
+        Inst ti;
+        ti.op = Opc::kTexld, ti.type = Type::kF32, ti.dst = isa::temp_dst(t), ti.src[0] = isa::temp(t), ti.tex_id = _s.stipple_unit;
+        emit(ti);
+        Inst k;
+        k.op = Opc::kTexkill, k.cond = Cond::kLez, k.type = Type::kF32, k.src[0] = isa::temp(t, isa::swiz_rep(0));
+        emit(k);
+        _s.kills = true;
+    }
     for (uint32_t i = 0; i < _back.size(); ++i)
         if (_m.inputs[i].sem == sh::Sem::kColor) {
             const Src c = isa::temp(_s.in_reg[i]), b = isa::temp(_back[i]);

@@ -343,6 +343,40 @@ bool shadow(S::TexTarget t) {
            t == TT::kShadow1DArray || t == TT::kShadowRect || t == TT::kShadowCubeArray;
 }
 
+// Polygon stipple textures by their rows: row y & 31 of the window has bit 31 - (x & 31) of pattern row y, or of row
+// h - 1 - y counted from the bottom (GL 2.1 section 3.5.6); kept for the driver's life, one per pattern and placement
+struct StippleTex {
+    uint32_t rows[32];
+    Bo bo;
+};
+gpu::Vec<StippleTex> g_stipple;
+
+P::Texture stipple_texture() {
+    P::Texture t;
+    t.fmt = abi::PipeFmt::kB8G8R8A8Unorm, t.target = abi::PipeTexTarget::k2D, t.driver_layout = true;
+    t.width = t.height = 32, t.levels = 1;
+    return t;
+}
+
+const Bo* stipple_tex(const Device& d, const P::State& st, uint32_t height) {
+    const bool lower = st.rs.flags & abi::kPipeRsFragCoordLowerLeft;
+    uint32_t rows[32];
+    for (uint32_t y = 0; y < 32; ++y) rows[y] = st.rs.poly_stipple[lower ? (height - 1 - y) & 31u : y];
+    for (const StippleTex& s : g_stipple)
+        if (!__builtin_memcmp(s.rows, rows, sizeof(rows))) return &s.bo;
+    StippleTex s;
+    __builtin_memcpy(s.rows, rows, sizeof(rows));
+    TexLayout l;
+    if (!tex_layout(d.id, stipple_texture(), l) || !bo_alloc(*g_pipe.dev, static_cast<uint32_t>(l.size), s.bo)) return nullptr;
+    for (uint32_t y = 0; y < 32; ++y)
+        for (uint32_t x = 0; x < 32; ++x) {
+            const uint32_t v = rows[y] >> (31 - x) & 1u ? 0xffffffffu : 0u;
+            __builtin_memcpy(s.bo.cpu + l.off[0] + pixel_offset(l.lv[0], x, y), &v, 4);
+        }
+    if (!g_stipple.push(s)) return bo_free(*g_pipe.dev, s.bo), nullptr;
+    return &g_stipple[g_stipple.size() - 1].bo;
+}
+
 // What the shaders do for the TE on the bound textures
 void tex_fixes(const Device& d, const P::State& st, const S::Module& m, uint32_t stage, CgOptions& o) {
     for (const S::Sampler& smp : m.samplers)
@@ -395,6 +429,22 @@ bool plan_textures(FbDev* self, const Device& d, const P::State& st, Plan& p) {
             if (b.tex.target != tex_target(smp.target)) return decline(self, "texture target", static_cast<uint32_t>(b.tex.target));
             if (b.samp.compare != abi::kPipeNone && !shadow(smp.target)) return decline(self, "comparison without a shadow sampler");
             if (!add(hw, b, v.opt.tex[smp.unit])) return false;
+        }
+        // The polygon stipple: a 32 x 32 texture of the pattern rows, repeated, nearest
+        if (pass && v.sh.stipple_unit != Shader::kNoReg) {
+            if (p.ntex >= te::kNUnits) return decline(self, "texture unit", v.sh.stipple_unit);
+            const Bo* bo = stipple_tex(d, st, p.height);
+            if (!bo) return decline(self, "out of memory for the polygon stipple");
+            TexUse& u = p.tex[p.ntex];
+            u = TexUse{};
+            P::TexBinding b;
+            b.tex = stipple_texture();
+            b.samp.min = b.samp.mag = abi::PipeFilter::kNearest, b.samp.mip = abi::PipeMipFilter::kNone;
+            b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kRepeat;
+            TexLayout l;
+            if (!tex_layout(d.id, b.tex, l)) return decline(self, "texture layout");
+            if (const char* why = tex_state(d.id, b, l, bo->gpu, 0, u.s)) return decline(self, why);
+            u.hw = v.sh.stipple_unit, ++p.ntex;
         }
         // TXF: nearest texels and levels, no bias, the whole LOD range
         for (const Shader::Fetch& f : v.sh.fetch) {
@@ -449,7 +499,7 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     if (P::target_samples(st) != 1) return decline(self, "multisampling");
     if (st.views > 1) return decline(self, "viewports");
     if (st.ncolor > 1) return decline(self, "render targets", st.ncolor);
-    constexpr uint32_t kRsOff = abi::kPipeRsPolyStipple | abi::kPipeRsDiscard;
+    constexpr uint32_t kRsOff = abi::kPipeRsDiscard;
     if (st.rs.flags & kRsOff) return decline(self, "raster state", st.rs.flags & kRsOff);
     if (st.rs.offset_clamp != 0.0f) return decline(self, "polygon offset clamp");
     if (st.rs.clip_mask) return decline(self, "clip distances");
@@ -485,6 +535,7 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     if (p.smooth) vo.psize_add = 2.0f, fo.point_smooth = true;
     vo.depth_clamp = fo.depth_clamp = st.rs.flags & abi::kPipeRsDepthClamp;
     fo.depth_offset = fo.depth_clamp && p.tris && (st.rs.flags & abi::kPipeRsOffsetFill);
+    fo.stipple = p.tris && (st.rs.flags & abi::kPipeRsPolyStipple);
     fo.face_front = !p.tris && reads(*st.fs_ir, S::Sem::kFrontFace);
     fo.pcoord_flip = p.prim == r3::kPrimPoints && (st.rs.flags & abi::kPipeRsPointSpriteLowerLeft) && reads(*st.fs_ir, S::Sem::kPointCoord);
     fo.front_ccw = (fo.two_side || (p.tris && reads(*st.fs_ir, S::Sem::kFrontFace))) && (st.rs.flags & abi::kPipeRsFrontCcw);
@@ -1017,6 +1068,7 @@ bool attach_clear(FbDev& fb) {
 bool attach_draw(FbDev& fb, Device& d) {
     g_lim = shader_limits(d.id);
     g_ident = {}, g_ident_n = 0;
+    g_stipple.clear();
     if (!bo_alloc(d, kPage, g_dummy)) return false;
     fb.pipe_caps = caps, fb.pipe_fmt_caps = fmt_caps;
     fb.pipe_shader_create = shader_create, fb.pipe_shader_destroy = shader_destroy;

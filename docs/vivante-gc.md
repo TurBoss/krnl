@@ -129,6 +129,10 @@ same plan. A draw:
   samplers compare it to the reference. Colour and depth target BOs sample in place when the TE reads their layout:
   tiled (rows padded to 16 need TEXTURE_HALIGN) or supertiled (SUPERTILED_TEXTURE); their cleared tiles are resolved
   first. Unused units get CONFIG0 0;
+- polygon stipple (Mesa util_pstipple): a 32 × 32 B8G8R8A8 texture of the pattern (texels 0 or all ones; rows from
+  the bottom of the target with kPipeRsFragCoordLowerLeft) on the highest FS sampler unit no sampler takes, nearest and
+  repeated; the FS prologue samples it at FragCoord / 32 and kills where it reads 0. One texture per pattern and
+  placement, kept while the driver is attached;
 - fragment depth: the PE takes it from t0.z after the shader (Mesa etnaviv_compiler_nir_ra.c REG_FRAG_DEPTH places
   the depth output there; no early depth test is enabled), so a depth output becomes a MOV to t0.z at the end;
 - depth clamp: the register database has no switch for z clipping (PA_ZFARCLIPPING at 0xa8c is undocumented, Mesa
@@ -162,7 +166,7 @@ same plan. A draw:
 
 Declined with a reason (no software path): BLT engine and instruction cache cores, other stages, quads and
 polygons, polygon modes, instancing, queries, stream output and stores, multisampling, several viewports or render targets,
-polygon stipple, rasterizer discard, polygon offset clamp, clip distances, depth bounds,
+rasterizer discard, polygon offset clamp, clip distances, depth bounds,
 dual source blending, separate stencil targets, FragCoord from the bottom, 32-bit indices without the feature, primitive
 restart before HALTI0, linear or foreign targets, shaders the compiler declines, and memory the GPU cannot reach.
 Textures: 3D and array textures before HALTI0 (Mesa etnaviv_screen.c:423-428), cube map arrays, seamless cube map
@@ -249,7 +253,7 @@ pipe_draw on the 3D pipe model and through the shared software pipe (`gpu::sw::s
 compares colour, depth and stencil. Scenes vary primitives, indices with restart, cull and winding, provoking vertex,
 clip range, depth range, polygon offset, scissor, depth functions and writes, two-sided stencil, two-sided colour, a
 front face input (also on points and lines), depth written by the FS, depth clamp (with narrow depth ranges and
-vertices beyond the clip range), all varyings of the core, points (sizes from the PA or the VS, sprites
+vertices beyond the clip range), polygon stipple (rows from the top or the bottom), all varyings of the core, points (sizes from the PA or the VS, sprites
 with t from the top or the bottom, smooth), lines, line strips and loops (widths with WIDE_LINE), blending, constant
 colour, component masks, logic ops, flat varyings, a uniform factor, the vertex format of the colour (float, half,
 8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and

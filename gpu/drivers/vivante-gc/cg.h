@@ -55,6 +55,7 @@ struct Shader {
     bool kills = false;
     uint8_t smooth_reg = kNoReg; // CgOptions::point_smooth
     uint8_t zw_reg = kNoReg;     // CgOptions::depth_clamp: the VS output, the FS input of clip z and w
+    uint8_t stipple_unit = kNoReg; // CgOptions::stipple
 
     uint32_t instructions() const { return static_cast<uint32_t>(code.size() / 4); }
 };
@@ -78,6 +79,9 @@ struct CgOptions {
     // takes the window depth from it (kDrvDepth: scale, offset, the range), with the polygon offset by its derivatives
     // (depth_offset, kDrvDepthOffset: factor, units in depth), and writes it clamped to the range
     bool depth_clamp = false, depth_offset = false;
+    // fragment shader: pixels where the polygon stipple texture (32 x 32, repeated, through the spare unit
+    // Shader::stipple_unit) reads 0 at FragCoord / 32 are killed (Mesa util_pstipple)
+    bool stipple = false;
     uint32_t tex[gpu::pipe::kMaxUnits] = {}; // per sampler unit of the module: kTex* below
     bool operator==(const CgOptions&) const = default;
 };
