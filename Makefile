@@ -3141,6 +3141,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_r600_fixed.o \
 	$(USER_DIR)/fb_r600_pipe.o \
 	$(USER_DIR)/fb_r600_compile.o \
+	$(USER_DIR)/fb_r600_prog.o \
 	$(RDNA_OBJS) \
 	$(USER_DIR)/fb_gcn.o \
 	$(USER_DIR)/fb_gcn_display.o \

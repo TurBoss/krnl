@@ -15,14 +15,8 @@ using abi::PipeFmt;
 using fixed::note;
 
 namespace {
-
-constexpr uint32_t kMaxDim = 8192, kUnits = abi::kPipeFixedUnits;
-
-struct FmtDesc {
-    uint32_t format, number, swap; // swap: CB COMP_SWAP, ~0: not a colour target
-    uint8_t sel[4];
-    uint8_t bpe, block;
-};
+constexpr uint32_t kUnits = abi::kPipeFixedUnits;
+} // namespace
 
 // Component 0 is in the lowest bits of a packed format and the first byte of the others (UNVERIFIED in AMD documents;
 // Mesa r600_texture.c:1590 r600_translate_colorswap gives the same)
@@ -39,6 +33,48 @@ bool fmt_desc(PipeFmt f, FmtDesc& o) {
     case PipeFmt::kBc1Unorm: o = {kFmtBc1, kNumUnorm, kNo, {kSelX, kSelY, kSelZ, kSelW}, 8, 4}; return true;
     case PipeFmt::kBc2Unorm: o = {kFmtBc2, kNumUnorm, kNo, {kSelX, kSelY, kSelZ, kSelW}, 16, 4}; return true;
     case PipeFmt::kBc3Unorm: o = {kFmtBc3, kNumUnorm, kNo, {kSelX, kSelY, kSelZ, kSelW}, 16, 4}; return true;
+    default: return prog_fmt_desc(f, o);
+    }
+}
+
+// Formats of the programmable pipe only (prog.cc); the fixed level keeps the ones above
+bool prog_fmt_desc(PipeFmt f, FmtDesc& o) {
+    constexpr uint32_t kStd = 0, kNo = ~0u;
+    constexpr uint8_t X = kSelX, Y = kSelY, Z = kSelZ, W = kSelW, O = kSel0, I = kSel1;
+    switch (f) {
+    case PipeFmt::kR16G16B16A16Float: o = {kFmt16_16_16_16Float, kNumFloat, kStd, {X, Y, Z, W}, 8, 1, true}; return true;
+    case PipeFmt::kR32G32B32A32Float: o = {kFmt32_32_32_32Float, kNumFloat, kStd, {X, Y, Z, W}, 16, 1, true}; return true;
+    case PipeFmt::kR32G32Float: o = {kFmt32_32Float, kNumFloat, kStd, {X, Y, O, I}, 8, 1, true}; return true;
+    case PipeFmt::kR16G16Float: o = {kFmt16_16Float, kNumFloat, kStd, {X, Y, O, I}, 4, 1, true}; return true;
+    case PipeFmt::kR32Float: o = {kFmt32Float, kNumFloat, kStd, {X, O, O, I}, 4, 1, true}; return true;
+    case PipeFmt::kR16Float: o = {kFmt16Float, kNumFloat, kStd, {X, O, O, I}, 2, 1, true}; return true;
+    case PipeFmt::kR8G8B8A8Snorm: o = {kFmt8_8_8_8, kNumSnorm, kStd, {X, Y, Z, W}, 4, 1, true}; return true;
+    case PipeFmt::kR8G8Snorm: o = {kFmt8_8, kNumSnorm, kNo, {X, Y, O, I}, 2, 1, true}; return true;
+    case PipeFmt::kR8Snorm: o = {kFmt8, kNumSnorm, kNo, {X, O, O, I}, 1, 1, true}; return true;
+    case PipeFmt::kR16G16B16A16Unorm: o = {kFmt16_16_16_16, kNumUnorm, kStd, {X, Y, Z, W}, 8, 1, true}; return true;
+    case PipeFmt::kR16G16B16A16Snorm: o = {kFmt16_16_16_16, kNumSnorm, kStd, {X, Y, Z, W}, 8, 1, true}; return true;
+    case PipeFmt::kR16G16Unorm: o = {kFmt16_16, kNumUnorm, kStd, {X, Y, O, I}, 4, 1, true}; return true;
+    case PipeFmt::kR16G16Snorm: o = {kFmt16_16, kNumSnorm, kStd, {X, Y, O, I}, 4, 1, true}; return true;
+    case PipeFmt::kR16Unorm: o = {kFmt16, kNumUnorm, kStd, {X, O, O, I}, 2, 1, true}; return true;
+    case PipeFmt::kR16Snorm: o = {kFmt16, kNumSnorm, kStd, {X, O, O, I}, 2, 1, true}; return true;
+    case PipeFmt::kR8G8B8A8Uint: o = {kFmt8_8_8_8, kNumUint, kStd, {X, Y, Z, W}, 4, 1, true}; return true;
+    case PipeFmt::kR8G8B8A8Sint: o = {kFmt8_8_8_8, kNumSint, kStd, {X, Y, Z, W}, 4, 1, true}; return true;
+    case PipeFmt::kR8G8Uint: o = {kFmt8_8, kNumUint, kNo, {X, Y, O, I}, 2, 1, true}; return true;
+    case PipeFmt::kR8G8Sint: o = {kFmt8_8, kNumSint, kNo, {X, Y, O, I}, 2, 1, true}; return true;
+    case PipeFmt::kR8Uint: o = {kFmt8, kNumUint, kNo, {X, O, O, I}, 1, 1, true}; return true;
+    case PipeFmt::kR8Sint: o = {kFmt8, kNumSint, kNo, {X, O, O, I}, 1, 1, true}; return true;
+    case PipeFmt::kR16G16B16A16Uint: o = {kFmt16_16_16_16, kNumUint, kStd, {X, Y, Z, W}, 8, 1, true}; return true;
+    case PipeFmt::kR16G16B16A16Sint: o = {kFmt16_16_16_16, kNumSint, kStd, {X, Y, Z, W}, 8, 1, true}; return true;
+    case PipeFmt::kR16G16Uint: o = {kFmt16_16, kNumUint, kStd, {X, Y, O, I}, 4, 1, true}; return true;
+    case PipeFmt::kR16G16Sint: o = {kFmt16_16, kNumSint, kStd, {X, Y, O, I}, 4, 1, true}; return true;
+    case PipeFmt::kR16Uint: o = {kFmt16, kNumUint, kStd, {X, O, O, I}, 2, 1, true}; return true;
+    case PipeFmt::kR16Sint: o = {kFmt16, kNumSint, kStd, {X, O, O, I}, 2, 1, true}; return true;
+    case PipeFmt::kR32G32B32A32Uint: o = {kFmt32_32_32_32, kNumUint, kStd, {X, Y, Z, W}, 16, 1, true}; return true;
+    case PipeFmt::kR32G32B32A32Sint: o = {kFmt32_32_32_32, kNumSint, kStd, {X, Y, Z, W}, 16, 1, true}; return true;
+    case PipeFmt::kR32G32Uint: o = {kFmt32_32, kNumUint, kStd, {X, Y, O, I}, 8, 1, true}; return true;
+    case PipeFmt::kR32G32Sint: o = {kFmt32_32, kNumSint, kStd, {X, Y, O, I}, 8, 1, true}; return true;
+    case PipeFmt::kR32Uint: o = {kFmt32, kNumUint, kStd, {X, O, O, I}, 4, 1, true}; return true;
+    case PipeFmt::kR32Sint: o = {kFmt32, kNumSint, kStd, {X, O, O, I}, 4, 1, true}; return true;
     default: return false;
     }
 }
@@ -46,6 +82,7 @@ bool fmt_desc(PipeFmt f, FmtDesc& o) {
 bool depth_fmt(PipeFmt f, uint32_t& db, uint32_t& bpe) {
     if (f == PipeFmt::kZ16Unorm) return db = kDepth16, bpe = 2, true;
     if (f == PipeFmt::kZ24UnormS8Uint) return db = kDepth8_24, bpe = 4, true;
+    if (f == PipeFmt::kZ32Float) return db = kDepth32Float, bpe = 4, true;
     return false;
 }
 
@@ -74,7 +111,7 @@ bool tex_surf(const R600Dev* d, const P::Texture& t, Surf& s) {
     if (!depth && !fmt_desc(t.fmt, f)) return false;
     s.bpe = depth ? bpe : f.bpe, s.block = depth ? 1 : f.block;
     s.levels = t.levels, s.layers = t.depth;
-    return surf_layout(s, t.width, t.height, k2dTiledThin1, d->tiling);
+    return surf_layout(s, t.width, t.height, k2dTiledThin1, d->tiling, t.target == abi::PipeTexTarget::k3D);
 }
 
 // Level (and layer) of a texture as an image in elements, in its format or raw
@@ -130,12 +167,6 @@ bool target_image(const R600Dev* d, const P::Surface& s, Image& img) {
     return img.width <= kMaxDim && img.height <= kMaxDim;
 }
 
-struct Depth {
-    Image img;
-    uint32_t format = 0;
-    bool stencil = false;
-};
-
 bool depth_image(const R600Dev* d, const P::Surface& s, Depth& z) {
     uint32_t bpe;
     if (!depth_fmt(s.fmt, z.format, bpe) || (!s.driver_zs && s.pitch)) return false;
@@ -189,7 +220,7 @@ uint32_t stencil_op(abi::PipeStencilOp op) {
     return kOp[static_cast<uint32_t>(op) & 7];
 }
 
-uint32_t wrap(abi::PipeWrap w) {
+uint32_t sampler_wrap(abi::PipeWrap w) {
     switch (w) {
     case abi::PipeWrap::kRepeat: return 0;
     case abi::PipeWrap::kMirroredRepeat: return 1;
@@ -210,7 +241,8 @@ void sampler_words(const P::Sampler& s, uint32_t levels, uint32_t* w) {
     const bool mips = levels > 1 && s.mip != abi::PipeMipFilter::kNone;
     const uint32_t mag = s.mag == abi::PipeFilter::kLinear, min = tnl::min_filter(s) == abi::PipeFilter::kLinear;
     const uint32_t mip = !mips ? 0 : s.mip == abi::PipeMipFilter::kLinear ? 2 : 1;
-    w[0] = wrap(s.wrap[0]) | wrap(s.wrap[1]) << 3 | wrap(s.wrap[2]) << 6 | mag << 9 | min << 12 | mip << 17 | 3u << 22;
+    w[0] = sampler_wrap(s.wrap[0]) | sampler_wrap(s.wrap[1]) << 3 | sampler_wrap(s.wrap[2]) << 6 | mag << 9 | min << 12 |
+           mip << 17 | 3u << 22;
     // Without mipmaps the clamped LOD still selects the min or mag filter (GL 2.1 3.8.8): no clamp to 0
     const float top = mips ? static_cast<float>(levels - 1) : 15.0f;
     w[1] = lod_fixed(s.min_lod, 0, top, 10) | lod_fixed(s.max_lod, 0, top, 10) << 10 |
@@ -219,8 +251,6 @@ void sampler_words(const P::Sampler& s, uint32_t levels, uint32_t* w) {
 }
 
 void wait_3d_idle(Commands& c) { c.set(kWaitUntil, kWait3dIdle); }
-
-} // namespace
 
 // --- draws ---
 
@@ -688,12 +718,12 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
 uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {
     uint32_t c = P::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u; // the T&L layer reads vertices
     FmtDesc fd;
-    if (fmt_desc(f, fd)) {
+    if (fmt_desc(f, fd) && !fd.prog) {
         c |= abi::kFmtCapFilter | (P::fmt_texture_by_caps(f) ? abi::kFmtCapTexture : 0u);
         if (fd.swap != ~0u) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     }
     uint32_t db, bpe;
-    return depth_fmt(f, db, bpe) ? c | abi::kFmtCapRender : c;
+    return depth_fmt(f, db, bpe) && f != PipeFmt::kZ32Float ? c | abi::kFmtCapRender : c;
 }
 
 void init_pipe(R600Dev* d) {

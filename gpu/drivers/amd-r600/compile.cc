@@ -250,7 +250,7 @@ private:
         for (const S::ConstBuf& c : m_.cbufs) {
             ConstPlace cp;
             cp.binding = c.binding, cp.base = static_cast<uint16_t>(base), cp.vec4s = static_cast<uint16_t>(c.vec4s);
-            if (c.vec4s > 256 || base + c.vec4s > 256) return "more than 256 constant vec4s";
+            if (c.vec4s > o_.max_const_vec4s || base + c.vec4s > o_.max_const_vec4s) return "too many constant vec4s";
             base += c.vec4s;
             info_.consts.push(cp);
         }
@@ -512,6 +512,10 @@ private:
             if (info_.position_gpr >= 0) {
                 const uint32_t g = static_cast<uint32_t>(info_.position_gpr);
                 o1(isa::kRecipIeee, R{g, 3}, isa::gpr(g, 3)); // the SPI gives w, kFragCoord 1/w
+                if (o_.frag_rows >= 0) {
+                    const uint32_t k = static_cast<uint32_t>(o_.frag_rows);
+                    o3(isa::kMulAddIeee, R{g, 1}, isa::gpr(g, 1), isa::cfile(k, 0), isa::cfile(k, 1));
+                }
             }
             if (face_slot_ >= 0) {
                 const uint32_t g = static_cast<uint32_t>(face_slot_);
@@ -1119,10 +1123,17 @@ private:
             static constexpr uint8_t kZero[4] = {4, 4, 4, 4};
             if (pos >= 0) add_export(isa::Export::kPos, 60, out_base_ + static_cast<uint32_t>(pos));
             else add_export(isa::Export::kPos, 60, 0, kZero);
-            for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
-                const S::Io& io = m_.outputs[o];
-                if (io.sem == Sem::kPointSize) add_export(isa::Export::kPos, 61, out_base_ + o, kX);
-                if (io.sem == Sem::kClipDist) add_export(isa::Export::kPos, 62 + io.index, out_base_ + o);
+            // The vectors after the position in the order of PA_CL_VS_OUT_CNTL: MISC, CCDIST0, CCDIST1, numbered as
+            // exported (UNVERIFIED in AMD documents, Mesa r600_shader.c next_pos_base)
+            uint32_t next = 61;
+            for (uint32_t o = 0; o < m_.outputs.size(); ++o)
+                if (m_.outputs[o].sem == Sem::kPointSize) add_export(isa::Export::kPos, next++, out_base_ + o, kX);
+            for (uint32_t k = 0; k < info_.clip_vecs; ++k) {
+                int32_t at = -1;
+                for (uint32_t o = 0; o < m_.outputs.size(); ++o)
+                    if (m_.outputs[o].sem == Sem::kClipDist && m_.outputs[o].index == k) at = static_cast<int32_t>(o);
+                if (at >= 0) add_export(isa::Export::kPos, next++, out_base_ + static_cast<uint32_t>(at));
+                else add_export(isa::Export::kPos, next++, 0, kZero);
             }
             for (uint32_t o = 0; o < m_.outputs.size(); ++o) {
                 const S::Io& io = m_.outputs[o];
@@ -1146,6 +1157,12 @@ private:
                     add_export(isa::Export::kPixel, io.index, out_base_ + o);
                     if (io.index + 1u > info_.color_exports) info_.color_exports = io.index + 1u;
                 }
+            }
+            // EXPORT_MODE counts the colour exports: targets the shader leaves alone get a masked one
+            for (uint32_t t = 0; t < info_.color_exports; ++t) {
+                bool have = false;
+                for (const auto& x : exports_) have = have || (x.type == isa::Export::kPixel && x.base == t);
+                if (!have) add_export(isa::Export::kPixel, t, 0, kMasked);
             }
             for (uint32_t o = 0; o < m_.outputs.size(); ++o)
                 if (m_.outputs[o].sem == Sem::kDepth) add_export(isa::Export::kPixel, 61, out_base_ + o, kX);

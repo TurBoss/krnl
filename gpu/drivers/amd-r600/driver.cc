@@ -64,8 +64,8 @@ void load_and_start(R600Dev* d) {
     const char* fw = fw_name(d->family);
     if (!reader.load(fw, "pfp", &pfp, &pfp_len, &legacy) || !reader.load(fw, "me", &me, &me_len, &legacy))
         d->state = "no-firmware";
-    else
-        (void)start(d, pfp, pfp_len, me, me_len);
+    else if (start(d, pfp, pfp_len, me, me_len))
+        init_prog(d); // the programmable level; the host rig keeps the fixed one of start()
     if (pfp) usr::free(pfp);
     if (me) usr::free(me);
 }

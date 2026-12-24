@@ -34,6 +34,8 @@ struct CompileOptions {
     bool two_side = false;         // FS: kColor n takes kBackColor n on back faces
     bool sin_normalized = false;   // SIN/COS take x / 2pi in [-0.5, 0.5] instead of radians in [-pi, pi]
     uint32_t max_gprs = 124;       // 128 less NUM_CLAUSE_TEMP_GPRS
+    uint32_t max_const_vec4s = 256; // constant file entries the module's buffers may take, from 0
+    int32_t frag_rows = -1;         // FS: constant with kFragCoord.y = .x * row + .y (gpu::pipe::coord_rows); -1: row
 };
 
 // SPI_PS_INPUT_CNTL_n and the GPR n of a fragment shader input slot

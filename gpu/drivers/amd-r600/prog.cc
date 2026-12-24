@@ -1,0 +1,1016 @@
+// AMD R600/R700: the programmable pipe: IR shaders compiled per vertex layout and fragment state, draws of every GL
+// primitive type with indices, instancing, constants, textures, 8 render targets, depth/stencil and clipping
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "common/mem.h"
+#include "compile.h"
+#include "drivers/common/fixed_util.h"
+#include "r600_internal.h"
+
+namespace fb::r600 {
+
+using namespace reg;
+namespace P = gpu::pipe;
+namespace S = gpu::shader;
+using abi::PipeFmt;
+
+namespace {
+
+// VS resources: vertex buffers 0-15, the values of unbound attributes, then the textures; 16 sampler units per stage
+constexpr uint32_t kResDefaults = 16, kVsTexBase = 17, kProgUnits = 16;
+constexpr uint32_t kFragRows = 255; // PS constant of the kFragCoord row transform
+constexpr uint32_t kTdVsSamplerBorderRed = 0xa600;
+constexpr uint32_t kPm4DrawIndex = 0x2b, kFmt32_32_32 = 47;
+constexpr uint32_t kRegPaSuPolyOffsetFrontScale = 0x28e00;
+constexpr uint32_t kFsTwoSide = 1;
+
+// One compiled variant of a shader in VRAM (FbDev::vram_take)
+struct Program {
+    uint64_t off = 0, bytes = 0;
+    uint8_t gprs = 1, stack = 1;
+    ShaderInfo info;
+    VsAttr attrs[P::kMaxAttribs]; // VS key
+    uint32_t key = 0;             // FS key
+};
+
+struct Shader {
+    S::Stage stage = S::Stage::kVertex;
+    gpu::Vec<Program*> variants;
+};
+
+R600Dev* dev_of(FbDev* self) { return reinterpret_cast<R600Dev*>(self); }
+
+// --- vertex formats (SQ_VTX_WORD1 DATA_FORMAT, NUM_FORMAT_ALL 0 norm 1 int 2 scaled, FORMAT_COMP_ALL) ---
+
+bool vtx_fmt(PipeFmt f, VsAttr& a) {
+    constexpr uint8_t X = kSelX, Y = kSelY, Z = kSelZ, W = kSelW, O = kSel0, I = kSel1;
+    enum : uint8_t { kNorm, kInt, kScaled };
+    struct V {
+        uint8_t format, num;
+        bool sign;
+        uint8_t sel[4];
+    } v;
+    switch (f) {
+    // float data as the engine's shaders fetch it: scaled and signed (UNVERIFIED that it matters)
+    case PipeFmt::kR32Float: v = {kFmt32Float, kScaled, true, {X, O, O, I}}; break;
+    case PipeFmt::kR32G32Float: v = {kFmt32_32Float, kScaled, true, {X, Y, O, I}}; break;
+    case PipeFmt::kR32G32B32Float: v = {kFmt32_32_32Float, kScaled, true, {X, Y, Z, I}}; break;
+    case PipeFmt::kR32G32B32A32Float: v = {kFmt32_32_32_32Float, kScaled, true, {X, Y, Z, W}}; break;
+    case PipeFmt::kR16Float: v = {kFmt16Float, kScaled, true, {X, O, O, I}}; break;
+    case PipeFmt::kR16G16Float: v = {kFmt16_16Float, kScaled, true, {X, Y, O, I}}; break;
+    case PipeFmt::kR16G16B16A16Float: v = {kFmt16_16_16_16Float, kScaled, true, {X, Y, Z, W}}; break;
+    case PipeFmt::kR8Unorm: v = {kFmt8, kNorm, false, {X, O, O, I}}; break;
+    case PipeFmt::kR8G8Unorm: v = {kFmt8_8, kNorm, false, {X, Y, O, I}}; break;
+    case PipeFmt::kR8G8B8A8Unorm: v = {kFmt8_8_8_8, kNorm, false, {X, Y, Z, W}}; break;
+    case PipeFmt::kB8G8R8A8Unorm: v = {kFmt8_8_8_8, kNorm, false, {Z, Y, X, W}}; break;
+    case PipeFmt::kR8Snorm: v = {kFmt8, kNorm, true, {X, O, O, I}}; break;
+    case PipeFmt::kR8G8Snorm: v = {kFmt8_8, kNorm, true, {X, Y, O, I}}; break;
+    case PipeFmt::kR8G8B8A8Snorm: v = {kFmt8_8_8_8, kNorm, true, {X, Y, Z, W}}; break;
+    case PipeFmt::kR8Uint: v = {kFmt8, kInt, false, {X, O, O, I}}; break;
+    case PipeFmt::kR8G8Uint: v = {kFmt8_8, kInt, false, {X, Y, O, I}}; break;
+    case PipeFmt::kR8G8B8A8Uint: v = {kFmt8_8_8_8, kInt, false, {X, Y, Z, W}}; break;
+    case PipeFmt::kR8Sint: v = {kFmt8, kInt, true, {X, O, O, I}}; break;
+    case PipeFmt::kR8G8Sint: v = {kFmt8_8, kInt, true, {X, Y, O, I}}; break;
+    case PipeFmt::kR8G8B8A8Sint: v = {kFmt8_8_8_8, kInt, true, {X, Y, Z, W}}; break;
+    case PipeFmt::kR8G8B8A8Uscaled: v = {kFmt8_8_8_8, kScaled, false, {X, Y, Z, W}}; break;
+    case PipeFmt::kR16Unorm: v = {kFmt16, kNorm, false, {X, O, O, I}}; break;
+    case PipeFmt::kR16G16Unorm: v = {kFmt16_16, kNorm, false, {X, Y, O, I}}; break;
+    case PipeFmt::kR16G16B16A16Unorm: v = {kFmt16_16_16_16, kNorm, false, {X, Y, Z, W}}; break;
+    case PipeFmt::kR16Snorm: v = {kFmt16, kNorm, true, {X, O, O, I}}; break;
+    case PipeFmt::kR16G16Snorm: v = {kFmt16_16, kNorm, true, {X, Y, O, I}}; break;
+    case PipeFmt::kR16G16B16A16Snorm: v = {kFmt16_16_16_16, kNorm, true, {X, Y, Z, W}}; break;
+    case PipeFmt::kR16Uint: v = {kFmt16, kInt, false, {X, O, O, I}}; break;
+    case PipeFmt::kR16G16Uint: v = {kFmt16_16, kInt, false, {X, Y, O, I}}; break;
+    case PipeFmt::kR16G16B16A16Uint: v = {kFmt16_16_16_16, kInt, false, {X, Y, Z, W}}; break;
+    case PipeFmt::kR16Sint: v = {kFmt16, kInt, true, {X, O, O, I}}; break;
+    case PipeFmt::kR16G16Sint: v = {kFmt16_16, kInt, true, {X, Y, O, I}}; break;
+    case PipeFmt::kR16G16B16A16Sint: v = {kFmt16_16_16_16, kInt, true, {X, Y, Z, W}}; break;
+    case PipeFmt::kR16G16Sscaled: v = {kFmt16_16, kScaled, true, {X, Y, O, I}}; break;
+    case PipeFmt::kR16G16B16A16Sscaled: v = {kFmt16_16_16_16, kScaled, true, {X, Y, Z, W}}; break;
+    case PipeFmt::kR32Uint: v = {kFmt32, kInt, false, {X, O, O, I}}; break;
+    case PipeFmt::kR32G32Uint: v = {kFmt32_32, kInt, false, {X, Y, O, I}}; break;
+    case PipeFmt::kR32G32B32Uint: v = {kFmt32_32_32, kInt, false, {X, Y, Z, I}}; break;
+    case PipeFmt::kR32G32B32A32Uint: v = {kFmt32_32_32_32, kInt, false, {X, Y, Z, W}}; break;
+    case PipeFmt::kR32Sint: v = {kFmt32, kInt, true, {X, O, O, I}}; break;
+    case PipeFmt::kR32G32Sint: v = {kFmt32_32, kInt, true, {X, Y, O, I}}; break;
+    case PipeFmt::kR32G32B32Sint: v = {kFmt32_32_32, kInt, true, {X, Y, Z, I}}; break;
+    case PipeFmt::kR32G32B32A32Sint: v = {kFmt32_32_32_32, kInt, true, {X, Y, Z, W}}; break;
+    default: return false;
+    }
+    a.format = v.format, a.num_format = v.num, a.signed_comp = v.sign;
+    // GL 4.2 signed normalization max(c / (2^(b-1) - 1), -1): SRF_MODE_ZERO_CLAMP_MINUS_ONE (R600_ISA VTX SRF_MODE_ALL 0)
+    a.srf_mode = false;
+    for (uint32_t c = 0; c < 4; ++c) a.dst_sel[c] = v.sel[c];
+    return true;
+}
+
+bool integer_number(uint32_t n) { return n == kNumUint || n == kNumSint; }
+bool float32_fmt(uint32_t format) {
+    return format == kFmt32Float || format == kFmt32_32Float || format == kFmt32_32_32_32Float;
+}
+uint32_t comp_bits(uint32_t format) {
+    switch (format) {
+    case kFmt16: case kFmt16_16: case kFmt16_16_16_16: case kFmt16Float: case kFmt16_16Float: case kFmt16_16_16_16Float:
+        return 16;
+    case kFmt32: case kFmt32_32: case kFmt32_32_32_32: case kFmt32Float: case kFmt32_32Float: case kFmt32_32_32_32Float:
+        return 32;
+    default: return 8;
+    }
+}
+// CB_COLOR_INFO BLEND_FLOAT32: "must be one for floating point components larger than 16-bits or non-floating
+// components larger than 12-bits, otherwise it must be 0" (R6xx_3D_Registers CB_COLOR0_INFO)
+bool blend_float32(const Image& img) {
+    return !integer_number(img.number) && comp_bits(img.format) > (img.number == kNumFloat ? 16u : 12u);
+}
+
+// --- caps ---
+
+void prog_caps(FbDev* self, abi::PipeCaps& c) {
+    const R600Dev* d = dev_of(self);
+    c.level = static_cast<uint32_t>(abi::PipeLevel::kSm4);
+    c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture |
+                 abi::kPipeFeatInteger | abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube |
+                 abi::kPipeFeatTexArray | abi::kPipeFeatTexCompressed | abi::kPipeFeatInstancing |
+                 abi::kPipeFeatIndepEnable | abi::kPipeFeatTexOffset;
+    // CB_BLEND0-7_CONTROL with PER_MRT_BLEND; UNVERIFIED that the R600 itself lacks them (Mesa r600_state.c:331)
+    if (d->family != Family::kR600) c.features |= abi::kPipeFeatIndepBlend;
+    c.max_tex_size = kMaxDim, c.max_cube_size = kMaxDim, c.max_layers = kMaxDim;
+    c.max_tex3d_size = 2048; // UNVERIFIED: Mesa r600_pipe.c 12 levels of 3D textures
+    c.max_fs_units = c.max_vs_units = kProgUnits, c.max_tex_bindings = kProgUnits;
+    c.max_targets = P::kMaxTargets, c.max_attribs = P::kMaxAttribs;
+    c.max_varyings = 24;    // of the 32 SPI inputs: room for position, face and back colours
+    c.max_cbuf_vec4s = 255; // the DX9 constant file of a stage less the kFragCoord row transform
+    c.max_point_size = gpu::fmath::bits(4095.0f), c.max_line_width = gpu::fmath::bits(4095.0f); // 12.4 radii
+    c.max_aniso = 1;
+    c.sample_counts = 1;
+}
+
+uint32_t prog_fmt_caps(FbDev* self, PipeFmt f) {
+    uint32_t c = 0;
+    VsAttr a;
+    if (vtx_fmt(f, a)) c |= abi::kFmtCapVertex;
+    FmtDesc fd;
+    if (fmt_desc(f, fd)) {
+        const bool plain = !integer_number(fd.number) && !float32_fmt(fd.format);
+        c |= abi::kFmtCapTexture | (plain ? abi::kFmtCapFilter : 0u);
+        if (fd.swap != ~0u) c |= abi::kFmtCapRender | (plain ? abi::kFmtCapBlend : 0u);
+        if (!fd.prog) c |= pipe_fmt_caps(self, f) & (abi::kFmtCapFilter | abi::kFmtCapBlend);
+    }
+    uint32_t db, bpe;
+    if (depth_fmt(f, db, bpe)) c |= abi::kFmtCapRender;
+    return c;
+}
+
+// Every target but buffers and multisampled textures in tiles; 3D levels halve their slices
+uint64_t prog_tex_size(FbDev* self, const P::Texture& t) {
+    using T = abi::PipeTexTarget;
+    if (t.samples > 1 || t.target == T::kBuffer || t.target == T::kCubeArray || t.width > kMaxDim ||
+        t.height > kMaxDim || t.depth > kMaxDim || (t.target == T::kCube && t.depth != 6))
+        return 0;
+    Surf s;
+    return tex_surf(dev_of(self), t, s) ? s.bytes : 0;
+}
+
+// --- shaders ---
+
+void free_program(R600Dev* d, Program* p) {
+    if (p->bytes) retire_later(d, p->off, p->bytes);
+    usr::destroy(p);
+}
+
+// p into VRAM of its own
+bool place(R600Dev* d, isa::Program& code, Program& p) {
+    FbDev& b = d->base;
+    p.bytes = (uint64_t{code.size()} * 4 + 255) & ~uint64_t{255};
+    if (!b.vram_take || !b.vram_take(&b, p.bytes, 256, p.off)) return p.bytes = 0, false;
+    auto* dst = reinterpret_cast<volatile uint32_t*>(d->vram + p.off);
+    for (uint32_t i = 0; i < code.size(); ++i) dst[i] = abi::cpu_to_le32(code.data()[i]);
+    d->new_code = true;
+    return true;
+}
+
+Program* build(R600Dev* d, const S::Module& m, CompileOptions& o, const char*& why) {
+    Program* p = usr::make<Program>();
+    if (!p) return why = "out of memory", nullptr;
+    isa::Program code(chip(d));
+    o.chip = chip(d);
+    why = compile(m, o, code, p->info);
+    if (why || !place(d, code, *p)) {
+        if (!why) why = "no video memory for the program";
+        usr::destroy(p);
+        return nullptr;
+    }
+    p->gprs = static_cast<uint8_t>(p->info.gprs ? p->info.gprs : 1);
+    // 4 subentries per entry fit every thread group width (ISA 3.6.5 table 3.5)
+    const uint32_t stack = p->info.stack_entries(4);
+    if (stack > 255) return why = "stack too deep", free_program(d, p), nullptr;
+    p->stack = static_cast<uint8_t>(stack);
+    return p;
+}
+
+void fs_options(CompileOptions& o, uint32_t key) {
+    o.two_side = key & kFsTwoSide;
+    o.frag_rows = static_cast<int32_t>(kFragRows), o.max_const_vec4s = kFragRows;
+    o.tex_resource_base = 0, o.sampler_base = 0;
+}
+
+// A generic layout for the first compile: every attribute as four floats of buffer 0
+void probe_layout(VsAttr* a) {
+    for (uint32_t i = 0; i < P::kMaxAttribs; ++i) {
+        a[i] = VsAttr{};
+        a[i].used = true;
+        vtx_fmt(PipeFmt::kR32G32B32A32Float, a[i]);
+    }
+}
+
+// Compiles once to decline what the compiler cannot do; the fragment shader keeps the result as its first variant
+P::Shader* prog_shader_create(FbDev* self, const S::Module& m) {
+    R600Dev* d = dev_of(self);
+    if (m.stage != S::Stage::kVertex && m.stage != S::Stage::kFragment)
+        return pipe_decline(*self, "shader: stage"), nullptr;
+    Shader* sh = usr::make<Shader>();
+    if (!sh) return nullptr;
+    sh->stage = m.stage;
+    CompileOptions o;
+    VsAttr layout[P::kMaxAttribs];
+    if (m.stage == S::Stage::kVertex) {
+        probe_layout(layout);
+        o.attrs = layout, o.nattrs = P::kMaxAttribs, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
+    } else {
+        fs_options(o, 0);
+    }
+    const char* why = nullptr;
+    Program* p = build(d, m, o, why);
+    if (!p || (m.stage == S::Stage::kFragment && !sh->variants.push(p))) {
+        if (p) free_program(d, p);
+        usr::destroy(sh);
+        return pipe_decline(*self, why ? why : "out of memory"), nullptr;
+    }
+    if (m.stage == S::Stage::kVertex) free_program(d, p);
+    return reinterpret_cast<P::Shader*>(sh);
+}
+
+void prog_shader_destroy(FbDev* self, P::Shader* s) {
+    R600Dev* d = dev_of(self);
+    Shader* sh = reinterpret_cast<Shader*>(s);
+    if (!sh) return;
+    for (Program* p : sh->variants) free_program(d, p);
+    usr::destroy(sh);
+}
+
+bool same_layout(const VsAttr* a, const VsAttr* b) {
+    for (uint32_t i = 0; i < P::kMaxAttribs; ++i) {
+        const VsAttr &x = a[i], &y = b[i];
+        if (x.used != y.used || x.resource != y.resource || x.format != y.format || x.num_format != y.num_format ||
+            x.signed_comp != y.signed_comp || x.srf_mode != y.srf_mode || x.offset != y.offset || x.mega != y.mega ||
+            x.divisor != y.divisor || __builtin_memcmp(x.dst_sel, y.dst_sel, 4))
+            return false;
+    }
+    return true;
+}
+
+Program* vs_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* layout, const char*& why) {
+    for (Program* p : sh->variants)
+        if (same_layout(p->attrs, layout)) return p;
+    CompileOptions o;
+    o.attrs = layout, o.nattrs = P::kMaxAttribs, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
+    Program* p = build(d, m, o, why);
+    if (!p) return nullptr;
+    __builtin_memcpy(p->attrs, layout, sizeof(p->attrs));
+    if (!sh->variants.push(p)) return why = "out of memory", free_program(d, p), nullptr;
+    return p;
+}
+
+Program* fs_program(R600Dev* d, Shader* sh, const S::Module& m, uint32_t key, const char*& why) {
+    for (Program* p : sh->variants)
+        if (p->key == key) return p;
+    CompileOptions o;
+    fs_options(o, key);
+    Program* p = build(d, m, o, why);
+    if (!p) return nullptr;
+    p->key = key;
+    if (!sh->variants.push(p)) return why = "out of memory", free_program(d, p), nullptr;
+    return p;
+}
+
+// --- draw state ---
+
+struct Target {
+    Image img;
+    bool on = false;
+};
+
+struct Frame {
+    Target color[P::kMaxTargets];
+    Depth z;
+    bool has_z = false;
+    P::Rect clip;
+};
+
+bool prepare_frame(R600Dev* d, const P::State& st, Frame& f) {
+    uint32_t w = kMaxDim, h = kMaxDim;
+    bool any = false;
+    for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
+        const P::Surface& s = st.color[i];
+        if (!s.valid()) continue;
+        if (s.samples > 1 || s.layers > 1 || !target_image(d, s, f.color[i].img))
+            return pipe_decline(d->base, "draw: colour target", i);
+        const Image& m = f.color[i].img;
+        if (m.number == kNumFloat && (st.rs.flags & abi::kPipeRsClampFragColor))
+            return pipe_decline(d->base, "draw: clamped float target", i);
+        // ROP3 "must be 0xcc (source) if BLEND_FLOAT32 is set for any enabled render target"
+        if (st.blend[0].logic && blend_float32(m)) return pipe_decline(d->base, "draw: logic operation on wide target", i);
+        f.color[i].on = any = true;
+        w = w < f.color[i].img.width ? w : f.color[i].img.width;
+        h = h < f.color[i].img.height ? h : f.color[i].img.height;
+    }
+    if (st.stencil.valid()) return pipe_decline(d->base, "draw: separate stencil");
+    if (st.zs.valid()) {
+        if (st.zs.samples > 1 || !depth_image(d, st.zs, f.z)) return pipe_decline(d->base, "draw: depth buffer");
+        f.has_z = any = true;
+        w = w < f.z.img.width ? w : f.z.img.width, h = h < f.z.img.height ? h : f.z.img.height;
+    }
+    if (!any) return pipe_decline(d->base, "draw: no target");
+    return fixed::clip_rect(st, w, h, f.clip) || true;
+}
+
+uint32_t vgt_prim(abi::PipePrim p) {
+    using Pr = abi::PipePrim;
+    switch (p) { // R6xx_3D_Registers VGT_PRIMITIVE_TYPE
+    case Pr::kPoints: return 1;
+    case Pr::kLines: return 2;
+    case Pr::kLineStrip: return 3;
+    case Pr::kTriangles: return 4;
+    case Pr::kTriangleFan: return 5;
+    case Pr::kTriangleStrip: return 6;
+    case Pr::kLineLoop: return 18;
+    case Pr::kQuads: return 19;
+    case Pr::kQuadStrip: return 20;
+    case Pr::kPolygon: return 21;
+    default: return 0;
+    }
+}
+
+bool filled(abi::PipePrim p) { return p >= abi::PipePrim::kTriangles && p <= abi::PipePrim::kPolygon; }
+
+// Texture of a sampler unit: the whole chain from its base level, with the format's DST_SEL after the view swizzle
+bool bind_image(const R600Dev* d, const P::Texture& t, Image& img) {
+    using T = abi::PipeTexTarget;
+    if (t.stencil || t.samples > 1 || t.first_layer || (t.layers && t.layers != t.depth) || (!t.driver_layout && !t.driver_zs)) return false;
+    FmtDesc f;
+    Surf s;
+    uint32_t db, bpe;
+    if (depth_fmt(t.fmt, db, bpe) || !fmt_desc(t.fmt, f) || !tex_surf(d, t, s)) return false;
+    const SurfLevel& l = s.level[0];
+    img.off = t.mem.vram, img.mode = l.mode, img.bpe = s.bpe, img.rows = l.height;
+    img.pitch = l.pitch * s.block, img.width = t.width;
+    img.height = t.target == T::k1D || t.target == T::k1DArray ? 1 : t.height;
+    img.format = f.format, img.number = f.number, img.swap = 0, img.tile_type = 0;
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint8_t sw = t.swizzle[c];
+        img.sel[c] = sw <= abi::kPipeSwzA ? f.sel[sw] : sw == abi::kPipeSwz0 ? uint8_t{kSel0} : uint8_t{kSel1};
+    }
+    switch (t.target) {
+    case T::k1D: img.dim = 0, img.depth = 1; break;
+    case T::k2D: case T::kRect: img.dim = 1, img.depth = 1; break;
+    case T::k3D: img.dim = 2, img.depth = t.depth; break;
+    case T::kCube: img.dim = 3, img.depth = 1; break; // one cube of 6 faces
+    case T::k1DArray: img.dim = 4, img.depth = t.depth; break;
+    case T::k2DArray: img.dim = 5, img.depth = t.depth; break;
+    default: return false;
+    }
+    const uint32_t top = t.levels - 1;
+    const uint32_t base = t.base_level < top ? t.base_level : top, last = t.max_level < top ? t.max_level : top;
+    img.base_level = static_cast<uint8_t>(base), img.last_level = static_cast<uint8_t>(last > base ? last : base);
+    img.mip_off = t.mem.vram + (s.levels > 1 ? s.level[1].offset : 0);
+    return img.off + s.bytes <= t.mem.vram + t.mem.size || s.bytes <= t.mem.size;
+}
+
+struct Unit {
+    Image img;
+    uint32_t samp[3];
+    uint32_t border[4];
+};
+
+bool prepare_units(R600Dev* d, const P::State& st, uint32_t stage, uint32_t mask, Unit* u) {
+    for (uint32_t i = 0; i < kProgUnits; ++i) {
+        if (!(mask >> i & 1)) continue;
+        const P::TexBinding& tb = st.tex[stage][i];
+        if (!tb.bound() || !bind_image(d, tb.tex, u[i].img)) return pipe_decline(d->base, "draw: texture", i);
+        if (tb.samp.compare != abi::kPipeNone || tb.samp.unnormalized || tb.samp.cube_faces)
+            return pipe_decline(d->base, "draw: sampler", i);
+        sampler_words(tb.samp, tb.tex.levels, u[i].samp);
+        if (tb.tex.target == abi::PipeTexTarget::k3D) { // Z_FILTER of the slices
+            const bool lin = tb.samp.min == abi::PipeFilter::kLinear || tb.samp.mag == abi::PipeFilter::kLinear;
+            u[i].samp[0] |= (lin ? 2u : 1u) << 15;
+        }
+        // The border colour skips DST_SEL: the view swizzle applied here (UNVERIFIED in AMD documents; Mesa
+        // PIPE_QUIRK_TEXTURE_BORDER_COLOR_SWIZZLE_R600, st_atom_sampler.c)
+        float bc[4];
+        P::fmt_border(tb.tex.fmt, tb.samp.border, bc);
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint8_t sw = tb.tex.swizzle[c];
+            u[i].border[c] = sw <= abi::kPipeSwzA ? f2u(bc[sw]) : f2u(sw == abi::kPipeSwz0 ? 0.0f : 1.0f);
+        }
+    }
+    return true;
+}
+
+// Attribute layout of the bound vertex state; unbound locations read the defaults buffer
+bool vertex_layout(R600Dev* d, const P::State& st, const S::Module& vs, VsAttr* a) {
+    for (uint32_t i = 0; i < P::kMaxAttribs; ++i) a[i] = VsAttr{};
+    for (const S::Io& io : vs.inputs) {
+        if (io.sem != S::Sem::kGeneric || io.index >= P::kMaxAttribs) continue;
+        VsAttr& v = a[io.index];
+        v.used = true;
+        const P::Attrib* at = nullptr;
+        for (uint32_t k = 0; k < st.nattrib; ++k)
+            if (st.attrib[k].location == io.index) at = &st.attrib[k];
+        if (!at || at->fmt == PipeFmt::kNone) {
+            v.resource = kResDefaults, v.offset = static_cast<uint16_t>(io.index * 16u);
+            v.format = kFmt32_32_32_32, v.num_format = 1; // the raw words
+            for (uint32_t c = 0; c < 4; ++c) v.dst_sel[c] = static_cast<uint8_t>(c);
+            continue;
+        }
+        if (at->slot >= P::kMaxVertexBuffers || at->offset > 0xffff || !vtx_fmt(at->fmt, v))
+            return pipe_decline(d->base, "draw: vertex attribute", io.index);
+        v.resource = at->slot, v.offset = static_cast<uint16_t>(at->offset);
+        v.divisor = st.vb[at->slot].divisor;
+    }
+    return true;
+}
+
+void emit_vtx_resource(Commands& c, uint32_t slot, uint64_t at, uint64_t bytes, uint32_t stride) {
+    const uint32_t res[7] = {static_cast<uint32_t>(at), static_cast<uint32_t>(bytes ? bytes - 1 : 0),
+                             static_cast<uint32_t>(at >> 32 & 0xff) | stride << 8, 0, 0, 0, 3u << 30};
+    c.resource(kResVs + slot, res);
+}
+
+void emit_consts(Commands& c, const P::State& st, uint32_t stage, const ShaderInfo& info, uint32_t base,
+                 const volatile uint8_t* vram, uint64_t vram_bytes) {
+    for (const ConstPlace& cp : info.consts) {
+        if (!cp.vec4s) continue;
+        const P::CBuf& b = st.cb[stage][cp.binding];
+        c.packet(kPm4SetAluConst, cp.vec4s * 4u + 1);
+        c.emit((base + cp.base) * 4u);
+        for (uint32_t i = 0; i < cp.vec4s * 4u; ++i) {
+            const uint64_t at = uint64_t{i} * 4;
+            uint32_t v = 0;
+            if (at + 4 <= b.bytes) {
+                if (b.cpu) v = abi::rd_le32(b.cpu + at);
+                else if (b.mem.vram + at + 4 <= vram_bytes && at + 4 <= b.mem.size)
+                    v = abi::rd_le32(const_cast<const uint8_t*>(vram + b.mem.vram + at)); // UBO: through the CPU
+            }
+            c.emit(v);
+        }
+    }
+}
+
+// BLEND_CLAMP "must be zero for uscaled, sscaled and float number types", BLEND_BYPASS set for uint and sint
+void emit_target_prog(Commands& c, const Image& img, uint32_t slot) {
+    const uint64_t at = mc(&c.d, img.off);
+    const uint32_t r = slot * 4, tiles = img.pitch / 8 * (img.rows / 8);
+    uint32_t info = cb_format(img.format) | cb_array_mode(img.mode) | cb_number_type(img.number) | cb_comp_swap(img.swap);
+    if (integer_number(img.number)) info |= kCbBlendBypass;
+    else if (img.number != kNumFloat) info |= kCbBlendClamp;
+    if (blend_float32(img)) info |= 1u << 23;
+    c.set(kCbColor0Base + r, static_cast<uint32_t>(at >> 8));
+    c.set(kCbColor0Size + r, (img.pitch / 8 - 1) | (tiles - 1) << 10);
+    c.set(kCbColor0View + r, 0u);
+    c.set(kCbColor0Info + r, info);
+    c.set(kCbColor0Tile + r, static_cast<uint32_t>(at >> 8));
+    c.set(kCbColor0Frag + r, static_cast<uint32_t>(at >> 8));
+    c.set(kCbColor0Mask + r, 0u);
+    c.base_update(2u << slot);
+}
+
+void emit_depth_prog(Commands& c, const Frame& f) {
+    if (!f.has_z) return c.set(kDbDepthInfo, 0u);
+    const Image& z = f.z.img;
+    c.set(kDbDepthBase, static_cast<uint32_t>(mc(&c.d, z.off) >> 8));
+    c.set(kDbDepthSize, (z.pitch / 8 - 1) | (z.pitch * z.rows / 64 - 1) << 10);
+    c.set(kDbDepthView, 0u);
+    c.set(kDbDepthInfo, db_format(f.z.format) | db_array_mode(z.mode));
+    c.base_update(1u);
+}
+
+void emit_blend(Commands& c, const P::State& st, const Frame& f, bool multiwrite, bool per_mrt) {
+    uint32_t control = (st.blend[0].logic ? rop3(st.blend[0].logic_op) : 0xccu) << 16;
+    uint32_t mask = 0;
+    for (uint32_t i = 0; i < P::kMaxTargets; ++i) {
+        if (!f.color[i].on) continue;
+        const P::Blend& b = st.blend[i];
+        if (b.enable && !st.blend[0].logic) control |= 1u << (8 + i);
+        mask |= (b.color_mask & 15u) << (4 * i);
+    }
+    if (multiwrite) control |= 2u;
+    auto bc = [](const P::Blend& b) {
+        return blend_half(b.src_rgb, b.dst_rgb, b.eq_rgb) | blend_half(b.src_a, b.dst_a, b.eq_a) << 16 | 1u << 29;
+    };
+    if (per_mrt) {
+        control |= 1u << 7;
+        uint32_t w[8];
+        for (uint32_t i = 0; i < 8; ++i) w[i] = bc(st.blend[i]);
+        c.set(kCbBlend0Control, w, 8);
+    }
+    c.set(kCbColorControl, control);
+    c.set(kCbBlendControl, bc(st.blend[0]));
+    const uint32_t k[4] = {f2u(st.blend_color[0]), f2u(st.blend_color[1]), f2u(st.blend_color[2]), f2u(st.blend_color[3])};
+    c.set(kCbBlendRed, k, 4);
+    c.set(kCbTargetMask, mask);
+}
+
+void emit_ds(Commands& c, const P::State& st, const Frame& f, bool fill) {
+    uint32_t control = 0;
+    if (f.has_z && st.ds.depth_test) {
+        control |= 1u << 1 | static_cast<uint32_t>(st.ds.depth_func) << 4;
+        if (st.ds.depth_write) control |= 1u << 2;
+    }
+    if (f.has_z && f.z.stencil && st.ds.stencil) {
+        const P::Stencil &a = st.ds.front, &k = fill ? st.ds.back : st.ds.front;
+        control |= 1u | (fill ? 1u << 7 : 0u);
+        control |= static_cast<uint32_t>(a.func) << 8 | stencil_op(a.fail) << 11 | stencil_op(a.zpass) << 14 |
+                   stencil_op(a.zfail) << 17;
+        control |= static_cast<uint32_t>(k.func) << 20 | stencil_op(k.fail) << 23 | stencil_op(k.zpass) << 26 |
+                   stencil_op(k.zfail) << 29;
+        c.set(kDbStencilRefMask, uint32_t{a.ref} | uint32_t{a.mask} << 8 | uint32_t{a.writemask} << 16);
+        c.set(kDbStencilRefMaskBf, uint32_t{k.ref} | uint32_t{k.mask} << 8 | uint32_t{k.writemask} << 16);
+    }
+    c.set(kDbDepthControl, control);
+    c.set(kDbRenderControl, 0u);
+}
+
+// Clip space to window: PA_CL_VPORT_*, PA_CL_VTE_CNTL with W itself (VTX_W0_FMT), the guard band within the
+// rasterizer's range (UNVERIFIED: 16384 of Mesa r600_viewport.c:194)
+void emit_viewport(Commands& c, const P::State& st) {
+    const P::Viewport& v = st.vp;
+    const bool half_z = st.rs.flags & abi::kPipeRsClipHalfZ;
+    const float sx = v.w * 0.5f, ox = v.x + sx, sy = v.h * 0.5f, oy = v.y + sy;
+    const float sz = half_z ? v.zfar - v.znear : (v.zfar - v.znear) * 0.5f;
+    const float oz = half_z ? v.znear : (v.zfar + v.znear) * 0.5f;
+    const uint32_t vp[6] = {f2u(sx), f2u(ox), f2u(sy), f2u(oy), f2u(sz), f2u(oz)};
+    c.set(kPaClVportXscale0, vp, 6);
+    c.set(kPaClVteCntl, 0x3fu | 1u << 10);
+    auto band = [](float scale, float offset) {
+        constexpr float kRange = 16383.0f;
+        const float s = scale < 0 ? -scale : scale, o = offset < 0 ? -offset : offset;
+        const float g = s > 0 ? (kRange - o) / s : 1.0f;
+        return g > 1.0f ? g : 1.0f;
+    };
+    const uint32_t gb[4] = {f2u(band(sy, oy)), f2u(1.0f), f2u(band(sx, ox)), f2u(1.0f)}; // VERT CLIP/DISC, HORZ
+    c.set(kPaClGbVertClipAdj, gb, 4);
+    const float zmin = v.znear < v.zfar ? v.znear : v.zfar, zmax = v.znear < v.zfar ? v.zfar : v.znear;
+    c.set(kPaScVportZmin0, f2u(zmin));
+    c.set(kPaScVportZmax0, f2u(zmax));
+}
+
+// What the engine's rectangles and the fixed level take for granted (emit_defaults)
+void restore_engine(Commands& c) {
+    c.set(kPaClVteCntl, 1u << 8 | 1u << 9);
+    c.set(kPaClClipCntl, 1u << 16);
+    c.set(kPaClVsOutCntl, 0u);
+    const uint32_t gb[4] = {f2u(1.0f), f2u(1.0f), f2u(1.0f), f2u(1.0f)};
+    c.set(kPaClGbVertClipAdj, gb, 4);
+    c.set(kPaScVportZmin0, f2u(0.0f));
+    c.set(kPaScVportZmax0, f2u(1.0f));
+    c.set(kSpiInterpControl0, 0u);
+    c.set(kVgtIndxOffset, 0u);
+    c.set(kVgtMaxVtxIndx, 0xffffffu);
+    c.set(kVgtMinVtxIndx, 0u);
+    c.set(kVgtMultiPrimIbResetEn, 0u);
+    c.set(kPaSuPolyOffsetDbFmtCntl, 0u);
+    c.set(kPaSuPolyOffsetClamp, 0u);
+    c.set(kPaSuLineCntl, 8u);
+    c.set(kCbShaderMask, 0xfu);
+    for (uint32_t i = 1; i < P::kMaxTargets; ++i) c.set(kCbColor0Info + i * 4, 0u);
+    c.set(kCbColorControl, 0xccu << 16);
+}
+
+uint32_t pack_12_4(float v) {
+    const float f = v * 16.0f;
+    return f <= 0 ? 0u : f >= 65535.0f ? 0xffffu : static_cast<uint32_t>(f + 0.5f);
+}
+
+void emit_raster(Commands& c, const P::State& st, const P::Draw& draw, const Frame& f, const Program& vs) {
+    const P::Raster& rs = st.rs;
+    const bool tri = filled(draw.prim);
+    uint32_t mode = (rs.flags & abi::kPipeRsFrontCcw) ? 0u : 1u << 2;
+    if (rs.cull == abi::PipeCull::kFront || rs.cull == abi::PipeCull::kFrontAndBack) mode |= 1u;
+    if (rs.cull == abi::PipeCull::kBack || rs.cull == abi::PipeCull::kFrontAndBack) mode |= 2u;
+    auto ptype = [](abi::PipePolyMode m) { return m == abi::PipePolyMode::kPoint ? 0u : m == abi::PipePolyMode::kLine ? 1u : 2u; };
+    if (tri && (rs.poly_front != abi::PipePolyMode::kFill || rs.poly_back != abi::PipePolyMode::kFill))
+        mode |= 1u << 3 | ptype(rs.poly_front) << 5 | ptype(rs.poly_back) << 8;
+    auto offset_on = [&](abi::PipePolyMode m) {
+        return (m == abi::PipePolyMode::kFill && rs.flags & abi::kPipeRsOffsetFill) ||
+               (m == abi::PipePolyMode::kLine && rs.flags & abi::kPipeRsOffsetLine) ||
+               (m == abi::PipePolyMode::kPoint && rs.flags & abi::kPipeRsOffsetPoint);
+    };
+    if (tri) mode |= (offset_on(rs.poly_front) ? 1u << 11 : 0u) | (offset_on(rs.poly_back) ? 1u << 12 : 0u);
+    else if (rs.flags & (draw.prim == abi::PipePrim::kPoints ? abi::kPipeRsOffsetPoint : abi::kPipeRsOffsetLine))
+        mode |= 1u << 13;
+    if (!(rs.flags & abi::kPipeRsFlatFirst)) mode |= 1u << 19; // PROVOKING_VTX_LAST
+    if (draw.indexed && st.ib.restart) mode |= 1u << 21;      // MULTI_PRIM_IB_ENA
+    c.set(kPaSuScModeCntl, mode);
+    // Polygon offset of the depth format (UNVERIFIED units: Mesa r600_state.c:253 r600_emit_polygon_offset)
+    float units = rs.offset_units;
+    uint32_t fmt = 0;
+    if (f.has_z && f.z.format == kDepth16) fmt = 0xf0u, units *= 4.0f;            // -16 bits
+    else if (f.has_z && f.z.format == kDepth32Float) fmt = 0xe9u | 1u << 8;       // -23, float
+    else fmt = 0xe8u, units *= 2.0f;                                              // -24 bits
+    c.set(kPaSuPolyOffsetDbFmtCntl, fmt);
+    c.set(kPaSuPolyOffsetClamp, f2u(rs.offset_clamp));
+    const uint32_t po[4] = {f2u(rs.offset_factor * 16.0f), f2u(units), f2u(rs.offset_factor * 16.0f), f2u(units)};
+    c.set(kRegPaSuPolyOffsetFrontScale, po, 4);
+    // Points: radius in 12.4 (R6xx_3D_Registers PA_SU_POINT_SIZE, MINMAX); lines: half width in 1/16 pixel
+    const uint32_t ps = pack_12_4(rs.point_size * 0.5f);
+    c.set(kPaSuPointSize, ps | ps << 16);
+    c.set(kPaSuPointMinmax, (rs.flags & abi::kPipeRsProgPointSize) ? 0xffffu << 16 : ps | ps << 16);
+    c.set(kPaSuLineCntl, pack_12_4(rs.line_width * 0.5f));
+    // Clipping against the view volume and the enabled clip distances; depth clamp leaves z unclipped
+    uint32_t clip = (rs.flags & abi::kPipeRsClipHalfZ) ? 1u << 19 : 0u;
+    if (rs.flags & abi::kPipeRsDepthClamp) clip |= 1u << 26 | 1u << 27;
+    c.set(kPaClClipCntl, clip);
+    const uint32_t have = (vs.info.clip_vecs >= 1 ? 0xfu : 0u) | (vs.info.clip_vecs >= 2 ? 0xf0u : 0u);
+    uint32_t out = rs.clip_mask & have;
+    if (vs.info.clip_vecs >= 1) out |= 1u << 22;
+    if (vs.info.clip_vecs >= 2) out |= 1u << 23;
+    if (vs.info.point_size) out |= 1u << 21; // the vector is exported either way
+    if (vs.info.point_size && (rs.flags & abi::kPipeRsProgPointSize)) out |= 1u << 16;
+    c.set(kPaClVsOutCntl, out);
+    // Lines and triangles stay within the viewport's pixels as in the software pipe (pixel centres inside)
+    int64_t x0 = f.clip.x, y0 = f.clip.y, x1 = int64_t{f.clip.x} + f.clip.w, y1 = int64_t{f.clip.y} + f.clip.h;
+    if (draw.prim != abi::PipePrim::kPoints) {
+        const P::Viewport& v = st.vp;
+        const float ylo = v.h < 0 ? v.y + v.h : v.y, yhi = v.h < 0 ? v.y : v.y + v.h;
+        auto edge = [](float e) { return static_cast<int64_t>(__builtin_ceilf(e - 0.5f)); };
+        x0 = x0 > edge(v.x) ? x0 : edge(v.x), x1 = x1 < edge(v.x + v.w) ? x1 : edge(v.x + v.w);
+        y0 = y0 > edge(ylo) ? y0 : edge(ylo), y1 = y1 < edge(yhi) ? y1 : edge(yhi);
+        if (x1 < x0) x1 = x0;
+        if (y1 < y0) y1 = y0;
+    }
+    emit_scissor(c, static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1), static_cast<uint32_t>(y1));
+}
+
+// SPI: the VS parameters by semantic, the FS inputs in their GPR order
+void emit_link(Commands& c, const P::State& st, const Program& vs, const Program& fs) {
+    const ShaderInfo &v = vs.info, &p = fs.info;
+    const uint32_t nparam = static_cast<uint32_t>(v.params.size());
+    c.set(kSpiVsOutConfig, (nparam ? nparam - 1 : 0) << 1);
+    uint32_t ids[10] = {};
+    for (uint32_t i = 0; i < nparam && i < 40; ++i) ids[i / 4] |= uint32_t{v.params[i]} << (i % 4 * 8);
+    c.set(kSpiVsOutId0, ids, 10);
+    const bool flat_colors = st.rs.flags & abi::kPipeRsFlatShade;
+    bool persp = false, linear = false, flat = false, sprite = false;
+    const uint32_t n = static_cast<uint32_t>(p.inputs.size());
+    for (uint32_t i = 0; i < n && i < 32; ++i) {
+        const PsInput& in = p.inputs[i];
+        const bool is_color = in.semantic >= 0x40 && in.semantic < 0x44;
+        const bool f = in.flat || (is_color && flat_colors);
+        uint32_t w = in.semantic | (in.sprite ? 1u : 0u) << 8; // DEFAULT_VAL 0 0 0 1 for no match
+        if (f) w |= 1u << 10, flat = true;
+        else if (in.kind == PsSlot::kParam && in.semantic) (in.linear ? linear : persp) = true;
+        if (in.linear) w |= 1u << 12;
+        if (in.sprite) w |= 1u << 17, sprite = true;
+        c.set(kSpiPsInputCntl0 + i * 4, w);
+    }
+    uint32_t c0 = (n ? n : 1u) | (persp || !linear ? 1u << 28 : 0u) | (linear ? 1u << 29 : 0u);
+    if (p.position_gpr >= 0) c0 |= 1u << 8 | static_cast<uint32_t>(p.position_gpr) << 10;
+    c.set(kSpiPsInControl0, c0);
+    uint32_t c1 = 0;
+    if (p.face_gpr >= 0) c1 |= 1u << 8 | 1u << 11 | static_cast<uint32_t>(p.face_gpr) << 12; // channel X, all bits
+    c.set(kSpiPsInControl1, c1);
+    uint32_t interp = flat ? 1u : 0u;
+    if (sprite) { // S, T, 0, 1; T is 1 at the bottom unless the origin is the lower left (SPI_INTERP_CONTROL_0)
+        interp |= 1u << 1 | 2u << 2 | 3u << 5 | 0u << 8 | 1u << 11;
+        if (st.rs.flags & abi::kPipeRsPointSpriteLowerLeft) interp |= 1u << 14;
+    }
+    c.set(kSpiInterpControl0, interp);
+    // PROVIDE_Z_TO_SPI with POSITION_ENA (UNVERIFIED: Mesa r600_state.c:2607)
+    c.set(kSpiInputZ, p.position_gpr >= 0 ? 1u : 0u);
+}
+
+void emit_programs(Commands& c, const R600Dev* d, const Program& vs, const Program& fs, uint32_t targets) {
+    const uint32_t first = d->family == Family::kR600 ? 1u << 28 : 0u; // UNCACHED_FIRST_INST of the R600
+    const uint32_t clamp = 1u << 21;                                     // DX10_CLAMP: NaN clamps to 0
+    c.set(kSqPgmStartVs, static_cast<uint32_t>(mc(d, vs.off) >> 8));
+    c.set(kSqPgmResourcesVs, vs.gprs | uint32_t{vs.stack} << 8 | clamp | first);
+    c.set(kSqPgmStartPs, static_cast<uint32_t>(mc(d, fs.off) >> 8));
+    c.set(kSqPgmResourcesPs, fs.gprs | uint32_t{fs.stack} << 8 | clamp | first);
+    // EXPORT_MODE "illegal to program this to all zeros": the compiler's masked export then
+    const uint32_t colors = fs.info.color_exports || fs.info.depth ? fs.info.color_exports : 1u;
+    c.set(kSqPgmExportsPs, colors << 1 | (fs.info.depth ? 1u : 0u));
+    uint32_t smask = 0;
+    for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+        if (targets >> i & 1) smask |= 0xfu << (4 * i);
+    c.set(kCbShaderMask, smask);
+    // Z_EXPORT_ENABLE, KILL_ENABLE; late Z when the shader decides about depth or coverage
+    const bool late = fs.info.depth || fs.info.kills;
+    c.set(kDbShaderControl, (fs.info.depth ? 1u : 0u) | (late ? 0u : 1u << 4) | (fs.info.kills ? 1u << 6 : 0u));
+}
+
+// 8-bit indices are not a VGT_INDEX_TYPE: widened into the vertex area
+uint64_t widen_indices(R600Dev* d, const P::State& st, const P::Draw& draw) {
+    const uint64_t src = st.ib.mem.vram + draw.first;
+    if (src + draw.count > d->base.vram_bytes || draw.first + uint64_t{draw.count} > st.ib.mem.size) return 0;
+    volatile uint8_t* cpu;
+    const uint64_t at = vertices(d, draw.count * 2u, cpu);
+    if (!at) return 0;
+    auto* dst = reinterpret_cast<volatile uint16_t*>(cpu);
+    for (uint32_t i = 0; i < draw.count; ++i) {
+        uint32_t v = d->vram[src + i];
+        if (st.ib.restart && v == (st.ib.restart_index & 0xff)) v = 0xffff;
+        dst[i] = abi::cpu_to_le16(static_cast<uint16_t>(v));
+    }
+    return at;
+}
+
+bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw) {
+    if (!vgt_prim(draw.prim)) return pipe_decline(*self, "draw: primitive type", static_cast<uint32_t>(draw.prim));
+    if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir) return pipe_decline(*self, "draw: shaders");
+    if (st.gs || st.tcs || st.tes || st.so.nbuf) return pipe_decline(*self, "draw: geometry, tessellation or stream output");
+    if (st.views > 1) return pipe_decline(*self, "draw: viewport arrays");
+    const uint32_t odd = abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth | abi::kPipeRsLineStipple |
+                         abi::kPipeRsPolyStipple | abi::kPipeRsMultisample | abi::kPipeRsDiscard;
+    if (st.rs.flags & odd) return pipe_decline(*self, "draw: smooth, stippled, multisampled or discarded primitives");
+    if (st.ms.alpha_to_coverage || st.ms.alpha_to_one) return pipe_decline(*self, "draw: alpha to coverage");
+    if (st.ds.bounds) return pipe_decline(*self, "draw: depth bounds");
+    if (st.edge.on) return pipe_decline(*self, "draw: edge flags");
+    for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+        if (st.blend[i].dual_source()) return pipe_decline(*self, "draw: dual source blending");
+    if (draw.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4)
+        return pipe_decline(*self, "draw: index size");
+    return true;
+}
+
+bool prog_draw_supported(FbDev* self, const P::State& st, const P::Draw& draw) {
+    if (!state_supported(self, st, draw)) return false;
+    Frame f;
+    return prepare_frame(dev_of(self), st, f);
+}
+
+bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
+    R600Dev* d = dev_of(self);
+    if (!d->ready) return false;
+    if (!draw.supported && !state_supported(self, st, draw)) return false;
+    retire(d);
+    Frame f;
+    if (!prepare_frame(d, st, f)) return false;
+    if (!f.clip.w || !f.clip.h || !draw.count || !draw.instances) return true;
+    Shader *vsh = reinterpret_cast<Shader*>(st.vs), *fsh = reinterpret_cast<Shader*>(st.fs);
+    VsAttr layout[P::kMaxAttribs];
+    if (!vertex_layout(d, st, *st.vs_ir, layout)) return false;
+    const char* why = nullptr;
+    const uint32_t key = (st.rs.flags & abi::kPipeRsTwoSide) ? kFsTwoSide : 0u;
+    Program* vs = vs_program(d, vsh, *st.vs_ir, layout, why);
+    Program* fs = vs ? fs_program(d, fsh, *st.fs_ir, key, why) : nullptr;
+    if (!vs || !fs) return pipe_decline(*self, why ? why : "draw: shader");
+    Unit vu[kProgUnits], fu[kProgUnits];
+    if (!prepare_units(d, st, 0, vs->info.samplers, vu) || !prepare_units(d, st, 1, fs->info.samplers, fu)) return false;
+
+    // Vertex buffers in place, moved by the base instance for per-instance data
+    struct Vb {
+        uint64_t at = 0, bytes = 0;
+        uint32_t stride = 0;
+        bool on = false;
+    } vb[P::kMaxVertexBuffers];
+    bool defaults = false;
+    for (uint32_t i = 0; i < P::kMaxAttribs; ++i) {
+        const VsAttr& a = layout[i];
+        if (!a.used) continue;
+        if (a.resource == kResDefaults) {
+            defaults = true;
+            continue;
+        }
+        const P::VertexBuffer& b = st.vb[a.resource];
+        Vb& v = vb[a.resource];
+        if (v.on) continue;
+        uint64_t skip = b.divisor ? uint64_t{draw.base_instance} * b.stride : 0;
+        if (!b.mem.size || b.mem.vram + b.mem.size > d->base.vram_bytes || skip >= b.mem.size || b.stride > 0x7ff)
+            return pipe_decline(*self, "draw: vertex buffer", a.resource);
+        v = {mc(d, b.mem.vram + skip), b.mem.size - skip, b.stride, true};
+    }
+    uint64_t defaults_at = 0;
+    if (defaults) {
+        volatile uint8_t* cpu;
+        defaults_at = vertices(d, P::kMaxAttribs * 16, cpu);
+        if (!defaults_at) return pipe_decline(*self, "draw: vertex room");
+        auto* w = reinterpret_cast<volatile uint32_t*>(cpu);
+        for (uint32_t i = 0; i < P::kMaxAttribs; ++i)
+            for (uint32_t c = 0; c < 4; ++c) w[i * 4 + c] = abi::cpu_to_le32(st.attrib_value[i][c]);
+    }
+    uint64_t ib = 0;
+    uint32_t index_bytes = 0;
+    if (draw.indexed) {
+        index_bytes = st.ib.index_bytes;
+        if (index_bytes == 1) {
+            ib = widen_indices(d, st, draw), index_bytes = 2;
+            if (!ib) return pipe_decline(*self, "draw: indices");
+        } else {
+            const uint64_t off = st.ib.mem.vram + uint64_t{draw.first} * index_bytes;
+            if (off & 1 || uint64_t{draw.first + draw.count} * index_bytes > st.ib.mem.size ||
+                st.ib.mem.vram + st.ib.mem.size > d->base.vram_bytes)
+                return pipe_decline(*self, "draw: index buffer");
+            ib = mc(d, off);
+        }
+    }
+
+    hdp_flush(d);
+    Commands c(*d);
+    c.sync(kCoherTcAction | kCoherVcAction | (d->new_code ? kCoherShAction : 0u));
+    d->new_code = false;
+    uint32_t targets = 0;
+    for (uint32_t i = 0; i < P::kMaxTargets; ++i) {
+        if (f.color[i].on) {
+            emit_target_prog(c, f.color[i].img, i);
+            targets |= 1u << i;
+        } else {
+            c.set(kCbColor0Info + i * 4, 0u);
+        }
+    }
+    emit_depth_prog(c, f);
+    const bool multiwrite = st.fs_ir->color0_all && fs->info.color_exports == 1;
+    const uint32_t written = multiwrite ? targets : targets & ((1u << fs->info.color_exports) - 1u);
+    emit_blend(c, st, f, multiwrite, d->family != Family::kR600);
+    emit_ds(c, st, f, filled(draw.prim));
+    emit_viewport(c, st);
+    emit_raster(c, st, draw, f, *vs);
+    emit_programs(c, d, *vs, *fs, written);
+    emit_link(c, st, *vs, *fs);
+    c.set(kSxAlphaTestControl, 0u);
+    // Constants: PS from 0, VS from 256 (DX9_CONSTS); the row transform of kFragCoord
+    emit_consts(c, st, 1, fs->info, 0, d->vram, d->base.vram_bytes);
+    emit_consts(c, st, 0, vs->info, 256, d->vram, d->base.vram_bytes);
+    if (fs->info.position_gpr >= 0) {
+        uint32_t h = f.clip.y + f.clip.h;
+        for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+            if (f.color[i].on) h = f.color[i].img.height;
+        if (!targets && f.has_z) h = f.z.img.height;
+        const P::CoordRows r = P::coord_rows(st.rs.flags, st.rs.coord_row, h);
+        const float k[4] = {r.scale, r.offset, 0, 0};
+        c.alu_const(kFragRows, k, 1);
+    }
+    if (vs->info.samplers || fs->info.samplers) wait_3d_idle(c);
+    for (uint32_t s = 0; s < 2; ++s) {
+        const uint32_t mask = s ? fs->info.samplers : vs->info.samplers;
+        const Unit* u = s ? fu : vu;
+        for (uint32_t i = 0; i < kProgUnits; ++i) {
+            if (!(mask >> i & 1)) continue;
+            emit_texture(c, s ? kResPs + i : kResVs + kVsTexBase + i, u[i].img);
+            c.sampler((s ? kSampPs : kSampVs) + i, u[i].samp);
+            c.set((s ? kTdPsSamplerBorderRed : kTdVsSamplerBorderRed) + i * 16, u[i].border, 4);
+        }
+    }
+    for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i)
+        if (vb[i].on) emit_vtx_resource(c, i, vb[i].at, vb[i].bytes, vb[i].stride);
+    if (defaults) emit_vtx_resource(c, kResDefaults, defaults_at, P::kMaxAttribs * 16, 0);
+
+    // VGT: R0.x is the index plus VGT_INDX_OFFSET (base vertex, or the first vertex of an array draw)
+    c.set(kVgtPrimitiveType, vgt_prim(draw.prim));
+    c.set(kVgtIndxOffset, static_cast<uint32_t>(draw.indexed ? draw.base_vertex : static_cast<int32_t>(draw.first)));
+    c.set(kVgtMinVtxIndx, 0u);
+    c.set(kVgtMaxVtxIndx, 0xffffffu);
+    const bool restart = draw.indexed && st.ib.restart;
+    c.set(kVgtMultiPrimIbResetEn, restart ? 1u : 0u);
+    if (restart)
+        c.set(kVgtMultiPrimIbResetIndx, st.ib.index_bytes == 1 ? 0xffffu : st.ib.index_bytes == 2 ? st.ib.restart_index & 0xffff
+                                                                                                   : st.ib.restart_index);
+    c.packet(kPm4IndexType, 1);
+    c.emit(index_bytes == 4 ? 1u : 0u);
+    c.packet(kPm4NumInstances, 1);
+    c.emit(draw.instances);
+    if (draw.indexed) {
+        c.packet(kPm4DrawIndex, 4);
+        c.emit(static_cast<uint32_t>(ib));
+        c.emit(static_cast<uint32_t>(ib >> 32 & 0xff));
+        c.emit(draw.count);
+        c.emit(0u); // DI_SRC_SEL_DMA
+    } else {
+        c.packet(kPm4DrawIndexAuto, 2);
+        c.emit(draw.count);
+        c.emit(2u); // DI_SRC_SEL_AUTO_INDEX
+    }
+    for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+        if (f.color[i].on) {
+            const Image& m = f.color[i].img;
+            c.sync(kCoherCbAction | (kCoherCb0DestBase << i), m.off, uint64_t{m.pitch} * m.rows * m.bpe);
+        }
+    if (f.has_z) c.sync(kCoherDbAction | kCoherDbDestBase, f.z.img.off, uint64_t{f.z.img.pitch} * f.z.img.rows * f.z.img.bpe);
+    restore_engine(c);
+    return c.post() || pipe_decline(*self, "draw: ring");
+}
+
+// One pass per colour target with the engine's fill shader, depth and stencil with the first; integer targets take
+// the colour words themselves ("int in shader", R6xx_3D_Registers CB_COLOR0_INFO NUMBER_TYPE)
+bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
+    R600Dev* d = dev_of(self);
+    if (!d->ready) return false;
+    const bool all = clr.mask & abi::kPipeClearNoMasks;
+    Image color[P::kMaxTargets];
+    uint32_t targets = 0, w = kMaxDim, h = kMaxDim;
+    if (clr.mask & abi::kPipeClearColor)
+        for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
+            const P::Surface& s = st.color[i];
+            if (!s.valid() || (!all && !(st.blend[i].color_mask & 15u))) continue;
+            if (s.samples > 1 || s.layers > 1 || !target_image(d, s, color[i])) return pipe_decline(*self, "clear: colour buffer", i);
+            targets |= 1u << i;
+            w = w < color[i].width ? w : color[i].width, h = h < color[i].height ? h : color[i].height;
+        }
+    Depth z;
+    const bool depth = (clr.mask & abi::kPipeClearDepth) && st.zs.valid() && (all || st.ds.depth_write);
+    bool stencil = (clr.mask & abi::kPipeClearStencil) && st.zs.valid();
+    if (depth || stencil) {
+        if (!depth_image(d, st.zs, z)) return pipe_decline(*self, "clear: depth buffer");
+        stencil = stencil && z.stencil;
+        w = w < z.img.width ? w : z.img.width, h = h < z.img.height ? h : z.img.height;
+    }
+    const uint32_t planes = stencil ? (all ? 255u : st.ds.front.writemask) : 0u;
+    if (!targets && !depth && !planes) return true;
+    P::Rect clip;
+    if (!fixed::clip_rect(st, w, h, clip)) return true;
+    retire(d);
+    bool zs = depth || planes;
+    for (uint32_t i = 0; i < P::kMaxTargets && (targets || zs); ++i) {
+        const bool col = targets >> i & 1;
+        if (!col && (targets || i + 1 < P::kMaxTargets)) continue;
+        volatile uint8_t* cpu;
+        const uint64_t vb = vertices(d, 6 * 16, cpu);
+        if (!vb) return false;
+        const float x0 = static_cast<float>(clip.x), y0 = static_cast<float>(clip.y);
+        const float x1 = x0 + static_cast<float>(clip.w), y1 = y0 + static_cast<float>(clip.h);
+        const float zv = clr.depth < 0 ? 0 : clr.depth > 1 ? 1 : clr.depth;
+        const float corner[6][2] = {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y0}, {x1, y1}, {x0, y1}};
+        auto* v = reinterpret_cast<volatile uint32_t*>(cpu);
+        for (const auto& k : corner) {
+            v[0] = abi::cpu_to_le32(f2u(k[0]));
+            v[1] = abi::cpu_to_le32(f2u(k[1]));
+            v[2] = abi::cpu_to_le32(f2u(zv));
+            v[3] = abi::cpu_to_le32(f2u(1.0f));
+            v += 4;
+        }
+        hdp_flush(d);
+        Commands c(*d);
+        c.sync(kCoherVcAction);
+        if (col) emit_target_prog(c, color[i], 0);
+        else c.set(kCbColor0Info, 0u);
+        Frame f;
+        f.has_z = zs, f.z = z;
+        emit_depth_prog(c, f);
+        c.set(kCbColorControl, 0xccu << 16);
+        c.set(kCbBlendControl, 1u | 1u << 16);
+        c.set(kCbTargetMask, col ? (all ? 15u : st.blend[i].color_mask & 15u) : 0u);
+        uint32_t control = 0;
+        if (zs && depth) control |= 1u << 1 | 1u << 2 | 7u << 4;
+        if (zs && planes) {
+            control |= 1u | 7u << 8 | 2u << 14 | 2u << 11 | 2u << 17;
+            c.set(kDbStencilRefMask, uint32_t{clr.stencil} | 255u << 8 | planes << 16);
+        }
+        c.set(kDbDepthControl, control);
+        c.set(kDbShaderControl, 1u << 4);
+        c.set(kDbRenderControl, 0u);
+        c.set(kSxAlphaTestControl, 0u);
+        c.set(kPaSuScModeCntl, 0u);
+        emit_scissor(c, clip.x, clip.y, clip.x + clip.w, clip.y + clip.h);
+        emit_shaders(c, d->vs_clear, d->vs_clear_gprs, d->ps_fill, d->ps_fill_gprs, 1, 0);
+        if (col && integer_number(color[i].number)) {
+            float k[4];
+            __builtin_memcpy(k, clr.color_bits, sizeof(k));
+            c.alu_const(0, k, 1);
+        } else {
+            c.alu_const(0, clr.color, 1);
+        }
+        const uint32_t res[7] = {static_cast<uint32_t>(vb), 6 * 16 - 1, static_cast<uint32_t>(vb >> 32 & 0xff) | 16u << 8,
+                                 0, 0, 0, 3u << 30};
+        c.resource(kResVs, res);
+        c.set(kVgtPrimitiveType, 4u);
+        c.packet(kPm4IndexType, 1);
+        c.emit(0);
+        c.packet(kPm4NumInstances, 1);
+        c.emit(1);
+        c.packet(kPm4DrawIndexAuto, 2);
+        c.emit(6);
+        c.emit(2);
+        if (col) c.sync(kCoherCbAction | kCoherCb0DestBase, color[i].off, uint64_t{color[i].pitch} * color[i].rows * color[i].bpe);
+        if (zs) c.sync(kCoherDbAction | kCoherDbDestBase, z.img.off, uint64_t{z.img.pitch} * z.img.rows * z.img.bpe);
+        if (!c.post()) return pipe_decline(*self, "clear: ring");
+        zs = false;
+        targets &= ~(1u << i);
+    }
+    return true;
+}
+
+} // namespace
+
+// The programmable level replaces the fixed one: gpu-srv then runs fixed-function GL through generated shaders
+void init_prog(R600Dev* d) {
+    FbDev& b = d->base;
+    b.pipe_caps = prog_caps, b.pipe_fmt_caps = prog_fmt_caps;
+    b.pipe_tex_size = prog_tex_size;
+    b.pipe_shader_create = prog_shader_create, b.pipe_shader_destroy = prog_shader_destroy;
+    b.pipe_draw = prog_draw, b.pipe_draw_supported = prog_draw_supported, b.pipe_clear = prog_clear;
+    b.draw_tris = nullptr;
+    // DX10_CLAMP of the R600 itself is in SQ_CONFIG (R6xx_3D_Registers: "NOT USED IN R6XX DERIVATIVES")
+    if (d->family == Family::kR600) w32(d, kSqConfig, r32(d, kSqConfig) | 1u << 4);
+}
+
+} // namespace fb::r600

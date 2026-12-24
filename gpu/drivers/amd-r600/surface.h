@@ -20,6 +20,7 @@ struct SurfLevel {
     uint32_t pitch = 0;       // elements (blocks) per row, a multiple of 8
     uint32_t height = 0;      // rows of elements, padded
     uint32_t slice_bytes = 0; // of one layer or face
+    uint32_t slices = 1;      // layers, faces or 3D slices of the level
     reg::ArrayMode mode = reg::kLinearAligned;
 };
 
@@ -66,7 +67,9 @@ inline void mode_align(reg::ArrayMode m, uint32_t bpe, const Tiling& t, uint32_t
 // chains"); level 1 starts at the base alignment, the others follow without gaps (Linux r600_cs.c:1411). A 2D tiled
 // level narrower or lower than a macro tile and all after it are 1D tiled, as the texture unit takes them (libdrm
 // radeon_surface.c:179 surf_minify; UNVERIFIED in AMD documents).
-inline bool surf_layout(Surf& s, uint32_t width, uint32_t height, reg::ArrayMode mode, const Tiling& t) {
+// volume: layers are the slices of a 3D texture, which halve with each level (rounded up to powers of two after level 0)
+inline bool surf_layout(Surf& s, uint32_t width, uint32_t height, reg::ArrayMode mode, const Tiling& t,
+                        bool volume = false) {
     if (!s.levels || s.levels > kMaxLevels || !width || !height || !s.layers) return false;
     uint32_t pa, ha, base;
     mode_align(mode, s.bpe, t, pa, ha, base);
@@ -90,7 +93,9 @@ inline bool surf_layout(Surf& s, uint32_t width, uint32_t height, reg::ArrayMode
         l.slice_bytes = static_cast<uint32_t>(slice);
         if (i == 1) at = (at + base - 1) / base * base;
         l.offset = static_cast<uint32_t>(at);
-        at += slice * s.layers;
+        const uint32_t d = s.layers >> i > 1 ? s.layers >> i : 1;
+        l.slices = !volume ? s.layers : i ? pow2_ceil(d) : d;
+        at += slice * l.slices;
         if (at > 0xffffffffu) return false;
     }
     s.bytes = (at + base - 1) / base * base;

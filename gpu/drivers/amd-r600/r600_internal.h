@@ -203,6 +203,39 @@ bool fixed_ps(R600Dev* d, const FixedKey& k, uint32_t& off, uint8_t& gprs);
 // pipe.cc
 void init_pipe(R600Dev* d);
 FixedKey fixed_key(const gpu::pipe::State& st, uint32_t units);
+constexpr uint32_t kMaxDim = 8192;
+struct FmtDesc {
+    uint32_t format, number, swap; // swap: CB COMP_SWAP, ~0: not a colour target
+    uint8_t sel[4];
+    uint8_t bpe, block;
+    bool prog = false; // only on the programmable pipe
+};
+bool fmt_desc(abi::PipeFmt f, FmtDesc& o);
+bool prog_fmt_desc(abi::PipeFmt f, FmtDesc& o);
+bool depth_fmt(abi::PipeFmt f, uint32_t& db, uint32_t& bpe);
+void make_raw(Image& img);
+bool tex_surf(const R600Dev* d, const gpu::pipe::Texture& t, Surf& s);
+bool tex_image(const R600Dev* d, const gpu::pipe::Texture& t, uint32_t level, uint32_t layer, bool raw, Image& img);
+bool zs_texture(const gpu::pipe::Surface& s, gpu::pipe::Texture& t);
+bool target_image(const R600Dev* d, const gpu::pipe::Surface& s, Image& img);
+struct Depth {
+    Image img;
+    uint32_t format = 0;
+    bool stencil = false;
+};
+bool depth_image(const R600Dev* d, const gpu::pipe::Surface& s, Depth& z);
+uint32_t rop3(abi::PipeLogicOp op);
+uint32_t blend_half(abi::PipeBlendFactor src, abi::PipeBlendFactor dst, abi::PipeBlendEq eq);
+uint32_t stencil_op(abi::PipeStencilOp op);
+void sampler_words(const gpu::pipe::Sampler& s, uint32_t levels, uint32_t* w);
+bool pipe_clear(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& clr);
+uint64_t pipe_tex_size(FbDev* self, const gpu::pipe::Texture& t);
+uint64_t pipe_tex_align(FbDev* self, const gpu::pipe::Texture& t);
+uint32_t pipe_fmt_caps(FbDev*, abi::PipeFmt f);
+
+// prog.cc: the programmable pipe (pipe_shader_create, pipe_draw) over the hooks of pipe.cc
+void wait_3d_idle(Commands& c);
+void init_prog(R600Dev* d);
 
 // r600_2d.cc
 bool hw_fill_area(FbDev* self, const Area& dst, uint32_t w, uint32_t h, uint32_t bytes, uint32_t pixel);
