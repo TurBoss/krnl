@@ -1226,6 +1226,11 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
     static constexpr char kNote[] = "/work/note.txt";
     static constexpr char kTmp[]  = "/work/tmp.txt";
     static constexpr char kBody[] = "written-by-krnl-ext2";
+    // What an earlier boot of the same image left there.
+    static constexpr const char* kStale[] = {"/work/note2.txt", kNote, kTmp};
+    for (const char* stale : kStale) (void)unlink_retry(ring, stale);
+    (void)ring_call_retry(ring, usr::make_sqe(abi::OpCode::kUnlink, 0, reinterpret_cast<uintptr_t>(kDir), sizeof(kDir) - 1,
+                                              abi::kUnlinkDir, 237));
     int32_t mr = ring_call_retry(ring, usr::make_sqe(abi::OpCode::kMkdir, 0, reinterpret_cast<uintptr_t>(kDir),
                                                 sizeof(kDir) - 1, 0, 237));
     const bool mkdir_ok = (mr == 0);

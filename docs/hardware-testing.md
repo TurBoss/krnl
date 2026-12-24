@@ -83,6 +83,13 @@ Verify there, rebase onto `main` (`git rebase main`), fast-forward `main` (`git 
 Self-test results print as `[sh] <name> OK` or `FAIL`. Several tests also fail on `main`; compare
 against a `main` build before attributing a failure to a change.
 
+`scripts/test.sh` builds a fresh disk image for every run; `make run` boots the one left by the last run. Tests that
+wait for a server or for an idle CPU need bounds that hold on a loaded host, where QEMU runs several times slower:
+poll with a limit of seconds, not a fixed sleep. A service that polls with a short timeout breaks the idle check of
+`tasktest`, see `docs/power-management.md`. Reported on 2026-12-24 and not seen again in about ten runs with
+`-vga std` and `-vga vmware` (load 35-45): net2_rng, ext2_rw, server_restart, watchdog and svc_mgr failing together.
+The last three waited only 100-150 ms for the restarted tmpfs-srv then; send the full log if the set comes back.
+
 The host-side unit tests (GPU compiler, NVIDIA and Intel display simulators, I2C, CPU temperature)
 live untracked in the primary checkout's `tmp/`; `tmp/run_tests.sh` runs the GPU set.
 
