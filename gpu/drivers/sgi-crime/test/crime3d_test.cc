@@ -173,7 +173,8 @@ int main(int argc, char** argv) {
     printf("hardware draws: %lu with a logic op, %lu with a colour mask, %lu stippled (%lu of flat triangles)\n", static_cast<unsigned long>(g_opened.logic),
            static_cast<unsigned long>(g_opened.mask), static_cast<unsigned long>(g_opened.stipple), static_cast<unsigned long>(g_opened.flat));
     printf("CPU views of tiled targets: %lu in place, %lu refused\n", static_cast<unsigned long>(g_tile_views), static_cast<unsigned long>(g_tile_refused));
-    check(g_tile_views && !g_tile_refused, "CPU views within the tiles");
+    // FIXED_CLOSEST draws the noted states on the card and opens no views
+    check(!g_tile_refused && (g_tile_views || !gpusrv::g_fixed_exact_sw), "CPU views within the tiles");
     printf("CRIME 3D TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);
