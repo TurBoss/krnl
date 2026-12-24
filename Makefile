@@ -2978,7 +2978,7 @@ FB_PLATFORM_riscv64 := sunxi-de2 pvr-rogue
 FB_PLATFORM_ppc := nubus-fb
 FB_PLATFORM_sparc64 := sun-ffb
 FB_PLATFORM_m68k := next-fb x68k-fb
-FB_PLATFORM_mips64 := sgi-vpro sgi-impact
+FB_PLATFORM_mips64 := sgi-vpro sgi-impact sgi-crime
 FB_PLATFORM_i860 := samsung-magic2-fb
 
 # Apple DCP and AGX are probed from gpu-srv main.cc through weak symbols
@@ -3016,6 +3016,8 @@ FB_OBJS_sgi-vpro := $(USER_DIR)/fb_sgi_vpro.o $(patsubst %,$(USER_DIR)/fb_sgi_vp
 FB_PROBE_sgi-vpro := X(kPlatformSgiOdyssey,probe_sgi_vpro)
 FB_OBJS_sgi-impact := $(SGI_IMPACT_OBJS)
 FB_PROBE_sgi-impact := X(kPlatformSgiImpact,probe_sgi_impact)
+FB_OBJS_sgi-crime := $(USER_DIR)/fb_sgi_crime.o $(patsubst %,$(USER_DIR)/fb_sgi_crime_crime_%.o,display)
+FB_PROBE_sgi-crime := X(kPlatformSgiCrime,probe_sgi_crime)
 FB_OBJS_samsung-magic2-fb := $(USER_DIR)/fb_samsung_magic2_fb.o
 FB_PROBE_samsung-magic2-fb := X(kPlatformMagicst2Fb,probe_samsung_magic2_fb)
 FB_OBJS_vivante-gc := $(VIVANTE_GC_OBJS)
@@ -3455,6 +3457,14 @@ $(USER_DIR)/fb_sgi_vpro.o: gpu/drivers/sgi-vpro/driver.cc $(VPRO_HDRS)
 $(USER_DIR)/fb_sgi_vpro_%.o: gpu/drivers/sgi-vpro/%.cc $(VPRO_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+CRIME_HDRS := $(wildcard gpu/drivers/sgi-crime/*.h) gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) $(FB_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/klog.h user/common/read_all.h
+$(USER_DIR)/fb_sgi_crime.o: gpu/drivers/sgi-crime/driver.cc $(CRIME_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
+$(USER_DIR)/fb_sgi_crime_%.o: gpu/drivers/sgi-crime/%.cc $(CRIME_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
 VOODOO_HDRS := $(wildcard gpu/drivers/3dfx-voodoo/*.h) gpu/drivers/common/tnl.h gpu/drivers/common/vga_crtc.h gpu/drivers/common/vga_io.h gpu/drivers/common/fixed_util.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
 $(USER_DIR)/fb_3dfx.o: gpu/drivers/3dfx-voodoo/driver.cc $(VOODOO_HDRS)
