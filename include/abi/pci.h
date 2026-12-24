@@ -92,6 +92,9 @@ inline constexpr uint32_t kDevMapPciDmaKeep  = 16;
 inline constexpr uint32_t kDevMapPciDmaOn    = 17;
 // USB server: discover an unbound PCIe xHCI controller. Returns BDF + 1, zero while waiting.
 inline constexpr uint32_t kDevMapPciUsbScan = 21;
+// aux[0]=bdf of an SB800/FCH SMBus host, aux[1]=PM register, aux[2]=value | mask << 8: masked write, mask 0 reads; returns
+// the previous value. Its driver may read the SMBus base and enable registers and write the port select bits.
+inline constexpr uint32_t kDevMapSmbusPm = 26;
 
 // Where the INTx pin of a device ends. Bridges without routes for their bus pass the pins of their devices on.
 struct PciIrqRoute {

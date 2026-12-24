@@ -4,6 +4,8 @@
 
 #include "internal.h"
 
+#include "hw/amd_fch_pm.h"
+
 namespace kern_int {
 
 
@@ -815,15 +817,24 @@ bool has_io_bar(const PciDevice& d) {
     return false;
 }
 
-// SB800 and later FCH SMBus: base and enable in PM registers behind 0xCD6/0xCD7 (Linux piix4_setup_sb800_smba)
-uint16_t sb800_smbus_base(const PciDevice& d, bool aux) {
-    const bool new_layout = (d.vendor == 0x1022u && d.device == 0x780bu && d.rev >= 0x41u) ||
-                            (d.vendor == 0x1022u && d.device == 0x790bu && d.rev >= 0x49u) || d.vendor == 0x1d94u;
-    const uint8_t reg = new_layout ? 0x00u : aux ? 0x28u : 0x2cu;
-    const auto pm = [](uint8_t r) { g_hal->io_write8(0xcd6u, r); return g_hal->io_read8(0xcd7u); };
-    const uint8_t lo = pm(reg), hi = pm(static_cast<uint8_t>(reg + 1u));
+// SB800 and later FCH: the PM registers behind 0xCD6/0xCD7, under g_kern_lock like all their users
+uint8_t fch_pm_read(uint8_t reg) {
+    g_hal->io_write8(hw::fch::kPmIndex, reg);
+    return g_hal->io_read8(hw::fch::kPmData);
+}
+
+hw::fch::SmbusPm fch_smbus_pm(const PciDevice& d) {
+    const hw::fch::SmbusPm p = hw::fch::smbus_pm(d.vendor, d.device, d.rev, 0);
+    if (!p.sb800 || !p.ati || !smbus_class(d) || !g_hal->io_read8 || !g_hal->io_write8) return p;
+    return hw::fch::smbus_pm(d.vendor, d.device, d.rev, fch_pm_read(hw::fch::kPmSelSel));
+}
+
+// SMBus base and enable in the PM registers (Linux piix4_setup_sb800_smba)
+uint16_t sb800_smbus_base(const hw::fch::SmbusPm& p, bool aux) {
+    const uint8_t reg = hw::fch::smbus_pm_base_reg(p, aux);
+    const uint8_t lo = fch_pm_read(reg), hi = fch_pm_read(static_cast<uint8_t>(reg + 1u));
     if (lo == 0xffu && hi == 0xffu) return 0;
-    if (new_layout) return (lo & 0x10u) ? static_cast<uint16_t>(hi << 8 | (aux ? 0x20u : 0u)) : 0;
+    if (p.new_layout) return (lo & 0x10u) ? static_cast<uint16_t>(hi << 8 | (aux ? 0x20u : 0u)) : 0;
     return (lo & 0x01u) ? static_cast<uint16_t>((hi << 8 | lo) & 0xffe0u) : 0;
 }
 
@@ -842,13 +853,13 @@ void pci_side_spans(const PciDevice& d, kern::Vec<PciDevice::IoSpan>& out) {
     }
     if (!smbus_class(d)) return;
     const bool sbx00 = d.vendor == 0x1002u && d.device == 0x4385u;
-    const bool fch = (d.vendor == 0x1022u || d.vendor == 0x1d94u) && (d.device == 0x780bu || d.device == 0x790bu);
-    if ((sbx00 && d.rev >= 0x40u) || fch) {
+    if (const hw::fch::SmbusPm p = fch_smbus_pm(d); p.sb800) {
+        // The PM registers stay with the kernel (kDevMapSmbusPm)
         if (!g_hal->io_read8 || !g_hal->io_write8) return;
-        add(0xcd6u, 2u);
-        add(sb800_smbus_base(d, false), 0x20u);
-        if (sbx00) add(sb800_smbus_base(d, true), 0x20u);
-        if (d.device == 0x790bu) add(0x3eu, 2u); // KERNCZ IMC mailbox
+        add(sb800_smbus_base(p, false), 0x20u);
+        if (p.ati) add(sb800_smbus_base(p, true), 0x20u);
+        // KERNCZ with an active IMC (bit 7 of 0x40 in 00:14.3): its mailbox, to keep the IMC off the bus during block transfers
+        if (d.device == 0x790bu && (g_hal->pci_read32(d.bus, 0x14u, 3u, 0x40u) & 0x80u) != 0u) add(hw::fch::kImcIndex, 2u);
         return;
     }
     if (has_io_bar(d)) return; // Intel ICH and later: the host is BAR 4
@@ -896,6 +907,22 @@ void pci_io_bars(PciDevice& d, uint32_t pid, bool allow) {
 // Config registers that place side ports: the driver must not move them onto ports of others
 bool pci_io_side_reg(const PciDevice& d, uint16_t reg) {
     return smbus_class(d) && (reg == 0x90u || reg == 0x58u);
+}
+
+// kDevMapSmbusPm: masked write of a PM register of an SB800/FCH SMBus host, mask 0 reads; returns the previous value.
+// Its driver may read the base and enable registers and set the port select bits, kCapSuper any register.
+int32_t pci_smbus_pm(const PciDevice& d, const Task& t, uint8_t reg, uint8_t value, uint8_t mask) {
+    if (!g_hal->io_read8 || !g_hal->io_write8) return abi::kErrNotImpl;
+    const bool super = (t.caps & abi::kCapSuper) != 0u;
+    if (!super && d.owner_pid != t.pid) return abi::kErrPerm;
+    const hw::fch::SmbusPm p = fch_smbus_pm(d);
+    if (!p.sb800 || !smbus_class(d)) return abi::kErrInval;
+    uint8_t allowed = 0;
+    if (!super && (!hw::fch::smbus_pm_access(p, reg, &allowed) || (mask & ~allowed) != 0u)) return abi::kErrPerm;
+    const uint8_t cur = fch_pm_read(reg);
+    const uint8_t val = static_cast<uint8_t>((cur & ~mask) | (value & mask));
+    if (val != cur) g_hal->io_write8(hw::fch::kPmData, val);
+    return cur;
 }
 
 // Whether the I/O window pages [port, port + len) hold no ports but those of d and of devices bound to pid.

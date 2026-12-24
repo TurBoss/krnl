@@ -1456,6 +1456,7 @@ bool task_owns_pci_dev(uint32_t tid, uint32_t match_irq = 0);
 bool full_port_io(const Task* t);
 void pci_io_bars(PciDevice& d, uint32_t pid, bool allow);
 bool pci_io_side_reg(const PciDevice& d, uint16_t reg);
+int32_t pci_smbus_pm(const PciDevice& d, const Task& t, uint8_t reg, uint8_t value, uint8_t mask);
 bool va_range_conflict(const Task& m, hal::VirtAddr va, hal::VirtAddr bytes, hal::VirtAddr* next);
 bool task_va_range_busy(const Task* t, hal::VirtAddr start_va, size_t num_pages);
 hal::PhysAddr dma_alloc_pages(size_t num_pages, uint64_t limit, kern::PageUse use);
