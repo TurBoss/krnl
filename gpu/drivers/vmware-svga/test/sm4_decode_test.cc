@@ -170,6 +170,19 @@ static uint32_t offsets(int u, int v, int w) {
            (static_cast<uint32_t>(w) & 15) << 17;
 }
 
+constexpr uint32_t CUT = 9, EMIT = 19, EMITTHENCUT = 20, EMIT_STREAM = 117;
+// v[vertex][reg] of a GS: declaration (mask) or source, the vertex relative to r.c plus vertex
+static Toks gsin(bool d, uint32_t vertex, uint32_t reg, uint32_t mc, int rreg = -1, uint32_t rcomp = 0) {
+    Toks t{2u | (d ? 0u : 1u << 2) | mc << 4 | kV << 12 | 2u << 20 | (rreg >= 0 ? 3u << 22 : 0u), vertex};
+    if (rreg >= 0) {
+        const Toks r = sel1(kT, static_cast<uint32_t>(rreg), rcomp);
+        t.insert(t.end(), r.begin(), r.end());
+    }
+    t.push_back(reg);
+    return t;
+}
+static Toks vprim() { return {1u | 11u << 12}; }
+
 // ---- running decoded modules
 static bool decode(const Toks& t, Module& m) {
     const char* e = sm4::decode(t.data(), t.size(), m);
@@ -622,6 +635,115 @@ static void test_sampling() {
 }
 
 // ---- malformed and rejected streams, then mutation fuzzing under the sanitizers
+// ---- GS: a triangle's vertices with vPrim, then vertex 2 again through a relative vertex index
+static Toks gs_prog(uint32_t in_prim = 3, uint32_t max_out = 4) {
+    Asm a(false);
+    a.t[0] = 2u << 16 | 4u << 4;
+    a.op(93, {}, in_prim << 11);   // triangle
+    a.op(92, {}, 5u << 11);        // triangle strip
+    if (max_out) a.op(94, {{max_out}});
+    a.op(97, {gsin(true, 3, 0, kMall), {kPos}});
+    a.op(95, {gsin(true, 3, 1, kMx | kMy)});
+    a.op(95, {{11u << 12}});       // vPrim
+    a.output_siv(0, kMall, kPos);
+    a.output(1, kMx | kMy);
+    a.op(102, {dreg(kO, 2, kMx), {7}}); // SV_PrimitiveID
+    a.temps(1);
+    for (uint32_t v = 0; v < 3; ++v) {
+        a.op(MOV, {dreg(kO, 0), gsin(false, v, 0, sw("xyzw"))});
+        a.op(MOV, {dreg(kO, 1, kMx | kMy), gsin(false, v, 1, sw("yxxx"))});
+        a.op(MOV, {dreg(kO, 2, kMx), vprim()});
+        a.op(EMIT);
+    }
+    a.op(CUT);
+    a.op(MOV, {dreg(kT, 0, kMx), imm1(2)});
+    a.op(MOV, {dreg(kO, 0), gsin(false, 0, 0, sw("xyzw"), 0, 0)});
+    a.op(MOV, {dreg(kO, 1, kMx | kMy), gsin(false, 0, 1, sw("xyxx"), 0, 0)});
+    a.op(MOV, {dreg(kO, 2, kMx), vprim()});
+    a.op(EMITTHENCUT);
+    a.op(RET);
+    return a.done();
+}
+
+struct GsRec {
+    Runner* r;
+    std::vector<std::vector<float>> verts;
+    uint32_t ends = 0;
+};
+
+static void test_gs() {
+    const Toks t = gs_prog();
+    Module m;
+    CHECK(decode(t, m));
+    CHECK(m.stage == Stage::kGeometry && m.gs_in == GsPrim::kTriangles && m.gs_out == GsPrim::kTriangles);
+    CHECK(m.gs_max_vertices == 4);
+    CHECK(count_op(m, Op::kEmit) == 4 && count_op(m, Op::kEndPrim) == 2);
+    const uint32_t ipos = find_io(m.inputs, Sem::kPosition, 0), iprim = find_io(m.inputs, Sem::kPrimitiveId, 0);
+    const uint32_t opos = find_io(m.outputs, Sem::kPosition, 0), oprim = find_io(m.outputs, Sem::kPrimitiveId, 0);
+    uint32_t igen = ~0u, ogen = ~0u;
+    for (uint32_t i = 0; i < m.inputs.size(); ++i) igen = m.inputs[i].sem == Sem::kGeneric ? i : igen;
+    for (uint32_t i = 0; i < m.outputs.size(); ++i) ogen = m.outputs[i].sem == Sem::kGeneric ? i : ogen;
+    CHECK(ipos != ~0u && iprim != ~0u && opos != ~0u && oprim != ~0u && igen != ~0u && ogen != ~0u);
+    if (ipos == ~0u || iprim == ~0u || opos == ~0u || oprim == ~0u || igen == ~0u || ogen == ~0u) return;
+    Runner r(m);
+    CHECK(r.p != nullptr);
+    if (!r.p) return;
+    GsRec rec{&r, {}, 0};
+    r.mc.set_emit([](void* u, uint32_t lanes, bool end, uint32_t stream) {
+        GsRec& g = *static_cast<GsRec*>(u);
+        if (!(lanes & 1) || stream) return;
+        if (end) { ++g.ends; return; }
+        std::vector<float> v;
+        for (uint32_t o = 0; o < 3; ++o)
+            for (uint32_t c = 0; c < 4; ++c) v.push_back(g.r->outf(o, c, 0));
+        g.verts.push_back(v);
+    }, &rec);
+    for (uint32_t v = 0; v < 3; ++v)
+        for (uint32_t c = 0; c < 4; ++c) {
+            r.mc.in(ipos, v)->v[c][0] = fb(static_cast<float>(10 * v + c));
+            r.mc.in(igen, v)->v[c][0] = fb(static_cast<float>(100 * v + c));
+            r.mc.in(iprim, v)->v[c][0] = 77;
+        }
+    r.mc.run(1, false);
+    CHECK(rec.verts.size() == 4 && rec.ends == 2);
+    if (rec.verts.size() != 4) return;
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t v = k < 3 ? k : 2;
+        const std::vector<float>& o = rec.verts[k];
+        CHECK(o[4 * opos] == 10.0f * v && o[4 * opos + 3] == 10.0f * v + 3);
+        CHECK(o[4 * ogen] == 100.0f * v + (k < 3 ? 1 : 0) && o[4 * ogen + 1] == 100.0f * v + (k < 3 ? 0 : 1));
+        uint32_t pid;
+        memcpy(&pid, &o[4 * oprim], 4);
+        CHECK(pid == 77);
+    }
+
+    // Rejected: a vertex count other than the primitive's, no vertex limit, emits outside a GS
+    auto rej = [](const Toks& x) {
+        Module mm;
+        return sm4::decode(x.data(), x.size(), mm) != nullptr;
+    };
+    Toks bad = gs_prog(2); // lines with v[3][]
+    CHECK(rej(bad));
+    Module nm;
+    const Toks nolim = gs_prog(3, 0);
+    const char* ne = sm4::decode(nolim.data(), nolim.size(), nm);
+    CHECK(ne && strstr(ne, "vertex limit"));
+    Asm ps(true);
+    ps.output(0, kMall);
+    ps.op(EMIT);
+    ps.op(RET);
+    CHECK(rej(ps.done()));
+    Asm st(false);
+    st.t[0] = 2u << 16 | 4u << 4;
+    st.op(93, {}, 1u << 11), st.op(92, {}, 1u << 11), st.op(94, {{1}});
+    st.op(EMIT_STREAM, {{16u << 12 | 1u << 20, 1}});
+    st.op(RET);
+    const Toks stt = st.done();
+    Module sm;
+    CHECK(decode(stt, sm) && count_op(sm, Op::kEmit) == 1);
+    for (const Inst& in : sm.code) CHECK(in.op != Op::kEmit || in.unit == 1);
+}
+
 static Toks small_ps() {
     Asm a(true);
     a.resource(0, 3, 5);
@@ -654,8 +776,10 @@ static void test_malformed(const std::vector<Toks>& good) {
     t[1] = static_cast<uint32_t>(t.size() + 5);
     CHECK(rejects(t, t.size(), "truncated"));
     t = p;
-    t[0] = 2u << 16 | 4u << 4; // geometry shader
+    t[0] = 3u << 16 | 4u << 4; // hull shader
     CHECK(rejects(t, t.size(), "program type"));
+    t[0] = 2u << 16 | 4u << 4; // a pixel shader's declarations in a geometry shader
+    CHECK(rejects(t, t.size(), "not a vertex shader declaration"));
     t[0] = 5u << 4;
     CHECK(rejects(t, t.size(), "shader model"));
     {
@@ -762,8 +886,9 @@ int main() {
     test_ps_sysval();
     test_cb_rel();
     test_sampling();
+    test_gs();
     // Collect the programs above for the mutation fuzzer
-    std::vector<Toks> good = {small_ps()};
+    std::vector<Toks> good = {small_ps(), gs_prog()};
     {
         Asm a(false);
         a.cbuf(0, 2);

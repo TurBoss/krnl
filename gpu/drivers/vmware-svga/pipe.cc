@@ -4,6 +4,8 @@
 
 #include "common/mem.h"
 #include "core/pipe.h"
+#include "core/shader/fmath.h"
+#include "drivers/vmware-svga/expand.h"
 #include "drivers/vmware-svga/format.h"
 #include "drivers/vmware-svga/sm4.h"
 #include "drivers/vmware-svga/svga.h"
@@ -32,6 +34,12 @@ struct Shader {
     gpu::Vec<Variant*> vars;
 };
 
+// A geometry shader of the driver (expand.h) and the one variant of it
+struct Expand {
+    ExpandKey key;
+    Shader sh;
+};
+
 struct Px {
     IdPool ids[kCoCount];
     gpu::Vec<Obj*> objs;
@@ -39,9 +47,13 @@ struct Px {
     Res *ring_cb = nullptr, *ring_vb = nullptr;
     uint32_t ring_at = 0;
     uint64_t half_seq[2] = {};
-    bool sm41 = false;
+    bool sm41 = false, hw_stipple = false; // SVGA3D_DEVCAP_LINE_STIPPLE
+    float hw_line_width = 1.0f, hw_aa_line_width = 1.0f; // SVGA3D_DEVCAP_MAX_LINE_WIDTH, _MAX_AA_LINE_WIDTH
+    gpu::Vec<Expand*> expands;
+    uint32_t gs_set = kInvalidId; // the shader bound to the GS stage
+    uint32_t draws = 0; // draw commands issued
     // Surfaces bound to the context, unbound before they are destroyed
-    uint32_t cb_sid[2][kSm4Units], vb_sid[P::kMaxVertexBuffers + 1], ib_sid = kInvalidId;
+    uint32_t cb_sid[3][kSm4Units], vb_sid[P::kMaxVertexBuffers + 1], ib_sid = kInvalidId;
     P::Shader *clear_vs = nullptr, *clear_fs = nullptr; // the rectangle of masked and scissored clears
     // Scaled blits: nearest by result type and linear, of 2D and 2D array sources
     P::Shader *blit_vs = nullptr, *blit_fs[4][2] = {};
@@ -219,7 +231,7 @@ Variant* variant(SvgaDev& d, Shader& sh, const Sm4Key& key) {
         __builtin_memcpy(v->mob.data.cpu + i * 4u, &le, 4);
     }
     // D:1385-1405 the shader, then the MOB that holds its tokens
-    const uint32_t type = sh.ir.stage == S::Stage::kVertex ? kShaderVs : kShaderPs;
+    const uint32_t type = sh.ir.stage == S::Stage::kVertex ? kShaderVs : sh.ir.stage == S::Stage::kGeometry ? kShaderGs : kShaderPs;
     if (!put3d(d, true, kCmdDxDefineShader, v->shid, type, bytes) ||
         !put3d(d, true, kCmdDxBindShader, d.gb.cid, v->shid, v->mob.id, 0u))
         return variant_free(d, v), nullptr;
@@ -398,15 +410,17 @@ uint32_t blend_state(SvgaDev& d, const P::State& st) {
     return obj_get(d, kCoBlendState, w, 25);
 }
 
-uint32_t ds_state(SvgaDev& d, const P::State& st) {
+// front: the triangles of the driver's GS face either way, they are points and lines of the front
+uint32_t ds_state(SvgaDev& d, const P::State& st, bool front) {
     const P::DepthStencil& z = st.ds;
+    const P::Stencil& bk = front ? z.front : z.back;
     auto f = [](abi::PipeCompare c) { return static_cast<uint32_t>(c) + 1u; };
     auto o = [](abi::PipeStencilOp s) { return static_cast<uint32_t>(s) + 1u; };
     const bool zs = st.zs.valid(), stencil = z.stencil && zs && P::fmt_has_stencil(st.zs.fmt);
     const uint32_t w[] = {b4(z.depth_test && zs, z.depth_write, f(z.depth_func), stencil),
                           b4(1, 1, z.front.mask, z.front.writemask),
                           b4(o(z.front.fail), o(z.front.zfail), o(z.front.zpass), f(z.front.func)),
-                          b4(o(z.back.fail), o(z.back.zfail), o(z.back.zpass), f(z.back.func))};
+                          b4(o(bk.fail), o(bk.zfail), o(bk.zpass), f(bk.func))};
     return obj_get(d, kCoDepthStencil, w, 4);
 }
 
@@ -415,8 +429,55 @@ bool provoking_first(const P::Raster& r, abi::PipePrim prim) {
     return (r.flags & abi::kPipeRsFlatFirst) || prim == abi::PipePrim::kPolygon;
 }
 
-uint32_t rs_state(SvgaDev& d, const P::State& st, abi::PipePrim prim) {
+float line_max(const Px& p, const P::Raster& r) {
+    return r.flags & abi::kPipeRsLineSmooth ? p.hw_aa_line_width : p.hw_line_width;
+}
+
+// GL's line width: rounded unless smooth, at least one
+float hw_width(const P::Raster& r) {
+    const float w = r.flags & abi::kPipeRsLineSmooth ? r.line_width : gpu::fmath::round_even(r.line_width);
+    return w > 1.0f ? w : 1.0f;
+}
+
+// Lines as GL draws them on the device: width and stipple within the devcaps
+bool hw_lines(const Px& p, const P::Raster& r) {
+    return hw_width(r) <= line_max(p, r) && (!(r.flags & abi::kPipeRsLineStipple) || p.hw_stipple);
+}
+
+bool line_prim(abi::PipePrim p) {
+    return p == abi::PipePrim::kLines || p == abi::PipePrim::kLineStrip || p == abi::PipePrim::kLineLoop;
+}
+
+bool writes(const S::Module& m, S::Sem s) {
+    for (const S::Io& io : m.outputs)
+        if (io.sem == s) return true;
+    return false;
+}
+bool reads(const S::Module& m, S::Sem s) {
+    for (const S::Io& io : m.inputs)
+        if (io.sem == s) return true;
+    return false;
+}
+
+// Points other than D3D10's single pixel, and lines the device cannot draw as GL does, go through a GS of the driver
+uint8_t expansion(const Px& p, const P::State& st, abi::PipePrim prim, const S::Module& vs, const S::Module& fs) {
     const P::Raster& r = st.rs;
+    if (prim == abi::PipePrim::kPoints)
+        return r.point_size > 1.0f || ((r.flags & abi::kPipeRsProgPointSize) && writes(vs, S::Sem::kPointSize)) ||
+                       reads(fs, S::Sem::kPointCoord) ? kExpandPoints : kExpandNone;
+    return line_prim(prim) && !hw_lines(p, r) ? kExpandLines : kExpandNone;
+}
+
+// expanded: triangles of the driver's GS, clipped by it already, all filled. Line width and stipple go to the device
+// only as far as its devcaps offer them; the stipple factor is GL's - 1 (as Mesa's svga gives it, UNVERIFIED)
+uint32_t rs_state(SvgaDev& d, const P::State& st, abi::PipePrim prim, bool expanded) {
+    const P::Raster& r = st.rs;
+    const bool ms = (r.flags & abi::kPipeRsMultisample) != 0;
+    if (expanded) {
+        const uint32_t w[] = {b4(3, 1, 0, 0), 0u, 0u, 0u, b4(0, st.scissor_en, ms, 0), fb32(1.0f), 0u};
+        return obj_get(d, kCoRasterizerState, w, 7);
+    }
+    const Px& p = px(d);
     using M = abi::PipePolyMode;
     const bool tri = prim >= abi::PipePrim::kTriangles && prim <= abi::PipePrim::kPolygon;
     const M mode = r.cull == abi::PipeCull::kFront ? r.poly_back : r.poly_front;
@@ -429,10 +490,10 @@ uint32_t rs_state(SvgaDev& d, const P::State& st, abi::PipePrim prim) {
     const uint32_t w[] = {b4(fill, cull, r.flags & abi::kPipeRsFrontCcw ? 1 : 0, provoking_first(r, prim) ? 0 : 1),
                           static_cast<uint32_t>(units), fb32(offset ? r.offset_clamp : 0.0f),
                           fb32(offset ? r.offset_factor : 0.0f),
-                          b4(!(r.flags & abi::kPipeRsDepthClamp), st.scissor_en, (r.flags & abi::kPipeRsMultisample) != 0,
-                             (r.flags & abi::kPipeRsLineSmooth) != 0),
-                          fb32(r.line_width),
-                          b4(r.flags & abi::kPipeRsLineStipple ? 1 : 0, r.line_factor, 0, 0) | uint32_t{r.line_pattern} << 16};
+                          b4(!(r.flags & abi::kPipeRsDepthClamp), st.scissor_en, ms, (r.flags & abi::kPipeRsLineSmooth) != 0),
+                          fb32(hw_width(r) <= line_max(p, r) ? hw_width(r) : 1.0f),
+                          (r.flags & abi::kPipeRsLineStipple) && p.hw_stipple
+                              ? b4(1, r.line_factor - 1u, 0, 0) | uint32_t{r.line_pattern} << 16 : 0u};
     return obj_get(d, kCoRasterizerState, w, 7);
 }
 
@@ -451,14 +512,15 @@ Prims topology(abi::PipePrim p) {
     case Q::kLineStrip: return {kPrimLineStrip, false};
     case Q::kTriangles: return {kPrimTriList, false};
     case Q::kTriangleStrip: return {kPrimTriStrip, false};
-    case Q::kLineLoop: return {kPrimLineList, true};
+    case Q::kLineLoop: return {kPrimLineStrip, true};
     case Q::kTriangleFan: case Q::kQuads: case Q::kQuadStrip: case Q::kPolygon: return {kPrimTriList, true};
     default: return {0, false};
     }
 }
 
 // Lists of whole primitives from runs of vertices, GL's provoking vertex (GL 3.2 table 2.12) first or last in each as
-// the rasterizer state takes it; quads split at the diagonal through it with the first vertex convention
+// the rasterizer state takes it; quads split at the diagonal through it with the first vertex convention. Loops and
+// strips stay strips cut at the all-ones index, their line stipple goes on over the segments
 template <class Out> void expand(abi::PipePrim p, bool first, const uint32_t* v, uint32_t n, Out&& put) {
     using Q = abi::PipePrim;
     auto tri = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t pv) { // positions in GL's winding, pv one of them
@@ -469,10 +531,11 @@ template <class Out> void expand(abi::PipePrim p, bool first, const uint32_t* v,
     switch (p) {
     case Q::kPoints: for (uint32_t i = 0; i < n; ++i) put(v[i]); break;
     case Q::kLines: for (uint32_t i = 0; i + 1 < n; i += 2) put(v[i]), put(v[i + 1]); break;
-    case Q::kLineStrip: for (uint32_t i = 0; i + 1 < n; ++i) put(v[i]), put(v[i + 1]); break;
-    case Q::kLineLoop:
-        for (uint32_t i = 0; i + 1 < n; ++i) put(v[i]), put(v[i + 1]);
-        if (n > 1) put(v[n - 1]), put(v[0]);
+    case Q::kLineStrip: case Q::kLineLoop:
+        if (n < 2) break;
+        for (uint32_t i = 0; i < n; ++i) put(v[i]);
+        if (p == Q::kLineLoop) put(v[0]);
+        put(~0u);
         break;
     case Q::kTriangles: for (uint32_t i = 0; i + 2 < n; i += 3) tri(i, i + 1, i + 2, first ? i : i + 2); break;
     case Q::kTriangleStrip:
@@ -499,8 +562,8 @@ template <class Out> void expand(abi::PipePrim p, bool first, const uint32_t* v,
 uint32_t expanded(abi::PipePrim p, uint32_t n) {
     using Q = abi::PipePrim;
     switch (p) {
-    case Q::kLineLoop: return n > 1 ? 2 * n : 0;
-    case Q::kLineStrip: return n > 1 ? 2 * (n - 1) : 0;
+    case Q::kLineLoop: return n > 1 ? n + 2 : 0;
+    case Q::kLineStrip: return n > 1 ? n + 1 : 0;
     case Q::kTriangleStrip: case Q::kTriangleFan: case Q::kPolygon: return n > 2 ? 3 * (n - 2) : 0;
     case Q::kQuads: return n / 4 * 6;
     case Q::kQuadStrip: return n >= 4 ? (n - 2) / 2 * 6 : 0;
@@ -544,6 +607,7 @@ bool upload_consts(SvgaDev& d, const P::State& st, uint32_t stage, const S::Modu
         !set_cb(d, kSm4DriverCb, type, p.ring_cb->sid, off, kSm4DriverVec4s * 16u))
         return false;
     for (const S::ConstBuf& cbd : ir.cbufs) {
+        if (cbd.binding == kSm4DriverCb) continue; // the driver's GS
         const P::CBuf& cb = st.cb[stage][cbd.binding];
         const uint32_t bytes = cbd.vec4s * 16u;
         if (cb.cpu || !cb.mem.size || (cb.mem.vram & (kRingAlign - 1))) {
@@ -604,6 +668,45 @@ bool bind_textures(SvgaDev& d, const P::State& st, uint32_t stage, const S::Modu
     return put3dv(d, true, kCmdDxSetSamplers, body, 2 + n);
 }
 
+void expand_free(SvgaDev& d, Expand* e) {
+    for (Variant* v : e->sh.vars) variant_free(d, v);
+    usr::destroy(e);
+}
+
+// The driver's GS between a VS variant and the FS, made once per key
+Expand* expand_variant(SvgaDev& d, const P::State& st, abi::PipePrim prim, uint8_t kind, bool stipple, const S::Module& vs,
+                        const Variant& vv, const S::Module& fs) {
+    Px& p = px(d);
+    const P::Raster& r = st.rs;
+    ExpandKey k;
+    k.kind = kind, k.stipple = stipple, k.first = provoking_first(r, prim);
+    k.sprite_lower = r.flags & abi::kPipeRsPointSpriteLowerLeft;
+    if (vv.outputs.size() > 64 || vv.outputs.size() != vs.outputs.size() || !k.vin.reserve(vv.outputs.size())) return nullptr;
+    for (uint32_t i = 0; i < vv.outputs.size(); ++i) {
+        (void)k.vin.push(ExpandIn{vv.outputs[i].sem, vv.outputs[i].index, vs.outputs[i].mask});
+        k.prog_size |= vv.outputs[i].sem == S::Sem::kPointSize && (r.flags & abi::kPipeRsProgPointSize);
+    }
+    for (const S::Io& io : fs.inputs) {
+        k.sprite |= io.sem == S::Sem::kPointCoord, k.prim_id |= io.sem == S::Sem::kPrimitiveId;
+        const bool flat = io.interp == S::Interp::kFlat || ((r.flags & abi::kPipeRsFlatShade) && io.sem == S::Sem::kColor);
+        for (uint32_t i = 0; i < k.vin.size(); ++i)
+            if (k.vin[i].sem == io.sem && k.vin[i].index == io.index) {
+                if (flat) k.flat |= uint64_t{1} << i;
+                else if (io.interp == S::Interp::kNoPerspective) k.nopersp |= uint64_t{1} << i;
+            }
+    }
+    for (Expand* e : p.expands)
+        if (e->key.same(k)) return e;
+    Expand* e = usr::make<Expand>();
+    if (!e || !p.expands.reserve(p.expands.size() + 1) || !e->key.copy(k) || expand_gs(k, e->sh.ir)) return usr::destroy(e), nullptr;
+    Sm4Key gk;
+    sm4_key_init(gk);
+    gk.sm41 = p.sm41, gk.raw_pos = true;
+    if (!gk.link.append(vv.outputs.data(), vv.outputs.size()) || !variant(d, e->sh, gk)) return expand_free(d, e), nullptr;
+    (void)p.expands.push(e);
+    return e;
+}
+
 // Everything but the draw command itself; false before anything the device would draw
 bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias, Bound& b) {
     Px& p = px(d);
@@ -634,32 +737,60 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
         if (ds == kInvalidId) return false;
     }
 
-    // Shaders: the FS variant links to the outputs of the VS variant
+    // Shaders: the FS variant links to the outputs of the stage before it, the driver's GS where it expands primitives
+    const P::Raster& r = st.rs;
+    const uint8_t xk = expansion(p, st, prim, vs->ir, fs->ir);
+    const bool tri = prim >= abi::PipePrim::kTriangles && prim <= abi::PipePrim::kPolygon;
+    const abi::PipePolyMode mode = r.cull == abi::PipeCull::kFront ? r.poly_back : r.poly_front;
     Sm4Key vkey, fkey;
     sm4_key_init(vkey), sm4_key_init(fkey);
-    vkey.sm41 = fkey.sm41 = p.sm41;
-    fkey.two_side = st.rs.flags & abi::kPipeRsTwoSide, fkey.flat_color = st.rs.flags & abi::kPipeRsFlatShade;
+    vkey.sm41 = fkey.sm41 = p.sm41, vkey.raw_pos = xk != kExpandNone;
+    fkey.two_side = !xk && (r.flags & abi::kPipeRsTwoSide), fkey.flat_color = r.flags & abi::kPipeRsFlatShade;
+    fkey.all_front = xk != kExpandNone;
+    fkey.line_stipple = xk == kExpandLines && (r.flags & abi::kPipeRsLineStipple);
+    fkey.poly_stipple = tri && (r.flags & abi::kPipeRsPolyStipple) && mode == abi::PipePolyMode::kFill;
     if (!bind_textures(d, st, 0, vs->ir, kShaderVs, vkey, b) || !bind_textures(d, st, P::kStageFs, fs->ir, kShaderPs, fkey, b))
         return false;
     Variant* vv = variant(d, *vs, vkey);
-    if (!vv || !fkey.link.append(vv->outputs.data(), vv->outputs.size())) return false;
+    Expand* ge = vv && xk ? expand_variant(d, st, prim, xk, fkey.line_stipple, vs->ir, *vv, fs->ir) : nullptr;
+    Variant* gv = ge ? ge->sh.vars[0] : nullptr;
+    const Variant* last = gv ? gv : vv;
+    if (!vv || (xk && !gv) || !fkey.link.append(last->outputs.data(), last->outputs.size())) return false;
     Variant* fv = variant(d, *fs, fkey);
     if (!fv) return false;
 
     // Constants: the driver's, then the IR's
     const P::Viewport& vp = st.vp;
-    const bool up = vp.h < 0, half_z = st.rs.flags & abi::kPipeRsClipHalfZ;
-    uint32_t vdrv[kSm4DriverVec4s * 4] = {fb32(up ? 1.0f : -1.0f), fb32(half_z ? 1.0f : 0.5f), fb32(half_z ? 0.0f : 0.5f),
-                                          vid_bias};
-    for (uint32_t k = 0; k < 8; ++k) vdrv[4 + k] = st.rs.clip_mask >> k & 1 ? ~0u : 0u;
-    uint32_t th = 0;
+    const bool up = vp.h < 0, half_z = r.flags & abi::kPipeRsClipHalfZ;
+    uint32_t tw = 0, th = 0;
     for (uint32_t i = 0; i < nrt; ++i)
-        if (st.color[i].valid()) th = st.color[i].height;
-    if (!th && st.zs.valid()) th = st.zs.height;
-    const P::CoordRows cr = P::coord_rows(st.rs.flags, st.rs.coord_row, th);
-    const uint32_t fdrv[kSm4DriverVec4s * 4] = {fb32(cr.scale), fb32(cr.offset)}; // of SV_Position.y, the row's centre
-    if (!upload_consts(d, st, 0, vs->ir, kShaderVs, vdrv, b) || !upload_consts(d, st, P::kStageFs, fs->ir, kShaderPs, fdrv, b))
-        return false;
+        if (st.color[i].valid()) tw = st.color[i].width, th = st.color[i].height;
+    if (!th && st.zs.valid()) tw = st.zs.width, th = st.zs.height;
+    uint32_t drv[kSm4DriverVec4s * 4] = {};
+    drv[0] = fb32(1.0f), drv[1] = fb32(up ? 1.0f : -1.0f), drv[2] = fb32(half_z ? 1.0f : 0.5f), drv[3] = vid_bias;
+    drv[4 * kSm4RowBias + 2] = fb32(half_z ? 0.0f : 0.5f);
+    for (uint32_t k = 0; k < 8; ++k) drv[4 * kSm4RowClip + k] = r.clip_mask >> k & 1 ? ~0u : 0u;
+    if (!upload_consts(d, st, 0, vs->ir, kShaderVs, drv, b)) return false;
+    if (gv) {
+        // The GL viewport in rows of the target, its size, the depth of D3D (expand.h)
+        float* g = reinterpret_cast<float*>(drv + 4 * kSm4RowGs);
+        g[0] = vp.x + vp.w * 0.5f, g[1] = vp.y + vp.h * 0.5f, g[2] = vp.w * 0.5f, g[3] = vp.h * 0.5f;
+        const float pw = r.point_size < 1.0f ? 1.0f : r.point_size > 4096.0f ? 4096.0f : r.point_size;
+        const float lw = gpu::fmath::round_even(r.line_width), lw1 = lw < 1.0f ? 1.0f : lw > 4096.0f ? 4096.0f : lw;
+        g[4] = 2.0f / static_cast<float>(tw), g[5] = -2.0f / static_cast<float>(th);
+        g[6] = xk == kExpandPoints ? pw : lw1 * 0.5f, g[7] = 1.0f / 256.0f;
+        g[8] = half_z ? 1.0f : 0.5f, g[9] = half_z ? 0.0f : 0.5f, g[10] = half_z ? 0.0f : 1.0f;
+        drv[4 * kSm4RowGs + 11] = r.flags & abi::kPipeRsDepthClamp ? ~0u : 0u;
+        if (!upload_consts(d, st, P::kStageGs, ge->sh.ir, kShaderGs, drv, b)) return false;
+    }
+    // FS: FragCoord.y = row * x + y of SV_Position.y, the row's centre; stipple rows and the line pattern
+    const P::CoordRows cr = P::coord_rows(r.flags, r.coord_row, th);
+    uint32_t fdrv[kSm4DriverVec4s * 4] = {fb32(cr.scale), fb32(cr.offset)};
+    const bool lower = r.flags & abi::kPipeRsFragCoordLowerLeft;
+    fdrv[2] = lower ? ~0u : 1u, fdrv[3] = lower ? th - 1u : 0u;
+    fdrv[4] = r.line_pattern, fdrv[5] = r.line_factor ? r.line_factor : 1u;
+    for (uint32_t k = 0; k < 32; ++k) fdrv[4 * (kSm4RowStipple + k)] = r.poly_stipple[k];
+    if (!upload_consts(d, st, P::kStageFs, fs->ir, kShaderPs, fdrv, b)) return false;
 
     // Vertex input: one element per VS input register, unbound locations from a constant buffer of the ring
     gpu::Vec<uint32_t> el, cvals;
@@ -710,23 +841,30 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
         return false;
 
     // Fixed-function state
-    const uint32_t bs = blend_state(d, st), dss = ds_state(d, st), rs = rs_state(d, st, prim);
+    const uint32_t bs = blend_state(d, st), dss = ds_state(d, st, xk != kExpandNone), rs = rs_state(d, st, prim, xk != kExpandNone);
     if (bs == kInvalidId || dss == kInvalidId || rs == kInvalidId) return false;
     const P::Stencil& fr = st.ds.front;
     if (!put3d(d, true, kCmdDxSetBlendState, bs, fb32(st.blend_color[0]), fb32(st.blend_color[1]), fb32(st.blend_color[2]),
                fb32(st.blend_color[3]), st.ms.mask) ||
         !put3d(d, true, kCmdDxSetDepthStencilState, dss, uint32_t{fr.ref}) || !put3d(d, true, kCmdDxSetRasterizerState, rs))
         return false;
-    // D:553-570 viewport and scissor; GL's upward viewports become D3D's with the VS flipping y
+    // D:553-570 viewport and scissor; GL's upward viewports become D3D's with the VS flipping y, the driver's GS places
+    // its triangles in a viewport of the whole target
     const float top = up ? vp.y + vp.h : vp.y, h = up ? -vp.h : vp.h;
-    if (!put3d(d, true, kCmdDxSetViewports, 0u, fb32(vp.x), fb32(top), fb32(vp.w), fb32(h), fb32(vp.znear), fb32(vp.zfar)))
-        return false;
+    const bool vok = gv ? put3d(d, true, kCmdDxSetViewports, 0u, fb32(0.0f), fb32(0.0f), fb32(static_cast<float>(tw)),
+                                fb32(static_cast<float>(th)), fb32(vp.znear), fb32(vp.zfar))
+                        : put3d(d, true, kCmdDxSetViewports, 0u, fb32(vp.x), fb32(top), fb32(vp.w), fb32(h), fb32(vp.znear),
+                                fb32(vp.zfar));
+    if (!vok) return false;
     const P::Rect& sc = st.scissor;
     if (st.scissor_en && !put3d(d, true, kCmdDxSetScissorRects, 0u, sc.x, sc.y, sc.x + sc.w, sc.y + sc.h)) return false;
 
     uint32_t tb[1 + 8];
     tb[0] = ds;
     __builtin_memcpy(tb + 1, rt, nrt * 4u);
+    const uint32_t gid = gv ? gv->shid : kInvalidId;
+    if (gid != p.gs_set && !put3d(d, true, kCmdDxSetShader, gid, kShaderGs)) return false;
+    p.gs_set = gid;
     return put3dv(d, true, kCmdDxSetRenderTargets, tb, 1 + nrt) && put3d(d, true, kCmdDxSetShader, vv->shid, kShaderVs) &&
            put3d(d, true, kCmdDxSetShader, fv->shid, kShaderPs);
 }
@@ -738,14 +876,17 @@ bool use_all(SvgaDev& d, Bound& b) {
     return true;
 }
 
-bool supported(const P::State& st, const P::Draw& dr) {
+bool supported(const Px& p, const P::State& st, const P::Draw& dr) {
     const P::Raster& r = st.rs;
     if (!st.vs || !st.fs || st.gs || st.tcs || st.ff || st.views > 1 || st.so.nbuf || st.gfx_stores) return false;
     if (!topology(dr.prim).topo) return false;
-    if (dr.prim == abi::PipePrim::kPoints && (r.point_size != 1.0f || (r.flags & (abi::kPipeRsProgPointSize |
-                                                                                   abi::kPipeRsPointSprite))))
-        return false; // D3D10 points are one pixel
-    if (r.flags & (abi::kPipeRsPolyStipple | abi::kPipeRsClampFragColor)) return false;
+    if (r.flags & (abi::kPipeRsClampFragColor | abi::kPipeRsPointSmooth)) return false;
+    // Lines the driver's GS draws: aliased ones, a stipple counter that restarts with each line
+    const bool tri = dr.prim >= abi::PipePrim::kTriangles && dr.prim <= abi::PipePrim::kPolygon;
+    const bool lines = line_prim(dr.prim) || (tri && (r.poly_front == abi::PipePolyMode::kLine || r.poly_back == abi::PipePolyMode::kLine));
+    if (lines && !hw_lines(p, r) && (tri || (r.flags & abi::kPipeRsLineSmooth) ||
+                                     ((r.flags & abi::kPipeRsLineStipple) && dr.prim != abi::PipePrim::kLines)))
+        return false;
     if (r.poly_front == abi::PipePolyMode::kPoint || r.poly_back == abi::PipePolyMode::kPoint) return false;
     if (r.poly_front != r.poly_back && r.cull != abi::PipeCull::kFront && r.cull != abi::PipeCull::kBack) return false;
     // D3D's wireframe draws every edge of a triangle: GL's inner edges of split primitives and edge flags stay hidden
@@ -759,13 +900,16 @@ bool supported(const P::State& st, const P::Draw& dr) {
     return true;
 }
 
-bool draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) { return dev(self).gb.px && supported(st, dr); }
+bool draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) {
+    return dev(self).gb.px && supported(px(dev(self)), st, dr);
+}
 
 bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     SvgaDev& d = dev(self);
-    if (!d.gb.px || !supported(st, dr)) return false;
-    if (!dr.count || !dr.instances || st.rs.cull == abi::PipeCull::kFrontAndBack || (st.rs.flags & abi::kPipeRsDiscard))
-        return true;
+    if (!d.gb.px || !supported(px(d), st, dr)) return false;
+    const bool tri = dr.prim >= abi::PipePrim::kTriangles && dr.prim <= abi::PipePrim::kPolygon;
+    if (!dr.count || !dr.instances || (tri && st.rs.cull == abi::PipeCull::kFrontAndBack) || (st.rs.flags & abi::kPipeRsDiscard))
+        return true; // culling leaves points and lines
     Px& p = px(d);
     const Prims pr = topology(dr.prim);
     const P::IndexBuffer& ib = st.ib;
@@ -799,8 +943,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
         gpu::Vec<uint32_t> run;
         uint32_t n = 0;
         // Restart splits the indices into runs, each expanded on its own
-        const uint64_t most = uint64_t{expanded(dr.prim, dr.count)} + (dr.prim == abi::PipePrim::kLineLoop ? dr.count : 0u) +
-                              uint64_t{dr.count} * 2;
+        const uint64_t most = uint64_t{expanded(dr.prim, dr.count)} + uint64_t{dr.count} * 2;
         if (most * 4 > kRingBytes / 2) return false; // UNVERIFIED limit: larger translated draws need a BO of their own
         uint8_t* dst = ring_alloc(d, static_cast<uint32_t>(most * 4), ioff);
         if (!dst) return false;
@@ -817,7 +960,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
         }
         if (!ring_push(d, p.ring_vb, ioff, n * 4u)) return false;
         ires = p.ring_vb, ifmt = 77u, indexed = true, count = n, first = 0;
-        topo = dr.prim == abi::PipePrim::kLineStrip ? kPrimLineList : dr.prim == abi::PipePrim::kTriangleStrip ? kPrimTriList : topo;
+        topo = dr.prim == abi::PipePrim::kTriangleStrip ? kPrimTriList : topo;
         if (!count) return true;
     } else if (indexed) {
         ires = buffer_res(d, ib.mem, kBufFlags, ioff);
@@ -836,6 +979,7 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     else ok = indexed ? put3d(d, true, kCmdDxDrawIndexed, count, start, static_cast<uint32_t>(dr.base_vertex))
                       : put3d(d, true, kCmdDxDraw, count, start);
     if (!ok) return false;
+    ++p.draws;
     for (uint32_t i = 0; i < b.nw; ++i) res_wrote(*b.wrote[i]);
     return true;
 }
@@ -1214,7 +1358,7 @@ void caps(FbDev* self, abi::PipeCaps& c) {
     c.max_tex3d_size = 2048u, c.max_layers = 512u; // D3D10 limits
     c.max_fs_units = c.max_vs_units = kSm4Units, c.max_tex_bindings = kSm4Units;
     c.max_targets = 8, c.max_attribs = 16, c.max_varyings = sm41 ? 32u : 16u, c.max_cbuf_vec4s = 4096;
-    c.max_point_size = fb32(1.0f), c.max_line_width = fb32(1.0f);
+    c.max_point_size = c.max_line_width = fb32(4096.0f); // the driver's GS, as the software pipe
     c.sample_counts = 1, c.max_aniso = 16;
 }
 
@@ -1226,7 +1370,13 @@ void pipe_hooks(FbDev& b) {
     Px* p = usr::make<Px>();
     if (!p) return;
     d.gb.px = p;
-    p->sm41 = d.gb.devcaps.size() > kDevCapSm41 && d.gb.devcaps[kDevCapSm41];
+    const gpu::Vec<uint32_t>& dc = d.gb.devcaps;
+    p->sm41 = dc.size() > kDevCapSm41 && dc[kDevCapSm41];
+    p->hw_stipple = dc.size() > kDevCapLineStipple && dc[kDevCapLineStipple];
+    if (dc.size() > kDevCapMaxAaLineWidth) {
+        const float w = __builtin_bit_cast(float, dc[kDevCapMaxLineWidth]), aw = __builtin_bit_cast(float, dc[kDevCapMaxAaLineWidth]);
+        p->hw_line_width = w > 1.0f ? w : 1.0f, p->hw_aa_line_width = aw > 1.0f ? aw : 1.0f;
+    }
     p->ring = bo_take(d, kRingBytes);
     p->ring_cb = p->ring ? res_get(d, *p->ring, buffer_desc(kRingBytes, kSurfBindConstantBuffer)) : nullptr;
     p->ring_vb = p->ring ? res_get(d, *p->ring, buffer_desc(kRingBytes, kSurfBindVertexBuffer | kSurfBindIndexBuffer)) : nullptr;
@@ -1255,11 +1405,11 @@ void pipe_drop_sid(SvgaDev& d, uint32_t sid) {
         for (uint32_t& v : none) v = kInvalidId;
         none[0] = 0;
         (void)put3dv(d, true, kCmdDxSetRenderTargets, none + 1, 1);
-        for (uint32_t type = kShaderVs; type <= kShaderPs; ++type)
+        for (uint32_t type = kShaderVs; type <= kShaderGs; ++type)
             none[1] = type, (void)put3dv(d, true, kCmdDxSetShaderResources, none, 2 + kSm4Units);
         none[1] = kInvalidId;
     }
-    for (uint32_t t = 0; t < 2; ++t)
+    for (uint32_t t = 0; t < 3; ++t)
         for (uint32_t k = 0; k < kSm4Units; ++k)
             if (p.cb_sid[t][k] == sid) (void)set_cb(d, k, kShaderVs + t, kInvalidId, 0, 0);
     for (uint32_t k = 0; k <= P::kMaxVertexBuffers; ++k)
@@ -1283,6 +1433,7 @@ void pipe_fini(SvgaDev& d) {
             for (Variant* v : x->vars) variant_free(d, v);
             usr::destroy(x);
         }
+    for (Expand* e : p->expands) expand_free(d, e);
     while (p->objs.size()) obj_destroy(d, p->objs.size() - 1);
     SysBo* ring = p->ring;
     d.gb.px = nullptr;

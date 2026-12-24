@@ -55,9 +55,9 @@ struct DxModel {
     struct Cb { uint32_t sid = kInvalid, off = 0, size = 0; };
     struct Vb { uint32_t sid = kInvalid, stride = 0, off = 0; };
     struct State {
-        uint32_t vs = kInvalid, ps = kInvalid, layout = kInvalid, topo = 0, dsv = kInvalid, nrt = 0, rtv[8] = {};
-        Cb cb[2][16];
-        uint32_t srv[2][128], samp[2][16];
+        uint32_t vs = kInvalid, ps = kInvalid, gs = kInvalid, layout = kInvalid, topo = 0, dsv = kInvalid, nrt = 0, rtv[8] = {};
+        Cb cb[3][16]; // VS, PS, GS (T:1253-1262 shader types 1, 2, 3)
+        uint32_t srv[3][128], samp[3][16];
         Vb vb[32];
         uint32_t ib_sid = kInvalid, ib_fmt = 0, ib_off = 0;
         uint32_t blend = kInvalid, bmask = ~0u, ds = kInvalid, sref = 0, rs = kInvalid;
@@ -71,7 +71,7 @@ struct DxModel {
     std::map<uint32_t, std::vector<uint32_t>> obj[12]; // definitions by table, D:1492-1506 order
     std::map<uint32_t, Shader> shaders;
     State st;
-    uint32_t draws = 0, decoded = 0;
+    uint32_t draws = 0, decoded = 0, gs_draws = 0;
     std::string decode_error;
 
     explicit DxModel(Gb3d& gb) : g(gb) {}
@@ -108,7 +108,7 @@ struct DxModel {
         case 1199: return define(7, 11);
         case 1200: return destroy(7);
         case 1201: // DX_DEFINE_SHADER {shid, type, bytes}
-            if (!c || n != 3 || !fit(c, 10, b[0]) || shaders.count(b[0]) || (b[1] != 1 && b[1] != 2))
+            if (!c || n != 3 || !fit(c, 10, b[0]) || shaders.count(b[0]) || b[1] < 1 || b[1] > 3)
                 return g.fail("shader to define", b[0]), false;
             shaders[b[0]].type = b[1], shaders[b[0]].bytes = b[2];
             return true;
@@ -122,7 +122,8 @@ struct DxModel {
             if (s.bytes % 4 || !g.mob_rw(b[2], b[3], reinterpret_cast<uint8_t*>(tok.data()), s.bytes, false)) return false;
             s.m = gpu::shader::Module{};
             const char* err = sm4::decode(tok.data(), tok.size(), s.m);
-            if (!err && (s.m.stage == gpu::shader::Stage::kVertex) != (s.type == 1)) err = "program type";
+            using St = gpu::shader::Stage;
+            if (!err && s.m.stage != (s.type == 1 ? St::kVertex : s.type == 2 ? St::kFragment : St::kGeometry)) err = "program type";
             if (err) return decode_error = err, g.fail("shader tokens", b[1]), false;
             const char* verr = nullptr;
             if (!gpu::shader::validate(s.m, &verr)) return decode_error = verr ? verr : "?", g.fail("decoded shader", b[1]), false;
@@ -130,19 +131,19 @@ struct DxModel {
             return true;
         }
         case 1150: // DX_SET_SHADER {shid, type}
-            if (n != 2 || (b[1] != 1 && b[1] != 2) || (b[0] != kInvalid && !shaders.count(b[0])))
+            if (n != 2 || b[1] < 1 || b[1] > 3 || (b[0] != kInvalid && (!shaders.count(b[0]) || shaders[b[0]].type != b[1])))
                 return g.fail("shader to set", b[0]), false;
-            (b[1] == 1 ? st.vs : st.ps) = b[0];
+            (b[1] == 1 ? st.vs : b[1] == 2 ? st.ps : st.gs) = b[0];
             return true;
         case 1148: // DX_SET_SINGLE_CONSTANT_BUFFER {slot, type, sid, offset, size}
-            if (n != 5 || b[0] >= 16 || (b[1] != 1 && b[1] != 2) || (b[2] != kInvalid && !g.surfaces.count(b[2])) ||
+            if (n != 5 || b[0] >= 16 || b[1] < 1 || b[1] > 3 || (b[2] != kInvalid && !g.surfaces.count(b[2])) ||
                 b[4] > 65536 || b[3] % 16)
                 return g.fail("constant buffer", b[0]), false;
             st.cb[b[1] - 1][b[0]] = Cb{b[2], b[3], b[4]};
             return true;
         case 1149: case 1151: { // SET_SHADER_RESOURCES / SET_SAMPLERS {start, type, ids...}
             const uint32_t lim = id == 1149 ? 128 : 16;
-            if (n < 2 || (b[1] != 1 && b[1] != 2) || b[0] + (n - 2) > lim) return g.fail("views or samplers", id), false;
+            if (n < 2 || b[1] < 1 || b[1] > 3 || b[0] + (n - 2) > lim) return g.fail("views or samplers", id), false;
             for (uint32_t i = 2; i < n; ++i) (id == 1149 ? st.srv[b[1] - 1] : st.samp[b[1] - 1])[b[0] + i - 2] = b[i];
             return true;
         }
@@ -311,6 +312,10 @@ struct DxModel {
         auto ps = std::make_unique<P::State>();
         P::State& s = *ps;
         s.vs_ir = &shaders[st.vs].m, s.fs_ir = &shaders[st.ps].m;
+        if (st.gs != kInvalid) {
+            if (!shaders.count(st.gs) || !shaders[st.gs].bound) return g.fail("geometry shader", st.gs), false;
+            s.gs_ir = &shaders[st.gs].m, ++gs_draws;
+        }
 
         // Targets
         std::vector<Img> outs;
@@ -348,8 +353,12 @@ struct DxModel {
         if (!byte(r4, 0)) s.rs.flags |= abi::kPipeRsDepthClamp;
         s.scissor_en = byte(r4, 1) != 0;
         if (byte(r4, 3)) s.rs.flags |= abi::kPipeRsLineSmooth;
-        memcpy(&s.rs.line_width, &(*rs)[5], 4);
-        if (byte((*rs)[6], 0)) s.rs.flags |= abi::kPipeRsLineStipple, s.rs.line_factor = static_cast<uint16_t>(byte((*rs)[6], 1)),
+        // Line width and stipple of the VMware rasterizer state, as far as the devcaps offer them (V:159-160)
+        float max_w;
+        memcpy(&s.rs.line_width, &(*rs)[5], 4), memcpy(&max_w, &g.devcaps[89], 4);
+        if (s.rs.line_width > std::max(max_w, 1.0f)) return g.fail("line width above the devcap", (*rs)[5]), false;
+        if (byte((*rs)[6], 0) && !g.devcaps[88]) return g.fail("line stipple without the devcap", (*rs)[6]), false;
+        if (byte((*rs)[6], 0)) s.rs.flags |= abi::kPipeRsLineStipple, s.rs.line_factor = static_cast<uint16_t>(byte((*rs)[6], 1) + 1),
                                  s.rs.line_pattern = static_cast<uint16_t>((*rs)[6] >> 16);
         s.vp = {st.vp[0], st.vp[1] + st.vp[3], st.vp[2], -st.vp[3], st.vp[4], st.vp[5]};
         s.scissor = {static_cast<uint32_t>(std::max(st.sc[0], 0)), static_cast<uint32_t>(std::max(st.sc[1], 0)),
@@ -387,10 +396,12 @@ struct DxModel {
             o.ref = static_cast<uint8_t>(st.sref);
         }
 
-        // Constant buffers, views and samplers of both stages, those the shaders declare
-        const uint32_t stage_of[2] = {0, P::kStageFs};
-        for (uint32_t t = 0; t < 2; ++t) {
-            for (const gpu::shader::ConstBuf& decl : (t ? *s.fs_ir : *s.vs_ir).cbufs) {
+        // Constant buffers, views and samplers of the stages, those the shaders declare
+        const uint32_t stage_of[3] = {0, P::kStageFs, P::kStageGs};
+        for (uint32_t t = 0; t < 3; ++t) {
+            if (t == 2 && !s.gs_ir) break;
+            const gpu::shader::Module& m = t == 0 ? *s.vs_ir : t == 1 ? *s.fs_ir : *s.gs_ir;
+            for (const gpu::shader::ConstBuf& decl : m.cbufs) {
                 const uint32_t k = decl.binding;
                 const Cb& cb = st.cb[t][k];
                 if (cb.sid == kInvalid) return g.fail("constant buffer unbound", k), false;
@@ -400,7 +411,6 @@ struct DxModel {
                 const uint32_t o = place(vram, &img[cb.off], cb.size);
                 s.cb[stage_of[t]][k].mem = {o, cb.size}, s.cb[stage_of[t]][k].bytes = cb.size;
             }
-            const gpu::shader::Module& m = t ? *s.fs_ir : *s.vs_ir;
             for (const gpu::shader::Sampler& sm : m.samplers)
                 if (!texture(vram, t, sm.unit, sm.target, s.tex[stage_of[t]][sm.unit])) return false;
         }

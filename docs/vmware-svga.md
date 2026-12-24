@@ -151,16 +151,32 @@ Done, host-tested, not verified on VMware:
   ring BO in halves, one fence per half.
 - **Shaders** (`sm4.cc`): the shared IR (`gpu/core/shader/ir.h`) becomes SM4 tokens (VGPU10ShaderTokens.h layout,
   written from Microsoft's D3D10/11 token documents): typeless registers, so the IR's temporaries map one to one and no
-  register allocation (`webs.h`) is needed. Driver constants in cb15: VS y sign, z scale and bias, the SV_VertexID bias
-  and the clip-plane masks; FS the FragCoord y scale and offset. The IR's ops without an SM4 one are lowered there
+  register allocation (`webs.h`) is needed. Driver constants in cb15 (`sm4.h`): VS y sign, z scale and bias, the
+  SV_VertexID bias and the clip-plane masks, then the rows of the driver's GS; FS the FragCoord y scale and offset, the
+  line stipple pattern and factor and the 32 rows of the polygon stipple. The IR's ops without an SM4 one are lowered there
   (`rcp` as `div`, `pow` as `log`/`mul`/`exp`, double ops by the IR's own lowering).
 - **`pipe_draw`:** GL's y-down viewport with ysign, D3D's `provokingVertexLast` from the flat convention, DX
   topologies directly; quads, quad strips, polygons, line loops, byte indices and restart other than the all-ones index
   of strips are translated into whole primitives in the ring, GL's provoking vertex first or last in each (GL 3.2
-  table 2.12). `pipe_draw_supported` declines only what D3D10 can't do: geometry and tessellation stages, streamout,
-  multiview, points larger than one pixel or sprites, polygon stipple, point polygon mode, different polygon modes
-  without culling, line mode on split primitives or with edge flags (D3D's wireframe draws every edge), depth bounds,
-  two-face stencil reference or masks. Samplers without mipmaps clamp the LOD to 0.25, which keeps level 0 and D3D's
+  table 2.12); line loops and translated line strips stay strips cut at the all-ones index, so a line stipple goes on
+  over their segments. Culling with both faces leaves points and lines.
+  `pipe_draw_supported` declines: geometry and tessellation stages, streamout, multiview, smooth points, point polygon
+  mode, different polygon modes without culling, line mode on split primitives or with edge flags (D3D's wireframe draws
+  every edge), line mode or smooth lines wider than the device draws them, stippled line strips and loops the device
+  cannot stipple, depth bounds, two-face stencil reference or masks.
+- **Driver GS** (`expand.cc`): points of any size, point sprites and lines wider than `MAX_LINE_WIDTH` or stippled
+  without `LINE_STIPPLE` (devcaps 88-90) become triangle strips of a GS the driver builds as IR and emits through
+  `sm4.cc`, following the rules of the shared software pipe (GL 3.2 sections 3.4 and 3.5): the VS before it passes
+  position, clip and cull distances and point size unconverted; the GS clips lines against the view volume, near, far
+  and the enabled clip planes, drops points by their centre, culls by cull distances, builds the square or the
+  parallelogram in window coordinates (lines one sub-pixel back along the major axis), and gives the vertices in D3D's
+  clip space over a viewport of the whole target. Values without perspective are taken at the clipped ends' window
+  parameter, flat ones from the provoking vertex. Such draws use a rasterizer state without culling, bias or depth
+  clip, back-face stencil operations equal to the front ones, and an FS whose front-facing is true. The line stipple of
+  `GL_LINES` restarts in each line: the GS passes its start and the FS discards by the pattern; strips and loops need
+  the counter of the strip and are declined unless the device stipples. The polygon stipple is an FS discard by
+  SV_Position over the 32 rows in cb15 (filled polygons only). SM4's `discard` keeps the pixel running for the
+  derivatives of the others (Microsoft's "discard (sm4 - asm)"), as GL's helper pixels of the stipple. Samplers without mipmaps clamp the LOD to 0.25, which keeps level 0 and D3D's
   choice of minification or magnification.
 - **`pipe_clear`:** `DX_CLEAR_RENDERTARGET_VIEW` / `DX_CLEAR_DEPTHSTENCIL_VIEW` per layer when unscissored and
   unmasked, else a rectangle drawn by internal shaders (stencil replace, masks and scissor kept; integer targets get
@@ -180,12 +196,19 @@ SM4 decoder (`test/sm4_decode.h`, written from the token documents, translating 
 shared software pipe (`gpu::sw::sw_pipe_draw`) over copies of its surfaces, D3D's viewport and conventions converted
 back. `svga_test.cc` draws random scenes (targets of several formats, depth/stencil, mipmapped 2D textures by every
 texture op, 2D array, cube, 3D and shadow textures on a second unit, swizzles, random states, primitives, indices,
-restart, instances, clears) through the driver and the model and the same scenes straight on the software pipe;
-random blits and copies the same way; and random vertex programs through emitter, decoder and interpreter.
-`test/run_sm4.sh` tests the decoder alone (1129 checks, 12000 fuzzed streams).
-`run_svga.sh 3000 5`: 750 scenes, 1753 draws, all 3.2 M pixels the same; 750 blits, none differ; 3000 programs the
-same. Depth compares allow a few steps of 24-bit z and 4e-6 of float z (other order of operations); blits one pixel in
-100000 (the reference rounds pixel centres in doubles).
+restart, instances, clears, point sizes from the state and the VS, PointCoord, wide and stippled lines, polygon
+stipple) through the driver and the model and the same scenes straight on the software pipe, once with a device without
+line widths and stipple (the driver's GS draws them) and once with `LINE_STIPPLE` and `MAX_LINE_WIDTH` 6; random blits
+and copies the same way; and random vertex programs through emitter, decoder and interpreter. A draw the driver leaves
+out (no whole primitive) must leave the reference unchanged.
+`test/run_sm4.sh` tests the decoder alone (1252 checks, 16000 fuzzed streams, a GS run on the interpreter).
+`run_svga.sh 3000 5` (33947 checks): 750 scenes, 1598 draws (383 through the driver's GS), all 3.3 M pixels the same;
+187 scenes with the line devcaps, 427 draws (55 through the GS), all 0.8 M pixels the same; 937 blits, none differ;
+3000 programs the same. Depth compares allow a few steps of 24-bit z and 4e-6 of float z (other order of operations)
+plus 1/64 of the steepest step to a neighbour pixel (a vertex of the driver's GS a sub-pixel elsewhere after the way
+through D3D's clip space); a scene fails above 16 differing pixels (a wide line's end column), all scenes together
+above 2 in 10000; blits one pixel in 100000 (the reference rounds pixel centres in doubles; 1 of 24 seeds at 400 ops
+has a mirrored nearest blit with a column on an exact texel edge above that).
 
 UNVERIFIED (only the model answers them):
 
@@ -193,6 +216,9 @@ UNVERIFIED (only the model answers them):
 - clip distances numbered by register rank; GL_CLAMP taken as clamp to edge; texel buffer offsets;
 - layered clears and layered targets on the draw path (declined); translated draws over 512 KiB (declined);
 - no eviction of state objects or shaders from the context tables;
+- the rasterizer state's line width and stipple (`lineStippleFactor` sent as GL's factor minus one, as Mesa's svga
+  does) and how the host rasterizes them; that a strip cut restarts the stipple counter;
+- the driver's GS on the device: D3D's rasterization of its triangles is taken as the software pipe's;
 - USCALED/SSCALED and three-component vertex formats; integer clears through float values;
 - that the device rasterizes lines like GL, as the model does;
 - the LOD clamp for samplers without mipmaps (the model emulates D3D's threshold at 0);
@@ -204,6 +230,8 @@ Not supported by the decoder yet (the emitter does not produce them): umul/umad,
 
 Next:
 
-1. Multisampling, cube and 3D blit sources, geometry shaders and streamout (SM4 has them), state object eviction.
-2. The shared `fixed_driver.h` rig does not apply: the driver has no fixed-function hooks, libGL's generated shaders
+1. Polygon modes line and point on split primitives and with edge flags through the GS; stippled strips and loops
+   without the device's stipple; smooth lines and points wider than the device draws them.
+2. Multisampling, cube and 3D blit sources, geometry shaders and streamout (SM4 has them), state object eviction.
+3. The shared `fixed_driver.h` rig does not apply: the driver has no fixed-function hooks, libGL's generated shaders
    take that path.

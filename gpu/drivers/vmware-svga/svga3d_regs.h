@@ -29,7 +29,8 @@ constexpr uint32_t kCap2GrowOtable = 1u << 0, kCap2Dx2 = 1u << 2, kCap2OtablePtd
 
 // V: indices for SVGA_REG_DEV_CAP
 constexpr uint32_t kDevCap3d = 0, kDevCapMaxRenderTargets = 8, kDevCapMaxTextureWidth = 19, kDevCapMaxTextureHeight = 20,
-                   kDevCapMaxContextIds = 77, kDevCapMaxSurfaceIds = 78, kDevCapDxContext = 95,
+                   kDevCapMaxContextIds = 77, kDevCapMaxSurfaceIds = 78, kDevCapLineStipple = 88, kDevCapMaxLineWidth = 89,
+                   kDevCapMaxAaLineWidth = 90, kDevCapDxContext = 95,
                    kDevCapDxFmtR8G8B8A8Unorm = 167, kDevCapDxFmtB8G8R8A8Unorm = 240, kDevCapSm41 = 244, kDevCapSm5 = 258,
                    kDevCapMax = 262; // V:58-354
 constexpr uint32_t kDxFmtSupported = 1u << 0, kDxFmtSample = 1u << 1, kDxFmtColorTarget = 1u << 2,
@@ -58,7 +59,7 @@ enum Cmd3d : uint32_t {
     kCmdDxDestroyShader = 1202, kCmdDxBindShader = 1203, kCmdDxBufferCopy = 1209,
 };
 // T:1240-1247 shader types; T:1145-1157 primitives
-constexpr uint32_t kShaderVs = 1, kShaderPs = 2;
+constexpr uint32_t kShaderVs = 1, kShaderPs = 2, kShaderGs = 3;
 constexpr uint32_t kPrimTriList = 1, kPrimPointList = 2, kPrimLineList = 3, kPrimLineStrip = 4, kPrimTriStrip = 5;
 constexpr uint32_t kStFlagPrimary = 1u << 0; // C:983
 

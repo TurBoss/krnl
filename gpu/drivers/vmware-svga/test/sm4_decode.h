@@ -11,6 +11,9 @@
 //   number) declared with that name, components in place (o.z of register n is distance 4n + 2).
 // - PS: v# -> kGeneric # with its interpolation, POSITION -> kFragCoord with w = 1 / IR w (D3D's w is the clip w),
 //   IS_FRONT_FACE, PRIMITIVE_ID, SAMPLE_INDEX -> kFrontFace, kPrimitiveId, kSampleId; o# -> kColor #, oDepth -> kDepth.
+// - GS: v[n]# -> kGeneric # (POSITION, CLIP / CULL_DISTANCE as for VS outputs) of vertex n, vPrim -> kPrimitiveId;
+//   outputs as for the VS plus RENDERTARGET_ARRAY_INDEX, VIEWPORT_ARRAY_INDEX, PRIMITIVE_ID -> kLayer, kViewport,
+//   kPrimitiveId. emit and cut of stream s -> kEmit and kEndPrim with unit s.
 // - Scalar system values declared in another component than x, and registers holding several declarations of
 //   different meaning, go through a temp: filled at the start (inputs) or copied out before every ret (outputs).
 // - Relative constant buffer reads out of the declared size give 0 (bounds checked), static ones are an error.
@@ -30,8 +33,9 @@ constexpr uint32_t bits(uint32_t v, unsigned lo, unsigned n) { return (v >> lo) 
 
 // Opcodes, T:99
 enum : uint32_t {
-    kAdd = 0, kAnd = 1, kBreak = 2, kBreakc = 3, kContinue = 7, kContinuec = 8, kDerivRtx = 11, kDerivRty = 12,
-    kDiscard = 13, kDiv = 14, kDp2 = 15, kDp3 = 16, kDp4 = 17, kElse = 18, kEndif = 21, kEndloop = 22, kEq = 24,
+    kAdd = 0, kAnd = 1, kBreak = 2, kBreakc = 3, kContinue = 7, kContinuec = 8, kCut = 9, kDerivRtx = 11, kDerivRty = 12,
+    kDiscard = 13, kDiv = 14, kDp2 = 15, kDp3 = 16, kDp4 = 17, kElse = 18, kEmit = 19, kEmitThenCut = 20, kEndif = 21,
+    kEndloop = 22, kEq = 24,
     kExp = 25, kFrc = 26, kFtoi = 27, kFtou = 28, kGe = 29, kIadd = 30, kIf = 31, kIeq = 32, kIge = 33, kIlt = 34,
     kImad = 35, kImax = 36, kImin = 37, kImul = 38, kIne = 39, kIneg = 40, kIshl = 41, kIshr = 42, kItof = 43,
     kLd = 45, kLdMs = 46, kLog = 47, kLoop = 48, kLt = 49, kMad = 50, kMin = 51, kMax = 52, kCustomData = 53,
@@ -39,15 +43,16 @@ enum : uint32_t {
     kRoundNe = 64, kRoundNi = 65, kRoundPi = 66, kRoundZ = 67, kRsq = 68, kSample = 69, kSampleC = 70, kSampleCLz = 71,
     kSampleL = 72, kSampleD = 73, kSampleB = 74, kSqrt = 75, kSincos = 77, kUdiv = 78, kUlt = 79, kUge = 80,
     kUmax = 83, kUmin = 84, kUshr = 85, kUtof = 86, kXor = 87, kDclResource = 88, kDclConstantBuffer = 89,
-    kDclSampler = 90, kDclInput = 95, kDclInputSgv = 96, kDclInputSiv = 97, kDclInputPs = 98, kDclInputPsSgv = 99,
+    kDclSampler = 90, kDclGsOutputTopology = 92, kDclGsInputPrimitive = 93, kDclMaxOutputVertexCount = 94, kDclInput = 95, kDclInputSgv = 96, kDclInputSiv = 97, kDclInputPs = 98, kDclInputPsSgv = 99,
     kDclInputPsSiv = 100, kDclOutput = 101, kDclOutputSgv = 102, kDclOutputSiv = 103, kDclTemps = 104,
-    kDclIndexableTemp = 105, kDclGlobalFlags = 106, kNumOpcodes = 218,
+    kDclIndexableTemp = 105, kDclGlobalFlags = 106, kEmitStream = 117, kCutStream = 118, kEmitThenCutStream = 119,
+    kDclStream = 143, kNumOpcodes = 218,
 };
 
 // Operand types, T:659
 enum : uint32_t {
     kOTemp = 0, kOInput = 1, kOOutput = 2, kOIndexable = 3, kOImm32 = 4, kOImm64 = 5, kOSampler = 6, kOResource = 7,
-    kOCb = 8, kOIcb = 9, kOOutDepth = 12, kONull = 13,
+    kOCb = 8, kOIcb = 9, kOPrimId = 11, kOOutDepth = 12, kONull = 13, kOStream = 16,
 };
 
 // System value names, T:802
@@ -221,9 +226,10 @@ public:
         const uint32_t type = ver >> 16, major = bits(ver, 4, 4), minor = bits(ver, 0, 4);
         if (type == 1) m_.stage = Stage::kVertex;
         else if (type == 0) m_.stage = Stage::kFragment;
-        else return "unsupported program type: only vertex and pixel shaders";
+        else if (type == 2) m_.stage = Stage::kGeometry;
+        else return "unsupported program type: only vertex, geometry and pixel shaders";
         if (major != 4 || minor > 1) return "unsupported shader model: 4.0 and 4.1 only";
-        ps_ = m_.stage == Stage::kFragment;
+        ps_ = m_.stage == Stage::kFragment, gs_ = m_.stage == Stage::kGeometry;
         const uint32_t len = t[1];
         if (len < 2) return "bad length token";
         if (len > count) return "program truncated: its length token exceeds the stream";
@@ -245,6 +251,7 @@ public:
         }
         if (!decl_done_)
             if (const char* e = finalize()) return e;
+        if (gs_ && (!m_.gs_max_vertices || !gs_in_set_ || !gs_out_set_)) return "geometry shader without its primitives or vertex limit";
         emit_exit();
         if (m_.failed()) return "out of memory";
         const char* err = "IR validation failed";
@@ -282,8 +289,10 @@ private:
         uint8_t mask;
     };
 
+    static constexpr uint32_t kPrimReg = 0xfffffffeu; // vPrim of a GS
     Module& m_;
-    bool ps_ = false, decl_done_ = false, temps_declared_ = false;
+    bool ps_ = false, gs_ = false, decl_done_ = false, temps_declared_ = false, gs_in_set_ = false, gs_out_set_ = false;
+    uint32_t gs_verts_ = 0; // input vertices of a GS primitive
     uint32_t ntemps_ = 0;
     std::vector<XArr> xarrs_;
     std::vector<IoDecl> ins_, outs_;
@@ -344,7 +353,7 @@ private:
 
     const char* add_io(std::vector<IoDecl>& v, uint32_t reg, Sem sem, uint8_t mask, Interp in, bool centroid, bool sample) {
         if (!mask) return "declaration with an empty component mask";
-        if (reg > 255 && sem != Sem::kDepth) return "register number out of range";
+        if (reg > 255 && sem != Sem::kDepth && reg != kPrimReg) return "register number out of range";
         for (IoDecl& d : v)
             if (d.reg == reg && d.sem == sem) {
                 if (d.interp != in || d.centroid != centroid || d.sample != sample) return "conflicting interpolation modes";
@@ -372,6 +381,29 @@ private:
         case 4: case 5: case 7: in = Interp::kNoPerspective; return true;
         default: return false;
         }
+    }
+
+    // GS inputs: vPrim (no components), or v[n]# of all n vertices of the input primitive
+    const char* gs_input(const Operand& o, uint32_t opc, size_t q, size_t end, const uint32_t* t) {
+        if (o.type == kOPrimId) {
+            if (opc != kDclInput || q != end || o.dim || o.mod) return op_error(opc, "bad vPrim declaration");
+            return add_io(ins_, kPrimReg, Sem::kPrimitiveId, 1, Interp::kFlat, false, false);
+        }
+        if (o.type != kOInput || o.dim != 2 || o.idx[0].rel || o.idx[1].rel || o.mod || o.ncomp != 2 || !o.sel_mask)
+            return op_error(opc, "bad geometry shader input");
+        if (!gs_in_set_ || o.idx[0].imm != gs_verts_) return op_error(opc, "vertex count not that of the input primitive");
+        const uint32_t reg = o.idx[1].imm;
+        const uint8_t mask = static_cast<uint8_t>(o.mask);
+        if (opc == kDclInput) {
+            if (q != end) return op_error(opc, "extra tokens");
+            return add_io(ins_, reg, Sem::kGeneric, mask, Interp::kSmooth, false, false);
+        }
+        if (opc != kDclInputSiv || end - q != 1) return op_error(opc, "bad geometry shader input system value");
+        const uint32_t name = bits(t[q], 0, 16);
+        if (name == kNPosition) return add_io(ins_, reg, Sem::kPosition, mask, Interp::kSmooth, false, false);
+        if (name == kNClip) return add_io(ins_, reg, Sem::kClipDist, mask, Interp::kSmooth, false, false);
+        if (name == kNCull) return add_io(ins_, reg, Sem::kCullDist, mask, Interp::kSmooth, false, false);
+        return "unsupported geometry shader input system value";
     }
 
     const char* decl(const uint32_t* t, size_t q, size_t end, uint32_t opc, uint32_t tok) {
@@ -440,15 +472,43 @@ private:
             if (samp(o.idx[0].imm)) return "sampler declared twice";
             samps_.push_back({o.idx[0].imm, bits(tok, 11, 4)});
             return nullptr;
+        case kDclGsInputPrimitive: { // T:508
+            static constexpr GsPrim kIn[8] = {GsPrim::kPoints, GsPrim::kPoints, GsPrim::kLines, GsPrim::kTriangles,
+                                              GsPrim::kPoints, GsPrim::kPoints, GsPrim::kLinesAdj, GsPrim::kTrianglesAdj};
+            const uint32_t pr = bits(tok, 11, 6);
+            if (!gs_ || q != end || gs_in_set_) return op_error(opc, "outside a geometry shader, with operands or twice");
+            if (pr < 1 || pr > 7 || pr == 4 || pr == 5) return "unsupported geometry shader input primitive";
+            m_.gs_in = kIn[pr], gs_verts_ = gs_prim_vertices(m_.gs_in), gs_in_set_ = true;
+            return nullptr;
+        }
+        case kDclGsOutputTopology: { // T:512: point list, line strip or triangle strip
+            const uint32_t tp = bits(tok, 11, 7);
+            if (!gs_ || q != end || gs_out_set_) return op_error(opc, "outside a geometry shader, with operands or twice");
+            if (tp != 1 && tp != 3 && tp != 5) return "unsupported geometry shader output topology";
+            m_.gs_out = tp == 1 ? GsPrim::kPoints : tp == 3 ? GsPrim::kLines : GsPrim::kTriangles, gs_out_set_ = true;
+            return nullptr;
+        }
+        case kDclMaxOutputVertexCount:
+            if (!gs_ || end - q != 1 || !t[q] || t[q] > 1024 || m_.gs_max_vertices) return op_error(opc, "bad vertex limit");
+            m_.gs_max_vertices = static_cast<uint16_t>(t[q]);
+            return nullptr;
+        case kDclStream:
+            if (const char* e = operand()) return e;
+            if (!gs_ || q != end || o.type != kOStream || o.dim != 1 || o.idx[0].rel || o.idx[0].imm >= kMaxVertexStreams)
+                return op_error(opc, "bad stream");
+            return nullptr;
         case kDclInput:
         case kDclInputSgv:
+        case kDclInputSiv:
             if (ps_) return op_error(opc, "not a pixel shader declaration");
             if (const char* e = operand()) return e;
+            if (gs_) return gs_input(o, opc, q, end, t);
             if (const char* e = io_operand(o, kOInput, reg, mask)) return e;
             if (opc == kDclInput) {
                 if (q != end) return op_error(opc, "extra tokens");
                 return add_io(ins_, reg, Sem::kGeneric, mask, Interp::kSmooth, false, false);
             }
+            if (opc == kDclInputSiv) return op_error(opc, "not a vertex shader declaration");
             if (const char* e = name_token(name)) return e;
             if (name == kNVertexId) return add_io(ins_, reg, Sem::kVertexId, mask, Interp::kFlat, false, false);
             if (name == kNInstanceId) return add_io(ins_, reg, Sem::kInstanceId, mask, Interp::kFlat, false, false);
@@ -484,6 +544,7 @@ private:
         }
         case kDclOutput:
         case kDclOutputSiv:
+        case kDclOutputSgv:
             if (const char* e = operand()) return e;
             if (opc == kDclOutput && ps_ && o.type == kOOutDepth) {
                 if (q != end || o.dim || o.mod) return op_error(opc, "bad depth output");
@@ -496,6 +557,12 @@ private:
             }
             if (ps_) return op_error(opc, "not a pixel shader declaration");
             if (const char* e = name_token(name)) return e;
+            if (opc == kDclOutputSgv) {
+                if (!gs_ || name != kNPrimitiveId) return "unsupported output system value";
+                return add_io(outs_, reg, Sem::kPrimitiveId, mask, Interp::kSmooth, false, false);
+            }
+            if (gs_ && (name == kNLayer || name == kNViewport))
+                return add_io(outs_, reg, name == kNLayer ? Sem::kLayer : Sem::kViewport, mask, Interp::kSmooth, false, false);
             if (name == kNPosition) return add_io(outs_, reg, Sem::kPosition, mask, Interp::kSmooth, false, false);
             if (name == kNClip) return add_io(outs_, reg, Sem::kClipDist, mask, Interp::kSmooth, false, false);
             if (name == kNCull) return add_io(outs_, reg, Sem::kCullDist, mask, Interp::kSmooth, false, false);
@@ -542,6 +609,7 @@ private:
                 in_map_.push_back({d.reg, false, d.slot});
                 continue;
             }
+            if (gs_) return "geometry shader input register with several declarations";
             const uint32_t t = m_.temp();
             in_map_.push_back({d.reg, true, t});
             for (const IoDecl& e : ins_) {
@@ -613,7 +681,28 @@ private:
             if (o.idx[0].imm >= ntemps_) return "temp register beyond dcl_temps";
             s = rsrc(o.idx[0].imm);
             break;
+        case kOPrimId: {
+            const RegMap* r = gs_ ? find(in_map_, kPrimReg) : nullptr;
+            if (!r || o.dim) return "read of an undeclared vPrim";
+            s = isrc(r->index, swz_rep(0));
+            if (o.mod) return "modifier on vPrim";
+            return nullptr;
+        }
         case kOInput: {
+            if (gs_) { // v[vertex][register], the vertex relatively indexed
+                if (o.dim != 2 || o.idx[1].rel) return "bad geometry shader input operand";
+                const RegMap* r = find(in_map_, o.idx[1].imm);
+                if (!r) return "read of an undeclared input register";
+                if (o.idx[0].imm >= gs_verts_ && !o.idx[0].rel) return "input vertex out of range";
+                s = gsrc(o.idx[0].imm, r->index);
+                if (o.idx[0].rel) {
+                    uint32_t rt;
+                    uint8_t rc;
+                    if (const char* e = rel_reg(o.idx[0], rt, rc)) return e;
+                    s.rel = rt, s.rel_comp = rc;
+                }
+                break;
+            }
             if (o.dim != 1) return "bad input operand";
             if (o.idx[0].rel) return "relatively indexed input not supported";
             const RegMap* r = find(in_map_, o.idx[0].imm);
@@ -754,7 +843,7 @@ private:
 
     const char* inst(const uint32_t* t, size_t p, size_t end, uint32_t opc, uint32_t tok) {
         pool_used_ = 0;
-        const bool is_dcl = (opc >= kDclResource && opc <= kDclGlobalFlags) || opc == 91 || opc == 92 || opc == 93 || opc == 94;
+        const bool is_dcl = (opc >= kDclResource && opc <= kDclGlobalFlags) || opc == kDclStream;
         if (is_dcl && decl_done_) return op_error(opc, "declaration after the first instruction");
         if (!is_dcl && !decl_done_)
             if (const char* e = finalize()) return e;
@@ -834,8 +923,8 @@ private:
             if (!want(1)) return "wrong operand count";
             if (opc == kDiscard && !ps_) return "discard outside the pixel shader";
             if (const char* e = cond(o[0], nz, c)) return e;
-            if (opc == kDiscard) {
-                m_.emit(Op::kKill, {}, c);
+            if (opc == kDiscard) { // the pixel goes on for the derivatives of the others (discard, sm4 asm)
+                m_.emit(Op::kDemote, {}, c);
             } else {
                 m_.emit(Op::kIf, {}, c);
                 if (opc == kIf) return nullptr;
@@ -843,6 +932,23 @@ private:
                 m_.emit(opc == kBreakc ? Op::kBreak : opc == kContinuec ? Op::kCont : Op::kRet);
                 m_.emit(Op::kEndIf);
             }
+            return nullptr;
+        }
+        case kEmit: case kCut: case kEmitThenCut: case kEmitStream: case kCutStream: case kEmitThenCutStream: {
+            if (!gs_) return "outside a geometry shader";
+            const bool stream = opc >= kEmitStream;
+            if (!want(stream ? 1 : 0)) return "wrong operand count";
+            uint8_t unit = 0;
+            if (stream) {
+                if (o[0].type != kOStream || o[0].dim != 1 || o[0].idx[0].rel || o[0].idx[0].imm >= kMaxVertexStreams)
+                    return "bad stream operand";
+                unit = static_cast<uint8_t>(o[0].idx[0].imm);
+            }
+            if (opc != kCut && opc != kCutStream) {
+                emit_exit();
+                m_.emit(Op::kEmit).unit = unit;
+            }
+            if (opc != kEmit && opc != kEmitStream) m_.emit(Op::kEndPrim).unit = unit;
             return nullptr;
         }
         case kMovc: {

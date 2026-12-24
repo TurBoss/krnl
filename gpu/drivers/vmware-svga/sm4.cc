@@ -17,24 +17,25 @@ using S::TexTarget;
 
 // K:68-288 opcodes
 enum : uint32_t {
-    kAdd = 0, kAnd = 1, kBreak = 2, kBreakc = 3, kContinue = 7, kDerivRtx = 11, kDerivRty = 12, kDiscard = 13, kDiv = 14,
-    kDp2 = 15, kDp3 = 16, kDp4 = 17, kElse = 18, kEndif = 21, kEndloop = 22, kEq = 24, kExp = 25, kFrc = 26, kFtoi = 27,
+    kAdd = 0, kAnd = 1, kBreak = 2, kBreakc = 3, kContinue = 7, kCut = 9, kDerivRtx = 11, kDerivRty = 12, kDiscard = 13, kDiv = 14,
+    kDp2 = 15, kDp3 = 16, kDp4 = 17, kElse = 18, kEmit = 19, kEndif = 21, kEndloop = 22, kEq = 24, kExp = 25, kFrc = 26, kFtoi = 27,
     kFtou = 28, kGe = 29, kIadd = 30, kIf = 31, kIeq = 32, kIge = 33, kIlt = 34, kImax = 36, kImin = 37, kImul = 38,
     kIne = 39, kIneg = 40, kIshl = 41, kIshr = 42, kItof = 43, kLd = 45, kLdMs = 46, kLog = 47, kLoop = 48, kLt = 49,
     kMad = 50, kMin = 51, kMax = 52, kMov = 54, kMovc = 55, kMul = 56, kNe = 57, kNot = 59, kOr = 60, kResinfo = 61,
     kRet = 62, kRoundNe = 64, kRoundNi = 65, kRoundPi = 66, kRoundZ = 67, kRsq = 68, kSample = 69, kSampleC = 70,
     kSampleCLz = 71, kSampleL = 72, kSampleD = 73, kSampleB = 74, kSqrt = 75, kSincos = 77, kUdiv = 78, kUlt = 79,
     kUge = 80, kUmax = 83, kUmin = 84, kUshr = 85, kUtof = 86, kXor = 87, kDclResource = 88, kDclConstantBuffer = 89,
-    kDclSampler = 90, kDclInput = 95, kDclInputSgv = 96, kDclInputPs = 98, kDclInputPsSgv = 99, kDclInputPsSiv = 100,
-    kDclOutput = 101, kDclOutputSiv = 103, kDclTemps = 104, kDclIndexableTemp = 105, kDclGlobalFlags = 106,
+    kDclSampler = 90, kDclGsOutputTopology = 92, kDclGsInputPrimitive = 93, kDclMaxOutputVertexCount = 94,
+    kDclInput = 95, kDclInputSgv = 96, kDclInputSiv = 97, kDclInputPs = 98, kDclInputPsSgv = 99, kDclInputPsSiv = 100,
+    kDclOutput = 101, kDclOutputSgv = 102, kDclOutputSiv = 103, kDclTemps = 104, kDclIndexableTemp = 105, kDclGlobalFlags = 106,
 };
 // K:705-760 operand types
 enum : uint32_t {
     kOpdTemp = 0, kOpdInput = 1, kOpdOutput = 2, kOpdIndexable = 3, kOpdImm32 = 4, kOpdSampler = 6, kOpdResource = 7,
-    kOpdCb = 8, kOpdDepth = 12, kOpdNull = 13, kOpdCoverage = 15,
+    kOpdCb = 8, kOpdPrimId = 11, kOpdDepth = 12, kOpdNull = 13, kOpdCoverage = 15,
 };
 // K:798-822 system value names
-enum : uint32_t { kNamePosition = 1, kNameClip = 2, kNameCull = 3, kNameVertexId = 6, kNamePrimId = 7, kNameInstanceId = 8,
+enum : uint32_t { kNamePosition = 1, kNameClip = 2, kNameCull = 3, kNameLayer = 4, kNameViewport = 5, kNameVertexId = 6, kNamePrimId = 7, kNameInstanceId = 8,
                   kNameFrontFace = 9, kNameSampleIndex = 10 };
 // K:298-307 interpolation, K:310-322 resource dimensions, K:778-790 return types
 enum : uint32_t { kInterpConstant = 1, kInterpLinear = 2, kInterpCentroid = 3, kInterpNoPersp = 4, kInterpNoPerspCentroid = 5,
@@ -56,6 +57,7 @@ struct Opd {
     bool rel = false; // reg2 + r[rel_reg].rel_comp
     uint32_t rel_reg = 0;
     uint8_t rel_comp = 0;
+    bool rel0 = false; // 2D: reg + r[rel_reg].rel_comp instead
 };
 Opd tmp(uint32_t r, uint8_t swz = S::kSwzId) {
     Opd o;
@@ -139,7 +141,7 @@ struct Emitter {
     const Sm4Key& key;
     gpu::Vec<uint32_t>& out;
     const char* why = nullptr;
-    bool fs = false;
+    bool fs = false, gs = false;
 
     gpu::Vec<uint32_t> in_reg, out_reg;   // SM4 register of each IR input and output
     gpu::Vec<uint32_t> in_tmp, out_tmp;   // a temp that stands for it, or ~0
@@ -149,6 +151,7 @@ struct Emitter {
     int32_t color0 = -1, depth_out = -1;
     gpu::Vec<uint32_t> clip_outs;          // IR outputs of clip distances
     uint32_t vregs = 0;                    // input registers in use
+    uint32_t stipple_in = ~0u, pos_in = ~0u; // FS: registers of the stipple start and of SV_Position
 
     Emitter(const S::Module& mod, const Sm4Key& k, gpu::Vec<uint32_t>& o) : m(mod), key(k), out(o) {}
 
@@ -198,11 +201,13 @@ struct Emitter {
         const uint32_t sel = o.sel1 ? kSel1 << 2 | static_cast<uint32_t>(S::swz_comp(o.swz, 0)) << 4
                                     : kSelSwz << 2 | static_cast<uint32_t>(o.swz) << 4;
         uint32_t t = 2u | sel | o.type << 12 | o.dim << 20 | kIdxImm << 22;
-        if (o.dim == 2) t |= rep1 << 25;
+        if (o.dim == 2 && o.rel0) t |= kIdxImmRel << 22;
+        else if (o.dim == 2) t |= rep1 << 25;
         else if (o.rel) t |= rep1 << 22;
         put(t | (ext ? 1u << 31 : 0u));
         if (ext) put(1u | (o.abs ? (o.neg ? 3u : 2u) : 1u) << 6); // K:858-873
-        if (o.dim == 2) put(o.reg), index(rep1, o.reg2, &o);
+        if (o.dim == 2 && o.rel0) index(kIdxImmRel, o.reg, &o), put(o.reg2);
+        else if (o.dim == 2) put(o.reg), index(rep1, o.reg2, &o);
         else if (o.dim == 1) index(rep1, o.reg, &o);
     }
     void dst(const Dsto& d) {
@@ -279,6 +284,11 @@ struct Emitter {
             if (s.index >= in_reg.size()) return fail("input index"), o;
             if (in_tmp[s.index] != ~0u) return o.reg = in_tmp[s.index], o;
             o.type = kOpdInput, o.reg = in_reg[s.index];
+            if (gs) { // v[vertex][register], the vertex relatively indexed
+                o.dim = 2, o.reg = s.buf, o.reg2 = in_reg[s.index];
+                if (s.rel != S::kNoRel) o.rel0 = true, o.rel_reg = s.rel, o.rel_comp = s.rel_comp;
+                if (s.rel != S::kNoRel && array_of(s.rel) >= 0) fail("array temp as relative index");
+            }
             return o;
         case File::kConst: {
             o.type = kOpdCb, o.dim = 2, o.reg = s.buf, o.reg2 = s.index;
@@ -355,6 +365,8 @@ struct Emitter {
 
     bool emit_inst(const S::Inst& in);
     bool emit_tex(const S::Inst& in);
+    void put_position();
+    void stipple();
     void epilogue();
     bool declare();
     bool run(gpu::Vec<Sm4Var>* outputs);
@@ -370,8 +382,9 @@ uint32_t varying_interp(const S::Io& io, bool flat_color) {
 
 bool Emitter::declare() {
     const bool vs = m.stage == S::Stage::kVertex;
-    if (!vs && m.stage != S::Stage::kFragment) return fail("only vertex and fragment shaders");
-    fs = !vs;
+    gs = m.stage == S::Stage::kGeometry;
+    if (!vs && !gs && m.stage != S::Stage::kFragment) return fail("only vertex, geometry and fragment shaders");
+    fs = !vs && !gs;
     if (!in_reg.resize(m.inputs.size()) || !in_tmp.resize(m.inputs.size()) || !out_reg.resize(m.outputs.size()) ||
         !out_tmp.resize(m.outputs.size()) || !arr_of.resize(m.temps))
         return fail("out of memory");
@@ -384,11 +397,12 @@ bool Emitter::declare() {
     base = next = high = m.temps;
 
     // K:452-462 version 4.0 or 4.1, then the length (patched at the end)
-    put((key.sm41 ? 1u : 0u) | 4u << 4 | (vs ? 1u : 0u) << 16);
+    put((key.sm41 ? 1u : 0u) | 4u << 4 | (vs ? 1u : gs ? 2u : 0u) << 16);
     put(0);
     ctl(kDclGlobalFlags);
 
     for (const S::ConstBuf& c : m.cbufs) {
+        if (gs && key.raw_pos && c.binding == kSm4DriverCb && c.vec4s <= kSm4DriverVec4s) continue; // the driver's GS
         if (c.binding >= kSm4DriverCb || c.vec4s > 4096) return fail("constant buffer slot or size");
         bool dyn = false;
         for (const S::Inst& in : m.code)
@@ -399,7 +413,7 @@ bool Emitter::declare() {
         end(at);
     }
     {
-        const size_t at = begin(kDclConstantBuffer);
+        const size_t at = begin(kDclConstantBuffer, key.poly_stipple ? 1u << 11 : 0u);
         put(2u | kSelSwz << 2 | S::kSwzId << 4 | kOpdCb << 12 | 2u << 20);
         put(kSm4DriverCb), put(kSm4DriverVec4s);
         end(at);
@@ -421,12 +435,19 @@ bool Emitter::declare() {
     }
 
     // Inputs
-    auto dcl_io = [&](uint32_t code, uint32_t type, uint32_t reg, uint8_t mask, uint32_t bits, uint32_t name) {
+    auto dcl_io = [&](uint32_t code, uint32_t type, uint32_t reg, uint8_t mask, uint32_t bits, uint32_t name, uint32_t verts = 0) {
         const size_t at = begin(code, bits);
-        put(2u | kSelMask << 2 | static_cast<uint32_t>(mask) << 4 | type << 12 | 1u << 20);
+        put(2u | kSelMask << 2 | static_cast<uint32_t>(mask) << 4 | type << 12 | (verts ? 2u : 1u) << 20);
+        if (verts) put(verts);
         put(reg);
         if (name) put(name);
         end(at);
+    };
+    uint32_t extra = static_cast<uint32_t>(key.link.size());
+    auto linked = [&](Sem s, uint8_t idx) -> uint32_t {
+        for (uint32_t r = 0; r < key.link.size(); ++r)
+            if (key.link[r].sem == s && key.link[r].index == idx) return r;
+        return ~0u;
     };
     if (vs) {
         for (uint32_t i = 0; i < m.inputs.size(); ++i) {
@@ -439,23 +460,50 @@ bool Emitter::declare() {
         }
         vregs = static_cast<uint32_t>(m.inputs.size());
         if (vregs > 16) return fail("more than 16 vertex inputs");
+    } else if (gs) {
+        // K:93-98 the primitives in and out, the vertex limit (D3D10: 1024 scalars of output)
+        static constexpr uint32_t kIn[] = {1, 2, 6, 3, 7};
+        const uint32_t topo = m.gs_out == S::GsPrim::kPoints ? 1u : m.gs_out == S::GsPrim::kLines ? 3u : 5u;
+        uint32_t scalars = 0;
+        for (const S::Io& io : m.outputs) scalars += static_cast<uint32_t>(__builtin_popcount(io.mask));
+        if (!m.gs_max_vertices || uint64_t{m.gs_max_vertices} * (scalars ? scalars : 1) > 1024)
+            return fail("geometry shader output above 1024 scalars");
+        if (m.gs_invocations > 1) return fail("geometry shader instances");
+        ctl(kDclGsInputPrimitive, kIn[static_cast<uint32_t>(m.gs_in)] << 11);
+        ctl(kDclGsOutputTopology, topo << 11);
+        const size_t at = begin(kDclMaxOutputVertexCount);
+        put(m.gs_max_vertices);
+        end(at);
+        const uint32_t nv = S::gs_prim_vertices(m.gs_in);
+        for (uint32_t i = 0; i < m.inputs.size(); ++i) {
+            const S::Io& io = m.inputs[i];
+            if (io.sem == Sem::kPrimitiveId) { // vPrim, read once into a temp
+                const size_t a = begin(kDclInput);
+                put(0u | kOpdPrimId << 12);
+                end(a);
+                in_tmp[i] = scratch();
+                continue;
+            }
+            if (S::prim_input(io.sem)) return fail("geometry shader input");
+            uint32_t r = linked(io.sem, io.index);
+            if (r == ~0u) r = extra++; // not written by the VS: undefined, as in GL
+            in_reg[i] = r;
+            if (io.sem == Sem::kPosition) dcl_io(kDclInputSiv, kOpdInput, r, 0xf, 0, kNamePosition, nv);
+            else dcl_io(kDclInput, kOpdInput, r, 0xf, 0, 0, nv);
+        }
+        vregs = extra;
+        if (vregs > (key.sm41 ? 32u : 16u)) return fail("too many geometry shader inputs");
     } else {
-        uint32_t extra = static_cast<uint32_t>(key.link.size());
-        auto linked = [&](Sem s, uint8_t idx) -> uint32_t {
-            for (uint32_t r = 0; r < key.link.size(); ++r)
-                if (key.link[r].sem == s && key.link[r].index == idx) return r;
-            return ~0u;
-        };
         for (uint32_t i = 0; i < m.inputs.size(); ++i) {
             const S::Io& io = m.inputs[i];
             switch (io.sem) {
-            case Sem::kGeneric: case Sem::kColor: case Sem::kTexCoord: case Sem::kFog: {
-                uint32_t r = linked(io.sem, io.index);
+            case Sem::kGeneric: case Sem::kColor: case Sem::kTexCoord: case Sem::kFog: case Sem::kPointCoord: {
+                uint32_t r = io.sem == Sem::kPointCoord ? linked(kSm4SpriteVar.sem, kSm4SpriteVar.index) : linked(io.sem, io.index);
                 if (r == ~0u) r = extra++; // not written by the VS: undefined, as in GL
                 in_reg[i] = r;
-                const uint32_t interp = varying_interp(io, key.flat_color);
+                const uint32_t interp = io.sem == Sem::kPointCoord ? kInterpNoPersp : varying_interp(io, key.flat_color);
                 dcl_io(kDclInputPs, kOpdInput, r, io.mask, interp << 11, 0);
-                const uint32_t back = io.sem == Sem::kColor && key.two_side ? linked(Sem::kBackColor, io.index) : ~0u;
+                const uint32_t back = io.sem == Sem::kColor && key.two_side && !key.all_front ? linked(Sem::kBackColor, io.index) : ~0u;
                 if (back != ~0u) {
                     dcl_io(kDclInputPs, kOpdInput, back, io.mask, interp << 11, 0);
                     in_tmp[i] = scratch(); // selected by the face in the prologue
@@ -464,12 +512,16 @@ bool Emitter::declare() {
             }
             case Sem::kFragCoord: {
                 const uint32_t r = linked(Sem::kPosition, 0);
-                in_reg[i] = r != ~0u ? r : extra++;
+                in_reg[i] = pos_in = r != ~0u ? r : extra++;
                 dcl_io(kDclInputPsSiv, kOpdInput, in_reg[i], 0xf, kInterpNoPersp << 11, kNamePosition);
                 in_tmp[i] = scratch();
                 break;
             }
             case Sem::kFrontFace: case Sem::kPrimitiveId: case Sem::kSampleId:
+                if (io.sem == Sem::kFrontFace && key.all_front) { // set in the prologue
+                    in_tmp[i] = scratch();
+                    break;
+                }
                 if (io.sem == Sem::kSampleId && !key.sm41) return fail("sample index needs SM4.1");
                 in_reg[i] = extra++;
                 dcl_io(kDclInputPsSgv, kOpdInput, in_reg[i], 1, 0,
@@ -485,12 +537,23 @@ bool Emitter::declare() {
             face_reg = extra++;
             dcl_io(kDclInputPsSgv, kOpdInput, face_reg, 1, 0, kNameFrontFace);
         }
+        // The stipples read the window position, the line stipple its start from the geometry shader
+        if ((key.poly_stipple || key.line_stipple) && pos_in == ~0u) {
+            const uint32_t r = linked(Sem::kPosition, 0);
+            pos_in = r != ~0u ? r : extra++;
+            dcl_io(kDclInputPsSiv, kOpdInput, pos_in, 0xf, kInterpNoPersp << 11, kNamePosition);
+        }
+        if (key.line_stipple) {
+            stipple_in = linked(kSm4StippleVar.sem, kSm4StippleVar.index);
+            if (stipple_in == ~0u) return fail("line stipple without its geometry shader");
+            dcl_io(kDclInputPs, kOpdInput, stipple_in, 0x7, kInterpConstant << 11, 0);
+        }
         vregs = extra;
-        if (vregs > (key.sm41 ? 32u : 32u)) return fail("too many fragment inputs");
+        if (vregs > 32u) return fail("too many fragment inputs");
     }
 
     // Outputs
-    if (vs) {
+    if (!fs) {
         uint32_t clip_n = 0;
         for (uint32_t i = 0; i < m.outputs.size(); ++i) {
             const S::Io& io = m.outputs[i];
@@ -503,18 +566,33 @@ bool Emitter::declare() {
             case Sem::kClipDist:
                 out_tmp[i] = scratch();
                 if (!clip_outs.push(i) || clip_n++ >= 2) return fail("clip distances");
-                dcl_io(kDclOutputSiv, kOpdOutput, i, 0xf, 0, kNameClip);
+                if (key.raw_pos) dcl_io(kDclOutput, kOpdOutput, i, 0xf, 0, 0);
+                else dcl_io(kDclOutputSiv, kOpdOutput, i, 0xf, 0, kNameClip);
                 break;
-            case Sem::kCullDist: dcl_io(kDclOutputSiv, kOpdOutput, i, io.mask, 0, kNameCull); break;
-            case Sem::kPointSize: out_tmp[i] = scratch(); break; // D3D10 has no point size: points are one pixel
+            case Sem::kCullDist:
+                if (key.raw_pos) dcl_io(kDclOutput, kOpdOutput, i, io.mask, 0, 0);
+                else dcl_io(kDclOutputSiv, kOpdOutput, i, io.mask, 0, kNameCull);
+                break;
+            case Sem::kPointSize: // D3D10 has no point size: the driver's geometry shader takes it
+                if (key.raw_pos) dcl_io(kDclOutput, kOpdOutput, i, 1, 0, 0);
+                else out_tmp[i] = scratch();
+                break;
+            case Sem::kLayer: case Sem::kViewport:
+                if (!gs) return fail("layer or viewport output outside a geometry shader");
+                dcl_io(kDclOutputSiv, kOpdOutput, i, 1, 0, io.sem == Sem::kLayer ? kNameLayer : kNameViewport);
+                break;
+            case Sem::kPrimitiveId:
+                if (!gs) return fail("primitive id output outside a geometry shader");
+                dcl_io(kDclOutputSgv, kOpdOutput, i, 1, 0, kNamePrimId);
+                break;
             case Sem::kGeneric: case Sem::kColor: case Sem::kBackColor: case Sem::kTexCoord: case Sem::kFog:
                 dcl_io(kDclOutput, kOpdOutput, i, io.mask, 0, 0);
                 break;
             default: return fail("vertex output");
             }
         }
-        if (pos_out == ~0u) return fail("no position");
-        if (m.outputs.size() > (key.sm41 ? 32u : 16u)) return fail("too many vertex outputs");
+        if (pos_out == ~0u && !gs) return fail("no position");
+        if (m.outputs.size() > (key.sm41 || gs ? 32u : 16u)) return fail("too many vertex outputs");
     } else {
         for (uint32_t i = 0; i < m.outputs.size(); ++i) {
             const S::Io& io = m.outputs[i];
@@ -550,25 +628,38 @@ bool Emitter::declare() {
     return !why;
 }
 
-void Emitter::epilogue() {
-    if (!fs) {
-        // pipe clip space to D3D's: y by the sign of the viewport, z to [0, w] unless the pipe has it there already
-        const uint32_t p = out_tmp[pos_out], t = scratch();
+// Position and clip distances from their temps to the outputs: pipe clip space becomes D3D's, x, y and z scaled and
+// moved by multiples of w (y flip, z to [0, w], the driver's viewport), unless a geometry shader follows
+void Emitter::put_position() {
+    if (pos_out != ~0u) {
+        const uint32_t p = out_tmp[pos_out];
         Dsto o;
         o.type = kOpdOutput, o.reg = out_reg[pos_out];
-        Opd c;
-        c.type = kOpdCb, c.dim = 2, c.reg = kSm4DriverCb, c.reg2 = 0;
-        o.mask = 0x9, op(kMov, o, {tmp(p)});
-        o.mask = 0x2, op(kMul, o, {tmp(p, S::swz_rep(1)), comp(c, 0)});
-        op(kMul, dtmp(t, 1), {tmp(p, S::swz_rep(3)), comp(c, 2)});
-        o.mask = 0x4, op(kMad, o, {tmp(p, S::swz_rep(2)), comp(c, 1), tmp(t, S::swz_rep(0))});
-        for (uint32_t k = 0; k < clip_outs.size(); ++k) {
-            Dsto oc;
-            oc.type = kOpdOutput, oc.reg = out_reg[clip_outs[k]];
-            Opd e = c;
-            e.reg2 = 1 + m.outputs[clip_outs[k]].index;
-            op(kAnd, oc, {tmp(out_tmp[clip_outs[k]]), e});
+        if (key.raw_pos) o.mask = 0xf, op(kMov, o, {tmp(p)});
+        else {
+            Opd k;
+            k.type = kOpdCb, k.dim = 2, k.reg = kSm4DriverCb, k.reg2 = 0;
+            Opd b = k;
+            b.reg2 = kSm4RowBias;
+            const uint32_t t = scratch();
+            op(kMul, dtmp(t, 0x7), {tmp(p, S::swz_rep(3)), b});
+            o.mask = 0x7, op(kMad, o, {tmp(p), k, tmp(t)});
+            o.mask = 0x8, op(kMov, o, {tmp(p)});
         }
+    }
+    for (uint32_t k = 0; k < clip_outs.size(); ++k) {
+        Dsto oc;
+        oc.type = kOpdOutput, oc.reg = out_reg[clip_outs[k]];
+        Opd e;
+        e.type = kOpdCb, e.dim = 2, e.reg = kSm4DriverCb, e.reg2 = kSm4RowClip + m.outputs[clip_outs[k]].index;
+        if (key.raw_pos) op(kMov, oc, {tmp(out_tmp[clip_outs[k]])});
+        else op(kAnd, oc, {tmp(out_tmp[clip_outs[k]]), e});
+    }
+}
+
+void Emitter::epilogue() {
+    if (!fs) {
+        if (!gs) put_position();
         next = high;
         return;
     }
@@ -578,6 +669,54 @@ void Emitter::epilogue() {
             o.type = kOpdOutput, o.reg = r;
             op(kMov, o, {tmp(out_tmp[static_cast<uint32_t>(color0)])});
         }
+}
+
+// FS prologue: discards fragments outside the polygon stipple (GL 2.1 section 3.5.6) or the line stipple (3.4.2),
+// whose counter is that of the line's start plus the pixel centres along its major axis
+void Emitter::stipple() {
+    Opd c;
+    c.type = kOpdCb, c.dim = 2, c.reg = kSm4DriverCb, c.reg2 = 0;
+    Opd pos;
+    pos.type = kOpdInput, pos.reg = pos_in;
+    const uint32_t a = scratch(), b = scratch();
+    if (key.poly_stipple) {
+        // row (y * scale + offset) & 31 of the pattern, bit 31 - (x & 31)
+        op(kFtou, dtmp(a, 0x3), {pos});
+        Dsto none;
+        none.type = kOpdNull;
+        op2d(kImul, none, dtmp(a, 0x2), {tmp(a, S::swz_rep(1)), comp(c, 2)});
+        op(kIadd, dtmp(a, 0x2), {tmp(a, S::swz_rep(1)), comp(c, 3)});
+        op(kAnd, dtmp(a, 0x3), {tmp(a), imm1(31)});
+        op(kXor, dtmp(a, 0x1), {tmp(a, S::swz_rep(0)), imm1(31)});
+        Opd row = c;
+        row.reg2 = kSm4RowStipple, row.rel = true, row.rel_reg = a, row.rel_comp = 1;
+        op(kUshr, dtmp(b, 0x1), {comp(row, 0), tmp(a, S::swz_rep(0))});
+        op(kAnd, dtmp(b, 0x1), {tmp(b, S::swz_rep(0)), imm1(1)});
+        ctl1(kDiscard, scal(tmp(b), 0), false);
+    }
+    if (key.line_stipple) {
+        Opd st;
+        st.type = kOpdInput, st.reg = stipple_in;
+        Opd lp = c;
+        lp.reg2 = 1;
+        // x: start, y: y major (bits), z: the counter there; pattern and factor in row 1
+        op(kMovc, dtmp(a, 0x1), {comp(st, 1), comp(pos, 1), comp(pos, 0)});
+        Opd start = comp(st, 0);
+        start.neg = true;
+        op(kAdd, dtmp(a, 0x1), {tmp(a, S::swz_rep(0)), start});
+        Opd ab = tmp(a, S::swz_rep(0));
+        ab.abs = true;
+        op(kRoundNi, dtmp(a, 0x1), {ab});
+        op(kFtou, dtmp(a, 0x1), {tmp(a, S::swz_rep(0))});
+        op(kIadd, dtmp(a, 0x1), {tmp(a, S::swz_rep(0)), comp(st, 2)});
+        Dsto none;
+        none.type = kOpdNull;
+        op2d(kUdiv, dtmp(a, 0x1), none, {tmp(a, S::swz_rep(0)), comp(lp, 1)});
+        op(kAnd, dtmp(a, 0x1), {tmp(a, S::swz_rep(0)), imm1(15)});
+        op(kUshr, dtmp(b, 0x1), {comp(lp, 0), tmp(a, S::swz_rep(0))});
+        op(kAnd, dtmp(b, 0x1), {tmp(b, S::swz_rep(0)), imm1(1)});
+        ctl1(kDiscard, scal(tmp(b), 0), false);
+    }
 }
 
 bool Emitter::emit_tex(const S::Inst& in) {
@@ -722,7 +861,12 @@ bool Emitter::emit_inst(const S::Inst& in) {
         case Op::kBreak: ctl(kBreak); return true;
         case Op::kCont: ctl(kContinue); return true;
         case Op::kRet: epilogue(); ctl(kRet); return true;
-        case Op::kKill:
+        case Op::kEmit: case Op::kEndPrim:
+            if (!gs || in.unit) return fail("vertex stream other than 0");
+            if (in.op == Op::kEmit) put_position();
+            ctl(in.op == Op::kEmit ? kEmit : kCut);
+            return true;
+        case Op::kKill: case Op::kDemote: // discard (sm4 asm) flags the pixel and goes on for the derivatives of the others
             if (!fs) return fail("discard outside a fragment shader");
             ctl1(kDiscard, in.src[0].file == File::kNone ? scal(imm1(~0u), 0) : scal(src_of(in.src[0], false), 0));
             return !why;
@@ -899,7 +1043,14 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
         const S::Io& io = m.inputs[i];
         Opd v;
         v.type = kOpdInput, v.reg = in_reg[i];
-        if (!fs && io.sem == Sem::kVertexId) {
+        if (fs && io.sem == Sem::kFrontFace && key.all_front) {
+            op(kMov, dtmp(in_tmp[i], 1), {imm1(~0u)});
+        } else if (gs && io.sem == Sem::kPrimitiveId) {
+            const size_t at = begin(kMov); // vPrim: no components, no index (as Mesa's svga declares it)
+            dst(dtmp(in_tmp[i], 1));
+            put(0u | kOpdPrimId << 12);
+            end(at);
+        } else if (!fs && io.sem == Sem::kVertexId) {
             in_tmp[i] = scratch();
             op(kIadd, dtmp(in_tmp[i], 1), {comp(v, 0), comp(dc, 3)}); // D3D counts from the draw's first vertex
         } else if (io.sem == Sem::kFragCoord) {
@@ -918,6 +1069,7 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
             op(kMovc, dtmp(in_tmp[i]), {f, v, bv});
         }
     }
+    if (fs && (key.poly_stipple || key.line_stipple)) stipple();
     const uint32_t fixed_high = high;
     for (const S::Inst& in : m.code) {
         next = fixed_high;
@@ -940,7 +1092,9 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
 } // namespace
 
 bool Sm4Key::same(const Sm4Key& o) const {
-    if (link.size() != o.link.size() || two_side != o.two_side || flat_color != o.flat_color || sm41 != o.sm41) return false;
+    if (link.size() != o.link.size() || two_side != o.two_side || flat_color != o.flat_color || sm41 != o.sm41 ||
+        raw_pos != o.raw_pos || all_front != o.all_front || poly_stipple != o.poly_stipple || line_stipple != o.line_stipple)
+        return false;
     for (size_t i = 0; i < link.size(); ++i)
         if (link[i].sem != o.link[i].sem || link[i].index != o.link[i].index) return false;
     return __builtin_memcmp(swz, o.swz, sizeof swz) == 0;
@@ -951,6 +1105,7 @@ bool Sm4Key::copy(const Sm4Key& o) {
     if (!link.append(o.link.data(), o.link.size())) return false;
     __builtin_memcpy(swz, o.swz, sizeof swz);
     two_side = o.two_side, flat_color = o.flat_color, sm41 = o.sm41;
+    raw_pos = o.raw_pos, all_front = o.all_front, poly_stipple = o.poly_stipple, line_stipple = o.line_stipple;
     return true;
 }
 
