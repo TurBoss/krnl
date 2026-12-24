@@ -27,8 +27,7 @@ struct Variant {
 struct Shader {
     S::Stage stage = S::Stage::kVertex;
     ip::Program* cpu = nullptr; // vertex shader: the CPU's program
-    tcl::Vs* card = nullptr;    // and the PVS's
-    tcl::Vs* card_wpos = nullptr; // with a copy of the position for gl_FragCoord
+    tcl::Vs* card[4] = {};      // and the PVS's: bit 0 with a copy of the position for gl_FragCoord, bit 1 with depth clamp
     gpu::Vec<Variant*> variants;
 };
 
@@ -47,7 +46,7 @@ const uint8_t* cbuf_cpu(const pipe::CBuf& c, uint32_t& bytes) {
 
 bool polygons(PipePrim p) { return p != PipePrim::kPoints && p != PipePrim::kLines && p != PipePrim::kLineStrip && p != PipePrim::kLineLoop; }
 
-// Stipples in the fragment program: polygon stipple of filled polygons on both paths, line stipple of line primitives on
+// Stipples in the fragment program: polygon stipple of filled polygons on both paths, line stipple of independent lines on
 // chips with vertex engines (the GA's stipple coordinate); the pattern on the first unit the shader leaves free
 fs::Key key_of(const R300Dev* d, const pipe::State& st, PipePrim prim) {
     fs::Key k;
@@ -56,13 +55,14 @@ fs::Key key_of(const R300Dev* d, const pipe::State& st, PipePrim prim) {
     const uint32_t f = st.rs.flags;
     const bool fill = st.rs.poly_front == abi::PipePolyMode::kFill && st.rs.poly_back == abi::PipePolyMode::kFill;
     if ((f & abi::kPipeRsPolyStipple) && polygons(prim) && fill) k.stipple = fs::kStipplePoly;
-    else if ((f & abi::kPipeRsLineStipple) && d->chip->vert_fpus && !polygons(prim) && prim != PipePrim::kPoints) k.stipple = fs::kStippleLine;
+    else if ((f & abi::kPipeRsLineStipple) && d->chip->vert_fpus && prim == PipePrim::kLines) k.stipple = fs::kStippleLine;
     uint32_t used = 0;
     for (const S::Sampler& s : st.fs_ir->samplers) used |= 1u << s.unit;
     while (k.stipple_unit < kTexUnits && (used >> k.stipple_unit & 1u)) ++k.stipple_unit;
     if (k.stipple_unit == kTexUnits) k.stipple = fs::kStippleNone, k.stipple_unit = 0;
     if (k.stipple == fs::kStippleNone) k.stipple_unit = 0;
     if (d->chip->vert_fpus) k.clip = static_cast<uint8_t>(st.rs.clip_mask); // the CPU's vertex stage clips itself
+    k.depth_clamp = f & abi::kPipeRsDepthClamp;
     return k;
 }
 
@@ -175,6 +175,11 @@ void fill_consts(const pipe::State& st, const pipe::Rect& fb, fs::Program& p, co
         }
         case fs::ConstKind::kWposScale: k[0] = pl.sx, k[1] = cr.scale * pl.sy, k[2] = pl.sz; break;
         case fs::ConstKind::kWposOffset: k[0] = pl.tx, k[1] = cr.scale * pl.ty + cr.offset, k[2] = pl.tz; break;
+        case fs::ConstKind::kDepthRange: {
+            const float n = st.rs.flags & abi::kPipeRsClipHalfZ ? pl.tz : pl.tz - pl.sz, f = pl.tz + pl.sz;
+            k[0] = n < f ? n : f, k[1] = n < f ? f : n;
+            break;
+        }
         }
         (void)u.add_const(k);
     }
@@ -446,7 +451,7 @@ void shader_destroy(FbDev*, pipe::Shader* sh) {
     Shader* s = obj(sh);
     if (!s) return;
     if (s->cpu) ip::destroy(s->cpu);
-    tcl::destroy(s->card), tcl::destroy(s->card_wpos);
+    for (tcl::Vs* c : s->card) tcl::destroy(c);
     for (Variant* v : s->variants) usr::destroy(v);
     usr::destroy(s);
 }
@@ -472,8 +477,8 @@ bool draw(FbDev* self, pipe::State& st, const pipe::Draw& dr) {
     if (skip) return true;
     // the vertex stage on the card's PVS, else on the CPU
     const bool wpos = tcl::wants_wpos(pl.v->fs);
-    tcl::Vs*& card = wpos ? vs->card_wpos : vs->card;
-    if (d->chip->vert_fpus && !card) card = tcl::create(*st.vs_ir, d->is_r500, wpos);
+    tcl::Vs*& card = vs->card[(wpos ? 1u : 0u) | (pl.v->fs.depth_clamp ? 2u : 0u)];
+    if (d->chip->vert_fpus && !card) card = tcl::create(*st.vs_ir, d->is_r500, wpos, pl.v->fs.depth_clamp);
     if (tcl::usable(d, st, dr, card, pl.v->fs, why) && tcl::draw(d, st, dr, *card, pl.v->fs, pl.regs)) return true;
     if (!vs->cpu && !(vs->cpu = ip::create(*st.vs_ir))) return pipe_decline(d->base, "draw: out of memory");
     fallback::Params fp;

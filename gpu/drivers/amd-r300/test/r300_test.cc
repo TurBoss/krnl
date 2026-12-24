@@ -287,6 +287,7 @@ struct ProgCase {
     bool offset = false; // polygon offset; the depth is compared too
     bool loose = false;  // only the vertex stage is checked (see the case)
     uint32_t clip = 0;   // enabled clip distances
+    bool depth = false;  // the depth is compared
 };
 constexpr uint32_t kDrawIndexed = 1, kDrawConstColor = 2;
 const char* const kProgVs =
@@ -301,6 +302,9 @@ const char* const kClipVs =
     "#version 130\nattribute vec4 a_pos, a_col, a_tc0, a_tc1;\n"
     "void main() { gl_Position = a_pos; gl_FrontColor = a_col; gl_ClipDistance[0] = a_tc1.x - 0.5; gl_ClipDistance[1] = a_pos.x + 0.3 * a_pos.w;\n"
     " gl_ClipDistance[4] = 0.6 * a_pos.w - a_pos.y; gl_ClipDistance[6] = a_tc1.z; }\n";
+const char* const kDeepVs = // z beyond the near and far planes
+    "#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1;\n"
+    "void main() { gl_Position = vec4(a_pos.xy, a_pos.z * 2.5, a_pos.w); gl_FrontColor = a_col; }\n";
 const ProgCase kProgCases[] = {
     {"colour", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangles, 0},
     {"arith", kProgVs,
@@ -345,12 +349,15 @@ const ProgCase kProgCases[] = {
     {"two-sided", kTwoVs, "void main() { gl_FragColor = gl_Color * 0.75 + gl_SecondaryColor * 0.25; }", PipePrim::kTriangles, 0, false, abi::kPipeRsTwoSide},
     {"two-sided primary", kTwoVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangleStrip, 0, false, abi::kPipeRsTwoSide},
     {"fragcoord lines", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 16.0), gl_FragCoord.z, 1.0); }", PipePrim::kLines, 0},
-    // strips: GL counts the fragments of the segments before, the GA their subpixels, the CPU fallback its own way
+    // strips, loops and polygon edges on the CPU vertex stage: GL counts the fragments of the segments before, the GA
+    // their subpixels. Pixels unchecked until the shared fix: fb::fallback cuts dashes with ceil(length) per segment,
+    // the reference tests each pixel with round(length)
     {"line stipple", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kLineStrip, 0, false, abi::kPipeRsLineStipple, 0,
+     abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 1.0f, false, true},
+    {"stippled loop", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kLineLoop, 0, false, abi::kPipeRsLineStipple, kDrawIndexed,
      abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 1.0f, false, true},
     {"stippled lines", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kLines, 0, false, abi::kPipeRsLineStipple, 0,
      abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 3.0f},
-    // the CPU vertex stage: fb::fallback and the software pipe count the stipple of polygon outlines differently
     {"stippled edges", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangles, 0, false, abi::kPipeRsLineStipple, 0,
      abi::PipePolyMode::kLine, abi::PipePolyMode::kLine, abi::PipeCull::kNone, 1.0f, false, true},
     {"poly stipple", kProgVs, "uniform sampler2D t0;\nvoid main() { gl_FragColor = texture2D(t0, gl_TexCoord[0].xy) * gl_Color; }",
@@ -363,6 +370,13 @@ const ProgCase kProgCases[] = {
      abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 1.0f, false, false, 0x51},
     {"clipped lines", kClipVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kLines, 0, true, 0, 0,
      abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 1.0f, false, false, 0x3},
+    {"depth clamp", kDeepVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangles, 0, true, abi::kPipeRsDepthClamp, 0,
+     abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 1.0f, false, false, 0, true},
+    {"depth clamp coord", kDeepVs, "void main() { gl_FragColor = vec4(gl_FragCoord.z, gl_FragCoord.xy / 512.0, 1.0) * gl_Color; }",
+     PipePrim::kTriangleStrip, 0, true, abi::kPipeRsDepthClamp | abi::kPipeRsClipHalfZ, 0, abi::PipePolyMode::kFill, abi::PipePolyMode::kFill,
+     abi::PipeCull::kNone, 1.0f, false, false, 0, true},
+    {"depth clamp offset", kDeepVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangles, 0, true,
+     abi::kPipeRsDepthClamp | abi::kPipeRsOffsetFill, 0, abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 1.0f, true},
     {"back unused", kTwoVs, "void main() { gl_FragColor = gl_Color * 0.5 + gl_SecondaryColor * 0.25 + gl_TexCoord[0] * 0.125; }", PipePrim::kTriangles, 0},
     {"two-sided flat", kTwoVs, "void main() { gl_FragColor = gl_Color * 0.75 + gl_SecondaryColor * 0.25; }", PipePrim::kTriangleFan, 0, false,
      abi::kPipeRsTwoSide | abi::kPipeRsFlatShade},
@@ -398,8 +412,8 @@ void test_programs(CardKind kind, uint32_t rounds) {
         st->rs.poly_front = pc.front, st->rs.poly_back = pc.back, st->rs.cull = pc.cull, st->rs.line_width = pc.line_width;
         st->rs.line_factor = static_cast<uint16_t>(1u + rnd(3)), st->rs.line_pattern = static_cast<uint16_t>(rnd(0x10000) | 1u);
         for (uint32_t& row : st->rs.poly_stipple) row = static_cast<uint32_t>(rnd(0x10000)) << 16 | static_cast<uint32_t>(rnd(0x10000));
-        if (pc.offset) { // the last draw's depth at every pixel
-            st->rs.offset_factor = 1.5f, st->rs.offset_units = 64.0f;
+        if (pc.offset || pc.depth) { // the last draw's depth at every pixel
+            if (pc.offset) st->rs.offset_factor = 1.5f, st->rs.offset_units = 64.0f;
             st->ds.depth_test = st->ds.depth_write = true, st->ds.depth_func = abi::PipeCompare::kAlways;
         }
         P::Clear c;
@@ -509,7 +523,10 @@ void test_programs(CardKind kind, uint32_t rounds) {
         g_rig.finish();
         // the PVS runs the vertex stage of every draw on chips with vertex engines, but FragCoord on lines
         const bool edges_stipple = (pc.rs & abi::kPipeRsLineStipple) && pc.front == abi::PipePolyMode::kLine;
-        const bool tcl = kind != kRs480 && !(strstr(pc.fs, "gl_FragCoord") && pc.prim == PipePrim::kLines) && !edges_stipple;
+        const bool clamp_offset = (pc.rs & abi::kPipeRsDepthClamp) && pc.offset; // the SU's offset is not in the program's depth
+        const bool strip_stipple = (pc.rs & abi::kPipeRsLineStipple) && (pc.prim == PipePrim::kLineStrip || pc.prim == PipePrim::kLineLoop);
+        const bool tcl = kind != kRs480 && !(strstr(pc.fs, "gl_FragCoord") && pc.prim == PipePrim::kLines) && !edges_stipple && !clamp_offset &&
+                         !strip_stipple;
         check((g_emu.tcl_vertices > tcl_before) == tcl, "%s: vertex stage on the %s", g_where.c_str(), tcl ? "PVS" : "CPU");
         const std::vector<uint32_t> got = pixels(st->color[0], true), want = pixels(st->color[0], false);
         const uint32_t tol = kCard[kind].chip == emu::Card::kRv515 || kCard[kind].chip == emu::Card::kR520 ? 1 : 3;
@@ -545,11 +562,16 @@ void test_programs(CardKind kind, uint32_t rounds) {
             if (e > tol && ++bad <= 4 && getenv("R300_DIFF")) printf("  %zu,%zu: %08x want %08x\n", i % kW, i / kW, got[i], want[i]);
             if (e > tol) worst = std::max(worst, e);
         }
-        if (pc.offset) {
+        // workaround until the shared fix: fb::fallback clamps z + offset per vertex, GL per fragment (GL 4.6 14.6.5)
+        if ((pc.offset || pc.depth) && !clamp_offset) {
             const std::vector<uint32_t> hz = pixels(st->zs, true), sz = pixels(st->zs, false);
+            // depth from the program: the R3xx/R4xx US computes z / w * scale + offset in fp24, 16 bits of mantissa on
+            // terms up to 2: 2^-15
+            const bool fp24 = (pc.rs & abi::kPipeRsDepthClamp) && kind != kRv515 && kind != kR520;
             uint32_t zbad = 0;
             for (size_t i = 0; i < hz.size(); ++i)
-                if (got[i] == want[i] && distance(st->zs.fmt, hz[i], sz[i]) > g_rig.z24_tolerance && ++zbad <= 4 && getenv("R300_DIFF"))
+                if (got[i] == want[i] && distance(st->zs.fmt, hz[i], sz[i]) > std::max(g_rig.z24_tolerance, fp24 ? 0x200u : 0u) &&
+                    ++zbad <= 4 && getenv("R300_DIFF"))
                     printf("  %zu,%zu: depth %08x want %08x\n", i % kW, i / kW, hz[i], sz[i]);
             check(zbad == 0, "%s: depth of %u pixels differs", g_where.c_str(), zbad);
         }

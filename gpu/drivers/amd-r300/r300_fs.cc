@@ -773,20 +773,36 @@ struct Compiler {
         return ok;
     }
 
+    // W24 depth, clamped to the depth range with depth clamp (GL 4.6 17.3.4)
+    void depth_out(CRef z) {
+        if (key.depth_clamp) {
+            Vs lo, hi;
+            lo.c[0] = special(ConstKind::kDepthRange, 0, 0), hi.c[0] = special(ConstKind::kDepthRange, 0, 1);
+            Vs a;
+            a.c[0] = z;
+            a.c[0] = res1(us::kMax, a, lo);
+            z = res1(us::kMin, a, hi);
+        }
+        HInst i;
+        Vs d;
+        d.c[3] = z;
+        i.h[1].on = true, i.h[1].wout = true;
+        make_arg(d, 8, true, i.h[1].a), i.h[1].b.kind = us::kOne;
+        push(i);
+        out.depth = true;
+    }
+
     bool outputs() {
         uint8_t targets = 0;
+        bool wrote_depth = false;
+        for (const S::Io& io : m.outputs) wrote_depth |= io.sem == S::Sem::kDepth;
+        if (key.depth_clamp && !wrote_depth) depth_out(wpos_input(2).r);
         for (uint32_t o = 0; o < m.outputs.size(); ++o) {
             const S::Io& io = m.outputs[o];
             Vs v;
             for (uint8_t k = 0; k < 4; ++k) v.c[k] = outl[o * 4u + k].r;
             if (io.sem == S::Sem::kDepth) {
-                HInst i;
-                Vs d;
-                d.c[3] = v.c[0];
-                i.h[1].on = true, i.h[1].wout = true;
-                make_arg(d, 8, true, i.h[1].a), i.h[1].b.kind = us::kOne;
-                push(i);
-                out.depth = true;
+                depth_out(v.c[0]);
                 continue;
             }
             if (io.sem != S::Sem::kColor) return fail("fragment shader output");
@@ -1166,7 +1182,7 @@ bool compile(const gpu::shader::Module& m, const Key& key, Program& out, const c
     if (pro && !prologue(m, key, st, coord)) return *why = "out of memory", false;
     Compiler c(pro ? st : m, key, out);
     if (!c.run()) return *why = c.why ? c.why : "out of memory", false;
-    out.stipple = key.stipple, out.clip = key.clip;
+    out.stipple = key.stipple, out.clip = key.clip, out.depth_clamp = key.depth_clamp;
     for (Input& in : out.inputs) {
         if (key.stipple == kStippleLine && in.io == coord) in.io = kStipple;
         else if (in.io >= m.inputs.size() && in.io < st.inputs.size() && st.inputs[in.io].sem == S::Sem::kClipDist) in.io = static_cast<uint8_t>(kClip0 + st.inputs[in.io].index);

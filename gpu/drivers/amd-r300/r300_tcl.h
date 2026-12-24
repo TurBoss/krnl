@@ -12,8 +12,9 @@ namespace fb::r300::tcl {
 struct Vs; // a vertex shader compiled for the PVS
 
 // nullptr without memory; a shader the PVS cannot run gives Vs with its reason in why(); wpos: with a copy of the
-// position for gl_FragCoord
-Vs* create(const gpu::shader::Module& vs, bool r500, bool wpos);
+// position for gl_FragCoord; depth_clamp: the position's z 0, the position in texcoord kDepthTex
+Vs* create(const gpu::shader::Module& vs, bool r500, bool wpos, bool depth_clamp);
+constexpr uint8_t kDepthTex = 0xfb;
 void destroy(Vs* v);
 const char* why(const Vs* v); // nullptr: the PVS runs it
 

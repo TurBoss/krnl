@@ -19,11 +19,50 @@ struct Vs {
     bool ok = false;
 };
 
-Vs* create(const S::Module& vs, bool r500, bool wpos) {
+namespace {
+
+// Depth clamp (GL 4.6 13.7.1): with z 0 the near and far planes clip only what w >= 0 of the side planes does; the
+// position goes to the fragment program, which writes its clamped depth
+bool depth_clamped(const S::Module& m, S::Module& o, const char*& why) {
+    o.stage = m.stage, o.temps = m.temps;
+    if (!o.inputs.copy_from(m.inputs) || !o.outputs.copy_from(m.outputs) || !o.cbufs.copy_from(m.cbufs) || !o.samplers.copy_from(m.samplers) ||
+        !o.arrays.copy_from(m.arrays) || !o.imm.copy_from(m.imm) || !o.sbufs.copy_from(m.sbufs) || !o.images.copy_from(m.images))
+        return why = "out of memory", false;
+    uint32_t pos = ~0u;
+    for (uint32_t i = 0; i < m.outputs.size(); ++i)
+        if (m.outputs[i].sem == S::Sem::kPosition) pos = i;
+    if (pos == ~0u) return why = "depth clamp without a position", false;
+    const uint32_t t = o.temp(), zero = o.imm_f(0.0f, 0.0f, 0.0f, 0.0f), copy = o.output(S::Sem::kTexCoord, kDepthTex);
+    for (const S::Inst& in : m.code) {
+        if (in.op == S::Op::kRet) return why = "depth clamp with an early return", false;
+        S::Inst c = in;
+        if (c.dst.file == S::File::kOutput && (c.dst.rel != S::kNoRel || c.dst.index == pos)) {
+            if (c.dst.rel != S::kNoRel) return why = "depth clamp with indexed outputs", false;
+            c.dst.file = S::File::kTemp, c.dst.index = t;
+        }
+        for (S::Src& s : c.src)
+            if (s.file == S::File::kOutput && s.index == pos) s.file = S::File::kTemp, s.index = t;
+        if (!o.code.push(c)) return why = "out of memory", false;
+    }
+    auto mov = [&](S::Dst d, S::Src s) {
+        S::Inst in;
+        in.op = S::Op::kMov, in.dst = d, in.src[0] = s;
+        (void)o.code.push(in);
+    };
+    mov(S::odst(pos, 0xb), S::rsrc(t)), mov(S::odst(pos, 0x4), S::msrc(zero)), mov(S::odst(copy), S::rsrc(t));
+    return !o.failed() || (why = "out of memory", false);
+}
+
+} // namespace
+
+Vs* create(const S::Module& vs, bool r500, bool wpos, bool depth_clamp) {
     Vs* v = usr::make<Vs>();
+    if (!v) return v;
     pvs::Options o;
-    o.want_wpos = wpos;
-    if (v) v->ok = pvs::compile(vs, r500, v->p, v->why, o);
+    o.want_wpos = wpos && !depth_clamp; // the copy in kDepthTex serves gl_FragCoord
+    S::Module dc;
+    if (depth_clamp && !depth_clamped(vs, dc, v->why)) return v;
+    v->ok = pvs::compile(depth_clamp ? dc : vs, r500, v->p, v->why, o);
     return v;
 }
 bool wants_wpos(const fs::Program& f) {
@@ -242,11 +281,14 @@ bool rs_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, con
         const fs::Input& in = f.inputs[i];
         const uint32_t t = in.temp;
         if (in.io == fs::kWpos) { // the clip position the program turns into window coordinates
-            if (p.wpos_tex == pvs::kNoSlot) return why = "tcl: fragment coordinate", false;
+            uint32_t wt = p.wpos_tex;
+            for (uint32_t k = 0; k < 8 && f.depth_clamp; ++k)
+                if (p.tex[k].mask && p.tex[k].sem == S::Sem::kTexCoord && p.tex[k].index == kDepthTex) wt = k;
+            if (wt == pvs::kNoSlot || (f.depth_clamp && wt == p.wpos_tex)) return why = "tcl: fragment coordinate", false;
             // points and lines carry their vertices' values across their width, not the pixel's position
             if (!pr.poly || st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill)
                 return why = "tcl: fragment coordinate of points and lines", false;
-            const uint32_t k = p.wpos_tex + o.shift, b = base[k];
+            const uint32_t k = wt + o.shift, b = base[k];
             uint32_t ip = 0;
             for (uint32_t j = 0; j < 4; ++j) ip |= d->is_r500 ? (b + j) << 6 * j : j << (13 + 3 * j);
             r[kRsIp0 + i] = d->is_r500 ? ip : ip | b, r[kRsInst0 + i] = d->is_r500 ? i | 1u << 4 | t << 5 : i | 1u << 3 | t << 6;
@@ -303,10 +345,10 @@ bool rs_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, con
     // corners: V0 lower left (largest y) S0, T0; V2 upper right S1, T1; the point coordinate's t from the top or bottom
     const bool lower = st.rs.flags & abi::kPipeRsPointSpriteLowerLeft;
     r[kGaPointS0] = 0u, r[kGaPointS0 + 1] = fm::bits(lower ? 0.0f : 1.0f), r[kGaPointS0 + 2] = fm::bits(1.0f), r[kGaPointS0 + 3] = fm::bits(lower ? 1.0f : 0.0f);
-    // stipple T = accumulated subpixels * scale: pattern positions / 16, again from 0 per line of a list or per packet
+    // stipple T = accumulated subpixels * scale: pattern positions / 16, from 0 on each line (independent lines only: in
+    // strips GL counts the fragments of the segments before, the GA their exact length)
     const float fac = static_cast<float>(st.rs.line_factor ? st.rs.line_factor : 1u);
-    const bool per_line = pr.vf == 2;
-    r[kGaLineStipple] = stipple < 0 ? 0u : (fm::bits(1.0f / (16.0f * kSubpixels * fac)) & ~3u) | (per_line ? kGaStippleResetLine : kGaStippleResetPacket);
+    r[kGaLineStipple] = stipple < 0 ? 0u : (fm::bits(1.0f / (16.0f * kSubpixels * fac)) & ~3u) | kGaStippleResetLine;
     r[kRsCount] = rs_count(total, colors);
     r[kRsInstCount] = n ? n - 1u : 0u;
     return true;
@@ -494,7 +536,9 @@ bool usable(const R300Dev* d, const pipe::State& st, const pipe::Draw& dr, const
     if (!prim_of(dr.prim, pr)) return why = "tcl: primitive", false;
     const bool fill = st.rs.poly_front == abi::PipePolyMode::kFill && st.rs.poly_back == abi::PipePolyMode::kFill;
     if (pr.is_split() && !fill) return why = "tcl: unfilled quads and polygons", false;
-    if (st.rs.flags & abi::kPipeRsDepthClamp) return why = "tcl: rasterizer state", false;
+    // depth clamp in the fragment program, whose depth output leaves out the SU's offset
+    const bool clamp = st.rs.flags & abi::kPipeRsDepthClamp;
+    if (f.depth_clamp != clamp || (clamp && offset_enable(st))) return why = "tcl: depth clamp", false;
     // stipples the fragment program takes: polygon stipple of filled faces, line stipple of lines
     const bool fills = pr.poly && (st.rs.poly_front == abi::PipePolyMode::kFill || st.rs.poly_back == abi::PipePolyMode::kFill);
     // the GA restarts the stipple per segment or packet, GL per polygon outline (GL 2.1 3.5.4)

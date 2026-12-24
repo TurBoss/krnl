@@ -22,6 +22,7 @@ struct Key {
     // a pattern on stipple_unit kills the fragment: at the line's stipple coordinate, or at the window position / 32
     uint8_t stipple = kStippleNone, stipple_unit = 0;
     uint8_t clip = 0; // clip distances: the fragment is killed where an interpolated one is negative
+    bool depth_clamp = false; // the depth written clamped to the depth range, from the unclipped window z without output
     bool operator==(const Key&) const = default;
 };
 
@@ -32,6 +33,7 @@ enum class ConstKind : uint8_t {
     kRectScale,  // 1 / width, 1 / height of the texture on `unit`
     kWposScale,  // viewport: window x, y, z per normalized device coordinate
     kWposOffset, // and the window coordinates of the origin
+    kDepthRange, // the smaller and the larger of the near and far depth
 };
 struct Const {
     ConstKind kind = ConstKind::kImm;
@@ -60,6 +62,7 @@ struct Program {
     uint16_t units = 0; // texture units sampled
     uint8_t stipple = kStippleNone; // Key::stipple
     uint8_t clip = 0;               // Key::clip
+    bool depth_clamp = false;       // Key::depth_clamp
 };
 
 // false with the reason in why when the hardware cannot run the module
