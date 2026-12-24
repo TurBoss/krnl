@@ -7,6 +7,7 @@
 #include "common/json.h"
 #include "devices.h"
 #include "machine.h"
+#include "options.h"
 #include "session.h"
 #include "share.h"
 #include "virtio_fs.h"
@@ -24,33 +25,48 @@ namespace {
 
 constexpr int kFailed = 125; // the exit code when not even the program failed, as other tools have it
 
-int usage() {
+int usage(FILE* to) {
     fputs("usage: vrtl run [OPTIONS] IMAGE [COMMAND [ARGS]]\n"
           "Runs a program of a container image in a Linux guest of its own. IMAGE is a directory with\n"
           "the files, an OCI bundle (config.json) or a disk with a file system.\n"
-          "  -m MiB, -smp CPUS\n"
-          "  -net user|none|bridge=INTERFACE   network, user by default\n"
-          "  -publish [ADDRESS:]PORT:GUEST-PORT[/udp]\n"
-          "  -volume DIRECTORY:PATH[,ro]       a directory of the host in the container\n"
-          "  -env NAME=VALUE, -user USER[:GROUP], -dir PATH, -hostname NAME\n"
-          "  -tty on|off                       a terminal, by default if there is one\n"
-          "  -keep on|off                      changes go to the image, not to memory; off by default\n"
-          "  -kernel FILE, -initrd FILE, -verbose on|off\n",
-          stderr);
-    return kFailed;
+          "  -m, --memory MIB\n"
+          "      --smp CPUS\n"
+          "      --net user|none|bridge=INTERFACE  network, user by default\n"
+          "      --mac ADDRESS                     of the network card\n"
+          "  -p, --publish [ADDRESS:]PORT:GUEST-PORT[/udp]\n"
+          "  -v, --volume DIRECTORY:PATH[,ro]      a directory of the host in the container\n"
+          "  -e, --env NAME=VALUE\n"
+          "  -u, --user USER[:GROUP]\n"
+          "  -w, --dir PATH                        where the program starts\n"
+          "      --hostname NAME\n"
+          "  -t, --tty, --no-tty                   a terminal, by default if there is one\n"
+          "      --keep                            changes go to the image, not to memory\n"
+          "      --kernel FILE, --initrd FILE\n"
+          "      --verbose                         messages of the guest's kernel\n"
+          "  -h, --help\n",
+          to);
+    return to == stdout ? 0 : kFailed;
 }
+
+constexpr option kOptions[] = {
+    {"memory", required_argument, nullptr, 'm'}, {"smp", required_argument, nullptr, 0},      {"net", required_argument, nullptr, 0},     {"mac", required_argument, nullptr, 0},
+    {"publish", required_argument, nullptr, 'p'}, {"volume", required_argument, nullptr, 'v'}, {"env", required_argument, nullptr, 'e'},   {"user", required_argument, nullptr, 'u'},
+    {"dir", required_argument, nullptr, 'w'},    {"hostname", required_argument, nullptr, 0}, {"tty", no_argument, nullptr, 't'},         {"no-tty", no_argument, nullptr, 0},
+    {"keep", no_argument, nullptr, 0},           {"no-keep", no_argument, nullptr, 0},        {"kernel", required_argument, nullptr, 0},  {"initrd", required_argument, nullptr, 0},
+    {"verbose", no_argument, nullptr, 0},        {"no-verbose", no_argument, nullptr, 0},     {"help", no_argument, nullptr, 'h'},        {nullptr, 0, nullptr, 0},
+};
 
 struct Container {
     unsigned long mib = 512, cpus = 0;
     NetSpec net;
     std::string image, root;
     const char *kernel = "/lib/vrtl/linux", *initrd = "/lib/vrtl/initrd";
-    bool verbose = false, tty = isatty(0) && isatty(1), keep = false, disk = false;
+    bool help = false, verbose = false, tty = isatty(0) && isatty(1), keep = false, disk = false;
     std::vector<ShareSpec> shares;
     Program program;
 
     Container() { net.kind = "user"; }
-    bool parse(int argc, char** argv); // false: not understood
+    bool parse(int argc, char** argv); // false after a message
     bool read_image();                 // prints why it cannot
     void set_defaults();
 
@@ -74,12 +90,12 @@ void Container::add_volume(const std::string& directory, const std::string& path
 }
 
 bool Container::parse_option(const char* option, const char* value) {
-    if (!strcmp(option, "-m")) {
+    if (!strcmp(option, "memory")) {
         constexpr unsigned long kMinMib = 64;
         return parse_number(option, value, kMinMib, kMaxMib, mib);
     }
-    if (!strcmp(option, "-smp")) return parse_number(option, value, 1, kMaxCpus, cpus);
-    if (!strcmp(option, "-volume")) {
+    if (!strcmp(option, "smp")) return parse_number(option, value, 1, kMaxCpus, cpus);
+    if (!strcmp(option, "volume")) {
         std::string_view v = value;
         constexpr std::string_view kReadOnly = ",ro";
         const bool read_only = v.size() > kReadOnly.size() && v.substr(v.size() - kReadOnly.size()) == kReadOnly;
@@ -89,22 +105,26 @@ bool Container::parse_option(const char* option, const char* value) {
         add_volume(std::string(v.substr(0, colon)), std::string(v.substr(colon + 1)), read_only);
         return true;
     }
-    if (!strcmp(option, "-env")) return program.variables.push_back(value), strchr(value, '=') != nullptr;
-    if (!strcmp(option, "-user")) return program.user = value, true;
-    if (!strcmp(option, "-dir")) return program.directory = value, true;
-    if (!strcmp(option, "-hostname")) return program.host_name = value, true;
-    if (!strcmp(option, "-kernel")) return kernel = value, true;
-    if (!strcmp(option, "-initrd")) return initrd = value, true;
-    return parse_switch(option, "-tty", value, tty) || parse_switch(option, "-keep", value, keep) || parse_switch(option, "-verbose", value, verbose) || net.parse(option, value);
+    if (!strcmp(option, "env")) return program.variables.push_back(value), strchr(value, '=') != nullptr;
+    if (!strcmp(option, "user")) return program.user = value, true;
+    if (!strcmp(option, "dir")) return program.directory = value, true;
+    if (!strcmp(option, "hostname")) return program.host_name = value, true;
+    if (!strcmp(option, "kernel")) return kernel = value, true;
+    if (!strcmp(option, "initrd")) return initrd = value, true;
+    if (!strcmp(option, "help")) return help = true;
+    return parse_switch(option, "tty", tty) || parse_switch(option, "keep", keep) || parse_switch(option, "verbose", verbose) || net.parse(option, value);
 }
 
 bool Container::parse(int argc, char** argv) {
-    int i = 0;
-    for (; i < argc && argv[i][0] == '-'; i += 2)
-        if (i + 1 == argc || !parse_option(argv[i], argv[i + 1])) return false;
-    if (i == argc || !net.valid()) return false;
-    image = argv[i];
-    while (++i < argc) program.arguments.push_back(argv[i]);
+    const char *name = nullptr, *value = nullptr;
+    int got;
+    while (!help && (got = next_option(argc, argv, kOptions, name, value)) != 0)
+        if (got < 0 || (!parse_option(name, value) && bad_option(name, value))) return false;
+    if (help) return true;
+    if (optind == argc) return usage(stderr), false;
+    if (!net.valid()) return fputs("vrtl: the options of the network do not fit together\n", stderr), false;
+    image = argv[optind];
+    for (int i = optind + 1; i < argc; ++i) program.arguments.push_back(argv[i]);
     return true;
 }
 
@@ -189,7 +209,8 @@ std::string command_line(const Container& c) {
 
 int run_container(int argc, char** argv) {
     Container c;
-    if (!c.parse(argc, argv)) return usage();
+    if (!c.parse(argc, argv)) return kFailed;
+    if (c.help) return usage(stdout);
     if (!c.read_image()) return kFailed;
     c.set_defaults();
     const uint32_t cpus = static_cast<uint32_t>(c.cpus);

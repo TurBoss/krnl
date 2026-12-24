@@ -6,6 +6,7 @@
 #include "devices.h"
 #include "dos.h"
 #include "machine.h"
+#include "options.h"
 #include "virtio_9p.h"
 #include "virtio_fs.h"
 #include "virtio_vsock.h"
@@ -19,56 +20,76 @@ using namespace vrtl;
 
 namespace {
 
-int usage() {
-    fputs("usage: vrtl [-m MiB] [-smp CPUS] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]...\n"
-          "            [-share NAME=DIRECTORY[,ro]]... [-9p NAME=DIRECTORY[,ro]]...\n"
-          "            [-net none|user|bridge=INTERFACE] [-publish [ADDRESS:]PORT:GUEST-PORT[/udp]]... [-mac ADDRESS]\n"
-          "            [-vsock on|[ADDRESS:]PORT:GUEST-PORT]...\n"
+int usage(FILE* to) {
+    fputs("usage: vrtl [OPTIONS] --kernel FILE\n"
+          "       vrtl [OPTIONS] PROGRAM [ARGS]\n"
           "       vrtl run [OPTIONS] IMAGE [COMMAND [ARGS]]\n"
-          "       vrtl [-m MiB] [-screen auto|window|none] [-jit on|off] FILE [ARGS]\n"
-          "Runs a Linux bzImage or a Multiboot kernel with a serial console, or a DOS program,\n"
-          "whose drive C is the current directory.\n"
-          "Ctrl-A x ends it.\n",
-          stderr);
-    return 2;
+          "Runs a Linux bzImage or a Multiboot kernel with a serial console, a DOS program whose drive C\n"
+          "is the current directory, or a program of a container image (see vrtl run --help).\n"
+          "Ctrl-A x ends it.\n"
+          "  -m, --memory MIB\n"
+          "      --no-jit                    interpret what the CPU cannot run, do not translate it\n"
+          "  -h, --help\n"
+          "Kernels:\n"
+          "  -k, --kernel FILE\n"
+          "  -a, --append ARGS               the command line of the kernel\n"
+          "  -i, --initrd FILE\n"
+          "      --smp CPUS\n"
+          "  -d, --disk FILE[,ro]\n"
+          "      --share NAME=DIRECTORY[,ro]    by virtio-fs\n"
+          "      --9p NAME=DIRECTORY[,ro]       by 9P\n"
+          "      --net none|user|bridge=INTERFACE\n"
+          "      --mac ADDRESS\n"
+          "  -p, --publish [ADDRESS:]PORT:GUEST-PORT[/udp]\n"
+          "      --vsock on|[ADDRESS:]PORT:GUEST-PORT\n"
+          "DOS programs:\n"
+          "      --screen auto|window|none   auto has a window for graphics only\n",
+          to);
+    return to == stdout ? 0 : 2;
 }
+
+constexpr option kOptions[] = {
+    {"memory", required_argument, nullptr, 'm'}, {"jit", no_argument, nullptr, 0},           {"no-jit", no_argument, nullptr, 0},       {"help", no_argument, nullptr, 'h'},
+    {"kernel", required_argument, nullptr, 'k'}, {"append", required_argument, nullptr, 'a'}, {"initrd", required_argument, nullptr, 'i'}, {"smp", required_argument, nullptr, 0},
+    {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},   {"9p", required_argument, nullptr, 0},     {"net", required_argument, nullptr, 0},
+    {"mac", required_argument, nullptr, 0},      {"publish", required_argument, nullptr, 'p'}, {"vsock", required_argument, nullptr, 0},  {"screen", required_argument, nullptr, 0},
+    {nullptr, 0, nullptr, 0},
+};
 
 } // namespace
 
 extern "C" int main(int argc, char** argv) {
-    if (argc > 1 && !strcmp(argv[1], "run")) return run_container(argc - 2, argv + 2);
+    if (argc > 1 && !strcmp(argv[1], "run")) return run_container(argc - 1, argv + 1);
     const char *kernel = nullptr, *append = "", *initrd = nullptr;
     NetSpec net;
     std::vector<PublishedPort> vsock_ports;
     bool vsock = false;
     std::vector<ShareSpec> shares, shares_9p;
-    usr::Vec<char*> disks;
+    std::vector<const char*> disks;
     bool window = true, window_text = false, jit = true;
     unsigned long mib = 128, cpus = 1;
     constexpr unsigned long kMinMib = 2;
-    int i = 1;
-    for (; i < argc && argv[i][0] == '-'; i += 2) {
-        if (i + 1 >= argc) return usage();
-        char* value = argv[i + 1];
-        if (!strcmp(argv[i], "-kernel")) kernel = value;
-        else if (!strcmp(argv[i], "-append")) append = value;
-        else if (!strcmp(argv[i], "-initrd")) initrd = value;
-        else if (!strcmp(argv[i], "-disk")) disks.push(value);
-        else if (net.parse(argv[i], value)) continue;
-        else if (ShareSpec s; (!strcmp(argv[i], "-share") || !strcmp(argv[i], "-9p")) && s.parse(value)) (argv[i][1] == 's' ? shares : shares_9p).push_back(s);
-        else if (PublishedPort p; !strcmp(argv[i], "-vsock") && (!strcmp(value, "on") || (p.parse(value) && !p.udp))) {
+    const char *name = nullptr, *value = nullptr;
+    for (int got; (got = next_option(argc, argv, kOptions, name, value)) != 0;) {
+        if (got < 0) return 2;
+        auto is = [&name](const char* option) { return !strcmp(name, option); };
+        if (is("help")) return usage(stdout);
+        if (is("kernel")) kernel = value;
+        else if (is("append")) append = value;
+        else if (is("initrd")) initrd = value;
+        else if (is("disk")) disks.push_back(value);
+        else if (parse_switch(name, "jit", jit) || net.parse(name, value)) continue;
+        else if (ShareSpec s; (is("share") || is("9p")) && s.parse(value)) (is("share") ? shares : shares_9p).push_back(s);
+        else if (PublishedPort p; is("vsock") && (!strcmp(value, "on") || (p.parse(value) && !p.udp))) {
             vsock = true;
             if (p.guest) vsock_ports.push_back(p);
         }
-        else if (!strcmp(argv[i], "-screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w';
-        else if (parse_switch(argv[i], "-jit", value, jit)) continue;
-        else if (!strcmp(argv[i], "-m")) {
-            if (!parse_number(argv[i], value, kMinMib, kMaxMib, mib)) return 2;
-        } else if (!strcmp(argv[i], "-smp")) {
-            if (!parse_number(argv[i], value, 1, kMaxCpus, cpus)) return 2;
-        } else return usage();
+        else if (is("screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w';
+        else if ((is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) || (is("smp") && parse_number(name, value, 1, kMaxCpus, cpus))) continue;
+        else return bad_option(name, value), 2;
     }
-    if ((kernel == nullptr) == (i == argc) || !net.valid()) return usage();
+    if ((kernel == nullptr) == (optind == argc)) return usage(stderr);
+    if (!net.valid()) return fputs("vrtl: the options of the network do not fit together\n", stderr), 2;
 
     Vm vm;
     Console console;
@@ -78,11 +99,11 @@ extern "C" int main(int argc, char** argv) {
         if (!vm.create(extended ? static_cast<uint64_t>(mib) << 20 : kRealMemory, true)) return 1;
         PciBus none;
         Dos dos(vm, console);
-        Window screen(vm.ring(), argv[i], window_text);
+        Window screen(vm.ring(), argv[optind], window_text);
         Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
         machine.translate(jit);
         console.open();
-        if (!dos.start(machine, argv[i], argc - i - 1, argv + i + 1)) return 1;
+        if (!dos.start(machine, argv[optind], argc - optind - 1, argv + optind + 1)) return 1;
         const Machine::Stop stop = machine.run();
         if (stop == Machine::Stop::kPowerOff) return dos.exit_code();
         console.flush();
@@ -93,7 +114,7 @@ extern "C" int main(int argc, char** argv) {
     if (!image.read(kernel) || (initrd && !ramdisk.read(initrd)) || !vm.create(static_cast<uint64_t>(mib) << 20)) return 1;
     if (!can_run_kernel(vm, static_cast<uint32_t>(cpus)) || !load_kernel(vm, image, ramdisk, append)) return 1;
     Devices devices;
-    for (char* spec : disks)
+    for (const char* spec : disks)
         if (!devices.add_disk(vm, spec, static_cast<uint32_t>(cpus))) return 1;
     for (const ShareSpec& s : shares)
         if (!devices.add(VirtioFs::open(vm, s))) return 1;

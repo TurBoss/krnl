@@ -10,12 +10,8 @@
 
 namespace vrtl {
 
-// Prints what it takes if it is not such a number.
-bool parse_number(const char* option, const char* value, unsigned long min, unsigned long max, unsigned long& v);
-// Whether it is an option whose value is on or off
-bool parse_switch(const char* option, const char* name, const char* value, bool& v);
 
-// -net, -mac and -publish
+// --net, --mac and --publish
 struct NetSpec {
     const char *kind = nullptr, *mac = nullptr; // none without a kind
     usr::Vec<PublishedPort> ports;

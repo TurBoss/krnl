@@ -111,6 +111,9 @@ def test_dos(console, _peer):
         raise RuntimeError("The DOS test failed")
     if console.status() != 42:
         raise RuntimeError("Wrong exit code of the DOS test")
+    console.run("vrtl VIDTEST.COM")
+    if step := console.status():
+        raise RuntimeError(f"Step {step} of the video test failed")
     console.run("cd /")
 
 
@@ -134,8 +137,8 @@ def check_inbound(peer):
             raise RuntimeError("wrong datagram")
 
 
-def test_linux(console, peer, start=b"vrtl -m 64 -kernel /linux", net=b"-net bridge=eth0", cpus=0):
-    console.send(start + b" -disk /guest.img " + (net if peer else b"") + b" -append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k" + (b" ip=dhcp" if peer else b"") + b"'\r")
+def test_linux(console, peer, start=b"vrtl -m 64 --kernel /linux", net=b"--net bridge=eth0", cpus=0):
+    console.send(start + b" --disk /guest.img " + (net if peer else b"") + b" --append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k" + (b" ip=dhcp" if peer else b"") + b"'\r")
     boot = console.expect(b"init: ready", 90)
     if b"init: slept 200 ms" not in boot:
         raise RuntimeError("The timer of the Linux guest is wrong: " + boot[-200:].decode(errors="replace"))
@@ -168,8 +171,8 @@ def test_linux(console, peer, start=b"vrtl -m 64 -kernel /linux", net=b"-net bri
 def test_share(console, _peer):
     console.run("mkdir /shared")
     console.run("cp /guest.txt /shared/hello.txt")
-    console.send(b"vrtl -smp 2 -m 256 -kernel /linux64 -initrd /initrd -share fast=/shared -9p plain=/shared -vsock 7000:5000 "
-                 b"-append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k'\r")
+    console.send(b"vrtl --smp 2 -m 256 --kernel /linux64 --initrd /initrd --share fast=/shared --9p plain=/shared --vsock 7000:5000 "
+                 b"--append 'console=ttyS0 earlyprintk=serial,ttyS0,115200 reboot=k'\r")
     console.expect(b"init: ready", 60)
     for kind, name in ((b"virtiofs", b"fast"), (b"9p", b"plain")):
         console.send(b"share %s %s\r" % (kind, name))
@@ -202,7 +205,7 @@ def check_memory(console):
             time.sleep(0.2)
 
     script = "dd if=/dev/zero of=/x bs=1M count=150; while ! [ -e /v/seen ]; do sleep 0.1; done; rm /x; while ! [ -e /v/freed ]; do sleep 0.1; done"
-    console.run(f"vrtl run -m 600 -tty off -net none -volume /work:/v /image sh -c '{script}' < /dev/null &")
+    console.run(f"vrtl run -m 600 --no-tty --net none --volume /work:/v /image sh -c '{script}' < /dev/null &")
     wait("did not get its memory", lambda mib: mib > 150)
     console.run("echo > /work/seen")
     wait("keeps its memory", lambda mib: mib < 80)
@@ -210,24 +213,24 @@ def check_memory(console):
 
 
 def test_container(console, peer):
-    def run(command, status, *texts, before="", options="-tty off", image="/image"):
-        output = console.run(f"{before}vrtl run -m 256 -smp 2 {options} {image} {command}")
+    def run(command, status, *texts, before="", options="--no-tty", image="/image"):
+        output = console.run(f"{before}vrtl run -m 256 --smp 2 {options} {image} {command}")
         code = console.status()
         if code != status or not all(text in output for text in texts):
             raise RuntimeError(f"{command}: {code}")
 
     console.run("mkdir /work")
-    run("sh -c 'cat /etc/alpine-release; hostname; ps; exit 7'", 7, b"\nbox\n", b" 1 root ", options="-tty off -hostname box")
+    run("sh -c 'cat /etc/alpine-release; hostname; ps; exit 7'", 7, b"\nbox\n", b" 1 root ", options="--no-tty --hostname box")
     run("nothing", 127, b"nothing: not found")
     run("tr a-z A-Z", 0, b"FROM OUTSIDE", before="echo from outside | ")
-    run("sh -c 'id; echo $A $PWD; touch /none'", 1, b"nobody", b"b=c /tmp", options="-tty off -user nobody -env A=b=c -dir /tmp")
-    run("sh -c 'echo kept > /data/file; echo lost > /lost; wget -qO- http://10.0.2.2:%d/'" % peer.port, 0, DISK_TEXT, options="-tty off -volume /work:/data")
+    run("sh -c 'id; echo $A $PWD; touch /none'", 1, b"nobody", b"b=c /tmp", options="--no-tty --user nobody --env A=b=c --dir /tmp")
+    run("sh -c 'echo kept > /data/file; echo lost > /lost; wget -qO- http://10.0.2.2:%d/'" % peer.port, 0, DISK_TEXT, options="--no-tty --volume /work:/data")
     if b"kept" not in console.run("cat /work/file") or b"lost" in console.run("ls /image"):
         raise RuntimeError("Changes went to the wrong place")
     run("", 1, b"\n7\n", "\u00e41\n/usr\nfile".encode(), b"Read-only", image="/bundle")
-    run("sh -c 'tty; stty size'", 0, b"/dev/pts/0", b"24 80", options="-net none")
+    run("sh -c 'tty; stty size'", 0, b"/dev/pts/0", b"24 80", options="--net none")
     check_memory(console)
-    console.send(b"vrtl run -m 256 -smp 2 -net none /image\r")
+    console.send(b"vrtl run -m 256 --smp 2 --net none /image\r")
     for keys, answer in ((b"echo $((6 * 7))\r", b"\n42"), (b"sleep 1000\r", b"sleep 1000\r"), (b"\x03", b"^C"), (b"exit 5\r", b"exit 5")):
         console.expect(b"/ # ")
         console.send(keys)
@@ -242,12 +245,12 @@ def test_container(console, peer):
 
 def test_smp(console, peer):
     ports = b"%d:80" % PUBLISHED
-    test_linux(console, peer, b"vrtl -smp 4 -m 256 -kernel /linux64 -initrd /initrd",
-               b"-disk /dev/blk1 -net user -publish " + ports + b" -publish " + ports + b"/udp", 4)
+    test_linux(console, peer, b"vrtl --smp 4 -m 256 --kernel /linux64 --initrd /initrd",
+               b"--disk /dev/blk1 --net user --publish " + ports + b" --publish " + ports + b"/udp", 4)
 
 
 def test_krnl(console, peer):
-    console.send(b"vrtl -m 128 -smp 2 -kernel /krnl -disk /guest.img,ro -9p host=/,ro " + (b"-net user" if peer else b"") + b" -append 'guest=1 root=/dev/blk0'\r")
+    console.send(b"vrtl -m 128 --smp 2 --kernel /krnl --disk /guest.img,ro --9p host=/,ro " + (b"--net user" if peer else b"") + b" --append 'guest=1 root=/dev/blk0'\r")
     console.expect(b"\r$ \x1b[K", 60)
     console.send(b"/boot/sh -c 'echo inner; cat /proc/cmdline'\r")
     console.expect(b"guest=1")
@@ -348,6 +351,7 @@ def test(options, directory):
     (root / "dos").mkdir()
     for name, define in (("DOSTEST.EXE", []), ("child.com", ["-DCHILD"])):
         subprocess.run(["nasm", "-f", "bin", *define, "-o", root / "dos" / name, "tests/vrtl/dostest.asm"], check=True)
+    subprocess.run(["nasm", "-f", "bin", "-o", root / "dos/VIDTEST.COM", "tests/vrtl/vidtest.asm"], check=True)
     kernel = build / ("krnl.bzImage" if arch == "x86_64" else "krnl.elf")
     tests = [test_interface, test_dos]
     if protected:

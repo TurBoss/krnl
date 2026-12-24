@@ -1,4 +1,4 @@
-// vrtl: options of the command line, and the devices they add
+// vrtl: the devices that options of the command line add
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -8,7 +8,6 @@
 #include "virtio_net.h"
 #include "virtio_rng.h"
 
-#include "common/parse_num.h"
 #include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/string.h"
@@ -18,31 +17,18 @@
 
 namespace vrtl {
 
-bool parse_number(const char* option, const char* value, unsigned long min, unsigned long max, unsigned long& v) {
-    if (usr::parse_num(value, min, max, &v)) return true;
-    fprintf(stderr, "vrtl: %s takes %lu to %lu\n", option, min, max);
-    return false;
-}
-
-bool parse_switch(const char* option, const char* name, const char* value, bool& v) {
-    const bool on = !strcmp(value, "on");
-    if (strcmp(option, name) != 0 || (!on && strcmp(value, "off") != 0)) return false;
-    v = on;
-    return true;
-}
-
 static constexpr char kBridge[] = "bridge=";
 
 bool NetSpec::parse(const char* option, const char* value) {
-    if (!strcmp(option, "-mac")) return (mac = value) != nullptr;
-    if (!strcmp(option, "-net")) {
+    if (!strcmp(option, "mac")) return (mac = value) != nullptr;
+    if (!strcmp(option, "net")) {
         const bool none = !strcmp(value, "none");
         if (!none && strcmp(value, "user") != 0 && strncmp(value, kBridge, sizeof(kBridge) - 1u) != 0) return false;
         kind = none ? nullptr : value;
         return true;
     }
     PublishedPort p;
-    return !strcmp(option, "-publish") && p.parse(value) && ports.push(p);
+    return !strcmp(option, "publish") && p.parse(value) && ports.push(p);
 }
 
 bool NetSpec::is_user() const { return kind && !strcmp(kind, "user"); }

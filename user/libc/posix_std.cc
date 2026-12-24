@@ -227,6 +227,7 @@ int getopt_long(int argc, char* const argv[], const char* optstring,
                 if (longindex) *longindex = i;
                 ++optind;
                 g_optpos = 1;
+                if (eq && longopts[i].has_arg == no_argument) return '?';
                 if (longopts[i].has_arg == required_argument) {
                     if (eq) {
                         optarg = const_cast<char*>(eq + 1);

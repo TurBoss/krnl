@@ -4,25 +4,22 @@
 `include/abi/vm.h`). Only root may create virtual machines.
 
 ```
-vrtl [-m MiB] [-smp CPUS] -kernel FILE [-append ARGS] [-initrd FILE] [-disk FILE[,ro]]...
-     [-share NAME=DIRECTORY[,ro]]... [-9p NAME=DIRECTORY[,ro]]...
-     [-net none|user|bridge=INTERFACE] [-publish [ADDRESS:]PORT:GUEST-PORT[/udp]]... [-mac ADDRESS]
-     [-vsock on|[ADDRESS:]PORT:GUEST-PORT]...
+vrtl [OPTIONS] --kernel FILE            # Linux or krnl
+vrtl [OPTIONS] PROGRAM [ARGS]          # a DOS program
 vrtl run [OPTIONS] IMAGE [COMMAND [ARGS]]
-vrtl [-m MiB] [-screen auto|window|none] [-jit on|off] FILE [ARGS]
 ```
 
-`-kernel` takes a Linux bzImage (boot protocol 2.02 or later, entered in 32-bit protected mode), which krnl's own bzImage
+`--kernel` takes a Linux bzImage (boot protocol 2.02 or later, entered in 32-bit protected mode), which krnl's own bzImage
 is too, or a 32-bit Multiboot ELF file. The guest's first serial port is the terminal:
 
 ```
-vrtl -m 64 -kernel bzImage -append 'console=ttyS0'
-vrtl -m 128 -kernel krnl.bzImage -disk root.img -append root=/dev/blk0
+vrtl -m 64 --kernel bzImage --append 'console=ttyS0'
+vrtl -m 128 --kernel krnl.bzImage --disk root.img --append root=/dev/blk0
 ```
 
-`-smp` gives a kernel several CPUs, each on a thread of the host.
-`-disk` takes an image or a block device of the host, with `,ro` read-only.
-`-share` and `-9p` give the guest a directory of the host, `-net` connects it to the host's network, see below.
+`--smp` gives a kernel several CPUs, each on a thread of the host.
+`--disk` takes an image or a block device of the host, with `,ro` read-only.
+`--share` and `--9p` give the guest a directory of the host, `--net` connects it to the host's network, see below.
 
 Ctrl-A x ends the guest, Ctrl-A Ctrl-A sends a Ctrl-A. `vrtl` returns the exit code of a DOS program.
 
@@ -32,18 +29,18 @@ Ctrl-A x ends the guest, Ctrl-A Ctrl-A sends a Ctrl-A. `vrtl` returns the exit c
 
 ```
 vrtl run alpine cat /etc/alpine-release
-echo text | vrtl run -tty off alpine tr a-z A-Z
-vrtl run -publish 8080:80 -volume /srv/www:/www,ro -env MODE=test -user nobody alpine httpd -f -h /www
+echo text | vrtl run --no-tty alpine tr a-z A-Z
+vrtl run --publish 8080:80 --volume /srv/www:/www,ro --env MODE=test --user nobody alpine httpd -f -h /www
 ```
 
 IMAGE is a directory with the files of the root (`docker export` or a distribution's root archive, unpacked), an OCI bundle,
 whose `config.json` gives the arguments, environment, directory, user, host name and bind mounts, or a disk image or block
-device with a file system. The image stays as it is: changes go to an overlay in the guest's memory, unless `-keep on` is
-given; without it the guest caches all it reads of the image, so do not change that meanwhile. `vrtl run` without arguments lists the options. The guest has 512 MiB, up to 8 CPUs and the network behind the NAT
-unless told otherwise. The exit code is 127 for a missing program, 126 for one that cannot run and 125 if the guest failed,
-with its last kernel messages; `-verbose on` shows them all.
+device with a file system. The image stays as it is: changes go to an overlay in the guest's memory, unless `--keep` is
+given; without it the guest caches all it reads of the image, so do not change that meanwhile. `vrtl run --help` lists the options.
+The guest has 512 MiB, up to 8 CPUs and the network behind the NAT unless told otherwise. The exit code is 127 for a missing program, 126 for one that cannot run and 125 if the guest failed,
+with its last kernel messages; `--verbose` shows them all.
 
-It needs `/lib/vrtl/linux` and `/lib/vrtl/initrd` (or `-kernel`, `-initrd`): the x86_64 kernel and the `container-initrd` that
+It needs `/lib/vrtl/linux` and `/lib/vrtl/initrd` (or `--kernel`, `--initrd`): the x86_64 kernel and the `container-initrd` that
 `tests/vrtl/mk_linux.sh` builds. The latter holds only `/init` (`user/vrtl/guest/init.c`). It connects to `vrtl` by vsock,
 mounts the image, runs the program as process 1 of a namespace, and carries its input, output, signals and the size of the
 terminal in the messages of `user/vrtl/guest/agent.h`. The third SIGINT or SIGTERM ends a guest that does not react.
@@ -132,16 +129,24 @@ on every backend. A service that has to wait goes back into its stub to `HLT`, s
 - **Input and output**: typed bytes become key strokes, escape sequences those of cursor and function keys. If the input is
   a file or pipe, the functions of DOS read it directly. Output goes to the terminal, and to the text screen at B800:0000.
 
-- **Screen**: a VGA with the text modes and the graphics modes 4, 5, 6 and 13h. Its memory is plain RAM, which `vrtl` draws
-  60 times a second into a window of the desktop (wm-srv), or without one into the middle of the display (gpu-srv). By
-  default that shows only graphics and text goes to the terminal; `-screen window` shows both, `-screen none` neither.
-  Keys come from the window or the terminal. Mode 13h also works unchained, with its four planes. The
-  16 color modes (0Dh to 12h) and the mouse are missing.
+- **Screen**: `vrtl` draws the picture 60 times a second into a window of the desktop (wm-srv), or without one into the
+  middle of the display (gpu-srv). By default that shows only graphics and text goes to the terminal; `--screen window`
+  shows both, `--screen none` neither. Keys come from the window or the terminal. The mouse is missing.
+  - **VGA** (`vga*.cc`): all modes of INT 10h, 00h to 07h and 0Dh to 13h. The picture follows the registers, so modes that
+    programs make themselves work, too: mode X in its sizes, split screens, panning, 200, 350 and 400 lines of text with
+    up to 50 rows, two fonts, underlined characters. The retrace bits come at the rate that the registers give (60 or
+    70 Hz). Changes of registers within a frame do not show: a picture is drawn from one state.
+  - **VBE 2.0** (`vbe.cc`, `bios_vbe.cc`): 8, 15, 16, 24 and 32 bits per pixel from 320x200 to 1280x1024, 16 colors with
+    planes, and text with 132 columns or 60 rows. The 8 MiB of memory are at an address of their own (`PhysBasePtr`) and,
+    64 KiB at a time, at A0000h. Both are mapped into the guest (`Vm::show`), so accesses do not exit. Protected mode can
+    call the code of function 0Ah. Function 0Bh and later ones are missing.
 
 ```
 echo start gpu-srv > /proc/svc
 cd /dos; vrtl 3DBENCH2.EXE
 ```
+
+INS and OUTS exit without data (`io_size` 0), and the interpreter carries them out.
 
 With planes the window at A0000h is taken out of the guest's memory (`kVmMapNone`), and each access exits. `Interpreter`
 (`interp.cc`, with the decoder in `x86_decode.cc`) then carries out that instruction and the ones after it as long as
@@ -151,7 +156,7 @@ with the CPU.
 ## The JIT
 
 Code that the interpreter has carried out often is translated: `Jit` (`jit.cc`) follows the direct branches from there,
-`Lowering` lowers that region to RIR, and rivr's JIT compiles it for the host. `-jit off` leaves all to the interpreter.
+`Lowering` lowers that region to RIR, and rivr's JIT compiles it for the host. `--no-jit` leaves all to the interpreter.
 
 - The registers are in `JitState` between blocks and in values within them. Flags are computed when something reads
   them, from the last operation that set them (`FlagOp`).
@@ -163,7 +168,7 @@ Code that the interpreter has carried out often is translated: `Jit` (`jit.cc`) 
   the program changes, as DOOM does for its loops, reads them from the code. A write into the running region leaves it.
 - 64-bit code stays with the interpreter.
 
-`tests/host/vrtl-jit-test` compares the JIT with the interpreter on random programs.
+`tests/host/vrtl-test` compares the JIT with the interpreter on random programs, and checks the pictures of all video modes.
 
 - **DPMI**: on VM86, where the CPU has protected mode only in ring 3 (`kVmCapUser32`), `vrtl` is a DPMI 0.9 host for 16
   and 32-bit programs. Real mode stays in VM86. The kernel runs the client's code in ring 3 with an LDT of its own
@@ -172,7 +177,7 @@ Code that the interpreter has carried out often is translated: `Jit` (`jit.cc`) 
   the CPU ignores IF in POPF there, the interpreter also runs the code between CLI and STI or POPF. One client at a time.
 
 DOOM (DOS/4GW) runs with SVM, where DOS/4GW switches to protected mode by itself, and on VM86 as a DPMI client:
-`vrtl -m 16 DOOM.EXE`. There is no sound card.
+`vrtl DOOM.EXE`. Second Reality runs with "No sound" chosen in its setup. There is no sound card.
 
 The files of `DOS/` (`DOS_DIR=`) at the top of the source tree, which git does not have, come into `/dos` of the test image.
 
@@ -181,12 +186,12 @@ INT 13h. A function that is missing is reported.
 
 ## Network
 
-`-net user` adds a VirtIO network card on a network of its own, 10.0.3.0/24. `vrtl` is the router there (10.0.3.2) and
+`--net user` adds a VirtIO network card on a network of its own, 10.0.3.0/24. `vrtl` is the router there (10.0.3.2) and
 gives the guest the address 10.0.3.15 and the name server 10.0.3.3 by DHCP. It ends the guest's TCP connections and UDP
 flows and carries their data over sockets of the host, which needs neither rights nor configuration there. 10.0.3.2 also
 stands for the host itself (its 127.0.0.1), 10.0.3.3 for the name server of the host.
 
-`-publish 8080:80` leads port 8080 of the host to port 80 of the guest, `127.0.0.1:8080:80` only that of one address, and
+`--publish 8080:80` leads port 8080 of the host to port 80 of the guest, `127.0.0.1:8080:80` only that of one address, and
 with `/udp` behind it datagrams. The guest sees the address of the peer, or 10.0.3.2 for programs of the host. ICMP echo is
 answered by the router only, and there is no IPv6. The network is not the usual 10.0.2.0/24 as krnl itself often runs in it.
 
@@ -194,27 +199,27 @@ The card takes checksums and segmentation (TSO) off the guest and gives it large
 of queues for each CPU, up to 8, and a thread with a NAT of its own for each pair (`VirtioNet::Lane`). The guest's TCP flows
 are spread over these by a hash; UDP and all else belong to the first.
 
-`-net bridge=eth0` makes the guest a station of the network at an Ethernet interface, with an address by the DHCP server
-there. Its card gets a random address unless `-mac` gives one. The frames go through `/dev/net/eth0/port`
+`--net bridge=eth0` makes the guest a station of the network at an Ethernet interface, with an address by the DHCP server
+there. Its card gets a random address unless `--mac` gives one. The frames go through `/dev/net/eth0/port`
 ([networking.md](networking.md)), which reaches the host as well. The card has one pair of queues then and no offloads.
 WiFi cannot do this, as an access point takes only the address that has associated.
 
 ## Sockets between host and guest
 
-`-vsock on` lets programs of the guest (CID 3) connect to the host: port N of CID 2 is the TCP port N at 127.0.0.1.
-`-vsock 7000:5000` leads connections to the TCP port 7000 of the host to port 5000 of the guest's vsock. The device
+`--vsock on` lets programs of the guest (CID 3) connect to the host: port N of CID 2 is the TCP port N at 127.0.0.1.
+`--vsock 7000:5000` leads connections to the TCP port 7000 of the host to port 5000 of the guest's vsock. The device
 (`virtio_vsock.cc`) has one thread; `vsock.cc` has the connections with their flow control, and those that `vrtl run` uses.
 
 Each guest with a kernel has a VirtIO source of random numbers, `/dev/urandom` of the host (`virtio_rng.cc`).
 
 ## Shared directories
 
-`-share NAME=DIRECTORY` offers a directory by virtio-fs, `-9p` by 9P2000.L for guests without it. In the guest:
+`--share NAME=DIRECTORY` offers a directory by virtio-fs, `--9p` by 9P2000.L for guests without it. In the guest:
 
 ```
 mount -t virtiofs NAME /mnt
 mount -t 9p -o trans=virtio,version=9p2000.L,msize=262144 NAME /mnt
-echo start p9-srv > /proc/svc        # krnl: the first -9p directory, at /host
+echo start p9-srv > /proc/svc        # krnl: the first --9p directory, at /host
 ```
 
 virtio-fs is the faster one: Linux splits the reads of a 9P mount without a cache into pages. Both devices translate
