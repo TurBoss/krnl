@@ -423,6 +423,7 @@ bool attach(AgxDevice& d, const char*& why) {
     b.gpu.va = be_va, b.gpu.cpu = be_cpu_const, b.gpu.usc_base = uva::kUscBase;
     b.submit = be_submit, b.submit_compute = be_submit_compute, b.passed = be_passed, b.wait = be_wait, b.cpu = be_cpu;
     b.mem_take = be_mem_take, b.mem_give = be_mem_give, b.losses = be_losses;
+    b.sample_counts = sample_counts(d.chip->gen);
     if (!attach_pipe(f, b)) return why = "pipe hooks", false;
     f.hw_sys_take = sys_take, f.hw_sys_give = sys_give, f.hw_sys_map = sys_map, f.hw_sys_unmap = sys_unmap;
     f.hw_sys_cpu = sys_cpu;

@@ -1812,12 +1812,14 @@ void t_queries() {
     };
     b.mem_give = [](void*, uint64_t off) { g_be->gives += g_be->chunks.erase(off) ? 1 : 0; };
     b.losses = [](void*) { return g_be->lost; };
+    b.sample_counts = 1 | 2 | 4 | 8;
     g_fx_vram = fx.mock.vram.data();
     fb::FbDev dev{};
     check("hooks attach", attach_pipe(dev, b) && dev.pipe_query_create && dev.pipe_query_result);
     abi::PipeCaps caps{};
     dev.pipe_caps(&dev, caps);
     check_eq("samples bits", caps.samples_bits, 64);
+    check_eq("sample counts of the GPU the encoder supports", caps.sample_counts, 1 | 2 | 4);
     pp::State& st = *fx.st;
     pp::Draw d;
     d.count = 3;

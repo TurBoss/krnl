@@ -1073,6 +1073,59 @@ void test_query_slots(Rig& r) {
     r.fw.sys_give(off);
 }
 
+// Multisampled renders: utile size and sample count, tile buffer blocks, sample size and PPP control in both
+// commands (render.rs:384-403, 625-643, 728, 855, 1142, 1209), read through the driver's layouts
+void test_msaa(Rig& r) {
+    FakeFw& f = r.e.fw;
+    const bool g14x = r.c->mg == am::G::k14x;
+    struct C { uint32_t samples, tile_px, utile, blocks; };
+    // 32x32 utiles for 32x32 tiles, 32x16 at 512 pixels; blocks of 2048 bytes for 8-byte samples
+    const C cs[] = {{2, 32 * 32, 2u << 12 | 2u << 14 | 1u, 8}, {4, 32 * 16, 2u << 12 | 1u << 14 | 2u, 8}};
+    const fw::Layouts& L = r.fw.layouts();
+    for (const C& c : cs) {
+        Inputs in;
+        make_inputs(in, 1, true, 0);
+        in.p.samples = c.samples, in.p.tib.tile_px = c.tile_px;
+        in.w.samples = c.samples, in.w.sample_bytes = 8, in.w.sample_ctl = 0x8800 | c.samples;
+        const size_t c0 = f.cmds.size();
+        uint64_t seq = 0;
+        const char* why = nullptr;
+        check(r.fw.submit_render(in.p, in.w, seq, &why) && r.fw.passed(seq), why ? why : "multisampled render");
+        const FakeFw::Cmd* ta = find_cmd(f, "WorkCommandTA", c0);
+        const FakeFw::Cmd* d3 = find_cmd(f, "WorkCommand3D", c0);
+        if (!ta || !d3) return check(false, "multisampled render ran");
+        const fw::Obj rv{const_cast<uint8_t*>(ta->b.data()), ta->va, L.get(fw::RunVertex::kSchema)};
+        const fw::Obj rf{const_cast<uint8_t*>(d3->b.data()), d3->va, L.get(fw::RunFragment::kSchema)};
+        if (!rv.ok() || !rf.ok()) return check(false, "command layouts");
+        EQ(rf.r32(fw::RunFragment::samples), c.samples, "3D samples");
+        EQ(rf.r64(fw::RunFragment::ppp_multisamplectl), in.w.sample_ctl, "3D multisample control");
+        EQ(rf.sub(fw::RunFragment::job_params3).r32(fw::FragJobParameters3::tib_blocks), c.blocks, "tile buffer blocks");
+        if (!g14x) EQ(rf.sub(fw::RunFragment::job_params2).r32(fw::FragJobParameters2::tib_blocks), c.blocks, "job tile buffer blocks");
+        else EQ(regs(*d3, "struct_3.register_count")[0x10051], c.blocks, "tile buffer blocks register");
+        EQ(rf.sub(fw::RunFragment::job_params3).r32(fw::FragJobParameters3::sample_size), 8, "sample size");
+        if (!g14x) {
+            EQ(rv.sub(fw::RunVertex::job_params1).r64(fw::VtxJobParameters1::ppp_multisamplectl), in.w.sample_ctl,
+               "TA multisample control");
+            EQ(rv.sub(fw::RunVertex::job_params1).r32(fw::VtxJobParameters1::utile_config), c.utile, "TA utile config");
+            EQ(rf.sub(fw::RunFragment::job_params1).r32(fw::FragJobParameters1::utile_config), c.utile, "3D utile config");
+            EQ(rf.sub(fw::RunFragment::job_params1).r64(fw::FragJobParameters1::ppp_multisamplectl), in.w.sample_ctl,
+               "3D job multisample control");
+        } else {
+            auto t = regs(*ta, "register_count"), d = regs(*d3, "struct_3.register_count");
+            EQ(t[0x10139], in.w.sample_ctl, "TA multisample register");
+            EQ(t[0x10149], c.utile, "TA utile register");
+            EQ(d[0x10019], in.w.sample_ctl, "3D multisample register");
+            EQ(d[0x10009], c.utile, "3D utile register");
+        }
+    }
+    Inputs in;
+    make_inputs(in, 1, false, 0);
+    in.w.samples = 8;
+    uint64_t seq = 0;
+    const char* why = nullptr;
+    check(!r.fw.submit_render(in.p, in.w, seq, &why) && why && std::strstr(why, "sample"), "8 samples refused");
+}
+
 void test_rejects(Rig& r) {
     Inputs in;
     make_inputs(in, 1, false, 0);
@@ -1096,6 +1149,7 @@ void run_combo(const Combo& c) {
     test_compute_order(r);
     test_scratch(r);
     test_query_slots(r);
+    test_msaa(r);
     test_stamps(r);
     test_grow_tvb(r);
     test_fault(r);

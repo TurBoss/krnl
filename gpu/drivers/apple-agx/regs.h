@@ -25,6 +25,9 @@ struct ChipInfo {
     uint8_t uat_oas;                       // output address bits of the UAT
 };
 
+// Render target sample counts as bits: 1, 2 and 4 on G13 and G14 (agx_pipe.c:2227-2228)
+constexpr uint32_t sample_counts(Gen g) { return g == Gen::kG13 || g == Gen::kG14 ? 1u | 2u | 4u : 1u; }
+
 inline constexpr ChipInfo kChipTable[] = {
     {"apple,agx-t8103", "M1", Gen::kG13, Variant::kG, 0x8103, 1, 1, 8, 40},
     {"apple,agx-t6000", "M1 Pro", Gen::kG13, Variant::kS, 0x6000, 1, 2, 8, 42},

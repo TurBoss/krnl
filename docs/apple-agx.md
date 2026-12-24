@@ -223,6 +223,10 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   count (failed commands, device lost) moved since the first unsummed range. Mesa uses one slot per query that the
   hardware adds to across passes (agx_query.c); per-pass slots work whether the hardware adds or stores.
   `samples_bits` 64 (64-bit slots, mesa/main/queryobj.c:1333).
+- Multisampling caps: `PipeCaps::sample_counts` is the GPU's (`Backend::sample_counts`, from `regs.h`
+  `sample_counts(Gen)`: 1, 2 and 4 on G13 and G14, agx_pipe.c:2227-2228) limited to the counts the encoder places
+  and resolves. The render command carries the count in the utile configuration, tile buffer blocks, sample size
+  and PPP multisample control of both commands (render.rs:384-403).
 - Compute (`pipe_dispatch`, offered when the `Backend` has `submit_compute`): each dispatch appends a CDM launch to
   the open `ComputePass` (the stream starts with barrier 0x168, every launch ends with the full barrier 0xfffff
   and a terminate that the next dispatch rewrites into a stream link, libagx_dgc.h:223-412). Launch word 0 is the
@@ -359,11 +363,13 @@ register lists on G14X), attachments resolving to video memory, the zeroed occlu
 (start, wait, finalize with the branch back, end); compute encoder and end address; pass, code, video memory and
 system memory resolving to their pages; barriers, stamp steps of 0x100, `passed`/`wait` and
 `pending_submissions`; GrowTVB ack and the new blocks; spilling renders and compute: helper fields or registers,
-the helper program in the code heap, and per present core (24 of 4 clusters on G14X with gaps) a stack from the
+the helper program in the code heap; 2- and 4-sample renders (utile configuration, tile buffer blocks, sample
+size and PPP control in the structures or registers of both commands, 8 samples refused; hand mutations of these
+fields in `submit.cc` 5/5); and per present core (24 of 4 clusters on G14X with gaps) a stack from the
 helper program run on the interpreter against the buffer in GPU memory, its blocks mapped inside the buffer, given
 back, the counts written to GPU memory; stacks replaced when larger, reused when smaller; a fault with pending stamps; a timeout; the blob checks;
 DestroyContext at teardown; the visibility slots of the pipe hooks (`PassWords::oq_base`) in the command. At
-2026-12-24 1495 checks, 3670 with spilling, 3711 with the query slots; mutation check of `fw.cc`/`submit.cc`/`fwmem.cc` 38/38
+2026-12-24 1495 checks, 3670 with spilling, 3711 with the query slots, 3864 with multisampling; mutation check of `fw.cc`/`submit.cc`/`fwmem.cc` 38/38
 killed (first run 32/34: the survivors led to the doorbell routing check and the refusal reasons in the blob test)
 and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 
@@ -376,8 +382,11 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 3. A resolution increase (TPC regrow) and a scene large enough for `tvb_grow=` to count.
 4. A program that spills (more live values than registers, in the vertex, fragment and compute stage): the result
    must match the software path; a fault at 0xdead00xx means the helper got an unknown request.
-5. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
-6. Without the options the firmware is not touched and gpu-srv renders in software.
+5. Occlusion queries (piglit occlusion_query, arb_occlusion_query2) with draws in one pass and across passes, and
+   2x/4x multisampled targets with resolves (ext_framebuffer_multisample): counts and resolved pixels against the
+   software path.
+6. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
+7. Without the options the firmware is not touched and gpu-srv renders in software.
 
 ### Firmware UNVERIFIED (nothing here has run on hardware)
 

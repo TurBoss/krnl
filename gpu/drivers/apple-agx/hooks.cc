@@ -202,7 +202,8 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.max_varyings = 16, c.max_cbuf_vec4s = 4096;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;
     c.max_point_size = fbits(511.95f), c.max_line_width = fbits(16.0f); // agx_pipe.c, 4:4 line width
-    c.sample_counts = 1 | 2 | 4; // agx_pipe.c: 2 and 4 samples at the standard positions (agx_state.c:3258)
+    // The encoder resolves and places samples for 2 and 4 at the standard positions (agx_state.c:3258)
+    c.sample_counts = g_pipe->b.sample_counts & (1u | 2u | 4u);
     c.samples_bits = g_pipe->b.mem_take ? 64 : 0; // 64-bit slots (mesa/main/queryobj.c:1333)
     c.max_aniso = 16;
     // Storage buffers and images in both graphics stages through device loads, stores and atomics, texture_load
