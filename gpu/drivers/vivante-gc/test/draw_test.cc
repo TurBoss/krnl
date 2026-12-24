@@ -70,7 +70,7 @@ void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0,
 }
 
 struct Stats {
-    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0;
+    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0, smooth = 0, lower_left = 0;
     uint32_t tex_kinds[8] = {};
     uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_mirror = 0, level_targets = 0;
 };
@@ -226,7 +226,6 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
                 s->ref = static_cast<uint8_t>(rng()), s->mask = rnd(2) ? 0xff : static_cast<uint8_t>(rng());
                 s->writemask = rnd(2) ? 0xff : static_cast<uint8_t>(rng());
             }
-            if (!tri) st.ds.back = st.ds.front;
         }
     }
     P::Blend& b = st.blend[0];
@@ -244,7 +243,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     // Shaders
     Shaders sh;
     const bool flat = rnd(4) == 0, scale = rnd(3) == 0;
-    const uint32_t face = tri && rnd(5) == 0 ? 1 + rnd(2) : 0;
+    const uint32_t face = rnd(5) == 0 ? 1 + rnd(2) : 0;
     if (face == 1) st.rs.flags |= abi::kPipeRsTwoSide;
     // Some scenes use all varyings of the core
     const uint32_t extra = !face && rnd(6) == 0 ? r.d.id.varyings_count - 1 - rnd(3) : 0;
@@ -254,6 +253,11 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     const float psize = prim == abi::PipePrim::kPoints && rnd(2) ? static_cast<float>(8 + rnd(24)) / 8.0f : 0.0f;
     if (psize > 0.0f) st.rs.flags |= abi::kPipeRsProgPointSize;
     const bool sprite = prim == abi::PipePrim::kPoints && !extra && rnd(2);
+    // Sprite coordinates from the bottom; smooth points (without sprite coordinates)
+    if (sprite && rnd(2)) st.rs.flags |= abi::kPipeRsPointSpriteLowerLeft;
+    const bool smooth = prim == abi::PipePrim::kPoints && !sprite && !extra && rnd(3) == 0;
+    if (smooth) st.rs.flags |= abi::kPipeRsPointSmooth;
+    stats.smooth += smooth, stats.lower_left += sprite && (st.rs.flags & abi::kPipeRsPointSpriteLowerLeft);
     build(sh, flat, scale, face, extra, psize, sprite);
     stats.points += prim == abi::PipePrim::kPoints, stats.lines += !tri && prim != abi::PipePrim::kPoints;
     stats.many_varyings += extra > 7;
@@ -384,10 +388,10 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     P::State ust = st;
     P::Draw udr = dr;
     if (unsup == 1 || (unsup == 4 && !tri)) udr.prim = abi::PipePrim::kQuads;
-    // Wide lines where the blob emulates them with triangles; two-sided stencil of points and lines
-    const bool emu = unsup == 5 && chip.wideline_emu, sides = unsup == 6 && !tri;
+    // Wide lines where the blob emulates them with triangles; smooth and stippled lines
+    const bool emu = unsup == 5 && chip.wideline_emu, sides = unsup == 6 && !tri && prim != abi::PipePrim::kPoints;
     if (emu) udr.prim = abi::PipePrim::kLines, ust.rs.line_width = 3.0f;
-    if (sides) ust.ds.stencil = true, ust.ds.back.ref = static_cast<uint8_t>(ust.ds.front.ref + 1);
+    if (sides) ust.rs.flags |= rnd(2) ? abi::kPipeRsLineSmooth : abi::kPipeRsLineStipple, ust.rs.line_pattern = 0xf0f0, ust.rs.line_factor = 1;
     if (unsup == 2) ust.rs.flags |= abi::kPipeRsDepthClamp;
     if (unsup == 3) ust.rs.flags |= abi::kPipeRsPolyStipple;
     if (unsup == 4) ust.rs.poly_front = abi::PipePolyMode::kLine;
@@ -1067,7 +1071,7 @@ int main(int argc, char** argv) {
     Stats st;
     for (uint32_t i = 0; i < n; ++i)
         for (const Chip& c : chips) scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st);
-    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u into texture levels, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points, %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
-                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.level_targets, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
+    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u into texture levels, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
+                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.level_targets, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

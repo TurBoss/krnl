@@ -139,6 +139,7 @@ private:
     Src drv_src(uint8_t kind, uint8_t unit);
     void prologue();
     void epilogue();
+    void smooth_point();
 };
 
 bool Cg::layout() {
@@ -172,6 +173,7 @@ bool Cg::layout() {
         for (uint32_t i = 0; i < _m.inputs.size(); ++i)
             if (_m.inputs[i].sem == sh::Sem::kColor) _back[i] = static_cast<uint8_t>(regs++);
     }
+    if (fs && _o.point_smooth) _s.smooth_reg = static_cast<uint8_t>(regs++);
     if (fs && regs - 1 > _l.varyings) return fail("too many varyings");
     for (uint32_t i = 0; fs && i < _m.inputs.size(); ++i)
         if (_m.inputs[i].sem == sh::Sem::kFrontFace) _s.in_reg[i] = static_cast<uint8_t>(regs++);
@@ -942,9 +944,14 @@ void Cg::prologue() {
     Src face{true, isa::Group::kInternal, 0, isa::swiz_rep(0)};
     const Cond front = _o.front_ccw ? Cond::kEq : Cond::kNe;
     for (uint32_t i = 0; i < _m.inputs.size(); ++i) {
+        if (_o.pcoord_flip && _m.inputs[i].sem == sh::Sem::kPointCoord) {
+            const Src pc = isa::temp(_s.in_reg[i], isa::swiz_rep(1));
+            emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(_s.in_reg[i], 0x2), konst(kOne), {}, negated(pc)));
+        }
         if (_m.inputs[i].sem != sh::Sem::kFrontFace) continue;
         const Dst d = isa::temp_dst(_s.in_reg[i], 0xf);
-        if (_l.ints()) emit(alu(Opc::kCmp, Type::kF32, d, face, konst(0), konst(0xffffffffu), front));
+        if (_o.face_front) emit(alu(Opc::kMov, Type::kF32, d, {}, {}, konst(_l.ints() ? 0xffffffffu : kOne)));
+        else if (_l.ints()) emit(alu(Opc::kCmp, Type::kF32, d, face, konst(0), konst(0xffffffffu), front));
         else emit(alu(Opc::kSet, Type::kF32, d, face, konst(0), {}, front));
     }
     for (uint32_t i = 0; i < _back.size(); ++i)
@@ -957,6 +964,7 @@ void Cg::prologue() {
 
 // Output fixups at the end of the code, where returns land
 void Cg::epilogue() {
+    if (_o.point_smooth && _m.stage == sh::Stage::kFragment) smooth_point();
     for (uint32_t o = 0; o < _m.outputs.size(); ++o) {
         const sh::Io& io = _m.outputs[o];
         const Src out = isa::temp(_out_base + o);
@@ -971,11 +979,45 @@ void Cg::epilogue() {
             emit(alu(Opc::kSelect, Type::kF32, x, out, lo, out, Cond::kLt));
             emit(alu(Opc::kSelect, Type::kF32, x, out, hi, out, Cond::kGt));
         }
+        if (_o.psize_add != 0.0f && _m.stage == sh::Stage::kVertex && io.sem == sh::Sem::kPointSize) {
+            const Dst x{true, static_cast<uint8_t>(_out_base + o), 1, 0};
+            emit(alu(Opc::kAdd, Type::kF32, x, out, {}, konst(__builtin_bit_cast(uint32_t, _o.psize_add))));
+        }
         if (_o.swap_rb && _m.stage == sh::Stage::kFragment && io.sem == sh::Sem::kColor) {
             const Dst all{true, static_cast<uint8_t>(_out_base + o), 0xf, 0};
             emit(alu(Opc::kMov, Type::kF32, all, Src{}, Src{}, with_swz(out, isa::swiz(2, 1, 0, 3))));
         }
     }
+}
+
+// Coverage of a round point of size s from the point coordinate c over the square of size S = s + 2: S = 1 / dx(c.s),
+// the distance of the pixel from the centre ((c - 1/2) S) against the radius s / 2 (Mesa nir_lower_point_smooth)
+void Cg::smooth_point() {
+    const uint32_t t = scratch();
+    const Src c = isa::temp(_s.smooth_reg);
+    const Src cs = with_swz(c, isa::swiz_rep(0));
+    emit(alu(Opc::kDsx, Type::kF32, isa::temp_dst(t, 0x1), cs, {}, cs));
+    scalar(Opc::kRcp, isa::temp_dst(t, 0x1), false, isa::temp(t, isa::swiz_rep(0)), false);
+    emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(t, 0x6), with_swz(c, isa::swiz(0, 0, 1, 1)), {}, konst(0xbf000000u)));
+    emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(t, 0x6), isa::temp(t), isa::temp(t, isa::swiz_rep(0)), {}));
+    emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(t, 0x8), isa::temp(t, isa::swiz_rep(1)), isa::temp(t, isa::swiz_rep(1)), {}));
+    emit(alu(Opc::kMad, Type::kF32, isa::temp_dst(t, 0x8), isa::temp(t, isa::swiz_rep(2)), isa::temp(t, isa::swiz_rep(2)),
+             isa::temp(t, isa::swiz_rep(3))));
+    // distance = 1 / rsq(d^2), 0 at the centre
+    scalar(Opc::kRsq, isa::temp_dst(t, 0x8), false, isa::temp(t, isa::swiz_rep(3)), false);
+    scalar(Opc::kRcp, isa::temp_dst(t, 0x8), false, isa::temp(t, isa::swiz_rep(3)), false);
+    emit(alu(Opc::kMad, Type::kF32, isa::temp_dst(t, 0x1), isa::temp(t, isa::swiz_rep(0)), konst(kHalf), konst(0xbf800000u)));
+    emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(t, 0x1), isa::temp(t, isa::swiz_rep(0)), {},
+             negated(isa::temp(t, isa::swiz_rep(3))), Cond::kTrue, true));
+    Inst k;
+    k.op = Opc::kTexkill, k.cond = Cond::kLez, k.type = Type::kF32, k.src[0] = isa::temp(t, isa::swiz_rep(0));
+    emit(k);
+    _s.kills = true;
+    for (uint32_t o = 0; o < _m.outputs.size(); ++o)
+        if (_m.outputs[o].sem == sh::Sem::kColor) {
+            const Dst w{true, static_cast<uint8_t>(_out_base + o), 8, 0};
+            emit(alu(Opc::kMul, Type::kF32, w, isa::temp(_out_base + o), isa::temp(t, isa::swiz_rep(0)), {}));
+        }
 }
 
 // Below HALTI2 booleans are 0.0 / 1.0: they may only select, branch and kill, and move between temps. Checked on the

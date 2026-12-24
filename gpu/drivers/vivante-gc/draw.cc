@@ -73,10 +73,7 @@ constexpr uint32_t kMaxIdent = 1u << 24; // exact in float
 
 Variant* variant(ShaderObj& o, const S::Module& ir, const CgOptions& opt) {
     for (Variant* v : o.variants)
-        if (v->opt.clip_halfz == opt.clip_halfz && v->opt.swap_rb == opt.swap_rb && v->opt.uniform_inputs == opt.uniform_inputs &&
-            v->opt.front_ccw == opt.front_ccw && v->opt.two_side == opt.two_side && v->opt.psize_max == opt.psize_max &&
-            !__builtin_memcmp(v->opt.tex, opt.tex, sizeof(opt.tex)))
-            return v;
+        if (v->opt == opt) return v;
     Variant* v = gpu::make<Variant>();
     if (!v) return nullptr;
     v->opt = opt, v->why = cg_compile(g_lim, ir, v->sh, opt);
@@ -152,6 +149,7 @@ struct Plan {
     int32_t psize_reg = -1;             // VS output register of the point size, -1: PA_POINT_SIZE
     bool sprite = false, wide = false;
     float line_width = 1.0f, point_size = 1.0f;
+    bool tris = true, smooth = false; // triangles; smooth points
     uint8_t pos_reg = 0;
     int32_t color_out = -1; // FS output register of the colour, -1: none
     uint32_t prim = 0;
@@ -306,6 +304,11 @@ bool plan_varyings(FbDev* self, const P::State& st, const S::Module& vs_ir, cons
             p.var_flat[p.nvar] = in.interp == S::Interp::kFlat || (flat_color && in.sem == S::Sem::kColor);
             ++p.nvar;
         }
+    // The point coordinate of smooth points follows
+    if (p.fs->opt.point_smooth) {
+        if (p.nvar >= kMaxVaryings || p.nvar >= g_lim.varyings) return decline(self, "varyings", p.nvar + 1);
+        p.var_pcoord[p.nvar] = true, p.sprite = true, p.var_out[p.nvar] = p.pos_reg, p.var_flat[p.nvar] = false, ++p.nvar;
+    }
     for (uint32_t o = 0; o < fs_ir.outputs.size(); ++o)
         if (fs_ir.outputs[o].sem == S::Sem::kColor && fs_ir.outputs[o].index == 0)
             p.color_out = p.fs->sh.out_reg[o];
@@ -424,25 +427,18 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     const bool tris = p.prim >= r3::kPrimTriangles && p.prim <= r3::kPrimFan, points = p.prim == r3::kPrimPoints;
     if (tris && (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill))
         return decline(self, "polygon mode");
-    if (!tris) {
-        // Which face the PA gives points and lines is not known: no face input, two-sided colour or stencil
-        const P::Stencil &f = st.ds.front, &b = st.ds.back;
-        const bool same = f.func == b.func && f.fail == b.fail && f.zfail == b.zfail && f.zpass == b.zpass &&
-                          f.ref == b.ref && f.mask == b.mask && f.writemask == b.writemask;
-        if (reads(*st.fs_ir, S::Sem::kFrontFace) || ((st.rs.flags & abi::kPipeRsTwoSide) && reads(*st.fs_ir, S::Sem::kColor)))
-            return decline(self, "front face of points and lines");
-        if (st.ds.stencil && !same) return decline(self, "two-sided stencil of points and lines");
-        if (st.rs.flags & (points ? abi::kPipeRsPointSmooth : abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple))
-            return decline(self, "smooth or stippled points and lines");
-        if (points && (st.rs.flags & abi::kPipeRsPointSpriteLowerLeft) && reads(*st.fs_ir, S::Sem::kPointCoord))
-            return decline(self, "point coordinate from the bottom");
-    }
+    // Points and lines are front facing (the shaders' front face, the stencil state); smooth points cover by the
+    // shader. Smooth lines need coverage across the line and one pixel beyond its ends, which the PA does not give
+    if (!tris && !points && (st.rs.flags & abi::kPipeRsLineSmooth)) return decline(self, "smooth lines");
+    if (!tris && !points && (st.rs.flags & abi::kPipeRsLineStipple)) return decline(self, "stippled lines");
+    p.tris = tris, p.smooth = points && (st.rs.flags & abi::kPipeRsPointSmooth);
     // GL rounds aliased line widths; wide lines need WIDE_LINE without the blob's triangle emulation
     p.line_width = __builtin_rintf(st.rs.line_width) > 1.0f ? __builtin_rintf(st.rs.line_width) : 1.0f;
     p.line_width = p.line_width < kMaxPointSize ? p.line_width : kMaxPointSize;
     p.wide = d.id.has(Feat::kWideLine) && !d.id.has(Feat::kWidelineTriangleEmu);
     if (!tris && !points && p.line_width != 1.0f && !p.wide) return decline(self, "wide lines");
     p.point_size = st.rs.point_size < 1.0f ? 1.0f : st.rs.point_size < kMaxPointSize ? st.rs.point_size : kMaxPointSize;
+    if (p.smooth) p.point_size += 2.0f;
     if (dr.instances != 1 || dr.base_instance) return decline(self, "instancing");
     if (st.so.nbuf || st.count_prims || st.count_stats || st.count_samples || st.gfx_stores)
         return decline(self, "queries, stream output or stores");
@@ -480,9 +476,12 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     CgOptions vo, fo;
     vo.clip_halfz = !(st.rs.flags & abi::kPipeRsClipHalfZ), fo.swap_rb = p.has_color && p.color.swap_rb;
     vo.uniform_inputs = constant_inputs(st, *st.vs_ir);
-    fo.two_side = (st.rs.flags & abi::kPipeRsTwoSide) && reads(*st.fs_ir, S::Sem::kColor);
+    fo.two_side = p.tris && (st.rs.flags & abi::kPipeRsTwoSide) && reads(*st.fs_ir, S::Sem::kColor);
     if (p.prim == r3::kPrimPoints && (st.rs.flags & abi::kPipeRsProgPointSize)) vo.psize_max = kMaxPointSize;
-    fo.front_ccw = (fo.two_side || reads(*st.fs_ir, S::Sem::kFrontFace)) && (st.rs.flags & abi::kPipeRsFrontCcw);
+    if (p.smooth) vo.psize_add = 2.0f, fo.point_smooth = true;
+    fo.face_front = !p.tris && reads(*st.fs_ir, S::Sem::kFrontFace);
+    fo.pcoord_flip = p.prim == r3::kPrimPoints && (st.rs.flags & abi::kPipeRsPointSpriteLowerLeft) && reads(*st.fs_ir, S::Sem::kPointCoord);
+    fo.front_ccw = (fo.two_side || (p.tris && reads(*st.fs_ir, S::Sem::kFrontFace))) && (st.rs.flags & abi::kPipeRsFrontCcw);
     tex_fixes(d, st, *st.vs_ir, 0, vo), tex_fixes(d, st, *st.fs_ir, P::kStageFs, fo);
     p.vs = variant(*obj(st.vs), *st.vs_ir, vo);
     p.fs = p.vs ? variant(*obj(st.fs), *st.fs_ir, fo) : nullptr;
@@ -719,9 +718,10 @@ void emit_pe(Cmds& c, const Device& d, const P::State& st, const Plan& p) {
                    (super(z.s.tiling) ? 0x04000000u : 0u);
         }
         if (stencil) {
+            // points and lines take the front state on both
             const bool ccw_front = st.rs.flags & abi::kPipeRsFrontCcw;
-            const P::Stencil& f = ccw_front ? st.ds.back : st.ds.front;
-            const P::Stencil& b = ccw_front ? st.ds.front : st.ds.back;
+            const P::Stencil& f = ccw_front && p.tris ? st.ds.back : st.ds.front;
+            const P::Stencil& b = ccw_front || !p.tris ? st.ds.front : st.ds.back;
             sop = stencil_ops(f) | stencil_ops(b) << 16;
             scfg = 2u | uint32_t{f.ref} << 8 | uint32_t{f.mask} << 16 | uint32_t{f.writemask} << 24;
             ext = b.ref, ext2 = b.mask | uint32_t{b.writemask} << 8;

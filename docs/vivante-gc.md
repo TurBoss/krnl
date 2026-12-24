@@ -137,9 +137,14 @@ same plan. A draw:
   WIDELINE_TRIANGLE_EMU (then also PA_WIDE_LINE_WIDTH0/1, max_line_width 8192 as Mesa, else 1); the VS point size
   is one more VS output after the varyings with POINT_SIZE_ENABLE, clamped to [1, 8192] in the VS; the point
   coordinate is a varying with GL_VARYING_COMPONENT_USE POINTCOORD_X/Y and POINT_SPRITE_ENABLE. Culling and the
-  polygon offset are off for them. Declined: the front face or two-sided colour and different front and back
-  stencil state (which face the PA gives them is not known), smooth or stippled points and lines, the point
-  coordinate from the bottom, and a point coordinate in other primitives;
+  polygon offset are off for them. They are front facing as GL has them (which face the PA gives them is not
+  known): the shader's front face input is the constant true (CgOptions::face_front), colour inputs take the front
+  colours, both stencil faces the front state. Sprite coordinates from the bottom become 1 - t in the shader.
+  Smooth points (Mesa nir_lower_point_smooth): the PA or VS size grows by 2, a point coordinate varying follows the
+  others, and the shader multiplies alpha by the coverage sat(s / 2 - distance), the distance of the pixel from the
+  centre ((c - ½) S with S = 1 / dx(c.s)), killing uncovered pixels. Declined: smooth lines (coverage across the line
+  and one pixel beyond its ends, which the PA's lines do not give; Mesa's poly line smoothing counts MSAA samples),
+  stippled lines, and a point coordinate in other primitives;
 - the GL_VARYING_COMPONENT_USE words are at 0x3828, 0x382c, 0x3838 and 0x3854 (Mesa etnaviv_emit.c:234-238);
 - two-sided colour: the varyings of the back colours follow the others (the front colour where the VS writes none),
   and the FS prologue selects by the front face;
@@ -236,8 +241,8 @@ pipes, split supertiled), GC880 (tiled), GC3000 (single buffer), GC600 (no fast 
 pipe_draw on the 3D pipe model and through the shared software pipe (`gpu::sw::sw_pipe_draw`) into linear targets, and
 compares colour, depth and stencil. Scenes vary primitives, indices with restart, cull and winding, provoking vertex,
 clip range, depth range, polygon offset, scissor, depth functions and writes, two-sided stencil, two-sided colour, a
-front face input, all varyings of the core, points (sizes from the PA or the VS, sprites), lines, line strips and
-loops (widths with WIDE_LINE), blending, constant
+front face input (also on points and lines), all varyings of the core, points (sizes from the PA or the VS, sprites
+with t from the top or the bottom, smooth), lines, line strips and loops (widths with WIDE_LINE), blending, constant
 colour, component masks, logic ops, flat varyings, a uniform factor, the vertex format of the colour (float, half,
 8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and
 depth formats (none, D16, D24S8), the targets target BOs or images of levels of textures in the driver's layout

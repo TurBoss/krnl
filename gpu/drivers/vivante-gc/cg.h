@@ -53,6 +53,7 @@ struct Shader {
     uint32_t uniforms = 0;
     gpu::Vec<uint8_t> in_reg, out_reg; // temp of each Module input and output; kNoReg for uniform inputs
     bool kills = false;
+    uint8_t smooth_reg = kNoReg; // CgOptions::point_smooth
 
     uint32_t instructions() const { return static_cast<uint32_t>(code.size() / 4); }
 };
@@ -66,7 +67,14 @@ struct CgOptions {
     bool front_ccw = false;  // fragment shader: front faces are counter-clockwise
     bool two_side = false;   // fragment shader: colour inputs take varyings of the back colours on back faces
     float psize_max = 0.0f;  // vertex shader: point size clamped to [1, psize_max], 0: not
+    float psize_add = 0.0f;  // vertex shader: added to the point size after that
+    bool face_front = false; // fragment shader: the front face input is front (points and lines)
+    bool pcoord_flip = false; // fragment shader: the point coordinate's t from the bottom
+    // fragment shader: alpha times the coverage of a round point (Mesa nir_lower_point_smooth) by a point coordinate
+    // varying behind the others (Shader::smooth_reg), the points one pixel larger on each side; uncovered pixels killed
+    bool point_smooth = false;
     uint32_t tex[gpu::pipe::kMaxUnits] = {}; // per sampler unit of the module: kTex* below
+    bool operator==(const CgOptions&) const = default;
 };
 
 // What the shader does for the TE (Mesa etnaviv_nir_lower_texture.c: nir_lower_tex_shadow, swizzle_result): bits 0-11
