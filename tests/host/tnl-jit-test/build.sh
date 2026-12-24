@@ -6,6 +6,6 @@ cd "$(dirname "$0")/../../.." || exit 1
 mkdir -p objs/host/bin
 . scripts/host-rivr.sh
 rm -f objs/host/bin/tnl_jit_test
-exec clang++ -std=c++20 -O1 -g -Wall -Wextra -DGPU_HAVE_RIVR_JIT=1 -Iinclude -Iuser -Igpu -isystem rivr -isystem rivr/comp \
+exec clang++ -std=c++20 -O1 -g -Wall -Wextra -ffp-contract=off -DGPU_HAVE_RIVR_JIT=1 -Iinclude -Iuser -Igpu -isystem rivr -isystem rivr/comp \
     -fsanitize=undefined,bounds -fno-sanitize=function -fsanitize-trap=all \
     gpu/drivers/common/test/tnl_jit_test.cc -no-pie rivr/build/librivr.a -lpthread -lm -o objs/host/bin/tnl_jit_test

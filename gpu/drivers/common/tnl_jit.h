@@ -88,15 +88,14 @@ inline ProjKernel compile_proj(Program& p) {
     auto* oneF = add(f->newConst(0x3f800000u, IT_F32, bb));
     auto* epsF = add(f->newConst(0x1e3ce508u, IT_F32, bb)); // 1e-20f
     auto* vZero = op(::Op::VSplat, IT_VF32, zeroF);
-    const bool hasFma = (target->features & FT_FMA) != 0;
     ::Inst* insideMask = cW(0);
     for (unsigned i = 0; i < 4; ++i) {
-        ::Inst* acc = cols[3];
+        ::Inst* acc = nullptr;
         for (unsigned j = 0; j < 3; ++j) {
-            auto* sp = op(::Op::VSplat, IT_VF32, ldF(args[1], i * p.stride + 4 * j));
-            acc = hasFma ? op(::Op::FMA, IT_VF32, cols[j], sp, acc)
-                         : op(::Op::FAdd, IT_VF32, acc, op(::Op::FMul, IT_VF32, cols[j], sp));
+            auto* prod = op(::Op::FMul, IT_VF32, cols[j], op(::Op::VSplat, IT_VF32, ldF(args[1], i * p.stride + 4 * j)));
+            acc = acc ? op(::Op::FAdd, IT_VF32, acc, prod) : prod;
         }
+        acc = op(::Op::FAdd, IT_VF32, acc, cols[3]);
         auto* clipAddr = at(args[3], 16 * i);
         op(::Op::VStore, IT_VOID, clipAddr, acc, lanes)->size = 4;
         auto* wVal = ldF(clipAddr, 12);
@@ -110,8 +109,7 @@ inline ProjKernel compile_proj(Program& p) {
         auto* invW = op(::Op::FDiv, IT_F32, oneF, safeW);
         auto* vInvW = op(::Op::VSplat, IT_VF32, invW);
         auto* ndc = op(::Op::FMin, IT_VF32, op(::Op::FMax, IT_VF32, op(::Op::FMul, IT_VF32, acc, vInvW), vpLo), vpHi);
-        auto* win = hasFma ? op(::Op::FMA, IT_VF32, ndc, vpScale, vpBias)
-                           : op(::Op::FAdd, IT_VF32, op(::Op::FMul, IT_VF32, ndc, vpScale), vpBias);
+        auto* win = op(::Op::FAdd, IT_VF32, op(::Op::FMul, IT_VF32, ndc, vpScale), vpBias);
         auto* winAddr = at(args[4], 16 * i);
         op(::Op::VStore, IT_VOID, winAddr, win, lanes)->size = 4;
         op(::Op::Store, IT_VOID, at(winAddr, 12), op(::Op::FMax, IT_F32, invW, epsF))->size = 4;
@@ -119,6 +117,7 @@ inline ProjKernel compile_proj(Program& p) {
     add(f->newInst(::Op::Ret, IT_VOID, bb, IRFunc::zeroLoc, insideMask));
     CompileOptions opt;
     opt.optLevel = 2;
+    opt.contract = false; // the order and rounding of mul3() and window() in tnl.cc, built with -ffp-contract=off
     StrBuf err;
     if (!jitCompileIR(m, *target, opt, p.image, p.object, &err)) return nullptr;
     return reinterpret_cast<ProjKernel>(p.image.lookup(p.object, "tnl_mvp_proj4"));
@@ -163,21 +162,21 @@ inline Kernel compile(Program& p) {
         cols[i] = op(::Op::VLoad, IT_VF32, at(args[0], 16 * i), lanes);
         cols[i]->size = 4;
     }
-    const bool hasFma = (target->features & FT_FMA) != 0;
     for (unsigned i = 0; i < 4; ++i) {
-        ::Inst* acc = cols[3];
+        ::Inst* acc = nullptr;
         for (unsigned j = 0; j < 3; ++j) {
             auto* input = op(::Op::Load, IT_F32, at(args[1], i * p.stride + 4 * j));
             input->size = 4;
-            auto* sp = op(::Op::VSplat, IT_VF32, input);
-            acc = hasFma ? op(::Op::FMA, IT_VF32, cols[j], sp, acc)
-                         : op(::Op::FAdd, IT_VF32, acc, op(::Op::FMul, IT_VF32, cols[j], sp));
+            auto* prod = op(::Op::FMul, IT_VF32, cols[j], op(::Op::VSplat, IT_VF32, input));
+            acc = acc ? op(::Op::FAdd, IT_VF32, acc, prod) : prod;
         }
+        acc = op(::Op::FAdd, IT_VF32, acc, cols[3]);
         op(::Op::VStore, IT_VOID, at(args[2], 16 * i), acc, lanes)->size = 4;
     }
     add(f->newInst(::Op::Ret, IT_VOID, bb));
     CompileOptions opt;
     opt.optLevel = 2;
+    opt.contract = false; // the order and rounding of mul3() and window() in tnl.cc, built with -ffp-contract=off
     StrBuf err;
     if (!jitCompileIR(m, *target, opt, p.image, p.object, &err)) return nullptr;
     return reinterpret_cast<Kernel>(p.image.lookup(p.object, "tnl_mvp4"));
