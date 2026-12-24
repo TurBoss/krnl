@@ -19,6 +19,7 @@ Sb16::Sb16(Vm& vm, Dma& dma) : _dma(dma), _out(vm.ring()) {
 
 void Sb16::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
     run(now);
+    if (Mpu401::has(port)) return _mpu.io(port, in, v, now);
     if (port >= kAdLibBase) return _opl.io(port - kAdLibBase, in, v, now);
     const uint32_t reg = port - kBase;
     if (reg < kOplPorts) return _opl.io(reg, in, v, now);
@@ -64,6 +65,7 @@ void Sb16::mixer_defaults() {
     constexpr uint8_t kLevel = 24u << 3;
     for (const uint8_t reg : {kSbMixerMasterLeft, kSbMixerVoiceLeft, kSbMixerFmLeft}) _mixer[reg] = _mixer[reg + 1] = kLevel;
     _mixer[kSbMixerMaster] = _mixer[kSbMixerVoice] = _mixer[kSbMixerFm] = 0xCC;
+    _mixer[kSbMixerGainLeft] = _mixer[kSbMixerGainLeft + 1] = 0;
     set_gains();
 }
 
@@ -87,14 +89,19 @@ void Sb16::mixer_write(uint8_t v) {
 }
 
 // The levels at reset are the full volume of the host here: the card has an amplifier behind them.
+int32_t Sb16::gain(uint32_t source, uint32_t side) const {
+    constexpr int32_t kUnit = 65536, kNormal = 24, kGainSteps = 3; // of 2 dB
+    const int32_t master = _mixer[kSbMixerMasterLeft + side] >> 3, level = _mixer[source + side] >> 3, more = (_mixer[kSbMixerGainLeft + side] >> 6) * kGainSteps;
+    if (!master || !level) return 0;
+    int32_t v = kUnit;
+    for (int32_t steps = 2 * kNormal - master - level - more; steps > 0; --steps) v = v * 794 / 1000; // -2 dB
+    return v;
+}
+
 void Sb16::set_gains() {
-    constexpr int32_t kUnit = 65536, kNormal = 24;
-    for (uint32_t side = 0; side < 2; ++side) {
-        const int32_t master = _mixer[kSbMixerMasterLeft + side] >> 3, voice = _mixer[kSbMixerVoiceLeft + side] >> 3;
-        int32_t gain = kUnit;
-        for (int32_t steps = 2 * kNormal - master - voice; steps > 0; --steps) gain = gain * 794 / 1000; // -2 dB
-        _gain[side] = master && voice ? gain : 0;
-    }
+    uint8_t fm[2];
+    for (uint32_t side = 0; side < 2; ++side) _gain[side] = gain(kSbMixerVoiceLeft, side), fm[side] = static_cast<uint8_t>(gain(kSbMixerFmLeft, side) * 255 / 65536);
+    _opl.set_level(fm[0], fm[1], _now);
 }
 
 uint32_t Sb16::channel(bool wide) const {
@@ -107,7 +114,7 @@ uint32_t Sb16::channel(bool wide) const {
 
 void Sb16::reset() {
     _answers.consume(_answers.size());
-    _missing = 0, _transfer = {}, _interrupts = 0, _speaker = _right = false;
+    _missing = 0, _transfer = {}, _interrupts = 0, _speaker = _right = _midi_uart = false, _adpcm = {};
 }
 
 uint32_t Sb16::arguments(uint8_t c) const {
@@ -120,22 +127,23 @@ uint32_t Sb16::arguments(uint8_t c) const {
     case kSbWriteTest: return 1;
     case kSbPlay8:
     case kSbPlay8 + 1:
-    case 0x16: // ADPCM of 2 bits, and with a first sample
-    case 0x17:
+    case kSbPlayAdpcm2:
+    case kSbPlayAdpcm2 + 1:
     case kSbRecord8:
     case kSbPlayRate:
     case kSbRecordRate:
     case kSbBlockSize:
-    case 0x74: // of 4 and 2.6 bits
-    case 0x75:
-    case 0x76:
-    case 0x77:
+    case kSbPlayAdpcm4:
+    case kSbPlayAdpcm4 + 1:
+    case kSbPlayAdpcm3:
+    case kSbPlayAdpcm3 + 1:
     case kSbSilence: return 2;
     default: return 0;
     }
 }
 
 void Sb16::command(uint8_t v) {
+    if (_midi_uart) return _midi.put(v, _now);
     if (_missing) {
         _args[_arg_count++] = v;
         if (--_missing) return;
@@ -149,10 +157,14 @@ void Sb16::command(uint8_t v) {
 void Sb16::carry_out(uint64_t now) {
     static constexpr char kOwner[] = "COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.";
     const uint32_t size = (_args[0] | static_cast<uint32_t>(_args[1]) << 8) + 1u;
-    const auto play = [&](bool automatic, bool record, uint32_t units, uint32_t packed = 1) {
+    const auto play = [&](bool automatic, bool record, uint32_t units) {
         // A Sound Blaster 16 has no such switch, but programs that set it send both sides.
-        const bool stereo = packed == 1 && (_mixer[kSbMixerOutput] & kSbProStereo);
-        begin({.record = record, .automatic = automatic, .stereo = stereo, .packed = packed}, units, stereo ? _sample_rate / 2u : _sample_rate);
+        const bool stereo = _mixer[kSbMixerOutput] & kSbProStereo;
+        begin({.record = record, .automatic = automatic, .stereo = stereo}, units, stereo ? _sample_rate / 2u : _sample_rate);
+    };
+    const auto unpack = [&](uint32_t packed, bool automatic) { // by commands that have the reference byte in bit 0
+        _adpcm.start(packed, _command & 1u);
+        begin({.automatic = automatic, .packed = packed}, automatic ? _block : size, _sample_rate);
     };
     if (_command >= kSbDma16 && _command < kSbPause8) {
         const uint32_t units = (_args[1] | static_cast<uint32_t>(_args[2]) << 8) + 1u;
@@ -177,15 +189,20 @@ void Sb16::carry_out(uint64_t now) {
     case kSbRecord8Auto:
     case kSbRecord8FastAuto: play(true, true, _block); break;
     case kSbRecord8Fast: play(false, true, _block); break;
-    case 0x16:
-    case 0x17: play(false, false, size, 4); break;
-    case 0x1F: play(true, false, _block, 4); break;
-    case 0x74:
-    case 0x75: play(false, false, size, 2); break;
-    case 0x7D: play(true, false, _block, 2); break;
-    case 0x76:
-    case 0x77: play(false, false, size, 3); break;
-    case 0x7F: play(true, false, _block, 3); break;
+    case kSbPlayAdpcm2:
+    case kSbPlayAdpcm2 + 1: unpack(4, false); break;
+    case kSbPlayAdpcm2Auto: unpack(4, true); break;
+    case kSbPlayAdpcm3:
+    case kSbPlayAdpcm3 + 1: unpack(3, false); break;
+    case kSbPlayAdpcm3Auto: unpack(3, true); break;
+    case kSbPlayAdpcm4:
+    case kSbPlayAdpcm4 + 1: unpack(2, false); break;
+    case kSbPlayAdpcm4Auto: unpack(2, true); break;
+    case kSbMidiUart:
+    case kSbMidiUart + 1:
+    case kSbMidiUart + 2:
+    case kSbMidiUart + 3: _midi_uart = true; break;
+    case kSbMidiOut: _midi.put(_args[0], now); break;
     case kSbTimeConstant: _sample_rate = 1'000'000u / (256u - _args[0]), _by_constant = true; break;
     case kSbPlayRate:
     case kSbRecordRate: {
@@ -222,7 +239,7 @@ void Sb16::carry_out(uint64_t now) {
     case kSbInterrupt8: _interrupts |= kSbIrq8; break;
     case kSbInterrupt16: _interrupts |= kSbIrq16; break;
     case 0xF8: answer(0); break;
-    default: break; // MIDI, and what the card does not have
+    default: break; // MIDI input, and what the card does not have
     }
 }
 
@@ -238,6 +255,7 @@ void Sb16::begin(const Transfer& t, uint32_t units, uint32_t rate) {
     if (rate < abi::kPcmMinRate) rate = abi::kPcmMinRate;
     _transfer = t;
     _transfer.on = true, _transfer.paused = false;
+    if (t.packed < 2u) _adpcm = {};
     _transfer.block = _transfer.left = units;
     activate(rate);
 }
@@ -251,9 +269,22 @@ void Sb16::end_block() {
 void Sb16::frame(int32_t* sides) {
     Transfer& t = _transfer;
     const uint32_t dma = channel(t.wide);
+    if (t.packed > 1u) {
+        uint8_t byte = 0;
+        if (_adpcm.empty()) {
+            if (_dma.read(dma, &byte, 1) != 1) return;
+            _adpcm.put(byte);
+            if (--t.left == 0) end_block();
+        }
+        sides[0] = sides[1] = (_adpcm.next() - 128) * 256;
+        return;
+    }
     for (uint32_t i = t.stereo && _right; i < t.samples(); ++i) {
+        if (!t.on) {
+            _right = t.block > 1; // a single byte is what programs send first to begin with the left side
+            return;
+        }
         _right = i == 1;
-        if (!t.on) return;
         uint16_t raw = 0;
         if (t.packed) {
             uint8_t bytes[2] = {};
@@ -264,7 +295,7 @@ void Sb16::frame(int32_t* sides) {
             raw = static_cast<uint16_t>(bytes[0] | bytes[1] << 8);
         }
         if (--t.left == 0) end_block();
-        if (t.record || t.packed != 1) {
+        if (t.record || !t.packed) {
             sides[0] = sides[1] = 0;
             continue;
         }
@@ -277,9 +308,8 @@ void Sb16::frame(int32_t* sides) {
 
 void Sb16::make(int16_t* to, uint32_t frames) {
     for (uint32_t i = 0; i < frames; ++i) {
-        // A byte of ADPCM has several samples.
-        const bool plays = _transfer.on && !_transfer.paused;
-        if (plays && (_transfer.packed < 2u || i % _transfer.packed == 0)) frame(_level);
+        const bool plays = (_transfer.on || !_adpcm.empty()) && !_transfer.paused;
+        if (plays) frame(_level);
         for (uint32_t side = 0; side < 2; ++side) {
             if (!plays) _level[side] -= _level[side] / 1024; // to silence, without a click
             *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[side]) * _gain[side] >> 16);
@@ -290,7 +320,7 @@ void Sb16::make(int16_t* to, uint32_t frames) {
 void Sb16::run(uint64_t now) {
     constexpr uint64_t kLongest = kNsPerSecond / 10, kPause = kNsPerSecond / 2;
     _now = now;
-    _opl.run(now);
+    _opl.run(now), _midi.run(now);
     if (!_active || now <= _time) return;
     if (now - _time > kLongest) _time = now - kLongest; // the guest was stopped
     int16_t samples[256 * 2];
@@ -313,7 +343,9 @@ uint64_t Sb16::due() const {
         const uint64_t frames = uint64_t{_transfer.left} * (_transfer.packed ? _transfer.packed : 1u) / _transfer.samples() + 1u, end = _time + frames * kNsPerSecond / _rate;
         if (end < at) at = end;
     }
-    return at < _opl.due() ? at : _opl.due();
+    for (const uint64_t due : {_opl.due(), _midi.due()})
+        if (due < at) at = due;
+    return at;
 }
 
 } // namespace vrtl

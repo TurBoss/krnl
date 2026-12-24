@@ -7,7 +7,9 @@
 #include "common/byte_queue.h"
 #include "dma.h"
 #include "hw/sb16.h"
+#include "midi.h"
 #include "opl.h"
+#include "sb_adpcm.h"
 #include "sound_out.h"
 
 namespace vrtl {
@@ -15,12 +17,12 @@ namespace vrtl {
 class Sb16 {
 public:
     static constexpr uint16_t kBase = 0x220;
-    static constexpr char kBlaster[] = "BLASTER=A220 I5 D1 H5 T6"; // for DOS programs
+    static constexpr char kBlaster[] = "BLASTER=A220 I5 D1 H5 P330 T6"; // for DOS programs
 
     Sb16(Vm& vm, Dma& dma);
     static bool available() { return SoundOut::available() || Opl::available(); } // the host has something to play it
 
-    static bool has(uint16_t port) { return (port >= kBase && port < kBase + hw::kSbPorts) || (port >= hw::kAdLibBase && port < hw::kAdLibBase + hw::kOplPorts); }
+    static bool has(uint16_t port) { return (port >= kBase && port < kBase + hw::kSbPorts) || (port >= hw::kAdLibBase && port < hw::kAdLibBase + hw::kOplPorts) || Mpu401::has(port); }
     void io(uint16_t port, bool in, uint8_t& v, uint64_t now);
 
     // Plays until now. The next call is due when a block ends.
@@ -32,7 +34,7 @@ public:
 private:
     struct Transfer {
         bool on = false, paused = false, record = false, automatic = false, wide = false, is_signed = false, stereo = false;
-        uint32_t packed = 1;           // samples in a byte, of ADPCM, which is not decoded
+        uint32_t packed = 1;           // samples in a byte, more than one of ADPCM; 0: silence without data
         uint32_t block = 0, left = 0;  // units of the DMA channel
         uint32_t samples() const { return stereo ? 2 : 1; }
     };
@@ -51,10 +53,14 @@ private:
     void mixer_write(uint8_t v);
     void mixer_defaults();
     void set_gains();
+    int32_t gain(uint32_t source, uint32_t side) const; // source: the register of its left side
 
     Dma& _dma;
     SoundOut _out;
     Opl _opl;
+    MidiOut _midi;
+    Mpu401 _mpu{_midi};
+    SbAdpcm _adpcm;
     uint64_t _now = 0, _time = 0, _last_sound = 0; // _time: played until then
     bool _active = false;
     uint32_t _rate = 0; // of the output
@@ -62,7 +68,7 @@ private:
     usr::ByteQueue _answers;
     uint8_t _last_answer = 0, _command = 0, _args[4] = {}, _test = 0;
     uint32_t _missing = 0, _arg_count = 0;
-    bool _resetting = false, _speaker = false;
+    bool _resetting = false, _speaker = false, _midi_uart = false;
     uint32_t _sample_rate = 11025;
     bool _by_constant = false; // set by a time constant, for all channels together
     uint32_t _block = 1;

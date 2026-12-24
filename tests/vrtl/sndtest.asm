@@ -1,4 +1,4 @@
-; Test of vrtl's Sound Blaster 16: plays three tones, the exit status is the step that failed or 0.
+; Test of vrtl's Sound Blaster 16: plays some tones, the exit status is the step that failed or 0.
 ; Copyright (C) 2026 René Rebe <rene@exactco.de>
 ; SPDX-License-Identifier: GPL-2.0-only
 ; nasm -f bin -o SNDTEST.COM sndtest.asm
@@ -116,23 +116,7 @@ start:
         lea ax, [di - BUFFER]
         cmp ax, [buffer_at]
         jne .fill8
-        mov al, 5
-        out 0x0A, al
-        out 0x0C, al
-        mov al, 0x59
-        out 0x0B, al
-        mov eax, [physical]
-        out 0x02, al
-        mov al, ah
-        out 0x02, al
-        shr eax, 16
-        out 0x83, al
-        mov al, (BUFFER - 1) & 0xFF
-        out 0x03, al
-        mov al, (BUFFER - 1) >> 8
-        out 0x03, al
-        mov al, 1
-        out 0x0A, al
+        call dma8
         mov word [interrupts], 0
         call now
         mov [since], ax
@@ -224,6 +208,101 @@ start:
         call opl
         mov cx, 6
         call ticks
+
+        step 9 ; ADPCM of 4 bits: a triangle of 347 Hz, 4096 bytes with 8191 samples in 0.74 s
+        mov di, [buffer_at]
+        mov al, 0x60
+        stosb
+        mov dx, BUFFER / 16
+.fill4: mov al, 0x44
+        mov cx, 8
+        rep stosb
+        mov al, 0xCC
+        mov cx, 8
+        rep stosb
+        dec dx
+        jnz .fill4
+        call dma8
+        mov word [interrupts], 0
+        dsp 0x40
+        dsp 256 - 1000000 / 11025
+        dsp 0x75
+        dsp (BUFFER - 1) & 0xFF
+        dsp (BUFFER - 1) >> 8
+        mov cx, 20
+        call wait_block
+        mov cx, 4
+        call ticks
+
+        step 10 ; stereo of the Sound Blaster Pro: 174 Hz on the left, by two blocks with an odd number of samples in 0.74 s
+        mov di, [buffer_at]
+        xor bx, bx
+.fills: push bx
+        shr bx, 1
+        mov al, [sine_fine + bx]
+        pop bx
+        add al, 0x80
+        mov ah, 0x80
+        stosw
+        inc bx
+        and bx, 63
+        lea ax, [di - BUFFER]
+        cmp ax, [buffer_at]
+        jne .fills
+        mov ax, 0x020E
+        call mixer
+        mov word [interrupts], 0
+        call dma8 ; a single byte begins it
+        dsp 0x14
+        dsp 0
+        dsp 0
+        mov cx, 4
+        call wait_block
+        dsp 0x40
+        dsp 256 - 1000000 / 22050
+        call dma8
+        mov si, 2
+.odd:   dsp 0x14
+        dsp 8192 & 0xFF
+        dsp 8192 >> 8
+        mov cx, 12
+        call wait_block
+        dec si
+        jnz .odd
+        mov ax, 0x000E
+        call mixer
+        mov cx, 6
+        call ticks
+
+        step 11 ; MIDI by the MPU-401: an organ of 2093 Hz for 1 s
+        mov al, 0xFF
+        call mpu_command
+        mov al, 0x3F
+        call mpu_command
+        mov si, organ
+        mov cx, organ_end - organ
+        call midi
+        mov cx, 18
+        call ticks
+        mov si, organ_off
+        mov cx, 3
+        call midi
+        mov cx, 6
+        call ticks
+
+        step 12 ; the FM chip at half its volume: 880 Hz for 1 s
+        mov ax, 21 << 11 | 0x34
+        call mixer
+        mov ax, 21 << 11 | 0x35
+        call mixer
+        mov bx, 0x36B0
+        call opl
+        mov cx, 18
+        call ticks
+        mov bx, 0x16B0
+        call opl
+        mov cx, 6
+        call ticks
         mov byte [current], 0
 fail:
         mov dx, SB + 6 ; stop
@@ -234,6 +313,65 @@ fail:
         mov ah, 0x4C
         mov al, [current]
         int 0x21
+
+wait_block: ; up to cx ticks
+        cmp word [interrupts], 0
+        jne .ended
+        call one_tick
+        loop wait_block
+        jmp fail
+.ended: mov word [interrupts], 0
+        ret
+
+dma8:   ; the buffer to channel 1, again and again
+        mov al, 5
+        out 0x0A, al
+        out 0x0C, al
+        mov al, 0x59
+        out 0x0B, al
+        mov eax, [physical]
+        out 0x02, al
+        mov al, ah
+        out 0x02, al
+        shr eax, 16
+        out 0x83, al
+        mov al, (BUFFER - 1) & 0xFF
+        out 0x03, al
+        mov al, (BUFFER - 1) >> 8
+        out 0x03, al
+        mov al, 1
+        out 0x0A, al
+        ret
+
+mixer:  ; ah to register al
+        mov dx, SB + 4
+        out dx, al
+        inc dx
+        mov al, ah
+        out dx, al
+        ret
+
+mpu_command: ; al, which it acknowledges
+        mov dx, 0x331
+        out dx, al
+        in al, dx
+        test al, 0x80
+        jnz fail
+        dec dx
+        in al, dx
+        cmp al, 0xFE
+        jne fail
+        ret
+
+midi:   ; cx bytes at si
+        mov dx, 0x331
+.busy:  in al, dx
+        test al, 0x40
+        jnz .busy
+        dec dx
+        outsb
+        loop midi
+        ret
 
 handler:
         push ax
@@ -315,6 +453,9 @@ patch   db 0x20, 0x21, 0x40, 0x3F, 0x60, 0xF0, 0x80, 0x0F ; a quiet modulator, t
         db 0x23, 0x21, 0x43, 0x00, 0x63, 0xF0, 0x83, 0x0F
         db 0xC0, 0x30, 0xA0, 0x44, 0xB0, 0x32
 patch_end:
+organ   db 0xC0, 16, 0x90, 96, 127
+organ_end:
+organ_off db 0x80, 96, 0
 interrupts dw 0
 since   dw 0
 physical dd 0

@@ -27,7 +27,8 @@ CARDS = {"hda": (["-device", "intel-hda", "-device", "hda-output,audiodev=a"], 1
 # name: rate, channels, frequency, seconds
 TONES = {"low": (48000, 2, 500, 4), "mid": (48000, 2, 1300, 4), "odd": (22050, 1, 2900, 3)}
 LOUD = 0.2
-DOS_TONES = {694: 1.86, 1378: 0.6, 440: 1.0}  # of tests/vrtl/sndtest.asm: Hz (the first by a time constant), seconds
+# Of tests/vrtl/sndtest.asm: Hz (as the time constants give them), seconds, level on the left side
+DOS_TONES = {694: (1.86, 0.5), 1378: (0.6, 0.5), 440: (1.0, 0.125), 347: (0.74, 0.2), 174: (0.74, 0.5), 2093: (1.0, 0.077), 880: (1.0, 0.0625)}
 
 
 def make_tone(path, rate, channels, hz, seconds):
@@ -152,13 +153,13 @@ def test_dos(_name):
         finally:
             g.vm.terminate()
             g.vm.wait()
-        for hz, seconds in DOS_TONES.items():
+        for hz, (seconds, level) in DOS_TONES.items():
             levels = loudest(record, hz)
             most = max(levels, default=0)
             heard = sum(v > most * 0.85 for v in levels) / 10
-            ok = most > 0.1 and abs(heard - seconds) <= 0.25
+            ok = abs(most / level - 1) < 0.2 and abs(heard - seconds) <= 0.25
             g.passed, g.failed = g.passed + ok, g.failed + (not ok)
-            report.append(f"{'dos:' if ok else 'FAIL dos:'} {hz} Hz heard {heard} s of {seconds} at {most:.2f}")
+            report.append(f"{'dos:' if ok else 'FAIL dos:'} {hz} Hz heard {heard} s of {seconds} at {most:.3f} of {level}")
         report.append(f"test-snd dos: {g.passed} passed, {g.failed} failed")
         return report, g.failed
 

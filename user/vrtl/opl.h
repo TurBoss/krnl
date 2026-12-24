@@ -19,6 +19,7 @@ public:
     static bool available();
 
     void io(uint32_t reg, bool in, uint8_t& v, uint64_t now); // reg: 0 to hw::kOplPorts - 1
+    void set_level(uint8_t left, uint8_t right, uint64_t now); // 255: full
     void run(uint64_t now) {
         if (now >= _due) flush();
     }
@@ -33,13 +34,15 @@ private:
     };
     uint8_t status(uint64_t now) const;
     void timer_control(uint8_t v, uint64_t now);
+    void send(const abi::OplWrite& w, uint64_t now);
     void flush();
 
     static constexpr size_t kMost = 512; // writes
     static constexpr uint64_t kCollectNs = 5'000'000;
     int _fd = -1;
     bool _failed = false;
-    uint8_t _bank = 0, _reg = 0;
+    uint8_t _bank = 0, _reg = 0, _level[2] = {255, 255};
+    bool _new_level = false; // has not been sent
     Timer _timers[2];
     usr::Vec<abi::OplWrite> _writes;
     uint64_t _due = kNever;

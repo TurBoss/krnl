@@ -17,15 +17,22 @@ inline constexpr uint8_t kSbDspReady = 0xAA, kSbDspBusy = 0x80;
 enum SbCommand : uint8_t {
     kSbDirectOut = 0x10,
     kSbPlay8 = 0x14,       // one block
+    kSbPlayAdpcm2 = 0x16,  // 2 bits for each sample; + 1: with a reference byte
     kSbPlay8Auto = 0x1C,   // the block again and again
+    kSbPlayAdpcm2Auto = 0x1F, // the automatic ones begin with a reference byte
     kSbDirectIn = 0x20,
     kSbRecord8 = 0x24,
     kSbRecord8Auto = 0x2C,
+    kSbMidiUart = 0x34, // to 0x37: what is written then is MIDI, until a reset
     kSbMidiOut = 0x38,
     kSbTimeConstant = 0x40, // 256 - 1000000 / rate
     kSbPlayRate = 0x41,     // high byte first
     kSbRecordRate = 0x42,
     kSbBlockSize = 0x48,
+    kSbPlayAdpcm4 = 0x74,
+    kSbPlayAdpcm3 = 0x76, // 3, 3 and 2 bits
+    kSbPlayAdpcm4Auto = 0x7D,
+    kSbPlayAdpcm3Auto = 0x7F,
     kSbSilence = 0x80,
     kSbPlay8FastAuto = 0x90,
     kSbPlay8Fast = 0x91,
@@ -62,6 +69,7 @@ enum SbMixer : uint8_t {
     kSbMixerMasterLeft = 0x30, // the right side follows; 5 bits from bit 3 on, 2 dB each
     kSbMixerVoiceLeft = 0x32,
     kSbMixerFmLeft = 0x34,
+    kSbMixerGainLeft = 0x41,   // the right side follows; of the output, 2 bits from bit 6 on, 6 dB each
     kSbMixerIrq = 0x80,        // bit 0: 2, 1: 5, 2: 7, 3: 10
     kSbMixerDma = 0x81,        // a bit for each channel
     kSbMixerIrqStatus = 0x82,  // bit 0: 8-bit, 1: 16-bit, 2: MPU-401

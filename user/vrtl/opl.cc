@@ -53,9 +53,22 @@ void Opl::io(uint32_t port, bool in, uint8_t& v, uint64_t now) {
         else _timers[_reg - kOplTimer1].value = v;
         return;
     }
+    if (_new_level) send({abi::kOplLevel, _level[0], _level[1], 0, 0}, now), _new_level = false;
+    send({_bank, _reg, v, 0, 0}, now);
+}
+
+void Opl::set_level(uint8_t left, uint8_t right, uint64_t now) {
+    if (left == _level[0] && right == _level[1]) return;
+    _level[0] = left, _level[1] = right;
+    if (_fd < 0 && _writes.empty()) _new_level = true; // nobody has used the chip yet
+    else send({abi::kOplLevel, left, right, 0, 0}, now);
+}
+
+void Opl::send(const abi::OplWrite& w, uint64_t now) {
     if (_failed) return;
     if (_writes.empty()) _due = now + kCollectNs;
-    (void)_writes.push({_bank, _reg, v, 0, static_cast<uint32_t>(now / 1000u)});
+    (void)_writes.push(w);
+    _writes.back().at_us = static_cast<uint32_t>(now / 1000u);
     if (_writes.size() >= kMost) flush();
 }
 

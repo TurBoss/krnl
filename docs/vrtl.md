@@ -190,12 +190,16 @@ INT 13h. A function that is missing is reported.
 
 With `--sound auto`, the default, a guest has a sound card if the host has one ([sound.md](sound.md)); `none` leaves it out.
 
-- **DOS programs** have a Sound Blaster 16 (`sb16.cc`, `BLASTER=A220 I5 D1 H5 T6`) with DSP 4.05: 8 and 16 bits, mono and
-  stereo (also by the switch of the Sound Blaster Pro), by single and auto-init DMA of the two 8237A (`dma.cc`), and direct
-  output. The program's thread moves the samples by the clock, and 0.5 % faster or slower when the host's card drifts away
-  from it. ADPCM takes its time but is silent, as is recording; MIDI and the volume of the FM part in the mixer are missing.
+- **DOS programs** have a Sound Blaster 16 (`sb16.cc`, `BLASTER=A220 I5 D1 H5 P330 T6`) with DSP 4.05: 8 and 16 bits, mono
+  and stereo (also by the switch of the Sound Blaster Pro), by single and auto-init DMA of the two 8237A (`dma.cc`), direct
+  output, and ADPCM of 2, 2.6 and 4 bits (`sb_adpcm.h`). The program's thread moves the samples by the clock, and 0.5 %
+  faster or slower when the host's card drifts away from it. The mixer has the volumes of the samples and the FM part, and
+  the output gain; its levels at reset are the full volume of the host. Recording gives silence.
 - **FM** (`opl.cc`): writes to the OPL3 at 388h and 220h go to `/dev/snd/opl3` of the host with their times. `vrtl` has the
-  timers and the status only: the sound comes from a real chip or from the synthesizer of `snd-srv`.
+  timers and the status only: the sound comes from a real chip, whose volume the mixer does not change, or from the
+  synthesizer of `snd-srv`.
+- **MIDI** (`midi.cc`): the MPU-401 at 330h in UART mode and the MIDI commands of the DSP go to `/dev/snd/midi`. Nothing comes
+  in from there.
 - **Kernels** have a VirtIO sound card (`virtio_snd.cc`) with 4 output streams, each a stream of the host. A buffer returns
   to the guest when the host has played it.
 
