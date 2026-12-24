@@ -119,11 +119,12 @@ void test_pll() {
     check(!bad && worst <= 100, "PLL: %u clocks without settings, largest error %u/10000", bad, worst);
 }
 
-std::vector<uint8_t> edid_1024x768() {
+// 1024x768 at 65 MHz: the low bytes of horizontal blanking (plus 256), front porch and sync
+std::vector<uint8_t> edid_1024x768(uint8_t hbl = 64, uint8_t hfp = 24, uint8_t hs = 136) {
     std::vector<uint8_t> e(128);
     const uint8_t head[] = {0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x38, 0xa3, 0x01, 0x00, 0, 0, 0, 0, 1, 20, 1, 3, 0x0e, 30, 23, 0x78, 0x0a};
     memcpy(e.data(), head, sizeof(head));
-    const uint8_t dtd[18] = {0x64, 0x19, 0x00, 0x40, 0x41, 0x00, 0x26, 0x30, 0x18, 0x88, 0x36, 0x00, 0x2c, 0x01, 0x11, 0x00, 0x00, 0x18};
+    const uint8_t dtd[18] = {0x64, 0x19, 0x00, hbl, 0x41, 0x00, 0x26, 0x30, hfp, hs, 0x36, 0x00, 0x2c, 0x01, 0x11, 0x00, 0x00, 0x18};
     memcpy(&e[54], dtd, sizeof(dtd));
     for (int i = 72; i < 126; i += 18) e[i + 3] = 0x10; // empty descriptors
     uint8_t sum = 0;
@@ -292,6 +293,29 @@ void test_t2r_dac() {
     check(fb::dac_detect(&g_i128), "SilverHammer without a probe");
 }
 
+// Blanking, front porch and sync of no whole transfers: truncated as the X driver does (i128init.c:413-416); before
+// 479dac2d1 such modes were refused at the pixel sizes they do not divide
+void test_odd_blanking(bool t2r) {
+    if (t2r) open_t2r(false);
+    else open_card();
+    g_where = t2r ? "Revolution 3D SGRAM" : "Revolution IV";
+    g_ddc = emu::DdcSlave{}, g_ddc.edid = edid_1024x768(66, 20, 130); // 322, 20, 130 pixels
+    fb::FbDev& b = g_i128.base;
+    check(fb::i128_display_init(&g_i128), "%s: init, odd blanking", g_where.c_str());
+    std::string row;
+    for (const uint32_t depth : {8u, 16u, 32u}) {
+        const uint32_t cpp = depth / 8, iclock = (t2r ? 32 : 64) / depth;
+        auto G = [](uint32_t r) { return g_emu.G(r); };
+        check(fb::i128_hw_set_mode(&b, 1024, 768, depth) && G(fb::kCrtHac) == 1024 / iclock && G(fb::kCrtHbl) == 322 / iclock &&
+                  G(fb::kCrtHfp) == 20 / iclock && G(fb::kCrtHs) == 130 / iclock && b.pitch == 1024 * cpp,
+              "%s %u: blanking 322, front porch 20, sync 130 in %u pixel transfers", g_where.c_str(), depth, iclock);
+        char t[64];
+        snprintf(t, sizeof(t), " %u bpp %u/%u/%u/%u", depth, G(fb::kCrtHac), G(fb::kCrtHbl), G(fb::kCrtHfp), G(fb::kCrtHs));
+        row += t;
+    }
+    printf("%-20s blanking 322/20/130, transfers active/blanking/porch/sync:%s\n", g_where.c_str(), row.c_str());
+}
+
 // Mode setting with the IBM RGB526 as xf86-video-i128 programs it for SGRAM and WRAM boards
 void test_t2r_display(bool wram) {
     open_t2r(wram);
@@ -364,7 +388,7 @@ void test_overlap(uint32_t rounds, const char* where) {
 }
 
 void test_t2r(uint32_t rounds) {
-    test_pll_ibm526(), test_t2r_memory(), test_t2r_dac(), test_t2r_display(false), test_t2r_display(true);
+    test_pll_ibm526(), test_t2r_memory(), test_t2r_dac(), test_t2r_display(false), test_t2r_display(true), test_odd_blanking(true);
     open_t2r(false), test_overlap(rounds, "T2R overlapping copies");
     for (const bool wram : {false, true}) {
         open_t2r(wram);
@@ -568,7 +592,7 @@ int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
-    test_pll(), test_display(), test_notes(), test_list_end();
+    test_pll(), test_display(), test_odd_blanking(false), test_notes(), test_list_end();
     open_card();
     test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
     if (!getenv("FIXED_SCENE")) test_t2r(rounds), test_i128(rounds);
