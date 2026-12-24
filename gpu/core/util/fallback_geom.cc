@@ -426,19 +426,37 @@ void Ctx::line_out(uint32_t a, uint32_t b) {
     };
     auto bit = [&](uint32_t i) { return pattern >> ((counter + i) / factor & 15u) & 1u; };
     if (!smooth) {
-        // one pattern bit per fragment, dashes cut at the pixel borders between fragments
-        const uint32_t c = fm::fabs(dx) < fm::fabs(dy) ? 5u : 4u;
-        const float a0 = f(sv(a)[c]), b0 = f(sv(b)[c]);
+        // one pattern bit per fragment, dashes cut at the pixel borders between fragments; with the rasterizer's grid
+        // the fragments of the line on it, cut where the line crosses the grid
+        const float fs = static_cast<float>(p.subpixels);
+        auto grid = [&](float w) { return p.subpixels ? static_cast<float>(fm::iround(w * fs)) / fs : w; };
+        const float gx = grid(f(sv(b)[4])) - grid(f(sv(a)[4])), gy = grid(f(sv(b)[5])) - grid(f(sv(a)[5]));
+        const uint32_t c = fm::fabs(gx) < fm::fabs(gy) ? 5u : 4u, o = 9u - c;
+        const float a0 = grid(f(sv(a)[c])), b0 = grid(f(sv(b)[c])), a1 = grid(f(sv(a)[o])), b1 = grid(f(sv(b)[o]));
         const gr::LineSpan sp = gr::line_span(a0, b0);
-        auto border = [&](uint32_t i) {
+        // a dash end at window parameter t, on the line between the ends on the grid at major coordinate m
+        auto at = [&](float t, float m) -> uint32_t {
+            const uint32_t v = screen_lerp(a, b, t);
+            if (v != kNone) {
+                uint32_t* r = sv(v);
+                r[c] = u(m), r[o] = u(a1 + (b1 - a1) * t);
+                to_clip(r, 3);
+            }
+            return v;
+        };
+        auto border = [&](uint32_t i) -> uint32_t {
             const int32_t k = sp.first + static_cast<int32_t>(i) * sp.step;
-            return (static_cast<float>(sp.step > 0 ? k : k + 1) - a0) / (b0 - a0);
+            const float m = gr::grid_cut(static_cast<float>(sp.step > 0 ? k : k + 1), a0, b0, a1, b1, p.subpixels), t = (m - a0) / (b0 - a0);
+            if (!(t > 0.0f) || !(t < 1.0f)) return t > 0.0f ? b : a;
+            return p.subpixels ? at(t, m) : screen_lerp(a, b, t);
         };
         for (uint32_t i = 0; i < sp.count; ++i) {
             if (!bit(i)) continue;
             uint32_t e = i;
             while (e + 1u < sp.count && bit(e + 1u)) ++e;
-            dash(i ? border(i) : 0.0f, e + 1u < sp.count ? border(e + 1u) : 1.0f);
+            const uint32_t s0 = i ? border(i) : p.subpixels ? at(0.0f, a0) : a;
+            const uint32_t s1 = e + 1u < sp.count ? border(e + 1u) : p.subpixels ? at(1.0f, b0) : b;
+            if (s0 != kNone && s1 != kNone) emit_line(s0, s1);
             i = e;
         }
         counter += sp.count;

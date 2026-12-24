@@ -1427,9 +1427,49 @@ static void test_clip_paths() {
     CHECKM(bad == 0 && clipped > 100, "%d pixels differ, %d draws clipped", bad, clipped);
 }
 
+// geom_rules::grid_cut: the dash ends of every border of lines of all slopes and both directions on a grid of 4, 12 and
+// 16 lie strictly between the two pixel centres around the border, on the grid, no farther from the grid than the
+// border itself; the major axis pixels (line_span) of the pieces before and after the cut are those of the line
+static void test_grid_cut() {
+    std::mt19937 rng(91);
+    auto uni = [&](float lo, float hi) { return std::uniform_real_distribution<float>(lo, hi)(rng); };
+    namespace gr = geom_rules;
+    int bad = 0, cuts = 0, moved = 0;
+    for (int t = 0; t < 20000; ++t) {
+        const uint32_t sub = t % 3 == 0 ? 4u : t % 3 == 1 ? 12u : 16u;
+        // slopes |minor / major| <= 1: steep lines are the same with the axes swapped; exact 0, 1/2 and 1 too
+        const float a0 = uni(-50, 300), len = uni(0.1f, 120) * (t & 1 ? 1.0f : -1.0f), a1 = uni(-50, 300);
+        const float s = t % 7 == 0 ? 0.5f * float(t % 3) * (t & 2 ? 1.0f : -1.0f) : uni(-1, 1);
+        const float b0 = a0 + len, b1 = a1 + len * s;
+        const gr::LineSpan sp = gr::line_span(a0, b0);
+        for (uint32_t i = 1; i < sp.count; ++i) {
+            const int32_t k = sp.first + static_cast<int32_t>(i) * sp.step;
+            const float border = static_cast<float>(sp.step > 0 ? k : k + 1), m = gr::grid_cut(border, a0, b0, a1, b1, sub);
+            const float j = (m - border) * static_cast<float>(sub);
+            auto off = [&](float x) {
+                const float y = (a1 + (x - a0) * (b1 - a1) / (b0 - a0)) * static_cast<float>(sub);
+                return std::fabs(y - std::nearbyint(y));
+            };
+            const gr::LineSpan p0 = gr::line_span(a0, m), p1 = gr::line_span(m, b0);
+            const bool ok = m > border - 0.5f && m < border + 0.5f && std::fabs(j - std::nearbyint(j)) < 1e-3f && off(m) <= off(border) + 1e-3f &&
+                            p0.count == i && p1.count == sp.count - i && p1.first == k;
+            ++cuts, moved += m != border;
+            if (!ok && ++bad <= 4)
+                printf("  grid cut %u: %.9g,%.9g to %.9g,%.9g border %g: %.9g, pieces %u+%u of %u\n", sub, a0, a1, b0, b1, border, m, p0.count,
+                       p1.count, sp.count);
+        }
+    }
+    // the r300 rig's RV515 line: slope 1/2, borders half a step of 1/16 off the grid, a sixteenth away on it
+    const float m = gr::grid_cut(242.0f, 242.3125f, 126.0625f, 121.875f, 63.75f, 16);
+    CHECKM(bad == 0 && cuts > 100000 && moved * 2 > cuts && m == 241.9375f, "grid cuts: %d of %d wrong (%d moved off the border), slope 1/2 at %.9g",
+           bad, cuts, moved, m);
+}
+
 // Line stipple in the software pipe against the CPU geometry fallback's dashes re-rasterised without it: strips, loops
-// and polygon outlines with ends anywhere, so that the fragments of a segment are not its rounded length
-static void test_stipple_paths() {
+// and polygon outlines with ends anywhere, so that the fragments of a segment are not its rounded length. sub: the
+// stippled lines on a card's grid of sub per pixel (Raster::subpixel_bits), the dashes of Params::subpixels cut near the
+// grid on the line between the snapped ends, which must light the same fragments with the same pattern bits
+static void test_stipple_paths(uint32_t sub) {
     constexpr uint32_t kW = 256, kH = 128;
     Scene sc(kW, kH, PipeFmt::kR32Float);
     pipe::Shader* vs = vs_pass(0);
@@ -1443,6 +1483,8 @@ static void test_stipple_paths() {
     fb::fallback::Params fp;
     fp.mem = [](const pipe::Mem& m) -> const uint8_t* { return vram.data() + m.vram; };
     fp.cbuf = [](const pipe::CBuf&, uint32_t& bytes) -> const uint8_t* { return bytes = 0, nullptr; };
+    fp.subpixels = sub;
+    sc.st.rs.subpixel_bits = sub ? static_cast<uint32_t>(__builtin_ctz(sub)) : 0u;
     fb::fallback::Output out;
     std::mt19937 rng(57);
     auto uni = [&](float lo, float hi) { return std::uniform_real_distribution<float>(lo, hi)(rng); };
@@ -1456,20 +1498,23 @@ static void test_stipple_paths() {
             }
     };
     int bad = 0, lit = 0, ties = 0;
-    for (int t = 0; t < 240; ++t) {
-        const int kind = t % 3;
+    // the last: a line of slope 1/2 whose pixel borders are half a grid step off it (r300 rig, RV515 "line stipple")
+    for (int t = 0; t <= 240; ++t) {
+        const int kind = t == 240 ? 0 : t % 3;
         const abi::PipePrim prim = kind == 0 ? abi::PipePrim::kLineStrip : kind == 1 ? abi::PipePrim::kLineLoop : abi::PipePrim::kTriangles;
-        const uint32_t n = kind == 2 ? 6 : 7;
+        const uint32_t n = t == 240 ? 2 : kind == 2 ? 6 : 7;
         std::vector<float> v;
         for (uint32_t i = 0; i < n; ++i) {
             // short segments too: ends 0.6 and 2.4 give one fragment, not two
-            const float xw = t % 2 ? uni(4, kW - 4) : std::floor(uni(4, 24)) + uni(0, 1), yw = uni(4, kH - 4);
+            float xw = t % 2 ? uni(4, kW - 4) : std::floor(uni(4, 24)) + uni(0, 1), yw = uni(4, kH - 4);
+            if (t == 240) xw = i ? 126.0625f : 242.3125f, yw = i ? 63.75f : 121.875f;
             v.insert(v.end(), {xw / (kW / 2) - 1, yw / (kH / 2) - 1, 0, 1});
         }
         sc.verts(v, 1);
         sc.st.rs.flags = abi::kPipeRsFrontCcw | abi::kPipeRsLineStipple;
         sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kLine;
         sc.st.rs.line_factor = uint16_t(1 + rng() % 3), sc.st.rs.line_pattern = uint16_t(rng() | 1);
+        if (t == 240) sc.st.rs.line_factor = 1, sc.st.rs.line_pattern = 0x5555;
         sc.clear(0, 0, 0, 0);
         CHECK(sc.draw(prim, n));
         grab(a);
@@ -1479,7 +1524,7 @@ static void test_stipple_paths() {
         const pipe::State keep = sc.st;
         const uint32_t nv = out.stride ? uint32_t(out.words.size() / out.stride) : 0u;
         sc.st.vb[0].mem = buf(out.words.data(), out.words.size() * 4), sc.st.vb[0].stride = out.stride * 4;
-        sc.st.rs.flags &= ~abi::kPipeRsLineStipple;
+        sc.st.rs.flags &= ~abi::kPipeRsLineStipple, sc.st.rs.subpixel_bits = 0; // the dashes as the fallback put them
         sc.clear(0, 0, 0, 0);
         for (const fb::fallback::Run& r : out.runs) {
             CHECK(r.kind == fb::fallback::Kind::kLines);
@@ -1503,7 +1548,7 @@ static void test_stipple_paths() {
     }
     // the span is what the rasteriser lights: single unstippled lines in all directions
     int miscount = 0;
-    sc.st.rs.flags = abi::kPipeRsFrontCcw, sc.st.blend[0].enable = false;
+    sc.st.rs.flags = abi::kPipeRsFrontCcw, sc.st.blend[0].enable = false, sc.st.rs.subpixel_bits = 0;
     for (int t = 0; t < 400; ++t) {
         const float x0 = uni(8, kW - 8), y0 = uni(8, kH - 8), len = t % 4 ? uni(0, 4) : uni(0, 60), ang = uni(0, 6.2832f);
         const float x1 = std::fmin(std::fmax(x0 + len * std::cos(ang), 1.0f), kW - 1.0f), y1 = std::fmin(std::fmax(y0 + len * std::sin(ang), 1.0f), kH - 1.0f);
@@ -1518,7 +1563,7 @@ static void test_stipple_paths() {
         if (n != sp.count && ++miscount <= 4) printf("  line %.9g,%.9g to %.9g,%.9g: %u pixels, span %u\n", x0, y0, x1, y1, n, sp.count);
     }
     ip::destroy(prog);
-    CHECKM(bad == 0 && ties * 200 < lit && lit > 5000 && miscount == 0, "%d pixels differ of %d lit (%d minor axis ties), %d spans miscounted", bad, lit,
+    CHECKM(bad == 0 && ties * 200 < lit && lit > 5000 && miscount == 0, "grid %u: %d pixels differ of %d lit (%d minor axis ties), %d spans miscounted", sub, bad, lit,
            ties, miscount);
 }
 
@@ -2803,7 +2848,9 @@ int main(int argc, char** argv) {
     test_poly_mode_offset();
     test_offset_paths();
     test_clip_paths();
-    test_stipple_paths();
+    test_grid_cut();
+    test_stipple_paths(0);
+    test_stipple_paths(16);
     test_quad_prims(false);
     test_quad_prims(true);
     test_quad_provoking();

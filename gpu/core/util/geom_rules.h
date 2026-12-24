@@ -70,6 +70,22 @@ inline LineSpan line_span(float a, float b) {
     return {step > 0 ? k0 : k1, step, static_cast<uint32_t>(k1 - k0 + 1)};
 }
 
+// Where a stipple dash cut at the major axis border k (between the pixel centres k - 1/2 and k + 1/2) of a line from
+// (a0, a1) to (b0, b1), major and minor, ends: at k + j / sub, |j| < sub / 2, where the minor coordinate is nearest the
+// rasterizer's grid of sub per pixel (ties to the smaller |j|), so that snapping keeps the end on the line; sub 0: k
+inline float grid_cut(float k, float a0, float b0, float a1, float b1, uint32_t sub) {
+    if (sub < 2u || a0 == b0) return k;
+    const float s = (b1 - a1) / (b0 - a0), fs = static_cast<float>(sub);
+    float best = k, err = 1.0f;
+    for (int32_t i = 0; i < static_cast<int32_t>(sub) - 1; ++i) {
+        const int32_t m = i & 1 ? -((i + 1) >> 1) : i >> 1; // 0, -1, 1, -2, 2, ...
+        const float x = k + static_cast<float>(m) / fs, y = fmath::clamp(a1 + (x - a0) * s, -kSnapMax, kSnapMax) * fs;
+        const float e = fmath::fabs(y - static_cast<float>(fmath::iround(y)));
+        if (e < err) err = e, best = x;
+    }
+    return best;
+}
+
 // Clipping (GL 4.6 section 13.7): the parameter where the edge from a (distance da) to b (db) crosses the plane,
 // from the end inside; values there, those without perspective at the window space parameter
 inline float clip_t(float da, float db) { return da / (da - db); }
