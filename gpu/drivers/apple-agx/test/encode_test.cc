@@ -549,6 +549,99 @@ void t_points() {
     for (uint32_t l = 0; l < 3; ++l) check_f("point size", f(vsim.vary[l][16]), 3.5f);
 }
 
+// Fragment shader: Color = texture unit of TexCoord 0
+sh::Module tex_fs(uint8_t unit) {
+    sh::Module m;
+    m.stage = sh::Stage::kFragment;
+    const uint32_t t = m.input(sh::Sem::kTexCoord, 0, sh::Interp::kNoPerspective);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    m.sampler(unit, sh::TexTarget::k2D);
+    sh::Inst& tx = m.emit(Op::kTex, O(o), I(t));
+    tx.unit = unit, tx.target = sh::TexTarget::k2D;
+    return m;
+}
+
+// Custom border colours: samplers of 24 bytes with the border in the format's channels and types
+// (agx_state.c:2797-2838, agx_border.c), sampler state count "8 extended"
+void t_border() {
+    struct Case {
+        const char* name;
+        abi::PipeFmt fmt;
+        float border[4];
+        uint32_t want[4];
+    };
+    auto bits_of = [](uint32_t x) { float v; std::memcpy(&v, &x, 4); return v; };
+    const Case cs[] = {
+        {"rgba8 unorm", abi::PipeFmt::kR8G8B8A8Unorm, {0.5f, 0.25f, 2.0f, -1.0f}, {128, 64, 255, 0}},
+        {"bgra8 unorm", abi::PipeFmt::kB8G8R8A8Unorm, {1.0f, 0.0f, 0.2f, 0.6f}, {51, 0, 255, 153}},
+        {"r8 snorm", abi::PipeFmt::kR8Snorm, {-0.5f, 1.0f, 1.0f, 1.0f}, {0xc0, 0, 0, 0}},
+        {"rg16 float", abi::PipeFmt::kR16G16Float, {1.0f, -2.0f, 0, 0}, {0x3c00, 0xc000, 0, 0}},
+        {"rgba32 uint", abi::PipeFmt::kR32G32B32A32Uint, {bits_of(7), bits_of(0xffffffff), bits_of(1), bits_of(0)},
+         {7, 0xffffffff, 1, 0}},
+        {"rgba8 sint", abi::PipeFmt::kR8G8B8A8Sint, {bits_of(200), bits_of(0xffffff00), bits_of(5), bits_of(0)},
+         {0x7f, 0x80, 5, 0}},
+        {"b5g6r5 unorm", abi::PipeFmt::kB5G6R5Unorm, {1.0f, 0.5f, 0.0f, 1.0f}, {0, 32, 31, 0}},
+    };
+    for (const Case& c : cs) {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        sh::Module m = tex_fs(2);
+        enc::Shader* fs = enc::shader_create(m);
+        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+        pp::TexBinding& tb = st.tex[pp::kStageFs][2];
+        tb.tex.fmt = c.fmt, tb.tex.mem = {0x20000, 1024}, tb.tex.width = 16, tb.tex.height = 4;
+        tb.samp.wrap[0] = abi::PipeWrap::kClampToBorder;
+        std::memcpy(tb.samp.border, c.border, sizeof(c.border));
+        pp::Draw d;
+        d.count = 3;
+        enc::Pass pass;
+        const char* why = nullptr;
+        const bool drew = enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why);
+        check((std::string("border draw ") + c.name).c_str(), drew);
+        if (!drew) std::printf("  why: %s\n", why ? why : "?");
+        enc::PassWords w;
+        const uint8_t* stream = drew && enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+        Vdm v;
+        if (stream) decode_draw(stream, v);
+        const uint8_t* pw = stream ? fx.mock.at(v.ppp, v.ppp_words * 4) : nullptr;
+        if (pw) {
+            const Ppp s = decode_ppp(pw);
+            check_eq((std::string("extended sampler states ") + c.name).c_str(), s.fs[0] >> 9 & 7, 6);
+            const Usc fu = decode_usc(fx.mock, kUscBase + (uint64_t{s.fs[1]} >> 6 << 6));
+            const uint8_t* sd = fu.samplers.size() == 1 ? fx.mock.at(fu.samplers[0].buffer, 3 * 24) : nullptr;
+            check("sampler table", sd);
+            if (sd) {
+                check_eq((std::string("custom border colour ") + c.name).c_str(), bits(sd + 2 * 24, 55, 2), 3);
+                check_eq("unbound unit zero", bits(sd, 0, 64), 0);
+                for (uint32_t k = 0; k < 4; ++k)
+                    check_eq((std::string("border channel ") + c.name).c_str(), w32(sd + 2 * 24 + 8 + 4 * k), c.want[k]);
+            }
+        } else {
+            check("border pass words", false);
+        }
+        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+        enc::shader_destroy(fx.g, fs);
+    }
+    // Black and white borders stay compact; packed floats and compressed formats have no known custom form
+    Fixture fx;
+    pp::State& st = *fx.st;
+    sh::Module m = tex_fs(0);
+    enc::Shader* fs = enc::shader_create(m);
+    st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+    pp::TexBinding& tb = st.tex[pp::kStageFs][0];
+    tb.tex.fmt = abi::PipeFmt::kR11G11B10Float, tb.tex.mem = {0x20000, 256}, tb.tex.width = tb.tex.height = 4;
+    tb.samp.wrap[1] = abi::PipeWrap::kClampToBorder;
+    tb.samp.border[3] = 1.0f;
+    pp::Draw d;
+    d.count = 3;
+    const char* why = nullptr;
+    check("opaque black border", enc::supported(fx.g, st, d, &why));
+    tb.samp.border[0] = 0.5f;
+    check("custom border of a packed float format declined", !enc::supported(fx.g, st, d, &why));
+    st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+    enc::shader_destroy(fx.g, fs);
+}
+
 // Sampler LOD bias: a uniform of sampling shaders only, clamped to +-16 (agx_state.c:511)
 void t_lod_bias() {
     Fixture fx;
@@ -563,13 +656,7 @@ void t_lod_bias() {
     st.tex[pp::kStageFs][3].samp.lod_bias = -20.0f;
     check("lod bias pass", enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why));
     check_eq("bias of an unsampled unit: no variant", fx.mock.code_allocs, 2);
-    sh::Module m;
-    m.stage = sh::Stage::kFragment;
-    const uint32_t t = m.input(sh::Sem::kTexCoord, 0, sh::Interp::kNoPerspective);
-    const uint32_t o = m.output(sh::Sem::kColor, 0);
-    m.sampler(3, sh::TexTarget::k2D);
-    sh::Inst& tx = m.emit(Op::kTex, O(o), I(t));
-    tx.unit = 3, tx.target = sh::TexTarget::k2D;
+    sh::Module m = tex_fs(3);
     enc::Shader* fs = enc::shader_create(m);
     st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
     const bool drew = enc::draw(fx.g, pass, st, d, &why);
@@ -919,6 +1006,7 @@ int main() {
     t_variants_and_errors();
     t_points();
     t_lod_bias();
+    t_border();
     t_vertex_formats();
     t_tex_layout();
     t_load_pass();

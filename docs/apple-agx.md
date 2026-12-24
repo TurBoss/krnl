@@ -94,6 +94,11 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   largest square power-of-two tile that fits. Lossless compression keeps 8 bytes of metadata per 16x16 samples.
 - `run_desc.sh` reads Mesa's layout tables (allocation sizes and level offsets measured on Metal) from the Mesa
   source tarball of the T2 mirror at run time: 33792 rows, all equal.
+- Samplers: black and white borders use the compact form. A custom border makes every sampler of the stage 24
+  bytes, followed by the border in the format's memory channels and their types (unorm and snorm rounded to even,
+  integers clamped, 16-bit floats as halves; agx_border.c), with the sampler state count "8/16 extended"
+  (agx_state.c:2797-2838, agx_helpers.h:20-40). Packed float and compressed formats are declined: Mesa's format
+  descriptions have no channel types there and it writes 0.
 - Register counts of the USC and stage words are in 16-bit halves. USC code, pipeline and CF binding addresses
   are 32-bit offsets from the shader heap base of the render command (Mesa `agx_usc_addr`).
 
@@ -128,7 +133,8 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 All IR ALU ops of vertex and fragment shaders except doubles; If/Else/Loop/Break/Cont/Kill/Ret; relative temps
 (select chains) and constants (bounded load); Tex/Txb/Txl/Txp/Txf (with offsets)/Txs on 1D, 2D, 3D, cube,
 arrays, shadow and rect targets; FragCoord, FrontFace, Depth output, up to 8 render targets, `color0_all`;
-blending, dual source, logic ops and colour masks per target.
+blending, dual source, logic ops and colour masks per target; sampler LOD bias, custom border colours, points
+without a shader point size.
 Integer division by reciprocal with two corrections; min/max with the IR's NaN rule by two `fcmpsel`;
 sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 
@@ -151,7 +157,8 @@ geometry/tessellation/compute stages, logic ops on sRGB targets.
 - All descriptor and command fields are Mesa's reverse-engineered layouts and are not checked on hardware here;
   fields named unknown there stay zero, except the fixed values Mesa sets (fragment control bit 9).
 - Which barrier bits a draw needs per chip (Mesa sets unknown bits 4-26 by chip in `agx_vdm_barrier`), PPP
-  fragment control 2 and varying word 2, extended (custom border) sampler tables.
+  fragment control 2 and varying word 2, extended (custom border) sampler tables: the stride of 24 bytes and the
+  channel order; whether sRGB textures decode the border (GL keeps it linear), quantisation of norm borders.
 
 - Float condition codes 3, 5, 6, 7 have contradictory descriptions: only eq, lt, gt are used.
 - `sin_pt_1`/`sin_pt_2` split, `rsqrt_special` special cases, `rint` rounding, saturation of NaN and -0.

@@ -5,6 +5,8 @@
 #include "drivers/apple-agx/encode.h"
 
 #include "common/mem.h"
+#include "core/shader/fmath.h"
+#include "core/util/sw_fmt.h"
 #include "drivers/apple-agx/format.h"
 #include "drivers/apple-agx/isa.h"
 
@@ -201,7 +203,8 @@ uint32_t link_count(const gpu::Vec<sh::Io>& link, sh::Interp cls) {
     return n;
 }
 
-desc::SamplerStates sampler_states(uint32_t n) {
+desc::SamplerStates sampler_states(uint32_t n, bool extended = false) {
+    if (n && extended) return n <= 8 ? desc::SamplerStates::k8Extended : desc::SamplerStates::k16Extended;
     return !n ? desc::SamplerStates::kNone : n <= 4 ? desc::SamplerStates::k4Compact
          : n <= 8 ? desc::SamplerStates::k8Compact : n <= 12 ? desc::SamplerStates::k12Compact
                   : desc::SamplerStates::k16Compact;
@@ -290,15 +293,66 @@ bool border_colour(const pp::Sampler& s, desc::BorderColour& b) {
     return false;
 }
 
+namespace fm = gpu::fmath;
+
+// Custom border in the memory channels of the texture format, each in its own type (agx_border.c:115-175)
+bool custom_border(const pp::Sampler& s, abi::PipeFmt f, uint32_t out[4]) {
+    fmt::Info fi;
+    if (!fmt::info(f, fi) || fi.block_compressed || fi.depth || fi.stencil) return false;
+    uint8_t mem[4] = {};
+    for (uint32_t c = 0; c < 4; ++c)
+        if (static_cast<uint32_t>(fi.swz[c]) < 4) mem[static_cast<uint32_t>(fi.swz[c])] = fi.bits[c];
+    for (int m = 3; m >= 0; --m) {
+        out[m] = 0;
+        int comp = -1; // the first component the format's swizzle reads from channel m
+        for (int c = 3; c >= 0; --c)
+            if (static_cast<int>(fi.swz[c]) == m) comp = c;
+        const uint32_t n = mem[m];
+        if (comp < 0 || !n) continue;
+        uint32_t raw;
+        __builtin_memcpy(&raw, &s.border[comp], 4);
+        const float v = s.border[comp];
+        const uint32_t max = n >= 32 ? ~0u : (1u << n) - 1u;
+        switch (fi.type) {
+        case desc::TexType::kUnorm:
+            out[m] = static_cast<uint32_t>(fm::round_even_d(double{fm::clamp(v, 0.0f, 1.0f)} * max));
+            break;
+        case desc::TexType::kSnorm: {
+            const double r = fm::round_even_d(double{fm::clamp(v, -1.0f, 1.0f)} * (max >> 1));
+            out[m] = static_cast<uint32_t>(static_cast<int32_t>(r)) & max;
+            break;
+        }
+        case desc::TexType::kUint: out[m] = raw < max ? raw : max; break;
+        case desc::TexType::kSint: {
+            const int32_t hi = static_cast<int32_t>(max >> 1), lo = -hi - 1, x = static_cast<int32_t>(raw);
+            out[m] = static_cast<uint32_t>(x < lo ? lo : x > hi ? hi : x) & max;
+            break;
+        }
+        case desc::TexType::kFloat:
+            if (n != 32 && n != 16) return false; // packed floats: Mesa writes 0 there (u_format "other" layouts)
+            out[m] = n == 32 ? raw : gpu::sw::f2h(v);
+            break;
+        }
+    }
+    return true;
+}
+
 bool uses_border(const pp::Sampler& s) {
     for (abi::PipeWrap w : s.wrap)
         if (w == abi::PipeWrap::kClampToBorder || w == abi::PipeWrap::kClamp) return true;
     return false;
 }
 
-bool sampler_desc(const pp::Sampler& s, uint8_t out[desc::kSamplerBytes], const char** why) {
+// Sampler, followed by its border colour words when out_border is given (extended sampler states)
+bool sampler_desc(const pp::Sampler& s, abi::PipeFmt f, uint8_t out[desc::kSamplerBytes], uint8_t* out_border,
+                  const char** why) {
     desc::Sampler d;
-    if (uses_border(s) && !border_colour(s, d.border)) return fail(why, "custom border colour");
+    if (uses_border(s) && !border_colour(s, d.border)) {
+        uint32_t rgba[4];
+        if (!out_border || !custom_border(s, f, rgba)) return fail(why, "custom border colour");
+        d.border = desc::BorderColour::kCustom;
+        desc::pack_border(rgba, out_border);
+    }
     d.min_lod = s.min_lod < 0.0f ? 0.0f : s.min_lod;
     d.max_lod = s.max_lod < d.min_lod ? d.min_lod : s.max_lod;
     uint32_t aniso = 1;
@@ -315,24 +369,36 @@ bool sampler_desc(const pp::Sampler& s, uint8_t out[desc::kSamplerBytes], const 
     return true;
 }
 
-// Texture and sampler state registers of a stage, units 0 .. n - 1
+bool needs_custom_border(const pp::Sampler& s) {
+    desc::BorderColour b;
+    return uses_border(s) && !border_colour(s, b);
+}
+
+// Texture and sampler state registers of a stage, units 0 .. n - 1; samplers carry their border colour
+// (extended states) when one of them has a custom one (agx_state.c:2797-2838)
 struct Bindings {
     uint64_t tex = 0, samp = 0;
     uint32_t n = 0;
+    bool extended = false;
 };
 bool bind_textures(const Gpu& g, const pp::State& st, uint32_t stage, uint32_t n, Bindings& b, const char** why) {
-    b.n = n;
+    b.n = n, b.extended = false;
     if (!n) return true;
     if (n > pp::kMaxUnits) return fail(why, "texture units");
+    for (uint32_t u = 0; u < n; ++u) b.extended |= st.tex[stage][u].bound() && needs_custom_border(st.tex[stage][u].samp);
+    if (b.extended && n > 16) return fail(why, "custom border colours past 16 samplers");
+    const uint32_t stride = desc::kSamplerBytes + (b.extended ? desc::kBorderBytes : 0);
     uint8_t *tc = nullptr, *sc = nullptr;
     if (!g.alloc(g.ctx, uint64_t{n} * desc::kTextureBytes, kDescAlign, false, b.tex, tc) ||
-        !g.alloc(g.ctx, uint64_t{n} * desc::kSamplerBytes, kDescAlign, false, b.samp, sc))
+        !g.alloc(g.ctx, uint64_t{n} * stride, kDescAlign, false, b.samp, sc))
         return fail(why, "out of pass memory");
+    __builtin_memset(sc, 0, uint64_t{n} * stride);
     for (uint32_t u = 0; u < n; ++u) {
         const pp::TexBinding& tb = st.tex[stage][u];
         if (!tb.bound()) continue; // unbound units read zeros
+        uint8_t* sd = sc + u * stride;
         if (!texture_desc(g, tb.tex, tc + u * desc::kTextureBytes, why) ||
-            !sampler_desc(tb.samp, sc + u * desc::kSamplerBytes, why))
+            !sampler_desc(tb.samp, tb.tex.fmt, sd, b.extended ? sd + desc::kSamplerBytes : nullptr, why))
             return false;
     }
     return true;
@@ -442,9 +508,9 @@ void bind_uniforms(desc::Usc& u, const Uniforms& un) {
     for (uint32_t h = 0; h < un.halves; h += 64) u.uniform(h, un.halves - h < 64 ? un.halves - h : 64, un.va + 2 * h);
 }
 
-desc::Counts counts(const Program& p, const Uniforms& un, uint32_t cf_bindings) {
+desc::Counts counts(const Program& p, const Uniforms& un, const Bindings& b, uint32_t cf_bindings) {
     desc::Counts c;
-    c.uniforms = un.halves, c.textures = p.tex_units, c.samplers = sampler_states(p.tex_units);
+    c.uniforms = un.halves, c.textures = p.tex_units, c.samplers = sampler_states(p.tex_units, b.extended);
     c.cf_bindings = cf_bindings;
     return c;
 }
@@ -667,6 +733,16 @@ bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
     return true;
 }
 
+bool borders_ok(const pp::State& st, uint32_t stage, uint32_t n, const char** why) {
+    uint32_t rgba[4];
+    for (uint32_t u = 0; u < n && u < pp::kMaxUnits; ++u) {
+        const pp::TexBinding& tb = st.tex[stage][u];
+        if (tb.bound() && needs_custom_border(tb.samp) && !custom_border(tb.samp, tb.tex.fmt, rgba))
+            return fail(why, "custom border colour of this format");
+    }
+    return true;
+}
+
 uint32_t lod_bias_units(const pp::State& st, uint32_t stage, uint32_t sampled) {
     uint32_t m = 0;
     for (uint32_t u = 0; u < pp::kMaxUnits && u < 32; ++u)
@@ -701,7 +777,7 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     if (!pr.vs) return false;
     pr.fs = variant(g, fs, *st.fs_ir, fk, why);
     if (!pr.fs) return false;
-    return true;
+    return borders_ok(st, 0, pr.vs->prog.tex_units, why) && borders_ok(st, pp::kStageFs, pr.fs->prog.tex_units, why);
 }
 
 bool pbe_desc(const Gpu& g, const pp::Surface& s, uint32_t samples, uint8_t out[desc::kPbeBytes], const char** why) {
@@ -1154,7 +1230,7 @@ bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const c
     cull.rast_discard = st.rs.flags & abi::kPipeRsDiscard;
     cull.flat_vertex = st.rs.flags & abi::kPipeRsFlatFirst ? 0u : 2u;
     ppp.cull2.clamp_w = true; // agx_state.c:3662
-    ppp.fs.counts = counts(fp, fu, ncf);
+    ppp.fs.counts = counts(fp, fu, fb, ncf);
     ppp.fs.pipeline = fs_off, ppp.fs.cf_bindings = cf_off;
     ppp.fs.unknown3 = fp.tex_units >= 4; // agx_state.c:3689
     ppp.output_size = vp.vs_slots;
@@ -1168,7 +1244,7 @@ bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const c
     vs.has_vs = vs.has_outputs = vs.has_vertex_unknown = true;
     vs.has_restart = d.indexed && st.ib.restart;
     vs.restart_index = st.ib.restart_index;
-    vs.vs_counts = counts(vp, vu, 0);
+    vs.vs_counts = counts(vp, vu, vb, 0);
     vs.vs_pipeline = vs_off;
     vs.outputs1 = vs.outputs2 = vp.vs_slots;
     vs.flat_vertex = cull.flat_vertex;
