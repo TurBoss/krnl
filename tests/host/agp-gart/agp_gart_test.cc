@@ -823,7 +823,7 @@ void uninorth() {
     check((cmd(0x0034, "uni-n", 0x24, 0x00200002u, &rev) & 7u) == 4u, "uninorth: 4x on revision 0x24");
     check(cmd(0x004b, "u3", 0x31, 0x00300002u, &rev) >> kRqShift == 7u, "uninorth: request depth 7 on U3 2.1");
     check(cmd(0x0059, "u3", 0x35, 0x00300002u, &rev) >> kRqShift == 0x1fu, "uninorth: request depth kept on U3H");
-    check((cmd(0x0034, nullptr, 0, 0x00200002u, &rev) & 7u) == 2u && rev == 0, "uninorth: unknown revision: 0, no 4x");
+    check((cmd(0x0034, nullptr, 0, 0x00200002u, &rev) & 7u) == 4u && rev == 0, "uninorth: unknown revision: 0 as in Linux");
     cmd(0x0034, "u3", 0x35, 0x00200002u, &rev);
     check(rev == 0, "uninorth: the revision of the uni-n node, not the u3's");
 }

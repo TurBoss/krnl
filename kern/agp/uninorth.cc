@@ -5,9 +5,8 @@
 // Registers as Linux 7.3 documents them: drivers/char/agp/uninorth-agp.c with arch/powerpc/include/asm/uninorth.h:
 // 27-42. One table at bus address 0 that the CPU does not see (cant_use_aperture), 256 MiB as Linux's default
 // (:34, :62-65); UniNorth entries little-endian, U3 entries a page number in CPU byte order. The revision is the
-// "device-rev" of the uni-n or u3 node (agp_uninorth_probe :628-643), 0 without a device tree as in Linux: ppc32
-// mac99 has none yet and runs with revision 0 (2x reset as in Linux) and, unlike Linux, without 4x as on 0x21. U3 or
-// not comes from the device ID. The DART (IOMMU) of the U3 is not touched.
+// "device-rev" of the uni-n or u3 node (agp_uninorth_probe :628-643), 0 without a device tree or the property, as in
+// Linux. U3 or not comes from the device ID. The DART (IOMMU) of the U3 is not touched.
 
 #include "../agp.h"
 #include "abi/ring.h"
@@ -27,7 +26,6 @@ constexpr UniRow kUni{false}, kU3{true};
 
 struct UniState {
     uint32_t rev;
-    bool known; // device-rev found in the device tree
 };
 
 // uninorth_sizes :482-491, u3_sizes :497-507: the size code is MiB / 4
@@ -53,7 +51,6 @@ void uni_flush(const Ctx& c) { flush_reset(c, false); }
 int32_t uni_probe(Ctx& c) {
     const uint32_t rev = c.hw->platform_rev ? c.hw->platform_rev(u3(c) ? "u3" : "uni-n") : ~0u;
     c.state<UniState>().rev = rev == ~0u ? 0 : rev & 0x3fu;
-    c.state<UniState>().known = rev != ~0u;
     c.size_index = uni_sizes(c).find(kDefaultMib / 4u);
     c.geo.aper_bus = 0, c.geo.cpu_view = false;
     c.geo.aper_size = uint64_t{kDefaultMib} << 20;
@@ -86,11 +83,10 @@ void uni_disable(const Ctx& c) {
     }
 }
 
-// uninorth_agp_enable :240-256: no 4x on revision 0x21 (Darwin) nor with the revision unknown, request depth at most 7
-// on U3 1.0-2.3
+// uninorth_agp_enable :240-256: no 4x on revision 0x21 (Darwin), request depth at most 7 on U3 1.0-2.3
 uint32_t uni_command(const Ctx& c, uint32_t bridge_status, uint32_t dev_status, uint32_t allowed) {
     const uint32_t rev = c.state<UniState>().rev;
-    if ((rev == 0x21 || !c.state<UniState>().known) && !c.mode3) bridge_status &= ~4u;
+    if (rev == 0x21 && !c.mode3) bridge_status &= ~4u;
     uint32_t cmd = negotiate(bridge_status, dev_status, allowed, c.mode3, c.errata);
     if (rev >= 0x30 && rev <= 0x33 && (cmd >> kRqShift) > 7u) cmd = (cmd & ~kRq) | 7u << kRqShift;
     return cmd;
