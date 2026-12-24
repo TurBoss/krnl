@@ -85,6 +85,8 @@ struct Rig {
     bool edge_neighbours = false; // a differing pixel passes with the card's colour at one of its 8 neighbours in the reference: rasterizers without exact edges
     bool flat_hue = false; // random triangles of one hue and alpha with an intensity per vertex: cards that shade a base colour by one intensity
     std::function<std::vector<uint32_t>(const P::Surface&)> zs_pixels; // the card's depth for drivers with no readback of it
+    // the texels of a level as the card stores them, for cards whose texture memory the CPU cannot read
+    std::function<bool(const P::Texture&, uint32_t level, uint32_t layer, uint8_t* out)> tex_pixels;
     std::function<void()> open;   // a new card
     std::function<void()> finish; // what the CPU reads after this is what was drawn
     // What the state makes of the colours of the triangle and the textures
@@ -347,7 +349,7 @@ P::Texture make_texture(PipeTexTarget target, uint32_t w, uint32_t h, PipeFmt fm
             bool ok = dev()->pipe_tex_write(dev(), t, l, layer, 0, 0, lw, std::min(cut * block, lh), px.data());
             if (cut < bh) ok &= dev()->pipe_tex_write(dev(), t, l, layer, 0, cut * block, lw, lh - cut * block, &px[size_t{cut} * bw * n]);
             std::vector<uint8_t> back(px.size());
-            ok &= dev()->pipe_tex_read(dev(), t, l, layer, 0, 0, lw, lh, back.data());
+            ok &= g_rig.tex_pixels ? g_rig.tex_pixels(t, l, layer, back.data()) : dev()->pipe_tex_read(dev(), t, l, layer, 0, 0, lw, lh, back.data());
             memcpy(g_mem + soft::texels_at(t.mem.vram) + P::linear_offset(t, l, layer), px.data(), px.size());
             check(ok && back == px, "texture %ux%u format %u level %u read back", w, h, static_cast<uint32_t>(fmt), l);
         }
