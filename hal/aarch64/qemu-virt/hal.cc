@@ -508,6 +508,9 @@ void init_boot_screen() {
 }
 #endif
 
+// MMU, data and instruction cache; programs may read the cache geometry (UCT) and maintain code they wrote (UCI)
+constexpr uint64_t kSctlrOn = (1ULL << 0) | (1ULL << 2) | (1ULL << 12) | (1ULL << 15) | (1ULL << 26);
+
 // 16-bit ASIDs (TCR.AS) when ID_AA64MMFR0_EL1.ASIDBits reports them.
 uint64_t kernel_tcr() {
     uint64_t mmfr0;
@@ -548,7 +551,7 @@ void init_aarch64_mmu() {
 
     uint64_t sctlr;
     asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-    sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12);
+    sctlr |= kSctlrOn;
     asm volatile("msr sctlr_el1, %0" : : "r"(sctlr));
     const uint64_t cpacr = (3ULL << 20); // FPEN = 0b11: enable EL0/EL1 hardware FP/SIMD
     asm volatile("msr cpacr_el1, %0; isb" : : "r"(cpacr) : "memory");
@@ -1515,7 +1518,7 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu) {
     asm volatile("msr ttbr1_el1, %0; isb" : : "r"(ptr_phys(&g_direct_l0[0])));
     uint64_t sctlr;
     asm volatile("mrs %0, sctlr_el1" : "=r"(sctlr));
-    sctlr |= (1ULL << 0) | (1ULL << 2) | (1ULL << 12);
+    sctlr |= kSctlrOn;
     asm volatile("msr sctlr_el1, %0; isb" : : "r"(sctlr));
     const uint64_t cpacr = (3ULL << 20); // FPEN = 0b11: enable EL0/EL1 hardware FP/SIMD
     asm volatile("msr cpacr_el1, %0; isb" : : "r"(cpacr) : "memory");
