@@ -87,6 +87,12 @@ constexpr int64_t kDtFiniArray   = 26;
 constexpr int64_t kDtInitArraysz = 27;
 constexpr int64_t kDtFiniArraysz = 28;
 constexpr int64_t kDtGnuHash     = 0x6ffffef5LL;
+#if defined(__mips__)
+constexpr int64_t kDtPltgot           = 3;
+constexpr int64_t kDtMipsLocalGotno   = 0x7000000aLL;
+constexpr int64_t kDtMipsSymtabno     = 0x70000011LL;
+constexpr int64_t kDtMipsGotsym       = 0x70000013LL;
+#endif
 
 constexpr uint8_t kStbLocal  = 0;
 constexpr uint8_t kStbWeak   = 2;
@@ -220,6 +226,7 @@ struct Module {
     uintptr_t rela, relasz, relaent;
     uintptr_t rel, relsz, relent;
     uintptr_t jmprel, pltrelsz, pltrel;
+    uintptr_t pltgot, mips_local_gotno, mips_symtabno, mips_gotsym;
     uintptr_t init_fn, init_array, init_arraysz;
     uintptr_t fini_fn, fini_array, fini_arraysz;
     uintptr_t tls_image;
@@ -515,6 +522,12 @@ static void parse_dynamic(Module& m) {
             case kDtRelsz:       m.relsz = val; break;
             case kDtRelent:      m.relent = val; break;
             case kDtJmprel:      m.jmprel = dyn_ptr(m, val); break;
+#if defined(__mips__)
+            case kDtPltgot:           m.pltgot = dyn_ptr(m, val); break;
+            case kDtMipsLocalGotno:   m.mips_local_gotno = val; break;
+            case kDtMipsSymtabno:     m.mips_symtabno = val; break;
+            case kDtMipsGotsym:       m.mips_gotsym = val; break;
+#endif
             case kDtPltrelsz:    m.pltrelsz = val; break;
             case kDtPltrel:      m.pltrel = val; break;
             case kDtInit:        m.init_fn = dyn_ptr(m, val); break;
@@ -1373,7 +1386,8 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
             if (s && sym && sym->st_size) mcpy(where, reinterpret_cast<const void*>(s), static_cast<size_t>(sym->st_size));
             return true;
         }
-        case 47u: { // R_MIPS_TLS_TPREL64
+        case 47u:   // R_MIPS_TLS_TPREL32
+        case 48u: { // R_MIPS_TLS_TPREL64
             uintptr_t s = 0;
             const Module* sm = nullptr;
             const ElfSym* sym = nullptr;
@@ -1389,8 +1403,39 @@ static bool apply_one_reloc(const Module& m, uintptr_t r_offset, uint32_t r_sym,
     return false;
 }
 
+#if defined(__mips__)
+// The GOT has no relocation entries: its local part moves with the module, then follows one entry for each
+// dynamic symbol from DT_MIPS_GOTSYM on. All of them are bound now, the lazy stubs stay unused.
+static bool relocate_mips_got(const Module& m) {
+    if (!m.pltgot) return true;
+    auto* got = reinterpret_cast<uintptr_t*>(m.pltgot);
+    constexpr uintptr_t kModulePointer = ~(~uintptr_t{0} >> 1); // marks got[1] as reserved, too
+    for (size_t i = (got[1] & kModulePointer) ? 2 : 1; i < m.mips_local_gotno; ++i) got[i] += m.base;
+    constexpr uint8_t kSttTls = 6;
+    for (size_t i = m.mips_gotsym; i < m.mips_symtabno; ++i) {
+        const ElfSym& sym = m.symtab[i];
+        uintptr_t& slot = got[m.mips_local_gotno + (i - m.mips_gotsym)];
+        if ((sym.st_info & 0xFu) == kSttTls) continue;
+        const char* name = m.strtab + sym.st_name;
+        uintptr_t s = 0;
+        if (lookup_symbol(name, nullptr, &m, &s, nullptr, nullptr)) {
+            slot = s;
+        } else if (static_cast<uint8_t>(sym.st_info >> 4) == kStbWeak) {
+            slot = 0;
+        } else {
+            set_err("undefined symbol", name);
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 static bool relocate_module(abi::IoRing& ring, Module& m) {
     if (m.relocated) return true;
+#if defined(__mips__)
+    if (!relocate_mips_got(m)) return false;
+#endif
     if (m.rela && m.relasz) {
         const size_t ent = m.relaent ? m.relaent : sizeof(ElfRela);
         for (size_t off = 0; off + sizeof(ElfRela) <= m.relasz; off += ent) {

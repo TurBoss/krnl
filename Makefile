@@ -238,6 +238,24 @@ else ifeq ($(ARCH),mips64)
     # RM5200 supports WAIT. A host timer keeps IP7 running while the guest sleeps.
     GXEMULFLAGS := -E sgi -e ip32 -C RM5200 -I 50000000 -M 64 -q
   endif
+else ifneq ($(filter mipsel mips,$(ARCH)),)
+  # 32-bit MIPS, o32: mipsel is little-endian, mips big-endian
+  PLATFORM    ?= malta
+  MIPS_ENDIAN := $(if $(filter mipsel,$(ARCH)),-EL,-EB)
+  TRIPLE      := $(ARCH)-unknown-none-elf
+  USER_TRIPLE := $(ARCH)-unknown-none-elf
+  ARCHFLAGS       := -march=mips32r2 -mabi=32 -msoft-float $(MIPS_ENDIAN) -mno-abicalls -G 0
+  USER_AFLAGS     := -march=mips32r2 -mabi=32 -mhard-float $(MIPS_ENDIAN) -mno-abicalls -G 0
+  USER_PIE_AFLAGS := -march=mips32r2 -mabi=32 -mhard-float $(MIPS_ENDIAN) -G 0
+  USER_LD     := user/user32.ld
+  RIVR_TARGET := $(ARCH)-krnl
+  RIVR_CPU    ?= mips32r2
+  QEMU        := qemu-system-$(ARCH)
+  QEMUFLAGS   := -machine malta -cpu 24Kf -nographic -no-reboot -m 256M \
+                 -drive file=$(DISK_IMG),format=raw,if=none,id=hd0 \
+                 -device virtio-blk-pci,drive=hd0,disable-modern=on \
+                 -netdev $(QEMU_USER_NET) \
+                 -device pcnet,netdev=net0,mac=52:54:00:12:34:56
 else ifeq ($(ARCH),x86_64)
   PLATFORM    ?= efi
   TRIPLE      := x86_64-unknown-windows
@@ -358,7 +376,7 @@ else ifeq ($(ARCH),i860)
   USER_LD     := user/user_i860.ld
   KRNL_BASE   ?= 0xff800000
 else
-  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, riscv32, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, sparc, sparc64, ia64, alpha, hppa, m68k, i860)
+  $(error Unsupported ARCH=$(ARCH). Supported: riscv64, riscv32, aarch64, arm, x86, x86_64, ppc, ppc64, ppc64le, mips64, mipsel, mips, sparc, sparc64, ia64, alpha, hppa, m68k, i860)
 endif
 
 KERN_DIR := build/$(ARCH)/kern
@@ -372,6 +390,11 @@ HAL_DIR     := hal/$(ARCH)/$(PLATFORM)
 ifeq ($(ARCH),ppc64le)
 HAL_DIR     := hal/ppc64/$(PLATFORM)
 endif
+ifneq ($(filter mipsel mips,$(ARCH)),)
+HAL_DIR     := hal/mips/$(PLATFORM)
+endif
+# ld.lld starts MIPS programs at __start unless told otherwise
+DYN_ENTRY := $(if $(filter mipsel mips mips64,$(ARCH)),-e _start)
 ifneq ($(filter alpha:164lx alpha:164sx alpha:eb164,$(ARCH):$(PLATFORM)),)
 # Compaq AlphaPC 164LX / 164SX / EB164 (EV56 + 21174 Pyxis) share the Alpha HAL.
 HAL_DIR := hal/alpha/clipper
@@ -402,6 +425,9 @@ KRNL_BASE := $(if $(filter raspi4b rk3326-r36s,$(PLATFORM)),0x00080000,0x4020000
 endif
 ifeq ($(ARCH),riscv32)
 KRNL_BASE := 0x80400000
+endif
+ifneq ($(filter mipsel mips,$(ARCH)),)
+KRNL_BASE := $(if $(filter ci20,$(PLATFORM)),0x80010000,0x80100000)
 endif
 ifeq ($(ARCH),riscv64)
 # The boards share the HAL and add a board.cc
@@ -563,7 +589,7 @@ KERN_OBJS := \
 	$(KERN_DIR)/sched.o \
 	$(KERN_DIR)/main.o
 
-ifneq ($(filter x86 ppc arm sparc ia64 hppa m68k riscv32,$(ARCH)),)
+ifneq ($(filter x86 ppc arm sparc ia64 hppa m68k riscv32 mipsel mips,$(ARCH)),)
 KERN_OBJS += $(KERN_DIR)/div64.o
 endif
 
@@ -832,8 +858,11 @@ HAL_OBJS := \
 	$(BUILD_DIR)/hal/boot_mods.o \
 	$(BUILD_DIR)/hal/hal.o
 
-ifeq ($(ARCH),riscv32)
+ifneq ($(filter riscv32 mipsel mips,$(ARCH)),)
 LDFLAGS  += --defsym=KRNL_BASE=$(KRNL_BASE)
+endif
+ifneq ($(filter mipsel mips,$(ARCH)),)
+$(BUILD_DIR)/hal/start.o $(BUILD_DIR)/hal/trap.o: $(wildcard hal/mips/common/*.S hal/mips/common/*.h)
 endif
 
 ifeq ($(ARCH),i860)
@@ -1294,7 +1323,7 @@ $(KERN_DIR)/i860_atomic.o: user/libusr/i860_atomic.cc
 	$(CXX) $(CXXFLAGS) -c $< -o $@
 endif
 
-ifneq ($(filter x86 ppc arm sparc ia64 hppa m68k riscv32,$(ARCH)),)
+ifneq ($(filter x86 ppc arm sparc ia64 hppa m68k riscv32 mipsel mips,$(ARCH)),)
 LIBUSR_OBJS += $(USER_DIR)/libusr_div64.o
 $(LIBC_LIB): $(USER_DIR)/libusr_div64.o
 
@@ -1312,7 +1341,7 @@ $(USER_DIR)/libusr_arm_aeabi.o: user/libusr/arm_aeabi.S
 	$(CXX) $(if $(filter ia64,$(ARCH)),,--target=$(USER_TRIPLE)) $(USER_AFLAGS) -c $< -o $@
 endif
 
-ifneq ($(filter ppc arm sparc riscv32,$(ARCH)),)
+ifneq ($(filter ppc arm sparc riscv32 mipsel mips,$(ARCH)),)
 LIBUSR_OBJS += $(USER_DIR)/libusr_ppc_float.o
 $(LIBC_LIB): $(USER_DIR)/libusr_ppc_float.o
 
@@ -2004,13 +2033,13 @@ endif
 PIC_DIR := $(USER_DIR)/pic
 LIBC_PIC_SRCS := libc fltconv stdlib_ext math math_c99 fenv softquad scanf posix_ext calendar socket posix_std pthread
 LIBC_PIC_OBJS := $(patsubst %,$(PIC_DIR)/libc_%.o,$(LIBC_PIC_SRCS)) $(PIC_DIR)/libusr_alloc.o $(PIC_DIR)/libusr_context.o
-ifneq ($(filter x86 ppc arm sparc ia64 hppa m68k riscv32,$(ARCH)),)
+ifneq ($(filter x86 ppc arm sparc ia64 hppa m68k riscv32 mipsel mips,$(ARCH)),)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_div64.o
 endif
 ifeq ($(ARCH),arm)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_arm_aeabi.o
 endif
-ifneq ($(filter ppc arm sparc riscv32,$(ARCH)),)
+ifneq ($(filter ppc arm sparc riscv32 mipsel mips,$(ARCH)),)
 LIBC_PIC_OBJS += $(PIC_DIR)/libusr_ppc_float.o
 endif
 ifeq ($(ARCH),alpha)
@@ -2160,7 +2189,7 @@ build/$(ARCH)/libbar.so: tests/dltest/libbar.cc
 $(USER_DIR)/dltest.elf: tests/dltest/main.cc $(PIC_DIR)/crt1.o build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIE_CXXFLAGS) -Iinclude/libc -c tests/dltest/main.cc -o $(PIC_DIR)/dltest.o
-	$(LD) -pie -z now -z max-page-size=4096 --dynamic-linker=/boot/ld.so -nostdlib -o $@ $(PIC_DIR)/crt1.o $(PIC_DIR)/dltest.o $(if $(filter hppa,$(ARCH)),$(USER_DIR)/libusr_milli_hppa.o) build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
+	$(LD) -pie $(DYN_ENTRY) -z now -z max-page-size=4096 --dynamic-linker=/boot/ld.so -nostdlib -o $@ $(PIC_DIR)/crt1.o $(PIC_DIR)/dltest.o $(if $(filter hppa,$(ARCH)),$(USER_DIR)/libusr_milli_hppa.o) build/$(ARCH)/libfoo.so build/$(ARCH)/libc.so
 
 $(USER_DIR)/libctest.elf: tests/libctest/main.cc tests/libctest/jump.cc tests/libctest/serve.cc tests/libctest/wide.cc user/common/ring_client.h user/common/shm_map.h include/libc/math.h include/libc/setjmp.h include/libc/time.h $(LIBC_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
@@ -2832,6 +2861,10 @@ else ifeq ($(ARCH),i860)
   RIVR_JIT_BACKEND := i860
   RIVR_JIT_DEFINE  := RIVR_BACKEND_I860
   RIVR_JIT_HOST    := i860
+else ifneq ($(filter mipsel mips,$(ARCH)),)
+  RIVR_JIT_BACKEND := mips
+  RIVR_JIT_DEFINE  := RIVR_BACKEND_MIPS
+  RIVR_JIT_HOST    := $(ARCH)
 endif
 
 # The software pipe uses threads and atomics with or without the JIT
@@ -4026,7 +4059,7 @@ sdk: $(SDK_LIBS)
 	echo 'KRNL_CFLAGS := --target=$(USER_TRIPLE) $(USER_AFLAGS) -ffreestanding -fno-pic -fno-pie -ftls-model=local-exec -ffunction-sections -fdata-sections -nostdinc $(foreach d,include/libc include include/SDL,-isystem $(CURDIR)/$(d)) -isystem $(shell clang -print-resource-dir)/include'; \
 	echo 'KRNL_CXXFLAGS := $$(KRNL_CFLAGS) -isystem $(CURDIR)/user -std=c++20 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-use-cxa-atexit -fno-c++-static-destructors -nostdinc++'; \
 	echo 'KRNL_LDFLAGS := -T $(CURDIR)/$(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib'; \
-	echo 'KRNL_DYN_LDFLAGS := -pie -z now -z max-page-size=4096 --dynamic-linker=/boot/ld.so -nostdlib $(CURDIR)/$(PIC_DIR)/crt1.o'; \
+	echo 'KRNL_DYN_LDFLAGS := -pie $(DYN_ENTRY) -z now -z max-page-size=4096 --dynamic-linker=/boot/ld.so -nostdlib $(CURDIR)/$(PIC_DIR)/crt1.o'; \
 	echo 'KRNL_SHARED_LIBS := $(CURDIR)/build/$(ARCH)/libSDL.so $(CURDIR)/build/$(ARCH)/libGL.so $(CURDIR)/build/$(ARCH)/libc.so'; \
 	echo 'KRNL_LIBS := $(addprefix $(CURDIR)/,$(SDK_LIBS))'; \
 	echo 'KRNL_SDL_LIB := $(CURDIR)/$(USER_SDL_LIB)'; \
@@ -4220,7 +4253,7 @@ $(KRNL_REV_STAMP): FORCE
 	@mkdir -p $(dir $@)
 	@echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' | cmp -s - $@ || echo '$(KRNL_VERSION) $(KRNL_GIT_REV)' > $@
 
-$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/$(ARCH)/common/*.h hal/common/*.h include/hw/*.h include/hal/*.h include/abi/*.h) $(USER_DIR)/.interactive_mode
+$(BUILD_DIR)/hal/hal.o: $(HAL_DIR)/hal.cc $(KRNL_REV_STAMP) $(wildcard $(HAL_DIR)/*.h $(HAL_DIR)/../common/*.h hal/$(ARCH)/$(PLATFORM)/*.h hal/$(ARCH)/common/*.h hal/common/*.h include/hw/*.h include/hal/*.h include/abi/*.h) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -c $< -o $@
 

@@ -41,6 +41,8 @@ inline Flow decode(uint64_t pc, const uint8_t* code, const uint64_t* regs) {
 
 #elif defined(__powerpc__)
 inline constexpr uint8_t kBreak[] = {0x7F, 0xE0, 0, 8}; // trap
+#elif defined(__mips__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+inline constexpr uint8_t kBreak[] = {0x0D, 0, 0, 0};    // break
 #elif defined(__mips__)
 inline constexpr uint8_t kBreak[] = {0, 0, 0, 0x0D};    // break
 #elif defined(__sparc__)

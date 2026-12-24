@@ -176,7 +176,7 @@ bool short_sleeps() {
         us = now_us() - t0;
         if (busy > 0) { kill(busy, SIGKILL); waitpid(busy, nullptr, 0); }
     }
-#if defined(__mips__)
+#if defined(__mips64)
     constexpr unsigned kLongest = 20u * kUs; // GXemul's timer does not fire more often than every 10 ms
 #else
     constexpr unsigned kLongest = 8u * kUs;

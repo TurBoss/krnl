@@ -34,8 +34,8 @@ for arg in "$@"; do
     --smp) SMP=1 ;;
     --intel-pci) INTEL_PCI=1 ;;
     --limits) limits; exit 0 ;;
-    riscv64|riscv32|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64) TARGETS+=("$arg") ONLY=1 ;;
-    *) echo "usage: $0 [--limits] [--intel-pci] [--smp] [riscv64|riscv32|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64]..." >&2; exit 2 ;;
+    riscv64|riscv32|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64|mipsel|mips) TARGETS+=("$arg") ONLY=1 ;;
+    *) echo "usage: $0 [--limits] [--intel-pci] [--smp] [riscv64|riscv32|aarch64|x86|x86_64|ppc|ppc64|sparc64|mips64|mipsel|mips]..." >&2; exit 2 ;;
     esac
 done
 if [[ $INTEL_PCI == 1 ]]; then

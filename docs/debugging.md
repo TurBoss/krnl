@@ -122,7 +122,7 @@ end the program. `dbg::Session` of the library does the rest:
 | aarch64 | `brk #0` | `MDSCR_EL1.SS` |
 | ppc, ppc64 | `trap` | `MSR.SE` |
 | riscv64 | `c.ebreak` | none |
-| mips64 | `break` | none |
+| mips64, mipsel, mips | `break` | none |
 | sparc64 | `ta 1` | none |
 
 Without a single step in the CPU `kDebugStep` fails with `kErrNotImpl`, and `step` places
@@ -134,7 +134,7 @@ temporary breakpoints where the instruction can lead to instead. Some details:
 - **System calls** count as one instruction. If the call waits, `step` reports `kDebugStopped` at
   its time limit, and the call goes on when the process is resumed.
 - **x86**: a repeated string instruction is stepped round by round.
-- **mips64**: a branch and the instruction in its delay slot are one step. A breakpoint in a delay
+- **mips64, mipsel, mips**: a branch and the instruction in its delay slot are one step. A breakpoint in a delay
   slot is refused with `kErrInval`.
 - **Threads**: after a stop the thread behind the one that reported gets to run first, so that all
   of them get on when every one runs into breakpoints at once.

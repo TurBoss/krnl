@@ -146,8 +146,12 @@ using ShEnv = usr::Vec<char>; // as in common/env_text.h
 #endif
 #elif defined(__powerpc__)
 #define SH_ARCH "ppc"
-#elif defined(__mips__)
+#elif defined(__mips64)
 #define SH_ARCH "mips64"
+#elif defined(__mips__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define SH_ARCH "mipsel"
+#elif defined(__mips__)
+#define SH_ARCH "mips"
 #elif defined(__sparc__)
 #define SH_ARCH "sparc64"
 #elif defined(__ia64__)

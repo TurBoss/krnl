@@ -1621,7 +1621,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t task_id) {
     // About 2 % of the memory
 #if __SIZEOF_POINTER__ == 8 && !defined(__sparc__) && !defined(__mips__)
     constexpr size_t kCacheMin = 256u * 1024u, kCacheMax = 16u * 1024u * 1024u;
-#elif defined(__mips__) || defined(__sparc__) || (defined(__powerpc__) && !defined(__powerpc64__))
+#elif defined(__mips64) || defined(__sparc__) || (defined(__powerpc__) && !defined(__powerpc64__))
     constexpr size_t kCacheMin = 128u * 1024u, kCacheMax = 1024u * 1024u; // 4 MiB user window: leaves room for the memory of clients
 #else
     constexpr size_t kCacheMin = 128u * 1024u, kCacheMax = 4u * 1024u * 1024u;

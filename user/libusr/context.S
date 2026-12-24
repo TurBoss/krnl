@@ -351,6 +351,56 @@ longjmp:
     addu $2, $2, $5
 .set reorder
 
+#elif defined(__mips__)
+
+// o32: $s0-$s7, $gp, $sp, $fp, $ra and the doubles $f20-$f30
+.set noreorder
+setjmp:
+    sw $16, 0($4)
+    sw $17, 4($4)
+    sw $18, 8($4)
+    sw $19, 12($4)
+    sw $20, 16($4)
+    sw $21, 20($4)
+    sw $22, 24($4)
+    sw $23, 28($4)
+    sw $28, 32($4)
+    sw $29, 36($4)
+    sw $30, 40($4)
+    sw $31, 44($4)
+    sdc1 $f20, 48($4)
+    sdc1 $f22, 56($4)
+    sdc1 $f24, 64($4)
+    sdc1 $f26, 72($4)
+    sdc1 $f28, 80($4)
+    sdc1 $f30, 88($4)
+    jr $31
+    move $2, $0
+
+longjmp:
+    lw $16, 0($4)
+    lw $17, 4($4)
+    lw $18, 8($4)
+    lw $19, 12($4)
+    lw $20, 16($4)
+    lw $21, 20($4)
+    lw $22, 24($4)
+    lw $23, 28($4)
+    lw $28, 32($4)
+    lw $29, 36($4)
+    lw $30, 40($4)
+    lw $31, 44($4)
+    ldc1 $f20, 48($4)
+    ldc1 $f22, 56($4)
+    ldc1 $f24, 64($4)
+    ldc1 $f26, 72($4)
+    ldc1 $f28, 80($4)
+    ldc1 $f30, 88($4)
+    sltiu $2, $5, 1
+    jr $31
+    addu $2, $2, $5
+.set reorder
+
 #elif defined(__arm__)
 .syntax unified
 .arm

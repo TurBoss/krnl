@@ -23,7 +23,7 @@ using krnl_libc::t_self;
 using krnl_libc::Thread;
 
 constexpr size_t kPage = 8192; // a multiple of every page size
-#ifdef __mips__
+#ifdef __mips64
 constexpr size_t kDefaultStack = 64 * 1024; // a process has 4 MiB of address space there
 #else
 constexpr size_t kDefaultStack = 256 * 1024;
