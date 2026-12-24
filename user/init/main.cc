@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "../common/klog.h"
+#include "../common/pci_client.h"
 #include "../common/read_all.h"
 #include "../common/volume.h"
 #include "../common/ring_client.h"
@@ -193,6 +194,115 @@ bool remote_login_configured(abi::IoRing& ring) {
     }
     for (size_t i = 0; i < sizeof(buf); ++i) buf[i] = '\0';
     return !disabled;
+}
+
+// One gpu-srv per display device: card 0 has the console, the others follow in /dev/pci order
+struct GpuInstance {
+    ManagedSvc svc;
+    char args[48];
+};
+
+// Port I/O comes with kCapConsole only (task_grant_io), and many drivers use it on any card.
+constexpr uint32_t kGpuCaps = abi::kCapConsole | abi::kCapServer;
+constexpr char kGpuName[] = "gpu-srv";
+
+// Display class, or a 3D add-on of another class beside a VGA card (3dfx Voodoo Graphics, Voodoo2)
+bool gpu_device(const usr::PciRow& r, bool& vga_class) {
+    if (r.len < 27 || r.line[18] != 'c' || r.line[21] != '=') return false;
+    const uint32_t cls = usr::pci_parse_hex(r.line + 22, 2), sub = usr::pci_parse_hex(r.line + 25, 2);
+    vga_class = cls == abi::kPciClassDisplay && sub == 0u;
+    return cls == abi::kPciClassDisplay ||
+           (r.vendor == abi::kPciVend3dfx && (r.device == abi::kPciDev3dfxVoodoo1 || r.device == abi::kPciDev3dfxVoodoo2));
+}
+
+// Legacy VGA reaches the device: it decodes I/O and memory, and every bridge above it forwards VGA
+bool vga_routed(abi::IoRing& ring, const char* pci, uint32_t bdf) {
+    uint32_t cmd = 0;
+    if (!usr::pci_cfg_read32(ring, bdf, abi::kPciRegCommand, &cmd) ||
+        (cmd & (abi::kPciCmdIoSpace | abi::kPciCmdMemSpace)) != (abi::kPciCmdIoSpace | abi::kPciCmdMemSpace))
+        return false;
+    for (uint32_t bus = bdf >> 8, hops = 0; bus && hops < 256u; ++hops) {
+        bool found = false, forwards = false;
+        usr::for_each_pci_row(pci, [&](const usr::PciRow& r) {
+            uint32_t buses = 0, ctl = 0;
+            if (r.len < 27 || usr::pci_parse_hex(r.line + 22, 2) != abi::kPciClassBridge) return true;
+            const uint32_t sub = usr::pci_parse_hex(r.line + 25, 2);
+            if ((sub != 0x04u && sub != abi::kPciSubCardBus) || !usr::pci_cfg_read32(ring, r.bdf, abi::kPciRegBridgeBus, &buses) ||
+                ((buses >> 8) & 0xffu) != bus)
+                return true;
+            found = true;
+            forwards = usr::pci_cfg_read32(ring, r.bdf, abi::kPciRegIrq, &ctl) && (ctl >> 16 & 8u); // bridge control VGA enable
+            bus = buses & 0xffu;
+            return false;
+        });
+        if (!found) return true; // the root bus of another host bridge
+        if (!forwards) return false;
+    }
+    return true;
+}
+
+// card0 gets its arguments; nothing changes with fewer than two devices
+void plan_gpus(abi::IoRing& ring, ManagedSvc& card0, char (&card0_args)[48], usr::Vec<GpuInstance>& more) {
+    usr::Vec<char> pci;
+    usr::Vec<uint32_t> found;
+    size_t console = ~size_t{0};
+    if (!usr::read_all(ring, "/dev/pci", pci)) return;
+    usr::for_each_pci_row(pci.data(), [&](const usr::PciRow& r) {
+        bool vga = false;
+        if (!gpu_device(r, vga)) return true;
+        if (vga && console == ~size_t{0} && vga_routed(ring, pci.data(), r.bdf)) console = found.size();
+        return found.push(r.bdf);
+    });
+    if (found.size() < 2u) return;
+    if (console == ~size_t{0}) console = 0;
+    char bdf[8];
+    usr::pci_format_bdf(bdf, found[console]);
+    // The program name first: a reload from a file names the task after the first word
+    usr::fmt_append(card0_args, 0, "%s pci=%s card=0 console", kGpuName, bdf);
+    card0.args = card0_args;
+    usr::KlogLine(ring).s("[init] gpu-srv card0 pci=").s(bdf).s(" console");
+    for (size_t i = 0; i < found.size(); ++i) {
+        if (i == console) continue;
+        GpuInstance g{{kGpuName, kGpuCaps, -1}, {}};
+        usr::pci_format_bdf(bdf, found[i]);
+        usr::fmt_append(g.args, 0, "%s pci=%s card=%u", kGpuName, bdf, static_cast<unsigned>(more.size() + 1u));
+        if (!more.push(g)) break;
+        usr::KlogLine(ring).s("[init] gpu-srv card").u(more.size()).s(" pci=").s(bdf);
+    }
+    for (GpuInstance& g : more) g.svc.args = g.args; // stable now
+}
+
+// "gpu-srv" names every instance, "gpu-srv@N" the one of card N, other names one daemon
+void named_services(const char* target, ManagedSvc* daemons, size_t n, ManagedSvc& card0, usr::Vec<GpuInstance>& more,
+                    usr::Vec<ManagedSvc*>& out) {
+    const size_t len = usr::cstr_len(kGpuName);
+    if (starts_with(target, kGpuName) && target[len] == '@' && target[len + 1]) {
+        uint32_t card = 0;
+        for (const char* p = target + len + 1; *p; ++p) {
+            if (*p < '0' || *p > '9' || card > 9999u) return;
+            card = card * 10u + static_cast<uint32_t>(*p - '0');
+        }
+        if (!card) (void)out.push(&card0);
+        else if (card <= more.size()) (void)out.push(&more[card - 1u].svc);
+        return;
+    }
+    if (str_eq(target, kGpuName)) {
+        (void)out.push(&card0);
+        for (GpuInstance& g : more) (void)out.push(&g.svc);
+        return;
+    }
+    for (size_t i = 0; i < n; ++i)
+        if (str_eq(daemons[i].name, target)) {
+            (void)out.push(&daemons[i]);
+            return;
+        }
+}
+
+// Instances share a name: only their own task counts
+int32_t live_pid(abi::IoRing& ring, const ManagedSvc& s, bool instances) {
+    if (s.pid < 0) return -1;
+    const int32_t pid = find_live_pid(ring, s.name, s.pid);
+    return instances && str_eq(s.name, kGpuName) && pid != s.pid ? -1 : pid;
 }
 
 bool file_exists(abi::IoRing& ring, const char* path) {
@@ -481,7 +591,7 @@ int32_t sync_control(abi::IoRing& ring, const char* path, bool unmount = false) 
     return rc == static_cast<int32_t>(wr.len) ? abi::kErrOk : abi::kErrIo;
 }
 
-int32_t kexec(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc* daemons,
+int32_t kexec(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc* daemons, usr::Vec<GpuInstance>& gpus,
               usr::Vec<MountedVolume>& volumes) {
     if (!volumes.empty()) {
         usr::KlogLine(ring).s("[init] kexec: unmount ").s(volumes[volumes.size() - 1].at).s(" first");
@@ -516,9 +626,11 @@ int32_t kexec(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc*
 
     // init is single-threaded. No restart or service command runs between these stops and the jump.
     // Stop USB after its clients and start it first if the kernel refuses the handoff.
-    ManagedSvc* const devices[] = {&daemons[6], &daemons[7], &daemons[5], &daemons[13], &svcs[1], &svcs[2], &daemons[11]};
-    ManagedSvc* stopped[sizeof(devices) / sizeof(*devices)]{};
-    size_t count = 0;
+    usr::Vec<ManagedSvc*> devices, stopped;
+    for (GpuInstance& g : gpus) (void)devices.push(&g.svc);
+    ManagedSvc* const fixed[] = {&daemons[6], &daemons[7], &daemons[5], &daemons[13], &svcs[1], &svcs[2], &daemons[11]};
+    (void)devices.append(fixed, sizeof(fixed) / sizeof(*fixed));
+    if (devices.failed() || !stopped.reserve(devices.size())) rc = abi::kErrNoMem;
     for (ManagedSvc* s : devices) {
         if (rc) break;
         if (s->pid <= 0 || find_live_pid(ring, s->name, s->pid) != s->pid) continue;
@@ -534,7 +646,7 @@ int32_t kexec(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc*
                 continue;
             }
             if (status >= 0) {
-                stopped[count++] = s;
+                (void)stopped.push(s);
                 s->pid = -1;
             }
             rc = status == 0 || (status == 128 + abi::kSigTerm && s != &svcs[1] && s != &svcs[2] && s != &daemons[11])
@@ -552,7 +664,7 @@ int32_t kexec(abi::IoRing& ring, const char* path, ManagedSvc* svcs, ManagedSvc*
         affinity.op_flags = abi::kAffinitySet;
         usr::ring_call(ring, affinity);
     }
-    while (count) {
+    for (size_t count = stopped.size(); count;) {
         ManagedSvc* s = stopped[--count];
         s->pid = spawn_with_caps(ring, s->name, s->caps, abi::kSpawnServer, s->args);
         if (s == &svcs[1] && s->pid >= 0) wait_for_service(ring, "/dev/blk0.ctl", s->pid);
@@ -713,6 +825,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const bool graphical = pine_graphical && !vga_console;
 #endif
     bool terminal_started = false;
+    char gpu0_args[48]{};
+    usr::Vec<GpuInstance> gpus; // cards 1..
+    plan_gpus(ring, daemons[6], gpu0_args, gpus);
     if (graphical) {
         ManagedSvc& hid = daemons[5];
         ManagedSvc& gpu = daemons[6];
@@ -730,6 +845,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (gpu.pid >= 0 && stop_service(ring, gpu.name, gpu.pid)) {
             gpu.pid = -1;
         }
+        for (GpuInstance& g : gpus) g.svc.pid = spawn_daemon(ring, g.svc, abi::kSpawnServer);
     }
 #if defined(KRNL_INTERACTIVE) || defined(KRNL_GUI)
     if (!terminal_started && daemons[5].pid < 0)
@@ -790,6 +906,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             supervise_core_svcs(ring, svcs, restarts);
             supervise_daemon(ring, daemons[2], restarts);
             supervise_daemon(ring, usb, restarts);
+            for (GpuInstance& g : gpus) supervise_daemon(ring, g.svc, restarts); // also reaps one without a driver
             continue;
         }
 
@@ -798,6 +915,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 supervise_core_svcs(ring, svcs, restarts);
             }
             supervise_daemon(ring, daemons[2], restarts);
+            for (GpuInstance& g : gpus) supervise_daemon(ring, g.svc, restarts);
             size_t pos = 0;
             for (size_t i = 0; i < kCoreSvcs; ++i) {
                 pos = usr::fmt_append(reply_buf, pos, "%s%s:#%u", i > 0 ? " " : "",
@@ -881,7 +999,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (starts_with(cmd, "kexec ")) {
 #if defined(__x86_64__) || defined(__aarch64__)
                 if (msg.len == clen && msg.req_id && usr::cstr_len(cmd) == clen)
-                    error = kexec(ring, cmd + 6, svcs, daemons, volumes);
+                    error = kexec(ring, cmd + 6, svcs, daemons, gpus, volumes);
 #else
                 error = abi::kErrNotImpl;
 #endif
@@ -906,36 +1024,26 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
             } else if (starts_with(cmd, "start ")) {
-                const char* target = cmd + 6;
-                for (size_t i = 0; i < sizeof(daemons) / sizeof(daemons[0]); ++i) {
-                    if (str_eq(daemons[i].name, target)) {
-                        const int32_t live_pid = (daemons[i].pid >= 0)
-                                                     ? find_live_pid(ring, daemons[i].name, daemons[i].pid)
-                                                     : -1;
-                        if (live_pid < 0) {
-                            if (daemons[i].pid >= 0) {
-                                (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(daemons[i].pid),
-                                                                         0, 0, abi::kWaitNoHang, 25));
-                            }
-                            const uint32_t fl = ((daemons[i].caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u;
-                            daemons[i].pid = spawn_daemon(ring, daemons[i], fl);
-                            daemons[i].gave_up = false;
-                        }
-                        break;
+                usr::Vec<ManagedSvc*> targets;
+                named_services(cmd + 6, daemons, sizeof(daemons) / sizeof(daemons[0]), daemons[6], gpus, targets);
+                for (ManagedSvc* d : targets) {
+                    if (live_pid(ring, *d, !gpus.empty()) >= 0) continue;
+                    if (d->pid >= 0) {
+                        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kWait, static_cast<uint32_t>(d->pid),
+                                                                 0, 0, abi::kWaitNoHang, 25));
                     }
+                    const uint32_t fl = ((d->caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u;
+                    d->pid = spawn_daemon(ring, *d, fl);
+                    d->gave_up = false;
                 }
             } else if (starts_with(cmd, "stop ")) {
-                const char* target = cmd + 5;
-                for (size_t i = 0; i < sizeof(daemons) / sizeof(daemons[0]); ++i) {
-                    if (str_eq(daemons[i].name, target)) {
-                        if (daemons[i].pid >= 0) {
-                            const int32_t live_pid = find_live_pid(ring, daemons[i].name, daemons[i].pid);
-                            failed = live_pid >= 0 && !stop_service(ring, daemons[i].name, live_pid);
-                            if (failed) daemons[i].gave_up = true; // its late end is no crash
-                            else daemons[i].pid = -1;
-                        }
-                        break;
-                    }
+                usr::Vec<ManagedSvc*> targets;
+                named_services(cmd + 5, daemons, sizeof(daemons) / sizeof(daemons[0]), daemons[6], gpus, targets);
+                for (ManagedSvc* d : targets) {
+                    const int32_t live = live_pid(ring, *d, !gpus.empty());
+                    if (d->pid < 0) continue;
+                    if (live >= 0 && !stop_service(ring, d->name, live)) failed = true, d->gave_up = true; // its late end is no crash
+                    else d->pid = -1;
                 }
             } else if (starts_with(cmd, "mount ")) {
                 error = mount_volume(ring, volumes, cmd + 6);
@@ -954,14 +1062,12 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const char* path = p;
                 const size_t plen = usr::cstr_len(path);
                 failed = true;
-                ManagedSvc* svc = nullptr;
-                for (size_t i = 0; plen > 0 && !svc && i < sizeof(daemons) / sizeof(daemons[0]); ++i) {
-                    if (str_eq(daemons[i].name, target)) svc = &daemons[i];
+                usr::Vec<ManagedSvc*> targets;
+                if (plen > 0) named_services(target, daemons, sizeof(daemons) / sizeof(daemons[0]), daemons[6], gpus, targets);
+                for (size_t i = 0; plen > 0 && targets.empty() && i < kCoreSvcs; ++i) {
+                    if (str_eq(svcs[i].name, target)) (void)targets.push(&svcs[i]);
                 }
-                for (size_t i = 0; plen > 0 && !svc && i < kCoreSvcs; ++i) {
-                    if (str_eq(svcs[i].name, target)) svc = &svcs[i];
-                }
-                if (svc) {
+                if (!targets.empty()) {
                     abi::StatInfo st{};
                     abi::Sqe sq = usr::make_sqe(abi::OpCode::kStat, 0, reinterpret_cast<uintptr_t>(path),
                                                 static_cast<uint32_t>(plen), 0, 26);
@@ -1007,11 +1113,14 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                                                    static_cast<uint32_t>(efd), 0, 0, 0, 29));
                                 // The running one stops only when the new one is complete in memory.
                                 ok = ok && !__builtin_memcmp(elf_buf, "\177ELF", 4);
-                                if (ok && svc->pid >= 0) {
-                                    const int32_t live_pid = find_live_pid(ring, svc->name, svc->pid);
-                                    ok = live_pid < 0 || stop_service(ring, svc->name, live_pid);
-                                }
-                                if (ok) {
+                                failed = !ok;
+                                if (!ok) targets.clear();
+                                for (ManagedSvc* svc : targets) {
+                                    const int32_t live = live_pid(ring, *svc, !gpus.empty());
+                                    if (live >= 0 && !stop_service(ring, svc->name, live)) {
+                                        failed = true;
+                                        continue;
+                                    }
                                     const uint32_t sfl = abi::kSpawnElfBuf |
                                         (((svc->caps & abi::kCapServer) != 0) ? abi::kSpawnServer : 0u);
                                     abi::Sqe sp = usr::make_sqe(abi::OpCode::kSpawn, svc->caps,
@@ -1021,7 +1130,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                                     svc->pid = usr::ring_call(ring, sp);
                                     svc->exited_clean = false;
                                     svc->gave_up = false;
-                                    failed = svc->pid < 0;
+                                    failed |= svc->pid < 0;
                                 }
                             } else if (efd >= 0) {
                                 usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose,
