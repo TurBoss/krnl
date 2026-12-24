@@ -3009,6 +3009,7 @@ $(USER_DIR)/fb_probe.o: private USER_CXXFLAGS += '-DFB_PLATFORM_DRIVERS(X)=$(for
 	'-DFB_PLATFORM_RENDER(X)=$(foreach d,$(FB_PLATFORM_$(ARCH)),$(FB_RENDER_$(d)))'
 $(USER_DIR)/fb_probe.o: Makefile
 
+VMWARE_SVGA_OBJS := $(USER_DIR)/fb_vmware_svga_driver.o
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
@@ -3211,6 +3212,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_virgl_tgsi.o \
 	$(USER_DIR)/fb_virgl_pipe.o \
 	$(USER_DIR)/fb_virgl_venus.o \
+	$(VMWARE_SVGA_OBJS) \
 	$(USER_DIR)/fb_bochs.o
 
 # Keep the complete software renderer and PCI drivers within the smaller
@@ -3834,6 +3836,11 @@ $(USER_DIR)/fb_virgl_pipe.o: gpu/drivers/virtio-gpu/virgl_pipe.cc gpu/drivers/vi
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
 $(USER_DIR)/fb_virgl_venus.o: gpu/drivers/virtio-gpu/venus.cc $(VIRGL_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+VMWARE_SVGA_HDRS := $(wildcard gpu/drivers/vmware-svga/*.h) $(FB_DRV_H) gpu/core/util/wait.h $(ABI_HDRS) user/common/ring_client.h
+$(USER_DIR)/fb_vmware_svga_%.o: gpu/drivers/vmware-svga/%.cc $(VMWARE_SVGA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 
