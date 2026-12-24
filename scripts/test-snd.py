@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Programs that play at the same time: what the sound card plays has all their tones, mixed only without a free hardware stream.
 
-Needs make INTERACTIVE=1, the ext2_* programs of test-users.py and those in PROGRAMS below. usage: test-snd.py [hda|ac97|usb|sb16|virtio|dos|guest]...
+Needs make INTERACTIVE=1, the ext2_* programs of test-users.py and those in PROGRAMS below. usage: test-snd.py [hda|ac97|usb|sb16|virtio|dos|record|guest]...
 """
 import array
 import importlib
@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 users = importlib.import_module("test-users")
-PROGRAMS = ["aplay", "sleep", "vrtl"]
+PROGRAMS = ["aplay", "sleep", "vrtl", "dd", "wc"]
 CARDS = {"hda": (["-device", "intel-hda", "-device", "hda-output,audiodev=a"], 1), "ac97": (["-device", "AC97,audiodev=a"], 1),
          "usb": (["-device", "qemu-xhci", "-device", "usb-audio,audiodev=a"], 1),
          "sb16": (["-device", "sb16,audiodev=a"], 0),  # not at 48 kHz: all is mixed
@@ -128,15 +128,16 @@ def test(card):
         return report, g.failed
 
 
-def test_dos(_name):
-    """The Sound Blaster that vrtl has for DOS programs"""
+def test_dos(name):
+    """The Sound Blaster that vrtl has for DOS programs; as "record" on a card whose input has frames, which are silent"""
+    audio = "none,id=a" if name == "record" else None
     with tempfile.TemporaryDirectory(dir="build") as work:
         work = Path(work)
         (work / "root/dos").mkdir(parents=True)
         subprocess.run(["nasm", "-f", "bin", "-o", work / "root/dos/SNDTEST.COM", "tests/vrtl/sndtest.asm"], check=True)
         record = work / "out.wav"
         g = users.Guest(users.make_disk(work, {}), users.free_port(), [],
-                        ["-m", "512M", "-audiodev", f"wav,id=a,path={record},out.frequency=48000,out.channels=2,out.format=s16", *CARDS["hda"][0]])
+                        ["-m", "512M", "-audiodev", audio or f"wav,id=a,path={record},out.frequency=48000,out.channels=2,out.format=s16", "-device", "intel-hda", "-device", "hda-duplex,audiodev=a"])
         report = []
         try:
             wait_for_card(g)
@@ -144,23 +145,30 @@ def test_dos(_name):
             out, step = g.run("cd /dos && vrtl SNDTEST.COM", 30)
             g.passed, g.failed = g.passed + (step == 0), g.failed + (step != 0)
             if step:
-                report.append(f"FAIL dos: step {step}: {out.strip()[-300:]}")
+                report.append(f"FAIL {name}: step {step}: {out.strip()[-300:]}")
+            if audio:  # a program of the host records, too
+                recorded = re.search(r"(\d+) /tmp/recorded", g.run("dd if=/dev/snd/pcmC0D0c of=/tmp/recorded bs=4096 count=6; wc -c /tmp/recorded")[0])
+                ok = recorded and 1000 < int(recorded[1]) <= 6 * 4096 and int(recorded[1]) % 4 == 0  # reads have what is there
+                g.passed, g.failed = g.passed + bool(ok), g.failed + (not ok)
+                if not ok:
+                    report.append(f"FAIL {name}: the host records {recorded and recorded[1]} bytes")
             time.sleep(0.5)
             counted, text = status(g)
-            if counted.get("underruns") != 0:
+            # The start of a recording holds the server of an HDA card: what plays then may drop out once
+            if (audio and not counted.get("rec_frames")) or (not audio and counted.get("underruns") != 0):
                 g.failed += 1
-                report.append(f"FAIL dos: {text.strip()}")
+                report.append(f"FAIL {name}: {text.strip()}")
         finally:
             g.vm.terminate()
             g.vm.wait()
-        for hz, (seconds, level) in DOS_TONES.items():
+        for hz, (seconds, level) in ({} if audio else DOS_TONES).items():
             levels = loudest(record, hz)
             most = max(levels, default=0)
             heard = sum(v > most * 0.85 for v in levels) / 10
             ok = abs(most / level - 1) < 0.2 and abs(heard - seconds) <= 0.25
             g.passed, g.failed = g.passed + ok, g.failed + (not ok)
             report.append(f"{'dos:' if ok else 'FAIL dos:'} {hz} Hz heard {heard} s of {seconds} at {most:.3f} of {level}")
-        report.append(f"test-snd dos: {g.passed} passed, {g.failed} failed")
+        report.append(f"test-snd {name}: {g.passed} passed, {g.failed} failed")
         return report, g.failed
 
 
@@ -213,9 +221,9 @@ def test_guest(_name):
 
 def main():
     users.TOOLS += PROGRAMS
-    cards = sys.argv[1:] or [*CARDS, "dos", "guest"]
+    cards = sys.argv[1:] or [*CARDS, "dos", "record", "guest"]
     with ThreadPoolExecutor(len(cards)) as pool:
-        results = list(pool.map(lambda card: {"dos": test_dos, "guest": test_guest}.get(card, test)(card), cards))
+        results = list(pool.map(lambda card: {"dos": test_dos, "record": test_dos, "guest": test_guest}.get(card, test)(card), cards))
     for report, _ in results:
         print("\n".join(report))
     return any(failed for _, failed in results)

@@ -216,12 +216,14 @@ With `--sound auto`, the default, a guest has a sound card if the host has one (
   and stereo (also by the switch of the Sound Blaster Pro), by single and auto-init DMA of the two 8237A (`dma.cc`), direct
   output, and ADPCM of 2, 2.6 and 4 bits (`sb_adpcm.h`). The program's thread moves the samples by the clock, and 0.5 %
   faster or slower when the host's card drifts away from it. The mixer has the volumes of the samples and the FM part, and
-  the output gain; its levels at reset are the full volume of the host. Recording gives silence.
+  the output gain; its levels at reset are the full volume of the host. Recording takes what the first card of the host
+  records (`sound_in.cc`), and gives silence without one.
 - **FM** (`opl.cc`): writes to the OPL3 at 388h and 220h go to `/dev/snd/opl3` of the host with their times. `vrtl` has the
   timers and the status only: the sound comes from a real chip, whose volume the mixer does not change, or from the
   synthesizer of `snd-srv`.
-- **MIDI** (`midi.cc`): the MPU-401 at 330h in UART mode and the MIDI commands of the DSP go to `/dev/snd/midi`. Nothing comes
-  in from there.
+- **MIDI** (`midi.cc`): the MPU-401 at 330h in UART mode and the MIDI commands of the DSP go to `/dev/snd/midi`. What a
+  real port of the host receives comes back to the program, also with interrupts and time stamps of the DSP; that has not
+  run with a device yet.
 - **Kernels** have a VirtIO sound card (`virtio_snd.cc`) with 4 output streams, each a stream of the host. A buffer returns
   to the guest when the host has played it.
 

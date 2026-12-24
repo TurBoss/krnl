@@ -32,7 +32,7 @@ void Sb16::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
         break;
     case kSbMixerData:
         if (!in) mixer_write(v);
-        else v = _mixer_index == kSbMixerIrqStatus ? _interrupts : _mixer[_mixer_index];
+        else v = _mixer_index == kSbMixerIrqStatus ? _interrupts | (_mpu_irq ? kSbIrqMpu : 0) : _mixer[_mixer_index];
         break;
     case kSbDspReset:
         if (in) break;
@@ -114,7 +114,7 @@ uint32_t Sb16::channel(bool wide) const {
 
 void Sb16::reset() {
     _answers.consume(_answers.size());
-    _missing = 0, _transfer = {}, _interrupts = 0, _speaker = _right = _midi_uart = false, _adpcm = {};
+    _missing = 0, _transfer = {}, _interrupts = 0, _speaker = _right = _midi_uart = _midi_reads = _midi_interrupts = _midi_stamps = false, _adpcm = {};
 }
 
 uint32_t Sb16::arguments(uint8_t c) const {
@@ -198,10 +198,18 @@ void Sb16::carry_out(uint64_t now) {
     case kSbPlayAdpcm4:
     case kSbPlayAdpcm4 + 1: unpack(2, false); break;
     case kSbPlayAdpcm4Auto: unpack(2, true); break;
+    case kSbMidiIn:
+    case kSbMidiIn + 1:
+        _midi_reads = _command == kSbMidiIn || !_midi_interrupts, _midi_interrupts = _midi_reads && _command != kSbMidiIn;
+        _midi.listen();
+        break;
     case kSbMidiUart:
     case kSbMidiUart + 1:
     case kSbMidiUart + 2:
-    case kSbMidiUart + 3: _midi_uart = true; break;
+    case kSbMidiUart + 3:
+        _midi_uart = _midi_reads = true, _midi_interrupts = _command & 1u, _midi_stamps = _command & 2u, _midi_since = now;
+        _midi.listen();
+        break;
     case kSbMidiOut: _midi.put(_args[0], now); break;
     case kSbTimeConstant: {
         const uint32_t rate = 1'000'000u / (256u - _args[0]);
@@ -273,6 +281,7 @@ void Sb16::end_block() {
 void Sb16::frame(int32_t* sides) {
     Transfer& t = _transfer;
     const uint32_t dma = channel(t.wide);
+    if (t.record) return sides[0] = sides[1] = 0, record();
     if (t.packed > 1u) {
         uint8_t byte = 0;
         if (_adpcm.empty()) {
@@ -294,12 +303,11 @@ void Sb16::frame(int32_t* sides) {
             uint8_t bytes[2] = {};
             // 16 bits by an 8-bit channel take two transfers.
             const uint32_t need = t.wide && dma < kDmaPerController ? 2 : 1;
-            const uint8_t silence = t.wide || t.is_signed ? 0 : 0x80;
-            if ((t.record ? _dma.fill(dma, silence, need) : _dma.read(dma, bytes, need)) != need) return;
+            if (_dma.read(dma, bytes, need) != need) return;
             raw = static_cast<uint16_t>(bytes[0] | bytes[1] << 8);
         }
         if (--t.left == 0) end_block();
-        if (t.record || !t.packed) {
+        if (!t.packed) {
             sides[0] = sides[1] = 0;
             continue;
         }
@@ -308,6 +316,33 @@ void Sb16::frame(int32_t* sides) {
         if (!t.stereo) sides[1] = v;
     }
     _right = false;
+}
+
+// A frame of what the host records into the program's memory
+void Sb16::record() {
+    Transfer& t = _transfer;
+    const uint32_t dma = channel(t.wide), need = t.wide && dma < kDmaPerController ? 2 : 1;
+    int16_t in[2];
+    _in.frame(_rate, in);
+    for (uint32_t i = 0; i < t.samples() && t.on; ++i) {
+        const int32_t v = t.stereo ? in[i] : (in[0] + in[1]) / 2;
+        const uint16_t raw = t.wide ? static_cast<uint16_t>(t.is_signed ? v : v ^ 0x8000) : static_cast<uint8_t>((v >> 8) ^ (t.is_signed ? 0 : 0x80));
+        const uint8_t bytes[2] = {static_cast<uint8_t>(raw), static_cast<uint8_t>(raw >> 8)};
+        if (_dma.write(dma, bytes, need) != need) return;
+        if (--t.left == 0) end_block();
+    }
+}
+
+// What has come in, as answers of the DSP: with their times in ms where the program asked for them
+void Sb16::take_midi() {
+    _mpu_irq = _mpu.irq(_now);
+    uint8_t byte = 0;
+    while (_midi_reads && _midi.take(byte, _now)) {
+        const uint64_t ms = (_now - _midi_since) / 1'000'000u;
+        for (uint32_t shift = 0; _midi_stamps && shift < 24; shift += 8) answer(static_cast<uint8_t>(ms >> shift));
+        answer(byte);
+        if (_midi_interrupts) _interrupts |= kSbIrq8;
+    }
 }
 
 void Sb16::make(int16_t* to, uint32_t frames) {
@@ -382,6 +417,7 @@ void Sb16::run(uint64_t now) {
     constexpr uint64_t kLongest = kNsPerSecond / 10, kPause = kNsPerSecond / 2;
     _now = now;
     _opl.run(now), _midi.run(now);
+    take_midi();
     if (!_active || now <= _time) return;
     if (now - _time > kLongest) _time = now - kLongest; // the guest was stopped
     int16_t samples[256 * 2];

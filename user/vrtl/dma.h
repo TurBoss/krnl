@@ -18,7 +18,7 @@ public:
     // A device moves up to `units` bytes, or words on channels 5-7, from or to memory. Returns how many: fewer at the end of
     // the transfer, and none while the channel is masked or goes the other way.
     uint32_t read(uint32_t channel, void* to, uint32_t units) { return move(channel, static_cast<uint8_t*>(to), units, hw::kDmaModeRead); }
-    uint32_t fill(uint32_t channel, uint8_t with, uint32_t units) { return move(channel, &with, units, hw::kDmaModeWrite); }
+    uint32_t write(uint32_t channel, const void* from, uint32_t units) { return move(channel, static_cast<uint8_t*>(const_cast<void*>(from)), units, hw::kDmaModeWrite); }
 
 private:
     struct Channel {

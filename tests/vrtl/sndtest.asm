@@ -303,6 +303,58 @@ start:
         call opl
         mov cx, 6
         call ticks
+
+        step 13 ; a recording of 4096 bytes at 11025 Hz takes 0.37 s and leaves none of them as it was
+        mov di, [buffer_at]
+        mov cx, BUFFER
+        mov al, 0x55
+        rep stosb
+        mov al, 5
+        out 0x0A, al
+        out 0x0C, al
+        mov al, 0x45 ; to memory, once
+        out 0x0B, al
+        mov eax, [physical]
+        out 0x02, al
+        mov al, ah
+        out 0x02, al
+        shr eax, 16
+        out 0x83, al
+        mov al, (BUFFER - 1) & 0xFF
+        out 0x03, al
+        mov al, (BUFFER - 1) >> 8
+        out 0x03, al
+        mov al, 1
+        out 0x0A, al
+        mov word [interrupts], 0
+        call now
+        mov [since], ax
+        dsp 0x40
+        dsp 256 - 1000000 / 11025
+        dsp 0x24
+        dsp (BUFFER - 1) & 0xFF
+        dsp (BUFFER - 1) >> 8
+        mov cx, 20
+        call wait_block
+        step 14 ; in its time
+        call now
+        sub ax, [since]
+        cmp ax, 5
+        jb fail
+        cmp ax, 9
+        ja fail
+        step 15 ; all of it
+        mov di, [buffer_at]
+        mov cx, BUFFER
+        mov al, 0x55
+        repne scasb
+        je fail
+
+        step 16 ; nothing comes in by MIDI
+        mov dx, 0x331
+        in al, dx
+        test al, 0x80
+        jz fail
         mov byte [current], 0
 fail:
         mov dx, SB + 6 ; stop

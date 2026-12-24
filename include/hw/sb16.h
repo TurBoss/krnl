@@ -23,7 +23,9 @@ enum SbCommand : uint8_t {
     kSbDirectIn = 0x20,
     kSbRecord8 = 0x24,
     kSbRecord8Auto = 0x2C,
-    kSbMidiUart = 0x34, // to 0x37: what is written then is MIDI, until a reset
+    kSbMidiIn = 0x30,     // what comes in is read like answers; + 1: with an interrupt, until the same command again
+    kSbMidiUart = 0x34,   // what is written then is MIDI, until a reset; + 1: an interrupt for what comes in,
+                          // + 2: with the time in ms in three bytes before each byte
     kSbMidiOut = 0x38,
     kSbTimeConstant = 0x40, // 256 - 1000000 / rate
     kSbPlayRate = 0x41,     // high byte first
@@ -75,7 +77,7 @@ enum SbMixer : uint8_t {
     kSbMixerIrqStatus = 0x82,  // bit 0: 8-bit, 1: 16-bit, 2: MPU-401
 };
 inline constexpr uint8_t kSbProStereo = 0x02;
-inline constexpr uint8_t kSbIrq8 = 1, kSbIrq16 = 2;
+inline constexpr uint8_t kSbIrq8 = 1, kSbIrq16 = 2, kSbIrqMpu = 4;
 inline constexpr uint8_t kSbIrqs[] = {2, 5, 7, 10};
 
 } // namespace hw

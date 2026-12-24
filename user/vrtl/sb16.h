@@ -10,6 +10,7 @@
 #include "midi.h"
 #include "opl.h"
 #include "sb_adpcm.h"
+#include "sound_in.h"
 #include "sound_out.h"
 
 namespace vrtl {
@@ -29,7 +30,7 @@ public:
     void run(uint64_t now);
     uint64_t due() const;
     uint32_t irq_line() const { return _irq_line; }
-    bool irq() const { return _interrupts; }
+    bool irq() const { return _interrupts || _mpu_irq; }
 
 private:
     struct Transfer {
@@ -52,6 +53,8 @@ private:
     void end_block();
     void make(int16_t* to, uint32_t frames);
     void frame(int32_t* sides); // the next one by DMA
+    void record();
+    void take_midi();
     uint32_t channel(bool wide) const;
     void mixer_write(uint8_t v);
     void mixer_defaults();
@@ -61,7 +64,8 @@ private:
     Dma& _dma;
     SoundOut _out;
     Opl _opl;
-    MidiOut _midi;
+    MidiPort _midi;
+    SoundIn _in;
     Mpu401 _mpu{_midi};
     SbAdpcm _adpcm;
     uint64_t _now = 0, _time = 0, _last_sound = 0; // _time: played until then
@@ -72,6 +76,8 @@ private:
     uint8_t _last_answer = 0, _command = 0, _args[4] = {}, _test = 0;
     uint32_t _missing = 0, _arg_count = 0;
     bool _resetting = false, _speaker = false, _midi_uart = false;
+    bool _midi_reads = false, _midi_interrupts = false, _midi_stamps = false, _mpu_irq = false; // of what comes in
+    uint64_t _midi_since = 0;
     uint32_t _sample_rate = 11025;
     bool _by_constant = false; // set by a time constant, for all channels together
     uint32_t _block = 1;
