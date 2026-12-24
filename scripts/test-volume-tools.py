@@ -20,7 +20,7 @@ sys.path.insert(0, "scripts")
 fat = importlib.import_module("test-fat")
 links = importlib.import_module("test-readonly-links")
 
-TOOLS = ("cat", "cp", "sync", "cmp", "ls", "mkdir", "rm", "seq", "mkfs.ext2", "mkfs.fat", "mkfs.exfat", "mkfs.btrfs", "fsck.fat", "fsck.exfat", "fsck.btrfs", "btrfs")
+TOOLS = ("cat", "cp", "sync", "cmp", "ls", "mkdir", "rm", "ln", "mv", "stat", "seq", "mkfs.ext2", "mkfs.fat", "mkfs.exfat", "mkfs.btrfs", "fsck.fat", "fsck.exfat", "fsck.btrfs", "btrfs")
 FLAGS = "-std=c++20 -O1 -fsanitize=address,undefined -I. -Ifs/btrfs-srv -Iinclude -Iuser".split()
 MIB = 1 << 20
 
@@ -86,6 +86,17 @@ def damaged(directory, tools):
     return disks
 
 
+def hard_links(guest, at):
+    """Names of one file, also so many that Linux and krnl need a second kind of item for them"""
+    guest.run(f"mkdir {at}/links && echo one > {at}/links/a && ln {at}/links/a {at}/links/b && echo two > {at}/links/b && cat {at}/links/a", "two")
+    guest.run(f"ln {at}/links/a {at}/links/b", "File exists", status=1)
+    guest.run(f"ln {at}/links {at}/made/dir", status=1)
+    guest.run(f"for i in $(seq 1 90); do ln {at}/links/a {at}/links/{'n' * 150}$i || break; done; stat -c %h {at}/links/a", "92")
+    guest.run(f"for i in $(seq 1 2 90); do rm {at}/links/{'n' * 150}$i || break; done; mv {at}/links/{'n' * 150}90 {at}/made/moved && stat -c %h {at}/made/moved", "47")
+    guest.run(f"btrfs subvolume create {at}/work && ln {at}/links/a {at}/work/a", "ross-device", status=1)
+    guest.run(f"ln {at}/links/a /ext2/a", "ross-device", status=1)
+
+
 def make_and_use(guest, disk, device, mkfs, force, fsck):
     at = f"/{disk.name}"
     guest.run(f"{mkfs} {device}", timeout=60)
@@ -97,6 +108,7 @@ def make_and_use(guest, disk, device, mkfs, force, fsck):
     guest.run(f"mkdir {at}/made")
     guest.run(f"for i in {' '.join(map(str, range(30)))}; do echo $i > '{at}/made/Entry number '$i || break; done")
     if fsck == "fsck.btrfs":
+        hard_links(guest, at)
         guest.run(f"btrfs subvolume snapshot {at} {at}/snap")
         guest.run(f"rm {at}/new.bin")
         guest.run(f"cp /ext2/new {at}/new.bin")
@@ -106,10 +118,12 @@ def make_and_use(guest, disk, device, mkfs, force, fsck):
     if fsck:
         guest.run(f"{fsck} {device}")
     if fsck == "fsck.btrfs":
-        guest.run(f"{fsck} -d {device}", "2 subvolumes")
+        guest.run(f"{fsck} -d {device}", "3 subvolumes")
     guest.run(f"(echo mount {device} {at} > /proc/svc)")
     guest.run(f"cmp /ext2/new {at}/new.bin")
     guest.run(f"cat '{at}/made/Entry number 29'", "29")
+    if fsck == "fsck.btrfs":
+        guest.run(f"cat {at}/snap/made/moved && stat -c %h {at}/links/b", "47")
     guest.run(f"(echo umount {at} > /proc/svc)")
     fat.passed(f"{disk.name}: {mkfs}, used{', ' + fsck if fsck else ''}")
 

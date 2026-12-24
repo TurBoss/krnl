@@ -49,6 +49,11 @@ public:
         return may(dir, kMayWrite | kMayExec) && ((dir.mode & 01000u) == 0 || owns(f) || owns(dir));
     }
 
+    // A hard link keeps a file and its blocks alive, so it takes more than being able to name the file.
+    bool may_link(const Owner& f, bool regular) const {
+        return owns(f) || (regular && (f.mode & 06000u) == 0 && may(f, kMayRead | kMayWrite));
+    }
+
     // Of a new file in dir, which passes on its group with the set-group-id bit.
     Owner creates(const Owner& dir, uint16_t mode, bool is_dir) const {
         const bool inherit = (dir.mode & 02000u) != 0;

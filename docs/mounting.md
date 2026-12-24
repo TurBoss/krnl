@@ -71,7 +71,7 @@ In a shared directory with the sticky bit, as `/tmp`, only links of the user or 
 
 `rmdir` passes `kUnlinkDir` with `kUnlink`: the server refuses a file with `kErrNotDir`. A directory with entries is neither removed nor replaced
 (`kErrNotEmpty`). `rename` between two mounts fails with `kErrXDev`, and `mv` copies then. A mount point cannot be renamed (`kErrBusy`). Hard links
-(`kLink`, `ln`, `link()`) work as `rename` does. Only `ext2-srv` has them, others refuse with `kErrNotImpl`, which programs see as `EPERM`.
+(`kLink`, `ln`, `link()`) work as `rename` does. `ext2-srv` and `btrfs-srv` have them, others refuse with `kErrNotImpl`, which programs see as `EPERM`.
 The paths of the `.ctl` commands of `ext2-srv` follow links within the volume only.
 
 `scripts/test-readonly-links.py` lets Linux fill UDF and HFS+ volumes in QEMU, and follows the links on these, ISO 9660, squashfs and btrfs in a guest.
@@ -123,8 +123,8 @@ A power cut leaves the volume as of the last commit, and so does an error in a t
 metadata (1 GiB on more than 50 GiB), but not more than a tenth of the device. It does not remove empty ones; Linux does. Some metadata stays
 reserved, so that files can be removed from a full volume.
 
-The top level tree is mounted, whatever the default subvolume is. Subvolumes and snapshots are directories in it. Files cannot be moved from
-one to another, only copied, and `rmdir` removes an empty one. The rest is up to a tool:
+The top level tree is mounted, whatever the default subvolume is. Subvolumes and snapshots are directories in it. Files cannot be moved or have
+hard links from one to another, only copied, and `rmdir` removes an empty one. The rest is up to a tool:
 
 ```
 btrfs subvolume create /btrfs/work

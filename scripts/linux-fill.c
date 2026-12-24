@@ -174,6 +174,12 @@ static void change_at_random(int count, int with_fsync) {
             if (rename(path, other) == 0 && rand() % 2) strcpy(path, other);
         } else if (what == 12) {
             if (link(path, other) == 0 && rand() % 2) strcpy(path, other);
+            for (int n = rand() % 5 ? 0 : 40; n > 0; --n) { // more names than fit into one item
+                char many[300];
+                snprintf(many, sizeof(many), "%.*s%0200d", (int)(strrchr(other, '/') ? strrchr(other, '/') + 1 - other : 0), other, rand() % 60);
+                if (rand() % 3) (void)!link(path, many);
+                else unlink(many);
+            }
         } else if (what < 15) {
             if (is_dir) rmdir(path);
             else unlink(path);

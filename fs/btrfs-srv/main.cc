@@ -206,6 +206,16 @@ int32_t remove_subvol(btrfs::BtrfsFs& fs, const Walked& w) {
     return fs.delete_subvol(w.dir, w.name, w.len) ? abi::kErrOk : abi::kErrIo;
 }
 
+int32_t make_hard_link(btrfs::BtrfsFs& fs, const usr::Client& who, Walked& file, const Walked& to) {
+    btrfs::BtrfsInode& n = file.node;
+    if (n.is_dir) return abi::kErrPerm;
+    if (n.root != to.dir.root) return abi::kErrXDev;
+    if (!who.may_link(Tree::owner(n), (n.mode & 0170000u) == 0100000u) || !fs.can_change(n) || !fs.can_link(n, to.dir, to.name, to.len)) return abi::kErrPerm;
+    if (!fs.link_in(n, to.dir, to.name, to.len)) return abi::kErrIo;
+    refresh_open_inodes(n);
+    return abi::kErrOk;
+}
+
 void close_fid(btrfs::BtrfsFs& fs, uint32_t fid) {
     if (!g_fids.open(fid)) return;
     const OpenFid f = g_fids[fid - 1u];
@@ -661,8 +671,24 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
             }
-        } else if (op == static_cast<uint32_t>(abi::OpCode::kLink)) { // not made here, but the path may lead to where they are
-            reply_status = usr::refuse_change<btrfs::BtrfsInode>(tree, ring, msg);
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kLink)) {
+            const usr::IpcRenamePaths rp(ring, msg);
+            if (fs.read_only) {
+                reply_status = usr::refuse_change<btrfs::BtrfsInode>(tree, ring, msg);
+            } else if (!rp.ok()) {
+                reply_status = abi::kErrInval;
+            } else {
+                const char *src = rp.src(), *dst = rp.dst();
+                size_t slen = rp.slen(), dlen = rp.dlen();
+                skip_mount(at, src, slen);
+                skip_mount(at, dst, dlen);
+                const usr::Client who(ring, msg);
+                Walked from, to;
+                int32_t to_found = 0;
+                reply_status = usr::walk_rename(tree, who, src, slen, dst, dlen, from, to, to_found);
+                if (reply_status == abi::kErrOk) reply_status = usr::may_create(tree, who, to_found, to);
+                if (reply_status == abi::kErrOk) reply_status = make_hard_link(fs, who, from, to);
+            }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
             if (fs.read_only) {
                 reply_status = usr::refuse_change<btrfs::BtrfsInode>(tree, ring, msg);

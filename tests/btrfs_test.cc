@@ -663,9 +663,55 @@ void test_xxh64_dup_metadata() {
     std::printf("[PASS] XXH64 + DUP metadata 16KiB nodesize + CSUM & mirror check\n");
 }
 
+// Names that do not fit into the INODE_REF item go into INODE_EXTREF items, which the volume must have as a feature.
+void test_hard_links() {
+    for (const bool extended : {true, false}) {
+        RamDisk disk;
+        ImageCfg cfg{};
+        format_btrfs(disk, cfg);
+        btrfs::BtrfsFs fs{};
+        fs.io = make_io(disk, true);
+        CHECK(fs.probe_and_mount(true) && !fs.read_only);
+        if (extended) fs.incompat_flags |= btrfs::kIncompatExtendedIref;
+        else fs.incompat_flags &= ~btrfs::kIncompatExtendedIref;
+        btrfs::BtrfsInode f{}, dir{};
+        size_t wrote = 0;
+        CHECK(fs.create_entry(fs.root_inode, "file", 4, 0100644u, 0, 0, &f) && fs.write_file(f, 0, reinterpret_cast<const uint8_t*>("text"), 4, &wrote));
+        CHECK(fs.create_entry(fs.root_inode, "dir", 3, 0040755u, 0, 0, &dir) && !fs.link_in(dir, dir, "loop", 4));
+        const auto name = [](uint32_t i) { return std::string(200, 'n') + std::to_string(i); };
+        const auto items = [&](uint8_t type) {
+            size_t n = 0;
+            CHECK(fs.btree_scan(fs.top().bytenr, btrfs::BtrfsKey{f.ino, type, 0}, btrfs::BtrfsKey{f.ino, type, ~0ULL}, [&](const btrfs::BtrfsKey&, const uint8_t*, size_t) { return ++n != 0; }));
+            return n;
+        };
+        uint32_t made = 0;
+        while (made < 300 && fs.link_in(f, dir, name(made).data(), name(made).size())) ++made;
+        CHECK(!fs.aborted && f.nlink == made + 1u && (extended ? made == 300 && items(btrfs::kKeyInodeExtref) > 100 : made > 10 && made < 300 && items(btrfs::kKeyInodeExtref) == 0));
+        CHECK(!fs.link_in(f, dir, name(0).data(), name(0).size()) && !fs.aborted); // it is there
+        const std::string from = "file", to = "dir/" + name(1000);
+        CHECK(fs.rename_entry(from.data(), from.size(), to.data(), to.size()) == extended && !fs.aborted);
+        for (uint32_t i = 0; i < made; ++i) {
+            const std::string path = "dir/" + name(i * 7919u % made);
+            if (!fs.resolve_path(path.data(), path.size(), &f)) continue;
+            CHECK(fs.unlink_entry(path.data(), path.size()));
+        }
+        CHECK(fs.commit_transaction() && fs.probe_and_mount(true));
+        const std::string& left = extended ? to : from;
+        uint8_t text[4];
+        size_t got = 0;
+        CHECK(fs.resolve_path(left.data(), left.size(), &f) && f.nlink == 1 && items(btrfs::kKeyInodeExtref) + items(btrfs::kKeyInodeRef) == 1);
+        CHECK(fs.read_file(f, 0, text, 4, &got) && got == 4 && std::memcmp(text, "text", 4) == 0);
+        f.nlink = btrfs::kMostLinks;
+        CHECK(!fs.link_in(f, fs.root_inode, "more", 4) && !fs.aborted);
+        verify_all_trees(fs, disk, false);
+    }
+    std::printf("[PASS] hard links with and without extended references\n");
+}
+
 } // namespace
 
 int main() {
+    test_hard_links();
     test_multidevice_rejected();
     test_compat_ro_fallback();
     test_refused_volumes();

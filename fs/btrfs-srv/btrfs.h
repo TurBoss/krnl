@@ -25,6 +25,7 @@ constexpr uint32_t kFewestCached         = 32u; // nodes
 constexpr size_t   kWriteRun             = 256u << 10; // bytes of neighbouring nodes that are written together
 constexpr uint64_t kMostReserved         = 512ULL << 20; // bytes of metadata for a commit, as in Linux
 constexpr uint64_t kChangeSpace          = 256u; // bytes in half full leaves for the items of a node, in the extent and free space tree
+constexpr uint32_t kMostLinks            = 65535u; // as in Linux
 constexpr uint64_t kSpareNodes           = 128u;  // of metadata, that removing files can still use
 
 // --- Checksums (CRC32C Castagnoli & XXH64) ---
@@ -1941,16 +1942,23 @@ struct BtrfsFs {
         return change_size_of_dir(tree, dir, nlen, false);
     }
 
+    // The item that takes another name of an inode, with those that it has. False if there is no space for the name.
+    bool place_inode_ref(const TreeRoot& tree, uint64_t ino, uint64_t dir, const char* name, size_t nlen, BtrfsKey* key, usr::Vec<uint8_t>& refs) {
+        const bool extended = (incompat_flags & kIncompatExtendedIref) != 0;
+        const size_t most = nodesize - kHeaderSize - kItemSize;
+        *key = BtrfsKey{ino, kKeyInodeRef, dir};
+        (void)read_item(tree, *key, refs);
+        if (refs.size() + kInodeRefHeaderSize + nlen <= (extended ? most / 4u : most)) return true;
+        *key = extref_key(ino, dir, name, nlen);
+        (void)read_item(tree, *key, refs);
+        return extended && refs.size() + kInodeExtrefHeaderSize + nlen <= most;
+    }
+
     bool add_inode_ref(TreeRoot& tree, uint64_t ino, uint64_t dir, const char* name, size_t nlen, uint64_t index) {
-        BtrfsKey key{ino, kKeyInodeRef, dir};
+        BtrfsKey key{};
         usr::Vec<uint8_t> refs;
-        (void)read_item(tree, key, refs);
-        size_t at = refs.size(), header = kInodeRefHeaderSize;
-        if (at + header + nlen > (nodesize - kHeaderSize) / 4u) {
-            key = extref_key(ino, dir, name, nlen);
-            (void)read_item(tree, key, refs);
-            at = refs.size(), header = kInodeExtrefHeaderSize;
-        }
+        if (!place_inode_ref(tree, ino, dir, name, nlen, &key, refs)) return abort_changes("no space for a name of an inode");
+        const size_t at = refs.size(), header = key.type == kKeyInodeExtref ? kInodeExtrefHeaderSize : kInodeRefHeaderSize;
         if (!refs.resize(at + header + nlen)) return false;
         uint8_t* p = refs.data() + at;
         if (header == kInodeExtrefHeaderSize) wr_le64(p, dir), p += 8;
@@ -2534,6 +2542,26 @@ struct BtrfsFs {
                (child.nlink > 0u || change_item(tree, BtrfsKey{kOrphanObjectId, kKeyOrphanItem, child.ino}, &kNoData, 0));
     }
 
+    // Another name for a file, in a directory of the same subvolume. False with the volume as it was if the inode cannot have it.
+    bool link_in(BtrfsInode& file, const BtrfsInode& dir, const char* name, size_t nlen) {
+        TreeRoot& tree = tree_of(file);
+        if (!can_change(file) || file.root != dir.root || file.is_dir || nlen == 0 || nlen > 255u || !make_room() || !can_link(file, dir, name, nlen)) return false;
+        DirEntry there{};
+        if (dir_lookup(tree, dir.ino, name, nlen, &there)) return false;
+        if (!add_dir_entry(tree, dir.ino, file.ino, file.is_symlink ? kFtSymlink : kFtRegFile, name, nlen)) return false;
+        ++file.nlink;
+        file.ctime_sec = now_sec();
+        file.ctime_nsec = 0;
+        ++file.sequence;
+        return write_inode_item(file);
+    }
+
+    bool can_link(const BtrfsInode& file, const BtrfsInode& dir, const char* name, size_t nlen) {
+        BtrfsKey key{};
+        usr::Vec<uint8_t> refs;
+        return file.nlink != 0 && file.nlink < kMostLinks && place_inode_ref(tree_of(file), file.ino, dir.ino, name, nlen, &key, refs);
+    }
+
     bool rename_entry(const char* src, size_t slen, const char* dst, size_t dlen) {
         BtrfsInode sp{}, dp{};
         const char *sleaf = nullptr, *dleaf = nullptr;
@@ -2550,6 +2578,10 @@ struct BtrfsFs {
         if (!lookup(sp, sleaf, sllen, &sent, &entry) || sent.ino == kEmptySubvolIno || (sp.root != dp.root && !entry.is_subvol)) return false;
         const bool same_dir = sp.root == dp.root && sp.ino == dp.ino;
         if (same_dir && sllen == dllen && __builtin_memcmp(sleaf, dleaf, sllen) == 0) return true;
+
+        BtrfsKey ref_key{};
+        usr::Vec<uint8_t> refs;
+        if (!entry.is_subvol && !place_inode_ref(tree, sent.ino, dp.ino, dleaf, dllen, &ref_key, refs)) return false;
 
         // If destination exists, remove it first (must be file or empty dir).
         if (dir_lookup(tree_of(dp), dp.ino, dleaf, dllen, &there)) {
