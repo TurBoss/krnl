@@ -48,7 +48,7 @@ equal operands occur, four random). Random programs fold every temp and the arra
 the directed and 80% of the random flips; at 2026-12-24 94% (421/450, with spilled programs) and 88% (2589/2929),
 after multisampling 93% (530/570) and 89% (2578/2912), after texture ops 92% (562/610), after storage buffers
 91% (996/1090; the survivors left are mostly select conditions at bounds no test value hits), after images 90%
-(1250/1390) and 89% (2578/2912).
+(1250/1390), after compute 88% (1622/1835) and 89% (2578/2912).
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -194,6 +194,14 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   index of a 64-bit slot (agx_state.c:3565-3700); consecutive counting draws share a slot, a non-counting draw or
   `pass_query_boundary()` (to be called at query begin and end) starts the next one. `PassWords::oq_slots` sizes
   the zeroed visibility buffer of the render command (`isp_oclqry_base`, agx_pipe.c:1393); a query sums its slots.
+- Compute (`pipe_dispatch`, offered when the `Backend` has `submit_compute`): each dispatch appends a CDM launch to
+  the open `ComputePass` (the stream starts with barrier 0x168, every launch ends with the full barrier 0xfffff
+  and a terminate that the next dispatch rewrites into a stream link, libagx_dgc.h:223-412). Launch word 0 is the
+  counts word without CF bindings, mode 1 for indirect dispatches with the address of the three workgroup counts.
+  USC words: textures, samplers, uniforms, threadgroup memory (layout 0x24, `Program::local_bytes` in 256-byte
+  groups), shader stage 3, registers with unk 4 = 0 as gallium's compute path, no preshader. `kNumGroups` reads
+  the grid words through `kGridAddr`: an uploaded copy for direct dispatches, the indirect buffer itself. Draws
+  flush the dispatches before them and dispatches the open render pass; the backend runs commands in submit order.
 - The pipe hooks are installed by `attach_pipe` once a `Backend` submits render commands; until then gpu-srv keeps
   its software pipeline (`driver.cc` leaves `hw_3d_accel` off).
 
@@ -206,13 +214,17 @@ blending, dual source, logic ops and colour masks per target; sampler LOD bias, 
 without a shader point size, up to 8 clip distances, 2 and 4 samples with sample mask, alpha to coverage and
 one, Txf/Txs of multisampled textures, unscaled blits and resolves, depth and stencil textures in the driver layout.
 Txd/Tg4/Lodq and texel offsets of sampled lookups. Storage buffer loads, stores and atomics in both stages
-(16 bindings each), storage images (16 units each), MemBar, early fragment tests.
+(16 bindings each), storage images (16 units each), MemBar, early fragment tests. Compute shaders: local, group
+and global ids and the local index from special registers (48-51, 0-2, 80-82), group counts, shared memory with
+loads, stores and atomics (`threadgroup_load/store/atomic`, one dword each with the bounds rule of `sw_compute`:
+accesses outside the shared bytes go to 16 scratch bytes after them), Barrier as Mesa's sequence around
+`threadgroup_barrier`, 32 storage buffers and 32 images, workgroups up to 1024 threads and 32 KiB shared memory.
 Integer division by reciprocal with two corrections; min/max with the IR's NaN rule by two `fcmpsel`;
 sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 
-Refused with an error: buffer textures and buffer images, multisampled images, shared memory, VoteAny, interpolation ops, per-sample inputs and sample shading, cull distances, clip distances as fragment
+Refused with an error: buffer textures and buffer images, multisampled images, VoteAny, interpolation ops, per-sample inputs and sample shading, cull distances, clip distances as fragment
 inputs, layer and viewport outputs,
-geometry/tessellation/compute stages, logic ops on sRGB targets.
+geometry/tessellation stages, compute input sets (`lower_cs_sets`), logic ops on sRGB targets.
 
 ## Open before attach_pipe
 
@@ -227,6 +239,8 @@ geometry/tessellation/compute stages, logic ops on sRGB targets.
   recording their slot ranges from `pass_query_boundary()` and summing them after the pass.
 - Multisampling: the render command's samples, sample size and multisample control from `PassWords`; caps keep
   `samples_bits` 0 until occlusion query hooks exist.
+- Compute: the firmware compute command from `ComputePass` (CDM stream base, the helper program and scratch for
+  `ComputePass::scratch`), ordered with the render commands.
 
 ## UNVERIFIED
 
@@ -281,5 +295,9 @@ geometry/tessellation/compute stages, logic ops on sRGB targets.
 - Storage: the `atomic` encoding (applegpu models bits 45-46 as one field that selects 64-bit min/max with
   cmpxchg; Mesa's reading is used), the hardware dropping helper stores, NaN depth under ALWAYS for NEVER, the
   barrier sequence, and that writes of a pass are visible to later passes without more than the pass end.
+- Compute: the CDM block layouts and barrier bits, registers unk 4 (0 in gallium's compute path, 1 in the linked
+  path), which SIMD group a thread index lands in (x fastest, 32 threads each assumed by the interpreter),
+  threadgroup memory starting undefined, `threadgroup_atomic` bit 40 for cmpxchg (applegpu 0x81, Mesa 0x80 is
+  used), the local memory index register form (Mesa's half index), the SR numbers of the compute positions.
 - Depth/stencil textures: sampling the ZS planes with the colour texture descriptor (Mesa samples them through the
   same ail layouts, but the zs flag of the layout is not checked against the descriptor here).

@@ -49,6 +49,8 @@ enum class UniformKind : uint8_t {
     // Atomics of image unit a, in 4-byte elements: b = 0 layer stride, 1 log2 tile width, 2 log2 tile height, 3 a row
     // of tiles, 4 a tile; 5 the formats atomics take (1 R32 integer, 2 R32 float with exchange) (layout.cc offset())
     kImgAtom,
+    kGridAddrLo, // CS: GPU address of the three u32 workgroup counts of the dispatch (kNumGroups)
+    kGridAddrHi,
 };
 
 struct Uniform {
@@ -92,7 +94,7 @@ struct Key {
     uint8_t clip_planes = 0;       // vertex shaders: enabled clip distances (Raster::clip_mask)
     // Fragment shaders: samples per pixel (1, 2 or 4) and the API sample mask of them (GL 4.6 14.9.3)
     uint8_t samples = 1, sample_mask = 0xff;
-    uint16_t img_slice = 0; // image units bound to one slice of a 3D texture (pipe::Image::slice)
+    uint32_t img_slice = 0; // image units bound to one slice of a 3D texture (pipe::Image::slice)
     // Samples whose coverage value (s + 0.5) / samples colour 0 alpha does not reach are killed; colour alphas 1
     bool alpha_to_coverage = false, alpha_to_one = false;
     bool depth_never = false; // fragment shaders writing memory: the depth function is NEVER (late test of NaN)
@@ -120,6 +122,7 @@ struct Program {
     bool stores = false;        // writes storage buffers or images
     // Highest image unit + 1; unit u reads through texture state tex_units + 2u, stores through the PBE at + 1
     uint32_t images = 0;
+    uint32_t local_bytes = 0;   // CS: threadgroup memory, the module's shared bytes and 16 scratch bytes
     const char* error = nullptr;
 };
 

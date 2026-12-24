@@ -648,4 +648,43 @@ void Usc::fragment_props(const FragmentProps& p) {
     good &= k.ok;
 }
 
+uint32_t pack_cdm_launch(const CdmLaunch& l, uint8_t out[kCdmLaunchBytes]) {
+    Pack k(out, kCdmLaunchBytes);
+    Counts c = l.counts;
+    c.cf_bindings = 0, c.background = false;
+    k.f(0, 32, counts_word(c, &k));
+    k.f(27, 2, l.indirect ? 1u : 0u);
+    if (l.pipeline >> 32 || l.pipeline & 63) k.ok = false;
+    k.shr(32 + 6, 26, l.pipeline, 6);
+    if (l.indirect) {
+        if (l.indirect >> 40 || l.indirect & 3) k.ok = false;
+        k.f(64, 8, l.indirect >> 32);
+        k.f(96, 32, l.indirect & 0xfffffffcu);
+    } else {
+        for (uint32_t i = 0; i < 3; ++i) k.f(64 + 32 * i, 32, l.global[i]);
+    }
+    const uint32_t lo = l.indirect ? 128 : 160;
+    for (uint32_t i = 0; i < 3; ++i) k.f(lo + 32 * i, 32, l.local[i]);
+    return k.ok ? (lo + 96) / 8 : 0u;
+}
+
+void pack_cdm_barrier(uint32_t bits, uint8_t out[kCdmBarrierBytes]) {
+    Pack k(out, kCdmBarrierBytes);
+    k.f(0, 29, bits);
+    k.f(29, 3, 3);
+}
+
+void pack_cdm_terminate(uint8_t out[kCdmEndBytes]) {
+    Pack k(out, kCdmEndBytes);
+    k.f(29, 3, 2);
+}
+
+bool pack_cdm_link(uint64_t target, uint8_t out[kCdmEndBytes]) {
+    Pack k(out, kCdmEndBytes);
+    k.f(0, 8, target >> 32);
+    k.f(29, 3, 1);
+    k.f(32, 32, target & 0xffffffffu);
+    return !(target >> 40) && k.ok;
+}
+
 } // namespace fb::apple_agx::desc

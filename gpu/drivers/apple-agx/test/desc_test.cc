@@ -509,6 +509,43 @@ void t_formats() {
 }
 
 // Cases of Mesa 26.2.7 src/asahi/lib/tests/test-tilebuffer.cpp:23-154
+// CDM blocks (cmdbuf.xml:999-1098): words as libagx_dgc.h and agx_state.c write them
+void t_cdm() {
+    auto w = [](const uint8_t* p, uint32_t i) { return uint32_t(p[4 * i]) | uint32_t(p[4 * i + 1]) << 8 | uint32_t(p[4 * i + 2]) << 16 | uint32_t(p[4 * i + 3]) << 24; };
+    desc::CdmLaunch l;
+    l.counts.uniforms = 70, l.counts.textures = 3, l.counts.cf_bindings = 5;
+    l.pipeline = 0x12340;
+    l.global[0] = 32, l.global[1] = 12, l.global[2] = 1;
+    l.local[0] = 16, l.local[1] = 4, l.local[2] = 1;
+    uint8_t b[desc::kCdmLaunchBytes];
+    check_eq("direct launch bytes", desc::pack_cdm_launch(l, b), 32);
+    check_eq("launch word 0: counts without CF bindings, mode 0", w(b, 0), 2u << 1 | 1u << 4 | 1u << 12);
+    check_eq("launch word 1: pipeline", w(b, 1), 0x12340);
+    check_eq("global x", w(b, 2), 32), check_eq("global y", w(b, 3), 12), check_eq("global z", w(b, 4), 1);
+    check_eq("local x", w(b, 5), 16), check_eq("local y", w(b, 6), 4), check_eq("local z", w(b, 7), 1);
+    l.indirect = 0x4000070004ull;
+    check_eq("indirect launch bytes", desc::pack_cdm_launch(l, b), 28);
+    check_eq("indirect mode 1", w(b, 0) >> 27 & 3, 1);
+    check_eq("indirect address 39:32", w(b, 2), 0x40);
+    check_eq("indirect address 31:2", w(b, 3), 0x70004);
+    check_eq("indirect local x", w(b, 4), 16);
+    l.indirect = 0x4000070002ull;
+    check_eq("unaligned indirect refused", desc::pack_cdm_launch(l, b), 0);
+    l.indirect = 0, l.pipeline = 0x12348;
+    check_eq("unaligned pipeline refused", desc::pack_cdm_launch(l, b), 0);
+    uint8_t e[8];
+    desc::pack_cdm_barrier(desc::kCdmBarrierAll, e);
+    check_eq("barrier after launches", w(e, 0), 0x600fffff);
+    desc::pack_cdm_barrier(desc::kCdmBarrierStart, e);
+    check_eq("barrier at the stream start", w(e, 0), 0x60000168);
+    desc::pack_cdm_terminate(e);
+    check_eq("terminate", w(e, 0) | uint64_t(w(e, 1)) << 32, 0x40000000);
+    check("link", desc::pack_cdm_link(0x4012345678ull, e));
+    check_eq("link word 0", w(e, 0), 0x20000040);
+    check_eq("link word 1", w(e, 1), 0x12345678);
+    check("link past 40 bits refused", !desc::pack_cdm_link(1ull << 40, e));
+}
+
 void t_tilebuffer() {
     struct Case {
         const char* name;
@@ -731,6 +768,7 @@ int main(int argc, char** argv) {
     t_usc();
     t_formats();
     t_tilebuffer();
+    t_cdm();
     t_twiddle();
     if (!mesa_dir.empty()) t_mesa_tables(mesa_dir);
     else std::printf("Mesa layout tables not given (-m dir): skipped\n");

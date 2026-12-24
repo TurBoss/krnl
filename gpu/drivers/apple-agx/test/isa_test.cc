@@ -84,6 +84,21 @@ static void test_encodings() {
     expect_bytes("image_write array high regs", [](Emitter& e) { e.image_write(r32(40), r32(36), 0, 33, TexDim::k2DArray); },
                  {0xf1, 0xa1, 0x88, 0x80, 0x21, 0x4b, 0x00, 0x05});
     expect_bytes("threadgroup_barrier", [](Emitter& e) { e.threadgroup_barrier(); }, {0x68, 0x00});
+    // applegpu.py:5289-5320, 5712-5735 threadgroup_load / store / atomic; decoded by applegpu as written
+    expect_bytes("local_load xyzw", [](Emitter& e) { e.local_load(0xf, r32(4), r16(20), imm16(0)); },
+                 {0x69, 0x91, 0x14, 0x02, 0xf4, 0x00, 0x00, 0x00});
+    expect_bytes("local_load register index", [](Emitter& e) { e.local_load(0x1, r32(40), r16(150), r16(7)); },
+                 {0x69, 0xa1, 0x16, 0x72, 0x10, 0x00, 0x00, 0x18});
+    expect_bytes("local_store xy", [](Emitter& e) { e.local_store(0x3, r32(6), r16(9), imm16(0)); },
+                 {0x29, 0x99, 0x09, 0x02, 0x34, 0x00, 0x00, 0x00});
+    expect_bytes("local_store immediate base", [](Emitter& e) { e.local_store(0x1, r32(100), imm16(0), imm16(0x1234)); },
+                 {0x29, 0x91, 0x80, 0x42, 0x17, 0x00, 0x48, 0x30});
+    expect_bytes("local_atomic add", [](Emitter& e) { e.local_atomic(AtomicOp::kAdd, r32(2), r16(8), imm16(0), r32(5)); },
+                 {0x19, 0x89, 0x08, 0x00, 0x54, 0x80, 0x00, 0x00, 0x0a, 0x00});
+    expect_bytes("local_atomic cmpxchg no return", [](Emitter& e) { e.local_atomic(AtomicOp::kCmpXchg, Src{}, r16(200), imm16(0), r32(90)); },
+                 {0x19, 0x80, 0x08, 0x03, 0x14, 0x80, 0x00, 0x0c, 0xb4, 0x00});
+    expect_bytes("local_atomic uniform base", [](Emitter& e) { e.local_atomic(AtomicOp::kUMax, r32(70), u32(130), imm16(0), r32(3)); },
+                 {0x19, 0x99, 0xc4, 0x06, 0x54, 0x80, 0x00, 0x20, 0x06, 0x00});
     expect_bytes("uniform src", [](Emitter& e) { e.fmul(d32(0), u32(130), r16(3)); },
                  {0x1a, 0x81, 0xc4, 0x31, 0x04, 0x00});
     // applegpu.py:5815 image_write_block: F 8 + Fx 64..66, R 9..14 + 56, L 15, D imm (31) 0, T 32..37, n 40..42 + 55,

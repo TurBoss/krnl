@@ -91,7 +91,8 @@ struct Env {
     std::map<uint8_t, Img> img;
     uint64_t img_addr(uint32_t u) const { return 0x600000000ull + u * 0x1000000ull; }
     uint64_t sbuf_addr(uint32_t b) const { return 0x540000000ull + b * 0x100000ull; }
-    static constexpr uint64_t kNullAddr = 0x73ff00000ull;
+    static constexpr uint64_t kNullAddr = 0x73ff00000ull, kGridAddr = 0x7a0000000ull;
+    uint32_t groups[3] = {1, 1, 1}; // compute: workgroup counts of the dispatch
     uint64_t cbuf_addr(uint32_t b) const { return 0x10000000ull + b * 0x100000ull; }
     uint64_t attr_addr(uint32_t a) const { return 0x200000000ull + a * 0x1000000ull; }
 };
@@ -140,6 +141,8 @@ uint32_t resolve(const Uniform& un, const Env& e) {
                                im.comps == 1 ? (im.flt ? 2u : 1u) : 0u};
         return un.b < 6 ? v[un.b] : 0u;
     }
+    case UniformKind::kGridAddrLo: return static_cast<uint32_t>(Env::kGridAddr);
+    case UniformKind::kGridAddrHi: return static_cast<uint32_t>(Env::kGridAddr >> 32);
     case UniformKind::kNullAddrLo: return static_cast<uint32_t>(Env::kNullAddr);
     case UniformKind::kNullAddrHi: return static_cast<uint32_t>(Env::kNullAddr >> 32);
     }
@@ -332,6 +335,12 @@ struct Outcome {
     bool match = true;  // results agree
 };
 
+void print_module(const sh::Module& m);
+// CG_ONLY=prefix: run only the tests whose name starts with it
+bool skipped(const char* name) {
+    const char* only = std::getenv("CG_ONLY");
+    return only && std::strncmp(name, only, std::strlen(only));
+}
 uint64_t mut_steps = 1u << 17; // step limit of mutant runs: a multiple of the original's
 
 // One run of a compiled fragment shader on the interpreter against the IR
@@ -359,6 +368,7 @@ struct IrMem {
     std::map<uint8_t, Env::Img> img;
     uint32_t writers = ~0u;
     const ip::Machine* m = nullptr;
+    std::vector<uint32_t>* shared = nullptr; // compute: shared memory words of the workgroup
 };
 
 void ir_mem(void* user, const ip::MemReq& q) {
@@ -395,26 +405,28 @@ void ir_mem(void* user, const ip::MemReq& q) {
         }
         return;
     }
+    const bool sh_op = q.op == sh::Op::kLdS || q.op == sh::Op::kStS || q.op == sh::Op::kAtomS;
+    std::vector<uint32_t>* mem = sh_op ? im.shared : it != bufs.end() ? &it->second : nullptr;
     for (uint32_t l = 0; l < ip::kLanes; ++l) {
         if (!(q.lanes >> l & 1)) continue;
         const bool w = writers >> l & 1;
-        if (q.op == sh::Op::kAtomG) {
+        if (q.op == sh::Op::kAtomG || q.op == sh::Op::kAtomS) {
             const uint32_t a = q.src[0]->v[0][l];
-            const bool in = it != bufs.end() && !(a & 3) && uint64_t{a} + 4 <= it->second.size() * 4;
+            const bool in = mem && !(a & 3) && uint64_t{a} + 4 <= mem->size() * 4;
             uint32_t old = 0;
-            if (in) old = it->second[a / 4];
-            if (in && w) it->second[a / 4] = atom_model(q.atom, old, q.src[1]->v[0][l], q.src[2]->v[0][l]);
+            if (in) old = (*mem)[a / 4];
+            if (in && w) (*mem)[a / 4] = atom_model(q.atom, old, q.src[1]->v[0][l], q.src[2]->v[0][l]);
             q.dst->v[0][l] = old;
             continue;
         }
         for (uint32_t c = 0; c < 4; ++c) {
             if (!(q.mask >> c & 1)) continue;
             const uint32_t a = q.src[0]->v[0][l] + 4 * c;
-            const bool in = it != bufs.end() && !(a & 3) && uint64_t{a} + 4 <= it->second.size() * 4;
-            if (q.op == sh::Op::kStG) {
-                if (in && w) it->second[a / 4] = q.src[1]->v[c][l];
+            const bool in = mem && !(a & 3) && uint64_t{a} + 4 <= mem->size() * 4;
+            if (q.op == sh::Op::kStG || q.op == sh::Op::kStS) {
+                if (in && w) (*mem)[a / 4] = q.src[1]->v[c][l];
             } else {
-                q.dst->v[c][l] = in ? it->second[a / 4] : 0;
+                q.dst->v[c][l] = in ? (*mem)[a / 4] : 0;
             }
         }
     }
@@ -800,6 +812,7 @@ void mutate(const Program& p, const agxsim::Machine& init, const agxsim::Machine
 int mut_tried = 0, mut_detected = 0, rmut_tried = 0, rmut_detected = 0; // directed tests, random programs
 
 void run_fs(const char* name, const sh::Module& m, const Key& key, Env& env, const Opts& opt = {}) {
+    if (skipped(name)) return;
     cur_test = name, test_fails = 0;
     env.vs = false;
     const char* verr = nullptr;
@@ -836,6 +849,193 @@ void run_fs(const char* name, const sh::Module& m, const Key& key, Env& env, con
     }
 }
 
+// Compute: workgroups one after the other; the IR in groups of 16 invocations, the interpreter in SIMD groups of
+// 32 threads, both running every group up to a barrier before any continues
+struct CsRun {
+    const sh::Module& m;
+    Env& env;
+    const Program& p;
+    IrMem irm;
+    CsRun(const sh::Module& mod, Env& e, const Program& pr) : m(mod), env(e), p(pr) {}
+    uint32_t threads() const { return m.local_size[0] * m.local_size[1] * m.local_size[2]; }
+    void ids(uint32_t i, uint32_t id[3]) const {
+        const uint32_t* ls = m.local_size;
+        id[0] = i % ls[0], id[1] = i / ls[0] % ls[1], id[2] = i / (ls[0] * ls[1]);
+    }
+
+    bool reference() {
+        ip::Program* prog = ip::create(m);
+        if (!prog) return false;
+        const uint32_t n = threads(), runs = (n + ip::kRunLanes - 1) / ip::kRunLanes;
+        std::vector<uint32_t> shared((m.shared_bytes + 3) / 4);
+        ip::Machine mach;
+        mach.bind(prog);
+        for (auto& [b, words] : env.cbuf) mach.set_cbuf(b, reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
+        mach.set_tex(ir_tex, &env);
+        irm.bufs = env.sbuf, irm.img = env.img, irm.writers = ~0u, irm.m = &mach, irm.shared = &shared;
+        mach.set_mem(ir_mem, &irm);
+        std::vector<ip::Machine::Context> ctx(runs);
+        std::vector<bool> done(runs);
+        for (auto& c : ctx)
+            if (!mach.fork(c)) return false;
+        uint32_t g3[3];
+        for (g3[2] = 0; g3[2] < env.groups[2]; ++g3[2])
+            for (g3[1] = 0; g3[1] < env.groups[1]; ++g3[1])
+                for (g3[0] = 0; g3[0] < env.groups[0]; ++g3[0]) {
+                    std::fill(shared.begin(), shared.end(), 0u);
+                    for (uint32_t r = 0; r < runs; ++r) {
+                        mach.swap(ctx[r]);
+                        for (uint32_t l = 0; l < ip::kRunLanes; ++l) {
+                            const uint32_t i = std::min(r * ip::kRunLanes + l, n - 1);
+                            uint32_t id[3];
+                            ids(i, id);
+                            for (uint32_t k = 0; k < m.inputs.size(); ++k) {
+                                ip::Reg& v = *mach.in(k, 0, l / ip::kLanes);
+                                for (uint32_t c = 0; c < 4; ++c) {
+                                    uint32_t x = 0;
+                                    switch (m.inputs[k].sem) {
+                                    case sh::Sem::kLocalId: x = c < 3 ? id[c] : 0; break;
+                                    case sh::Sem::kGroupId: x = c < 3 ? g3[c] : 0; break;
+                                    case sh::Sem::kNumGroups: x = c < 3 ? env.groups[c] : 0; break;
+                                    case sh::Sem::kGlobalId: x = c < 3 ? g3[c] * m.local_size[c] + id[c] : 0; break;
+                                    case sh::Sem::kLocalIndex: x = c ? 0 : i; break;
+                                    default: break;
+                                    }
+                                    v.v[c][l % ip::kLanes] = x;
+                                }
+                            }
+                        }
+                        const uint32_t left = n - r * ip::kRunLanes;
+                        mach.start(left >= ip::kRunLanes ? 0xffffu : (1u << left) - 1u, false, true);
+                        done[r] = mach.resume();
+                        mach.swap(ctx[r]);
+                    }
+                    for (bool left = true; left;) {
+                        left = false;
+                        for (uint32_t r = 0; r < runs; ++r) {
+                            if (done[r]) continue;
+                            mach.swap(ctx[r]);
+                            done[r] = mach.resume();
+                            mach.swap(ctx[r]);
+                            left |= !done[r];
+                        }
+                    }
+                }
+        ip::destroy(prog);
+        return true;
+    }
+
+    // One machine for the dispatch: SIMD groups swap their registers in, memory and threadgroup memory stay
+    agxsim::Machine sim(const std::vector<uint8_t>& code, Outcome& r, bool report, size_t skip = SIZE_MAX, agxsim::Machine* init = nullptr) {
+        agxsim::Machine s;
+        s.lanes = agxsim::kMaxLanes, s.skip_pc = skip, s.record = report;
+        s.garbage(static_cast<uint32_t>(p.code.size()));
+        for (size_t k = 0; k < p.uniforms.size(); ++k) {
+            const uint32_t v = resolve(p.uniforms[k], env);
+            s.ureg[2 * k] = static_cast<uint16_t>(v), s.ureg[2 * k + 1] = static_cast<uint16_t>(v >> 16);
+        }
+        for (auto& [b, words] : env.cbuf) {
+            std::vector<uint8_t> bytes(words.size() * 4);
+            std::memcpy(bytes.data(), words.data(), bytes.size());
+            s.mem[env.cbuf_addr(b)] = bytes;
+        }
+        std::vector<uint8_t> grid(12);
+        std::memcpy(grid.data(), env.groups, 12);
+        s.mem[Env::kGridAddr] = grid;
+        sim_sbufs(s, env);
+        s.tex = sim_tex;
+        sim_images(s, env, p, m);
+        if (init) *init = s;
+        std::vector<uint8_t> local(p.local_bytes);
+        s.local = &local, s.yield_at_barrier = true;
+        const uint32_t n = threads(), simds = (n + agxsim::kMaxLanes - 1) / agxsim::kMaxLanes;
+        const uint64_t budget = report ? 1u << 24 : mut_steps;
+        std::vector<agxsim::Machine::Group> gs(simds);
+        uint32_t g3[3];
+        r.ran = true;
+        for (g3[2] = 0; g3[2] < env.groups[2] && r.ran; ++g3[2])
+            for (g3[1] = 0; g3[1] < env.groups[1] && r.ran; ++g3[1])
+                for (g3[0] = 0; g3[0] < env.groups[0] && r.ran; ++g3[0]) {
+                    // threadgroup memory starts undefined
+                    for (size_t i = 0; i < local.size(); ++i) local[i] = static_cast<uint8_t>(0xa5 ^ i);
+                    std::vector<bool> done(simds);
+                    for (uint32_t k = 0; k < simds; ++k) {
+                        agxsim::Machine::Group& g = gs[k];
+                        g.r.assign(&s.r[0][0], &s.r[0][0] + sizeof(s.r) / sizeof(s.r[0][0]));
+                        g.lanes = std::min(agxsim::kMaxLanes, n - k * agxsim::kMaxLanes), g.resume_pc = 0, g.srv.clear();
+                        for (uint32_t l = 0; l < g.lanes; ++l) {
+                            const uint32_t i = k * agxsim::kMaxLanes + l;
+                            uint32_t id[3];
+                            ids(i, id);
+                            for (uint32_t c = 0; c < 3; ++c) {
+                                g.srv[0 + c][l] = g3[c], g.srv[48 + c][l] = id[c];
+                                g.srv[80 + c][l] = g3[c] * m.local_size[c] + id[c];
+                            }
+                            g.srv[51][l] = i;
+                        }
+                    }
+                    for (bool left = true; left && r.ran;) {
+                        uint32_t waiting = 0, running = 0;
+                        for (uint32_t k = 0; k < simds && r.ran; ++k) {
+                            if (done[k]) continue;
+                            ++running;
+                            s.swap_group(gs[k]);
+                            r.ran = s.run(code, budget);
+                            const bool wait = s.at_barrier;
+                            s.swap_group(gs[k]);
+                            if (wait) ++waiting;
+                            else done[k] = true;
+                        }
+                        if (r.ran && waiting && waiting != running) {
+                            s.fail("threadgroup_barrier not reached by every SIMD group");
+                            r.ran = false;
+                        }
+                        left = waiting != 0;
+                    }
+                }
+        s.local = nullptr;
+        if (report) EXPECT(r.ran, "sim: %s after %llu instructions", s.err.c_str(), static_cast<unsigned long long>(s.steps));
+        r.match = r.ran && same_sbufs(s, env, irm.bufs, report) && same_images(s, env, irm.img, report);
+        return s;
+    }
+};
+
+void run_cs(const char* name, const sh::Module& m, Env& env, int mutations, bool expect_fail = false) {
+    if (skipped(name)) return;
+    cur_test = name, test_fails = 0;
+    const char* verr = nullptr;
+    EXPECT(sh::validate(m, &verr), "invalid module: %s", verr ? verr : "?");
+    Program p;
+    Key k;
+    for (auto& [u, im] : env.img)
+        if (im.slice) k.img_slice |= 1u << u;
+    const bool ok = compile(m, k, p);
+    if (expect_fail) {
+        EXPECT(!ok, "compile was expected to fail");
+        return;
+    }
+    EXPECT(ok, "compile failed: %s", p.error ? p.error : "?");
+    if (!ok) return;
+    if (std::getenv("CG_PRINT")) print_module(m);
+    CsRun cr(m, env, p);
+    EXPECT(cr.reference(), "interp create");
+    Outcome r;
+    std::vector<uint8_t> code(p.code.data(), p.code.data() + p.code.size());
+    agxsim::Machine init;
+    const agxsim::Machine s = cr.sim(code, r, true, SIZE_MAX, &init);
+    if (test_fails || verbose) dump(p);
+    if (mutations && r.ran && r.match) {
+        std::mt19937 rng(static_cast<uint32_t>(std::hash<std::string>{}(name)));
+        const int t0 = mut_tried, d0 = mut_detected;
+        mutate(p, init, s, rng, mutations, [&](const std::vector<uint8_t>& c, size_t skip) {
+            Outcome o;
+            cr.sim(c, o, false, skip);
+            return o;
+        }, mut_tried, mut_detected);
+        if (verbose) std::printf("  %s: %d of %d mutations detected\n", name, mut_detected - d0, mut_tried - t0);
+    }
+}
+
 // Vertex shaders: attributes in memory, varyings stored by st_var
 struct VsAttrData {
     std::vector<uint8_t> bytes;
@@ -848,6 +1048,7 @@ uint32_t attr_val(uint32_t loc, uint32_t e, uint32_t c) {
 void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, const Opts& opt = {},
             std::function<uint32_t(uint32_t, uint32_t, uint32_t)> expect_attr = nullptr,
             std::function<std::vector<uint8_t>(uint32_t, uint32_t)> attr_bytes = nullptr, uint32_t iid_div = 0) {
+    if (skipped(name)) return;
     cur_test = name, test_fails = 0;
     env.vs = true;
     const char* verr = nullptr;
@@ -1789,19 +1990,24 @@ void t_fs_early() {
 }
 
 // Images of every target: loads with texels outside, stores and atomics at per-lane coordinates of a lane id
-void t_images(sh::TexTarget tg, bool slice, sh::AtomOp aop, bool flt_atom, bool vs, int mutations, const char* name,
+// kind: 0 fragment, 1 vertex, 2 compute shader (results into storage buffer 0)
+void t_images(sh::TexTarget tg, bool slice, sh::AtomOp aop, bool flt_atom, int kind, int mutations, const char* name,
               bool big = false) {
     using T = sh::TexTarget;
+    const bool vs = kind == 1, cs = kind == 2;
     sh::Module m;
-    m.stage = vs ? sh::Stage::kVertex : sh::Stage::kFragment;
-    const uint32_t fc = vs ? m.input(sh::Sem::kVertexId, 0) : m.input(sh::Sem::kFragCoord, 0);
-    const uint32_t o = vs ? m.output(sh::Sem::kPosition, 0) : m.output(sh::Sem::kColor, 0);
+    m.stage = cs ? sh::Stage::kCompute : vs ? sh::Stage::kVertex : sh::Stage::kFragment;
+    if (cs) m.local_size[0] = 16;
+    const uint32_t fc = cs ? m.input(sh::Sem::kLocalIndex, 0) : vs ? m.input(sh::Sem::kVertexId, 0) : m.input(sh::Sem::kFragCoord, 0);
+    const uint32_t o = cs ? 0 : vs ? m.output(sh::Sem::kPosition, 0) : m.output(sh::Sem::kColor, 0);
     const uint32_t a = m.temp(), id = m.temp(), c0 = m.temp(), c1 = m.temp(), c2 = m.temp(), v = m.temp(), w = m.temp();
     m.image(0, tg, flt_atom ? sh::TexRet::kFloat : sh::TexRet::kUint, false);
     m.image(1, tg, sh::TexRet::kUint, true);
     m.image(2, tg, flt_atom ? sh::TexRet::kFloat : sh::TexRet::kUint, true);
     // id 0 .. 15 per lane
-    if (vs) {
+    if (cs) {
+        m.emit(Op::kMov, D(id), sh::isrc(fc, sh::swz_rep(0)));
+    } else if (vs) {
         m.emit(Op::kMov, D(id), sh::isrc(fc, sh::swz_rep(0)));
         m.emit(Op::kUShr, D(id), R(id), sh::msrc(m.imm_u(0, 0, 0, 0)));
         m.emit(Op::kIMul, D(id), R(id), sh::msrc(m.imm_u(11, 11, 11, 11)));
@@ -1836,7 +2042,14 @@ void t_images(sh::TexTarget tg, bool slice, sh::AtomOp aop, bool flt_atom, bool 
     sh::Inst& at = m.emit(Op::kAtomImg, D(w, 0x1), R(c2), R(id), R(v));
     at.unit = 2, at.target = tg, at.atom = aop;
     m.emit(Op::kIAdd, D(v, 0x1), R(v), R(w));
-    m.emit(vs ? Op::kI2F : Op::kMov, O(o), R(v));
+    if (cs) {
+        m.sbuf(0, true);
+        m.emit(Op::kIMul, D(a, 0x1), R(id), sh::msrc(m.imm_u(16, 0, 0, 0)));
+        sh::Dst none;
+        m.emit(Op::kStG, none, R(a, sh::swz_rep(0)), R(v)).unit = 0;
+    } else {
+        m.emit(vs ? Op::kI2F : Op::kMov, O(o), R(v));
+    }
     Env e;
     auto make = [&](uint32_t w, uint32_t h, uint32_t d, uint32_t comps, bool flt, uint32_t seed) {
         Env::Img im;
@@ -1859,8 +2072,14 @@ void t_images(sh::TexTarget tg, bool slice, sh::AtomOp aop, bool flt_atom, bool 
     op.mutations = mutations;
     op.is_float = false;
     op.helpers = vs ? 0 : 0x0810u;
-    if (vs) run_vs(name, m, k, e, op);
-    else run_fs(name, m, k, e, op);
+    if (cs) {
+        e.sbuf[0].assign(64, 0);
+        run_cs(name, m, e, mutations);
+    } else if (vs) {
+        run_vs(name, m, k, e, op);
+    } else {
+        run_fs(name, m, k, e, op);
+    }
 }
 
 // Loads of an image after its own store and atomic see them: the image fences
@@ -1916,6 +2135,8 @@ void t_images_all() {
     t_images(T::k2DArray, false, A::kUMin, false, true, 40, "vs images 2d array");
     t_images(T::k1D, false, A::kAdd, false, false, 60, "fs images 1d wide tiles", true);
     t_images_rw(60);
+    t_images(T::k2DArray, false, A::kCmpXchg, false, 2, 40, "cs images 2d array");
+    t_images(T::k2D, true, A::kXor, false, 2, 20, "cs images 3d slice");
 }
 
 // Device atomics of every op on one storage buffer, some lanes on one word, some out of range
@@ -1986,6 +2207,124 @@ void t_vs_storage() {
     Opts op;
     op.mutations = 60;
     run_vs("vs storage buffers", m, k, e, op);
+}
+
+// Compute: every id input stored per invocation, an out-of-range store, partial SIMD groups
+void t_cs_ids(uint32_t lx, uint32_t ly, uint32_t lz, uint32_t gx, uint32_t gy, int mutations, const char* name) {
+    sh::Module m;
+    m.stage = sh::Stage::kCompute;
+    m.local_size[0] = lx, m.local_size[1] = ly, m.local_size[2] = lz;
+    const uint32_t li = m.input(sh::Sem::kLocalId, 0), gi = m.input(sh::Sem::kGroupId, 0), ng = m.input(sh::Sem::kNumGroups, 0);
+    const uint32_t gl = m.input(sh::Sem::kGlobalId, 0), ix = m.input(sh::Sem::kLocalIndex, 0);
+    const uint32_t a = m.temp(), v = m.temp(), w = m.temp();
+    m.sbuf(1, true);
+    // linear global index (z * h + y) * w + x of the dispatch, 16 bytes each
+    m.emit(Op::kIMul, D(a, 0x1), sh::isrc(ng, sh::swz_rep(0)), sh::msrc(m.imm_u(lx, 0, 0, 0)));
+    m.emit(Op::kIMul, D(a, 0x2), sh::isrc(ng, sh::swz_rep(1)), sh::msrc(m.imm_u(0, ly, 0, 0)));
+    m.emit(Op::kIMul, D(w, 0x1), sh::isrc(gl, sh::swz_rep(2)), R(a, sh::swz_rep(1)));
+    m.emit(Op::kIAdd, D(w, 0x1), R(w), sh::isrc(gl, sh::swz_rep(1)));
+    m.emit(Op::kIMul, D(w, 0x1), R(w), R(a, sh::swz_rep(0)));
+    m.emit(Op::kIAdd, D(w, 0x1), R(w), sh::isrc(gl, sh::swz_rep(0)));
+    m.emit(Op::kIMul, D(w, 0x1), R(w), sh::msrc(m.imm_u(16, 0, 0, 0)));
+    // x: local id packed, y: group id packed, z: local index, w: group counts packed
+    m.emit(Op::kIMul, D(v, 0x1), sh::isrc(li, sh::swz_rep(2)), sh::msrc(m.imm_u(256, 0, 0, 0)));
+    m.emit(Op::kIAdd, D(v, 0x1), R(v), sh::isrc(li, sh::swz_rep(1)));
+    m.emit(Op::kIMul, D(v, 0x1), R(v), sh::msrc(m.imm_u(256, 0, 0, 0)));
+    m.emit(Op::kIAdd, D(v, 0x1), R(v), sh::isrc(li, sh::swz_rep(0)));
+    m.emit(Op::kIMul, D(v, 0x2), sh::isrc(gi, sh::swz_rep(2)), sh::msrc(m.imm_u(0, 256, 0, 0)));
+    m.emit(Op::kIAdd, D(v, 0x2), R(v), sh::isrc(gi, sh::swz_rep(1)));
+    m.emit(Op::kIMul, D(v, 0x2), R(v), sh::msrc(m.imm_u(0, 256, 0, 0)));
+    m.emit(Op::kIAdd, D(v, 0x2), R(v), sh::isrc(gi, sh::swz_rep(0)));
+    m.emit(Op::kMov, D(v, 0x4), sh::isrc(ix, sh::swz_rep(0)));
+    m.emit(Op::kIMul, D(v, 0x8), sh::isrc(ng, sh::swz_rep(2)), sh::msrc(m.imm_u(0, 0, 0, 256)));
+    m.emit(Op::kIAdd, D(v, 0x8), R(v), sh::isrc(ng, sh::swz_rep(1)));
+    m.emit(Op::kIMul, D(v, 0x8), R(v), sh::msrc(m.imm_u(0, 0, 0, 256)));
+    m.emit(Op::kIAdd, D(v, 0x8), R(v), sh::isrc(ng, sh::swz_rep(0)));
+    sh::Dst none;
+    sh::Inst& st = m.emit(Op::kStG, none, R(w, sh::swz_rep(0)), R(v));
+    st.unit = 1;
+    Env e;
+    e.groups[0] = gx, e.groups[1] = gy, e.groups[2] = 1;
+    // the buffer ends three words into the last invocation's vector
+    e.sbuf[1].assign(lx * ly * lz * gx * gy * 4 - 3, 0x5a5a5a5au);
+    run_cs(name, m, e, mutations);
+}
+
+// Shared memory across SIMD groups: stores, a barrier, loads of other invocations' words; atomics of every op on
+// the invocation's own word with their old values, a shared counter, accesses outside the shared bytes
+void t_cs_shared(sh::AtomOp aop, int mutations, const char* name) {
+    sh::Module m;
+    m.stage = sh::Stage::kCompute;
+    m.local_size[0] = 13, m.local_size[1] = 5, m.local_size[2] = 1; // 65 threads: 3 SIMD groups, the last of 1
+    const uint32_t n = 65;
+    m.shared_bytes = (2 * n + 1) * 4;
+    const uint32_t ix = m.input(sh::Sem::kLocalIndex, 0), gl = m.input(sh::Sem::kGlobalId, 0), gi = m.input(sh::Sem::kGroupId, 0);
+    const uint32_t a = m.temp(), v = m.temp(), w = m.temp(), o = m.temp(), z = m.temp();
+    m.sbuf(0, true);
+    sh::Dst none, one;
+    one.mask = 0x1;
+    // a.x own word, a.y word of index + 33 mod n, a.z own atomic word, a.w the counter
+    m.emit(Op::kIMul, D(a, 0x1), sh::isrc(ix, sh::swz_rep(0)), sh::msrc(m.imm_u(4, 0, 0, 0)));
+    m.emit(Op::kIAdd, D(a, 0x2), sh::isrc(ix, sh::swz_rep(0)), sh::msrc(m.imm_u(0, 33, 0, 0)));
+    m.emit(Op::kUMod, D(a, 0x2), R(a), sh::msrc(m.imm_u(0, n, 0, 0)));
+    m.emit(Op::kIMul, D(a, 0x2), R(a), sh::msrc(m.imm_u(0, 4, 0, 0)));
+    m.emit(Op::kIAdd, D(a, 0x4), R(a, sh::swz_rep(0)), sh::msrc(m.imm_u(0, 0, 4 * n, 0)));
+    m.emit(Op::kMov, D(a, 0x8), sh::msrc(m.imm_u(0, 0, 0, 8 * n)));
+    // own word and atomic word: index * 0x10001 + 3
+    m.emit(Op::kIMul, D(v, 0x1), sh::isrc(ix, sh::swz_rep(0)), sh::msrc(m.imm_u(0x10001, 0, 0, 0)));
+    m.emit(Op::kIAdd, D(v, 0x1), R(v), sh::msrc(m.imm_u(3, 0, 0, 0)));
+    sh::Inst& s0 = m.emit(Op::kStS, one, R(a, sh::swz_rep(0)), R(v, sh::swz_rep(0)));
+    (void)s0;
+    sh::Inst& s1 = m.emit(Op::kStS, one, R(a, sh::swz_rep(2)), R(v, sh::swz_rep(0)));
+    (void)s1;
+    // the counter starts at 0 by invocation 0
+    m.emit(Op::kIEq, D(z, 0x1), sh::isrc(ix, sh::swz_rep(0)), sh::msrc(m.imm_u(0, 0, 0, 0)));
+    m.emit(Op::kIf, {}, R(z, sh::swz_rep(0)));
+    sh::Inst& s2 = m.emit(Op::kStS, one, R(a, sh::swz_rep(3)), sh::msrc(m.imm_u(0, 0, 0, 0)));
+    (void)s2;
+    m.emit(Op::kEndIf);
+    m.emit(Op::kBarrier, sh::Dst{});
+    sh::Inst& l0 = m.emit(Op::kLdS, D(w, 0x1), R(a, sh::swz_rep(1)));
+    (void)l0;
+    m.emit(Op::kIMul, D(o, 0x1), sh::isrc(gl, sh::swz_rep(0)), sh::msrc(m.imm_u(0x01000193, 0, 0, 0)));
+    sh::Inst& at = m.emit(Op::kAtomS, D(w, 0x2), R(a, sh::swz_rep(2)), R(o, sh::swz_rep(0)), R(v, sh::swz_rep(0)));
+    at.atom = aop;
+    sh::Inst& cnt = m.emit(Op::kAtomS, D(z, 0x1), R(a, sh::swz_rep(3)), sh::msrc(m.imm_u(1, 1, 1, 1)), sh::msrc(m.imm_u(0, 0, 0, 0)));
+    cnt.atom = sh::AtomOp::kAdd;
+    // outside: just past the shared bytes and misaligned reads give 0, stores there are dropped
+    sh::Inst& lo = m.emit(Op::kLdS, D(w, 0xc), sh::msrc(m.imm_u(m.shared_bytes - 4, 0, 0, 0)));
+    (void)lo;
+    sh::Inst& so = m.emit(Op::kStS, one, sh::msrc(m.imm_u(m.shared_bytes, 0, 0, 0)), R(v, sh::swz_rep(0)));
+    (void)so;
+    m.emit(Op::kIAdd, D(z, 0x2), sh::isrc(ix, sh::swz_rep(0)), sh::msrc(m.imm_u(0, 2, 0, 0)));
+    sh::Inst& lm2 = m.emit(Op::kLdS, D(o, 0x2), R(z, sh::swz_rep(1)));
+    (void)lm2;
+    m.emit(Op::kIAdd, D(w, 0x8), R(w), R(o, sh::swz_rep(1)));
+    m.emit(Op::kBarrier, sh::Dst{});
+    // after the second barrier the counter is n
+    sh::Inst& lc = m.emit(Op::kLdS, D(o, 0x1), R(a, sh::swz_rep(3)));
+    (void)lc;
+    m.emit(Op::kIAdd, D(w, 0x1), R(w), R(o, sh::swz_rep(0)));
+    m.emit(Op::kIMul, D(o, 0x1), sh::isrc(gi, sh::swz_rep(0)), sh::msrc(m.imm_u(n, 0, 0, 0)));
+    m.emit(Op::kIAdd, D(o, 0x1), R(o), sh::isrc(ix, sh::swz_rep(0)));
+    m.emit(Op::kIMul, D(o, 0x1), R(o), sh::msrc(m.imm_u(16, 0, 0, 0)));
+    sh::Inst& st = m.emit(Op::kStG, none, R(o, sh::swz_rep(0)), R(w));
+    st.unit = 0;
+    Env e;
+    e.groups[0] = 2;
+    e.sbuf[0].assign(2 * n * 4, 0x77777777u);
+    run_cs(name, m, e, mutations);
+}
+
+void t_cs_all() {
+    t_cs_ids(8, 4, 2, 3, 2, 60, "cs ids 8x4x2");
+    t_cs_ids(5, 3, 3, 2, 1, 30, "cs ids 5x3x3 partial simd group");
+    t_cs_ids(1, 1, 1, 4, 3, 20, "cs ids single invocation");
+    using A = sh::AtomOp;
+    const A ops[] = {A::kAdd, A::kUMin, A::kIMin, A::kUMax, A::kIMax, A::kAnd, A::kOr, A::kXor, A::kXchg, A::kCmpXchg};
+    const char* names[] = {"cs shared add", "cs shared umin", "cs shared imin", "cs shared umax", "cs shared imax",
+                           "cs shared and", "cs shared or", "cs shared xor", "cs shared xchg", "cs shared cmpxchg"};
+    for (uint32_t k = 0; k < 10; ++k) t_cs_shared(ops[k], k ? 15 : 80, names[k]);
 }
 
 // ---- random programs: typed temps (0-3 float, 4-7 int), control flow, relative access
@@ -2348,6 +2687,7 @@ int main(int argc, char** argv) {
         t_vs_storage();
         t_fs_atomics();
         t_images_all();
+        t_cs_all();
         t_clip_distances();
         t_alpha_coverage();
         t_vs_points();

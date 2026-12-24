@@ -283,7 +283,7 @@ struct FragmentProps {
     bool early_z = false, discard1 = false, discard2 = false;
 };
 // USC Shader "Unk 2" (agx_linker.c:186, agx_state.c:3218)
-enum class UscStage : uint8_t { kBackgroundEot = 0, kFragment = 2, kVertex = 3 };
+enum class UscStage : uint8_t { kBackgroundEot = 0, kFragment = 2, kVertex = 3, kCompute = 3 };
 class Usc {
 public:
     explicit Usc(gpu::Vec<uint8_t>& out) : o(out) {}
@@ -303,5 +303,24 @@ private:
     bool good = true;
     Pack put(size_t n);
 };
+
+// CDM control stream blocks (cmdbuf.xml:999-1098, libagx_dgc.h:223-267, 369-412): a launch is word 0 (the counts
+// word without CF bindings, mode at 27-28), the USC words offset >> 6, then the global size in threads or the indirect
+// address of three u32 workgroup counts, then the workgroup size
+struct CdmLaunch {
+    Counts counts;
+    uint64_t pipeline = 0;   // USC words, 64-byte aligned offset from the USC base
+    uint64_t indirect = 0;   // 0: direct
+    uint32_t global[3] = {}; // direct: threads
+    uint32_t local[3] = {1, 1, 1};
+};
+constexpr uint32_t kCdmLaunchBytes = 32, kCdmBarrierBytes = 4, kCdmEndBytes = 8;
+constexpr uint32_t kCdmBarrierStart = 0x168;  // bits 3, 5, 6, 8 at the start of a stream (agx_state.c:3286-3300)
+constexpr uint32_t kCdmBarrierAll = 0xfffff;  // after every launch, bit 3 invalidates the USC cache
+// Bytes of the launch (32 direct, 28 indirect), 0 when a field does not fit
+uint32_t pack_cdm_launch(const CdmLaunch& l, uint8_t out[kCdmLaunchBytes]);
+void pack_cdm_barrier(uint32_t bits, uint8_t out[kCdmBarrierBytes]);
+void pack_cdm_terminate(uint8_t out[kCdmEndBytes]);
+bool pack_cdm_link(uint64_t target, uint8_t out[kCdmEndBytes]);
 
 } // namespace fb::apple_agx::desc

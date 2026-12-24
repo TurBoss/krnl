@@ -26,7 +26,7 @@ struct Variant {
     bool alpha_to_coverage = false, alpha_to_one = false;
     uint8_t samples = 1, sample_mask = 0xff;
     bool depth_never = false;
-    uint16_t img_slice = 0;
+    uint32_t img_slice = 0;
     gpu::Vec<sh::Io> link;
     bool compiled = false; // compile() ran; prog.error set when it failed
     Program prog;
@@ -523,11 +523,24 @@ bool image_atomics(const Gpu& g, const pp::Image& im, uint64_t& va, uint32_t w[6
     return true;
 }
 
+// Storage buffers and images of a stage: the compute row of State, or the graphics stage's
+struct StageMem {
+    const pp::Mem* sbuf;
+    uint32_t nsbuf;
+    const pp::Image* img;
+    uint32_t nimg;
+};
+StageMem stage_mem(const pp::State& st, uint32_t stage) {
+    if (stage == pp::kStageCs) return {st.sbuf, pp::kMaxStorageBufs, st.img, pp::kMaxImages};
+    return {st.gfx_sbuf[stage], pp::kMaxGfxStorageBufs, st.gfx_img[stage], pp::kMaxGfxImages};
+}
+
 bool bind_textures(const Gpu& g, const pp::State& st, uint32_t stage, uint32_t n, uint32_t images, Bindings& b,
                    const char** why) {
+    const StageMem sm = stage_mem(st, stage);
     b.n = n + 2 * images, b.ns = n ? n : images ? 1 : 0, b.extended = false;
     if (!b.n) return true;
-    if (n > pp::kMaxUnits || images > pp::kMaxGfxImages || b.n > 256) return fail(why, "texture units");
+    if (n > pp::kMaxUnits || images > sm.nimg || b.n > 127) return fail(why, "texture units");
     for (uint32_t u = 0; u < n; ++u) b.extended |= st.tex[stage][u].bound() && needs_custom_border(st.tex[stage][u].samp);
     if (b.extended && n > 16) return fail(why, "custom border colours past 16 samplers");
     const uint32_t stride = desc::kSamplerBytes + (b.extended ? desc::kBorderBytes : 0);
@@ -539,7 +552,7 @@ bool bind_textures(const Gpu& g, const pp::State& st, uint32_t stage, uint32_t n
     __builtin_memset(tc, 0, uint64_t{b.n} * desc::kTextureBytes);
     // Images after the units: their level as a texture for loads, the PBE for stores (agx_nir_lower_bindings.c:62-83)
     for (uint32_t u = 0; u < images; ++u) {
-        const pp::Image& im = st.gfx_img[stage][u];
+        const pp::Image& im = sm.img[u];
         if (!im.bound()) continue; // the shader keeps every access away
         const pp::Texture t = image_view(im);
         uint8_t* d = tc + uint64_t{n + 2 * u} * desc::kTextureBytes;
@@ -575,8 +588,10 @@ struct Uniforms {
     uint64_t va = 0;
     uint32_t halves = 0;
 };
+// grid: compute, the address of the dispatch's three u32 workgroup counts
 bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp::Draw& d, const Program& p,
-                     Uniforms& out, const char** why) {
+                     Uniforms& out, const char** why, uint64_t grid = 0) {
+    const StageMem sm = stage_mem(st, stage);
     const uint32_t n = static_cast<uint32_t>(p.uniforms.size());
     out.halves = 2 * n;
     if (!n) return true;
@@ -653,8 +668,8 @@ bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp
         case UniformKind::kNullAddrLo:
         case UniformKind::kNullAddrHi: {
             const bool sb = u.kind == UniformKind::kSbufAddrLo || u.kind == UniformKind::kSbufAddrHi;
-            if (sb && u.a >= pp::kMaxGfxStorageBufs) return fail(why, "storage buffer binding");
-            const pp::Mem& mb = sb ? st.gfx_sbuf[stage][u.a] : pp::Mem{};
+            if (sb && u.a >= sm.nsbuf) return fail(why, "storage buffer binding");
+            const pp::Mem& mb = sb ? sm.sbuf[u.a] : pp::Mem{};
             uint64_t va = 0;
             if (mb.size) va = g.va(g.ctx, mb.vram);
             else if (!null_buf()) return fail(why, "out of pass memory");
@@ -663,22 +678,22 @@ bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp
             break;
         }
         case UniformKind::kSbufLimit: {
-            if (u.a >= pp::kMaxGfxStorageBufs) return fail(why, "storage buffer binding");
-            const uint64_t n = st.gfx_sbuf[stage][u.a].size;
+            if (u.a >= sm.nsbuf) return fail(why, "storage buffer binding");
+            const uint64_t n = sm.sbuf[u.a].size;
             v = n >= 4 ? static_cast<uint32_t>((n > 0xffffffffull ? 0xffffffffull : n) - 3) : 0;
             break;
         }
         case UniformKind::kImgSize:
-            if (u.a >= pp::kMaxGfxImages) return fail(why, "image unit");
-            v = image_size(st.gfx_img[stage][u.a], u.b);
+            if (u.a >= sm.nimg) return fail(why, "image unit");
+            v = image_size(sm.img[u.a], u.b);
             break;
         case UniformKind::kImgAddrLo:
         case UniformKind::kImgAddrHi:
         case UniformKind::kImgAtom: {
-            if (u.a >= pp::kMaxGfxImages) return fail(why, "image unit");
+            if (u.a >= sm.nimg) return fail(why, "image unit");
             uint64_t va = 0;
             uint32_t w[6];
-            const bool ok = image_atomics(g, st.gfx_img[stage][u.a], va, w);
+            const bool ok = image_atomics(g, sm.img[u.a], va, w);
             if (!ok) {
                 if (!null_buf()) return fail(why, "out of pass memory");
                 va = null_va;
@@ -687,6 +702,11 @@ bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp
               : u.kind == UniformKind::kImgAddrHi ? static_cast<uint32_t>(va >> 32) : u.b < 6 ? w[u.b] : 0u;
             break;
         }
+        case UniformKind::kGridAddrLo:
+        case UniformKind::kGridAddrHi:
+            if (!grid) return fail(why, "workgroup counts outside compute");
+            v = static_cast<uint32_t>(u.kind == UniformKind::kGridAddrLo ? grid : grid >> 32);
+            break;
         case UniformKind::kPointSize: {
             // agx_state.c:5075; GL clamps to the supported range (caps: 1 to 511.95)
             float ps = st.rs.point_size < 1.0f ? 1.0f : st.rs.point_size > 511.95f ? 511.95f : st.rs.point_size;
@@ -946,10 +966,11 @@ uint32_t lod_bias_units(const pp::State& st, uint32_t stage, uint32_t sampled) {
     return m;
 }
 
-uint16_t slice_images(const pp::State& st, uint32_t stage) {
-    uint16_t m = 0;
-    for (uint32_t u = 0; u < pp::kMaxGfxImages; ++u)
-        if (st.gfx_img[stage][u].slice && st.gfx_img[stage][u].tex.target == abi::PipeTexTarget::k3D) m |= static_cast<uint16_t>(1u << u);
+uint32_t slice_images(const pp::State& st, uint32_t stage) {
+    const StageMem sm = stage_mem(st, stage);
+    uint32_t m = 0;
+    for (uint32_t u = 0; u < sm.nimg && u < 32; ++u)
+        if (sm.img[u].slice && sm.img[u].tex.target == abi::PipeTexTarget::k3D) m |= 1u << u;
     return m;
 }
 
@@ -1381,7 +1402,7 @@ bool zs_copy(const ZsLayout& l, PipeFmt fmt, uint8_t* image, uint32_t x, uint32_
 }
 
 Shader* shader_create(const sh::Module& m) {
-    if (m.stage != sh::Stage::kVertex && m.stage != sh::Stage::kFragment) return nullptr;
+    if (m.stage != sh::Stage::kVertex && m.stage != sh::Stage::kFragment && m.stage != sh::Stage::kCompute) return nullptr;
     Shader* s = usr::make<Shader>();
     if (!s) return nullptr;
     s->stage = m.stage;
@@ -1733,6 +1754,100 @@ bool pass_end(const Gpu& g, Pass& p, PassWords& w, const char** why) {
     if (p.blit.on && !blit_background(g, p, w.bg_usc, w.bg_counts, why)) return false;
     return (p.blit.on || background(g, p, targets & ~clear, clear, w.bg_usc, w.bg_counts, why)) &&
            background(g, p, targets, 0, w.partial_bg_usc, w.partial_bg_counts, why) && zls(g, p, w.zls, why);
+}
+
+namespace {
+
+bool cs_variant(const Gpu& g, const pp::State& st, Variant*& v, const char** why) {
+    if (!st.cs || !st.cs_ir) return fail(why, "no compute shader");
+    const sh::Module& m = *st.cs_ir;
+    if (m.stage != sh::Stage::kCompute) return fail(why, "not a compute shader");
+    const uint64_t threads = uint64_t{m.local_size[0]} * m.local_size[1] * m.local_size[2];
+    if (!threads || threads > kMaxCsThreads || m.local_size[0] > kMaxCsThreads || m.local_size[1] > kMaxCsThreads ||
+        m.local_size[2] > kMaxCsThreads)
+        return fail(why, "workgroup size");
+    if (m.shared_bytes > kMaxCsShared) return fail(why, "shared memory");
+    Key k;
+    k.img_slice = slice_images(st, pp::kStageCs);
+    v = variant(g, *reinterpret_cast<Shader*>(st.cs), m, k, why);
+    return v != nullptr;
+}
+
+// USC words of a compute launch (agx_state.c:2873-2995): threadgroup memory of the shader, stage 3
+bool cs_usc(const Gpu& g, const Variant& v, const Uniforms& un, const Bindings& b, uint64_t& off, const char** why) {
+    gpu::Vec<uint8_t> words;
+    desc::Usc u(words);
+    uint64_t code = 0;
+    if (!usc_offset(g, v.code, code)) return fail(why, "shader outside the USC window");
+    if (b.n) u.texture(0, b.n, b.tex), u.sampler(0, b.ns, b.samp);
+    bind_uniforms(u, un);
+    desc::Shared sh; // agx_usc.h:31-66
+    sh.used = v.prog.local_bytes != 0;
+    if (sh.used) sh.bytes_per_group = v.prog.local_bytes;
+    u.shared(sh);
+    u.shader(code, false, desc::UscStage::kCompute);
+    u.registers(2 * v.prog.gprs, false, false, v.prog.scratch_dwords); // gallium's compute path: unk4 0
+    u.no_preshader();
+    return finish_usc(g, u, words, off, why);
+}
+
+} // namespace
+
+bool dispatch_supported(const Gpu& g, const pp::State& st, const pp::Dispatch& d, const char** why) {
+    Variant* v = nullptr;
+    (void)d;
+    return cs_variant(g, st, v, why);
+}
+
+bool dispatch(const Gpu& g, ComputePass& p, const pp::State& st, const pp::Dispatch& d, const char** why) {
+    Variant* v = nullptr;
+    if (!cs_variant(g, st, v, why)) return false;
+    const bool ind = d.indirect.size >= 12;
+    if (!ind && (!d.groups[0] || !d.groups[1] || !d.groups[2])) return true;
+    const Program& cp = v->prog;
+    const sh::Module& m = *st.cs_ir;
+    uint64_t grid = 0;
+    if (ind) {
+        grid = g.va(g.ctx, d.indirect.vram);
+    } else {
+        uint8_t words[12];
+        for (uint32_t c = 0; c < 3; ++c) wr32(words + 4 * c, d.groups[c]);
+        if (!upload(g, words, sizeof(words), 16, false, grid)) return fail(why, "out of pass memory");
+    }
+    Uniforms un;
+    Bindings b;
+    uint64_t off = 0;
+    if (!upload_uniforms(g, st, pp::kStageCs, pp::Draw{}, cp, un, why, grid) ||
+        !bind_textures(g, st, pp::kStageCs, cp.tex_units, cp.images, b, why) || !cs_usc(g, *v, un, b, off, why))
+        return false;
+    desc::CdmLaunch l;
+    l.counts = counts(cp, un, b, 0), l.pipeline = off, l.indirect = ind ? grid : 0;
+    for (uint32_t c = 0; c < 3; ++c) {
+        l.local[c] = m.local_size[c];
+        const uint64_t t = uint64_t{d.groups[c]} * m.local_size[c];
+        if (!ind && t >> 32) return fail(why, "dispatch size");
+        l.global[c] = static_cast<uint32_t>(t);
+    }
+    // The first launch starts with the stream barrier; every launch ends with a full barrier and the terminate
+    uint8_t blk[desc::kCdmBarrierBytes + desc::kCdmLaunchBytes + desc::kCdmBarrierBytes + desc::kCdmEndBytes];
+    uint32_t n = 0;
+    if (!p.tail) desc::pack_cdm_barrier(desc::kCdmBarrierStart, blk), n += desc::kCdmBarrierBytes;
+    const uint32_t lb = desc::pack_cdm_launch(l, blk + n);
+    if (!lb) return fail(why, "CDM launch");
+    n += lb;
+    desc::pack_cdm_barrier(desc::kCdmBarrierAll, blk + n), n += desc::kCdmBarrierBytes;
+    desc::pack_cdm_terminate(blk + n);
+    const uint32_t end = n;
+    n += desc::kCdmEndBytes;
+    uint64_t va = 0;
+    uint8_t* cpu = nullptr;
+    if (!g.alloc(g.ctx, n, kDataAlign, false, va, cpu)) return fail(why, "out of pass memory");
+    __builtin_memcpy(cpu, blk, n);
+    if (p.tail && !desc::pack_cdm_link(va, p.tail)) return fail(why, "CDM link");
+    if (!p.tail) p.cdm = va;
+    p.tail = cpu + end, ++p.dispatches;
+    if (cp.scratch_dwords > p.scratch) p.scratch = cp.scratch_dwords;
+    return true;
 }
 
 } // namespace fb::apple_agx::enc

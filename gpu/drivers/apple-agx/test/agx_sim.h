@@ -134,6 +134,34 @@ struct Machine {
     // Writes texture loads may not see yet: image_write until image_barrier_1 .. 4, atomics until memory_barrier
     // .. flush_memory_to_texture (agx_compile.c:1558-1579)
     bool pbe_dirty = false, atom_dirty = false, seen_mb = false, seen_ib1 = false;
+    // Compute: special registers by number, threadgroup memory shared by the SIMD groups of a threadgroup, and
+    // threadgroup_barrier returning to the caller (yield_at_barrier) to run the other SIMD groups up to it
+    std::map<uint32_t, std::array<uint32_t, kMaxLanes>> srv;
+    std::vector<uint8_t>* local = nullptr;
+    bool yield_at_barrier = false, at_barrier = false;
+    size_t resume_pc = 0;
+
+    // State of one SIMD group of a threadgroup; the machine runs one at a time and keeps memory and results
+    struct Group {
+        uint32_t lanes = 0, exec = 0;
+        std::vector<uint16_t> r;
+        std::map<uint32_t, std::array<uint32_t, kMaxLanes>> srv;
+        size_t resume_pc = 0;
+        bool at_barrier = false;
+        std::vector<uint32_t> pending[2];
+        bool stores_pending[2] = {};
+        std::map<uint32_t, uint32_t> stack[kMaxLanes];
+        int32_t stack_dwords = 0;
+    };
+    void swap_group(Group& g) {
+        if (g.r.size() != sizeof(r) / sizeof(r[0][0])) g.r.assign(sizeof(r) / sizeof(r[0][0]), 0);
+        uint16_t* rf = &r[0][0];
+        for (size_t i = 0; i < g.r.size(); ++i) std::swap(rf[i], g.r[i]);
+        std::swap(lanes, g.lanes), std::swap(exec, g.exec), srv.swap(g.srv), std::swap(resume_pc, g.resume_pc);
+        std::swap(at_barrier, g.at_barrier), std::swap(stack_dwords, g.stack_dwords);
+        for (uint32_t k = 0; k < 2; ++k) pending[k].swap(g.pending[k]), std::swap(stores_pending[k], g.stores_pending[k]);
+        for (uint32_t l = 0; l < kMaxLanes; ++l) stack[l].swap(g.stack[l]);
+    }
 
     std::map<uint32_t, uint32_t>& tile_of(uint32_t l, uint32_t s) { return s ? xtile[(s - 1) % 3][l] : tile[l]; }
     const std::map<uint32_t, uint32_t>& tile_of(uint32_t l, uint32_t s) const { return s ? xtile[(s - 1) % 3][l] : tile[l]; }
@@ -365,8 +393,9 @@ struct Machine {
 
     // Executes until stop; returns false with err set on a fault
     bool run(const std::vector<uint8_t>& code, uint64_t max_steps = 1u << 22) {
-        exec = lanes >= 32 ? 0xffffffffu : (1u << lanes) - 1u;
-        size_t pc = 0;
+        size_t pc = resume_pc;
+        if (!pc) exec = lanes >= 32 ? 0xffffffffu : (1u << lanes) - 1u;
+        resume_pc = 0, at_barrier = false;
         while (err.empty()) {
             if (pc >= code.size()) { fail("ran off the end"); break; }
             if (++steps > max_steps) { fail("step limit"); break; }
@@ -426,7 +455,8 @@ struct Machine {
                 for (uint32_t l = 0; l < lanes; ++l) {
                     if (!active(l)) continue;
                     uint32_t v = 0;
-                    if (sr == 80) v = sr_pos[0][l];
+                    if (srv.count(sr)) v = srv[sr][l];
+                    else if (sr == 80) v = sr_pos[0][l];
                     else if (sr == 81) v = sr_pos[1][l];
                     else if (sr == 62) v = backfacing[l];
                     else if (sr == 63) v = !helper[l]; // is_active_thread (agx_compile.c:1436-1442)
@@ -658,6 +688,22 @@ struct Machine {
                 size = 2; // threadgroup_barrier (applegpu.py:5623)
                 w.get(0, 16);
                 if (!pending[0].empty() || !pending[1].empty() || stores_pending[0] || stores_pending[1]) fail("barrier with memory operations pending");
+                if (yield_at_barrier && err.empty() && !saved) {
+                    if (record) {
+                        insts[pc] = size;
+                        for (size_t k = 0; k < size; ++k) fields[pc][k] |= w.used[k];
+                    }
+                    resume_pc = pc + size, at_barrier = true;
+                    return true;
+                }
+            } else if (op7 == 0x69 || op7 == 0x29) {
+                size = 8; // threadgroup_load / threadgroup_store (applegpu.py:5289-5320)
+                w.get(0, 7);
+                localmem(w, op7 == 0x29);
+            } else if (op6 == 0x19) {
+                size = 10; // threadgroup_atomic (applegpu.py:5712-5735)
+                w.get(0, 6);
+                localatomic(w);
             } else if (op7 == 0x05 || op7 == 0x45) {
                 sized(6, 8, 47); // device_load / device_store (applegpu.py:4896)
                 w.get(0, 7);
@@ -1010,6 +1056,89 @@ struct Machine {
         if (ret) pending[slot].push_back(rv), pending[slot].push_back(rv + 1);
         else stores_pending[slot] = true;
         atom_dirty = true, seen_mb = false;
+    }
+
+    // Threadgroup memory address of a lane: 16-bit base (register, uniform or 0) + index elements of 4 bytes
+    bool local_addr(const Bits& w, uint32_t l, uint32_t& addr) {
+        const uint32_t av = static_cast<uint32_t>(w.get(16, 6) | w.get(58, 2) << 6), at = static_cast<uint32_t>(w.get(22, 2));
+        const uint32_t ov = static_cast<uint32_t>(w.get(28, 6) | w.get(48, 10) << 6), ot = static_cast<uint32_t>(w.get(34, 1));
+        uint32_t base = 0;
+        if (at == 2) {
+            if (av) fail("local immediate base not 0");
+        } else if (at & 1) {
+            base = ureg[(av | (at >> 1) << 8) & 511];
+        } else {
+            check_pending(av, 16);
+            base = r[av & 255][l];
+        }
+        if (!ot && ov >> 8) fail("local index register high bits");
+        const uint32_t idx = ot ? ov : (check_pending(ov, 16), r[ov & 255][l]);
+        addr = base + 4 * idx;
+        if (!local || (addr & 3) || addr + 4 > local->size()) {
+            fail("threadgroup memory access outside the allocation");
+            return false;
+        }
+        return true;
+    }
+
+    void localmem(const Bits& w, bool store) {
+        w.get(16, 6), w.get(58, 2), w.get(22, 2), w.get(28, 6), w.get(48, 10), w.get(34, 1);
+        const uint32_t rv = static_cast<uint32_t>(w.get(9, 6) | w.get(60, 2) << 6), mask = static_cast<uint32_t>(w.get(36, 4));
+        if (w.get(4, 1) || w.get(7, 1) || w.get(8, 1) != 1 || w.get(15, 1) != 1 || w.get(24, 4) != 2 || w.get(35, 1))
+            fail("threadgroup memory constants (32-bit elements modelled)");
+        for (uint32_t l = 0; l < lanes && err.empty(); ++l) {
+            if (!(exec >> l & 1)) continue;
+            uint32_t a = 0;
+            if (!local_addr(w, l, a)) return;
+            for (uint32_t c = 0, k = 0; c < 4; ++c) {
+                if (!(mask >> c & 1)) continue;
+                const uint32_t ac = a + 4 * c, dh = rv + 2 * k++;
+                if (ac + 4 > local->size()) { fail("threadgroup memory access outside the allocation"); return; }
+                uint8_t* p = local->data() + ac;
+                if (store) {
+                    check_pending(dh, 32);
+                    const uint32_t v = g32(dh, l);
+                    std::memcpy(p, &v, 4);
+                } else {
+                    uint32_t v;
+                    std::memcpy(&v, p, 4);
+                    write({dh, 32}, l, v);
+                }
+            }
+        }
+    }
+
+    void localatomic(const Bits& w) {
+        w.get(16, 6), w.get(58, 2), w.get(22, 2), w.get(28, 6), w.get(48, 10), w.get(34, 1);
+        const uint32_t op = static_cast<uint32_t>(w.get(24, 4)), rt = static_cast<uint32_t>(w.get(8, 1)), ra = static_cast<uint32_t>(w.get(38, 1));
+        const uint32_t rv = static_cast<uint32_t>(w.get(9, 6) | w.get(60, 2) << 6), sv = static_cast<uint32_t>(w.get(64, 8));
+        if (w.get(6, 2) || w.get(15, 1) != 1 || w.get(35, 3) != 2 || w.get(39, 1) || w.get(40, 8) != 0x80 || w.get(72, 8) || rt != ra)
+            fail("threadgroup_atomic constants");
+        if (op > 10 || op == 1) { fail("threadgroup_atomic op not modelled"); return; }
+        check_pending(sv, op == 3 ? 64 : 32);
+        for (uint32_t l = 0; l < lanes && err.empty(); ++l) {
+            if (!(exec >> l & 1)) continue;
+            uint32_t a = 0;
+            if (!local_addr(w, l, a)) return;
+            uint32_t old;
+            std::memcpy(&old, local->data() + a, 4);
+            const uint32_t x = g32(sv, l), cmp = g32(sv + 2, l);
+            uint32_t nv = old;
+            switch (op) {
+            case 0: nv = old + x; break;
+            case 2: nv = x; break;
+            case 3: nv = old == cmp ? x : old; break;
+            case 4: nv = std::min(old, x); break;
+            case 5: nv = static_cast<uint32_t>(std::min(static_cast<int32_t>(old), static_cast<int32_t>(x))); break;
+            case 6: nv = std::max(old, x); break;
+            case 7: nv = static_cast<uint32_t>(std::max(static_cast<int32_t>(old), static_cast<int32_t>(x))); break;
+            case 8: nv = old & x; break;
+            case 9: nv = old | x; break;
+            case 10: nv = old ^ x; break;
+            }
+            std::memcpy(local->data() + a, &nv, 4);
+            if (ra) write({rv, 32}, l, old);
+        }
     }
 
     void image_write(const Bits& w) {

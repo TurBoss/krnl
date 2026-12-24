@@ -80,6 +80,7 @@ struct Isel {
     const char* why = nullptr;
     bool oom = false, any_cf = false, ret = false;
     bool fs = false;
+    bool cs = false;
     bool early = false, stores = false; // FS: depth/stencil tests at the start; memory writes
     uint32_t img_read = 0;              // image units the shader loads from
     Opd live_mask; // FS after early tests: samples st_tile may write (16-bit), none: all
@@ -688,7 +689,7 @@ struct Isel {
     bool image(const sh::Inst& in, Res* res) {
         using O = sh::Op;
         const sh::Image* im = image_decl(in.unit);
-        if (!im || in.unit >= gpu::pipe::kMaxGfxImages) return fail("image unit");
+        if (!im || in.unit >= (cs ? gpu::pipe::kMaxImages : gpu::pipe::kMaxGfxImages)) return fail("image unit");
         ImgAccess a;
         if (!img_access(in, a)) return false;
         const uint32_t u = in.unit;
@@ -760,7 +761,7 @@ struct Isel {
         using O = sh::Op;
         if (in.op == O::kLdImg || in.op == O::kStImg || in.op == O::kAtomImg) return image(in, res);
         if (in.op != O::kLdG && in.op != O::kStG && in.op != O::kAtomG) return fail("operation not supported by the AGX backend");
-        if (in.unit >= gpu::pipe::kMaxGfxStorageBufs) return fail("storage buffer binding");
+        if (in.unit >= (cs ? gpu::pipe::kMaxStorageBufs : gpu::pipe::kMaxGfxStorageBufs)) return fail("storage buffer binding");
         if (in.op == O::kAtomG) {
             out.stores = true;
             Opd a = isrc(in.src[0], 0, Use::kNoImm);
@@ -793,6 +794,84 @@ struct Isel {
             i.d = g, i.s[0] = ov(ma.base), i.s[1] = ma.idx, i.aux = static_cast<uint32_t>(isa::MemFmt::kI32), i.aux2 = 1;
             emit(LOp::kWait).aux = 0;
             res[c] = R(icsel(ICond::kUlt, ma.lo, ma.hi, ov(g), oimm(0)));
+        }
+        return true;
+    }
+
+    // Threadgroup memory: a dword at byte a + 4c inside the module's shared bytes, else the scratch bytes after
+    // them (loads 0, stores dropped, sw_compute.cc dword()); 16-bit byte addresses (agx_nir_lower_shared_bitsize.c)
+    Opd shared_addr(Opd a, Opd& inside) {
+        const uint32_t lim = m.shared_bytes >= 4 ? m.shared_bytes - 3 : 0u;
+        const Opd al = ov(icsel(ICond::kUeq, ov(bitop(kTtAnd, a, oimm(3))), oimm(0), a, kconst(~0u)));
+        inside = ov(icsel(ICond::kUlt, al, kint(lim), oimm(1), oimm(0)));
+        return ov16(icsel(ICond::kUlt, al, kint(lim), al, kint((m.shared_bytes + 3) & ~3u)));
+    }
+
+    bool shared(const sh::Inst& in, Res* res) {
+        using O = sh::Op;
+        if (!cs) return fail("shared memory outside compute shaders");
+        out.local_bytes = ((m.shared_bytes + 3) & ~3u) + 16;
+        const Opd a = isrc(in.src[0], 0, Use::kNoImm);
+        if (in.op == O::kAtomS) {
+            Opd inside;
+            const Opd ad = shared_addr(a, inside);
+            const bool cx = in.atom == sh::AtomOp::kCmpXchg, ret = in.dst.mask & 0xf;
+            const uint32_t data = L.new_group(cx ? 2 : 1);
+            mov(isrc(in.src[1], 0), data);
+            if (cx) mov(isrc(in.src[2], 0), data + 1);
+            const uint32_t d = ret ? L.new_group(1) : kNoV;
+            LInst& i = emit(LOp::kLocalAtomic);
+            i.d = d, i.s[0] = ad, i.s[1] = ov(data), i.aux = static_cast<uint32_t>(atomic_op(in.atom));
+            for (uint32_t c = 0; c < 4; ++c)
+                if (in.dst.mask >> c & 1) res[c] = R(c ? movi(0) : icsel(ICond::kUeq, inside, oimm(0), oimm(0), ov(d)));
+            return true;
+        }
+        const bool st = in.op == O::kStS;
+        const uint32_t mask = st ? in.dst.mask : in.dst.mask & 0xfu;
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(mask >> c & 1)) continue;
+            Opd inside;
+            const Opd ad = shared_addr(c ? ov(iadd(a, oimm(4 * c))) : a, inside);
+            if (st) {
+                LInst& i = emit(LOp::kLocalStore);
+                i.s[0] = ad, i.s[1] = asrc(in.src[1], c, Use::kReg).o;
+                continue;
+            }
+            const uint32_t d = L.new_vreg();
+            emit(LOp::kLocalLoad).d = d, L.code.back().s[0] = ad;
+            res[c] = R(icsel(ICond::kUeq, inside, oimm(0), oimm(0), ov(d)));
+        }
+        return true;
+    }
+
+    // Compute inputs: thread and threadgroup positions from special registers, group counts from the grid words
+    bool cs_inputs() {
+        using S = isa::Sr;
+        for (uint32_t i = 0; i < m.inputs.size(); ++i) {
+            const sh::Io& io = m.inputs[i];
+            if ((io.sem == sh::Sem::kLocalId || io.sem == sh::Sem::kGlobalId || io.sem == sh::Sem::kLocalIndex) && io.index)
+                return fail("compute input sets");
+            auto sr = [&](uint32_t base, uint32_t n) {
+                for (uint32_t c = 0; c < 4; ++c)
+                    ins[i * 4 + c] = c < n ? A(LOp::kGetSr, {}, {}, {}, {}, base + c) : movi(0);
+            };
+            switch (io.sem) {
+            case sh::Sem::kLocalId: sr(static_cast<uint32_t>(S::kThreadPosInThreadgroupX), 3); break;
+            case sh::Sem::kGroupId: sr(static_cast<uint32_t>(S::kThreadgroupPosX), 3); break;
+            case sh::Sem::kGlobalId: sr(static_cast<uint32_t>(S::kThreadPosInGridX), 3); break;
+            case sh::Sem::kLocalIndex: sr(static_cast<uint32_t>(S::kThreadIndexInThreadgroup), 1); break;
+            case sh::Sem::kNumGroups: {
+                // agx_nir_lower_sysvals.c:219-220: the grid words, the indirect buffer for indirect dispatches
+                const uint32_t g = L.new_group(3);
+                LInst& ld = emit(LOp::kLoad);
+                ld.d = g, ld.s[0] = ou(uni_addr(UniformKind::kGridAddrLo, UniformKind::kGridAddrHi, 0)), ld.s[1] = oimm(0);
+                ld.aux = static_cast<uint32_t>(isa::MemFmt::kI32), ld.aux2 = 7;
+                emit(LOp::kWait).aux = 0;
+                for (uint32_t c = 0; c < 4; ++c) ins[i * 4 + c] = c < 3 ? mov(ov(g + c)) : movi(0);
+                break;
+            }
+            default: return fail("compute shader input");
+            }
         }
         return true;
     }
@@ -1034,11 +1113,15 @@ struct Isel {
             emit(LOp::kExit);
             return true;
         case O::kMemBar: case O::kBarrier:
-            barrier(in.op == O::kBarrier && !fs && m.stage == sh::Stage::kCompute);
+            barrier(in.op == O::kBarrier && cs);
             return true;
         case O::kLdG: case O::kStG: case O::kAtomG: case O::kLdImg: case O::kStImg: case O::kAtomImg:
             fl = false;
             if (!mem(in, res)) return false;
+            break;
+        case O::kLdS: case O::kStS: case O::kAtomS:
+            fl = false;
+            if (!shared(in, res)) return false;
             break;
         default: return fail("operation not supported by the AGX backend");
         }
@@ -1473,15 +1556,18 @@ struct Isel {
     }
 
     bool run() {
-        if (m.stage != sh::Stage::kVertex && m.stage != sh::Stage::kFragment) return fail("only vertex and fragment shaders");
-        fs = m.stage == sh::Stage::kFragment;
+        if (m.stage != sh::Stage::kVertex && m.stage != sh::Stage::kFragment && m.stage != sh::Stage::kCompute)
+            return fail("only vertex, fragment and compute shaders");
+        fs = m.stage == sh::Stage::kFragment, cs = m.stage == sh::Stage::kCompute;
         out.stage = m.stage;
         if (!temps.resize(m.temps * 4) || !outs.resize(m.outputs.size() * 4) || !ins.resize(m.inputs.size() * 4))
             return fail("out of memory");
         for (uint32_t& v : temps) v = nv();
         for (uint32_t& v : outs) v = nv();
         for (uint32_t& v : ins) v = kNoV;
-        if (!fs) {
+        if (cs) {
+            if (!cs_inputs()) return false;
+        } else if (!fs) {
             const uint32_t vid = mov(ophys(kVsVertexIdReg)), iid = mov(ophys(kVsInstanceIdReg));
             L.fixed_until = static_cast<uint32_t>(L.code.size());
             if (!vs_inputs(vid, iid)) return false;
@@ -1507,7 +1593,7 @@ struct Isel {
             if (!inst(in)) return false;
         L.end_at = static_cast<uint32_t>(L.code.size());
         if (ret) emit(LOp::kPop).aux = 1;
-        if (!(fs ? fs_outputs() : vs_outputs())) return false;
+        if (!cs && !(fs ? fs_outputs() : vs_outputs())) return false;
         emit(LOp::kStop);
         L.any_cf = any_cf;
         return !oom || fail("out of memory");
@@ -1554,7 +1640,7 @@ bool compile(const gpu::shader::Module& m, const Key& key, Program& out) {
         out.varyings.clear();
         out.error = nullptr;
         out.kills = out.writes_depth = out.derivs = out.reads_tib = out.stores = false;
-        out.images = 0;
+        out.images = out.local_bytes = 0;
         out.tex_units = out.vs_slots = out.gprs = out.scratch_dwords = 0;
         cg::Lir L;
         cg::Isel s(m, key, out, L, mode >= 1, mode >= 2);

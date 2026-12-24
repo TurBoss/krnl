@@ -148,4 +148,17 @@ bool draw(const Gpu& g, Pass& p, const gpu::pipe::State& st, const gpu::pipe::Dr
 // Terminates and uploads the control stream, builds the end-of-tile program storing every target
 bool pass_end(const Gpu& g, Pass& p, PassWords& w, const char** why);
 
+// Compute (Mesa agx_pipe.c PIPE_COMPUTE_CAP limits): threads and shared bytes of a workgroup
+constexpr uint32_t kMaxCsThreads = 1024, kMaxCsShared = 32768;
+// Dispatches of one firmware compute command: a CDM stream of launches, each followed by a full barrier
+struct ComputePass {
+    uint64_t cdm = 0;        // GPU address of the stream, 0 before the first dispatch
+    uint8_t* tail = nullptr; // terminate block of the last launch; the next dispatch links from there
+    uint32_t dispatches = 0;
+    uint32_t scratch = 0;    // largest Program::scratch_dwords: the command's helper program provides that stack
+};
+bool dispatch_supported(const Gpu& g, const gpu::pipe::State& st, const gpu::pipe::Dispatch& d, const char** why);
+// Appends a dispatch of State::cs; groups of 0 add nothing
+bool dispatch(const Gpu& g, ComputePass& p, const gpu::pipe::State& st, const gpu::pipe::Dispatch& d, const char** why);
+
 } // namespace fb::apple_agx::enc

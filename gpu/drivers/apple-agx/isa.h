@@ -95,8 +95,9 @@ enum class LodMode : uint8_t { kAuto = 0, kGrad = 4, kBiasReg = 5, kLodReg = 6, 
 
 // Special registers of get_sr (applegpu.py:24-50, docs.html "Move From Special Register")
 enum class Sr : uint8_t {
-    kThreadPosInGridX = 80, kThreadPosInGridY = 81, kBackfacing = 62, kThreadIndexInThreadgroup = 51,
+    kThreadPosInGridX = 80, kThreadPosInGridY = 81, kThreadPosInGridZ = 82, kBackfacing = 62, kThreadIndexInThreadgroup = 51,
     kActiveThread = 63, // 0 in fragment helper invocations
+    kThreadgroupPosX = 0, kThreadPosInThreadgroupX = 48, // + 1, + 2 for y and z (applegpu.py:24-58)
 };
 
 // Writes instructions as little-endian bytes. Branches are emitted with offset 0 and patched later.
@@ -150,6 +151,12 @@ public:
     // Barriers (applegpu.py:5623, 6042-6066): memory_barrier, image_barrier_1..4, threadgroup_barrier
     void memory_barrier(uint32_t a, uint32_t b, uint32_t c);
     void threadgroup_barrier();
+    // Threadgroup memory (applegpu.py:5289-5320, 5712-5735; agx_pack.c:769-793, 829-855): mask's 32-bit elements
+    // at byte address base (16-bit register, uniform or imm 0) + index (16-bit register or imm16) elements
+    void local_load(uint32_t mask, Src r, Src base, Src index);
+    void local_store(uint32_t mask, Src r, Src base, Src index);
+    // 32-bit atomic as atomic(), old value into r unless r is none
+    void local_atomic(AtomicOp op, Src r, Src base, Src index, Src s);
 
     // Thread-private stack of spilled registers (applegpu.py:5204-5286 fields, agx_pack.c:1119-1173 constants):
     // mask's elements at byte offset off (agx_lower_spill.c:41), after stack_adjust reserved dwords

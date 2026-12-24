@@ -37,6 +37,7 @@ bool tuple_def(const LInst& i) {
 bool group_src(const LInst& i, uint32_t k) {
     if (i.op == LOp::kTex) return k < 3;
     if (i.op == LOp::kAtomic) return k == 0 || k == 2;
+    if (i.op == LOp::kLocalAtomic) return k == 1;
     if (i.op == LOp::kImgStore) return k < 2;
     return k == 0 && (i.op == LOp::kStTile || i.op == LOp::kLoad || i.op == LOp::kStore);
 }
@@ -328,6 +329,13 @@ struct Ra {
             case LOp::kAtomic: {
                 const isa::Src r = i.d != kNoV ? isa::r32(phys[i.d]) : isa::Src{};
                 e.atomic(static_cast<isa::AtomicOp>(i.aux), r, base64(i.s[0]), src(i.s[1]), true, isa::r32(phys[i.s[2].v]), 0);
+                break;
+            }
+            case LOp::kLocalLoad: e.local_load(1, isa::r32(phys[i.d]), src(i.s[0]), isa::imm16(0)); break;
+            case LOp::kLocalStore: e.local_store(1, isa::r32(phys[i.s[1].v]), src(i.s[0]), isa::imm16(0)); break;
+            case LOp::kLocalAtomic: {
+                const isa::Src r = i.d != kNoV ? isa::r32(phys[i.d]) : isa::Src{};
+                e.local_atomic(static_cast<isa::AtomicOp>(i.aux), r, src(i.s[0]), isa::imm16(0), isa::r32(phys[i.s[1].v]));
                 break;
             }
             case LOp::kImgStore:

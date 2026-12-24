@@ -14,6 +14,9 @@ struct Backend {
     enc::Gpu gpu;
     // Queues a finished pass with the pass memory allocated since the previous submit; seq: its fence value
     bool (*submit)(void* ctx, const enc::Pass& p, const enc::PassWords& w, uint64_t& seq) = nullptr;
+    // Optional, compute: queues a firmware compute command for the CDM stream at p.cdm with the pass memory allocated
+    // since the previous submit (agx_pipe.c:1517-1537). Commands of both kinds have to run in submit order.
+    bool (*submit_compute)(void* ctx, const enc::ComputePass& p, uint64_t& seq) = nullptr;
     bool (*passed)(void* ctx, uint64_t seq) = nullptr;
     void (*wait)(void* ctx, uint64_t seq) = nullptr;
     uint8_t* (*cpu)(void* ctx, uint64_t vram) = nullptr; // writable CPU view of gpu-srv memory

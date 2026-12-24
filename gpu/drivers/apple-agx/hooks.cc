@@ -18,6 +18,7 @@ struct PipeState {
     Backend b;
     enc::Pass pass;
     bool open = false;
+    enc::ComputePass cpass; // dispatches since the last render pass
     uint64_t seq = 0; // fence of the last submitted pass
 };
 PipeState* g_pipe = nullptr; // pointer: no global destructor
@@ -28,7 +29,17 @@ uint32_t fbits(float f) {
     return u;
 }
 
-bool flush() {
+bool flush_compute() {
+    PipeState& p = *g_pipe;
+    if (!p.cpass.dispatches) return true;
+    uint64_t seq = 0;
+    const bool ok = p.b.submit_compute(p.b.gpu.ctx, p.cpass, seq);
+    p.cpass = enc::ComputePass{};
+    if (ok) p.seq = seq;
+    return ok;
+}
+
+bool flush_render() {
     PipeState& p = *g_pipe;
     if (!p.open) return true;
     p.open = false;
@@ -40,6 +51,9 @@ bool flush() {
     p.seq = seq;
     return true;
 }
+
+// At most one kind of work is open: draws flush the dispatches before them and dispatches the open render pass
+bool flush() { return flush_render() && flush_compute(); }
 
 bool open_pass(const pp::State& st) {
     PipeState& p = *g_pipe;
@@ -69,6 +83,12 @@ void caps(FbDev*, abi::PipeCaps& c) {
     // and image_write
     c.features2 = abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores | abi::kPipeFeat2FloatExchange;
     c.max_gfx_storage_bufs = pp::kMaxGfxStorageBufs, c.max_gfx_images = pp::kMaxGfxImages;
+    if (g_pipe->b.submit_compute) {
+        c.features |= abi::kPipeFeatCompute;
+        c.max_cs_threads = c.max_cs_size_x = c.max_cs_size_y = c.max_cs_size_z = enc::kMaxCsThreads;
+        c.max_cs_shared = enc::kMaxCsShared;
+        c.max_cs_storage_bufs = pp::kMaxStorageBufs, c.max_cs_images = pp::kMaxImages;
+    }
 }
 
 uint32_t fmt_caps(FbDev*, abi::PipeFmt f) {
@@ -118,6 +138,16 @@ bool blit_region(FbDev*, const pp::Surface& ds, const pp::Surface& ss, const pp:
     if (!enc::pass_end(p.b.gpu, p.pass, w, &why) || !p.b.submit(p.b.gpu.ctx, p.pass, w, seq)) return false;
     p.seq = seq;
     return true;
+}
+
+bool dispatch_supported(FbDev*, const pp::State& st, const pp::Dispatch& d) {
+    const char* why = nullptr;
+    return enc::dispatch_supported(g_pipe->b.gpu, st, d, &why);
+}
+
+bool dispatch(FbDev*, pp::State& st, const pp::Dispatch& d) {
+    const char* why = nullptr;
+    return flush_render() && enc::dispatch(g_pipe->b.gpu, g_pipe->cpass, st, d, &why);
 }
 
 void wait_idle(FbDev*) {
@@ -185,6 +215,7 @@ bool attach_pipe(FbDev& dev, const Backend& b) {
     dev.pipe_shader_create = shader_create, dev.pipe_shader_destroy = shader_destroy;
     dev.pipe_draw = draw, dev.pipe_draw_supported = draw_supported, dev.pipe_clear = clear;
     dev.pipe_blit_region = blit_region;
+    if (b.submit_compute) dev.pipe_dispatch = dispatch, dev.pipe_dispatch_supported = dispatch_supported;
     dev.hw_fence = fence, dev.hw_fence_passed = fence_passed, dev.hw_wait_idle = wait_idle, dev.hw_flush = hw_flush;
     dev.pipe_tex_size = tex_size, dev.pipe_tex_align = tex_align;
     dev.pipe_zs_size = zs_size, dev.pipe_zs_align = zs_align;

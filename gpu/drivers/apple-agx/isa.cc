@@ -458,6 +458,69 @@ void Emitter::memory_barrier(uint32_t a, uint32_t b, uint32_t c) {
     put(_out, w, 2);
 }
 
+namespace {
+// Local memory base: 16-bit register, uniform (At 1 | bit 8 << 1) or immediate 0 (At 2), agx_pack.c:225-242
+void local_base(Word& w, Src base) {
+    const uint32_t v = base.k == Src::K::kImm ? 0u : base.half();
+    w.set(16, 6, v & 63u);
+    w.set(58, 2, (v >> 6) & 3u);
+    w.set(22, 2, base.k == Src::K::kImm ? 2u : base.k == Src::K::kUreg ? 1u | (v >> 8) << 1 : 0u);
+}
+void local_index(Word& w, Src index) {
+    const uint32_t v = index.k == Src::K::kImm ? index.n : index.half();
+    w.set(28, 6, v & 63u);
+    w.set(48, 10, v >> 6);
+    w.set(34, 1, index.k == Src::K::kImm);
+}
+} // namespace
+
+void Emitter::local_load(uint32_t mask, Src r, Src base, Src index) {
+    Word w;
+    w.set(0, 7, 0x69);
+    w.set(8, 1, 1);
+    w.set(9, 6, r.half() & 63u);
+    w.set(60, 2, r.half() >> 6);
+    w.set(15, 1, 1);
+    local_base(w, base);
+    w.set(24, 4, static_cast<uint32_t>(MemFmt::kI32));
+    local_index(w, index);
+    w.set(36, 4, mask);
+    put(_out, w, 8);
+}
+
+void Emitter::local_store(uint32_t mask, Src r, Src base, Src index) {
+    Word w;
+    w.set(0, 7, 0x29);
+    w.set(8, 1, 1);
+    w.set(9, 6, r.half() & 63u);
+    w.set(60, 2, r.half() >> 6);
+    w.set(15, 1, 1);
+    local_base(w, base);
+    w.set(24, 4, static_cast<uint32_t>(MemFmt::kI32));
+    local_index(w, index);
+    w.set(36, 4, mask);
+    put(_out, w, 8);
+}
+
+void Emitter::local_atomic(AtomicOp op, Src r, Src base, Src index, Src s) {
+    Word w;
+    w.set(0, 6, 0x19);
+    const bool ret = r.k != Src::K::kNone;
+    const uint32_t rv = ret ? r.half() : 0;
+    w.set(8, 1, ret);
+    w.set(9, 6, rv & 63u);
+    w.set(60, 2, rv >> 6);
+    w.set(15, 1, 1);
+    local_base(w, base);
+    w.set(24, 4, static_cast<uint32_t>(op));
+    local_index(w, index);
+    w.set(36, 1, 1);
+    w.set(38, 1, ret);
+    w.set(47, 1, 1);
+    w.set(64, 8, s.half());
+    put(_out, w, 10);
+}
+
 void Emitter::threadgroup_barrier() {
     Word w;
     w.set(0, 8, 0x68);

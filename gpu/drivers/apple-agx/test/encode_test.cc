@@ -114,7 +114,7 @@ struct UscBinding {
 struct Usc {
     std::vector<UscBinding> uniforms, textures, samplers;
     bool shared = false, shared_used = false, has_shader = false, has_regs = false, frag_props = false;
-    uint32_t shared_layout = 0, sample_stride8 = 0;
+    uint32_t shared_layout = 0, sample_stride8 = 0, shared_groups = 0;
     uint64_t code = 0;
     bool loads_varyings = false;
     uint32_t unk2 = 0, reg_groups = 0, regs_unk1 = 0, regs_unk4 = 0;
@@ -139,7 +139,7 @@ Usc decode_usc(const Mock& m, uint64_t va) {
         case 0x9d: u.samplers.push_back({uint32_t(bits(q, 8, 8)), uint32_t(bits(q, 20, 7)), bits(q, 27, 36) << 3}), o += 8; break;
         case 0x4d:
             u.shared = true, u.shared_used = bits(q, 8, 1), u.shared_layout = uint32_t(bits(q, 10, 6));
-            u.sample_stride8 = uint32_t(bits(q, 20, 4)), o += 4;
+            u.sample_stride8 = uint32_t(bits(q, 20, 4)), u.shared_groups = uint32_t(bits(q, 24, 8)), o += 4;
             break;
         case 0x0d:
             u.has_shader = true, u.loads_varyings = bits(q, 8, 1), u.unk2 = uint32_t(bits(q, 10, 6)), u.code = bits(q, 16, 32);
@@ -1096,6 +1096,191 @@ void t_images() {
     enc::shader_destroy(fx.g, fs);
 }
 
+// Compute: a direct and an indirect dispatch in one CDM stream (barrier, launches, link, terminate); the launches
+// run on the interpreter by workgroups of two SIMD groups that swap values through threadgroup memory
+void t_dispatch() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    sh::Module m;
+    m.stage = sh::Stage::kCompute;
+    m.local_size[0] = 16, m.local_size[1] = 4, m.local_size[2] = 1;
+    m.shared_bytes = 64 * 4;
+    const uint32_t ix = m.input(sh::Sem::kLocalIndex, 0), gl = m.input(sh::Sem::kGlobalId, 0);
+    const uint32_t ng = m.input(sh::Sem::kNumGroups, 0);
+    const uint32_t a = m.temp(), v = m.temp(), w = m.temp();
+    m.sbuf(2, true);
+    sh::Dst one;
+    one.mask = 0x1;
+    // shared[ix] = gl.x * 7 + gl.y; barrier; out[gl.y * 16 * ng.x + gl.x] = shared[(ix + 32) % 64] + 1000 ng.x + 100000 ng.y
+    m.emit(Op::kIMul, D(a, 0x1), sh::isrc(ix, sh::swz_rep(0)), sh::msrc(m.imm_u(4, 0, 0, 0)));
+    m.emit(Op::kIMul, D(v, 0x1), sh::isrc(gl, sh::swz_rep(0)), sh::msrc(m.imm_u(7, 0, 0, 0)));
+    m.emit(Op::kIAdd, D(v, 0x1), R(v), sh::isrc(gl, sh::swz_rep(1)));
+    m.emit(Op::kStS, one, R(a, sh::swz_rep(0)), R(v, sh::swz_rep(0)));
+    m.emit(Op::kBarrier);
+    m.emit(Op::kIAdd, D(a, 0x2), sh::isrc(ix, sh::swz_rep(0)), sh::msrc(m.imm_u(0, 32, 0, 0)));
+    m.emit(Op::kAnd, D(a, 0x2), R(a), sh::msrc(m.imm_u(0, 63, 0, 0)));
+    m.emit(Op::kIMul, D(a, 0x2), R(a), sh::msrc(m.imm_u(0, 4, 0, 0)));
+    m.emit(Op::kLdS, D(w, 0x1), R(a, sh::swz_rep(1)));
+    m.emit(Op::kIMul, D(v, 0x2), sh::isrc(ng, sh::swz_rep(0)), sh::msrc(m.imm_u(0, 1000, 0, 0)));
+    m.emit(Op::kIMul, D(v, 0x4), sh::isrc(ng, sh::swz_rep(1)), sh::msrc(m.imm_u(0, 0, 100000, 0)));
+    m.emit(Op::kIAdd, D(w, 0x1), R(w), R(v, sh::swz_rep(1)));
+    m.emit(Op::kIAdd, D(w, 0x1), R(w), R(v, sh::swz_rep(2)));
+    m.emit(Op::kIMul, D(a, 0x4), sh::isrc(ng, sh::swz_rep(0)), sh::msrc(m.imm_u(0, 0, 16, 0)));
+    m.emit(Op::kIMul, D(a, 0x4), R(a), sh::isrc(gl, sh::swz_rep(1)));
+    m.emit(Op::kIAdd, D(a, 0x4), R(a), sh::isrc(gl, sh::swz_rep(0)));
+    m.emit(Op::kIMul, D(a, 0x4), R(a), sh::msrc(m.imm_u(0, 0, 4, 0)));
+    sh::Inst& stg = m.emit(Op::kStG, one, R(a, sh::swz_rep(2)), R(w, sh::swz_rep(0)));
+    stg.unit = 2;
+    enc::Shader* cs = enc::shader_create(m);
+    st.cs = reinterpret_cast<pp::Shader*>(cs), st.cs_ir = &m;
+    constexpr uint64_t kOut0 = 0x50000, kOut1 = 0x60000, kInd = 0x70000;
+    const uint32_t ind_groups[3] = {1, 2, 1};
+    std::memcpy(fx.mock.vram.data() + kInd, ind_groups, 12);
+    enc::ComputePass cp;
+    const char* why = nullptr;
+    pp::Dispatch d0;
+    d0.groups[0] = 2, d0.groups[1] = 3, d0.groups[2] = 1;
+    st.sbuf[2] = {kOut0, 2 * 16 * 3 * 4 * 4};
+    check("dispatch supported", enc::dispatch_supported(fx.g, st, d0, &why));
+    const bool ok0 = enc::dispatch(fx.g, cp, st, d0, &why);
+    pp::Dispatch d1;
+    d1.indirect = {kInd, 12};
+    st.sbuf[2] = {kOut1, 16 * 4 * 2 * 4};
+    const bool ok1 = ok0 && enc::dispatch(fx.g, cp, st, d1, &why);
+    pp::Dispatch dz;
+    dz.groups[1] = 0;
+    const bool okz = ok1 && enc::dispatch(fx.g, cp, st, dz, &why);
+    check("dispatches", okz);
+    if (!okz) std::printf("  why: %s\n", why ? why : "?");
+    check_eq("two launches, the empty dispatch adds none", cp.dispatches, 2);
+    // Walk the stream
+    struct Launch {
+        uint32_t w0 = 0;
+        uint64_t pipeline = 0, indirect = 0;
+        uint32_t global[3] = {}, local[3] = {};
+    };
+    std::vector<Launch> launches;
+    uint64_t va = cp.cdm;
+    bool terminated = false, start_barrier = false;
+    uint32_t barriers = 0, links = 0;
+    for (int guard = 0; guard < 64 && okz && !terminated; ++guard) {
+        size_t avail = 0;
+        const uint8_t* q = fx.mock.at(va, 4, &avail);
+        check("CDM stream mapped", q);
+        if (!q) break;
+        const uint32_t type = static_cast<uint32_t>(bits(q, 29, 3));
+        if (type == 3) {
+            const uint32_t b = static_cast<uint32_t>(bits(q, 0, 29));
+            if (va == cp.cdm) start_barrier = b == 0x168;
+            else check_eq("barrier after a launch", b, 0xfffff), ++barriers;
+            va += 4;
+        } else if (type == 0) {
+            Launch l;
+            l.w0 = w32(q);
+            l.pipeline = bits(q, 38, 26) << 6;
+            const bool ind = bits(q, 27, 2) == 1;
+            size_t o = 8;
+            if (ind) {
+                l.indirect = bits(q + 8, 0, 8) << 32 | (w32(q + 12) & ~3u);
+                o += 8;
+            } else {
+                for (uint32_t c = 0; c < 3; ++c) l.global[c] = w32(q + o + 4 * c);
+                o += 12;
+            }
+            for (uint32_t c = 0; c < 3; ++c) l.local[c] = w32(q + o + 4 * c);
+            launches.push_back(l);
+            va += o + 12;
+        } else if (type == 1) {
+            va = bits(q, 0, 8) << 32 | w32(q + 4), ++links;
+        } else if (type == 2) {
+            check_eq("terminate word 1", w32(q + 4), 0);
+            terminated = true;
+        } else {
+            check("CDM block type", false);
+            break;
+        }
+    }
+    check("stream barrier first", start_barrier);
+    check("terminated", terminated);
+    check_eq("one link between the launches", links, 1);
+    check_eq("barriers", barriers, 2);
+    check_eq("launches", launches.size(), 2);
+    if (launches.size() != 2) return;
+    check_eq("direct global size x", launches[0].global[0], 32);
+    check_eq("direct global size y", launches[0].global[1], 12);
+    check_eq("local size", launches[0].local[0] | launches[0].local[1] << 8 | launches[0].local[2] << 16, 16 | 4 << 8 | 1 << 16);
+    check_eq("indirect address", launches[1].indirect, kVramVa + kInd);
+    agxsim::Machine sim;
+    map_memory(fx.mock, sim);
+    for (uint32_t li = 0; li < 2; ++li) {
+        const Launch& l = launches[li];
+        const Usc u = decode_usc(fx.mock, kUscBase + l.pipeline);
+        check("compute USC words", u.ok && u.has_shader && u.has_regs);
+        check_eq("compute shader stage word", u.unk2, 3);
+        check("threadgroup memory", u.shared && u.shared_used);
+        check_eq("threadgroup memory layout", u.shared_layout, 0x24);
+        check_eq("threadgroup memory 256-byte groups", u.shared_groups, 2);
+        check_eq("registers unk4 as gallium's compute", u.regs_unk4, 0);
+        check_eq("launch uniform groups", bits(reinterpret_cast<const uint8_t*>(&l.w0), 1, 3), (u.uniforms.empty() ? 0 : 1));
+        load_uniforms(fx.mock, u, sim);
+        const std::vector<uint8_t> code = code_at(fx.mock, kUscBase + u.code);
+        uint32_t groups[3];
+        if (l.indirect) std::memcpy(groups, sim.mem[kVramVa].data() + (l.indirect - kVramVa), 12);
+        else for (uint32_t c = 0; c < 3; ++c) groups[c] = l.global[c] / l.local[c];
+        std::vector<uint8_t> local(u.shared_groups * 256);
+        sim.local = &local, sim.yield_at_barrier = true;
+        const uint32_t n = l.local[0] * l.local[1] * l.local[2], simds = (n + 31) / 32;
+        std::vector<agxsim::Machine::Group> gs(simds);
+        for (uint32_t gy = 0; gy < groups[1]; ++gy)
+            for (uint32_t gx = 0; gx < groups[0]; ++gx) {
+                for (uint32_t k = 0; k < simds; ++k) {
+                    agxsim::Machine::Group& g = gs[k];
+                    g.r.assign(sizeof(sim.r) / sizeof(sim.r[0][0]), 0);
+                    g.lanes = std::min(32u, n - 32 * k), g.resume_pc = 0, g.srv.clear();
+                    for (uint32_t ln = 0; ln < g.lanes; ++ln) {
+                        const uint32_t i = 32 * k + ln, id[3] = {i % l.local[0], i / l.local[0] % l.local[1], 0};
+                        const uint32_t g3[3] = {gx, gy, 0};
+                        for (uint32_t c = 0; c < 3; ++c)
+                            g.srv[c][ln] = g3[c], g.srv[48 + c][ln] = id[c], g.srv[80 + c][ln] = g3[c] * l.local[c] + id[c];
+                        g.srv[51][ln] = i;
+                    }
+                }
+                std::vector<bool> done(simds);
+                for (bool left = true; left;) {
+                    left = false;
+                    for (uint32_t k = 0; k < simds; ++k) {
+                        if (done[k]) continue;
+                        sim.swap_group(gs[k]);
+                        const bool ran = sim.run(code);
+                        const bool wait = sim.at_barrier;
+                        sim.swap_group(gs[k]);
+                        check("compute launch runs", ran);
+                        if (!ran) { std::printf("  sim: %s\n", sim.err.c_str()); return; }
+                        if (wait) left = true;
+                        else done[k] = true;
+                    }
+                }
+            }
+        sim.local = nullptr;
+        // Expected words: out[(gy * 16 + y) * 16 * ng.x + gx * 16 + x] from the partner of local index i
+        const uint64_t out = li ? kOut1 : kOut0;
+        uint32_t bad = 0;
+        for (uint32_t gy = 0; gy < groups[1]; ++gy)
+            for (uint32_t gx = 0; gx < groups[0]; ++gx)
+                for (uint32_t i = 0; i < n; ++i) {
+                    const uint32_t x = gx * 16 + i % 16, y = gy * 4 + i / 16;
+                    const uint32_t j = (i + 32) % 64, px = gx * 16 + j % 16, py = gy * 4 + j / 16;
+                    const uint32_t want = px * 7 + py + 1000 * groups[0] + 100000 * groups[1];
+                    uint32_t got = 0;
+                    std::memcpy(&got, sim.mem[kVramVa].data() + out + 4 * (uint64_t{y} * 16 * groups[0] + x), 4);
+                    bad += got != want;
+                }
+        check_eq("compute results", bad, 0);
+    }
+    st.cs = nullptr, st.cs_ir = nullptr;
+    enc::shader_destroy(fx.g, cs);
+}
+
 uint8_t texel8(uint32_t x, uint32_t y, uint32_t c) { return static_cast<uint8_t>(x * 3 + y * 5 + c * 7 + 1); }
 float texel32(uint32_t x, uint32_t y, uint32_t c) { return 0.25f * float(x) - 0.5f * float(y) + float(c); }
 
@@ -1447,6 +1632,7 @@ int main() {
     t_srgb();
     t_storage();
     t_images();
+    t_dispatch();
     t_zs_texture();
     t_vertex_formats();
     t_tex_layout();
