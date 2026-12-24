@@ -108,7 +108,7 @@ void test_pll() {
     uint32_t bad = 0, worst = 0;
     for (uint32_t khz = 25000; khz <= fb::kMaxClock; khz += 250) {
         uint32_t m, n, df, got;
-        if (!fb::pll_values(fb::kPllSilverHammer, khz, m, n, df, got)) {
+        if (!fb::ibm52x::pair_pll(fb::kPllSilverHammer, khz, m, n, df, got)) {
             if (khz >= 27500 && ++bad < 5) printf("  no PLL settings for %u kHz\n", khz);
             continue;
         }
@@ -149,13 +149,13 @@ void test_display() {
         check(b.depth() == depth && b.bpp == cpp * 8 && b.pitch == 1024 * cpp && b.fb_bytes == 1024u * 768 * cpp, "depth %u: screen format", depth);
         check(G(fb::kCrtHac) == 1024 / iclock && G(fb::kCrtHbl) == 320 / iclock && G(fb::kCrtHfp) == 24 / iclock && G(fb::kCrtHs) == 136 / iclock, "depth %u: horizontal timing", depth);
         check(G(fb::kCrtVac) == 768 && G(fb::kCrtVbl) == 38 && G(fb::kCrtVfp) == 3 && G(fb::kCrtVs) == 6 && G(fb::kDbPtch) == 1024 * cpp, "depth %u: vertical timing", depth);
-        const uint32_t pf = g_emu.dac[fb::kDacPixFmt] & 7, sub = depth == 32 ? g_emu.dac[fb::kDac32bpp] : depth == 8 ? g_emu.dac[fb::kDac8bpp] : g_emu.dac[fb::kDac16bpp];
+        const uint32_t pf = g_emu.dac[fb::ibm52x::kPixFmt] & 7, sub = depth == 32 ? g_emu.dac[fb::ibm52x::k32bpp] : depth == 8 ? g_emu.dac[fb::ibm52x::k8bpp] : g_emu.dac[fb::ibm52x::k16bpp];
         check(pf == (depth == 32 ? 6u : depth == 8 ? 3u : 4u) && sub == (depth == 32 ? 3u : depth == 8 ? 0u : depth == 15 ? 0xc5u : 0xc7u), "depth %u: DAC pixel format %x %x", depth, pf, sub);
         uint32_t pal_bad = 0;
         for (uint32_t i = 0; i < 256; ++i) pal_bad += g_emu.palette[i] != (depth == 8 ? fb::rgb332_palette(i) : i * 0x010101u);
         check(!pal_bad, "depth %u: %u palette entries", depth, pal_bad);
         uint32_t m, n, df, got;
-        check(fb::pll_values(fb::kPllSilverHammer, 65000, m, n, df, got) && (g_emu.dac[fb::kDacM0 + 4] & 0x3f) == (m & 0x3f) && g_emu.dac[fb::kDacN0 + 4] == n, "depth %u: pixel PLL", depth);
+        check(fb::ibm52x::pair_pll(fb::kPllSilverHammer, 65000, m, n, df, got) && (g_emu.dac[fb::ibm52x::pair_m(2)] & 0x3f) == (m & 0x3f) && g_emu.dac[fb::ibm52x::pair_n(2)] == n, "depth %u: pixel PLL", depth);
         // the 2D hooks take the screen's pixel size
         const uint32_t px = depth == 8 ? 0x5a : depth == 32 ? 0x123456 : 0x7bcd;
         check(b.hw_fill_rect(&b, 4096, 1024, 3, 2, 5, 4, px), "depth %u: fill", depth);
@@ -218,7 +218,7 @@ void open_t2r(bool wram, uint32_t vram = kT2rVram) {
     g_emu = emu::Card{};
     g_emu.series = 3, g_emu.wram = wram, g_emu.sgram = !wram;
     g_emu.vram.assign(vram, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
-    g_emu.dac[fb::kDacId] = fb::kDacIdIbm52x;
+    g_emu.dac[fb::ibm52x::kId] = fb::ibm52x::kId52x;
     for (const uint32_t r : {fb::kDePge, fb::kDeMsrc, fb::kDeWkey, fb::kRmsk, fb::kXy4}) g_emu.D(r) = 0x5a5a0001u;
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
     fb::I128Dev& d = g_i128;
@@ -244,7 +244,7 @@ void test_pll_ibm526() {
     uint32_t bad = 0, worst = 0, first_ok = 0, gaps = 0;
     for (uint32_t khz = 25000, from = 0; khz <= fb::kMaxClockIbm526 + 250; khz += 250) {
         uint32_t m, n, df, got;
-        const bool ok = khz <= fb::kMaxClockIbm526 && fb::pll_values(fb::kPllIbm526, khz, m, n, df, got);
+        const bool ok = khz <= fb::kMaxClockIbm526 && fb::ibm52x::pair_pll(fb::kPllIbm526, khz, m, n, df, got);
         if (!ok && khz <= fb::kMaxClockIbm526) {
             if (!from) from = khz;
             continue;
@@ -285,7 +285,7 @@ void test_t2r_dac() {
     open_t2r(false);
     g_where = "T2R DAC";
     check(fb::dac_detect(&g_i128), "IBM RGB526 found");
-    g_emu.dac[fb::kDacId] = 0;
+    g_emu.dac[fb::ibm52x::kId] = 0;
     check(!fb::dac_detect(&g_i128), "no DAC with another id");
     g_emu.ti_dac = true;
     check(!fb::dac_detect(&g_i128), "TI TVP3025 refused");
@@ -339,13 +339,13 @@ void test_t2r_display(bool wram) {
         check(g_emu.reg[(fb::kRbaseW + fb::kMw0Sz) / 4] == 0xb, "%s %u: MW0_SZ of 8 MB", g_where.c_str(), depth);
         const uint32_t* dac = g_emu.dac;
         const uint32_t misc2 = !wram && depth > 16 ? 0x07u : 0x47u;
-        check((dac[fb::kDacMisc1] & 0x23u) == (wram ? 0x21u : 0x20u) && dac[fb::kDacMisc2] == misc2, "%s %u: DAC MISC1 %x MISC2 %x", g_where.c_str(), depth, dac[fb::kDacMisc1], dac[fb::kDacMisc2]);
-        check(dac[fb::kDacSysRefDiv] == (wram ? 0x08u : 0x09u) && dac[fb::kDacSysVcoDiv] == (wram ? 0x41u : 0x83u), "%s %u: memory clock", g_where.c_str(), depth);
-        check(!dac[fb::kDacM0] && !dac[fb::kDacM0 + 3], "%s %u: VGA clock pairs left to the BIOS", g_where.c_str(), depth);
-        const uint32_t pf = dac[fb::kDacPixFmt] & 7;
+        check((dac[fb::ibm52x::kMisc1] & 0x23u) == (wram ? 0x21u : 0x20u) && dac[fb::ibm52x::kMisc2] == misc2, "%s %u: DAC MISC1 %x MISC2 %x", g_where.c_str(), depth, dac[fb::ibm52x::kMisc1], dac[fb::ibm52x::kMisc2]);
+        check(dac[fb::ibm52x::kSysRefDiv] == (wram ? 0x08u : 0x09u) && dac[fb::ibm52x::kSysVcoDiv] == (wram ? 0x41u : 0x83u), "%s %u: memory clock", g_where.c_str(), depth);
+        check(!dac[fb::ibm52x::kF0] && !dac[fb::ibm52x::kF0 + 3], "%s %u: VGA clock pairs left to the BIOS", g_where.c_str(), depth);
+        const uint32_t pf = dac[fb::ibm52x::kPixFmt] & 7;
         check(pf == (depth == 32 ? 6u : depth == 8 ? 3u : 4u), "%s %u: pixel format %x", g_where.c_str(), depth, pf);
         uint32_t m, n, df, got;
-        check(fb::pll_values(fb::kPllIbm526, 65000, m, n, df, got) && dac[fb::kDacM0 + 4] == (df << 6 | (m & 0x3f)) && dac[fb::kDacN0 + 4] == n, "%s %u: pixel PLL", g_where.c_str(), depth);
+        check(fb::ibm52x::pair_pll(fb::kPllIbm526, 65000, m, n, df, got) && dac[fb::ibm52x::pair_m(2)] == (df << 6 | (m & 0x3f)) && dac[fb::ibm52x::pair_n(2)] == n, "%s %u: pixel PLL", g_where.c_str(), depth);
         const uint32_t px = depth == 8 ? 0x5a : depth == 32 ? 0x123456 : 0x7bcd;
         check(b.hw_fill_rect(&b, 4096, 1024, 3, 2, 5, 4, px), "%s %u: fill", g_where.c_str(), depth);
         fb::i128_wait_idle(&b);
@@ -420,7 +420,7 @@ void open_i128(const I128Board& bd, uint32_t vram = kI128Vram) {
     g_emu = emu::Card{};
     g_emu.series = bd.series, g_emu.sgram = false;
     g_emu.vram.assign(vram, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
-    g_emu.dac[fb::kDacId] = fb::kDacIdIbm52x;
+    g_emu.dac[fb::ibm52x::kId] = fb::ibm52x::kId52x;
     io_reg(fb::kIoId) = (bd.banks2 ? fb::kIdBanks2 : 0u) | bd.id_rev;
     for (const uint32_t r : {fb::kDePge, fb::kDeMsrc, fb::kDeWkey, fb::kRmsk, fb::kXy4}) g_emu.D(r) = 0x5a5a0001u;
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
@@ -482,7 +482,7 @@ void test_i128_dac() {
     check(fb::dac_detect(&d) && d.dac == fb::Dac::kIbm526, "series 2 with one bank: IBM RGB526");
     io_reg(fb::kIoId) = fb::kIdBanks2;
     check(fb::dac_detect(&d) && d.dac == fb::Dac::kIbm528, "series 2 with two banks: IBM RGB528");
-    g_emu.dac[fb::kDacId] = 0;
+    g_emu.dac[fb::ibm52x::kId] = 0;
     check(!fb::dac_detect(&d), "series 2 without an IBM DAC refused");
 }
 
@@ -514,12 +514,12 @@ void test_i128_display(const I128Board& bd) {
         check(((io_reg(fb::kIoVgaCtl) & 0xffu) == 0x82u) == (bd.id_rev != 0), "%s %u: VGA_CTL %x", w, depth, io_reg(fb::kIoVgaCtl));
         const uint32_t* dac = g_emu.dac;
         const uint32_t misc1 = 0x20u | (dram ? 0u : ibm528 ? 3u : 1u), misc2 = dram && depth > 16 ? 0x07u : 0x47u;
-        check((dac[fb::kDacMisc1] & 0x23u) == misc1 && dac[fb::kDacMisc2] == misc2 && dac[fb::kDacOp] == (ibm528 ? 2u : 0u),
-              "%s %u: DAC MISC1 %x MISC2 %x DAC_OP %x", w, depth, dac[fb::kDacMisc1], dac[fb::kDacMisc2], dac[fb::kDacOp]);
-        check(ibm528 ? !dac[fb::kDacSysRefDiv] && !dac[fb::kDacSysVcoDiv] : dac[fb::kDacSysRefDiv] == 0x08u && dac[fb::kDacSysVcoDiv] == 0x41u,
-              "%s %u: memory clock %x %x", w, depth, dac[fb::kDacSysRefDiv], dac[fb::kDacSysVcoDiv]);
+        check((dac[fb::ibm52x::kMisc1] & 0x23u) == misc1 && dac[fb::ibm52x::kMisc2] == misc2 && dac[fb::ibm52x::kDacOp] == (ibm528 ? 2u : 0u),
+              "%s %u: DAC MISC1 %x MISC2 %x DAC_OP %x", w, depth, dac[fb::ibm52x::kMisc1], dac[fb::ibm52x::kMisc2], dac[fb::ibm52x::kDacOp]);
+        check(ibm528 ? !dac[fb::ibm52x::kSysRefDiv] && !dac[fb::ibm52x::kSysVcoDiv] : dac[fb::ibm52x::kSysRefDiv] == 0x08u && dac[fb::ibm52x::kSysVcoDiv] == 0x41u,
+              "%s %u: memory clock %x %x", w, depth, dac[fb::ibm52x::kSysRefDiv], dac[fb::ibm52x::kSysVcoDiv]);
         uint32_t pm, pn, df, got;
-        check(fb::pll_values(fb::kPllIbm526, m.clock, pm, pn, df, got) && dac[fb::kDacM0 + 4] == (df << 6 | (pm & 0x3f)) && dac[fb::kDacN0 + 4] == pn, "%s %u: pixel PLL", w, depth);
+        check(fb::ibm52x::pair_pll(fb::kPllIbm526, m.clock, pm, pn, df, got) && dac[fb::ibm52x::pair_m(2)] == (df << 6 | (pm & 0x3f)) && dac[fb::ibm52x::pair_n(2)] == pn, "%s %u: pixel PLL", w, depth);
         const uint32_t px = depth == 8 ? 0x5a : depth == 32 ? 0x123456 : 0x7bcd;
         check(b.hw_fill_rect(&b, 4096, 1024, 3, 2, 5, 4, px), "%s %u: fill", w, depth);
         fb::i128_wait_idle(&b);

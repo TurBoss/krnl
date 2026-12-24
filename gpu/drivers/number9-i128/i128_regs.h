@@ -35,12 +35,6 @@ constexpr uint8_t kTiId = 0x3f, kTiTvp3025 = 0x25;
 constexpr uint32_t kDbAs = 1u << 31;      // DB_ADR not taken yet, until the next retrace
 constexpr uint32_t kCrt1Blank = 1u << 6;  // DPMS off
 constexpr uint32_t kCrt1T2r = 1u << 8;    // always set on the T2R (i128init.c:422), the flat panel output on the T2R4
-// Indexed registers of the SilverHammer DAC (IBM RGB52x layout)
-constexpr uint8_t kDacId = 0x01, kDacIdIbm52x = 0x02; // IBM RGB526/528 (xf86-video-i128 i128_driver.c:897-916)
-constexpr uint8_t kDacMiscClock = 0x02, kDacSync = 0x03, kDacHsyncPos = 0x04, kDacPwrMgmt = 0x05, kDacOp = 0x06,
-                  kDacPalCtrl = 0x07, kDacSysclk = 0x08, kDacPixFmt = 0x0a, kDac8bpp = 0x0b, kDac16bpp = 0x0c,
-                  kDac32bpp = 0x0e, kDacPllCtrl1 = 0x10, kDacPllCtrl2 = 0x11, kDacSysRefDiv = 0x15, kDacSysVcoDiv = 0x16,
-                  kDacM0 = 0x20, kDacN0 = 0x21, kDacMisc1 = 0x70, kDacMisc2 = 0x71, kDacMisc3 = 0x72, kDacMisc4 = 0x73;
 
 // Memory window 0 (kRbaseW): local memory from offset 0 for the CPU
 constexpr uint32_t kMw0Ctrl = 0x00, kMw0Ad = 0x04, kMw0Sz = 0x08, kMw0Pge = 0x0c, kMw0Org = 0x10, kMw0Msrc = 0x18,

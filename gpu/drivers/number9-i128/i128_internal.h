@@ -6,6 +6,7 @@
 
 #include "core/vec.h"
 #include "drivers/common/mode.h"
+#include "drivers/common/ramdac_ibm52x.h"
 #include "drivers/common/tnl.h"
 #include "drivers/fb_drv.h"
 #include "drivers/number9-i128/i128_regs.h"
@@ -23,11 +24,8 @@ constexpr uint32_t kMaxClockIbm526 = 220000;  // the IBM RGB526 of the T2R (xf86
 constexpr uint32_t kMaxClockI128 = 175000;    // Imagine 128, 220 MHz with 8 MB (i128_driver.c:813, 844-845)
 
 // Pixel PLL of the IBM RGB52x layout: reference and the VREF and VCO ranges in kHz
-struct Pll {
-    uint32_t ref, min_vref, max_vref, min_vco, max_vco;
-};
-constexpr Pll kPllSilverHammer = {37500, 1500, 9000, 65000, 270000}; // i128IBMDAC.c:468-474
-constexpr Pll kPllIbm526 = {25175, 1500, 3380, 65000, 220000};       // IBM RGB526 and 528, i128IBMDAC.c:257-263
+constexpr ibm52x::PairPll kPllSilverHammer = {37500, 1500, 9000, 65000, 270000}; // i128IBMDAC.c:468-474
+constexpr ibm52x::PairPll kPllIbm526 = {25175, 1500, 3380, 65000, 220000};       // IBM RGB526 and 528, i128IBMDAC.c:257-263
 
 enum class Dac : uint8_t { kSilverHammer, kIbm526, kIbm528, kTi3025 };
 // VRAM is the X driver's "unknown" type of the Imagine 128 boards that are neither DRAM nor SGRAM
@@ -42,7 +40,7 @@ struct Chip {
     bool blit_rl; // BITBLT right to left (not on the T2R: i128accel.c:443)
 };
 const Chip* chip_for(uint16_t device);
-inline const Pll& pll_of(Dac dac) { return dac == Dac::kSilverHammer ? kPllSilverHammer : kPllIbm526; }
+inline const ibm52x::PairPll& pll_of(Dac dac) { return dac == Dac::kSilverHammer ? kPllSilverHammer : kPllIbm526; }
 
 struct I128Dev {
     FbDev base;
@@ -99,7 +97,6 @@ void vram_bytes(I128Dev* d, uint32_t at, uint8_t* data, uint32_t n, bool write);
 // Display (i128_display.cc)
 bool i128_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t bpp);
 bool i128_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
-bool pll_values(const Pll& pll, uint32_t khz, uint32_t& m, uint32_t& n, uint32_t& df, uint32_t& out_khz);
 bool dac_detect(I128Dev* d);
 uint32_t max_clock(const I128Dev* d);
 bool i128_display_init(I128Dev* d);
