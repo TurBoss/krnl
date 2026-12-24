@@ -60,7 +60,11 @@ struct ShaderObj {
 ShaderObj* obj(P::Shader* s) { return reinterpret_cast<ShaderObj*>(s); }
 
 ShaderLimits g_lim;
-Bo g_dummy; // the PE's colour target of draws without one
+Bo g_dummy; // the PE's colour target of draws without one, the stream of draws without vertex inputs
+// The vertex id: a stream of the vertex indices as floats, which the FE fetches like an attribute
+Bo g_ident;
+uint32_t g_ident_n = 0;
+constexpr uint32_t kMaxIdent = 1u << 24; // exact in float
 
 Variant* variant(ShaderObj& o, const S::Module& ir, const CgOptions& opt) {
     for (Variant* v : o.variants)
@@ -112,6 +116,7 @@ struct Stream {
     uint64_t off = 0;   // like vram_off
     uint32_t stride = 0;
     uint64_t bytes = 0; // reached by the draw
+    uint32_t gpu = 0;   // a buffer of the driver instead (the dummy, the vertex indices)
 };
 
 // A sampler unit the draw uses; colour targets bound as textures resolve their cleared tiles first
@@ -142,6 +147,8 @@ struct Plan {
     bool nothing = false;   // culled or scissored away
     uint32_t ntex = 0;
     TexUse tex[te::kNUnits];
+    uint32_t ident = 0;      // vertex indices the vertex id stream has to hold, 0: none
+    int32_t ident_stream = -1;
 };
 
 bool decline(FbDev* self, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) { return pipe_decline(*self, why, val); }
@@ -156,7 +163,6 @@ bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw
     const uint32_t max_stride = d.id.has(Feat::kHalti2) ? 0xfffu : 0xffu;
     const uint32_t max_elem = d.id.has(Feat::kHalti0) ? 16 : 10;
     const uint32_t nin = static_cast<uint32_t>(vs_ir.inputs.size());
-    if (!nin) return decline(self, "vertex shader without inputs");
     if (nin > max_elem) return decline(self, "vertex inputs", nin);
     // Per vertex buffer: the span of its attributes; within 255 bytes they share one stream
     uint32_t lo[P::kMaxVertexBuffers], hi[P::kMaxVertexBuffers];
@@ -164,6 +170,7 @@ bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw
     const P::Attrib* attr[P::kMaxAttribs] = {};
     for (uint32_t i = 0; i < nin; ++i) {
         const S::Io& io = vs_ir.inputs[i];
+        if (io.sem == S::Sem::kVertexId) continue;
         if (io.sem != S::Sem::kGeneric) return decline(self, "vertex shader system value");
         for (uint32_t a = 0; a < st.nattrib && a < P::kMaxAttribs; ++a)
             if (st.attrib[a].location == io.index) attr[i] = &st.attrib[a];
@@ -185,7 +192,15 @@ bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw
     p.nstream = 0;
     for (uint32_t i = 0; i < nin; ++i) {
         uint32_t stream = 0, start = 0, cfg = 0;
-        if (attr[i]) {
+        if (vs_ir.inputs[i].sem == S::Sem::kVertexId) {
+            if (last == 0xffffffffu || last >= kMaxIdent) return decline(self, "vertex id beyond the indices of the draw", last);
+            if (p.nstream >= d.id.stream_count) return decline(self, "vertex streams", p.nstream + 1);
+            p.ident = last + 1, p.ident_stream = static_cast<int32_t>(p.nstream);
+            stream = p.nstream++;
+            p.streams[stream] = Stream{};
+            p.streams[stream].stride = 4;
+            cfg = 8u | 1u << 12 | 4u << 24; // one float
+        } else if (attr[i]) {
             VFmt f;
             vertex_format(attr[i]->fmt, f);
             const uint32_t s = attr[i]->slot;
@@ -216,7 +231,17 @@ bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw
         p.elem[p.nelem] = cfg | 0x80u | stream << 8 | start << 16;
         p.in_reg[p.nelem++] = p.vs->sh.in_reg[i];
     }
-    if (!p.nelem) return decline(self, "vertex shader without vertex buffer inputs");
+    // The FE fetches at least one element (Mesa etnaviv_state.c): a float of the dummy buffer, stride 0, into t0,
+    // which the shader holds no input in and writes before it reads
+    if (!p.nelem) {
+        if (p.nstream >= d.id.stream_count) return decline(self, "vertex streams", p.nstream + 1);
+        Stream& t = p.streams[p.nstream];
+        t = Stream{};
+        t.gpu = g_dummy.gpu;
+        p.elem[p.nelem] = 8u | 1u << 12 | 0x80u | p.nstream << 8 | 4u << 24;
+        p.in_reg[p.nelem++] = 0;
+        ++p.nstream;
+    }
     return true;
 }
 
@@ -358,7 +383,8 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     if (!plan_textures(self, d, st, p)) return false;
     // Everything the GPU reads or writes has to be mapped
     for (uint32_t i = 0; i < p.nstream; ++i)
-        if (!reachable(p.streams[i].off, p.streams[i].bytes)) return decline(self, "display memory not mapped");
+        if (!p.streams[i].gpu && p.ident_stream != static_cast<int32_t>(i) && !reachable(p.streams[i].off, p.streams[i].bytes))
+            return decline(self, "display memory not mapped");
     if (dr.indexed && !reachable(st.ib.mem.vram, st.ib.mem.size)) return decline(self, "display memory not mapped");
     if ((p.has_color && !reachable(p.color.off, p.color.bytes)) || (p.has_zs && !reachable(p.zs.off, p.zs.bytes)))
         return decline(self, "display memory not mapped");
@@ -642,11 +668,24 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     const uint32_t words = 512 + 4 * (vn + pn) + static_cast<uint32_t>(vu.size() + pu.size()) + 64 + 64 * p.ntex;
     Cmds* c = cmds(words);
     if (!c) return decline(self, "draw does not fit a command batch", words);
+    // The vertex id stream grows to the indices of the draw; the old one is freed once the GPU is done with it
+    if (p.ident > g_ident_n) {
+        Device& d = *g_pipe.dev;
+        uint32_t n = g_ident_n ? g_ident_n : 1024;
+        while (n < p.ident) n = n < kMaxIdent / 2 ? n * 2 : kMaxIdent;
+        Bo nb;
+        if (!bo_alloc(d, n * 4, nb)) return decline(self, "out of memory for the vertex id stream", n);
+        float* f = reinterpret_cast<float*>(nb.cpu);
+        for (uint32_t i = 0; i < n; ++i) f[i] = static_cast<float>(i);
+        if (g_ident_n) wait_idle(), bo_free(d, g_ident);
+        g_ident = nb, g_ident_n = n;
+    }
+    if (p.ident_stream >= 0) p.streams[p.ident_stream].gpu = g_ident.gpu;
     uint32_t base[P::kMaxAttribs] = {};
     for (uint32_t i = 0; i < p.nstream; ++i) {
         const Stream& s = p.streams[i];
-        base[i] = gpu_addr(s.off);
-        batch_uses(s.off, s.bytes);
+        base[i] = s.gpu ? s.gpu : gpu_addr(s.off);
+        if (!s.gpu) batch_uses(s.off, s.bytes);
     }
     if (dr.indexed) batch_uses(st.ib.mem.vram, st.ib.mem.size);
     if (p.has_color) batch_uses(p.color.off, p.color.bytes);
@@ -729,6 +768,7 @@ uint32_t fmt_caps(FbDev*, abi::PipeFmt f) {
 
 bool attach_draw(FbDev& fb, Device& d) {
     g_lim = shader_limits(d.id);
+    g_ident = {}, g_ident_n = 0;
     if (!bo_alloc(d, kPage, g_dummy)) return false;
     fb.pipe_caps = caps, fb.pipe_fmt_caps = fmt_caps;
     fb.pipe_shader_create = shader_create, fb.pipe_shader_destroy = shader_destroy;

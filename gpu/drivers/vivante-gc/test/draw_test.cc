@@ -46,7 +46,7 @@ void build(Shaders& s, bool flat, bool scale) {
 }
 
 struct Stats {
-    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0;
+    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0;
 };
 
 // Textured scenes: both filter in float, the 8-bit rounding of a result differs by 1 at most. Coordinates are
@@ -617,6 +617,105 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     r.errors(chip.name);
 }
 
+// Draws without vertex buffers: a vertex shader of the vertex id only places vertices on a 4 × 4 grid and colours
+// them by the id (HALTI2, where the cores have integers; earlier cores decline it), and one without any input
+void vid_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
+    Rig r(chip);
+    check(attach_draw(r.fb, r.d), "attach draw");
+    auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
+    fb::ColorSurf cs;
+    cs.fmt = F::kB8G8R8A8Unorm, cs.width = kW, cs.height = kH, cs.use = abi::kTexUseTarget;
+    check(r.fb.color_layout(&r.fb, cs), "colour layout");
+    cs.vram_off = kColor;
+    P::State st;
+    st.color[0].mem = {kColor, cs.bytes}, st.color[0].fmt = cs.fmt, st.color[0].width = kW, st.color[0].height = kH;
+    st.color[0].tiling = cs.tiling, st.color[0].pitch = cs.pitch, st.ncolor = 1;
+    st.vp = {0, 0, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
+    std::vector<uint8_t> ref(kDisplayBytes, 0);
+    const bool none = rnd(4) == 0; // no input at all: every vertex at the same place
+    S::Module vs, fs;
+    vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment;
+    const uint32_t pos = vs.output(S::Sem::kPosition), col = vs.output(S::Sem::kGeneric, 0);
+    S::ConstBuf cb;
+    cb.binding = 0, cb.vec4s = 2;
+    vs.cbufs.push(cb);
+    if (none) {
+        vs.emit(S::Op::kMov, S::odst(pos), S::csrc(0, 1));
+        vs.emit(S::Op::kMov, S::odst(col), S::csrc(0, 0));
+    } else {
+        const uint32_t vid = vs.input(S::Sem::kVertexId), t = vs.temp(2);
+        const uint32_t k3 = vs.imm_u(3, 3, 7, 7), sh = vs.imm_u(0, 2, 0, 3);
+        const uint8_t xxxx = S::swz(0, 0, 0, 0);
+        vs.emit(S::Op::kUShr, S::rdst(t), S::isrc(vid, xxxx), S::msrc(sh));
+        vs.emit(S::Op::kAnd, S::rdst(t), S::rsrc(t), S::msrc(k3));
+        vs.emit(S::Op::kI2F, S::rdst(t + 1), S::rsrc(t));
+        vs.emit(S::Op::kMad, S::odst(pos), S::rsrc(t + 1, S::swz(0, 1, 0, 1)), S::csrc(0, 0), S::csrc(0, 1));
+        vs.emit(S::Op::kMul, S::odst(col), S::rsrc(t + 1, S::swz(2, 3, 2, 3)), S::msrc(vs.imm_f(1.0f / 7, 1.0f / 7, 0.5f, 1.0f)));
+    }
+    const uint32_t c = fs.input(S::Sem::kGeneric, 0), o = fs.output(S::Sem::kColor, 0);
+    fs.emit(S::Op::kMov, S::odst(o), S::isrc(c));
+    r.fb.pipe_reason = nullptr;
+    P::Shader* dvs = r.fb.pipe_shader_create(&r.fb, vs);
+    ++stats.scenes;
+    if (!none && chip.halti < 2) {
+        check(!dvs && r.fb.pipe_reason, "vertex id before HALTI2 declined");
+        ++stats.declined;
+        return r.errors(chip.name);
+    }
+    P::Shader* dfs = r.fb.pipe_shader_create(&r.fb, fs);
+    check(dvs && dfs, "vertex id shaders created");
+    st.vs = dvs, st.fs = dfs, st.vs_ir = &vs, st.fs_ir = &fs;
+    // Grid steps and origin in whole pixels: positions stay on the 1/16 grid
+    const float a = static_cast<float>(8 + rnd(24)), b = static_cast<float>(rnd(16));
+    const float ay = static_cast<float>(4 + rnd(12)), by = static_cast<float>(rnd(8));
+    const float k[8] = {a * 2 / kW, ay * 2 / kH, 0.0f, 0.0f, b * 2 / kW - 1, by * 2 / kH - 1, 0.25f, 1.0f};
+    st.cb[0][0].cpu = reinterpret_cast<const uint8_t*>(k), st.cb[0][0].bytes = sizeof(k);
+    P::Draw dr;
+    dr.prim = static_cast<abi::PipePrim>(static_cast<uint32_t>(abi::PipePrim::kTriangles) + rnd(3));
+    dr.first = rnd(12), dr.count = 3 + rnd(24);
+    if (rnd(2)) {
+        std::vector<uint16_t> idx(dr.count);
+        for (uint16_t& i : idx) i = static_cast<uint16_t>(rnd(40));
+        std::memcpy(r.display.data() + kIb, idx.data(), idx.size() * 2);
+        std::memcpy(ref.data() + kIb, idx.data(), idx.size() * 2);
+        st.ib.index_bytes = 2, st.ib.mem = {kIb, idx.size() * 2};
+        dr.indexed = true, dr.first = 0, dr.base_vertex = static_cast<int32_t>(rnd(20)), dr.max_index = 39;
+    }
+    P::State rs = st;
+    rs.vs = rs.fs = nullptr;
+    rs.color[0] = {};
+    rs.color[0].mem = {kRefColor, uint64_t{kW} * kH * 4}, rs.color[0].fmt = cs.fmt;
+    rs.color[0].width = kW, rs.color[0].height = kH, rs.color[0].pitch = kW * 4;
+    P::Clear cl;
+    cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+    check(r.fb.pipe_clear(&r.fb, st, cl), "driver clear");
+    check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), rs, cl), "reference clear");
+    r.fb.pipe_reason = nullptr;
+    {
+        check(r.fb.pipe_draw_supported(&r.fb, st, dr), "draw without vertex buffers supported");
+        if (r.fb.pipe_reason) std::printf("  %s: %s\n", chip.name, r.fb.pipe_reason);
+        const uint64_t before = r.g.draws;
+        check(r.fb.pipe_draw(&r.fb, st, dr), "draw without vertex buffers");
+        check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), rs, dr), "reference draw without vertex buffers");
+        r.fb.hw_wait_idle(&r.fb);
+        check(r.g.draws == before + 1, "the model drew");
+        ++stats.vid_drawn;
+    }
+    std::vector<uint8_t> got(size_t{kW} * kH * 4);
+    check(r.fb.color_read(&r.fb, cs, {0, 0, kW, kH}, got.data(), kW * 4), "colour read");
+    uint32_t bad = 0, first = ~0u;
+    for (uint32_t i = 0; i < kW * kH * 4; ++i) {
+        const int dlt = int{got[i]} - int{ref[kRefColor + i]};
+        if ((dlt < -2 || dlt > 2) && !bad++) first = i / 4;
+        stats.vid_pixels += i % 4 == 3 && ref[kRefColor + i] != 0;
+    }
+    stats.pixels += kW * kH, stats.edge += bad;
+    // Exact coverage on the grid; overlapping triangles of the same plane meet only in colour at shared edges
+    check(bad <= kW * kH / 256, "vertex id scene matches the reference", bad, first);
+    r.fb.pipe_shader_destroy(&r.fb, dvs), r.fb.pipe_shader_destroy(&r.fb, dfs);
+    r.errors(chip.name);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -626,12 +725,14 @@ int main(int argc, char** argv) {
         {"GC880", 0x880, 0x5106, 1, false, true, false, -1, 256, 1, true, false, false, false},
         {"GC3000", 0x3000, 0x5450, 2, true, true, true, 1, 512, 16, true, true, true, true},
         {"GC600", 0x600, 0x4653, 1, false, false, false, -1, 256, 1, false, false, false, false},
+        // A HALTI2 configuration of the model (integers, the 0x14600 streams), not a part of known features
+        {"HALTI2", 0x3000, 0x5450, 2, true, true, true, 2, 512, 16, true, true, true, true},
     };
     std::mt19937 rng(argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 11);
     Stats st;
     for (uint32_t i = 0; i < n; ++i)
-        for (const Chip& c : chips) scene(c, rng, st), tex_scene(c, rng, st);
-    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u depth clipped, %u declined as asked), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
-                st.scenes, st.textured, st.tex_drawn, st.clipped, st.declined, st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
+        for (const Chip& c : chips) scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st);
+    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u declined as asked), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
+                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.declined, st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

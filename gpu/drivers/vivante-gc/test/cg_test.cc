@@ -755,6 +755,24 @@ void texture_cases() {
     t.unit = 0, t.target = sh::TexTarget::kCube;
     Shader s;
     check(fb::viv::cg_compile(cores()[1].lim, m, s) != nullptr, "cube maps declined");
+    // The vertex id: an F2I of the float the FE fetched, from HALTI2 where the cores have integers
+    for (const Core& core : cores()) {
+        sh::Module v;
+        v.stage = sh::Stage::kVertex;
+        const uint32_t vid = v.input(sh::Sem::kVertexId), pos = v.output(sh::Sem::kPosition);
+        v.emit(sh::Op::kI2F, sh::odst(pos), sh::isrc(vid, sh::swz(0, 0, 0, 0)));
+        Shader vs;
+        const char* why = fb::viv::cg_compile(core.lim, v, vs);
+        if (!check(!why == core.lim.ints(), std::string(core.name) + ": vertex id compiles from HALTI2") || why) continue;
+        gcsim::Machine sim;
+        sim.cfg = sim_config(core.lim);
+        sim.uniforms.assign(size_t{vs.uniforms} * 4, 0);
+        sim.reset();
+        for (uint32_t ln = 0; ln < 4; ++ln) sim.reg(vs.in_reg[0], 0, ln) = f2u(static_cast<float>(ln * 1000 + 7));
+        check(sim.run(vs.code.data(), vs.instructions(), 0xf), std::string(core.name) + ": vertex id runs");
+        for (uint32_t ln = 0; ln < 4; ++ln)
+            check(u2f(sim.reg(vs.out_reg[0], 1, ln)) == static_cast<float>(ln * 1000 + 7), std::string(core.name) + ": vertex id value");
+    }
 }
 
 } // namespace

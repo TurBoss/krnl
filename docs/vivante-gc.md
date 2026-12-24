@@ -90,7 +90,9 @@ same plan. A draw:
   attributes need neither a stream nor an upload;
 - vertex streams: per vertex buffer one stream for attributes within 255 bytes, else a stream per attribute; each
   element is a stretch of its own (NONCONSECUTIVE, END = its size). Up to 10 elements (16 with HALTI0), strides up
-  to 255 bytes (4095 with HALTI2), as many streams as the core has;
+  to 255 bytes (4095 with HALTI2), as many streams as the core has. The vertex id (HALTI2, where shaders have
+  integers) is a stream of its own over a driver buffer of the floats 0, 1, 2, … that grows to the largest index of
+  the draw (at most 2^24); the shader converts it with F2I. A shader without fetched inputs gets a dummy element;
 - flushes colour and depth caches and stalls RA→PE ahead of each draw, as resolves of the same batch may precede it;
   draws that sample also flush both texture caches, after an FE→PE stall (Mesa etnaviv_emit.c does so before HALTI5);
 - samplers: the state TE (12 units before HALTI1 at 0x2000, 32 from HALTI1 at 0x10000; fragment units from 0, vertex
@@ -145,8 +147,10 @@ Textures: TEX becomes TEXLD; TXB and TXL become TEXLDB and TEXLDL with the bias 
 Vertex shaders have no derivatives: TEX becomes TEXLDL with LOD 0, TEX_ID is the unit plus the vertex base.
 Declined: TXD, TXF, TXS, gather, LOD queries, texel offsets, integer, shadow, cube, 3D and array targets.
 
-Not yet compiled (declined with a reason): relative addressing, integer division, system values (vertex
-and instance id, front face, point coordinate), more than one render target, doubles, memory, the other stages.
+The vertex id input (HALTI2 and later) holds the float the FE fetched; the prologue converts it with F2I.
+
+Not yet compiled (declined with a reason): relative addressing, integer division, system values (instance
+id, front face, point coordinate), more than one render target, doubles, memory, the other stages.
 
 ## Host tests
 
@@ -178,7 +182,8 @@ compares colour, depth and stencil. Scenes vary primitives, indices with restart
 clip range, depth range, polygon offset, scissor, depth functions and writes, two-sided stencil, blending, constant
 colour, component masks, logic ops, flat varyings, a uniform factor, the vertex format of the colour (float, half,
 8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and
-depth formats (none, D16, D24S8). Textured scenes draw a quad whose texture coordinates give a chosen LOD (away from
+depth formats (none, D16, D24S8). Scenes without vertex buffers place vertices on a grid by the vertex id
+(indexed with a base vertex, or from a first vertex) or have no input at all. Textured scenes draw a quad whose texture coordinates give a chosen LOD (away from
 the level switches at 0 and ½), sampled with TEX, TXB, TXL or TXP in the fragment shader or TEX/TXL in the vertex
 shader, from a texture in the driver's layout (every format the chip samples, power-of-two or not, partial mip chains,
 base and max level, swizzles) or from a colour target BO. Samplers vary wraps, filters, mip filters, bias and LOD range.
@@ -189,7 +194,8 @@ coverage matches exactly; the tolerances are 2 (8-bit) or 1 (5/6-bit) for colour
 A few pixels per scene may differ where overlapping triangles share an edge (depth ties); scenes beyond the depth
 range differ more, as clipped vertices snap to 1/16 pixel in the model and 1/256 in the reference. Triangles drawn
 twice in another vertex rotation are avoided: the reference's depth planes are not invariant to the rotation.
-Cores: GC2000, GC880, GC3000 (HALTI1, 16 streams) and GC600.
+Cores: GC2000, GC880, GC3000 (HALTI1, 16 streams), GC600 and a HALTI2 configuration of the model (integers,
+the 0x14600 streams; no claim about a part).
 
 `gpu/drivers/vivante-gc/test/run_model3d.sh` runs directed scenes on the 3D pipe model `test/model3d.h`: fill rule
 (meshes, strips with restart, edges through pixel centres), scissor, culling, perspective-correct and flat varyings,
@@ -263,7 +269,9 @@ vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, instanced 
     second render target;
   - STENCIL_CONFIG_EXT2 (back masks) is written on cores before HALTI as well;
   - the cache flush and RA→PE stall ahead of every draw (may be more than needed);
-  - draws without any fetched vertex input are declined (whether the FE takes zero elements is not known);
+  - draws without any fetched vertex input fetch one float of a dummy buffer with stride 0 into t0, as Mesa does;
+  - the vertex id comes from a stream of the vertex indices as floats, which the FE fetches at index + base vertex
+    like an attribute (the FE_HALTI5_ID_CONFIG vertex id needs HALTI5);
   - textures: the per-level layout (each level padded to its own HALIGN), the 64-byte level alignment, the meaning of
     HALIGN sixteen and of LOG_SIZE, sampling colour targets in place, enabling the LOD bias without mipmaps.
 - Not implemented:

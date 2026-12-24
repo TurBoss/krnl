@@ -119,6 +119,12 @@ bool Cg::layout() {
             _s.in_reg[i] = 0;
             continue;
         }
+        // The vertex id comes as a float from a stream of the vertex indices (draw.cc), converted in the prologue
+        if (!fs && io.sem == sh::Sem::kVertexId) {
+            if (!_l.ints()) return fail("vertex id before HALTI2 (integers)");
+            _s.in_reg[i] = static_cast<uint8_t>(regs++);
+            continue;
+        }
         if (io.sem == sh::Sem::kVertexId || io.sem == sh::Sem::kInstanceId || io.sem == sh::Sem::kFrontFace ||
             io.sem == sh::Sem::kPointCoord || io.sem == sh::Sem::kPrimitiveId || io.sem == sh::Sem::kSampleId ||
             io.sem == sh::Sem::kSamplePos || io.sem == sh::Sem::kSampleMask || io.sem == sh::Sem::kHelper)
@@ -632,6 +638,9 @@ bool Cg::inst(const sh::Inst& in) {
 
 const char* Cg::run() {
     if (!layout()) return _err;
+    for (uint32_t i = 0; i < _m.inputs.size(); ++i)
+        if (_m.stage == sh::Stage::kVertex && _m.inputs[i].sem == sh::Sem::kVertexId)
+            emit(alu(Opc::kF2i, Type::kS32, isa::temp_dst(_s.in_reg[i], 0x1), isa::temp(_s.in_reg[i]), {}, {}));
     for (const sh::Inst& in : _m.code)
         if (!inst(in)) return _err;
     if (!_ctl.empty()) return "unbalanced control flow";
