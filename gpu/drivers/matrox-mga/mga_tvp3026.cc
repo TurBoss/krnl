@@ -6,39 +6,29 @@
 
 #include "mga_internal.h"
 #include "common/pci_client.h"
+#include "drivers/common/ramdac_tvp3026.h"
 
 namespace fb::mga {
 
 namespace {
 
+namespace tvp = tvp3026;
+
 constexpr uintptr_t kTvpCurColAddr = 0x3C04, kTvpCurColData = 0x3C05, kTvpCurRam = 0x3C0B;
-constexpr uint8_t kTvpRev = 0x01, kTvpCurCtl = 0x06, kTvpLatch = 0x0F, kTvpTrueColor = 0x18, kTvpMux = 0x19, kTvpClk = 0x1A;
-constexpr uint8_t kTvpPalPage = 0x1C, kTvpGenCtl = 0x1D, kTvpMisc = 0x1E, kTvpPllAddr = 0x2C, kTvpPixPll = 0x2D, kTvpMemPll = 0x2E;
-constexpr uint8_t kTvpLoopPll = 0x2F, kTvpColKey = 0x30, kTvpColKeyCtl = 0x38, kTvpMemPllCtl = 0x39, kTvpSense = 0x3A, kTvpId = 0x3F;
 constexpr uint8_t kTvpDdcSda = 1u << 2, kTvpDdcScl = 1u << 4; // GENIO (mga_dac3026.c:960-961, i2c-matroxfb.c:27-28)
-constexpr uint8_t kPllLocked = 0x40;
 constexpr uint32_t kOption = 0x40, kOptionInterleave = 1u << 12, kOptionRfhcnt = 0xFu << 16;
 
-// PLL N, M and P as the registers take them: 65 - N, 65 - M, P
-struct TvpPll {
-    uint8_t n, m, p;
-};
+using TvpPll = tvp::Pll;
 
 uint8_t r_tvp(uintptr_t mmio, uint8_t i) { return r_dac(mmio, i); }
 void w_tvp(uintptr_t mmio, uint8_t i, uint8_t v) { w_dac(mmio, i, v); }
 
-bool pll_locked(uintptr_t mmio, uint8_t data) {
-    w_tvp(mmio, kTvpPllAddr, 0x3F);
-    const uint64_t start = mga_now_us();
-    do {
-        if (r_tvp(mmio, data) & kPllLocked) return true;
-        mga_udelay(10u);
-    } while (mga_now_us() - start < 200000u); // Linux: the Millennium PLL locks within 0.15 s
-    return false;
+tvp::Io tvp_io(uintptr_t mmio) {
+    return {reinterpret_cast<void*>(mmio), [](void* c, uint8_t i) { return r_tvp(reinterpret_cast<uintptr_t>(c), i); },
+            [](void* c, uint8_t i, uint8_t v) { w_tvp(reinterpret_cast<uintptr_t>(c), i, v); }, [](void*) { return mga_now_us(); },
+            [](void*, uint32_t us) { mga_udelay(us); }};
 }
-
-// The output of a setting in kHz
-uint32_t pll_khz(const TvpPll& s) { return static_cast<uint32_t>(uint64_t{kTvpVcoRefHz} * (65u - s.m) / ((65u - s.n) * 1000u) >> s.p); }
+bool pll_locked(uintptr_t mmio, uint8_t data) { return tvp::pll_locked(tvp_io(mmio), data); }
 
 // The bytes of a pixel at depth as the BppShift of the X driver, one more on a 32-bit memory bus
 uint32_t bpp_shift(const MgaDev* m, uint32_t depth) { return (depth == 8 ? 0u : depth <= 16 ? 1u : 2u) + (m->interleave ? 0u : 1u); }
@@ -51,29 +41,17 @@ uint32_t screen_pitch(const MgaDev* m, uint32_t width) {
 
 } // namespace
 
-// VCO = 8 * 14.31818 MHz * (65 - M) / (65 - N) from 110 to 220 MHz, divided by 2^P; 65 - N from 3 to 25 and 65 - M to 64 as
-// the X driver (mga_dac3026.c:188-264 MGATi3026CalcClock), Linux swaps the ranges (matroxfb_Ti3026.c:546-551). The closest
-// within 2 %: near a VCO of 110 MHz the steps are coarse, the X driver takes the closest whatever its error.
+// The TVP3026 pixel PLL (ramdac_tvp3026.h)
 bool mga_tvp_pll(uint32_t khz, uint8_t& n, uint8_t& m, uint8_t& p) {
-    uint64_t best = ~uint64_t{0};
-    for (uint32_t post = 0; post < 4u; ++post)
-        for (uint32_t nd = 3; nd <= 25u; ++nd)
-            for (uint32_t md = 3; md <= 64u; ++md) {
-                const uint64_t vco = uint64_t{kTvpVcoRefHz} * md / nd;
-                if (vco < 110000000u || vco > 220000000u) continue;
-                const uint64_t out = vco >> post, want = uint64_t{khz} * 1000u, d = out > want ? out - want : want - out;
-                if (d < best) best = d, n = static_cast<uint8_t>(65u - nd), m = static_cast<uint8_t>(65u - md), p = static_cast<uint8_t>(post);
-            }
-    return best <= uint64_t{khz} * 20u;
+    TvpPll s{};
+    if (!tvp::pixel_pll(khz, s)) return false;
+    return n = s.n, m = s.m, p = s.p, true;
 }
 
-// Loop PLL of the pixel bus: N:M = (4 * bus bits / bpp):4, P and the divider Q after it so that the VCO stays in range
-// (mga_dac3026.c:366-475 MGATi3026SetPCLK); bus 64 bits interleaved, else 32
+// Loop PLL of the pixel bus, 64 bits interleaved, else 32: ln = 32 >> shift
 void mga_tvp_loop(uint32_t pix_khz, uint32_t shift, uint8_t& n, uint8_t& m, uint8_t& p, uint8_t& q) {
-    const uint32_t ln = 32u >> shift, z = 2750u * ln * 1000u / (pix_khz ? pix_khz : 1u); // 100 * z
-    n = static_cast<uint8_t>((65u - ln) | 0xC0u), m = 65u - 4u;
-    p = static_cast<uint8_t>((z <= 200u ? 0u : z <= 400u ? 1u : z <= 800u ? 2u : 3u) | 0xF0u);
-    q = static_cast<uint8_t>(z > 1600u ? z / 1600u : 0u);
+    const tvp::Loop l = tvp::loop_pll(pix_khz, 32u >> shift);
+    n = l.n, m = l.m, p = l.p, q = l.q;
 }
 
 // mgamode, the scale of the pixel bus and the video delay of the memory size (2164W manual CRTCEXT3)
@@ -118,40 +96,40 @@ uint32_t mga_tvp_rfhcnt(const MgaDev* m, uint32_t mclk_khz) {
 void mga_tvp_mclk(MgaDev* m) {
     const uintptr_t mmio = m->mmio;
     TvpPll cur;
-    w_tvp(mmio, kTvpPllAddr, 0x00), cur.n = r_tvp(mmio, kTvpMemPll) & 0x3Fu;
-    w_tvp(mmio, kTvpPllAddr, 0x15), cur.m = r_tvp(mmio, kTvpMemPll) & 0x3Fu;
-    w_tvp(mmio, kTvpPllAddr, 0x2A);
-    const uint8_t pr = r_tvp(mmio, kTvpMemPll);
+    w_tvp(mmio, tvp::kPllAddr, 0x00), cur.n = r_tvp(mmio, tvp::kMemPll) & 0x3Fu;
+    w_tvp(mmio, tvp::kPllAddr, 0x15), cur.m = r_tvp(mmio, tvp::kMemPll) & 0x3Fu;
+    w_tvp(mmio, tvp::kPllAddr, 0x2A);
+    const uint8_t pr = r_tvp(mmio, tvp::kMemPll);
     cur.p = pr & 3u;
-    w_tvp(mmio, kTvpPllAddr, 0x3F);
-    const uint64_t vco = cur.n <= 62u ? uint64_t{kTvpVcoRefHz} * (65u - cur.m) / (65u - cur.n) : 0u;
-    const bool locked = (pr & 0x80u) && (r_tvp(mmio, kTvpMemPll) & kPllLocked) && vco >= 110000000u && vco <= 220000000u;
-    m->mclk_khz = locked ? pll_khz(cur) : 0u;
+    w_tvp(mmio, tvp::kPllAddr, 0x3F);
+    const uint64_t vco = cur.n <= 62u ? uint64_t{tvp::kVcoRefHz} * (65u - cur.m) / (65u - cur.n) : 0u;
+    const bool locked = (pr & 0x80u) && (r_tvp(mmio, tvp::kMemPll) & tvp::kPllLocked) && vco >= 110000000u && vco <= 220000000u;
+    m->mclk_khz = locked ? tvp::pll_khz(cur) : 0u;
     if (m->mclk_khz >= 40000u && m->mclk_khz <= 70000u) return;
 
     TvpPll mc{}, pix{};
     if (!mga_tvp_pll(50000u, mc.n, mc.m, mc.p)) return;
     const uint8_t seq0 = r_seq(mmio, 0x00), seq1 = r_seq(mmio, 0x01);
     w_seq(mmio, 0x01, static_cast<uint8_t>(seq1 | 0x20u)), w_seq(mmio, 0x00, 0x01u); // the pixel PLL changes with the screen off
-    w_tvp(mmio, kTvpPllAddr, 0xFC), pix.n = r_tvp(mmio, kTvpPixPll);
-    w_tvp(mmio, kTvpPllAddr, 0xFD), pix.m = r_tvp(mmio, kTvpPixPll);
-    w_tvp(mmio, kTvpPllAddr, 0xFE), pix.p = r_tvp(mmio, kTvpPixPll);
-    w_tvp(mmio, kTvpPllAddr, 0xFE), w_tvp(mmio, kTvpPixPll, 0x00);
-    w_tvp(mmio, kTvpPllAddr, 0xFC);
-    w_tvp(mmio, kTvpPixPll, static_cast<uint8_t>(mc.n | 0xC0u)), w_tvp(mmio, kTvpPixPll, mc.m), w_tvp(mmio, kTvpPixPll, static_cast<uint8_t>(mc.p | 0xB0u));
-    (void)pll_locked(mmio, kTvpPixPll);
-    const uint8_t ctl = r_tvp(mmio, kTvpMemPllCtl) & 0xE7u;
-    w_tvp(mmio, kTvpMemPllCtl, ctl), w_tvp(mmio, kTvpMemPllCtl, ctl | 0x08u);
-    w_tvp(mmio, kTvpPllAddr, 0xFB), w_tvp(mmio, kTvpMemPll, 0x00);
-    w_tvp(mmio, kTvpPllAddr, 0xF3);
-    w_tvp(mmio, kTvpMemPll, static_cast<uint8_t>(mc.n | 0xC0u)), w_tvp(mmio, kTvpMemPll, mc.m), w_tvp(mmio, kTvpMemPll, static_cast<uint8_t>(mc.p | 0xB0u));
-    const bool ok = pll_locked(mmio, kTvpMemPll);
-    w_tvp(mmio, kTvpMemPllCtl, ctl | 0x10u), w_tvp(mmio, kTvpMemPllCtl, ctl | 0x18u);
-    w_tvp(mmio, kTvpPllAddr, 0xFE), w_tvp(mmio, kTvpPixPll, 0x00);
-    w_tvp(mmio, kTvpPllAddr, 0xFC), w_tvp(mmio, kTvpPixPll, pix.n), w_tvp(mmio, kTvpPixPll, pix.m), w_tvp(mmio, kTvpPixPll, pix.p);
-    (void)pll_locked(mmio, kTvpPixPll);
+    w_tvp(mmio, tvp::kPllAddr, 0xFC), pix.n = r_tvp(mmio, tvp::kPixPll);
+    w_tvp(mmio, tvp::kPllAddr, 0xFD), pix.m = r_tvp(mmio, tvp::kPixPll);
+    w_tvp(mmio, tvp::kPllAddr, 0xFE), pix.p = r_tvp(mmio, tvp::kPixPll);
+    w_tvp(mmio, tvp::kPllAddr, 0xFE), w_tvp(mmio, tvp::kPixPll, 0x00);
+    w_tvp(mmio, tvp::kPllAddr, 0xFC);
+    w_tvp(mmio, tvp::kPixPll, static_cast<uint8_t>(mc.n | 0xC0u)), w_tvp(mmio, tvp::kPixPll, mc.m), w_tvp(mmio, tvp::kPixPll, static_cast<uint8_t>(mc.p | 0xB0u));
+    (void)pll_locked(mmio, tvp::kPixPll);
+    const uint8_t ctl = r_tvp(mmio, tvp::kMemPllCtl) & 0xE7u;
+    w_tvp(mmio, tvp::kMemPllCtl, ctl), w_tvp(mmio, tvp::kMemPllCtl, ctl | 0x08u);
+    w_tvp(mmio, tvp::kPllAddr, 0xFB), w_tvp(mmio, tvp::kMemPll, 0x00);
+    w_tvp(mmio, tvp::kPllAddr, 0xF3);
+    w_tvp(mmio, tvp::kMemPll, static_cast<uint8_t>(mc.n | 0xC0u)), w_tvp(mmio, tvp::kMemPll, mc.m), w_tvp(mmio, tvp::kMemPll, static_cast<uint8_t>(mc.p | 0xB0u));
+    const bool ok = pll_locked(mmio, tvp::kMemPll);
+    w_tvp(mmio, tvp::kMemPllCtl, ctl | 0x10u), w_tvp(mmio, tvp::kMemPllCtl, ctl | 0x18u);
+    w_tvp(mmio, tvp::kPllAddr, 0xFE), w_tvp(mmio, tvp::kPixPll, 0x00);
+    w_tvp(mmio, tvp::kPllAddr, 0xFC), w_tvp(mmio, tvp::kPixPll, pix.n), w_tvp(mmio, tvp::kPixPll, pix.m), w_tvp(mmio, tvp::kPixPll, pix.p);
+    (void)pll_locked(mmio, tvp::kPixPll);
     w_seq(mmio, 0x00, seq0), w_seq(mmio, 0x01, seq1);
-    m->mclk_khz = ok ? pll_khz(mc) : 0u;
+    m->mclk_khz = ok ? tvp::pll_khz(mc) : 0u;
     if (!ok || !m->ring) return;
     (void)mga_cfg_write(m->ring, m->bdf, kOption, mga_tvp_rfhcnt(m, m->mclk_khz) << 16 | 1u << 21, kOptionRfhcnt | 1u << 21);
 }
@@ -164,7 +142,7 @@ bool mga_tvp_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t dep
     if (!mga_pick_mode(m, width, height, depth, mga_tvp_mode_ok, t) || !mga_tvp_pll(t.clock, pix.n, pix.m, pix.p)) return false;
     const uint32_t cpp = depth_bpp(depth) / 8u, pitch_px = screen_pitch(m, width), shift = bpp_shift(m, depth);
     uint8_t ln, lm, lp, lq;
-    mga_tvp_loop(pll_khz(pix), shift, ln, lm, lp, lq);
+    mga_tvp_loop(tvp::pll_khz(pix), shift, ln, lm, lp, lq);
     const uintptr_t mmio = m->mmio;
     mga_wait_idle(self);
 
@@ -191,22 +169,22 @@ bool mga_tvp_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t dep
     const uint8_t gen = static_cast<uint8_t>((t.flags & modes::kModePHSync ? 0x01u : 0u) | (t.flags & modes::kModePVSync ? 0x02u : 0u));
     const uint8_t memctl = static_cast<uint8_t>(lq | 0x38u);
 
-    w_tvp(mmio, kTvpClk, clk);
-    w_tvp(mmio, kTvpPllAddr, 0x2A), w_tvp(mmio, kTvpLoopPll, 0x00), w_tvp(mmio, kTvpPixPll, 0x00);
-    w_tvp(mmio, kTvpPllAddr, 0x00);
-    w_tvp(mmio, kTvpPixPll, static_cast<uint8_t>(pix.n | 0xC0u)), w_tvp(mmio, kTvpPixPll, pix.m), w_tvp(mmio, kTvpPixPll, static_cast<uint8_t>(pix.p | 0xB0u));
-    const bool pix_ok = pll_locked(mmio, kTvpPixPll);
-    w_tvp(mmio, kTvpMemPllCtl, memctl);
-    w_tvp(mmio, kTvpPllAddr, 0x00), w_tvp(mmio, kTvpLoopPll, ln), w_tvp(mmio, kTvpLoopPll, lm), w_tvp(mmio, kTvpLoopPll, lp);
-    const bool loop_ok = pll_locked(mmio, kTvpLoopPll);
+    w_tvp(mmio, tvp::kClk, clk);
+    w_tvp(mmio, tvp::kPllAddr, 0x2A), w_tvp(mmio, tvp::kLoopPll, 0x00), w_tvp(mmio, tvp::kPixPll, 0x00);
+    const tvp::Io io = tvp_io(mmio);
+    tvp::write_pll(io, tvp::kPixPll, static_cast<uint8_t>(pix.n | 0xC0u), pix.m, static_cast<uint8_t>(pix.p | 0xB0u));
+    const bool pix_ok = tvp::pll_locked(io, tvp::kPixPll);
+    w_tvp(mmio, tvp::kMemPllCtl, memctl);
+    tvp::write_pll(io, tvp::kLoopPll, ln, lm, lp);
+    const bool loop_ok = tvp::pll_locked(io, tvp::kLoopPll);
     if ((!pix_ok || !loop_ok) && m->ring) usr::KlogLine(*m->ring).s("[mga] TVP3026: ").s(pix_ok ? "loop" : "pixel").s(" PLL not locked at ").u(t.clock).s(" kHz");
 
-    w_tvp(mmio, kTvpLatch, latch), w_tvp(mmio, kTvpTrueColor, truecolor), w_tvp(mmio, kTvpMux, mux), w_tvp(mmio, kTvpClk, clk);
-    w_tvp(mmio, kTvpPalPage, 0x00), w_tvp(mmio, kTvpGenCtl, gen), w_tvp(mmio, kTvpMisc, misc);
+    w_tvp(mmio, tvp::kLatch, latch), w_tvp(mmio, tvp::kTrueColor, truecolor), w_tvp(mmio, tvp::kMux, mux), w_tvp(mmio, tvp::kClk, clk);
+    w_tvp(mmio, tvp::kPalPage, 0x00), w_tvp(mmio, tvp::kGenCtl, gen), w_tvp(mmio, tvp::kMisc, misc);
     w_tvp(mmio, kDacXGenIoCtrl, 0x00), w_tvp(mmio, kDacXGenIoData, 0x1E);
-    for (uint8_t i = 0; i < 8u; ++i) w_tvp(mmio, static_cast<uint8_t>(kTvpColKey + i), i == 7u ? 0x00u : 0xFFu);
-    w_tvp(mmio, kTvpColKeyCtl, 0x00), w_tvp(mmio, kTvpMemPllCtl, memctl), w_tvp(mmio, kTvpSense, 0x00);
-    w_tvp(mmio, kTvpCurCtl, static_cast<uint8_t>((r_tvp(mmio, kTvpCurCtl) & 0x03u) | 0x10u)); // the X driver's 4096 blanking
+    for (uint8_t i = 0; i < 8u; ++i) w_tvp(mmio, static_cast<uint8_t>(tvp::kColKey + i), i == 7u ? 0x00u : 0xFFu);
+    w_tvp(mmio, tvp::kColKeyCtl, 0x00), w_tvp(mmio, tvp::kMemPllCtl, memctl), w_tvp(mmio, tvp::kSense, 0x00);
+    w_tvp(mmio, tvp::kCurCtl, static_cast<uint8_t>((r_tvp(mmio, tvp::kCurCtl) & 0x03u) | 0x10u)); // the X driver's 4096 blanking
 
     w8(mmio, kMgaPalMask, 0xFFu);
     w8(mmio, kMgaDacIdx, 0u);
@@ -247,7 +225,7 @@ bool mga_tvp_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, 
             if (k == 2u) ram[512u + y * 8u + x / 8u] |= bit;
         }
     const uintptr_t mmio = m->mmio;
-    w_tvp(mmio, kTvpCurCtl, r_tvp(mmio, kTvpCurCtl) & 0xF3u);
+    w_tvp(mmio, tvp::kCurCtl, r_tvp(mmio, tvp::kCurCtl) & 0xF3u);
     w8(mmio, kMgaDacIdx, 0u);
     for (const uint8_t b : ram) {
         for (uint32_t i = 0; i < 100000u && (r8(mmio, kMgaInSts1) & 1u); ++i) {}
@@ -271,7 +249,7 @@ bool mga_tvp_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
     const uintptr_t mmio = m->mmio;
     w8(mmio, kMgaCurPosXL, static_cast<uint8_t>(px)), w8(mmio, kMgaCurPosXH, static_cast<uint8_t>((px >> 8) & 0x0F));
     w8(mmio, kMgaCurPosYL, static_cast<uint8_t>(py)), w8(mmio, kMgaCurPosYH, static_cast<uint8_t>((py >> 8) & 0x0F));
-    w_tvp(mmio, kTvpCurCtl, static_cast<uint8_t>((r_tvp(mmio, kTvpCurCtl) & 0xFCu) | (visible ? 0x01u : 0x00u)));
+    w_tvp(mmio, tvp::kCurCtl, static_cast<uint8_t>((r_tvp(mmio, tvp::kCurCtl) & 0xFCu) | (visible ? 0x01u : 0x00u)));
     return true;
 }
 
@@ -279,14 +257,14 @@ bool mga_tvp_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
 void mga_tvp_init(MgaDev* m) {
     const uintptr_t mmio = m->mmio;
     m->interleave = m->base.vram_bytes > (2u << 20); // mga_dac3026.c:1096-1105
-    m->tvp_rev = r_tvp(mmio, kTvpRev);
+    m->tvp_rev = r_tvp(mmio, tvp::kRev);
     m->ddc_sda = kTvpDdcSda, m->ddc_scl = kTvpDdcScl;
     if (m->ring) {
         uint32_t opt = 0;
         const bool have = usr::pci_cfg_read32(*m->ring, m->bdf, kOption, &opt);
         if (have && ((opt & kOptionInterleave) != 0) != m->interleave)
             (void)mga_cfg_write(m->ring, m->bdf, kOption, m->interleave ? kOptionInterleave : 0u, kOptionInterleave);
-        usr::KlogLine(*m->ring).s("[mga] TVP3026 id ").x(r_tvp(mmio, kTvpId)).s(" revision ").x(m->tvp_rev).s(", OPTION ").x(opt);
+        usr::KlogLine(*m->ring).s("[mga] TVP3026 id ").x(r_tvp(mmio, tvp::kId)).s(" revision ").x(m->tvp_rev).s(", OPTION ").x(opt);
     }
     mga_tvp_mclk(m);
 

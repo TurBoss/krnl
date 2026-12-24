@@ -500,7 +500,6 @@ using MgaModeOk = bool (*)(const MgaDev* m, const modes::ModeTiming& t, uint32_t
 bool mga_pick_mode(const MgaDev* m, uint32_t w, uint32_t h, uint32_t depth, MgaModeOk ok, modes::ModeTiming& out);
 void mga_list_modes(FbDev* self, MgaModeOk ok, gpu::Vec<abi::DrmModeInfo>& out);
 bool mga_first_mode(MgaDev* m);
-constexpr uint32_t kTvpVcoRefHz = 114545440u; // TVP3026 PLL: 8 * 14.31818 MHz
 bool mga_tvp_pll(uint32_t khz, uint8_t& n, uint8_t& m, uint8_t& p);
 void mga_tvp_loop(uint32_t pix_khz, uint32_t shift, uint8_t& n, uint8_t& m, uint8_t& p, uint8_t& q);
 uint8_t mga_tvp_crtcext3(const MgaDev* m, uint32_t depth);
