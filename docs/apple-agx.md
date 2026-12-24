@@ -33,9 +33,18 @@ shader IR (`gpu/core/shader`), encoders of the descriptors and command words, im
 | `hooks.h`, `hooks.cc` | `attach_pipe(FbDev, Backend)`: pipe hooks (caps, formats, shaders, draw, clear, fences, twiddled texture upload/readback) over a render submission backend |
 | `test/encode_test.cc`, `run_encode.sh` | Draws encoded into mock GPU memory, decoded by hand from cmdbuf.xml; the referenced vertex, fragment, end-of-tile and background programs run on the interpreter with the inputs the decoded bindings select |
 | `test/desc_test.cc`, `run_desc.sh` | Encoders against hand-decoded fields and bytes; layouts against Mesa's tables measured on Metal |
-| `test/agx_sim.h` | Interpreter written from the applegpu pseudocode, own field tables |
+| `test/agx_sim.h` | Interpreter written from the applegpu pseudocode, own field tables; registers past r0 start as a pattern, not zeros; a probe that skips one instruction's effect |
 | `test/isa_test.cc`, `run_isa.sh` | Hand-assembled encodings, encoder runs on the interpreter |
-| `test/cg_test.cc`, `run_cg.sh` | Compiled shaders against `gpu/core/shader/interp`, random IR, mutation check |
+| `test/cg_test.cc`, `run_cg.sh` | Compiled shaders against `gpu/core/shader/interp`, random IR, mutation check (below) |
+
+## Mutation check
+
+`cg_test` flips single bits of executed instructions and requires changed results or a fault. Equivalent mutants are
+left out: instructions whose skipped effect changes nothing, bits outside the fields the interpreter decodes, and flips
+under which the instruction alone computes the same on eight register files (four from a small value pool, so that
+equal operands occur, four random). Random programs fold every temp and the array into the outputs. Gates: 85% of
+the directed and 80% of the random flips; at 2026-12-24 92% (303/330) and 88% (2587/2929). Before, counting every
+bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
 ## Shader ABI
 

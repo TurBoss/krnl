@@ -10,7 +10,9 @@
 #include <cfloat>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -98,9 +100,10 @@ struct TexIn {
 };
 void texel(const TexIn& t, uint32_t out[4]) {
     if (t.txf) {
-        out[0] = static_cast<uint32_t>(t.ic[0] + 16 * t.ic[1] + 256 * t.ic[2] + 4096 * static_cast<int32_t>(t.ilod)) + t.unit * 65536;
+        const uint32_t x = static_cast<uint32_t>(t.ic[0]), y = static_cast<uint32_t>(t.ic[1]), z = static_cast<uint32_t>(t.ic[2]);
+        out[0] = x + 16 * y + 256 * z + 4096 * t.ilod + t.unit * 65536;
         out[1] = t.layer;
-        out[2] = static_cast<uint32_t>(t.ic[0] - t.ic[1]);
+        out[2] = x - y;
         out[3] = 7;
         return;
     }
@@ -224,6 +227,8 @@ struct Outcome {
     bool match = true;  // results agree
 };
 
+uint64_t mut_steps = 1u << 17; // step limit of mutant runs: a multiple of the original's
+
 // One run of a compiled fragment shader on the interpreter against the IR
 struct FsRun {
     const sh::Module& m;
@@ -296,9 +301,10 @@ struct FsRun {
         return true;
     }
 
-    agxsim::Machine sim(const std::vector<uint8_t>& code, Outcome& r, bool report) {
+    agxsim::Machine sim(const std::vector<uint8_t>& code, Outcome& r, bool report, size_t skip = SIZE_MAX, agxsim::Machine* init = nullptr) {
         agxsim::Machine s;
-        s.lanes = kLanes;
+        s.lanes = kLanes, s.skip_pc = skip, s.record = report;
+        s.garbage(static_cast<uint32_t>(p.code.size()));
         for (size_t k = 0; k < p.uniforms.size(); ++k) {
             const uint32_t v = resolve(p.uniforms[k], env);
             s.ureg[2 * k] = static_cast<uint16_t>(v), s.ureg[2 * k + 1] = static_cast<uint16_t>(v >> 16);
@@ -312,7 +318,8 @@ struct FsRun {
         s.cf = cf;
         for (uint32_t l = 0; l < kLanes; ++l) s.sr_pos[0][l] = lane_x(l), s.sr_pos[1][l] = lane_y(l), s.backfacing[l] = opt.back >> l & 1;
         s.tex = sim_tex;
-        r.ran = s.run(code, report ? 1u << 22 : 1u << 17);
+        if (init) *init = s;
+        r.ran = s.run(code, report ? 1u << 22 : mut_steps);
         if (report) EXPECT(r.ran, "sim: %s after %llu instructions", s.err.c_str(), static_cast<unsigned long long>(s.steps));
         if (!r.ran) {
             r.match = false;
@@ -353,26 +360,101 @@ struct FsRun {
 };
 
 std::map<std::pair<uint32_t, uint32_t>, int> survivors; // opcode byte, bit: undetected flips
+using RunFn = std::function<Outcome(const std::vector<uint8_t>&, size_t skip)>;
 
-// Mutation check: flipped bits of executed instructions have to change results or fault
-void mutate(const Program& p, const agxsim::Machine& s0, std::mt19937& rng, int n, std::function<Outcome(const std::vector<uint8_t>&)> run,
+bool same_state(const agxsim::Machine& a, const agxsim::Machine& b) {
+    for (uint32_t h = 0; h < 256; ++h)
+        if (std::memcmp(a.r[h], b.r[h], sizeof(a.r[h][0]) * a.lanes)) return false;
+    if (a.exec != b.exec || a.final_seen != b.final_seen || a.mem != b.mem || a.pending[0] != b.pending[0] || a.pending[1] != b.pending[1])
+        return false;
+    for (uint32_t l = 0; l < a.lanes; ++l)
+        if (a.vary[l] != b.vary[l] || a.tile[l] != b.tile[l] || a.killed[l] != b.killed[l] || a.depth_written[l] != b.depth_written[l] ||
+            a.depth[l] != b.depth[l])
+            return false;
+    return true;
+}
+
+// Whether a flip changes what one instruction computes: original and mutant run alone on register files from a small
+// value pool (equal operands are frequent) and random ones; flips that agree on all of them are equivalent mutants.
+struct InstProbe {
+    static constexpr int kStates = 8;
+    std::vector<agxsim::Machine> st, want;
+    std::vector<uint8_t> orig;
+    bool ok[kStates] = {};
+    InstProbe(const agxsim::Machine& init, const std::vector<uint8_t>& code, size_t pc, size_t size, std::mt19937& rng)
+        : st(kStates, init), want(kStates), orig(code.data() + pc, code.data() + pc + size) {
+        static const uint32_t pool[] = {0, 1, 2, 7, 0xffffffffu, 0x80000000u, 0x3f800000u, 0xbf000000u, 0x7fc00000u, 0x00010001u,
+                                        0x3c003c00u, 0x40400000u};
+        orig.push_back(0x88), orig.push_back(0);
+        for (int k = 0; k < kStates; ++k) {
+            for (uint32_t h = 0; h < 256; h += 2)
+                for (uint32_t l = 0; l < init.lanes; ++l)
+                    st[k].s32(h, l, k & 1 ? static_cast<uint32_t>(rng()) : pool[rng() % (sizeof(pool) / sizeof(pool[0]))]);
+            for (uint32_t l = 0; l < init.lanes; ++l) st[k].r[0][l] = static_cast<uint16_t>(k < 2 ? 0 : rng() % 4);
+            st[k].record = false;
+            want[k] = st[k];
+            ok[k] = want[k].run(orig, 1 << 10);
+        }
+    }
+    bool equivalent(uint32_t bit) const {
+        std::vector<uint8_t> mut = orig;
+        mut[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+        for (int k = 0; k < kStates; ++k) {
+            agxsim::Machine m = st[k];
+            if (!ok[k] || !m.run(mut, 1 << 10) || !same_state(m, want[k])) return false;
+        }
+        return true;
+    }
+};
+
+// Mutation check: a flipped bit has to change the results or fault. Equivalent mutants are left out: instructions a
+// probe shows to have no effect when skipped, bits outside the decoded fields and flips that compute the same.
+void mutate(const Program& p, const agxsim::Machine& init, const agxsim::Machine& s0, std::mt19937& rng, int n, const RunFn& run,
             int& tried, int& detected) {
-    std::vector<std::pair<size_t, size_t>> insts;
+    std::vector<size_t> insts;
     for (auto& [pc, size] : s0.insts) {
         const uint16_t op16 = static_cast<uint16_t>(p.code[pc] | p.code[pc + 1] << 8);
         if (op16 == 0x88 || op16 == 0x08) continue;
-        insts.push_back({pc, size});
+        insts.push_back(pc);
     }
     if (insts.empty()) return;
-    for (int k = 0; k < n; ++k) {
-        const auto& [pc, size] = insts[rng() % insts.size()];
-        std::vector<uint8_t> code(p.code.data(), p.code.data() + p.code.size());
-        const size_t bit = rng() % (size * 8);
+    mut_steps = 4 * s0.steps + 256;
+    std::map<size_t, bool> live;
+    std::map<size_t, std::unique_ptr<InstProbe>> probes;
+    std::map<std::pair<size_t, uint32_t>, bool> equiv;
+    const std::vector<uint8_t> code0(p.code.data(), p.code.data() + p.code.size());
+    for (int k = 0, tries = 0; k < n && tries < 8 * n; ++tries) {
+        const size_t pc = insts[rng() % insts.size()];
+        auto lv = live.find(pc);
+        if (lv == live.end()) {
+            const Outcome o = run(code0, pc);
+            lv = live.emplace(pc, !o.ran || !o.match).first;
+        }
+        if (!lv->second) continue;
+        std::vector<uint32_t> bits;
+        const auto& fu = s0.fields.at(pc);
+        for (uint32_t b = 0; b < s0.insts.at(pc) * 8; ++b)
+            if (fu[b / 8] >> (b % 8) & 1) bits.push_back(b);
+        if (bits.empty()) continue;
+        const uint32_t bit = bits[rng() % bits.size()];
+        auto eq = equiv.find({pc, bit});
+        if (eq == equiv.end()) {
+            auto& pr = probes[pc];
+            if (!pr) pr = std::make_unique<InstProbe>(init, code0, pc, s0.insts.at(pc), rng);
+            eq = equiv.emplace(std::make_pair(pc, bit), pr->equivalent(bit)).first;
+        }
+        if (eq->second) continue;
+        std::vector<uint8_t> code = code0;
         code[pc + bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
-        const Outcome r = run(code);
-        ++tried;
+        const Outcome r = run(code, SIZE_MAX);
+        ++tried, ++k;
         if (!r.ran || !r.match) ++detected;
-        else if (verbose) ++survivors[{p.code[pc], static_cast<uint32_t>(bit)}];
+        else if (verbose) ++survivors[{p.code[pc], bit}];
+        if (r.ran && r.match && std::getenv("CG_SURVIVORS")) {
+            std::printf("survivor %s pc %zu bit %u:", cur_test.c_str(), pc, bit);
+            for (size_t i = 0; i < s0.insts.at(pc); ++i) std::printf(" %02x", p.code[pc + i]);
+            std::printf("\n");
+        }
     }
 }
 
@@ -396,7 +478,8 @@ void run_fs(const char* name, const sh::Module& m, const Key& key, Env& env, con
     EXPECT(fr.reference(), "interp create");
     Outcome r;
     std::vector<uint8_t> code(p.code.data(), p.code.data() + p.code.size());
-    const agxsim::Machine s = fr.sim(code, r, true);
+    agxsim::Machine init;
+    const agxsim::Machine s = fr.sim(code, r, true, SIZE_MAX, &init);
     if (test_fails || verbose) dump(p);
     if (verbose)
         std::printf("  %s: %zu bytes, %zu uniforms, %u registers\n", name, p.code.size(), p.uniforms.size(), p.gprs);
@@ -404,9 +487,9 @@ void run_fs(const char* name, const sh::Module& m, const Key& key, Env& env, con
         std::mt19937 rng(static_cast<uint32_t>(std::hash<std::string>{}(name)));
         const bool rnd = !std::strncmp(name, "random", 6);
         const int t0 = mut_tried, d0 = mut_detected;
-        mutate(p, s, rng, opt.mutations, [&](const std::vector<uint8_t>& c) {
+        mutate(p, init, s, rng, opt.mutations, [&](const std::vector<uint8_t>& c, size_t skip) {
             Outcome o;
-            fr.sim(c, o, false);
+            fr.sim(c, o, false, skip);
             return o;
         }, rnd ? rmut_tried : mut_tried, rnd ? rmut_detected : mut_detected);
         if (verbose && !rnd) std::printf("  %s: %d of %d mutations detected\n", name, mut_detected - d0, mut_tried - t0);
@@ -462,41 +545,46 @@ void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, con
     }
     mach.run(0xffff, false);
     // simulator side
-    agxsim::Machine s;
-    s.lanes = kLanes;
-    for (size_t k = 0; k < p.uniforms.size(); ++k) {
-        const uint32_t v = resolve(p.uniforms[k], env);
-        s.ureg[2 * k] = static_cast<uint16_t>(v), s.ureg[2 * k + 1] = static_cast<uint16_t>(v >> 16);
-    }
-    for (auto& [b, words] : env.cbuf) {
-        std::vector<uint8_t> bytes(words.size() * 4);
-        for (size_t i = 0; i < words.size(); ++i)
-            for (int k = 0; k < 4; ++k) bytes[4 * i + k] = static_cast<uint8_t>(words[i] >> (8 * k));
-        s.mem[env.cbuf_addr(b)] = bytes;
-    }
-    for (uint32_t a = 0; a < kMaxAttribs; ++a) {
-        if (!key.attribs[a].used) continue;
-        if (attr_bytes) {
-            s.mem[env.attr_addr(a)] = attr_bytes(a, key.attribs[a].stride);
-            continue;
+    auto sim = [&](const std::vector<uint8_t>& code, Outcome& r, bool report, size_t skip, agxsim::Machine* init) {
+        agxsim::Machine s;
+        s.lanes = kLanes, s.skip_pc = skip, s.record = report;
+        s.garbage(static_cast<uint32_t>(p.code.size()));
+        for (size_t k = 0; k < p.uniforms.size(); ++k) {
+            const uint32_t v = resolve(p.uniforms[k], env);
+            s.ureg[2 * k] = static_cast<uint16_t>(v), s.ureg[2 * k + 1] = static_cast<uint16_t>(v >> 16);
         }
-        const uint32_t stride = key.attribs[a].stride;
-        std::vector<uint8_t> bytes(stride * 64 + 16);
-        for (uint32_t e = 0; e < 64; ++e)
-            for (uint32_t c = 0; c < key.attribs[a].comps; ++c)
-                for (int k = 0; k < 4; ++k) bytes[e * stride + 4 * c + k] = static_cast<uint8_t>(attr_val(a, e, c) >> (8 * k));
-        s.mem[env.attr_addr(a)] = bytes;
-    }
-    for (uint32_t l = 0; l < kLanes; ++l) {
-        s.s32(2 * kVsVertexIdReg, l, vid(l));
-        s.s32(2 * kVsInstanceIdReg, l, iid(l));
-    }
-    s.tex = sim_tex;
-    std::vector<uint8_t> code(p.code.data(), p.code.data() + p.code.size());
-    const bool sim_ok = s.run(code);
-    EXPECT(sim_ok, "sim: %s", s.err.c_str());
-    EXPECT(s.final_seen || !sim_ok, "no final st_var");
-    if (sim_ok) {
+        for (auto& [b, words] : env.cbuf) {
+            std::vector<uint8_t> bytes(words.size() * 4);
+            for (size_t i = 0; i < words.size(); ++i)
+                for (int k = 0; k < 4; ++k) bytes[4 * i + k] = static_cast<uint8_t>(words[i] >> (8 * k));
+            s.mem[env.cbuf_addr(b)] = bytes;
+        }
+        for (uint32_t a = 0; a < kMaxAttribs; ++a) {
+            if (!key.attribs[a].used) continue;
+            if (attr_bytes) {
+                s.mem[env.attr_addr(a)] = attr_bytes(a, key.attribs[a].stride);
+                continue;
+            }
+            const uint32_t stride = key.attribs[a].stride;
+            std::vector<uint8_t> bytes(stride * 64 + 16);
+            for (uint32_t e = 0; e < 64; ++e)
+                for (uint32_t c = 0; c < key.attribs[a].comps; ++c)
+                    for (int k = 0; k < 4; ++k) bytes[e * stride + 4 * c + k] = static_cast<uint8_t>(attr_val(a, e, c) >> (8 * k));
+            s.mem[env.attr_addr(a)] = bytes;
+        }
+        for (uint32_t l = 0; l < kLanes; ++l) {
+            s.s32(2 * kVsVertexIdReg, l, vid(l));
+            s.s32(2 * kVsInstanceIdReg, l, iid(l));
+        }
+        s.tex = sim_tex;
+        if (init) *init = s;
+        r.ran = s.run(code, report ? 1u << 22 : mut_steps);
+        if (report) {
+            EXPECT(r.ran, "sim: %s", s.err.c_str());
+            EXPECT(s.final_seen || !r.ran, "no final st_var");
+        }
+        r.match = r.ran && s.final_seen;
+        if (!r.ran) return s;
         auto out = [&](uint32_t o, uint32_t c, uint32_t l) { return mach.out(o, l / 4)->v[c][l % 4]; };
         for (uint32_t l = 0; l < kLanes; ++l) {
             for (uint32_t o = 0; o < m.outputs.size(); ++o) {
@@ -512,11 +600,36 @@ void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, con
                     if (key.clip_z_minus_one && io.sem == sh::Sem::kPosition && c == 2)
                         want = u((f(out(o, 2, l)) + f(out(o, 3, l))) * 0.5f);
                     const uint32_t got = it != s.vary[l].end() ? it->second : 0xfeedfaceu;
-                    EXPECT(close(got, want, opt.is_float, opt.tol), "output %u comp %u lane %u: got %08x (%g) want %08x (%g)", o, c, l,
-                           got, f(got), want, f(want));
+                    const bool ok = close(got, want, opt.is_float, opt.tol);
+                    if (!ok) r.match = false;
+                    if (report)
+                        EXPECT(ok, "output %u comp %u lane %u: got %08x (%g) want %08x (%g)", o, c, l, got, f(got), want, f(want));
                 }
             }
+            // stores past the outputs count as wrong results
+            for (auto& [idx, v] : s.vary[l]) {
+                (void)v;
+                bool known = idx < 4;
+                for (const Varying& vr : p.varyings) known |= idx >= vr.slot && idx < vr.slot + vr.comps;
+                if (!known) r.match = false;
+            }
         }
+        return s;
+    };
+    Outcome r;
+    const std::vector<uint8_t> code(p.code.data(), p.code.data() + p.code.size());
+    agxsim::Machine init;
+    const agxsim::Machine s = sim(code, r, true, SIZE_MAX, &init);
+    if (opt.mutations && r.ran && r.match) {
+        std::mt19937 rng(static_cast<uint32_t>(std::hash<std::string>{}(name)));
+        const bool rnd = !std::strncmp(name, "random", 6);
+        const int t0 = mut_tried, d0 = mut_detected;
+        mutate(p, init, s, rng, opt.mutations, [&](const std::vector<uint8_t>& c, size_t skip) {
+            Outcome o;
+            sim(c, o, false, skip, nullptr);
+            return o;
+        }, rnd ? rmut_tried : mut_tried, rnd ? rmut_detected : mut_detected);
+        if (verbose && !rnd) std::printf("  %s: %d of %d mutations detected\n", name, mut_detected - d0, mut_tried - t0);
     }
     if (test_fails || verbose) dump(p);
     ip::destroy(prog);
@@ -1170,6 +1283,8 @@ void t_random(int count) {
                      u(1.0f), u(10.0f), u(-0.75f), u(4.0f), u(0.0f), u(1.5f), u(-6.0f), u(0.3f)};
         e.cbuf[1] = {3, 0xffffffffu, 0x80000000u, 17, 255, 256, 0x7fffffffu, 2, 31, 32, 1, 0, 0xfffffff0u, 5, 1000, 65536};
         std::string name = std::string(vs ? "random vs " : "random fs ") + std::to_string(seed);
+        // the array reaches the outputs too: its bits fold into the int temps
+        for (uint32_t i = 0; i < 4; ++i) m.emit(Op::kXor, D(g.it + i), R(g.it + i), R(g.arr + i, g.sw()));
         if (only_seed) print_module(m);
         if (vs) {
             // every temp reaches an output, so that the mutation check sees few dead instructions
@@ -1180,6 +1295,7 @@ void t_random(int count) {
             for (uint32_t a = 0; a < 2; ++a) kv.attribs[a].used = true, kv.attribs[a].stride = 16 + 4 * a;
             Opts op;
             op.tol = 0;
+            op.mutations = seed % 3 == 0 ? 25 : 0;
             run_vs(name.c_str(), m, kv, e, op);
         } else {
             for (uint32_t i = 0; i < 8; ++i) m.emit(Op::kMov, O(m.output(sh::Sem::kColor, static_cast<uint8_t>(i))), R(i < 4 ? g.ft + i : g.it + i - 4));
@@ -1339,16 +1455,21 @@ int main(int argc, char** argv) {
         t_vs_tex_cf();
     }
     t_random(randoms);
-    // random programs keep dead instructions, so only the directed tests gate the check
     const double rate = mut_tried ? double(mut_detected) / double(mut_tried) : 0.0;
-    std::printf("mutation check: %d of %d bit flips in directed tests detected (%.0f%%), %d of %d in random programs\n", mut_detected,
-                mut_tried, rate * 100.0, rmut_detected, rmut_tried);
+    const double rrate = rmut_tried ? double(rmut_detected) / double(rmut_tried) : 0.0;
+    std::printf("mutation check: %d of %d bit flips in directed tests detected (%.0f%%), %d of %d in random programs (%.0f%%)\n",
+                mut_detected, mut_tried, rate * 100.0, rmut_detected, rmut_tried, rrate * 100.0);
     if (verbose)
         for (auto& [k, n] : survivors) std::printf("  survivor opcode byte %02x bit %u: %d\n", k.first, k.second, n);
     ++checks;
-    if (!only_seed && (mut_tried < 100 || rate < 0.6)) {
+    if (!only_seed && (mut_tried < 100 || rate < 0.85)) {
         ++failures;
-        std::printf("FAIL mutation check: detection rate below 60%% or too few mutations\n");
+        std::printf("FAIL mutation check: directed detection rate below 85%% or too few mutations\n");
+    }
+    ++checks;
+    if (!only_seed && randoms >= 400 && (rmut_tried < 1000 || rrate < 0.8)) {
+        ++failures;
+        std::printf("FAIL mutation check: random program detection rate below 80%% or too few mutations\n");
     }
     std::printf("cg_test: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

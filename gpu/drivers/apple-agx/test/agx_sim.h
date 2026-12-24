@@ -9,11 +9,13 @@
 // (iter / ldcf return the per-lane values in cf), texturing (a callback) and the tile buffer (raw words).
 // Behaviour the documents leave open is chosen here and marked UNVERIFIED.
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -97,6 +99,9 @@ struct Machine {
     std::string err;
     uint64_t steps = 0;
     std::map<size_t, size_t> insts; // offset and size of each instruction executed
+    std::map<size_t, std::array<uint8_t, 16>> fields; // bits each executed instruction decoded as fields
+    size_t skip_pc = SIZE_MAX; // probe: the instruction there decodes but leaves no effect
+    bool record = true;        // fill insts and fields
     // Loads in flight: registers (halves) per wait slot that may not be read before a wait
     std::vector<uint32_t> pending[2];
 
@@ -106,6 +111,12 @@ struct Machine {
     uint64_t u64(uint32_t h) const { return u32(h) | static_cast<uint64_t>(u32(h + 2)) << 32; }
 
     void fail(const std::string& s) { if (err.empty()) err = s; }
+    // Registers past r0 hold no defined value at entry: a fixed pattern instead of zeros (r0l, the mask stack, is 0)
+    void garbage(uint32_t seed) {
+        uint32_t x = seed * 2654435761u + 1;
+        for (uint32_t h = 2; h < 256; ++h)
+            for (uint32_t l = 0; l < kMaxLanes; ++l) x = x * 1664525u + 1013904223u, r[h][l] = static_cast<uint16_t>(x >> 16);
+    }
 
     // Bits of the instruction word (up to 12 bytes); get() marks the bits as part of a documented field, peek() does not
     struct Bits {
@@ -268,6 +279,15 @@ struct Machine {
             size_t size = 0, next_pc = 0;
             bool jumped = false;
             discards.clear(), written.clear();
+            std::unique_ptr<Machine> saved;
+            if (pc == skip_pc) {
+                const bool rec = record;
+                std::map<size_t, size_t> i;
+                std::map<size_t, std::array<uint8_t, 16>> fl;
+                i.swap(insts), fl.swap(fields);
+                saved = std::make_unique<Machine>(*this);
+                i.swap(insts), fl.swap(fields), record = rec;
+            }
             const uint32_t op7 = static_cast<uint32_t>(w.peek(0, 7)), op6 = static_cast<uint32_t>(w.peek(0, 6)), op8 = static_cast<uint32_t>(w.peek(0, 8));
             const uint32_t op16 = static_cast<uint32_t>(w.peek(0, 16));
             auto sized = [&](uint32_t s, uint32_t l, uint32_t lbit = 15) {
@@ -593,7 +613,17 @@ struct Machine {
                     if (active(l))
                         for (uint32_t k = 0; k < bits / 16; ++k) r[(h + k) & 255][l] = 0xdead;
             }
-            insts[pc] = size;
+            if (record) {
+                insts[pc] = size;
+                auto& fu = fields[pc];
+                for (size_t k = 0; k < size && k < 16; ++k) fu[k] |= w.used[k];
+            }
+            if (saved) {
+                saved->steps = steps, saved->err = err;
+                saved->insts.swap(insts), saved->fields.swap(fields);
+                *this = std::move(*saved);
+                jumped = false;
+            }
             pc = jumped ? next_pc : pc + size;
         }
         return false;
