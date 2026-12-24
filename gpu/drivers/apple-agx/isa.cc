@@ -544,12 +544,15 @@ void Emitter::texture(const Tex& t) {
         w.set(24, 6, lv & 63u);
         w.set(76, 2, lv >> 6);
     }
-    if (t.compare) {
-        w.set(23, 1, 1);
-        const uint32_t ov = t.compare_reg.half();
+    if (t.compare || t.offset) {
+        w.set(23, 1, t.compare);
+        const uint32_t ov = t.compare ? t.compare_reg.half() : t.offset_reg.half();
         w.set(80, 6, ov & 63u);
         w.set(94, 2, ov >> 6);
+        w.set(91, 1, t.offset);
     }
+    w.set(87, 3, t.gather); // agx_pack.c extend bit 23
+    w.set(30, 2, t.query_lod ? 2u : 0u);
     w.set(43, 4, 12);
     w.set(63, 1, t.slot);
     put_var(_out, w, 8, 12);

@@ -385,12 +385,13 @@ struct Isel {
             }
             return true;
         }
-        if (in.op == O::kTxd) return fail("explicit gradients");
-        if (in.op == O::kTg4 || in.op == O::kLodq) return fail("texture gather and LOD query");
         if (!tl.ok) return fail("texture target");
         const bool txf = in.op == O::kTxf, txp = in.op == O::kTxp, ms = sh::is_ms(in.target);
-        if (!txf && sh::has_tex_offset(in)) return fail("texel offsets of sampled lookups");
+        const bool tg4 = in.op == O::kTg4, lodq = in.op == O::kLodq;
+        const bool cube = tl.dim == isa::TexDim::kCube || tl.dim == isa::TexDim::kCubeArray;
+        const bool txd = in.op == O::kTxd && !cube;
         if (ms && !txf) return fail("multisampled lookup other than a texel fetch");
+        if (lodq && !fs) return fail("LOD query outside fragment shaders");
         if (!in.dst.mask) return true;
         Opd rq;
         if (txp) rq = ov(fun(FUnop::kRcp, fsrc(in.src[0], 3)));
@@ -429,12 +430,13 @@ struct Isel {
             L.code.back().d16 = true;
             return ov16(h);
         };
-        // GL 4.6 eq. 8.6: the sampler bias adds to every LOD but texel fetches
-        const bool sbias = !txf && in.unit < 32 && (key.lod_bias >> in.unit & 1);
+        // GL 4.6 eq. 8.6: the sampler bias adds to every LOD but texel fetches and gathers (base level)
+        const bool sbias = !txf && !tg4 && in.unit < 32 && (key.lod_bias >> in.unit & 1);
         const Opd bias = sbias ? ou(uni(UniformKind::kLodBias, in.unit, 0, 0)) : Opd{};
         auto biased = [&](Opd f) { return sbias ? ov(fadd(f, bias)) : f; };
-        if (ms) {
-            mode = isa::LodMode::kAuto; // single level (agx_compile.c:1168-1172)
+        if (ms || tg4) {
+            mode = isa::LodMode::kAuto; // single level (agx_compile.c:1168-1172), gathers as agx_lod_mode_for_nir
+            if (tg4 && fs) out.derivs = true;
         } else if (txf) {
             mode = isa::LodMode::kLodReg;
             lod = ov16(isrc(in.src[1], 0, Use::kReg).v);
@@ -444,6 +446,22 @@ struct Isel {
         } else if (in.op == O::kTxl) {
             mode = isa::LodMode::kLodReg;
             lod = half_of(biased(fsrc(in.src[1], 0)));
+        } else if (in.op == O::kTxd && cube) {
+            // nir_lower_tex.c lower_gradient_cube_map: the LOD of the face coordinates by the quotient rule
+            mode = isa::LodMode::kLodReg;
+            lod = half_of(biased(cube_grad_lod(in)));
+        } else if (txd) {
+            // Gradients scaled by 2^bias for the sampler bias (nir_lower_tex.c lower_sampler_lod_bias)
+            mode = isa::LodMode::kGrad;
+            const uint32_t gg = L.new_group(2 * tl.dims);
+            const Opd scale = sbias ? ov(fun(FUnop::kExp2, bias)) : Opd{};
+            for (uint32_t k = 0; k < tl.dims; ++k)
+                for (uint32_t j = 0; j < 2; ++j) {
+                    const Opd d = fsrc(in.src[1 + j], k);
+                    if (sbias) A(LOp::kFMul, d, scale, {}, {}, 0, 0, false, gg + 2 * k + j);
+                    else mov(asrc(in.src[1 + j], k, Use::kInt).o, gg + 2 * k + j);
+                }
+            lod = ov(gg);
         } else if (!fs) {
             mode = isa::LodMode::kLodReg;
             if (sbias) {
@@ -464,17 +482,86 @@ struct Isel {
             if (txp && tl.ref < 3) ref = ov(fmul(fsrc(in.src[0], tl.ref), rq));
             else ref = ov(mov(asrc(in.src[0], tl.ref, Use::kInt).o));
         }
-        const uint32_t mask = in.dst.mask & 0xfu;
+        // Texel offsets of sampled lookups: 4 bits per coordinate (agx_nir_lower_texture.c), after the reference
+        uint32_t packed = 0;
+        for (uint32_t k = 0; !txf && k < tl.dims && k < 3; ++k) packed |= (static_cast<uint32_t>(in.offset[k]) & 0xfu) << 4 * k;
+        const bool offset = packed != 0;
+        Opd ro;
+        if (offset) {
+            const uint32_t og = L.new_group(ref.k == Opd::K::kNone ? 1 : 2);
+            if (ref.k != Opd::K::kNone) mov(ref, og);
+            movi(packed, og + (ref.k != Opd::K::kNone ? 1 : 0));
+            ro = ov(og);
+        } else {
+            ro = ref;
+        }
+        // Gathers write all four components (agx_compile.c:2370-2376), LOD queries two
+        uint32_t gather = 0;
+        if (tg4) {
+            if (tl.ref != kNo) {
+                gather = 1;
+            } else {
+                // sh::validate: the component is an immediate
+                const uint32_t idx = in.src[1].index * 4 + sh::swz_comp(in.src[1].swizzle, 0);
+                gather = 2 * ((in.src[1].file == sh::File::kImm && idx < m.imm.size() ? m.imm[idx] : 0u) & 3u) + 1;
+            }
+        }
+        const uint32_t mask = tg4 ? 0xfu : lodq ? 0x3u : in.dst.mask & 0xfu;
+        Opd r4[4];
+        emit_tex(tl, g, lod, ro, mode, mask, txf, in.unit, gather, lodq, ref.k != Opd::K::kNone, offset, r4);
+        for (uint32_t c = 0; c < 4; ++c)
+            if (in.dst.mask >> c & 1) res[c] = {lodq && c >= 2 ? oimm(0) : r4[c], kNoV, false};
+        return true;
+    }
+
+    void emit_tex(const TexLayout& tl, uint32_t g, Opd lod, Opd ro, isa::LodMode mode, uint32_t mask, bool txf, uint32_t unit,
+                  uint32_t gather, bool lodq, bool compare, bool offset, Opd r4[4]) {
         const uint32_t cnt = static_cast<uint32_t>(__builtin_popcount(mask));
         const uint32_t dg = L.new_group(cnt);
         LInst& t = emit(LOp::kTex);
-        t.d = dg, t.s[0] = ov(g), t.s[1] = lod, t.s[2] = ref;
-        t.aux = static_cast<uint32_t>(tl.dim) | mask << 4 | (txf ? 1u : 0u) << 8 | static_cast<uint32_t>(mode) << 12;
-        t.aux2 = in.unit, t.aux3 = in.unit;
+        t.d = dg, t.s[0] = ov(g), t.s[1] = lod, t.s[2] = ro;
+        t.aux = static_cast<uint32_t>(tl.dim) | mask << 4 | (txf ? 1u : 0u) << 8 | static_cast<uint32_t>(mode) << 12 |
+                (compare ? 1u : 0u) << 16 | (offset ? 1u : 0u) << 17 | gather << 18 | (lodq ? 1u : 0u) << 21;
+        t.aux2 = unit, t.aux3 = unit;
         emit(LOp::kWait).aux = 0;
-        for (uint32_t c = 0, k = 0; c < 4; ++c)
-            if (mask >> c & 1) res[c] = {ov(dg + k++), kNoV, false};
-        return true;
+        for (uint32_t c = 0, k = 0; c < 4; ++c) r4[c] = mask >> c & 1 ? ov(dg + k++) : oimm(0);
+    }
+
+    // nir_lower_tex.c lower_gradient_cube_map: the major axis selects the face, its derivatives by the quotient rule,
+    // LOD = -1 + 0.5 log2(L^2 max(dot(dx, dx), dot(dy, dy))) with L the base level width
+    Opd cube_grad_lod(const sh::Inst& in) {
+        Opd p[3], dx[3], dy[3], a[3];
+        for (uint32_t k = 0; k < 3; ++k) {
+            p[k] = fsrc(in.src[0], k), dx[k] = fsrc(in.src[1], k), dy[k] = fsrc(in.src[2], k);
+            a[k] = p[k], a[k].abs = true, a[k].neg = false;
+        }
+        auto fmax = [&](Opd x, Opd y) { return ov(fcsel(FCond::kLt, x, y, y, x)); };
+        // z major when |z| >= max(|x|, |y|), else y major when |y| >= max(|x|, |z|), else x major
+        const Opd mxy = fmax(a[0], a[1]), mxz = fmax(a[0], a[2]);
+        auto pick = [&](const Opd v[3], uint32_t c) {
+            static constexpr uint8_t kY[3] = {0, 2, 1}, kX[3] = {1, 2, 0};
+            const Opd ysel = ov(fcsel(FCond::kLt, a[1], mxz, v[kX[c]], v[kY[c]]));
+            return ov(fcsel(FCond::kLt, a[2], mxy, ysel, v[c]));
+        };
+        Opd q[3], qx[3], qy[3];
+        for (uint32_t c = 0; c < 3; ++c) q[c] = pick(p, c), qx[c] = pick(dx, c), qy[c] = pick(dy, c);
+        const Opd rz = ov(fun(FUnop::kRcp, q[2]));
+        Opd m[2];
+        for (uint32_t j = 0; j < 2; ++j) {
+            const Opd* dq = j ? qy : qx;
+            const Opd t = ov(fmul(dq[2], rz));
+            Opd dot = kflt(0.0f);
+            for (uint32_t c = 0; c < 2; ++c) {
+                Opd qt = ov(fmul(q[c], t));
+                qt.neg = true;
+                const Opd d = ov(fmul(rz, ov(fadd(dq[c], qt))));
+                dot = c ? ov(fma(d, d, dot)) : ov(fmul(d, d));
+            }
+            m[j] = dot;
+        }
+        const Opd w = ov(conv(Conv::kU32ToF, ou(uni(UniformKind::kTexSize, in.unit, 0, 0)), isa::Round::kRte));
+        const Opd l2m = ov(fmul(ov(fmul(w, w)), fmax(m[0], m[1])));
+        return ov(fma(ov(fun(FUnop::kLog2, l2m)), kflt(0.5f), kflt(-1.0f)));
     }
 
     bool inst(const sh::Inst& in) {

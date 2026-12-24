@@ -87,8 +87,9 @@ uint32_t mem_fmt_item(MemFmt f);
 enum class TexDim : uint8_t {
     k1D = 0, k1DArray = 1, k2D = 2, k2DArray = 3, k2DMs = 4, k3D = 5, kCube = 6, kCubeArray = 7, k2DMsArray = 8,
 };
-// LOD source modes (applegpu.py:5585): register forms
-enum class LodMode : uint8_t { kAuto = 0, kBiasReg = 5, kLodReg = 6 };
+// LOD source modes (applegpu.py:5585): register forms; gradients: 32-bit d/dx, d/dy pairs per coordinate
+// (agx_compile.c:2283-2317)
+enum class LodMode : uint8_t { kAuto = 0, kGrad = 4, kBiasReg = 5, kLodReg = 6, kGradMin = 12 };
 
 // Special registers of get_sr (applegpu.py:24-50, docs.html "Move From Special Register")
 enum class Sr : uint8_t {
@@ -164,6 +165,12 @@ public:
         uint32_t texture = 0, sampler = 0;
         bool compare = false;
         Src compare_reg;    // 32-bit reference
+        // Texel offsets: 16-bit register of 4-bit fields per coordinate, the half after the reference with compare
+        // (applegpu.py SampleCompareOffDesc, agx_nir_lower_texture.c offset packing)
+        bool offset = false;
+        Src offset_reg;
+        uint32_t gather = 0;    // 0 none, 1 r, 3 g, 5 b, 7 a (agx_opcodes.py GATHER)
+        bool query_lod = false; // result x clamped, y unclamped LOD (applegpu.py "query_lod")
         uint32_t slot = 0;
     };
     void texture(const Tex& t);

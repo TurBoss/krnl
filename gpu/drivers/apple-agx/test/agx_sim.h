@@ -75,6 +75,12 @@ struct TexCall {
     bool compare = false;
     uint32_t ref = 0;
     uint32_t sample = 0;    // multisampled dims: the 16-bit sample index after the coordinates
+    float grad[7] = {};     // LOD modes 4 and 12: d/dx, d/dy per coordinate, then the minimum
+    uint32_t ngrad = 0;
+    bool has_offset = false;
+    uint32_t offset = 0;    // 4-bit fields per coordinate
+    uint32_t gather = 0;    // 0 none, 1 r, 3 g, 5 b, 7 a
+    bool query_lod = false;
 };
 using TexFn = std::function<void(const TexCall&, uint32_t out[4])>;
 
@@ -918,7 +924,10 @@ struct Machine {
         if (dim > 8) { fail("texture dim"); return; }
         if (w.get(38, 2) || w.get(62, 1)) fail("indirect texture or sampler state");
         if (w.get(47, 1) || w.get(22, 1)) fail("16-bit coordinates");
-        if (w.get(91, 1) || w.get(86, 5) || w.get(30, 2)) fail("texture offsets, gather or query not modelled");
+        const bool has_off = w.get(91, 1);
+        const uint32_t gather = static_cast<uint32_t>(w.get(87, 3)), qmode = static_cast<uint32_t>(w.get(30, 2));
+        if (w.get(86, 1) || w.get(90, 1) || (gather && !(gather & 1)) || (qmode && qmode != 2)) fail("texture q6 or mode");
+        if ((gather || qmode) && load) fail("gather or LOD query of texture_load");
         const uint32_t rv = static_cast<uint32_t>(w.get(9, 6) | w.get(72, 2) << 6), r32 = static_cast<uint32_t>(w.get(8, 1));
         const uint32_t mask = static_cast<uint32_t>(w.get(48, 4));
         const uint32_t cv = static_cast<uint32_t>(w.get(16, 6) | w.get(74, 2) << 6);
@@ -931,7 +940,9 @@ struct Machine {
         // q3 as the blob sets it (agx_pack.c), U and kill unmodelled
         if (w.get(43, 4) != 12) fail("texture q3");
         w.get(64, 5), w.get(69, 2);
-        if (lod != 0 && lod != 5 && lod != 6) fail("lod mode not modelled");
+        if (lod != 0 && lod != 4 && lod != 5 && lod != 6 && lod != 12) fail("lod mode not modelled");
+        if ((lod == 4 || lod == 12) && (lv & 1)) fail("gradients not 32-bit aligned");
+        static const uint32_t kGradComps[9] = {1, 1, 2, 2, 2, 3, 3, 3, 2}; // applegpu.py TEX_SIZES
         if (!r32) fail("16-bit texture results");
         uint32_t n = 0;
         for (uint32_t l = 0; l < lanes; ++l) {
@@ -942,13 +953,21 @@ struct Machine {
             // Multisampled: the sample index, then the layer, as halves after the coordinates (agx_compile.c:1152-1165)
             const bool ms = dim == 4 || dim == 8;
             t.comps = kComps[dim], t.array = ms ? dim == 8 : kArray[dim] != 0;
-            check_pending(cv, 32 * t.comps + 16 * kArray[dim]);
+            check_pending(cv, 32 * t.comps + 16 * (kArray[dim] + (dim == 4 ? 1 : 0)));
             for (uint32_t c = 0; c < t.comps; ++c) t.coord[c] = g32(cv + 2 * c, l);
             if (ms) t.sample = r[(cv + 2 * t.comps) & 255][l];
             if (t.array) t.coord[t.comps] = r[(cv + 2 * t.comps + (ms ? 1 : 0)) & 255][l];
-            if (lod) check_pending(lv, 16), t.lod = half_to_float(r[lv & 255][l]), t.lod_raw = r[lv & 255][l];
+            if (lod == 4 || lod == 12) {
+                t.ngrad = 2 * kGradComps[dim] + (lod == 12 ? 1u : 0u);
+                check_pending(lv, 32 * t.ngrad);
+                for (uint32_t k = 0; k < t.ngrad; ++k) t.grad[k] = f(g32(lv + 2 * k, l));
+            } else if (lod) {
+                check_pending(lv, 16), t.lod = half_to_float(r[lv & 255][l]), t.lod_raw = r[lv & 255][l];
+            }
             t.compare = compare;
             if (t.compare) check_pending(ov, 32), t.ref = g32(ov, l);
+            t.has_offset = has_off, t.gather = gather, t.query_lod = qmode == 2;
+            if (has_off) check_pending(ov + (compare ? 2 : 0), 16), t.offset = r[(ov + (compare ? 2 : 0)) & 255][l];
             uint32_t out[4] = {};
             if (tex) tex(t, out);
             n = 0;

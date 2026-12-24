@@ -49,7 +49,7 @@ template <class F> void uses(const Lir& L, const LInst& i, F f) {
     for (uint32_t k = 0; k < 4; ++k) {
         const Opd& o = i.s[k];
         if (o.k != Opd::K::kV && o.k != Opd::K::kV16) continue;
-        if (k == 0 && (i.op == LOp::kTex || i.op == LOp::kStTile)) members(L, o.v, f);
+        if ((k == 0 && i.op == LOp::kStTile) || i.op == LOp::kTex) members(L, o.v, f);
         else f(o.v);
     }
 }
@@ -328,9 +328,12 @@ struct Ra {
                 t.dim = static_cast<isa::TexDim>(i.aux & 0xf);
                 t.lod = static_cast<isa::LodMode>(i.aux >> 12 & 0xf);
                 if (i.s[1].k == Opd::K::kV16) t.lod_reg = src(i.s[1]);
+                else if (i.s[1].k == Opd::K::kV) t.lod_reg = isa::r32(phys[i.s[1].v]); // gradient group
                 t.texture = i.aux2, t.sampler = i.aux3;
-                t.compare = i.s[2].k == Opd::K::kV;
-                if (t.compare) t.compare_reg = src(i.s[2]);
+                t.compare = i.aux >> 16 & 1, t.offset = i.aux >> 17 & 1;
+                if (t.compare) t.compare_reg = isa::r32(phys[i.s[2].v]);
+                else if (t.offset) t.offset_reg = isa::r32(phys[i.s[2].v]);
+                t.gather = i.aux >> 18 & 7, t.query_lod = i.aux >> 21 & 1;
                 e.texture(t);
                 break;
             }
@@ -394,8 +397,8 @@ bool choose(const Lir& L, const Ra& ra, Spills& sp, Vec<uint32_t>& victims, cons
     Vec<uint8_t> whole;
     if (!whole.resize(L.groups.size()) || !sp.grow(static_cast<uint32_t>(L.vregs.size()))) return why = "out of memory", false;
     for (const LInst& i : L.code)
-        if ((i.op == LOp::kTex || i.op == LOp::kStTile) && i.s[0].k == Opd::K::kV && L.vregs[i.s[0].v].group != kNoV)
-            whole[L.vregs[i.s[0].v].group] = 1;
+        for (uint32_t k = 0; k < (i.op == LOp::kTex ? 3u : i.op == LOp::kStTile ? 1u : 0u); ++k)
+            if (i.s[k].k == Opd::K::kV && L.vregs[i.s[k].v].group != kNoV) whole[L.vregs[i.s[k].v].group] = 1;
     const uint32_t s = ra.fail_at;
     Vec<uint32_t> cand;
     for (uint32_t v = 0; v < ra.nv; ++v) {

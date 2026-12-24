@@ -103,6 +103,9 @@ struct TexIn {
     float c[3] = {}, lodb = 0, ref = 0;
     int32_t ic[3] = {};
     uint32_t layer = 0, ilod = 0, sample = 0;
+    float grad[6] = {}; // mode 3: d/dx, d/dy per coordinate
+    uint32_t gather = 0, offset = 0; // gather: component + 1; offset: 4-bit fields
+    bool lodq = false;
 };
 void texel(const TexIn& t, uint32_t out[4]) {
     if (t.txf) {
@@ -113,10 +116,14 @@ void texel(const TexIn& t, uint32_t out[4]) {
         out[3] = 7 + 16 * t.sample;
         return;
     }
-    out[0] = u(t.c[0] + 2.0f * t.c[1] + 4.0f * t.c[2] + 8.0f * static_cast<float>(t.layer) + 100.0f * static_cast<float>(t.unit));
-    out[1] = u(t.c[0] * t.c[1] - t.c[2]);
+    float gs = 0.0f;
+    for (uint32_t k = 0; k < 6; ++k) gs += t.grad[k] * static_cast<float>(k + 1);
+    out[0] = u(t.c[0] + 2.0f * t.c[1] + 4.0f * t.c[2] + 8.0f * static_cast<float>(t.layer) + 100.0f * static_cast<float>(t.unit) +
+               0.125f * gs + 1000.0f * static_cast<float>(t.gather) + static_cast<float>(t.offset & 0xfff) / 64.0f);
+    out[1] = u(t.c[0] * t.c[1] - t.c[2] + (t.lodq ? 50.0f : 0.0f));
     out[2] = u(t.lodb * static_cast<float>(t.mode));
-    out[3] = u(static_cast<float>(t.mode) + (t.cube ? 10.0f : 0.0f) + (t.shadow ? (t.ref <= t.c[0] ? 100.0f : 200.0f) : 0.0f));
+    out[3] = u(static_cast<float>(t.mode) + (t.cube ? 10.0f : 0.0f) + (t.shadow ? (t.ref <= t.c[0] ? 100.0f : 200.0f) : 0.0f) +
+               0.0f);
 }
 float f16(float x) { return agxsim::half_to_float(agxsim::float_to_half(x)); }
 uint32_t layer_u16(float x) {
@@ -150,6 +157,27 @@ Layout layout(sh::TexTarget t) {
     }
 }
 
+// nir_lower_tex.c lower_gradient_cube_map in floats
+float cube_lod(const ip::TexReq& q, uint32_t l, float size) {
+    float p[3], dx[3], dy[3];
+    for (int k = 0; k < 3; ++k) p[k] = f(q.src[0]->v[k][l]), dx[k] = f(q.src[1]->v[k][l]), dy[k] = f(q.src[2]->v[k][l]);
+    const float ax = std::fabs(p[0]), ay = std::fabs(p[1]), az = std::fabs(p[2]);
+    static const int kZ[3] = {0, 1, 2}, kY[3] = {0, 2, 1}, kX[3] = {1, 2, 0};
+    const int* s = az >= std::fmax(ax, ay) ? kZ : ay >= std::fmax(ax, az) ? kY : kX;
+    const float rz = 1.0f / p[s[2]];
+    float m[2];
+    for (int j = 0; j < 2; ++j) {
+        const float* d = j ? dy : dx;
+        float dot = 0.0f;
+        for (int c = 0; c < 2; ++c) {
+            const float v = rz * (d[s[c]] - p[s[c]] * (d[s[2]] * rz));
+            dot += v * v;
+        }
+        m[j] = dot;
+    }
+    return -1.0f + 0.5f * std::log2(size * size * std::fmax(m[0], m[1]));
+}
+
 void ir_tex(void* user, const ip::TexReq& q) {
     const Env& e = *static_cast<const Env*>(user);
     const Layout L = layout(q.target);
@@ -168,8 +196,12 @@ void ir_tex(void* user, const ip::TexReq& q) {
             }
         } else {
             TexIn t;
+            const bool tg4 = q.op == Op::kTg4, txd = q.op == Op::kTxd;
             t.unit = q.unit, t.cube = L.cube, t.txf = q.op == Op::kTxf, t.shadow = L.ref != -1;
-            t.mode = q.op == Op::kTxb ? 1 : q.op == Op::kTxl ? 2 : (e.vs && !t.txf) ? 2 : 0;
+            t.mode = q.op == Op::kTxb ? 1 : q.op == Op::kTxl ? 2 : (e.vs && !t.txf && !tg4 && !txd) ? 2 : 0;
+            t.lodq = q.op == Op::kLodq;
+            if (tg4) t.gather = t.shadow ? 1 : (q.src[1]->v[0][l] & 3u) + 1;
+            for (int k = 0; !t.txf && q.offset && k < L.dims; ++k) t.offset |= (static_cast<uint32_t>(q.offset[k]) & 0xfu) << 4 * k;
             const float qd = q.op == Op::kTxp ? f(q.src[0]->v[3][l]) : 1.0f;
             for (int k = 0; k < L.dims; ++k) {
                 t.c[k] = f(q.src[0]->v[k][l]) / qd;
@@ -179,12 +211,17 @@ void ir_tex(void* user, const ip::TexReq& q) {
             if (L.ref == -2) t.ref = f(q.src[1]->v[1][l]);
             else if (L.ref >= 0) t.ref = f(q.src[0]->v[L.ref][l]) / (L.ref == 3 ? 1.0f : qd);
             // GL 4.6 eq. 8.6: the sampler bias adds to implicit, biased and explicit LODs
-            const float sb = t.txf ? 0.0f : e.lod_bias[q.unit];
+            const float sb = t.txf || tg4 ? 0.0f : e.lod_bias[q.unit];
             if (q.op == Op::kTxb || q.op == Op::kTxl) t.lodb = f16(f(q.src[1]->v[0][l]) + sb);
+            else if (txd && L.cube) t.mode = 2, t.lodb = f16(cube_lod(q, l, static_cast<float>(e.tex[q.unit].w)) + sb);
+            else if (txd)
+                for (int k = 0; k < L.dims; ++k)
+                    for (int j = 0; j < 2; ++j) t.mode = 3, t.grad[2 * k + j] = f(q.src[1 + j]->v[k][l]) * std::exp2(sb);
             else if (sb != 0.0f) t.lodb = f16(sb), t.mode = t.mode ? t.mode : 1;
             if (t.txf && sh::is_ms(q.target)) t.sample = q.src[1]->v[0][l] & 0xffffu;
             else if (t.txf) t.ilod = q.src[1]->v[0][l] & 0xffffu;
             texel(t, o);
+            if (t.lodq) o[2] = o[3] = 0;
         }
         for (int c = 0; c < 4; ++c) q.dst->v[c][l] = o[c];
     }
@@ -194,10 +231,13 @@ void sim_tex(const agxsim::TexCall& c, uint32_t out[4]) {
     TexIn t;
     t.unit = c.texture, t.txf = c.load;
     t.cube = c.dim == 6 || c.dim == 7;
-    t.mode = c.lod_mode == 5 ? 1 : c.lod_mode == 6 ? 2 : 0;
+    t.mode = c.lod_mode == 5 ? 1 : c.lod_mode == 6 ? 2 : c.lod_mode == 4 ? 3 : 0;
+    for (uint32_t k = 0; k < c.ngrad && k < 6; ++k) t.grad[k] = c.grad[k];
+    t.gather = c.gather ? (c.gather >> 1) + 1 : 0, t.lodq = c.query_lod;
+    if (c.has_offset) t.offset = c.offset;
     for (uint32_t k = 0; k < c.comps && k < 3; ++k) t.c[k] = f(c.coord[k]), t.ic[k] = static_cast<int32_t>(c.coord[k]);
     if (c.array) t.layer = c.coord[c.comps] & 0xffffu;
-    if (t.mode) t.lodb = c.lod;
+    if (t.mode == 1 || t.mode == 2) t.lodb = c.lod;
     if (t.txf) t.ilod = c.lod_mode == 0 ? 0 : c.lod_raw, t.mode = 0;
     if (c.dim == 4 || c.dim == 8) t.sample = c.sample & 0xffffu;
     t.shadow = c.compare, t.ref = f(c.ref);
@@ -1027,6 +1067,64 @@ void t_fs_arrays() {
     run_fs("fs arrays", m, key_rts(2), e, op);
 }
 
+// Gradients (cube maps by the LOD of nir lower_gradient_cube_map), gathers, LOD queries and texel offsets of
+// sampled lookups, also with the sampler LOD bias
+void t_fs_tex_ops() {
+    using T = sh::TexTarget;
+    struct Case {
+        const char* name;
+        Op op;
+        T target;
+        int gather = -1;  // Tg4 component immediate
+        bool offset = false;
+        float bias = 0.0f;
+        float tol = 1e-5f;
+    };
+    const Case cs[] = {
+        {"txd 2d", Op::kTxd, T::k2D}, {"txd 1d", Op::kTxd, T::k1D}, {"txd 3d", Op::kTxd, T::k3D},
+        {"txd 2d array", Op::kTxd, T::k2DArray}, {"txd shadow 2d", Op::kTxd, T::kShadow2D},
+        {"txd 2d bias", Op::kTxd, T::k2D, -1, false, 1.5f, 1e-4f}, {"txd 2d offset", Op::kTxd, T::k2D, -1, true},
+        {"txd cube", Op::kTxd, T::kCube, -1, false, 0.0f, 3e-3f}, {"txd cube array", Op::kTxd, T::kCubeArray, -1, false, 0.0f, 3e-3f},
+        {"txd shadow cube bias", Op::kTxd, T::kShadowCube, -1, false, -0.5f, 3e-3f},
+        {"tg4 2d g", Op::kTg4, T::k2D, 1}, {"tg4 2d a", Op::kTg4, T::k2D, 3}, {"tg4 2d array r", Op::kTg4, T::k2DArray, 0},
+        {"tg4 cube b", Op::kTg4, T::kCube, 2}, {"tg4 shadow 2d", Op::kTg4, T::kShadow2D, 0},
+        {"tg4 shadow cube array", Op::kTg4, T::kShadowCubeArray},
+        {"tg4 2d bias ignored", Op::kTg4, T::k2D, 1, false, 2.0f},
+        {"lodq 2d", Op::kLodq, T::k2D}, {"lodq cube", Op::kLodq, T::kCube}, {"lodq 2d array bias", Op::kLodq, T::k2DArray, -1, false, 0.75f},
+        {"tex 2d offset", Op::kTex, T::k2D, -1, true}, {"txb 3d offset", Op::kTxb, T::k3D, -1, true},
+        {"txl 2d array offset", Op::kTxl, T::k2DArray, -1, true}, {"tex shadow 2d offset", Op::kTex, T::kShadow2D, -1, true},
+        {"tex 1d offset bias", Op::kTex, T::k1D, -1, true, -1.25f},
+    };
+    for (const Case& c : cs) {
+        sh::Module m = fs_module();
+        const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+        const uint32_t b = m.input(sh::Sem::kGeneric, 1, sh::Interp::kFlat);
+        const uint32_t o = m.output(sh::Sem::kColor, 0);
+        const uint32_t t = m.temp(), q = m.temp(), r = m.temp();
+        m.sampler(3, c.target);
+        m.emit(Op::kMul, D(t), I(a), sh::msrc(m.imm_f(1.0f, 2.0f, 1.5f, 3.0f)));
+        m.emit(Op::kAdd, D(t, 0x8), sh::abs(R(t)), sh::msrc(m.imm_f(0, 0, 0, 1.0f)));
+        m.emit(Op::kMul, D(q), I(b, sh::swz(2, 3, 0, 1)), sh::msrc(m.imm_f(0.25f, -0.5f, 0.125f, 0.75f)));
+        m.emit(Op::kMul, D(r), I(a, sh::swz(1, 0, 3, 2)), sh::msrc(m.imm_f(-0.0625f, 0.5f, 0.25f, 1.0f)));
+        sh::Src s1, s2;
+        if (c.op == Op::kTxd) s1 = R(q), s2 = R(r);
+        else if (c.op == Op::kTg4 && c.gather >= 0) s1 = sh::msrc(m.imm_u(uint32_t(c.gather), 0, 0, 0));
+        else if (c.op == Op::kTxb || c.op == Op::kTxl || c.target == T::kShadowCubeArray) s1 = R(q);
+        sh::Inst& in = m.emit(c.op, O(o), R(t), s1, s2);
+        in.unit = 3, in.target = c.target;
+        static const int8_t kOff[3] = {3, -8, 7};
+        const uint32_t axes = c.target == T::k1D ? 1 : c.target == T::k3D ? 3 : 2;
+        for (uint32_t k = 0; c.offset && k < axes; ++k) in.offset[k] = kOff[k];
+        Key k = key_rts();
+        Env e;
+        if (c.bias != 0.0f) k.lod_bias = 1u << 3, e.lod_bias[3] = c.bias;
+        Opts op;
+        op.tol = c.tol;
+        op.mutations = c.op == Op::kTxd && c.target == T::kCube ? 40 : 0;
+        run_fs((std::string("fs ") + c.name).c_str(), m, k, e, op);
+    }
+}
+
 void t_fs_tex() {
     using T = sh::TexTarget;
     struct Case {
@@ -1087,19 +1185,18 @@ void t_fs_tex() {
     Opts om;
     om.mutations = 30;
     run_fs("fs tex masks", m, key_rts(), e, om);
-    // unsupported lookups are refused
-    for (Op op : {Op::kTxd, Op::kTg4, Op::kLodq}) {
-        sh::Module mf = fs_module();
-        const uint32_t af = mf.input(sh::Sem::kGeneric, 0);
-        const uint32_t of = mf.output(sh::Sem::kColor, 0);
-        mf.sampler(0, T::k2D);
-        sh::Inst& in = mf.emit(op, O(of), I(af), op == Op::kTxd ? I(af) : op == Op::kTg4 ? sh::msrc(mf.imm_u(0, 0, 0, 0)) : sh::Src{},
-                               op == Op::kTxd ? I(af) : sh::Src{});
-        in.unit = 0;
-        Opts ef;
-        ef.expect_fail = true;
-        run_fs("fs tex refused", mf, key_rts(), e, ef);
-    }
+    // texel buffers are refused
+    sh::Module mf = fs_module();
+    const uint32_t af = mf.input(sh::Sem::kGeneric, 0, sh::Interp::kFlat);
+    const uint32_t of = mf.output(sh::Sem::kColor, 0), tf = mf.temp();
+    mf.sampler(0, T::kBuffer, sh::TexRet::kInt);
+    mf.emit(Op::kF2I, D(tf), sh::abs(I(af)));
+    sh::Inst& in = mf.emit(Op::kTxf, O(of), R(tf), sh::msrc(mf.imm_u(0, 0, 0, 0)));
+    in.unit = 0, in.target = T::kBuffer;
+    Opts ef;
+    ef.expect_fail = true;
+    ef.is_float = false;
+    run_fs("fs tex refused", mf, key_rts(), e, ef);
 }
 
 void t_fs_builtins() {
@@ -1693,6 +1790,7 @@ int main(int argc, char** argv) {
         t_vs_basic();
         t_vs_pressure();
         t_lod_bias();
+        t_fs_tex_ops();
         t_clip_distances();
         t_alpha_coverage();
         t_vs_points();

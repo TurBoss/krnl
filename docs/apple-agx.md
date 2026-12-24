@@ -98,6 +98,14 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 - Sampler LOD bias (GL 4.6 eq. 8.6): units whose sampler has a bias and that the shader samples are part of the
   variant key; the bias (`UniformKind::kLodBias`, clamped to +-16 as agx_state.c:511) is added to the `txb` and
   `txl` LOD and is the register bias (LOD mode 5) of implicit lookups, the explicit LOD of vertex shader lookups.
+- Texture ops (agx_compile.c:2164-2377): Txd passes 32-bit d/dx, d/dy pairs per coordinate (LOD mode 4), scaled
+  by 2^bias for a sampler LOD bias (nir_lower_tex.c lower_sampler_lod_bias); cube maps take the LOD of
+  nir_lower_tex.c lower_gradient_cube_map (major axis, quotient rule, -1 + 0.5 log2(L^2 max(|dx|^2, |dy|^2))) as
+  Txl, as Mesa lowers them. Tg4 sets the gather component (bits 87-89: r 1, g 3, b 5, a 7; shadow targets gather
+  r with the compare) with automatic LOD and all four results. Lodq sets query_lod (bits 30-31 = 2) for x
+  clamped, y unclamped, with the sampler bias as LOD bias; z and w are 0. Texel offsets of sampled lookups are
+  4-bit fields per coordinate in a 16-bit register (bit 91), the half after the shadow reference
+  (agx_nir_lower_texture.c), so both form one register group.
 - Spilling: when the linear scan runs out of registers, the single registers live there with the farthest interval
   end get 4-byte stack slots; defs store after them (loads and texture results after their wait), uses load into
   new registers before them, and allocation runs again. Groups read as a whole stay in registers. The program starts
@@ -172,10 +180,11 @@ arrays, shadow and rect targets; FragCoord, FrontFace, Depth output, up to 8 ren
 blending, dual source, logic ops and colour masks per target; sampler LOD bias, custom border colours, points
 without a shader point size, up to 8 clip distances, 2 and 4 samples with sample mask, alpha to coverage and
 one, Txf/Txs of multisampled textures, unscaled blits and resolves, depth and stencil textures in the driver layout.
+Txd/Tg4/Lodq and texel offsets of sampled lookups.
 Integer division by reciprocal with two corrections; min/max with the IR's NaN rule by two `fcmpsel`;
 sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 
-Refused with an error: Txd, Tg4, Lodq, offsets of sampled lookups, buffer textures, memory,
+Refused with an error: buffer textures, memory,
 images, atomics, VoteAny, interpolation ops, per-sample inputs and sample shading, cull distances, clip distances as fragment
 inputs, layer and viewport outputs,
 geometry/tessellation/compute stages, logic ops on sRGB targets.
@@ -231,6 +240,10 @@ geometry/tessellation/compute stages, logic ops on sRGB targets.
   the slots (planes up to the highest enabled one are always selected here, as Mesa does).
 - Occlusion: whether the hardware adds to the slot or stores the pass count (the buffer is zeroed first, which is
   right for both), the slot size of 8 bytes, the counting mode values.
+- Texture ops: gradient order (Mesa's collect), query_lod results against GL's textureQueryLod (x for mipmap
+  filters none and nearest), gather texel order (GL's (i0,j1), (i1,j1), (i1,j0), (i0,j0) assumed), the offset
+  nibbles and their register after the reference, cube gradients done in the shader (Mesa notes that native cube
+  gradients did not work).
 - sRGB: the SRGBA8 tile format's conversions (the interpreter encodes and decodes as GL 4.6 eq. 8.17 and 17.1)
   and that the PBE sRGB bit does not encode again.
 - Multisampling: the `st_tile`/`ld_tile` sample mask field and its register form, `sample_mask` with register
