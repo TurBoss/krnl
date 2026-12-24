@@ -45,7 +45,8 @@ int usage(FILE* to) {
           "  -p, --publish [ADDRESS:]PORT:GUEST-PORT[/udp]\n"
           "      --vsock on|[ADDRESS:]PORT:GUEST-PORT\n"
           "DOS programs:\n"
-          "      --screen auto|window|none   auto has a window for graphics only\n",
+          "      --screen auto|window|none   auto has a window for graphics only\n"
+          "      --ems MIB                   expanded memory (8), 0: none\n",
           to);
     return to == stdout ? 0 : 2;
 }
@@ -56,6 +57,7 @@ constexpr option kOptions[] = {
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},   {"9p", required_argument, nullptr, 0},     {"net", required_argument, nullptr, 0},
     {"mac", required_argument, nullptr, 0},      {"publish", required_argument, nullptr, 'p'}, {"vsock", required_argument, nullptr, 0},  {"screen", required_argument, nullptr, 0},
     {"sound", required_argument, nullptr, 0},
+    {"ems", required_argument, nullptr, 0},
     {nullptr, 0, nullptr, 0},
 };
 
@@ -70,7 +72,7 @@ extern "C" int main(int argc, char** argv) {
     std::vector<ShareSpec> shares, shares_9p;
     std::vector<const char*> disks;
     bool window = true, window_text = false, jit = true, sound = true;
-    unsigned long mib = 128, cpus = 1;
+    unsigned long mib = 128, cpus = 1, ems = 8;
     constexpr unsigned long kMinMib = 2;
     const char *name = nullptr, *value = nullptr;
     for (int got; (got = next_option(argc, argv, kOptions, name, value)) != 0;) {
@@ -89,7 +91,7 @@ extern "C" int main(int argc, char** argv) {
         }
         else if (is("screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w';
         else if (is("sound") && (!strcmp(value, "auto") || !strcmp(value, "none"))) sound = value[0] == 'a';
-        else if ((is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) || (is("smp") && parse_number(name, value, 1, kMaxCpus, cpus))) continue;
+        else if ((is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) || (is("smp") && parse_number(name, value, 1, kMaxCpus, cpus)) || (is("ems") && parse_number(name, value, 0, Ems::kMostMib, ems))) continue;
         else return bad_option(name, value), 2;
     }
     if ((kernel == nullptr) == (optind == argc)) return usage(stderr);
@@ -107,6 +109,7 @@ extern "C" int main(int argc, char** argv) {
         Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
         machine.translate(jit);
         if (sound && Sb16::available()) machine.add_sound();
+        dos.set_ems(static_cast<uint32_t>(ems));
         console.open();
         if (!dos.start(machine, argv[optind], argc - optind - 1, argv + optind + 1)) return 1;
         const Machine::Stop stop = machine.run();

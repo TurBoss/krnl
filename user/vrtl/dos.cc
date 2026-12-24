@@ -20,6 +20,7 @@ using namespace hw;
 
 bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     install(machine);
+    _ems.install(_ems_mib);
     if (Dpmi::wanted(_vm.caps())) _dpmi.install(machine), _extended = false;
     _vm.put(linear(kFirstBlock, 0), Mcb{'M', kSystem, static_cast<uint16_t>(kProgramArea - kFirstBlock - 1u), {}, {}});
     _vm.put(linear(kProgramArea, 0), Mcb{'Z', 0, static_cast<uint16_t>(kMemoryTop - kProgramArea - 1u), {}, {}});
@@ -71,6 +72,9 @@ void Dos::dos(uint32_t vector) {
         fputs("\r\n", stderr);
         return end(255, 2);
     }
+    case Ems::kVector:
+        if (_ems.installed()) _ems.call(*_g);
+        return;
     case 0x20: return end(0, 0);
     case 0x21: return remember(), int21();
     case 0x23: return end(0, 1);

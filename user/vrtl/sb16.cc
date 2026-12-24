@@ -60,6 +60,7 @@ void Sb16::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
 // --- Mixer ---
 
 void Sb16::mixer_defaults() {
+    _mixer[kSbMixerOutput] = 0;
     constexpr uint8_t kLevel = 24u << 3;
     for (const uint8_t reg : {kSbMixerMasterLeft, kSbMixerVoiceLeft, kSbMixerFmLeft}) _mixer[reg] = _mixer[reg + 1] = kLevel;
     _mixer[kSbMixerMaster] = _mixer[kSbMixerVoice] = _mixer[kSbMixerFm] = 0xCC;
@@ -148,7 +149,9 @@ void Sb16::carry_out(uint64_t now) {
     static constexpr char kOwner[] = "COPYRIGHT (C) CREATIVE TECHNOLOGY LTD, 1992.";
     const uint32_t size = (_args[0] | static_cast<uint32_t>(_args[1]) << 8) + 1u;
     const auto play = [&](bool automatic, bool record, uint32_t units, uint32_t packed = 1) {
-        begin({.record = record, .automatic = automatic, .packed = packed}, units, _sample_rate);
+        // A Sound Blaster 16 has no such switch, but programs that set it send both sides.
+        const bool stereo = packed == 1 && (_mixer[kSbMixerOutput] & kSbProStereo);
+        begin({.record = record, .automatic = automatic, .stereo = stereo, .packed = packed}, units, stereo ? _sample_rate / 2u : _sample_rate);
     };
     if (_command >= kSbDma16 && _command < kSbPause8) {
         const uint32_t units = (_args[1] | static_cast<uint32_t>(_args[2]) << 8) + 1u;

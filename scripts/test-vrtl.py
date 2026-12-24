@@ -111,9 +111,10 @@ def test_dos(console, _peer):
         raise RuntimeError("The DOS test failed")
     if console.status() != 42:
         raise RuntimeError("Wrong exit code of the DOS test")
-    console.run("vrtl VIDTEST.COM")
-    if step := console.status():
-        raise RuntimeError(f"Step {step} of the video test failed")
+    for name in ("VIDTEST", "EMSTEST"):
+        console.run(f"vrtl {name}.COM")
+        if step := console.status():
+            raise RuntimeError(f"Step {step} of {name} failed")
     console.run("cd /")
 
 
@@ -351,7 +352,8 @@ def test(options, directory):
     (root / "dos").mkdir()
     for name, define in (("DOSTEST.EXE", []), ("child.com", ["-DCHILD"])):
         subprocess.run(["nasm", "-f", "bin", *define, "-o", root / "dos" / name, "tests/vrtl/dostest.asm"], check=True)
-    subprocess.run(["nasm", "-f", "bin", "-o", root / "dos/VIDTEST.COM", "tests/vrtl/vidtest.asm"], check=True)
+    for name in ("vidtest", "emstest"):
+        subprocess.run(["nasm", "-f", "bin", "-o", root / f"dos/{name.upper()}.COM", f"tests/vrtl/{name}.asm"], check=True)
     kernel = build / ("krnl.bzImage" if arch == "x86_64" else "krnl.elf")
     tests = [test_interface, test_dos]
     if protected:

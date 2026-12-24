@@ -22,14 +22,14 @@ using namespace hw;
 namespace {
 
 enum Device { kNoDevice, kCon, kNul };
-Device device(const std::string& name) {
+Device device(const std::string& name, bool ems) {
     size_t at = name.find_last_of("\\/:");
     std::string s = at == std::string::npos ? name : name.substr(at + 1);
     s = s.substr(0, s.find('.'));
     if (!strcasecmp(s.c_str(), "CON")) return kCon;
     for (const char* n : {"NUL", "AUX", "PRN", "COM1", "COM2", "LPT1", "LPT2", "LPT3"})
         if (!strcasecmp(s.c_str(), n)) return kNul;
-    return kNoDevice;
+    return ems && !strcasecmp(s.c_str(), Ems::kDevice) ? kNul : kNoDevice;
 }
 
 } // namespace
@@ -155,7 +155,7 @@ uint16_t Dos::close_handle(uint16_t handle) {
 
 uint16_t Dos::open_file(const std::string& name, uint8_t mode, int flags, uint16_t& handle) {
     File f{File::kHost, -1, 1, {}};
-    if (const Device d = device(name)) {
+    if (const Device d = device(name, _ems.installed())) {
         f.kind = d == kCon ? File::kConsole : File::kNull;
     } else {
         if (const uint16_t error = host_path(name, f.path, flags & O_CREAT)) return error;

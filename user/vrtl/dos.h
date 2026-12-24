@@ -6,6 +6,7 @@
 
 #include "hw/x86_regs.h"
 #include "dpmi.h"
+#include "ems.h"
 #include "machine.h"
 
 #include <string>
@@ -106,6 +107,7 @@ public:
     // Loads the first program; the registers are set for its entry.
     bool start(Machine& machine, const char* path, int argc, char** argv);
     int exit_code() const { return _exit_code; }
+    void set_ems(uint32_t mib) { _ems_mib = mib; } // before start()
 
     bool protected_mode() const override { return _dpmi.protected_mode(); }
     bool takes(uint32_t vector) const override { return _dpmi.takes(vector); }
@@ -184,6 +186,8 @@ private:
     void file_time();
 
     Dpmi _dpmi{_vm, *this};
+    Ems _ems{_vm};
+    uint32_t _ems_mib = 0;
     std::vector<File> _files;
     std::vector<Frame> _frames;
     std::vector<std::string> _searched; // directories, whose number a search keeps in the program's memory

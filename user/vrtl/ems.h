@@ -1,0 +1,75 @@
+// vrtl: expanded memory for DOS programs by the Lotus/Intel/Microsoft specification 4.0
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "vm.h"
+
+#include <string>
+#include <vector>
+
+namespace vrtl {
+
+class Ems {
+public:
+    static constexpr uint8_t kVector = 0x67;
+    static constexpr char kDevice[] = "EMMXXXX0"; // programs open this file, or look for it at the segment of the vector
+    static constexpr unsigned long kMostMib = 32;
+
+    explicit Ems(Vm& vm) : _vm(vm), _handles(1) { _map.fill(); }
+    void install(uint32_t mib); // 0: none
+    bool installed() const { return _total != 0; }
+    void call(abi::VmRegs& regs);
+
+private:
+    static constexpr uint32_t kPage = 16384, kWindows = 4, kNameBytes = 8;
+    static constexpr uint16_t kFrame = 0xD000, kNone = 0xFFFF;
+    enum Error : uint8_t {
+        kOk = 0, kBadHandle = 0x83, kBadFunction = 0x84, kNoHandles = 0x85, kSaved = 0x86, kTooMany = 0x87, kNotFree = 0x88, kNoPages = 0x89, kBadPage = 0x8A, kBadWindow = 0x8B,
+        kAlreadySaved = 0x8D, kNotSaved = 0x8E, kBadSubfunction = 0x8F, kNotThere = 0x91, kBeyond = 0x93, kNoName = 0xA0, kNameExists = 0xA1, kTooFar = 0xA2, kBadMap = 0xA3,
+    };
+    struct Map { // the page in each window of the frame
+        uint16_t pages[kWindows];
+        void fill() {
+            for (uint16_t& p : pages) p = kNone;
+        }
+    };
+    struct Handle {
+        bool used = false, saved = false;
+        std::vector<uint16_t> pages{};
+        Map map{};
+        char name[kNameBytes] = {};
+    };
+    struct [[gnu::packed]] Region {
+        uint8_t expanded;
+        uint16_t handle, offset, place; // a segment or page
+    };
+
+    uint8_t carry_out(abi::VmRegs& g);
+    uint8_t allocate(abi::VmRegs& g, bool none_too);
+    uint8_t resize(Handle& h, uint32_t pages);
+    uint8_t release(Handle& h);
+    uint8_t map_page(Handle& h, uint32_t window, uint16_t page);
+    uint8_t map_pages(abi::VmRegs& g, Handle& h);
+    uint8_t page_map(abi::VmRegs& g);
+    uint8_t partial_map(abi::VmRegs& g);
+    uint8_t names(abi::VmRegs& g);
+    uint8_t move(abi::VmRegs& g);
+    template <class F> uint8_t each(const Region& r, uint32_t bytes, F&& f); // calls f(memory, bytes) for its parts
+    bool set(const Map& map);
+    Handle* handle(uint64_t dx) {
+        const uint16_t n = static_cast<uint16_t>(dx);
+        return n < _handles.size() && _handles[n].used ? &_handles[n] : nullptr;
+    }
+    static uint32_t window_at(uint16_t segment) { return static_cast<uint32_t>(segment - kFrame) * 16u % kPage ? kWindows : static_cast<uint32_t>(segment - kFrame) * 16u / kPage; }
+
+    Vm& _vm;
+    Vm::Memory _memory; // once a program allocates some
+    uint32_t _total = 0;
+    std::vector<uint16_t> _free;
+    std::vector<Handle> _handles; // the first one belongs to the system
+    Map _map{};
+};
+
+} // namespace vrtl

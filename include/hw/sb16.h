@@ -56,6 +56,7 @@ inline constexpr uint8_t kSbFormatSigned = 0x10, kSbFormatStereo = 0x20;
 enum SbMixer : uint8_t {
     kSbMixerReset = 0x00,
     kSbMixerVoice = 0x04,  // both sides in 4 bits each
+    kSbMixerOutput = 0x0E, // of the Sound Blaster Pro, with kSbProStereo
     kSbMixerMaster = 0x22,
     kSbMixerFm = 0x26,
     kSbMixerMasterLeft = 0x30, // the right side follows; 5 bits from bit 3 on, 2 dB each
@@ -65,6 +66,7 @@ enum SbMixer : uint8_t {
     kSbMixerDma = 0x81,        // a bit for each channel
     kSbMixerIrqStatus = 0x82,  // bit 0: 8-bit, 1: 16-bit, 2: MPU-401
 };
+inline constexpr uint8_t kSbProStereo = 0x02;
 inline constexpr uint8_t kSbIrq8 = 1, kSbIrq16 = 2;
 inline constexpr uint8_t kSbIrqs[] = {2, 5, 7, 10};
 
