@@ -2025,7 +2025,7 @@ GLenum px_error(GLenum format, GLenum type);
 size_t px_bytes(GLenum format, GLenum type);
 void px_unpack(GLenum format, GLenum type, const void* src, float rgba[4]);
 // clamp: colours to [0, 1] for floating-point types too
-void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image = false, bool clamp = true);
+void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image = false, bool clamp = true, bool snorm = false);
 bool px_plain(); // no pixel transfer operation changes colours
 // Depth and stencil of one texel; double holds 24-bit unorm and float depth exactly
 struct DsTexel {
@@ -2116,7 +2116,7 @@ inline GLint ds_depth_bits(abi::PipeFmt f) {
 DsTexel ds_load(abi::PipeFmt f, const uint32_t* p);
 void ds_store(abi::PipeFmt f, uint32_t* p, const DsTexel& t);
 // GL_DEPTH_STENCIL pixels with the depth and index transfer operations
-void px_pack_ds(GLenum type, const DsTexel& t, void* dst);
+void px_pack_ds(GLenum type, const DsTexel& t, void* dst, bool tex_image = false); // tex_image: no pixel transfer
 DsTexel px_unpack_ds(GLenum type, const void* src);
 uint32_t px_unpack_stencil(GLenum type, const void* src); // GL_STENCIL_INDEX pixel with the index transfer operations
 GLenum base_internal_format(GLint internalformat);

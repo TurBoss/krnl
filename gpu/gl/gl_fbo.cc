@@ -1169,11 +1169,11 @@ static void pack_tex_texel(GLenum base, abi::PipeFmt fmt, const uint32_t* p, GLe
     else if (base == GL_RGB) v[3] = 1.0f;
     else if (base == GL_RED) v[1] = v[2] = 0.0f, v[3] = 1.0f;
     else if (base == GL_RG) v[2] = 0.0f, v[3] = 1.0f;
-    px_pack(format, type, v, o, true, !fmt_is_float(fmt) && !fmt_is_snorm(fmt));
+    px_pack(format, type, v, o, true, !fmt_is_float(fmt) && !fmt_is_snorm(fmt), fmt_is_snorm(fmt));
 }
 
 static void pack_ds_texel(const DsTexel& t, GLenum format, GLenum type, uint8_t* o) {
-    if (format == GL_DEPTH_STENCIL) return px_pack_ds(type, t, o);
+    if (format == GL_DEPTH_STENCIL) return px_pack_ds(type, t, o, true);
     const float v[4] = {format == GL_STENCIL_INDEX ? static_cast<float>(t.s) : static_cast<float>(t.z), 0.0f, 0.0f, 1.0f};
     px_pack(format, type, v, o, true);
 }
@@ -1197,7 +1197,7 @@ void glint::read_comp_slice(const GlCompImage& im, uint32_t x, uint32_t y, uint3
             }
             const uint32_t t = px[size_t{r} * w + c];
             const float v[4] = {comp_snorm(t >> 16), base == GL_RG ? comp_snorm(t >> 8) : 0.0f, 0.0f, 1.0f};
-            if (sgn) px_pack(format, type, v, o, true, false);
+            if (sgn) px_pack(format, type, v, o, true, false, true);
             else pack_tex_texel(base, kColorFmt, &t, format, type, o);
         }
     px.release();

@@ -50,6 +50,52 @@ void test_conf_alpha_test_fixed() {
     CHECK(take_err() == GL_NO_ERROR);
 }
 
+// Framebuffer object with one colour renderbuffer of ifmt (and a stencil one), 8x8; 0 when incomplete
+static GLuint conf_fbo(GLenum ifmt, GLuint (&rb)[2], bool stencil = false) {
+    GLuint fbo = 0;
+    glGenFramebuffers(1, &fbo), glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    rb[0] = new_rb(ifmt, 8, 8), rb[1] = stencil ? new_rb(GL_DEPTH24_STENCIL8, 8, 8) : 0u;
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[0]);
+    if (stencil) glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+    glViewport(0, 0, 8, 8);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) return fbo;
+    glBindFramebuffer(GL_FRAMEBUFFER, 0), glDeleteFramebuffers(1, &fbo), glDeleteRenderbuffers(2, rb);
+    return 0;
+}
+static void conf_fbo_done(GLuint fbo, GLuint (&rb)[2]) {
+    glBindFramebuffer(GL_FRAMEBUFFER, 0), glDeleteFramebuffers(1, &fbo), glDeleteRenderbuffers(rb[1] ? 2 : 1, rb);
+    glViewport(0, 0, kW, kH);
+}
+
+// GL 4.6 section 18.2.8 and compatibility 18.2.7: floating-point buffers clamp to [0, 1] for signed integer types too,
+// luminance is R + G + B before the clamp; stencil indices into signed types mask with 2^(n-1) - 1 (table 18.3)
+void test_conf_read_pixels() {
+    GLuint rb[2];
+    if (const GLuint fbo = conf_fbo(GL_RGBA32F, rb)) {
+        glClearColor(-0.5f, 0.8f, 0.0f, 1.0f), glClear(GL_COLOR_BUFFER_BIT);
+        int8_t b[4] = {};
+        glReadPixels(1, 1, 1, 1, GL_RGBA, GL_BYTE, b);
+        CONF_CHECK(b[0] == 0 && b[1] == 102 && b[3] == 127, "float buffer as GL_BYTE: %d %d %d %d", b[0], b[1], b[2], b[3]);
+        glClampColor(GL_CLAMP_READ_COLOR, GL_TRUE);
+        float l = -1.0f;
+        glReadPixels(1, 1, 1, 1, GL_LUMINANCE, GL_FLOAT, &l);
+        CONF_CHECK(feq(l, 0.3f), "luminance of a float buffer, clamped: %g", l);
+        glClampColor(GL_CLAMP_READ_COLOR, GL_FIXED_ONLY);
+        glClearColor(0, 0, 0, 0);
+        conf_fbo_done(fbo, rb);
+    }
+    if (const GLuint fbo = conf_fbo(GL_RGBA8, rb, true)) {
+        glClearStencil(200), glClear(GL_STENCIL_BUFFER_BIT), glClearStencil(0);
+        int8_t s8 = 0;
+        int16_t s16 = 0;
+        glReadPixels(1, 1, 1, 1, GL_STENCIL_INDEX, GL_BYTE, &s8);
+        glReadPixels(1, 1, 1, 1, GL_STENCIL_INDEX, GL_SHORT, &s16);
+        CONF_CHECK(s8 == 72 && s16 == 200, "stencil 200 as GL_BYTE %d, GL_SHORT %d", s8, s16);
+        conf_fbo_done(fbo, rb);
+    }
+    CHECK(take_err() == GL_NO_ERROR);
+}
+
 // 1x1 RGBA8 texture of the given texel, bound to GL_TEXTURE_2D
 static GLuint conf_texel(const uint8_t (&texel)[4]) {
     GLuint t = 0;
@@ -69,7 +115,22 @@ void test_conf_intensity_format() {
     glBindTexture(GL_TEXTURE_2D, 0), glDeleteTextures(1, &t);
 }
 
+// GL 2.1 section 6.1.4: GetTexImage applies no pixel transfer
+void test_conf_get_tex_image() {
+    const uint8_t texel[4] = {100, 150, 200, 250};
+    const GLuint t = conf_texel(texel);
+    glPixelTransferf(GL_RED_SCALE, 0.5f), glPixelTransferf(GL_GREEN_BIAS, 0.25f);
+    uint8_t got[4] = {};
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    glPixelTransferf(GL_RED_SCALE, 1.0f), glPixelTransferf(GL_GREEN_BIAS, 0.0f);
+    CONF_CHECK(!memcmp(got, texel, 4), "GetTexImage with pixel transfer: %u %u %u %u", got[0], got[1], got[2], got[3]);
+    glBindTexture(GL_TEXTURE_2D, 0), glDeleteTextures(1, &t);
+    CHECK(take_err() == GL_NO_ERROR);
+}
+
 void test_conformance() {
     test_conf_alpha_test_fixed();
     test_conf_intensity_format();
+    test_conf_read_pixels();
+    test_conf_get_tex_image();
 }

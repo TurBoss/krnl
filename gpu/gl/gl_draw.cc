@@ -813,7 +813,7 @@ void glint::read_pixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum 
                     else if (base == GL_ALPHA) v[0] = v[1] = v[2] = 0.0f;
                     else if (base == GL_RG) v[2] = 0.0f;
                 }
-                px_pack(format, type, v, drow + c * bpp, false, clamp);
+                px_pack(format, type, v, drow + c * bpp, false, clamp, fmt_is_snorm(zf));
             }
         }
     }

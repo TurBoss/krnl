@@ -117,10 +117,13 @@ void store_component(GLenum type, uint8_t* p, uint32_t i, float c) {
 
 // Stencil index to a type: integer types keep the low bits, float the value.
 void store_index(GLenum type, uint8_t* p, uint32_t s) {
-    switch (type) {
-    case GL_UNSIGNED_BYTE: case GL_BYTE:   p[0] = static_cast<uint8_t>(s); break;
-    case GL_UNSIGNED_SHORT: case GL_SHORT: store(p, static_cast<uint16_t>(s)); break;
-    case GL_UNSIGNED_INT: case GL_INT:     store(p, s); break;
+    switch (type) { // signed types mask with 2^(n-1) - 1 (GL 4.6 table 18.3)
+    case GL_UNSIGNED_BYTE:  p[0] = static_cast<uint8_t>(s); break;
+    case GL_BYTE:           p[0] = static_cast<uint8_t>(s & 0x7fu); break;
+    case GL_UNSIGNED_SHORT: store(p, static_cast<uint16_t>(s)); break;
+    case GL_SHORT:          store(p, static_cast<uint16_t>(s & 0x7fffu)); break;
+    case GL_UNSIGNED_INT:   store(p, s); break;
+    case GL_INT:            store(p, s & 0x7fffffffu); break;
     case GL_FLOAT:                         store(p, static_cast<float>(s)); break;
     case GL_HALF_FLOAT:                    store(p, gpu::sw::f2h(static_cast<float>(s))); break;
     default: break;
@@ -308,9 +311,9 @@ void ds_store(abi::PipeFmt f, uint32_t* p, const DsTexel& t) {
     p[1] = t.s;
 }
 
-void px_pack_ds(GLenum type, const DsTexel& t, void* dst) {
-    const double z = depth_transfer(t.z);
-    const uint32_t s = stencil_transfer(t.s) & 0xffu;
+void px_pack_ds(GLenum type, const DsTexel& t, void* dst, bool tex_image) {
+    const double z = tex_image ? (t.z > 0.0 ? (t.z < 1.0 ? t.z : 1.0) : 0.0) : depth_transfer(t.z);
+    const uint32_t s = (tex_image ? t.s : stencil_transfer(t.s)) & 0xffu;
     uint32_t w[2] = {to_d24(z) << 8 | s, 0u};
     if (ds_bytes(type) == 8u) ds_store(abi::PipeFmt::kZ32FloatS8X24Uint, w, {z, s});
     __builtin_memcpy(dst, w, ds_bytes(type));
@@ -329,29 +332,32 @@ DsTexel px_unpack_ds(GLenum type, const void* src) {
 uint32_t px_unpack_stencil(GLenum type, const void* src) { return stencil_transfer(static_cast<int32_t>(px_index(type, src))) & 0xffu; }
 
 // Packs one framebuffer pixel (section 4.3.2): RGBA colour, depth in v[0], or the stencil index in v[0].
-// Texture images (glGetTexImage) take luminance from R alone (table 6.1).
-void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image, bool clamp) {
+// Texture images (glGetTexImage) take luminance from R alone (table 6.1) and no pixel transfer (section 6.1.4).
+void px_pack(GLenum format, GLenum type, const float v[4], void* dst, bool tex_image, bool clamp, bool snorm) {
     auto* p = static_cast<uint8_t*>(dst);
     const GlContext& g = ctx();
     if (format == GL_STENCIL_INDEX) {
-        store_index(type, p, stencil_transfer(static_cast<int64_t>(v[0])));
+        const int64_t s = static_cast<int64_t>(v[0]);
+        store_index(type, p, tex_image ? static_cast<uint32_t>(s) : stencil_transfer(s));
         if (g.pack_swap) swap_elems(p, type_bytes(type), type_bytes(type));
         return;
     }
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     uint32_t n = 1;
     if (format == GL_DEPTH_COMPONENT) {
-        c[0] = clamp01(v[0] * g.depth_scale + g.depth_bias);
+        c[0] = clamp01(tex_image ? v[0] : v[0] * g.depth_scale + g.depth_bias);
     } else {
-        float x[4];
+        float x[4], y[4];
         const bool all = !clamp && (type == GL_FLOAT || type == GL_HALF_FLOAT || type == GL_UNSIGNED_INT_10F_11F_11F_REV ||
                                     type == GL_UNSIGNED_INT_5_9_9_9_REV);
-        const float lo = !clamp && (type == GL_BYTE || type == GL_SHORT || type == GL_INT) ? -1.0f : 0.0f;
-        auto lim = [all, lo](float f) { return all ? f : f < lo ? lo : f > 1.0f ? 1.0f : f; };
-        for (int i = 0; i < 4; ++i) x[i] = lim(v[i] * g.px_scale[i] + g.px_bias[i]);
-        if (g.map_color)
-            for (uint32_t i = 0; i < 4; ++i) x[i] = lim(pixel_map_color(GL_PIXEL_MAP_R_TO_R + i, x[i]));
-        const float l = tex_image ? x[0] : lim(x[0] + x[1] + x[2]); // ReadPixels sums RGB
+        // [-1, 1] only from signed normalized buffers without clamping (GL 4.6 section 18.2.8), NaN as the lower bound
+        const float lo = !clamp && snorm && (type == GL_BYTE || type == GL_SHORT || type == GL_INT) ? -1.0f : 0.0f;
+        auto lim = [all, lo](float f) { return all ? f : !(f >= lo) ? lo : f > 1.0f ? 1.0f : f; };
+        for (int i = 0; i < 4; ++i) y[i] = tex_image ? v[i] : v[i] * g.px_scale[i] + g.px_bias[i];
+        if (g.map_color && !tex_image)
+            for (uint32_t i = 0; i < 4; ++i) y[i] = pixel_map_color(GL_PIXEL_MAP_R_TO_R + i, lim(y[i]));
+        for (int i = 0; i < 4; ++i) x[i] = lim(y[i]);
+        const float l = tex_image ? x[0] : lim(y[0] + y[1] + y[2]); // ReadPixels sums RGB, then clamps (GL 2.1 section 4.3.2)
         switch (format) {
         case GL_RED:   c[0] = x[0]; break;
         case GL_GREEN: c[0] = x[1]; break;
