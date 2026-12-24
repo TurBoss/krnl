@@ -560,7 +560,7 @@ bool draw(FbDev* self, pipe::State& st, const pipe::Draw& dr) {
     if (pl.v->key.pt_xy && (!plan(d, st, dr.prim, pl, why, skip, true) || skip)) return skip || pipe_decline(d->base, why);
     if (!vs->cpu && !(vs->cpu = ip::create(*st.vs_ir))) return pipe_decline(d->base, "draw: out of memory");
     fallback::Params fp;
-    fp.mem = mem_cpu, fp.cbuf = cbuf_cpu;
+    fp.mem = mem_cpu, fp.cbuf = cbuf_cpu, fp.subpixels = kSubpixels;
     fp.zres = (st.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : 2.0f / 16777216.0f); // two steps of the depth buffer, as the sw pipe
     fp.clamps_depth = true; // the fragment program to the depth range with depth clamp, else [0, 1] (UNVERIFIED, emulator)
     fallback::Output& o = g.fallback;
