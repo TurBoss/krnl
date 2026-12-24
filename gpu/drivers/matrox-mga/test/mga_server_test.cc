@@ -469,6 +469,34 @@ void test_ddc_g400() {
     check(fb::edid_read_all(ddc.ad, raw) && raw.size() == 128 && !memcmp(raw.data(), g_disp.ddc.edid.data(), 128), "G400: EDID through DDC (%zu bytes)", raw.size());
 }
 
+// The cursor of the MGA-1064 DAC as the display shows it: dark, light and transparent pixels in rows of three, pixel 0
+// and 63 of each line included
+void test_g_cursor() {
+    for (const fb::MgaChipset chipset : {fb::MgaChipset::kG200, fb::MgaChipset::kG400, fb::MgaChipset::kG100}) {
+        const char* what = chipset == fb::MgaChipset::kG200 ? "G200 cursor" : chipset == fb::MgaChipset::kG400 ? "G400 cursor" : "G100 cursor";
+        g_where = what;
+        g_disp = emu::Display{};
+        g_disp.card.vram.assign(8u << 20, 0);
+        g_disp.error = [](const std::string& s) { check(false, "display: %s (%s)", s.c_str(), g_where.c_str()); };
+        fb::MgaDev& m = fb::g_mga;
+        m = fb::MgaDev{};
+        m.mmio = 0x1000, m.chipset = chipset;
+        m.base.pixels = reinterpret_cast<volatile uint32_t*>(g_disp.card.vram.data()), m.base.vram_bytes = g_disp.card.vram.size();
+        std::vector<uint32_t> img(64 * 64);
+        for (uint32_t i = 0; i < 64 * 64; ++i) img[i] = i % 3 == 0 ? 0xff101010u : i % 3 == 1 ? 0xffe0e0e0u : 0x00ffffffu;
+        check(fb::mga::mga_hw_cursor_set(&m.base, img.data(), 3, 5) && fb::mga::mga_hw_cursor_move(&m.base, 100, 50, true), "%s: set", what);
+        check(g_disp.cursor_x() == 97 && g_disp.cursor_y() == 45, "%s: at %d,%d", what, g_disp.cursor_x(), g_disp.cursor_y());
+        uint32_t wrong = 0, first = ~0u;
+        for (uint32_t i = 0; i < 64 * 64; ++i) {
+            const int c = g_disp.g_cursor(static_cast<int>(i % 64), static_cast<int>(i / 64));
+            const bool ok = i % 3 == 2 ? c == -1 : c >= 0 && g_disp.g_cursor_col(c) == (i % 3 == 0 ? 0x000000u : 0xffffffu);
+            if (!ok && !wrong++) first = i;
+        }
+        check(!wrong, "%s: %u pixels wrong, first at %u,%u", what, wrong, first % 64, first / 64);
+        check(fb::mga::mga_hw_cursor_move(&m.base, 0, 0, false) && g_disp.g_cursor(0, 0) == -1, "%s: hidden", what);
+    }
+}
+
 // The G100: the G200 DAC, pixel PLL and DDC in front of the Storm drawing engine without a plane mask
 void test_g100() {
     for (const uint16_t dev : {abi::kPciDevMatroxG100_PCI, abi::kPciDevMatroxG100}) {
@@ -740,6 +768,7 @@ int main() {
     test_ddc_g400();
     test_g200_ref();
     test_g100();
+    test_g_cursor();
     test_pll_linux();
     test_pll_dmt();
     test_pll_sweep();

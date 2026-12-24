@@ -825,9 +825,25 @@ struct Display {
         case 0x3c01: pal[pal_at++ % 768] = v; break;
         case 0x3c02: palmask = v; break;
         case 0x3c0a: dac_write(dac_i, v); break;
+        case 0x3c0c: case 0x3c0d: case 0x3c0e: case 0x3c0f: cur_pos[off - 0x3c0c] = v; break;
         default: bytes[off & 0x3fff] = v; break;
         }
     }
+    // Cursor of the MGA-1064 DAC at x, y of its 64x64 map (G200 manual XCURADDH, XCURCTRL): planes 0 and 1 in two
+    // 64-bit slices per line, pixel 0 in bit 63. -1 transparent, -2 complement, else the colour of XCURCOL0-2.
+    int g_cursor(int x, int y) const {
+        const uint32_t base = uint32_t{dac[0x04]} << 10 | (dac[0x05] & 0x3fu) << 18, line = base + static_cast<uint32_t>(y) * 16;
+        if (line + 16 > card.vram.size()) return -3;
+        auto bit = [&](uint32_t slice) { return card.vram[line + slice * 8 + (63 - x) / 8] >> ((63 - x) & 7) & 1; };
+        const int code = bit(1) << 1 | bit(0);
+        switch (dac[0x06] & 7) {
+        case 1: return code ? code - 1 : -1;                       // three-colour
+        case 2: return code == 2 ? -1 : code == 3 ? -2 : code;      // XGA
+        case 3: return code < 2 ? -1 : code - 2;                    // X-Windows
+        default: return -1;
+        }
+    }
+    uint32_t g_cursor_col(int c) const { return uint32_t{dac[0x08 + 4 * c]} << 16 | uint32_t{dac[0x09 + 4 * c]} << 8 | dac[0x0a + 4 * c]; }
     uint32_t r32(uint32_t off) {
         if (off == 0x1e14) return card.read(off) | ((++status_reads >> 2 & 1) << 3); // vsyncsts toggles
         if (off == 0x1e24) return rev;

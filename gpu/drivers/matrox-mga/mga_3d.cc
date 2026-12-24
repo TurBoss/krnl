@@ -1154,8 +1154,9 @@ bool mga_hw_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, u
     const uint32_t cur_off = static_cast<uint32_t>((m->base.vram_bytes - 4096u) & ~0xFFFu);
     uint8_t enc[1024];
     abi::cursor::encode_2bpp_planes_msb(argb64x64, enc);
+    // planes 0 and 1 of a line in two 64-bit slices, pixel 0 in bit 63 (G200 manual XCURADDH): bytes reversed per slice
     auto* dst = reinterpret_cast<volatile uint8_t*>(m->base.pixels) + cur_off;
-    for (size_t i = 0; i < sizeof(enc); ++i) dst[i] = enc[i];
+    for (size_t i = 0; i < sizeof(enc); ++i) dst[i ^ 7u] = enc[i];
     mga_mb();
 
     // Program MGA1064 cursor VRAM address & 3-color palette
@@ -1183,7 +1184,7 @@ bool mga_hw_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible) {
     w8(m->mmio, kMgaCurPosXH, static_cast<uint8_t>((px >> 8) & 0x0F));
     w8(m->mmio, kMgaCurPosYL, static_cast<uint8_t>(py & 0xFF));
     w8(m->mmio, kMgaCurPosYH, static_cast<uint8_t>((py >> 8) & 0x0F));
-    w_dac(m->mmio, kDacXCurCtrl, visible ? 0x03u : 0x00u);
+    w_dac(m->mmio, kDacXCurCtrl, visible ? 0x02u : 0x00u); // XGA: 00 colour 0, 01 colour 1, 10 transparent
     return true;
 }
 
