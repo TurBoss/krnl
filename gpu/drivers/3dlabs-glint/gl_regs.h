@@ -26,6 +26,9 @@ constexpr uint32_t kMxStride = 0x10000, kMaxMx = 2;
 constexpr uint32_t kLbMemoryCtl = 0x1000, kLbMemoryEdo = 0x1008, kFbMemoryCtl = 0x1800, kFbModeSel = 0x1808,
                    kDFifoDis = 0x0868; // Delta FIFO control, written on every board as the X driver does
 constexpr uint32_t kLbTwoBanks = 1u << 0, kLbEdoEnabled = 1u << 0, kLbEdoBankShift = 1, kLbEdoBankMask = 7u << 1;
+// LBMemoryCtl strapping of a 500TX (HRM 3.2.1): visible region of 1 MiB << n (7: none), width (3-6: 32 to 48 bits,
+// 7: other), 32-bit bypass steps
+constexpr uint32_t kLbVisibleShift = 24, kLbWidthShift = 27, kLbPacking32 = 1u << 30, kLbWidth32 = 3, kLbWidthOther = 7;
 // Video timing generator of each MX (X driver TXInit, GMX 2000 values)
 constexpr uint32_t kVtgHLimit = 0x3000, kVtgHSyncStart = 0x3008, kVtgHSyncEnd = 0x3010, kVtgHBlankEnd = 0x3018,
                    kVtgVLimit = 0x3020, kVtgVSyncStart = 0x3028, kVtgVSyncEnd = 0x3030, kVtgVBlankEnd = 0x3038,

@@ -162,11 +162,31 @@ void claim_irq(GlDev* d) {
     glint::w32(d->mmio, kGDelayTimer, kDelayTimer);
 }
 
-// Local buffer of MX n from its EDO bank setup (Linux glint_probe_lb)
+// Local buffer of MX n from its EDO bank setup (Linux glint_probe_lb); a 500TX or 300SX from its strapped visible
+// region in pixels of 64 or 32 bit bypass steps
 uint64_t lb_bytes(const GlDev* d, uint32_t n) {
+    if (!gamma(d)) {
+        const uint32_t ctl = mx_rd(d, n, kLbMemoryCtl), vis = ctl >> kLbVisibleShift & 7;
+        if (vis == 7) return 0;
+        return (uint64_t{1} << 20 << vis) * (ctl & kLbPacking32 ? 2 : 1);
+    }
     const uint32_t ctl = mx_rd(d, n, kLbMemoryCtl), edo = mx_rd(d, n, kLbMemoryEdo), bank = (edo & kLbEdoBankMask) >> kLbEdoBankShift;
     if (!(edo & kLbEdoEnabled) || !bank) return 0;
     return (uint64_t{256} << 10 << (bank - 1)) * (ctl & kLbTwoBanks ? 2 : 1);
+}
+
+// The local buffer all rasterizers have, and whether it is wide enough for 24-bit depth with stencil
+void lb_probe(GlDev* d) {
+    d->lb_bytes = lb_bytes(d, 0);
+    for (uint32_t n = 1; n < d->nmx; ++n) {
+        const uint64_t l = lb_bytes(d, n);
+        d->lb_bytes = l < d->lb_bytes ? l : d->lb_bytes;
+    }
+    d->lb_bytes &= ~uint64_t{4095};
+    if (!gamma(d)) {
+        const uint32_t width = mx_rd(d, 0, kLbMemoryCtl) >> kLbWidthShift & 7;
+        d->lb_z24 = width >= kLbWidth32 && width != kLbWidthOther;
+    }
 }
 
 void gl_hw_flush(FbDev* self) { (void)glint::ring_kick(dev_of(self)->ring); }
@@ -366,12 +386,7 @@ FbDev* probe_3dlabs_glint_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         all = all < ap ? all : ap;
         d.fb_bytes = all < bar_bytes ? all : bar_bytes;
     }
-    d.lb_bytes = lb_bytes(&d, 0);
-    for (uint32_t n = 1; n < d.nmx; ++n) {
-        const uint64_t l = lb_bytes(&d, n);
-        d.lb_bytes = l < d.lb_bytes ? l : d.lb_bytes;
-    }
-    d.lb_bytes &= ~uint64_t{4095};
+    lb_probe(&d);
     d.vram = reinterpret_cast<volatile uint8_t*>(mem);
     if (is_300sx(&d)) d.sx_cpp = sx_cpp_of(mx_rd(&d, 0, kFbModeSel));
     usr::KlogLine log(ring);
@@ -397,7 +412,7 @@ FbDev* probe_3dlabs_glint_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     emit_reset(&d);
     gl_init_2d(b);
-    if (gamma(&d)) gl_init_pipe(b);
+    gl_init_pipe(b);
 
     d.dac = dac_probe(&d);
     if (d.dac != Dac::kNone) b.depths = kDepth8 | kDepth15 | kDepth16 | kDepth32, b.hw_set_mode = gl_hw_set_mode;

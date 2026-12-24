@@ -1,11 +1,12 @@
-// 3Dlabs GLINT Gamma + MX: fixed-function triangles through the Gamma's Delta unit, depth, stencil and textures in
-// the local buffer of the MX, clears. Register use from Mesa gamma_state.c / gamma_tex*.c and the Linux glint
-// packets; nothing of it was tried on hardware.
+// 3Dlabs GLINT: fixed-function triangles through the Gamma's Delta unit, a GLINT Delta or the host's setup (500TX
+// PRM appendix F), depth, stencil and the MX's textures in the local buffer, clears. Register use from Mesa
+// gamma_state.c / gamma_tex*.c and the Linux glint packets; nothing of it was tried on hardware.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/fixed.h"
 #include "core/shader/fmath.h"
+#include "drivers/3dlabs-common/setup.h"
 #include "drivers/3dlabs-common/tex_env.h"
 #include "drivers/3dlabs-glint/gl_internal.h"
 #include "drivers/common/tnl.h"
@@ -32,7 +33,7 @@ constexpr float kDeltaCoord = 32767.0f;
 template <typename E> constexpr uint32_t bit(E e) { return 1u << static_cast<uint32_t>(e); }
 uint32_t dim(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1u; }
 
-bool depth_fmt(PipeFmt f) { return f == PipeFmt::kZ16Unorm || f == PipeFmt::kZ24UnormS8Uint; }
+bool depth_fmt(const GlDev* d, PipeFmt f) { return f == PipeFmt::kZ16Unorm || (f == PipeFmt::kZ24UnormS8Uint && d->lb_z24); }
 // The MX draws 32-bit colour with alpha (AlphaBlendMode ColorFmt 8888). Texels keep that word order with ColorOrder
 // RGB as on the Permedia; Mesa gamma swapped R and B, never tried
 
@@ -101,11 +102,26 @@ bool gl_tex_write(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t 
 // The engine alone reaches the local buffer: no texel or depth reads by the CPU
 bool gl_tex_read(FbDev*, const pipe::Texture&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*) { return false; }
 
+bool lb_fill(GlDev* d, const Target& t, PipeFmt fmt, const pipe::Rect& r, bool z, uint32_t depth, uint32_t smask, uint32_t sval);
+
+// Zeros in n LB pixels from addr by depth and stencil fills of rows (no TextureData without the MX's texture unit)
+bool lb_zero(GlDev* d, uint32_t addr, uint32_t n) {
+    constexpr uint32_t kRow = 1024, kRows = 1024;
+    const PipeFmt fmt = d->lb_z24 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm;
+    while (n) {
+        const uint32_t rows = n / kRow < kRows ? n / kRow : kRows, w = rows ? kRow : n;
+        const Target t{addr, kRow, 4, w, rows ? rows : 1};
+        if (!lb_fill(d, t, fmt, pipe::Rect{0, 0, w, t.h}, true, 0, d->lb_z24 ? 255u : 0u, 0)) return false;
+        addr += w * t.h, n -= w * t.h;
+    }
+    return true;
+}
+
 bool gl_high_write(FbDev* self, uint64_t off, const void* src, uint32_t bytes) {
     GlDev* d = dev_of(self);
     uint32_t addr;
     if (src || bytes % kLbPixelBytes || !lb_addr(d, off, addr) || off + bytes > self->high_end) return false;
-    if (!lb_stream(d, addr, nullptr, bytes / kLbPixelBytes)) return false;
+    if (!(tex_hw(d) ? lb_stream(d, addr, nullptr, bytes / kLbPixelBytes) : lb_zero(d, addr, bytes / kLbPixelBytes))) return false;
     (void)ring_kick(d->ring);
     return true;
 }
@@ -115,7 +131,7 @@ bool gl_high_read(FbDev*, uint64_t, void*, uint32_t) { return false; }
 uint64_t gl_zs_size(FbDev* self, PipeFmt f, uint32_t w, uint32_t h, uint32_t) {
     const GlDev* d = dev_of(self);
     const uint32_t p = eng_pitch(d, w);
-    if (!depth_fmt(f) || !p || !self->high_end) return 0;
+    if (!depth_fmt(d, f) || !p || !self->high_end) return 0;
     return uint64_t{p} * rows_of(d, h) * kLbPixelBytes;
 }
 
@@ -323,7 +339,7 @@ bool prepare_uncached(GlDev* d, const pipe::State& st, const tnl::Batch& b, Draw
     const bool zuse = zs.valid() && (st.ds.depth_test || st.ds.stencil);
     if (o.color && !color_fmt(cs.fmt)) return pipe_decline(*dev, "draw: colour format", static_cast<uint32_t>(cs.fmt));
     if (o.color && !color_target(d, cs, o.fb)) return pipe_decline(*dev, "draw: colour buffer layout", cs.width);
-    if (zuse && !depth_fmt(zs.fmt)) return pipe_decline(*dev, "draw: depth format", static_cast<uint32_t>(zs.fmt));
+    if (zuse && !depth_fmt(d, zs.fmt)) return pipe_decline(*dev, "draw: depth format", static_cast<uint32_t>(zs.fmt));
     if (zuse && !depth_target(d, zs, o.lb)) return pipe_decline(*dev, "draw: depth buffer outside the local buffer", zs.width);
     if (!o.color && !zs.valid()) return pipe_decline(*dev, "draw: no target");
     failed = false;
@@ -341,7 +357,7 @@ bool prepare_uncached(GlDev* d, const pipe::State& st, const tnl::Batch& b, Draw
     const pipe::Stencil& sf = st.ds.front;
     const bool swrite = stencil && sf.writemask &&
                         (sf.fail != PipeStencilOp::kKeep || sf.zfail != PipeStencilOp::kKeep || sf.zpass != PipeStencilOp::kKeep);
-    o.depth = dtest;
+    o.depth = dtest, o.zmax = z24 ? 16777215.0 : 65535.0;
     o.depth_mode = dtest ? kDepthEnable | (dwrite ? kDepthWrite : 0u) | static_cast<uint32_t>(st.ds.depth_func) << kDepthFuncShift : 0u;
     if (zuse) {
         uint32_t pp = 0;
@@ -380,6 +396,10 @@ bool prepare_uncached(GlDev* d, const pipe::State& st, const tnl::Batch& b, Draw
     // one texture unit
     for (uint32_t n = tnl::tex_units(st); n; n &= n - 1) {
         const auto u = static_cast<uint32_t>(__builtin_ctz(n));
+        if (!tex_hw(d)) {
+            note(dev, "textures on this rasterizer");
+            break;
+        }
         if (o.tex) {
             note(dev, "more textures than units");
             break;
@@ -395,7 +415,7 @@ bool prepare_uncached(GlDev* d, const pipe::State& st, const tnl::Batch& b, Draw
     // fog, Delta unit and render command
     o.fog = ff.fog != abi::PipeFog::kOff;
     o.fog_color = pack_constant(ff.fog_color) & 0xffffffu;
-    o.delta = kDeltaTargetMx | (z24 ? kDeltaDepth24 : kDeltaDepth16) | (o.depth ? kDeltaDepth : 0u) | kDeltaSmooth |
+    o.delta = (is_300sx(d) ? 0u : kDeltaTargetMx) | (z24 ? kDeltaDepth24 : kDeltaDepth16) | (o.depth ? kDeltaDepth : 0u) | kDeltaSmooth |
               kDeltaSubPixel | kDeltaDiamondExit | kDeltaClamp | (o.tex ? kDeltaTexture : 0u) | (o.fog ? kDeltaFog : 0u);
     o.render = kRenderTrapezoid | kRenderSubPixel | (o.tex ? kRenderTexture : 0u) | (o.fog ? kRenderFog : 0u);
     if (b.fill && (st.rs.flags & abi::kPipeRsPolyStipple)) note(dev, "polygon stipple");
@@ -421,8 +441,8 @@ void emit_state(GlDev* d, const Draw& o) {
     if (!room(d, kStateWords)) return;
     const pipe::Rect& c = o.clip;
     reg(d, kWaitForCompletion, 0);
-    reg(d, kRasterizerMode, dual(d) ? kRmMultiGlint : 0u);
-    reg(d, kPixelSize, 0);
+    reg(d, kRasterizerMode, (dual(d) ? kRmMultiGlint : 0u) | (host_setup(d) ? kRmBiasNearlyHalf : 0u));
+    if (!is_300sx(d)) reg(d, kPixelSize, 0);
     reg(d, kScreenSize, o.fb.h << 16 | o.fb.w);
     reg(d, kScissorMinXY, c.y << 16 | c.x), reg(d, kScissorMaxXY, (c.y + c.h) << 16 | (c.x + c.w));
     reg(d, kScissorMode, kScissorUser | kScissorScreen);
@@ -438,11 +458,16 @@ void emit_state(GlDev* d, const Draw& o) {
     reg(d, kAreaStippleMode, 0), reg(d, kAntialiasMode, 0), reg(d, kRouterMode, 0);
     const TexUnit& t = o.t;
     reg(d, kTextureAddressMode, o.tex ? t.tam : 0u), reg(d, kTextureReadMode, o.tex ? t.trm : 0u);
-    reg(d, kTextureColorMode, o.tex ? t.tcm : 0u), reg(d, kTextureFormat, kTexFormatRgba);
+    reg(d, kTextureColorMode, o.tex ? t.tcm : 0u);
+    if (!tex_hw(d)) {
+        if (!host_setup(d)) reg(d, kDeltaMode, o.delta);
+        return;
+    }
+    reg(d, kTextureFormat, kTexFormatRgba);
     reg(d, kTextureFilterMode, o.tex ? kTfmEnable : 0u), reg(d, kBorderColor, 0), reg(d, kTextureEnvColor, t.env_color);
     reg(d, kTextureCacheControl, kTccEnable | kTccInvalidate);
     for (uint32_t l = 0; l < kTxBaseAddrs; ++l) reg(d, kTxBaseAddr0 + l, t.addr[l < kMaxLevels ? l : kMaxLevels - 1]);
-    reg(d, kDeltaMode, o.delta);
+    if (!host_setup(d)) reg(d, kDeltaMode, o.delta);
 }
 
 // R, G, B, A, F, X, Y, Z, then S, T, Q of the unit
@@ -462,7 +487,20 @@ uint32_t vertex_words(const Draw& o, const tnl::Batch& b, uint32_t i, uint32_t* 
     return n;
 }
 
-constexpr uint32_t kTriWords = kDeltaTriWords;
+constexpr uint32_t kTriWords = kDeltaTriWords > 2 * kSetupMaxRegs ? kDeltaTriWords : 2 * kSetupMaxRegs;
+
+// The rasterizer's registers of a triangle from the Delta's vertex words
+void host_triangle(GlDev* d, const Draw& o, const uint32_t (*w)[kDeltaMaxWords]) {
+    SetupVtx v[3];
+    for (uint32_t k = 0; k < 3; ++k) {
+        auto f = [&](uint32_t i) { return fm::from_bits(w[k][i]); };
+        v[k] = SetupVtx{f(5), f(6), f(7), {f(0), f(1), f(2), f(3)}, f(4)};
+    }
+    TriSetup s;
+    if (!setup_triangle(v, o.zmax, s)) return;
+    const uint32_t what = kSetupColor | (o.depth ? kSetupDepth : 0u) | (o.fog ? kSetupFog : 0u);
+    setup_regs(s, what, o.render, [d](uint32_t tag, uint32_t x) { reg(d, tag, x); });
+}
 
 void triangle(GlDev* d, const Draw& o, const tnl::Batch& b, uint32_t i, bool sum) {
     // the secondary colour added at the vertices: exact unless a sum saturates there
@@ -478,7 +516,8 @@ void triangle(GlDev* d, const Draw& o, const tnl::Batch& b, uint32_t i, bool sum
     if (!room(d, kTriWords)) return;
     uint32_t w[3][kDeltaMaxWords], n[3];
     for (uint32_t k = 0; k < 3; ++k) n[k] = vertex_words(o, b, i + k, w[k], sum);
-    delta_triangle(d->ring, d->stores, w, n, o.render);
+    if (host_setup(d)) host_triangle(d, o, w);
+    else delta_triangle(d->ring, d->stores, w, n, o.render);
     ++d->tris;
 }
 
@@ -546,11 +585,12 @@ bool gl_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, const p
     return true;
 }
 
-void gl_caps(FbDev*, abi::PipeCaps& c) {
+void gl_caps(FbDev* self, abi::PipeCaps& c) {
+    const bool tex = tex_hw(dev_of(self));
     c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed), c.features = abi::kPipeFeatHw;
-    c.max_tex_size = kMaxTex, c.max_fs_units = 1, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
+    c.max_tex_size = tex ? kMaxTex : 0, c.max_fs_units = tex ? 1 : 0, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
     c.max_point_size = c.max_line_width = fm::bits(64.0f);
-    c.env_ops = bit(PipeEnvOp::kReplace) | bit(PipeEnvOp::kModulate) | bit(PipeEnvOp::kInterpolate);
+    c.env_ops = tex ? bit(PipeEnvOp::kReplace) | bit(PipeEnvOp::kModulate) | bit(PipeEnvOp::kInterpolate) : 0u;
     using F = PipeBlendFactor;
     c.blend_src = bit(F::kZero) | bit(F::kOne) | bit(F::kDstColor) | bit(F::kOneMinusDstColor) | bit(F::kSrcAlpha) |
                   bit(F::kOneMinusSrcAlpha) | bit(F::kDstAlpha) | bit(F::kOneMinusDstAlpha) | bit(F::kSrcAlphaSaturate);
@@ -558,16 +598,17 @@ void gl_caps(FbDev*, abi::PipeCaps& c) {
                   bit(F::kOneMinusSrcAlpha) | bit(F::kDstAlpha) | bit(F::kOneMinusDstAlpha);
     c.blend_eqs = bit(PipeBlendEq::kAdd);
     c.stencil_ops = 0xffu & ~(bit(PipeStencilOp::kIncrWrap) | bit(PipeStencilOp::kDecrWrap));
-    c.tex_wraps = bit(PipeWrap::kRepeat) | bit(PipeWrap::kMirroredRepeat) | bit(PipeWrap::kClampToEdge);
+    c.tex_wraps = tex ? bit(PipeWrap::kRepeat) | bit(PipeWrap::kMirroredRepeat) | bit(PipeWrap::kClampToEdge) : 0u;
     c.fixed_flags = abi::kPipeFixedLogicOp | abi::kPipeFixedColorMask;
     c.target_align = 4;
 }
 
-uint32_t gl_fmt_caps(FbDev*, PipeFmt f) {
+uint32_t gl_fmt_caps(FbDev* self, PipeFmt f) {
+    const GlDev* d = dev_of(self);
     uint32_t c = pipe::fmt_is_vertex(f) ? abi::kFmtCapVertex : 0u; // the CPU reads vertices
-    if (tex_fmt(f)) c |= abi::kFmtCapFilter;
+    if (tex_hw(d) && tex_fmt(f)) c |= abi::kFmtCapFilter;
     if (color_fmt(f)) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
-    return depth_fmt(f) ? c | abi::kFmtCapRender : c;
+    return depth_fmt(d, f) ? c | abi::kFmtCapRender : c;
 }
 
 } // namespace
@@ -579,11 +620,11 @@ void gl_init_pipe(FbDev& b) {
         b.high_start = b.vram_bytes, b.high_end = b.vram_bytes + d->lb_bytes;
         b.high_write = gl_high_write, b.high_read = gl_high_read, b.zs_high = true;
     }
-    b.hw_3d_accel = true, b.hw_stencil = d->lb_bytes != 0, b.hw_depth24 = d->lb_bytes != 0;
-    // Delta unit x, y: 16.16 fixed point
+    b.hw_3d_accel = true, b.hw_stencil = b.hw_depth24 = d->lb_bytes && d->lb_z24;
+    // Delta unit and rasterizer x, y: 16.16 fixed point
     b.tnl_coord_min = -kDeltaCoord, b.tnl_coord_max = kDeltaCoord;
-    b.pipe_caps = gl_caps, b.pipe_fmt_caps = gl_fmt_caps;
-    b.pipe_tex_size = gl_tex_size, b.pipe_tex_write = gl_tex_write, b.pipe_tex_read = gl_tex_read, b.pipe_zs_size = gl_zs_size;
+    b.pipe_caps = gl_caps, b.pipe_fmt_caps = gl_fmt_caps, b.pipe_zs_size = gl_zs_size;
+    if (tex_hw(d)) b.pipe_tex_size = gl_tex_size, b.pipe_tex_write = gl_tex_write, b.pipe_tex_read = gl_tex_read;
     b.pipe_clear = gl_clear, b.draw_tris = gl_draw_tris, b.pipe_blit = gl_blit;
     b.color_layout = gl_color_layout, b.color_show = gl_color_show, b.color_cpu_begin = gl_color_cpu_begin;
     b.color_cpu_end = gl_color_cpu_end, b.color_2d = gl_color_2d;

@@ -51,6 +51,7 @@ struct TexUnit {
 struct Draw {
     Target fb, lb;
     bool color = false, depth = false, fog = false, tex = false;
+    double zmax = 65535; // depth buffer units of 1.0
     pipe::Rect clip;
     uint32_t delta = 0, render = 0, fog_color = 0, fb_read = 0, fb_write = 0, fb_mask = ~0u, dither = 0, blend = 0,
              logic = 0, lb_read = 0, lb_write = 0, lb_format = 0, window = 0, depth_mode = 0, stencil_mode = 0,
@@ -75,6 +76,7 @@ struct GlDev {
     uint32_t bdf = 0, irq = 0, nmx = 0;
     uint32_t mx_bar2[kMaxMx] = {}; // bus addresses of the MX frame buffer apertures
     uint64_t fb_bytes = 0, lb_bytes = 0; // all frame buffer memory, local buffer of one MX
+    bool lb_z24 = true;                  // the local buffer holds 24-bit depth with 8-bit stencil
     glint::Ring ring;
     uintptr_t dma_va = 0;
     uint32_t* page_table = nullptr;
@@ -99,6 +101,10 @@ inline const GlDev* dev_of(const FbDev* f) { return reinterpret_cast<const GlDev
 inline bool dual(const GlDev* d) { return d->nmx == 2; }
 inline bool gamma(const GlDev* d) { return d->front == Front::kGamma; }
 inline bool is_300sx(const GlDev* d) { return d->raster == Raster::k300sx; }
+// Textures of the MX (TxBaseAddr); the 500TX's TextureBaseAddress is not implemented, the 300SX has no texture
+// addressing (500TX PRM appendix E)
+inline bool tex_hw(const GlDev* d) { return d->raster == Raster::kMx; }
+inline bool host_setup(const GlDev* d) { return d->front == Front::kNone; }
 // Largest rasterizer coordinate: the X driver keeps the 300SX within 2047 rows (sx_accel.c:252)
 inline uint32_t max_coord(const GlDev* d) { return is_300sx(d) ? 2047u : kMxMaxCoord; }
 inline bool ibm526(const GlDev* d) { return d->dac == Dac::kRgb526 || d->dac == Dac::kRgb526db; }

@@ -1,7 +1,7 @@
 // Host test of the GLINT driver: the logical command DMA it sends to a model of the Gamma with one or two MX gives the
 // picture the software pipe draws from the same state and triangles; mode setting and the RGB640 against the
 // registers, fills and copies in the interleaved aperture of two MX; the Delta with a 500TX or 300SX and both alone
-// through the input FIFO: modes and 2D
+// through the input FIFO: modes, 2D and 3D, the host's triangle setup against the Delta's
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -88,34 +88,108 @@ constexpr Board kBoards[] = {
     {GL::Front::kNone, GL::Raster::k300sx, "300SX"},
 };
 
+// Hashes of what the card holds at each finish of the rig, for drawing the same scenes on two boards
+std::vector<uint64_t> g_frames;
+bool g_record = false;
+uint64_t card_hash() {
+    uint64_t h = 1469598103934665603ull, w;
+    for (size_t i = 0; i + 8 <= g_emu.vram.size(); i += 8) memcpy(&w, &g_emu.vram[i], 8), h = (h ^ w) * 1099511628211ull;
+    for (const uint64_t p : g_emu.mx[0].lb) h = (h ^ p) * 1099511628211ull;
+    return h;
+}
+
+// GLINT_DBG=<scene>,x,y: the model prints what it draws at that pixel of the scene
+void debug_pixel() {
+    if (const char* e = getenv("GLINT_DBG")) { // scene,x,y
+        static std::string scene;
+        static int dx, dy;
+        char buf[64];
+        if (sscanf(e, "%63[^,],%d,%d", buf, &dx, &dy) == 3) scene = std::string("scene ") + buf;
+        g_emu.dbg = [](int x, int y) { return x == dx && y == dy && g_where.size() >= scene.size() && g_where.compare(g_where.size() - scene.size(), scene.size(), scene) == 0; };
+    }
+}
+
 void open_board(const Board& bd, GL::Dac dac = GL::Dac::kRgb640) {
     g_emu = emu::Card{};
     g_emu.open(1, kVram, kLb, bd.front, bd.raster);
     g_emu.set_dac(dac);
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
+    debug_pixel();
     GL::GlDev& d = g_gl;
     d = GL::GlDev{};
     d.front = bd.front, d.raster = bd.raster;
     d.nmx = 1, d.mmio = 0x1000, d.vram = g_emu.vram.data(), d.fb_bytes = kVram;
     if (bd.raster == GL::Raster::k300sx) d.sx_cpp = fb::sx_cpp_of(g_emu.mx[0].ctl[GL::kFbModeSel / 4]);
-    GL::setup_fifo(&d);
+    GL::setup_fifo(&d), GL::lb_probe(&d);
+    check(d.lb_bytes == kLb && d.lb_z24, "%s: local buffer of %lu bytes", bd.name, static_cast<unsigned long>(d.lb_bytes));
     d.ring.on_reset = [](fb::glint::Ring&, bool, uint64_t hung) { check(false, "%s: engine reset after batch %u", g_where.c_str(), static_cast<uint32_t>(hung)); };
     d.dac = GL::dac_probe(&d);
     check(d.dac == dac, "%s: %s found as %s", bd.name, GL::dac_name(dac), GL::dac_name(d.dac));
     fb::FbDev& b = d.base;
     b.name = "3dlabs-glint", b.hw_present = b.hw_2d_accel = true;
     b.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), b.vram_bytes = kVram;
-    b.width = kW, b.height = kH, b.pitch = kW * 4;
+    b.width = kW, b.height = kH, b.pitch = kW * 4, b.mode_missing = on_missing;
     b.depths = fb::kDepth8 | fb::kDepth15 | fb::kDepth16 | fb::kDepth32, b.hw_set_mode = GL::gl_hw_set_mode;
     (void)b.set_depth(32);
     b.hw_flush = GL::gl_hw_flush, b.hw_wait_idle = GL::gl_wait_idle;
-    GL::emit_reset(&d), GL::gl_init_2d(b);
-    g_rig.name = bd.name, g_rig.dev = &b, g_rig.vram = &g_emu.vram;
+    GL::emit_reset(&d), GL::gl_init_2d(b), GL::gl_init_pipe(b);
+    check(b.high_start == kVram && b.high_end == kVram + kLb && b.zs_high && b.high_write && !b.pipe_tex_size, "%s: local buffer, no textures", bd.name);
+    b.pipe_tex_read = model_tex_read; // depth through the model
+    g_rig.name = bd.name, g_rig.dev = &b, g_rig.vram = &g_emu.vram, g_rig.units = 0;
+    g_rig.stipple4 = false, g_rig.any_level = false, g_rig.level_note = "", g_rig.lod_bias = false, g_rig.lod_clamps = false;
+    g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm}, g_rig.depth_for = nullptr, g_rig.tiled_color = true, g_rig.persp_mip = false;
+    g_rig.depth_at = kVram, g_rig.tex_at = kVram + (1u << 20), g_rig.second_at = 12u << 20, g_rig.second_depth_at = kVram + kLb / 2;
+    g_rig.scene = [](P::State&, P::Fixed& f) { f.frag_flags &= ~abi::kPipeFragColorSum; };
+    // edges of 16.16 and the X correction from the stored edge: along an edge a parameter is off by the edge's
+    // rounding times its gradient, which on slivers moves depth by many steps and decides depth tests otherwise
+    g_rig.edge_band = 1;
+    g_rig.caps = {}, b.pipe_caps(dev(), g_rig.caps);
     g_rig.open = [&bd] { open_board(bd); };
     g_rig.finish = [] {
         GL::gl_wait_idle(dev());
         check(!g_gl.ring.lost && g_emu.mx[0].out.empty(), "%s: engine not idle", g_where.c_str());
+        if (g_record) g_frames.push_back(card_hash());
     };
+    g_rig.counts = [] {
+        char s[160];
+        auto n = [](uint64_t v) { return static_cast<unsigned long>(v); };
+        snprintf(s, sizeof(s), "%lu triangles, %lu words, %lu fills, %lu copies, %lu depth fills", n(g_emu.triangles), n(g_emu.words),
+                 n(g_emu.fills), n(g_emu.copies), n(g_emu.lb_fills));
+        return std::string(s);
+    };
+}
+
+// Textures on a 500TX or 300SX: the closest picture without them, drawn in software where exact ones are wanted
+void test_board_notes(const Board& bd) {
+    open_board(bd);
+    P::Texture tex;
+    tex.fmt = PipeFmt::kB8G8R8A8Unorm, tex.target = PipeTexTarget::k2D, tex.width = tex.height = 32, tex.depth = tex.levels = 1;
+    tex.pitch = 32 * 4, tex.mem = {kTexAt, 32 * 32 * 4};
+    for (uint32_t i = 0; i < 32 * 32 * 4; ++i) g_emu.vram[kTexAt + i] = static_cast<uint8_t>(i * 7);
+    auto drawn = [] {
+        static uint64_t last = 0, n = 0;
+        if (g_emu.triangles != last) last = g_emu.triangles, ++n;
+        return n;
+    };
+    expect_note("textures on this rasterizer", &tex, drawn, [](P::State&, P::Fixed&) {});
+}
+
+// The same scenes behind a Delta and with the host's setup: the same pixels and local buffer at every step
+void test_boards_3d(uint32_t rounds) {
+    for (uint32_t i = 0; i < 2; ++i) {
+        const Board &delta = kBoards[i], &alone = kBoards[i + 2];
+        std::vector<uint64_t> frames[2];
+        for (uint32_t k = 0; k < 2; ++k) {
+            g_seed = 0x3d1ab5 + i, g_frames.clear(), g_record = true;
+            g_rig.open = [&bd = k ? alone : delta] { open_board(bd); };
+            test_pictures(rounds);
+            g_record = false, frames[k] = g_frames;
+        }
+        size_t at = 0;
+        while (at < frames[0].size() && at < frames[1].size() && frames[0][at] == frames[1][at]) ++at;
+        check(!frames[0].empty() && frames[0] == frames[1], "%s and %s: %zu and %zu pictures, the same up to %zu", delta.name, alone.name,
+              frames[0].size(), frames[1].size(), at);
+    }
 }
 
 void open_card(uint32_t nmx) {
@@ -124,13 +198,7 @@ void open_card(uint32_t nmx) {
     std::fill(g_vram.begin(), g_vram.end(), 0), std::fill(g_bus.begin(), g_bus.end(), 0);
     g_emu.bus = g_bus.data(), g_emu.bus_pa = kBusPa, g_emu.bus_bytes = g_bus.size();
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
-    if (const char* e = getenv("GLINT_DBG")) { // scene,x,y
-        static std::string scene;
-        static int dx, dy;
-        char buf[64];
-        if (sscanf(e, "%63[^,],%d,%d", buf, &dx, &dy) == 3) scene = std::string("scene ") + buf;
-        g_emu.dbg = [](int x, int y) { return x == dx && y == dy && g_where.size() >= scene.size() && g_where.compare(g_where.size() - scene.size(), scene.size(), scene) == 0; };
-    }
+    debug_pixel();
     GL::GlDev& d = g_gl;
     d = GL::GlDev{};
     d.nmx = nmx, d.mmio = 0x1000, d.vram = g_emu.vram.data(), d.fb_bytes = kVram, d.lb_bytes = kLb, d.dac = GL::Dac::kRgb640;
@@ -158,6 +226,7 @@ void open_card(uint32_t nmx) {
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv;
     g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm}, g_rig.depth_for = nullptr, g_rig.tiled_color = true;
     g_rig.persp_mip = false; // how the MX derives the level of detail under perspective is not known
+    g_rig.edge_band = 0;
     g_rig.depth_at = kVram, g_rig.tex_at = kVram + (1u << 20), g_rig.second_at = 12u << 20;
     g_rig.second_depth_at = kVram + kLb / 2; // depth lives in the local buffer only
     g_rig.scene = [](P::State&, P::Fixed& f) {
@@ -503,6 +572,8 @@ int main(int argc, char** argv) {
         test_2d(rounds / 2 + 1); // the rig opens the board
         test_screen_2d(rounds, std::string(bd.name) + ", 16 bits", [&bd] { open_board(bd); }, 800, 600, 2);
     }
+    for (const Board& bd : kBoards) test_board_notes(bd);
+    test_boards_3d(rounds);
     printf("GLINT TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

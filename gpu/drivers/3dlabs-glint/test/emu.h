@@ -1,7 +1,7 @@
 // Model of the 3Dlabs GLINT Gamma with one or two GLINT MX, the GLINT Delta with one rasterizer and the 500TX or 300SX
 // alone for the host test: logical command DMA through the page table or the input FIFO, the broadcast to the MX and
-// their Sync tags, the interleaved frame buffer aperture, fills, copies, local buffer downloads and Delta triangles
-// with depth, stencil and textures in the local buffer. What it rejects follows the X driver, Mesa gamma and Linux
+// their Sync tags, the interleaved frame buffer aperture, fills, copies, local buffer downloads, Delta triangles
+// with depth, stencil and textures in the local buffer, and Gouraud trapezoids of the rasterizer's DDA. What it rejects follows the X driver, Mesa gamma and Linux
 // glint; none of it was measured on a card.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "drivers/3dlabs-common/setup.h"
 #include "drivers/3dlabs-common/test/glint_model.h"
 
 namespace emu {
@@ -29,6 +30,8 @@ struct Card {
         std::vector<uint32_t> ctl = std::vector<uint32_t>(0x8000 / 4);
         std::deque<uint32_t> out;
         std::vector<uint64_t> lb; // local buffer pixels
+        glint::TrapDda dda;       // of the last Render, for ContinueNewSub
+        bool dda_live = false;
     };
     uint32_t nmx = 1, bmask = 1;
     R::Front front = R::Front::kGamma;
@@ -61,6 +64,8 @@ struct Card {
     void open(uint32_t n, size_t fb, size_t lb_bytes, R::Front f = R::Front::kGamma, R::Raster r = R::Raster::kMx) {
         nmx = n, bmask = (1u << n) - 1, front = f, raster = r;
         if (r == R::Raster::k300sx) mx[0].ctl[R::kFbModeSel / 4] = R::kSxFbModeSel32; // as a BIOS left it
+        if (r != R::Raster::kMx) // strapped: the local buffer as visible region, 32 bits wide
+            mx[0].ctl[R::kLbMemoryCtl / 4] = static_cast<uint32_t>(__builtin_ctzll(lb_bytes >> 20)) << R::kLbVisibleShift | R::kLbWidth32 << R::kLbWidthShift;
         vram.assign(fb + lb_bytes, 0), fb_bytes = fb;
         for (uint32_t k = 0; k < n; ++k) mx[k].lb.assign(lb_bytes / R::kLbPixelBytes, 0);
         set_dac(R::Dac::kRgb640);
@@ -135,7 +140,7 @@ struct Card {
     void write(uint32_t off, uint32_t v) {
         const uint32_t n = off >> 16, o = off & 0xffff;
         if (n >= nmx || (n && !(gctl[R::kGCsrAperture / 4] & R::kCsrSecondary))) return fail("write of MX %u at %x", n, o);
-        if (o >= G::kTagBase) return exec((o - G::kTagBase) / 8 & 0x7ff, v);
+        if (o >= G::kTagBase) return ++words, exec((o - G::kTagBase) / 8 & 0x7ff, v);
         if (front != R::Front::kGamma && o < 0x1000) {
             if (o == G::kDmaCount || o == G::kDmaAddress) return fail("DMA register %x: commands go through the input FIFO", o);
             if (o >= 0x800 && front == R::Front::kNone && o != R::kDFifoDis) return fail("write of Delta register %x without a Delta", o);
@@ -190,13 +195,12 @@ struct Card {
 
     // The Gamma takes BroadcastMask, its interrupt and the Delta unit, the rest goes to the MX of the mask
     // Tags of the MX's texture unit and scanline interleave that the X driver never writes to a 500TX or 300SX, and
-    // the 300SX's missing PixelSize and pattern RAM (sx_accel.c SXInitializeEngine)
+    // the 500TX's PixelSize, pattern RAM and texture download the 300SX lacks (500TX PRM appendix E)
     bool has_tag(uint32_t t) const {
         if (raster == R::Raster::kMx) return true;
-        if (t == R::kScanlineOwnership || t == R::kChromaTestMode || t == R::kLbWindowOffset || t == G::kTextureDownloadOffset ||
-            (t >= R::kTxBaseAddr0 && t < R::kTxBaseAddr0 + R::kTxBaseAddrs))
+        if (t == R::kScanlineOwnership || t == R::kChromaTestMode || t == R::kLbWindowOffset || (t >= R::kTxBaseAddr0 && t < R::kTxBaseAddr0 + R::kTxBaseAddrs))
             return false;
-        return raster != R::Raster::k300sx || (t != R::kPixelSize && t != R::kPatternRamMode);
+        return raster != R::Raster::k300sx || (t != R::kPixelSize && t != R::kPatternRamMode && t != G::kTextureDownloadOffset);
     }
     void exec(uint32_t t, uint32_t v) {
         const bool gamma_tag = t == R::kBroadcastMask || t == R::kCommandInterrupt || (t >= R::kPointMode && t <= R::kMaterialMode);
@@ -215,7 +219,7 @@ struct Card {
         }
         if (t >= G::kV0Float && t <= G::kDrawTriangle) {
             gtag[t] = v;
-            if (t == G::kDrawTriangle && front != R::Front::kGamma) return fail("Delta triangles are not modelled");
+            if (t == G::kDrawTriangle && front == R::Front::kDelta) return delta_triangle(v);
             if (t == G::kDrawTriangle)
                 for (uint32_t k = 0; k < nmx; ++k)
                     if (bmask >> k & 1) triangle(k, v);
@@ -234,6 +238,10 @@ struct Card {
             if (m.tag[G::kFilterMode] & 0x800) m.out.push_back(v);
             break;
         case G::kRender: render(k, v); break;
+        case G::kContinueNewSub:
+            if (!m.dda_live) return fail("ContinueNewSub without a trapezoid before");
+            m.dda.new_sub([&m](uint32_t g) { return m.tag[g]; }), dda_run(k, v);
+            break;
         case G::kTextureData: {
             const uint32_t at = m.tag[G::kLbWindowBase] + m.tag[G::kTextureDownloadOffset]++;
             if (at >= m.lb.size()) return fail("texture download to local buffer pixel %x", at);
@@ -310,6 +318,8 @@ struct Card {
         Mx& m = mx[k];
         auto& t = m.tag;
         if ((cmd & (3u << 6)) != G::kRenderTrapezoid) return fail("render %x: only trapezoids", cmd);
+        m.dda_live = false;
+        if ((t[G::kColorDdaMode] & 3) == 3) return dda_render(k, cmd);
         if (cmd & (G::kRenderSubPixel | G::kRenderTexture | G::kRenderFog)) return fail("render %x without the Delta unit", cmd);
         if (!!(t[G::kRasterizerMode] & R::kRmMultiGlint) != (nmx == 2)) return fail("RasterizerMode %x with %u MX", t[G::kRasterizerMode], nmx);
         if (t[G::kdXDom] || t[G::kdXSub] || (t[G::kdY] != 1u << 16 && t[G::kdY] != 0xffffu << 16)) return fail("trapezoid slopes %x %x", t[G::kdXDom], t[G::kdY]);
@@ -564,6 +574,72 @@ struct Card {
         const uint32_t mask = t[G::kFbHardwareWriteMask] & t[G::kFbSoftwareWriteMask];
         if (dbg && dbg(x, y)) fprintf(stderr, "DBG old %08x new %08x mask %08x\n", old, px, mask);
         store(at, (old & ~mask) | (px & mask), 4), ++pixels;
+    }
+
+    // Gouraud trapezoids of the rasterizer's DDA (500TX PRM 5.3): from the host's setup or the Delta's
+    bool from_delta = false; // the Delta sends the Render
+    void dda_render(uint32_t k, uint32_t cmd) {
+        Mx& m = mx[k];
+        auto& t = m.tag;
+        if (!(cmd & G::kRenderSubPixel) || (cmd & (G::kRenderTexture | G::kRenderFastFill | R::kRenderSpan))) return fail("Gouraud render %x", cmd);
+        if (!!(cmd & G::kRenderFog) != !!(t[G::kFogMode] & 1)) return fail("render %x with FogMode %x", cmd, t[G::kFogMode]);
+        if (!!(t[G::kRasterizerMode] & R::kRmMultiGlint) != (nmx == 2)) return fail("RasterizerMode %x with %u MX", t[G::kRasterizerMode], nmx);
+        if (raster != R::Raster::k300sx && t[R::kPixelSize] != 0) return fail("triangles at pixel size %u", t[R::kPixelSize]);
+        if (raster == R::Raster::k300sx && cpp(k) != 4) return fail("triangles on a 300SX at %u bytes per pixel", cpp(k));
+        if ((t[G::kDitherMode] & 0x3e) || !(t[G::kDitherMode] & R::kDitherRgb)) return fail("DitherMode %x", t[G::kDitherMode]);
+        if (t[G::kTextureAddressMode] & 1) return fail("texture addresses without a texture render");
+        const uint32_t rm = t[G::kRasterizerMode] >> 4 & 3, bias = (rm == 1 ? 0x8000u : rm == 2 ? 0x7fffu : 0u) + (from_delta ? fb::glint::kSetupBias : 0u);
+        if (k == 0) ++triangles;
+        m.dda.load([&t](uint32_t g) { return t[g]; }, bias), m.dda_live = true;
+        dda_run(k, t[G::kCount]);
+    }
+    void dda_run(uint32_t k, uint32_t count) {
+        auto& t = mx[k].tag;
+        const bool fog = t[G::kFogMode] & 1;
+        const double zmax = (t[G::kLbReadFormat] & 3) == R::kLbfDepth24 ? 16777215.0 : 65535.0;
+        const uint32_t sm = t[G::kScissorMode], ss = t[G::kScreenSize];
+        int x0 = 0, y0 = 0, x1 = static_cast<int>(R::kMxMaxCoord) + 1, y1 = x1;
+        if (sm & G::kScissorScreen) x1 = std::min<int>(x1, ss & 0xffff), y1 = std::min<int>(y1, ss >> 16);
+        if (sm & G::kScissorUser) {
+            x0 = std::max<int>(x0, t[G::kScissorMinXY] & 0xffff), y0 = std::max<int>(y0, t[G::kScissorMinXY] >> 16);
+            x1 = std::min<int>(x1, t[G::kScissorMaxXY] & 0xffff), y1 = std::min<int>(y1, t[G::kScissorMaxXY] >> 16);
+        }
+        // the integer parts of colour and depth, fog as a fraction
+        mx[k].dda.run(count, [&](int x, int y, const int64_t* v) {
+            if (x < x0 || x >= x1 || y < y0 || y >= y1 || !owns(k, y)) return;
+            glint::Vtx p{};
+            for (int i = 0; i < 4; ++i) p.c[i] = static_cast<double>(v[i] >> 15) / 255;
+            p.z = static_cast<double>(v[4] >> 16) / zmax, p.f = static_cast<double>(v[5]) / (1 << 22);
+            if (dbg && dbg(x, y))
+                fprintf(stderr, "DBG %d,%d DDA z %lld r %lld g %lld b %lld a %lld f %lld\n", x, y, static_cast<long long>(v[4] >> 16), static_cast<long long>(v[0] >> 15),
+                        static_cast<long long>(v[1] >> 15), static_cast<long long>(v[2] >> 15), static_cast<long long>(v[3] >> 15), static_cast<long long>(v[5]));
+            fragment(k, x, y, p, 0, Unit{}, false, fog);
+        });
+    }
+    // The GLINT Delta: DeltaMode bits as the Gamma's (Gamma PRM 11), the rasterizer's registers of setup.h, nearly a
+    // half added to the start coordinates as behind the Gamma (RasterizerMode 0); how the Delta does it is not documented
+    void delta_triangle(uint32_t cmd) {
+        const uint32_t dm = gtag[G::kDeltaMode];
+        if (!!(dm & R::kDeltaTargetMx) != (raster != R::Raster::k300sx)) return fail("DeltaMode %x: target chip", dm);
+        if (!(dm & G::kDeltaSubPixel) || !(dm & G::kDeltaSmooth) || (dm & G::kDeltaTexture) || (dm & (3u << 14)) || (dm & (1u << 12)) || (dm >> 16))
+            return fail("DeltaMode %x", dm);
+        if (!!(cmd & G::kRenderFog) != !!(dm & G::kDeltaFog) || (cmd & G::kRenderTexture)) return fail("Render %x and DeltaMode %x", cmd, dm);
+        auto& t = mx[0].tag;
+        if ((t[G::kDepthMode] & 1) && ((dm >> 2 & 3) == 2) != ((t[G::kLbReadFormat] & 3) == R::kLbfDepth24)) return fail("Delta depth %x for local buffer format %x", dm, t[G::kLbReadFormat]);
+        if (t[G::kRasterizerMode] & (3u << 4)) return fail("RasterizerMode %x biased behind the Delta", t[G::kRasterizerMode]);
+        fb::glint::SetupVtx v[3];
+        auto f = [this](uint32_t g) { float x; memcpy(&x, &gtag[g], 4); return x; };
+        for (uint32_t i = 0; i < 3; ++i) {
+            const uint32_t s = G::kV0Float + i * 16 + G::kVsR;
+            v[i] = fb::glint::SetupVtx{f(s + 5), f(s + 6), f(s + 7), {f(s), f(s + 1), f(s + 2), f(s + 3)}, f(s + 4)};
+            if (!(std::fabs(v[i].x) <= 32767 && std::fabs(v[i].y) <= 32767)) return fail("vertex outside the Delta coordinate range");
+        }
+        fb::glint::TriSetup st;
+        if (!fb::glint::setup_triangle(v, (dm >> 2 & 3) == 2 ? 16777215.0 : 65535.0, st)) return;
+        const uint32_t what = fb::glint::kSetupColor | (dm & G::kDeltaDepth ? fb::glint::kSetupDepth : 0u) | (dm & G::kDeltaFog ? fb::glint::kSetupFog : 0u);
+        from_delta = true;
+        fb::glint::setup_regs(st, what, cmd, [this](uint32_t g, uint32_t x) { exec(g, x); });
+        from_delta = false;
     }
 
     void triangle(uint32_t k, uint32_t cmd) {
