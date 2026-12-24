@@ -46,8 +46,14 @@ void build(Shaders& s, bool flat, bool scale) {
 }
 
 struct Stats {
-    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0;
+    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0;
 };
+
+// Textured scenes: both filter in float, the 8-bit rounding of a result differs by 1 at most. Coordinates are
+// interpolated in double (model) or float (reference): under nearest filtering a pixel centre within that rounding
+// of a texel edge picks another texel, which happens to about one pixel in a thousand scenes
+constexpr int kTexTol = 1;
+constexpr uint32_t kTexAllowed = 2;
 
 // A triangle drawn twice in another vertex rotation: the reference's depth planes are not rotation invariant,
 // so the depth tie of the second pass is decided by rounding
@@ -351,21 +357,281 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     r.errors(chip.name);
 }
 
+// Texture formats of the textured scenes and whether the chip samples them (Mesa eil_format_table.yaml gates)
+constexpr F kTexFmts[] = {F::kB8G8R8A8Unorm, F::kR8G8B8A8Unorm, F::kB5G6R5Unorm, F::kB4G4R4A4Unorm, F::kB5G5R5A1Unorm,
+                          F::kR8Unorm, F::kR8G8Unorm, F::kR10G10B10A2Unorm, F::kR8Snorm, F::kR8G8Snorm, F::kR8G8B8A8Snorm,
+                          F::kB8G8R8A8Srgb, F::kR8G8B8A8Srgb, F::kBc1Unorm, F::kBc2Unorm, F::kBc3Unorm, F::kBc1Srgb,
+                          F::kBc3Srgb, F::kEtc2Rgb8Unorm, F::kEtc2Rgb8A1Unorm, F::kEtc2Rgba8Unorm, F::kEtc2Rgb8Srgb,
+                          F::kEacR11Unorm, F::kEacRg11Unorm, F::kEacR11Snorm, F::kEacRg11Snorm};
+bool samples(const Chip& c, F f) {
+    switch (f) {
+    case F::kB8G8R8A8Unorm: case F::kR8G8B8A8Unorm: case F::kB5G6R5Unorm: case F::kB4G4R4A4Unorm: case F::kB5G5R5A1Unorm:
+        return true;
+    case F::kR8Snorm: case F::kR8G8Snorm: case F::kR8G8B8A8Snorm: case F::kEacR11Snorm: case F::kEacRg11Snorm:
+        return c.halti >= 1;
+    case F::kBc1Unorm: case F::kBc2Unorm: case F::kBc3Unorm: return c.dxt;
+    case F::kBc1Srgb: case F::kBc3Srgb: return c.dxt && c.halti >= 0;
+    default: return c.halti >= 0;
+    }
+}
+
+constexpr uint64_t kTexTarget = 0x60000, kRefTex = 0x80000;
+
+// One textured scene: a quad whose texture coordinates give a chosen LOD, sampled in the fragment shader (TEX, TXB,
+// TXL, TXP) or the vertex shader, from a texture in the driver's layout or a colour target
+void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
+    Rig r(chip);
+    check(attach_draw(r.fb, r.d), "attach draw");
+    auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
+    auto frand = [&]() { return static_cast<float>(rng() % 1000003) / 1000003.0f; };
+    const F cfmt = rnd(2) ? F::kB8G8R8A8Unorm : F::kR8G8B8A8Unorm;
+    fb::ColorSurf cs;
+    cs.fmt = cfmt, cs.width = kW, cs.height = kH, cs.use = abi::kTexUseTarget;
+    check(r.fb.color_layout(&r.fb, cs) && cs.bytes <= kTexTarget - kColor, "colour layout", cs.bytes);
+    cs.vram_off = kColor;
+    P::State st;
+    st.color[0].mem = {kColor, cs.bytes}, st.color[0].fmt = cfmt, st.color[0].width = kW, st.color[0].height = kH;
+    st.color[0].tiling = cs.tiling, st.color[0].pitch = cs.pitch, st.ncolor = 1;
+    st.vp = {0, 0, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
+    std::vector<uint8_t> ref(kDisplayBytes, 0);
+
+    // Format caps against the formats the chip samples
+    for (const F f : kTexFmts)
+        check(!(r.fb.pipe_fmt_caps(&r.fb, f) & abi::kFmtCapTexture) == !samples(chip, f), "texture format caps", static_cast<uint32_t>(f));
+
+    // The texture: a colour target (single level, the target's tiling) or one in the driver's layout
+    const bool target = rnd(4) == 0;
+    F tf = kTexFmts[rnd(sizeof(kTexFmts) / sizeof(kTexFmts[0]))];
+    if (target) tf = rnd(2) ? F::kB8G8R8A8Unorm : rnd(2) ? F::kR8G8B8A8Unorm : F::kB5G6R5Unorm;
+    while (!samples(chip, tf)) tf = kTexFmts[rnd(5)];
+    const bool npot = chip.npot && rnd(3) == 0;
+    auto dim = [&](uint32_t max_log) { return npot ? 1 + rnd(1u << max_log) : 1u << rnd(max_log + 1); };
+    P::Texture t;
+    t.fmt = tf, t.width = dim(target ? 7 : 7), t.height = dim(6);
+    if (target) t.width = std::max(t.width, 8u), t.height = std::max(t.height, 8u);
+    uint32_t full = 1;
+    while ((std::max(t.width, t.height) >> full) != 0) ++full;
+    t.levels = target ? 1 : rnd(3) == 0 ? 1 : rnd(2) ? full : 1 + rnd(full);
+    if (!target && t.levels > 1 && rnd(4) == 0) t.base_level = rnd(t.levels), t.max_level = t.base_level + rnd(t.levels);
+    if (chip.halti >= 0 && rnd(3) == 0)
+        for (uint8_t& z : t.swizzle) z = static_cast<uint8_t>(rnd(6));
+    const P::FmtInfo& fi = P::fmt_info(tf);
+    const uint32_t bw = fi.compressed ? 4 : 1;
+    P::Texture rt = t;
+    rt.mem = {kRefTex, P::linear_size(tf, t.target, t.width, t.height, 1, t.levels)};
+    check(kRefTex + rt.mem.size <= kDisplayBytes, "reference texture fits", static_cast<uint32_t>(rt.mem.size));
+    fb::ColorSurf ts;
+    if (target) {
+        ts.fmt = tf, ts.width = t.width, ts.height = t.height, ts.use = abi::kTexUseTarget | abi::kTexUseSampled;
+        check(r.fb.color_layout(&r.fb, ts) && kTexTarget + ts.bytes <= kRefTex, "texture target layout", ts.bytes);
+        t.mem = {kTexTarget, ts.bytes}, t.tiling = ts.tiling;
+    } else {
+        t.driver_layout = true;
+        const uint64_t bytes = r.fb.pipe_tex_size(&r.fb, t);
+        check(bytes != 0, "texture in the driver's layout", static_cast<uint32_t>(tf));
+        uint8_t* cpu = nullptr;
+        t.mem = {r.take(bytes, cpu), bytes};
+    }
+    // Every level in up to four rectangles split on whole blocks, read back whole; some colour targets are
+    // fast-cleared instead, so that the draw has to resolve their tile status
+    const bool cleared = target && rnd(3) == 0;
+    for (uint32_t l = 0; l < t.levels && !cleared; ++l) {
+        const uint32_t lw = std::max(t.width >> l, 1u), lh = std::max(t.height >> l, 1u);
+        const uint32_t row = (lw + bw - 1) / bw * fi.bytes, rows = (lh + bw - 1) / bw, cols = (lw + bw - 1) / bw;
+        std::vector<uint8_t> data(size_t{row} * rows), back(data.size());
+        for (uint8_t& x : data) x = static_cast<uint8_t>(rng());
+        std::memcpy(ref.data() + kRefTex + P::linear_offset(rt, l, 0), data.data(), data.size());
+        const uint32_t sx = cols > 1 ? (1 + rnd(cols - 1)) * bw : lw, sy = rows > 1 ? (1 + rnd(rows - 1)) * bw : lh;
+        for (uint32_t part = 0; part < 4; ++part) {
+            const uint32_t x = part & 1 ? sx : 0, y = part & 2 ? sy : 0;
+            const uint32_t w = part & 1 ? lw - std::min(sx, lw) : std::min(sx, lw), h = part & 2 ? lh - std::min(sy, lh) : std::min(sy, lh);
+            if (!w || !h) continue;
+            const uint32_t rw = (w + bw - 1) / bw * fi.bytes, rh = (h + bw - 1) / bw;
+            std::vector<uint8_t> rect(size_t{rw} * rh);
+            for (uint32_t j = 0; j < rh; ++j) std::memcpy(&rect[size_t{j} * rw], &data[size_t{y / bw + j} * row + x / bw * fi.bytes], rw);
+            check(r.fb.pipe_tex_write(&r.fb, t, l, 0, x, y, w, h, rect.data()), "texture write", l);
+        }
+        check(r.fb.pipe_tex_read(&r.fb, t, l, 0, 0, 0, lw, lh, back.data()) && back == data, "texture read back", l);
+    }
+    if (cleared) {
+        P::State ts_st;
+        ts_st.color[0].mem = t.mem, ts_st.color[0].fmt = tf, ts_st.color[0].width = t.width, ts_st.color[0].height = t.height;
+        ts_st.color[0].tiling = ts.tiling, ts_st.color[0].pitch = ts.pitch, ts_st.ncolor = 1;
+        P::State rts = ts_st;
+        rts.color[0] = {};
+        rts.color[0].mem = rt.mem, rts.color[0].fmt = tf, rts.color[0].width = t.width, rts.color[0].height = t.height;
+        rts.color[0].pitch = t.width * fi.bytes;
+        P::Clear tcl;
+        tcl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+        for (float& x : tcl.color) x = static_cast<float>(rnd(256)) / 255.0f;
+        check(r.fb.pipe_clear(&r.fb, ts_st, tcl), "texture target clear");
+        check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), rts, tcl), "reference texture clear");
+    }
+
+    // Sampler: wraps the state TE has, filters, LOD range and bias on the 1/32 grid away from the level switches
+    P::Sampler sm;
+    const bool pot = !(t.width & (t.width - 1)) && !(t.height & (t.height - 1));
+    for (abi::PipeWrap& w : sm.wrap) w = static_cast<abi::PipeWrap>(chip.npot || pot ? rnd(3) : 2);
+    sm.min = static_cast<abi::PipeFilter>(rnd(2)), sm.mag = static_cast<abi::PipeFilter>(rnd(2));
+    sm.mip = chip.npot || pot ? static_cast<abi::PipeMipFilter>(rnd(3)) : abi::PipeMipFilter::kNone;
+    auto grid = [&](int lo, int hi) {
+        int v;
+        do v = lo + static_cast<int>(rnd(static_cast<uint32_t>(hi - lo + 1))); while (v % 16 == 0 && v != 0);
+        return static_cast<float>(v) / 32.0f;
+    };
+    if (rnd(3) == 0) sm.lod_bias = grid(-64, 64);
+    if (rnd(3) == 0) sm.min_lod = grid(-32, 96);
+    if (rnd(3) == 0) sm.max_lod = std::max(sm.min_lod, grid(-16, 160));
+
+    // Shaders: VS position and texture coordinate; the FS samples (or outputs what the VS sampled)
+    const uint32_t vs_units = chip.halti >= 1 ? 16 : chip.model == 0x400 ? 0 : 4;
+    const bool vs_tex = vs_units && rnd(5) == 0;
+    const S::Op op = vs_tex ? (rnd(2) ? S::Op::kTex : S::Op::kTxl) : static_cast<S::Op>(static_cast<uint32_t>(S::Op::kTex) + rnd(4));
+    const uint8_t unit = static_cast<uint8_t>(rnd(vs_tex ? vs_units : chip.halti >= 1 ? 16 : 8));
+    const bool one_d = !target && t.height == 1 && rnd(2);
+    S::Module vs, fs;
+    vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment;
+    const S::TexTarget tt = one_d ? S::TexTarget::k1D : S::TexTarget::k2D;
+    if (one_d) t.target = rt.target = abi::PipeTexTarget::k1D;
+    const uint32_t a0 = vs.input(S::Sem::kGeneric, 0), a1 = vs.input(S::Sem::kGeneric, 1);
+    vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kPosition)), S::isrc(a0));
+    const uint32_t o0 = vs.output(S::Sem::kGeneric, 0);
+    const uint32_t c = fs.input(S::Sem::kGeneric, 0), o = fs.output(S::Sem::kColor, 0);
+    auto sample = [&](S::Module& m, uint32_t dst, uint32_t in) {
+        m.sampler(unit, tt);
+        S::Inst& i = m.emit(op, S::odst(dst), S::isrc(in), S::isrc(in, S::swz(2, 2, 2, 2)));
+        i.unit = unit, i.target = tt;
+    };
+    if (vs_tex) {
+        sample(vs, o0, a1);
+        fs.emit(S::Op::kMov, S::odst(o), S::isrc(c));
+    } else {
+        vs.emit(S::Op::kMov, S::odst(o0), S::isrc(a1));
+        sample(fs, o, c);
+    }
+    P::Shader* dvs = r.fb.pipe_shader_create(&r.fb, vs);
+    P::Shader* dfs = r.fb.pipe_shader_create(&r.fb, fs);
+    check(dvs && dfs, "textured shaders compile", static_cast<uint32_t>(op));
+    st.vs = dvs, st.fs = dfs, st.vs_ir = &vs, st.fs_ir = &fs;
+    const uint32_t stage = vs_tex ? 0 : P::kStageFs;
+    st.tex[stage][unit] = {t, sm};
+
+    // A quad over a random rectangle: texels per pixel 2^lx and 2^ly, the LOD (fractions away from the level
+    // switches at 0 and .5) minus the bias; TXB / TXL add or set the LOD from .z, TXP divides by .w
+    const float lod = static_cast<float>(static_cast<int>(rnd(8)) - 3) + (rnd(2) ? 0.15f : 0.65f) + 0.2f * frand();
+    const float extra = op == S::Op::kTxb || op == S::Op::kTxl ? grid(-48, 48) : 0.0f;
+    const float base = op == S::Op::kTxl ? 0.0f : lod - sm.lod_bias - extra;
+    const uint32_t bl = std::min(t.base_level, t.levels - 1);
+    const float bw0 = static_cast<float>(std::max(t.width >> bl, 1u)), bh0 = static_cast<float>(std::max(t.height >> bl, 1u));
+    const bool xmajor = one_d || rnd(2);
+    const float ds = std::exp2(xmajor ? base : base - 1.0f - frand()) / bw0, dt = std::exp2(xmajor ? base - 1.0f - frand() : base) / bh0;
+    const float x0 = static_cast<float>(rnd(kW / 2)), y0 = static_cast<float>(rnd(kH / 2));
+    // Inside the viewport: vertices the PA makes by clipping leave the 1/16 grid and tilt the coordinate planes
+    const float x1 = std::min(x0 + 16 + static_cast<float>(rnd(kW / 2)), static_cast<float>(kW));
+    const float y1 = std::min(y0 + 16 + static_cast<float>(rnd(kH / 2)), static_cast<float>(kH));
+    const float s0 = frand() * 4.0f - 2.0f, t0 = frand() * 4.0f - 2.0f, q = op == S::Op::kTxp ? 0.5f + 2.0f * frand() : 1.0f;
+    const float zl = op == S::Op::kTxl ? lod - sm.lod_bias : extra;
+    Vtx quad[4];
+    const float px[4] = {x0, x1, x0, x1}, py[4] = {y0, y0, y1, y1};
+    for (uint32_t i = 0; i < 4; ++i) {
+        quad[i].pos[0] = px[i] / kW * 2.0f - 1.0f, quad[i].pos[1] = py[i] / kH * 2.0f - 1.0f;
+        quad[i].pos[2] = 0.0f, quad[i].pos[3] = 1.0f;
+        const float ss = s0 + ds * (px[i] - x0), tc = one_d ? 0.0f : t0 + dt * (py[i] - y0);
+        quad[i].col[0] = ss * q, quad[i].col[1] = tc * q, quad[i].col[2] = zl, quad[i].col[3] = q;
+    }
+    std::memcpy(r.display.data() + kVb, quad, sizeof(quad));
+    std::memcpy(ref.data() + kVb, quad, sizeof(quad));
+    st.vb[0].mem = {kVb, sizeof(quad)}, st.vb[0].stride = sizeof(Vtx);
+    st.attrib[0] = {0, 0, F::kR32G32B32A32Float, 0}, st.attrib[1] = {1, 0, F::kR32G32B32A32Float, 16}, st.nattrib = 2;
+    P::Draw dr;
+    dr.prim = abi::PipePrim::kTriangleStrip, dr.count = 4;
+
+    P::State rs = st;
+    rs.vs = rs.fs = nullptr;
+    rs.color[0] = {};
+    rs.color[0].mem = {kRefColor, uint64_t{kW} * kH * 4}, rs.color[0].fmt = cfmt;
+    rs.color[0].width = kW, rs.color[0].height = kH, rs.color[0].pitch = kW * 4;
+    rs.tex[stage][unit] = {rt, sm};
+    P::Clear cl;
+    cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+    for (float& x : cl.color) x = static_cast<float>(rnd(256)) / 255.0f;
+    check(r.fb.pipe_clear(&r.fb, st, cl), "driver clear");
+    check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), rs, cl), "reference clear");
+    ++stats.scenes, ++stats.textured;
+
+    // What the TE cannot read is declined: split colour targets, rows of 16 without TEXTURE_HALIGN, supertiles
+    // without SUPERTILED_TEXTURE; and the border colour it does not have
+    bool can = true;
+    if (target) {
+        const uint32_t tl = ts.tiling & 0xffu;
+        can = !(tl & 4u) && ((tl & 2u) ? chip.super_tex : (t.width + 15) / 16 * 16 == (t.width + 3) / 4 * 4 || chip.tex_halign);
+    }
+    P::State bst = st;
+    const bool border = rnd(12) == 0;
+    if (border) bst.tex[stage][unit].samp.wrap[one_d ? 0 : rnd(2)] = rnd(2) ? abi::PipeWrap::kClampToBorder : abi::PipeWrap::kMirrorClampToEdge;
+    r.fb.pipe_reason = nullptr;
+    if (!can || border) {
+        const bool declined = !r.fb.pipe_draw_supported(&r.fb, bst, dr) && r.fb.pipe_reason;
+        check(declined, "texture the TE cannot sample declined");
+        if (!declined)
+            std::printf("  %s: target %u tiling 0x%x width %u border %u 1d %u\n", chip.name, target, ts.tiling, t.width, border, one_d);
+        ++stats.declined;
+    } else if (!r.fb.pipe_draw_supported(&r.fb, st, dr)) {
+        check(false, "textured draw declined");
+        std::printf("  %s textured draw declined: %s\n", chip.name, r.fb.pipe_reason ? r.fb.pipe_reason : "?");
+    } else {
+        check(r.fb.pipe_draw(&r.fb, st, dr), "textured draw");
+        check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), rs, dr), "textured reference draw");
+        r.fb.hw_wait_idle(&r.fb);
+        check(r.g.texels != 0, "the model sampled the texture");
+        ++stats.tex_drawn;
+    }
+
+    std::vector<uint8_t> got(size_t{kW} * kH * 4);
+    check(r.fb.color_read(&r.fb, cs, {0, 0, kW, kH}, got.data(), kW * 4), "colour read");
+    uint32_t bad = 0, first = ~0u;
+    for (uint32_t i = 0; i < kW * kH; ++i) {
+        bool ok = true;
+        for (uint32_t ch = 0; ch < 4; ++ch) {
+            const int dlt = int{got[i * 4 + ch]} - int{ref[kRefColor + i * 4 + ch]};
+            ok &= dlt >= -kTexTol && dlt <= kTexTol;
+        }
+        if (!ok && first == ~0u) first = i;
+        bad += !ok;
+    }
+    stats.pixels += kW * kH, stats.edge += bad, stats.tex_edge += bad, stats.tex_worst = std::max(stats.tex_worst, bad);
+    check(bad <= kTexAllowed, "textured scene matches the reference", bad, first);
+    if (bad > kTexAllowed) {
+        uint32_t a = 0, e = 0;
+        std::memcpy(&a, &got[first * 4], 4), std::memcpy(&e, &ref[kRefColor + first * 4], 4);
+        std::printf("  %s textured scene %u: %u pixels differ, first (%u, %u) 0x%08x want 0x%08x\n"
+                    "    fmt %u %ux%u levels %u base %u max %u swz %u%u%u%u target %u op %u vs %u unit %u 1d %u\n"
+                    "    wrap %u/%u min %u mag %u mip %u bias %g lod [%g, %g] lod %g extra %g q %g ds %g dt %g\n",
+                    chip.name, stats.scenes, bad, first % kW, first / kW, a, e, static_cast<uint32_t>(tf), t.width, t.height,
+                    t.levels, t.base_level, t.max_level, t.swizzle[0], t.swizzle[1], t.swizzle[2], t.swizzle[3], target,
+                    static_cast<uint32_t>(op), vs_tex, unit, one_d, static_cast<uint32_t>(sm.wrap[0]),
+                    static_cast<uint32_t>(sm.wrap[1]), static_cast<uint32_t>(sm.min), static_cast<uint32_t>(sm.mag),
+                    static_cast<uint32_t>(sm.mip), sm.lod_bias, sm.min_lod, sm.max_lod, lod, extra, q, ds, dt);
+    }
+    r.fb.pipe_shader_destroy(&r.fb, dvs), r.fb.pipe_shader_destroy(&r.fb, dfs);
+    r.errors(chip.name);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     const uint32_t n = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 150;
     const Chip chips[] = {
-        {"GC2000", 0x2000, 0x5108, 2, true, true, false, 0, 512, 8},
-        {"GC880", 0x880, 0x5106, 1, false, true, false, -1, 256, 1},
-        {"GC3000", 0x3000, 0x5450, 2, true, true, true, 1, 512, 16},
-        {"GC600", 0x600, 0x4653, 1, false, false, false, -1, 256, 1},
+        {"GC2000", 0x2000, 0x5108, 2, true, true, false, 0, 512, 8, true, true, true, false},
+        {"GC880", 0x880, 0x5106, 1, false, true, false, -1, 256, 1, true, false, false, false},
+        {"GC3000", 0x3000, 0x5450, 2, true, true, true, 1, 512, 16, true, true, true, true},
+        {"GC600", 0x600, 0x4653, 1, false, false, false, -1, 256, 1, false, false, false, false},
     };
     std::mt19937 rng(argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 11);
     Stats st;
     for (uint32_t i = 0; i < n; ++i)
-        for (const Chip& c : chips) scene(c, rng, st);
-    std::printf("vivante-gc draws: %u scenes (%u depth clipped, %u declined as asked), %u of %u pixels apart; %u checks, %u failed\n",
-                st.scenes, st.clipped, st.declined, st.edge, st.pixels, g_checks, g_fails);
+        for (const Chip& c : chips) scene(c, rng, st), tex_scene(c, rng, st);
+    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u depth clipped, %u declined as asked), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
+                st.scenes, st.textured, st.tex_drawn, st.clipped, st.declined, st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

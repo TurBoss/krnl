@@ -4,6 +4,7 @@
 
 #include "drivers/vivante-gc/cg.h"
 #include "drivers/vivante-gc/isa.h"
+#include "drivers/vivante-gc/tex.h"
 
 namespace fb::viv {
 
@@ -23,6 +24,8 @@ ShaderLimits shader_limits(const Ident& id) {
     l.sign_floor_ceil = id.has(Feat::kSignFloorCeil), l.sqrt_trig = id.has(Feat::kSqrtTrig);
     l.fast_transcendentals = id.has(Feat::kFastTranscendentals);
     l.one_const_limit = !id.has(Feat::kNoOneConstLimit);
+    const TexUnits u = tex_units(id);
+    l.fs_units = u.fs, l.vs_units = u.vs, l.vs_sampler_base = u.vs_base;
     return l;
 }
 
@@ -101,6 +104,7 @@ private:
     bool float_op(const sh::Inst& in, const Dst& d, bool sat);
     bool int_op(const sh::Inst& in, const Dst& d);
     bool flow(const sh::Inst& in);
+    bool tex(const sh::Inst& in);
     void epilogue();
 };
 
@@ -135,7 +139,12 @@ bool Cg::layout() {
     }
     _tmp_base = regs;
     _scr_base = _tmp_base + _m.temps;
-    if (!_m.sbufs.empty() || !_m.images.empty() || !_m.samplers.empty()) return fail("textures, storage buffers or images");
+    if (!_m.sbufs.empty() || !_m.images.empty()) return fail("storage buffers or images");
+    for (const sh::Sampler& s : _m.samplers) {
+        if (s.target != sh::TexTarget::k2D && s.target != sh::TexTarget::k1D) return fail("texture target");
+        if (s.ret != sh::TexRet::kFloat) return fail("integer textures");
+        if (s.unit >= (fs ? _l.fs_units : _l.vs_units)) return fail("texture unit");
+    }
     if (!_s.cbuf_base.resize(_m.cbufs.size())) return fail("out of memory");
     uint32_t u = 0;
     for (uint32_t i = 0; i < _m.cbufs.size(); ++i) _s.cbuf_base[i] = u, u += _m.cbufs[i].vec4s;
@@ -556,11 +565,62 @@ bool Cg::flow(const sh::Inst& in) {
     }
 }
 
+// TEXLD, TEXLDB and TEXLDL; bias and LOD go in .w of the coordinate (Mesa etnaviv_nir_lower_texture.c legalize_src),
+// vertex shaders have no derivatives and sample with LOD 0
+bool Cg::tex(const sh::Inst& in) {
+    if (!in.dst.mask) return true;
+    const bool fs = _m.stage == sh::Stage::kFragment;
+    bool declared = false;
+    for (const sh::Sampler& s : _m.samplers) declared |= s.unit == in.unit && s.target == in.target;
+    if (!declared) return fail("texture unit");
+    if (sh::has_tex_offset(in)) return fail("texel offsets");
+    Opc op = Opc::kTexld;
+    switch (in.op) {
+    case sh::Op::kTex:
+    case sh::Op::kTxp: op = fs ? Opc::kTexld : Opc::kTexldl; break;
+    case sh::Op::kTxb:
+        if (!fs) return fail("texture bias outside of a fragment shader");
+        op = Opc::kTexldb;
+        break;
+    case sh::Op::kTxl: op = Opc::kTexldl; break;
+    default: return fail("texture operation");
+    }
+    Dst d;
+    if (!dst(in.dst, d)) return false;
+    const Src c = opnd(in.src[0]);
+    const bool one = in.target == sh::TexTarget::k1D, lod_w = op != Opc::kTexld;
+    Src coord = c;
+    if (in.op == sh::Op::kTxp || one || lod_w) {
+        const uint32_t t = scratch();
+        const uint8_t m = one ? 0x1 : 0x3;
+        if (in.op == sh::Op::kTxp) {
+            const uint32_t r = scratch();
+            scalar(Opc::kRcp, isa::temp_dst(r, 0x1), false, with_swz(c, rep_of(c.swz, 3)), false);
+            emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(t, m), c, isa::temp(r, isa::swiz_rep(0)), {}));
+        } else {
+            emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, m), {}, {}, c));
+        }
+        // 1D textures are 2D ones of one row
+        if (one) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, 0x2), {}, {}, konst(kHalf)));
+        if (lod_w) {
+            const Src w = in.op == sh::Op::kTxb || in.op == sh::Op::kTxl ? opnd(in.src[1]) : konst(0);
+            emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, 0x8), {}, {}, with_swz(w, rep_of(w.swz, 0))));
+        }
+        coord = isa::temp(t);
+    }
+    Inst ti;
+    ti.op = op, ti.type = Type::kF32, ti.dst = d, ti.src[0] = coord;
+    ti.tex_id = static_cast<uint8_t>(in.unit + (fs ? 0 : _l.vs_sampler_base));
+    emit(ti);
+    if (in.dst.sat) emit(alu(Opc::kMov, Type::kF32, d, {}, {}, isa::temp(d.reg), Cond::kTrue, true));
+    return true;
+}
+
 bool Cg::inst(const sh::Inst& in) {
     _scr = 0;
     const sh::OpClass cls = sh::op_info(in.op).cls;
     if (cls == sh::OpClass::kCtl) return flow(in);
-    if (cls == sh::OpClass::kTex) return fail("textures");
+    if (cls == sh::OpClass::kTex) return tex(in);
     if (cls != sh::OpClass::kF && cls != sh::OpClass::kI && cls != sh::OpClass::kAny) return fail("operation class");
     if (sh::is_interp(in.op) || in.op == sh::Op::kVoteAny) return fail("operation");
     if (!in.dst.mask) return true;

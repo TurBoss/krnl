@@ -9,7 +9,7 @@ mkdir -p $out || exit 1
 . scripts/host-rivr.sh
 flags="-std=c++20 -O1 -g -Wall -Wextra -Werror -fno-rtti -DKRNL_HOST_TEST -Iinclude -isystem user -Igpu -isystem rivr -isystem rivr/comp \
 -fsanitize=address,undefined -fno-sanitize-recover=undefined"
-files="$src/test/draw_test.cc $src/draw.cc $src/pipe.cc $src/batch.cc $src/hwdb.cc $src/cg.cc gpu/core/pipe.cc \
+files="$src/test/draw_test.cc $src/draw.cc $src/pipe.cc $src/batch.cc $src/hwdb.cc $src/cg.cc $src/tex.cc gpu/core/pipe.cc \
 gpu/core/shader/ir.cc gpu/core/shader/interp.cc gpu/core/shader/jit.cc gpu/core/util/sw_pipe.cc $(ls gpu/core/util/sw_pipe_*.cc) \
 gpu/core/util/sw_tex.cc gpu/core/util/sw_tess.cc gpu/core/util/sw_compute.cc gpu/core/util/sw_2d.cc gpu/core/util/sw_2d_jit.cc"
 for f in $files; do echo "$f"; done | xargs -P 4 -I{} sh -c \

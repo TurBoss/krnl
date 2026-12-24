@@ -676,6 +676,87 @@ void fixed_cases() {
     check(why && std::string(why).find("HALTI2") != std::string::npos, "integers below HALTI2 declined");
 }
 
+// Texture instructions: the simulator's TexFn returns what reached the TE (coordinate, LOD in .w, opcode and unit),
+// which must be what the IR asked for: TEXLD, TEXLDB / TEXLDL with bias or LOD in .w, TXP divided, 1D at t = 0.5,
+// vertex shaders TEXLDL with LOD 0 from the vertex units
+void texture_cases() {
+    struct Case {
+        sh::Op op;
+        bool fs, one_d, sat;
+        uint8_t mask;
+    };
+    const Case cs[] = {{sh::Op::kTex, true, false, false, 0xf}, {sh::Op::kTxb, true, false, false, 0xf},
+                       {sh::Op::kTxl, true, false, false, 0x5}, {sh::Op::kTxp, true, false, false, 0xf},
+                       {sh::Op::kTex, true, true, true, 0xf},   {sh::Op::kTxp, true, true, false, 0xb},
+                       {sh::Op::kTex, false, false, false, 0xf}, {sh::Op::kTxl, false, true, false, 0xf}};
+    for (const Core& core : cores()) {
+        for (const Case& c : cs) {
+            const uint8_t unit = static_cast<uint8_t>(c.fs ? 5 : 3);
+            const sh::TexTarget tt = c.one_d ? sh::TexTarget::k1D : sh::TexTarget::k2D;
+            sh::Module m;
+            m.stage = c.fs ? sh::Stage::kFragment : sh::Stage::kVertex;
+            const uint32_t in = m.input(c.fs ? sh::Sem::kTexCoord : sh::Sem::kGeneric, 0);
+            const uint32_t in2 = m.input(c.fs ? sh::Sem::kTexCoord : sh::Sem::kGeneric, 1);
+            const uint32_t out = m.output(c.fs ? sh::Sem::kColor : sh::Sem::kPosition, 0);
+            m.temp(1);
+            m.sampler(unit, tt);
+            m.emit(sh::Op::kMov, sh::rdst(0), sh::msrc(m.imm_f(0.0f, 0.0f, 0.0f, 0.0f)));
+            sh::Dst d = sh::rdst(0, c.mask);
+            d.sat = c.sat;
+            sh::Inst& t = m.emit(c.op, d, sh::isrc(in), sh::isrc(in2, sh::swz(2, 1, 0, 3)));
+            t.unit = unit, t.target = tt;
+            m.emit(sh::Op::kMov, sh::odst(out), sh::rsrc(0));
+            Shader s;
+            const std::string name = std::string(core.name) + ": texture op " + std::to_string(static_cast<uint32_t>(c.op)) +
+                                     (c.fs ? " fs" : " vs") + (c.one_d ? " 1d" : "");
+            const char* why = fb::viv::cg_compile(core.lim, m, s);
+            if (!check(!why, name + " compiles" + (why ? std::string(": ") + why : std::string()))) continue;
+            gcsim::Machine sim;
+            sim.cfg = sim_config(core.lim);
+            sim.uniforms.assign(size_t{s.uniforms} * 4, 0);
+            for (uint32_t i = 0; i < s.imm.size(); ++i) sim.uniforms[s.imm_base * 4 + i] = s.imm[i];
+            uint32_t seen_op = 0, seen_unit = ~0u;
+            sim.tex = [&](const gcsim::TexReq& q, uint32_t o[4][gcsim::kLanes]) {
+                seen_op = q.opcode, seen_unit = q.sampler;
+                for (uint32_t c2 = 0; c2 < 4; ++c2)
+                    for (uint32_t l = 0; l < gcsim::kLanes; ++l) o[c2][l] = q.src[0][c2][l];
+            };
+            sim.reset();
+            for (uint32_t i = 0; i < 2; ++i)
+                for (uint32_t k = 0; k < 4; ++k)
+                    for (uint32_t ln = 0; ln < 4; ++ln) sim.reg(s.in_reg[i], k, ln) = f2u(lane_val(ln, i, k) + (k == 3 ? 3.0f : 0.0f));
+            if (!check(sim.run(s.code.data(), s.instructions(), 0xf), name + " runs")) continue;
+            const uint32_t want_op = !c.fs || c.op == sh::Op::kTxl ? 0x1b : c.op == sh::Op::kTxb ? 0x19 : 0x18;
+            check(seen_op == want_op, name + ": opcode");
+            check(seen_unit == unit + (c.fs ? 0u : core.lim.vs_sampler_base), name + ": TEX_ID");
+            for (uint32_t ln = 0; ln < 4; ++ln) {
+                float want[4];
+                const float qw = c.op == sh::Op::kTxp ? lane_val(ln, 0, 3) + 3.0f : 1.0f;
+                want[0] = lane_val(ln, 0, 0) / qw;
+                want[1] = c.one_d ? 0.5f : lane_val(ln, 0, 1) / qw;
+                want[2] = 0.0f;
+                want[3] = c.op == sh::Op::kTxb || c.op == sh::Op::kTxl ? lane_val(ln, 1, 2) : 0.0f;
+                for (uint32_t k = 0; k < 4; ++k) {
+                    if (k == 2 || (want_op == 0x18 && k == 3)) continue; // not read by the TE
+                    float w = c.mask >> k & 1 ? want[k] : 0.0f;
+                    if (c.sat && (c.mask >> k & 1)) w = std::fmin(std::fmax(w, 0.0f), 1.0f);
+                    const float got = u2f(sim.reg(s.out_reg[0], k, ln));
+                    check(std::fabs(got - w) <= 1e-6f * std::fabs(w), name + ": lane " + std::to_string(ln) + " ." + "xyzw"[k]);
+                }
+            }
+        }
+    }
+    // What the state TE cannot do is declined: cube maps, integer textures, texel offsets
+    sh::Module m;
+    m.stage = sh::Stage::kFragment;
+    const uint32_t in = m.input(sh::Sem::kTexCoord, 0), out = m.output(sh::Sem::kColor, 0);
+    m.sampler(0, sh::TexTarget::kCube);
+    sh::Inst& t = m.emit(sh::Op::kTex, sh::odst(out), sh::isrc(in));
+    t.unit = 0, t.target = sh::TexTarget::kCube;
+    Shader s;
+    check(fb::viv::cg_compile(cores()[1].lim, m, s) != nullptr, "cube maps declined");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -686,6 +767,7 @@ int main(int argc, char** argv) {
     }
     encodings();
     fixed_cases();
+    texture_cases();
     uint32_t seed = 1;
     Stats total;
     for (const Core& core : cores()) {

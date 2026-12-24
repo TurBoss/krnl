@@ -7,6 +7,6 @@ out=objs/vivante-gc-test
 src=gpu/drivers/vivante-gc
 mkdir -p $out || exit 1
 ${CXX:-g++} -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=undefined \
-    -DKRNL_HOST_TEST -Iinclude -isystem user -Igpu $src/test/pipe_test.cc $src/pipe.cc $src/batch.cc $src/hwdb.cc \
+    -DKRNL_HOST_TEST -Iinclude -isystem user -Igpu $src/test/pipe_test.cc $src/pipe.cc $src/tex.cc $src/batch.cc $src/hwdb.cc \
     -o $out/pipe_test || exit 1
 exec $out/pipe_test "$@"

@@ -273,6 +273,7 @@ inline void Gpu::pe_ts_touch(bool depth, uint64_t addr, bool write) {
 
 inline void Gpu::draw(uint64_t pc, bool indexed) {
     ++draws;
+    tex_ok_ps = tex_flushed_ps, tex_ok_vs = tex_flushed_vs, tex_flushed_ps = tex_flushed_vs = false;
     const uint32_t prim = vrd32(pc + 4) & 0xffu, start = vrd32(pc + 8), count = vrd32(pc + 12);
     const uint32_t offset = indexed ? vrd32(pc + 16) : 0;
     if (st(0x3800) != 0) return error("draw with the 2D pipe selected");
@@ -295,6 +296,7 @@ inline void Gpu::draw(uint64_t pc, bool indexed) {
     std::map<uint32_t, m3::Vert> cache;
     gcsim::Machine vs;
     vs.cfg = core.sh, vs.cfg.temps = vtemps, vs.uniforms = vuni;
+    vs.tex = [this](const gcsim::TexReq& q, uint32_t o[4][gcsim::kLanes]) { texture(q, o, false); };
     auto shade = [&](const std::vector<uint32_t>& ids) {
         for (size_t at = 0; at < ids.size(); at += 4) {
             vs.reset();
@@ -486,6 +488,7 @@ inline void Gpu::quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const f
     const bool flat_model = (st(0x0a34) >> 16 & 3u) == 0;
     gcsim::Machine ps;
     ps.cfg = core.sh, ps.cfg.temps = ptemps, ps.uniforms = ps_uni;
+    ps.tex = [this](const gcsim::TexReq& q, uint32_t o[4][gcsim::kLanes]) { texture(q, o, true); };
     ps.reset();
     for (uint32_t l = 0; l < 4; ++l) {
         const double* b = f[l].bary;

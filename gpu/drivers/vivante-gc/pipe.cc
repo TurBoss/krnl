@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/vivante-gc/pipe.h"
+#include "drivers/vivante-gc/tex.h"
 #include "drivers/fb_drv.h"
 
 namespace fb::viv {
@@ -247,8 +248,31 @@ bool tex_target(const P::Texture& tex, uint32_t level, uint32_t layer, Target& t
     return target_of(s, tex.driver_zs, t);
 }
 
+uint64_t tex_size(FbDev*, const P::Texture& tex) {
+    TexLayout l;
+    return tex_layout(g_pipe.dev->id, tex, l) ? l.size : 0;
+}
+
+uint64_t tex_align(FbDev*, const P::Texture&) { return kPage; }
+
+// CPU access to a texture in the driver's layout, after the GPU work on it
+bool layout_rows(const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                 uint8_t* rows, bool write) {
+    TexLayout l;
+    if (!tex_layout(g_pipe.dev->id, tex, l) || level >= l.levels || layer || !w || !h) return false;
+    const Surf& s = l.lv[level];
+    const uint32_t lw = l.fmt.block ? s.width * 4 : s.width, lh = l.fmt.block ? s.height * 4 : s.height;
+    if (x > lw || w > lw - x || y > lh || h > lh - y || tex.mem.size < l.size) return false;
+    uint8_t* img = cpu_of(tex.mem.vram, l.size);
+    if (!img || !ready(tex.mem.vram, l.size)) return false;
+    tex_rows(l, img, level, x, y, w, h, rows, write);
+    return true;
+}
+
 bool tex_write(FbDev*, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
                uint32_t h, const void* data) {
+    if (tex.driver_layout)
+        return layout_rows(tex, level, layer, x, y, w, h, static_cast<uint8_t*>(const_cast<void*>(data)), true);
     Target t;
     if (!tex_target(tex, level, layer, t)) return false;
     const uint32_t pitch = w * t.s.cpp;
@@ -262,6 +286,7 @@ bool tex_write(FbDev*, const P::Texture& tex, uint32_t level, uint32_t layer, ui
 
 bool tex_read(FbDev*, const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
               uint32_t h, void* data) {
+    if (tex.driver_layout) return layout_rows(tex, level, layer, x, y, w, h, static_cast<uint8_t*>(data), false);
     Target t;
     return tex_target(tex, level, layer, t) && target_rows(t, x, y, w, h, static_cast<uint8_t*>(data), w * t.s.cpp, false);
 }
@@ -523,6 +548,7 @@ bool attach_pipe(FbDev& fb, Device& d) {
     fb.pipe_write = pipe_write, fb.pipe_copy = pipe_copy;
     fb.pipe_clear = clear;
     fb.pipe_zs_size = zs_size, fb.pipe_zs_align = zs_align;
+    fb.pipe_tex_size = tex_size, fb.pipe_tex_align = tex_align;
     fb.pipe_tex_write = tex_write, fb.pipe_tex_read = tex_read;
     fb.color_layout = color_layout, fb.color_show = color_show, fb.color_cpu_begin = color_cpu_begin;
     fb.color_cpu_end = color_cpu_end, fb.color_read = color_read, fb.color_2d = color_2d;

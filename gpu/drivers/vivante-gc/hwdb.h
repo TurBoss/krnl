@@ -11,12 +11,13 @@ namespace fb::viv {
 // Feature word 0 is CHIP_FEATURE, words 1 to 12 are minor features 0 to 11; a feature is word << 5 | bit.
 // Bits from the rnndb, Mesa src/etnaviv/hw/common.xml.h:95-484.
 enum class Feat : uint16_t {
-    kFastClear = 0 << 5 | 0, kPipe3d = 0 << 5 | 2, kDxt = 0 << 5 | 3, kMsaa = 0 << 5 | 7, kPipe2d = 0 << 5 | 9,
+    kFastClear = 0 << 5 | 0, kPipe3d = 0 << 5 | 2, kDxt = 0 << 5 | 3, kMsaa = 0 << 5 | 7, kPipe2d = 0 << 5 | 9, kEtc1 = 0 << 5 | 10,
     kPipeVg = 0 << 5 | 26, kFe20 = 0 << 5 | 28, kIndices32 = 0 << 5 | 31,
     kTexture8k = 1 << 5 | 3, kRenderTarget8k = 1 << 5 | 9, k2BitPerTile = 1 << 5 | 10, kSuperTiled = 1 << 5 | 12,
     kSignFloorCeil = 1 << 5 | 16, kSqrtTrig = 1 << 5 | 20, kMoreMinorFeatures = 1 << 5 | 21, kMc20 = 1 << 5 | 22,
     kHz = 1 << 5 | 27,
-    kAutoDisable = 2 << 5 | 7, kDisablePeGating = 2 << 5 | 9, kHalfFloat = 2 << 5 | 11, kNonPowerOfTwo = 2 << 5 | 21,
+    kAutoDisable = 2 << 5 | 7, kDisablePeGating = 2 << 5 | 9, kHalfFloat = 2 << 5 | 11, kTextureHalign = 2 << 5 | 20,
+    kNonPowerOfTwo = 2 << 5 | 21,
     kLinearTexture = 2 << 5 | 22, kHalti0 = 2 << 5 | 23, kMmuVersion = 2 << 5 | 28,
     kSupertiledTexture = 3 << 5 | 3, kLinearPe = 3 << 5 | 4, kHalti1 = 3 << 5 | 11, kDynamicFrequencyScaling = 3 << 5 | 14,
     kInstructionCache = 4 << 5 | 3, kUnifiedSamplers = 4 << 5 | 11, kFastTranscendentals = 4 << 5 | 14,
@@ -24,7 +25,7 @@ enum class Feat : uint16_t {
     kSingleBuffer = 5 << 5 | 6, kHalti2 = 5 << 5 | 16, kSmallMsaa = 5 << 5 | 18,
     kHalti3 = 6 << 5 | 9, kHalti4 = 6 << 5 | 14, kRsDepthStencilNative = 6 << 5 | 27, kHalti5 = 6 << 5 | 29,
     kBltEngine = 6 << 5 | 31,
-    kCache128b256bPerLine = 7 << 5 | 14, kNewGpipe = 7 << 5 | 19,
+    kCache128b256bPerLine = 7 << 5 | 14, kNewGpipe = 7 << 5 | 19, kNoDxt = 7 << 5 | 24,
     kRsNewBaseAddr = 8 << 5 | 2, kBitSecurity = 8 << 5 | 21, kNoOneConstLimit = 9 << 5 | 18,
     kDec400 = 11 << 5 | 9, kSecurityAhb = 11 << 5 | 14,
 };

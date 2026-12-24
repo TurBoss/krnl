@@ -24,7 +24,8 @@ It links into gpu-srv on arm and aarch64 only (`FB_PLATFORM_arm`, `FB_PLATFORM_a
 | isa.h | 128-bit shader instruction encoding (Mesa etnaviv.xml bit positions) |
 | pipe.h/.cc | Pipe hooks: sys BOs, display mapping, fences, render target layouts with tile status, clears, CPU views, RS copies |
 | cg.h/.cc | Shader compiler: shared IR to GC instructions, per-generation limits (`ShaderLimits`), the clip range, R/B swap and uniform inputs of the pipe (`CgOptions`) |
-| draw.h/.cc | Draws: pipe caps, shader variants, vertex streams and elements, PA/SE/RA/PE state, pipe_draw_supported |
+| tex.h/.cc | Textures: TE formats and their gates, the driver's texture layout, colour targets as textures, sampler states |
+| draw.h/.cc | Draws: pipe caps, shader variants, vertex streams and elements, PA/SE/RA/PE state, samplers, pipe_draw_supported |
 
 ## Submits and fences
 
@@ -69,6 +70,11 @@ resolves the cleared tiles in place (an RS copy of the surface onto itself throu
   layered clears.
 - CPU views (color_cpu_begin/end, color_read, pipe_tex_read/write of depth BOs) wait for the BO, then tile and untile
   on the CPU. Depth converts between the ABI's kZ24UnormS8Uint (depth in bits 0-23) and the PE's D24S8 (bits 8-31).
+- Textures (pipe_tex_size, pipe_tex_write/read): 1D and 2D textures of the formats the TE samples are placed by the
+  driver. Levels are 4×4 tiles, or 64×64 supertiles where the core has SUPER_TILED and SUPERTILED_TEXTURE and the
+  texture fills one; compressed formats are rows of 4×4 blocks. Each level starts 64-byte aligned (Mesa
+  etnaviv_resource.c). Uploads and read-backs tile on the CPU after the GPU work on the BO; other textures stay linear
+  and are not sampled. Depth textures keep the depth layout (driver_zs).
 - color_2d: RS copies of a whole tiled BO to linear rows or to the same layout, through its tile status, and RS fills
   of whole tiled BOs. The window has to be a multiple of 16 × 4. Split sources only at their padded height.
 - Display BOs get the native layout too (FbDev::tile_scanout): the display shows linear rows only, so presenting is
@@ -86,6 +92,14 @@ same plan. A draw:
   element is a stretch of its own (NONCONSECUTIVE, END = its size). Up to 10 elements (16 with HALTI0), strides up
   to 255 bytes (4095 with HALTI2), as many streams as the core has;
 - flushes colour and depth caches and stalls RA→PE ahead of each draw, as resolves of the same batch may precede it;
+  draws that sample also flush both texture caches, after an FE→PE stall (Mesa etnaviv_emit.c does so before HALTI5);
+- samplers: the state TE (12 units before HALTI1 at 0x2000, 32 from HALTI1 at 0x10000; fragment units from 0, vertex
+  units from 8, or 16 from HALTI1). SIZE and LOG_SIZE are those of the base level, the LOD addresses start there, and
+  the LOD range is clamped to the levels in 5.5 fixed point. Without mipmaps the range is 0 or 1/32, so that the sign
+  of the LOD still picks the minification or magnification filter. The texture swizzle (HALTI0) is composed with the
+  format's own (R8 is L8 with green and blue 0). Colour target BOs sample in place when the TE reads their layout:
+  tiled (rows padded to 16 need TEXTURE_HALIGN) or supertiled (SUPERTILED_TEXTURE); their cleared tiles are resolved
+  first. Unused units get CONFIG0 0;
 - PA: viewport in 16.16 and float, provoking vertex, cull of CW/CCW (front faces are CCW with kPipeRsFrontCcw, y
   down), flat shading when a varying is flat (BYPASS_FLAT on the others); SE: scissor with Mesa's margins, depth offset
   with the unit of the depth format (2/2^bits, as the shared software pipe);
@@ -99,7 +113,11 @@ polygon modes, instancing, queries, stream output and stores, multisampling, sev
 depth clamp, two-sided colour, polygon stipple, rasterizer discard, polygon offset clamp, clip distances, depth bounds,
 dual source blending, separate stencil targets, FragCoord from the bottom, 32-bit indices without the feature, primitive
 restart before HALTI0, linear or foreign targets, shaders the compiler declines, and memory the GPU cannot reach.
-The caps report no texture units until textures are implemented.
+Textures: cube maps, 3D and array textures, views, linear textures, split (two-pipe) colour targets, shadow
+comparison, unnormalized coordinates, CLAMP_TO_BORDER, GL_CLAMP and mirror-clamp (the state TE has no border colour),
+and without NON_POWER_OF_TWO other wraps than clamp to edge or mipmaps on such textures. The caps report 8 fragment and
+4 vertex units (none on GC400), or 16 and 16 from HALTI1, no cube or 3D textures, and the TE formats as texture and
+filter formats.
 
 ## Shader compiler
 
@@ -122,7 +140,12 @@ Per generation (`shader_limits()` from the feature bits):
 - One distinct uniform per instruction unless SH_NO_ONECONST_LIMIT: the others go through a MOV to scratch.
 - Division is rcp·mul, pow is exp2(b·log2 a), round half to even from floor and frc.
 
-Not yet compiled (declined with a reason): textures, relative addressing, integer division, system values (vertex
+Textures: TEX becomes TEXLD; TXB and TXL become TEXLDB and TEXLDL with the bias or LOD in .w of the coordinate
+(Mesa etnaviv_nir_lower_texture.c); TXP divides by an RCP and MUL first; 1D textures sample row 0.5 of a 2D one.
+Vertex shaders have no derivatives: TEX becomes TEXLDL with LOD 0, TEX_ID is the unit plus the vertex base.
+Declined: TXD, TXF, TXS, gather, LOD queries, texel offsets, integer, shadow, cube, 3D and array targets.
+
+Not yet compiled (declined with a reason): relative addressing, integer division, system values (vertex
 and instance id, front face, point coordinate), more than one render target, doubles, memory, the other stages.
 
 ## Host tests
@@ -155,7 +178,12 @@ compares colour, depth and stencil. Scenes vary primitives, indices with restart
 clip range, depth range, polygon offset, scissor, depth functions and writes, two-sided stencil, blending, constant
 colour, component masks, logic ops, flat varyings, a uniform factor, the vertex format of the colour (float, half,
 8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and
-depth formats (none, D16, D24S8). Some get a second pass of the same vertices that meets the first in depth ties, and
+depth formats (none, D16, D24S8). Textured scenes draw a quad whose texture coordinates give a chosen LOD (away from
+the level switches at 0 and ½), sampled with TEX, TXB, TXL or TXP in the fragment shader or TEX/TXL in the vertex
+shader, from a texture in the driver's layout (every format the chip samples, power-of-two or not, partial mip chains,
+base and max level, swizzles) or from a colour target BO. Samplers vary wraps, filters, mip filters, bias and LOD range.
+They check the format caps, the uploads read back and the declines of what the TE cannot sample; their colour matches
+within 1 everywhere (both filter in float), so no pixel may differ. Some get a second pass of the same vertices that meets the first in depth ties, and
 some ask for something the driver has to decline. Vertices lie on the 1/16 pixel grid and w is a power of two, so
 coverage matches exactly; the tolerances are 2 (8-bit) or 1 (5/6-bit) for colour, 8 (D24) or 1 (D16) for depth.
 A few pixels per scene may differ where overlapping triangles share an edge (depth ties); scenes beyond the depth
@@ -192,9 +220,17 @@ PA and PE states) keep their old value. A draw goes through:
   the vertex rotation does not change it), stencil one- or two-sided (back
   states for CCW triangles), blending with separate alpha and the constant colour, logic op, component mask, colour
   formats X4R4G4B4 to A8R8G8B8, tiled, supertiled and split (two pixel pipes) layouts, colour and depth tile status.
+- TE (`test/model_tex.h`): the units of TE_SAMPLER (before HALTI1) or NTE_SAMPLER, for the TEX_IDs of the stage.
+  Formats of TEXTURE_FORMAT and TEXTURE_FORMAT_EXT (8888, 565, 4444, 1555, L8, A8, I8, A8L8, G8R8, A2B10G10R10,
+  the snorm formats, DXT1/3/5, ETC2 and EAC), sRGB, CONFIG1 swizzles, HALIGN four, sixteen and supertiled, wrap
+  repeat, mirror and clamp to edge, nearest and linear filters, mipmaps none, nearest and linear, LOD from the coarse
+  derivatives of the quad, bias and range of LOD_CONFIG, TEXLDB and TEXLDL. Errors: TEXLD in a vertex shader, sampling a
+  unit that is off or without a texture cache flush since the last draw, LOG_SIZE that does not match SIZE, features
+  the core lacks.
 
 Not modelled (the model reports an error): points and lines, fill modes other than solid, W depth, dithering,
-vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, instanced draws, textures.
+vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, instanced draws; texture types other than
+2D, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer filtering, ASTC, texture arrays and TS.
 
 ## Unverified on hardware
 
@@ -217,13 +253,19 @@ vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, instanced 
   - RA_CONTROL LAST_VARYING_2X has to match a last varying of one or two components (Mesa sets it so);
   - PS output without SATURATE_RT0 outside [0, 1] is an error, as is OVERWRITE with blending or a partial mask;
   - TRIANGLE_FAN and TRIANGLE_STRIP provoking vertices as in GL;
-  - snorm vertices: max(x / 127, −1) (GL's rule) with NORMALIZE on.
+  - snorm vertices: max(x / 127, −1) (GL's rule) with NORMALIZE on;
+  - TE: sampling in float as GL describes it; the LOD from coarse derivatives (lane 1 − lane 0, lane 2 − lane 0), not
+    quantized; minification when the clamped LOD is above 0; nearest mip level ceil(λ + ½) − 1; the sampler bias of
+    LOD_CONFIG added for TEXLDL too; sRGB decoded before filtering; DXT1 with punch-through alpha; every TEXLD needs
+    a texture cache flush ahead of the draw.
 - Draws:
   - VS_LOAD_BALANCING is not written, nor the single-buffer bits of PE_LOGIC_OP (GC3000), nor any PE state of a
     second render target;
   - STENCIL_CONFIG_EXT2 (back masks) is written on cores before HALTI as well;
   - the cache flush and RA→PE stall ahead of every draw (may be more than needed);
-  - draws without any fetched vertex input are declined (whether the FE takes zero elements is not known).
+  - draws without any fetched vertex input are declined (whether the FE takes zero elements is not known);
+  - textures: the per-level layout (each level padded to its own HALIGN), the 64-byte level alignment, the meaning of
+    HALIGN sixteen and of LOG_SIZE, sampling colour targets in place, enabling the LOD bias without mipmaps.
 - Not implemented:
   - the BLT engine (GC7000 copies and clears; these cores have no RS and are not attached yet);
   - the PPU flop reset of some cores;

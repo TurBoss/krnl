@@ -26,8 +26,15 @@ struct Core3d {
     uint32_t instructions = 256;   // above 256: unified instruction states (0xc000) with VS/PS ranges
     bool icache = false;           // INSTRUCTION_CACHE cores: NEWRANGE states
     bool pipe_addr = true;         // PE_PIPE_COLOR/DEPTH_ADDR (HALTI0 and later), else PE_COLOR/DEPTH_ADDR
+    uint32_t ps_units = 8, vs_units = 4, vs_unit_base = 8; // TE units of the stages
+    bool npot = true, dxt = false, tex_halign = false, super_tex = false; // NON_POWER_OF_TWO, DXT, TEXTURE_HALIGN, SUPERTILED_TEXTURE
 };
 namespace m3 {
+// Registers of a TE unit (M state_3d.xml TE_SAMPLER / NTE_SAMPLER)
+struct TeRegs {
+    uint32_t config0, size, log_size, lod, config3d, config1, linear_stride;
+    uint32_t addr[14];
+};
 struct Vert {
     float pos[4] = {};    // clip position
     float var[16][4] = {}; // varyings
@@ -223,6 +230,10 @@ struct Gpu {
             raise(v & 0x1fu);
             break;
         case 0x3810: ++tlb_flushes; break;
+        case 0x380c:
+            if (v & 4u) tex_flushed_ps = true;
+            if (v & 16u) tex_flushed_vs = true;
+            break;
         case 0x0184: // MMUv2 configuration: master table address, or a flush with the mode mask
             if (v & 0x10u) ++tlb_flushes;
             if (!(v & 0x8u)) mtlb = v & 0xfffffc00u;
@@ -316,6 +327,11 @@ struct Gpu {
     Layout pe_layout(bool depth, uint32_t cpp) const;
     void pe_ts_touch(bool depth, uint64_t addr, bool write);
     void draw(uint64_t pc, bool indexed);
+    bool te_regs(uint32_t unit, m3::TeRegs& r) const;
+    void texture(const gcsim::TexReq& q, uint32_t out[4][gcsim::kLanes], bool ps);
+    // Texture caches flushed since the last draw (flushed), and so before this one (ok)
+    bool tex_flushed_ps = false, tex_flushed_vs = false, tex_ok_ps = false, tex_ok_vs = false;
+    uint64_t texels = 0;
     void triangle(const m3::Vert& a, const m3::Vert& b, const m3::Vert& c, const m3::Vert& prov);
     void setup(const m3::Vert& a, const m3::Vert& b, const m3::Vert& c, const m3::Vert& prov);
     void quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const float* iw, const m3::Vert& prov, bool cw);
@@ -333,3 +349,4 @@ struct Gpu {
 } // namespace gcm
 
 #include "drivers/vivante-gc/test/model3d.h"
+#include "drivers/vivante-gc/test/model_tex.h"

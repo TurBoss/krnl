@@ -16,6 +16,7 @@ struct ShaderLimits {
     uint32_t temps = 64, uniforms = 168, instructions = 256, varyings = 8;
     bool sign_floor_ceil = false, sqrt_trig = false, fast_transcendentals = false;
     bool one_const_limit = true;
+    uint32_t fs_units = 8, vs_units = 4, vs_sampler_base = 8; // sampler units, TEX_ID of vertex unit 0
     bool ints() const { return halti >= 2; }       // integer types and opcodes, booleans 0 / ~0
     bool immediates() const { return halti >= 2; } // inline immediates in register group 7
 };

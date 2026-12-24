@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/vivante-gc/draw.h"
+#include "drivers/vivante-gc/tex.h"
 #include "core/mem.h"
 #include "drivers/fb_drv.h"
 
@@ -113,6 +114,15 @@ struct Stream {
     uint64_t bytes = 0; // reached by the draw
 };
 
+// A sampler unit the draw uses; colour targets bound as textures resolve their cleared tiles first
+struct TexUse {
+    uint32_t hw = 0; // TE unit
+    TexState s;
+    uint64_t off = 0, bytes = 0;
+    bool target = false;
+    Target tgt;
+};
+
 // Everything a draw needs, worked out without emitting anything
 struct Plan {
     Variant *vs = nullptr, *fs = nullptr;
@@ -130,6 +140,8 @@ struct Plan {
     int32_t color_out = -1; // FS output register of the colour, -1: none
     uint32_t prim = 0;
     bool nothing = false;   // culled or scissored away
+    uint32_t ntex = 0;
+    TexUse tex[te::kNUnits];
 };
 
 bool decline(FbDev* self, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) { return pipe_decline(*self, why, val); }
@@ -245,6 +257,47 @@ bool plan_varyings(FbDev* self, const P::State& st, const S::Module& vs_ir, cons
     return true;
 }
 
+// Samplers of both stages: textures in the driver's layout, or colour targets in a layout the TE reads
+bool plan_textures(FbDev* self, const Device& d, const P::State& st, Plan& p) {
+    p.ntex = 0;
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        const uint32_t stage = pass ? P::kStageFs : 0u;
+        const S::Module& m = pass ? *st.fs_ir : *st.vs_ir;
+        for (const S::Sampler& smp : m.samplers) {
+            const uint32_t hw = smp.unit + (pass ? 0 : g_lim.vs_sampler_base);
+            bool seen = false;
+            for (uint32_t i = 0; i < p.ntex; ++i) seen |= p.tex[i].hw == hw;
+            if (seen) continue;
+            if (smp.unit >= P::kMaxUnits || p.ntex >= te::kNUnits) return decline(self, "texture unit", smp.unit);
+            const P::TexBinding& b = st.tex[stage][smp.unit];
+            if (!b.bound()) return decline(self, "texture unit without a texture", smp.unit);
+            const abi::PipeTexTarget want = smp.target == S::TexTarget::k1D ? abi::PipeTexTarget::k1D : abi::PipeTexTarget::k2D;
+            if (b.tex.target != want) return decline(self, "texture target", static_cast<uint32_t>(b.tex.target));
+            TexUse& u = p.tex[p.ntex];
+            u = TexUse{};
+            TexLayout l;
+            if (b.tex.driver_layout) {
+                if (!tex_layout(d.id, b.tex, l) || b.tex.mem.size < l.size) return decline(self, "texture layout");
+                u.bytes = l.size;
+            } else if ((b.tex.tiling & ~0xffu) == kTilingTag && b.tex.levels == 1) {
+                P::Surface s;
+                s.mem = b.tex.mem, s.fmt = b.tex.fmt, s.width = b.tex.width, s.height = b.tex.height, s.tiling = b.tex.tiling;
+                if (!target_of(s, false, u.tgt) || !target_tex_layout(d.id, b.tex.fmt, u.tgt.s, l))
+                    return decline(self, "colour target in a layout the TE cannot read");
+                u.target = true, u.bytes = u.tgt.bytes;
+            } else {
+                return decline(self, "linear texture");
+            }
+            const uint32_t gpu = u.target ? u.tgt.gpu : gpu_addr(b.tex.mem.vram);
+            if (const char* why = tex_state(d.id, b, l, gpu, u.s)) return decline(self, why);
+            u.hw = hw, u.off = u.target ? u.tgt.off : b.tex.mem.vram;
+            if (!reachable(u.off, u.bytes)) return decline(self, "display memory not mapped");
+            ++p.ntex;
+        }
+    }
+    return true;
+}
+
 bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     const Device& d = *g_pipe.dev;
     if (d.id.has(Feat::kBltEngine)) return decline(self, "BLT engine cores are not implemented");
@@ -302,6 +355,7 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     if (d.id.instruction_count > 256 ? vn + pn > d.id.instruction_count : vn > 256 || pn > 256)
         return decline(self, "shader instructions", vn + pn);
     if (!plan_vertex(self, d, st, dr, *st.vs_ir, p) || !plan_varyings(self, st, *st.vs_ir, *st.fs_ir, p)) return false;
+    if (!plan_textures(self, d, st, p)) return false;
     // Everything the GPU reads or writes has to be mapped
     for (uint32_t i = 0; i < p.nstream; ++i)
         if (!reachable(p.streams[i].off, p.streams[i].bytes)) return decline(self, "display memory not mapped");
@@ -542,6 +596,30 @@ void emit_pe(Cmds& c, const Device& d, const P::State& st, const Plan& p) {
     c.state(ts::kMemConfig, mem);
 }
 
+// Sampler states; units the draw does not use are switched off (CONFIG0 0)
+void emit_textures(Cmds& c, const Device& d, const Plan& p) {
+    const bool nte = d.id.halti() >= 1;
+    const uint32_t units = nte ? te::kNUnits : te::kUnits;
+    uint32_t cfg0[te::kNUnits] = {};
+    for (uint32_t i = 0; i < p.ntex; ++i) cfg0[p.tex[i].hw] = p.tex[i].s.config0;
+    c.states(nte ? te::kNConfig0 : te::kConfig0, cfg0, units);
+    for (uint32_t i = 0; i < p.ntex; ++i) {
+        const TexState& s = p.tex[i].s;
+        const uint32_t u = 4 * p.tex[i].hw;
+        if (nte) {
+            c.state(te::kNSize + u, s.size), c.state(te::kNLogSize + u, s.log_size), c.state(te::kNLodConfig + u, s.lod);
+            c.state(te::kNConfig3d + u, s.config3d), c.state(te::kNConfig1 + u, s.config1), c.state(te::kNBaseLod + u, 0);
+            c.state(te::kNLinearStride + u, 0);
+            c.states(te::kNAddr + 16 * u, s.addr, s.nlod);
+        } else {
+            c.state(te::kSize + u, s.size), c.state(te::kLogSize + u, s.log_size), c.state(te::kLodConfig + u, s.lod);
+            c.state(te::kConfig3d + u, s.config3d), c.state(te::kConfig1 + u, s.config1);
+            c.state(te::kLinearStride + u, 0);
+            for (uint32_t l = 0; l < s.nlod; ++l) c.state(te::kLodAddr + u + 0x40 * l, s.addr[l]);
+        }
+    }
+}
+
 bool draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) {
     display_sync(self);
     Plan p;
@@ -557,8 +635,11 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     gpu::Vec<uint32_t> vu, pu;
     if (!uniforms(st, *st.vs_ir, p.vs->sh, 0, vu) || !uniforms(st, *st.fs_ir, p.fs->sh, P::kStageFs, pu))
         return decline(self, "constant buffer out of reach");
+    // Colour targets sampled hold every pixel first
+    for (uint32_t i = 0; i < p.ntex; ++i)
+        if (p.tex[i].target && !ts_flush(p.tex[i].tgt)) return decline(self, "texture resolve does not fit a command batch");
     const uint32_t vn = p.vs->sh.instructions(), pn = p.fs->sh.instructions();
-    const uint32_t words = 512 + 4 * (vn + pn) + static_cast<uint32_t>(vu.size() + pu.size());
+    const uint32_t words = 512 + 4 * (vn + pn) + static_cast<uint32_t>(vu.size() + pu.size()) + 64 + 64 * p.ntex;
     Cmds* c = cmds(words);
     if (!c) return decline(self, "draw does not fit a command batch", words);
     uint32_t base[P::kMaxAttribs] = {};
@@ -570,13 +651,18 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     if (dr.indexed) batch_uses(st.ib.mem.vram, st.ib.mem.size);
     if (p.has_color) batch_uses(p.color.off, p.color.bytes);
     if (p.has_zs) batch_uses(p.zs.off, p.zs.bytes);
-    // After resolves in this batch the PE starts on what the RS wrote
-    c->state(gl::kFlushCache, gl::kFlushColor | gl::kFlushDepth);
+    for (uint32_t i = 0; i < p.ntex; ++i) batch_uses(p.tex[i].off, p.tex[i].bytes);
+    // After resolves in this batch the PE starts on what the RS wrote; texture caches drop what writes since changed,
+    // after an FE to PE stall before HALTI5 (Mesa etnaviv_emit.c:268-290)
+    if (p.ntex) c->stall(sync::kFe, sync::kPe);
+    c->state(gl::kFlushCache, gl::kFlushColor | gl::kFlushDepth | (p.ntex ? gl::kFlushTexture : 0u));
+    if (p.ntex) c->state(gl::kFlushCache, gl::kFlushTextureVs);
     c->stall(sync::kRa, sync::kPe);
     emit_shaders(*c, d, p, vu, pu);
     emit_vertex(*c, d, st, dr, p, base);
     emit_raster(*c, st, p);
     emit_pe(*c, d, st, p);
+    emit_textures(*c, d, p);
     if (dr.indexed) c->draw_indexed(p.prim, dr.first, dr.count, static_cast<uint32_t>(dr.base_vertex));
     else c->draw(p.prim, dr.first, dr.count);
     return !c->full();
@@ -612,11 +698,12 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.level = c.hw_level = static_cast<uint32_t>(abi::PipeLevel::kSm3);
     c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl |
                  (g_lim.ints() ? abi::kPipeFeatInteger : 0u) | (d.id.has(Feat::kNonPowerOfTwo) ? abi::kPipeFeatNpot : 0u);
-    c.max_tex_size = c.max_cube_size = d.id.has(Feat::kTexture8k) ? 8192 : 2048;
-    c.max_tex3d_size = 0, c.max_layers = 1;
-    // No samplers until the compiler and the draws handle textures (then 8 fragment and 4 vertex units before
-    // unified samplers, Mesa etnaviv_screen.c)
-    c.max_fs_units = 0, c.max_vs_units = 0, c.max_targets = 1;
+    // 1D and 2D textures so far: the draws decline cube maps, 3D textures and arrays
+    c.max_tex_size = d.id.has(Feat::kTexture8k) ? 8192 : 2048;
+    c.max_cube_size = c.max_tex3d_size = 0, c.max_layers = 1;
+    c.max_fs_units = g_lim.fs_units < P::kMaxUnits ? g_lim.fs_units : P::kMaxUnits;
+    c.max_vs_units = g_lim.vs_units < P::kMaxUnits ? g_lim.vs_units : P::kMaxUnits;
+    c.max_targets = 1;
     c.max_attribs = d.id.has(Feat::kHalti0) ? 16 : 10, c.max_varyings = g_lim.varyings < kMaxVaryings ? g_lim.varyings : kMaxVaryings;
     c.max_cbuf_vec4s = g_lim.uniforms;
     c.max_vs_insts = c.max_fs_insts = d.id.instruction_count > 256 ? d.id.instruction_count / 2 : 256;
@@ -633,6 +720,8 @@ uint32_t fmt_caps(FbDev*, abi::PipeFmt f) {
     if (vertex_format(f, v) && (v.type != 9 || g_pipe.dev->id.has(Feat::kHalfFloat))) c |= abi::kFmtCapVertex;
     if (color_format(f, pe, cpp, swap)) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
     if (f == abi::PipeFmt::kZ16Unorm || f == abi::PipeFmt::kZ24UnormS8Uint) c |= abi::kFmtCapRender;
+    TexFmt t;
+    if (tex_format(g_pipe.dev->id, f, t)) c |= abi::kFmtCapTexture | abi::kFmtCapFilter;
     return c;
 }
 

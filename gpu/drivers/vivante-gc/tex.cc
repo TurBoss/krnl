@@ -1,0 +1,204 @@
+// Vivante GC textures: TE formats, the driver's texture layout and the sampler states of the texture engine
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/vivante-gc/tex.h"
+#include "core/shader/fmath.h"
+
+namespace fb::viv {
+
+namespace P = gpu::pipe;
+
+TexUnits tex_units(const Ident& id) {
+    TexUnits u;
+    if (id.halti() >= 1) u.fs = 16, u.vs = 16, u.vs_base = 16, u.total = te::kNUnits;
+    else u.fs = 8, u.vs = id.model == 0x400 ? 0 : 4, u.vs_base = 8, u.total = te::kUnits;
+    return u;
+}
+
+// Formats and their gates from Mesa src/etnaviv/layout/eil_format_table.yaml; sRGB needs HALTI0 (etnaviv_screen.c:440)
+bool tex_format(const Ident& id, abi::PipeFmt f, TexFmt& o) {
+    using F = abi::PipeFmt;
+    const int halti = id.halti();
+    const bool dxt = id.has(Feat::kDxt) && !id.has(Feat::kNoDxt);
+    auto set = [&](uint32_t fmt, uint32_t bytes, bool ok, bool ext = false, bool block = false, bool srgb = false) {
+        o = TexFmt{};
+        o.fmt = fmt, o.bytes = bytes, o.ext = ext, o.block = block, o.srgb = srgb;
+        return ok && (!srgb || halti >= 0);
+    };
+    switch (f) {
+    case F::kB8G8R8A8Unorm: return set(0x07, 4, true);
+    case F::kB8G8R8A8Srgb: return set(0x07, 4, true, false, false, true);
+    case F::kR8G8B8A8Unorm: return set(0x09, 4, true);
+    case F::kR8G8B8A8Srgb: return set(0x09, 4, true, false, false, true);
+    case F::kB5G6R5Unorm: return set(0x0b, 2, true);
+    case F::kB4G4R4A4Unorm: return set(0x05, 2, true);
+    case F::kB5G5R5A1Unorm: return set(0x0c, 2, true);
+    case F::kR8Unorm: // L8 with green and blue swizzled to 0
+        if (!set(0x02, 1, halti >= 0)) return false;
+        o.swz[1] = o.swz[2] = 4;
+        return true;
+    case F::kR8G8Unorm: return set(0x06, 2, halti >= 0, true);
+    case F::kR10G10B10A2Unorm: return set(0x0c, 4, halti >= 0, true);
+    case F::kR8Snorm: return set(0x0e, 1, halti >= 1, true);
+    case F::kR8G8Snorm: return set(0x0f, 2, halti >= 1, true);
+    case F::kR8G8B8A8Snorm: return set(0x11, 4, halti >= 1, true);
+    case F::kBc1Unorm: return set(0x13, 8, dxt, false, true);
+    case F::kBc1Srgb: return set(0x13, 8, dxt, false, true, true);
+    case F::kBc2Unorm: return set(0x14, 16, dxt, false, true);
+    case F::kBc2Srgb: return set(0x14, 16, dxt, false, true, true);
+    case F::kBc3Unorm: return set(0x15, 16, dxt, false, true);
+    case F::kBc3Srgb: return set(0x15, 16, dxt, false, true, true);
+    case F::kEtc2Rgb8Unorm: return set(0x00, 8, halti >= 0, true, true);
+    case F::kEtc2Rgb8Srgb: return set(0x00, 8, halti >= 0, true, true, true);
+    case F::kEtc2Rgb8A1Unorm: return set(0x01, 8, halti >= 0, true, true);
+    case F::kEtc2Rgb8A1Srgb: return set(0x01, 8, halti >= 0, true, true, true);
+    case F::kEtc2Rgba8Unorm: return set(0x02, 16, halti >= 0, true, true);
+    case F::kEtc2Rgba8Srgb: return set(0x02, 16, halti >= 0, true, true, true);
+    case F::kEacR11Unorm: return set(0x03, 8, halti >= 0, true, true);
+    case F::kEacRg11Unorm: return set(0x04, 16, halti >= 0, true, true);
+    case F::kEacRg11Snorm: return set(0x05, 16, halti >= 1, true, true);
+    case F::kEacR11Snorm: return set(0x0d, 8, halti >= 1, true, true);
+    default: return false;
+    }
+}
+
+namespace {
+
+uint32_t minify(uint32_t v, uint32_t l) { return v >> l ? v >> l : 1; }
+uint64_t align64(uint64_t v) { return (v + 63) & ~uint64_t{63}; }
+
+// Rows of 4x4 blocks without padding (Mesa etnaviv_resource.c etna_layout_multiple: compressed)
+Surf block_surf(uint32_t w, uint32_t h, uint32_t bytes) {
+    Surf s;
+    s.tiling = Tiling::kLinear, s.cpp = bytes;
+    s.width = s.padded_w = (w + 3) / 4, s.height = s.padded_h = (h + 3) / 4;
+    s.stride = s.padded_w * bytes, s.size = uint64_t{s.stride} * s.padded_h;
+    return s;
+}
+
+bool pot(uint32_t v) { return !(v & (v - 1)); }
+
+bool wrap_mode(abi::PipeWrap w, uint32_t& out) {
+    switch (w) {
+    case abi::PipeWrap::kRepeat: out = te::kWrapRepeat; return true;
+    case abi::PipeWrap::kMirroredRepeat: out = te::kWrapMirror; return true;
+    case abi::PipeWrap::kClampToEdge: out = te::kWrapClamp; return true;
+    default: return false;
+    }
+}
+
+// 5.5 fixed point, truncated as Mesa's etna_float_to_fixp55
+int32_t fixp55(float v) { return static_cast<int32_t>(v * 32.0f); }
+
+} // namespace
+
+bool tex_layout(const Ident& id, const P::Texture& t, TexLayout& l) {
+    l = TexLayout{};
+    const uint32_t max = id.has(Feat::kTexture8k) ? 8192 : 2048;
+    if (t.samples != 1 || t.driver_zs || t.stencil || t.depth != 1 || !t.levels || t.levels > te::kLevels) return false;
+    if (t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::k1D) return false;
+    if (!t.width || !t.height || t.width > max || t.height > max || !tex_format(id, t.fmt, l.fmt)) return false;
+    // Supertiles where the TE reads them, for textures that fill one (Mesa etnaviv_resource.c:735-741)
+    const bool super = !l.fmt.block && id.has(Feat::kSuperTiled) && id.has(Feat::kSupertiledTexture) && t.width >= 64 &&
+                       t.height >= 64;
+    l.halign = super ? te::kHalignSuper : te::kHalignFour;
+    l.levels = t.levels;
+    uint64_t at = 0;
+    for (uint32_t i = 0; i < t.levels; ++i) {
+        const uint32_t w = minify(t.width, i), h = minify(t.height, i);
+        if (l.fmt.block) l.lv[i] = block_surf(w, h, l.fmt.bytes);
+        else if (!surf_init(l.lv[i], super ? Tiling::kSuperTiled : Tiling::kTiled, l.fmt.bytes, w, h, 1, false)) return false;
+        l.off[i] = at, at += align64(l.lv[i].size);
+    }
+    l.size = at;
+    return true;
+}
+
+bool target_tex_layout(const Ident& id, abi::PipeFmt fmt, const Surf& s, TexLayout& l) {
+    l = TexLayout{};
+    if (!tex_format(id, fmt, l.fmt) || multi(s.tiling) || !tiled(s.tiling)) return false;
+    // Tiled rows padded to 16 for the RS need TEXTURE_HALIGN (Mesa etnaviv_texture.c etna_resource_sampler_compatible)
+    if (super(s.tiling)) {
+        if (!id.has(Feat::kSupertiledTexture)) return false;
+        l.halign = te::kHalignSuper;
+    } else if (s.padded_w == align_up(s.width, 4)) {
+        l.halign = te::kHalignFour;
+    } else if (s.padded_w == align_up(s.width, 16) && id.has(Feat::kTextureHalign)) {
+        l.halign = te::kHalignSixteen;
+    } else {
+        return false;
+    }
+    l.levels = 1, l.lv[0] = s, l.size = s.size;
+    return true;
+}
+
+void tex_rows(const TexLayout& l, uint8_t* img, uint32_t level, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+              uint8_t* rows, bool to_img) {
+    const Surf& s = l.lv[level];
+    if (!l.fmt.block) return surf_copy(s, img + l.off[level], x, y, w, h, rows, w * s.cpp, to_img);
+    const uint32_t bx = x / 4, by = y / 4, bw = (x + w + 3) / 4 - bx, bh = (y + h + 3) / 4 - by;
+    surf_copy(s, img + l.off[level], bx, by, bw, bh, rows, bw * s.cpp, to_img);
+}
+
+const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& l, uint32_t gpu, TexState& s) {
+    const P::Texture& t = b.tex;
+    const P::Sampler& sm = b.samp;
+    s = TexState{};
+    if (t.base_level >= l.levels) return "texture base level";
+    uint32_t last = t.max_level < l.levels - 1 ? t.max_level : l.levels - 1;
+    last = last < t.base_level ? t.base_level : last;
+    if (t.first_layer || (t.layers && t.layers != 1)) return "texture views";
+    if (sm.unnormalized) return "unnormalized texture coordinates";
+    if (sm.compare != abi::kPipeNone) return "shadow comparison";
+    const uint32_t w = minify(t.width, t.base_level), h = minify(t.height, t.base_level);
+    // Composed swizzle: the format's own, then the texture's; cores before HALTI0 have none (Mesa: R8 needs HALTI0)
+    uint32_t swz[4];
+    bool identity = true;
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint8_t sel = t.swizzle[k];
+        swz[k] = sel <= abi::kPipeSwzA ? l.fmt.swz[sel] : sel == abi::kPipeSwz0 ? 4u : 5u;
+        identity &= swz[k] == k;
+    }
+    if (!identity && id.halti() < 0) return "texture swizzle";
+    uint32_t wu = 0, wv = 0, wr = 0;
+    // The state TE has no border colour (that comes with the texture descriptors of HALTI5)
+    if (!wrap_mode(sm.wrap[0], wu) || (t.target != abi::PipeTexTarget::k1D && !wrap_mode(sm.wrap[1], wv)))
+        return "texture wrap mode";
+    wrap_mode(sm.wrap[2], wr);
+    const uint32_t nlod = last - t.base_level + 1;
+    const bool mip = sm.mip != abi::PipeMipFilter::kNone && nlod > 1;
+    // Without NON_POWER_OF_TWO only clamped, unmipmapped such textures work (Mesa etnaviv_texture_state.c:323-334)
+    if (!id.has(Feat::kNonPowerOfTwo) && (!pot(t.width) || !pot(t.height)) &&
+        (wu != te::kWrapClamp || (t.target != abi::PipeTexTarget::k1D && wv != te::kWrapClamp) || mip))
+        return "non-power-of-two texture with repeat or mipmaps";
+    const uint32_t min = sm.min == abi::PipeFilter::kLinear ? te::kFilterLinear : te::kFilterNearest;
+    const uint32_t mag = sm.mag == abi::PipeFilter::kLinear ? te::kFilterLinear : te::kFilterNearest;
+    const uint32_t mipf = !mip ? te::kFilterNone : sm.mip == abi::PipeMipFilter::kLinear ? te::kFilterLinear : te::kFilterNearest;
+    // LOD range in levels from the base: without mipmaps 0 or 1/32, so that the sign of the LOD still picks the filter
+    int32_t lo = 0, hi = 0;
+    if (!mip) {
+        lo = sm.min_lod > 0.0f, hi = sm.max_lod > 0.0f;
+    } else {
+        const int32_t top = static_cast<int32_t>(nlod - 1) * 32;
+        auto lod = [&](float v) { return v <= 0.0f ? 0 : v >= static_cast<float>(nlod) ? top : fixp55(v) ? fixp55(v) : 1; };
+        lo = lod(sm.min_lod), hi = lod(sm.max_lod);
+        lo = lo < top ? lo : top, hi = hi < top ? hi : top;
+    }
+    hi = hi < lo ? lo : hi;
+    const float bias = sm.lod_bias < -16.0f ? -16.0f : sm.lod_bias > 15.96875f ? 15.96875f : sm.lod_bias;
+    const uint32_t fbias = static_cast<uint32_t>(fixp55(bias)) & 0x3ffu;
+    s.config0 = te::kType2d | wu << 3 | wv << 5 | min << 7 | mipf << 9 | mag << 11 | (l.fmt.ext ? 0u : l.fmt.fmt << 13);
+    s.size = w | h << 16;
+    namespace fm = gpu::fmath;
+    s.log_size = static_cast<uint32_t>(fixp55(fm::log2(static_cast<float>(w)))) |
+                 static_cast<uint32_t>(fixp55(fm::log2(static_cast<float>(h)))) << 10 | (l.fmt.srgb ? 0x80000000u : 0u);
+    s.lod = (fbias ? 1u : 0u) | static_cast<uint32_t>(hi) << 1 | static_cast<uint32_t>(lo) << 11 | fbias << 21;
+    s.config3d = 1u | wr << 28;
+    s.config1 = (l.fmt.ext ? l.fmt.fmt : 0u) | swz[0] << 8 | swz[1] << 12 | swz[2] << 16 | swz[3] << 20 | l.halign << 26;
+    s.nlod = nlod;
+    for (uint32_t i = 0; i < nlod; ++i) s.addr[i] = gpu + static_cast<uint32_t>(l.off[t.base_level + i]);
+    return nullptr;
+}
+
+} // namespace fb::viv

@@ -108,6 +108,7 @@ struct Chip {
     bool super, fast_clear, single;
     int halti = -1;
     uint32_t instructions = 256, streams = 1;
+    bool npot = true, dxt = false, tex_halign = false, super_tex = false;
 };
 
 constexpr uint64_t kDisplayBytes = 1u << 20;
@@ -128,7 +129,12 @@ struct Rig {
         d.id.feat[1] = 1u << 10 | (c.super ? 1u << 12 : 0u);
         if (c.single) d.id.feat[5] |= 1u << 6;
         // Shader cores: SIGN_FLOOR_CEIL, SQRT_TRIG, half floats, 32-bit indices, non-power-of-two, the HALTI levels
-        d.id.feat[0] |= 1u << 31, d.id.feat[1] |= 1u << 16 | 1u << 20, d.id.feat[2] |= 1u << 11 | 1u << 21;
+        d.id.feat[0] |= 1u << 31, d.id.feat[1] |= 1u << 16 | 1u << 20, d.id.feat[2] |= 1u << 11;
+        // Textures: NON_POWER_OF_TWO, DXT_TEXTURE_COMPRESSION, TEXTURE_HALIGN, SUPERTILED_TEXTURE
+        if (c.npot) d.id.feat[2] |= 1u << 21;
+        if (c.dxt) d.id.feat[0] |= 1u << 3;
+        if (c.tex_halign) d.id.feat[2] |= 1u << 20;
+        if (c.super_tex) d.id.feat[3] |= 1u << 3;
         if (c.halti >= 0) d.id.feat[2] |= 1u << 23;
         if (c.halti >= 1) d.id.feat[3] |= 1u << 11;
         if (c.halti >= 2) d.id.feat[5] |= 1u << 16;
@@ -137,6 +143,9 @@ struct Rig {
         g.pixel_pipes = c.pipes, g.single_buffer = c.single, g.ts_bits = d.id.ts_bits_per_tile();
         g.core.halti = c.halti, g.core.streams = c.streams, g.core.instructions = c.instructions;
         g.core.pipe_addr = c.pipes > 1;
+        g.core.npot = c.npot, g.core.dxt = c.dxt, g.core.tex_halign = c.tex_halign, g.core.super_tex = c.super_tex;
+        g.core.ps_units = c.halti >= 1 ? 16 : 8, g.core.vs_units = c.halti >= 1 ? 16 : 4;
+        g.core.vs_unit_base = c.halti >= 1 ? 16 : 8;
         g.core.sh.halti = c.halti, g.core.sh.sign_floor_ceil = g.core.sh.sqrt_trig = true;
         g.core.sh.temps = 64, g.core.sh.uniforms = 168;
         static abi::IoRing ring{};
