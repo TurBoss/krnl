@@ -79,7 +79,8 @@ void ff_tex_env(Vec<char>& fs, const FfKey& key, uint32_t u) {
                 break;
             case GL_SUBTRACT: arg(0, alpha), add(" - "), arg(1, alpha); break;
             case GL_DOT3_RGB: case GL_DOT3_RGBA:
-                add("4.0 * dot("), arg(0, false), add(" - 0.5, "), arg(1, false), add(" - 0.5)");
+                // an alpha operand stands for all three channels (GL 2.1 table 3.24)
+                add("4.0 * dot(vec3("), arg(0, false), add(") - 0.5, vec3("), arg(1, false), add(") - 0.5)");
                 break;
             default: arg(0, alpha), add(" * "), arg(1, alpha); break;
             }
