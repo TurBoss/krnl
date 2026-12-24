@@ -247,6 +247,7 @@ GRUB passes the option on: `chainloader /BOOTX64.EFI efi=take`.
 | SHM mapping lookups during the free-range search | `VmMap::shm_overlap()` | linear in mapped SHM objects per step |
 | persistent server SHM caches | `usr::ShmVaMap` users | objects of ended clients stay pinned until other clients come (gpu-srv: until the client exits) |
 | `mprotect()` in libc is a no-op | `user/libc/libc.cc` | |
+| kernel device mappings (`map_mmio`) on i386: 12 MiB | `hal/x86/pc-bios/hal.cc` | they grow into free kernel PDEs, but the 3G/1G layout leaves only one beside the two boot PDEs: the direct map runs to PDE 1017. Ending the direct map at the top of RAM lifts this |
 | libc heap (`grow_heap`) maps eagerly and never unmaps | `user/libc/libc.cc` | |
 
 ## Target design

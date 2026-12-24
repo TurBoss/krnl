@@ -519,11 +519,19 @@ constexpr size_t kEcamPdeIdx = kEcamWinVa >> 22;
 constexpr size_t kVdsoPdeIdx = 0xFF000000u >> 22; // PDE 1020: [0xFF000000..0xFF000FFF] (1-page read/exec vDSO)
 alignas(4096) uint32_t g_vdso_pt[1024]{};
 alignas(4096) uint8_t  g_vdso_page[4096]{};
-// Kernel device mappings after boot: page tables in every address space from the start, so only PTEs change
+// Kernel device mappings after boot: the boot PDEs, then free kernel PDEs taken when needed and copied into every
+// address space (g_kpd_lock orders that against the copy of the kernel half into a new one). Lock order: g_mmio_lock, then
+// the PMM lock (alloc_pt_page) or g_kpd_lock; nothing is allocated or freed under g_kpd_lock, nothing takes g_mmio_lock.
 constexpr uintptr_t kMmioWinVa = 0xFF400000u;
-constexpr size_t kMmioPdes = 2, kMmioPdeIdx = kMmioWinVa >> 22, kMmioPages = kMmioPdes * 1024u;
-alignas(4096) uint32_t g_mmio_pt[kMmioPdes * 1024u]{};
-uint32_t g_mmio_lock = 0;
+constexpr size_t kMmioBootPdes = 2, kMmioPdeIdx = kMmioWinVa >> 22;
+alignas(4096) uint32_t g_mmio_pt[kMmioBootPdes * 1024u]{};
+uint32_t g_mmio_pdes[1024 / 32]{};
+uint32_t g_mmio_lock = 0, g_kpd_lock = 0;
+void spin_lock(uint32_t& l) {
+    while (__atomic_exchange_n(&l, 1u, __ATOMIC_ACQUIRE)) asm volatile("pause");
+}
+void spin_unlock(uint32_t& l) { __atomic_store_n(&l, 0u, __ATOMIC_RELEASE); }
+void vm86_set_kernel_pde(size_t i, uint32_t pde);
 enum class FastSyscall : uint8_t { kInt80 = 0, kSysenter, kAmdSyscall };
 FastSyscall g_fast_syscall = FastSyscall::kInt80;
 bool g_pat_wc = false;
@@ -564,7 +572,10 @@ void init_paging_pse() {
     g_kern_pd[kVdsoPdeIdx] = virt_to_phys(&g_vdso_pt[0]) | kPdePresent | (1u << 2);
 
     g_kern_pd[kApicPdeIdx] = 0xFEC00000u | kPdePresent | kPdeRw | kPdePcd | kPdePs4M | gbit;
-    for (size_t i = 0; i < kMmioPdes; ++i) g_kern_pd[kMmioPdeIdx + i] = virt_to_phys(&g_mmio_pt[i * 1024u]) | kPdePresent | kPdeRw;
+    for (size_t i = 0; i < kMmioBootPdes; ++i) {
+        g_kern_pd[kMmioPdeIdx + i] = virt_to_phys(&g_mmio_pt[i * 1024u]) | kPdePresent | kPdeRw;
+        g_mmio_pdes[(kMmioPdeIdx + i) >> 5] |= 1u << ((kMmioPdeIdx + i) & 31u);
+    }
 
     const uint32_t pd_phys = virt_to_phys(&g_kern_pd[0]);
     uint32_t cr4_bits = has_pge ? 0x00000090u : 0x00000010u; // PSE | (PGE)
@@ -652,8 +663,10 @@ hal::AspaceId aspace_create() {
     }
     auto* pd = reinterpret_cast<uint32_t*>(phys_ptr(pd_pa));
     for (size_t i = 0; i < 768; ++i) pd[i] = 0;
+    spin_lock(g_kpd_lock);
     for (size_t i = 768; i < 1024; ++i) pd[i] = g_kern_pd[i];
     g_aspaces.get(id)->pd = pd;
+    spin_unlock(g_kpd_lock);
     return id;
 }
 
@@ -667,7 +680,10 @@ void aspace_destroy(hal::AspaceId aspace) {
         const uint32_t cr3 = virt_to_phys(&g_kern_pd[0]);
         asm volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
     }
+    spin_lock(g_kpd_lock);
     uint32_t* pd = r->pd;
+    r->pd = nullptr;
+    spin_unlock(g_kpd_lock);
     if (pd && g_callbacks && g_callbacks->free_pt_page) {
         for (size_t i = 0; i < 768; ++i) {
             if ((pd[i] & 1u) != 0u) {
@@ -1316,37 +1332,87 @@ void init_secondary_cpus() {
     delay_us(10000);
 }
 
-// First fit over the window's PTEs, 0 is free; uncached, not global, so a CR3 load drops them
+bool mmio_pde(size_t i) { return i < 1024 && (g_mmio_pdes[i >> 5] >> (i & 31u) & 1u); }
+
+uint32_t* mmio_pte(uintptr_t va) {
+    return mmio_pde(va >> 22) ? reinterpret_cast<uint32_t*>(phys_ptr(g_kern_pd[va >> 22] & ~0xFFFu)) + (va >> 12 & 1023u) : nullptr;
+}
+
+// A free kernel PDE, next to the mapping PDEs where there is one, in the kernel's directory and every copy of it
+bool mmio_grow() {
+    if (!g_callbacks || !g_callbacks->alloc_pt_page) return false;
+    size_t pick = 0;
+    for (size_t i = 1023; i >= 768; --i) {
+        if (g_kern_pd[i]) continue;
+        if (mmio_pde(i - 1) || mmio_pde(i + 1)) {
+            pick = i;
+            break;
+        }
+        if (!pick) pick = i;
+    }
+    if (!pick) return false;
+    const hal::PhysAddr pt = g_callbacks->alloc_pt_page();
+    if (!pt || !phys_ptr(pt) || pt >= 0x100000000ULL) {
+        if (pt && g_callbacks->free_pt_page) g_callbacks->free_pt_page(pt);
+        return false;
+    }
+    __builtin_memset(reinterpret_cast<void*>(phys_ptr(pt)), 0, 4096);
+    const uint32_t pde = static_cast<uint32_t>(pt) | 0x3u; // P | RW
+    spin_lock(g_kpd_lock);
+    g_kern_pd[pick] = pde;
+    g_aspaces.for_each([&](hal::AspaceId, AspaceRec& r) { if (r.pd) r.pd[pick] = pde; });
+    vm86_set_kernel_pde(pick, pde);
+    g_mmio_pdes[pick >> 5] |= 1u << (pick & 31u);
+    spin_unlock(g_kpd_lock);
+    return true;
+}
+
+// First fit over the PTEs of the mapping PDEs, 0 is free; uncached, not global, so a CR3 load drops them. Not from
+// interrupt context, like unmap_mmio.
 void* map_mmio(hal::PhysAddr pa, size_t len) {
     const hal::PhysAddr first = pa & ~hal::PhysAddr{0xFFFu};
     const size_t pages = static_cast<size_t>((pa + len - first + 0xFFFu) >> 12);
-    if (!len || pa + len > 0x100000000ULL || pages > kMmioPages) return nullptr;
-    while (__atomic_exchange_n(&g_mmio_lock, 1u, __ATOMIC_ACQUIRE)) asm volatile("pause");
-    size_t at = 0, run = 0;
-    for (size_t i = 0; i < kMmioPages && run < pages; ++i) {
-        run = g_mmio_pt[i] ? 0 : run + 1;
-        if (run == 1) at = i;
+    if (!len || pa + len > 0x100000000ULL || pages > (1024u - 768u) * 1024u) return nullptr;
+    spin_lock(g_mmio_lock);
+    uintptr_t at = 0;
+    for (;;) {
+        size_t run = 0;
+        for (size_t d = 768; d < 1024 && run < pages; ++d) {
+            if (!mmio_pde(d)) {
+                run = 0;
+                continue;
+            }
+            const auto* pt = reinterpret_cast<const uint32_t*>(phys_ptr(g_kern_pd[d] & ~0xFFFu));
+            for (size_t k = 0; k < 1024 && run < pages; ++k) {
+                run = pt[k] ? 0 : run + 1;
+                if (run == 1) at = d << 22 | k << 12;
+            }
+        }
+        if (run == pages || !mmio_grow()) {
+            if (run != pages) at = 0;
+            break;
+        }
     }
-    if (run == pages)
-        for (size_t i = 0; i < pages; ++i) g_mmio_pt[at + i] = static_cast<uint32_t>(first + i * 4096u) | 0x1Bu; // P | RW | PWT | PCD
-    __atomic_store_n(&g_mmio_lock, 0u, __ATOMIC_RELEASE);
-    return run == pages ? reinterpret_cast<void*>(kMmioWinVa + at * 4096u + static_cast<uintptr_t>(pa - first)) : nullptr;
+    for (size_t i = 0; at && i < pages; ++i) *mmio_pte(at + i * 4096u) = static_cast<uint32_t>(first + i * 4096u) | 0x1Bu; // P | RW | PWT | PCD
+    spin_unlock(g_mmio_lock);
+    return at ? reinterpret_cast<void*>(at + static_cast<uintptr_t>(pa - first)) : nullptr;
 }
 
 void unmap_mmio(void* p, size_t len) {
-    const uintptr_t va = reinterpret_cast<uintptr_t>(p);
-    if (va < kMmioWinVa || va >= kMmioWinVa + kMmioPages * 4096u || !len) return;
-    const size_t at = (va - kMmioWinVa) >> 12, pages = ((va & 0xFFFu) + len + 0xFFFu) >> 12;
-    while (__atomic_exchange_n(&g_mmio_lock, 1u, __ATOMIC_ACQUIRE)) asm volatile("pause");
-    for (size_t i = at; i < at + pages && i < kMmioPages; ++i) {
-        g_mmio_pt[i] = 0x2u; // held until every CPU dropped it
-        asm volatile("invlpg (%0)" : : "r"(kMmioWinVa + i * 4096u) : "memory");
+    const uintptr_t va = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{0xFFFu};
+    const size_t pages = ((reinterpret_cast<uintptr_t>(p) & 0xFFFu) + len + 0xFFFu) >> 12;
+    if (!len || !mmio_pte(va)) return;
+    spin_lock(g_mmio_lock);
+    for (size_t i = 0; i < pages; ++i) {
+        if (uint32_t* e = mmio_pte(va + i * 4096u)) *e = 0x2u; // held until every CPU dropped it
+        asm volatile("invlpg (%0)" : : "r"(va + i * 4096u) : "memory");
     }
-    __atomic_store_n(&g_mmio_lock, 0u, __ATOMIC_RELEASE);
+    spin_unlock(g_mmio_lock);
     if (g_callbacks && g_callbacks->tlb_shootdown_all) g_callbacks->tlb_shootdown_all();
-    while (__atomic_exchange_n(&g_mmio_lock, 1u, __ATOMIC_ACQUIRE)) asm volatile("pause");
-    for (size_t i = at; i < at + pages && i < kMmioPages; ++i) g_mmio_pt[i] = 0;
-    __atomic_store_n(&g_mmio_lock, 0u, __ATOMIC_RELEASE);
+    spin_lock(g_mmio_lock);
+    for (size_t i = 0; i < pages; ++i)
+        if (uint32_t* e = mmio_pte(va + i * 4096u)) *e = 0;
+    spin_unlock(g_mmio_lock);
 }
 
 void tlb_flush_cpu() {
@@ -1697,6 +1763,13 @@ struct Vm86Vm : hal::Vm, hal::Vcpu { // with one CPU
 };
 Vm86Vm g_vm86_vms[kMaxVm86Vms]{};
 
+namespace {
+void vm86_set_kernel_pde(size_t i, uint32_t pde) {
+    for (Vm86Vm& vm : g_vm86_vms)
+        if (vm.used && vm.pd) vm.pd[i] = pde;
+}
+} // namespace
+
 // The VM that this is, or nullptr for one of VT-x
 template <class T> Vm86Vm* vm86_of(T& handle) {
     auto* vm = static_cast<Vm86Vm*>(&handle);
@@ -1816,6 +1889,7 @@ Vm86Vm* vm86_create_op() {
         if (!pd_pa) return nullptr;
         auto* pd = reinterpret_cast<uint32_t*>(phys_ptr(pd_pa));
         for (size_t j = 0; j < 768; ++j) pd[j] = 0;
+        spin_lock(g_kpd_lock);
         for (size_t j = 768; j < 1024; ++j) pd[j] = g_kern_pd[j];
         pd[kVdsoPdeIdx] = 0;
 
@@ -1823,6 +1897,7 @@ Vm86Vm* vm86_create_op() {
         vm = Vm86Vm{};
         vm.used = true;
         vm.pd = pd;
+        spin_unlock(g_kpd_lock);
         vm.vif = false;
         vm.regs.eflags = 0x00020202u; // VM=1, IF=1, IOPL=0, bit1=1
         vm.regs.eip = 0x0000u;
@@ -1837,6 +1912,9 @@ Vm86Vm* vm86_create_op() {
 }
 
 void vm86_destroy_op(Vm86Vm& vm) {
+    spin_lock(g_kpd_lock);
+    vm.used = false;
+    spin_unlock(g_kpd_lock);
     if (g_callbacks && g_callbacks->free_pt_page) {
         for (uint32_t i = 0; i < vm.descriptors; i += kDescriptorsPerPage) g_callbacks->free_pt_page(*vm_pte(vm, kVmLdt + i * 8u) & ~0xFFFu);
         for (size_t j = 0; j < 768; ++j)

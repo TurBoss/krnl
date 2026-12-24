@@ -1550,26 +1550,34 @@ const hal::KernelCallbacks g_callbacks{
     .tlb_shootdown_all = tlb_shootdown_all,
 };
 
-// A kernel device mapping made after the first address space exists reaches the device from that one too
+// A kernel device mapping made after the first address space exists reaches the device from that one too. With a large
+// framebuffer the mappings take more than the 8 MiB the i386 HAL sets up at boot, and the last one is checked.
 void check_runtime_mmio(hal::AspaceId as) {
     if (!g_hal->unmap_mmio || as == hal::kInvalidAspace) return;
+    constexpr size_t kChunk = 1u << 20, kChunks = 9;
     for (const PciDevice& d : g_pci_devs) {
         if (d.cls != abi::kPciClassDisplay) continue;
         for (const auto& b : d.bars) {
             if (!(b.flags & abi::kPciBarPrefetch) || (b.flags & abi::kPciBarIo) || !b.addr || b.size < 4096u) continue;
-            auto* p = static_cast<volatile uint32_t*>(g_hal->map_mmio(g_boot->pci_mem_phys + b.addr, 4096u));
+            const size_t n = b.size >= kChunk * kChunks ? kChunks : 1, len = n > 1 ? kChunk : 4096u;
+            volatile uint32_t* map[kChunks]{};
+            bool all = true;
+            for (size_t i = 0; i < n; ++i)
+                all &= (map[i] = static_cast<volatile uint32_t*>(g_hal->map_mmio(g_boot->pci_mem_phys + b.addr + i * len, len))) != nullptr;
             uint32_t want = 0, seen = ~0u;
-            if (p) {
+            if (all) {
+                volatile uint32_t* p = map[n - 1];
                 const uint32_t old = p[0];
                 p[0] = want = old ^ 0x5a3c96e1u;
                 g_hal->aspace_switch(as);
                 seen = p[0];
                 g_hal->aspace_switch(0);
                 p[0] = old;
-                g_hal->unmap_mmio(const_cast<uint32_t*>(p), 4096u);
             }
-            kwrite("[kern] runtime mmio: %02x:%02x.%u framebuffer seen from the first address space %s\n", d.bus, d.slot, d.func,
-                   seen == want ? "ok" : "FAILED");
+            for (size_t i = 0; i < n; ++i)
+                if (map[i]) g_hal->unmap_mmio(const_cast<uint32_t*>(map[i]), len);
+            kwrite("[kern] runtime mmio: %02x:%02x.%u framebuffer seen from the first address space %s (%u KiB mapped)\n", d.bus,
+                   d.slot, d.func, seen == want ? "ok" : "FAILED", static_cast<unsigned>(n * len / 1024u));
             return;
         }
     }
