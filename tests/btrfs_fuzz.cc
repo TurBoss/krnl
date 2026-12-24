@@ -26,6 +26,7 @@ void free(void* p) { std::free(p); }
 
 #define KRNL_LRU_CACHE_HOST_TEST
 #include "btrfs.h"
+#include "scrub.h"
 
 namespace {
 
@@ -178,6 +179,7 @@ struct Fuzz : Model {
     std::string image;
     Disk disk;
     std::unique_ptr<btrfs::BtrfsFs> fs;
+    std::unique_ptr<btrfs::Scrub> scrub; // goes on between the operations
     struct Open {
         btrfs::BtrfsInode inode;
         std::shared_ptr<const Bytes> content;
@@ -186,7 +188,7 @@ struct Fuzz : Model {
     std::mt19937 random;
     std::set<unsigned long long> removed; // subvolumes
     std::map<uint64_t, size_t> short_ends; // inodes of mkfs.btrfs, where the last sector is not full
-    size_t done = 0, refused = 0, copies = 0, groups = 0, cuts = 0, silent = 0, snapshots = 0, deleted = 0, links = 0;
+    size_t done = 0, refused = 0, copies = 0, groups = 0, cuts = 0, silent = 0, snapshots = 0, deleted = 0, links = 0, scrubs = 0;
     std::map<uint64_t, Model> committed; // what a power cut leaves, by generation
 
     template <class T> auto pick(T& from) { return std::next(from.begin(), static_cast<long>(random() % from.size())); }
@@ -236,10 +238,24 @@ struct Fuzz : Model {
         ++cuts;
     }
 
+    void scrub_step() {
+        const auto& n = scrub->counts;
+        for (unsigned i = random() % 4; i > 0 && scrub->running(); --i) scrub->step();
+        CHECK(n.read_errors + n.csum_errors + n.verify_errors + n.no_csum + n.unverified + n.uncorrectable == 0);
+        CHECK(n.super_errors == 0 || cuts != 0); // a power cut can lose the write of a copy
+        if (scrub->running()) return;
+        CHECK(scrub->state == btrfs::Scrub::State::kFinished && n.tree_extents != 0);
+        ++scrubs;
+        scrub->start(false);
+    }
+
     void mount() {
+        scrub.reset();
         fs = std::make_unique<btrfs::BtrfsFs>();
         fs->io = io_of(disk);
         CHECK(fs->probe_and_mount(true) && !fs->read_only);
+        scrub = std::make_unique<btrfs::Scrub>(*fs);
+        scrub->start(false);
         // The copy of the superblock at 64 MiB can be within any block group.
         for (const auto& c : fs->chunks) {
             for (size_t i = 0; i < c.num_stripes; ++i) {
@@ -635,6 +651,7 @@ struct Fuzz : Model {
         commit();
         for (done = 1; done <= count; ++done) {
             step(largest);
+            scrub_step();
             if (done % judged == 0) judge(); // like a power cut in a transaction
             if (random() % often == 0) commit();
             if (random() % (count / 12 + 1) == 0) power_cut();
@@ -717,7 +734,7 @@ int main(int argc, char** argv) {
     }
     size_t maps = 0;
     for (const auto& c : f.fs->chunks) maps += c.free_bitmaps;
-    std::printf("%zu operations, %zu refused, %zu files, %zu superblocks spared, levels %u %u %u, generation %llu, %zu of %zu block groups new, %zu with bitmaps, %zu power cuts, %zu snapshots, %zu subvolumes removed, %zu links, %zu compressed extents, %zu checks with shared orphans, %zu writes, %zu flushes\n",
+    std::printf("%zu operations, %zu refused, %zu files, %zu superblocks spared, levels %u %u %u, generation %llu, %zu of %zu block groups new, %zu with bitmaps, %zu power cuts, %zu snapshots, %zu subvolumes removed, %zu links, %zu compressed extents, %zu scrubs, %zu checks with shared orphans, %zu writes, %zu flushes\n",
                 f.done - 1, f.refused, f.files.size(), f.copies, f.fs->top().level, f.fs->extent_root.level, f.fs->csum_root.level,
-                static_cast<unsigned long long>(f.fs->generation), f.fs->chunks.size() - f.groups, f.fs->chunks.size(), maps, f.cuts, f.snapshots, f.deleted, f.links, packed, f.silent, f.disk.writes, f.disk.flushes);
+                static_cast<unsigned long long>(f.fs->generation), f.fs->chunks.size() - f.groups, f.fs->chunks.size(), maps, f.cuts, f.snapshots, f.deleted, f.links, packed, f.scrubs, f.silent, f.disk.writes, f.disk.flushes);
 }

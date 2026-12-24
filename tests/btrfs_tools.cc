@@ -1,7 +1,7 @@
 // The cores of mkfs.btrfs and fsck.btrfs on images of the host; scripts/test-btrfs-tools.sh runs it
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
-// usage: btrfs_tools make <image> [option...] | check <image> | data <image> | repair <image> | cut <image> <writes> | damage <image> <seed> space|files|copies
+// usage: btrfs_tools make <image> [option...] | check <image> | data <image> | repair <image> | cut <image> <writes> | damage <image> <seed> space|files|copies|one-copy|all-copies | scrub <image> [check|super]
 
 #include <cstdio>
 #include <cstdlib>
@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <memory>
 #include <random>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -16,6 +17,7 @@
 
 #include "ext2bin/fsck_btrfs.h"
 #include "ext2bin/mkfs_btrfs.h"
+#include "scrub.h"
 
 namespace usr {
 void* malloc(size_t n) { return std::malloc(n); }
@@ -137,6 +139,41 @@ struct Damage {
         write(u.start, node.data(), 1u << random() % 2);
     }
 
+    // Nodes, sectors and a superblock for scrub to find, with a good copy of each or without. Prints how many copies are damaged.
+    void for_scrub(bool all) {
+        std::set<uint64_t> done;
+        size_t damaged = 0;
+        for (unsigned n = 1 + random() % 40, tries = 0; done.size() < n && tries < 4000; ++tries) {
+            const auto& u = c.uses[random() % c.uses.size()];
+            const size_t len = u.is_node ? fs.nodesize : fs.sectorsize;
+            const uint64_t at = u.is_node ? u.start : u.start + random() % (u.len / len) * len;
+            const uint16_t copies = fs.copies_of(at);
+            Bytes good(len);
+            if ((all ? u.is_node : copies < 2) || done.count(at) || !fs.read_copy(at, 0, good.data(), len)) continue; // the trees are needed
+            const btrfs::ChunkEntry* const chunk = fs.find_chunk(at);
+            const unsigned one = random() % copies;
+            for (unsigned i = 0; i < copies; ++i) {
+                if (!all && i != one) continue;
+                Bytes bad = good;
+                if (u.is_node && random() % 3 == 0) { // the node that was there before
+                    btrfs::wr_le64(&bad[btrfs::kNodeGeneration], btrfs::rd_le64(&bad[btrfs::kNodeGeneration]) - 1);
+                    btrfs::stamp_csum(fs.csum_type, bad.data(), len);
+                } else {
+                    bad[random() % len] ^= static_cast<uint8_t>(1u << random() % 8);
+                }
+                if (!c.io.put(fs.stripes[chunk->first_stripe + i].offset + (at - chunk->logical), bad.data(), len)) std::exit(8);
+                ++damaged;
+            }
+            done.insert(at);
+        }
+        if (!all && random() % 3 == 0) {
+            const Bytes junk(btrfs::kSuperblockSize, 0x5a);
+            if (!c.io.put(btrfs::kSuperblocks[1], junk.data(), junk.size())) std::exit(8); // a mount needs the first one
+            ++damaged;
+        }
+        std::printf("%zu\n", damaged);
+    }
+
     int run(const std::string& kind) {
         if (c.choose_super() || c.found) return 8;
         fs.io.ctx = &c;
@@ -151,6 +188,7 @@ struct Damage {
             if (btrfs::Checker::is_space_tree(u.ref.id)) space_leaves.push_back(u);
             else if (btrfs::TreeRoot::is_subvol(u.ref.id) || u.ref.type == btrfs::kKeySharedBlockRef) file_leaves.push_back(u);
         }
+        if (kind == "one-copy" || kind == "all-copies") return for_scrub(kind == "all-copies"), 0;
         for (unsigned n = 1 + random() % 4; n > 0; --n) {
             if (kind == "space") space(space_leaves);
             else if (kind == "files") files(file_leaves);
@@ -159,6 +197,25 @@ struct Damage {
         return 0;
     }
 };
+
+// With "super" the first superblock is lost after the mount.
+int scrub(Image& image, const std::string& how) {
+    static btrfs::BtrfsFs fs;
+    fs.io.ctx = &image;
+    fs.io.read_phys = [](void* c, uint64_t off, uint8_t* out, size_t len) { return read_image(c, off, out, len); };
+    fs.io.write_phys = [](void* c, uint64_t off, const uint8_t* in, size_t len) { return write_image(c, off, in, len); };
+    fs.io.log = [](void*, const char* text) { std::fprintf(stderr, "%s\n", text); };
+    if (!fs.probe_and_mount(true) || fs.read_only) return 8;
+    btrfs::Scrub s{fs};
+    const Bytes junk(btrfs::kSuperblockSize, 0x5a);
+    if (how == "super" && !write_image(&image, btrfs::kSuperblocks[0], junk.data(), junk.size())) return 8;
+    for (s.start(how == "check"); s.running();) s.step();
+    const auto& n = s.counts;
+    std::printf("%s errors=%llu corrected=%llu correctable=%llu uncorrectable=%llu no_csum=%llu\n", btrfs::Scrub::name_of(s.state),
+                static_cast<unsigned long long>(n.read_errors + n.csum_errors + n.verify_errors + n.super_errors), static_cast<unsigned long long>(n.corrected),
+                static_cast<unsigned long long>(n.correctable), static_cast<unsigned long long>(n.uncorrectable), static_cast<unsigned long long>(n.no_csum));
+    return n.tree_bytes + n.data_bytes == fs.bytes_used ? 0 : 9; // all that is in use
+}
 
 } // namespace
 
@@ -194,6 +251,7 @@ int main(int argc, char** argv) {
         const auto c = std::make_unique<btrfs::Checker>(btrfs::Checker{io, false, false, 0});
         return Damage{*c, std::mt19937(static_cast<unsigned>(std::atoi(argv[3])))}.run(argv[4]);
     }
+    if (what == "scrub") return scrub(image, argc > 3 ? argv[3] : "");
     if (what == "cut" && argc > 3) image.left = std::atoi(argv[3]);
     const bool repair = what == "repair" || what == "cut";
     return btrfs::check_volume(io, repair, what == "data", 1766534400);

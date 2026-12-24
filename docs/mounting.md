@@ -153,6 +153,21 @@ property `zlib` or `lzo`, or the flag of `chattr +c`, get zstd, too. Each write 
 saves at least a sector of 4 KiB: programs that write small pieces gain nothing. The compressor (`user/common/compress.h`) is about as good as
 level 3 of the zstd library.
 
+Scrub reads all metadata and data in use, in each of their copies, and compares them with their checksums. A damaged copy is written again from a
+good one, where the profile has two (`dup`, by default only for metadata), and so are superblocks:
+
+```
+btrfs scrub start [-B] [-r] /btrfs    # -B waits for the end, -r only checks
+btrfs scrub status /btrfs
+btrfs scrub cancel /btrfs
+```
+
+Only root can start and cancel it. It runs in the service while no request waits, and for 4 ms in every 50 ms if there always is one. A node with
+an older generation than the extent tree tells, as after a lost write, counts as damaged, too. The kernel log has the places of the first 20
+damaged copies. "Correctable" are those that `-r` left, or a volume that is mounted read only. The numbers are in the second line of
+`/btrfs/.ctl`, and are gone after `umount`; a scrub that was canceled starts from the beginning. Volumes with SHA-256 or BLAKE2 cannot be checked.
+Other reads of data do not compare it with its checksums.
+
 If Linux crashed after an `fsync`, the changes since the last commit are in the log tree. A mount with `rw` replays it in one transaction. A mount
 that is read only leaves it alone, and shows the files as of the last commit.
 
@@ -168,7 +183,7 @@ then only the superblocks and nodes with a good copy are written. When the space
 `scripts/test-btrfs.sh` changes volumes of several formats at random, with snapshots and with power cuts that lose any of the blocks written
 since the last flush, for `btrfs check` and `btrfs restore` to judge. `scripts/test-btrfs-log.py` lets Linux crash while it changes files, and
 compares what its replay of the log makes of them with that of the service and of `fsck.btrfs`. `scripts/test-btrfs-tools.sh` makes volumes with
-`mkfs.btrfs`, damages volumes at random, and has `btrfs check` judge the repair. `tests/zstd_test.cc` has libzstd unpack what the compressor makes.
+`mkfs.btrfs`, damages volumes at random, and has `btrfs check` judge the repair, and scrub find and repair damaged copies. `tests/zstd_test.cc` has libzstd unpack what the compressor makes.
 
 ## FAT12, FAT16 and FAT32
 

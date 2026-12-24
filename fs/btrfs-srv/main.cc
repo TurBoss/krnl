@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "btrfs.h"
+#include "scrub.h"
 
 #include "abi/ring.h"
 #include "common/fs_space.h"
@@ -26,6 +27,8 @@ constexpr size_t kBlkShmSize = 65536u;
 constexpr size_t kMostCache = 8u << 20;
 constexpr uint64_t kCommitUs = 5000000; // as the journal of ext2-srv
 constexpr uint64_t kDropUs = 20000; // of removing old subvolumes between two requests
+constexpr uint64_t kScrubUs = 4000; // of scrub without a look at the requests
+constexpr uint64_t kScrubEveryUs = 50000; // while there is always another request
 
 char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
     static usr::ClientShmWindow w{};
@@ -231,8 +234,8 @@ struct Word {
 };
 
 // "subvolume", "delete", "snapshot" and "snapshot-ro" (read only) with the paths, each after a NUL,
-// "compression" with a path and what the file gets, "zstd", "none" or nothing, and "get-compression", after which .ctl has the answer
-int32_t run_command(Tree& tree, const usr::Client& who, OpenFid& ctl, const char* text, size_t size) {
+// "scrub" with "start", "start-ro" (only checks) or "cancel", "compression" with a path and what the file gets, "zstd", "none" or nothing, and "get-compression", after which .ctl has the answer
+int32_t run_command(Tree& tree, btrfs::Scrub& scrub, const usr::Client& who, OpenFid& ctl, const char* text, size_t size) {
     btrfs::BtrfsFs& fs = tree.fs;
     usr::Vec<char> line; // the client may change what it sent
     usr::Vec<Word> words;
@@ -248,6 +251,16 @@ int32_t run_command(Tree& tree, const usr::Client& who, OpenFid& ctl, const char
         return usr::walk_inside(tree, who, path.text, path.len, follow, at);
     };
     if (words.size() < 2) return abi::kErrInval;
+    if (is("scrub")) {
+        const auto asks = [&](const auto& what) { return words.size() == 2u && usr::str_eq(words[1].text, words[1].len, what); };
+        if (who.uid() != 0) return abi::kErrPerm;
+        if (asks("cancel")) return scrub.running() ? (scrub.end(btrfs::Scrub::State::kCanceled), abi::kErrOk) : abi::kErrNoEnt;
+        if (!asks("start") && !asks("start-ro")) return abi::kErrInval;
+        if (scrub.running()) return abi::kErrBusy;
+        if (!scrub.can_check()) return abi::kErrNotImpl;
+        scrub.start(asks("start-ro"));
+        return abi::kErrOk;
+    }
     Walked at;
     if (is("compression") || is("get-compression")) {
         const int32_t status = find(words[1], true, at);
@@ -289,12 +302,20 @@ int32_t run_command(Tree& tree, const usr::Client& who, OpenFid& ctl, const char
     return fs.create_subvol(at.dir, at.name, at.len, f.mode, f.uid, f.gid) ? abi::kErrOk : abi::kErrIo;
 }
 
-// The first line is about the volume. Only root gets the paths of the subvolumes.
-bool describe(btrfs::BtrfsFs& fs, bool is_root, usr::Vec<char>& out) {
-    char line[224];
+// The first line is about the volume, the second one about scrub. Only root gets the paths of the subvolumes.
+bool describe(btrfs::BtrfsFs& fs, const btrfs::Scrub& scrub, bool is_root, usr::Vec<char>& out) {
+    char line[640];
     size_t n = usr::fmt_buf(line, "btrfs rw=%u gen=%llu sectorsize=%u nodesize=%u chunks=%u total=%llu used=%llu\n", fs.read_only ? 0u : 1u,
                             static_cast<unsigned long long>(fs.generation), fs.sectorsize, fs.nodesize, static_cast<unsigned>(fs.chunks.size()),
                             static_cast<unsigned long long>(fs.total_bytes), static_cast<unsigned long long>(fs.bytes_used));
+    if (!out.append(line, n)) return false;
+    const auto num = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+    const btrfs::Scrub::Counts& c = scrub.counts;
+    n = usr::fmt_buf(line, "scrub state=%s check=%u started=%llu seconds=%llu data_extents=%llu tree_extents=%llu data_bytes=%llu tree_bytes=%llu read=%llu csum=%llu verify=%llu super=%llu "
+                     "no_csum=%llu unverified=%llu corrected=%llu correctable=%llu uncorrectable=%llu\n", btrfs::Scrub::name_of(scrub.state), scrub.only_check ? 1u : 0u,
+                     num(scrub.started), num((scrub.running() ? fs.now_sec() : scrub.ended) - scrub.started), num(c.data_extents), num(c.tree_extents),
+                     num(c.data_bytes), num(c.tree_bytes), num(c.read_errors), num(c.csum_errors), num(c.verify_errors), num(c.super_errors),
+                     num(c.no_csum), num(c.unverified), num(c.corrected), num(c.correctable), num(c.uncorrectable));
     if (!out.append(line, n)) return false;
     for (size_t i = 0; is_root && i < fs.subvols.size(); ++i) {
         const btrfs::TreeRoot& t = fs.subvols[i];
@@ -413,6 +434,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     bool ending = false, was_aborted = false;
     uint64_t commit_at = 0; // the end of the running transaction, if there is one
     uint64_t drop_at = 0; // no more of removed subvolumes before
+    static btrfs::Scrub scrub{fs};
+    uint64_t scrub_at = 0; // the last time
+    bool is_idle = false; // no request came
 
     for (;;) {
         if (usr::stop_requested()) {
@@ -429,6 +453,15 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             dropping = fs.dead_subvol() && !fs.read_only;
         }
 
+        if (scrub.running()) {
+            const uint64_t start = usr::clock_us(ring);
+            if (is_idle || start - scrub_at >= kScrubEveryUs) {
+                do scrub.step();
+                while (scrub.running() && usr::clock_us(ring) - start < kScrubUs);
+                scrub_at = usr::clock_us(ring);
+            }
+        }
+
         uint32_t wait_ms = 0;
         if (fs.dirty) {
             const uint64_t now = usr::clock_us(ring);
@@ -442,6 +475,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const uint32_t next_ms = now < drop_at ? static_cast<uint32_t>((drop_at - now) / 1000u) + 1u : 1u;
             if (wait_ms == 0 || next_ms < wait_ms) wait_ms = next_ms;
         }
+        if (scrub.running()) wait_ms = 1u;
         if (fs.aborted && !was_aborted) reload_open_inodes(fs), was_aborted = true;
 
         abi::Sqe recv_sq = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg),
@@ -449,7 +483,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         recv_sq.aux[1] = wait_ms;
         usr::stop_ends_wait(recv_sq);
         const int32_t r = usr::ipc_recv(ring, recv_sq);
-        if (r <= 0) continue;
+        is_idle = r <= 0;
+        if (is_idle) continue;
 
         int32_t reply_status = abi::kErrOk;
         abi::Sqe reply_sq = usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, 0, 105);
@@ -545,7 +580,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 } else if (g_fids[fid - 1u].is_ctl) {
                     usr::Vec<char> info;
                     OpenFid& f = g_fids[fid - 1u];
-                    reply_status = (f.asks ? fs.read_compression(f.inode, info) && info.push('\n') : describe(fs, msg.client_uid == 0, info))
+                    reply_status = (f.asks ? fs.read_compression(f.inode, info) && info.push('\n') : describe(fs, scrub, msg.client_uid == 0, info))
                         ? static_cast<int32_t>(usr::read_slice(info.data(), info.size(), msg.file_offset, dst + msg.shm_offset, msg.len))
                         : static_cast<int32_t>(abi::kErrNoMem);
                 } else if (g_fids[fid - 1u].lost) {
@@ -603,7 +638,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                             reply_status = static_cast<int32_t>(wlen);
                         }
                     } else {
-                        reply_status = run_command(tree, usr::Client(ring, msg), g_fids[fid - 1u], src, wlen);
+                        reply_status = run_command(tree, scrub, usr::Client(ring, msg), g_fids[fid - 1u], src, wlen);
                         if (reply_status == abi::kErrOk) reply_status = static_cast<int32_t>(wlen);
                     }
                 } else if (g_fids[fid - 1u].lost) {

@@ -15,6 +15,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import time
 
 import sys
 sys.path.insert(0, "scripts")
@@ -85,7 +86,12 @@ def damaged(directory, tools):
     for d in disks:
         if subprocess.run([tools[d.check[5:]], "check", d.image], stdout=subprocess.DEVNULL).returncode != 4:
             raise RuntimeError(f"{d.name}: not damaged")
-    return disks
+    d = Disk(directory, "btrfs-copies", 1500)
+    (files / "large").write_bytes(os.urandom(200 * MIB))
+    fat.host("mkfs.btrfs", "-q", "-m", "dup", "-d", "dup", "--rootdir", files, d.image)
+    d.bad = int(fat.host(tools["btrfs"], "damage", d.image, 5, "one-copy"))
+    d.check = "scrub"
+    return disks + [d]
 
 
 def hard_links(guest, at):
@@ -112,6 +118,47 @@ def compression(guest, at):
         raise RuntimeError("a file has a property that its directory had before")
 
 
+def scrub(guest, at):
+    """In the background, while files change"""
+    guest.run(f"btrfs scrub status {at}", "no scrub since")
+    guest.run(f"btrfs scrub cancel {at}", "no scrub is running", status=1)
+    guest.run(f"btrfs scrub start {at} && for i in 0 1 2 3 4 5 6 7 8 9; do cp /ext2/text {at}/scrubbed$i && rm {at}/scrubbed$i || break; done")
+    for _ in range(60):
+        out = guest.run(f"btrfs scrub status {at}")
+        if "running" not in out:
+            break
+        time.sleep(0.5)
+    if not re.search(r"Status: +finished", out) or "no errors found" not in out:
+        raise RuntimeError(f"scrub: {out}")
+    guest.run(f"btrfs scrub start -B -r {at}", "finished")
+    if "scrub" in guest.run(f"btrfs subvolume list {at}"):
+        raise RuntimeError("the list of subvolumes has more than these")
+
+
+def scrub_damaged(guest, disk):
+    """Repairs copies while the volume is in use"""
+    at = f"/{disk.name}"
+    guest.run(f"(echo mount {disk.device} {at} rw > /proc/svc)")
+    guest.run(f"cp /ext2/new {at}/before")
+    work = f"for i in {' '.join(map(str, range(20)))}; do cp /ext2/new {at}/new && cmp /ext2/new {at}/new || break; done; cmp /ext2/new {at}/new"
+    times = []
+    for start in f"btrfs scrub start {at} && ", "": # in one line with the work, as the kernel log goes to this console, too
+        began = time.monotonic()
+        guest.run(start + work, timeout=120)
+        times.append(time.monotonic() - began)
+        time.sleep(3)
+    for _ in range(60):
+        out = guest.run(f"btrfs scrub status {at}")
+        if not re.search(r"Status: +running", out):
+            break
+        time.sleep(1)
+    if not re.search(rf"Status: +finished.*Corrected: +{disk.bad}\s+Correctable: +0\s+Uncorrectable: +0", out, re.S):
+        raise RuntimeError(f"scrub of {disk.bad} damaged copies: {out}")
+    guest.run(f"btrfs scrub start -B {at}", "no errors found")
+    guest.run(f"(echo umount {at} > /proc/svc)")
+    fat.passed(f"{disk.name}: {disk.bad} copies repaired by scrub, 20 files copied in {times[0]:.1f} s meanwhile, {times[1]:.1f} s later")
+
+
 def make_and_use(guest, disk, device, mkfs, force, fsck):
     at = f"/{disk.name}"
     guest.run(f"{mkfs} {device}", timeout=60)
@@ -125,6 +172,7 @@ def make_and_use(guest, disk, device, mkfs, force, fsck):
     if fsck == "fsck.btrfs":
         hard_links(guest, at)
         compression(guest, at)
+        scrub(guest, at)
         guest.run(f"btrfs subvolume snapshot {at} {at}/snap")
         guest.run(f"rm {at}/new.bin")
         guest.run(f"cp /ext2/new {at}/new.bin")
@@ -194,6 +242,9 @@ def main(directory):
                 guest.run(f"fsck.btrfs {new[1].device}", "no btrfs", status=1)
                 continue
             for d in disks:
+                if d.check == "scrub":
+                    scrub_damaged(guest, d)
+                    continue
                 guest.run(f"{d.check} {d.device}", status=1)
                 guest.run(f"{d.check} -y {d.device}; test $? -eq 1")
                 guest.run(f"{d.check} {d.device}")
@@ -233,5 +284,5 @@ def main(directory):
 
 if __name__ == "__main__":
     os.makedirs("build", exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="volumes-", dir="build") as work:
+    with tempfile.TemporaryDirectory(prefix="volumes-", dir="build", delete=not os.environ.get("KEEP")) as work:
         main(Path(work).resolve())

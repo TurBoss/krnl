@@ -35,7 +35,8 @@ make() {
 # base <name> <mkfs options...>: a volume of the host's mkfs, changed by our server core
 base() {
     name=$1 img=$work/$1; shift
-    truncate -s 160M "$img"; mkdir "$img.files"
+    size=160M; [ "$name" != dup ] || size=320M
+    truncate -s $size "$img"; mkdir "$img.files"
     mkfs.btrfs -q "$@" "$img"
     "$work/fuzz" "$img" "$img.files" $((seed + 1)) 400 30000 > "$img.log" 2>&1 || fail "changes to $name: $(tail -n 5 "$img.log")"
     "$tool" data "$img" > "$img.log" || fail "check of $name: $(cat "$img.log")"
@@ -64,6 +65,30 @@ damage_one() {
     rm -rf "$img" "$img".*
 }
 
+# scrub_one <n> <volume>: finds all copies that were damaged, and repairs those that have a good one
+scrub_one() {
+    n=$1 from=$2 img=$work/s$1.$2
+    says() { "$tool" scrub "$img" $1 > "$img.log" 2> "$img.told" || fail "scrub $n of $from ends with $?: $(cat "$img.log")"; [ "$(cat "$img.log")" = "finished $2 no_csum=0" ] || fail "scrub $n of $from, not $2: $(cat "$img.log" "$img.told")"; }
+    cp --sparse=always "$work/$from" "$img"
+    says "" "errors=0 corrected=0 correctable=0 uncorrectable=0"
+    says super "errors=1 corrected=1 correctable=0 uncorrectable=0"
+    cmp "$img" "$work/$from" || fail "scrub $n of $from does not restore the superblock"
+    bad=$("$tool" damage "$img" "$n" one-copy) || fail "damage $n for scrub"
+    [ "$from" != dup ] || [ "$bad" -gt 0 ] || fail "nothing is damaged for scrub $n"
+    cp --sparse=always "$img" "$img.before"
+    says check "errors=$bad corrected=0 correctable=$bad uncorrectable=0"
+    cmp "$img" "$img.before" || fail "scrub $n of $from changes what it should only check"
+    says "" "errors=$bad corrected=$bad correctable=0 uncorrectable=0"
+    cmp "$img" "$work/$from" || fail "scrub $n of $from does not restore the volume"
+    check "$img" || fail "btrfs check after scrub $n of $from: $(cat "$img.theirs")"
+    btrfs check --check-data-csum "$img" > "$img.theirs" 2>&1 || fail "btrfs check of the data after scrub $n of $from: $(cat "$img.theirs")"
+    bad=$("$tool" damage "$img" "$n" all-copies) || fail "damage $n for scrub"
+    says "" "errors=$bad corrected=0 correctable=0 uncorrectable=$bad"
+    [ "$bad" = 0 ] || ! btrfs check --check-data-csum "$img" > "$img.theirs" 2>&1 || fail "btrfs check does not find the damage that scrub $n of $from does"
+    echo "$bad" >> "$work/scrubbed"
+    rm -rf "$img" "$img".*
+}
+
 echo "$(date +%T) programs are built"
 pids=
 ( make small 40M; make tiny-nodes 60M 4096 xxhash; make single 90M single data-dup; ) & pids="$pids $!"
@@ -73,13 +98,15 @@ make made-small 160M 4096 no-groups & pids="$pids $!"
 base default & pids="$pids $!"
 base old -O ^free-space-tree,^block-group-tree,^no-holes,^skinny-metadata & pids="$pids $!"
 base mixed -M & pids="$pids $!"
+base dup -m dup -d dup --csum xxhash & pids="$pids $!"
 failed=0
 for p in $pids; do wait "$p" || failed=1; done
 [ $failed = 0 ] || { echo "test-btrfs-tools: FAILED"; exit 1; }
 echo "$(date +%T) volumes are made"
 pids=
 for part in 0 1 2 3 4 5; do
-    ( i=$part; while [ $i -lt "$count" ]; do damage_one $((seed * 1200 + i / 6 * 7 + i % 6)) || exit 1; i=$((i + 6)); done ) & pids="$pids $!"
+    ( for from in dup default old mixed made-small; do scrub_one $((seed * 1200 + part)) $from || exit 1; done
+      i=$part; while [ $i -lt "$count" ]; do damage_one $((seed * 1200 + i / 6 * 7 + i % 6)) || exit 1; i=$((i + 6)); done ) & pids="$pids $!"
 done
 for p in $pids; do wait "$p" || failed=1; done
-[ $failed = 0 ] && echo "test-btrfs-tools: passed, $count damaged volumes" || { echo "test-btrfs-tools: FAILED"; exit 1; }
+[ $failed = 0 ] && echo "test-btrfs-tools: passed, $count damaged volumes, $(wc -l < "$work/scrubbed") scrubbed" || { echo "test-btrfs-tools: FAILED"; exit 1; }
