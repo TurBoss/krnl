@@ -9,6 +9,7 @@
 #include "common/ring_client.h"
 #include "common/volume_io.h"
 #include "fs/btrfs.h"
+#include "fs/exfat.h"
 #include "fs/ext2.h"
 #include "libc/stdio.h"
 
@@ -52,6 +53,7 @@ struct BlockDev {
     uint8_t* shm = nullptr;
     uint64_t bytes = 0; // 0: unknown
     uint64_t start = 0; // first sector of a partition
+    uint32_t sector = 512;
 
     // Exclusive: blk-srv refuses while a mounted file system has this or an overlapping disk or partition. Otherwise an error of the ABI
     int32_t open(const char* path, bool writable) {
@@ -62,7 +64,7 @@ struct BlockDev {
         shm = reinterpret_cast<uint8_t*>(shm_map(ring, shm_id, kXferBytes));
         if (!shm) return abi::kErrNoMem;
         fd = p9_open(ring, path, abi::kOpenRead | (writable ? abi::kOpenWrite : 0u) | abi::kOpenExclusive);
-        if (fd >= 0) bytes = disk_bytes(path, &start);
+        if (fd >= 0) bytes = disk_bytes(path, &start, &sector);
         return fd < 0 ? fd : 0;
     }
 
@@ -132,7 +134,7 @@ struct BlockDev {
         if (abi::rd_le16(b.data() + ext2::kSuperOffset + ext2::kSbMagic) == ext2::kMagic) return "an ext2, ext3 or ext4 file system";
         if (abi::rd_le64(b.data() + btrfs::kSuperblockOffset + btrfs::kSuperMagicAt) == btrfs::kSuperMagic) return "a btrfs file system";
         if (has(0, "LUKS\xBA\xBE", 6)) return "an encrypted volume";
-        if (has(3, "EXFAT   ", 8)) return "an exFAT file system";
+        if (has(exfat::kBsFsName, exfat::kFsName, exfat::kFsNameSize)) return "an exFAT file system";
         if (has(54, "FAT1", 4) || has(82, "FAT32", 5)) return "a FAT file system";
         if (has(3, "NTFS    ", 8)) return "an NTFS file system";
         if (has(0, "XFSB", 4)) return "an XFS file system";

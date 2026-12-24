@@ -1,0 +1,73 @@
+// The upper case table that the exFAT specification recommends (section 7.2.5.1)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "common/vec.h"
+#include "fs/exfat.h"
+
+namespace exfat {
+
+constexpr uint32_t kUsualUpcaseSum = 0xE619D30D;
+
+// Every step-th character from the first to the last has its upper case that far away.
+struct FoldRange { uint16_t first, last, step; int16_t distance; };
+constexpr FoldRange kFoldRanges[] = {
+    {0x61, 0x7a, 1, -32}, {0xe0, 0xf6, 1, -32}, {0xf8, 0xfe, 1, -32}, {0xff, 0xff, 1, 121}, {0x101, 0x12f, 2, -1}, {0x133, 0x137, 2, -1},
+    {0x13a, 0x148, 2, -1}, {0x14b, 0x177, 2, -1}, {0x17a, 0x17e, 2, -1}, {0x180, 0x180, 1, 195}, {0x183, 0x185, 2, -1}, {0x188, 0x188, 1, -1},
+    {0x18c, 0x18c, 1, -1}, {0x192, 0x192, 1, -1}, {0x195, 0x195, 1, 97}, {0x199, 0x199, 1, -1}, {0x19a, 0x19a, 1, 163}, {0x19e, 0x19e, 1, 130},
+    {0x1a1, 0x1a5, 2, -1}, {0x1a8, 0x1a8, 1, -1}, {0x1ad, 0x1ad, 1, -1}, {0x1b0, 0x1b0, 1, -1}, {0x1b4, 0x1b6, 2, -1}, {0x1b9, 0x1b9, 1, -1},
+    {0x1bd, 0x1bd, 1, -1}, {0x1bf, 0x1bf, 1, 56}, {0x1c6, 0x1c6, 1, -2}, {0x1c9, 0x1c9, 1, -2}, {0x1cc, 0x1cc, 1, -2}, {0x1ce, 0x1dc, 2, -1},
+    {0x1dd, 0x1dd, 1, -79}, {0x1df, 0x1ef, 2, -1}, {0x1f3, 0x1f3, 1, -2}, {0x1f5, 0x1f5, 1, -1}, {0x1f9, 0x21f, 2, -1}, {0x223, 0x233, 2, -1},
+    {0x23a, 0x23a, 1, 10795}, {0x23c, 0x23c, 1, -1}, {0x23e, 0x23e, 1, 10792}, {0x242, 0x242, 1, -1}, {0x247, 0x24f, 2, -1}, {0x253, 0x253, 1, -210},
+    {0x254, 0x254, 1, -206}, {0x256, 0x257, 1, -205}, {0x259, 0x259, 1, -202}, {0x25b, 0x25b, 1, -203}, {0x260, 0x260, 1, -205},
+    {0x263, 0x263, 1, -207}, {0x268, 0x268, 1, -209}, {0x269, 0x269, 1, -211}, {0x26b, 0x26b, 1, 10743}, {0x26f, 0x26f, 1, -211},
+    {0x272, 0x272, 1, -213}, {0x275, 0x275, 1, -214}, {0x27d, 0x27d, 1, 10727}, {0x280, 0x280, 1, -218}, {0x283, 0x283, 1, -218},
+    {0x288, 0x288, 1, -218}, {0x289, 0x289, 1, -69}, {0x28a, 0x28b, 1, -217}, {0x28c, 0x28c, 1, -71}, {0x292, 0x292, 1, -219},
+    {0x37b, 0x37d, 1, 130}, {0x3ac, 0x3ac, 1, -38}, {0x3ad, 0x3af, 1, -37}, {0x3b1, 0x3c1, 1, -32}, {0x3c2, 0x3c2, 1, -31}, {0x3c3, 0x3cb, 1, -32},
+    {0x3cc, 0x3cc, 1, -64}, {0x3cd, 0x3ce, 1, -63}, {0x3d9, 0x3ef, 2, -1}, {0x3f2, 0x3f2, 1, 7}, {0x3f8, 0x3f8, 1, -1}, {0x3fb, 0x3fb, 1, -1},
+    {0x430, 0x44f, 1, -32}, {0x450, 0x45f, 1, -80}, {0x461, 0x481, 2, -1}, {0x48b, 0x4bf, 2, -1}, {0x4c2, 0x4ce, 2, -1}, {0x4cf, 0x4cf, 1, -15},
+    {0x4d1, 0x513, 2, -1}, {0x561, 0x586, 1, -48}, {0x1d7d, 0x1d7d, 1, 3814}, {0x1e01, 0x1e95, 2, -1}, {0x1ea1, 0x1ef9, 2, -1},
+    {0x1f00, 0x1f07, 1, 8}, {0x1f10, 0x1f15, 1, 8}, {0x1f20, 0x1f27, 1, 8}, {0x1f30, 0x1f37, 1, 8}, {0x1f40, 0x1f45, 1, 8}, {0x1f51, 0x1f57, 2, 8},
+    {0x1f60, 0x1f67, 1, 8}, {0x1f70, 0x1f71, 1, 74}, {0x1f72, 0x1f75, 1, 86}, {0x1f76, 0x1f77, 1, 100}, {0x1f78, 0x1f79, 1, 128},
+    {0x1f7a, 0x1f7b, 1, 112}, {0x1f7c, 0x1f7d, 1, 126}, {0x1f80, 0x1f87, 1, 8}, {0x1f90, 0x1f97, 1, 8}, {0x1fa0, 0x1fa7, 1, 8},
+    {0x1fb0, 0x1fb1, 1, 8}, {0x1fb3, 0x1fb3, 1, 9}, {0x1fcc, 0x1fcc, 1, -9}, {0x1fd0, 0x1fd1, 1, 8}, {0x1fe0, 0x1fe1, 1, 8}, {0x1fe5, 0x1fe5, 1, 7},
+    {0x1ffc, 0x1ffc, 1, -9}, {0x214e, 0x214e, 1, -28}, {0x2170, 0x217f, 1, -16}, {0x2184, 0x2184, 1, -1}, {0x24d0, 0x24e9, 1, -26},
+    {0x2c30, 0x2c5e, 1, -48}, {0x2c61, 0x2c61, 1, -1}, {0x2c68, 0x2c6c, 2, -1}, {0x2c76, 0x2c76, 1, -1}, {0x2c81, 0x2ce3, 2, -1},
+    {0x2d00, 0x2d25, 1, -7264}, {0xff41, 0xff5a, 1, -32},
+};
+
+// In the short form of the specification: 0xffff and a count stand for many characters that stay.
+inline bool make_upcase(usr::Vec<uint8_t>& out) {
+    constexpr uint32_t kShortest = 512;
+    size_t range = 0;
+    uint32_t same = 0;
+    const auto put = [&](uint32_t c) {
+        uint8_t unit[2];
+        wr_le16(unit, static_cast<uint16_t>(c));
+        return out.append(unit, sizeof(unit));
+    };
+    const auto shorten = [&] {
+        if (same < kShortest) return true;
+        return out.resize(out.size() - size_t{same} * 2) && put(0xffff) && put(same);
+    };
+    out.clear();
+    for (uint32_t c = 0; c <= 0xffff; ++c) {
+        while (range < sizeof(kFoldRanges) / sizeof(kFoldRanges[0]) && kFoldRanges[range].last < c) ++range;
+        const FoldRange* const r = range < sizeof(kFoldRanges) / sizeof(kFoldRanges[0]) ? &kFoldRanges[range] : nullptr;
+        const bool folds = r && c >= r->first && (c - r->first) % r->step == 0;
+        if (folds && !shorten()) return false;
+        if (!put(folds ? static_cast<uint32_t>(static_cast<int32_t>(c) + r->distance) : c)) return false;
+        same = folds ? 0 : same + 1;
+    }
+    return shorten();
+}
+
+inline uint32_t upcase_sum(const usr::Vec<uint8_t>& table) {
+    uint32_t sum = 0;
+    for (const uint8_t b : table) sum = add32(sum, b);
+    return sum;
+}
+
+} // namespace exfat

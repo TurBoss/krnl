@@ -180,8 +180,8 @@ label, `-i` the volume ID, `-f`, `-r` and `-R` the FATs, root entries and reserv
 and long names. `-y` repairs it, and with `-f` lost clusters become files `FSCKnnnn.REC` instead of free space.
 
 Both `fsck` programs only check without an option, and end with 0 for a clean volume, 1 for a repaired one, 4 for a damaged one and 8 if they
-cannot run. They and the `mkfs` programs refuse a mounted volume. They share the format with the services by `include/fs/fat.h` and
-`include/fs/btrfs.h`; those for btrfs also use the trees and transactions of `btrfs-srv`. `scripts/test-volume-tools.py` runs them in a QEMU
+cannot run. They and the `mkfs` programs refuse a mounted volume. They share the format with the services by `include/fs/fat.h`,
+`include/fs/exfat.h` and `include/fs/btrfs.h`; those for btrfs also use the trees and transactions of `btrfs-srv`. `scripts/test-volume-tools.py` runs them in a QEMU
 guest, `scripts/test-fat-tools.sh` damages FAT volumes at random and has dosfstools and mtools judge the repair.
 
 `scripts/test-fat.py` changes volumes of `mkfs.fat` and `mkfs.exfat` in a QEMU guest (1.44 MB and 720 KB disks, one FAT, a root of 16
@@ -196,7 +196,7 @@ controller stays in the execution phase and the driver resets it after 5 s. `scr
 
 The FAT service recognizes exFAT 1.x on a partition or a whole disk. Use
 `mount /dev/blk0p1 /sd` and `umount /sd` with the actual volume name.
-The default mount is read only. The service does not repair damaged volumes.
+The default mount is read only. The service does not repair damaged volumes, `fsck.exfat` does.
 It checks the main boot region and file entry checksums. It follows FAT
 chains and contiguous streams and returns zeros for uninitialized file data.
 
@@ -216,6 +216,18 @@ Volumes are limited to 32-bit counts of 512-byte blocks. The 32-bit file size
 in StatInfo saturates at 4 GiB minus one byte. The read path uses 64-bit
 offsets. The generic service listing in `/proc/mounts` does not describe
 a volume's effective write permissions.
+
+`mkfs.exfat /dev/blk1p1` makes a volume: `-L` sets the label, `-c` the size of clusters (4 KiB up to 256 MiB, 32 KiB up to 32 GiB, else 128 KiB),
+`-s` that of sectors, `-b` the boundary of the FAT and the clusters on the disk, `-i` the volume ID. A size can follow the device, and `-I` is needed
+where there is a file system, as with `mkfs.fat`. The upper case table is the one that the specification recommends.
+
+`fsck.exfat /dev/blk1p1` checks a volume that is not mounted, `-y` repairs it: boot regions from each other, allocation bitmap, upper case
+table, FAT chains, sizes, names, their hashes, and checksums. A file with damaged entries gets only clusters that no intact file has. With `-f`
+lost clusters become files `FSCKnnnn.REC`, one for each row of them, as exFAT keeps no chain of files without gaps. Volumes with two FATs
+(TexFAT) are refused. The options and results are those of `fsck.fat`.
+
+`scripts/test-exfat-tools.sh` makes volumes of many sizes, damages volumes at random, and has the `fsck.exfat` of the host judge them.
+`JUDGE=/path/fsck.exfat` asks another one as well: exfat-utils and exfatprogs find different errors.
 
 To run the host tests for fragmented and contiguous files, partial reads,
 UTF-16 names and their case, allocation, truncation, failed flushes, checksums and random

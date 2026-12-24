@@ -12,8 +12,9 @@
 
 namespace usr {
 
-// Bytes of /dev/blkN or /dev/blkNpM by the listing /dev/blkN.parts; 0: unknown. "start" gets the first sector of a partition.
-inline uint64_t disk_bytes(const char* dev, uint64_t* start = nullptr) {
+// Bytes of /dev/blkN or /dev/blkNpM by the listing /dev/blkN.parts; 0: unknown. "start" gets the first sector of a partition,
+// "sector_size" the size of sectors.
+inline uint64_t disk_bytes(const char* dev, uint64_t* start = nullptr, uint32_t* sector_size = nullptr) {
     static constexpr char kDisk[] = "/dev/blk";
     if (strncmp(dev, kDisk, sizeof(kDisk) - 1u) != 0) return 0;
     char* end = nullptr;
@@ -37,6 +38,7 @@ inline uint64_t disk_bytes(const char* dev, uint64_t* start = nullptr) {
     uint64_t sector = 512;
     if (!text.size()) return 0;
     if (const char* bs = strstr(text.data(), " bs=")) sector = strtoul(bs + 4, nullptr, 10);
+    if (sector_size) *sector_size = static_cast<uint32_t>(sector);
     for (char *line = text.data(), *next; line; line = next) {
         if ((next = strchr(line, '\n')) != nullptr) *next++ = '\0';
         const char* count = strstr(line, " sectors=");
