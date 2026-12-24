@@ -491,13 +491,21 @@ random scenes through `gpusrv::pipe_fixed_tris`, as gpu-srv does, and count the 
 |---|---|---|---|---|
 | gpu-srv test card (`fixed_test`, `FIXED_SW=1`, `FIXED_TEXEL=1`) | linear, tiled | linear, `driver_zs` | rows or texels | both |
 | ati-radeon R100 to RV280 | linear | `driver_zs` (RV100 linear) | rows (`Layout`) | both; R100 dot products with a scale and the next unit textured |
-| ati-mach64, number9-i128, rendition-verite, sis-300, intel-i915, via-unichrome | linear | linear | linear rows | candidates, pure state functions |
+| ati-mach64 | linear | linear | packed levels in rows | both; keeps the closest modes below |
+| number9-i128, rendition-verite, sis-300, intel-i915, via-unichrome | linear | linear | linear rows | candidates, pure state functions |
 | matrox-mga, smi-lynx3d | linear | linear | rows; lynx3d tiles of 16 bytes by 8 need `texel` | candidates |
 | 3dlabs-permedia, nv-riva (with NV3), s3-savage, s3-virge, 3dfx-voodoo | linear | linear or own | swizzled: `texel` | candidates; the riva state function writes registers |
 | nv-nv1 | | | | state function writes registers |
 | sis-315, sgi-vpro, powervr-kyro | | floating, eye or D28S4 depth | | depth the software pipe lacks: closest mode |
 | 3dlabs-glint, 3dlabs-wildcat, sun-ffb | | | | memory without CPU mapping: closest mode |
 | trident-3dimage, powervr-pcx | | | | lossy at draw time or no depth buffer: closest mode |
+
+Closest modes a driver keeps on common paths, where a software draw would cost too much (documented deviations):
+
+- ati-mach64: fog with blending, fog on a target with alpha, texture alpha with fog, the alpha of a texture without
+  alpha, the filters of two textures (no blend between levels, no nearest minification, no levels of the second one),
+  a nearest filter blended between levels, and GL_CLAMP with linear filters. Games of its time use these on most
+  draws. To fix each, the draw would go to the CPU.
 
 ## Matrox
 

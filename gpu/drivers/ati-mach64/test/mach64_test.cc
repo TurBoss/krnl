@@ -226,6 +226,8 @@ void test_combine(uint32_t rounds) {
     printf("%u of %u texture environments exact\n", exact, seen);
 }
 
+uint32_t g_software; // notes test_notes() saw drawn in software
+
 // Notes for what the card has not, the triangles drawn nearest to it
 void test_notes() {
     open_card(kBusMaster);
@@ -250,6 +252,22 @@ void test_notes() {
         const bool ok = dev()->draw_tris(dev(), *st, tri.b);
         g_rig.finish();
         check(ok && g_notes.size() == 1 && g_notes.count(name) && g_emu.triangles <= before + 1, "note \"%s\"", name);
+        // gpu-srv draws what the driver does not keep as a deviation in software: the picture of the reference
+        const bool exact = dev()->fixed_exact(dev(), *st), kept = !strcmp(name, "GL_CLAMP with linear filtering");
+        check(exact == kept, "fixed_exact of \"%s\"", name);
+        if (exact) return;
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = 1, rand4(c.color, 0, 1);
+        bool drawn = clear_both(*st, c);
+        const uint64_t sw = gpusrv::g_pipe_sw_draws;
+        drawn &= gpusrv::pipe_fixed_tris(dev(), *st, tri.b, color_surf(st->color[0])) && gpusrv::g_pipe_sw_draws > sw;
+        on_reference(*st, nullptr, &tri.b);
+        g_rig.finish();
+        const std::vector<uint32_t> hw = pixels(st->color[0], true), ref = pixels(st->color[0], false);
+        uint32_t differ = 0;
+        for (size_t i = 0; i < hw.size(); ++i) differ += distance(st->color[0].fmt, hw[i], ref[i]) > 2;
+        check(drawn && differ <= 4, "\"%s\" in software: %u pixels differ", name, differ);
+        ++g_software;
     };
     run("blend equation", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_rgb = abi::PipeBlendEq::kMin; });
     run("blend factor", false, [](P::State& s, P::Fixed&) { s.blend[0].src_rgb = abi::PipeBlendFactor::kConstColor; });
@@ -258,6 +276,7 @@ void test_notes() {
     run("mipmaps without the whole chain or with LOD clamps", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.mip = abi::PipeMipFilter::kNearest, s.tex[1][0].samp.max_lod = 2; });
     run("GL_CLAMP with linear filtering", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClamp, s.tex[1][0].samp.mag = abi::PipeFilter::kLinear; });
     run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kAdd); });
+    printf("notes: %u states drawn in software\n", g_software);
 }
 
 // Screen depths of the 2D hooks: pixel values of the screen format, 24 bpp as three bytes

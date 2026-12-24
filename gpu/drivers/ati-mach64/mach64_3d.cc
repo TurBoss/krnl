@@ -426,10 +426,33 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     return true;
 }
 
+// FbDev::fixed_exact: the notes of the translation, except closest modes of common paths (docs/gpu-3d-interface.md)
+bool fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"fog with blending", "fog on a target with alpha", "alpha of a texture without alpha",
+                                        "texture alpha with fog", "blend between mipmap levels with two textures",
+                                        "nearest minification with two textures", "nearest filter blended between mipmap levels",
+                                        "mipmaps of the second texture", "GL_CLAMP with linear filtering", nullptr};
+    return fixed_exact_by_notes(*self, [&] {
+        Draw d;
+        bool failed;
+        prepare(reinterpret_cast<Mach64Dev*>(self), st, {}, d, failed);
+    }, kKept);
+}
+
+// FbDev::cpu_tex_view: levels packed in rows of their width
+bool cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    if (!texture_ok(t) || level >= t.levels) return false;
+    const uint32_t cpp = pipe::fmt_info(t.fmt).bytes;
+    v.off = t.mem.vram + packed_level_offset(t, level), v.width = mip_dim(t.width, level), v.height = mip_dim(t.height, level);
+    v.pitch = v.width * cpp, v.fmt = t.fmt;
+    return v.off + uint64_t{v.pitch} * v.height <= self->vram_bytes;
+}
+
 void init_pipe(FbDev& b) {
     b.pipe_caps = pipe_caps, b.pipe_fmt_caps = pipe_fmt_caps;
     b.pipe_tex_size = pipe_tex_size, b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read;
     b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = draw_tris;
+    b.fixed_exact = fixed_exact, b.cpu_tex_view = cpu_tex_view;
     // VERTEX_n_X_Y holds 16-bit quarter pixels; whether they are signed is unknown, Mesa only ever sent the viewport
     b.tnl_coord_min = 0.0f, b.tnl_coord_max = kCoordMax;
 }
