@@ -194,6 +194,7 @@ void Pmm::init(const hal::MemRegion* regions, uint32_t count, uintptr_t phys_dir
         managed_pages_ += n + 1u;
     });
     dma_zone_ = Zone{.begin = 0, .end = dma_pages, .free = 0, .hint = {}};
+    dma_end_ = dma_end;
     zones_[0] = Zone{.begin = dma_pages, .end = low_pages, .free = 0, .hint = {}};
     zones_[1] = Zone{.begin = low_pages, .end = managed_pages_, .free = 0, .hint = {}};
     for (Zone& zone : zones_) for (size_t& hint : zone.hint) hint = zone.begin;
@@ -386,6 +387,13 @@ hal::PhysAddr Pmm::alloc_aligned(size_t num_pages, PageUse use) {
 }
 
 hal::PhysAddr Pmm::alloc_contiguous_below_locked(size_t num_pages, hal::PhysAddr max_pa, size_t boundary, PageUse use) {
+    const size_t spare = spared(max_pa);
+    const hal::PhysAddr pa = run_below(num_pages, max_pa, boundary, use, spare);
+    return pa || !spare ? pa : run_below(num_pages, max_pa, boundary, use, 0);
+}
+
+// First run that ends at or below max_pa, among the pages from index `first` on.
+hal::PhysAddr Pmm::run_below(size_t num_pages, hal::PhysAddr max_pa, size_t boundary, PageUse use, size_t first) {
     if (!bitmap_ || num_pages > managed_pages_) return 0;
     const hal::PhysAddr bytes = static_cast<hal::PhysAddr>(num_pages) << kPageShift;
     const hal::PhysAddr mask = boundary != 0 && (boundary & (boundary - 1u)) == 0 ? ~static_cast<hal::PhysAddr>(boundary - 1u) : 0;
@@ -396,6 +404,11 @@ hal::PhysAddr Pmm::alloc_contiguous_below_locked(size_t num_pages, hal::PhysAddr
             const size_t idx = s.first + p;
             const hal::PhysAddr end = s.base + (static_cast<hal::PhysAddr>(p + 1u) << kPageShift);
             if (end > max_pa) break;
+            if (idx < first) {
+                p = first - s.first;
+                run = 0;
+                continue;
+            }
             if (bitmap_[idx / 32u] == 0u) {
                 p += 32u - idx % 32u;
                 run = 0;
@@ -446,7 +459,9 @@ hal::PhysAddr Pmm::alloc_page_below(hal::PhysAddr max_pa, size_t& from, PageUse 
     if (!bitmap_) return 0;
     for (size_t pass = 0; pass < 2; ++pass) {
         lock();
-        const size_t idx = find_page_below(max_pa, from);
+        const size_t spare = spared(max_pa);
+        size_t idx = find_page_below(max_pa, from > spare ? from : spare);
+        if (idx == kNone && from < spare) idx = find_page_below(max_pa, from);
         if (idx != kNone) take_run(idx, 1, use);
         unlock();
         if (idx != kNone) {

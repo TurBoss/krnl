@@ -173,6 +173,23 @@ uintptr_t phys_ptr(hal::PhysAddr pa) { return static_cast<uintptr_t>(kDirectBase
 uint64_t ptr_phys(const void* p) { return reinterpret_cast<uint64_t>(p) - kDirectBase; } // of a phys_ptr()
 
 hal::MemMap g_mem{1ULL << 32};
+
+// Conventional memory above the AP trampoline: the RAM the 8237 reaches when the image covers the first 16 MiB.
+constexpr uint64_t kIsaRamBase = 0x10000u, kIsaRamEnd = 0xA0000u;
+uint64_t g_isa_ram = 0, g_isa_ram_end = 0;
+
+void note_isa_ram(uint64_t base, uint64_t end) {
+    base = ((base > kIsaRamBase ? base : kIsaRamBase) + 4095u) & ~4095ULL;
+    end = (end < kIsaRamEnd ? end : kIsaRamEnd) & ~4095ULL;
+    if (end <= base || end - base <= g_isa_ram_end - g_isa_ram) return;
+    g_isa_ram = base;
+    g_isa_ram_end = end;
+}
+
+// The loader's tables can be in this memory, so it joins the map after they are read.
+void add_isa_ram() {
+    if (g_isa_ram_end > g_isa_ram) g_mem.add(g_isa_ram, g_isa_ram_end - g_isa_ram);
+}
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 
 inline void outb(uint16_t port, uint8_t val) { asm volatile("outb %0, %1" : : "a"(val), "Nd"(port)); }
@@ -1993,6 +2010,7 @@ void each_efi_ram(bool boot_services, F&& f) {
         if (boot_services ? d.type != kEfiBootCode && d.type != kEfiBootData : d.type != kEfiFree) return;
         const uint64_t base = d.physical_start > 0x100000u ? d.physical_start : 0x100000u;
         const uint64_t last = d.physical_start + d.number_of_pages * 4096u, end = last < kDirectMax ? last : kDirectMax;
+        if (!boot_services) note_isa_ram(d.physical_start, last);
         if (base < end) f(base, end);
     });
 }
@@ -2184,6 +2202,7 @@ void exit_uefi_boot_services(EfiHandle image_handle, EfiSystemTable* st) {
                 g_efi_mmap_desc = desc_size;
                 g_mem.clear();
                 each_efi_ram(false, [](uint64_t base, uint64_t end) { g_mem.add(base, end - base); });
+                add_isa_ram();
                 return;
             }
         }
@@ -2781,6 +2800,7 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
 #else
         .console_flags = g_vga_console ? abi::kConsoleScreenKeyboard : 0u,
 #endif
+        .isa_dma_end = g_isa_ram_end,
     };
 
     kern_main(ops, boot);
@@ -2873,6 +2893,7 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
         uint64_t end = base + size;
         if (end < base || end > kDirectMax) end = kDirectMax;
         remember_ram(base, end);
+        note_isa_ram(base, end);
         if (base < 0x100000u) base = 0x100000u;
         base = (base + 4095ULL) & ~4095ULL;
         end  = end & ~4095ULL;
@@ -2988,6 +3009,7 @@ extern "C" void bzimage_main(uint32_t mb_magic, uint32_t mb_info_pa, uint32_t bo
         g_boot_ram_full = true; // a fallback size cannot establish a safe reboot destination
         add_usable(kern_end, (0x08000000ULL > kern_end) ? (0x08000000ULL - kern_end) : 0x04000000ULL);
     }
+    add_isa_ram();
 
     boot_common("bzimage", static_cast<hal::PhysAddr>(mb_magic == hw::kMultibootEax ? mb_info_pa : boot_params_pa));
 }

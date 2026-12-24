@@ -428,6 +428,18 @@ char g_cmdline[256]{};
 
 uint64_t g_mem_beyond_window = 0;
 
+// Conventional memory above the AP trampoline: the RAM the 8237 reaches when the image covers the first 16 MiB.
+constexpr uint64_t kIsaRamBase = 0x10000u, kIsaRamEnd = 0xA0000u;
+uint64_t g_isa_ram = 0, g_isa_ram_end = 0;
+
+void note_isa_ram(uint64_t base, uint64_t end) {
+    base = ((base > kIsaRamBase ? base : kIsaRamBase) + 4095u) & ~4095ULL;
+    end = (end < kIsaRamEnd ? end : kIsaRamEnd) & ~4095ULL;
+    if (end <= base || end - base <= g_isa_ram_end - g_isa_ram) return;
+    g_isa_ram = base;
+    g_isa_ram_end = end;
+}
+
 void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
     g_mem.clear();
     const uint64_t resv_end = reserved_end();
@@ -440,6 +452,7 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
                 const auto* e = reinterpret_cast<const hw::MultibootMmapEntry*>(phys_ptr(mb->mmap_addr + off));
                 if (e->type == hw::kE820Ram && e->len > 0) {
                     uint64_t end = e->addr + e->len;
+                    note_isa_ram(e->addr, end);
                     if (end > kPhysMapSize) {
                         g_mem_beyond_window += end - (e->addr > kPhysMapSize ? e->addr : kPhysMapSize);
                         end = kPhysMapSize;
@@ -485,6 +498,8 @@ void discover_multiboot_memory(uint32_t magic, uint32_t mb_addr) {
     if (g_mem.count() == 0) {
         g_mem.add(resv_end, 64 * 1024 * 1024);
     }
+    // The loader's tables can be in this memory, so it joins the map after they are read.
+    if (g_isa_ram_end > g_isa_ram) g_mem.add(g_isa_ram, g_isa_ram_end - g_isa_ram);
 }
 
 const hal::KernelCallbacks* g_callbacks = nullptr;
@@ -2333,6 +2348,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .cmdline = g_cmdline,
         .acpi_bsp_apic_id = g_cpu[0].hw_id,
         .console_flags = vga_console ? abi::kConsoleScreenKeyboard : 0u,
+        .isa_dma_end = static_cast<hal::PhysAddr>(g_isa_ram_end),
     };
 
     kern_main(ops, boot);

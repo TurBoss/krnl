@@ -3,8 +3,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """FAT12, FAT16, FAT32 and exFAT volumes of mkfs in an x86_64 guest: read what mtools stored, change them, and let fsck and mtools judge on the host.
 
-Needs make ARCH=x86_64 INTERACTIVE=1, mkfs.fat, fsck.fat, mkfs.exfat, fsck.exfat, mtools and mke2fs. One FAT12 volume is in the floppy drive
-and only read, as the floppy driver does not write in QEMU without DMA."""
+Needs make ARCH=x86_64 INTERACTIVE=1, mkfs.fat, fsck.fat, mkfs.exfat, fsck.exfat, mtools and mke2fs. One FAT12 volume is in the floppy drive."""
 
 import datetime
 import hashlib
@@ -178,12 +177,6 @@ def read(guest, v, at):
 def change(guest, v, new, small):
     """The same steps on every type. Returns the free space in KiB that df shows at the end."""
     at = f"/{v.name}"
-    if v.floppy:
-        guest.run(f"(echo mount {v.device} {at} > /proc/svc)")
-        read(guest, v, at)
-        free = int(guest.run(f"df {at}", v.device).split()[-3])
-        guest.run(f"(echo umount {at} > /proc/svc)")
-        return free
     guest.run(f"(echo mount {v.device} {at} rw > /proc/svc)")
     if "hello.txt" in v.files:
         read(guest, v, at)
@@ -270,14 +263,14 @@ def test(directory):
                 free[v.name] = change(guest, v, new, small)
                 if v.name == "small":
                     free[v.name] = fill_root(guest, v)
-                passed(f"{v.name}: {f'FAT{v.bits}' if v.bits else 'exFAT'} read{'' if v.floppy else ', changed and mounted again'} in the guest")
+                passed(f"{v.name}: {f'FAT{v.bits}' if v.bits else 'exFAT'} read, changed and mounted again in the guest")
         finally:
             guest.stop()
 
     today = datetime.datetime.now(datetime.timezone.utc)
     for v in volumes:
         print(f"ok: {v.name}: {v.check(free[v.name])}", flush=True)
-        if v.bits and not v.floppy:
+        if v.bits:
             if "1980-00-00" in host("mdir", "-i", v.image, "-s", "::"):
                 raise RuntimeError(f"{v.name}: an entry without a date")
             stamp = re.search(r"^\S+ +bin +200077 (\S+)", host("mdir", "-i", v.image, "::"), re.M | re.I)[1]

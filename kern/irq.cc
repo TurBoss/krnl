@@ -96,6 +96,10 @@ int32_t handle_irq_claim(Task* t, const abi::Sqe& sqe) {
         const uint32_t cap = platform_cap(dev.kind);
         irq_allowed = dev.irq && dev.irq == irq && (t->caps & cap);
     }
+    for (uint32_t i = 0; !irq_allowed && (t->caps & kCapBlk) != 0 && i < g_isa_dev_count; ++i) { // floppy controller
+        const abi::IsaDevice& d = g_isa_devs[i];
+        irq_allowed = d.irq == irq && __builtin_memcmp(d.pnp_id, "PNP0700", 8) == 0;
+    }
     if (!irq_allowed) {
         for (size_t i = 0; i < g_pci_devs.size(); ++i) {
             const PciDevice& d = g_pci_devs[i];

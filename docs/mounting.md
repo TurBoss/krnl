@@ -166,8 +166,12 @@ root is taken as FAT32 with any count, as nothing else can read it.
   is not marked. `sync` and `umount` store all changes.
 
 `scripts/test-fat.py` changes volumes of `mkfs.fat` and `mkfs.exfat` in a QEMU guest (1.44 MB and 720 KB disks, one FAT, a root of 16
-entries, bad clusters, FAT16, FAT32, exFAT) and checks them with `fsck.fat`, `fsck.exfat` and mtools on the host. The disk in the floppy
-drive is only read there: the floppy driver runs without DMA in QEMU (`FIFO transfers, polled`), and writes to it are not reliable.
+entries, bad clusters, FAT16, FAT32, exFAT) and checks them with `fsck.fat`, `fsck.exfat` and mtools on the host. One of the FAT12
+volumes is in the floppy drive, which the driver runs with the 8237 and IRQ 6 (`floppy: drive 0, DMA`).
+
+Without memory for the 8237 the floppy driver passes the data through the FIFO (`FIFO transfers`). Reads work that way in QEMU, writes
+do not: QEMU up to at least 11.1 does not end a write without DMA whose last sector is the last of the command or of the track, the
+controller stays in the execution phase and the driver resets it after 5 s. `scripts/qemu-fdc-nondma-write-end.patch` fixes QEMU.
 
 ## exFAT
 

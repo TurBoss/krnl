@@ -193,6 +193,12 @@ little memory (56 MiB) to swap at all.
 - Two zones, below and above 4 GiB, each with one search hint per allocation
   size. Pages above 4 GiB are used first, and the last quarter of the low
   memory is kept for devices that need 32-bit addresses.
+- A reserve below `BootInfo::isa_dma_end` (and below `dma_limit`, where a platform sets one): its pages are handed out
+  only to requests that name an address limit, and a request whose limit is above the reserve takes them only when
+  nothing else is free. On x86 and x86_64 the reserve is the conventional memory from 64 KiB to the end of the free range
+  below 640 KiB (0x10000 – 0x9f000 in QEMU). It is the only RAM below 16 MiB when the kernel image, which a boot loader
+  places at 1 MiB, is larger than 15 MiB, and `kDmaAlloc` with `kDmaIsa` (below 16 MiB, inside one 64 KiB page, for the
+  8237) gets its buffers there. The memory joins the map after the loader's tables have been read, as they can be in it.
 - The firmware's memory map (`hal::MemMap`) has no maximum number of entries.
 - Startup takes 146 ms for 1 TiB and 223 ms for 2 TiB (host test). One page
   takes about 20 ns, 8 pages between holes about 1.1 us.

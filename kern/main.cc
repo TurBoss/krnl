@@ -1719,7 +1719,8 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     if (ops.boot_report) ops.boot_report(kwrite_buf);
     g_boot_epoch = realtime().sec;
 
-    g_pmm.init(boot.mem_regions, boot.mem_region_count, boot.phys_map_base, boot.cpu_count, boot.dma_limit);
+    g_pmm.init(boot.mem_regions, boot.mem_region_count, boot.phys_map_base, boot.cpu_count,
+               boot.dma_limit > boot.isa_dma_end ? boot.dma_limit : boot.isa_dma_end);
     kern::String::set_allocator(&g_pmm, boot.phys_map_base);
     kern::PageHeap::direct_base = boot.phys_map_base;
     g_pmm.set_cpu_id_fn(ops.cpu_id);

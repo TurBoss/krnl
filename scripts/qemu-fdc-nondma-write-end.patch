@@ -1,0 +1,28 @@
+From: René Rebe <rene@exactco.de>
+Subject: [PATCH] fdc: end a write without DMA that stops at the end of the track
+
+A WRITE DATA in non-DMA mode never reached the result phase when its last
+sector was the one named as EOT or the last of the track: the step to the
+next sector fails there, and the code left before fdctrl_stop_transfer().
+RQM had been cleared with the last byte, so the guest saw
+
+  MSR = 0x30 (NDMA | BUSY)
+
+for good and had to reset the controller, although the sectors were
+written. READ DATA and the DMA path end such a transfer already. Only
+leave early while data of the command is still to come.
+
+Signed-off-by: René Rebe <rene@exactco.de>
+
+--- a/hw/block/fdc.c
++++ b/hw/block/fdc.c
+@@ -2276,7 +2276,8 @@ static void fdctrl_write_data(FDCtrl *fd
+                                fd_sector(cur_drv));
+                 break;
+             }
+-            if (!fdctrl_seek_to_next_sect(fdctrl, cur_drv)) {
++            if (!fdctrl_seek_to_next_sect(fdctrl, cur_drv) &&
++                fdctrl->data_pos != fdctrl->data_len) {
+                 FLOPPY_DPRINTF("error seeking to next sector %d\n",
+                                fd_sector(cur_drv));
+                 break;

@@ -102,6 +102,9 @@ private:
     void free_batch_locked(const hal::PhysAddr* pages, size_t count);
     hal::PhysAddr alloc_contiguous_locked(size_t num_pages, PageUse use);
     hal::PhysAddr alloc_contiguous_below_locked(size_t num_pages, hal::PhysAddr max_pa, size_t boundary, PageUse use);
+    hal::PhysAddr run_below(size_t num_pages, hal::PhysAddr max_pa, size_t boundary, PageUse use, size_t first);
+    // Pages of the DMA zone that a request with this limit leaves alone while others are free.
+    size_t spared(hal::PhysAddr max_pa) const { return max_pa > dma_end_ ? dma_zone_.end : 0; }
 
     Segment* segments_ = nullptr; // ascending
     size_t segment_count_ = 0;
@@ -110,6 +113,7 @@ private:
     size_t used_[4]{}; // by PageUse
     Zone zones_[2]{};
     Zone dma_zone_{};
+    hal::PhysAddr dma_end_ = 0;
     size_t low_reserve_ = 0;
     size_t touch_reserve_ = 0;
     uint64_t total_usable_bytes_ = 0;

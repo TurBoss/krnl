@@ -222,6 +222,7 @@ struct BootInfo {
     uint32_t platform_device_count = 0;
     uint32_t console_flags = 0;
     PhysAddr dma_limit = 0; // If nonzero, usable pages below this address are reserved for uncached DMA.
+    PhysAddr isa_dma_end = 0; // Usable pages below this address are kept for requests that name an address limit.
     PhysAddr uncached_ram_base = 0; // Base of optional uncached DRAM alias window
     uint64_t uncached_ram_size = 0; // Size of optional uncached DRAM alias window
 };
