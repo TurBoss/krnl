@@ -487,6 +487,9 @@ constexpr uint32_t kPipeFeatTexOffset    = 1u << 21; // constant texel offsets o
 constexpr uint32_t kPipeFeatGeometry    = 1u << 22; // geometry shaders, adjacency, layered targets, primitive queries
 constexpr uint32_t kPipeFeatDualSrc     = 1u << 23; // second fragment colour for target 0 (PipeBlendFactor::kSrc1Color ...)
 constexpr uint32_t kPipeFeatFmtWide      = 1u << 26; // snorm, 16-bit normalized, packed float and integer formats
+// Draws on the GPU honour kPipeSetTexture views: first_layer/layers ranges and targets other than the storage's
+// (GL_ARB_texture_view); gpu-srv reports it from FbDev::pipe_tex_views
+constexpr uint32_t kPipeFeatTexView      = 1u << 30;
 // PipeCaps::features2
 constexpr uint32_t kPipeFeat2SampleShading = 1u << 0; // min_shading of kPipeSetSamples, sample inputs, kSampleId, kSamplePos,
                                                       // kSampleMask and the Interp ops of shaders

@@ -270,6 +270,43 @@ void indirect_query(bool software) {
     check(gone_soon(a.shm_id), "argument buffer released");
 }
 
+// A compute texture view runs on the GPU only with FbDev::pipe_tex_views, as draws do
+std::atomic<int> g_hw_dispatches;
+void dispatch_views() {
+    Client c(22);
+    const auto hook = g_card.pipe_dispatch;
+    g_card.pipe_dispatch = [](fb::FbDev*, gpu::pipe::State& st, const gpu::pipe::Dispatch&) {
+        const gpu::pipe::Texture& t = st.tex[gpu::pipe::kStageCs][0].tex;
+        check(t.target == abi::PipeTexTarget::k2D && t.first_layer == 1 && t.layers == 1, "the view reaches the driver");
+        return ++g_hw_dispatches, true;
+    };
+    abi::DrmReq q{};
+    q.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate), q.flags = abi::kGemFlagTexture;
+    q.fmt = static_cast<uint32_t>(abi::PipeFmt::kR8G8B8A8Unorm), q.target = static_cast<uint32_t>(abi::PipeTexTarget::k2DArray);
+    q.width = q.height = 4, q.depth = 2;
+    const abi::DrmResp tex = c.ask(q);
+    check(!tex.status && tex.handle, "array texture");
+    gpu::shader::Module m;
+    m.stage = gpu::shader::Stage::kCompute, m.local_size[0] = 1;
+    m.sampler(0, gpu::shader::TexTarget::k2D);
+    m.emit(gpu::shader::Op::kNop);
+    gpu::Vec<uint8_t> wire;
+    check(gpu::shader::serialize(m, wire), "compute shader wire");
+    std::vector<uint32_t> cmd(2 + (wire.size() + 3) / 4);
+    cmd[0] = 2, cmd[1] = static_cast<uint32_t>(wire.size());
+    memcpy(&cmd[2], wire.data(), wire.size());
+    check(c.submit(cmd, GpuCmdOp::kPipeShaderCreate) >= 0 && c.submit({2}, GpuCmdOp::kPipeBindCompute) >= 0, "bind compute");
+    const std::vector<uint32_t> view = {2, 0, tex.handle, static_cast<uint32_t>(abi::PipeTexTarget::k2D), 0x03020100, 0, 0, 1, 1};
+    check(c.submit(view, GpuCmdOp::kPipeSetTexture) >= 0, "texture view");
+    const int hw = g_hw_dispatches;
+    (void)c.submit({1, 1, 1}, GpuCmdOp::kPipeDispatch);
+    check(g_hw_dispatches == hw, "a view without pipe_tex_views stays off the GPU");
+    g_card.pipe_tex_views = true;
+    check(c.submit({1, 1, 1}, GpuCmdOp::kPipeDispatch) >= 0 && g_hw_dispatches == hw + 1, "a view with pipe_tex_views on the GPU");
+    g_card.pipe_tex_views = false, g_card.pipe_dispatch = hook;
+    c.leave(), finish_all();
+}
+
 void loss_during_copy() {
     Client c(17);
     const auto a = c.make(4096), b = c.make(4096);
@@ -370,6 +407,7 @@ int main() {
     limits();
     indirect_query(false);
     indirect_query(true);
+    dispatch_views();
     reset();
     loss_during_write();
     loss_during_read();

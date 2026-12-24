@@ -69,7 +69,7 @@ uint8_t image_caps() {
 
 // With the component order that all 32-bit formats share
 bool view_ok() {
-    if (!classes_ok()) return false;
+    if (!(ctx().pipe_caps.features & abi::kPipeFeatTexView) || !classes_ok()) return false;
     const uint32_t need = abi::kFmtCapRender | abi::kFmtCapBlend | abi::kFmtCapFilter | (tex_ms_ok() ? uint32_t{abi::kFmtCapMultisample} : 0u);
     return (glsl_fmt_caps(PipeFmt::kR8G8B8A8Unorm, 0u) & need) == need && (!srgb_ok() || (glsl_fmt_caps(PipeFmt::kR8G8B8A8Srgb, 0u) & need) == need);
 }

@@ -125,6 +125,7 @@ static std::vector<uint32_t> method_order(const uint32_t* p, uint32_t n) {
 static int dump_caps(const char* path) {
     abi::PipeCaps caps{};
     pipe_caps(nullptr, caps);
+    caps.features |= abi::kPipeFeatTexView; // what gpu-srv adds for nv-fermi's pipe_tex_views
     FILE* f = std::fopen(path, "wb");
     if (!f) return 1;
     const uint32_t n = static_cast<uint32_t>(abi::PipeFmt::kCount);

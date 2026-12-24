@@ -1019,6 +1019,26 @@ void stencil_image() {
     g_card.pipe_caps = caps, c.leave();
 }
 
+// kPipeFeatTexView follows FbDev::pipe_tex_views, whatever the driver's caps say
+void tex_view_caps() {
+    Client c{61};
+    const auto caps = [&] {
+        abi::DrmReq r{};
+        r.op = static_cast<uint32_t>(abi::DrmOp::kPipeCaps), r.cs_shm_id = c.shm, r.cs_shm_off = 4096;
+        check(c.call(r) >= 0, "pipe caps");
+        abi::PipeCaps k;
+        return memcpy(&k, c.mem() + 4096, sizeof(k)), k;
+    };
+    const auto hook = g_card.pipe_caps;
+    g_card.pipe_tex_views = false;
+    check(!(caps().features & abi::kPipeFeatTexView), "no view bit without pipe_tex_views");
+    g_card.pipe_caps = [](fb::FbDev*, abi::PipeCaps& k) { gpu::sw::sw_pipe_caps(k), k.features |= abi::kPipeFeatTexView; };
+    check(!(caps().features & abi::kPipeFeatTexView), "a driver's own view bit is not taken");
+    g_card.pipe_tex_views = true;
+    check(caps().features & abi::kPipeFeatTexView, "the view bit of pipe_tex_views");
+    g_card.pipe_tex_views = false, g_card.pipe_caps = hook, c.leave();
+}
+
 int main(int argc, char** argv) {
     if (argc > 2) g_seed = strtoull(argv[2], nullptr, 0);
     std::thread(server_main, 0).detach();
@@ -1026,7 +1046,7 @@ int main(int argc, char** argv) {
     geometry_versions();
     display_fence();
     g_tile_scanout = true, parts(), fixed_layout();
-    paths(), stencil_image(), lost();
+    paths(), stencil_image(), tex_view_caps(), lost();
     g_card.pipe_tex_linear = true, commands(argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 39);
     g_card.pipe_tex_linear = false, commands(13); // sources are copied before they are sampled
     g_card.pipe_tex_linear = true, full_pool();

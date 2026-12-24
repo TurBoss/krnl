@@ -218,7 +218,7 @@ bool attach_pipe(FbDev& dev, const Backend& b) {
     dev.pipe_blit_region = blit_region;
     if (b.submit_compute) dev.pipe_dispatch = dispatch, dev.pipe_dispatch_supported = dispatch_supported;
     dev.hw_fence = fence, dev.hw_fence_passed = fence_passed, dev.hw_wait_idle = wait_idle, dev.hw_flush = hw_flush;
-    dev.pipe_tex_size = tex_size, dev.pipe_tex_align = tex_align;
+    dev.pipe_tex_size = tex_size, dev.pipe_tex_align = tex_align, dev.pipe_tex_views = true;
     dev.pipe_zs_size = zs_size, dev.pipe_zs_align = zs_align;
     dev.pipe_tex_write = [](FbDev* self, const pp::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
                             uint32_t w, uint32_t h, const void* data) {

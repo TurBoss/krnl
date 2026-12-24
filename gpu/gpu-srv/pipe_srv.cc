@@ -2470,6 +2470,14 @@ uint64_t cs_invocations(const pipe::State& st, const pipe::Dispatch& d, const ui
 int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Dispatch& d, const uint8_t* args = nullptr) {
     if (const int32_t r = resolve_compute(dev, pc, file, false)) return r;
     const SwMem sm(dev);
+    // texture views the driver does not honour run in software, as in draws
+    if (!pc.sw_dispatch && pc.tex_views && !dev->pipe_tex_views) {
+        if (hw_mode(dev) && !sw_fallback(dev)) {
+            note(dev, true, kOpDispatch, "texture views without driver support", fb::FbDev::kPipeNoReasonVal);
+            return abi::kErrNotImpl;
+        }
+        if (const int32_t r = resolve_compute(dev, pc, file, true)) return r;
+    }
     if (!pc.sw_dispatch && dev->pipe_dispatch_supported && !dev->pipe_dispatch_supported(dev, pc.st, d)) {
         if (const int32_t r = resolve_compute(dev, pc, file, true)) return r;
     }
@@ -2702,6 +2710,7 @@ void pipe_caps(fb::FbDev* dev, abi::PipeCaps& c, const PipeClient* pc) {
         // software stand-ins only where software reaches the driver's layouts
         const bool sw = sw_fallback(dev) && sw_reaches(dev);
         c.features |= abi::kPipeFeatHw | (sw ? abi::kPipeFeatFallback : 0u);
+        c.features = (c.features & ~abi::kPipeFeatTexView) | (dev->pipe_tex_views ? abi::kPipeFeatTexView : 0u);
         c.hw_level = c.level;
         if (!hw_queries(dev)) c.samples_bits = sw ? 64 : 0;
         if (!hw_queries(dev) || !c.timer_bits) c.timer_bits = 64; // the CPU clock without a driver timer
@@ -2718,11 +2727,14 @@ void pipe_caps(fb::FbDev* dev, abi::PipeCaps& c, const PipeClient* pc) {
     } else if (dev->pipe_raster && dev->pipe_caps) {
         dev->pipe_caps(dev, c);
         c.features |= abi::kPipeFeatHw;
+        c.features = (c.features & ~abi::kPipeFeatTexView) | (dev->pipe_tex_views ? abi::kPipeFeatTexView : 0u);
         c.hw_level = c.level;
     } else {
         if (g_sw_backend.caps) g_sw_backend.caps(c);
         c.features &= ~(abi::kPipeFeatHw | abi::kPipeFeatFallback);
         if (dev->pipe_raster) c.features |= abi::kPipeFeatHw | abi::kPipeFeatFallback;
+        // the software pipe samples views (sw_tex.cc)
+        if (!dev->pipe_raster || dev->pipe_tex_views) c.features |= abi::kPipeFeatTexView;
         c.hw_level = static_cast<uint32_t>(dev->hw_3d_accel ? abi::PipeLevel::kFixed : abi::PipeLevel::kNone);
         c.samples_bits = g_sw_backend.draw ? 64 : 0;
         c.timer_bits = 64; // the CPU clock
