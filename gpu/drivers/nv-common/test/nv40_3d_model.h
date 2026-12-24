@@ -1065,7 +1065,15 @@ private:
     }
     // Texel components as the swizzle word numbers them (3 - field): component 0 is bits 0.. of the texel (blue of
     // A8R8G8B8), of float formats the first element in memory (nv30_format.c SWZ_SRC_*)
+    // Fixed-point texels reach the program at FP16 precision (g70-validation.md: G70 and RSX, depth read through
+    // A8R8G8B8 2 LSB off); float and depth formats as stored
     bool fetch_texel(uint32_t code, const std::vector<uint8_t>& mem, uint64_t a, float c[4]) const {
+        if (!fetch_texel_raw(code, mem, a, c)) return false;
+        if (code != n::kTexRgba16F && code != n::kTexRgba32F && code != n::kTexZ24 && code != n::kTexZ16)
+            for (int k = 0; k < 4; ++k) c[k] = fpsim::half_round(c[k]);
+        return true;
+    }
+    bool fetch_texel_raw(uint32_t code, const std::vector<uint8_t>& mem, uint64_t a, float c[4]) const {
         const bool be = cfg.gpu_be;
         auto u8 = [&](uint64_t o) { return o < mem.size() ? mem[o] : uint8_t(0); };
         auto u16 = [&](uint64_t o) { return be ? uint16_t(u8(o) << 8 | u8(o + 1)) : uint16_t(u8(o) | u8(o + 1) << 8); };
