@@ -76,6 +76,7 @@ struct Key {
     bool flat_colors = false;      // fragment shaders: colour inputs take the provoking vertex value (GL flat shading)
     bool points = false;           // vertex shaders of points: point size written, at least 1 or the fixed size
     uint32_t lod_bias = 0;         // texture units whose sampler adds an LOD bias (kLodBias)
+    uint8_t clip_planes = 0;       // vertex shaders: enabled clip distances (Raster::clip_mask)
 };
 
 // Vertex shader output or fragment shader input: 4 coefficient slots from slot

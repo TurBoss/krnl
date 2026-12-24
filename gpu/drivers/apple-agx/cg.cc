@@ -807,11 +807,12 @@ struct Isel {
     }
 
     bool vs_outputs() {
-        uint32_t pos = kNoV, psz = kNoV;
+        uint32_t pos = kNoV, psz = kNoV, clip[2] = {kNoV, kNoV};
         for (uint32_t o = 0; o < m.outputs.size(); ++o) {
             const sh::Sem s = m.outputs[o].sem;
             if (s == sh::Sem::kPosition) pos = o;
             else if (s == sh::Sem::kPointSize) psz = o;
+            else if (s == sh::Sem::kClipDist && m.outputs[o].index < 2) clip[m.outputs[o].index] = o;
             else if (!io_varying(s) || s == sh::Sem::kPointCoord) return fail("vertex shader output");
         }
         struct St { uint32_t v, slot; };
@@ -837,7 +838,7 @@ struct Isel {
             }
         } else {
             for (uint32_t o = 0; o < m.outputs.size(); ++o)
-                if (o != pos && o != psz) add(o, m.outputs[o]);
+                if (o != pos && o != psz && m.outputs[o].sem != sh::Sem::kClipDist) add(o, m.outputs[o]);
         }
         // agx_nir_lower_point_size.c:18-60: the shader's size at least 1 unless a fixed size overrides it
         uint32_t psv = psz != kNoV ? outs[psz * 4] : kNoV;
@@ -856,6 +857,20 @@ struct Isel {
             v.sem = sh::Sem::kPointSize, v.slot = slot, v.comps = 1;
             ok &= out.varyings.push(v) && st.push({psv, slot});
             ++slot;
+        }
+        // Clip distances after the point size (agx_uvs.h:15-21), planes 0 to the highest enabled one; disabled or
+        // unwritten ones read 0 and clip nothing
+        if (key.clip_planes) {
+            const uint32_t n = 32u - static_cast<uint32_t>(__builtin_clz(key.clip_planes));
+            Varying v;
+            v.sem = sh::Sem::kClipDist, v.slot = slot, v.comps = n;
+            ok &= out.varyings.push(v);
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t o = clip[i / 4];
+                const bool on = (key.clip_planes >> i & 1) && o != kNoV && (m.outputs[o].mask >> (i % 4) & 1);
+                ok &= st.push({on ? outs[o * 4 + i % 4] : movi(0), slot + i});
+            }
+            slot += n;
         }
         if (!ok) return fail("out of memory");
         out.vs_slots = slot;

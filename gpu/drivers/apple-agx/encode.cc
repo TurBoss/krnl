@@ -22,6 +22,7 @@ struct Variant {
     RenderTarget rts[kMaxRenderTargets];
     bool clip_z = false, flat_colors = false, points = false;
     uint32_t lod_bias = 0;
+    uint8_t clip_planes = 0;
     gpu::Vec<sh::Io> link;
     bool compiled = false; // compile() ran; prog.error set when it failed
     Program prog;
@@ -79,7 +80,7 @@ bool same_rt(const RenderTarget& a, const RenderTarget& b) {
 }
 bool matches(const Variant& v, const Key& k) {
     if (v.clip_z != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.points != k.points ||
-        v.lod_bias != k.lod_bias || v.link.size() != k.link.size())
+        v.lod_bias != k.lod_bias || v.clip_planes != k.clip_planes || v.link.size() != k.link.size())
         return false;
     for (uint32_t i = 0; i < kMaxAttribs; ++i)
         if (!same_attrib(v.attribs[i], k.attribs[i])) return false;
@@ -101,6 +102,7 @@ Variant* variant(const Gpu& g, Shader& s, const sh::Module& m, const Key& k, con
         for (uint32_t i = 0; i < kMaxAttribs; ++i) v->attribs[i] = k.attribs[i];
         for (uint32_t i = 0; i < kMaxRenderTargets; ++i) v->rts[i] = k.rts[i];
         v->clip_z = k.clip_z_minus_one, v->flat_colors = k.flat_colors, v->points = k.points, v->lod_bias = k.lod_bias;
+        v->clip_planes = k.clip_planes;
         bool ok = true;
         for (const sh::Io& io : k.link) ok &= v->link.push(io);
         if (!ok) {
@@ -718,7 +720,7 @@ bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
     if (st.so.nbuf) return fail(why, "stream output");
     if (st.count_samples || st.count_prims || st.count_stats) return fail(why, "queries");
     if (st.gfx_stores) return fail(why, "storage writes");
-    if (st.rs.clip_mask) return fail(why, "clip distances");
+    if (st.rs.clip_mask >> 8) return fail(why, "clip distances past 8");
     if (st.ds.bounds) return fail(why, "depth bounds");
     if (st.stencil.valid()) return fail(why, "separate stencil target");
     if (st.zs.valid() && !st.zs.driver_zs) return fail(why, "depth/stencil target not in the driver layout");
@@ -762,6 +764,7 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     // Points, also of polygons in point mode
     vk.points = is_points(d.prim) || (!is_lines(d.prim) && (st.rs.poly_front == abi::PipePolyMode::kPoint ||
                                                             st.rs.poly_back == abi::PipePolyMode::kPoint));
+    vk.clip_planes = static_cast<uint8_t>(st.rs.clip_mask);
     bool ok = true;
     for (const sh::Io& l : pr.link) ok &= vk.link.push(l);
     Key fk;
@@ -1218,6 +1221,8 @@ bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const c
     bool psize = false;
     for (const Varying& v : vp.varyings) psize |= v.sem == sh::Sem::kPointSize;
     ppp.output_select.varyings = true, ppp.output_select.frag_coord_z = true, ppp.output_select.point_size = psize;
+    for (const Varying& v : vp.varyings) // agx_nir_lower_uvs.c:210-217
+        if (v.sem == sh::Sem::kClipDist) ppp.output_select.clip_planes = (1u << v.comps) - 1u;
     ppp.vary32[0] = link_count(pr.link, sh::Interp::kSmooth);
     ppp.vary32[1] = link_count(pr.link, sh::Interp::kFlat);
     ppp.vary32[2] = link_count(pr.link, sh::Interp::kNoPerspective);

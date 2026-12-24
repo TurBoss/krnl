@@ -601,6 +601,7 @@ void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, con
         for (uint32_t l = 0; l < kLanes; ++l) {
             for (uint32_t o = 0; o < m.outputs.size(); ++o) {
                 const sh::Io& io = m.outputs[o];
+                if (io.sem == sh::Sem::kClipDist) continue;
                 uint32_t slot = ~0u, n = 4;
                 if (io.sem == sh::Sem::kPosition) slot = 0;
                 for (const Varying& v : p.varyings)
@@ -618,6 +619,26 @@ void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, con
                     if (!ok) r.match = false;
                     if (report)
                         EXPECT(ok, "output %u comp %u lane %u: got %08x (%g) want %08x (%g)", o, c, l, got, f(got), want, f(want));
+                }
+            }
+            // clip distances: planes up to the highest enabled one, disabled ones 0
+            if (key.clip_planes) {
+                const uint32_t n = 32u - static_cast<uint32_t>(__builtin_clz(key.clip_planes));
+                uint32_t slot = ~0u, comps = 0;
+                for (const Varying& v : p.varyings)
+                    if (v.sem == sh::Sem::kClipDist) slot = v.slot, comps = v.comps;
+                const bool laid = slot != ~0u && comps == n;
+                if (!laid) r.match = false;
+                if (report) EXPECT(laid, "clip distance slots");
+                for (uint32_t i = 0; laid && i < n; ++i) {
+                    uint32_t want = 0;
+                    for (uint32_t o = 0; o < m.outputs.size(); ++o)
+                        if (m.outputs[o].sem == sh::Sem::kClipDist && m.outputs[o].index == i / 4 && (key.clip_planes >> i & 1))
+                            want = out(o, i % 4, l);
+                    auto it = s.vary[l].find(slot + i);
+                    const uint32_t got = it != s.vary[l].end() ? it->second : 0xfeedfaceu;
+                    if (got != want) r.match = false;
+                    if (report) EXPECT(got == want, "clip distance %u lane %u: got %08x want %08x", i, l, got, want);
                 }
             }
             // points without a point size output: the fixed size
@@ -1181,6 +1202,28 @@ void t_vs_points() {
     }
 }
 
+void t_clip_distances() {
+    // two clip distance outputs, planes 0, 2 and 5 enabled: 1 and 3 read 0, 4 too (index 1, x)
+    for (uint8_t planes : {uint8_t(0x25), uint8_t(0x01), uint8_t(0x80)}) {
+        sh::Module m;
+        m.stage = sh::Stage::kVertex;
+        const uint32_t a0 = m.input(sh::Sem::kGeneric, 0);
+        const uint32_t p = m.output(sh::Sem::kPosition, 0), v0 = m.output(sh::Sem::kGeneric, 0);
+        const uint32_t c0 = m.output(sh::Sem::kClipDist, 0), c1 = m.output(sh::Sem::kClipDist, 1);
+        m.emit(Op::kMov, O(p), I(a0));
+        m.emit(Op::kMul, O(c0), I(a0, sh::swz(3, 2, 1, 0)), sh::msrc(m.imm_f(1, -1, 2, -2)));
+        m.emit(Op::kAdd, O(c1), I(a0), sh::msrc(m.imm_f(0.5f, -0.5f, 1, -1)));
+        m.emit(Op::kMov, O(v0), I(a0, sh::swz(1, 1, 0, 0)));
+        Key k;
+        k.attribs[0].used = true, k.attribs[0].stride = 16;
+        k.clip_planes = planes;
+        Env e;
+        Opts op;
+        op.mutations = planes == 0x25 ? 30 : 0;
+        run_vs(planes == 0x25 ? "vs clip distances" : planes == 1 ? "vs clip distance 0" : "vs clip distance 7", m, k, e, op);
+    }
+}
+
 void t_lod_bias() {
     // sampler LOD bias on unit 2 with implicit, biased and explicit LODs; unit 0 without bias
     for (Op op : {Op::kTex, Op::kTxb, Op::kTxl, Op::kTxf}) {
@@ -1606,6 +1649,7 @@ int main(int argc, char** argv) {
         t_vs_basic();
         t_vs_pressure();
         t_lod_bias();
+        t_clip_distances();
         t_vs_points();
         t_vs_formats();
         t_vs_tex_cf();

@@ -60,6 +60,8 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   of point draws (also polygons in point mode) always write it: the shader's size at least 1, or the rasterizer's
   size from `UniformKind::kPointSize` when the shader has none or per-vertex size is off
   (agx_nir_lower_point_size.c:18-60, agx_state.c:5075), clamped to 1-511.95 (agx_pipe.c:2195-2203).
+  Clip distances follow (agx_uvs.h:15-21): one slot per plane from 0 to the highest enabled one (variant key
+  `clip_planes`), disabled or unwritten planes 0; the output select enables those planes (agx_nir_lower_uvs.c:210).
 - Fragment shaders: coefficient register 0 is 1/w, 1 is z, inputs from 2 on, 4 each in link order; smooth inputs
   `iterproj` by cf 0, flat ones `ldcf` (value in the third register). Colour to the tile buffer with `st_tile`
   after `wait_pix` 0x200/3 and 0xc (agx_compile.c writeout 0xC200, 0x000C; 0x0004 for further targets), one
@@ -134,12 +136,13 @@ All IR ALU ops of vertex and fragment shaders except doubles; If/Else/Loop/Break
 (select chains) and constants (bounded load); Tex/Txb/Txl/Txp/Txf (with offsets)/Txs on 1D, 2D, 3D, cube,
 arrays, shadow and rect targets; FragCoord, FrontFace, Depth output, up to 8 render targets, `color0_all`;
 blending, dual source, logic ops and colour masks per target; sampler LOD bias, custom border colours, points
-without a shader point size.
+without a shader point size, up to 8 clip distances.
 Integer division by reciprocal with two corrections; min/max with the IR's NaN rule by two `fcmpsel`;
 sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 
 Refused with an error: Txd, Tg4, Lodq, offsets of sampled lookups, multisampled and buffer textures, memory,
-images, atomics, VoteAny, interpolation ops, per-sample inputs, clip/cull distance, layer and viewport outputs,
+images, atomics, VoteAny, interpolation ops, per-sample inputs, cull distances, clip distances as fragment
+inputs, layer and viewport outputs,
 geometry/tessellation/compute stages, logic ops on sRGB targets.
 
 ## Open before attach_pipe
@@ -184,3 +187,6 @@ geometry/tessellation/compute stages, logic ops on sRGB targets.
   elements elsewhere), their constants i1 1, i2 0, i5 4, `stack_adjust` in dwords with Mesa's 40 extra bytes and its
   constants, the spill size bucket of the USC registers word, unwritten stack slots (the interpreter returns a
   pattern; registers read before written start as 0, so their slots are stored 0 first).
+- Clip distances: the hardware clipping against the clip group slots is not exercised by the interpreter (only
+  the slots the vertex shader writes and the output select bits are tested); whether sparse plane bits compact
+  the slots (planes up to the highest enabled one are always selected here, as Mesa does).

@@ -549,6 +549,32 @@ void t_points() {
     for (uint32_t l = 0; l < 3; ++l) check_f("point size", f(vsim.vary[l][16]), 3.5f);
 }
 
+// Clip distances: output select planes up to the highest enabled one, their slots after the varyings
+void t_clip() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    st.rs.clip_mask = 0x5;
+    pp::Draw d;
+    d.count = 3;
+    enc::Pass pass;
+    const char* why = nullptr;
+    check("clip distance draw", enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why));
+    enc::PassWords w;
+    const uint8_t* stream = enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+    Vdm v;
+    if (stream) decode_draw(stream, v);
+    const uint8_t* pw = stream ? fx.mock.at(v.ppp, v.ppp_words * 4) : nullptr;
+    check("clip pass words", pw);
+    if (pw) {
+        const Ppp s = decode_ppp(pw);
+        check_eq("clip planes 0-2 selected", s.osel & 0xffff, 0x7);
+        check_eq("output size with clip distances", s.output_size, 19);
+        check_eq("vertex outputs with clip distances", v.out1, 19);
+    }
+    st.rs.clip_mask = 0x100;
+    check("ninth clip distance declined", !enc::supported(fx.g, st, d, &why));
+}
+
 // Fragment shader: Color = texture unit of TexCoord 0
 sh::Module tex_fs(uint8_t unit) {
     sh::Module m;
@@ -1007,6 +1033,7 @@ int main() {
     t_points();
     t_lod_bias();
     t_border();
+    t_clip();
     t_vertex_formats();
     t_tex_layout();
     t_load_pass();
