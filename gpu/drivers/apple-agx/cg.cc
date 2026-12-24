@@ -1045,6 +1045,21 @@ struct Isel {
     }
 
     bool fs_outputs() {
+        // One sample covered at alpha >= (0 + 0.5) / 1 (sw_pipe.cc:666), NaN not; before depth output and blending
+        if (key.alpha_to_coverage) {
+            for (uint32_t o = 0; o < m.outputs.size(); ++o) {
+                if (m.outputs[o].sem != sh::Sem::kColor || m.outputs[o].index != 0) continue;
+                const uint32_t k = fcsel(FCond::kGt, ov(outs[o * 4 + 3]), kint(0x3effffffu), oimm(0), oimm(1));
+                any_cf = true, out.kills = true;
+                emit(LOp::kIf).s[0] = ov(k);
+                emit(LOp::kDiscard);
+                r0l(kKilledMask);
+                emit(LOp::kEndIf);
+            }
+        }
+        if (key.alpha_to_one)
+            for (uint32_t o = 0; o < m.outputs.size(); ++o)
+                if (m.outputs[o].sem == sh::Sem::kColor || m.outputs[o].sem == sh::Sem::kColor1) outs[o * 4 + 3] = movi(f2u(1.0f));
         uint32_t o1 = kNoV;
         for (uint32_t o = 0; o < m.outputs.size(); ++o) {
             const sh::Sem s = m.outputs[o].sem;

@@ -74,6 +74,9 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   masks are the `st_tile` mask; RGB10A2, RG11B10F and RGB9E5 cannot be masked (layout.h) and are written whole
   from the loaded value. Reading or keeping tile contents makes the pass type translucent (agx_linker.c:219-226).
   The blend constant is `UniformKind::kBlendColor`, clamped to the target's kind.
+- Alpha to coverage and alpha to one on single-sampled targets (variant key): the one sample is covered at colour
+  0 alpha >= 0.5 as `sw_pipe` decides it ((s + 0.5) / n), NaN not; the discard comes before the depth output and
+  blending, then every colour alpha becomes 1. Multisampled targets still decline both.
 - Sampler LOD bias (GL 4.6 eq. 8.6): units whose sampler has a bias and that the shader samples are part of the
   variant key; the bias (`UniformKind::kLodBias`, clamped to +-16 as agx_state.c:511) is added to the `txb` and
   `txl` LOD and is the register bias (LOD mode 5) of implicit lookups, the explicit LOD of vertex shader lookups.
@@ -140,7 +143,7 @@ All IR ALU ops of vertex and fragment shaders except doubles; If/Else/Loop/Break
 (select chains) and constants (bounded load); Tex/Txb/Txl/Txp/Txf (with offsets)/Txs on 1D, 2D, 3D, cube,
 arrays, shadow and rect targets; FragCoord, FrontFace, Depth output, up to 8 render targets, `color0_all`;
 blending, dual source, logic ops and colour masks per target; sampler LOD bias, custom border colours, points
-without a shader point size, up to 8 clip distances.
+without a shader point size, up to 8 clip distances, alpha to coverage and one (single sample).
 Integer division by reciprocal with two corrections; min/max with the IR's NaN rule by two `fcmpsel`;
 sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 

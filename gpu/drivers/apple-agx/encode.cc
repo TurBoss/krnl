@@ -23,6 +23,7 @@ struct Variant {
     bool clip_z = false, flat_colors = false, points = false;
     uint32_t lod_bias = 0;
     uint8_t clip_planes = 0;
+    bool alpha_to_coverage = false, alpha_to_one = false;
     gpu::Vec<sh::Io> link;
     bool compiled = false; // compile() ran; prog.error set when it failed
     Program prog;
@@ -80,7 +81,8 @@ bool same_rt(const RenderTarget& a, const RenderTarget& b) {
 }
 bool matches(const Variant& v, const Key& k) {
     if (v.clip_z != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.points != k.points ||
-        v.lod_bias != k.lod_bias || v.clip_planes != k.clip_planes || v.link.size() != k.link.size())
+        v.lod_bias != k.lod_bias || v.clip_planes != k.clip_planes || v.alpha_to_coverage != k.alpha_to_coverage ||
+        v.alpha_to_one != k.alpha_to_one || v.link.size() != k.link.size())
         return false;
     for (uint32_t i = 0; i < kMaxAttribs; ++i)
         if (!same_attrib(v.attribs[i], k.attribs[i])) return false;
@@ -102,7 +104,7 @@ Variant* variant(const Gpu& g, Shader& s, const sh::Module& m, const Key& k, con
         for (uint32_t i = 0; i < kMaxAttribs; ++i) v->attribs[i] = k.attribs[i];
         for (uint32_t i = 0; i < kMaxRenderTargets; ++i) v->rts[i] = k.rts[i];
         v->clip_z = k.clip_z_minus_one, v->flat_colors = k.flat_colors, v->points = k.points, v->lod_bias = k.lod_bias;
-        v->clip_planes = k.clip_planes;
+        v->clip_planes = k.clip_planes, v->alpha_to_coverage = k.alpha_to_coverage, v->alpha_to_one = k.alpha_to_one;
         bool ok = true;
         for (const sh::Io& io : k.link) ok &= v->link.push(io);
         if (!ok) {
@@ -727,7 +729,8 @@ bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
     constexpr uint32_t kUnsupportedRs = abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth | abi::kPipeRsLineStipple |
                                         abi::kPipeRsPolyStipple | abi::kPipeRsTwoSide | abi::kPipeRsClampFragColor;
     if (st.rs.flags & kUnsupportedRs) return fail(why, "rasterizer mode");
-    if (st.ms.alpha_to_coverage || st.ms.alpha_to_one || st.ms.per_sample(pp::target_samples(st)) ||
+    if (((st.ms.alpha_to_coverage || st.ms.alpha_to_one) && pp::target_samples(st) > 1) ||
+        st.ms.per_sample(pp::target_samples(st)) ||
         (st.ms.mask & ((1u << pp::target_samples(st)) - 1u)) != ((1u << pp::target_samples(st)) - 1u))
         return fail(why, "multisample state");
     if (d.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4)
@@ -769,6 +772,7 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     for (const sh::Io& l : pr.link) ok &= vk.link.push(l);
     Key fk;
     fk.flat_colors = flat_colors;
+    fk.alpha_to_coverage = st.ms.alpha_to_coverage, fk.alpha_to_one = st.ms.alpha_to_one;
     vk.lod_bias = lod_bias_units(st, 0, vs.sampled), fk.lod_bias = lod_bias_units(st, pp::kStageFs, fs.sampled);
     for (const sh::Io& l : pr.link) ok &= fk.link.push(l);
     if (!ok) return fail(why, "out of memory");

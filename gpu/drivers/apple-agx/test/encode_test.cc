@@ -583,6 +583,28 @@ void t_occlusion() {
     check("primitive queries declined", !enc::supported(fx.g, st, d, &why));
 }
 
+// Alpha to coverage of single-sampled targets: a fragment variant that discards, punch-through pass type
+void t_alpha_coverage() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    st.ms.alpha_to_coverage = true;
+    pp::Draw d;
+    d.count = 3;
+    enc::Pass pass;
+    const char* why = nullptr;
+    check("alpha to coverage draw", enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why));
+    st.ms.alpha_to_one = true;
+    check("alpha to one draw", enc::draw(fx.g, pass, st, d, &why));
+    check_eq("alpha to coverage and one variants", fx.mock.code_allocs, 3);
+    enc::PassWords w;
+    const uint8_t* stream = enc::pass_end(fx.g, pass, w, &why) ? fx.mock.at(w.vdm, 8) : nullptr;
+    Vdm v;
+    if (stream) decode_draw(stream, v);
+    const uint8_t* pw = stream ? fx.mock.at(v.ppp, v.ppp_words * 4) : nullptr;
+    check("alpha to coverage ppp", pw);
+    if (pw) check_eq("punch-through pass type", decode_ppp(pw).fc >> 29, 2);
+}
+
 // Clip distances: output select planes up to the highest enabled one, their slots after the varyings
 void t_clip() {
     Fixture fx;
@@ -1069,6 +1091,7 @@ int main() {
     t_border();
     t_clip();
     t_occlusion();
+    t_alpha_coverage();
     t_vertex_formats();
     t_tex_layout();
     t_load_pass();

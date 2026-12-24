@@ -302,6 +302,13 @@ struct FsRun {
                         for (uint32_t l = 0; l < kLanes; ++l) want_rt[rt][c][l] = mach.out(o, l / 4)->v[c][l % 4];
                 }
         }
+        // alpha to coverage of one sample (sw_pipe.cc:666, rast.cc:784), then alpha to one
+        for (uint32_t o = 0; key.alpha_to_coverage && o < m.outputs.size(); ++o)
+            if (m.outputs[o].sem == sh::Sem::kColor && m.outputs[o].index == 0)
+                for (uint32_t l = 0; l < kLanes; ++l)
+                    if (!(f(mach.out(o, l / 4)->v[3][l % 4]) >= 0.5f)) done &= ~(1u << l);
+        for (uint32_t rt = 0; key.alpha_to_one && rt < kMaxRenderTargets; ++rt)
+            for (uint32_t l = 0; l < kLanes; ++l) want_rt[rt][3][l] = u(1.0f);
         for (uint32_t o = 0; o < m.outputs.size(); ++o)
             if (m.outputs[o].sem == sh::Sem::kDepth) {
                 have_z = true;
@@ -1202,6 +1209,38 @@ void t_vs_points() {
     }
 }
 
+void t_alpha_coverage() {
+    // alpha x - 1 over the quad: -0.5, 0.5, 1.5, 2.5; NaN in the lanes of row 1; with a shader discard too
+    for (int k = 0; k < 3; ++k) {
+        sh::Module m = fs_module();
+        const uint32_t fc = m.input(sh::Sem::kFragCoord, 0);
+        const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+        const uint32_t o = m.output(sh::Sem::kColor, 0), o1 = m.output(sh::Sem::kColor, 1);
+        const uint32_t t = m.temp(), c = m.temp();
+        m.emit(Op::kMov, D(t), I(a));
+        m.emit(Op::kAdd, D(t, 0x8), I(fc, sh::swz_rep(0)), sh::msrc(m.imm_f(-1, -1, -1, -1)));
+        if (k == 1) {
+            // row 1 (y 1.5 truncated) selects a NaN
+            m.emit(Op::kF2I, D(c, 0x1), I(fc, sh::swz_rep(1)));
+            m.emit(Op::kSel, D(t, 0x8), R(c, sh::swz_rep(0)), sh::msrc(m.imm_u(0x7fc00000u, 0x7fc00000u, 0x7fc00000u, 0x7fc00000u)), R(t));
+        }
+        if (k == 2) {
+            m.emit(Op::kSlt, D(c), I(a, sh::swz_rep(1)), sh::msrc(m.imm_f(0, 0, 0, 0)));
+            m.emit(Op::kKill, {}, X(c));
+        }
+        m.emit(Op::kMov, O(o), R(t));
+        m.emit(Op::kMul, O(o1), R(t), sh::msrc(m.imm_f(2, 2, 2, 2)));
+        Key key = key_rts(2);
+        key.alpha_to_coverage = true;
+        key.alpha_to_one = k != 1;
+        Env e;
+        Opts op;
+        op.tol = 1e-6f;
+        op.mutations = k == 0 ? 30 : 0;
+        run_fs(k == 0 ? "fs alpha to coverage and one" : k == 1 ? "fs alpha to coverage nan" : "fs alpha to coverage discard", m, key, e, op);
+    }
+}
+
 void t_clip_distances() {
     // two clip distance outputs, planes 0, 2 and 5 enabled: 1 and 3 read 0, 4 too (index 1, x)
     for (uint8_t planes : {uint8_t(0x25), uint8_t(0x01), uint8_t(0x80)}) {
@@ -1650,6 +1689,7 @@ int main(int argc, char** argv) {
         t_vs_pressure();
         t_lod_bias();
         t_clip_distances();
+        t_alpha_coverage();
         t_vs_points();
         t_vs_formats();
         t_vs_tex_cf();

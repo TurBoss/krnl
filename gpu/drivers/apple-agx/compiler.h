@@ -77,6 +77,8 @@ struct Key {
     bool points = false;           // vertex shaders of points: point size written, at least 1 or the fixed size
     uint32_t lod_bias = 0;         // texture units whose sampler adds an LOD bias (kLodBias)
     uint8_t clip_planes = 0;       // vertex shaders: enabled clip distances (Raster::clip_mask)
+    // Fragment shaders of single-sampled targets: discard when colour 0 alpha is below 0.5; colour alphas 1
+    bool alpha_to_coverage = false, alpha_to_one = false;
 };
 
 // Vertex shader output or fragment shader input: 4 coefficient slots from slot
