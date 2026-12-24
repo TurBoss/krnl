@@ -877,8 +877,10 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
                                    ? ispa_word(tgt.depth_func, depth_active, tgt.depth_write,
                                                tgt.back_stencil_ref)
                                    : front_ispa;
-    wr32(gen.cpu, kGenPppOff + kPppFrontIspaOff, front_ispa);
-    wr32(gen.cpu, kGenPppOff + kPppBackIspaOff, back_ispa);
+    // ISPA passtype punch through for shaders that discard (Mesa ppp.xml:115-123,252, pvr_arch_pipeline.c pass_type)
+    const uint32_t passtype = frag.uses_discard ? 2u << 24u : 0u;
+    wr32(gen.cpu, kGenPppOff + kPppFrontIspaOff, front_ispa | passtype);
+    wr32(gen.cpu, kGenPppOff + kPppBackIspaOff, back_ispa | passtype);
     const uint32_t front_ispb = tgt.stencil_test
                                     ? ispb_word(tgt.stencil_func, tgt.stencil_fail, tgt.stencil_zfail,
                                                 tgt.stencil_zpass, tgt.stencil_mask, tgt.stencil_wmask)

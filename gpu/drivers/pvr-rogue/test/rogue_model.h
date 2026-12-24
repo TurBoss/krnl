@@ -30,27 +30,38 @@ inline uint32_t pow2_ceil(uint32_t v) {
     return p;
 }
 
-// GPU memory: one host range at a GPU address
+// GPU memory: one host range at a GPU address; rw, when set, is the writable view for stores and atomics
 struct Memory {
     uint64_t gva = 0;
     const uint8_t* host = nullptr;
     uint64_t size = 0;
+    uint8_t* rw = nullptr;
     bool read(uint64_t a, void* out, uint32_t n) const {
         if (a < gva || a + n > gva + size) return false;
         std::memcpy(out, host + (a - gva), n);
         return true;
     }
+    bool write(uint64_t a, const void* in, uint32_t n) const {
+        if (!rw || a < gva || a + n > gva + size) return false;
+        std::memcpy(rw + (a - gva), in, n);
+        return true;
+    }
 };
 
-// A 2x2 quad, lane = x + 2 y
+// A 2x2 quad, lane = x + 2 y, with the instance execution flags and predicate
 struct Quad {
     static constexpr uint32_t kLanes = 4;
     uint32_t temp[256][kLanes]{};
+    uint32_t vtxin[256][kLanes]{};
     uint32_t shared[512]{};
     uint32_t coeff[256]{};    // iterator coefficients A, B, C per component, 4 apart
     uint32_t pixout[4][kLanes]{};
     float x[kLanes]{}, y[kLanes]{}; // sample positions the iterators evaluate at
-    uint32_t smp_count = 0;
+    bool pe[kLanes] = {true, true, true, true};
+    bool p0[kLanes]{};
+    bool fed[kLanes]{}; // executed a visibility test: with feedback set the others are discarded
+    bool feedback = false;
+    uint32_t smp_count = 0, groups = 0;
     std::vector<std::string> trace;
 };
 
@@ -61,18 +72,25 @@ public:
 
     bool run(const uint8_t* code, uint32_t bytes) {
         uint32_t at = 0;
-        for (uint32_t n = 0; n < 4096u; ++n) {
+        for (uint32_t n = 0; n < (1u << 20); ++n) {
             if (at >= bytes) return fail("ran past the end of the program");
             uint32_t len = 0;
+            int64_t jump = 0;
             bool end = false;
-            if (!group(code + at, bytes - at, len, end)) {
+            if (!group(code + at, bytes - at, len, end, jump)) {
                 char b[48];
                 std::snprintf(b, sizeof b, " (group at byte %u)", at);
                 error += b;
                 return false;
             }
-            at += len;
+            ++q_.groups;
             if (end) return true;
+            if (jump) {
+                if (jump + at < 0 || jump + at >= bytes) return fail("branch out of the program");
+                at = static_cast<uint32_t>(at + jump);
+            } else {
+                at += len;
+            }
         }
         return fail("no end");
     }
@@ -84,9 +102,25 @@ private:
     };
     Quad& q_;
     const Memory& m_;
+    bool run_[Quad::kLanes] = {true, true, true, true}; // instances the current group executes for
 
     bool fail(const std::string& why) {
         error = why;
+        return false;
+    }
+
+    // Execution condition (pco_isa.py F_CC): pe, pe and p0, always, pe and not p0
+    void exec(uint32_t cc) {
+        for (uint32_t l = 0; l < Quad::kLanes; ++l)
+            run_[l] = cc == 2u || (q_.pe[l] && (cc == 0u || (cc == 1u) == q_.p0[l]));
+    }
+
+    // Constant registers 0..31 integers, 64 1.0, 141 -0.0, 143 all ones (Mesa pco_const_imms.c)
+    static bool konst(uint32_t n, uint32_t& v) {
+        if (n < 32u) return v = n, true;
+        if (n == 64u) return v = 0x3f800000u, true;
+        if (n == 141u) return v = 0x80000000u, true;
+        if (n == 143u) return v = 0xffffffffu, true;
         return false;
     }
 
@@ -94,13 +128,15 @@ private:
     bool rd(const Op& r, uint32_t lane, uint32_t& v) {
         switch (r.bank) {
         case 0:
-            if (r.num == 0u) return v = 0u, true;
-            if (r.num == 64u) return v = 0x3f800000u, true;
+            if (konst(r.num, v)) return true;
             if (r.num >= 32u && r.num < 36u) return v = q_.pixout[r.num - 32u][lane], true;
             return fail("read of special register " + std::to_string(r.num));
         case 1:
             if (r.num >= 256u) return fail("temp out of range");
             return v = q_.temp[r.num][lane], true;
+        case 2:
+            if (r.num >= 256u) return fail("vertex input out of range");
+            return v = q_.vtxin[r.num][lane], true;
         case 3:
             if (r.num >= 256u) return fail("coefficient out of range");
             return v = q_.coeff[r.num], true;
@@ -111,6 +147,7 @@ private:
         }
     }
     bool wr(const Op& r, uint32_t lane, uint32_t v) {
+        if (!run_[lane]) return true;
         if (r.bank == 1u && r.num < 256u) return q_.temp[r.num][lane] = v, true;
         if (r.bank == 0u && r.num >= 32u && r.num < 36u) return q_.pixout[r.num - 32u][lane] = v, true;
         return fail("write to bank " + std::to_string(r.bank) + " register " + std::to_string(r.num));
@@ -122,6 +159,15 @@ private:
 
     // Lower or upper sources (I_SRC); returns the byte count, 0 if malformed
     uint32_t srcs(const uint8_t* b, Op (&s)[3], int& mux, bool upper) {
+        const uint32_t n = srcs_(b, s, mux, upper);
+        // s1 / s4 reach neither coefficients, shared registers nor pixel outputs (Mesa pco_internal.h ref_src_map_valid)
+        if (n && s[1].set && (s[1].bank >= 3u || (s[1].bank == 0u && s[1].num >= 32u && s[1].num < 36u))) {
+            fail("bank of s1 / s4");
+            return 0u;
+        }
+        return n;
+    }
+    uint32_t srcs_(const uint8_t* b, Op (&s)[3], int& mux, bool upper) {
         s[0] = s[1] = s[2] = Op{};
         mux = -1;
         s[0].set = true;
@@ -162,12 +208,14 @@ private:
         s[0].bank |= bits(b, 4, 3, 3) << 2;
         s[0].num |= bits(b, 4, 1, 1) << 7;
         s[1].num |= bits(b, 4, 0, 0) << 7;
-        s[2].bank |= bits(b, 4, 7, 7) << 2;
+        if (!upper) {
+            s[2].bank |= bits(b, 4, 7, 7) << 2;
+            mux = mux2 | static_cast<int>(bits(b, 4, 4, 4)) << 2;
+        }
         s[2].num |= bits(b, 4, 6, 5) << 6;
-        if (!upper) mux = mux2 | static_cast<int>(bits(b, 4, 4, 4)) << 2;
         if (!bits(b, 4, 2, 2)) return 5u;
         s[0].num |= bits(b, 5, 2, 0) << 8;
-        s[2].num |= bits(b, 5, 5, 3) << 8;
+        if (!upper) s[2].num |= bits(b, 5, 5, 3) << 8;
         return 6u;
     }
 
@@ -188,7 +236,6 @@ private:
         w0.bank = bits(b, 0, 7, 7), w0.num = bits(b, 0, 6, 0);
         w1.bank = bits(b, 1, 6, 6), w1.num = bits(b, 1, 5, 0);
         if (!bits(b, 1, 7, 7)) return 2u;
-        w0.num &= 0x7fu;
         w0.bank |= bits(b, 2, 2, 1) << 1;
         w0.num = (w0.num & 0x7fu) | bits(b, 2, 0, 0) << 7;
         w1.bank |= bits(b, 2, 6, 5) << 1;
@@ -199,44 +246,145 @@ private:
         return 4u;
     }
 
-    bool group(const uint8_t* g, uint32_t avail, uint32_t& len, bool& end) {
+    bool group(const uint8_t* g, uint32_t avail, uint32_t& len, bool& end, int64_t& jump) {
         if (avail < 2u) return fail("truncated header");
         const uint32_t da = g[0] >> 4, words = g[0] & 15u;
         len = (words ? words : 16u) * 2u;
         if (len > avail) return fail("group past the end");
         const bool ext = g[1] & 0x80u;
         const uint32_t oporg = (g[1] >> 4) & 7u;
-        const bool w1p = g[1] & 4u, w0p = g[1] & 2u;
-        if (g[1] & 1u) return fail("conditional execution");
-        uint32_t alutype = 0u, rpt = 1u, hdr = 2u;
+        const bool olchk = g[1] & 8u, w1p = g[1] & 4u, w0p = g[1] & 2u;
+        uint32_t alutype = 0u, rpt = 1u, hdr = 2u, cc = g[1] & 1u;
         end = false;
+        (void)olchk;
         if (ext) {
             hdr = 3u;
             alutype = (g[2] >> 5) & 3u;
-            if (alutype == 3u) return control(g, len, end);
+            cc |= (g[2] & 1u) << 1;
+            exec(cc);
+            if (alutype == 3u) return control(g, da, len, w0p, w1p, oporg, end, jump);
             end = g[2] & 0x80u;
             rpt = ((g[2] >> 1) & 3u) + 1u;
-            if (g[2] & 1u) return fail("conditional execution");
+            if (g[2] & 8u) return fail("atomic group");
         }
-        if (alutype == 2u) return bitwise(g, hdr, len, w0p, w1p);
+        exec(cc);
+        if (alutype == 2u) return bitwise(g, hdr, da, len, oporg, w0p, w1p);
         if (alutype != 0u) return fail("ALU type");
         return main(g, hdr, da, len, oporg, rpt, w0p, w1p);
     }
 
-    bool control(const uint8_t* g, uint32_t len, bool& end) {
+    // Lower and upper sources, destinations of a control group with decode assist (Mesa groups set both halves)
+    bool ctrl_operands(const uint8_t* g, uint32_t at, uint32_t da, uint32_t len, bool w0p, bool w1p, Op (&lo)[3],
+                       Op (&up)[3], Op& w0, Op& w1) {
+        lo[0] = lo[1] = lo[2] = up[0] = up[1] = up[2] = Op{};
+        if (!da) return !w0p && !w1p ? true : fail("control destination without decode assist");
+        if (at != da) return fail("control decode assist");
+        int mux;
+        uint32_t n = srcs(g + at, lo, mux, false);
+        if (!n || mux > 0) return fail("control sources");
+        at += n;
+        if (!(n = srcs(g + at, up, mux, true))) return false;
+        at += n;
+        at += dsts(g + at, w0p, w1p, w0, w1);
+        return at <= len ? true : fail("control group length");
+    }
+
+    bool control(const uint8_t* g, uint32_t da, uint32_t len, bool w0p, bool w1p, uint32_t opcnt, bool& end,
+                 int64_t& jump) {
         const uint32_t ctrlop = (g[2] >> 1) & 15u;
         const bool misc = g[2] & 0x80u;
-        if (ctrlop == 7u) { // nop, end with miscctl
+        const uint8_t* b = g + 3;
+        Op lo[3], up[3], w0, w1;
+        if (opcnt) return fail("control op count");
+        switch (ctrlop) {
+        case 0: { // branch: link b4, bpred b3:2, abs b1; offset bits 31:1 in bytes 1..4
+            if (b[0] & 0xe3u || b[1] & 1u || misc || da || w0p || w1p) return fail("branch form");
+            const uint32_t bp = (b[0] >> 2) & 3u;
+            const int32_t off = static_cast<int32_t>(uint32_t{b[1]} | uint32_t{b[2]} << 8 | uint32_t{b[3]} << 16 |
+                                                     uint32_t{b[4]} << 24);
+            bool any = false;
+            for (uint32_t l = 0; l < Quad::kLanes; ++l) any |= run_[l];
+            // exec_cond: an instance passes its condition; allinst: none does (Mesa pco_cf.c usage)
+            if (bp > 1u) return fail("branch predicate");
+            if (!off) return fail("branch to itself");
+            if (bp == 0u ? any : !any) jump = off;
+            if (len < 8u) return fail("short branch");
+            q_.trace.push_back(jump ? "br taken" : "br");
+            return true;
+        }
+        case 3: return cnd(g, b[0], da, len, w0p, w1p);
+        case 5: // wdf: memory results are written at once here
+            if (da || w0p || w1p) return fail("wdf form");
+            q_.trace.push_back("wdf");
+            return true;
+        case 7: // nop, end with miscctl
+            if (da || w0p || w1p || b[0]) return fail("nop form");
             end = misc;
             q_.trace.push_back(misc ? "end" : "nop");
             return true;
+        case 12:
+            if (da || w0p || w1p) return fail("ditr form");
+            return ditr(b, len);
+        default: return fail("control op " + std::to_string(ctrlop));
         }
-        if (ctrlop == 5u) { // wdf: sampling results are written at once here
-            q_.trace.push_back("wdf");
-            return true;
+        (void)lo, (void)up, (void)w0, (void)w1;
+    }
+
+    // Conditional mask update (docs.imgtec.com PowerVR ISR CNDST, CNDEF, CNDSM, CNDLT, CNDEND)
+    bool cnd(const uint8_t* g, uint8_t ins, uint32_t da, uint32_t len, bool w0p, bool w1p) {
+        Op lo[3], up[3], w0, w1;
+        if ((g[2] & 0x80u) || !w0p || w1p || !ctrl_operands(g, 4u, da, len, w0p, w1p, lo, up, w0, w1)) return fail("cnd form");
+        const uint32_t adjust = (ins >> 5) & 3u, pcnd = (ins >> 3) & 3u, op = ins & 7u;
+        // An s1 slot the source format carries along holds 0
+        if ((ins & 0x80u) || op > 4u || (op == 2u) != lo[2].set || (lo[1].set && (lo[1].bank || lo[1].num)))
+            return fail("cnd operands: op " + std::to_string(op) + " s1 " + std::to_string(lo[1].set) + " s2 " + std::to_string(lo[2].set));
+        bool any = false;
+        auto cond = [&](uint32_t l) { return pcnd == 0u || (pcnd == 1u && q_.p0[l]) || (pcnd == 3u && !q_.p0[l]); };
+        for (uint32_t l = 0; l < Quad::kLanes; ++l) any |= cond(l) && q_.pe[l];
+        for (uint32_t l = 0; l < Quad::kLanes; ++l) {
+            if (!run_[l]) continue;
+            uint32_t s0, s2 = 0, w;
+            bool pe;
+            if (!rd(lo[0], l, s0) || (lo[2].set && !rd(lo[2], l, s2))) return false;
+            auto end_ = [&]() {
+                if (s0 > adjust) w = s0 - adjust, pe = false;
+                else w = 0u, pe = true;
+            };
+            switch (op) {
+            case 0: // st
+                if (cond(l) && s0 == 0u) w = 0u, pe = true;
+                else w = s0 + adjust, pe = false;
+                break;
+            case 1: // ef
+                if (s0 == 0u) w = adjust, pe = adjust == 0u;
+                else if (cond(l) && s0 == 1u) w = 0u, pe = true;
+                else w = s0, pe = false;
+                break;
+            case 2: // sm
+                if (cond(l) && s0 == 0u) w = s2, pe = s2 == 0u;
+                else w = s0, pe = s0 == 0u;
+                break;
+            case 3: // lt: the test fails for an instance that runs when the condition does not hold
+                if (!any) {
+                    q_.p0[l] = false;
+                    end_();
+                } else if (!cond(l) && s0 == 0u) {
+                    q_.p0[l] = true, w = adjust, pe = false;
+                } else {
+                    q_.p0[l] = true, w = s0, pe = s0 == 0u;
+                }
+                break;
+            default: end_(); break;
+            }
+            if (!wr(w0, l, w)) return false;
+            q_.pe[l] = pe;
         }
-        if (ctrlop == 12u) return ditr(g + 3, len);
-        return fail("control op " + std::to_string(ctrlop));
+        static const char* const kName[] = {"cndst", "cndef", "cndsm", "cndlt", "cndend"};
+        std::string t = kName[op];
+        t += '.';
+        for (uint32_t l = 0; l < Quad::kLanes; ++l) t += q_.pe[l] ? '1' : '0';
+        q_.trace.push_back(t);
+        return true;
     }
 
     // Iterate count components at coefficient offset coff: A x + B y + C
@@ -250,28 +398,85 @@ private:
             for (uint32_t l = 0; l < Quad::kLanes; ++l) {
                 const uint32_t k = coff + 4u * c;
                 if (k + 2u >= 256u || dest + c >= 256u) return fail("ditr range");
-                q_.temp[dest + c][l] = u32(f32(q_.coeff[k]) * q_.x[l] + f32(q_.coeff[k + 1u]) * q_.y[l] + f32(q_.coeff[k + 2u]));
+                if (!wr(Op{1u, dest + c, true}, l, u32(f32(q_.coeff[k]) * q_.x[l] + f32(q_.coeff[k + 1u]) * q_.y[l] + f32(q_.coeff[k + 2u]))))
+                    return false;
             }
         q_.trace.push_back("ditr");
         return true;
     }
 
-    bool bitwise(const uint8_t* g, uint32_t hdr, uint32_t len, bool w0p, bool w1p) {
-        // Only the 32-bit immediate move: phase 0, bitmask immediate, result to w0 (O_MOVI32)
-        const uint8_t* b = g + hdr;
-        if (((g[1] >> 4) & 7u) != 1u || !(b[0] & 0x10u) || !w0p || w1p) return fail("bitwise group");
-        const uint32_t imm = b[1] | b[2] << 8 | b[3] << 16 | static_cast<uint32_t>(b[4]) << 24;
-        uint32_t at = hdr + 5u;
+    // Bitwise group (pco_isa.py:2655-2858): phase 0 bitmask / shift 1 / count, phase 1 logical, phase 2 shift 2 and
+    // test; phases not present pass ft1 to ft4 and ft4 to ft5. w0 is ft5, w1 ft3.
+    bool bitwise(const uint8_t* g, uint32_t hdr, uint32_t da, uint32_t len, uint32_t opcnt, bool w0p, bool w1p) {
+        if (!(opcnt & 1u)) return fail("bitwise group without phase 0");
+        uint32_t at = hdr;
+        int p2 = -1, p1 = -1;
+        if (opcnt & 4u) p2 = static_cast<int>(at++);
+        if (opcnt & 2u) p1 = static_cast<int>(at++);
+        const uint8_t* b0 = g + at;
+        const bool imm = b0[0] & 0x10u;
+        const uint32_t p0len = !imm ? 1u : (b0[0] & 1u) ? 5u : 3u;
+        at += p0len;
+        if (at != da) return fail("bitwise decode assist");
         Op lo[3], up[3], w0, w1;
-        int mux;
+        int mux, umux;
         uint32_t n = srcs(g + at, lo, mux, false);
+        if (!n) return false;
         at += n;
-        at += srcs(g + at, up, mux, true);
-        if (!dsts(g + at, w0p, w1p, w0, w1)) return fail("bitwise destination");
+        if (!(n = srcs(g + at, up, umux, true))) return false;
+        at += n;
+        at += dsts(g + at, w0p, w1p, w0, w1);
         if (at > len) return fail("bitwise group length");
-        for (uint32_t l = 0; l < Quad::kLanes; ++l)
-            if (!wr(w0, l, imm)) return false;
-        q_.trace.push_back("movi32");
+        if (mux > 0) return fail("bitwise source mux");
+        const uint32_t count_op = ((b0[0] >> 1) & 1u) << 1 | ((b0[0] >> 5) & 1u), shift1 = (b0[0] >> 2) & 3u;
+        const bool csrc = b0[0] & 0x40u;
+        if (count_op > 2u || shift1 == 1u || shift1 == 2u || (!imm && (b0[0] & 1u))) return fail("bitwise phase 0 op");
+        if (p1 >= 0 && ((g[p1] & 0xc0u) != 0x40u || (g[p1] & 0x10u) || (g[p1] & 7u) == 3u)) return fail("bitwise phase 1 op");
+        if (p2 >= 0 && ((g[p2] & 0xc0u) || (g[p2] & 7u) == 3u || (g[p2] & 7u) > 4u)) return fail("bitwise phase 2 op");
+        const uint32_t immv = !imm ? 0u : p0len == 5u ? b0[1] | b0[2] << 8 | b0[3] << 16 | uint32_t{b0[4]} << 24
+                                                      : b0[1] | b0[2] << 8;
+        for (uint32_t l = 0; l < Quad::kLanes; ++l) {
+            uint32_t s[6]{};
+            for (uint32_t k = 0; k < 3; ++k) {
+                if (lo[k].set && !rd(lo[k], l, s[k])) return false;
+                if (up[k].set && !rd(up[k], l, s[3u + k])) return false;
+            }
+            const uint32_t ft0 = s[0], ft1 = imm ? immv : s[1];
+            const uint32_t ft2 = shift1 == 3u ? s[2] << (s[1] & 31u) : s[2];
+            const uint32_t cs = csrc ? ft2 : s[2];
+            const uint32_t ft3 = count_op == 2u ? cs : count_op == 0u ? static_cast<uint32_t>(__builtin_popcount(cs))
+                                                                      : (cs ? 31u - static_cast<uint32_t>(__builtin_clz(cs)) : ~0u);
+            uint32_t ft4 = ft1;
+            if (p1 >= 0) {
+                const uint8_t o = g[p1];
+                const uint32_t a = (o & 8u) ? ft1 & ft2 : ft2, c = (o & 0x20u) ? ~ft1 & s[3] : s[3];
+                switch (o & 7u) {
+                case 0: ft4 = a | c; break;
+                case 1: ft4 = a & c; break;
+                case 2: ft4 = a ^ c; break;
+                case 4: ft4 = ~(a | c); break;
+                case 5: ft4 = ~(a & c); break;
+                case 6: ft4 = ~(a ^ c); break;
+                default: ft4 = ft1; break;
+                }
+            }
+            uint32_t ft5 = ft4;
+            if (p2 >= 0) {
+                const uint8_t o = g[p2];
+                const uint32_t sh = s[4] & 31u; // counts of 32 and more wrap (ISR LSL, SHR)
+                switch (o & 7u) {
+                case 0: ft5 = ft4 << sh; break;
+                case 1: ft5 = ft4 >> sh; break;
+                case 2: ft5 = sh ? ft4 << sh | ft4 >> (32u - sh) : ft4; break;
+                default: ft5 = static_cast<uint32_t>(static_cast<int32_t>(ft4) >> sh); break;
+                }
+                if ((o & 0x20u) && run_[l]) q_.p0[l] = ((o & 0x10u) ? ft3 : ft5) == 0u ? !(o & 8u) : (o & 8u) != 0;
+            }
+            (void)ft0;
+            if (w0.set && !wr(w0, l, ft5)) return false;
+            if (w1.set && !wr(w1, l, ft3)) return false;
+        }
+        q_.trace.push_back("bitwise");
         return true;
     }
 
@@ -279,6 +484,25 @@ private:
         int p0 = -1, p1 = -1, pck = -1, tst = -1, mov = -1, be = -1; // byte offsets in the group
         uint32_t p0len = 0, srcs = 0;
     };
+
+    // Backend instruction length (pco_isa.py:1854-2088), 0 if not modelled
+    static uint32_t be_len(const uint8_t* b) {
+        const uint32_t op = b[0] >> 5;
+        if (op == 4u) return 1u;                                      // vistest
+        if (op == 0u) return (b[0] & 0x1fu) == 4u || (b[0] & 0x1fu) == 5u ? 1u : 0u; // uvsw (emit) endtask
+        if (op != 7u) return 0u;
+        switch (b[0] & 7u) {
+        case 1: case 2: return (b[0] & 0x10u) ? 3u : 0u; // ld / st with immediate burst length
+        case 5: return 3u;                                // atomic
+        case 4: {                                         // smp
+            uint32_t n = 2u;
+            if (b[1] & 0x10u) ++n;
+            if (b[1] & 0x80u) n += (b[3] & 0x80u) ? 2u : 1u;
+            return n;
+        }
+        default: return 0u;
+        }
+    }
 
     bool main(const uint8_t* g, uint32_t hdr, uint32_t da, uint32_t len, uint32_t oporg, uint32_t rpt, bool w0p,
               bool w1p) {
@@ -288,20 +512,17 @@ private:
         uint32_t at = hdr;
         if (has & 8u) {
             ph.be = static_cast<int>(at);
-            const uint8_t* b = g + at;
-            if ((b[0] >> 5) != 7u || (b[0] & 7u) != 4u) return fail("backend op");
-            uint32_t n = 2u;
-            if (b[1] & 0x10u) ++n;
-            if (b[1] & 0x80u) n += (b[3] & 0x80u) ? 2u : 1u;
+            const uint32_t n = be_len(g + at);
+            if (!n) return fail("backend op");
             at += n;
         }
         if (has & 4u) {
             while (at < da) {
                 const uint32_t op = g[at] >> 5;
                 const bool ext0 = g[at] & 0x10u;
-                if (op == 6u) ph.mov = static_cast<int>(at), at += ext0 ? 2u : 1u;
-                else if (op == 7u) ph.tst = static_cast<int>(at), at += ext0 ? 2u : 1u;
-                else if (op == 4u && ext0 && (g[at] & 15u) == 12u) ph.pck = static_cast<int>(at), at += 2u;
+                if (op == 6u && ph.mov < 0 && ph.tst < 0 && ph.pck < 0) ph.mov = static_cast<int>(at), at += ext0 ? 2u : 1u;
+                else if (op == 7u && ph.tst < 0 && ph.pck < 0) ph.tst = static_cast<int>(at), at += ext0 ? 2u : 1u;
+                else if (op == 4u && ext0 && (g[at] & 15u) == 12u && ph.pck < 0) ph.pck = static_cast<int>(at), at += 2u;
                 else return fail("phase 2 op");
             }
         }
@@ -329,12 +550,17 @@ private:
         Op lo[3], up[3], w0, w1;
         int mux = -1, umux;
         uint32_t n = srcs(g + at, lo, mux, false);
+        if (!n) return false;
         at += n;
-        n = srcs(g + at, up, umux, true);
+        if (!(n = srcs(g + at, up, umux, true))) return false;
         at += n;
         const uint8_t iss = g[at++];
         at += dsts(g + at, w0p, w1p, w0, w1);
         if (at > len) return fail("group longer than its header");
+        if (ph.mov >= 0 && ph.tst < 0) {
+            const uint8_t* b = g + ph.mov;
+            if (!(b[0] & 0x10u) || !(b[1] & 2u)) return fail("conditional move without a test");
+        }
         // pck / unpck of four channels: one repeat each
         if (rpt != 1u) {
             const bool u8888_pck = ph.pck >= 0 && ph.p0 < 0 && (g[ph.pck + 1] & 31u) == 0u;
@@ -342,28 +568,35 @@ private:
             if (rpt != 4u || !(u8888_pck || u8888_upck)) return fail("repeat");
             return u8888_pck ? pack8888(g, ph, lo, w0, mux, iss) : unpack8888(g, ph, lo, w0);
         }
+        uint32_t s[Quad::kLanes][6]{};
         for (uint32_t l = 0; l < Quad::kLanes; ++l)
-            if (!lane(g, ph, lo, up, mux, iss, w0, w1, l)) return false;
-        if (ph.be >= 0) return smp(g + ph.be, lo, up);
+            for (uint32_t k = 0; k < 3; ++k) {
+                if (lo[k].set && !rd(lo[k], l, s[l][k])) return false;
+                if (up[k].set && !rd(up[k], l, s[l][3u + k])) return false;
+            }
+        for (uint32_t l = 0; l < Quad::kLanes; ++l)
+            if (!lane(g, ph, s, mux, iss, w0, w1, l)) return false;
+        if (ph.be >= 0) return backend(g + ph.be, lo, up);
         return true;
     }
 
-    float fmod_src(float v, bool neg, bool abs_, bool flr) {
+    static float fmod_src(float v, bool neg, bool abs_, bool flr) {
         if (abs_) v = std::fabs(v);
         if (neg) v = -v;
         if (flr) v = std::floor(v);
         return v;
     }
+    static uint32_t imod(uint32_t v, bool neg, bool abs_) {
+        if (abs_ && static_cast<int32_t>(v) < 0) v = 0u - v;
+        return neg ? 0u - v : v;
+    }
 
-    bool lane(const uint8_t* g, const Phases& ph, const Op (&lo)[3], const Op (&up)[3], int mux, uint8_t iss,
+    bool lane(const uint8_t* g, const Phases& ph, const uint32_t (&sl)[Quad::kLanes][6], int mux, uint8_t iss,
               const Op& w0, const Op& w1, uint32_t l) {
-        uint32_t s[6]{};
-        for (uint32_t k = 0; k < 3; ++k) {
-            if (lo[k].set && !rd(lo[k], l, s[k])) return false;
-            if (up[k].set && !rd(up[k], l, s[3u + k])) return false;
-        }
+        const uint32_t* s = sl[l];
         static constexpr int kMux[6] = {0, 3, 4, 5, 1, 2}; // is0: s0, s3, s4, s5, s1, s2
-        uint32_t ft0 = 0, ft1 = 0, ft2 = 0, fte = mux >= 0 && mux < 6 ? s[kMux[mux]] : 0u;
+        if (mux >= 6) return fail("source mux");
+        uint32_t ft0 = 0, ft1 = 0, ft2 = 0, fte = mux >= 0 ? s[kMux[mux]] : 0u;
         bool ftt = false;
         if (ph.p0 >= 0) {
             const uint8_t* b = g + ph.p0;
@@ -383,13 +616,18 @@ private:
                     else return fail("unpck format");
                 } else {
                     const bool e = b[0] & 0x10u;
-                    const float a = fmod_src(f32(s[0]), e && (b[1] & 2u), e && (b[1] & 1u), false);
+                    const bool neg = e && (b[1] & 2u), ab = e && (b[1] & 1u);
+                    const float a = fmod_src(f32(s[0]), neg, ab, false);
+                    // Fine derivatives: along the row (dsxf) or column (dsyf) of the quad
+                    auto other = [&](uint32_t o) { return fmod_src(f32(sl[o][0]), neg, ab, false); };
                     switch (sop) {
                     case 0: ft0 = u32(1.0f / a); break;
                     case 1: ft0 = u32(1.0f / std::sqrt(a)); break;
                     case 2: ft0 = u32(std::log2(a)); break;
                     case 3: ft0 = u32(std::exp2(a)); break;
                     case 7: ft0 = e ? u32(a) : s[0]; break;
+                    case 10: ft0 = u32(other(l | 1u) - other(l & ~1u)); break;
+                    case 11: ft0 = u32(other(l | 2u) - other(l & ~2u)); break;
                     default: return fail("single op " + std::to_string(sop));
                     }
                 }
@@ -401,9 +639,23 @@ private:
                 float r = std::fma(a, c, d);
                 if (b[0] & 1u) r = std::fmin(std::fmax(r, 0.0f), 1.0f);
                 ft0 = u32(r);
-            } else if (op == 7u) { // int32_64: s b3, s2neg b2, op b1:0
-                if ((b[0] & 0x1fu) != 0x03u) return fail("integer op");
-                const uint64_t r = uint64_t{s[0]} * s[1] + (uint64_t{fte} << 32 | s[2]);
+            } else if (op == 7u) { // int32_64: s b3, s2neg b2, op b1:0; ext: cin b6, s1neg b5, s0neg b4, abs b2..0
+                const bool e = b[0] & 0x10u, sg = b[0] & 8u;
+                const uint32_t iop = b[0] & 3u;
+                if (e && (b[1] & 0x88u)) return fail("integer op reserved bits");
+                const bool cin = e && (b[1] & 0x40u);
+                const uint32_t a = imod(s[0], e && (b[1] & 0x10u), e && (b[1] & 4u));
+                const uint32_t c = imod(s[1], e && (b[1] & 0x20u), e && (b[1] & 2u));
+                const uint32_t d = imod(s[2], b[0] & 4u, e && (b[1] & 1u));
+                const uint64_t carry = cin && q_.p0[l] ? 1u : 0u;
+                auto wide = [&](uint32_t v) { return sg ? static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(v))) : uint64_t{v}; };
+                uint64_t r;
+                switch (iop) {
+                case 0: r = (uint64_t{c} << 32 | a) + wide(d) + carry; break;           // add6432
+                case 2: r = uint64_t{a} * c + d + carry; break;                          // madd32
+                case 3: r = wide(a) * wide(c) + (uint64_t{fte} << 32 | d) + carry; break; // madd64
+                default: return fail("integer op add64");
+                }
                 ft0 = static_cast<uint32_t>(r), fte = static_cast<uint32_t>(r >> 32);
             } else {
                 return fail("phase 0 op");
@@ -412,7 +664,7 @@ private:
         if (ph.p1 >= 0) {
             const uint8_t* b = g + ph.p1;
             const uint32_t op = b[0] >> 5;
-            if (op == 4u && (b[0] & 15u) == 7u) ft1 = s[3];
+            if (op == 4u && (b[0] & 15u) == 7u && !(b[0] & 0x10u)) ft1 = s[3];
             else if (op == 0u || op == 2u) {
                 const float a = fmod_src(f32(s[3]), b[0] & 8u, b[0] & 4u, b[0] & 1u), c = fmod_src(f32(s[4]), false, b[0] & 2u, false);
                 ft1 = u32(op == 0u ? a + c : a * c);
@@ -422,22 +674,43 @@ private:
         }
         const uint32_t is1 = iss & 1u, is2 = (iss >> 1) & 1u, is3 = (iss >> 2) & 3u, is4 = (iss >> 4) & 3u,
                        is5 = (iss >> 6) & 3u;
+        if (is3 == 2u) return fail("is3 selection");
         auto ft = [&](uint32_t sel) { return sel == 0u ? ft0 : sel == 1u ? ft1 : sel == 2u ? ft2 : fte; };
         if (ph.tst >= 0) {
             const uint8_t* b = g + ph.tst;
-            const uint32_t top = ((b[0] >> 1) & 7u) | ((b[0] & 0x10u) ? (b[1] & 1u) << 3 : 0u);
-            const uint32_t type = (b[0] & 0x10u) ? b[1] >> 5 : 0u;
-            if (type != 0u) return fail("test type");
-            const float a = f32(is1 ? fte : ft0), c = f32(is2 ? fte : ft1);
+            const bool e = b[0] & 0x10u;
+            if (e && (b[1] & 0x0eu)) return fail("test element or reserved bits");
+            const uint32_t top = ((b[0] >> 1) & 7u) | (e ? (b[1] & 1u) << 3 : 0u);
+            const uint32_t type = e ? b[1] >> 5 : 0u;
+            const uint32_t x = is1 ? fte : ft0, y = is2 ? fte : ft1;
+            int cmp = 0; // sign of x - y, or of x for the tests against zero
+            const bool zero_test = top <= 2u;
+            if (type == 0u) {
+                const float a = f32(x), c = zero_test ? 0.0f : f32(y);
+                if (a != a || c != c) cmp = 2; // unordered
+                else cmp = a < c ? -1 : a > c ? 1 : 0;
+            } else if (type == 5u) {
+                const uint32_t c = zero_test ? 0u : y;
+                cmp = x < c ? -1 : x > c ? 1 : 0;
+            } else if (type == 6u) {
+                const int32_t a = static_cast<int32_t>(x), c = zero_test ? 0 : static_cast<int32_t>(y);
+                cmp = a < c ? -1 : a > c ? 1 : 0;
+            } else {
+                return fail("test type");
+            }
             switch (top) {
-            case 4: ftt = a == c; break;
-            case 5: ftt = a > c; break;
-            case 6: ftt = a >= c; break;
-            case 7: ftt = a != c; break;
-            case 8: ftt = a < c; break;
-            case 9: ftt = a <= c; break;
+            case 0: ftt = cmp == 0; break;
+            case 1: ftt = cmp == 1; break;
+            case 2: ftt = cmp == 1 || cmp == 0; break;
+            case 4: ftt = cmp == 0; break;
+            case 5: ftt = cmp == 1; break;
+            case 6: ftt = cmp == 1 || cmp == 0; break;
+            case 7: ftt = cmp != 0; break;
+            case 8: ftt = cmp == -1; break;
+            case 9: ftt = cmp == -1 || cmp == 0; break;
             default: return fail("test op");
             }
+            if ((b[0] & 1u) && run_[l]) q_.p0[l] = ftt;
         }
         if (ph.pck >= 0) {
             const uint8_t* b = g + ph.pck;
@@ -450,6 +723,7 @@ private:
             else if (fmt == 7u)
                 ft2 = v != v ? 0u : static_cast<uint32_t>(r <= -2147483648.0 ? INT32_MIN : r >= 2147483647.0 ? INT32_MAX : static_cast<int32_t>(r));
             else if (fmt == 15u) ft2 = u32(v);
+            else if (fmt == 30u) ft2 = 0u;
             else return fail("pck format");
         }
         uint32_t v0 = ft(is4), v1 = ft(is5);
@@ -458,13 +732,103 @@ private:
             const bool e = b[0] & 0x10u;
             const uint32_t movw0 = b[0] & 3u, movw1 = (b[0] >> 2) & 3u;
             const bool aw = e && (b[1] & 2u);
-            if (e && ((b[1] >> 2) & 15u) != 15u) return fail("masked move");
+            if (e && (((b[1] >> 2) & 15u) != 15u || (b[1] & 0xc0u))) return fail("masked move");
             if (aw || ftt) v0 = ft(movw0);
             if (!aw && ftt) v1 = ft(movw1);
         }
         if (w0.set && !wr(w0, l, v0)) return false;
         if (w1.set && !wr(w1, l, v1)) return false;
         return true;
+    }
+
+    bool backend(const uint8_t* b, const Op (&lo)[3], const Op (&up)[3]) {
+        const Op* sel[6] = {&lo[0], &lo[1], &lo[2], &up[0], &up[1], &up[2]};
+        const uint32_t op = b[0] >> 5;
+        auto reg = [&](uint32_t k, uint32_t i, Op& r) {
+            if (k > 5u || !sel[k]->set) return fail("backend source select");
+            r = *sel[k];
+            r.num += i;
+            return true;
+        };
+        auto addr = [&](uint32_t k, uint32_t l, uint64_t& a) {
+            Op r0, r1;
+            uint32_t v0, v1;
+            if (!reg(k, 0u, r0) || !reg(k, 1u, r1) || !rd(r0, l, v0) || !rd(r1, l, v1)) return false;
+            a = v0 | uint64_t{v1} << 32;
+            return true;
+        };
+        if (op == 4u) { // vistest: alpha test feedback with Mesa's always passing operands
+            if ((b[0] & 0x1fu) != 2u) return fail("visibility test mode");
+            uint32_t v[3];
+            for (uint32_t k = 0; k < 3u; ++k)
+                if (!lo[k].set || !rd(lo[k], 0, v[k])) return fail("visibility test operands");
+            if (v[0] || v[1] || v[2] != 7u) return fail("visibility test operands");
+            q_.feedback = true;
+            for (uint32_t l = 0; l < Quad::kLanes; ++l)
+                if (run_[l]) q_.fed[l] = true;
+            q_.trace.push_back("alphaf");
+            return true;
+        }
+        if (op == 0u) {
+            q_.trace.push_back("uvsw endtask");
+            return true;
+        }
+        const uint32_t dma = b[0] & 7u;
+        if (dma == 4u) return smp(b, lo, up);
+        if (dma == 1u || dma == 2u) {
+            const uint32_t burst = ((b[1] >> 2) & 7u) | (b[2] & 1u) << 3, n = burst ? burst : 16u;
+            const uint32_t add = b[1] >> 5;
+            if (dma == 1u && (b[2] & 0xfeu)) return fail("ld reserved bits");
+            if (dma == 2u && ((b[2] & 0x82u) || ((b[2] >> 2) & 3u) != 2u)) return fail("st form");
+            for (uint32_t l = 0; l < Quad::kLanes; ++l) {
+                if (!run_[l]) continue;
+                uint64_t a;
+                if (!addr(add, l, a)) return false;
+                for (uint32_t i = 0; i < n; ++i) {
+                    Op r;
+                    uint32_t v;
+                    if (dma == 1u) {
+                        if (!m_.read(a + 4u * i, &v, 4u)) return fail("load outside memory");
+                        if (!reg(3u, i, r) || !wr(r, l, v)) return false;
+                    } else {
+                        if (!reg((b[2] >> 4) & 7u, i, r) || !rd(r, l, v)) return false;
+                        if (!m_.write(a + 4u * i, &v, 4u)) return fail("store outside memory");
+                    }
+                }
+            }
+            q_.trace.push_back(dma == 1u ? "ld" : "st");
+            return true;
+        }
+        if (dma == 5u) { // atomic: {address low, high, operand} at srcsel, old value to dstsel; instances in order
+            if ((b[0] & 0x10u) || (b[1] & 8u) || (b[2] & 0xf8u)) return fail("atomic reserved bits");
+            const uint32_t aop = b[1] >> 4, ss = b[1] & 7u, ds = b[2] & 7u;
+            for (uint32_t l = 0; l < Quad::kLanes; ++l) {
+                if (!run_[l]) continue;
+                uint64_t a;
+                Op rv, rd_;
+                uint32_t v, old, r;
+                if (!addr(ss, l, a) || !reg(ss, 2u, rv) || !rd(rv, l, v) || !reg(ds, 0u, rd_)) return false;
+                if (!m_.read(a, &old, 4u)) return fail("atomic outside memory");
+                const int32_t so = static_cast<int32_t>(old), sv = static_cast<int32_t>(v);
+                switch (aop) {
+                case 0: r = old + v; break;
+                case 1: r = old - v; break;
+                case 2: r = v; break;
+                case 4: r = old < v ? old : v; break;
+                case 5: r = static_cast<uint32_t>(so < sv ? so : sv); break;
+                case 6: r = old > v ? old : v; break;
+                case 7: r = static_cast<uint32_t>(so > sv ? so : sv); break;
+                case 8: r = old & v; break;
+                case 9: r = old | v; break;
+                case 10: r = old ^ v; break;
+                default: return fail("atomic op");
+                }
+                if (!m_.write(a, &r, 4u) || !wr(rd_, l, old)) return fail("atomic write");
+            }
+            q_.trace.push_back("atomic");
+            return true;
+        }
+        return fail("backend op");
     }
 
     bool pack8888(const uint8_t* g, const Phases& ph, const Op (&lo)[3], const Op& w0, int mux, uint8_t iss) {

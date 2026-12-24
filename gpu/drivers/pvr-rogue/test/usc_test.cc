@@ -33,12 +33,6 @@ void expect_bytes(const uint8_t* got, const uint8_t* want, size_t n) {
 void test_encoders() {
     uint8_t b[16]{};
     {
-        static const uint8_t w[] = {0x48, 0x20, 0xb0, 0x01, 0xc4, 0x40, 0x90, 0xc0,
-                                    0x00, 0xc0, 0x00, 0x00, 0x00, 0xff, 0xf1, 0xff};
-        assert(usc::enc_pixiter_w(b, usc::temp(0), 0, usc::coeff(4), usc::coeff(0), 1) == 16);
-        expect_bytes(b, w, 16);
-    }
-    {
         static const uint8_t w[] = {0x02, 0x80, 0x6a, 0xff};
         assert(usc::enc_wdf(b, 0) == 4);
         expect_bytes(b, w, 4);
@@ -472,7 +466,7 @@ void test_fragment_ir() {
                            gpu::shader::isrc(uv));
         op.unit = 0;
         op.target = gpu::shader::TexTarget::kCube;
-        // Cube map sampling compiles via enc_smp3d.
+        // Cube maps go to smp with three coordinates, the TPU selects the face
         mb.emit(gpu::shader::Op::kMov, gpu::shader::odst(out), gpu::shader::rsrc(t));
         usc::FragProgram pb{};
         assert(usc::compile_fragment(mb, pb));
@@ -652,16 +646,6 @@ void test_pds() {
 }
 
 void test_modern_usc_and_compute() {
-    // Low-level encoders: atst, depthf, ld, st, barrier, end.compute.
-    {
-        uint8_t b[16]{};
-        assert(usc::enc_atst(b, 0u, usc::temp(0), usc::const_reg(0), 6u) == 8u);
-        assert(usc::enc_depthf(b) == 4u);
-        assert(usc::enc_ld(b, 0u, usc::temp(0), usc::temp(4), 1u) == 8u);
-        assert(usc::enc_st(b, 0u, usc::temp(0), usc::temp(4), 1u) == 8u);
-        assert(usc::enc_barrier(b) == 8u);
-        assert(usc::enc_end_compute(b) == 8u);
-    }
     // MRT fragment shader (3 colour targets) + kCeil + kKill (discard).
     {
         gpu::shader::Module m;
@@ -722,10 +706,13 @@ void test_modern_usc_and_compute() {
                 gpu::shader::msrc(addr), gpu::shader::rsrc(r1));
         assert(!cs.failed());
 
+        // A barrier across more instances than one task holds is declined
         usc::ComputeProgram cp{};
+        assert(!usc::compile_compute(cs, cp) && cp.why);
+        cs.local_size[0] = 32u;
         assert(usc::compile_compute(cs, cp));
-        assert(cp.local_size[0] == 64u && cp.local_size[1] == 1u && cp.local_size[2] == 1u);
-        assert(cp.uses_barrier && cp.shared_dwords > 0u);
+        assert(cp.local_size[0] == 32u && cp.local_size[1] == 1u && cp.local_size[2] == 1u);
+        assert(cp.sbuf_mask == 1u && cp.shared_dwords == 2u);
         assert(cp.bytes > 0u && (cp.bytes & 15u) == 0u);
     }
     // Extended USC ISA: control flow (if/else/loop/break), int ALU, cmp/sel,
@@ -736,7 +723,6 @@ void test_modern_usc_and_compute() {
         const uint32_t uv = mx.input(gpu::shader::Sem::kTexCoord, 0);
         const uint32_t out = mx.output(gpu::shader::Sem::kColor, 0);
         mx.sampler(0, gpu::shader::TexTarget::k3D, gpu::shader::TexRet::kFloat);
-        mx.image(0, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kFloat, true);
         const uint32_t c0 = mx.imm_f(0.5f, 0.5f, 0.5f, 0.5f);
         const uint32_t i1 = mx.imm_u(1u, 1u, 1u, 1u);
         const uint32_t t0 = mx.temp(), t1 = mx.temp(), t2 = mx.temp(), cmp = mx.temp();
@@ -752,15 +738,27 @@ void test_modern_usc_and_compute() {
         mx.emit(gpu::shader::Op::kLoop, gpu::shader::Dst{});
         mx.emit(gpu::shader::Op::kBreak, gpu::shader::Dst{});
         mx.emit(gpu::shader::Op::kEndLoop, gpu::shader::Dst{});
-        auto& st = mx.emit(gpu::shader::Op::kStImg, gpu::shader::Dst{}, gpu::shader::isrc(uv), gpu::shader::rsrc(t2));
-        st.unit = 0;
         mx.emit(gpu::shader::Op::kSel, gpu::shader::odst(out), gpu::shader::rsrc(cmp), gpu::shader::rsrc(t2), gpu::shader::rsrc(t1));
         assert(!mx.failed());
 
         usc::FragProgram px{};
         assert(usc::compile_fragment(mx, px));
-        assert(px.uses_control_flow && px.uses_texture && px.image_mask == 1u);
+        assert(px.uses_control_flow && px.uses_texture);
         assert(px.bytes > 0u && (px.bytes & 15u) == 0u);
+    }
+    // Fragment storage images are declined with a reason
+    {
+        gpu::shader::Module mi;
+        mi.stage = gpu::shader::Stage::kFragment;
+        const uint32_t uv = mi.input(gpu::shader::Sem::kTexCoord, 0);
+        const uint32_t out = mi.output(gpu::shader::Sem::kColor, 0);
+        mi.image(0, gpu::shader::TexTarget::k2D, gpu::shader::TexRet::kFloat, true);
+        auto& st = mi.emit(gpu::shader::Op::kStImg, gpu::shader::Dst{}, gpu::shader::isrc(uv), gpu::shader::isrc(uv));
+        st.unit = 0;
+        mi.emit(gpu::shader::Op::kMov, gpu::shader::odst(out), gpu::shader::isrc(uv));
+        assert(!mi.failed());
+        usc::FragProgram pi{};
+        assert(!usc::compile_fragment(mi, pi) && pi.why);
     }
     // Hardware vertex shader compilation + multi-stream PDS vertex fetch & stream-out.
     {
@@ -790,7 +788,7 @@ void test_modern_usc_and_compute() {
         assert(so.data_words == 4u && so.code_words == 2u);
         assert(so.data[2] == 4096u && so.data[3] == 8u);
     }
-    // Perf checks: dead trailing workgroup barrier elimination & shared DRC wait.
+    // Each memory access is waited for at once (Mesa pco_schedule.c), a barrier within one task costs nothing
     {
         gpu::shader::Module cs;
         cs.stage = gpu::shader::Stage::kCompute;
@@ -801,18 +799,15 @@ void test_modern_usc_and_compute() {
         l0.unit = 0;
         auto& l1 = cs.emit(gpu::shader::Op::kLdG, gpu::shader::rdst(r1), gpu::shader::msrc(addr));
         l1.unit = 1;
-        // Both loads overlap before the single shared WDF triggered by kAdd.
         cs.emit(gpu::shader::Op::kAdd, gpu::shader::rdst(r2), gpu::shader::rsrc(r0), gpu::shader::rsrc(r1));
-        // Trailing barrier with no subsequent memory access must be dropped.
         cs.emit(gpu::shader::Op::kBarrier, gpu::shader::Dst{});
         usc::ComputeProgram cp{};
         assert(usc::compile_compute(cs, cp));
-        assert(!cp.uses_barrier);
         uint32_t wdf_count = 0u;
         for (uint32_t i = 0; i + 4u <= cp.bytes; ++i)
             if (cp.code[i] == 0x02 && cp.code[i + 1] == 0x80 && cp.code[i + 2] == 0x6a && cp.code[i + 3] == 0xff)
                 ++wdf_count;
-        assert(wdf_count == 1u);
+        assert(wdf_count == 2u);
     }
 }
 
