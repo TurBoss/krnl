@@ -222,7 +222,7 @@ int main(int argc, char** argv) {
             part("largest level of detail", [] { test_max_lod(); });
             part("DOT3_RGBA alpha scale", [] { test_dot3_alpha(); });
             if (pipe)
-                printf("%s: %llu batches with libGL's programs, %llu with soft_card's (more units than libGL has)\n", g_rig.name.c_str(),
+                printf("%s: %llu batches with libGL's programs, %llu with soft_card's (states libGL has no program for)\n", g_rig.name.c_str(),
                        static_cast<unsigned long long>(pipe_tris::g_gl_draws), static_cast<unsigned long long>(pipe_tris::g_soft_draws));
             pipe_tris::g_gl_draws = pipe_tris::g_soft_draws = 0;
         }

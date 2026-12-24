@@ -21,9 +21,8 @@ void sb_add_u(Vec<char>& b, uint32_t v) {
 // Texture environment of unit u applied to the previous colour c (GL 2.1 tables 3.22, 3.24, 3.25)
 void ff_tex_env(Vec<char>& fs, const FfKey& key, uint32_t u) {
     const FfUnitKey& f = key.unit[u];
-    const char n = static_cast<char>('0' + u);
     auto add = [&](const char* a) { sb_add(fs, a); };
-    auto addn = [&](const char* a, const char* b) { sb_add(fs, a), fs.push(n), sb_add(fs, b); };
+    auto addn = [&](const char* a, const char* b) { sb_add(fs, a), sb_add_u(fs, u), sb_add(fs, b); };
     const GLenum b = f.base;
     const bool has_c = b != GL_ALPHA, has_a = b != GL_LUMINANCE && b != GL_RGB;
     addn("  { vec4 t = t", ";\n");
@@ -48,8 +47,8 @@ void ff_tex_env(Vec<char>& fs, const FfKey& key, uint32_t u) {
         break;
     case GL_COMBINE: {
         auto src = [&](GLenum e) {
-            if (e >= GL_TEXTURE0 && e < GL_TEXTURE0 + kFfPipeUnits && key.unit[e - GL_TEXTURE0].mode) {
-                fs.push('t'), fs.push(static_cast<char>('0' + (e - GL_TEXTURE0)));
+            if (e >= GL_TEXTURE0 && key.on(e - GL_TEXTURE0)) {
+                fs.push('t'), sb_add_u(fs, e - GL_TEXTURE0);
             } else if (e == GL_CONSTANT) {
                 addn("gl_TextureEnvColor[", "]");
             } else if (e == GL_PRIMARY_COLOR) {
@@ -126,13 +125,12 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     if (pix) {
         // Window-space image quad; texture coordinates and fog distance of the raster position (GL 2.1 3.6.5)
         sb_add(vs, "attribute vec4 pos;\nattribute vec2 tc;\nvarying vec2 pix_tc;\nuniform float ff_pix_fog;\n");
-        for (uint32_t u = 0; u < kFfPipeUnits; ++u)
-            if (fk.unit[u].mode) sb_add(vs, "uniform vec4 ff_pix_tc"), vs.push(static_cast<char>('0' + u)), sb_add(vs, ";\n");
+        for (uint32_t u = 0; u < fk.units(); ++u)
+            if (fk.unit[u].mode) sb_add(vs, "uniform vec4 ff_pix_tc"), sb_add_u(vs, u), sb_add(vs, ";\n");
         sb_add(vs, "void main() {\n  gl_Position = pos;\n  pix_tc = tc;\n");
-        for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
+        for (uint32_t u = 0; u < fk.units(); ++u) {
             if (!fk.unit[u].mode) continue;
-            const char n = static_cast<char>('0' + u);
-            sb_add(vs, "  gl_TexCoord["), vs.push(n), sb_add(vs, "] = ff_pix_tc"), vs.push(n), sb_add(vs, ";\n");
+            sb_add(vs, "  gl_TexCoord["), sb_add_u(vs, u), sb_add(vs, "] = ff_pix_tc"), sb_add_u(vs, u), sb_add(vs, ";\n");
         }
         if (fm != 0u) sb_add(vs, "  gl_FogFragCoord = ff_pix_fog;\n");
         sb_add(vs, "}\n");
@@ -162,7 +160,7 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
         }
         // Coordinate sets the fixed-function texture units or a fragment program read
         for (uint32_t u = 0; u < kMaxTexCoords; ++u) {
-            if (!((u < kFfPipeUnits && fk.unit[u].mode) || (fk.io >> u & 1u))) continue;
+            if (!(fk.on(u) || (fk.io >> u & 1u))) continue;
             const char unit[2] = {static_cast<char>('0' + u), 0};
             sb_add(vs, "  {\n    vec4 tc = gl_MultiTexCoord"); sb_add(vs, unit); sb_add(vs, ";\n");
             for (uint32_t c = 0; c < 4u; ++c) {
@@ -256,11 +254,11 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
 
     // --- Fragment shader ---
     static const char* const kDim[] = {"1D", "2D", "3D", "Cube", "2DRect"};
-    for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
+    for (uint32_t u = 0; u < fk.units(); ++u) {
         if (!fk.unit[u].mode) continue;
         sb_add(fs, "uniform sampler"), sb_add(fs, kDim[fk.unit[u].target]);
         sb_add(fs, fk.unit[u].shadow ? "Shadow ff_tex" : " ff_tex");
-        fs.push(static_cast<char>('0' + u)), sb_add(fs, ";\n");
+        sb_add_u(fs, u), sb_add(fs, ";\n");
     }
     if (af != 0u) sb_add(fs, "uniform float ff_alpha_ref;\n");
     if (pix) sb_add(fs, "uniform sampler2D pix_img;\nuniform vec4 ff_pix_col;\nvarying vec2 pix_tc;\n");
@@ -270,17 +268,16 @@ void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     else if (pix == 2u) sb_add(fs, "  if (texture2D(pix_img, pix_tc).a < 0.5) discard;\n  vec4 c = ff_pix_col;\n");
     else sb_add(fs, "  vec4 c = gl_Color;\n");
     // Every unit samples first: GL_TEXTUREn combiner sources read any enabled unit
-    for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
+    for (uint32_t u = 0; u < fk.units(); ++u) {
         if (!fk.unit[u].mode) continue;
-        const char n = static_cast<char>('0' + u);
         // s, t and r divide by q (GL 2.1 section 3.8.7); cube maps select by direction (s, t, r)
-        sb_add(fs, "  vec4 t"), fs.push(n), sb_add(fs, fk.unit[u].shadow ? " = shadow" : " = texture");
+        sb_add(fs, "  vec4 t"), sb_add_u(fs, u), sb_add(fs, fk.unit[u].shadow ? " = shadow" : " = texture");
         sb_add(fs, kDim[fk.unit[u].target]);
         const bool cube = fk.unit[u].target == kTgtCube;
-        sb_add(fs, cube ? "(ff_tex" : "Proj(ff_tex"), fs.push(n), sb_add(fs, ", gl_TexCoord["), fs.push(n);
+        sb_add(fs, cube ? "(ff_tex" : "Proj(ff_tex"), sb_add_u(fs, u), sb_add(fs, ", gl_TexCoord["), sb_add_u(fs, u);
         sb_add(fs, cube ? "].stp);\n" : "]);\n");
     }
-    for (uint32_t u = 0; u < kFfPipeUnits; ++u)
+    for (uint32_t u = 0; u < fk.units(); ++u)
         if (fk.unit[u].mode) ff_tex_env(fs, fk, u);
     if (csum || (lit && (sep || sum)))
         sb_add(fs, noclamp ? "  c.rgb += gl_SecondaryColor.rgb;\n" : "  c.rgb = clamp(c.rgb + gl_SecondaryColor.rgb, 0.0, 1.0);\n");

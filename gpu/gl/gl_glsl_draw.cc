@@ -44,10 +44,10 @@ bool arb_module(const ArbProg& ap, uint32_t base, gpu::shader::Module& m) {
 
 // Fixed-function key of the stage an ARB program does not replace; a fixed-function vertex stage feeding a
 // fragment program outputs what the program reads, the fragment part is unused
-FfKey arb_ff_key(const ArbProg* vp, const ArbProg* fp) {
+bool arb_ff_key(FfKey& k, const ArbProg* vp, const ArbProg* fp) {
     namespace S = gpu::shader;
-    FfKey k = ff_state_key();
-    if (vp || !fp) return k;
+    if (!ff_state_key(k)) return false;
+    if (vp || !fp) return true;
     uint32_t io = 0;
     for (const S::Io& in : fp->prg.m.inputs) {
         if (in.sem == S::Sem::kTexCoord && in.index < 8) io |= 1u << in.index;
@@ -55,13 +55,13 @@ FfKey arb_ff_key(const ArbProg* vp, const ArbProg* fp) {
         else if (in.sem == S::Sem::kFog) io |= kFfIoFog;
     }
     const GlContext& g = ctx();
-    for (FfUnitKey& u : k.unit) u = FfUnitKey{};
+    k.unit.clear();
     for (uint32_t u = 0; u < kMaxTexCoords; ++u) k.gen[u] = io >> u & 1u ? ff_gen_codes(g.tex_units[u]) : 0u;
     k.state &= ~(uint64_t{7} << 8 | uint64_t{3} << 11); // alpha test and fog belong to the fragment program
     if (io & kFfIoFog) k.state |= uint64_t{1} << 11;
     if ((io & kFfIoSecondary) && !(k.state & kFfLighting)) k.state |= kFfColorSum;
     k.io = io;
-    return k;
+    return true;
 }
 
 // GL_COLOR_MATERIAL members (bit = arb material member: ambient, diffuse, specular, emission) and faces
@@ -296,24 +296,31 @@ ProgObj* arb_resolve_program() {
     const ArbProg* fp = arb_stage(1);
     if (vp && !vp->prg.ok) vp = nullptr;
     if (fp && !fp->prg.ok) fp = nullptr;
-    const FfKey key = vp && fp ? FfKey{} : arb_ff_key(vp, fp);
+    FfKey& key = st->arb_key;
+    if (vp && fp) key.reset();
+    else if (!arb_ff_key(key, vp, fp)) return set_err(GL_OUT_OF_MEMORY), nullptr;
     const uint32_t cm = arb_cm_key(vp), plain = fp ? arb_plain_units(*fp) : 0u;
-    for (const ArbEntry& e : st->arb_cache) {
-        if (e.vp != vp || e.fp != fp || (vp && e.vs_serial != vp->serial) || (fp && e.fs_serial != fp->serial) ||
-            !(e.key == key) || e.cm != cm || e.plain != plain)
+    for (const ArbEntry* e : st->arb_cache) {
+        if (e->vp != vp || e->fp != fp || (vp && e->vs_serial != vp->serial) || (fp && e->fs_serial != fp->serial) ||
+            !(e->key == key) || e->cm != cm || e->plain != plain)
             continue;
-        set_alpha_ref(*e.prog, e.alpha_off);
-        return st->ff_cur = e.prog;
+        set_alpha_ref(*e->prog, e->alpha_off);
+        return st->ff_cur = e->prog;
     }
-    uint32_t alpha_off;
-    ProgObj* p = make_program([&](ProgObj& made) { return arb_build_program(vp, fp, key, cm, plain, made, alpha_off); });
-    if (!p) return nullptr;
-    if (!st->arb_cache.push(ArbEntry{vp, vp ? vp->serial : 0u, fp, fp ? fp->serial : 0u, plain, key, cm, p, alpha_off})) {
-        release_link(*p);
-        gpu::destroy(p);
+    ArbEntry* e = gpu::make<ArbEntry>();
+    if (!e || !e->key.copy_from(key)) {
+        gpu::destroy(e);
         return set_err(GL_OUT_OF_MEMORY), nullptr;
     }
-    set_alpha_ref(*p, alpha_off);
+    e->vp = vp, e->vs_serial = vp ? vp->serial : 0u, e->fp = fp, e->fs_serial = fp ? fp->serial : 0u, e->plain = plain, e->cm = cm;
+    ProgObj* p = make_program([&](ProgObj& made) { return arb_build_program(vp, fp, e->key, cm, plain, made, e->alpha_off); });
+    if (!p || !st->arb_cache.push(e)) {
+        if (p) release_link(*p), gpu::destroy(p), set_err(GL_OUT_OF_MEMORY);
+        gpu::destroy(e);
+        return nullptr;
+    }
+    e->prog = p;
+    set_alpha_ref(*p, e->alpha_off);
     return st->ff_cur = p;
 }
 
@@ -601,6 +608,10 @@ ProgObj* imm_material_program(ProgObj* p, uint32_t n) {
         for (uint32_t s = 0; s < kPvmFloats; ++s)
             if (m[s] != m0[s]) pvm |= 1u << (s < 32u ? s / 4u : 8u);
     }
+    // Slots at the location of an input, the coordinates of a texture unit (abi::kFixedMaterial), keep the glBegin material
+    for (uint32_t s = 0; s < kPvmSlots; ++s)
+        for (uint32_t i = 0; i < st->imm_nlocs; ++i)
+            if (st->imm_locs[i] == kPvmLocs[s]) pvm &= ~(1u << s);
     uint32_t extra = 0;
     for (uint32_t s = 0; s < kPvmSlots; ++s) extra += pvm >> s & 1u;
     if (!pvm || st->imm_nlocs + extra > kMaxAttribs) return p;
@@ -1646,7 +1657,7 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
     S()->points = 0;
     if (hw_fixed(g)) {
         const ProgObj* units = ff_resolve_program();
-        return units && fixed_draw_image(kind, texels, w, h, x0, y0, x1, y1, UnitBases(*units).base);
+        return units && fixed_draw_image(kind, texels, w, h, x0, y0, x1, y1, unit_bases(*units));
     }
     // Colour fragments pass texturing, fog and the alpha test of the fixed-function pipe (GL 2.1 section 3.6.5)
     const bool colour = kind == PixDraw::kColor || kind == PixDraw::kBitmap;
@@ -1663,9 +1674,10 @@ bool glsl_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t 
         pix_variant_constants(*user, *p);
     } else if (p) {
         refresh_textures(*p);
-        for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
-            const char name[] = {'f', 'f', '_', 'p', 'i', 'x', '_', 't', 'c', static_cast<char>('0' + u), 0};
-            pix_uniform(*p, name, g.raster_tex[u], 4);
+        Vec<char> name;
+        for (uint32_t u = 0; u < fixed_units(g); ++u) {
+            name.clear(), sb_add(name, "ff_pix_tc"), sb_add_u(name, u), name.push(0);
+            if (!name.failed()) pix_uniform(*p, name.data(), g.raster_tex[u], 4);
         }
         pix_uniform(*p, "ff_pix_fog", &g.raster_dist, 1);
         pix_uniform(*p, "ff_pix_col", g.raster_color, 4);
@@ -2213,7 +2225,7 @@ bool glsl_get_integer(GLenum pname, GLint* params) {
     }
     case GL_MAX_DRAW_BUFFERS: *params = static_cast<GLint>(o.max_draw_buffers); return true;
     case GL_MAX_DUAL_SOURCE_DRAW_BUFFERS: *params = static_cast<GLint>(max_dual_source(g)); return max_dual_source(g);
-    case GL_MAX_TEXTURE_COORDS: *params = static_cast<GLint>(o.max_texture_coords); return true;
+    case GL_MAX_TEXTURE_COORDS: *params = static_cast<GLint>(hw_fixed(g) ? fixed_units(g) : o.max_texture_coords); return true;
     case GL_MAX_TRANSFORM_FEEDBACK_INTERLEAVED_COMPONENTS: *params = static_cast<GLint>(max_cap_comps()); return xfb_ok();
     case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_COMPONENTS: *params = static_cast<GLint>(max_cap_sep_comps()); return xfb_ok();
     case GL_MAX_TRANSFORM_FEEDBACK_BUFFERS: case GL_MAX_TRANSFORM_FEEDBACK_SEPARATE_ATTRIBS: *params = sl::kMaxCaptureBuffers; return xfb_ok();

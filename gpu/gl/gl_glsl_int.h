@@ -164,16 +164,24 @@ constexpr uint32_t kFfIoSecondary = 1u << 8, kFfIoFog = 1u << 9;
 constexpr uint32_t kFfAlphaShift = 8, kFfFogShift = 11;
 constexpr uint64_t kFfLighting = uint64_t{1} << 13, kFfColorSum = uint64_t{1} << 24;
 constexpr uint64_t kFfFogCoord = uint64_t{1} << 46, kFfNoClamp = uint64_t{1} << 47;
-// Fixed-function program key: state bits, texgen mode codes per coordinate set (3 bits per coordinate)
+// Fixed-function program key: state bits, texgen mode codes per coordinate set (3 bits per coordinate) and the
+// environments of the units up to the last one that samples, of the fixed_units()
 struct FfKey {
     uint64_t  state = 0;
     uint16_t  gen[kMaxTexCoords]{};
     uint32_t  pvm = 0; // per-vertex material slots (kPvmSlots) read from attributes
     uint32_t  io = 0;  // vertex outputs a fragment program reads: kFfIo*
-    FfUnitKey unit[kFfPipeUnits]{};
+    Vec<FfUnitKey> unit;
+    uint32_t units() const { return static_cast<uint32_t>(unit.size()); }
+    bool on(uint32_t u) const { return u < unit.size() && unit[u].mode; }
+    void reset() { state = 0, pvm = io = 0, __builtin_memset(gen, 0, sizeof(gen)), unit.clear(); }
+    bool copy_from(const FfKey& o) {
+        state = o.state, pvm = o.pvm, io = o.io, __builtin_memcpy(gen, o.gen, sizeof(gen));
+        return unit.copy_from(o.unit);
+    }
     bool operator==(const FfKey& o) const {
         return state == o.state && pvm == o.pvm && io == o.io && __builtin_memcmp(gen, o.gen, sizeof(gen)) == 0 &&
-               __builtin_memcmp(unit, o.unit, sizeof(unit)) == 0;
+               unit.size() == o.unit.size() && (unit.empty() || __builtin_memcmp(unit.data(), o.unit.data(), unit.size() * sizeof(FfUnitKey)) == 0);
     }
 };
 
@@ -185,6 +193,7 @@ inline constexpr auto& kPvmLocs = abi::kFixedMaterial;
 constexpr const char* kPvmNames[kPvmSlots] = {"ff_mat0", "ff_mat1", "ff_mat2", "ff_mat3", "ff_mat4",
                                               "ff_mat5", "ff_mat6", "ff_mat7", "ff_mat8"};
 
+// Cache entries own their key's unit storage, the caches hold them by pointer
 struct FfEntry {
     FfKey key;
     ProgObj* prog = nullptr;
@@ -239,6 +248,32 @@ struct ArbEntry {
     uint32_t alpha_off;
 };
 
+// Commands last sent under each cache key, key_count() of them allocated by glsl_init
+class KeyCmds {
+public:
+    KeyCmds() = default;
+    KeyCmds(const KeyCmds&) = delete;
+    KeyCmds& operator=(const KeyCmds&) = delete;
+    ~KeyCmds() { reset(); }
+    bool init(uint32_t n) {
+        reset();
+        v_ = static_cast<Vec<uint32_t>*>(usr::malloc(size_t{n} * sizeof(Vec<uint32_t>)));
+        if (!v_) return false;
+        for (uint32_t i = 0; i < n; ++i) new (v_ + i) Vec<uint32_t>();
+        return n_ = n, true;
+    }
+    Vec<uint32_t>& operator[](uint32_t key) { return v_[key]; }
+
+private:
+    void reset() {
+        for (uint32_t i = 0; i < n_; ++i) v_[i].~Vec();
+        usr::free(v_);
+        v_ = nullptr, n_ = 0;
+    }
+    Vec<uint32_t>* v_ = nullptr;
+    uint32_t n_ = 0;
+};
+
 struct GlslState {
     Vec<uint32_t> fmt_caps; // abi::kFmtCap* per PipeFmt (DrmOp::kFormatCaps), empty when the pipe does not report them
     Vec<TexImage> tex_images;
@@ -246,7 +281,9 @@ struct GlslState {
     Vec<Obj> objs; // shader and program names share one namespace (name = index + 1)
     ProgObj* cur = nullptr;
     GLuint cur_name = 0;
-    Vec<FfEntry> ff_cache;
+    Vec<FfEntry*> ff_cache;
+    FfKey ff_key, arb_key; // of the last lookups
+    Vec<GLenum> ff_bases;  // unit_bases()
     ProgObj* ff_cur = nullptr;
     uint32_t next_pipe_id = 1;
     uint32_t stream_h = 0, stream_bytes = 0, stream_pos = 0, stream_shm_id = 0;
@@ -291,14 +328,14 @@ struct GlslState {
         bool native = false;
         uint64_t sg_gen[kSgCount]{};
     } joined;
-    Vec<uint32_t> cache[kKeyCount];
+    KeyCmds cache;
     // Commands of a state group sent as of its change sg_gen[group] that are still the last ones under their keys
     struct SgSent {
         uint64_t gen = 0;
         uint32_t push = 0;
         bool valid = false;
     } sg_raster, sg_frag, sg_tex;
-    uint8_t key_grp[kKeyCount] = {}; // 1 + group index of a cache key, 0 for keys outside the groups
+    Vec<uint8_t> key_grp; // 1 + group index of a cache key, 0 for keys outside the groups
     uint32_t sg_push[kSgCount] = {}; // commands sent under the keys of each group
     uint32_t sg_prim = 0;            // points, quads and record pass of the raster group's commands
     const ProgObj* sg_tex_prog = nullptr;
@@ -314,7 +351,7 @@ struct GlslState {
     sl::Options opt;
     ProgObj* pix[5] = {}; // window-space image programs, by kPixFs index
     uint32_t absent[kTgtCount][4] = {}; // 1x1 textures read for incomplete ones: colour, depth, signed, unsigned
-    Vec<ArbEntry> arb_cache;
+    Vec<ArbEntry*> arb_cache;
     Vec<PixVariant> pix_var;
     Vec<MixEntry> mix_cache;
     Vec<JoinEntry> join_cache;
@@ -454,14 +491,8 @@ uint32_t sampler_tgt(gpu::shader::TexTarget t);
 uint32_t sampler_tgt(const sl::SamplerUnit& su);
 GlslState* S();
 
-// Base formats of the textures of a fixed-function program's units
-struct UnitBases {
-    GLenum base[kFfPipeUnits] = {};
-    explicit UnitBases(const ProgObj& p) {
-        for (uint32_t i = 0; i < p.prg.samplers.size(); ++i)
-            base[p.units[i]] = ff_tex_base(ctx(), p.units[i], sampler_tgt(p.prg.samplers[i]));
-    }
-};
+// Base formats of the textures of a fixed-function program's units, GL_NONE for the others of the fixed_units()
+const GLenum* unit_bases(const ProgObj& p);
 
 // State and vertex bindings of a draw over vertices [lo, hi]; extra = streamed index bytes to reserve.
 // pix kFfCpu: shaders also on fixed-function hardware, for the raster position
@@ -751,13 +782,13 @@ uint32_t ff_tex_target(GlContext& g, uint32_t unit);
 uint16_t ff_gen_codes(const GlTexUnit& tu);
 uint32_t ff_gen_code(const GlTexUnit& tu, uint32_t c);
 GLenum ff_tex_base(const GlContext& g, uint32_t unit, uint32_t k);
-FfKey ff_state_key(uint32_t pix = 0, uint32_t pvm = 0);
+bool ff_state_key(FfKey& k, uint32_t pix = 0, uint32_t pvm = 0); // false without memory
 void sb_add(Vec<char>& b, const char* s);
 void sb_add_u(Vec<char>& b, uint32_t v);
 void ff_tex_env(Vec<char>& fs, const FfKey& key, uint32_t u);
 void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs);
 bool ff_link(const FfKey& key, uint32_t pix, uint32_t pvm, ProgObj& p, uint32_t& alpha_off, bool fs_replaced = false);
-FfKey ff_fixed_key(uint32_t pvm);
+bool ff_fixed_key(FfKey& k, uint32_t pvm);
 void ff_fixed_prog(const FfKey& key, ProgObj& p);
 void set_alpha_ref(ProgObj& p, uint32_t alpha_off);
 ProgObj* ff_resolve_program(uint32_t pix, uint32_t pvm);
@@ -765,7 +796,7 @@ void emit_unit_textures();
 uint32_t arb_plain_units(const ArbProg& fp);
 void plain_targets(gpu::shader::Module& m, uint32_t units);
 bool arb_module(const ArbProg& ap, uint32_t base, gpu::shader::Module& m);
-FfKey arb_ff_key(const ArbProg* vp, const ArbProg* fp);
+bool arb_ff_key(FfKey& k, const ArbProg* vp, const ArbProg* fp);
 uint32_t arb_cm_key(const ArbProg* vp);
 bool arb_lower_color_material(ProgObj& p, const ArbProg& vp, uint32_t cm, uint32_t& slots);
 bool arb_build_program(const ArbProg* vp, const ArbProg* fp, const FfKey& key, uint32_t cm, uint32_t plain, ProgObj& p, uint32_t& alpha_off);

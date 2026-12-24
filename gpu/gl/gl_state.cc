@@ -991,7 +991,7 @@ void glGetIntegerv(GLenum pname, GLint* params) {
     } else if (pname == GL_MAX_TEXTURE_SIZE) {
         params[0] = static_cast<GLint>(max_tex_size());
     } else if (pname == GL_MAX_TEXTURE_UNITS) {
-        params[0] = hw_fixed(g) ? static_cast<GLint>(fixed_units(g)) : 2; // the immediate and array paths feed two
+        params[0] = g.glsl ? static_cast<GLint>(fixed_units(g)) : 2; // the GL 1.3 minimum without a pipe
     } else if (pname == GL_ACTIVE_TEXTURE) {
         params[0] = static_cast<GLint>(GL_TEXTURE0 + g.active_tex_unit);
     } else if (pname == GL_CLIENT_ACTIVE_TEXTURE) {

@@ -1,6 +1,6 @@
 // Fixed-function rig scenes on a programmable driver: the draw_tris gpusrv::pipe_fixed_tris calls goes through the
 // driver's pipe_shader_create/pipe_draw with the program libGL generates (build_ff_sources) for the state, as GL 1.x on
-// the GPU; soft_card.h's GLSL for states libGL has no program for (more than its kFfPipeUnits texture units).
+// the GPU; soft_card.h's GLSL for states libGL has no program for.
 // Not covered here, as vertices come after tnl: ff_state_key from GL state and libGL's lighting and texgen vertex
 // code; gl_glsl_test covers them on the libGL side
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
@@ -76,8 +76,8 @@ inline bool draw(fb::FbDev* dev, const P::State& st, const fb::tnl::Batch& b);
 inline bool ff_key(const P::Fixed& f, uint32_t used, const abi::PipeTexTarget* targets, glint::FfKey& k) {
     using Op = abi::PipeEnvOp;
     using Src = abi::PipeEnvSrc;
-    if (used >> glint::kFfPipeUnits) return false;
-    k = {};
+    k.reset();
+    if (!k.unit.resize(used ? 32u - static_cast<uint32_t>(__builtin_clz(used)) : 0u)) return false;
     auto op = [](uint32_t o) -> GLenum {
         static const GLenum kOps[] = {GL_REPLACE, GL_MODULATE, GL_ADD, GL_ADD_SIGNED, GL_INTERPOLATE, GL_SUBTRACT, GL_DOT3_RGB, GL_DOT3_RGBA};
         return o < static_cast<uint32_t>(Op::kBump) ? kOps[o] : 0u;
@@ -92,7 +92,7 @@ inline bool ff_key(const P::Fixed& f, uint32_t used, const abi::PipeTexTarget* t
         }
     };
     static const GLenum kOperand[] = {GL_SRC_COLOR, GL_ONE_MINUS_SRC_COLOR, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA};
-    for (uint32_t u = 0; u < glint::kFfPipeUnits; ++u) {
+    for (uint32_t u = 0; u < k.units(); ++u) {
         if (!(used >> u & 1)) continue;
         const abi::PipeTexEnv& e = f.unit[u].env;
         glint::FfUnitKey& x = k.unit[u];
@@ -169,7 +169,14 @@ inline bool draw(fb::FbDev* dev, const P::State& st, const fb::tnl::Batch& b) {
     for (uint32_t u = 0; u < soft::kUnits; ++u) targets[u] = st.tex[1][u].tex.target;
     glint::FfKey key;
     const bool gl = ff_key(*st.ff, used, targets, key);
-    const std::string id = gl ? std::string(reinterpret_cast<const char*>(&key), sizeof(key)) : soft::fragment_glsl(*st.ff, used, targets);
+    std::string id;
+    if (gl) {
+        id.assign(reinterpret_cast<const char*>(&key.state), sizeof(key.state));
+        id.append(reinterpret_cast<const char*>(key.gen), sizeof(key.gen));
+        id.append(reinterpret_cast<const char*>(key.unit.data()), key.units() * sizeof(glint::FfUnitKey));
+    } else {
+        id = soft::fragment_glsl(*st.ff, used, targets);
+    }
     if (cache().size() > 64 && !cache().count(id)) forget();
     Program& e = cache()[id];
     if (!e.prog) {

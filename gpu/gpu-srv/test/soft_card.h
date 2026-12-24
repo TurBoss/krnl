@@ -29,6 +29,7 @@ using abi::PipeFmt;
 using abi::PipePrim;
 
 inline bool g_full = false; // every mode of GL 1.3 in place of those of a simple card
+inline uint32_t g_units = 2; // texture units the card reports, at most kUnits
 inline uint8_t* g_mem = nullptr; // where VRAM address 0 is
 inline size_t g_mem_size = ~size_t{0};
 inline bool (*g_batch_hook)(const P::State&, const fb::tnl::Batch&) = nullptr; // false: the batch is not drawn
@@ -92,7 +93,7 @@ inline bool card_blit(fb::FbDev*, const P::Surface& d, const P::Rect& dr, const 
 }
 inline void card_caps(fb::FbDev*, abi::PipeCaps& c) {
     c.level = c.hw_level = static_cast<uint32_t>(abi::PipeLevel::kFixed), c.features = abi::kPipeFeatHw;
-    c.max_tex_size = 2048, c.max_fs_units = 2, c.max_targets = 1, c.max_attribs = 16;
+    c.max_tex_size = 2048, c.max_fs_units = g_units, c.max_targets = 1, c.max_attribs = 16;
     c.env_ops = 0xff;
     if (!g_full) return;
     c.features |= abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube;

@@ -84,10 +84,9 @@ using gpu::core::util::Mat4;
 constexpr size_t kMatrixStackDepth = 32;
 // ARB_vertex_program matrices GL_MATRIXi_ARB and their stack depth
 constexpr uint32_t kMaxProgramMatrices = 8, kProgMatrixStackDepth = 8;
-constexpr size_t kMaxTexUnits      = 96; // storage, image_units() is the limit; fixed function uses the first kMaxFfUnits
+constexpr size_t kMaxTexUnits      = 96; // storage, image_units() is the limit; fixed function uses the first fixed_units()
 constexpr size_t kMapAlign         = 64; // GL_MIN_MAP_BUFFER_ALIGNMENT
 constexpr size_t kMaxStageTexUnits = 32; // limit of the pipe applies, GL_MAX_(VERTEX_)TEXTURE_IMAGE_UNITS
-constexpr size_t kMaxFfUnits       = 4;
 constexpr size_t kMaxTexCoords     = 8; // GL_MAX_TEXTURE_COORDS: units with coordinates and texture matrices
 constexpr size_t kHints            = 8;   // hint targets of glHint
 constexpr size_t kMaxAttribStack   = 16;  // GL_MAX_ATTRIB_STACK_DEPTH
@@ -934,6 +933,7 @@ struct GlContext : GlClientArrays, GlPointState, GlBlendState, GlPixelMode {
     GlslState* glsl;      // pipe state and GLSL objects, nullptr without kDrmCapPipe
     ArbState* arb;        // ARB vertex and fragment programs, with glsl
     abi::PipeCaps pipe_caps;
+    uint32_t      ff_units; // fixed_units()
     GlFixedSent   fixed_sent;
 
     // Generic vertex attributes (GL 2.0)
@@ -1804,7 +1804,8 @@ const char* extension_name(uint32_t i); // null past the last one
 uint32_t max_aniso(); // of GL_EXT_texture_filter_anisotropic, 0 without it
 // Fixed-function hardware (gl_fixed.cc): what its capabilities are enough for. The *_ok functions hold for all values
 // on other devices
-uint32_t fixed_units(const GlContext& g);
+// Texture units of fixed-function draws, GL_MAX_TEXTURE_UNITS: from the pipe caps at glsl_init
+inline uint32_t fixed_units(const GlContext& g) { return g.ff_units; }
 const char* fixed_version();
 const char* fixed_extension(uint32_t i);      // null past the last one
 bool fixed_env_ok(GLenum pname, GLenum e);    // texture environment modes and combiner functions

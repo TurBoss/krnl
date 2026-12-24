@@ -1032,7 +1032,7 @@ void emit_program_state(ProgObj& p) {
     const bool tex_prog = st->sg_tex_prog == &p, fixed = hw_fixed(ctx());
     if (!tex_prog || !sg_current(st->sg_tex, kSgTex)) refresh_textures(p);
     refresh_images(p);
-    if (fixed) fixed_state(UnitBases(p).base, p.pvm);
+    if (fixed) fixed_state(unit_bases(p), p.pvm);
     else bind_shaders(p);
     sg_emit(st->sg_frag, kSgFrag, true, [] { emit_fragment_ops(); });
     const uint32_t prim = st->points | (st->quads ? 4u : 0u) | (st->cap_pass == CapPass::kRecord || st->cap_pass == CapPass::kProbe ? 8u : 0u) | (coord_upper_left() ? 16u : 0u);
@@ -1686,9 +1686,19 @@ bool glsl_init() {
     for (size_t i = 0; i < sizeof(caps) / 4u; ++i)
         cw[i] = abi::rd_le32(reinterpret_cast<const uint8_t*>(g.shm_buf) + kCapsOff + i * 4u);
     if (caps.size < sizeof(caps) || caps.level < static_cast<uint32_t>(abi::PipeLevel::kFixed)) return false;
+    // Fixed-function units: those of the fixed T&L hardware, else the fragment units with a coordinate set and texture
+    // matrix of their own (GL_MAX_TEXTURE_COORDS), the bound Mesa gives GL_MAX_TEXTURE_UNITS
+    static_assert(abi::kPipeFixedUnits <= kMaxTexCoords);
+    const bool fixed = caps.level == static_cast<uint32_t>(abi::PipeLevel::kFixed);
+    const uint32_t most = fixed ? abi::kPipeFixedUnits : static_cast<uint32_t>(kMaxTexCoords);
+    const uint32_t ff_units = (fixed || caps.max_fs_units) && caps.max_fs_units < most ? caps.max_fs_units : most;
     GlslState* st = gpu::make<GlslState>();
     if (!st) return false;
-    g.pipe_caps = caps;
+    if (!st->cache.init(key_count(ff_units)) || !st->key_grp.resize(key_count(ff_units)) || !st->ff_bases.resize(ff_units)) {
+        gpu::destroy(st);
+        return false;
+    }
+    g.pipe_caps = caps, g.ff_units = ff_units;
     r = {};
     r.op = static_cast<uint32_t>(abi::DrmOp::kFormatCaps);
     r.cs_shm_id = static_cast<uint32_t>(g.shm_id);
@@ -1704,7 +1714,8 @@ bool glsl_init() {
     sl::Options& o = st->opt;
     o.max_uniform_vec4s = lim(caps.max_cbuf_vec4s, 4096) - 1u; // one is kept for the alpha test reference
     if (caps.features & abi::kPipeFeatInteger) o.max_uniform_vec4s -= kMaxClipPlanes; // see vs_variant_id
-    o.max_lights = 8, o.max_clip_planes = kMaxClipPlanes, o.max_texture_units = kMaxFfUnits, o.max_texture_coords = kMaxTexCoords;
+    // gl_MaxTextureUnits is at least 2 (GLSL 1.10 section 7.4)
+    o.max_lights = 8, o.max_clip_planes = kMaxClipPlanes, o.max_texture_units = ff_units > 2u ? ff_units : 2u, o.max_texture_coords = kMaxTexCoords;
     o.max_vertex_attribs = lim(caps.max_attribs, kMaxAttribs);
     o.max_varying_vec4s = lim(caps.max_varyings, sl::kMaxVaryingVec4s);
     o.max_texture_image_units = lim(caps.max_fs_units, kMaxStageTexUnits);
@@ -1783,22 +1794,29 @@ void glsl_shutdown() {
     GlslState* st = g.glsl;
     if (!st) return;
     arb_shutdown();
-    for (size_t i = 0; i < st->ff_cache.size(); ++i) {
-        if (ProgObj* p = st->ff_cache[i].prog) {
+    for (ArbEntry* e : st->arb_cache) {
+        release_link(*e->prog);
+        gpu::destroy(e->prog), gpu::destroy(e);
+    }
+    st->arb_cache.clear();
+    for (FfEntry* e : st->ff_cache) {
+        if (ProgObj* p = e->prog) {
             release_link(*p);
             gpu::destroy(p);
         }
+        gpu::destroy(e);
     }
     st->ff_cache.clear();
     st->ff_cur = nullptr;
     for (size_t i = 0; i < st->objs.size(); ++i) {
         if (st->objs[i].kind == kObjProgram) free_program(static_cast<GLuint>(i + 1u));
     }
-    for (size_t i = 0; i < st->ff_cache.size(); ++i) {
-        if (ProgObj* p = st->ff_cache[i].prog) {
+    for (FfEntry* e : st->ff_cache) {
+        if (ProgObj* p = e->prog) {
             release_link(*p);
             gpu::destroy(p);
         }
+        gpu::destroy(e);
     }
     st->ff_cache.clear();
     st->ff_cur = nullptr;
@@ -1821,15 +1839,15 @@ void glsl_arb_forget(const ArbProg& ap) {
     GlslState* st = S();
     if (!st) return;
     for (size_t i = 0; i < st->arb_cache.size();) {
-        ArbEntry& e = st->arb_cache[i];
-        if (e.vp != &ap && e.fp != &ap) {
+        ArbEntry* e = st->arb_cache[i];
+        if (e->vp != &ap && e->fp != &ap) {
             ++i;
             continue;
         }
-        if (st->ff_cur == e.prog) st->ff_cur = nullptr;
-        release_link(*e.prog);
-        gpu::destroy(e.prog);
-        e = st->arb_cache.back();
+        if (st->ff_cur == e->prog) st->ff_cur = nullptr;
+        release_link(*e->prog);
+        gpu::destroy(e->prog), gpu::destroy(e);
+        st->arb_cache[i] = st->arb_cache.back();
         st->arb_cache.pop();
     }
     for (size_t i = 0; i < st->mix_cache.size();) {
@@ -2160,13 +2178,14 @@ GLenum ff_tex_base(const GlContext& g, uint32_t unit, uint32_t k) {
 }
 
 // pix: fragments of glDrawPixels (1) or glBitmap (2) at the raster position; vertex stages do not apply
-FfKey ff_state_key(uint32_t pix, uint32_t pvm) {
+bool ff_state_key(FfKey& k, uint32_t pix, uint32_t pvm) {
     GlContext& g = ctx();
-    FfKey k{};
+    k.reset();
     k.pvm = pvm;
-    for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
+    for (uint32_t u = 0; u < fixed_units(g); ++u) {
         const uint32_t tgt = ff_tex_target(g, u);
         if (tgt == kTgtCount) continue;
+        if (!k.unit.resize(u + 1u)) return false;
         const GlTexUnit& tu = g.tex_units[u];
         FfUnitKey& f = k.unit[u];
         f.mode = tu.env_mode, f.base = ff_tex_base(g, u, tgt), f.target = tgt;
@@ -2182,7 +2201,7 @@ FfKey ff_state_key(uint32_t pix, uint32_t pvm) {
     const uint64_t noclamp = fragment_clamp(g) ? 0u : kFfNoClamp;
     if (pix) {
         k.state = (af << kFfAlphaShift) | (fm << kFfFogShift) | noclamp | uint64_t{pix} << 48;
-        return k;
+        return true;
     }
     const uint32_t lit = g.lighting_en ? 1u : 0u;
     uint32_t lm = 0u;
@@ -2205,12 +2224,12 @@ FfKey ff_state_key(uint32_t pix, uint32_t pvm) {
                  (g.color_ctrl == GL_SEPARATE_SPECULAR_COLOR ? 4u : 0u) | (cm ? bits << 3 | faces << 7 : 0u);
     }
     const uint32_t sum = g.color_sum_en ? 1u : 0u;
-    for (uint32_t u = 0; u < kFfPipeUnits; ++u)
+    for (uint32_t u = 0; u < k.units(); ++u)
         if (k.unit[u].mode) k.gen[u] = ff_gen_codes(g.tex_units[u]);
     k.state = (af << kFfAlphaShift) | (fm << kFfFogShift) | (lit ? kFfLighting : 0u) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum ? kFfColorSum : 0u) | (clip << 25) |
               uint64_t{sum} << 31 | lmodel << 32 | uint64_t{S()->points && point_attenuated(g)} << 44 |
               (g.fog_coord_src == GL_FOG_COORD ? kFfFogCoord : 0u) | noclamp;
-    return k;
+    return true;
 }
 
 // Compiles and links the fixed-function program of key into p (pix / pvm attribute bindings) with its
@@ -2243,22 +2262,27 @@ bool ff_link(const FfKey& key, uint32_t pix, uint32_t pvm, ProgObj& p, uint32_t&
                     u.type == sl::GlType::kSampler3D || u.type == sl::GlType::kSamplerCube ||
                     u.type == sl::GlType::kSampler2DRect) &&
                    u.sampler < p.units.size()) {
-            p.units[u.sampler] = un[0] == 'p' ? kPixImageUnit
-                               : un[0] == 'f' && un[6] >= '0' && un[6] <= '9' ? static_cast<uint32_t>(un[6] - '0') : 0u;
+            uint32_t unit = 0; // of ff_tex<unit>
+            for (const char* c = un[0] == 'f' ? un + 6 : ""; *c >= '0' && *c <= '9'; ++c) unit = unit * 10u + static_cast<uint32_t>(*c - '0');
+            p.units[u.sampler] = un[0] == 'p' ? kPixImageUnit : unit;
         } else if (u.offset[1] != sl::kNoSlot && str_eq(un, cstr_len(un), "ff_alpha_ref")) {
             alpha_off = u.offset[1];
         }
     }
     return true;
 }
-FfKey ff_fixed_key(uint32_t pvm) {
+bool ff_fixed_key(FfKey& k, uint32_t pvm) {
     GlContext& g = ctx();
-    FfKey k{};
+    k.reset();
     uint32_t units = 0;
-    for (uint32_t u = 0; u < fixed_units(g); ++u)
-        if (const uint32_t tgt = ff_tex_target(g, u); tgt != kTgtCount) k.unit[u].mode = GL_TEXTURE, k.unit[u].target = tgt, units |= 1u << u;
+    for (uint32_t u = 0; u < fixed_units(g); ++u) {
+        const uint32_t tgt = ff_tex_target(g, u);
+        if (tgt == kTgtCount) continue;
+        if (!k.unit.resize(u + 1u)) return false;
+        k.unit[u].mode = GL_TEXTURE, k.unit[u].target = tgt, units |= 1u << u;
+    }
     k.pvm = pvm, k.state = kFfFixed | fixed_inputs(g, units, pvm);
-    return k;
+    return true;
 }
 
 void ff_fixed_prog(const FfKey& key, ProgObj& p) {
@@ -2269,7 +2293,7 @@ void ff_fixed_prog(const FfKey& key, ProgObj& p) {
         a.location = loc, a.builtin = true;
         if (key.state >> loc & 1u) p.prg.attribs.push(a);
     }
-    for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
+    for (uint32_t u = 0; u < key.units(); ++u) {
         if (!key.unit[u].mode) continue;
         sl::SamplerUnit su;
         su.target = kTargets[key.unit[u].target], su.stages = 2, su.unit[1] = static_cast<uint8_t>(u);
@@ -2289,34 +2313,38 @@ ProgObj* ff_resolve_program(uint32_t pix, uint32_t pvm) {
     GlslState* st = S();
     if (!st) return nullptr;
     const bool fixed = hw_fixed(ctx()) && pix != kFfCpu;
-    auto state_key = [&] { return fixed ? ff_fixed_key(pvm) : ff_state_key(pix == kFfCpu ? 0u : pix, pvm); };
+    FfKey& key = st->ff_key;
+    auto state_key = [&] { return fixed ? ff_fixed_key(key, pvm) : ff_state_key(key, pix == kFfCpu ? 0u : pix, pvm); };
     // The entry of the last lookup while no fixed-function key state changed
     const uint64_t gen = ctx().sg_gen[sg_index(kSgFf)];
     FfEntry* found = nullptr;
     if (st->ff_valid && st->ff_gen == gen && st->ff_pix == pix && st->ff_pvm == pvm && st->ff_points == st->points &&
         st->ff_entry < st->ff_cache.size()) {
-        found = &st->ff_cache[st->ff_entry];
+        found = st->ff_cache[st->ff_entry];
 #ifdef GL_STATE_VERIFY
-        if (!(state_key() == found->key)) sg_verify_failed("fixed-function key", 0);
+        if (state_key() && !(key == found->key)) sg_verify_failed("fixed-function key", 0);
 #endif
     }
-    const FfKey key = found ? FfKey{} : state_key();
+    if (!found && !state_key()) return set_err(GL_OUT_OF_MEMORY), nullptr;
     for (size_t i = 0; !found && i < st->ff_cache.size(); ++i) {
-        if (st->ff_cache[i].key == key) found = &st->ff_cache[i], st->ff_entry = static_cast<uint32_t>(i);
+        if (st->ff_cache[i]->key == key) found = st->ff_cache[i], st->ff_entry = static_cast<uint32_t>(i);
     }
     if (!found) {
-        uint32_t alpha_off = sl::kNoSlot;
-        ProgObj* p = make_program([&](ProgObj& made) {
-            return fixed ? (ff_fixed_prog(key, made), true) : ff_link(key, pix == kFfCpu ? 0u : pix, pvm, made, alpha_off);
-        }, !fixed);
-        if (!p) return nullptr;
-        if (!st->ff_cache.push(FfEntry{key, p, alpha_off})) {
-            release_link(*p);
-            gpu::destroy(p);
+        FfEntry* e = gpu::make<FfEntry>();
+        const auto at = static_cast<uint32_t>(st->ff_cache.size());
+        if (!e || !e->key.copy_from(key) || !st->ff_cache.push(e)) {
+            gpu::destroy(e);
             return set_err(GL_OUT_OF_MEMORY), nullptr;
         }
-        st->ff_entry = static_cast<uint32_t>(st->ff_cache.size() - 1u);
-        found = &st->ff_cache[st->ff_entry];
+        const FfKey& k = e->key;
+        ProgObj* p = make_program([&](ProgObj& made) {
+            return fixed ? (ff_fixed_prog(k, made), true) : ff_link(k, pix == kFfCpu ? 0u : pix, pvm, made, e->alpha_off);
+        }, !fixed);
+        if (!p) {
+            st->ff_cache[at] = st->ff_cache.back(), st->ff_cache.pop(), gpu::destroy(e);
+            return nullptr;
+        }
+        e->prog = p, st->ff_entry = at, found = e;
     }
     st->ff_gen = gen, st->ff_pix = pix, st->ff_pvm = pvm, st->ff_points = st->points, st->ff_valid = true;
     ProgObj* p = found->prog;
@@ -2325,6 +2353,14 @@ ProgObj* ff_resolve_program(uint32_t pix, uint32_t pvm) {
     return p;
 }
 
+
+const GLenum* unit_bases(const ProgObj& p) {
+    Vec<GLenum>& b = S()->ff_bases;
+    for (GLenum& e : b) e = GL_NONE;
+    for (uint32_t i = 0; i < p.prg.samplers.size(); ++i)
+        b[p.units[i]] = ff_tex_base(ctx(), p.units[i], sampler_tgt(p.prg.samplers[i]));
+    return b.data();
+}
 
 void emit_unit_textures() {
     ProgObj* p = ff_resolve_program();

@@ -9,20 +9,15 @@
 
 namespace glint {
 
-// Texture units of fixed-function draws: the immediate and array paths feed two coordinate sets
-constexpr uint32_t kFfPipeUnits = 2;
-
-// Fixed-function state commands, one cache key each
-enum : uint32_t {
-    kFxMatrix = 0,
-    kFxClip = kFxMatrix + static_cast<uint32_t>(abi::PipeMatrix::kTexture0) + kFfPipeUnits,
-    kFxLighting = kFxClip + kMaxClipPlanes,
-    kFxLight,
-    kFxEnv = kFxLight + abi::kPipeFixedLights,
-    kFxGen = kFxEnv + kFfPipeUnits,
-    kFxFragment = kFxGen + kFfPipeUnits,
-    kFxPoint,
-    kFxCount
+// Fixed-function state commands, one cache key each from kKeyFixed: the matrices, then the clip planes, lighting and
+// lights, then texture environments and coordinate generation of the units of fixed_units()
+struct FxKeys {
+    static constexpr uint32_t kMatrix = 0;
+    uint32_t clip, lighting, light, env, gen, fragment, point, count;
+    explicit constexpr FxKeys(uint32_t units)
+        : clip(kMatrix + static_cast<uint32_t>(abi::PipeMatrix::kTexture0) + units), lighting(clip + kMaxClipPlanes),
+          light(lighting + 1), env(light + abi::kPipeFixedLights), gen(env + units), fragment(gen + units), point(fragment + 1),
+          count(point + 1) {}
 };
 
 // Stages of the pipe with bindings of their own: the link stages and compute
@@ -32,9 +27,9 @@ constexpr uint32_t kBindStages = kGlStages + 1u;
 constexpr uint32_t kKeyVb = 0x20, kKeyAttr = kKeyVb + 16, kKeyTex = kKeyAttr + gpu::pipe::kMaxAttribs,
                    kKeySamp = kKeyTex + kBindStages * gpu::pipe::kMaxUnits, kKeyBlend1 = kKeySamp + kBindStages * gpu::pipe::kMaxUnits,
                    kKeyUbo = kKeyBlend1 + kMaxDrawBuffers - 1, kKeyViews = kKeyUbo + kBindStages * gpu::pipe::kMaxCbufs,
-                   kKeyFixed = kKeyViews + 1, kKeySbuf = kKeyFixed + kFxCount,
-                   kKeyImage = kKeySbuf + kBindStages * gpu::pipe::kMaxStorageBufs, kKeyTess = kKeyImage + kBindStages * gpu::pipe::kMaxImages,
-                   kKeyCount = kKeyTess + 1;
+                   kKeySbuf = kKeyViews + 1, kKeyImage = kKeySbuf + kBindStages * gpu::pipe::kMaxStorageBufs,
+                   kKeyTess = kKeyImage + kBindStages * gpu::pipe::kMaxImages, kKeyFixed = kKeyTess + 1;
+inline uint32_t key_count(uint32_t units) { return kKeyFixed + FxKeys(units).count; }
 
 inline uint32_t key_of(abi::GpuCmdOp op) { return static_cast<uint32_t>(op) - 0x0200u; }
 inline void hdr(uint32_t* w, abi::GpuCmdOp op, uint32_t n) { w[0] = abi::gpu_cmd_hdr(op, static_cast<uint16_t>(n)); }
@@ -62,10 +57,11 @@ void emit_unit_textures();                            // of the units fixed-func
 // Fixed-function hardware (gl_fixed.cc)
 // Vertex attributes a draw reads (bits by location) for the units that sample a texture
 uint32_t fixed_inputs(const GlContext& g, uint32_t units, uint32_t pvm);
-// Sends the fixed-function state that changed. bases: base format of the texture of each unit, GL_NONE without one
-void fixed_state(const GLenum (&bases)[kFfPipeUnits], uint32_t pvm);
+// Sends the fixed-function state that changed. bases: base format of the texture of each of the fixed_units(), GL_NONE
+// without one
+void fixed_state(const GLenum* bases, uint32_t pvm);
 bool fixed_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t h, float x0, float y0, float x1, float y1,
-                      const GLenum (&bases)[kFfPipeUnits]);
+                      const GLenum* bases);
 
 #ifdef GL_STATE_VERIFY
 void emit_verify(bool on); // emit compares instead of sending

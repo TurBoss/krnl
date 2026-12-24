@@ -5903,6 +5903,107 @@ void test_ff_texenv() {
     CHECK(take_err() == GL_NO_ERROR);
 }
 
+// GL_COMBINE across every unit of GL_MAX_TEXTURE_UNITS (4 and 8 of them), sources from earlier units by
+// ARB_texture_env_crossbar, and DOT3 of alpha operands, against GL 2.1 table 3.24 in floats
+void test_ff_units() {
+    GlContext& g = ctx();
+    const uint32_t caps = g.caps;
+    g.caps |= abi::kDrmCapPipeHw; state_changed(kSgAll);
+    GLint max_units = 0, coords = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_UNITS, &max_units);
+    glGetIntegerv(GL_MAX_TEXTURE_COORDS, &coords);
+    CHECK(max_units == static_cast<GLint>(fixed_units(g)) && coords >= max_units);
+    static const float pos[8] = {-1, -1, 1, -1, 1, 1, -1, 1};
+    glViewport(0, 0, kW, kH);
+    glColor4f(0.8f, 0.6f, 0.4f, 1.0f);
+    for (const uint32_t n : {4u, 8u}) {
+        if (static_cast<uint32_t>(max_units) < n) continue;
+        std::vector<GLuint> tex(n);
+        glGenTextures(static_cast<GLsizei>(n), tex.data());
+        float t[8][4], c[4] = {0.8f, 0.6f, 0.4f, 1.0f};
+        for (uint32_t u = 0; u < n; ++u) {
+            const uint8_t texel[4] = {static_cast<uint8_t>(40 + 25 * u), static_cast<uint8_t>(200 - 20 * u), static_cast<uint8_t>(90 + 15 * u),
+                                      static_cast<uint8_t>(255 - 16 * u)};
+            for (int k = 0; k < 4; ++k) t[u][k] = texel[k] / 255.0f;
+            glActiveTexture(GL_TEXTURE0 + u);
+            glBindTexture(GL_TEXTURE_2D, tex[u]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+            glEnable(GL_TEXTURE_2D);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+            glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_MODULATE);
+            glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_PREVIOUS), glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_ALPHA, GL_TEXTURE);
+            const float* x = t[u]; // the source of each function
+            float r[3];
+            switch (u % 3) {
+            case 0: // REPLACE by the texture of the unit before (unit 0: its own)
+                x = t[u ? u - 1 : 0];
+                glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_REPLACE);
+                glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE0 + (u ? u - 1 : 0));
+                for (int k = 0; k < 3; ++k) r[k] = x[k];
+                break;
+            case 1: // MODULATE the previous colour by the texture of unit 0
+                x = t[0];
+                glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
+                glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_PREVIOUS), glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_TEXTURE0);
+                for (int k = 0; k < 3; ++k) r[k] = c[k] * x[k];
+                break;
+            default: // INTERPOLATE the own texture and the previous colour by the alpha of the unit before
+                glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_INTERPOLATE);
+                glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE), glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_PREVIOUS);
+                glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE2_RGB, GL_TEXTURE0 + u - 1), glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND2_RGB, GL_SRC_ALPHA);
+                for (int k = 0; k < 3; ++k) r[k] = t[u][k] * t[u - 1][3] + c[k] * (1.0f - t[u - 1][3]);
+                break;
+            }
+            for (int k = 0; k < 3; ++k) c[k] = r[k] < 0.0f ? 0.0f : r[k] > 1.0f ? 1.0f : r[k];
+            c[3] *= t[u][3];
+        }
+        glEnableClientState(GL_VERTEX_ARRAY);
+        glVertexPointer(2, GL_FLOAT, 0, pos);
+        glDrawArrays(GL_QUADS, 0, 4);
+        glDisableClientState(GL_VERTEX_ARRAY);
+        uint32_t want = 0;
+        for (int k = 0; k < 4; ++k) want |= static_cast<uint32_t>(c[k] * 255.0f + 0.5f) << (k == 3 ? 24 : 16 - 8 * k);
+        const uint32_t got = read_px(kW / 2, kH / 2);
+        CHECK(near(got, want, 3));
+        if (!near(got, want, 3)) std::printf("  %u units: %08x, want %08x\n", n, got, want);
+        for (uint32_t u = 0; u < n; ++u) {
+            glActiveTexture(GL_TEXTURE0 + u);
+            glDisable(GL_TEXTURE_2D);
+            init_tex_unit(g.tex_units[u]);
+        }
+        glActiveTexture(GL_TEXTURE0);
+        glDeleteTextures(static_cast<GLsizei>(n), tex.data());
+    }
+    // DOT3_RGB of alpha operands: each stands for all three channels, 4 * 3 * (a - 0.5) * (b - 0.5)
+    GLuint t1 = 0;
+    glGenTextures(1, &t1);
+    glBindTexture(GL_TEXTURE_2D, t1);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    const uint8_t texel[4] = {0, 0, 0, 191};
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    glEnable(GL_TEXTURE_2D);
+    const float env[4] = {0, 0, 0, 0.6f};
+    glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, env);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_COMBINE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_DOT3_RGB), glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_REPLACE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE), glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_ALPHA);
+    glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_CONSTANT), glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_SRC_ALPHA);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glVertexPointer(2, GL_FLOAT, 0, pos);
+    glDrawArrays(GL_QUADS, 0, 4);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    const auto dot = static_cast<uint32_t>(12.0f * (191.0f / 255.0f - 0.5f) * 0.1f * 255.0f + 0.5f);
+    CHECK(near(read_px(kW / 2, kH / 2), 0xbf000000u | dot * 0x010101u, 3));
+    glDisable(GL_TEXTURE_2D);
+    init_tex_unit(g.tex_units[0]);
+    glDeleteTextures(1, &t1);
+    CHECK(take_err() == GL_NO_ERROR);
+    glColor4f(1, 1, 1, 1);
+    g.caps = caps; state_changed(kSgAll);
+}
+
 // Fixed-function lighting on the programmable pipeline: attenuation and spotlights (piglit
 // general-infinite-spot-light, glsl-1.10 gl_lightsource_indirect, glsl-fs-statevar-call)
 void test_ff_lighting() {
@@ -7080,6 +7181,7 @@ void test_fbo() {
     test_compilation_units();
     test_ff_lighting();
     test_ff_texenv();
+    test_ff_units();
     test_tex_levels();
     test_fbo_1d(q);
     test_display_lists();
@@ -11199,6 +11301,21 @@ int fixed_main(const char* only) {
         while (glGetError() != GL_NO_ERROR) {}
         flush_cs();
         std::printf("%s: %d failed, %u pipe errors\n", t.name, g_fail - fail, g_pipe_errors - errs);
+    }
+    if (!only || !std::strcmp(only, "test_ff_units")) {
+        // The same card with 8 texture units
+        glsl_shutdown();
+        soft::g_units = 8;
+        const uint32_t caps = ctx().caps;
+        ctx().caps |= abi::kDrmCapPipeHw;
+        CHECK(glsl_init() && hw_fixed(ctx()) && fixed_units(ctx()) == 8);
+        ctx().caps = caps;
+        const int fail = g_fail;
+        const uint32_t errs = g_pipe_errors;
+        test_ff_units();
+        flush_cs();
+        std::printf("test_ff_units: %d failed, %u pipe errors\n", g_fail - fail, g_pipe_errors - errs);
+        soft::g_units = 2;
     }
     glsl_shutdown();
     flush_cs();

@@ -529,6 +529,7 @@ struct PipeCaps {
     uint32_t hw_level;  // PipeLevel the GPU accelerates
     uint32_t features;  // kPipeFeat*
     uint32_t max_tex_size, max_tex3d_size, max_cube_size, max_layers;
+    // PipeLevel::kFixed: max_fs_units is the texture units of the fixed-function path, at most kPipeFixedUnits
     uint32_t max_fs_units, max_vs_units, max_targets, max_attribs, max_varyings, max_cbuf_vec4s;
     uint32_t max_vs_insts, max_fs_insts, max_temps;
     uint32_t max_point_size, max_line_width; // f32 bits

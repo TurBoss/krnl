@@ -35,7 +35,8 @@ struct Cmd {
     void send(uint32_t key, GpuCmdOp op) { hdr(w, op, n), emit(kKeyFixed + key, w, n); }
 };
 
-void matrix(uint32_t which, const Mat4& m) { Cmd().u(which).f(m.m, 16).send(kFxMatrix + which, GpuCmdOp::kPipeSetMatrix); }
+FxKeys fx() { return FxKeys(fixed_units(ctx())); }
+void matrix(uint32_t which, const Mat4& m) { Cmd().u(which).f(m.m, 16).send(FxKeys::kMatrix + which, GpuCmdOp::kPipeSetMatrix); }
 
 float sat(float v) { return v > 0.0f ? (v < 1.0f ? v : 1.0f) : 0.0f; }
 uint32_t bit(uint32_t caps, uint32_t e) { return caps >> e & 1u; }
@@ -65,7 +66,7 @@ PipeEnvOp combine_op(GLenum e) {
 }
 
 uint32_t combine_src(GLenum e, uint32_t units) {
-    if (e >= GL_TEXTURE0 && e < GL_TEXTURE0 + kFfPipeUnits)
+    if (e >= GL_TEXTURE0 && e < GL_TEXTURE0 + fixed_units(ctx()))
         return units >> (e - GL_TEXTURE0) & 1u ? num(PipeEnvSrc::kTexture0) + (e - GL_TEXTURE0) : num(PipeEnvSrc::kTexture);
     return num(e == GL_CONSTANT ? PipeEnvSrc::kConstant : e == GL_PRIMARY_COLOR ? PipeEnvSrc::kPrimary
                : e == GL_PREVIOUS ? PipeEnvSrc::kPrevious : PipeEnvSrc::kTexture);
@@ -125,7 +126,7 @@ void tex_env(uint32_t u, uint32_t flags, const abi::PipeTexEnv& e, const float* 
     Cmd m;
     m.u(u).u(flags);
     for (uint32_t i = 0; i < sizeof(e) / 4 - 4; ++i) m.u(w[i]);
-    m.f(c, 4).send(kFxEnv + u, GpuCmdOp::kPipeSetTexEnv);
+    m.f(c, 4).send(fx().env + u, GpuCmdOp::kPipeSetTexEnv);
 }
 
 void unit_off(uint32_t u) {
@@ -159,7 +160,7 @@ void tex_gen(uint32_t u, const GlTexUnit* tu) {
         const auto g = static_cast<abi::PipeTexGen>(modes >> 8 * c & 0xffu);
         m.f(g == abi::PipeTexGen::kEyeLinear ? tu->gen_eye[c] : g == abi::PipeTexGen::kObjectLinear ? tu->gen_obj[c] : kZero, 4);
     }
-    m.send(kFxGen + u, GpuCmdOp::kPipeSetTexGen);
+    m.send(fx().gen + u, GpuCmdOp::kPipeSetTexGen);
 }
 
 // Material members, as kPipeMat* bits, of both faces that follow the colour
@@ -181,13 +182,13 @@ void lighting(const GlContext& g, uint32_t pvm) {
     m.u(flags).u(track | (g.lighting_en ? (pvm & ~track) * abi::kPipeMatVertex : 0u)).f(g.light_model_amb, 4);
     const GlMaterial* mats[2] = {&g.mat, &g.mat_back};
     for (const GlMaterial* k : mats) m.f(k->amb, 4).f(k->diff, 4).f(k->spec, 4).f(k->emis, 4).f(k->shininess);
-    m.send(kFxLighting, GpuCmdOp::kPipeSetLighting);
+    m.send(fx().lighting, GpuCmdOp::kPipeSetLighting);
     for (uint32_t i = 0; g.lighting_en && i < kMaxGlLights && i < abi::kPipeFixedLights; ++i) {
         const GlLight& l = g.lights[i];
         const float cut = l.spot_cutoff == 180.0f ? -1.0f : gpu::fmath::cos(l.spot_cutoff * (3.14159265358979f / 180.0f));
         Cmd c;
         c.u(i).u(l.enabled).f(l.amb, 4).f(l.diff, 4).f(l.spec, 4).f(l.eye_pos, 4).f(l.spot_dir, 3).f(l.spot_exp).f(cut).f(l.att, 3);
-        c.send(kFxLight + i, GpuCmdOp::kPipeSetLight);
+        c.send(fx().light + i, GpuCmdOp::kPipeSetLight);
     }
 }
 
@@ -197,7 +198,7 @@ void fragment(const GlContext& g, bool fog, bool coord, bool alpha) {
     Cmd m;
     m.u((coord ? abi::kPipeFragFogCoord : 0u) | (g.color_sum_en ? abi::kPipeFragColorSum : 0u)).u(num(mode)).f(g.fog_color, 3);
     m.f(g.fog_density).f(g.fog_start).f(g.fog_end).u(compare(alpha ? g.alpha_func : GL_ALWAYS)).f(g.alpha_ref);
-    m.send(kFxFragment, GpuCmdOp::kPipeSetFragment);
+    m.send(fx().fragment, GpuCmdOp::kPipeSetFragment);
 }
 
 #ifdef GL_STATE_VERIFY
@@ -224,12 +225,10 @@ constexpr uint32_t sg(uint32_t b) { return static_cast<uint32_t>(__builtin_ctz(b
 
 } // namespace
 
-uint32_t fixed_units(const GlContext& g) { return g.pipe_caps.max_fs_units < kFfPipeUnits ? g.pipe_caps.max_fs_units : kFfPipeUnits; }
-
 uint32_t fixed_inputs(const GlContext& g, uint32_t units, uint32_t pvm) {
     uint32_t in = 1u << abi::kFixedPosition;
     bool normal = g.lighting_en;
-    for (uint32_t u = 0; u < kFfPipeUnits; ++u) {
+    for (uint32_t u = 0; u < fixed_units(g); ++u) {
         if (!(units >> u & 1u)) continue;
         for (uint32_t c = 0; c < 4; ++c) {
             const abi::PipeTexGen m = gen_mode(g.tex_units[u], c);
@@ -246,7 +245,7 @@ uint32_t fixed_inputs(const GlContext& g, uint32_t units, uint32_t pvm) {
     return in;
 }
 
-void fixed_state(const GLenum (&bases)[kFfPipeUnits], uint32_t pvm) {
+void fixed_state(const GLenum* bases, uint32_t pvm) {
     GlContext& g = ctx();
     GlFixedSent& s = g.fixed_sent;
     const uint64_t* gen = g.sg_gen;
@@ -261,7 +260,7 @@ void fixed_state(const GLenum (&bases)[kFfPipeUnits], uint32_t pvm) {
     unless(valid && s.ff == now.ff && s.values == now.values && s.pvm == pvm, [&] {
         lighting(g, pvm);
         for (uint32_t i = 0; i < kMaxClipPlanes; ++i)
-            if (g.clip_plane_mask >> i & 1u) Cmd().u(i).f(g.clip_planes[i], 4).send(kFxClip + i, GpuCmdOp::kPipeSetClipPlane);
+            if (g.clip_plane_mask >> i & 1u) Cmd().u(i).f(g.clip_planes[i], 4).send(fx().clip + i, GpuCmdOp::kPipeSetClipPlane);
         uint32_t units = 0;
         for (uint32_t u = 0; u < fixed_units(g); ++u) units |= (bases[u] != GL_NONE) << u;
         for (uint32_t u = 0; u < fixed_units(g); ++u) {
@@ -277,7 +276,7 @@ void fixed_state(const GLenum (&bases)[kFfPipeUnits], uint32_t pvm) {
             tex_gen(u, &tu);
         }
         fragment(g, g.fog_en, g.fog_coord_src == GL_FOG_COORD, g.alpha_test);
-        Cmd().f(g.point_size_min).f(g.point_size_max).f(g.point_atten, 3).send(kFxPoint, GpuCmdOp::kPipeSetPoint);
+        Cmd().f(g.point_size_min).f(g.point_size_max).f(g.point_atten, 3).send(fx().point, GpuCmdOp::kPipeSetPoint);
     });
     s = now;
 }
@@ -365,7 +364,7 @@ void rect_state(const GLenum* bases, bool fragments) {
     Cmd l;
     l.u(0).u(0);
     for (uint32_t i = 0; i < 4 + 2 * sizeof(abi::PipeMaterial) / 4; ++i) l.u(0);
-    l.send(kFxLighting, GpuCmdOp::kPipeSetLighting);
+    l.send(fx().lighting, GpuCmdOp::kPipeSetLighting);
     uint32_t units = 0;
     for (uint32_t u = 0; bases && u < fixed_units(g); ++u) units |= (bases[u] != GL_NONE) << u;
     for (uint32_t u = 0; u < fixed_units(g); ++u) {
@@ -431,7 +430,7 @@ bool draw_image_tex(const uint32_t* texels, uint32_t w, uint32_t h, float x0, fl
 // glDrawPixels, glBitmap and glAccum images: colours as a texture while no unit is on, everything else as rectangles of
 // equal neighbours in a row, which texture, fog and test like any other primitive
 bool fixed_draw_image(PixDraw kind, const uint32_t* texels, uint32_t w, uint32_t h, float x0, float y0, float x1, float y1,
-                      const GLenum (&bases)[kFfPipeUnits]) {
+                      const GLenum* bases) {
     GlContext& g = ctx();
     const bool fragments = kind == PixDraw::kColor || kind == PixDraw::kBitmap;
     bool textured = false;
