@@ -177,12 +177,28 @@ Code that the interpreter has carried out often is translated: `Jit` (`jit.cc`) 
   the CPU ignores IF in POPF there, the interpreter also runs the code between CLI and STI or POPF. One client at a time.
 
 DOOM (DOS/4GW) runs with SVM, where DOS/4GW switches to protected mode by itself, and on VM86 as a DPMI client:
-`vrtl DOOM.EXE`. Second Reality runs with "No sound" chosen in its setup. There is no sound card.
+`vrtl DOOM.EXE`. Second Reality runs with "No sound" chosen in its setup: its Sound Blaster driver needs EMS.
 
 The files of `DOS/` (`DOS_DIR=`) at the top of the source tree, which git does not have, come into `/dos` of the test image.
 
 There are no file control blocks (functions 0Fh to 24h), long names, extended memory manager or access to disks by
 INT 13h. A function that is missing is reported.
+
+## Sound
+
+With `--sound auto`, the default, a guest has a sound card if the host has one ([sound.md](sound.md)); `none` leaves it out.
+
+- **DOS programs** have a Sound Blaster 16 (`sb16.cc`, `BLASTER=A220 I5 D1 H5 T6`) with DSP 4.05: 8 and 16 bits, mono and
+  stereo, by single and auto-init DMA of the two 8237A (`dma.cc`), and direct output. The program's thread moves the
+  samples by the clock, and 0.5 % faster or slower when the host's card drifts away from it. ADPCM takes its time but is
+  silent, as is recording; MIDI and the volume of the FM part in the mixer are missing.
+- **FM** (`opl.cc`): writes to the OPL3 at 388h and 220h go to `/dev/snd/opl3` of the host with their times. `vrtl` has the
+  timers and the status only: the sound comes from a real chip or from the synthesizer of `snd-srv`.
+- **Kernels** have a VirtIO sound card (`virtio_snd.cc`) with 4 output streams, each a stream of the host. A buffer returns
+  to the guest when the host has played it.
+
+`scripts/test-snd.py dos guest` measures the tones of `tests/vrtl/sndtest.asm` and of two programs of a krnl guest in what the
+host's card plays.
 
 ## Network
 

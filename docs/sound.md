@@ -50,4 +50,5 @@ card 0. Without a card, a real OPL2 is used, too.
 ## Tests
 
 `tests/host/snd-test/build.sh` tests conversion, mixing and the synthesizer on the host. `scripts/test-snd.py` plays
-several programs at a time on HDA, AC'97, USB and VirtIO cards of QEMU and measures their tones in what the card has played.
+several programs at a time on HDA, AC'97, USB, Sound Blaster 16 and VirtIO cards of QEMU and measures their tones in what
+the card has played.

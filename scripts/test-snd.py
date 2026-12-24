@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """Programs that play at the same time: what the sound card plays has all their tones, mixed only without a free hardware stream.
 
-Needs make INTERACTIVE=1, the ext2_* programs of test-users.py and those in PROGRAMS below. usage: test-snd.py [hda|ac97|usb|virtio]...
+Needs make INTERACTIVE=1, the ext2_* programs of test-users.py and those in PROGRAMS below. usage: test-snd.py [hda|ac97|usb|sb16|virtio|dos|guest]...
 """
 import array
 import importlib
 import math
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -17,13 +19,15 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 users = importlib.import_module("test-users")
-PROGRAMS = ["aplay", "sleep"]
+PROGRAMS = ["aplay", "sleep", "vrtl"]
 CARDS = {"hda": (["-device", "intel-hda", "-device", "hda-output,audiodev=a"], 1), "ac97": (["-device", "AC97,audiodev=a"], 1),
          "usb": (["-device", "qemu-xhci", "-device", "usb-audio,audiodev=a"], 1),
+         "sb16": (["-device", "sb16,audiodev=a"], 0),  # not at 48 kHz: all is mixed
          "virtio": (["-device", "virtio-sound-pci,audiodev=a,streams=4"], 2)}  # half of the streams record
 # name: rate, channels, frequency, seconds
 TONES = {"low": (48000, 2, 500, 4), "mid": (48000, 2, 1300, 4), "odd": (22050, 1, 2900, 3)}
 LOUD = 0.2
+DOS_TONES = {694: 1.86, 1378: 0.6, 440: 1.0}  # of tests/vrtl/sndtest.asm: Hz (the first by a time constant), seconds
 
 
 def make_tone(path, rate, channels, hz, seconds):
@@ -59,6 +63,18 @@ def status(g):
     return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", out)}, out
 
 
+def wait_for_card(g, start=False):
+    g.ready()
+    if start:
+        g.run("echo start snd-srv > /proc/svc")  # started at boot for PCI cards only
+    for _ in range(10):  # the drivers start in the background
+        try:
+            if "pcmC0D0p" in g.run("sleep 1; ls /dev/snd")[0]:
+                break
+        except RuntimeError:
+            pass
+
+
 def test(card):
     args, streams = CARDS[card]
     with tempfile.TemporaryDirectory(dir="build") as work:
@@ -77,20 +93,12 @@ def test(card):
                 report.append(f"FAIL {card}: {what}")
 
         try:
-            g.ready()
-            if card == "usb":
-                g.run("echo start snd-srv > /proc/svc")  # started at boot for PCI cards only
-            for _ in range(10):  # the drivers start in the background
-                try:
-                    if "pcmC0D0p" in g.run("sleep 1; ls /dev/snd")[0]:
-                        break
-                except RuntimeError:
-                    pass
+            wait_for_card(g, card in ("usb", "sb16"))
             g.run("echo -n 'vol 100' > /dev/snd/controlC0")
             g.run("aplay /snd/low.wav > /tmp/1 &")
             time.sleep(1.5)
             one, text = status(g)
-            expect(one.get("direct") == 1 and one.get("mixed") == 0, f"one program plays directly: {text.strip()}")
+            expect(one.get("direct") == (streams > 0) and one.get("mixed") == (streams == 0), f"one program plays directly: {text.strip()}")
             time.sleep(4)
             g.run("aplay /snd/mid.wav > /tmp/1 & aplay /snd/low.wav > /tmp/2 & aplay /snd/odd.wav > /tmp/3 &")
             time.sleep(1.5)
@@ -119,11 +127,94 @@ def test(card):
         return report, g.failed
 
 
+def test_dos(_name):
+    """The Sound Blaster that vrtl has for DOS programs"""
+    with tempfile.TemporaryDirectory(dir="build") as work:
+        work = Path(work)
+        (work / "root/dos").mkdir(parents=True)
+        subprocess.run(["nasm", "-f", "bin", "-o", work / "root/dos/SNDTEST.COM", "tests/vrtl/sndtest.asm"], check=True)
+        record = work / "out.wav"
+        g = users.Guest(users.make_disk(work, {}), users.free_port(), [],
+                        ["-m", "512M", "-audiodev", f"wav,id=a,path={record},out.frequency=48000,out.channels=2,out.format=s16", *CARDS["hda"][0]])
+        report = []
+        try:
+            wait_for_card(g)
+            g.run("echo -n 'vol 100' > /dev/snd/controlC0")
+            out, step = g.run("cd /dos && vrtl SNDTEST.COM", 30)
+            g.passed, g.failed = g.passed + (step == 0), g.failed + (step != 0)
+            if step:
+                report.append(f"FAIL dos: step {step}: {out.strip()[-300:]}")
+            time.sleep(0.5)
+            counted, text = status(g)
+            if counted.get("underruns") != 0:
+                g.failed += 1
+                report.append(f"FAIL dos: {text.strip()}")
+        finally:
+            g.vm.terminate()
+            g.vm.wait()
+        for hz, seconds in DOS_TONES.items():
+            levels = loudest(record, hz)
+            most = max(levels, default=0)
+            heard = sum(v > most * 0.85 for v in levels) / 10
+            ok = most > 0.1 and abs(heard - seconds) <= 0.25
+            g.passed, g.failed = g.passed + ok, g.failed + (not ok)
+            report.append(f"{'dos:' if ok else 'FAIL dos:'} {hz} Hz heard {heard} s of {seconds} at {most:.2f}")
+        report.append(f"test-snd dos: {g.passed} passed, {g.failed} failed")
+        return report, g.failed
+
+
+def test_guest(_name):
+    """krnl in vrtl with a VirtIO sound card: two programs of the guest, on a card with one stream"""
+    with tempfile.TemporaryDirectory(dir="build") as work:
+        work = Path(work)
+        (work / "root/bin").mkdir(parents=True)
+        for name in ("low", "mid"):
+            make_tone(work / f"root/{name}.wav", *TONES[name])
+        for name in ("aplay", "sleep"):
+            shutil.copy(f"build/x86_64/user/ext2_{name}.elf", work / "root/bin" / name)
+        guest = work / "guest.img"
+        subprocess.run([users.tool("mke2fs"), "-q", "-t", "ext4", "-F", "-E", "root_owner=0:0", "-d", work / "root", guest, "16M"], check=True)
+        host = work / "host"
+        (host / "root").mkdir(parents=True)
+        shutil.copy(guest, host / "root/guest.img")
+        shutil.copy("build/x86_64-efi/krnl.bzImage", host / "root/krnl")
+        record = work / "out.wav"
+        g = users.Guest(users.make_disk(host, {}, "80M"), users.free_port(), [],
+                        ["-m", "512M", "-audiodev", f"wav,id=a,path={record},out.frequency=48000,out.channels=2,out.format=s16", *CARDS["hda"][0]])
+        report = []
+        try:
+            wait_for_card(g)
+            g.run("echo -n 'vol 100' > /dev/snd/controlC0")
+            g.console.send(b"vrtl -m 128 --smp 2 --kernel /krnl --disk /guest.img,ro --append 'root=/dev/blk0'\r")
+            prompt = b"\r$ \x1b[K"
+            g.console.receive(40, prompt)
+            time.sleep(1)
+            g.console.send(b"sh -c 'cd /; cat /dev/snd/controlC0; /bin/aplay low.wav & /bin/aplay mid.wav; /bin/sleep 1; echo ended'\r")
+            out = g.console.receive(20, b"\nended")
+            g.console.send(b"\x01x")
+            g.console.receive()
+            counted, text = status(g)
+            report.append(f"guest's host: {text.strip()}")
+            report.append("guest: " + " ".join(re.findall(r"card=0.*", out.decode(errors="replace")))[:200])
+        finally:
+            g.vm.terminate()
+            g.vm.wait()
+        for name in ("low", "mid"):
+            heard, gaps = seconds_of(loudest(record, TONES[name][2]))
+            ok = abs(heard - TONES[name][3]) <= 0.5
+            g.passed, g.failed = g.passed + ok, g.failed + (not ok)
+            report.append(f"{'guest:' if ok else 'FAIL guest:'} {name} heard {heard} s of {TONES[name][3]}, {gaps} tenths without it")
+            if not ok:
+                report.append("guest: in tenths of its level: " + " ".join(f"{v / LOUD * 10:.0f}" for v in loudest(record, TONES[name][2])))
+        report.append(f"test-snd guest: {g.passed} passed, {g.failed} failed")
+        return report, g.failed
+
+
 def main():
     users.TOOLS += PROGRAMS
-    cards = sys.argv[1:] or list(CARDS)
+    cards = sys.argv[1:] or [*CARDS, "dos", "guest"]
     with ThreadPoolExecutor(len(cards)) as pool:
-        results = list(pool.map(test, cards))
+        results = list(pool.map(lambda card: {"dos": test_dos, "guest": test_guest}.get(card, test)(card), cards))
     for report, _ in results:
         print("\n".join(report))
     return any(failed for _, failed in results)

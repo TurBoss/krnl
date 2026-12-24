@@ -1,0 +1,150 @@
+// vrtl: the VirtIO sound card. Each of its streams is one of the host
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "virtio_snd.h"
+
+namespace vrtl {
+
+using namespace hw;
+
+VirtioSound::VirtioSound(Vm& vm) : VirtioDevice(vm, {kVirtioPciVendor, kVirtioPciModern + kVirtioIdSound, kVirtioIdSound, 0x04, 0x01, 1}, 0, kVirtioSoundQueues) {
+    usr::ring_init(_ring);
+}
+
+// running() is false: the thread takes nothing more.
+void VirtioSound::reset() {
+    Guard guard(_mutex);
+    for (Stream& s : _streams) s.buffers.clear(), s.started = false;
+}
+
+bool VirtioSound::take(uint32_t i, Chain& chain) {
+    Guard guard(queue(i).mutex);
+    return running() && queue(i).pop(_vm, chain);
+}
+
+void VirtioSound::give(uint32_t i, const Chain& chain, size_t written) {
+    Guard guard(queue(i).mutex);
+    queue(i).push(_vm, chain, written);
+    interrupt(i);
+}
+
+void VirtioSound::work() {
+    constexpr uint64_t kStepNs = 5'000'000;
+    for (;;) {
+        const uint32_t seen = _work.count();
+        bool busy = false;
+        {
+            Guard guard(_mutex);
+            for (Chain chain; take(kVirtioSoundControl, chain);) {
+                size_t written = sizeof(uint32_t);
+                const uint32_t code = request(chain, chain, written);
+                (void)chain.put(0, code);
+                give(kVirtioSoundControl, chain, written);
+            }
+            for (auto chain = std::make_unique<Chain>(); take(kVirtioSoundTx, *chain); chain = std::make_unique<Chain>()) queue_samples(std::move(chain));
+            for (Stream& s : _streams) {
+                if (!running() && s.out) s.out.close(_ring);
+                if (s.started) play(s), busy = true;
+            }
+            for (const uint32_t i : {uint32_t{kVirtioSoundControl}, uint32_t{kVirtioSoundTx}}) {
+                Guard queue_guard(queue(i).mutex);
+                if (running() && queue(i).ask(_vm, true)) _work.signal();
+            }
+        }
+        _work.wait(seen, busy ? kStepNs : kNever);
+    }
+}
+
+// --- Requests ---
+
+uint32_t VirtioSound::request(const Chain& chain, Chain& answer, size_t& written) {
+    uint32_t code = 0;
+    if (!chain.get(0, code)) return kVirtioSoundBadMessage;
+    if (code == kVirtioSoundPcmInfo) {
+        VirtioSoundQuery q{};
+        if (!chain.get(0, q) || q.first > kStreams || q.count > kStreams - q.first || q.size < sizeof(VirtioSoundPcmInfo)) return kVirtioSoundBadMessage;
+        VirtioSoundPcmInfo info{};
+        info.formats = 1ull << kVirtioSoundU8 | 1ull << kVirtioSoundS16 | 1ull << kVirtioSoundS24Packed | 1ull << kVirtioSoundS32;
+        for (uint32_t i = 0; i < sizeof(kVirtioSoundRates) / sizeof(kVirtioSoundRates[0]); ++i)
+            if (kVirtioSoundRates[i] >= abi::kPcmMinRate && kVirtioSoundRates[i] <= abi::kPcmMaxRate) info.rates |= 1ull << i;
+        info.direction = kVirtioSoundOutput, info.min_channels = 1, info.max_channels = 2;
+        for (uint32_t i = 0; i < q.count; ++i, written += q.size)
+            if (!answer.put(sizeof(code) + size_t{i} * q.size, info)) return kVirtioSoundBadMessage;
+        return kVirtioSoundOk;
+    }
+    if (code < kVirtioSoundPcmSetParams || code > kVirtioSoundPcmStop) return kVirtioSoundUnsupported;
+    VirtioSoundPcmRequest r{};
+    if (!chain.get(0, r) || r.stream >= kStreams) return kVirtioSoundBadMessage;
+    Stream& s = _streams[r.stream];
+    switch (code) {
+    case kVirtioSoundPcmSetParams: {
+        VirtioSoundPcmParams p{};
+        return chain.get(0, p) ? set_params(p, s) : uint32_t{kVirtioSoundBadMessage};
+    }
+    case kVirtioSoundPcmPrepare:
+        if (!s.params.rate) return kVirtioSoundBadMessage;
+        if (!s.out && s.out.open(_ring, kSoundPath, s.params) < 0) return kVirtioSoundIoError;
+        return kVirtioSoundOk;
+    case kVirtioSoundPcmStart: return s.out ? s.started = true, kVirtioSoundOk : kVirtioSoundBadMessage;
+    case kVirtioSoundPcmStop: return s.started = false, kVirtioSoundOk;
+    default: return release(s), kVirtioSoundOk;
+    }
+}
+
+uint32_t VirtioSound::set_params(const VirtioSoundPcmParams& p, Stream& s) {
+    constexpr uint32_t kRates = sizeof(kVirtioSoundRates) / sizeof(kVirtioSoundRates[0]);
+    const uint32_t bits = p.format == kVirtioSoundU8 ? 8 : p.format == kVirtioSoundS16 ? 16 : p.format == kVirtioSoundS24Packed ? 24 : p.format == kVirtioSoundS32 ? 32 : 0;
+    if (!bits || p.rate >= kRates || kVirtioSoundRates[p.rate] < abi::kPcmMinRate || kVirtioSoundRates[p.rate] > abi::kPcmMaxRate || !p.channels || p.channels > 2u || p.features) return kVirtioSoundUnsupported;
+    if (s.started) return kVirtioSoundBadMessage;
+    release(s);
+    s.params = {kVirtioSoundRates[p.rate], p.channels, static_cast<uint16_t>(bits)};
+    return kVirtioSoundOk;
+}
+
+void VirtioSound::release(Stream& s) {
+    for (const Buffer& b : s.buffers) finish(b, kVirtioSoundOk, 0);
+    s.buffers.clear();
+    s.out.close(_ring);
+    s.written = 0, s.started = false;
+}
+
+// --- Samples ---
+
+void VirtioSound::finish(const Buffer& b, uint32_t status, uint32_t latency) {
+    const VirtioSoundPcmStatus st{status, latency};
+    (void)b.chain->put(0, st);
+    give(kVirtioSoundTx, *b.chain, sizeof(st));
+}
+
+void VirtioSound::queue_samples(std::unique_ptr<Chain> chain) {
+    uint32_t number = 0;
+    const bool ok = chain->get(0, number) && number < kStreams && _streams[number].out;
+    Buffer b{std::move(chain)};
+    if (ok) _streams[number].buffers.push_back(std::move(b));
+    else finish(b, kVirtioSoundBadMessage, 0);
+}
+
+void VirtioSound::play(Stream& s) {
+    constexpr size_t kHeader = sizeof(uint32_t);
+    for (Buffer& b : s.buffers) {
+        const size_t bytes = b.chain->readable() - kHeader;
+        while (b.copied < bytes) {
+            const size_t left = bytes - b.copied;
+            uint32_t n = left < s.out.bytes() ? static_cast<uint32_t>(left) : s.out.bytes();
+            uint8_t* const to = s.out.room(n);
+            if (!n) break;
+            b.chain->read(kHeader + b.copied, to, n);
+            if (!s.out.commit(_ring, n)) break;
+            b.copied += n, s.written += n;
+        }
+        if (b.copied < bytes) break;
+        if (!b.end) b.end = s.written;
+    }
+    const uint32_t queued = s.out.queued();
+    size_t played = 0;
+    for (; played < s.buffers.size() && s.buffers[played].end && s.buffers[played].end + queued <= s.written; ++played) finish(s.buffers[played], kVirtioSoundOk, 0);
+    s.buffers.erase(s.buffers.begin(), s.buffers.begin() + static_cast<ptrdiff_t>(played));
+}
+
+} // namespace vrtl

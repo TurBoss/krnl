@@ -30,9 +30,12 @@ void Event::signal(uint32_t threads) {
     if (__atomic_load_n(&_waiting, __ATOMIC_SEQ_CST)) futex_wake(_count, threads);
 }
 
-void Event::wait(uint32_t seen) {
+void Event::wait(uint32_t seen, uint64_t ns) {
     __atomic_add_fetch(&_waiting, 1u, __ATOMIC_SEQ_CST);
-    while (count() == seen) futex_wait(_count, seen);
+    while (count() == seen) {
+        futex_wait(_count, seen, ns);
+        if (ns != kNever) break;
+    }
     __atomic_sub_fetch(&_waiting, 1u, __ATOMIC_SEQ_CST);
 }
 

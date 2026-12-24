@@ -10,7 +10,6 @@
 
 namespace vrtl {
 
-
 // --net, --mac and --publish
 struct NetSpec {
     const char *kind = nullptr, *mac = nullptr; // none without a kind

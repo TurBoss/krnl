@@ -45,6 +45,8 @@ void Machine::translate(bool on) {
     for (Cpu* c : _cpus) c->interpreter().translate(on && cpus() == 1);
 }
 
+void Machine::add_sound() { _sound = std::make_unique<Sb16>(_vm, _dma); }
+
 // --- Interrupts ---
 
 void Machine::set_irq(uint32_t irq, bool on) {
@@ -57,6 +59,7 @@ void Machine::update_lines() {
     set_irq(kIrqKbd, _ps2.irq());
     set_irq(kIrqUart, _uart.irq());
     set_irq(kIrqAux, _ps2.aux_irq());
+    if (_sound) set_irq(_sound->irq_line(), _sound->irq());
     uint32_t pci = 0;
     for (size_t i = 0; i < _pci.size(); ++i) pci |= static_cast<uint32_t>(_pci[i].irq()) << _pci[i].irq_line();
     for (uint32_t lines = _pci.level_irqs(); lines; lines &= lines - 1u) {
@@ -84,8 +87,10 @@ bool Machine::tick(uint64_t now, uint64_t& due) {
         set_irq(kIrqTimer, false);
         set_irq(kIrqTimer, true);
     }
+    if (_sound) _sound->run(now);
     if (!_apic) update_lines(); // keys come without a port being used
     due = _pit.next_irq();
+    if (_sound && _sound->due() < due) due = _sound->due();
     return _pic_pending = _pics.pending();
 }
 
@@ -230,6 +235,14 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
     }
     if (Vga::has(port)) {
         _vga.io(port, in, v, now_ns());
+        return true;
+    }
+    if (_sound && Sb16::has(port)) {
+        _sound->io(port, in, v, now_ns());
+        return true;
+    }
+    if (Dma::has(port)) {
+        _dma.io(port, in, v);
         return true;
     }
     if (port == kPort92) {

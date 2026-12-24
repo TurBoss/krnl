@@ -32,7 +32,7 @@ def free_port():
         return s.getsockname()[1]
 
 
-def make_disk(work, passwords):
+def make_disk(work, passwords, size="32M"):
     root = work / "root"
     for name in ("bin", "etc", "var/tmp", "home/ann", "home/bob", "project"):
         (root / name).mkdir(parents=True)
@@ -48,7 +48,7 @@ def make_disk(work, passwords):
         (root / name).write_text(text)
         (root / name).chmod(mode)
     disk = work / "disk.img"
-    subprocess.run([tool("mke2fs"), "-q", "-t", "ext4", "-F", "-E", "root_owner=0:0", "-d", root, disk, "32M"], check=True)
+    subprocess.run([tool("mke2fs"), "-q", "-t", "ext4", "-F", "-E", "root_owner=0:0", "-d", root, disk, size], check=True)
     owners = {"/home/ann": (1000, 100, 0o040755), "/home/ann/private": (1000, 100, 0), "/home/ann/public": (1000, 100, 0),
               "/home/bob": (1001, 100, 0o040700), "/project": (0, 500, 0o042770), "/project/plan": (70000, 500, 0), "/var/tmp": (0, 0, 0o041777)}
     commands = []

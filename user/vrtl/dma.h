@@ -1,0 +1,42 @@
+// vrtl: the two 8237A DMA controllers with the page registers
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "hw/i8237.h"
+#include "vm.h"
+
+namespace vrtl {
+
+class Dma {
+public:
+    explicit Dma(Vm& vm) : _vm(vm) {}
+    static bool has(uint16_t port);
+    void io(uint16_t port, bool in, uint8_t& v);
+
+    // A device moves up to `units` bytes, or words on channels 5-7, from or to memory. Returns how many: fewer at the end of
+    // the transfer, and none while the channel is masked or goes the other way.
+    uint32_t read(uint32_t channel, void* to, uint32_t units) { return move(channel, static_cast<uint8_t*>(to), units, hw::kDmaModeRead); }
+    uint32_t fill(uint32_t channel, uint8_t with, uint32_t units) { return move(channel, &with, units, hw::kDmaModeWrite); }
+
+private:
+    struct Channel {
+        uint16_t base = 0, address = 0, base_count = 0, count = 0;
+        uint8_t mode = 0;
+        bool masked = true;
+    };
+    struct Controller {
+        bool high = false; // the next byte of an address or a count
+        uint8_t ended = 0;
+    };
+    uint32_t move(uint32_t channel, uint8_t* bytes, uint32_t units, uint8_t direction);
+    static void set_half(uint16_t& v, bool high, uint8_t b) { v = static_cast<uint16_t>(high ? (v & 0xFFu) | b << 8 : (v & 0xFF00u) | b); }
+
+    Vm& _vm;
+    Channel _channels[hw::kDmaChannels];
+    Controller _controllers[2];
+    uint8_t _pages[hw::kDmaPagePorts] = {};
+};
+
+} // namespace vrtl

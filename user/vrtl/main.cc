@@ -9,6 +9,7 @@
 #include "options.h"
 #include "virtio_9p.h"
 #include "virtio_fs.h"
+#include "virtio_snd.h"
 #include "virtio_vsock.h"
 #include "window.h"
 
@@ -29,6 +30,7 @@ int usage(FILE* to) {
           "Ctrl-A x ends it.\n"
           "  -m, --memory MIB\n"
           "      --no-jit                    interpret what the CPU cannot run, do not translate it\n"
+          "      --sound auto|none           auto has a sound card if the host has one\n"
           "  -h, --help\n"
           "Kernels:\n"
           "  -k, --kernel FILE\n"
@@ -53,6 +55,7 @@ constexpr option kOptions[] = {
     {"kernel", required_argument, nullptr, 'k'}, {"append", required_argument, nullptr, 'a'}, {"initrd", required_argument, nullptr, 'i'}, {"smp", required_argument, nullptr, 0},
     {"disk", required_argument, nullptr, 'd'},   {"share", required_argument, nullptr, 0},   {"9p", required_argument, nullptr, 0},     {"net", required_argument, nullptr, 0},
     {"mac", required_argument, nullptr, 0},      {"publish", required_argument, nullptr, 'p'}, {"vsock", required_argument, nullptr, 0},  {"screen", required_argument, nullptr, 0},
+    {"sound", required_argument, nullptr, 0},
     {nullptr, 0, nullptr, 0},
 };
 
@@ -66,7 +69,7 @@ extern "C" int main(int argc, char** argv) {
     bool vsock = false;
     std::vector<ShareSpec> shares, shares_9p;
     std::vector<const char*> disks;
-    bool window = true, window_text = false, jit = true;
+    bool window = true, window_text = false, jit = true, sound = true;
     unsigned long mib = 128, cpus = 1;
     constexpr unsigned long kMinMib = 2;
     const char *name = nullptr, *value = nullptr;
@@ -85,6 +88,7 @@ extern "C" int main(int argc, char** argv) {
             if (p.guest) vsock_ports.push_back(p);
         }
         else if (is("screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w';
+        else if (is("sound") && (!strcmp(value, "auto") || !strcmp(value, "none"))) sound = value[0] == 'a';
         else if ((is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) || (is("smp") && parse_number(name, value, 1, kMaxCpus, cpus))) continue;
         else return bad_option(name, value), 2;
     }
@@ -102,6 +106,7 @@ extern "C" int main(int argc, char** argv) {
         Window screen(vm.ring(), argv[optind], window_text);
         Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
         machine.translate(jit);
+        if (sound && Sb16::available()) machine.add_sound();
         console.open();
         if (!dos.start(machine, argv[optind], argc - optind - 1, argv + optind + 1)) return 1;
         const Machine::Stop stop = machine.run();
@@ -122,6 +127,7 @@ extern "C" int main(int argc, char** argv) {
         if (!devices.add(Virtio9p::open(vm, s))) return 1;
     if (!devices.add_net(vm, net, static_cast<uint32_t>(cpus))) return 1;
     if (!devices.add_common(vm)) return 1;
+    if (sound && SoundOut::available() && !devices.add(new VirtioSound(vm))) return 1;
     if (vsock) {
         VirtioVsock* device = new VirtioVsock(vm);
         if (!devices.add(device)) return 1;

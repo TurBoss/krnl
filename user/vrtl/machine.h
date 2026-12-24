@@ -7,6 +7,7 @@
 #include "clock.h"
 #include "console.h"
 #include "cpu.h"
+#include "dma.h"
 #include "ioapic.h"
 #include "kvm_clock.h"
 #include "pci.h"
@@ -14,11 +15,14 @@
 #include "pit.h"
 #include "ps2.h"
 #include "rtc.h"
+#include "sb16.h"
 #include "screen.h"
 #include "sync.h"
 #include "uart.h"
 #include "vga.h"
 #include "vm.h"
+
+#include <memory>
 
 namespace vrtl {
 
@@ -58,6 +62,8 @@ public:
     ~Machine();
     bool set_cpus(uint32_t n); // with local APICs and ACPI, for a kernel; prints why not
     void translate(bool on);
+    void add_sound(); // a Sound Blaster, for a DOS program
+    bool has_sound() const { return _sound != nullptr; }
 
     // Runs the guest until it stops; the registers of the first CPU have been set.
     Stop run();
@@ -123,6 +129,8 @@ private:
     Uart _uart{_console};
     Ps2 _ps2;
     Rtc _rtc;
+    Dma _dma{_vm};
+    std::unique_ptr<Sb16> _sound;
     Vga _vga;
     Waker _waker; // of the thread of the console
     Vga::View _view = Vga::View::kRam; // at Vga::kWindow

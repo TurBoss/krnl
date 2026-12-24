@@ -85,6 +85,7 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     // Its environment: the strings, then its own path
     static constexpr char kFirst[] = "PATH=C:\\\0COMSPEC=C:\\COMMAND.COM\0PROMPT=$P$G\0";
     std::string strings(kFirst, _psp ? 0 : sizeof(kFirst) - 1u);
+    if (!_psp && _machine->has_sound()) strings += Sb16::kBlaster, strings += '\0';
     if (_psp)
         for (uint32_t at = linear(environment ? environment : _vm.get<uint16_t>(linear(_psp, kPspEnv)), 0); _vm.get<char>(at);) {
             const std::string s = text(at);
