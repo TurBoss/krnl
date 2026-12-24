@@ -593,11 +593,13 @@ struct Checker {
         for (const BtrfsKey& k : keys) {
             if (!fs.read_item(fs.csum_root, k, want)) return false;
             const uint64_t len = want.size() / cs * fs.sectorsize;
-            const uint16_t copies = fs.copies_of(k.offset);
-            for (uint64_t at = 0; at < len; at += kPart) {
-                const auto n = static_cast<size_t>(len - at < kPart ? len - at : kPart);
+            for (uint64_t at = 0, n = 0; at < len; at += n) {
+                const ChunkEntry* const c = fs.find_chunk(k.offset + at); // Linux has items that go from one into the next
+                const uint16_t copies = fs.copies_of(k.offset + at);
+                n = len - at < kPart ? len - at : kPart;
+                if (c && n > c->logical + c->length - (k.offset + at)) n = c->logical + c->length - (k.offset + at);
                 for (uint16_t i = 0; i < copies; ++i) {
-                    const bool read = fs.read_copy(k.offset + at, i, data.data(), n);
+                    const bool read = fs.read_copy(k.offset + at, i, data.data(), static_cast<size_t>(n));
                     for (size_t off = 0; off < n; off += fs.sectorsize) {
                         uint8_t sum[kCsumSize];
                         compute_csum(fs.csum_type, data.data() + off, fs.sectorsize, sum);
