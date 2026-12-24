@@ -137,8 +137,8 @@ else ifeq ($(ARCH),ppc64)
                  -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on
   endif
   ARCHFLAGS       := -mcpu=$(PPC64_CPU) -mabi=elfv2 -msoft-float -mbig-endian
-  USER_AFLAGS     := -mcpu=$(PPC64_CPU) -mabi=elfv2 -mno-altivec -mbig-endian
-  USER_PIE_AFLAGS := -mcpu=$(PPC64_CPU) -mabi=elfv2 -mno-altivec -mbig-endian
+  USER_AFLAGS     := -mcpu=$(PPC64_CPU) -mlong-double-64 -mabi=elfv2 -mno-altivec -mbig-endian
+  USER_PIE_AFLAGS := -mcpu=$(PPC64_CPU) -mlong-double-64 -mabi=elfv2 -mno-altivec -mbig-endian
   USER_LD     := user/user64.ld
   RIVR_TARGET := ppc64-krnl
   QEMU        := qemu-system-ppc64
@@ -147,8 +147,8 @@ else ifeq ($(ARCH),ppc64le)
   TRIPLE      := powerpc64le-unknown-none-elf
   USER_TRIPLE := powerpc64le-unknown-none-elf
   ARCHFLAGS       := -mcpu=power8 -mabi=elfv2 -msoft-float -mlittle-endian
-  USER_AFLAGS     := -mcpu=power8 -mabi=elfv2 -mno-altivec -mlittle-endian
-  USER_PIE_AFLAGS := -mcpu=power8 -mabi=elfv2 -mno-altivec -mlittle-endian
+  USER_AFLAGS     := -mcpu=power8 -mlong-double-64 -mabi=elfv2 -mno-altivec -mlittle-endian
+  USER_PIE_AFLAGS := -mcpu=power8 -mlong-double-64 -mabi=elfv2 -mno-altivec -mlittle-endian
   USER_LD     := user/user64.ld
   RIVR_TARGET := ppc64le-krnl
   QEMU        := qemu-system-ppc64
@@ -162,8 +162,8 @@ else ifeq ($(ARCH),ppc)
   TRIPLE      := powerpc-unknown-none-elf
   USER_TRIPLE := powerpc-unknown-none-elf
   ARCHFLAGS       := -mcpu=603 -msoft-float -mbig-endian
-  USER_AFLAGS     := -mcpu=603 -mno-altivec -mbig-endian
-  USER_PIE_AFLAGS := -mcpu=603 -mno-altivec -mbig-endian
+  USER_AFLAGS     := -mcpu=603 -mlong-double-64 -mno-altivec -mbig-endian
+  USER_PIE_AFLAGS := -mcpu=603 -msecure-plt -mlong-double-64 -mno-altivec -mbig-endian
   USER_LD     := user/user32.ld
   RIVR_TARGET := ppc-krnl
   QEMU        := qemu-system-ppc
