@@ -38,6 +38,7 @@ struct Card : Nv04_2d<Card> {
     uint32_t get = 0, put = 0, pend_subc = 0, pend_mthd = 0, pend_left = 0, push_lo = 0, push_hi = 0;
     uint32_t sub_inst[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
     uint64_t kicks = 0, words = 0, prom_reads = 0, script_marks = 0;
+    std::vector<uint32_t> ctxprog; // the NV4x PGRAPH context program as uploaded
     uint64_t timer = 0;
 
     bool nv40() const { return chipset >= 0x40; }
@@ -98,6 +99,8 @@ struct Card : Nv04_2d<Card> {
         if (off == C::kUser + C::kUserPut) return kick(v);
         if (off == C::kPcrtcStart && (v & 31)) fail("start address %x", v);
         if (off == kScriptMark) ++script_marks;
+        if (off == C::kGrCpIndex) ctxprog.clear();
+        if (off == C::kGrCpData) ctxprog.push_back(v);
         reg[off / 4] = v;
     }
     static constexpr uint32_t kScriptMark = 0x00680c00; // a register the TMDS script of the test VBIOS writes

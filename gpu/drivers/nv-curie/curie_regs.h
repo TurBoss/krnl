@@ -53,16 +53,27 @@ constexpr uint32_t kGrLimitViolPix = 0x400610, kGrBetaAnd = 0x400608, kGrPattern
 constexpr uint32_t kGrTile = 0x400900, kGrTile1 = 0x406900, kGrTileNv47 = 0x400d00; // copies of the PFB regions
 constexpr uint32_t kGrRdiIndex = 0x400750, kGrRdiData = 0x400754;
 
+// PGRAPH context (nouveau gr/regs.h): NV4x context program and its transfers, NV3x context table and transfers
+constexpr uint32_t kGrCpStat = 0x400300, kGrCpXfer = 0x400304, kGrCpIp = 0x400308, kGrCpFlags = 0x400310;
+constexpr uint32_t kGrCpIndex = 0x400324, kGrCpData = 0x400328, kGrCtxCur = 0x40032c, kGrCtxNext = 0x400330;
+constexpr uint32_t kGrCpXferCtx = 1, kGrCpFlagLoad = 0x40, kGrCtxLoaded = 0x01000000;
+constexpr uint32_t kGrCtxTable = 0x400780, kGrCtxPointer = 0x400784, kGrCtxXfer = 0x400788, kGrCtxXferLoad = 1;
+constexpr uint32_t kFifoGrCtx = 0x0032e0; // CACHE1 GRCTX_INST of NV4x: the context PGRAPH has to hold
+// Instance memory of the context: the NV3x table of 32 channels, the image (NV40 174324 bytes at most)
+constexpr uint32_t kGrCtxTableInst = 0x1f000, kGrCtxInst = 0x20000;
+
 // Instance memory: the top of video memory is kept for it, enough for both layouts of the window
 constexpr uint32_t kRaminTop = 1u << 20;
 
 // Objects: handle kHandle + index; NV40 objects are 32 bytes, NV30 ones 16 (xf86-video-nv)
-enum Obj : uint32_t { kObjSurf2d, kObjRop, kObjPattern, kObjClip, kObjBlit, kObjGdi, kObjCount, kObjVram = kObjCount, kObjPush, kObjAll };
+// 3D: the engine object, DMA objects of video memory and of the semaphores; the 2D ones need none
+enum Obj : uint32_t { kObjSurf2d, kObjRop, kObjPattern, kObjClip, kObjBlit, kObjGdi, kObjCount, kObjVram = kObjCount, kObjPush, kObj3d, kObjDma3d, kObjSem, kObjAll };
 constexpr uint32_t kHandle = 0x80000010;
 constexpr uint32_t kCtxGraph04 = 0x00010000; // RAMHT context word of NV30: valid, PGRAPH, instance
 constexpr uint32_t kCtxGraph40 = 0x00100000; // NV40: PGRAPH in bits 20-22, channel 0, no valid bit
 constexpr uint32_t kObjFlags30 = 0x01008000; // valid, operation ROP_AND
 constexpr uint32_t kObjFlags40 = 0x02080000;
+constexpr uint32_t kDmaInMemory = 0x3d;      // DMA object class of nouveau's DMA objects (usernv04.c)
 
 // 2D classes of NV30 and NV40 (envytools rnndb graph/nv04-2d etc.)
 constexpr uint32_t kClsBlitSync = 0x9f; // image blit with the vsync wait of NV11 and later
@@ -70,6 +81,7 @@ constexpr uint32_t kClsBlitSync = 0x9f; // image blit with the vsync wait of NV1
 // Push buffer and the driver areas below the instance memory
 constexpr uint32_t kPushBytes = 256u << 10;
 constexpr uint32_t kCursorBytes = 64 * 64 * 4;
+constexpr uint32_t kSemBytes = 4096, kFpArenaBytes = 256u << 10; // 3D semaphores, fragment programs of draws
 constexpr uint32_t kFetch = 0x000f0078;  // CACHE1 DMA fetch: trigger at 128 bytes, 15 requests (xf86-video-nv)
 constexpr uint32_t kPush1Dma30 = 0x100, kPush1Dma40 = 0x10000;
 

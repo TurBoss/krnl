@@ -3128,6 +3128,8 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_riva_riva_nv3_3d.o \
 	$(USER_DIR)/fb_curie.o \
 	$(USER_DIR)/fb_curie_display.o \
+	$(USER_DIR)/fb_curie_grctx.o \
+	$(USER_DIR)/fb_curie_pipe.o \
 	$(USER_DIR)/fb_3dlabs_glint.o \
 	$(USER_DIR)/fb_permedia.o \
 	$(USER_DIR)/fb_permedia_pm_display.o \
@@ -3662,7 +3664,8 @@ $(USER_DIR)/fb_riva_%.o: gpu/drivers/nv-riva/%.cc $(RIVA_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-CURIE_HDRS := $(wildcard gpu/drivers/nv-curie/*.h) gpu/drivers/nv-common/nv04_chan.h gpu/drivers/nv-common/nv04_vga.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h $(NVC_HDRS) user/common/ring_client.h user/common/shm_map.h
+CURIE_HDRS := $(wildcard gpu/drivers/nv-curie/*.h) gpu/drivers/nv-common/nv04_chan.h gpu/drivers/nv-common/nv40_3d.h gpu/drivers/nv-common/nv40_pipe.h \
+	gpu/drivers/nv-common/fp/fp.h gpu/drivers/nv-common/vp/vp.h gpu/core/pipe.h gpu/core/shader/ir.h gpu/drivers/nv-common/nv04_vga.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h $(NVC_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_curie.o: gpu/drivers/nv-curie/driver.cc $(CURIE_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@

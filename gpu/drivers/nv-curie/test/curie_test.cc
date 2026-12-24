@@ -6,6 +6,7 @@
 
 #include "drivers/nv-curie/driver.cc"
 #include "drivers/nv-curie/display.cc"
+#include "drivers/nv-curie/grctx.cc"
 #include "drivers/nv-curie/test/emu.h"
 #include <cstdarg>
 #include <cstdio>
@@ -19,7 +20,10 @@ char __user_image_end[16]; // for the probe, which is not part of this test
 
 static emu::Card g_emu;
 static std::string g_where;
-static uint32_t g_checks = 0, g_failed = 0;
+static uint32_t g_checks = 0, g_failed = 0, g_attach_3d = 0;
+
+// the pipe itself is tested by nv-common/test/run_nv40_pipe.sh
+void fb::curie::attach_3d(CurieDev*) { ++g_attach_3d; }
 
 namespace fb::nv {
 uint32_t mock_rd(uint32_t reg) { return g_emu.read(reg); }
@@ -250,6 +254,40 @@ void test_board(const Board& bd) {
     check(d.push_off + C::kPushBytes <= g_emu.vram.size() - C::kRaminTop && d.cursor_off + C::kCursorBytes <= d.push_off, "areas %x %x", d.push_off,
           d.cursor_off);
     check(b.vram_bytes == d.usable && b.fb_bytes <= d.usable, "usable %x", d.usable);
+    check(d.sem_off + C::kSemBytes <= d.cursor_off && d.fp_off + C::kFpArenaBytes <= d.sem_off && d.usable == d.fp_off && !(d.fp_off & 63),
+          "3D areas %x %x", d.sem_off, d.fp_off);
+
+    // PGRAPH context of channel 0: the image with its initial values; NV4x: the program, loaded once and current
+    check(d.ctx_3d && g_attach_3d == 1, "3D context %d, attached %u", d.ctx_3d, g_attach_3d);
+    g_attach_3d = 0;
+    {
+        gpu::Vec<uint32_t> prog;
+        gpu::Vec<C::GrDef> defs;
+        uint32_t words = 0;
+        const bool nv40 = bd.chipset >= 0x40;
+        check(nv40 ? C::nv40_grctx(bd.chipset, prog, defs, words) : C::nv30_grctx(bd.chipset, defs, words), "context generated");
+        const uint32_t inst = C::kGrCtxInst >> 4;
+        uint32_t bad_defs = 0;
+        for (const C::GrDef& g : defs) bad_defs += g_emu.inst(C::kGrCtxInst + 4 * g.word) != (nv40 && !g.word ? inst : g.value);
+        check(!bad_defs && words > 0x400, "%u of %u initial values differ, %u words", bad_defs, static_cast<uint32_t>(defs.size()), words);
+        if (nv40) {
+            check(g_emu.ctxprog.size() == prog.size() && !std::memcmp(g_emu.ctxprog.data(), prog.data(), 4 * prog.size()), "context program of %u words",
+                  static_cast<uint32_t>(g_emu.ctxprog.size()));
+            check(g_emu.inst(C::kGrCtxInst) == inst, "context word 0 %x", g_emu.inst(C::kGrCtxInst));
+            check(g_emu.reg[C::kGrCtxCur / 4] == (C::kGrCtxLoaded | inst) && g_emu.reg[C::kFifoGrCtx / 4] == inst, "current context %x, PFIFO %x",
+                  g_emu.reg[C::kGrCtxCur / 4], g_emu.reg[C::kFifoGrCtx / 4]);
+            check(g_emu.reg[C::kGrCpFlags / 4] & C::kGrCpFlagLoad, "load flag");
+        } else {
+            check(g_emu.reg[C::kGrCtxTable / 4] == C::kGrCtxTableInst >> 4 && g_emu.inst(C::kGrCtxTableInst) == inst && !g_emu.inst(C::kGrCtxTableInst + 4),
+                  "context table %x: %x", g_emu.reg[C::kGrCtxTable / 4], g_emu.inst(C::kGrCtxTableInst));
+            check(g_emu.reg[C::kGrCtxCtl / 4] == 0x10000100, "CTX_CONTROL %x", g_emu.reg[C::kGrCtxCtl / 4]);
+        }
+        check(g_emu.reg[C::kGrFifo / 4] == 1, "PGRAPH FIFO access");
+        const uint32_t cls = g_emu.inst(C::obj_at(&d, C::kObj3d)) & 0xffff;
+        check(cls == (bd.chipset == 0x34 ? 0x0697u : bd.chipset < 0x40 ? 0x0397u : C::is_nv44(&d) ? 0x4497u : 0x4097u), "3D class %x", cls);
+        const uint32_t sem0 = g_emu.inst(C::obj_at(&d, C::kObjSem)), sem2 = g_emu.inst(C::obj_at(&d, C::kObjSem) + 8);
+        check((sem0 & 0xfff) == C::kDmaInMemory && (sem2 & ~0xfffu) + (sem0 >> 20) == d.sem_off, "semaphore DMA %x %x", sem0, sem2);
+    }
 
     // cursor: premultiplied, the partial alpha one higher; the position less the hotspot
     std::vector<uint32_t> cur(64 * 64, 0);
