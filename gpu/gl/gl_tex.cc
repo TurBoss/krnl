@@ -577,6 +577,7 @@ void glint::copy_to_pipe(GlTexture& t, uint32_t l, uint32_t layer, GLint xoffset
         gpu::Vec<float> px;
         if (!px.resize(size_t(width) * size_t(height) * 4u)) return set_err(GL_OUT_OF_MEMORY);
         raw_read(x, y, width, height, GL_RGBA, GL_FLOAT, px.data());
+        const HostUnpack host;
         glsl_tex_image(t, l, static_cast<uint32_t>(xoffset), static_cast<uint32_t>(yoffset), static_cast<uint32_t>(width),
                        static_cast<uint32_t>(height), static_cast<uint32_t>(width), GL_RGBA, GL_FLOAT, px.data(), false, false, layer, 1u);
         return tex_changed(t);

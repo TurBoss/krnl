@@ -2176,10 +2176,16 @@ struct PlainTransfer {
     uint32_t pack[4];
     float    scale[4], bias[4], dscale, dbias;
     int32_t  shift, offset;
-    bool     map_c, map_s;
+    bool     map_c, map_s, swap;
     GLenum   clamp;
     PlainTransfer();
     ~PlainTransfer();
+};
+// GL_UNPACK_SWAP_BYTES off for the object's lifetime: images libGL packed itself are in host order (GL 2.1 section 4.3.3)
+struct HostUnpack {
+    bool swap;
+    HostUnpack() : swap(ctx().unpack_swap) { ctx().unpack_swap = false; }
+    ~HostUnpack() { ctx().unpack_swap = swap; }
 };
 // Mip levels above the base level reduced on the CPU through float images (3D textures)
 void tex_gen_mips_cpu(GlTexture& t);

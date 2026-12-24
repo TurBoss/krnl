@@ -1328,6 +1328,7 @@ void tex_gen_mips_cpu(GlTexture& t) {
     const uint32_t q = t.max_level >= 0 && static_cast<uint32_t>(t.max_level) < top ? static_cast<uint32_t>(t.max_level) : top;
     if (base >= q) return;
     const PlainTransfer plain;
+    const HostUnpack host;
     const bool srgb = color_fmt(t.ifmt) == kSrgbFmt && t.srgb_decode == GL_DECODE_EXT; // averages in linear space
     gpu::Vec<float> src, dst, enc;
     if (!src.resize(size_t{w} * h * d * 4u)) return set_err(GL_OUT_OF_MEMORY);

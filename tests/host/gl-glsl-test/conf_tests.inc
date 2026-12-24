@@ -139,10 +139,35 @@ void test_conf_int_float_type() {
     glBindTexture(GL_TEXTURE_2D, 0), glDeleteTextures(1, &t);
 }
 
+// GL 2.1 section 4.3.3: CopyPixels involves no client memory, the swap byte pack and unpack modes do not apply
+void test_conf_copy_pixels_swap() {
+    GLuint rb[2];
+    const GLuint fbo = conf_fbo(GL_RGBA8, rb);
+    if (!fbo) return;
+    glClearColor(0.2f, 0.4f, 0.6f, 0.8f), glClear(GL_COLOR_BUFFER_BIT), glClearColor(0, 0, 0, 0);
+    glEnable(GL_SCISSOR_TEST), glScissor(4, 4, 4, 4), glClear(GL_COLOR_BUFFER_BIT), glDisable(GL_SCISSOR_TEST);
+    for (int k = 0; k < 2; ++k) {
+        glPixelStorei(k ? GL_UNPACK_SWAP_BYTES : GL_PACK_SWAP_BYTES, GL_TRUE);
+        glWindowPos2i(4, 4), glCopyPixels(0, 0, 2, 2, GL_COLOR);
+        glPixelStorei(k ? GL_UNPACK_SWAP_BYTES : GL_PACK_SWAP_BYTES, GL_FALSE);
+        uint8_t c[4] = {}, e[4] = {};
+        glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, e);
+        glReadPixels(5, 5, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, c);
+        CONF_CHECK(!memcmp(c, e, 4), "CopyPixels with %s swap: %u %u %u %u, expect %u %u %u %u", k ? "unpack" : "pack", c[0], c[1], c[2],
+                   c[3], e[0], e[1], e[2], e[3]);
+        glClear(GL_COLOR_BUFFER_BIT); // the whole buffer black, the source too
+        glClearColor(0.2f, 0.4f, 0.6f, 0.8f), glScissor(0, 0, 4, 4), glEnable(GL_SCISSOR_TEST), glClear(GL_COLOR_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST), glClearColor(0, 0, 0, 0);
+    }
+    conf_fbo_done(fbo, rb);
+    CHECK(take_err() == GL_NO_ERROR);
+}
+
 void test_conformance() {
     test_conf_alpha_test_fixed();
     test_conf_intensity_format();
     test_conf_read_pixels();
     test_conf_get_tex_image();
     test_conf_int_float_type();
+    test_conf_copy_pixels_swap();
 }

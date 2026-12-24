@@ -613,6 +613,7 @@ void glCopyPixels(GLint x, GLint y, GLsizei w, GLsizei h, GLenum type) {
         return;
     }
     raw_read(x, y, w, h, format, dtype, buf.data());
+    const HostUnpack host;
     pixels_draw(w, h, format, dtype, buf.data(), false);
 }
 
@@ -621,8 +622,8 @@ glint::PlainTransfer::PlainTransfer() {
     pack[0] = g.pack_align, pack[1] = g.pack_row_len, pack[2] = g.pack_skip_px, pack[3] = g.pack_skip_rows;
     for (int i = 0; i < 4; ++i) scale[i] = g.px_scale[i], bias[i] = g.px_bias[i];
     dscale = g.depth_scale, dbias = g.depth_bias, shift = g.index_shift, offset = g.index_offset;
-    map_c = g.map_color, map_s = g.map_stencil;
-    g.map_color = g.map_stencil = false;
+    map_c = g.map_color, map_s = g.map_stencil, swap = g.pack_swap;
+    g.map_color = g.map_stencil = g.pack_swap = false;
     clamp = g.clamp_color[2], g.clamp_color[2] = GL_FALSE;
     g.pack_align = 4, g.pack_row_len = g.pack_skip_px = g.pack_skip_rows = 0;
     for (int i = 0; i < 4; ++i) g.px_scale[i] = 1.0f, g.px_bias[i] = 0.0f;
@@ -634,7 +635,7 @@ glint::PlainTransfer::~PlainTransfer() {
     g.pack_align = pack[0], g.pack_row_len = pack[1], g.pack_skip_px = pack[2], g.pack_skip_rows = pack[3];
     for (int i = 0; i < 4; ++i) g.px_scale[i] = scale[i], g.px_bias[i] = bias[i];
     g.depth_scale = dscale, g.depth_bias = dbias, g.index_shift = shift, g.index_offset = offset;
-    g.map_color = map_c, g.map_stencil = map_s, g.clamp_color[2] = clamp;
+    g.map_color = map_c, g.map_stencil = map_s, g.clamp_color[2] = clamp, g.pack_swap = swap;
 }
 
 void glint::raw_read(GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, void* dst) {
