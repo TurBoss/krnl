@@ -43,3 +43,48 @@ Kept deviations:
 - **Texture borders**: images with a border are stored without it, as Mesa's gallium drivers do; compatibility
   contexts sample the border colour instead of border texels. Not a performance choice: border texels would need a
   sample path of their own in sw_tex and in every driver. GL 3.1 and later core profiles have no borders.
+
+### Geometry and rasterization
+
+Audited against GL 4.6 core and compatibility and Vulkan 1.3; tests/host/swpipe-test/raster_conf.inc checks the results
+from the spec text.
+
+Corrected on 2026-12-24 (commits name the section):
+- Polygons of zero area are back-facing (GL 4.6 14.6.1): culled by CullFace BACK, drawn in polygon modes LINE and POINT.
+- The primitive restart index is compared with the fetched index as is (GL 4.6 10.3.6): a value the index type cannot
+  hold never restarts. `pipe::IndexBuffer::restart_index` has these semantics for every driver.
+- Line inputs and depth are those at t = (pr − pa)·(pb − pa) / ‖pb − pa‖² (GL 4.6 14.5.1, equations 14.5 to 14.7), for
+  aliased, wide and smooth lines and in raster batches; before, t was the major axis coordinate, and smooth lines spread
+  the values over two more pixels.
+- The depth of a polygon with offset is clamped to [0, 1] before the fragment shader, for float depth buffers too
+  (GL 4.6 14.6.5); gl_FragCoord.z had the unclamped value.
+
+Choices the specifications leave open:
+- Window coordinates are snapped to 1/256 pixel (SUBPIXEL_BITS 8). Facing, culling, coverage and the depth slope come
+  from the snapped positions; a driver's coarser grid (`pipe::Raster::subpixel_bits`) replaces it.
+- Filled polygons are clipped to a guard band of ±65536 pixels instead of the x and y planes of the view volume; the
+  viewport rectangle bounds their fragments, which gives the same pixels and values.
+- The fill rule is the top-left rule on the snapped positions (GL 4.6 14.6.1 asks for exactly one of two polygons on a
+  shared edge).
+- Points whose centre lies outside the view volume are discarded (GL 4.6 13.7 allows it).
+- Aliased lines are parallelograms with one fragment per pixel along the major axis, half-open at the end: Bresenham
+  lines within the alternative rules of GL 4.6 14.5.1. Wide aliased lines take each fragment's own t (14.5.2.2).
+- Polygon offset takes m = max(|∂z/∂x|, |∂z/∂y|) (equation 14.12) and r = 2·2⁻ⁿ for an n-bit fixed-point depth
+  buffer, the largest value Vulkan allows; float depth takes 2^(e − 23) of the largest exponent of the primitive.
+- Smooth line coverage is the box filter of the pixel in the line's frame, smooth point coverage ramps over one pixel by
+  the distance of the pixel centre from the circle. Both meet the conditions of GL 4.6 compatibility 14.3 (monotone,
+  local); the exact areas would cost a polygon clip per fragment on these paths.
+
+Deviations kept:
+- Points always follow the point sprite rules (square of the unrounded size, pixel centres inside it, GL 4.6 14.4.1).
+  The compatibility profile's points without POINT_SPRITE round the width to an integer and centre an odd width at
+  floor(xw) + ½. `kPipeRsPointSprite` is not consulted, and libGL sets it for every draw. Cost to fix: a rounded size
+  and a half-open square in GL's row direction for the non-sprite case, and libGL's flag; the row direction relative to
+  the target is not known to the pipe today.
+- POLYGON_SMOOTH has no coverage in the pipe; polygons are drawn aliased.
+- drivers/common tnl (fixed-function T&L) keeps the hardware's line interpolation: corners with their end's values,
+  along the major axis. It shares the facing of zero-area polygons with the pipe.
+- core/util/line_vs (smooth lines as instanced quads) gives the corners the values at their t like the pipe. Where a
+  corner past an end would leave the near or far plane (quads drawn without depth clamp, `LineVs::zclamped` false) or
+  its 1 / w would fall below 1/64 of the end's, the corner stays at that end: pixels whose centre lies past such an end
+  are not drawn. Drawing the quads with depth clamp keeps them.
