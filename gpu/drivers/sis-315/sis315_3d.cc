@@ -413,6 +413,34 @@ uint32_t sis315_fmt_caps(FbDev*, PipeFmt f) {
     return depth_format(f) ? c | abi::kFmtCapRender : c;
 }
 
+// FbDev::fixed_exact: the notes of prepare, except closest modes of common paths (docs/gpu-3d-interface.md)
+bool sis315_fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"GL_CLAMP with linear filtering", nullptr};
+    return fixed_exact_by_notes(*self, [&] {
+        Draw w;
+        bool failed;
+        prepare(dev_of(self), st, tnl::Batch{}, w, failed);
+    }, kKept);
+}
+
+// Z24S8 depth of the hardware: an unsigned float E7M17 in bits 23:0, the stencil above
+const pipe::DepthCodec kE7M17{z_e7m17, e7m17_z, 0xffffffu, 24, 8, true};
+
+// FbDev::cpu_tex_view: levels in rows, Z24S8 depth as E7M17 words
+bool sis315_cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    const Layout l(t);
+    const bool z24 = t.fmt == PipeFmt::kZ24UnormS8Uint;
+    if (t.driver_zs) {
+        if (!z24 || level) return false;
+        v.pitch = t.pitch ? t.pitch : t.width * 4u, v.off = t.mem.vram, v.slice = uint64_t{v.pitch} * t.height;
+    } else {
+        if (!t.driver_layout || level >= t.levels || (!z24 && !texture_ok(t))) return false;
+        v.pitch = l.pitch(level), v.off = t.mem.vram + l.offset(level), v.slice = uint64_t{v.pitch} * l.rows(level);
+    }
+    v.width = Layout::dim(t.width, level), v.height = Layout::dim(t.height, level), v.fmt = t.fmt, v.codec = z24 ? &kE7M17 : nullptr;
+    return v.off + v.slice <= self->vram_bytes;
+}
+
 } // namespace
 
 void sis315_init_pipe(FbDev& b) {
@@ -420,6 +448,7 @@ void sis315_init_pipe(FbDev& b) {
     b.pipe_tex_size = sis315_tex_size, b.pipe_tex_write = sis315_tex_write, b.pipe_tex_read = sis315_tex_read;
     b.pipe_zs_size = sis315_zs_size;
     b.pipe_clear = sis315_pipe_clear, b.pipe_blit = sis315_blit, b.draw_tris = sis315_draw_tris;
+    b.fixed_exact = sis315_fixed_exact, b.cpu_tex_view = sis315_cpu_tex_view;
     b.hw_stencil = true;
     // tnl_coord_min/max stay unlimited: the ICD sends vertices off the target (trace fbsize320240), no limit is known
 }

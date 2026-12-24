@@ -83,8 +83,10 @@ void open_card() {
     g_rig.stipple4 = false;
     g_rig.caps = {}, b.pipe_caps(dev(), g_rig.caps);
     g_rig.open = [] { open_card(); }, g_rig.fragment = fragment, g_rig.old_hooks = nullptr;
-    // the stipple takes the stage after the user textures, which two textures leave none of; one environment colour
+    // the stipple takes the stage after the user textures, which two textures leave none of; one environment colour.
+    // One scene in four is drawn in software.
     g_rig.scene = [](P::State& st, P::Fixed& f) {
+        if (one_in(4)) return;
         const bool two = (f.unit[0].flags & abi::kPipeEnvEnable) && (f.unit[1].flags & abi::kPipeEnvEnable);
         if (two && (st.rs.flags & abi::kPipeRsPolyStipple)) {
             st.rs.flags &= ~abi::kPipeRsPolyStipple;
@@ -167,6 +169,8 @@ void test_notes() {
     run("texture of this size or format", &npot, [](P::State&, P::Fixed&) {});
     run("mirror clamp to edge", &small, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kMirrorClampToEdge; });
     run("texture environment operation", &small, [](P::State&, P::Fixed& f) { f.unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kDot3Rgb); });
+    run("alpha scale of DOT3_RGBA", &small, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kDot3Rgba), f.unit[0].env.shift_a = 1; });
+    printf("notes: %u states drawn in software\n", g_note_software);
 }
 
 // Fences pass in order, also across the wrap of the queue and of the 32 bits of 0x8b70, and behind 2D work
