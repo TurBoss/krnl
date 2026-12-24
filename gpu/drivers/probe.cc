@@ -7,31 +7,34 @@
 #include "common/pci_client.h"
 #include "common/read_all.h"
 
-// A machine with a fixed set of displays builds this file with its drivers as FB_PLATFORM_DRIVERS(X), each X(kind, probe):
-// the PCI drivers and the render engines of SoCs are then left out of gpu-srv.
-#ifdef FB_PLATFORM_DRIVERS
-#define FB_BUS_DRIVERS 0
-#else
+// The Makefile lists the platform drivers of the arch (FB_PLATFORM_<arch>): displays as FB_PLATFORM_DRIVERS(X), each
+// X(kind, probe), render engines as FB_PLATFORM_RENDER(X), each X(attach, displays). Without them: PCI tables only.
+#ifndef FB_PLATFORM_DRIVERS
+#define FB_PLATFORM_DRIVERS(X)
+#define FB_PLATFORM_RENDER(X)
+#endif
+#ifndef FB_BUS_DRIVERS
 #define FB_BUS_DRIVERS 1
-#define FB_PLATFORM_DRIVERS(X) \
-    X(kPlatformBcmVc4Disp, probe_bcm_vc4) X(kPlatformSunxiDe2, probe_sunxi_de2) X(kPlatformRkVop, probe_rk_vop) \
-    X(kPlatformSunFfb, probe_sun_ffb) X(kPlatformPdmFb, probe_pdm_fb) X(kPlatformValkyrieFb, probe_valkyrie_fb) \
-    X(kPlatformNextFb, probe_next_fb) X(kPlatformX68kFb, probe_x68k_fb) X(kPlatformMagicst2Fb, probe_samsung_magic2_fb) \
-    X(kPlatformSgiOdyssey, probe_sgi_vpro) X(kPlatformSgiImpact, probe_sgi_impact) X(kPlatformTegra, probe_nvidia_tegra)
 #endif
 
 namespace fb {
-void attach_mali400(abi::IoRing& ring, FbDev& display);
-void attach_mali_bifrost(abi::IoRing& ring, FbDev& display);
-void attach_mali_valhall(abi::IoRing& ring, FbDev& display);
-void attach_pvr_rogue(abi::IoRing& ring, FbDev& display);
-void attach_qcom_adreno(abi::IoRing& ring, FbDev& display);
-void attach_bcm_v3d(abi::IoRing& ring, FbDev& display);
 void attach_powervr_pcx(abi::IoRing& ring, FbDev& display);
+
+// Displays a render engine attaches to
+constexpr unsigned kOnPlatformFb = 1u, kOnBootFb = 2u;
+#define FB_DECLARE_RENDER(attach_, on_) void attach_(abi::IoRing& ring, FbDev& display);
+FB_PLATFORM_RENDER(FB_DECLARE_RENDER)
+#undef FB_DECLARE_RENDER
 
 namespace {
 
 FbDev g_mem_fb{};
+
+void attach_render([[maybe_unused]] abi::IoRing& ring, [[maybe_unused]] FbDev& display, [[maybe_unused]] unsigned on) {
+#define FB_ATTACH_RENDER(attach_, on_) if ((on_) & on) attach_(ring, display);
+    FB_PLATFORM_RENDER(FB_ATTACH_RENDER)
+#undef FB_ATTACH_RENDER
+}
 
 } // namespace
 
@@ -430,7 +433,7 @@ FbDev* probe_display(abi::IoRing& ring) {
     // NVIDIA Tegra DC/HDMI).
     {
         FbDev* plat = nullptr;
-        usr::for_each_platform_dev(ring, [&](uint32_t, const abi::PlatformDevInfo& dev) {
+        usr::for_each_platform_dev(ring, [&](uint32_t, [[maybe_unused]] const abi::PlatformDevInfo& dev) {
 #define FB_PROBE_PLATFORM(kind_, probe_) \
     if (!plat && dev.kind == abi::kind_) plat = probe_(ring, dev);
             FB_PLATFORM_DRIVERS(FB_PROBE_PLATFORM)
@@ -438,25 +441,14 @@ FbDev* probe_display(abi::IoRing& ring) {
             return plat == nullptr;
         });
         if (plat) {
-#if FB_BUS_DRIVERS
-            attach_mali_bifrost(ring, *plat);
-            attach_qcom_adreno(ring, *plat);
-            attach_bcm_v3d(ring, *plat);
-            attach_mali_valhall(ring, *plat);
-#endif
+            attach_render(ring, *plat, kOnPlatformFb);
             return plat;
         }
     }
 
     // 1. Firmware/bootloader-initialized framebuffer (e.g., UEFI GOP, Multiboot VBE).
     if (FbDev* d = probe_boot_fb(ring)) {
-#if FB_BUS_DRIVERS
-        attach_mali400(ring, *d);
-        attach_mali_bifrost(ring, *d);
-        attach_mali_valhall(ring, *d);
-        attach_pvr_rogue(ring, *d);
-        attach_qcom_adreno(ring, *d);
-#endif
+        attach_render(ring, *d, kOnBootFb);
         return d;
     }
 

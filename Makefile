@@ -637,7 +637,7 @@ endif
 ifeq ($(ARCH),i860)
 # Too large for the boot image, which ends below the firmware at 0xfffae000: init starts it from /bin
 EXT2_SRV_ELFS := $(USER_DIR)/gpu-srv.elf
-$(USER_DIR)/fb_probe.o: private USER_CXXFLAGS += '-DFB_PLATFORM_DRIVERS(X)=X(kPlatformMagicst2Fb,probe_samsung_magic2_fb)'
+$(USER_DIR)/fb_probe.o: private USER_CXXFLAGS += -DFB_BUS_DRIVERS=0
 endif
 
 # USB network functions: one shared engine (net/drivers/usb-net.cc), one framing each
@@ -2948,48 +2948,70 @@ QCOM_ADRENO_SRCS := driver chip hfi rpmh mmu gmu gpu layout cs fmt desc border i
 QCOM_ADRENO_OBJS := $(patsubst %,$(USER_DIR)/fb_qcom_adreno_%.o,$(QCOM_ADRENO_SRCS))
 BCM_V3D_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_v3d_%.o,driver device mem job selftest arena batch pipe texture state cl_decode qpu tiling \
 	draw clear blit query cg_isel cg_ra cg_sched)
-# Vivante GC links into gpu-srv on arm and aarch64 only (platform drivers on their arches)
 VIVANTE_GC_OBJS := $(patsubst %,$(USER_DIR)/fb_vivante_gc_%.o,driver hwdb device mem batch selftest)
 NVIDIA_TEGRA_SRCS := driver core_krnl mem_krnl accel2d soc mmu host1x device gr2d dc hdmi ddc disp_clk \
 	gr3d_tex gr3d_job gr3d_prog gr3d_draw gr3d_pipe gr3d_fallback fp/gfp_emit fp/gfp_front fp/gfp_opt fp/gfp_sched vp/compile vp/emit vp/ra
 NVIDIA_TEGRA_OBJS := $(patsubst %,$(USER_DIR)/fb_nvidia_tegra_%.o,$(NVIDIA_TEGRA_SRCS))
+# Platform (SoC and machine) display drivers and render engines, built and probed only on the arches of their
+# platforms. Each has its objects, and a probe.cc entry: FB_PROBE_ X(kind, probe) or FB_RENDER_ X(attach, displays).
+FB_PLATFORM_arm := bcm-vc4 nvidia-tegra vivante-gc
+FB_PLATFORM_aarch64 := apple-dcp apple-agx bcm-vc4 bcm-v3d sunxi-de2 rk-vop mali-400 mali-bifrost mali-valhall qcom-adreno vivante-gc
+FB_PLATFORM_riscv64 := sunxi-de2 pvr-rogue
+FB_PLATFORM_ppc := nubus-fb
+FB_PLATFORM_sparc64 := sun-ffb
+FB_PLATFORM_m68k := next-fb x68k-fb
+FB_PLATFORM_mips64 := sgi-vpro sgi-impact
+FB_PLATFORM_i860 := samsung-magic2-fb
+
+# Apple DCP and AGX are probed from gpu-srv main.cc through weak symbols
+FB_OBJS_apple-dcp := $(USER_DIR)/fb_apple_dcp.o
+FB_OBJS_apple-agx := $(USER_DIR)/fb_apple_agx.o
+FB_OBJS_bcm-vc4 := $(USER_DIR)/fb_bcm_vc4.o
+FB_PROBE_bcm-vc4 := X(kPlatformBcmVc4Disp,probe_bcm_vc4)
+FB_OBJS_bcm-v3d := $(BCM_V3D_OBJS)
+FB_RENDER_bcm-v3d := X(attach_bcm_v3d,kOnPlatformFb)
+FB_OBJS_nvidia-tegra := $(NVIDIA_TEGRA_OBJS)
+FB_PROBE_nvidia-tegra := X(kPlatformTegra,probe_nvidia_tegra)
+FB_OBJS_sunxi-de2 := $(USER_DIR)/fb_sunxi_de2.o
+FB_PROBE_sunxi-de2 := X(kPlatformSunxiDe2,probe_sunxi_de2)
+FB_OBJS_rk-vop := $(USER_DIR)/fb_rk_vop.o
+FB_PROBE_rk-vop := X(kPlatformRkVop,probe_rk_vop)
+FB_OBJS_mali-400 := $(USER_DIR)/fb_mali400.o $(USER_DIR)/fb_mali400_mali_render.o
+FB_RENDER_mali-400 := X(attach_mali400,kOnBootFb)
+FB_OBJS_mali-bifrost := $(USER_DIR)/fb_mali_bifrost.o
+FB_RENDER_mali-bifrost := X(attach_mali_bifrost,kOnPlatformFb|kOnBootFb)
+FB_OBJS_mali-valhall := $(MALI_VALHALL_OBJS)
+FB_RENDER_mali-valhall := X(attach_mali_valhall,kOnPlatformFb|kOnBootFb)
+FB_OBJS_qcom-adreno := $(QCOM_ADRENO_OBJS)
+FB_RENDER_qcom-adreno := X(attach_qcom_adreno,kOnPlatformFb|kOnBootFb)
+FB_OBJS_pvr-rogue := $(USER_DIR)/fb_pvr_rogue.o $(patsubst %,$(USER_DIR)/fb_pvr_rogue_%.o,boot rt pipe tri raster tri_capture cs_data pds usc cdm)
+FB_RENDER_pvr-rogue := X(attach_pvr_rogue,kOnBootFb)
+FB_OBJS_nubus-fb := $(USER_DIR)/fb_nubus_fb.o
+FB_PROBE_nubus-fb := X(kPlatformPdmFb,probe_pdm_fb) X(kPlatformValkyrieFb,probe_valkyrie_fb)
+FB_OBJS_sun-ffb := $(SUN_FFB_OBJS)
+FB_PROBE_sun-ffb := X(kPlatformSunFfb,probe_sun_ffb)
+FB_OBJS_next-fb := $(USER_DIR)/fb_next_fb.o
+FB_PROBE_next-fb := X(kPlatformNextFb,probe_next_fb)
+FB_OBJS_x68k-fb := $(USER_DIR)/fb_x68k_fb.o
+FB_PROBE_x68k-fb := X(kPlatformX68kFb,probe_x68k_fb)
+FB_OBJS_sgi-vpro := $(USER_DIR)/fb_sgi_vpro.o $(patsubst %,$(USER_DIR)/fb_sgi_vpro_vpro_%.o,vtg dma 2d 3d display)
+FB_PROBE_sgi-vpro := X(kPlatformSgiOdyssey,probe_sgi_vpro)
+FB_OBJS_sgi-impact := $(SGI_IMPACT_OBJS)
+FB_PROBE_sgi-impact := X(kPlatformSgiImpact,probe_sgi_impact)
+FB_OBJS_samsung-magic2-fb := $(USER_DIR)/fb_samsung_magic2_fb.o
+FB_PROBE_samsung-magic2-fb := X(kPlatformMagicst2Fb,probe_samsung_magic2_fb)
+# Not probed yet: gets FB_RENDER_vivante-gc with its platform kind
+FB_OBJS_vivante-gc := $(VIVANTE_GC_OBJS)
+
+FB_PLATFORM_OBJS := $(foreach d,$(FB_PLATFORM_$(ARCH)),$(FB_OBJS_$(d)))
+$(USER_DIR)/fb_probe.o: private USER_CXXFLAGS += '-DFB_PLATFORM_DRIVERS(X)=$(foreach d,$(FB_PLATFORM_$(ARCH)),$(FB_PROBE_$(d)))' \
+	'-DFB_PLATFORM_RENDER(X)=$(foreach d,$(FB_PLATFORM_$(ARCH)),$(FB_RENDER_$(d)))'
+$(USER_DIR)/fb_probe.o: Makefile
+
 FB_DRV_OBJS := \
 	$(USER_DIR)/fb_probe.o \
 	$(USER_DIR)/fb_boot.o \
-	$(USER_DIR)/fb_apple_dcp.o \
-	$(USER_DIR)/fb_apple_agx.o \
-	$(USER_DIR)/fb_bcm_vc4.o \
-	$(BCM_V3D_OBJS) \
-	$(NVIDIA_TEGRA_OBJS) \
-	$(SUN_FFB_OBJS) \
-	$(USER_DIR)/fb_nubus_fb.o \
-	$(USER_DIR)/fb_next_fb.o \
-	$(USER_DIR)/fb_x68k_fb.o \
-	$(USER_DIR)/fb_samsung_magic2_fb.o \
-	$(USER_DIR)/fb_sunxi_de2.o \
-	$(USER_DIR)/fb_rk_vop.o \
-	$(USER_DIR)/fb_mali400.o \
-	$(USER_DIR)/fb_mali400_mali_render.o \
-	$(USER_DIR)/fb_mali_bifrost.o \
-	$(MALI_VALHALL_OBJS) \
-	$(USER_DIR)/fb_pvr_rogue.o \
-	$(USER_DIR)/fb_pvr_rogue_boot.o \
-	$(USER_DIR)/fb_pvr_rogue_rt.o \
-	$(USER_DIR)/fb_pvr_rogue_pipe.o \
-	$(USER_DIR)/fb_pvr_rogue_tri.o \
-	$(USER_DIR)/fb_pvr_rogue_raster.o \
-	$(USER_DIR)/fb_pvr_rogue_tri_capture.o \
-	$(USER_DIR)/fb_pvr_rogue_cs_data.o \
-	$(USER_DIR)/fb_pvr_rogue_pds.o \
-	$(USER_DIR)/fb_pvr_rogue_usc.o \
-	$(USER_DIR)/fb_pvr_rogue_cdm.o \
-	$(QCOM_ADRENO_OBJS) \
-	$(USER_DIR)/fb_sgi_vpro.o \
-	$(USER_DIR)/fb_sgi_vpro_vpro_vtg.o \
-	$(USER_DIR)/fb_sgi_vpro_vpro_dma.o \
-	$(USER_DIR)/fb_sgi_vpro_vpro_2d.o \
-	$(USER_DIR)/fb_sgi_vpro_vpro_3d.o \
-	$(USER_DIR)/fb_sgi_vpro_vpro_display.o \
+	$(FB_PLATFORM_OBJS) \
 	$(USER_DIR)/fb_visfx.o \
 	$(USER_DIR)/fb_visfx_visfx_mem.o \
 	$(USER_DIR)/fb_visfx_visfx_2d.o \
@@ -3006,7 +3028,6 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_3dfx_voodoo_2d.o \
 	$(USER_DIR)/fb_3dfx_voodoo_3d.o \
 	$(USER_DIR)/fb_3dfx_voodoo_tiles.o \
-	$(SGI_IMPACT_OBJS) \
 	$(USER_DIR)/fb_s3_savage.o \
 	$(USER_DIR)/fb_s3_savage_savage_display.o \
 	$(USER_DIR)/fb_s3_savage_savage_2d.o \
