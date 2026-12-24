@@ -1,0 +1,335 @@
+// NVIDIA GeForce FX (NV30, Rankine) to GeForce 7 (NV40, Curie): probe, instance memory and objects, PFIFO channel 0
+// with its push buffer in video memory, REF_CNT fences, idle
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Chipsets per nouveau nvkm/engine/device/base.c; PGRAPH and PFIFO values of channel 0 without context switches per
+// xf86-video-nv 2.1.24 nv_hw.c NVLoadStateExt, its PCI device groups mapped to chipsets as nouveau gr/nv40.c does.
+
+#include "drivers/nv-curie/curie_internal.h"
+
+#include "common/klog.h"
+#include "common/pci_client.h"
+#include "drivers/nv-common/pll.h"
+
+#include "core/mem.h"
+
+namespace fb::curie {
+
+constinit CurieDev g_curie;
+
+namespace {
+
+constexpr nv::ChipOps kOpsNv30 = {
+    .name = "nv30",
+    .bar_flush = 0,
+    .pll_map = nv::PllMap::kNv04,
+    .rom_disp_check = false,
+    .i2c_pad = false,
+    .pll_prog = nv::pll_prog_nv04,
+    .init_mmio = nullptr,
+    .pre_nv50 = true,
+};
+constexpr nv::ChipOps kOpsNv40 = {
+    .name = "nv40",
+    .bar_flush = 0,
+    .pll_map = nv::PllMap::kNv40,
+    .rom_disp_check = false,
+    .i2c_pad = false,
+    .pll_prog = nv::pll_prog_nv04,
+    .init_mmio = nullptr,
+    .pre_nv50 = true,
+};
+
+struct Chip {
+    uint8_t chipset;
+    const char* name;
+};
+constexpr Chip kChips[] = {
+    {0x30, "NV30"}, {0x31, "NV31"}, {0x34, "NV34"}, {0x35, "NV35"}, {0x36, "NV36"}, {0x40, "NV40"}, {0x41, "NV41"},
+    {0x42, "NV42"}, {0x43, "NV43"}, {0x44, "NV44"}, {0x45, "NV45"}, {0x46, "G72"},  {0x47, "G70"},  {0x49, "G71"},
+    {0x4a, "NV44A"}, {0x4b, "G73"}, {0x4c, "C61"},  {0x4e, "C51"},  {0x63, "C73"},  {0x67, "C67"},  {0x68, "C68"},
+};
+
+const Chip* chip_of(uint32_t chipset) {
+    for (const Chip& c : kChips)
+        if (c.chipset == chipset) return &c;
+    return nullptr;
+}
+
+} // namespace
+
+void sleep_ms(CurieDev* d, uint32_t ms) {
+    if (d->ring) usr::sleep_ms(*d->ring, ms);
+}
+uint64_t now_us(CurieDev* d) { return d->ring ? usr::clock_us(*d->ring) : 0; }
+
+uint64_t vram_usable(const CurieDev* d) { return d->usable; }
+
+uint32_t ring_get(CurieDev* d) { return rd(d, kUser + kUserGet) >> 2; }
+void ring_put(CurieDev* d, uint32_t words) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST); // the push words leave the write-combining buffers first
+    wr(d, kUser + kUserPut, words << 2);
+    d->put = words, ++d->kicks;
+}
+void ring_word(CurieDev* d, uint32_t v) {
+    d->base.pixels[(d->push_off >> 2) + d->cur++] = abi::cpu_to_le32(v);
+    ++d->words;
+}
+uint32_t ring_words(const CurieDev*) { return kPushBytes / 4 - 1; } // the last word stays free for the jump back
+
+bool engine_idle(CurieDev* d) { return ring_get(d) == d->put && !rd(d, kGrStatus); }
+
+void lockup(CurieDev* d, const char* where) {
+    ++d->lockups;
+    d->dead = d->base.hw_lost = true;
+    if (!d->ring) return;
+    usr::KlogLine(*d->ring).s("[nv-curie] engine lockup ").s(where).s(": GET ").x(ring_get(d)).s(" PUT ").x(d->put).s(" PGRAPH status ")
+        .x(rd(d, kGrStatus)).s(" intr ").x(rd(d, kGrIntr)).s(" PFIFO intr ").x(rd(d, kFifoIntr));
+}
+
+namespace {
+
+void curie_flush(FbDev* self) { push_kick(dev_of(self)); }
+
+void curie_status(FbDev* self, gpu::Vec<char>& out) {
+    const CurieDev* d = dev_of(self);
+    auto num = [&](const char* key, uint64_t v) {
+        char s[24];
+        int n = 0;
+        do s[n++] = static_cast<char>('0' + v % 10), v /= 10;
+        while (v);
+        out.append(" ", 1), out.append(key, __builtin_strlen(key)), out.append("=", 1);
+        while (n) out.append(&s[--n], 1);
+    };
+    num("kicks", d->kicks), num("words", d->words), num("fills", d->fills), num("blits", d->blits), num("lockups", d->lockups);
+}
+
+// REF_CNT of channel 0 (nouveau nv10_fence): the pusher stores the value once the methods before it passed PGRAPH. Channel
+// 0 never leaves CACHE1, so its REF_CNT register holds it.
+constexpr uint32_t kMthdRefCnt = 0x0050, kCache1RefCnt = 0x003248;
+
+uint64_t curie_fence(FbDev* self) {
+    CurieDev* d = dev_of(self);
+    if (d->dead) return 0;
+    push1(d, 0, kMthdRefCnt, ++d->fence_seq);
+    push_kick(d);
+    return d->fence_seq;
+}
+
+// Tokens before the 32-bit counter wrapped are older than half its range
+bool curie_fence_passed(FbDev* self, uint64_t token) {
+    CurieDev* d = dev_of(self);
+    if (d->dead) return true;
+    const uint32_t ref = rd(d, kCache1RefCnt);
+    return static_cast<int32_t>(ref - static_cast<uint32_t>(token)) >= 0;
+}
+
+uint32_t obj_stride(const CurieDev* d) { return is_nv40(d) ? 32 : 16; }
+uint32_t obj_at(const CurieDev* d, uint32_t i) {
+    if (i == kObjVram) return kObjBase;
+    return kObjBase + obj_stride(d) * (i == kObjPush ? kObjCount + 1 : i + 1);
+}
+
+// The objects as the X driver precomputes them, so that no method needs a software handler
+void init_objects(CurieDev* d) {
+    for (uint32_t at = kRamht; at < obj_at(d, kObjPush) + 16; at += 4) wr(d, kPramin + at, 0);
+    const uint32_t dma = obj_at(d, kObjVram) >> 4;
+    static constexpr uint32_t kCls[kObjCount] = {kClsSurf2d10, kClsRop, kClsPattern, kClsClip, kClsBlitSync, kClsGdi};
+    for (uint32_t i = 0; i < kObjCount; ++i) {
+        const bool mono = kCls[i] == kClsPattern || kCls[i] == kClsGdi; // little-endian monochrome patterns and glyphs
+        const bool dma2d = kCls[i] == kClsSurf2d10 || kCls[i] == kClsBlitSync;
+        uint32_t w[4];
+        if (is_nv40(d)) w[0] = kObjFlags40 | kCls[i], w[1] = mono ? 0x02000000u : 0, w[2] = w[3] = dma2d ? dma : 0;
+        else w[0] = kObjFlags30 | kCls[i], w[1] = mono ? 2u : 0, w[2] = dma2d ? dma * 0x10001u : 0, w[3] = 0;
+        for (uint32_t k = 0; k < 4; ++k) wr(d, kPramin + obj_at(d, i) + 4 * k, w[k]);
+        ramht_insert(d, kHandle + i, (is_nv40(d) ? kCtxGraph40 : kCtxValid | kCtxGraph04) | obj_at(d, i) >> 4);
+    }
+    const uint32_t vram_dma[4] = {kDmaDw0, d->vram - 1, kDmaRw, kDmaRw};
+    const uint32_t push_dma[4] = {kDmaDw0 | 0x2u, kPushBytes - 1, d->push_off | kDmaRw, kDmaRw};
+    for (uint32_t k = 0; k < 4; ++k) wr(d, kPramin + obj_at(d, kObjVram) + 4 * k, vram_dma[k]), wr(d, kPramin + obj_at(d, kObjPush) + 4 * k, push_dma[k]);
+}
+
+// Tile regions as nouveau's FB and PGRAPH implementations count and copy them: 8 at 0x100240 on NV3x, NV40 and NV45,
+// 12 at 0x100600 on NV41 to NV43, NV44, NV4A and C51, 15 on G70 to G73, C61 and the MCP7x IGPs
+uint32_t tile_regions(uint32_t c) {
+    if (c < 0x41 || c == 0x45) return 8;
+    return c == 0x46 || c == 0x47 || c == 0x49 || c == 0x4b || c == 0x4c || (c & 0xf0) == 0x60 ? 15 : 12;
+}
+
+// One region in PFB and in the PGRAPH copies (nv20_gr_tile, nv40_gr_tile, nv44_gr_tile); z compression stays off
+void set_tile(CurieDev* d, uint32_t i, uint32_t addr, uint32_t limit, uint32_t pitch) {
+    const uint32_t c = d->chipset;
+    const uint32_t pfb = d->tile_regions == 8 ? kPfbTileNv30 : kPfbTileNv41;
+    auto three = [&](uint32_t base) { wr(d, base + 4 + 16 * i, limit), wr(d, base + 8 + 16 * i, pitch), wr(d, base + 16 * i, addr); };
+    three(pfb);
+    (void)rd(d, pfb + 16 * i);
+    if (!is_nv40(d)) {
+        three(kGrTile);
+        static constexpr uint32_t kRdi[3] = {0x00ea0030, 0x00ea0050, 0x00ea0010};
+        const uint32_t v[3] = {limit, pitch, addr};
+        for (uint32_t k = 0; k < 3; ++k) wr(d, kGrRdiIndex, kRdi[k] + 4 * i), wr(d, kGrRdiData, v[k]);
+        return;
+    }
+    const bool nv47 = c == 0x46 || c == 0x47 || c == 0x49 || c == 0x4b || c == 0x4c || (c & 0xf0) == 0x60;
+    three(nv47 ? kGrTileNv47 : kGrTile);
+    if (c != 0x44 && c != 0x4a) three(kGrTile1);
+}
+
+void init_tiles(CurieDev* d) {
+    d->tile_regions = tile_regions(d->chipset);
+    for (uint32_t i = 0; i < d->tile_regions; ++i) set_tile(d, i, 0, 0, 0);
+}
+
+void init_pgraph(CurieDev* d) {
+    const uint32_t c = d->chipset;
+    wr(d, kGrDebug0, ~0u), wr(d, kGrDebug0, 0);
+    wr(d, kGrIntrEn, 0), wr(d, kGrIntr, ~0u);
+    wr(d, kGrCtxCtl, 0x10010100);
+    wr(d, kGrState, ~0u), wr(d, kGrFifo, 1);
+    wr(d, kGrSurface, (rd(d, kGrSurface) & 0x0007ff00u) | 0x00020100u);
+    if (is_nv40(d)) {
+        wr(d, kGrDebug1, 0x401287c0), wr(d, kGrDebug3, 0x60de8051), wr(d, kGrDebug4, 0x00008000);
+        wr(d, kGrLimitViolPix, 0x00be3c5f);
+        wr(d, 0x400bc4, rd(d, 0x400bc4) | 0x8000);
+        if (uint32_t units = rd(d, kPmcUnits) & 0xff) wr(d, 0x405000, static_cast<uint32_t>(__builtin_ctz(units))); // first vertex unit
+        if (c == 0x40) wr(d, 0x4009b0, 0x83280fff), wr(d, 0x4009b4, 0x000000a0);
+        else wr(d, 0x400820, 0x83280eff), wr(d, 0x400824, 0x000000a0);
+        switch (c) {
+        case 0x40: case 0x45:
+            wr(d, 0x4009b8, 0x0078e366), wr(d, 0x4009bc, 0x0000014c);
+            wr(d, 0x10033c, rd(d, 0x10033c) & 0xffff7fffu);
+            break;
+        case 0x41: case 0x42: wr(d, 0x400828, 0x007596ff), wr(d, 0x40082c, 0x00000108); break;
+        case 0x43: wr(d, 0x400828, 0x0072cb77), wr(d, 0x40082c, 0x00000108); break;
+        case 0x47: case 0x49: case 0x4b: wr(d, 0x400828, 0x07830610), wr(d, 0x40082c, 0x0000016a); break;
+        default: break;
+        }
+        if (is_nv44(d)) {
+            // nv44_mc_init: the instance memory window of the NV44 kind ends at the top of video memory
+            wr(d, 0x001700, rd(d, kPfbSize)), wr(d, 0x001704, 0), wr(d, 0x001708, 0), wr(d, 0x00170c, rd(d, kPfbSize));
+            if (c != 0x63 && c != 0x68) wr(d, 0x400860, 0), wr(d, 0x400864, 0);
+        }
+        wr(d, 0x400b38, 0x2ffff800), wr(d, 0x400b3c, 0x00006000);
+        wr(d, 0x40032c, 0x01000000), wr(d, 0x400220, 0x00001200);
+    } else {
+        wr(d, kGrDebug1, 0x40108700), wr(d, 0x400890, 0x00140000), wr(d, kGrDebug3, 0xf00e0431), wr(d, kGrDebug4, 0x00008000);
+        wr(d, kGrLimitViolPix, 0xf04b1f36);
+        wr(d, 0x400b80, 0x1002d888), wr(d, 0x400b88, 0x62ff007f);
+    }
+    init_tiles(d);
+    const uint32_t cfg0 = rd(d, kPfbCfg0), cfg1 = rd(d, kPfbCfg1);
+    const uint32_t lim = static_cast<uint32_t>(d->bar1_size - 1); // nv40_gr_init: the size of the aperture
+    if (c == 0x40 || !is_nv40(d)) {
+        wr(d, 0x4009a4, cfg0), wr(d, 0x4009a8, cfg1);
+        if (c == 0x40) wr(d, 0x4069a4, cfg0), wr(d, 0x4069a8, cfg1);
+        else wr(d, kGrRdiIndex, 0x00ea0000), wr(d, kGrRdiData, cfg0), wr(d, kGrRdiIndex, 0x00ea0004), wr(d, kGrRdiData, cfg1);
+        wr(d, 0x400820, 0), wr(d, 0x400824, 0), wr(d, 0x400864, lim), wr(d, 0x400868, lim);
+    } else {
+        const bool df0 = c == 0x46 || c == 0x47 || c == 0x49 || c == 0x4b || c == 0x4c || (c & 0xf0) == 0x60; // nouveau gr/nv40.c
+        if (df0) wr(d, 0x400df0, cfg0), wr(d, 0x400df4, cfg1);
+        else wr(d, 0x4009f0, cfg0), wr(d, 0x4009f4, cfg1);
+        wr(d, 0x4069f0, cfg0), wr(d, 0x4069f4, cfg1);
+        wr(d, 0x400840, 0), wr(d, 0x400844, 0), wr(d, 0x4008a0, lim), wr(d, 0x4008a4, lim);
+    }
+    wr(d, 0x400b20, 0), wr(d, 0x400b04, ~0u);
+    wr(d, kGrClipMinX, 0), wr(d, kGrClipMinY, 0), wr(d, kGrClipMaxX, 0x7fff), wr(d, kGrClipMaxY, 0x7fff);
+}
+
+// Objects bound to their subchannels and the 2D state that stays: plane mask pattern, raster operation
+void init_channel(CurieDev* d) {
+    for (uint32_t i = 0; i < kPushSkips; ++i) d->base.pixels[(d->push_off >> 2) + i] = 0;
+    d->put = d->cur = kPushSkips, d->free = ring_words(d) - d->cur;
+    d->s2d = nv04::State2d{};
+    static constexpr uint32_t kBind[] = {kScSurf2d, kObjSurf2d, kScRop, kObjRop, kScPattern, kObjPattern, kScClip, kObjClip, kScBlit, kObjBlit, kScGdi, kObjGdi};
+    for (uint32_t i = 0; i < sizeof(kBind) / sizeof(kBind[0]); i += 2) push1(d, kBind[i], kMthdObject, kHandle + kBind[i + 1]);
+    push1(d, kScRop, kRopRop, kRopMasked);
+    const uint32_t pat[] = {2, 0, 1, 0, ~0u, ~0u, ~0u}; // LE mono, 8x8, mono, colour 0, colour 1, all ones
+    push(d, kScPattern, kPatMonoFmt, pat, 7);
+    push1(d, kScGdi, kGdiMonoFmt, 2);
+    push_kick(d);
+}
+
+} // namespace
+
+void curie_wait_idle(FbDev* self) {
+    CurieDev* d = dev_of(self);
+    push_kick(d);
+    (void)wait_for(d, engine_idle, "idle");
+}
+
+namespace {
+
+// Engine, channel and hooks of a card whose chipset, memory and apertures are known
+void init_card(CurieDev* d) {
+    wr(d, kPmcIntrEn, 0);
+    wr(d, kPmcEnable, 0xffff00ffu), wr(d, kPmcEnable, 0xffffffffu);
+    wr(d, kPtimerIntrEn, 0), wr(d, kPtimerIntr, ~0u);
+    if (d->chipset >= 0x41) nv::timer_init(d->mmio); // NV30 and NV40 keep the clock the VBIOS gave PTIMER
+    init_objects(d);
+    init_pgraph(d);
+    init_pfifo(d, obj_at(d, kObjPush) >> 4, is_nv40(d) ? kPush1Dma40 : kPush1Dma30, kFetch);
+    init_channel(d);
+
+    FbDev& b = d->base;
+    b.vram_bytes = d->usable;
+    b.hw_present = b.hw_2d_accel = true;
+    b.hw_status = curie_status;
+    b.hw_flush = curie_flush, b.hw_wait_idle = curie_wait_idle;
+    b.hw_fence = curie_fence, b.hw_fence_passed = curie_fence_passed;
+    b.scanout_align = 4096;
+    b.depths = kDepth8 | kDepth15 | kDepth16 | kDepth32; // the CRTC scans no packed 24 bit pixels
+    nv04::Hooks2d<CurieDev>::attach(b);
+    curie_wait_idle(&b); // the channel runs
+}
+
+} // namespace
+
+// A card whose registers, aperture and chipset are known (the probe, the host test): memory, engine, display
+bool open_card(CurieDev* d) {
+    d->base.name = "nv-curie";
+    d->ops = d->chipset >= 0x40 ? &kOpsNv40 : &kOpsNv30;
+    d->crystal = nv::crystal_khz(d->mmio);
+    d->vram = d->mmio.rd(kPfbSize) & 0xff000000u;
+    d->vram_size = d->vram;
+    if (d->vram < (16u << 20) || d->bar1_size < (16u << 20)) return false;
+    // the push buffer and the cursor below the instance memory and within the aperture
+    const uint64_t top = d->vram - kRaminTop < d->bar1_size ? d->vram - kRaminTop : d->bar1_size;
+    d->push_off = static_cast<uint32_t>(top - kPushBytes) & ~4095u;
+    d->cursor_off = (d->push_off - kCursorBytes) & ~2047u;
+    d->usable = d->cursor_off;
+    d->base.pixels = reinterpret_cast<volatile uint32_t*>(d->bar1);
+    if (d->ring) usr::KlogLine(*d->ring).s("[nv-curie] ").u(d->vram >> 20).s(" MB, crystal ").u(d->crystal).s(" kHz");
+    init_card(d);
+    return display_init(d);
+}
+
+} // namespace fb::curie
+
+namespace fb {
+using namespace curie;
+
+// GeForce FX (NV3x), GeForce 6 and 7 (NV4x, G7x) and their IGPs; others return nullptr
+FbDev* probe_nv_curie_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
+    const uintptr_t regs = abi::pci_bar_va(p, 0), fb_va = abi::pci_bar_va(p, 1);
+    if (!regs || !fb_va || p.bar[0].map_size < (16u << 20)) return nullptr;
+    const nv::Mmio m(reinterpret_cast<volatile uint32_t*>(regs));
+    // the GPU stays little-endian: big-endian hosts swap each access (nouveau switches it to the host's order instead)
+    if (m.rd(kPmcBoot1)) m.wr(kPmcBoot1, 0);
+    const uint32_t boot0 = m.rd(kPmcBoot0);
+    const uint32_t chipset = boot0 & 0x1f000000u ? (boot0 & 0x1ff00000u) >> 20 : 0;
+    const Chip* chip = chip_of(chipset);
+    if (!chip) return nullptr;
+    CurieDev& d = g_curie;
+    d.~CurieDev();
+    new (&d) CurieDev(); // a card before this one may have failed half way
+    d.ring = &ring, d.sys.init(&ring);
+    d.mmio = m;
+    d.chipset = chipset, d.pci_device = p.device;
+    d.bar1 = reinterpret_cast<volatile uint8_t*>(fb_va), d.bar1_size = p.bar[1].map_size;
+    usr::KlogLine(ring).s("[nv-curie] ").s(chip->name).s(" (").x(p.device, 4).s("), aperture ").u(static_cast<uint32_t>(d.bar1_size >> 20)).s(" MB");
+    if (!open_card(&d)) return nullptr;
+    return &d.base;
+}
+
+} // namespace fb
