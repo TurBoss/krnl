@@ -177,6 +177,9 @@ constexpr PciFbDriverEntry kNativeGpuDrivers[] = {
     // Intel i810, i810-DC100, i810E, i815
     {abi::kPciVendIntel, 0x7121u, probe_intel_i810_pci}, {abi::kPciVendIntel, 0x7123u, probe_intel_i810_pci},
     {abi::kPciVendIntel, 0x7125u, probe_intel_i810_pci}, {abi::kPciVendIntel, 0x1132u, probe_intel_i810_pci},
+    // Intel i740: AGP, and PCI boards with a PCI-AGP bridge (Real3D StarFighter PCI)
+    {abi::kPciVendIntel, abi::kPciDevI740Agp, probe_intel_i740_pci}, {abi::kPciVendIntel, abi::kPciDevI740Pci, probe_intel_i740_pci},
+    {abi::kPciVendReal3d, abi::kPciDevI740Pci, probe_intel_i740_pci},
     // ATI Rage 128: GL/VR, 4X, Pro, Pro Ultra, Mobility M3/M4
     {abi::kPciVendAti, 0x4C45u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x4C46u, probe_ati_rage128_pci},
     {abi::kPciVendAti, 0x4D46u, probe_ati_rage128_pci}, {abi::kPciVendAti, 0x4D4Cu, probe_ati_rage128_pci},
@@ -374,6 +377,7 @@ FbDev* map_and_probe(abi::IoRing& ring, const char* ln, FbDev* (*probe)(abi::IoR
     if (probe == probe_3dfx_voodoo_pci) q.aux[1] = 1u << 1; // BAR0 registers, BAR1 the frame buffer with the ring
     if (probe == probe_nv_nv1_pci) q.aux[1] = 0u; // NV1 BAR0: registers, channel FIFO and VRAM in one, uncached
     if (probe == probe_powervr_kyro_pci) q.aux[1] = 1u; // KYRO BAR0 VRAM, BAR1 registers
+    if (probe == probe_intel_i740_pci) q.aux[1] = 1u; // i740 BAR0 local memory, BAR1 registers
     const auto pid = static_cast<uint32_t>(usr::ring_call(ring, usr::make_sqe(abi::OpCode::kGetId, 0, 0, 0, 0, 108)));
     // Fails when another process drives the function. Its owner keeps bus mastering when an earlier driver ends late.
     if (usr::pci_bind(ring, ln, "gpu-srv", pid) < 0) return nullptr;

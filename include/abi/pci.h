@@ -196,6 +196,8 @@ constexpr uint16_t kPciStsInterrupt = 1u << 3;
 // Common PCI Vendor IDs
 constexpr uint16_t kPciVendVirtio   = 0x1AF4u;
 constexpr uint16_t kPciVendIntel    = 0x8086u;
+constexpr uint16_t kPciVendReal3d   = 0x003Du; // Real3D (Lockheed Martin): i740 PCI boards
+constexpr uint16_t kPciDevI740Agp = 0x7800u, kPciDevI740Pci = 0x00D1u; // Intel i740; PCI: 003d (xf86-video-i740) or 8086 (Linux i740fb)
 constexpr uint16_t kPciVendQemu     = 0x1B36u;
 constexpr uint16_t kPciVendBochs    = 0x1234u;
 constexpr uint16_t kPciVendRealtek  = 0x10ECu;

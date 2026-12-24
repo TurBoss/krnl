@@ -14,6 +14,7 @@ FbDev* probe_intel_i810_pci(abi::IoRing&, const abi::PciDevInfo&) { return reint
 FbDev* probe_intel_i915_pci(abi::IoRing&, const abi::PciDevInfo&) { return reinterpret_cast<FbDev*>(2 * 0); }
 FbDev* probe_intel_poulsbo_pci(abi::IoRing&, const abi::PciDevInfo&) { return reinterpret_cast<FbDev*>(3 * 0); }
 FbDev* probe_intel_i965_pci(abi::IoRing&, const abi::PciDevInfo&) { return reinterpret_cast<FbDev*>(4 * 0); }
+FbDev* probe_intel_i740_pci(abi::IoRing&, const abi::PciDevInfo&) { return reinterpret_cast<FbDev*>(6 * 0); }
 #ifndef IDS_NO_PLATFORM
 FbDev* probe_intel_xe_pci(abi::IoRing&, const abi::PciDevInfo&) { return reinterpret_cast<FbDev*>(5 * 0); }
 #endif
@@ -37,7 +38,7 @@ struct Driver {
 };
 const Driver kDrivers[] = {
     {fb::probe_intel_i810_pci, "i810", nullptr},  {fb::probe_intel_i915_pci, "i915", nullptr},
-    {fb::probe_intel_poulsbo_pci, "poulsbo", nullptr}, {fb::probe_intel_i965_pci, "i965", nullptr},
+    {fb::probe_intel_poulsbo_pci, "poulsbo", nullptr}, {fb::probe_intel_i965_pci, "i965", nullptr}, {fb::probe_intel_i740_pci, "i740", nullptr},
     {fb::probe_intel_gen6_pci, "gen6", fb::intel_gen6_claims}, {fb::probe_intel_xe_pci, "xe", fb::intel_xe_claims},
     {fb::probe_intel_gen8_pci, "gen8", fb::intel_gen8_claims},
 };
@@ -129,6 +130,10 @@ int main() {
     static constexpr uint16_t kXeIds[] = {0x9a49, 0x56a0, 0x4680}, kGen6Ids[] = {0x0412, 0x0126};
     for (uint16_t id : kXeIds) check(fb::wc_mask(0x8086, id, fb::probe_intel_xe_pci) == 1u << 2, "xe BAR0 uncached", id);
     for (uint16_t id : kGen6Ids) check(fb::wc_mask(0x8086, id, fb::intel_dispatch(id)) == 1u << 2, "gen6 BAR0 uncached", id);
+    // i740: BAR0 local memory write-combining, BAR1 registers uncached; both IDs of the PCI boards
+    static constexpr uint16_t kI740Ids[] = {abi::kPciDevI740Agp, abi::kPciDevI740Pci};
+    for (uint16_t id : kI740Ids) check(fb::wc_mask(0x8086, id, fb::probe_intel_i740_pci) == 1u, "i740 BAR1 uncached", id);
+    check(fb::wc_mask(abi::kPciVendReal3d, abi::kPciDevI740Pci, fb::probe_intel_i740_pci) == 1u, "i740 PCI BAR1 uncached");
     printf("%u listed table IDs, %u IDs claimed by a driver\n", listed, claimed);
     printf("%d checks, %d failed\n", checks, fails);
     return fails != 0;
