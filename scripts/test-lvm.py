@@ -171,6 +171,7 @@ class Guest:
         self.qemu = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.log = ''
         if PROMPT.decode() not in self.until_prompt(120):
+            self.power_off()
             raise RuntimeError(f'no shell prompt\n{self.log[-3000:]}')
         self.monitor = socket.socket(socket.AF_UNIX)
         self.monitor.connect(monitor)
