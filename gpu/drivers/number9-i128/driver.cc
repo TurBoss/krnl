@@ -1,5 +1,5 @@
-// Number Nine Revolution IV (T2R4, Imagine 128 Series 4 "SilverHammer") and Revolution 3D (T2R, Series 3): probe, memory sizing,
-// display lists or direct register writes of the drawing engine, idle and lockups
+// Number Nine Revolution IV (T2R4, Imagine 128 Series 4 "SilverHammer"), Revolution 3D (T2R, Series 3), Imagine 128 and
+// Series 2: probe, memory sizing, display lists or direct register writes of the drawing engine, idle and lockups
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -14,8 +14,10 @@ namespace fb::i128 {
 I128Dev g_i128;
 
 constexpr Chip kChips[] = {
-    {abi::kPciDevNumber9I128T2r4, "Revolution IV", Dac::kSilverHammer, kMaxClock, &kPllSilverHammer, true, true},
-    {abi::kPciDevNumber9I128T2r, "Revolution 3D", Dac::kIbm526, kMaxClockIbm526, &kPllIbm526, false, false},
+    {abi::kPciDevNumber9I128T2r4, "Revolution IV", 4, kMaxClock, true, true},
+    {abi::kPciDevNumber9I128T2r, "Revolution 3D", 3, kMaxClockIbm526, false, false},
+    {abi::kPciDevNumber9I128_2, "Imagine 128 Series 2", 2, kMaxClockIbm526, false, true},
+    {abi::kPciDevNumber9I128, "Imagine 128", 1, kMaxClockI128, false, true},
 };
 
 const Chip* chip_for(uint16_t device) {
@@ -234,24 +236,37 @@ static void hw_init(I128Dev* d) {
     io_w32(d, kIoConfig1, c1 | kC1Ew0);
 }
 
-// T2R: by the subsystem id, else 2 MB doubled by the 128 bit bus and by two banks (xf86-video-i128 i128_driver.c:1218-1244)
-static uint32_t t2r_vram(uint32_t subsys_dev, uint32_t config1, uint32_t id) {
-    static constexpr uint8_t kMb[8] = {4, 8, 12, 20, 8, 12, 16, 24};
-    if (!(subsys_dev & 0xfff0u)) return uint32_t{kMb[subsys_dev & 7u]} << 20;
+// 2 MB doubled by the 128 bit bus and by two banks (xf86-video-i128 i128_driver.c:1239-1245)
+static uint32_t banks_vram(uint32_t config1, uint32_t id) {
     return 2u << 20 << (config1 & kC1Bus128 ? 1 : 0) << (id & kIdBanks2 ? 1 : 0);
 }
 
-// Memory type and size; false: not usable
-bool size_memory(I128Dev* d, uint32_t subsys_dev, uint64_t bar) {
-    if (d->chip->dac == Dac::kSilverHammer) {
-        d->mem = Mem::kSgram, d->vram = ((subsys_dev & 7u) + 1u) << 22; // 4 MB per step, as the X driver has it
-    } else {
+// T2R: by the subsystem id, else as the earlier boards (i128_driver.c:1218-1237)
+static uint32_t t2r_vram(uint32_t subsys_dev, uint32_t config1, uint32_t id) {
+    static constexpr uint8_t kMb[8] = {4, 8, 12, 20, 8, 12, 16, 24};
+    if (!(subsys_dev & 0xfff0u)) return uint32_t{kMb[subsys_dev & 7u]} << 20;
+    return banks_vram(config1, id);
+}
+
+// Memory type and size; false: not usable. Series 2 boards with subsystem 8 and I/O and memory decoding on have DRAM
+// (i128_driver.c:692-704), the other series 1 and 2 boards VRAM.
+bool size_memory(I128Dev* d, uint32_t subsys_dev, uint64_t bar, uint32_t pci_cmd) {
+    const uint32_t c1 = io_r32(d, kIoConfig1), id = io_r32(d, kIoId);
+    switch (d->chip->series) {
+    case 4: d->mem = Mem::kSgram, d->vram = ((subsys_dev & 7u) + 1u) << 22; break; // 4 MB per step, as the X driver has it
+    case 3:
         d->mem = (io_r32(d, kIoConfig2) & kC2MemMask) == kC2Sgram ? Mem::kSgram : Mem::kWram;
-        d->vram = t2r_vram(subsys_dev, io_r32(d, kIoConfig1), io_r32(d, kIoId));
+        d->vram = t2r_vram(subsys_dev, c1, id);
+        break;
+    default:
+        d->mem = d->chip->series == 2 && (pci_cmd & 3u) == 3u && subsys_dev == 8u ? Mem::kDram : Mem::kVram;
+        d->vram = banks_vram(c1, id);
     }
     if (bar < d->vram) d->vram = static_cast<uint32_t>(bar);
     return d->vram >= (d->chip->lists ? 4u << 20 : 2u << 20);
 }
+
+const char* mem_name(Mem m) { return m == Mem::kSgram ? "SGRAM" : m == Mem::kWram ? "WRAM" : m == Mem::kDram ? "DRAM" : "VRAM"; }
 
 } // namespace fb::i128
 
@@ -272,10 +287,11 @@ FbDev* probe_number9_i128_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
         if (abi::pci_bar_is_io(p, i) && p.bar[i].size >= 0x40) d.io_port = abi::pci_bar_port(p, i);
     decoders_on(&d);
     const uint32_t bdf = abi::pci_encode_bdf(p.bus, p.slot, p.func);
-    uint32_t subsys = 0;
+    uint32_t subsys = 0, cmd = 0;
     (void)usr::pci_cfg_read32(ring, bdf, abi::kPciRegSubsys, &subsys);
-    if (!size_memory(&d, subsys >> 16, p.bar[0].map_size)) return nullptr;
-    usr::KlogLine(ring).s("[i128] ").s(chip->name).s(", ").u(d.vram >> 20).s(" MB ").s(d.mem == Mem::kSgram ? "SGRAM" : "WRAM")
+    (void)usr::pci_cfg_read32(ring, bdf, abi::kPciRegCommand, &cmd);
+    if (!size_memory(&d, subsys >> 16, p.bar[0].map_size, cmd & 0xffffu)) return nullptr;
+    usr::KlogLine(ring).s("[i128] ").s(chip->name).s(", ").u(d.vram >> 20).s(" MB ").s(mem_name(d.mem))
         .s(", configuration ").s(d.io_port ? "in I/O space" : "through its memory mirror");
     if (!dac_detect(&d)) return nullptr;
 

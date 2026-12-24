@@ -1,5 +1,4 @@
-// Number Nine Revolution IV (T2R4) and Revolution 3D (T2R): CRT controller, SilverHammer and IBM RGB526 DAC and PLL, DDC,
-// scanout flips
+// Number Nine Imagine 128 boards: CRT controller, SilverHammer and IBM RGB526/528 DAC and PLL, DDC, scanout flips
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -58,12 +57,13 @@ void load_palette(I128Dev* d, uint32_t depth) {
     }
 }
 
-// The SilverHammer DAC (memory clock at 95 MHz) or the T2R's IBM RGB526 as the X driver programs them, pixel clock at
-// PLL 2 (i128IBMDAC.c:249-450 IBM RGB52x, 452-640 SilverHammer)
+// The SilverHammer DAC (memory clock at 95 MHz) or the IBM RGB526/528 as the X driver programs them, pixel clock at PLL 2
+// (i128IBMDAC.c:249-450 IBM RGB52x, 452-640 SilverHammer)
 bool program_dac(I128Dev* d, const modes::ModeTiming& m, uint32_t depth) {
-    const bool sh = d->chip->dac == Dac::kSilverHammer, sgram = d->mem == Mem::kSgram;
+    const bool sh = d->dac == Dac::kSilverHammer, ibm528 = d->dac == Dac::kIbm528, sgram = d->mem == Mem::kSgram;
+    const bool dram = d->mem == Mem::kDram;
     uint32_t pm, pn, df, got;
-    if (!pll_values(*d->chip->pll, m.clock, pm, pn, df, got)) return false;
+    if (!pll_values(pll_of(d->dac), m.clock, pm, pn, df, got)) return false;
     const uint32_t ctl = greg(d, kIdxCtl) & 0xffu, hi = greg(d, kIdxH) & 0xffu, lo = greg(d, kIdxL) & 0xffu;
     greg_w(d, kPelMask, 0xff);
     greg_w(d, kIdxH, 0), greg_w(d, kIdxCtl, 0);
@@ -78,16 +78,19 @@ bool program_dac(I128Dev* d, const modes::ModeTiming& m, uint32_t depth) {
     dac_w(d, kDacSync, (m.flags & modes::kModePHSync ? 0x10u : 0u) | (m.flags & modes::kModePVSync ? 0x20u : 0u));
     dac_w(d, kDacHsyncPos, 1);
     dac_w(d, kDacPwrMgmt, 0);
-    dac_w(d, kDacOp, 0);
+    dac_w(d, kDacOp, ibm528 ? 0x02 : 0); // fast slew
     dac_w(d, kDacPalCtrl, 0);
     dac_w(d, kDacSysclk, 1);
-    dac_w(d, kDacMisc1, (dac_r(d, kDacMisc1) & 0xbcu) | (sh ? 0u : 0x20u) | (sgram ? 0u : 1u));
-    dac_w(d, kDacMisc2, !sh && sgram && depth > 16 ? 0x07 : 0x47); // 8 bit DAC; the IBM one with SGRAM above 16 bpp without 0x40
+    dac_w(d, kDacMisc1, (dac_r(d, kDacMisc1) & 0xbcu) | (sh ? 0u : 0x20u) | (sgram || dram ? 0u : ibm528 ? 3u : 1u));
+    // 8 bit DAC; DRAM, and IBM ones with SGRAM, above 16 bpp without 0x40
+    dac_w(d, kDacMisc2, (dram || (!sh && sgram)) && depth > 16 ? 0x07 : 0x47);
     dac_w(d, kDacMisc3, 0), dac_w(d, kDacMisc4, 0);
+    // memory clock: the X driver leaves the IBM RGB528's to the BIOS
     if (sh) dac_w(d, kDacSysRefDiv, 0x08), dac_w(d, kDacSysVcoDiv, 0x50);
+    else if (ibm528) {}
     else if (sgram) dac_w(d, kDacSysRefDiv, 0x09), dac_w(d, kDacSysVcoDiv, 0x83);
     else dac_w(d, kDacSysRefDiv, 0x08), dac_w(d, kDacSysVcoDiv, 0x41); // 52 MHz
-    sleep_ms(d, 50);
+    if (!ibm528) sleep_ms(d, 50);
     const uint32_t fmt = dac_r(d, kDacPixFmt) & 0xf8u;
     if (depth == 32) dac_w(d, kDacPixFmt, fmt | 6u), dac_w(d, kDac32bpp, 0x03);
     else if (depth != 8) dac_w(d, kDacPixFmt, fmt | 4u), dac_w(d, kDac16bpp, depth == 15 ? 0xc5 : 0xc7);
@@ -96,28 +99,46 @@ bool program_dac(I128Dev* d, const modes::ModeTiming& m, uint32_t depth) {
     return true;
 }
 
-// WRAM boards above 4 MB: a scanout across 4 MB has a row start there
+// WRAM and VRAM boards above 4 MB: a scanout across 4 MB has a row start there
 bool split_ok(const I128Dev* d, uint64_t off, uint64_t bytes, uint32_t pitch) {
-    if (d->mem != Mem::kWram || d->vram <= kWramSplit || off >= kWramSplit || off + bytes <= kWramSplit) return true;
+    if ((d->mem != Mem::kWram && d->mem != Mem::kVram) || d->vram <= kWramSplit || off >= kWramSplit || off + bytes <= kWramSplit) return true;
     return (kWramSplit - off) % pitch == 0;
+}
+
+const char* dac_name(Dac dac) {
+    return dac == Dac::kSilverHammer ? "SilverHammer" : dac == Dac::kIbm526 ? "IBM RGB526" : dac == Dac::kIbm528 ? "IBM RGB528" : "TI TVP3025";
 }
 
 } // namespace
 
-// The IBM RGB526 answers 2 at its id index (i128_driver.c:891-922); the T2R4's DAC is part of the chip
+// The T2R4's DAC is part of the chip, the T2R has an IBM RGB526; series 1 and 2 boards with two memory banks an IBM RGB528,
+// the others a TI TVP3025 (series 1) or an IBM RGB526 (series 2) (i128_driver.c:815-836). IBM DACs answer 2 at their id
+// index (i128_driver.c:891-957). The X driver has no mode setting for the TVP3025 (I128ProgramTi3025, i128IBMDAC.c:244).
 bool dac_detect(I128Dev* d) {
-    if (d->chip->dac == Dac::kSilverHammer) return true;
-    const uint32_t hi = greg(d, kIdxH) & 0xffu, lo = greg(d, kIdxL) & 0xffu;
-    greg_w(d, kIdxH, 0);
-    const uint8_t id = dac_r(d, kDacId);
-    greg_w(d, kIdxL, lo), greg_w(d, kIdxH, hi);
-    if (id == kDacIdIbm52x) return true;
-    // a TI TVP3025 as on the Imagine 128 (i128_driver.c:851-856) has no mode setting in the X driver either
+    const uint32_t series = d->chip->series;
+    if (series == 4) return d->dac = Dac::kSilverHammer, true;
+    const bool banks2 = io_r32(d, kIoId) & kIdBanks2;
+    d->dac = series == 3 ? Dac::kIbm526 : banks2 ? Dac::kIbm528 : series == 2 ? Dac::kIbm526 : Dac::kTi3025;
+    uint8_t id = 0;
+    if (d->dac != Dac::kTi3025) {
+        const uint32_t hi = greg(d, kIdxH) & 0xffu, lo = greg(d, kIdxL) & 0xffu;
+        greg_w(d, kIdxH, 0);
+        id = dac_r(d, kDacId);
+        greg_w(d, kIdxL, lo), greg_w(d, kIdxH, hi);
+        if (id == kDacIdIbm52x) {
+            if (d->ring) usr::KlogLine(*d->ring).s("[i128] ").s(dac_name(d->dac)).s(" DAC, up to ").u(max_clock(d) / 1000).s(" MHz");
+            return true;
+        }
+    }
     greg_w(d, kTiIndex, kTiId);
     const bool ti = (greg(d, kTiData) & 0xffu) == kTiTvp3025;
-    if (d->ring) usr::KlogLine(*d->ring).s("[i128] no IBM RGB526 DAC (id ").x(id, 2).s(ti ? "), a TI TVP3025: not supported" : "): DAC not supported");
+    if (!d->ring) return false;
+    if (d->dac == Dac::kTi3025) usr::KlogLine(*d->ring).s(ti ? "[i128] TI TVP3025 DAC: not supported, no mode setting known" : "[i128] no TI TVP3025 DAC: DAC not supported");
+    else usr::KlogLine(*d->ring).s("[i128] no ").s(dac_name(d->dac)).s(" DAC (id ").x(id, 2).s(ti ? "), a TI TVP3025: not supported" : "): DAC not supported");
     return false;
 }
+
+uint32_t max_clock(const I128Dev* d) { return d->chip->series == 1 && d->vram == 8u << 20 ? kMaxClockIbm526 : d->chip->max_clock; }
 
 // M, N and the divider of the pixel PLL closest to khz, within 1 %
 bool pll_values(const Pll& pll, uint32_t khz, uint32_t& m, uint32_t& n, uint32_t& df, uint32_t& out_khz) {
@@ -142,21 +163,21 @@ bool pll_values(const Pll& pll, uint32_t khz, uint32_t& m, uint32_t& n, uint32_t
 bool i128_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
     I128Dev* d = dev_of(self);
     if (!(self->depths & depth_bit(depth))) return false;
-    const bool sh = d->chip->dac == Dac::kSilverHammer, sgram = d->mem == Mem::kSgram;
+    const bool sh = d->dac == Dac::kSilverHammer, sgram = d->mem == Mem::kSgram, dram = d->mem == Mem::kDram;
     const uint32_t cpp = depth_bpp(depth) / 8;
-    // T2R: pitch in steps of 256 bits (SGRAM) or 1024 bits (WRAM), 256 to 2048 pixels (i128_driver.c:1029-1036)
-    const uint32_t align = sh ? 16u : sgram ? 32u : 128u;
+    // series 1-3: pitch in steps of 256 bits, WRAM 1024 bits, 256 to 2048 pixels (i128_driver.c:1029-1036)
+    const uint32_t align = sh ? 16u : d->mem == Mem::kWram ? 128u : 32u;
     uint32_t pitch = (width * cpp + align - 1) & ~(align - 1);
     if (!sh) {
         if (width > 2048) return false;
         if (pitch < 256 * cpp) pitch = 256 * cpp;
     }
     modes::ModeTiming m;
-    if (!modes::mode_pick(g_edid.valid ? &g_edid : nullptr, width, height, d->chip->max_clock, m) || m.flags & modes::kModeInterlace) return false;
+    if (!modes::mode_pick(g_edid.valid ? &g_edid : nullptr, width, height, max_clock(d), m) || m.flags & modes::kModeInterlace) return false;
     if (uint64_t{pitch} * height > d->list_off || !split_ok(d, 0, uint64_t{pitch} * height, pitch)) return false;
-    // pixels per DAC transfer: 64 bits, the IBM RGB526 with SGRAM 32 bits (i128init.c:396-406)
-    const uint32_t iclock = (sh || !sgram ? 64 : 32) / (cpp * 8);
-    if (m.hdisplay % iclock || m.htotal % iclock || m.hsync_start % iclock || m.hsync_end % iclock) return false;
+    // pixels per DAC transfer: 64 bits, the IBM RGB528 128 bits, the IBM RGB526 with SGRAM or DRAM 32 bits (i128init.c:396-406)
+    const uint32_t iclock = (d->dac == Dac::kIbm528 ? 128 : !sh && (sgram || dram) ? 32 : 64) / (cpp * 8);
+    if (m.hdisplay % iclock) return false; // blanking and sync in whole transfers as the X driver truncates them (i128init.c:413-416)
     i128_wait_idle(self);
 
     // Configuration as the X driver sets it (i128_driver.c:678-716, i128init.c:384-390)
@@ -170,15 +191,22 @@ bool i128_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t dep
     greg_w(d, kCrtHfp, (m.hsync_start - m.hdisplay) / iclock), greg_w(d, kCrtHs, (m.hsync_end - m.hsync_start) / iclock);
     greg_w(d, kCrtVac, m.vdisplay), greg_w(d, kCrtVbl, m.vtotal - m.vdisplay);
     greg_w(d, kCrtVfp, m.vsync_start - m.vdisplay), greg_w(d, kCrtVs, m.vsync_end - m.vsync_start);
-    greg_w(d, kCrt1Con, 0x70u | (sh ? 0u : kCrt1T2r)); // no flat panel, no sync on green
-    greg_w(d, kCrt2Con, sgram ? 0x20000100u : 0x00040100u); // i128init.c:433-437
+    greg_w(d, kCrt1Con, 0x70u | (d->chip->series == 3 ? kCrt1T2r : 0u)); // no flat panel, no sync on green
+    // VRAM: split transfers for rows that are no power of two or above 4 KB (i128init.c:433-446)
+    uint32_t crt2 = sgram || dram ? 0x20000100u : 0x00040100u;
+    if (d->mem == Mem::kVram) {
+        const uint32_t row_px = pitch / cpp;
+        crt2 |= 1u | (d->vram == 2u << 20 ? 2u : 0u) | ((row_px & (row_px - 1)) || pitch > 4096 ? 0x01000000u : 0u);
+    }
+    greg_w(d, kCrt2Con, crt2);
     greg_w(d, kCrtZoom, 0);
     const uintptr_t mw = d->regs + kRbaseW;
     uint32_t code = 8; // 2 MB: 9, 4 MB: 0xa, ... (i128init.c:467-492)
     while ((1u << 20 << (code - 8)) < d->vram) ++code;
     w32(mw, kMw0Ctrl, 0), w32(mw, kMw0Sz, code), w32(mw, kMw0Pge, 0), w32(mw, kMw0Org, 0);
     w32(mw, kMw0Msrc, 0), w32(mw, kMw0Wkey, 0), w32(mw, kMw0Kdat, 0), w32(mw, kMw0Mask, ~0u);
-    io_w32(d, kIoVgaCtl, (io_r32(d, kIoVgaCtl) & 0xff00u) | 0x82u); // the graphics core owns memory
+    // the graphics core owns memory; series 1 and 2 of revision 0 have no VGA_CTL (i128init.c:502-520)
+    if (d->chip->series >= 3 || (io_r32(d, kIoId) & 7u)) io_w32(d, kIoVgaCtl, (io_r32(d, kIoVgaCtl) & 0xff00u) | 0x82u);
     if (sgram) {
         io_w32(d, kIoSgram, sgram_init & ~kSgramGo);
         sleep_ms(d, 5);
@@ -212,10 +240,10 @@ bool i128_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
 }
 
 bool i128_display_init(I128Dev* d) {
-    read_edid(d);
+    if (d->chip->series != 1) read_edid(d); // the Imagine 128 has no DDC (i128_driver.c:770-773)
     modes::ModeTiming pref;
     uint32_t w = 1024, h = 768;
-    if (g_edid.valid && modes::mode_preferred(g_edid, d->chip->max_clock, pref)) w = pref.hdisplay, h = pref.vdisplay;
+    if (g_edid.valid && modes::mode_preferred(g_edid, max_clock(d), pref)) w = pref.hdisplay, h = pref.vdisplay;
     // 32 bpp where front, back and depth buffer fit (without 3D: front and back), else 16
     static constexpr uint32_t kDepths[] = {32, 16};
     const uint32_t buffers = d->chip->lists ? 3 : 2;

@@ -1,6 +1,6 @@
 // Host test of the Revolution IV driver: the display lists it sends to a model of the card give the picture the software
-// pipe draws from the same state and triangles; mode setting, PLL and DDC against the registers; the Revolution 3D's memory
-// sizing, IBM RGB526 DAC, mode setting and 2D through the registers
+// pipe draws from the same state and triangles; mode setting, PLL and DDC against the registers; memory sizing, IBM RGB52x
+// DACs, mode setting and 2D through the registers of the Revolution 3D, Imagine 128 and Imagine 128 Series 2
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -215,14 +215,14 @@ constexpr uint32_t kT2rVram = 8u << 20;
 // A T2R board: the IBM RGB526 answers 2 at its id index, the 2D registers hold what the BIOS left
 void open_t2r(bool wram, uint32_t vram = kT2rVram) {
     g_emu = emu::Card{};
-    g_emu.t2r = true, g_emu.wram = wram;
+    g_emu.series = 3, g_emu.wram = wram, g_emu.sgram = !wram;
     g_emu.vram.assign(vram, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
     g_emu.dac[fb::kDacId] = fb::kDacIdIbm52x;
     for (const uint32_t r : {fb::kDePge, fb::kDeMsrc, fb::kDeWkey, fb::kRmsk, fb::kXy4}) g_emu.D(r) = 0x5a5a0001u;
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
     fb::I128Dev& d = g_i128;
     d = fb::I128Dev{};
-    d.chip = fb::chip_for(abi::kPciDevNumber9I128T2r), d.mem = wram ? fb::Mem::kWram : fb::Mem::kSgram, d.direct = true;
+    d.chip = fb::chip_for(abi::kPciDevNumber9I128T2r), d.mem = wram ? fb::Mem::kWram : fb::Mem::kSgram, d.direct = true, d.dac = fb::Dac::kIbm526;
     d.regs = 0x1000, d.vram = vram, d.list_off = vram;
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), d.base.vram_bytes = d.list_off;
     d.base.width = kW, d.base.height = kH, d.base.pitch = kW * 4, d.base.mode_missing = on_missing;
@@ -343,10 +343,9 @@ void test_t2r_display(bool wram) {
     check(fb::i128_hw_set_scanout(&b, 0x300000, false) && fb::i128_hw_set_scanout(&b, 0x300010, false) != wram, "%s: scanout across 4 MB", g_where.c_str());
 }
 
-// Copies right in their own rows without right to left BITBLT, at every pixel size: memmove
-void test_t2r_overlap(uint32_t rounds) {
-    open_t2r(false);
-    g_where = "T2R overlapping copies";
+// Copies right in their own rows, at every pixel size: memmove; the T2R without right to left BITBLT
+void test_overlap(uint32_t rounds, const char* where) {
+    g_where = where;
     uint32_t bad = 0;
     for (uint32_t i = 0; i < rounds; ++i) {
         const uint32_t cpp = 1u << rnd(3), pitch = 16 * (8 + rnd(100)), w = 1 + rnd(pitch / cpp - 1), h = 1 + rnd(40);
@@ -361,13 +360,203 @@ void test_t2r_overlap(uint32_t rounds) {
         bad += !ok || !std::equal(want.begin(), want.end(), g_emu.vram.begin());
     }
     check(!bad, "%u of %u overlapping copies", bad, rounds);
-    printf("T2R overlapping copies: %lu blits\n", static_cast<unsigned long>(g_emu.blits));
+    printf("%s: %lu blits\n", where, static_cast<unsigned long>(g_emu.blits));
 }
 
 void test_t2r(uint32_t rounds) {
-    test_pll_ibm526(), test_t2r_memory(), test_t2r_dac(), test_t2r_display(false), test_t2r_display(true), test_t2r_overlap(rounds);
+    test_pll_ibm526(), test_t2r_memory(), test_t2r_dac(), test_t2r_display(false), test_t2r_display(true);
+    open_t2r(false), test_overlap(rounds, "T2R overlapping copies");
     for (const bool wram : {false, true}) {
         open_t2r(wram);
+        test_2d(rounds);
+        printf("%-20s 2D: %lu fills, %lu blits\n", g_rig.name.c_str(), static_cast<unsigned long>(g_emu.fills), static_cast<unsigned long>(g_emu.blits));
+    }
+}
+
+// --- Imagine 128 and Imagine 128 Series 2 ---
+
+struct I128Board {
+    const char* name;
+    uint8_t series;
+    fb::Mem mem;
+    bool banks2;     // ID bit 10: two memory banks and an IBM RGB528
+    uint32_t id_rev; // ID bits 2:0, 0: no VGA_CTL
+};
+constexpr I128Board kI128Boards[] = {
+    {"Imagine 128", 1, fb::Mem::kVram, true, 1},
+    {"Imagine 128-II VRAM", 2, fb::Mem::kVram, false, 0},
+    {"Imagine 128-II DRAM", 2, fb::Mem::kDram, true, 2},
+};
+constexpr uint32_t kI128Vram = 8u << 20;
+
+uint32_t& io_reg(uint32_t off) { return g_emu.reg[(fb::kRbaseI + fb::kIoMirror + off) / 4]; }
+
+// A board with an IBM DAC, the 2D registers hold what the BIOS left
+void open_i128(const I128Board& bd, uint32_t vram = kI128Vram) {
+    g_emu = emu::Card{};
+    g_emu.series = bd.series, g_emu.sgram = false;
+    g_emu.vram.assign(vram, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
+    g_emu.dac[fb::kDacId] = fb::kDacIdIbm52x;
+    io_reg(fb::kIoId) = (bd.banks2 ? fb::kIdBanks2 : 0u) | bd.id_rev;
+    for (const uint32_t r : {fb::kDePge, fb::kDeMsrc, fb::kDeWkey, fb::kRmsk, fb::kXy4}) g_emu.D(r) = 0x5a5a0001u;
+    g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
+    fb::I128Dev& d = g_i128;
+    d = fb::I128Dev{};
+    d.chip = fb::chip_for(bd.series == 1 ? abi::kPciDevNumber9I128 : abi::kPciDevNumber9I128_2), d.mem = bd.mem, d.direct = true;
+    d.regs = 0x1000, d.vram = vram, d.list_off = vram;
+    d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), d.base.vram_bytes = d.list_off;
+    d.base.width = kW, d.base.height = kH, d.base.pitch = kW * 4, d.base.mode_missing = on_missing;
+    d.base.depths = fb::kDepth8 | fb::kDepth15 | fb::kDepth16 | fb::kDepth32;
+    d.base.hw_flush = fb::i128_flush, d.base.hw_wait_idle = fb::i128_wait_idle;
+    check(fb::dac_detect(&d), "%s: IBM DAC", bd.name);
+    fb::engine_init_2d(&d);
+    fb::init_2d(d.base);
+    fb::i128::g_edid.valid = false;
+    g_rig.name = bd.name, g_rig.dev = &d.base, g_rig.vram = &g_emu.vram;
+    g_rig.open = [bd] { open_i128(bd); };
+    g_rig.finish = [] {
+        fb::i128_wait_idle(dev());
+        check(!g_emu.busy && !g_emu.pipe && !g_i128.dead, "%s: engine not idle", g_where.c_str());
+    };
+}
+
+// VRAM from CONFIG1 and ID on both series; DRAM on series 2 with subsystem 8 and I/O and memory decoding on; the clock limit
+void test_i128_memory() {
+    open_i128(kI128Boards[0]);
+    g_where = "Imagine 128 memory";
+    fb::I128Dev& d = g_i128;
+    for (const uint32_t series : {1u, 2u}) {
+        d.chip = fb::chip_for(series == 1 ? abi::kPciDevNumber9I128 : abi::kPciDevNumber9I128_2);
+        for (uint32_t k = 0; k < 4; ++k) {
+            io_reg(fb::kIoConfig1) = k & 1 ? fb::kC1Bus128 : 0u, io_reg(fb::kIoId) = k & 2 ? fb::kIdBanks2 : 0u;
+            check(fb::size_memory(&d, 0x08, 64u << 20, series == 1 ? 3 : 1) && d.vram == (2u << 20 << (k & 1) << (k >> 1)) && d.mem == fb::Mem::kVram,
+                  "series %u, CONFIG1/ID %u: %u bytes VRAM", series, k, d.vram);
+        }
+    }
+    check(fb::size_memory(&d, 0x08, 64u << 20, 3) && d.mem == fb::Mem::kDram, "series 2 DRAM board");
+    check(fb::size_memory(&d, 0x00, 64u << 20, 3) && d.mem == fb::Mem::kVram, "series 2 with another subsystem: VRAM");
+    check(fb::max_clock(&d) == 220000, "series 2: 220 MHz");
+    d.chip = fb::chip_for(abi::kPciDevNumber9I128);
+    d.vram = 4u << 20;
+    check(fb::max_clock(&d) == 175000, "Imagine 128 with 4 MB: 175 MHz");
+    d.vram = 8u << 20;
+    check(fb::max_clock(&d) == 220000, "Imagine 128 with 8 MB: 220 MHz");
+}
+
+// IBM RGB528 with two banks; else a TI TVP3025 (series 1, refused) or an IBM RGB526 (series 2)
+void test_i128_dac() {
+    open_i128(kI128Boards[0]);
+    g_where = "Imagine 128 DAC";
+    fb::I128Dev& d = g_i128;
+    check(d.dac == fb::Dac::kIbm528, "Imagine 128 with two banks: IBM RGB528");
+    io_reg(fb::kIoId) = 0;
+    g_emu.ti_dac = true;
+    check(!fb::dac_detect(&d) && d.dac == fb::Dac::kTi3025, "Imagine 128 with a TI TVP3025 refused");
+    g_emu.ti_dac = false;
+    check(!fb::dac_detect(&d), "Imagine 128 without a TI TVP3025 refused");
+    d.chip = fb::chip_for(abi::kPciDevNumber9I128_2);
+    check(fb::dac_detect(&d) && d.dac == fb::Dac::kIbm526, "series 2 with one bank: IBM RGB526");
+    io_reg(fb::kIoId) = fb::kIdBanks2;
+    check(fb::dac_detect(&d) && d.dac == fb::Dac::kIbm528, "series 2 with two banks: IBM RGB528");
+    g_emu.dac[fb::kDacId] = 0;
+    check(!fb::dac_detect(&d), "series 2 without an IBM DAC refused");
+}
+
+// Mode setting as xf86-video-i128 programs these boards; series 1 has no DDC
+void test_i128_display(const I128Board& bd) {
+    open_i128(bd);
+    g_where = std::string(bd.name) + " display";
+    const char* w = g_where.c_str();
+    fb::I128Dev& d = g_i128;
+    fb::FbDev& b = d.base;
+    g_ddc = emu::DdcSlave{}, g_ddc.edid = edid_1024x768();
+    check(fb::i128_display_init(&d), "%s: init", w);
+    check(bd.series == 1 ? !b.edid_len : b.edid_len == 128, "%s: EDID %u bytes", w, static_cast<uint32_t>(b.edid_len));
+    check(b.width == 1024 && b.height == 768 && b.bpp == 32, "%s: first mode %ux%u %u bpp", w, b.width, b.height, b.bpp);
+    const bool ibm528 = d.dac == fb::Dac::kIbm528, dram = bd.mem == fb::Mem::kDram;
+    auto G = [](uint32_t r) { return g_emu.G(r); };
+    for (const uint32_t depth : {8u, 15u, 16u, 32u}) {
+        check(fb::i128_hw_set_mode(&b, 1024, 768, depth), "%s: mode at depth %u", w, depth);
+        fb::modes::ModeTiming m;
+        check(fb::modes::mode_pick(fb::i128::g_edid.valid ? &fb::i128::g_edid : nullptr, 1024, 768, fb::max_clock(&d), m), "%s: timing", w);
+        const uint32_t cpp = fb::depth_bpp(depth) / 8, iclock = (ibm528 ? 128 : dram ? 32 : 64) / (cpp * 8);
+        check(b.pitch == 1024 * cpp && G(fb::kDbPtch) == 1024 * cpp, "%s %u: pitch", w, depth);
+        check(G(fb::kCrtHac) == 1024 / iclock && G(fb::kCrtHbl) == (m.htotal - 1024u) / iclock && G(fb::kCrtHfp) == (m.hsync_start - 1024u) / iclock &&
+                  G(fb::kCrtHs) == static_cast<uint32_t>(m.hsync_end - m.hsync_start) / iclock,
+              "%s %u: horizontal timing in %u pixel transfers", w, depth, iclock);
+        check(G(fb::kCrt1Con) == 0x70u && G(fb::kCrt2Con) == (dram ? 0x20000100u : 0x00040101u), "%s %u: CRT_1CON %x CRT_2CON %x", w, depth, G(fb::kCrt1Con), G(fb::kCrt2Con));
+        check(io_reg(fb::kIoConfig2) & fb::kC2NotSgram, "%s %u: CONFIG2 %x", w, depth, io_reg(fb::kIoConfig2));
+        check(!g_emu.sgram_writes && g_emu.reg[(fb::kRbaseW + fb::kMw0Sz) / 4] == 0xb, "%s %u: no SGRAM setup, MW0_SZ of 8 MB", w, depth);
+        check(((io_reg(fb::kIoVgaCtl) & 0xffu) == 0x82u) == (bd.id_rev != 0), "%s %u: VGA_CTL %x", w, depth, io_reg(fb::kIoVgaCtl));
+        const uint32_t* dac = g_emu.dac;
+        const uint32_t misc1 = 0x20u | (dram ? 0u : ibm528 ? 3u : 1u), misc2 = dram && depth > 16 ? 0x07u : 0x47u;
+        check((dac[fb::kDacMisc1] & 0x23u) == misc1 && dac[fb::kDacMisc2] == misc2 && dac[fb::kDacOp] == (ibm528 ? 2u : 0u),
+              "%s %u: DAC MISC1 %x MISC2 %x DAC_OP %x", w, depth, dac[fb::kDacMisc1], dac[fb::kDacMisc2], dac[fb::kDacOp]);
+        check(ibm528 ? !dac[fb::kDacSysRefDiv] && !dac[fb::kDacSysVcoDiv] : dac[fb::kDacSysRefDiv] == 0x08u && dac[fb::kDacSysVcoDiv] == 0x41u,
+              "%s %u: memory clock %x %x", w, depth, dac[fb::kDacSysRefDiv], dac[fb::kDacSysVcoDiv]);
+        uint32_t pm, pn, df, got;
+        check(fb::pll_values(fb::kPllIbm526, m.clock, pm, pn, df, got) && dac[fb::kDacM0 + 4] == (df << 6 | (pm & 0x3f)) && dac[fb::kDacN0 + 4] == pn, "%s %u: pixel PLL", w, depth);
+        const uint32_t px = depth == 8 ? 0x5a : depth == 32 ? 0x123456 : 0x7bcd;
+        check(b.hw_fill_rect(&b, 4096, 1024, 3, 2, 5, 4, px), "%s %u: fill", w, depth);
+        fb::i128_wait_idle(&b);
+        uint32_t wrong = 0;
+        for (uint32_t y = 0; y < 8; ++y)
+            for (uint32_t x = 0; x < 12; ++x) {
+                uint32_t v = 0;
+                memcpy(&v, &g_emu.vram[4096 + (y * 1024 + x) * cpp], cpp);
+                wrong += v != (x >= 3 && x < 8 && y >= 2 && y < 6 ? px : 0u);
+            }
+        check(!wrong, "%s %u: %u pixels of a fill", w, depth, wrong);
+        std::fill(g_emu.vram.begin(), g_emu.vram.begin() + (1 << 20), 0);
+    }
+    if (dram) return;
+    fb::i128::g_edid.valid = false;
+    // VRAM: split transfers for rows of no power of two; above 4 MB a scanout across 4 MB has a row start there
+    check(fb::i128_hw_set_mode(&b, 800, 600, 16) && G(fb::kCrt2Con) == 0x01040101u, "%s: 800 pixel rows split, CRT_2CON %x", w, G(fb::kCrt2Con));
+    check(!fb::i128_hw_set_mode(&b, 1280, 1024, 32) && fb::i128_hw_set_mode(&b, 1280, 1024, 16), "%s: 1280x1024 at 32 bpp across 4 MB", w);
+    open_i128(bd, 2u << 20);
+    check(fb::i128_hw_set_mode(&b, 800, 600, 16) && G(fb::kCrt2Con) == 0x01040103u && g_emu.reg[(fb::kRbaseW + fb::kMw0Sz) / 4] == 9,
+          "%s: 2 MB, CRT_2CON %x", w, G(fb::kCrt2Con));
+}
+
+// Fills and copies at the widths the Imagine 128 BITBLT cannot do, in both directions and overlapping in a row: memmove
+void test_i128_widths() {
+    open_i128(kI128Boards[0]);
+    g_where = "Imagine 128 BITBLT widths";
+    uint32_t bad = 0, n = 0;
+    for (const uint32_t cpp : {1u, 2u, 4u})
+        for (uint32_t bytes = 92; bytes <= 136; bytes += cpp) {
+            const uint32_t pw = bytes / cpp, pitch = 2048;
+            const fb::Target2d t{0x20000u, pitch, cpp};
+            for (const int shift : {0, -5, 7, 0x41}) {
+                for (uint32_t k = 0; k < pitch * 48; ++k) g_emu.vram[t.off + k] = static_cast<uint8_t>(rnd(256));
+                std::vector<uint8_t> want(g_emu.vram.begin(), g_emu.vram.end());
+                const uint32_t sx = 80, dx = static_cast<uint32_t>(static_cast<int>(sx) + shift), sy = 3, dy = shift ? 3 : 20, h = 9;
+                bool ok;
+                if (!shift) {
+                    const uint32_t v = 0x89abcdefu & (cpp == 4 ? ~0u : (1u << 8 * cpp) - 1);
+                    for (uint32_t r = 0; r < h; ++r)
+                        for (uint32_t i = 0; i < pw; ++i) memcpy(&want[t.off + (sy + r) * pitch + (sx + i) * cpp], &v, cpp);
+                    ok = fb::fill_2d(&g_i128, t, sx, sy, pw, h, v, ~0u);
+                } else {
+                    for (uint32_t r = 0; r < h; ++r) memmove(&want[t.off + (dy + r) * pitch + dx * cpp], &want[t.off + (sy + r) * pitch + sx * cpp], pw * cpp);
+                    ok = fb::copy_2d(&g_i128, t, dx, dy, t, sx, sy, pw, h);
+                }
+                fb::i128_wait_idle(dev());
+                bad += !ok || !std::equal(want.begin(), want.end(), g_emu.vram.begin()), ++n;
+            }
+        }
+    check(!bad, "%u of %u fills and copies at Imagine 128 BITBLT widths", bad, n);
+}
+
+void test_i128(uint32_t rounds) {
+    test_i128_memory(), test_i128_dac();
+    for (const I128Board& bd : kI128Boards) test_i128_display(bd);
+    test_i128_widths();
+    for (const I128Board& bd : kI128Boards) {
+        open_i128(bd);
+        test_overlap(rounds, (std::string(bd.name) + " overlapping copies").c_str());
+        open_i128(bd);
         test_2d(rounds);
         printf("%-20s 2D: %lu fills, %lu blits\n", g_rig.name.c_str(), static_cast<unsigned long>(g_emu.fills), static_cast<unsigned long>(g_emu.blits));
     }
@@ -382,7 +571,7 @@ int main(int argc, char** argv) {
     test_pll(), test_display(), test_notes(), test_list_end();
     open_card();
     test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
-    if (!getenv("FIXED_SCENE")) test_t2r(rounds);
+    if (!getenv("FIXED_SCENE")) test_t2r(rounds), test_i128(rounds);
     printf("I128 TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

@@ -1,4 +1,4 @@
-// Number Nine Revolution IV (T2R4) and Revolution 3D (T2R): 2D fills and copies of the drawing engine
+// Number Nine Imagine 128 boards: 2D fills and copies of the drawing engine
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -12,11 +12,22 @@ constexpr uint32_t kStripRows = kMax2dY, kStripCols = kMax2dX - 16; // a strip l
 
 uint32_t dsize(uint32_t cpp) { return cpp == 4 ? kDsize8888 : cpp == 2 ? kDsize565 : kDsize332; }
 
-// The T2R as the X driver sets it: 16 bit pixels are size 1 (3 is "no bits"), memory mode bits (i128exa.c:70-86)
+// Series 1-3 as the X driver sets them: 16 bit pixels are size 1 (3 is "no bits"), the T2R with memory mode bits
+// (i128exa.c:70-86, i128accel.c:488-500)
 uint32_t buf_ctrl(const I128Dev* d, uint32_t cpp) {
-    if (d->chip->dac == Dac::kSilverHammer) return dsize(cpp) << kDsizeShift;
-    const uint32_t size = cpp == 4 ? kDsize8888 : cpp == 2 ? kDsize1555 : kDsize332;
-    return size << kDsizeShift | (d->mem == Mem::kSgram ? kBcMdmPln : kBcBlkEna);
+    if (d->chip->series == 4) return dsize(cpp) << kDsizeShift;
+    const uint32_t size = (cpp == 4 ? kDsize8888 : cpp == 2 ? kDsize1555 : kDsize332) << kDsizeShift;
+    if (d->chip->series != 3) return size;
+    return size | (d->mem == Mem::kSgram ? kBcMdmPln : kBcBlkEna);
+}
+
+// The Imagine 128 BITBLT fails at these widths ("dest exactly 8 pages wide"); the X driver splits off the first columns
+// (i128accel.c:96-99, 134-176)
+uint32_t blit_split(const I128Dev* d, uint32_t cpp, uint32_t w) {
+    static constexpr uint32_t kMin[] = {0x62, 0x32, 0x1a}, kMax[] = {0x80, 0x40, 0x20}, kSplit[] = {0x20, 0x10, 0x08};
+    if (d->chip->series != 1) return 0;
+    const uint32_t i = cpp == 4 ? 2 : cpp == 2 ? 1 : 0;
+    return w >= kMin[i] && w <= kMax[i] ? kSplit[i] : 0;
 }
 
 // The origin register takes 16 byte units: the rest of the address goes into x, rows into the origin
@@ -30,7 +41,8 @@ bool usable(I128Dev* d, const Target2d& t, uint32_t x, uint32_t y, uint32_t w, u
            t.pitch <= kMax2dX * t.cpp && x * t.cpp + w * t.cpp <= t.pitch && uint64_t{t.off} + uint64_t{y + h - 1} * t.pitch + (x + w) * t.cpp <= d->list_off;
 }
 
-// The registers every 2D command takes; 2D commands blend with ACNTRL too, its BE is sticky
+// The registers every 2D command takes; 2D commands blend with ACNTRL too, its BE is sticky. Series 1 and 2: no ACNTRL
+// (the X driver writes it on the T2R and T2R4 only, i128accel.c:518-520)
 void setup(I128Dev* d, uint32_t cpp, uint32_t org, uint32_t pitch, uint32_t x, uint32_t w, uint32_t h, uint32_t cmd) {
     if (!d->ctx_2d) dl_shadow_reset(d);
     d->ctx_2d = true;
@@ -38,26 +50,32 @@ void setup(I128Dev* d, uint32_t cpp, uint32_t org, uint32_t pitch, uint32_t x, u
     dl_reg(d, kDeDorg, org);
     dl_reg(d, kDeDptch, pitch);
     dl_reg(d, kMask, ~0u);
-    dl_reg(d, kAcntrl, 0);
+    if (d->chip->series >= 3) dl_reg(d, kAcntrl, 0);
     dl_reg(d, kClptl, x << 16);
     dl_reg(d, kClpbr, (x + w - 1) << 16 | (h - 1));
     dl_reg(d, kCmd, cmd);
+}
+
+void solid_one(I128Dev* d, const Target2d& t, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t value, uint32_t rop) {
+    uint32_t org, ox;
+    origin(t, x, y, org, ox);
+    dl_reserve(d, 13);
+    setup(d, t.cpp, org, t.pitch, ox, w, h, kOpcBitblt | rop << kRopShift | kStyleSolid | kClipIn);
+    dl_reg(d, kFore, value);
+    dl_reg(d, kXy3, 0);
+    dl_reg(d, kXy2, w << 16 | h);
+    dl_reg(d, kXy0, 0);
+    dl_trigger(d, kXy1, ox << 16);
+    ++d->fills;
 }
 
 void solid(I128Dev* d, const Target2d& t, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t value, uint32_t rop) {
     for (uint32_t row = 0; row < h; row += kStripRows)
         for (uint32_t col = 0; col < w; col += kStripCols) {
             const uint32_t sw = w - col < kStripCols ? w - col : kStripCols, sh = h - row < kStripRows ? h - row : kStripRows;
-            uint32_t org, ox;
-            origin(t, x + col, y + row, org, ox);
-            dl_reserve(d, 13);
-            setup(d, t.cpp, org, t.pitch, ox, sw, sh, kOpcBitblt | rop << kRopShift | kStyleSolid | kClipIn);
-            dl_reg(d, kFore, value);
-            dl_reg(d, kXy3, 0);
-            dl_reg(d, kXy2, sw << 16 | sh);
-            dl_reg(d, kXy0, 0);
-            dl_trigger(d, kXy1, ox << 16);
-            ++d->fills;
+            const uint32_t split = blit_split(d, t.cpp, sw);
+            if (split) solid_one(d, t, x + col, y + row, split, sh, value, rop);
+            solid_one(d, t, x + col + split, y + row, sw - split, sh, value, rop);
         }
 }
 
@@ -89,6 +107,10 @@ bool copy_2d(I128Dev* d, const Target2d& dst, uint32_t dx, uint32_t dy, const Ta
             }
         }
         return true;
+    }
+    if (const uint32_t split = blit_split(d, dst.cpp, w)) { // the part towards which the copy moves first
+        if (dx > sx) return copy_2d(d, dst, dx + split, dy, src, sx + split, sy, w - split, h) && copy_2d(d, dst, dx, dy, src, sx, sy, split, h);
+        return copy_2d(d, dst, dx, dy, src, sx, sy, split, h) && copy_2d(d, dst, dx + split, dy, src, sx + split, sy, w - split, h);
     }
     if (back && dy == sy && !d->chip->blit_rl) { // columns of the shift each, from the right
         const uint32_t shift = dx - sx;
