@@ -28,8 +28,9 @@ bool fmt_desc(PipeFmt f, FmtDesc& o) {
     case PipeFmt::kB5G6R5Unorm: o = {kFmt5_6_5, kNumUnorm, kStdRev, {kSelZ, kSelY, kSelX, kSel1}, 2, 1}; return true;
     case PipeFmt::kB5G5R5A1Unorm: o = {kFmt1_5_5_5, kNumUnorm, kAlt, {kSelZ, kSelY, kSelX, kSelW}, 2, 1}; return true;
     case PipeFmt::kB4G4R4A4Unorm: o = {kFmt4_4_4_4, kNumUnorm, kAlt, {kSelZ, kSelY, kSelX, kSelW}, 2, 1}; return true;
-    case PipeFmt::kR8Unorm: o = {kFmt8, kNumUnorm, kNo, {kSelX, kSel0, kSel0, kSel1}, 1, 1}; return true;
-    case PipeFmt::kR8G8Unorm: o = {kFmt8_8, kNumUnorm, kNo, {kSelX, kSelY, kSel0, kSel1}, 2, 1}; return true;
+    // COMP_SWAP STD of one and two components: red, red and green (R6xx_3D_Registers CB_COLOR0_INFO)
+    case PipeFmt::kR8Unorm: o = {kFmt8, kNumUnorm, kStd, {kSelX, kSel0, kSel0, kSel1}, 1, 1}; return true;
+    case PipeFmt::kR8G8Unorm: o = {kFmt8_8, kNumUnorm, kStd, {kSelX, kSelY, kSel0, kSel1}, 2, 1}; return true;
     case PipeFmt::kBc1Unorm: o = {kFmtBc1, kNumUnorm, kNo, {kSelX, kSelY, kSelZ, kSelW}, 8, 4}; return true;
     case PipeFmt::kBc2Unorm: o = {kFmtBc2, kNumUnorm, kNo, {kSelX, kSelY, kSelZ, kSelW}, 16, 4}; return true;
     case PipeFmt::kBc3Unorm: o = {kFmtBc3, kNumUnorm, kNo, {kSelX, kSelY, kSelZ, kSelW}, 16, 4}; return true;
@@ -49,8 +50,8 @@ bool prog_fmt_desc(PipeFmt f, FmtDesc& o) {
     case PipeFmt::kR32Float: o = {kFmt32Float, kNumFloat, kStd, {X, O, O, I}, 4, 1, true}; return true;
     case PipeFmt::kR16Float: o = {kFmt16Float, kNumFloat, kStd, {X, O, O, I}, 2, 1, true}; return true;
     case PipeFmt::kR8G8B8A8Snorm: o = {kFmt8_8_8_8, kNumSnorm, kStd, {X, Y, Z, W}, 4, 1, true}; return true;
-    case PipeFmt::kR8G8Snorm: o = {kFmt8_8, kNumSnorm, kNo, {X, Y, O, I}, 2, 1, true}; return true;
-    case PipeFmt::kR8Snorm: o = {kFmt8, kNumSnorm, kNo, {X, O, O, I}, 1, 1, true}; return true;
+    case PipeFmt::kR8G8Snorm: o = {kFmt8_8, kNumSnorm, kStd, {X, Y, O, I}, 2, 1, true}; return true;
+    case PipeFmt::kR8Snorm: o = {kFmt8, kNumSnorm, kStd, {X, O, O, I}, 1, 1, true}; return true;
     case PipeFmt::kR16G16B16A16Unorm: o = {kFmt16_16_16_16, kNumUnorm, kStd, {X, Y, Z, W}, 8, 1, true}; return true;
     case PipeFmt::kR16G16B16A16Snorm: o = {kFmt16_16_16_16, kNumSnorm, kStd, {X, Y, Z, W}, 8, 1, true}; return true;
     case PipeFmt::kR16G16Unorm: o = {kFmt16_16, kNumUnorm, kStd, {X, Y, O, I}, 4, 1, true}; return true;
@@ -59,10 +60,10 @@ bool prog_fmt_desc(PipeFmt f, FmtDesc& o) {
     case PipeFmt::kR16Snorm: o = {kFmt16, kNumSnorm, kStd, {X, O, O, I}, 2, 1, true}; return true;
     case PipeFmt::kR8G8B8A8Uint: o = {kFmt8_8_8_8, kNumUint, kStd, {X, Y, Z, W}, 4, 1, true}; return true;
     case PipeFmt::kR8G8B8A8Sint: o = {kFmt8_8_8_8, kNumSint, kStd, {X, Y, Z, W}, 4, 1, true}; return true;
-    case PipeFmt::kR8G8Uint: o = {kFmt8_8, kNumUint, kNo, {X, Y, O, I}, 2, 1, true}; return true;
-    case PipeFmt::kR8G8Sint: o = {kFmt8_8, kNumSint, kNo, {X, Y, O, I}, 2, 1, true}; return true;
-    case PipeFmt::kR8Uint: o = {kFmt8, kNumUint, kNo, {X, O, O, I}, 1, 1, true}; return true;
-    case PipeFmt::kR8Sint: o = {kFmt8, kNumSint, kNo, {X, O, O, I}, 1, 1, true}; return true;
+    case PipeFmt::kR8G8Uint: o = {kFmt8_8, kNumUint, kStd, {X, Y, O, I}, 2, 1, true}; return true;
+    case PipeFmt::kR8G8Sint: o = {kFmt8_8, kNumSint, kStd, {X, Y, O, I}, 2, 1, true}; return true;
+    case PipeFmt::kR8Uint: o = {kFmt8, kNumUint, kStd, {X, O, O, I}, 1, 1, true}; return true;
+    case PipeFmt::kR8Sint: o = {kFmt8, kNumSint, kStd, {X, O, O, I}, 1, 1, true}; return true;
     case PipeFmt::kR16G16B16A16Uint: o = {kFmt16_16_16_16, kNumUint, kStd, {X, Y, Z, W}, 8, 1, true}; return true;
     case PipeFmt::kR16G16B16A16Sint: o = {kFmt16_16_16_16, kNumSint, kStd, {X, Y, Z, W}, 8, 1, true}; return true;
     case PipeFmt::kR16G16Uint: o = {kFmt16_16, kNumUint, kStd, {X, Y, O, I}, 4, 1, true}; return true;
@@ -75,6 +76,14 @@ bool prog_fmt_desc(PipeFmt f, FmtDesc& o) {
     case PipeFmt::kR32G32Sint: o = {kFmt32_32, kNumSint, kStd, {X, Y, O, I}, 8, 1, true}; return true;
     case PipeFmt::kR32Uint: o = {kFmt32, kNumUint, kStd, {X, O, O, I}, 4, 1, true}; return true;
     case PipeFmt::kR32Sint: o = {kFmt32, kNumSint, kStd, {X, O, O, I}, 4, 1, true}; return true;
+    case PipeFmt::kR10G10B10A2Unorm: o = {kFmt2_10_10_10, kNumUnorm, kStd, {X, Y, Z, W}, 4, 1, true}; return true;
+    case PipeFmt::kR10G10B10A2Uint: o = {kFmt2_10_10_10, kNumUint, kStd, {X, Y, Z, W}, 4, 1, true}; return true;
+    case PipeFmt::kR11G11B10Float: o = {kFmt10_11_11Float, kNumFloat, kStd, {X, Y, Z, I}, 4, 1, true}; return true;
+    case PipeFmt::kR9G9B9E5Float: o = {kFmt5_9_9_9SharedExp, kNumFloat, kNo, {X, Y, Z, I}, 4, 1, true}; return true;
+    case PipeFmt::kBc4Unorm: o = {kFmtBc4, kNumUnorm, kNo, {X, O, O, I}, 8, 4, true}; return true;
+    case PipeFmt::kBc4Snorm: o = {kFmtBc4, kNumSnorm, kNo, {X, O, O, I}, 8, 4, true}; return true;
+    case PipeFmt::kBc5Unorm: o = {kFmtBc5, kNumUnorm, kNo, {X, Y, O, I}, 16, 4, true}; return true;
+    case PipeFmt::kBc5Snorm: o = {kFmtBc5, kNumSnorm, kNo, {X, Y, O, I}, 16, 4, true}; return true;
     default: return false;
     }
 }

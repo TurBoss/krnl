@@ -1107,7 +1107,7 @@ private:
         const std::string name = "CB_COLOR" + std::to_string(n);
         cs.info = info;
         cs.fmt = sqi::fmt_info(format);
-        if (!cs.fmt.bytes || cs.fmt.bc || format == 17 || format == 19) return fail(name + "_INFO FORMAT " + std::to_string(format) + " is not modelled"), false;
+        if (!cs.fmt.bytes || cs.fmt.bc || cs.fmt.pf == 2 || format == 17 || format == 19) return fail(name + "_INFO FORMAT " + std::to_string(format) + " is not modelled"), false;
         if (number == 2 || number == 3 || number == 6) return fail(name + "_INFO NUMBER_TYPE " + std::to_string(number) + " is not modelled"), false;
         if ((format == 13 || format == 29 || format == 34) && number != 4 && number != 5 && number != 7)
             return fail(name + "_INFO FORMAT " + std::to_string(format) + " is float, UINT or SINT only (R6xx registers)"), false;
@@ -1172,7 +1172,9 @@ private:
             const int64_t v = static_cast<int64_t>(bits << (64 - w)) >> (64 - w);
             return std::max(-1.0, static_cast<double>(v) / static_cast<double>((uint64_t{1} << (w - 1)) - 1));
         }
-        case 7: return w == 32 ? sqi::uf(static_cast<uint32_t>(bits)) : sqi::half_to_float(static_cast<uint32_t>(bits));
+        case 7:
+            if (w == 10 || w == 11) return sqi::ufloat_value(static_cast<uint32_t>(bits), w - 5); // 10_11_11_FLOAT
+            return w == 32 ? sqi::uf(static_cast<uint32_t>(bits)) : sqi::half_to_float(static_cast<uint32_t>(bits));
         default: return static_cast<double>(bits);
         }
     }
@@ -1216,6 +1218,7 @@ private:
         default:
             if (w == 32) return sqi::fu(static_cast<float>(v));
             if (w == 16) return float_to_half(static_cast<float>(v));
+            if (w == 10 || w == 11) return sqi::ufloat_bits(v, w - 5);
             fail(name() + ": float components of " + std::to_string(w) + " bits are not modelled");
             return 0;
         }

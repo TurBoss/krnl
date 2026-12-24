@@ -146,6 +146,8 @@ enum DataFormat : uint32_t {
     kFmt11_11_10 = 23, kFmt2_10_10_10 = 25, kFmt8_8_8_8 = 26, kFmt10_10_10_2 = 27, kFmt32_32 = 29,
     kFmt32_32Float = 30, kFmt16_16_16_16 = 31, kFmt16_16_16_16Float = 32, kFmt32_32_32_32 = 34,
     kFmt32_32_32_32Float = 35, kFmt32_32_32Float = 48, kFmtBc1 = 49, kFmtBc2 = 50, kFmtBc3 = 51,
+    // texture codes of the R700 ISA FMT list (R6xx documents list none of these; UNVERIFIED there)
+    kFmt10_11_11Float = 22, kFmt5_9_9_9SharedExp = 43, kFmtBc4 = 52, kFmtBc5 = 53,
 };
 
 // SQ_TEX_RESOURCE_WORD4 / VTX DST_SEL values

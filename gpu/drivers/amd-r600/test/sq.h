@@ -285,8 +285,35 @@ struct Fmt {
     uint32_t nch = 0;
     uint8_t w[4] = {};
     bool flt = false;   // IEEE float channels (16 or 32 bit)
-    uint32_t bc = 0;    // 1..3 for BC1..BC3 4x4 blocks
+    uint32_t bc = 0;    // 1..5 for BC1..BC5 4x4 blocks
+    uint8_t pf = 0;     // 1: unsigned floats of a 5-bit exponent (10_11_11_FLOAT), 2: 5_9_9_9_SHAREDEXP
 };
+
+// Unsigned float of a 5-bit exponent (bias 15) and `m` mantissa bits (EXT_packed_float, R700 ISA FMT_10_11_11_FLOAT)
+inline float ufloat_value(uint32_t v, uint32_t m)
+{
+    const uint32_t e = v >> m & 31, f = v & ((1u << m) - 1);
+    if (e == 31)
+        return f ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+    return float(std::ldexp(e ? 1.0 + double(f) / double(1u << m) : double(f) / double(1u << m), e ? int(e) - 15 : -14));
+}
+// UNVERIFIED (rounding of the CB): to nearest even, negatives 0, beyond the largest finite value saturated
+inline uint32_t ufloat_bits(double v, uint32_t m)
+{
+    const uint32_t max = (31u << m) - 1;
+    if (std::isnan(v))
+        return 31u << m | 1;
+    if (!(v > 0))
+        return 0;
+    if (std::isinf(v))
+        return 31u << m;
+    int ex;
+    std::frexp(v, &ex); // v = f * 2^ex, f in [0.5, 1)
+    const int e = std::max(ex - 1, -14);
+    const double q = std::nearbyint(std::ldexp(v, int(m) - e)); // the mantissa with its leading one
+    uint64_t bits = e == -14 && q < double(1u << m) ? uint64_t(q) : (uint64_t(e + 15) << m) + uint64_t(q) - (uint64_t(1) << m);
+    return uint32_t(std::min<uint64_t>(bits, max));
+}
 
 inline Fmt fmt_info(uint32_t f)
 {
@@ -318,6 +345,9 @@ inline Fmt fmt_info(uint32_t f)
     case 19: return m(4, {8, 24});
     case 23: return m(4, {10, 11, 11});
     case 21: return m(4, {11, 11, 10});
+    case 22: { Fmt r = m(4, {11, 11, 10}, true); r.pf = 1; return r; }
+    case 24: { Fmt r = m(4, {10, 11, 11}, true); r.pf = 1; return r; }
+    case 43: { Fmt r = m(4, {9, 9, 9, 5}); r.nch = 3; r.pf = 2; return r; }
     case 25: return m(4, {10, 10, 10, 2});
     case 26: return m(4, {8, 8, 8, 8});
     case 27: return m(4, {2, 10, 10, 10});
@@ -335,6 +365,8 @@ inline Fmt fmt_info(uint32_t f)
     case 49: { Fmt r; r.bytes = 8; r.nch = 4; r.bc = 1; return r; }
     case 50: { Fmt r; r.bytes = 16; r.nch = 4; r.bc = 2; return r; }
     case 51: { Fmt r; r.bytes = 16; r.nch = 4; r.bc = 3; return r; }
+    case 52: { Fmt r; r.bytes = 8; r.nch = 1; r.bc = 4; return r; }
+    case 53: { Fmt r; r.bytes = 16; r.nch = 2; r.bc = 5; return r; }
     }
     return {};
 }
@@ -366,6 +398,13 @@ inline bool convert(const Fmt& f, const uint8_t* p, const Conv& c, uint32_t out[
 {
     out[0] = out[1] = out[2] = 0;
     out[3] = one_for(c);
+    if (f.pf == 2) { // three 9-bit mantissas, the exponent in bits 31:27 (bias 15, mantissas without a leading one)
+        const uint32_t v = abi::rd_le32(p);
+        for (uint32_t ch = 0; ch < 3; ++ch)
+            out[ch] = fu(float(std::ldexp(double(v >> 9 * ch & 511), int(v >> 27) - 15 - 9)));
+        out[3] = fu(1.0f);
+        return true;
+    }
     uint32_t bit = 0;
     for (uint32_t ch = 0; ch < f.nch; ++ch) {
         uint32_t w = f.w[ch];
@@ -375,6 +414,10 @@ inline bool convert(const Fmt& f, const uint8_t* p, const Conv& c, uint32_t out[
             raw |= uint64_t((p[pos / 8] >> (pos % 8)) & 1) << b;
         }
         bit += w;
+        if (f.pf == 1) {
+            out[ch] = fu(ufloat_value(uint32_t(raw), w - 5));
+            continue;
+        }
         if (f.flt) {
             out[ch] = w == 16 ? fu(half_to_float(uint32_t(raw))) : uint32_t(raw);
             continue;
@@ -412,9 +455,32 @@ inline void rgb565(uint32_t v, float c[3])
     c[2] = float(v & 31) / 31.0f;
 }
 
-// BC1-3 texel (x, y) of a 4x4 block as RGBA floats (S3TC)
-inline void bc_texel(uint32_t kind, const uint8_t* b, uint32_t x, uint32_t y, float out[4])
+// One channel of a BC4 block (as the BC3 alpha block, RGTC): unsigned, or signed with endpoints -127..127 (-128 is -1)
+inline float bc4_channel(const uint8_t* b, uint32_t x, uint32_t y, bool sgn)
 {
+    const int32_t e0 = sgn ? int8_t(b[0]) : b[0], e1 = sgn ? int8_t(b[1]) : b[1];
+    const double scale = sgn ? 127.0 : 255.0, lo = sgn ? -1.0 : 0.0;
+    const double a0 = std::max(e0 / scale, lo), a1 = std::max(e1 / scale, lo);
+    const uint64_t bits = abi::rd_le16(b + 2) | uint64_t(abi::rd_le32(b + 4)) << 16;
+    const uint32_t i = (bits >> (3 * (y * 4 + x))) & 7;
+    double v;
+    if (i < 2)
+        v = i ? a1 : a0;
+    else if (e0 > e1)
+        v = ((8 - i) * a0 + (i - 1) * a1) / 7;
+    else
+        v = i == 6 ? lo : i == 7 ? 1.0 : ((6 - i) * a0 + (i - 1) * a1) / 5;
+    return float(v);
+}
+
+// BC1-5 texel (x, y) of a 4x4 block as RGBA floats (S3TC, RGTC); sgn: BC4/BC5 with FORMAT_COMP_SIGNED
+inline void bc_texel(uint32_t kind, const uint8_t* b, uint32_t x, uint32_t y, float out[4], bool sgn = false)
+{
+    if (kind >= 4) {
+        out[0] = bc4_channel(b, x, y, sgn), out[1] = kind == 5 ? bc4_channel(b + 8, x, y, sgn) : 0.0f;
+        out[2] = 0.0f, out[3] = 1.0f;
+        return;
+    }
     const uint8_t* cb = kind == 1 ? b : b + 8;
     uint32_t c0 = abi::rd_le16(cb), c1 = abi::rd_le16(cb + 2);
     float e0[3], e1[3];
@@ -2127,7 +2193,7 @@ private:
             if (p) {
                 std::vector<uint8_t> tmp(p, p + f.bytes);
                 byte_swap(tmp.data(), f.bytes, t.endian);
-                bc_texel(f.bc, tmp.data(), x % 4, y % 4, c);
+                bc_texel(f.bc, tmp.data(), x % 4, y % 4, c, t.conv.comp[0] == 1);
             }
             for (int i = 0; i < 4; ++i)
                 v[i] = fu(c[i]);

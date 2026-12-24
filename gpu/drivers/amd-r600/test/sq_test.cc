@@ -1074,8 +1074,45 @@ void test_lod_bias(Family f)
 
 } // namespace
 
+// Packed float, shared exponent and BC4/BC5 decoders against values of EXT_packed_float, EXT_texture_shared_exponent and RGTC
+void test_packed_decode()
+{
+    using sqi::ufloat_value, sqi::ufloat_bits, sqi::convert, sqi::fmt_info, sqi::Conv, sqi::bc_texel;
+    ctx = "packed decode";
+    near(ufloat_value(15u << 6, 6), 1.0f, "11-bit float 1.0");
+    near(ufloat_value(1, 6), std::ldexp(1.0f, -20), "11-bit denormal", 0);
+    near(ufloat_value(30u << 5 | 31, 5), 64512.0f, "10-bit float max");
+    check(std::isinf(ufloat_value(31u << 6, 6)) && std::isnan(ufloat_value(31u << 6 | 1, 6)), "11-bit Inf and NaN");
+    check(ufloat_bits(1.0, 6) == 15u << 6 && ufloat_bits(-2.0, 6) == 0 && ufloat_bits(1e9, 6) == (31u << 6) - 1, "11-bit encode");
+    check(ufloat_bits(1.0 + 1.0 / 128, 6) == 15u << 6 && ufloat_bits(1.0 + 3.0 / 128, 6) == (15u << 6 | 2), "11-bit ties to even");
+    check(ufloat_bits(std::ldexp(1.0, -20), 6) == 1 && ufloat_bits(std::ldexp(63.0, -20), 6) == 63, "11-bit denormal encode");
+    uint8_t px[4];
+    const uint32_t v = 256u | 128u << 9 | 0u << 18 | 16u << 27; // 256, 128, 0 at 2^(16 - 15 - 9)
+    abi::wr_le32(px, v);
+    uint32_t out[4];
+    std::string why;
+    check(convert(fmt_info(43), px, Conv{}, out, why), "5_9_9_9 converts");
+    near(uf(out[0]), 1.0f, "5_9_9_9 red"), near(uf(out[1]), 0.5f, "5_9_9_9 green"), near(uf(out[2]), 0.0f, "5_9_9_9 blue");
+    abi::wr_le32(px, 15u << 6 | (14u << 6) << 11 | (16u << 5) << 22);
+    check(convert(fmt_info(22), px, Conv{}, out, why), "10_11_11_FLOAT converts");
+    near(uf(out[0]), 1.0f, "10_11_11_FLOAT red"), near(uf(out[1]), 0.5f, "green"), near(uf(out[2]), 2.0f, "blue");
+    const uint8_t blk[16] = {0x81, 0x7f, 0x08, 0, 0, 0, 0, 0, 200, 100, 0x0a, 0, 0, 0, 0, 0}; // red: texel 0 index 0, texel 1 index 1; green: 2, 1
+    float c[4];
+    bc_texel(5, blk, 0, 0, c, true);
+    near(c[0], -1.0f, "BC5 signed red endpoint 0");
+    bc_texel(5, blk, 1, 0, c, true);
+    near(c[0], 1.0f, "BC5 signed red endpoint 1");
+    bc_texel(5, blk, 0, 0, c, false);
+    near(c[0], 129.0f / 255, "BC5 unsigned red"), near(c[1], (6 * 200.0f + 100.0f) / 7 / 255, "BC5 green"), near(c[3], 1.0f, "BC5 alpha");
+    bc_texel(4, blk + 8, 0, 0, c, false);
+    near(c[0], (6 * 200.0f + 100.0f) / 7 / 255, "BC4 interpolated red"), near(c[1], 0.0f, "BC4 green");
+    bc_texel(4, blk + 8, 1, 0, c, false);
+    near(c[0], 100.0f / 255, "BC4 endpoint 1");
+}
+
 int main()
 {
+    test_packed_decode();
     for (Family f : {Family::kR600, Family::kR700}) {
         test_alu_groups(f);
         test_read_ports(f);

@@ -6,6 +6,7 @@
 #include "gpu-srv/test/mock_kernel.h"
 #include "core/shader/glsl.h"
 #include "core/util/sw_pipe.h"
+#include "core/util/sw_fmt.h"
 #include "drivers/amd-r600/driver.cc"
 #include "drivers/amd-r600/cp.cc"
 #include "drivers/amd-r600/engine.cc"
@@ -195,18 +196,20 @@ Tex texture(PipeFmt fmt, abi::PipeTexTarget target, uint32_t w, uint32_t h, uint
     t.ref.driver_layout = false;
     const uint64_t rbytes = P::linear_size(fmt, target, w, h, depth, levels);
     t.ref.mem = {alloc(rbytes), rbytes};
-    const uint32_t bpe = P::fmt_info(fmt).bytes;
+    const P::FmtInfo& fi = P::fmt_info(fmt);
+    const uint32_t bpe = fi.bytes, block = fi.compressed ? 4 : 1; // fn fills a texel or a 4x4 block
     const bool vol = target == abi::PipeTexTarget::k3D;
     for (uint32_t l = 0; l < levels; ++l) {
         const uint32_t lw = std::max(1u, w >> l), lh = std::max(1u, h >> l), ld = vol ? std::max(1u, depth >> l) : depth;
-        std::vector<uint8_t> rows(size_t{lw} * lh * bpe);
+        const uint32_t bw = (lw + block - 1) / block, bh = (lh + block - 1) / block;
+        std::vector<uint8_t> rows(size_t{bw} * bh * bpe);
         for (uint32_t z = 0; z < ld; ++z) {
-            for (uint32_t y = 0; y < lh; ++y)
-                for (uint32_t x = 0; x < lw; ++x) fn(l, z, x, y, &rows[(size_t{y} * lw + x) * bpe]);
+            for (uint32_t y = 0; y < bh; ++y)
+                for (uint32_t x = 0; x < bw; ++x) fn(l, z, x, y, &rows[(size_t{y} * bw + x) * bpe]);
             check(dev()->pipe_tex_write(dev(), c, l, z, 0, 0, lw, lh, rows.data()), "pipe_tex_write level %u layer %u", l, z);
             const uint64_t at = t.ref.mem.vram + P::linear_offset(t.ref, l, z);
             const uint32_t pitch = P::linear_pitch(t.ref, l);
-            for (uint32_t y = 0; y < lh; ++y) memcpy(&g_ref[at + uint64_t{y} * pitch], &rows[size_t{y} * lw * bpe], size_t{lw} * bpe);
+            for (uint32_t y = 0; y < bh; ++y) memcpy(&g_ref[at + uint64_t{y} * pitch], &rows[size_t{y} * bw * bpe], size_t{bw} * bpe);
         }
     }
     return t;
@@ -445,6 +448,19 @@ double half_to_float(uint16_t h) {
 // Component c of a texel as a number, its tolerance next to it
 double component(PipeFmt f, const uint8_t* p, uint32_t c, double& tol) {
     const P::FmtInfo& fi = P::fmt_info(f);
+    if (f == PipeFmt::kR11G11B10Float) { // 6 and 5 mantissa bits
+        uint32_t v;
+        float o[3];
+        memcpy(&v, p, 4), gpu::sw::unpack_r11g11b10f(v, o);
+        return tol = 1.0 / 32, o[c];
+    }
+    if (f == PipeFmt::kR10G10B10A2Unorm || f == PipeFmt::kR10G10B10A2Uint) {
+        uint32_t v;
+        memcpy(&v, p, 4);
+        const uint32_t bits = c == 3 ? 2 : 10, raw = v >> 10 * c & ((1u << bits) - 1);
+        if (f == PipeFmt::kR10G10B10A2Uint) return tol = 0, double(raw);
+        return tol = 2.5 / 1023, double(raw) / double((1u << bits) - 1);
+    }
     const uint32_t size = fi.bytes / fi.comps;
     uint64_t raw = 0;
     memcpy(&raw, p + c * size, size);
@@ -839,6 +855,7 @@ void case_textures() {
             compare(sc, "2D texture", 24);
         }
     }
+    static const char* const kFsTex = "#version 130\nin vec2 t; out vec4 c; uniform sampler2D s;\nvoid main() { c = texture(s, t); }\n";
     struct Fmt {
         PipeFmt fmt;
         const char* fs;
@@ -856,6 +873,14 @@ void case_textures() {
         {PipeFmt::kR16G16B16A16Sint,
          "#version 130\nin vec2 t; out vec4 c; uniform isampler2D s;\nvoid main() { c = vec4(texture(s, t)) * 0.001; }\n",
          PipeFmt::kR32G32B32A32Float},
+        {PipeFmt::kR11G11B10Float, kFsTex, PipeFmt::kR32G32B32A32Float}, {PipeFmt::kR9G9B9E5Float, kFsTex, PipeFmt::kR32G32B32A32Float},
+        {PipeFmt::kBc4Unorm, kFsTex, PipeFmt::kR32G32B32A32Float}, {PipeFmt::kBc4Snorm, kFsTex, PipeFmt::kR32G32B32A32Float},
+        {PipeFmt::kBc5Unorm, kFsTex, PipeFmt::kR32G32B32A32Float}, {PipeFmt::kBc5Snorm, kFsTex, PipeFmt::kR32G32B32A32Float},
+        {PipeFmt::kR8Snorm, kFsTex, PipeFmt::kR32G32B32A32Float}, {PipeFmt::kR16Unorm, kFsTex, PipeFmt::kR32G32B32A32Float},
+        {PipeFmt::kR10G10B10A2Unorm, kFsTex, PipeFmt::kR32G32B32A32Float},
+        {PipeFmt::kR10G10B10A2Uint,
+         "#version 130\nin vec2 t; out vec4 c; uniform usampler2D s;\nvoid main() { c = vec4(texelFetch(s, ivec2(t * 8.0) & 7, 0)) / 1023.0; }\n",
+         PipeFmt::kR32G32B32A32Float},
     };
     for (const Fmt& f : fmts) {
         g_where = base + ", texture format " + std::to_string(static_cast<uint32_t>(f.fmt));
@@ -868,6 +893,7 @@ void case_textures() {
             }
             if (f.fmt == PipeFmt::kR16G16B16A16Float)
                 for (uint32_t i = 1; i < 8; i += 2) o[i] &= 0x3f;
+            if (f.fmt == PipeFmt::kR11G11B10Float) o[1] &= 0xfb, o[2] &= 0xdf, o[3] &= 0x7f; // finite: no exponent of 31
         });
         Prog pr;
         if (!program(pr, vs2, f.fs)) return;
@@ -1227,6 +1253,55 @@ void case_raster() {
     g_where = base;
 }
 
+// Linear filtering of a float32 texture, blending into the 1 and 2 component, packed float and float32 targets
+void case_formats() {
+    const std::string base = g_where;
+    {
+        g_where = base + ", float32 linear filter";
+        Tex t = texture(PipeFmt::kR32G32B32A32Float, abi::PipeTexTarget::k2D, 8, 8, 1, 1, [](uint32_t, uint32_t, uint32_t x, uint32_t y, uint8_t* o) {
+            const float v[4] = {float(x) * 3.1f - 9.0f, float(y) * 0.5f + 100.0f, float(x + y) * 250.0f + 3000.0f, 0.25f};
+            memcpy(o, v, 16);
+        });
+        Prog pr;
+        if (!program(pr, "#version 130\nin vec2 pos; in vec2 uv; out vec2 t;\nvoid main() { t = uv; gl_Position = vec4(pos, 0.0, 1.0); }\n",
+                     "#version 130\nin vec2 t; out vec4 c; uniform sampler2D s;\nvoid main() { c = texture(s, t * 0.9 + 0.03); }\n"))
+            return;
+        Scene sc(32, 32);
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kR32G32B32A32Float);
+        quad(sc, 0.0f, 1.0f);
+        P::Sampler s;
+        s.min = s.mag = abi::PipeFilter::kLinear, s.mip = abi::PipeMipFilter::kNone;
+        sc.sampler("s", t, s);
+        sc.clear(abi::kPipeClearColor);
+        sc.draw(PipePrim::kTriangles, 6);
+        compare(sc, "float32 linear filter", 8, 400.0); // the model's 8-bit weights against the software's exact ones
+    }
+    for (const PipeFmt f : {PipeFmt::kR8Unorm, PipeFmt::kR8G8Unorm, PipeFmt::kR8Snorm, PipeFmt::kR8G8Snorm, PipeFmt::kR11G11B10Float,
+                            PipeFmt::kR32G32B32A32Float, PipeFmt::kR16G16Float, PipeFmt::kR10G10B10A2Unorm}) {
+        g_where = base + ", target format " + std::to_string(static_cast<uint32_t>(f));
+        Prog pr;
+        if (!program(pr, kVsColor, "#version 130\nin vec4 v; out vec4 c;\nvoid main() { c = v * 2.5 - vec4(0.5, 0.25, 0.0, 0.0); }\n")) return;
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, f);
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        for (uint32_t k = 0; k < 3 * 8; ++k) {
+            pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), 0, 1});
+            col.push_back(rnd());
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        P::Blend& bl = sc.st.blend[0];
+        bl.enable = true, bl.src_rgb = bl.src_a = abi::PipeBlendFactor::kSrcAlpha, bl.dst_rgb = bl.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+        sc.clear(abi::kPipeClearColor, {0.3f, 0.5f, 0.7f, 0.5f});
+        sc.draw(PipePrim::kTriangles, 3 * 8);
+        compare(sc, "target format", 8);
+    }
+    g_where = base;
+}
+
 // Integer and wide float targets: their clears and integer fragment outputs
 void case_targets() {
     g_where += ", integer targets";
@@ -1249,6 +1324,27 @@ void case_targets() {
     sc.clear(abi::kPipeClearColor, {0, 0, 0, 0}, 1, 0, bits);
     sc.draw(PipePrim::kTriangles, 3 * 6);
     compare(sc, "integer targets", 6);
+    // the 2 and 1 component and the packed integer formats, in range: GL leaves out of range values undefined
+    const std::string base = g_where;
+    for (const PipeFmt f : {PipeFmt::kR8Uint, PipeFmt::kR8G8Sint, PipeFmt::kR10G10B10A2Uint}) {
+        g_where = base + " " + std::to_string(static_cast<uint32_t>(f));
+        Prog pu;
+        const bool sgn = f == PipeFmt::kR8G8Sint;
+        if (!program(pu, "#version 130\nin vec4 pos; in ivec4 col; flat out ivec4 v;\nvoid main() { v = col; gl_Position = pos; }\n",
+                     sgn ? "#version 130\nflat in ivec4 v; out ivec4 c;\nvoid main() { c = (v & 255) - 128; }\n"
+                         : "#version 130\nflat in ivec4 v; out uvec4 c;\nvoid main() { c = uvec4(v) & uvec4(255u, 1023u, 1023u, 3u); }\n"))
+            return;
+        Scene su;
+        su.prog = &pu;
+        su.color(0, f);
+        su.vbuf(0, buf(pos), 16), su.vbuf(1, buf(col), 16);
+        su.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), su.attrib("col", 1, PipeFmt::kR32G32B32A32Sint);
+        const uint32_t ubits[4] = {3, 2, 1, 1};
+        su.clear(abi::kPipeClearColor, {0, 0, 0, 0}, 1, 0, ubits);
+        su.draw(PipePrim::kTriangles, 3 * 6);
+        compare(su, "small integer targets", 6);
+    }
+    g_where = base;
 }
 
 } // namespace
@@ -1295,6 +1391,7 @@ int main(int argc, char** argv) {
             run(case_textures);
             run(case_mrt);
             run(case_blend);
+            run(case_formats);
             run(case_depth_stencil);
             run(case_clipping);
             run(case_flow);

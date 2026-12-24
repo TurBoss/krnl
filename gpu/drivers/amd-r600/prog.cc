@@ -107,9 +107,6 @@ bool vtx_fmt(PipeFmt f, VsAttr& a) {
 }
 
 bool integer_number(uint32_t n) { return n == kNumUint || n == kNumSint; }
-bool float32_fmt(uint32_t format) {
-    return format == kFmt32Float || format == kFmt32_32Float || format == kFmt32_32_32_32Float;
-}
 uint32_t comp_bits(uint32_t format) {
     switch (format) {
     case kFmt16: case kFmt16_16: case kFmt16_16_16_16: case kFmt16Float: case kFmt16_16Float: case kFmt16_16_16_16Float:
@@ -133,7 +130,8 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
     c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture |
                  abi::kPipeFeatInteger | abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube |
                  abi::kPipeFeatTexArray | abi::kPipeFeatTexCompressed | abi::kPipeFeatInstancing |
-                 abi::kPipeFeatIndepEnable | abi::kPipeFeatTexOffset | abi::kPipeFeatCubeFaces;
+                 abi::kPipeFeatIndepEnable | abi::kPipeFeatTexOffset | abi::kPipeFeatCubeFaces |
+                 abi::kPipeFeatFmtWide | abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexRgtc;
     // CB_BLEND0-7_CONTROL with PER_MRT_BLEND; UNVERIFIED that the R600 itself lacks them (Mesa r600_state.c:331)
     if (d->family != Family::kR600) c.features |= abi::kPipeFeatIndepBlend;
     c.max_tex_size = kMaxDim, c.max_cube_size = kMaxDim, c.max_layers = kMaxDim;
@@ -153,7 +151,8 @@ uint32_t prog_fmt_caps(FbDev* self, PipeFmt f) {
     if (vtx_fmt(f, a)) c |= abi::kFmtCapVertex;
     FmtDesc fd;
     if (fmt_desc(f, fd)) {
-        const bool plain = !integer_number(fd.number) && !float32_fmt(fd.format);
+        // UNVERIFIED: float32 filtering (no restriction in R6xx_3D_Registers or the R700 ISA; Mesa r600 filters them)
+        const bool plain = !integer_number(fd.number);
         c |= abi::kFmtCapTexture | (plain ? abi::kFmtCapFilter : 0u);
         if (fd.swap != ~0u) c |= abi::kFmtCapRender | (plain ? abi::kFmtCapBlend : 0u);
         if (!fd.prog) c |= pipe_fmt_caps(self, f) & (abi::kFmtCapFilter | abi::kFmtCapBlend);
