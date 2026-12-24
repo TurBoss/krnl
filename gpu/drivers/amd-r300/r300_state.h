@@ -57,7 +57,7 @@ inline bool depth_fmt(PipeFmt f) { return f == PipeFmt::kZ16Unorm || f == PipeFm
 
 struct Layout {
     PipeFmt fmt;
-    uint32_t width, height, levels, faces;
+    uint32_t width, height, levels, faces, depth; // depth: layers of a volume, else 1
     uint32_t cpp, block; // bytes of a texel or 4x4 block, texels a block is wide
     bool micro;          // micro tiles in macro tiled levels: single-level buffers of 16 and 32 bits
     bool rv350;          // the macro switch of the RV350 and later (TX_FILTER1.MACRO_SWITCH)
@@ -66,9 +66,10 @@ struct Layout {
 
     Layout(const pipe::Texture& t, bool rv350_mode)
         : fmt(t.fmt), width(t.width), height(t.height), levels(t.levels ? t.levels : 1u), faces(t.target == PipeTexTarget::kCube ? 6u : 1u),
+          depth(t.target == PipeTexTarget::k3D && t.depth ? t.depth : 1u),
           cpp(pipe::fmt_info(t.fmt).bytes), block(pipe::fmt_info(t.fmt).compressed ? 4u : 1u), rv350(rv350_mode),
           stride(t.target == PipeTexTarget::kRect), zs_pitch(t.driver_zs ? t.pitch : 0u) {
-        micro = levels == 1u && block == 1u && (cpp == 2u || cpp == 4u);
+        micro = levels == 1u && block == 1u && depth == 1u && (cpp == 2u || cpp == 4u);
     }
 
     static uint32_t dim(uint32_t d, uint32_t l) { return d >> l ? d >> l : 1u; }
@@ -89,14 +90,16 @@ struct Layout {
     }
     uint32_t rows(uint32_t l) const {
         uint32_t h = dim(height, l);
-        if (levels > 1u || faces > 1u) h = 1u << log2_floor(h * 2u - 1u); // mipmapped heights are powers of two
+        if (levels > 1u || faces > 1u || depth > 1u) h = 1u << log2_floor(h * 2u - 1u); // mipmapped heights are powers of two
         h = (h + block - 1u) / block;
         return macro(l) ? align_to(h, tile_h()) : h;
     }
     uint32_t face_size(uint32_t l) const { return pitch(l) * rows(l); }
+    // the faces of a cube map, the layers of a volume in level l one after the other (r5xx 4.7)
+    uint32_t layers(uint32_t l) const { return depth > 1u ? dim(depth, l) : faces; }
     uint32_t offset(uint32_t l) const {
         uint32_t o = 0;
-        for (uint32_t i = 0; i < l; ++i) o += face_size(i) * faces;
+        for (uint32_t i = 0; i < l; ++i) o += face_size(i) * layers(i);
         return o;
     }
     uint32_t size() const { return offset(levels); }
@@ -287,9 +290,9 @@ inline void tx_levels(const pipe::TexBinding& b, uint32_t& first, uint32_t& last
 }
 
 inline bool texture_ok(const pipe::Texture& t, uint32_t max_dim) {
-    const bool rect = t.target == PipeTexTarget::kRect;
-    if (!sampled_fmt(t.fmt) || t.width > max_dim || t.height > max_dim) return false;
-    if (t.tiling) return t.tiling == kTilingMacroMicro;
+    const bool rect = t.target == PipeTexTarget::kRect, volume = t.target == PipeTexTarget::k3D;
+    if (!sampled_fmt(t.fmt) || t.width > max_dim || t.height > max_dim || (volume && (t.depth > max_dim || !pow2(t.depth)))) return false;
+    if (t.tiling) return t.tiling == kTilingMacroMicro && !volume;
     return t.driver_layout && (rect || (pow2(t.width) && pow2(t.height)));
 }
 
@@ -301,7 +304,7 @@ struct TexRegs {
 inline TexRegs texture_regs(const pipe::TexBinding& b, uint32_t unit, uint32_t base, bool rv350, bool r400_up) {
     const pipe::Texture& t = b.tex;
     const pipe::Sampler& s = b.samp;
-    const bool cube = t.target == PipeTexTarget::kCube, rect = t.target == PipeTexTarget::kRect;
+    const bool cube = t.target == PipeTexTarget::kCube, rect = t.target == PipeTexTarget::kRect, volume = t.target == PipeTexTarget::k3D;
     uint32_t first, last;
     tx_levels(b, first, last);
     pipe::Texture lt = t;
@@ -320,13 +323,14 @@ inline TexRegs texture_regs(const pipe::TexBinding& b, uint32_t unit, uint32_t b
     if (r400_up && pipe::fmt_info(t.fmt).compressed) r.filter1 |= 1u << 21; // DXTC_SWIZZLE_ENABLE, UNVERIFIED: Mesa r300_reg.h:1497
     const uint32_t pitch_texels = t.tiling ? t.pitch / layout.cpp : layout.pitch(first) / layout.cpp * layout.block;
     const bool pitched = rect || t.tiling;
-    r.format0 = ((w - 1u) & 0x7ffu) | ((h - 1u) & 0x7ffu) << 11 | (last - first) << 26 | (pitched ? kTxPitchEn : 0u);
-    r.format1 = tx_format(t.fmt) | tx_swizzle(tx_selects(t.fmt, r400_up), t.swizzle) | (cube ? kTxCube : 0u);
+    const uint32_t txdepth = volume ? log2_floor(Layout::dim(layout.depth, first)) << 22 : 0u; // TX_FORMAT0.TXDEPTH
+    r.format0 = ((w - 1u) & 0x7ffu) | ((h - 1u) & 0x7ffu) << 11 | txdepth | (last - first) << 26 | (pitched ? kTxPitchEn : 0u);
+    r.format1 = tx_format(t.fmt) | tx_swizzle(tx_selects(t.fmt, r400_up), t.swizzle) | (cube ? kTxCube : volume ? kTx3d : 0u);
     r.format2 = (pitched ? (pitch_texels - 1u) & 0x3fffu : 0u) | ((w - 1u) >> 11 & 1u) << 15 | ((h - 1u) >> 11 & 1u) << 16;
     const uint32_t at = base + static_cast<uint32_t>(t.mem.vram) + layout.offset(first);
     r.offset = at | (layout.macro(first) ? kTxOffsetMacro : 0u) | (layout.tiled_micro(first) ? kTxOffsetMicro : 0u);
     r.border = tx_border(t.fmt, s.border, r400_up);
-    r.us_format = ((w - 1u) & 0x7ffu) | ((h - 1u) & 0x7ffu) << 11;
+    r.us_format = ((w - 1u) & 0x7ffu) | ((h - 1u) & 0x7ffu) << 11 | txdepth; // UNVERIFIED depth: Mesa r300_texture.c:1056
     return r;
 }
 

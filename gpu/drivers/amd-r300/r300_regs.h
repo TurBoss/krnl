@@ -108,7 +108,7 @@ constexpr uint32_t kTxOffsetMacro = 1u << 2, kTxOffsetMicro = 1u << 3; // TX_OFF
 // TX_FORMAT1 formats (r5xx 11.9 TX_FORMAT1.TXFORMAT)
 constexpr uint32_t kTxI8 = 0, kTx565 = 6, kTx4444 = 10, kTx1555 = 11, kTx8888 = 12;
 constexpr uint32_t kTxDxt1 = 15, kTxDxt3 = 16, kTxDxt5 = 17; // reserved in the manual, UNVERIFIED (Mesa r300_reg.h:1538-1540)
-constexpr uint32_t kTxCube = 2u << 25; // TX_FORMAT1.TEX_COORD_TYPE
+constexpr uint32_t kTx3d = 1u << 25, kTxCube = 2u << 25; // TX_FORMAT1.TEX_COORD_TYPE
 constexpr uint32_t kTxSelZero = 4, kTxSelOne = 5;
 
 // --- US (r3xx 1.9, r5xx 11.10) ---

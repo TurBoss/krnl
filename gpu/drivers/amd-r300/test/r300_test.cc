@@ -290,7 +290,8 @@ struct ProgCase {
     bool r500 = false;   // R5xx only: the R3xx/R4xx US has no derivatives
     float offset_clamp = 0.0f;
 };
-constexpr uint32_t kDrawIndexed = 1, kDrawConstColor = 2, kDrawStencil = 4; // kDrawStencil: two-sided, the stencil compared
+// kDrawStencil: two-sided, the stencil compared; kDrawVolume: t0 a mipmapped volume
+constexpr uint32_t kDrawIndexed = 1, kDrawConstColor = 2, kDrawStencil = 4, kDrawVolume = 8;
 const char* const kProgVs =
     "#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1; uniform vec4 vk[2]; varying vec4 v0, v1;\n"
     "void main() { gl_Position = a_pos; gl_FrontColor = a_col; gl_TexCoord[0] = a_tc0; gl_TexCoord[1] = a_tc1;\n"
@@ -328,6 +329,10 @@ const ProgCase kProgCases[] = {
      "uniform sampler2D t0, t1; varying vec4 v1;\n"
      "void main() { vec4 a = texture2D(t0, gl_TexCoord[0].xy); gl_FragColor = a * 0.5 + texture2D(t1, gl_TexCoord[1].xy + a.xy * 0.125) * v1; }",
      PipePrim::kTriangles, 3},
+    {"volume", kProgVs, "uniform sampler3D t0;\nvoid main() { gl_FragColor = texture3D(t0, gl_TexCoord[0].xyz) * gl_Color; }",
+     PipePrim::kTriangles, 1, false, 0, kDrawVolume},
+    {"volume projective", kProgVs, "uniform sampler3D t0;\nvoid main() { gl_FragColor = texture3DProj(t0, gl_TexCoord[0]); }",
+     PipePrim::kTriangles, 1, false, 0, kDrawVolume},
     {"projective", kProgVs, "uniform sampler2D t0;\nvoid main() { gl_FragColor = texture2DProj(t0, gl_TexCoord[0].xyw) * gl_Color; }",
      PipePrim::kTriangles, 1},
     {"fragcoord", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 16.0), gl_FragCoord.z, 1.0); }", PipePrim::kTriangles, 0},
@@ -492,8 +497,18 @@ void test_programs(CardKind kind, uint32_t rounds) {
                 const int unit = pr->unit[u];
                 if (!check(unit >= 0, "%s: sampler t%u", g_where.c_str(), u)) continue;
                 P::TexBinding& b = st->tex[1][unit];
+                b.samp.min = b.samp.mag = abi::PipeFilter::kLinear;
+                // levels to 1 x 1 x 1, the wrap modes of each axis at random; linear filters, as point filters and
+                // nearest levels have ties of fp24 against fp32 (the fixed function scenes take them)
+                if (u == 0 && (pc.draw & kDrawVolume)) {
+                    b.tex = make_texture(PipeTexTarget::k3D, 16, 8, PipeFmt::kB8G8R8A8Unorm, 5, kTexAt, 4);
+                    b.samp.mip = abi::PipeMipFilter::kLinear;
+                    constexpr abi::PipeWrap kWraps[3] = {abi::PipeWrap::kRepeat, abi::PipeWrap::kMirroredRepeat, abi::PipeWrap::kClampToEdge};
+                    for (abi::PipeWrap& w : b.samp.wrap) w = kWraps[rnd(3)];
+                    continue;
+                }
                 b.tex = make_texture(PipeTexTarget::k2D, 32, 16, PipeFmt::kB8G8R8A8Unorm, 1, kTexAt + u * kTexRoom);
-                b.samp.mip = abi::PipeMipFilter::kNone, b.samp.min = b.samp.mag = abi::PipeFilter::kLinear;
+                b.samp.mip = abi::PipeMipFilter::kNone;
                 b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kRepeat;
             }
         // uniforms: random vec4s for every constant buffer of both stages

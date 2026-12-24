@@ -754,7 +754,10 @@ uint64_t pipe_tex_size(FbDev* self, const pipe::Texture& t) {
     const auto* d = reinterpret_cast<const R300Dev*>(self);
     const bool cube = t.target == PipeTexTarget::kCube, depth = depth_fmt(t.fmt);
     const bool flat = t.target == PipeTexTarget::k2D || t.target == PipeTexTarget::k1D || t.target == PipeTexTarget::kRect;
-    if (!(flat && t.depth == 1) && !(cube && t.depth == 6 && !depth)) return 0;
+    // volumes of powers of two in all three (r5xx 4.7)
+    const bool volume = t.target == PipeTexTarget::k3D && !depth && !pipe::fmt_info(t.fmt).compressed && t.depth <= max_dim(d) && pow2(t.depth) &&
+                        pow2(t.width) && pow2(t.height);
+    if (!(flat && t.depth == 1) && !(cube && t.depth == 6 && !depth) && !volume) return 0;
     if (t.samples > 1 || t.width > max_dim(d) || t.height > max_dim(d) || !(sampled_fmt(t.fmt) || (depth && t.levels == 1u))) return 0;
     if ((!pow2(t.width) || !pow2(t.height)) && (t.levels > 1 || cube || pipe::fmt_info(t.fmt).compressed)) return 0;
     return layout_of(d, t).size();
@@ -768,8 +771,8 @@ bool tex_rows(R300Dev* d, const pipe::Texture& t, uint32_t level, uint32_t layer
     const Layout l = layout_of(d, t);
     const uint32_t block = l.block, cpp = l.cpp, pitch = l.pitch(level);
     const uint32_t row = (w + block - 1u) / block * cpp, rows = (h + block - 1u) / block;
-    const uint32_t start = static_cast<uint32_t>(t.mem.vram) + (l.zs_pitch ? 0u : l.offset(level)), span = l.face_size(level) * l.faces;
-    if (uint64_t{start} + span > d->base.vram_bytes || layer >= l.faces || (y + h + block - 1u) / block > l.rows(level)) return false;
+    const uint32_t start = static_cast<uint32_t>(t.mem.vram) + (l.zs_pitch ? 0u : l.offset(level)), span = l.face_size(level) * l.layers(level);
+    if (uint64_t{start} + span > d->base.vram_bytes || layer >= l.layers(level) || (y + h + block - 1u) / block > l.rows(level)) return false;
     const bool tiled = l.macro(level);
     if (tiled) hdp_map(d, start, span, pitch, l.tiled_micro(level));
     const uint32_t base = start + layer * l.face_size(level);
@@ -832,12 +835,12 @@ void color_cpu_end(FbDev* self, const ColorSurf&, const pipe::Rect&, bool writte
 
 void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     const auto* d = reinterpret_cast<const R300Dev*>(self);
-    c.features = abi::kPipeFeatHw | abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexCompressed;
+    c.features = abi::kPipeFeatHw | abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexCompressed | abi::kPipeFeatTex3d;
     if (self->pipe_draw) {
         // the fragment programs without flow control, the vertex stage on the CPU until PVS
         c.level = c.hw_level = static_cast<uint32_t>(abi::PipeLevel::kSm2);
         const us::Limits& l = d->is_r500 ? us::kR500Limits : us::kR300Limits;
-        c.max_tex_size = c.max_cube_size = max_dim(d), c.max_fs_units = kTexUnits, c.max_targets = kTargets;
+        c.max_tex_size = c.max_cube_size = c.max_tex3d_size = max_dim(d), c.max_fs_units = kTexUnits, c.max_targets = kTargets;
         c.max_attribs = pipe::kMaxAttribs, c.max_varyings = kRsSlots, c.max_cbuf_vec4s = l.consts;
         c.max_fs_insts = l.alu, c.max_temps = l.temps, c.max_vs_insts = 4096;
         c.max_point_size = c.max_line_width = fm::bits(64.0f);
@@ -845,7 +848,7 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
         return;
     }
     c.level = static_cast<uint32_t>(abi::PipeLevel::kFixed);
-    c.max_tex_size = c.max_cube_size = max_dim(d), c.max_fs_units = kUnits, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
+    c.max_tex_size = c.max_cube_size = c.max_tex3d_size = max_dim(d), c.max_fs_units = kUnits, c.max_targets = 1, c.max_attribs = pipe::kMaxAttribs;
     c.max_point_size = c.max_line_width = fm::bits(64.0f);
     c.samples_bits = 32;
     c.env_ops = 0xff;

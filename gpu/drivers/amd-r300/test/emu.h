@@ -1008,7 +1008,7 @@ struct Card {
 
     // --- texture units ---
     struct Unit {
-        uint32_t f0, f1, fmt, cpp, block, w, h, levels, faces;
+        uint32_t f0, f1, fmt, cpp, block, w, h, levels, faces, depth; // depth: layers of a volume, else 1
         uint32_t sel[4], border;
         bool dxt_bgra, micro, pitched;
         uint64_t base, size, off[16], face[16];
@@ -1029,8 +1029,11 @@ struct Card {
         t.block = t.fmt >= 15 ? 4 : 1, t.cpp = static_cast<uint32_t>(kCpp[t.fmt]);
         for (int k = 0; k < 4; ++k) t.sel[k] = fm1 >> (k == 3 ? 9 : 12 + 3 * k) & 7;
         const uint32_t coord = fm1 >> 25 & 3;
-        if (coord == 1 || coord == 3) return fail("unit %u: TX_FORMAT1 %x", u, fm1), false;
+        if (coord == 3) return fail("unit %u: TX_FORMAT1 %x", u, fm1), false;
         t.faces = coord == 2 ? 6 : 1;
+        // a volume: TXDEPTH log2 of the layers, which follow each other in each level (r5xx 4.7)
+        t.depth = coord == 1 ? 1u << (fm0 >> 22 & 15) : 1u;
+        if (coord != 1 && (fm0 >> 22 & 15)) return fail("unit %u: TXDEPTH without a volume", u), false;
         t.w = (fm0 & 0x7ff) + 1 + ((fm2 >> 15 & 1) << 11), t.h = (fm0 >> 11 & 0x7ff) + 1 + ((fm2 >> 16 & 1) << 11);
         t.levels = (fm0 >> 26 & 15) + 1, t.pitched = fm0 >> 31;
         t.dxt_bgra = r400_up() && (f1 & 1u << 21);
@@ -1038,7 +1041,8 @@ struct Card {
         const bool macro = off & 1u << 2, r300_rule = chip == kR300 || (r500() && (f1 & 1u << 20));
         if (off & 0x13) return fail("unit %u: TX_OFFSET %x", u, off), false;
         if ((f0 >> 17 & 15) || (f0 >> 15 & 3)) return fail("unit %u: TX_FILTER0 %x", u, f0), false;
-        if (t.pitched && (t.levels > 1 || t.block > 1)) return fail("unit %u: a pitch with levels or blocks", u), false;
+        if (t.pitched && (t.levels > 1 || t.block > 1 || t.depth > 1)) return fail("unit %u: a pitch with levels, blocks or layers", u), false;
+        if (t.depth > 1 && (t.w & (t.w - 1) || t.h & (t.h - 1))) return fail("unit %u: a volume %u texels wide or high", u, t.w & (t.w - 1) ? t.w : t.h), false;
         if (chip == kR520) {
             const uint32_t us = R(0x4640 + 4 * u);
             if ((us & 0x3fffff) != ((t.w - 1) | (t.h - 1) << 11)) fail("unit %u: US_FORMAT %x", u, us);
@@ -1054,10 +1058,10 @@ struct Card {
             else if (t.macro[l]) t.pitch[l] = (bw * t.cpp + tw * t.cpp - 1) / (tw * t.cpp) * tw * t.cpp;
             else t.pitch[l] = (bw * t.cpp + 31) & ~31u;
             if (t.macro[l] && t.pitch[l] % (tw * t.cpp * (t.pitched ? 2 : 1))) return fail("unit %u: pitch %u of macro tiles", u, t.pitch[l]), false;
-            uint32_t rows = t.levels > 1 || t.faces > 1 ? pow2_ceil(h) : h;
+            uint32_t rows = t.levels > 1 || t.faces > 1 || t.depth > 1 ? pow2_ceil(h) : h;
             rows = (rows + t.block - 1) / t.block;
             if (t.macro[l]) rows = (rows + th - 1) / th * th;
-            t.off[l] = at, t.face[l] = uint64_t{t.pitch[l]} * rows, at += t.face[l] * t.faces;
+            t.off[l] = at, t.face[l] = uint64_t{t.pitch[l]} * rows, at += t.face[l] * t.faces * std::max(t.depth >> l, 1u);
         }
         t.size = at;
         return true;
@@ -1083,8 +1087,10 @@ struct Card {
         for (int k = 0; k < 4; ++k) o.c[k] = t.sel[k] < 4 ? c[t.sel[k]] : t.sel[k] == 5 ? 1 : 0;
         return o;
     }
-    Color texel(const Unit& t, uint32_t level, uint32_t face, int x, int y) {
+    // face: of a cube map, or the layer of a volume before CLAMP_R
+    Color texel(const Unit& t, uint32_t level, int face, int x, int y) {
         const int w = static_cast<int>(std::max(t.w >> level, 1u)), h = static_cast<int>(std::max(t.h >> level, 1u));
+        const int dl = static_cast<int>(std::max(t.depth >> level, 1u));
         auto wrap = [](int v, int n, uint32_t mode) {
             const auto m = [n](int i) { return ((i % n) + n) % n; };
             switch (mode) {
@@ -1096,34 +1102,43 @@ struct Card {
             }
         };
         x = wrap(x, w, t.f0 & 7), y = wrap(y, h, t.f0 >> 3 & 7);
-        if (x < 0 || y < 0 || x >= w || y >= h) {
+        if (t.depth > 1) face = wrap(face, dl, t.f0 >> 6 & 7);
+        if (x < 0 || y < 0 || x >= w || y >= h || face < 0 || face >= (t.depth > 1 ? dl : 6)) {
             uint8_t b[4];
             memcpy(b, &t.border, 4);
             return decode(t, b, true);
         }
         const uint64_t lin = uint64_t(y / static_cast<int>(t.block)) * t.pitch[level] + uint64_t(x / static_cast<int>(t.block)) * t.cpp;
-        const uint64_t at = t.base + t.off[level] + face * t.face[level] + tile_at(lin, t.pitch[level], t.macro[level], t.micro);
+        const uint64_t at = t.base + t.off[level] + uint64_t(face) * t.face[level] + tile_at(lin, t.pitch[level], t.macro[level], t.micro);
         if (t.block == 1) return decode(t, &vram[place(at, t.cpp)], false);
         const Color d = dxt_texel(&vram[place(at, t.cpp)], t.fmt == 15 ? 1 : t.fmt == 16 ? 3 : 5, (y & 3) * 4 + (x & 3));
         const double c[4] = {d.c[t.dxt_bgra ? 2 : 0], d.c[1], d.c[t.dxt_bgra ? 0 : 2], d.c[3]};
         return select(t, c);
     }
-    Color plane(const Unit& t, uint32_t level, uint32_t face, double s, double v, bool lin) {
+    // r: the third coordinate of a volume
+    Color plane(const Unit& t, uint32_t level, uint32_t face, double s, double v, double r, bool lin) {
         const int w = static_cast<int>(std::max(t.w >> level, 1u)), h = static_cast<int>(std::max(t.h >> level, 1u));
-        const uint32_t ms = t.f0 & 7, mt = t.f0 >> 3 & 7;
-        for (const uint32_t m : {ms, mt})
+        const int dl = static_cast<int>(std::max(t.depth >> level, 1u));
+        const uint32_t ms = t.f0 & 7, mt = t.f0 >> 3 & 7, mr = t.depth > 1 ? t.f0 >> 6 & 7 : 2;
+        for (const uint32_t m : {ms, mt, mr})
             if (m == 5 || m == 7) fail("wrap mode %u", m);
-        if (!lin && (ms == 4 || mt == 4)) fail("GL_CLAMP with a point filter, which the R300 has wrong (Mesa r300_state.c:1758)");
-        const double x = (ms == 4 ? sat(s) : s) * w, y = (mt == 4 ? sat(v) : v) * h;
-        if (!lin) return texel(t, level, face, static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)));
+        if (!lin && (ms == 4 || mt == 4 || mr == 4)) fail("GL_CLAMP with a point filter, which the R300 has wrong (Mesa r300_state.c:1758)");
+        const double x = (ms == 4 ? sat(s) : s) * w, y = (mt == 4 ? sat(v) : v) * h, z = (mr == 4 ? sat(r) : r) * dl;
+        if (!lin) {
+            const int zi = t.depth > 1 ? static_cast<int>(std::floor(z)) : static_cast<int>(face);
+            return texel(t, level, zi, static_cast<int>(std::floor(x)), static_cast<int>(std::floor(y)));
+        }
         const int x0 = static_cast<int>(std::floor(x - 0.5)), y0 = static_cast<int>(std::floor(y - 0.5));
         const double fx = x - 0.5 - x0, fy = y - 0.5 - y0;
-        Color r{};
-        for (int i = 0; i < 4; ++i) {
-            const Color c = texel(t, level, face, x0 + (i & 1), y0 + (i >> 1));
-            for (int k = 0; k < 4; ++k) r.c[k] += c.c[k] * (i & 1 ? fx : 1 - fx) * (i >> 1 ? fy : 1 - fy);
+        const int z0 = t.depth > 1 ? static_cast<int>(std::floor(z - 0.5)) : static_cast<int>(face);
+        const double fz = t.depth > 1 ? z - 0.5 - z0 : 0;
+        Color o{};
+        for (int i = 0; i < (t.depth > 1 ? 8 : 4); ++i) {
+            const Color c = texel(t, level, z0 + (i >> 2), x0 + (i & 1), y0 + (i >> 1 & 1));
+            const double wgt = (i & 1 ? fx : 1 - fx) * (i >> 1 & 1 ? fy : 1 - fy) * (i >> 2 ? fz : 1 - fz);
+            for (int k = 0; k < 4; ++k) o.c[k] += c.c[k] * wgt;
         }
-        return r;
+        return o;
     }
     // The face of direction d (OpenGL table 3.21) and s, t on it
     static int cube_face(const double* d, double& s, double& t, int face = -1) {
@@ -1155,15 +1170,16 @@ struct Card {
         if ((op != 1 && (op < 3 || op > 6)) || (opf & ~15u)) return fail("TEX operation %u", opf);
         if ((op > 4 || unscaled) && !r500()) return fail("TEX operation %u of the R500", opf);
         if (t.faces == 6 && (unscaled || op == 6)) return fail("unit %u: cube map with unscaled coordinates or slopes", u);
-        double s[kLanes], tt[kLanes];
+        double s[kLanes], tt[kLanes], rr[kLanes] = {};
         int face[kLanes] = {};
         for (int l = 0; l < kLanes; ++l) {
             if (t.faces == 6) {
                 face[l] = cube_face(c[l].v, s[l], tt[l]);
             } else {
                 const double q = op == 3 ? c[l].v[3] : 1;
-                s[l] = c[l].v[0] / q, tt[l] = c[l].v[1] / q;
+                s[l] = c[l].v[0] / q, tt[l] = c[l].v[1] / q, rr[l] = c[l].v[2] / q;
                 if (unscaled) s[l] /= t.w, tt[l] /= t.h; // texels of the first level (UNVERIFIED with levels)
+                if (unscaled && t.depth > 1) return fail("unit %u: a volume with unscaled coordinates", u);
             }
         }
         const int32_t raw = static_cast<int32_t>((t.f1 >> 3 & 0x3ff) << 22) >> 22;
@@ -1172,7 +1188,8 @@ struct Card {
             const double sw = unscaled ? 1 : t.w, sh = unscaled ? 1 : t.h;
             for (int l = 0; l < kLanes; ++l) {
                 const Vec4 &dx = c[kLanes + l], &dy = c[2 * kLanes + l];
-                const double rho = std::max(std::hypot(dx.v[0] * sw, dx.v[1] * sh), std::hypot(dy.v[0] * sw, dy.v[1] * sh));
+                const double sd = t.depth;
+                const double rho = std::max(std::hypot(dx.v[0] * sw, dx.v[1] * sh, dx.v[2] * sd), std::hypot(dy.v[0] * sw, dy.v[1] * sh, dy.v[2] * sd));
                 lod[l] = std::log2(std::max(rho, 1e-12)) + raw / 32.0;
             }
         } else {
@@ -1181,7 +1198,9 @@ struct Card {
                 if (t.faces == 6) cube_face(c[l].v, ds[l], dt[l], face[0]);
                 else ds[l] = s[l], dt[l] = tt[l];
             }
-            const double rho = std::max(std::hypot((ds[1] - ds[0]) * t.w, (dt[1] - dt[0]) * t.h), std::hypot((ds[2] - ds[0]) * t.w, (dt[2] - dt[0]) * t.h));
+            const double d = t.depth > 1 ? t.depth : 0; // a volume's r scales by its layers (GL 2.1 3.8.8)
+            const double rho = std::max(std::hypot((ds[1] - ds[0]) * t.w, (dt[1] - dt[0]) * t.h, (rr[1] - rr[0]) * d),
+                                        std::hypot((ds[2] - ds[0]) * t.w, (dt[2] - dt[0]) * t.h, (rr[2] - rr[0]) * d));
             const double quad = std::log2(std::max(rho, 1e-12)) + raw / 32.0;
             for (int l = 0; l < kLanes; ++l) lod[l] = op == 5 ? c[l].v[3] + raw / 32.0 : op == 4 ? quad + c[l].v[3] : quad; // LOD keeps TX_FILTER1's bias (UNVERIFIED)
         }
@@ -1192,14 +1211,14 @@ struct Card {
             const double ld = lod[l];
             Color r;
             if (ld <= 0 || mip == 0 || t.levels == 1) {
-                r = plane(t, 0, face[l], s[l], tt[l], (ld <= 0 ? mag : min) == 2);
+                r = plane(t, 0, face[l], s[l], tt[l], rr[l], (ld <= 0 ? mag : min) == 2);
             } else {
                 const double lv = std::min(ld, last);
                 if (mip == 1) {
-                    r = plane(t, static_cast<uint32_t>(std::min(std::ceil(lv + 0.5) - 1, last)), face[l], s[l], tt[l], min == 2);
+                    r = plane(t, static_cast<uint32_t>(std::min(std::ceil(lv + 0.5) - 1, last)), face[l], s[l], tt[l], rr[l], min == 2);
                 } else {
                     const auto a = static_cast<uint32_t>(std::floor(lv)), b = std::min(a + 1, static_cast<uint32_t>(last));
-                    const Color p = plane(t, a, face[l], s[l], tt[l], min == 2), q = plane(t, b, face[l], s[l], tt[l], min == 2);
+                    const Color p = plane(t, a, face[l], s[l], tt[l], rr[l], min == 2), q = plane(t, b, face[l], s[l], tt[l], rr[l], min == 2);
                     for (int k = 0; k < 4; ++k) r.c[k] = p.c[k] + (q.c[k] - p.c[k]) * (lv - a);
                 }
             }
