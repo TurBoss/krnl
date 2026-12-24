@@ -83,6 +83,7 @@ public:
     uint64_t desc = 0, avail = 0, used = 0;
     uint16_t size = kMax, vector = hw::kVirtioNoVector;
     bool enabled = false, event_idx = false;
+    size_t most_bytes = 16u << 20; // of a request: more is an error of the driver
 
 private:
     bool ensure_rings(Vm& vm);

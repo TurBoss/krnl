@@ -80,7 +80,6 @@ bool Virtqueue::pop(Vm& vm, Chain& chain) {
     uint32_t entries = size;
     bool indirect = false;
     constexpr uint32_t kMaxIndirect = 1024u;
-    constexpr size_t kMaxChainBytes = 16u << 20;
     for (uint32_t n = 0; n < entries && at < entries; ++n) { // a longer one is a loop
         const VirtqDesc d = load_at<VirtqDesc>(table_ptr, at * sizeof(VirtqDesc));
         if (d.flags & kVringDescFIndirect) {
@@ -92,7 +91,7 @@ bool Virtqueue::pop(Vm& vm, Chain& chain) {
             at = 0, n = ~0u;
             continue;
         }
-        if (d.len > kMaxChainBytes || chain._readable + chain._writable > kMaxChainBytes - d.len) break;
+        if (d.len > most_bytes || chain._readable + chain._writable > most_bytes - d.len) break;
         uint8_t* data = vm.at(d.addr, d.len);
         const bool writable = d.flags & kVringDescFWrite;
         if (!data || (!writable && chain._writable) || !chain._spans.push({data, d.len})) break;

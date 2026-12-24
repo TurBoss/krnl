@@ -17,6 +17,7 @@ static constexpr uint32_t kFrame = 1u << hw::kVirtioBalloonShift;
 VirtioBalloon::VirtioBalloon(Vm& vm)
     : VirtioWorkers(vm, {hw::kVirtioPciVendor, hw::kVirtioPciBalloon, hw::kVirtioIdBalloon, 0x00, 0xFF}, hw::kVirtioBalloonFDeflateOnOom | hw::kVirtioBalloonFReporting, kQueues, 1) {
     usr::ring_init(_ring);
+    queue(kReport).most_bytes = static_cast<size_t>(vm.ram_size()); // a report lists free memory itself
 }
 
 VirtioBalloon::~VirtioBalloon() {
