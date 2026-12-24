@@ -1539,7 +1539,7 @@ void test_integer() {
     // Formats and types have to agree with the image
     auto bad = [&](GLenum want) { const GLenum e = take_err(); if (e != want) std::printf("error %x want %x\n", e, want); return e == want; };
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16UI, 1, 1, 0, GL_RGBA_INTEGER, GL_FLOAT, nullptr);
-    CHECK(bad(GL_INVALID_ENUM));
+    CHECK(bad(GL_INVALID_OPERATION)); // integer format, floating-point type (GL 4.6 section 8.4.4)
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA_INTEGER, GL_SHORT, nullptr);
     CHECK(bad(GL_INVALID_OPERATION));
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8I, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
@@ -1557,7 +1557,7 @@ void test_integer() {
     glDrawPixels(1, 1, GL_RGBA_INTEGER, GL_INT, big);
     CHECK(bad(GL_INVALID_OPERATION));
     glReadPixels(0, 0, 1, 1, GL_RGBA_INTEGER, GL_FLOAT, out);
-    CHECK(bad(GL_INVALID_ENUM));
+    CHECK(bad(GL_INVALID_OPERATION));
     glReadPixels(0, 0, 1, 1, GL_RGBA_INTEGER, GL_INT, out);
     CHECK(bad(GL_INVALID_OPERATION));
     // Border colours
@@ -3525,7 +3525,7 @@ void test_packed_int() {
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8UI, 2, 1, 0, GL_RGB_INTEGER, GL_UNSIGNED_INT_8_8_8_8, px);
     CHECK(take_err() == GL_INVALID_OPERATION);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8UI, 2, 1, 0, GL_RGB_INTEGER, GL_UNSIGNED_INT_5_9_9_9_REV, px);
-    CHECK(take_err() == GL_INVALID_ENUM);
+    CHECK(take_err() == GL_INVALID_OPERATION); // a floating-point type (GL 4.6 section 8.4.4)
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4), glPixelStorei(GL_PACK_ALIGNMENT, 4);
     glDeleteTextures(1, &t);
     CHECK(take_err() == GL_NO_ERROR);

@@ -172,7 +172,10 @@ GLenum px_error(GLenum format, GLenum type) {
     // Integer components come from integer types, packed ones included (GL 3.3 table 3.8)
     if (int_pixels(format)) {
         const Packed* pk = packed(type);
-        if (!integer_ok() || (pk ? !pk->bits[0] : type < GL_BYTE || type > GL_UNSIGNED_INT)) return GL_INVALID_ENUM;
+        if (!integer_ok()) return GL_INVALID_ENUM;
+        // floating-point types are an operation error (GL 4.6 section 8.4.4), unknown ones an enum error
+        if ((pk && !pk->bits[0]) || type == GL_FLOAT || type == GL_HALF_FLOAT) return GL_INVALID_OPERATION;
+        if (!pk && (type < GL_BYTE || type > GL_UNSIGNED_INT)) return GL_INVALID_ENUM;
         return px_valid(plain_format(format), type) ? GL_NO_ERROR : GL_INVALID_OPERATION;
     }
     if (ds_type) return format_comps(format) ? GL_INVALID_OPERATION : GL_INVALID_ENUM;

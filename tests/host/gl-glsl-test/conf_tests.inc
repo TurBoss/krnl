@@ -128,9 +128,21 @@ void test_conf_get_tex_image() {
     CHECK(take_err() == GL_NO_ERROR);
 }
 
+// GL 4.6 section 8.4.4: INTEGER formats with floating-point types are INVALID_OPERATION
+void test_conf_int_float_type() {
+    GLuint t = 0;
+    glGenTextures(1, &t), glBindTexture(GL_TEXTURE_2D, t);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16UI, 1, 1, 0, GL_RGBA_INTEGER, GL_HALF_FLOAT, nullptr);
+    CHECK(take_err() == GL_INVALID_OPERATION);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16UI, 1, 1, 0, GL_RGB_INTEGER, GL_UNSIGNED_INT_10F_11F_11F_REV, nullptr);
+    CHECK(take_err() == GL_INVALID_OPERATION);
+    glBindTexture(GL_TEXTURE_2D, 0), glDeleteTextures(1, &t);
+}
+
 void test_conformance() {
     test_conf_alpha_test_fixed();
     test_conf_intensity_format();
     test_conf_read_pixels();
     test_conf_get_tex_image();
+    test_conf_int_float_type();
 }
