@@ -68,6 +68,7 @@ private:
     Vm::Memory _memory; // once a program allocates some
     uint32_t _total = 0;
     std::vector<uint16_t> _free;
+    std::vector<uint8_t> _page_owned;
     std::vector<Handle> _handles; // the first one belongs to the system
     Map _map{};
 };

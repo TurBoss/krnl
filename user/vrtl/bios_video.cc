@@ -9,6 +9,7 @@
 #include "libc/stdio.h"
 #include "libc/string.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace vrtl {
@@ -69,10 +70,12 @@ void Bios::enter_mode(uint8_t number, Layout layout, uint32_t width, uint32_t he
     case Layout::kText:
         for (uint32_t i = 0; i < 0x4000; ++i) _vm.put(text_base() + i * 2u, static_cast<uint16_t>(0x0720));
         return;
-    case Layout::kCga: memset(_vm.at(kText, 0x8000), 0, 0x8000); return;
-    case Layout::k256: memset(_vm.at(kGraphics, 0x10000), 0, 0x10000); return;
+    case Layout::kCga: _vm.zero(kText, 0x8000); return;
+    case Layout::k256: _vm.zero(kGraphics, 0x10000); return;
     case Layout::kPlanes: return vga.clear_planes();
-    case Layout::kLinear: memset(vga.vbe().at(0, 1), 0, vga.vbe().bytes()); return;
+    case Layout::kLinear:
+        if (uint8_t* const p = vga.vbe().at(0, vga.vbe().bytes())) memset(p, 0, vga.vbe().bytes());
+        return;
     }
 }
 
@@ -119,20 +122,31 @@ uint32_t Bios::save_video(uint32_t at, bool save, bool restore) {
         if (guest && restore) memcpy(data, guest, n);
         at += static_cast<uint32_t>(n);
     };
-    struct { uint32_t mode, bank, pitch, start, width, height, dac_bits; uint8_t layout; } s{vbe.mode() ? vbe.mode()->number : 0u, vga.bank(), vbe.pitch(), vbe.start(), _width, _height, vga.dac_bits(), static_cast<uint8_t>(_layout)};
+    struct {
+        uint32_t mode, bank, pitch, start, width, height, dac_bits;
+        uint8_t layout, pad[3];
+    } s{vbe.mode() ? vbe.mode()->number : 0u, vga.bank(), vbe.pitch(), vbe.start(), _width, _height, vga.dac_bits(), static_cast<uint8_t>(_layout), {}};
     move(&s, sizeof(s));
     if (restore) {
         const VbeMode* const mode = Vbe::find(s.mode);
         const bool linear = mode && mode->linear() && vga.set_mode(_vm, *mode);
         if (linear) vbe.set_pitch(s.pitch), vbe.set_start(s.start);
         else vbe.leave();
-        vga.set_bank(linear && s.bank >= vbe.bytes() / Vbe::kBank ? 0 : s.bank);
+        vga.set_bank(linear && vbe.bytes() && s.bank >= vbe.bytes() / Vbe::kBank ? 0 : s.bank);
         if (s.dac_bits == 6 || s.dac_bits == 8) vga.set_dac_bits(s.dac_bits);
         _layout = linear ? Layout::kLinear : s.layout < static_cast<uint8_t>(Layout::kLinear) ? static_cast<Layout>(s.layout) : Layout::kText;
-        _width = s.width, _height = s.height;
+        if (linear) {
+            _width = mode->width, _height = mode->height;
+        } else {
+            if (s.width > 0 && s.width <= 4096) _width = s.width;
+            if (s.height > 0 && s.height <= 4096) _height = s.height;
+        }
     }
     vga.each_state(move);
-    for (const auto& [from, to] : {std::pair{kMode, kCrtc + 4u}, std::pair{kLastRow, kDisplay + 1u}}) move(_vm.at(0x400u + from, to - from), to - from);
+    for (const auto& [from, to] : {std::pair{kMode, kCrtc + 4u}, std::pair{kLastRow, kDisplay + 1u}}) {
+        if (uint8_t* const b = _vm.at(0x400u + from, to - from)) move(b, to - from);
+        else at += static_cast<uint32_t>(to - from);
+    }
     if (restore) _machine->update_window();
     return at - first;
 }
@@ -140,23 +154,33 @@ uint32_t Bios::save_video(uint32_t at, bool save, bool restore) {
 // --- Characters ---
 
 void Bios::scroll(uint8_t lines, uint8_t attribute, uint32_t top, uint32_t left, uint32_t bottom, uint32_t right, bool down) {
-    if (bottom >= rows()) bottom = rows() - 1u;
-    if (right >= columns()) right = columns() - 1u;
+    const uint32_t cols = std::min(columns(), 256u), rws = rows();
+    if (!cols || !rws) return;
+    if (bottom >= rws) bottom = rws - 1u;
+    if (right >= cols) right = cols - 1u;
     if (top > bottom || left > right) return;
-    const uint32_t height = bottom - top + 1u, n = lines == 0 || lines > height ? height : lines, unit = text_mode() ? 1 : bda<uint16_t>(kCharHeight);
+    const uint32_t height = bottom - top + 1u, n = lines == 0 || lines > height ? height : lines;
+    const uint32_t raw_unit = bda<uint16_t>(kCharHeight);
+    const uint32_t unit = text_mode() ? 1u : std::clamp(raw_unit, 1u, 32u);
     const uint8_t page = bda<uint8_t>(kPage);
     for (uint32_t i = 0; i < height * unit; ++i) {
         const uint32_t to = down ? (bottom + 1u) * unit - 1u - i : top * unit + i;
         const bool blank = i >= (height - n) * unit;
         const uint32_t from = down ? to - n * unit : to + n * unit;
-        if (text_mode())
+        if (text_mode()) {
             for (uint32_t x = left; x <= right; ++x) _vm.put(cell(page, to, x), blank ? static_cast<uint16_t>(attribute << 8 | ' ') : _vm.get<uint16_t>(cell(page, from, x)));
-        else
-            for (uint32_t x = left * 8u; x < (right + 1u) * 8u; ++x) plot(page, x, to, blank ? attribute & 0x7Fu : pixel(page, x, from) & (_layout == Layout::kLinear || _layout == Layout::k256 ? 0xFFu : 0x7Fu));
+        } else {
+            if (to >= _height) continue;
+            const bool src_ok = !blank && from < _height;
+            for (uint32_t x = left * 8u; x < (right + 1u) * 8u && x < _width; ++x)
+                plot(page, x, to, !src_ok ? attribute & 0x7Fu : pixel(page, x, from) & (_layout == Layout::kLinear || _layout == Layout::k256 ? 0xFFu : 0x7Fu));
+        }
     }
 }
 
 void Bios::teletype(uint8_t c, uint8_t color) {
+    const uint32_t cols = columns(), rws = rows();
+    if (!cols || !rws) return;
     const uint8_t page = bda<uint8_t>(kPage);
     const uint16_t at = bda<uint16_t>(kCursor + page * 2u);
     uint32_t column = at & 0xFFu, row = at >> 8;
@@ -166,11 +190,11 @@ void Bios::teletype(uint8_t c, uint8_t color) {
     else if (c != 7) {
         if (text_mode()) _vm.put(cell(page, row, column), c);
         else draw(page, c, color, row, column);
-        if (++column >= columns()) column = 0, ++row;
+        if (++column >= cols) column = 0, ++row;
     }
-    if (row >= rows()) {
-        row = rows() - 1u;
-        scroll(1, text_mode() ? _vm.get<uint8_t>(cell(page, row, column) + 1u) : 0, 0, 0, row, columns() - 1u, false);
+    if (row >= rws) {
+        row = rws - 1u;
+        scroll(1, text_mode() ? _vm.get<uint8_t>(cell(page, row, column) + 1u) : 0, 0, 0, row, cols - 1u, false);
     }
     set_bda(kCursor + page * 2u, static_cast<uint16_t>(row << 8 | column));
     show_cursor();
@@ -199,6 +223,7 @@ void Bios::video() {
     case 0x08: return set16(_g->rax, text_mode() ? _vm.get<uint16_t>(cell(page, row, column)) : 0);
     case 0x09:
     case 0x0A:
+        if (!columns() || !rows()) return;
         for (uint32_t i = 0; i < cx && row * columns() + column + i < rows() * columns(); ++i) {
             const uint32_t x = column + i;
             if (!text_mode()) {

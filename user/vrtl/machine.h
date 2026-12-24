@@ -72,7 +72,10 @@ public:
 
     Vm& vm() { return _vm; }
     Firmware* firmware() { return _firmware; }
-    Ps2& ps2() { return _ps2; }
+    Ps2& ps2() {
+        request_tick();
+        return _ps2;
+    }
     Vga& vga() { return _vga; }
     bool screen_shown() const { return _screen && _screen->shows(_vga); }
     void wait(); // HLT of DOS
@@ -95,7 +98,15 @@ public:
     void message(uint64_t address, uint32_t data) override;
     void lines_changed() override;
     void fpu_error();
-    bool tick(uint64_t now, uint64_t& due); // the timer; true if the 8259A have an interrupt
+    bool tick(uint64_t now, uint64_t& due) { // the timer; true if the 8259A have an interrupt
+        const uint64_t next = __atomic_load_n(&_next_tick_ns, __ATOMIC_ACQUIRE);
+        if (now < next && !__atomic_load_n(&_tick_pending, __ATOMIC_ACQUIRE)) {
+            due = next;
+            return __atomic_load_n(&_pic_pending, __ATOMIC_ACQUIRE);
+        }
+        return tick_slow(now, due);
+    }
+    void request_tick() { __atomic_store_n(&_tick_pending, true, __ATOMIC_RELEASE); }
     int32_t pic_ack();                      // its vector, or -1
     void cpu_halted();                      // for ever, unless another one wakes it
 
@@ -115,6 +126,8 @@ private:
     bool power_io(uint16_t port, bool in, uint32_t size, uint32_t& v);
     void set_irq(uint32_t irq, bool on);
     void update_lines();
+    uint64_t update_deadlines();
+    bool tick_slow(uint64_t now, uint64_t& due);
 
     Vm& _vm;
     Console& _console;
@@ -135,10 +148,11 @@ private:
     Waker _waker; // of the thread of the console
     Vga::View _view = Vga::View::kRam; // at Vga::kWindow
     uint32_t _bank = 0;
-    bool _apic = false, _pic_pending = false, _full = false; // _full: input waits for room in the UART
+    bool _apic = false, _pic_pending = false, _tick_pending = true, _full = false; // _full: input waits for room in the UART
     uint8_t _port92 = 2; // A20 is open
     uint16_t _power_enable = 0;
     uint64_t _next_frame = kNever;
+    alignas(8) uint64_t _next_tick_ns = 0;
     uint32_t _tsc_khz = 0;
     KvmClock _clock;
     Stop _stop = Stop::kNone;

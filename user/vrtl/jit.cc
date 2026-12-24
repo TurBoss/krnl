@@ -38,25 +38,63 @@ size_t Jit::Hash::operator()(const Key& k) const {
 
 Jit::Key Jit::key(uint32_t va) const { return {va, static_cast<uint32_t>(_i._g.cs.base), _i._shape}; }
 
+void Jit::clear() {
+    ++_code_gen;
+    for (CacheEntry& e : _cache) e = CacheEntry{};
+    for (Interpreter::Cached& c : _i._insns) c.region = nullptr;
+    _regions.clear();
+    _patched.clear();
+    _code_pages.clear();
+    _i._state.flush();
+}
+
 Region* Jit::find(uint32_t va) {
-    const auto it = _regions.find(key(va));
-    return it != _regions.end() && it->second->code ? it->second.get() : nullptr;
+    const Key k = key(va);
+    CacheEntry& e = _cache[cache_index(k)];
+    if (e.gen == _code_gen && e.region && e.key == k) return e.region;
+    const auto it = _regions.find(k);
+    Region* const r = it != _regions.end() && it->second->code ? it->second.get() : nullptr;
+    if (r) e = {k, r, _code_gen};
+    return r;
 }
 
 Region* Jit::translate(uint32_t va) {
     const Key k = key(va);
-    std::unique_ptr<Region>& r = _regions[k];
-    if (!r) {
-        r = std::make_unique<Region>();
-        r->rip = static_cast<uint32_t>(_i._g.rip), r->base = k.base, r->shape = k.shape;
+    if (const auto it = _regions.find(k); it != _regions.end()) {
+        Region& r = *it->second;
+        if (r.code) {
+            _cache[cache_index(k)] = {k, &r, _code_gen};
+            return &r;
+        }
+        if (r.wait) return --r.wait, nullptr;
+        if (!explore(r)) {
+            if (_i._insns[k.va % Interpreter::kInsns].region == &r) _i._insns[k.va % Interpreter::kInsns].region = nullptr;
+            _regions.erase(it);
+            return nullptr;
+        }
+        keep_code(r);
+        const bool ok = compile(r);
+        ++(ok ? _counts.translated : _counts.failed);
+        if (!ok) {
+            if (_i._insns[k.va % Interpreter::kInsns].region == &r) _i._insns[k.va % Interpreter::kInsns].region = nullptr;
+            _regions.erase(it);
+            return nullptr;
+        }
+        _cache[cache_index(k)] = {k, &r, _code_gen};
+        return &r;
     }
-    if (r->code) return r.get();
-    if (r->wait) return --r->wait, nullptr;
+    if (_regions.size() >= kMaxRegions) clear();
+    auto r = std::make_unique<Region>();
+    r->rip = static_cast<uint32_t>(_i._g.rip), r->base = k.base, r->shape = k.shape;
     if (!explore(*r)) return nullptr;
     keep_code(*r);
     const bool ok = compile(*r);
     ++(ok ? _counts.translated : _counts.failed);
-    return ok ? r.get() : nullptr;
+    if (!ok) return nullptr;
+    Region* const ptr = r.get();
+    _regions.emplace(k, std::move(r));
+    _cache[cache_index(k)] = {k, ptr, _code_gen};
+    return ptr;
 }
 
 // Follows the direct branches, the nearest code first.
@@ -151,6 +189,14 @@ void Jit::keep_code(Region& r) {
     _i._ok = true;
 }
 
+void Jit::mark_code_page(uint64_t gpa) {
+    const uint64_t page = gpa / kPage;
+    if (code_page(gpa)) return;
+    if (page >= _code_pages.size()) _code_pages.resize(static_cast<size_t>(page + 1u));
+    _code_pages[static_cast<size_t>(page)] = 1;
+    _i._state.flush();
+}
+
 // Finds what the program patches, and gives up the translation.
 void Jit::changed(Region& r) {
     for (const JitInsn& n : r.insns) {
@@ -161,6 +207,7 @@ void Jit::changed(Region& r) {
         if (bytes && decode(code, bytes, r.shape.mode, now) && now.same_form(n.in) && (now.imm != n.in.imm || now.disp != n.in.disp)) patched(r.base + n.rip);
     }
     r.drop();
+    invalidate_code();
     constexpr uint32_t kMost = 16;
     r.changed = std::min(r.changed + 1u, kMost);
     r.wait = (1u << r.changed) - 1u;
@@ -168,24 +215,24 @@ void Jit::changed(Region& r) {
 
 bool Jit::enter(Region& r) {
     if (!r.code || r.last > _i._g.cs.limit) return false;
-    for (Region::Chunk& c : r.chunks) {
-        const Interpreter::Page* const p = _i.page(c.va, false);
-        if (!p || !p->host) return _i._ok = true, false;
-        c.host = p->host + c.va % kPage;
-        if (memcmp(c.host, &r.bytes[c.at], c.bytes)) return changed(r), false;
-        const uint64_t page = p->gpa / kPage;
-        if (code_page(p->gpa)) continue;
-        if (page >= _code_pages.size()) _code_pages.resize(static_cast<size_t>(page + 1u));
-        _code_pages[static_cast<size_t>(page)] = 1;
-        _i._state.flush();
-    }
-    for (Region::Field& f : r.fields) {
-        const Interpreter::Page* const p = _i.page(f.va, false);
-        if (!p || !p->host) return _i._ok = true, false;
-        f.host = p->host + f.va % kPage;
-        uint64_t v = 0;
-        memcpy(&v, f.host, f.bytes);
-        *f.value = extend(v, f.bytes);
+    if (r.verified_gen != _code_gen) {
+        for (Region::Chunk& c : r.chunks) {
+            const Interpreter::Page* const p = _i.page(c.va, false);
+            if (!p || !p->host) return _i._ok = true, false;
+            c.host = p->host + c.va % kPage;
+            if (memcmp(c.host, &r.bytes[c.at], c.bytes)) return changed(r), false;
+            mark_code_page(p->gpa);
+        }
+        for (Region::Field& f : r.fields) {
+            const Interpreter::Page* const p = _i.page(f.va, false);
+            if (!p || !p->host) return _i._ok = true, false;
+            f.host = p->host + f.va % kPage;
+            mark_code_page(p->gpa);
+            uint64_t v = 0;
+            memcpy(&v, f.host, f.bytes);
+            *f.value = extend(v, f.bytes);
+        }
+        r.verified_gen = _code_gen;
     }
     _i._state.region = &r;
     _i._state.budget = kBudget;

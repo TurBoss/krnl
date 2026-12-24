@@ -53,12 +53,15 @@ void Dos::national() {
         constexpr uint16_t kHead[] = {kCountryBytes + 4u, 1, 437};
         const uint32_t n = sizeof(kHead) + 1u + kCountryBytes;
         if (room < 5) return fail(kBadFunction);
+        const uint8_t* const country = _vm.at(linear(kDosData, kCountry), kCountryBytes);
+        if (!country) return fail(kDenied);
         uint8_t all[n];
         all[0] = what;
         memcpy(all + 1, kHead, sizeof(kHead));
-        memcpy(all + 1 + sizeof(kHead), _vm.at(linear(kDosData, kCountry), kCountryBytes), kCountryBytes);
-        memcpy(_vm.at(to, n), all, room < n ? room : n);
-        set16(_g->rcx, room < n ? room : n);
+        memcpy(all + 1 + sizeof(kHead), country, kCountryBytes);
+        const uint32_t copy = room < n ? room : n;
+        if (!_vm.copy_to(to, all, copy)) return fail(kDenied);
+        set16(_g->rcx, copy);
         return set_flag(kEflagsCf, false);
     }
     const uint32_t table = what == 2 || what == 4 ? kUpper : what == 5 ? kNameChars : what == 6 ? kCollate : what == 7 ? kNoLeadBytes : 0;

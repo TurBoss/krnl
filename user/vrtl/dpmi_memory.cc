@@ -13,12 +13,12 @@ constexpr uint32_t kPageBytes = 4096;
 enum : uint16_t { kUnsupported = 0x8001, kNoMemoryLeft = 0x8013, kBadHandle = 0x8023 };
 
 uint32_t Dpmi::allocate_memory(uint32_t bytes) {
-    if (bytes == 0 || bytes > _vm.ram_size()) return 0;
+    if (bytes == 0 || bytes > _vm.ram_size() || bytes > ~uint32_t{0} - (kPageBytes - 1u)) return 0;
     bytes = (bytes + kPageBytes - 1u) & ~(kPageBytes - 1u);
     uint32_t at = kRealMemory;
     size_t i = 0;
     for (; i < _blocks.size() && _blocks[i].base - at < bytes; ++i) at = _blocks[i].base + _blocks[i].size;
-    if (i == _blocks.size() && _vm.ram_size() - at < bytes) return 0;
+    if (i == _blocks.size() && (at > _vm.ram_size() || _vm.ram_size() - at < bytes)) return 0;
     _blocks.insert(_blocks.begin() + static_cast<ptrdiff_t>(i), Block{at, bytes});
     return at;
 }
@@ -60,12 +60,22 @@ uint16_t Dpmi::memory(abi::VmRegs& g) {
     case 0x0502: return free_memory(pair(g.rsi, g.rdi)) ? 0 : kBadHandle;
     case 0x0503: {
         const uint32_t from = pair(g.rsi, g.rdi), bytes = pair(g.rbx, g.rcx);
-        for (const Block b : _blocks) {
-            if (b.base != from) continue;
-            free_memory(from);
+        for (size_t idx = 0; idx < _blocks.size(); ++idx) {
+            if (_blocks[idx].base != from) continue;
+            const Block b = _blocks[idx];
+            _blocks.erase(_blocks.begin() + static_cast<ptrdiff_t>(idx));
             const uint32_t to = allocate_memory(bytes);
-            if (!to) return _blocks.clear(), kNoMemoryLeft;
-            memmove(_vm.at(to, 1), _vm.at(from, 1), b.size < bytes ? b.size : bytes);
+            const uint32_t copy_len = b.size < bytes ? b.size : bytes;
+            uint8_t* const dst = to ? _vm.at(to, copy_len) : nullptr;
+            const uint8_t* const src = _vm.at(from, copy_len);
+            if (!to || !dst || !src) {
+                if (to) free_memory(to);
+                size_t pos = 0;
+                while (pos < _blocks.size() && _blocks[pos].base < b.base) ++pos;
+                _blocks.insert(_blocks.begin() + static_cast<ptrdiff_t>(pos), b);
+                return kNoMemoryLeft;
+            }
+            if (to != from && copy_len) memmove(dst, src, copy_len);
             set_pair(g.rbx, g.rcx, to), set_pair(g.rsi, g.rdi, to);
             return 0;
         }
@@ -97,11 +107,12 @@ uint16_t Dpmi::dos_memory(abi::VmRegs& g) {
         return 0;
     }
     const uint64_t* d = descriptor(static_cast<uint32_t>(g.rdx));
-    if (!d) return 9;
+    if (!d || protected_selector(static_cast<uint32_t>(g.rdx))) return 9;
     const uint16_t segment = static_cast<uint16_t>(base(*d) >> 4);
     if ((g.rax & 0xFFu) == 1) {
         if (const uint16_t error = _dos.release(segment)) return error;
-        for (uint32_t i = static_cast<uint32_t>(g.rdx & 0xFFFFu) >> 3, at = base(*d); i < _table.size() && _used[i] && base(_table[i]) == at; ++i, at += 0x10000u) {
+        for (uint32_t i = static_cast<uint32_t>(g.rdx & 0xFFFFu) >> 3, at = base(*d);
+             i < _table.size() && _used[i] == 1 && !protected_selector(i << 3 | 7u) && base(_table[i]) == at; ++i, at += 0x10000u) {
             _table[i] = 0, _used[i] = 0;
             update(i << 3);
         }

@@ -62,18 +62,25 @@ void Nat::refuse(const Packet& p) {
     tcp_segment(c, flags & kAck ? rd_be32(p.data + 8) : 0, flags & kAck ? kRst : kRst | kAck, nullptr, 0);
 }
 
+void Nat::unindex_tcp(const Tcp* c) {
+    const auto it = _tcp_map.find({c->remote, c->port, c->remote_port});
+    if (it != _tcp_map.end() && it->second == c) _tcp_map.erase(it);
+}
+
 bool Nat::add_tcp(Tcp* c) {
-    if (!c || !_tcp.push(c)) {
+    if (_tcp.size() >= kMaxTcp) remove_dead();
+    if (!c || _tcp.size() >= kMaxTcp || !_tcp.push(c)) {
         delete c;
         return false;
     }
+    _tcp_map[{c->remote, c->port, c->remote_port}] = c;
     c->una = c->nxt = c->top = static_cast<uint32_t>(_now >> 8) * 2654435761u;
     return true;
 }
 
 void Nat::accept(int fd, uint16_t guest_port, uint32_t remote, uint16_t remote_port) {
-    for (const Tcp* c : _tcp)
-        if (c->port == guest_port && c->remote_port == remote_port && c->remote == remote && c->state != Tcp::kDead) return static_cast<void>(close(fd)); // by another published port
+    if (const auto it = _tcp_map.find({remote, guest_port, remote_port}); it != _tcp_map.end() && it->second->state != Tcp::kDead)
+        return static_cast<void>(close(fd)); // by another published port
     _now = now_ns();
     // With a window it is given up after some tries.
     if (!add_tcp(new Tcp{.remote = remote, .port = guest_port, .remote_port = remote_port, .fd = fd, .state = Tcp::kAccepted, .scaled = true, .window = 1})) close(fd);
@@ -107,10 +114,13 @@ void Nat::tcp(const Packet& p) {
     if (head < kTcpBytes || head > p.size) return;
     const uint16_t sport = rd_be16(p.data), dport = rd_be16(p.data + 2);
     const uint8_t flags = p.data[13];
-    Tcp* c = nullptr;
-    for (Tcp* each : _tcp)
-        if (each->port == sport && each->remote_port == dport && each->remote == p.dst && each->state != Tcp::kDead) c = each;
-    if (c && c->state == Tcp::kLinger && (flags & (kSyn | kAck)) == kSyn) c->state = Tcp::kDead, c = nullptr; // the port is used again
+    const auto it = _tcp_map.find({p.dst, sport, dport});
+    Tcp* c = it != _tcp_map.end() && it->second->state != Tcp::kDead ? it->second : nullptr;
+    if (c && c->state == Tcp::kLinger && (flags & (kSyn | kAck)) == kSyn) {
+        c->state = Tcp::kDead;
+        _tcp_map.erase(it);
+        c = nullptr; // the port is used again
+    }
     if (!c) {
         if ((flags & (kSyn | kAck | kRst)) != kSyn || !open_tcp(p)) refuse(p);
         return;
@@ -118,6 +128,7 @@ void Nat::tcp(const Packet& p) {
     if (flags & kRst) {
         c->close_socket();
         c->state = Tcp::kDead;
+        _tcp_map.erase(it);
         return;
     }
     if (c->state == Tcp::kConnecting) return; // the SYN again
@@ -221,12 +232,14 @@ void Nat::tcp_fail(Tcp& c) {
     tcp_segment(c, c.nxt, kRst | kAck, nullptr, 0);
     c.close_socket();
     c.state = Tcp::kDead;
+    unindex_tcp(&c);
 }
 
 void Nat::tcp_timer(Tcp& c) {
     c.timer = kNoTime;
     if (c.state == Tcp::kLinger) {
         c.state = Tcp::kDead;
+        unindex_tcp(&c);
         return;
     }
     if (c.window && ++c.tries > kMaxTries) return tcp_fail(c); // a closed window may stay so

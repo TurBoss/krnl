@@ -10,19 +10,29 @@
 
 namespace vrtl {
 
+namespace {
+
+abi::IoRing& thread_ring() {
+    thread_local abi::IoRing ring{};
+    thread_local bool ready = false;
+    if (!ready) {
+        usr::ring_init(ring);
+        ready = true;
+    }
+    return ring;
+}
+
+} // namespace
+
 void futex_wait(uint32_t& word, uint32_t value, uint64_t ns) {
     if (ns == 0) return;
-    abi::IoRing ring;
-    usr::ring_init(ring);
     abi::Sqe s = usr::make_sqe(abi::OpCode::kFutexWait, 0, reinterpret_cast<uintptr_t>(&word), sizeof(word), value, 1);
     if (ns != kNever) s.aux[1] = ns / 1000u + 1u;
-    usr::ring_call(ring, s);
+    usr::ring_call(thread_ring(), s);
 }
 
 void futex_wake(uint32_t& word, uint32_t count) {
-    abi::IoRing ring;
-    usr::ring_init(ring);
-    usr::futex_wake(ring, &word, count);
+    usr::futex_wake(thread_ring(), &word, count);
 }
 
 void Event::signal(uint32_t threads) {

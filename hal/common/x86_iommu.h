@@ -55,6 +55,7 @@ inline void ivrs_ivmds(const uint8_t* ivrs, uint32_t len, F&& f) {
 struct AmdIommu {
     static constexpr size_t   kMaxUnits      = 4u;
     static constexpr size_t   kMaxDomains    = 16u;
+    static constexpr size_t   kMaxDomainBdfs = 32u;
     static constexpr size_t   kDevTabBdfs    = 4096u; // buses 0..15 (4096 * 32B = 128 KiB)
     static constexpr size_t   kDevTabBytes   = kDevTabBdfs * 32u;
     static constexpr uint32_t kCmdRingBytes  = 4096u; // 256 * 16B commands (size code 8)
@@ -95,6 +96,9 @@ struct AmdIommu {
         bool     active = false;
         uint32_t cmd_tail = 0;
         uint32_t evt_head = 0;
+        uint8_t* cmd_buf = nullptr;
+        uint8_t* evt_log = nullptr;
+        volatile uint64_t* comp_word = nullptr;
     };
 
     struct Domain {
@@ -102,7 +106,8 @@ struct AmdIommu {
         uint16_t id = 0;
         uint64_t root_pa = 0;
         uint32_t mapped_pages = 0;
-        uint32_t attached_devs = 0;
+        uint32_t bdf_count = 0;
+        uint16_t bdfs[kMaxDomainBdfs]{};
     };
 
     Unit     units[kMaxUnits]{};
@@ -115,9 +120,6 @@ struct AmdIommu {
     bool     ready = false;
 
     uint8_t* devtab = nullptr;
-    uint8_t* cmd_buf = nullptr;
-    uint8_t* evt_log = nullptr;
-    volatile uint64_t* comp_word = nullptr;
 
     PhysAddr (*alloc_page)() = nullptr;
     void (*free_page)(PhysAddr) = nullptr;
@@ -146,6 +148,12 @@ struct AmdIommu {
         write_dte(bdf, q0, 0, 0, 0);
     }
 
+    // Blocking DTE: V=1 (bit 0), TV=1 (bit 1), Mode=0 (bits 11:9), IR=0 (bit 61), IW=0 (bit 62).
+    void set_dte_blocked(uint16_t bdf) {
+        const uint64_t q0 = (1ULL << 0) | (1ULL << 1);
+        write_dte(bdf, q0, 0, 0, 0);
+    }
+
     // Translating DTE: V=1, TV=1, Mode=4 (4-level), HostPageTableRoot, IR=1, IW=1, DomainID.
     void set_dte_domain(uint16_t bdf, uint16_t dom_id, uint64_t root_pa) {
         const uint64_t q0 = (1ULL << 0) | (1ULL << 1) | (4ULL << 9) |
@@ -154,30 +162,38 @@ struct AmdIommu {
         write_dte(bdf, q0, q1, 0, 0);
     }
 
-    void push_cmd(Unit& u, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
-        if (!u.active || !cmd_buf) return;
-        auto* slot = reinterpret_cast<volatile uint32_t*>(cmd_buf + u.cmd_tail);
+    bool push_cmd(Unit& u, uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+        if (!u.active || !u.cmd_buf) return false;
+        const uint32_t next_tail = (u.cmd_tail + 16u) & (kCmdRingBytes - 1u);
+        for (uint32_t spin = 0; spin < 200000u; ++spin) {
+            const uint32_t head = static_cast<uint32_t>(rd64(u.mmio, kRegCmdHead) & (kCmdRingBytes - 1u));
+            if (head != next_tail) break;
+            if (spin + 1u == 200000u) return false;
+            asm volatile("pause");
+        }
+        auto* slot = reinterpret_cast<volatile uint32_t*>(u.cmd_buf + u.cmd_tail);
         slot[0] = w0;
         slot[1] = w1;
         slot[2] = w2;
         slot[3] = w3;
         __atomic_thread_fence(__ATOMIC_RELEASE);
-        u.cmd_tail = (u.cmd_tail + 16u) & (kCmdRingBytes - 1u);
+        u.cmd_tail = next_tail;
         wr64(u.mmio, kRegCmdTail, u.cmd_tail);
+        return true;
     }
 
     bool completion_wait(Unit& u) {
-        if (!u.active || !comp_word) return false;
-        *comp_word = 0;
+        if (!u.active || !u.comp_word) return false;
+        *u.comp_word = 0;
         __atomic_thread_fence(__ATOMIC_RELEASE);
-        const uint64_t pa = reinterpret_cast<uintptr_t>(comp_word);
+        const uint64_t pa = reinterpret_cast<uintptr_t>(u.comp_word);
         // COMPLETION_WAIT: S=1 (bit 0, store), address in w0[31:3] + w1[19:0], data in w2..w3.
         const uint32_t w0 = static_cast<uint32_t>(pa & ~7ULL) | 1u;
         const uint32_t w1 = (kCmdCompWait << 28) | static_cast<uint32_t>((pa >> 32) & 0xFFFFFu);
-        push_cmd(u, w0, w1, 1u, 0u);
+        if (!push_cmd(u, w0, w1, 1u, 0u)) return false;
         for (uint32_t spin = 0; spin < 200000u; ++spin) {
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            if (*comp_word != 0) return true;
+            if (*u.comp_word != 0) return true;
             asm volatile("pause");
         }
         return false;
@@ -186,16 +202,14 @@ struct AmdIommu {
     void inval_all() {
         for (size_t i = 0; i < unit_count; ++i) {
             if (!units[i].active) continue;
-            push_cmd(units[i], 0, kCmdInvalAll << 28, 0, 0);
-            (void)completion_wait(units[i]);
+            if (push_cmd(units[i], 0, kCmdInvalAll << 28, 0, 0)) (void)completion_wait(units[i]);
         }
     }
 
     void inval_devtab(uint16_t bdf) {
         for (size_t i = 0; i < unit_count; ++i) {
             if (!units[i].active) continue;
-            push_cmd(units[i], bdf, kCmdInvalDevTab << 28, 0, 0);
-            (void)completion_wait(units[i]);
+            if (push_cmd(units[i], bdf, kCmdInvalDevTab << 28, 0, 0)) (void)completion_wait(units[i]);
         }
     }
 
@@ -206,28 +220,29 @@ struct AmdIommu {
         const uint32_t w3 = static_cast<uint32_t>(addr >> 32);
         for (size_t i = 0; i < unit_count; ++i) {
             if (!units[i].active) continue;
-            push_cmd(units[i], 0, w1, w2, w3);
-            (void)completion_wait(units[i]);
+            if (push_cmd(units[i], 0, w1, w2, w3)) (void)completion_wait(units[i]);
         }
     }
 
+    // cmd_mem: kMaxUnits * kCmdRingBytes, evt_mem: kMaxUnits * kEvtRingBytes, comp_mem: kMaxUnits qwords
     void init(const uint8_t* ivrs, uint32_t ivrs_len, uint64_t max_identity,
               uint8_t* devtab_mem, uint8_t* cmd_mem, uint8_t* evt_mem, volatile uint64_t* comp_mem,
               PhysAddr (*alloc_fn)(), void (*free_fn)(PhysAddr)) {
         devtab = devtab_mem;
-        cmd_buf = cmd_mem;
-        evt_log = evt_mem;
-        comp_word = comp_mem;
         alloc_page = alloc_fn;
         free_page = free_fn;
         unit_count = 0;
         ivmd_count = 0;
         ready = false;
-        if (!ivrs || ivrs_len < 48u || !devtab || !cmd_buf || !evt_log || !comp_word) return;
+        if (!ivrs || ivrs_len < 48u || !devtab || !cmd_mem || !evt_mem || !comp_mem) return;
 
         ivrs_units(ivrs, ivrs_len, [&](uint64_t base, uint16_t dev_id, uint16_t seg) {
             if (unit_count < kMaxUnits && base + 0x4000u <= max_identity) {
-                units[unit_count++] = Unit{base, dev_id, seg, false, 0, 0};
+                const size_t idx = unit_count++;
+                units[idx] = Unit{base, dev_id, seg, false, 0, 0,
+                                  cmd_mem + idx * kCmdRingBytes,
+                                  evt_mem + idx * kEvtRingBytes,
+                                  comp_mem + idx};
             }
         });
         ivrs_ivmds(ivrs, ivrs_len, [&](uint64_t, uint64_t, uint8_t, uint16_t) { ++ivmd_count; });
@@ -235,20 +250,20 @@ struct AmdIommu {
 
         // Default all DTEs to passthrough so firmware/boot/legacy devices continue uninterrupted.
         for (uint16_t bdf = 0; bdf < kDevTabBdfs; ++bdf) set_dte_passthrough(bdf);
-        memset(cmd_buf, 0, kCmdRingBytes);
-        memset(evt_log, 0, kEvtRingBytes);
+        memset(cmd_mem, 0, unit_count * kCmdRingBytes);
+        memset(evt_mem, 0, unit_count * kEvtRingBytes);
 
         const uint64_t devtab_pa = reinterpret_cast<uintptr_t>(devtab);
-        const uint64_t cmd_pa    = reinterpret_cast<uintptr_t>(cmd_buf);
-        const uint64_t evt_pa    = reinterpret_cast<uintptr_t>(evt_log);
         // Size encoding: DeviceTable size = (bytes / 4096) - 1 in bits [8:0]
         const uint64_t devtab_reg = (devtab_pa & kPteAddrMask) | ((kDevTabBytes / 4096u) - 1u);
-        // Command/Event ring size: log2(entries) in bits [59:56]; 256 entries -> 8
-        const uint64_t cmd_reg    = (cmd_pa & kPteAddrMask) | (8ULL << 56);
-        const uint64_t evt_reg    = (evt_pa & kPteAddrMask) | (8ULL << 56);
 
         for (size_t i = 0; i < unit_count; ++i) {
             Unit& u = units[i];
+            const uint64_t cmd_pa = reinterpret_cast<uintptr_t>(u.cmd_buf);
+            const uint64_t evt_pa = reinterpret_cast<uintptr_t>(u.evt_log);
+            // Command/Event ring size: log2(entries) in bits [59:56]; 256 entries -> 8
+            const uint64_t cmd_reg = (cmd_pa & kPteAddrMask) | (8ULL << 56);
+            const uint64_t evt_reg = (evt_pa & kPteAddrMask) | (8ULL << 56);
             // Disable cleanly before reprogramming base registers.
             wr64(u.mmio, kRegControl, 0);
             wr64(u.mmio, kRegDevTabBase, devtab_reg);
@@ -263,8 +278,7 @@ struct AmdIommu {
             u.active = true;
             u.cmd_tail = 0;
             u.evt_head = 0;
-            push_cmd(u, 0, kCmdInvalAll << 28, 0, 0);
-            if (!completion_wait(u)) {
+            if (!push_cmd(u, 0, kCmdInvalAll << 28, 0, 0) || !completion_wait(u)) {
                 // Roll back cleanly if hardware/emulator doesn't acknowledge command ring.
                 wr64(u.mmio, kRegControl, 0);
                 u.active = false;
@@ -281,10 +295,22 @@ struct AmdIommu {
             const PhysAddr root = alloc_page();
             if (!root) return -1;
             memset(reinterpret_cast<void*>(static_cast<uintptr_t>(root)), 0, 4096u);
-            domains[i] = Domain{true, static_cast<uint16_t>(i + 1u), static_cast<uint64_t>(root), 0, 0};
+            domains[i] = Domain{};
+            domains[i].used = true;
+            domains[i].id = static_cast<uint16_t>(i + 1u);
+            domains[i].root_pa = static_cast<uint64_t>(root);
             return static_cast<int32_t>(i + 1u);
         }
         return -1;
+    }
+
+    bool is_device_attached(uint16_t bdf) const {
+        for (size_t i = 0; i < kMaxDomains; ++i) {
+            if (!domains[i].used) continue;
+            for (uint32_t j = 0; j < domains[i].bdf_count; ++j)
+                if (domains[i].bdfs[j] == bdf) return true;
+        }
+        return false;
     }
 
     void free_table_rec(uint64_t pa, int level) {
@@ -302,6 +328,10 @@ struct AmdIommu {
         if (dom_id < 1 || static_cast<size_t>(dom_id) > kMaxDomains) return;
         Domain& d = domains[static_cast<size_t>(dom_id - 1)];
         if (!d.used) return;
+        for (uint32_t i = 0; i < d.bdf_count; ++i) {
+            set_dte_blocked(d.bdfs[i]);
+            inval_devtab(d.bdfs[i]);
+        }
         inval_pages(d.id, 0, true);
         free_table_rec(d.root_pa, 4);
         d = Domain{};
@@ -331,7 +361,8 @@ struct AmdIommu {
         const bool was_present = (leaf[idx] & kPtePresent) != 0;
         leaf[idx] = (pa & kPteAddrMask) | kPtePresent | (read ? kPteIr : 0ULL) | (write ? kPteIw : 0ULL);
         __atomic_thread_fence(__ATOMIC_RELEASE);
-        if (!was_present) ++d.mapped_pages;
+        if (was_present) inval_pages(d.id, iova, false);
+        else ++d.mapped_pages;
         return true;
     }
 
@@ -357,30 +388,80 @@ struct AmdIommu {
         return true;
     }
 
+    bool unmap_range(int32_t dom_id, uint64_t iova, size_t pages) {
+        if (!ready || dom_id < 1 || static_cast<size_t>(dom_id) > kMaxDomains) return false;
+        Domain& d = domains[static_cast<size_t>(dom_id - 1)];
+        if (!d.used || !d.root_pa) return false;
+        if (pages == 0) return true;
+        if (pages > (~uint64_t{0} - iova) / 4096u) return false;
+
+        bool any = false;
+        for (size_t p = 0; p < pages; ++p) {
+            const uint64_t addr = iova + static_cast<uint64_t>(p) * 4096u;
+            uint64_t tbl = d.root_pa;
+            bool ok = true;
+            for (int level = 4; level > 1; --level) {
+                const uint32_t idx = static_cast<uint32_t>((addr >> (12 + (level - 1) * 9)) & 511u);
+                const auto* entries = reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(tbl));
+                if ((entries[idx] & kPtePresent) == 0) {
+                    ok = false;
+                    break;
+                }
+                tbl = entries[idx] & kPteAddrMask;
+            }
+            if (!ok) continue;
+            const uint32_t idx = static_cast<uint32_t>((addr >> 12) & 511u);
+            auto* leaf = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(tbl));
+            if ((leaf[idx] & kPtePresent) == 0) continue;
+            leaf[idx] = 0;
+            if (d.mapped_pages > 0) --d.mapped_pages;
+            any = true;
+        }
+        if (any) {
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            inval_pages(d.id, 0, true);
+        }
+        return true;
+    }
+
     bool attach_device(int32_t dom_id, uint16_t bdf) {
         if (!ready || bdf >= kDevTabBdfs || dom_id < 1 || static_cast<size_t>(dom_id) > kMaxDomains) return false;
+        if (is_device_attached(bdf)) return false;
         Domain& d = domains[static_cast<size_t>(dom_id - 1)];
-        if (!d.used) return false;
+        if (!d.used || d.bdf_count >= kMaxDomainBdfs) return false;
+        d.bdfs[d.bdf_count++] = bdf;
         set_dte_domain(bdf, d.id, d.root_pa);
         inval_devtab(bdf);
-        ++d.attached_devs;
+        inval_pages(d.id, 0, true);
         return true;
     }
 
     void detach_device(uint16_t bdf) {
         if (!ready || bdf >= kDevTabBdfs) return;
-        set_dte_passthrough(bdf);
+        uint16_t dom_id = 0;
+        for (size_t i = 0; i < kMaxDomains && dom_id == 0; ++i) {
+            Domain& d = domains[i];
+            if (!d.used) continue;
+            for (uint32_t j = 0; j < d.bdf_count; ++j) {
+                if (d.bdfs[j] != bdf) continue;
+                d.bdfs[j] = d.bdfs[--d.bdf_count];
+                dom_id = d.id;
+                break;
+            }
+        }
+        set_dte_blocked(bdf);
         inval_devtab(bdf);
+        if (dom_id != 0) inval_pages(dom_id, 0, true);
     }
 
     void poll_events() {
-        if (!ready || !evt_log) return;
+        if (!ready) return;
         for (size_t i = 0; i < unit_count; ++i) {
             Unit& u = units[i];
-            if (!u.active) continue;
+            if (!u.active || !u.evt_log) continue;
             const uint32_t tail = static_cast<uint32_t>(rd64(u.mmio, kRegEvtTail) & (kEvtRingBytes - 1u));
             while (u.evt_head != tail) {
-                const auto* ev = reinterpret_cast<const volatile uint32_t*>(evt_log + u.evt_head);
+                const auto* ev = reinterpret_cast<const volatile uint32_t*>(u.evt_log + u.evt_head);
                 const uint32_t code = (ev[1] >> 28) & 0xFu;
                 if (code == 2u) { // IO_PAGE_FAULT
                     ++faults;

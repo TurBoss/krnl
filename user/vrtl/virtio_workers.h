@@ -23,12 +23,12 @@ private:
     void notify(uint32_t /*queue*/) override { _work.signal(1); }
     void work();
     bool take(uint32_t queue, Chain& chain);
-    void finish(uint32_t queue, const Chain& chain, size_t written);
+    bool finish_and_take(uint32_t queue, uint16_t head, size_t written, Chain& next, uint32_t& pending);
 
     Thread* _threads;
     uint32_t _thread_count;
     Event _work;
-    uint32_t _idle = 0, _busy = 0; // threads, requests
+    uint32_t _idle = 0, _busy = 0, _worker_next = 0; // threads, requests, queue cursor
 };
 
 } // namespace vrtl

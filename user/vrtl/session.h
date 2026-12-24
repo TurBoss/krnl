@@ -38,6 +38,8 @@ public:
     int exit_code() const { return _code; } // -1: it has not run to its end
 
 private:
+    static constexpr uint32_t kMaxMessage = 1u << 20;
+
     void work();
     void send(uint32_t type, const void* data, size_t n);
     bool receive(); // false after the last message

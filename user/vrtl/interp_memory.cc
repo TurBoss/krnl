@@ -95,6 +95,7 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
         const uint32_t n = kPageBytes - at < bytes - done ? static_cast<uint32_t>(kPageBytes - at) : bytes - done;
         if (p->host) {
             if (_state.region && Jit::overlaps(*_state.region, p->host + at, n)) _region_changed = true;
+            if (_jit.code_page(p->gpa)) _jit.invalidate_code();
             memcpy(p->host + at, reinterpret_cast<const uint8_t*>(&v) + done, n);
         }
         else {
@@ -103,6 +104,14 @@ void Interpreter::store(uint64_t va, uint32_t bytes, uint64_t v) {
         }
         done += n;
     }
+}
+
+void Interpreter::flush() {
+    _pages.assign(kPages, Page{});
+    _state.flush();
+    _jit.invalidate_code();
+    _tlb_map_gen = _machine.vm().map_generation();
+    _region_changed = true;
 }
 
 void Interpreter::fill(uint64_t va) {

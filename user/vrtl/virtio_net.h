@@ -8,7 +8,12 @@
 #include "publish.h"
 #include "virtio.h"
 
+#include <deque>
+#include <vector>
+
 namespace vrtl {
+
+class Nat;
 
 // A pair of queues for each lane, up to one per CPU. A lane is a thread that carries the frames of its sending queue to the
 // networks, and those of its own network to a receiving queue. The guest's TCP flows are spread over the networks.
@@ -22,13 +27,25 @@ public:
     ~VirtioNet() override;
 
 private:
+    struct PendingAccept {
+        int fd;
+        uint16_t guest_port;
+        uint32_t remote;
+        uint16_t remote_port;
+    };
     struct Lane final : Link {
+        static constexpr size_t kMaxPendingTx = 256, kMaxPendingAccepts = 64;
+
         VirtioNet* card = nullptr;
         Net* net = nullptr;
+        Nat* nat = nullptr;
         uint32_t index = 0;
         Thread thread;
         Waker waker;
-        Mutex mutex; // for net and what follows; comes after that of a sending queue and before that of a receiving one
+        Mutex mutex; // for net and what follows; comes before rx queue mutex and tx_mutex
+        Mutex tx_mutex; // for cross-lane pending_tx and pending_accepts
+        std::deque<std::vector<uint8_t>> pending_tx;
+        std::vector<PendingAccept> pending_accepts;
         uint32_t resets = 0;
         Chain first, more;
         usr::Vec<hw::VirtqUsedElem> used;
@@ -55,7 +72,7 @@ private:
     Virtqueue& receiving(uint32_t lane) { return queue(receiving_index(lane)); }
     uint32_t receiving_index(uint32_t lane) const { return lane % __atomic_load_n(&_pairs, __ATOMIC_SEQ_CST) * 2u; }
     size_t header() const { return sizeof(hw::VirtioNetHdr) + (accepted(hw::kVirtioFVersion1) || accepted(hw::kVirtioNetFMergeable) ? sizeof(uint16_t) : 0u); }
-    bool transmit(Lane& lane, Chain& chain, usr::Vec<uint8_t>& frame);
+    bool transmit(Lane& lane, Chain& chain, std::vector<std::vector<uint8_t>>& local_tx);
     void control();
     void accept_connections(const pollfd* fds);
 

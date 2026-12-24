@@ -45,13 +45,14 @@ void pad(const std::string& s, char (&out)[kName + kExtension]) {
 void Dos::parse_name() {
     const uint8_t how = al();
     const uint32_t from = linear(_g->ds.selector, _g->rsi), to = linear(_g->es.selector, _g->rdi);
+    constexpr uint32_t kMaxParse = 0x1000;
     uint32_t at = 0;
-    auto c = [&] { return _vm.get<char>(from + at); };
+    auto c = [&] { return at < kMaxParse && _vm.at(from + at, 1) ? _vm.get<char>(from + at) : '\0'; };
     auto is = [](char x, const char* set) { return x && strchr(set, x); };
     if (how & 1u) while (is(c(), ":;,=+ \t")) ++at;
     else while (is(c(), " \t")) ++at;
     uint8_t drive = 0, _answer = 0;
-    if (c() && _vm.get<char>(from + at + 1u) == ':') {
+    if (c() && at + 1u < kMaxParse && _vm.get<char>(from + at + 1u) == ':') {
         drive = static_cast<uint8_t>(capital(static_cast<uint8_t>(c())) - '@');
         if (drive != 3) _answer = 0xFF;
         at += 2;
@@ -70,7 +71,9 @@ void Dos::parse_name() {
     const bool dot = c() == '.';
     at += dot;
     if (dot) part(9, 3, false);
-    else if (!(how & 8u)) memset(_vm.at(to + 9u, 3), ' ', 3);
+    else if (!(how & 8u)) {
+        if (uint8_t* const p = _vm.at(to + 9u, 3)) memset(p, ' ', 3);
+    }
     set16(_g->rsi, static_cast<uint32_t>(_g->rsi) + at);
     set_low(_g->rax, _answer);
 }
@@ -85,7 +88,7 @@ bool Dos::list(const std::string& directory) {
         const bool dots = !strcmp(e->d_name, ".") || !strcmp(e->d_name, "..");
         if (dots ? directory == "\\" : !is_dos_name(e->d_name)) continue;
         struct stat st{};
-        if (stat((path + '/' + e->d_name).c_str(), &st) != 0) continue;
+        if (lstat((path + '/' + e->d_name).c_str(), &st) != 0 || S_ISLNK(st.st_mode)) continue;
         Entry x{};
         for (size_t i = 0; e->d_name[i]; ++i) x.name[i] = upper(e->d_name[i]);
         x.attribute = static_cast<uint8_t>((S_ISDIR(st.st_mode) ? kDirectory : kArchive) | (st.st_mode & 0200u ? 0 : kReadOnly));
@@ -123,13 +126,23 @@ uint16_t Dos::find(bool first) {
         s.drive = 3;
         s.attribute = static_cast<uint8_t>(_g->rcx);
         pad(pattern, s.pattern);
+        if (!list(directory)) {
+            _listed = ~size_t{0};
+            return kNoPath;
+        }
         size_t i = 0;
         while (i < _searched.size() && _searched[i] != directory) ++i;
-        if (i > 0xFFFF) return kNoHandles;
-        if (i == _searched.size()) _searched.push_back(directory);
+        if (i == _searched.size()) {
+            constexpr size_t kMaxSearched = 256;
+            if (_searched.size() < kMaxSearched) {
+                _searched.push_back(directory);
+            } else {
+                i = _searched_next++ % kMaxSearched;
+                _searched[i] = directory;
+            }
+        }
         s.directory = static_cast<uint16_t>(i);
         _listed = i;
-        if (!list(directory)) return kNoPath;
         if (s.attribute == kLabel) return kNoMoreFiles; // the drive has none
     } else if (s.directory >= _searched.size()) {
         return kNoMoreFiles;

@@ -7,6 +7,7 @@
 
 #include "hw/x86_regs.h"
 #include "libc/string.h"
+#include "libc/sys/stat.h"
 #include "libc/unistd.h"
 
 namespace vrtl {
@@ -34,7 +35,7 @@ static void enter(abi::VmRegs& g, uint16_t psp, uint16_t cs, uint16_t ip, uint16
 
 void Dos::make_psp(uint16_t segment, uint16_t parent, uint16_t top) {
     const uint32_t psp = linear(segment, 0);
-    memset(_vm.at(psp, kPspBytes), 0, kPspBytes);
+    if (!_vm.zero(psp, kPspBytes)) return;
     _vm.put(psp, static_cast<uint16_t>(0x20CD)); // INT 20h, where a RET of the program leads
     _vm.put(psp + kPspTop, top);
     for (uint32_t i = 0; i < 3; ++i) _vm.put(psp + kPspVectors + i * 4u, _vm.get<uint32_t>((0x22u + i) * 4u));
@@ -52,7 +53,8 @@ void Dos::make_psp(uint16_t segment, uint16_t parent, uint16_t top) {
     _vm.put(psp + kPspTable, table);
     const uint8_t call_dos[3] = {0xCD, 0x21, 0xCB};
     _vm.put(psp + 0x50u, call_dos);
-    memset(_vm.at(psp + 0x5Du, 11), ' ', 11), memset(_vm.at(psp + 0x6Du, 11), ' ', 11); // file names of no arguments
+    if (uint8_t* const p = _vm.at(psp + 0x5Du, 11)) memset(p, ' ', 11);
+    if (uint8_t* const p = _vm.at(psp + 0x6Du, 11)) memset(p, ' ', 11); // file names of no arguments
 }
 
 // Runs a program, or only loads it (AL=1) and tells its entry in the caller's block.
@@ -66,6 +68,8 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
         const size_t slash = path.rfind('/');
         canonical(slash == std::string::npos ? path : path.substr(slash + 1), name);
     }
+    struct stat st{};
+    if ((_psp ? lstat(host.c_str(), &st) : stat(host.c_str(), &st)) != 0 || !S_ISREG(st.st_mode)) return kNoFile;
     if (access(host.c_str(), R_OK) != 0 || !image.read(host.c_str())) return kNoFile;
 
     ExeHeader exe{};
@@ -74,6 +78,7 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     const size_t skip = is_exe ? exe.header * 16u : 0;
     size_t bytes = image.size;
     if (is_exe) {
+        if (exe.last_page > 512u || (exe.pages == 0 && exe.last_page != 0)) return kBadFormat;
         const size_t told = exe.pages * 512u - (exe.last_page ? 512u - exe.last_page : 0u);
         if (told < bytes) bytes = told;
         if (skip > bytes || exe.table + exe.relocations * 4u > image.size) return kBadFormat;
@@ -84,11 +89,14 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
 
     // Its environment: the strings, then its own path
     static constexpr char kFirst[] = "PATH=C:\\\0COMSPEC=C:\\COMMAND.COM\0PROMPT=$P$G\0";
+    constexpr size_t kMaxEnv = 32768;
     std::string strings(kFirst, _psp ? 0 : sizeof(kFirst) - 1u);
     if (!_psp && _machine->has_sound()) strings += Sb16::kBlaster, strings += '\0';
     if (_psp)
-        for (uint32_t at = linear(environment ? environment : _vm.get<uint16_t>(linear(_psp, kPspEnv)), 0); _vm.get<char>(at);) {
+        for (uint32_t at = linear(environment ? environment : _vm.get<uint16_t>(linear(_psp, kPspEnv)), 0);
+             strings.size() < kMaxEnv && _vm.at(at, 1) && _vm.get<char>(at);) {
             const std::string s = text(at);
+            if (strings.size() + s.size() + 1u > kMaxEnv) break;
             strings += s, strings += '\0';
             at += static_cast<uint32_t>(s.size()) + 1u;
         }
@@ -104,11 +112,13 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     if (want > largest) want = largest;
     if (env && want >= need) psp = allocate(want, 0, largest);
     _strategy = saved;
-    if (!psp) {
+    const uint16_t load = static_cast<uint16_t>(psp + kPspBytes / 16u);
+    if (!psp || !_vm.at(linear(env, 0), strings.size()) || !_vm.at(linear(psp, 0), kPspBytes) || !_vm.at(linear(load, 0), bytes)) {
+        if (psp) release(psp);
         if (env) release(env);
         return kNoMemory;
     }
-    memcpy(_vm.at(linear(env, 0), strings.size()), strings.data(), strings.size());
+    _vm.copy_to(linear(env, 0), strings.data(), strings.size());
     _vm.put(linear(static_cast<uint16_t>(env - 1u), 0) + 1u, psp); // its owner
     Mcb m = _vm.get<Mcb>(linear(static_cast<uint16_t>(psp - 1u), 0));
     const size_t file_at = name.rfind('\\') + 1u;
@@ -122,12 +132,10 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     _vm.put(linear(psp, kPspEnv), env);
     const size_t n = tail.size() < kTailMax ? tail.size() : kTailMax;
     _vm.put(linear(psp, kPspTail), static_cast<uint8_t>(n));
-    memcpy(_vm.at(linear(psp, kPspTail + 1u), n + 1u), tail.data(), n);
+    _vm.copy_to(linear(psp, kPspTail + 1u), tail.data(), n);
     _vm.put(linear(psp, kPspTail + 1u + n), '\r');
 
-    const uint16_t load = static_cast<uint16_t>(psp + kPspBytes / 16u);
-    uint8_t* to = _vm.at(linear(load, 0), bytes);
-    memcpy(to, image.data + skip, bytes);
+    _vm.copy_to(linear(load, 0), image.data + skip, bytes);
     uint16_t cs = psp, ip = kPspBytes, ss = psp, sp = static_cast<uint16_t>(m.size >= 0x1000u ? 0xFFFEu : m.size * 16u - 2u);
     if (is_exe) {
         for (uint32_t i = 0; i < exe.relocations; ++i) {
@@ -157,6 +165,8 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
 uint16_t Dos::overlay(const std::string& path, uint16_t segment, uint16_t factor) {
     std::string host;
     if (const uint16_t error = host_path(path, host)) return error;
+    struct stat st{};
+    if (lstat(host.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return kNoFile;
     Image image;
     if (access(host.c_str(), R_OK) != 0 || !image.read(host.c_str())) return kNoFile;
     ExeHeader exe{};
@@ -182,12 +192,15 @@ void Dos::end(uint8_t code, uint8_t how, uint32_t keep) {
     if (!keep) {
         uint32_t at = 0;
         for (uint16_t i = 0, n = jft(_psp, at); i < n; ++i) close_index(_vm.get<uint8_t>(at + i));
-        for (uint16_t block = kFirstBlock;;) {
+        uint16_t block = kFirstBlock;
+        for (uint32_t steps = 0; steps < 0x10000u; ++steps) {
             Mcb m = _vm.get<Mcb>(linear(block, 0));
             if (m.type != 'M' && m.type != 'Z') break;
             if (m.owner == _psp) m.owner = 0, _vm.put(linear(block, 0), m);
             if (m.type == 'Z') break;
-            block = static_cast<uint16_t>(block + m.size + 1u);
+            const uint32_t next32 = uint32_t{block} + m.size + 1u;
+            if (next32 > kMemoryTop || next32 <= block) break;
+            block = static_cast<uint16_t>(next32);
         }
     } else {
         uint16_t largest = 0;
@@ -216,9 +229,14 @@ void Dos::end(uint8_t code, uint8_t how, uint32_t keep) {
 
 // The registers a process calls DOS with
 void Dos::remember() {
+    constexpr size_t kMaxFrames = 64;
     size_t i = 0;
     while (i < _frames.size() && _frames[i].psp != _psp) ++i;
-    if (i == _frames.size()) _frames.emplace_back();
+    if (i == _frames.size()) {
+        if (_frames.size() >= kMaxFrames) _frames.erase(_frames.begin());
+        _frames.emplace_back();
+        i = _frames.size() - 1u;
+    }
     _frames[i] = {*_g, _psp, {_dta[0], _dta[1]}};
 }
 

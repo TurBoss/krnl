@@ -174,11 +174,13 @@ void Dos::int21() {
     case 0x37:
         if (al() == 0) set_low(_g->rdx, '/');
         return set_low(_g->rax, 0);
-    case 0x38:
+    case 0x38: {
         if (dx == 0xFFFF) return set_flag(kEflagsCf, false);
-        memcpy(_vm.at(ds_dx, kCountryBytes), _vm.at(linear(kDosData, kCountry), kCountryBytes), kCountryBytes);
+        const uint8_t* const country = _vm.at(linear(kDosData, kCountry), kCountryBytes);
+        if (!country || !_vm.copy_to(ds_dx, country, kCountryBytes)) return fail(kDenied);
         set16(_g->rbx, 1);
         return result(1);
+    }
     case 0x48: {
         const uint16_t segment = allocate(bx, _psp, largest);
         if (segment) return result(segment);
@@ -203,7 +205,7 @@ void Dos::int21() {
         if (const uint16_t error = execute(path, _vm.get<uint16_t>(block), arguments, al() == 0, block)) return fail(error);
         for (uint32_t i = 0; i < 2; ++i) { // the file names of its first arguments
             const uint8_t* from = _vm.at(linear(static_cast<uint16_t>(names[i] >> 16), names[i]), 16);
-            if (from) memcpy(_vm.at(linear(_psp, 0x5Cu + i * 16u), 16), from, 16);
+            if (from) _vm.copy_to(linear(_psp, 0x5Cu + i * 16u), from, 16);
         }
         return al() == 1 ? set_flag(kEflagsCf, false) : void();
     }
@@ -231,26 +233,34 @@ void Dos::int21() {
         if (ah() == 0x3B) {
             if (const uint16_t error = host_path(name, path)) return fail(error == kNoFile ? kNoPath : error);
             struct stat st{};
-            if (stat(path.c_str(), &st) != 0 || !S_ISDIR(st.st_mode)) return fail(kNoPath);
+            if (lstat(path.c_str(), &st) != 0) return fail(kNoPath);
+            if (S_ISLNK(st.st_mode)) return fail(kDenied);
+            if (!S_ISDIR(st.st_mode)) return fail(kNoPath);
             canonical(name, _directory);
             return set_flag(kEflagsCf, false);
         }
         if (const uint16_t error = host_path(name, path, ah() == 0x39)) return fail(error);
         if (ah() == 0x43) {
             struct stat st{};
-            if (stat(path.c_str(), &st) != 0) return fail(dos_error());
+            if (lstat(path.c_str(), &st) != 0) return fail(dos_error());
+            if (S_ISLNK(st.st_mode)) return fail(kDenied);
             const uint16_t attributes = static_cast<uint16_t>((S_ISDIR(st.st_mode) ? 0x10u : 0x20u) | (st.st_mode & 0200u ? 0u : 1u));
             if (al() == 0) return set16(_g->rcx, attributes), result(attributes);
             const mode_t mode = cx & 1u ? st.st_mode & ~0222u : st.st_mode | 0200u;
             return answer(mode == st.st_mode || chmod(path.c_str(), mode & 07777u) == 0 ? kOk : dos_error());
         }
         if (ah() == 0x56) {
+            struct stat st{};
+            if (lstat(path.c_str(), &st) != 0) return fail(dos_error());
+            if (S_ISLNK(st.st_mode)) return fail(kDenied);
             if (const uint16_t error = host_path(text(linear(_g->es.selector, _g->rdi)), to, true)) return fail(error);
-            if (access(to.c_str(), F_OK) == 0) return fail(kDenied);
+            if (lstat(to.c_str(), &st) == 0) return fail(kDenied);
             return answer(rename(path.c_str(), to.c_str()) == 0 ? kOk : dos_error());
         }
         struct stat st{};
-        const bool is_dir = stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+        const bool exists = lstat(path.c_str(), &st) == 0;
+        if (exists && S_ISLNK(st.st_mode)) return fail(kDenied);
+        const bool is_dir = exists && S_ISDIR(st.st_mode);
         if (ah() == 0x41 && is_dir) return fail(kDenied);
         if (ah() == 0x3A && !is_dir) return fail(kNoPath);
         return answer((ah() == 0x39 ? mkdir(path.c_str(), 0777) : ah() == 0x3A ? rmdir(path.c_str()) : unlink(path.c_str())) == 0 ? kOk : dos_error());
@@ -272,7 +282,10 @@ void Dos::int21() {
             error = open_file(name, 2, O_CREAT | O_EXCL, handle);
         }
         if (error) return fail(error);
-        memcpy(_vm.at(ds_dx, name.size() + 1u), name.c_str(), name.size() + 1u);
+        if (!_vm.copy_to(ds_dx, name.c_str(), name.size() + 1u)) {
+            close_handle(handle);
+            return fail(kDenied);
+        }
         return result(handle);
     }
     case 0x3D: {
@@ -319,7 +332,7 @@ void Dos::int21() {
     }
     case 0x47:
         if (static_cast<uint8_t>(dx) != 0 && static_cast<uint8_t>(dx) != 3) return fail(kBadDrive);
-        memcpy(_vm.at(linear(_g->ds.selector, _g->rsi), _directory.size()), _directory.c_str() + 1, _directory.size());
+        if (!_vm.copy_to(linear(_g->ds.selector, _g->rsi), _directory.c_str() + 1, _directory.size())) return fail(kDenied);
         return result(0x0100);
     case 0x4E: return answer(find(true));
     case 0x4F: return answer(find(false));
@@ -329,7 +342,7 @@ void Dos::int21() {
         std::string name;
         if (!canonical(text(linear(_g->ds.selector, _g->rsi)), name)) return fail(kNoPath);
         name = "C:" + name;
-        memcpy(_vm.at(linear(_g->es.selector, _g->rdi), name.size() + 1u), name.c_str(), name.size() + 1u);
+        if (!_vm.copy_to(linear(_g->es.selector, _g->rdi), name.c_str(), name.size() + 1u)) return fail(kDenied);
         return set_flag(kEflagsCf, false);
     }
     case 0x55:

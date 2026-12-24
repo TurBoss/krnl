@@ -67,8 +67,15 @@ void Machine::update_lines() {
         set_irq(irq, pci >> irq & 1u);
     }
     const bool pending = _pics.pending();
-    if (_apic && pending && !_pic_pending) _cpus[0]->signal();
-    _pic_pending = pending;
+    const bool was = __atomic_exchange_n(&_pic_pending, pending, __ATOMIC_SEQ_CST);
+    if (_apic && pending && !was) _cpus[0]->signal();
+}
+
+uint64_t Machine::update_deadlines() {
+    uint64_t due = _pit.next_irq();
+    if (_sound && _sound->due() < due) due = _sound->due();
+    __atomic_store_n(&_next_tick_ns, due, __ATOMIC_RELEASE);
+    return due;
 }
 
 void Machine::lines_changed() {
@@ -79,25 +86,30 @@ void Machine::lines_changed() {
 void Machine::fpu_error() {
     Guard guard(_mutex);
     set_irq(kIrqFpu, true);
+    const bool pending = _pics.pending();
+    const bool was = __atomic_exchange_n(&_pic_pending, pending, __ATOMIC_SEQ_CST);
+    if (_apic && pending && !was) _cpus[0]->signal();
 }
 
-bool Machine::tick(uint64_t now, uint64_t& due) {
+bool Machine::tick_slow(uint64_t now, uint64_t& due) {
     Guard guard(_mutex);
+    __atomic_exchange_n(&_tick_pending, false, __ATOMIC_ACQ_REL);
     if (_pit.irq_due(now)) {
         set_irq(kIrqTimer, false);
         set_irq(kIrqTimer, true);
     }
     if (_sound) _sound->run(now);
     if (!_apic) update_lines(); // keys come without a port being used
-    due = _pit.next_irq();
-    if (_sound && _sound->due() < due) due = _sound->due();
-    return _pic_pending = _pics.pending();
+    due = update_deadlines();
+    const bool pending = _pics.pending();
+    __atomic_store_n(&_pic_pending, pending, __ATOMIC_RELEASE);
+    return pending;
 }
 
 int32_t Machine::pic_ack() {
     Guard guard(_mutex);
     const int32_t vector = _pics.pending() ? _pics.ack() : -1;
-    _pic_pending = _pics.pending();
+    __atomic_store_n(&_pic_pending, _pics.pending(), __ATOMIC_RELEASE);
     return vector;
 }
 
@@ -212,16 +224,28 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
     if (_pci.io(port, in, size, v)) return false;
     Guard guard(_mutex);
     if (power_io(port, in, size, v)) return false;
+    bool vga_touched = false, other_touched = false, uart_touched = false, pit_touched = false, deadline_touched = false;
     for (uint32_t i = 0; i < size; ++i) {
+        const uint16_t p = static_cast<uint16_t>(port + i);
+        if (Vga::has(p)) vga_touched = true;
+        else other_touched = true;
+        if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
+        if (p >= kPitCh0 && p <= kPitCmd) pit_touched = deadline_touched = true;
+        if ((_sound && Sb16::has(p)) || Dma::has(p)) deadline_touched = true;
         uint8_t b = static_cast<uint8_t>(v >> i * 8u);
-        if (port_byte(static_cast<uint16_t>(port + i), in, b) && in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
+        if (port_byte(p, in, b) && in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
     }
-    if (Vga::has(port)) return !in && update_window();
+    const bool window_changed = vga_touched && !in && update_window();
+    if (!other_touched) return window_changed;
     update_lines();
-    if (!_apic) return false;
-    if (port >= kCom1 && port < kCom1 + kUartRegs && (_uart.waiting() || (_full && _uart.room()))) _waker.wake();
-    if (port >= kPitCh0 && port <= kPitCmd && !in) _cpus[0]->signal(); // it waits for the timer
-    return false;
+    if (deadline_touched) {
+        update_deadlines();
+        request_tick();
+    }
+    if (!_apic) return window_changed;
+    if (uart_touched && (_uart.waiting() || (_full && _uart.room()))) _waker.wake();
+    if (pit_touched && !in) _cpus[0]->signal(); // it waits for the timer
+    return window_changed;
 }
 
 bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
@@ -272,6 +296,8 @@ void Machine::start_devices() {
     out(kPic1Data, static_cast<uint8_t>(~(1u << kIrqTimer | 1u << kIrqKbd | 1u << kPicCascadeIrq)));
     out(kPitCmd, 0x36), out(kPitCh0, 0), out(kPitCh0, 0); // 18.2 Hz
     _ps2.enable();
+    update_deadlines();
+    request_tick();
 }
 
 } // namespace vrtl

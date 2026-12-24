@@ -45,7 +45,10 @@ private:
     void carry_out(uint64_t now);
     void begin(const Transfer& t, uint32_t units, uint32_t rate);
     void activate(uint32_t rate);
-    void answer(uint8_t v) { (void)_answers.append(&v, 1); }
+    static constexpr size_t kMaxAnswers = 256;
+    void answer(uint8_t v) {
+        if (_answers.size() < kMaxAnswers) (void)_answers.append(&v, 1);
+    }
     void end_block();
     void make(int16_t* to, uint32_t frames);
     void frame(int32_t* sides); // the next one by DMA

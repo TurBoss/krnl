@@ -17,7 +17,7 @@ namespace vrtl {
 
 static Waker* g_waker;
 static uint32_t g_signals;
-static constexpr int kSignals[] = {SIGHUP, SIGINT, SIGQUIT, SIGTERM}; // with Linux's numbers
+static constexpr int kSignals[] = {SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH}; // with Linux's numbers
 
 static void note_signal(int number) {
     __atomic_or_fetch(&g_signals, 1u << number, __ATOMIC_SEQ_CST);
@@ -85,12 +85,16 @@ void Session::read_input() {
 }
 
 bool Session::receive() {
+    constexpr size_t kMaxReads = 16;
     uint8_t bytes[16384];
-    for (ssize_t n; (n = read(_from, bytes, sizeof(bytes))) != 0;) {
+    for (size_t reads = 0; reads < kMaxReads; ++reads) {
+        const ssize_t n = read(_from, bytes, sizeof(bytes));
+        if (n == 0) return false;
         if (n < 0) return errno == EAGAIN || errno == EINTR;
-        _messages.append(bytes, static_cast<size_t>(n));
+        if (!_messages.append(bytes, static_cast<size_t>(n))) return false;
         for (AgentHeader h; _messages.size() >= sizeof(h);) {
             __builtin_memcpy(&h, _messages.data(), sizeof(h));
+            if (h.size > kMaxMessage) return false;
             if (_messages.size() - sizeof(h) < h.size) break;
             const uint8_t* data = _messages.data() + sizeof(h);
             if (h.type == AGENT_EXIT && h.size == sizeof(uint32_t)) {
@@ -105,13 +109,13 @@ bool Session::receive() {
             _messages.consume(sizeof(h) + h.size);
         }
     }
-    return false;
+    return true;
 }
 
 void Session::work() {
     constexpr size_t kEnough = 65536; // for the guest, until more input is read
-    constexpr int kWindowMs = 500;    // between looks at the size of the terminal
     constexpr uint32_t kPatience = 3; // signals until the machine ends
+    tell_window();
     for (uint32_t signals = 0; !_machine->stopped();) {
         pollfd fds[] = {
             {_waker.fd(), POLLIN, 0},
@@ -119,17 +123,18 @@ void Session::work() {
             {_output.size() ? _to : -1, POLLOUT, 0},
             {_input && _output.size() < kEnough ? 0 : -1, POLLIN, 0},
         };
-        poll(fds, sizeof(fds) / sizeof(fds[0]), _terminal ? kWindowMs : -1);
+        poll(fds, sizeof(fds) / sizeof(fds[0]), -1);
         _waker.clear();
         const uint32_t noted = __atomic_exchange_n(&g_signals, 0u, __ATOMIC_SEQ_CST);
+        if (noted >> SIGWINCH & 1u) tell_window();
         for (const int s : kSignals) {
+            if (s == SIGWINCH) continue;
             const uint32_t number = static_cast<uint32_t>(s);
             if (!(noted >> number & 1u)) continue;
             send(AGENT_SIGNAL, &number, sizeof(number));
             if (++signals == kPatience) return _machine->stop(Machine::kQuit);
         }
         if (fds[3].revents) read_input();
-        tell_window();
         if (fds[1].revents && !receive()) return _machine->stop(Machine::kPowerOff);
         for (ssize_t n; _output.size() && (n = write(_to, _output.data(), _output.size())) > 0;) _output.consume(static_cast<size_t>(n));
     }

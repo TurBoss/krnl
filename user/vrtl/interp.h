@@ -64,10 +64,7 @@ private:
     uint64_t linear(Seg seg, uint64_t offset, uint32_t bytes, bool write);
     uint64_t load(uint64_t va, uint32_t bytes);
     void store(uint64_t va, uint32_t bytes, uint64_t v);
-    void flush() {
-        _pages.assign(kPages, Page{});
-        _state.flush();
-    }
+    void flush();
     void fill(uint64_t va); // the line of translated code
     size_t code(uint64_t va, const uint8_t*& p, uint8_t (&joined)[kMaxInsn]); // bytes of code at p, or 0
     Cached* fetch();
@@ -106,6 +103,9 @@ private:
     uint8_t _mode = 0, _stack = 0; // bytes of addresses in the code and stack segments
     bool _ok = true, _device = false, _last = false;
     bool _region_changed = false; // by an instruction that the interpreter carries out for translated code
+    uint64_t _tlb_cr0 = 0, _tlb_cr3 = 0, _tlb_cr4 = 0, _tlb_efer = 0;
+    uint32_t _tlb_map_gen = 0;
+    bool _tlb_user = false;
     std::vector<Page> _pages{};
     std::vector<Cached> _insns{};
 };

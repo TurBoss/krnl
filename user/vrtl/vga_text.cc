@@ -25,14 +25,14 @@ void Vga::render_text(Vm& vm, uint64_t now, Picture& p) const {
 
     p.width = columns * dots, p.sy = doubled(), p.height = lines() / p.sy;
     p.pixels.resize(size_t{p.width} * p.height);
-    std::vector<uint32_t> wide(size_t{columns + 1u} * dots); // a line, and what panning brings in
+    _line_buf.resize(size_t{columns + 1u} * dots); // a line, and what panning brings in
+    const uint8_t* const mem = vm.at(base(), 0x8000u);
     for (uint32_t y = 0; y < p.height; ++y) {
         const Row r = row(y, p.sy, height);
-        uint32_t* to = wide.data();
+        uint32_t* to = _line_buf.data();
         for (uint32_t column = 0; column <= columns; ++column, to += dots) {
             const uint32_t at = (r.address + column) & 0x3FFFu;
-            const uint16_t cell = vm.get<uint16_t>(base() + at * 2u);
-            const uint8_t a = static_cast<uint8_t>(cell >> 8), c = static_cast<uint8_t>(cell);
+            const uint8_t c = mem ? mem[at * 2u] : 0, a = mem ? mem[at * 2u + 1u] : 0;
             const uint32_t back = colors[a >> 4 & (blinks ? 7u : 15u)], fore = blinks && (a & 0x80u) && slow ? back : colors[a & 15u];
             uint32_t bits = (_cells[fonts[a >> 3 & 1u] + c * kGlyph + r.scan] >> 16 & 0xFFu) << 1;
             if ((c & 0xE0u) == 0xC0u && (_attr[kVgaAttrMode] & kVgaAttrLines)) bits |= bits >> 1 & 1u; // joins line drawing
@@ -40,7 +40,7 @@ void Vga::render_text(Vm& vm, uint64_t now, Picture& p) const {
             for (uint32_t x = 0; x < dots; ++x) to[x] = bits & 0x100u >> x ? fore : back;
         }
         const uint32_t pan = dots == 8 ? r.pan & 7u : r.pan >= 8 ? 0 : r.pan + 1u;
-        memcpy(&p.pixels[size_t{y} * p.width], wide.data() + pan, p.width * sizeof(uint32_t));
+        memcpy(&p.pixels[size_t{y} * p.width], _line_buf.data() + pan, p.width * sizeof(uint32_t));
     }
 }
 

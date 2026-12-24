@@ -68,7 +68,7 @@ extern "C" int main(int argc, char** argv) {
     const char *kernel = nullptr, *append = "", *initrd = nullptr;
     NetSpec net;
     std::vector<PublishedPort> vsock_ports;
-    bool vsock = false;
+    bool vsock = false, vsock_connect = false;
     std::vector<ShareSpec> shares, shares_9p;
     std::vector<const char*> disks;
     bool window = true, window_text = false, jit = true, sound = true;
@@ -87,7 +87,8 @@ extern "C" int main(int argc, char** argv) {
         else if (ShareSpec s; (is("share") || is("9p")) && s.parse(value)) (is("share") ? shares : shares_9p).push_back(s);
         else if (PublishedPort p; is("vsock") && (!strcmp(value, "on") || (p.parse(value) && !p.udp))) {
             vsock = true;
-            if (p.guest) vsock_ports.push_back(p);
+            if (!strcmp(value, "on")) vsock_connect = true;
+            else if (p.guest) vsock_ports.push_back(p);
         }
         else if (is("screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w';
         else if (is("sound") && (!strcmp(value, "auto") || !strcmp(value, "none"))) sound = value[0] == 'a';
@@ -134,7 +135,7 @@ extern "C" int main(int argc, char** argv) {
     if (vsock) {
         VirtioVsock* device = new VirtioVsock(vm);
         if (!devices.add(device)) return 1;
-        device->sockets().allow_connections();
+        if (vsock_connect) device->sockets().allow_connections();
         for (const PublishedPort& p : vsock_ports)
             if (!device->sockets().publish(p)) return 1;
     }

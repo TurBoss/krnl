@@ -1081,13 +1081,14 @@ struct VmObject {
     uint32_t refs;                // descriptors, and the tasks that run its vCPUs
     hal::Vm* hal;
     uint32_t vcpu_count;
+    bool has_pci;                 // a PCI device is attached through the IOMMU
     kern::Table<VcpuObject> vcpus;
     kern::Vec<uint32_t> shms;     // memory mapped into the guest
     kern::Vec<VmLazyRange> lazy;
 };
 extern kern::Table<VmObject> g_vms; // the first is not used
 void vm_release(uint32_t vm_id);
-void vm_unmap_shm(uint32_t shm_id, size_t first, size_t pages);
+bool vm_unmap_shm(uint32_t shm_id, size_t first, size_t pages);
 uint32_t vm_shm_refs(uint32_t shm_id);
 void limit_timer(uint64_t at);
 extern IdleChoice* g_idle_choices;

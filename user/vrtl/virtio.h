@@ -28,17 +28,28 @@ public:
     template <class T> bool get(size_t at, T& v) const { return read(at, &v, sizeof(v)) == sizeof(v); }
     template <class T> bool put(size_t at, const T& v) { return write(at, &v, sizeof(v)) == sizeof(v); }
     // Calls f(data, size) for each piece of n bytes at an offset, until f returns false.
+    // Contiguous host-memory spans are coalesced into a single callback.
     template <class F> bool each(bool writable, size_t at, size_t n, F&& f) const {
+        uint8_t* run = nullptr;
+        size_t run_len = 0;
         for (size_t i = writable ? _first_writable : 0, end = writable ? _spans.size() : _first_writable; i < end && n; ++i) {
             const Span& s = _spans[i];
             if (at >= s.size) {
                 at -= s.size;
                 continue;
             }
+            uint8_t* const ptr = s.data + at;
             const size_t part = s.size - at < n ? s.size - at : n;
-            if (!f(s.data + at, part)) return false;
             n -= part, at = 0;
+            if (!part) continue;
+            if (run && run + run_len == ptr) {
+                run_len += part;
+            } else {
+                if (run && !f(run, run_len)) return false;
+                run = ptr, run_len = part;
+            }
         }
+        if (run && !f(run, run_len)) return false;
         return n == 0;
     }
 

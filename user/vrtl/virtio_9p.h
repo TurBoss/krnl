@@ -49,6 +49,7 @@ private:
     std::unordered_map<uint32_t, Fid> _fids;
 
     static constexpr uint32_t kMaxMessage = 512 * 1024;
+    static constexpr size_t kMaxFids = 1024;
 };
 
 } // namespace vrtl

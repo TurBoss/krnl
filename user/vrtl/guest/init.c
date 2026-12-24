@@ -276,7 +276,7 @@ static void run(char **arguments, char *directory, char *user, uint32_t flags, u
         if (fd > 2) close(fd);
         ioctl(0, TIOCSCTTY, 0);
     }
-    if (flags & AGENT_READ_ONLY) mount(0, "/", 0, MS_REMOUNT | MS_BIND | MS_RDONLY, 0);
+    if (!error && (flags & AGENT_READ_ONLY) && mount(0, "/", 0, MS_REMOUNT | MS_BIND | MS_RDONLY, 0)) error = "cannot remount root read-only";
     if (!error) error = become(user, flags & AGENT_TTY);
     if (!error && *directory && chdir(directory)) error = "cannot change to the directory";
     if (!error) {
@@ -286,8 +286,12 @@ static void run(char **arguments, char *directory, char *user, uint32_t flags, u
         errno = ENOENT;
         for (int found = ENOENT;; ++path) {
             const char *end = strchr(path, ':');
-            const int n = end ? (int)(end - path) : (int)strlen(path);
+            const size_t n = end ? (size_t)(end - path) : strlen(path);
             char *file = malloc(n + strlen(name) + 2);
+            if (!file) {
+                errno = ENOMEM;
+                break;
+            }
             memcpy(file, path, n);
             file[n] = '/';
             strcpy(file + n + (n > 0), name);
@@ -326,27 +330,30 @@ int main(void) {
     message[h.size] = 0;
     const struct AgentStart start = *(struct AgentStart *)message;
     char *at = message + sizeof(start), *const end = message + h.size;
-    char **strings = malloc((3 + start.mounts * 3 + start.arguments + start.variables + 3) * sizeof(char *));
-    const size_t count = 3 + start.mounts * 3 + start.arguments + start.variables;
+    const size_t mount_strings = (size_t)start.mounts * 3;
+    const size_t count = (size_t)3 + mount_strings + (size_t)start.arguments + (size_t)start.variables;
+    char **strings = malloc((count + 3) * sizeof(char *));
     if (!strings) return 1;
     for (size_t i = 0; i < count; ++i) {
         strings[i] = at;
         if (at < end) at += strlen(at) + 1;
     }
     char *const name = strings[0], *const directory = strings[1], *const user = strings[2];
-    char **const mounts = strings + 3, **arguments = malloc((start.arguments + 1) * sizeof(char *));
-    variables = malloc((start.variables + 2) * sizeof(char *)); // and HOME
+    char **const mounts = strings + 3;
+    char **arguments = malloc(((size_t)start.arguments + 1) * sizeof(char *));
+    variables = malloc(((size_t)start.variables + 2) * sizeof(char *)); // and HOME
     if (!arguments || !variables) return 1;
-    memcpy(arguments, mounts + start.mounts * 3, start.arguments * sizeof(char *)), arguments[start.arguments] = 0;
-    memcpy(variables, mounts + start.mounts * 3 + start.arguments, start.variables * sizeof(char *));
+    memcpy(arguments, mounts + mount_strings, (size_t)start.arguments * sizeof(char *)), arguments[start.arguments] = 0;
+    memcpy(variables, mounts + mount_strings + (size_t)start.arguments, (size_t)start.variables * sizeof(char *));
     variables[start.variables] = variables[start.variables + 1] = 0;
 
     mount_root(start.flags);
     mount_system();
     for (uint32_t i = 0; i < start.mounts; ++i) {
-        char **const m = mounts + i * 3;
+        char **const m = mounts + (size_t)i * 3;
         const size_t size = strlen(m[1]) + sizeof(ROOT) + 1;
         char *const path = malloc(size);
+        if (!path) fail("no memory for", m[1]);
         snprintf(path, size, ROOT "/%s", m[1]);
         make_directories(path);
         if (mount(m[0], path, "virtiofs", *m[2] ? MS_RDONLY : 0, 0)) fail("cannot mount", m[1]);

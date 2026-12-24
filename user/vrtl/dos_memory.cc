@@ -8,17 +8,22 @@
 namespace vrtl {
 
 void Dos::merge_free() {
-    for (uint16_t at = kFirstBlock;;) {
+    uint16_t at = kFirstBlock;
+    for (uint32_t steps = 0; steps < 0x10000u; ++steps) {
         Mcb m = _vm.get<Mcb>(linear(at, 0));
         if (m.type == 'Z') return;
-        const uint16_t next = static_cast<uint16_t>(at + m.size + 1u);
+        const uint32_t next32 = uint32_t{at} + m.size + 1u;
+        if (next32 > kMemoryTop || next32 <= at) return;
+        const uint16_t next = static_cast<uint16_t>(next32);
         const Mcb n = _vm.get<Mcb>(linear(next, 0));
         if (m.type != 'M' || (n.type != 'M' && n.type != 'Z')) return; // a program wrote over them
         if (m.owner || n.owner) {
             at = next;
             continue;
         }
-        m.type = n.type, m.size = static_cast<uint16_t>(m.size + n.size + 1u);
+        const uint32_t combined = uint32_t{m.size} + n.size + 1u;
+        if (combined > 0xFFFFu || uint32_t{at} + combined + 1u > kMemoryTop) return;
+        m.type = n.type, m.size = static_cast<uint16_t>(combined);
         _vm.put(linear(at, 0), m);
     }
 }
@@ -28,7 +33,8 @@ uint16_t Dos::allocate(uint32_t paragraphs, uint16_t owner, uint16_t& largest) {
     merge_free();
     uint16_t best = 0;
     largest = 0;
-    for (uint16_t at = kFirstBlock;;) {
+    uint16_t at = kFirstBlock;
+    for (uint32_t steps = 0; steps < 0x10000u; ++steps) {
         const Mcb m = _vm.get<Mcb>(linear(at, 0));
         if (m.type != 'M' && m.type != 'Z') return 0;
         if (!m.owner) {
@@ -38,7 +44,9 @@ uint16_t Dos::allocate(uint32_t paragraphs, uint16_t owner, uint16_t& largest) {
             if (m.size >= paragraphs && (!best || (fit == 1 && m.size < kept) || fit == 2)) best = at;
         }
         if (m.type == 'Z') break;
-        at = static_cast<uint16_t>(at + m.size + 1u);
+        const uint32_t next32 = uint32_t{at} + m.size + 1u;
+        if (next32 > kMemoryTop || next32 <= at) break;
+        at = static_cast<uint16_t>(next32);
     }
     if (!best) return 0;
     Mcb m = _vm.get<Mcb>(linear(best, 0));
@@ -73,8 +81,13 @@ uint16_t Dos::resize(uint16_t segment, uint32_t paragraphs, uint16_t& largest) {
     if (segment <= kFirstBlock || (m.type != 'M' && m.type != 'Z')) return kBadBlock;
     merge_free();
     if (m.type == 'M') {
-        const Mcb n = _vm.get<Mcb>(linear(static_cast<uint16_t>(segment + m.size), 0));
-        if (!n.owner && paragraphs > m.size) m.type = n.type, m.size = static_cast<uint16_t>(m.size + n.size + 1u);
+        const uint32_t next32 = uint32_t{segment} + m.size;
+        if (next32 < kMemoryTop && next32 > at) {
+            const Mcb n = _vm.get<Mcb>(linear(static_cast<uint16_t>(next32), 0));
+            const uint32_t combined = uint32_t{m.size} + n.size + 1u;
+            if ((n.type == 'M' || n.type == 'Z') && !n.owner && paragraphs > m.size && combined <= 0xFFFFu && uint32_t{at} + combined + 1u <= kMemoryTop)
+                m.type = n.type, m.size = static_cast<uint16_t>(combined);
+        }
     }
     largest = m.size;
     const bool fits = paragraphs <= m.size;

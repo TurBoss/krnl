@@ -9,6 +9,8 @@
 
 #include "common/byte_queue.h"
 
+#include <unordered_map>
+
 namespace vrtl {
 
 // The network 10.0.3.0/24 of one guest: a router with DHCP that carries TCP and UDP to the network of the host. The guest
@@ -17,14 +19,16 @@ class Nat : public Net {
 public:
     static constexpr uint32_t kNet = 10u << 24 | 3u << 8, kRouter = kNet | 2u, kDns = kNet | 3u, kGuest = kNet | 15u;
 
-    Nat(Link& link, const uint8_t* guest_mac);
+    Nat(Link& link, const uint8_t* guest_mac, bool allow_loopback = false);
     ~Nat() override;
 
+    void allow_loopback(bool v = true) { _allow_loopback = v; }
     void input(const uint8_t* frame, size_t n) override;
     void flush() override;
     void reset() override;
     void add_fds(usr::Vec<pollfd>& fds) override;
     void service(const pollfd*& fds, uint64_t now) override;
+    void service(const pollfd* fds, const pollfd* end, uint64_t now);
     uint64_t deadline() const override;
 
     // Several of them share the TCP flows of a guest by this; all else is for the first one.
@@ -38,8 +42,18 @@ public:
     bool publish(int fd, uint16_t guest_port);
 
 private:
+    static constexpr size_t kMaxTcp = 256, kMaxUdp = 128;
+
     struct Udp;
     struct Tcp;
+    struct TcpKey {
+        uint32_t remote;
+        uint16_t port, remote_port;
+        bool operator==(const TcpKey&) const = default;
+    };
+    struct TcpKeyHash {
+        size_t operator()(const TcpKey& k) const { return Nat::hash(k.port, k.remote, k.remote_port); }
+    };
     struct Packet { // IPv4 of the guest
         uint32_t src, dst;
         uint8_t proto;
@@ -57,6 +71,9 @@ private:
 
     bool open_tcp(const Packet& p);
     bool add_tcp(Tcp* c);
+    void unindex_tcp(const Tcp* c);
+    Udp* find_published_udp(uint16_t port) const;
+    static uint64_t udp_key(uint16_t port, uint32_t alias) { return static_cast<uint64_t>(alias) << 16 | port; }
     void tcp_input(Tcp& c, uint32_t seq, uint32_t ack, uint8_t flags, uint32_t window, const uint8_t* data, size_t n, size_t head);
     void tcp_output(Tcp& c);
     bool tcp_segment(Tcp& c, uint32_t seq, uint8_t flags, const uint8_t* data, size_t n);
@@ -73,10 +90,15 @@ private:
     Link& _link;
     uint8_t _guest_mac[6];
     uint16_t _ip_id = 0;
+    bool _allow_loopback = false;
     uint64_t _now = now_ns();
     uint32_t _host_dns = 0;
+    size_t _polled_fds = 0;
     usr::Vec<Udp*> _udp;
     usr::Vec<Tcp*> _tcp;
+    std::unordered_map<uint64_t, Udp*> _udp_map;
+    std::unordered_map<uint16_t, Udp*> _udp_published;
+    std::unordered_map<TcpKey, Tcp*, TcpKeyHash> _tcp_map;
     usr::Vec<uint8_t> _fragments, _buffer;
     uint32_t _fragment_id = 0;
 };

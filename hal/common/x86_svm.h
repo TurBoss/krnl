@@ -19,7 +19,7 @@ struct SvmGuestRegs {
     uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
 };
 
-extern "C" void hal_svm_vmenter(uint64_t vmcb_pa, SvmGuestRegs* regs, uint64_t host_vmcb_pa);
+extern "C" void hal_svm_vmenter(uint64_t vmcb_pa, SvmGuestRegs* regs);
 
 struct __attribute__((packed)) SvmSegReg {
     uint16_t selector;
@@ -134,8 +134,9 @@ struct AmdSvm {
     static constexpr uint32_t kIntFerrFreeze = 1u << 30;
     static constexpr uint32_t kIntShutdown   = 1u << 31;
 
-    // Intercept misc2 bits (0x010): VMRUN, VMMCALL, VMLOAD, VMSAVE, STGI, CLGI, SKINIT; MONITOR, both MWAITs, XSETBV
+    // Intercept misc2 bits (0x010): VMRUN, VMMCALL, VMLOAD, VMSAVE, STGI, CLGI, SKINIT; WBINVD; MONITOR, both MWAITs, XSETBV
     static constexpr uint32_t kIntSvmInsns   = 0x7Fu;
+    static constexpr uint32_t kIntWbinvd     = 1u << 9;
     static constexpr uint32_t kIntMonitor    = 0xFu << 10;
 
     static constexpr uint32_t kIntDr0to3     = 0x000F000Fu; // reads and writes
@@ -145,7 +146,27 @@ struct AmdSvm {
     static constexpr uint64_t kVirqIgnoreTpr = 1ULL << 20;
     static constexpr uint64_t kVintrMasking  = 1ULL << 24; // the host's IF masks host interrupts, not the guest's
 
-    static constexpr uint8_t  kFlushAll      = 1u; // tlb_control
+    static constexpr uint8_t  kFlushAll      = 1u; // tlb_control: flush entire TLB
+    static constexpr uint8_t  kFlushAsid     = 3u; // tlb_control: flush this guest's ASID only
+
+    // VMCB clean bits (0x0C0): 1 = hardware may keep cached copy, 0 = reload from VMCB
+    static constexpr uint32_t kCleanI         = 1u << 0;
+    static constexpr uint32_t kCleanIopm      = 1u << 1;
+    static constexpr uint32_t kCleanAsid      = 1u << 2;
+    static constexpr uint32_t kCleanTpr       = 1u << 3;
+    static constexpr uint32_t kCleanNp        = 1u << 4;
+    static constexpr uint32_t kCleanCrx       = 1u << 5;
+    static constexpr uint32_t kCleanDrx       = 1u << 6;
+    static constexpr uint32_t kCleanDt        = 1u << 7;
+    static constexpr uint32_t kCleanSeg       = 1u << 8;
+    static constexpr uint32_t kCleanCr2       = 1u << 9;
+    static constexpr uint32_t kCleanLbr       = 1u << 10;
+    static constexpr uint32_t kCleanSupported = 0x7FFu;
+
+    static constexpr uint64_t kCr0Nw          = 1ULL << 29;
+    static constexpr uint64_t kCr0Cd          = 1ULL << 30;
+    static constexpr uint64_t kEventMask      = 0x80000FFFu;
+    static constexpr uint32_t kMaxInternalExits = 16u;
 
     static constexpr uint64_t kShadow        = 1u; // interrupt_shadow: after STI and MOV SS
     static constexpr uint64_t kIoString      = 1u << 2;
@@ -154,7 +175,7 @@ struct AmdSvm {
         kExitReadDr0 = 0x20, kExitWriteDr0 = 0x30, kExitDr3 = 0x33, kExitExc0 = 0x40, kExitExcEnd = 0x60,
         kExitIntr = 0x60, kExitNmi = 0x61, kExitVintr = 0x64, kExitRdpmc = 0x6F, kExitCpuid = 0x72, kExitInvd = 0x76,
         kExitHlt = 0x78, kExitInvlpga = 0x7A, kExitIoio = 0x7B, kExitMsr = 0x7C, kExitFerrFreeze = 0x7E, kExitShutdown = 0x7F, kExitVmrun = 0x80,
-        kExitVmmcall = 0x81, kExitSkinit = 0x86, kExitMonitor = 0x8A, kExitXsetbv = 0x8D, kExitNpf = 0x400,
+        kExitVmmcall = 0x81, kExitSkinit = 0x86, kExitWbinvd = 0x89, kExitMonitor = 0x8A, kExitXsetbv = 0x8D, kExitNpf = 0x400,
     };
 
     // NPT page table bits (standard x86_64 4-level paging; NPT requires US=1)
@@ -182,6 +203,7 @@ struct AmdSvm {
         uint32_t     cpu = ~0u;            // whose ASID the VMCB has
         uint32_t     map_changes = 0;      // that this ASID knows
         uint64_t     asid_round = 0;
+        uint32_t     dirty = kCleanSupported; // VMCB clean_bits groups modified by software
         bool         uses_dr = false;      // the guest has touched DR0-DR3
         uint64_t     pending = 0;          // event whose delivery an exit interrupted, as for EVENTINJ
         uint64_t     dr[4]{};
@@ -197,6 +219,8 @@ struct AmdSvm {
     bool     available = false;
     bool     npt_available = false;
     bool     next_rip = false;
+    bool     vmcb_clean = false;
+    bool     flush_by_asid = false;
     uint32_t svm_rev = 0;
     uint32_t max_asid = 0;
     uint64_t iopm_pa = 0;  // I/O permission map, all ports intercepted
@@ -252,6 +276,8 @@ struct AmdSvm {
         max_asid = b;
         npt_available = (d & 1u) != 0u;
         next_rip = (d & (1u << 3)) != 0u;
+        vmcb_clean = (d & (1u << 5)) != 0u;
+        flush_by_asid = (d & (1u << 6)) != 0u;
         if (max_asid < 2u || !npt_available) return;
 
         memset(iopm, 0xFF, kIopmBytes);
@@ -296,7 +322,7 @@ struct AmdSvm {
         // Delivery of #AC and #DB can loop in the CPU forever; a machine check is the host's.
         vmcb->intercept_exc = (1u << hw::kVecDb) | (1u << hw::kVecAc) | (1u << hw::kVecMc);
         vmcb->intercept_misc1 = kIntIntr | kIntNmi | kIntRdpmc | kIntCpuid | kIntInvd | kIntHlt | kIntInvlpga | kIntIoio | kIntMsr | kIntFerrFreeze | kIntShutdown;
-        vmcb->intercept_misc2 = kIntSvmInsns | kIntMonitor;
+        vmcb->intercept_misc2 = kIntSvmInsns | kIntWbinvd | kIntMonitor;
         vmcb->v_tpr_irq = kVintrMasking;
         vmcb->msrpm_base_pa = msrpm_pa;
         vmcb->iopm_base_pa = iopm_pa;
@@ -381,7 +407,7 @@ struct AmdSvm {
         v.regs.r8  = in.r8;  v.regs.r9  = in.r9;  v.regs.r10 = in.r10; v.regs.r11 = in.r11;
         v.regs.r12 = in.r12; v.regs.r13 = in.r13; v.regs.r14 = in.r14; v.regs.r15 = in.r15;
         vmcb->rip = in.rip; vmcb->rflags = in.rflags | hw::kEflagsFixed;
-        vmcb->cr0 = in.cr0; vmcb->cr3 = in.cr3; vmcb->cr4 = in.cr4;
+        vmcb->cr0 = in.cr0 & ~(kCr0Cd | kCr0Nw); vmcb->cr3 = in.cr3; vmcb->cr4 = in.cr4;
         vmcb->efer = in.efer | hw::kEferSvme;
         auto cp = [](const abi::VmSeg& s) { return SvmSegReg{s.selector, s.attrib, s.limit, s.base}; };
         vmcb->cs = cp(in.cs); vmcb->ds = cp(in.ds); vmcb->es = cp(in.es); vmcb->ss = cp(in.ss);
@@ -389,6 +415,8 @@ struct AmdSvm {
         vmcb->gdtr = cp(in.gdtr); vmcb->idtr = cp(in.idtr);
         vmcb->cpl = static_cast<uint8_t>((in.ss.attrib >> 5) & 3u);
         vmcb->interrupt_shadow = 0;
+        v.pending = 0;
+        v.dirty |= kCleanCrx | kCleanDt | kCleanSeg;
         return true;
     }
 
@@ -400,7 +428,7 @@ struct AmdSvm {
         const uint8_t len = static_cast<uint8_t>(rip - vmcb->rip);
         vmcb->rip = rip;
         vmcb->interrupt_shadow &= ~kShadow;
-        if (vmcb->rflags & hw::kEflagsTf) v.pending = kStep, vmcb->dr6 |= hw::kDr6Bs;
+        if (vmcb->rflags & hw::kEflagsTf) v.pending = kStep, vmcb->dr6 |= hw::kDr6Bs, v.dirty |= kCleanDrx;
         return len;
     }
 
@@ -419,29 +447,70 @@ struct AmdSvm {
         if (io->event & abi::kVmEventValid) {
             if (v.pending == kStep && (io->event & 0x700u) == (abi::kVmEventFault & 0x700u)) v.pending = 0; // the instruction faults instead
             if (v.pending != 0 || ((io->event & 0x700u) == 0 && !irq_ready())) return false;
-            v.pending = io->event | (static_cast<uint64_t>(io->event_error) << 32);
+            v.pending = (io->event & kEventMask) | (static_cast<uint64_t>(io->event_error) << 32);
         }
         abi::VmExit* out = &io->exit;
+        bool dr_loaded = false, host_mc = false;
+        if (v.uses_dr) {
+            load_dr(v.dr);
+            dr_loaded = true;
+        }
+        asm volatile("clgi\n\tvmsave %%rax" : : "a"(host_vmcb_pa) : "memory");
+        asm volatile("vmload %%rax" : : "a"(v.vmcb_pa) : "memory");
+        uint32_t internal_exits = 0;
         for (bool again = true; again;) {
             again = false;
-            vmcb->clean_bits = 0;
             vmcb->eventinj = v.pending;
             v.pending = 0;
             const bool window = (io->flags & abi::kVmRunIrqWindow) != 0;
-            vmcb->intercept_misc1 = window ? vmcb->intercept_misc1 | kIntVintr : vmcb->intercept_misc1 & ~kIntVintr;
-            vmcb->v_tpr_irq = (vmcb->v_tpr_irq & 0xFFu) | kVintrMasking | (window ? kVirq | kVirqIgnoreTpr : 0u);
+            const uint32_t new_misc1 = window ? (vmcb->intercept_misc1 | kIntVintr) : (vmcb->intercept_misc1 & ~kIntVintr);
+            if (new_misc1 != vmcb->intercept_misc1) {
+                vmcb->intercept_misc1 = new_misc1;
+                v.dirty |= kCleanI;
+            }
+            const uint64_t new_tpr = (vmcb->v_tpr_irq & 0xFFu) | kVintrMasking | (window ? (kVirq | kVirqIgnoreTpr) : 0u);
+            if (new_tpr != vmcb->v_tpr_irq) {
+                vmcb->v_tpr_irq = new_tpr;
+                v.dirty |= kCleanTpr;
+            }
             vmcb->tlb_control = 0;
-            if (const uint32_t changes = __atomic_load_n(&v.vm->map_changes, __ATOMIC_SEQ_CST); v.cpu != cpu || v.asid_round != asids.round || v.map_changes != changes) {
+            const uint32_t changes = __atomic_load_n(&v.vm->map_changes, __ATOMIC_SEQ_CST);
+            if (v.cpu != cpu || v.asid_round != asids.round) {
+                if (v.cpu != cpu) v.dirty = kCleanSupported;
                 if (asids.next == 0 || asids.next >= max_asid) asids.next = 1u, ++asids.round, vmcb->tlb_control = kFlushAll;
                 vmcb->guest_asid = asids.next++;
+                v.dirty |= kCleanAsid;
                 v.cpu = cpu, v.asid_round = asids.round, v.map_changes = changes;
+            } else if (v.map_changes != changes) {
+                if (flush_by_asid) {
+                    vmcb->tlb_control = kFlushAsid;
+                } else {
+                    if (asids.next == 0 || asids.next >= max_asid) asids.next = 1u, ++asids.round, vmcb->tlb_control = kFlushAll;
+                    vmcb->guest_asid = asids.next++;
+                    v.dirty |= kCleanAsid;
+                }
+                v.map_changes = changes;
             }
-            if (v.uses_dr) load_dr(v.dr);
-            hal_svm_vmenter(v.vmcb_pa, &v.regs, host_vmcb_pa);
-            if (v.uses_dr) save_dr(v.dr);
+            vmcb->clean_bits = vmcb_clean ? (~v.dirty & kCleanSupported) : 0u;
+            v.dirty = 0;
+            if (v.uses_dr && !dr_loaded) {
+                load_dr(v.dr);
+                dr_loaded = true;
+            }
+            hal_svm_vmenter(v.vmcb_pa, &v.regs);
             if (vmcb->exitintinfo & abi::kVmEventValid) v.pending = vmcb->exitintinfo & 0xFFFFFFFF80000FFFULL;
-            again = resume_after(v, vmcb, out);
+            again = resume_after(v, vmcb, out, host_mc);
+            if (host_mc) break;
+            if (again && ++internal_exits >= kMaxInternalExits) {
+                *out = abi::VmExit{};
+                out->reason = abi::kVmExitIntr;
+                again = false;
+            }
         }
+        asm volatile("vmsave %%rax" : : "a"(v.vmcb_pa) : "memory");
+        asm volatile("vmload %%rax\n\tstgi" : : "a"(host_vmcb_pa) : "memory");
+        if (dr_loaded) save_dr(v.dr);
+        if (host_mc) asm volatile("int $18");
         io->rax = vmcb->rax; io->rbx = v.regs.rbx; io->rcx = v.regs.rcx; io->rdx = v.regs.rdx;
         io->rip = vmcb->rip; io->rflags = vmcb->rflags;
         out->irq_ready = irq_ready() ? 1u : 0u;
@@ -450,7 +519,7 @@ struct AmdSvm {
 
 private:
     // Fills in the exit; true if it needs nothing from the caller.
-    bool resume_after(Vcpu& v, SvmVmcb* vmcb, abi::VmExit* out) {
+    bool resume_after(Vcpu& v, SvmVmcb* vmcb, abi::VmExit* out, bool& host_mc) {
         const uint64_t code = vmcb->exitcode, info = vmcb->exitinfo1;
         *out = abi::VmExit{};
         out->vendor_code = code;
@@ -460,12 +529,16 @@ private:
         if (code < kExitExc0) { // DR0-DR3
             v.uses_dr = true;
             vmcb->intercept_dr = 0;
+            v.dirty |= kCleanI;
             return true;
         }
         if (code < kExitExcEnd) {
             const uint32_t vector = static_cast<uint32_t>(code - kExitExc0);
-            if (vector == hw::kVecMc) asm volatile("int $18");
-            else v.pending = abi::kVmEventFault | vector | (vector == hw::kVecAc ? abi::kVmEventError | (info << 32) : 0u);
+            if (vector == hw::kVecMc) {
+                host_mc = true;
+                return false;
+            }
+            v.pending = abi::kVmEventFault | vector | (vector == hw::kVecAc ? abi::kVmEventError | (info << 32) : 0u);
             return true;
         }
         if ((code >= kExitVmrun && code <= kExitSkinit && code != kExitVmmcall) || (code >= kExitMonitor && code <= kExitXsetbv) || code == kExitInvlpga) {
@@ -482,6 +555,7 @@ private:
             v.pending = abi::kVmEventFault | abi::kVmEventError | hw::kVecGp;
             return true;
         case kExitInvd: // would drop dirty lines of the host
+        case kExitWbinvd: // would stall all CPUs flushing host caches
             (void)finish_insn(v, vmcb, 2u);
             return true;
         case kExitCpuid:

@@ -35,12 +35,61 @@ public:
     // Shows a part of it at gpa, instead of what was there, until map() there.
     bool show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset);
 
-    // Guest memory at gpa, or nullptr if not all of it is RAM or shown memory
+    // Guest memory at gpa, or nullptr if not all of it is RAM or shown memory.
+    // Seq-lock over fixed-size _shown avoids reallocation races with VirtIO worker threads.
     uint8_t* at(uint64_t gpa, uint64_t bytes) {
-        for (const Shown& s : _shown)
-            if (gpa >= s.gpa && gpa - s.gpa < s.bytes) return bytes <= s.bytes - (gpa - s.gpa) ? s.host + (gpa - s.gpa) : nullptr;
-        return bytes <= _ram_size && gpa <= _ram_size - bytes ? _ram + gpa : nullptr;
+        if (bytes > 0 && gpa > ~uint64_t{0} - bytes) return nullptr;
+        for (;;) {
+            const uint32_t seq0 = __atomic_load_n(&_shown_seq, __ATOMIC_ACQUIRE);
+            if (seq0 & 1u) continue;
+            const uint32_t count = __atomic_load_n(&_shown_count, __ATOMIC_RELAXED);
+            uint8_t* hit = nullptr;
+            bool straddle = false;
+            for (uint32_t i = 0; i < count; ++i) {
+                const Shown s = _shown[i];
+                if (gpa >= s.gpa && gpa - s.gpa < s.bytes) {
+                    if (bytes <= s.bytes - (gpa - s.gpa)) hit = s.host + (gpa - s.gpa);
+                    else straddle = true;
+                    break;
+                }
+                if (bytes > 0 && gpa < s.gpa && s.gpa - gpa < bytes) {
+                    straddle = true;
+                    break;
+                }
+            }
+            const uint32_t seq1 = __atomic_load_n(&_shown_seq, __ATOMIC_ACQUIRE);
+            if (seq0 != seq1) continue;
+            if (straddle) return nullptr;
+            if (hit) return hit;
+            return ram_at(gpa, bytes);
+        }
     }
+    // Guest main RAM only (excludes device-shown regions such as VBE/EMS windows).
+    uint8_t* ram_at(uint64_t gpa, uint64_t bytes) const {
+        return _ram && bytes <= _ram_size && gpa <= _ram_size - bytes ? _ram + gpa : nullptr;
+    }
+    bool copy_to(uint64_t gpa, const void* src, uint64_t bytes) {
+        if (bytes == 0) return true;
+        uint8_t* p = at(gpa, bytes);
+        if (!p) return false;
+        __builtin_memcpy(p, src, static_cast<size_t>(bytes));
+        return true;
+    }
+    bool copy_from(void* dst, uint64_t gpa, uint64_t bytes) {
+        if (bytes == 0) return true;
+        const uint8_t* p = at(gpa, bytes);
+        if (!p) return false;
+        __builtin_memcpy(dst, p, static_cast<size_t>(bytes));
+        return true;
+    }
+    bool zero(uint64_t gpa, uint64_t bytes) {
+        if (bytes == 0) return true;
+        uint8_t* p = at(gpa, bytes);
+        if (!p) return false;
+        __builtin_memset(p, 0, static_cast<size_t>(bytes));
+        return true;
+    }
+    uint32_t map_generation() const { return __atomic_load_n(&_map_gen, __ATOMIC_ACQUIRE); }
     template <class T> bool put(uint64_t gpa, const T& v) {
         uint8_t* p = at(gpa, sizeof(v));
         if (p) __builtin_memcpy(p, &v, sizeof(v));
@@ -68,6 +117,7 @@ public:
     void kick(uint32_t vcpu);
 
 private:
+    static constexpr uint32_t kMaxShown = 16;
     struct Shown {
         uint64_t gpa, bytes;
         uint8_t* host;
@@ -81,7 +131,10 @@ private:
     uint32_t _shm = 0;
     uint8_t* _ram = nullptr;
     uint64_t _ram_size = 0;
-    std::vector<Shown> _shown{};
+    Shown _shown[kMaxShown]{};
+    uint32_t _shown_count = 0;
+    uint32_t _shown_seq = 0;
+    uint32_t _map_gen = 0;
 };
 
 } // namespace vrtl

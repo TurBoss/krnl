@@ -182,8 +182,18 @@ bool Lapic::msr(uint32_t index, bool read, uint64_t& v) {
         }
         if (!(_lvts[kLvtTimer] & kApicLvtDeadline)) return true;
         _tsc_deadline = v;
+        if (v == 0) {
+            _due = kNever;
+            return true;
+        }
         const uint64_t now = now_ns(), tsc = rdtsc(), left = v > tsc ? v - tsc : 0;
-        _due = v == 0 ? kNever : now + left / _tsc_khz * 1'000'000u + left % _tsc_khz * 1'000'000u / _tsc_khz;
+        const uint64_t khz = _tsc_khz ? _tsc_khz : 1u, room = kNever - now;
+        const uint64_t q = left / khz, r = left % khz;
+        if (q > room / 1'000'000u) _due = kNever;
+        else {
+            const uint64_t hi = q * 1'000'000u, lo = r * 1'000'000u / khz;
+            _due = lo >= room - hi ? kNever : now + hi + lo;
+        }
         return true;
     }
     if (!x2() || index < kMsrX2Apic || index >= kMsrX2ApicEnd) return false;

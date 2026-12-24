@@ -17,16 +17,32 @@ void VirtioWorkers::reset() {
 }
 
 void VirtioWorkers::work() {
+    const uint32_t nq = queues();
+    if (!nq) return;
+    uint32_t start = __atomic_fetch_add(&_worker_next, 1u, __ATOMIC_RELAXED) % nq;
     Chain chain;
     for (;;) {
         const uint32_t seen = _work.count();
         bool any = false;
-        for (uint32_t i = 0; i < queues(); ++i)
-            for (; take(i, chain); any = true) finish(i, chain, request(i, chain));
-        if (any) continue;
+        for (uint32_t k = 0; k < nq; ++k) {
+            const uint32_t i = (start + k) % nq;
+            if (!take(i, chain)) continue;
+            any = true;
+            uint32_t pending = 0;
+            for (;;) {
+                const uint16_t head = chain.head();
+                const size_t written = request(i, chain);
+                if (!finish_and_take(i, head, written, chain, pending)) break;
+            }
+        }
+        if (any) {
+            start = (start + 1u) % nq;
+            continue;
+        }
         __atomic_add_fetch(&_idle, 1u, __ATOMIC_SEQ_CST);
         bool waits = false;
-        for (uint32_t i = 0; i < queues() && running(); ++i) {
+        for (uint32_t k = 0; k < nq && running(); ++k) {
+            const uint32_t i = (start + k) % nq;
             Guard guard(queue(i).mutex);
             waits |= queue(i).ask(_vm, true);
         }
@@ -40,18 +56,30 @@ bool VirtioWorkers::take(uint32_t i, Chain& chain) {
     Guard guard(q.mutex);
     if (!running() || !q.pop(_vm, chain)) return false;
     __atomic_add_fetch(&_busy, 1u, __ATOMIC_SEQ_CST);
-    // Others take the next requests meanwhile; without any the guest need not tell of them.
-    if (q.ask(_vm, __atomic_load_n(&_idle, __ATOMIC_SEQ_CST) != 0)) _work.signal(1);
+    if (q.waiting(_vm) && __atomic_load_n(&_idle, __ATOMIC_RELAXED)) _work.signal(1);
     return true;
 }
 
-void VirtioWorkers::finish(uint32_t i, const Chain& chain, size_t written) {
+bool VirtioWorkers::finish_and_take(uint32_t i, uint16_t head, size_t written, Chain& next, uint32_t& pending) {
+    constexpr uint32_t kMaxBatch = 16;
     {
-        Guard guard(queue(i).mutex);
-        queue(i).push(_vm, chain, written);
+        Virtqueue& q = queue(i);
+        Guard guard(q.mutex);
+        q.put(_vm, head, written);
+        if (++pending < kMaxBatch && running() && q.pop(_vm, next)) {
+            if (q.waiting(_vm) && __atomic_load_n(&_idle, __ATOMIC_RELAXED)) _work.signal(1);
+            return true;
+        }
+        q.publish(_vm);
         interrupt(i);
+        pending = 0;
+        if (running() && q.pop(_vm, next)) {
+            if (q.waiting(_vm) && __atomic_load_n(&_idle, __ATOMIC_RELAXED)) _work.signal(1);
+            return true;
+        }
     }
     if (__atomic_sub_fetch(&_busy, 1u, __ATOMIC_SEQ_CST) == 0 && !running()) futex_wake(_busy);
+    return false;
 }
 
 } // namespace vrtl

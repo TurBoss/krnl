@@ -67,6 +67,7 @@ struct Region {
     std::unique_ptr<JitImage> image;
     void (*code)(JitState*) = nullptr;
     uint32_t changed = 0, wait = 0; // how often its code has, and the requests until it is translated again
+    uint64_t verified_gen = 0;
 };
 
 enum class Flow { kPlain, kBranch, kJump, kLeave, kStop };
@@ -88,7 +89,11 @@ public:
     // Checks its code and prepares the state.
     bool enter(Region& r);
 
-    void patched(uint32_t va) { _patched.insert(va); }
+    void patched(uint32_t va) {
+        if (_patched.size() < kMaxPatched) _patched.insert(va);
+    }
+    void invalidate_code() { ++_code_gen; }
+    void clear();
     bool code_page(uint64_t gpa) const { return gpa / kPage < _code_pages.size() && _code_pages[gpa / kPage]; }
     struct Counts {
         uint32_t translated = 0, failed = 0;
@@ -99,7 +104,8 @@ public:
     static bool overlaps(const Region& r, const uint8_t* host, uint32_t bytes);
 
 private:
-    static constexpr uint32_t kPage = 1u << JitState::kPageShift, kRegionInsns = 256;
+    static constexpr uint32_t kPage = 1u << JitState::kPageShift, kRegionInsns = 256, kCacheSize = 256;
+    static constexpr size_t kMaxRegions = 1024, kMaxPatched = 2048;
 
     struct Key {
         uint32_t va, base;
@@ -109,15 +115,24 @@ private:
     struct Hash {
         size_t operator()(const Key& k) const;
     };
+    struct CacheEntry {
+        Key key{};
+        Region* region = nullptr;
+        uint64_t gen = 0;
+    };
 
+    static uint32_t cache_index(const Key& k) { return ((k.va - k.base) ^ (k.base >> 4)) & (kCacheSize - 1u); }
     Key key(uint32_t va) const;
     bool explore(Region& r);
     void connect(Region& r, const std::unordered_map<uint32_t, uint32_t>& at);
     void keep_code(Region& r);
+    void mark_code_page(uint64_t gpa);
     void changed(Region& r);
 
     Interpreter& _i;
     Counts _counts{};
+    uint64_t _code_gen = 1;
+    CacheEntry _cache[kCacheSize]{};
     std::unordered_map<Key, std::unique_ptr<Region>, Hash> _regions{};
     std::unordered_set<uint32_t> _patched{}; // addresses of such instructions
     std::vector<uint8_t> _code_pages{};      // by guest physical page

@@ -35,7 +35,8 @@ VirtioBalloon* VirtioBalloon::open(Vm& vm) {
 
 void VirtioBalloon::reset() {
     VirtioWorkers::reset();
-    _config = {};
+    __atomic_store_n(&_config.pages, uint32_t{0}, __ATOMIC_RELAXED);
+    __atomic_store_n(&_config.actual, uint32_t{0}, __ATOMIC_RELAXED);
 }
 
 void VirtioBalloon::config_write(uint32_t at, uint32_t size, uint32_t v) {
@@ -44,18 +45,33 @@ void VirtioBalloon::config_write(uint32_t at, uint32_t size, uint32_t v) {
 
 size_t VirtioBalloon::request(uint32_t queue, Chain& chain) {
     if (queue == kInflate) inflate(chain);
-    if (queue == kReport) chain.each(true, 0, chain.writable(), [&](uint8_t* p, size_t n) { return _vm.give_back(_ring, p, n), true; });
+    if (queue == kReport) {
+        uint8_t* const base = _vm.ram_at(0, _vm.ram_size());
+        const size_t ram_size = static_cast<size_t>(_vm.ram_size());
+        if (base) {
+            const uintptr_t bp = reinterpret_cast<uintptr_t>(base);
+            chain.each(true, 0, chain.writable(), [&](uint8_t* p, size_t n) {
+                const uintptr_t pp = reinterpret_cast<uintptr_t>(p);
+                if (pp >= bp && pp - bp <= ram_size && n > 0 && n <= ram_size - (pp - bp) && (pp - bp) % kFrame == 0 && n % kFrame == 0)
+                    _vm.give_back(_ring, p, n);
+                return true;
+            });
+        }
+    }
     return 0; // pages that leave the balloon come with their next use
 }
 
 void VirtioBalloon::inflate(const Chain& chain) {
+    constexpr size_t kMaxFrames = 1024;
+    const size_t count = chain.readable() / sizeof(uint32_t);
+    if (!count || count > kMaxFrames) return;
     _frames.clear();
-    if (!_frames.resize(chain.readable() / sizeof(uint32_t))) return;
+    if (!_frames.resize(count)) return;
     chain.read(0, _frames.data(), _frames.size() * sizeof(uint32_t));
     usr::sort(_frames, [](uint32_t a, uint32_t b) { return a < b; });
     for (size_t i = 0, n; i < _frames.size(); i += n) {
         for (n = 1; i + n < _frames.size() && _frames[i + n] == _frames[i] + n;) ++n;
-        if (uint8_t* p = _vm.at(static_cast<uint64_t>(_frames[i]) * kFrame, n * kFrame)) _vm.give_back(_ring, p, n * kFrame);
+        if (uint8_t* p = _vm.ram_at(static_cast<uint64_t>(_frames[i]) * kFrame, n * kFrame)) _vm.give_back(_ring, p, n * kFrame);
     }
 }
 
@@ -69,11 +85,12 @@ void VirtioBalloon::watch() {
         const uint64_t low = total / 16u, enough = total / 8u, most = _vm.ram_size() / kFrame / 4u * 3u;
         pause = free < total / 4u ? kSecond / 16u : kSecond;
         const uint64_t has = __atomic_load_n(&_config.actual, __ATOMIC_RELAXED);
-        uint64_t target = _config.pages;
+        const uint32_t cur = __atomic_load_n(&_config.pages, __ATOMIC_RELAXED);
+        uint64_t target = cur;
         if (free < low) target = has + (enough - free);
         else if (free > enough) target -= target < free - enough ? target : free - enough;
         if (target > most) target = most;
-        if (target == _config.pages) continue;
+        if (target == cur) continue;
         __atomic_store_n(&_config.pages, static_cast<uint32_t>(target), __ATOMIC_RELAXED);
         config_changed();
     }

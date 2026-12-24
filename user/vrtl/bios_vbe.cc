@@ -18,7 +18,7 @@ using namespace hw;
 constexpr uint32_t kOem = kRomVideo + 0x10, kWindowCode = kRomVideo + 0x20, kProtected = kRomVideo + 0x30, kModeList = kRomVideo + 0x60;
 
 void Bios::install_video() {
-    for (uint32_t c = 0; c < 256; ++c) memcpy(_vm.at(linear(kRom, kRomFont14 + c * 14u), 14), g_font16 + c * 16u + kFont14Skip, 14);
+    for (uint32_t c = 0; c < 256; ++c) _vm.copy_to(linear(kRom, kRomFont14 + c * 14u), g_font16 + c * 16u + kFont14Skip, 14);
     const uint8_t functions[16] = {0xFF, 0xE0, 0x0F, 0, 0, 0, 0, 7, 8, 2, 0xFF, 0x0E}; // modes, lines, 8 fonts of which 2 at once; the last byte is kRomNothing
     _vm.put(linear(kRom, kRomVideo), functions);
     _vm.put(linear(kRom, kOem), "vrtl VBE");
@@ -113,17 +113,19 @@ bool Bios::vbe_pitch() {
     const uint32_t cx = static_cast<uint16_t>(_g->rcx);
     if (bl > 3 || (_layout != Layout::kLinear && _layout != Layout::kPlanes)) return false;
     const bool planes = _layout == Layout::kPlanes;
+    if ((!planes && !vbe.mode()) || !_height) return false;
     const uint32_t memory = planes ? vga.plane_bytes() : vbe.bytes(), most = planes ? 510 : std::min(memory / _height, 0xFFF8u) & ~7u;
     auto pixels = [&](uint32_t bytes) { return planes ? bytes * 8u : bytes / vbe.mode()->bytes(); };
     uint32_t pitch = planes ? vga.crtc(kVgaCrtcOffset) * 2u : vbe.pitch();
     if (bl == 0 || bl == 2) {
         const uint32_t bytes = bl == 2 ? cx : planes ? (cx + 7u) / 8u : cx * vbe.mode()->bytes();
         pitch = planes ? (bytes + 1u) & ~1u : (bytes + 3u) & ~3u;
-        if (planes ? pitch < _width / 8u || pitch > most : !vbe.set_pitch(pitch)) return false;
+        if (!pitch || (planes ? pitch < _width / 8u || pitch > most : !vbe.set_pitch(pitch))) return false;
         if (planes) vga.set_crtc(kVgaCrtcOffset, static_cast<uint8_t>(pitch / 2u));
     } else if (bl == 3) {
         pitch = most;
     }
+    if (!pitch) return false;
     set16(_g->rbx, pitch), set16(_g->rcx, pixels(pitch)), set16(_g->rdx, std::min(memory / pitch, 0xFFFFu));
     return true;
 }
@@ -135,7 +137,9 @@ bool Bios::vbe_start() {
     const uint32_t x = static_cast<uint16_t>(_g->rcx), y = static_cast<uint16_t>(_g->rdx);
     if ((bl & 0x7Fu) > 1 || (_layout != Layout::kLinear && _layout != Layout::kPlanes)) return false;
     const bool planes = _layout == Layout::kPlanes;
+    if (!planes && !vbe.mode()) return false;
     const uint32_t pitch = planes ? vga.crtc(kVgaCrtcOffset) * 2u : vbe.pitch(), start = planes ? vga.start() : vbe.start();
+    if (!pitch) return false;
     if (bl == 1) {
         set16(_g->rbx, 0), set16(_g->rdx, start / pitch);
         return set16(_g->rcx, planes ? start % pitch * 8u : start % pitch / vbe.mode()->bytes()), true;
@@ -148,8 +152,18 @@ bool Bios::vbe_start() {
 
 // Programs pace themselves by this.
 void Bios::wait_retrace() {
-    const uint64_t now = now_ns(), until = _machine->vga().retrace(now);
-    poll(nullptr, 0, static_cast<int>((until - now) / 1'000'000u));
+    constexpr uint64_t kMaxWaitNs = 20'000'000, kSliceNs = 2'000'000;
+    uint64_t now = now_ns(), until = _machine->vga().retrace(now);
+    if (until <= now) return;
+    if (until - now > kMaxWaitNs) until = now + kMaxWaitNs;
+    while (now < until && !_machine->stopped()) {
+        uint64_t due = kNever;
+        if (_machine->tick(now, due)) break; // let pending IRQs run promptly
+        const uint64_t target = std::min(until, std::min(due, now + kSliceNs));
+        if (target <= now + 500'000u) break;
+        poll(nullptr, 0, static_cast<int>((target - now) / 1'000'000u));
+        now = now_ns();
+    }
 }
 
 // Entries of blue, green, red and an unused byte

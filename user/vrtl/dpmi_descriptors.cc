@@ -18,6 +18,16 @@ uint64_t* Dpmi::descriptor(uint32_t selector) {
     return (selector & 4u) && i < _used.size() && _used[i] ? &_table[i] : nullptr;
 }
 
+bool Dpmi::protected_selector(uint32_t selector) const {
+    const uint32_t i = (selector & 0xFFFFu) >> 3;
+    if (i == (kHostSelector >> 3)) return true;
+    if (i < _used.size() && _used[i] >= 2) return true;
+    if (_locked && i == (_locked >> 3)) return true;
+    for (const Callback& c : _callbacks)
+        if (c.stack && i == (c.stack >> 3)) return true;
+    return false;
+}
+
 void Dpmi::update(uint32_t selector) {
     const uint32_t i = (selector & 0xFFFFu) >> 3;
     _vm.set_ldt(i, 1, &_table[i]);
@@ -100,6 +110,7 @@ uint16_t Dpmi::descriptors(abi::VmRegs& g) {
     }
     uint64_t* d = descriptor(bx);
     if (!d || bx >> 3 == kHostSelector >> 3) return kBadSelector;
+    if (function != 0x06 && protected_selector(bx)) return kBadSelector;
     const uint32_t buffer = address(g.es.selector, reach(g.rdi));
     switch (function) {
     case 0x01:

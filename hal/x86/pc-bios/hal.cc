@@ -185,9 +185,12 @@ struct alignas(64) Cpu {
     alignas(16) uint8_t df_stack[8192];
     alignas(16) uint8_t stack[16384]; // secondary boot stack, then trap stack
     uint32_t vmxon_pa; // region for VMX operation, from its first use on
+    bool vmx_active;
+    uint64_t loaded_vmcs_pa;
+    volatile uint64_t vmcs_clear_req;
     uint32_t vm86_host_esp;
     uint32_t vm86_host_cr3;
-    uint32_t vm86_vector; // host interrupt that ended a VM86 run, handled when the system call is over
+    uint32_t vm86_pending[8]; // bitmask of host IRQ vectors EOI'd during VM86 runs, awaiting kernel callbacks
     alignas(16) uint8_t vm86_stack[4096];
 };
 hal::PerCpu<Cpu> g_cpu;
@@ -209,6 +212,7 @@ hal::x86::IoApic g_ioapic{};
 uint32_t g_bsp_cr4_bits = 0x00000010u;
 bool g_has_fxsr = false;
 uint64_t g_xsave_mask = 0;
+bool g_has_xsaveopt = false;
 alignas(64) uint8_t g_zero_fpu[sizeof(hal::TaskContext::fpu)]{};
 bool g_zero_fpu_ready = false;
 
@@ -600,7 +604,11 @@ void init_paging_pse() {
             if (!try_xcr0(want)) want = 0;
         }
         g_xsave_mask = want;
-        if (!g_xsave_mask) {
+        if (g_xsave_mask) {
+            uint32_t a1 = 0xDu, b1 = 0, c1 = 1u, d1 = 0;
+            asm volatile("cpuid" : "+a"(a1), "=b"(b1), "+c"(c1), "=d"(d1));
+            g_has_xsaveopt = (a1 & 1u) != 0;
+        } else {
             cr4_bits &= ~(1u << 18);
             g_bsp_cr4_bits = cr4_bits;
             asm volatile("mov %%cr4, %%eax\n and $0xFFFBFFFF, %%eax\n mov %%eax, %%cr4\n" ::: "eax", "memory");
@@ -1106,7 +1114,11 @@ void task_grant_io(hal::TaskContext* /*ctx*/) {
 
 void fpu_save(uint8_t* area) {
     if (g_xsave_mask) {
-        asm volatile("xsave %0" : "=m"(*area) : "a"(static_cast<uint32_t>(g_xsave_mask)), "d"(static_cast<uint32_t>(g_xsave_mask >> 32)) : "memory");
+        if (g_has_xsaveopt) {
+            asm volatile("xsaveopt %0" : "=m"(*area) : "a"(static_cast<uint32_t>(g_xsave_mask)), "d"(static_cast<uint32_t>(g_xsave_mask >> 32)) : "memory");
+        } else {
+            asm volatile("xsave %0" : "=m"(*area) : "a"(static_cast<uint32_t>(g_xsave_mask)), "d"(static_cast<uint32_t>(g_xsave_mask >> 32)) : "memory");
+        }
     } else if (g_has_fxsr) {
         asm volatile("fxsave %0" : "=m"(*area) :: "memory");
     } else {
@@ -1347,7 +1359,20 @@ bool idle_state(uint32_t idx, hal::IdleState* out) { return g_idle.get(idx, out)
 void idle_enter(uint32_t idx, const volatile uint32_t* wake) { g_idle.enter(idx, wake); }
 bool idle_state_add(const hal::IdleStateSpec& spec) { return g_idle.add_firmware(spec); }
 
+void leave_vmx_this_cpu() {
+    Cpu& me = this_cpu();
+    if (!me.vmx_active) return;
+    if (me.loaded_vmcs_pa != 0) {
+        (void)hal::x86::IntelVmx::vmclear(me.loaded_vmcs_pa);
+        me.loaded_vmcs_pa = 0;
+    }
+    hal::x86::IntelVmx::leave_cpu();
+    me.vmx_active = false;
+}
+
 [[noreturn]] void shutdown() {
+    asm volatile("cli");
+    leave_vmx_this_cpu();
     crumbs_clear();
     if (g_acpi.pm1a_cnt != 0) {
         const uint16_t typa = g_acpi.s5_valid ? g_acpi.s5_typa : 5u;
@@ -1364,6 +1389,7 @@ bool idle_state_add(const hal::IdleStateSpec& spec) { return g_idle.add_firmware
 
 [[noreturn]] void reboot() {
     asm volatile("cli");
+    leave_vmx_this_cpu();
     crumbs_clear();
     if (g_acpi.reset_supported && g_acpi.reset_addr != 0) {
         if (g_acpi.reset_space == 1u && g_acpi.reset_addr < 0x10000ULL) {
@@ -1683,6 +1709,7 @@ Vm86Vm* vm86_create_op() {
         auto* pd = reinterpret_cast<uint32_t*>(phys_ptr(pd_pa));
         for (size_t j = 0; j < 768; ++j) pd[j] = 0;
         for (size_t j = 768; j < 1024; ++j) pd[j] = g_kern_pd[j];
+        pd[kVdsoPdeIdx] = 0;
 
         Vm86Vm& vm = g_vm86_vms[i];
         vm = Vm86Vm{};
@@ -1772,6 +1799,64 @@ bool vm86_reflect(Vm86Vm& vm, uint32_t vector) {
     return vm86_monitor(vm, [vector](auto& m) { return m.interrupt(vector); });
 }
 
+// Acknowledges (and masks, if level/ISA) a host IRQ vector immediately upon VM86 exit so EOIs are never dropped.
+void ack_host_irq(Cpu& me, uint32_t vector) {
+    if (vector == 0xF0u || vector == 0xF1u) {
+        g_lapic.eoi();
+        return;
+    }
+    if (vector == 0x20u) {
+        if (g_ioapic.active()) g_lapic.eoi();
+        else outb(kPic1Cmd, kPicEoi);
+        return;
+    }
+    const bool isa = vector >= hal::x86::kIsaFirstVector && vector < hal::x86::kMsiFirstVector;
+    if (const uint32_t irq = isa ? vector - hal::x86::kIsaFirstVector : me.id == 0 ? g_ioapic.irq_at(vector) : 0u) {
+        if (g_ioapic.active()) {
+            g_ioapic.mask(irq);
+            g_lapic.eoi();
+        } else if (irq < 16u) {
+            if (irq < 8) {
+                outb(kPic1Data, static_cast<uint8_t>(inb(kPic1Data) | (1u << irq)));
+            } else {
+                outb(kPic2Data, static_cast<uint8_t>(inb(kPic2Data) | (1u << (irq - 8))));
+                outb(kPic2Cmd, kPicEoi);
+            }
+            outb(kPic1Cmd, kPicEoi);
+        }
+        return;
+    }
+    if (hal::x86::is_msi_vector(vector)) {
+        g_lapic.eoi();
+    }
+}
+
+void dispatch_deferred_irq(Cpu& me, uint32_t vector) {
+    if (vector == 0xF0u) {
+        if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(me.id);
+        return;
+    }
+    if (vector == 0xF1u) {
+        g_clock.check(me.clock_checked);
+        if (g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        return;
+    }
+    if (vector == 0x20u) {
+        if (ref_active()) g_clock.check(me.clock_checked);
+        if (!(g_hpet.active && g_lapic_timer.active()) && g_callbacks && g_callbacks->on_timer_tick) g_callbacks->on_timer_tick();
+        return;
+    }
+    const bool isa = vector >= hal::x86::kIsaFirstVector && vector < hal::x86::kMsiFirstVector;
+    if (const uint32_t irq = isa ? vector - hal::x86::kIsaFirstVector : me.id == 0 ? g_ioapic.irq_at(vector) : 0u) {
+        if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
+        return;
+    }
+    if (hal::x86::is_msi_vector(vector)) {
+        const hal::IrqId irq = hal::x86::msi_irq(me.id, vector);
+        if (g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
+    }
+}
+
 // Runs the guest up to an exit for the caller, with interrupts of the host open.
 bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
     Cpu& me = this_cpu();
@@ -1823,8 +1908,9 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
             out->vendor_info1 = kVecSyscall << 3 | 2u;
             return true;
         }
-        if (f->vector >= 0x20u || f->vector == hal::x86::kVecNmi || f->vector == hal::x86::kVecMachineCheck) {
-            me.vm86_vector = f->vector;
+        if (f->vector >= 0x20u && f->vector < 0x100u) {
+            ack_host_irq(me, f->vector);
+            me.vm86_pending[f->vector >> 5] |= 1u << (f->vector & 31u);
             out->reason = abi::kVmExitIntr;
             return true;
         }
@@ -1894,28 +1980,65 @@ bool vm86_run_op(Vm86Vm& vm, abi::VmRun* run) {
 hal::x86::IntelVmx g_vmx;
 using hal::x86::IntelVmx;
 
-// VMX operation around a call only: outside of it the CPU may leave paging (kexec) and take INIT.
-struct VmxSession {
-    bool on;
-    VmxSession() {
-        uint32_t& region = this_cpu().vmxon_pa;
-        if (region == 0) region = static_cast<uint32_t>(g_callbacks->alloc_pt_page());
-        on = g_vmx.init_cpu(region);
+void vmx_poll_cpu() {
+    Cpu& me = this_cpu();
+    const uint64_t req = __atomic_load_n(&me.vmcs_clear_req, __ATOMIC_ACQUIRE);
+    if (req == 0) return;
+    if (me.vmx_active) {
+        if (req == ~0ULL) {
+            if (me.loaded_vmcs_pa != 0) {
+                (void)IntelVmx::vmclear(me.loaded_vmcs_pa);
+                me.loaded_vmcs_pa = 0;
+            }
+        } else {
+            (void)IntelVmx::vmclear(req);
+            if (me.loaded_vmcs_pa == req) me.loaded_vmcs_pa = 0;
+        }
     }
-    ~VmxSession() {
-        if (on) hal::x86::IntelVmx::leave_cpu();
+    __atomic_store_n(&me.vmcs_clear_req, 0ULL, __ATOMIC_RELEASE);
+}
+
+void vmx_remote_clear(uint32_t target_cpu, uint64_t vmcs_pa) {
+    if (!g_cpu.has(target_cpu) || vmcs_pa == 0) return;
+    Cpu& dst = g_cpu[target_cpu];
+    uint64_t expected = 0;
+    while (!__atomic_compare_exchange_n(&dst.vmcs_clear_req, &expected, vmcs_pa, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+        expected = 0;
+        vmx_poll_cpu();
+        asm volatile("pause");
     }
-};
+    ipi_send(target_cpu);
+    uint32_t spins = 0;
+    while (__atomic_load_n(&dst.vmcs_clear_req, __ATOMIC_ACQUIRE) != 0) {
+        vmx_poll_cpu();
+        asm volatile("pause");
+        if (++spins == 100000u) {
+            spins = 0;
+            ipi_send(target_cpu);
+        }
+    }
+}
 
 bool vmx_available() {
     static bool known = false;
     if (known) return g_vmx.available;
     known = true;
-    uint32_t& region = this_cpu().vmxon_pa;
-    region = static_cast<uint32_t>(g_callbacks->alloc_pt_page());
-    g_vmx.init(region, g_callbacks->alloc_pt_page, g_callbacks->free_pt_page, kPhysMapBase);
-    if (g_vmx.available) hal::x86::IntelVmx::leave_cpu();
+    Cpu& me = this_cpu();
+    if (me.vmxon_pa == 0) me.vmxon_pa = static_cast<uint32_t>(g_callbacks->alloc_pt_page());
+    g_vmx.clear_remote_vmcs = vmx_remote_clear;
+    g_vmx.init(me.vmxon_pa, g_callbacks->alloc_pt_page, g_callbacks->free_pt_page, kPhysMapBase);
+    me.vmx_active = g_vmx.available;
     return g_vmx.available;
+}
+
+bool ensure_vmx_cpu() {
+    if (!vmx_available()) return false;
+    Cpu& me = this_cpu();
+    if (me.vmx_active) return true;
+    if (me.vmxon_pa == 0) me.vmxon_pa = static_cast<uint32_t>(g_callbacks->alloc_pt_page());
+    if (!me.vmxon_pa) return false;
+    me.vmx_active = g_vmx.init_cpu(me.vmxon_pa);
+    return me.vmx_active;
 }
 
 bool vm_query_op(abi::VmCaps* out) {
@@ -1943,7 +2066,10 @@ hal::Vm* vm_create_op(uint32_t flags) {
 
 void vm_destroy_op(hal::Vm& vm) {
     if (Vm86Vm* vm86 = vm86_of(vm)) vm86_destroy_op(*vm86);
-    else g_vmx.destroy_vm(static_cast<IntelVmx::Vm&>(vm));
+    else {
+        Cpu& me = this_cpu();
+        g_vmx.destroy_vm(static_cast<IntelVmx::Vm&>(vm), me.vmx_active ? me.id : ~0u, me.loaded_vmcs_pa);
+    }
 }
 
 bool vm_map_op(hal::Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, bool writable) {
@@ -1961,38 +2087,40 @@ bool vm_set_descriptor_op(hal::Vm& vm, uint32_t index, uint64_t d) {
 
 hal::Vcpu* vcpu_create_op(hal::Vm& vm) {
     if (Vm86Vm* vm86 = vm86_of(vm)) return vm86->has_vcpu ? nullptr : (vm86->has_vcpu = true, vm86);
-    const VmxSession session;
-    IntelVmx::Vcpu* v = session.on ? g_vmx.create_vcpu(static_cast<IntelVmx::Vm&>(vm)) : nullptr;
+    if (!ensure_vmx_cpu()) return nullptr;
+    Cpu& me = this_cpu();
+    IntelVmx::Vcpu* v = g_vmx.create_vcpu(static_cast<IntelVmx::Vm&>(vm), me.id, me.loaded_vmcs_pa);
     if (!v) return nullptr;
-    ctx_store(this_cpu().ctx);
+    ctx_store(me.ctx);
     fpu_restore(nullptr);
     fpu_save(g_vmx.at<uint8_t>(v->fpu_pa));
-    ctx_load(this_cpu().ctx);
+    ctx_load(me.ctx);
     return v;
 }
 
 bool vcpu_get_regs_op(hal::Vcpu& v, abi::VmRegs* out) {
     if (const Vm86Vm* vm86 = vm86_of(v)) return vm86_get_regs_op(*vm86, out);
-    const VmxSession session;
-    return session.on && g_vmx.get_regs(static_cast<IntelVmx::Vcpu&>(v), out);
+    if (!ensure_vmx_cpu()) return false;
+    Cpu& me = this_cpu();
+    return g_vmx.get_regs(static_cast<IntelVmx::Vcpu&>(v), me.id, me.loaded_vmcs_pa, out);
 }
 
 bool vcpu_set_regs_op(hal::Vcpu& v, const abi::VmRegs& in) {
     if (Vm86Vm* vm86 = vm86_of(v)) return vm86_set_regs_op(*vm86, in);
-    const VmxSession session;
-    return session.on && g_vmx.set_regs(static_cast<IntelVmx::Vcpu&>(v), in);
+    if (!ensure_vmx_cpu()) return false;
+    Cpu& me = this_cpu();
+    return g_vmx.set_regs(static_cast<IntelVmx::Vcpu&>(v), me.id, me.loaded_vmcs_pa, in);
 }
 
 bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     if (Vm86Vm* vm86 = vm86_of(v)) return vm86_run_op(*vm86, run);
+    if (!ensure_vmx_cpu()) return false;
     Cpu& me = this_cpu();
-    const VmxSession session;
-    if (!session.on) return false;
     auto& vcpu = static_cast<IntelVmx::Vcpu&>(v);
     auto* fpu = g_vmx.at<uint8_t>(vcpu.fpu_pa);
     ctx_store(me.ctx);
     fpu_restore(fpu);
-    const bool ok = g_vmx.run(vcpu, me.id, run);
+    const bool ok = g_vmx.run(vcpu, me.id, me.loaded_vmcs_pa, 0, run);
     fpu_save(fpu);
     ctx_load(me.ctx);
     return ok;
@@ -2000,6 +2128,14 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
 
 extern "C" void hal_trap_handler(TrapFrame* frame) {
     Cpu& me = this_cpu();
+    if (frame->vector == hal::x86::kVecNmi || frame->vector == hal::x86::kVecMachineCheck) {
+        if (me.vm86_host_esp != 0u) {
+            me.vm86_host_esp = 0u;
+            asm volatile("mov %0, %%cr3" : : "r"(me.vm86_host_cr3) : "memory");
+        }
+        report_kernel_fault(*frame, me.id);
+        halt();
+    }
     if (((frame->eflags & kEflagsVm) || (frame->cs & 3u) == 3u) && me.vm86_host_esp != 0u) {
         const uint32_t host_esp = me.vm86_host_esp;
         const uint32_t host_cr3 = me.vm86_host_cr3;
@@ -2014,6 +2150,7 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 
     if (frame->vector == 0xF0) {
         g_lapic.eoi();
+        vmx_poll_cpu();
         if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(me.id);
         if (from_user && me.task) *frame = *me.task;
         return;
@@ -2077,10 +2214,16 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
             caller->eax = static_cast<uint32_t>(-1);
         }
         if (from_user && me.task) *frame = *me.task;
-        if (const uint32_t vector = me.vm86_vector; vector != 0) {
-            me.vm86_vector = 0;
-            frame->vector = vector;
-            hal_trap_handler(frame);
+        for (uint32_t w = 0; w < 8u; ++w) {
+            uint32_t bits = me.vm86_pending[w];
+            if (bits == 0) continue;
+            me.vm86_pending[w] = 0;
+            while (bits != 0) {
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(bits));
+                bits &= bits - 1u;
+                dispatch_deferred_irq(me, w * 32u + bit);
+            }
+            if (from_user && me.task) *frame = *me.task;
         }
         return;
     }
@@ -2260,6 +2403,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .halt = halt,
         .shutdown = shutdown,
         .reboot = reboot,
+        .reboot_poll = vmx_poll_cpu,
         .aspace_query_page = aspace_query_page,
         .rtc_unix_secs = []() -> uint64_t {
             return hal::mc146818_unix_secs([](uint8_t reg) -> uint8_t { outb(kCmosIndex, reg); return inb(kCmosData); });

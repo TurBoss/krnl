@@ -17,7 +17,12 @@ namespace vrtl {
 
 namespace {
 
-constexpr uint32_t kPermissions = 07777;
+constexpr uint32_t kFilePermissions = 0777, kDirPermissions = 01777;
+#ifdef O_NOFOLLOW
+constexpr int kNoFollow = O_NOFOLLOW;
+#else
+constexpr int kNoFollow = 0;
+#endif
 
 bool is_name(std::string_view name) { return !name.empty() && name != "." && name != ".." && name.find('/') == name.npos && name.find('\0') == name.npos; }
 
@@ -37,19 +42,25 @@ bool ShareSpec::parse(const char* text) {
     return !directory.empty();
 }
 
-Share::Share(const ShareSpec& spec) : _directory(spec.directory), _read_only(spec.read_only) {
+Share::Share(const ShareSpec& spec, int root_fd) : _directory(spec.directory), _root_fd(root_fd), _read_only(spec.read_only) {
     while (!_directory.empty() && _directory.back() == '/') _directory.pop_back(); // paths go on with one
-    _nodes.emplace(kRoot, Node{0, {}, 1, S_IFDIR, false, {}});
+    _nodes.emplace(kRoot, Node{0, {}, 1, 0, S_IFDIR, false, {}});
+}
+
+Share::~Share() {
+    if (_root_fd >= 0) close(_root_fd);
 }
 
 Share* Share::open(const ShareSpec& spec) {
+    const int root_fd = ::open(spec.directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     struct stat st{};
-    int error = result(stat(spec.directory.c_str(), &st));
+    int error = root_fd < 0 ? errno : result(fstat(root_fd, &st));
     if (!error && !S_ISDIR(st.st_mode)) error = ENOTDIR;
     if (!error) {
         umask(0); // the guest has one of its own
-        return new Share(spec);
+        return new Share(spec, root_fd);
     }
+    if (root_fd >= 0) close(root_fd);
     fprintf(stderr, "vrtl: cannot share %s: %s\n", spec.directory.c_str(), strerror(error));
     return nullptr;
 }
@@ -88,6 +99,43 @@ int Share::path_in(Id directory, std::string_view name, std::string& path) {
     return 0;
 }
 
+int Share::verify_no_symlinks(const std::string& path, bool check_leaf) const {
+    const size_t base = _directory.size();
+    if (path.size() <= base + 1u) return 0;
+    for (size_t pos = base; pos < path.size();) {
+        const size_t next = path.find('/', pos + 1u);
+        const bool is_leaf = next == path.npos;
+        if (is_leaf && !check_leaf) break;
+        const std::string sub = is_leaf ? path : path.substr(0, next);
+        struct stat st{};
+        if (lstat(sub.c_str(), &st) != 0) return errno;
+        if (S_ISLNK(st.st_mode)) return is_leaf ? EOPNOTSUPP : ENOTDIR;
+        if (!is_leaf && !S_ISDIR(st.st_mode)) return ENOTDIR;
+        if (is_leaf) break;
+        pos = next;
+    }
+    return 0;
+}
+
+int Share::open_regular(const std::string& path, int flags, const struct stat* expected, mode_t create_mode) const {
+    if (path.size() <= _directory.size() + 1u) return EISDIR;
+    const char* const rel = path.c_str() + _directory.size() + 1u;
+    const int oflags = flags | O_CLOEXEC | kNoFollow;
+    const int fd = (oflags & O_CREAT) ? openat(_root_fd, rel, oflags, create_mode) : openat(_root_fd, rel, oflags);
+    if (fd < 0) return -errno;
+    struct stat fst{};
+    if (fstat(fd, &fst) != 0) {
+        const int err = errno;
+        close(fd);
+        return -err;
+    }
+    if (!S_ISREG(fst.st_mode) || (expected && (fst.st_ino != expected->st_ino || fst.st_dev != expected->st_dev))) {
+        close(fd);
+        return -ENOENT;
+    }
+    return fd;
+}
+
 // The node of an existing file, which may be known already
 int Share::enter(Id directory, std::string_view name, const std::string& path, Id& id, struct stat& st) {
     if (lstat(path.c_str(), &st) != 0) return errno;
@@ -98,16 +146,17 @@ int Share::enter(Id directory, std::string_view name, const std::string& path, I
     if (const auto known = _names.find(k); known != _names.end()) {
         Node& n = _nodes.find(known->second)->second;
         if (n.kind == (st.st_mode & S_IFMT)) {
-            ++n.refs;
+            ++n.lookup_refs;
             id = known->second;
             return 0;
         }
         n.gone = true; // the host has replaced it
         _names.erase(k);
     }
-    ++parent->second.refs;
+    if (_nodes.size() >= kMaxNodes) return ENOMEM;
+    ++parent->second.child_refs;
     id = _next++;
-    _nodes.emplace(id, Node{directory, std::string(name), 1, st.st_mode & S_IFMT, false, {}});
+    _nodes.emplace(id, Node{directory, std::string(name), 1, 0, st.st_mode & S_IFMT, false, {}});
     _names.emplace(k, id);
     return 0;
 }
@@ -116,21 +165,29 @@ bool Share::keep(Id id) {
     Guard guard(_mutex);
     const auto it = _nodes.find(id);
     if (it == _nodes.end()) return false;
-    ++it->second.refs;
+    ++it->second.lookup_refs;
     return true;
 }
 
 void Share::forget(Id id, uint64_t times) {
     Guard guard(_mutex);
+    if (id == kRoot) return;
+    auto it = _nodes.find(id);
+    if (it == _nodes.end()) return;
+    Node& first = it->second;
+    first.lookup_refs -= times < first.lookup_refs ? times : first.lookup_refs;
     while (id != kRoot) {
-        const auto it = _nodes.find(id);
+        it = _nodes.find(id);
         if (it == _nodes.end()) return;
         Node& n = it->second;
-        n.refs -= times < n.refs ? times : n.refs;
-        if (n.refs) return;
+        if (n.lookup_refs || n.child_refs) return;
         if (!n.gone) _names.erase(key(n.parent, n.name));
-        id = n.parent, times = 1;
+        const Id parent = n.parent;
         _nodes.erase(it);
+        id = parent;
+        if (id != kRoot) {
+            if (const auto pit = _nodes.find(id); pit != _nodes.end() && pit->second.child_refs) --pit->second.child_refs;
+        }
     }
 }
 
@@ -143,13 +200,28 @@ void Share::detach(Id directory, std::string_view name) {
     _names.erase(it);
 }
 
-int Share::look(Id id, const std::string& path, struct stat& st) { return result(id == kRoot ? stat(path.c_str(), &st) : lstat(path.c_str(), &st)); }
+int Share::look(Id id, const std::string& path, struct stat& st) const {
+    return result(id == kRoot ? fstat(_root_fd, &st) : lstat(path.c_str(), &st));
+}
 
 int Share::lookup(Id directory, std::string_view name, Id& id, struct stat& st) {
     std::string path;
     Paths paths(*this, false);
-    const int error = path_in(directory, name, path);
-    return error ? error : enter(directory, name, path, id, st);
+    if (const int error = path_in(directory, name, path)) return error;
+    if (const int error = verify_no_symlinks(path, false)) return error;
+    return enter(directory, name, path, id, st);
+}
+
+int Share::stat_entry(Id directory, ShareEntry& entry) {
+    std::string path;
+    struct stat st{};
+    Paths paths(*this, false);
+    if (const int error = path_in(directory, entry.name, path)) return error;
+    if (const int error = verify_no_symlinks(path, false)) return error;
+    if (lstat(path.c_str(), &st) != 0) return errno;
+    entry.inode = st.st_ino;
+    entry.mode = st.st_mode;
+    return 0;
 }
 
 int Share::locate(Id id, Id& directory, std::string& name) {
@@ -166,7 +238,11 @@ int Share::attributes(Id id, struct stat& st) {
     std::string path;
     Paths paths(*this, false);
     const int error = path_of(id, path);
-    if (error != ENOENT) return error ? error : look(id, path, st);
+    if (error != ENOENT) {
+        if (error) return error;
+        if (const int sym_err = verify_no_symlinks(path, false)) return sym_err;
+        return look(id, path, st);
+    }
     std::vector<std::weak_ptr<ShareFile>> files;
     {
         Guard guard(_mutex);
@@ -182,26 +258,35 @@ int Share::change(Id id, const Change& c, const ShareFile* file) {
     uint32_t kind = 0;
     struct stat st{};
     if (_read_only) return EROFS;
-    const bool resized = c.what & kSize && file && file->fd >= 0; // it may have no name any more
+    const uint32_t what = c.what & ~(kUid | kGid); // never chown host files from guest
+    const bool resized = (what & kSize) && file && file->fd >= 0; // it may have no name any more
     if (resized && ftruncate(file->fd, static_cast<off_t>(c.size)) != 0) return errno;
-    if (c.what == (resized ? kSize : 0u)) return 0;
+    const bool chmodded = (what & kMode) && file && file->fd >= 0;
+    if (chmodded && fchmod(file->fd, c.mode & kFilePermissions) != 0 && errno != ENOSYS) return errno;
+    const uint32_t remaining = what & ~((resized ? kSize : 0u) | (chmodded ? kMode : 0u));
+    if (!remaining) return 0;
     Paths paths(*this, false);
     if (const int error = path_of(id, path, &kind)) return error;
+    if (const int error = verify_no_symlinks(path, id != kRoot)) return error;
     if (const int error = look(id, path, st)) return error;
     if ((st.st_mode & S_IFMT) != kind) return ENOENT;
     if (kind == S_IFLNK) return EOPNOTSUPP; // the host would follow it
-    if (c.what & kSize && !resized) {
-        if (kind != S_IFREG) return kind == S_IFDIR ? EISDIR : EINVAL;
-        const int fd = ::open(path.c_str(), O_WRONLY | O_CLOEXEC);
-        const int error = fd < 0 ? errno : result(ftruncate(fd, static_cast<off_t>(c.size)));
-        if (fd >= 0) close(fd);
+    if ((remaining & kSize) && kind != S_IFREG) return kind == S_IFDIR ? EISDIR : EINVAL;
+    if (kind == S_IFREG && (remaining & (kSize | kMode))) {
+        const int fd = open_regular(path, (remaining & kSize) ? O_WRONLY : O_RDONLY, &st);
+        if (fd < 0) return -fd;
+        int error = 0;
+        if ((remaining & kSize) && ftruncate(fd, static_cast<off_t>(c.size)) != 0) error = errno;
+        if (!error && (remaining & kMode) && fchmod(fd, c.mode & kFilePermissions) != 0 && errno != ENOSYS) error = errno;
+        close(fd);
         if (error) return error;
+    } else if (remaining & kMode) {
+        const uint32_t mask = kind == S_IFDIR ? kDirPermissions : kFilePermissions;
+        if (chmod(path.c_str(), c.mode & mask) != 0 && errno != ENOSYS) return errno;
     }
-    if (c.what & (kUid | kGid) && chown(path.c_str(), c.what & kUid ? c.uid : st.st_uid, c.what & kGid ? c.gid : st.st_gid) != 0) return errno;
-    if (c.what & kMode && chmod(path.c_str(), c.mode & kPermissions) != 0) return errno;
-    if (c.what & (kAtime | kMtime)) {
-        const timeval times[2] = {{static_cast<time_t>(c.what & kAtime ? c.atime : static_cast<uint64_t>(st.st_atime)), 0},
-                                  {static_cast<time_t>(c.what & kMtime ? c.mtime : static_cast<uint64_t>(st.st_mtime)), 0}};
+    if (remaining & (kAtime | kMtime)) {
+        const timeval times[2] = {{static_cast<time_t>(remaining & kAtime ? c.atime : static_cast<uint64_t>(st.st_atime)), 0},
+                                  {static_cast<time_t>(remaining & kMtime ? c.mtime : static_cast<uint64_t>(st.st_mtime)), 0}};
         if (utimes(path.c_str(), times) != 0) return errno;
     }
     return 0;
@@ -225,43 +310,44 @@ int Share::open(Id id, int flags, ShareFilePtr& file) {
     if (_read_only && ((flags & O_ACCMODE) != O_RDONLY || flags & O_TRUNC)) return EROFS;
     Paths paths(*this, false);
     if (const int error = path_of(id, path)) return error;
+    if (const int error = verify_no_symlinks(path, false)) return error;
     if (const int error = look(id, path, st)) return error;
     file = std::make_shared<ShareFile>();
     if (S_ISDIR(st.st_mode)) return (flags & O_ACCMODE) == O_RDONLY ? list(id, path, file->entries) : EISDIR;
     if (!S_ISREG(st.st_mode)) return S_ISLNK(st.st_mode) ? ENOENT : EOPNOTSUPP;
-    file->fd = ::open(path.c_str(), (flags & (O_ACCMODE | O_TRUNC)) | O_CLOEXEC);
-    if (file->fd < 0) return errno;
+    const int fd = open_regular(path, flags & (O_ACCMODE | O_TRUNC), &st);
+    if (fd < 0) return -fd;
+    file->fd = fd;
     opened(id, file);
     return 0;
 }
 
-int Share::own(const std::string& path, uint32_t mode, Owner owner) {
-    if (chown(path.c_str(), owner.uid, owner.gid) != 0 && errno != ENOSYS) return errno; // not every file system has owners
-    return chmod(path.c_str(), mode & kPermissions) != 0 && errno != ENOSYS ? errno : 0;
-}
-
-int Share::create(Id directory, std::string_view name, int flags, uint32_t mode, Owner owner, Id& id, struct stat& st, ShareFilePtr& file) {
+int Share::create(Id directory, std::string_view name, int flags, uint32_t mode, Owner /*owner*/, Id& id, struct stat& st, ShareFilePtr& file) {
     std::string path;
     if (_read_only) return EROFS;
     Paths paths(*this, true);
     if (const int error = path_in(directory, name, path)) return error;
+    if (const int error = verify_no_symlinks(path, false)) return error;
     const bool exists = lstat(path.c_str(), &st) == 0;
     if (exists && (flags & O_EXCL || !S_ISREG(st.st_mode))) return EEXIST;
-    file = std::make_shared<ShareFile>(::open(path.c_str(), (flags & (O_ACCMODE | O_TRUNC)) | O_CLOEXEC | (exists ? 0 : O_CREAT | O_EXCL), 0600));
-    if (file->fd < 0) return errno;
-    int error = exists ? 0 : own(path, mode, owner);
+    const int fd = open_regular(path, (flags & (O_ACCMODE | O_TRUNC)) | (exists ? 0 : O_CREAT | O_EXCL), exists ? &st : nullptr, 0600);
+    if (fd < 0) return -fd;
+    file = std::make_shared<ShareFile>(fd);
+    int error = 0;
+    if (!exists && fchmod(file->fd, mode & kFilePermissions) != 0 && errno != ENOSYS) error = errno;
     if (!error) error = enter(directory, name, path, id, st);
     if (!error) opened(id, file);
     return error;
 }
 
-int Share::make_directory(Id directory, std::string_view name, uint32_t mode, Owner owner, Id& id, struct stat& st) {
+int Share::make_directory(Id directory, std::string_view name, uint32_t mode, Owner /*owner*/, Id& id, struct stat& st) {
     std::string path;
     if (_read_only) return EROFS;
     Paths paths(*this, true);
     if (const int error = path_in(directory, name, path)) return error;
-    if (mkdir(path.c_str(), mode & 0777u) != 0) return errno;
-    if (const int error = own(path, mode, owner)) return error;
+    if (const int error = verify_no_symlinks(path, false)) return error;
+    if (mkdir(path.c_str(), mode & kFilePermissions) != 0) return errno;
+    if ((mode & kDirPermissions) != (mode & kFilePermissions) && chmod(path.c_str(), mode & kDirPermissions) != 0 && errno != ENOSYS) return errno;
     return enter(directory, name, path, id, st);
 }
 
@@ -270,6 +356,7 @@ int Share::make_link(Id directory, std::string_view name, const std::string& tar
     if (_read_only) return EROFS;
     Paths paths(*this, true);
     if (const int error = path_in(directory, name, path)) return error;
+    if (const int error = verify_no_symlinks(path, false)) return error;
     if (symlink(target.c_str(), path.c_str()) != 0) return errno;
     return enter(directory, name, path, id, st);
 }
@@ -278,6 +365,7 @@ int Share::read_link(Id id, std::string& target) {
     std::string path;
     Paths paths(*this, false);
     if (const int error = path_of(id, path)) return error;
+    if (const int error = verify_no_symlinks(path, false)) return error;
     target.resize(abi::kPathMax);
     const ssize_t n = readlink(path.c_str(), target.data(), target.size());
     if (n < 0) return errno;
@@ -290,6 +378,7 @@ int Share::remove(Id directory, std::string_view name, bool is_directory) {
     if (_read_only) return EROFS;
     Paths paths(*this, true);
     if (const int error = path_in(directory, name, path)) return error;
+    if (const int error = verify_no_symlinks(path, false)) return error;
     if ((is_directory ? rmdir(path.c_str()) : unlink(path.c_str())) != 0) return errno;
     detach(directory, name);
     return 0;
@@ -302,6 +391,8 @@ int Share::rename(Id from, std::string_view name, Id to, std::string_view new_na
     Paths paths(*this, true);
     if (const int error = path_in(from, name, old_path)) return error;
     if (const int error = path_in(to, new_name, new_path)) return error;
+    if (const int error = verify_no_symlinks(old_path, false)) return error;
+    if (const int error = verify_no_symlinks(new_path, false)) return error;
     if (old_path == new_path) return 0;
     if (new_path.size() > old_path.size() && new_path[old_path.size()] == '/' && new_path.compare(0, old_path.size(), old_path) == 0) return EINVAL;
     if (!replace && lstat(new_path.c_str(), &st) == 0) return EEXIST;
@@ -320,12 +411,15 @@ int Share::rename(Id from, std::string_view name, Id to, std::string_view new_na
             n.gone = true;
             return 0;
         }
-        ++parent->second.refs;
-        left = from;
+        ++parent->second.child_refs;
+        left = n.parent;
+        if (left != kRoot) {
+            if (const auto old_p = _nodes.find(left); old_p != _nodes.end() && old_p->second.child_refs) --old_p->second.child_refs;
+        }
         n.parent = to, n.name = std::string(new_name);
         _names.emplace(key(to, new_name), id);
     }
-    forget(left);
+    if (left != kRoot) forget(left, 0);
     return 0;
 }
 
@@ -337,9 +431,11 @@ int Share::list(Id id, const std::string& path, std::vector<ShareEntry>& entries
     entries.push_back({".", st.st_ino, st.st_mode});
     if (id != kRoot) (void)stat((path + "/..").c_str(), &st);
     entries.push_back({"..", st.st_ino, S_IFDIR});
-    const std::string prefix = path == "/" ? path : path + "/";
-    while (const dirent* e = readdir(d))
-        if (is_name(e->d_name) && lstat((prefix + e->d_name).c_str(), &st) == 0) entries.push_back({e->d_name, st.st_ino, st.st_mode});
+    while (const dirent* e = readdir(d)) {
+        if (!is_name(e->d_name)) continue;
+        const uint32_t mode = e->d_type == DT_DIR ? S_IFDIR : e->d_type == DT_REG ? S_IFREG : 0u;
+        entries.push_back({e->d_name, 0, mode});
+    }
     closedir(d);
     return 0;
 }

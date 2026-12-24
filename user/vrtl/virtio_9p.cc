@@ -81,12 +81,18 @@ bool Virtio9p::find(uint32_t number, Fid& fid) {
 }
 
 int Virtio9p::set(uint32_t number, const Fid& fid) {
+    int error = EBADF;
     {
         Guard guard(_mutex);
-        if (_fids.emplace(number, fid).second) return 0;
+        if (_fids.find(number) != _fids.end()) error = EBADF;
+        else if (_fids.size() >= kMaxFids) error = EMFILE;
+        else {
+            _fids.emplace(number, fid);
+            return 0;
+        }
     }
     _share->forget(fid.id);
-    return EBADF;
+    return error;
 }
 
 int Virtio9p::clunk(uint32_t number) {
@@ -114,6 +120,7 @@ void Virtio9p::clear() {
 void Virtio9p::reset() {
     VirtioWorkers::reset();
     clear();
+    __atomic_store_n(&_message, kMaxMessage, __ATOMIC_RELAXED);
 }
 
 size_t Virtio9p::request(uint32_t, Chain& chain) {
@@ -189,9 +196,10 @@ int Virtio9p::read_directory(const Fid& fid, uint64_t from, uint32_t bytes, Writ
     const size_t start = out.bytes.size();
     out.put(uint32_t{0});
     for (uint64_t i = from; i < entries.size(); ++i) {
-        const ShareEntry& e = entries[i];
+        ShareEntry e = entries[i];
         constexpr size_t kFixed = kP9QidBytes + 8 + 1 + 2;
         if (out.bytes.size() - start - 4u + kFixed + e.name.size() > bytes) break;
+        if (!e.inode && e.name != "." && e.name != "..") (void)_share->stat_entry(fid.id, e);
         out.qid(e.mode, 0, e.inode);
         out.put(i + 1u);
         out.put(e.type());
@@ -212,8 +220,9 @@ int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
         clear();
         constexpr uint32_t kMinMessage = 4096;
         if (!in.ok() || size < kMinMessage) return EINVAL;
-        _message = size < kMaxMessage ? size : kMaxMessage;
-        out.put(_message);
+        const uint32_t m = size < kMaxMessage ? size : kMaxMessage;
+        __atomic_store_n(&_message, m, __ATOMIC_RELAXED);
+        out.put(m);
         out.text(known ? "9P2000.L" : "unknown");
         return 0;
     }
@@ -301,7 +310,8 @@ int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
         const uint64_t at = in.get<uint64_t>();
         uint32_t n = in.get<uint32_t>();
         if (!in.ok() || !fid.file || chain.writable() < kP9ReadHeader) return EINVAL;
-        const size_t room = (chain.writable() < _message ? chain.writable() : _message) - kP9ReadHeader;
+        const uint32_t msg = __atomic_load_n(&_message, __ATOMIC_RELAXED);
+        const size_t room = (chain.writable() < msg ? chain.writable() : msg) - kP9ReadHeader;
         if (n > room) n = static_cast<uint32_t>(room);
         if (type == kP9Treaddir) return read_directory(fid, at, n, out);
         const int64_t got = fid.file->transfer(chain, true, kP9ReadHeader, n, at);
@@ -313,7 +323,7 @@ int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
     case kP9Twrite: {
         const uint64_t at = in.get<uint64_t>();
         const uint32_t n = in.get<uint32_t>();
-        if (!in.ok() || !fid.file || n > chain.readable() - kP9WriteHeader) return EINVAL;
+        if (!in.ok() || !fid.file || chain.readable() < kP9WriteHeader || n > chain.readable() - kP9WriteHeader) return EINVAL;
         const int64_t put = fid.file->transfer(chain, false, kP9WriteHeader, n, at);
         if (put < 0) return static_cast<int>(-put);
         out.put(static_cast<uint32_t>(put));

@@ -42,19 +42,21 @@ bool Vbe::open(Vm& vm) {
 }
 
 bool Vbe::set_pitch(uint32_t bytes) {
-    if (bytes < _mode->width * _mode->bytes() || uint64_t{bytes} * _mode->height > this->bytes()) return false;
+    if (!_mode || bytes < _mode->width * _mode->bytes() || uint64_t{bytes} * _mode->height > this->bytes()) return false;
     _pitch = bytes;
+    ++_dirty_gen;
     if (!set_start(_start)) _start = 0;
     return true;
 }
 
 bool Vbe::set_start(uint32_t offset) {
-    if (uint64_t{offset} + uint64_t{_pitch} * (_mode->height - 1u) + _mode->width * _mode->bytes() > bytes()) return false;
+    if (!_mode || uint64_t{offset} + uint64_t{_pitch} * (_mode->height - 1u) + _mode->width * _mode->bytes() > bytes()) return false;
     _start = offset;
+    ++_dirty_gen;
     return true;
 }
 
-uint8_t* Vbe::pixel_at(uint32_t x, uint32_t y) const { return x < _mode->width && y < _mode->height ? at(_start + y * _pitch + x * _mode->bytes(), _mode->bytes()) : nullptr; }
+uint8_t* Vbe::pixel_at(uint32_t x, uint32_t y) const { return _mode && x < _mode->width && y < _mode->height ? at(_start + y * _pitch + x * _mode->bytes(), _mode->bytes()) : nullptr; }
 
 uint32_t Vbe::pixel(uint32_t x, uint32_t y) const {
     uint32_t v = 0;
@@ -63,10 +65,11 @@ uint32_t Vbe::pixel(uint32_t x, uint32_t y) const {
 }
 
 void Vbe::set_pixel(uint32_t x, uint32_t y, uint32_t v) {
-    if (uint8_t* p = pixel_at(x, y)) memcpy(p, &v, _mode->bytes());
+    if (uint8_t* p = pixel_at(x, y)) memcpy(p, &v, _mode->bytes()), ++_dirty_gen;
 }
 
 void Vbe::render(const uint32_t (&colors)[256], Picture& p) const {
+    if (!_mode || !_memory.host) return;
     const uint32_t w = p.width = _mode->width;
     p.height = _mode->height;
     p.sx = p.sy = w <= 512 ? 2 : 1;

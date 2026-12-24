@@ -40,7 +40,10 @@ bool VirtioVsock::receive(Chain& chain) {
     while (_sockets.has_output() && q.pop(_vm, chain)) {
         const size_t n = _sockets.output(chain);
         if (n) q.push(_vm, chain, n), any = true;
-        else q.unpop(1);
+        else {
+            q.unpop(1);
+            break;
+        }
     }
     if (any) interrupt(kReceive);
     return q.ask(_vm, true) && _sockets.has_output();

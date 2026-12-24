@@ -491,7 +491,6 @@ Region* Interpreter::region(Cached& c) {
 bool Interpreter::run_region(Region& r, uint32_t& instructions) {
     const uint64_t rip = _g.rip;
     r.code(&_state);
-    _state.settle();
     _state.region = nullptr;
     const uint32_t looped = static_cast<uint32_t>(Jit::kBudget - _state.budget);
     instructions = looped + r.blocks[0].count;
@@ -503,7 +502,14 @@ bool Interpreter::run(uint64_t until, bool masked) {
     // The CPU would not tell of a POPF in ring 3 that lets interrupts in again.
     const bool ring3 = (_g.cr0 & kCr0Pe) && (_g.ss.attrib >> 5 & 3u) == 3 && ports_allowed();
     _insns.resize(kInsns);
-    flush();
+    const uint32_t map_gen = _machine.vm().map_generation();
+    const bool user = (_g.ss.attrib >> 5 & 3u) == 3;
+    if (_pages.empty() || _g.cr0 != _tlb_cr0 || _g.cr3 != _tlb_cr3 || _g.cr4 != _tlb_cr4 || _g.efer != _tlb_efer || map_gen != _tlb_map_gen || ((_g.cr0 & kCr0Pg) && user != _tlb_user)) {
+        _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4, _tlb_efer = _g.efer, _tlb_user = user;
+        flush();
+    } else {
+        _jit.invalidate_code();
+    }
     _mode = (_g.efer & kEferLma) && (_g.cs.attrib & kSegLong) ? 8 : _g.cs.attrib & kSegDefault32 ? 4 : 2;
     _stack = _mode == 8 ? 8 : _g.ss.attrib & kSegDefault32 ? 4 : 2;
     _last = false, _ok = true;
@@ -522,6 +528,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
             any |= run_region(*r, n);
             alone = _state.retry;
         } else {
+            if (_state.flags) _state.settle();
             if (!attempt(c->insn)) break;
             any = true;
         }
@@ -533,6 +540,7 @@ bool Interpreter::run(uint64_t until, bool masked) {
             clock = 0;
         }
     }
+    if (_state.flags) _state.settle();
     return any && _cpu.set_regs(_g);
 }
 

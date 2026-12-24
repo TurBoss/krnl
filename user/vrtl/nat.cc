@@ -36,29 +36,39 @@ uint32_t find_dns() {
 
 } // namespace
 
-Nat::Nat(Link& link, const uint8_t* guest_mac) : _link(link) { memcpy(_guest_mac, guest_mac, sizeof(_guest_mac)); }
+Nat::Nat(Link& link, const uint8_t* guest_mac, bool allow_loopback) : _link(link), _allow_loopback(allow_loopback) {
+    memcpy(_guest_mac, guest_mac, sizeof(_guest_mac));
+}
 
 Nat::~Nat() {
     reset();
+    _udp_published.clear();
     for (Udp* u : _udp) close(u->fd), delete u;
 }
 
 void Nat::reset() {
     size_t kept = 0;
+    _udp_map.clear();
     for (Udp* u : _udp) {
         if (u->published) _udp[kept++] = u;
         else close(u->fd), delete u;
     }
     _udp.resize(kept);
+    _tcp_map.clear();
     for (Tcp* c : _tcp) c->close_socket(), delete c;
     _tcp.clear(), _fragments.clear();
+    _polled_fds = 0;
 }
 
 uint32_t Nat::host_address(uint32_t ip) {
-    if (ip == kRouter) return kLoopback;
-    if (ip != kDns) return ip;
-    if (!_host_dns) _host_dns = find_dns();
-    return _host_dns;
+    if (ip == kDns) {
+        if (!_host_dns) _host_dns = find_dns();
+        return _host_dns;
+    }
+    if (ip == kRouter) return _allow_loopback ? kLoopback : 0;
+    if ((ip >> 24) == 0 || (ip >> 16) == (169u << 8 | 254u)) return 0;
+    if ((ip >> 24) == 127 && !_allow_loopback) return 0;
+    return ip;
 }
 
 // --- Frames ---
@@ -172,6 +182,7 @@ void Nat::remove_dead() {
             _tcp[kept++] = _tcp[i];
             continue;
         }
+        unindex_tcp(_tcp[i]);
         _tcp[i]->close_socket();
         delete _tcp[i];
     }
@@ -192,9 +203,11 @@ void Nat::flush() {
 }
 
 void Nat::add_fds(usr::Vec<pollfd>& fds) {
+    const size_t start = fds.size();
     for (const Udp* u : _udp) fds.push({u->fd, POLLIN, 0});
     for (const Tcp* c : _tcp)
         if (c->events()) fds.push({c->fd, c->events(), 0});
+    _polled_fds = fds.size() - start;
 }
 
 uint64_t Nat::deadline() const {
@@ -205,12 +218,18 @@ uint64_t Nat::deadline() const {
 }
 
 void Nat::service(const pollfd*& fds, uint64_t now) {
+    const pollfd* const end = fds + _polled_fds;
+    service(fds, end, now);
+    fds = end;
+}
+
+void Nat::service(const pollfd* fds, const pollfd* end, uint64_t now) {
     _now = now;
     _buffer.resize(0x10000);
     size_t kept = 0;
     for (size_t i = 0; i < _udp.size(); ++i) {
         Udp* u = _udp[i];
-        const bool ready = fds++->revents != 0;
+        const bool ready = fds < end && fds->fd == u->fd && (fds++->revents != 0);
         for (bool more = ready; more && _link.room();) {
             sockaddr_in from{};
             socklen_t size = sizeof(from);
@@ -221,12 +240,17 @@ void Nat::service(const pollfd*& fds, uint64_t now) {
             send_udp(u->alias ? u->alias : u->published ? seen_from_guest(ip) : ip, be16_to_cpu(from.sin_port), u->port, _buffer.data(), static_cast<size_t>(n));
             u->used = now;
         }
-        if (!u->published && now - u->used > kUdpIdle) close(u->fd), delete u;
-        else _udp[kept++] = u;
+        if (!u->published && now - u->used > kUdpIdle) {
+            if (const auto it = _udp_map.find(udp_key(u->port, u->alias)); it != _udp_map.end() && it->second == u) _udp_map.erase(it);
+            close(u->fd), delete u;
+        } else {
+            _udp[kept++] = u;
+        }
     }
     _udp.resize(kept);
     for (Tcp* c : _tcp) {
-        const short events = c->events(), ready = events ? fds++->revents : static_cast<short>(0);
+        const short events = c->events();
+        const short ready = events && fds < end && fds->fd == c->fd ? fds++->revents : static_cast<short>(0);
         if (c->state == Tcp::kConnecting && ready) {
             int error = 0;
             socklen_t size = sizeof(error);

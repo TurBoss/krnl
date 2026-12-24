@@ -23,23 +23,28 @@ struct GuestPaging {
 struct ShadowTables {
     enum class Fill { kDone, kGuestFault, kMmio, kNoMemory };
     static constexpr uint32_t kPresent = 1u << 0, kWrite = 1u << 1, kUser = 1u << 2, kAccessed = 1u << 5, kDirty = 1u << 6, kLarge = 1u << 7, kGlobal = 1u << 8;
-    static constexpr uint32_t kHasLocal = 1u << 9, kHasLarge = 1u << 10; // in a directory entry: its table has parts of such pages
+    static constexpr uint32_t kHasLocal = 1u << 9, kHasLarge = 1u << 10, kHasGlobal = 1u << 11; // PDE software bits
+    static constexpr uint32_t kShadowGlobal = 1u << 9; // PTE software bit: guest global page
     static constexpr uint32_t kFrame = 0xFFFFF000u;
 
     uint64_t root = 0; // page directory
 
     // Handles the fault of an access (kWrite, kUser) to va. For kGuestFault error is the code to deliver, for kMmio gpa the address.
-    template <class Memory> Fill fill(Memory& m, const GuestPaging& g, uint32_t va, uint32_t access, uint32_t& error, uint64_t& gpa) {
+    template <class Memory> Fill fill(Memory& m, const GuestPaging& g, uint32_t va, uint32_t access, uint32_t& error, uint64_t& gpa, bool& mmio_write) {
         Page page{va, kWrite | kUser | kDirty | kGlobal, false};
+        mmio_write = (access & kWrite) != 0;
         if (g.cr0 & hw::kCr0Pg) {
-            const Fill walked = walk(m, g, va, access, page, error);
+            const Fill walked = walk(m, g, va, access, page, error, mmio_write);
             gpa = page.gpa;
             if (walked != Fill::kDone) return walked;
         }
         gpa = page.gpa;
         const uint64_t hpa = m.translate(gpa);
         const bool writable = hpa != 0 && m.writable(gpa);
-        if (hpa == 0 || ((access & kWrite) && !writable)) return Fill::kMmio;
+        if (hpa == 0 || ((access & kWrite) && !writable)) {
+            mmio_write = (access & kWrite) != 0;
+            return Fill::kMmio;
+        }
 
         uint32_t& pde = m.template at<uint32_t>(root)[va >> 22];
         if (!(pde & kPresent)) {
@@ -48,18 +53,34 @@ struct ShadowTables {
             memset(m.template at<void>(table), 0, 4096u);
             pde = static_cast<uint32_t>(table) | kPresent | kWrite | kUser | kAccessed;
         }
-        pde |= (page.rights & kGlobal ? 0u : kHasLocal) | (page.large ? kHasLarge : 0u);
+        const bool is_global = (page.rights & kGlobal) != 0;
+        pde |= (is_global ? kHasGlobal : kHasLocal) | (page.large ? kHasLarge : 0u);
         // A clean page stays read-only, so that its first write comes here and sets the guest's dirty bit.
         const uint32_t rights = (page.rights & kUser) | (writable && (page.rights & kDirty) ? page.rights & kWrite : 0u);
-        m.template at<uint32_t>(pde & kFrame)[va >> 12 & 1023u] = (static_cast<uint32_t>(hpa) & kFrame) | rights | kPresent | kAccessed | kDirty;
+        m.template at<uint32_t>(pde & kFrame)[va >> 12 & 1023u] = (static_cast<uint32_t>(hpa) & kFrame) | rights | kPresent | kAccessed | kDirty | (is_global ? kShadowGlobal : 0u);
         return Fill::kDone;
     }
 
     template <class Memory> void flush(Memory& m, bool global) {
         if (root == 0) return;
         auto* directory = m.template at<uint32_t>(root);
-        for (uint32_t i = 0; i < 1024u; ++i)
-            if ((directory[i] & kPresent) && (global || (directory[i] & kHasLocal))) drop(m, directory[i]);
+        for (uint32_t i = 0; i < 1024u; ++i) {
+            if (!(directory[i] & kPresent)) continue;
+            if (global || !(directory[i] & kHasGlobal)) {
+                if (global || (directory[i] & kHasLocal)) drop(m, directory[i]);
+                continue;
+            }
+            if (!(directory[i] & kHasLocal)) continue;
+            auto* pt = m.template at<uint32_t>(directory[i] & kFrame);
+            bool any_global = false;
+            for (uint32_t j = 0; j < 1024u; ++j) {
+                if (!(pt[j] & kPresent)) continue;
+                if (pt[j] & kShadowGlobal) any_global = true;
+                else pt[j] = 0;
+            }
+            if (!any_global) drop(m, directory[i]);
+            else directory[i] &= ~kHasLocal;
+        }
     }
 
     template <class Memory> void invalidate(Memory& m, uint32_t va) {
@@ -82,7 +103,7 @@ private:
     }
 
     // Walks the guest's tables of 32-bit or PAE paging as the CPU does, with their accessed and dirty bits.
-    template <class Memory> static Fill walk(Memory& m, const GuestPaging& g, uint32_t va, uint32_t access, Page& page, uint32_t& error) {
+    template <class Memory> static Fill walk(Memory& m, const GuestPaging& g, uint32_t va, uint32_t access, Page& page, uint32_t& error, bool& mmio_write) {
         const bool pae = (g.cr4 & hw::kCr4Pae) != 0;
         const uint32_t index_mask = pae ? 511u : 1023u;
         constexpr uint64_t kPaeFrame = 0x000FFFFFFFFFF000ull;
@@ -92,17 +113,25 @@ private:
         if (pae) {
             page.gpa = (g.cr3 & 0xFFFFFFE0u) + (va >> 30) * 8u;
             const uint64_t at = m.translate(page.gpa);
-            if (at == 0) return Fill::kMmio;
+            if (at == 0) {
+                mmio_write = false;
+                return Fill::kMmio;
+            }
             entry = *m.template at<uint64_t>(at);
             if (!(entry & kPresent)) return Fill::kGuestFault;
             table = entry & kPaeFrame;
         }
         uint32_t* used[2]{}; // the low words, with all flags
+        uint64_t used_gpa[2]{};
         for (uint32_t level = 0;; ++level, shift = 12u) {
             page.gpa = table + (va >> shift & index_mask) * (pae ? 8u : 4u);
             const uint64_t at = m.translate(page.gpa);
-            if (at == 0) return Fill::kMmio;
+            if (at == 0) {
+                mmio_write = false;
+                return Fill::kMmio;
+            }
             used[level] = m.template at<uint32_t>(at);
+            used_gpa[level] = page.gpa;
             entry = pae ? *m.template at<uint64_t>(at) : *used[level];
             if (!(entry & kPresent)) return Fill::kGuestFault;
             rights &= static_cast<uint32_t>(entry);
@@ -117,11 +146,19 @@ private:
             return Fill::kGuestFault;
         }
         if ((access & kWrite) && !(rights & kWrite)) rights = kWrite; // until user code faults on it
-        for (uint32_t* word : used) {
+        for (uint32_t level = 0; level < 2u; ++level) {
+            uint32_t* word = used[level];
             if (!word) continue;
-            const bool leaf = page.large || word == used[1];
+            const bool leaf = page.large || level == 1u;
             const uint32_t flags = kAccessed | (leaf && (access & kWrite) ? kDirty : 0u);
-            if ((*word & flags) != flags) *word |= flags;
+            if ((*word & flags) != flags) {
+                if (!m.writable(used_gpa[level])) {
+                    page.gpa = used_gpa[level];
+                    mmio_write = true;
+                    return Fill::kMmio;
+                }
+                *word |= flags;
+            }
         }
         const uint32_t low = static_cast<uint32_t>(entry) | (access & kWrite ? kDirty : 0u);
         page.rights = rights | (low & kDirty) | (g.cr4 & hw::kCr4Pge ? low & kGlobal : 0u);

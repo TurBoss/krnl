@@ -13,6 +13,7 @@ struct NestedBits {
     uint64_t table, leaf; // of entries for tables and pages
     uint64_t large;       // marks a 2 MiB page; 0 if the CPU has none
     uint64_t address;
+    uint64_t large_leaf = 0; // optional override for 2 MiB leaf (e.g. NX huge pages)
 };
 
 // Maps contiguous pages of the host at gpa, or with hpa 0 none, in 2 MiB pages where it can. CPUs may be walking the
@@ -20,7 +21,12 @@ struct NestedBits {
 // there before. Memory: T* at<T>(uint64_t hpa), uint64_t alloc_page() (0 = none)
 template <class Memory>
 bool map_nested(Memory& m, uint64_t root, const NestedBits& bits, uint64_t gpa, uint64_t hpa, size_t pages, bool& stale) {
-    constexpr uint64_t kPage = 4096, kEntries = 512, kLarge = kPage * kEntries;
+    constexpr uint64_t kPage = 4096, kEntries = 512, kLarge = kPage * kEntries, kMaxGpa = 1ULL << 48;
+    if (pages == 0) return true;
+    if ((gpa & (kPage - 1u)) != 0 || (hpa & (kPage - 1u)) != 0) return false;
+    if ((gpa >> 48) != 0 || pages > (kMaxGpa - gpa) / kPage) return false;
+    if (hpa != 0 && pages > (~uint64_t{0} - hpa) / kPage) return false;
+    const uint64_t large_bits = bits.large_leaf ? bits.large_leaf : (bits.leaf | bits.large);
     auto set = [&stale](uint64_t& entry, uint64_t v) {
         stale |= entry != 0 && entry != v;
         if constexpr (sizeof(uintptr_t) == 8) {
@@ -39,7 +45,7 @@ bool map_nested(Memory& m, uint64_t root, const NestedBits& bits, uint64_t gpa, 
         for (; shift > 12; shift -= 9) {
             if (shift == 21 && pages >= kEntries && ((gpa | hpa) & (kLarge - 1u)) == 0 && (*entry == 0 || (*entry & bits.large))) {
                 if (hpa == 0 || bits.large) {
-                    set(*entry, hpa ? hpa | bits.leaf | bits.large : 0);
+                    set(*entry, hpa ? hpa | large_bits : 0);
                     step = kEntries;
                     break;
                 }
@@ -51,7 +57,16 @@ bool map_nested(Memory& m, uint64_t root, const NestedBits& bits, uint64_t gpa, 
             }
             if (*entry == 0 || (shift == 21 && (*entry & bits.large))) {
                 const uint64_t table = m.alloc_page(), old = *entry;
-                if (table == 0) return false;
+                if (table == 0) {
+                    if (hpa == 0 && old != 0) {
+                        // Unmap must never fail on OOM: zap the 2 MiB PDE and let lazy faults refill surviving pages.
+                        set(*entry, 0);
+                        step = kEntries - (gpa >> 12 & (kEntries - 1u));
+                        if (step > pages) step = pages;
+                        break;
+                    }
+                    return false;
+                }
                 for (uint64_t i = 0; i < kEntries; ++i) m.template at<uint64_t>(table)[i] = old ? (old & ~bits.large) + i * kPage : 0;
                 set(*entry, table | bits.table);
             }

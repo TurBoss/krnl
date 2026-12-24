@@ -7,8 +7,8 @@
 #include "sound_out.h"
 #include "virtio.h"
 
+#include <deque>
 #include <memory>
-#include <vector>
 
 namespace vrtl {
 
@@ -25,11 +25,12 @@ private:
         std::unique_ptr<Chain> chain;
         size_t copied = 0;   // of its samples
         uint64_t end = 0;    // position of the stream behind them, once all are copied
+        bool done = false;
     };
     struct Stream {
         abi::PcmParams params{};
         usr::PcmStream out{};
-        std::vector<Buffer> buffers{};
+        std::deque<Buffer> buffers{};
         uint64_t written = 0;
         bool started = false;
     };
@@ -44,7 +45,7 @@ private:
     void give(uint32_t queue, const Chain& chain, size_t written);
     uint32_t request(const Chain& chain, Chain& answer, size_t& written);
     uint32_t set_params(const hw::VirtioSoundPcmParams& p, Stream& s);
-    void queue_samples(std::unique_ptr<Chain> chain);
+    void queue_samples(std::unique_ptr<Chain> chain, uint32_t limit);
     void play(Stream& s);
     void finish(const Buffer& b, uint32_t status, uint32_t latency);
     void release(Stream& s);

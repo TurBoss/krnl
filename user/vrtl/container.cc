@@ -73,8 +73,19 @@ struct Container {
 private:
     bool parse_option(const char* option, const char* value);
     void add_volume(const std::string& directory, const std::string& path, bool read_only);
-    void read_bundle(const usr::Json& json);
+    bool read_bundle(const usr::Json& json);
 };
+
+bool has_dotdot(std::string_view p) {
+    if (p.find('\0') != p.npos) return true;
+    for (size_t i = 0; i < p.size();) {
+        const size_t slash = p.find('/', i);
+        const size_t end = slash == p.npos ? p.size() : slash;
+        if (p.substr(i, end - i) == "..") return true;
+        i = slash == p.npos ? p.size() : slash + 1u;
+    }
+    return false;
+}
 
 std::string text(const usr::Json::Node* v) {
     std::string s;
@@ -101,8 +112,10 @@ bool Container::parse_option(const char* option, const char* value) {
         const bool read_only = v.size() > kReadOnly.size() && v.substr(v.size() - kReadOnly.size()) == kReadOnly;
         if (read_only) v = v.substr(0, v.size() - kReadOnly.size());
         const size_t colon = v.rfind(':');
-        if (colon == v.npos || colon == 0 || colon + 1 >= v.size() || v[colon + 1] != '/') return false;
-        add_volume(std::string(v.substr(0, colon)), std::string(v.substr(colon + 1)), read_only);
+        if (colon == v.npos || colon == 0 || colon + 1 >= v.size()) return false;
+        const std::string_view dest = v.substr(colon + 1);
+        if (dest[0] != '/' || has_dotdot(dest)) return false;
+        add_volume(std::string(v.substr(0, colon)), std::string(dest), read_only);
         return true;
     }
     if (!strcmp(option, "env")) return program.variables.push_back(value), strchr(value, '=') != nullptr;
@@ -129,7 +142,7 @@ bool Container::parse(int argc, char** argv) {
 }
 
 // The options and the command line have precedence over the bundle.
-void Container::read_bundle(const usr::Json& json) {
+bool Container::read_bundle(const usr::Json& json) {
     const usr::Json::Node *config = json.root(), *process = json.get(config, "process"), *user = json.get(process, "user"), *files = json.get(config, "root");
     auto is_true = [](const usr::Json::Node* v) { return v && v->type == usr::Json::Type::kBool && v->text[0] == 't'; };
     if (program.arguments.empty())
@@ -149,17 +162,24 @@ void Container::read_bundle(const usr::Json& json) {
     if (const std::string name = text(json.get(config, "hostname")); !name.empty() && program.host_name == Program().host_name) program.host_name = name;
     if (is_true(json.get(files, "readonly"))) program.flags |= AGENT_READ_ONLY;
     const std::string path = text(json.get(files, "path"));
-    root = path.empty() ? image + "/rootfs" : path[0] == '/' ? path : image + "/" + path;
-    for (const auto* v = json.first(json.get(config, "mounts")); v; v = json.next(v)) {
-        const auto* options = json.get(v, "options");
-        constexpr char kReadOnly[] = "ro", kBind[] = "bind", kTree[] = "rbind";
-        auto has = [&](const auto& option) { return json.lists(options, option, option + sizeof(option) - 1u); };
-        const std::string source = text(json.get(v, "source"));
-        struct stat st{};
-        if ((!usr::Json::is(json.get(v, "type"), "bind") && !has(kBind) && !has(kTree)) || stat(source.c_str(), &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) add_volume(source, text(json.get(v, "destination")), has(kReadOnly));
-        else fprintf(stderr, "vrtl: %s is no directory and not mounted\n", source.c_str());
+    if (has_dotdot(path)) {
+        fprintf(stderr, "vrtl: invalid root path in %s/config.json\n", image.c_str());
+        return false;
     }
+    root = path.empty() ? image + "/rootfs" : (path[0] == '/' ? path : image + "/" + path);
+    // Allow read-only bind mounts from config.json (no '..' traversal); writable host mounts require explicit CLI -v.
+    for (const auto* m = json.first(json.get(config, "mounts")); m; m = json.next(m)) {
+        const std::string type = text(json.get(m, "type")), src = text(json.get(m, "source")), dst = text(json.get(m, "destination"));
+        bool bind = type == "bind", ro = false;
+        for (const auto* o = json.first(json.get(m, "options")); o; o = json.next(o)) {
+            const std::string opt = text(o);
+            bind |= opt == "bind" || opt == "rbind";
+            ro |= opt == "ro";
+        }
+        if (!bind || !ro || src.empty() || has_dotdot(src) || dst.empty() || dst[0] != '/' || has_dotdot(dst)) continue;
+        add_volume(src, dst, true);
+    }
+    return true;
 }
 
 bool Container::read_image() {
@@ -174,7 +194,7 @@ bool Container::read_image() {
     for (size_t n; f && (n = fread(part, 1, sizeof(part), f)) > 0;) all.append(part, n);
     if (f) fclose(f);
     usr::Json json;
-    if (json.parse(all.data(), all.size()) && json.root()->type == usr::Json::Type::kObject) return read_bundle(json), true;
+    if (json.parse(all.data(), all.size()) && json.root()->type == usr::Json::Type::kObject) return read_bundle(json);
     fprintf(stderr, "vrtl: %s/config.json is not understood\n", image.c_str());
     return false;
 }

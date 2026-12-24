@@ -59,22 +59,41 @@ void Dma::io(uint16_t port, bool in, uint8_t& v) {
 }
 
 uint32_t Dma::move(uint32_t channel, uint8_t* bytes, uint32_t units, uint8_t direction) {
+    if (channel >= kDmaChannels) return 0;
     Channel& ch = _channels[channel];
     const uint32_t unit = channel < kDmaPerController ? 1 : 2;
     const uint32_t page = _pages[kDmaPage[channel] - kDmaPages] & (unit == 2 ? 0xFEu : 0xFFu);
     uint32_t done = 0;
     while (done < units && !ch.masked && (ch.mode & (kDmaModeRead | kDmaModeWrite)) == direction) {
-        uint8_t* const memory = _vm.at((page << 16) + ch.address * unit, unit);
-        if (direction == kDmaModeRead) {
-            if (memory) __builtin_memcpy(bytes, memory, unit);
-            else __builtin_memset(bytes, 0xFF, unit);
-            bytes += unit;
-        } else if (memory) {
-            __builtin_memset(memory, *bytes, unit);
+        const bool down = (ch.mode & kDmaModeDown) != 0;
+        const uint32_t until_end = uint32_t{ch.count} + 1u;
+        uint32_t chunk = units - done;
+        if (chunk > until_end) chunk = until_end;
+        if (down) {
+            chunk = 1u;
+        } else {
+            const uint32_t until_wrap = 0x10000u - ch.address;
+            if (chunk > until_wrap) chunk = until_wrap;
         }
-        ch.address = static_cast<uint16_t>(ch.mode & kDmaModeDown ? ch.address - 1 : ch.address + 1);
-        ++done;
-        if (ch.count-- != 0) continue;
+        const uint64_t gpa = (uint64_t{page} << 16) + uint64_t{ch.address} * unit;
+        uint8_t* memory = _vm.at(gpa, uint64_t{chunk} * unit);
+        if (!memory && chunk > 1u) {
+            chunk = 1u;
+            memory = _vm.at(gpa, unit);
+        }
+        const uint32_t chunk_bytes = chunk * unit;
+        if (direction == kDmaModeRead) {
+            if (memory) __builtin_memcpy(bytes, memory, chunk_bytes);
+            else __builtin_memset(bytes, 0xFF, chunk_bytes);
+            bytes += chunk_bytes;
+        } else if (memory) {
+            __builtin_memset(memory, *bytes, chunk_bytes);
+        }
+        ch.address = static_cast<uint16_t>(down ? ch.address - 1u : ch.address + chunk);
+        done += chunk;
+        const bool hit_end = chunk == until_end;
+        ch.count = static_cast<uint16_t>(ch.count - chunk);
+        if (!hit_end) continue;
         _controllers[channel / kDmaPerController].ended |= static_cast<uint8_t>(1u << channel % kDmaPerController);
         if (ch.mode & kDmaModeAuto) ch.address = ch.base, ch.count = ch.base_count;
         else ch.masked = true;

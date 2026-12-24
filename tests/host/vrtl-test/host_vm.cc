@@ -19,17 +19,26 @@ bool Vm::create(uint64_t bytes, bool) {
     return _ram;
 }
 void Vm::hide(uint64_t gpa) {
-    for (size_t i = 0; i < _shown.size(); ++i)
-        if (_shown[i].gpa == gpa) return void(_shown.erase(_shown.begin() + static_cast<ptrdiff_t>(i)));
+    for (uint32_t i = 0; i < _shown_count; ++i) {
+        if (_shown[i].gpa == gpa) {
+            for (uint32_t j = i + 1u; j < _shown_count; ++j) _shown[j - 1u] = _shown[j];
+            --_shown_count;
+            ++_map_gen;
+            return;
+        }
+    }
 }
-bool Vm::map(uint64_t gpa, uint64_t, bool) { return hide(gpa), true; }
+bool Vm::map(uint64_t gpa, uint64_t, bool) { return hide(gpa), ++_map_gen, true; }
 bool Vm::create_memory(uint64_t bytes, Memory& m) {
     m = {static_cast<uint8_t*>(calloc(1, bytes)), bytes, 1};
     return m.host;
 }
 bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
+    if (!m.host || bytes == 0 || bytes > m.bytes || offset > m.bytes - bytes) return false;
     hide(gpa);
-    _shown.push_back({gpa, bytes, m.host + offset});
+    if (_shown_count >= kMaxShown) return false;
+    _shown[_shown_count++] = {gpa, bytes, m.host + offset};
+    ++_map_gen;
     return true;
 }
 int32_t Vm::call(abi::IoRing&, abi::VmOp op, void* arg, uint32_t) {

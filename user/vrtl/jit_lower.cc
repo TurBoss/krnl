@@ -213,6 +213,7 @@ Region::~Region() = default;
 void Region::drop() {
     code = nullptr;
     image.reset();
+    verified_gen = 0;
 }
 
 bool compile(Region& r) {

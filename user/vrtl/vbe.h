@@ -34,9 +34,10 @@ public:
     uint8_t* at(uint32_t offset, uint32_t n) const { return offset <= bytes() && n <= bytes() - offset ? _memory.host + offset : nullptr; }
 
     bool fits(const VbeMode& m) const { return !m.linear() || m.width * m.bytes() * m.height <= bytes(); }
-    void enter(const VbeMode& m) { _mode = &m, _pitch = m.width * m.bytes(), _start = 0; }
-    void leave() { _mode = nullptr; }
+    void enter(const VbeMode& m) { _mode = &m, _pitch = m.width * m.bytes(), _start = 0, ++_dirty_gen; }
+    void leave() { _mode = nullptr, ++_dirty_gen; }
     const VbeMode* mode() const { return _mode; } // one with linear memory, else null
+    uint32_t dirty_gen() const { return _dirty_gen; }
 
     uint32_t pitch() const { return _pitch; }
     uint32_t start() const { return _start; }
@@ -53,7 +54,7 @@ private:
     Vm::Memory _memory{};
     uint64_t _address = 0;
     const VbeMode* _mode = nullptr;
-    uint32_t _pitch = 0, _start = 0;
+    uint32_t _pitch = 0, _start = 0, _dirty_gen = 0;
 };
 
 } // namespace vrtl

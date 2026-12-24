@@ -18,6 +18,7 @@ INC=objs/host/vrtl-include
 mkdir -p $INC/libc/sys
 for h in $(sed -n 's,^#include "libc/\(.*\)"$,\1,p' user/vrtl/*.cc user/vrtl/*.h | sort -u); do echo "#include <$h>" > $INC/libc/$h; done
 for f in interp interp_memory jit jit_calls jit_flags jit_insns jit_lower jit_memory x86_decode machine machine_run acpi cpu cpuid lapic ioapic kvm_clock sync clock console pci pic pit ps2 rtc uart \
+         dma sb16 opl midi sound_out \
          vbe vga vga_modes vga_planes vga_render vga_text bios bios_fonts bios_graphics bios_keyboard bios_vbe bios_video; do
     SRC="$SRC user/vrtl/$f.cc"
 done

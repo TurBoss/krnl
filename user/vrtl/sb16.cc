@@ -18,12 +18,12 @@ Sb16::Sb16(Vm& vm, Dma& dma) : _dma(dma), _out(vm.ring()) {
 // --- Ports ---
 
 void Sb16::io(uint16_t port, bool in, uint8_t& v, uint64_t now) {
-    run(now);
-    if (Mpu401::has(port)) return _mpu.io(port, in, v, now);
     if (port >= kAdLibBase) return _opl.io(port - kAdLibBase, in, v, now);
+    if (Mpu401::has(port)) return _mpu.io(port, in, v, now);
     const uint32_t reg = port - kBase;
     if (reg < kOplPorts) return _opl.io(reg, in, v, now);
     if (reg >= 8u && reg < 10u) return _opl.io(reg - 8u, in, v, now);
+    run(now);
     if (in) v = 0xFF;
     switch (reg) {
     case kSbMixerAddr:
@@ -203,7 +203,11 @@ void Sb16::carry_out(uint64_t now) {
     case kSbMidiUart + 2:
     case kSbMidiUart + 3: _midi_uart = true; break;
     case kSbMidiOut: _midi.put(_args[0], now); break;
-    case kSbTimeConstant: _sample_rate = 1'000'000u / (256u - _args[0]), _by_constant = true; break;
+    case kSbTimeConstant: {
+        const uint32_t rate = 1'000'000u / (256u - _args[0]);
+        _sample_rate = rate < 5000u ? 5000u : rate > 45454u ? 45454u : rate, _by_constant = true;
+        break;
+    }
     case kSbPlayRate:
     case kSbRecordRate: {
         const uint32_t rate = static_cast<uint32_t>(_args[0]) << 8 | _args[1];
@@ -307,13 +311,70 @@ void Sb16::frame(int32_t* sides) {
 }
 
 void Sb16::make(int16_t* to, uint32_t frames) {
-    for (uint32_t i = 0; i < frames; ++i) {
+    uint32_t i = 0;
+    while (i < frames) {
+        Transfer& t = _transfer;
+        const uint32_t samples_per_frame = t.samples();
+        if (t.on && !t.paused && !t.record && t.packed == 1u && !_right && t.left >= samples_per_frame) {
+            constexpr uint32_t kBatch = 128;
+            const uint32_t dma = channel(t.wide);
+            const uint32_t sample_units = t.wide && dma < kDmaPerController ? 2u : 1u;
+            const uint32_t max_frames = t.left / samples_per_frame;
+            uint32_t batch = frames - i;
+            if (batch > kBatch) batch = kBatch;
+            if (batch > max_frames) batch = max_frames;
+            uint8_t buf[kBatch * 4];
+            const uint32_t want_units = batch * samples_per_frame * sample_units;
+            const uint32_t got_units = _dma.read(dma, buf, want_units);
+            const uint32_t got_samples = got_units / sample_units;
+            const uint32_t got_frames = got_samples / samples_per_frame;
+            auto decode = [&](const uint8_t* p) -> int32_t {
+                if (t.wide) {
+                    const uint16_t raw = static_cast<uint16_t>(p[0] | static_cast<uint16_t>(p[1]) << 8);
+                    return static_cast<int16_t>(t.is_signed ? raw : raw ^ 0x8000u);
+                }
+                return static_cast<int16_t>((t.is_signed ? p[0] : p[0] ^ 0x80u) << 8);
+            };
+            const uint32_t step = t.wide ? 2u : 1u;
+            const uint8_t* p = buf;
+            for (uint32_t k = 0; k < got_frames; ++k) {
+                const int32_t left = decode(p);
+                p += step;
+                _level[0] = left;
+                _level[1] = t.stereo ? decode(p) : left;
+                if (t.stereo) p += step;
+                *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[0]) * _gain[0] >> 16);
+                *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[1]) * _gain[1] >> 16);
+            }
+            const uint32_t consumed_samples = got_frames * samples_per_frame;
+            t.left -= consumed_samples;
+            if (t.left == 0) end_block();
+            i += got_frames;
+            if (got_frames < batch) {
+                if (t.stereo && got_samples > consumed_samples) {
+                    _level[0] = decode(p);
+                    _right = true;
+                    if (--t.left == 0) end_block();
+                    if (!t.on) _right = t.block > 1;
+                    *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[0]) * _gain[0] >> 16);
+                    *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[1]) * _gain[1] >> 16);
+                    ++i;
+                    if (!t.on) continue;
+                }
+                for (; i < frames; ++i) {
+                    *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[0]) * _gain[0] >> 16);
+                    *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[1]) * _gain[1] >> 16);
+                }
+            }
+            continue;
+        }
         const bool plays = (_transfer.on || !_adpcm.empty()) && !_transfer.paused;
         if (plays) frame(_level);
         for (uint32_t side = 0; side < 2; ++side) {
             if (!plays) _level[side] -= _level[side] / 1024; // to silence, without a click
             *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[side]) * _gain[side] >> 16);
         }
+        ++i;
     }
 }
 

@@ -45,11 +45,18 @@ void Vga::render_cga(Vm& vm, Picture& p) const {
     p.pixels.resize(size_t{p.width} * p.height);
     uint32_t colors[4], *to = p.pixels.data();
     for (uint32_t i = 0; i < 4; ++i) colors[i] = palette(i);
+    const uint8_t* const mem = vm.at(base(), 0x4000u);
+    if (!mem) {
+        p.pixels.assign(p.pixels.size(), colors[0]);
+        return;
+    }
+    const uint32_t sc = scans(), mask = (1u << bits) - 1u;
     for (uint32_t y = 0; y < p.height; ++y) {
-        const Row r = row(y, p.sy, scans());
+        const Row r = row(y, p.sy, sc);
+        const uint8_t* const bank = mem + (r.scan & 1u) * 0x2000u;
         for (uint32_t x = 0; x < p.width; ++x) {
-            const uint8_t b = vm.get<uint8_t>(base() + ((((r.address + x / 8u) << s) + x % 8u / each) & 0x1FFFu) + (r.scan & 1u) * 0x2000u);
-            *to++ = colors[b >> (8u - bits - x % each * bits) & ((1u << bits) - 1u)];
+            const uint8_t b = bank[(((r.address + x / 8u) << s) + x % 8u / each) & 0x1FFFu];
+            *to++ = colors[b >> (8u - bits - x % each * bits) & mask];
         }
     }
 }
@@ -85,6 +92,77 @@ void Vga::render_256(Vm& vm, Picture& p) const {
             *to++ = colors[linear ? linear[(at & 0xFFFCu) + x % 4u] : _cells[at] >> x % 4u * 8u & 0xFFu];
         }
     }
+}
+
+namespace {
+
+uint64_t mix_bytes(uint64_t h, const void* data, size_t len) {
+    constexpr uint64_t kMul = 0x9E3779B97F4A7C15ull;
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    while (len >= 8) {
+        uint64_t w;
+        __builtin_memcpy(&w, p, 8);
+        h = (h ^ w) * kMul;
+        h ^= h >> 32;
+        p += 8, len -= 8;
+    }
+    if (len) {
+        uint64_t w = 0;
+        __builtin_memcpy(&w, p, len);
+        h = (h ^ w) * kMul;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
+} // namespace
+
+uint64_t Vga::fingerprint(Vm& vm, uint64_t now) const {
+    uint64_t h = 0xCBF29CE484222325ull;
+    h = mix_bytes(h, _seq, sizeof(_seq));
+    h = mix_bytes(h, _crtc, sizeof(_crtc));
+    h = mix_bytes(h, _gc, sizeof(_gc));
+    h = mix_bytes(h, _attr, sizeof(_attr));
+    h = mix_bytes(h, _dac, sizeof(_dac));
+    const uint32_t meta[4] = {_dac_mask, _dac_bits, _start_high, _bank};
+    h = mix_bytes(h, meta, sizeof(meta));
+    if (const VbeMode* const m = _vbe.mode()) {
+        const uint32_t vbe_meta[3] = {m->number, _vbe.pitch(), _vbe.start()};
+        h = mix_bytes(h, vbe_meta, sizeof(vbe_meta));
+        if (const uint8_t* const host = _vbe.memory().host) {
+            const uint32_t row_bytes = m->width * m->bytes(), pitch = _vbe.pitch(), start = _vbe.start();
+            for (uint32_t y = 0; y < m->height; ++y) h = mix_bytes(h, host + start + size_t{y} * pitch, row_bytes);
+        }
+        return h;
+    }
+    if (!graphics()) {
+        constexpr uint64_t kBlinkNs = 266'000'000;
+        const bool blinks = _attr[kVgaAttrMode] & kVgaAttrBlink;
+        const bool cursor_on = !(_crtc[kVgaCrtcCursorStart] & kVgaCrtcCursorOff);
+        const uint32_t phase = static_cast<uint32_t>((cursor_on ? (now / kBlinkNs & 1u) : 0u) | (blinks ? (now / kBlinkNs & 2u) : 0u));
+        h = mix_bytes(h, &phase, sizeof(phase));
+        if (const uint8_t* const mem = vm.at(base(), 0x8000u)) h = mix_bytes(h, mem, 0x8000u);
+    } else if (_gc[kVgaGcMode] & kVgaGcShift256) {
+        if (view() == View::kChained) {
+            if (const uint8_t* const mem = vm.at(kWindow, kPlane)) h = mix_bytes(h, mem, kPlane);
+        } else {
+            h = mix_bytes(h, _cells.data(), _cells.size() * sizeof(uint32_t));
+        }
+    } else if (_crtc[kVgaCrtcMode] & kVgaCrtcNoCga) {
+        h = mix_bytes(h, _cells.data(), _cells.size() * sizeof(uint32_t));
+    } else {
+        if (const uint8_t* const mem = vm.at(base(), 0x4000u)) h = mix_bytes(h, mem, 0x4000u);
+    }
+    return h;
+}
+
+bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const {
+    const uint32_t gen = _dirty_gen + _vbe.dirty_gen();
+    const uint64_t h = fingerprint(vm, now);
+    if (!force && !p.pixels.empty() && gen == _last_gen && h == _last_hash) return false;
+    _last_gen = gen, _last_hash = h;
+    render(vm, now, p);
+    return true;
 }
 
 void Vga::render(Vm& vm, uint64_t now, Picture& p) const {

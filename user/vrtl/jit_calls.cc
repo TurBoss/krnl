@@ -50,9 +50,14 @@ void JitCalls::store(JitState* s, uintptr_t seg, uintptr_t offset, uintptr_t byt
     const uint32_t n = static_cast<uint32_t>(bytes);
     const uint64_t va = i.linear(static_cast<Seg>(seg), offset, n, true);
     // The CPU would run the changed code from the next jump on.
-    for (const uint64_t at : {va, va + n - 1u}) {
-        const Interpreter::Page* const p = i._ok ? i.page(at, true) : nullptr;
-        if (p && p->host && Jit::overlaps(*s->region, p->host + at % (1u << JitState::kPageShift) - (at == va ? 0u : n - 1u), n)) i._ok = false;
+    constexpr uint64_t kPage = 1ull << JitState::kPageShift;
+    for (uint32_t done = 0; done < n && i._ok;) {
+        const Interpreter::Page* const p = i.page(va + done, true);
+        if (!p) break;
+        const uint64_t at = (va + done) % kPage;
+        const uint32_t chunk = kPage - at < n - done ? static_cast<uint32_t>(kPage - at) : n - done;
+        if (p->host && Jit::overlaps(*s->region, p->host + at, chunk)) i._ok = false;
+        done += chunk;
     }
     if (i._ok) i.store(va, n, v);
     s->failed = !i._ok;

@@ -67,6 +67,7 @@ public:
 
     // Prints why it cannot open the directory.
     static Share* open(const ShareSpec& spec);
+    ~Share();
 
     // Each ID that a call returns has to be given back once.
     int lookup(Id directory, std::string_view name, Id& id, struct stat& st);
@@ -76,6 +77,7 @@ public:
     int locate(Id id, Id& directory, std::string& name);
 
     int attributes(Id id, struct stat& st);
+    int stat_entry(Id directory, ShareEntry& entry);
     int change(Id id, const Change& c, const ShareFile* file); // the file if it is open
     int open(Id id, int flags, ShareFilePtr& file);        // or a directory
     int create(Id directory, std::string_view name, int flags, uint32_t mode, Owner owner, Id& id, struct stat& st, ShareFilePtr& file);
@@ -87,10 +89,13 @@ public:
     int space(abi::FsSpace& space);
 
 private:
+    static constexpr size_t kMaxNodes = 16384;
+
     struct Node {
         Id parent;
         std::string name;
-        uint64_t refs; // of the guest and of the nodes in it
+        uint64_t lookup_refs; // of the guest
+        uint64_t child_refs;  // of the nodes in it
         uint32_t kind; // S_IFMT
         bool gone;     // removed, but the guest still has it
         std::vector<std::weak_ptr<ShareFile>> files; // open ones
@@ -107,20 +112,22 @@ private:
         pthread_rwlock_t& _lock;
     };
 
-    explicit Share(const ShareSpec& spec);
+    Share(const ShareSpec& spec, int root_fd);
 
     static std::string key(Id directory, std::string_view name);
     // With the paths locked
     int path_of(Id id, std::string& path, uint32_t* kind = nullptr);
     int path_in(Id directory, std::string_view name, std::string& path);
+    int verify_no_symlinks(const std::string& path, bool check_leaf) const;
+    int open_regular(const std::string& path, int flags, const struct stat* expected, mode_t create_mode = 0) const;
     int enter(Id directory, std::string_view name, const std::string& path, Id& id, struct stat& st);
     int list(Id id, const std::string& path, std::vector<ShareEntry>& entries); // with . and ..
     void opened(Id id, const ShareFilePtr& file);
     void detach(Id directory, std::string_view name);
-    int own(const std::string& path, uint32_t mode, Owner owner);
-    static int look(Id id, const std::string& path, struct stat& st); // without following a link, but the share itself may be one
+    int look(Id id, const std::string& path, struct stat& st) const; // without following a link, but the share itself may be one
 
     std::string _directory;
+    int _root_fd = -1;
     bool _read_only;
     pthread_rwlock_t _paths = PTHREAD_RWLOCK_INITIALIZER;
     Mutex _mutex; // for what follows

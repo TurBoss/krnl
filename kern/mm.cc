@@ -1050,7 +1050,7 @@ static int32_t shm_give_back(Task* t, const kern::ShmRef& r, size_t first, size_
     const size_t page_sz = g_boot->page_size;
     for (size_t p = first; p < first + pages; ++p) g_hal->aspace_map_page(t->aspace, r.va + p * page_sz, 0, 0);
     tlb_shootdown_broadcast(t->aspace);
-    vm_unmap_shm(r.id, first, pages);
+    if (!vm_unmap_shm(r.id, first, pages)) return abi::kErrNoMem;
     kern::SpinLockGuard sg(g_shm_lock);
     ShmObject* o = shm_obj_locked(r.id);
     for (size_t p = first; p < first + pages; ++p) {

@@ -39,7 +39,7 @@ VirtioBlk::VirtioBlk(Vm& vm, int fd, uint64_t bytes, bool read_only, bool discar
 }
 
 VirtioBlk* VirtioBlk::open(Vm& vm, const char* path, bool read_only, uint32_t queues) {
-    const int fd = ::open(path, read_only ? O_RDONLY : O_RDWR);
+    const int fd = ::open(path, (read_only ? O_RDONLY : O_RDWR) | O_CLOEXEC);
     const bool device = !strncmp(path, "/dev/blk", 8);
     const off_t bytes = fd < 0 ? -1 : device ? static_cast<off_t>(usr::disk_bytes(path)) : lseek(fd, 0, SEEK_END);
     const bool discards = !read_only && device && fd >= 0 && discard(fd, {0, 0});
@@ -75,18 +75,13 @@ uint8_t VirtioBlk::clear(const Chain& chain, bool discard) {
     alignas(4096) static constexpr uint8_t kZeroes[64 * 1024]{};
     VirtioBlkRange r{};
     if (_read_only || !accepted(discard ? kVirtioBlkFDiscard : kVirtioBlkFWriteZeroes)) return kVirtioBlkUnsupported;
-    for (size_t at = sizeof(VirtioBlkReqHdr); at < chain.readable(); at += sizeof(r)) {
-        if (!chain.get(at, r)) return kVirtioBlkIoError;
-        size_t left = static_cast<size_t>(r.sectors) * kVirtioBlkSector;
-        if (r.sectors > kMaxClear || !holds(r.sector, left)) return kVirtioBlkIoError;
-        uint64_t to = r.sector * kVirtioBlkSector;
-        if (discard) {
-            if (!vrtl::discard(_fd, {to, left})) return kVirtioBlkIoError;
-            continue;
-        }
-        for (ssize_t done = 0; left; left -= static_cast<size_t>(done), to += static_cast<uint64_t>(done))
-            if ((done = pwrite(_fd, kZeroes, left < sizeof(kZeroes) ? left : sizeof(kZeroes), static_cast<size_t>(to))) <= 0) return kVirtioBlkIoError;
-    }
+    if (chain.readable() != sizeof(VirtioBlkReqHdr) + sizeof(r) || !chain.get(sizeof(VirtioBlkReqHdr), r)) return kVirtioBlkIoError;
+    size_t left = static_cast<size_t>(r.sectors) * kVirtioBlkSector;
+    if (r.sectors > kMaxClear || !holds(r.sector, left)) return kVirtioBlkIoError;
+    uint64_t to = r.sector * kVirtioBlkSector;
+    if (discard) return vrtl::discard(_fd, {to, left}) ? kVirtioBlkOk : kVirtioBlkIoError;
+    for (ssize_t done = 0; left; left -= static_cast<size_t>(done), to += static_cast<uint64_t>(done))
+        if ((done = pwrite(_fd, kZeroes, left < sizeof(kZeroes) ? left : sizeof(kZeroes), static_cast<size_t>(to))) <= 0) return kVirtioBlkIoError;
     return kVirtioBlkOk;
 }
 

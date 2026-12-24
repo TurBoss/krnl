@@ -329,10 +329,50 @@ hal_wrmsr_insn:
     xor %eax, %eax
     ret
 
+/* 32-entry RSB stuffing sequence on VMEXIT to prevent guest-poisoned return predictions */
+.macro FILL_RSB
+    mov $16, %eax
+90:
+    call 92f
+91:
+    pause
+    lfence
+    jmp 91b
+92:
+    call 94f
+93:
+    pause
+    lfence
+    jmp 93b
+94:
+    add $16, %rsp
+    dec %eax
+    jnz 90b
+.endm
+
+/* Load all guest GPRs from VmxGuestRegs* in %rcx (loading %rcx itself last) */
+.macro VMX_LOAD_GPRS
+    mov 0x00(%rcx), %rax
+    mov 0x08(%rcx), %rbx
+    mov 0x18(%rcx), %rdx
+    mov 0x20(%rcx), %rsi
+    mov 0x28(%rcx), %rdi
+    mov 0x30(%rcx), %rbp
+    mov 0x38(%rcx), %r8
+    mov 0x40(%rcx), %r9
+    mov 0x48(%rcx), %r10
+    mov 0x50(%rcx), %r11
+    mov 0x58(%rcx), %r12
+    mov 0x60(%rcx), %r13
+    mov 0x68(%rcx), %r14
+    mov 0x70(%rcx), %r15
+    mov 0x10(%rcx), %rcx
+.endm
+
 /*
- * void hal_svm_vmenter(uint64_t vmcb_pa, SvmGuestRegs* regs, uint64_t host_vmcb_pa)
- * MS x64 ABI: rcx = vmcb_pa, rdx = regs, r8 = host_vmcb_pa.
- * Executes one guest slice via VMLOAD/VMRUN/VMSAVE, preserving host system state.
+ * void hal_svm_vmenter(uint64_t vmcb_pa, SvmGuestRegs* regs)
+ * MS x64 ABI: rcx = vmcb_pa, rdx = regs.
+ * Caller holds GIF=0 with guest VMLOAD active; executes one VMRUN slice.
  */
 hal_svm_vmenter:
     pushq %rbx
@@ -343,15 +383,18 @@ hal_svm_vmenter:
     pushq %r13
     pushq %r14
     pushq %r15
-    pushq %rcx            /* 16(%rsp): guest vmcb_pa */
-    pushq %rdx            /*  8(%rsp): SvmGuestRegs* regs */
-    pushq %r8             /*  0(%rsp): host_vmcb_pa */
+    pushq %rdx            /* 0(%rsp): SvmGuestRegs* regs */
 
-    clgi
-    mov %r8, %rax
-    vmsave %rax           /* save host FS/GS/TR/LDTR/LSTAR/KERNEL_GS_BASE */
-    mov %rcx, %rax
-    vmload %rax           /* load guest FS/GS/TR/LDTR/LSTAR/KERNEL_GS_BASE */
+    mov %rcx, %r8         /* preserve vmcb_pa across optional L1D flush */
+    cmpl $0, g_vm_l1d_flush(%rip)
+    jz .Lsvm_no_l1d
+    mov $0x10B, %ecx      /* IA32_FLUSH_CMD */
+    mov $1, %eax
+    xor %edx, %edx
+    wrmsr
+    mov (%rsp), %rdx      /* reload regs */
+.Lsvm_no_l1d:
+    mov %r8, %rax         /* rax = guest vmcb_pa for vmrun */
 
     mov 0x00(%rdx), %rbx
     mov 0x08(%rdx), %rcx
@@ -368,11 +411,15 @@ hal_svm_vmenter:
     mov 0x68(%rdx), %r15
     mov 0x10(%rdx), %rdx
 
+    cmpl $0, g_vm_md_clear(%rip)
+    jz .Lsvm_no_verw
+    verw g_vm_verw_sel(%rip)
+.Lsvm_no_verw:
     sti                   /* a host interrupt ends VMRUN; GIF keeps it pending outside */
     vmrun %rax
     cli
 
-    xchg %rdx, 8(%rsp)    /* rdx = regs, 8(%rsp) = guest rdx */
+    xchg %rdx, (%rsp)     /* rdx = regs, 0(%rsp) = guest rdx */
     mov %rbx, 0x00(%rdx)
     mov %rcx, 0x08(%rdx)
     mov %rsi, 0x18(%rdx)
@@ -386,15 +433,17 @@ hal_svm_vmenter:
     mov %r13, 0x58(%rdx)
     mov %r14, 0x60(%rdx)
     mov %r15, 0x68(%rdx)
-    popq %r8              /* host_vmcb_pa */
     popq %rcx             /* guest rdx */
     mov %rcx, 0x10(%rdx)
-    popq %rax             /* guest vmcb_pa */
 
-    vmsave %rax           /* save guest FS/GS/TR/LDTR/LSTAR/KERNEL_GS_BASE */
-    mov %r8, %rax
-    vmload %rax           /* restore host FS/GS/TR/LDTR/LSTAR/KERNEL_GS_BASE */
-    stgi
+    FILL_RSB
+    xor %eax, %eax
+    xor %ecx, %ecx
+    xor %edx, %edx
+    xor %r8d, %r8d
+    xor %r9d, %r9d
+    xor %r10d, %r10d
+    xor %r11d, %r11d
 
     popq %r15
     popq %r14
@@ -425,30 +474,43 @@ hal_vmx_vmenter:
     mov $0x6C14, %rax     /* VMCS_HOST_RSP */
     vmwrite %rsp, %rax
 
-    test %edx, %edx       /* sets ZF; subsequent MOVs preserve RFLAGS */
-    mov 0x00(%rcx), %rax
-    mov 0x08(%rcx), %rbx
-    mov 0x18(%rcx), %rdx
-    mov 0x20(%rcx), %rsi
-    mov 0x28(%rcx), %rdi
-    mov 0x30(%rcx), %rbp
-    mov 0x38(%rcx), %r8
-    mov 0x40(%rcx), %r9
-    mov 0x48(%rcx), %r10
-    mov 0x50(%rcx), %r11
-    mov 0x58(%rcx), %r12
-    mov 0x60(%rcx), %r13
-    mov 0x68(%rcx), %r14
-    mov 0x70(%rcx), %r15
-    mov 0x10(%rcx), %rcx
-
+    mov %edx, %r8d        /* preserve launched across optional L1D flush */
+    cmpl $0, g_vm_l1d_flush(%rip)
+    jz .Lvmx_no_l1d
+    mov $0x10B, %ecx      /* IA32_FLUSH_CMD */
+    mov $1, %eax
+    xor %edx, %edx
+    wrmsr
+    mov (%rsp), %rcx      /* reload regs */
+.Lvmx_no_l1d:
+    test %r8d, %r8d
     jz .Lvmx_do_launch
+
+    VMX_LOAD_GPRS
+    cmpl $0, g_vm_md_clear(%rip)
+    jz .Lvmx_resume
+    verw g_vm_verw_sel(%rip)
+.Lvmx_resume:
     vmresume
     jmp .Lvmx_fail
+
 .Lvmx_do_launch:
+    VMX_LOAD_GPRS
+    cmpl $0, g_vm_md_clear(%rip)
+    jz .Lvmx_launch
+    verw g_vm_verw_sel(%rip)
+.Lvmx_launch:
     vmlaunch
+
 .Lvmx_fail:
     popq %rcx
+    xor %eax, %eax
+    xor %ecx, %ecx
+    xor %edx, %edx
+    xor %r8d, %r8d
+    xor %r9d, %r9d
+    xor %r10d, %r10d
+    xor %r11d, %r11d
     popq %r15
     popq %r14
     popq %r13
@@ -457,7 +519,6 @@ hal_vmx_vmenter:
     popq %rdi
     popq %rbp
     popq %rbx
-    xor %eax, %eax
     ret
 
 hal_vmx_vmexit_entry:
@@ -478,6 +539,14 @@ hal_vmx_vmexit_entry:
     mov %r15, 0x70(%rcx)
     popq %rax             /* guest rcx */
     mov %rax, 0x10(%rcx)
+
+    FILL_RSB
+    xor %ecx, %ecx
+    xor %edx, %edx
+    xor %r8d, %r8d
+    xor %r9d, %r9d
+    xor %r10d, %r10d
+    xor %r11d, %r11d
 
     popq %r15
     popq %r14

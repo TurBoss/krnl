@@ -10,6 +10,7 @@
 #include "common/byte_queue.h"
 
 #include <memory>
+#include <unordered_map>
 #include <vector>
 
 namespace vrtl {
@@ -38,6 +39,7 @@ public:
 
 private:
     static constexpr uint32_t kBuffer = 256 * 1024; // of data for the host, for each connection
+    static constexpr size_t kMaxConnections = 256, kMaxRefused = 256;
 
     struct Service {
         uint32_t port;
@@ -59,7 +61,10 @@ private:
         usr::ByteQueue data = {}; // for the host
     };
 
+    static uint64_t conn_key(uint32_t guest_port, uint32_t host_port) { return static_cast<uint64_t>(guest_port) << 32 | host_port; }
     Connection* find(uint32_t guest_port, uint32_t host_port);
+    void add_connection(std::unique_ptr<Connection> c);
+    void refuse(const hw::VirtioVsockHdr& h);
     void connect(const hw::VirtioVsockHdr& h);
     void end(Connection& c); // with a reset for the guest
     void drain(Connection& c);
@@ -72,6 +77,7 @@ private:
     std::vector<PublishedPort> _ports;
     std::vector<Service> _services;
     std::vector<std::unique_ptr<Connection>> _connections;
+    std::unordered_map<uint64_t, Connection*> _conn_map;
     std::vector<hw::VirtioVsockHdr> _refused; // packets without a connection
     uint32_t _next_port = 1024;
 };

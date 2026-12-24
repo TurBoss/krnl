@@ -192,7 +192,7 @@ private:
     std::vector<Frame> _frames;
     std::vector<std::string> _searched; // directories, whose number a search keeps in the program's memory
     std::vector<Entry> _listing;        // of the last one
-    size_t _listed = ~size_t{0};
+    size_t _listed = ~size_t{0}, _searched_next = 0;
     std::string _directory = "\\";
     std::string _line, _input; // being typed; typed and not yet read
     size_t _input_at = 0;

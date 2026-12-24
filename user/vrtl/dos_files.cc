@@ -98,16 +98,44 @@ uint16_t Dos::host_path(const std::string& name, std::string& out, bool create) 
         const std::string part = path.substr(at, end - at);
         at = end + 1;
         const bool last = at > path.size();
+        std::string lower;
+        lower.reserve(part.size());
+        for (const char c : part) lower += c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+
+        std::string candidate = out + '/' + part;
+        struct stat st{};
+        bool matched = lstat(candidate.c_str(), &st) == 0;
+        if (!matched && lower != part) {
+            candidate = out + '/' + lower;
+            matched = lstat(candidate.c_str(), &st) == 0;
+        }
+        if (matched) {
+            if (S_ISLNK(st.st_mode)) return kDenied;
+            if (!last && !S_ISDIR(st.st_mode)) return kNoPath;
+            out = candidate;
+            continue;
+        }
+
         DIR* d = opendir(out.c_str());
         if (!d) return kNoPath;
         std::string found;
         while (const dirent* e = readdir(d))
-            if (!strcasecmp(e->d_name, part.c_str())) found = e->d_name;
+            if (!strcasecmp(e->d_name, part.c_str())) {
+                found = e->d_name;
+                break;
+            }
         closedir(d);
-        if (found.empty() && (!last || !create)) return last ? kNoFile : kNoPath;
+        if (!found.empty()) {
+            candidate = out + '/' + found;
+            if (lstat(candidate.c_str(), &st) != 0) return last ? kNoFile : kNoPath;
+            if (S_ISLNK(st.st_mode)) return kDenied;
+            if (!last && !S_ISDIR(st.st_mode)) return kNoPath;
+            out = candidate;
+            continue;
+        }
+        if (!last || !create) return last ? kNoFile : kNoPath;
         out += '/';
-        if (!found.empty()) out += found;
-        else for (const char c : part) out += c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c;
+        out += lower;
     }
     return kOk;
 }
@@ -160,9 +188,17 @@ uint16_t Dos::open_file(const std::string& name, uint8_t mode, int flags, uint16
     } else {
         if (const uint16_t error = host_path(name, f.path, flags & O_CREAT)) return error;
         struct stat st{};
-        if (stat(f.path.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) return kDenied;
-        f.fd = open(f.path.c_str(), flags | (mode == 0 ? O_RDONLY : mode == 1 ? O_WRONLY : O_RDWR), 0666);
+        if (lstat(f.path.c_str(), &st) == 0 && (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))) return kDenied;
+        int open_flags = flags | (mode == 0 ? O_RDONLY : mode == 1 ? O_WRONLY : O_RDWR) | O_NONBLOCK | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+        open_flags |= O_NOFOLLOW;
+#endif
+        f.fd = open(f.path.c_str(), open_flags, 0666);
         if (f.fd < 0) return dos_error();
+        if (fstat(f.fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close(f.fd);
+            return kDenied;
+        }
     }
     size_t index = 0;
     while (index < _files.size() && _files[index].kind != File::kFree) ++index;
@@ -219,7 +255,7 @@ void Dos::read_file() {
             if (!_line.empty()) _line.pop_back(), put_char('\b'), put_char(' '), put_char('\b');
         } else if (c == '\r') {
             put_char('\r'), put_char('\n');
-            _input = _line[0] == 0x1A && !_line.empty() ? std::string() : _line + "\r\n";
+            _input = !_line.empty() && _line[0] == 0x1A ? std::string() : _line + "\r\n";
             _input_at = 0;
             _line.clear();
             if (_input.empty()) return result(0); // Ctrl-Z ends the input
@@ -306,7 +342,11 @@ void Dos::file_time() {
     t.tm_year = 80 + (date >> 9), t.tm_mon = (date >> 5 & 15) - 1, t.tm_mday = date & 31;
     t.tm_hour = time >> 11, t.tm_min = time >> 5 & 63, t.tm_sec = (time & 31) * 2, t.tm_isdst = -1;
     const timeval when{mktime(&t), 0}, times[2] = {when, when};
-    if (f->kind == File::kHost) utimes(f->path.c_str(), times);
+    if (f->kind == File::kHost) {
+        struct stat st{};
+        if (lstat(f->path.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) return fail(kDenied);
+        utimes(f->path.c_str(), times);
+    }
     set_flag(kEflagsCf, false);
 }
 

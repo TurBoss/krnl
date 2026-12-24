@@ -18,8 +18,12 @@ int32_t Vm::call(abi::IoRing& ring, abi::VmOp op, void* arg, uint32_t vcpu) {
 bool Vm::add_vcpu() { return op(abi::kVmCreateVcpu, nullptr) > 0; }
 
 void Vm::kick(uint32_t vcpu) {
-    abi::IoRing ring;
-    usr::ring_init(ring);
+    thread_local abi::IoRing ring{};
+    thread_local bool ready = false;
+    if (!ready) {
+        usr::ring_init(ring);
+        ready = true;
+    }
     call(ring, abi::kVmKick, nullptr, vcpu);
 }
 
@@ -43,26 +47,49 @@ bool Vm::create_memory(uint64_t bytes, Memory& m) {
 }
 
 void Vm::hide(uint64_t gpa) {
-    for (size_t i = 0; i < _shown.size(); ++i)
-        if (_shown[i].gpa == gpa) return void(_shown.erase(_shown.begin() + static_cast<ptrdiff_t>(i)));
+    for (uint32_t i = 0; i < _shown_count; ++i) {
+        if (_shown[i].gpa == gpa) {
+            __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELEASE);
+            for (uint32_t j = i + 1u; j < _shown_count; ++j) _shown[j - 1u] = _shown[j];
+            __atomic_store_n(&_shown_count, _shown_count - 1u, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
+            return;
+        }
+    }
 }
 
 bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
-    abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = m.shm, .flags = abi::kVmMapWritable, .offset = offset};
+    if (!m.host || bytes == 0 || bytes > m.bytes || offset > m.bytes - bytes) return false;
     hide(gpa);
+    if (_shown_count >= kMaxShown) return false;
+    abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = m.shm, .flags = abi::kVmMapWritable, .offset = offset};
     if (op(abi::kVmMapMem, &req) != 0) return false;
-    _shown.push_back({gpa, bytes, m.host + offset});
+    __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELEASE);
+    _shown[_shown_count] = {gpa, bytes, m.host + offset};
+    __atomic_store_n(&_shown_count, _shown_count + 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
     return true;
 }
 
 bool Vm::map(uint64_t gpa, uint64_t bytes, bool present) {
     hide(gpa);
     abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = _shm, .flags = present ? abi::kVmMapWritable : abi::kVmMapNone, .offset = gpa};
-    return op(abi::kVmMapMem, &req) == 0;
+    if (op(abi::kVmMapMem, &req) != 0) return false;
+    __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
+    return true;
 }
 
 void Vm::give_back(abi::IoRing& ring, uint8_t* p, uint64_t bytes) {
-    usr::ring_call(ring, usr::make_sqe(abi::OpCode::kAdvise, 0, reinterpret_cast<uintptr_t>(p), static_cast<uint32_t>(bytes), abi::kAdvDontNeed, 1));
+    constexpr uint64_t kMaxChunk = 0x40000000ULL; // 1 GiB per kAdvise call to avoid 32-bit truncation
+    while (bytes > 0) {
+        const uint64_t chunk = bytes > kMaxChunk ? kMaxChunk : bytes;
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kAdvise, 0, reinterpret_cast<uintptr_t>(p),
+                                           static_cast<uint32_t>(chunk), abi::kAdvDontNeed, 1));
+        p += chunk;
+        bytes -= chunk;
+    }
 }
 
 bool Vm::set_ldt(uint32_t first, uint32_t count, const uint64_t* descriptors) {

@@ -8,6 +8,7 @@
 #include "share.h"
 #include "virtio_workers.h"
 
+#include <list>
 #include <memory>
 
 namespace vrtl {
@@ -19,6 +20,12 @@ public:
 
 private:
     static constexpr uint32_t kPage = 4096, kMaxPages = 128; // of a read or write
+    static constexpr size_t kMaxFiles = 512, kFdCacheSize = 32;
+
+    struct CachedFd {
+        Share::Id id;
+        ShareFilePtr file;
+    };
 
     VirtioFs(Vm& vm, Share* share, const ShareSpec& spec);
 
@@ -37,6 +44,8 @@ private:
 
     abi::FuseEntryOut entry_of(Share::Id id, const struct stat& st) const;
     ShareFilePtr file(uint64_t handle);
+    ShareFilePtr open_cached(Share::Id id, int& error);
+    void evict_cache(Share::Id id);
     uint64_t add(ShareFilePtr file);
     void release(uint64_t handle);
 
@@ -47,6 +56,8 @@ private:
     hw::VirtioFsConfig _config{};
     Mutex _mutex;
     std::unordered_map<uint64_t, ShareFilePtr> _files;
+    std::list<CachedFd> _fd_cache;
+    std::unordered_map<Share::Id, std::list<CachedFd>::iterator> _fd_cache_map;
     uint64_t _next = 1;
 };
 

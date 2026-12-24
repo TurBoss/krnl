@@ -23,6 +23,11 @@ void Nat::send_udp(uint32_t src, uint16_t sport, uint16_t dport, const uint8_t* 
     send_ip(src, kUdpProto, h, sizeof(h), data, n, dst);
 }
 
+Nat::Udp* Nat::find_published_udp(uint16_t port) const {
+    const auto it = _udp_published.find(port);
+    return it == _udp_published.end() ? nullptr : it->second;
+}
+
 void Nat::udp(const Packet& p) {
     if (p.size < kUdpBytes) return;
     const uint16_t sport = rd_be16(p.data), dport = rd_be16(p.data + 2);
@@ -32,13 +37,27 @@ void Nat::udp(const Packet& p) {
     const size_t n = length - kUdpBytes;
     if (dport == 67 && sport == 68) return dhcp(data, n);
     const bool own = (p.dst & ~0xFFu) == kNet;
-    const uint32_t to = host_address(p.dst);
+    Udp* const pub = find_published_udp(sport);
+    const uint32_t to = (pub && p.dst == kRouter) ? kLoopback : host_address(p.dst);
     if ((own && p.dst != kRouter && p.dst != kDns) || !to || to == kBroadcast || to >> 28 == 14) return; // no broadcasts and multicasts
     const uint32_t alias = own ? p.dst : 0;
-    Udp* u = nullptr;
-    for (Udp* each : _udp)
-        if (each->port == sport && (each->published ? alias != kDns : each->alias == alias && !u)) u = each;
+    Udp* u = (pub && alias != kDns) ? pub : nullptr;
     if (!u) {
+        if (const auto it = _udp_map.find(udp_key(sport, alias)); it != _udp_map.end()) u = it->second;
+    }
+    if (!u) {
+        if (_udp.size() >= kMaxUdp) {
+            size_t oldest = _udp.size();
+            for (size_t i = 0; i < _udp.size(); ++i)
+                if (!_udp[i]->published && (oldest == _udp.size() || _udp[i]->used < _udp[oldest]->used)) oldest = i;
+            if (oldest == _udp.size()) return;
+            Udp* const dead = _udp[oldest];
+            if (const auto it = _udp_map.find(udp_key(dead->port, dead->alias)); it != _udp_map.end() && it->second == dead) _udp_map.erase(it);
+            close(dead->fd);
+            delete dead;
+            _udp[oldest] = _udp[_udp.size() - 1u];
+            _udp.resize(_udp.size() - 1u);
+        }
         const int fd = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (fd < 0) return;
         u = new Udp{sport, alias, fd, _now};
@@ -47,6 +66,7 @@ void Nat::udp(const Packet& p) {
             delete u;
             return;
         }
+        _udp_map[udp_key(sport, alias)] = u;
     }
     u->used = _now;
     const sockaddr_in a = address(to, dport);
@@ -55,7 +75,10 @@ void Nat::udp(const Packet& p) {
 
 bool Nat::publish(int fd, uint16_t guest_port) {
     Udp* u = new Udp{guest_port, 0, fd, _now, true};
-    if (u && _udp.push(u)) return true;
+    if (u && _udp.push(u)) {
+        _udp_published[guest_port] = u;
+        return true;
+    }
     delete u;
     return false;
 }

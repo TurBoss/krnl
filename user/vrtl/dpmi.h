@@ -69,6 +69,7 @@ private:
 
     // Descriptors
     uint64_t* descriptor(uint32_t selector);
+    bool protected_selector(uint32_t selector) const;
     void update(uint32_t selector);
     uint16_t allocate_selectors(uint32_t n);
     uint16_t selector_for(uint32_t base, uint32_t limit, uint16_t attributes);

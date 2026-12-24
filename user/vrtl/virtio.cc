@@ -39,10 +39,12 @@ bool Virtqueue::pop(Vm& vm, Chain& chain) {
     ++_next;
     uint64_t table = desc;
     uint32_t entries = size;
+    bool indirect = false;
     for (uint32_t n = 0; n < entries && at < entries; ++n) { // a longer one is a loop
         const VirtqDesc d = vm.get<VirtqDesc>(table + at * sizeof(VirtqDesc));
         if (d.flags & kVringDescFIndirect) {
-            if (table != desc || d.len == 0 || d.len % sizeof(VirtqDesc) || d.len / sizeof(VirtqDesc) > 0x8000u) break;
+            if (indirect || (d.flags & (kVringDescFNext | kVringDescFWrite)) || d.len == 0 || d.len % sizeof(VirtqDesc) || d.len / sizeof(VirtqDesc) > 0x8000u || !vm.at(d.addr, d.len)) break;
+            indirect = true;
             table = d.addr, entries = d.len / sizeof(VirtqDesc);
             at = 0, n = ~0u;
             continue;
@@ -158,6 +160,8 @@ void VirtioDevice::set_status(uint8_t v) {
 
 // The rings follow each other, the used one on the next page.
 void VirtioDevice::set_legacy_queue(Virtqueue& q, uint32_t page) {
+    Guard guard(q.mutex);
+    if (q.enabled && page != 0) return;
     q.desc = static_cast<uint64_t>(page) * kVringPage;
     q.avail = q.desc + q.size * sizeof(VirtqDesc);
     q.used = (q.avail + kVringEntries + (q.size + 1u) * 2u + kVringPage - 1u) & ~uint64_t{kVringPage - 1u};
@@ -206,7 +210,10 @@ void VirtioDevice::port_io(uint32_t at, bool in, uint32_t size, uint32_t& v) {
     case kVirtioLegacyStatus: set_status(static_cast<uint8_t>(v)); break;
     case kVirtioLegacyConfigVector: _config_vector = set_vector(v & 0xFFFFu); break;
     case kVirtioLegacyQueueVector:
-        if (q) q->vector = set_vector(v & 0xFFFFu);
+        if (q) {
+            Guard qguard(q->mutex);
+            q->vector = set_vector(v & 0xFFFFu);
+        }
         break;
     default: break;
     }
@@ -260,6 +267,7 @@ void VirtioDevice::common(uint32_t at, bool in, uint32_t size, uint32_t& v) {
     default: break;
     }
     if (!q) return;
+    Guard qguard(q->mutex);
     if (at == kVirtioCommonQueueMsix) q->vector = set_vector(v & 0xFFFFu);
     if (q->enabled) return;
     switch (at) {

@@ -25,9 +25,17 @@ bool Vsock::publish(PublishedPort port) {
 }
 
 Vsock::Connection* Vsock::find(uint32_t guest_port, uint32_t host_port) {
-    for (const auto& c : _connections)
-        if (c->guest_port == guest_port && c->host_port == host_port) return c.get();
-    return nullptr;
+    const auto it = _conn_map.find(conn_key(guest_port, host_port));
+    return it == _conn_map.end() ? nullptr : it->second;
+}
+
+void Vsock::add_connection(std::unique_ptr<Connection> c) {
+    _conn_map[conn_key(c->guest_port, c->host_port)] = c.get();
+    _connections.push_back(std::move(c));
+}
+
+void Vsock::refuse(const VirtioVsockHdr& h) {
+    if (_refused.size() < kMaxRefused) _refused.push_back(h);
 }
 
 void Vsock::end(Connection& c) {
@@ -37,7 +45,7 @@ void Vsock::end(Connection& c) {
 }
 
 void Vsock::connect(const VirtioVsockHdr& h) {
-    auto refuse = [&] { _refused.push_back(h); };
+    if (_connections.size() >= kMaxConnections) return refuse(h);
     std::unique_ptr<Connection> c(new Connection{.guest_port = h.src_port, .host_port = h.dst_port, .state = Connection::kOpen, .reply = kVirtioVsockResponse});
     for (size_t i = 0; i < _services.size() && c->in < 0; ++i) {
         if (_services[i].port != h.dst_port) continue;
@@ -46,18 +54,20 @@ void Vsock::connect(const VirtioVsockHdr& h) {
         fcntl(c->in, F_SETFL, O_NONBLOCK), fcntl(c->out, F_SETFL, O_NONBLOCK);
     }
     if (c->in < 0) {
-        if (!_connects || h.dst_port > 0xFFFF) return refuse();
+        bool allowed = _connects;
+        for (const PublishedPort& p : _ports) allowed |= p.host == h.dst_port;
+        if (!allowed || h.dst_port > 0xFFFF) return refuse(h);
         constexpr uint32_t kLoopback = 127u << 24 | 1u;
         c->in = c->out = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         const sockaddr_in a = address(kLoopback, static_cast<uint16_t>(h.dst_port));
-        if (c->in < 0) return refuse();
+        if (c->in < 0) return refuse(h);
         if (::connect(c->in, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) != 0) {
-            if (errno != EINPROGRESS) return refuse();
+            if (errno != EINPROGRESS) return refuse(h);
             c->state = Connection::kConnecting, c->reply = 0;
         }
     }
     c->peer_buffer = h.buf_alloc, c->peer_forwarded = h.fwd_cnt;
-    _connections.push_back(std::move(c));
+    add_connection(std::move(c));
 }
 
 void Vsock::close_out(Connection& c) {
@@ -86,8 +96,8 @@ void Vsock::input(const VirtioVsockHdr& h, const Chain& chain) {
     Connection* c = find(h.src_port, h.dst_port);
     if (h.src_cid != kGuest || h.dst_cid != kVirtioVsockHostCid || h.type != kVirtioVsockStream || !c || c->state == Connection::kDone) {
         if (h.op == kVirtioVsockReset) return;
-        if (h.op == kVirtioVsockRequest && !c && h.type == kVirtioVsockStream) return connect(h);
-        _refused.push_back(h);
+        if (h.op == kVirtioVsockRequest && !c && h.src_cid == kGuest && h.dst_cid == kVirtioVsockHostCid && h.type == kVirtioVsockStream) return connect(h);
+        refuse(h);
         return;
     }
     c->peer_buffer = h.buf_alloc, c->peer_forwarded = h.fwd_cnt;
@@ -125,6 +135,7 @@ size_t Vsock::put(Chain& chain, Connection& c, uint16_t op, uint32_t flags) {
 }
 
 size_t Vsock::put_data(Chain& chain, Connection& c) {
+    if (chain.writable() <= sizeof(VirtioVsockHdr)) return 0;
     const size_t room = chain.writable() - sizeof(VirtioVsockHdr), credit = c.credit();
     size_t done = 0;
     bool ended = false;
@@ -152,7 +163,7 @@ bool Vsock::has_output() const {
 }
 
 size_t Vsock::output(Chain& chain) {
-    if (chain.writable() <= sizeof(VirtioVsockHdr)) return 0;
+    if (chain.writable() < sizeof(VirtioVsockHdr)) return 0;
     if (!_refused.empty()) {
         const VirtioVsockHdr h = _refused.back();
         _refused.pop_back();
@@ -182,6 +193,7 @@ size_t Vsock::output(Chain& chain) {
 }
 
 void Vsock::reset() {
+    _conn_map.clear();
     _connections.clear();
     _refused.clear();
 }
@@ -192,6 +204,7 @@ void Vsock::add_fds(usr::Vec<pollfd>& fds) {
             ++i;
             continue;
         }
+        _conn_map.erase(conn_key(_connections[i]->guest_port, _connections[i]->host_port));
         std::swap(_connections[i], _connections.back());
         _connections.pop_back();
     }
@@ -224,9 +237,13 @@ void Vsock::service(const pollfd* fds) {
         uint32_t peer = 0;
         uint16_t peer_port = 0;
         for (int fd; listeners[i].revents && (fd = _ports[i].accept(peer, peer_port)) >= 0;) {
+            if (_connections.size() >= kMaxConnections) {
+                close(fd);
+                continue;
+            }
             do ++_next_port; // above those that services of the host have
             while (_next_port <= 0xFFFF || find(_ports[i].guest, _next_port));
-            _connections.emplace_back(new Connection{.guest_port = _ports[i].guest, .host_port = _next_port, .in = fd, .out = fd, .state = Connection::kAsked, .reply = kVirtioVsockRequest});
+            add_connection(std::unique_ptr<Connection>(new Connection{.guest_port = _ports[i].guest, .host_port = _next_port, .in = fd, .out = fd, .state = Connection::kAsked, .reply = kVirtioVsockRequest}));
         }
     }
 }

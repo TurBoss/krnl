@@ -17,11 +17,12 @@ static uint32_t low16(uint64_t r) { return static_cast<uint16_t>(r); }
 void Ems::install(uint32_t mib) {
     _total = mib * (1024u * 1024u / kPage);
     if (!_total) return;
+    _page_owned.assign(_total, 0);
     for (uint32_t i = _total; i; --i) _free.push_back(static_cast<uint16_t>(i - 1u));
     _handles[0].used = true;
     // The header of a device driver: its name, then a jump to the BIOS's stub of the vector
     constexpr uint16_t kHeader = kRom + kRomEms / 16u, kName = 0x0A, kEntry = 0x12;
-    memcpy(_vm.at(linear(kHeader, kName), kNameBytes), kDevice, kNameBytes);
+    _vm.copy_to(linear(kHeader, kName), kDevice, kNameBytes);
     const uint16_t stub = kVector * kStub;
     const uint8_t jump[] = {0xEA, static_cast<uint8_t>(stub), static_cast<uint8_t>(stub >> 8), static_cast<uint8_t>(kRom & 0xFFu), kRom >> 8};
     _vm.put(linear(kHeader, kEntry), jump);
@@ -125,11 +126,18 @@ uint8_t Ems::resize(Handle& h, uint32_t pages) {
     if (pages && !_memory.host && !_vm.create_memory(uint64_t{_total} * kPage, _memory)) return kNotFree;
     Map map = _map;
     while (h.pages.size() > pages) {
+        const uint16_t freed = h.pages.back();
         for (uint16_t& p : map.pages)
-            if (p == h.pages.back()) p = kNone;
-        _free.push_back(h.pages.back()), h.pages.pop_back();
+            if (p == freed) p = kNone;
+        _page_owned[freed] = 0;
+        _free.push_back(freed), h.pages.pop_back();
     }
-    while (h.pages.size() < pages) h.pages.push_back(_free.back()), _free.pop_back();
+    while (h.pages.size() < pages) {
+        const uint16_t alloc = _free.back();
+        _free.pop_back();
+        _page_owned[alloc] = 1;
+        h.pages.push_back(alloc);
+    }
     return set(map) ? kOk : kBadMap;
 }
 
@@ -155,7 +163,7 @@ uint8_t Ems::names(abi::VmRegs& g) {
     if (function == 0x53) {
         Handle* const h = handle(g.rdx);
         if (!h) return kBadHandle;
-        if (sub == 0) return memcpy(_vm.at(to, kNameBytes), h->name, kNameBytes), kOk;
+        if (sub == 0) return _vm.copy_to(to, h->name, kNameBytes) ? kOk : kTooFar;
         if (sub != 1) return kBadSubfunction;
         if (memcmp(name.text, nothing.text, kNameBytes) != 0 && find(name) < _handles.size()) return kNameExists;
         return memcpy(h->name, name.text, kNameBytes), kOk;
@@ -181,9 +189,12 @@ uint8_t Ems::names(abi::VmRegs& g) {
 bool Ems::set(const Map& map) {
     for (uint32_t i = 0; i < kWindows; ++i) {
         const uint16_t page = map.pages[i];
+        if (page != kNone && (!_memory.host || page >= _total || !_page_owned[page])) return false;
+    }
+    for (uint32_t i = 0; i < kWindows; ++i) {
+        const uint16_t page = map.pages[i];
         if (page == _map.pages[i]) continue;
         const uint64_t at = linear(kFrame, 0) + uint64_t{i} * kPage;
-        if (page != kNone && page >= _total) return false;
         if (!(page == kNone ? _vm.map(at, kPage, true) : _vm.show(at, kPage, _memory, uint64_t{page} * kPage))) return false;
         _map.pages[i] = page;
     }
@@ -251,6 +262,7 @@ template <class F> uint8_t Ems::each(const Region& r, uint32_t bytes, F&& f) {
     if (!h) return kBadHandle;
     if (r.offset >= kPage) return 0x95;
     if (uint64_t{r.place} * kPage + r.offset + bytes > uint64_t{h->pages.size()} * kPage) return kBeyond;
+    if (bytes && !_memory.host) return kBeyond;
     uint32_t at = r.offset;
     for (size_t page = r.place; bytes; ++page, at = 0) {
         const uint32_t n = bytes < kPage - at ? bytes : kPage - at;

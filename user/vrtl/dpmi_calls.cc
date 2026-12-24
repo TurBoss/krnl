@@ -8,6 +8,8 @@
 
 #include "libc/stdio.h"
 
+#include <iterator>
+
 namespace vrtl {
 
 using namespace hw;
@@ -175,13 +177,15 @@ void Dpmi::protected_return(abi::VmRegs& g, bool exception) {
 void Dpmi::callback(abi::VmRegs& g, uint32_t index) {
     const Callback& c = _callbacks[index];
     if (!c.code.selector) return broken(g, "a call of a freed callback");
+    uint64_t* const stack_desc = descriptor(c.stack);
+    if (!stack_desc) return broken(g, "invalid callback stack selector");
     const uint32_t block = address(c.block.selector, c.block.offset);
     RealCall r{};
     store(g, r);
     r.cs = kRom, r.ip = static_cast<uint16_t>(kDpmiStubs + (kFirstCallback + index) * kDpmiStub), r.ss = g.ss.selector, r.sp = static_cast<uint16_t>(g.rsp);
     _vm.put(block, r);
     if (!save(g, Kind::kCallback, block)) return broken(g, "too many nested interrupts");
-    set_base(*descriptor(c.stack), static_cast<uint32_t>(r.ss) << 4);
+    set_base(*stack_desc, static_cast<uint32_t>(r.ss) << 4);
     update(c.stack);
     const uint32_t flags = static_cast<uint32_t>(g.rflags);
     enter_protected(g, c.code);
@@ -194,6 +198,7 @@ void Dpmi::callback(abi::VmRegs& g, uint32_t index) {
 // --- Exceptions ---
 
 void Dpmi::exception(abi::VmRegs& g, uint32_t vector, uint32_t error) {
+    if (vector >= std::size(_exceptions)) return broken(g, "bad exception");
     const Address& to = _exceptions[vector];
     if (to.selector == kHostSelector) {
         if (vector < 8 && vector != 6) return interrupt(g, vector);

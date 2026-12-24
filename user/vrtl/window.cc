@@ -64,7 +64,7 @@ void Window::close() {
 // A window has the usual size of the mode; without a desktop the picture fills the display as far as whole pixels do.
 void Window::fit() {
     Picture& p = _picture;
-    if (!_drm.width) return;
+    if (!_drm.width || !p.width || !p.height || !p.sx || !p.sy) return;
     while ((p.width * p.sx > _drm.width || p.height * p.sy > _drm.height) && (p.sx > 1 || p.sy > 1)) p.sx = (p.sx + 1u) / 2u, p.sy = (p.sy + 1u) / 2u;
     const uint32_t x = _drm.width / (p.width * p.sx), y = _drm.height / (p.height * p.sy), n = x < y ? x : y;
     if (_session < 0 && n > 1) p.sx *= n, p.sy *= n;
@@ -140,11 +140,15 @@ void Window::frame(Machine& machine, uint64_t now) {
         if (_surface) close();
         return;
     }
-    machine.vga().render(machine.vm(), now, _picture);
+    if (!machine.vga().render_if_changed(machine.vm(), now, _picture, !_surface)) {
+        keys(machine);
+        return;
+    }
     if (!_drm.open()) return fail();
     if (!_surface) connect();
     fit();
     const uint32_t width = _picture.width * _picture.sx, height = _picture.height * _picture.sy;
+    if (!width || !height) return;
     if (((!_surface || width != _width || height != _height) && !open(width, height)) || !draw()) return fail();
     keys(machine);
 }

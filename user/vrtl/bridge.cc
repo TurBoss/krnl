@@ -68,7 +68,15 @@ void Bridge::flush() {
 bool Bridge::deliver() {
     while (_at < _in) {
         abi::NetPortFrame h;
+        if (_in - _at < sizeof(h)) {
+            _at = _in;
+            break;
+        }
         memcpy(&h, received() + _at, sizeof(h));
+        if (h.bytes > _in - _at - sizeof(h)) {
+            _at = _in;
+            break;
+        }
         if (!_link.room()) return false;
         _link.send({received() + _at + sizeof(h), h.bytes, nullptr, 0});
         _at += static_cast<uint32_t>(sizeof(h)) + h.bytes;

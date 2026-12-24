@@ -42,7 +42,16 @@ void VirtioSound::work() {
                 (void)chain.put(0, code);
                 give(kVirtioSoundControl, chain, written);
             }
-            for (auto chain = std::make_unique<Chain>(); take(kVirtioSoundTx, *chain); chain = std::make_unique<Chain>()) queue_samples(std::move(chain));
+            uint32_t tx_limit = 0;
+            {
+                Guard qg(queue(kVirtioSoundTx).mutex);
+                tx_limit = queue(kVirtioSoundTx).size;
+            }
+            for (uint32_t popped = 0; popped < tx_limit; ++popped) {
+                auto chain = std::make_unique<Chain>();
+                if (!take(kVirtioSoundTx, *chain)) break;
+                queue_samples(std::move(chain), tx_limit);
+            }
             for (Stream& s : _streams) {
                 if (!running() && s.out) s.out.close(_ring);
                 if (s.started) play(s), busy = true;
@@ -117,9 +126,9 @@ void VirtioSound::finish(const Buffer& b, uint32_t status, uint32_t latency) {
     give(kVirtioSoundTx, *b.chain, sizeof(st));
 }
 
-void VirtioSound::queue_samples(std::unique_ptr<Chain> chain) {
+void VirtioSound::queue_samples(std::unique_ptr<Chain> chain, uint32_t limit) {
     uint32_t number = 0;
-    const bool ok = chain->get(0, number) && number < kStreams && _streams[number].out;
+    const bool ok = chain->get(0, number) && number < kStreams && _streams[number].out && _streams[number].buffers.size() < limit;
     Buffer b{std::move(chain)};
     if (ok) _streams[number].buffers.push_back(std::move(b));
     else finish(b, kVirtioSoundBadMessage, 0);
@@ -128,6 +137,7 @@ void VirtioSound::queue_samples(std::unique_ptr<Chain> chain) {
 void VirtioSound::play(Stream& s) {
     constexpr size_t kHeader = sizeof(uint32_t);
     for (Buffer& b : s.buffers) {
+        if (b.done) continue;
         const size_t bytes = b.chain->readable() - kHeader;
         while (b.copied < bytes) {
             const size_t left = bytes - b.copied;
@@ -139,12 +149,14 @@ void VirtioSound::play(Stream& s) {
             b.copied += n, s.written += n;
         }
         if (b.copied < bytes) break;
-        if (!b.end) b.end = s.written;
+        b.end = s.written;
+        b.done = true;
     }
     const uint32_t queued = s.out.queued();
-    size_t played = 0;
-    for (; played < s.buffers.size() && s.buffers[played].end && s.buffers[played].end + queued <= s.written; ++played) finish(s.buffers[played], kVirtioSoundOk, 0);
-    s.buffers.erase(s.buffers.begin(), s.buffers.begin() + static_cast<ptrdiff_t>(played));
+    while (!s.buffers.empty() && s.buffers.front().done && s.buffers.front().end + queued <= s.written) {
+        finish(s.buffers.front(), kVirtioSoundOk, 0);
+        s.buffers.pop_front();
+    }
 }
 
 } // namespace vrtl

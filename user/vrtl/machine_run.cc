@@ -50,9 +50,14 @@ void Machine::take_input(int ms) {
     // The guest may not have read what came before; DOS reads a file or pipe itself.
     const bool input = !_console.at_end() && _console.is_terminal(), typing = input && _firmware->room(*this);
     if (!typing) {
+        if (!ms) return;
         constexpr int kFullMs = 100;
+        if (input && !_console.waits(0)) {
+            _console.waits(ms);
+            return;
+        }
         if (input && (ms < 0 || ms > kFullMs)) ms = kFullMs;
-        if (ms) poll(nullptr, 0, ms);
+        poll(nullptr, 0, ms);
         return;
     }
     if (!_console.waits(ms)) return;

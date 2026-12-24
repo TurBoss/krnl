@@ -73,7 +73,11 @@ void Bios::keyboard_irq() {
 // A person sees a full buffer, a paste does not. Programs with their own handler do not fill it.
 bool Bios::room(Machine& machine) const {
     const uint32_t handler = static_cast<uint32_t>(kRom) << 16 | (kHandlers + kKeyboard * kHandler);
-    const uint32_t bytes = bda<uint16_t>(kKeysStop) - bda<uint16_t>(kKeysStart), used = _vm.get<uint32_t>(0x09 * 4u) == handler ? (bda<uint16_t>(kTail) + bytes - bda<uint16_t>(kHead)) % bytes / 2u : 0u;
+    const uint16_t start = bda<uint16_t>(kKeysStart), stop = bda<uint16_t>(kKeysStop);
+    if (stop <= start) return false;
+    const uint32_t bytes = stop - start;
+    if (bytes < 2 || bytes > 0x1000) return false;
+    const uint32_t used = _vm.get<uint32_t>(0x09 * 4u) == handler ? (bda<uint16_t>(kTail) + bytes - bda<uint16_t>(kHead)) % bytes / 2u : 0u;
     return (machine.ps2().keys() + 1u) / 2u + used + 1u < bytes / 2u; // make and release
 }
 

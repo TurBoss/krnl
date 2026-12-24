@@ -20,7 +20,7 @@ void KvmClock::start(uint32_t tsc_khz) {
     _tsc = rdtsc();
     _realtime = static_cast<uint64_t>(now.tv_sec) * kSecond + static_cast<uint64_t>(now.tv_nsec);
     // The multiplier takes all of its 32 bits.
-    uint64_t ns = kNsPerMs, ticks = tsc_khz;
+    uint64_t ns = kNsPerMs, ticks = tsc_khz ? tsc_khz : 1u;
     for (; ns >= ticks; ticks *= 2) ++_shift;
     for (; ns * 2u < ticks; ns *= 2) --_shift;
     _multiplier = static_cast<uint32_t>((ns << 32) / ticks);
