@@ -10,7 +10,6 @@ namespace snd {
 namespace {
 
 constexpr uint32_t kPackets = 64;   // queued ahead
-constexpr uint32_t kWaitMs = 100;   // without any packet leaving the device is gone or stuck
 
 struct UsbAudioDev {
     SndDev       base{};
@@ -33,16 +32,9 @@ bool usb_audio_set_volume(SndDev* self, uint8_t vol) {
 bool room(UsbAudioDev* d) {
     usb::UsbPipe& p = d->pipe;
     usb::UsbXfer x{};
-    for (;;) {
-        while (usb::usb_pipe_next(d->hcd, &p, &x)) {}
-        if (p.tail - p.head < p.slots) return true;
-        uint32_t ms = 0;
-        for (const uint32_t done = p.done; p.done == done && ms < kWaitMs;) {
-            if (usb::usb_pipe_wait(d->hcd, &p, 10u)) ms += 10u;
-            d->hcd->pipe_poll(d->hcd, &p);
-        }
-        if (ms >= kWaitMs) return false;
-    }
+    d->hcd->pipe_poll(d->hcd, &p);
+    while (usb::usb_pipe_next(d->hcd, &p, &x)) {}
+    return p.tail - p.head < p.slots;
 }
 
 // The sample rate need not be a multiple of the packet rate.

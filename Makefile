@@ -1456,7 +1456,7 @@ USB_HDRS := user/common/klog.h usb/core/usb.h usb/core/usb_client.h usb/usb-srv/
 PCI_CLIENT_H := user/common/pci_client.h user/common/klog.h user/common/ring_client.h
 BLK_DRV_H := blk/drivers/blk_drv.h $(PCI_CLIENT_H)
 HID_DRV_H := $(HW_HDRS) hid/drivers/hid_drv.h $(PCI_CLIENT_H)
-SND_DRV_H := snd/drivers/snd_drv.h $(PCI_CLIENT_H)
+SND_DRV_H := snd/drivers/snd_drv.h snd/snd-srv/convert.h user/common/pcm_position.h $(PCI_CLIENT_H)
 FW_OHCI_H := firewire/ohci/ohci.h $(PCI_CLIENT_H)
 
 BLK_DRV_OBJS := \
@@ -2084,7 +2084,7 @@ build/$(ARCH)/libGL.so: $(GL_PIC_OBJS) build/$(ARCH)/libc.so
 	@mkdir -p $(dir $@)
 	$(LD) -shared -z now -z max-page-size=4096 --soname=libGL.so -nostdlib -o $@ $(GL_PIC_OBJS) build/$(ARCH)/libc.so
 
-$(PIC_DIR)/sdl.o: user/libsdl/sdl.cc include/SDL/SDL.h $(ABI_HDRS) $(LIBC_HDRS)
+$(PIC_DIR)/sdl.o: user/libsdl/sdl.cc user/common/pcm_stream.h user/common/pcm_position.h include/SDL/SDL.h $(ABI_HDRS) $(LIBC_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_PIC_CXXFLAGS) -Iinclude/libc -c $< -o $@
 
@@ -2650,10 +2650,15 @@ $(USER_DIR)/snd_mpu401.o: snd/drivers/mpu401/driver.cc $(SND_DRV_H) user/common/
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
-$(USER_DIR)/snd-srv.elf: snd/snd-srv/main.cc snd/snd-srv/convert.h user/common/vec.h $(SND_DRV_H) $(SND_DRV_OBJS) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h $(USER_LIB) $(USER_LD)
+SND_SRV_OBJS := $(patsubst %,$(USER_DIR)/snd-srv_%.o,main card fm opl3 output stream)
+
+$(SND_SRV_OBJS): $(USER_DIR)/snd-srv_%.o: snd/snd-srv/%.cc $(wildcard snd/snd-srv/*.h) user/common/vec.h user/common/mem.h $(SND_DRV_H) $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 	@mkdir -p $(dir $@)
-	$(CXX) $(USER_CXXFLAGS) -Isnd -c snd/snd-srv/main.cc -o $(USER_DIR)/snd-srv.o
-	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/snd-srv.o $(SND_DRV_OBJS) $(USER_LIB)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd-srv.elf: $(SND_SRV_OBJS) $(SND_DRV_OBJS) $(USER_LIB) $(USER_LD)
+	@mkdir -p $(dir $@)
+	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(SND_SRV_OBJS) $(SND_DRV_OBJS) $(USER_LIB)
 
 BT_HDRS := \
 	bt/core/bt_types.h \
@@ -3840,7 +3845,7 @@ $(USER_GL_LIB): $(USER_DIR)/gl_ctx.o $(USER_DIR)/gl_state.o $(USER_DIR)/gl_tex.o
 
 USER_GL_LIBS := $(USER_GL_LIB) $(RIVR_JIT_LIB) $(if $(RIVR_JIT_BACKEND),$(LIBCXX_LIB))
 
-$(USER_DIR)/sdl.o: user/libsdl/sdl.cc include/SDL/SDL.h include/SDL/SDL_audio.h include/SDL/SDL_endian.h include/GL/gl.h $(ABI_HDRS) $(LIBC_HDRS)
+$(USER_DIR)/sdl.o: user/libsdl/sdl.cc user/common/pcm_stream.h user/common/pcm_position.h include/SDL/SDL.h include/SDL/SDL_audio.h include/SDL/SDL_endian.h include/GL/gl.h $(ABI_HDRS) $(LIBC_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iinclude/libc -c $< -o $@
 

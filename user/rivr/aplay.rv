@@ -75,34 +75,16 @@ fn make_ctl_path(*u8 dst, u32 card) {
     dst[17] = ('0' as u32 + (card & 3)) as u8;
 }
 
-fn bool set_number(u32 card, *u8 name, u32 value) {
-    [24]u8 cpath;
-    make_ctl_path(&cpath[0], card);
-    [32]u8 cmd;
-    isize p = 0;
-    while name[p] != 0 {
-        cmd[p] = name[p];
-        p += 1;
-    }
-    u32 div = 1000000000;
-    while (div > 1 && value / div == 0) div /= 10;
-    while div > 0 {
-        cmd[p] = ('0' as u32 + (value / div) % 10) as u8;
-        p += 1;
-        div /= 10;
-    }
-    cmd[p] = '\n';
-    p += 1;
-    i64 fd = krnl_open(&cpath[0], O_WRONLY);
-    if (fd < 0) return false;
-    i64 w = krnl_write(fd, &cmd[0], p as i64);
-    krnl_close(fd);
-    w == p as i64
-}
-
-// What the samples written to the card look like
-fn bool set_format(u32 card, u32 rate, u32 ch, u32 bits) {
-    set_number(card, "rate ", rate) && set_number(card, "channels ", ch) && set_number(card, "bits ", bits)
+// What the samples written to the stream look like: PcmParams at the file offset kPcmParams of abi/audio.h
+fn bool set_format(i64 fd, u32 rate, u32 ch, u32 bits) {
+    [8]u8 params;
+    wr_u32_le(&params[0], rate);
+    wr_u16_le(&params[4], ch as u16);
+    wr_u16_le(&params[6], bits as u16);
+    i64 r = KRNL_ERR_AGAIN;
+    while (r == KRNL_ERR_AGAIN)
+        r = krnl_ring_call_flags(KRNL_OP_WRITE, KRNL_SQE_WAIT_REPLY, fd as u32, (&params[0]) as usize as u64, 8, 0, 0, 0, 1 as u64 << 60);
+    r == 8
 }
 
 fn bool write_all(i64 fd, *u8 p, i64 n) {
@@ -137,7 +119,7 @@ fn isize play_tone(u32 card, u32 freq, u32 ms) {
         return 1;
     }
     u32 rate = 48000;
-    set_format(card, rate, 2, 16);
+    set_format(afd, rate, 2, 16);
     u32 total_frames = (rate * ms) / 1000;
     u32 half_period = rate / (freq * 2);
     if (half_period == 0) half_period = 1;
@@ -215,18 +197,18 @@ fn isize play_wav(u32 card, *u8 path, *u32 out_frames) {
         print("aplay: unsupported WAV format (PCM only)");
         return 1;
     }
-    if !set_format(card, sr, ch as u32, bps as u32) {
-        krnl_close(fd);
-        printf("aplay: card%d refuses %d Hz, %d channels, %d bits\n", card as i64, sr as i64, ch as i64, bps as i64);
-        return 1;
-    }
-
     [24]u8 ppath;
     make_pcm_path(&ppath[0], card);
     i64 afd = krnl_open(&ppath[0], O_WRONLY);
     if afd < 0 {
         krnl_close(fd);
         printf("aplay: cannot open %s\n", &ppath[0]);
+        return 1;
+    }
+    if !set_format(afd, sr, ch as u32, bps as u32) {
+        krnl_close(afd);
+        krnl_close(fd);
+        printf("aplay: card%d refuses %d Hz, %d channels, %d bits\n", card as i64, sr as i64, ch as i64, bps as i64);
         return 1;
     }
 
@@ -325,8 +307,8 @@ fn isize run_selftest() {
         krnl_close(mfd);
         i64 mr = krnl_open("/dev/snd/controlC0", O_RDONLY);
         if mr >= 0 {
-            [160]u8 mb;
-            i64 mn = krnl_read(mr, &mb[0], 159);
+            [256]u8 mb;
+            i64 mn = krnl_read(mr, &mb[0], 255);
             krnl_close(mr);
             if (mn > 0 && has_substr(&mb[0], mn as isize, "vol=75")) {
                 vol_ok = true;
@@ -377,16 +359,16 @@ fn isize run_selftest() {
 
     // 4. Verify /dev/snd/controlC0 reports frames > 0
     bool ctl_ok = false;
-    [160]u8 cbuf;
+    [256]u8 cbuf;
     cbuf[0] = 0;
     i64 cfd = krnl_open("/dev/snd/controlC0", O_RDONLY);
     if cfd >= 0 {
-        i64 cn = krnl_read(cfd, &cbuf[0], 159);
+        i64 cn = krnl_read(cfd, &cbuf[0], 255);
         krnl_close(cfd);
         if cn > 0 {
             cbuf[cn as isize] = 0;
-            if (has_substr(&cbuf[0], cn as isize, "frames=") &&
-                !has_substr(&cbuf[0], cn as isize, "frames=0\n")) {
+            if (has_substr(&cbuf[0], cn as isize, " frames=") &&
+                !has_substr(&cbuf[0], cn as isize, " frames=0 ")) {
                 ctl_ok = true;
             }
         }

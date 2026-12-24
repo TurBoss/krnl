@@ -585,6 +585,7 @@ constexpr uint8_t kPciClassStorage    = 0x01u;
 constexpr uint8_t kPciClassNetwork    = 0x02u;
 constexpr uint8_t kPciClassDisplay    = 0x03u;
 constexpr uint8_t kPciClassMultimedia = 0x04u;
+constexpr uint8_t kPciSubHda = 0x03u;
 constexpr uint8_t kPciClassBridge     = 0x06u;
 constexpr uint8_t kPciSubCardBus      = 0x07u;
 constexpr uint8_t kPciClassSerial     = 0x0Cu;

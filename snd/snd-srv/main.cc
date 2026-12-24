@@ -1,12 +1,11 @@
-// ALSA-style multi-card audio server (/dev/snd/pcmC*D0p, controlC*, seq)
+// Audio server: /dev/snd/pcmC*D0p and D0c, controlC*, seq, opl3 and midi
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "abi/audio.h"
 #include "abi/modinfo.h"
-#include "common/ring_client.h"
-#include "drivers/snd_drv.h"
-#include "snd-srv/convert.h"
+#include "common/shm_map.h"
+#include "snd-srv/card.h"
+#include "snd-srv/fm.h"
 
 KRNL_MOD_NAME("snd-srv");
 KRNL_MOD_ROLE("snd");
@@ -21,94 +20,182 @@ KRNL_MATCH_DT("rk817-audio");
 
 namespace {
 
-usr::ShmVaMap g_shm;
+enum class Node : uint8_t { kPcm, kCapture, kControl, kSeq, kOpl3, kMidi };
 
-char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint32_t len = 0) {
-    if (off > 4096u || len > 4096u - off) return nullptr;
-    return g_shm.map(ring, shm_id);
-}
-
-bool starts_with(const char* s, size_t len, const char* pre) {
-    size_t i = 0;
-    while (pre[i] != '\0') {
-        if (i >= len || s[i] != pre[i]) return false;
-        ++i;
-    }
-    return true;
-}
-
-uint32_t parse_dec(const char* s, size_t len, size_t& pos) {
-    while (pos < len && s[pos] == ' ') ++pos;
-    uint32_t v = 0;
-    while (pos < len && s[pos] >= '0' && s[pos] <= '9') {
-        v = v * 10u + static_cast<uint32_t>(s[pos] - '0');
-        ++pos;
-    }
-    return v;
-}
-
-struct CardState {
-    snd::SndDev* drv = nullptr;
-    int32_t      ep_pcm = -1;
-    int32_t      ep_cap = -1;
-    bool         capture_open = false;
-    int32_t      ep_ctl = -1;
-    uint8_t      volume = 80;
-    uint8_t      mute = 0;
-    snd::PcmFormat format{}; // what programs write
-    snd::PcmConvert convert{};
-    usr::Vec<uint8_t> converted{};
-    uint64_t     frames_played = 0;
-    uint64_t     frames_recorded = 0;
-
-    snd::PcmFormat hw_format() const { return {drv->sample_rate, drv->channels, drv->bits}; }
-    void apply_format(abi::IoRing& ring) {
-        if (drv->set_rate) (void)drv->set_rate(drv, ring, format.rate);
-        convert.set(format, hw_format());
-    }
+struct Endpoint {
+    int32_t handle;
+    Node node;
+    uint8_t card;
 };
 
-// Some drivers wait for room, others take what fits
-bool write_hw(snd::SndDev* drv, abi::IoRing& ring, const uint8_t* p, size_t n) {
-    for (uint32_t waits = 0; n;) {
-        const int32_t r = drv->write_pcm(drv, ring, p, n);
-        if (r < 0 || (r == 0 && ++waits > 500u)) return false;
-        if (r == 0) usr::sleep_ms(ring, 2);
-        else p += r, n -= static_cast<size_t>(r), waits = 0;
+class Server {
+public:
+    explicit Server(abi::IoRing& ring) : _ring(ring) {}
+    bool init(); // false: nothing plays
+    [[noreturn]] void run();
+
+private:
+    void serve(Node node, uint32_t card = 0);
+    int32_t answer(const Endpoint& e, const abi::IpcMsg& msg);
+    int32_t pcm(snd::Card& card, const abi::IpcMsg& msg, char* buf);
+    int32_t seq(const char* p, size_t n);
+    int32_t read_text(const Endpoint& e, const abi::IpcMsg& msg, char* buf);
+
+    abi::IoRing& _ring;
+    usr::ShmVaMap _shm;
+    snd::Card _cards[snd::kMaxSndCards]{};
+    size_t _card_count = 0;
+    snd::Fm _fm{};
+    snd::MidiDev* _midi = nullptr;
+    usr::Vec<Endpoint> _endpoints{};
+    uint32_t _seq_card = 0, _seq_events = 0;
+};
+
+void Server::serve(Node node, uint32_t card) {
+    char path[32];
+    size_t n = 0;
+    uint32_t flags = 0;
+    switch (node) {
+    case Node::kPcm: n = usr::fmt_buf(path, "/dev/snd/pcmC%uD0p", card), flags = abi::kServeOpenNotify | abi::kServeStreaming; break;
+    case Node::kCapture: n = usr::fmt_buf(path, "/dev/snd/pcmC%uD0c", card), flags = _cards[card].drv->stop_capture ? abi::kServeOpenNotify : 0u; break;
+    case Node::kControl: n = usr::fmt_buf(path, "/dev/snd/controlC%u", card); break;
+    case Node::kSeq: n = usr::fmt_buf(path, "/dev/snd/seq"); break;
+    case Node::kOpl3: n = usr::fmt_buf(path, "/dev/snd/opl3"), flags = abi::kServeOpenNotify; break;
+    case Node::kMidi: n = usr::fmt_buf(path, "/dev/snd/midi"); break;
     }
+    const int32_t handle = usr::ring_call(_ring, usr::with_mode(usr::make_sqe(abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(path), static_cast<uint32_t>(n), flags, 240), 0660, abi::kGidAudio));
+    if (handle >= 0) (void)_endpoints.push({handle, node, static_cast<uint8_t>(card)});
+}
+
+bool Server::init() {
+    snd::SndDev* probed[snd::kMaxSndCards]{};
+    const size_t found = snd::probe_all_snd(_ring, probed, snd::kMaxSndCards);
+    for (size_t i = 0; i < found; ++i)
+        if (_cards[_card_count].init(probed[i], static_cast<uint32_t>(_card_count))) ++_card_count;
+    _fm.init(snd::probe_opl3_isa(_ring), _card_count ? &_cards[0] : nullptr);
+    _midi = snd::probe_mpu401_isa(_ring);
+    for (uint32_t i = 0; i < _card_count; ++i) {
+        serve(Node::kPcm, i);
+        if (_cards[i].drv->read_pcm) serve(Node::kCapture, i);
+        serve(Node::kControl, i);
+    }
+    if (_fm.available()) serve(Node::kOpl3);
+    if (_midi) serve(Node::kMidi);
+    if (_endpoints.empty()) return false;
+    serve(Node::kSeq);
     return true;
 }
 
-int32_t write_pcm(CardState& c, abi::IoRing& ring, const uint8_t* data, uint32_t bytes) {
-    const uint32_t gain = c.mute ? 0u : c.drv->set_volume ? 100u : c.volume;
-    bool ok = false;
-    if (gain == 100u && c.convert.same() && bytes % c.format.frame() == 0) {
-        ok = write_hw(c.drv, ring, data, bytes);
-    } else {
-        c.converted.clear();
-        ok = c.convert.run(data, bytes, gain, c.converted) && write_hw(c.drv, ring, c.converted.data(), c.converted.size());
+int32_t Server::pcm(snd::Card& card, const abi::IpcMsg& msg, char* buf) {
+    const auto op = static_cast<abi::OpCode>(msg.op);
+    if (op == abi::OpCode::kOpen) {
+        const snd::Stream* const s = card.open(msg.client_id);
+        return s ? static_cast<int32_t>(s->id()) : abi::kErrNoMem;
     }
-    if (!ok) return abi::kErrIo;
-    c.frames_played += bytes / c.format.frame();
-    return static_cast<int32_t>(bytes);
+    snd::Stream* const s = card.find(msg.fid);
+    if (!s) return abi::kErrInval;
+    if (op == abi::OpCode::kClose) return card.close(*s), 0;
+    if (op == abi::OpCode::kRead) {
+        abi::PcmInfo info{};
+        if (msg.file_offset != abi::kPcmParams || msg.len < sizeof(info) || !buf) return abi::kErrInval;
+        const int32_t r = s->info(_ring, *card.drv, info);
+        if (r > 0) __builtin_memcpy(buf, &info, sizeof(info));
+        return r;
+    }
+    if (op != abi::OpCode::kWrite || !buf || !msg.len) return abi::kErrInval;
+    if (msg.file_offset == abi::kPcmStart) {
+        const int32_t r = s->shared() ? card.start(_ring, *s) : abi::kErrInval;
+        return r < 0 ? r : static_cast<int32_t>(msg.len);
+    }
+    if (msg.file_offset == abi::kPcmParams) {
+        abi::PcmParams p{};
+        if (msg.len != sizeof(p)) return abi::kErrInval;
+        __builtin_memcpy(&p, buf, sizeof(p));
+        return s->set_params(p);
+    }
+    return msg.shm_id ? s->write(_ring, *card.drv, _shm, msg) : abi::kErrInval;
 }
 
-void play_synth_tone(CardState& c, abi::IoRing& ring, uint32_t freq_hz, uint32_t dur_ms) {
-    if (freq_hz < 20u) freq_hz = 440u;
-    if (freq_hz > 24000u) freq_hz = 24000u;
-    if (dur_ms == 0u) dur_ms = 20u;
-    if (dur_ms > 2000u) dur_ms = 2000u;
-    const snd::PcmFormat hw = c.hw_format(), tone{hw.rate, 1, 16};
-    const uint32_t total = tone.rate * dur_ms / 1000u, half = tone.rate / (freq_hz * 2u) ? tone.rate / (freq_hz * 2u) : 1u;
-    snd::PcmConvert convert;
-    convert.set(tone, hw);
-    usr::Vec<uint8_t> out;
-    for (uint32_t i = 0; i < total; ++i) {
-        const uint16_t s = static_cast<uint16_t>(i / half & 1u ? 10000 : -10000);
-        const uint8_t le[2] = {static_cast<uint8_t>(s), static_cast<uint8_t>(s >> 8)};
-        if (!convert.run(le, 2, c.mute ? 0u : c.drv->set_volume ? 100u : c.volume, out)) return;
+int32_t Server::seq(const char* p, size_t n) {
+    uint32_t v[2]{};
+    size_t at = 5, found = 0;
+    for (; found < 2u && at < n && p[at] >= '0' && p[at] <= '9'; ++found) {
+        for (; at < n && p[at] >= '0' && p[at] <= '9'; ++at) v[found] = v[found] * 10u + static_cast<uint32_t>(p[at] - '0');
+        while (at < n && p[at] == ' ') ++at;
     }
-    if (write_hw(c.drv, ring, out.data(), out.size())) c.frames_played += total;
+    if (n > 5u && !__builtin_memcmp(p, "card ", 5) && found && v[0] < _card_count) return _seq_card = v[0], static_cast<int32_t>(n);
+    if (n <= 5u || __builtin_memcmp(p, "note ", 5) || !found || !_card_count) return abi::kErrInval;
+    constexpr uint32_t kMinHz = 20, kMaxHz = 24000, kMaxMs = 2000;
+    const uint32_t hz = v[0] < kMinHz ? 440u : v[0] > kMaxHz ? kMaxHz : v[0], ms = v[1] > kMaxMs ? kMaxMs : v[1];
+    if (!_cards[_seq_card].beep(_ring, hz, ms ? ms : 20u)) return abi::kErrIo;
+    ++_seq_events;
+    return static_cast<int32_t>(n);
+}
+
+int32_t Server::read_text(const Endpoint& e, const abi::IpcMsg& msg, char* buf) {
+    char out[1024];
+    size_t n = 0;
+    switch (e.node) {
+    case Node::kControl: n = _cards[e.card].status(out, sizeof(out)); break;
+    case Node::kOpl3: n = _fm.status(msg.fid, out, sizeof(out)); break;
+    case Node::kSeq: n = usr::fmt_buf(out, "cards=%u active_card=%u events=%u\n", static_cast<unsigned>(_card_count), _seq_card, _seq_events); break;
+    default: return abi::kErrInval;
+    }
+    return static_cast<int32_t>(usr::read_slice(out, n, msg.file_offset, buf, msg.len));
+}
+
+int32_t Server::answer(const Endpoint& e, const abi::IpcMsg& msg) {
+    const auto op = static_cast<abi::OpCode>(msg.op);
+    char* buf = nullptr;
+    if (!msg.shm_id) buf = const_cast<char*>(msg.data);
+    else if (char* const shm = _shm.map(_ring, msg.shm_id, 0)) buf = shm + msg.shm_offset;
+    if (!msg.shm_id && msg.len > sizeof(msg.data)) buf = nullptr;
+    snd::Card& card = _cards[e.card];
+    if (e.node == Node::kPcm) return pcm(card, msg, buf);
+    if (e.node == Node::kCapture) return card.capture(_ring, msg, buf);
+    if (e.node == Node::kOpl3 && op == abi::OpCode::kOpen) return _fm.open();
+    if (e.node == Node::kOpl3 && op == abi::OpCode::kClose) return _fm.close(_ring, msg.fid), 0;
+    if (!buf || !msg.len) return abi::kErrInval;
+    if (op == abi::OpCode::kRead) {
+        if (e.node != Node::kMidi) return read_text(e, msg, buf);
+        return _midi->read ? _midi->read(_midi, reinterpret_cast<uint8_t*>(buf), msg.len) : abi::kErrInval;
+    }
+    if (op != abi::OpCode::kWrite) return abi::kErrInval;
+    switch (e.node) {
+    case Node::kControl: return card.control(_ring, buf, msg.len, msg.client_uid == 0);
+    case Node::kSeq: return seq(buf, msg.len);
+    case Node::kOpl3: return _fm.write(_ring, msg.fid, buf, msg.len);
+    case Node::kMidi: return _midi->write ? _midi->write(_midi, reinterpret_cast<const uint8_t*>(buf), msg.len) : abi::kErrInval;
+    default: return abi::kErrInval;
+    }
+}
+
+uint64_t now_us(abi::IoRing& ring) {
+    abi::ClockTime t{};
+    (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClock, 0, reinterpret_cast<uintptr_t>(&t), sizeof(t), 0, 258));
+    return t.sec * 1'000'000u + t.nsec / 1000u;
+}
+
+void Server::run() {
+    abi::IpcMsg msg{};
+    for (;;) {
+        const uint64_t now = now_us(_ring);
+        uint32_t wait = 0;
+        for (size_t i = 0; i < _card_count; ++i) {
+            const uint32_t ms = _cards[i].tick(_ring, _shm, now);
+            if (ms && (!wait || ms < wait)) wait = ms;
+        }
+        abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 256);
+        if (wait) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = wait;
+        if (usr::ipc_recv(_ring, recv) <= 0) continue;
+        for (const Endpoint& e : _endpoints) {
+            if (e.handle != static_cast<int32_t>(msg.reserved & 0xFFFFu)) continue;
+            const int32_t status = answer(e, msg);
+            if (status != snd::Stream::kLater && msg.op != static_cast<uint32_t>(abi::OpCode::kClose))
+                (void)usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(status), 257));
+            break;
+        }
+    }
 }
 
 } // namespace
@@ -116,295 +203,9 @@ void play_synth_tone(CardState& c, abi::IoRing& ring, uint32_t freq_hz, uint32_t
 extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*/) {
     abi::IoRing ring;
     usr::ring_init(ring);
-
-    snd::SndDev* probed[snd::kMaxSndCards]{};
-    const size_t card_count = snd::probe_all_snd(ring, probed, snd::kMaxSndCards);
-    snd::Opl3Dev* opl3 = snd::probe_opl3_isa(ring);
-    snd::MidiDev* midi = snd::probe_mpu401_isa(ring);
-    if (card_count == 0 && !opl3 && !midi) {
-        usr::queue_exit(ring, 0);
-        abi::sys_ring_enter(&ring, 0);
-        for (;;) {}
-    }
-
-    CardState cards[snd::kMaxSndCards]{};
-    // Register /dev/snd/pcmC<N>D0p endpoints first so queued PCM writes drain before control/seq reads.
-    for (size_t i = 0; i < card_count; ++i) {
-        cards[i].drv = probed[i];
-        cards[i].volume = probed[i]->volume;
-        cards[i].apply_format(ring);
-        char pcm_path[32] = "/dev/snd/pcmC0D0p";
-        pcm_path[13] = static_cast<char>('0' + i);
-        cards[i].ep_pcm = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
-            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(pcm_path), 17, 0,
-            static_cast<uint64_t>(240 + i)), 0660, abi::kGidAudio));
-        if (probed[i]->read_pcm) {
-            char cap_path[32] = "/dev/snd/pcmC0D0c";
-            cap_path[13] = static_cast<char>('0' + i);
-            cards[i].ep_cap = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
-                abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(cap_path), 17, probed[i]->stop_capture ? abi::kServeOpenNotify : 0u,
-                static_cast<uint64_t>(260 + i)), 0660, abi::kGidAudio));
-        }
-    }
-    for (size_t i = 0; i < card_count; ++i) {
-        char ctl_path[32] = "/dev/snd/controlC0";
-        ctl_path[17] = static_cast<char>('0' + i);
-        cards[i].ep_ctl = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
-            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(ctl_path), 18, 0,
-            static_cast<uint64_t>(248 + i)), 0660, abi::kGidAudio));
-    }
-    static constexpr char kSeqPath[] = "/dev/snd/seq";
-    const int32_t ep_seq = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
-        abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kSeqPath), sizeof(kSeqPath) - 1, 0, 255), 0660, abi::kGidAudio));
-    int32_t ep_opl3 = -1;
-    if (opl3) {
-        static constexpr char kOpl3Path[] = "/dev/snd/opl3";
-        ep_opl3 = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
-            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kOpl3Path), sizeof(kOpl3Path) - 1, 0, 258), 0660, abi::kGidAudio));
-    }
-    int32_t ep_midi = -1;
-    if (midi) {
-        static constexpr char kMidiPath[] = "/dev/snd/midi";
-        ep_midi = usr::ring_call(ring, usr::with_mode(usr::make_sqe(
-            abi::OpCode::kServe, 0, reinterpret_cast<uintptr_t>(kMidiPath), sizeof(kMidiPath) - 1, 0, 259), 0660, abi::kGidAudio));
-    }
-
-    size_t seq_card = 0;
-    uint32_t seq_events = 0;
-
-    abi::IpcMsg msg{};
-    for (;;) {
-        uint32_t wait_ms = 0;
-        for (size_t i = 0; i < card_count; ++i) {
-            const uint32_t ms = cards[i].drv->poll ? cards[i].drv->poll(cards[i].drv, ring) : 0u;
-            if (ms && (!wait_ms || ms < wait_ms)) wait_ms = ms;
-        }
-        abi::Sqe recv = usr::make_sqe(abi::OpCode::kIpcRecv, abi::kIpcRecvAny, reinterpret_cast<uintptr_t>(&msg), sizeof(msg), 0, 256);
-        if (wait_ms) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = wait_ms;
-        const int32_t r = usr::ipc_recv(ring, recv);
-        if (r <= 0) continue;
-
-        const int32_t ep = static_cast<int32_t>(msg.reserved);
-        int32_t reply_code = 0;
-        char* shm = (msg.shm_id != 0) ? map_client_shm(ring, msg.shm_id, msg.shm_offset, msg.len) : nullptr;
-        char* buf = shm ? (shm + msg.shm_offset) : nullptr;
-
-        int32_t pcm_idx = -1;
-        int32_t cap_idx = -1;
-        int32_t ctl_idx = -1;
-        for (size_t i = 0; i < card_count; ++i) {
-            if (ep == cards[i].ep_pcm) { pcm_idx = static_cast<int32_t>(i); break; }
-            if (ep == cards[i].ep_cap) { cap_idx = static_cast<int32_t>(i); break; }
-            if (ep == cards[i].ep_ctl) { ctl_idx = static_cast<int32_t>(i); break; }
-        }
-
-        if (cap_idx >= 0 && cards[cap_idx].drv->stop_capture) {
-            auto* capture = &cards[cap_idx];
-            auto* drv = capture->drv;
-            const auto op = static_cast<abi::OpCode>(msg.op);
-            if (op == abi::OpCode::kClose) {
-                drv->stop_capture(drv, ring);
-                capture->capture_open = false;
-                continue;
-            }
-            if (msg.client_uid != 0) reply_code = abi::kErrPerm;
-            else if (op == abi::OpCode::kOpen) {
-                if (msg.file_offset & abi::kOpenWrite) reply_code = abi::kErrInval;
-                else if (capture->capture_open) reply_code = abi::kErrBusy;
-                else capture->capture_open = true, reply_code = 1;
-            } else if (op == abi::OpCode::kRead && buf && capture->capture_open && msg.fid == 1) {
-                reply_code = drv->read_pcm(drv, ring, buf, msg.len);
-                if (reply_code > 0) {
-                    const uint32_t frame = capture->hw_format().frame();
-                    if (frame) capture->frames_recorded += static_cast<uint32_t>(reply_code) / frame;
-                }
-            } else reply_code = abi::kErrInval;
-        } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kRead)) {
-            if (cap_idx >= 0 && buf && msg.len > 0) {
-                CardState& c = cards[cap_idx];
-                int32_t got = 0;
-                for (uint32_t tries = 0; tries < 25u; ++tries) {
-                    got = c.drv->read_pcm(c.drv, ring, buf, msg.len);
-                    if (got != 0) break;
-                    usr::sleep_ms(ring, 2);
-                }
-                if (got > 0) {
-                    const uint32_t frame = c.hw_format().frame();
-                    if (frame) c.frames_recorded += static_cast<uint32_t>(got) / frame;
-                }
-                reply_code = got;
-            } else if (ctl_idx >= 0 && buf) {
-                const CardState& c = cards[ctl_idx];
-                char out[512];
-                size_t p = usr::fmt_buf(
-                    out, "card=%u drv=%s hw=%u rate=%u ch=%u bits=%u vol=%u mute=%u hw_rate=%u underruns=%u frames=%u cap=%u",
-                    static_cast<unsigned>(ctl_idx), (c.drv && c.drv->name) ? c.drv->name : "unknown",
-                    (c.drv && c.drv->hw_present) ? 1u : 0u, c.format.rate,
-                    static_cast<unsigned>(c.format.channels), static_cast<unsigned>(c.format.bits),
-                    c.volume, c.mute, c.drv->sample_rate, c.drv->underruns,
-                    static_cast<unsigned>(c.frames_played), (c.drv && c.drv->read_pcm) ? 1u : 0u);
-                if (c.drv && c.drv->read_pcm) {
-                    p = usr::fmt_append(out, p, " rec_frames=%u", static_cast<unsigned>(c.frames_recorded));
-                }
-                p = usr::fmt_append(out, p, "\n");
-                if (!c.drv->inputs.empty()) {
-                    p = usr::fmt_append(out, p, "capture=48000/2/16 input=%u boost_db=%u",
-                                        c.drv->input, c.drv->boost_db);
-                    for (size_t i = 0; i < c.drv->inputs.size() && p + 32 < sizeof(out); ++i) {
-                        const auto& src = c.drv->inputs[i];
-                        const char* loc = src.location == 0x10 ? " internal" : src.location == 1 ? " rear" : src.location == 2 ? " front" : "";
-                        p = usr::fmt_append(out, p, "\n%zu %s%s pin=%u",
-                                            i, src.mic ? "mic" : "line", loc, static_cast<unsigned>(src.pin));
-                    }
-                    p = usr::fmt_append(out, p, "\n");
-                }
-                if (c.drv && c.drv->ctl_status && p < sizeof(out)) {
-                    p += c.drv->ctl_status(c.drv, out + p, sizeof(out) - p);
-                }
-                reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
-            } else if (ep == ep_opl3 && opl3 && buf) {
-                char out[128];
-                const size_t p = usr::fmt_buf(out, "chip=%s io=0x%x ch=%u\n",
-                                              opl3->name, static_cast<unsigned>(opl3->io_base),
-                                              static_cast<unsigned>(opl3->channels));
-                reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
-            } else if (ep == ep_midi && midi && midi->read && buf) {
-                reply_code = midi->read(midi, reinterpret_cast<uint8_t*>(buf), msg.len);
-            } else if (ep == ep_seq && buf) {
-                char out[128];
-                const size_t p = usr::fmt_buf(out, "cards=%u active_card=%u events=%u\n",
-                                              static_cast<unsigned>(card_count),
-                                              static_cast<unsigned>(seq_card), seq_events);
-                reply_code = static_cast<int32_t>(usr::read_slice(out, p, msg.file_offset, buf, msg.len));
-            } else {
-                reply_code = abi::kErrInval;
-            }
-        } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
-            if (ctl_idx >= 0 && !msg.shm_id && msg.len <= sizeof(msg.data)) buf = msg.data;
-            if (pcm_idx >= 0 && buf && msg.len > 0) {
-                reply_code = write_pcm(cards[pcm_idx], ring, reinterpret_cast<const uint8_t*>(buf), msg.len);
-            } else if (ctl_idx >= 0 && buf && msg.len > 0) {
-                CardState& c = cards[ctl_idx];
-                if (starts_with(buf, msg.len, "input ") || starts_with(buf, msg.len, "boost ")) {
-                    const bool boost = buf[0] == 'b';
-                    size_t pos = 6;
-                    const uint32_t value = parse_dec(buf, msg.len, pos);
-                    if (msg.client_uid) reply_code = abi::kErrPerm;
-                    else if (c.capture_open) reply_code = abi::kErrBusy;
-                    else if (c.drv->inputs.empty() || pos == 6 || pos > 9 || buf[6] == ' ' ||
-                             (pos != msg.len && !(pos + 1 == msg.len && buf[pos] == '\n')) ||
-                             (boost ? value > 30 : value >= c.drv->inputs.size())) reply_code = abi::kErrInval;
-                    else {
-                        (boost ? c.drv->boost_db : c.drv->input) = static_cast<uint8_t>(value);
-                        reply_code = static_cast<int32_t>(msg.len);
-                    }
-                } else if (starts_with(buf, msg.len, "beep")) {
-                    play_synth_tone(c, ring, 440u, 40u);
-                    reply_code = static_cast<int32_t>(msg.len);
-                } else if (msg.len == 6 && starts_with(buf, msg.len, "toggle")) {
-                    c.mute = !c.mute;
-                    reply_code = static_cast<int32_t>(msg.len);
-                } else if ((msg.len == 6 && starts_with(buf, msg.len, "louder")) ||
-                           (msg.len == 7 && starts_with(buf, msg.len, "quieter"))) {
-                    const int v = c.volume + (buf[0] == 'l' ? 5 : -5);
-                    c.volume = static_cast<uint8_t>(v < 0 ? 0 : v > 100 ? 100 : v);
-                    if (c.drv && c.drv->set_volume) c.drv->set_volume(c.drv, c.volume);
-                    reply_code = static_cast<int32_t>(msg.len);
-                } else if (starts_with(buf, msg.len, "vol ")) {
-                    size_t pos = 4;
-                    const uint32_t v = parse_dec(buf, msg.len, pos);
-                    c.volume = static_cast<uint8_t>(v > 100u ? 100u : v);
-                    if (c.drv && c.drv->set_volume) c.drv->set_volume(c.drv, c.volume);
-                    reply_code = static_cast<int32_t>(msg.len);
-                } else if (starts_with(buf, msg.len, "mute ")) {
-                    size_t pos = 5;
-                    c.mute = parse_dec(buf, msg.len, pos) ? 1u : 0u;
-                    reply_code = static_cast<int32_t>(msg.len);
-                } else if (starts_with(buf, msg.len, "rate ")) {
-                    size_t pos = 5;
-                    const uint32_t rate = parse_dec(buf, msg.len, pos);
-                    if (rate >= 4000u && rate <= 192000u) {
-                        c.format.rate = rate, c.apply_format(ring);
-                        reply_code = static_cast<int32_t>(msg.len);
-                    } else {
-                        reply_code = abi::kErrInval;
-                    }
-                } else if (starts_with(buf, msg.len, "channels ")) {
-                    size_t pos = 9;
-                    const uint32_t n = parse_dec(buf, msg.len, pos);
-                    if (n >= 1u && n <= 32u) {
-                        c.format.channels = n, c.apply_format(ring);
-                        reply_code = static_cast<int32_t>(msg.len);
-                    } else {
-                        reply_code = abi::kErrInval;
-                    }
-                } else if (starts_with(buf, msg.len, "bits ")) {
-                    size_t pos = 5;
-                    const uint32_t n = parse_dec(buf, msg.len, pos);
-                    if (n == 8u || n == 16u || n == 24u || n == 32u) {
-                        c.format.bits = n, c.apply_format(ring);
-                        reply_code = static_cast<int32_t>(msg.len);
-                    } else {
-                        reply_code = abi::kErrInval;
-                    }
-                } else if (c.drv && c.drv->ctl_cmd) {
-                    reply_code = c.drv->ctl_cmd(c.drv, ring, buf, msg.len);
-                } else {
-                    reply_code = abi::kErrInval;
-                }
-            } else if (ep == ep_opl3 && opl3 && buf && msg.len > 0) {
-                if (starts_with(buf, msg.len, "reset")) {
-                    if (opl3->reset) opl3->reset(opl3);
-                    reply_code = static_cast<int32_t>(msg.len);
-                } else if (starts_with(buf, msg.len, "reg ") && opl3->write_reg) {
-                    size_t pos = 4;
-                    const uint32_t bank = parse_dec(buf, msg.len, pos);
-                    const uint32_t reg  = parse_dec(buf, msg.len, pos);
-                    const uint32_t val  = parse_dec(buf, msg.len, pos);
-                    opl3->write_reg(opl3, static_cast<uint8_t>(bank & 1u),
-                                    static_cast<uint8_t>(reg & 0xFFu),
-                                    static_cast<uint8_t>(val & 0xFFu));
-                    reply_code = static_cast<int32_t>(msg.len);
-                } else if (starts_with(buf, msg.len, "note ") && opl3->note) {
-                    size_t pos = 5;
-                    const uint32_t ch   = parse_dec(buf, msg.len, pos);
-                    const uint32_t freq = parse_dec(buf, msg.len, pos);
-                    const uint32_t on   = parse_dec(buf, msg.len, pos);
-                    opl3->note(opl3, static_cast<uint8_t>(ch), freq, on != 0u);
-                    reply_code = static_cast<int32_t>(msg.len);
-                } else {
-                    reply_code = abi::kErrInval;
-                }
-            } else if (ep == ep_midi && midi && midi->write && buf && msg.len > 0) {
-                reply_code = midi->write(midi, reinterpret_cast<const uint8_t*>(buf), msg.len);
-            } else if (ep == ep_seq && buf && msg.len > 0) {
-                if (starts_with(buf, msg.len, "card ")) {
-                    size_t pos = 5;
-                    const uint32_t cid = parse_dec(buf, msg.len, pos);
-                    if (cid < card_count) {
-                        seq_card = cid;
-                        reply_code = static_cast<int32_t>(msg.len);
-                    } else {
-                        reply_code = abi::kErrInval;
-                    }
-                } else if (starts_with(buf, msg.len, "note ")) {
-                    size_t pos = 5;
-                    const uint32_t freq = parse_dec(buf, msg.len, pos);
-                    const uint32_t ms = parse_dec(buf, msg.len, pos);
-                    play_synth_tone(cards[seq_card], ring, freq, ms ? ms : 20u);
-                    ++seq_events;
-                    reply_code = static_cast<int32_t>(msg.len);
-                } else {
-                    reply_code = abi::kErrInval;
-                }
-            } else {
-                reply_code = abi::kErrInval;
-            }
-        } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kStat)) {
-            reply_code = abi::kErrInval;
-        }
-
-        usr::ring_call(ring, usr::make_sqe(
-            abi::OpCode::kIpcReply, msg.req_id, 0, 0, static_cast<uint32_t>(reply_code), 257));
-    }
+    Server server(ring);
+    if (server.init()) server.run();
+    usr::queue_exit(ring, 0);
+    abi::sys_ring_enter(&ring, 0);
+    for (;;) {}
 }

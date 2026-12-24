@@ -9,10 +9,9 @@ namespace {
 
 #if defined(__i386__) || defined(__x86_64__)
 
-constexpr uint32_t kAc97DmaBytes  = 65536u; // 4 KiB BDL + 60 KiB PCM ring (32 x 1920 B)
-constexpr uint32_t kAc97PcmOffset = 0x1000u;
+constexpr uint32_t kAc97DmaBytes  = 4096u; // descriptors
 constexpr uint32_t kAc97BdlCount  = 32u;
-constexpr uint32_t kAc97BufBytes  = 1920u;  // 10 ms @ 48 kHz stereo 16-bit (480 frames = 960 samples)
+constexpr uint32_t kAc97BufBytes  = 1920u;  // of capture: 10 ms @ 48 kHz stereo 16-bit (480 frames = 960 samples)
 
 // NAM (Native Audio Mixer) 16-bit AC'97 2.x codec register offsets
 constexpr uint16_t kNamReset          = 0x00u;
@@ -32,6 +31,7 @@ constexpr uint16_t kPoBdbar = 0x00u; // 32-bit PCM Out BDL physical base address
 constexpr uint16_t kPoCiv   = 0x04u; // 8-bit Current Index Value
 constexpr uint16_t kPoLvi   = 0x05u; // 8-bit Last Valid Index
 constexpr uint16_t kPoSr    = 0x06u; // 16-bit Status Register
+constexpr uint16_t kPoPicb  = 0x08u; // 16-bit samples left in the current buffer
 constexpr uint16_t kPoCr    = 0x0Bu; // 8-bit Control Register
 
 // Intel ICH NABM global register offsets
@@ -42,7 +42,6 @@ constexpr uint16_t kNabmGlobSta  = 0x30u; // 32-bit Global Status
 // ALi / ULi M5455 (10b9:5455) single-BAR0 register offsets
 constexpr uint16_t kAliScr         = 0x00u; // 32-bit System Control Register
 constexpr uint16_t kAliDmacr       = 0x08u; // 32-bit DMA Control Register
-constexpr uint16_t kAliInterruptCr = 0x14u; // 32-bit Interrupt Control Register
 constexpr uint16_t kAliInterruptSr = 0x18u; // 32-bit Interrupt Status Register
 constexpr uint16_t kAliCpr         = 0x20u; // 16-bit Codec Command Port Data
 constexpr uint16_t kAliCprAddr     = 0x22u; // 16-bit Codec Command Port Address
@@ -52,23 +51,18 @@ constexpr uint16_t kAliPoOffset    = 0x50u; // PCM Out bus-master channel block 
 
 constexpr uint32_t kAliScrReset         = 1u << 31;
 constexpr uint32_t kAliDmacrPoStart     = 1u << 1;
-constexpr uint32_t kAliIntPo            = 1u << 17;
 constexpr uint32_t kAliCspsrWriteOk     = 0x00000001u;
 constexpr uint32_t kAliCspsrReadOk      = 0x00000002u;
 constexpr uint32_t kAliCspsrCodecReady  = 0x00000008u;
 constexpr uint16_t kAliCprAddrRead      = 0x0080u;
 
 // PO_SR status bits
-constexpr uint16_t kPoSrDch       = 0x0001u; // DMA Controller Halted
 constexpr uint16_t kPoSrClearMask = 0x001Cu; // LVBCI | BCIS | FIFOE
 
 // PO_CR control bits
 constexpr uint8_t kPoCrRun   = 0x01u; // Run/Pause Bus Master
 constexpr uint8_t kPoCrReset = 0x02u; // Reset Registers
-constexpr uint8_t kPoCrIoce  = 0x10u; // Interrupt On Completion Enable
 
-// BDL flags
-constexpr uint16_t kBdlFlagIoc = 0x8000u; // Interrupt On Completion
 
 struct [[gnu::packed]] Ac97Bdl {
     uint32_t addr;
@@ -84,15 +78,12 @@ struct Ac97Dev {
     uint16_t po_base = 0;
     uint16_t pi_base = 0;
     uint16_t po_sr_off = kPoSr;
-    uint32_t irq = 0;
-    bool     irq_claimed = false;
+    bool     variable_rate = false;
     bool     is_ali_5455 = false;
     bool     bdl_in_bytes = false;
     Ac97Bdl* bdl = nullptr;
-    uint8_t* pcm_buf = nullptr;
     uint32_t bdl_pa = 0;
-    uint32_t pcm_pa = 0;
-    uint8_t  next_idx = 0;
+    uint32_t from = 0, ring_bytes = 0;
     Ac97Bdl* pi_bdl = nullptr;
     uint8_t* pi_buf = nullptr;
     uint32_t pi_bdl_pa = 0;
@@ -194,81 +185,59 @@ bool ac97_set_volume(SndDev* self, uint8_t vol) {
     return true;
 }
 
-int32_t ac97_write_pcm(SndDev* self, abi::IoRing& ring, const void* pcm, size_t bytes) {
+// Each of the 32 descriptors has a part of the ring. The controller stops at the last valid one, so that has to stay behind it.
+void ac97_keep_going(const Ac97Dev* d) {
+    const uint8_t civ = inb(static_cast<uint16_t>(d->po_base + kPoCiv));
+    outb(static_cast<uint16_t>(d->po_base + kPoLvi), static_cast<uint8_t>((civ + kAc97BdlCount - 1u) % kAc97BdlCount));
+}
+
+bool ac97_open(SndDev* self, abi::IoRing&, uint32_t, const PcmFormat& f, const PlayRing& mem, uint32_t& from) {
     auto* d = reinterpret_cast<Ac97Dev*>(self);
-    if (!pcm || bytes == 0u || !d->bdl || !d->pcm_buf) return 0;
-
-    const size_t aligned = bytes & ~size_t(3u);
-    if (aligned == 0u) return 0;
-
-    if (d->irq_claimed) {
-        (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqPoll, d->irq, 0, 0, 0, 243));
-    }
-    const uint16_t sr_port = static_cast<uint16_t>(d->po_base + d->po_sr_off);
-    outw(sr_port, kPoSrClearMask);
-    if (d->is_ali_5455) {
-        outl(static_cast<uint16_t>(d->nabm + kAliInterruptSr), kAliIntPo);
-    }
-
-    const auto* src = static_cast<const uint8_t*>(pcm);
-    size_t accepted = 0u;
-
-    while (accepted < aligned) {
-        // If DMA is actively running, wait briefly when the ring is full so LVI never catches CIV.
-        if ((inw(sr_port) & kPoSrDch) == 0u) {
-            bool room = false;
-            for (uint32_t tries = 0; tries < 200u; ++tries) {
-                const uint16_t sr = inw(sr_port);
-                if ((sr & kPoSrDch) != 0u) {
-                    room = true;
-                    break;
-                }
-                const uint8_t civ = static_cast<uint8_t>(inb(static_cast<uint16_t>(d->po_base + kPoCiv)) & 0x1Fu);
-                if (static_cast<uint8_t>((d->next_idx + 1u) & 0x1Fu) != civ) {
-                    room = true;
-                    break;
-                }
-                (void)usr::ring_call(ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 244));
-            }
-            if (!room) break;
+    if (f.channels != 2u || f.bits != 16u || mem.bytes % kAc97BdlCount) return false;
+    if (f.rate != d->base.sample_rate) {
+        if (!d->variable_rate) return false;
+        ac97_codec_write(d, kNamPcmFrontDacRate, static_cast<uint16_t>(f.rate <= 48000u ? f.rate : 0u));
+        if (ac97_codec_read(d, kNamPcmFrontDacRate) != f.rate) { // it has set the nearest one that it has
+            ac97_codec_write(d, kNamPcmFrontDacRate, static_cast<uint16_t>(d->base.sample_rate));
+            return false;
         }
-
-        size_t chunk = aligned - accepted;
-        if (chunk > kAc97BufBytes) chunk = kAc97BufBytes;
-
-        const uint8_t idx = d->next_idx;
-        uint8_t* dst = d->pcm_buf + static_cast<size_t>(idx) * kAc97BufBytes;
-        for (size_t i = 0; i < chunk; ++i) {
-            dst[i] = src[accepted + i];
-        }
-
-        const uint16_t bdl_len = static_cast<uint16_t>(d->bdl_in_bytes ? chunk : (chunk / 2u));
-        d->bdl[idx].addr    = abi::cpu_to_le32(d->pcm_pa + static_cast<uint32_t>(idx) * kAc97BufBytes);
-        d->bdl[idx].samples = abi::cpu_to_le16(bdl_len);
-        d->bdl[idx].flags   = abi::cpu_to_le16(kBdlFlagIoc);
-        ac97_mb();
-
-        d->next_idx = static_cast<uint8_t>((idx + 1u) & 0x1Fu);
-        outb(static_cast<uint16_t>(d->po_base + kPoLvi), idx);
-
-        if ((inw(sr_port) & kPoSrDch) != 0u) {
-            outw(sr_port, kPoSrClearMask);
-            const uint8_t cr = static_cast<uint8_t>(kPoCrRun | (d->irq_claimed ? kPoCrIoce : 0u));
-            outb(static_cast<uint16_t>(d->po_base + kPoCr), cr);
-            if (d->is_ali_5455) {
-                outl(static_cast<uint16_t>(d->nabm + kAliDmacr), kAliDmacrPoStart);
-            }
-        }
-
-        accepted += chunk;
+        d->base.sample_rate = f.rate;
     }
-
-    outw(sr_port, kPoSrClearMask);
-    if (d->is_ali_5455) {
-        outl(static_cast<uint16_t>(d->nabm + kAliInterruptSr), kAliIntPo);
+    const uint32_t part = mem.bytes / kAc97BdlCount;
+    from -= from % part;
+    for (uint32_t i = 0; i < kAc97BdlCount; ++i) {
+        d->bdl[i].addr = abi::cpu_to_le32(static_cast<uint32_t>(mem.pa) + (from + i * part) % mem.bytes);
+        d->bdl[i].samples = abi::cpu_to_le16(static_cast<uint16_t>(d->bdl_in_bytes ? part : part / 2u));
+        d->bdl[i].flags = 0;
     }
-    d->base.frames_played += accepted / 4u;
-    return static_cast<int32_t>(accepted);
+    ac97_mb();
+    outb(static_cast<uint16_t>(d->po_base + kPoCr), kPoCrReset);
+    for (uint32_t spin = 0; spin < 100000u && (inb(static_cast<uint16_t>(d->po_base + kPoCr)) & kPoCrReset); ++spin) {}
+    outw(static_cast<uint16_t>(d->po_base + d->po_sr_off), kPoSrClearMask);
+    outl(static_cast<uint16_t>(d->po_base + kPoBdbar), d->bdl_pa);
+    d->from = from, d->ring_bytes = mem.bytes;
+    return true;
+}
+
+bool ac97_run(SndDev* self, abi::IoRing&, uint32_t, bool on) {
+    const auto* d = reinterpret_cast<const Ac97Dev*>(self);
+    ac97_keep_going(d);
+    outb(static_cast<uint16_t>(d->po_base + kPoCr), on ? kPoCrRun : 0u);
+    if (d->is_ali_5455 && on) outl(static_cast<uint16_t>(d->nabm + kAliDmacr), kAliDmacrPoStart);
+    return true;
+}
+
+uint32_t ac97_position(SndDev* self, abi::IoRing&, uint32_t, uint32_t) {
+    const auto* d = reinterpret_cast<const Ac97Dev*>(self);
+    const uint32_t part = d->ring_bytes / kAc97BdlCount;
+    const uint16_t picb = static_cast<uint16_t>(d->po_base + (d->po_sr_off == kPoSr ? kPoPicb : kPoSr)); // SiS has these two the other way round
+    uint32_t civ = 0, left = 0;
+    do { // of the same descriptor
+        civ = inb(static_cast<uint16_t>(d->po_base + kPoCiv));
+        left = inw(picb) * (d->bdl_in_bytes ? 1u : 2u);
+    } while (civ != inb(static_cast<uint16_t>(d->po_base + kPoCiv)));
+    ac97_keep_going(d);
+    return (d->from + civ % kAc97BdlCount * part + (left && left <= part ? part - left : 0u)) % d->ring_bytes;
 }
 
 #endif // __i386__ || __x86_64__
@@ -338,7 +307,7 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         if (!codec_ready) return nullptr;
     }
 
-    // Allocate 64 KiB contiguous <4 GiB DMA buffer (4 KiB BDL + 60 KiB PCM ring)
+    // Descriptors below 4 GiB
     const uintptr_t va = ac97_dma_va();
     uint64_t pa64 = 0u;
     abi::Sqe dsq = usr::make_sqe(abi::OpCode::kDmaAlloc, 0, va, kAc97DmaBytes, 0u, 242);
@@ -347,23 +316,15 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return nullptr;
     }
 
-    auto* raw = reinterpret_cast<uint8_t*>(va);
-    for (size_t i = 0; i < kAc97DmaBytes; ++i) {
-        raw[i] = 0u;
-    }
-
     g_ac97 = Ac97Dev{};
     g_ac97.nam          = nam;
     g_ac97.nabm         = nabm;
     g_ac97.po_base      = po_base;
     g_ac97.po_sr_off    = po_sr_off;
-    g_ac97.irq          = pinfo.irq;
     g_ac97.is_ali_5455  = is_ali;
     g_ac97.bdl_in_bytes = is_sis;
     g_ac97.bdl          = reinterpret_cast<Ac97Bdl*>(va);
-    g_ac97.pcm_buf      = raw + kAc97PcmOffset;
     g_ac97.bdl_pa       = static_cast<uint32_t>(pa64);
-    g_ac97.pcm_pa       = static_cast<uint32_t>(pa64 + kAc97PcmOffset);
 
     // Reset AC'97 2.x codec, unmute Master / Aux / Mono / PCM Out volumes
     ac97_codec_write(&g_ac97, kNamReset, 0x0000u);
@@ -378,15 +339,10 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         const uint16_t ext_ctrl = ac97_codec_read(&g_ac97, kNamExtAudioCtrl);
         ac97_codec_write(&g_ac97, kNamExtAudioCtrl, static_cast<uint16_t>(ext_ctrl | 0x0001u));
         ac97_codec_write(&g_ac97, kNamPcmFrontDacRate, 48000u);
+        g_ac97.variable_rate = true;
     }
 
     const uint16_t init_len = static_cast<uint16_t>(is_sis ? kAc97BufBytes : (kAc97BufBytes / 2u));
-    for (uint32_t i = 0; i < kAc97BdlCount; ++i) {
-        g_ac97.bdl[i].addr    = abi::cpu_to_le32(g_ac97.pcm_pa + i * kAc97BufBytes);
-        g_ac97.bdl[i].samples = abi::cpu_to_le16(init_len);
-        g_ac97.bdl[i].flags   = abi::cpu_to_le16(kBdlFlagIoc);
-    }
-    ac97_mb();
 
     // Reset PCM Out channel and program BDL base address
     outb(static_cast<uint16_t>(po_base + kPoCr), kPoCrReset);
@@ -401,14 +357,6 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     outw(static_cast<uint16_t>(po_base + po_sr_off), kPoSrClearMask);
     outl(static_cast<uint16_t>(po_base + kPoBdbar), g_ac97.bdl_pa);
 
-    if (pinfo.irq != 0u) {
-        g_ac97.irq_claimed =
-            (usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, pinfo.irq, 0, 0, 0, 245)) == 0);
-        if (is_ali && g_ac97.irq_claimed) {
-            outl(static_cast<uint16_t>(nabm + kAliInterruptCr), kAliIntPo);
-        }
-    }
-
     g_ac97.base.name          = is_ali ? "ali-ac97" : "ac97";
     g_ac97.base.hw_present    = true;
     g_ac97.base.sample_rate   = 48000u;
@@ -416,7 +364,11 @@ SndDev* probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     g_ac97.base.bits          = 16u;
     g_ac97.base.volume        = 100u;
     g_ac97.base.frames_played = 0u;
-    g_ac97.base.write_pcm     = ac97_write_pcm;
+    g_ac97.base.streams       = 1;
+    g_ac97.base.dma_limit     = uint64_t{1} << 32;
+    g_ac97.base.play_open     = ac97_open;
+    g_ac97.base.play_run      = ac97_run;
+    g_ac97.base.play_position = ac97_position;
     g_ac97.base.set_volume    = ac97_set_volume;
 
     // Optional PCM In (PI) capture ring (32 KiB: BDL + 16 x 1920 B buffers).

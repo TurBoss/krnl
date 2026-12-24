@@ -1,0 +1,229 @@
+// Host test of the sound server: ring positions, conversion, mixing and the emulated OPL3
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "snd-srv/convert.h"
+#include "snd-srv/opl3.h"
+#include "common/pcm_position.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace usr {
+void* malloc(size_t n) { return ::malloc(n); }
+void free(void* p) { ::free(p); }
+} // namespace usr
+
+namespace {
+
+int g_failed = 0, g_checks = 0;
+
+void check(bool ok, const char* what, double got = 0) {
+    ++g_checks;
+    if (!ok) ++g_failed, printf("FAILED %s (%g)\n", what, got);
+}
+
+// How much of a frequency a signal has, 1 = a full sine of amplitude 1
+double part(const std::vector<double>& s, double rate, double hz) {
+    double re = 0, im = 0, weight = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const double w = 0.5 - 0.5 * std::cos(2 * M_PI * i / s.size()), a = 2 * M_PI * hz * i / rate;
+        re += w * s[i] * std::cos(a), im += w * s[i] * std::sin(a), weight += w;
+    }
+    return 2 * std::hypot(re, im) / weight;
+}
+
+std::vector<uint8_t> tone(const snd::PcmFormat& f, double hz, double loud, size_t frames) {
+    std::vector<int32_t> s;
+    for (size_t i = 0; i < frames; ++i)
+        for (uint32_t c = 0; c < f.channels; ++c) s.push_back(static_cast<int32_t>(std::sin(2 * M_PI * hz * i / f.rate) * loud * (1 << 23)));
+    std::vector<uint8_t> out(frames * f.frame());
+    snd::pcm_encode(s.data(), s.size(), f.bits, out.data());
+    return out;
+}
+
+void positions() {
+    for (const uint32_t frame : {1u, 2u, 4u, 6u, 18u, 128u}) {
+        const usr::RingSize s = usr::RingSize::of(65536, frame);
+        check(s.bytes && s.bytes <= 65536 && s.bytes % frame == 0 && s.wrap % s.bytes == 0, "ring size", frame);
+        const uint32_t late = s.wrap - 100;
+        check(s.distance(late, s.add(late, 5000)) == 5000 && s.distance(s.add(late, 5000), late) == -5000, "distance over the wrap", frame);
+        check(s.offset(s.add(late, 100)) == 0, "offset at the wrap", frame);
+    }
+}
+
+// Streams of all formats, read in pieces of any size, keep their pitch and level.
+void conversion() {
+    for (const uint32_t in_rate : {8000u, 11025u, 22050u, 44100u, 48000u, 96000u})
+        for (const uint32_t bits : {8u, 16u, 24u, 32u})
+            for (const uint32_t channels : {1u, 2u}) {
+                const snd::PcmFormat in{in_rate, channels, bits};
+                const std::vector<uint8_t> pcm = tone(in, 440, 0.5, in_rate / 2);
+                snd::PcmReader r;
+                r.set(in, 48000, 2);
+                std::vector<double> out;
+                srand(1);
+                for (size_t at = 0; at < pcm.size();) {
+                    const size_t frames = 1 + static_cast<size_t>(rand()) % 700;
+                    size_t have = 1 + static_cast<size_t>(rand()) % 3000, used = 0;
+                    if (have > pcm.size() - at) have = pcm.size() - at;
+                    std::vector<int32_t> sum(frames * 2);
+                    const size_t n = r.add(pcm.data() + at, have, 100, sum.data(), frames, used);
+                    check(n <= frames && used <= have, "bounds");
+                    for (size_t i = 0; i < n; ++i) out.push_back(sum[i * 2 + 1] / double(1 << 23));
+                    at += used;
+                    if (!used && have == pcm.size() - at) break;
+                }
+                check(std::abs(double(out.size()) - 24000) < 12, "length", double(out.size()));
+                const double p = part(out, 48000, 440);
+                check(p > 0.48 && p < 0.51, "level", p);
+            }
+}
+
+void mixing() {
+    const snd::PcmFormat a{48000, 2, 16}, b{22050, 1, 8};
+    const std::vector<uint8_t> one = tone(a, 1000, 0.25, 24000), two = tone(b, 3000, 0.5, 11025);
+    std::vector<int32_t> sum(48000);
+    snd::PcmReader ra, rb;
+    ra.set(a, 48000, 2), rb.set(b, 48000, 2);
+    size_t used = 0;
+    check(ra.add(one.data(), one.size(), 100, sum.data(), 24000, used) == 24000, "first stream");
+    check(rb.add(two.data(), two.size(), 50, sum.data(), 23990, used) == 23990, "second stream");
+    std::vector<double> left;
+    for (size_t i = 0; i < 23990; ++i) left.push_back(sum[i * 2] / double(1 << 23));
+    check(std::abs(part(left, 48000, 1000) - 0.25) < 0.01, "first level", part(left, 48000, 1000));
+    check(std::abs(part(left, 48000, 3000) - 0.24) < 0.02, "second level", part(left, 48000, 3000));
+    const int32_t loud[4] = {INT32_MAX / 2, INT32_MIN / 2, 0, 1 << 22};
+    uint8_t out[8];
+    snd::pcm_encode(loud, 4, 16, out);
+    const int16_t want[4] = {32767, -32768, 0, 16384};
+    check(!memcmp(out, want, 8), "limits");
+}
+
+struct Chip {
+    snd::Opl3Synth s;
+    void op(uint32_t bank, uint32_t slot, uint8_t mult, uint8_t level, uint8_t ad, uint8_t sr, uint8_t wave) {
+        const auto r = [&](uint32_t base, uint8_t v) { s.write(bank, static_cast<uint8_t>(base + slot), v); };
+        r(0x20, mult), r(0x40, level), r(0x60, ad), r(0x80, sr), r(0xE0, wave);
+    }
+    void key(uint32_t bank, uint32_t channel, uint32_t fnum, uint32_t block, bool on) {
+        s.write(bank, static_cast<uint8_t>(0xA0 + channel), static_cast<uint8_t>(fnum));
+        s.write(bank, static_cast<uint8_t>(0xB0 + channel), static_cast<uint8_t>((on ? 0x20u : 0u) | block << 2 | fnum >> 8));
+    }
+    std::vector<double> play(size_t n, bool right = false) {
+        std::vector<int16_t> v(n * 2);
+        s.render(v.data(), n);
+        std::vector<double> d;
+        for (size_t i = 0; i < n; ++i) d.push_back(v[i * 2 + right] / 4084.0); // the loudest an operator gets
+        return d;
+    }
+};
+
+double rms(const std::vector<double>& s) {
+    double sum = 0;
+    for (const double v : s) sum += v * v;
+    return std::sqrt(sum / s.size());
+}
+
+void opl3() {
+    constexpr double kRate = snd::Opl3Synth::kRate;
+    const double a4 = 580 * kRate / (1 << 16); // block 4: 440 Hz
+    {
+        Chip c; // a sine: the carrier, and the modulator 47 dB below it
+        c.s.write(0, 0xC0, 1);
+        check(c.s.silent() && rms(c.play(1000)) == 0, "silent at first");
+        c.op(0, 0x00, 0x21, 0x3F, 0xF0, 0x0F, 0), c.op(0, 0x03, 0x21, 0x00, 0xF0, 0x0F, 0);
+        c.key(0, 0, 580, 4, true);
+        const std::vector<double> s = c.play(16384);
+        check(std::abs(part(s, kRate, a4) - 1) < 0.02, "sine", part(s, kRate, a4));
+        check(part(s, kRate, 2 * a4) < 0.01 && part(s, kRate, 3 * a4) < 0.01, "clean sine");
+        c.s.write(0, 0x43, 0x08); // 6 dB less
+        check(std::abs(part(c.play(16384), kRate, a4) - 0.501) < 0.02, "total level");
+        c.key(0, 0, 580, 4, false);
+        c.play(2000);
+        check(c.s.silent(), "released");
+    }
+    { // additive synthesis of two operators, and frequency modulation by 2 pi: J1 - J2 of the third harmonic
+        for (const bool additive : {true, false}) {
+            Chip c;
+            c.op(0, 0x00, 0x22, 0x10, 0xF0, 0x0F, 0), c.op(0, 0x03, 0x21, 0x00, 0xF0, 0x0F, 0);
+            c.s.write(0, 0xC0, additive);
+            c.key(0, 0, 580, 4, true);
+            const std::vector<double> s = c.play(16384);
+            const double two = part(s, kRate, 2 * a4), three = part(s, kRate, 3 * a4);
+            check(additive ? std::abs(two - 0.25) < 0.02 && three < 0.01 : std::abs(three - 0.0754) < 0.01, additive ? "additive" : "modulated", additive ? two : three);
+        }
+    }
+    { // the waves: which harmonics they have
+        const double half = 2 / (3 * M_PI), absolute = 4 / (3 * M_PI);
+        for (uint8_t wave = 0; wave < 8; ++wave) {
+            Chip c;
+            c.s.write(1, 0x05, 1);
+            c.op(0, 0x00, 0x21, 0x3F, 0xF0, 0x0F, 0), c.op(0, 0x03, 0x21, 0x00, 0xF0, 0x0F, wave);
+            c.s.write(0, 0xC0, 0x31);
+            c.key(0, 0, 580, 4, true);
+            const std::vector<double> s = c.play(32768);
+            const double one = part(s, kRate, a4), two = part(s, kRate, 2 * a4), three = part(s, kRate, 3 * a4);
+            if (wave == 1) check(std::abs(one - 0.5) < 0.02 && std::abs(two - half) < 0.02, "half sine", two);
+            if (wave == 2) check(one < 0.02 && std::abs(two - absolute) < 0.02, "absolute sine", two);
+            if (wave == 4) check(std::abs(two - 0.5) < 0.02, "short sine", two);
+            if (wave == 6) check(std::abs(one - 4 / M_PI) < 0.03 && std::abs(three - 4 / (3 * M_PI)) < 0.03, "square", one);
+        }
+    }
+    { // decay rate 2 at this frequency is rate 10: 6 of 8 turns of 1024 samples take 0.1875 dB
+        Chip c;
+        c.op(0, 0x00, 0x21, 0x3F, 0xF0, 0x0F, 0), c.op(0, 0x03, 0x01, 0x00, 0xF2, 0xF2, 0);
+        c.key(0, 0, 580, 4, true);
+        const double first = rms(c.play(2048));
+        c.play(static_cast<size_t>(kRate * 5));
+        const double db = 20 * std::log10(first / rms(c.play(2048)));
+        check(std::abs(db - 0.75 * 0.1875 * 5 * kRate / 1024) < 1, "decay in dB", db);
+    }
+    { // panning, and channels of the second bank, which an OPL2 does not hear apart
+        Chip c;
+        c.s.write(1, 0x05, 1);
+        c.op(1, 0x00, 0x21, 0x3F, 0xF0, 0x0F, 0), c.op(1, 0x03, 0x21, 0x00, 0xF0, 0x0F, 0);
+        c.s.write(1, 0xC0, 0x20);
+        c.key(1, 0, 580, 4, true);
+        std::vector<int16_t> v(4096);
+        c.s.render(v.data(), 2048);
+        double left = 0, right = 0;
+        for (size_t i = 0; i < 2048; ++i) left += std::abs(v[i * 2]), right += std::abs(v[i * 2 + 1]);
+        check(left == 0 && right > 0, "right only");
+    }
+    { // four operators in a row: the last is heard with the first channel's frequency
+        Chip c;
+        c.s.write(1, 0x05, 1), c.s.write(1, 0x04, 0x01);
+        for (const uint32_t slot : {0x00u, 0x03u, 0x08u}) c.op(0, slot, 0x21, 0x3F, 0xF0, 0x0F, 0);
+        c.op(0, 0x0B, 0x21, 0x00, 0xF0, 0x0F, 0);
+        c.s.write(0, 0xC0, 0x30), c.s.write(0, 0xC3, 0x30);
+        c.key(0, 0, 580, 4, true);
+        const double p = part(c.play(16384), kRate, a4);
+        check(std::abs(p - 1) < 0.02, "four operators", p);
+    }
+    { // each drum sounds and fades
+        for (const uint8_t drum : {0x10, 0x08, 0x04, 0x02, 0x01}) {
+            Chip c;
+            for (const uint32_t slot : {0x10u, 0x11u, 0x12u, 0x13u, 0x14u, 0x15u}) c.op(0, slot, 0x01, 0x00, 0xF8, 0x08, 0);
+            for (const uint32_t ch : {6u, 7u, 8u}) c.key(0, ch, 580, 3, false);
+            c.s.write(0, 0xBD, static_cast<uint8_t>(0x20 | drum));
+            const double loud = rms(c.play(2048));
+            c.play(static_cast<size_t>(kRate));
+            check(loud > 0.1 && rms(c.play(2048)) < loud / 100, "drum", drum);
+        }
+    }
+}
+
+} // namespace
+
+int main() {
+    positions();
+    conversion();
+    mixing();
+    opl3();
+    printf("snd_test: %d checks, %d failed\n", g_checks, g_failed);
+    return g_failed != 0;
+}

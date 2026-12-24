@@ -209,8 +209,10 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
 
 ## 6. Audio Subsystem (`snd/`: Intel HDA + USB Audio Class 1.0)
 
-- **Audio ABI & Server (`include/abi/audio.h`, `snd/drivers/snd_drv.h`, `snd/snd-srv/main.cc`)**:
-  - Isolated user-space `snd-srv` (spawnable via `echo start snd-srv > /proc/svc`) probing up to 4 cards and serving ALSA-style `/dev/snd/pcmC<N>D0p` (interleaved `S16_LE` PCM playback), `/dev/snd/controlC<N>` (`card=`, `drv=`, `hw=`, `rate=`, `ch=`, `bits=`, `vol=`, `mute=`, `frames=`, plus `vol <0..100>`, `mute <0|1>`, `rate <8000..96000>`, `beep`), and `/dev/snd/seq` (`card <N>`, `note <freq_hz> <dur_ms>`).
+- **Audio ABI & Server (`include/abi/audio.h`, `snd/snd-srv/`, described in `docs/sound.md`)**:
+  - Isolated user-space `snd-srv` serving `/dev/snd/pcmC<N>D0p`, `/dev/snd/controlC<N>`, `/dev/snd/seq` and `/dev/snd/opl3`. Every open of the playback device is a stream with a format of its own.
+  - A stream plays from its own ring by DMA, without a copy, as long as the card has a free hardware stream; the server only mixes when it has none, or for a format or volume that the hardware lacks.
+  - Each program that opens `/dev/snd/opl3` has an FM chip: the real one if it is free, else an emulated one.
 - **Intel HDA Driver (`snd/drivers/hda/driver.cc`, PCI `cls=04:03`, BAR0 16 KiB MMIO)**:
   - Full CORB/RIRB 256-entry codec command ring (with `RIRBSTS` ack), AFG/DAC/Pin Complex widget graph discovery, EAPD + amp unmute, hardware volume control, and Output Stream 0 (`OSD0`) 2 × 4 KiB BDL circular DMA ring (`48 kHz` `16-bit` stereo).
 - **USB Audio Class 1.0 Driver (`snd/drivers/usb-audio/driver.cc` + OHCI/UHCI `isoc_out`)**:
@@ -413,8 +415,8 @@ Distilled from our recent driver implementations across DEC TGA/TGA2, SGI Impact
   - **Live `x86_64` QEMU Verification**: `/ext2/bin/vmmtest` → `vmmtest OK (16MiB_sparse=PASS madvise=PASS mremap=PASS file_demand=PASS vfs_msync=PASS va=0x1000400000)` (`exit=0`) — **PASS**.
 - **Multi-Card ALSA-Style Audio Server (`snd/snd-srv/main.cc`, `snd/drivers/probe.cc`) & Native `rivr` Player (`user/rivr/aplay.rv` -> `/ext2/bin/aplay`)**:
   - Upgraded `snd::probe_all_snd()` to enumerate up to `kMaxSndCards = 4` hardware audio controllers (Intel HDA + USB Audio; exits cleanly if no audio hardware is present) and expose a clean ALSA-style `/dev/snd/` hierarchy without legacy OSS aliases:
-    - `/dev/snd/pcmC<N>D0p` — per-card PCM playback stream with software S16_LE volume/mute scaling (`write_pcm_scaled`).
-    - `/dev/snd/controlC<N>` — per-card mixer & telemetry (`card=`, `drv=`, `hw=`, `rate=`, `ch=`, `bits=`, `vol=`, `mute=`, `frames=`, plus `vol`, `mute`, `rate`, `beep`).
+    - `/dev/snd/pcmC<N>D0p` — playback, a stream for each open.
+    - `/dev/snd/controlC<N>` — per-card mixer & telemetry.
     - `/dev/snd/seq` — sequencer / note synthesizer (`card <N>`, `note <freq_hz> <dur_ms>`, reporting `cards=`, `active_card=`, `events=`).
   - Native `rivr` audio player `user/rivr/aplay.rv` (`/ext2/bin/aplay`) supports `-c <card>`, real RIFF/WAVE `.wav` playback, `--tone [freq] [ms]`, `--ctl [vol]`, `--seq <freq> <ms>`, and `--selftest`.
   - **Live `x86_64` QEMU Verification (Intel HDA `-device intel-hda -device hda-duplex`)**:

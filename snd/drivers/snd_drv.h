@@ -14,8 +14,16 @@
 #include "common/pci_client.h"
 #include "common/ring_client.h"
 #include "common/vec.h"
+#include "snd-srv/convert.h"
 
 namespace snd {
+
+// A ring of samples that the hardware reads
+struct PlayRing {
+    uint8_t* data;
+    uint64_t pa; // contiguous
+    uint32_t bytes;
+};
 
 struct SndDev {
     const char* name = "none";
@@ -34,7 +42,17 @@ struct SndDev {
     uint8_t input = 0, boost_db = 0;
     void (*stop_capture)(SndDev*, abi::IoRing&) = nullptr;
 
-    // Write interleaved little-endian PCM bytes to hardware; returns bytes accepted, less when there is no room, or <0 on error.
+    // Playback, either by streams that read rings in memory by themselves, which the hardware mixes,
+    uint32_t streams = 0;
+    uint64_t dma_limit = 0;  // the highest end address of a ring, 0: any
+    // Sets a stopped stream up for a ring from an offset, which it may round down; false if it cannot play the format.
+    bool (*play_open)(SndDev* self, abi::IoRing& ring, uint32_t stream, const PcmFormat& format, const PlayRing& mem, uint32_t& from) = nullptr;
+    bool (*play_run)(SndDev* self, abi::IoRing& ring, uint32_t stream, bool on) = nullptr;
+    // The offset up to which the ring has been read. `ready` bytes behind the last such offset have samples, silence follows them;
+    // hardware that takes a ring piece by piece does not pass them.
+    uint32_t (*play_position)(SndDev* self, abi::IoRing& ring, uint32_t stream, uint32_t ready) = nullptr;
+    // or by a buffer of the driver: writes interleaved little-endian PCM bytes, returns bytes accepted, less when there is no
+    // room, or <0 on error.
     int32_t (*write_pcm)(SndDev* self, abi::IoRing& ring, const void* pcm, size_t bytes) = nullptr;
     // Optional: read captured interleaved little-endian PCM bytes from hardware; returns bytes read (>=0) or <0 on error.
     int32_t (*read_pcm)(SndDev* self, abi::IoRing& ring, void* pcm, size_t bytes) = nullptr;
@@ -51,13 +69,9 @@ struct SndDev {
 
 struct Opl3Dev {
     const char* name = "none";
-    bool        hw_present = false;
     bool        is_opl3 = false;
     uint16_t    io_base = 0;
-    uint8_t     channels = 9;
     void (*write_reg)(Opl3Dev* self, uint8_t bank, uint8_t reg, uint8_t val) = nullptr;
-    void (*note)(Opl3Dev* self, uint8_t ch, uint32_t freq_hz, bool key_on) = nullptr;
-    void (*reset)(Opl3Dev* self) = nullptr;
 };
 
 struct MidiDev {
