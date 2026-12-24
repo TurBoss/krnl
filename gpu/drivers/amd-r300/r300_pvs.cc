@@ -395,6 +395,15 @@ struct Trips {
 
 // ---- Instruction selection
 
+// Output vectors beyond the IR outputs: copies of another vector's writes, and colours fixed at (0, 0, 0, 1)
+struct Extra {
+    struct Copy {
+        uint8_t from, to;
+    };
+    Vec<Copy> copies;
+    Vec<uint8_t> fills;
+};
+
 struct Region {
     enum Type : uint8_t { kTop, kIf, kLoop, kBody } type;
     uint32_t mask; // vreg of 1.0 / 0.0 in x, kNone: all vertices
@@ -418,7 +427,7 @@ struct Isel {
     Slots slots;
     const char* why = nullptr;
     Vec<uint8_t> in_reg, slot_of; // IR input -> PVS input register, IR output -> output vector
-    uint8_t wpos_vec = kNoSlot;   // output vector of the position copy
+    Extra extra;
     Vec<uint32_t> shadow;         // IR output -> vreg collecting its masked writes (R300)
     Vec<uint8_t> merge_reg;       // per vreg of a web: joined at a phi
     Vec<uint32_t> def_of, loop_in; // web id -> defining instruction; instruction -> innermost loop (a loop: its parent)
@@ -465,12 +474,14 @@ struct Isel {
         }
         if (x.kind == K::kLoop || x.kind == K::kEnd) a0_valid = false, pred_mask = kNone, sel_mask = kNone;
         code.push(x);
-        // every position write repeated to the copy, with the same mask and predicate
-        if (x.dfile == D::kOut && x.dst == 0 && wpos_vec != kNoSlot) {
-            LI c = x;
-            c.dst = wpos_vec;
-            code.push(c);
-        }
+        // writes of a copied vector repeated to the copy, with the same mask and predicate
+        if (x.dfile == D::kOut)
+            for (const Extra::Copy& cp : extra.copies)
+                if (cp.from == x.dst) {
+                    LI c = x;
+                    c.dst = cp.to;
+                    code.push(c);
+                }
     }
     Opnd materialize(const Opnd& o, uint8_t positions) {
         const uint32_t t = reg();
@@ -1191,6 +1202,13 @@ bool Isel::run() {
         z.dfile = D::kOut, z.dst = 0;
         put(z);
     }
+    for (uint8_t fv : extra.fills) {
+        Opnd one = immop(0.0f);
+        one.imm[3] = fbits(1.0f);
+        LI z = vec(kVAdd, kNone, 0xf, one, immop(0.0f));
+        z.dfile = D::kOut, z.dst = fv;
+        put(z);
+    }
     maskop = false;
     // Relatively read constant buffers lie in one block of slots, framed by zeros
     for (uint32_t i = 0; i < m.code.size(); ++i)
@@ -1530,7 +1548,7 @@ bool layout(const Vec<LI>& code, const Vec<uint32_t>& phys, bool r500, const Lim
 }
 
 // Output vectors in the order of VAP_OUT_VTX_FMT: position, point size, colours 0-3, texcoords (7.5.1)
-bool outputs(const ir::Module& m, bool want_wpos, Program& p, Vec<uint8_t>& slot_of, uint8_t& wpos_vec, const char*& why) {
+bool outputs(const ir::Module& m, bool want_wpos, Program& p, Vec<uint8_t>& slot_of, Extra& extra, const char*& why) {
     int pos = -1, psize = -1, color[4] = {-1, -1, -1, -1};
     Vec<uint32_t> tex;
     Vec<uint8_t> written;
@@ -1565,11 +1583,21 @@ bool outputs(const ir::Module& m, bool want_wpos, Program& p, Vec<uint8_t>& slot
     p.out_fmt0 = 1; // VTX_POS_PRESENT
     if (pos >= 0) slot_of[pos] = 0;
     if (psize >= 0) slot_of[psize] = static_cast<uint8_t>(v++), p.out_fmt0 |= 1u << 16, p.psize = true;
+    // The VAP takes colours contiguously from colour 0 (7.4.5): a back colour brings all four, colour 1 colour 0
+    const bool back = color[2] >= 0 || color[3] >= 0;
+    uint8_t cvec[4] = {};
     for (uint32_t c = 0; c < 4; ++c) {
-        if (color[c] < 0) continue;
-        const uint32_t o = static_cast<uint32_t>(color[c]);
-        slot_of[o] = static_cast<uint8_t>(v++);
+        if (color[c] < 0 && !back && !(c == 0 && color[1] >= 0)) continue;
+        cvec[c] = static_cast<uint8_t>(v++);
         p.out_fmt0 |= 1u << (1 + c);
+        if (color[c] < 0) { // filler: back colours copy their front one, front colours are (0, 0, 0, 1)
+            p.color[c] = Slot{c < 2 ? ir::Sem::kColor : ir::Sem::kBackColor, static_cast<uint8_t>(c & 1), 0};
+            if (c < 2) extra.fills.push(cvec[c]);
+            else extra.copies.push(Extra::Copy{cvec[c - 2], cvec[c]});
+            continue;
+        }
+        const uint32_t o = static_cast<uint32_t>(color[c]);
+        slot_of[o] = cvec[c];
         p.color[c] = Slot{m.outputs[o].sem, m.outputs[o].index, static_cast<uint8_t>(written[o] | m.outputs[o].mask)};
     }
     for (uint32_t t = 0; t < tex.size(); ++t) {
@@ -1583,10 +1611,12 @@ bool outputs(const ir::Module& m, bool want_wpos, Program& p, Vec<uint8_t>& slot
     if (want_wpos) {
         const uint32_t t = static_cast<uint32_t>(tex.size());
         if (t >= 8) return why = "no texture coordinate slot left for the gl_FragCoord position copy", false;
-        p.wpos_tex = static_cast<uint8_t>(t), wpos_vec = static_cast<uint8_t>(v++);
+        p.wpos_tex = static_cast<uint8_t>(t);
+        extra.copies.push(Extra::Copy{0, static_cast<uint8_t>(v++)});
         p.tex[t] = Slot{ir::Sem::kPosition, 0, 0xf};
         p.out_fmt1 |= 4u << (3 * t);
     }
+    if (extra.copies.failed() || extra.fills.failed()) return why = "out of memory", false;
     return true;
 }
 
@@ -1603,8 +1633,8 @@ bool compile(const ir::Module& vs, bool r500, Program& p, const char*& why, cons
         for (uint32_t k = 0; k < ir::op_info(in.op).srcs; ++k)
             if (in.src[k].file == ir::File::kOutput) return why = "vertex output read back", false;
     Vec<uint8_t> slot_of;
-    uint8_t wpos_vec = kNoSlot;
-    if (!outputs(vs, opt.want_wpos, p, slot_of, wpos_vec, why)) return false;
+    Extra extra;
+    if (!outputs(vs, opt.want_wpos, p, slot_of, extra, why)) return false;
     // PVS input registers for the generic inputs read
     Vec<uint8_t> in_reg, read;
     if (!in_reg.resize(vs.inputs.size()) || !read.resize(vs.inputs.size())) return why = "out of memory", false;
@@ -1622,19 +1652,19 @@ bool compile(const ir::Module& vs, bool r500, Program& p, const char*& why, cons
     if (!f.run()) return why = f.why, false;
     Isel sel(vs, f, r500, lim, p);
     sel.in_reg.swap(in_reg), sel.slot_of.swap(slot_of);
-    sel.wpos_vec = wpos_vec;
+    sel.extra.copies.swap(extra.copies), sel.extra.fills.swap(extra.fills);
     if (!sel.run()) return why = sel.why, false;
     Vec<uint32_t> phys;
     if (!allocate(sel.code, sel.regs, lim.temps, phys, p.temps, why)) return false;
     if (!layout(sel.code, phys, r500, lim, p, why)) return false;
     if (!p.consts.copy_from(sel.slots.list)) return why = "out of memory", false;
     // VAP_CNTL: NUM_SLOTS <= min(10, IVM / inputs, OVM / outputs), NUM_CNTLRS <= min(5, TRM / temps) (7.5.2)
-    uint32_t nout = 1;
-    for (const Slot& s : p.color) nout += s.mask != 0;
+    uint32_t nout = 1 + static_cast<uint32_t>(__builtin_popcount(p.out_fmt0 >> 1 & 0xf));
     for (const Slot& s : p.tex) nout += s.mask != 0;
     nout += p.psize;
     const uint32_t nin = p.inputs.empty() ? 1 : static_cast<uint32_t>(p.inputs.size()), nt = p.temps ? p.temps : 1;
     p.vap_cntl_slots = lim.mem / nin < lim.mem / nout ? lim.mem / nin : lim.mem / nout;
+    if (!p.vap_cntl_slots) return why = "more output vectors than the output vertex memory holds", false;
     if (p.vap_cntl_slots > 10) p.vap_cntl_slots = 10;
     p.vap_cntl_cntlrs = lim.mem / nt < 5 ? lim.mem / nt : 5;
     return true;

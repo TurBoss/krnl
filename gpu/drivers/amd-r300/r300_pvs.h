@@ -46,6 +46,8 @@ struct Program {
     uint32_t int_inputs = 0;                   // bit i: input register i read as integer, fetched unnormalized
     uint32_t out_fmt0 = 0, out_fmt1 = 0;       // VAP_OUT_VTX_FMT_0/1
     Slot color[4], tex[8];                     // what feeds each colour / texcoord slot
+    // colours run from 0 without gaps, a back colour brings all four; mask 0 marks a filler: a front colour
+    // is (0, 0, 0, 1), a back colour copies its front colour
     bool psize = false;
     uint8_t clip_tex = kNoSlot;                // first texcoord slot holding clip distances, consecutive ones follow
     uint8_t wpos_tex = kNoSlot;                // texcoord slot holding a copy of the clip-space position (Options::want_wpos)

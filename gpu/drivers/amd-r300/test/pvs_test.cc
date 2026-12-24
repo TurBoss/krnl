@@ -131,8 +131,9 @@ bool close(float a, float b, float rel, float abs_tol) {
 }
 
 // Output vector of each IR output, from the slots and VAP_OUT_VTX_FMT alone (7.5.1: position, point size, colours,
-// texcoords packed in that order); checks that the format registers and slots agree. wvec: the position copy's vector
-std::vector<int> output_vectors(const S::Module& m, const pvs::Program& p, int& wvec) {
+// texcoords packed in that order); checks that the format registers and slots agree. wvec: the position copy's vector,
+// cvec: each colour's vector
+std::vector<int> output_vectors(const S::Module& m, const pvs::Program& p, int& wvec, int (&cvec)[4]) {
     wvec = -1;
     std::vector<int> ov(m.outputs.size(), -1);
     EXPECT(p.out_fmt0 & 1, "position not present: %08x", p.out_fmt0);
@@ -146,13 +147,20 @@ std::vector<int> output_vectors(const S::Module& m, const pvs::Program& p, int& 
     for (uint32_t o = 0; o < m.outputs.size(); ++o)
         if (m.outputs[o].sem == S::Sem::kPosition) ov[o] = 0;
     if (p.psize) ov[find(S::Sem::kPointSize, 0)] = v++;
+    // colours from 0 without gaps, a back colour brings all four
+    bool have[4];
+    for (uint32_t c = 0; c < 4; ++c) have[c] = find(c < 2 ? S::Sem::kColor : S::Sem::kBackColor, uint8_t(c & 1)) >= 0;
     for (uint32_t c = 0; c < 4; ++c) {
         const bool present = p.out_fmt0 >> (1 + c) & 1;
-        EXPECT(present == (p.color[c].mask != 0), "colour %u present bit %08x mask %x", c, p.out_fmt0, p.color[c].mask);
+        EXPECT(present == (have[c] || have[2] || have[3] || (c == 0 && have[1])), "colour %u present bit %08x", c, p.out_fmt0);
+        EXPECT((p.color[c].mask != 0) == have[c], "colour %u mask %x", c, p.color[c].mask);
+        cvec[c] = present ? v : -1;
         if (!present) continue;
-        const int o = find(p.color[c].sem, p.color[c].index);
-        EXPECT(o >= 0, "colour slot %u names no output", c);
-        if (o >= 0) ov[o] = v;
+        if (have[c]) {
+            const int o = find(p.color[c].sem, p.color[c].index);
+            EXPECT(o >= 0, "colour slot %u names no output", c);
+            if (o >= 0) ov[o] = v;
+        }
         ++v;
     }
     for (uint32_t t = 0; t < 8; ++t) {
@@ -193,8 +201,7 @@ void check_program(const S::Module& m, const pvs::Program& p, bool r500) {
             if (cb.binding == c.buf) n = cb.vec4s;
         EXPECT(c.vec4 < n, "constant of buffer %u vec4 %u beyond %u", c.buf, c.vec4, n);
     }
-    uint32_t nout = 1 + p.psize;
-    for (const pvs::Slot& s : p.color) nout += s.mask != 0;
+    uint32_t nout = 1 + p.psize + uint32_t(__builtin_popcount(p.out_fmt0 >> 1 & 0xf));
     for (const pvs::Slot& s : p.tex) nout += s.mask != 0;
     const uint32_t nin = std::max<uint32_t>(1, uint32_t(p.inputs.size())), nt = std::max<uint32_t>(1, p.temps);
     EXPECT(p.vap_cntl_slots >= 1 && p.vap_cntl_slots <= 10 && p.vap_cntl_slots * nin <= lim.mem && p.vap_cntl_slots * nout <= lim.mem,
@@ -228,8 +235,8 @@ bool diff(const S::Module& m, bool r500, const Env& e, const std::vector<Vtx>& v
         return false;
     }
     check_program(m, p, r500);
-    int wvec;
-    const std::vector<int> ov = output_vectors(m, p, wvec);
+    int wvec, cvec[4];
+    const std::vector<int> ov = output_vectors(m, p, wvec, cvec);
     int pos_out = -1;
     for (uint32_t o = 0; o < m.outputs.size(); ++o)
         if (m.outputs[o].sem == S::Sem::kPosition) pos_out = int(o);
@@ -267,6 +274,16 @@ bool diff(const S::Module& m, bool r500, const Env& e, const std::vector<Vtx>& v
                               (pos_out < 0 || !(written_mask(m, uint32_t(pos_out)) >> c & 1) || close(got, ref[vi].v[pos_out][c], tol, tol));
             EXPECT(same, "%s vertex %zu position copy .%c: %.9g, position %.9g", r500 ? "R500" : "R300", vi, "xyzw"[c], got, s.out[0][c]);
             if (!same) good = false;
+        }
+        // colour fillers: front (0, 0, 0, 1), back a copy of the front colour
+        for (uint32_t c = 0; c < 4 && good; ++c) {
+            if (cvec[c] < 0 || p.color[c].mask) continue;
+            for (uint32_t k = 0; k < 4; ++k) {
+                const float want = c < 2 ? (k == 3 ? 1.0f : 0.0f) : s.out[cvec[c - 2]][k], got = s.out[cvec[c]][k];
+                const bool same = close(got, want, 0.0f, 0.0f);
+                EXPECT(same, "%s vertex %zu colour filler %u.%c: %.9g, want %.9g", r500 ? "R500" : "R300", vi, c, "xyzw"[k], got, want);
+                if (!same) good = false;
+            }
         }
     }
     if (!good && verbose) {
@@ -878,7 +895,7 @@ void test_interface() {
     EXPECT(ok, "%s", why ? why : "");
     if (!ok) return;
     EXPECT(p.inputs.size() == 2 && p.inputs[0] == 0 && p.inputs[1] == 2, "inputs %zu", p.inputs.size());
-    EXPECT(p.out_fmt0 == (1u | 1u << 3 | 1u << 16), "VAP_OUT_VTX_FMT_0 %08x", p.out_fmt0);
+    EXPECT(p.out_fmt0 == (1u | 0xfu << 1 | 1u << 16), "VAP_OUT_VTX_FMT_0 %08x", p.out_fmt0);
     EXPECT(p.out_fmt1 == (4u | 1u << 3 | 4u << 6), "VAP_OUT_VTX_FMT_1 %08x", p.out_fmt1);
     EXPECT(p.psize && p.color[2].sem == S::Sem::kBackColor && p.tex[0].sem == S::Sem::kGeneric && p.tex[0].index == 4 &&
                p.tex[1].sem == S::Sem::kFog && p.tex[2].sem == S::Sem::kClipDist && p.clip_tex == 2,
@@ -901,6 +918,50 @@ void test_interface() {
     }
 }
 
+// Every combination of front and back colours: VAP_OUT_VTX_FMT_0 and the filler values, front colour 0 written
+// under a branch for the copies made under flow control
+void test_colours() {
+    if (skip("colours")) return;
+    std::mt19937 rng(seed);
+    const Env e = random_env(rng, 1);
+    const std::vector<Vtx> vs = random_vertices(rng, 8);
+    for (uint32_t set = 1; set < 16; ++set) {
+        S::Module m;
+        m.stage = S::Stage::kVertex;
+        m.input(S::Sem::kGeneric, 0);
+        m.input(S::Sem::kGeneric, 1);
+        const uint32_t pos = m.output(S::Sem::kPosition), b = m.temp(1);
+        m.emit(S::Op::kMov, S::odst(pos), S::isrc(0));
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(set >> c & 1)) continue;
+            const uint32_t o = m.output(c < 2 ? S::Sem::kColor : S::Sem::kBackColor, uint8_t(c & 1));
+            if (c == 0) {
+                m.emit(S::Op::kSlt, S::rdst(b, 1), S::isrc(0, S::swz_rep(0)), S::msrc(m.imm_f(0.0f, 0.0f, 0.0f, 0.0f)));
+                m.emit(S::Op::kIf, {}, S::rsrc(b, S::swz_rep(0)));
+                m.emit(S::Op::kMov, S::odst(o), S::isrc(1, 0x1b));
+                m.emit(S::Op::kElse);
+                m.emit(S::Op::kMul, S::odst(o), S::isrc(1), S::msrc(m.imm_f(0.5f, 0.25f, 2.0f, 4.0f)));
+                m.emit(S::Op::kEndIf);
+            } else {
+                m.emit(S::Op::kMov, S::odst(o), S::isrc(1, uint8_t(c * 57)));
+            }
+        }
+        const uint32_t want = (set & 0xc) ? 0xfu : (set & 2) ? 0x3u : 0x1u;
+        for (bool r500 : {false, true}) {
+            begin(std::string("colours ") + std::to_string(set) + (r500 ? " R500" : " R300"));
+            pvs::Program p;
+            const char* why = nullptr;
+            const bool ok = pvs::compile(m, r500, p, why);
+            EXPECT(ok, "%s", why ? why : "");
+            if (!ok) continue;
+            EXPECT(p.out_fmt0 == (1u | want << 1), "colours %x: VAP_OUT_VTX_FMT_0 %08x", set, p.out_fmt0);
+            for (uint32_t c = 0; c < 4; ++c)
+                EXPECT((p.color[c].mask != 0) == bool(set >> c & 1), "colours %x: colour %u mask %x", set, c, p.color[c].mask);
+            diff(m, r500, e, vs, 0.0f);
+        }
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -911,6 +972,7 @@ int main(int argc, char** argv) {
         else seed = uint32_t(std::atoi(argv[i]));
     }
     test_interface();
+    test_colours();
     test_limits();
     test_glsl();
     test_random();
