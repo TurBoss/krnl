@@ -10,27 +10,12 @@ I740Dev g_i740{};
 
 namespace {
 
-constexpr uint64_t kLockupUs = 1000000, kSettleUs = 5000000;
-constexpr uint32_t kSpinPolls = 2000, kBlindPolls = 4000000;
-
-uint64_t now_us(I740Dev* d) { return d->ring ? usr::clock_us(*d->ring) : 0; }
-
-// Bounded by time with a ring, else by a count of polls (host tests)
-template <typename F> bool poll(I740Dev* d, uint64_t timeout_us, F&& done) {
-    if (done()) return true;
-    const uint64_t start = now_us(d);
-    for (uint32_t polls = 0; !done(); ++polls) {
-        if (polls < kSpinPolls) continue;
-        if (d->ring ? now_us(d) - start > timeout_us : polls > kBlindPolls) return false;
-        if (d->ring) usr::sleep_ms(*d->ring, 1);
-    }
-    return true;
-}
-
 uint8_t vga_in(void* ctx, uintptr_t a) { return r8(static_cast<I740Dev*>(ctx)->mmio, a); }
 void vga_out(void* ctx, uintptr_t a, uint8_t v) { w8(static_cast<I740Dev*>(ctx)->mmio, a, v); }
 
 uint32_t fifo_used(I740Dev* d) { return r8(d->mmio, kRegLpCount); }
+
+} // namespace
 
 // No engine reset is documented (BITBLT_CNTL bit 1 is named CHIP_RESET only): wait for the engine, else give it up
 void lockup(I740Dev* d, const char* what) {
@@ -45,7 +30,9 @@ void lockup(I740Dev* d, const char* what) {
     d->fifo_free = 0;
 }
 
-void hw_flush(FbDev*) {} // the FIFO runs every packet at once
+namespace {
+
+void hw_flush(FbDev* self) { submit(dev_of(self)); }
 
 void hw_stop(FbDev* self) {
     I740Dev* d = dev_of(self);
@@ -65,6 +52,7 @@ void hw_status(FbDev* self, gpu::Vec<char>& out) {
     };
     num("vram_kib", d->vram >> 10), num("sgram", d->sgram), num("fills", d->fills), num("copies", d->copies);
     num("packets", d->packets), num("lockups", d->lockups), num("dot_khz", d->disp.khz);
+    num("agp", d->agp_on), num("batches", d->batches), num("triangles", d->triangles), num("sys_kib", d->base.sys_used >> 10);
 }
 
 } // namespace
@@ -100,6 +88,8 @@ bool engine_idle(I740Dev* d) { return !(xr(d, kXrBltCntl) & kBltBusy) && !fifo_u
 void hw_wait_idle(FbDev* self) {
     I740Dev* d = dev_of(self);
     if (d->dead) return;
+    submit(d);
+    if (d->agp_on && !wait_seq(d, d->seq)) return;
     if (!poll(d, kLockupUs, [&] { return engine_idle(d); })) lockup(d, "idle");
     d->fifo_free = 0;
 }
@@ -134,6 +124,7 @@ FbDev* probe_intel_i740_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d = I740Dev{};
     d.ring = &ring, d.mmio = mmio, d.vendor = pinfo.vendor, d.device = pinfo.device;
     d.bus = pinfo.device == 0x7800u ? Bus::kAgp : Bus::kPci;
+    d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     d.base.name = d.bus == Bus::kAgp ? "intel-i740" : "intel-i740-pci";
     d.vga = vga_of(&d);
     if (!size_memory(&d)) {
@@ -145,6 +136,7 @@ FbDev* probe_intel_i740_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         .s(d.sgram ? "SGRAM" : "SDRAM").s(", memory clock XRCE ").x(xr(&d, kXrPllCntl), 2);
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(fb_va);
     init_hooks(&d);
+    if (d.bus == Bus::kAgp && !init_3d(&d)) usr::KlogLine(ring).s("[i740] no AGP GART: no 3D");
     if (read_edid(&d)) d.base.edid_data = d.edid.data(), d.base.edid_len = d.edid.size();
     uint32_t w = 1024, h = 768;
     modes::ModeTiming t;

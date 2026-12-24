@@ -577,6 +577,7 @@ random scenes through `gpusrv::pipe_fixed_tris`, as gpu-srv does, and count the 
 | number9-i128, sis-300, via-unichrome, matrox-mga | linear | linear | rows | both |
 | rendition-verite | linear | linear | rows at the aperture's pixel size, else the engine's word order as `texel` | both |
 | intel-i915 | linear | linear | linear rows | candidate, pure state function (Intel work paused) |
+| intel-i740 | linear | Z16 rows behind a fence (`driver_zs`, `pipe_tex_read`) | AGP pages in the tiles of Intel's HAL as `texel` | both; the query leaves the fences alone |
 | smi-lynx3d | linear | linear | tiles of 16 bytes by 8 as `texel` | both; prepare has a query mode without the texture padding |
 | 3dlabs-permedia | linear | linear | rows, patched layouts as `texel` | both |
 | nv-riva (with NV3) | linear | linear or own | swizzled and NV3 Morton squares as `texel` | both; the query takes no tile region |
@@ -725,6 +726,7 @@ are needed for geometry caching.
 | [mali-400](pine-a64-plus.md#scope-of-acceleration) | Utgard compiles selected shared IR vertex programs, bins triangles, interpolates color, tests depth and presents by GPU copy or direct writeback to a flippable frame |
 | intel-xe, intel-gen6 | none |
 | number9-i128 | new: Revolution IV (T2R4), display lists, one texture unit, `draw_tris` |
+| intel-i740 | new: `draw_tris` in batches of AGP pages bound through the kernel's GART (`kDevMapAgpGart`), the instruction encoding traced from Intel's Win9x Direct3D HAL (`i740_3d_regs.h`); one texture unit, textures in AGP pages only, colour and Z16 in local memory, Z16 behind a fence |
 
 amd-r300, amd-r600 and intel-i965 have programmable hardware and get the pipe like the other cards with shaders. None of
 them compiles the shader IR today. Their drivers translate fragment programs line by line from TGSI text, without flow

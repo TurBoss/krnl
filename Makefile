@@ -3149,6 +3149,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_i740.o \
 	$(USER_DIR)/fb_i740_i740_display.o \
 	$(USER_DIR)/fb_i740_i740_2d.o \
+	$(USER_DIR)/fb_i740_i740_3d.o \
 	$(USER_DIR)/fb_tga.o \
 	$(USER_DIR)/fb_tga_tga_display.o \
 	$(USER_DIR)/fb_tga_tga_2d.o \
@@ -3625,7 +3626,7 @@ $(USER_DIR)/fb_i810_%.o: gpu/drivers/intel-i810/%.cc $(I810_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-I740_HDRS := $(wildcard gpu/drivers/intel-i740/*.h) gpu/drivers/intel-common/vga_ext.h gpu/drivers/common/mode.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h $(ABI_HDRS) user/common/ring_client.h
+I740_HDRS := $(wildcard gpu/drivers/intel-i740/*.h) gpu/drivers/intel-common/vga_ext.h gpu/drivers/common/mode.h gpu/drivers/common/vga_io.h gpu/drivers/common/vga_crtc.h $(FB_DRV_H) gpu/drivers/common/gpu_util.h $(I2C_CORE_HDRS) gpu/drivers/common/edid.h gpu/drivers/common/agp.h gpu/drivers/common/fixed_util.h gpu/drivers/common/tnl.h gpu/core/util/range_heap.h $(ABI_HDRS) user/common/ring_client.h
 $(USER_DIR)/fb_i740.o: gpu/drivers/intel-i740/driver.cc $(I740_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@

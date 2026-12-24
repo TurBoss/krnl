@@ -20,6 +20,7 @@ struct Blt {
 };
 
 bool emit(I740Dev* d, const Blt& b) {
+    submit(d); // after the 3D work queued before
     if (!fifo_room(d, kPacketDwords)) return false;
     w32(d->mmio, kRegLpFifo, kCmdBltFull);
     for (uint32_t v : b.br) w32(d->mmio, kRegLpFifo, v);
