@@ -78,6 +78,11 @@ static void test_encodings() {
                  {0x95, 0x01, 0xd8, 0x8d, 0xcf, 0x50, 0x0a, 0xff});
     expect_bytes("memory_barrier", [](Emitter& e) { e.memory_barrier(1, 2, 9); }, {0xf5, 0x96});
     expect_bytes("image_barrier_4", [](Emitter& e) { e.memory_barrier(3, 1, 10); }, {0xf5, 0xad});
+    // applegpu.py:5894 image_write: R 9 + 56, C 16 + 58, D 24 + 60 (Dt 31), T 32 + 62, dim 40 + 55, 9 at 43, u1 23, L 15
+    expect_bytes("image_write 2d", [](Emitter& e) { e.image_write(r32(4), r32(8), 0, 5, TexDim::k2D); },
+                 {0xf1, 0x11, 0x90, 0x80, 0x05, 0x4a});
+    expect_bytes("image_write array high regs", [](Emitter& e) { e.image_write(r32(40), r32(36), 0, 33, TexDim::k2DArray); },
+                 {0xf1, 0xa1, 0x88, 0x80, 0x21, 0x4b, 0x00, 0x05});
     expect_bytes("threadgroup_barrier", [](Emitter& e) { e.threadgroup_barrier(); }, {0x68, 0x00});
     expect_bytes("uniform src", [](Emitter& e) { e.fmul(d32(0), u32(130), r16(3)); },
                  {0x1a, 0x81, 0xc4, 0x31, 0x04, 0x00});

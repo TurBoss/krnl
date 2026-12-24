@@ -181,6 +181,7 @@ public:
         Src offset_reg;
         uint32_t gather = 0;    // 0 none, 1 r, 3 g, 5 b, 7 a (agx_opcodes.py GATHER)
         bool query_lod = false; // result x clamped, y unclamped LOD (applegpu.py "query_lod")
+        bool coherent = false;  // q3 bit 43: texture_load sees earlier image stores (agx_pack.c:879-892)
         uint32_t slot = 0;
     };
     void texture(const Tex& t);
@@ -199,6 +200,9 @@ public:
     // End-of-tile store of a target through the PBE descriptor in texture state register pbe (below 64); off_reg:
     // 32-bit register with the tile buffer byte offset; implicit pixel coordinates (applegpu.py:5815, agx_pack.c:989)
     void block_image_store(MemFmt fmt, uint32_t pbe, uint32_t off_reg, TexDim dim);
+    // Image store of four 32-bit registers from r at 32-bit coordinates (x, y, layer or z per dim) of level lod (an
+    // immediate) through the PBE descriptor in texture state register pbe (applegpu.py:5894, agx_pack.c:946-987)
+    void image_write(Src r, Src coords, uint32_t lod, uint32_t pbe, TexDim dim);
 
 private:
     gpu::Vec<uint8_t>& _out;

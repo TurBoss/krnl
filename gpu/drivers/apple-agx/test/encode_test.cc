@@ -981,7 +981,7 @@ struct TexModel {
         const uint32_t lay = uint32_t(bits(d, 4, 2)), ch = uint32_t(bits(d, 6, 7)), type = uint32_t(bits(d, 13, 3));
         const uint32_t w = uint32_t(bits(d, 28, 14)) + 1, h = uint32_t(bits(d, 42, 14)) + 1, first = uint32_t(bits(d, 56, 4));
         const uint64_t addr = bits(d, 66, 36) << 4;
-        const uint32_t bytes = ch == 0x28 ? 4 : ch == 0x38 ? 16 : 0, x = c.coord[0], y = c.coord[1];
+        const uint32_t bytes = ch == 0x28 || ch == 0x21 ? 4 : ch == 0x38 ? 16 : 0, x = c.coord[0], y = c.coord[1];
         if (!bytes || x >= w || y >= h) {
             ++bad;
             return;
@@ -1006,11 +1006,95 @@ struct TexModel {
             return;
         }
         uint32_t v[6] = {};
-        for (uint32_t k = 0; k < 4; ++k) v[k] = bytes == 4 ? u(float(p[k]) / 255.0f) : w32(p + 4 * k);
+        for (uint32_t k = 0; k < 4; ++k) v[k] = ch == 0x21 ? (k ? 0u : w32(p)) : bytes == 4 ? u(float(p[k]) / 255.0f) : w32(p + 4 * k);
         v[4] = type == 4 ? u(1.0f) : u(1.0f), v[5] = 0;
         for (uint32_t k = 0; k < 4; ++k) out[k] = v[bits(d, 16 + 3 * k, 3) < 6 ? bits(d, 16 + 3 * k, 3) : 5];
     }
 };
+
+// Storage image of level 1 of a GPU-tiled R32 uint texture: descriptors after the units (texture, then PBE),
+// loads through texture_load, atomics at the layout's texel address, a lane outside left alone
+void t_images() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    sh::Module m;
+    m.stage = sh::Stage::kFragment;
+    const uint32_t fc = m.input(sh::Sem::kFragCoord, 0);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    const uint32_t a = m.temp(), v = m.temp(), w = m.temp();
+    m.image(1, sh::TexTarget::k2D, sh::TexRet::kUint, true);
+    m.emit(Op::kF2I, D(a), I(fc));
+    sh::Inst& ld = m.emit(Op::kLdImg, D(v), R(a));
+    ld.unit = 1, ld.target = sh::TexTarget::k2D;
+    sh::Inst& at = m.emit(Op::kAtomImg, D(w, 0x1), R(a), sh::msrc(m.imm_u(5, 5, 5, 5)), R(a));
+    at.unit = 1, at.target = sh::TexTarget::k2D, at.atom = sh::AtomOp::kAdd;
+    m.emit(Op::kIAdd, D(v, 0x2), R(v), R(w, sh::swz_rep(0)));
+    m.emit(Op::kMov, O(o), R(v));
+    enc::Shader* fs = enc::shader_create(m);
+    st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+    constexpr uint64_t kImg = 0x40000;
+    pp::Image& im = st.gfx_img[pp::kStageFs][1];
+    im.tex.fmt = abi::PipeFmt::kR32Uint, im.tex.width = 16, im.tex.height = 8, im.tex.levels = 2, im.tex.driver_layout = true;
+    im.level = 1;
+    layout::Layout l;
+    check("image layout", enc::tex_layout(im.tex, l));
+    im.tex.mem = {kImg, l.size};
+    for (uint32_t y = 0; y < 4; ++y)
+        for (uint32_t x = 0; x < 8; ++x) {
+            const uint32_t t = 100 + x + 10 * y;
+            std::memcpy(fx.mock.vram.data() + kImg + layout::offset(l, 0, 1, x, y), &t, 4);
+        }
+    pp::Draw d;
+    d.count = 3;
+    enc::Pass pass;
+    const char* why = nullptr;
+    const bool drew = enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why);
+    check("image draw", drew);
+    if (!drew) std::printf("  why: %s\n", why ? why : "?");
+    enc::PassWords pw_;
+    const uint8_t* stream = drew && enc::pass_end(fx.g, pass, pw_, &why) ? fx.mock.at(pw_.vdm, 8) : nullptr;
+    Vdm vd;
+    if (stream) decode_draw(stream, vd);
+    const uint8_t* pw = stream ? fx.mock.at(vd.ppp, vd.ppp_words * 4) : nullptr;
+    check("image ppp", pw);
+    if (!pw) return;
+    const Ppp sp = decode_ppp(pw);
+    const Usc fu = decode_usc(fx.mock, kUscBase + (uint64_t{sp.fs[1]} >> 6 << 6));
+    check("image bindings", fu.textures.size() == 1 && fu.samplers.size() == 1);
+    if (fu.textures.size() != 1 || fu.samplers.size() != 1) return;
+    check_eq("texture state of units and two images", fu.textures[0].count, 4);
+    check("a sampler for the loads", fu.samplers[0].count >= 1);
+    const uint8_t* td = fx.mock.at(fu.textures[0].buffer + 2 * 24, 48);
+    check("image descriptors", td);
+    if (!td) return;
+    check_eq("texture of the level: first level", bits(td, 56, 4), 1);
+    const uint8_t* pb = td + 24;
+    check_eq("PBE layout GPU", bits(pb, 4, 2), 2);
+    check_eq("PBE level", bits(pb, 100, 4), 1);
+    check_eq("PBE buffer", bits(pb, 64, 36) << 4, kVramVa + kImg);
+    agxsim::Machine sim;
+    sim.lanes = 4;
+    map_memory(fx.mock, sim);
+    load_uniforms(fx.mock, fu, sim);
+    TexModel tm{fx.mock, fu.textures[0].buffer};
+    sim.tex = std::ref(tm);
+    const uint32_t xs[4] = {0, 3, 7, 9};
+    for (uint32_t k = 0; k < 4; ++k) sim.sr_pos[0][k] = xs[k], sim.sr_pos[1][k] = k;
+    check("image fragment runs", sim.run(code_at(fx.mock, kUscBase + fu.code)));
+    check_eq("image loads inside only", tm.bad, 0);
+    const std::vector<uint8_t>& vr = sim.mem[kVramVa];
+    for (uint32_t k = 0; k < 3; ++k) {
+        uint32_t t = 0;
+        std::memcpy(&t, vr.data() + kImg + layout::offset(l, 0, 1, xs[k], k), 4);
+        check_eq("atomic add at the tiled texel", t, 105 + xs[k] + 10 * k);
+        const auto it = sim.tile[k].find(0);
+        check_eq("loaded texel", it != sim.tile[k].end() ? it->second : 0u, 100 + xs[k] + 10 * k);
+    }
+    const auto it = sim.tile[3].find(0);
+    check_eq("outside reads 0", it != sim.tile[3].end() ? it->second : 1u, 0u);
+    st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+    enc::shader_destroy(fx.g, fs);
+}
 
 uint8_t texel8(uint32_t x, uint32_t y, uint32_t c) { return static_cast<uint8_t>(x * 3 + y * 5 + c * 7 + 1); }
 float texel32(uint32_t x, uint32_t y, uint32_t c) { return 0.25f * float(x) - 0.5f * float(y) + float(c); }
@@ -1362,6 +1446,7 @@ int main() {
     t_multisample();
     t_srgb();
     t_storage();
+    t_images();
     t_zs_texture();
     t_vertex_formats();
     t_tex_layout();

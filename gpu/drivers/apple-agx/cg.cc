@@ -570,7 +570,7 @@ struct Isel {
     // inside (aligned, below the limit), else the scratch bytes and index 0 (sw_compute.cc dword())
     struct MemAddr {
         uint32_t base;
-        Opd idx, inside;
+        Opd idx, lo, hi; // the access is inside when lo <u hi
     };
     MemAddr sbuf_addr(uint32_t b, Opd a) {
         const Opd lim = ou(uni(UniformKind::kSbufLimit, b, 0, 0));
@@ -580,7 +580,7 @@ struct Isel {
         const uint32_t g = L.new_group(2);
         for (uint32_t k = 0; k < 2; ++k) icsel(ICond::kUlt, m, lim, ou(sb + k), ou(nb + k), g + k);
         const Opd idx = ov(icsel(ICond::kUlt, m, lim, ov(bfeil(oimm(0), m, oimm(2))), oimm(0)));
-        return {g, idx, m};
+        return {g, idx, m, lim};
     }
 
     static isa::AtomicOp atomic_op(sh::AtomOp a) {
@@ -602,7 +602,7 @@ struct Isel {
     }
 
     // Old value of a 32-bit device atomic; out of range it goes to the scratch bytes and reads 0
-    uint32_t atomic(const MemAddr& ma, Opd lim, sh::AtomOp op, Opd x, Opd cmp, bool ret) {
+    uint32_t atomic(const MemAddr& ma, sh::AtomOp op, Opd x, Opd cmp, bool ret) {
         const bool cx = op == sh::AtomOp::kCmpXchg;
         const uint32_t data = L.new_group(cx ? 2 : 1);
         mov(x, data);
@@ -612,7 +612,7 @@ struct Isel {
         i.d = d, i.s[0] = ov(ma.base), i.s[1] = ma.idx, i.s[2] = ov(data), i.aux = static_cast<uint32_t>(atomic_op(op));
         if (!ret) return kNoV;
         emit(LOp::kWait).aux = 0;
-        return icsel(ICond::kUlt, ma.inside, lim, ov(d), oimm(0));
+        return icsel(ICond::kUlt, ma.lo, ma.hi, ov(d), oimm(0));
     }
 
     // Memory ordering of earlier device and image accesses (agx_compile.c:1509-1556 sequence), then the threadgroup
@@ -624,20 +624,141 @@ struct Isel {
         mb(2, 1, 10), mb(3, 1, 10);
     }
 
+    // Image coordinates: a group of 32-bit words (x, y, layer or z per dim), the bounds test as 1 inside / 0
+    struct ImgAccess {
+        uint32_t g = kNoV, n = 0;
+        isa::TexDim dim = isa::TexDim::k2D;
+        Opd c[3], ok;
+    };
+    bool img_access(const sh::Inst& in, ImgAccess& a) {
+        using T = sh::TexTarget;
+        using D = isa::TexDim;
+        const bool slice = key.img_slice >> in.unit & 1;
+        uint32_t dims = 0, layer = kNo;
+        switch (in.target) {
+        case T::k1D: a.dim = D::k1D, dims = 1; break;
+        case T::k1DArray: a.dim = D::k1DArray, dims = 1, layer = 1; break;
+        case T::k2D: a.dim = slice ? D::k3D : D::k2D, dims = 2; break;
+        case T::k3D: a.dim = D::k3D, dims = 3; break;
+        case T::k2DArray: a.dim = D::k2DArray, dims = 2, layer = 2; break; // also cube faces (sh::image_target)
+        default: return fail("image target");
+        }
+        const uint32_t u = in.unit;
+        a.n = dims + (layer != kNo || slice ? 1u : 0u);
+        a.g = L.new_group(a.n);
+        Opd ok = kint(1);
+        auto test = [&](Opd v, uint32_t which) { ok = ov(icsel(ICond::kUlt, v, ou(uni(UniformKind::kImgSize, u, which, 0)), ok, oimm(0))); };
+        for (uint32_t k = 0; k < dims; ++k) {
+            a.c[k] = isrc(in.src[0], k, Use::kNoImm);
+            mov(a.c[k], a.g + k);
+            test(a.c[k], k);
+        }
+        if (layer != kNo) {
+            a.c[dims] = isrc(in.src[0], layer, Use::kNoImm);
+            mov(a.c[dims], a.g + dims);
+            test(a.c[dims], 2);
+        } else if (slice) {
+            mov(ou(uni(UniformKind::kImgSize, u, 3, 0)), a.g + dims);
+        }
+        a.ok = ok;
+        if (u + 1u > out.images) out.images = u + 1u;
+        return true;
+    }
+    const sh::Image* image_decl(uint8_t unit) const {
+        for (const sh::Image& im : m.images)
+            if (im.unit == unit) return &im;
+        return nullptr;
+    }
+    // Spread the low 7 bits to the even bits (Morton order inside a tile, layout.cc tiled_offset)
+    Opd spread7(Opd v) {
+        v = ov(bitop(kTtAnd, ov(bitop(kTtOr, v, ov(bfi(oimm(0), v, oimm(4))))), kint(0x0f0f)));
+        v = ov(bitop(kTtAnd, ov(bitop(kTtOr, v, ov(bfi(oimm(0), v, oimm(2))))), kint(0x3333)));
+        return ov(bitop(kTtAnd, ov(bitop(kTtOr, v, ov(bfi(oimm(0), v, oimm(1))))), kint(0x5555)));
+    }
+
+    bool image(const sh::Inst& in, Res* res) {
+        using O = sh::Op;
+        const sh::Image* im = image_decl(in.unit);
+        if (!im || in.unit >= gpu::pipe::kMaxGfxImages) return fail("image unit");
+        ImgAccess a;
+        if (!img_access(in, a)) return false;
+        const uint32_t u = in.unit;
+        if (in.op == O::kLdImg) {
+            const uint32_t mask = in.dst.mask & 0xfu;
+            if (!mask) return true;
+            const uint32_t h = movi(0);
+            L.code.back().d16 = true;
+            const uint32_t dg = L.new_group(static_cast<uint32_t>(__builtin_popcount(mask)));
+            LInst& t = emit(LOp::kTex);
+            t.d = dg, t.s[0] = ov(a.g), t.s[1] = ov16(h);
+            t.aux = static_cast<uint32_t>(a.dim) | mask << 4 | 1u << 8 | static_cast<uint32_t>(isa::LodMode::kLodReg) << 12 |
+                    1u << 22 | (im->writes ? 1u : 0u) << 23;
+            t.aux2 = u, t.aux3 = 0;
+            emit(LOp::kWait).aux = 0;
+            for (uint32_t c = 0, k = 0; c < 4; ++c) {
+                if (!(mask >> c & 1)) continue;
+                const Opd outside = c == 3 ? ou(uni(UniformKind::kImgSize, u, 4, 0)) : oimm(0);
+                res[c] = R(icsel(ICond::kUeq, a.ok, oimm(0), outside, ov(dg + k++)));
+            }
+            return true;
+        }
+        out.stores = true;
+        if (in.op == O::kStImg) {
+            const uint32_t dg = L.new_group(4);
+            for (uint32_t c = 0; c < 4; ++c) mov(asrc(in.src[1], c, Use::kInt).o, dg + c);
+            // Stores outside are dropped: the image_write runs only for lanes inside
+            any_cf = true;
+            emit(LOp::kIf).s[0] = a.ok;
+            LInst& st = emit(LOp::kImgStore);
+            st.s[0] = ov(dg), st.s[1] = ov(a.g), st.aux = static_cast<uint32_t>(a.dim), st.aux2 = u;
+            emit(LOp::kEndIf);
+            return true;
+        }
+        // Atomics on the texel address (agx_nir_lower_texture.c:723-729 over libagx texture.cl:126-205), R32 formats
+        Opd ok = a.ok;
+        const Opd fmts = ou(uni(UniformKind::kImgAtom, u, 5, 0));
+        ok = ov(icsel(ICond::kUeq, ov(bitop(kTtAnd, fmts, oimm(in.atom == sh::AtomOp::kXchg ? 3 : 1))), oimm(0), oimm(0), ok));
+        if (fs) ok = ov(icsel(ICond::kUeq, ov(A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kActiveThread))), oimm(0),
+                              oimm(0), ok));
+        const Opd x = a.c[0];
+        const Opd y = a.dim == isa::TexDim::k1D || a.dim == isa::TexDim::k1DArray ? oimm(0) : a.c[1];
+        const uint32_t zi = a.dim == isa::TexDim::k1DArray ? 1u : 2u;
+        const Opd z = a.dim == isa::TexDim::k1D || (a.dim == isa::TexDim::k2D) || (key.img_slice >> u & 1) ? oimm(0) : a.c[zi];
+        const Opd ltw = ou(uni(UniformKind::kImgAtom, u, 1, 0)), lth = ou(uni(UniformKind::kImgAtom, u, 2, 0));
+        const Opd tx = ov(bfeil(oimm(0), x, ltw)), ty = ov(bfeil(oimm(0), y, lth));
+        const Opd ix = ov(iadd(x, ov(bfi(oimm(0), tx, ltw)), true)), iy = ov(iadd(y, ov(bfi(oimm(0), ty, lth)), true));
+        const Opd mort = ov(bitop(kTtOr, spread7(ix), ov(bfi(oimm(0), spread7(iy), oimm(1)))));
+        Opd e = ov(imad(ty, ou(uni(UniformKind::kImgAtom, u, 3, 0)), mort));
+        e = ov(imad(tx, ou(uni(UniformKind::kImgAtom, u, 4, 0)), e));
+        if (z.k != Opd::K::kImm) e = ov(imad(z, ou(uni(UniformKind::kImgAtom, u, 0, 0)), e));
+        const uint32_t ib = uni_addr(UniformKind::kImgAddrLo, UniformKind::kImgAddrHi, u);
+        const uint32_t nb = uni_addr(UniformKind::kNullAddrLo, UniformKind::kNullAddrHi, 0);
+        MemAddr ma;
+        ma.base = L.new_group(2);
+        for (uint32_t k = 0; k < 2; ++k) icsel(ICond::kUeq, ok, oimm(0), ou(nb + k), ou(ib + k), ma.base + k);
+        ma.idx = ov(icsel(ICond::kUeq, ok, oimm(0), oimm(0), e));
+        ma.lo = oimm(0), ma.hi = ok;
+        const Opd val = isrc(in.src[1], 0), cmp = in.atom == sh::AtomOp::kCmpXchg ? isrc(in.src[2], 0) : Opd{};
+        const uint32_t old = atomic(ma, in.atom, val, cmp, in.dst.mask & 0xf);
+        for (uint32_t c = 0; c < 4; ++c)
+            if (in.dst.mask >> c & 1) res[c] = R(c ? movi(0) : old);
+        return true;
+    }
+
     bool mem(const sh::Inst& in, Res* res) {
         using O = sh::Op;
+        if (in.op == O::kLdImg || in.op == O::kStImg || in.op == O::kAtomImg) return image(in, res);
         if (in.op != O::kLdG && in.op != O::kStG && in.op != O::kAtomG) return fail("operation not supported by the AGX backend");
         if (in.unit >= gpu::pipe::kMaxGfxStorageBufs) return fail("storage buffer binding");
         if (in.op == O::kAtomG) {
             out.stores = true;
-            const Opd lim = ou(uni(UniformKind::kSbufLimit, in.unit, 0, 0));
             Opd a = isrc(in.src[0], 0, Use::kNoImm);
             // Helper invocations: the hardware drops their plain stores only (agx_nir_lower_frag_sidefx.c:67-72)
             if (fs) a = ov(icsel(ICond::kUeq, ov(A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kActiveThread))), oimm(0),
                                  kconst(~0u), a));
             const MemAddr ma = sbuf_addr(in.unit, a);
             const Opd x = isrc(in.src[1], 0), cmp = in.atom == sh::AtomOp::kCmpXchg ? isrc(in.src[2], 0) : Opd{};
-            const uint32_t old = atomic(ma, lim, in.atom, x, cmp, in.dst.mask & 0xf);
+            const uint32_t old = atomic(ma, in.atom, x, cmp, in.dst.mask & 0xf);
             for (uint32_t c = 0; c < 4; ++c)
                 if (in.dst.mask >> c & 1) res[c] = R(c ? movi(0) : old);
             return true;
@@ -660,7 +781,7 @@ struct Isel {
             LInst& i = emit(LOp::kLoad);
             i.d = g, i.s[0] = ov(ma.base), i.s[1] = ma.idx, i.aux = static_cast<uint32_t>(isa::MemFmt::kI32), i.aux2 = 1;
             emit(LOp::kWait).aux = 0;
-            res[c] = R(icsel(ICond::kUlt, ma.inside, ou(uni(UniformKind::kSbufLimit, in.unit, 0, 0)), ov(g), oimm(0)));
+            res[c] = R(icsel(ICond::kUlt, ma.lo, ma.hi, ov(g), oimm(0)));
         }
         return true;
     }
@@ -904,7 +1025,7 @@ struct Isel {
         case O::kMemBar: case O::kBarrier:
             barrier(in.op == O::kBarrier && !fs && m.stage == sh::Stage::kCompute);
             return true;
-        case O::kLdG: case O::kStG: case O::kAtomG:
+        case O::kLdG: case O::kStG: case O::kAtomG: case O::kLdImg: case O::kStImg: case O::kAtomImg:
             fl = false;
             if (!mem(in, res)) return false;
             break;
@@ -1420,6 +1541,7 @@ bool compile(const gpu::shader::Module& m, const Key& key, Program& out) {
         out.varyings.clear();
         out.error = nullptr;
         out.kills = out.writes_depth = out.derivs = out.reads_tib = out.stores = false;
+        out.images = 0;
         out.tex_units = out.vs_slots = out.gprs = out.scratch_dwords = 0;
         cg::Lir L;
         cg::Isel s(m, key, out, L, mode >= 1, mode >= 2);

@@ -37,6 +37,7 @@ bool tuple_def(const LInst& i) {
 bool group_src(const LInst& i, uint32_t k) {
     if (i.op == LOp::kTex) return k < 3;
     if (i.op == LOp::kAtomic) return k == 0 || k == 2;
+    if (i.op == LOp::kImgStore) return k < 2;
     return k == 0 && (i.op == LOp::kStTile || i.op == LOp::kLoad || i.op == LOp::kStore);
 }
 
@@ -329,6 +330,10 @@ struct Ra {
                 e.atomic(static_cast<isa::AtomicOp>(i.aux), r, base64(i.s[0]), src(i.s[1]), true, isa::r32(phys[i.s[2].v]), 0);
                 break;
             }
+            case LOp::kImgStore:
+                e.image_write(isa::r32(phys[i.s[0].v]), isa::r32(phys[i.s[1].v]), 0, out.tex_units + 2 * i.aux2 + 1,
+                              static_cast<isa::TexDim>(i.aux));
+                break;
             case LOp::kBarrier:
                 if (i.aux == 0) e.threadgroup_barrier();
                 else e.memory_barrier(i.aux >> 8 & 3, i.aux >> 4 & 3, i.aux & 15);
@@ -351,6 +356,7 @@ struct Ra {
                 if (i.s[1].k == Opd::K::kV16) t.lod_reg = src(i.s[1]);
                 else if (i.s[1].k == Opd::K::kV) t.lod_reg = isa::r32(phys[i.s[1].v]); // gradient group
                 t.texture = i.aux2, t.sampler = i.aux3;
+                if (i.aux >> 22 & 1) t.texture = out.tex_units + 2 * i.aux2, t.sampler = 0, t.coherent = i.aux >> 23 & 1;
                 t.compare = i.aux >> 16 & 1, t.offset = i.aux >> 17 & 1;
                 if (t.compare) t.compare_reg = isa::r32(phys[i.s[2].v]);
                 else if (t.offset) t.offset_reg = isa::r32(phys[i.s[2].v]);

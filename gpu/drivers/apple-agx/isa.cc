@@ -597,7 +597,7 @@ void Emitter::texture(const Tex& t) {
     }
     w.set(87, 3, t.gather); // agx_pack.c extend bit 23
     w.set(30, 2, t.query_lod ? 2u : 0u);
-    w.set(43, 4, 12);
+    w.set(43, 4, t.coherent ? 13u : 12u);
     w.set(63, 1, t.slot);
     put_var(_out, w, 8, 12);
 }
@@ -634,6 +634,30 @@ void Emitter::st_tile(MemFmt fmt, uint32_t mask, Src r, uint32_t off, Src sample
 
 void Emitter::ld_tile(MemFmt fmt, uint32_t mask, Dst d, uint32_t off, Src samples) {
     tile(_out, true, fmt, mask, d.size == Size::k16 ? d.n : d.n * 2u, d.size != Size::k16, off, samples);
+}
+
+// Constants as agx_opcodes.py:395 (bit 23) and agx_pack.c:946-987 (coherency 9 at bit 43); dim bit 3 at 55 as applegpu
+void Emitter::image_write(Src r, Src coords, uint32_t lod, uint32_t pbe, TexDim dim) {
+    Word w;
+    w.set(0, 8, 0xf1);
+    w.set(8, 1, 1);
+    const uint32_t rv = r.half(), cv = coords.half(), d = static_cast<uint32_t>(dim);
+    w.set(9, 6, rv & 63u);
+    w.set(56, 2, rv >> 6);
+    w.set(16, 6, cv & 63u);
+    w.set(58, 2, cv >> 6);
+    w.set(23, 1, 1);
+    w.set(24, 6, lod & 63u);
+    w.set(60, 2, lod >> 6);
+    w.set(31, 1, 1);
+    w.set(32, 6, pbe & 63u);
+    w.set(62, 2, pbe >> 6);
+    w.set(40, 3, d & 7u);
+    w.set(55, 1, d >> 3);
+    w.set(43, 4, 9);
+    const bool l = (w.w[0] >> 48) != 0;
+    w.set(15, 1, l);
+    put(_out, w, l ? 8 : 6);
 }
 
 // Long form always (agx_pack.c:1017-1034): bit 31 marks an immediate LOD 0, bit 67 Mesa's unk3, 9 at bit 43 as there

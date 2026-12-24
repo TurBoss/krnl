@@ -47,7 +47,8 @@ under which the instruction alone computes the same on eight register files (fou
 equal operands occur, four random). Random programs fold every temp and the array into the outputs. Gates: 85% of
 the directed and 80% of the random flips; at 2026-12-24 94% (421/450, with spilled programs) and 88% (2589/2929),
 after multisampling 93% (530/570) and 89% (2578/2912), after texture ops 92% (562/610), after storage buffers
-91% (996/1090; the survivors left are mostly select conditions at bounds no test value hits) and 89% (2578/2912).
+91% (996/1090; the survivors left are mostly select conditions at bounds no test value hits), after images 90%
+(1250/1390) and 89% (2578/2912).
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -120,6 +121,15 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   takes the new value then the comparand). Fragment helper invocations: the hardware drops their plain stores
   (agx_nir_lower_frag_sidefx.c:67-71), atomics are sent to the scratch bytes when `get_sr 63` is 0. MemBar and
   Barrier: wait, then memory_barrier and image_barrier_1-4 around the threadgroup barrier (agx_compile.c:1509-1556).
+- Images (LdImg/StImg/AtomImg; 1D, 2D, 3D and arrays, cube faces arrive as 2D arrays): unit u reads through
+  texture state `tex_units + 2u` (its level as a texture, `texture_load` with sampler 0 and q3 bit 43 for written
+  images, agx_pack.c:879-892) and stores through the PBE at `+ 1` (`image_write`, agx_pack.c:946-987), as
+  agx_nir_lower_bindings.c:62-83 orders them. The shader tests the coordinates against `kImgSize`: loads outside
+  select 0 (w 1 for formats without alpha, sw_compute.cc), stores outside are skipped by an `if`. A slice of a 3D
+  texture binds the whole level as 3D with the slice as z (`Key::img_slice`). Atomics go to the texel address
+  (as Mesa's libagx texture.cl:126-205): level base + z layer stride + tile row, tile and Morton offset in 4-byte
+  elements from `kImgAtom` (layout.cc offset()), only for R32 integer formats and R32 float exchange; helpers and
+  texels outside go to the scratch bytes.
 - Fragment memory writes: without `early_depth` a depth output of the interpolated Z forces late tests
   (agx_nir_lower_frag_sidefx.c), under depth func NEVER a NaN with ALWAYS in the face words (hk_cmd_draw.c:2417,
   2684). With `early_depth` and writes, kills or a depth output, `sample_mask 0xff, 0xff` runs the tests at the start
@@ -194,12 +204,11 @@ blending, dual source, logic ops and colour masks per target; sampler LOD bias, 
 without a shader point size, up to 8 clip distances, 2 and 4 samples with sample mask, alpha to coverage and
 one, Txf/Txs of multisampled textures, unscaled blits and resolves, depth and stencil textures in the driver layout.
 Txd/Tg4/Lodq and texel offsets of sampled lookups. Storage buffer loads, stores and atomics in both stages
-(16 bindings each), MemBar, early fragment tests.
+(16 bindings each), storage images (16 units each), MemBar, early fragment tests.
 Integer division by reciprocal with two corrections; min/max with the IR's NaN rule by two `fcmpsel`;
 sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 
-Refused with an error: buffer textures, shared memory,
-images, VoteAny, interpolation ops, per-sample inputs and sample shading, cull distances, clip distances as fragment
+Refused with an error: buffer textures and buffer images, multisampled images, shared memory, VoteAny, interpolation ops, per-sample inputs and sample shading, cull distances, clip distances as fragment
 inputs, layer and viewport outputs,
 geometry/tessellation/compute stages, logic ops on sRGB targets.
 
@@ -264,6 +273,9 @@ geometry/tessellation/compute stages, logic ops on sRGB targets.
   operands, the test trigger `sample_mask 0xff, 0xff` without depth output, the MS texture_load coordinate word,
   ZLS of multisampled depth (the layout with samples, no sample count in the ZLS words), the blit pass without
   draws (Mesa resolves with a draw, u_blitter), texture_load of a sRGB source as linear before averaging.
+- Images: `image_write` fields (applegpu's dim bit 3 at 55, Mesa's coherency 9), the PBE of a storage image with
+  layers for arrays and 3D, `texture_load` of coordinates outside under sampler 0 (the result is discarded; its
+  wrap mode keeps the read inside), image writes of helper invocations dropped by the hardware as plain stores.
 - Storage: the `atomic` encoding (applegpu models bits 45-46 as one field that selects 64-bit min/max with
   cmpxchg; Mesa's reading is used), the hardware dropping helper stores, NaN depth under ALWAYS for NEVER, the
   barrier sequence, and that writes of a pass are visible to later passes without more than the pass end.

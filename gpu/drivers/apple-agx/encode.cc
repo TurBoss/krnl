@@ -26,6 +26,7 @@ struct Variant {
     bool alpha_to_coverage = false, alpha_to_one = false;
     uint8_t samples = 1, sample_mask = 0xff;
     bool depth_never = false;
+    uint16_t img_slice = 0;
     gpu::Vec<sh::Io> link;
     bool compiled = false; // compile() ran; prog.error set when it failed
     Program prog;
@@ -85,7 +86,7 @@ bool matches(const Variant& v, const Key& k) {
     if (v.clip_z != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.points != k.points ||
         v.lod_bias != k.lod_bias || v.clip_planes != k.clip_planes || v.alpha_to_coverage != k.alpha_to_coverage ||
         v.alpha_to_one != k.alpha_to_one || v.samples != k.samples || v.sample_mask != k.sample_mask ||
-        v.depth_never != k.depth_never || v.link.size() != k.link.size())
+        v.depth_never != k.depth_never || v.img_slice != k.img_slice || v.link.size() != k.link.size())
         return false;
     for (uint32_t i = 0; i < kMaxAttribs; ++i)
         if (!same_attrib(v.attribs[i], k.attribs[i])) return false;
@@ -108,7 +109,7 @@ Variant* variant(const Gpu& g, Shader& s, const sh::Module& m, const Key& k, con
         for (uint32_t i = 0; i < kMaxRenderTargets; ++i) v->rts[i] = k.rts[i];
         v->clip_z = k.clip_z_minus_one, v->flat_colors = k.flat_colors, v->points = k.points, v->lod_bias = k.lod_bias;
         v->clip_planes = k.clip_planes, v->alpha_to_coverage = k.alpha_to_coverage, v->alpha_to_one = k.alpha_to_one;
-        v->samples = k.samples, v->sample_mask = k.sample_mask, v->depth_never = k.depth_never;
+        v->samples = k.samples, v->sample_mask = k.sample_mask, v->depth_never = k.depth_never, v->img_slice = k.img_slice;
         bool ok = true;
         for (const sh::Io& io : k.link) ok &= v->link.push(io);
         if (!ok) {
@@ -431,21 +432,119 @@ bool needs_custom_border(const pp::Sampler& s) {
 // (extended states) when one of them has a custom one (agx_state.c:2797-2838)
 struct Bindings {
     uint64_t tex = 0, samp = 0;
-    uint32_t n = 0;
+    uint32_t n = 0, ns = 0; // texture and sampler state registers
     bool extended = false;
 };
-bool bind_textures(const Gpu& g, const pp::State& st, uint32_t stage, uint32_t n, Bindings& b, const char** why) {
-    b.n = n, b.extended = false;
-    if (!n) return true;
-    if (n > pp::kMaxUnits) return fail(why, "texture units");
+
+// Storage image as a texture of its level: cube faces as a 2D array, a 3D slice as the whole 3D level (the shader
+// adds the slice as z), no swizzle
+pp::Texture image_view(const pp::Image& im) {
+    pp::Texture t = im.tex;
+    t.base_level = t.max_level = im.level;
+    static constexpr uint8_t kIdentity[4] = {abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA};
+    __builtin_memcpy(t.swizzle, kIdentity, sizeof(kIdentity));
+    if (t.target == abi::PipeTexTarget::kCube || t.target == abi::PipeTexTarget::kCubeArray) t.target = abi::PipeTexTarget::k2DArray;
+    if (t.target == abi::PipeTexTarget::k3D) t.first_layer = 0, t.layers = 0;
+    return t;
+}
+
+// PBE descriptor of a storage image's level for image_write (agx_state.c:1150-1240)
+bool image_pbe(const Gpu& g, const pp::Texture& t, uint8_t out[desc::kPbeBytes], const char** why) {
+    fmt::Info fi;
+    if (!fmt::info(t.fmt, fi) || !fi.renderable || fi.depth || fi.stencil || t.samples > 1) return fail(why, "image format");
+    desc::Pbe p;
+    if (!tex_dim(t.target, p.dim) || p.dim == desc::TexDim::kCube || p.dim == desc::TexDim::kCubeArray)
+        return fail(why, "image target");
+    p.channels = fi.channels, p.type = fi.type, p.srgb = fi.srgb;
+    for (uint32_t c = 0; c < 4; ++c) p.swz[c] = fi.pbe_swz[c];
+    p.width = t.width, p.height = t.height;
+    const uint64_t base = g.va(g.ctx, t.mem.vram);
+    if (t.driver_layout) {
+        layout::Layout l;
+        if (!tex_layout(t, l)) return fail(why, "image layout");
+        const bool d3 = t.target == abi::PipeTexTarget::k3D;
+        p.layout = desc::Layout::kGpu;
+        p.level = t.base_level, p.levels = l.levels, p.mipmapped = l.levels > 1;
+        p.page_aligned_layers = l.page_aligned_layers;
+        p.layers = d3 ? t.depth : pp::view_layers(t);
+        p.buffer = base + (d3 ? 0 : uint64_t{t.first_layer} * l.layer_stride);
+    } else {
+        if (t.levels > 1 || pp::view_layers(t) > 1 || p.dim != desc::TexDim::k2D) return fail(why, "linear image");
+        p.layout = desc::Layout::kLinear;
+        p.linear_stride = pp::linear_pitch(t, 0);
+        p.buffer = base;
+    }
+    if (!desc::pack_pbe(p, out)) return fail(why, "PBE descriptor");
+    return true;
+}
+
+// Image size words of kImgSize: level width, height, layers or depth, the slice of a 3D slice, the w outside
+uint32_t image_size(const pp::Image& im, uint32_t which) {
+    const pp::Texture& t = im.tex;
+    if (!im.bound()) return 0;
+    auto lv = [&](uint32_t v) { return im.level < 32 && (v >> im.level) ? v >> im.level : 1u; };
+    const bool d1 = t.target == abi::PipeTexTarget::k1D || t.target == abi::PipeTexTarget::k1DArray;
+    const bool d3 = t.target == abi::PipeTexTarget::k3D;
+    switch (which) {
+    case 0: return lv(t.width);
+    case 1: return d1 ? 1u : lv(t.height);
+    case 2: return d3 ? (im.slice ? 1u : lv(t.depth)) : pp::view_layers(t);
+    case 3: return d3 && im.slice ? t.first_layer : 0u;
+    default: {
+        fmt::Info fi;
+        if (pp::fmt_info(t.fmt).comps >= 4 || !fmt::info(t.fmt, fi)) return 0;
+        return fi.type == desc::TexType::kUint || fi.type == desc::TexType::kSint ? 1u : 0x3f800000u;
+    }
+    }
+}
+
+// Texel addressing of image atomics in 4-byte elements (layout.cc offset()): kImgAddr and kImgAtom words
+bool image_atomics(const Gpu& g, const pp::Image& im, uint64_t& va, uint32_t w[6]) {
+    const pp::Texture& t = im.tex;
+    for (uint32_t k = 0; k < 6; ++k) w[k] = 0;
+    va = 0;
+    if (!im.bound()) return false;
+    w[5] = t.fmt == abi::PipeFmt::kR32Uint || t.fmt == abi::PipeFmt::kR32Sint ? 1u : t.fmt == abi::PipeFmt::kR32Float ? 2u : 0u;
+    const uint64_t base = g.va(g.ctx, t.mem.vram);
+    const bool d3 = t.target == abi::PipeTexTarget::k3D;
+    const uint32_t first = d3 ? (im.slice ? t.first_layer : 0u) : t.first_layer;
+    if (!t.driver_layout) {
+        w[3] = pp::linear_pitch(t, 0) / 4, w[4] = 1;
+        va = base;
+        return true;
+    }
+    layout::Layout l;
+    if (!tex_layout(t, l) || im.level >= l.levels) return false;
+    const uint32_t L = im.level, tw = l.tile_w[L], th = l.tile_h[L];
+    w[0] = static_cast<uint32_t>(l.layer_stride / 4);
+    w[1] = static_cast<uint32_t>(__builtin_ctz(tw)), w[2] = static_cast<uint32_t>(__builtin_ctz(th));
+    w[3] = (l.stride_el[L] + tw - 1) / tw * tw * th, w[4] = tw * th;
+    va = base + l.level_offset[L] + uint64_t{first} * l.layer_stride;
+    return true;
+}
+
+bool bind_textures(const Gpu& g, const pp::State& st, uint32_t stage, uint32_t n, uint32_t images, Bindings& b,
+                   const char** why) {
+    b.n = n + 2 * images, b.ns = n ? n : images ? 1 : 0, b.extended = false;
+    if (!b.n) return true;
+    if (n > pp::kMaxUnits || images > pp::kMaxGfxImages || b.n > 256) return fail(why, "texture units");
     for (uint32_t u = 0; u < n; ++u) b.extended |= st.tex[stage][u].bound() && needs_custom_border(st.tex[stage][u].samp);
     if (b.extended && n > 16) return fail(why, "custom border colours past 16 samplers");
     const uint32_t stride = desc::kSamplerBytes + (b.extended ? desc::kBorderBytes : 0);
     uint8_t *tc = nullptr, *sc = nullptr;
-    if (!g.alloc(g.ctx, uint64_t{n} * desc::kTextureBytes, kDescAlign, false, b.tex, tc) ||
-        !g.alloc(g.ctx, uint64_t{n} * stride, kDescAlign, false, b.samp, sc))
+    if (!g.alloc(g.ctx, uint64_t{b.n} * desc::kTextureBytes, kDescAlign, false, b.tex, tc) ||
+        !g.alloc(g.ctx, uint64_t{b.ns} * stride, kDescAlign, false, b.samp, sc))
         return fail(why, "out of pass memory");
-    __builtin_memset(sc, 0, uint64_t{n} * stride);
+    __builtin_memset(sc, 0, uint64_t{b.ns} * stride);
+    __builtin_memset(tc, 0, uint64_t{b.n} * desc::kTextureBytes);
+    // Images after the units: their level as a texture for loads, the PBE for stores (agx_nir_lower_bindings.c:62-83)
+    for (uint32_t u = 0; u < images; ++u) {
+        const pp::Image& im = st.gfx_img[stage][u];
+        if (!im.bound()) continue; // the shader keeps every access away
+        const pp::Texture t = image_view(im);
+        uint8_t* d = tc + uint64_t{n + 2 * u} * desc::kTextureBytes;
+        if (!texture_desc(g, t, d, why) || !image_pbe(g, t, d + desc::kTextureBytes, why)) return false;
+    }
     for (uint32_t u = 0; u < n; ++u) {
         const pp::TexBinding& tb = st.tex[stage][u];
         if (!tb.bound()) continue; // unbound units read zeros
@@ -569,6 +668,25 @@ bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp
             v = n >= 4 ? static_cast<uint32_t>((n > 0xffffffffull ? 0xffffffffull : n) - 3) : 0;
             break;
         }
+        case UniformKind::kImgSize:
+            if (u.a >= pp::kMaxGfxImages) return fail(why, "image unit");
+            v = image_size(st.gfx_img[stage][u.a], u.b);
+            break;
+        case UniformKind::kImgAddrLo:
+        case UniformKind::kImgAddrHi:
+        case UniformKind::kImgAtom: {
+            if (u.a >= pp::kMaxGfxImages) return fail(why, "image unit");
+            uint64_t va = 0;
+            uint32_t w[6];
+            const bool ok = image_atomics(g, st.gfx_img[stage][u.a], va, w);
+            if (!ok) {
+                if (!null_buf()) return fail(why, "out of pass memory");
+                va = null_va;
+            }
+            v = u.kind == UniformKind::kImgAddrLo ? static_cast<uint32_t>(va)
+              : u.kind == UniformKind::kImgAddrHi ? static_cast<uint32_t>(va >> 32) : u.b < 6 ? w[u.b] : 0u;
+            break;
+        }
         case UniformKind::kPointSize: {
             // agx_state.c:5075; GL clamps to the supported range (caps: 1 to 511.95)
             float ps = st.rs.point_size < 1.0f ? 1.0f : st.rs.point_size > 511.95f ? 511.95f : st.rs.point_size;
@@ -588,7 +706,8 @@ void bind_uniforms(desc::Usc& u, const Uniforms& un) {
 
 desc::Counts counts(const Program& p, const Uniforms& un, const Bindings& b, uint32_t cf_bindings) {
     desc::Counts c;
-    c.uniforms = un.halves, c.textures = p.tex_units, c.samplers = sampler_states(p.tex_units, b.extended);
+    c.uniforms = un.halves, c.textures = b.n, c.samplers = sampler_states(b.ns, b.extended);
+    (void)p;
     c.cf_bindings = cf_bindings;
     return c;
 }
@@ -619,7 +738,7 @@ bool vs_usc(const Gpu& g, const Variant& v, const Uniforms& un, const Bindings& 
     desc::Usc u(words);
     uint64_t code = 0;
     if (!usc_offset(g, v.code, code)) return fail(why, "shader outside the USC window");
-    if (b.n) u.texture(0, b.n, b.tex), u.sampler(0, b.n, b.samp);
+    if (b.n) u.texture(0, b.n, b.tex), u.sampler(0, b.ns, b.samp);
     bind_uniforms(u, un);
     desc::Shared none; // agx_usc_shared_none
     u.shared(none);
@@ -635,7 +754,7 @@ bool fs_usc(const Gpu& g, const Variant& v, const Uniforms& un, const Bindings& 
     desc::Usc u(words);
     uint64_t code = 0;
     if (!usc_offset(g, v.code, code)) return fail(why, "shader outside the USC window");
-    if (b.n) u.texture(0, b.n, b.tex), u.sampler(0, b.n, b.samp);
+    if (b.n) u.texture(0, b.n, b.tex), u.sampler(0, b.ns, b.samp);
     bind_uniforms(u, un);
     u.shared(tib_shared(tib));
     u.shader(code, true, desc::UscStage::kFragment);
@@ -827,6 +946,13 @@ uint32_t lod_bias_units(const pp::State& st, uint32_t stage, uint32_t sampled) {
     return m;
 }
 
+uint16_t slice_images(const pp::State& st, uint32_t stage) {
+    uint16_t m = 0;
+    for (uint32_t u = 0; u < pp::kMaxGfxImages; ++u)
+        if (st.gfx_img[stage][u].slice && st.gfx_img[stage][u].tex.target == abi::PipeTexTarget::k3D) m |= static_cast<uint16_t>(1u << u);
+    return m;
+}
+
 bool writes_memory(const sh::Module& m) {
     for (const sh::Inst& in : m.code)
         if (in.op == sh::Op::kStG || in.op == sh::Op::kAtomG || in.op == sh::Op::kStImg || in.op == sh::Op::kAtomImg) return true;
@@ -846,6 +972,7 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     vk.points = is_points(d.prim) || (!is_lines(d.prim) && (st.rs.poly_front == abi::PipePolyMode::kPoint ||
                                                             st.rs.poly_back == abi::PipePolyMode::kPoint));
     vk.clip_planes = static_cast<uint8_t>(st.rs.clip_mask);
+    vk.img_slice = slice_images(st, 0);
     bool ok = true;
     for (const sh::Io& l : pr.link) ok &= vk.link.push(l);
     Key fk;
@@ -853,6 +980,7 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     fk.alpha_to_coverage = st.ms.alpha_to_coverage, fk.alpha_to_one = st.ms.alpha_to_one;
     fk.samples = static_cast<uint8_t>(pp::target_samples(st));
     fk.sample_mask = static_cast<uint8_t>(st.ms.mask & ((1u << fk.samples) - 1u));
+    fk.img_slice = slice_images(st, pp::kStageFs);
     // hk_cmd_draw.c:2684-2686: memory writes run under ALWAYS with a NaN depth instead of the skipping NEVER
     fk.depth_never = st.zs.valid() && st.ds.depth_test && st.ds.depth_func == abi::PipeCompare::kNever && writes_memory(*st.fs_ir);
     vk.lod_bias = lod_bias_units(st, 0, vs.sampled), fk.lod_bias = lod_bias_units(st, pp::kStageFs, fs.sampled);
@@ -1427,11 +1555,11 @@ bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const c
     Bindings vb, fb;
     uint64_t vs_off = 0, fs_off = 0, cf_off = 0;
     uint32_t ncf = 0;
-    if (!upload_uniforms(g, st, kStageVs, d, vp, vu, why) || !bind_textures(g, st, kStageVs, vp.tex_units, vb, why) ||
+    if (!upload_uniforms(g, st, kStageVs, d, vp, vu, why) || !bind_textures(g, st, kStageVs, vp.tex_units, vp.images, vb, why) ||
         !vs_usc(g, *pr.vs, vu, vb, vs_off, why))
         return false;
     if (!upload_uniforms(g, st, pp::kStageFs, d, fp, fu, why) ||
-        !bind_textures(g, st, pp::kStageFs, fp.tex_units, fb, why) || !fs_usc(g, *pr.fs, fu, fb, p.tib, fs_off, why) ||
+        !bind_textures(g, st, pp::kStageFs, fp.tex_units, fp.images, fb, why) || !fs_usc(g, *pr.fs, fu, fb, p.tib, fs_off, why) ||
         !cf_bindings(g, st, vp, fp, pr.link, cf_off, ncf, why))
         return false;
 

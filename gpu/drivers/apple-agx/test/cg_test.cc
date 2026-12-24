@@ -71,6 +71,25 @@ struct Env {
     float fixed_point_size = 0.0f; // kPointSize b 0; b 1 reads kPointSizeAlways
     float lod_bias[16] = {};       // sampler LOD bias per unit, the key's lod_bias has to match
     Sbufs sbuf; // storage buffers by binding
+    // Images: texels of comps words in x, y, layer order on the IR side; on the interpreter's side tiled as
+    // layout.cc tiled_offset with tiles of 2^ltw x 2^lth texels, at img_addr
+    struct Img {
+        uint32_t w = 1, h = 1, d = 1, comps = 1;
+        bool flt = false, slice = false;
+        uint32_t slice_z = 0, ltw = 2, lth = 1;
+        std::vector<uint32_t> texels;
+        uint32_t per_row() const { return (w + (1u << ltw) - 1) >> ltw; }
+        uint32_t row() const { return per_row() << (ltw + lth); }
+        uint32_t layer() const { return row() * ((h + (1u << lth) - 1) >> lth); }
+        uint64_t elem(uint32_t x, uint32_t y, uint32_t z) const {
+            uint32_t in = 0;
+            const uint32_t ix = x & ((1u << ltw) - 1), iy = y & ((1u << lth) - 1);
+            for (uint32_t b = 0; b < 8; ++b) in |= (ix >> b & 1) << (2 * b) | (iy >> b & 1) << (2 * b + 1);
+            return uint64_t{z} * layer() + uint64_t{y >> lth} * row() + uint64_t{x >> ltw} * (1u << (ltw + lth)) + in;
+        }
+    };
+    std::map<uint8_t, Img> img;
+    uint64_t img_addr(uint32_t u) const { return 0x600000000ull + u * 0x1000000ull; }
     uint64_t sbuf_addr(uint32_t b) const { return 0x540000000ull + b * 0x100000ull; }
     static constexpr uint64_t kNullAddr = 0x73ff00000ull;
     uint64_t cbuf_addr(uint32_t b) const { return 0x10000000ull + b * 0x100000ull; }
@@ -102,6 +121,24 @@ uint32_t resolve(const Uniform& un, const Env& e) {
         auto it = e.sbuf.find(static_cast<uint8_t>(un.a));
         const uint64_t n = it != e.sbuf.end() ? it->second.size() * 4 : 0;
         return n >= 4 ? static_cast<uint32_t>(n - 3) : 0;
+    }
+    case UniformKind::kImgSize:
+    case UniformKind::kImgAddrLo:
+    case UniformKind::kImgAddrHi:
+    case UniformKind::kImgAtom: {
+        auto it = e.img.find(static_cast<uint8_t>(un.a));
+        if (it == e.img.end()) return un.kind == UniformKind::kImgAddrLo ? static_cast<uint32_t>(Env::kNullAddr)
+                                    : un.kind == UniformKind::kImgAddrHi ? static_cast<uint32_t>(Env::kNullAddr >> 32) : 0u;
+        const Env::Img& im = it->second;
+        if (un.kind == UniformKind::kImgAddrLo) return static_cast<uint32_t>(e.img_addr(un.a));
+        if (un.kind == UniformKind::kImgAddrHi) return static_cast<uint32_t>(e.img_addr(un.a) >> 32);
+        if (un.kind == UniformKind::kImgSize) {
+            const uint32_t v[5] = {im.w, im.h, im.slice ? 1 : im.d, im.slice_z, im.comps < 4 ? (im.flt ? u(1.0f) : 1u) : 0u};
+            return un.b < 5 ? v[un.b] : 0u;
+        }
+        const uint32_t v[6] = {im.layer(), im.ltw, im.lth, im.row(), 1u << (im.ltw + im.lth),
+                               im.comps == 1 ? (im.flt ? 2u : 1u) : 0u};
+        return un.b < 6 ? v[un.b] : 0u;
     }
     case UniformKind::kNullAddrLo: return static_cast<uint32_t>(Env::kNullAddr);
     case UniformKind::kNullAddrHi: return static_cast<uint32_t>(Env::kNullAddr >> 32);
@@ -319,6 +356,7 @@ uint32_t atom_model(sh::AtomOp op, uint32_t old, uint32_t x, uint32_t cmp) {
 // Storage of the IR side: buffers, and the lanes that write (sw_compute.cc mem_access "writers")
 struct IrMem {
     Sbufs bufs;
+    std::map<uint8_t, Env::Img> img;
     uint32_t writers = ~0u;
     const ip::Machine* m = nullptr;
 };
@@ -328,6 +366,35 @@ void ir_mem(void* user, const ip::MemReq& q) {
     Sbufs& bufs = im.bufs;
     auto it = bufs.find(q.unit);
     const uint32_t writers = im.writers >> (ip::kLanes * im.m->group());
+    if (q.op == sh::Op::kLdImg || q.op == sh::Op::kStImg || q.op == sh::Op::kAtomImg) {
+        auto ii = im.img.find(q.unit);
+        for (uint32_t l = 0; l < ip::kLanes; ++l) {
+            if (!(q.lanes >> l & 1)) continue;
+            const bool w = writers >> l & 1;
+            uint32_t x = q.src[0]->v[0][l], y = 0, z = 0;
+            switch (q.target) {
+            case sh::TexTarget::k1D: break;
+            case sh::TexTarget::k1DArray: z = q.src[0]->v[1][l]; break;
+            case sh::TexTarget::k2D: y = q.src[0]->v[1][l]; break;
+            default: y = q.src[0]->v[1][l], z = q.src[0]->v[2][l]; break;
+            }
+            Env::Img* t = ii != im.img.end() ? &ii->second : nullptr;
+            const bool in = t && x < t->w && y < t->h && z < (t->slice ? 1 : t->d);
+            uint32_t* px = in ? t->texels.data() + ((uint64_t{z} * t->h + y) * t->w + x) * t->comps : nullptr;
+            if (q.op == sh::Op::kLdImg) {
+                for (uint32_t c = 0; c < 4; ++c)
+                    q.dst->v[c][l] = in && c < t->comps ? px[c] : c == 3 && t && t->comps < 4 ? (t->flt ? u(1.0f) : 1u) : 0u;
+            } else if (q.op == sh::Op::kStImg) {
+                for (uint32_t c = 0; in && w && c < t->comps; ++c) px[c] = q.src[1]->v[c][l];
+            } else {
+                const bool ok = in && t->comps == 1 && (!t->flt || q.atom == sh::AtomOp::kXchg);
+                uint32_t old = ok ? px[0] : 0;
+                if (ok && w) px[0] = atom_model(q.atom, old, q.src[1]->v[0][l], q.src[2]->v[0][l]);
+                q.dst->v[0][l] = old;
+            }
+        }
+        return;
+    }
     for (uint32_t l = 0; l < ip::kLanes; ++l) {
         if (!(q.lanes >> l & 1)) continue;
         const bool w = writers >> l & 1;
@@ -351,6 +418,96 @@ void ir_mem(void* user, const ip::MemReq& q) {
             }
         }
     }
+}
+
+// Interpreter side of images: tiled texels in memory, texture_load and image_write by the image's state registers
+void sim_images(agxsim::Machine& s, const Env& env, const Program& p, const sh::Module& m) {
+    for (auto& [u, im] : env.img) {
+        std::vector<uint8_t> bytes(uint64_t{im.layer()} * (im.slice ? 1 : im.d) * im.comps * 4);
+        for (uint32_t z = 0; z < (im.slice ? 1 : im.d); ++z)
+            for (uint32_t y = 0; y < im.h; ++y)
+                for (uint32_t x = 0; x < im.w; ++x)
+                    std::memcpy(bytes.data() + im.elem(x, y, z) * im.comps * 4,
+                                im.texels.data() + ((uint64_t{z} * im.h + y) * im.w + x) * im.comps, im.comps * 4);
+        s.mem[env.img_addr(u)] = bytes;
+    }
+    auto decl = [&m](uint32_t u) -> const sh::Image* {
+        for (const sh::Image& d : m.images)
+            if (d.unit == u) return &d;
+        return nullptr;
+    };
+    // Texel of an image access, nullptr when outside (the shader keeps those away from the hardware)
+    auto texel = [&s, &env, decl](uint32_t u, uint32_t dim, const uint32_t* c, const char* what) -> uint8_t* {
+        auto it = env.img.find(static_cast<uint8_t>(u));
+        const sh::Image* d = decl(u);
+        if (it == env.img.end() || !d) { s.fail(std::string(what) + " of an unbound image"); return nullptr; }
+        const Env::Img& im = it->second;
+        const bool arr = dim == 1 || dim == 3;
+        const uint32_t want = d->target == sh::TexTarget::k1D ? 0 : d->target == sh::TexTarget::k1DArray ? 1
+                            : d->target == sh::TexTarget::k3D || im.slice ? 5 : d->target == sh::TexTarget::k2D ? 2 : 3;
+        if (dim != want) { s.fail(std::string(what) + " dim"); return nullptr; }
+        const uint32_t x = c[0], y = dim == 0 || dim == 1 ? 0 : c[1];
+        uint32_t z = dim == 1 ? c[1] & 0xffffu : dim == 3 ? c[2] & 0xffffu : dim == 5 ? c[2] : 0;
+        if (im.slice) {
+            if (z != im.slice_z) { s.fail(std::string(what) + " slice"); return nullptr; }
+            z = 0;
+        }
+        (void)arr;
+        if (x >= im.w || y >= im.h || z >= (im.slice ? 1 : im.d)) return nullptr;
+        auto mi = s.mem.find(env.img_addr(u));
+        return mi->second.data() + im.elem(x, y, z) * im.comps * 4;
+    };
+    const uint32_t tu = p.tex_units;
+    agxsim::TexFn prev = s.tex;
+    s.tex = [&s, &env, prev, texel, decl, tu](const agxsim::TexCall& c, uint32_t out[4]) {
+        if (c.texture < tu) return prev(c, out);
+        const uint32_t un = (c.texture - tu) / 2;
+        const sh::Image* d = decl(un);
+        if ((c.texture - tu) & 1 || !c.load || c.sampler || c.lod_mode != 6 || c.lod_raw || !d || c.coherent != d->writes) {
+            s.fail("image load state");
+            return;
+        }
+        uint32_t cw[3] = {c.coord[0], c.coord[1], c.coord[2]};
+        if (c.array) cw[c.comps] = c.coord[c.comps];
+        const uint8_t* px = texel(un, c.dim, cw, "image load");
+        auto it = env.img.find(static_cast<uint8_t>(un));
+        for (uint32_t k = 0; k < 4; ++k) out[k] = 0xdeadbeefu; // outside: the shader's select decides
+        if (!px || it == env.img.end()) return;
+        const Env::Img& im = it->second;
+        for (uint32_t k = 0; k < 4; ++k) {
+            uint32_t v = k == 3 ? (im.flt ? u(1.0f) : 1u) : 0u;
+            if (k < im.comps) std::memcpy(&v, px + 4 * k, 4);
+            out[k] = v;
+        }
+    };
+    s.img_write = [&s, &env, texel, tu](const agxsim::ImgWrite& w) {
+        if (w.pbe < tu || !((w.pbe - tu) & 1) || w.lod) { s.fail("image write state"); return; }
+        const uint32_t u = (w.pbe - tu) / 2;
+        uint8_t* px = texel(u, w.dim, w.coord, "image write");
+        if (!px) { s.fail("image write outside"); return; }
+        const Env::Img& im = env.img.at(static_cast<uint8_t>(u));
+        std::memcpy(px, w.data, im.comps * 4);
+    };
+}
+
+bool same_images(const agxsim::Machine& s, const Env& env, const std::map<uint8_t, Env::Img>& want, bool report) {
+    bool ok = true;
+    for (auto& [u, im] : want) {
+        auto it = s.mem.find(env.img_addr(u));
+        if (it == s.mem.end()) return false;
+        for (uint32_t z = 0; z < (im.slice ? 1 : im.d); ++z)
+            for (uint32_t y = 0; y < im.h; ++y)
+                for (uint32_t x = 0; x < im.w; ++x)
+                    for (uint32_t c = 0; c < im.comps; ++c) {
+                        uint32_t g;
+                        std::memcpy(&g, it->second.data() + (im.elem(x, y, z) * im.comps + c) * 4, 4);
+                        const uint32_t wv = im.texels[((uint64_t{z} * im.h + y) * im.w + x) * im.comps + c];
+                        if (g == wv) continue;
+                        if (report && ok) EXPECT(false, "image %u (%u, %u, %u).%u: got %08x want %08x", u, x, y, z, c, g, wv);
+                        ok = false;
+                    }
+    }
+    return ok;
 }
 
 void sim_sbufs(agxsim::Machine& s, const Env& env) {
@@ -430,7 +587,7 @@ struct FsRun {
         mach.bind(prog);
         for (auto& [b, words] : env.cbuf) mach.set_cbuf(b, reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
         mach.set_tex(ir_tex, &env);
-        irm.bufs = env.sbuf, irm.writers = ~opt.helpers, irm.m = &mach;
+        irm.bufs = env.sbuf, irm.img = env.img, irm.writers = ~opt.helpers, irm.m = &mach;
         mach.set_mem(ir_mem, &irm);
         prepare(mach);
         done = mach.run(0xffff, true);
@@ -491,6 +648,7 @@ struct FsRun {
         for (uint32_t l = 0; l < kLanes; ++l)
             s.sr_pos[0][l] = lane_x(l), s.sr_pos[1][l] = lane_y(l), s.backfacing[l] = opt.back >> l & 1, s.helper[l] = opt.helpers >> l & 1;
         s.tex = sim_tex;
+        sim_images(s, env, p, m);
         if (init) *init = s;
         r.ran = s.run(code, report ? 1u << 22 : mut_steps);
         if (report) EXPECT(r.ran, "sim: %s after %llu instructions", s.err.c_str(), static_cast<unsigned long long>(s.steps));
@@ -533,7 +691,7 @@ struct FsRun {
                 if (report) EXPECT(false, "depth lane %u: got %g want %g", l, f(s.depth[l]), f(want_z[l]));
             }
         }
-        if (!same_sbufs(s, env, irm.bufs, report)) r.match = false;
+        if (!same_sbufs(s, env, irm.bufs, report) || !same_images(s, env, irm.img, report)) r.match = false;
         return s;
     }
 };
@@ -711,7 +869,7 @@ void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, con
     for (auto& [b, words] : env.cbuf) mach.set_cbuf(b, reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
     mach.set_tex(ir_tex, &env);
     IrMem irm;
-    irm.bufs = env.sbuf, irm.m = &mach;
+    irm.bufs = env.sbuf, irm.img = env.img, irm.m = &mach;
     mach.set_mem(ir_mem, &irm);
     for (uint32_t i = 0; i < m.inputs.size(); ++i) {
         const sh::Io& io = m.inputs[i];
@@ -763,13 +921,14 @@ void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, con
         }
         sim_sbufs(s, env);
         s.tex = sim_tex;
+        sim_images(s, env, p, m);
         if (init) *init = s;
         r.ran = s.run(code, report ? 1u << 22 : mut_steps);
         if (report) {
             EXPECT(r.ran, "sim: %s", s.err.c_str());
             EXPECT(s.final_seen || !r.ran, "no final st_var");
         }
-        r.match = r.ran && s.final_seen && same_sbufs(s, env, irm.bufs, report);
+        r.match = r.ran && s.final_seen && same_sbufs(s, env, irm.bufs, report) && same_images(s, env, irm.img, report);
         if (!r.ran) return s;
         auto out = [&](uint32_t o, uint32_t c, uint32_t l) { return mach.out(o, l / 4)->v[c][l % 4]; };
         for (uint32_t l = 0; l < kLanes; ++l) {
@@ -1628,6 +1787,99 @@ void t_fs_early() {
     }
 }
 
+// Images of every target: loads with texels outside, stores and atomics at per-lane coordinates of a lane id
+void t_images(sh::TexTarget tg, bool slice, sh::AtomOp aop, bool flt_atom, bool vs, int mutations, const char* name,
+              bool big = false) {
+    using T = sh::TexTarget;
+    sh::Module m;
+    m.stage = vs ? sh::Stage::kVertex : sh::Stage::kFragment;
+    const uint32_t fc = vs ? m.input(sh::Sem::kVertexId, 0) : m.input(sh::Sem::kFragCoord, 0);
+    const uint32_t o = vs ? m.output(sh::Sem::kPosition, 0) : m.output(sh::Sem::kColor, 0);
+    const uint32_t a = m.temp(), id = m.temp(), c0 = m.temp(), c1 = m.temp(), c2 = m.temp(), v = m.temp(), w = m.temp();
+    m.image(0, tg, flt_atom ? sh::TexRet::kFloat : sh::TexRet::kUint, false);
+    m.image(1, tg, sh::TexRet::kUint, true);
+    m.image(2, tg, flt_atom ? sh::TexRet::kFloat : sh::TexRet::kUint, true);
+    // id 0 .. 15 per lane
+    if (vs) {
+        m.emit(Op::kMov, D(id), sh::isrc(fc, sh::swz_rep(0)));
+        m.emit(Op::kUShr, D(id), R(id), sh::msrc(m.imm_u(0, 0, 0, 0)));
+        m.emit(Op::kIMul, D(id), R(id), sh::msrc(m.imm_u(11, 11, 11, 11)));
+        m.emit(Op::kAnd, D(id), R(id), sh::msrc(m.imm_u(15, 15, 15, 15)));
+    } else {
+        m.emit(Op::kF2I, D(a), I(fc));
+        m.emit(Op::kIMul, D(id), R(a, sh::swz_rep(1)), sh::msrc(m.imm_u(8, 8, 8, 8)));
+        m.emit(Op::kIAdd, D(id), R(id), R(a, sh::swz_rep(0)));
+    }
+    // coordinates of an id: 1D (id), 1D arrays and 2D (id & 7, id >> 3), else (id & 3, (id >> 2) & 1, id >> 3)
+    auto coords = [&](uint32_t dst, uint32_t src) {
+        const bool lin = tg == T::k1D, two = tg == T::k1DArray || tg == T::k2D;
+        if (lin) { m.emit(Op::kMov, D(dst), R(src)); return; }
+        m.emit(Op::kAnd, D(dst, 0x1), R(src), sh::msrc(m.imm_u(two ? 7 : 3, 0, 0, 0)));
+        m.emit(Op::kUShr, D(dst, 0x2), R(src, sh::swz_rep(0)), sh::msrc(m.imm_u(0, two ? 3 : 2, 0, 0)));
+        if (!two) {
+            m.emit(Op::kAnd, D(dst, 0x2), R(dst), sh::msrc(m.imm_u(0, 1, 0, 0)));
+            m.emit(Op::kUShr, D(dst, 0x4), R(src, sh::swz_rep(0)), sh::msrc(m.imm_u(0, 0, 3, 0)));
+        }
+    };
+    m.emit(Op::kIAdd, D(c0), R(id), sh::msrc(m.imm_u(~0u, ~0u, ~0u, ~0u))); // lane 0 at -1
+    coords(c0, c0);
+    coords(c1, id);
+    // big: 1D atomics at 3 id in tiles of 32 texels, every bit of the Morton spread
+    if (big) m.emit(Op::kIMul, D(c2), R(id), sh::msrc(m.imm_u(3, 3, 3, 3)));
+    else m.emit(Op::kUShr, D(c2), R(id), sh::msrc(m.imm_u(1, 1, 1, 1)));
+    coords(c2, c2);
+    sh::Inst& ld = m.emit(Op::kLdImg, D(v), R(c0));
+    ld.unit = 0, ld.target = tg;
+    sh::Inst& st = m.emit(Op::kStImg, sh::Dst{}, R(c1), R(v));
+    st.unit = 1, st.target = tg;
+    sh::Inst& at = m.emit(Op::kAtomImg, D(w, 0x1), R(c2), R(id), R(v));
+    at.unit = 2, at.target = tg, at.atom = aop;
+    m.emit(Op::kIAdd, D(v, 0x1), R(v), R(w));
+    m.emit(vs ? Op::kI2F : Op::kMov, O(o), R(v));
+    Env e;
+    auto make = [&](uint32_t w, uint32_t h, uint32_t d, uint32_t comps, bool flt, uint32_t seed) {
+        Env::Img im;
+        im.w = w, im.h = h, im.d = d, im.comps = comps, im.flt = flt, im.slice = slice, im.slice_z = 3;
+        im.ltw = 2, im.lth = 1;
+        for (uint32_t i = 0; i < w * h * (slice ? 1 : d) * comps; ++i) im.texels.push_back(i * 0x9e3779b9u + seed);
+        return im;
+    };
+    const bool lin = tg == T::k1D, two = tg == T::k1DArray || tg == T::k2D;
+    const uint32_t layers = 2;
+    const uint32_t w0 = lin ? 13 : two ? 6 : 3, h0 = lin || tg == T::k1DArray ? 1 : 2, d0 = lin || tg == T::k2D ? 1 : layers;
+    e.img[0] = make(w0, h0, d0, 4, flt_atom, 1);
+    e.img[1] = make(lin ? 14 : two ? 7 : 4, h0, d0, 1, false, 2);
+    e.img[2] = make(lin ? 8 : two ? 4 : 2, h0, d0, 1, flt_atom, 3);
+    if (tg == T::k1DArray) e.img[0].d = e.img[1].d = e.img[2].d = 2;
+    if (big) e.img[2] = make(44, 1, 1, 1, false, 4), e.img[2].ltw = 5, e.img[2].lth = 4; // tiles w = h or 2h (layout.cc)
+    Key k = vs ? Key{} : key_rts();
+    for (uint32_t u = 0; slice && u < 3; ++u) k.img_slice |= 1u << u;
+    Opts op;
+    op.mutations = mutations;
+    op.is_float = false;
+    op.helpers = vs ? 0 : 0x0810u;
+    if (vs) run_vs(name, m, k, e, op);
+    else run_fs(name, m, k, e, op);
+}
+
+void t_images_all() {
+    using T = sh::TexTarget;
+    using A = sh::AtomOp;
+    t_images(T::k2D, false, A::kAdd, false, false, 60, "fs images 2d");
+    t_images(T::k1D, false, A::kUMax, false, false, 20, "fs images 1d");
+    t_images(T::k1DArray, false, A::kIMin, false, false, 20, "fs images 1d array");
+    t_images(T::k3D, false, A::kCmpXchg, false, false, 40, "fs images 3d");
+    t_images(T::k2DArray, false, A::kXor, false, false, 20, "fs images 2d array");
+    t_images(T::k2DArray, false, A::kOr, false, false, 0, "fs images 2d array or");
+    t_images(T::k1D, false, A::kAnd, false, false, 0, "fs images 1d and");
+    t_images(T::k1DArray, false, A::kIMax, false, false, 0, "fs images 1d array imax");
+    t_images(T::k2D, true, A::kAdd, false, false, 20, "fs images 3d slice");
+    t_images(T::k2D, false, A::kXchg, true, false, 20, "fs images float exchange");
+    t_images(T::k2D, false, A::kAdd, true, false, 0, "fs images float add refused");
+    t_images(T::k2DArray, false, A::kUMin, false, true, 40, "vs images 2d array");
+    t_images(T::k1D, false, A::kAdd, false, false, 60, "fs images 1d wide tiles", true);
+}
+
 // Device atomics of every op on one storage buffer, some lanes on one word, some out of range
 void t_fs_atomics() {
     const sh::AtomOp ops[] = {sh::AtomOp::kAdd, sh::AtomOp::kIMin, sh::AtomOp::kIMax, sh::AtomOp::kUMin, sh::AtomOp::kUMax,
@@ -2057,6 +2309,7 @@ int main(int argc, char** argv) {
         t_fs_early();
         t_vs_storage();
         t_fs_atomics();
+        t_images_all();
         t_clip_distances();
         t_alpha_coverage();
         t_vs_points();

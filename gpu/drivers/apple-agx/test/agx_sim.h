@@ -81,8 +81,17 @@ struct TexCall {
     uint32_t offset = 0;    // 4-bit fields per coordinate
     uint32_t gather = 0;    // 0 none, 1 r, 3 g, 5 b, 7 a
     bool query_lod = false;
+    bool coherent = false;  // q3 bit 43 of texture_load
 };
 using TexFn = std::function<void(const TexCall&, uint32_t out[4])>;
+
+// image_write of one lane: PBE descriptor, dim, 32-bit coordinates (the layer is a 16-bit integer as in TexCall)
+struct ImgWrite {
+    uint32_t pbe = 0, dim = 0, lane = 0, lod = 0;
+    uint32_t coord[3] = {};
+    uint32_t data[4] = {};
+};
+using ImgWriteFn = std::function<void(const ImgWrite&)>;
 
 struct Machine {
     uint32_t lanes = 4;
@@ -97,7 +106,8 @@ struct Machine {
     uint32_t backfacing[kMaxLanes] = {};
     // Fragment helper invocations: device stores of them are dropped (agx_nir_lower_frag_sidefx.c:67-71), atomics run
     bool helper[kMaxLanes] = {};
-    bool write_before_test = false; // a lane wrote memory before its samples' depth/stencil tests
+    bool write_before_test = false;
+    ImgWriteFn img_write; // a lane wrote memory before its samples' depth/stencil tests
     TexFn tex;
     // Results
     std::map<uint32_t, uint32_t> vary[kMaxLanes];   // st_var index -> value
@@ -690,6 +700,10 @@ struct Machine {
                 check_pending(reg * 2, 32);
                 for (uint32_t l = 0; l < lanes; ++l) if (active(l)) vary[l][idx] = g32(reg * 2, l);
                 if (w.peek(7, 1)) final_seen = true;
+            } else if (op8 == 0xf1) {
+                sized(6, 8); // image_write (applegpu.py:5894) with Mesa's constants (agx_pack.c:946-987)
+                w.get(0, 8);
+                image_write(w);
             } else if (op8 == 0x31 || op8 == 0x71) {
                 sized(8, 12); // texture_sample / texture_load (applegpu.py:5538)
                 w.get(0, 8);
@@ -989,6 +1003,33 @@ struct Machine {
         else stores_pending[slot] = true;
     }
 
+    void image_write(const Bits& w) {
+        static const uint32_t kComps[9] = {1, 1, 2, 2, 2, 3, 3, 3, 2}, kArray[9] = {0, 1, 0, 1, 1, 0, 0, 1, 2};
+        const uint32_t rv = static_cast<uint32_t>(w.get(9, 6) | w.get(56, 2) << 6);
+        const uint32_t cv = static_cast<uint32_t>(w.get(16, 6) | w.get(58, 2) << 6);
+        const uint32_t lod = static_cast<uint32_t>(w.get(24, 6) | w.get(60, 2) << 6);
+        const uint32_t pbe = static_cast<uint32_t>(w.get(32, 6) | w.get(62, 2) << 6);
+        const uint32_t dim = static_cast<uint32_t>(w.get(40, 3) | w.get(55, 1) << 3);
+        if (w.get(8, 1) != 1 || w.get(22, 1) || w.get(23, 1) != 1 || w.get(30, 1) || w.get(31, 1) != 1 || w.get(38, 2) ||
+            w.get(43, 4) != 9 || w.get(47, 1) || w.get(48, 5) || w.get(53, 1) || w.get(54, 1))
+            fail("image_write constants");
+        if (dim > 8 || dim == 4 || dim == 8) { fail("image_write dim not modelled"); return; }
+        const uint32_t n = kComps[dim];
+        check_pending(rv, 128);
+        check_pending(cv, 32 * n + 16 * kArray[dim]);
+        for (uint32_t l = 0; l < lanes && err.empty(); ++l) {
+            if (!(exec >> l & 1) || helper[l]) continue;
+            if (!(tested_s[l] & all_samples())) write_before_test = true;
+            ImgWrite iw;
+            iw.pbe = pbe, iw.dim = dim, iw.lane = l, iw.lod = lod;
+            for (uint32_t c = 0; c < n; ++c) iw.coord[c] = g32(cv + 2 * c, l);
+            if (kArray[dim]) iw.coord[n] = r[(cv + 2 * n) & 255][l];
+            for (uint32_t c = 0; c < 4; ++c) iw.data[c] = g32(rv + 2 * c, l);
+            if (img_write) img_write(iw);
+            else fail("image_write without a model");
+        }
+    }
+
     // applegpu.py:5322-5620
     void texture(const Bits& w, bool load) {
         static const uint32_t kComps[9] = {1, 1, 2, 2, 2, 3, 3, 3, 2}, kArray[9] = {0, 1, 0, 1, 1, 0, 0, 1, 2};
@@ -1009,8 +1050,9 @@ struct Machine {
         const uint32_t slot = static_cast<uint32_t>(w.get(63, 1));
         const uint32_t tex_i = static_cast<uint32_t>(w.get(32, 6) | w.get(78, 2) << 6), smp_i = static_cast<uint32_t>(w.get(56, 6) | w.get(92, 2) << 6);
         const bool compare = w.get(23, 1);
-        // q3 as the blob sets it (agx_pack.c), U and kill unmodelled
-        if (w.get(43, 4) != 12) fail("texture q3");
+        // q3 as the blob sets it (agx_pack.c), bit 43 only on texture_load; U and kill unmodelled
+        const uint32_t q3 = static_cast<uint32_t>(w.get(43, 4));
+        if (q3 != 12 && !(load && q3 == 13)) fail("texture q3");
         w.get(64, 5), w.get(69, 2);
         if (lod != 0 && lod != 4 && lod != 5 && lod != 6 && lod != 12) fail("lod mode not modelled");
         if ((lod == 4 || lod == 12) && (lv & 1)) fail("gradients not 32-bit aligned");
@@ -1038,7 +1080,7 @@ struct Machine {
             }
             t.compare = compare;
             if (t.compare) check_pending(ov, 32), t.ref = g32(ov, l);
-            t.has_offset = has_off, t.gather = gather, t.query_lod = qmode == 2;
+            t.has_offset = has_off, t.gather = gather, t.query_lod = qmode == 2, t.coherent = q3 == 13;
             if (has_off) check_pending(ov + (compare ? 2 : 0), 16), t.offset = r[(ov + (compare ? 2 : 0)) & 255][l];
             uint32_t out[4] = {};
             if (tex) tex(t, out);

@@ -41,6 +41,14 @@ enum class UniformKind : uint8_t {
     kSbufLimit,    // storage buffer binding a: bytes - 3, 0 below 4 bytes (dword at byte a in range: a < limit)
     kNullAddrLo,   // 16 scratch bytes that accesses out of range go to; loads from them are discarded
     kNullAddrHi,
+    // Image unit a: b = 0 width, 1 height, 2 layers or depth (0 unbound: everything outside), 3 the z of a 3D
+    // slice image, 4 the w a load outside returns (0, 1 or 1.0 for formats without alpha, sw_compute.cc)
+    kImgSize,
+    kImgAddrLo, // GPU address of image unit a's level (its first layer); atomics
+    kImgAddrHi,
+    // Atomics of image unit a, in 4-byte elements: b = 0 layer stride, 1 log2 tile width, 2 log2 tile height, 3 a row
+    // of tiles, 4 a tile; 5 the formats atomics take (1 R32 integer, 2 R32 float with exchange) (layout.cc offset())
+    kImgAtom,
 };
 
 struct Uniform {
@@ -84,6 +92,7 @@ struct Key {
     uint8_t clip_planes = 0;       // vertex shaders: enabled clip distances (Raster::clip_mask)
     // Fragment shaders: samples per pixel (1, 2 or 4) and the API sample mask of them (GL 4.6 14.9.3)
     uint8_t samples = 1, sample_mask = 0xff;
+    uint16_t img_slice = 0; // image units bound to one slice of a 3D texture (pipe::Image::slice)
     // Samples whose coverage value (s + 0.5) / samples colour 0 alpha does not reach are killed; colour alphas 1
     bool alpha_to_coverage = false, alpha_to_one = false;
     bool depth_never = false; // fragment shaders writing memory: the depth function is NEVER (late test of NaN)
@@ -109,6 +118,8 @@ struct Program {
     bool reads_tib = false;     // FS: reads or partially writes the tile buffer (translucent pass)
     uint32_t tex_units = 0;     // highest texture unit + 1
     bool stores = false;        // writes storage buffers or images
+    // Highest image unit + 1; unit u reads through texture state tex_units + 2u, stores through the PBE at + 1
+    uint32_t images = 0;
     const char* error = nullptr;
 };
 

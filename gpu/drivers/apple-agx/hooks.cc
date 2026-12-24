@@ -65,9 +65,10 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.sample_counts = 1 | 2 | 4; // agx_pipe.c: 2 and 4 samples at the standard positions (agx_state.c:3258)
     c.samples_bits = 0;          // no occlusion query hooks yet
     c.max_aniso = 16;
-    // Storage buffers in both graphics stages through device loads, stores and atomics
-    c.features2 = abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores;
-    c.max_gfx_storage_bufs = pp::kMaxGfxStorageBufs;
+    // Storage buffers and images in both graphics stages through device loads, stores and atomics, texture_load
+    // and image_write
+    c.features2 = abi::kPipeFeat2FragmentStores | abi::kPipeFeat2VertexStores | abi::kPipeFeat2FloatExchange;
+    c.max_gfx_storage_bufs = pp::kMaxGfxStorageBufs, c.max_gfx_images = pp::kMaxGfxImages;
 }
 
 uint32_t fmt_caps(FbDev*, abi::PipeFmt f) {
