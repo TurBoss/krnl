@@ -465,6 +465,7 @@ software pipe instead, for vintage cards only, one draw at a time:
 | colour or depth target in a driver layout with rows (`cpu_tex_view`) | in place |
 | tiled colour (`ColorSurf`) | the driver's CPU view, `color_cpu_begin`/`end`, of the box only |
 | depth in the driver's layout without rows (`driver_zs`) | `pipe_tex_read` of the box before, `pipe_tex_write` after when depth or stencil is written |
+| depth in rows of the driver's own encoding (`TexelView::codec`) | in place: the software pipe rounds the fragment depth with the driver's `pipe::DepthCodec`, compares and writes its words |
 | texture in the driver's layout | `FbDev::cpu_tex_view`: the level in place, as rows (`TexelView::pitch`) or as texels the driver decodes (`TexelView::texel`, for swizzled or packed layouts) |
 | linear texture | in place |
 
@@ -479,7 +480,16 @@ shader. Draws the hardware does exactly cost one cached comparison.
 **Not covered.** Wide and smooth lines, smooth points and depth clamp are turned into triangles by tnl before the batch,
 so software draws them as tnl made them. Batches are in host byte order and the software pipe reads them as
 little-endian: big-endian hosts are open. Bump mapping (`kBump`), 3D or cube shadow textures and units the software
-sampler cannot address keep the closest mode.
+sampler cannot address keep the closest mode. So do notes a driver takes from the vertices of a batch, which
+`fixed_exact` does not see: projective coordinates on two units (s3-savage, sis-315, via-unichrome, matrox-mga),
+colour sums above one (3dfx-voodoo), texture coordinate ranges (s3-virge), linear filters of non-square NV3 textures.
+
+**Depth encodings.** Floating depth with a short mantissa and packed stencil words of fewer bits are tested in place:
+`pipe::DepthCodec` has the driver's rounding of a window depth to its depth bits (`enc`), the depth of stored bits
+(`dec`, for the bounds test and for words that do not sort as integers), and the place and width of the stencil. Stencil
+results above the top of fewer bits saturate for increments and keep their low bits otherwise. The SiS 315 stores Z24S8
+as an unsigned float E7M17, the VPro EyeZ24 of its scaled depth beside a stencil plane, the Kyro D28S4 with a zero
+marker that sorts above every depth (`ordered` false).
 
 **Drivers.** A driver needs `fixed_exact`, and `cpu_tex_view` when it samples textures in its own layout.
 `fixed_exact_by_notes()` (fb_drv.h) runs the driver's state translation with the `mode_missing` notes taken; state
@@ -492,11 +502,18 @@ random scenes through `gpusrv::pipe_fixed_tris`, as gpu-srv does, and count the 
 | gpu-srv test card (`fixed_test`, `FIXED_SW=1`, `FIXED_TEXEL=1`) | linear, tiled | linear, `driver_zs` | rows or texels | both |
 | ati-radeon R100 to RV280 | linear | `driver_zs` (RV100 linear) | rows (`Layout`) | both; R100 dot products with a scale and the next unit textured |
 | ati-mach64 | linear | linear | packed levels in rows | both; keeps the closest modes below |
-| number9-i128, rendition-verite, sis-300, intel-i915, via-unichrome | linear | linear | linear rows | candidates, pure state functions |
-| matrox-mga, smi-lynx3d | linear | linear | rows; lynx3d tiles of 16 bytes by 8 need `texel` | candidates |
-| 3dlabs-permedia, nv-riva (with NV3), s3-savage, s3-virge, 3dfx-voodoo | linear | linear or own | swizzled: `texel` | candidates; the riva state function writes registers |
-| nv-nv1 | | | | state function writes registers |
-| sis-315, sgi-vpro, powervr-kyro | | floating, eye or D28S4 depth | | depth the software pipe lacks: closest mode |
+| number9-i128, sis-300, via-unichrome, matrox-mga | linear | linear | rows | both |
+| rendition-verite | linear | linear | rows at the aperture's pixel size, else the engine's word order as `texel` | both |
+| intel-i915 | linear | linear | linear rows | candidate, pure state function (Intel work paused) |
+| smi-lynx3d | linear | linear | tiles of 16 bytes by 8 as `texel` | both; prepare has a query mode without the texture padding |
+| 3dlabs-permedia | linear | linear | rows, patched layouts as `texel` | both |
+| nv-riva (with NV3) | linear | linear or own | swizzled and NV3 Morton squares as `texel` | both; the query takes no tile region |
+| s3-savage | tiled | tiled (`pipe_tex_read`) | DRI1 tiles and DXT blocks as `texel` | both |
+| s3-virge | linear | linear | rows of the level squares | both; the query leaves the padding alone |
+| 3dfx-voodoo | tiled | tiled (`pipe_tex_read`) | rows, levels stretched to 8:1 as `texel` | both |
+| nv-nv1 | canvas | none | rows | both; the query writes no registers |
+| sis-315 | linear | Z24S8 as E7M17 words in place (`DepthCodec`), Z16 linear | rows | both |
+| sgi-vpro, powervr-kyro | | EyeZ24 words with a stencil plane, D28S4 | | closest mode: the VPro keeps depth in host copies it DMAs to the board, rows from the bottom; the Kyro has D28S4 words only between scenes. `DepthCodec` describes both encodings |
 | 3dlabs-glint, 3dlabs-wildcat, sun-ffb | | | | memory without CPU mapping: closest mode |
 | trident-3dimage, powervr-pcx | | | | lossy at draw time or no depth buffer: closest mode |
 
@@ -506,6 +523,27 @@ Closest modes a driver keeps on common paths, where a software draw would cost t
   alpha, the filters of two textures (no blend between levels, no nearest minification, no levels of the second one),
   a nearest filter blended between levels, and GL_CLAMP with linear filters. Games of its time use these on most
   draws. To fix each, the draw would go to the CPU.
+- rendition-verite: one level of detail per triangle and trilinear filters (mipmapped games of its time), GL_CLAMP
+  with linear filters (edge clamps of every sky box and HUD texture).
+- via-unichrome, sis-300, nv-riva NV04 to NV2x, s3-savage: GL_CLAMP with linear filters, as above. NV3 also draws
+  linear filters between levels with the nearest level, the only mipmap filter of its games.
+- number9-i128: GL_CLAMP with linear filters; trilinear filters with blending, alpha test, fog or a raster operation,
+  where the trilinear pass takes the blender (most mipmapped draws of its games blend or fog).
+- matrox-mga: fog without the WARP microcode (trapezoid path of the Mystique, fog on most draws of its games).
+- smi-lynx3d: the units a chip lacks (texture, depth buffer, bilinear filter, mipmaps, blending, depth test without
+  writes): without them every draw would go to the CPU. Also level chains that end at 8 texels and GL_CLAMP with
+  linear filters.
+- 3dlabs-permedia: trilinear filters with two textures, wrap modes the chip lacks and the border of a one-texel level,
+  common on multitextured and small mipmapped draws.
+- s3-virge: nearest filters between levels instead of linear ones, border clamps for the other clamp modes and one
+  wrap mode for s and t; ViRGE games use them on nearly every textured draw.
+- 3dfx-voodoo: trilinear filters (one pass on one TMU), one filter for both directions with mipmaps, GL_CLAMP with
+  linear filters: Glide games draw these on most textured triangles.
+- nv-nv1: painter's order instead of a depth buffer, the NV1 has none; every draw with depth would go to the CPU.
+- sis-315: GL_CLAMP with linear filters.
+
+Silent deviations the rigs show (no note, so no software draw): matrox-mga levels beyond five on the G200 and after one
+of 32 bytes on the G400, and fractional `min_lod` as the level selection.
 
 ## Matrox
 
