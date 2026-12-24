@@ -70,6 +70,8 @@ struct Rig {
     bool sum_steps = false; // colour and secondary colour each in whole steps before their sum: logic ops on exact colours
     bool blend_shift8 = false; // the blender shifts its 8 bit products by 8 without rounding (ONE is 255/256): blended pixels may
                                // also be near a reference that takes each blend's result by 255/256, truncated
+    bool trunc8 = false; // colours of 8 bits a channel lose their low bits at the conversion to 565 targets (GL 2.1 4.1.9 without
+                         // dither): blended pixels may also be near a reference that keeps 8 bits and truncates after each triangle
     bool modulate_shift8 = false; // modulated alpha is (a b + 128) >> 8 of 8-bit factors: alpha tests of it undecided between the
                                   // reference and the card's nearest threshold, (256 k + 128) / 255, and the factors' half steps
     bool in_range = false;      // vertices within FbDev::tnl_coord_min/max, as tnl keeps them, for setups that take no others
@@ -438,6 +440,13 @@ uint32_t blend_shift8(PipeFmt f, uint32_t v) {
     else part(16, 8), part(8, 8), part(0, 8), part(24, 8);
     return r;
 }
+// trunc8: a 565 pixel in 8 bits a channel by bit replication, alpha 1, and the top bits of one in 8 bits
+uint32_t rgb565_8888(uint32_t v) {
+    const uint32_t r = v >> 11 & 31, g = v >> 5 & 63, b = v & 31;
+    return 0xff000000u | (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+}
+uint32_t rgb8888_565(uint32_t v) { return (v >> 19 & 31) << 11 | (v >> 10 & 63) << 5 | (v >> 3 & 31); }
+static_assert(uint64_t{kW} * kH * 4 <= kScratch, "trunc8: the 8888 copy fits the scratch memory behind the reference's");
 
 // Largest step between neighbouring texels of the waves of make_texture up to level `to` (in its smallest one), with the
 // quantization of the format's narrowest channel
@@ -907,20 +916,50 @@ void test_pictures(uint32_t rounds) {
             f->alpha_ref = (static_cast<float>(step) + (below ? -0.5f : 0.5f)) / static_cast<float>(top);
         }
         // fewer stencil bits: after each triangle the software's values above them are cut back, one above the top (an
-        // increment) to the top, others (inverted or wrapped bits) to their low bits; shift8: blended pixels by blend_shift8
-        auto ref_draw = [&](bool shift8) {
+        // increment) to the top, others (inverted or wrapped bits) to their low bits; alt: blended pixels by blend_shift8, or
+        // with trunc8 drawn in 8 bits a channel to the scratch memory behind the reference's, cut to 565 after each triangle
+        auto ref_draw = [&](bool alt) {
             const bool cut = smax != 255 && st->ds.stencil && st->zs.valid();
-            if (!cut && !shift8) return on_reference(*st, nullptr, &tri.b);
+            if (!cut && !alt) return on_reference(*st, nullptr, &tri.b);
+            const bool trunc = alt && g_rig.trunc8 && c565, shift8 = alt && !trunc;
             fb::tnl::Batch one = tri.b;
             const P::Surface z = tight(st->zs), c = tight(st->color[0]);
             const uint32_t n = P::fmt_info(c.fmt).bytes;
+            std::unique_ptr<P::State> s8(trunc ? new P::State(*st) : nullptr);
+            auto px8 = [&](uint32_t i) -> uint8_t* { return g_mem + kVram + size_t{i} * 4; };
+            if (trunc) { // the copy at kVram: the card's addresses and the reference's surfaces end below it
+                check(g_rig.vram->size() <= kVram && c.mem.vram + c.mem.size <= kVram && (!z.valid() || z.mem.vram + z.mem.size <= kVram),
+                      "%s: trunc8 copy overlaps the reference", g_where.c_str());
+                P::Surface& w = s8->color[0];
+                w = {}, w.fmt = PipeFmt::kB8G8R8A8Unorm, w.width = w.tex_width = kW, w.height = w.tex_height = kH, w.pitch = kW * 4;
+                w.mem = {kVram, uint64_t{kW} * kH * 4};
+                const std::vector<uint32_t> now = pixels(st->color[0], false);
+                for (uint32_t i = 0; i < kW * kH; ++i) {
+                    const uint32_t p = rgb565_8888(now[i]);
+                    memcpy(px8(i), &p, 4);
+                }
+            }
             for (uint32_t v = 0; v + 3 <= tri.b.verts; v += 3) {
                 const std::vector<uint32_t> prev = shift8 ? pixels(st->color[0], false) : std::vector<uint32_t>();
                 one.data = tri.b.data + size_t{v} * tri.b.stride, one.verts = 3;
-                on_reference(*st, nullptr, &one);
+                on_reference(trunc ? *s8 : *st, nullptr, &one);
                 for (uint32_t i = 0; cut && i < z.width * z.height; ++i) {
                     uint8_t& s = g_mem[z.mem.vram + i * 4 + 3];
                     if (s > smax) s = static_cast<uint8_t>(s == smax + 1 ? smax : s & smax);
+                }
+                if (trunc) { // within the triangle's bounds
+                    float x0 = kW, y0 = kH, x1 = 0, y1 = 0;
+                    for (uint32_t k = 0; k < 3; ++k) {
+                        const float* q = &one.data[size_t{k} * one.stride];
+                        x0 = std::min(x0, q[0]), y0 = std::min(y0, q[1]), x1 = std::max(x1, q[0]), y1 = std::max(y1, q[1]);
+                    }
+                    const auto lo = [](float a, uint32_t m) { return static_cast<uint32_t>(std::clamp(std::floor(a) - 1, 0.0f, static_cast<float>(m))); };
+                    const auto hi = [](float a, uint32_t m) { return static_cast<uint32_t>(std::clamp(std::ceil(a) + 1, 0.0f, static_cast<float>(m))); };
+                    for (uint32_t y = lo(y0, kH); y < hi(y1, kH); ++y)
+                        for (uint32_t x = lo(x0, kW); x < hi(x1, kW); ++x) {
+                            uint32_t p;
+                            memcpy(&p, px8(y * kW + x), 4), p = rgb565_8888(rgb8888_565(p)), memcpy(px8(y * kW + x), &p, 4);
+                        }
                 }
                 if (!shift8) continue;
                 const std::vector<uint32_t> now = pixels(st->color[0], false);
@@ -930,11 +969,16 @@ void test_pictures(uint32_t rounds) {
                     memcpy(g_mem + c.mem.vram + i / kW * c.pitch + i % kW * n, &p, n);
                 }
             }
+            for (uint32_t i = 0; trunc && i < kW * kH; ++i) {
+                uint32_t p;
+                memcpy(&p, px8(i), 4), p = rgb8888_565(p);
+                memcpy(g_mem + c.mem.vram + i / kW * c.pitch + i % kW * n, &p, n);
+            }
         };
-        auto reference = [&](bool shift8 = false) {
+        auto reference = [&](bool alt = false) {
             if (twice) st->ds.depth_func = PipeCompare::kAlways;
-            ref_draw(shift8);
-            if (twice) st->ds.depth_func = PipeCompare::kEqual, ref_draw(shift8);
+            ref_draw(alt);
+            if (twice) st->ds.depth_func = PipeCompare::kEqual, ref_draw(alt);
         };
         uint32_t slack = 0; // texture coordinates off by a fraction of a texel: a neighbour, or a share of the step to it
         for (uint32_t u = 0; u < g_rig.units && g_rig.texel_slack > 0; ++u) {
@@ -948,11 +992,12 @@ void test_pictures(uint32_t rounds) {
         float grid;
         const float center = shift8_threshold(*st, units, grid) ? (grid - f->alpha_ref) / 2 : 0.0f;
         const std::vector<bool> undecided = undecided_alpha(*st, *f, alpha_half(*st, units, slack, scale), [&] { reference(); }, center);
-        // the reference with the truncation of the blender; a pixel a blend leaves unchanged in GL is not seen there
-        const bool shift8 = g_rig.blend_shift8 && b.enable && b.color_mask == 15 &&
-                            (b.src_rgb != abi::PipeBlendFactor::kOne || b.dst_rgb != abi::PipeBlendFactor::kZero || b.src_a != b.src_rgb || b.dst_a != b.dst_rgb);
+        // the reference with the truncation of the blender (a pixel a blend leaves unchanged in GL is not seen there) or the target's
+        const bool alt = (g_rig.blend_shift8 && b.enable && b.color_mask == 15 &&
+                          (b.src_rgb != abi::PipeBlendFactor::kOne || b.dst_rgb != abi::PipeBlendFactor::kZero || b.src_a != b.src_rgb || b.dst_a != b.dst_rgb)) ||
+                         (g_rig.trunc8 && b.enable && c565);
         std::vector<uint32_t> sw8;
-        if (shift8) {
+        if (alt) {
             const std::vector<uint8_t> start[2] = {ref_save(st->color[0]), ref_save(st->zs)};
             reference(true);
             sw8 = pixels(st->color[0], false);
@@ -981,18 +1026,18 @@ void test_pictures(uint32_t rounds) {
             const uint32_t y = i / kW, row = st->rs.flags & abi::kPipeRsFragCoordLowerLeft ? kH - 1 - y : y;
             if (st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1) continue;
             sw[i] = before[0][i], sz[i] = before[1][i];
-            if (shift8) sw8[i] = before[0][i];
+            if (alt) sw8[i] = before[0][i];
         }
         for (uint32_t i = 0; i < kW * kH; ++i) {
             drawn += sw[i] != before[0][i] || (g_rig.depth_readable && sz[i] != before[1][i]);
             if (!undecided.empty() && undecided[i]) continue;
-            uint32_t d = distance(col.fmt, hw[i], sw[i], shift8 ? sw8[i] : sw[i]);
+            uint32_t d = distance(col.fmt, hw[i], sw[i], alt ? sw8[i] : sw[i]);
             const int x = static_cast<int>(i % kW), y = static_cast<int>(i / kW);
             for (int k = 0; g_rig.edge_neighbours && d > tol && k < 9; ++k) {
                 const int nx = x + k % 3 - 1, ny = y + k / 3 - 1;
                 if (k == 4 || nx < 0 || ny < 0 || nx >= static_cast<int>(kW) || ny >= static_cast<int>(kH)) continue;
                 const uint32_t j = static_cast<uint32_t>(ny) * kW + static_cast<uint32_t>(nx);
-                d = std::min(d, distance(col.fmt, hw[i], sw[j], shift8 ? sw8[j] : sw[j]));
+                d = std::min(d, distance(col.fmt, hw[i], sw[j], alt ? sw8[j] : sw[j]));
             }
             if (d > tol || (g_rig.depth_readable && !inexact && distance(st->zs.fmt, hz[i], sz[i]) > (zf == PipeFmt::kZ16Unorm ? 2u : g_rig.z24_tolerance))) ++differ, worst = std::max(worst, d), at = i;
         }
