@@ -44,8 +44,7 @@ same rings.
 ## Recording
 
 `pcmC<N>D0c` has the samples in the format that `controlC<N>` tells (`capture=RATE/CHANNELS/BITS`), for one program at a
-time. A read is answered when there are samples, with those that are there. Starting a recording on an HDA card takes some
-tens of milliseconds, in which the server does nothing else: what plays then may drop out once.
+time. A read is answered when there are samples, with those that are there.
 
 ## FM synthesis
 
@@ -66,4 +65,4 @@ bend and its range, vibrato and the pedal. Bytes play in the distances in which 
 
 `tests/host/snd-test/build.sh` tests conversion, mixing and the synthesizers on the host. `scripts/test-snd.py` plays
 several programs at a time on HDA, AC'97, USB, Sound Blaster 16 and VirtIO cards of QEMU and measures their tones in what
-the card has played.
+the card has played. Its `record` starts recordings while the mixer plays two programs, which must not run dry by it.

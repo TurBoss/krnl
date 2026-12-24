@@ -27,6 +27,7 @@ CARDS = {"hda": (["-device", "intel-hda", "-device", "hda-output,audiodev=a"], 1
 # name: rate, channels, frequency, seconds
 TONES = {"low": (48000, 2, 500, 4), "mid": (48000, 2, 1300, 4), "odd": (22050, 1, 2900, 3)}
 LOUD = 0.2
+RECORDINGS = 4  # that start while the tones play
 # Of tests/vrtl/sndtest.asm: Hz (as the time constants give them), seconds, level on the left side
 DOS_TONES = {694: (1.86, 0.5), 1378: (0.6, 0.5), 440: (1.0, 0.125), 347: (0.74, 0.2), 174: (0.74, 0.5), 2093: (1.0, 0.077), 880: (1.0, 0.0625)}
 
@@ -129,16 +130,19 @@ def test(card):
 
 
 def test_dos(name):
-    """The Sound Blaster that vrtl has for DOS programs; as "record" on a card whose input has frames, which are silent"""
+    """The Sound Blaster that vrtl has for DOS programs; as "record" on a card whose input has frames, which are silent, where
+    the start of a recording must not make what plays drop out"""
     audio = "none,id=a" if name == "record" else None
     with tempfile.TemporaryDirectory(dir="build") as work:
         work = Path(work)
         (work / "root/dos").mkdir(parents=True)
         subprocess.run(["nasm", "-f", "bin", "-o", work / "root/dos/SNDTEST.COM", "tests/vrtl/sndtest.asm"], check=True)
+        for tone in ("low", "mid") if audio else ():
+            make_tone(work / f"root/dos/{tone}.wav", *TONES[tone])
         record = work / "out.wav"
         g = users.Guest(users.make_disk(work, {}), users.free_port(), [],
                         ["-m", "512M", "-audiodev", audio or f"wav,id=a,path={record},out.frequency=48000,out.channels=2,out.format=s16", "-device", "intel-hda", "-device", "hda-duplex,audiodev=a" if audio else "hda-output,audiodev=a"])
-        report = []
+        report, mixed = [], 0
         try:
             wait_for_card(g)
             g.run("echo -n 'vol 100' > /dev/snd/controlC0")
@@ -146,7 +150,11 @@ def test_dos(name):
             g.passed, g.failed = g.passed + (step == 0), g.failed + (step != 0)
             if step:
                 report.append(f"FAIL {name}: step {step}: {out.strip()[-300:]}")
-            if audio:  # a program of the host records, too
+            if audio:  # programs of the host record, too, while the mixer plays two others
+                g.run("aplay /dos/low.wav > /tmp/1 & aplay /dos/mid.wav > /tmp/2 &")
+                time.sleep(1)
+                mixed = status(g)[0].get("mixed")
+            for _ in range(RECORDINGS if audio else 0):
                 recorded = re.search(r"(\d+) /tmp/recorded", g.run("dd if=/dev/snd/pcmC0D0c of=/tmp/recorded bs=4096 count=6; wc -c /tmp/recorded")[0])
                 ok = recorded and 1000 < int(recorded[1]) <= 6 * 4096 and int(recorded[1]) % 4 == 0  # reads have what is there
                 g.passed, g.failed = g.passed + bool(ok), g.failed + (not ok)
@@ -154,10 +162,10 @@ def test_dos(name):
                     report.append(f"FAIL {name}: the host records {recorded and recorded[1]} bytes")
             time.sleep(0.5)
             counted, text = status(g)
-            # The start of a recording holds the server of an HDA card: what plays then may drop out once
-            if (audio and not counted.get("rec_frames")) or (not audio and counted.get("underruns") != 0):
+            if counted.get("underruns") != 0 or (audio and (not counted.get("rec_frames") or mixed != 2 or counted.get("mixed") != 2)):
                 g.failed += 1
                 report.append(f"FAIL {name}: {text.strip()}")
+            report.append(f"{name}: {text.strip().splitlines()[0]}")
         finally:
             g.vm.terminate()
             g.vm.wait()
