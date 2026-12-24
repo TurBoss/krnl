@@ -294,6 +294,11 @@ struct Hw {
     uint32_t alphatest = 0, blendconst = 0, blendfunc = 0, fogcolor = 0;
     uint64_t scissor = 0;
     bool sum = false; // the secondary colour added to the vertex colours
+    bool stipple = false; // polygon stipple spans of flat triangles
+    bool lower = false;   // stipple rows counted from the bottom row `rows` - 1
+    uint32_t rows = 0;
+    const uint32_t* pattern = nullptr;
+    pipe::Rect clip;
     Tex tex;
     ColorSurf color, zs;
     bool has_color = false, has_zs = false;
@@ -379,6 +384,7 @@ bool prepare(const CrimeDev* d, const pipe::State& st, Hw& h, bool& failed) {
     if (!fixed::clip_rect(st, w, ht, r)) return false;
     // the scissor keeps every pixel within the targets: beyond them the TLBs point at other buffers' tiles
     h.scissor = uint64_t{r.x} << 48 | uint64_t{r.y} << 32 | uint64_t{r.x + r.w} << 16 | (r.y + r.h);
+    h.clip = r;
     h.drawmode = kDmGl | kDmColorMask | kDmByteMask | kDmScissor;
 
     const pipe::Blend& bl = st.blend[0];
@@ -388,7 +394,14 @@ bool prepare(const CrimeDev* d, const pipe::State& st, Hw& h, bool& failed) {
     h.drawmode |= kDmShade;
     h.sum = pipe::color_sum(f);
     if (h.sum && (h.drawmode & kDmTexture)) note(dev, "secondary colour with a texture"), h.sum = false;
-    if (st.rs.flags & abi::kPipeRsPolyStipple) note(dev, "polygon stipple");
+    // IRIX draws flat stippled polygons as spans; shaded ones are checked per batch
+    if (st.rs.flags & abi::kPipeRsPolyStipple) {
+        if ((h.drawmode & kDmTexture) || f.fog != abi::PipeFog::kOff) note(dev, "polygon stipple with a texture or fog");
+        else h.stipple = true;
+        h.lower = st.rs.flags & abi::kPipeRsFragCoordLowerLeft, h.pattern = st.rs.poly_stipple;
+        h.rows = h.has_color ? cs.height : zs.height;
+        if (st.rs.coord_row != abi::kPipeNone) h.rows = st.rs.coord_row;
+    }
 
     const pipe::DepthStencil& ds = st.ds;
     if (ds.depth_test && h.has_zs) {
@@ -540,6 +553,60 @@ void tex_planes(const Tex& ts, const Geom& g, uint32_t start, const Vtx* const* 
 void put32(CrimeDev* d, uint32_t off, uint32_t v) { re_w32(d, off, v); }
 void put64(CrimeDev* d, uint32_t off, uint64_t v) { re_w64(d, off, v); }
 
+int64_t floor_div(int64_t a, int64_t b) { return a / b - (a % b != 0 && (a < 0) != (b < 0)); } // b > 0
+int64_t ceil_div(int64_t a, int64_t b) { return -floor_div(-a, b); }
+
+// Polygon stipple as IRIX __glCrmDumpStippledFlatSpan: the covered pixels of each row (the crimesim tie rule) as GL
+// rectangle spans of up to 32 pixels, masked MSB first by their Stipple.pattern commit
+bool stipple_spans(CrimeDev* d, const Hw& h, const Vtx* const* o, const Plane* z, int x0, int y0, uint32_t dm, uint32_t fg) {
+    static constexpr uint8_t kEdges[2][3][2] = {{{0, 1}, {1, 2}, {2, 0}}, {{0, 2}, {2, 1}, {1, 0}}};
+    const int64_t x[3] = {o[0]->fx, o[1]->fx, o[2]->fx}, y[3] = {o[0]->fy, o[1]->fy, o[2]->fy};
+    const bool cw = (x[1] - x[0]) * (y[2] - y[0]) - (y[1] - y[0]) * (x[2] - x[0]) < 0;
+    const int64_t ylo = y[0] >> 6, yhi = (y[2] >> 6) + 1;
+    const int64_t top = ylo > h.clip.y ? ylo : h.clip.y, bottom = yhi < int64_t{h.clip.y} + h.clip.h - 1 ? yhi : int64_t{h.clip.y} + h.clip.h - 1;
+    bool first = true;
+    for (int64_t py = top; py <= bottom; ++py) {
+        const uint32_t row = h.pattern[static_cast<uint32_t>(h.lower ? int64_t{h.rows} - 1 - py : py) & 31];
+        if (!row) continue;
+        int64_t xl = h.clip.x, xr = int64_t{h.clip.x} + h.clip.w - 1;
+        const int64_t Y = py << 6;
+        for (const auto& ed : kEdges[cw]) { // edge function C - dy X, positive inside
+            const int64_t dx = x[ed[1]] - x[ed[0]], dy = y[ed[1]] - y[ed[0]], c = dx * (Y - y[ed[0]]) + dy * x[ed[0]];
+            if (dy > 0) {
+                const int64_t m = floor_div(c - 1, 64 * dy);
+                xr = m < xr ? m : xr;
+            } else if (dy < 0) {
+                const int64_t m = ceil_div(-c, -64 * dy);
+                xl = m > xl ? m : xl;
+            } else if (c < 0 || (c == 0 && dx <= 0)) {
+                xl = xr + 1;
+            }
+        }
+        if (xl > xr) continue;
+        if (first) {
+            if (!re_fifo(d, 5)) return false;
+            put32(d, kPpDrawMode, (dm & ~kDmShade) | kDmPolyStipple), d->drawmode = ~0u;
+            put32(d, kPpPrimitive, kPrimRect | kPrimTb); // edge type 2 of the IRIX stipple spans
+            put32(d, kPpFgColor, fg);
+            if (z) put64(d, kPpDepthZs + 8, static_cast<uint64_t>(z->dx)), put64(d, kPpDepthZs + 16, 0);
+            first = false;
+        }
+        if (!re_fifo(d, 3)) return false;
+        put32(d, kPpStippleMode, 0x001f0000);
+        put32(d, kPpVertexGl0 + 4, static_cast<uint32_t>(py << 6));
+        put32(d, kPpVertexGl0 + 12, static_cast<uint32_t>(py << 6));
+        for (int64_t px = xl; px <= xr; px += 32) {
+            const uint32_t r = static_cast<uint32_t>(px) & 31, n = xr - px + 1 < 32 ? static_cast<uint32_t>(xr - px + 1) : 32u;
+            if (!re_fifo(d, 4)) return false;
+            put32(d, kPpVertexGl0, static_cast<uint32_t>(px << 6));
+            put32(d, kPpVertexGl0 + 8, static_cast<uint32_t>((px + n - 1) << 6));
+            if (z) put64(d, kPpDepthZs, static_cast<uint64_t>(z->s + z->dx * (px - x0) + z->dy * (py - y0)));
+            put32(d, kPpStipplePat | kReStart, r ? row << r | row >> (32 - r) : row);
+        }
+    }
+    return true;
+}
+
 // One triangle; false when the RE did not take it
 bool triangle(CrimeDev* d, const Hw& h, const Vtx& a, const Vtx& b, const Vtx& c) {
     const Vtx* o[3] = {&a, &b, &c};
@@ -578,6 +645,7 @@ bool triangle(CrimeDev* d, const Hw& h, const Vtx& a, const Vtx& b, const Vtx& c
     }
     if (dm & kDmTexture) tex_planes(h.tex, g, k, o, tex);
     const uint32_t fg = uint32_t{a.c[0]} << 24 | a.c[1] << 16 | a.c[2] << 8 | a.c[3];
+    if (h.stipple && flat) return ++d->tris, stipple_spans(d, h, o, (dm & kDmDepthTest) ? &zp : nullptr, g.x0, g.y0, dm, fg);
     if (!re_fifo(d, 26)) return false;
     if (dm != d->drawmode) put32(d, kPpDrawMode, dm), d->drawmode = dm;
     put32(d, kPpPrimitive, kPrimTriangle | edge << 16);
@@ -683,6 +751,16 @@ bool sum_saturates(const tnl::Batch& b) {
 }
 constexpr const char* kSumNote = "secondary colour saturating at a vertex";
 
+// Triangles with vertex colours of their own, which the stipple spans have not
+bool shaded(const Hw& h, const tnl::Batch& b) {
+    for (uint32_t i = 0; i + 3 <= b.verts; i += 3) {
+        const Vtx v0 = vertex(h, b, i), v1 = vertex(h, b, i + 1), v2 = vertex(h, b, i + 2);
+        if (__builtin_memcmp(v0.c, v1.c, 4) || __builtin_memcmp(v0.c, v2.c, 4)) return true;
+    }
+    return false;
+}
+constexpr const char* kShadedStippleNote = "polygon stipple of shaded triangles";
+
 bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     CrimeDev* d = dev_of(self);
     Hw h;
@@ -691,6 +769,7 @@ bool draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     if (!prepare(d, st, h, failed)) return !failed;
     if (b.verts < 3) return true;
     if (h.sum && sum_saturates(b)) note(self, kSumNote);
+    if (h.stipple && shaded(h, b)) note(self, kShadedStippleNote);
     if (!emit_state(d, h)) return false;
     for (uint32_t i = 0; i + 3 <= b.verts; i += 3) {
         const Vtx v0 = vertex(h, b, i), v1 = vertex(h, b, i + 1), v2 = vertex(h, b, i + 2);
@@ -706,7 +785,7 @@ bool fixed_exact(FbDev* self, const pipe::State& st) {
         Hw h;
         bool failed;
         prepare(dev_of(self), st, h, failed);
-        self->fixed_batch_check |= h.sum;
+        self->fixed_batch_check |= h.sum || h.stipple;
     }, kKept);
 }
 
@@ -714,7 +793,8 @@ bool fixed_batch_exact(FbDev* self, const pipe::State& st, const tnl::Batch& b) 
     Hw h;
     bool failed, on = false;
     fixed_exact_by_notes(*self, [&] { on = prepare(dev_of(self), st, h, failed); });
-    return !on || !h.sum || !sum_saturates(b) || pipe_decline(*self, kSumNote);
+    if (on && h.sum && sum_saturates(b)) return pipe_decline(*self, kSumNote);
+    return !on || !h.stipple || !shaded(h, b) || pipe_decline(*self, kShadedStippleNote);
 }
 
 // --- clears: colour with X mode fills, depth and stencil with the MTE ---
@@ -814,7 +894,7 @@ void pipe_caps(FbDev*, abi::PipeCaps& c) {
                   bit(abi::PipeBlendEq::kMax);
     c.stencil_ops = 0x3f;
     c.tex_wraps = bit(abi::PipeWrap::kRepeat) | bit(abi::PipeWrap::kClampToEdge);
-    c.fixed_flags = 0, c.target_align = 0;
+    c.fixed_flags = abi::kPipeFixedLogicOp | abi::kPipeFixedColorMask | abi::kPipeFixedPolyStipple, c.target_align = 0;
 }
 
 uint32_t pipe_fmt_caps(FbDev*, PipeFmt f) {

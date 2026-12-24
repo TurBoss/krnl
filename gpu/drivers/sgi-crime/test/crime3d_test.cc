@@ -33,6 +33,17 @@ namespace C = fb::crime;
 using C::g_crime;
 
 std::vector<uint8_t> g_pool(16u << 20);
+bool g_flat; // the triangles of the scene flat
+// hardware draws of the state the caps flags opened to the scenes: logic ops, colour masks, polygon stipple
+struct Opened {
+    uint64_t logic = 0, mask = 0, stipple = 0, flat = 0;
+} g_opened;
+bool (*g_draw_tris)(fb::FbDev*, const P::State&, const fb::tnl::Batch&);
+bool count_draw(fb::FbDev* self, const P::State& st, const fb::tnl::Batch& b) {
+    g_opened.logic += st.blend[0].logic, g_opened.mask += st.ncolor && st.blend[0].color_mask != 15;
+    if (st.rs.flags & abi::kPipeRsPolyStipple) ++g_opened.stipple, g_opened.flat += g_flat;
+    return g_draw_tris(self, st, b);
+}
 
 // The pool's tiles at shuffled device addresses, crimesim behind the framebuffer and texture TLBs
 void open_card() {
@@ -65,6 +76,7 @@ void open_card() {
     g_emu.pipe = [](uint32_t off, uint64_t v, bool is64) { emu::crimesim::sim_write(&g_sim, off, v, is64); };
     check(C::setup(&d) && d.re_ok, "setup");
     d.base.mode_missing = on_missing;
+    g_draw_tris = d.base.draw_tris, d.base.draw_tris = count_draw;
     g_rig.name = "CRIME", g_rig.dev = &d.base, g_rig.vram = &g_pool;
     g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
     g_rig.units = 1, g_rig.tiled_color = true, g_rig.lod_clamps = false, g_rig.lod_bias = false, g_rig.stipple4 = false;
@@ -76,11 +88,16 @@ void open_card() {
     g_rig.open = [] { open_card(); };
     // three scenes in four without what the RE has not: the colour sum after texturing, wrapping stencil operations
     g_rig.scene = [](P::State& st, P::Fixed& f) {
+        g_flat = (st.rs.flags & abi::kPipeRsPolyStipple) && !one_in(4);
         if (one_in(4)) return;
         if (fb::tnl::tex_units(st)) f.frag_flags &= ~abi::kPipeFragColorSum;
         using O = abi::PipeStencilOp;
         for (P::Stencil* s : {&st.ds.front, &st.ds.back})
             for (O* o : {&s->fail, &s->zfail, &s->zpass}) *o = *o == O::kIncrWrap ? O::kIncrSat : *o == O::kDecrWrap ? O::kDecrSat : *o;
+    };
+    // stippled scenes mostly of flat triangles, which the stipple spans draw
+    g_rig.triangle = [](const P::State&, fb::tnl::Vertex* v) {
+        if (g_flat) v[1].argb = v[2].argb = v[0].argb, v[1].spec = v[2].spec = (v[2].spec & 0xff000000u) | (v[0].spec & 0xffffffu);
     };
     g_rig.lod_error = 0.15f; // log2 as exponent and mantissa - 1 (0.086 off at most), trilinear weights in 1/16
     g_rig.fragment = [](const P::State&, uint32_t, const emu::Color&, const emu::Color*, emu::Color&) { return false; };
@@ -102,6 +119,12 @@ void test_notes() {
     run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kSubtract); });
     run("texture environment scale", true, [](P::State&, P::Fixed& f) { f.unit[0].env.shift_rgb = 1; });
     run("texture wrap mode", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClampToBorder; });
+    run("linear magnification with nearest mipmaps", true, [](P::State& s, P::Fixed&) {
+        P::Sampler& m = s.tex[1][0].samp;
+        m.mip = abi::PipeMipFilter::kNearest, m.min = abi::PipeFilter::kNearest, m.mag = abi::PipeFilter::kLinear;
+    });
+    run("polygon stipple with a texture or fog", true, [](P::State& s, P::Fixed&) { s.rs.flags |= abi::kPipeRsPolyStipple; });
+    run("polygon stipple of shaded triangles", false, [](P::State& s, P::Fixed&) { s.rs.flags |= abi::kPipeRsPolyStipple; });
     printf("notes: %u states drawn in software\n", g_note_software);
 }
 
@@ -138,6 +161,8 @@ int main(int argc, char** argv) {
     test_notes();
     open_card();
     test_levels(), test_pictures(rounds);
+    printf("hardware draws: %lu with a logic op, %lu with a colour mask, %lu stippled (%lu of flat triangles)\n", static_cast<unsigned long>(g_opened.logic),
+           static_cast<unsigned long>(g_opened.mask), static_cast<unsigned long>(g_opened.stipple), static_cast<unsigned long>(g_opened.flat));
     printf("CRIME 3D TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);
