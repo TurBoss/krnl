@@ -65,6 +65,8 @@ struct Rig {
     float texel_slack = 0; // texels (below 1) texture coordinates may be off: a neighbouring texel's colour is accepted
     bool color_start = false; // colour starts of whole steps: logic ops (which turn one step into any) on exact colours,
                               // alpha tests undecided within a step of the reference
+    uint32_t color_mantissa = 0; // mantissa bits of the colour at the conversion to the target, which may then be a step
+                                 // off GL's rounding: logic ops on exact colours; 0: exact
     bool sum_steps = false; // colour and secondary colour each in whole steps before their sum: logic ops on exact colours
     bool blend_shift8 = false; // the blender shifts its 8 bit products by 8 without rounding (ONE is 255/256): blended pixels may
                                // also be near a reference that takes each blend's result by 255/256, truncated
@@ -871,7 +873,7 @@ void test_pictures(uint32_t rounds) {
         }
         Triangles tri;
         const bool sum = f->frag_flags & abi::kPipeFragColorSum;
-        random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && (c565 || g_rig.color_start || (sum && g_rig.sum_steps)), sum, false);
+        random_triangles(tri, one_in(6) ? 512 : 1 + rnd(12), units, *st, logic && (c565 || g_rig.color_start || g_rig.color_mantissa || (sum && g_rig.sum_steps)), sum, false);
         tri.b.fill = stipple || rnd(2);
         auto copies = [&] {
             if (one_in(3)) { // a depth the CPU cannot read is not checked after a copy either
