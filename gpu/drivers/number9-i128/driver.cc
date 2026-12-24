@@ -1,4 +1,5 @@
-// Number Nine Revolution IV (T2R4, Imagine 128 Series 4 "SilverHammer"): probe, display lists of the drawing engine, idle and lockups
+// Number Nine Revolution IV (T2R4, Imagine 128 Series 4 "SilverHammer") and Revolution 3D (T2R, Series 3): probe, memory sizing,
+// display lists or direct register writes of the drawing engine, idle and lockups
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -11,6 +12,17 @@
 namespace fb::i128 {
 
 I128Dev g_i128;
+
+constexpr Chip kChips[] = {
+    {abi::kPciDevNumber9I128T2r4, "Revolution IV", Dac::kSilverHammer, kMaxClock, &kPllSilverHammer, true, true},
+    {abi::kPciDevNumber9I128T2r, "Revolution 3D", Dac::kIbm526, kMaxClockIbm526, &kPllIbm526, false, false},
+};
+
+const Chip* chip_for(uint16_t device) {
+    for (const Chip& c : kChips)
+        if (c.device == device) return &c;
+    return nullptr;
+}
 
 constexpr uint64_t kLockupUs = 2000000; // a list of 256 KB of triangles runs well below this
 constexpr uint32_t kSpinPolls = 2000;
@@ -55,7 +67,25 @@ static void mw_flush(I128Dev* d) {
 
 bool engine_idle(I128Dev* d) {
     const uintptr_t de = d->regs + kRbaseD;
+    if (d->direct) return !(r32(de, kBusy) & 1u) && !(r32(de, kFlow) & kFlowBusyX);
     return (r32(de, kDlCntrl) & kDlStop) && !(r32(de, kBusy) & 1u) && !(r32(de, kFlow) & kFlowBusy);
+}
+
+static void lockup(I128Dev* d);
+
+// Registers of the next command only once the pipeline took the last one (BUSY clear, as the X driver waits)
+static void direct_w(I128Dev* d, uint32_t reg, uint32_t v) {
+    const uintptr_t de = d->regs + kRbaseD;
+    if (d->pipe_full) {
+        const uint64_t start = now_us(d);
+        for (uint32_t polls = 0; r32(de, kBusy) & 1u; ++polls) {
+            if (polls < kSpinPolls) continue;
+            if (!d->ring || now_us(d) - start > kLockupUs) return lockup(d);
+            sleep_ms(d, 1);
+        }
+        d->pipe_full = false;
+    }
+    if (!d->dead) w32(de, reg, v);
 }
 
 // Engine state registers keep their value: writing the same again is dropped
@@ -85,6 +115,7 @@ void dl_reg(I128Dev* d, uint32_t reg, uint32_t v) {
             d->shadow_valid[i + kVcU - kVcW] = d->shadow_valid[i + kVcV - kVcW] = false; // U and V follow a new W
     }
     if (reg == kCmd) d->last_cmd = v;
+    if (d->direct) return direct_w(d, reg, v);
     d->pend_reg[d->pend_n] = reg, d->pend_val[d->pend_n] = v;
     if (++d->pend_n == 3) flush_word(d);
 }
@@ -92,24 +123,27 @@ void dl_reg(I128Dev* d, uint32_t reg, uint32_t v) {
 // A trigger is the last write of its word
 void dl_trigger(I128Dev* d, uint32_t reg, uint32_t v) {
     dl_reg(d, reg, v);
+    if (d->direct) return (void)(d->pipe_full = d->running = true);
     flush_word(d);
     d->trig_3d = reg == k3dTrig;
 }
 
 // Room for writes more and the trailer of dl_kick in the list area
 void dl_reserve(I128Dev* d, uint32_t writes) {
-    if ((d->words.size() + 4u * (d->pend_n + writes + 6u)) * 4u > kListBytes) dl_kick(d);
+    if (!d->direct && (d->words.size() + 4u * (d->pend_n + writes + 6u)) * 4u > kListBytes) dl_kick(d);
 }
 
 static void lockup(I128Dev* d) {
     const uintptr_t de = d->regs + kRbaseD;
     ++d->lockups;
-    if (d->ring)
+    if (d->ring && d->direct)
+        usr::KlogLine(*d->ring).s("[i128] engine lockup: FLOW ").x(r32(de, kFlow), 2).s(" BUSY ").x(r32(de, kBusy), 1);
+    else if (d->ring)
         usr::KlogLine(*d->ring).s("[i128] engine lockup: DL_ADR ").x(r32(de, kDlAdr)).s(" DL_CNTRL ").x(r32(de, kDlCntrl)).s(" FLOW ")
             .x(r32(de, kFlow), 2).s(" BUSY ").x(r32(de, kBusy), 1);
-    w32(de, kDlCntrl, kDlStop);
-    d->running = false;
-    if (!engine_idle(d)) { // a FLOW PRV the last triangle latched clears with a command
+    if (!d->direct) w32(de, kDlCntrl, kDlStop);
+    d->running = d->pipe_full = false;
+    if (!d->direct && !engine_idle(d)) { // a FLOW PRV the last triangle latched clears with a command
         w32(de, kCmd, kOpcTexInv);
         w32(de, kXy1, 0);
     }
@@ -136,6 +170,7 @@ static void wait_running(I128Dev* d) {
 }
 
 void dl_kick(I128Dev* d) {
+    if (d->direct) return;
     if (d->trig_3d) { // FLOW PRV can stay set after the last triangle until the next command
         const uint32_t cmd = d->last_cmd;
         dl_reg(d, kCmd, kOpcTexInv);
@@ -180,11 +215,15 @@ static void hw_status(FbDev* self, gpu::Vec<char>& out) {
     num("fills", d->fills), num("blits", d->blits), num("lockups", d->lockups);
 }
 
-// Decoders on and memory window 0 over all of local memory from 0
+// Decoders on
+static void decoders_on(I128Dev* d) {
+    const uint32_t dec = kC1Eg | kC1Ew | kC1Ed | kC1Ei, c1 = io_r32(d, kIoConfig1);
+    if ((c1 & dec) != dec) io_w32(d, kIoConfig1, c1 | dec);
+}
+
+// Memory window 0 over all of local memory from 0
 static void hw_init(I128Dev* d) {
-    const uint32_t dec = kC1Eg | kC1Ew | kC1Ed | kC1Ei;
-    uint32_t c1 = io_r32(d, kIoConfig1);
-    if ((c1 & dec) != dec) io_w32(d, kIoConfig1, c1 |= dec);
+    const uint32_t c1 = io_r32(d, kIoConfig1);
     if (c1 & kC1Ew0) return;
     uint32_t code = 8;
     while ((1u << 20 << (code - 8)) < d->vram) ++code;
@@ -193,6 +232,25 @@ static void hw_init(I128Dev* d) {
     w32(d->regs, kRbaseW + kMw0Org, 0);
     w32(d->regs, kRbaseW + kMw0Mask, ~0u);
     io_w32(d, kIoConfig1, c1 | kC1Ew0);
+}
+
+// T2R: by the subsystem id, else 2 MB doubled by the 128 bit bus and by two banks (xf86-video-i128 i128_driver.c:1218-1244)
+static uint32_t t2r_vram(uint32_t subsys_dev, uint32_t config1, uint32_t id) {
+    static constexpr uint8_t kMb[8] = {4, 8, 12, 20, 8, 12, 16, 24};
+    if (!(subsys_dev & 0xfff0u)) return uint32_t{kMb[subsys_dev & 7u]} << 20;
+    return 2u << 20 << (config1 & kC1Bus128 ? 1 : 0) << (id & kIdBanks2 ? 1 : 0);
+}
+
+// Memory type and size; false: not usable
+bool size_memory(I128Dev* d, uint32_t subsys_dev, uint64_t bar) {
+    if (d->chip->dac == Dac::kSilverHammer) {
+        d->mem = Mem::kSgram, d->vram = ((subsys_dev & 7u) + 1u) << 22; // 4 MB per step, as the X driver has it
+    } else {
+        d->mem = (io_r32(d, kIoConfig2) & kC2MemMask) == kC2Sgram ? Mem::kSgram : Mem::kWram;
+        d->vram = t2r_vram(subsys_dev, io_r32(d, kIoConfig1), io_r32(d, kIoId));
+    }
+    if (bar < d->vram) d->vram = static_cast<uint32_t>(bar);
+    return d->vram >= (d->chip->lists ? 4u << 20 : 2u << 20);
 }
 
 } // namespace fb::i128
@@ -204,34 +262,38 @@ FbDev* probe_number9_i128_pci(abi::IoRing& ring, const abi::PciDevInfo& p) {
     // BAR0 memory window 0, BAR4 the register blocks, the configuration block in an I/O BAR (BAR5)
     const uintptr_t fb_va = abi::pci_bar_va(p, 0), regs = abi::pci_bar_va(p, 4);
     if (!fb_va || !regs || p.bar[4].map_size < kRegsSize) return nullptr;
+    const Chip* chip = chip_for(p.device);
+    if (!chip) return nullptr;
     I128Dev& d = g_i128;
     d = I128Dev{};
-    d.ring = &ring, d.regs = regs, d.base.name = "number9-i128";
+    d.ring = &ring, d.chip = chip, d.regs = regs, d.base.name = "number9-i128";
+    d.direct = !chip->lists;
     for (uint32_t i = 0; i < abi::kPciNumBars; ++i)
         if (abi::pci_bar_is_io(p, i) && p.bar[i].size >= 0x40) d.io_port = abi::pci_bar_port(p, i);
-    // 4 MB per step of the subsystem id, as the X driver has it
+    decoders_on(&d);
     const uint32_t bdf = abi::pci_encode_bdf(p.bus, p.slot, p.func);
     uint32_t subsys = 0;
     (void)usr::pci_cfg_read32(ring, bdf, abi::kPciRegSubsys, &subsys);
-    const uint64_t bar = p.bar[0].map_size;
-    d.vram = static_cast<uint32_t>(((subsys >> 16 & 7u) + 1u) << 22);
-    if (bar < d.vram) d.vram = static_cast<uint32_t>(bar);
-    if (d.vram < 4u << 20) return nullptr;
-    usr::KlogLine(ring).s("[i128] Revolution IV, ").u(d.vram >> 20).s(" MB, configuration ").s(d.io_port ? "in I/O space" : "through its memory mirror");
+    if (!size_memory(&d, subsys >> 16, p.bar[0].map_size)) return nullptr;
+    usr::KlogLine(ring).s("[i128] ").s(chip->name).s(", ").u(d.vram >> 20).s(" MB ").s(d.mem == Mem::kSgram ? "SGRAM" : "WRAM")
+        .s(", configuration ").s(d.io_port ? "in I/O space" : "through its memory mirror");
+    if (!dac_detect(&d)) return nullptr;
 
     hw_init(&d);
-    d.list_off = d.vram - kListBytes;
-    w32(regs + kRbaseD, kDlCntrl, kDlStop);
+    d.list_off = d.direct ? d.vram : d.vram - kListBytes;
+    if (d.direct) engine_init_2d(&d);
+    else w32(regs + kRbaseD, kDlCntrl, kDlStop);
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(fb_va);
     d.base.vram_bytes = d.list_off;
-    d.base.hw_present = d.base.hw_2d_accel = d.base.hw_3d_accel = true;
+    d.base.hw_present = d.base.hw_2d_accel = true;
+    d.base.hw_3d_accel = chip->lists;
     d.base.hw_status = hw_status;
     d.base.hw_flush = i128_flush, d.base.hw_wait_idle = i128_wait_idle;
     d.base.hw_set_mode = i128_hw_set_mode, d.base.hw_set_scanout = i128_hw_set_scanout;
     d.base.scanout_align = 4096;
     d.base.depths = kDepth8 | kDepth15 | kDepth16 | kDepth32; // DSIZE has no packed 24 bit pixels
     init_2d(d.base);
-    init_pipe(d.base);
+    if (chip->lists) init_pipe(d.base);
     if (!i128_display_init(&d)) return nullptr;
     return &d.base;
 }

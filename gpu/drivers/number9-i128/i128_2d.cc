@@ -1,4 +1,4 @@
-// Number Nine Revolution IV (T2R4): 2D fills and copies of the drawing engine
+// Number Nine Revolution IV (T2R4) and Revolution 3D (T2R): 2D fills and copies of the drawing engine
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -11,6 +11,13 @@ namespace {
 constexpr uint32_t kStripRows = kMax2dY, kStripCols = kMax2dX - 16; // a strip leaves room for the column of its origin
 
 uint32_t dsize(uint32_t cpp) { return cpp == 4 ? kDsize8888 : cpp == 2 ? kDsize565 : kDsize332; }
+
+// The T2R as the X driver sets it: 16 bit pixels are size 1 (3 is "no bits"), memory mode bits (i128exa.c:70-86)
+uint32_t buf_ctrl(const I128Dev* d, uint32_t cpp) {
+    if (d->chip->dac == Dac::kSilverHammer) return dsize(cpp) << kDsizeShift;
+    const uint32_t size = cpp == 4 ? kDsize8888 : cpp == 2 ? kDsize1555 : kDsize332;
+    return size << kDsizeShift | (d->mem == Mem::kSgram ? kBcMdmPln : kBcBlkEna);
+}
 
 // The origin register takes 16 byte units: the rest of the address goes into x, rows into the origin
 void origin(const Target2d& t, uint32_t x, uint32_t y, uint32_t& org, uint32_t& ox) {
@@ -27,7 +34,7 @@ bool usable(I128Dev* d, const Target2d& t, uint32_t x, uint32_t y, uint32_t w, u
 void setup(I128Dev* d, uint32_t cpp, uint32_t org, uint32_t pitch, uint32_t x, uint32_t w, uint32_t h, uint32_t cmd) {
     if (!d->ctx_2d) dl_shadow_reset(d);
     d->ctx_2d = true;
-    dl_reg(d, kBufCtrl, dsize(cpp) << kDsizeShift);
+    dl_reg(d, kBufCtrl, buf_ctrl(d, cpp));
     dl_reg(d, kDeDorg, org);
     dl_reg(d, kDeDptch, pitch);
     dl_reg(d, kMask, ~0u);
@@ -72,7 +79,7 @@ bool fill_2d(I128Dev* d, const Target2d& t, uint32_t x, uint32_t y, uint32_t w, 
 bool copy_2d(I128Dev* d, const Target2d& dst, uint32_t dx, uint32_t dy, const Target2d& src, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
     if (!usable(d, dst, dx, dy, w, h) || !usable(d, src, sx, sy, w, h) || dst.cpp != src.cpp) return false;
     const bool same = dst.off == src.off && dst.pitch == src.pitch && dy < sy + h && sy < dy + h; // rows overlap
-    const bool back = same && (dy > sy || (dy == sy && dx > sx));
+    bool back = same && (dy > sy || (dy == sy && dx > sx));
     if (h > kStripRows || w > kStripCols) { // in strips, ordered as the overlap needs
         for (uint32_t i = 0; i < h; i += kStripRows) {
             const uint32_t row = back && dy > sy ? h - (i + kStripRows < h ? i + kStripRows : h) : i, sh = h - i < kStripRows ? h - i : kStripRows;
@@ -82,6 +89,18 @@ bool copy_2d(I128Dev* d, const Target2d& dst, uint32_t dx, uint32_t dy, const Ta
             }
         }
         return true;
+    }
+    if (back && dy == sy && !d->chip->blit_rl) { // columns of the shift each, from the right
+        const uint32_t shift = dx - sx;
+        if (shift < w) {
+            for (uint32_t end = w; end;) {
+                const uint32_t n = end < shift ? end : shift;
+                end -= n;
+                if (!copy_2d(d, dst, dx + end, dy, src, sx + end, sy, n, h)) return false;
+            }
+            return true;
+        }
+        back = false;
     }
     uint32_t dorg, dox, sorg, sox;
     // within one surface both rows count from the origin of the upper one, which keeps the direction of the copy
@@ -102,6 +121,13 @@ bool copy_2d(I128Dev* d, const Target2d& dst, uint32_t dx, uint32_t dy, const Ta
     dl_trigger(d, kXy1, adx << 16 | ady);
     ++d->blits;
     return true;
+}
+
+// What the X driver sets once before its first command (i128accel.c:503-521); RMSK, XY4 (Y zoom) and the rest 0
+void engine_init_2d(I128Dev* d) {
+    static constexpr uint32_t kZero[] = {kDePge, kDeMsrc, kDeWkey, kRmsk, kXy4};
+    for (const uint32_t reg : kZero) w32(d->regs + kRbaseD, reg, 0);
+    dl_shadow_reset(d);
 }
 
 namespace {

@@ -1,5 +1,6 @@
 // Host test of the Revolution IV driver: the display lists it sends to a model of the card give the picture the software
-// pipe draws from the same state and triangles; mode setting, PLL and DDC against the registers
+// pipe draws from the same state and triangles; mode setting, PLL and DDC against the registers; the Revolution 3D's memory
+// sizing, IBM RGB526 DAC, mode setting and 2D through the registers
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -62,6 +63,7 @@ void open_card() {
     }
     fb::I128Dev& d = g_i128;
     d = fb::I128Dev{};
+    d.chip = fb::chip_for(abi::kPciDevNumber9I128T2r4);
     d.regs = 0x1000, d.vram = kVram, d.list_off = kVram - fb::kListBytes;
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), d.base.vram_bytes = d.list_off;
     d.base.width = kW, d.base.height = kH, d.base.pitch = kW * 4, d.base.mode_missing = on_missing;
@@ -106,7 +108,7 @@ void test_pll() {
     uint32_t bad = 0, worst = 0;
     for (uint32_t khz = 25000; khz <= fb::kMaxClock; khz += 250) {
         uint32_t m, n, df, got;
-        if (!fb::pll_values(khz, m, n, df, got)) {
+        if (!fb::pll_values(fb::kPllSilverHammer, khz, m, n, df, got)) {
             if (khz >= 27500 && ++bad < 5) printf("  no PLL settings for %u kHz\n", khz);
             continue;
         }
@@ -152,7 +154,7 @@ void test_display() {
         for (uint32_t i = 0; i < 256; ++i) pal_bad += g_emu.palette[i] != (depth == 8 ? fb::rgb332_palette(i) : i * 0x010101u);
         check(!pal_bad, "depth %u: %u palette entries", depth, pal_bad);
         uint32_t m, n, df, got;
-        check(fb::pll_values(65000, m, n, df, got) && (g_emu.dac[fb::kDacM0 + 4] & 0x3f) == (m & 0x3f) && g_emu.dac[fb::kDacN0 + 4] == n, "depth %u: pixel PLL", depth);
+        check(fb::pll_values(fb::kPllSilverHammer, 65000, m, n, df, got) && (g_emu.dac[fb::kDacM0 + 4] & 0x3f) == (m & 0x3f) && g_emu.dac[fb::kDacN0 + 4] == n, "depth %u: pixel PLL", depth);
         // the 2D hooks take the screen's pixel size
         const uint32_t px = depth == 8 ? 0x5a : depth == 32 ? 0x123456 : 0x7bcd;
         check(b.hw_fill_rect(&b, 4096, 1024, 3, 2, 5, 4, px), "depth %u: fill", depth);
@@ -206,6 +208,171 @@ void test_list_end() {
     check(!g_emu.prv && g_i128.lockups == 0, "FLOW PRV after the last list: %u lockups", static_cast<uint32_t>(g_i128.lockups));
 }
 
+// --- Revolution 3D (T2R) ---
+
+constexpr uint32_t kT2rVram = 8u << 20;
+
+// A T2R board: the IBM RGB526 answers 2 at its id index, the 2D registers hold what the BIOS left
+void open_t2r(bool wram, uint32_t vram = kT2rVram) {
+    g_emu = emu::Card{};
+    g_emu.t2r = true, g_emu.wram = wram;
+    g_emu.vram.assign(vram, 0), std::fill(g_vram.begin(), g_vram.end(), 0);
+    g_emu.dac[fb::kDacId] = fb::kDacIdIbm52x;
+    for (const uint32_t r : {fb::kDePge, fb::kDeMsrc, fb::kDeWkey, fb::kRmsk, fb::kXy4}) g_emu.D(r) = 0x5a5a0001u;
+    g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
+    fb::I128Dev& d = g_i128;
+    d = fb::I128Dev{};
+    d.chip = fb::chip_for(abi::kPciDevNumber9I128T2r), d.mem = wram ? fb::Mem::kWram : fb::Mem::kSgram, d.direct = true;
+    d.regs = 0x1000, d.vram = vram, d.list_off = vram;
+    d.base.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), d.base.vram_bytes = d.list_off;
+    d.base.width = kW, d.base.height = kH, d.base.pitch = kW * 4, d.base.mode_missing = on_missing;
+    d.base.depths = fb::kDepth8 | fb::kDepth15 | fb::kDepth16 | fb::kDepth32;
+    d.base.hw_flush = fb::i128_flush, d.base.hw_wait_idle = fb::i128_wait_idle;
+    fb::engine_init_2d(&d);
+    fb::init_2d(d.base);
+    g_rig.name = wram ? "Revolution 3D WRAM" : "Revolution 3D SGRAM", g_rig.dev = &d.base, g_rig.vram = &g_emu.vram;
+    g_rig.open = [wram] { open_t2r(wram); };
+    g_rig.finish = [] {
+        fb::i128_wait_idle(dev());
+        check(!g_emu.busy && !g_emu.pipe && !g_i128.dead, "%s: engine not idle", g_where.c_str());
+    };
+}
+
+// Clocks without settings within 1 % in the IBM RGB526 ranges, printed as ranges
+void test_pll_ibm526() {
+    uint32_t bad = 0, worst = 0, first_ok = 0, gaps = 0;
+    for (uint32_t khz = 25000, from = 0; khz <= fb::kMaxClockIbm526 + 250; khz += 250) {
+        uint32_t m, n, df, got;
+        const bool ok = khz <= fb::kMaxClockIbm526 && fb::pll_values(fb::kPllIbm526, khz, m, n, df, got);
+        if (!ok && khz <= fb::kMaxClockIbm526) {
+            if (!from) from = khz;
+            continue;
+        }
+        if (from && khz <= fb::kMaxClockIbm526 + 250) printf("  IBM RGB526: no PLL settings from %u to %u kHz\n", from, khz - 250), ++gaps;
+        from = 0;
+        if (!ok) continue;
+        if (!first_ok) first_ok = khz;
+        const double vrf = 25175.0 / n / (df < 3 ? 2 : 1), vco = vrf * m, out = df < 2 ? vco / (4 >> df) : vco;
+        worst = std::max(worst, static_cast<uint32_t>(std::fabs(out - khz) * 10000 / khz));
+        bad += vrf < 1500 || vrf > 3380 || vco < 65000 || vco > 220000 || m < 65 || m > 128;
+    }
+    check(!bad && worst <= 100 && first_ok, "IBM RGB526 PLL: %u settings out of range, largest error %u/10000", bad, worst);
+    printf("IBM RGB526 PLL: settings from %u kHz, %u gaps\n", first_ok, gaps);
+}
+
+// Memory by the subsystem id or, without a known one, CONFIG1 and ID; the type by CONFIG2
+void test_t2r_memory() {
+    open_t2r(false);
+    g_where = "T2R memory";
+    fb::I128Dev& d = g_i128;
+    auto io = [](uint32_t off) -> uint32_t& { return g_emu.reg[(fb::kRbaseI + fb::kIoMirror + off) / 4]; };
+    static constexpr uint32_t kMb[8] = {4, 8, 12, 20, 8, 12, 16, 24};
+    for (uint32_t sub = 0; sub < 16; ++sub) {
+        io(fb::kIoConfig2) = sub & 1 ? 2u : 4u;
+        check(fb::size_memory(&d, sub, 64u << 20) && d.vram == kMb[sub & 7] << 20 && (d.mem == fb::Mem::kSgram) == ((sub & 1) != 0),
+              "subsystem %x: %u bytes", sub, d.vram);
+    }
+    for (uint32_t k = 0; k < 4; ++k) {
+        io(fb::kIoConfig1) = k & 1 ? fb::kC1Bus128 : 0u, io(fb::kIoId) = k & 2 ? fb::kIdBanks2 : 0u;
+        check(fb::size_memory(&d, 0x10, 64u << 20) && d.vram == (2u << 20 << (k & 1) << (k >> 1)), "unknown subsystem, CONFIG1/ID %u: %u bytes", k, d.vram);
+    }
+    check(fb::size_memory(&d, 0x07, 16u << 20) && d.vram == 16u << 20, "memory limited by BAR 0");
+}
+
+// The IBM RGB526 by its id; a TI TVP3025 is named and refused
+void test_t2r_dac() {
+    open_t2r(false);
+    g_where = "T2R DAC";
+    check(fb::dac_detect(&g_i128), "IBM RGB526 found");
+    g_emu.dac[fb::kDacId] = 0;
+    check(!fb::dac_detect(&g_i128), "no DAC with another id");
+    g_emu.ti_dac = true;
+    check(!fb::dac_detect(&g_i128), "TI TVP3025 refused");
+    g_i128.chip = fb::chip_for(abi::kPciDevNumber9I128T2r4);
+    check(fb::dac_detect(&g_i128), "SilverHammer without a probe");
+}
+
+// Mode setting with the IBM RGB526 as xf86-video-i128 programs it for SGRAM and WRAM boards
+void test_t2r_display(bool wram) {
+    open_t2r(wram);
+    g_where = wram ? "T2R display WRAM" : "T2R display SGRAM";
+    g_ddc = emu::DdcSlave{}, g_ddc.edid = edid_1024x768();
+    fb::FbDev& b = g_i128.base;
+    check(fb::i128_display_init(&g_i128), "%s: init", g_where.c_str());
+    check(b.width == 1024 && b.height == 768 && b.bpp == 32, "%s: preferred mode %ux%u %u bpp", g_where.c_str(), b.width, b.height, b.bpp);
+    auto io = [](uint32_t off) { return g_emu.reg[(fb::kRbaseI + fb::kIoMirror + off) / 4]; };
+    auto G = [](uint32_t r) { return g_emu.G(r); };
+    for (const uint32_t depth : {8u, 15u, 16u, 32u}) {
+        g_emu.sgram_writes = 0;
+        check(fb::i128_hw_set_mode(&b, 1024, 768, depth), "%s: mode at depth %u", g_where.c_str(), depth);
+        const uint32_t cpp = fb::depth_bpp(depth) / 8, iclock = (wram ? 64 : 32) / (cpp * 8);
+        check(b.pitch == 1024 * cpp && G(fb::kDbPtch) == 1024 * cpp, "%s %u: pitch", g_where.c_str(), depth);
+        check(G(fb::kCrtHac) == 1024 / iclock && G(fb::kCrtHbl) == 320 / iclock && G(fb::kCrtHfp) == 24 / iclock && G(fb::kCrtHs) == 136 / iclock,
+              "%s %u: horizontal timing in %u pixel transfers", g_where.c_str(), depth, iclock);
+        check(G(fb::kCrt1Con) == 0x170u && G(fb::kCrt2Con) == (wram ? 0x00040100u : 0x20000100u), "%s %u: CRT_1CON %x CRT_2CON %x", g_where.c_str(), depth, G(fb::kCrt1Con), G(fb::kCrt2Con));
+        check(((io(fb::kIoConfig2) & fb::kC2NotSgram) != 0) == wram, "%s %u: CONFIG2 %x", g_where.c_str(), depth, io(fb::kIoConfig2));
+        check(wram ? !g_emu.sgram_writes : g_emu.sgram_writes == 4 && io(fb::kIoSgram) == 0xa1089030u, "%s %u: SGRAM setup %x", g_where.c_str(), depth, io(fb::kIoSgram));
+        check(g_emu.reg[(fb::kRbaseW + fb::kMw0Sz) / 4] == 0xb, "%s %u: MW0_SZ of 8 MB", g_where.c_str(), depth);
+        const uint32_t* dac = g_emu.dac;
+        const uint32_t misc2 = !wram && depth > 16 ? 0x07u : 0x47u;
+        check((dac[fb::kDacMisc1] & 0x23u) == (wram ? 0x21u : 0x20u) && dac[fb::kDacMisc2] == misc2, "%s %u: DAC MISC1 %x MISC2 %x", g_where.c_str(), depth, dac[fb::kDacMisc1], dac[fb::kDacMisc2]);
+        check(dac[fb::kDacSysRefDiv] == (wram ? 0x08u : 0x09u) && dac[fb::kDacSysVcoDiv] == (wram ? 0x41u : 0x83u), "%s %u: memory clock", g_where.c_str(), depth);
+        check(!dac[fb::kDacM0] && !dac[fb::kDacM0 + 3], "%s %u: VGA clock pairs left to the BIOS", g_where.c_str(), depth);
+        const uint32_t pf = dac[fb::kDacPixFmt] & 7;
+        check(pf == (depth == 32 ? 6u : depth == 8 ? 3u : 4u), "%s %u: pixel format %x", g_where.c_str(), depth, pf);
+        uint32_t m, n, df, got;
+        check(fb::pll_values(fb::kPllIbm526, 65000, m, n, df, got) && dac[fb::kDacM0 + 4] == (df << 6 | (m & 0x3f)) && dac[fb::kDacN0 + 4] == n, "%s %u: pixel PLL", g_where.c_str(), depth);
+        const uint32_t px = depth == 8 ? 0x5a : depth == 32 ? 0x123456 : 0x7bcd;
+        check(b.hw_fill_rect(&b, 4096, 1024, 3, 2, 5, 4, px), "%s %u: fill", g_where.c_str(), depth);
+        fb::i128_wait_idle(&b);
+        uint32_t wrong = 0;
+        for (uint32_t y = 0; y < 8; ++y)
+            for (uint32_t x = 0; x < 12; ++x) {
+                uint32_t v = 0;
+                memcpy(&v, &g_emu.vram[4096 + (y * 1024 + x) * cpp], cpp);
+                wrong += v != (x >= 3 && x < 8 && y >= 2 && y < 6 ? px : 0u);
+            }
+        check(!wrong, "%s %u: %u pixels of a fill", g_where.c_str(), depth, wrong);
+        std::fill(g_emu.vram.begin(), g_emu.vram.begin() + (1 << 20), 0);
+    }
+    check(!fb::i128_hw_set_mode(&b, 2560, 1024, 16), "%s: no pitch above 2048 pixels", g_where.c_str());
+    fb::i128::g_edid.valid = false;
+    // WRAM above 4 MB: a scanout that crosses 4 MB has a row start there
+    check(fb::i128_hw_set_mode(&b, 1280, 1024, 32) != wram, "%s: 1280x1024 at 32 bpp across 4 MB", g_where.c_str());
+    check(fb::i128_hw_set_mode(&b, 1024, 768, 32), "%s: 1024x768", g_where.c_str());
+    check(fb::i128_hw_set_scanout(&b, 0x300000, false) && fb::i128_hw_set_scanout(&b, 0x300010, false) != wram, "%s: scanout across 4 MB", g_where.c_str());
+}
+
+// Copies right in their own rows without right to left BITBLT, at every pixel size: memmove
+void test_t2r_overlap(uint32_t rounds) {
+    open_t2r(false);
+    g_where = "T2R overlapping copies";
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < rounds; ++i) {
+        const uint32_t cpp = 1u << rnd(3), pitch = 16 * (8 + rnd(100)), w = 1 + rnd(pitch / cpp - 1), h = 1 + rnd(40);
+        const uint32_t sx = rnd(pitch / cpp - w + 1), dx = std::min(sx + 1 + rnd(w + 4), pitch / cpp - w), y = rnd(20);
+        if (dx <= sx) continue;
+        const fb::Target2d t{0x10000u, pitch, cpp};
+        for (uint32_t k = 0; k < pitch * 64; ++k) g_emu.vram[t.off + k] = static_cast<uint8_t>(rnd(256));
+        std::vector<uint8_t> want(g_emu.vram.begin(), g_emu.vram.end());
+        for (uint32_t r = 0; r < h; ++r) memmove(&want[t.off + (y + r) * pitch + dx * cpp], &want[t.off + (y + r) * pitch + sx * cpp], w * cpp);
+        const bool ok = fb::copy_2d(&g_i128, t, dx, y, t, sx, y, w, h);
+        fb::i128_wait_idle(dev());
+        bad += !ok || !std::equal(want.begin(), want.end(), g_emu.vram.begin());
+    }
+    check(!bad, "%u of %u overlapping copies", bad, rounds);
+    printf("T2R overlapping copies: %lu blits\n", static_cast<unsigned long>(g_emu.blits));
+}
+
+void test_t2r(uint32_t rounds) {
+    test_pll_ibm526(), test_t2r_memory(), test_t2r_dac(), test_t2r_display(false), test_t2r_display(true), test_t2r_overlap(rounds);
+    for (const bool wram : {false, true}) {
+        open_t2r(wram);
+        test_2d(rounds);
+        printf("%-20s 2D: %lu fills, %lu blits\n", g_rig.name.c_str(), static_cast<unsigned long>(g_emu.fills), static_cast<unsigned long>(g_emu.blits));
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -215,6 +382,7 @@ int main(int argc, char** argv) {
     test_pll(), test_display(), test_notes(), test_list_end();
     open_card();
     test_upload(), test_levels(), test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds), test_max_lod();
+    if (!getenv("FIXED_SCENE")) test_t2r(rounds);
     printf("I128 TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

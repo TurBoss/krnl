@@ -1,5 +1,6 @@
 // Model of the Number Nine Revolution IV (T2R4) for the host test: display lists, the 2D BITBLT, TEX_INV and TRIAN_3D
-// commands of the drawing engine, the texture cache and what the hardware notes of mesa-remeber found
+// commands of the drawing engine, the texture cache and what the hardware notes of mesa-remeber found; the Revolution 3D (T2R)
+// with what xf86-video-i128 does on it: 2D through the registers, BUSY before the next command, no right to left BITBLT
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -40,6 +41,10 @@ struct Card {
     bool cache_stale = true; // origins or pitch changed since
     bool uv_after_w[3] = {true, true, true};
     uint64_t triangles = 0, lists = 0, words = 0, fills = 0, blits = 0, invalidates = 0;
+    // T2R: no display lists or 3D (undocumented), the IBM RGB526, WRAM or SGRAM; pipe: a command was triggered and the CPU
+    // has not seen BUSY clear since
+    bool t2r = false, wram = false, ti_dac = false, pipe = false;
+    uint32_t ti_index = 0, sgram_writes = 0;
 
     void fail(const char* f, uint32_t a = 0, uint32_t b = 0) {
         char s[200];
@@ -59,13 +64,16 @@ struct Card {
         if (uint64_t{at} + n > vram.size()) return fail("write beyond memory at %x", at);
         if (at < list_hi && at + n > list_lo && busy) fail("drawing into the list that runs at %x", at);
         for (uint32_t i = 0; i < n; ++i) vram[at + i] = static_cast<uint8_t>(v >> 8 * i);
+        if (t2r && busy)
+            for (uint32_t i = 0; i < n; ++i) after[at + i] = static_cast<uint8_t>(v >> 8 * i);
     }
 
     // --- host side ---
     uint32_t read(uint32_t off) {
         if (off >= R::kRegsSize || off & 3) return fail("read of %x", off), 0;
+        if (t2r && (off == R::kRbaseD + R::kDlCntrl || off == R::kRbaseD + R::kDlAdr)) return fail("display list register %x read on the T2R", off), 0;
         if (off == R::kRbaseD + R::kDlCntrl) return D(R::kDlCntrl) | R::kDlStop;
-        if (off == R::kRbaseD + R::kBusy) return 0;
+        if (off == R::kRbaseD + R::kBusy) return pipe ? (pipe = false, 1u) : 0u; // busy once after each trigger
         if (off == R::kRbaseD + R::kFlow) {
             if (!prv && busy) { // the CPU knows the engine is idle
                 if (memcmp(after.data(), vram.data(), vram.size())) fail("memory written while the engine ran");
@@ -75,15 +83,20 @@ struct Card {
         }
         if (off == R::kRbaseW + R::kMw0Ctrl) return reg[off / 4] | R::kMwIdle;
         if (off == R::kRbaseG + R::kDbAdr) return G(R::kDbAdr) & ~R::kDbAs;
-        if (off == R::kRbaseG + R::kDataI) return dac[(G(R::kIdxH) & 1) << 8 | (G(R::kIdxL) & 0xff)];
+        if (ti_dac && off == R::kRbaseG + R::kTiData) return ti_index == R::kTiId ? R::kTiTvp3025 : 0;
+        if (off == R::kRbaseG + R::kDataI) return ti_dac ? 0 : dac[(G(R::kIdxH) & 1) << 8 | (G(R::kIdxL) & 0xff)];
         return reg[off / 4];
     }
     void write(uint32_t off, uint32_t v) {
         if (off >= R::kRegsSize || off & 3) return fail("write of %x", off);
         if (off >= R::kRbaseD && off < R::kRbaseD + R::kEngineRegs) {
-            if (busy && off != R::kRbaseD + R::kDlCntrl) fail("engine register %x written while a list runs", off - R::kRbaseD);
+            if (t2r && pipe) fail("engine register %x written before BUSY was seen clear", off - R::kRbaseD);
+            else if (!t2r && busy && off != R::kRbaseD + R::kDlCntrl) fail("engine register %x written while a list runs", off - R::kRbaseD);
             return engine_write(off - R::kRbaseD, v, false);
         }
+        if (off == R::kRbaseI + R::kIoMirror + R::kIoSgram && (++sgram_writes, wram)) fail("SGRAM setup %x on a WRAM board", v);
+        if (t2r && off == R::kRbaseW + R::kMwcFlush) fail("memory window cache flush on the T2R");
+        if (ti_dac && off == R::kRbaseG + R::kTiIndex) ti_index = v & 0xff;
         if (off == R::kRbaseG + R::kDataI) dac[(G(R::kIdxH) & 1) << 8 | (G(R::kIdxL) & 0xff)] = v & 0xff;
         if (off == R::kRbaseG + R::kWrAdr) pal_at = (v & 0xff) * 3;
         if (off == R::kRbaseG + R::kPalDat && pal_at < 768) {
@@ -114,7 +127,16 @@ struct Card {
     }
     static bool trigger(uint32_t r) { return r == R::kXy1 || r == R::k3dTrig; }
 
-    static bool known(uint32_t r) {
+    bool known(uint32_t r) const {
+        if (t2r) { // the 2D registers of xf86-video-i128 (i128reg.h:198-360)
+            switch (r) {
+            case R::kIntp: case R::kIntm: case R::kBufCtrl: case R::kDePge: case R::kDeSorg: case R::kDeDorg: case R::kDeMsrc:
+            case R::kDeWkey: case R::kDeSptch: case R::kDeDptch: case R::kCmd: case R::kFore: case R::kBack: case R::kMask:
+            case R::kRmsk: case R::kClptl: case R::kClpbr: case R::kXy0: case R::kXy1: case R::kXy2: case R::kXy3: case R::kXy4:
+            case R::kAcntrl: return true;
+            default: return false;
+            }
+        }
         switch (r) {
         case R::kIntp: case R::kIntm: case R::kBufCtrl: case R::kDeSorg: case R::kDeDorg: case R::kDeTptch: case R::kDeZptch:
         case R::kDeSptch: case R::kDeDptch: case R::kCmd: case R::kFore: case R::kBack: case R::kMask: case R::kClptl:
@@ -132,6 +154,10 @@ struct Card {
             const uint32_t k = (r - R::vertex_reg(0, 0)) / 4 % 8, vtx = (r - R::vertex_reg(0, 0)) / 32;
             if (k == R::kVcW && D(r) != v) uv_after_w[vtx] = false;
             if (k == R::kVcV) uv_after_w[vtx] = true;
+        }
+        if (t2r && r == R::kXy1) { // the CPU must not touch memory until it saw the engine idle
+            if (!busy) after = vram;
+            busy = pipe = true;
         }
         D(r) = v;
         if (r == R::kDlCntrl) {
@@ -165,6 +191,7 @@ struct Card {
     void command() {
         const uint32_t cmd = D(R::kCmd), opc = cmd & 15;
         prv = false;
+        if (t2r && opc != R::kOpcBitblt) return fail("command %x on the T2R", cmd);
         if (opc == R::kOpcTexInv) return invalidate();
         if (opc == R::kOpcBitblt) return bitblt();
         fail("command %x", cmd);
@@ -190,7 +217,11 @@ struct Card {
         const uint32_t w = D(R::kXy2) >> 16, h = D(R::kXy2) & 0xffff, op = cmd >> 8 & 15;
         if (D(R::kAcntrl) & R::kAcBe) fail("BITBLT with blending on, ACNTRL %x", D(R::kAcntrl));
         if (style & ~1u || cmd & 0x7f000000u || D(R::kXy3) & ~3u) fail("BITBLT command %x XY3 %x", cmd, D(R::kXy3));
-        if (D(R::kBufCtrl) & ~(3u << R::kDsizeShift)) fail("BUF_CTRL %x", D(R::kBufCtrl));
+        const uint32_t mode = t2r ? (wram ? R::kBcBlkEna : R::kBcMdmPln) : 0u;
+        if ((D(R::kBufCtrl) & ~(3u << R::kDsizeShift)) != mode) fail("BUF_CTRL %x", D(R::kBufCtrl));
+        if (t2r && (D(R::kDePge) || D(R::kDeMsrc) || D(R::kDeWkey) || D(R::kRmsk) || D(R::kXy4))) fail("T2R BITBLT with DE_PGE, DE_MSRC, DE_WKEY, RMSK or XY4 set");
+        if (t2r && (dir & 2)) fail("right to left BITBLT on the T2R, XY3 %x", dir);
+        if (t2r && (D(R::kBufCtrl) >> R::kDsizeShift & 3) == 3) fail("pixel size 3 (BC_PSIZ_NOB of i128reg.h:240) on the T2R");
         const bool solid = style & 1;
         if (solid && dir) fail("solid fill with direction %u", dir);
         int dx = static_cast<int>(D(R::kXy1) >> 16), dy = static_cast<int>(D(R::kXy1) & 0xffff);
