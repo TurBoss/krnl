@@ -43,6 +43,7 @@ and i915 reference sources. Rebuild a Mesa library by removing its directory.
 | `init_gpu_plan` | init-gpu-plan | init: card 0 (never an add-on such as a Voodoo) and the gpu-srv instances of the other devices |
 | `fch_pm` | fch-pm | SMBus: the SB800/FCH PM registers a driver may read and write through the kernel (`kDevMapSmbusPm`), against Linux i2c-piix4 |
 | `agp_gart` | agp-gart | AGP GART chipset entries of the kernel (`kDevMapAgpGart`) against register models with the accesses of Linux 7.3 drivers/char/agp, each family failing with every other entry's ops; negotiation, table scratch and directory rules, x86 cache write-back choice |
+| `ofw_fdt` | ofw-fdt | Open Firmware and Sun PROM v2 flattener (`hal/common/ofw_fdt.h`) against synthetic trees: long properties, deep trees, long paths, many properties and names complete; a buffer too small fails as a whole, every one that fits gives the same blob |
 | `eu_test` | eu-test | intel-xe EU encoder and SWSB against Mesa 21.3.9 |
 | `eu_isa` | eu-isa | EU instruction layer against Mesa's gen/elk (isa, msg, elk, swsb, mtl_cg, flow, msg_old) |
 | `xe_cg_test` | xe-cg-test | Gfx12 shader compiler (cg, opt, cs; also words_test, fp64_cost) |

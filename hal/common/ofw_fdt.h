@@ -13,46 +13,75 @@
 namespace hal::ofw {
 
 // Core iterative DFS + FDT v17 serializer shared by IEEE 1275 OFW and Sun4m PROM v2/v3.
+// Everything lives in buf: the struct block grows up from the header, the string table and the node stack share the
+// top. Nothing is cut: when the tree does not fit, the result is 0 and the caller retries with a larger buffer.
 // `ops` must provide:
 //   int32_t root();
 //   int32_t peer(int32_t ph);
 //   int32_t child(int32_t ph);
-//   const char* node_name(int32_t ph, char* buf, size_t cap);
-//   bool nextprop(int32_t ph, const char* prev, char* out, size_t cap);
+//   const char* node_name(int32_t ph, char* buf, size_t cap, bool& more); // more: buf too small
+//   const char* nextprop(int32_t ph, const char* prev, char* scratch);    // kPropNameBuf bytes, nullptr at the end
 //   int32_t getproplen(int32_t ph, const char* name);
 //   int32_t getprop(int32_t ph, const char* name, void* out, uint32_t max_len);
+constexpr size_t kPropNameBuf = 32u; // nextprop buffer, IEEE 1275 6.3.2.4: names have at most 31 characters
+
 template <typename TreeOps>
 inline uint32_t flatten_tree_to_fdt(uint8_t* buf, size_t cap, TreeOps&& ops) {
     constexpr size_t kHdrSize = 40u;
     constexpr size_t kRsvSize = 16u; // 1 empty terminator entry (addr=0, size=0)
-    constexpr size_t kStrCap  = 8192u;
-    if (!buf || cap <= kHdrSize + kRsvSize + kStrCap + 64u) return 0;
+    constexpr size_t kStructOff = kHdrSize + kRsvSize;
+    if (!buf || cap < kStructOff + 16u || cap > 0xffffffffu) return 0;
 
-    uint8_t* const st_base = buf + kHdrSize + kRsvSize;
-    const size_t   st_cap  = cap - kHdrSize - kRsvSize - kStrCap;
-    uint8_t* const str_base = buf + cap - kStrCap;
-    size_t st_len = 0;
-    size_t str_len = 0;
+    // [kStructOff, kStructOff + st_len) struct | free | [str_lo, str_lo + str_len) strings | slack | [stk_lo, top) stack
+    const size_t top = cap & ~size_t{3u};
+    size_t st_len = 0, str_lo = top, str_len = 0, stk_lo = top;
     bool overflow = false;
 
+    auto move_strings = [&](size_t to) {
+        if (to < str_lo) {
+            for (size_t i = 0; i < str_len; ++i) buf[to + i] = buf[str_lo + i];
+        } else {
+            for (size_t i = str_len; i-- > 0;) buf[to + i] = buf[str_lo + i];
+        }
+        str_lo = to;
+    };
+    // n free bytes after the struct block: takes back the slack between strings and stack
+    auto struct_room = [&](size_t n) {
+        if (overflow) return false;
+        if (kStructOff + st_len + n <= str_lo) return true;
+        if (kStructOff + st_len + n > stk_lo - str_len) { overflow = true; return false; }
+        move_strings(stk_lo - str_len);
+        return true;
+    };
+    // n free bytes between strings and stack: moves the strings down, by their size at least, so moves stay rare
+    auto top_room = [&](size_t n) {
+        if (overflow) return false;
+        const size_t slack = stk_lo - str_lo - str_len;
+        if (slack >= n) return true;
+        const size_t below = str_lo - kStructOff - st_len;
+        if (slack + below < n) { overflow = true; return false; }
+        size_t shift = str_len + n;
+        if (shift > below) shift = below;
+        if (slack + shift < n) shift = n - slack;
+        move_strings(str_lo - shift);
+        return true;
+    };
     auto put_u32 = [&](uint32_t v) {
-        if (overflow || st_len + 4u > st_cap) { overflow = true; return; }
-        abi::wr_be32(st_base + st_len, v);
+        if (!struct_room(4u)) return;
+        abi::wr_be32(buf + kStructOff + st_len, v);
         st_len += 4u;
     };
-    auto put_bytes_aligned = [&](const void* src, size_t n) {
+    // n bytes already at the end of the struct block, padded to 4
+    auto commit_bytes = [&](size_t n) {
         const size_t aligned = (n + 3u) & ~size_t{3u};
-        if (overflow || st_len + aligned > st_cap) { overflow = true; return; }
-        const auto* p = static_cast<const uint8_t*>(src);
-        for (size_t i = 0; i < n; ++i) st_base[st_len + i] = p[i];
-        for (size_t i = n; i < aligned; ++i) st_base[st_len + i] = 0;
+        for (size_t i = n; i < aligned; ++i) buf[kStructOff + st_len + i] = 0;
         st_len += aligned;
     };
     auto intern_str = [&](const char* s) -> uint32_t {
         size_t slen = 0;
         while (s[slen] != '\0') ++slen;
         for (size_t off = 0; off < str_len; ) {
-            const char* cur = reinterpret_cast<const char*>(str_base + off);
+            const char* cur = reinterpret_cast<const char*>(buf + str_lo + off);
             size_t clen = 0;
             while (off + clen < str_len && cur[clen] != '\0') ++clen;
             if (clen == slen) {
@@ -64,102 +93,117 @@ inline uint32_t flatten_tree_to_fdt(uint8_t* buf, size_t cap, TreeOps&& ops) {
             }
             off += clen + 1u;
         }
-        if (str_len + slen + 1u > kStrCap) { overflow = true; return 0; }
+        if (!top_room(slen + 1u)) return 0;
         const uint32_t off = static_cast<uint32_t>(str_len);
-        for (size_t i = 0; i <= slen; ++i) str_base[str_len + i] = static_cast<uint8_t>(s[i]);
+        for (size_t i = 0; i <= slen; ++i) buf[str_lo + str_len + i] = static_cast<uint8_t>(s[i]);
         str_len += slen + 1u;
         return off;
     };
+    auto push = [&](int32_t ph) {
+        if (!top_room(4u)) return false;
+        stk_lo -= 4u;
+        const auto v = static_cast<uint32_t>(ph);
+        for (size_t i = 0; i < 4u; ++i) buf[stk_lo + i] = static_cast<uint8_t>(v >> (8u * i));
+        return true;
+    };
+    auto stack_top = [&]() {
+        uint32_t v = 0;
+        for (size_t i = 0; i < 4u; ++i) v |= static_cast<uint32_t>(buf[stk_lo + i]) << (8u * i);
+        return static_cast<int32_t>(v);
+    };
+    auto valid = [](int32_t ph) { return ph != 0 && ph != -1; };
+
+    // FDT_BEGIN_NODE with the unit-qualified basename ("" for the root) and all properties
+    char names[2][kPropNameBuf];
+    auto begin_node = [&](int32_t ph, bool is_root) {
+        put_u32(hal::fdt::kTokBeginNode);
+        const char* name = "";
+        for (int pass = 0; !is_root && pass < 2 && !overflow; ++pass) {
+            if (pass && !struct_room(stk_lo - str_len - kStructOff - st_len)) break;
+            bool more = false;
+            char* area = reinterpret_cast<char*>(buf + kStructOff + st_len);
+            const size_t avail = str_lo - kStructOff - st_len;
+            name = "";
+            if (avail) name = ops.node_name(ph, area, avail, more);
+            else more = true;
+            if (!more) break;
+            if (pass) overflow = true;
+        }
+        if (overflow) return;
+        if (!name) name = "";
+        size_t nlen = 0;
+        while (name[nlen] != '\0') ++nlen;
+        if (!struct_room(nlen + 1u)) return;
+        uint8_t* dst = buf + kStructOff + st_len;
+        for (size_t i = 0; i < nlen; ++i) dst[i] = static_cast<uint8_t>(name[i]);
+        dst[nlen] = 0;
+        commit_bytes(nlen + 1u);
+
+        const char* prev = "";
+        for (unsigned which = 0; !overflow; which ^= 1u) {
+            const char* prop = ops.nextprop(ph, prev, names[which]);
+            if (!prop || prop[0] == '\0') break;
+            prev = prop;
+
+            const int32_t vlen = ops.getproplen(ph, prop);
+            if (vlen < 0) continue;
+            uint32_t actual = static_cast<uint32_t>(vlen);
+            const size_t hdr = st_len;
+            if (!struct_room(12u + ((size_t{actual} + 3u) & ~size_t{3u}))) break;
+            if (actual > 0) {
+                const int32_t got = ops.getprop(ph, prop, buf + kStructOff + hdr + 12u, actual);
+                if (got < 0) continue;
+                if (static_cast<uint32_t>(got) < actual) actual = static_cast<uint32_t>(got);
+            }
+            st_len += 12u;
+            commit_bytes(actual);
+            const uint32_t nameoff = intern_str(prop);
+            if (overflow) break;
+            abi::wr_be32(buf + kStructOff + hdr, hal::fdt::kTokProp);
+            abi::wr_be32(buf + kStructOff + hdr + 4u, actual);
+            abi::wr_be32(buf + kStructOff + hdr + 8u, nameoff);
+        }
+    };
 
     const int32_t root = ops.root();
-    if (root == 0 || root == -1) return 0;
+    if (!valid(root)) return 0;
 
-    // Iterative pre-order DFS over the firmware device tree.
-    struct Frame {
-        int32_t ph;
-        int32_t next_child;
-        bool    entered;
-    };
-    Frame stack[hal::fdt::kMaxDepth];
-    size_t sp = 0;
-    stack[sp++] = Frame{root, 0, false};
-
-    char path_buf[256];
-    char prop_name[64];
-    char prev_name[64];
-    uint8_t prop_val[1024];
-
-    while (sp > 0 && !overflow) {
-        Frame& cur = stack[sp - 1u];
-        if (!cur.entered) {
-            cur.entered = true;
-
-            // Emit FDT_BEGIN_NODE with unit-qualified basename ("" for root).
-            const char* node_name = (sp > 1u) ? ops.node_name(cur.ph, path_buf, sizeof(path_buf)) : "";
-            if (!node_name) node_name = "";
-            size_t nlen = 0;
-            while (node_name[nlen] != '\0') ++nlen;
-            put_u32(hal::fdt::kTokBeginNode);
-            put_bytes_aligned(node_name, nlen + 1u);
-
-            // Emit all properties of this node.
-            prev_name[0] = '\0';
-            for (uint32_t pguard = 0; pguard < 128u && !overflow; ++pguard) {
-                prop_name[0] = '\0';
-                if (!ops.nextprop(cur.ph, prev_name, prop_name, sizeof(prop_name)) || prop_name[0] == '\0') break;
-                size_t k = 0;
-                while (k + 1u < sizeof(prev_name) && prop_name[k] != '\0') {
-                    prev_name[k] = prop_name[k];
-                    ++k;
-                }
-                prev_name[k] = '\0';
-
-                const int32_t vlen = ops.getproplen(cur.ph, prop_name);
-                if (vlen < 0) continue;
-                uint32_t actual = static_cast<uint32_t>(vlen);
-                if (actual > sizeof(prop_val)) actual = sizeof(prop_val);
-                if (actual > 0) {
-                    const int32_t got = ops.getprop(cur.ph, prop_name, prop_val, actual);
-                    if (got < 0) continue;
-                    if (static_cast<uint32_t>(got) < actual) actual = static_cast<uint32_t>(got);
-                }
-                const uint32_t nameoff = intern_str(prop_name);
-                if (overflow) break;
-                put_u32(hal::fdt::kTokProp);
-                put_u32(actual);
-                put_u32(nameoff);
-                if (actual > 0) put_bytes_aligned(prop_val, actual);
-            }
-
-            cur.next_child = ops.child(cur.ph);
+    // Pre-order DFS with a stack of phandles: descend into the first child, else close the node and go to its peer.
+    push(root);
+    begin_node(root, true);
+    bool descend = true;
+    while (stk_lo < top && !overflow) {
+        const int32_t ph = stack_top();
+        const int32_t ch = descend ? ops.child(ph) : 0;
+        if (valid(ch)) {
+            if (!push(ch)) break;
+            begin_node(ch, false);
+            continue;
         }
-
-        if (cur.next_child != 0 && cur.next_child != -1 && sp < hal::fdt::kMaxDepth) {
-            const int32_t ch = cur.next_child;
-            cur.next_child = ops.peer(ch);
-            stack[sp++] = Frame{ch, 0, false};
-        } else {
-            put_u32(hal::fdt::kTokEndNode);
-            --sp;
-        }
+        put_u32(hal::fdt::kTokEndNode);
+        stk_lo += 4u;
+        if (stk_lo == top) break;
+        const int32_t pe = ops.peer(ph);
+        descend = valid(pe);
+        if (descend && push(pe)) begin_node(pe, false);
     }
 
     put_u32(hal::fdt::kTokEnd);
     if (overflow) return 0;
 
-    // Compact strings immediately after the struct block and write the FDT v17 header.
+    // Strings right after the struct block, then the FDT v17 header.
     const uint32_t off_rsv    = static_cast<uint32_t>(kHdrSize);
-    const uint32_t off_struct = static_cast<uint32_t>(kHdrSize + kRsvSize);
+    const uint32_t off_struct = static_cast<uint32_t>(kStructOff);
     const uint32_t off_str    = off_struct + static_cast<uint32_t>(st_len);
-    const uint32_t total      = (off_str + static_cast<uint32_t>(str_len) + 7u) & ~7u;
+    const size_t   total      = (off_str + str_len + 7u) & ~size_t{7u};
     if (total > cap) return 0;
 
-    for (size_t i = 0; i < str_len; ++i) buf[off_str + i] = str_base[i];
+    move_strings(off_str);
     for (size_t i = off_str + str_len; i < total; ++i) buf[i] = 0;
 
     for (size_t i = 0; i < kRsvSize; ++i) buf[off_rsv + i] = 0;
     abi::wr_be32(buf + 0,  hal::fdt::kMagic);
-    abi::wr_be32(buf + 4,  total);
+    abi::wr_be32(buf + 4,  static_cast<uint32_t>(total));
     abi::wr_be32(buf + 8,  off_struct);
     abi::wr_be32(buf + 12, off_str);
     abi::wr_be32(buf + 16, off_rsv);
@@ -168,7 +212,7 @@ inline uint32_t flatten_tree_to_fdt(uint8_t* buf, size_t cap, TreeOps&& ops) {
     abi::wr_be32(buf + 28, 0u);  // boot_cpuid_phys
     abi::wr_be32(buf + 32, static_cast<uint32_t>(str_len));
     abi::wr_be32(buf + 36, static_cast<uint32_t>(st_len));
-    return total;
+    return static_cast<uint32_t>(total);
 }
 
 // Walks an IEEE 1275 Open Firmware device tree using `call(Cell* args)` and
@@ -197,7 +241,7 @@ inline uint32_t flatten_to_fdt(uint8_t* buf, size_t cap, CallFn&& call) {
             call(a);
             return static_cast<int32_t>(a[4]);
         }
-        const char* node_name(int32_t ph, char* out, size_t max_len) {
+        const char* node_name(int32_t ph, char* out, size_t max_len, bool& more) {
             out[0] = '\0';
             Cell a[7] = {
                 to_cell("package-to-path"), 3, 1,
@@ -207,9 +251,12 @@ inline uint32_t flatten_to_fdt(uint8_t* buf, size_t cap, CallFn&& call) {
             call(a);
             const int32_t plen = static_cast<int32_t>(a[6]);
             if (plen <= 0) return "";
-            const size_t n = (static_cast<size_t>(plen) < max_len) ? static_cast<size_t>(plen) : (max_len - 1u);
-            out[n] = '\0';
-            size_t end = n;
+            if (static_cast<size_t>(plen) >= max_len) {
+                more = true;
+                return "";
+            }
+            size_t end = static_cast<size_t>(plen);
+            out[end] = '\0';
             while (end > 0 && out[end - 1u] == '\0') --end;
             while (end > 1u && out[end - 1u] == '/') --end;
             out[end] = '\0';
@@ -217,14 +264,15 @@ inline uint32_t flatten_to_fdt(uint8_t* buf, size_t cap, CallFn&& call) {
             while (slash > 0 && out[slash - 1u] != '/') --slash;
             return out + slash;
         }
-        bool nextprop(int32_t ph, const char* prev, char* out, size_t) {
+        const char* nextprop(int32_t ph, const char* prev, char* out) {
+            out[0] = '\0';
             Cell a[7] = {
                 to_cell("nextprop"), 3, 1,
                 static_cast<Cell>(static_cast<uint32_t>(ph)),
                 to_cell(prev), to_cell(out), static_cast<Cell>(-1),
             };
             call(a);
-            return static_cast<int32_t>(a[6]) > 0;
+            return static_cast<int32_t>(a[6]) > 0 ? out : nullptr;
         }
         int32_t getproplen(int32_t ph, const char* name) {
             Cell a[6] = {
@@ -269,29 +317,25 @@ inline uint32_t flatten_prom_v2_to_fdt(uint8_t* buf, size_t cap, const SunPromNo
         int32_t root() { return nops->no_nextnode(0); }
         int32_t peer(int32_t ph) { return nops->no_nextnode(ph); }
         int32_t child(int32_t ph) { return nops->no_child(ph); }
-        const char* node_name(int32_t ph, char* out, size_t max_len) {
+        const char* node_name(int32_t ph, char* out, size_t max_len, bool& more) {
             const int32_t len = nops->no_proplen(ph, "name");
-            if (len <= 0 || static_cast<size_t>(len) >= max_len) return "";
+            if (len <= 0) return "";
+            if (static_cast<size_t>(len) >= max_len) {
+                more = true;
+                return "";
+            }
             if (nops->no_getprop(ph, "name", out) < 0) return "";
             out[len] = '\0';
             return out;
         }
-        bool nextprop(int32_t ph, const char* prev, char* out, size_t max_len) {
-            const char* nxt = nops->no_nextprop(ph, prev);
-            if (!nxt || nxt[0] == '\0') return false;
-            size_t i = 0;
-            while (i + 1u < max_len && nxt[i] != '\0') {
-                out[i] = nxt[i];
-                ++i;
-            }
-            out[i] = '\0';
-            return true;
+        const char* nextprop(int32_t ph, const char* prev, char*) {
+            return nops->no_nextprop(ph, prev);
         }
         int32_t getproplen(int32_t ph, const char* name) {
             return nops->no_proplen(ph, name);
         }
         int32_t getprop(int32_t ph, const char* name, void* out, uint32_t max_len) {
-            // no_getprop has no length parameter; skip properties larger than our buffer.
+            // no_getprop has no length parameter: the flattener asks with the full getproplen size
             const int32_t len = nops->no_proplen(ph, name);
             if (len < 0 || static_cast<uint32_t>(len) > max_len) return -1;
             return nops->no_getprop(ph, name, static_cast<char*>(out));
