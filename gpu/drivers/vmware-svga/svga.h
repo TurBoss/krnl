@@ -14,6 +14,8 @@
 namespace fb::svga {
 
 constexpr uint32_t kTimeoutUs = 2000000;
+inline uint32_t lo(uint64_t v) { return static_cast<uint32_t>(v); }
+inline uint32_t hi(uint64_t v) { return static_cast<uint32_t>(v >> 32); }
 
 // A screen depth of FbDev and how the device shows it: bits per pixel, SVGA_REG_DEPTH and the colour masks
 struct DepthMode {
@@ -40,24 +42,36 @@ struct GbSurface {
     Mob mob;
 };
 
+// A command buffer: the header, then the commands, in one contiguous range
+struct CmdBuf {
+    enum State : uint8_t { kFree, kQueued, kSent, kDone }; // kQueued: waits for a full queue, kDone: retired out of order
+    DevMem mem;
+    uint64_t seq = 0;             // its fence
+    uint32_t bytes = 0, start = 0; // commands; the first one the device runs, past a refused command
+    uint32_t flags = 0, cid = 0;
+    State state = kFree;
+};
+
+struct SvgaDev;
+
 // SVGA3D state: command buffers, object tables and one DX context
 struct Gb {
     bool dx = false, ready = false; // the device offers a DX context; it is set up
-    uint32_t cap2 = 0, cb_max = 0, cb_status = 0, cb_error = 0;
+    bool cb = false, lost = false;  // command buffers carry all commands; the device stopped taking them
+    uint32_t cap2 = 0, cb_max = 0;
     uint64_t cb_id = 0;
     gpu::Vec<uint32_t> devcaps;
-    DevMem cb;              // header, then the commands
-    gpu::Vec<uint32_t> cmd; // commands being built
+    static constexpr uint32_t kRingSlots = 8; // below SVGA_CB_MAX_QUEUED_PER_CONTEXT (S:257)
+    CmdBuf ring[kRingSlots]; // filled at open, in flight from tail on
+    CmdBuf dc;             // the device queue
+    uint32_t open = 0, tail = 0;
+    uint64_t seq_last = 0, seq_done = 0;
+    uint32_t errors = 0, error_cmd = 0, queue_full = 0; // refused commands, the last one's id; full queues met
     Mob otable[kOtCount];
     uint32_t ot_entries[kOtCount] = {};
     IdPool mobs, surfaces, dx_contexts, rt_views;
     uint32_t cid = kInvalidId;
     Mob ctx_mob, cotable[kCoCount];
-
-    template <class... W> void put(uint32_t id, W... body) {
-        cmd.push(id), cmd.push(static_cast<uint32_t>(sizeof...(body) * 4u));
-        (cmd.push(static_cast<uint32_t>(body)), ...);
-    }
 };
 
 struct SvgaDev {
@@ -104,10 +118,27 @@ bool fifo_commit(SvgaDev& d);
 void fifo_ping(SvgaDev& d, uint32_t reason);
 bool sync_idle(SvgaDev& d);
 
+bool cb_init(SvgaDev& d);
+void cb_fini(SvgaDev& d);
+// Room for a command of `words` in the open buffer, of the DX context or not; valid until the next call
+uint32_t* cmd_space(SvgaDev& d, bool dx, uint32_t words);
+bool cb_flush(SvgaDev& d);
+bool cb_passed(SvgaDev& d, uint64_t seq);
+bool cb_wait(SvgaDev& d, uint64_t seq);
+bool cb_idle(SvgaDev& d);
+uint64_t cb_fence(SvgaDev& d);
+template <class... W> bool put3d(SvgaDev& d, bool dx, uint32_t id, W... body) {
+    uint32_t* w = cmd_space(d, dx, 2u + sizeof...(body));
+    if (!w) return false;
+    uint32_t i = 2;
+    w[0] = abi::cpu_to_le32(id), w[1] = abi::cpu_to_le32(static_cast<uint32_t>(sizeof...(body) * 4u));
+    ((w[i++] = abi::cpu_to_le32(static_cast<uint32_t>(body))), ...);
+    return true;
+}
+
 bool gb_probe(SvgaDev& d);
 bool gb_init(SvgaDev& d);
 void gb_fini(SvgaDev& d);
-bool gb_submit(SvgaDev& d, bool in_context);
 bool mob_create(SvgaDev& d, uint32_t bytes, Mob& m);
 void mob_destroy(SvgaDev& d, Mob& m);
 bool surface_create(SvgaDev& d, uint32_t fmt, uint32_t w, uint32_t h, uint32_t flags, GbSurface& s);

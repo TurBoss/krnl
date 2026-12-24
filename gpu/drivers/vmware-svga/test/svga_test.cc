@@ -13,6 +13,7 @@
 
 #include "drivers/vmware-svga/driver.cc"
 #include "drivers/vmware-svga/gb.cc"
+#include "drivers/vmware-svga/cmdbuf.cc"
 #include "drivers/vmware-svga/test/emu.h"
 #include "drivers/vmware-svga/test/emu3d.h"
 
@@ -147,6 +148,7 @@ fb::FbDev* open(const Config& c) {
     if (c.caps & (1u << 27)) { // SVGA_CAP_GBOBJECTS: the SVGA3D model answers its registers
         g_dev.ext_read = [](uint32_t r, uint32_t& v) { return g_gb.reg_read(r, v); };
         g_dev.ext_write = [](uint32_t r, uint32_t v) { return g_gb.reg_write(r, v); };
+        g_gb.legacy = [](const uint32_t* w, uint32_t n) { return g_dev.command(w, n); };
     }
     abi::PciDevInfo p{};
     p.vendor = 0x15ad, p.device = 0x0405;
@@ -323,7 +325,7 @@ void test_3d(uint32_t seed) {
     std::mt19937 rng(seed);
     g_where = "dx";
     svgaemu::Gb3dConfig gc;
-    gc.queue_full_every = 7;
+    gc.queue_depth = 3;
     g_gb.init(gc);
     g_gb.error = [](const std::string& s) { check(false, "%s", s.c_str()); };
     fb::FbDev* b = open(dx_config());
@@ -351,14 +353,14 @@ void test_3d(uint32_t seed) {
         std::vector<uint8_t> want(bytes);
         for (uint8_t& v : want) v = static_cast<uint8_t>(rng());
         memcpy(s.mob.data.cpu, want.data(), bytes);
-        check(S::surface_update(d, s, 0, 0, s.w, s.h), "update");
+        check(S::surface_update(d, s, 0, 0, s.w, s.h) && S::cb_idle(d), "update");
         memset(s.mob.data.cpu, 0, bytes);
         check(S::surface_readback(d, s) && image_is(s, want), "round trip of %ux%u", s.w, s.h);
         const uint32_t bx = rng() % s.w, by = rng() % s.h, bw = 1 + rng() % (s.w - bx), bh = 1 + rng() % (s.h - by);
         for (uint32_t y = by; y < by + bh; ++y)
             for (uint32_t x = bx * s.cpp; x < (bx + bw) * s.cpp; ++x)
                 s.mob.data.cpu[size_t{y} * s.w * s.cpp + x] = want[size_t{y} * s.w * s.cpp + x] = static_cast<uint8_t>(rng());
-        check(S::surface_update(d, s, bx, by, bw, bh), "update of a box");
+        check(S::surface_update(d, s, bx, by, bw, bh) && S::cb_idle(d), "update of a box");
         memset(s.mob.data.cpu, 0, bytes);
         check(S::surface_readback(d, s) && image_is(s, want), "box %u,%u %ux%u of %ux%u", bx, by, bw, bh, s.w, s.h);
     }
@@ -374,6 +376,7 @@ void test_3d(uint32_t seed) {
         check(v != S::kInvalidId, "view %u", i);
         views.push_back(v), of.push_back(k);
     }
+    check(S::cb_idle(d), "views sent");
     auto& rt = g_gb.contexts.begin()->second.rt;
     uint32_t bad = 0;
     for (size_t i = 0; i < views.size(); ++i) bad += !rt.count(views[i]) || rt[views[i]].sid != surf[of[i]].sid;
@@ -390,23 +393,54 @@ void test_3d(uint32_t seed) {
         check(wrong == 0, "%u pixels wrong after the clear of format %u", wrong, s.fmt);
     }
 
-    // A command the device refuses: the buffer reports it, the driver says so
+    // Fences: a token passes once the device has run its buffer, buffers stay in flight meanwhile
+    const uint64_t t0 = b->hw_fence(b);
+    for (uint32_t i = 0; i < 6; ++i) {
+        const float c[4] = {0.25f * static_cast<float>(i % 4), 0, 0, 1};
+        S::rt_view_clear(d, views[i], c);
+        S::cb_flush(d);
+    }
+    const uint64_t t1 = b->hw_fence(b);
+    check(t1 > t0 && !b->hw_fence_passed(b, t1), "fence %llu passed before the device ran it", static_cast<unsigned long long>(t1));
+    b->hw_wait_idle(b);
+    check(b->hw_fence_passed(b, t0) && b->hw_fence_passed(b, t1) && g_gb.max_queued > 1 && g_gb.queue_full > 0,
+          "fences after idle; %u buffers queued at most, %u full", g_gb.max_queued, g_gb.queue_full);
+
+    // A command the device refuses: it is skipped, the rest of its buffer and the buffers queued after it run
     uint32_t refused = 0;
     g_gb.error = [&](const std::string&) { ++refused; };
-    const float c0[4] = {};
-    check(!S::rt_view_clear(d, 4000, c0) && d.gb.cb_status == svgaemu::Gb3d::kCommandError && refused == 1, "refused clear");
+    float cc[3][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}};
+    S::rt_view_clear(d, views[0], cc[0]);
+    S::rt_view_clear(d, 4000, cc[0]);
+    S::rt_view_clear(d, views[1], cc[1]);
+    S::cb_flush(d);
+    S::rt_view_clear(d, views[2], cc[2]);
+    S::cb_flush(d);
+    const uint32_t pre = g_gb.preempted;
+    check(S::cb_idle(d) && refused == 1 && d.gb.errors == 1 && d.gb.error_cmd == S::kCmdDxClearRenderTargetView &&
+              g_gb.preempted > pre, "refused clear: %u refused, %u errors, cmd %u, %u preempted", refused, d.gb.errors,
+          d.gb.error_cmd, g_gb.preempted - pre);
     g_gb.error = [](const std::string& s) { check(false, "%s", s.c_str()); };
+    for (uint32_t k = 0; k < 3; ++k) {
+        const S::GbSurface& s = surf[of[k]];
+        uint8_t px[4];
+        svgaemu::Gb3d::encode(s.fmt, cc[k], px);
+        check(S::surface_readback(d, s) && memcmp(s.mob.data.cpu, px, s.cpp) == 0, "clear %u around the refused one", k);
+    }
 
     for (uint32_t v : views) S::rt_view_destroy(d, v);
     for (S::GbSurface& s : surf) S::surface_destroy(d, s);
+    S::cb_idle(d);
     check(rt.empty() && g_gb.surfaces.empty() && g_gb.live_mobs() == 2, "%zu views, %zu surfaces, %zu MOBs left", rt.size(),
           g_gb.surfaces.size(), g_gb.live_mobs());
     S::gb_fini(d);
+    S::cb_fini(d);
     bool tables = false;
     for (auto& t : g_gb.ot) tables |= t.depth != svgaemu::Gb3d::kInvalid;
     check(!tables && g_gb.contexts.empty() && !g_gb.running[0] && fb::svga::g_mem.empty(), "teardown: %zu allocations left",
           fb::svga::g_mem.size());
-    check(g_gb.queue_full > 0 && g_gb.cmd_errors == 1, "%u full queues, %u refused", g_gb.queue_full, g_gb.cmd_errors);
+    check(g_gb.queue_full > 0 && g_gb.cmd_errors == 1 && g_gb.legacy_cmds > 0, "%u full queues, %u refused, %u FIFO commands",
+          g_gb.queue_full, g_gb.cmd_errors, g_gb.legacy_cmds);
     printf("%-12s %u buffers, %u commands, %u updates, %u readbacks, %u clears, %u tables set, %u full\n", "dx", g_gb.buffers,
            g_gb.commands, g_gb.updates, g_gb.readbacks, g_gb.clears, g_gb.cotables, g_gb.queue_full);
 
@@ -415,7 +449,8 @@ void test_3d(uint32_t seed) {
     g_gb.init(gc);
     g_gb.devcaps[95] = 0;
     b = open(dx_config());
-    check(b && !S::dev(b).gb.dx && !S::gb_init(S::dev(b)) && S::g_mem.empty(), "no DX context offered");
+    check(b && !S::dev(b).gb.dx && !S::gb_init(S::dev(b)) && S::dev(b).gb.cb && g_gb.contexts.empty() &&
+              g_gb.ot[0].depth == svgaemu::Gb3d::kInvalid, "no DX context offered");
 }
 
 } // namespace

@@ -204,34 +204,44 @@ struct Device {
             return fail("FIFO pointers out of range", uint64_t{fifo[2]} << 32 | fifo[3]);
         uint32_t done = 0;
         while (avail() && (!cfg.cmds_per_run || done < cfg.cmds_per_run)) {
-            const uint32_t n = avail(), cmd = peek(0);
-            uint32_t len = 0;
-            switch (cmd) {
-            case 1: len = 5; break;
-            case 2: len = 6; break;
-            case 3: len = 7; break;
-            case 19: {
-                if (n < 8) break;
-                const uint32_t w = peek(4), h = peek(5), xd = peek(7);
-                len = 8 + (w + 31) / 32 * h + (w * xd + 31) / 32 * h;
-                break;
-            }
-            case 22:
-                if (n < 6) break;
-                len = 6 + peek(4) * peek(5);
-                break;
-            case 30: len = 2; break;
-            default: fail("unknown command", cmd); fifo[3] = fifo[2]; return;
-            }
+            const uint32_t n = avail();
+            std::vector<uint32_t> w(std::min(n, 8u));
+            for (uint32_t i = 0; i < w.size(); ++i) w[i] = peek(i);
+            const uint32_t len = length(w.data(), static_cast<uint32_t>(w.size()));
+            if (len == ~0u) { fifo[3] = fifo[2]; return; }
             if (!len || n < len) break; // the rest is not published yet
-            exec(cmd);
+            w.resize(len);
+            for (uint32_t i = 0; i < len; ++i) w[i] = peek(i);
+            exec(w.data());
             consume(len);
             ++done;
         }
         busy = avail() != 0;
     }
 
-    void exec(uint32_t cmd) {
+    // Words of the command at w, of which n are there: 0 while incomplete, ~0u for an unknown one
+    uint32_t length(const uint32_t* w, uint32_t n) {
+        switch (w[0]) {
+        case 1: return 5;
+        case 2: return 6;
+        case 3: return 7;
+        case 19: return n < 8 ? 0 : 8 + (w[4] + 31) / 32 * w[5] + (w[4] * w[7] + 31) / 32 * w[5];
+        case 22: return n < 6 ? 0 : 6 + w[4] * w[5];
+        case 30: return 2;
+        default: fail("unknown command", w[0]); return ~0u;
+        }
+    }
+    // A FIFO command inside a command buffer: its words, 0 if refused
+    uint32_t command(const uint32_t* w, uint32_t n) {
+        const uint32_t len = length(w, n);
+        if (!len || len == ~0u || len > n) return 0;
+        exec(w);
+        return len;
+    }
+
+    void exec(const uint32_t* w) {
+        auto peek = [w](uint32_t i) { return w[i]; };
+        const uint32_t cmd = w[0];
         const uint32_t bytes = bpp / 8;
         switch (cmd) {
         case 1: { // SVGA_CMD_UPDATE

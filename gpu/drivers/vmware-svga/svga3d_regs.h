@@ -35,7 +35,8 @@ constexpr uint32_t kDevCap3d = 0, kDevCapMaxRenderTargets = 8, kDevCapMaxTexture
 constexpr uint32_t kDxFmtSupported = 1u << 0, kDxFmtSample = 1u << 1, kDxFmtColorTarget = 1u << 2,
                    kDxFmtDepthTarget = 1u << 3; // V:356-359
 
-// C:43-304 command ids; every SVGA3D command is {id, size in bytes} and its body
+// C:43-304 command ids; every SVGA3D command from 1000 on is {id, size in bytes} and its body
+constexpr uint32_t kCmd3dBase = 1000;
 enum Cmd3d : uint32_t {
     kCmdSetOtableBase64 = 1115, kCmdReadbackOtable = 1092, kCmdDefineGbMob64 = 1135, kCmdDestroyGbMob = 1094,
     kCmdDefineGbSurfaceV2 = 1134, kCmdDestroyGbSurface = 1098, kCmdBindGbSurface = 1099, kCmdUpdateGbImage = 1101,

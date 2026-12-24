@@ -24,7 +24,7 @@ namespace svgaemu {
 struct Gb3dConfig {
     uint32_t cap2 = 0x20;               // S:434 OTABLE_PTDEPTH_2
     uint32_t max_surfaces = 4096, max_contexts = 64, max_tex = 8192;
-    uint32_t queue_full_every = 0;      // every n-th submission to context 0 comes back QUEUE_FULL, unread
+    uint32_t queue_depth = 32;          // buffers context 0 holds; one more comes back QUEUE_FULL at once (S:257)
     bool lazy = true;                   // buffers are read when the guest yields, not when it submits
 };
 
@@ -36,9 +36,11 @@ struct Gb3d {
     Gb3dConfig cfg;
     std::function<void(const std::string&)> error = [](const std::string&) {};
     std::vector<uint32_t> devcaps;
-    uint32_t devcap_index = 0, command_high = 0, submissions = 0;
-    bool running[2] = {};
-    std::vector<uint64_t> pending; // header address | queue
+    uint32_t devcap_index = 0, command_high = 0;
+    bool running[2] = {}, halted[2] = {}; // started; stopped by a refused command until preempted and started again
+    struct Pending { uint64_t pa; uint32_t queue; uint64_t id, sum; };
+    std::vector<Pending> pending;
+    std::function<uint32_t(const uint32_t*, uint32_t)> legacy; // FIFO commands in a buffer: words taken, 0 refused
 
     struct Table { uint64_t root = 0; uint32_t bytes = 0, depth = kInvalid; };
     Table ot[6];
@@ -48,7 +50,8 @@ struct Gb3d {
     struct Context { uint32_t mob = kInvalid, cot_mob[12], cot_bytes[12] = {}; std::map<uint32_t, View> rt; };
     std::map<uint32_t, Context> contexts;
     uint32_t buffers = 0, commands = 0, clears = 0, updates = 0, readbacks = 0, cotables = 0, queue_full = 0,
-             cmd_errors = 0, depth_seen[3] = {};
+             cmd_errors = 0, preempted = 0, legacy_cmds = 0, max_queued = 0, depth_seen[3] = {};
+    uint32_t fail_id = 0; // a command id the device refuses, for the recovery test
 
     void init(const Gb3dConfig& c) {
         *this = Gb3d{};
@@ -79,9 +82,32 @@ struct Gb3d {
         if (r == 52) return devcap_index = v, true;
         if (r == 49) return command_high = v, true;
         if (r != 48) return false;
-        pending.push_back(uint64_t{command_high} << 32 | v);
+        submit(uint64_t{command_high} << 32 | (v & ~0x3fu), v & 0x3f);
         if (!cfg.lazy) poll();
         return true;
+    }
+
+    // The header must stay as it was until the status is written: the id and a sum of the commands are compared then
+    uint64_t sum_of(const uint8_t* h) {
+        const uint8_t* c = phys(rd64(h + 24)) + rd32(h + 32);
+        uint64_t x = 1469598103934665603ull;
+        for (uint32_t i = 0, n = rd32(h + 20) & ~3u; i < n && n <= (512u << 10); ++i) x = (x ^ c[i]) * 1099511628211ull;
+        return x;
+    }
+    void submit(uint64_t pa, uint32_t queue) {
+        uint8_t* h = phys(pa);
+        if (pa & 0x3f) fail("header not 64-byte aligned", pa);
+        if (rd32(h) != kNone) fail("status not cleared before submission", rd32(h));
+        if (queue != 0x3f) {
+            uint32_t queued = 0;
+            for (const Pending& p : pending) queued += p.queue == queue;
+            if (queued >= cfg.queue_depth) { // S:257, vmwgfx_cmdbuf.c:317: written before the register write returns
+                ++queue_full;
+                return __atomic_store_n(reinterpret_cast<uint32_t*>(h), uint32_t{kQueueFull}, __ATOMIC_RELEASE);
+            }
+            max_queued = std::max(max_queued, queued + 1);
+        }
+        pending.push_back({pa, queue, rd64(h + 8), sum_of(h)});
     }
 
     // T:1512-1520: PT64_0 one page, PT64_1 a table of 512 page numbers, PT64_2 a directory of tables
@@ -177,10 +203,16 @@ struct Gb3d {
         }
     }
 
+    // Device queue buffers run at once; those of a context in order, none of a halted one
     void poll() {
-        std::vector<uint64_t> todo;
-        todo.swap(pending);
-        for (uint64_t a : todo) buffer(a & ~uint64_t{0x3f}, static_cast<uint32_t>(a & 0x3f));
+        for (size_t i = 0; i < pending.size();) {
+            const Pending p = pending[i];
+            if (p.queue != 0x3f && p.queue < 2 && halted[p.queue]) { ++i; continue; }
+            pending.erase(pending.begin() + static_cast<long>(i));
+            if (rd64(phys(p.pa) + 8) != p.id || sum_of(phys(p.pa)) != p.sum) fail("buffer changed while queued", p.id);
+            buffer(p.pa, p.queue);
+            i = 0;
+        }
     }
 
     // S:296-327: the header, 64-byte aligned, names `length` bytes at ptr.pa; status is written last
@@ -194,12 +226,10 @@ struct Gb3d {
         for (int i = 10; i < 16; ++i)
             if (rd32(h + i * 4)) return fail("mustBeZero"), status(kHeaderError);
         const uint32_t flags = rd32(h + 16), length = rd32(h + 20), dx_cid = rd32(h + 36);
-        if (rd32(h) != kNone) fail("status not cleared before submission", rd32(h));
         if (length & 3 || length > (512u << 10)) return fail("length", length), status(kHeaderError);
         const uint8_t* c = phys(rd64(h + 24)) + rd32(h + 32);
         if (queue == 0x3f) return status(device_commands(c, length) ? kCompleted : kCommandError);
         if (queue > 1 || !running[queue]) return fail("queue not started", queue), status(kSubmitError);
-        if (cfg.queue_full_every && ++submissions % cfg.queue_full_every == 0) return ++queue_full, status(kQueueFull);
         Context* ctx = nullptr;
         if (flags & 2) {
             auto it = contexts.find(dx_cid);
@@ -207,21 +237,44 @@ struct Gb3d {
             ctx = &it->second;
         }
         for (uint32_t off = 0; off < length;) {
+            const uint32_t id = rd32(c + off);
+            uint32_t words = 0;
+            if (id < 1000) { // a FIFO command (S:635-660)
+                ++commands, ++legacy_cmds;
+                words = legacy ? legacy(reinterpret_cast<const uint32_t*>(c + off), (length - off) / 4) : 0;
+                if (!words) return fail("FIFO command", id), ++cmd_errors, halted[queue] = true, status(kCommandError, off);
+                off += words * 4;
+                continue;
+            }
             if (length - off < 8) return fail("truncated header"), status(kCommandError, off);
-            const uint32_t id = rd32(c + off), size = rd32(c + off + 4);
+            const uint32_t size = rd32(c + off + 4);
             if (size & 3 || size > length - off - 8) return fail("command size", id), status(kCommandError, off);
             ++commands;
-            if (!command(id, reinterpret_cast<const uint32_t*>(c + off + 8), size / 4, ctx)) return ++cmd_errors, status(kCommandError, off);
+            if ((fail_id && id == fail_id) || !command(id, reinterpret_cast<const uint32_t*>(c + off + 8), size / 4, ctx))
+                return ++cmd_errors, halted[queue] = true, status(kCommandError, off);
             off += 8 + size;
         }
         status(kCompleted);
     }
+    // S:314-337: START_STOP_CONTEXT {enable, context}, PREEMPT {context, ignoreIDZero}
     bool device_commands(const uint8_t* c, uint32_t length) {
-        if (length != 12 || rd32(c) != 1) return fail("device context command", rd32(c)), false; // S:315 START_STOP
-        const uint32_t enable = rd32(c + 4), queue = rd32(c + 8);
-        if (queue > 1) return fail("context to start", queue), false;
-        running[queue] = enable != 0;
-        return true;
+        if (length != 12) return fail("device context command", rd32(c)), false;
+        const uint32_t cmd = rd32(c), a = rd32(c + 4), b = rd32(c + 8);
+        if (cmd == 1) {
+            if (b > 1) return fail("context to start", b), false;
+            running[b] = a != 0, halted[b] = false;
+            return true;
+        }
+        if (cmd == 2) { // the context's queued buffers come back unread
+            if (a > 1) return fail("context to preempt", a), false;
+            for (size_t i = 0; i < pending.size();)
+                if (pending[i].queue == a) {
+                    __atomic_store_n(reinterpret_cast<uint32_t*>(phys(pending[i].pa)), 5u, __ATOMIC_RELEASE);
+                    pending.erase(pending.begin() + static_cast<long>(i)), ++preempted;
+                } else ++i;
+            return true;
+        }
+        return fail("device context command", cmd), false;
     }
 
     bool want(uint32_t n, uint32_t have, uint32_t id) { return n == have || (fail("body size", id), false); }

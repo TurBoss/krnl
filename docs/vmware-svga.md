@@ -77,7 +77,12 @@ change). Position through the `SVGA_FIFO_CURSOR_*` registers with `SVGA_FIFO_CAP
 ## Not verified on a VMware host
 
 Everything beyond QEMU's subset: 8-bit emulation, pitch lock, the extended FIFO, reservations, fences, cursor bypass 3,
-the alpha cursor, and all of SVGA3D.
+the alpha cursor, and all of SVGA3D. UNVERIFIED in particular, as only the model answers them:
+
+- `QUEUE_FULL` written during the `COMMAND_LOW` write (taken from vmwgfx_cmdbuf.c:317, which only warns about it);
+- that a refused command halts the context until `PREEMPT` and `START_STOP_CONTEXT`, and that `PREEMPTED` buffers can
+  be sent again unchanged;
+- FIFO commands (`UPDATE`, cursors) inside command buffers on a host without screen targets.
 
 ## SVGA3D
 
@@ -88,11 +93,20 @@ Done, host-tested, not verified on VMware:
 
 - **Probe:** a DX context needs `SVGA_CAP_GBOBJECTS`, `COMMAND_BUFFERS`, `DX`, `CAP2_REGISTER` and the `DXCONTEXT` devcap
   (vmwgfx_drv.c:1086). The driver reads `SVGA_REG_CAP2` and all devcaps through `SVGA_REG_DEV_CAP` at probe;
-  `hw_status` then shows ` cap2= dx=1 dx3d=` (objects set up). Nothing else happens before a first user calls `gb_init`.
-- **Command buffers:** a 64-byte `SVGACBHeader` in front of the commands in contiguous memory, started with
-  `SVGA_REG_COMMAND_HIGH` then `COMMAND_LOW` (address | queue). Queue 0 is started with `SVGA_DC_CMD_START_STOP_CONTEXT`
-  on the device queue (0x3f). The driver waits for the status of each buffer; `QUEUE_FULL` is sent again. DX commands go
-  in buffers with `SVGA_CB_FLAG_DX_CONTEXT` and the context id, all others without.
+  `hw_status` then shows ` cap2= dx=1 dx3d=` (objects set up). The objects wait for a first user of `gb_init`.
+- **Command buffers:** with `SVGA_CAP_COMMAND_BUFFERS` every command goes through them, the FIFO ones too
+  (vmwgfx_cmd.c `vmw_cmd_reserve`); without it (QEMU) the FIFO stays. A 64-byte `SVGACBHeader` in front of the
+  commands in contiguous memory, started with `SVGA_REG_COMMAND_HIGH` then `COMMAND_LOW` (address | queue). Queue 0 is
+  started at probe with `SVGA_DC_CMD_START_STOP_CONTEXT` on the device queue (0x3f). DX commands go in buffers with
+  `SVGA_CB_FLAG_DX_CONTEXT` and the context id, all others without.
+- **Ring and fences:** eight buffers (below `SVGA_CB_MAX_QUEUED_PER_CONTEXT`) are filled in turn and stay in flight;
+  commands are written in place. A buffer goes out at `hw_flush`, at a fence, when the kind changes or when it is full.
+  `hw_fence` is the sequence number of the last buffer sent, `hw_fence_passed` retires finished buffers in order from
+  their status words; waits are on those, never on the FIFO. `QUEUE_FULL` comes back during the register write and the
+  buffer is sent again once older ones are done.
+- **Refused commands:** as vmwgfx_cmdbuf.c:515-620: the command at `errorOffset` is skipped, the context preempted
+  (`SVGA_DC_CMD_PREEMPT`, queued buffers come back `PREEMPTED`) and started again, then the rest of the buffer and the
+  preempted ones are sent again in order. `hw_status` shows ` cb= cb_err= cb_err_cmd= cb_full=`.
 - **Object tables:** the six tables up to the DX contexts, sized as vmwgfx_drv.h:62-71 and bounded by the
   `MAX_SURFACE_IDS` and `MAX_CONTEXT_IDS` devcaps (one MOB per other object), each in pages anywhere with its page table.
 - **MOBs:** pages anywhere, PT64 tables of 512 page numbers: depth 0 for one page, 1 up to 512 pages, 2 up to 1 GiB.
@@ -105,16 +119,18 @@ Done, host-tested, not verified on VMware:
 
 The host test checks every command against the model, which walks the page tables through separately mapped pages
 (reversed and between inaccessible pages), keeps MOB records and the view table in guest memory, refuses commands in the
-wrong buffer or order, answers every seventh submission with `QUEUE_FULL` and reads buffers only when the driver waits.
+wrong buffer or order, holds three buffers before it answers `QUEUE_FULL`, reads buffers only when the driver yields,
+checks that a queued buffer stays unchanged, runs the FIFO commands found in buffers through the 2D model, halts the
+context at a refused command until it is preempted and started again.
 
 Next:
 
-1. A ring of command buffers with fences instead of waiting for each, and `hw_fence` / `hw_fence_passed` on them.
-2. gpu-srv buffers as MOBs: `hw_sys_take` / `hw_sys_map` give page addresses for zero-copy MOB page tables; the frame
+1. gpu-srv buffers as MOBs: `hw_sys_take` / `hw_sys_map` give page addresses for zero-copy MOB page tables; the frame
    buffer stays in BAR 1.
-3. Screen targets (`DEFINE_GB_SCREENTARGET`, `BIND_GB_SCREENTARGET`, `UPDATE_GB_SCREENTARGET`) for the display and page
-   flips through `hw_set_scanout`.
-4. The remaining view, state object and shader tables; `DX_DEFINE_SHADER` with SM4 tokens (`svga3d_shaderdefs.h`)
+2. Screen targets (`DEFINE_GB_SCREENTARGET`, `BIND_GB_SCREENTARGET`, `UPDATE_GB_SCREENTARGET`) for the display. gpu-srv
+   hands only VRAM offsets to `hw_set_scanout`; BOs in system memory reach the display through `color_layout` /
+   `color_show`.
+3. The remaining view, state object and shader tables; `DX_DEFINE_SHADER` with SM4 tokens (`svga3d_shaderdefs.h`)
    generated from the shared IR in `gpu/core/shader`; input layouts, vertex and index buffers; `pipe_draw`, then
    `pipe_clear` and `pipe_blit`; fixed function through libGL's generated shaders.
-5. The model grows with each command; then the shared `fixed_driver.h` rig and the programmable pipe tests.
+4. The model grows with each command; then the shared `fixed_driver.h` rig and the programmable pipe tests.

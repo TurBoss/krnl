@@ -141,11 +141,15 @@ bool set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) {
 void hw_flush(FbDev* self) {
     SvgaDev& d = dev(self);
     if (!d.lost) (void)update(d, 0, 0, self->width, self->height);
+    if (d.gb.cb) (void)cb_flush(d);
 }
 
 void hw_status(FbDev* self, gpu::Vec<char>& out) {
     const SvgaDev& d = dev(self);
     (void)out.fmt(" svga_caps=0x%x fifo_caps=0x%x rects=%u%s", d.caps, d.fifo_caps, d.rects, d.lost ? " lost=1" : "");
+    if (d.gb.cb)
+        (void)out.fmt(" cb=%llu cb_err=%u cb_err_cmd=%u cb_full=%u%s", static_cast<unsigned long long>(d.gb.seq_last),
+                      d.gb.errors, d.gb.error_cmd, d.gb.queue_full, d.gb.lost ? " cb_lost=1" : "");
     if (d.gb.dx) (void)out.fmt(" cap2=0x%x dx=1 dx3d=%u", d.gb.cap2, d.gb.ready);
 }
 
@@ -153,6 +157,7 @@ void hw_wait_idle(FbDev* self) { (void)sync_idle(dev(self)); }
 
 uint64_t hw_fence(FbDev* self) {
     SvgaDev& d = dev(self);
+    if (d.gb.cb) return cb_fence(d);
     if (d.lost) return 0;
     uint64_t t = ++d.fence_seq;
     if (!static_cast<uint32_t>(t)) t = ++d.fence_seq;
@@ -167,6 +172,7 @@ uint64_t hw_fence(FbDev* self) {
 // SVGA_FIFO_FENCE holds the last fence the device passed; without it a sync that finds the device idle passes all
 bool hw_fence_passed(FbDev* self, uint64_t t) {
     SvgaDev& d = dev(self);
+    if (d.gb.cb) return cb_passed(d, t);
     if (t <= d.fence_done || d.lost) return true;
     if (d.fifo_caps & kFifoCapFence) {
         if (static_cast<int32_t>(d.fifo_rd(kFifoFence) - static_cast<uint32_t>(t)) < 0) return false;
@@ -267,7 +273,7 @@ bool init(SvgaDev& d, uint64_t vram_map, uint64_t fifo_map) {
     FbDev& b = d.base;
     b.depths = probe_depths(d);
     if (!b.depths || !fifo_init(d)) return false;
-    (void)gb_probe(d); // SVGA3D objects are set up by their first user
+    if (gb_probe(d) || (d.caps & kCapCommandBuffers)) (void)cb_init(d);
     b.name = "vmware-svga";
     b.hw_present = true;
     b.hw_info = "vmware-svga: SVGA II, 2D";
@@ -320,8 +326,13 @@ void fifo_ping(SvgaDev& d, uint32_t reason) {
 // SVGA_FIFO_NEXT_CMD after each (vmwgfx_cmd.c:395-466)
 bool fifo_commit(SvgaDev& d) {
     const uint32_t n = static_cast<uint32_t>(d.cmd.size()), bytes = n * 4u;
-    if (d.lost || d.cmd.failed() || !n || bytes + 4u > d.fifo_bytes - d.fifo_min) return false;
     const uint32_t* w = d.cmd.data();
+    if (d.gb.cb) { // with command buffers every command goes through them (vmwgfx_cmd.c vmw_cmd_reserve)
+        uint32_t* to = d.cmd.failed() || !n ? nullptr : cmd_space(d, false, n);
+        for (uint32_t i = 0; to && i < n; ++i) to[i] = abi::cpu_to_le32(w[i]);
+        return to != nullptr;
+    }
+    if (d.lost || d.cmd.failed() || !n || bytes + 4u > d.fifo_bytes - d.fifo_min) return false;
     if (d.fifo_caps & kFifoCapReserve) {
         if (!fifo_room(d, bytes)) return false;
         d.fifo_wr(kFifoReserved, bytes);
@@ -344,6 +355,7 @@ bool fifo_commit(SvgaDev& d) {
 
 // Legacy sync: the device reads the whole FIFO, then SVGA_REG_BUSY clears (vmwgfx_drv.c:455-457)
 bool sync_idle(SvgaDev& d) {
+    if (d.gb.cb) return cb_idle(d);
     if (d.lost) return false;
     d.wr(kRegSync, kSyncGeneric);
     if (d.wait_for([&] { return d.rd(kRegBusy) == 0; })) return true;
