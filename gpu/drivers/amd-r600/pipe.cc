@@ -211,7 +211,8 @@ void sampler_words(const P::Sampler& s, uint32_t levels, uint32_t* w) {
     const uint32_t mag = s.mag == abi::PipeFilter::kLinear, min = tnl::min_filter(s) == abi::PipeFilter::kLinear;
     const uint32_t mip = !mips ? 0 : s.mip == abi::PipeMipFilter::kLinear ? 2 : 1;
     w[0] = wrap(s.wrap[0]) | wrap(s.wrap[1]) << 3 | wrap(s.wrap[2]) << 6 | mag << 9 | min << 12 | mip << 17 | 3u << 22;
-    const float top = mips ? static_cast<float>(levels - 1) : 0.0f;
+    // Without mipmaps the clamped LOD still selects the min or mag filter (GL 2.1 3.8.8): no clamp to 0
+    const float top = mips ? static_cast<float>(levels - 1) : 15.0f;
     w[1] = lod_fixed(s.min_lod, 0, top, 10) | lod_fixed(s.max_lod, 0, top, 10) << 10 |
            lod_fixed(s.lod_bias, -16, 16, 12) << 20;
     w[2] = 0;
