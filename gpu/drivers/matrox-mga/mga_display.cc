@@ -280,6 +280,7 @@ void mga_graphics_mode(MgaDev* m) {
     w_crtc(mmio, 0x08, 0u);
     for (uint8_t i = 0x0A; i < 0x10u; ++i) w_crtc(mmio, i, 0u);
     w_ecrt(mmio, 0x04, 0u);
+    if (mga_flag(m, kMgaTvp3026)) return; // the TVP3026 has other registers at these indexes
     if (!mga_is_storm(m)) w_ecrt(mmio, 0x06, 0x24u); // the display fetches with priority before its FIFO is nearly empty
     if (!mga_is_storm(m)) w_dac(mmio, kDacXVrefCtrl, 0x03u);
     w_dac(mmio, kDacXGenCtrl, 0x20u); // no sync on green
@@ -308,7 +309,9 @@ void mga_set_startadd(uintptr_t mmio, uint32_t vram_off) {
 
 bool mga_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     auto* m = reinterpret_cast<MgaDev*>(self);
-    if (vram_off >= m->base.vram_bytes) return false;
+    const bool tvp = mga_flag(m, kMgaTvp3026);
+    const uint32_t unit = m->interleave ? 8u : 4u;
+    if (vram_off >= m->base.vram_bytes || (tvp && (vram_off % unit || vram_off / unit > 0xFFFFFu))) return false;
     const uintptr_t mmio = m->mmio;
     // Async double-buffered flip when vsync==false: kick pending DMA without stalling the CPU.
     if (vsync) {
@@ -318,7 +321,8 @@ bool mga_hw_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     } else {
         mga_wait_idle_mmio(mmio);
     }
-    mga_set_startadd(mmio, vram_off);
+    if (tvp) (void)mga_tvp_startadd(m, vram_off);
+    else mga_set_startadd(mmio, vram_off);
     if (vsync && vram_off != m->scanout_vram_off) {
         mga_vsync_arm(m, false);
         m->flip_pending = true;

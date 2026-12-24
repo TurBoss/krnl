@@ -34,10 +34,6 @@ constexpr uint8_t kSyncOff = 0x30;                      // CRTCEXT1 VSYNCOFF, HS
 
 MgaDev* dev_of(FbDev* self) { return reinterpret_cast<MgaDev*>(self); }
 
-uint8_t r_seq(uintptr_t mmio, uint8_t idx) {
-    w8(mmio, kMgaSeqIndex, idx);
-    return r8(mmio, kMgaSeqData);
-}
 void w_gfx(uintptr_t mmio, uint8_t idx, uint8_t v) {
     w8(mmio, kMgaGfxIndex, idx);
     w8(mmio, kMgaGfxData, v);
@@ -253,51 +249,6 @@ uint64_t bandwidth(const modes::ModeTiming& t, uint32_t depth) {
     return pps * ((depth_bpp(depth) + 7u) / 8u) * 100u / 1024u;
 }
 
-void push_mode(const FbDev* self, const modes::ModeTiming& t, bool preferred, gpu::Vec<abi::DrmModeInfo>& out) {
-    for (size_t i = 0; i < out.size(); ++i)
-        if (out[i].width == t.hdisplay && out[i].height == t.vdisplay && out[i].clock_khz == t.clock) return;
-    abi::DrmModeInfo d{};
-    d.width = t.hdisplay, d.height = t.vdisplay, d.refresh_hz = modes::mode_refresh(t), d.clock_khz = t.clock;
-    d.hsync_start = t.hsync_start, d.hsync_end = t.hsync_end, d.htotal = t.htotal;
-    d.vsync_start = t.vsync_start, d.vsync_end = t.vsync_end, d.vtotal = t.vtotal;
-    d.flags = static_cast<uint16_t>((preferred ? abi::kDrmModeFlagPreferred : 0u) |
-                                    (t.hdisplay == self->width && t.vdisplay == self->height ? abi::kDrmModeFlagCurrent : 0u) |
-                                    (t.flags & modes::kModePHSync ? abi::kDrmModeFlagPHSync : 0u) | (t.flags & modes::kModeNHSync ? abi::kDrmModeFlagNHSync : 0u) |
-                                    (t.flags & modes::kModePVSync ? abi::kDrmModeFlagPVSync : 0u) | (t.flags & modes::kModeNVSync ? abi::kDrmModeFlagNVSync : 0u));
-    (void)out.push(d);
-}
-
-// Sizes offered without EDID, as drm_add_modes_noedid does up to the chip's limits; 1024x768 is the one for all BMCs
-constexpr uint16_t kNoEdid[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 800}, {1280, 960}, {1280, 1024},
-                                   {1360, 768}, {1440, 900}, {1400, 1050}, {1600, 900}, {1600, 1200}, {1680, 1050}, {1920, 1080}, {1920, 1200},
-                                   {2048, 1152}};
-
-// Timing for w x h at depth: EDID modes first (preferred, then closest to 60 Hz), else VESA DMT/CVT at 60 Hz
-bool pick(const MgaDev* m, uint32_t w, uint32_t h, uint32_t depth, modes::ModeTiming& out) {
-    const modes::EdidInfo& e = m->edid;
-    int best = -1;
-    uint32_t best_score = ~0u;
-    for (size_t i = 0; e.valid && i < e.modes.size(); ++i) {
-        const modes::ModeTiming& t = e.modes[i];
-        if (t.hdisplay != w || t.vdisplay != h || !modes::mode_in_range(e, t) || !mga_srv_mode_ok(m, t, depth)) continue;
-        const uint32_t r = modes::mode_refresh(t), score = t.preferred ? 0u : 1u + (r > 60u ? r - 60u : 60u - r) * 2u + (r < 60u);
-        if (score < best_score) best = static_cast<int>(i), best_score = score;
-    }
-    if (best >= 0) return out = e.modes[static_cast<size_t>(best)], true;
-    // Without range limits only the EDID's modes, unless the chip shows none of them (drm_add_modes_noedid then)
-    bool edid_usable = false;
-    for (size_t i = 0; e.valid && !e.has_range && i < e.modes.size() && !edid_usable; ++i) edid_usable = mga_srv_mode_ok(m, e.modes[i], depth);
-    if (edid_usable) return false;
-    modes::ModeTiming t;
-    // The order of modes::mode_pick: DMT, DMT reduced blanking on digital inputs, CVT, CVT reduced
-    const bool rb_ok = e.valid && e.digital;
-    auto usable = [&](bool found) { return found && (!e.valid || modes::mode_in_range(e, t)) && mga_srv_mode_ok(m, t, depth); };
-    if (usable(modes::mode_dmt(w, h, 60, false, t)) || (rb_ok && usable(modes::mode_dmt(w, h, 60, true, t))) || usable(modes::mode_cvt(w, h, 60, false, t)) ||
-        (rb_ok && usable(modes::mode_cvt(w, h, 60, true, t))))
-        return out = t, true;
-    return false;
-}
-
 void read_edid(MgaDev* m) {
     const uintptr_t mmio = m->mmio;
     w_dac(mmio, kDacXGenIoCtrl2, 1u);
@@ -316,6 +267,83 @@ void read_edid(MgaDev* m) {
 }
 
 } // namespace
+
+static void push_mode(const FbDev* self, const modes::ModeTiming& t, bool preferred, gpu::Vec<abi::DrmModeInfo>& out) {
+    for (size_t i = 0; i < out.size(); ++i)
+        if (out[i].width == t.hdisplay && out[i].height == t.vdisplay && out[i].clock_khz == t.clock) return;
+    abi::DrmModeInfo d{};
+    d.width = t.hdisplay, d.height = t.vdisplay, d.refresh_hz = modes::mode_refresh(t), d.clock_khz = t.clock;
+    d.hsync_start = t.hsync_start, d.hsync_end = t.hsync_end, d.htotal = t.htotal;
+    d.vsync_start = t.vsync_start, d.vsync_end = t.vsync_end, d.vtotal = t.vtotal;
+    d.flags = static_cast<uint16_t>((preferred ? abi::kDrmModeFlagPreferred : 0u) |
+                                    (t.hdisplay == self->width && t.vdisplay == self->height ? abi::kDrmModeFlagCurrent : 0u) |
+                                    (t.flags & modes::kModePHSync ? abi::kDrmModeFlagPHSync : 0u) | (t.flags & modes::kModeNHSync ? abi::kDrmModeFlagNHSync : 0u) |
+                                    (t.flags & modes::kModePVSync ? abi::kDrmModeFlagPVSync : 0u) | (t.flags & modes::kModeNVSync ? abi::kDrmModeFlagNVSync : 0u));
+    (void)out.push(d);
+}
+
+// Sizes offered without EDID, as drm_add_modes_noedid does up to the chip's limits; 1024x768 is the one for all BMCs
+static constexpr uint16_t kNoEdid[][2] = {{640, 480}, {800, 600}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 800}, {1280, 960}, {1280, 1024},
+                                   {1360, 768}, {1440, 900}, {1400, 1050}, {1600, 900}, {1600, 1200}, {1680, 1050}, {1920, 1080}, {1920, 1200},
+                                   {2048, 1152}};
+
+// Timing for w x h at depth that ok takes: EDID modes first (preferred, then closest to 60 Hz), else VESA DMT/CVT at 60 Hz
+bool mga_pick_mode(const MgaDev* m, uint32_t w, uint32_t h, uint32_t depth, MgaModeOk ok, modes::ModeTiming& out) {
+    const modes::EdidInfo& e = m->edid;
+    int best = -1;
+    uint32_t best_score = ~0u;
+    for (size_t i = 0; e.valid && i < e.modes.size(); ++i) {
+        const modes::ModeTiming& t = e.modes[i];
+        if (t.hdisplay != w || t.vdisplay != h || !modes::mode_in_range(e, t) || !ok(m, t, depth)) continue;
+        const uint32_t r = modes::mode_refresh(t), score = t.preferred ? 0u : 1u + (r > 60u ? r - 60u : 60u - r) * 2u + (r < 60u);
+        if (score < best_score) best = static_cast<int>(i), best_score = score;
+    }
+    if (best >= 0) return out = e.modes[static_cast<size_t>(best)], true;
+    // Without range limits only the EDID's modes, unless the chip shows none of them (drm_add_modes_noedid then)
+    bool edid_usable = false;
+    for (size_t i = 0; e.valid && !e.has_range && i < e.modes.size() && !edid_usable; ++i) edid_usable = ok(m, e.modes[i], depth);
+    if (edid_usable) return false;
+    modes::ModeTiming t;
+    // The order of modes::mode_pick: DMT, DMT reduced blanking on digital inputs, CVT, CVT reduced
+    const bool rb_ok = e.valid && e.digital;
+    auto usable = [&](bool found) { return found && (!e.valid || modes::mode_in_range(e, t)) && ok(m, t, depth); };
+    if (usable(modes::mode_dmt(w, h, 60, false, t)) || (rb_ok && usable(modes::mode_dmt(w, h, 60, true, t))) || usable(modes::mode_cvt(w, h, 60, false, t)) ||
+        (rb_ok && usable(modes::mode_cvt(w, h, 60, true, t))))
+        return out = t, true;
+    return false;
+}
+
+// EDID modes ok takes at the screen's depth, else the sizes of drm_add_modes_noedid
+void mga_list_modes(FbDev* self, MgaModeOk ok, gpu::Vec<abi::DrmModeInfo>& out) {
+    const MgaDev* m = dev_of(self);
+    const uint32_t depth = self->depth();
+    for (size_t i = 0; m->edid.valid && i < m->edid.modes.size(); ++i) {
+        const modes::ModeTiming& t = m->edid.modes[i];
+        if (modes::mode_in_range(m->edid, t) && ok(m, t, depth)) push_mode(self, t, t.preferred, out);
+    }
+    if (!out.empty()) return;
+    for (const auto& wh : kNoEdid) {
+        modes::ModeTiming t;
+        if (mga_pick_mode(m, wh[0], wh[1], depth, ok, t)) push_mode(self, t, wh[0] == 1024u && wh[1] == 768u, out);
+    }
+}
+
+// The first mode of a board: the monitor's preferred size, else 1024x768, else the smallest any monitor takes; the
+// deepest depth first
+bool mga_first_mode(MgaDev* m) {
+    uint32_t sizes[2][2] = {{1024u, 768u}, {1024u, 768u}};
+    modes::ModeTiming pref;
+    if (m->edid.valid && modes::mode_preferred(m->edid, ~0u, pref)) sizes[0][0] = pref.hdisplay, sizes[0][1] = pref.vdisplay;
+    static constexpr uint32_t kDepths[] = {32u, 16u, 8u};
+    for (const auto& wh : sizes)
+        for (const uint32_t depth : kDepths)
+            if (m->base.hw_set_mode(&m->base, wh[0], wh[1], depth)) return true;
+    for (const auto& wh : kNoEdid)
+        for (const uint32_t depth : kDepths)
+            if (m->base.hw_set_mode(&m->base, wh[0], wh[1], depth)) return true;
+    return false;
+
+}
 
 const MgaServerChip* mga_srv_chip(uint16_t device) {
     for (const MgaServerChip& c : kChips)
@@ -381,7 +409,7 @@ bool mga_srv_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t dep
     MgaDev* m = dev_of(self);
     modes::ModeTiming t;
     MgaPllRegs pll;
-    if (!pick(m, width, height, depth, t) || !mga_pll_calc(m->pll, t.clock, m->pll_ref, pll)) return false;
+    if (!mga_pick_mode(m, width, height, depth, mga_srv_mode_ok, t) || !mga_pll_calc(m->pll, t.clock, m->pll_ref, pll)) return false;
     const uintptr_t mmio = m->mmio;
     const uint32_t cpp = depth_bpp(depth) / 8u, pitch = pitch_of(width, depth);
     mga_wait_idle(self);
@@ -464,20 +492,7 @@ bool mga_srv_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     return true;
 }
 
-// EDID modes the chip can show at the screen's depth, else the sizes of drm_add_modes_noedid
-void mga_srv_get_modes(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) {
-    const MgaDev* m = dev_of(self);
-    const uint32_t depth = self->depth();
-    for (size_t i = 0; m->edid.valid && i < m->edid.modes.size(); ++i) {
-        const modes::ModeTiming& t = m->edid.modes[i];
-        if (modes::mode_in_range(m->edid, t) && mga_srv_mode_ok(m, t, depth)) push_mode(self, t, t.preferred, out);
-    }
-    if (!out.empty()) return;
-    for (const auto& wh : kNoEdid) {
-        modes::ModeTiming t;
-        if (pick(m, wh[0], wh[1], depth, t)) push_mode(self, t, wh[0] == 1024u && wh[1] == 768u, out);
-    }
-}
+void mga_srv_get_modes(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out) { mga_list_modes(self, mga_srv_mode_ok, out); }
 
 // Everything after the PCI options: registers, revision and limits, memory, monitor, first mode
 bool mga_srv_init(MgaDev* m, size_t bar_bytes) {
@@ -503,18 +518,7 @@ bool mga_srv_init(MgaDev* m, size_t bar_bytes) {
     // The X driver offers no depth 15 on the G200SE A
     m->base.depths = kDepth8 | kDepth16 | kDepth32 | (c.device == abi::kPciDevMatroxG200SE_A ? 0u : kDepth15) | (c.no_depth24 ? 0u : kDepth24);
     read_edid(m);
-
-    uint32_t sizes[2][2] = {{1024u, 768u}, {1024u, 768u}};
-    modes::ModeTiming pref;
-    if (m->edid.valid && modes::mode_preferred(m->edid, ~0u, pref)) sizes[0][0] = pref.hdisplay, sizes[0][1] = pref.vdisplay;
-    static constexpr uint32_t kDepths[] = {32u, 16u, 8u};
-    for (const auto& wh : sizes)
-        for (const uint32_t depth : kDepths)
-            if (mga_srv_set_mode(&m->base, wh[0], wh[1], depth)) return true;
-    for (const auto& wh : kNoEdid) // the smallest any monitor takes
-        for (const uint32_t depth : kDepths)
-            if (mga_srv_set_mode(&m->base, wh[0], wh[1], depth)) return true;
-    return false;
+    return mga_first_mode(m);
 }
 
 FbDev* mga_srv_probe(abi::IoRing& ring, const abi::PciDevInfo& pinfo, const MgaServerChip* chip) {

@@ -494,6 +494,23 @@ bool mga_srv_mode_ok(const MgaDev* m, const modes::ModeTiming& t, uint32_t depth
 bool mga_srv_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth);
 bool mga_srv_set_scanout(FbDev* self, uint32_t vram_off, bool vsync);
 void mga_srv_get_modes(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out);
+using MgaModeOk = bool (*)(const MgaDev* m, const modes::ModeTiming& t, uint32_t depth);
+bool mga_pick_mode(const MgaDev* m, uint32_t w, uint32_t h, uint32_t depth, MgaModeOk ok, modes::ModeTiming& out);
+void mga_list_modes(FbDev* self, MgaModeOk ok, gpu::Vec<abi::DrmModeInfo>& out);
+bool mga_first_mode(MgaDev* m);
+constexpr uint32_t kTvpVcoRefHz = 114545440u; // TVP3026 PLL: 8 * 14.31818 MHz
+bool mga_tvp_pll(uint32_t khz, uint8_t& n, uint8_t& m, uint8_t& p);
+void mga_tvp_loop(uint32_t pix_khz, uint32_t shift, uint8_t& n, uint8_t& m, uint8_t& p, uint8_t& q);
+uint8_t mga_tvp_crtcext3(const MgaDev* m, uint32_t depth);
+bool mga_tvp_mode_ok(const MgaDev* m, const modes::ModeTiming& t, uint32_t depth);
+bool mga_tvp_startadd(MgaDev* m, uint32_t vram_off);
+uint32_t mga_tvp_rfhcnt(const MgaDev* m, uint32_t mclk_khz);
+void mga_tvp_mclk(MgaDev* m);
+bool mga_tvp_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth);
+void mga_tvp_get_modes(FbDev* self, gpu::Vec<abi::DrmModeInfo>& out);
+bool mga_tvp_cursor_set(FbDev* self, const uint32_t* argb64x64, uint32_t hot_x, uint32_t hot_y);
+bool mga_tvp_cursor_move(FbDev* self, int32_t x, int32_t y, bool visible);
+void mga_tvp_init(MgaDev* m);
 void mga_bmc_stop(MgaDev* m);
 void mga_bmc_start(MgaDev* m);
 size_t mga_srv_probe_vram(volatile void* fb, size_t size);
@@ -627,6 +644,10 @@ inline void w_ecrt(uintptr_t mmio, uint8_t idx, uint8_t val) {
 inline void w_seq(uintptr_t mmio, uint8_t idx, uint8_t val) {
     w8(mmio, kMgaSeqIndex, idx);
     w8(mmio, kMgaSeqData, val);
+}
+inline uint8_t r_seq(uintptr_t mmio, uint8_t idx) {
+    w8(mmio, kMgaSeqIndex, idx);
+    return r8(mmio, kMgaSeqData);
 }
 inline uint8_t r_dac(uintptr_t mmio, uint8_t idx) {
     w8(mmio, kMgaDacIdx, idx);

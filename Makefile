@@ -3031,6 +3031,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_matrox_mga_server.o \
 	$(USER_DIR)/fb_matrox_mga_2d.o \
 	$(USER_DIR)/fb_matrox_mga_3d.o \
+	$(USER_DIR)/fb_matrox_mga_tvp3026.o \
 	$(USER_DIR)/fb_3dfx.o \
 	$(USER_DIR)/fb_3dfx_voodoo_display.o \
 	$(USER_DIR)/fb_3dfx_voodoo_2d.o \

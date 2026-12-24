@@ -740,6 +740,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
 
     mga_init_pipe(m.base);
+    if (chip->flags & kMgaTvp3026) mga_tvp_init(&m);
 
     // Check if the bootloader already initialized a 32-bpp VBE mode so we adopt it seamlessly.
     abi::FbBootInfo binfo{};
@@ -757,6 +758,7 @@ FbDev* probe_matrox_mga_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
         return &m.base;
     }
 
+    if (chip->flags & kMgaTvp3026) return mga_first_mode(&m) ? &m.base : nullptr;
     // No VBE/GOP mode active: probe monitor EDID over DDC2B (G200/G400/G450/G550) and natively modeset.
     uint32_t pref_w = 1024u, pref_h = 768u;
     if (!mga_is_storm(&m)) {

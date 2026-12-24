@@ -1,6 +1,6 @@
 // Host test of the G200 server chips of the Matrox driver: PLL settings against Linux mgag200 and the chips' VCO ranges,
 // the mode set with its BMC handshake on a model of the display, mode limits, memory size, DDC, scanout and 2D at each
-// depth; the DDC lines of the G200 to G550; the memory probe
+// depth; the DDC lines of the G200 to G550; the TVP3026 boards (Millennium 2064W and 2164W) and the memory probe
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -13,6 +13,7 @@
 #include "drivers/matrox-mga/mga_3d.cc"
 #include "drivers/matrox-mga/mga_pll.cc"
 #include "drivers/matrox-mga/mga_server.cc"
+#include "drivers/matrox-mga/mga_tvp3026.cc"
 namespace fb { using namespace mga; }
 #include "drivers/matrox-mga/test/emu.h"
 #include "drivers/matrox-mga/test/mga_pll_linux.h"
@@ -226,13 +227,17 @@ Crtc crtc_timing() {
     return t;
 }
 
-void check_mode(const fb::MgaDev& m, const char* what) {
-    const fb::modes::ModeTiming& t = m.mode;
+void check_crtc(const fb::modes::ModeTiming& t, const char* what) {
     const Crtc c = crtc_timing();
     const bool ht_quirk = ((t.htotal / 8u - 1u) & 7u) == 4u || ((t.htotal / 8u - 1u) & 7u) == 6u; // Linux adds one character
     check(c.hd == t.hdisplay && c.hss == t.hsync_start && c.hse == t.hsync_end && c.ht == t.htotal + (ht_quirk ? 8u : 0u) && c.vd == t.vdisplay &&
               c.vss == t.vsync_start && c.vse == t.vsync_end && c.vt == t.vtotal,
           "%s: CRTC %ux%u, %u %u %u / %u %u %u", what, c.hd, c.vd, c.hss, c.hse, c.ht, c.vss, c.vse, c.vt);
+}
+
+void check_mode(const fb::MgaDev& m, const char* what) {
+    const fb::modes::ModeTiming& t = m.mode;
+    check_crtc(t, what);
     const emu::PllOut o = g_disp.clock();
     check(pll_good(o, t.clock, g_disp.pll == MgaPll::kG200), "%s: pixel clock %.0f Hz for %u kHz, VCO %.0f (%.0f to %.0f)", what, o.hz, t.clock, o.vco, o.vco_min, o.vco_max);
     const uint32_t depth = m.base.depth(), cpp = fb::depth_bpp(depth) / 8u;
@@ -466,6 +471,204 @@ void test_ddc_g400() {
 
 } // namespace
 
+// The TVP3026 PLL for every clock from 14 to 220 MHz: the closest setting of the X driver's ranges (65 - N to 25, 65 - M
+// to 64) with the VCO from 110 to 220 MHz, refused beyond 2 %
+void test_tvp_pll() {
+    uint32_t bad = 0, refused = 0, over_half = 0;
+    for (uint32_t khz = 14000; khz <= 220000; khz += 125) {
+        double best = 1e30;
+        for (int p = 0; p < 4; ++p)
+            for (int nd = 3; nd <= 25; ++nd)
+                for (int md = 3; md <= 64; ++md) {
+                    const double vco = 8 * 14.31818e6 * md / nd;
+                    if (vco >= 110e6 && vco <= 220e6) best = std::min(best, std::fabs(vco / (1 << p) - khz * 1e3));
+                }
+        uint8_t n, m, p;
+        const bool ok = fb::mga::mga_tvp_pll(khz, n, m, p);
+        refused += !ok;
+        if (ok != (best <= khz * 20.0)) ++bad;
+        if (!ok) continue;
+        g_disp = emu::Display{};
+        g_disp.tvp_pll[0][0] = n, g_disp.tvp_pll[0][1] = m, g_disp.tvp_pll[0][2] = p;
+        const emu::Display::TvpClock c = g_disp.tvp_clock(0);
+        bad += !c.ok || std::fabs(c.hz - khz * 1e3) > best + 2 || n < 40 || n > 62 || m < 1 || m > 62 || p > 3;
+        over_half += std::fabs(c.hz - khz * 1e3) > khz * 5.0;
+    }
+    check(!bad, "TVP3026 PLL: %u bad", bad);
+    // refresh counts at 50 MHz: the X driver's 12 on the 2064W; by the 2164W manual at most 1660 clocks, 33.2 us
+    fb::MgaDev& d = fb::g_mga;
+    d = fb::MgaDev{};
+    d.chipset = fb::MgaChipset::kStorm2064;
+    const uint32_t r2064 = fb::mga::mga_tvp_rfhcnt(&d, 50000);
+    d.chipset = fb::MgaChipset::kStorm2164;
+    const uint32_t r2164 = fb::mga::mga_tvp_rfhcnt(&d, 50000), c2164 = (r2164 >> 1) * 512 + (r2164 & 1) * 64 + 1;
+    const uint32_t r2164_1 = r2164 + 1, c_next = (r2164_1 >> 1) * 512 + (r2164_1 & 1) * 64 + 1;
+    check(r2064 == 12 && c2164 <= 1660 && c_next > 1660, "rfhcnt at 50 MHz: 2064W %u, 2164W %u", r2064, r2164);
+    printf("  TVP3026 PLL: %u clocks refused, %u more than 0.5 %% off\n", refused, over_half);
+}
+
+struct TvpBoard {
+    uint16_t device;
+    uint32_t vram, bar;
+    bool aliasing, bios_mclk;
+};
+
+// A Millennium: the memory in its aperture, a monitor, the memory clock a BIOS left or none
+fb::MgaDev& open_tvp(const TvpBoard& b, const std::vector<uint8_t>& edid) {
+    const fb::mga::MgaChip* chip = fb::mga::mga_chip(b.device);
+    g_disp = emu::Display{};
+    g_disp.card.chip = emu::Card::kStorm;
+    for (const uint16_t* p = chip->pitches; *p; ++p) g_disp.card.lin_pitches.push_back(*p);
+    g_disp.card.has_tmu = !(chip->flags & fb::mga::kMgaNoTmu);
+    g_disp.card.vram.assign(b.vram, 0);
+    g_disp.card.reg[0x1c1c / 4] = ~0u;
+    g_disp.card.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
+    g_disp.error = [](const std::string& s) { check(false, "display: %s (%s)", s.c_str(), g_where.c_str()); };
+    g_disp.tvp = true, g_disp.ddc_sda = 0x04, g_disp.ddc_scl = 0x10;
+    g_disp.bar_bytes = b.bar, g_disp.aliasing = b.aliasing;
+    g_disp.ddc.edid = edid;
+    if (b.bios_mclk) g_disp.tvp_pll[1][0] = 0xc0 | 48, g_disp.tvp_pll[1][1] = 40, g_disp.tvp_pll[1][2] = 0xb0 | 2; // 168.4 MHz / 4
+    g_disp.seq[0] = 3;
+    fb::MgaDev& m = fb::g_mga;
+    m = fb::MgaDev{};
+    m.mmio = 0x1000, m.info = chip, m.chipset = chip->chipset, m.device_id = b.device;
+    m.base.pixels = reinterpret_cast<volatile uint32_t*>(g_disp.card.vram.data());
+    m.base.hw_fill_rect = fb::mga_hw_fill_rect, m.base.hw_blit_2d = fb::mga_hw_blit_2d, m.base.hw_blit_mono1bpp = fb::mga_hw_blit_mono1bpp;
+    m.base.hw_set_scanout = fb::mga_hw_set_scanout, m.base.hw_wait_idle = fb::mga_wait_idle;
+    m.base.vram_bytes = fb::mga::mga_probe_vram(&m, m.base.pixels, std::min<size_t>(b.bar, chip->max_vram));
+    if (m.base.vram_bytes >= (2u << 20)) fb::mga::mga_tvp_init(&m);
+    return m;
+}
+
+// What the TVP3026 and the CRTC hold for the mode: X driver registers by depth, both PLLs, offset, syncs, palette
+void check_tvp_mode(const fb::MgaDev& m, const char* what) {
+    const fb::modes::ModeTiming& t = m.mode;
+    check_crtc(t, what);
+    const emu::Display::TvpClock c = g_disp.tvp_clock(0);
+    check(c.ok && std::fabs(c.hz - t.clock * 1e3) <= t.clock * 20.0 && t.clock <= m.info->max_pixclk && (g_disp.tvp_pll[0][0] & 0xc0) == 0xc0 &&
+              (g_disp.tvp_pll[0][2] & 0xf0) == 0xb0,
+          "%s: pixel clock %.0f Hz for %u kHz, VCO %.0f", what, c.hz, t.clock, c.vco);
+    const uint32_t depth = m.base.depth(), bpp = depth == 15 ? 16u : depth, bus = m.interleave ? 64u : 32u;
+    const uint32_t ln = 4u * bus / bpp, z = 2750u * ln * 1000u / static_cast<uint32_t>(c.hz / 1000); // mga_dac3026.c:366-475
+    const uint8_t lp = static_cast<uint8_t>(0xf0u | (z <= 200 ? 0 : z <= 400 ? 1 : z <= 800 ? 2 : 3)), lq = static_cast<uint8_t>(z > 1600 ? z / 1600 : 0);
+    check(g_disp.tvp_pll[2][0] == (0xc0 | (65 - ln)) && g_disp.tvp_pll[2][1] == 61 && g_disp.tvp_pll[2][2] == lp && g_disp.tvp_reg[0x39] == (0x38 | lq),
+          "%s: loop PLL %02x %02x %02x, MEMPLLCTRL %02x", what, g_disp.tvp_pll[2][0], g_disp.tvp_pll[2][1], g_disp.tvp_pll[2][2], g_disp.tvp_reg[0x39]);
+    const uint8_t* r = g_disp.tvp_reg;
+    const int d = depth == 8 ? 0 : depth == 15 ? 1 : depth == 16 ? 2 : 3;
+    static constexpr uint8_t kLatch[] = {0x06, 0x07, 0x07, 0x07}, kTrue[] = {0x80, 0x04, 0x05, 0x06}, kMux[] = {0x4b, 0x53, 0x53, 0x5b};
+    static constexpr uint8_t kClk[] = {0x25, 0x15, 0x15, 0x05}, kMisc[] = {0x0c, 0x2c, 0x2c, 0x2c};
+    bool keys = r[0x37] == 0 && r[0x38] == 0;
+    for (int i = 0x30; i < 0x37; ++i) keys &= r[i] == 0xff;
+    check(r[0x0f] == kLatch[d] && r[0x18] == kTrue[d] && r[0x19] == kMux[d] + (m.interleave ? 1 : 0) && r[0x1a] == kClk[d] && r[0x1e] == kMisc[d] && keys &&
+              r[0x1c] == 0 && (r[0x06] & 0x03) == 0,
+          "%s: TVP3026 %02x %02x %02x %02x %02x at depth %u", what, r[0x0f], r[0x18], r[0x19], r[0x1a], r[0x1e], depth);
+    check((r[0x1d] & 1) == ((t.flags & fb::modes::kModePHSync) != 0) && ((r[0x1d] >> 1) & 1) == ((t.flags & fb::modes::kModePVSync) != 0) &&
+              (g_disp.misc & 0xcc) == 0xcc,
+          "%s: syncs XGENCTRL %02x MISC %02x", what, r[0x1d], g_disp.misc);
+    const uint32_t shift = (depth == 8 ? 0u : depth <= 16 ? 1u : 2u) + (m.interleave ? 0u : 1u);
+    const uint32_t offset = g_disp.crtc[0x13] | (g_disp.ecrt[0] >> 4 & 3u) << 8, pitch_px = m.base.pitch / (bpp / 8);
+    const uint8_t viddelay = m.base.vram_bytes == (4u << 20) ? 0x00 : m.base.vram_bytes < (4u << 20) ? 0x08 : 0x10;
+    bool listed = false;
+    for (const uint16_t* p = m.info->pitches; *p; ++p) listed |= *p == pitch_px;
+    check(listed && offset == pitch_px >> (4 - shift) && g_disp.ecrt[3] == (0x80 | ((1u << shift) - 1) | viddelay), "%s: pitch %u, offset %u, CRTCEXT3 %02x",
+          what, pitch_px, offset, g_disp.ecrt[3]);
+    check((g_disp.seq[0] & 3u) == 3u && !(g_disp.seq[1] & 0x20u) && g_disp.gfx[6] == 0x05, "%s: display on", what);
+    bool lut = true;
+    for (uint32_t i = 0; i < 256; ++i) {
+        const uint32_t v = fb::mga::mga_lut(depth == 8 ? 8 : 32, i);
+        lut &= g_disp.pal[i * 3] == (v >> 16 & 255) && g_disp.pal[i * 3 + 1] == (v >> 8 & 255) && g_disp.pal[i * 3 + 2] == (v & 255);
+    }
+    check(lut && g_disp.palmask == 0xff, "%s: palette at depth %u", what, depth);
+    check(!g_disp.tvp_pll_running, "%s: pixel PLL written while scanning", what);
+}
+
+void check_tvp_cursor(fb::MgaDev& m, const char* what) {
+    std::vector<uint32_t> img(64 * 64, 0);
+    for (uint32_t i = 0; i < 64 * 64; ++i) img[i] = i % 3 == 0 ? 0 : i % 3 == 1 ? 0xff000000u : 0xffffffffu;
+    g_disp.cur_ram_outside_blank = 0;
+    check(m.base.hw_cursor_set(&m.base, img.data(), 3, 5), "%s: cursor image", what);
+    bool ram = true;
+    for (uint32_t i = 0; i < 64 * 64; ++i) {
+        const uint32_t bit = 7 - i % 8, p0 = g_disp.cur_ram[i / 8] >> bit & 1, p1 = g_disp.cur_ram[512 + i / 8] >> bit & 1;
+        ram &= p0 == (i % 3 == 1) && p1 == (i % 3 == 2);
+    }
+    const bool cols = !g_disp.cur_col[1][0] && !g_disp.cur_col[1][1] && !g_disp.cur_col[1][2] && g_disp.cur_col[2][0] == 0xff && g_disp.cur_col[2][2] == 0xff;
+    check(ram && cols && !g_disp.cur_ram_outside_blank && (g_disp.tvp_reg[0x06] & 0x0c) == 0, "%s: cursor RAM %d, colours %d, %u bytes outside blanking", what, ram,
+          cols, g_disp.cur_ram_outside_blank);
+    check(m.base.hw_cursor_move(&m.base, 100, 50, true) && g_disp.cursor_x() == 97 && g_disp.cursor_y() == 45 && (g_disp.tvp_reg[0x06] & 3) == 1,
+          "%s: cursor at %d,%d, XCURCTRL %02x", what, g_disp.cursor_x(), g_disp.cursor_y(), g_disp.tvp_reg[0x06]);
+    check(m.base.hw_cursor_move(&m.base, 0, 0, false) && (g_disp.tvp_reg[0x06] & 3) == 0, "%s: cursor hidden", what);
+}
+
+void test_tvp_board(const TvpBoard& b) {
+    const fb::mga::MgaChip* chip = fb::mga::mga_chip(b.device);
+    char what[96];
+    snprintf(what, sizeof(what), "%s, %u MiB in %u MiB%s%s", chip->name, b.vram >> 20, b.bar >> 20, b.aliasing ? "" : " without aliasing",
+             b.bios_mclk ? ", BIOS MCLK" : "");
+    g_where = what;
+    fb::MgaDev& m = open_tvp(b, edid_with(kDtd1024));
+    const size_t want_vram = std::min<size_t>({b.vram, b.bar, chip->max_vram});
+    check(m.base.vram_bytes == want_vram && m.interleave == (want_vram > (2u << 20)), "%s: video memory %zu, interleave %d", what, m.base.vram_bytes, m.interleave);
+    check(m.base.edid_len == 128 && m.edid.valid, "%s: EDID through the TVP3026 GENIO lines", what);
+    const emu::Display::TvpClock mc = g_disp.tvp_clock(1);
+    if (b.bios_mclk) check(g_disp.tvp_pll[1][0] == (0xc0 | 48) && g_disp.tvp_pll[1][1] == 40 && m.mclk_khz == static_cast<uint32_t>(mc.hz / 1000), "%s: BIOS MCLK kept", what);
+    else check(mc.ok && std::fabs(mc.hz - 50e6) <= 50e6 * 0.005 && m.mclk_khz == static_cast<uint32_t>(mc.hz / 1000), "%s: MCLK %.0f Hz", what, mc.hz);
+    check(fb::mga::mga_first_mode(&m) && m.base.width == 1024 && m.base.height == 768 && m.base.depth() == (want_vram >= (4u << 20) ? 32u : 16u),
+          "%s: first mode %ux%ux%u", what, m.base.width, m.base.height, m.base.depth());
+    check(m.base.depths == (fb::kDepth8 | fb::kDepth15 | fb::kDepth16 | fb::kDepth32), "%s: depths", what);
+    check_tvp_mode(m, what);
+    check_tvp_cursor(m, what);
+    gpu::Vec<abi::DrmModeInfo> list;
+    m.base.hw_get_modes(&m.base, list);
+    bool pref = false;
+    for (size_t i = 0; i < list.size(); ++i) pref |= list[i].width == 1024 && list[i].height == 768 && (list[i].flags & abi::kDrmModeFlagPreferred);
+    check(list.size() >= 1 && pref, "%s: %zu modes from EDID", what, list.size());
+    m.edid = fb::modes::EdidInfo{}; // the sizes of a monitor without EDID at 60 Hz
+    static constexpr uint32_t kSizes[][2] = {{640, 480}, {800, 600}, {1280, 960}, {1280, 1024}, {1600, 1200}};
+    for (const uint32_t depth : {8u, 15u, 16u, 32u})
+        for (const auto& wh : kSizes) {
+            char w2[128];
+            snprintf(w2, sizeof(w2), "%s, %ux%u at depth %u", what, wh[0], wh[1], depth);
+            g_where = w2;
+            fb::modes::ModeTiming t;
+            check(fb::modes::mode_dmt(wh[0], wh[1], 60, false, t), "%s: DMT", w2);
+            const bool want = size_t{wh[0]} * wh[1] * (depth == 8 ? 1 : depth <= 16 ? 2 : 4) <= want_vram && t.clock <= chip->max_pixclk;
+            std::fill(g_disp.card.vram.begin(), g_disp.card.vram.end(), 0xcc);
+            const bool ok = m.base.hw_set_mode(&m.base, wh[0], wh[1], depth);
+            check(ok == want, "%s: mode set %d", w2, ok);
+            if (!ok) continue;
+            check(m.base.depth() == depth && m.base.width == wh[0], "%s: screen", w2);
+            check_tvp_mode(m, w2);
+            check_2d(m, w2);
+            const uint32_t unit = m.interleave ? 8u : 4u, off = m.base.pitch * 10u;
+            const bool flip = m.base.hw_set_scanout(&m.base, off, true);
+            const uint32_t sa = g_disp.crtc[0x0d] | g_disp.crtc[0x0c] << 8 | (g_disp.ecrt[0] & 0x0fu) << 16;
+            check(flip && sa * unit == off, "%s: scanout at %u, start address %u", w2, off, sa);
+            check(!m.base.hw_set_scanout(&m.base, unit / 2u, false), "%s: scanout at %u refused", w2, unit / 2u);
+            (void)m.base.hw_set_scanout(&m.base, 0, false);
+        }
+}
+
+// Without DDC answer: 1024x768 and the sizes the board shows at its clock limit
+void test_tvp_no_monitor() {
+    for (const uint16_t dev : {abi::kPciDevMatrox2064W, abi::kPciDevMatrox2164W}) {
+        const fb::mga::MgaChip* chip = fb::mga::mga_chip(dev);
+        char what[64];
+        snprintf(what, sizeof(what), "%s without monitor", chip->name);
+        g_where = what;
+        fb::MgaDev& m = open_tvp({dev, 8u << 20, dev == abi::kPciDevMatrox2064W ? 8u << 20 : 16u << 20, true, false}, {});
+        check(!m.edid.valid && fb::mga::mga_first_mode(&m) && m.base.width == 1024 && m.base.height == 768, "%s: init", what);
+        gpu::Vec<abi::DrmModeInfo> list;
+        m.base.hw_get_modes(&m.base, list);
+        bool pref = false, fit = true;
+        for (size_t i = 0; i < list.size(); ++i) {
+            pref |= list[i].width == 1024 && list[i].height == 768 && (list[i].flags & abi::kDrmModeFlagPreferred);
+            fit &= list[i].clock_khz <= chip->max_pixclk && list[i].width <= 2048;
+        }
+        check(list.size() >= 8 && pref && fit, "%s: %zu modes", what, list.size());
+    }
+}
+
 // The memory probe of the other chips: in steps of 2 MiB up to the aperture, with and without repeated memory
 void test_probe_vram() {
     struct Case {
@@ -501,6 +704,15 @@ int main() {
     test_no_monitor();
     test_bmc_timeout();
     test_limits();
+    test_tvp_pll();
+    static constexpr TvpBoard kTvp[] = {
+        {abi::kPciDevMatrox2064W, 2u << 20, 8u << 20, true, false},   {abi::kPciDevMatrox2064W, 4u << 20, 8u << 20, true, true},
+        {abi::kPciDevMatrox2064W, 8u << 20, 8u << 20, false, false},  {abi::kPciDevMatrox2064W, 4u << 20, 16u << 20, false, false},
+        {abi::kPciDevMatrox2164W, 4u << 20, 16u << 20, true, false},  {abi::kPciDevMatrox2164W, 8u << 20, 16u << 20, false, true},
+        {abi::kPciDevMatrox2164W, 16u << 20, 16u << 20, true, false}, {abi::kPciDevMatrox2164W_AGP, 16u << 20, 32u << 20, false, false},
+    };
+    for (const TvpBoard& b : kTvp) test_tvp_board(b);
+    test_tvp_no_monitor();
     test_probe_vram();
     printf("MGA SERVER TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);

@@ -653,7 +653,76 @@ struct Display {
     uint8_t pll_regs[3] = {}; // m, n, p as written last
     std::vector<std::string> events;
     std::function<void(const std::string&)> error;
+    // TI TVP3026 of the Millennium boards: indexed registers, pixel, memory and loop PLLs (N, M, P, status) behind one
+    // address register, cursor RAM, colours and position
+    bool tvp = false;
+    uint8_t tvp_reg[64] = {}, tvp_pll[3][3] = {}, tvp_pll_addr = 0, cur_ram[1024] = {}, cur_col[4][3] = {}, cur_pos[4] = {};
+    uint32_t cur_col_at = 0, cur_ram_at = 0, cur_ram_outside_blank = 0, insts1_reads = 0, tvp_pll_running = 0;
+    bool in_blank = false;
+
     void fail(const std::string& s) { error(s); }
+    // The TVP3026 PLL output in Hz: VCO = 8 * 14.31818 MHz * (65 - M) / (65 - N), 110 to 220 MHz, divided by 2^P
+    struct TvpClock {
+        bool ok;
+        double vco, hz;
+    };
+    TvpClock tvp_clock(int pll) const {
+        const uint32_t n = tvp_pll[pll][0] & 0x3fu, m = tvp_pll[pll][1] & 0x3fu, p = tvp_pll[pll][2] & 3u;
+        if (n < 40 || n > 62 || m < 1 || m > 62) return {false, 0, 0}; // 65 - N from 3 to 25, 65 - M to 64
+        const double vco = 8 * 14.31818e6 * (65 - m) / (65 - n);
+        return {vco >= 110e6 && vco <= 220e6, vco, vco / (1u << p)};
+    }
+    uint8_t tvp_read(uint8_t i) {
+        const int pll = i == 0x2d ? 0 : i == 0x2e ? 1 : i == 0x2f ? 2 : -1;
+        if (pll >= 0) {
+            const uint32_t at = tvp_pll_addr >> (2 * pll) & 3u;
+            if (at == 3) return pll == 2 || tvp_clock(pll).ok ? 0x40 : 0x00; // locked
+            return tvp_pll[pll][at];
+        }
+        if (i == 0x2b) { // GENIO: an output at 1 in 0x2a pulls its line low; the monitor holds SDA
+            uint8_t v = static_cast<uint8_t>(tvp_reg[0x2b] & ~(ddc_sda | ddc_scl));
+            if (!(tvp_reg[0x2a] & ddc_sda) && ddc.line_sda()) v |= ddc_sda;
+            if (!(tvp_reg[0x2a] & ddc_scl)) v |= ddc_scl;
+            return v;
+        }
+        if (i == 0x01) return 0x21; // revision B or later
+        if (i == 0x3f) return 0x26;
+        return i < 64 ? tvp_reg[i] : 0;
+    }
+    void tvp_write(uint8_t i, uint8_t v) {
+        if (i >= 64) return fail("TVP3026 index beyond 0x3f");
+        const int pll = i == 0x2d ? 0 : i == 0x2e ? 1 : i == 0x2f ? 2 : -1;
+        if (pll >= 0) { // writes step the index of their PLL to the status, which stays
+            const uint32_t at = tvp_pll_addr >> (2 * pll) & 3u;
+            if (at == 3) return fail("TVP3026 PLL status written");
+            if (pll == 0 && sequencer_runs()) ++tvp_pll_running, fail("TVP3026 pixel PLL written while the sequencer runs");
+            if (pll == 0) changed("pixel PLL");
+            tvp_pll[pll][at] = v;
+            tvp_pll_addr = static_cast<uint8_t>((tvp_pll_addr & ~(3u << (2 * pll))) | (at + 1) << (2 * pll));
+            return;
+        }
+        if (i == 0x2c) return void(tvp_pll_addr = v);
+        tvp_reg[i] = v;
+        if (i == 0x06) cur_ram_at = (cur_ram_at & 0xffu) | (v >> 2 & 3u) << 8;
+        if (i == 0x2a || i == 0x2b) ddc.update(!(tvp_reg[0x2a] & ddc_scl), !(tvp_reg[0x2a] & ddc_sda));
+    }
+    bool tvp_w8(uint32_t off, uint8_t v) {
+        switch (off) {
+        case 0x3c00: dac_i = v, pal_at = v * 3u, cur_ram_at = (cur_ram_at & 0x300u) | v; return true;
+        case 0x3c04: cur_col_at = (v & 3u) * 3u; return true;
+        case 0x3c05: cur_col[cur_col_at / 3 % 4][cur_col_at % 3] = v, ++cur_col_at; return true;
+        case 0x3c0a: tvp_write(dac_i, v); return true;
+        case 0x3c0b: // A9:A8 of the address carry into XCURCTRL
+            if (!in_blank) ++cur_ram_outside_blank;
+            cur_ram[cur_ram_at & 1023u] = v, cur_ram_at = (cur_ram_at + 1) & 1023u;
+            tvp_reg[0x06] = static_cast<uint8_t>((tvp_reg[0x06] & 0xf3u) | (cur_ram_at >> 8) << 2);
+            return true;
+        case 0x3c0c: case 0x3c0d: case 0x3c0e: case 0x3c0f: cur_pos[off - 0x3c0c] = v; return true;
+        default: return false;
+        }
+    }
+    int32_t cursor_x() const { return (cur_pos[0] | (cur_pos[1] & 15) << 8) - 64; }
+    int32_t cursor_y() const { return (cur_pos[2] | (cur_pos[3] & 15) << 8) - 64; }
     bool sequencer_runs() const { return seq[0] & 2; }
     bool pll_drives_display() const { // the G200 and G200SE have three sets, clksel 3 takes set C
         using fb::mga::MgaPll;
@@ -716,13 +785,15 @@ struct Display {
         case 0x1fd5: return crtc[crtc_i & 63];
         case 0x1fdf: return ecrt[ecrt_i & 63];
         case 0x1fcc: return misc;
-        case 0x3c0a: return dac_read(dac_i);
+        case 0x3c0a: return tvp ? tvp_read(dac_i) : dac_read(dac_i);
+        case 0x1fda: return in_blank = ++insts1_reads >> 1 & 1, static_cast<uint8_t>(in_blank); // display enable: blanking every other pair
         case 0x1e16: return 0; // the drawing engine idle
         case 0x1e20: return static_cast<uint8_t>(sequencer_runs() ? vcount += 2 : vcount);
         default: return bytes[off & 0x3fff];
         }
     }
     void w8(uint32_t off, uint8_t v) {
+        if (tvp && tvp_w8(off, v)) return;
         switch (off) {
         case 0x1fc4: seq_i = v; break;
         case 0x1fc5:

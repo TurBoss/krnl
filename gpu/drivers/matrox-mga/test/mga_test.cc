@@ -12,6 +12,7 @@
 #include "drivers/matrox-mga/mga_3d.cc"
 #include "drivers/matrox-mga/mga_pll.cc"
 #include "drivers/matrox-mga/mga_server.cc"
+#include "drivers/matrox-mga/mga_tvp3026.cc"
 namespace fb { using namespace mga; }
 #include "drivers/matrox-mga/test/emu.h"
 #include <set>
