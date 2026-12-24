@@ -1,4 +1,4 @@
-// PS3 RSX display under LV1: ps3av modes, scanout flips of both heads, hardware cursor
+// PS3 RSX display under LV1: ps3av modes, scanout flips of both heads with flip/vblank interrupts, hardware cursor
 // Display part of René's ps3rsx DRM driver (ps3rsx_kms.c), on the PS3 HAL's platform device and calls.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
@@ -21,6 +21,13 @@ constexpr uint64_t kCursorInit = 1, kCursorOffset = 2, kCursorPos = 3, kCursorOn
 constexpr uint32_t kCursorDim = 64, kHeads = 2;
 constexpr uint64_t kCursorBytes = kCursorDim * kCursorDim * 4u, kCursorReserve = 64u << 10;
 
+// driver_info layout and interrupt bits [ps3rsx_drv.h:65-104]; ps3rsx watches head 1
+constexpr uint32_t kDiSize = 128u << 10, kDiHead = 0x10b8, kDiHeadStride = 0x40, kDiHeadVblank = 0x30, kDiIrqMask = 0x12c0;
+constexpr uint32_t kIrqHead = 1;
+constexpr uint32_t kIrqVsync = 1u << kIrqHead, kIrqGraphError = 1u << 2, kIrqFlip = 1u << (3 + kIrqHead);
+constexpr uint32_t kFlipWaitMs = 100; // five frames at 50 Hz
+constexpr uint32_t kRegionDriverInfo = 1; // kDevMapPlatform aux[2] of the HAL's regions 1-4
+
 struct RsxDev {
     FbDev base{};
     abi::IoRing* ring = nullptr;
@@ -34,6 +41,13 @@ struct RsxDev {
     int32_t shift_x = -1, shift_y = -1; // of the image now in local memory
     bool cursor_on = false;
     char info[96]{};
+    volatile uint8_t* di = nullptr; // driver_info, big-endian
+    uint32_t irq = 0;               // claimed line, 0: polled
+    uint32_t irq_mask = 0;
+    bool flip_pending = false;
+    uint32_t flip_off = 0;
+    uint64_t flip_vblank = 0;
+    uint64_t vblanks = 0, flips = 0, flips_irq = 0, flips_vblank = 0, flips_timeout = 0, graph_errors = 0;
 };
 
 RsxDev g_rsx;
@@ -50,6 +64,74 @@ bool attribute(RsxDev& d, uint64_t attr, uint64_t a, uint64_t b, uint64_t c = 0,
     pc.op = abi::kRsxAttribute;
     pc.arg[0] = attr, pc.arg[1] = a, pc.arg[2] = b, pc.arg[3] = c, pc.arg[4] = e;
     return rsx_call(d, pc) == abi::kErrOk;
+}
+
+constexpr uint32_t be32(uint32_t v) {
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return __builtin_bswap32(v);
+#else
+    return v;
+#endif
+}
+
+uint32_t di_read32(const RsxDev& d, uint32_t off) { return be32(*reinterpret_cast<const volatile uint32_t*>(d.di + off)); }
+
+uint64_t head_vblank(const RsxDev& d) {
+    const uint32_t at = kDiHead + kIrqHead * kDiHeadStride + kDiHeadVblank;
+    return uint64_t{di_read32(d, at)} << 32 | di_read32(d, at + 4);
+}
+
+// LV1 raises the context outlet only for bits set in driver_info's mask
+void irq_mask_set(RsxDev& d, uint32_t mask) {
+    if (!d.di || mask == d.irq_mask) return;
+    *reinterpret_cast<volatile uint32_t*>(d.di + kDiIrqMask) = be32(mask);
+    usr::io_mb();
+    d.irq_mask = mask;
+}
+
+// Reads and clears the context's interrupt status; a flip is done on its interrupt or a later vblank (ps3rsx_kms_irq)
+void service(RsxDev& d) {
+    abi::PlatformCall pc{};
+    pc.op = abi::kRsxIntr;
+    const uint32_t status = rsx_call(d, pc) == abi::kErrOk ? static_cast<uint32_t>(pc.ret[0]) : 0u;
+    if (status & kIrqVsync) ++d.vblanks;
+    if (status & kIrqGraphError) ++d.graph_errors;
+    if (!d.flip_pending) return;
+    if (status & kIrqFlip) ++d.flips_irq;
+    else if (d.di && head_vblank(d) > d.flip_vblank) ++d.flips_vblank;
+    else return;
+    d.flip_pending = false;
+    irq_mask_set(d, d.irq_mask & ~kIrqVsync);
+}
+
+void rsx_irq(FbDev* self) { service(*reinterpret_cast<RsxDev*>(self)); }
+
+bool wait_flip(RsxDev& d) {
+    for (uint32_t waited = 0; d.flip_pending; ++waited) {
+        service(d);
+        if (!d.flip_pending) break;
+        if (waited >= kFlipWaitMs) {
+            ++d.flips_timeout, d.flip_pending = false;
+            irq_mask_set(d, d.irq_mask & ~kIrqVsync);
+            return false;
+        }
+        usr::sleep_ms(*d.ring, 1);
+    }
+    return true;
+}
+
+// The flip latches at the next vblank of each head (display sync mode 2 of the HAL)
+bool flip(RsxDev& d, uint32_t vram_off) {
+    if (d.flip_pending) (void)wait_flip(d);
+    usr::io_mb();
+    irq_mask_set(d, d.irq_mask | kIrqVsync);
+    d.flip_vblank = d.di ? head_vblank(d) : 0;
+    bool ok = true;
+    for (uint32_t head = 0; head < kHeads; ++head) ok &= attribute(d, kAttrFlip, head, vram_off);
+    d.flip_pending = ok, d.flip_off = vram_off;
+    if (ok) ++d.flips;
+    else irq_mask_set(d, d.irq_mask & ~kIrqVsync);
+    return ok;
 }
 
 // The AV manager's port through the HAL, whose calls do not wait: retries with a sleep here
@@ -99,11 +181,39 @@ void apply_mode(RsxDev& d, const av::Mode& m) {
     d.base.fb_bytes = size_t{d.base.pitch} * m.height;
 }
 
-bool rsx_set_scanout(FbDev* self, uint32_t vram_off, bool) {
+// Retires a queued flip of the same offset, else flips; with vsync it returns once the image is shown
+bool rsx_set_scanout(FbDev* self, uint32_t vram_off, bool vsync) {
     RsxDev& d = *reinterpret_cast<RsxDev*>(self);
-    bool ok = true;
-    for (uint32_t head = 0; head < kHeads; ++head) ok &= attribute(d, kAttrFlip, head, vram_off);
-    return ok;
+    if (d.flip_pending && d.flip_off == vram_off) return wait_flip(d), true;
+    if (!flip(d, vram_off)) return false;
+    if (vsync) (void)wait_flip(d);
+    return true;
+}
+
+bool rsx_queue_scanout(FbDev* self, uint32_t vram_off) { return flip(*reinterpret_cast<RsxDev*>(self), vram_off); }
+
+bool rsx_scanout_pending(FbDev* self) {
+    RsxDev& d = *reinterpret_cast<RsxDev*>(self);
+    if (d.flip_pending) service(d);
+    return d.flip_pending;
+}
+
+void rsx_stop(FbDev* self) {
+    RsxDev& d = *reinterpret_cast<RsxDev*>(self);
+    if (d.flip_pending) (void)wait_flip(d);
+    irq_mask_set(d, 0);
+}
+
+void rsx_status(FbDev* self, gpu::Vec<char>& out) {
+    const RsxDev& d = *reinterpret_cast<const RsxDev*>(self);
+    auto s = [&](const char* t) { (void)out.append(t, usr::cstr_len(t)); };
+    auto u = [&](uint64_t v) {
+        char b[24];
+        (void)out.append(b, usr::append_uint(b, 0, v));
+    };
+    s(" mode="), u(d.mode_id & av::kModeMask), s(" irq="), s(d.irq ? "plug" : "poll"), s(" flips="), u(d.flips);
+    s(" flips_irq="), u(d.flips_irq), s(" flips_vblank="), u(d.flips_vblank), s(" flips_timeout="), u(d.flips_timeout);
+    s(" vblanks="), u(d.vblanks), s(" graph_errors="), u(d.graph_errors);
 }
 
 // Broadcast modes are always driven at their native resolution (ps3rsx_kms.c atomic_enable)
@@ -213,6 +323,18 @@ FbDev* probe_sony_rsx(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
     b.hw_set_mode = rsx_set_mode;
     b.hw_get_modes = rsx_get_modes;
     b.hw_set_scanout = rsx_set_scanout;
+    b.hw_queue_scanout = rsx_queue_scanout;
+    b.hw_scanout_pending = rsx_scanout_pending;
+    b.hw_stop = rsx_stop;
+    b.hw_status = rsx_status;
+
+    abi::PlatformDevInfo di{};
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&di), sizeof(di), abi::kDevMapPlatform, 101);
+    q.aux[0] = d.index, q.aux[1] = abi::kPlatformSonyRsx, q.aux[2] = kRegionDriverInfo;
+    if (usr::ring_call(ring, q) == 0 && di.mmio_va && di.mmio_size >= kDiSize) d.di = reinterpret_cast<volatile uint8_t*>(di.mmio_va);
+    if (d.di && dev.irq && usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, dev.irq, 0, 0, 0, 102)) == 0)
+        d.irq = dev.irq, b.wake_irq = dev.irq, b.hw_irq = rsx_irq;
+    irq_mask_set(d, kIrqFlip | kIrqGraphError);
 
     // Without a boot mode (no console in the HAL) the AV manager picks one as at boot, 60 Hz region
     const av::Mode* m = av::mode(d.mode_id);
@@ -224,7 +346,7 @@ FbDev* probe_sony_rsx(abi::IoRing& ring, const abi::PlatformDevInfo& dev) {
         m = av::mode(id);
     }
     apply_mode(d, *m);
-    if (!rsx_set_scanout(&b, static_cast<uint32_t>(boot_offset), false)) return nullptr;
+    if (!rsx_set_scanout(&b, static_cast<uint32_t>(boot_offset), true)) return nullptr;
 
     for (uint32_t head = 0; head < kHeads; ++head) attribute(d, kAttrCursor, head, kCursorInit, 0);
     for (uint64_t i = 0; i < kCursorBytes / 4; ++i) reinterpret_cast<volatile uint32_t*>(d.vram + d.cursor_off)[i] = 0;
