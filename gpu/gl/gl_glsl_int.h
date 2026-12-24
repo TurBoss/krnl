@@ -159,6 +159,10 @@ struct FfUnitKey {
 // Vertex outputs of a fixed-function vertex stage feeding a fragment program: texture coordinate sets (bits
 // 0-7), the secondary colour and the fog coordinate (the positive eye distance or GL_FOG_COORD)
 constexpr uint32_t kFfIoSecondary = 1u << 8, kFfIoFog = 1u << 9;
+// Fields of FfKey::state: alpha test code (ff_alpha_code), fog mode code (ff_fog_code), colour sum without
+// lighting, fog coordinate from GL_FOG_COORD, fragment colours not clamped
+constexpr uint32_t kFfAlphaShift = 8, kFfFogShift = 11;
+constexpr uint64_t kFfColorSum = uint64_t{1} << 24, kFfFogCoord = uint64_t{1} << 46, kFfNoClamp = uint64_t{1} << 47;
 // Fixed-function program key: state bits, texgen mode codes per coordinate set (3 bits per coordinate)
 struct FfKey {
     uint64_t  state = 0;

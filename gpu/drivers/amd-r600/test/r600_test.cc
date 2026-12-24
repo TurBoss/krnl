@@ -196,6 +196,7 @@ void test_window_depth(CardKind kind) {
 } // namespace
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IOLBF, 0); // the lines before an abort reach the log
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
@@ -219,6 +220,10 @@ int main(int argc, char** argv) {
             part("pictures", [&] { test_pictures(rounds); });
             part("alpha ties", [] { test_alpha_tie(); });
             part("largest level of detail", [] { test_max_lod(); });
+            if (pipe)
+                printf("%s: %llu batches with libGL's programs, %llu with soft_card's (more units than libGL has)\n", g_rig.name.c_str(),
+                       static_cast<unsigned long long>(pipe_tris::g_gl_draws), static_cast<unsigned long long>(pipe_tris::g_soft_draws));
+            pipe_tris::g_gl_draws = pipe_tris::g_soft_draws = 0;
         }
     printf("R600 TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);

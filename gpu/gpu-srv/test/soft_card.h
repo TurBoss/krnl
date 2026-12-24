@@ -188,7 +188,8 @@ struct Prog {
     int unit[kUnits]; // IR sampler of each t<u>
     Prog() { std::fill(std::begin(unit), std::end(unit), -1); }
 };
-inline std::unique_ptr<Prog> build(const std::string& vs, const std::string& fs) {
+// Samplers are named <prefix><unit>
+inline std::unique_ptr<Prog> build(const std::string& vs, const std::string& fs, const char* prefix = "t") {
     G::Shader a, b;
     G::Options o;
     o.max_version = 130;
@@ -209,7 +210,7 @@ inline std::unique_ptr<Prog> build(const std::string& vs, const std::string& fs)
         abort();
     }
     for (const G::SamplerUnit& s : r->p.samplers)
-        r->unit[atoi(r->p.str(r->p.uniforms[s.uniform].name) + 1)] = s.unit[1];
+        r->unit[atoi(r->p.str(r->p.uniforms[s.uniform].name) + strlen(prefix))] = s.unit[1];
     const gpu::shader::Module* m[2] = {&r->p.vs, &r->p.fs};
     for (int i = 0; i < 2; ++i) {
         gpu::Vec<uint8_t> w;

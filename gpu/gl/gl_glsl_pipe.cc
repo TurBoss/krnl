@@ -2155,9 +2155,9 @@ FfKey ff_state_key(uint32_t pix, uint32_t pvm) {
     }
     const uint32_t af = ff_alpha_code(g);
     const uint32_t fm = ff_fog_code(g);
-    const uint64_t noclamp = fragment_clamp(g) ? 0u : uint64_t{1} << 47;
+    const uint64_t noclamp = fragment_clamp(g) ? 0u : kFfNoClamp;
     if (pix) {
-        k.state = (af << 8) | (fm << 11) | noclamp | uint64_t{pix} << 48;
+        k.state = (af << kFfAlphaShift) | (fm << kFfFogShift) | noclamp | uint64_t{pix} << 48;
         return k;
     }
     const uint32_t lit = g.lighting_en ? 1u : 0u;
@@ -2183,9 +2183,9 @@ FfKey ff_state_key(uint32_t pix, uint32_t pvm) {
     const uint32_t sum = g.color_sum_en ? 1u : 0u;
     for (uint32_t u = 0; u < kFfPipeUnits; ++u)
         if (k.unit[u].mode) k.gen[u] = ff_gen_codes(g.tex_units[u]);
-    k.state = (af << 8) | (fm << 11) | (lit << 13) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum << 24) | (clip << 25) |
+    k.state = (af << kFfAlphaShift) | (fm << kFfFogShift) | (lit << 13) | (lm << 14) | (cm << 22) | (nrm << 23) | (csum ? kFfColorSum : 0u) | (clip << 25) |
               uint64_t{sum} << 31 | lmodel << 32 | uint64_t{S()->points && point_attenuated(g)} << 44 |
-              uint64_t{g.fog_coord_src == GL_FOG_COORD ? 1u : 0u} << 46 | noclamp;
+              (g.fog_coord_src == GL_FOG_COORD ? kFfFogCoord : 0u) | noclamp;
     return k;
 }
 

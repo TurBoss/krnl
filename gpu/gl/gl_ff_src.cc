@@ -100,25 +100,25 @@ void ff_tex_env(Vec<char>& fs, const FfKey& key, uint32_t u) {
         if (has_a) add("    c.a *= t.a;\n");
         break;
     }
-    add(key.state >> 47 & 1u ? "  }\n" : "    c = clamp(c, 0.0, 1.0);\n  }\n");
+    add(key.state & kFfNoClamp ? "  }\n" : "    c = clamp(c, 0.0, 1.0);\n  }\n");
 }
 
 void build_ff_sources(const FfKey& fk, Vec<char>& vs, Vec<char>& fs) {
     const uint64_t key = fk.state;
-    const uint32_t af = (key >> 8) & 7u;
-    const uint32_t fm = (key >> 11) & 3u;
+    const uint32_t af = (key >> kFfAlphaShift) & 7u;
+    const uint32_t fm = (key >> kFfFogShift) & 3u;
     const bool lit = ((key >> 13) & 1u) != 0u;
     const uint32_t lm = (key >> 14) & 0xFFu;
     const bool cm = ((key >> 22) & 1u) != 0u;
     const bool nrm = ((key >> 23) & 1u) != 0u;
-    const bool csum = ((key >> 24) & 1u) != 0u;
+    const bool csum = (key & kFfColorSum) != 0u;
     const uint32_t clip = (key >> 25) & 0x3Fu;
     const bool sum = ((key >> 31) & 1u) != 0u;
-    const bool fog_coord = ((key >> 46) & 1u) != 0u; // GL_FOG_COORD_SRC is GL_FOG_COORD
+    const bool fog_coord = (key & kFfFogCoord) != 0u; // GL_FOG_COORD_SRC is GL_FOG_COORD
     const bool two_side = ((key >> 32) & 1u) != 0u, local = ((key >> 33) & 1u) != 0u, sep = ((key >> 34) & 1u) != 0u;
     const uint32_t cm_bits = static_cast<uint32_t>(key >> 35) & 0xfu, cm_faces = static_cast<uint32_t>(key >> 39) & 3u;
     const uint32_t pix = static_cast<uint32_t>(key >> 48) & 3u;
-    const bool attenuate = (key >> 44 & 1u) != 0u, noclamp = (key >> 47 & 1u) != 0u;
+    const bool attenuate = (key >> 44 & 1u) != 0u, noclamp = (key & kFfNoClamp) != 0u;
 
     // --- Vertex shader ---
     if (pix) {
