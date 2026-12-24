@@ -16,6 +16,9 @@
 #define KRNL_SPSR_EL2H    0x3c9
 #define KRNL_ICC_SRE_EL2  s3_4_c12_c9_5
 #define KRNL_ICH_HCR_EL2  s3_4_c12_c11_0
+#define KRNL_ICH_VTR_EL2  s3_4_c12_c11_1
+#define KRNL_ICH_VMCR_EL2 s3_4_c12_c11_7
+#define KRNL_ICC_SRE_ENABLE 8        // ICC_SRE_EL2: EL1 has ICC_SRE_EL1; without it the register traps
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>
@@ -41,6 +44,7 @@ constexpr unsigned kVttbrVmidShift = 48;
 // A descriptor of the second stage
 constexpr uint64_t kS2Valid = 1, kS2Table = 2; // with kS2Valid: a table, or at the last level a page
 constexpr uint64_t kS2MemNormal = 0xFu << 2;   // MemAttr: Normal, write-back cacheable
+constexpr uint64_t kS2MemDevice = 1u << 2;     // MemAttr: Device-nGnRE
 constexpr uint64_t kS2Read = 1u << 6, kS2Write = 1u << 7, kS2Inner = 3u << 8, kS2Af = 1u << 10, kS2Xn = 1ull << 54;
 constexpr uint64_t kS2Address = 0x0000'FFFF'FFFF'F000;
 
@@ -64,6 +68,7 @@ constexpr uint64_t kIssSysRegister = iss_sys(3, 7, 15, 15, 7);
 constexpr uint64_t kSysIdSpace = iss_sys(3, 0, 0, 0, 0), kSysIdSpaceMask = iss_sys(3, 7, 15, 8, 0); // CRm 1 .. 7 of it: the ID registers
 constexpr uint64_t kSysActlrEl1 = iss_sys(3, 0, 1, 0, 1);
 constexpr uint64_t kSysCntpTval = iss_sys(3, 3, 14, 2, 0), kSysCntpCtl = iss_sys(3, 3, 14, 2, 1), kSysCntpCval = iss_sys(3, 3, 14, 2, 2);
+constexpr uint64_t kSysIccSgi1r = iss_sys(3, 0, 12, 11, 5), kSysIccSgi0r = iss_sys(3, 0, 12, 11, 7), kSysIccSre = iss_sys(3, 0, 12, 12, 5);
 constexpr uint64_t kSysOp0Mask = iss_sys(3, 0, 0, 0, 0), kSysOp0Debug = iss_sys(2, 0, 0, 0, 0);
 // DC ISW, CSW and CISW: op0 1, op1 0, CRn 7, op2 2, with CRm 6, 10 and 14
 constexpr uint64_t kSysDcSetWay = iss_sys(1, 0, 7, 2, 2), kSysDcSetWayMask = iss_sys(3, 7, 15, 3, 7);
@@ -87,6 +92,9 @@ constexpr uint64_t kSctlrSpan = 1u << 23, kSctlrDssbs = 1ull << 44; // PAN stays
 constexpr uint64_t kEsrUnknown = kEsrIl; // EC 0: an instruction that is not defined
 
 constexpr uint64_t kMpidrRes1 = 1u << 31;
+
+// ISR_EL1: an interrupt of the host is pending
+constexpr uint64_t kIsrPending = 7u << 6;
 
 // CNTV_CTL_EL0
 constexpr uint64_t kTimerEnable = 1, kTimerMask = 2, kTimerStatus = 4;

@@ -43,7 +43,8 @@ struct VmExit {
 // VmRun::flags
 constexpr uint32_t kVmRunGprs = 1u << 0; // x[] and pc go to the guest
 constexpr uint32_t kVmRunMmio = 1u << 1; // the access that exited is done (a load or MRS read `load`): pc goes behind it
-constexpr uint32_t kVmRunIrqs = 1u << 2; // irq_clear, then irq_set change the lines
+constexpr uint32_t kVmRunIrqs = 1u << 2; // irq_clear, then irq_set change the lines; not with the kernel's interrupt controller
+constexpr uint32_t kVmRunWait = 1u << 3; // with that controller: the vCPU first waits for an interrupt, as after WFI
 
 struct VmRun {
     uint32_t flags;    // kVmRun*
@@ -55,6 +56,12 @@ struct VmRun {
     uint32_t pad;
     VmExit   exit;         // out
 };
+
+// kVmCreateIrqChip: aux[0] = address of the distributor, aux[1] = of the CPU interface (GICv2, kVmCapGicV2) or of the
+// redistributors (GICv3, kVmCapGicV3: two frames of 64 KiB for each vCPU), aux[2] = interrupts, the 32 private ones
+// of a CPU included. vCPU n of a guest with the controller has this in the affinity fields of its MPIDR_EL1.
+constexpr uint64_t vm_gic_affinity(uint32_t vcpu) { return (vcpu & 15u) | static_cast<uint64_t>(vcpu >> 4) << 8; }
+constexpr uint32_t kVmGicV2Cpus = 8;
 
 inline bool vm_exit_writes(const VmExit& e) { return e.mmio_write != 0; }
 inline void vm_run_again(VmRun& r) { r.flags = 0; } // after the kernel filled a page: the vCPU has all of it

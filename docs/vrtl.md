@@ -141,39 +141,41 @@ message interrupts.
 On `aarch64` where the kernel was started in EL2 ([vm.md](vm.md#aarch64)) `vrtl --kernel FILE` runs a Linux `Image`
 (Documentation/arch/arm64/booting.rst: loaded at its `text_offset` from the start of RAM, entered in EL1 with the MMU
 off and the device tree in `x0`) or an ELF kernel as krnl's, with the options of the RISC-V machine; `--smp` takes up
-to 8 CPUs, as many as a GICv2 has. The sources are in `user/vrtl/arm64/`. What both machines share is `board.cc`: the
+to 8 CPUs where the host has a GICv2, and as many as the kernel runs where it has a GICv3. The sources are in `user/vrtl/arm64/`. What both machines share is `board.cc`: the
 thread of the console with the 16550, the PCI bus, where the initrd and the device tree go, and the common nodes of
 the tree.
 
 | Address | What |
 |---|---|
-| `0x08000000` | GICv2 distributor: 64 interrupts, 32 of them shared |
+| `0x08000000` | GIC distributor: 64 interrupts, 32 of them shared |
 | `0x08010000` | GICv2 CPU interface |
+| `0x080A0000` | GICv3 redistributors, 128 KiB for each CPU |
 | `0x09000000` | 16550 UART (`ns16550a`), interrupt 33 |
 | `0x10000000` | PCI memory |
 | `0x3EFF0000` | PCI I/O ports, 64 KiB |
 | `0x3F000000` | PCI configuration space (ECAM), one bus |
 | `0x40000000` | RAM; the initrd at its end, the device tree below it |
 
-The interrupt controller is in `vrtl` (`arm64/gic.cc`, IHI 0048B): every access of the guest to it is an exit. It has
-no Security Extensions, all interrupts are of group 0 and arrive as the IRQ of the CPU, with 32 priorities, SGIs with
-their sender, edges and levels, and both ways to end an interrupt (`GICC_EOIR` alone, or with `GICC_DIR`). The VirtIO
-devices are PCI devices with interrupts 35 to 38.
+The interrupt controller is the [kernel's](vm.md#the-interrupt-controller), of the version of the host's GIC: a GICv2
+(`arm,gic-400`) or a GICv3 (`arm,gic-v3`) in the device tree, and no access of the guest to it is an exit to `vrtl`,
+which has no controller of its own (without the kernel's it does not start). `vrtl` tells the kernel the lines that
+change (`kVmSetIrq`): the UART's and those of the VirtIO devices, PCI devices with interrupts 35 to 38.
 
-Each CPU is a thread (`arm64/vcpu.cc`). The guest has its virtual timer from the kernel (interrupt 27): while the CPU
-waits in WFI the thread waits for it, from the timer's registers. The physical timer (interrupt 30, which krnl uses)
-traps and is emulated on the host's counter, which the guest reads without an exit (`arm64/sysreg.cc`). Debug
+Each CPU is a thread (`arm64/vcpu.cc`), which the kernel holds while the CPU waits in WFI. The guest has its virtual
+timer and its interrupt 27 from the kernel. The physical timer (interrupt 30, which krnl uses)
+traps and is emulated on the host's counter, which the guest reads without an exit (`arm64/sysreg.cc`): its thread
+runs the CPU until the timer is due at most, and tells the kernel the timer's line. Debug
 registers and `ACTLR_EL1` read as zero and ignore writes, as do the cache instructions by set and way; any other
 register that traps, as those of the PMU, gives the guest the exception of an undefined instruction. The ID registers
 are the kernel's to answer.
 
 The firmware is PSCI 1.0 (`arm64/psci.cc`, DEN 0022), called by HVC as the device tree says, or by SMC: `PSCI_VERSION`,
-`PSCI_FEATURES`, `CPU_ON`, `CPU_OFF`, `CPU_SUSPEND` (every state is a standby, as WFI), `AFFINITY_INFO`,
+`PSCI_FEATURES`, `CPU_ON`, `CPU_OFF`, `CPU_SUSPEND` (every state is a standby, as WFI: `kVmRunWait`), `AFFINITY_INFO`,
 `MIGRATE_INFO_TYPE`, `SYSTEM_OFF` and `SYSTEM_RESET`. No call makes a CPU wait for another one: `CPU_ON` leaves
 the entry for the thread of the CPU and returns, and TLB invalidations are broadcast by the hardware (`HCR_EL2.FB`), not
 calls as the remote fences of SBI.
 
-Not there: a GICv3 or message interrupts, a PL011, a real-time clock, a screen and input devices, AArch32 kernels,
+Not there: message interrupts (an ITS or a GICv2m frame), a PL011, a real-time clock, a screen and input devices, AArch32 kernels,
 hardware breakpoints and single steps in the guest (its debug registers are not there), and an initrd outside of the
 window that booting.rst asks for with more than 32 GiB of memory. Tested in QEMU (TCG) only, with `-cpu cortex-a57`
 and `max`.

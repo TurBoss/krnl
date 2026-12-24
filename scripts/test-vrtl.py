@@ -386,8 +386,8 @@ def qemu(kernel, disk, options, forward):
                 "-serial", "stdio", "-monitor", "none", "-no-reboot", "-bios", "default", "-global", "virtio-mmio.force-legacy=false",
                 "-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", "virtio-blk-device,drive=hd0",
                 "-netdev", net, "-device", "virtio-net-device,netdev=net0", "-kernel", kernel, "-append", "root=/dev/blk0"]
-    elif options.arch == "aarch64":  # emulated, with EL2 and a GICv2
-        args = ["qemu-system-aarch64", "-machine", "virt,virtualization=on", "-cpu", options.cpu, "-smp", "4", "-m", "1G", "-display", "none",
+    elif options.arch == "aarch64":  # emulated, with EL2 and a GICv2 or GICv3
+        args = ["qemu-system-aarch64", "-machine", f"virt,virtualization=on,gic-version={options.gic}", "-cpu", options.cpu, "-smp", "4", "-m", "1G", "-display", "none",
                 "-serial", "stdio", "-monitor", "none", "-no-reboot", "-global", "virtio-mmio.force-legacy=false",
                 "-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", "virtio-blk-device,drive=hd0",
                 "-netdev", net, "-device", "virtio-net-device,netdev=net0", "-kernel", kernel, "-append", "root=/dev/blk0"]
@@ -528,6 +528,7 @@ if __name__ == "__main__":
     parser.add_argument("--only", choices=("interface", "dos", "undefined", "linux", "smp", "share", "container", "krnl", "bridge", "screen"), help="run one of the tests")
     parser.add_argument("--accel", default="kvm")
     parser.add_argument("--cpu", help="QEMU's CPU model: host by default, for aarch64 cortex-a57")
+    parser.add_argument("--gic", choices=("2", "3"), default="2", help="aarch64: the version of the host's GIC, and so of the guests'")
     parser.add_argument("--bochs", metavar="PROGRAM", help="run this Bochs instead of QEMU")
     parser.add_argument("--bochs-cpu", help="its CPU model: one with EPT, for x86 one without")
     parser.add_argument("--bochs-display", default="nogui", help="its display library")

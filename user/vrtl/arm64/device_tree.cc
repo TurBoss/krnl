@@ -36,7 +36,7 @@ std::vector<uint8_t> Machine::device_tree(const char* cmdline, const Image& init
         t.begin(FdtWriter::node("cpu", i));
         t.property("device_type", "cpu");
         t.property("compatible", "arm,armv8");
-        t.property("reg", {i});
+        t.property("reg", {static_cast<uint32_t>(abi::vm_gic_affinity(i))});
         t.property("enable-method", "psci");
         t.end();
     }
@@ -48,7 +48,8 @@ std::vector<uint8_t> Machine::device_tree(const char* cmdline, const Image& init
     t.property("method", "hvc");
     t.end();
 
-    const uint32_t each = kFdtLevelHigh | ((1u << cpus()) - 1u) << kFdtPpiCpusShift;
+    // A GICv2 names the CPUs of a private interrupt
+    const uint32_t each = kFdtLevelHigh | (gic_v3() ? 0 : ((1u << cpus()) - 1u) << kFdtPpiCpusShift);
     std::vector<uint32_t> timers;
     // In the order of the binding: secure physical, physical, virtual, hypervisor
     for (const uint32_t ppi : {hw::arm::kSecureTimerPpi, hw::arm::kPhysicalTimerPpi, hw::arm::kVirtualTimerPpi, hw::arm::kHypervisorTimerPpi})
@@ -60,8 +61,13 @@ std::vector<uint8_t> Machine::device_tree(const char* cmdline, const Image& init
 
     static constexpr char kGicNames[] = "arm,gic-400\0arm,cortex-a15-gic";
     t.begin(FdtWriter::node("interrupt-controller", kGicDistributor));
-    t.bytes("compatible", kGicNames, sizeof(kGicNames));
-    t.property("reg", {high(kGicDistributor), low(kGicDistributor), 0, kDEnd, high(kGicCpu), low(kGicCpu), 0, kCEnd});
+    if (gic_v3()) {
+        t.property("compatible", "arm,gic-v3");
+        t.property("reg", {high(kGicDistributor), low(kGicDistributor), 0, kDEndV3, high(kGicRedistributors), low(kGicRedistributors), 0, cpus() * kREnd});
+    } else {
+        t.bytes("compatible", kGicNames, sizeof(kGicNames));
+        t.property("reg", {high(kGicDistributor), low(kGicDistributor), 0, kDEnd, high(kGicCpu), low(kGicCpu), 0, kCEnd});
+    }
     t.property("#interrupt-cells", {3});
     t.property("#address-cells", {0});
     t.property("interrupt-controller");

@@ -19,12 +19,15 @@ constexpr uint64_t kOldTextOffset = 0x80000, kMaxTree = 0x200000;
 } // namespace
 
 Machine::Machine(Vm& vm, Console& console, PciBus& pci, uint32_t cpus)
-    : Board(vm, console, pci), _gic(cpus, kPciIrq + PciBus::kLines - hw::gic::kPrivate) {
+    : Board(vm, console, pci) {
+    static_assert(kPciIrq + PciBus::kLines <= kLines);
     for (uint32_t i = 0; i < cpus; ++i) _cpus.push_back(std::make_unique<Vcpu>(*this, vm, i));
 }
 
 bool Machine::load(const Image& kernel, const Image& initrd, const char* cmdline) {
     if (!_vm.caps().counter_hz) return fputs("vrtl: the kernel does not tell the frequency of the counter\n", stderr), false;
+    if (!_vm.create_irq_chip(kGicDistributor, gic_v3() ? kGicRedistributors : kGicCpu, kLines))
+        return fputs("vrtl: the kernel has no interrupt controller for guests on this machine\n", stderr), false;
     uint64_t entry = 0, end = 0;
     if (!kernel.load_elf(_vm, entry, end)) {
         if (end) return false;
@@ -63,32 +66,23 @@ void Machine::join_cpus() {
     for (auto& c : _cpus) c->join();
 }
 
+// The kernel has the controller: it hears of the lines that change
+void Machine::set_line(uint32_t irq, bool on) {
+    if (_levels[irq - hw::gic::kPrivate] == on) return;
+    _levels[irq - hw::gic::kPrivate] = on;
+    _vm.set_irq(irq, on);
+}
+
 void Machine::update_lines() {
-    _gic.set_level(0, kUartIrq, _uart.irq());
+    set_line(kUartIrq, _uart.irq());
     bool lines[PciBus::kLines];
     pci_lines(lines);
-    for (uint32_t i = 0; i < PciBus::kLines; ++i) _gic.set_level(0, kPciIrq + i, lines[i]);
-    for (uint32_t i = 0; i < cpus(); ++i) _cpus[i]->set_irq(_gic.output(i));
+    for (uint32_t i = 0; i < PciBus::kLines; ++i) set_line(kPciIrq + i, lines[i]);
 }
 
-void Machine::set_private(uint32_t cpu, uint32_t irq, bool on) {
-    Guard guard(_mutex);
-    _gic.set_level(cpu, irq, on);
-    update_lines();
-}
-
-uint64_t Machine::device(uint32_t cpu, uint64_t gpa, bool write, uint32_t bytes, uint64_t v) {
-    uint32_t word = static_cast<uint32_t>(v);
+uint64_t Machine::device(uint64_t gpa, bool write, uint32_t bytes, uint64_t v) {
     if (gpa - kUart < kUartBytes) return uart_io(static_cast<uint32_t>(gpa - kUart), write, static_cast<uint8_t>(v));
-    const bool distributor = gpa - kGicDistributor < hw::gic::kDEnd;
-    if (distributor || gpa - kGicCpu < hw::gic::kCEnd) {
-        Guard guard(_mutex);
-        if (distributor) _gic.distributor(cpu, static_cast<uint32_t>(gpa - kGicDistributor), !write, bytes, word);
-        else if (bytes == sizeof(word)) _gic.cpu_interface(cpu, static_cast<uint32_t>(gpa - kGicCpu), !write, word);
-        update_lines();
-        return word;
-    }
-    return pci_io(gpa, kEcam, kPorts, write, bytes, word);
+    return pci_io(gpa, kEcam, kPorts, write, bytes, static_cast<uint32_t>(v));
 }
 
 } // namespace vrtl

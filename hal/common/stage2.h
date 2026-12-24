@@ -9,7 +9,8 @@
 namespace hal {
 
 // E is the format of an entry: valid(), is_leaf() of an entry of the middle level, phys(), table(), leaf() and
-// part(), the n-th page of a leaf of 2 MiB. With E::kLevels 4 the entries of the root are tables of 512 GiB.
+// part(), the n-th page of a leaf of 2 MiB; where devices are mapped, device() as well. With E::kLevels 4 the entries
+// of the root are tables of 512 GiB.
 template <class E> struct Stage2 {
     static constexpr uint64_t kPage = 4096, kMega = 512 * kPage, kGiga = 512 * kMega, kTop = 512 * kGiga;
 
@@ -46,6 +47,7 @@ template <class E> struct Stage2 {
     }
     template <class T> void destroy(T* p) const { free_pages(reinterpret_cast<uintptr_t>(p) - phys_ptr(0), 1); }
 
+    // M is Vm, or what a backend adds to it
     template <class M = Vm> M* create_vm(size_t root_pages) const {
         M* vm = create<M>();
         if (vm && !(vm->root = alloc_pages(root_pages))) destroy(vm), vm = nullptr;
@@ -55,7 +57,7 @@ template <class E> struct Stage2 {
     // V is the vCPU, with vm and next
     template <class V> V* create_vcpu(Vm& vm) const {
         V* v = create<V>();
-        if (v) v->vm = &vm, v->next = static_cast<V*>(vm.vcpus), vm.vcpus = v;
+        if (v) v->vm = static_cast<decltype(v->vm)>(&vm), v->next = static_cast<V*>(vm.vcpus), vm.vcpus = v;
         return v;
     }
 
@@ -121,6 +123,16 @@ template <class E> struct Stage2 {
 
     // hpa 0 takes the pages away. A page of 2 MiB that loses a part becomes a table, or with zap_on_oom nothing.
     bool map(Vm& vm, uint64_t max_gpa, uint64_t gpa, PhysAddr hpa, size_t pages, bool writable, bool zap_on_oom) const {
+        return put(vm, max_gpa, gpa, hpa, pages, zap_on_oom, [writable](PhysAddr pa, bool page) { return E::leaf(pa, writable, page); });
+    }
+
+    // Registers of a device of the host, which the guest reads and writes
+    bool map_device(Vm& vm, uint64_t max_gpa, uint64_t gpa, PhysAddr hpa, size_t pages) const {
+        return put(vm, max_gpa, gpa, hpa, pages, false, [](PhysAddr pa, bool page) { return E::device(pa, page); });
+    }
+
+    // leaf(pa, page) is the entry of a page of 4 KiB, or of 2 MiB
+    template <class F> bool put(Vm& vm, uint64_t max_gpa, uint64_t gpa, PhysAddr hpa, size_t pages, bool zap_on_oom, F leaf) const {
         if (gpa >= max_gpa || pages > (max_gpa - gpa) / kPage) return false;
         __atomic_add_fetch(&vm.changes, 1u, __ATOMIC_SEQ_CST);
         while (pages) {
@@ -135,7 +147,7 @@ template <class E> struct Stage2 {
             } else {
                 uint64_t& e = mid[(gpa / kMega) & 511];
                 if (in_mega == 512 && pages >= 512 && !(hpa & (kMega - 1)) && (!E::valid(e) || E::is_leaf(e))) {
-                    __atomic_store_n(&e, hpa ? E::leaf(hpa, writable, false) : 0, __ATOMIC_RELEASE);
+                    __atomic_store_n(&e, hpa ? leaf(hpa, false) : 0, __ATOMIC_RELEASE);
                     done = 512;
                 } else if (!E::valid(e) && !hpa) {
                     done = in_mega;
@@ -154,7 +166,7 @@ template <class E> struct Stage2 {
                     if (done == 1) {
                         uint64_t* const low = next(e, hpa != 0);
                         if (!low) return false;
-                        __atomic_store_n(&low[(gpa / kPage) & 511], hpa ? E::leaf(hpa, writable, true) : 0, __ATOMIC_RELEASE);
+                        __atomic_store_n(&low[(gpa / kPage) & 511], hpa ? leaf(hpa, true) : 0, __ATOMIC_RELEASE);
                     }
                 }
             }

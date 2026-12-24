@@ -546,7 +546,7 @@ struct ServiceEndpoint {
 };
 
 // What a blocked task waits for, when others have to find it by that. Replies use g_req_senders.
-enum class WaitOn : uint8_t { kNothing = 0, kPipe, kSpace, kTask, kChild, kFutex, kService, kDebug, kPosition, kSwap };
+enum class WaitOn : uint8_t { kNothing = 0, kPipe, kSpace, kTask, kChild, kFutex, kService, kDebug, kPosition, kSwap, kVcpu };
 
 constexpr uint8_t kStopJob = 1u << 0, kStopDebug = 1u << 1;
 
@@ -1076,6 +1076,8 @@ struct VcpuObject {
     bool kicked;
     uint32_t cpu;     // + 1, that is in vcpu_run without the kernel lock; it clears this without the lock too
     uint32_t entries; // of such a CPU
+    uint32_t resumer; // slot + 1 of the task whose kVmRun the kernel holds or repeats (VMs with an interrupt controller)
+    uint64_t limit_at; // of that kVmRun: the time of its limit_us, 0 for none
 };
 struct VmLazyRange { // memory of a kShmLazy object in a guest
     uint64_t gpa;
@@ -1089,6 +1091,7 @@ struct VmObject {
     hal::Vm* hal;
     uint32_t vcpu_count;
     bool has_pci;                 // a PCI device is attached through the IOMMU
+    bool irqchip;                 // the HAL has its interrupt controller
     uint8_t pci_bdf_count;
     uint16_t pci_bdfs[kMaxVmPciBdfs];
     kern::Table<VcpuObject> vcpus;
@@ -1431,7 +1434,7 @@ int32_t handle_ipc_recv(Task* t, const abi::Sqe& sqe);
 int32_t handle_ipc_reply(Task* t, const abi::Sqe& sqe);
 bool task_has_more_ipc(uint32_t owner_slot);
 int32_t handle_cap(Task* t, const abi::Sqe& sqe);
-int32_t handle_vm(Task* t, const abi::Sqe& sqe);
+int32_t handle_vm(Task* t, const abi::Sqe& sqe, bool* should_resched);
 int32_t dev_map_mmio_range(Task* t, hal::VirtAddr va, hal::PhysAddr pa,
                            size_t num_pages, bool* out_newly_mapped = nullptr);
 void dev_maps_forget(hal::AspaceId aspace);

@@ -78,7 +78,8 @@ the host: the guest gets the host's value of the fields in the list of
 [hal/common/arm_guest_id.h](../hal/common/arm_guest_id.h), and zero for all other fields and registers. So it sees
 what the CPU has of instructions, FP and SIMD, of the memory model (granules, ASIDs, PAN, hardware access flags; the
 physical address range is that of the second stage) and the number of breakpoints, but not what the stub does not
-switch or EL1 would need EL2 for: EL2 and EL3, AArch32 at EL1, the system registers of a GIC, RAS, SVE, SME, MPAM, AMU,
+switch or EL1 would need EL2 for: EL2 and EL3, AArch32 at EL1, the system registers of a GIC (but for a guest with the
+kernel's GICv3, below), RAS, SVE, SME, MPAM, AMU,
 MTE, pointer authentication, LS64, the PMU, SPE, trace, LORegions, WFxT, MOPS and the extended control registers.
 
 The second stage has a granule of 4 KiB with pages of 4 KiB and 2 MiB, three levels from level 1, and as many bits of
@@ -93,8 +94,8 @@ executed already needs the caller's own cache maintenance.
 | `kVmExitVmmcall` | HVC and SMC, with `x[]` = x0 .. x7; `esr` tells which | the call (PSCI of the guest); results in `x[]` with `kVmRunGprs` |
 | `kVmExitMmio` | a load or store where nothing is mapped, or a store to read-only memory | `mmio_size`, `mmio_write`, `mmio_data` tell it; `kVmRunMmio` completes it (`load` for a load) and steps over the instruction |
 | `kVmExitMsr` | MRS, MSR or a system instruction that traps, but no read of an ID register (`esr` has the register, `mmio_write` and `mmio_data` an MSR) | emulates it; `kVmRunMmio` completes it (`load` for MRS). For an undefined instruction it sets the registers of the exception instead (`kVmSetRegs`) |
-| `kVmExitHlt` | WFI | waits for what it would inject |
-| `kVmExitIntr` | a host interrupt, `limit_us`, `kVmKick`, the guest's virtual timer | looks at `timer_fired`, runs again |
+| `kVmExitHlt` | WFI; not with the kernel's interrupt controller | waits for what it would inject |
+| `kVmExitIntr` | a host interrupt, `limit_us`, `kVmKick`, the guest's virtual timer; with the kernel's interrupt controller `limit_us` and `kVmKick` alone | looks at `timer_fired`, runs again |
 | `kVmExitVendor` | all else (an SError as well) | `esr`, `far`, `hpfar` |
 
 The access of `kVmExitMmio` is what the syndrome describes (ISV: size, register, sign extension, 32 or 64 bits of the
@@ -102,7 +103,7 @@ register). Accesses it does not describe, as those with writeback, pairs and FP 
 kernel does not read the guest's instruction. The address of a store to read-only memory comes from a translation of
 the faulting address by the guest's own first stage (`AT S1E1R`), since `HPFAR_EL2` does not hold it.
 
-Interrupts are the two lines of the CPU as levels: `irq_set` and `irq_clear` with `kVmRunIrqs` change `kVmIrqIrq` and
+Without the kernel's interrupt controller, interrupts are the two lines of the CPU as levels: `irq_set` and `irq_clear` with `kVmRunIrqs` change `kVmIrqIrq` and
 `kVmIrqFiq` (`HCR_EL2.VI`, `VF`). The interrupt controller of a guest is the caller's: nothing is mapped where the guest
 has its GIC, so its accesses exit. A guest uses the virtual timer (`cntv_ctl_el0`, `cntv_cval_el0` and `cntvoff` of
 `VmRegs`). Its interrupt, PPI 27 of the host, ends the run, and `timer_fired` of every exit tells whether the timer's
@@ -112,17 +113,63 @@ caller does not run the guest (WFI), the virtual timer does not interrupt: the c
 (`kVmGetRegs`) and waits itself. A guest that uses the physical timer has it from the caller: its registers
 (`CNTP_CTL_EL0`, `CNTP_CVAL_EL0`, `CNTP_TVAL_EL0`) exit with `kVmExitMsr`.
 
-[vrtl's AArch64 machine](vrtl.md#the-aarch64-machine) is the user of it: PSCI, a GICv2 and devices in user space.
+### The interrupt controller
+
+`kVmQuery` offers a GIC of the version of the host's with `kVmCapGicV2` or `kVmCapGicV3`
+([hal/common/arm_vgic.h](../hal/common/arm_vgic.h)). A GICv3 host always has one; a GICv2 host where the device tree
+(the third and fourth `reg` and `interrupts` of the GIC's node) or the MADT tells the virtual interface control block (GICH), the
+virtual CPU interface (GICV) and the maintenance interrupt.
+
+| Operation | Arguments | |
+|---|---|---|
+| `kVmCreateIrqChip` | `aux[0]` distributor, `aux[1]` CPU interface (GICv2) or redistributors (GICv3, two frames of 64 KiB for each vCPU, in the order of the vCPUs), `aux[2]` interrupts | once for a VM, before or after its vCPUs. Addresses of pages; the interrupts include the 32 private ones of a CPU and are a multiple of 32, 64 to 992. `kErrNotImpl` without the capability, `kErrExists`, `kErrInval` |
+| `kVmSetIrq` | `aux[0]` interrupt, `aux[1]` level, `aux[2]` vCPU of a private interrupt (16 to 31) | from any thread: the level of a line. SGIs, the virtual timer's interrupt 27 and interrupts the controller does not have are `kErrInval` |
+
+The distributor, and the redistributors of a GICv3, are emulated in the kernel: an access to them is no exit to the
+caller. The CPU interface is the hardware's. On a GICv2 host the second stage maps GICV where the guest has its CPU
+interface (device memory), and the kernel copies `GICH_HCR`, `GICH_VMCR`, `GICH_APR` and the list registers around
+each run; on a GICv3 host the guest uses `ICC_*_EL1`, which the CPU turns to the virtual interface (`HCR_EL2.IMO`,
+`FMO`), and the stub switches `ICH_HCR_EL2`, `ICH_VMCR_EL2`, `ICH_AP0R<n>_EL2`, `ICH_AP1R<n>_EL2` and `ICH_LR<n>_EL2`,
+as many as `ICH_VTR_EL2` tells. A GICv3 guest has no memory-mapped CPU interface: `ICC_SRE_EL1` reads as 7 and ignores
+writes (the stub clears `ICC_SRE_EL2.Enable` while a guest runs, so the register traps), `ID_AA64PFR0_EL1.GIC` is 1,
+and `ICC_SGI1R_EL1` and `ICC_SGI0R_EL1` trap to the kernel, which sends the SGIs. `GICD_CTLR` has `ARE` and `DS` set;
+vCPU `n` is the CPU with `Aff0 = n % 16`, `Aff1 = n / 16` (`abi::vm_gic_affinity()`), which the caller puts into
+`mpidr_el1`. So a GICv3 guest has as many vCPUs as `max_vcpus` says, a GICv2 guest 8.
+
+The state of an interrupt (enabled, group, priority, edge or level, target or route, the level of its line, a latched
+edge, active, the senders of a GICv2's SGI) is the kernel's, under a lock of the VM. Before each entry the kernel fills
+the list registers of the vCPU from it: what is active there, then what is pending for this vCPU by priority; after
+each exit it takes back what they have become. A level-triggered interrupt has the EOI maintenance bit: when the guest
+ends it, the maintenance interrupt ends the run and the line is looked at again (IHI 0048B, 5.2.2). Where more is
+pending than there are list registers, all of them have that bit. A change that another vCPU has to see (a line, an
+SGI, a write to the distributor) ends its run with an interrupt between the host's CPUs, or lets its thread go on.
+SPIs go to the first CPU of `GICD_ITARGETSR` or to that of `GICD_IROUTER` (no 1 of N), private interrupts are levels,
+and the priority has as many bits as the host's virtual interface.
+
+The virtual timer's interrupt 27 is the kernel's: its output is the level of that line, at each entry and while the
+vCPU waits. With the controller a caller sees neither WFI nor the host's interrupts. After WFI the kernel holds the
+thread in `kVmRun` (it waits; it does not run) until the vCPU has an interrupt that its CPU interface would signal,
+its virtual timer is due, `limit_us` has passed (`kVmExitIntr`) or `kVmKick` names it; `kVmRunWait` of a `kVmRun` starts
+with such a wait (PSCI `CPU_SUSPEND`). After a host interrupt the call is repeated in place. The physical timer stays
+the caller's, which tells its interrupt 30 with `kVmSetIrq`. `kVmRunIrqs` has no effect on such a VM.
+
+[vrtl's AArch64 machine](vrtl.md#the-aarch64-machine) is the user of it: PSCI and devices in user space.
 
 Test it in QEMU with `make ARCH=aarch64 run QEMU_EXTRA='-machine virt,virtualization=on'` (also with
 `gic-version=3`); without the option the kernel starts in EL1 and `vmtest` prints `SKIP`.
 `scripts/test-kexec.py --arm64 2 --el2` runs the guest again after each `kexec`.
 
-Not there yet: a GIC for guests in the kernel (list registers, the virtual CPU interface), VMIDs per VM, SVE, pointer
+Not there yet in the interrupt controller: its state in `VmRegs` (no way to save or set it), `ICC_ASGI1R_EL1` (exits
+with `kVmExitMsr`), 1 of N routing, `GICR_WAKER` and `GICR_CTLR` (read as zero), LPIs and an ITS, a GICv2 guest on a
+GICv3 host, the running priority in the decision to wait after WFI (a pending interrupt of any priority below the
+mask ends the wait), list registers that keep the timer's interrupt without the maintenance exit at its end
+(`ICH_LR.HW`), and more than 16 list registers of a GICv2 host (the others stay unused).
+
+Not there yet: VMIDs per VM, SVE, pointer
 authentication and memory tagging in guests (the ID registers hide them), AArch32 at EL1, more than 40 bits of guest physical address, device memory in a
 guest, PCI passthrough, guests on Apple hosts, and a CPU that comes back from a PSCI power-down state (the stub is
 not installed again, and `kVmRun` fails on that CPU from then on). Tested in QEMU (TCG) only, with `-cpu cortex-a57` and `-cpu max`, GICv2 and GICv3 (vrtl's
-machine with up to four vCPUs on GICv2 only). QEMU has no caches and no TLB conflicts, so these parts have not been tested: the cache maintenance around the
+machine with four vCPUs on both, with 18 on GICv3; QEMU has four list registers). QEMU has no caches and no TLB conflicts, so these parts have not been tested: the cache maintenance around the
 stub and for executed pages, the answer to a TLB conflict abort (flush and run again) after a page of 2 MiB became a
 table, and the start of a secondary CPU in EL2 through the Raspberry Pi 4 spin table. The boot code now also sets up
 `ICC_SRE_EL2`, `MDCR_EL2`, `HSTR_EL2`, `SCTLR_EL2` and `VTTBR_EL2` when it starts in EL2, which QEMU does not need.

@@ -68,6 +68,8 @@ struct AcpiInfo {
     uint8_t  gic_version = 0;         // 2, 3, or 4 from MADT GICD
     uint64_t gicd_base = 0;
     uint64_t gicc_base = 0;
+    uint64_t gicv_base = 0, gich_base = 0; // of a GICv2 with the virtualization extensions
+    uint32_t gic_maintenance = 0;          // its interrupt, 0: none
     static constexpr size_t kMaxGicr = 4;
     uint32_t gicr_count = 0;
     uint64_t gicr_base[kMaxGicr]{};
@@ -458,6 +460,7 @@ inline void parse_madt(const uint8_t* tbl, uint32_t len, AcpiInfo& out) {
                 }
                 const uint64_t gicc = rd64(tbl + off + 32u);
                 if (gicc != 0 && out.gicc_base == 0) out.gicc_base = gicc;
+                if (out.gic_maintenance == 0) out.gicv_base = rd64(tbl + off + 40u), out.gich_base = rd64(tbl + off + 48u), out.gic_maintenance = rd32(tbl + off + 56u);
                 const uint64_t gicr = rd64(tbl + off + 60u);
                 if (gicr != 0 && out.gicr_count == 0) {
                     out.gicr_base[0] = gicr;

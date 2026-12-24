@@ -21,7 +21,6 @@ public:
 
     // From any thread
     void signal();                           // something has changed that it has to look at
-    void set_irq(bool on);                   // what the interrupt controller tells it
     bool power_on(uint64_t pc, uint64_t x0); // false if it runs
     bool running() const { return __atomic_load_n(&_running, __ATOMIC_SEQ_CST); }
 
@@ -37,9 +36,8 @@ private:
     void work();
     void wait(uint32_t seen, uint64_t ns);
     void take_signals(abi::VmRun& r);
-    void set_timers(uint64_t now);
+    void set_timer(uint64_t now);
     bool handle(abi::VmRun& r);
-    bool wait_for_interrupt(const abi::VmRun& r);
     bool system_register(abi::VmRun& r);
     bool inject_undefined();
     void firmware_call(abi::VmRun& r);
@@ -50,13 +48,12 @@ private:
     abi::IoRing _ring;
     Thread _thread;
     uint32_t _state = kBusy, _signals = 0;
-    bool _running = false, _waits = false; // _waits: in WFI
-    bool _irq = false, _start = false;
+    bool _running = false, _start = false;
     Mutex _start_mutex;
     uint64_t _start_pc = 0, _start_x0 = 0;
-    // The physical timer is emulated; the virtual one is the kernel's while the guest runs, and waited for here in WFI
-    uint64_t _physical_control = 0, _physical_at = 0, _virtual_at = kNever; // of count()
-    bool _physical_high = false, _virtual_high = false;                     // their interrupts
+    // The physical timer is emulated; the virtual one is the kernel's, as the interrupt controller and the wait of WFI
+    uint64_t _physical_control = 0, _physical_at = 0; // of count()
+    bool _physical_high = false;                      // its interrupt
 };
 
 } // namespace vrtl

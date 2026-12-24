@@ -24,6 +24,9 @@ void Vcpu::firmware_call(abi::VmRun& r) {
     const uint64_t function = static_cast<uint32_t>(r.x[0]);
     const bool wide = function & kCallWide;
     const auto arg = [&r, wide](unsigned n) { return wide ? r.x[n] : static_cast<uint32_t>(r.x[n]); };
+    // The CPU that the affinity fields of an MPIDR in the first argument name, as abi::vm_gic_affinity() gives them
+    const uint64_t named = (arg(1) >> 8) << 4 | (arg(1) & 15);
+    const uint32_t cpu = named < _machine.cpus() && abi::vm_gic_affinity(static_cast<uint32_t>(named)) == arg(1) ? static_cast<uint32_t>(named) : ~0u;
     int64_t result = kNotSupported;
     r.flags |= abi::kVmRunGprs;
     switch (function) {
@@ -46,17 +49,18 @@ void Vcpu::firmware_call(abi::VmRun& r) {
         return;
     case kCpuSuspend32:
     case kCpuSuspend: // every state is a standby: it returns at the next interrupt with all it had
-        result = wait_for_interrupt(r) ? kSuccess : kInternalFailure;
+        result = kSuccess;
+        r.flags |= abi::kVmRunWait;
         break;
     case kCpuOn32:
     case kCpuOn:
-        if (arg(1) >= _machine.cpus()) result = kInvalidParameters;
-        else result = _machine.cpu(static_cast<uint32_t>(arg(1))).power_on(arg(2), arg(3)) ? kSuccess : kAlreadyOn;
+        if (cpu >= _machine.cpus()) result = kInvalidParameters;
+        else result = _machine.cpu(cpu).power_on(arg(2), arg(3)) ? kSuccess : kAlreadyOn;
         break;
     case kAffinityInfo32:
     case kAffinityInfo:
-        if (arg(1) >= _machine.cpus() || arg(2) != 0) result = kInvalidParameters;
-        else result = _machine.cpu(static_cast<uint32_t>(arg(1))).running() ? kAffinityOn : kAffinityOff;
+        if (cpu >= _machine.cpus() || arg(2) != 0) result = kInvalidParameters;
+        else result = _machine.cpu(cpu).running() ? kAffinityOn : kAffinityOff;
         break;
     default:
         break;

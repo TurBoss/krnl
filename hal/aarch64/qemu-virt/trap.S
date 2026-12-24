@@ -158,6 +158,13 @@ hal_guest_enter:
     ldp  x29, x30, [sp], #96
     ret
 
+/* ICH_VTR_EL2 of this CPU, which only EL2 reads. */
+.global hal_el2_gic_vtr
+hal_el2_gic_vtr:
+    mov  x16, #KRNL_EL2_VTR
+    hvc  #0
+    ret
+
 /*
  * The stub in EL2 (the kernel stays in EL1, as CPUs without VHE need it): it runs at physical addresses without
  * an MMU and without a stack. SP_EL2 is the Hyp::Switch of the guest that runs.
@@ -174,6 +181,34 @@ hal_guest_enter:
     ldr  x17, [x16], #8
     msr  \reg, x17
     .endif
+    .endr
+.endm
+
+/* One of the registers at x16 that exists if \count is above \n; x17 is lost. */
+.macro el2_gic_reg op, reg, offset, count, n
+    cmp  \count, #\n
+    b.ls 1f
+    .ifc \op, save
+    mrs  x17, \reg
+    str  x17, [x16, #(\offset + \n * 8)]
+    .else
+    ldr  x17, [x16, #(\offset + \n * 8)]
+    msr  \reg, x17
+    .endif
+1:
+.endm
+
+/* The active priorities and the list registers of a GICv3's virtual CPU interface, x14 and x15 of them, at x16 */
+.macro el2_gic op
+    .irp n, 0, 1, 2, 3
+    el2_gic_reg \op, s3_4_c12_c8_\n, KRNL_EL2_GIC_ACTIVE0, x15, \n
+    el2_gic_reg \op, s3_4_c12_c9_\n, KRNL_EL2_GIC_ACTIVE1, x15, \n
+    .endr
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7
+    el2_gic_reg \op, s3_4_c12_c12_\n, KRNL_EL2_GIC_LR, x14, \n
+    .endr
+    .irp n, 0, 1, 2, 3, 4, 5, 6, 7
+    el2_gic_reg \op, s3_4_c12_c13_\n, KRNL_EL2_GIC_LR, x14, (\n + 8)
     .endr
 .endm
 
@@ -219,9 +254,14 @@ el2_host_call:
     b.eq el2_guest_enter
     mov  x17, #KRNL_EL2_STAY
     cmp  x16, x17
-    b.ne 1f
+    b.ne 2f
     mov  x16, #KRNL_SPSR_EL2H
     msr  spsr_el2, x16
+    eret
+2:  mov  x17, #KRNL_EL2_VTR
+    cmp  x16, x17
+    b.ne 1f
+    mrs  x0, KRNL_ICH_VTR_EL2
     eret
 1:  mov  x0, #-1                    /* as a firmware call that is not known */
     eret
@@ -256,7 +296,18 @@ el2_guest_enter:
     cbz  x15, 1f
     tlbi vmalls12e1
     dsb  nsh
-1:  ldp  x14, x15, [x0, #KRNL_EL2_PC]
+1:  add  x16, x0, #KRNL_EL2_GIC
+    ldp  x14, x15, [x16]            /* list registers of a GICv3 (0: none to switch) and registers of active priorities */
+    cbz  x14, 2f
+    mrs  x17, KRNL_ICC_SRE_EL2      /* ICC_SRE_EL1 is the host's: it traps */
+    bic  x17, x17, #KRNL_ICC_SRE_ENABLE
+    msr  KRNL_ICC_SRE_EL2, x17
+    ldr  x17, [x16, #KRNL_EL2_GIC_VMCR]
+    msr  KRNL_ICH_VMCR_EL2, x17
+    el2_gic load
+    ldr  x17, [x16, #KRNL_EL2_GIC_HCR]
+    msr  KRNL_ICH_HCR_EL2, x17
+2:  ldp  x14, x15, [x0, #KRNL_EL2_PC]
     msr  elr_el2, x14
     msr  spsr_el2, x15
     adr  x17, el2_guest_vectors
@@ -302,6 +353,17 @@ el2_guest_exit:
     stp  x14, x15, [x0, #KRNL_EL2_PC]
     add  x16, x0, #KRNL_EL2_SYS
     el2_sys save
+    add  x16, x0, #KRNL_EL2_GIC
+    ldp  x14, x15, [x16]
+    cbz  x14, 2f
+    msr  KRNL_ICH_HCR_EL2, xzr      /* no maintenance interrupt for the host */
+    mrs  x17, KRNL_ICH_VMCR_EL2
+    str  x17, [x16, #KRNL_EL2_GIC_VMCR]
+    el2_gic save
+    mrs  x17, KRNL_ICC_SRE_EL2
+    orr  x17, x17, #KRNL_ICC_SRE_ENABLE
+    msr  KRNL_ICC_SRE_EL2, x17
+2:  add  x16, x0, #KRNL_EL2_TIMER
     mrs  x14, cntv_ctl_el0
     msr  cntv_ctl_el0, xzr          /* its interrupt is not one of the host */
     mrs  x15, cntv_cval_el0

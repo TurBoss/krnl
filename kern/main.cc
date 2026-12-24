@@ -527,8 +527,9 @@ int32_t dispatch_linked_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched, 
     const bool wait_io = (sqe.flags & abi::kSqeFlagWaitReply) &&
                          (op == abi::OpCode::kRead || op == abi::OpCode::kWrite ||
                           op == abi::OpCode::kTtyControl || op == abi::OpCode::kIsatty);
-    if (res == abi::kErrAgain && *should_resched &&
-        (linked || use_last_fd || wait_io || op == abi::OpCode::kPoll || op == abi::OpCode::kSwap || t->blocked_space_svc1 || t->cpu_probe_restore)) {
+    // kVmRun comes again by itself: after an interrupt of the host, or once its vCPU has an interrupt to take
+    if (res == abi::kErrAgain && (op == abi::OpCode::kVm ||
+        (*should_resched && (linked || use_last_fd || wait_io || op == abi::OpCode::kPoll || op == abi::OpCode::kSwap || t->blocked_space_svc1 || t->cpu_probe_restore)))) {
         *retry_in_place = true;
         return res;
     }

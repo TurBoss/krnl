@@ -9,23 +9,31 @@
 
 namespace vrtl {
 
-int32_t Vm::call(abi::IoRing& ring, abi::VmOp op, void* arg, uint32_t vcpu) {
-    abi::Sqe s = usr::make_sqe(abi::OpCode::kVm, _fd >= 0 ? static_cast<uint32_t>(_fd) : 0u, reinterpret_cast<uintptr_t>(arg), 0, op, 1);
-    s.aux[0] = vcpu;
-    return usr::ring_call(ring, s);
-}
+namespace {
 
-bool Vm::add_vcpu() { return op(abi::kVmCreateVcpu, nullptr) > 0; }
-
-void Vm::kick(uint32_t vcpu) {
+// Of the calling thread, for the calls that come from any
+abi::IoRing& thread_ring() {
     thread_local abi::IoRing ring{};
     thread_local bool ready = false;
     if (!ready) {
         usr::ring_init(ring);
         ready = true;
     }
-    call(ring, abi::kVmKick, nullptr, vcpu);
+    return ring;
 }
+
+} // namespace
+
+int32_t Vm::call(abi::IoRing& ring, abi::VmOp op, void* arg, uint64_t aux0, uint64_t aux1, uint64_t aux2) {
+    abi::Sqe s = usr::make_sqe(abi::OpCode::kVm, _fd >= 0 ? static_cast<uint32_t>(_fd) : 0u, reinterpret_cast<uintptr_t>(arg), 0, op, 1);
+    s.aux[0] = aux0, s.aux[1] = aux1, s.aux[2] = aux2;
+    return usr::ring_call(ring, s);
+}
+
+bool Vm::add_vcpu() { return op(abi::kVmCreateVcpu, nullptr) > 0; }
+
+void Vm::kick(uint32_t vcpu) { call(thread_ring(), abi::kVmKick, nullptr, vcpu); }
+void Vm::set_irq(uint32_t irq, bool level, uint32_t vcpu) { call(thread_ring(), abi::kVmSetIrq, nullptr, irq, level, vcpu); }
 
 Vm::~Vm() {
     if (_fd >= 0) usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(_fd), 0, 0, 0, 1));

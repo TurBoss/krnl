@@ -21,10 +21,6 @@ void Vcpu::signal() {
     }
 }
 
-void Vcpu::set_irq(bool on) {
-    if (__atomic_exchange_n(&_irq, on, __ATOMIC_SEQ_CST) != on) signal();
-}
-
 bool Vcpu::power_on(uint64_t pc, uint64_t x0) {
     {
         Guard guard(_start_mutex);
@@ -43,11 +39,10 @@ void Vcpu::wait(uint32_t seen, uint64_t ns) {
     __atomic_store_n(&_state, uint32_t{kBusy}, __ATOMIC_SEQ_CST);
 }
 
-// The interrupts of the timers follow their outputs; that of the virtual one is the kernel's to tell while the guest runs.
-void Vcpu::set_timers(uint64_t now) {
-    const bool physical = (_physical_control & (kTimerEnable | kTimerMask)) == kTimerEnable && now >= _physical_at;
-    if (physical != _physical_high) _machine.set_private(_index, kPhysicalTimerPpi, _physical_high = physical);
-    if (_waits && !_virtual_high && now >= _virtual_at) _machine.set_private(_index, kVirtualTimerPpi, _virtual_high = true);
+// The interrupt of the physical timer follows its output.
+void Vcpu::set_timer(uint64_t now) {
+    const bool high = (_physical_control & (kTimerEnable | kTimerMask)) == kTimerEnable && now >= _physical_at;
+    if (high != _physical_high) _vm.set_irq(kPhysicalTimerPpi, _physical_high = high, _index);
 }
 
 // As the boot protocol of Linux and PSCI's CPU_ON want it: in EL1 with the MMU off and interrupts masked
@@ -60,17 +55,13 @@ void Vcpu::take_signals(abi::VmRun& r) {
             __atomic_store_n(&_start, false, __ATOMIC_SEQ_CST);
         }
         regs.pstate = KRNL_SPSR_EL1H, regs.sctlr_el1 = KRNL_SCTLR_EL1;
-        regs.mpidr_el1 = kMpidrRes1 | _index;
+        regs.mpidr_el1 = kMpidrRes1 | abi::vm_gic_affinity(_index);
         regs.cntvoff = _machine.count_offset();
         if (_vm.call(_ring, abi::kVmSetRegs, &regs, _index) != 0) _machine.stop(Stop::kError);
         r = abi::VmRun{};
-        _waits = false, _physical_control = 0, _virtual_at = kNever;
-        if (_virtual_high) _machine.set_private(_index, kVirtualTimerPpi, _virtual_high = false);
-        set_timers(0);
+        _physical_control = 0;
+        set_timer(0);
     }
-    r.flags |= abi::kVmRunIrqs;
-    const bool irq = __atomic_load_n(&_irq, __ATOMIC_SEQ_CST);
-    r.irq_set = irq ? abi::kVmIrqIrq : 0, r.irq_clear = irq ? 0 : abi::kVmIrqIrq;
 }
 
 void Vcpu::work() {
@@ -78,24 +69,19 @@ void Vcpu::work() {
     const uint64_t hz = _vm.caps().counter_hz;
     constexpr uint64_t kSecond = 1'000'000'000;
     while (!_machine.stopped()) {
-        if (running()) set_timers(count());
+        if (running()) set_timer(count());
         const uint32_t seen = __atomic_load_n(&_signals, __ATOMIC_SEQ_CST);
         take_signals(r);
         if (!running()) {
             wait(seen, kNever);
             continue;
         }
-        // Until the next timer that is still to come; split so that no part overflows
+        // Until the physical timer, if it is still to come; split so that no part overflows. The kernel holds the
+        // call while the guest waits for an interrupt.
         const uint64_t now = count();
-        uint64_t at = (_physical_control & (kTimerEnable | kTimerMask)) == kTimerEnable && !_physical_high ? _physical_at : kNever;
-        if (_waits && !_virtual_high && _virtual_at < at) at = _virtual_at;
+        const uint64_t at = (_physical_control & (kTimerEnable | kTimerMask)) == kTimerEnable && !_physical_high ? _physical_at : kNever;
         const uint64_t left = at > now ? at - now : 0;
         const uint64_t ns = at == kNever || left / hz >= kNever / kSecond ? kNever : left / hz * kSecond + left % hz * kSecond / hz;
-        if (_waits && !r.irq_set) {
-            wait(seen, ns);
-            continue;
-        }
-        _waits = false, _virtual_at = kNever;
         constexpr uint64_t kMostUs = 1'000'000;
         r.limit_us = ns == kNever ? 0 : static_cast<uint32_t>(ns / 1000u >= kMostUs ? kMostUs : ns / 1000u + 1u);
         __atomic_store_n(&_state, uint32_t{kGuest}, __ATOMIC_SEQ_CST);
@@ -110,7 +96,6 @@ void Vcpu::work() {
             fprintf(stderr, "\r\nvrtl: the kernel cannot run CPU %u: error %d%s\r\n", _index, e, e == abi::kErrNoMem ? " (no memory left)" : "");
             return _machine.stop(Stop::kError);
         }
-        if ((r.timer_fired != 0) != _virtual_high) _machine.set_private(_index, kVirtualTimerPpi, _virtual_high = r.timer_fired != 0);
         if (!handle(r)) {
             const abi::VmExit& ex = r.exit;
             fprintf(stderr, "\r\nvrtl: CPU %u cannot go on at %llx: exit %u, syndrome %llx, address %llx, fault address %llx\r\n", _index,
@@ -121,24 +106,11 @@ void Vcpu::work() {
     }
 }
 
-// WFI ends with an interrupt of the controller. The virtual timer does not count while the kernel does not run the
-// guest: its registers tell when it is due.
-bool Vcpu::wait_for_interrupt(const abi::VmRun& r) {
-    _waits = true, _virtual_at = kNever;
-    if (r.timer_fired) return true;
-    abi::VmRegs regs{};
-    if (_vm.call(_ring, abi::kVmGetRegs, &regs, _index) != 0) return false;
-    if ((regs.cntv_ctl_el0 & (kTimerEnable | kTimerMask)) == kTimerEnable && regs.cntv_cval_el0 < kNever - regs.cntvoff) _virtual_at = regs.cntv_cval_el0 + regs.cntvoff;
-    return true;
-}
-
 bool Vcpu::handle(abi::VmRun& r) {
     const abi::VmExit& ex = r.exit;
     switch (ex.reason) {
     case abi::kVmExitIntr:
         return true;
-    case abi::kVmExitHlt:
-        return wait_for_interrupt(r);
     case abi::kVmExitVmmcall:
         firmware_call(r);
         return true;
@@ -146,7 +118,7 @@ bool Vcpu::handle(abi::VmRun& r) {
         return system_register(r);
     case abi::kVmExitMmio:
         if (!ex.mmio_size) return false;
-        r.load = _machine.device(_index, ex.mmio_gpa, ex.mmio_write, ex.mmio_size, ex.mmio_data);
+        r.load = _machine.device(ex.mmio_gpa, ex.mmio_write, ex.mmio_size, ex.mmio_data);
         r.flags |= abi::kVmRunMmio;
         return true;
     default:

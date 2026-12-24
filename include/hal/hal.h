@@ -488,6 +488,14 @@ struct HalOps {
     bool (*vcpu_set_regs)(Vcpu& vcpu, const abi::VmRegs& in) = nullptr;
     // Called without the kernel lock and with interrupts off; false for an event the guest cannot take
     bool (*vcpu_run)(Vcpu& vcpu, abi::VmRun* run) = nullptr;
+    // An interrupt controller of the guest in the kernel (abi::kVmCreateIrqChip, kVmSetIrq), with the kernel lock
+    bool (*vm_irqchip)(Vm& vm, uint64_t a0, uint64_t a1, uint64_t a2) = nullptr;
+    bool (*vm_set_irq)(Vm& vm, uint32_t vcpu, uint32_t irq, bool level) = nullptr;
+    // After kVmExitHlt: true if the vCPU has no interrupt to take. Its thread then waits until vm_wake names the
+    // vCPU or the time `until` of timer_now() (0: none).
+    bool (*vcpu_wait)(Vcpu& vcpu, uint64_t* until) = nullptr;
+    // After vm_set_irq and each vcpu_run, until it returns 0: the number + 1 of a vCPU whose thread goes on
+    uint32_t (*vm_wake)(Vm& vm) = nullptr;
 
     // kDevMapPlatformCall for the driver of dev; data holds call.data_len bytes, copied back after the call.
     // Refuses by default: kErrNotImpl for kinds without ops. Each kind's ops are an allowlist that checks its

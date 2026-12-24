@@ -210,6 +210,10 @@ constexpr uint32_t kLocalIrqs = (1u << kIpiSgi) | (1u << kTimerIrq);
 constexpr uint32_t kUartIrq = kPine ? 32 : kRaspi4 ? 153 : kRk3326 ? 49 : 33;
 
 hal::arm::Gic g_gic;
+// What the firmware tells of the GIC's virtualization: GICH_* and GICV_* of a GICv2, and the maintenance interrupt (0: none)
+uint64_t g_gic_control = 0, g_gic_virtual_cpu = 0;
+uint32_t g_gic_maintenance = 0;
+uint32_t g_local_irqs = kLocalIrqs;
 uintptr_t g_uart_base = kUartBase;
 uint32_t g_uart_irq = kUartIrq;
 uint32_t g_uart_shift = 0, g_uart_width = 1; // of a 16550: the distance of its registers and the bytes of an access
@@ -433,7 +437,16 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
         bool found_virtio = false;
         fdt.walk([&](const hal::fdt::Node& n) {
             if (!n.is_okay()) return;
-            if (n.has_compatible("arm,gic-v3")) {
+            const bool gic_v3 = n.has_compatible("arm,gic-v3");
+            if (gic_v3 || n.has_compatible("arm,gic-400") || n.has_compatible("arm,cortex-a15-gic")) {
+                // Its own interrupt is the maintenance interrupt: the kind (1: private, from 16 on), the number, the trigger
+                constexpr uint32_t kCell = sizeof(uint32_t);
+                uint64_t size = 0;
+                if (n.interrupts_len >= 3 * kCell)
+                    g_gic_maintenance = (abi::rd_be32(n.interrupts_data) == 1 ? hw::gic::kSgis : hw::gic::kPrivate) + abi::rd_be32(n.interrupts_data + kCell);
+                if (!gic_v3 && !(n.get_reg_phys(2, g_gic_control, size) && n.get_reg_phys(3, g_gic_virtual_cpu, size))) g_gic_control = 0;
+            }
+            if (gic_v3) {
                 uint64_t addr = 0, size = 0;
                 if (!n.get_reg_phys(0, addr, size) || addr == 0) return;
                 g_gic.set_v3(kDirectBase + static_cast<uintptr_t>(addr));
@@ -900,7 +913,9 @@ bool discover_acpi(uintptr_t blob_pa, const hal::fdt::FdtView* fdt) {
         } else if (g_acpi.gicc_base != 0) {
             g_gic.set_v2(kDirectBase + static_cast<uintptr_t>(g_acpi.gicd_base),
                          kDirectBase + static_cast<uintptr_t>(g_acpi.gicc_base));
+            g_gic_control = g_acpi.gich_base, g_gic_virtual_cpu = g_acpi.gicv_base;
         }
+        g_gic_maintenance = g_acpi.gic_maintenance;
     }
     if (g_acpi.spcr_valid && g_acpi.spcr_space == 0u && g_acpi.spcr_base != 0) {
         g_uart_base = kDirectBase + static_cast<uintptr_t>(g_acpi.spcr_base);
@@ -1195,6 +1210,7 @@ bool vm_query_op(abi::VmCaps* out) {
     if (!g_hyp.available) return true;
     out->backend = abi::kVmBackendArmEl2;
     out->caps = abi::kVmCapNative | abi::kVmCapNestedPaging | abi::kVmCapIrqInject;
+    if (g_hyp.gic_host.version) out->caps |= g_hyp.gic_host.version == 3 ? abi::kVmCapGicV3 : abi::kVmCapGicV2;
     out->max_vcpus = ~0u;
     out->max_gpa = g_hyp.max_gpa();
     out->counter_hz = timer_freq();
@@ -1225,6 +1241,24 @@ void guest_timer_irq(bool enable) {
     if (enable) g_gic.enable(hw::arm::kVirtualTimerPpi, this_cpu().gic);
     else g_gic.mask(hw::arm::kVirtualTimerPpi, this_cpu().gic);
 }
+
+bool vm_irqchip_op(hal::Vm& vm, uint64_t distributor, uint64_t interfaces, uint64_t lines) {
+    return g_hyp.create_irqchip(hyp_vm(vm), distributor, interfaces, lines);
+}
+
+bool vm_set_irq_op(hal::Vm& vm, uint32_t vcpu, uint32_t irq, bool level) { return g_hyp.set_irq(hyp_vm(vm), vcpu, irq, level); }
+bool vcpu_wait_op(hal::Vcpu& v, uint64_t* until) { return g_hyp.wait(hyp_vcpu(v), until); }
+uint32_t vm_wake_op(hal::Vm& vm) { return hyp_vm(vm).gic.next_wake(); }
+
+// On a CPU that was started in EL2, once the kind of the controller for guests is known
+void guest_gic_cpu() {
+    if (!g_hyp.gic_host.version || !this_cpu().el2) return;
+    g_hyp.init_gic_cpu(g_hyp.gic_host.version == 3 ? static_cast<uint32_t>(hal_el2_gic_vtr())
+                                                   : *reinterpret_cast<volatile uint32_t*>(g_hyp.gic_host.control + hw::gic::kHVtr));
+}
+
+// Interrupts that end the run of a guest and are nothing to the host
+bool guest_irq(uint32_t irq) { return irq == hw::arm::kVirtualTimerPpi || (g_gic_maintenance && irq == g_gic_maintenance); }
 
 bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     Cpu& me = this_cpu();
@@ -1367,9 +1401,9 @@ int64_t suspend_powered_down(uint32_t param) {
     asm volatile("msr cntp_cval_el0, %0; msr cntp_ctl_el0, %1; isb" : : "r"(cval), "r"(ctl & 1u));
 #ifdef KRNL_APPLE_SILICON
     if (g_use_apple_aic) g_apple_aic.init_cpu();
-    else (void)g_gic.init_cpu(me.gic, kLocalIrqs);
+    else (void)g_gic.init_cpu(me.gic, g_local_irqs);
 #else
-    (void)g_gic.init_cpu(me.gic, kLocalIrqs);
+    (void)g_gic.init_cpu(me.gic, g_local_irqs);
 #endif
     ctx_load(me.ctx);
     return rc;
@@ -1527,14 +1561,14 @@ static void handle_trap(TrapFrame* frame, uint64_t kind) {
         if (irq == kTimerIrq) {
             // Finish the level-triggered IRQ before the scheduler can go idle.
             asm volatile("msr cntp_ctl_el0, xzr; isb" ::: "memory");
-        } else if (irq != kIpiSgi && irq != hw::arm::kVirtualTimerPpi && irq < 1020) {
+        } else if (irq != kIpiSgi && !guest_irq(irq) && irq < 1020) {
             // Mask level-triggered SPI in GICD until user driver clears device & calls kIrqWait.
             g_gic.mask(irq, me.gic);
         }
         // The callbacks may switch to another task, so the interrupt ends here.
         if (irq < hal::arm::Gic::kSpurious) g_gic.eoi(iar);
         // The virtual timer is a guest's: its interrupt ended the guest's run, and the stub turned the timer off.
-        if (irq != kTimerIrq && irq != kIpiSgi && irq != hw::arm::kVirtualTimerPpi && irq < 1020 && g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
+        if (irq != kTimerIrq && irq != kIpiSgi && !guest_irq(irq) && irq < 1020 && g_callbacks && g_callbacks->on_irq) g_callbacks->on_irq(irq);
         if (irq == kIpiSgi && g_callbacks && g_callbacks->on_ipi) {
             g_callbacks->on_ipi(me.id);
         } else if (irq == kTimerIrq && g_callbacks && g_callbacks->on_timer_tick) {
@@ -1607,14 +1641,15 @@ extern "C" [[noreturn]] void hal_secondary_main(Cpu* cpu, uint64_t el2) {
     asm volatile("msr cntkctl_el1, %0; isb" : : "r"(2ULL)); // EL0VCTEN: allow EL0 reads of cntvct_el0
     if (g_use_apple_aic) {
         g_apple_aic.init_cpu();
-    } else if (!g_gic.init_cpu(cpu->gic, kLocalIrqs)) {
+    } else if (!g_gic.init_cpu(cpu->gic, g_local_irqs)) {
         halt(); // stays offline
     }
 #else
     asm volatile("msr mdscr_el1, xzr; msr vbar_el1, %0; isb" : : "r"(reinterpret_cast<uint64_t>(&hal_vectors)));
     asm volatile("msr cntkctl_el1, %0; isb" : : "r"(2ULL)); // EL0VCTEN: allow EL0 reads of cntvct_el0
-    if (!g_gic.init_cpu(cpu->gic, kLocalIrqs)) halt(); // stays offline
+    if (!g_gic.init_cpu(cpu->gic, g_local_irqs)) halt(); // stays offline
 #endif
+    guest_gic_cpu();
     cpu->entry(cpu->id);
     cpu_idle();
 }
@@ -1824,15 +1859,19 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         });
     }
 #endif
+    // The maintenance interrupt of the guests' controller is a private one of each CPU
+    const bool guest_gic = g_cpu[0].el2 && g_gic_maintenance >= hw::gic::kSgis && g_gic_maintenance < hw::gic::kPrivate &&
+                           (g_gic.v3() || (g_gic_control && g_gic_virtual_cpu));
+    if (guest_gic) g_local_irqs |= 1u << g_gic_maintenance;
 #ifdef KRNL_APPLE_SILICON
     if (g_use_apple_aic) {
         g_apple_aic.init_cpu();
     } else {
-        (void)g_gic.init_cpu(g_cpu[0].gic, kLocalIrqs);
+        (void)g_gic.init_cpu(g_cpu[0].gic, g_local_irqs);
         g_gic.init_distributor(g_cpu[0].gic);
     }
 #else
-    (void)g_gic.init_cpu(g_cpu[0].gic, kLocalIrqs);
+    (void)g_gic.init_cpu(g_cpu[0].gic, g_local_irqs);
     g_gic.init_distributor(g_cpu[0].gic);
 #endif
 
@@ -1850,6 +1889,13 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
     g_hyp.sync_code = icache_sync;
     g_hyp.timer_irq = guest_timer_irq;
     g_hyp.init(guests && g_cpu[0].el2);
+    if (g_hyp.available && guest_gic) {
+        g_hyp.gic_host.version = g_gic.v3() ? 3 : 2;
+        g_hyp.gic_host.control = kDirectBase + static_cast<uintptr_t>(g_gic_control);
+        g_hyp.gic_host.cpu_interface = g_gic_virtual_cpu;
+        g_hyp.gic_host.kick = [](uint32_t cpu) { ipi_send(cpu); };
+        guest_gic_cpu();
+    }
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -1930,6 +1976,10 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         .vcpu_get_regs = vcpu_get_regs_op,
         .vcpu_set_regs = vcpu_set_regs_op,
         .vcpu_run = vcpu_run_op,
+        .vm_irqchip = vm_irqchip_op,
+        .vm_set_irq = vm_set_irq_op,
+        .vcpu_wait = vcpu_wait_op,
+        .vm_wake = vm_wake_op,
     };
 
     const hal::PhysAddr blk_phys = probe_virtio_mmio(2), net_phys = probe_virtio_mmio(1);

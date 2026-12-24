@@ -9,6 +9,7 @@
 // Calls of the kernel to the stub, in x16
 #define KRNL_EL2_RUN  0x4b520000 // x0 = physical address of a Hyp::Switch; returns with KRNL_EL2_EXIT_* at its next exception
 #define KRNL_EL2_STAY 0x4b530000 // returns to the caller in EL2
+#define KRNL_EL2_VTR  0x4b540000 // returns ICH_VTR_EL2; only where the host has a GICv3
 
 #define KRNL_EL2_EXIT_SYNC   0
 #define KRNL_EL2_EXIT_IRQ    1
@@ -18,8 +19,16 @@
 // Offsets in Hyp::Switch
 #define KRNL_EL2_PC   248
 #define KRNL_EL2_SYS  264
+#define KRNL_EL2_TIMER 464
 #define KRNL_EL2_ESR  520
 #define KRNL_EL2_HOST 544
+#define KRNL_EL2_GIC  768
+// In VgicRegs, from KRNL_EL2_GIC on
+#define KRNL_EL2_GIC_HCR     16
+#define KRNL_EL2_GIC_VMCR    24
+#define KRNL_EL2_GIC_ACTIVE0 32
+#define KRNL_EL2_GIC_ACTIVE1 64
+#define KRNL_EL2_GIC_LR      96
 
 // The EL1 registers of a guest and of the host, in the order of Hyp::Switch::sys
 #define KRNL_EL2_SYS_REGS                                                                                              \
@@ -30,10 +39,12 @@
 #ifndef __ASSEMBLER__
 #include "abi/vm.h"
 #include "arm_guest_id.h"
+#include "arm_vgic.h"
 #include "hal/hal.h"
 #include "stage2.h"
 
 extern "C" uint64_t hal_guest_enter(uint64_t switch_pa);
+extern "C" uint64_t hal_el2_gic_vtr();
 
 namespace hal::arm {
 
@@ -48,6 +59,10 @@ struct GuestDesc {
         using namespace hw::arm;
         return pa | kS2Valid | (page ? kS2Table : 0) | kS2MemNormal | kS2Read | (writable ? kS2Write : 0) | kS2Inner | kS2Af | kS2Xn;
     }
+    static uint64_t device(PhysAddr pa, bool page) {
+        using namespace hw::arm;
+        return pa | kS2Valid | (page ? kS2Table : 0) | kS2MemDevice | kS2Read | kS2Write | kS2Af | kS2Xn;
+    }
     static uint64_t part(uint64_t e, size_t n) { return (e | hw::arm::kS2Table) + n * 4096; }
 };
 
@@ -56,14 +71,26 @@ struct Hyp : hal::Stage2<GuestDesc> {
     static constexpr unsigned kMaxIpaBits = 40; // two root tables
     static constexpr uint64_t kGuestVmid = 1;   // the host's translations are those of VMID 0
 
+    struct Vm : hal::Stage2<GuestDesc>::Vm {
+        Vgic gic;
+        PhysAddr gic_memory = 0; // of its shared interrupts
+        size_t gic_pages = 0;
+    };
+
     // The stub knows this by KRNL_EL2_*. EL2 has no MMU: it reads and writes it past the data cache.
     struct Switch {
         uint64_t x[31], pc, pstate, sys[kSysRegs], cntv_ctl, cntv_cval, cntvoff; // as abi::VmRegs begins
         uint64_t hcr, vttbr, vtcr, flush;                                        // in
         uint64_t esr, far, hpfar;                                                // out
         uint64_t host[kSysRegs + 3]; // sys, the return of the call (ELR_EL2, SPSR_EL2), MDCR_EL2
+        VgicRegs gic;
     };
+    static_assert(__builtin_offsetof(Switch, gic) == KRNL_EL2_GIC && __builtin_offsetof(VgicRegs, active_regs) == 8);
+    static_assert(__builtin_offsetof(VgicRegs, hcr) == KRNL_EL2_GIC_HCR && __builtin_offsetof(VgicRegs, vmcr) == KRNL_EL2_GIC_VMCR);
+    static_assert(__builtin_offsetof(VgicRegs, active0) == KRNL_EL2_GIC_ACTIVE0 && __builtin_offsetof(VgicRegs, active1) == KRNL_EL2_GIC_ACTIVE1);
+    static_assert(__builtin_offsetof(VgicRegs, lr) == KRNL_EL2_GIC_LR);
     static_assert(__builtin_offsetof(Switch, pc) == KRNL_EL2_PC && __builtin_offsetof(Switch, sys) == KRNL_EL2_SYS);
+    static_assert(__builtin_offsetof(Switch, cntv_ctl) == KRNL_EL2_TIMER);
     static_assert(__builtin_offsetof(Switch, esr) == KRNL_EL2_ESR && __builtin_offsetof(Switch, host) == KRNL_EL2_HOST);
     static constexpr size_t kRegsBytes = __builtin_offsetof(Switch, hcr);
     static_assert(__builtin_offsetof(abi::VmRegs, irq) == kRegsBytes && __builtin_offsetof(abi::VmRegs, mpidr_el1) == kRegsBytes - 32);
@@ -75,6 +102,7 @@ struct Hyp : hal::Stage2<GuestDesc> {
         Vm* vm = nullptr;
         Vcpu* next = nullptr;
         uint64_t irq = 0; // kVmIrq*
+        VgicCpu gic;
         uint32_t seen = 0, cpu = ~0u;
         struct Access { // the load, store or register access that exited last
             uint8_t size = 0, reg = 0, len = 0;
@@ -89,6 +117,7 @@ struct Hyp : hal::Stage2<GuestDesc> {
     uint64_t (*now)() = nullptr;                    // the physical count
     void (*sync_code)(PhysAddr, size_t) = nullptr;  // the instruction cache gives up what it has of this memory
     void (*timer_irq)(bool enable) = nullptr;       // PPI 27 of the calling CPU
+    VgicHost gic_host;
 
     // el2: this CPU was started in EL2 and left the stub there
     void init(bool el2) {
@@ -106,13 +135,93 @@ struct Hyp : hal::Stage2<GuestDesc> {
     uint64_t max_gpa() const { return 1ull << ipa_bits; }
     size_t root_pages() const { return max_gpa() / (512 * kGiga) ? max_gpa() / (512 * kGiga) : 1; }
 
-    Vm* create_vm() const { return available ? Stage2::create_vm(root_pages()) : nullptr; }
-    void destroy_vm(Vm& vm) const { Stage2::destroy_vm<Vcpu>(vm, root_pages()); }
+    // On each CPU that runs guests, once gic_host tells the version: vtr is GICH_VTR or ICH_VTR_EL2 of the CPU. The
+    // CPUs use as many list registers as all of them have.
+    void init_gic_cpu(uint32_t vtr) {
+        using namespace hw::gic;
+        const uint32_t there = (vtr & (gic_host.version == 3 ? kVtrListRegs : kVtrListRegs * 2 + 1)) + 1, n = there < kMaxListRegs ? there : kMaxListRegs;
+        const uint32_t preemption = (vtr >> kVtrPreBitsShift & 7) + 1, priority = (vtr >> kVtrPriBitsShift & 7) + 1;
+        if (!gic_host.list_regs || n < gic_host.list_regs) __atomic_store_n(&gic_host.list_regs, n, __ATOMIC_RELAXED);
+        gic_host.priority_mask = static_cast<uint8_t>(0xFF00u >> priority);
+        gic_host.active_regs = gic_host.version == 3 && preemption > 5 ? 1u << (preemption - 5) : 1;
+        if (gic_host.version != 2) return;
+        w32(gic_host.control + kHHcr, 0);
+        for (uint32_t i = 0; i < there; ++i) w32(gic_host.control + kHLr + i * sizeof(uint32_t), 0);
+    }
+
+    Vm* create_vm() const {
+        Vm* const vm = available ? Stage2::create_vm<Vm>(root_pages()) : nullptr;
+        if (vm) vm->gic.host = &gic_host;
+        return vm;
+    }
+    void destroy_vm(Vm& vm) const {
+        if (vm.gic_memory) free_pages(vm.gic_memory, vm.gic_pages);
+        Stage2::destroy_vm<Vcpu>(vm, root_pages());
+    }
+
+    // A GICv2 has a bit for each CPU in a byte
+    // Whether the frames of a guest's controller are apart and below the end of its addresses; a GICv3 has
+    // redistributors for `cpus` at `interfaces`
+    bool gic_fits(uint64_t distributor, uint64_t interfaces, uint64_t cpus) const {
+        using namespace hw::gic;
+        const bool v3 = gic_host.version == 3;
+        const uint64_t distributor_bytes = v3 ? kDEndV3 : kDEnd, room = max_gpa() - (interfaces < max_gpa() ? interfaces : max_gpa());
+        if (v3 ? cpus > room / kREnd : kCEnd > room) return false;
+        const uint64_t interface_bytes = v3 ? cpus * kREnd : kCEnd;
+        if (distributor >= max_gpa() || distributor_bytes > max_gpa() - distributor) return false;
+        return distributor >= interfaces + interface_bytes || interfaces >= distributor + distributor_bytes;
+    }
 
     Vcpu* create_vcpu(Vm& vm) const {
+        if (vm.gic.lines && (vm.gic.v3() ? !gic_fits(vm.gic.distributor, vm.gic.interfaces, vm.gic.count + 1u) : vm.gic.count == abi::kVmGicV2Cpus)) return nullptr;
         Vcpu* v = Stage2::create_vcpu<Vcpu>(vm);
-        if (v) v->sw.pstate = KRNL_SPSR_EL1H, v->sw.sys[kSctlr] = KRNL_SCTLR_EL1;
+        if (!v) return nullptr;
+        v->sw.pstate = KRNL_SPSR_EL1H, v->sw.sys[kSctlr] = KRNL_SCTLR_EL1;
+        vm.gic.add(v->gic, v->sw.gic);
         return v;
+    }
+
+    // The interrupt controller of the VM, of the version of the host's: its distributor at `distributor`; a GICv2 has
+    // the host's virtual CPU interface at `interfaces`, a GICv3 its redistributors there. lines: all its interrupts
+    bool create_irqchip(Vm& vm, uint64_t distributor, uint64_t interfaces, uint64_t lines) const {
+        using namespace hw::gic;
+        const bool v3 = gic_host.version == 3;
+        if (!gic_host.version || vm.gic.lines || lines % Vgic::kWord || lines <= kPrivate || lines > kMaxLines) return false;
+        if ((distributor | interfaces) % kPage || !gic_fits(distributor, interfaces, vm.gic.count)) return false;
+        if (!v3 && vm.gic.count > abi::kVmGicV2Cpus) return false;
+        size_t pages = 1;
+        while (pages * kPage < Vgic::bytes(static_cast<uint32_t>(lines))) pages *= 2;
+        const PhysAddr memory = alloc_pages(pages);
+        if (!memory) return false;
+        if (!v3 && !map_device(vm, max_gpa(), interfaces, gic_host.cpu_interface, kCEnd / kPage)) return free_pages(memory, pages), false;
+        vm.gic_memory = memory, vm.gic_pages = pages;
+        vm.gic.create(table(memory), distributor, interfaces, static_cast<uint32_t>(lines));
+        return true;
+    }
+
+    // The level of a shared interrupt, or of a private one of a vCPU; the virtual timer's is the kernel's
+    bool set_irq(Vm& vm, uint32_t vcpu, uint32_t id, bool level) const {
+        Vgic& g = vm.gic;
+        if (id < hw::gic::kSgis || id >= g.lines || id == hw::arm::kVirtualTimerPpi) return false;
+        kern::SpinLockGuard guard(g.lock);
+        VgicCpu* const c = g.cpu(id < hw::gic::kPrivate ? vcpu : 0);
+        if (c) g.set_level(*c, id, level, nullptr);
+        return c;
+    }
+
+    // After WFI: true if the vCPU has no interrupt to take. Its thread then waits for next_wake() to name it, or for
+    // its timer at until (of the host's count; 0: none).
+    bool wait(Vcpu& v, uint64_t* until) const {
+        using namespace hw::arm;
+        Vgic& g = v.vm->gic;
+        const Switch& s = v.sw;
+        kern::SpinLockGuard guard(g.lock);
+        const bool counts = (s.cntv_ctl & (kTimerEnable | kTimerMask)) == kTimerEnable, high = timer_high(s);
+        g.set_level(v.gic, kVirtualTimerPpi, high, &v.gic);
+        if (g.signals(v.gic)) return false;
+        v.gic.waiting = true;
+        *until = counts && !high && s.cntv_cval <= ~s.cntvoff ? s.cntv_cval + s.cntvoff : 0;
+        return true;
     }
 
     bool map(Vm& vm, uint64_t gpa, PhysAddr hpa, size_t pages, bool writable, bool zap_on_oom) const {
@@ -156,7 +265,7 @@ struct Hyp : hal::Stage2<GuestDesc> {
             e = &table(GuestDesc::phys(d))[(gpa / kPage) & 511];
             d = __atomic_load_n(e, __ATOMIC_ACQUIRE), size = kPage;
         }
-        if (!GuestDesc::valid(d)) return false;
+        if (!GuestDesc::valid(d) || (d & hw::arm::kS2MemNormal) != hw::arm::kS2MemNormal) return false;
         if (d & hw::arm::kS2Xn) {
             sync_code(GuestDesc::phys(d), size);
             // Lost against a change of the tables, the guest comes here again
@@ -179,37 +288,108 @@ struct Hyp : hal::Stage2<GuestDesc> {
         return kind;
     }
 
-    // With interrupts off, and the guest's FP and SIMD registers in the CPU
+    static uint32_t r32(uintptr_t a) { return *reinterpret_cast<volatile uint32_t*>(a); }
+    static void w32(uintptr_t a, uint32_t v) { *reinterpret_cast<volatile uint32_t*>(a) = v; }
+
+    // The access that exited last is done: a load or a register read got `load`
+    static void complete(Vcpu& v, uint64_t load) {
+        const unsigned unused = 64 - v.access.size * 8u;
+        uint64_t value = v.access.sign ? static_cast<uint64_t>(static_cast<int64_t>(load << unused) >> unused) : load << unused >> unused;
+        if (!v.access.wide) value = static_cast<uint32_t>(value);
+        if (!v.access.write && v.access.reg < 31) v.sw.x[v.access.reg] = value;
+        v.sw.pc += v.access.len;
+        v.access = Vcpu::Access{};
+    }
+
+    // The virtual CPU interface of a GICv2 gets the registers of the vCPU, and gives them back turned off
+    void gich_load(const VgicRegs& r) const {
+        using namespace hw::gic;
+        const uintptr_t h = gic_host.control;
+        w32(h + kHVmcr, static_cast<uint32_t>(r.vmcr));
+        w32(h + kHApr, static_cast<uint32_t>(r.active0[0]));
+        for (uint32_t i = 0; i < gic_host.list_regs; ++i) w32(h + kHLr + i * sizeof(uint32_t), static_cast<uint32_t>(r.lr[i]));
+        w32(h + kHHcr, static_cast<uint32_t>(r.hcr));
+    }
+    void gich_save(VgicRegs& r) const {
+        using namespace hw::gic;
+        const uintptr_t h = gic_host.control;
+        w32(h + kHHcr, 0);
+        r.vmcr = r32(h + kHVmcr), r.active0[0] = r32(h + kHApr);
+        for (uint32_t i = 0; i < gic_host.list_regs; ++i) r.lr[i] = r32(h + kHLr + i * sizeof(uint32_t));
+    }
+
+    // A register of the GICv3 CPU interface that traps: ICC_SRE_EL1 reads as set, and the SGIs of the guest
+    bool gic_register(Vcpu& v, uint64_t esr) const {
+        using namespace hw::arm;
+        const uint64_t reg = esr & kIssSysRegister, rt = (esr >> kIssSysRtShift) & 31, value = rt < 31 ? v.sw.x[rt] : 0;
+        if (reg == kSysIccSre) {
+            if ((esr & kIssSysRead) && rt < 31) v.sw.x[rt] = hw::gic::kSreEl1;
+        } else if ((reg == kSysIccSgi1r || reg == kSysIccSgi0r) && !(esr & kIssSysRead)) {
+            v.vm->gic.send_sgis(v.gic, value, reg == kSysIccSgi1r);
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    // With interrupts off, and the guest's FP and SIMD registers in the CPU. kVmExitNone: nothing for the caller, but
+    // next_wake() has vCPUs for the kernel.
     void run(Vcpu& v, uint32_t cpu, void*& last, abi::VmRun* run) const {
         using namespace hw::arm;
         Switch& s = v.sw;
+        Vgic& g = v.vm->gic;
+        const bool chip = g.lines, chip3 = chip && g.v3();
         if (run->flags & abi::kVmRunGprs) {
             for (size_t i = 0; i < 8; ++i) s.x[i] = run->x[i];
             s.pc = run->pc;
         }
-        if ((run->flags & abi::kVmRunMmio) && v.access.len) {
-            const unsigned unused = 64 - v.access.size * 8u;
-            uint64_t value = v.access.sign ? static_cast<uint64_t>(static_cast<int64_t>(run->load << unused) >> unused) : run->load << unused >> unused;
-            if (!v.access.wide) value = static_cast<uint32_t>(value);
-            if (!v.access.write && v.access.reg < 31) s.x[v.access.reg] = value;
-            s.pc += v.access.len;
-        }
+        if ((run->flags & abi::kVmRunMmio) && v.access.len) complete(v, run->load);
         v.access = Vcpu::Access{};
         if (run->flags & abi::kVmRunIrqs) v.irq = ((v.irq & ~run->irq_clear) | run->irq_set) & (kHcrVi | kHcrVf);
 
         abi::VmExit& e = run->exit;
+        if (chip && (run->flags & abi::kVmRunWait)) {
+            e = abi::VmExit{};
+            e.reason = abi::kVmExitHlt;
+            return;
+        }
         for (;;) {
-            s.hcr = kHcrGuest | v.irq;
+            e = abi::VmExit{};
+            if (chip && __atomic_load_n(&g.wakes, __ATOMIC_SEQ_CST)) break;
+            s.hcr = kHcrGuest | (chip ? 0 : v.irq);
             s.vttbr = v.vm->root | (kGuestVmid << kVttbrVmidShift);
             s.vtcr = vtcr;
             s.flush = stale(v, cpu, last);
             // A timer that is high would end every run: its interrupt comes again once the guest has lowered it.
-            timer_irq(!timer_high(s));
+            const bool high = timer_high(s);
+            timer_irq(!high);
+            if (chip) {
+                __atomic_store_n(&v.gic.in_guest, cpu + 1u, __ATOMIC_SEQ_CST);
+                {
+                    kern::SpinLockGuard guard(g.lock);
+                    v.gic.waiting = false;
+                    g.set_level(v.gic, kVirtualTimerPpi, high, &v.gic);
+                    g.load(v.gic);
+                }
+                s.gic.count = chip3 ? gic_host.list_regs : 0, s.gic.active_regs = gic_host.active_regs;
+                if (!chip3) gich_load(s.gic);
+            }
             const uint64_t kind = enter(s);
+            if (chip) {
+                if (!chip3) gich_save(s.gic);
+                kern::SpinLockGuard guard(g.lock);
+                g.unload(v.gic);
+                __atomic_store_n(&v.gic.in_guest, 0u, __ATOMIC_SEQ_CST);
+            }
 
-            e = abi::VmExit{};
             e.reason = abi::kVmExitVendor;
-            if (kind == KRNL_EL2_EXIT_IRQ || kind == KRNL_EL2_EXIT_FIQ) e.reason = abi::kVmExitIntr;
+            if (kind == KRNL_EL2_EXIT_IRQ || kind == KRNL_EL2_EXIT_FIQ) {
+                // The guest's timer and the maintenance interrupt of its controller are gone by now: they were for the lines above
+                uint64_t isr;
+                asm volatile("mrs %0, isr_el1" : "=r"(isr));
+                if (chip && !(isr & kIsrPending)) continue;
+                e.reason = abi::kVmExitIntr;
+            }
             if (kind != KRNL_EL2_EXIT_SYNC) break;
             e.esr = s.esr, e.far = s.far, e.hpfar = s.hpfar;
             const uint32_t ec = (s.esr >> kEsrEcShift) & 63, fsc = s.esr & kFscMask;
@@ -226,7 +406,11 @@ struct Hyp : hal::Stage2<GuestDesc> {
             } else if (ec == kEcSys && (s.esr & kSysIdSpaceMask) == kSysIdSpace && (s.esr & kIssSysRead) && ((s.esr >> kIssSysCrmShift) & 15)) {
                 // An ID register: the guest reads what it may use, and goes on
                 const uint64_t rt = (s.esr >> kIssSysRtShift) & 31;
-                if (rt < 31) s.x[rt] = guest_id(hw::arm::id::reg((s.esr >> kIssSysCrmShift) & 15, (s.esr >> kIssSysOp2Shift) & 7), pa_range);
+                const uint32_t id = hw::arm::id::reg((s.esr >> kIssSysCrmShift) & 15, (s.esr >> kIssSysOp2Shift) & 7);
+                if (rt < 31) s.x[rt] = guest_id(id, pa_range) | (chip3 && id == hw::arm::id::kAa64Pfr0 ? hw::arm::id::kGicSystemRegisters << hw::arm::id::aa64pfr0::kGic : 0);
+                s.pc += len;
+                continue;
+            } else if (ec == kEcSys && chip3 && gic_register(v, s.esr)) {
                 s.pc += len;
                 continue;
             } else if (ec == kEcSys) {
@@ -257,6 +441,10 @@ struct Hyp : hal::Stage2<GuestDesc> {
                     v.access.reg = (s.esr >> kIssSrtShift) & 31;
                     v.access.write = e.mmio_write, v.access.sign = s.esr & kIssSse, v.access.wide = s.esr & kIssSf;
                     if (v.access.write) e.mmio_data = reg(v.access.reg) << (64 - v.access.size * 8u) >> (64 - v.access.size * 8u);
+                    if (chip && g.handles(gpa)) {
+                        complete(v, g.access(v.gic, gpa, v.access.write, v.access.size, e.mmio_data));
+                        continue;
+                    }
                 }
             }
             break;

@@ -22,7 +22,7 @@ int usage(FILE* to) {
           "  -k, --kernel FILE\n"
           "  -a, --append ARGS               the command line of the kernel\n"
           "  -i, --initrd FILE\n"
-          "      --smp CPUS                      up to 8, as many as a GICv2 has\n"
+          "      --smp CPUS                      up to 8 where the host has a GICv2\n"
           "  -d, --disk FILE[,ro]            an image or block device: a VirtIO disk\n"
           "      --share NAME=DIRECTORY[,ro]    by virtio-fs\n"
           "      --9p NAME=DIRECTORY[,ro]       by 9P\n"
@@ -53,6 +53,7 @@ extern "C" int main(int argc, char** argv) {
     // RAM is above all devices: up to the last address a guest has
     const unsigned long max_mib = Vm::query(caps) && caps.max_gpa > Machine::kRam + (kMinMib << 20) ? static_cast<unsigned long>((caps.max_gpa - Machine::kRam) >> 20) : kMinMib;
     const char *kernel = nullptr, *append = "", *initrd = nullptr;
+    const unsigned long max_cpus = Machine::max_cpus(caps) ? Machine::max_cpus(caps) : 1;
     GuestSpec spec;
     unsigned long mib = 128, cpus = 1;
     const char *name = nullptr, *value = nullptr;
@@ -63,7 +64,7 @@ extern "C" int main(int argc, char** argv) {
         if (is("kernel")) kernel = value;
         else if (is("append")) append = value;
         else if (is("initrd")) initrd = value;
-        else if (spec.parse(name, value) || (is("memory") && parse_number(name, value, kMinMib, max_mib, mib)) || (is("smp") && parse_number(name, value, 1, Machine::kMaxCpus, cpus))) continue;
+        else if (spec.parse(name, value) || (is("memory") && parse_number(name, value, kMinMib, max_mib, mib)) || (is("smp") && parse_number(name, value, 1, max_cpus, cpus))) continue;
         else return bad_option(name, value), 2;
     }
     if (!kernel || optind != argc) return usage(stderr);

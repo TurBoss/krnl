@@ -20,6 +20,8 @@ enum VmOp : uint32_t {
     kVmAttachPci = 6, // handle = vm fd, aux[0] = PCI bdf -> 0 (binds IOMMU domain), kErrInval with kShmLazy memory
     kVmCreateVcpu = 8, // handle = vm fd -> number of the new vCPU, in real mode as after a reset
     kVmKick      = 9, // handle = vm fd, aux[0] = vCPU: its kVmRun, or the next one if there is none, exits with kVmExitIntr
+    kVmCreateIrqChip = 10, // handle = vm fd, aux[] as the architecture has them (vm_arm64.h) -> 0: the interrupt controller of the guest is the kernel's
+    kVmSetIrq    = 11, // handle = vm fd, aux[0] = interrupt of that controller, aux[1] = its level, aux[2] = vCPU of a private one -> 0
     // kErrBusy for the registers of a vCPU that another thread runs; memory may change while they run
 };
 
@@ -44,6 +46,8 @@ constexpr uint32_t kVmCapCpuid        = 1u << 5; // CPUID intercept
 constexpr uint32_t kVmCapMsr          = 1u << 6; // MSR intercept
 constexpr uint32_t kVmCapIommu        = 1u << 7; // IOMMU PCI passthrough (AMD-Vi / VT-d)
 constexpr uint32_t kVmCapNative       = 1u << 9; // guests of the host's own architecture in its supervisor mode (all but x86, which tells its modes)
+constexpr uint32_t kVmCapGicV2        = 1u << 10; // kVmCreateIrqChip makes a GICv2
+constexpr uint32_t kVmCapGicV3        = 1u << 11; // kVmCreateIrqChip makes a GICv3
 
 // kVmCreate flags
 constexpr uint32_t kVmCreateUser32 = 1u << 0; // needs kVmCapUser32

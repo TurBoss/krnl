@@ -116,9 +116,12 @@ public:
     bool set_regs(abi::VmRegs& r) { return op(abi::kVmSetRegs, &r) == 0; }
 
     // From any thread, each with its own ring
-    int32_t call(abi::IoRing& ring, abi::VmOp op, void* arg, uint32_t vcpu);
+    int32_t call(abi::IoRing& ring, abi::VmOp op, void* arg, uint64_t aux0, uint64_t aux1 = 0, uint64_t aux2 = 0);
     bool add_vcpu();
     void kick(uint32_t vcpu);
+    // The interrupt controller of the kernel, as the architecture has it, and the level of one of its interrupts
+    bool create_irq_chip(uint64_t a0, uint64_t a1, uint64_t a2) { return call(_ring, abi::kVmCreateIrqChip, nullptr, a0, a1, a2) == 0; }
+    void set_irq(uint32_t irq, bool level, uint32_t vcpu = 0);
 
 private:
     static constexpr uint32_t kMaxShown = 16;

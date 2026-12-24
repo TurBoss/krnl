@@ -353,7 +353,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kCap:
             return handle_cap(t, sqe);
         case abi::OpCode::kVm:
-            return handle_vm(t, sqe);
+            return handle_vm(t, sqe, should_resched);
         case abi::OpCode::kClock: {
             if (sqe.op_flags == abi::kClockScaleBegin) {
                 if ((t->caps & abi::kCapSuper) == 0) return abi::kErrPerm;

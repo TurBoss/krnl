@@ -27,7 +27,7 @@ namespace pfr1 { constexpr unsigned kProgMod = 0, kGenTimer = 16; }
 namespace dfr0 { constexpr unsigned kCopDbg = 0; }
 namespace mmfr4 { constexpr unsigned kAc2 = 4, kCnp = 12, kHpds = 16, kLsm = 20, kCcidx = 24; }
 namespace pfr2 { constexpr unsigned kCsv3 = 0, kSsbs = 4; }
-namespace aa64pfr0 { constexpr unsigned kEl0 = 0, kEl1 = 4, kFp = 16, kAdvSimd = 20, kDit = 48, kCsv2 = 56, kCsv3 = 60; }
+namespace aa64pfr0 { constexpr unsigned kEl0 = 0, kEl1 = 4, kFp = 16, kAdvSimd = 20, kGic = 24, kDit = 48, kCsv2 = 56, kCsv3 = 60; }
 namespace aa64pfr1 { constexpr unsigned kBt = 0, kSsbs = 4; }
 namespace aa64dfr0 { constexpr unsigned kDebugVer = 0, kBrps = 12, kWrps = 20, kCtxCmps = 28, kDoubleLock = 36; }
 namespace aa64isar0 {
@@ -50,6 +50,7 @@ constexpr unsigned kBbm = 52, kE0pd = 60;
 } // namespace aa64mmfr2
 
 constexpr uint64_t kEl1Aarch64Only = 1; // of aa64pfr0::kEl1
+constexpr uint64_t kGicSystemRegisters = 1; // of aa64pfr0::kGic: those of a GICv3
 constexpr uint64_t kCsv2NoRegisters = 1; // of aa64pfr0::kCsv2: from 2 on SCXTNUM_ELx exist
 
 } // namespace hw::arm::id
