@@ -1044,7 +1044,10 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     const bool gl = xk == kExpandLines || xk == kExpandTriLines, gp = xk == kExpandPoints || xk == kExpandTriPoints;
     const bool stipple = gl && (r.flags & abi::kPipeRsLineStipple);
     const uint32_t ns = P::target_samples(st);
-    fkey.per_sample = ns > 1 && st.ms.per_sample(ns);
+    // Sample shading only with multisample rasterization (GL 4.6 section 14.3.1.1); without it D3D would still run an FS
+    // with SV_SampleIndex or sample inputs per sample, GL gives sample 0 at the pixel centre
+    const bool msr = ns > 1 && (r.flags & abi::kPipeRsMultisample);
+    fkey.per_sample = msr && st.ms.per_sample(ns), fkey.center = ns > 1 && !msr;
     if (gl && (r.flags & abi::kPipeRsLineSmooth)) fkey.aa = stipple ? 5 : 1;
     else if (gp && (r.flags & abi::kPipeRsPointSmooth)) fkey.aa = 2;
     fkey.line_stipple = stipple && !fkey.aa;

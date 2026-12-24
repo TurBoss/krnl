@@ -1193,7 +1193,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         rdr.supported = false;
         // A draw the driver leaves out (no whole primitive) draws nothing in the reference either
         const bool left_out = S::px(d).draws == ran;
-        ds.shaded += ns > 1 && st.ms.per_sample(ns) && !left_out;
+        ds.shaded += msr && st.ms.per_sample(ns) && !left_out; // sample shading needs multisample rasterization
         // What the draw bound carries its stamp, so the next definitions keep it
         const S::Px& p = S::px(d);
         for (const S::Variant* v = p.vlru.oldest; v && !left_out; v = v->newer)

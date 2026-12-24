@@ -131,7 +131,9 @@ Done, host-tested, not verified on VMware:
   coverage of the blend state, sample shading (`Multisample::min_shading` above one sample) as an FS variant whose
   varyings, point coordinate and position (the stipples' too) are interpolated per sample and that declares
   `SV_SampleIndex`, so the device runs it per sample; the caps leave out `kPipeFeat2SampleShading`, whose interpolation
-  ops are SM5. Shaders fetch from multisampled textures (`ld2dms`, SM4.1, `kPipeFeatTexMs`) through 2D views. Declined:
+  ops are SM5. Without multisample rasterization sample shading has no effect (GL 4.6 section 14.3.1.1): the variant
+  (`Sm4Key::center`) gives sample index 0 and interpolates sample inputs at the pixel centre, where D3D would still run
+  the FS per sample. Shaders fetch from multisampled textures (`ld2dms`, SM4.1, `kPipeFeatTexMs`) through 2D views. Declined:
   alpha to one (D3D has none), multisampled draws without targets (`forcedSampleCount` is SM5), and with multisample
   rasterization round points (circles over the samples, GL 2.1 section 3.3.3) and lines the driver's GS stipples (by
   pixels, not samples). Smooth lines draw as other lines there (GL 4.6 section 14.5.4), as the software pipe does.

@@ -494,7 +494,8 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         if (!setup_stage(fsm, fsp, 1)) return false;
         fs_all = fi.derivs || fi.straight;
         fs_pass = fi.pass && !line_aa && !point_aa && !st->ms.alpha_to_one; // those change the colours
-        per_sample = fi.per_sample || st->ms.per_sample(nsamples);
+        // Sample shading only with multisample rasterization (GL 4.6 section 14.3.1.1)
+        per_sample = ms && (fi.per_sample || st->ms.per_sample(nsamples));
         for (uint32_t o = 0; o < fi.outputs; ++o)
             if (ip::output(fsp, o).sem == Sem::kDepth) depth_out = o;
             else if (ip::output(fsp, o).sem == Sem::kColor && !ip::output(fsp, o).index) color0 = o;
@@ -512,8 +513,9 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
                 const float y = fc.scale < 0.0f ? 0.5f - msy : 0.5f + msy;
                 for (uint32_t l = 0; l < ip::kLanes; ++l) v.v[0][l] = u(0.5f + msx), v.v[1][l] = u(y);
             } else if (sem == Sem::kSampleId || sem == Sem::kSampleMask) {
+                // without multisample rasterization sample 0 and bit 0 of the mask (GL 4.6 section 15.2.2)
                 for (auto& c : v.v)
-                    for (uint32_t& x : c) x = sem == Sem::kSampleId ? (ms ? sample : 0) : ms ? 1u << sample : (2u << (nsamples - 1)) - 1;
+                    for (uint32_t& x : c) x = sem == Sem::kSampleId ? (ms ? sample : 0) : ms ? 1u << sample : 1u;
             } else if (in.kind == kFsConst) {
                 for (uint32_t& x : v.v[3]) x = u(1.0f);
             } else {

@@ -35,6 +35,9 @@ Kept deviations:
 - **Shader LOD bias beyond the limit**: the bias operand of TXB is added to the sampler's bias without the common clamp
   to ±MAX_TEXTURE_LOD_BIAS of equation 8.6; libGL clamps the sampler's bias alone. Only shader biases above 15 differ.
   Fix cost: the API's limit (GL 15, Vulkan 16) as a field of pipe::Sampler.
+- **Multisampled lines**: with multisample rasterization they are the parallelograms of aliased lines with the
+  rounded width, not the rectangles of the unrounded width of GL 4.6 section 14.5.4. Fix cost: a line setup of its
+  own for sample planes, and new references for every driver test with such lines.
 - **Texture borders**: images with a border are stored without it, as Mesa's gallium drivers do; compatibility
   contexts sample the border colour instead of border texels. Not a performance choice: border texels would need a
   sample path of their own in sw_tex and in every driver. GL 3.1 and later core profiles have no borders.

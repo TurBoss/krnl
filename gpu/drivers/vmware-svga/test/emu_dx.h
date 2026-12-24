@@ -593,6 +593,11 @@ struct DxModel {
         for (uint32_t i = 0; i < s.ncolor; ++i)
             if (s.color[i].valid() && s.color[i].samples != ns) return g.fail("targets of different sample counts", i), false;
         if (s.zs.valid() && s.zs.samples != ns) return g.fail("depth target of another sample count", s.zs.samples), false;
+        // D3D runs an FS with SV_SampleIndex or sample interpolation per sample at the sample positions also without
+        // multisample rasterization; GL's MULTISAMPLE off has neither, which the reference cannot draw that way
+        if (ns > 1 && !(s.rs.flags & abi::kPipeRsMultisample) && s.fs_ir)
+            for (const gpu::shader::Io& io : s.fs_ir->inputs)
+                if (io.sem == gpu::shader::Sem::kSampleId || io.sample) return g.fail("per-sample FS without multisample rasterization", id), false;
         if (!gpu::sw::sw_pipe_draw(vram.data(), vram.size(), s, dr)) return g.fail("draw refused by the pipe", id), false;
         for (const Img& im : outs) put_back(vram, im);
         for (uint32_t k = 0; k < s.so.nbuf; ++k)

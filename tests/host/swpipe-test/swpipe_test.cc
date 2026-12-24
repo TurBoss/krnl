@@ -2169,6 +2169,37 @@ static void test_a2c_after_aa() {
     }
 }
 
+// Without multisample rasterization sample shading has no effect (GL 4.6 section 14.3.1.1): the shader sees the pixel
+// centre, sample 0 and only bit 0 of the sample mask (GL 4.6 section 15.2.2)
+static void test_sample_shading_off() {
+    for (const bool msr : {false, true}) {
+        Scene sc(32, 32);
+        ms_target(sc, 4, PipeFmt::kR32G32B32A32Uint);
+        sc.shaders(vs_pass(0), fs_custom([](Module& m) {
+            const uint32_t o = m.output(Sem::kColor, 0), fc = m.input(Sem::kFragCoord), t = m.temp();
+            m.emit(Op::kMov, odst(o, 0x1), isrc(m.input(Sem::kSampleMask), swz_rep(0)));
+            m.emit(Op::kMov, odst(o, 0x2), isrc(m.input(Sem::kSampleId), swz_rep(0)));
+            m.emit(Op::kFract, rdst(t, 0x3), isrc(fc));
+            m.emit(Op::kMul, rdst(t, 0x3), rsrc(t), msrc(m.imm_f(256, 256, 0, 0)));
+            m.emit(Op::kF2U, odst(o, 0xc), rsrc(t, swz(0, 1, 0, 1)));
+        }));
+        sc.st.rs.flags = abi::kPipeRsFrontCcw | (msr ? abi::kPipeRsMultisample : 0u);
+        sc.st.ms.min_shading = 1.0f;
+        sc.verts({-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1}, 1);
+        CHECK(sc.draw(abi::PipePrim::kTriangles, 3));
+        const float(*pos)[2] = pipe::sample_positions(4);
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < 4; ++i) {
+            const pipe::Surface p = pipe::sample_plane(sc.st.color[0], i);
+            uint32_t got[4];
+            memcpy(got, px(p, 5, 9), 16);
+            const uint32_t want[4] = {msr ? 1u << i : 1u, msr ? i : 0u, msr ? uint32_t(pos[i][0] * 256) : 128u, msr ? uint32_t(pos[i][1] * 256) : 128u};
+            bad += memcmp(got, want, 16) != 0;
+        }
+        CHECKM(!bad, "multisample %d, sample shading: %u samples with other mask, id or position", msr, bad);
+    }
+}
+
 // ---- texture sampling through the sampler interface (4 lanes)
 struct TexEnv {
     pipe::TexBinding tb[pipe::kMaxUnits];
@@ -2960,6 +2991,7 @@ int main(int argc, char** argv) {
     test_samples_passed();
     test_ms_smooth();
     test_a2c_after_aa();
+    test_sample_shading_off();
     test_stream_out();
     test_tessellation();
     test_tess_barrier();

@@ -374,10 +374,10 @@ struct Emitter {
     bool run(gpu::Vec<Sm4Var>* outputs);
 };
 
-uint32_t varying_interp(const S::Io& io, bool flat_color, bool per_sample) {
+uint32_t varying_interp(const S::Io& io, bool flat_color, bool per_sample, bool center) {
     if (io.interp == S::Interp::kFlat || (flat_color && io.sem == Sem::kColor)) return kInterpConstant;
     const bool np = io.interp == S::Interp::kNoPerspective;
-    if (io.sample || per_sample) return np ? kInterpNoPerspSample : kInterpSample;
+    if ((io.sample && !center) || per_sample) return np ? kInterpNoPerspSample : kInterpSample;
     if (io.centroid) return np ? kInterpNoPerspCentroid : kInterpCentroid;
     return np ? kInterpNoPersp : kInterpLinear;
 }
@@ -509,7 +509,7 @@ bool Emitter::declare() {
                 uint32_t r = io.sem == Sem::kPointCoord ? linked(kSm4SpriteVar.sem, kSm4SpriteVar.index) : linked(io.sem, io.index);
                 if (r == ~0u) r = extra++; // not written by the VS: undefined, as in GL
                 in_reg[i] = r;
-                const uint32_t interp = io.sem != Sem::kPointCoord ? varying_interp(io, key.flat_color, key.per_sample)
+                const uint32_t interp = io.sem != Sem::kPointCoord ? varying_interp(io, key.flat_color, key.per_sample, key.center)
                                         : key.per_sample                ? kInterpNoPerspSample
                                                                         : kInterpNoPersp;
                 dcl_io(kDclInputPs, kOpdInput, r, io.mask, interp << 11, 0);
@@ -529,7 +529,7 @@ bool Emitter::declare() {
                 break;
             }
             case Sem::kFrontFace: case Sem::kPrimitiveId: case Sem::kSampleId:
-                if (io.sem == Sem::kFrontFace && key.all_front) { // set in the prologue
+                if ((io.sem == Sem::kFrontFace && key.all_front) || (io.sem == Sem::kSampleId && key.center)) { // set in the prologue
                     in_tmp[i] = scratch();
                     break;
                 }
@@ -1151,6 +1151,8 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
         v.type = kOpdInput, v.reg = in_reg[i];
         if (fs && io.sem == Sem::kFrontFace && key.all_front) {
             op(kMov, dtmp(in_tmp[i], 1), {imm1(~0u)});
+        } else if (fs && io.sem == Sem::kSampleId && key.center) {
+            op(kMov, dtmp(in_tmp[i], 1), {imm1(0u)});
         } else if (fs && io.sem == Sem::kPrimitiveId && key.prim_words) {
             Opd w = dc;
             w.reg2 = 1;
@@ -1211,7 +1213,7 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
 bool Sm4Key::same(const Sm4Key& o) const {
     if (link.size() != o.link.size() || two_side != o.two_side || flat_color != o.flat_color || sm41 != o.sm41 ||
         raw_pos != o.raw_pos || all_front != o.all_front || poly_stipple != o.poly_stipple || line_stipple != o.line_stipple ||
-        prim_words != o.prim_words || aa != o.aa || per_sample != o.per_sample)
+        prim_words != o.prim_words || aa != o.aa || per_sample != o.per_sample || center != o.center)
         return false;
     for (size_t i = 0; i < link.size(); ++i)
         if (link[i].sem != o.link[i].sem || link[i].index != o.link[i].index) return false;
@@ -1224,7 +1226,7 @@ bool Sm4Key::copy(const Sm4Key& o) {
     __builtin_memcpy(swz, o.swz, sizeof swz);
     two_side = o.two_side, flat_color = o.flat_color, sm41 = o.sm41;
     raw_pos = o.raw_pos, all_front = o.all_front, poly_stipple = o.poly_stipple, line_stipple = o.line_stipple;
-    prim_words = o.prim_words, aa = o.aa, per_sample = o.per_sample;
+    prim_words = o.prim_words, aa = o.aa, per_sample = o.per_sample, center = o.center;
     return true;
 }
 

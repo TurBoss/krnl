@@ -421,8 +421,9 @@ Multisampled targets are drawn once per sample into its plane. With `kPipeRsMult
 sample's position; LINE_SMOOTH has no effect there (GL 4.6 section 14.5.4) and round points (`kPipeRsPointSmooth`)
 cover the samples inside their circle without changing alpha (GL 2.1 section 3.3.3). Without it every sample takes the
 pixel centre's coverage and smoothing applies; alpha to coverage then takes the alpha times that coverage (GL 4.6
-sections 17.1 and 17.3.1). Deviation: multisampled lines are the parallelograms of aliased lines
-with the rounded width, not GL's rectangles of the unrounded one; fixing it changes every driver test with such lines.
+sections 17.1 and 17.3.1). Sample shading needs multisample rasterization (GL 4.6 section 14.3.1.1); without it
+`gl_SampleID` is 0 and `gl_SampleMaskIn` has bit 0 only (section 15.2.2). Multisampled lines keep a deviation
+([software pipe conformance](sw-pipe.md#conformance)).
 
 ## Shared T&L layer (`gpu/drivers/common/`)
 
