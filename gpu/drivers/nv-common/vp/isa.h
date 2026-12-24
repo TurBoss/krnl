@@ -83,4 +83,39 @@ inline void encode(const Insn& in, uint8_t branch_bits, uint32_t w[4]) {
     }
 }
 
+// NV30 layout (nouveau nv30_vertprog.h:63-171): one temp destination for both units with a write mask each, separate
+// output write masks, 4-bit temps, 15-bit sources, 8-bit constant index, no saturation, one condition register; the
+// branch address shares word 3 with the output register. Word 3 bit 11 goes with output writes as in nouveau
+// (nvfx_vertprog.c:271-275, meaning unknown).
+constexpr uint32_t src_field_nv30(const Src& s) {
+    uint32_t f = static_cast<uint32_t>(s.type & 3) | static_cast<uint32_t>(s.reg & 15) << 2 | (s.neg ? 1u << 14 : 0u);
+    for (uint32_t c = 0; c < 4; ++c) f |= static_cast<uint32_t>((s.swz >> (2 * c)) & 3) << (12 - 2 * c);
+    return f;
+}
+constexpr uint8_t kNv30Scratch = 15;
+inline void encode_nv30(const Insn& in, uint32_t w[4]) {
+    const uint32_t a = src_field_nv30(in.s[0]), b = src_field_nv30(in.s[1]), c = src_field_nv30(in.s[2]);
+    const bool branch = in.sop == kSBra || in.sop == kSCal || in.sop == kSRet;
+    const bool vout = in.exp != kNoExport && in.exp_vec, sout = in.exp != kNoExport && !in.exp_vec;
+    // a condition update without a destination writes the scratch temp 15: the write mask selects the components
+    const bool vcc = in.cc_set && in.vop && in.vdst == kNoReg && !vout;
+    const bool scc = in.cc_set && !in.vop && in.sop && in.sdst == kNoReg && !sout;
+    const bool vtemp = in.vdst != kNoReg || in.vop == kVArl || vcc, stemp = (in.sdst != kNoReg && !branch) || scc;
+    const uint8_t temp = in.vop == kVArl ? 0 : in.vdst != kNoReg ? in.vdst : in.sdst != kNoReg && !branch ? in.sdst : vcc || scc ? kNv30Scratch : 0;
+    uint32_t ccs = 0;
+    for (uint32_t k = 0; k < 4; ++k) ccs |= static_cast<uint32_t>((in.cc_swz >> (2 * k)) & 3) << (9 - 2 * k);
+    w[0] = (in.attr_rel ? 1u << 27 : 0) | (in.s[2].abs ? 1u << 23 : 0) | (in.s[1].abs ? 1u << 22 : 0) |
+           (in.s[0].abs ? 1u << 21 : 0) | static_cast<uint32_t>(temp & 15) << 16 | (in.cc_set ? 1u << 15 : 0) |
+           (in.pred ? 1u << 14 : 0) | static_cast<uint32_t>(in.cond & 7) << 11 | ccs | (in.addr & 3u) << 1 |
+           static_cast<uint32_t>(in.sop >> 4 & 1);
+    w[1] = static_cast<uint32_t>(in.sop & 15) << 28 | static_cast<uint32_t>(in.vop & 31) << 23 |
+           static_cast<uint32_t>(in.cidx & 0xff) << 14 | static_cast<uint32_t>(in.attr & 15) << 9 | a >> 6;
+    w[2] = (a & 0x3f) << 26 | b << 11 | c >> 4;
+    w[3] = (c & 0xf) << 28 | (stemp ? hw_mask(in.smask) << 24 : 0) | (vtemp ? hw_mask(in.vmask) << 20 : 0) |
+           (sout ? hw_mask(in.smask) << 16 : 0) | (vout ? hw_mask(in.vmask) << 12 : 0) | (in.const_rel ? 2u : 0) |
+           (in.end ? 1u : 0);
+    if (vout || sout) w[3] |= static_cast<uint32_t>(in.exp & 31) << 2 | 0x800;
+    if (branch) w[3] |= static_cast<uint32_t>(in.target & 0x1ff) << 2;
+}
+
 } // namespace fb::nv::vp::isa

@@ -64,7 +64,7 @@ void begin(const std::string& name) {
 }
 
 void dump(const vp::Program& p) {
-    for (uint32_t i = 0; i < p.insns(); ++i) std::printf("  %3u: %s\n", i, vpsim::disasm(&p.words[i * 4], scfg->branch_bits).c_str());
+    for (uint32_t i = 0; i < p.insns(); ++i) std::printf("  %3u: %s\n", i, vpsim::disasm(&p.words[i * 4], *scfg).c_str());
     for (uint32_t s = 0; s < p.consts.size(); ++s) {
         const vp::Const& c = p.consts[s];
         if (c.kind == vp::ConstKind::kUniform) std::printf("  c%u = cbuf%u[%u] int %x\n", s, c.buf, c.index, c.to_float);
@@ -390,10 +390,12 @@ int export_of(const vp::Program& p, S::Sem sem, uint8_t index = 0) {
 bool out_comp(const vp::Program& p, const vpsim::Machine& s, S::Sem sem, uint8_t index, uint32_t c, float& v) {
     int x = -1;
     uint32_t k = c;
-    if (sem == S::Sem::kClipDist && tgt->outputs == vp::Outputs::kNv40) {
+    if (sem == S::Sem::kClipDist && tgt->outputs != vp::Outputs::kList) {
         const uint32_t d = 4u * index + c;
-        for (uint32_t r = 0; r < p.exports.size() && x < 0; ++r)
-            if (p.exports[r].clip != 0xff && d >= p.exports[r].clip && d < p.exports[r].clip + 3u) x = int(r), k = d - p.exports[r].clip + 1;
+        for (uint32_t r = 0; r < p.exports.size() && x < 0; ++r) {
+            const vp::Export& e = p.exports[r];
+            if (e.clip != 0xff && d >= e.clip && d < uint32_t(e.clip + e.clip_n)) x = int(r), k = d - e.clip + e.clip_comp;
+        }
     } else {
         x = export_of(p, sem, index);
         if (x >= 0 && p.exports[x].clip != 0xff && k) return false; // .yzw: clip distances
@@ -637,6 +639,26 @@ void test_words_nv40() {
     EXPECT(vpsim::Machine::field(w, 76, 10) == 467, "constant %u", vpsim::Machine::field(w, 76, 10));
 }
 
+// Fields of nouveau nv30_vertprog.h
+void test_words_nv30() {
+    begin("nv30 words");
+    uint32_t w[4];
+    isa::Insn c;
+    c.vop = isa::kVMov, c.vdst = 3, c.vmask = 0x3, c.cidx = 200, c.s[0].type = isa::kConst;
+    c.exp = vp::kNv30Tex, c.exp_vec = true;
+    isa::encode_nv30(c, w);
+    EXPECT((w[1] >> 23 & 31) == isa::kVMov, "VEC_OPCODE %u", w[1] >> 23 & 31);
+    EXPECT((w[1] >> 14 & 0xff) == 200, "CONST_SRC %u", w[1] >> 14 & 0xff);
+    EXPECT((w[0] >> 16 & 15) == 3, "DEST_TEMP_ID %u", w[0] >> 16 & 15);
+    EXPECT((w[3] >> 20 & 15) == 0xc && (w[3] >> 12 & 15) == 0xc, "write masks %x", w[3]);
+    EXPECT((w[3] >> 2 & 31) == vp::kNv30Tex && (w[3] & 0x800), "DEST %x", w[3]);
+    isa::Insn b;
+    b.sop = isa::kSBra, b.target = 0x1ab;
+    isa::encode_nv30(b, w);
+    EXPECT((w[1] >> 28) == (isa::kSBra & 15) && (w[0] & 1) == (isa::kSBra >> 4), "SCA_OPCODE %x %x", w[0], w[1]);
+    EXPECT((w[3] >> 2 & 0x1ff) == 0x1ab, "IADDR %x", w[3] >> 2 & 0x1ff);
+}
+
 } // namespace
 
 void test_cases();
@@ -653,11 +675,13 @@ int main(int argc, char** argv) {
         const vpsim::Config* c;
     };
     int total = 0;
-    for (const Run& r : {Run{"tegra", &vp::kTegra, &vpsim::kTegra}, Run{"nv40", &vp::kNv40, &vpsim::kNv40}}) {
+    for (const Run& r : {Run{"tegra", &vp::kTegra, &vpsim::kTegra}, Run{"nv40", &vp::kNv40, &vpsim::kNv40},
+                         Run{"nv30", &vp::kNv30, &vpsim::kNv30}}) {
         tgt = r.t, scfg = r.c;
         cases = checks = failures = 0;
         if (tegra()) test_words();
-        else test_words_nv40();
+        else if (tgt == &vp::kNv40) test_words_nv40();
+        else test_words_nv30();
         test_cases();
         std::printf("vp_test %s: %d cases, %d checks, %d failures\n", r.name, cases, checks, failures);
         total += failures;
@@ -714,11 +738,13 @@ void test_cases() {
         if (built(vs, b)) {
             EXPECT(b.vp.writes_psize, "writes point size");
             // NV4x: point size register 6, generic varying 0 in texcoord 9 (register 16)
-            const uint32_t ps = tegra() ? vp::kPointSizeExport : vp::kNv40PointSize, gen = tegra() ? 2 : vp::kNv40Tex + 9;
+            // NV3x: texcoord 7 (register 15)
+            const uint32_t ps = tegra() ? vp::kPointSizeExport : vp::kNv40PointSize;
+            const uint32_t gen = tegra() ? 2 : tgt == &vp::kNv40 ? vp::kNv40Tex + 9 : vp::kNv30Tex + 7;
             EXPECT(b.vp.exports_written == (1u | 1u << ps | 1u << gen), "exports written %x", b.vp.exports_written);
             EXPECT(b.vp.exports[ps].sem == S::Sem::kPointSize, "point size export %u", ps);
             EXPECT(export_of(b.vp, S::Sem::kGeneric) == int(gen), "generic varying in export %u", gen);
-            if (!tegra()) EXPECT(b.vp.result_en == (1u << 5 | vp::result_en_texcoord(9)), "result enable %x", b.vp.result_en);
+            if (tgt == &vp::kNv40) EXPECT(b.vp.result_en == (1u << 5 | vp::result_en_texcoord(9)), "result enable %x", b.vp.result_en);
             vpsim::Machine s;
             if (run_fixed(b, {{}, {{"p", {1, 2, 3, 4}}}}, s)) {
                 expect_vec(s, int(ps), {8.0f}, 1);
@@ -1121,15 +1147,16 @@ void test_cases() {
           "void main() { gl_Position = p; vec4 d = abs(q) + 0.5;\n"
           "  g0 = p / d; g1 = vec4(p.x / 3.0, p.yz / d.ww, k.w / d.x); }\n",
           nullptr, nullptr, 1e-4f, 1e-4f});
-    diff({"register pressure",
+    const char* pressure =
           "#version 120\nattribute vec4 p;\nattribute vec4 q;\nvarying vec4 g;\n"
           "void main() { gl_Position = p;\n"
           "  vec4 a0 = p * 1.1, a1 = q * 1.2, a2 = a0 + a1, a3 = a0 * a1, a4 = a2.yzwx, a5 = a3.zwxy;\n"
           "  vec4 a6 = a4 + p, a7 = a5 - q, a8 = a6 * a7, a9 = a8 + a0, a10 = a9 * 0.5, a11 = a10 + a1;\n"
           "  vec4 b0 = a11 + a2, b1 = b0 * a3, b2 = b1 + a4, b3 = b2 - a5, b4 = b3 * a6, b5 = b4 + a7;\n"
           "  vec4 b6 = b5 * 0.25 + a8, b7 = b6 + a9, b8 = b7 - a10;\n"
-          "  g = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8; }\n",
-          nullptr, nullptr, 1e-3f, 1e-3f});
+          "  g = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7 + b8; }\n";
+    if (tgt->temps >= 32) diff({"register pressure", pressure, nullptr, nullptr, 1e-3f, 1e-3f});
+    else refuse("register pressure", pressure, "temporaries"); // NV3x: 15 temps, about 20 values live
     {
         const char* many = "#version 120\nuniform mat4 m;\nattribute vec4 p;\nvarying vec4 v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13;\n"
                            "void main() { gl_Position = m * p; v0 = p; v1 = p * 2.0; v2 = p.wzyx; v3 = m[0]; v4 = m[1]; v5 = m[2] * p.x;\n"
@@ -1151,12 +1178,20 @@ void test_cases() {
         refuse("seven clip distances",
                "#version 130\nin vec4 p;\nvoid main() { gl_Position = p; gl_ClipDistance[0] = p.x; gl_ClipDistance[6] = p.y; }\n",
                "clip distances");
+    }
+    if (tgt == &vp::kNv40) {
         std::string vs = "#version 120\nuniform int n;\nattribute vec4 p;\nvarying vec4 g;\nvoid main() { vec4 a = p;\n";
         for (int i = 0; i < 140; ++i) vs += "  a = a * a.yzwx + p.wzyx;\n";
         vs += "  for (int i = 0; i < n + 4; ++i) a = a * 0.5 + p;\n  g = a; gl_Position = p; }\n";
         diff({"branch beyond instruction 255", vs, nullptr, nullptr, 1e-3f, 1e-3f});
     }
-    if (!tegra()) {
+    if (tgt == &vp::kNv30)
+        diff({"eight varyings and colours",
+              "#version 120\nuniform mat4 m;\nattribute vec4 p;\nvarying vec4 v0, v1, v2, v3, v4, v5, v6, v7;\n"
+              "void main() { gl_Position = m * p; v0 = p; v1 = p * 2.0; v2 = p.wzyx; v3 = m[0]; v4 = m[1]; v5 = m[2] * p.x;\n"
+              "  v6 = vec4(1.0); v7 = -p; gl_FrontColor = p.yxzw; gl_FrontSecondaryColor = m[3];\n"
+              "  gl_BackColor = -p; gl_BackSecondaryColor = p * 0.5; gl_FogFragCoord = p.z; }\n"});
+    if (tgt == &vp::kNv40) {
         diff({"ten varyings and colours",
               "#version 120\nuniform mat4 m;\nattribute vec4 p;\nvarying vec4 v0, v1, v2, v3, v4, v5, v6, v7, v8, v9;\n"
               "void main() { gl_Position = m * p; v0 = p; v1 = p * 2.0; v2 = p.wzyx; v3 = m[0]; v4 = m[1]; v5 = m[2] * p.x;\n"
@@ -1272,9 +1307,9 @@ void test_cases() {
         refuse("out of temps", vs, "temporaries");
     }
     refuse("relative constants beyond the memory",
-           std::string("#version 120\nuniform vec4 c[") + (tegra() ? "300" : "500") + "];\nattribute vec4 p;\n"
+           std::string("#version 120\nuniform vec4 c[") + (tgt->consts > 300 ? "500" : "300") + "];\nattribute vec4 p;\n"
            "void main() { gl_Position = c[int(p.x)]; }\n", "constant memory");
-    if (!tegra())
+    if (tgt == &vp::kNv40)
         diff({"relative constants beyond 256", "#version 120\nuniform vec4 c[400];\nattribute vec4 p;\n"
               "void main() { gl_Position = c[int(abs(p.x) * 190.0)] + c[399]; }\n"});
 }

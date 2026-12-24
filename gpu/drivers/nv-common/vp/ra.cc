@@ -34,7 +34,7 @@ template <class F> void reads(const Inst& x, F f) {
 
 } // namespace
 
-bool allocate(Code& code, const char** why) {
+bool allocate(Code& code, uint32_t temps, const char** why) {
     const uint32_t n = code.regs, ni = static_cast<uint32_t>(code.insts.size());
     const uint32_t w = (n * 4 + 63) / 64;
     // Blocks start at labels and after branches
@@ -156,7 +156,7 @@ bool allocate(Code& code, const char** why) {
     while (!stack.empty()) {
         const uint32_t r = stack.back();
         stack.pop();
-        uint32_t busy = 0;
+        uint32_t busy = temps < 32 ? ~((1u << temps) - 1) : 0;
         for (uint32_t j = 0; j < aw; ++j)
             for (uint64_t v = adj[size_t(r) * aw + j]; v; v &= v - 1) {
                 const uint32_t o = j * 64 + static_cast<uint32_t>(__builtin_ctzll(v));

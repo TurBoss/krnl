@@ -66,8 +66,11 @@ const Opnd* fetch(const Inst& x, File f) {
 }
 
 // Vector operation v and scalar operation or branch s in one instruction; e runs before l in program order
-bool pairable(const Inst& v, const Inst& s, const Fx& fe, const Fx& fl) {
+bool pairable(const Target& t, const Inst& v, const Inst& s, const Fx& fe, const Fx& fl) {
     if (v.kind != Kind::kVec || (s.kind != Kind::kSca && s.kind != Kind::kBra)) return false;
+    // NV30: one temp destination, and the branch address in the output register field
+    if (t.isa == Isa::kNv30 && writes_reg(s) && (v.op == isa::kVArl || (writes_reg(v) && v.dst != s.dst))) return false;
+    if (t.isa == Isa::kNv30 && s.kind == Kind::kBra && (v.exp != isa::kNoExport || v.op == isa::kVArl)) return false;
     if (v.pred || v.cc_set) return false;
     if (s.kind == Kind::kSca && (s.pred || s.cc_set || s.sat != v.sat)) return false;
     if (s.kind == Kind::kBra && uses_c(v)) return false;
@@ -164,11 +167,11 @@ bool emit(const Code& code, const Target& t, Program& out, const char** why) {
                 if (y.kind == Kind::kBra) {
                     bool adjacent = true;
                     for (uint32_t k = i + 1; k < j; ++k) adjacent = adjacent && (done[k] || self_move(code.insts[k]));
-                    if (adjacent && x.kind == Kind::kVec && pairable(x, y, fx, fy)) partner = static_cast<int>(j);
+                    if (adjacent && x.kind == Kind::kVec && pairable(t, x, y, fx, fy)) partner = static_cast<int>(j);
                     break;
                 }
                 if (y.kind == x.kind) continue;
-                const bool ok = x.kind == Kind::kVec ? pairable(x, y, fx, fy) : pairable(y, x, fx, fy);
+                const bool ok = x.kind == Kind::kVec ? pairable(t, x, y, fx, fy) : pairable(t, y, x, fx, fy);
                 if (!ok) continue;
                 bool free = true;
                 for (uint32_t k = i + 1; k < j && free; ++k)
@@ -208,7 +211,8 @@ bool emit(const Code& code, const Target& t, Program& out, const char** why) {
     if (hw.failed() || !out.words.resize(hw.size() * 4)) return *why = "out of memory", false;
     for (uint32_t i = 0; i < hw.size(); ++i) {
         if (branch_label[i] != kNone) hw[i].target = static_cast<uint16_t>(at_label[branch_label[i]]);
-        isa::encode(hw[i], t.branch_bits, &out.words[size_t(i) * 4]);
+        if (t.isa == Isa::kNv30) isa::encode_nv30(hw[i], &out.words[size_t(i) * 4]);
+        else isa::encode(hw[i], t.branch_bits, &out.words[size_t(i) * 4]);
     }
     return true;
 }

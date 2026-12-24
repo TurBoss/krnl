@@ -23,18 +23,28 @@ enum class Outputs : uint8_t {
     // NV4x result registers (nouveau nv40_vertprog.h:95-104): position 0, colours 1-2, back colours 3-4, fog 5 .x,
     // point size 6 .x, clip distances 0-2 in 5 .yzw and 3-5 in 6 .yzw, texcoords from 7, see texcoord_reg()
     kNv40,
+    // NV3x (nouveau nv30_vertprog.h:131-139): position 0, back colours 1-2, colours 3-4, fog 5 .x, point size 6 .x,
+    // texcoords from 8, clip distance d in 17 + d .x
+    kNv30,
 };
+// Instruction word layout: NV40 (Tegra, NV4x) or NV30 (nouveau nv30_vertprog.h:63-171)
+enum class Isa : uint8_t { kNv40, kNv30 };
 struct Target {
     uint32_t insns, consts, exports;
-    uint8_t branch_bits; // width of the branch and call address, from instruction bit 29 up
+    uint8_t branch_bits; // width of the branch and call address
     Outputs outputs;
-    uint8_t texcoords; // kNv40: texcoord result registers
+    uint8_t texcoords;   // kNv40, kNv30: texcoord result registers
+    Isa isa;
+    uint8_t temps;       // allocatable temps
+    bool saturate;       // results clamp to [0, 1] in the instruction
 };
-inline constexpr Target kTegra{256, 256, 16, 8, Outputs::kList, 0};
+inline constexpr Target kTegra{256, 256, 16, 8, Outputs::kList, 0, Isa::kNv40, 32, true};
 // 512 instructions and 468 constants: nouveau nv30_screen.c (PIPE_SHADER_CAP_MAX_INSTRUCTIONS, const buffer size)
-inline constexpr Target kNv40{512, 468, 17, 9, Outputs::kNv40, 10};
+inline constexpr Target kNv40{512, 468, 17, 9, Outputs::kNv40, 10, Isa::kNv40, 32, true};
+// NV_vertex_program2: 16 temps, the last one the scratch register of condition updates; no saturation
+inline constexpr Target kNv30{256, 256, 23, 9, Outputs::kNv30, 8, Isa::kNv30, 15, false};
 
-constexpr uint8_t kNv40Fog = 5, kNv40PointSize = 6, kNv40Tex = 7, kNoTexcoord = 0xff;
+constexpr uint8_t kNv40Fog = 5, kNv40PointSize = 6, kNv40Tex = 7, kNv30Tex = 8, kNv30Clip = 17, kNoTexcoord = 0xff;
 // Texcoord of a varying: fixed-function texcoord n in n, generic varying g from the last one down, so that both
 // shader stages place them alike without linking. kNoTexcoord when they collide or run out.
 constexpr uint8_t texcoord_of(gpu::shader::Sem sem, uint8_t index, uint8_t texcoords) {
@@ -67,7 +77,9 @@ struct Export {
     uint8_t index = 0;
     uint8_t mask = 0;     // components written (bit 0 = x)
     bool clamped = false; // every write was clamped to [0, 1]
-    uint8_t clip = 0xff;  // kNv40: .yzw hold clip distances clip .. clip + 2 (of those written), .x the output, if any
+    // Clip distances clip .. clip + clip_n - 1 in components clip_comp .. (of those written): kNv40 .yzw, the
+    // output in .x if any; kNv30 .x
+    uint8_t clip = 0xff, clip_comp = 0, clip_n = 0;
 };
 
 struct Program {

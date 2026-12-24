@@ -76,7 +76,7 @@ constexpr bool writes_reg(const Inst& in) {
     return in.dst != kNone && (in.kind == Kind::kSca || (in.kind == Kind::kVec && in.op != isa::kVArl));
 }
 
-bool allocate(Code& code, const char** why);
+bool allocate(Code& code, uint32_t temps, const char** why);
 bool emit(const Code& code, const Target& t, Program& out, const char** why);
 
 } // namespace fb::nv::vp::lir
