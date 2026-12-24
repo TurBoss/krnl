@@ -3568,8 +3568,10 @@ int32_t pipe_exec(fb::FbDev* dev, PipeClient& pc, FileId file, const uint8_t* cm
             c.color_bits[i] = u;
             c.color[i] = (u & 0x7f800000u) != 0x7f800000u ? f32(u) : 0.0f;
         }
-        c.depth = clampf(argf(6), 0.0f, 1.0f), c.stencil = static_cast<uint8_t>(arg(7));
+        c.depth = argf(6), c.stencil = static_cast<uint8_t>(arg(7));
         if (const int32_t r = resolve(dev, pc, file, false)) return r;
+        // only floating-point depth buffers keep values outside [0, 1] (GL 4.6 section 17.4.3)
+        if (st.zs.fmt != abi::PipeFmt::kZ32Float && st.zs.fmt != abi::PipeFmt::kZ32FloatS8X24Uint) c.depth = clampf(c.depth, 0.0f, 1.0f);
         uint32_t layers = st.zs.layers;
         for (uint32_t i = 0; i < st.ncolor; ++i) layers = st.color[i].layers > layers ? st.color[i].layers : layers;
         if (layers == 1) return run_clear(dev, pc, file, c);

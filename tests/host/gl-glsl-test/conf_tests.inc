@@ -163,6 +163,36 @@ void test_conf_copy_pixels_swap() {
     CHECK(take_err() == GL_NO_ERROR);
 }
 
+// GL 4.6 section 17.4.3: a floating-point depth buffer is cleared by ClearBuffer with the value unclamped
+void test_conf_clear_float_depth() {
+    GLuint fbo = 0, rb[2];
+    glGenFramebuffers(1, &fbo), glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    rb[0] = new_rb(GL_RGBA8, 8, 8), rb[1] = new_rb(GL_DEPTH_COMPONENT32F, 8, 8);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[0]);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+        glViewport(0, 0, 8, 8);
+        const float d = 2.5f;
+        glClearBufferfv(GL_DEPTH, 0, &d);
+        float z = 0.0f;
+        glReadPixels(1, 1, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &z);
+        // ReadPixels clamps depth to [0, 1] itself (section 18.2.8): only a depth test sees 2.5
+        glEnable(GL_DEPTH_TEST), glDepthFunc(GL_LESS), glEnable(GL_DEPTH_CLAMP);
+        glClearColor(0, 0, 0, 0), glClear(GL_COLOR_BUFFER_BIT);
+        glColor4f(1, 1, 1, 1);
+        glBegin(GL_QUADS); // depth clamped to 1 (section 13.7): less than 2.5, not less than a clamped 1
+        glVertex3f(-1, -1, 1.5f), glVertex3f(1, -1, 1.5f), glVertex3f(1, 1, 1.5f), glVertex3f(-1, 1, 1.5f);
+        glEnd();
+        glDisable(GL_DEPTH_TEST), glDisable(GL_DEPTH_CLAMP);
+        uint8_t c[4] = {};
+        glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, c);
+        CONF_CHECK(c[0] == 255 && z == 1.0f, "float depth cleared to 2.5: depth 1 drawn %u, read back %g", c[0], z);
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, 0), glDeleteFramebuffers(1, &fbo), glDeleteRenderbuffers(2, rb);
+    glViewport(0, 0, kW, kH);
+    CHECK(take_err() == GL_NO_ERROR);
+}
+
 void test_conformance() {
     test_conf_alpha_test_fixed();
     test_conf_intensity_format();
@@ -170,4 +200,5 @@ void test_conformance() {
     test_conf_get_tex_image();
     test_conf_int_float_type();
     test_conf_copy_pixels_swap();
+    test_conf_clear_float_depth();
 }

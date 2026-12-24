@@ -269,7 +269,7 @@ void clear_zs(GLbitfield mask, float z, GLint s) {
     GlContext& g = ctx();
     const float z0 = g.clear_depth;
     const auto s0 = g.clear_stencil;
-    const bool f32 = active_zs_fmt(g) == abi::PipeFmt::kZ32FloatS8X24Uint;
+    const bool f32 = active_zs_fmt(g) == abi::PipeFmt::kZ32FloatS8X24Uint || active_zs_fmt(g) == abi::PipeFmt::kZ32Float;
     g.clear_depth = f32 ? z : z < 0.0f ? 0.0f : z > 1.0f ? 1.0f : z;
     g.clear_stencil = static_cast<decltype(g.clear_stencil)>(s);
     glsl_clear(mask);

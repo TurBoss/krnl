@@ -472,7 +472,9 @@ bool sw_pipe_clear(uint8_t* vram, uint64_t vram_size, const pipe::State& st, con
         const uint32_t zb = z.codec ? 4u : pipe::fmt_info(z.fmt).bytes;
         if ((!cd && !smask) || !(z.codec || select_ds(z.fmt)) || !surface_extent(z, vram_size, zb, w, h)) return;
         uint8_t px[8] = {}, wm[8] = {};
-        const float d = fm::clamp(clear.depth, 0.0f, 1.0f);
+        // floating-point buffers take the value as it is (GL 4.6 section 17.4.3)
+        const bool fd = !z.codec && (z.fmt == PipeFmt::kZ32Float || z.fmt == PipeFmt::kZ32FloatS8X24Uint);
+        const float d = fd ? clear.depth : fm::clamp(clear.depth, 0.0f, 1.0f);
         if (z.codec) {
             // words in the driver's encoding: its depth bits and stencil field
             const pipe::DepthCodec& c = *z.codec;
