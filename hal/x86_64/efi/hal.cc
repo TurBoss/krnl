@@ -22,6 +22,7 @@
 #include "../../common/x86_fault.h"
 #include "../../common/x86_llc.h"
 #include "../../common/boot_mods.h"
+#include "../../../user/common/decompress.h"
 #include "../../common/cmdline.h"
 #include "../../common/report.h"
 #include "../../common/x86_clock.h"
@@ -82,7 +83,7 @@ struct EfiBootServices {
     EfiTableHeader hdr;
     void *raise_tpl, *restore_tpl;
     EfiStatus (*allocate_pages)(uint32_t type, uint32_t memory_type, uint64_t pages, uint64_t* address);
-    void* free_pages;
+    EfiStatus (*free_pages)(uint64_t address, uint64_t pages);
     EfiStatus (*get_memory_map)(uint64_t*, void*, uint64_t*, uint64_t*, uint32_t*);
     void *allocate_pool, *free_pool, *create_event, *set_timer, *wait_for_event;
     void *signal_event, *close_event, *check_event, *install_protocol_interface;
@@ -198,6 +199,9 @@ void add_isa_ram() {
     if (g_isa_ram_end > g_isa_ram) g_mem.add(g_isa_ram, g_isa_ram_end - g_isa_ram);
 }
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
+// Large boot modules are zstd frames in BOOTX64.EFI, as OVMF holds the file three times while it loads it. They are
+// unpacked into loader memory, which the kernel keeps.
+hal::BootModule g_unpacked[hal::kMaxBootModules];
 
 inline void outb(uint16_t port, uint8_t val) { asm volatile("outb %0, %1" : : "a"(val), "Nd"(port)); }
 inline uint8_t inb(uint16_t port) { uint8_t v; asm volatile("inb %1, %0" : "=a"(v) : "Nd"(port)); return v; }
@@ -2907,6 +2911,8 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
     if (g_boot_efi) remember_efi_ram();
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
+    for (uint32_t i = 0; i < mod_count; ++i)
+        if (g_unpacked[i].name) g_boot_modules[i] = g_unpacked[i];
 
     hal::x86::sideband_init(pci_read32, pci_write32);
     g_rdmsr_fixup_ok = hal::x86::rdmsr_fault_selftest();
@@ -3094,6 +3100,51 @@ uint64_t relocated(EfiBootServices* bs, uint64_t fn) {
     return to + (fn - image);
 }
 
+// False if the module is no zstd frame; *size is 0 if the frame has no content size.
+bool zstd_content_size(const uint8_t* p, size_t len, uint64_t* size) {
+    *size = 0;
+    if (len < 6u || (p[0] | p[1] << 8 | p[2] << 16 | static_cast<uint32_t>(p[3]) << 24) != 0xFD2FB528u) return false;
+    const uint8_t fhd = p[4], fcs = fhd >> 6, single = fhd >> 5 & 1u;
+    const size_t at = 5u + (single ? 0u : 1u) + (fhd & 3u ? 1u << ((fhd & 3u) - 1u) : 0u);
+    const size_t bytes = fcs ? 1u << fcs : single;
+    if (!bytes || at + bytes > len) return true;
+    uint64_t v = 0;
+    for (size_t i = 0; i < bytes; ++i) v |= static_cast<uint64_t>(p[at + i]) << (8u * i);
+    *size = bytes == 2u ? v + 256u : v;
+    return true;
+}
+
+// A module that cannot be unpacked is dropped: it is missing, not a broken ELF.
+void unpack_boot_modules(EfiSystemTable* st) {
+    uint32_t at = 0;
+    hal::each_boot_module([&](const char* name, const uint8_t* start, const uint8_t* end) {
+        hal::BootModule& m = g_unpacked[at++];
+        const size_t len = static_cast<size_t>(end - start);
+        uint64_t size = 0;
+        if (!zstd_content_size(start, len, &size)) return;
+        m = hal::BootModule{name, nullptr, 0};
+        const char* why = size == 0 ? "no content size" : size > kIdentityMax ? "too large" : "no memory";
+        if (size != 0 && size <= kIdentityMax) {
+            const uint64_t pages = (size + 4095u) / 4096u;
+            uint64_t to = kIdentityMax - 1u;
+            size_t out = 0;
+            if (st->boot_services->allocate_pages(1 /* below address */, 2 /* loader data */, pages, &to) == 0) {
+                if (usr::decompress_zstd(start, len, reinterpret_cast<uint8_t*>(to), size, &out, true) && out == size) {
+                    m.data = reinterpret_cast<const uint8_t*>(to), m.size = size;
+                    return;
+                }
+                st->boot_services->free_pages(to, pages);
+                why = "corrupt frame";
+            }
+        }
+        efi_puts(st, "krnl: boot module ");
+        efi_puts(st, name);
+        efi_puts(st, " dropped, cannot unpack it: ");
+        efi_puts(st, why);
+        efi_puts(st, "\n");
+    });
+}
+
 alignas(16) uint8_t g_boot_stack[65536];
 
 [[noreturn]] void boot_efi(const char* name, hal::PhysAddr blob) { boot_common(name, blob); }
@@ -3126,6 +3177,7 @@ extern "C" EfiStatus efi_main(EfiHandle image_handle, EfiSystemTable* system_tab
     } else {
         efi_puts(system_table, "krnl: fb=none\n");
     }
+    unpack_boot_modules(system_table);
     probe_acpi_madt(system_table);
     efi_puts(system_table, "krnl: acpi cpus=");
     efi_put_dec(system_table, g_acpi.cpu_count);

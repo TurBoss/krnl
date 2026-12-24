@@ -824,9 +824,20 @@ HAL_OBJS := \
 
 all: $(TARGET) $(BUILD_DIR)/krnl.bzImage $(BUILD_DIR)/krnl64.elf $(EXT2_BIN_ELFS) $(EXT2_DRV_ELFS)
 
-$(TARGET): $(HAL_OBJS) $(KERN_LIB)
+# OVMF holds BOOTX64.EFI three times while it loads it: modules from 512 KiB on are zstd frames there, the HAL unpacks them
+EFI_HAL_OBJS := $(filter-out $(BUILD_DIR)/hal/boot_mods.o,$(HAL_OBJS)) $(BUILD_DIR)/hal/boot_mods_zst.o
+BOOT_ZST_DIR := $(BUILD_DIR)/boot-zst
+
+$(TARGET): $(EFI_HAL_OBJS) $(KERN_LIB)
 	@mkdir -p $(dir $@)
-	$(LLDLINK) /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:$@ $(HAL_OBJS) $(KERN_LIB)
+	$(LLDLINK) /subsystem:efi_application /entry:efi_main /nodefaultlib /opt:ref /out:$@ $(EFI_HAL_OBJS) $(KERN_LIB)
+
+$(BUILD_DIR)/hal/boot_mods_zst.o: $(BUILD_DIR)/hal/boot_mods.o
+	@rm -rf $(BOOT_ZST_DIR) && mkdir -p $(BOOT_ZST_DIR)
+	@for f in $(USER_DIR)/boot/*.elf; do \
+		if [ $$(stat -c %s $$f) -ge 524288 ]; then zstd -q -19 --content-size $$f -o $(BOOT_ZST_DIR)/$${f##*/} || exit 1; fi; \
+	done
+	$(AS) $(ASFLAGS) $(BOOT_TOOL_FLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -I$(BOOT_ZST_DIR) -I$(USER_DIR)/boot -I$(USER_DIR) -Iassets -Wa,-I$(BOOT_ZST_DIR) -Wa,-I$(USER_DIR)/boot -Wa,-I$(USER_DIR) -Wa,-Iassets -c hal/common/boot_mods.S -o $@
 
 $(BUILD_DIR)/hal/bzimage_setup.bin: hal/x86/pc-bios/bzimage_setup.S
 	@mkdir -p $(dir $@)

@@ -234,6 +234,17 @@ machine: the DMA engine INTL9C60 of its I2C controllers has `_STA` 0xF and is no
 
 GRUB passes the option on: `chainloader /BOOTX64.EFI efi=take`.
 
+OVMF holds `BOOTX64.EFI` about three times while it loads it (the blob from fw_cfg, the file buffer and the image).
+With 34 MiB of embedded modules the image did not load below 176 MiB of RAM ("Out of Resources"). Boot modules of
+512 KiB and more (gpu-srv, the GL demos, net-srv, blk-srv) are therefore zstd frames in `BOOTX64.EFI`, 16 MiB in all, and
+`unpack_boot_modules()` unpacks them into loader memory before the boot services end. `krnl.bzImage` keeps them as they are.
+A frame without a content size, or one that does not unpack, drops its module with a message on the firmware console.
+The unpacked modules stay for the life of the system, like the image: every spawn and every page fault of a program
+started from `/boot` reads them again (init restarts servers, the shell starts tools). Freeing them after the first spawn
+would take a copy of each into the page cache or on disk. What could be freed are the compressed frames inside the image
+once unpacked, about 10 MiB: their page-aligned interiors could go to the page allocator.
+On q35 with 128 MiB, 19 MiB are left to the kernel without `efi=take` (too few for gpu-srv), 80 MiB with it.
+
 ### Memory of the Open Firmware (sparc64 sun4u)
 
 `hal/sparc64/sun4u/hal.cc` takes RAM from the `available` property of `/memory` in the flattened tree
