@@ -1,0 +1,91 @@
+// NV30 / NV40 fragment program compiler: krnl shader IR to fragment programs of GeForce FX, GeForce 6/7 and RSX
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include <stdint.h>
+
+#include "core/shader/ir.h"
+#include "core/vec.h"
+
+// Fragment programs live in video memory: 128-bit instructions, each one with a constant source followed by that
+// constant. Uniforms are patched into those slots by the driver before upload. There are no integers: integer IR
+// values are kept as floats, booleans as 1.0 / 0.0. Colour results go to half registers H0, H4, H6, H8 (R0, R2, R3,
+// R4), depth to R1.z (nouveau nvfx_fragprog.c:151-180, RPCS3 FragmentProgramDecompiler.cpp:20-75).
+// NV4x runs if/else with IFE and loops with REP / BRK; NV3x has no flow control: if/else is predicated and loops
+// are refused. return and continue are flags that predicate the writes after them.
+namespace fb::nv::fp {
+
+enum class Isa : uint8_t { kNv30, kNv40 };
+
+struct Target {
+    Isa isa;
+    uint32_t slots;     // instruction slots, inline constants included
+    uint8_t temps;      // fp32 registers
+    uint8_t targets;    // colour results
+    uint8_t texcoords;  // texcoord inputs
+    bool branches;      // IFE, REP, BRK
+    bool facing;        // FACING input
+};
+// Slots: 4096 as nouveau nv30_screen.c (PIPE_SHADER_CAP_MAX_INSTRUCTIONS); temps: 32 as its MAX_TEMPS;
+// NV3x: two colour results (nvfx_fragprog.c:961), 8 texcoords, no FACING (nvfx_shader.h:201)
+inline constexpr Target kNv40{Isa::kNv40, 4096, 32, 4, 10, true, true};
+inline constexpr Target kNv30{Isa::kNv30, 4096, 32, 2, 8, false, false};
+
+constexpr uint32_t kRepCount = 255; // iterations of a loop: the 8-bit REP count
+constexpr uint8_t kNoTexcoord = 0xff;
+
+// Colour target that stores other channels than the program writes: R8 as B8, RG8 as G8B8 (RSX, rsx-3d-features.md)
+enum class Remap : uint8_t { kNone, kRtoB, kRGtoGB };
+
+// Pipeline state a program variant depends on
+struct Key {
+    uint8_t targets = 1;      // bound colour targets: gl_FragColor goes to each
+    bool pcoord_flip = false; // point coordinate origin lower left: t = 1 - t of the hardware's upper left one
+    Remap remap[4] = {};
+};
+
+// Uniform component patched into the program: words[word] takes component comp of vec4 index of buffer buf
+enum class Conv : uint8_t { kFloat, kInt, kBool }; // as is, i32 to float, non-zero to 1.0
+struct Patch {
+    uint32_t word = 0;
+    uint16_t buf = 0;
+    uint32_t index = 0;
+    uint8_t comp = 0;
+    Conv conv = Conv::kFloat;
+};
+
+struct Program {
+    gpu::Vec<uint32_t> words; // host order, 4 per slot; gpu_word() gives the memory image
+    gpu::Vec<Patch> patches;
+    uint32_t control = 0;     // FP_CONTROL
+    uint32_t texcoords = 0;   // bit n: texcoord n read
+    uint8_t pcoord = kNoTexcoord; // texcoord the point sprite coordinate replaces
+    uint16_t units = 0;       // texture units sampled
+    uint8_t colors = 0;       // bit n: colour result n written
+    bool depth = false, kills = false;
+    uint32_t slots() const { return static_cast<uint32_t>(words.size() / 4); }
+};
+
+// Fails with a reason in *why for what the hardware cannot run exactly; out is undefined then.
+bool compile(const gpu::shader::Module& fs, const Target& t, const Key& k, Program& out, const char** why);
+
+// Word as the GPU reads it from memory: halfwords swapped on big-endian hosts (nouveau nv30_fragprog.c:44-58,
+// René Rebe's RSX Mesa patch nv30_fragprog_word()); patched constants the same as instructions
+constexpr uint32_t gpu_word(uint32_t w, bool big_endian_host) { return big_endian_host ? w >> 16 | w << 16 : w; }
+
+// Value of a patch for the raw 32-bit uniform component
+inline uint32_t patch_value(const Patch& p, uint32_t raw) {
+    float f;
+    switch (p.conv) {
+    case Conv::kInt: f = static_cast<float>(static_cast<int32_t>(raw)); break;
+    case Conv::kBool: f = raw ? 1.0f : 0.0f; break;
+    default: return raw;
+    }
+    uint32_t u;
+    __builtin_memcpy(&u, &f, 4);
+    return u;
+}
+
+} // namespace fb::nv::fp

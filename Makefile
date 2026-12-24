@@ -2919,11 +2919,11 @@ GPU_CORE_OBJS := \
 
 # Code shared by the NVIDIA drivers: VBIOS, init scripts, PLLs, DDC/AUX, the NV50 and GF119 EVO
 # displays, GF100 VM and PGRAPH helpers, the NV40-format vertex program compiler (NV4x, Tegra 2/3).
-NVC_SRCS := bios init pll ddc disp vm_gf100 gr_gf100 dpaux disp_gf119 disp_gf119_dp vp/compile vp/emit vp/ra
+NVC_SRCS := bios init pll ddc disp vm_gf100 gr_gf100 dpaux disp_gf119 disp_gf119_dp vp/compile vp/emit vp/ra fp/compile
 NVC_OBJS := $(patsubst %,$(USER_DIR)/fb_nvc_%.o,$(NVC_SRCS))
 NVC_HDRS := gpu/drivers/nv-common/nv_mmio.h gpu/drivers/nv-common/gpu.h gpu/drivers/nv-common/bios.h gpu/drivers/nv-common/vm_gf100.h gpu/drivers/nv-common/gr_gf100.h \
 	gpu/drivers/nv-common/g80_state.h gpu/drivers/nv-common/img_fmt.h gpu/drivers/nv-common/gf100_layout.h gpu/drivers/nv-common/gf100_3d.h gpu/drivers/nv-common/seg_ring.h \
-	gpu/drivers/nv-common/init.h gpu/drivers/nv-common/pll.h gpu/drivers/nv-common/ddc.h $(wildcard gpu/drivers/nv-common/vp/*.h) \
+	gpu/drivers/nv-common/init.h gpu/drivers/nv-common/pll.h gpu/drivers/nv-common/ddc.h $(wildcard gpu/drivers/nv-common/vp/*.h) $(wildcard gpu/drivers/nv-common/fp/*.h) \
 	gpu/drivers/nv-common/disp.h gpu/drivers/nv-common/disp_gf119.h gpu/drivers/nv-common/dpaux.h gpu/drivers/common/mode.h gpu/drivers/common/edid.h $(I2C_CORE_HDRS) \
 	gpu/core/util/range_heap.h gpu/core/vec.h user/common/vec.h $(FB_DRV_H) $(ABI_HDRS)
 
