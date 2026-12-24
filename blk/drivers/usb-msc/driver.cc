@@ -40,7 +40,6 @@ struct UsbMscDev {
     usb::UsbHcd* hcd = nullptr;
     usb::UsbMscEndpoint ep{};
     uint32_t    tag = 1;
-    uint64_t    total_sectors = 0;
     bool        dead = false; // did not come back from a reset
 };
 
@@ -104,7 +103,7 @@ bool msc_bot_cmd(UsbMscDev* d, const uint8_t* cdb, uint8_t cdb_len,
 bool msc_blocks(UsbMscDev* d, bool write, uint64_t sector, void* buf, size_t len) {
     if (!buf || !len || len > kMaxBytes || (len & 511u) || sector > 0xffffffffu) return false;
     const uint32_t count = static_cast<uint32_t>(len / 512u);
-    if (sector >= d->total_sectors || count > d->total_sectors - sector) return false;
+    if (sector >= d->base.sectors || count > d->base.sectors - sector) return false;
     uint8_t cdb[10]{};
     cdb[0] = write ? 0x2au : 0x28u; // WRITE(10) or READ(10)
     abi::wr_be32(cdb + 2, static_cast<uint32_t>(sector));
@@ -153,7 +152,7 @@ bool msc_start(UsbMscDev* d) {
     uint8_t cap[8]{};
     if (!msc_bot_cmd(d, capacity, 10u, cap, sizeof(cap), true)) return false; // no medium
     const uint32_t sector = abi::rd_be32(cap + 4);
-    d->total_sectors = static_cast<uint64_t>(abi::rd_be32(cap)) + 1u;
+    d->base.sectors = static_cast<uint64_t>(abi::rd_be32(cap)) + 1u;
     return sector == 512u; // the block layer addresses 512-byte sectors
 }
 
