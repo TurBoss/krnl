@@ -87,17 +87,20 @@ constexpr Board kBoards[] = {
     {GL::Front::kNone, GL::Raster::k300sx, "300SX"},
 };
 
-void open_board(const Board& bd) {
+void open_board(const Board& bd, GL::Dac dac = GL::Dac::kRgb640) {
     g_emu = emu::Card{};
     g_emu.open(1, kVram, kLb, bd.front, bd.raster);
+    g_emu.set_dac(dac);
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
     GL::GlDev& d = g_gl;
     d = GL::GlDev{};
-    d.front = bd.front, d.raster = bd.raster, d.dac = GL::Dac::kRgb640;
+    d.front = bd.front, d.raster = bd.raster;
     d.nmx = 1, d.mmio = 0x1000, d.vram = g_emu.vram.data(), d.fb_bytes = kVram;
     if (bd.raster == GL::Raster::k300sx) d.sx_cpp = fb::sx_cpp_of(g_emu.mx[0].ctl[GL::kFbModeSel / 4]);
     GL::setup_fifo(&d);
     d.ring.on_reset = [](fb::glint::Ring&, bool, uint64_t hung) { check(false, "%s: engine reset after batch %u", g_where.c_str(), static_cast<uint32_t>(hung)); };
+    d.dac = GL::dac_probe(&d);
+    check(d.dac == dac, "%s: %s found as %s", bd.name, GL::dac_name(dac), GL::dac_name(d.dac));
     fb::FbDev& b = d.base;
     b.name = "3dlabs-glint", b.hw_present = b.hw_2d_accel = true;
     b.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), b.vram_bytes = kVram;
@@ -129,7 +132,7 @@ void open_card(uint32_t nmx) {
     }
     GL::GlDev& d = g_gl;
     d = GL::GlDev{};
-    d.nmx = nmx, d.mmio = 0x1000, d.vram = g_emu.vram.data(), d.fb_bytes = kVram, d.lb_bytes = kLb;
+    d.nmx = nmx, d.mmio = 0x1000, d.vram = g_emu.vram.data(), d.fb_bytes = kVram, d.lb_bytes = kLb, d.dac = GL::Dac::kRgb640;
     if (nmx == 2) fb::glint::w32(d.mmio, GL::kGCsrAperture, GL::kCsrSecondary);
     fb::glint::Ring& r = d.ring;
     r.mmio = d.mmio, r.ctx = &d;
@@ -181,7 +184,7 @@ void test_pll() {
         uint8_t m, n, p, c;
         const uint32_t got = GL::rgb640_pll(GL::kRgb640RefKhz, khz, m, n, p, c), vco = GL::kRgb640RefKhz / (n + 1) * (m + 1);
         worst = std::max(worst, static_cast<uint32_t>((got - khz) * 10000ull / khz));
-        bad += got < khz || vco < GL::kRgb640VcoMin || vco > GL::kRgb640VcoMax || GL::kRgb640RefKhz / (n + 1) < 1000 ||
+        bad += got < khz || vco < GL::kClockMin || vco > GL::kClockMax || GL::kRgb640RefKhz / (n + 1) < 1000 ||
                got != GL::kRgb640RefKhz * (m + 1) / ((n + 1) * (p ? 2 * p : 1)) || c != (vco <= GL::kRgb640VcoHigh ? 1 : 2);
     }
     check(!bad && worst <= 100, "RGB640 PLL: %u settings outside the ranges, largest error %u/10000", bad, worst);
@@ -208,7 +211,7 @@ void test_display(uint32_t nmx) {
     open_card(nmx);
     g_where = card_name(nmx) + ", display";
     fb::FbDev& b = g_gl.base;
-    check(GL::rgb640_probe(&g_gl), "%s: RGB640", g_where.c_str());
+    check(GL::dac_probe(&g_gl) == GL::Dac::kRgb640, "%s: RGB640", g_where.c_str());
     for (const uint32_t depth : {8u, 15u, 16u, 24u, 32u}) {
         std::fill(g_emu.vram.begin(), g_emu.vram.begin() + (4 << 20), 0xee);
         const bool ok = GL::gl_hw_set_mode(&b, 1024, 768, depth);
@@ -248,18 +251,66 @@ void test_display(uint32_t nmx) {
     check(!GL::gl_hw_set_mode(&b, 8192, 768, 32), "%s: rows wider than the partial products", g_where.c_str());
 }
 
+// An IBM RGB526 PLL setting of M, N, P, C: the output in kHz, 0 if out of range (IBMramdac526CalculateMNPCForClock)
+uint32_t rgb526_clock(uint32_t m, uint32_t n, uint32_t p, uint32_t c) {
+    const uint32_t ref = GL::kRgb526RefKhz, vco = ref / (n + 1) * (m + 1);
+    if (m > 63 || n > 63 || p > 4 || ref / (n + 1) < 1000 || vco < GL::kClockMin || vco > GL::kClockMax || c != (vco <= 128000 ? 1u : 2u)) return 0;
+    return p ? ref * (m + 1) / ((n + 1) * 2 * p) : vco;
+}
+
+// The RAMDAC of a mode at 65 MHz: its PLLs and depth registers
+void check_dac(GL::Dac dac, uint32_t depth, const Board& bd) {
+    const uint8_t* rd = g_emu.rd;
+    const uint32_t cpp = depth / 8;
+    if (dac == GL::Dac::kRgb640) {
+        uint8_t m, nn, p, c;
+        const uint32_t ref = bd.front == GL::Front::kDelta ? GL::kRgb640RefDeltaKhz : GL::kRgb640RefKhz;
+        GL::rgb640_pll(ref, 65000, m, nn, p, c);
+        check(rd[GL::kRgbPllM] == m && rd[GL::kRgbPllN] == nn && rd[GL::kRgbPllP] == p << 1, "%s, depth %u: RGB640 PLL at %u kHz reference",
+              g_where.c_str(), depth, ref);
+    } else if (dac == GL::Dac::kRgb526 || dac == GL::Dac::kRgb526db) {
+        const uint32_t pix = rgb526_clock(rd[0x20], rd[0x21], rd[0x22], rd[0x23]), sys = rd[0x17] ? rgb526_clock(rd[0x16], rd[0x15], rd[0x17], rd[0x18]) : 0;
+        check(pix >= 65000 && pix <= 65000 + 1300 && rd[0x10] == 5 && rd[0x11] == 0, "%s, depth %u: RGB526 pixel PLL %u kHz", g_where.c_str(), depth, pix);
+        check(sys && (sys > 65000 ? sys - 65000 : 65000 - sys) <= 1300 && rd[0x08] == 5, "%s, depth %u: RGB526 system PLL %u kHz", g_where.c_str(), depth, sys);
+        const uint8_t fmt = cpp == 4 ? 6 : cpp == 2 ? 4 : 3, reg = cpp == 4 ? 0x0e : cpp == 2 ? 0x0c : 0x0b, val = cpp == 4 ? 0x03 : cpp == 2 ? 0xc7 : 0;
+        uint32_t others = 0;
+        for (const uint8_t r : {0x0b, 0x0c, 0x0d, 0x0e}) others += r != reg && rd[r];
+        check(rd[0x0a] == fmt && rd[reg] == val && !others && rd[0x70] == 0x11 && rd[0x71] == 0x45 && rd[0x02] == 1,
+              "%s, depth %u: RGB526 format %x %x, misc %x %x", g_where.c_str(), depth, rd[0x0a], rd[reg], rd[0x70], rd[0x71]);
+    } else {
+        const bool t3030 = dac == GL::Dac::kTvp3030;
+        const emu::Card::TvpClock pc = g_emu.tvp_clock(0);
+        check(pc.ok && std::fabs(pc.hz - 65e6) <= 65e6 * 0.02 && (g_emu.ti_pll[0][0] & 0xc0) == 0xc0 && (g_emu.ti_pll[0][2] & 0xfc) == 0xbc,
+              "%s, depth %u: TVP pixel PLL %u Hz", g_where.c_str(), depth, static_cast<uint32_t>(pc.hz));
+        // tx_dac.c: N = 65 - ln, M = 61, the first P, Q with clock * (Q + 1) * 4 / ln << (P + 1) of 110 MHz
+        const uint32_t ln = (t3030 ? 128u : 64u) * 4 / (cpp * 8), clock = static_cast<uint32_t>(pc.hz / 1000);
+        uint32_t q = 0, p = 0;
+        for (bool done = false; q < 8 && !done; q += !done)
+            for (p = q ? 3 : 0; p < 4 && !done; p += !done) done = (uint64_t{clock} * (q + 1) * 4 / ln) << (p + 1) >= 110000;
+        check(g_emu.ti_pll[2][0] == ((65 - ln) | 0xc0) && g_emu.ti_pll[2][1] == 61 && g_emu.ti_pll[2][2] == (p | 0xf0) && g_emu.ti[0x39] == (q | 0x38),
+              "%s, depth %u: TVP loop PLL %x %x %x, clock control %x", g_where.c_str(), depth, g_emu.ti_pll[2][0], g_emu.ti_pll[2][1], g_emu.ti_pll[2][2]);
+        const uint8_t mux = cpp == 4 ? (t3030 ? 0x5d : 0x5c) : cpp == 2 ? (t3030 ? 0x55 : 0x54) : (t3030 ? 0x4d : 0x4c);
+        const uint8_t tc = cpp == 4 ? 0x46 : cpp == 2 ? 0x45 : 0x80, misc = cpp == 4 ? 0x3c : cpp == 2 ? 0x2c : 0x1c;
+        const uint8_t clk = cpp == 2 && t3030 ? 0x85 : 0x05;
+        check(g_emu.ti[0x0f] == 0x06 && g_emu.ti[0x18] == tc && g_emu.ti[0x19] == mux && g_emu.ti[0x1a] == clk && g_emu.ti[0x1d] == 0x10 &&
+                  g_emu.ti[0x1e] == misc && g_emu.ti[0x37] == 0 && g_emu.ti[0x30] == 0xff && g_emu.ti[0x38] == 0x10,
+              "%s, depth %u: TVP true colour %x, multiplex %x", g_where.c_str(), depth, g_emu.ti[0x18], g_emu.ti[0x19]);
+    }
+}
+
 // TXInit's timing of the other boards: polarity of the mode, gates two accesses earlier, the 300SX's FBModeSel and
-// its missing FIFODis and VTGModeCtl when alone, the RGB640 at 40 MHz behind a Delta
-void test_board_display(const Board& bd) {
-    open_board(bd);
-    g_where = std::string(bd.name) + ", display";
+// its missing FIFODis and VTGModeCtl when alone; horizontal units and VTGModeCtl of the RAMDAC
+void test_board_display(const Board& bd, GL::Dac dac) {
+    open_board(bd, dac);
+    g_where = std::string(bd.name) + ", " + GL::dac_name(dac) + ", display";
     fb::FbDev& b = g_gl.base;
     const bool sx = bd.raster == GL::Raster::k300sx, alone = bd.front == GL::Front::kNone;
     for (const uint32_t depth : {8u, 16u, 32u}) {
         std::fill(g_emu.vram.begin(), g_emu.vram.begin() + (4 << 20), 0xee);
         g_emu.mx[0].ctl[GL::kVtgModeCtl / 4] = 0x55, g_emu.mx[0].ctl[fb::glint::kFifoDiscon / 4] = 0;
         check(GL::gl_hw_set_mode(&b, 1024, 768, depth), "%s: mode at depth %u", g_where.c_str(), depth);
-        const uint32_t cpp = depth / 8, shift = cpp == 1 ? 4 : cpp == 2 ? 3 : 2;
+        const bool wide = dac == GL::Dac::kRgb640 || dac == GL::Dac::kTvp3030;
+        const uint32_t cpp = depth / 8, shift = (wide ? 4 : 3) - (cpp == 1 ? 0 : cpp == 2 ? 1 : 2);
         auto C = [](uint32_t off) { return g_emu.mx[0].ctl[off / 4]; };
         const uint32_t sel = !sx ? GL::kTxFbModeSel : cpp == 1 ? GL::kSxFbModeSel8 : cpp == 2 ? GL::kSxFbModeSel16 : GL::kSxFbModeSel32;
         // 1024x768 at 60 Hz: htotal 1344, both syncs negative
@@ -268,13 +319,10 @@ void test_board_display(const Board& bd) {
                   C(GL::kVtgHGateEnd) == (1344u >> shift) - 2 && C(GL::kFbModeSel) == sel,
               "%s, depth %u: timing %u, polarity %x, gate %u, FBModeSel %x", g_where.c_str(), depth, C(GL::kVtgHLimit), C(GL::kVtgPolarity),
               C(GL::kVtgHGateStart), C(GL::kFbModeSel));
-        check(sx && alone ? C(GL::kVtgModeCtl) == 0x55 && !C(fb::glint::kFifoDiscon) : C(GL::kVtgModeCtl) == GL::kTxModeCtlWide && (C(fb::glint::kFifoDiscon) & 1),
+        const uint32_t ctl = wide ? GL::kTxModeCtlWide : GL::kTxModeCtl;
+        check(sx && alone ? C(GL::kVtgModeCtl) == 0x55 && !C(fb::glint::kFifoDiscon) : C(GL::kVtgModeCtl) == ctl && (C(fb::glint::kFifoDiscon) & 1),
               "%s, depth %u: VTGModeCtl %x, FIFODis %x", g_where.c_str(), depth, C(GL::kVtgModeCtl), C(fb::glint::kFifoDiscon));
-        uint8_t m, nn, p, c;
-        const uint32_t ref = bd.front == GL::Front::kDelta ? GL::kRgb640RefDeltaKhz : GL::kRgb640RefKhz;
-        GL::rgb640_pll(ref, 65000, m, nn, p, c);
-        check(g_emu.rd[GL::kRgbPllM] == m && g_emu.rd[GL::kRgbPllN] == nn && g_emu.rd[GL::kRgbPllP] == p << 1, "%s, depth %u: RGB640 PLL at %u kHz reference",
-              g_where.c_str(), depth, ref);
+        check_dac(dac, depth, bd);
         check(!sx || g_gl.sx_cpp == cpp, "%s, depth %u: 300SX pixel size %u", g_where.c_str(), depth, g_gl.sx_cpp);
         uint32_t dirty = 0;
         for (uint32_t y = 0; y < 768; ++y)
@@ -380,7 +428,7 @@ int main(int argc, char** argv) {
     }
     test_screen_2d(rounds, "two MX", [] { open_card(2); }, 800, 600, 2);
     for (const Board& bd : kBoards) {
-        test_board_display(bd);
+        for (const GL::Dac dac : {GL::Dac::kRgb640, GL::Dac::kRgb526, GL::Dac::kRgb526db, GL::Dac::kTvp3026, GL::Dac::kTvp3030}) test_board_display(bd, dac);
         test_2d(rounds / 2 + 1); // the rig opens the board
         test_screen_2d(rounds, std::string(bd.name) + ", 16 bits", [&bd] { open_board(bd); }, 800, 600, 2);
     }

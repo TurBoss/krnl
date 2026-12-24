@@ -55,6 +55,17 @@ inline Loop loop_pll(uint32_t pix_khz, uint32_t ln) {
             static_cast<uint8_t>(z > 1600u ? z / 1600u : 0u)};
 }
 
+// Loop PLL as the X GLINT driver sets it: N:M = ln:4, P and the divider Q the first that bring the VCO of the pixel
+// clock to 110 MHz (tx_dac.c:266-285); register values as loop_pll, Q for the clock control register
+inline bool loop_pll_x(uint32_t clock_khz, uint32_t ln, Loop& l) {
+    if (!ln || ln > 64u) return false;
+    for (uint32_t q = 0; q < 8u; ++q)
+        for (uint32_t p = q ? 3u : 0u; p < 4u; ++p)
+            if ((uint64_t{clock_khz} * (q + 1) * 4u / ln) << (p + 1) >= 110000u)
+                return l = {static_cast<uint8_t>((65u - ln) | 0xc0u), 65u - 4u, static_cast<uint8_t>(p | 0xf0u), static_cast<uint8_t>(q)}, true;
+    return false;
+}
+
 // The board's way to the indexed registers and a clock for the lock wait
 struct Io {
     void* ctx;

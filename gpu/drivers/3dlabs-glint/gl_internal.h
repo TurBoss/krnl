@@ -16,12 +16,16 @@ namespace fb::gl {
 namespace pipe = gpu::pipe;
 using abi::PipeFmt;
 
-// Video timing and RGB640 values of a mode, computed without the hardware (gl_display.cc)
+// Video timing and RAMDAC values of a mode, computed without the hardware (gl_display.cc)
 struct VideoRegs {
     uint32_t h_limit = 0, hs_start = 0, hs_end = 0, hb_end = 0, hg_start = 0, hg_end = 0;
     uint32_t v_limit = 0, vs_start = 0, vs_end = 0, vb_end = 0, vg_start = 0, vg_end = 0;
-    uint8_t pll_m = 0, pll_n = 0, pll_p = 0, pll_c = 0;
-    uint8_t ser[4] = {}, ser_mode = 0, wat = 0;
+    uint8_t pll_m = 0, pll_n = 0, pll_p = 0, pll_c = 0; // pixel PLL (C: the IBM DACs)
+    uint8_t ser[4] = {}, ser_mode = 0, wat = 0;          // RGB640
+    uint8_t sys_m = 0, sys_n = 0, sys_p = 0, sys_c = 0;  // RGB526 system PLL
+    uint8_t fmt = 0, fmt_reg = 0, fmt_val = 0;           // RGB526 pixel format
+    uint8_t loop_n = 0, loop_m = 0, loop_p = 0, loop_q = 0; // TVP3026/3030 loop PLL and its divider
+    uint8_t tvp[7] = {}; // TVP3026/3030 latch, true colour, multiplex, clock select, palette page, general, misc control
     uint32_t polarity = 0, serial_clk = 0, fb_mode_sel = 0, mode_ctl = 0;
     uint32_t clock = 0; // kHz the PLL makes
     uint32_t multi_ap = 0, stride = 0; // two MX: GMultGLINTAperture, CPU bytes of an aperture row
@@ -57,7 +61,7 @@ struct Draw {
 // The chip in front of the rasterizers and the rasterizer (xf86-video-glint glint_driver.c:613-643 MultiChip)
 enum class Front : uint8_t { kNone, kDelta, kGamma };
 enum class Raster : uint8_t { kMx, k500tx, k300sx };
-enum class Dac : uint8_t { kNone, kRgb640 };
+enum class Dac : uint8_t { kNone, kRgb640, kRgb526, kRgb526db, kTvp3026, kTvp3030 };
 
 struct GlDev {
     FbDev base;
@@ -97,6 +101,10 @@ inline bool gamma(const GlDev* d) { return d->front == Front::kGamma; }
 inline bool is_300sx(const GlDev* d) { return d->raster == Raster::k300sx; }
 // Largest rasterizer coordinate: the X driver keeps the 300SX within 2047 rows (sx_accel.c:252)
 inline uint32_t max_coord(const GlDev* d) { return is_300sx(d) ? 2047u : kMxMaxCoord; }
+inline bool ibm526(const GlDev* d) { return d->dac == Dac::kRgb526 || d->dac == Dac::kRgb526db; }
+inline bool tvp(const GlDev* d) { return d->dac == Dac::kTvp3026 || d->dac == Dac::kTvp3030; }
+// log2 of the bytes per RAMDAC access, the unit of the horizontal timing (Shiftbpp)
+inline uint32_t dac_access(const GlDev* d) { return d->dac == Dac::kRgb640 || d->dac == Dac::kTvp3030 ? kDacAccessWide : kDacAccess; }
 inline uint32_t mx_rd(const GlDev* d, uint32_t n, uint32_t reg) { return glint::r32(d->mmio, n * kMxStride + reg); }
 inline void mx_wr(GlDev* d, uint32_t n, uint32_t reg, uint32_t v) { glint::w32(d->mmio, n * kMxStride + reg, v); }
 
@@ -121,10 +129,12 @@ void gl_wait_idle(FbDev* self);
 // gl_display.cc
 bool video_regs(const GlDev* d, const modes::ModeTiming& m, uint32_t depth, uint32_t width_bytes, VideoRegs& out);
 uint32_t rgb640_ref(const GlDev* d);
+uint32_t dac_ref(const GlDev* d);
 uint32_t rgb640_pll(uint32_t ref_khz, uint32_t khz, uint8_t& m, uint8_t& n, uint8_t& p, uint8_t& c);
 uint32_t screen_pitch(uint32_t nmx, uint32_t w, uint32_t bpp, uint32_t* engine_px = nullptr);
 bool gl_hw_set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t depth);
-bool rgb640_probe(GlDev* d);
+Dac dac_probe(GlDev* d);
+const char* dac_name(Dac dac);
 
 // gl_2d.cc
 void gl_init_2d(FbDev& b);

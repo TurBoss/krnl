@@ -1,7 +1,7 @@
 // 3Dlabs GLINT Gamma with one or two GLINT MX (Oxygen GMX 2000), the GLINT Delta with an MX, 500TX or 300SX, and the
 // 500TX and 300SX alone: probe, memory, logical command DMA of the Gamma or the input FIFO, Sync fences of each
-// rasterizer, reset. Never tried on hardware: Linux glint_drv.c / glint_dma.c / glint_irq.c, X driver glint_driver.c
-// and tx_dac.c.
+// rasterizer, reset, the RAMDAC probe. Never tried on hardware: Linux glint_drv.c / glint_dma.c / glint_irq.c, X driver
+// glint_driver.c and tx_dac.c.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -399,9 +399,9 @@ FbDev* probe_3dlabs_glint_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     gl_init_2d(b);
     if (gamma(&d)) gl_init_pipe(b);
 
-    if (rgb640_probe(&d)) d.dac = Dac::kRgb640;
+    d.dac = dac_probe(&d);
     if (d.dac != Dac::kNone) b.depths = kDepth8 | kDepth15 | kDepth16 | kDepth32, b.hw_set_mode = gl_hw_set_mode;
-    else usr::KlogLine(ring).s("[glint] RAMDAC is not an IBM RGB640: the boot mode stays");
+    usr::KlogLine(ring).s("[glint] RAMDAC ").s(dac_name(d.dac)).s(d.dac == Dac::kNone ? ": the boot mode stays" : "");
 
     abi::FbBootInfo binfo{};
     const bool boot = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&binfo), sizeof(binfo), 6, 111)) == 0 &&

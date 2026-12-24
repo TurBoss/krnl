@@ -36,7 +36,7 @@ constexpr uint32_t kGmxPolarity = 0xba, kGmxSerialClk = 2, kGmxModeCtl = 4, kGmx
 // Other boards (TXInit): polarity 0xb0 with the sync bits of the mode, FBModeSel of the 300SX by pixel size
 constexpr uint32_t kTxPolarity = 0xb0, kTxSerialClk = 5, kTxFbModeSel = 0x0a07, kTxModeCtl = 0x44, kTxModeCtlWide = 0x04;
 constexpr uint32_t kSxFbModeSel8 = 0x905, kSxFbModeSel16 = 0x903, kSxFbModeSel32 = 0x901;
-constexpr uint32_t kRgb640Access = 4; // log2 of the bytes the RAMDAC takes per access (3 for the RGB526 and TVP3026)
+constexpr uint32_t kDacAccessWide = 4, kDacAccess = 3; // log2 of the bytes per RAMDAC access: RGB640 and TVP3030, others (Shiftbpp)
 
 // IBM RGB640 behind the MX (IBMramdac.c), indexed registers (IBM.h)
 constexpr uint32_t kRdWriteAddr = 0x4000, kRdData = 0x4008, kRdPixelMask = 0x4010, kRdReadAddr = 0x4018,
@@ -53,7 +53,12 @@ constexpr uint8_t kRgb640Id = 0x12, kRgb640Rev = 0x1c;
 constexpr uint8_t kSer16to1 = 3, kSer8to1 = 2, kSer4to1 = 1, kPclk8 = 0xc0, kRdbk = 4, kPsize8 = 2, kVramPort = 1,
                   kDacEnable = 4, kShunt = 2, kRdai = 4, kWatCtl = 1, kPllEnable = 4;
 constexpr uint32_t kRgb640RefDeltaKhz = 40000; // behind a Delta (glint_driver.c:1690-1693)
-constexpr uint32_t kRgb640RefKhz = 28322, kRgb640VcoMin = 16250, kRgb640VcoMax = 220000, kRgb640VcoHigh = 128000;
+constexpr uint32_t kRgb640RefKhz = 28322, kRgb640VcoHigh = 128000;
+constexpr uint32_t kClockMin = 16250, kClockMax = 220000; // MinClock and MaxClock of the X driver, the VCO range of the IBM PLLs
+
+// IBM RGB526/526DB at 40 MHz (glint_driver.c:1631-1633), TI TVP3026/3030 at 14.318 MHz with the index in kRdWriteAddr and
+// the data at kTiIndexData (TIramdac.c)
+constexpr uint32_t kRgb526RefKhz = 40000, kTiRefKhz = 14318, kTiIndexData = 0x4050;
 
 // MX graphics core tags beyond 3dlabs-common/glint.h (Mesa gamma_client.h)
 enum MxTag : uint32_t {

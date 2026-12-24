@@ -45,7 +45,10 @@ struct Card {
     uint32_t bus_pa = 0;
     size_t bus_bytes = 0;
     uint32_t palette[256] = {}, pal_index = 0, pal_step = 0, pal_rgb = 0;
-    uint8_t rd[0x400] = {};
+    uint8_t rd[0x400] = {}; // IBM indexed registers
+    // TI TVP3026/3030: indexed registers, N, M, P of the pixel, memory and loop PLL and their PLL address
+    R::Dac dac = R::Dac::kRgb640;
+    uint8_t ti[64] = {}, ti_pll[3][3] = {}, ti_pll_addr = 0, ti_index = 0;
     std::function<void(const std::string&)> error;
     std::function<bool(int, int)> dbg;
     uint64_t triangles = 0, fills = 0, copies = 0, lb_fills = 0, batches = 0, words = 0, pixels = 0, texels = 0, interrupts = 0;
@@ -60,7 +63,48 @@ struct Card {
         if (r == R::Raster::k300sx) mx[0].ctl[R::kFbModeSel / 4] = R::kSxFbModeSel32; // as a BIOS left it
         vram.assign(fb + lb_bytes, 0), fb_bytes = fb;
         for (uint32_t k = 0; k < n; ++k) mx[k].lb.assign(lb_bytes / R::kLbPixelBytes, 0);
-        rd[R::kRgbId] = R::kRgb640Id, rd[R::kRgbRev] = R::kRgb640Rev;
+        set_dac(R::Dac::kRgb640);
+    }
+    void set_dac(R::Dac k) {
+        dac = k;
+        std::fill(std::begin(rd), std::end(rd), 0), std::fill(std::begin(ti), std::end(ti), 0);
+        if (k == R::Dac::kRgb640) rd[R::kRgbId] = R::kRgb640Id, rd[R::kRgbRev] = R::kRgb640Rev;
+        if (k == R::Dac::kRgb526 || k == R::Dac::kRgb526db) rd[1] = 0x02, rd[0] = k == R::Dac::kRgb526 ? 0xc0 : 0x80;
+        if (tvp()) ti[0x3f] = k == R::Dac::kTvp3026 ? 0x26 : 0x30, ti[0x01] = 0x21;
+    }
+    bool tvp() const { return dac == R::Dac::kTvp3026 || dac == R::Dac::kTvp3030; }
+    // A TVP PLL's output in Hz: VCO = 8 * 14.31818 MHz * (65 - M) / (65 - N), 110 to 220 MHz, divided by 2^P
+    struct TvpClock {
+        bool ok;
+        double hz;
+    };
+    TvpClock tvp_clock(int pll) const {
+        const uint32_t n = ti_pll[pll][0] & 0x3fu, m = ti_pll[pll][1] & 0x3fu, p = ti_pll[pll][2] & 3u;
+        if (n < 40 || n > 62 || m < 1 || m > 62) return {false, 0};
+        const double vco = 8 * 14.31818e6 * (65 - m) / (65 - n);
+        return {vco >= 110e6 && vco <= 220e6, vco / (1u << p)};
+    }
+    // PLL data steps the PLL's index up to its status, which stays; the loop PLL locks once the pixel PLL runs
+    uint8_t ti_read(uint8_t i) {
+        const int pll = i == 0x2d ? 0 : i == 0x2e ? 1 : i == 0x2f ? 2 : -1;
+        if (pll < 0) return i < 64 ? ti[i] : 0;
+        const uint32_t at = ti_pll_addr >> (2 * pll) & 3u;
+        if (at == 3) return tvp_clock(0).ok ? 0x40 : 0x00;
+        return ti_pll[pll][at];
+    }
+    void ti_write(uint8_t i, uint8_t v) {
+        if (i >= 64) return fail("TVP index %x beyond 0x3f", i);
+        if (i == 0x01 || i == 0x3f) return fail("TVP ID register %x written", i);
+        const int pll = i == 0x2d ? 0 : i == 0x2e ? 1 : i == 0x2f ? 2 : -1;
+        if (pll >= 0) {
+            const uint32_t at = ti_pll_addr >> (2 * pll) & 3u;
+            if (at == 3) return fail("TVP PLL %u status written", pll);
+            ti_pll[pll][at] = v;
+            ti_pll_addr = static_cast<uint8_t>((ti_pll_addr & ~(3u << (2 * pll))) | (at + 1) << (2 * pll));
+            return;
+        }
+        if (i == 0x2c) return void(ti_pll_addr = v);
+        ti[i] = v;
     }
 
     // --- host side ---
@@ -76,7 +120,8 @@ struct Card {
             return v;
         }
         if (!n && o == G::kDmaCount) return 0;
-        if (!n && o == R::kRdIndexData) return rd[(m.ctl[R::kRdIndexHigh / 4] << 8 | m.ctl[R::kRdIndexLow / 4]) & 0x3ff];
+        if (!n && o == R::kRdIndexData) return tvp() ? 0 : rd[(m.ctl[R::kRdIndexHigh / 4] << 8 | m.ctl[R::kRdIndexLow / 4]) & 0x3ff];
+        if (!n && o == R::kTiIndexData) return tvp() ? ti_read(ti_index) : 0;
         if (front != R::Front::kGamma) {
             if (o == G::kInFifoSpace) return 15; // FIFOSize of the X driver (glint_driver.c:1611, 1643)
             if (o >= 0x800 && o < 0x1000 && front == R::Front::kNone && o != R::kDFifoDis) return fail("read of Delta register %x without a Delta", o), 0;
@@ -106,7 +151,12 @@ struct Card {
         if (raster == R::Raster::k300sx && front == R::Front::kNone && o == R::kVtgModeCtl) return fail("VTGModeCtl of a 300SX alone");
         mx[n].ctl[o / 4] = v;
         if (n && o >= R::kRdWriteAddr && o <= R::kRdIndexData) return fail("RAMDAC access through the second MX at %x", o);
-        if (o == R::kRdWriteAddr) pal_index = v & 255, pal_step = 0, pal_rgb = 0;
+        if (o == R::kRdWriteAddr) pal_index = v & 255, pal_step = 0, pal_rgb = 0, ti_index = static_cast<uint8_t>(v);
+        if (o == R::kTiIndexData) {
+            if (!tvp()) return fail("TI indexed data written on an IBM RAMDAC");
+            ti_write(ti_index, static_cast<uint8_t>(v));
+        }
+        if (tvp() && o == R::kRdIndexData) return fail("IBM indexed data written on a TVP");
         if (o == R::kRdData) {
             pal_rgb = pal_rgb << 8 | (v & 255);
             if (++pal_step == 3) palette[pal_index] = pal_rgb & 0xffffff, pal_index = (pal_index + 1) & 255, pal_step = 0, pal_rgb = 0;
