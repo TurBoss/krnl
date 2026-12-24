@@ -39,6 +39,14 @@ struct Opened {
     uint64_t logic = 0, mask = 0, stipple = 0, flat = 0;
 } g_opened;
 bool (*g_draw_tris)(fb::FbDev*, const P::State&, const fb::tnl::Batch&);
+// CPU views of the tiled targets: gpu-srv cuts its accesses at the tiles, so none should be refused
+uint64_t g_tile_views, g_tile_refused;
+bool (*g_cpu_begin)(fb::FbDev*, const fb::ColorSurf&, const gpu::pipe::Rect&, bool, fb::CpuRows&);
+bool count_view(fb::FbDev* self, const fb::ColorSurf& c, const gpu::pipe::Rect& r, bool keep, fb::CpuRows& out) {
+    const bool ok = g_cpu_begin(self, c, r, keep, out);
+    ++(ok ? g_tile_views : g_tile_refused);
+    return ok;
+}
 bool count_draw(fb::FbDev* self, const P::State& st, const fb::tnl::Batch& b) {
     g_opened.logic += st.blend[0].logic, g_opened.mask += st.ncolor && st.blend[0].color_mask != 15;
     if (st.rs.flags & abi::kPipeRsPolyStipple) ++g_opened.stipple, g_opened.flat += g_flat;
@@ -77,6 +85,7 @@ void open_card() {
     check(C::setup(&d) && d.re_ok, "setup");
     d.base.mode_missing = on_missing;
     g_draw_tris = d.base.draw_tris, d.base.draw_tris = count_draw;
+    g_cpu_begin = d.base.color_cpu_begin, d.base.color_cpu_begin = count_view;
     g_rig.name = "CRIME", g_rig.dev = &d.base, g_rig.vram = &g_pool;
     g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
     g_rig.units = 1, g_rig.tiled_color = true, g_rig.lod_clamps = false, g_rig.lod_bias = false, g_rig.stipple4 = false;
@@ -163,6 +172,8 @@ int main(int argc, char** argv) {
     test_levels(), test_pictures(rounds);
     printf("hardware draws: %lu with a logic op, %lu with a colour mask, %lu stippled (%lu of flat triangles)\n", static_cast<unsigned long>(g_opened.logic),
            static_cast<unsigned long>(g_opened.mask), static_cast<unsigned long>(g_opened.stipple), static_cast<unsigned long>(g_opened.flat));
+    printf("CPU views of tiled targets: %lu in place, %lu refused\n", static_cast<unsigned long>(g_tile_views), static_cast<unsigned long>(g_tile_refused));
+    check(g_tile_views && !g_tile_refused, "CPU views within the tiles");
     printf("CRIME 3D TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

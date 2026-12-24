@@ -295,19 +295,24 @@ bool matches(const fb::ColorSurf& c, const Ref& r) {
     return true;
 }
 
-// Random pixels through a CPU view, the reference alike
+// Random pixels through CPU views, one per tile as gpu-srv cuts them, the reference alike
 void randomize(const fb::ColorSurf& c, Ref& r) {
     fb::FbDev& b = g_crime.base;
-    fb::CpuRows rows;
-    check(b.color_cpu_begin(&b, c, {0, 0, r.w, r.h}, false, rows), "CPU view");
-    for (uint32_t y = 0; y < r.h; ++y)
-        for (uint32_t x = 0; x < r.w; ++x) {
-            const uint32_t v = static_cast<uint32_t>(g_rng());
-            r.at(x, y) = v;
-            uint8_t* p = rows.at + size_t{y} * rows.pitch + x * 4;
-            p[0] = static_cast<uint8_t>(v), p[1] = static_cast<uint8_t>(v >> 8), p[2] = static_cast<uint8_t>(v >> 16), p[3] = static_cast<uint8_t>(v >> 24);
+    const uint32_t tw = b.view_tile_w / 4, th = b.view_tile_h;
+    for (uint32_t ty = 0; ty < r.h; ty += th)
+        for (uint32_t tx = 0; tx < r.w; tx += tw) {
+            const gpu::pipe::Rect t{tx, ty, std::min(tw, r.w - tx), std::min(th, r.h - ty)};
+            fb::CpuRows rows;
+            check(b.color_cpu_begin(&b, c, t, false, rows), "CPU view of a tile");
+            for (uint32_t y = 0; y < t.h; ++y)
+                for (uint32_t x = 0; x < t.w; ++x) {
+                    const uint32_t v = static_cast<uint32_t>(g_rng());
+                    r.at(t.x + x, t.y + y) = v;
+                    uint8_t* p = rows.at + size_t{y} * rows.pitch + x * 4;
+                    p[0] = static_cast<uint8_t>(v), p[1] = static_cast<uint8_t>(v >> 8), p[2] = static_cast<uint8_t>(v >> 16), p[3] = static_cast<uint8_t>(v >> 24);
+                }
+            b.color_cpu_end(&b, c, t, true);
         }
-    b.color_cpu_end(&b, c, {0, 0, r.w, r.h}, true);
 }
 
 fb::ColorOp op_of(fb::ColorOpKind k, const fb::ColorSurf& d, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
@@ -449,8 +454,8 @@ void test_views() {
     check(g_pool[(4ull << 20) + ((1 * 6 + 1) << C::kTileShift) + 2 * 512 + 8] == 0x5a, "written in tile 1,1");
     check(b.color_cpu_begin(&b, narrow, {0, 0, 100, 400}, false, v) && pooled(v.at) && v.pitch == C::kTileW, "a narrow buffer in place");
     b.color_cpu_end(&b, narrow, {0, 0, 100, 400}, true);
-    check(b.color_cpu_begin(&b, a, {100, 0, 50, 10}, true, v) && !pooled(v.at), "a view across tile columns staged");
-    b.color_cpu_end(&b, a, {100, 0, 50, 10}, false);
+    check(b.view_tile_w == C::kTileW && b.view_tile_h == C::kTileH, "views in place in tiles of 512 bytes by 128 rows");
+    check(!b.color_cpu_begin(&b, a, {100, 0, 50, 10}, true, v), "a view across tile columns refused");
 }
 
 void test_lockup() {

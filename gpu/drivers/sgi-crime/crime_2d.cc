@@ -34,16 +34,15 @@ uint8_t* texel(const CrimeDev* d, const ColorSurf& c, uint32_t x, uint32_t y, ui
     return pool(d, c.vram_off + ((uint64_t{y / kTileH} * cols + xb / kTileW) << kTileShift) + (y % kTileH) * kTileW + xb % kTileW);
 }
 
-// Rows of r between the tiles and linear memory, a run of a tile row at a time
-void cpu_copy(const CrimeDev* d, const ColorSurf& c, const gpu::pipe::Rect& r, uint8_t* lin, uint32_t pitch, bool to_tiles) {
+// Rows of r from the tiles to linear memory, a run of a tile row at a time
+void cpu_read(const CrimeDev* d, const ColorSurf& c, const gpu::pipe::Rect& r, uint8_t* lin, uint32_t pitch) {
     const uint32_t cpp = fmt_bytes(c.fmt);
     for (uint32_t j = 0; j < r.h; ++j) {
         uint8_t* row = lin + size_t{j} * pitch;
         for (uint32_t xb = r.x * cpp, end = (r.x + r.w) * cpp; xb < end;) {
             const uint32_t n = (kTileW - xb % kTileW) < end - xb ? kTileW - xb % kTileW : end - xb;
             uint8_t* t = texel(d, c, xb / cpp, r.y + j, cpp) + xb % cpp;
-            if (to_tiles) __builtin_memcpy(t, row + (xb - r.x * cpp), n);
-            else __builtin_memcpy(row + (xb - r.x * cpp), t, n);
+            __builtin_memcpy(row + (xb - r.x * cpp), t, n);
             xb += n;
         }
     }
@@ -162,32 +161,23 @@ bool in_place(const ColorSurf& c, const gpu::pipe::Rect& r, uint32_t cpp) {
     return x0 / kTileW == x1 / kTileW && (c.pitch == kTileW || r.y / kTileH == (r.y + r.h - 1) / kTileH);
 }
 
-bool color_cpu_begin_hook(FbDev* self, const ColorSurf& c, const gpu::pipe::Rect& r, bool keep, CpuRows& out) {
+// gpu-srv cuts its accesses at the tiles (FbDev::view_tile_w); other views are refused, it copies through a linear BO then
+bool color_cpu_begin_hook(FbDev* self, const ColorSurf& c, const gpu::pipe::Rect& r, bool, CpuRows& out) {
     CrimeDev* d = dev_of(self);
-    if (!tiled_ok(d, c) || !in(c, r.x, r.y, r.w, r.h)) return false;
-    const uint32_t cpp = fmt_bytes(c.fmt), pitch = r.w * cpp;
+    const uint32_t cpp = fmt_bytes(c.fmt);
+    if (!tiled_ok(d, c) || !in(c, r.x, r.y, r.w, r.h) || !in_place(c, r, cpp)) return false;
     hw_wait_idle_hook(self);
-    d->staged = !in_place(c, r, cpp);
-    if (!d->staged) {
-        out.at = texel(d, c, r.x, r.y, cpp), out.pitch = kTileW;
-        return true;
-    }
-    if (!d->stage.resize(size_t{pitch} * r.h)) return false;
-    if (keep) cpu_copy(d, c, r, d->stage.data(), pitch, false);
-    out.at = d->stage.data(), out.pitch = pitch;
+    out.at = texel(d, c, r.x, r.y, cpp), out.pitch = kTileW;
     return true;
 }
 
-void color_cpu_end_hook(FbDev* self, const ColorSurf& c, const gpu::pipe::Rect& r, bool written) {
-    CrimeDev* d = dev_of(self);
-    if (written && d->staged && tiled_ok(d, c) && in(c, r.x, r.y, r.w, r.h)) cpu_copy(d, c, r, d->stage.data(), r.w * fmt_bytes(c.fmt), true);
-}
+void color_cpu_end_hook(FbDev*, const ColorSurf&, const gpu::pipe::Rect&, bool) {}
 
 bool color_read_hook(FbDev* self, const ColorSurf& c, const gpu::pipe::Rect& r, uint8_t* out, uint32_t pitch) {
     CrimeDev* d = dev_of(self);
     if (!tiled_ok(d, c) || !in(c, r.x, r.y, r.w, r.h)) return false;
     hw_wait_idle_hook(self);
-    cpu_copy(d, c, r, out, pitch, false);
+    cpu_read(d, c, r, out, pitch);
     return true;
 }
 
@@ -240,6 +230,7 @@ void init_2d(CrimeDev* d) {
     b.tile_scanout = true;
     b.color_layout = color_layout_hook, b.color_show = color_show_hook;
     b.color_cpu_begin = color_cpu_begin_hook, b.color_cpu_end = color_cpu_end_hook;
+    b.view_tile_w = kTileW, b.view_tile_h = kTileH;
     b.color_read = color_read_hook;
     if (d->re_ok) b.color_2d = color_2d_hook;
 }

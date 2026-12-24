@@ -72,8 +72,6 @@ struct CrimeDev {
     uint32_t resets = 0, lockups = 0;
     bool re_ok = false;
     Bound bound[3]; // TLB A (destination), B (source), C (depth and stencil)
-    gpu::Vec<uint8_t> stage; // linear rows of a CPU view across tiles
-    bool staged = false;     // the open view is in stage
     uint32_t drawmode = ~0u; // of the pixel pipe, ~0: not known
     uint64_t tex_bound = ~0ull; // texture the texture TLB maps
     uint32_t tex_tiles = 0;
