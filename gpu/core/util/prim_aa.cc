@@ -291,4 +291,32 @@ bool point_aa_fs(const S::Module& in, S::Module& out) {
     });
 }
 
+bool poly_stipple_fs(const S::Module& in, S::Module& out, uint32_t units, uint8_t* unit) {
+    using S::Op;
+    out = S::Module{};
+    if (in.stage != S::Stage::kFragment || in.early_depth || !out.copy_header(in)) return false;
+    uint32_t u = 0;
+    for (; u < units; ++u) {
+        bool used = false;
+        for (const S::Sampler& smp : in.samplers) used |= smp.unit == u;
+        if (!used) break;
+    }
+    if (u >= units || u > 0xff) return false;
+    out.sampler(static_cast<uint8_t>(u), S::TexTarget::k2D);
+    const uint32_t fc = out.input(S::Sem::kFragCoord, 0, S::Interp::kNoPerspective, 0x3), t = out.temp();
+    out.emit(Op::kMul, S::rdst(t, 0x3), S::isrc(fc), S::msrc(out.imm_f(1.0f / 32.0f, 1.0f / 32.0f, 0.0f, 0.0f)));
+    S::Inst& tx = out.emit(Op::kTex, S::rdst(t), S::rsrc(t, S::swz(0, 1, 1, 1)));
+    tx.unit = static_cast<uint8_t>(u), tx.target = S::TexTarget::k2D;
+    out.emit(Op::kSlt, S::rdst(t, 0x1), S::rsrc(t, S::swz_rep(0)), S::msrc(out.imm_f(0.5f, 0.5f, 0.5f, 0.5f)));
+    out.emit(Op::kKill, {}, S::rsrc(t, S::swz_rep(0)));
+    for (const S::Inst& i : in.code) out.code.push(i);
+    *unit = static_cast<uint8_t>(u);
+    return !out.failed();
+}
+
+void stipple_texels(const uint32_t (&pattern)[32], uint8_t* texels) {
+    for (uint32_t y = 0; y < 32; ++y)
+        for (uint32_t x = 0; x < 32; ++x) texels[y * 32 + x] = pattern[y] >> (31 - x) & 1u ? 0xff : 0;
+}
+
 } // namespace gpu::core::util

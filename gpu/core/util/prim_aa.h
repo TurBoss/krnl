@@ -46,4 +46,13 @@ void line_aa_raster(pipe::Raster& rs);
 // addresses colour outputs relatively.
 bool point_aa_fs(const gpu::shader::Module& in, gpu::shader::Module& out);
 
+// Polygon stipple (GL 2.1 section 3.5.6) for drivers that draw it with the fragment program: the copy of fragment module
+// in that first discards fragments whose texel of a 32 x 32 texture, repeated and nearest at FragCoord.xy / 32, reads
+// x < 0.5. The texture is 2D float at the lowest sampler unit below units in does not use, returned in *unit; texel
+// (x, y) is set where bit 31 - x of pattern row y is (stipple_texels). False without a free unit or with early tests.
+bool poly_stipple_fs(const gpu::shader::Module& in, gpu::shader::Module& out, uint32_t units, uint8_t* unit);
+// The texels of that texture, 32 x 32 rows of one byte each, 0 or 0xff; FragCoord counts rows from the bottom in
+// window space with kPipeRsFragCoordLowerLeft, so the pattern rows are not flipped
+void stipple_texels(const uint32_t (&pattern)[32], uint8_t* texels);
+
 } // namespace gpu::core::util
