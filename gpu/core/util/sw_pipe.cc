@@ -59,7 +59,7 @@ void Ctx::reset_for_draw() {
     eslot.clear(); hash.clear(); gen = 0;
     poly[0].clear(); poly[1].clear(); pflag[0].clear(); pflag[1].clear();
     vpoly[0].clear(); vpoly[1].clear(); vflag[0].clear(); vflag[1].clear();
-    snap.clear(); lcorner.clear();
+    snap.clear(); lcorner.clear(); pbuf.clear(); pvtx.clear(); pedge.clear(); pcount = 0;
     nrt = 0; ds = Ds{}; ds_on = early = false;
     samples = nullptr; count_early = false;
     msx = msy = 0; ms_alpha = -1;

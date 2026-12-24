@@ -282,6 +282,10 @@ struct Ctx {
     Vec<uint8_t> pflag[2], vflag[2];
     Vec<int32_t> snap;
     Vec<float> lcorner; // inputs at the four corners of a line, n_np each
+    Vec<float> pbuf;    // the vertices of the open polygon primitive
+    Vec<Vtx*> pvtx;
+    Vec<uint8_t> pedge;
+    uint32_t pcount = 0;
 
     Rt rt[pipe::kMaxTargets];
     uint32_t nrt = 0;
@@ -307,6 +311,7 @@ struct Ctx {
     bool line_aa = false, point_aa = false, point_round = false;
     uint64_t plane_mask = 0;
     bool flat_first = false, front_ccw = true, half_z = false, depth_clamp = false, fc_lower = false, pc_lower = false;
+    bool split_polys = true; // quads and polygons as their triangles: filled only, a geometry batch or shader
     pipe::CoordRows fc{1.0f, 0.0f};
 
     uint32_t an = 0, instance = 0;
@@ -354,6 +359,10 @@ struct Ctx {
 
     bool capture(const int32_t* slots, uint32_t n, uint32_t stream = 0);
     void tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges = 7, const Vtx* prov = nullptr);
+    void quad(int32_t q0, int32_t q1, int32_t q2, int32_t q3, bool strip);
+    void polygon_vertex(int32_t s, bool last);
+    bool poly_room(uint32_t n);
+    void face(Vtx** v, const uint8_t* ef, uint32_t n, const Vtx* prov, uint32_t apex, uint32_t prims);
     void line_prim(int32_t i0, int32_t i1);
     void point_prim(int32_t i0);
     Vtx* new_vtx();

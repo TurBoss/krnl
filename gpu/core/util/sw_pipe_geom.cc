@@ -407,15 +407,22 @@ void Ctx::put(int32_t s, bool last) {
     case PipePrim::kQuads:
         if (an % 4 == 0) af = s;
         else if (an % 4 == 1) aa = s;
-        else if ((done = an % 4 == 3) && flat_first)
+        else if ((done = an % 4 == 3) && split_polys && flat_first)
             tri(af, aa, ab, edge_bits(af, aa, ab, 3)), tri(af, ab, s, edge_bits(af, ab, s, 6));
-        else if (done) tri(af, aa, s, edge_bits(af, aa, s, 5)), tri(aa, ab, s, edge_bits(aa, ab, s, 3));
+        else if (done && split_polys) tri(af, aa, s, edge_bits(af, aa, s, 5)), tri(aa, ab, s, edge_bits(aa, ab, s, 3));
+        else if (done) quad(af, aa, ab, s, false);
         break;
     case PipePrim::kQuadStrip:
-        if ((done = an >= 3 && (an & 1))) tri(af, aa, s, 3), flat_first ? tri(af, s, ab, 6) : tri(ab, af, s, 5);
+        if ((done = an >= 3 && (an & 1)) && split_polys) tri(af, aa, s, 3), flat_first ? tri(af, s, ab, 6) : tri(ab, af, s, 5);
+        else if (done) quad(af, aa, s, ab, true);
         af = aa, aa = ab;
         break;
     case PipePrim::kPolygon:
+        if (!split_polys) {
+            polygon_vertex(s, last);
+            if (!an) af = s;
+            break;
+        }
         if (!an) af = s;
         else if (an >= 2) tri(af, ab, s, edge_bits(af, ab, s, (an == 2 ? 1 : 0) | 2 | (last ? 4 : 0)), vtx(af));
         break;
@@ -428,6 +435,41 @@ void Ctx::put(int32_t s, bool last) {
     if (done) prim_done();
     ab = s;
     ++an;
+}
+
+// A quad (GL 4.6 compatibility section 10.1.14) or a quad of a strip (section 10.1.13) as one polygon of corners
+// q0 to q3 in order around it: captured as the two triangles of the provoking vertex's diagonal, the fan of the fill
+// along it (GL 3.2 table 2.12)
+void Ctx::quad(int32_t q0, int32_t q1, int32_t q2, int32_t q3, bool strip) {
+    const int32_t t0[3] = {q0, q1, strip ? q2 : flat_first ? q2 : q3}, t1[3] = {strip ? (flat_first ? q0 : q3) : flat_first ? q0 : q1,
+                                                                          strip ? (flat_first ? q2 : q0) : q2, strip ? (flat_first ? q3 : q2) : q3};
+    const bool r0 = capture(t0, 3), r1 = capture(t1, 3);
+    stat(abi::PipeQueryType::kClipInvocations, 2);
+    if (!r0 || !r1) return;
+    Vtx* v[4] = {vtx(q0), vtx(q1), vtx(q2), vtx(q3)};
+    const uint8_t ef[4] = {uint8_t(strip || v[0]->edge), uint8_t(strip || v[1]->edge), uint8_t(strip || v[2]->edge), uint8_t(strip || v[3]->edge)};
+    face(v, ef, 4, flat_first ? v[0] : strip ? v[2] : v[3], strip || flat_first ? 0 : 1, 2);
+}
+
+// A vertex of a polygon primitive (section 10.1.15), kept until its last one: captured as the triangles of a fan from
+// the first vertex, drawn as one polygon
+void Ctx::polygon_vertex(int32_t s, bool last) {
+    if (!an) pcount = 0;
+    if (pbuf.size() < size_t(pcount + 1) * vstride && !pbuf.resize(size_t(pcount + 1) * vstride * 2)) return;
+    __builtin_memcpy(pbuf.data() + size_t(pcount) * vstride, vtx(s), size_t(vstride) * 4);
+    ++pcount;
+    if (an >= 2) {
+        const int32_t t[3] = {af, ab, s};
+        capture(t, 3);
+        stat(abi::PipeQueryType::kClipInvocations);
+    }
+    if (!last || pcount < 3 || !raster_on) return;
+    if (!pvtx.resize(pcount) || !pedge.resize(pcount)) return;
+    for (uint32_t i = 0; i < pcount; ++i) {
+        pvtx[i] = reinterpret_cast<Vtx*>(pbuf.data() + size_t(i) * vstride);
+        pedge[i] = static_cast<uint8_t>(pvtx[i]->edge);
+    }
+    face(pvtx.data(), pedge.data(), pcount, pvtx[0], 0, pcount - 2);
 }
 
 // Moves vertices still referenced by the assembler into the carry slots of the next batch.
@@ -447,6 +489,8 @@ void Ctx::carry() {
 
 void Ctx::run() {
     const pipe::IndexBuffer& ib = st->ib;
+    // filled, the triangles give the polygon's pixels; interpolation inside a polygon is left open (GL 4.6 14.6.1)
+    split_polys = geom || gsp || (st->rs.poly_front == PipePolyMode::kFill && st->rs.poly_back == PipePolyMode::kFill);
     const uint32_t ibytes = ib.index_bytes;
     const bool indexed = draw.indexed && (ibytes == 1 || ibytes == 2 || ibytes == 4);
     if (draw.indexed && !indexed) return;
@@ -636,8 +680,8 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov
     stat(abi::PipeQueryType::kClipInvocations);
     Vtx* v[3] = {vtx(i0), vtx(i1), vtx(i2)};
     if (!prov) prov = flat_first ? v[0] : v[2];
-    if (!select(prov, v, 3) || culled(v, 3)) return;
     if (geom) {
+        if (!select(prov, v, 3) || culled(v, 3)) return;
         const uint64_t co = v[0]->code | v[1]->code | v[2]->code, ca = v[0]->code & v[1]->code & v[2]->code;
         if ((co & kCodeKilled) || (ca & ~0x7full)) return;
         if (co & ~0x7full) {
@@ -681,19 +725,42 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov
         }
         return;
     }
-    const uint64_t co = v[0]->code | v[1]->code | v[2]->code, ca = v[0]->code & v[1]->code & v[2]->code;
+    const uint8_t ef[3] = {uint8_t(edges & 1), uint8_t(edges >> 1 & 1), uint8_t(edges >> 2 & 1)};
+    face(v, ef, 3, prov, 0, 1);
+}
+
+// Room for clipping a polygon of n vertices: the polygon buffers and the scratch vertices of select() and the clipper
+bool Ctx::poly_room(uint32_t n) {
+    const uint32_t need = n + kPlaneUser + ncd + 4, sc = 2 * (kPlaneUser + ncd) + 9 + n;
+    if (poly[0].size() < need)
+        for (uint32_t k = 0; k < 2; ++k)
+            if (!poly[k].resize(need) || !pflag[k].resize(need) || !vpoly[k].resize(need) || !vflag[k].resize(need) || !snap.resize(2 * need))
+                return false;
+    if (scratch_cap < sc) { // no scratch vertex is in use here
+        if (!scratch.resize(size_t(sc) * vstride)) return false;
+        scratch_cap = sc;
+    }
+    return true;
+}
+
+// A polygon of n vertices, ef their edge flags, rotated to start at vertex apex: the filled fan's centre; prims, the
+// triangles it counts for the statistics
+void Ctx::face(Vtx** v, const uint8_t* ef, uint32_t n, const Vtx* prov, uint32_t apex, uint32_t prims) {
+    if (!poly_room(n) || !select(prov, v, n) || culled(v, n)) return;
+    uint64_t co = 0, ca = ~0ull;
+    for (uint32_t i = 0; i < n; ++i) co |= v[i]->code, ca &= v[i]->code;
     if ((co & kCodeKilled) || ca) return;
-    // bit 0: edge to the next vertex is a boundary edge, bit 1: original vertex
-    uint8_t fl[3] = {uint8_t(2 | (edges & 1)), uint8_t(2 | (edges >> 1 & 1)), uint8_t(2 | (edges >> 2 & 1))};
-    if (!co) return stat(abi::PipeQueryType::kClipPrims), polygon(v, fl, 3, prov);
+    // bit 0: edge to the next vertex is a boundary edge, bit 1: original vertex, bit 2: the polygon's first vertex
+    Vtx** in = poly[0].data();
+    uint8_t* fin = pflag[0].data();
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t k = (i + apex) % n;
+        in[i] = v[k], fin[i] = static_cast<uint8_t>(2 | (ef[k] & 1) | (k ? 0 : 4));
+    }
 
     // Sutherland-Hodgman, each edge interpolated from its inside end. x and y first: they keep w > 0 but at x = y = 0,
     // while a vertex at w ~ 0 leaves noperspective values no precision; near and far put z exactly on their plane.
-    Vtx** in = poly[0].data();
-    uint8_t* fin = pflag[0].data();
-    uint32_t n = 3;
-    for (uint32_t i = 0; i < 3; ++i) in[i] = v[i], fin[i] = fl[i];
-    for (uint32_t p = 0; p < kPlaneUser + ncd && n >= 3; ++p) {
+    for (uint32_t p = 0; p < kPlaneUser + ncd && n >= 3 && co; ++p) {
         if (!(co >> p & 1)) continue;
         Vtx** out = in == poly[0].data() ? poly[1].data() : poly[0].data();
         uint8_t* fout = fin == pflag[0].data() ? pflag[1].data() : pflag[0].data();
@@ -701,9 +768,9 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov
         in = out, fin = fout;
     }
     if (n < 3) return;
-    for (uint32_t i = 0; i < n; ++i)
+    for (uint32_t i = 0; i < n && co; ++i)
         if (!(fin[i] & 2)) to_window(in[i]);
-    stat(abi::PipeQueryType::kClipPrims);
+    stat(abi::PipeQueryType::kClipPrims, prims);
     polygon(in, fin, n, prov);
 }
 
@@ -863,7 +930,11 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
         }
         if (cn < 3) return;
         stip = 0; // at the first edge of the polygon, not at the others
-        for (uint32_t i = 0; i < cn; ++i) {
+        uint32_t first = 0;
+        while (first + 1 < cn && !(cf[first] & 4)) ++first;
+        if (!(cf[first] & 4)) first = 0;
+        for (uint32_t j = 0; j < cn; ++j) {
+            const uint32_t i = (first + j) % cn;
             if (!(cf[i] & 1)) continue;
             if (mode == PipePolyMode::kLine) line(cv[i], cv[(i + 1) % cn], front, offset, flat);
             else point(cv[i], front, offset, flat);

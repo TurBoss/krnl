@@ -832,7 +832,9 @@ static Scene random_scene(Kind k) {
     }
     if (rnd(2)) {
         s.index_bytes = 1u << rnd(3), s.restart = rnd(2);
-        for (uint32_t i = 0; i < n + rnd(8); ++i) s.idx.push_back(s.prim >= PipePrim::kQuads ? i % n : s.restart && one_in(6) ? 0xffffffff : rnd(n));
+        // a polygon of its vertices once: going round again is not convex, its results undefined (GL 4.6 14.6.1)
+        for (uint32_t i = 0; i < n + rnd(8); ++i)
+            if (s.prim != PipePrim::kPolygon || i < n) s.idx.push_back(s.prim >= PipePrim::kQuads ? i % n : s.restart && one_in(6) ? 0xffffffff : rnd(n));
     }
     if (k == Kind::kClip)
         for (uint32_t i = 0; i < 8; ++i)

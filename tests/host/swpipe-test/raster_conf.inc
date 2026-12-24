@@ -180,6 +180,42 @@ static void test_line_batch_interp() {
     }
 }
 
+// A quad, quad strip quad or polygon is one polygon (GL 4.6 compatibility sections 10.1.13 to 10.1.15): in polygon mode
+// LINE its edges follow its vertices, and the line stipple counter is reset at the first edge only (section 14.6.4)
+static void test_polygon_stipple_counter() {
+    auto P = [](float x, float y) { return std::vector<float>{x / 16 - 1, y / 16 - 1, 0, 1}; };
+    const float q[4][2] = {{4.5f, 4.5f}, {24.5f, 4.5f}, {24.5f, 20.5f}, {4.5f, 20.5f}};
+    const abi::PipePrim prims[3] = {abi::PipePrim::kQuads, abi::PipePrim::kQuadStrip, abi::PipePrim::kPolygon};
+    for (abi::PipePrim prim : prims) {
+        Scene sc(32, 32, PipeFmt::kR32Float);
+        sc.shaders(vs_pass(0), fs_const(1, 0, 0, 1));
+        std::vector<float> v;
+        const int order[4] = {0, 1, prim == abi::PipePrim::kQuadStrip ? 3 : 2, prim == abi::PipePrim::kQuadStrip ? 2 : 3};
+        for (int i : order) { auto p = P(q[i][0], q[i][1]); v.insert(v.end(), p.begin(), p.end()); }
+        sc.verts(v, 1);
+        sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kLine;
+        sc.st.rs.flags |= abi::kPipeRsLineStipple, sc.st.rs.line_factor = 1, sc.st.rs.line_pattern = 0x00ff;
+        sc.draw(prim, 4);
+        // the counter of each pixel of the outline, edge after edge from vertex 0
+        auto counter = [](uint32_t x, uint32_t y) -> int {
+            if (y == 4 && x >= 4 && x <= 23) return int(x) - 4;
+            if (x == 24 && y >= 4 && y <= 19) return 20 + int(y) - 4;
+            if (y == 20 && x >= 5 && x <= 24) return 36 + 24 - int(x);
+            if (x == 4 && y >= 5 && y <= 20) return 56 + 20 - int(y);
+            return -1;
+        };
+        int bad = 0;
+        for (uint32_t y = 0; y < 32; ++y)
+            for (uint32_t x = 0; x < 32; ++x) {
+                float o[4];
+                sc.c(x, y, o);
+                const int k = counter(x, y);
+                bad += (o[0] > 0) != (k >= 0 && (k & 15) < 8);
+            }
+        CHECKM(bad == 0, "prim %u: %d pixels differ from the stipple of one counter", unsigned(prim), bad);
+    }
+}
+
 // Fragment depth is clamped to [0, 1] after the polygon offset is added, also for a floating-point depth buffer (GL 4.6
 // section 14.6.5), and gl_FragCoord.z is that depth (section 15.2.2)
 static void test_offset_depth_clamp() {
@@ -210,5 +246,6 @@ static void test_raster_conformance() {
     test_line_interp();
     test_line_batch_interp();
     test_clip_edges();
+    test_polygon_stipple_counter();
     test_offset_depth_clamp();
 }

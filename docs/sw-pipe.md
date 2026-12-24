@@ -59,6 +59,10 @@ Corrected on 2026-12-24 (commits name the section):
 - Clipping flags the edges it introduces as boundary edges, and the cut edges keep their flags (GL 4.6 compatibility
   13.7). Polygon modes LINE and POINT clip to the view volume and draw these edges and the vertices that start them.
   Mesa's draw module and NVIDIA draw them for user clip planes only.
+- In polygon modes LINE and POINT, quads, the quads of a strip and polygons are one polygon each: one facing, one
+  polygon offset, and in mode LINE the edges follow the vertices with one line stipple counter, reset at the first edge
+  only (GL 4.6 compatibility 14.6.4). Filled, they stay triangles: the same pixels, and the interpolation inside a
+  polygon is left open (14.6.1).
 - The depth of a polygon with offset is clamped to [0, 1] before the fragment shader, for float depth buffers too
   (GL 4.6 14.6.5); gl_FragCoord.z had the unclamped value.
 
