@@ -1,5 +1,5 @@
-// Host test of AGX blending, logic ops and colour masks in the fragment shader: compiled programs on the interpreter
-// against the software pipeline's results for the same state
+// Host test of AGX blending, logic ops, colour masks and sample coverage in the fragment shader: compiled programs on
+// the interpreter against the software pipeline's results for the same state
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -111,10 +111,10 @@ bool is_logic_fmt(PipeFmt f) {
     return (i.kind == pp::kUnorm && !i.srgb) || pp::fmt_is_integer(f);
 }
 
-// Destination contents: valid values of the format
+// Destination contents: valid values of the format, each sample plane after the other
 void fill(Target& t) {
     const pp::FmtInfo& i = pp::fmt_info(t.fmt);
-    for (uint32_t p = 0; p < kW * kH; ++p) {
+    for (uint32_t p = 0; p < t.mem.size() / t.pitch / kH * kW * kH; ++p) {
         uint8_t* px = t.mem.data() + (p / kW) * t.pitch + (p % kW) * i.bytes;
         if (i.kind == pp::kFloat) {
             const float c[4] = {frnd(-1.5f, 2.0f), frnd(-0.5f, 1.5f), frnd(0.0f, 1.0f), frnd(0.0f, 1.0f)};
@@ -125,9 +125,13 @@ void fill(Target& t) {
     }
 }
 
-// Tile buffer contents of a pixel, as the background program leaves them
-void to_tile(const Target& t, const RenderTarget& rt, uint32_t p, std::map<uint32_t, uint32_t>& tile) {
-    const uint8_t* px = t.mem.data() + (p / kW) * t.pitch + (p % kW) * pp::fmt_info(t.fmt).bytes;
+const uint8_t* pixel(const Target& t, uint32_t smp, uint32_t p) {
+    return t.mem.data() + (smp * kH + p / kW) * t.pitch + (p % kW) * pp::fmt_info(t.fmt).bytes;
+}
+
+// Tile buffer contents of a pixel sample, as the background program leaves them
+void to_tile(const Target& t, const RenderTarget& rt, uint32_t smp, uint32_t p, std::map<uint32_t, uint32_t>& tile) {
+    const uint8_t* px = pixel(t, smp, p);
     if (rt.kind == RtKind::kInt) {
         for (uint32_t c = 0; c < rt.comps; ++c)
             agxsim::Machine::tile_store(static_cast<uint32_t>(rt.fmt), tile, rt.offset, c, raw_channel(t.fmt, px, c));
@@ -200,6 +204,8 @@ struct Case {
     pp::Blend blend[2];
     float colour[4];
     bool dual = false;
+    uint32_t samples = 1, mask = ~0u;
+    bool a2c = false, a2o = false;
 };
 
 void run(const Case& k) {
@@ -216,25 +222,29 @@ void run(const Case& k) {
     for (uint32_t i = 0; i < k.n; ++i) {
         tg[i].fmt = k.fmt[i];
         tg[i].pitch = kW * pp::fmt_info(k.fmt[i]).bytes;
-        tg[i].mem.resize(size_t{tg[i].pitch} * kH);
+        tg[i].mem.resize(size_t{tg[i].pitch} * kH * k.samples);
         fill(tg[i]);
         st.blend[i] = k.blend[i];
     }
     std::memcpy(st.blend_color, k.colour, sizeof(st.blend_color));
     std::string what = std::string(fname(k.fmt[0])) + (k.n > 1 ? std::string(" + ") + fname(k.fmt[1]) : "") + ": " +
-                       describe(k.blend[0]) + (k.dual ? " dual" : "");
+                       describe(k.blend[0]) + (k.dual ? " dual" : "") + " samples " + std::to_string(k.samples) +
+                       " mask " + std::to_string(k.mask & 15) + (k.a2c ? " a2c" : "") + (k.a2o ? " a2o" : "");
+    st.ms.mask = k.mask, st.ms.alpha_to_coverage = k.a2c, st.ms.alpha_to_one = k.a2o;
 
     // AGX: the key as the encoder makes it, the program on the interpreter over tile contents of the destination
     PipeFmt fmts[kMaxRenderTargets] = {};
     for (uint32_t i = 0; i < k.n; ++i) fmts[i] = k.fmt[i], st.color[i].fmt = k.fmt[i];
     layout::Tib tib;
-    if (!layout::tilebuffer(fmts, k.n, 1, tib)) {
+    if (!layout::tilebuffer(fmts, k.n, k.samples, tib)) {
         std::printf("FAIL %s: tile buffer\n", what.c_str());
         ++failures;
         return;
     }
     Key key;
     for (uint32_t i = 0; i < k.n; ++i) enc::target_key(st, i, tib.offset[i], key.rts[i]);
+    key.samples = static_cast<uint8_t>(k.samples), key.sample_mask = static_cast<uint8_t>(k.mask & ((1u << k.samples) - 1u));
+    key.alpha_to_coverage = k.a2c, key.alpha_to_one = k.a2o;
     Program p;
     if (!compile(fs, key, p)) {
         std::printf("FAIL %s: compile: %s\n", what.c_str(), p.error ? p.error : "?");
@@ -242,7 +252,7 @@ void run(const Case& k) {
         return;
     }
     agxsim::Machine m;
-    m.lanes = kLanes;
+    m.lanes = kLanes, m.samples = k.samples;
     m.garbage(7);
     m.cf.assign(kFsCfFirst, std::vector<uint32_t>(kLanes, u(0.5f)));
     for (size_t i = 0; i < p.uniforms.size(); ++i) {
@@ -258,7 +268,8 @@ void run(const Case& k) {
     }
     for (uint32_t l = 0; l < kLanes; ++l) {
         m.sr_pos[0][l] = l % kW, m.sr_pos[1][l] = l / kW;
-        for (uint32_t i = 0; i < k.n; ++i) to_tile(tg[i], key.rts[i], l, m.tile[l]);
+        for (uint32_t i = 0; i < k.n; ++i)
+            for (uint32_t smp = 0; smp < k.samples; ++smp) to_tile(tg[i], key.rts[i], smp, l, m.tile_of(l, smp));
     }
     const bool ran = m.run(std::vector<uint8_t>(p.code.begin(), p.code.end()));
 
@@ -273,6 +284,7 @@ void run(const Case& k) {
         pp::Surface& s = st.color[i];
         s.mem = {reinterpret_cast<uintptr_t>(ref[i].mem.data()), ref[i].mem.size()};
         s.width = kW, s.height = kH, s.pitch = ref[i].pitch, s.fmt = k.fmt[i];
+        s.samples = k.samples, s.sample_stride = uint64_t{ref[i].pitch} * kH;
     }
     pp::Draw d;
     d.prim = abi::PipePrim::kTriangles, d.count = 3;
@@ -300,16 +312,19 @@ void run(const Case& k) {
     int bad = 0;
     for (uint32_t i = 0; i < k.n; ++i) {
         const bool exact = k.blend[i].logic && is_logic_fmt(k.fmt[i]);
-        for (uint32_t l = 0; l < kLanes; ++l) {
-            const uint8_t* rp = ref[i].mem.data() + (l / kW) * ref[i].pitch + (l % kW) * pp::fmt_info(k.fmt[i]).bytes;
-            for (uint32_t c = 0; c < key.rts[i].comps; ++c) {
-                std::string msg;
-                ++checks;
-                if (same(tg[i], key.rts[i], m.tile[l], rp, c, exact, msg)) continue;
-                ++failures;
-                if (++bad <= 2) std::printf("FAIL %s: target %u pixel %u,%u comp %u: %s\n", what.c_str(), i, l % kW, l / kW, c, msg.c_str());
+        for (uint32_t smp = 0; smp < k.samples; ++smp)
+            for (uint32_t l = 0; l < kLanes; ++l) {
+                const uint8_t* rp = pixel(ref[i], smp, l);
+                for (uint32_t c = 0; c < key.rts[i].comps; ++c) {
+                    std::string msg;
+                    ++checks;
+                    if (same(tg[i], key.rts[i], m.tile_of(l, smp), rp, c, exact, msg)) continue;
+                    ++failures;
+                    if (++bad <= 2)
+                        std::printf("FAIL %s: target %u pixel %u,%u sample %u comp %u: %s\n", what.c_str(), i, l % kW, l / kW, smp, c,
+                                    msg.c_str());
+                }
             }
-        }
     }
 }
 
@@ -412,6 +427,26 @@ void t_random(uint32_t n) {
     }
 }
 
+// Multisampled targets: coverage from the sample mask and alpha to coverage, blending and masks on each sample
+void t_multisample(uint32_t n) {
+    for (uint32_t i = 0; i < n; ++i) {
+        Case k;
+        const uint32_t pick = rnd(8);
+        k.samples = pick < 3 ? 2 : pick < 7 ? 4 : 1;
+        k.n = 1 + rnd(2);
+        k.dual = k.n == 1 && rnd(4) == 0;
+        for (uint32_t t = 0; t < k.n; ++t) {
+            k.fmt[t] = rnd(6) ? kBlendFmts[rnd(sizeof(kBlendFmts) / sizeof(kBlendFmts[0]))] : kIntFmts[rnd(4)];
+            k.blend[t] = random_blend(k.fmt[t], k.dual);
+            if (rnd(3) == 0) k.blend[t] = pp::Blend{}, k.blend[t].color_mask = static_cast<uint8_t>(rnd(3) ? 0xf : rnd(16));
+        }
+        k.mask = rnd(2) ? ~0u : rng();
+        k.a2c = rnd(2), k.a2o = rnd(3) == 0;
+        random_colour(k.colour);
+        run(k);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -420,6 +455,7 @@ int main(int argc, char** argv) {
     t_logic();
     t_masks();
     t_random(n);
+    t_multisample(n);
     std::printf("blend: %d cases, %d checks, %d failures\n", cases, checks, failures);
     return failures ? 1 : 0;
 }

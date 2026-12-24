@@ -55,15 +55,15 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.level = c.hw_level = static_cast<uint32_t>(abi::PipeLevel::kSm3);
     c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture |
                  abi::kPipeFeatNpot | abi::kPipeFeatInstancing | abi::kPipeFeatIndepBlend | abi::kPipeFeatIndepEnable |
-                 abi::kPipeFeatDualSrc | abi::kPipeFeatRtFloat;
+                 abi::kPipeFeatDualSrc | abi::kPipeFeatRtFloat | abi::kPipeFeatTexMs;
     // Mesa agx_pipe.c: 16384 2D and cube, 2048 layers and 3D
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = kMaxTexUnits, c.max_targets = kMaxRenderTargets, c.max_attribs = kMaxAttribs;
     c.max_varyings = 16, c.max_cbuf_vec4s = 4096;
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;
     c.max_point_size = fbits(511.95f), c.max_line_width = fbits(16.0f); // agx_pipe.c, 4:4 line width
-    c.sample_counts = 1; // multisampling is encoded but not offered before hardware tests
-    c.samples_bits = 0;
+    c.sample_counts = 1 | 2 | 4; // agx_pipe.c: 2 and 4 samples at the standard positions (agx_state.c:3258)
+    c.samples_bits = 0;          // no occlusion query hooks yet
     c.max_aniso = 16;
 }
 
@@ -72,8 +72,9 @@ uint32_t fmt_caps(FbDev*, abi::PipeFmt f) {
     fmt::Info fi;
     if (f == abi::PipeFmt::kS8Uint) return abi::kFmtCapTexture; // stencil views of driver-layout BOs
     if (!fmt::info(f, fi)) return caps;
-    if (fi.depth) return caps | abi::kFmtCapRender | abi::kFmtCapFilter; // driver layout (pipe_zs_size)
-    if (fi.renderable) caps |= abi::kFmtCapRender;
+    // Driver layout (pipe_zs_size, multisampled pipe_tex_size)
+    if (fi.depth) return caps | abi::kFmtCapRender | abi::kFmtCapFilter | abi::kFmtCapMultisample;
+    if (fi.renderable) caps |= abi::kFmtCapRender | abi::kFmtCapMultisample;
     if (fi.type != desc::TexType::kUint && fi.type != desc::TexType::kSint) caps |= abi::kFmtCapFilter;
     return caps;
 }
@@ -101,6 +102,20 @@ bool clear(FbDev*, pp::State& st, const pp::Clear& c) {
     return enc::pass_clear(p.pass, st, c);
 }
 
+// Resolves and unscaled colour copies as a pass without draws (enc::pass_blit), in order with the queued passes
+bool blit_region(FbDev*, const pp::Surface& ds, const pp::Surface& ss, const pp::Blit& b) {
+    PipeState& p = *g_pipe;
+    const char* why = nullptr;
+    bool empty = false;
+    if (!flush() || !enc::pass_blit(ds, ss, b, p.pass, empty, &why)) return false;
+    if (empty) return true;
+    enc::PassWords w;
+    uint64_t seq = 0;
+    if (!enc::pass_end(p.b.gpu, p.pass, w, &why) || !p.b.submit(p.b.gpu.ctx, p.pass, w, seq)) return false;
+    p.seq = seq;
+    return true;
+}
+
 void wait_idle(FbDev*) {
     PipeState& p = *g_pipe;
     if (flush() && p.seq) p.b.wait(p.b.gpu.ctx, p.seq);
@@ -112,6 +127,8 @@ void hw_flush(FbDev*) { (void)flush(); }
 
 uint64_t tex_size(FbDev*, const pp::Texture& t) {
     layout::Layout l;
+    enc::ZsLayout z;
+    if (enc::zs_ms_layout(t, z)) return z.size;
     return enc::tex_layout(t, l) ? l.size : 0;
 }
 uint64_t tex_align(FbDev*, const pp::Texture&) { return layout::kPage; }
@@ -163,6 +180,7 @@ bool attach_pipe(FbDev& dev, const Backend& b) {
     dev.pipe_caps = caps, dev.pipe_fmt_caps = fmt_caps;
     dev.pipe_shader_create = shader_create, dev.pipe_shader_destroy = shader_destroy;
     dev.pipe_draw = draw, dev.pipe_draw_supported = draw_supported, dev.pipe_clear = clear;
+    dev.pipe_blit_region = blit_region;
     dev.hw_fence = fence, dev.hw_fence_passed = fence_passed, dev.hw_wait_idle = wait_idle, dev.hw_flush = hw_flush;
     dev.pipe_tex_size = tex_size, dev.pipe_tex_align = tex_align;
     dev.pipe_zs_size = zs_size, dev.pipe_zs_align = zs_align;

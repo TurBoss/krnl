@@ -77,7 +77,9 @@ struct Key {
     bool points = false;           // vertex shaders of points: point size written, at least 1 or the fixed size
     uint32_t lod_bias = 0;         // texture units whose sampler adds an LOD bias (kLodBias)
     uint8_t clip_planes = 0;       // vertex shaders: enabled clip distances (Raster::clip_mask)
-    // Fragment shaders of single-sampled targets: discard when colour 0 alpha is below 0.5; colour alphas 1
+    // Fragment shaders: samples per pixel (1, 2 or 4) and the API sample mask of them (GL 4.6 14.9.3)
+    uint8_t samples = 1, sample_mask = 0xff;
+    // Samples whose coverage value (s + 0.5) / samples colour 0 alpha does not reach are killed; colour alphas 1
     bool alpha_to_coverage = false, alpha_to_one = false;
 };
 

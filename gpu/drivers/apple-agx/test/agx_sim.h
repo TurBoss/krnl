@@ -74,6 +74,7 @@ struct TexCall {
     uint16_t lod_raw = 0;   // the same register as an integer (texture_load)
     bool compare = false;
     uint32_t ref = 0;
+    uint32_t sample = 0;    // multisampled dims: the 16-bit sample index after the coordinates
 };
 using TexFn = std::function<void(const TexCall&, uint32_t out[4])>;
 
@@ -91,7 +92,11 @@ struct Machine {
     TexFn tex;
     // Results
     std::map<uint32_t, uint32_t> vary[kMaxLanes];   // st_var index -> value
-    std::map<uint32_t, uint32_t> tile[kMaxLanes];   // tile byte offset -> raw channel bits (tile_store)
+    std::map<uint32_t, uint32_t> tile[kMaxLanes];   // tile byte offset -> raw channel bits (tile_store), sample 0
+    std::map<uint32_t, uint32_t> xtile[3][kMaxLanes]; // samples 1-3 of multisampled tiles
+    uint32_t samples = 1;                           // samples per pixel of the tile buffer
+    uint32_t killed_s[kMaxLanes] = {}, tested_s[kMaxLanes] = {}; // samples sample_mask killed or tested
+    bool sm_used = false, tile_stored[kMaxLanes] = {};
     std::map<uint32_t, uint32_t> stack[kMaxLanes];  // thread-private stack: byte offset -> word
     int32_t stack_dwords = 0;                       // reserved by stack_adjust
     uint32_t depth[kMaxLanes] = {};
@@ -106,6 +111,10 @@ struct Machine {
     bool record = true;        // fill insts and fields
     // Loads in flight: registers (halves) per wait slot that may not be read before a wait
     std::vector<uint32_t> pending[2];
+
+    std::map<uint32_t, uint32_t>& tile_of(uint32_t l, uint32_t s) { return s ? xtile[(s - 1) % 3][l] : tile[l]; }
+    const std::map<uint32_t, uint32_t>& tile_of(uint32_t l, uint32_t s) const { return s ? xtile[(s - 1) % 3][l] : tile[l]; }
+    uint32_t all_samples() const { return (1u << samples) - 1u; }
 
     uint32_t g32(uint32_t h, uint32_t l) const { return r[h & 255][l] | static_cast<uint32_t>(r[(h + 1) & 255][l]) << 16; }
     void s32(uint32_t h, uint32_t l, uint32_t v) { r[h & 255][l] = static_cast<uint16_t>(v), r[(h + 1) & 255][l] = static_cast<uint16_t>(v >> 16); }
@@ -360,7 +369,10 @@ struct Machine {
             };
             auto active = [&](uint32_t l) { return exec >> l & 1; };
             if (op16 == 0x88) {
-                return true; // stop (applegpu.py:3555)
+                // agx_nir_lower_sample_mask.c:39: with sample_mask in use every sample is killed or tested once
+                for (uint32_t l = 0; l < lanes && sm_used; ++l)
+                    if (((killed_s[l] | tested_s[l]) & all_samples()) != all_samples()) fail("sample neither killed nor tested");
+                return err.empty(); // stop (applegpu.py:3555)
             } else if (op16 == 0x08) {
                 fail("trap executed");
             } else if (op16 == 0xc000 || op16 == 0xc020) {
@@ -667,33 +679,67 @@ struct Machine {
                 const uint32_t off = static_cast<uint32_t>(w.get(28, 7) | w.get(40, 2) << 7);
                 w.get(35, 1), w.get(55, 1);
                 if (!w.get(8, 1) || !tile_fmt_known(fmt)) fail("tile format not modelled");
-                if (w.get(42, 6) != 63 || w.get(56, 2) != 3 || w.get(22, 2)) fail("tile sample mask not broadcast");
+                const uint32_t st = static_cast<uint32_t>(w.get(22, 2)), sv = static_cast<uint32_t>(w.get(42, 6) | w.get(56, 2) << 6);
+                if (st > 1) fail("tile sample mask type");
                 if (w.get(16, 6) || w.get(58, 2)) fail("tile coordinates not modelled");
                 for (uint32_t l = 0; l < lanes && err.empty(); ++l) {
                     if (!active(l)) continue;
+                    if (st) check_pending(sv, 16);
+                    // 0xff: every sample (applegpu.py:4529 "broadcast")
+                    const uint32_t sm = st ? r[sv & 255][l] : sv, smask = sm == 0xff ? all_samples() : sm & 0xffu;
+                    if (smask & ~all_samples()) fail("tile sample mask beyond the samples");
+                    if (load && __builtin_popcount(smask) != 1 && !(samples == 1 && smask == 1))
+                        fail("ld_tile of other than one sample");
                     uint32_t k = 0;
                     for (uint32_t c = 0; c < 4; ++c) {
                         if (!(mask >> c & 1)) continue;
-                        if (load) write({rv + 2 * k, 32}, l, tile_load(fmt, tile[l], off, c));
-                        else check_pending(rv + 2 * k, 32), tile_store(fmt, tile[l], off, c, g32(rv + 2 * k, l));
+                        if (load) {
+                            write({rv + 2 * k, 32}, l, tile_load(fmt, tile_of(l, static_cast<uint32_t>(__builtin_ctz(smask | 0x100u))), off, c));
+                        } else {
+                            check_pending(rv + 2 * k, 32);
+                            // killed samples keep their contents (agx_nir_lower_sample_mask.c:34)
+                            for (uint32_t smp = 0; smp < samples; ++smp)
+                                if ((smask & ~killed_s[l]) >> smp & 1) tile_store(fmt, tile_of(l, smp), off, c, g32(rv + 2 * k, l));
+                            tile_stored[l] = true;
+                        }
                         ++k;
                     }
                 }
             } else if (op8 == 0xc1 && !w.peek(15, 1)) {
-                size = 4; // sample_mask (applegpu.py:6021): live 0 for all samples discards (UNVERIFIED)
+                size = 4; // sample_mask (applegpu.py:6021, rules of agx_nir_lower_sample_mask.c:14-66)
                 w.get(0, 8), w.get(15, 1);
-                if (!w.get(8, 1) || !w.get(23, 1)) fail("sample_mask from registers");
-                const uint32_t targets = static_cast<uint32_t>(w.get(9, 6) | w.get(24, 2) << 6);
-                const uint32_t live = static_cast<uint32_t>(w.get(16, 6) | w.get(26, 2) << 6);
-                for (uint32_t l = 0; l < lanes; ++l) if (active(l) && targets == 0xff && !live) killed[l] = true;
+                const bool ti = w.get(8, 1), li = w.get(23, 1);
+                const uint32_t tv = static_cast<uint32_t>(w.get(9, 6) | w.get(24, 2) << 6);
+                const uint32_t lv = static_cast<uint32_t>(w.get(16, 6) | w.get(26, 2) << 6);
+                sm_used = true;
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    if (!active(l)) continue;
+                    if (!ti) check_pending(tv, 16);
+                    if (!li) check_pending(lv, 16);
+                    const uint32_t t = ti ? tv : r[tv & 255][l], lm = li ? lv : r[lv & 255][l];
+                    const uint32_t tg = (t == 0xff ? 0xffu : t) & all_samples();
+                    if (tile_stored[l] && tg) fail("sample_mask after st_tile");
+                    const uint32_t kill = tg & ~lm & ~killed_s[l], test = tg & lm & ~killed_s[l];
+                    if (kill & tested_s[l]) fail("sample killed after its test");
+                    if (test & tested_s[l]) fail("sample tested twice");
+                    killed_s[l] |= kill, tested_s[l] |= test;
+                    if ((killed_s[l] & all_samples()) == all_samples()) killed[l] = true;
+                }
             } else if (op8 == 0x41 && !w.peek(15, 1)) {
-                size = 4; // zs_emit (applegpu.py:6030)
+                size = 4; // zs_emit (applegpu.py:6030): tests the samples not killed
                 w.get(0, 8), w.get(15, 1), w.get(22, 2);
                 if (!w.get(8, 1) || (w.get(9, 6) | w.get(24, 2) << 6) != 0xff) fail("zs_emit sample mask not all samples");
                 const uint32_t h = static_cast<uint32_t>(w.get(16, 6) | w.get(26, 2) << 6);
                 if (!w.get(29, 1) || w.get(30, 1)) fail("zs_emit without depth or with stencil");
                 check_pending(h, 32);
-                for (uint32_t l = 0; l < lanes; ++l) if (active(l)) depth[l] = g32(h, l), depth_written[l] = true;
+                for (uint32_t l = 0; l < lanes; ++l) {
+                    if (!active(l)) continue;
+                    depth[l] = g32(h, l), depth_written[l] = true;
+                    const uint32_t test = all_samples() & ~killed_s[l];
+                    if (test & tested_s[l]) fail("zs_emit after the sample test");
+                    if (tile_stored[l]) fail("zs_emit after st_tile");
+                    tested_s[l] |= test;
+                }
             } else if (op8 == 0x48) {
                 size = 4; // wait_pix (applegpu.py:4461): ordering only
                 w.get(0, 8), w.get(8, 10), w.get(22, 2);
@@ -893,10 +939,13 @@ struct Machine {
             TexCall t;
             t.load = load, t.dim = dim, t.lane = l, t.mask = mask, t.lod_mode = lod;
             t.texture = tex_i, t.sampler = smp_i;
-            t.comps = kComps[dim], t.array = kArray[dim] != 0;
-            check_pending(cv, 32 * t.comps + (t.array ? 16 : 0));
+            // Multisampled: the sample index, then the layer, as halves after the coordinates (agx_compile.c:1152-1165)
+            const bool ms = dim == 4 || dim == 8;
+            t.comps = kComps[dim], t.array = ms ? dim == 8 : kArray[dim] != 0;
+            check_pending(cv, 32 * t.comps + 16 * kArray[dim]);
             for (uint32_t c = 0; c < t.comps; ++c) t.coord[c] = g32(cv + 2 * c, l);
-            if (t.array) t.coord[t.comps] = r[(cv + 2 * t.comps) & 255][l];
+            if (ms) t.sample = r[(cv + 2 * t.comps) & 255][l];
+            if (t.array) t.coord[t.comps] = r[(cv + 2 * t.comps + (ms ? 1 : 0)) & 255][l];
             if (lod) check_pending(lv, 16), t.lod = half_to_float(r[lv & 255][l]), t.lod_raw = r[lv & 255][l];
             t.compare = compare;
             if (t.compare) check_pending(ov, 32), t.ref = g32(ov, l);

@@ -557,9 +557,9 @@ void Emitter::texture(const Tex& t) {
 
 namespace {
 
-// applegpu.py:4517: O byte offset at 28 (2 more at 40), sample mask S immediate 0xff at 42 / 56, R at 9 / 60.
-// Bit 55 is set as the blob does (agx_pack.c ST_TILE 0x0380FC << 40), UNVERIFIED.
-void tile(gpu::Vec<uint8_t>& out, bool load, MemFmt fmt, uint32_t mask, uint32_t half, bool r32, uint32_t off) {
+// applegpu.py:4517: O byte offset at 28 (2 more at 40), sample mask S at 42 / 56 (type at 22: 0 immediate, 1 16-bit
+// register), R at 9 / 60. Bit 55 is set as the blob does (agx_pack.c ST_TILE 0x0380FC << 40), UNVERIFIED.
+void tile(gpu::Vec<uint8_t>& out, bool load, MemFmt fmt, uint32_t mask, uint32_t half, bool r32, uint32_t off, Src s) {
     Word w;
     w.set(0, 6, 0x09);
     w.set(6, 1, load);
@@ -571,20 +571,22 @@ void tile(gpu::Vec<uint8_t>& out, bool load, MemFmt fmt, uint32_t mask, uint32_t
     w.set(36, 4, mask);
     w.set(28, 7, off & 127u);
     w.set(40, 2, off >> 7);
-    w.set(42, 6, 63);
-    w.set(56, 2, 3);
+    const uint32_t sv = s.k == Src::K::kReg ? s.half() : s.n & 0xffu;
+    w.set(42, 6, sv & 63u);
+    w.set(56, 2, sv >> 6);
+    w.set(22, 2, s.k == Src::K::kReg ? 1u : 0u);
     w.set(55, 1, 1);
     put_var(out, w, 8, 10);
 }
 
 } // namespace
 
-void Emitter::st_tile(MemFmt fmt, uint32_t mask, Src r, uint32_t off) {
-    tile(_out, false, fmt, mask, r.half(), r.size != Size::k16, off);
+void Emitter::st_tile(MemFmt fmt, uint32_t mask, Src r, uint32_t off, Src samples) {
+    tile(_out, false, fmt, mask, r.half(), r.size != Size::k16, off, samples);
 }
 
-void Emitter::ld_tile(MemFmt fmt, uint32_t mask, Dst d, uint32_t off) {
-    tile(_out, true, fmt, mask, d.size == Size::k16 ? d.n : d.n * 2u, d.size != Size::k16, off);
+void Emitter::ld_tile(MemFmt fmt, uint32_t mask, Dst d, uint32_t off, Src samples) {
+    tile(_out, true, fmt, mask, d.size == Size::k16 ? d.n : d.n * 2u, d.size != Size::k16, off, samples);
 }
 
 // Long form always (agx_pack.c:1017-1034): bit 31 marks an immediate LOD 0, bit 67 Mesa's unk3, 9 at bit 43 as there
@@ -606,16 +608,18 @@ void Emitter::block_image_store(MemFmt fmt, uint32_t pbe, uint32_t off_reg, TexD
     put(_out, w, 10);
 }
 
-// applegpu.py:6021 (SampleMaskDesc flags_type 1: type 1 immediate; DiscardMaskDesc: type 1 immediate)
-void Emitter::sample_mask(uint32_t targets, uint32_t live) {
+// applegpu.py:6021 (SampleMaskDesc flags_type 1 at 8 and DiscardMaskDesc at 23: 1 immediate, 0 16-bit register)
+void Emitter::sample_mask(Src targets, Src live) {
+    auto val = [](const Src& s) { return s.k == Src::K::kReg ? static_cast<uint32_t>(s.half()) : s.n & 0xffu; };
+    const uint32_t t = val(targets), l = val(live);
     Word w;
     w.set(0, 8, 0xc1);
-    w.set(8, 1, 1);
-    w.set(9, 6, targets & 63u);
-    w.set(24, 2, targets >> 6);
-    w.set(23, 1, 1);
-    w.set(16, 6, live & 63u);
-    w.set(26, 2, live >> 6);
+    w.set(8, 1, targets.k != Src::K::kReg);
+    w.set(9, 6, t & 63u);
+    w.set(24, 2, t >> 6);
+    w.set(23, 1, live.k != Src::K::kReg);
+    w.set(16, 6, l & 63u);
+    w.set(26, 2, l >> 6);
     put(_out, w, 4);
 }
 

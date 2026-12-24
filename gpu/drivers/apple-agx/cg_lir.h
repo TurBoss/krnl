@@ -35,12 +35,13 @@ enum class LOp : uint8_t {
     kLdcf,    // d group of 3 * count, aux cf
     kStVar,   // s0, aux index
     kTex,     // d group, s0 coords group, s1 lod (kV16), s2 compare ref
-    kStTile,  // s0 group, aux fmt, aux2 mask, aux3 offset
-    kLdTile,  // d group, aux fmt, aux2 mask, aux3 offset
+    kStTile,  // s0 group, aux fmt, aux2 mask, aux3 offset, s1 sample mask (kImm, kNone all samples)
+    kLdTile,  // d group, aux fmt, aux2 mask, aux3 offset, s1 sample mask (kImm, kNone all samples)
     kSpill,   // stack_store s0 at byte offset aux
     kFill,    // stack_load d from byte offset aux (wait slot 0)
     kZs,      // s0
     kDiscard, // sample_mask 0xff, 0
+    kSampleMask, // sample_mask s0, s1 (kImm or kV16)
     kWaitPix, // aux i, aux2 j
     kR0l,     // mov r0l, aux
     kIf,      // if_icmp nueq s0, 0, 1

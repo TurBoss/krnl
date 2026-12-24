@@ -976,6 +976,74 @@ void t_load_pass() {
     }
 }
 
+// Multisampled pass: each sample restored by its own texture_load, the render command's sample words, coverage
+// state accepted, sample shading declined
+void t_multisample() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    constexpr uint32_t kTiled = 0x40000, kN = 4;
+    layout::Layout tl;
+    check("ms target layout", enc::tex_layout(abi::PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::k2DMS, kW, kH, 1, 1, kN, tl));
+    pp::Surface& t0 = st.color[0];
+    t0 = pp::Surface{};
+    t0.mem = {kTiled, tl.size};
+    t0.width = t0.tex_width = kW, t0.height = t0.tex_height = kH, t0.fmt = abi::PipeFmt::kR8G8B8A8Unorm, t0.levels = 1;
+    t0.samples = kN, t0.target = abi::PipeTexTarget::k2DMS;
+    auto texel = [](uint32_t x, uint32_t y, uint32_t s, uint32_t c) { return static_cast<uint8_t>(texel8(x, y, c) + 40 * s); };
+    for (uint32_t y = 0; y < kH; ++y)
+        for (uint32_t x = 0; x < kW; ++x)
+            for (uint32_t s = 0; s < kN; ++s)
+                for (uint32_t c = 0; c < 4; ++c) fx.mock.vram[kTiled + layout::offset(tl, 0, 0, x, y) + 4 * s + c] = texel(x, y, s, c);
+    enc::Pass pass;
+    const char* why = nullptr;
+    check("ms pass begin", enc::pass_begin(st, pass, &why));
+    st.ms.mask = 0x5, st.ms.alpha_to_coverage = true;
+    pp::Draw d;
+    d.count = 3;
+    check("ms draw with sample mask and alpha to coverage", enc::draw(fx.g, pass, st, d, &why));
+    st.ms.min_shading = 1.0f;
+    check("sample shading declined", !enc::supported(fx.g, st, d, &why));
+    enc::PassWords w;
+    check("ms pass end", enc::pass_end(fx.g, pass, w, &why));
+    check_eq("render command samples", w.samples, kN);
+    check_eq("sample bytes", w.sample_bytes, pass.tib.sample_bytes);
+    check_eq("standard 4x positions (agx_state.c:3258)", w.sample_ctl, 0xeaa26e26u);
+    const Usc bu = decode_usc(fx.mock, kUscBase + w.bg_usc);
+    check("ms load usc", bu.ok && bu.textures.size() == 1);
+    if (bu.textures.empty()) return;
+    const uint8_t* desc = fx.mock.at(bu.textures[0].buffer, 24);
+    int calls = 0, bad = 0;
+    auto model = [&](const agxsim::TexCall& c, uint32_t out[4]) {
+        ++calls;
+        if (!desc || c.dim != 4 || !c.load || c.texture || c.sample >= kN || c.coord[0] >= kW || c.coord[1] >= kH ||
+            (bits(desc, 66, 36) << 4) != kVramVa + kTiled)
+            return void(++bad);
+        for (uint32_t k = 0; k < 4; ++k) out[k] = u(float(texel(c.coord[0], c.coord[1], c.sample, k)) / 255.0f);
+    };
+    agxsim::Machine sim;
+    sim.lanes = 16, sim.samples = kN;
+    sim.garbage(9);
+    for (uint32_t l = 0; l < 16; ++l) sim.sr_pos[0][l] = l % kW, sim.sr_pos[1][l] = l / kW;
+    sim.tex = model;
+    const bool ran = sim.run(code_at(fx.mock, kUscBase + bu.code));
+    check("ms load program runs", ran);
+    if (!ran) std::printf("  sim: %s\n", sim.err.c_str());
+    check("one texture load per sample", calls == 16 * int(kN) && !bad);
+    for (uint32_t l = 0; l < 16; ++l)
+        for (uint32_t s = 0; s < kN; ++s)
+            for (uint32_t c = 0; c < 4; ++c) {
+                auto it = sim.tile_of(l, s).find(pass.tib.offset[0] + c);
+                check_eq("sample restored", it != sim.tile_of(l, s).end() ? it->second : ~0u, texel(l % kW, l / kW, s, c));
+            }
+    // Multisampled depth: a k2DMS texture in the depth/stencil layout, sampled as such
+    pp::Texture zt;
+    zt.fmt = abi::PipeFmt::kZ24UnormS8Uint, zt.target = abi::PipeTexTarget::k2DMS, zt.width = kW, zt.height = kH, zt.samples = kN;
+    zt.driver_layout = true;
+    enc::ZsLayout z1, zn;
+    check("ms depth layout", enc::zs_ms_layout(zt, zn) && enc::zs_layout(zt.fmt, kW, kH, z1) && zn.z.size == z1.z.size * kN &&
+                                 zn.s.d.samples == kN);
+}
+
 // Depth/stencil load, store and clear values of the render command (agx_pipe.c:1244-1356)
 void t_zls() {
     Fixture fx;
@@ -1166,6 +1234,7 @@ int main() {
     t_clip();
     t_occlusion();
     t_alpha_coverage();
+    t_multisample();
     t_zs_texture();
     t_vertex_formats();
     t_tex_layout();

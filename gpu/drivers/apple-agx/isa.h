@@ -168,11 +168,14 @@ public:
     };
     void texture(const Tex& t);
 
-    // Fragment output: count registers from r (32-bit when r32) to byte offset off of the tile buffer, all samples
-    void st_tile(MemFmt fmt, uint32_t mask, Src r, uint32_t off);
-    void ld_tile(MemFmt fmt, uint32_t mask, Dst d, uint32_t off);
-    // Samples in targets keep coverage live (both 8-bit immediates here) (applegpu.py:6021)
-    void sample_mask(uint32_t targets, uint32_t live);
+    // Fragment output: count registers from r (32-bit when r32) to byte offset off of the tile buffer; samples: an
+    // immediate sample mask (0xff all samples) or a 16-bit register holding one (applegpu.py:4517 "S")
+    void st_tile(MemFmt fmt, uint32_t mask, Src r, uint32_t off, Src samples = imm8(0xff));
+    void ld_tile(MemFmt fmt, uint32_t mask, Dst d, uint32_t off, Src samples = imm8(0xff));
+    // Samples in targets run their depth/stencil tests when in live, else they are killed; 8-bit immediates or
+    // 16-bit registers (applegpu.py:6021, agx_nir_lower_sample_mask.c:14-66)
+    void sample_mask(Src targets, Src live);
+    void sample_mask(uint32_t targets, uint32_t live) { sample_mask(imm8(targets), imm8(live)); }
     // Depth (32-bit register) of all samples (applegpu.py:6030)
     void zs_emit_depth(uint32_t reg);
     void wait_pix(uint32_t i, uint32_t j);

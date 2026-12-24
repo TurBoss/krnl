@@ -24,6 +24,7 @@ struct Variant {
     uint32_t lod_bias = 0;
     uint8_t clip_planes = 0;
     bool alpha_to_coverage = false, alpha_to_one = false;
+    uint8_t samples = 1, sample_mask = 0xff;
     gpu::Vec<sh::Io> link;
     bool compiled = false; // compile() ran; prog.error set when it failed
     Program prog;
@@ -82,7 +83,8 @@ bool same_rt(const RenderTarget& a, const RenderTarget& b) {
 bool matches(const Variant& v, const Key& k) {
     if (v.clip_z != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.points != k.points ||
         v.lod_bias != k.lod_bias || v.clip_planes != k.clip_planes || v.alpha_to_coverage != k.alpha_to_coverage ||
-        v.alpha_to_one != k.alpha_to_one || v.link.size() != k.link.size())
+        v.alpha_to_one != k.alpha_to_one || v.samples != k.samples || v.sample_mask != k.sample_mask ||
+        v.link.size() != k.link.size())
         return false;
     for (uint32_t i = 0; i < kMaxAttribs; ++i)
         if (!same_attrib(v.attribs[i], k.attribs[i])) return false;
@@ -105,6 +107,7 @@ Variant* variant(const Gpu& g, Shader& s, const sh::Module& m, const Key& k, con
         for (uint32_t i = 0; i < kMaxRenderTargets; ++i) v->rts[i] = k.rts[i];
         v->clip_z = k.clip_z_minus_one, v->flat_colors = k.flat_colors, v->points = k.points, v->lod_bias = k.lod_bias;
         v->clip_planes = k.clip_planes, v->alpha_to_coverage = k.alpha_to_coverage, v->alpha_to_one = k.alpha_to_one;
+        v->samples = k.samples, v->sample_mask = k.sample_mask;
         bool ok = true;
         for (const sh::Io& io : k.link) ok &= v->link.push(io);
         if (!ok) {
@@ -235,6 +238,22 @@ uint32_t view_last_level(const pp::Texture& t) {
     return t.max_level < top ? t.max_level : top;
 }
 
+// Surfaces of textures in the driver layout carry no pitch (gpu::pipe::Surface), colour BOs set tiling
+bool gpu_layout(const pp::Surface& s) { return s.tiling || (!s.pitch && s.tex_width); }
+
+// Multisampled depth/stencil textures come in the driver layout of pipe_tex_size, not pipe_zs_size
+bool zs_ms_texture(const pp::Texture& t) {
+    return t.driver_layout && t.samples > 1 && (pp::fmt_info(t.fmt).kind == pp::kDepth || t.fmt == PipeFmt::kS8Uint);
+}
+bool zs_target(const pp::Surface& s) { return s.driver_zs || (s.samples > 1 && gpu_layout(s) && s.layers == 1); }
+bool zs_surface_layout(const pp::Surface& s, ZsLayout& l) {
+    if (s.driver_zs) return zs_layout(s.fmt, s.width, s.height, l);
+    return s.level == 0 && s.layer == 0 && zs_layout(s.fmt, s.tex_width, s.tex_height, l, s.samples);
+}
+
+// Standard sample positions of the PPP multisample control, x | y << 4 per byte in 1/16 pixel (agx_state.c:3258)
+uint32_t sample_positions_word(uint32_t samples) { return samples == 4 ? 0xeaa26e26u : samples == 2 ? 0x44ccu : 0x88u; }
+
 // Format a view samples: the stencil of a depth/stencil format reads as S8 uint in R
 abi::PipeFmt sampled_fmt(const pp::Texture& t) { return t.stencil ? abi::PipeFmt::kS8Uint : t.fmt; }
 
@@ -243,12 +262,15 @@ abi::PipeFmt sampled_fmt(const pp::Texture& t) { return t.stencil ? abi::PipeFmt
 bool zs_texture_desc(const Gpu& g, const pp::Texture& t, uint8_t out[desc::kTextureBytes], const char** why) {
     ZsLayout l;
     fmt::Info fi;
-    if (!zs_layout(t.fmt, t.width, t.height, l) || !fmt::info(sampled_fmt(t), fi)) return fail(why, "depth/stencil texture");
+    const uint32_t ns = t.samples ? t.samples : 1;
+    if (!(ns > 1 ? zs_ms_layout(t, l) : zs_layout(t.fmt, t.width, t.height, l)) || !fmt::info(sampled_fmt(t), fi))
+        return fail(why, "depth/stencil texture");
     if (t.stencil ? !l.stencil : !l.depth) return fail(why, "depth/stencil texture plane");
     desc::Texture d;
-    if (t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect)
+    const bool ms_ok = ns > 1 && t.target == abi::PipeTexTarget::k2DMS;
+    if (t.target != abi::PipeTexTarget::k2D && t.target != abi::PipeTexTarget::kRect && !ms_ok)
         return fail(why, "depth/stencil texture target");
-    d.dim = desc::TexDim::k2D, d.layout = desc::Layout::kGpu;
+    d.dim = ns > 1 ? desc::TexDim::k2DMs : desc::TexDim::k2D, d.layout = desc::Layout::kGpu, d.samples = ns;
     d.channels = fi.channels, d.type = fi.type;
     fmt::compose(fi, t.swizzle, d.swz);
     d.width = t.width, d.height = t.height;
@@ -259,7 +281,7 @@ bool zs_texture_desc(const Gpu& g, const pp::Texture& t, uint8_t out[desc::kText
 }
 
 bool texture_desc(const Gpu& g, const pp::Texture& t, uint8_t out[desc::kTextureBytes], const char** why) {
-    if (t.driver_zs) return zs_texture_desc(g, t, out, why);
+    if (t.driver_zs || zs_ms_texture(t)) return zs_texture_desc(g, t, out, why);
     fmt::Info fi;
     if (t.stencil || !fmt::info(t.fmt, fi) || fi.depth || fi.stencil) return fail(why, "texture format");
     desc::Texture d;
@@ -751,14 +773,13 @@ bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
     if (st.rs.clip_mask >> 8) return fail(why, "clip distances past 8");
     if (st.ds.bounds) return fail(why, "depth bounds");
     if (st.stencil.valid()) return fail(why, "separate stencil target");
-    if (st.zs.valid() && !st.zs.driver_zs) return fail(why, "depth/stencil target not in the driver layout");
+    if (st.zs.valid() && !zs_target(st.zs)) return fail(why, "depth/stencil target not in the driver layout");
     constexpr uint32_t kUnsupportedRs = abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth | abi::kPipeRsLineStipple |
                                         abi::kPipeRsPolyStipple | abi::kPipeRsTwoSide | abi::kPipeRsClampFragColor;
     if (st.rs.flags & kUnsupportedRs) return fail(why, "rasterizer mode");
-    if (((st.ms.alpha_to_coverage || st.ms.alpha_to_one) && pp::target_samples(st) > 1) ||
-        st.ms.per_sample(pp::target_samples(st)) ||
-        (st.ms.mask & ((1u << pp::target_samples(st)) - 1u)) != ((1u << pp::target_samples(st)) - 1u))
-        return fail(why, "multisample state");
+    const uint32_t ns = pp::target_samples(st);
+    if (ns != 1 && ns != 2 && ns != 4) return fail(why, "sample count");
+    if (st.ms.per_sample(ns)) return fail(why, "sample shading");
     if (d.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4)
         return fail(why, "index size");
     return true;
@@ -799,6 +820,8 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     Key fk;
     fk.flat_colors = flat_colors;
     fk.alpha_to_coverage = st.ms.alpha_to_coverage, fk.alpha_to_one = st.ms.alpha_to_one;
+    fk.samples = static_cast<uint8_t>(pp::target_samples(st));
+    fk.sample_mask = static_cast<uint8_t>(st.ms.mask & ((1u << fk.samples) - 1u));
     vk.lod_bias = lod_bias_units(st, 0, vs.sampled), fk.lod_bias = lod_bias_units(st, pp::kStageFs, fs.sampled);
     for (const sh::Io& l : pr.link) ok &= fk.link.push(l);
     if (!ok) return fail(why, "out of memory");
@@ -822,7 +845,7 @@ bool pbe_desc(const Gpu& g, const pp::Surface& s, uint32_t samples, uint8_t out[
     for (uint32_t c = 0; c < 4; ++c) p.swz[c] = fi.pbe_swz[c];
     p.width = s.width, p.height = s.height;
     const uint64_t base = g.va(g.ctx, s.mem.vram);
-    if (s.tiling) {
+    if (gpu_layout(s)) {
         layout::Layout l;
         if (!tex_layout(s.fmt, s.target, s.tex_width, s.tex_height, s.depth, s.levels, samples, l))
             return fail(why, "render target layout");
@@ -851,16 +874,17 @@ bool surface_texture(const Gpu& g, const pp::Surface& s, uint8_t out[desc::kText
     fmt::Info fi;
     if (!fmt::info(s.fmt, fi) || !fi.renderable) return fail(why, "render target format");
     desc::Texture d;
-    d.dim = desc::TexDim::k2D;
+    const uint32_t ns = s.samples ? s.samples : 1;
+    d.dim = ns > 1 ? desc::TexDim::k2DMs : desc::TexDim::k2D, d.samples = ns;
     d.channels = fi.channels, d.type = fi.type, d.srgb = fi.srgb;
     d.srgb_2ch = fi.srgb && pp::fmt_info(s.fmt).comps == 2;
     static constexpr uint8_t kIdentity[4] = {abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA};
     fmt::compose(fi, kIdentity, d.swz);
     d.width = s.width, d.height = s.height;
     const uint64_t base = g.va(g.ctx, s.mem.vram);
-    if (s.tiling) {
+    if (gpu_layout(s)) {
         layout::Layout l;
-        if (!tex_layout(s.fmt, s.target, s.tex_width, s.tex_height, s.depth, s.levels, 1, l) || s.level >= l.levels)
+        if (!tex_layout(s.fmt, s.target, s.tex_width, s.tex_height, s.depth, s.levels, ns, l) || s.level >= l.levels)
             return fail(why, "render target layout");
         d.layout = desc::Layout::kGpu;
         d.width = s.tex_width, d.height = s.tex_height;
@@ -868,6 +892,7 @@ bool surface_texture(const Gpu& g, const pp::Surface& s, uint8_t out[desc::kText
         d.mipmapped = l.levels > 1, d.page_aligned_layers = l.page_aligned_layers;
         d.address = base + uint64_t{s.layer} * l.layer_stride;
     } else {
+        if (ns > 1) return fail(why, "linear multisampled target");
         d.layout = desc::Layout::kLinear;
         d.linear_stride = s.pitch;
         d.address = base;
@@ -878,19 +903,20 @@ bool surface_texture(const Gpu& g, const pp::Surface& s, uint8_t out[desc::kText
 
 // Background program (agx_bg_eot.c:65-130): targets in clear get the clear value, those in load their previous
 // contents by texture_load at the pixel position, both written as fragment shaders write (agx_compile.c
-// agx_emit_fragment_out). UNVERIFIED on hardware.
+// agx_emit_fragment_out). Multisampled targets load and store each sample. UNVERIFIED on hardware.
 bool background(const Gpu& g, const Pass& p, uint32_t load, uint32_t clear, uint64_t& usc, uint32_t& counts,
                 const char** why) {
     usc = counts = 0;
     if (!load && !clear) return true;
-    if (load && p.samples > 1) return fail(why, "multisampled tile load");
     gpu::Vec<uint8_t> code;
     isa::Emitter e(code);
-    constexpr uint32_t kPos = 1, kLod = 6, kTexel = 4, kColour = 8; // r1-r2, r3l, r4-r7, r8-r11
+    // r1-r2 position, r3 sample index (multisampled coordinates), r4-r7 texel, r8-r11 colour, r12l LOD
+    constexpr uint32_t kPos = 1, kSample = 3, kTexel = 4, kColour = 8, kLodHalf = 24;
+    const uint32_t ns = p.samples > 1 ? p.samples : 1;
     if (load) {
         e.get_sr(isa::d32(kPos), isa::Sr::kThreadPosInGridX);
         e.get_sr(isa::d32(kPos + 1), isa::Sr::kThreadPosInGridY);
-        e.mov_imm(isa::d16(kLod), 0);
+        if (ns == 1) e.mov_imm(isa::d16(kLodHalf), 0);
     }
     if (clear)
         for (uint32_t k = 0; k < 4; ++k) e.mov_imm(isa::d32(kColour + k), p.clear_bits[k]);
@@ -903,23 +929,35 @@ bool background(const Gpu& g, const Pass& p, uint32_t load, uint32_t clear, uint
                  !g.alloc(g.ctx, desc::kSamplerBytes, kDescAlign, false, samp_va, samp_cpu)))
         return fail(why, "out of pass memory");
     bool first = true;
+    auto store = [&](isa::MemFmt f, uint32_t mask, uint32_t reg, uint32_t off, uint32_t samples) {
+        if (first) e.wait_pix(0x200, 3), e.wait_pix(0xc, 0);
+        else e.wait_pix(0x4, 0);
+        first = false;
+        e.st_tile(f, mask, isa::r32(reg), off, isa::imm8(samples));
+    };
     for (uint32_t i = 0; i < p.ncolor; ++i) {
         if (!(load >> i & 1) && !(clear >> i & 1)) continue;
         fmt::Info fi;
         if (!fmt::info(p.color[i].fmt, fi)) return fail(why, "render target format");
         const uint32_t comps = pp::fmt_info(p.color[i].fmt).comps, mask = (1u << (comps ? comps : 4u)) - 1u;
-        if (load >> i & 1) {
-            if (!surface_texture(g, p.color[i], tex_cpu + i * desc::kTextureBytes, why)) return false;
+        if (!(load >> i & 1)) {
+            store(fi.tib, mask, kColour, p.tib.offset[i], 0xff);
+            continue;
+        }
+        if (!surface_texture(g, p.color[i], tex_cpu + i * desc::kTextureBytes, why)) return false;
+        for (uint32_t smp = 0; smp < ns; ++smp) {
             isa::Emitter::Tex t;
-            t.load = true, t.d = isa::d32(kTexel), t.mask = mask, t.coords = isa::r32(kPos), t.dim = isa::TexDim::k2D;
-            t.lod = isa::LodMode::kLodReg, t.lod_reg = isa::r16(kLod), t.texture = i, t.sampler = 0;
+            t.load = true, t.d = isa::d32(kTexel), t.mask = mask, t.coords = isa::r32(kPos), t.texture = i, t.sampler = 0;
+            if (ns > 1) {
+                e.mov_imm(isa::d32(kSample), smp);
+                t.dim = isa::TexDim::k2DMs; // single level: LOD mode auto (agx_compile.c:1168-1172)
+            } else {
+                t.dim = isa::TexDim::k2D, t.lod = isa::LodMode::kLodReg, t.lod_reg = isa::r16(kLodHalf);
+            }
             e.texture(t);
             e.wait(0);
+            store(fi.tib, mask, kTexel, p.tib.offset[i], ns > 1 ? 1u << smp : 0xffu);
         }
-        if (first) e.wait_pix(0x200, 3), e.wait_pix(0xc, 0);
-        else e.wait_pix(0x4, 0);
-        first = false;
-        e.st_tile(fi.tib, mask, isa::r32(load >> i & 1 ? kTexel : kColour), p.tib.offset[i]);
     }
     e.stop();
     if (ntex) {
@@ -939,11 +977,116 @@ bool background(const Gpu& g, const Pass& p, uint32_t load, uint32_t clear, uint
     if (ntex) u.texture(0, ntex, tex_va), u.sampler(0, 1, samp_va);
     u.shared(tib_shared(p.tib));
     u.shader(off, false, desc::UscStage::kBackgroundEot);
-    u.registers(2 * (clear ? kColour + 4 : kTexel + 4), false, false);
+    u.registers(2 * (load && ns == 1 ? kLodHalf / 2 + 1 : clear ? kColour + 4 : kTexel + 4), false, false);
     u.no_preshader();
     if (!finish_usc(g, u, words, usc, why)) return false;
     desc::Counts c;
     c.textures = ntex, c.samplers = sampler_states(ntex ? 1 : 0), c.background = true;
+    desc::Pack err{nullptr, 0};
+    counts = desc::counts_word(c, &err);
+    return err.ok ? true : fail(why, "background counts");
+}
+
+// Background program of pass_blit: per destination sample the source texels (their average when resolving) inside
+// the rectangle, the previous contents outside. UNVERIFIED on hardware.
+bool blit_background(const Gpu& g, const Pass& p, uint64_t& usc, uint32_t& counts, const char** why) {
+    const Pass::Blit& k = p.blit;
+    const pp::Surface& ds = p.color[0];
+    gpu::Vec<uint8_t> code;
+    isa::Emitter e(code);
+    // r1-r3 position and sample word, r4-r7 previous texel, r8-r11 result, r12-r15 source texel, r16-r18 source
+    // coordinates and sample word, r19-r20 rectangle tests, r21 constants, r22l LOD 0
+    constexpr uint32_t kPos = 1, kPrev = 4, kRes = 8, kSrc = 12, kSPos = 16, kIn = 19, kK = 21, kLodHalf = 44;
+    const uint32_t dn = p.samples > 1 ? p.samples : 1, sn = k.src.samples > 1 ? k.src.samples : 1;
+    const uint32_t comps = pp::fmt_info(ds.fmt).comps ? pp::fmt_info(ds.fmt).comps : 4, mask = (1u << comps) - 1u;
+    const bool integer = pp::fmt_is_integer(k.src.fmt);
+    const uint32_t navg = dn == 1 && sn > 1 && !integer ? sn : 1;
+    const bool whole = k.x0 == 0 && k.y0 == 0 && k.w >= p.width && k.h >= p.height;
+    fmt::Info fi;
+    if (!fmt::info(ds.fmt, fi)) return fail(why, "blit format");
+    uint64_t tex_va = 0, samp_va = 0;
+    uint8_t *tex_cpu = nullptr, *samp_cpu = nullptr;
+    if (!g.alloc(g.ctx, 2 * desc::kTextureBytes, kDescAlign, false, tex_va, tex_cpu) ||
+        !g.alloc(g.ctx, desc::kSamplerBytes, kDescAlign, false, samp_va, samp_cpu))
+        return fail(why, "out of pass memory");
+    if (!surface_texture(g, k.src, tex_cpu, why) || !surface_texture(g, ds, tex_cpu + desc::kTextureBytes, why)) return false;
+    desc::Sampler sd;
+    sd.min_lod = 0.0f, sd.max_lod = 14.0f, sd.mag = desc::Filter::kNearest, sd.min = desc::Filter::kNearest;
+    for (desc::Wrap& w : sd.wrap) w = desc::Wrap::kClampToEdge;
+    sd.pixel_coords = true;
+    if (!desc::pack_sampler(sd, samp_cpu)) return fail(why, "sampler descriptor");
+
+    e.get_sr(isa::d32(kPos), isa::Sr::kThreadPosInGridX);
+    e.get_sr(isa::d32(kPos + 1), isa::Sr::kThreadPosInGridY);
+    e.mov_imm(isa::d16(kLodHalf), 0);
+    // Inside: (x - x0) <u w and (y - y0) <u h; outside lanes read the source at its first texel of the rectangle
+    e.mov_imm(isa::d32(kK), k.x0);
+    e.iadd(isa::d32(kIn), isa::r32(kPos), isa::r32(kK), true);
+    e.mov_imm(isa::d32(kK), k.y0);
+    e.iadd(isa::d32(kIn + 1), isa::r32(kPos + 1), isa::r32(kK), true);
+    e.mov_imm(isa::d32(kK), k.w);
+    e.mov_imm(isa::d32(kSPos), ~0u);
+    e.icmpsel(isa::ICond::kUlt, isa::d32(kIn), isa::r32(kIn), isa::r32(kK), isa::r32(kIn + 1), isa::r32(kSPos));
+    e.mov_imm(isa::d32(kK), k.h);
+    e.icmpsel(isa::ICond::kUlt, isa::d32(kIn), isa::r32(kIn), isa::r32(kK), isa::r32(kPos), isa::r32(kSPos));
+    // kIn: x inside, else ~0; source coordinates of x and y, of x0 and y0 outside
+    auto coord = [&](uint32_t d, uint32_t pos, int32_t a, bool mirror, uint32_t first) {
+        e.mov_imm(isa::d32(kK), static_cast<uint32_t>(a));
+        e.iadd(isa::d32(d), isa::r32(kK), isa::r32(pos), mirror);
+        e.mov_imm(isa::d32(kK), static_cast<uint32_t>(mirror ? a - static_cast<int32_t>(first) : a + static_cast<int32_t>(first)));
+        e.icmpsel(isa::ICond::kUeq, isa::d32(d), isa::r32(kIn), isa::r32(kSPos + 2), isa::r32(kK), isa::r32(d));
+    };
+    e.mov_imm(isa::d32(kSPos + 2), ~0u);
+    coord(kSPos, kPos, k.ax, k.mirror_x, k.x0);
+    coord(kSPos + 1, kPos + 1, k.ay, k.mirror_y, k.y0);
+    auto load = [&](uint32_t d, uint32_t coords, uint32_t tex, uint32_t samples) {
+        isa::Emitter::Tex t;
+        t.load = true, t.d = isa::d32(d), t.mask = mask, t.coords = isa::r32(coords), t.texture = tex, t.sampler = 0;
+        if (samples > 1) t.dim = isa::TexDim::k2DMs; // single level: LOD mode auto (agx_compile.c:1168-1172)
+        else t.dim = isa::TexDim::k2D, t.lod = isa::LodMode::kLodReg, t.lod_reg = isa::r16(kLodHalf);
+        e.texture(t);
+        e.wait(0);
+    };
+    bool first = true;
+    for (uint32_t smp = 0; smp < dn; ++smp) {
+        if (!whole) {
+            e.mov_imm(isa::d32(kPos + 2), smp);
+            load(kPrev, kPos, 1, dn);
+        }
+        for (uint32_t i = 0; i < navg; ++i) {
+            e.mov_imm(isa::d32(kSPos + 2), sn > 1 ? (navg > 1 ? i : smp) : 0u);
+            load(i ? kSrc : kRes, kSPos, 0, sn);
+            for (uint32_t c = 0; i && c < comps; ++c) e.fadd(isa::d32(kRes + c), isa::r32(kRes + c), isa::r32(kSrc + c));
+        }
+        // sw_pipe_blit.cc: the sum, divided by the count (a power of two: the same as the product with 0.5 or 0.25)
+        if (navg > 1) e.mov_imm(isa::d32(kK), navg == 4 ? 0x3e800000u : 0x3f000000u);
+        for (uint32_t c = 0; navg > 1 && c < comps; ++c) e.fmul(isa::d32(kRes + c), isa::r32(kRes + c), isa::r32(kK));
+        if (!whole) {
+            e.mov_imm(isa::d32(kSPos + 2), ~0u);
+            for (uint32_t c = 0; c < comps; ++c)
+                e.icmpsel(isa::ICond::kUeq, isa::d32(kRes + c), isa::r32(kIn), isa::r32(kSPos + 2), isa::r32(kPrev + c),
+                          isa::r32(kRes + c));
+        }
+        if (first) e.wait_pix(0x200, 3), e.wait_pix(0xc, 0);
+        else e.wait_pix(0x4, 0);
+        first = false;
+        e.st_tile(fi.tib, mask, isa::r32(kRes), p.tib.offset[0], isa::imm8(dn > 1 ? 1u << smp : 0xffu));
+    }
+    e.stop();
+    uint64_t va = 0, off = 0;
+    if (code.failed() || !align_code(code)) return fail(why, "out of memory");
+    if (!upload(g, code.data(), code.size(), kCodeAlign, true, va) || !usc_offset(g, va, off))
+        return fail(why, "out of pass memory");
+    gpu::Vec<uint8_t> words;
+    desc::Usc u(words);
+    u.texture(0, 2, tex_va), u.sampler(0, 1, samp_va);
+    u.shared(tib_shared(p.tib));
+    u.shader(off, false, desc::UscStage::kBackgroundEot);
+    u.registers(2 * (kLodHalf / 2 + 1), false, false);
+    u.no_preshader();
+    if (!finish_usc(g, u, words, usc, why)) return false;
+    desc::Counts c;
+    c.textures = 2, c.samplers = sampler_states(1), c.background = true;
     desc::Pack err{nullptr, 0};
     counts = desc::counts_word(c, &err);
     return err.ok ? true : fail(why, "background counts");
@@ -960,7 +1103,7 @@ bool zls(const Gpu& g, const Pass& p, Zls& z, const char** why) {
     z.bg_vals = 0x300; // agx_pipe.c:1256
     if (!p.zs.valid()) return true;
     ZsLayout l;
-    if (!p.zs.driver_zs || !zs_layout(p.zs.fmt, p.zs.width, p.zs.height, l)) return fail(why, "depth/stencil layout");
+    if (!zs_target(p.zs) || !zs_surface_layout(p.zs, l)) return fail(why, "depth/stencil layout");
     const uint64_t base = g.va(g.ctx, p.zs.mem.vram);
     desc::ZlsControl c;
     if (l.depth) {
@@ -1003,14 +1146,19 @@ bool tex_layout(const pp::Texture& t, layout::Layout& l) {
     return tex_layout(t.fmt, t.target, t.width, t.height, t.depth, t.levels, t.samples, l);
 }
 
-bool zs_layout(PipeFmt f, uint32_t width, uint32_t height, ZsLayout& l) {
+bool zs_ms_layout(const pp::Texture& t, ZsLayout& l) {
+    return t.samples > 1 && t.levels == 1 && t.depth == 1 && t.target == abi::PipeTexTarget::k2DMS &&
+           zs_layout(t.fmt, t.width, t.height, l, t.samples);
+}
+
+bool zs_layout(PipeFmt f, uint32_t width, uint32_t height, ZsLayout& l, uint32_t samples) {
     l = ZsLayout{};
     fmt::Info fi;
     if (!fmt::info(f, fi) || (!fi.depth && !fi.stencil)) return false;
     l.depth = fi.depth, l.stencil = fi.stencil, l.z16 = f == PipeFmt::kZ16Unorm;
     layout::Desc d;
     d.tiling = layout::Tiling::kGpu;
-    d.width = width ? width : 1, d.height = height ? height : 1;
+    d.width = width ? width : 1, d.height = height ? height : 1, d.samples = samples ? samples : 1;
     d.zs = d.renderable = true;
     if (l.depth) {
         d.bytes = l.z16 ? 2 : 4;
@@ -1105,8 +1253,9 @@ bool pass_begin(const pp::State& st, Pass& p, const char** why) {
     }
     p.zs = st.zs;
     ZsLayout zl;
-    if (st.zs.valid() && (!st.zs.driver_zs || !zs_layout(st.zs.fmt, st.zs.width, st.zs.height, zl)))
+    if (st.zs.valid() && (!zs_target(st.zs) || !zs_surface_layout(st.zs, zl)))
         return fail(why, "depth/stencil target not in the driver layout");
+    if (p.samples != 1 && p.samples != 2 && p.samples != 4) return fail(why, "sample count");
     if (st.zs.valid()) {
         if (!p.width || st.zs.width < p.width) p.width = st.zs.width;
         if (!p.height || st.zs.height < p.height) p.height = st.zs.height;
@@ -1115,7 +1264,51 @@ bool pass_begin(const pp::State& st, Pass& p, const char** why) {
     p.vdm.clear(), p.scissors.clear(), p.depth_bias.clear(), p.draws = 0, p.scratch_vs = p.scratch_fs = 0;
     p.oq_slots = 0, p.oq_run = false;
     p.clear = 0, p.clear_depth = 1.0f, p.clear_stencil = 0;
+    p.blit = Pass::Blit{};
     return tib_of(st, p.tib, why);
+}
+
+// One axis of an unscaled blit (sw_pipe_blit.cc BlitAxis): source s = a + x, or a - x mirrored, for the destination
+// pixels in the clip whose source lies in [0, src_size)
+bool blit_axis(int32_t d0, int32_t d1, int32_t s0, int32_t s1, uint32_t clip0, uint32_t clip_n, uint32_t dst_size,
+               uint32_t src_size, int32_t& a, bool& mirror, uint32_t& p0, uint32_t& n) {
+    mirror = (d1 < d0) != (s1 < s0);
+    // floor(s0 + (x + 0.5 - d0) * scale) with scale +-1
+    const int64_t av = mirror ? int64_t{s0} + d0 - 1 : int64_t{s0} - d0;
+    int64_t lo = d0 < d1 ? d0 : d1, hi = d0 < d1 ? d1 : d0;
+    lo = lo > clip0 ? lo : clip0, hi = hi < int64_t{clip0} + clip_n ? hi : int64_t{clip0} + clip_n;
+    lo = lo > 0 ? lo : 0, hi = hi < dst_size ? hi : dst_size;
+    const int64_t slo = mirror ? av - src_size + 1 : -av, shi = mirror ? av + 1 : src_size - av;
+    lo = lo > slo ? lo : slo, hi = hi < shi ? hi : shi;
+    if (av < INT32_MIN || av > INT32_MAX) return false;
+    a = static_cast<int32_t>(av), p0 = lo < hi ? static_cast<uint32_t>(lo) : 0, n = lo < hi ? static_cast<uint32_t>(hi - lo) : 0;
+    return true;
+}
+
+bool pass_blit(const pp::Surface& ds, const pp::Surface& ss, const pp::Blit& b, Pass& p, bool& empty, const char** why) {
+    empty = false;
+    fmt::Info di, si;
+    if (b.mask != abi::kPipeBlitColor) return fail(why, "depth/stencil blit");
+    if (!pp::unscaled(b)) return fail(why, "scaled blit");
+    if (!fmt::info(ds.fmt, di) || !fmt::info(ss.fmt, si) || !di.renderable || !si.renderable) return fail(why, "blit format");
+    if (pp::fmt_is_integer(ds.fmt) != pp::fmt_is_integer(ss.fmt)) return fail(why, "blit between integer and other formats");
+    const uint32_t dn = ds.samples ? ds.samples : 1, sn = ss.samples ? ss.samples : 1;
+    if ((dn > 1 && sn > 1 && dn != sn) || ds.layers != 1 || ss.layers != 1) return fail(why, "blit samples or layers");
+    if (ds.mem.vram < ss.mem.vram + ss.mem.size && ss.mem.vram < ds.mem.vram + ds.mem.size) return fail(why, "overlapping blit");
+    Pass::Blit k;
+    k.on = true, k.src = ss;
+    if (!blit_axis(b.dst[0], b.dst[2], b.src[0], b.src[2], b.clip.x, b.clip.w, ds.width, ss.width, k.ax, k.mirror_x, k.x0, k.w) ||
+        !blit_axis(b.dst[1], b.dst[3], b.src[1], b.src[3], b.clip.y, b.clip.h, ds.height, ss.height, k.ay, k.mirror_y, k.y0, k.h))
+        return fail(why, "blit coordinates");
+    if (!k.w || !k.h || b.dst[0] == b.dst[2] || b.dst[1] == b.dst[3]) return empty = true;
+    pp::State* st = usr::make<pp::State>();
+    if (!st) return fail(why, "out of memory");
+    st->ncolor = 1, st->color[0] = ds;
+    const bool ok = pass_begin(*st, p, why);
+    usr::destroy(st);
+    if (!ok) return false;
+    p.blit = k;
+    return true;
 }
 
 bool pass_matches(const Pass& p, const pp::State& st) {
@@ -1374,8 +1567,10 @@ bool pass_end(const Gpu& g, Pass& p, PassWords& w, const char** why) {
         if (p.color[i].valid()) targets |= 1u << i;
     const uint32_t clear = p.clear & abi::kPipeClearColor ? targets : 0u;
     w.scratch_vs = p.scratch_vs, w.scratch_fs = p.scratch_fs, w.oq_slots = p.oq_slots;
-    w.process_empty_tiles = p.clear != 0; // agx_pipe.c:1404: a clear that is stored, every target is
-    return background(g, p, targets & ~clear, clear, w.bg_usc, w.bg_counts, why) &&
+    w.samples = p.samples, w.sample_bytes = p.tib.sample_bytes, w.sample_ctl = sample_positions_word(p.samples);
+    w.process_empty_tiles = p.clear != 0 || p.blit.on; // agx_pipe.c:1404: a clear that is stored, every target is
+    if (p.blit.on && !blit_background(g, p, w.bg_usc, w.bg_counts, why)) return false;
+    return (p.blit.on || background(g, p, targets & ~clear, clear, w.bg_usc, w.bg_counts, why)) &&
            background(g, p, targets, 0, w.partial_bg_usc, w.partial_bg_counts, why) && zls(g, p, w.zls, why);
 }
 

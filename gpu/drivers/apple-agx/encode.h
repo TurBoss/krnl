@@ -31,15 +31,17 @@ bool tex_layout(abi::PipeFmt fmt, abi::PipeTexTarget target, uint32_t w, uint32_
                 uint32_t samples, layout::Layout& l);
 bool tex_layout(const gpu::pipe::Texture& t, layout::Layout& l);
 
-// Driver layout of depth/stencil BOs (FbDev::pipe_zs_size): a GPU-tiled depth plane (Z16, or Z32F also for Z24),
-// then a page-aligned S8 plane for formats with stencil
+// Driver layout of depth/stencil BOs (FbDev::pipe_zs_size, multisampled ones pipe_tex_size): a GPU-tiled depth plane
+// (Z16, or Z32F also for Z24), then a page-aligned S8 plane for formats with stencil
 struct ZsLayout {
     bool depth = false, stencil = false;
     bool z16 = false;
     layout::Layout z, s;
     uint64_t s_offset = 0, size = 0;
 };
-bool zs_layout(abi::PipeFmt fmt, uint32_t width, uint32_t height, ZsLayout& l);
+bool zs_layout(abi::PipeFmt fmt, uint32_t width, uint32_t height, ZsLayout& l, uint32_t samples = 1);
+// Multisampled depth/stencil textures (pipe_tex_size): single-level k2DMS in that layout
+bool zs_ms_layout(const gpu::pipe::Texture& t, ZsLayout& l);
 // CPU copy between packed rows of fmt (pipe_tex_write data) and the planes of image; src writes, else dst reads
 bool zs_copy(const ZsLayout& l, abi::PipeFmt fmt, uint8_t* image, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
              const uint8_t* src, uint8_t* dst);
@@ -75,6 +77,15 @@ struct Pass {
     // Occlusion: draws with State::count_samples count into 64-bit slot oq_slots - 1 while oq_run holds
     uint32_t oq_slots = 0;
     bool oq_run = false;
+    // pass_blit: no draws, the background program writes colour 0 from src at sx = ax + sx_sign * x (y alike)
+    // inside [x0, x0 + w) x [y0, y0 + h), elsewhere it keeps the previous contents
+    struct Blit {
+        bool on = false;
+        gpu::pipe::Surface src;
+        int32_t ax = 0, ay = 0;
+        bool mirror_x = false, mirror_y = false;
+        uint32_t x0 = 0, y0 = 0, w = 0, h = 0;
+    } blit;
 };
 
 // Depth/stencil load and store of a pass for the render command (agx_pipe.c:1244-1356)
@@ -108,12 +119,18 @@ struct PassWords {
     // Visibility counters: 8 bytes per slot at isp_oclqry_base (agx_pipe.c:1393), zeroed before the pass; a
     // query sums the slots pass_query_boundary() reported for it
     uint32_t oq_slots = 0;
+    // Render command: samples per pixel, tile buffer bytes of a sample, PPP multisample control (agx_pipe.c:1381-1385)
+    uint32_t samples = 1, sample_bytes = 0, sample_ctl = 0;
 };
 
 // False with why set for targets the encoder cannot render to
 bool pass_begin(const gpu::pipe::State& st, Pass& p, const char** why);
 // The pass renders to the targets of st
 bool pass_matches(const Pass& p, const gpu::pipe::State& st);
+// Unscaled colour blit, also resolving (the average of the samples, sample 0 of integers) and copying the samples of
+// multisampled surfaces as sw_pipe_blit_region does; empty: nothing to do. False with why for what it cannot do.
+bool pass_blit(const gpu::pipe::Surface& dst, const gpu::pipe::Surface& src, const gpu::pipe::Blit& b, Pass& p,
+               bool& empty, const char** why);
 // Records a clear of the whole targets; false once the pass has draws or for a partial (scissored) clear
 bool pass_clear(Pass& p, const gpu::pipe::State& st, const gpu::pipe::Clear& c);
 // At query begin and end: later counting draws use a new slot, whose index is returned

@@ -102,7 +102,7 @@ struct TexIn {
     int mode = 0; // 0 implicit, 1 bias, 2 lod
     float c[3] = {}, lodb = 0, ref = 0;
     int32_t ic[3] = {};
-    uint32_t layer = 0, ilod = 0;
+    uint32_t layer = 0, ilod = 0, sample = 0;
 };
 void texel(const TexIn& t, uint32_t out[4]) {
     if (t.txf) {
@@ -110,7 +110,7 @@ void texel(const TexIn& t, uint32_t out[4]) {
         out[0] = x + 16 * y + 256 * z + 4096 * t.ilod + t.unit * 65536;
         out[1] = t.layer;
         out[2] = x - y;
-        out[3] = 7;
+        out[3] = 7 + 16 * t.sample;
         return;
     }
     out[0] = u(t.c[0] + 2.0f * t.c[1] + 4.0f * t.c[2] + 8.0f * static_cast<float>(t.layer) + 100.0f * static_cast<float>(t.unit));
@@ -145,6 +145,7 @@ Layout layout(sh::TexTarget t) {
     case T::kShadow2DArray: return {2, 2, 3, false};
     case T::kShadow1DArray: return {1, 1, 2, false};
     case T::kShadowCubeArray: return {3, 3, -2, true};
+    case T::k2DMSArray: return {2, 2, -1, false};
     default: return {2, -1, -1, false};
     }
 }
@@ -181,7 +182,8 @@ void ir_tex(void* user, const ip::TexReq& q) {
             const float sb = t.txf ? 0.0f : e.lod_bias[q.unit];
             if (q.op == Op::kTxb || q.op == Op::kTxl) t.lodb = f16(f(q.src[1]->v[0][l]) + sb);
             else if (sb != 0.0f) t.lodb = f16(sb), t.mode = t.mode ? t.mode : 1;
-            if (t.txf) t.ilod = q.src[1]->v[0][l] & 0xffffu;
+            if (t.txf && sh::is_ms(q.target)) t.sample = q.src[1]->v[0][l] & 0xffffu;
+            else if (t.txf) t.ilod = q.src[1]->v[0][l] & 0xffffu;
             texel(t, o);
         }
         for (int c = 0; c < 4; ++c) q.dst->v[c][l] = o[c];
@@ -196,7 +198,8 @@ void sim_tex(const agxsim::TexCall& c, uint32_t out[4]) {
     for (uint32_t k = 0; k < c.comps && k < 3; ++k) t.c[k] = f(c.coord[k]), t.ic[k] = static_cast<int32_t>(c.coord[k]);
     if (c.array) t.layer = c.coord[c.comps] & 0xffffu;
     if (t.mode) t.lodb = c.lod;
-    if (t.txf) t.ilod = c.lod_raw, t.mode = 0;
+    if (t.txf) t.ilod = c.lod_mode == 0 ? 0 : c.lod_raw, t.mode = 0;
+    if (c.dim == 4 || c.dim == 8) t.sample = c.sample & 0xffffu;
     t.shadow = c.compare, t.ref = f(c.ref);
     texel(t, out);
 }
@@ -386,7 +389,8 @@ bool same_state(const agxsim::Machine& a, const agxsim::Machine& b) {
         return false;
     for (uint32_t l = 0; l < a.lanes; ++l)
         if (a.vary[l] != b.vary[l] || a.tile[l] != b.tile[l] || a.killed[l] != b.killed[l] || a.depth_written[l] != b.depth_written[l] ||
-            a.depth[l] != b.depth[l])
+            a.depth[l] != b.depth[l] || a.killed_s[l] != b.killed_s[l] || a.tested_s[l] != b.tested_s[l] ||
+            a.xtile[0][l] != b.xtile[0][l] || a.xtile[1][l] != b.xtile[1][l] || a.xtile[2][l] != b.xtile[2][l])
             return false;
     return true;
 }
@@ -1039,7 +1043,8 @@ void t_fs_tex() {
         {"txp shadow 2d", Op::kTxp, T::kShadow2D}, {"txl shadow cube array", Op::kTxl, T::kShadowCubeArray},
         {"txf 2d", Op::kTxf, T::k2D}, {"txf 2d array", Op::kTxf, T::k2DArray}, {"txs 2d", Op::kTxs, T::k2D},
         {"txs 3d", Op::kTxs, T::k3D}, {"txs 2d array", Op::kTxs, T::k2DArray}, {"txs 1d array", Op::kTxs, T::k1DArray},
-        {"txs cube", Op::kTxs, T::kCube},
+        {"txs cube", Op::kTxs, T::kCube}, {"txf 2d ms", Op::kTxf, T::k2DMS}, {"txf 2d ms array", Op::kTxf, T::k2DMSArray},
+        {"txs 2d ms", Op::kTxs, T::k2DMS}, {"txs 2d ms array", Op::kTxs, T::k2DMSArray},
     };
     for (const Case& c : cs) {
         sh::Module m = fs_module();
@@ -1059,7 +1064,7 @@ void t_fs_tex() {
         if (c.op == Op::kTxf) m.emit(Op::kAnd, D(q, 0x1), sh::msrc(m.imm_u(3, 3, 3, 3)), R(t, sh::swz_rep(2)));
         sh::Inst& in = m.emit(c.op, O(o), R(t), c.op == Op::kTxb || c.op == Op::kTxl || c.op == Op::kTxf ? R(q) : sh::Src{});
         in.unit = 3, in.target = c.target;
-        if (c.op == Op::kTxf) in.offset[0] = 2, in.offset[1] = -3;
+        if (c.op == Op::kTxf && !sh::is_ms(c.target)) in.offset[0] = 2, in.offset[1] = -3;
         Env e;
         Opts op;
         op.tol = 1e-5f;

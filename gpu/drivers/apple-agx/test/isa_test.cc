@@ -60,6 +60,14 @@ static void test_encodings() {
     // agx_pack.c ST_TILE with D = r2 (32-bit), format i32, mask 0xf: 0x09 | D << 7 | 2 << 24 | 0xf << 36 | 0x0380FC << 40
     expect_bytes("st_tile", [](Emitter& e) { e.st_tile(MemFmt::kI32, 0xf, r32(2), 0); },
                  {0x09, 0x09, 0x00, 0x02, 0xf0, 0xfc, 0x80, 0x03});
+    // applegpu.py:4517 S: value 42 (6) + 56 (2), type 22: 0 immediate, 1 16-bit register; loads set bit 35
+    expect_bytes("st_tile sample 0", [](Emitter& e) { e.st_tile(MemFmt::kI32, 0xf, r32(2), 0, imm8(1)); },
+                 {0x09, 0x09, 0x00, 0x02, 0xf0, 0x04, 0x80, 0x00});
+    expect_bytes("ld_tile samples r5l", [](Emitter& e) { e.ld_tile(MemFmt::kI32, 0xf, d32(2), 0, r16(10)); },
+                 {0x49, 0x09, 0x40, 0x02, 0xf8, 0x28, 0x80, 0x00});
+    // applegpu.py:6021: targets 9 (6) + 24 (2), immediate bit 8; live 16 (6) + 26 (2), immediate bit 23
+    expect_bytes("sample_mask r3l, 0", [](Emitter& e) { e.sample_mask(r16(6), imm8(0)); }, {0xc1, 0x0c, 0x80, 0x00});
+    expect_bytes("sample_mask 0xff, 0xff", [](Emitter& e) { e.sample_mask(0xff, 0xff); }, {0xc1, 0x7f, 0xbf, 0x0f});
     expect_bytes("uniform src", [](Emitter& e) { e.fmul(d32(0), u32(130), r16(3)); },
                  {0x1a, 0x81, 0xc4, 0x31, 0x04, 0x00});
     // applegpu.py:5815 image_write_block: F 8 + Fx 64..66, R 9..14 + 56, L 15, D imm (31) 0, T 32..37, n 40..42 + 55,

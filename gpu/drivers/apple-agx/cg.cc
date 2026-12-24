@@ -50,6 +50,8 @@ TexLayout tex_layout(sh::TexTarget t) {
     case T::kShadow2DArray: return {2, 2, 3, D::k2DArray, true};
     case T::kShadow1DArray: return {1, 1, 2, D::k1DArray, true};
     case T::kShadowCubeArray: return {3, 3, kRefS1, D::kCubeArray, true};
+    case T::k2DMS: return {2, kNo, kNo, D::k2DMs, true};
+    case T::k2DMSArray: return {2, 2, kNo, D::k2DMsArray, true};
     default: return {0, kNo, kNo, D::k2D, false};
     }
 }
@@ -386,12 +388,13 @@ struct Isel {
         if (in.op == O::kTxd) return fail("explicit gradients");
         if (in.op == O::kTg4 || in.op == O::kLodq) return fail("texture gather and LOD query");
         if (!tl.ok) return fail("texture target");
-        const bool txf = in.op == O::kTxf, txp = in.op == O::kTxp;
+        const bool txf = in.op == O::kTxf, txp = in.op == O::kTxp, ms = sh::is_ms(in.target);
         if (!txf && sh::has_tex_offset(in)) return fail("texel offsets of sampled lookups");
+        if (ms && !txf) return fail("multisampled lookup other than a texel fetch");
         if (!in.dst.mask) return true;
         Opd rq;
         if (txp) rq = ov(fun(FUnop::kRcp, fsrc(in.src[0], 3)));
-        const uint32_t n = tl.dims + (tl.layer != kNo ? 1u : 0u);
+        const uint32_t n = tl.dims + (tl.layer != kNo || ms ? 1u : 0u);
         const uint32_t g = L.new_group(n);
         for (uint32_t k = 0; k < tl.dims; ++k) {
             if (txf) {
@@ -406,7 +409,12 @@ struct Isel {
                 mov(asrc(in.src[0], k, Use::kInt).o, g + k);
             }
         }
-        if (tl.layer != kNo) {
+        if (ms) {
+            // Sample index in the low half, layer in the high half (agx_compile.c:1152-1165)
+            const Opd smp = isrc(in.src[1], 0, Use::kNoImm);
+            if (tl.layer != kNo) A(LOp::kBfi, smp, isrc(in.src[0], tl.layer, Use::kNoImm), oimm(16), {}, 0, 0, false, g + tl.dims);
+            else mov(smp, g + tl.dims);
+        } else if (tl.layer != kNo) {
             if (txf) {
                 mov(isrc(in.src[0], tl.layer), g + tl.dims);
             } else {
@@ -425,7 +433,9 @@ struct Isel {
         const bool sbias = !txf && in.unit < 32 && (key.lod_bias >> in.unit & 1);
         const Opd bias = sbias ? ou(uni(UniformKind::kLodBias, in.unit, 0, 0)) : Opd{};
         auto biased = [&](Opd f) { return sbias ? ov(fadd(f, bias)) : f; };
-        if (txf) {
+        if (ms) {
+            mode = isa::LodMode::kAuto; // single level (agx_compile.c:1168-1172)
+        } else if (txf) {
             mode = isa::LodMode::kLodReg;
             lod = ov16(isrc(in.src[1], 0, Use::kReg).v);
         } else if (in.op == O::kTxb) {
@@ -899,14 +909,14 @@ struct Isel {
         return ov(fcsel(FCond::kEq, x, x, ov(hi), oimm(0))); // NaN to 0
     }
     // Agx_nir_lower_tilebuffer.c:104-128: F16 read as 16-bit integers and widened, norm formats clamped
-    void load_tile(const RenderTarget& t, Opd d[4]) {
+    void load_tile(const RenderTarget& t, Opd d[4], Opd samples) {
         const uint32_t n = t.comps;
         const bool f16 = t.fmt == isa::MemFmt::kF16;
         emit(LOp::kWaitPix).aux = 0x8; // agx_compile.c:730
         const uint32_t g = L.new_group(n);
         LInst& ld = emit(LOp::kLdTile);
         ld.d = g, ld.aux = static_cast<uint32_t>(f16 ? isa::MemFmt::kI16 : t.fmt), ld.aux2 = (1u << n) - 1u;
-        ld.aux3 = t.offset;
+        ld.aux3 = t.offset, ld.s[1] = samples;
         for (uint32_t c = 0; c < 4; ++c) {
             if (c >= n) {
                 d[c] = fbits(c == 3 ? 1.0f : 0.0f);
@@ -986,76 +996,93 @@ struct Isel {
         const RenderTarget& t = key.rts[rt];
         const gpu::pipe::Blend& b = t.blend;
         const uint32_t n = t.comps >= 1 && t.comps <= 4 ? t.comps : 4, all = (1u << n) - 1u;
-        uint32_t mask = b.color_mask & all;
-        if (!mask) return true;
+        const uint32_t mask0 = b.color_mask & all;
+        if (!mask0) return true;
         const bool logic = b.logic && (t.kind == RtKind::kUnorm || t.kind == RtKind::kInt);
         const bool blend = b.enable && !b.logic && t.kind != RtKind::kInt;
         const bool packed = t.fmt == isa::MemFmt::kRgb10a2 || t.fmt == isa::MemFmt::kRg11b10f || t.fmt == isa::MemFmt::kRgb9e5;
         // Layout.h ail_isa_format_supports_mask: packed formats are written whole
-        const bool rmw = mask != all && packed;
+        const bool rmw = mask0 != all && packed;
         if (logic && t.fmt == isa::MemFmt::kSrgba8) return fail("logic op on an sRGB target");
         if (logic && t.kind == RtKind::kUnorm)
             for (uint32_t c = 0; c < n; ++c)
                 if (t.bits[c] < 1 || t.bits[c] > 16) return fail("logic op format");
-        Opd v[4];
-        for (uint32_t c = 0; c < 4; ++c) v[c] = ov(outs[o * 4 + c]);
-        if (blend || logic || rmw) {
-            Opd d[4];
-            load_tile(t, d);
-            if (logic) {
-                for (uint32_t c = 0; c < n; ++c) v[c] = logic_comp(t, c, v[c], d[c]);
-            } else if (blend) {
-                Opd s[4], s1[4], k[4];
-                const bool clamp = norm(t.kind);
-                for (uint32_t c = 0; c < 4; ++c) {
-                    s[c] = clamp ? clamp_to(t.kind, v[c]) : v[c];
-                    s1[c] = o1 == kNoV ? kflt(0.0f) : clamp ? clamp_to(t.kind, ov(outs[o1 * 4 + c])) : ov(outs[o1 * 4 + c]);
-                    k[c] = ou(uni(UniformKind::kBlendColor, c, static_cast<uint32_t>(t.kind), 0));
+        const bool reads = blend || logic || rmw;
+        if (reads || mask0 != all) out.reads_tib = true;
+        // Tile contents are read one sample at a time (agx_nir_lower_tilebuffer.c:149-158): a pass per sample
+        const uint32_t ns = key.samples > 1 ? key.samples : 1, passes = reads ? ns : 1;
+        for (uint32_t smp = 0; smp < passes; ++smp) {
+            const Opd sm = reads && ns > 1 ? oimm(1u << smp) : Opd{};
+            uint32_t mask = mask0;
+            Opd v[4];
+            for (uint32_t c = 0; c < 4; ++c) v[c] = ov(outs[o * 4 + c]);
+            if (reads) {
+                Opd d[4];
+                load_tile(t, d, sm);
+                if (logic) {
+                    for (uint32_t c = 0; c < n; ++c) v[c] = logic_comp(t, c, v[c], d[c]);
+                } else if (blend) {
+                    Opd s[4], s1[4], k[4];
+                    const bool clamp = norm(t.kind);
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        s[c] = clamp ? clamp_to(t.kind, v[c]) : v[c];
+                        s1[c] = o1 == kNoV ? kflt(0.0f) : clamp ? clamp_to(t.kind, ov(outs[o1 * 4 + c])) : ov(outs[o1 * 4 + c]);
+                        k[c] = ou(uni(UniformKind::kBlendColor, c, static_cast<uint32_t>(t.kind), 0));
+                    }
+                    for (uint32_t c = 0; c < n; ++c) {
+                        v[c] = blend_comp(t, c, s, s1, d, k);
+                        // F16 holds norm formats unclamped otherwise
+                        if (clamp && t.fmt == isa::MemFmt::kF16) v[c] = clamp_to(t.kind, v[c]);
+                    }
                 }
-                for (uint32_t c = 0; c < n; ++c) {
-                    v[c] = blend_comp(t, c, s, s1, d, k);
-                    // F16 holds norm formats unclamped otherwise
-                    if (clamp && t.fmt == isa::MemFmt::kF16) v[c] = clamp_to(t.kind, v[c]);
+                if (rmw) {
+                    for (uint32_t c = 0; c < n; ++c)
+                        if (!(mask >> c & 1)) v[c] = d[c];
+                    mask = all;
                 }
             }
-            if (rmw) {
-                for (uint32_t c = 0; c < n; ++c)
-                    if (!(mask >> c & 1)) v[c] = d[c];
-                mask = all;
+            // St_tile reads one register per set mask bit (agx_compile.c:678-693)
+            const uint32_t g = L.new_group(static_cast<uint32_t>(__builtin_popcount(mask)));
+            uint32_t k = 0;
+            for (uint32_t c = 0; c < 4; ++c)
+                if (mask >> c & 1) mov(v[c], g + k++);
+            // agx_compile.c agx_emit_fragment_out: writeout 0xC200, 0x000C before the first target, 0x0004 later
+            if (first) {
+                LInst& w0 = emit(LOp::kWaitPix);
+                w0.aux = 0x200, w0.aux2 = 3;
+                emit(LOp::kWaitPix).aux = 0xc;
+            } else {
+                emit(LOp::kWaitPix).aux = 0x4;
             }
+            first = false;
+            LInst& st = emit(LOp::kStTile);
+            st.s[0] = ov(g), st.s[1] = sm, st.aux = static_cast<uint32_t>(t.fmt), st.aux2 = mask, st.aux3 = t.offset;
         }
-        if (blend || logic || rmw || mask != all) out.reads_tib = true;
-        // St_tile reads one register per set mask bit (agx_compile.c:678-693)
-        const uint32_t g = L.new_group(static_cast<uint32_t>(__builtin_popcount(mask)));
-        uint32_t k = 0;
-        for (uint32_t c = 0; c < 4; ++c)
-            if (mask >> c & 1) mov(v[c], g + k++);
-        // agx_compile.c agx_emit_fragment_out: writeout 0xC200, 0x000C before the first target, 0x0004 later
-        if (first) {
-            LInst& w0 = emit(LOp::kWaitPix);
-            w0.aux = 0x200, w0.aux2 = 3;
-            emit(LOp::kWaitPix).aux = 0xc;
-        } else {
-            emit(LOp::kWaitPix).aux = 0x4;
-        }
-        first = false;
-        LInst& st = emit(LOp::kStTile);
-        st.s[0] = ov(g), st.aux = static_cast<uint32_t>(t.fmt), st.aux2 = mask, st.aux3 = t.offset;
         return true;
     }
 
     bool fs_outputs() {
-        // One sample covered at alpha >= (0 + 0.5) / 1 (sw_pipe.cc:666), NaN not; before depth output and blending
-        if (key.alpha_to_coverage) {
-            for (uint32_t o = 0; o < m.outputs.size(); ++o) {
-                if (m.outputs[o].sem != sh::Sem::kColor || m.outputs[o].index != 0) continue;
-                const uint32_t k = fcsel(FCond::kGt, ov(outs[o * 4 + 3]), kint(0x3effffffu), oimm(0), oimm(1));
-                any_cf = true, out.kills = true;
-                emit(LOp::kIf).s[0] = ov(k);
-                emit(LOp::kDiscard);
-                r0l(kKilledMask);
-                emit(LOp::kEndIf);
+        // Covered samples: the API sample mask and alpha to coverage (colour 0 alpha >= (s + 0.5) / n as sw_pipe.cc:666
+        // decides it, NaN none). The others are killed before the depth output and blending (agx_nir_prolog_epilog.c:500-520).
+        const uint32_t ns = key.samples > 1 && key.samples <= 4 ? key.samples : 1, all = (1u << ns) - 1u;
+        const uint32_t api = key.sample_mask & all;
+        uint32_t a2c = kNoV;
+        for (uint32_t o = 0; key.alpha_to_coverage && o < m.outputs.size(); ++o) {
+            if (m.outputs[o].sem != sh::Sem::kColor || m.outputs[o].index != 0) continue;
+            Opd acc = oimm(0); // the samples covered are a prefix: thresholds rise with the sample
+            for (uint32_t smp = 0; smp < ns; ++smp) {
+                const uint32_t below = f2u((static_cast<float>(smp) + 0.5f) / static_cast<float>(ns)) - 1u;
+                acc = ov(fcsel(FCond::kGt, ov(outs[o * 4 + 3]), kint(below), kint((2u << smp) - 1u), acc));
             }
+            a2c = acc.v;
+        }
+        Opd kill;
+        if (a2c != kNoV) kill = ov16(bitop(kTtXor, api == all ? ov(a2c) : ov(bitop(kTtAnd, ov(a2c), kint(api))), kint(all)));
+        else if (api != all) kill = oimm(all & ~api);
+        if (kill.k != Opd::K::kNone) {
+            out.kills = true;
+            LInst& sm = emit(LOp::kSampleMask);
+            sm.s[0] = kill, sm.s[1] = oimm(0);
         }
         if (key.alpha_to_one)
             for (uint32_t o = 0; o < m.outputs.size(); ++o)
@@ -1071,6 +1098,11 @@ struct Isel {
             } else if (s != sh::Sem::kColor) {
                 return fail("fragment shader output");
             }
+        }
+        // Samples not killed run their tests once, zs_emit does that itself (agx_nir_lower_sample_mask.c:36-66, 155-176)
+        if (out.kills && !out.writes_depth) {
+            LInst& sm = emit(LOp::kSampleMask);
+            sm.s[0] = oimm(0xff), sm.s[1] = oimm(0xff);
         }
         bool first = true;
         for (uint32_t rt = 0; rt < kMaxRenderTargets; ++rt) {

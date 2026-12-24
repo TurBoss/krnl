@@ -36,7 +36,8 @@ shader IR (`gpu/core/shader`), encoders of the descriptors and command words, im
 | `test/agx_sim.h` | Interpreter written from the applegpu pseudocode, own field tables; registers past r0 start as a pattern, not zeros; a probe that skips one instruction's effect |
 | `test/isa_test.cc`, `run_isa.sh` | Hand-assembled encodings, encoder runs on the interpreter |
 | `test/cg_test.cc`, `run_cg.sh` | Compiled shaders against `gpu/core/shader/interp`, random IR, mutation check (below) |
-| `test/blend_test.cc`, `run_blend.sh` | Blending, logic ops and colour masks on the interpreter's tile buffer against `gpu::sw::sw_pipe_draw` of the same state: every factor and equation per format, all logic ops, all masks, 400 random one- and two-target states |
+| `test/blend_test.cc`, `run_blend.sh` | Blending, logic ops and colour masks on the interpreter's tile buffer against `gpu::sw::sw_pipe_draw` of the same state: every factor and equation per format, all logic ops, all masks, 400 random one- and two-target states, 400 random coverage states on 1, 2 and 4 samples (sample mask, alpha to coverage and one, per-sample blending) against the per-sample planes |
+| `test/blit_test.cc`, `run_blit.sh` | Blit passes (resolves, sample copies, broadcasts, plain copies; mirrored and clipped) on the interpreter against `gpu::sw::sw_pipe_blit_region`; shares the objects of `run_blend.sh` |
 
 ## Mutation check
 
@@ -44,7 +45,8 @@ shader IR (`gpu/core/shader`), encoders of the descriptors and command words, im
 left out: instructions whose skipped effect changes nothing, bits outside the fields the interpreter decodes, and flips
 under which the instruction alone computes the same on eight register files (four from a small value pool, so that
 equal operands occur, four random). Random programs fold every temp and the array into the outputs. Gates: 85% of
-the directed and 80% of the random flips; at 2026-12-24 94% (421/450, with spilled programs) and 88% (2589/2929).
+the directed and 80% of the random flips; at 2026-12-24 94% (421/450, with spilled programs) and 88% (2589/2929),
+after multisampling 93% (530/570) and 89% (2578/2912).
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -74,9 +76,20 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   masks are the `st_tile` mask; RGB10A2, RG11B10F and RGB9E5 cannot be masked (layout.h) and are written whole
   from the loaded value. Reading or keeping tile contents makes the pass type translucent (agx_linker.c:219-226).
   The blend constant is `UniformKind::kBlendColor`, clamped to the target's kind.
-- Alpha to coverage and alpha to one on single-sampled targets (variant key): the one sample is covered at colour
-  0 alpha >= 0.5 as `sw_pipe` decides it ((s + 0.5) / n), NaN not; the discard comes before the depth output and
-  blending, then every colour alpha becomes 1. Multisampled targets still decline both.
+- Coverage (variant key `samples`, `sample_mask`, alpha to coverage and one): sample s is covered when it is in
+  the API mask and colour 0 alpha >= (s + 0.5) / n as `sw_pipe` decides it (no dither, NaN none; one `fcmpsel` per
+  sample builds the prefix mask). The others are killed by `sample_mask kill, 0` before the depth output and
+  blending, then every colour alpha becomes 1. A shader that kills runs the tests of the remaining samples once:
+  `zs_emit` does it with a depth output, otherwise `sample_mask 0xff, 0xff` before the first `st_tile`
+  (agx_nir_lower_sample_mask.c:36-66, 155-176; also after `discard`). The interpreter enforces those rules.
+- Multisampled targets: `st_tile` with sample mask 0xff writes every live sample. A target that is read (blending,
+  logic ops, packed formats under a mask) is blended once per sample with `ld_tile`/`st_tile` sample masks 1 << s
+  (agx_nir_lower_tilebuffer.c:149-158). The background program loads each sample with `texture_load` of a 2D MS
+  descriptor and stores it with mask 1 << s; `PassWords::samples`, `sample_bytes` and `sample_ctl` (standard
+  positions 0x88, 0x44cc, 0xeaa26e26, agx_state.c:3258) are for the render command (agx_pipe.c:1381-1385).
+  Txf of k2DMS/k2DMSArray passes x, y and a word with the sample index in the low and the layer in the high half,
+  LOD mode auto (agx_compile.c:1152-1172). Multisampled depth/stencil textures use the depth/stencil layout with
+  samples through `pipe_tex_size` (`zs_ms_layout`).
 - Sampler LOD bias (GL 4.6 eq. 8.6): units whose sampler has a bias and that the shader samples are part of the
   variant key; the bias (`UniformKind::kLodBias`, clamped to +-16 as agx_state.c:511) is added to the `txb` and
   `txl` LOD and is the register bias (LOD mode 5) of implicit lookups, the explicit LOD of vertex shader lookups.
@@ -134,6 +147,11 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   (load unless cleared, store always), plane addresses and strides, ZLS pixels, clear depth (Z16 as unorm with the
   integer flag) and 0x300 | clear stencil. A pass with a clear processes empty tiles. `zs_copy` converts between
   packed rows and the planes for `pipe_tex_read/write`.
+- Blits (`pipe_blit_region`): unscaled colour blits as a pass without draws that processes empty tiles. Its
+  background program reads the source at sx = a + x (a - x mirrored) inside the clipped rectangle and the previous
+  destination outside: the average of the samples when resolving (sample 0 of integers, the sum times 0.5 or 0.25
+  as `sw_pipe_blit_region` divides), sample s for copies between equal counts, the one sample to every sample of a
+  multisampled destination. Scaled, depth/stencil and overlapping blits are declined.
 - Occlusion queries: draws with `count_samples` set visibility mode "counting" and the FRAGMENT_OCCLUSION_QUERY
   index of a 64-bit slot (agx_state.c:3565-3700); consecutive counting draws share a slot, a non-counting draw or
   `pass_query_boundary()` (to be called at query begin and end) starts the next one. `PassWords::oq_slots` sizes
@@ -147,13 +165,13 @@ All IR ALU ops of vertex and fragment shaders except doubles; If/Else/Loop/Break
 (select chains) and constants (bounded load); Tex/Txb/Txl/Txp/Txf (with offsets)/Txs on 1D, 2D, 3D, cube,
 arrays, shadow and rect targets; FragCoord, FrontFace, Depth output, up to 8 render targets, `color0_all`;
 blending, dual source, logic ops and colour masks per target; sampler LOD bias, custom border colours, points
-without a shader point size, up to 8 clip distances, alpha to coverage and one (single sample), depth and
-stencil textures in the driver layout.
+without a shader point size, up to 8 clip distances, 2 and 4 samples with sample mask, alpha to coverage and
+one, Txf/Txs of multisampled textures, unscaled blits and resolves, depth and stencil textures in the driver layout.
 Integer division by reciprocal with two corrections; min/max with the IR's NaN rule by two `fcmpsel`;
 sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 
-Refused with an error: Txd, Tg4, Lodq, offsets of sampled lookups, multisampled and buffer textures, memory,
-images, atomics, VoteAny, interpolation ops, per-sample inputs, cull distances, clip distances as fragment
+Refused with an error: Txd, Tg4, Lodq, offsets of sampled lookups, buffer textures, memory,
+images, atomics, VoteAny, interpolation ops, per-sample inputs and sample shading, cull distances, clip distances as fragment
 inputs, layer and viewport outputs,
 geometry/tessellation/compute stages, logic ops on sRGB targets.
 
@@ -168,10 +186,8 @@ geometry/tessellation/compute stages, logic ops on sRGB targets.
   back the stack (Mesa agx_scratch.c with the libagx helper), sized from `PassWords::scratch_vs/fs`.
 - Occlusion queries: the visibility buffer of `PassWords::oq_slots` slots in the render command, query objects
   recording their slot ranges from `pass_query_boundary()` and summing them after the pass.
-- Multisampling (caps keep `samples_bits` 0): the tile buffer already lays out samples, missing are the sample
-  mask of `st_tile` and `sample_mask` from `ms.mask` and alpha to coverage, multisampled PBE stores and background
-  loads per sample, 2D MS texture fetches in the compiler and interpreter, and a hardware resolve (`pipe_blit`):
-  with `pipe_native_only` gpu-srv cannot resolve twiddled targets in software.
+- Multisampling: the render command's samples, sample size and multisample control from `PassWords`; caps keep
+  `samples_bits` 0 until occlusion query hooks exist.
 
 ## UNVERIFIED
 
@@ -210,5 +226,9 @@ geometry/tessellation/compute stages, logic ops on sRGB targets.
   the slots (planes up to the highest enabled one are always selected here, as Mesa does).
 - Occlusion: whether the hardware adds to the slot or stores the pass count (the buffer is zeroed first, which is
   right for both), the slot size of 8 bytes, the counting mode values.
+- Multisampling: the `st_tile`/`ld_tile` sample mask field and its register form, `sample_mask` with register
+  operands, the test trigger `sample_mask 0xff, 0xff` without depth output, the MS texture_load coordinate word,
+  ZLS of multisampled depth (the layout with samples, no sample count in the ZLS words), the blit pass without
+  draws (Mesa resolves with a draw, u_blitter), texture_load of a sRGB source as linear before averaging.
 - Depth/stencil textures: sampling the ZS planes with the colour texture descriptor (Mesa samples them through the
   same ail layouts, but the zs flag of the layout is not checked against the descriptor here).

@@ -267,6 +267,7 @@ struct Ra {
         s.abs = o.abs, s.neg = o.neg, s.sx = o.sx;
         return s;
     }
+    isa::Src samples(const Opd& o) const { return o.k == Opd::K::kNone ? isa::imm8(0xff) : src(o); }
     isa::Dst dst(const LInst& i) const {
         if (i.d16) return isa::d16(phys[i.d] * 2);
         if (i.d64) return isa::d64(phys[i.d]);
@@ -333,8 +334,13 @@ struct Ra {
                 e.texture(t);
                 break;
             }
-            case LOp::kStTile: e.st_tile(static_cast<isa::MemFmt>(i.aux), i.aux2, isa::r32(phys[i.s[0].v]), i.aux3); break;
-            case LOp::kLdTile: e.ld_tile(static_cast<isa::MemFmt>(i.aux), i.aux2, isa::d32(phys[i.d]), i.aux3); break;
+            case LOp::kStTile:
+                e.st_tile(static_cast<isa::MemFmt>(i.aux), i.aux2, isa::r32(phys[i.s[0].v]), i.aux3, samples(i.s[1]));
+                break;
+            case LOp::kLdTile:
+                e.ld_tile(static_cast<isa::MemFmt>(i.aux), i.aux2, isa::d32(phys[i.d]), i.aux3, samples(i.s[1]));
+                break;
+            case LOp::kSampleMask: e.sample_mask(src(i.s[0]), src(i.s[1])); break;
             case LOp::kSpill: e.stack_store(isa::MemFmt::kI32, 1, isa::r32(phys[i.s[0].v]), i.aux); break;
             case LOp::kFill: e.stack_load(isa::MemFmt::kI32, 1, isa::d32(phys[i.d]), i.aux, 0); break;
             case LOp::kZs: e.zs_emit_depth(phys[i.s[0].v]); break;
