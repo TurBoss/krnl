@@ -96,7 +96,7 @@ The paths of the `.ctl` commands of `ext2-srv` follow links within the volume on
 - A key file is used as it is, with a newline at its end if it has one; `-k -` reads it from the standard input.
 - `luks` derives the key in its own process, on up to as many CPUs as the key slot has lanes, and hands only the key of the volume to `blk-srv`.
   The memory that Argon2 needs (up to 1 GiB with the defaults of `cryptsetup`) has to be free. Programs have 1 GiB of addresses on
-  aarch64, riscv64 and ppc64, and less on 32-bit machines: a slot of 1 GiB cannot be opened there. Use `--pbkdf-memory` with `cryptsetup`.
+  ppc64 and sparc64, and less on 32-bit machines: a slot of 1 GiB cannot be opened there. Use `--pbkdf-memory` with `cryptsetup`.
 - The passphrase and derived keys are erased after use, but there is no way yet to keep the memory of `luks` out of the swap area.
 - Discards go to the disk only if the header has the flag `allow-discards`, as they show which blocks are unused.
 

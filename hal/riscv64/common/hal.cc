@@ -46,11 +46,15 @@ constexpr uint64_t kScauseSExt = kScauseInterrupt | 9ULL;
 constexpr uint64_t kScauseUmodeEcall = 8ULL;
 
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL; // L2[64] (64 GiB)
-constexpr size_t    kUserVirtSize = 1024ULL * 1024 * 1024; // 1 GiB per-process VA space (dynamic Sv39 L0 PTs)
-constexpr size_t    kDevL2First   = 65;                    // Device-mapping window (PCI BARs) after the user window
+constexpr size_t    kUserL2First  = kUserVirtBase >> 30;
+constexpr size_t    kUserL2Count  = 128;                   // 128 GiB per process, L1/L0 tables allocated on demand
+constexpr size_t    kUserVirtSize = kUserL2Count << 30;
+constexpr size_t    kDevL2First   = kUserL2First + kUserL2Count; // Device-mapping window (PCI BARs) after the user window
 constexpr size_t    kDevL2Count   = 16;                    // 16 GiB, L1/L0 tables allocated on demand
 constexpr uintptr_t kDevVirtBase  = kUserVirtBase + kUserVirtSize;
-constexpr size_t    kDevVirtSize  = kDevL2Count * (1ULL << 30);
+constexpr size_t    kDevVirtSize  = kDevL2Count << 30;
+static_assert(kDevL2First + kDevL2Count <= 256, "the lower half of Sv39 ends at 256 GiB");
+static_assert(kDevVirtBase - 4096 == abi::kVdsoClockAddr, "programs read the vDSO page at the top of the user window");
 
 riscv::Platform g_hw;
 uint64_t g_kernel_satp = 0;
@@ -120,7 +124,7 @@ alignas(4096) uint64_t g_kern_l2_hi[512]; // Sv48 top 512 GiB (VPN[3]=511, kerne
 alignas(4096) uint64_t g_kern_l2[512];
 alignas(4096) uint64_t g_kern_l1[512];
 
-// Per-process Sv39 root table; the user window's L1 and first L0 hang off root[64].
+// Per-process Sv39 root table; the user window's first L1 and L0 hang off l2[kUserL2First].
 struct AspaceRec {
     uint64_t* root; // l2, or the table above it with Sv48
     uint64_t* l2;
@@ -476,8 +480,8 @@ hal::AspaceId aspace_create() {
     if (!sv48) {
         for (size_t i = 256; i < 512; ++i) l2[i] = g_kern_l2[i];
     }
-    // L2[64] (0x1000000000) -> L1 -> L0 for the private 2 MiB at the start of user space.
-    l2[64] = make_pte(ptr_phys(l1), kPteV);
+    // L2 -> L1 -> L0 for the private 2 MiB at the start of user space.
+    l2[kUserL2First] = make_pte(ptr_phys(l1), kPteV);
     l1[0] = make_pte(ptr_phys(l0), kPteV);
     if (sv48) {
         for (size_t i = 256; i < 512; ++i) root[i] = g_kern_l3[i];
@@ -506,10 +510,10 @@ uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocat
     const AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return nullptr;
     const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
-    const size_t l2_off = static_cast<size_t>(off >> 30); // 0 = user window, 1.. = device window
+    const size_t l2_off = static_cast<size_t>(off >> 30); // user window, then device window
     const size_t l1_idx = static_cast<size_t>((off >> 21) & 0x1FFu);
     const size_t l0_idx = static_cast<size_t>((off >> 12) & 0x1FFu);
-    uint64_t* l1 = next_table(r->l2[64 + l2_off], allocate);
+    uint64_t* l1 = next_table(r->l2[kUserL2First + l2_off], allocate);
     if (!l1) return nullptr;
     uint64_t* l0 = next_table(l1[l1_idx], allocate);
     return l0 ? &l0[l0_idx] : nullptr;
@@ -518,8 +522,8 @@ uint64_t* walk_or_alloc_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allocat
 void aspace_destroy(hal::AspaceId aspace) {
     AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return;
-    // User window (root[64]) and device window: free every L0 and L1 below the root.
-    for (size_t e = 64; e < kDevL2First + kDevL2Count; ++e) {
+    // User and device window: free every L0 and L1 below the root.
+    for (size_t e = kUserL2First; e < kDevL2First + kDevL2Count; ++e) {
         if ((r->l2[e] & kPteV) == 0 || (r->l2[e] & (kPteR | kPteW | kPteX)) != 0) continue;
         uint64_t* l1 = table_of(r->l2[e]);
         for (size_t d = 0; d < 512; ++d) {

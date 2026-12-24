@@ -39,8 +39,8 @@ inline bool run_guest(abi::IoRing&, int32_t, uint8_t*, uint32_t) { return false;
 } // namespace
 
 // Memory of a guest that 32 bits do not count: pages come with their use, so the object costs two of them.
-// Only x86-64 gives a process the address space for it.
-#if defined(__x86_64__)
+// Only these ports give a process the address space for it.
+#if defined(__x86_64__) || defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64)
 bool big_memory(abi::IoRing& ring) {
     constexpr size_t kBytes = size_t{5} << 30, kHigh = (size_t{4} << 30) + 4096;
     const int32_t id = usr::shm_create(ring, kBytes, abi::kShmLazy);

@@ -273,11 +273,15 @@ inline void set_this_cpu(Cpu& c) { asm volatile("msr tpidr_el1, %0" : : "r"(&c))
 hal::CpuId current_cpu_id() { return this_cpu().id; }
 
 constexpr uintptr_t kUserVirtBase = 0x0000001000000000ULL; // L1[64] (64 GiB)
-constexpr size_t    kUserVirtSize = 1024ULL * 1024 * 1024; // 1 GiB per-process VA space (dynamic L3 PTs)
-constexpr size_t    kDevL1First   = 65;                    // Device-mapping window (PCI BARs) after the user window
+constexpr size_t    kUserL1First  = kUserVirtBase >> 30;
+constexpr size_t    kUserL1Count  = 256;                   // 256 GiB per process, L2/L3 tables allocated on demand
+constexpr size_t    kUserVirtSize = kUserL1Count << 30;
+constexpr size_t    kDevL1First   = kUserL1First + kUserL1Count; // Device-mapping window (PCI BARs) after the user window
 constexpr size_t    kDevL1Count   = 16;                    // 16 GiB, L2/L3 tables allocated on demand
 constexpr uintptr_t kDevVirtBase  = kUserVirtBase + kUserVirtSize;
-constexpr size_t    kDevVirtSize  = kDevL1Count * (1ULL << 30);
+constexpr size_t    kDevVirtSize  = kDevL1Count << 30;
+static_assert(kDevL1First + kDevL1Count <= 512, "TTBR0 translates 39 bits (kernel_tcr)");
+static_assert(kDevVirtBase - 4096 == abi::kVdsoClockAddr, "programs read the vDSO page at the top of the user window");
 
 inline uint32_t mmio_read32(uintptr_t addr) {
     return *reinterpret_cast<volatile uint32_t*>(addr);
@@ -485,7 +489,7 @@ alignas(4096) uint64_t g_tail_l2[512]; // last, partly used GiB of RAM
 #ifdef KRNL_PINE_A64_PLUS
 alignas(4096) uint64_t g_screen_l2[512];
 #endif
-// Per-process root table; the user window's L2 and first L3 hang off l1[64]. IDs double as ASIDs.
+// Per-process root table; the user window's first L2 and L3 hang off l1[kUserL1First]. IDs double as ASIDs.
 struct AspaceRec {
     uint64_t* l1;
 };
@@ -526,7 +530,7 @@ void screen_write(const char* text, size_t size) {
 void init_boot_screen() {
     if (!g_screen.phys) return;
     // U-Boot's scanout lives at the top of DRAM, outside the allocator's cached map.
-    constexpr size_t kScreenSlot = (kUserVirtBase >> 30) - 1;
+    constexpr size_t kScreenSlot = kUserL1First - 1;
     const uint64_t start = g_screen.phys & ~(kBlock2M - 1);
     for (size_t i = 0; start + i * kBlock2M < g_screen.phys + g_screen.size; ++i)
         g_screen_l2[i] = (start + i * kBlock2M) | kDescValid | kAttrNc | kApEl1Rw | kShInner | kAf | kPxn | kUxn;
@@ -719,7 +723,7 @@ hal::AspaceId aspace_create() {
         return hal::kInvalidAspace;
     }
     for (size_t i = 0; i < 512; ++i) l1[i] = g_kern_l1[i];
-    l1[64] = ptr_phys(l2) | kDescValid | kDescTable;
+    l1[kUserL1First] = ptr_phys(l2) | kDescValid | kDescTable;
     l2[0] = ptr_phys(l3) | kDescValid | kDescTable;
     g_aspaces.get(id)->l1 = l1;
     return id;
@@ -742,10 +746,10 @@ uint64_t* walk_or_alloc_l3_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allo
     const AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return nullptr;
     const uint64_t off = static_cast<uint64_t>(va - kUserVirtBase);
-    const size_t l1_off = static_cast<size_t>(off >> 30); // 0 = user window, 1.. = device window
+    const size_t l1_off = static_cast<size_t>(off >> 30); // user window, then device window
     const size_t l2_idx = static_cast<size_t>((off >> 21) & 0x1FFu);
     const size_t l3_idx = static_cast<size_t>((off >> 12) & 0x1FFu);
-    uint64_t* l2 = next_table(r->l1[64 + l1_off], allocate);
+    uint64_t* l2 = next_table(r->l1[kUserL1First + l1_off], allocate);
     if (!l2) return nullptr;
     uint64_t* l3 = next_table(l2[l2_idx], allocate);
     return l3 ? &l3[l3_idx] : nullptr;
@@ -754,8 +758,8 @@ uint64_t* walk_or_alloc_l3_pte(hal::AspaceId aspace, hal::VirtAddr va, bool allo
 void aspace_destroy(hal::AspaceId aspace) {
     AspaceRec* r = g_aspaces.get(aspace);
     if (!r) return;
-    // User window (l1[64]) and device window: free every L3 and L2 below the root.
-    for (size_t e = 64; e < kDevL1First + kDevL1Count; ++e) {
+    // User and device window: free every L3 and L2 below the root.
+    for (size_t e = kUserL1First; e < kDevL1First + kDevL1Count; ++e) {
         if ((r->l1[e] & (kDescValid | kDescTable)) != (kDescValid | kDescTable)) continue;
         uint64_t* l2 = reinterpret_cast<uint64_t*>(phys_ptr(r->l1[e] & 0x0000FFFFFFFFF000ULL));
         for (size_t d = 0; d < 512; ++d) {

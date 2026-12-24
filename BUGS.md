@@ -17,6 +17,12 @@ Severity: **C** = critical (reachable from an unprivileged task), **H** = high,
 - **GPU Critical & High (`G-C1`–`G-C5`, `G-H1`–`G-H9`)**: **Fixed** — BO/Z size validation & scissor clamping (`G-C1`), i965 mono length cap (`G-C2`), virtio-gpu lazy backing buffer (`G-C3`), int64/NaN-safe `sw_rast` (`G-C4`), exclusive PCI device ownership (`G-C5`), DRM master scanout/readback/modeset gating (`G-H1`), per-client SHM allowlist (`G-H2`), `RangeHeap` reclamation + GPU idle wait + `kClose` cleanup + no slot-0 eviction (`G-H3`), per-client shader ID namespacing & restore (`G-H4`), 64B-rounded pitch bounds checks (`G-H5`), 2 KiB i965 shader slots + overflow guard (`G-H6`), r300/r600 CP microcode guards (`G-H7`), GCN per-batch ring commits (`G-H8`), and a real GLSL 1.10/1.20 implementation on the programmable pipe ABI (`G-H9`, see below).
 - **GPU Medium**: **Fixed** `G-M1`, `G-M2`, `G-M5`, `G-M7`, `G-M9`, `G-M14`. Partially fixed: `G-M10` (`GL_POSITION` eye transform, scissor / colour mask honoured by clears on the pipe path), `G-M11` (GLSL object tables, uniforms, VBO GPU copies and streaming are dynamically sized). Remaining: `G-M3` (GART), `G-M4` (big-endian wire format), `G-M6`, `G-M8`, `G-M12`, `G-M13`.
 
+### krnl as a guest of vrtl on AArch64 (2026-12-24)
+- **No more than 128 MiB**: `vrtl -m 256 --kernel krnl.elf` on an AArch64 host shows nothing. `Board::place()` puts the
+  device tree below the top of the RAM, and `hal_main()` of `hal/aarch64/qemu-virt/hal.cc` reads it
+  (`discover_dtb_memory()`) while only the first 128 MiB of RAM are mapped (`init_aarch64_mmu()`), before `map_ram()`.
+  Linux guests are not affected (6 GiB tested). RISC-V had the same with a tree beyond the kernel's GiB, fixed in `start.S`.
+
 ### SMB client and boot image (2026-12-23)
 - **SMB at boot only without a login**: init passes `smb-srv` the target of `smb=` on the kernel command line, but no
   `user=` and `pass=`. Mounts through `/dev/smb` take them.

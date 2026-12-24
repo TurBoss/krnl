@@ -1141,7 +1141,7 @@ Tested in QEMU:
 
 Not scaled yet:
 - One kernel lock serializes all system calls.
-- A process has 1 GiB of address space on x86_64, aarch64, riscv64 and ppc64, whatever the RAM, and 4 MiB on ppc, sparc64 and mips64.
+- A process has 256 GiB of address space on x86_64 and aarch64, 128 GiB on riscv64 (the lower half of Sv39 ends at 256 GiB), 1 GiB on ppc64 and sparc64, whatever the RAM, and 4 MiB on mips64.
 - All interrupt lines go to the boot CPU, which has vectors for 191 of them. MSI needs APIC ids up to 254. On 32-bit x86 only I/O APICs at `0xFEC00000..0xFEFFF000` are used.
 - Number of ISA devices, boot modules and partitions per disk.
 - ppc, ppc64 and sparc64 use a fixed RAM size instead of asking the firmware.

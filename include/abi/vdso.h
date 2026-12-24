@@ -17,9 +17,11 @@ constexpr uint32_t  kVdsoClockMagic     = 0x4B564453u; // "KVDS"
 // Per-ISA fixed read-only vDSO clock page VA (top page of the user window on non-x86 ISAs).
 #if defined(__i386__)
 constexpr uintptr_t kVdsoClockAddr = kX86VdsoAddr + kX86VdsoClockOffset;
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) || defined(__aarch64__)
 constexpr uintptr_t kVdsoClockAddr = 0x0000004FFFFFF000ULL; // 0x1000000000 + 256 GiB - 4 KiB
-#elif defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64) || defined(__powerpc64__)
+#elif defined(__riscv) && __riscv_xlen == 64
+constexpr uintptr_t kVdsoClockAddr = 0x0000002FFFFFF000ULL; // 0x1000000000 + 128 GiB - 4 KiB
+#elif defined(__powerpc64__)
 constexpr uintptr_t kVdsoClockAddr = 0x000000103FFFF000ULL; // 0x1000000000 + 1 GiB - 4 KiB
 #elif defined(__riscv) && __riscv_xlen == 32
 constexpr uintptr_t kVdsoClockAddr = 0xBFFFF000u;           // top page of 3 GiB user window [0x00100000..0xC0000000)
