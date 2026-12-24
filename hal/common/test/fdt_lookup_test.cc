@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "hal/fdt_lookup.h"
+#include "../../aarch64/apple-silicon/platform.h"
 #include "common/fdt_prop.h"
 
 using hal::fdt::Lookup;
@@ -548,6 +549,92 @@ void test_user(const Tree& t, const hal::fdt::FdtView& fdt) {
 
 } // namespace
 
+// AIC lines of Apple platform devices: AIC cells and die stride, the GPU with its mailbox's "recv-not-empty"
+struct AicCase {
+    uint32_t cells = 3, stride = 1024, nr_irq = 896, nr_dies = 2;
+    bool fiq = false, gpu_line = false, other_parent = false, unterminated = false, partial = false;
+    std::vector<const char*> names{"send-empty", "send-not-empty", "recv-empty", "recv-not-empty"};
+};
+
+std::vector<uint8_t> aic_tree(const AicCase& c) {
+    Builder f;
+    f.begin("");
+    f.cells("#address-cells", {2});
+    f.cells("#size-cells", {2});
+    f.cells("interrupt-parent", {1});
+    f.begin("interrupt-controller@23b100000");
+    f.str("compatible", c.cells == 4 ? "apple,aic2" : "apple,aic");
+    f.cells("reg", {2, 0x3b100000, 0, 0x8000});
+    f.cells("#interrupt-cells", {c.cells});
+    f.cells("phandle", {1});
+    f.end();
+    f.begin("gpu@206400000");
+    f.str("compatible", "apple,agx-t8103");
+    f.cells("reg", {2, 0x06400000, 0, 0x40000});
+    f.cells("mboxes", {2});
+    if (c.gpu_line && c.cells == 4) f.cells("interrupts", {0, 0, 100, 4});
+    else if (c.gpu_line) f.cells("interrupts", {0, 100, 4});
+    f.end();
+    f.begin("mbox@206408000");
+    f.str("compatible", "apple,asc-mailbox-v4");
+    f.cells("reg", {2, 0x06408000, 0, 0x4000});
+    if (c.other_parent) f.cells("interrupt-parent", {3});
+    const uint32_t t = c.fiq ? 1u : 0u;
+    if (c.cells == 4) f.cells("interrupts", {0, 0, 575, 4, 0, 0, 576, 4, t, 1, 577, 4, 0, 1, 578, 4});
+    else if (c.partial) f.cells("interrupts", {0, 575, 4, 0, 576, 4, t, 577, 4, 0, 578, 4, 0, 600}); // cut spec
+    else f.cells("interrupts", {0, 575, 4, 0, 576, 4, t, 577, 4, 0, 578, 4});
+    std::vector<uint8_t> v;
+    for (const char* n : c.names) v.insert(v.end(), n, n + std::strlen(n) + 1);
+    if (c.unterminated) v.pop_back();
+    f.prop("interrupt-names", v);
+    f.cells("phandle", {2});
+    f.end();
+    f.begin("gpio@23c100000");
+    f.str("compatible", "apple,pinctrl");
+    f.cells("phandle", {3});
+    f.end();
+    f.end();
+    return f.finish();
+}
+
+void aic_case(const AicCase& c, hal::IrqId gpu, hal::IrqId mbox, int line) {
+    Blob b(aic_tree(c));
+    hal::fdt::FdtView fdt;
+    fake::check(b.parse(fdt), "aic tree", line);
+    auto p = std::make_unique<apple_silicon::PlatformInfo>();
+    apple_silicon::discover_platform(fdt, *p);
+    hal::apple::AppleAic ic;
+    ic.max_irq = c.stride, ic.nr_irq = c.nr_irq, ic.nr_dies = c.nr_dies;
+    apple_silicon::resolve_aic_irqs(fdt, *p, ic);
+    hal::IrqId g = ~0u, m = ~0u;
+    for (size_t i = 0; i < p->device_count; ++i) {
+        if (p->devices[i].kind == abi::kPlatformAppleAgx) g = p->devices[i].irq;
+        if (p->devices[i].kind == abi::kPlatformAppleMbox) m = p->devices[i].irq;
+    }
+    fake::check(g == gpu, "gpu line", line);
+    fake::check(m == mbox, "mailbox line", line);
+}
+
+void test_aic_irqs() {
+    aic_case({}, 578, 575, __LINE__);
+    aic_case({.cells = 4}, 1024 + 578, 575, __LINE__);
+    aic_case({.cells = 4, .stride = 600, .nr_irq = 590}, 600 + 578, 575, __LINE__);
+    aic_case({.stride = 576, .nr_irq = 576}, 0, 575, __LINE__); // the AIC keeps nr_irq <= max_irq
+    aic_case({.nr_irq = 578}, 0, 575, __LINE__);                // beyond the die's lines
+    aic_case({.cells = 4, .nr_dies = 1}, 0, 575, __LINE__);     // a die the AIC does not have
+    aic_case({.gpu_line = true}, 578, 575, __LINE__);
+    aic_case({.gpu_line = true, .other_parent = true}, 0, 0, __LINE__); // only the mailbox line
+    aic_case({.unterminated = true}, 0, 575, __LINE__);
+    aic_case({.partial = true, .names = {"send-empty", "send-not-empty", "recv-empty", "x", "recv-not-empty"}}, 0, 575,
+             __LINE__);
+    aic_case({.other_parent = true}, 0, 0, __LINE__);
+    const std::vector<const char*> swapped{"send-empty", "send-not-empty", "recv-not-empty", "recv-empty"};
+    aic_case({.names = swapped}, 577, 575, __LINE__);
+    aic_case({.cells = 4, .fiq = true, .names = swapped}, 0, 575, __LINE__);
+    aic_case({.names = {"send-empty", "send-not-empty", "recv-empty"}}, 0, 575, __LINE__);
+    aic_case({.cells = 2}, 0, 0, __LINE__);
+}
+
 int main(int argc, char** argv) {
     const Tree t = make_tree();
     Blob b(t.blob);
@@ -560,6 +647,7 @@ int main(int argc, char** argv) {
     test_request(t, fdt);
     test_malformed();
     test_user(t, fdt);
+    test_aic_irqs();
     test_random(argc > 1 ? static_cast<uint32_t>(std::strtoul(argv[1], nullptr, 0)) : 20000u);
     return fake::result("fdt_lookup_test");
 }

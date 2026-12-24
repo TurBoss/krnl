@@ -11,6 +11,7 @@
 #include "abi/platform.h"
 #include "hal/fdt.h"
 #include "hal/hal.h"
+#include "../../common/apple_aic.h"
 #include "../../common/apple_dart.h"
 #include "../../common/fdt_platform.h"
 
@@ -194,6 +195,66 @@ struct PlatformInfo {
     hal::PlatformDevice         devices[kMaxDevices]{};
     size_t                      device_count = 0;
 };
+
+// AIC interrupt specifier `index` of a node: <type num flags>, or <type die num flags> with 4 cells; IRQs (type 0)
+// of the AIC's dies and lines only, flattened as die * max_irq + num (irq-apple-aic.c:683-712)
+inline bool aic_irq(const hal::fdt::Node& n, uint32_t index, uint32_t cells, const hal::apple::AppleAic& aic,
+                    hal::IrqId& out) {
+    if ((cells != 3u && cells != 4u) || !n.interrupts_data) return false;
+    const uint32_t bytes = cells * 4u;
+    if (n.interrupts_len / bytes <= index) return false;
+    const uint8_t* spec = n.interrupts_data + index * bytes;
+    const uint32_t die = cells == 4u ? abi::rd_be32(spec + 4u) : 0u;
+    const uint32_t num = abi::rd_be32(spec + (cells == 4u ? 8u : 4u));
+    if (abi::rd_be32(spec) != 0u || die >= aic.nr_dies || num >= aic.nr_irq) return false;
+    out = die * aic.max_irq + num;
+    return true;
+}
+
+// Index of `name` in a node's string list property, -1 without it
+inline int32_t string_index(const hal::fdt::Node& n, const char* prop, const char* name) {
+    uint32_t len = 0;
+    const char* s = reinterpret_cast<const char*>(n.prop(prop, &len));
+    for (int32_t i = 0; s && len; ++i) {
+        size_t k = 0;
+        while (k < len && s[k]) ++k;
+        if (k == len) return -1;
+        if (hal::fdt::detail::str_eq(s, name)) return i;
+        s += k + 1u, len -= static_cast<uint32_t>(k + 1u);
+    }
+    return -1;
+}
+
+// After the AIC is up: device lines of AIC children decoded with its cells and die stride (the generic decoder reads
+// them as GIC SPIs); the GPU has no line of its own and takes its ASC mailbox's "recv-not-empty" (t8103.dtsi agx_mbox)
+inline void resolve_aic_irqs(const hal::fdt::FdtView& fdt, PlatformInfo& p, const hal::apple::AppleAic& ic) {
+    uint32_t aic = 0, cells = 0;
+    fdt.walk([&](const hal::fdt::Node& n) {
+        if (aic || !n.phandle || !(n.has_compatible("apple,aic") || n.has_compatible("apple,aic2") || n.has_compatible("apple,aic3")))
+            return;
+        aic = n.phandle, cells = n.prop_u32("#interrupt-cells", 0u);
+    });
+    if (!aic) return;
+    fdt.walk([&](const hal::fdt::Node& n) {
+        for (size_t i = 0; i < p.device_count; ++i) {
+            hal::PlatformDevice& d = p.devices[i];
+            if (d.fdt_node != n.offset + 1u) continue;
+            hal::IrqId irq = 0;
+            d.irq = n.interrupt_parent == aic && aic_irq(n, 0, cells, ic, irq) ? irq : 0u;
+            if (d.kind != abi::kPlatformAppleAgx) continue;
+            uint32_t len = 0;
+            const uint8_t* mbox = n.prop("mboxes", &len);
+            d.irq = 0;
+            if (!mbox || len < 4u) continue;
+            const uint32_t phandle = abi::rd_be32(mbox);
+            fdt.walk([&](const hal::fdt::Node& m) {
+                const int32_t idx = m.phandle == phandle ? string_index(m, "interrupt-names", "recv-not-empty") : -1;
+                if (idx >= 0 && m.interrupt_parent == aic && aic_irq(m, static_cast<uint32_t>(idx), cells, ic, irq))
+                    d.irq = irq;
+            });
+        }
+    });
+}
 
 inline void copy_soc_name(char dst[32], const char* src) {
     size_t i = 0;

@@ -1666,6 +1666,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
             g_apple_aic.init_v1(aic_base, true);
         }
         g_use_apple_aic = true;
+        if (have_dtb) apple_silicon::resolve_aic_irqs(fdt, g_apple_plat, g_apple_aic);
     }
     // Configure discovered DARTs in bypass/identity mode for early DMA devices.
     for (size_t i = 0; i < g_apple_plat.dart_count; ++i) {
