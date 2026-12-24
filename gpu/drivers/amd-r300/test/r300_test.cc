@@ -1018,7 +1018,7 @@ void test_sw_derivatives(CardKind kind, PipeFmt zf) {
     check(cr == 0, "%s: software clear: %d %s", g_where.c_str(), cr, cr ? why : "");
     on_reference(*st, &sc, nullptr);
     dev()->pipe_tex_read = g_tex_read, dev()->pipe_tex_write = g_tex_write;
-    check(!z24 || g_tex_copies == 0, "%s: %u copies of the depth layout", g_where.c_str(), g_tex_copies); // Z16: gpu-srv copies
+    check(g_tex_copies == 0, "%s: %u copies of the depth layout", g_where.c_str(), g_tex_copies);
     g_rig.finish();
     check(gpusrv::g_pipe_sw_draws == sw_before + 2, "%s: software draws", g_where.c_str());
     check(!g_emu.mapped(0, kVram), "%s: CPU surfaces closed", g_where.c_str());
