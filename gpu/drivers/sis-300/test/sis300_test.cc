@@ -76,7 +76,9 @@ void open_card(CardKind k) {
     g_rig.caps = {}, d.base.pipe_caps(dev(), g_rig.caps);
     g_rig.units = k == k300 ? 2 : 1;
     g_rig.bias_below = g_rig.bias_above = 32;
-    g_rig.one_env_color = true, g_rig.lod_clamps = false, g_rig.lod_bias = k == k300, g_rig.stipple4 = false, g_rig.mixed_clamps = k == k300;
+    // LOD clamps, the bias of the 6326, mixed clamps and two environment colours are drawn in software; test_env takes
+    // the environments the card has
+    g_rig.stipple4 = false;
     g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | (k == k300 ? 1u << kBlendEnv : 0u);
     if (k == k6326) g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ16Unorm; };
     g_rig.open = [k] { open_card(k); };
@@ -177,6 +179,7 @@ void test_notes(CardKind k) {
             s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClampToEdge, s.tex[1][0].samp.wrap[1] = abi::PipeWrap::kClampToBorder;
         });
     }
+    printf("notes: %u states drawn in software\n", g_note_software);
 }
 
 // 2D hooks at 16 bpp on the 6326: fills, copies in one surface or between two

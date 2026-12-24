@@ -311,12 +311,38 @@ uint32_t sis_pipe_fmt_caps(FbDev* self, PipeFmt f) {
 
 } // namespace
 
+// FbDev::fixed_exact: the notes of the state translation, except closest modes of common paths (docs/gpu-3d-interface.md)
+bool sis_fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"GL_CLAMP with a linear filter", nullptr};
+    SisDev* d = sis(self);
+    return fixed_exact_by_notes(*self, [&] {
+        bool none;
+        if (is6326(d)) {
+            Draw6326 c;
+            build_6326(d, st, c, none);
+        } else {
+            Draw300 c;
+            build_300(d, st, c, none);
+        }
+    }, kKept);
+}
+
+// FbDev::cpu_tex_view: levels in rows one after the other
+bool sis_cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    Layout l;
+    if (!t.driver_layout || !l.init(sis(self)->gen, t.fmt, t.width, t.height, t.levels) || level >= t.levels) return false;
+    v.off = t.mem.vram + l.off[level], v.pitch = l.pitch[level], v.slice = l.off[level + 1] - l.off[level], v.fmt = t.fmt;
+    v.width = fm::max(t.width >> level, 1u), v.height = fm::max(t.height >> level, 1u);
+    return v.off + v.slice <= self->vram_bytes;
+}
+
 void sis_init_pipe(SisDev* d) {
     FbDev& b = d->base;
     b.pipe_caps = sis_pipe_caps, b.pipe_fmt_caps = sis_pipe_fmt_caps;
     b.pipe_tex_size = sis_pipe_tex_size, b.pipe_tex_write = sis_pipe_tex_write, b.pipe_tex_read = sis_pipe_tex_read;
     b.pipe_clear = sis_pipe_clear, b.pipe_blit = sis_pipe_blit;
     b.draw_tris = is6326(d) ? sis6326_draw_tris : sis300_draw_tris;
+    b.fixed_exact = sis_fixed_exact, b.cpu_tex_view = sis_cpu_tex_view;
 }
 
 } // namespace fb::sis300
