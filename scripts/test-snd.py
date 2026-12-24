@@ -137,7 +137,7 @@ def test_dos(name):
         subprocess.run(["nasm", "-f", "bin", "-o", work / "root/dos/SNDTEST.COM", "tests/vrtl/sndtest.asm"], check=True)
         record = work / "out.wav"
         g = users.Guest(users.make_disk(work, {}), users.free_port(), [],
-                        ["-m", "512M", "-audiodev", audio or f"wav,id=a,path={record},out.frequency=48000,out.channels=2,out.format=s16", "-device", "intel-hda", "-device", "hda-duplex,audiodev=a"])
+                        ["-m", "512M", "-audiodev", audio or f"wav,id=a,path={record},out.frequency=48000,out.channels=2,out.format=s16", "-device", "intel-hda", "-device", "hda-duplex,audiodev=a" if audio else "hda-output,audiodev=a"])
         report = []
         try:
             wait_for_card(g)
