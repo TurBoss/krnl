@@ -956,6 +956,7 @@ void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& 
     const uint64_t phys = (io ? g_boot->pci_io_phys : g_boot->pci_mem_phys) + b.addr;
     const hal::PhysAddr pa = static_cast<hal::PhysAddr>(phys & ~(page_sz - 1u));
     const uint64_t sub = phys - pa;
+    if (!io && agp_aperture_closed(t->pid, phys, b.size)) return;
     // Pages of the I/O window are shared: without full port rights they must not reach the ports of others.
     if (io && !full_port_io(t) && !pci_io_window_private(d, b.addr - sub, (sub + b.size + page_sz - 1u) & ~(page_sz - 1u), t->pid)) {
         kwrite("[kern] pci %02x:%02x.%u bar%u: I/O page shared with other ports, not mapped\n", d.bus, d.slot, d.func, n);

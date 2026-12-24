@@ -563,6 +563,77 @@ int dma_driver(uint32_t bdf, int how, uint32_t client, int bound, int ready) {
     return 0;
 }
 
+// The driver side of agp_gart_rules: 0 when each answer is right, else the number of the first wrong one
+int gart_driver(uint32_t bdf, int bound) {
+    static abi::IoRing ring;
+    usr::ring_init(ring);
+    char up;
+    if (read(bound, &up, 1) != 1) return 20;
+    const auto op = [&](uint32_t action, uint32_t shm, size_t len) {
+        abi::AgpGart a{};
+        a.action = action, a.page = 0, a.count = 1, a.shm = shm;
+        abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&a), len, abi::kDevMapAgpGart, 1);
+        q.aux[0] = bdf;
+        return usr::ring_call(ring, q);
+    };
+    const int32_t loose = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, abi::kShmDmaPages, 1));
+    const int32_t pinned = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, 4096u, abi::kShmDmaPages, 1));
+    uint64_t pa = 0;
+    abi::Sqe pin = usr::make_sqe(abi::OpCode::kDmaAlloc, static_cast<uint32_t>(pinned), 0, 4096u, abi::kDmaShmPages, 1);
+    pin.aux[0] = reinterpret_cast<uintptr_t>(&pa);
+    if (loose <= 0 || pinned <= 0 || usr::ring_call(ring, pin) != 0) return 21;
+    const int32_t want[][2] = {
+        {op(abi::kAgpGartEnable, 0, sizeof(abi::AgpGart) - 1u), abi::kErrInval},
+        {op(abi::kAgpGartEnable, 0, sizeof(abi::AgpGart)), abi::kErrNotImpl}, // not a display device with AGP
+        {op(abi::kAgpGartBind, static_cast<uint32_t>(loose), sizeof(abi::AgpGart)), abi::kErrPerm}, // not pinned
+        {op(abi::kAgpGartBind, 0x7fffffffu, sizeof(abi::AgpGart)), abi::kErrPerm},
+        {op(abi::kAgpGartBind, static_cast<uint32_t>(pinned), sizeof(abi::AgpGart)), abi::kErrNoEnt}, // its own, no GART
+        {op(abi::kAgpGartUnbind, 0, sizeof(abi::AgpGart)), abi::kErrNoEnt},
+        {op(abi::kAgpGartDisable, 0, sizeof(abi::AgpGart)), abi::kErrNoEnt},
+    };
+    for (unsigned i = 0; i < sizeof(want) / sizeof(want[0]); ++i)
+        if (want[i][0] != want[i][1]) return printf("[tasktest] agp gart: answer %u is %d\n", i, static_cast<int>(want[i][0])), static_cast<int>(1u + i);
+    return 0;
+}
+
+// Only the driver of a bound AGP display device has the GART; others are refused before any bridge is looked at
+bool agp_gart_rules() {
+    char rows[4096];
+    const int fd = open("/dev/pci", O_RDONLY);
+    size_t len = 0;
+    for (ssize_t n; fd >= 0 && (n = read(fd, rows + len, sizeof(rows) - 1 - len)) > 0;) len += static_cast<size_t>(n);
+    if (fd >= 0) close(fd);
+    rows[len] = 0;
+    const char* const at = strstr(rows, kTestDev);
+    if (!at || at - rows < 7) return printf("[tasktest] agp gart: no test device, skipped\n"), true;
+    const auto hex = [&](int i) { return strtoul((const char[]){at[i], at[i + 1], 0}, nullptr, 16); };
+    const uint32_t bdf = abi::pci_encode_bdf(static_cast<uint8_t>(hex(-7)), static_cast<uint8_t>(hex(-4)), static_cast<uint8_t>(at[-1] - '0'));
+    static abi::IoRing ring;
+    usr::ring_init(ring);
+    abi::AgpGart a{};
+    a.action = abi::kAgpGartEnable;
+    abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&a), sizeof(a), abi::kDevMapAgpGart, 1);
+    q.aux[0] = bdf;
+    const int32_t stranger = usr::ring_call(ring, q);
+    q.aux[0] = abi::pci_encode_bdf(0xfe, 0x1f, 7);
+    const int32_t nobody = usr::ring_call(ring, q);
+    int bound[2];
+    if (pipe(bound) != 0) return false;
+    const pid_t driver = fork();
+    if (driver == 0) close(bound[1]), _exit(gart_driver(bdf, bound[0]));
+    close(bound[0]);
+    char up = 0;
+    int st = -1;
+    const bool runs = driver > 0 && usr::pci_bind(ring, at - 7, "tasktest", static_cast<uint32_t>(driver)) >= 0 && write(bound[1], &up, 1) == 1;
+    close(bound[1]);
+    const bool waited = driver > 0 && waitpid(driver, &st, 0) == driver;
+    usr::pci_unbind(ring, at - 7);
+    const bool ok = stranger == abi::kErrPerm && nobody == abi::kErrNoEnt && runs && waited && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+    printf("[tasktest] agp gart only for the driver of the device %s (stranger=%d nobody=%d driver=0x%x)\n", ok ? "ok" : "FAILED",
+           static_cast<int>(stranger), static_cast<int>(nobody), static_cast<unsigned>(st));
+    return ok;
+}
+
 #if defined(__x86_64__) || defined(__i386__)
 constexpr int kPortAnswered = 42;
 
@@ -951,8 +1022,8 @@ bool replies_in_time() {
 // tasktest [tasks]
 extern "C" int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "super")) {
-        const bool dma = dma_memory_stays(), io = io_ports_follow_binding() && smbus_ports_follow_binding();
-        return replies_in_time() && dma && io ? 0 : 1;
+        const bool dma = dma_memory_stays(), io = io_ports_follow_binding() && smbus_ports_follow_binding(), gart = agp_gart_rules();
+        return replies_in_time() && dma && io && gart ? 0 : 1;
     }
 #if defined(__x86_64__) || defined(__i386__)
     if (argc > 2 && !strcmp(argv[1], "ioprobe")) return probe_port(static_cast<uint16_t>(strtoul(argv[2], nullptr, 0)));

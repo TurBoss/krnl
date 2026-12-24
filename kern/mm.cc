@@ -354,6 +354,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
         return rc == hal::fdt::Lookup::kOk ? platform_map(t, dev, phys, size, sqe) : lookup_rc(rc);
     }
     if (sqe.op_flags == abi::kDevMapPciDmaKeep) return set_dma_keep(*t, sqe);
+    if (sqe.op_flags == abi::kDevMapAgpGart) return agp_gart_op(t, sqe);
     if (sqe.op_flags == abi::kDevMapPciCfgWrite) {
         // Owner-only masked write32 to the device-specific config region (no header/BAR access).
         abi::PciCfgWrite w{};
@@ -729,6 +730,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             const hal::MemRegion& r = g_boot->mem_regions[i];
             if (r.kind == hal::kMemUsable && pa < r.base + r.size && r.base < end) return abi::kErrPerm;
         }
+        if (agp_aperture_closed(t->pid, pa, end - pa)) return abi::kErrPerm;
         hal::VirtAddr va = 0;
         const int32_t rc = dev_map_alloc(t, static_cast<hal::PhysAddr>(pa), end - pa, hal::kMapDevice, &va);
         if (rc != abi::kErrOk) return rc;
@@ -1597,6 +1599,7 @@ void release_pci_bindings(uint32_t pid) {
         if (bound || d.owner_pid == 0) pci_stop_dma(d);
         if (d.dma_pid == pid) d.dma_pid = 0;
         if (!bound) continue;
+        agp_gart_unbound(d);
         pci_io_bars(d, pid, false);
         d.owner_pid = 0;
         d.driver[0] = '\0';

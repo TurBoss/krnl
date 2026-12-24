@@ -99,6 +99,22 @@ inline constexpr uint32_t kDevMapSmbusPm = 26;
 inline constexpr uint32_t kSmbusPmQuery = 0x100;
 inline constexpr uint32_t kSmbusPmImcMailbox = 1u << 0; // the caller may use the IMC mailbox 0x3E/0x3F
 inline constexpr uint32_t kSmbusPmImcActive  = 1u << 1; // a KERNCZ IMC runs and uses the SMBus
+// AGP GART of the host bridge, for the driver of a bound AGP display device (aux[0]=bdf), addr/len=AgpGart. The kernel owns the
+// translation table: one caller at a time binds pages of its pinned shared memory, everything goes on unbind and exit.
+inline constexpr uint32_t kDevMapAgpGart = 28;
+enum : uint32_t { kAgpGartEnable = 1, kAgpGartBind = 2, kAgpGartUnbind = 3, kAgpGartDisable = 4 };
+struct AgpGart {
+    uint32_t action;    // kAgpGart*
+    uint32_t mode;      // enable: AGP command bits allowed, rate 2:0, fast writes 4, side band 9; 0 = the best both support
+    uint64_t aper_pa;   // enable, out: bus address of the aperture
+    uint64_t aper_size; // enable, out: bytes
+    uint32_t command;   // enable, out: AGP command written to the bridge, then to the device
+    uint32_t page;      // bind, unbind: first page of the aperture
+    uint32_t count;     // bind, unbind: pages
+    uint32_t shm;       // bind: shared memory pinned by the caller (kDmaShmPages)
+    uint64_t shm_page;  // bind: its first page
+};
+static_assert(sizeof(AgpGart) == 48);
 
 // Where the INTx pin of a device ends. Bridges without routes for their bus pass the pins of their devices on.
 struct PciIrqRoute {

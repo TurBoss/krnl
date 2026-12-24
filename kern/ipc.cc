@@ -452,6 +452,7 @@ void vm_release(uint32_t vm_id) {
                                                            (static_cast<uint16_t>(d.slot) << 3) | d.func);
             if (dev_bdf != bdf) continue;
             pci_stop_dma(d);
+            agp_gart_unbound(d);
             pci_io_bars(d, d.owner_pid, false);
             d.owner_pid = 0;
             d.dma_pid = 0;

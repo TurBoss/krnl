@@ -548,6 +548,8 @@ KERN_OBJS := \
 	$(KERN_DIR)/pmm.o \
 	$(KERN_DIR)/elf.o \
 	$(KERN_DIR)/pci.o \
+	$(KERN_DIR)/agp.o \
+	$(KERN_DIR)/gart.o \
 	$(KERN_DIR)/bus.o \
 	$(KERN_DIR)/irq.o \
 	$(KERN_DIR)/debug.o \

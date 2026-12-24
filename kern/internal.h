@@ -1489,6 +1489,9 @@ bool stop_other_threads(Task& p, Task& t);
 void free_task_vmas(Task& t, hal::AspaceId aspace);
 hal::VirtAddr default_mmap_base();
 void release_pci_bindings(uint32_t pid);
+int32_t agp_gart_op(Task* t, const abi::Sqe& sqe);
+void agp_gart_unbound(const PciDevice& d);
+bool agp_aperture_closed(uint32_t pid, uint64_t pa, uint64_t bytes);
 #if defined(__x86_64__) || defined(__aarch64__)
 int32_t handle_kexec(Task* t, const abi::Sqe& sqe);
 #endif
