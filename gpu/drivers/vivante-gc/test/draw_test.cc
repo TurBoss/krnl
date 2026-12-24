@@ -73,7 +73,7 @@ void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0,
 }
 
 struct Stats {
-    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0, smooth = 0, lower_left = 0, zout = 0, zclamp = 0, stipple = 0, instanced = 0, inst_id = 0;
+    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0, smooth = 0, lower_left = 0, zout = 0, zclamp = 0, stipple = 0, instanced = 0, inst_id = 0, mrt_drawn = 0, mrt_targets = 0;
     uint32_t tex_kinds[8] = {};
     uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_mirror = 0, level_targets = 0, focused = 0;
 };
@@ -1002,6 +1002,226 @@ void tex_scene(const Chip& chip, std::mt19937& rng, Stats& stats, const TexFocus
     r.errors(chip.name);
 }
 
+// Several render targets (with holes) of random formats, sharing a blend state and mask that some scenes break for
+// one target, or the constant colour across R/B orders, or with an output the FS does not write: those are declined.
+// Each target gets the colour rotated by its index; full and scissored masked clears (quads of one FS per count)
+void mrt_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
+    Rig r(chip);
+    check(attach_draw(r.fb, r.d), "attach draw");
+    auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
+    auto unit = [&]() { return static_cast<float>(rng() % 1024) / 1023.0f; };
+    const uint32_t rts = chip.halti >= 2 ? 8 : chip.halti >= 0 ? 4 : 1;
+    const uint32_t n = 2 + rnd(rts > 1 ? rts - 1 : 3);
+    // Some targets larger than the others: the draw covers the smallest
+    constexpr uint64_t kRefMrt = 0xa0000, kRefMrtStep = 0xc000;
+    const bool sizes = rnd(3) == 0;
+    uint32_t tw[P::kMaxTargets] = {}, th[P::kMaxTargets] = {}, mw = 0, mh = 0;
+    std::vector<uint8_t> ref(kDisplayBytes, 0);
+    P::State st, rs;
+    fb::ColorSurf cs[P::kMaxTargets];
+    F fmt[P::kMaxTargets] = {};
+    bool valid[P::kMaxTargets] = {};
+    uint32_t nvalid = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        valid[i] = rnd(6) != 0 || (i == n - 1 && !nvalid);
+        if (!valid[i]) continue;
+        ++nvalid;
+        fmt[i] = rnd(3) == 0 ? F::kB5G6R5Unorm : rnd(2) ? F::kB8G8R8A8Unorm : F::kR8G8B8A8Unorm;
+        tw[i] = sizes && rnd(2) ? kW + 4 * (1 + rnd(4)) : kW, th[i] = sizes && rnd(2) ? kH + 2 * (1 + rnd(4)) : kH;
+        mw = std::max(mw, tw[i]), mh = std::max(mh, th[i]);
+        cs[i].fmt = fmt[i], cs[i].width = tw[i], cs[i].height = th[i], cs[i].use = abi::kTexUseTarget;
+        check(r.fb.color_layout(&r.fb, cs[i]), "colour layout", cs[i].bytes);
+        uint8_t* cpu = nullptr;
+        cs[i].vram_off = r.take(cs[i].bytes, cpu);
+        P::Surface& s = st.color[i];
+        s.mem = {cs[i].vram_off, cs[i].bytes}, s.fmt = fmt[i], s.width = tw[i], s.height = th[i], s.tiling = cs[i].tiling;
+        s.pitch = cs[i].pitch;
+        P::Surface& t = rs.color[i];
+        t.mem = {kRefMrt + i * kRefMrtStep, uint64_t{tw[i]} * th[i] * cpp_of(fmt[i])}, t.fmt = fmt[i], t.width = tw[i];
+        t.height = th[i], t.pitch = tw[i] * cpp_of(fmt[i]);
+    }
+    st.ncolor = rs.ncolor = n;
+    const bool depth = rnd(2);
+    if (depth) {
+        const uint64_t zb = r.fb.pipe_zs_size(&r.fb, F::kZ24UnormS8Uint, kW, kH, kW * 4);
+        check(zb && kDepth + zb <= kDisplayBytes, "depth layout", zb);
+        st.zs.mem = {kDepth, zb}, st.zs.fmt = F::kZ24UnormS8Uint, st.zs.width = kW, st.zs.height = kH, st.zs.driver_zs = true;
+        rs.zs.mem = {kRefDepth, uint64_t{kW} * kH * 4}, rs.zs.fmt = F::kZ24UnormS8Uint, rs.zs.width = kW, rs.zs.height = kH;
+        rs.zs.pitch = kW * 4;
+        st.ds.depth_test = st.ds.depth_write = true, st.ds.depth_func = abi::PipeCompare::kLess;
+    }
+    st.vp = {0, 0, static_cast<float>(mw), static_cast<float>(mh), 0.0f, 1.0f};
+    P::Blend b;
+    if (rnd(2)) {
+        b.enable = true;
+        b.src_rgb = static_cast<abi::PipeBlendFactor>(rnd(15)), b.dst_rgb = static_cast<abi::PipeBlendFactor>(rnd(15));
+        b.src_a = static_cast<abi::PipeBlendFactor>(rnd(15)), b.dst_a = static_cast<abi::PipeBlendFactor>(rnd(15));
+        b.eq_rgb = static_cast<abi::PipeBlendEq>(rnd(5)), b.eq_a = static_cast<abi::PipeBlendEq>(rnd(5));
+        for (float& k : st.blend_color) k = static_cast<float>(rnd(256)) / 255.0f;
+    }
+    if (rnd(4) == 0) b.color_mask = static_cast<uint8_t>(rnd(16));
+    if (rnd(6) == 0) b.logic = true, b.logic_op = static_cast<abi::PipeLogicOp>(rnd(16));
+    for (P::Blend& x : st.blend) x = b;
+    // One target with another state; R/B mixed masks and constant colours
+    const uint32_t odd = rnd(5) == 0 ? rnd(n) : P::kMaxTargets;
+    if (odd < n) {
+        const uint32_t how = rnd(3);
+        if (how == 2 && b.enable && !b.logic) st.blend[odd].src_rgb = static_cast<abi::PipeBlendFactor>((static_cast<uint32_t>(b.src_rgb) + 1 + rnd(14)) % 15);
+        else if (how) st.blend[odd].enable = !b.enable;
+        else st.blend[odd].color_mask = static_cast<uint8_t>(b.color_mask ^ (1u << rnd(4)));
+    }
+    auto pe_mask = [](uint32_t m, bool swap) { return swap ? (m & 0xau) | (m & 1u) << 2 | (m & 4u) >> 2 : m; };
+    using B = abi::PipeBlendFactor;
+    auto konst = [](B f) { return f == B::kConstColor || f == B::kOneMinusConstColor; };
+    bool apart = false;
+    int32_t first = -1;
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!valid[i]) continue;
+        if (first < 0) {
+            first = static_cast<int32_t>(i);
+            continue;
+        }
+        const P::Blend &a = st.blend[first], &x = st.blend[i];
+        const bool sa = fmt[first] == F::kR8G8B8A8Unorm, sx = fmt[i] == F::kR8G8B8A8Unorm;
+        apart |= a.enable != x.enable || pe_mask(a.color_mask, sa) != pe_mask(x.color_mask, sx);
+        apart |= a.enable && !a.logic && a.src_rgb != x.src_rgb;
+        apart |= a.enable && !a.logic && (konst(a.src_rgb) || konst(a.dst_rgb)) && sa != sx && st.blend_color[0] != st.blend_color[2];
+    }
+    // The FS writes the colour rotated by the output index; some scenes leave one target's output out
+    // (with one target only it keeps its output: that slot would be undefined rather than declined)
+    uint32_t missing = rnd(8) == 0 ? rnd(n) : P::kMaxTargets;
+    if (missing < n && valid[missing] && nvalid == 1) missing = P::kMaxTargets;
+    Shaders sh;
+    S::Module &vs = sh.vs, &fs = sh.fs;
+    vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment;
+    const uint32_t a0 = vs.input(S::Sem::kGeneric, 0), a1 = vs.input(S::Sem::kGeneric, 1);
+    vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kPosition)), S::isrc(a0));
+    vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kGeneric, 0)), S::isrc(a1));
+    // outputs beyond [0, 1] in some scenes, which the PS saturates for unorm targets
+    const uint32_t c = fs.input(S::Sem::kGeneric, 0);
+    const bool wide = rnd(3) == 0;
+    for (uint32_t i = 0; i < n; ++i)
+        if (i != missing)
+            fs.emit(wide ? S::Op::kMad : S::Op::kMov, S::odst(fs.output(S::Sem::kColor, static_cast<uint8_t>(i))),
+                    S::isrc(c, S::swz(i % 4, (i + 1) % 4, (i + 2) % 4, (i + 3) % 4)), S::msrc(fs.imm_f(2.0f, 2.0f, 2.0f, 2.0f)),
+                    S::msrc(fs.imm_f(-0.5f, -0.5f, -0.5f, -0.5f)));
+    const bool lacks = missing < n && valid[missing];
+    sh.dvs = r.fb.pipe_shader_create(&r.fb, vs), sh.dfs = r.fb.pipe_shader_create(&r.fb, fs);
+    ++stats.scenes;
+    // Outputs past the core's targets do not compile, more targets are declined
+    uint32_t outs = 0;
+    for (const S::Io& o : fs.outputs) outs = std::max(outs, o.index + 1u);
+    if (rts < n) {
+        check(rts < outs ? !sh.dfs : sh.dvs && sh.dfs, "outputs beyond the render targets declined");
+        if (sh.dvs && sh.dfs) {
+            st.vs = sh.dvs, st.fs = sh.dfs, st.vs_ir = &vs, st.fs_ir = &fs;
+            P::Draw dr;
+            dr.prim = abi::PipePrim::kTriangles, dr.count = 3;
+            check(!r.fb.pipe_draw_supported(&r.fb, st, dr) && r.fb.pipe_reason, "render targets beyond the core declined");
+        }
+        ++stats.declined;
+        if (sh.dvs) r.fb.pipe_shader_destroy(&r.fb, sh.dvs);
+        if (sh.dfs) r.fb.pipe_shader_destroy(&r.fb, sh.dfs);
+        r.errors(chip.name);
+        return;
+    }
+    check(sh.dvs && sh.dfs, "shaders compile");
+    st.vs = sh.dvs, st.fs = sh.dfs, st.vs_ir = &vs, st.fs_ir = &fs;
+    const uint32_t nv = 3 * (1 + rnd(6));
+    std::vector<Vtx> v(nv);
+    for (Vtx& x : v) {
+        const float wx = static_cast<float>(rnd(mw * 16 + 1)) / 16.0f, wy = static_cast<float>(rnd(mh * 16 + 1)) / 16.0f;
+        x.pos[0] = wx / static_cast<float>(mw) * 2.0f - 1.0f, x.pos[1] = wy / static_cast<float>(mh) * 2.0f - 1.0f;
+        x.pos[2] = unit() * 1.8f - 0.9f, x.pos[3] = 1.0f;
+        for (float& k : x.col) k = static_cast<float>(rnd(257)) / 256.0f;
+    }
+    // Targets of several sizes: a first triangle over the whole viewport reaches past the smallest
+    if (sizes) v[0].pos[0] = v[0].pos[1] = v[1].pos[1] = v[2].pos[0] = -1.0f, v[1].pos[0] = v[2].pos[1] = 1.0f;
+    std::memcpy(r.display.data() + kVb, v.data(), v.size() * sizeof(Vtx));
+    std::memcpy(ref.data() + kVb, v.data(), v.size() * sizeof(Vtx));
+    st.vb[0].mem = {kVb, v.size() * sizeof(Vtx)}, st.vb[0].stride = sizeof(Vtx);
+    st.attrib[0] = {0, 0, F::kR32G32B32A32Float, 0}, st.attrib[1] = {1, 0, F::kR32G32B32A32Float, 16}, st.nattrib = 2;
+    P::Draw dr;
+    dr.prim = abi::PipePrim::kTriangles, dr.count = nv;
+    const P::State base = rs;
+    rs = st;
+    rs.vs = rs.fs = nullptr;
+    for (uint32_t i = 0; i < n; ++i) rs.color[i] = base.color[i];
+    rs.zs = base.zs;
+
+    P::State cst = st, crs = rs;
+    for (uint32_t i = 0; i < n; ++i) cst.blend[i].color_mask = crs.blend[i].color_mask = 0xf;
+    P::Clear cl;
+    cl.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks;
+    for (float& x : cl.color) x = static_cast<float>(rnd(256)) / 255.0f;
+    cl.depth = unit();
+    check(r.fb.pipe_clear(&r.fb, cst, cl), "driver clear");
+    check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), crs, cl), "reference clear");
+    if (rnd(3) == 0) {
+        // a scissored colour clear with the shared mask: a quad over all targets
+        P::State mst = cst, mrs = crs;
+        mst.scissor_en = mrs.scissor_en = true;
+        mst.scissor = {rnd(kW / 2), rnd(kH / 2), 1 + rnd(kW / 2), 1 + rnd(kH / 2)}, mrs.scissor = mst.scissor;
+        for (uint32_t i = 0; i < n; ++i) mst.blend[i].color_mask = mrs.blend[i].color_mask = 0xf;
+        P::Clear mc;
+        mc.mask = abi::kPipeClearColor;
+        for (float& x : mc.color) x = static_cast<float>(rnd(256)) / 255.0f;
+        const uint64_t draws = r.g.draws;
+        check(r.fb.pipe_clear(&r.fb, mst, mc), "scissored clear of all targets");
+        if (r.fb.pipe_reason) std::printf("  %s: %s\n", chip.name, r.fb.pipe_reason);
+        r.fb.hw_wait_idle(&r.fb);
+        check(r.g.draws == draws + 1, "scissored clear drawn as a quad");
+        check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), mrs, mc), "reference scissored clear");
+    }
+    r.fb.pipe_reason = nullptr;
+    if (apart || lacks) {
+        check(!r.fb.pipe_draw_supported(&r.fb, st, dr) && r.fb.pipe_reason, "render targets the PE cannot share declined");
+        ++stats.declined;
+    } else if (!r.fb.pipe_draw_supported(&r.fb, st, dr)) {
+        check(false, "render targets draw declined");
+        std::printf("  %s: %s\n", chip.name, r.fb.pipe_reason ? r.fb.pipe_reason : "?");
+    } else {
+        check(r.fb.pipe_draw(&r.fb, st, dr), "render targets draw");
+        check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), rs, dr), "reference render targets draw");
+        r.fb.hw_wait_idle(&r.fb);
+        ++stats.mrt_drawn, stats.mrt_targets += nvalid;
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        if (!valid[i]) continue;
+        const uint32_t cc = cpp_of(fmt[i]), np = tw[i] * th[i];
+        std::vector<uint8_t> got(size_t{np} * cc);
+        check(r.fb.color_read(&r.fb, cs[i], {0, 0, tw[i], th[i]}, got.data(), tw[i] * cc), "colour read");
+        const uint8_t* e = ref.data() + rs.color[i].mem.vram;
+        uint32_t bad = 0, at = ~0u;
+        for (uint32_t p = 0; p < np; ++p) {
+            bool ok = true;
+            if (cc == 4) {
+                for (uint32_t ch = 0; ch < 4; ++ch) ok &= std::abs(int{got[p * 4 + ch]} - int{e[p * 4 + ch]}) <= 2;
+            } else {
+                uint16_t x, y;
+                std::memcpy(&x, &got[p * 2], 2), std::memcpy(&y, &e[p * 2], 2);
+                ok = std::abs((x >> 11) - (y >> 11)) <= 1 && std::abs((x >> 5 & 63) - (y >> 5 & 63)) <= 1 && std::abs((x & 31) - (y & 31)) <= 1;
+            }
+            if (!ok && at == ~0u) at = p;
+            bad += !ok;
+        }
+        stats.pixels += np, stats.edge += bad;
+        check(bad <= np / 256, "render target matches the reference", bad, i);
+        if (bad > np / 256)
+            std::printf("  %s render target %u of %u fmt %u: %u pixels differ, first (%u, %u) 0x%08x want 0x%08x, blend %u mask 0x%x logic %u depth %u\n",
+                        chip.name, i, n, static_cast<uint32_t>(fmt[i]), bad, at % tw[i], at / tw[i],
+                        got[at * cc] | got[at * cc + 1] << 8 | (cc == 4 ? got[at * cc + 2] << 16 | uint32_t{got[at * cc + 3]} << 24 : 0u),
+                        e[at * cc] | e[at * cc + 1] << 8 | (cc == 4 ? e[at * cc + 2] << 16 | uint32_t{e[at * cc + 3]} << 24 : 0u),
+                        b.enable, b.color_mask, b.logic, depth);
+        for (uint32_t k = 0; k < n && bad > np / 256; ++k)
+            std::printf("    target %u valid %u fmt %u mask 0x%x enable %u missing %u factors %u %u %u %u eq %u %u k %g %g %g %g\n", k, valid[k], static_cast<uint32_t>(fmt[k]), st.blend[k].color_mask, st.blend[k].enable, missing,
+                        static_cast<uint32_t>(st.blend[k].src_rgb), static_cast<uint32_t>(st.blend[k].dst_rgb), static_cast<uint32_t>(st.blend[k].src_a), static_cast<uint32_t>(st.blend[k].dst_a),
+                        static_cast<uint32_t>(st.blend[k].eq_rgb), static_cast<uint32_t>(st.blend[k].eq_a), st.blend_color[0], st.blend_color[1], st.blend_color[2], st.blend_color[3]);
+    }
+    r.fb.pipe_shader_destroy(&r.fb, sh.dvs), r.fb.pipe_shader_destroy(&r.fb, sh.dfs);
+    r.errors(chip.name);
+}
+
 // Draws without vertex buffers: a vertex shader of the vertex id only places vertices on a 4 × 4 grid and colours
 // them by the id (HALTI2, where the cores have integers; earlier cores decline it), and one without any input
 void vid_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
@@ -1128,7 +1348,7 @@ int main(int argc, char** argv) {
     std::mt19937 rng(argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 11);
     Stats st;
     for (uint32_t i = 0; i < n; ++i)
-        for (const Chip& c : chips) scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st);
+        for (const Chip& c : chips) scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st), mrt_scene(c, rng, st);
     using T = abi::PipeTexTarget;
     for (uint32_t i = 0; i < std::max(n / 10, 1u); ++i)
         for (const Chip& c : chips) {
@@ -1137,7 +1357,7 @@ int main(int argc, char** argv) {
                     if (c.halti >= 2) tex_scene(c, rng, st, {static_cast<int>(tgt), static_cast<int>(op), true, false});
             tex_scene(c, rng, st, {static_cast<int>(T::kRect), static_cast<int>(S::Op::kTxd), false, true});
         }
-    std::printf("vivante-gc draws: %u scenes (%u textured (%u directed), %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u depth clamped, %u writing the depth, %u stippled, %u instanced (%u by the instance id), %u into texture levels, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
-                st.scenes, st.textured, st.focused, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.zclamp, st.zout, st.stipple, st.instanced, st.inst_id, st.level_targets, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
+    std::printf("vivante-gc draws: %u scenes (%u textured (%u directed), %u of them drawn, %u without vertex buffers drawn on %u pixels, %u with several render targets drawn (%u targets), %u depth clipped, %u depth clamped, %u writing the depth, %u stippled, %u instanced (%u by the instance id), %u into texture levels, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
+                st.scenes, st.textured, st.focused, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.mrt_drawn, st.mrt_targets, st.clipped, st.zclamp, st.zout, st.stipple, st.instanced, st.inst_id, st.level_targets, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

@@ -18,6 +18,7 @@ struct ShaderLimits {
     bool sign_floor_ceil = false, sqrt_trig = false, fast_transcendentals = false;
     bool one_const_limit = true;
     uint32_t fs_units = 8, vs_units = 4, vs_sampler_base = 8; // sampler units, TEX_ID of vertex unit 0
+    uint32_t rts = 1; // render targets: 8 from HALTI2, 4 from HALTI0 (Mesa etnaviv_screen.c:754-762)
     bool ints() const { return halti >= 2; }       // integer types and opcodes, booleans 0 / ~0
     bool immediates() const { return halti >= 2; } // inline immediates in register group 7
 };
@@ -64,7 +65,7 @@ struct Shader {
 // the PE stores A8R8G8B8, targets in R/B order get the colour swapped
 struct CgOptions {
     bool clip_halfz = false; // vertex shader: GL depth range to the PA's
-    bool swap_rb = false;    // fragment shader: colour .zyxw
+    uint8_t swap_rb = 0;     // fragment shader: colour outputs (bit per index) .zyxw
     uint32_t uniform_inputs = 0; // vertex shader: inputs (bit per Module input) read from uniforms, not fetched
     bool front_ccw = false;  // fragment shader: front faces are counter-clockwise
     bool two_side = false;   // fragment shader: colour inputs take varyings of the back colours on back faces

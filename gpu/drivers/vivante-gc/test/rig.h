@@ -151,7 +151,7 @@ struct Rig {
         g.core.pipe_addr = c.pipes > 1;
         g.core.npot = c.npot, g.core.dxt = c.dxt, g.core.tex_halign = c.tex_halign, g.core.super_tex = c.super_tex;
         g.core.wide_line = c.wide_line && !c.wideline_emu, g.core.line_loop = c.line_loop;
-        g.core.seamless = c.seamless;
+        g.core.seamless = c.seamless, g.core.rts = c.halti >= 2 ? 8 : c.halti >= 0 ? 4 : 1;
         g.core.ps_units = c.halti >= 1 ? 16 : 8, g.core.vs_units = c.halti >= 1 ? 16 : 4;
         g.core.vs_unit_base = c.halti >= 1 ? 16 : 8;
         g.core.sh.halti = c.halti, g.core.sh.sign_floor_ceil = g.core.sh.sqrt_trig = true;

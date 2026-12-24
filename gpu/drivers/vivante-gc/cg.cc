@@ -26,6 +26,7 @@ ShaderLimits shader_limits(const Ident& id) {
     l.one_const_limit = !id.has(Feat::kNoOneConstLimit);
     const TexUnits u = tex_units(id);
     l.fs_units = u.fs, l.vs_units = u.vs, l.vs_sampler_base = u.vs_base;
+    l.rts = l.halti >= 2 ? 8 : l.halti >= 0 ? 4 : 1;
     return l;
 }
 
@@ -189,7 +190,7 @@ bool Cg::layout() {
     _out_base = regs;
     for (uint32_t o = 0; o < _m.outputs.size(); ++o) {
         const sh::Io& io = _m.outputs[o];
-        if (fs && !(io.sem == sh::Sem::kColor && io.index == 0) && io.sem != sh::Sem::kDepth) return fail("fragment output");
+        if (fs && !(io.sem == sh::Sem::kColor && io.index < _l.rts) && io.sem != sh::Sem::kDepth) return fail("fragment output");
         if (!fs && io.sem != sh::Sem::kPosition && io.sem != sh::Sem::kGeneric && io.sem != sh::Sem::kColor &&
             io.sem != sh::Sem::kBackColor && io.sem != sh::Sem::kTexCoord && io.sem != sh::Sem::kFog &&
             io.sem != sh::Sem::kPointSize)
@@ -1043,7 +1044,7 @@ void Cg::epilogue() {
             const Dst x{true, static_cast<uint8_t>(_out_base + o), 1, 0};
             emit(alu(Opc::kAdd, Type::kF32, x, out, {}, konst(__builtin_bit_cast(uint32_t, _o.psize_add))));
         }
-        if (_o.swap_rb && _m.stage == sh::Stage::kFragment && io.sem == sh::Sem::kColor) {
+        if (_m.stage == sh::Stage::kFragment && io.sem == sh::Sem::kColor && io.index < 8 && (_o.swap_rb >> io.index & 1u)) {
             const Dst all{true, static_cast<uint8_t>(_out_base + o), 0xf, 0};
             emit(alu(Opc::kMov, Type::kF32, all, Src{}, Src{}, with_swz(out, isa::swiz(2, 1, 0, 3))));
         }

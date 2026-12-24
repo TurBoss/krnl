@@ -62,9 +62,9 @@ std::vector<Core> cores() {
     ShaderLimits l;
     l.halti = -1, l.temps = 64, l.uniforms = 168, l.instructions = 4096, l.varyings = 8;
     v.push_back({"pre-HALTI without sign/floor/ceil and sqrt/trig", l});
-    l.halti = 0, l.sign_floor_ceil = l.sqrt_trig = true;
+    l.halti = 0, l.sign_floor_ceil = l.sqrt_trig = true, l.rts = 4;
     v.push_back({"HALTI0 (GC2000)", l});
-    l.halti = 2, l.uniforms = 256;
+    l.halti = 2, l.uniforms = 256, l.rts = 8;
     v.push_back({"HALTI2", l});
     l.halti = 5, l.fast_transcendentals = true, l.one_const_limit = false, l.uniforms = 320, l.varyings = 16;
     v.push_back({"HALTI5 (GC7000)", l});
@@ -355,7 +355,7 @@ struct Gen {
         for (uint32_t i = 0; i < ins; ++i)
             in_idx.push_back(m.input(fs ? sh::Sem::kTexCoord : sh::Sem::kGeneric, static_cast<uint8_t>(i)));
         if (fs) {
-            out_idx.push_back(m.output(sh::Sem::kColor, 0));
+            for (uint32_t i = 0, n = 1 + rnd(lim.rts); i < n; ++i) out_idx.push_back(m.output(sh::Sem::kColor, static_cast<uint8_t>(i)));
             if (chance(20)) out_idx.push_back(m.output(sh::Sem::kDepth, 0, 1));
         } else {
             out_idx.push_back(m.output(sh::Sem::kPosition));
@@ -506,8 +506,11 @@ void random_modules(const Core& core, uint32_t count, uint32_t seed, Stats& st) 
         Gen g(rng, core.lim, n & 1);
         if (!g.build(8 + g.rnd(40))) continue;
         ++st.modules;
+        // Colour outputs of R/B ordered targets come out .zyxw
+        fb::viv::CgOptions opt;
+        if (g.fs) opt.swap_rb = static_cast<uint8_t>(g.rnd(256));
         Shader s;
-        const char* why = fb::viv::cg_compile(core.lim, g.m, s);
+        const char* why = fb::viv::cg_compile(core.lim, g.m, s, opt);
         if (why) {
             ++st.declined;
             if (g_verbose) {
@@ -523,6 +526,11 @@ void random_modules(const Core& core, uint32_t count, uint32_t seed, Stats& st) 
         for (uint32_t i = 0; i < cbuf.size(); ++i) cbuf[i] = f2u(static_cast<float>(static_cast<int>(rng() % 33) - 16) * 0.125f);
         Result want, got;
         interp_run(g.m, cbuf, want);
+        for (uint32_t o = 0; o < g.m.outputs.size(); ++o)
+            if (g.m.outputs[o].sem == sh::Sem::kColor && (opt.swap_rb >> g.m.outputs[o].index & 1u)) {
+                for (uint32_t l = 0; l < 4; ++l) std::swap(want.out[(o * 4) * 4 + l], want.out[(o * 4 + 2) * 4 + l]);
+                std::swap(g.out_ty[o * 4], g.out_ty[o * 4 + 2]);
+            }
         std::string err, first;
         const bool ran = sim_run(core.lim, g.m, s, s.code.data(), cbuf, got, &err);
         const uint32_t diff = ran ? differences(g, want, got, &first) : 1;

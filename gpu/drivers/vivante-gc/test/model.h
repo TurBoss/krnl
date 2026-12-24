@@ -30,6 +30,7 @@ struct Core3d {
     bool npot = true, dxt = false, tex_halign = false, super_tex = false; // NON_POWER_OF_TWO, DXT, TEXTURE_HALIGN, SUPERTILED_TEXTURE
     bool wide_line = false, line_loop = false; // WIDE_LINE without WIDELINE_TRIANGLE_EMU, LINE_LOOP
     bool seamless = false;         // SEAMLESS_CUBE_MAP
+    uint32_t rts = 1;              // render targets: 4 (PE_RT_*_4 states) or 8 (PE_RT_*_8 states)
 };
 namespace m3 {
 // Registers of a TE unit (M state_3d.xml TE_SAMPLER / NTE_SAMPLER)
@@ -328,7 +329,7 @@ struct Gpu {
     void masked_load(uint32_t reg, uint32_t v);
     bool fetch(uint32_t vertex, float in[16][4]);
     void shader_code(bool ps, std::vector<uint32_t>& code, std::vector<uint32_t>& uni, uint32_t& temps);
-    Layout pe_layout(bool depth, uint32_t cpp) const;
+    Layout pe_layout(bool depth, uint32_t cpp, uint32_t rt = 0) const;
     void pe_ts_touch(bool depth, uint64_t addr, bool write);
     void draw(uint64_t pc, bool indexed);
     bool te_regs(uint32_t unit, m3::TeRegs& r) const;
@@ -348,7 +349,7 @@ struct Gpu {
     float pt_x = 0, pt_y = 0, pt_size = 0; // the point being drawn, for POINTCOORD varying components
     Kind kind = Kind::kTri;
     void quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const float* iw, const m3::Vert& prov, bool cw);
-    void pe(const Frag& f, const float* col, bool cw, bool sat);
+    void pe(const Frag& f, const float (*col)[4], uint32_t nrt, const bool* sat, bool cw);
     std::vector<uint32_t> ps_code, ps_uni;
     uint32_t ps_temps = 0, ps_cache_draw = ~0u;
 

@@ -170,9 +170,19 @@ same plan. A draw:
   kPipeRsFrontCcw), blending with separate alpha always, the 8-bit constant colour, logic op (which disables blending),
   component mask, OVERWRITE when the colour is written whole, the targets' tile status while they hold cleared tiles,
   and a dummy colour target for depth-only draws.
+- render targets: 8 from HALTI2, 4 from HALTI0, else 1 (Mesa etnaviv_screen.c:754-762). The valid colour targets take
+  slots in order (holes are skipped, Mesa's ps_output_remap), each with the FS output of its index: PS_OUTPUT_REG and
+  PS_OUTPUT_REG2 (8-target cores) hold their registers, PS_CONTROL RT_COUNT and SATURATE_RTn, PS_CONTROL_EXT NORMAL
+  output modes. Slot 0 is the PE_COLOR state; the others are PE_RT_ADDR PIPE(slot - 1, 0/1) at 0x1500 / 0x14800 and
+  PE_RT_CONFIG (stride, format, SUPER_TILED) at 0x1580 / 0x14900 (Mesa etnaviv_state.c:367-371, etnaviv_emit.c:626-645),
+  without tile status: their cleared tiles are resolved before the draw. Before HALTI5 the targets share blending,
+  the component mask, logic op and the 8-bit constant colour (the per-target PE_HALTI5_RT_* states are HALTI5's): draws
+  whose targets differ there (masks compared as stored, R and B exchanged for R/B ordered targets), or that blend with
+  a constant colour whose red and blue differ over targets of both orders, or whose FS leaves out an output a target
+  needs while writing others, are declined. Clear quads use an FS writing outputs 0 to n - 1.
 
 Declined with a reason (no software path): BLT engine and instruction cache cores, other stages, quads and
-polygons, polygon modes, queries, stream output and stores, multisampling, several viewports or render targets,
+polygons, polygon modes, queries, stream output and stores, multisampling, several viewports,
 rasterizer discard, polygon offset clamp, clip distances, depth bounds,
 dual source blending, separate stencil targets, FragCoord from the bottom, 32-bit indices without the feature, primitive
 restart before HALTI0, linear or foreign targets, shaders the compiler declines, and memory the GPU cannot reach.
@@ -212,6 +222,8 @@ Textures: TEX becomes TEXLD; TXB and TXL become TEXLDB and TEXLDL with the bias 
 samplers: the reference, divided by q for TXP and clamped to [0, 1], goes to src2 where the TE compares, TEXLDL then
 becomes TEXLDLPCF with the LOD in src1 as well as in .w (its form has src1, Mesa etnaviv.xml); else the shader compares
 it with SET against the texel's x and applies the swizzle, as Mesa's nir_lower_tex_shadow.
+Fragment shaders write colour outputs 0 to `ShaderLimits::rts` - 1; `CgOptions::swap_rb` swaps R and B of each output
+whose bit is set (R/B ordered targets).
 Vertex shaders have no derivatives: TEX becomes TEXLDL with LOD 0, TEX_ID is the unit plus the vertex base.
 TXD becomes TEXLDD with the positions one pixel over (coordinates plus the derivatives) in src1 and src2, as Mesa's
 legalize_txd_derivatives, and TEXLDGPCF with the reference in .w for TE comparisons. TXS and TXF need integers
@@ -230,7 +242,8 @@ etnaviv_nir.c); the prologue compares it into a boolean of the variant's winding
 CgOptions::two_side it selects each colour input between its varying and that of the back colour.
 
 Not yet compiled (declined with a reason): relative addressing, integer division, system values other than
-vertex id, instance id, FragCoord, front face and point coordinate, more than one render target, doubles, memory, the other stages.
+vertex id, instance id, FragCoord, front face and point coordinate, colour outputs past the core's render targets,
+doubles, memory, the other stages.
 
 ## Host tests
 
@@ -243,7 +256,8 @@ register numbers and layout formulas and does not use the driver's encoders. It 
 - tile status reads;
 - identification cases.
 
-`gpu/drivers/vivante-gc/test/run_cg.sh [-v] [modules]` compiles random IR modules for four core generations. Each one
+`gpu/drivers/vivante-gc/test/run_cg.sh [-v] [modules]` compiles random IR modules for four core generations
+(fragment shaders with up to as many colour outputs as the core has targets, some of them R/B swapped). Each one
 runs on the instruction simulator `test/gc_sim.h` and on the IR interpreter, and the results are compared. The
 simulator is written from etnaviv.xml without the driver's encoder. A mutation check flips one bit of the compiled
 code and expects the comparison or the simulator's strict decoding to notice. It flips only bits the hardware reads in
@@ -293,6 +307,10 @@ coverage matches exactly; the tolerances are 2 (8-bit) or 1 (5/6-bit) for colour
 A few pixels per scene may differ where overlapping triangles share an edge (depth ties); scenes beyond the depth
 range differ more, as clipped vertices snap to 1/16 pixel in the model and 1/256 in the reference. Triangles drawn
 twice in another vertex rotation are avoided: the reference's depth planes are not invariant to the rotation.
+Render target scenes draw triangles into 2 to 8 targets (up to 4 before HALTI2; cores of one target decline them) of
+random formats with holes, a shared blend state and mask, an optional depth buffer, full and scissored clears (the
+quad of one FS per count); some give one target another blend state or mask, blend with a constant colour over R/B
+and B/R ordered targets, or leave an output out, which the driver has to decline. Every target is compared.
 Cores: GC2000, GC880, GC3000 (HALTI1, 16 streams), GC600 and a HALTI2 configuration of the model (integers,
 the 0x14600 streams; no claim about a part).
 
@@ -321,6 +339,9 @@ PA and PE states) keep their old value. A draw goes through:
   and PA_SHADER_ATTRIBUTES has no BYPASS_FLAT.
 - PS on `gc_sim.h` per 2×2 quad: t0 = (x + ½, y + ½, z, 1/w), varyings from t1; colour from PS_OUTPUT_REG,
   clamped with PS_CONTROL SATURATE_RT0; killed lanes are dropped.
+- PS outputs of PS_CONTROL RT_COUNT + 1 targets (at most the core's 4 or 8) from PS_OUTPUT_REG / PS_OUTPUT_REG2 with
+  their SATURATE_RTn bits; PS_CONTROL_EXT output modes other than NORMAL are errors. Targets past the first are
+  addressed by PE_RT_ADDR_4/8 and laid out by PE_RT_CONFIG_4/8 and share the first one's mask, blending and logic op.
 - PE: D16 or D24S8 (stencil in bits 7:0), depth = z × PE_DEPTH_NORMALIZE rounded (z interpolated in double, so
   the vertex rotation does not change it), stencil one- or two-sided (back
   states for CCW triangles), blending with separate alpha and the constant colour, logic op, component mask, colour
@@ -375,8 +396,10 @@ the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer f
     LOD_CONFIG added for TEXLDL too; sRGB decoded before filtering; DXT1 with punch-through alpha; every TEXLD needs
     a texture cache flush ahead of the draw.
 - Draws:
-  - VS_LOAD_BALANCING is not written, nor the single-buffer bits of PE_LOGIC_OP (GC3000), nor any PE state of a
-    second render target;
+  - VS_LOAD_BALANCING is not written, nor the single-buffer bits of PE_LOGIC_OP (GC3000);
+  - render targets past the first sharing the first one's component mask, blending, logic op and constant colour
+    before HALTI5, and writing their pixels without tile status (TS_RT_* not used); PS_CONTROL_EXT written as 0 on
+    HALTI0 and later, PS_OUTPUT_REG2 only on 8-target cores;
   - STENCIL_CONFIG_EXT2 (back masks) is written on cores before HALTI as well;
   - the cache flush and RA→PE stall ahead of every draw (may be more than needed);
   - draws without any fetched vertex input fetch one float of a dummy buffer with stride 0 into t0, as Mesa does;

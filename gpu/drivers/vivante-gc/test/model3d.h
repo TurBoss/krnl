@@ -237,13 +237,19 @@ inline void Gpu::shader_code(bool ps, std::vector<uint32_t>& code, std::vector<u
     }
 }
 
-// PE surface addresses: one per pipe half of split layouts (two pixel pipes without SINGLE_BUFFER)
-inline Layout Gpu::pe_layout(bool depth, uint32_t cpp) const {
+// PE surface addresses: one per pipe half of split layouts (two pixel pipes without SINGLE_BUFFER). Colour targets
+// past the first: PE_RT_ADDR_4/8 PIPE(rt - 1, pipe) and RT_CONFIG (stride, SUPER_TILED) of PE_RT_CONFIG_4/8
+inline Layout Gpu::pe_layout(bool depth, uint32_t cpp, uint32_t rt) const {
     Layout l;
     l.tiled = true, l.cpp = cpp;
+    l.multi = pixel_pipes > 1 && !single_buffer;
+    if (rt) {
+        const uint32_t cfg = st((core.rts == 8 ? 0x14900 : 0x1580) + 4 * (rt - 1)), a = (core.rts == 8 ? 0x14800 : 0x1500) + 0x20 * (rt - 1);
+        l.super = cfg & 0x10000000u, l.stride = cfg & 0xffffu, l.base0 = st(a), l.base1 = st(a + 4);
+        return l;
+    }
     l.super = depth ? st(0x1400) & 0x04000000u : st(0x142c) & 0x00100000u;
     l.stride = st(depth ? 0x1414 : 0x1434);
-    l.multi = pixel_pipes > 1 && !single_buffer;
     if (core.pipe_addr) l.base0 = st(depth ? 0x1480 : 0x1460), l.base1 = st(depth ? 0x1484 : 0x1464);
     else l.base0 = l.base1 = st(depth ? 0x1410 : 0x1430);
     return l;
@@ -651,25 +657,38 @@ inline void Gpu::quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const f
         for (auto& e : ps.errors) error("PS: " + e);
         return;
     }
-    const uint32_t out = st(0x1004) & 0x7fu;
-    const bool sat = st(0x1010) & 2u;
+    // Render targets of PS_CONTROL RT_COUNT: output registers and SATURATE_RTn of PS_OUTPUT_REG and PS_CONTROL, past
+    // the fourth of PS_OUTPUT_REG2; PS_CONTROL_EXT output modes other than NORMAL (integer and 32-bit) are not modelled
+    const uint32_t pctl = st(0x1010), nrt = (pctl >> 8 & 7u) + 1;
+    if (nrt > core.rts) return error("PS_CONTROL RT_COUNT beyond the render targets of the core");
+    if (core.halti >= 0 && st(0x1030) != 0) return error("PS_CONTROL_EXT output mode is not modelled");
+    if (core.rts < 8 && st(0x102c) != 0) return error("PS_OUTPUT_REG2 on a core without 8 render targets");
+    uint32_t out[8];
+    bool sat[8];
+    for (uint32_t i = 0; i < nrt; ++i) {
+        const uint32_t w = i < 4 ? st(0x1004) >> (8 * i) : st(0x102c) >> (8 * (i - 4));
+        out[i] = w & 0x7fu, sat[i] = i < 4 ? pctl >> (1 + i) & 1u : w >> 7 & 1u;
+    }
     for (uint32_t l = 0; l < 4; ++l) {
         if (!(cover >> l & 1u) || (ps.killed >> l & 1u)) continue;
-        float col[4];
-        for (uint32_t c = 0; c < 4; ++c) {
-            col[c] = m3::f32(ps.reg(out, c, l));
-            if (sat) col[c] = std::isnan(col[c]) ? 0.0f : std::clamp(col[c], 0.0f, 1.0f);
-        }
+        float col[8][4];
+        for (uint32_t i = 0; i < nrt; ++i)
+            for (uint32_t c = 0; c < 4; ++c) {
+                col[i][c] = m3::f32(ps.reg(out[i], c, l));
+                if (sat[i]) col[i][c] = std::isnan(col[i][c]) ? 0.0f : std::clamp(col[i][c], 0.0f, 1.0f);
+            }
         // The PE takes the depth from t0.z after the shader (Mesa etnaviv_compiler_nir_ra.c REG_FRAG_DEPTH)
         Frag g = f[l];
         if (ps.reg(0, 2, l) != m3::u32(f[l].z)) g.zd = m3::f32(ps.reg(0, 2, l));
-        pe(g, col, cw, sat);
+        pe(g, col, nrt, sat, cw);
         ++fragments;
     }
 }
 
-// Depth and stencil tests, blending and the colour write of one fragment
-inline void Gpu::pe(const Frag& f, const float* col, bool cw, bool sat) {
+// Depth and stencil tests, blending and the colour writes of one fragment. Targets past the first take their format
+// and layout from RT_CONFIG and share the component mask, blending, logic op and dithering of the first (UNVERIFIED;
+// per-target states come with HALTI5), without tile status
+inline void Gpu::pe(const Frag& f, const float (*cols)[4], uint32_t nrt, const bool* sats, bool cw) {
     const uint32_t dcfg = st(0x1400);
     const bool zs = (dcfg & 3u) != 0 && !(dcfg & 0x01000000u);
     if ((dcfg & 3u) == 2) return error("W depth is not modelled");
@@ -715,52 +734,58 @@ inline void Gpu::pe(const Frag& f, const float* col, bool cw, bool sat) {
         if (!spass || !dpass) return;
     }
     const uint32_t cfmt = st(0x142c);
-    m3::PeFmt pf;
-    const uint32_t fmt = cfmt & 0x10u ? cfmt >> 24 & 0x7fu : cfmt & 0xfu;
-    if (!m3::pe_format(fmt, pf)) return error("PE colour format " + std::to_string(fmt) + " is not modelled");
     if (st(0x14a8) != ~0u || st(0x14ac) != ~0u) return error("PE dithering is not modelled");
     const uint32_t comps = cfmt >> 8 & 0xfu;
-    const Layout l = pe_layout(false, pf.cpp);
-    const uint64_t at = l.addr(static_cast<uint32_t>(f.x), static_cast<uint32_t>(f.y));
-    const uint32_t acfg = st(0x1428), lop = st(0x14a4) & 0xfu;
-    const bool overwrite = cfmt & 0x10000u, blend = acfg & 1u;
-    if (overwrite && (blend || lop != 12 || comps != 0xfu))
-        return error("PE OVERWRITE with blending, a logic op or a partial mask");
-    for (uint32_t c = 0; c < 4; ++c)
-        if (!sat && (col[c] < 0.0f || col[c] > 1.0f || std::isnan(col[c])))
-            return error("unsaturated PS output outside [0, 1]");
-    pe_ts_touch(false, at, true);
-    uint8_t raw[4] = {};
-    vrd(at, raw, pf.cpp);
-    const uint32_t old = raw[0] | raw[1] << 8 | raw[2] << 16 | static_cast<uint32_t>(raw[3]) << 24;
-    float dst[4];
-    for (uint32_t c = 0; c < 4; ++c) {
-        const uint32_t n = pf.bits[c], mx = (1u << n) - 1u;
-        dst[c] = n ? static_cast<float>(old >> m3::pe_shift(pf, c) & mx) / static_cast<float>(mx) : 1.0f;
-    }
-    float res[4] = {col[0], col[1], col[2], col[3]};
-    if (blend) {
-        const uint32_t k = st(0x1424);
-        const float kc[4] = {(k >> 16 & 0xffu) / 255.0f, (k >> 8 & 0xffu) / 255.0f, (k & 0xffu) / 255.0f, (k >> 24) / 255.0f};
-        const bool sep = acfg & 0x10000u;
+    for (uint32_t rt = 0; rt < nrt; ++rt) {
+        const float* col = cols[rt];
+        const bool sat = sats[rt];
+        m3::PeFmt pf;
+        const uint32_t cfg = rt ? st((core.rts == 8 ? 0x14900 : 0x1580) + 4 * (rt - 1)) : 0;
+        if (cfg & 0x44000000u) return error("RT_CONFIG SRGB or SUPER_TILED_NEW is not modelled");
+        const uint32_t fmt = rt ? cfg >> 20 & 0x3fu : cfmt & 0x10u ? cfmt >> 24 & 0x7fu : cfmt & 0xfu;
+        if (!m3::pe_format(fmt, pf)) return error("PE colour format " + std::to_string(fmt) + " is not modelled");
+        const Layout l = pe_layout(false, pf.cpp, rt);
+        const uint64_t at = l.addr(static_cast<uint32_t>(f.x), static_cast<uint32_t>(f.y));
+        const uint32_t acfg = st(0x1428), lop = st(0x14a4) & 0xfu;
+        const bool overwrite = cfmt & 0x10000u, blend = acfg & 1u;
+        if (overwrite && (blend || lop != 12 || comps != 0xfu))
+            return error("PE OVERWRITE with blending, a logic op or a partial mask");
+        for (uint32_t c = 0; c < 4; ++c)
+            if (!sat && (col[c] < 0.0f || col[c] > 1.0f || std::isnan(col[c])))
+                return error("unsaturated PS output outside [0, 1]");
+        if (!rt) pe_ts_touch(false, at, true);
+        uint8_t raw[4] = {};
+        vrd(at, raw, pf.cpp);
+        const uint32_t old = raw[0] | raw[1] << 8 | raw[2] << 16 | static_cast<uint32_t>(raw[3]) << 24;
+        float dst[4];
         for (uint32_t c = 0; c < 4; ++c) {
-            const bool a = c == 3 && sep;
-            const uint32_t sf = a ? acfg >> 20 & 15u : acfg >> 4 & 15u, df = a ? acfg >> 24 & 15u : acfg >> 8 & 15u;
-            const uint32_t eq = a ? acfg >> 28 & 7u : acfg >> 12 & 7u;
-            res[c] = std::clamp(m3::blend_eq(eq, col[c], dst[c], m3::blend_factor(sf, col, dst, kc, c),
-                                             m3::blend_factor(df, col, dst, kc, c)), 0.0f, 1.0f);
+            const uint32_t n = pf.bits[c], mx = (1u << n) - 1u;
+            dst[c] = n ? static_cast<float>(old >> m3::pe_shift(pf, c) & mx) / static_cast<float>(mx) : 1.0f;
         }
+        float res[4] = {col[0], col[1], col[2], col[3]};
+        if (blend) {
+            const uint32_t k = st(0x1424);
+            const float kc[4] = {(k >> 16 & 0xffu) / 255.0f, (k >> 8 & 0xffu) / 255.0f, (k & 0xffu) / 255.0f, (k >> 24) / 255.0f};
+            const bool sep = acfg & 0x10000u;
+            for (uint32_t c = 0; c < 4; ++c) {
+                const bool a = c == 3 && sep;
+                const uint32_t sf = a ? acfg >> 20 & 15u : acfg >> 4 & 15u, df = a ? acfg >> 24 & 15u : acfg >> 8 & 15u;
+                const uint32_t eq = a ? acfg >> 28 & 7u : acfg >> 12 & 7u;
+                res[c] = std::clamp(m3::blend_eq(eq, col[c], dst[c], m3::blend_factor(sf, col, dst, kc, c),
+                                                 m3::blend_factor(df, col, dst, kc, c)), 0.0f, 1.0f);
+            }
+        }
+        uint32_t word = old;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t n = pf.bits[c], mx = (1u << n) - 1u, sh = m3::pe_shift(pf, c);
+            if (!n || !(comps >> c & 1u)) continue;
+            uint32_t q = static_cast<uint32_t>(std::floor(static_cast<double>(res[c]) * mx + 0.5));
+            if (lop != 12) q = m3::logic_op(lop, q, old >> sh & mx) & mx;
+            word = (word & ~(mx << sh)) | q << sh;
+        }
+        for (uint32_t b = 0; b < pf.cpp; ++b) raw[b] = static_cast<uint8_t>(word >> (8 * b));
+        vwr(at, raw, pf.cpp);
     }
-    uint32_t word = old;
-    for (uint32_t c = 0; c < 4; ++c) {
-        const uint32_t n = pf.bits[c], mx = (1u << n) - 1u, sh = m3::pe_shift(pf, c);
-        if (!n || !(comps >> c & 1u)) continue;
-        uint32_t q = static_cast<uint32_t>(std::floor(static_cast<double>(res[c]) * mx + 0.5));
-        if (lop != 12) q = m3::logic_op(lop, q, old >> sh & mx) & mx;
-        word = (word & ~(mx << sh)) | q << sh;
-    }
-    for (uint32_t b = 0; b < pf.cpp; ++b) raw[b] = static_cast<uint8_t>(word >> (8 * b));
-    vwr(at, raw, pf.cpp);
 }
 
 } // namespace gcm
