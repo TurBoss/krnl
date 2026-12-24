@@ -919,6 +919,10 @@ void t_point_smooth() {
     check("smooth points of one face declined", !enc::supported(fx.g, st, d, &why));
     st.rs.poly_back = abi::PipePolyMode::kPoint;
     check("smooth points of both faces", enc::supported(fx.g, st, d, &why));
+    st.color[0].samples = 4, st.color[0].sample_stride = kW * 16 * kH;
+    check("smooth points of 4 samples", enc::supported(fx.g, st, d, &why));
+    st.rs.flags |= abi::kPipeRsMultisample;
+    check("round points on multisample rasterization declined", !enc::supported(fx.g, st, d, &why));
 }
 
 // Line smoothing and stipple stay declined for lines and faces drawn as lines; they have no effect on filled faces

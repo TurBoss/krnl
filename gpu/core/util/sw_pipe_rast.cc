@@ -693,6 +693,12 @@ uint32_t Ctx::coverage(const Tri& t, int32_t qx, int32_t qy, uint32_t cov, float
             if (aa_cov[l] = 1.0f; cov >> l & 1 && !(aa_cov[l] = t.kind == kPrimPoint ? point_coverage(t, qx + int32_t(l & 1), qy + int32_t(l >> 1))
                                                                    : line_coverage(t, rs, qx + int32_t(l & 1), qy + int32_t(l >> 1))))
                 cov &= ~(1u << l);
+    } else if (t.round) {
+        const float r2 = t.psize * t.psize * 0.25f;
+        for (uint32_t l = 0; l < 4; ++l) {
+            const float dx = static_cast<float>(qx + int32_t(l & 1)) + 0.5f - t.px, dy = static_cast<float>(qy + int32_t(l >> 1)) + 0.5f - t.py;
+            if (!(dx * dx + dy * dy <= r2)) cov &= ~(1u << l);
+        }
     } else if (t.kind == kPrimLine && (rs.flags & abi::kPipeRsLineStipple)) {
         for (uint32_t l = 0; l < 4; ++l) {
             const int32_t k = t.ymajor ? qy + int32_t(l >> 1) : qx + int32_t(l & 1);

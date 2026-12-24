@@ -1055,7 +1055,7 @@ void Ctx::point(const Vtx* v, bool front, float offset, const float* flat) {
     const float cxs[4] = {x - h, x + h, x + h, x - h}, cys[4] = {y - h, y - h, y + h, y + h};
     Tri t;
     t.flat = flat ? flat : attr(v), t.front = front, t.kind = kPrimPoint, t.offset = offset, t.rect = &views[cur_view].point;
-    t.px = x, t.py = y, t.psize = s, t.aa = point_aa;
+    t.px = x, t.py = y, t.psize = s, t.aa = point_aa, t.round = point_round;
     if (batch) {
         // aliased: edges on the pixel borders around the centres the square covers
         Corner c[4];

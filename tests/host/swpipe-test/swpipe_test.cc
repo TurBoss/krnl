@@ -2076,6 +2076,69 @@ static void test_samples_passed() {
            (unsigned long long)sfail, (unsigned long long)masked, (unsigned long long)nofs, (unsigned long long)kill);
 }
 
+// A 32 x 32 RGBA float target of n samples, the planes one after the other
+static void ms_target(Scene& sc, uint32_t n, PipeFmt f = PipeFmt::kR32G32B32A32Float) {
+    pipe::Surface& s = sc.st.color[0];
+    s = surf(f, 32, 32);
+    s.samples = n, s.sample_stride = s.mem.size;
+    s.mem = {s.mem.vram, s.mem.size * n};
+    vmalloc(s.mem.size - s.sample_stride);
+}
+static std::vector<float> ms_plane(const Scene& sc, uint32_t i) {
+    std::vector<float> v(32 * 32 * 4);
+    const pipe::Surface p = pipe::sample_plane(sc.st.color[0], i);
+    for (uint32_t y = 0; y < 32; ++y)
+        for (uint32_t x = 0; x < 32; ++x) rd(p, x, y, &v[(y * 32 + x) * 4]);
+    return v;
+}
+
+// Multisample rasterization of smooth lines and round points: GL ignores LINE_SMOOTH (GL 4.6 section 14.5.4, GL 2.1
+// section 3.4.4) and covers the samples inside the point's circle (GL 2.1 section 3.3.3), alpha unchanged
+static void test_ms_smooth() {
+    auto P = [](float x, float y) { return std::vector<float>{x / 16 - 1, y / 16 - 1, 0, 1}; };
+    const float(*pos)[2] = pipe::sample_positions(4);
+    for (const bool msr : {true, false}) {
+        Scene sc(32, 32);
+        ms_target(sc, 4);
+        sc.shaders(vs_pass(0), fs_const(1, 1, 1, 1));
+        const uint32_t base = abi::kPipeRsFrontCcw | (msr ? abi::kPipeRsMultisample : 0u);
+        std::vector<float> v = P(3.3f, 5.1f), w = P(28.6f, 17.9f);
+        v.insert(v.end(), w.begin(), w.end());
+        std::vector<float> planes[2][4];
+        for (const bool smooth : {false, true}) {
+            sc.clear(0, 0, 0, 0);
+            sc.st.rs.flags = base | (smooth ? abi::kPipeRsLineSmooth : 0u);
+            sc.st.rs.line_width = 2.6f;
+            sc.verts(v, 1);
+            CHECK(sc.draw(abi::PipePrim::kLines, 2));
+            for (uint32_t i = 0; i < 4; ++i) planes[smooth][i] = ms_plane(sc, i);
+        }
+        uint32_t partial = 0, same = 1;
+        for (uint32_t i = 0; i < 4; ++i) {
+            same &= planes[0][i] == planes[1][i];
+            for (uint32_t k = 3; k < planes[1][i].size(); k += 4) partial += planes[1][i][k] > 0 && planes[1][i][k] < 1;
+        }
+        CHECKM(msr ? same && !partial : partial > 0, "multisample %d: smooth line as others %u, partial alpha %u", msr, same, partial);
+        // Round point of size 5.1 at (16.25, 15.625): the samples within 2.55 of the centre
+        sc.clear(0, 0, 0, 0);
+        sc.st.rs.flags = base | abi::kPipeRsPointSmooth;
+        sc.st.rs.point_size = 5.1f;
+        sc.verts(P(16.25f, 15.625f), 1);
+        CHECK(sc.draw(abi::PipePrim::kPoints, 1));
+        uint32_t bad = 0, covered = 0;
+        for (uint32_t i = 0; msr && i < 4; ++i) {
+            const std::vector<float> p = ms_plane(sc, i);
+            for (uint32_t y = 0; y < 32; ++y)
+                for (uint32_t x = 0; x < 32; ++x) {
+                    const float dx = float(x) + pos[i][0] - 16.25f, dy = float(y) + pos[i][1] - 15.625f;
+                    const float a = p[(y * 32 + x) * 4 + 3], want = dx * dx + dy * dy <= 2.55f * 2.55f ? 1.0f : 0.0f;
+                    bad += a != want, covered += a == 1.0f;
+                }
+        }
+        CHECKM(!msr || (!bad && covered > 4 * 16), "multisampled round point: %u samples differ from the circle, %u covered", bad, covered);
+    }
+}
+
 // ---- texture sampling through the sampler interface (4 lanes)
 struct TexEnv {
     pipe::TexBinding tb[pipe::kMaxUnits];
@@ -2865,6 +2928,7 @@ int main(int argc, char** argv) {
     test_viewport_index();
     test_early_depth();
     test_samples_passed();
+    test_ms_smooth();
     test_stream_out();
     test_tessellation();
     test_tess_barrier();

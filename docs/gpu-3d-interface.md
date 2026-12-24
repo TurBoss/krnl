@@ -417,6 +417,12 @@ the late tests and writes. A fragment program that only copies inputs is not int
 per triangle. Vectors are those of the compiler (`core/shader/vec.h`), so 32-bit and big-endian targets build the same
 code, and the result does not depend on how many quads run together.
 
+Multisampled targets are drawn once per sample into its plane. With `kPipeRsMultisample` each pass rasterizes at its
+sample's position; LINE_SMOOTH has no effect there (GL 4.6 section 14.5.4) and round points (`kPipeRsPointSmooth`)
+cover the samples inside their circle without changing alpha (GL 2.1 section 3.3.3). Without it every sample takes the
+pixel centre's coverage and smoothing applies. Deviation: multisampled lines are the parallelograms of aliased lines
+with the rounded width, not GL's rectangles of the unrounded one; fixing it changes every driver test with such lines.
+
 ## Shared T&L layer (`gpu/drivers/common/`)
 
 Fetches the vertices, transforms, lights, generates and transforms texture coordinates, computes fog, clips, culls, and

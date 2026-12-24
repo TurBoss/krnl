@@ -1128,6 +1128,10 @@ bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
     }
     const uint32_t ns = pp::target_samples(st);
     if (ns != 1 && ns != 2 && ns != 4) return fail(why, "sample count");
+    // Round points on multisample rasterization cover the samples inside their circle (GL 2.1 section 3.3.3)
+    const bool points = is_points(d.prim) || (!is_lines(d.prim) && (st.rs.poly_front == abi::PipePolyMode::kPoint ||
+                                                                     st.rs.poly_back == abi::PipePolyMode::kPoint));
+    if ((st.rs.flags & abi::kPipeRsPointSmooth) && points && ms_raster(st)) return fail(why, "round points on multisample rasterization");
     if (st.ms.per_sample(ns)) return fail(why, "sample shading");
     if (d.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4)
         return fail(why, "index size");

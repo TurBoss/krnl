@@ -1234,13 +1234,12 @@ bool supported(const Px& p, const P::State& st, const P::Draw& dr) {
         if (st.color[i].valid() && st.color[i].samples != n) return false;
     if ((st.zs.valid() && st.zs.samples != n) || st.ms.alpha_to_one) return false;
     if (n > 1 && !st.zs.valid() && !st.ncolor) return false;
-    // Multisample rasterization of round points (GL 4.6 section 14.4.3: circles over the samples), of smooth lines
-    // (section 14.5.4: as other lines, which the software pipe does not follow) and of lines the driver's GS stipples
-    // (by pixels, not samples): declined
+    // Multisample rasterization of round points (GL 2.1 section 3.3.3: circles over the samples) and of lines the
+    // driver's GS stipples (by pixels, not samples): declined. Smooth lines draw as others there (draw())
     const bool msr = n > 1 && (r.flags & abi::kPipeRsMultisample);
     const bool points = dr.prim == abi::PipePrim::kPoints || (tri && (r.poly_front == M::kPoint || r.poly_back == M::kPoint));
     const bool lines = line_prim(dr.prim);
-    if (msr && (((r.flags & abi::kPipeRsPointSmooth) && points) || ((r.flags & abi::kPipeRsLineSmooth) && (lines || tri_lines)) || ((r.flags & abi::kPipeRsLineStipple) && (tri_lines || (lines && !hw_lines(p, r))))))
+    if (msr && (((r.flags & abi::kPipeRsPointSmooth) && points) || ((r.flags & abi::kPipeRsLineStipple) && (tri_lines || (lines && !hw_lines(p, r))))))
         return false;
     if (dr.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4) return false;
     return true;
@@ -1469,12 +1468,17 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
     if (!dr.count || !dr.instances || (tri_prim(dr.prim) && st.rs.cull == abi::PipeCull::kFrontAndBack) ||
         (st.rs.flags & abi::kPipeRsDiscard))
         return true; // culling leaves points and lines
+    // Multisample rasterization ignores LINE_SMOOTH (GL 4.6 section 14.5.4)
+    const uint32_t flags = st.rs.flags;
+    if (P::target_samples(st) > 1 && (flags & abi::kPipeRsMultisample)) st.rs.flags &= ~abi::kPipeRsLineSmooth;
     const bool two = face_passes(st, dr.prim);
-    for (uint32_t pass = 0; pass < (two ? 2u : 1u); ++pass) {
+    bool ok = true;
+    for (uint32_t pass = 0; pass < (two ? 2u : 1u) && ok; ++pass) {
         const abi::PipeCull cull = two ? (pass ? abi::PipeCull::kFront : abi::PipeCull::kBack) : st.rs.cull;
-        if (!draw_pass(d, st, dr, cull, cull == abi::PipeCull::kFront ? st.rs.poly_back : st.rs.poly_front)) return false;
+        ok = draw_pass(d, st, dr, cull, cull == abi::PipeCull::kFront ? st.rs.poly_back : st.rs.poly_front);
     }
-    return true;
+    st.rs.flags = flags;
+    return ok;
 }
 
 

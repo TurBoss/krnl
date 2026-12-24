@@ -112,6 +112,7 @@ struct Tri {
     int32_t lfirst, lstep; // aliased lines: the major axis pixel of counter lcount, the direction
     bool ymajor;
     bool aa = false;    // antialiased line or point: coverage from the line rectangle or the point circle
+    bool round = false; // multisampled round point: the samples inside its circle
     float ux, uy, len, lh, lstip; // unit direction, length, half width, stipple distance at the start
 };
 
@@ -299,7 +300,7 @@ struct Ctx {
     View views[abi::kPipeMaxViewports];
     uint32_t cur_view = 0; // of the primitive
     float line_w = 1, line_aw = 1, point_size = 1;
-    bool line_aa = false, point_aa = false;
+    bool line_aa = false, point_aa = false, point_round = false;
     uint64_t plane_mask = 0;
     bool flat_first = false, front_ccw = true, half_z = false, depth_clamp = false, fc_lower = false, pc_lower = false;
     pipe::CoordRows fc{1.0f, 0.0f};

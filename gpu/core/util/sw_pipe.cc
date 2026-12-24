@@ -66,7 +66,7 @@ void Ctx::reset_for_draw() {
     smask = kNone; qs = nullptr; frags = Frags{};
     src1 = color0 = kNone; fbw = fbh = 0; zres = 0.0f;
     cur_view = 0; line_w = line_aw = point_size = 1;
-    line_aa = point_aa = false; plane_mask = 0;
+    line_aa = point_aa = point_round = false; plane_mask = 0;
     flat_first = false; front_ccw = true;
     half_z = depth_clamp = fc_lower = pc_lower = false;
     fc = {1.0f, 0.0f};
@@ -467,7 +467,11 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
     fc = pipe::coord_rows(rs.flags, rs.coord_row, static_cast<uint32_t>(fbh));
     fc_lower = rs.flags & abi::kPipeRsFragCoordLowerLeft, pc_lower = rs.flags & abi::kPipeRsPointSpriteLowerLeft;
     line_w = fm::clamp(fm::round_even(rs.line_width), 1.0f, kMaxWide);
-    line_aa = rs.flags & abi::kPipeRsLineSmooth, point_aa = rs.flags & abi::kPipeRsPointSmooth;
+    // Multisample rasterization ignores LINE_SMOOTH (GL 4.6 section 14.5.4) and covers the samples inside a round
+    // point's circle (GL 2.1 section 3.3.3) without changing alpha; passes of sample planes have ms
+    const bool ms_rast = ms || ((rs.flags & abi::kPipeRsMultisample) && pipe::target_samples(s) > 1);
+    line_aa = (rs.flags & abi::kPipeRsLineSmooth) && !ms_rast, point_aa = (rs.flags & abi::kPipeRsPointSmooth) && !ms_rast;
+    point_round = (rs.flags & abi::kPipeRsPointSmooth) && ms_rast;
     line_aw = fm::clamp(rs.line_width, 1.0f, kMaxWide); // antialiased widths are not rounded
     point_size = fm::clamp(rs.point_size, 1.0f, kMaxWide);
 

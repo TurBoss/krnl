@@ -133,8 +133,8 @@ Done, host-tested, not verified on VMware:
   `SV_SampleIndex`, so the device runs it per sample; the caps leave out `kPipeFeat2SampleShading`, whose interpolation
   ops are SM5. Shaders fetch from multisampled textures (`ld2dms`, SM4.1, `kPipeFeatTexMs`) through 2D views. Declined:
   alpha to one (D3D has none), multisampled draws without targets (`forcedSampleCount` is SM5), and with multisample
-  rasterization round points (circles over the samples, GL 4.6 section 14.4.3), smooth lines (GL draws them as other
-  lines, the software pipe still smooths them) and lines the driver's GS stipples (by pixels, not samples).
+  rasterization round points (circles over the samples, GL 2.1 section 3.3.3) and lines the driver's GS stipples (by
+  pixels, not samples). Smooth lines draw as other lines there (GL 4.6 section 14.5.4), as the software pipe does.
 - **`pipe_blit_region`:** resolves of multisampled colour (GL 4.6 section 18.3.2: rectangles of one size, unmirrored):
   whole surfaces of one non-integer format with `DX_RESOLVE_COPY` (D:677-683), others by a draw whose FS averages
   the samples with `ld2dms` (sample 0 of integers); depth and everything else returns false.
