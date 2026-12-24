@@ -17,6 +17,7 @@
 namespace fb { using namespace r600; }
 #include "drivers/amd-r600/test/emu.h"
 #include "drivers/common/test/fixed_driver.h"
+#include "drivers/common/test/pipe_tris.h"
 
 extern "C" {
 char __user_image_end[16]; // for the probe, which is not part of this test
@@ -93,7 +94,8 @@ bool fragment(const P::State& st, uint32_t units, const emu::Color& primary, con
     return ok;
 }
 
-bool open_card(CardKind k) {
+// pipe: the fixed-function scenes through prog.cc (pipe_tris.h), the path GL 1.x state takes on hardware
+bool open_card(CardKind k, bool pipe = false) {
     g_emu.reset(kCard[k].chip, kVramBytes, kMcBase, kCard[k].ramcfg);
     g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
     std::fill(g_vram.begin(), g_vram.end(), 0);
@@ -112,10 +114,17 @@ bool open_card(CardKind k) {
     const bool ok = fb::r600::start(&d, pfp.data(), pfp.size(), me.data(), me.size());
     check(ok, "%s: driver start failed in state %s", kCard[k].name, d.state);
     check(!ok || (same_ucode(g_emu.me_ram(), me) && same_ucode(g_emu.pfp_ram(), pfp)), "%s: microcode in the CP", kCard[k].name);
-    g_rig.name = kCard[k].name, g_rig.dev = &d.base, g_rig.vram = &g_emu.vram;
+    g_rig.name = std::string(kCard[k].name) + (pipe ? " pipe" : ""), g_rig.dev = &d.base, g_rig.vram = &g_emu.vram;
     g_rig.caps = {};
     if (ok && d.base.pipe_caps) d.base.pipe_caps(dev(), g_rig.caps);
-    g_rig.open = [k] { open_card(k); };
+    g_rig.open = [k, pipe] { open_card(k, pipe); };
+    g_rig.heap_at = 0;
+    if (ok && pipe) {
+        fb::r600::init_prog(&d);
+        constexpr uint64_t kVtxAt = 25u << 19, kHeapAt = 13u << 20; // above the rig's second surface at 12 MiB
+        pipe_tris::attach({&d.base, g_emu.vram.data(), kVtxAt, kHeapAt - kVtxAt, [] { fb::r600::wait_idle(dev()); }, kHeapAt, d.area - kHeapAt});
+        g_rig.heap_at = kHeapAt;
+    }
     g_rig.units = abi::kPipeFixedUnits, g_rig.fragment = fragment;
     g_rig.subpixel = 256; // PA_SU_VTX_CNTL QUANT_MODE 1/256 of emit_defaults
     g_rig.stipple4 = false; // the driver notes polygon stipple as missing
@@ -191,23 +200,26 @@ int main(int argc, char** argv) {
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     if (open_card(kRv670)) test_env(2); // every environment; 2 samples each, the shader core is slow
-    for (int i = 0; i < kCards; ++i) {
-        const auto k = static_cast<CardKind>(i);
-        if (!open_card(k)) continue;
-        auto part = [&](const char* what, auto&& run) {
-            const int before = g_pass + g_fail, failed = g_fail;
-            run();
-            printf("%s %s: %d checks, %d failed; %s\n", kCard[k].name, what, g_pass + g_fail - before, g_fail - failed, g_rig.counts().c_str());
-        };
-        part("2D", [&] { test_2d(rounds); });
-        part("window depth", [&] { test_window_depth(k); });
-        part("upload", [] { test_upload(); });
-        part("levels", [] { test_levels(); });
-        part("render to texture", [&] { test_render_to_texture(rounds); });
-        part("pictures", [&] { test_pictures(rounds); });
-        part("alpha ties", [] { test_alpha_tie(); });
-        part("largest level of detail", [] { test_max_lod(); });
-    }
+    for (int pipe = 0; pipe < 2; ++pipe) // the fixed hooks, then the scenes through the pipe ("<card> pipe")
+        for (int i = 0; i < kCards; ++i) {
+            const auto k = static_cast<CardKind>(i);
+            if (!open_card(k, pipe)) continue;
+            auto part = [&](const char* what, auto&& run) {
+                const int before = g_pass + g_fail, failed = g_fail;
+                run();
+                printf("%s %s: %d checks, %d failed; %s\n", g_rig.name.c_str(), what, g_pass + g_fail - before, g_fail - failed, g_rig.counts().c_str());
+            };
+            if (!pipe) { // the 2D engine and uploads are the same either way
+                part("2D", [&] { test_2d(rounds); });
+                part("window depth", [&] { test_window_depth(k); });
+                part("upload", [] { test_upload(); });
+                part("levels", [] { test_levels(); });
+            }
+            part("render to texture", [&] { test_render_to_texture(rounds); });
+            part("pictures", [&] { test_pictures(rounds); });
+            part("alpha ties", [] { test_alpha_tie(); });
+            part("largest level of detail", [] { test_max_lod(); });
+        }
     printf("R600 TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);
