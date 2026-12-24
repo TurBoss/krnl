@@ -115,6 +115,7 @@ struct Fetch {
     uint8_t mega = 16;                              // VTX MEGA_FETCH_COUNT + 1
     uint8_t fetch_type = 0;                         // VTX FETCH_TYPE: 0 vertex, 1 instance, 2 no index offset
     bool srf_mode = false;                          // VTX SRF_MODE_ALL: signed normalized without -1 clamp
+    bool const_fields = false;                      // VTX USE_CONST_FIELDS: the format of the buffer resource
     bool whole_quad = false;                        // TEX FETCH_WHOLE_QUAD
     int8_t texel_off[3] = {};                       // TEX OFFSET_X/Y/Z, S3.1 half texels
 };
@@ -275,7 +276,8 @@ public:
                    uint32_t((f.mega ? f.mega : 1) - 1u) << 26 | uint32_t{f.fetch_type & 3u} << 5;
             w[1] = (f.dst & 0x7fu) | uint32_t{f.dst_sel[0]} << 9 | uint32_t{f.dst_sel[1]} << 12 |
                    uint32_t{f.dst_sel[2]} << 15 | uint32_t{f.dst_sel[3]} << 18 | uint32_t{f.format & 0x3fu} << 22 |
-                   uint32_t{f.num_format & 3u} << 28 | uint32_t{f.signed_comp} << 30 | uint32_t{f.srf_mode} << 31;
+                   uint32_t{f.num_format & 3u} << 28 | uint32_t{f.signed_comp} << 30 | uint32_t{f.srf_mode} << 31 |
+                   uint32_t{f.const_fields} << 21;
             w[2] = f.offset | 1u << 19; // MEGA_FETCH: each fetch reads its own bytes
         } else {
             w[0] = f.inst | uint32_t{f.whole_quad} << 7 | uint32_t{f.resource} << 8 | (f.src & 0x7fu) << 16;

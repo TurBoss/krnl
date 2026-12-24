@@ -2054,7 +2054,7 @@ private:
             uint64_t off = uint64_t(index) * stride + offset;
             uint32_t out[4];
             if (off + f.bytes > size) {
-                if (s.size_faults)
+                if (s.size_faults && !ucf) // buffer textures: the application's index, out of range reads zeros
                     err("VTX fetch at " + std::to_string(off) + " + " + std::to_string(f.bytes) +
                         " bytes crosses the resource SIZE " + std::to_string(size));
                 uint32_t cl = clamp_nan ? 0xffc00000u : 0;

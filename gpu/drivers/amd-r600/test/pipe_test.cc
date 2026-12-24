@@ -281,7 +281,7 @@ struct Prog {
 
 bool program(Prog& pr, const char* vs, const char* fs) {
     G::Options opt;
-    opt.max_version = 130, opt.instancing = true, opt.texture_array = true, opt.uniform_blocks = true;
+    opt.max_version = 140, opt.instancing = true, opt.texture_array = true, opt.uniform_blocks = true;
     opt.texture_lod = true, opt.max_uniform_vec4s = 247;
     G::Shader v, f;
     auto log = [](const auto& l) { return l.size() ? l.data() : "-"; };
@@ -1015,6 +1015,91 @@ void case_textures() {
         sc.clear(abi::kPipeClearColor);
         sc.draw(PipePrim::kTriangles, 6);
         compare(sc, "vertex texture", 8);
+    }
+    g_where = base;
+}
+
+// Buffer textures (GL 3.1): texelFetch and textureSize in both stages, the formats of the VTX fetch, view swizzles,
+// unaligned views shorter than their buffer, and fetches past the end of four component views
+void case_tex_buffers() {
+    const std::string base = g_where;
+    constexpr uint8_t R = abi::kPipeSwzR, G = abi::kPipeSwzG, B = abi::kPipeSwzB, A = abi::kPipeSwzA, O = abi::kPipeSwz0,
+                      I = abi::kPipeSwz1;
+    struct V {
+        PipeFmt fmt;
+        uint8_t swz[4];
+    } const vs[] = {
+        {PipeFmt::kR8Unorm, {R, G, B, A}}, {PipeFmt::kR16G16Float, {R, G, B, A}}, {PipeFmt::kR32G32B32Float, {R, G, B, A}},
+        {PipeFmt::kR8G8B8A8Snorm, {R, G, B, A}}, {PipeFmt::kR16Sint, {R, G, B, A}}, {PipeFmt::kR32G32B32A32Uint, {R, G, B, A}},
+        {PipeFmt::kR8G8B8A8Uint, {B, A, R, G}}, {PipeFmt::kR32Float, {R, R, R, I}}, {PipeFmt::kR16G16Unorm, {R, R, R, G}},
+        {PipeFmt::kR32G32B32Sint, {O, O, O, R}}, {PipeFmt::kR16G16B16A16Unorm, {R, G, B, A}}, {PipeFmt::kR32G32Uint, {I, G, R, O}},
+    };
+    uint32_t v = 0;
+    for (const V& f : vs) {
+        g_where = base + ", buffer texture " + std::to_string(v);
+        const P::FmtInfo& fi = P::fmt_info(f.fmt);
+        const bool sint = fi.kind == P::kSint, uint = fi.kind == P::kUint;
+        const uint32_t n = 300 + rnd() % 200, cs = fi.bytes / fi.comps, skip = 16 * (1 + rnd() % 4);
+        std::vector<uint8_t> data(skip + size_t{n + 37} * fi.bytes);
+        for (size_t at = 0; at + cs <= data.size(); at += cs) {
+            uint32_t w = rnd();
+            if (fi.kind == P::kFloat && cs == 4) {
+                const float x = frand(-4.0f, 4.0f);
+                memcpy(&w, &x, 4);
+            } else if (fi.kind == P::kFloat) {
+                w = (w & 0x83ff) | (1 + rnd() % 29) << 10; // finite normal halves
+            } else if (cs == 4 && (sint || uint)) {
+                w = sint ? static_cast<uint32_t>(static_cast<int32_t>(w % (1u << 24)) - (1 << 23)) : w % (1u << 24); // exact in floats
+            }
+            memcpy(&data[at], &w, cs);
+        }
+        const uint64_t at = buffer(data.data(), data.size());
+        Tex t;
+        t.card.fmt = f.fmt, t.card.target = abi::PipeTexTarget::kBuffer, t.card.width = n;
+        t.card.height = t.card.depth = t.card.levels = t.card.layers = 1;
+        t.card.mem = {at + skip, uint64_t{n} * fi.bytes}; // the view's range, as gpu-srv passes it
+        t.ref = t.card;
+        const bool four = fi.comps == 4;
+        const uint32_t m = four ? n + 9 : n; // past the end: zeros of the whole texel (CLAMP_X 0; GL leaves it undefined)
+        const char* type = sint ? "isamplerBuffer" : uint ? "usamplerBuffer" : "samplerBuffer";
+        char fs[512], vsrc[512];
+        const bool vtx = v % 3 == 2; // read in the vertex shader
+        if (vtx) {
+            snprintf(vsrc, sizeof vsrc,
+                     "#version 140\nin vec2 pos; out vec4 w; uniform %s s;\n"
+                     "void main() { w = vec4(texelFetch(s, gl_VertexID * 37 %% %u)) + (textureSize(s) == %u ? vec4(0.0) : vec4(1e6));\n"
+                     "gl_Position = vec4(pos, 0.0, 1.0); }\n", type, m, n);
+            snprintf(fs, sizeof fs, "#version 140\nin vec4 w; out vec4 c;\nvoid main() { c = w; }\n");
+        } else {
+            snprintf(vsrc, sizeof vsrc, "#version 140\nin vec2 pos;\nvoid main() { gl_Position = vec4(pos, 0.0, 1.0); }\n");
+            snprintf(fs, sizeof fs,
+                     "#version 140\nout vec4 c; uniform %s s;\n"
+                     "void main() { int i = (int(gl_FragCoord.x) + 64 * int(gl_FragCoord.y)) %% %u;\n"
+                     "c = vec4(texelFetch(s, i)) + (textureSize(s) == %u ? vec4(0.0) : vec4(1e6)); }\n", type, m, n);
+        }
+        ++v;
+        Prog pr;
+        if (!program(pr, vsrc, fs)) return;
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kR32G32B32A32Float);
+        if (vtx) { // points: one vertex a pixel
+            std::vector<float> pos;
+            for (uint32_t i = 0; i < 3 * 64; ++i)
+                pos.insert(pos.end(), {(static_cast<float>(i % 64) + 0.5f) / 32.0f - 1.0f, (static_cast<float>(i / 64) + 0.5f) / 24.0f - 1.0f});
+            sc.vbuf(0, buf(pos), 8);
+            sc.attrib("pos", 0, PipeFmt::kR32G32Float);
+        } else {
+            sc.vbuf(0, buf(std::vector<float>{-1, -1, 1, -1, -1, 1, 1, -1, 1, 1, -1, 1}), 8);
+            sc.attrib("pos", 0, PipeFmt::kR32G32Float);
+        }
+        P::Sampler s;
+        s.min = s.mag = abi::PipeFilter::kNearest, s.mip = abi::PipeMipFilter::kNone;
+        sc.sampler("s", t, s, f.swz);
+        sc.clear(abi::kPipeClearColor);
+        if (vtx) sc.draw(PipePrim::kPoints, 3 * 64);
+        else sc.draw(PipePrim::kTriangles, 6);
+        compare(sc, "buffer texture", 0);
     }
     g_where = base;
 }
@@ -1985,6 +2070,7 @@ int main(int argc, char** argv) {
             run(case_instancing);
             run(case_uniforms);
             run(case_textures);
+            run(case_tex_buffers);
             run(case_mrt);
             run(case_blend);
             run(case_formats);

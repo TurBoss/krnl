@@ -132,12 +132,13 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
     c.sample_counts = 1 | 2 | 4 | 8; // PA_SC_AA_CONFIG MSAA_NUM_SAMPLES
     c.samples_bits = 64;
     c.max_xfb_components = 64; // UNVERIFIED limit of VGT_STRMOUT_VTX_STRIDE; GL's least
+    c.max_texel_buffer = 1u << 27; // 16-byte texels within SQ_VTX_CONSTANT_WORD1 SIZE (32 bits)
 }
 
 uint32_t prog_fmt_caps(FbDev* self, PipeFmt f) {
     uint32_t c = 0;
     VsAttr a;
-    if (vtx_fmt(f, a)) c |= abi::kFmtCapVertex;
+    if (vtx_fmt(f, a)) c |= abi::kFmtCapVertex | (P::fmt_is_texel(f) ? abi::kFmtCapTexBuffer : 0u);
     FmtDesc fd;
     if (fmt_desc(f, fd)) {
         // UNVERIFIED: float32 filtering (no restriction in R6xx_3D_Registers or the R700 ISA; Mesa r600 filters them)
@@ -476,14 +477,46 @@ struct Unit {
     bool seamless = false; // a cube map filtered across faces
     uint32_t samp[3];
     uint32_t border[4];
+    VsAttr buf; // a buffer texture: the format of its resource (SQ_VTX_CONSTANT_WORD2)
+    uint64_t buf_at = 0, buf_bytes = 0;
+    bool buffer = false;
 };
 
-// cube: bit 0 cube maps filtered per face, bit 1 across faces (linear filters only, TA_CNTL_AUX of the draw)
-bool prepare_units(R600Dev* d, const P::State& st, uint32_t stage, uint32_t mask, Unit* u, uint32_t& cube) {
+// A buffer texture in place, its masks and size in the driver constants drv (rows of kBufferRows, BufferRow)
+bool buffer_unit(R600Dev* d, const P::Texture& t, Unit& u, uint32_t* drv) {
+    VsAttr& a = u.buf;
+    if (!P::fmt_is_texel(t.fmt) || !vtx_fmt(t.fmt, a)) return false;
+    const uint32_t bpe = P::fmt_info(t.fmt).bytes;
+    const uint64_t n = t.width < t.mem.size / bpe ? t.width : t.mem.size / bpe;
+    if (!n || t.mem.vram + n * bpe > d->base.vram_bytes) return false;
+    u.buffer = true, u.buf_at = mc(d, t.mem.vram), u.buf_bytes = n * bpe;
+    const uint32_t one = a.num_format == 1 ? 1u : f2u(1.0f);
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint8_t s = t.swizzle[c];
+        const uint32_t k = s <= abi::kPipeSwzA ? uint32_t{a.dst_sel[s]} : s == abi::kPipeSwz1 ? uint32_t{kSel1} : uint32_t{kSel0};
+        if (k < 4) drv[(kBufMaskX + k) * 4 + c] = abi::cpu_to_le32(~0u);
+        else if (k == kSel1) drv[kBufOr * 4 + c] = abi::cpu_to_le32(one);
+    }
+    drv[kBufSize * 4] = abi::cpu_to_le32(static_cast<uint32_t>(n));
+    return true;
+}
+
+// cube: bit 0 cube maps filtered per face, bit 1 across faces (linear filters only, TA_CNTL_AUX of the draw);
+// drv: the stage's driver constants, sized by info
+bool prepare_units(R600Dev* d, const P::State& st, uint32_t stage, const ShaderInfo& info, Unit* u, uint32_t& cube,
+                   uint32_t* drv) {
     for (uint32_t i = 0; i < kProgUnits; ++i) {
-        if (!(mask >> i & 1)) continue;
+        if (!(info.samplers >> i & 1)) continue;
         const P::TexBinding& tb = st.tex[stage][i];
-        if (!tb.bound() || !bind_image(d, tb.tex, u[i].img)) return pipe_decline(d->base, "draw: texture", i);
+        const bool buffer = info.tex_buffers >> i & 1;
+        if (!tb.bound() || buffer != (tb.tex.target == abi::PipeTexTarget::kBuffer))
+            return pipe_decline(d->base, "draw: texture", i);
+        if (buffer) {
+            if (!buffer_unit(d, tb.tex, u[i], drv + (info.buffer_row + i * kBufferRows) * 4))
+                return pipe_decline(d->base, "draw: buffer texture", i);
+            continue;
+        }
+        if (!bind_image(d, tb.tex, u[i].img)) return pipe_decline(d->base, "draw: texture", i);
         if (tb.samp.unnormalized) return pipe_decline(d->base, "draw: sampler", i);
         sampler_words(tb.samp, tb.tex.levels, u[i].samp);
         if (tb.tex.target == abi::PipeTexTarget::kCube) {
@@ -531,9 +564,11 @@ bool vertex_layout(R600Dev* d, const P::State& st, const S::Module& vs, VsAttr* 
     return true;
 }
 
-void emit_buffer_resource(Commands& c, uint32_t slot, uint64_t at, uint64_t bytes, uint32_t stride) {
+// fmt: DATA_FORMAT, NUM_FORMAT_ALL and FORMAT_COMP_ALL of fetches with USE_CONST_FIELDS (SQ_VTX_CONSTANT_WORD2)
+void emit_buffer_resource(Commands& c, uint32_t slot, uint64_t at, uint64_t bytes, uint32_t stride, const VsAttr* fmt = nullptr) {
+    const uint32_t f = fmt ? uint32_t{fmt->format} << 20 | uint32_t{fmt->num_format} << 26 | uint32_t{fmt->signed_comp} << 28 : 0u;
     const uint32_t res[7] = {static_cast<uint32_t>(at), static_cast<uint32_t>(bytes ? bytes - 1 : 0),
-                             static_cast<uint32_t>(at >> 32 & 0xff) | stride << 8, 0, 0, 0, 3u << 30};
+                             static_cast<uint32_t>(at >> 32 & 0xff) | stride << 8 | f, 0, 0, 0, 3u << 30};
     c.resource(slot, res);
 }
 void emit_vtx_resource(Commands& c, uint32_t slot, uint64_t at, uint64_t bytes, uint32_t stride) {
@@ -962,7 +997,10 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (!vs || !fs) return pipe_decline(*self, why ? why : "draw: shader");
     Unit vu[kProgUnits], fu[kProgUnits];
     uint32_t cube = 0;
-    if (!prepare_units(d, st, 0, vs->info.samplers, vu, cube) || !prepare_units(d, st, 1, fs->info.samplers, fu, cube))
+    gpu::Vec<uint32_t> vdrv, fdrv; // little-endian words of the driver constants
+    if (!vdrv.resize(vs->info.driver_vec4s * 4) || !fdrv.resize(fs->info.driver_vec4s * 4))
+        return pipe_decline(*self, "draw: memory");
+    if (!prepare_units(d, st, 0, vs->info, vu, cube, vdrv.data()) || !prepare_units(d, st, 1, fs->info, fu, cube, fdrv.data()))
         return false;
     if (cube == 3) { // one TA_CNTL_AUX for the draw: the cube maps asking for seamless filtering are filtered per face
         Unit* const stages[] = {vu, fu};
@@ -1020,18 +1058,17 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     }
 
     // The row transform of kFragCoord: the height of the first target, else of the depth buffer
-    uint32_t rows[4] = {}; // little-endian words
-    if (fs->info.driver_vec4s) {
+    if (fs->info.buffer_row) {
         uint32_t h = f.clip.y + f.clip.h;
         bool target = false;
         for (uint32_t i = 0; i < P::kMaxTargets; ++i)
             if (f.color[i].on) h = f.color[i].img.height, target = true;
         if (!target && f.has_z) h = f.z.img.height;
         const P::CoordRows r = P::coord_rows(st.rs.flags, st.rs.coord_row, h);
-        rows[0] = abi::cpu_to_le32(f2u(r.scale)), rows[1] = abi::cpu_to_le32(f2u(r.offset));
+        fdrv[0] = abi::cpu_to_le32(f2u(r.scale)), fdrv[1] = abi::cpu_to_le32(f2u(r.offset));
     }
     Cbufs vcb, fcb;
-    if (!place_consts(d, st, 0, vs->info, nullptr, vcb) || !place_consts(d, st, 1, fs->info, rows, fcb)) return false;
+    if (!place_consts(d, st, 0, vs->info, vdrv.data(), vcb) || !place_consts(d, st, 1, fs->info, fdrv.data(), fcb)) return false;
 
     // the positions last, when nothing declines the draw any more
     for (uint32_t b = 0; b < st.so.nbuf; ++b) {
@@ -1044,7 +1081,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     Commands c(*d);
     // Kcache reads go through the shader cache, relative ones through the vertex cache (UNVERIFIED in AMD documents;
     // Mesa r600_hw_context.c:150)
-    const bool consts = !vs->info.consts.empty() || !fs->info.consts.empty() || fs->info.driver_vec4s;
+    const bool consts = !vs->info.consts.empty() || !fs->info.consts.empty() || vs->info.driver_vec4s || fs->info.driver_vec4s;
     c.sync(kCoherTcAction | kCoherVcAction | (d->new_code || consts ? kCoherShAction : 0u));
     d->new_code = false;
     uint32_t targets = 0;
@@ -1075,7 +1112,12 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         const Unit* u = s ? fu : vu;
         for (uint32_t i = 0; i < kProgUnits; ++i) {
             if (!(mask >> i & 1)) continue;
-            emit_texture(c, s ? kResPs + i : kResVs + kVsTexBase + i, u[i].img);
+            const uint32_t slot = s ? kResPs + i : kResVs + kVsTexBase + i;
+            if (u[i].buffer) {
+                emit_buffer_resource(c, slot, u[i].buf_at, u[i].buf_bytes, P::fmt_info(st.tex[s][i].tex.fmt).bytes, &u[i].buf);
+                continue;
+            }
+            emit_texture(c, slot, u[i].img);
             c.sampler((s ? kSampPs : kSampVs) + i, u[i].samp);
             c.set((s ? kTdPsSamplerBorderRed : kTdVsSamplerBorderRed) + i * 16, u[i].border, 4);
         }

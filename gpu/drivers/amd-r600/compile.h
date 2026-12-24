@@ -73,6 +73,8 @@ struct ShaderInfo {
     uint32_t driver_bank = 0; // bank of the driver's constants (kFragCoord rows), after those of the module
     uint32_t driver_vec4s = 0;
     uint32_t samplers = 0; // bit per sampler unit
+    // Units of buffer textures, VTX fetches with kBufferRows driver constants each from buffer_row on (BufferRow)
+    uint32_t tex_buffers = 0, buffer_row = 0;
     // VS
     gpu::Vec<uint8_t> params; // SPI_VS_OUT_ID semantic of each PARAM export, at least one
     bool point_size = false;  // POS 61 .x
@@ -96,6 +98,10 @@ struct ShaderInfo {
         return n ? n : 1;
     }
 };
+
+// Driver constants of a buffer texture unit: the VTX fetch has no DST_SEL in its resource, so the components are
+// picked by masks (result c = OR over k of fetched k & kMaskK.c, | kOr.c) for format defaults and the view swizzle
+enum BufferRow : uint32_t { kBufMaskX, kBufMaskY, kBufMaskZ, kBufMaskW, kBufOr, kBufSize, kBufferRows };
 
 // SEMANTIC of a VS output / FS input; 0 for those not passed as parameters
 uint8_t spi_semantic(gpu::shader::Sem sem, uint8_t index);

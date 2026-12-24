@@ -254,7 +254,11 @@ private:
             info_.consts.push(cp);
         }
         info_.driver_bank = static_cast<uint32_t>(info_.consts.size());
-        info_.driver_vec4s = !vs_ && o_.frag_rows && info_.position_gpr >= 0 ? 1 : 0;
+        info_.buffer_row = !vs_ && o_.frag_rows && info_.position_gpr >= 0 ? 1 : 0;
+        uint32_t units = 0;
+        for (const S::Sampler& s : m_.samplers)
+            if (s.target == TexTarget::kBuffer && s.unit < 32) info_.tex_buffers |= 1u << s.unit, units = s.unit + 1u;
+        info_.driver_vec4s = info_.buffer_row + units * kBufferRows;
         if (info_.driver_bank + (info_.driver_vec4s ? 1u : 0u) > isa::kKcacheBanks) return "too many constant buffers";
         for (const S::Inst& in : m_.code) // relative reads of a buffer go through a VTX fetch
             for (uint32_t k = 0; k < 3; ++k)
@@ -938,10 +942,43 @@ private:
         return err_;
     }
 
+    // texelFetch of a buffer by a VTX fetch in the resource's format (out of range: zeros, CLAMP_X 0), then its
+    // components picked by the unit's masks; textureSize from the driver constants
+    const char* tex_buffer(const S::Inst& in) {
+        const uint32_t b = info_.driver_bank, row = info_.buffer_row + in.unit * kBufferRows;
+        if (in.op != Op::kTxf && in.op != Op::kTxs) return "buffer textures only take Txf and Txs";
+        const Target t = target(in, true);
+        if (in.op == Op::kTxs) {
+            for (uint32_t c = 0; c < 4; ++c)
+                if (in.dst.mask >> c & 1) o1(isa::kMov, R{t.gpr, c}, c ? isa::zero() : isa::kconst(b, row + kBufSize, 0));
+            commit(in, t);
+            return err_;
+        }
+        const uint32_t g = scratch(), v = scratch(), a = scratch(), m = scratch();
+        o1(isa::kMov, R{g, 0}, raw(0, 0));
+        isa::Fetch f;
+        f.resource = static_cast<uint8_t>(o_.tex_resource_base + in.unit);
+        f.src = static_cast<uint8_t>(g), f.src_sel[0] = 0, f.dst = static_cast<uint8_t>(v);
+        f.fetch_type = 2, f.const_fields = true;
+        p_.fetch(f, true);
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(in.dst.mask >> c & 1)) continue;
+            for (uint32_t k = 0; k < 4; ++k) {
+                const R into = k ? R{m, c} : R{a, c};
+                o2(isa::kAndInt, into, isa::gpr(v, k), isa::kconst(b, row + kBufMaskX + k, c));
+                if (k) o2(isa::kOrInt, R{a, c}, isa::gpr(a, c), isa::gpr(m, c));
+            }
+            o2(isa::kOrInt, R{t.gpr, c}, isa::gpr(a, c), isa::kconst(b, row + kBufOr, c));
+        }
+        commit(in, t);
+        return err_;
+    }
+
     const char* tex(const S::Inst& in) {
         const TexTarget tt = in.target;
         if (tt == TexTarget::kCubeArray || tt == TexTarget::kShadowCubeArray) return "cube map arrays are not supported";
-        if (tt == TexTarget::kBuffer || S::is_ms(tt)) return "buffer and multisample textures are not supported";
+        if (tt == TexTarget::kBuffer) return tex_buffer(in);
+        if (S::is_ms(tt)) return "multisample textures are not supported";
         const bool sh = shadow(tt), arr = layered(tt), cb = cube(tt), rc = rect(tt);
         const uint32_t n = coords(tt), layer = n, ref = n + (arr ? 1 : 0);
         isa::Fetch f;
