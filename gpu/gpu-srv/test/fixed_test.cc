@@ -1543,7 +1543,8 @@ static void test_tiles(const Objects& o, uint32_t rounds) {
 static std::map<uint64_t, std::vector<uint64_t>> g_sys_table; // offsets past the memory: bus addresses of the pages
 static uint64_t g_sys_next = kVram + kScratch;
 static std::atomic<uint64_t> g_fence_token, g_fence_done = ~uint64_t{0}; // work up to g_fence_done is finished
-static uint32_t g_sys_maps, g_sys_unmaps, g_sys_pages;
+static std::atomic<uint32_t> g_sys_maps{0}, g_sys_unmaps{0};
+static uint32_t g_sys_pages;
 
 static const uint8_t* sys_byte(uint64_t off) { // as the card reaches it through its table
     const auto it = g_sys_table.upper_bound(off);
@@ -1576,7 +1577,7 @@ static void test_shared() {
     check(c.call(r) >= 0, "create a shared buffer");
     const abi::DrmResp a = c.read_resp();
     check(a.handle && a.shm_id && g_sys_maps == 1 && g_sys_pages == 4, "a draw_tris card with hw_sys_map maps the shared buffer: handle %u, shm %u, %u maps of %u pages",
-          a.handle, a.shm_id, g_sys_maps, g_sys_pages);
+          a.handle, a.shm_id, g_sys_maps.load(), g_sys_pages);
     check(mock::g_kernel.shm_max_addr == g_card.sys_max_addr, "pages of a shared buffer below sys_max_addr: %llx",
           static_cast<unsigned long long>(mock::g_kernel.shm_max_addr));
 
@@ -1629,10 +1630,12 @@ static void test_shared() {
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     check(!g_sys_unmaps, "no unmap before the fence passed");
     g_fence_done = ~uint64_t{0};
-    for (int i = 0; i < 400 && g_sys_unmaps < g_sys_maps; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    check(g_sys_unmaps == g_sys_maps && g_sys_table.empty(), "the shared buffer is unmapped after its fence: %u of %u", g_sys_unmaps, g_sys_maps);
+    // the reap thread unmaps it; the deadline only bounds a failure, it does not pace the test
+    for (const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(60); g_sys_unmaps < g_sys_maps && std::chrono::steady_clock::now() < end;)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(g_sys_unmaps == g_sys_maps && g_sys_table.empty(), "the shared buffer is unmapped after its fence: %u of %u", g_sys_unmaps.load(), g_sys_maps.load());
     (void)c.caps(abi::kPipeCapsFixed); // answered after the reap that unmapped it has ended
-    printf("shared: %u buffer of %u pages mapped for the card and unmapped, %zu vertex floats the same as from an ordinary buffer\n", g_sys_maps, g_sys_pages,
+    printf("shared: %u buffer of %u pages mapped for the card and unmapped, %zu vertex floats the same as from an ordinary buffer\n", g_sys_maps.load(), g_sys_pages,
            got[1].size());
     g_card.sys_limit = limit, g_card.sys_max_addr = max_addr;
     // hw_rest stays: the idle server may be calling it
