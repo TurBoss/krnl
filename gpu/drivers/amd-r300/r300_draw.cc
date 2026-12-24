@@ -238,6 +238,17 @@ void fill_consts(const pipe::State& st, const pipe::Rect& fb, fs::Program& p, co
             k[2] = c < 0.0f ? c : -inf, k[3] = c > 0.0f ? c : inf;
             break;
         }
+        case fs::ConstKind::kShadow: { // the results of c.index on (r, 0, 0, 1) through the swizzle
+            const pipe::TexBinding& b = st.tex[pipe::kStageFs][c.unit];
+            const uint32_t f = b.samp.compare;
+            const bool none = f > static_cast<uint32_t>(abi::PipeCompare::kAlways);
+            const float r = c.index == 3 ? (none ? 1.0f : 0.0f) : !none && pipe::compare_fn(f, static_cast<int>(c.index) - 1) ? 1.0f : 0.0f;
+            for (uint32_t i = 0; i < 4; ++i) {
+                const uint8_t z = b.tex.swizzle[i];
+                k[i] = z == abi::kPipeSwzR ? r : (z == abi::kPipeSwzA || z == abi::kPipeSwz1) && c.index != 3 ? 1.0f : 0.0f;
+            }
+            break;
+        }
         case fs::ConstKind::kDepthRange: {
             const float n = st.rs.flags & abi::kPipeRsClipHalfZ ? pl.tz : pl.tz - pl.sz, f = pl.tz + pl.sz;
             k[0] = n < f ? n : f, k[1] = n < f ? f : n;
@@ -303,7 +314,8 @@ bool plan(R300Dev* d, const pipe::State& st, PipePrim prim, Plan& pl, const char
         const bool stipple = pl.v->key.stipple && u == pl.v->key.stipple_unit;
         const pipe::TexBinding stb = stipple ? stipple_texture(d, st, pl.v->key.stipple == fs::kStipplePoly) : pipe::TexBinding{};
         const pipe::TexBinding& tb = stipple ? stb : st.tex[pipe::kStageFs][u];
-        const TexRegs t = texture_regs(tb, u, d->mc_fb_base, rv350_mode(d), r400_up(d));
+        if (!stipple) hyperz_texture(d, tb.tex);
+        const TexRegs t = texture_regs(tb, u, d->mc_fb_base, rv350_mode(d), r400_up(d), d->is_r500, p.shadow >> u & 1u);
         r.unit(u, kTxFilter0) = t.filter0, r.unit(u, kTxFilter1) = t.filter1, r.unit(u, kTxFormat0) = t.format0;
         r.unit(u, kTxFormat1) = t.format1, r.unit(u, kTxFormat2) = t.format2, r.unit(u, kTxOffsetReg) = t.offset;
         r.unit(u, kTxBorder) = t.border, r.unit(u, kUsFormat) = t.us_format;

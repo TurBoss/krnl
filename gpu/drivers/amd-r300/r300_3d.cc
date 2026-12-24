@@ -515,6 +515,12 @@ void hyperz_begin(R300Dev* d, const pipe::Surface& zs) {
     if (g.zmask_live && !same_zs(g.zmask_zs, zs)) zmask_resolve(d);
 }
 
+// The texture unit reads memory: the depth of a buffer with a zmask goes there first
+void hyperz_texture(R300Dev* d, const pipe::Texture& t) {
+    const R300Pipe& g = *d->pipe;
+    if (g.zmask_live && depth_fmt(t.fmt) && zs_overlaps(g.zmask_zs, t.mem.vram, t.mem.size ? t.mem.size : 1u)) zmask_resolve(d);
+}
+
 namespace {
 
 // The CPU's access to video memory: compressed depth there goes to memory first, a write ends HiZ there
@@ -560,7 +566,9 @@ bool prepare(R300Dev* d, const pipe::State& st, const tnl::Batch& b, Draw& dr, b
             note(&d->base, "texture of this size or format"), units &= ~(1u << u);
             continue;
         }
-        const TexRegs t = texture_regs(tb, u, d->mc_fb_base, rv350_mode(d), r400_up(d));
+        if (depth_fmt(tb.tex.fmt) && tb.samp.compare <= static_cast<uint32_t>(abi::PipeCompare::kAlways)) note(&d->base, "depth compare of fixed-function textures");
+        hyperz_texture(d, tb.tex);
+        const TexRegs t = texture_regs(tb, u, d->mc_fb_base, rv350_mode(d), r400_up(d), d->is_r500);
         r.unit(u, kTxFilter0) = t.filter0, r.unit(u, kTxFilter1) = t.filter1, r.unit(u, kTxFormat0) = t.format0;
         r.unit(u, kTxFormat1) = t.format1, r.unit(u, kTxFormat2) = t.format2, r.unit(u, kTxOffsetReg) = t.offset;
         r.unit(u, kTxBorder) = t.border, r.unit(u, kUsFormat) = t.us_format;
@@ -683,10 +691,17 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     return true;
 }
 
-// Copies of one format and size by the texture unit
-bool pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& drr, const pipe::Surface& ss, const pipe::Rect& sr,
+// Copies of one format and size by the texture unit; Z24S8 words as BGRA8, whose tiles they share (Mesa r300_blit.c
+// r300_resource_copy_region)
+bool pipe_blit(FbDev* self, const pipe::Surface& dzs, const pipe::Rect& drr, const pipe::Surface& szs, const pipe::Rect& sr,
                abi::PipeFilter, bool mirror_x, bool mirror_y) {
     auto* d = reinterpret_cast<R300Dev*>(self);
+    pipe::Surface ds = dzs, ss = szs;
+    if (ds.fmt == PipeFmt::kZ24UnormS8Uint && ss.fmt == ds.fmt) {
+        hyperz_cpu(d, ss.mem.vram, ss.mem.size ? ss.mem.size : uint64_t{ss.pitch} * ss.height, false);
+        hyperz_cpu(d, ds.mem.vram, ds.mem.size ? ds.mem.size : uint64_t{ds.pitch} * ds.height, true);
+        ds.fmt = ss.fmt = PipeFmt::kB8G8R8A8Unorm;
+    }
     if (ds.fmt != ss.fmt || drr.w != sr.w || drr.h != sr.h || !cb_format(ds.fmt) || !sampled_fmt(ss.fmt))
         return pipe_decline(*self, "blit: scaled or converting");
     Target src;
@@ -898,7 +913,8 @@ void pipe_caps(FbDev* self, abi::PipeCaps& c) {
     const auto* d = reinterpret_cast<const R300Dev*>(self);
     c.features = abi::kPipeFeatHw | abi::kPipeFeatTexCube | abi::kPipeFeatCubeFaces | abi::kPipeFeatTexCompressed | abi::kPipeFeatTex3d;
     if (self->pipe_draw) {
-        // the fragment programs without flow control, the vertex stage on the CPU until PVS
+        // the fragment programs without flow control; depth compare in the program
+        c.features |= abi::kPipeFeatShadow;
         c.level = c.hw_level = static_cast<uint32_t>(abi::PipeLevel::kSm2);
         const us::Limits& l = d->is_r500 ? us::kR500Limits : us::kR300Limits;
         c.max_tex_size = c.max_cube_size = c.max_tex3d_size = max_dim(d), c.max_fs_units = kTexUnits, c.max_targets = kTargets;

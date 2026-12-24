@@ -106,6 +106,7 @@ template <typename Pos, typename Run> void face_runs(const pipe::State& st, uint
 // count: the draw adds its samples to the open query (State::count_samples)
 void send_state(R300Dev* d, const Regs& to, bool count = false);
 void hyperz_begin(R300Dev* d, const pipe::Surface& zs);
+void hyperz_texture(R300Dev* d, const pipe::Texture& t);
 void hyperz_regs(const R300Dev* d, const pipe::Surface& zs, Regs& r);
 void hiz_draw(R300Dev* d, const pipe::State& st, Regs& r);
 

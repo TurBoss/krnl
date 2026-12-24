@@ -106,7 +106,8 @@ constexpr uintptr_t kRegTxBorderColor = 0x45c0;
 constexpr uint32_t kTxPitchEn = 1u << 31;                         // FORMAT0
 constexpr uint32_t kTxOffsetMacro = 1u << 2, kTxOffsetMicro = 1u << 3; // TX_OFFSET tiling
 // TX_FORMAT1 formats (r5xx 11.9 TX_FORMAT1.TXFORMAT)
-constexpr uint32_t kTxI8 = 0, kTx565 = 6, kTx4444 = 10, kTx1555 = 11, kTx8888 = 12;
+constexpr uint32_t kTxI8 = 0, kTx16 = 1, kTx16_16 = 4, kTx565 = 6, kTx4444 = 10, kTx1555 = 11, kTx8888 = 12;
+constexpr uint32_t kTx24_8 = 6, kTxFormatMsb = 1u << 14; // R5xx: TX_FMT_24_8 with TX_FORMAT2.TXFORMAT_MSB
 constexpr uint32_t kTxDxt1 = 15, kTxDxt3 = 16, kTxDxt5 = 17; // reserved in the manual, UNVERIFIED (Mesa r300_reg.h:1538-1540)
 constexpr uint32_t kTx3d = 1u << 25, kTxCube = 2u << 25; // TX_FORMAT1.TEX_COORD_TYPE
 constexpr uint32_t kTxSelZero = 4, kTxSelOne = 5;

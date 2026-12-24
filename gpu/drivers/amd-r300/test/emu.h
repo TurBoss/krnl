@@ -885,6 +885,15 @@ struct Card {
         if (st != 4 && (bw & 16)) zpending.push_back({slot, x0, y0}), st = 4, depth_dirty = true;
         else if (st < 2) st = 2;
     }
+    // Whether a tile of the zmask's buffer in w x h is cleared or compressed, not in memory
+    bool zmask_tiles(uint32_t w, uint32_t h) {
+        for (uint32_t y = 0; y < h; y += zgeom_tile)
+            for (uint32_t x = 0; x < w; x += zgeom_tile) {
+                const uint8_t z = zstate[zslot(int(x), int(y), zgeom_pitch, zgeom_tile)];
+                if (z < 2 || z == 4) return true;
+            }
+        return false;
+    }
     // A Z cache flush: tiles written with WR_COMP become compressed, their memory is no longer their depth
     void zflush() {
         for (const Pending& t : zpending) {
@@ -1010,7 +1019,7 @@ struct Card {
     struct Unit {
         uint32_t f0, f1, fmt, cpp, block, w, h, levels, faces, depth; // depth: layers of a volume, else 1
         uint32_t sel[4], border;
-        bool dxt_bgra, micro, pitched;
+        bool dxt_bgra, micro, pitched, msb; // msb: R5xx TX_FORMAT2.TXFORMAT_MSB
         uint64_t base, size, off[16], face[16];
         uint32_t pitch[16];
         bool macro[16];
@@ -1023,10 +1032,12 @@ struct Card {
     bool latch(uint32_t u) {
         Unit& t = unit[u];
         const uint32_t f0 = R(0x4400 + 4 * u), f1 = R(0x4440 + 4 * u), fm0 = R(0x4480 + 4 * u), fm1 = R(0x44c0 + 4 * u), fm2 = R(0x4500 + 4 * u), off = R(0x4540 + 4 * u);
-        t.f0 = f0, t.f1 = f1, t.fmt = fm1 & 31, t.border = R(0x45c0 + 4 * u);
-        static constexpr int8_t kCpp[32] = {1, -1, -1, 2, -1, -1, 2, -1, -1, -1, 2, 2, 4, -1, -1, 8, 16, 16};
+        t.f0 = f0, t.f1 = f1, t.fmt = fm1 & 31, t.border = R(0x45c0 + 4 * u), t.msb = fm2 >> 14 & 1;
+        // X16, Y16X16, 24_8 of the R5xx (r5xx TX_FORMAT1.TXFORMAT)
+        static constexpr int8_t kCpp[32] = {1, 2, -1, 2, 4, -1, 2, -1, -1, -1, 2, 2, 4, -1, -1, 8, 16, 16};
+        if (t.msb && (!r500() || t.fmt != 6)) return fail("unit %u: texture format %u with TXFORMAT_MSB", u, t.fmt), false;
         if (t.fmt >= 18 || kCpp[t.fmt] < 0) return fail("unit %u: texture format %u", u, t.fmt), false;
-        t.block = t.fmt >= 15 ? 4 : 1, t.cpp = static_cast<uint32_t>(kCpp[t.fmt]);
+        t.block = t.fmt >= 15 ? 4 : 1, t.cpp = t.msb ? 4u : static_cast<uint32_t>(kCpp[t.fmt]);
         for (int k = 0; k < 4; ++k) t.sel[k] = fm1 >> (k == 3 ? 9 : 12 + 3 * k) & 7;
         const uint32_t coord = fm1 >> 25 & 3;
         if (coord == 3) return fail("unit %u: TX_FORMAT1 %x", u, fm1), false;
@@ -1068,12 +1079,15 @@ struct Card {
     }
     Color decode(const Unit& t, const uint8_t* p, bool border) {
         double c[4] = {0, 0, 0, 0};
-        const uint32_t fmt = border && t.block > 1 ? 12 : t.fmt;
+        const uint32_t fmt = border && t.block > 1 ? 12 : t.msb ? 32 : t.fmt;
         uint32_t v = 0;
-        memcpy(&v, p, fmt == 12 || border ? 4 : fmt == 0 ? 1 : 2);
+        memcpy(&v, p, border || t.block > 1 ? 4 : t.cpp);
         auto f = [v](int shift, int bits) { return (v >> shift & ((1u << bits) - 1)) / static_cast<double>((1u << bits) - 1); };
         switch (fmt) {
         case 0: c[0] = f(0, 8); break;
+        case 1: c[0] = f(0, 16); break;
+        case 4: c[0] = f(0, 16), c[1] = f(16, 16); break;
+        case 32: c[0] = f(8, 24), c[1] = f(0, 8); break; // 24_8: the 24 bits in X as Mesa samples depth (UNVERIFIED)
         case 3: c[0] = f(0, 8), c[1] = f(8, 8); break;
         case 6: c[0] = f(0, 5), c[1] = f(5, 6), c[2] = f(11, 5); break;
         case 10: c[0] = f(0, 4), c[1] = f(4, 4), c[2] = f(8, 4), c[3] = f(12, 4); break;
@@ -1312,6 +1326,9 @@ struct Card {
             if (!latch(u)) return false;
             Unit& t = unit[u];
             if (drawn_lo < t.base + t.size && t.base < drawn_hi) fail("unit %u samples memory drawn to while it is in the caches", u);
+            // the TX reads memory, not the cleared and compressed tiles of the zmask
+            if (zowner != ~uint64_t{0} && zowner >= t.base && zowner < t.base + t.size && zmask_tiles(t.w, t.h))
+                fail("unit %u samples depth with tiles in the zmask", u);
             const uint64_t h = hash(t.base, t.size);
             Cached& c = cached[u];
             if (c.hash && c.at == t.base && c.size == t.size && c.hash != h) fail("unit %u has old texels in its cache", u);

@@ -43,6 +43,9 @@ enum class ConstKind : uint8_t {
     kOffset,     // polygon offset: factor, units in depth, the clamp as lower and upper bound of the offset
     kFbufXy,     // gl_FragCoord.xy of the RS's pixel position: x, y scale, x, y offset
     kPointXy,    // Key::pt_xy: fixed size, T direction in gl_FragCoord.y, half size range in subpixels
+    // depth compare on `unit`, results as vectors after the swizzle: `index` 0 of reference < texel, 1 of ==, 2 of >,
+    // 3 the factor of the depth itself (no compare)
+    kShadow,
 };
 struct Const {
     ConstKind kind = ConstKind::kImm;
@@ -69,6 +72,7 @@ struct Program {
     bool depth = false;  // writes the depth
     bool kills = false;
     uint16_t units = 0; // texture units sampled
+    uint16_t shadow = 0; // of them with depth compare: the depth in all components (texture_regs raw)
     uint8_t stipple = kStippleNone; // Key::stipple
     uint8_t clip = 0;               // Key::clip
     bool depth_clamp = false;       // Key::depth_clamp

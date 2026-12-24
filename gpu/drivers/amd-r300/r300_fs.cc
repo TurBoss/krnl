@@ -617,14 +617,40 @@ struct Compiler {
         push(i);
         return i.dst;
     }
+    // Constant `index` of kShadow on unit as a vector
+    Vs shadow_const(uint8_t unit, uint32_t index) {
+        Const c;
+        c.kind = ConstKind::kShadow, c.unit = unit, c.index = index;
+        const uint32_t slot = const_slot(c);
+        Vs v;
+        for (uint8_t k = 0; k < 4; ++k) v.c[k] = {kC, k, slot};
+        return v;
+    }
+    // The depth compare of GL 2.1 3.8.14 on the texel's depth dz and the reference clamped to [0, 1], then the
+    // swizzle: compare functions and swizzle in constants, two CMPs on texel - reference
+    Vs shadow_compare(uint8_t unit, CRef dz, CRef ref, uint8_t ref_mod, uint8_t mask) {
+        auto one = [](CRef c, uint8_t mod = us::kNop) {
+            Vs v;
+            v.c[0] = c, v.mod = mod;
+            return v;
+        };
+        const CRef r = res(us::kMad, 1, true, one(ref, ref_mod), one(inl(6)), one(inl(4))).c[0];
+        const CRef dif = res1(us::kMad, one(r), one(inl(6), us::kNeg), one(dz));
+        const Vs t = res(us::kCmp, mask, false, shadow_const(unit, 1), shadow_const(unit, 0), splat(dif, us::kNeg));
+        const Vs c = res(us::kCmp, mask, false, t, shadow_const(unit, 2), splat(dif));
+        return res(us::kMad, mask, false, splat(dz), shadow_const(unit, 3), c);
+    }
     bool texture(const S::Inst& in, uint32_t at) {
         if (in.unit >= kUnits) return fail("texture unit");
         if (S::has_tex_offset(in)) return fail("texel offsets");
         uint8_t n;
+        bool shadow = false;
         switch (in.target) {
         case S::TexTarget::k1D: n = 1; break;
         case S::TexTarget::k2D: case S::TexTarget::kRect: n = 2; break;
         case S::TexTarget::k3D: case S::TexTarget::kCube: n = 3; break;
+        case S::TexTarget::kShadow1D: n = 1, shadow = true; break;
+        case S::TexTarget::kShadow2D: case S::TexTarget::kShadowRect: n = 2, shadow = true; break;
         default: return fail("texture target");
         }
         for (const S::Sampler& s : m.samplers)
@@ -646,7 +672,7 @@ struct Compiler {
         }
         default: return fail("texture operation");
         }
-        const bool rect = in.target == S::TexTarget::kRect;
+        const bool rect = in.target == S::TexTarget::kRect || in.target == S::TexTarget::kShadowRect;
         if (rect && !key.r500) { // the R300 samples rectangles with normalized coordinates
             Vs scale = splat(inl(6));
             for (uint8_t k = 0; k < 2; ++k) scale.c[k] = special(ConstKind::kRectScale, in.unit, k);
@@ -655,8 +681,21 @@ struct Compiler {
             if (c.mod != us::kNop) c = plain(c, 0xc), c.c[0] = s.c[0], c.c[1] = s.c[1];
         }
         const uint8_t need = static_cast<uint8_t>((n == 1 ? 3u : (1u << n) - 1u) | (top != us::kTexLd ? 8u : 0u));
+        // the reference after the coordinates, divided by q of a projection (sw_tex.cc target_info)
+        CRef ref;
+        uint8_t ref_mod = us::kNop;
+        if (shadow) {
+            const Vs rv = arg(in.src[0], static_cast<uint8_t>(1u << n) | (in.op == Op::kTxp ? 8u : 0u));
+            ref = rv.c[n], ref_mod = rv.mod;
+            if (in.op == Op::kTxp) {
+                Vs a, q;
+                a.c[0] = ref, a.mod = ref_mod, q.c[0] = scalar(us::kRcp, rv.c[3], rv.mod);
+                ref = res1(us::kMad, a, q, splat(inl(4))), ref_mod = us::kNop;
+            }
+        }
         const uint32_t d = tex_inst(top, in.unit, coord_reg(c, need), rect && key.r500);
         out.units |= static_cast<uint16_t>(1u << in.unit);
+        if (shadow) return out.shadow |= static_cast<uint16_t>(1u << in.unit), define(in, at, shadow_compare(in.unit, vref(d, 0), ref, ref_mod, in.dst.mask), kFloat);
         Vs r;
         for (uint8_t k = 0; k < 4; ++k) r.c[k] = vref(d, k);
         return define(in, at, r, kFloat);

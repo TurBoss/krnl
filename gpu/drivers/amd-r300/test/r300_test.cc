@@ -229,6 +229,32 @@ void test_hyperz(CardKind kind) {
 }
 
 // The depth buffer of a window: gpu-srv sizes it and reads it back through the driver
+// Z24S8 words of PipeFmt with the depth the 16 bits of an R3xx/R4xx sample hold (r300_state.h tx_format), which
+// as 24 bits differs by less than 2^-24 from it: the reference compares the depth the card has
+uint32_t depth16(uint32_t v) { return (v & 0xffff00u) | (v >> 16 & 0xffu) | (v & 0xff000000u); }
+
+// A depth texture of waves in all 24 bits (z16: in 16, depth16) and stencil at random, written as glTexImage2D does
+P::Texture make_depth_texture(PipeTexTarget target, uint32_t w, uint32_t h, uint32_t at, bool z16 = false) {
+    P::Texture t;
+    t.fmt = PipeFmt::kZ24UnormS8Uint, t.target = target, t.width = w, t.height = h, t.depth = 1, t.levels = 1, t.driver_layout = true;
+    const uint64_t size = dev()->pipe_tex_size(dev(), t);
+    check(size && size <= kTexRoom, "depth texture %ux%u: %lu bytes", w, h, static_cast<unsigned long>(size));
+    place_texture(t, at, std::max(size, uint64_t{w} * h * 4));
+    std::vector<uint32_t> px(size_t{w} * h), back(px.size());
+    const double fx = 6.2831853 * (1 + rnd(3)) / w, fy = 6.2831853 * (1 + rnd(2)) / h;
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            const double v = 0.5 + 0.25 * std::sin(fx * x) + 0.25 * std::cos(fy * y + 1.0);
+            const uint32_t z = std::min(static_cast<uint32_t>(v * 16777215.0 + 0.5), 0xffffffu) | static_cast<uint32_t>(rnd(256)) << 24;
+            px[size_t{y} * w + x] = z16 ? depth16(z) : z;
+        }
+    bool ok = dev()->pipe_tex_write(dev(), t, 0, 0, 0, 0, w, h, px.data());
+    ok &= dev()->pipe_tex_read(dev(), t, 0, 0, 0, 0, w, h, back.data());
+    check(ok && back == px, "depth texture %ux%u read back", w, h);
+    memcpy(g_mem + soft::texels_at(t.mem.vram), px.data(), px.size() * 4);
+    return t;
+}
+
 void test_window_depth(CardKind kind) {
     open_card(kind);
     g_where = std::string(kCard[kind].name) + ", window depth";
@@ -267,6 +293,18 @@ void test_window_depth(CardKind kind) {
             for (uint32_t x = 0; x < part.w; ++x) bad += distance(fmt, got[y * part.w + x], want[(part.y + y) * kW + part.x + x]) > 1;
         check(ok && !bad, "%s: part of the depth of a window", kCard[kind].name);
         if (cpp != 4) continue;
+        // glCopyTexImage2D of depth: the words of the window in a depth texture, a part, then all after a fast clear
+        const P::Texture dt = make_depth_texture(PipeTexTarget::k2D, 128, 64, kTexAt);
+        auto copy = [&](const P::Rect& from) {
+            const P::Surface win = window(fmt, kDepthAt);
+            check(dev()->pipe_blit(dev(), level_of(dt, 0, 0), {0, 0, from.w, from.h}, win, from, abi::PipeFilter::kNearest, false, false),
+                  "%s: copy of window depth", kCard[kind].name);
+            std::vector<uint32_t> tex(size_t{from.w} * from.h), win_px(tex.size());
+            bool ok2 = dev()->pipe_tex_read(dev(), dt, 0, 0, 0, 0, from.w, from.h, tex.data());
+            ok2 &= gpusrv::bo_read_zs(dev(), v, from, win_px.data());
+            check(ok2 && tex == win_px, "%s: copy of window depth at %u, %u", kCard[kind].name, from.x, from.y);
+        };
+        copy({40, 30, 128, 64});
         // Z24S8 words of the card: "24-bit Integer Z, 8 bit Stencil (LSBs)" (r3xx and r5xx ZB_FORMAT), as is
         // ZB_DEPTHCLEARVALUE, the word of a tile with zmask 0 (r5xx ZB_DEPTHCLEARVALUE); the CPU reads PipeFmt words
         st->scissor_en = false, c.depth = 0.375f, c.stencil = 0x5a;
@@ -278,6 +316,10 @@ void test_window_depth(CardKind kind) {
         const uint32_t zp = (pitch + 127) / 128 * 128, raw = g_emu.load(g_r300.mc_fb_base + kDepthAt + emu::tile_at(7u * zp + 5u * 4u, zp, true, true), 4);
         check(ok && raw == word && got[0] == (6291456u | 0x5au << 24) && fb::r300::kZ24S8Codec.enc(0.375f) == (word & ~255u),
               "%s: Z24S8 word %08x, read %08x, want %08x", kCard[kind].name, raw, got[0], word);
+        c.depth = 0.625f, c.stencil = 0xa5;
+        dev()->pipe_clear(dev(), *st, c);
+        check(g.zmask_live || !g.hyperz, "%s: fast clear before a copy", kCard[kind].name);
+        copy({0, 0, 128, 64}); // the zmask to memory first
     }
 }
 
@@ -301,8 +343,10 @@ struct ProgCase {
     bool r500 = false;   // R5xx only: the R3xx/R4xx US has no derivatives
     float offset_clamp = 0.0f;
 };
-// kDrawStencil: two-sided, the stencil compared; kDrawVolume: t0 a mipmapped volume
-constexpr uint32_t kDrawIndexed = 1, kDrawConstColor = 2, kDrawStencil = 4, kDrawVolume = 8;
+// kDrawStencil: two-sided, the stencil compared; kDrawVolume: t0 a mipmapped volume; kDrawShadow: t0 a Z24S8 depth
+// texture (1D for sampler1DShadow) with a compare function of shadow samplers and a depth mode; kDrawDepthPass: t0 drawn
+// as depth buffer first, after a clear through the zmask, then sampled by a draw without depth buffer
+constexpr uint32_t kDrawIndexed = 1, kDrawConstColor = 2, kDrawStencil = 4, kDrawVolume = 8, kDrawShadow = 16, kDrawDepthPass = 32;
 const char* const kProgVs =
     "#version 120\nattribute vec4 a_pos, a_col, a_tc0, a_tc1; uniform vec4 vk[2]; varying vec4 v0, v1;\n"
     "void main() { gl_Position = a_pos; gl_FrontColor = a_col; gl_TexCoord[0] = a_tc0; gl_TexCoord[1] = a_tc1;\n"
@@ -354,6 +398,17 @@ const ProgCase kProgCases[] = {
     {"sprites ll", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = vec4(gl_PointCoord, v1.z, 1.0); }", PipePrim::kPoints, 0, false,
      abi::kPipeRsPointSprite | abi::kPipeRsPointSpriteLowerLeft},
     {"strip", kProgVs, "varying vec4 v1;\nvoid main() { gl_FragColor = v1; }", PipePrim::kTriangleStrip, 0},
+    // GL 2.1 3.8.14: the reference clamped to [0, 1], point filters as linear ones compare the filtered depth here
+    {"shadow2D", kProgVs, "uniform sampler2DShadow t0;\nvoid main() { gl_FragColor = shadow2D(t0, vec3(gl_TexCoord[0].xy, gl_TexCoord[0].z * 0.6 - 0.1)); }",
+     PipePrim::kTriangles, 1, true, 0, kDrawShadow},
+    {"shadow2DProj", kProgVs, "uniform sampler2DShadow t0;\nvoid main() { gl_FragColor = shadow2DProj(t0, vec4(gl_TexCoord[0].xy, gl_TexCoord[0].z * 0.4 + 0.3, 1.0) * gl_TexCoord[0].w) * gl_Color; }",
+     PipePrim::kTriangles, 1, true, 0, kDrawShadow},
+    {"shadow1D", kProgVs, "uniform sampler1DShadow t0;\nvoid main() { gl_FragColor = shadow1D(t0, vec3(gl_TexCoord[0].x, 0.0, gl_TexCoord[0].y * 0.5)); }",
+     PipePrim::kTriangles, 1, true, 0, kDrawShadow},
+    {"depth texture", kProgVs, "uniform sampler2D t0;\nvoid main() { gl_FragColor = texture2D(t0, gl_TexCoord[0].xy); }",
+     PipePrim::kTriangles, 1, true, 0, kDrawShadow},
+    {"shadow of drawn depth", kProgVs, "uniform sampler2DShadow t0;\nvoid main() { gl_FragColor = shadow2D(t0, vec3(gl_TexCoord[0].xy * 0.5 + 0.25, gl_TexCoord[0].z * 0.5)); }",
+     PipePrim::kTriangles, 1, true, 0, kDrawShadow | kDrawDepthPass},
     {"two-sided stencil", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangles, 0, false, 0, kDrawStencil},
     {"two-sided stencil ccw", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangleStrip, 0, false, abi::kPipeRsFrontCcw, kDrawStencil},
     {"two-sided stencil culled", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangles, 0, false, 0, kDrawStencil,
@@ -466,6 +521,34 @@ void test_programs(CardKind kind, uint32_t rounds) {
     namespace S = gpu::shader;
     constexpr uint32_t kVbAt = 10u << 20, kF = 16;
     auto f = std::make_unique<P::Fixed>();
+    // Depth of t on the card through a clear and triangles of a plain program; the reference takes it after the draw
+    const std::unique_ptr<soft::Prog> plain = soft::build(kProgVs, "void main() { gl_FragColor = gl_Color; }");
+    P::Shader* plain_hw[2] = {dev()->pipe_shader_create(dev(), plain->p.vs), dev()->pipe_shader_create(dev(), plain->p.fs)};
+    auto depth_pass = [&](const P::Texture& t) {
+        std::unique_ptr<P::State> zs(new_state(*f));
+        zs->ff = nullptr, zs->ncolor = 0, zs->zs = level_of(t, 0, 0);
+        zs->vp = {0, 0, static_cast<float>(t.width), static_cast<float>(t.height), 0, 1};
+        zs->ds.depth_test = zs->ds.depth_write = true, zs->ds.depth_func = abi::PipeCompare::kLess;
+        P::Clear zc;
+        zc.mask = abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks, zc.depth = frnd(0.6f, 1.0f);
+        check(dev()->pipe_clear(dev(), *zs, zc), "%s: clear of the depth texture", g_where.c_str());
+        check(g_r300.pipe->zmask_live, "%s: clear of the depth texture through the zmask", g_where.c_str());
+        constexpr uint32_t kZbAt = (11u << 20), kVerts = 12, kF = 16;
+        std::vector<float> v(size_t{kVerts} * kF);
+        for (uint32_t i = 0; i < kVerts; ++i) {
+            float* o = &v[size_t{i} * kF];
+            o[0] = frnd(-1.2f, 1.2f), o[1] = frnd(-1.2f, 1.2f), o[2] = frnd(-0.8f, 0.8f), o[3] = 1.0f;
+            for (int k = 4; k < 16; ++k) o[k] = 0.5f;
+        }
+        memcpy(g_emu.vram.data() + kZbAt, v.data(), v.size() * 4);
+        zs->nattrib = 4;
+        for (uint32_t a = 0; a < 4; ++a) zs->attrib[a] = {static_cast<uint8_t>(a == 0 ? 0 : a == 1 ? 3 : 6 + a), 0, PipeFmt::kR32G32B32A32Float, 16u * a};
+        zs->vs = plain_hw[0], zs->fs = plain_hw[1], zs->vs_ir = &plain->p.vs, zs->fs_ir = &plain->p.fs;
+        zs->vb[0] = {{kZbAt, v.size() * 4}, kF * 4, 0};
+        P::Draw d;
+        d.prim = PipePrim::kTriangles, d.count = kVerts;
+        check(dev()->pipe_draw(dev(), *zs, d), "%s: depth pass", g_where.c_str());
+    };
     for (const ProgCase& pc : kProgCases) {
         if (pc.r500 && kind != kRv515 && kind != kR520) continue;
         g_where = std::string(kCard[kind].name) + ", program " + pc.name;
@@ -511,6 +594,24 @@ void test_programs(CardKind kind, uint32_t rounds) {
                 b.samp.min = b.samp.mag = abi::PipeFilter::kLinear;
                 // levels to 1 x 1 x 1, the wrap modes of each axis at random; linear filters, as point filters and
                 // nearest levels have ties of fp24 against fp32 (the fixed function scenes take them)
+                if (u == 0 && (pc.draw & kDrawShadow)) {
+                    const bool one_d = strstr(pc.fs, "sampler1D");
+                    b.tex = make_depth_texture(one_d ? PipeTexTarget::k1D : PipeTexTarget::k2D, 64, one_d ? 1 : 32, kTexAt, kind != kRv515 && kind != kR520);
+                    b.samp.min = b.samp.mag = abi::PipeFilter::kNearest, b.samp.mip = abi::PipeMipFilter::kNone;
+                    constexpr abi::PipeWrap kWraps[4] = {abi::PipeWrap::kRepeat, abi::PipeWrap::kMirroredRepeat, abi::PipeWrap::kClampToEdge,
+                                                         abi::PipeWrap::kClampToBorder};
+                    for (abi::PipeWrap& w : b.samp.wrap) w = kWraps[rnd(4)];
+                    b.samp.border[0] = frnd(0.0f, 1.0f);
+                    // mostly functions of pictures with both results
+                    constexpr PipeCompare kSplit[4] = {PipeCompare::kLess, PipeCompare::kLessEqual, PipeCompare::kGreater, PipeCompare::kGreaterEqual};
+                    const uint32_t func = rnd(4) ? static_cast<uint32_t>(kSplit[rnd(4)]) : static_cast<uint32_t>(rnd(8));
+                    b.samp.compare = strstr(pc.fs, "Shadow") ? func : abi::kPipeNone;
+                    // GL_DEPTH_TEXTURE_MODE luminance, intensity, alpha, red of (d, 0, 0, 1)
+                    constexpr uint8_t kModes[4][4] = {{0, 0, 0, 5}, {0, 0, 0, 0}, {4, 4, 4, 0}, {0, 4, 4, 5}};
+                    memcpy(b.tex.swizzle, kModes[rnd(4)], 4);
+                    if (pc.draw & kDrawDepthPass) depth_pass(b.tex);
+                    continue;
+                }
                 if (u == 0 && (pc.draw & kDrawVolume)) {
                     b.tex = make_texture(PipeTexTarget::k3D, 16, 8, PipeFmt::kB8G8R8A8Unorm, 5, kTexAt, 4);
                     b.samp.mip = abi::PipeMipFilter::kLinear;
@@ -522,6 +623,7 @@ void test_programs(CardKind kind, uint32_t rounds) {
                 b.samp.mip = abi::PipeMipFilter::kNone;
                 b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kRepeat;
             }
+        if (pc.draw & kDrawDepthPass) st->zs = {}; // which would take the zmask to memory
         // uniforms: random vec4s for every constant buffer of both stages
         std::vector<std::vector<float>> cb;
         const S::Module* mods[2] = {&pr->p.vs, &pr->p.fs};
@@ -592,7 +694,14 @@ void test_programs(CardKind kind, uint32_t rounds) {
         const bool ok = dev()->pipe_draw(dev(), *st, d);
         if (no_fbuf) dev()->hw_set(dev(), "fbufxy", 6, 1);
         check(ok, "%s: draw", g_where.c_str());
-        // the reference
+        // the reference, with the depth the card drew (after the draw, which took the zmask to memory)
+        if (pc.draw & kDrawDepthPass) {
+            const P::Texture& t = st->tex[1][pr->unit[0]].tex;
+            std::vector<uint32_t> px(size_t{t.width} * t.height);
+            check(dev()->pipe_tex_read(dev(), t, 0, 0, 0, 0, t.width, t.height, px.data()), "%s: drawn depth", g_where.c_str());
+            for (uint32_t& w : px) w = kind != kRv515 && kind != kR520 ? depth16(w) : w;
+            memcpy(g_mem + soft::texels_at(t.mem.vram), px.data(), px.size() * 4);
+        }
         auto rs = std::make_unique<P::State>(*st);
         const auto base = reinterpret_cast<uintptr_t>(g_mem);
         rs->color[0] = soft::tight(st->color[0]), rs->zs = soft::tight(st->zs);
@@ -702,6 +811,7 @@ void test_programs(CardKind kind, uint32_t rounds) {
         for (P::Shader* h : hw) dev()->pipe_shader_destroy(dev(), h);
         for (void* p : sw) gpusrv::g_sw_backend.shader_destroy(p);
     }
+    for (P::Shader* h : plain_hw) dev()->pipe_shader_destroy(dev(), h);
 }
 
 // Occlusion queries: the samples of counted draws through HiZ, clears and uncounted draws between them, a draw

@@ -27,9 +27,12 @@ constexpr uint32_t kTilingMacroMicro = 1;
 
 // --- Texture and target layout (r5xx 2 and 4, Mesa r300_texture_desc.c:25-300) ---
 
-// TX_FORMAT1.TXFORMAT, 0xff: not sampled
-inline uint32_t tx_format(PipeFmt f) {
+// TX_FORMAT1.TXFORMAT, 0xff: not sampled. Depth: Z16 as X16; Z24S8 as 16_16 on the R3xx/R4xx, which have no 24-bit
+// format, the depth's upper 16 bits in Y; R5xx as TX_FMT_24_8 (Mesa r300_texture.c:249-256)
+inline uint32_t tx_format(PipeFmt f, bool r500 = false) {
     switch (f) {
+    case PipeFmt::kZ16Unorm: return kTx16;
+    case PipeFmt::kZ24UnormS8Uint: return r500 ? kTx24_8 : kTx16_16;
     case PipeFmt::kB8G8R8A8Unorm: case PipeFmt::kR8G8B8A8Unorm: return kTx8888;
     case PipeFmt::kB5G6R5Unorm: return kTx565;
     case PipeFmt::kB4G4R4A4Unorm: return kTx4444;
@@ -43,6 +46,9 @@ inline uint32_t tx_format(PipeFmt f) {
     }
 }
 inline bool sampled_fmt(PipeFmt f) { return tx_format(f) != 0xffu; }
+inline uint32_t tx_format_msb(PipeFmt f, bool r500) { return r500 && f == PipeFmt::kZ24UnormS8Uint ? kTxFormatMsb : 0u; }
+// The component of a depth format that holds the depth: X, Y of the R3xx/R4xx Z24S8 (Mesa r300_state_derived.c:872-884)
+inline uint32_t tx_depth_comp(PipeFmt f, bool r500) { return f == PipeFmt::kZ24UnormS8Uint && !r500 ? 1u : 0u; }
 // RB3D_COLORPITCH.COLORFORMAT, 0: not a target
 inline uint32_t cb_format(PipeFmt f) {
     switch (f) {
@@ -229,9 +235,11 @@ struct Regs {
 // --- Texture units (r5xx 11.9 TX_FILTER0/1, TX_FORMAT0/1/2, TX_OFFSET) ---
 
 // Component selects of TX_FORMAT1, red to alpha; components count from the low bits (r5xx TX_FORMAT1.SEL_*)
-inline uint32_t tx_selects(PipeFmt f, bool dxt_swizzle) {
+// Depth as (d, 0, 0, 1)
+inline uint32_t tx_selects(PipeFmt f, bool dxt_swizzle, bool r500 = false) {
     auto sel = [](uint32_t r, uint32_t g, uint32_t b, uint32_t a) { return a << 9 | r << 12 | g << 15 | b << 18; };
     switch (f) {
+    case PipeFmt::kZ16Unorm: case PipeFmt::kZ24UnormS8Uint: return sel(tx_depth_comp(f, r500), kTxSelZero, kTxSelZero, kTxSelOne);
     case PipeFmt::kR8G8B8A8Unorm: return sel(0, 1, 2, 3);
     case PipeFmt::kB5G6R5Unorm: return sel(2, 1, 0, kTxSelOne);
     case PipeFmt::kR8Unorm: return sel(0, kTxSelZero, kTxSelZero, kTxSelOne);
@@ -258,11 +266,13 @@ inline uint32_t tx_swizzle(uint32_t selects, const uint8_t* swizzle) {
 // TX_BORDER_COLOR in the texture's format (r5xx 11.9), as GL 4.6 8.14.2 (GL 2.1 3.8.8) asks: "the values of
 // TEXTURE_BORDER_COLOR are interpreted as an RGBA color to match the texture's internal format"; DXT in the order
 // of its decoded components, RGBA without the swizzle of the R400 (UNVERIFIED)
-inline uint32_t tx_border(PipeFmt f, const float* rgba, bool dxt_swizzle) {
+inline uint32_t tx_border(PipeFmt f, const float* rgba, bool dxt_swizzle, bool r500 = false) {
     float c[4];
     pipe::fmt_border(f, rgba, c);
     auto q = [&c](uint32_t i, uint32_t bits) { return static_cast<uint32_t>(fm::iround(fm::clamp(c[i], 0.0f, 1.0f) * float((1u << bits) - 1u))); };
     switch (f) {
+    case PipeFmt::kZ16Unorm: return q(0, 16);
+    case PipeFmt::kZ24UnormS8Uint: return r500 ? q(0, 24) << 8 : q(0, 16) << 16;
     case PipeFmt::kR8G8B8A8Unorm: return q(0, 8) | q(1, 8) << 8 | q(2, 8) << 16 | q(3, 8) << 24;
     case PipeFmt::kB5G6R5Unorm: return q(2, 5) | q(1, 6) << 5 | q(0, 5) << 11;
     case PipeFmt::kB5G5R5A1Unorm: return q(2, 5) | q(1, 5) << 5 | q(0, 5) << 10 | q(3, 1) << 15;
@@ -302,6 +312,7 @@ inline void tx_levels(const pipe::TexBinding& b, uint32_t& first, uint32_t& last
 
 inline bool texture_ok(const pipe::Texture& t, uint32_t max_dim) {
     const bool rect = t.target == PipeTexTarget::kRect, volume = t.target == PipeTexTarget::k3D;
+    if (t.stencil || (depth_fmt(t.fmt) && (volume || t.target == PipeTexTarget::kCube))) return false;
     if (!sampled_fmt(t.fmt) || t.width > max_dim || t.height > max_dim || (volume && (t.depth > max_dim || !pow2(t.depth)))) return false;
     if (t.tiling) return t.tiling == kTilingMacroMicro && !volume;
     return t.driver_layout && (rect || (pow2(t.width) && pow2(t.height)));
@@ -311,8 +322,9 @@ struct TexRegs {
     uint32_t filter0, filter1, format0, format1, format2, offset, border, us_format;
 };
 
-// The registers of a binding; base: the GPU address of video memory
-inline TexRegs texture_regs(const pipe::TexBinding& b, uint32_t unit, uint32_t base, bool rv350, bool r400_up) {
+// The registers of a binding; base: the GPU address of video memory; raw: a depth format's depth in all components,
+// without the swizzle, for a program's depth compare
+inline TexRegs texture_regs(const pipe::TexBinding& b, uint32_t unit, uint32_t base, bool rv350, bool r400_up, bool r500, bool raw = false) {
     const pipe::Texture& t = b.tex;
     const pipe::Sampler& s = b.samp;
     const bool cube = t.target == PipeTexTarget::kCube, rect = t.target == PipeTexTarget::kRect, volume = t.target == PipeTexTarget::k3D;
@@ -336,11 +348,13 @@ inline TexRegs texture_regs(const pipe::TexBinding& b, uint32_t unit, uint32_t b
     const bool pitched = rect || t.tiling;
     const uint32_t txdepth = volume ? log2_floor(Layout::dim(layout.depth, first)) << 22 : 0u; // TX_FORMAT0.TXDEPTH
     r.format0 = ((w - 1u) & 0x7ffu) | ((h - 1u) & 0x7ffu) << 11 | txdepth | (last - first) << 26 | (pitched ? kTxPitchEn : 0u);
-    r.format1 = tx_format(t.fmt) | tx_swizzle(tx_selects(t.fmt, r400_up), t.swizzle) | (cube ? kTxCube : volume ? kTx3d : 0u);
-    r.format2 = (pitched ? (pitch_texels - 1u) & 0x3fffu : 0u) | ((w - 1u) >> 11 & 1u) << 15 | ((h - 1u) >> 11 & 1u) << 16;
+    const uint32_t dc = tx_depth_comp(t.fmt, r500);
+    const uint32_t sel = raw && depth_fmt(t.fmt) ? dc << 9 | dc << 12 | dc << 15 | dc << 18 : tx_swizzle(tx_selects(t.fmt, r400_up, r500), t.swizzle);
+    r.format1 = tx_format(t.fmt, r500) | sel | (cube ? kTxCube : volume ? kTx3d : 0u);
+    r.format2 = (pitched ? (pitch_texels - 1u) & 0x3fffu : 0u) | ((w - 1u) >> 11 & 1u) << 15 | ((h - 1u) >> 11 & 1u) << 16 | tx_format_msb(t.fmt, r500);
     const uint32_t at = base + static_cast<uint32_t>(t.mem.vram) + layout.offset(first);
     r.offset = at | (layout.macro(first) ? kTxOffsetMacro : 0u) | (layout.tiled_micro(first) ? kTxOffsetMicro : 0u);
-    r.border = tx_border(t.fmt, s.border, r400_up);
+    r.border = tx_border(t.fmt, s.border, r400_up, r500);
     r.us_format = ((w - 1u) & 0x7ffu) | ((h - 1u) & 0x7ffu) << 11 | txdepth; // UNVERIFIED depth: Mesa r300_texture.c:1056
     return r;
 }
