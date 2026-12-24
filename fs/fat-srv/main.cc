@@ -10,10 +10,12 @@
 #include "common/ring_client.h"
 #include "common/vec.h"
 #include "abi/endian.h"
+#include "fs/fat.h"
 #include "exfat_write.h"
 
 namespace {
 
+using namespace fat;
 using abi::rd_le16;
 using abi::rd_le32;
 using abi::wr_le16;
@@ -24,52 +26,12 @@ char* map_client_shm(abi::IoRing& ring, uint32_t shm_id, uint32_t off = 0, uint3
     return w.map(ring, shm_id, off, len);
 }
 
-// FAT entries of 12 and 16 bits are widened to these values of FAT32.
-constexpr uint32_t kFatEoc  = 0x0FFFFFF8u;
-constexpr uint32_t kFatMask = 0x0FFFFFFFu;
-constexpr uint8_t  kAttrReadOnly = 0x01u;
-constexpr uint8_t  kAttrVolumeId = 0x08u;
-constexpr uint8_t  kAttrLfn      = 0x0Fu;
-constexpr uint8_t  kAttrDir      = 0x10u;
-constexpr uint8_t  kAttrArchive  = 0x20u;
-
-char to_upper(char c) {
-    return (c >= 'a' && c <= 'z') ? static_cast<char>(c - 'a' + 'A') : c;
-}
-
 bool name_eq_ci(const char* a, size_t alen, const char* b, size_t blen) {
     if (alen != blen) return false;
     for (size_t i = 0; i < alen; ++i) {
         if (to_upper(a[i]) != to_upper(b[i])) return false;
     }
     return true;
-}
-
-bool is_dot_or_dotdot(const char* s, size_t n) {
-    return (n == 1 && s[0] == '.') || (n == 2 && s[0] == '.' && s[1] == '.');
-}
-
-uint8_t lfn_checksum(const uint8_t sname[11]) {
-    uint8_t sum = 0;
-    for (int i = 0; i < 11; ++i) {
-        sum = static_cast<uint8_t>(((sum & 1u) ? 0x80u : 0u) + (sum >> 1) + sname[i]);
-    }
-    return sum;
-}
-
-void format_short_name(const uint8_t raw[11], char* out, size_t* out_len) {
-    size_t n = 0;
-    size_t base_end = 8;
-    while (base_end > 0 && raw[base_end - 1] == ' ') --base_end;
-    for (size_t i = 0; i < base_end; ++i) out[n++] = static_cast<char>(raw[i]);
-    size_t ext_end = 3;
-    while (ext_end > 0 && raw[8 + ext_end - 1] == ' ') --ext_end;
-    if (ext_end > 0) {
-        out[n++] = '.';
-        for (size_t i = 0; i < ext_end; ++i) out[n++] = static_cast<char>(raw[8 + i]);
-    }
-    out[n] = '\0';
-    *out_len = n;
 }
 
 bool is_valid_83_char(char c) {
@@ -128,27 +90,13 @@ struct DirEntryLoc : exfat::File {
     uint32_t tail_clus = 0; // cluster containing the last byte, once known
 };
 
-struct Fat32Fs {
+struct Fat32Fs : Geometry {
     exfat::WritableVolume ex;
     abi::IoRing* ring;
     int32_t  blk_fd;
     uint32_t shm_id;
     char*    shm_buf;
 
-    uint32_t bytes_per_sec;
-    uint32_t sec_per_clus;
-    uint32_t clus_size;
-    uint32_t rsvd_sec_cnt;
-    uint32_t num_fats;
-    uint32_t fat_sz;
-    uint32_t fat_bits;     // 12, 16 or 32
-    uint32_t root_clus;    // 0 on FAT12 and FAT16: the root is the fixed region below
-    uint32_t root_sec;
-    uint32_t root_entries;
-    uint32_t total_sec;
-    uint32_t data_start_sec;
-    uint32_t max_clus;
-    uint32_t fs_info; // sector of the free cluster count, 0 once that is marked as unknown
     uint32_t alloc_hint;
     bool     mounted;
     bool     trim_disabled;
@@ -307,57 +255,10 @@ struct Fat32Fs {
             }
             return true;
         }
-        const uint16_t bps = rd_le16(bpb + 11);
-        const uint8_t  spc = bpb[13];
-        const uint16_t rsvd = rd_le16(bpb + 14);
-        const uint8_t  nfats = bpb[16];
-        const uint16_t root_cnt = rd_le16(bpb + 17);
-        const uint16_t fsz16 = rd_le16(bpb + 22);
-        const uint32_t tot16 = rd_le16(bpb + 19);
-        const uint32_t tot32 = rd_le32(bpb + 32);
-        const uint32_t fsz32 = rd_le32(bpb + 36);
-        const uint32_t rclus = rd_le32(bpb + 44);
-        if (bps != 512u || spc == 0 || (spc & (spc - 1u)) != 0 || spc > 64u) return false;
-        if (rsvd == 0 || nfats == 0 || nfats > 4u) return false;
-        const uint32_t fsz = fsz16 != 0 ? fsz16 : fsz32;
-        const uint32_t root_secs = (root_cnt * 32u + 511u) / 512u;
-        const uint32_t tot = (tot16 != 0) ? tot16 : tot32;
-        const uint64_t first_data = rsvd + uint64_t{nfats} * fsz + root_secs;
-        if (fsz == 0 || tot <= first_data) return false;
-        const uint32_t data_start = static_cast<uint32_t>(first_data);
-        const uint32_t clus_cnt = (tot - data_start) / spc;
-        // The count of clusters decides the type. A volume without a 16-bit FAT size and
-        // a fixed root can only be laid out as FAT32, whatever its count.
-        const uint32_t bits = (fsz16 == 0 && root_cnt == 0) ? 32u : clus_cnt < 4085u ? 12u : clus_cnt < 65525u ? 16u : 0u;
-        if (bits == 32u) {
-            if (rclus < 2u || clus_cnt < 16u) return false;
-        } else {
-            if (bits == 0u || fsz16 == 0 || root_cnt == 0 || clus_cnt == 0u) return false;
-            if (bpb[21] != 0xF0u && bpb[21] < 0xF8u) return false;
-            if (uint64_t{fsz} * 4096u / bits < clus_cnt + 2u) return false;
-        }
-
-        bytes_per_sec  = bps;
-        sec_per_clus   = spc;
-        clus_size      = static_cast<uint32_t>(bps) * spc;
-        rsvd_sec_cnt   = rsvd;
-        fs_info = bits == 32u && rd_le16(bpb + 48) < rsvd ? rd_le16(bpb + 48) : 0;
-        num_fats       = nfats;
-        fat_sz         = fsz;
-        fat_bits       = bits;
-        root_clus      = bits == 32u ? rclus : 0u;
-        root_sec       = data_start - root_secs;
-        root_entries   = bits == 32u ? 0u : root_cnt;
-        total_sec      = tot;
-        data_start_sec = data_start;
-        max_clus       = clus_cnt + 2u;
-        alloc_hint     = 2u;
-        mounted        = true;
+        if (!parse(bpb)) return false;
+        alloc_hint = 2u;
+        mounted = true;
         return true;
-    }
-
-    uint32_t clus_to_sec(uint32_t clus) const {
-        return data_start_sec + (clus - 2u) * sec_per_clus;
     }
 
     // Bytes of FAT copy `fat` at `off`; a 12-bit entry may lie across two sectors.
@@ -375,23 +276,16 @@ struct Fat32Fs {
         return true;
     }
 
-    uint32_t fat_entry_off(uint32_t clus) const { return fat_bits == 12u ? clus + clus / 2u : clus * (fat_bits / 8u); }
-    uint32_t fat_entry_len() const { return fat_bits == 32u ? 4u : 2u; }
-    uint32_t fat_entry_mask() const { return fat_bits == 32u ? kFatMask : (1u << fat_bits) - 1u; }
-
-    // An entry as on FAT32: the bad cluster mark and the end of chain marks of FAT12 and FAT16 are widened.
     bool fat_read(uint32_t clus, uint32_t& val) {
         uint8_t b[4]{};
         if (!fat_io(false, 0, fat_entry_off(clus), b, fat_entry_len())) return false;
-        const uint32_t mask = fat_entry_mask();
-        val = (fat_bits == 12u && (clus & 1u) ? rd_le32(b) >> 4 : rd_le32(b)) & mask;
-        if (val >= mask - 8u) val |= kFatMask ^ mask;
+        val = fat_decode(clus, rd_le32(b));
         return true;
     }
 
     uint32_t fat_get(uint32_t clus) {
         uint32_t val = 0;
-        return clus >= 2u && clus < max_clus && fat_read(clus, val) ? val : kFatEoc;
+        return clus >= 2u && clus < max_clus && fat_read(clus, val) ? val : kEoc;
     }
 
     bool count_free_clusters() {
@@ -400,7 +294,7 @@ struct Fat32Fs {
         if (ex.fat) {
             if (!ex.count_free(*this, count)) return false;
         } else {
-            if (max_clus > uint64_t{fat_sz} * 4096u / fat_bits) return false;
+            if (!fat_holds_all()) return false;
             for (uint32_t c = 2, val = 0; fat_bits != 32u && c < max_clus; ++c) {
                 if (!fat_read(c, val)) return false;
                 count += val == 0u;
@@ -409,7 +303,7 @@ struct Fat32Fs {
                 const uint8_t* p = sec_get(rsvd_sec_cnt + c / 128);
                 if (!p) return false;
                 do {
-                    count += (rd_le32(p + c % 128 * 4) & kFatMask) == 0;
+                    count += (rd_le32(p + c % 128 * 4) & kEntryMask) == 0;
                     ++c;
                 } while (c < max_clus && c % 128);
             }
@@ -423,19 +317,17 @@ struct Fat32Fs {
         if (clus < 2u || clus >= max_clus) return false;
         space_known = false;
         if (uint8_t* const info = fs_info ? sec_get(fs_info) : nullptr) {
-            if (rd_le32(info) == 0x41615252u && rd_le32(info + 484) == 0x61417272u) {
-                wr_le32(info + 488, 0xFFFFFFFFu); // free clusters: unknown from now on
+            if (is_info_sector(info)) {
+                wr_le32(info + kInfoFree, kInfoUnknown); // free clusters: unknown from now on
                 if (!sec_write(fs_info, info)) return false;
             }
             fs_info = 0;
         }
-        const uint32_t off = fat_entry_off(clus), len = fat_entry_len(), mask = fat_entry_mask();
-        const uint32_t shift = fat_bits == 12u && (clus & 1u) ? 4u : 0u;
+        const uint32_t off = fat_entry_off(clus), len = fat_entry_len();
         for (uint32_t f = 0; f < num_fats; ++f) {
             uint8_t b[4]{};
             if (!fat_io(false, f, off, b, len)) return false;
-            // The reserved bits of FAT32 and the neighbour of a 12-bit entry stay.
-            wr_le32(b, (rd_le32(b) & ~(mask << shift)) | ((val & mask) << shift));
+            wr_le32(b, fat_encode(clus, rd_le32(b), val));
             if (!fat_io(true, f, off, b, len)) return false;
         }
         return true;
@@ -447,7 +339,7 @@ struct Fat32Fs {
             const uint32_t end = (pass == 0) ? max_clus : alloc_hint;
             for (uint32_t c = start; c < end; ++c) {
                 if (fat_get(c) == 0u) {
-                    if (!fat_set(c, 0x0FFFFFFFu)) return 0;
+                    if (!fat_set(c, kLast)) return 0;
                     if (zero && !transfer(true, clus_to_sec(c), nullptr, nullptr, clus_size)) {
                         (void)fat_set(c, 0u);
                         return 0;
@@ -463,7 +355,7 @@ struct Fat32Fs {
     uint32_t next_write_cluster(uint32_t current, bool zero) {
         const uint32_t next = fat_get(current);
         if (next >= 2u && next < max_clus) return next;
-        if (next >= 2u && next < kFatEoc) return 0;
+        if (next >= 2u && next < kEoc) return 0;
         const uint32_t added = alloc_cluster(zero);
         return added != 0u && fat_set(current, added) ? added : 0u;
     }
@@ -499,7 +391,7 @@ struct Fat32Fs {
                 run_start = c;
                 run_len = 1u;
             }
-            if (next >= kFatEoc || next < 2u) break;
+            if (next >= kEoc || next < 2u) break;
             c = next;
         }
         if (run_len > 0u) discard_clusters(run_start, run_len);
@@ -517,7 +409,7 @@ struct Fat32Fs {
             if (clus >= fs.max_clus) return 0;
             if (at == fs.sec_per_clus) {
                 const uint32_t link = fs.fat_get(clus);
-                ended = link >= kFatEoc || link < 2u;
+                ended = link >= kEoc || link < 2u;
                 if (ended || link >= fs.max_clus || ++guard >= fs.max_clus) return 0;
                 clus = link;
                 at = 0;
@@ -529,16 +421,9 @@ struct Fat32Fs {
     // Entries a directory can have: the fixed root cannot grow.
     uint32_t dir_capacity(uint32_t dir_clus) const { return dir_clus < 2u ? root_entries : UINT32_MAX; }
 
-    uint32_t entry_clus(const uint8_t* e) const {
-        return (fat_bits == 32u ? static_cast<uint32_t>(rd_le16(e + 20)) << 16 : 0u) | rd_le16(e + 26);
-    }
-
     // Lookup a single directory component inside dir_clus (handles both VFAT LFN and 8.3).
     bool dir_lookup(uint32_t dir_clus, const char* name, size_t nlen, DirEntryLoc* out) {
-        char lfn_buf[260]{};
-        bool lfn_active = false;
-        uint8_t lfn_cksum = 0;
-        uint32_t lfn_start = 0;
+        LongName lfn;
         uint32_t idx = 0;
         DirSectors dir{*this, dir_clus};
         for (uint32_t at; (at = dir.next()) != 0u;) {
@@ -547,42 +432,17 @@ struct Fat32Fs {
             for (uint32_t off = 0; off < 512; off += 32, ++idx) {
                 const uint8_t* e = sec + off;
                 if (e[0] == 0x00u) return false;
-                if (e[0] == 0xE5u) { lfn_active = false; continue; }
+                if (e[0] == kDirFree) { lfn.clear(); continue; }
                 if (e[11] == kAttrLfn) {
-                    const uint8_t seq = e[0] & 0x1Fu;
-                    if (e[0] & 0x40u) {
-                        for (size_t k = 0; k < sizeof(lfn_buf); ++k) lfn_buf[k] = 0;
-                        lfn_active = (seq >= 1 && seq <= 20);
-                        lfn_cksum = e[13];
-                        lfn_start = idx;
-                    }
-                    if (lfn_active && seq >= 1 && seq <= 20 && e[13] == lfn_cksum) {
-                        const size_t pos = static_cast<size_t>(seq - 1u) * 13u;
-                        static constexpr uint8_t kOffs[13] = {1,3,5,7,9, 14,16,18,20,22,24, 28,30};
-                        for (size_t k = 0; k < 13; ++k) {
-                            const uint16_t ch = rd_le16(e + kOffs[k]);
-                            if (ch == 0x0000u || ch == 0xFFFFu) {
-                                if (pos + k < sizeof(lfn_buf)) lfn_buf[pos + k] = '\0';
-                                break;
-                            }
-                            if (pos + k < sizeof(lfn_buf) - 1) {
-                                lfn_buf[pos + k] = (ch < 128u) ? static_cast<char>(ch) : '?';
-                            }
-                        }
-                    }
+                    (void)lfn.add(e, idx);
                     continue;
                 }
-                if (e[11] & kAttrVolumeId) { lfn_active = false; continue; }
+                if (e[11] & kAttrVolumeId) { lfn.clear(); continue; }
                 char sname[16];
-                size_t slen = 0;
-                format_short_name(e, sname, &slen);
-                bool matched = name_eq_ci(sname, slen, name, nlen);
-                if (!matched && lfn_active && lfn_checksum(e) == lfn_cksum) {
-                    const size_t llen = usr::cstr_len(lfn_buf);
-                    matched = name_eq_ci(lfn_buf, llen, name, nlen);
-                }
-                const bool had_lfn = (lfn_active && lfn_checksum(e) == lfn_cksum);
-                lfn_active = false;
+                const size_t slen = format_short_name(e, sname);
+                const bool had_lfn = lfn.belongs_to(e);
+                const bool matched = name_eq_ci(sname, slen, name, nlen) || (had_lfn && name_eq_ci(lfn.text, lfn.length(), name, nlen));
+                lfn.clear();
                 if (matched) {
                     out->dir_clus      = dir_clus;
                     out->entry_sec     = at;
@@ -590,7 +450,7 @@ struct Fat32Fs {
                     out->first_clus    = entry_clus(e);
                     out->size          = rd_le32(e + 28);
                     out->attr          = e[11];
-                    out->lfn_start_idx = had_lfn ? lfn_start : idx;
+                    out->lfn_start_idx = had_lfn ? lfn.start : idx;
                     out->short_idx     = idx;
                     return true;
                 }
@@ -670,7 +530,7 @@ struct Fat32Fs {
         uint32_t c = dir_clus;
         for (uint32_t k = 0; dir_clus >= 2u && k < idx / epc; ++k) {
             uint32_t next = fat_get(c);
-            if (next >= kFatEoc || next < 2u) {
+            if (next >= kEoc || next < 2u) {
                 next = grow ? alloc_cluster() : 0u;
                 if (next == 0) return nullptr;
                 fat_set(c, next);
@@ -707,13 +567,12 @@ struct Fat32Fs {
             for (uint32_t u = 1;; ++u) {
                 make_short_name(name, nlen, u < 5 ? u : 100000 + (hash + u) % 900000, sname);
                 char tmp[16];
-                size_t tl = 0;
-                format_short_name(sname, tmp, &tl);
+                const size_t tl = format_short_name(sname, tmp);
                 DirEntryLoc dummy{};
                 if (!dir_lookup(dir_clus, tmp, tl, &dummy)) break;
             }
         }
-        const uint32_t lfn_cnt = exact ? 0u : static_cast<uint32_t>((nlen + 12u) / 13u);
+        const uint32_t lfn_cnt = exact ? 0u : static_cast<uint32_t>((nlen + kLfnChars - 1u) / kLfnChars);
         const uint32_t need = lfn_cnt + 1u;
 
         // Find `need` contiguous free slots in dir_clus chain.
@@ -742,7 +601,6 @@ struct Fat32Fs {
         if (!found) return false;
 
         const uint8_t cksum = lfn_checksum(sname);
-        static constexpr uint8_t kOffs[13] = {1,3,5,7,9, 14,16,18,20,22,24, 28,30};
         for (uint32_t k = 0; k < lfn_cnt; ++k) {
             const uint32_t seq = lfn_cnt - k;
             uint8_t le[32]{};
@@ -754,7 +612,7 @@ struct Fat32Fs {
                 uint16_t ch = 0xFFFFu;
                 if (base_ch + j < nlen) ch = static_cast<uint8_t>(name[base_ch + j]);
                 else if (base_ch + j == nlen) ch = 0x0000u;
-                wr_le16(le + kOffs[j], ch);
+                wr_le16(le + kLfnAt[j], ch);
             }
             if (!dir_write_at(dir_clus, run_start + k, le)) return false;
         }
@@ -811,8 +669,7 @@ struct Fat32Fs {
                 if (e[0] == 0x00u) return true;
                 if (e[0] == 0xE5u || e[11] == kAttrLfn || (e[11] & kAttrVolumeId)) continue;
                 char sn[16];
-                size_t sl = 0;
-                format_short_name(e, sn, &sl);
+                const size_t sl = format_short_name(e, sn);
                 if (!is_dot_or_dotdot(sn, sl)) return false;
             }
         }
@@ -842,9 +699,7 @@ struct Fat32Fs {
     }
 
     bool list_dir(uint32_t dir_clus, usr::DirText& out) {
-        char lfn_buf[260]{};
-        bool lfn_active = false;
-        uint8_t lfn_cksum = 0;
+        LongName lfn;
         DirSectors dir{*this, dir_clus};
         for (uint32_t at; (at = dir.next()) != 0u;) {
             uint8_t sec[512];
@@ -852,41 +707,18 @@ struct Fat32Fs {
             for (uint32_t off = 0; off < 512; off += 32) {
                 const uint8_t* e = sec + off;
                 if (e[0] == 0x00u) return true;
-                if (e[0] == 0xE5u) { lfn_active = false; continue; }
+                if (e[0] == kDirFree) { lfn.clear(); continue; }
                 if (e[11] == kAttrLfn) {
-                    const uint8_t seq = e[0] & 0x1Fu;
-                    if (e[0] & 0x40u) {
-                        for (size_t k = 0; k < sizeof(lfn_buf); ++k) lfn_buf[k] = 0;
-                        lfn_active = (seq >= 1 && seq <= 20);
-                        lfn_cksum = e[13];
-                    }
-                    if (lfn_active && seq >= 1 && seq <= 20 && e[13] == lfn_cksum) {
-                        const size_t bp = static_cast<size_t>(seq - 1u) * 13u;
-                        static constexpr uint8_t kOffs[13] = {1,3,5,7,9, 14,16,18,20,22,24, 28,30};
-                        for (size_t k = 0; k < 13; ++k) {
-                            const uint16_t ch = rd_le16(e + kOffs[k]);
-                            if (ch == 0x0000u || ch == 0xFFFFu) {
-                                if (bp + k < sizeof(lfn_buf)) lfn_buf[bp + k] = '\0';
-                                break;
-                            }
-                            if (bp + k < sizeof(lfn_buf) - 1) {
-                                lfn_buf[bp + k] = (ch < 128u) ? static_cast<char>(ch) : '?';
-                            }
-                        }
-                    }
+                    (void)lfn.add(e, 0);
                     continue;
                 }
-                if (e[11] & kAttrVolumeId) { lfn_active = false; continue; }
+                if (e[11] & kAttrVolumeId) { lfn.clear(); continue; }
                 char sname[16];
-                size_t slen = 0;
-                format_short_name(e, sname, &slen);
-                const char* disp = sname;
-                size_t dlen = slen;
-                if (lfn_active && lfn_checksum(e) == lfn_cksum) {
-                    disp = lfn_buf;
-                    dlen = usr::cstr_len(lfn_buf);
-                }
-                lfn_active = false;
+                const size_t slen = format_short_name(e, sname);
+                const bool is_long = lfn.belongs_to(e);
+                const char* const disp = is_long ? lfn.text : sname;
+                const size_t dlen = is_long ? lfn.length() : slen;
+                lfn.clear();
                 if (!is_dot_or_dotdot(disp, dlen)) out.add(disp, dlen, (e[11] & kAttrDir) != 0);
             }
         }
@@ -930,7 +762,7 @@ struct Fat32Fs {
         } else if (const uint32_t last = cluster_at(loc, size - 1u, false); last != 0u) {
             const uint32_t next = fat_get(last);
             if (next >= 2u && next < max_clus) {
-                fat_set(last, 0x0FFFFFFFu);
+                fat_set(last, kLast);
                 free_chain(next);
             }
         }
@@ -984,28 +816,7 @@ void read_rtc_fat_datetime(abi::IoRing& ring, uint16_t* out_date, uint16_t* out_
     for (; i < n && buf[i] >= '0' && buf[i] <= '9'; ++i) {
         secs = secs * 10ULL + static_cast<uint64_t>(buf[i] - '0');
     }
-    if (secs < 315532800ULL) return; // < 1980-01-01
-    const uint64_t days = secs / 86400u;
-    const uint32_t tod = static_cast<uint32_t>(secs % 86400u);
-    const uint32_t hh = tod / 3600u;
-    const uint32_t mm = (tod % 3600u) / 60u;
-    const uint32_t ss = tod % 60u;
-    // Civil from days (Howard Hinnant, 32-bit unsigned safe for 1980..2107)
-    const uint32_t z = static_cast<uint32_t>(days) + 719468u;
-    const uint32_t era = z / 146097u;
-    const uint32_t doe = z - era * 146097u;
-    const uint32_t yoe = (doe - doe / 1460u + doe / 36524u - doe / 146096u) / 365u;
-    uint32_t y = yoe + era * 400u;
-    const uint32_t doy = doe - (365u * yoe + yoe / 4u - yoe / 100u);
-    const uint32_t mp = (5u * doy + 2u) / 153u;
-    const uint32_t d = doy - (153u * mp + 2u) / 5u + 1u;
-    const uint32_t m = mp + (mp < 10u ? 3u : static_cast<uint32_t>(-9));
-    if (m <= 2u) ++y;
-    if (y >= 1980u && y <= 2107u) {
-        *out_date = static_cast<uint16_t>((((y - 1980u) & 0x7Fu) << 9) |
-                                          ((m & 0x0Fu) << 5) | (d & 0x1Fu));
-        *out_time = static_cast<uint16_t>(((hh & 0x1Fu) << 11) | ((mm & 0x3Fu) << 5) | ((ss >> 1) & 0x1Fu));
-    }
+    encode_time(secs, out_date, out_time);
 }
 
 uint32_t exfat_stamp(abi::IoRing& ring) {
