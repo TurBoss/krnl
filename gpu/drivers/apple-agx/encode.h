@@ -177,5 +177,15 @@ struct ComputePass {
 bool dispatch_supported(const Gpu& g, const gpu::pipe::State& st, const gpu::pipe::Dispatch& d, const char** why);
 // Appends a dispatch of State::cs; groups of 0 add nothing
 bool dispatch(const Gpu& g, ComputePass& p, const gpu::pipe::State& st, const gpu::pipe::Dispatch& d, const char** why);
+// Stream output (pipe::StreamOut, vertex stream 0): the vertex shader as a compute launch that captures the draw's
+// primitives; queued in p ahead of the draw. generated and written count primitives, vertices advance the position
+struct SoResult {
+    uint64_t generated = 0, written = 0;
+    uint32_t vertices = 0;
+};
+bool stream_out_supported(const Gpu& g, const gpu::pipe::State& st, const gpu::pipe::Draw& d, const char** why);
+bool stream_out(const Gpu& g, ComputePass& p, const gpu::pipe::State& st, const gpu::pipe::Draw& d, SoResult& r, const char** why);
+// Primitives a draw without restart generates (GL_PRIMITIVES_GENERATED)
+uint64_t draw_prims(const gpu::pipe::Draw& d);
 
 } // namespace fb::apple_agx::enc

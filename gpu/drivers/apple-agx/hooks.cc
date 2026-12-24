@@ -50,6 +50,7 @@ struct PipeState {
     enc::ComputePass cpass; // dispatches since the last render pass
     uint64_t seq = 0; // fence of the last submitted pass
     QueryObj* active = nullptr; // the open kSamplesPassed query
+    QueryObj* prims[2] = {};    // the open kPrimsGenerated and kPrimsWritten queries
     gpu::Vec<Seg> open_segs;    // its ranges in the open pass, from queries ended there
     gpu::Vec<PassRec*> recs;
     gpu::Vec<OqChunk*> chunks;
@@ -228,6 +229,9 @@ void caps(FbDev*, abi::PipeCaps& c) {
         c.max_cs_threads = c.max_cs_size_x = c.max_cs_size_y = c.max_cs_size_z = enc::kMaxCsThreads;
         c.max_cs_shared = enc::kMaxCsShared;
         c.max_cs_storage_bufs = pp::kMaxStorageBufs, c.max_cs_images = pp::kMaxImages;
+        // Stream output through compute launches (encode stream_out), components as agx_pipe.c:2092-2093
+        c.features |= abi::kPipeFeatStreamOut;
+        c.max_xfb_components = abi::kPipeMaxStreamDecls;
     }
 }
 
@@ -250,14 +254,34 @@ pp::Shader* shader_create(FbDev*, const sh::Module& m) {
 
 void shader_destroy(FbDev*, pp::Shader* s) { enc::shader_destroy(g_pipe->b.gpu, reinterpret_cast<enc::Shader*>(s)); }
 
+// Stream output with rasterizer discard draws nothing after the capture
+bool so_only(const pp::State& st) { return st.so.nbuf && (st.rs.flags & abi::kPipeRsDiscard); }
+
 bool draw_supported(FbDev*, const pp::State& st, const pp::Draw& d) {
     const char* why = nullptr;
-    return enc::supported(g_pipe->b.gpu, st, d, &why);
+    const enc::Gpu& g = g_pipe->b.gpu;
+    if ((st.so.nbuf || st.count_prims) && d.indexed && st.ib.restart) return false; // primitive counts need the indices
+    if (st.so.nbuf && (!g_pipe->b.submit_compute || !enc::stream_out_supported(g, st, d, &why))) return false;
+    return so_only(st) || enc::supported(g, st, d, &why);
 }
 
+// Stream output first as a compute launch after the open pass, which may read the buffers; primitives counted on
+// the CPU, the counts depending on the draw and buffer sizes only
 bool draw(FbDev*, pp::State& st, const pp::Draw& d) {
+    PipeState& p = *g_pipe;
     const char* why = nullptr;
-    return open_pass(st) && enc::draw(g_pipe->b.gpu, g_pipe->pass, st, d, &why);
+    if ((st.so.nbuf || st.count_prims) && d.indexed && st.ib.restart) return false;
+    enc::SoResult r;
+    if (st.so.nbuf) {
+        if (!p.b.submit_compute || !flush_render() || !enc::stream_out(p.b.gpu, p.cpass, st, d, r, &why)) return false;
+        st.so.vertices[0] += r.vertices;
+    } else {
+        r.generated = enc::draw_prims(d);
+    }
+    if (!so_only(st) && !(open_pass(st) && enc::draw(p.b.gpu, p.pass, st, d, &why))) return false;
+    if (p.prims[0]) p.prims[0]->total += r.generated;
+    if (p.prims[1]) p.prims[1]->total += r.written;
+    return true;
 }
 
 bool clear(FbDev*, pp::State& st, const pp::Clear& c) {
@@ -342,9 +366,15 @@ bool tex_copy(FbDev* self, const pp::Texture& t, uint32_t level, uint32_t layer,
 }
 
 QueryObj* qobj(pp::Query* q) { return reinterpret_cast<QueryObj*>(q); }
+QueryObj** prims_slot(const QueryObj& o) {
+    using QT = abi::PipeQueryType;
+    return o.type == QT::kPrimsGenerated ? &g_pipe->prims[0] : o.type == QT::kPrimsWritten ? &g_pipe->prims[1] : nullptr;
+}
 
 pp::Query* query_create(FbDev*, abi::PipeQueryType type, uint32_t stream) {
-    if (stream || (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kFence)) return nullptr;
+    using QT = abi::PipeQueryType;
+    if (stream || (type != QT::kSamplesPassed && type != QT::kFence && type != QT::kPrimsGenerated && type != QT::kPrimsWritten))
+        return nullptr;
     QueryObj* o = usr::make<QueryObj>();
     if (!o) return nullptr;
     o->type = type;
@@ -355,6 +385,11 @@ bool query_begin(FbDev*, pp::Query* q) {
     PipeState& p = *g_pipe;
     QueryObj& o = *qobj(q);
     if (o.open || (o.type == abi::PipeQueryType::kSamplesPassed && p.active)) return false;
+    if (QueryObj** pq = prims_slot(o)) {
+        if (*pq) return false;
+        o.open = true, *pq = &o;
+        return true;
+    }
     o.open = true;
     if (o.type == abi::PipeQueryType::kSamplesPassed) {
         o.start = p.open ? enc::pass_query_boundary(p.pass) : 0;
@@ -368,6 +403,10 @@ bool query_end(FbDev*, pp::Query* q) {
     QueryObj& o = *qobj(q);
     if (!o.open) return false;
     o.open = false;
+    if (QueryObj** pq = prims_slot(o)) {
+        *pq = nullptr;
+        return true;
+    }
     if (o.type == abi::PipeQueryType::kFence) {
         o.fence_flush = (p.open && (p.pass.draws || p.pass.clear)) || p.cpass.dispatches;
         o.fence = p.seq, o.losses = losses();
@@ -408,6 +447,10 @@ uint64_t last_seq(const QueryObj& o) {
 QueryState query_result(FbDev*, pp::Query* q, bool wait, uint64_t& value) {
     PipeState& p = *g_pipe;
     QueryObj& o = *qobj(q);
+    if (prims_slot(o)) {
+        value = o.total;
+        return QueryState::kReady;
+    }
     if (o.type == abi::PipeQueryType::kFence) {
         if (o.fence_flush) {
             if (!flush()) return QueryState::kLost;

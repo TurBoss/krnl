@@ -31,7 +31,7 @@ shader IR (`gpu/core/shader`), encoders of the descriptors and command words, im
 | `layout.h`, `layout.cc` | GPU tiled, twiddled and linear miptrees, compression metadata, CPU tile/detile, tile buffer layout |
 | `encode.h`, `encode.cc` | Draw encoder: program variants per key, uniforms, texture/sampler state, CF bindings, USC words, PPP state, VDM draws; passes with scissor/depth bias arrays, end-of-tile and background (clear, load) programs, ZLS words, depth/stencil layout |
 | `scratch.h`, `scratch.cc` | Spill stacks: per-core scratch buffer layout and block words (agx_scratch.c), the helper program that hands the blocks out (libagx helper.cl) |
-| `hooks.h`, `hooks.cc` | `attach_pipe(FbDev, Backend)`: pipe hooks (caps, formats, shaders, draw, clear, fences, occlusion and fence queries, twiddled texture upload/readback) over a render submission backend |
+| `hooks.h`, `hooks.cc` | `attach_pipe(FbDev, Backend)`: pipe hooks (caps, formats, shaders, draw, stream output, clear, fences, occlusion, primitive and fence queries, twiddled texture upload/readback) over a render submission backend |
 | `test/encode_test.cc`, `run_encode.sh` | Draws encoded into mock GPU memory, decoded by hand from cmdbuf.xml; the referenced vertex, fragment, end-of-tile and background programs run on the interpreter with the inputs the decoded bindings select; queries through the pipe hooks over a fake backend whose "hardware" adds known counts to stale slot memory (two queries in one pass, across passes, fences, losses, destroy while queued, slot reuse); hand mutations of the query code 12/12 |
 | `test/desc_test.cc`, `run_desc.sh` | Encoders against hand-decoded fields and bytes; layouts against Mesa's tables measured on Metal |
 | `test/agx_sim.h` | Interpreter written from the applegpu pseudocode, own field tables; registers past r0 start as a pattern, not zeros; a probe that skips one instruction's effect |
@@ -55,7 +55,10 @@ Hand mutations of the encoder (`encode_test`): two-sided colour, clamping, polyg
 separate stencil and layered depth textures 24/24 (one equivalent mutant left out, its line removed); blit draws
 (`blit_test`) 20/20 (UDiv/IDiv on non-negative values equivalent; a dead sampler setup removed); blit routing and
 the program cache across backends in the hooks (`encode_test`) 4/4; integer textures and targets 9/9 and the GL 3.0
-caps 4/4 (`encode_test`).
+caps 4/4 (`encode_test`); stream output 44/45 (`encode_test` t_so_order, t_stream_out, t_so_hooks: the vertex order,
+store addressing and index fetch in `cg.cc` 20/21, room, launch size, key and uniforms in `encode.cc` 15/15, ordering,
+discard and queries in `hooks.cc` 9/9; the survivor forces the store enable of the padding threads, which repeat the
+last primitive's stores with the same values for a shader without side effects).
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -274,6 +277,19 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   groups), shader stage 3, registers with unk 4 = 0 as gallium's compute path, no preshader. `kNumGroups` reads
   the grid words through `kGridAddr`: an uploaded copy for direct dispatches, the indirect buffer itself. Draws
   flush the dispatches before them and dispatches the open render pass; the backend runs commands in submit order.
+- Stream output (transform feedback, `kPipeFeatStreamOut` with `submit_compute`): the command stream has none, so
+  the vertex shader compiles a second time as a compute variant (`Key::so`, `SoKey`) that `enc::stream_out` queues
+  as one CDM launch ahead of the draw: (P vpp rounded to 64, instances, 1) threads, thread (t, i) shades vertex
+  j = t % vpp of primitive p = t / vpp in the decomposition of `sw_pipe_geom.cc` put() (strip parity, fan and
+  polygon pivots, quads split through the provoking vertex, `kPipeRsFlatFirst` orders), the vertex id from the
+  first vertex or the index buffer plus base vertex, and stores the declared components at vertex
+  (i P + p) vpp + j after each buffer's start. Primitives written are counted on the CPU: whole primitives while
+  they fit in every buffer after `StreamOut::vertices`, so append and pause/resume need no counter in device
+  memory and `PrimsGenerated`/`PrimsWritten` queries are exact at once. The hooks flush the open pass first (it may
+  read the buffers), skip the render draw under rasterizer discard, and advance `StreamOut::vertices`. Declined:
+  primitive restart with stream output or a primitive query (the count needs the indices), vertex streams other
+  than 0, patches and adjacency. The vertex shader runs twice for captured draws that are also drawn, which GL
+  allows (vertex shader invocations are implementation dependent).
 - The pipe hooks are installed by `attach_pipe` once a `Backend` submits render commands; until then gpu-srv keeps
   its software pipeline (`driver.cc` leaves `hw_3d_accel` off).
 
@@ -318,26 +334,31 @@ mutations of the border precision 6/6 and the claims 3/3.
 
 ## Conformance gaps (2026-12-24)
 
-What libGL and Vulkan need beyond the caps, by the level they would open. GL stays 2.1 until the first group.
+What libGL and Vulkan need beyond the caps, by the level they would open.
 The caps as libGL sees them: `tests/host/run_tests.sh agx_caps` (with `gl_glsl_test` built) writes them with
 `AGX_CAPS_OUT=<file> gpu/drivers/apple-agx/test/run_encode.sh` and checks the GL version and extensions with
 `gl_glsl_test caps`.
-On 2026-12-24 it reports GL 2.1 with GLSL 1.30 and every 3.0 extension except GL_EXT_transform_feedback; with the
-stream-out bit added to the file the version is 3.0.
+On 2026-12-24, with stream output, it reports GL 3.0 with GLSL 1.30 and GL_EXT_transform_feedback.
 
-- GL 3.0: transform feedback (`kPipeFeatStreamOut`, design below) is the only missing part. Conditional rendering
+- GL 3.0: reached with transform feedback (Draw encoder, stream output). Conditional rendering
   (NV_conditional_render) is offered with the occlusion queries: libGL waits for the result in the WAIT modes and
   draws while it is unknown in the NO_WAIT modes, as asahi does on the CPU (agx_query.c:609-626); there is no
   documented predication state in the command stream.
-- GL 3.1: buffer textures (refused; `max_texel_buffer` 0).
+- GL 3.1: buffer textures (refused; `max_texel_buffer` 0); primitive restart with transform feedback or primitive
+  queries (declined, see stream output).
 - GL 3.2: geometry shaders (design above), layered targets and layer outputs.
 - GL 3.3: GPU timer queries (gpu-srv reports its CPU clock; no timer query in the hooks). The firmware stamps allow
   them: every vertex, fragment and compute command has `timestamp_pointers` (start and end addresses) that
   `submit.cc` already points at a `RenderTimestamps` block per pass, and a second `user_timestamp_pointers` pair.
   A query would record the passes between its begin and end and take the earliest start and latest end once they
-  passed, as asahi (agx_query.c:410-418, agx_batch.c:1063-1069). Open: the tick rate. Mesa converts with
-  `command_timestamp_frequency_hz` from the kernel (agx_device.c:491-499); the drm/asahi source of that value is
-  not checked here.
+  passed, as asahi (agx_query.c:410-418, agx_batch.c:1063-1069). The firmware writes the stamps only where the
+  microsequence has `Timestamp` ops (microseq.rs:153, `fwstructs.h` `Timestamp`, unused so far): drm/asahi adds
+  one after StartFragment and one after the fragment WaitForIdle when user timestamps are requested
+  (queue_render.rs:514-551), so the pointers alone yield nothing. The rate: drm/asahi reports
+  `command_timestamp_frequency_hz` 1 GHz, "User timestamps always in nanoseconds" (file.rs:332), and converts
+  CNTPCT at `base_clock_hz` 24 MHz (hw/t8103.rs:15, hw/t602x.rs:55) to ns for its CPU-side clock
+  (file.rs:1108-1130); krnl lets EL0 read cntvct_el0, so `pipe_timestamp` can be that counter in ns. UNVERIFIED:
+  the ns unit and the shared time base of firmware and CPU stamps.
 - GL 4.0: sample shading and interpolation ops, tessellation, doubles; `max_gather_comps` (Tg4 is compiled; libGL
   needs the integer claim for gathers, so it is set with that).
 - Declined draws that a 2.1 context can reach: line stipple and smooth lines (see Draw encoder), smooth points
@@ -374,20 +395,18 @@ device memory (src/poly, shared with Honeykrisp); the plan follows its structure
   bound targets (agx_state.c:4293-4302). The pre-GS kernel gets per buffer the base, size, the offset counter and
   the generated/overflow query slots (agx_state.c:3931-3975) and writes whole primitives only; buffers written are
   flushed from their readers before the next draw (agx_state.c:4840-4860); direct draws without geometry stages
-  count generated primitives on the CPU (agx_streamout.c:146-176). Here: `StreamOut` decls (`pipe.h`) select the
-  VS outputs the passthrough program stores in primitive order (strips, fans and loops decomposed as
-  `sw_pipe_geom.cc` does), `append` continues from the counter kept per buffer in device memory, the 1x1x1 kernel
-  clamps the primitive count to the smallest buffer, and `kPipeRsDiscard` sets the cull word's rasterizer discard
-  bit. A VS writing to the buffers directly would only be right for non-indexed lists: the hardware may shade an
-  indexed vertex more than once or share it between primitives, and strips write each vertex up to three times.
+  count generated primitives on the CPU (agx_streamout.c:146-176). Without geometry shaders this driver captures
+  with the vertex shader's compute variant (Draw encoder, stream output); a geometry shader would store from its
+  own program with the counts of the pre-GS kernel.
 - Missing pieces before this can run: VDM indirect (indexed) draws consuming the pre-GS draw words, the firmware
   compute commands ordered before the render command of the same pass with a barrier, layered targets and layer
-  outputs, stream-out (kPipeFeatStreamOut, above) and the query hooks.
+  outputs.
 
 ## Open before attach_pipe
 
 - Lossless compression of targets and depth (kept off while the CPU copies tile and detile).
-- Primitive and statistics queries, with the geometry stages: Mesa counts them
+- Statistics queries, and primitive queries of geometry stages (those of vertex-only draws are counted on the
+  CPU, see stream output): Mesa counts them
   into query memory with shader atomics (fragment invocations in the FS prolog), a compute kernel over the draw
   parameters for the input assembly and vertex counts and the geometry emulation for clipping primitives
   (agx_state.c:3835-3870, 4930-4960, agx_query.c:256-330).
@@ -500,8 +519,13 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
    Compressed formats: piglit ext_texture_compression_s3tc (s3tc-texsubimage, s3tc-teximage), arb_texture_compression_bptc
    (bptc-modes, bptc-float-modes), oes_compressed_etc2_texture (etc2 miptree), texture border colour tests of
    compressed and sRGB formats (texwrap formats-s3tc, texwrap GL_EXT_texture_sRGB).
-8. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
-9. Without the options the firmware is not touched and gpu-srv renders in software.
+8. Transform feedback against the software path: piglit ext_transform_feedback (order, interleaved, separate,
+   tessellation for the strip, fan and quad decompositions, overflow-edge-cases, primgen, discard-drawarrays,
+   discard-bitmap, intervening-read, immediate-reuse, generatemipmap, max-varyings), arb_transform_feedback2
+   (pause-counting, draw-auto); a compute command queued before the render command that reads its buffers must
+   see the stores.
+9. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
+10. Without the options the firmware is not touched and gpu-srv renders in software.
 
 ### Firmware UNVERIFIED (nothing here has run on hardware)
 
@@ -587,6 +611,9 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 - Storage: the `atomic` encoding (applegpu models bits 45-46 as one field that selects 64-bit min/max with
   cmpxchg; Mesa's reading is used), the hardware dropping helper stores, NaN depth under ALWAYS for NEVER, the
   barrier sequence, and that writes of a pass are visible to later passes without more than the pass end.
+- Stream output: device stores of a compute command visible to the render and compute commands submitted after
+  it (the CDM full barrier and submit order, as for dispatches), `device_load` of 8 and 16-bit indices
+  zero-extended, the grid position SRs 80/81 as the thread's (t, i).
 - Compressed formats: decoding of BC1-7, ETC2 and EAC by the texture unit as Mesa claims it, the border precisions
   of agx_border.c (12-bit sRGB colour, 14-bit RGTC, 11-bit EAC) and that BC1 three-colour blocks read alpha 0.
 - GL 3.0 formats: texture_load of integer formats returning 32-bit words (sint sign-extended, assumed by the

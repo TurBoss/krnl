@@ -74,13 +74,25 @@ bool same_rt(const RenderTarget& a, const RenderTarget& b) {
     return a.used == b.used && a.fmt == b.fmt && a.offset == b.offset && a.comps == b.comps && a.kind == b.kind &&
            __builtin_memcmp(a.bits, b.bits, sizeof(a.bits)) == 0 && same_blend(a.blend, b.blend);
 }
+bool same_so(const SoKey& v, const SoKey& k) {
+    if (v.vpp != k.vpp || v.prim != k.prim || v.flat_first != k.flat_first || v.index_bytes != k.index_bytes ||
+        v.nbuf != k.nbuf || v.decls.size() != k.decls.size())
+        return false;
+    for (size_t i = 0; i < k.decls.size(); ++i) {
+        const SoDecl &a = v.decls[i], &b = k.decls[i];
+        if (a.sem != b.sem || a.index != b.index || a.first != b.first || a.count != b.count || a.buffer != b.buffer ||
+            a.offset != b.offset)
+            return false;
+    }
+    return true;
+}
 bool same_key(const Key& v, const Key& k) {
     if (v.clip_z_minus_one != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.points != k.points ||
         v.lod_bias != k.lod_bias || v.clip_planes != k.clip_planes || v.cull_mask != k.cull_mask ||
         v.alpha_to_coverage != k.alpha_to_coverage || v.alpha_to_one != k.alpha_to_one || v.samples != k.samples ||
         v.sample_mask != k.sample_mask || v.depth_never != k.depth_never || v.img_slice != k.img_slice ||
         v.two_side != k.two_side || v.clamp_color != k.clamp_color || v.poly_stipple != k.poly_stipple ||
-        v.point_smooth != k.point_smooth || v.link.size() != k.link.size())
+        v.point_smooth != k.point_smooth || v.link.size() != k.link.size() || !same_so(v.so, k.so))
         return false;
     for (uint32_t i = 0; i < kMaxAttribs; ++i)
         if (!same_attrib(v.attribs[i], k.attribs[i])) return false;
@@ -100,8 +112,11 @@ bool copy_key(Key& d, const Key& k) {
     d.img_slice = k.img_slice, d.alpha_to_coverage = k.alpha_to_coverage, d.alpha_to_one = k.alpha_to_one;
     d.depth_never = k.depth_never, d.two_side = k.two_side, d.clamp_color = k.clamp_color;
     d.poly_stipple = k.poly_stipple, d.point_smooth = k.point_smooth;
+    d.so.vpp = k.so.vpp, d.so.prim = k.so.prim, d.so.flat_first = k.so.flat_first, d.so.index_bytes = k.so.index_bytes;
+    d.so.nbuf = k.so.nbuf;
     bool ok = true;
     for (const sh::Io& io : k.link) ok &= d.link.push(io);
+    for (const SoDecl& sd : k.so.decls) ok &= d.so.decls.push(sd);
     return ok;
 }
 
@@ -636,9 +651,15 @@ struct Uniforms {
     uint64_t va = 0;
     uint32_t halves = 0;
 };
+// Stream output launch: buffer start addresses, primitives per instance and written
+struct SoArgs {
+    uint64_t addr[abi::kPipeMaxStreamBuffers] = {};
+    uint32_t prims = 0, written = 0;
+};
 // grid: compute, the address of the dispatch's three u32 workgroup counts
 bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp::Draw& d, const Program& p,
-                     Uniforms& out, const char** why, uint64_t grid = 0, uint32_t fb_height = 0) {
+                     Uniforms& out, const char** why, uint64_t grid = 0, uint32_t fb_height = 0,
+                     const SoArgs* so = nullptr) {
     const StageMem sm = stage_mem(st, stage);
     const uint32_t n = static_cast<uint32_t>(p.uniforms.size());
     out.halves = 2 * n;
@@ -707,6 +728,27 @@ bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp
             break;
         }
         case UniformKind::kBaseInstance: v = d.base_instance; break;
+        case UniformKind::kSoAddrLo:
+        case UniformKind::kSoAddrHi:
+        case UniformKind::kSoStride:
+            if (!so || u.a >= st.so.nbuf) return fail(why, "stream output buffer");
+            v = u.kind == UniformKind::kSoStride ? st.so.buf[u.a].stride
+                                                 : static_cast<uint32_t>(u.kind == UniformKind::kSoAddrLo ? so->addr[u.a] : so->addr[u.a] >> 32);
+            break;
+        case UniformKind::kSoPrims:
+        case UniformKind::kSoWritten:
+            if (!so) return fail(why, "stream output");
+            v = u.kind == UniformKind::kSoPrims ? so->prims : so->written;
+            break;
+        case UniformKind::kSoCount: v = d.count; break;
+        case UniformKind::kSoFirst: v = d.first; break;
+        case UniformKind::kSoBaseVertex: v = static_cast<uint32_t>(d.base_vertex); break;
+        case UniformKind::kIndexAddrLo:
+        case UniformKind::kIndexAddrHi: {
+            const uint64_t va = g.va(g.ctx, st.ib.mem.vram);
+            v = static_cast<uint32_t>(u.kind == UniformKind::kIndexAddrLo ? va : va >> 32);
+            break;
+        }
         case UniformKind::kBlendColor:
             if (u.a >= 4) return fail(why, "blend constant");
             v = blend_color_word(st, u);
@@ -1009,8 +1051,8 @@ bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
     if (!primitive(d.prim, prim)) return fail(why, "primitive type");
     if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir) return fail(why, "needs vertex and fragment shaders");
     if (st.gs || st.tcs || st.tes || st.ff) return fail(why, "geometry, tessellation or fixed function stage");
-    if (st.so.nbuf) return fail(why, "stream output");
-    if (st.count_prims || st.count_stats) return fail(why, "primitive and statistics queries");
+    // stream output and primitive counts come from the hooks (stream_out, draw_prims)
+    if (st.count_stats) return fail(why, "statistics queries");
     if (st.rs.clip_mask >> 8) return fail(why, "clip distances past 8");
     if (st.ds.bounds) return fail(why, "depth bounds");
     if (st.zs.valid() && !zs_target(st.zs)) return fail(why, "depth/stencil target not in the driver layout");
@@ -1911,6 +1953,59 @@ bool cs_usc(const Gpu& g, const Variant& v, const Uniforms& un, const Bindings& 
     return finish_usc(g, u, words, off, why);
 }
 
+
+// The vertex shader's stream output variant (SoKey) for this draw: stream 0, whole primitives, no restart
+bool so_variant(const Gpu& g, const pp::State& st, const pp::Draw& d, Variant*& v, const char** why) {
+    const pp::StreamOut& so = st.so;
+    if (!st.vs || !st.vs_ir) return fail(why, "no vertex shader");
+    if (!so.nbuf || so.nbuf > abi::kPipeMaxStreamBuffers || so.ndecl > abi::kPipeMaxStreamDecls || (so.ndecl && !so.decl))
+        return fail(why, "stream output state");
+    if (d.indexed && st.ib.restart) return fail(why, "primitive restart with stream output"); // counts need the indices
+    if (d.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4) return fail(why, "index size");
+    Key k;
+    if (!vs_key(st, *st.vs_ir, k, why)) return false;
+    k.img_slice = slice_images(st, kStageVs);
+    k.so.vpp = static_cast<uint8_t>(so_vpp(d.prim));
+    if (!k.so.vpp) return fail(why, "stream output of this topology");
+    k.so.prim = d.prim, k.so.flat_first = st.rs.flags & abi::kPipeRsFlatFirst;
+    k.so.index_bytes = static_cast<uint8_t>(d.indexed ? st.ib.index_bytes : 0), k.so.nbuf = static_cast<uint8_t>(so.nbuf);
+    for (uint32_t b = 0; b < so.nbuf; ++b)
+        if (so.buf[b].stream || !so.buf[b].stride || so.buf[b].stride % 4 || so.buf[b].mem.vram % 4)
+            return fail(why, "stream output buffer");
+    for (uint32_t i = 0; i < so.ndecl; ++i) {
+        const pp::StreamDecl& sd = so.decl[i];
+        if (sd.stream) return fail(why, "vertex streams");
+        SoDecl o;
+        o.sem = sd.sem, o.index = sd.index, o.first = sd.first, o.count = sd.count, o.buffer = sd.buffer, o.offset = sd.offset;
+        if (!k.so.decls.push(o)) return fail(why, "out of memory");
+    }
+    v = variant(g, *reinterpret_cast<Shader*>(st.vs), *st.vs_ir, k, why);
+    return v != nullptr;
+}
+
+// The first launch starts with the stream barrier; every launch ends with a full barrier and the terminate
+bool cdm_append(const Gpu& g, ComputePass& p, const desc::CdmLaunch& l, const Program& cp, const char** why) {
+    uint8_t blk[desc::kCdmBarrierBytes + desc::kCdmLaunchBytes + desc::kCdmBarrierBytes + desc::kCdmEndBytes];
+    uint32_t n = 0;
+    if (!p.tail) desc::pack_cdm_barrier(desc::kCdmBarrierStart, blk), n += desc::kCdmBarrierBytes;
+    const uint32_t lb = desc::pack_cdm_launch(l, blk + n);
+    if (!lb) return fail(why, "CDM launch");
+    n += lb;
+    desc::pack_cdm_barrier(desc::kCdmBarrierAll, blk + n), n += desc::kCdmBarrierBytes;
+    desc::pack_cdm_terminate(blk + n);
+    const uint32_t end = n;
+    n += desc::kCdmEndBytes;
+    uint64_t va = 0;
+    uint8_t* cpu = nullptr;
+    if (!g.alloc(g.ctx, n, kDataAlign, false, va, cpu)) return fail(why, "out of pass memory");
+    __builtin_memcpy(cpu, blk, n);
+    if (p.tail && !desc::pack_cdm_link(va, p.tail)) return fail(why, "CDM link");
+    if (!p.tail) p.cdm = va;
+    p.tail = cpu + end, ++p.dispatches;
+    if (cp.scratch_dwords > p.scratch) p.scratch = cp.scratch_dwords;
+    return true;
+}
+
 } // namespace
 
 bool dispatch_supported(const Gpu& g, const pp::State& st, const pp::Dispatch& d, const char** why) {
@@ -1948,26 +2043,50 @@ bool dispatch(const Gpu& g, ComputePass& p, const pp::State& st, const pp::Dispa
         if (!ind && t >> 32) return fail(why, "dispatch size");
         l.global[c] = static_cast<uint32_t>(t);
     }
-    // The first launch starts with the stream barrier; every launch ends with a full barrier and the terminate
-    uint8_t blk[desc::kCdmBarrierBytes + desc::kCdmLaunchBytes + desc::kCdmBarrierBytes + desc::kCdmEndBytes];
-    uint32_t n = 0;
-    if (!p.tail) desc::pack_cdm_barrier(desc::kCdmBarrierStart, blk), n += desc::kCdmBarrierBytes;
-    const uint32_t lb = desc::pack_cdm_launch(l, blk + n);
-    if (!lb) return fail(why, "CDM launch");
-    n += lb;
-    desc::pack_cdm_barrier(desc::kCdmBarrierAll, blk + n), n += desc::kCdmBarrierBytes;
-    desc::pack_cdm_terminate(blk + n);
-    const uint32_t end = n;
-    n += desc::kCdmEndBytes;
-    uint64_t va = 0;
-    uint8_t* cpu = nullptr;
-    if (!g.alloc(g.ctx, n, kDataAlign, false, va, cpu)) return fail(why, "out of pass memory");
-    __builtin_memcpy(cpu, blk, n);
-    if (p.tail && !desc::pack_cdm_link(va, p.tail)) return fail(why, "CDM link");
-    if (!p.tail) p.cdm = va;
-    p.tail = cpu + end, ++p.dispatches;
-    if (cp.scratch_dwords > p.scratch) p.scratch = cp.scratch_dwords;
-    return true;
+    return cdm_append(g, p, l, cp, why);
+}
+
+uint64_t draw_prims(const pp::Draw& d) { return uint64_t{so_prims(d.prim, d.count)} * d.instances; }
+
+bool stream_out_supported(const Gpu& g, const pp::State& st, const pp::Draw& d, const char** why) {
+    Variant* v = nullptr;
+    return so_variant(g, st, d, v, why);
+}
+
+// Whole primitives in instance order while they fit in every buffer after the vertices written (sw_pipe_geom.cc
+// capture()), one launch of P vpp x instances threads
+bool stream_out(const Gpu& g, ComputePass& p, const pp::State& st, const pp::Draw& d, SoResult& r, const char** why) {
+    r = SoResult{};
+    Variant* v = nullptr;
+    if (!so_variant(g, st, d, v, why)) return false;
+    const Program& vp = v->prog;
+    const uint32_t vpp = so_vpp(d.prim), prims = so_prims(d.prim, d.count);
+    const uint64_t total = uint64_t{prims} * d.instances;
+    const uint64_t done = st.so.vertices[0];
+    uint64_t room = total;
+    for (uint32_t b = 0; b < st.so.nbuf; ++b) {
+        const uint64_t cap = st.so.buf[b].mem.size / st.so.buf[b].stride;
+        const uint64_t fit = cap > done ? (cap - done) / vpp : 0;
+        if (fit < room) room = fit;
+    }
+    r.generated = total, r.written = room, r.vertices = static_cast<uint32_t>(room * vpp);
+    if (!room) return true;
+    const uint64_t threads = (uint64_t{prims} * vpp + kSoGroup - 1) / kSoGroup * kSoGroup;
+    if (threads >> 32 || room * vpp + done > 0xffffffffu) return fail(why, "stream output size");
+    SoArgs a;
+    a.prims = prims, a.written = static_cast<uint32_t>(room);
+    for (uint32_t b = 0; b < st.so.nbuf; ++b) a.addr[b] = g.va(g.ctx, st.so.buf[b].mem.vram) + done * st.so.buf[b].stride;
+    Uniforms un;
+    Bindings bd;
+    uint64_t off = 0;
+    if (!upload_uniforms(g, st, kStageVs, d, vp, un, why, 0, 0, &a) ||
+        !bind_textures(g, st, kStageVs, vp.tex_units, vp.images, bd, why) || !cs_usc(g, *v, un, bd, off, why))
+        return false;
+    desc::CdmLaunch l;
+    l.counts = counts(vp, un, bd, 0), l.pipeline = off;
+    l.local[0] = kSoGroup, l.local[1] = l.local[2] = 1;
+    l.global[0] = static_cast<uint32_t>(threads), l.global[1] = d.instances, l.global[2] = 1;
+    return cdm_append(g, p, l, vp, why);
 }
 
 // Blits through draws (Mesa util/u_blitter.c): a triangle over the destination from the vertex index and fragment

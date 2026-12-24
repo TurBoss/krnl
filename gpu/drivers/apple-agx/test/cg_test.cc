@@ -154,6 +154,9 @@ uint32_t resolve(const Uniform& un, const Env& e) {
     case UniformKind::kGridAddrLo: return static_cast<uint32_t>(Env::kGridAddr);
     case UniformKind::kGridAddrHi: return static_cast<uint32_t>(Env::kGridAddr >> 32);
     case UniformKind::kStippleAddrLo: case UniformKind::kStippleAddrHi: return 0; // no stipple keys here
+    case UniformKind::kSoAddrLo: case UniformKind::kSoAddrHi: case UniformKind::kSoStride: case UniformKind::kSoPrims:
+    case UniformKind::kSoWritten: case UniformKind::kSoCount: case UniformKind::kSoFirst: case UniformKind::kSoBaseVertex:
+    case UniformKind::kIndexAddrLo: case UniformKind::kIndexAddrHi: return 0; // stream output: encode_test
     case UniformKind::kNullAddrLo: return static_cast<uint32_t>(Env::kNullAddr);
     case UniformKind::kNullAddrHi: return static_cast<uint32_t>(Env::kNullAddr >> 32);
     }

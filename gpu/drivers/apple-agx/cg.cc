@@ -5,6 +5,71 @@
 #include "drivers/apple-agx/cg_lir.h"
 
 namespace fb::apple_agx {
+namespace {
+
+// Vertex j of primitive p is the draw's vertex (p >> shift) * mul + row[p & 1][j], -1 its vertex 0 (sw_pipe_geom.cc
+// put(): strips alternate the order, fans and polygons pivot on vertex 0, quads split through the provoking vertex)
+struct SoPattern {
+    uint32_t vpp = 0, shift = 0, mul = 1;
+    int8_t row[2][3] = {};
+    bool wrap = false; // line loops: vertex n is vertex 0
+};
+
+bool so_pattern(abi::PipePrim prim, bool ff, SoPattern& o) {
+    using P = abi::PipePrim;
+    auto rows = [&](uint32_t vpp, uint32_t shift, uint32_t mul, int a0, int a1, int a2, int b0, int b1, int b2) {
+        o.vpp = vpp, o.shift = shift, o.mul = mul;
+        const int r[2][3] = {{a0, a1, a2}, {b0, b1, b2}};
+        for (uint32_t i = 0; i < 2; ++i)
+            for (uint32_t j = 0; j < 3; ++j) o.row[i][j] = static_cast<int8_t>(r[i][j]);
+        return true;
+    };
+    o = SoPattern{};
+    switch (prim) {
+    case P::kPoints: return rows(1, 0, 1, 0, 0, 0, 0, 0, 0);
+    case P::kLines: return rows(2, 0, 2, 0, 1, 0, 0, 1, 0);
+    case P::kLineStrip: return rows(2, 0, 1, 0, 1, 0, 0, 1, 0);
+    case P::kLineLoop: o.wrap = true; return rows(2, 0, 1, 0, 1, 0, 0, 1, 0);
+    case P::kTriangles: return rows(3, 0, 3, 0, 1, 2, 0, 1, 2);
+    case P::kTriangleStrip: return ff ? rows(3, 0, 1, 0, 1, 2, 0, 2, 1) : rows(3, 0, 1, 0, 1, 2, 1, 0, 2);
+    case P::kTriangleFan: return ff ? rows(3, 0, 1, 1, 2, -1, 1, 2, -1) : rows(3, 0, 1, -1, 1, 2, -1, 1, 2);
+    case P::kQuads: return ff ? rows(3, 1, 4, 0, 1, 2, 0, 2, 3) : rows(3, 1, 4, 0, 1, 3, 1, 2, 3);
+    case P::kQuadStrip: return ff ? rows(3, 1, 2, 0, 1, 3, 0, 3, 2) : rows(3, 1, 2, 0, 1, 3, 2, 0, 3);
+    case P::kPolygon: return rows(3, 0, 1, -1, 1, 2, -1, 1, 2);
+    default: return false;
+    }
+}
+
+} // namespace
+
+uint32_t so_vpp(abi::PipePrim p) {
+    SoPattern s;
+    return so_pattern(p, false, s) ? s.vpp : 0;
+}
+
+uint32_t so_prims(abi::PipePrim p, uint32_t n) {
+    using P = abi::PipePrim;
+    switch (p) {
+    case P::kPoints: return n;
+    case P::kLines: return n / 2;
+    case P::kLineStrip: return n >= 2 ? n - 1 : 0;
+    case P::kLineLoop: return n >= 2 ? n : 0;
+    case P::kTriangles: return n / 3;
+    case P::kTriangleStrip: case P::kTriangleFan: case P::kPolygon: return n >= 3 ? n - 2 : 0;
+    case P::kQuads: return n / 4 * 2;
+    case P::kQuadStrip: return n >= 4 ? (n / 2 - 1) * 2 : 0;
+    default: return 0;
+    }
+}
+
+uint32_t so_vertex(abi::PipePrim prim, bool flat_first, uint32_t n, uint32_t p, uint32_t j) {
+    SoPattern s;
+    if (!so_pattern(prim, flat_first, s) || j >= s.vpp) return 0;
+    const int e = s.row[p & 1][j];
+    const uint32_t k = e < 0 ? 0 : (p >> s.shift) * s.mul + static_cast<uint32_t>(e);
+    return s.wrap && k == n ? 0 : k;
+}
+
 namespace cg {
 namespace {
 
@@ -81,6 +146,8 @@ struct Isel {
     bool oom = false, any_cf = false, ret = false;
     bool fs = false;
     bool cs = false;
+    bool so = false; // stream output variant of a vertex shader
+    uint32_t so_ok = kNoV, so_p = kNoV, so_j = kNoV, so_i = kNoV;
     bool early = false, stores = false; // FS: depth/stencil tests at the start; memory writes
     uint32_t img_read = 0;              // image units the shader loads from
     uint32_t backfacing = kNoV;         // FS: get_sr of the facing, once
@@ -1140,6 +1207,88 @@ struct Isel {
         return commit(in, res, fl);
     }
 
+    // Stream output: primitive p, vertex j and instance i of thread (t, i) and the draw's vertex and instance index;
+    // threads past the primitives shade a vertex of the last one and store nothing
+    bool so_ids(uint32_t& vid, uint32_t& iid) {
+        SoPattern pat;
+        if (!so_pattern(key.so.prim, key.so.flat_first, pat) || pat.vpp != key.so.vpp) return fail("stream output topology");
+        const uint32_t t = A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kThreadPosInGridX));
+        so_i = A(LOp::kGetSr, {}, {}, {}, {}, static_cast<uint32_t>(isa::Sr::kThreadPosInGridY));
+        uint32_t p = t, j = kNoV;
+        if (pat.vpp > 1) udivmod(ov(t), kint(pat.vpp), &p, &j);
+        else j = movi(0);
+        const Opd prims = ou(uni(UniformKind::kSoPrims, 0, 0, 0));
+        so_ok = icsel(ICond::kUlt, ov(p), prims, oimm(1), oimm(0));
+        so_p = icsel(ICond::kUlt, ov(p), prims, ov(p), ov(iadd(prims, oimm(1), true)));
+        so_j = j;
+        const uint32_t par = bitop(kTtAnd, ov(so_p), oimm(1));
+        bool pivot = false;
+        auto entry = [&](uint32_t c) {
+            const int a = pat.row[0][c], b = pat.row[1][c];
+            pivot |= a < 0 || b < 0;
+            const Opd oa = kint(static_cast<uint32_t>(a)), ob = kint(static_cast<uint32_t>(b));
+            return a == b ? oa : ov(icsel(ICond::kUeq, ov(par), oimm(0), oa, ob));
+        };
+        Opd e = entry(pat.vpp - 1);
+        for (int c = static_cast<int>(pat.vpp) - 2; c >= 0; --c) e = ov(icsel(ICond::kUeq, ov(j), oimm(static_cast<uint32_t>(c)), entry(c), e));
+        Opd base = ov(so_p);
+        if (pat.shift) base = ov(asr(base, oimm(pat.shift)));
+        if (pat.mul != 1) base = ov(imad(base, oimm(pat.mul), oimm(0)));
+        uint32_t k = iadd(base, e);
+        if (pivot) k = icsel(ICond::kUeq, e, kint(~0u), oimm(0), ov(k));
+        if (pat.wrap) k = icsel(ICond::kUeq, ov(k), ou(uni(UniformKind::kSoCount, 0, 0, 0)), oimm(0), ov(k));
+        const uint32_t at = iadd(ov(k), ou(uni(UniformKind::kSoFirst, 0, 0, 0)));
+        if (!key.so.index_bytes) {
+            vid = at;
+        } else {
+            const uint8_t ib = key.so.index_bytes;
+            if (ib != 1 && ib != 2 && ib != 4) return fail("index size");
+            const isa::MemFmt f = ib == 1 ? isa::MemFmt::kI8 : ib == 2 ? isa::MemFmt::kI16 : isa::MemFmt::kI32;
+            const uint32_t addr = uni_addr(UniformKind::kIndexAddrLo, UniformKind::kIndexAddrHi, 0);
+            const uint32_t g = L.new_group(1);
+            const At ld = emit(LOp::kLoad);
+            ld->d = g, ld->s[0] = ou(addr), ld->s[1] = ov(at), ld->aux = static_cast<uint32_t>(f), ld->aux2 = 1;
+            emit(LOp::kWait)->aux = 0;
+            vid = iadd(ov(g), ou(uni(UniformKind::kSoBaseVertex, 0, 0, 0)));
+        }
+        iid = so_i;
+        return true;
+    }
+
+    // Stream output stores: vertex (i P + p) vpp + j of each buffer from its start while i P + p is below the
+    // primitives written; others go to the scratch bytes
+    bool so_outputs() {
+        const uint32_t nb = key.so.nbuf, vpp = key.so.vpp;
+        if (!nb || nb > abi::kPipeMaxStreamBuffers) return fail("stream output buffers");
+        const uint32_t q = imad(ov(so_i), ou(uni(UniformKind::kSoPrims, 0, 0, 0)), ov(so_p));
+        const uint32_t en = icsel(ICond::kUlt, ov(q), ou(uni(UniformKind::kSoWritten, 0, 0, 0)), ov(so_ok), oimm(0));
+        const uint32_t vtx = imad(ov(q), kint(vpp), ov(so_j));
+        const uint32_t null = uni_addr(UniformKind::kNullAddrLo, UniformKind::kNullAddrHi, 0);
+        uint32_t base[abi::kPipeMaxStreamBuffers], byte[abi::kPipeMaxStreamBuffers];
+        for (uint32_t b = 0; b < nb; ++b) {
+            const uint32_t addr = uni_addr(UniformKind::kSoAddrLo, UniformKind::kSoAddrHi, b);
+            base[b] = L.new_group(2);
+            for (uint32_t k = 0; k < 2; ++k) icsel(ICond::kUeq, ov(en), oimm(0), ou(null + k), ou(addr + k), base[b] + k);
+            byte[b] = imad(ov(vtx), ou(uni(UniformKind::kSoStride, b, 0, 0)), oimm(0));
+        }
+        for (const SoDecl& d : key.so.decls) {
+            if (d.buffer >= nb || !d.count || d.first + d.count > 4 || d.offset & 3) return fail("stream output declaration");
+            uint32_t o = kNoV;
+            for (uint32_t k = 0; k < m.outputs.size(); ++k)
+                if (m.outputs[k].sem == d.sem && m.outputs[k].index == d.index) o = k;
+            for (uint32_t c = 0; c < d.count; ++c) {
+                const uint32_t v = o != kNoV ? mov(ov(outs[o * 4 + d.first + c])) : movi(0);
+                const Opd at = ov(iadd(ov(byte[d.buffer]), kint(d.offset + 4u * c)));
+                const uint32_t idx = icsel(ICond::kUeq, ov(en), oimm(0), oimm(0), ov(bfeil(oimm(0), at, oimm(2))));
+                const At st = emit(LOp::kStore);
+                st->s[0] = ov(base[d.buffer]), st->s[1] = ov(idx), st->s[2] = ov(v);
+                st->aux = static_cast<uint32_t>(isa::MemFmt::kI32), st->aux2 = 1;
+            }
+        }
+        out.stores = true;
+        return true;
+    }
+
     // Vertex shader inputs: the shader loads attributes itself from vertex or instance index
     bool vs_inputs(uint32_t vid, uint32_t iid) {
         for (uint32_t i = 0; i < m.inputs.size(); ++i) {
@@ -1668,7 +1817,8 @@ struct Isel {
         if (m.stage != sh::Stage::kVertex && m.stage != sh::Stage::kFragment && m.stage != sh::Stage::kCompute)
             return fail("only vertex, fragment and compute shaders");
         fs = m.stage == sh::Stage::kFragment, cs = m.stage == sh::Stage::kCompute;
-        out.stage = m.stage;
+        so = !fs && !cs && key.so.vpp;
+        out.stage = so ? sh::Stage::kCompute : m.stage;
         if (!temps.resize(m.temps * 4) || !outs.resize(m.outputs.size() * 4) || !ins.resize(m.inputs.size() * 4))
             return fail("out of memory");
         for (uint32_t& v : temps) v = nv();
@@ -1676,6 +1826,10 @@ struct Isel {
         for (uint32_t& v : ins) v = kNoV;
         if (cs) {
             if (!cs_inputs()) return false;
+        } else if (so) {
+            uint32_t vid = kNoV, iid = kNoV;
+            L.fixed_until = 0;
+            if (!so_ids(vid, iid) || !vs_inputs(vid, iid)) return false;
         } else if (!fs) {
             const uint32_t vid = mov(ophys(kVsVertexIdReg)), iid = mov(ophys(kVsInstanceIdReg));
             L.fixed_until = static_cast<uint32_t>(L.code.size());
@@ -1711,7 +1865,7 @@ struct Isel {
             if (!inst(in)) return false;
         L.end_at = static_cast<uint32_t>(L.code.size());
         if (ret) emit(LOp::kPop)->aux = 1;
-        if (!cs && !(fs ? fs_outputs() : vs_outputs())) return false;
+        if (!cs && !(fs ? fs_outputs() : so ? so_outputs() : vs_outputs())) return false;
         emit(LOp::kStop);
         L.any_cf = any_cf;
         return !oom || fail("out of memory");

@@ -55,6 +55,18 @@ enum class UniformKind : uint8_t {
     // of word y & 31 (rows already counted from the bottom for kPipeRsFragCoordLowerLeft)
     kStippleAddrLo,
     kStippleAddrHi,
+    // Stream output variants (Key::so): buffer a's start address and stride, the primitives per instance and those
+    // written, vertices of the draw, its first vertex or index, base vertex, index buffer address
+    kSoAddrLo,
+    kSoAddrHi,
+    kSoStride,
+    kSoPrims,
+    kSoWritten,
+    kSoCount,
+    kSoFirst,
+    kSoBaseVertex,
+    kIndexAddrLo,
+    kIndexAddrHi,
 };
 
 struct Uniform {
@@ -86,6 +98,31 @@ struct RenderTarget {
     gpu::pipe::Blend blend;
 };
 
+// Stream output variant of a vertex shader (SoKey::vpp != 0): a compute program over (primitives x vpp, instances, 1)
+// threads, kSoGroup per workgroup. Thread (t, i) shades vertex j = t % vpp of primitive p = t / vpp of instance i, the
+// vertices of the draw decomposed as sw_pipe_geom.cc put() does, and stores the declared outputs at vertex
+// (i P + p) vpp + j after each buffer's start while i P + p is below the primitives written
+inline constexpr uint32_t kSoGroup = 64;
+struct SoDecl {
+    gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
+    uint8_t index = 0, first = 0, count = 0, buffer = 0;
+    uint16_t offset = 0; // bytes in the buffer's vertex
+};
+struct SoKey {
+    uint8_t vpp = 0; // vertices per primitive, 0: no stream output variant
+    abi::PipePrim prim = abi::PipePrim::kPoints;
+    bool flat_first = false; // provoking vertex first: the strip and fan orders of put()
+    uint8_t index_bytes = 0; // indexed draws: 1, 2 or 4
+    uint8_t nbuf = 0;
+    gpu::Vec<SoDecl> decls;
+};
+// Vertices per primitive of a topology when stream output captures it, 0 for those it cannot
+uint32_t so_vpp(abi::PipePrim p);
+// Primitives a draw of n vertices assembles (sw_pipe_geom.cc put())
+uint32_t so_prims(abi::PipePrim p, uint32_t n);
+// Vertex of the draw (0 .. n - 1) at vertex j of primitive p, as the stream output variant computes it
+uint32_t so_vertex(abi::PipePrim prim, bool flat_first, uint32_t n, uint32_t p, uint32_t j);
+
 struct Key {
     VertexAttrib attribs[kMaxAttribs];
     RenderTarget rts[kMaxRenderTargets];
@@ -111,6 +148,7 @@ struct Key {
     bool clamp_color = false;  // FS: colour outputs clamp to [0, 1] for all but integer targets (kPipeRsClampFragColor)
     uint8_t poly_stipple = 0;  // FS: faces (bit 0 front, 1 back) whose pixels the stipple (kStippleAddr) kills at 0
     bool point_smooth = false; // FS: compiled from point_aa_fs() of the module (round antialiased points)
+    SoKey so;                  // VS: the stream output variant
 };
 
 // Vertex shader output or fragment shader input: 4 coefficient slots from slot
