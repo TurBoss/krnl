@@ -1028,14 +1028,15 @@ void test_alpha_tie() {
             P::Clear c;
             c.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
             ok &= clear_both(*st, c);
-            // as test_pictures: the card's reference a step, the software's between the two steps around the average
+            // as test_pictures: the card's reference a step, the software's half a step of alpha_bits beside it
             const bool below = func == PipeCompare::kLess || func == PipeCompare::kGreaterEqual;
-            f->alpha_func = func, f->alpha_ref = static_cast<float>(below ? mid + 1 : mid) / 255;
+            const uint32_t ref = below ? mid + 1 : mid, top = (1u << g_rig.alpha_bits) - 1, step = (ref * top + 127) / 255;
+            f->alpha_func = func, f->alpha_ref = static_cast<float>(ref) / 255;
             g_notes.clear();
             ok &= dev()->draw_tris(dev(), *st, tri);
             g_rig.finish();
             check(ok && g_notes.empty(), "%s: draw", g_where.c_str());
-            f->alpha_ref = (static_cast<float>(mid) + 0.5f) / 255;
+            f->alpha_ref = (static_cast<float>(step) + (below ? -0.5f : 0.5f)) / static_cast<float>(top);
             const auto reference = [&] { on_reference(*st, nullptr, &tri); };
             const std::vector<bool> undecided = undecided_alpha(*st, *f, alpha_half(*st, 1, 0, 1), reference);
             reference();
