@@ -89,8 +89,9 @@ void open_card(Chip chip) {
         uint32_t units = 0;
         for (uint32_t u = 0; u < 2; ++u)
             if (f.unit[u].flags & abi::kPipeEnvEnable) units |= 1u << u;
-        // the colour sum is added at the vertices, without textures (see test_color_sum)
-        f.frag_flags &= ~abi::kPipeFragColorSum;
+        // the colour sum is added at the vertices, without textures (see test_color_sum); one in four with textures
+        // is drawn in software
+        if (!units || !one_in(4)) f.frag_flags &= ~abi::kPipeFragColorSum;
         for (uint32_t u = 0; u < 2; ++u) {
             if (!(units >> u & 1)) continue;
             P::Sampler& s = st.tex[1][u].samp;
@@ -290,12 +291,14 @@ void test_notes(Chip chip) {
     if (pm3) {
         run("two-sided stencil", false, [](P::State& s, P::Fixed&) { s.ds.stencil = true, s.ds.back.func = PipeCompare::kLess; });
         run("texture environment", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = 6; });
+        printf("notes: %u states drawn in software\n", g_note_software);
         return;
     }
     run("blend equation", false, [](P::State& s, P::Fixed&) { s.blend[0].eq_rgb = s.blend[0].eq_a = abi::PipeBlendEq::kSubtract, s.blend[0].src_rgb = F::kZero, s.blend[0].dst_rgb = F::kOne; });
     run("interpolated alpha", false, [](P::State& s, P::Fixed&) { s.blend[0].src_rgb = s.blend[0].src_a = F::kSrcAlpha, s.blend[0].dst_rgb = s.blend[0].dst_a = F::kOneMinusSrcAlpha; });
     run("texture environment", true, [](P::State&, P::Fixed& f) { classic_env(f.unit[0].env, kBlendEnv, 1); });
     run("wrap mode", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClampToBorder; });
+    printf("notes: %u states drawn in software\n", g_note_software);
 }
 
 // Permedia 2 alpha: one value per primitive, alpha test on the CPU or through the chroma test, the blend factor pairs

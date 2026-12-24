@@ -5,6 +5,7 @@
 
 #include "core/fixed.h"
 #include "core/shader/fmath.h"
+#include "core/util/sw_tex.h"
 #include "drivers/3dlabs-common/tex_env.h"
 #include "drivers/3dlabs-permedia/pm_internal.h"
 #include "drivers/common/tnl.h"
@@ -1362,6 +1363,40 @@ uint32_t pm_fmt_caps(FbDev* self, PipeFmt f) {
     return depth_fmt(d, f) ? c | abi::kFmtCapRender : c;
 }
 
+// FbDev::fixed_exact: the notes of prepare, except closest modes of common paths (docs/gpu-3d-interface.md)
+bool pm_fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"trilinear filter with two textures", "wrap mode", "border of a one texel level", nullptr};
+    return fixed_exact_by_notes(*self, [&] {
+        const tnl::Batch b; // filled polygons: the stipple applies
+        Draw o;
+        bool failed;
+        prepare_uncached(dev_of(self), st, b, o, failed);
+    }, kKept);
+}
+
+// A texel of a level in subpatches (Permedia 2) or 2 x 2 patches (Permedia 3)
+void patch_texel(const pipe::TexelView& v, uint32_t x, uint32_t y, uint32_t, float out[4]) {
+    const PmDev* d = static_cast<const PmDev*>(v.ctx);
+    Level lv;
+    lv.w = v.width, lv.h = v.height, lv.tiled = true;
+    lv.pitch = is_pm3(d) ? align_to(v.width < 2 ? 2 : v.width, 2) : pp_width(v.width);
+    const uint32_t cpp = pipe::fmt_info(v.fmt).bytes;
+    const uint8_t* at = const_cast<const uint8_t*>(d->vram) + v.off + texel_at(d, lv, x, y) * cpp;
+    if (!gpu::sw::texel_unpack(v.fmt, at, out)) out[0] = out[1] = out[2] = 0.0f, out[3] = 1.0f;
+}
+
+// FbDev::cpu_tex_view: rows of linear levels, texels of patches one by one; depth stays with pipe_tex_read
+bool pm_cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    const PmDev* d = dev_of(self);
+    const uint32_t cpp = pipe::fmt_info(t.fmt).bytes;
+    Level lv;
+    if (!t.driver_layout || depth_fmt(d, t.fmt) || level >= t.levels || !tex_level(d, t, level, lv)) return false;
+    v.off = t.mem.vram + lv.off, v.width = lv.w, v.height = lv.h, v.fmt = t.fmt, v.slice = uint64_t{lv.pitch} * lv.rows * cpp;
+    if (lv.tiled) v.texel = patch_texel, v.ctx = d;
+    else v.pitch = lv.pitch * cpp;
+    return v.off + v.slice <= self->vram_bytes;
+}
+
 } // namespace
 
 void pm_init_pipe(FbDev& b) {
@@ -1372,6 +1407,7 @@ void pm_init_pipe(FbDev& b) {
     b.pipe_caps = pm_caps, b.pipe_fmt_caps = pm_fmt_caps;
     b.pipe_tex_size = pm_tex_size, b.pipe_tex_write = pm_tex_write, b.pipe_tex_read = pm_tex_read, b.pipe_zs_size = pm_zs_size;
     b.pipe_clear = pm_clear, b.pipe_blit = pm_blit, b.draw_tris = pm_draw_tris;
+    b.fixed_exact = pm_fixed_exact, b.cpu_tex_view = pm_cpu_tex_view;
     if (!is_pm3(d)) {
         b.color_layout = pm2_color_layout, b.color_show = pm2_color_show;
         b.color_cpu_begin = pm2_color_cpu_begin, b.color_cpu_end = pm2_color_cpu_end, b.color_2d = pm2_color_2d;
