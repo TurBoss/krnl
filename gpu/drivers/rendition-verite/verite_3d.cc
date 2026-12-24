@@ -6,6 +6,7 @@
 
 #include "core/shader/fmath.h"
 #include "drivers/common/fixed_util.h"
+#include "core/util/sw_tex.h"
 
 namespace fb::verite {
 
@@ -475,6 +476,16 @@ bool tex_rows(VeriteDev* d, const pipe::Texture& t, uint32_t level, uint32_t lay
     return true;
 }
 
+// Texel of a level in the engine's order, for apertures of another pixel size (pitch as in Layout)
+void engine_texel(const pipe::TexelView& v, uint32_t x, uint32_t y, uint32_t, float out[4]) {
+    VeriteDev* d = static_cast<VeriteDev*>(const_cast<void*>(v.ctx));
+    const uint32_t cpp = pipe::fmt_info(v.fmt).bytes;
+    const uint32_t a = local(v.off + uint64_t{y} * stride_fit(v.width * cpp) + x * cpp), k = a & 3u;
+    const uint32_t e = eng_word(d, a & ~3u) >> (32 - 8 * (k + cpp)); // the left pixel in the high bits
+    const uint8_t b[4] = {static_cast<uint8_t>(e), static_cast<uint8_t>(e >> 8), static_cast<uint8_t>(e >> 16), static_cast<uint8_t>(e >> 24)};
+    if (!gpu::sw::texel_unpack(v.fmt, b, out)) out[0] = out[1] = out[2] = 0.0f, out[3] = 1.0f;
+}
+
 bool verite_pipe_tex_write(FbDev* self, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
                            uint32_t h, const void* data) {
     return tex_rows(dev_of(self), t, level, layer, x, y, w, h, const_cast<uint8_t*>(static_cast<const uint8_t*>(data)), true);
@@ -523,12 +534,34 @@ uint32_t verite_pipe_fmt_caps(FbDev*, PipeFmt f) {
 
 } // namespace
 
+// FbDev::fixed_exact: the notes of build_context, except closest modes of common paths (docs/gpu-3d-interface.md)
+bool verite_fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"texture level of detail per triangle", "trilinear filter", "GL_CLAMP with a linear filter", nullptr};
+    return fixed_exact_by_notes(*self, [&] {
+        Ctx c;
+        build_context(self, st, c);
+    }, kKept);
+}
+
+// FbDev::cpu_tex_view: levels in rows at the aperture's pixel size, texels in the engine's order otherwise
+bool verite_cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    Layout l;
+    if (!t.driver_layout || !l.init(t.fmt, t.width, t.height, t.levels) || level >= t.levels) return false;
+    VeriteDev* d = dev_of(self);
+    v.off = t.mem.vram + l.off[level], v.slice = l.off[level + 1] - l.off[level], v.fmt = t.fmt;
+    v.width = fixed::mip_dim(t.width, level), v.height = fixed::mip_dim(t.height, level);
+    if (native(d, l.cpp)) v.pitch = l.pitch[level];
+    else v.texel = engine_texel, v.ctx = d;
+    return v.off + uint64_t{l.pitch[level]} * v.height <= self->vram_bytes;
+}
+
 void init_pipe(FbDev& b) {
     b.pipe_caps = verite_pipe_caps, b.pipe_fmt_caps = verite_pipe_fmt_caps;
     b.pipe_tex_size = verite_pipe_tex_size, b.pipe_tex_write = verite_pipe_tex_write, b.pipe_tex_read = verite_pipe_tex_read;
     b.pipe_zs_size = verite_pipe_zs_size;
     b.tnl_coord_min = -32767.0f, b.tnl_coord_max = 32767.0f; // the microcode's range
     b.pipe_clear = verite_pipe_clear, b.pipe_blit = verite_pipe_blit, b.draw_tris = verite_draw_tris;
+    b.fixed_exact = verite_fixed_exact, b.cpu_tex_view = verite_cpu_tex_view;
 }
 
 } // namespace fb::verite

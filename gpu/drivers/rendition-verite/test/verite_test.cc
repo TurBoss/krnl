@@ -121,12 +121,13 @@ void open_card(uint32_t aperture = 0) {
     // The CPU sees linear surfaces in the engine's order at the pixel size of the aperture mode: the screen's
     g_rig.color_target = [](PipeFmt f) { fb::set_aperture(&g_verite, aperture_of(f)); };
     // What the card draws without notes: one level and filter per texture, alpha above a threshold, no specular sum
-    // with a texture, GL_CLAMP of nearest texels
+    // with a texture, GL_CLAMP of nearest texels. One scene in four leaves the alpha test and sum to software.
     g_rig.scene = [](P::State& st, P::Fixed& f) {
         P::Sampler& s = st.tex[1][0].samp;
         s.mip = abi::PipeMipFilter::kNone, s.min = s.mag;
         for (abi::PipeWrap& w : s.wrap)
             if (w == abi::PipeWrap::kClamp && s.mag == abi::PipeFilter::kLinear) w = abi::PipeWrap::kClampToEdge;
+        if (one_in(4)) return;
         if (f.alpha_func != PipeCompare::kAlways && f.alpha_func != PipeCompare::kNever && f.alpha_func != PipeCompare::kGreater &&
             f.alpha_func != PipeCompare::kGreaterEqual)
             f.alpha_func = PipeCompare::kGreater;
@@ -302,6 +303,7 @@ void test_notes() {
     });
     run("texture level of detail per triangle", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.mip = abi::PipeMipFilter::kNearest; });
     run("separate specular colour with a texture", true, [](P::State&, P::Fixed& f) { f.frag_flags |= abi::kPipeFragColorSum; });
+    printf("notes: %u states drawn in software\n", g_note_software);
 }
 
 // Levels by the texel to pixel ratio of each triangle: a quad that scales a mipmapped texture by 1/4 samples level 2
