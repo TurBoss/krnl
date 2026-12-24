@@ -567,11 +567,12 @@ void test_setup_dda(uint32_t rounds) {
                 if (edge_dist(fx, fy) < -1.0 / 256) ++outside;
                 // colour and depth half a step up, which the integer parts round
                 const double c0 = p[0] / 32768.0 - 0.5, z = p[4] / 65536.0 - 0.5, f = p[5] / 4194304.0;
-                // the 16 fraction bits of the edges: a thousandth of a pixel times the gradient on top
+                // the 16 fraction bits of the dominant edge's start, not added up over its scanlines: a ten
+                // thousandth of a pixel times the gradient on top
                 auto off = [&](double got, double p0, double p1, double p2, double tol) {
                     const double want = plane(p0, p1, p2, fx, fy);
                     const double g = std::fabs(plane(p0, p1, p2, fx + 1, fy) - want) + std::fabs(plane(p0, p1, p2, fx, fy + 1) - want);
-                    return std::fabs(got - want) > tol + g * 1e-3;
+                    return std::fabs(got - want) > tol + g * 1e-4;
                 };
                 value += off(c0, 255, 0, 0, 0.1) || off(z, 0.015 * 65535, 0.45 * 65535, 0.9 * 65535, 0.1) || off(f, 0.5, 0, 1, 1e-3);
             });

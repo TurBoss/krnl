@@ -70,12 +70,15 @@ inline bool setup_triangle(const SetupVtx* v, double zmax, TriSetup& s) {
     const double *pa = pv[0], *pb = pv[1], *pc = pv[2];
     const int32_t iy0 = setup_row(a->y), iy1 = setup_row(b->y), iy2 = setup_row(c->y);
     const double err = iy0 + 0.5 - a->y, dxdy_ac = dxAC * inv_ac, dxdy_ab = dxAB / (dyAB != 0.0 ? dyAB : 1.17549435e-38);
-    for (int i = 0; i < 6; ++i) {
-        const double dac = pa[i] - pc[i], dbc = pb[i] - pc[i];
-        // colour and depth: the rasterizer takes the integer part, half a step on top rounds
-        p[i][2] = dac * inv_ac, p[i][1] = dac * t2 - dbc * t1, p[i][0] = pa[i] + err * p[i][2] + (i < 5 ? 0.5 : 0.0);
-    }
     s.xdom = setup_word(a->x + err * dxdy_ac, kSetupFracCoord, 32), s.dxdom = setup_word(dxdy_ac, kSetupFracCoord, 32);
+    // the rasterizer corrects in X from its stored edge, which walks by the rounded dXDom: start and dPdyDom on that
+    // edge, else the edge's rounding adds up over the scanlines and moves every fragment of a row by it times dPdx
+    const double xq = static_cast<int32_t>(s.xdom) / 65536.0, dxq = static_cast<int32_t>(s.dxdom) / 65536.0;
+    for (int i = 0; i < 6; ++i) {
+        const double dac = pa[i] - pc[i], dbc = pb[i] - pc[i], dpdx = dac * t2 - dbc * t1, dpdy = dac * inv_ac - dpdx * dxdy_ac;
+        // colour and depth: the rasterizer takes the integer part, half a step on top rounds
+        p[i][2] = dpdy + dpdx * dxq, p[i][1] = dpdx, p[i][0] = pa[i] + dpdx * (xq - a->x) + dpdy * err + (i < 5 ? 0.5 : 0.0);
+    }
     s.xsub = setup_word(a->x + err * dxdy_ab, kSetupFracCoord, 32), s.dxsub = setup_word(dxdy_ab, kSetupFracCoord, 32);
     s.y = static_cast<uint32_t>(iy0) << 16, s.count = static_cast<uint32_t>(iy1 - iy0);
     const double err_b = iy1 + 0.5 - b->y, dxdy_bc = dxBC / (dyBC != 0.0 ? dyBC : 1.17549435e-38);
