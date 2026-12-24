@@ -2529,7 +2529,7 @@ int32_t open_file(Ext2Fs& fs, abi::IoRing& ring, const abi::IpcMsg& msg) {
         return abi::must_create(flags) ? abi::kErrExists : static_cast<int32_t>(ctl ? kCtlFid : kStatFsFid);
     const usr::Client who(ring, msg);
     Walked at;
-    const int32_t found = walk(fs, who, pv, !abi::must_create(flags), at);
+    const int32_t found = walk(fs, who, pv, abi::follow_open(flags), at);
     int32_t status = usr::may_open(fs, who, found, at, flags);
     if (status == abi::kErrOk && found < 0)
         status = make_node(fs, ring, who, at, ext2::kSIfreg | abi::creation_mode(flags, 0644u));

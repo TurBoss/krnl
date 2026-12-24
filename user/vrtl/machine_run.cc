@@ -66,9 +66,16 @@ void Machine::take_input(int ms) {
 }
 
 void Machine::show_frame(uint64_t now) {
-    if (now < _next_frame) return;
+    if (!screen_shown()) {
+        if (_next_frame != kNever) {
+            _screen->hide();
+            _next_frame = kNever;
+        }
+        return;
+    }
+    if (_next_frame != kNever && now < _next_frame) return;
     _screen->frame(*this, now);
-    _next_frame = now_ns() + kFrameNs;
+    _next_frame = screen_shown() ? now_ns() + kFrameNs : kNever;
 }
 
 // HLT: until an interrupt comes.
@@ -86,15 +93,15 @@ void Machine::wait() {
 
 void Machine::run_alone() {
     Cpu& cpu = *_cpus[0];
-    if (_screen) _next_frame = 0;
-    uint64_t next_input = 0;
+    _next_frame = kNever;
+    uint64_t next_input = _console.is_terminal() && !_console.at_end() ? 0 : kNever;
     abi::VmRun r{};
     while (!stopped()) {
         const uint64_t now = now_ns();
         if (now >= next_input) {
             flush_output();
             take_input(0);
-            next_input = now + kInputNs;
+            next_input = _console.is_terminal() && !_console.at_end() ? now + kInputNs : kNever;
         }
         show_frame(now);
         uint64_t until = 0;
@@ -137,7 +144,7 @@ void Machine::run_cpus() {
         }
         pollfd fds[] = {{_waker.fd(), POLLIN, 0}, {0, POLLIN, 0}};
         poll(fds, typing ? 2 : 1, -1);
-        _waker.clear();
+        _waker.clear((fds[0].revents & POLLIN) != 0);
         const int c = typing && fds[1].revents ? _console.read(0) : -1;
         if (_console.quit()) stop(Stop::kQuit);
         Guard guard(_mutex);

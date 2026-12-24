@@ -38,7 +38,9 @@ bool PublishedPort::open() {
     fd = socket(AF_INET, (udp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     const sockaddr_in a = vrtl::address(address, host);
     if (fd >= 0 && bind(fd, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) == 0 && (udp || listen(fd, 64) == 0)) return true;
-    fprintf(stderr, "vrtl: cannot use port %u of the host: %s\n", host, strerror(errno));
+    const int err = errno;
+    if (fd >= 0) close(fd), fd = -1;
+    fprintf(stderr, "vrtl: cannot use port %u of the host: %s\n", host, strerror(err));
     return false;
 }
 

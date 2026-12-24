@@ -194,6 +194,7 @@ private:
     // Files
     bool canonical(const std::string& name, std::string& out) const; // \DIR\FILE.EXT
     uint16_t host_path(const std::string& name, std::string& out, bool create = false) const;
+    int open_host(const std::string& host, int flags, uint16_t& error) const;
     static uint16_t dos_error();
     File* file(uint16_t handle);
     uint16_t jft(uint16_t psp, uint32_t& at) const;

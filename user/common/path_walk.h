@@ -125,8 +125,12 @@ int32_t may_create(Tree& tree, const Client& who, int32_t found, const Walked<No
 
 template <class Tree, class Node>
 int32_t may_open(Tree& tree, const Client& who, int32_t found, const Walked<Node>& at, uint64_t flags) {
-    if (found == abi::kErrOk && !abi::must_create(static_cast<uint32_t>(flags)))
+    if (found == abi::kErrOk && !abi::must_create(static_cast<uint32_t>(flags))) {
+        if constexpr (requires { tree.is_link(at.node); }) {
+            if ((flags & abi::kOpenNoFollow) != 0u && tree.is_link(at.node)) return abi::kErrPerm;
+        }
         return who.may_open(tree.owner(at.node), flags) ? abi::kErrOk : abi::kErrPerm;
+    }
     return found == abi::kErrOk || (flags & abi::kOpenCreate) != 0 ? may_create(tree, who, found, at) : found;
 }
 
@@ -165,7 +169,7 @@ int32_t may_rename(Tree& tree, const Client& who, int32_t found, const Walked<No
 template <class Tree, class Node>
 int32_t open_read_only(Tree& tree, const Client& who, const char* path, size_t len, uint64_t flags, Node& out) {
     Walked<Node> at;
-    const int32_t found = walk(tree, who, path, len, !abi::must_create(static_cast<uint32_t>(flags)), at);
+    const int32_t found = walk(tree, who, path, len, abi::follow_open(static_cast<uint32_t>(flags)), at);
     const int32_t status = may_open(tree, who, found, at, flags);
     if (status == abi::kErrOk && (found < 0 || (flags & (abi::kOpenWrite | abi::kOpenTrunc)) != 0)) return abi::kErrPerm;
     if (status == abi::kErrOk) out = at.node;

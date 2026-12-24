@@ -23,8 +23,10 @@ VirtioRng::VirtioRng(Vm& vm, int fd) : VirtioWorkers(vm, {hw::kVirtioPciVendor, 
 VirtioRng::~VirtioRng() { close(_fd); }
 
 size_t VirtioRng::request(uint32_t, Chain& chain) {
+    constexpr size_t kMaxBytes = 65536u;
+    const size_t want = chain.writable() < kMaxBytes ? chain.writable() : kMaxBytes;
     size_t done = 0;
-    chain.each(true, 0, chain.writable(), [&](uint8_t* data, size_t n) {
+    chain.each(true, 0, want, [&](uint8_t* data, size_t n) {
         const ssize_t r = read(_fd, data, n);
         if (r > 0) done += static_cast<size_t>(r);
         return r == static_cast<ssize_t>(n);

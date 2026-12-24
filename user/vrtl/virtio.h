@@ -72,22 +72,27 @@ public:
     // Several at once: the guest sees them at publish().
     void put(Vm& vm, uint16_t head, size_t written);
     void publish(Vm& vm);
-    size_t waiting(Vm& vm) const { return enabled ? static_cast<uint16_t>(vm.get<uint16_t>(avail + hw::kVringIdx) - _next) : 0; }
+    size_t waiting(Vm& vm);
     // Whether the guest shall notify of the next request; true if one waits already
     bool ask(Vm& vm, bool wanted);
     bool wants_irq(Vm& vm); // after push()
     void reset();
+    void invalidate() { _desc_ptr = _avail_ptr = _used_ptr = nullptr, _cached_size = 0; }
 
-    Mutex mutex;
+    mutable Mutex mutex;
     uint64_t desc = 0, avail = 0, used = 0;
     uint16_t size = kMax, vector = hw::kVirtioNoVector;
     bool enabled = false, event_idx = false;
 
 private:
-    uint64_t used_event() const { return avail + hw::kVringEntries + size * 2u; }
-    uint64_t avail_event() const { return used + hw::kVringEntries + size * sizeof(hw::VirtqUsedElem); }
+    bool ensure_rings(Vm& vm);
 
     uint16_t _next = 0, _used = 0, _told = 0; // _told: the last index an interrupt told of
+    uint8_t* _desc_ptr = nullptr;
+    uint8_t* _avail_ptr = nullptr;
+    uint8_t* _used_ptr = nullptr;
+    uint32_t _cached_gen = 0;
+    uint16_t _cached_size = 0;
 };
 
 class VirtioDevice : public PciDevice {
@@ -112,7 +117,7 @@ protected:
     const Virtqueue& queue(uint32_t i) const { return _queues[i]; }
     uint32_t queues() const { return _queue_count; }
     bool running() const { return __atomic_load_n(&_status, __ATOMIC_SEQ_CST) & hw::kVirtioStatusDriverOk; }
-    bool accepted(uint64_t feature) const { return (_accepted & feature) == feature; }
+    bool accepted(uint64_t feature) const { return (__atomic_load_n(&_accepted, __ATOMIC_ACQUIRE) & feature) == feature; }
     void interrupt(uint32_t queue); // if the guest wants one after push(); with the queue locked
     void offer(uint64_t features) { _offered |= features; }
 
@@ -131,7 +136,8 @@ private:
     void raise_isr(uint8_t bit);
     uint16_t set_vector(uint32_t v) const { return static_cast<uint16_t>(v < vectors() ? v : hw::kVirtioNoVector); }
 
-    uint64_t _offered, _accepted = 0;
+    uint64_t _offered;
+    alignas(8) uint64_t _accepted = 0;
     Virtqueue* _queues;
     uint32_t _queue_count;
     mutable Mutex _mutex; // for the registers

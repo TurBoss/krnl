@@ -38,6 +38,10 @@ VirtioBlk::VirtioBlk(Vm& vm, int fd, uint64_t bytes, bool read_only, bool discar
     if (!read_only) _config.max_zeroes_sectors = kMaxClear, _config.max_zeroes_seg = 1;
 }
 
+VirtioBlk::~VirtioBlk() {
+    if (_fd >= 0) close(_fd);
+}
+
 VirtioBlk* VirtioBlk::open(Vm& vm, const char* path, bool read_only, uint32_t queues) {
     const int fd = ::open(path, (read_only ? O_RDONLY : O_RDWR) | O_CLOEXEC);
     const bool device = !strncmp(path, "/dev/blk", 8);
@@ -59,7 +63,8 @@ size_t VirtioBlk::request(uint32_t, Chain& chain) {
 }
 
 uint8_t VirtioBlk::transfer(const Chain& chain, bool in, uint64_t sector, size_t from, size_t n) {
-    if (n % kVirtioBlkSector || !holds(sector, n) || (!in && _read_only)) return kVirtioBlkIoError;
+    constexpr size_t kMaxTransfer = 4u << 20;
+    if (n > kMaxTransfer || n % kVirtioBlkSector || !holds(sector, n) || (!in && _read_only)) return kVirtioBlkIoError;
     off_t at = static_cast<off_t>(sector * kVirtioBlkSector);
     const bool ok = chain.each(in, from, n, [&](uint8_t* data, size_t part) {
         for (ssize_t done = 0; part; data += done, part -= static_cast<size_t>(done), at += done) {

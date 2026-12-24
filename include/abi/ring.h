@@ -275,6 +275,7 @@ enum OpenFlags : uint32_t {
     kOpenAppend = 1u << 3,
     kOpenTrunc  = 1u << 4,
     kOpenExclusive = 1u << 5, // with kOpenCreate, fail if the directory entry exists
+    kOpenNoFollow  = 1u << 6, // do not follow a trailing symbolic link
     kOpenCloseOnExec = 1u << 17, // kExec closes the descriptor; copies do not have the flag, except those of kFork
 };
 
@@ -309,6 +310,9 @@ inline constexpr uint32_t kStatModeValid = 1u << 12; // low 12 bits are POSIX pe
 
 inline constexpr bool must_create(uint32_t flags) {
     return (flags & (kOpenCreate | kOpenExclusive)) == (kOpenCreate | kOpenExclusive);
+}
+inline constexpr bool follow_open(uint32_t flags) {
+    return !must_create(flags) && (flags & kOpenNoFollow) == 0u;
 }
 inline constexpr uint16_t creation_mode(uint32_t flags, uint16_t fallback) {
     return (flags & kCreateMode) ? static_cast<uint16_t>((flags >> kCreateModeShift) & kCreateModeMask)

@@ -46,18 +46,21 @@ public:
             uint8_t* hit = nullptr;
             bool straddle = false;
             for (uint32_t i = 0; i < count; ++i) {
-                const Shown s = _shown[i];
-                if (gpa >= s.gpa && gpa - s.gpa < s.bytes) {
-                    if (bytes <= s.bytes - (gpa - s.gpa)) hit = s.host + (gpa - s.gpa);
+                const uint64_t sgpa = __atomic_load_n(&_shown[i].gpa, __ATOMIC_RELAXED);
+                const uint64_t sbytes = __atomic_load_n(&_shown[i].bytes, __ATOMIC_RELAXED);
+                uint8_t* const shost = __atomic_load_n(&_shown[i].host, __ATOMIC_RELAXED);
+                if (gpa >= sgpa && gpa - sgpa < sbytes) {
+                    if (bytes <= sbytes - (gpa - sgpa)) hit = shost + (gpa - sgpa);
                     else straddle = true;
                     break;
                 }
-                if (bytes > 0 && gpa < s.gpa && s.gpa - gpa < bytes) {
+                if (bytes > 0 && gpa < sgpa && sgpa - gpa < bytes) {
                     straddle = true;
                     break;
                 }
             }
-            const uint32_t seq1 = __atomic_load_n(&_shown_seq, __ATOMIC_ACQUIRE);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t seq1 = __atomic_load_n(&_shown_seq, __ATOMIC_RELAXED);
             if (seq0 != seq1) continue;
             if (straddle) return nullptr;
             if (hit) return hit;
@@ -118,8 +121,9 @@ public:
 
 private:
     static constexpr uint32_t kMaxShown = 16;
-    struct Shown {
-        uint64_t gpa, bytes;
+    struct alignas(8) Shown {
+        alignas(8) uint64_t gpa;
+        alignas(8) uint64_t bytes;
         uint8_t* host;
     };
     int32_t op(abi::VmOp op, void* arg) { return call(_ring, op, arg, 0); }

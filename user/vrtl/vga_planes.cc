@@ -49,12 +49,14 @@ void Vga::store(uint32_t at, uint8_t v) {
     }
     uint32_t& cell = _cells[cells(at + _bank * kPlane)];
     const uint32_t written = planes(_seq[kVgaSeqMap]);
-    cell = (cell & ~written) | (data & written);
+    const uint32_t next = (cell & ~written) | (data & written);
+    if (next != cell) cell = next, ++_dirty_gen;
 }
 
 // With chain 4 the low bits of an address select the plane and are 0 in the plane's address.
 void Vga::unchain(const uint8_t* from) {
     for (uint32_t i = 0; i < kPlane; i += 4) __builtin_memcpy(&_cells[i], from + i, 4);
+    ++_dirty_gen;
 }
 
 void Vga::chain(uint8_t* to) const {
@@ -65,7 +67,8 @@ uint8_t Vga::pixel(uint32_t cell, uint32_t bit) const { return static_cast<uint8
 
 void Vga::set_pixel(uint32_t cell, uint32_t bit, uint8_t color) {
     uint32_t& c = _cells[cells(cell)];
-    c = (c & ~(0x01010101u << bit)) | (planes(color) & 0x01010101u << bit);
+    const uint32_t next = (c & ~(0x01010101u << bit)) | (planes(color) & 0x01010101u << bit);
+    if (next != c) c = next, ++_dirty_gen;
 }
 
 } // namespace vrtl

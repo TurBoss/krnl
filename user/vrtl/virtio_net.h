@@ -51,7 +51,7 @@ private:
         Mutex tx_mutex; // for cross-lane pending_tx and pending_accepts
         std::deque<std::vector<uint8_t>> pending_tx;
         std::vector<PendingAccept> pending_accepts;
-        uint32_t resets = 0;
+        uint32_t resets = 0, sent_queues = 0;
         Chain first, more;
         usr::Vec<hw::VirtqUsedElem> used;
 
@@ -59,6 +59,7 @@ private:
         bool send(const Frame& f) override;
         bool completes_checksums() const override { return card->accepted(hw::kVirtioNetFGuestCsum); }
         bool takes_segments() const override { return card->accepted(hw::kVirtioNetFGuestTso4); }
+        void flush_rx(bool include_current);
         void work();
     };
 

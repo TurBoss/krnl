@@ -21,15 +21,20 @@ static constexpr int kSignals[] = {SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH}; 
 
 static void note_signal(int number) {
     __atomic_or_fetch(&g_signals, 1u << number, __ATOMIC_SEQ_CST);
-    g_waker->wake();
+    if (Waker* const w = __atomic_load_n(&g_waker, __ATOMIC_ACQUIRE)) w->wake();
 }
 
 Session::~Session() {
+    if (__atomic_load_n(&g_waker, __ATOMIC_ACQUIRE) == &_waker) {
+        for (const int s : kSignals) signal(s, SIG_DFL);
+        __atomic_store_n(&g_waker, static_cast<Waker*>(nullptr), __ATOMIC_RELEASE);
+    }
     if (_from >= 0) close(_from);
     if (_to >= 0) close(_to);
 }
 
 void Session::send(uint32_t type, const void* data, size_t n) {
+    if (_to < 0) return;
     const AgentHeader h{type, static_cast<uint32_t>(n)};
     _output.append(reinterpret_cast<const uint8_t*>(&h), sizeof(h));
     _output.append(static_cast<const uint8_t*>(data), n);
@@ -64,7 +69,7 @@ bool Session::open(Vsock& sockets, const Program& program) {
 
 bool Session::start(Machine& machine) {
     _machine = &machine;
-    g_waker = &_waker;
+    __atomic_store_n(&g_waker, &_waker, __ATOMIC_RELEASE);
     for (const int s : kSignals) signal(s, note_signal);
     return _thread.start<Session, &Session::work>(*this);
 }
@@ -105,7 +110,12 @@ bool Session::receive() {
             }
             const int fd = h.type == AGENT_OUTPUT ? 1 : 2;
             size_t left = h.type == AGENT_OUTPUT || h.type == AGENT_ERRORS ? h.size : 0;
-            for (ssize_t w = 0; left && (w = write(fd, data, left)) > 0; left -= static_cast<size_t>(w)) data += w;
+            while (left) {
+                const ssize_t w = write(fd, data, left);
+                if (w > 0) data += w, left -= static_cast<size_t>(w);
+                else if (w < 0 && errno == EINTR) continue;
+                else break;
+            }
             _messages.consume(sizeof(h) + h.size);
         }
     }
@@ -120,11 +130,11 @@ void Session::work() {
         pollfd fds[] = {
             {_waker.fd(), POLLIN, 0},
             {_from, POLLIN, 0},
-            {_output.size() ? _to : -1, POLLOUT, 0},
+            {_to >= 0 && _output.size() ? _to : -1, POLLOUT, 0},
             {_input && _output.size() < kEnough ? 0 : -1, POLLIN, 0},
         };
-        poll(fds, sizeof(fds) / sizeof(fds[0]), -1);
-        _waker.clear();
+        const int r = poll(fds, sizeof(fds) / sizeof(fds[0]), -1);
+        _waker.clear(r > 0 && (fds[0].revents & POLLIN) != 0);
         const uint32_t noted = __atomic_exchange_n(&g_signals, 0u, __ATOMIC_SEQ_CST);
         if (noted >> SIGWINCH & 1u) tell_window();
         for (const int s : kSignals) {
@@ -134,9 +144,23 @@ void Session::work() {
             send(AGENT_SIGNAL, &number, sizeof(number));
             if (++signals == kPatience) return _machine->stop(Machine::kQuit);
         }
-        if (fds[3].revents) read_input();
-        if (fds[1].revents && !receive()) return _machine->stop(Machine::kPowerOff);
-        for (ssize_t n; _output.size() && (n = write(_to, _output.data(), _output.size())) > 0;) _output.consume(static_cast<size_t>(n));
+        if (r > 0 && fds[3].revents) read_input();
+        if (r > 0 && fds[1].revents && !receive()) return _machine->stop(Machine::kPowerOff);
+        while (_to >= 0 && _output.size()) {
+            const ssize_t n = write(_to, _output.data(), _output.size());
+            if (n > 0) {
+                _output.consume(static_cast<size_t>(n));
+            } else if (n < 0 && errno == EINTR) {
+                continue;
+            } else {
+                if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                    _output.clear();
+                    close(_to);
+                    _to = -1;
+                }
+                break;
+            }
+        }
     }
 }
 

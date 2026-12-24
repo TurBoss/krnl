@@ -14,6 +14,7 @@
 #include "virtio_vsock.h"
 
 #include "libc/errno.h"
+#include "libc/fcntl.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
@@ -41,6 +42,7 @@ int usage(FILE* to) {
           "      --hostname NAME\n"
           "  -t, --tty, --no-tty                   a terminal, by default if there is one\n"
           "      --keep                            changes go to the image, not to memory\n"
+          "      --allow-bundle-mounts             allow absolute root.path and read-only bind mounts in config.json\n"
           "      --kernel FILE, --initrd FILE\n"
           "      --verbose                         messages of the guest's kernel\n"
           "  -h, --help\n",
@@ -52,8 +54,9 @@ constexpr option kOptions[] = {
     {"memory", required_argument, nullptr, 'm'}, {"smp", required_argument, nullptr, 0},      {"net", required_argument, nullptr, 0},     {"mac", required_argument, nullptr, 0},
     {"publish", required_argument, nullptr, 'p'}, {"volume", required_argument, nullptr, 'v'}, {"env", required_argument, nullptr, 'e'},   {"user", required_argument, nullptr, 'u'},
     {"dir", required_argument, nullptr, 'w'},    {"hostname", required_argument, nullptr, 0}, {"tty", no_argument, nullptr, 't'},         {"no-tty", no_argument, nullptr, 0},
-    {"keep", no_argument, nullptr, 0},           {"no-keep", no_argument, nullptr, 0},        {"kernel", required_argument, nullptr, 0},  {"initrd", required_argument, nullptr, 0},
-    {"verbose", no_argument, nullptr, 0},        {"no-verbose", no_argument, nullptr, 0},     {"help", no_argument, nullptr, 'h'},        {nullptr, 0, nullptr, 0},
+    {"keep", no_argument, nullptr, 0},           {"no-keep", no_argument, nullptr, 0},        {"allow-bundle-mounts", no_argument, nullptr, 0}, {"no-allow-bundle-mounts", no_argument, nullptr, 0},
+    {"kernel", required_argument, nullptr, 0},   {"initrd", required_argument, nullptr, 0},
+    {"verbose", no_argument, nullptr, 0},        {"no-verbose", no_argument, nullptr, 0},     {"help", no_argument, nullptr, 'h'},              {nullptr, 0, nullptr, 0},
 };
 
 struct Container {
@@ -61,7 +64,7 @@ struct Container {
     NetSpec net;
     std::string image, root;
     const char *kernel = "/lib/vrtl/linux", *initrd = "/lib/vrtl/initrd";
-    bool help = false, verbose = false, tty = isatty(0) && isatty(1), keep = false, disk = false;
+    bool help = false, verbose = false, tty = isatty(0) && isatty(1), keep = false, disk = false, allow_bundle_mounts = false;
     std::vector<ShareSpec> shares;
     Program program;
 
@@ -83,6 +86,30 @@ bool has_dotdot(std::string_view p) {
         const size_t end = slash == p.npos ? p.size() : slash;
         if (p.substr(i, end - i) == "..") return true;
         i = slash == p.npos ? p.size() : slash + 1u;
+    }
+    return false;
+}
+
+bool is_root_path(std::string_view p) {
+    if (p.empty()) return false;
+    for (const char c : p)
+        if (c != '/') return false;
+    return true;
+}
+
+bool has_symlink_under(const std::string& base, std::string_view rel) {
+    std::string cur = base;
+    while (cur.size() > 1u && cur.back() == '/') cur.pop_back();
+    for (size_t i = 0; i < rel.size();) {
+        while (i < rel.size() && rel[i] == '/') ++i;
+        if (i >= rel.size()) break;
+        const size_t slash = rel.find('/', i);
+        const size_t end = slash == rel.npos ? rel.size() : slash;
+        if (cur != "/") cur += '/';
+        cur.append(rel.data() + i, end - i);
+        struct stat st{};
+        if (lstat(cur.c_str(), &st) != 0 || S_ISLNK(st.st_mode)) return true;
+        i = end;
     }
     return false;
 }
@@ -125,7 +152,8 @@ bool Container::parse_option(const char* option, const char* value) {
     if (!strcmp(option, "kernel")) return kernel = value, true;
     if (!strcmp(option, "initrd")) return initrd = value, true;
     if (!strcmp(option, "help")) return help = true;
-    return parse_switch(option, "tty", tty) || parse_switch(option, "keep", keep) || parse_switch(option, "verbose", verbose) || net.parse(option, value);
+    return parse_switch(option, "tty", tty) || parse_switch(option, "keep", keep) || parse_switch(option, "verbose", verbose) ||
+           parse_switch(option, "allow-bundle-mounts", allow_bundle_mounts) || net.parse(option, value);
 }
 
 bool Container::parse(int argc, char** argv) {
@@ -162,12 +190,25 @@ bool Container::read_bundle(const usr::Json& json) {
     if (const std::string name = text(json.get(config, "hostname")); !name.empty() && program.host_name == Program().host_name) program.host_name = name;
     if (is_true(json.get(files, "readonly"))) program.flags |= AGENT_READ_ONLY;
     const std::string path = text(json.get(files, "path"));
-    if (has_dotdot(path)) {
+    if (has_dotdot(path) || is_root_path(path) || (!allow_bundle_mounts && !path.empty() && path[0] == '/')) {
         fprintf(stderr, "vrtl: invalid root path in %s/config.json\n", image.c_str());
         return false;
     }
-    root = path.empty() ? image + "/rootfs" : (path[0] == '/' ? path : image + "/" + path);
-    // Allow read-only bind mounts from config.json (no '..' traversal); writable host mounts require explicit CLI -v.
+    const std::string rel = path.empty() ? "rootfs" : path;
+    root = (!path.empty() && path[0] == '/') ? path : image + "/" + rel;
+    if (!allow_bundle_mounts && has_symlink_under(image, rel)) {
+        fprintf(stderr, "vrtl: symlinked rootfs rejected in %s/config.json\n", image.c_str());
+        return false;
+    }
+    struct stat rst{};
+    std::string trimmed = root;
+    while (trimmed.size() > 1u && trimmed.back() == '/') trimmed.pop_back();
+    if (lstat(trimmed.c_str(), &rst) != 0 || !S_ISDIR(rst.st_mode)) {
+        fprintf(stderr, "vrtl: invalid root directory %s\n", root.c_str());
+        return false;
+    }
+    if (!allow_bundle_mounts) return true;
+    // Allow read-only bind mounts from config.json (no '..' traversal) only when --allow-bundle-mounts is passed.
     for (const auto* m = json.first(json.get(config, "mounts")); m; m = json.next(m)) {
         const std::string type = text(json.get(m, "type")), src = text(json.get(m, "source")), dst = text(json.get(m, "destination"));
         bool bind = type == "bind", ro = false;
@@ -187,15 +228,40 @@ bool Container::read_image() {
     if (stat(image.c_str(), &st) != 0) return perror(image.c_str()), false;
     disk = !S_ISDIR(st.st_mode);
     root = image;
-    if (disk || stat((image + "/config.json").c_str(), &st) != 0) return true;
+    if (disk) return true;
+    const std::string cfg = image + "/config.json";
+    if (lstat(cfg.c_str(), &st) != 0) return errno == ENOENT ? true : (perror(cfg.c_str()), false);
+    if (!S_ISREG(st.st_mode)) return fprintf(stderr, "vrtl: %s is not a regular file\n", cfg.c_str()), false;
+    const int fd = open(cfg.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return perror(cfg.c_str()), false;
+    struct stat fst{};
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+        close(fd);
+        fprintf(stderr, "vrtl: %s is not a regular file\n", cfg.c_str());
+        return false;
+    }
+    constexpr size_t kMaxConfig = 1u << 20;
     std::string all;
-    FILE* f = fopen((image + "/config.json").c_str(), "r");
     char part[4096];
-    for (size_t n; f && (n = fread(part, 1, sizeof(part), f)) > 0;) all.append(part, n);
-    if (f) fclose(f);
+    for (;;) {
+        const ssize_t n = read(fd, part, sizeof(part));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return perror(cfg.c_str()), false;
+        }
+        if (n == 0) break;
+        if (all.size() + static_cast<size_t>(n) > kMaxConfig) {
+            close(fd);
+            fprintf(stderr, "vrtl: %s is too large\n", cfg.c_str());
+            return false;
+        }
+        all.append(part, static_cast<size_t>(n));
+    }
+    close(fd);
     usr::Json json;
     if (json.parse(all.data(), all.size()) && json.root()->type == usr::Json::Type::kObject) return read_bundle(json);
-    fprintf(stderr, "vrtl: %s/config.json is not understood\n", image.c_str());
+    fprintf(stderr, "vrtl: %s is not understood\n", cfg.c_str());
     return false;
 }
 

@@ -14,8 +14,17 @@ VirtioSound::VirtioSound(Vm& vm) : VirtioDevice(vm, {kVirtioPciVendor, kVirtioPc
 
 // running() is false: the thread takes nothing more.
 void VirtioSound::reset() {
-    Guard guard(_mutex);
-    for (Stream& s : _streams) s.buffers.clear(), s.started = false;
+    {
+        Guard guard(_mutex);
+        for (Stream& s : _streams) {
+            s.buffers.clear();
+            s.params = {};
+            s.written = 0;
+            s.started = false;
+            if (s.out) s.out.close(_ring);
+        }
+    }
+    _work.signal();
 }
 
 bool VirtioSound::take(uint32_t i, Chain& chain) {
@@ -47,11 +56,9 @@ void VirtioSound::work() {
                 Guard qg(queue(kVirtioSoundTx).mutex);
                 tx_limit = queue(kVirtioSoundTx).size;
             }
-            for (uint32_t popped = 0; popped < tx_limit; ++popped) {
-                auto chain = std::make_unique<Chain>();
-                if (!take(kVirtioSoundTx, *chain)) break;
-                queue_samples(std::move(chain), tx_limit);
-            }
+            Chain tx_chain;
+            for (uint32_t popped = 0; popped < tx_limit && take(kVirtioSoundTx, tx_chain); ++popped)
+                queue_samples(tx_chain, tx_limit);
             for (Stream& s : _streams) {
                 if (!running() && s.out) s.out.close(_ring);
                 if (!s.started) continue;
@@ -81,7 +88,9 @@ uint32_t VirtioSound::request(const Chain& chain, Chain& answer, size_t& written
     if (!chain.get(0, code)) return kVirtioSoundBadMessage;
     if (code == kVirtioSoundPcmInfo) {
         VirtioSoundQuery q{};
-        if (!chain.get(0, q) || q.first > kStreams || q.count > kStreams - q.first || q.size < sizeof(VirtioSoundPcmInfo)) return kVirtioSoundBadMessage;
+        if (!chain.get(0, q) || q.first > kStreams || q.count > kStreams - q.first || q.size < sizeof(VirtioSoundPcmInfo) ||
+            answer.writable() < sizeof(code) || q.size > answer.writable() || q.count > (answer.writable() - sizeof(code)) / q.size)
+            return kVirtioSoundBadMessage;
         VirtioSoundPcmInfo info{};
         info.formats = 1ull << kVirtioSoundU8 | 1ull << kVirtioSoundS16 | 1ull << kVirtioSoundS24Packed | 1ull << kVirtioSoundS32;
         for (uint32_t i = 0; i < sizeof(kVirtioSoundRates) / sizeof(kVirtioSoundRates[0]); ++i)
@@ -121,7 +130,7 @@ uint32_t VirtioSound::set_params(const VirtioSoundPcmParams& p, Stream& s) {
 }
 
 void VirtioSound::release(Stream& s) {
-    for (const Buffer& b : s.buffers) finish(b, kVirtioSoundOk, 0);
+    for (Buffer& b : s.buffers) finish(b, kVirtioSoundOk, 0);
     s.buffers.clear();
     s.out.close(_ring);
     s.written = 0, s.started = false;
@@ -129,31 +138,34 @@ void VirtioSound::release(Stream& s) {
 
 // --- Samples ---
 
-void VirtioSound::finish(const Buffer& b, uint32_t status, uint32_t latency) {
+void VirtioSound::finish(Buffer& b, uint32_t status, uint32_t latency) {
     const VirtioSoundPcmStatus st{status, latency};
-    (void)b.chain->put(0, st);
-    give(kVirtioSoundTx, *b.chain, sizeof(st));
+    (void)b.chain.put(0, st);
+    give(kVirtioSoundTx, b.chain, sizeof(st));
 }
 
-void VirtioSound::queue_samples(std::unique_ptr<Chain> chain, uint32_t limit) {
+void VirtioSound::queue_samples(Chain& chain, uint32_t limit) {
     uint32_t number = 0;
-    const bool ok = chain->get(0, number) && number < kStreams && _streams[number].out && _streams[number].buffers.size() < limit;
-    Buffer b{std::move(chain)};
-    if (ok) _streams[number].buffers.push_back(std::move(b));
-    else finish(b, kVirtioSoundBadMessage, 0);
+    if (chain.get(0, number) && number < kStreams && _streams[number].out && _streams[number].buffers.size() < limit) {
+        _streams[number].buffers.push_back(Buffer{std::move(chain)});
+    } else {
+        const VirtioSoundPcmStatus st{kVirtioSoundBadMessage, 0};
+        (void)chain.put(0, st);
+        give(kVirtioSoundTx, chain, sizeof(st));
+    }
 }
 
 void VirtioSound::play(Stream& s) {
     constexpr size_t kHeader = sizeof(uint32_t);
     for (Buffer& b : s.buffers) {
         if (b.done) continue;
-        const size_t bytes = b.chain->readable() - kHeader;
+        const size_t bytes = b.chain.readable() - kHeader;
         while (b.copied < bytes) {
             const size_t left = bytes - b.copied;
             uint32_t n = left < s.out.bytes() ? static_cast<uint32_t>(left) : s.out.bytes();
             uint8_t* const to = s.out.room(n);
             if (!n) break;
-            b.chain->read(kHeader + b.copied, to, n);
+            b.chain.read(kHeader + b.copied, to, n);
             if (!s.out.commit(_ring, n)) break;
             b.copied += n, s.written += n;
         }

@@ -18,7 +18,9 @@ MidiPort::~MidiPort() {
 void MidiPort::put(uint8_t byte, uint64_t now) {
     if (_failed) return;
     if (!_bytes.size()) _due = now + kCollectNs;
-    (void)_bytes.append(&byte, 1);
+    constexpr size_t kMost = 512;
+    if (_bytes.size() < kMost) (void)_bytes.append(&byte, 1);
+    if (_bytes.size() >= kMost) flush();
 }
 
 bool MidiPort::open() {

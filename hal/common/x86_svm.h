@@ -225,6 +225,7 @@ struct AmdSvm {
     uint32_t max_asid = 0;
     uint64_t iopm_pa = 0;  // I/O permission map, all ports intercepted
     uint64_t msrpm_pa = 0; // MSR permission map: only what VMLOAD and the VMCB switch is the guest's
+    uintptr_t phys_base = 0;
 
     PhysAddr (*alloc_page)() = nullptr;
     void (*free_page)(PhysAddr) = nullptr;
@@ -253,7 +254,8 @@ struct AmdSvm {
     }
 
     // iopm and msrpm: physically contiguous, kIopmBytes and kMsrpmBytes
-    void init(uint8_t* iopm, uint8_t* msrpm, uint64_t bsp_hsave_pa, PhysAddr (*alloc_fn)(), void (*free_fn)(PhysAddr)) {
+    void init(uint8_t* iopm, uint8_t* msrpm, uint64_t bsp_hsave_pa, PhysAddr (*alloc_fn)(), void (*free_fn)(PhysAddr), uintptr_t phys_map = 0) {
+        phys_base = phys_map;
         alloc_page = alloc_fn;
         free_page = free_fn;
         available = false;
@@ -293,7 +295,8 @@ struct AmdSvm {
         init_cpu(bsp_hsave_pa);
     }
 
-    template <class T> static T* at(uint64_t pa) { return reinterpret_cast<T*>(static_cast<uintptr_t>(pa)); }
+    template <class T> T* at(uint64_t pa) const { return reinterpret_cast<T*>(phys_base + static_cast<uintptr_t>(pa)); }
+    template <class T> uint64_t phys(const T* p) const { return reinterpret_cast<uintptr_t>(p) - phys_base; }
 
     Vm* create_vm() {
         if (!available || !alloc_page) return nullptr;
@@ -358,7 +361,7 @@ struct AmdSvm {
 
     void free_npt_rec(uint64_t pa, int level) {
         if (level > 1) {
-            const auto* entries = reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(pa));
+            const auto* entries = at<const uint64_t>(pa);
             for (size_t i = 0; i < 512u; ++i) {
                 if ((entries[i] & (kNptP | kNptLarge)) == kNptP) free_npt_rec(entries[i] & kNptAddrMask, level - 1);
             }
@@ -369,17 +372,17 @@ struct AmdSvm {
     void destroy_vm(Vm& vm) {
         for (Vcpu *v = vm.vcpus, *next; v; v = next) {
             next = v->next;
-            const uint64_t pas[] = {v->vmcb_pa, v->fpu_pa, reinterpret_cast<uintptr_t>(v)};
+            const uint64_t pas[] = {v->vmcb_pa, v->fpu_pa, phys(v)};
             for (const uint64_t pa : pas) free_page(pa);
         }
         free_npt_rec(vm.npt_root_pa, 4);
-        free_page(reinterpret_cast<uintptr_t>(&vm));
+        free_page(phys(&vm));
     }
 
-    bool map(Vm& vm, uint64_t gpa, uint64_t hpa, size_t pages, bool writable) {
+    bool map(Vm& vm, uint64_t gpa, uint64_t hpa, size_t pages, bool writable, bool zap_on_oom = false) {
         const uint64_t leaf = kNptP | kNptUs | (writable ? kNptRw : 0ULL);
         bool stale = false;
-        const bool ok = map_nested(*this, vm.npt_root_pa, {.table = kNptP | kNptRw | kNptUs, .leaf = leaf, .large = kNptLarge, .address = kNptAddrMask}, gpa, hpa, pages, stale);
+        const bool ok = map_nested(*this, vm.npt_root_pa, {.table = kNptP | kNptRw | kNptUs, .leaf = leaf, .large = kNptLarge, .address = kNptAddrMask}, gpa, hpa, pages, stale, zap_on_oom);
         if (stale) __atomic_fetch_add(&vm.map_changes, 1u, __ATOMIC_SEQ_CST);
         return ok;
     }

@@ -37,6 +37,8 @@ void tlb_shootdown_broadcast(uint32_t aspace) {
         uint32_t spins = 0, resent = 0;
         while (static_cast<int32_t>(__atomic_load_n(&pc.tlb_ack, __ATOMIC_ACQUIRE) - want) < 0) {
             service_pending_tlb_shootdown(me);
+            service_cpu_reg_request(me);
+            service_mailbox(me);
             kern::cpu_relax();
             if (++spins < kResendSpins) continue;
             spins = 0;
@@ -69,6 +71,8 @@ void cache_wb_other_cpus() {
         uint32_t spins = 0;
         while (static_cast<int32_t>(__atomic_load_n(&pc.cache_ack, __ATOMIC_ACQUIRE) - want) < 0) {
             service_pending_tlb_shootdown(me);
+            service_cpu_reg_request(me);
+            service_mailbox(me);
             kern::cpu_relax();
             if (++spins < kResendSpins) continue;
             spins = 0;
@@ -1406,10 +1410,28 @@ int32_t handle_shm_cache(Task* t, const abi::Sqe& sqe) {
         return abi::kErrNoEnt;
     }
     if (sqe.op_flags == abi::kShmCachePublish) {
+        if ((t->caps & kCapSuper) == 0 && process_of(t).uid != 0) {
+            return abi::kErrPerm;
+        }
         const uint32_t sid = sqe.handle;
         kern::ShmRef* ref = process_of(t).vm.shm(sid);
         if (!ref || !ref->owned) {
             return abi::kErrInval;
+        }
+        const uint32_t expected_drop = ref->va != 0 ? 2u : 1u;
+        {
+            kern::SpinLockGuard sg(g_shm_lock);
+            const ShmObject* o = shm_obj_locked(sid);
+            if (!o || o->sealed || o->lazy) return abi::kErrInval;
+            bool exists = false;
+            for (size_t i = 0; i < g_shm.size(); ++i) {
+                const ShmObject& e = g_shm[i];
+                if (e.npages > 0 && e.sealed && e.cache_tag == tag && key_eq(e.cache_key)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists && o->refs != expected_drop) return abi::kErrBusy;
         }
         const uint32_t page_sz = g_boot->page_size;
         uint32_t drop_refs = 1; // creator's owned ref
@@ -1428,6 +1450,8 @@ int32_t handle_shm_cache(Task* t, const abi::Sqe& sqe) {
             ++drop_refs; // also drop the temporary writable mapping ref
         }
         uint32_t canonical = 0;
+        int32_t seal_err = abi::kErrOk;
+        SlotList stale_allowed{};
         {
             kern::SpinLockGuard sg(g_shm_lock);
             for (size_t i = 0; i < g_shm.size(); ++i) {
@@ -1439,19 +1463,31 @@ int32_t handle_shm_cache(Task* t, const abi::Sqe& sqe) {
             }
             if (canonical == 0) {
                 ShmObject* o = shm_obj_locked(sid);
-                if (!o || o->sealed) return abi::kErrInval;
-                if (g_hal->icache_sync) {
-                    for (size_t p = 0; p < o->npages; ++p) {
-                        g_hal->icache_sync(o->page(p), page_sz);
+                if (!o || o->sealed || o->lazy) {
+                    seal_err = abi::kErrInval;
+                } else if (o->refs != drop_refs) {
+                    seal_err = abi::kErrBusy;
+                } else {
+                    if (g_hal->icache_sync) {
+                        for (size_t p = 0; p < o->npages; ++p) {
+                            g_hal->icache_sync(o->page(p), page_sz);
+                        }
                     }
+                    stale_allowed = o->allowed;
+                    o->allowed = SlotList{};
+                    o->sealed = true;
+                    o->given_up = true;
+                    o->cache_tag = tag;
+                    for (size_t i = 0; i <= sqe.len; ++i) o->cache_key[i] = key[i];
+                    ++o->refs; // permanent cache pin across processes
+                    canonical = sid;
                 }
-                o->sealed = true;
-                o->given_up = true;
-                o->cache_tag = tag;
-                for (size_t i = 0; i <= sqe.len; ++i) o->cache_key[i] = key[i];
-                ++o->refs; // permanent cache pin across processes
-                canonical = sid;
             }
+        }
+        stale_allowed.release();
+        if (seal_err != abi::kErrOk) {
+            if (drop_refs > 1u) shm_unref(sid, drop_refs - 1u);
+            return seal_err;
         }
         // Release creator's ownership (+ temporary writable mapping) references.
         ref->owned = 0;

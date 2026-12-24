@@ -5,6 +5,8 @@
 #include "bios_data.h"
 #include "dos.h"
 
+#include <algorithm>
+
 namespace vrtl {
 
 using namespace hw;
@@ -37,7 +39,8 @@ void Bios::plot(uint8_t page, uint32_t x, uint32_t y, uint8_t color) {
 
 // A character of the font of INT 43h, and of INT 1Fh for the upper half in CGA modes
 void Bios::draw(uint8_t page, uint8_t c, uint8_t color, uint32_t row, uint32_t column) {
-    const uint32_t height = bda<uint16_t>(kCharHeight);
+    const uint32_t height = std::min<uint32_t>(bda<uint16_t>(kCharHeight), Vga::kGlyph);
+    if (!height) return;
     const bool upper = c >= 0x80 && _layout == Layout::kCga, over = (color & 0x80u) && _layout != Layout::k256 && _layout != Layout::kLinear;
     const uint32_t vector = (upper ? 0x1F : 0x43) * 4u, at = linear(_vm.get<uint16_t>(vector + 2u), _vm.get<uint16_t>(vector)) + (upper ? c - 0x80u : c) * height;
     for (uint32_t y = 0; y < height; ++y)

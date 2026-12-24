@@ -73,6 +73,8 @@ public:
     int lookup(Id directory, std::string_view name, Id& id, struct stat& st);
     bool keep(Id id); // once more
     void forget(Id id, uint64_t times = 1);
+    void reset();
+    uint64_t generation() const { return __atomic_load_n(&_gen, __ATOMIC_ACQUIRE); }
     // Where a file is now
     int locate(Id id, Id& directory, std::string& name);
 
@@ -134,6 +136,7 @@ private:
     std::unordered_map<Id, Node> _nodes;
     std::unordered_map<std::string, Id> _names; // by key()
     Id _next = kRoot + 1u;
+    alignas(8) uint64_t _gen = 0;
 };
 
 // Flags of open() on Linux, without what has no meaning here

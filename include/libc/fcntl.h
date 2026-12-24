@@ -31,6 +31,7 @@ typedef intptr_t ssize_t;
 #define O_NDELAY    O_NONBLOCK
 #define O_EXCL      0x80
 #define O_CLOEXEC   0x100
+#define O_NOFOLLOW  0x200
 
 #define F_DUPFD     0
 #define F_GETFD     1

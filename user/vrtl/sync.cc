@@ -66,8 +66,8 @@ void Waker::wake() {
     (void)!write(_fds[1], &one, sizeof(one));
 }
 
-void Waker::clear() {
-    if (!__atomic_load_n(&_woken, __ATOMIC_SEQ_CST)) return;
+void Waker::clear(bool force) {
+    if (!force && !__atomic_load_n(&_woken, __ATOMIC_SEQ_CST)) return;
     uint8_t bytes[8];
     while (read(_fds[0], bytes, sizeof(bytes)) > 0) {}
     __atomic_store_n(&_woken, false, __ATOMIC_SEQ_CST);

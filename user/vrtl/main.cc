@@ -15,6 +15,7 @@
 #include "term_screen.h"
 #include "vga_screen.h"
 
+#include "libc/signal.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
@@ -68,6 +69,7 @@ constexpr option kOptions[] = {
 } // namespace
 
 extern "C" int main(int argc, char** argv) {
+    signal(SIGPIPE, SIG_IGN);
     if (argc > 1 && !strcmp(argv[1], "run")) return run_container(argc - 1, argv + 1);
     const char *kernel = nullptr, *append = "", *initrd = nullptr;
     NetSpec net;

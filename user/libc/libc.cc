@@ -172,6 +172,7 @@ uint32_t to_kern_open_flags(int flags) {
     if (flags & O_APPEND) kf |= abi::kOpenAppend;
     if (flags & O_TRUNC)  kf |= abi::kOpenTrunc;
     if (flags & O_EXCL)   kf |= abi::kOpenExclusive;
+    if (flags & O_NOFOLLOW) kf |= abi::kOpenNoFollow;
     if (flags & O_CLOEXEC) kf |= abi::kOpenCloseOnExec;
     return kf;
 }

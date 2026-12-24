@@ -71,18 +71,34 @@ ShareFilePtr VirtioFs::file(uint64_t handle) {
     return it == _files.end() ? nullptr : it->second;
 }
 
+void VirtioFs::unlink_cache(int8_t idx) {
+    CachedFd& e = _fd_cache[idx];
+    if (e.prev >= 0) _fd_cache[e.prev].next = e.next;
+    else _fd_head = e.next;
+    if (e.next >= 0) _fd_cache[e.next].prev = e.prev;
+    else _fd_tail = e.prev;
+    e.prev = e.next = -1;
+}
+
+void VirtioFs::push_front_cache(int8_t idx) {
+    CachedFd& e = _fd_cache[idx];
+    e.prev = -1, e.next = _fd_head;
+    if (_fd_head >= 0) _fd_cache[_fd_head].prev = idx;
+    else _fd_tail = idx;
+    _fd_head = idx;
+}
+
 ShareFilePtr VirtioFs::open_cached(Share::Id id, int& error) {
+    uint64_t gen = 0, share_gen = 0;
     {
         Guard guard(_mutex);
         if (const auto it = _fd_cache_map.find(id); it != _fd_cache_map.end()) {
-            ShareFilePtr f = it->second->file;
-            if (it->second != _fd_cache.begin()) {
-                _fd_cache.erase(it->second);
-                _fd_cache.push_front({id, f});
-                it->second = _fd_cache.begin();
-            }
-            return f;
+            const int8_t idx = it->second;
+            if (idx != _fd_head) unlink_cache(idx), push_front_cache(idx);
+            return _fd_cache[idx].file;
         }
+        gen = _cache_gen;
+        share_gen = _share->generation();
     }
     ShareFilePtr f;
     error = _share->open(id, O_RDONLY, f);
@@ -90,14 +106,21 @@ ShareFilePtr VirtioFs::open_cached(Share::Id id, int& error) {
     ShareFilePtr evicted;
     {
         Guard guard(_mutex);
-        if (_fd_cache_map.find(id) == _fd_cache_map.end()) {
-            if (_fd_cache.size() >= kFdCacheSize) {
-                evicted = std::move(_fd_cache.back().file);
-                _fd_cache_map.erase(_fd_cache.back().id);
-                _fd_cache.pop_back();
+        if (_cache_gen == gen && _share->generation() == share_gen && _fd_cache_map.find(id) == _fd_cache_map.end()) {
+            int8_t idx = -1;
+            if (_fd_cache_map.size() >= kFdCacheSize) {
+                idx = _fd_tail;
+                evicted = std::move(_fd_cache[idx].file);
+                _fd_cache_map.erase(_fd_cache[idx].id);
+                unlink_cache(idx);
+            } else {
+                idx = static_cast<int8_t>(__builtin_ctz(~_fd_used_mask));
+                _fd_used_mask |= 1u << idx;
             }
-            _fd_cache.push_front({id, f});
-            _fd_cache_map[id] = _fd_cache.begin();
+            _fd_cache[idx].id = id;
+            _fd_cache[idx].file = f;
+            push_front_cache(idx);
+            _fd_cache_map[id] = idx;
         }
     }
     return f;
@@ -106,10 +129,13 @@ ShareFilePtr VirtioFs::open_cached(Share::Id id, int& error) {
 void VirtioFs::evict_cache(Share::Id id) {
     ShareFilePtr evicted;
     Guard guard(_mutex);
+    ++_cache_gen;
     const auto it = _fd_cache_map.find(id);
     if (it == _fd_cache_map.end()) return;
-    evicted = std::move(it->second->file);
-    _fd_cache.erase(it->second);
+    const int8_t idx = it->second;
+    evicted = std::move(_fd_cache[idx].file);
+    unlink_cache(idx);
+    _fd_used_mask &= ~(1u << idx);
     _fd_cache_map.erase(it);
 }
 
@@ -132,14 +158,22 @@ void VirtioFs::release(uint64_t handle) {
 
 void VirtioFs::reset() {
     VirtioWorkers::reset();
+    __atomic_store_n(&_no_open, false, __ATOMIC_RELEASE);
     std::unordered_map<uint64_t, ShareFilePtr> all;
-    std::list<CachedFd> cached;
+    std::vector<ShareFilePtr> cached;
     {
         Guard guard(_mutex);
         all.swap(_files);
-        cached.swap(_fd_cache);
+        for (CachedFd& e : _fd_cache) {
+            if (e.file) cached.push_back(std::move(e.file));
+            e.id = 0, e.prev = e.next = -1;
+        }
         _fd_cache_map.clear();
+        _fd_used_mask = 0;
+        _fd_head = _fd_tail = -1;
+        ++_cache_gen;
     }
+    _share->reset();
 }
 
 size_t VirtioFs::request(uint32_t, Chain& chain) {
@@ -168,7 +202,9 @@ void VirtioFs::forget(const FuseInHeader& h, const Chain& chain) {
     FuseForgetOne one{};
     if (!chain.get(at, in)) return;
     at += sizeof(in);
-    for (uint32_t i = 0; i < in.count && chain.get(at, one); ++i, at += sizeof(one)) {
+    constexpr uint32_t kMaxBatchForget = 4096u;
+    const uint32_t count = in.count < kMaxBatchForget ? in.count : kMaxBatchForget;
+    for (uint32_t i = 0; i < count && chain.get(at, one); ++i, at += sizeof(one)) {
         evict_cache(one.nodeid);
         _share->forget(one.nodeid, one.nlookup);
     }
@@ -249,7 +285,7 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
         if (in.major == kFuseMajor) { // else it asks again
             out.max_readahead = in.max_readahead;
             out.flags = in.flags & (kFuseAsyncRead | kFuseAtomicOTrunc | kFuseBigWrites | kFuseDoReaddirplus | kFuseReaddirplusAuto | kFuseParallelDirops | kFuseMaxPages | (_open_flags ? kFuseCacheSymlinks : 0u));
-            _no_open = _open_flags && in.flags & kFuseNoOpenSupport;
+            __atomic_store_n(&_no_open, _open_flags && (in.flags & kFuseNoOpenSupport), __ATOMIC_RELEASE);
             out.max_background = 64, out.congestion_threshold = 48;
             out.max_write = (in.flags & kFuseMaxPages ? kMaxPages : 32u) * kPage;
             out.time_gran = 1'000'000'000;
@@ -335,7 +371,7 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
     case kFuseOpendir: {
         FuseOpenIn in{};
         if (!chain.get(kIn, in)) return EINVAL;
-        if (_no_open && h.opcode == kFuseOpen) return ENOSYS; // for all files from now on
+        if (__atomic_load_n(&_no_open, __ATOMIC_ACQUIRE) && h.opcode == kFuseOpen) return ENOSYS; // for all files from now on
         if (chain.writable() < sizeof(FuseOutHeader) + sizeof(FuseOpenOut)) return EIO;
         ShareFilePtr f;
         if (const int error = _share->open(h.nodeid, share_open_flags(in.flags), f)) return error;
@@ -359,15 +395,21 @@ int VirtioFs::carry_out(const FuseInHeader& h, Chain& chain, size_t& written) {
         FuseReadIn in{};
         if (!chain.get(kIn, in)) return EINVAL;
         ShareFilePtr f = file(in.fh);
-        if (!f && _no_open && h.opcode == kFuseRead) {
+        if (!f && __atomic_load_n(&_no_open, __ATOMIC_ACQUIRE) && h.opcode == kFuseRead) {
             int error = 0;
             f = open_cached(h.nodeid, error);
             if (error) return error;
         }
         if (!f) return EBADF;
+        constexpr size_t kMaxIo = size_t{kMaxPages} * kPage;
         const bool reads = h.opcode == kFuseRead;
-        const size_t first = reads ? sizeof(FuseOutHeader) : kIn + sizeof(in), room = (reads ? chain.writable() : chain.readable()) - first;
-        const int64_t n = f->transfer(chain, reads, first, in.size < room ? in.size : room, in.offset);
+        const size_t first = reads ? sizeof(FuseOutHeader) : kIn + sizeof(in);
+        const size_t total = reads ? chain.writable() : chain.readable();
+        if (total < first) return EINVAL;
+        const size_t room = total - first;
+        size_t want = in.size < room ? in.size : room;
+        if (want > kMaxIo) want = kMaxIo;
+        const int64_t n = f->transfer(chain, reads, first, want, in.offset);
         if (n < 0) return static_cast<int>(-n);
         if (!reads) return answer(FuseWriteOut{static_cast<uint32_t>(n), 0});
         written = static_cast<size_t>(n);

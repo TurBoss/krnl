@@ -274,7 +274,7 @@ def test_container(console, peer):
     run("sh -c 'echo kept > /data/file; echo lost > /lost; wget -qO- http://10.0.2.2:%d/'" % peer.port, 0, DISK_TEXT, options="--no-tty --volume /work:/data")
     if b"kept" not in console.run("cat /work/file") or b"lost" in console.run("ls /image"):
         raise RuntimeError("Changes went to the wrong place")
-    run("", 1, b"\n7\n", "\u00e41\n/usr\nfile".encode(), b"Read-only", image="/bundle")
+    run("", 1, b"\n7\n", "\u00e41\n/usr\nfile".encode(), b"Read-only", options="--no-tty --allow-bundle-mounts", image="/bundle")
     run("sh -c 'tty; stty size'", 0, b"/dev/pts/0", b"24 80", options="--net none")
     check_memory(console)
     console.send(b"vrtl run -m 256 --smp 2 --net none /image\r")

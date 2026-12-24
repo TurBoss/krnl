@@ -20,6 +20,10 @@ using namespace hw;
 
 bool Dos::start(Machine& machine, const char* path, int argc, char** argv) {
     if (_root_fd < 0) _root_fd = ::open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (_root_fd < 0) {
+        fprintf(stderr, "vrtl: cannot open current directory: %s\n", strerror(errno));
+        return false;
+    }
     install(machine);
     _ems.install(_ems_mib);
     if (Dpmi::wanted(_vm.caps())) _dpmi.install(machine);
@@ -255,14 +259,18 @@ void Dos::int21() {
             if (S_ISLNK(st.st_mode)) return fail(kDenied);
             const uint16_t attributes = static_cast<uint16_t>((S_ISDIR(st.st_mode) ? 0x10u : 0x20u) | (st.st_mode & 0200u ? 0u : 1u));
             if (al() == 0) return set16(_g->rcx, attributes), result(attributes);
+            if (al() != 1) return fail(kBadFunction);
+            if (path == ".") return fail(kDenied);
             const mode_t mode = cx & 1u ? st.st_mode & ~0222u : st.st_mode | 0200u;
             return answer(mode == st.st_mode || chmod(path.c_str(), mode & 07777u) == 0 ? kOk : dos_error());
         }
+        if (path == ".") return fail(kDenied);
         if (ah() == 0x56) {
             struct stat st{};
             if (lstat(path.c_str(), &st) != 0) return fail(dos_error());
             if (S_ISLNK(st.st_mode)) return fail(kDenied);
             if (const uint16_t error = host_path(text(linear(_g->es.selector, _g->rdi)), to, true)) return fail(error);
+            if (to == ".") return fail(kDenied);
             if (lstat(to.c_str(), &st) == 0) return fail(kDenied);
             return answer(rename(path.c_str(), to.c_str()) == 0 ? kOk : dos_error());
         }

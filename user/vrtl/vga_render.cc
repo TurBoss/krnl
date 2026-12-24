@@ -117,7 +117,7 @@ uint64_t mix_bytes(uint64_t h, const void* data, size_t len) {
 
 } // namespace
 
-uint64_t Vga::fingerprint(Vm& vm, uint64_t now) const {
+uint64_t Vga::reg_fingerprint() const {
     uint64_t h = 0xCBF29CE484222325ull;
     h = mix_bytes(h, _seq, sizeof(_seq));
     h = mix_bytes(h, _crtc, sizeof(_crtc));
@@ -125,7 +125,11 @@ uint64_t Vga::fingerprint(Vm& vm, uint64_t now) const {
     h = mix_bytes(h, _attr, sizeof(_attr));
     h = mix_bytes(h, _dac, sizeof(_dac));
     const uint32_t meta[4] = {_dac_mask, _dac_bits, _start_high, _bank};
-    h = mix_bytes(h, meta, sizeof(meta));
+    return mix_bytes(h, meta, sizeof(meta));
+}
+
+uint64_t Vga::fingerprint(Vm& vm, uint64_t now, uint64_t reg_h) const {
+    uint64_t h = reg_h;
     if (const VbeMode* const m = _vbe.mode()) {
         const uint32_t vbe_meta[3] = {m->number, _vbe.pitch(), _vbe.start()};
         h = mix_bytes(h, vbe_meta, sizeof(vbe_meta));
@@ -158,9 +162,13 @@ uint64_t Vga::fingerprint(Vm& vm, uint64_t now) const {
 
 bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const {
     const uint32_t gen = _dirty_gen + _vbe.dirty_gen();
-    const uint64_t h = fingerprint(vm, now);
-    if (!force && !p.pixels.empty() && gen == _last_gen && h == _last_hash) return false;
-    _last_gen = gen, _last_hash = h;
+    const bool planar = !_vbe.mode() && graphics() && view() == View::kPlanes && ((_gc[kVgaGcMode] & kVgaGcShift256) || (_crtc[kVgaCrtcMode] & kVgaCrtcNoCga));
+    const uint64_t reg_h = reg_fingerprint();
+    if (planar && !force && !p.pixels.empty() && gen == _last_gen && reg_h == _last_reg_hash) return false;
+    const uint64_t h = fingerprint(vm, now, reg_h);
+    const bool same = !force && !p.pixels.empty() && reg_h == _last_reg_hash && h == _last_hash;
+    _last_gen = gen, _last_reg_hash = reg_h, _last_hash = h;
+    if (same) return false;
     render(vm, now, p);
     return true;
 }

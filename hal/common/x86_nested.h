@@ -20,7 +20,7 @@ struct NestedBits {
 // tables, so entries change at once and tables stay. `stale` becomes true if a CPU may remember what was
 // there before. Memory: T* at<T>(uint64_t hpa), uint64_t alloc_page() (0 = none)
 template <class Memory>
-bool map_nested(Memory& m, uint64_t root, const NestedBits& bits, uint64_t gpa, uint64_t hpa, size_t pages, bool& stale) {
+bool map_nested(Memory& m, uint64_t root, const NestedBits& bits, uint64_t gpa, uint64_t hpa, size_t pages, bool& stale, bool zap_on_oom = false) {
     constexpr uint64_t kPage = 4096, kEntries = 512, kLarge = kPage * kEntries, kMaxGpa = 1ULL << 48;
     if (pages == 0) return true;
     if ((gpa & (kPage - 1u)) != 0 || (hpa & (kPage - 1u)) != 0) return false;
@@ -58,8 +58,8 @@ bool map_nested(Memory& m, uint64_t root, const NestedBits& bits, uint64_t gpa, 
             if (*entry == 0 || (shift == 21 && (*entry & bits.large))) {
                 const uint64_t table = m.alloc_page(), old = *entry;
                 if (table == 0) {
-                    if (hpa == 0 && old != 0) {
-                        // Unmap must never fail on OOM: zap the 2 MiB PDE and let lazy faults refill surviving pages.
+                    if (zap_on_oom && hpa == 0 && old != 0) {
+                        // Lazy unmap without IOMMU: zap the 2 MiB PDE and let lazy faults refill surviving pages.
                         set(*entry, 0);
                         step = kEntries - (gpa >> 12 & (kEntries - 1u));
                         if (step > pages) step = pages;

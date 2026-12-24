@@ -49,9 +49,14 @@ bool Vm::create_memory(uint64_t bytes, Memory& m) {
 void Vm::hide(uint64_t gpa) {
     for (uint32_t i = 0; i < _shown_count; ++i) {
         if (_shown[i].gpa == gpa) {
-            __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELEASE);
-            for (uint32_t j = i + 1u; j < _shown_count; ++j) _shown[j - 1u] = _shown[j];
-            __atomic_store_n(&_shown_count, _shown_count - 1u, __ATOMIC_RELEASE);
+            __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            for (uint32_t j = i + 1u; j < _shown_count; ++j) {
+                __atomic_store_n(&_shown[j - 1u].gpa, _shown[j].gpa, __ATOMIC_RELAXED);
+                __atomic_store_n(&_shown[j - 1u].bytes, _shown[j].bytes, __ATOMIC_RELAXED);
+                __atomic_store_n(&_shown[j - 1u].host, _shown[j].host, __ATOMIC_RELAXED);
+            }
+            __atomic_store_n(&_shown_count, _shown_count - 1u, __ATOMIC_RELAXED);
             __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELEASE);
             __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
             return;
@@ -65,9 +70,12 @@ bool Vm::show(uint64_t gpa, uint64_t bytes, const Memory& m, uint64_t offset) {
     if (_shown_count >= kMaxShown) return false;
     abi::VmMapReq req{.gpa = gpa, .size = bytes, .shm_id = m.shm, .flags = abi::kVmMapWritable, .offset = offset};
     if (op(abi::kVmMapMem, &req) != 0) return false;
-    __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELEASE);
-    _shown[_shown_count] = {gpa, bytes, m.host + offset};
-    __atomic_store_n(&_shown_count, _shown_count + 1u, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&_shown[_shown_count].gpa, gpa, __ATOMIC_RELAXED);
+    __atomic_store_n(&_shown[_shown_count].bytes, bytes, __ATOMIC_RELAXED);
+    __atomic_store_n(&_shown[_shown_count].host, m.host + offset, __ATOMIC_RELAXED);
+    __atomic_store_n(&_shown_count, _shown_count + 1u, __ATOMIC_RELAXED);
     __atomic_fetch_add(&_shown_seq, 1u, __ATOMIC_RELEASE);
     __atomic_fetch_add(&_map_gen, 1u, __ATOMIC_RELEASE);
     return true;

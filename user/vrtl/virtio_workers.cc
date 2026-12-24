@@ -55,6 +55,7 @@ bool VirtioWorkers::take(uint32_t i, Chain& chain) {
     Virtqueue& q = queue(i);
     Guard guard(q.mutex);
     if (!running() || !q.pop(_vm, chain)) return false;
+    (void)q.ask(_vm, false);
     __atomic_add_fetch(&_busy, 1u, __ATOMIC_SEQ_CST);
     if (q.waiting(_vm) && __atomic_load_n(&_idle, __ATOMIC_RELAXED)) _work.signal(1);
     return true;
@@ -66,16 +67,18 @@ bool VirtioWorkers::finish_and_take(uint32_t i, uint16_t head, size_t written, C
         Virtqueue& q = queue(i);
         Guard guard(q.mutex);
         q.put(_vm, head, written);
-        if (++pending < kMaxBatch && running() && q.pop(_vm, next)) {
-            if (q.waiting(_vm) && __atomic_load_n(&_idle, __ATOMIC_RELAXED)) _work.signal(1);
-            return true;
-        }
         q.publish(_vm);
-        interrupt(i);
-        pending = 0;
+        if (++pending >= kMaxBatch) {
+            interrupt(i);
+            pending = 0;
+        }
         if (running() && q.pop(_vm, next)) {
             if (q.waiting(_vm) && __atomic_load_n(&_idle, __ATOMIC_RELAXED)) _work.signal(1);
             return true;
+        }
+        if (pending) {
+            interrupt(i);
+            pending = 0;
         }
     }
     if (__atomic_sub_fetch(&_busy, 1u, __ATOMIC_SEQ_CST) == 0 && !running()) futex_wake(_busy);

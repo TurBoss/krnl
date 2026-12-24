@@ -1080,11 +1080,14 @@ struct VmLazyRange { // memory of a kShmLazy object in a guest
     uint32_t shm_id;
     bool writable;
 };
+constexpr size_t kMaxVmPciBdfs = 16u;
 struct VmObject {
     uint32_t refs;                // descriptors, and the tasks that run its vCPUs
     hal::Vm* hal;
     uint32_t vcpu_count;
     bool has_pci;                 // a PCI device is attached through the IOMMU
+    uint8_t pci_bdf_count;
+    uint16_t pci_bdfs[kMaxVmPciBdfs];
     kern::Table<VcpuObject> vcpus;
     kern::Vec<uint32_t> shms;     // memory mapped into the guest
     kern::Vec<VmLazyRange> lazy;

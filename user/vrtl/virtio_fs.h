@@ -8,8 +8,8 @@
 #include "share.h"
 #include "virtio_workers.h"
 
-#include <list>
 #include <memory>
+#include <vector>
 
 namespace vrtl {
 
@@ -23,8 +23,9 @@ private:
     static constexpr size_t kMaxFiles = 512, kFdCacheSize = 32;
 
     struct CachedFd {
-        Share::Id id;
+        Share::Id id = 0;
         ShareFilePtr file;
+        int8_t prev = -1, next = -1;
     };
 
     VirtioFs(Vm& vm, Share* share, const ShareSpec& spec);
@@ -46,6 +47,8 @@ private:
     ShareFilePtr file(uint64_t handle);
     ShareFilePtr open_cached(Share::Id id, int& error);
     void evict_cache(Share::Id id);
+    void unlink_cache(int8_t idx);
+    void push_front_cache(int8_t idx);
     uint64_t add(ShareFilePtr file);
     void release(uint64_t handle);
 
@@ -56,9 +59,11 @@ private:
     hw::VirtioFsConfig _config{};
     Mutex _mutex;
     std::unordered_map<uint64_t, ShareFilePtr> _files;
-    std::list<CachedFd> _fd_cache;
-    std::unordered_map<Share::Id, std::list<CachedFd>::iterator> _fd_cache_map;
-    uint64_t _next = 1;
+    CachedFd _fd_cache[kFdCacheSize]{};
+    std::unordered_map<Share::Id, int8_t> _fd_cache_map;
+    uint32_t _fd_used_mask = 0;
+    int8_t _fd_head = -1, _fd_tail = -1;
+    uint64_t _next = 1, _cache_gen = 0;
 };
 
 } // namespace vrtl

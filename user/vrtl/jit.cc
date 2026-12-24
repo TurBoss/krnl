@@ -113,7 +113,7 @@ bool Jit::explore(Region& r) {
             const bool direct = f == Flow::kBranch || f == Flow::kJump || n.in.op == 0xE8;
             const uint32_t end = r.base + rip + n.in.len; // a patched field is read at once
             if (n.patched && (end - n.in.imm_bytes - n.in.disp_bytes) / kPage != (end - 1u) / kPage) break;
-            if (f == Flow::kStop || (direct && (n.patched || branch_target(n.in, rip) > _i._g.cs.limit))) break;
+            if (f == Flow::kStop || (direct && (n.patched || branch_target(n.in, rip) > _i._g.cs.limit)) || (n.patched && n.in.op == 0xC2)) break;
             at[rip] = static_cast<uint32_t>(r.insns.size());
             r.insns.push_back(n);
             const uint32_t next = rip + n.in.len;

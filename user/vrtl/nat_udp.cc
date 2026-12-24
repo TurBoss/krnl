@@ -38,7 +38,12 @@ void Nat::udp(const Packet& p) {
     if (dport == 67 && sport == 68) return dhcp(data, n);
     const bool own = (p.dst & ~0xFFu) == kNet;
     Udp* const pub = find_published_udp(sport);
-    const uint32_t to = (pub && p.dst == kRouter) ? kLoopback : host_address(p.dst);
+    bool pub_loopback = false;
+    if (pub && p.dst == kRouter) {
+        if (const auto it = _udp_peers.find(sport); it != _udp_peers.end())
+            pub_loopback = it->second.ip == kLoopback && it->second.port == dport;
+    }
+    const uint32_t to = pub_loopback ? kLoopback : host_address(p.dst);
     if ((own && p.dst != kRouter && p.dst != kDns) || !to || to == kBroadcast || to >> 28 == 14) return; // no broadcasts and multicasts
     const uint32_t alias = own ? p.dst : 0;
     Udp* u = (pub && alias != kDns) ? pub : nullptr;

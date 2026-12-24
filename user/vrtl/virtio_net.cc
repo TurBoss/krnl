@@ -24,6 +24,8 @@ VirtioNet::VirtioNet(Vm& vm, uint32_t lanes, uint64_t features, const uint8_t* m
 }
 
 VirtioNet::~VirtioNet() {
+    for (const PublishedPort& p : _ports)
+        if (p.fd >= 0) close(p.fd);
     for (uint32_t i = 0; i < _lane_count; ++i) {
         for (const PendingAccept& a : _lanes[i].pending_accepts) close(a.fd);
         delete _lanes[i].net;
@@ -41,7 +43,12 @@ VirtioNet* VirtioNet::user(Vm& vm, uint32_t lanes, const uint8_t* mac, usr::Vec<
         card->_lanes[i].nat = nat;
     }
     for (PublishedPort& p : ports) {
-        if (!p.open() || !(p.udp ? card->_lanes[0].nat->publish(p.fd, p.guest) : card->_ports.push(p))) {
+        if (!p.open()) {
+            delete card;
+            return nullptr;
+        }
+        if (!(p.udp ? card->_lanes[0].nat->publish(p.fd, p.guest) : card->_ports.push(p))) {
+            close(p.fd);
             delete card;
             return nullptr;
         }
@@ -78,6 +85,7 @@ void VirtioNet::reset() {
     for (uint32_t i = 0; i < _lane_count; ++i) {
         Guard guard(_lanes[i].mutex);
         ++_lanes[i].resets; // the descriptors of its poll() are gone
+        _lanes[i].sent_queues = 0;
         _lanes[i].net->reset();
         Guard tx_guard(_lanes[i].tx_mutex);
         _lanes[i].pending_tx.clear();
@@ -122,7 +130,7 @@ void VirtioNet::accept_connections(const pollfd* fds) {
             bool queued = false;
             {
                 Guard guard(lane.tx_mutex);
-                if (lane.pending_accepts.size() < Lane::kMaxPendingAccepts) {
+                if (running() && lane.pending_accepts.size() < Lane::kMaxPendingAccepts) {
                     lane.pending_accepts.push_back({fd, p.guest, peer, peer_port});
                     queued = true;
                 }
@@ -166,30 +174,56 @@ bool VirtioNet::transmit(Lane& lane, Chain& chain, TxBatch& local_tx, TxBatch& s
         more = running() && q.ask(_vm, true);
     }
     if (single_lane) return more;
-    uint32_t woken = 0;
-    static_assert(kMaxLanes <= sizeof(woken) * 8u);
+    struct Slice {
+        uint32_t start, len;
+    };
+    std::vector<Slice> remote[kMaxLanes];
     uint32_t start = 0;
     for (const uint32_t end : scratch.ends) {
         const uint8_t* const ptr = scratch.data.data() + start;
-        const size_t len = end - start;
-        start = end;
+        const uint32_t len = end - start;
         const uint32_t target = Nat::hash(ptr, len) % _lane_count;
         if (target == lane.index) {
             const size_t base = local_tx.data.size();
             local_tx.data.insert(local_tx.data.end(), ptr, ptr + len);
             local_tx.ends.push_back(static_cast<uint32_t>(base + len));
         } else {
-            Lane& to = _lanes[target];
+            remote[target].push_back({start, len});
+        }
+        start = end;
+    }
+    for (uint32_t target = 0; target < _lane_count; ++target) {
+        if (target == lane.index || remote[target].empty()) continue;
+        Lane& to = _lanes[target];
+        bool wake = false;
+        {
             Guard guard(to.tx_mutex);
-            if (to.pending_tx.size() < Lane::kMaxPendingTx) {
-                to.pending_tx.emplace_back(ptr, ptr + len);
-                woken |= 1u << target;
+            if (running()) {
+                for (const Slice& s : remote[target]) {
+                    if (to.pending_tx.size() >= Lane::kMaxPendingTx) break;
+                    const uint8_t* const ptr = scratch.data.data() + s.start;
+                    to.pending_tx.emplace_back(ptr, ptr + s.len);
+                    wake = true;
+                }
             }
         }
+        if (wake) to.waker.wake();
     }
-    for (uint32_t k = 0; k < _lane_count; ++k)
-        if (k != lane.index && woken >> k & 1u) _lanes[k].waker.wake();
     return more;
+}
+
+void VirtioNet::Lane::flush_rx(bool include_current) {
+    uint32_t mask = sent_queues;
+    sent_queues = 0;
+    if (include_current) mask |= 1u << (card->receiving_index(index) / 2u);
+    while (mask) {
+        const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(mask));
+        mask &= mask - 1u;
+        const uint32_t qi = bit * 2u;
+        Guard qg(card->queue(qi).mutex);
+        card->interrupt(qi);
+        card->queue(qi).ask(card->_vm, true);
+    }
 }
 
 void VirtioNet::Lane::work() {
@@ -198,8 +232,10 @@ void VirtioNet::Lane::work() {
     std::deque<std::vector<uint8_t>> remote_tx;
     std::vector<PendingAccept> accepts;
     usr::Vec<pollfd> fds;
+    bool wake_in = false;
     for (;;) {
-        waker.clear();
+        waker.clear(wake_in);
+        wake_in = false;
         fds.clear();
         fds.push({waker.fd(), POLLIN, 0});
         const size_t listeners = index == 0 ? card->_ports.size() : 0;
@@ -230,10 +266,7 @@ void VirtioNet::Lane::work() {
                 }
                 for (const std::vector<uint8_t>& f : remote_tx) net->input(f.data(), f.size());
                 net->flush();
-                const uint32_t i = card->receiving_index(index);
-                Guard queue(card->queue(i).mutex);
-                card->interrupt(i);
-                card->queue(i).ask(card->_vm, true);
+                flush_rx(true);
             } else {
                 for (const PendingAccept& a : accepts) close(a.fd);
             }
@@ -243,14 +276,16 @@ void VirtioNet::Lane::work() {
         }
         const uint64_t now = now_ns();
         const int ms = more || due <= now ? 0 : due == kNever ? -1 : static_cast<int>((due - now + 999'999u) / 1'000'000u);
-        poll(fds.data(), static_cast<nfds_t>(fds.size()), ms);
-        if (listeners) card->accept_connections(fds.data() + 1);
+        const int r = poll(fds.data(), static_cast<nfds_t>(fds.size()), ms);
+        if (r > 0) wake_in = (fds[0].revents & POLLIN) != 0;
+        if (r > 0 && listeners) card->accept_connections(fds.data() + 1);
         Guard guard(mutex);
         const pollfd* ready = fds.data() + 1 + listeners;
         const pollfd* const end = fds.data() + fds.size();
         if (card->running() && seen == resets) {
             if (nat) nat->service(ready, end, now_ns());
-            else if (ready < end) net->service(ready, now_ns());
+            else if (r > 0 && ready < end) net->service(ready, now_ns());
+            flush_rx(false);
         }
     }
 }
@@ -266,7 +301,8 @@ bool VirtioNet::Lane::room() const {
 bool VirtioNet::Lane::send(const Frame& f) {
     if (!card->running()) return false;
     Vm& vm = card->_vm;
-    Virtqueue& q = card->receiving(index);
+    const uint32_t qi = card->receiving_index(index);
+    Virtqueue& q = card->queue(qi);
     Guard guard(q.mutex);
     const size_t head = card->header(), all = head + f.head_bytes + f.bytes;
     size_t at = head;
@@ -312,6 +348,7 @@ bool VirtioNet::Lane::send(const Frame& f) {
     if (head > sizeof(h)) first.put(sizeof(h), static_cast<uint16_t>(used.size()));
     for (const VirtqUsedElem& u : used) q.put(vm, static_cast<uint16_t>(u.id), u.len);
     q.publish(vm);
+    sent_queues |= 1u << (qi / 2u);
     return true;
 }
 

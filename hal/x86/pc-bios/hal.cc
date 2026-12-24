@@ -188,6 +188,7 @@ struct alignas(64) Cpu {
     bool vmx_active;
     uint64_t loaded_vmcs_pa;
     volatile uint64_t vmcs_clear_req;
+    hal::x86::IntelVmx::CpuVpids vmx_vpids;
     uint32_t vm86_host_esp;
     uint32_t vm86_host_cr3;
     uint32_t vm86_pending[8]; // bitmask of host IRQ vectors EOI'd during VM86 runs, awaiting kernel callbacks
@@ -1795,8 +1796,17 @@ bool vm86_set_regs_op(Vm86Vm& vm, const abi::VmRegs& in) {
 }
 
 // Enters the guest's real-mode handler of a vector.
-bool vm86_reflect(Vm86Vm& vm, uint32_t vector) {
-    return vm86_monitor(vm, [vector](auto& m) { return m.interrupt(vector); });
+bool vm86_reflect(Vm86Vm& vm, uint32_t vector, abi::VmExit* out = nullptr) {
+    return vm86_monitor(vm, [vector, out](auto& m) {
+        if (m.interrupt(vector)) return true;
+        if (out) {
+            *out = abi::VmExit{};
+            out->reason = abi::kVmExitMmio;
+            out->mmio_gpa = m.fault_gpa;
+            out->io_is_in = m.fault_write ? 0u : 1u;
+        }
+        return false;
+    });
 }
 
 // Acknowledges (and masks, if level/ISA) a host IRQ vector immediately upon VM86 exit so EOIs are never dropped.
@@ -1831,8 +1841,11 @@ void ack_host_irq(Cpu& me, uint32_t vector) {
     }
 }
 
+void vmx_poll_cpu();
+
 void dispatch_deferred_irq(Cpu& me, uint32_t vector) {
     if (vector == 0xF0u) {
+        vmx_poll_cpu();
         if (g_callbacks && g_callbacks->on_ipi) g_callbacks->on_ipi(me.id);
         return;
     }
@@ -1921,7 +1934,7 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
             return true;
         }
         if (f->vector < kVecGp) { // divide error, debug, invalid opcode: the guest's own
-            if (!vm86_reflect(vm, f->vector)) return true;
+            if (!vm86_reflect(vm, f->vector, out)) return true;
             continue;
         }
 
@@ -1933,6 +1946,7 @@ bool vm86_run(Vm86Vm& vm, bool window, abi::VmExit* out) {
             asm volatile("mov %%cr2, %0" : "=r"(cr2));
             out->reason = abi::kVmExitMmio;
             out->mmio_gpa = cr2;
+            out->io_is_in = (f->error_code & 2u) ? 0u : 1u;
             out->vendor_info2 = cr2;
             return true;
         }
@@ -2074,7 +2088,10 @@ void vm_destroy_op(hal::Vm& vm) {
 
 bool vm_map_op(hal::Vm& vm, uint64_t gpa, hal::PhysAddr hpa, size_t pages, bool writable) {
     Vm86Vm* vm86 = vm86_of(vm);
-    if (!vm86) return (hpa == 0 || hpa + pages * 4096ull <= kPhysMapSize) && g_vmx.map(static_cast<IntelVmx::Vm&>(vm), gpa, hpa, pages, writable);
+    if (!vm86) {
+        const bool zap_on_oom = hpa == 0 && writable;
+        return (hpa == 0 || hpa + pages * 4096ull <= kPhysMapSize) && g_vmx.map(static_cast<IntelVmx::Vm&>(vm), gpa, hpa, pages, writable, zap_on_oom);
+    }
     for (uint64_t at = 0; at < pages * 4096ull; at += 4096u)
         if (!vm86_map_page_op(*vm86, gpa + at, hpa ? hpa + at : 0, writable)) return false;
     return true;
@@ -2120,7 +2137,7 @@ bool vcpu_run_op(hal::Vcpu& v, abi::VmRun* run) {
     auto* fpu = g_vmx.at<uint8_t>(vcpu.fpu_pa);
     ctx_store(me.ctx);
     fpu_restore(fpu);
-    const bool ok = g_vmx.run(vcpu, me.id, me.loaded_vmcs_pa, 0, run, me.tss_io_open);
+    const bool ok = g_vmx.run(vcpu, me.id, me.vmx_vpids, me.loaded_vmcs_pa, 0, run, me.tss_io_open);
     fpu_save(fpu);
     ctx_load(me.ctx);
     return ok;

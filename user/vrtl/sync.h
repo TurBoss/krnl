@@ -53,7 +53,7 @@ public:
     bool open();
     int fd() const { return _fds[0]; }
     void wake();
-    void clear(); // before the thread looks for work
+    void clear(bool force = false); // before the thread looks for work; force=true when poll saw POLLIN
 
 private:
     int _fds[2] = {-1, -1};

@@ -160,7 +160,7 @@ void Bios::wait_retrace() {
         uint64_t due = kNever;
         if (_machine->tick(now, due)) break; // let pending IRQs run promptly
         const uint64_t target = std::min(until, std::min(due, now + kSliceNs));
-        if (target <= now + 500'000u) break;
+        if (target < now + 1'000'000u) break;
         poll(nullptr, 0, static_cast<int>((target - now) / 1'000'000u));
         now = now_ns();
     }

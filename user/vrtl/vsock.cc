@@ -18,6 +18,15 @@ Vsock::Connection::~Connection() {
     if (out >= 0 && out != in) close(out);
 }
 
+Vsock::~Vsock() {
+    for (const PublishedPort& p : _ports)
+        if (p.fd >= 0) close(p.fd);
+    for (const Service& s : _services) {
+        if (s.in >= 0) close(s.in);
+        if (s.out >= 0 && s.out != s.in) close(s.out);
+    }
+}
+
 bool Vsock::publish(PublishedPort port) {
     if (!port.open()) return false;
     _ports.push_back(port);
@@ -41,7 +50,7 @@ void Vsock::refuse(const VirtioVsockHdr& h) {
 void Vsock::end(Connection& c) {
     c.state = Connection::kDone;
     c.reply = kVirtioVsockReset;
-    c.shuts = c.tells = false;
+    c.readable = c.shuts = c.tells = false;
 }
 
 void Vsock::connect(const VirtioVsockHdr& h) {
@@ -55,9 +64,8 @@ void Vsock::connect(const VirtioVsockHdr& h) {
     }
     if (c->in < 0) {
         bool allowed = _connects;
-        for (const PublishedPort& p : _ports) allowed |= p.host == h.dst_port;
+        for (const PublishedPort& p : _ports) allowed |= p.host == h.dst_port && (p.address == 0 || p.address == kLoopback);
         if (!allowed || h.dst_port > 0xFFFF) return refuse(h);
-        constexpr uint32_t kLoopback = 127u << 24 | 1u;
         c->in = c->out = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         const sockaddr_in a = address(kLoopback, static_cast<uint16_t>(h.dst_port));
         if (c->in < 0) return refuse(h);
@@ -109,6 +117,7 @@ void Vsock::input(const VirtioVsockHdr& h, const Chain& chain) {
         return;
     case kVirtioVsockReset:
         c->state = Connection::kDone, c->reply = 0;
+        c->readable = c->shuts = c->tells = false;
         return;
     case kVirtioVsockShutdown:
         if (h.flags & kVirtioVsockNoReceive) c->guest_receives = false;
@@ -157,8 +166,10 @@ size_t Vsock::put_data(Chain& chain, Connection& c) {
 
 bool Vsock::has_output() const {
     if (!_refused.empty()) return true;
-    for (const auto& c : _connections)
-        if (c->reply || c->shuts || c->tells || (c->readable && c->credit())) return true;
+    for (const auto& c : _connections) {
+        if (c->reply) return true;
+        if (c->state != Connection::kDone && (c->shuts || c->tells || (c->readable && c->credit()))) return true;
+    }
     return false;
 }
 
@@ -175,15 +186,15 @@ size_t Vsock::output(Chain& chain) {
         if (c.reply) {
             n = put(chain, c, c.reply);
             c.reply = 0;
-        } else if (c.readable && c.credit()) {
-            n = put_data(chain, c);
-        }
-        if (!n && c.shuts) {
-            c.shuts = false;
-            // Nobody reads from a closed pipe either: with both flags the guest ends the connection.
-            n = put(chain, c, kVirtioVsockShutdown, kVirtioVsockNoSend | (c.guest_sends ? 0u : kVirtioVsockNoReceive));
-        } else if (!n && c.tells) {
-            n = put(chain, c, kVirtioVsockCreditUpdate);
+        } else if (c.state != Connection::kDone) {
+            if (c.readable && c.credit()) n = put_data(chain, c);
+            if (!n && c.shuts) {
+                c.shuts = false;
+                // Nobody reads from a closed pipe either: with both flags the guest ends the connection.
+                n = put(chain, c, kVirtioVsockShutdown, kVirtioVsockNoSend | (c.guest_sends ? 0u : kVirtioVsockNoReceive));
+            } else if (!n && c.tells) {
+                n = put(chain, c, kVirtioVsockCreditUpdate);
+            }
         }
         if (!n) continue;
         std::swap(_connections[i], _connections.back()); // others are next
@@ -231,7 +242,7 @@ void Vsock::service(const pollfd* fds) {
         } else if (writable) {
             drain(*c);
         }
-        c->readable |= readable;
+        if (c->state != Connection::kDone) c->readable |= readable;
     }
     for (size_t i = 0; i < _ports.size(); ++i) {
         uint32_t peer = 0;

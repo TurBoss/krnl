@@ -221,7 +221,7 @@ int32_t open_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
     if (usr::is_fs_space(pv)) return usr::open_fs_space(msg.file_offset);
     const usr::Client who(ring, msg);
     Walked at;
-    const int32_t found = usr::walk(g_fs, who, pv.data(), pv.len(), !abi::must_create(static_cast<uint32_t>(msg.file_offset)), at);
+    const int32_t found = usr::walk(g_fs, who, pv.data(), pv.len(), abi::follow_open(static_cast<uint32_t>(msg.file_offset)), at);
     const int32_t status = usr::may_open(g_fs, who, found, at, msg.file_offset);
     if (status < 0) return status;
     const int32_t slot = g_fids.free_slot();

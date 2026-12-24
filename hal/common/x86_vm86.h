@@ -21,20 +21,33 @@ template <class Memory> struct Vm86Monitor {
     uint32_t      kept;                  // kVm86Kept
     bool          vif;                   // the guest's IF
     uint32_t      eax, edx;
+    mutable uint32_t fault_gpa = 0;
+    mutable bool     fault_write = false;
 
     bool read(uint32_t segment, uint32_t offset, uint32_t bytes, uint32_t& v) const {
         v = 0;
         for (uint32_t i = 0; i < bytes; ++i) {
             uint8_t b = 0;
-            if (!memory.read((segment << 4) + ((offset + i) & 0xFFFFu), b)) return false;
+            const uint32_t gpa = (segment << 4) + ((offset + i) & 0xFFFFu);
+            if (!memory.read(gpa, b)) {
+                fault_gpa = gpa;
+                fault_write = false;
+                return false;
+            }
             v |= static_cast<uint32_t>(b) << i * 8u;
         }
         return true;
     }
     bool push(uint32_t v, uint32_t bytes) {
         const uint32_t to = (sp - bytes) & 0xFFFFu;
-        for (uint32_t i = 0; i < bytes; ++i)
-            if (!memory.write((ss << 4) + ((to + i) & 0xFFFFu), static_cast<uint8_t>(v >> i * 8u))) return false;
+        for (uint32_t i = 0; i < bytes; ++i) {
+            const uint32_t gpa = (ss << 4) + ((to + i) & 0xFFFFu);
+            if (!memory.write(gpa, static_cast<uint8_t>(v >> i * 8u))) {
+                fault_gpa = gpa;
+                fault_write = true;
+                return false;
+            }
+        }
         sp = to;
         return true;
     }
@@ -48,7 +61,11 @@ template <class Memory> struct Vm86Monitor {
     // Enters the guest's handler of a vector.
     bool interrupt(uint32_t vector) {
         uint32_t handler = 0;
-        if (!read(0, vector * 4u, 4, handler) || !push(image(), 2) || !push(cs, 2) || !push(ip, 2)) return false;
+        const uint32_t before = sp;
+        if (!read(0, vector * 4u, 4, handler) || !push(image(), 2) || !push(cs, 2) || !push(ip, 2)) {
+            sp = before;
+            return false;
+        }
         ip = handler & 0xFFFFu;
         cs = handler >> 16;
         vif = false;
@@ -63,8 +80,12 @@ template <class Memory> struct Vm86Monitor {
         uint32_t op = 0, len = 0, imm = 0;
         auto fail = [&](uint32_t reason) {
             out->reason = reason;
-            if (reason == abi::kVmExitMmio) out->mmio_gpa = (cs << 4) + ((start + len) & 0xFFFFu);
-            else out->vendor_info1 = op, out->vendor_info2 = (cs << 4) + start;
+            if (reason == abi::kVmExitMmio) {
+                out->mmio_gpa = fault_gpa;
+                out->io_is_in = fault_write ? 0u : 1u;
+            } else {
+                out->vendor_info1 = op, out->vendor_info2 = (cs << 4) + start;
+            }
             return false;
         };
         if (!read(cs, start, 1, op)) return fail(abi::kVmExitMmio);

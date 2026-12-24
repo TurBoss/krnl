@@ -173,7 +173,11 @@ bool Interpreter::string_io(const Insn& in) {
         if (in.rep && (_g.rcx & low(in.address)) == 0) break;
         if (round == kRounds) return true;
         const uint64_t at = (input ? _g.rdi : _g.rsi) & low(in.address), address = linear(input ? kEs : in.seg, at, n, input);
-        uint32_t v = static_cast<uint32_t>(load(address, n)); // also before input: what faults must not take from the port
+        uint32_t v = 0;
+        if (_ok) {
+            if (input) (void)(page(address, true) && page(address + n - 1u, true));
+            else v = static_cast<uint32_t>(load(address, n));
+        }
         if (_ok) {
             if (_machine.port_io(port, input, n, v)) flush();
             if (input) store(address, n, v);
@@ -543,9 +547,8 @@ bool Interpreter::run(uint64_t until, bool masked) {
     const bool ring3 = (_g.cr0 & kCr0Pe) && (_g.ss.attrib >> 5 & 3u) == 3 && ports_allowed();
     _insns.resize(kInsns);
     const uint32_t map_gen = _machine.vm().map_generation();
-    const bool user = (_g.ss.attrib >> 5 & 3u) == 3;
-    if (_pages.empty() || _g.cr0 != _tlb_cr0 || _g.cr3 != _tlb_cr3 || _g.cr4 != _tlb_cr4 || _g.efer != _tlb_efer || map_gen != _tlb_map_gen || ((_g.cr0 & kCr0Pg) && user != _tlb_user)) {
-        _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4, _tlb_efer = _g.efer, _tlb_user = user;
+    if (_pages.empty() || (_g.cr0 & kCr0Pg) || _g.cr0 != _tlb_cr0 || _g.cr3 != _tlb_cr3 || _g.cr4 != _tlb_cr4 || _g.efer != _tlb_efer || map_gen != _tlb_map_gen) {
+        _tlb_cr0 = _g.cr0, _tlb_cr3 = _g.cr3, _tlb_cr4 = _g.cr4, _tlb_efer = _g.efer;
         flush();
     } else {
         _jit.invalidate_code();

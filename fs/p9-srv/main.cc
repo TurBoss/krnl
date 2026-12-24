@@ -575,6 +575,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     if (exclusive) {
                         dev.p9_clunk(pfid);
                         reply_status = abi::kErrExists;
+                    } else if ((msg.file_offset & abi::kOpenNoFollow) != 0u && (mode & 0xF000u) == 0xA000u) {
+                        dev.p9_clunk(pfid);
+                        reply_status = abi::kErrPerm;
                     } else if (dev.p9_lopen(pfid, is_dir ? 0u : p9_flags)) {
                         opened = true;
                     } else {

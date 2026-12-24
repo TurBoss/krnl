@@ -187,6 +187,73 @@ uint16_t Dos::close_handle(uint16_t handle) {
     return kOk;
 }
 
+int Dos::open_host(const std::string& host, int flags, uint16_t& error) const {
+    if (_root_fd < 0 || host.size() <= 2 || host[0] != '.' || host[1] != '/') {
+        error = kDenied;
+        return -1;
+    }
+#ifdef O_NOFOLLOW
+    constexpr int kNoFollow = O_NOFOLLOW;
+#else
+    constexpr int kNoFollow = 0;
+#endif
+    int dir = _root_fd;
+    const char* p = host.c_str() + 2;
+    std::string leaf;
+    for (;;) {
+        const char* slash = strchr(p, '/');
+        if (!slash) {
+            leaf.assign(p);
+            if (leaf.empty() || leaf == "." || leaf == "..") {
+                if (dir != _root_fd) close(dir);
+                error = kDenied;
+                return -1;
+            }
+            break;
+        }
+        const std::string comp(p, static_cast<size_t>(slash - p));
+        if (comp.empty() || comp == "." || comp == "..") {
+            if (dir != _root_fd) close(dir);
+            error = kDenied;
+            return -1;
+        }
+        const int next = openat(dir, comp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | kNoFollow);
+        const int saved = errno;
+        if (dir != _root_fd) close(dir);
+        if (next < 0) {
+            errno = saved;
+            error = dos_error();
+            return -1;
+        }
+        dir = next;
+        p = slash + 1;
+    }
+    const bool truncate = (flags & O_TRUNC) != 0;
+    const int open_flags = (flags & ~O_TRUNC) | O_CLOEXEC | kNoFollow;
+    const int fd = openat(dir, leaf.c_str(), open_flags, 0666);
+    const int saved = errno;
+    if (dir != _root_fd) close(dir);
+    if (fd < 0) {
+        errno = saved;
+        error = dos_error();
+        return -1;
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        error = kDenied;
+        return -1;
+    }
+    if (truncate && ftruncate(fd, 0) != 0) {
+        const uint16_t err = dos_error();
+        close(fd);
+        error = err;
+        return -1;
+    }
+    error = kOk;
+    return fd;
+}
+
 uint16_t Dos::open_index(const std::string& name, uint8_t mode, int flags, size_t& index) {
     File f{File::kHost, -1, 1, {}};
     if (const Device d = device(name, _ems.installed())) {
@@ -195,56 +262,10 @@ uint16_t Dos::open_index(const std::string& name, uint8_t mode, int flags, size_
         if (const uint16_t error = host_path(name, f.path, flags & O_CREAT)) return error;
         struct stat st{};
         if (lstat(f.path.c_str(), &st) == 0 && (S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))) return kDenied;
-        int open_flags = flags | (mode == 0 ? O_RDONLY : mode == 1 ? O_WRONLY : O_RDWR) | O_NONBLOCK | O_CLOEXEC;
-#ifdef O_NOFOLLOW
-        open_flags |= O_NOFOLLOW;
-        constexpr int kNoFollow = O_NOFOLLOW;
-#else
-        constexpr int kNoFollow = 0;
-#endif
-        if (_root_fd >= 0 && f.path.size() > 2 && f.path[0] == '.' && f.path[1] == '/') {
-            int dir = _root_fd;
-            const char* p = f.path.c_str() + 2;
-            bool bad = false;
-            std::string leaf;
-            for (;;) {
-                const char* slash = strchr(p, '/');
-                if (!slash) {
-                    leaf.assign(p);
-                    if (leaf.empty() || leaf == "." || leaf == "..") bad = true;
-                    break;
-                }
-                const std::string comp(p, static_cast<size_t>(slash - p));
-                if (comp.empty() || comp == "." || comp == "..") {
-                    bad = true;
-                    break;
-                }
-                const int next = openat(dir, comp.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | kNoFollow);
-                if (dir != _root_fd) close(dir);
-                if (next < 0) {
-                    dir = -1;
-                    break;
-                }
-                dir = next;
-                p = slash + 1;
-            }
-            if (bad) {
-                if (dir >= 0 && dir != _root_fd) close(dir);
-                return kDenied;
-            }
-            if (dir < 0) return dos_error();
-            f.fd = openat(dir, leaf.c_str(), open_flags, 0666);
-            const int saved = errno;
-            if (dir != _root_fd) close(dir);
-            errno = saved;
-        } else {
-            f.fd = open(f.path.c_str(), open_flags, 0666);
-        }
-        if (f.fd < 0) return dos_error();
-        if (fstat(f.fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-            close(f.fd);
-            return kDenied;
-        }
+        const int open_flags = flags | (mode == 0 ? O_RDONLY : mode == 1 ? O_WRONLY : O_RDWR) | O_NONBLOCK;
+        uint16_t error = kOk;
+        f.fd = open_host(f.path, open_flags, error);
+        if (f.fd < 0) return error;
     }
     for (index = 0; index < _files.size() && _files[index].kind != File::kFree;) ++index;
     if (index >= 0xFF) {
@@ -384,7 +405,7 @@ void Dos::file_time() {
     uint16_t time = 0, date = 0;
     if (al() == 0) {
         struct stat st{};
-        if (f->kind == File::kHost && fstat(f->fd, &st) == 0) dos_time(st.st_mtime, time, date);
+        if (f->kind == File::kHost && f->fd >= 0 && fstat(f->fd, &st) == 0) dos_time(st.st_mtime, time, date);
         return set16(_g->rcx, time), set16(_g->rdx, date), set_flag(kEflagsCf, false);
     }
     if (al() != 1) return fail(kBadFunction);
@@ -394,8 +415,11 @@ void Dos::file_time() {
     t.tm_hour = time >> 11, t.tm_min = time >> 5 & 63, t.tm_sec = (time & 31) * 2, t.tm_isdst = -1;
     const timeval when{mktime(&t), 0}, times[2] = {when, when};
     if (f->kind == File::kHost) {
-        struct stat st{};
+        if (f->fd < 0 || f->path.empty() || f->path == ".") return fail(kDenied);
+        struct stat st{}, fd_st{};
+        if (fstat(f->fd, &fd_st) != 0 || !S_ISREG(fd_st.st_mode)) return fail(kDenied);
         if (lstat(f->path.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode)) return fail(kDenied);
+        if (st.st_dev != fd_st.st_dev || st.st_ino != fd_st.st_ino) return fail(kDenied);
         utimes(f->path.c_str(), times);
     }
     set_flag(kEflagsCf, false);

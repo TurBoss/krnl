@@ -23,37 +23,47 @@ void VirtioVsock::reset() {
 bool VirtioVsock::transmit(Chain& chain) {
     Virtqueue& q = queue(kTransmit);
     Guard guard(q.mutex);
+    const uint32_t limit = q.size;
     bool any = false;
-    for (; q.pop(_vm, chain); any = true) {
+    for (uint32_t count = 0; count < limit && running() && q.pop(_vm, chain); ++count, any = true) {
         hw::VirtioVsockHdr h{};
         if (chain.get(0, h)) _sockets.input(h, chain);
-        q.push(_vm, chain, 0);
+        q.put(_vm, chain.head(), 0);
     }
-    if (any) interrupt(kTransmit);
-    return q.ask(_vm, true);
+    if (any) {
+        q.publish(_vm);
+        interrupt(kTransmit);
+    }
+    return running() && q.ask(_vm, true);
 }
 
 bool VirtioVsock::receive(Chain& chain) {
     Virtqueue& q = queue(kReceive);
     Guard guard(q.mutex);
+    const uint32_t limit = q.size;
     bool any = false;
-    while (_sockets.has_output() && q.pop(_vm, chain)) {
+    for (uint32_t count = 0; count < limit && running() && _sockets.has_output() && q.pop(_vm, chain); ++count) {
         const size_t n = _sockets.output(chain);
-        if (n) q.push(_vm, chain, n), any = true;
+        if (n) q.put(_vm, chain.head(), n), any = true;
         else {
             q.unpop(1);
             break;
         }
     }
-    if (any) interrupt(kReceive);
-    return q.ask(_vm, true) && _sockets.has_output();
+    if (any) {
+        q.publish(_vm);
+        interrupt(kReceive);
+    }
+    return running() && q.ask(_vm, true) && _sockets.has_output();
 }
 
 void VirtioVsock::work() {
     Chain chain;
     usr::Vec<pollfd> fds;
+    bool wake_in = false;
     for (;;) {
-        _waker.clear();
+        _waker.clear(wake_in);
+        wake_in = false;
         fds.clear();
         fds.push({_waker.fd(), POLLIN, 0});
         bool more = false;
@@ -68,9 +78,10 @@ void VirtioVsock::work() {
             }
         }
         const bool polled = fds.size() > 1;
-        poll(fds.data(), static_cast<nfds_t>(fds.size()), more ? 0 : -1);
+        const int r = poll(fds.data(), static_cast<nfds_t>(fds.size()), more ? 0 : -1);
+        if (r > 0) wake_in = (fds[0].revents & POLLIN) != 0;
         Guard guard(_sockets_mutex);
-        if (polled && running() && seen == _resets) _sockets.service(fds.data() + 1);
+        if (r > 0 && polled && running() && seen == _resets) _sockets.service(fds.data() + 1);
     }
 }
 

@@ -30,9 +30,14 @@ uint16_t Dpmi::memory(abi::VmRegs& g) {
         set_pair(g.rbx, g.rcx, at), set_pair(g.rsi, g.rdi, at);
         return 0;
     }
-    case 0x0502: return _memory.free(pair(g.rsi, g.rdi)) ? 0 : kBadHandle;
+    case 0x0502: {
+        const uint32_t at = pair(g.rsi, g.rdi);
+        return at != _locked_base && _memory.free(at) ? 0 : kBadHandle;
+    }
     case 0x0503: {
-        const uint32_t to = _memory.resize(pair(g.rsi, g.rdi), pair(g.rbx, g.rcx));
+        const uint32_t at = pair(g.rsi, g.rdi);
+        if (at == _locked_base) return kBadHandle;
+        const uint32_t to = _memory.resize(at, pair(g.rbx, g.rcx));
         if (!to) return kNoMemoryLeft;
         set_pair(g.rbx, g.rcx, to), set_pair(g.rsi, g.rdi, to);
         return 0;

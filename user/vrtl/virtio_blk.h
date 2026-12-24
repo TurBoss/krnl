@@ -13,6 +13,7 @@ public:
     static constexpr uint32_t kMaxQueues = 64;
 
     VirtioBlk(Vm& vm, int fd, uint64_t bytes, bool read_only, bool discards, uint32_t queues);
+    ~VirtioBlk() override;
 
     // Opens an image, or prints why it cannot.
     static VirtioBlk* open(Vm& vm, const char* path, bool read_only, uint32_t queues);

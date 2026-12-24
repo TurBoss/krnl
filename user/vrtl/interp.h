@@ -110,7 +110,6 @@ private:
     bool _region_changed = false; // by an instruction that the interpreter carries out for translated code
     uint64_t _tlb_cr0 = 0, _tlb_cr3 = 0, _tlb_cr4 = 0, _tlb_efer = 0;
     uint32_t _tlb_map_gen = 0;
-    bool _tlb_user = false;
     std::vector<Page> _pages{};
     std::vector<Cached> _insns{};
 };

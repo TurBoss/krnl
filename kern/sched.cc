@@ -1021,6 +1021,7 @@ int32_t cpu_reg_on(hal::CpuId cpu, uint32_t reg, uint64_t* val, bool write, hal:
     auto poll = [me]() {
         service_pending_tlb_shootdown(me);
         service_cpu_reg_request(me);
+        service_mailbox(me);
     };
     g_cpu_reg_lock.lock_polling(poll);
     PerCpu& pc = g_per_cpu[cpu];

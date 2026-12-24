@@ -22,6 +22,16 @@ private:
         uint32_t uid;
         ShareFilePtr file; // once it is open
     };
+    struct HeldFid {
+        Share* share = nullptr;
+        Fid fid{};
+        HeldFid() = default;
+        ~HeldFid() {
+            if (share && fid.id != Share::kRoot) share->forget(fid.id);
+        }
+        HeldFid(const HeldFid&) = delete;
+        HeldFid& operator=(const HeldFid&) = delete;
+    };
     class Reader;
     class Writer;
 
@@ -35,9 +45,9 @@ private:
     void reset() override;
 
     int carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out);
-    int walk(Reader& in, Writer& out);
+    int walk(const Chain& chain, Reader& in, Writer& out);
     int read_directory(const Fid& fid, uint64_t from, uint32_t bytes, Writer& out);
-    bool find(uint32_t number, Fid& fid);
+    bool find(uint32_t number, HeldFid& out);
     int set(uint32_t number, const Fid& fid); // takes over the ID
     int clunk(uint32_t number);
     void clear();

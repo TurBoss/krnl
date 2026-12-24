@@ -120,9 +120,12 @@ struct AmdIommu {
     bool     ready = false;
 
     uint8_t* devtab = nullptr;
+    uintptr_t phys_base = 0;
 
     PhysAddr (*alloc_page)() = nullptr;
     void (*free_page)(PhysAddr) = nullptr;
+
+    template <class T> T* at(uint64_t pa) const { return reinterpret_cast<T*>(phys_base + static_cast<uintptr_t>(pa)); }
 
     static inline uint64_t rd64(uint64_t base, uintptr_t off) {
         return *reinterpret_cast<const volatile uint64_t*>(static_cast<uintptr_t>(base + off));
@@ -216,7 +219,7 @@ struct AmdIommu {
     void inval_pages(uint16_t dom_id, uint64_t iova, bool all = false) {
         const uint32_t w1 = (kCmdInvalPages << 28) | static_cast<uint32_t>(dom_id);
         const uint64_t addr = all ? 0x7FFFFFFFFFFFF000ULL : (iova & ~0xFFFULL);
-        const uint32_t w2 = static_cast<uint32_t>(addr) | (all ? 1u : 0u); // S=1 for range
+        const uint32_t w2 = static_cast<uint32_t>(addr) | (all ? 3u : 0u); // S=1 | PDE=1 for full-domain flush
         const uint32_t w3 = static_cast<uint32_t>(addr >> 32);
         for (size_t i = 0; i < unit_count; ++i) {
             if (!units[i].active) continue;
@@ -227,8 +230,9 @@ struct AmdIommu {
     // cmd_mem: kMaxUnits * kCmdRingBytes, evt_mem: kMaxUnits * kEvtRingBytes, comp_mem: kMaxUnits qwords
     void init(const uint8_t* ivrs, uint32_t ivrs_len, uint64_t max_identity,
               uint8_t* devtab_mem, uint8_t* cmd_mem, uint8_t* evt_mem, volatile uint64_t* comp_mem,
-              PhysAddr (*alloc_fn)(), void (*free_fn)(PhysAddr)) {
+              PhysAddr (*alloc_fn)(), void (*free_fn)(PhysAddr), uintptr_t phys_map = 0) {
         devtab = devtab_mem;
+        phys_base = phys_map;
         alloc_page = alloc_fn;
         free_page = free_fn;
         unit_count = 0;
@@ -294,7 +298,7 @@ struct AmdIommu {
             if (domains[i].used) continue;
             const PhysAddr root = alloc_page();
             if (!root) return -1;
-            memset(reinterpret_cast<void*>(static_cast<uintptr_t>(root)), 0, 4096u);
+            memset(at<void>(root), 0, 4096u);
             domains[i] = Domain{};
             domains[i].used = true;
             domains[i].id = static_cast<uint16_t>(i + 1u);
@@ -316,7 +320,7 @@ struct AmdIommu {
     void free_table_rec(uint64_t pa, int level) {
         if (!pa || !free_page) return;
         if (level > 1) {
-            const auto* entries = reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(pa));
+            const auto* entries = at<const uint64_t>(pa);
             for (size_t i = 0; i < 512u; ++i) {
                 if (entries[i] & kPtePresent) free_table_rec(entries[i] & kPteAddrMask, level - 1);
             }
@@ -345,11 +349,11 @@ struct AmdIommu {
         uint64_t tbl = d.root_pa;
         for (int level = 4; level > 1; --level) {
             const uint32_t idx = static_cast<uint32_t>((iova >> (12 + (level - 1) * 9)) & 511u);
-            auto* entries = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(tbl));
+            auto* entries = at<uint64_t>(tbl);
             if ((entries[idx] & kPtePresent) == 0) {
                 const PhysAddr next = alloc_page();
                 if (!next) return false;
-                memset(reinterpret_cast<void*>(static_cast<uintptr_t>(next)), 0, 4096u);
+                memset(at<void>(next), 0, 4096u);
                 // NextLevel in bits [11:9] = level - 1, PR=1, IR=1, IW=1
                 entries[idx] = (static_cast<uint64_t>(next) & kPteAddrMask) |
                                (static_cast<uint64_t>(level - 1) << 9) | kPtePresent | kPteIr | kPteIw;
@@ -357,12 +361,56 @@ struct AmdIommu {
             tbl = entries[idx] & kPteAddrMask;
         }
         const uint32_t idx = static_cast<uint32_t>((iova >> 12) & 511u);
-        auto* leaf = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(tbl));
+        auto* leaf = at<uint64_t>(tbl);
         const bool was_present = (leaf[idx] & kPtePresent) != 0;
         leaf[idx] = (pa & kPteAddrMask) | kPtePresent | (read ? kPteIr : 0ULL) | (write ? kPteIw : 0ULL);
         __atomic_thread_fence(__ATOMIC_RELEASE);
         if (was_present) inval_pages(d.id, iova, false);
         else ++d.mapped_pages;
+        return true;
+    }
+
+    bool map_range(int32_t dom_id, uint64_t iova, uint64_t pa, size_t pages, bool read, bool write) {
+        if (!ready || !alloc_page || dom_id < 1 || static_cast<size_t>(dom_id) > kMaxDomains) return false;
+        Domain& d = domains[static_cast<size_t>(dom_id - 1)];
+        if (!d.used || !d.root_pa) return false;
+        if (pages == 0) return true;
+        if ((iova & 0xFFFULL) != 0 || (pa & 0xFFFULL) != 0) return false;
+        if (pages > (~uint64_t{0} - iova) / 4096u || pages > (~uint64_t{0} - pa) / 4096u) return false;
+
+        const uint64_t leaf_bits = kPtePresent | (read ? kPteIr : 0ULL) | (write ? kPteIw : 0ULL);
+        bool overwritten = false;
+        for (size_t p = 0; p < pages;) {
+            const uint64_t cur_iova = iova + static_cast<uint64_t>(p) * 4096u;
+            uint64_t tbl = d.root_pa;
+            for (int level = 4; level > 1; --level) {
+                const uint32_t idx = static_cast<uint32_t>((cur_iova >> (12 + (level - 1) * 9)) & 511u);
+                auto* entries = at<uint64_t>(tbl);
+                if ((entries[idx] & kPtePresent) == 0) {
+                    const PhysAddr next = alloc_page();
+                    if (!next) {
+                        __atomic_thread_fence(__ATOMIC_RELEASE);
+                        if (overwritten) inval_pages(d.id, 0, true);
+                        return false;
+                    }
+                    memset(at<void>(next), 0, 4096u);
+                    entries[idx] = (static_cast<uint64_t>(next) & kPteAddrMask) |
+                                   (static_cast<uint64_t>(level - 1) << 9) | kPtePresent | kPteIr | kPteIw;
+                }
+                tbl = entries[idx] & kPteAddrMask;
+            }
+            auto* leaf = at<uint64_t>(tbl);
+            uint32_t idx = static_cast<uint32_t>((cur_iova >> 12) & 511u);
+            for (; idx < 512u && p < pages; ++idx, ++p) {
+                const uint64_t cur_pa = pa + static_cast<uint64_t>(p) * 4096u;
+                const bool was_present = (leaf[idx] & kPtePresent) != 0;
+                leaf[idx] = (cur_pa & kPteAddrMask) | leaf_bits;
+                if (was_present) overwritten = true;
+                else ++d.mapped_pages;
+            }
+        }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        if (overwritten) inval_pages(d.id, 0, true);
         return true;
     }
 
@@ -374,12 +422,12 @@ struct AmdIommu {
         uint64_t tbl = d.root_pa;
         for (int level = 4; level > 1; --level) {
             const uint32_t idx = static_cast<uint32_t>((iova >> (12 + (level - 1) * 9)) & 511u);
-            const auto* entries = reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(tbl));
+            const auto* entries = at<const uint64_t>(tbl);
             if ((entries[idx] & kPtePresent) == 0) return false;
             tbl = entries[idx] & kPteAddrMask;
         }
         const uint32_t idx = static_cast<uint32_t>((iova >> 12) & 511u);
-        auto* leaf = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(tbl));
+        auto* leaf = at<uint64_t>(tbl);
         if ((leaf[idx] & kPtePresent) == 0) return false;
         leaf[idx] = 0;
         __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -402,7 +450,7 @@ struct AmdIommu {
             bool ok = true;
             for (int level = 4; level > 1; --level) {
                 const uint32_t idx = static_cast<uint32_t>((addr >> (12 + (level - 1) * 9)) & 511u);
-                const auto* entries = reinterpret_cast<const uint64_t*>(static_cast<uintptr_t>(tbl));
+                const auto* entries = at<const uint64_t>(tbl);
                 if ((entries[idx] & kPtePresent) == 0) {
                     ok = false;
                     break;
@@ -411,7 +459,7 @@ struct AmdIommu {
             }
             if (!ok) continue;
             const uint32_t idx = static_cast<uint32_t>((addr >> 12) & 511u);
-            auto* leaf = reinterpret_cast<uint64_t*>(static_cast<uintptr_t>(tbl));
+            auto* leaf = at<uint64_t>(tbl);
             if ((leaf[idx] & kPtePresent) == 0) continue;
             leaf[idx] = 0;
             if (d.mapped_pages > 0) --d.mapped_pages;

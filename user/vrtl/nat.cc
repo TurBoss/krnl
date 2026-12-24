@@ -49,6 +49,7 @@ Nat::~Nat() {
 void Nat::reset() {
     size_t kept = 0;
     _udp_map.clear();
+    _udp_peers.clear();
     for (Udp* u : _udp) {
         if (u->published) _udp[kept++] = u;
         else close(u->fd), delete u;
@@ -74,6 +75,7 @@ uint32_t Nat::host_address(uint32_t ip) {
 // --- Frames ---
 
 void Nat::input(const uint8_t* frame, size_t n) {
+    _now = now_ns();
     if (n < kEthBytes) return;
     if (!(frame[6] & 1u)) memcpy(_guest_mac, frame + 6, sizeof(_guest_mac));
     const uint16_t type = rd_be16(frame + 12);
@@ -237,7 +239,9 @@ void Nat::service(const pollfd* fds, const pollfd* end, uint64_t now) {
             more = n >= 0;
             if (!more) break;
             const uint32_t ip = be32_to_cpu(from.sin_addr.s_addr);
-            send_udp(u->alias ? u->alias : u->published ? seen_from_guest(ip) : ip, be16_to_cpu(from.sin_port), u->port, _buffer.data(), static_cast<size_t>(n));
+            const uint16_t peer_port = be16_to_cpu(from.sin_port);
+            if (u->published) _udp_peers[u->port] = {ip, peer_port};
+            send_udp(u->alias ? u->alias : u->published ? seen_from_guest(ip) : ip, peer_port, u->port, _buffer.data(), static_cast<size_t>(n));
             u->used = now;
         }
         if (!u->published && now - u->used > kUdpIdle) {
@@ -248,6 +252,11 @@ void Nat::service(const pollfd* fds, const pollfd* end, uint64_t now) {
         }
     }
     _udp.resize(kept);
+#ifdef POLLERR
+    constexpr short kPollErr = POLLERR | POLLNVAL;
+#else
+    constexpr short kPollErr = POLLNVAL;
+#endif
     for (Tcp* c : _tcp) {
         const short events = c->events();
         const short ready = events && fds < end && fds->fd == c->fd ? fds++->revents : static_cast<short>(0);
@@ -258,13 +267,28 @@ void Nat::service(const pollfd* fds, const pollfd* end, uint64_t now) {
             else c->state = Tcp::kSynSent;
             continue;
         }
+        if (ready & kPollErr) {
+            tcp_fail(*c);
+            continue;
+        }
         if (events & ready & POLLIN || (events & POLLIN && ready & POLLHUP)) {
+            bool failed = false;
             while (c->to_guest.size() < kTcpBuffer) {
                 const ssize_t n = recv(c->fd, _buffer.data(), _buffer.size(), MSG_DONTWAIT);
-                if (n > 0) c->to_guest.append(_buffer.data(), static_cast<size_t>(n));
-                else if (n == 0) c->host_eof = true;
-                if (n <= 0) break;
+                if (n > 0) {
+                    c->to_guest.append(_buffer.data(), static_cast<size_t>(n));
+                } else if (n == 0) {
+                    c->host_eof = true;
+                    break;
+                } else {
+                    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        tcp_fail(*c);
+                        failed = true;
+                    }
+                    break;
+                }
             }
+            if (failed) continue;
         }
         if (now >= c->timer) tcp_timer(*c);
     }

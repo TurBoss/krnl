@@ -72,11 +72,13 @@ Virtio9p::Virtio9p(Vm& vm, Share* share, const std::string& tag)
     _config += tag;
 }
 
-bool Virtio9p::find(uint32_t number, Fid& fid) {
+bool Virtio9p::find(uint32_t number, HeldFid& out) {
     Guard guard(_mutex);
     const auto it = _fids.find(number);
     if (it == _fids.end()) return false;
-    fid = it->second;
+    if (it->second.id != Share::kRoot && !_share->keep(it->second.id)) return false;
+    out.share = _share.get();
+    out.fid = it->second;
     return true;
 }
 
@@ -120,6 +122,7 @@ void Virtio9p::clear() {
 void Virtio9p::reset() {
     VirtioWorkers::reset();
     clear();
+    _share->reset();
     __atomic_store_n(&_message, kMaxMessage, __ATOMIC_RELAXED);
 }
 
@@ -145,11 +148,14 @@ size_t Virtio9p::request(uint32_t, Chain& chain) {
 }
 
 // The new fid is at the last name; if not all names exist, there is none and the answer has those that do.
-int Virtio9p::walk(Reader& in, Writer& out) {
+int Virtio9p::walk(const Chain& chain, Reader& in, Writer& out) {
+    constexpr uint16_t kMaxWalk = 64u;
     const uint32_t from = in.get<uint32_t>(), to = in.get<uint32_t>();
     const uint16_t count = in.get<uint16_t>();
-    Fid fid{};
-    if (!in.ok() || !find(from, fid)) return EBADF;
+    if (!in.ok() || count > kMaxWalk) return EINVAL;
+    HeldFid held;
+    if (!find(from, held)) return EBADF;
+    const Fid& fid = held.fid;
     if (fid.file) return EBUSY;
     Share::Id at = fid.id;
     std::vector<Share::Id> passed; // to give back
@@ -175,6 +181,10 @@ int Virtio9p::walk(Reader& in, Writer& out) {
         at = next;
     }
     wr_le16(out.bytes.data() + kP9Header, done);
+    if (out.bytes.size() > chain.writable()) {
+        for (const Share::Id id : passed) _share->forget(id);
+        return EIO;
+    }
     if (done == count) {
         if (!passed.empty()) passed.pop_back();
         else if (!_share->keep(at)) error = ENOENT;
@@ -210,7 +220,6 @@ int Virtio9p::read_directory(const Fid& fid, uint64_t from, uint32_t bytes, Writ
 }
 
 int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
-    Fid fid{};
     struct stat st{};
     Share::Id id = 0;
     switch (type) {
@@ -235,7 +244,7 @@ int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
         out.qid(st);
         return in.ok() ? set(number, {Share::kRoot, uid == kP9NoFid ? 0u : uid, nullptr}) : EINVAL;
     }
-    case kP9Twalk: return walk(in, out);
+    case kP9Twalk: return walk(chain, in, out);
     case kP9Tclunk: return clunk(in.get<uint32_t>());
     case kP9Tflush: return 0; // the request has been answered or will be
     case kP9Tauth:
@@ -248,7 +257,9 @@ int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
 
     // The others begin with a fid.
     const uint32_t number = in.get<uint32_t>();
-    if (!find(number, fid)) return EBADF;
+    HeldFid held;
+    if (!find(number, held)) return EBADF;
+    const Fid& fid = held.fid;
     switch (type) {
     case kP9Tstatfs: {
         FsSpace s{};
@@ -291,7 +302,8 @@ int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
         out.qid(st), out.put(uint32_t{0});
         Guard guard(_mutex);
         const auto it = _fids.find(number);
-        if (it == _fids.end()) return EBADF;
+        if (it == _fids.end() || it->second.id != fid.id) return EBADF;
+        if (it->second.file) return EBUSY;
         it->second.file = file;
         return 0;
     }
@@ -323,7 +335,8 @@ int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
     case kP9Twrite: {
         const uint64_t at = in.get<uint64_t>();
         const uint32_t n = in.get<uint32_t>();
-        if (!in.ok() || !fid.file || chain.readable() < kP9WriteHeader || n > chain.readable() - kP9WriteHeader) return EINVAL;
+        const uint32_t msg = __atomic_load_n(&_message, __ATOMIC_RELAXED);
+        if (!in.ok() || !fid.file || chain.readable() < kP9WriteHeader || msg < kP9WriteHeader || n > chain.readable() - kP9WriteHeader || n > msg - kP9WriteHeader) return EINVAL;
         const int64_t put = fid.file->transfer(chain, false, kP9WriteHeader, n, at);
         if (put < 0) return static_cast<int>(-put);
         out.put(static_cast<uint32_t>(put));
@@ -361,7 +374,7 @@ int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
     }
     case kP9Trename:
     case kP9Trenameat: {
-        Fid to{};
+        HeldFid to;
         std::string old_name = type == kP9Trenameat ? in.text() : std::string();
         const uint32_t directory = in.get<uint32_t>();
         const std::string name = in.text();
@@ -370,7 +383,7 @@ int Virtio9p::carry_out(uint8_t type, Chain& chain, Reader& in, Writer& out) {
         Share::Id from = fid.id;
         if (type == kP9Trename)
             if (const int error = _share->locate(fid.id, from, old_name)) return error;
-        return _share->rename(from, old_name, to.id, name, true);
+        return _share->rename(from, old_name, to.fid.id, name, true);
     }
     case kP9Tlock: // the guest's kernel has them, and nobody else uses the files by 9P
         out.put(uint8_t{0});

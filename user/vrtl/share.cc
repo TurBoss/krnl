@@ -52,7 +52,9 @@ Share::~Share() {
 }
 
 Share* Share::open(const ShareSpec& spec) {
-    const int root_fd = ::open(spec.directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    std::string dir = spec.directory;
+    while (dir.size() > 1u && dir.back() == '/') dir.pop_back();
+    const int root_fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | kNoFollow);
     struct stat st{};
     int error = root_fd < 0 ? errno : result(fstat(root_fd, &st));
     if (!error && !S_ISDIR(st.st_mode)) error = ENOTDIR;
@@ -151,7 +153,7 @@ int Share::open_regular(const std::string& path, int flags, const struct stat* e
     std::string leaf;
     const int parent = open_parent_nofollow(_root_fd, rel, leaf);
     if (parent < 0) return parent;
-    const int oflags = flags | O_CLOEXEC | kNoFollow;
+    const int oflags = (flags & ~O_TRUNC) | O_CLOEXEC | kNoFollow;
     const int fd = (oflags & O_CREAT) ? openat(parent, leaf.c_str(), oflags, create_mode) : openat(parent, leaf.c_str(), oflags);
     const int open_err = errno;
     if (parent != _root_fd) close(parent);
@@ -207,6 +209,7 @@ void Share::forget(Id id, uint64_t times) {
     if (id == kRoot) return;
     auto it = _nodes.find(id);
     if (it == _nodes.end()) return;
+    __atomic_add_fetch(&_gen, 1u, __ATOMIC_RELEASE);
     Node& first = it->second;
     first.lookup_refs -= times < first.lookup_refs ? times : first.lookup_refs;
     while (id != kRoot) {
@@ -222,6 +225,15 @@ void Share::forget(Id id, uint64_t times) {
             if (const auto pit = _nodes.find(id); pit != _nodes.end() && pit->second.child_refs) --pit->second.child_refs;
         }
     }
+}
+
+void Share::reset() {
+    Guard guard(_mutex);
+    _nodes.clear();
+    _names.clear();
+    _nodes.emplace(kRoot, Node{0, {}, 1, 0, S_IFDIR, false, {}});
+    _next = kRoot + 1u;
+    __atomic_add_fetch(&_gen, 1u, __ATOMIC_RELEASE);
 }
 
 // The name leads to something else from now on.
@@ -315,7 +327,8 @@ int Share::change(Id id, const Change& c, const ShareFile* file) {
         if (error) return error;
     } else if (remaining & kMode) {
         const uint32_t mask = kind == S_IFDIR ? kDirPermissions : kFilePermissions;
-        if (chmod(path.c_str(), c.mode & mask) != 0 && errno != ENOSYS) return errno;
+        const int r = id == kRoot ? fchmod(_root_fd, c.mode & mask) : chmod(path.c_str(), c.mode & mask);
+        if (r != 0 && errno != ENOSYS) return errno;
     }
     if (remaining & (kAtime | kMtime)) {
         const timeval times[2] = {{static_cast<time_t>(remaining & kAtime ? c.atime : static_cast<uint64_t>(st.st_atime)), 0},
@@ -348,8 +361,14 @@ int Share::open(Id id, int flags, ShareFilePtr& file) {
     file = std::make_shared<ShareFile>();
     if (S_ISDIR(st.st_mode)) return (flags & O_ACCMODE) == O_RDONLY ? list(id, path, file->entries) : EISDIR;
     if (!S_ISREG(st.st_mode)) return S_ISLNK(st.st_mode) ? ENOENT : EOPNOTSUPP;
-    const int fd = open_regular(path, flags & (O_ACCMODE | O_TRUNC), &st);
+    const bool trunc = (flags & O_TRUNC) != 0;
+    const int fd = open_regular(path, flags & O_ACCMODE, &st);
     if (fd < 0) return -fd;
+    if (trunc && ftruncate(fd, 0) != 0) {
+        const int err = errno;
+        close(fd);
+        return err;
+    }
     file->fd = fd;
     opened(id, file);
     return 0;
@@ -363,8 +382,14 @@ int Share::create(Id directory, std::string_view name, int flags, uint32_t mode,
     if (const int error = verify_no_symlinks(path, false)) return error;
     const bool exists = lstat(path.c_str(), &st) == 0;
     if (exists && (flags & O_EXCL || !S_ISREG(st.st_mode))) return EEXIST;
-    const int fd = open_regular(path, (flags & (O_ACCMODE | O_TRUNC)) | (exists ? 0 : O_CREAT | O_EXCL), exists ? &st : nullptr, 0600);
+    const bool trunc = (flags & O_TRUNC) != 0;
+    const int fd = open_regular(path, (flags & O_ACCMODE) | (exists ? 0 : O_CREAT | O_EXCL), exists ? &st : nullptr, 0600);
     if (fd < 0) return -fd;
+    if (exists && trunc && ftruncate(fd, 0) != 0) {
+        const int err = errno;
+        close(fd);
+        return err;
+    }
     file = std::make_shared<ShareFile>(fd);
     int error = 0;
     if (!exists && fchmod(file->fd, mode & kFilePermissions) != 0 && errno != ENOSYS) error = errno;

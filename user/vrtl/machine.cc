@@ -230,8 +230,8 @@ bool Machine::port_io(uint16_t port, bool in, uint32_t size, uint32_t& v) {
         if (Vga::has(p)) vga_touched = true;
         else other_touched = true;
         if (p >= kCom1 && p < kCom1 + kUartRegs) uart_touched = true;
-        if (p >= kPitCh0 && p <= kPitCmd) pit_touched = deadline_touched = true;
-        if ((_sound && Sb16::has(p)) || Dma::has(p)) deadline_touched = true;
+        if (p >= kPitCh0 && p <= kPitCmd) pit_touched = true;
+        if (!in && ((p >= kPitCh0 && p <= kPitCmd) || p == kPort61 || (_sound && Sb16::has(p)))) deadline_touched = true;
         uint8_t b = static_cast<uint8_t>(v >> i * 8u);
         if (port_byte(p, in, b) && in) v = (v & ~(0xFFu << i * 8u)) | static_cast<uint32_t>(b) << i * 8u;
     }
@@ -258,7 +258,8 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
         return true;
     }
     if (Vga::has(port)) {
-        _vga.io(port, in, v, now_ns());
+        const uint64_t now = in && (port == kVgaStatus || port == kVgaStatus - (kVgaColorFirst - kVgaFirst)) ? now_ns() : 0;
+        _vga.io(port, in, v, now);
         return true;
     }
     if (_sound && Sb16::has(port)) {
@@ -285,7 +286,9 @@ bool Machine::port_byte(uint16_t port, bool in, uint8_t& v) {
         return true;
     }
     if (!in && port == kAcpiResetPort && (v & 4u)) stop(Stop::kReset);
-    return _pics.io(port, in, v) || _pit.io(port, in, v, now_ns());
+    if (_pics.io(port, in, v)) return true;
+    if (port == kPort61 || (port >= kPitCh0 && port <= kPitCmd)) return _pit.io(port, in, v, now_ns());
+    return false;
 }
 
 void Machine::start_devices() {

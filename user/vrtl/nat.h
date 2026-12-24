@@ -45,6 +45,10 @@ private:
     static constexpr size_t kMaxTcp = 256, kMaxUdp = 128;
 
     struct Udp;
+    struct UdpPeer {
+        uint32_t ip = 0;
+        uint16_t port = 0;
+    };
     struct Tcp;
     struct TcpKey {
         uint32_t remote;
@@ -98,6 +102,7 @@ private:
     usr::Vec<Tcp*> _tcp;
     std::unordered_map<uint64_t, Udp*> _udp_map;
     std::unordered_map<uint16_t, Udp*> _udp_published;
+    std::unordered_map<uint16_t, UdpPeer> _udp_peers;
     std::unordered_map<TcpKey, Tcp*, TcpKeyHash> _tcp_map;
     usr::Vec<uint8_t> _fragments, _buffer;
     uint32_t _fragment_id = 0;

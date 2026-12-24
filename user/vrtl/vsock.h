@@ -20,6 +20,8 @@ class Vsock {
 public:
     static constexpr uint32_t kGuest = 3; // its CID
 
+    ~Vsock();
+
     // The guest reaches the TCP port of the same number at 127.0.0.1, if that is allowed.
     void allow_connections() { _connects = true; }
     // Connections to a TCP port of the host go to one of the guest.

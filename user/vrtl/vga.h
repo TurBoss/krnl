@@ -107,7 +107,8 @@ private:
     void render_cga(Vm& vm, Picture& p) const;
     void render_16(Picture& p) const;
     void render_256(Vm& vm, Picture& p) const;
-    uint64_t fingerprint(Vm& vm, uint64_t now) const;
+    uint64_t reg_fingerprint() const;
+    uint64_t fingerprint(Vm& vm, uint64_t now, uint64_t reg_h) const;
 
     uint8_t _seq[hw::kVgaSeqRegs]{}, _crtc[hw::kVgaCrtcRegs]{}, _gc[hw::kVgaGcRegs]{}, _attr[hw::kVgaAttrRegs]{};
     uint8_t _seq_index = 0, _crtc_index = 0, _gc_index = 0, _attr_index = 0, _misc = 0;
@@ -115,7 +116,7 @@ private:
     uint8_t _dac[256][3]{}, _dac_mask = 0xFF, _dac_read = 0, _dac_write = 0, _dac_part = 0, _dac_bits = 6;
     std::vector<uint32_t> _cells; // the byte of each plane at one address, plane 0 lowest; fonts are in plane 2
     uint32_t _latch = 0, _bank = 0, _start_high = 0, _dirty_gen = 1;
-    mutable uint64_t _last_hash = 0;
+    mutable uint64_t _last_hash = 0, _last_reg_hash = 0;
     mutable uint32_t _last_gen = 0;
     mutable std::vector<uint32_t> _line_buf;
     Vbe _vbe{};

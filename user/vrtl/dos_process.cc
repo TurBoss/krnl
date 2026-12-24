@@ -6,6 +6,8 @@
 #include "dos_data.h"
 
 #include "hw/x86_regs.h"
+#include "libc/fcntl.h"
+#include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/sys/stat.h"
 #include "libc/unistd.h"
@@ -20,6 +22,20 @@ struct [[gnu::packed]] ExeHeader {
     uint16_t magic, last_page, pages, relocations, header, min_extra, max_extra, ss, sp, checksum, ip, cs, table, overlay;
 };
 constexpr uint16_t kExeMagic = 0x5A4D, kExeMagic2 = 0x4D5A;
+
+bool read_fd(int fd, Image& image) {
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0) return false;
+    const size_t total = static_cast<size_t>(st.st_size);
+    image.data = static_cast<uint8_t*>(malloc(total));
+    if (!image.data) return false;
+    while (image.size < total) {
+        const ssize_t n = ::read(fd, image.data + image.size, total - image.size);
+        if (n <= 0) break;
+        image.size += static_cast<size_t>(n);
+    }
+    return image.size == total;
+}
 
 } // namespace
 
@@ -44,8 +60,11 @@ void Dos::make_psp(uint16_t segment, uint16_t parent, uint16_t top) {
         uint8_t index = i < 3 ? 0 : i < 5 ? 1 : 0xFF; // input, output, errors; serial port and printer
         if (i == 2) index = 2;
         uint32_t at = 0;
-        if (parent) index = i < jft(parent, at) ? _vm.get<uint8_t>(at + i) : 0xFF;
-        if (parent && index < _files.size()) ++_files[index].refs;
+        if (parent) {
+            index = i < jft(parent, at) ? _vm.get<uint8_t>(at + i) : 0xFF;
+            if (index < _files.size() && _files[index].kind != File::kFree) ++_files[index].refs;
+            else index = 0xFF;
+        }
         _vm.put(psp + kPspHandles + i, index);
     }
     _vm.put(psp + kPspCount, static_cast<uint16_t>(kHandles));
@@ -64,13 +83,19 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
     if (_psp) {
         if (const uint16_t error = host_path(path, host)) return error;
         canonical(path, name);
+        uint16_t error = kOk;
+        const int fd = open_host(host, O_RDONLY | O_NONBLOCK, error);
+        if (fd < 0) return error;
+        const bool ok = read_fd(fd, image);
+        close(fd);
+        if (!ok) return kNoFile;
     } else {
         const size_t slash = path.rfind('/');
         canonical(slash == std::string::npos ? path : path.substr(slash + 1), name);
+        struct stat st{};
+        if (stat(host.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return kNoFile;
+        if (access(host.c_str(), R_OK) != 0 || !image.read(host.c_str())) return kNoFile;
     }
-    struct stat st{};
-    if ((_psp ? lstat(host.c_str(), &st) : stat(host.c_str(), &st)) != 0 || !S_ISREG(st.st_mode)) return kNoFile;
-    if (access(host.c_str(), R_OK) != 0 || !image.read(host.c_str())) return kNoFile;
 
     ExeHeader exe{};
     if (image.size >= sizeof(exe)) memcpy(&exe, image.data, sizeof(exe));
@@ -165,10 +190,13 @@ uint16_t Dos::execute(const std::string& path, uint16_t environment, const std::
 uint16_t Dos::overlay(const std::string& path, uint16_t segment, uint16_t factor) {
     std::string host;
     if (const uint16_t error = host_path(path, host)) return error;
-    struct stat st{};
-    if (lstat(host.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return kNoFile;
+    uint16_t error = kOk;
+    const int fd = open_host(host, O_RDONLY | O_NONBLOCK, error);
+    if (fd < 0) return error;
     Image image;
-    if (access(host.c_str(), R_OK) != 0 || !image.read(host.c_str())) return kNoFile;
+    const bool ok = read_fd(fd, image);
+    close(fd);
+    if (!ok) return kNoFile;
     ExeHeader exe{};
     if (image.size >= sizeof(exe)) memcpy(&exe, image.data, sizeof(exe));
     const bool is_exe = exe.magic == kExeMagic;

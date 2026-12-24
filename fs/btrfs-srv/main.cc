@@ -472,7 +472,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                         const usr::Client who(ring, msg);
                         const auto flags = static_cast<uint32_t>(msg.file_offset);
                         Walked w;
-                        const int32_t found = usr::walk(tree, who, sub, slen, !abi::must_create(flags), w);
+                        const int32_t found = usr::walk(tree, who, sub, slen, abi::follow_open(flags), w);
                         btrfs::BtrfsInode& ent = w.node;
                         reply_status = usr::may_open(tree, who, found, w, flags);
                         if (reply_status == abi::kErrOk && (found < 0 || want_write || want_trunc) && !fs.can_change(found < 0 ? w.dir : ent)) {

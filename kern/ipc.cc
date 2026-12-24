@@ -445,6 +445,19 @@ void vm_release(uint32_t vm_id) {
     if (vm_id == 0 || vm_id >= g_vms.size() || g_vms[vm_id].refs == 0 || --g_vms[vm_id].refs != 0) return;
     VmObject dead = g_vms[vm_id];
     g_vms[vm_id] = VmObject{};
+    for (uint8_t i = 0; i < dead.pci_bdf_count; ++i) {
+        const uint16_t bdf = dead.pci_bdfs[i];
+        for (PciDevice& d : g_pci_devs) {
+            const uint16_t dev_bdf = static_cast<uint16_t>((static_cast<uint16_t>(d.bus) << 8) |
+                                                           (static_cast<uint16_t>(d.slot) << 3) | d.func);
+            if (dev_bdf != bdf) continue;
+            pci_stop_dma(d);
+            d.owner_pid = 0;
+            d.dma_pid = 0;
+            d.driver[0] = '\0';
+            break;
+        }
+    }
     g_hal->vm_destroy(*dead.hal);
     for (const uint32_t id : dead.shms) shm_unref(id, 1);
     dead.shms.release();
@@ -1088,14 +1101,17 @@ int32_t vm_add_vcpu(VmObject& vm) {
 
 // Makes the vCPUs that are in the guest leave it, so that none uses an old mapping of its memory.
 void vm_sync(VmObject& vm) {
+    const hal::CpuId me = current_cpu();
     for (uint32_t i = 0; i < vm.vcpu_count; ++i) {
         VcpuObject& v = vm.vcpus[i];
         const uint32_t entry = __atomic_load_n(&v.entries, __ATOMIC_SEQ_CST), cpu = __atomic_load_n(&v.cpu, __ATOMIC_SEQ_CST);
         if (cpu == 0) continue;
         g_hal->ipi_send(cpu - 1u);
         while (__atomic_load_n(&v.cpu, __ATOMIC_ACQUIRE) != 0 && __atomic_load_n(&v.entries, __ATOMIC_ACQUIRE) == entry) {
-            service_pending_tlb_shootdown(current_cpu());
-            service_mailbox(current_cpu());
+            service_pending_tlb_shootdown(me);
+            service_cpu_reg_request(me);
+            service_mailbox(me);
+            kern::cpu_relax();
         }
     }
 }
@@ -1117,7 +1133,8 @@ bool vm_unmap_shm(uint32_t shm_id, size_t first, size_t pages) {
             const size_t lo = first > m.first ? first : m.first, end = first + pages, m_end = m.first + m.pages, hi = end < m_end ? end : m_end;
             if (m.shm_id != shm_id || lo >= hi) continue;
             any = true;
-            if (!g_hal->vm_map(*g_vms[i].hal, m.gpa + static_cast<uint64_t>(lo - m.first) * 4096u, 0, hi - lo, false)) all_ok = false;
+            // hpa == 0, writable == true permits zapping a 2 MiB PDE on split OOM for lazy-only memory.
+            if (!g_hal->vm_map(*g_vms[i].hal, m.gpa + static_cast<uint64_t>(lo - m.first) * 4096u, 0, hi - lo, true)) all_ok = false;
         }
         if (any) vm_sync(g_vms[i]);
     }
@@ -1210,12 +1227,22 @@ int32_t vm_map_shm(Task* t, VmObject& vm, const abi::VmMapReq& req) {
             }
         } else {
             ok = true;
+            uint64_t mapped = 0;
             for (uint64_t p = 0, run = 1; ok && p < npages; p += run, run = 1) {
                 const hal::PhysAddr pa = o->page(static_cast<size_t>(first + p));
                 while (p + run < npages && o->page(static_cast<size_t>(first + p + run)) == pa + run * 4096u) ++run;
                 ok = g_hal->vm_map(*vm.hal, req.gpa + p * 4096u, pa, static_cast<size_t>(run), (req.flags & abi::kVmMapWritable) != 0);
+                if (ok) mapped = p + run;
             }
-            if (ok) (void)vm_cut_lazy(vm, req.gpa, npages);
+            if (ok) {
+                (void)vm_cut_lazy(vm, req.gpa, npages);
+            } else if (mapped > 0) {
+                (void)g_hal->vm_map(*vm.hal, req.gpa, 0, static_cast<size_t>(mapped), false);
+            }
+        }
+        if (!ok && !held) {
+            vm.shms.erase(vm.shms.size() - 1u);
+            --o->refs;
         }
     }
     vm_sync(vm);
@@ -1227,11 +1254,22 @@ int32_t vm_run(uint32_t vm_id, VcpuObject& v, hal::VirtAddr addr) {
     if (addr == 0 || !copy_from_user(&run, addr, sizeof(run))) return abi::kErrPerm;
     ++g_vms[vm_id].refs;
     v.running = true;
-    const uint64_t start = g_hal->timer_now(), limit = static_cast<uint64_t>(run.limit_us) * g_boot->timer_freq_hz / 1'000'000u;
+    const uint64_t start = g_hal->timer_now();
+    const uint64_t limit = static_cast<uint64_t>(run.limit_us / 1'000'000u) * g_boot->timer_freq_hz +
+                           (static_cast<uint64_t>(run.limit_us % 1'000'000u) * g_boot->timer_freq_hz) / 1'000'000u;
     bool ok = true;
     int32_t filled = 1;
-    while (ok && filled > 0) {
-        if (limit != 0 || v.kicked) limit_timer((v.kicked ? g_hal->timer_now() : start + limit) + 1u);
+    uint64_t prev_gpa = ~0ULL;
+    for (uint32_t iters = 0; ok && filled > 0; ++iters) {
+        if (limit != 0 || v.kicked) {
+            const uint64_t now = g_hal->timer_now();
+            if (iters > 0 && (v.kicked || (limit != 0 && now - start >= limit))) {
+                run.exit = abi::VmExit{};
+                run.exit.reason = abi::kVmExitIntr;
+                break;
+            }
+            limit_timer((v.kicked ? now : start + limit) + 1u);
+        }
         __atomic_add_fetch(&v.entries, 1u, __ATOMIC_SEQ_CST);
         __atomic_store_n(&v.cpu, current_cpu() + 1u, __ATOMIC_SEQ_CST);
         kern_lock_release(); // other CPUs go on while the guest runs
@@ -1239,7 +1277,16 @@ int32_t vm_run(uint32_t vm_id, VcpuObject& v, hal::VirtAddr addr) {
         __atomic_store_n(&v.cpu, 0u, __ATOMIC_SEQ_CST);
         kern_lock_acquire();
         filled = ok && run.exit.reason == abi::kVmExitMmio ? vm_fill(g_vms[vm_id], run.exit.mmio_gpa, run.exit.io_is_in == 0) : 0;
-        if (filled > 0) run.event = 0; // the vCPU has it, also if the access interrupted its delivery
+        if (filled > 0) {
+            if (run.exit.mmio_gpa == prev_gpa) break;
+            prev_gpa = run.exit.mmio_gpa;
+            run.event = 0; // the vCPU has it, also if the access interrupted its delivery
+            if (iters + 1u >= 64u) {
+                run.exit = abi::VmExit{};
+                run.exit.reason = abi::kVmExitIntr;
+                break;
+            }
+        }
     }
     v.running = v.kicked = false;
     vm_release(vm_id);
@@ -1307,13 +1354,27 @@ int32_t handle_vm(Task* t, const abi::Sqe& sqe) {
     case abi::kVmAttachPci: {
         if (!g_hal->vm_attach_pci) return abi::kErrNotImpl;
         if (vm.lazy.size() != 0) return abi::kErrInval; // the device would find pages missing
+        if (vm.pci_bdf_count >= kMaxVmPciBdfs) return abi::kErrNoMem;
         const uint16_t bdf = static_cast<uint16_t>(sqe.aux[0]);
-        for (const PciDevice& d : g_pci_devs) {
+        PciDevice* dev = nullptr;
+        for (PciDevice& d : g_pci_devs) {
             const uint16_t dev_bdf = static_cast<uint16_t>((static_cast<uint16_t>(d.bus) << 8) |
                                                            (static_cast<uint16_t>(d.slot) << 3) | d.func);
-            if (dev_bdf == bdf && d.owner_pid != 0 && d.owner_pid != process_of(t).pid) return abi::kErrBusy;
+            if (dev_bdf == bdf) {
+                dev = &d;
+                break;
+            }
         }
+        if (!dev) return abi::kErrNoEnt;
+        if (pci_is_bridge(*dev) || (dev->cls == 0x08u && dev->sub == 0x06u)) return abi::kErrPerm;
+        const uint32_t pid = process_of(t).pid;
+        if ((dev->owner_pid != 0 && dev->owner_pid != pid) || (dev->dma_pid != 0 && dev->dma_pid != pid)) return abi::kErrBusy;
+        for (uint8_t i = 0; i < vm.pci_bdf_count; ++i)
+            if (vm.pci_bdfs[i] == bdf) return abi::kErrBusy;
+        pci_stop_dma(*dev);
         if (!g_hal->vm_attach_pci(*vm.hal, bdf)) return abi::kErrNoEnt;
+        dev->owner_pid = pid;
+        vm.pci_bdfs[vm.pci_bdf_count++] = bdf;
         vm.has_pci = true;
         return abi::kErrOk;
     }
