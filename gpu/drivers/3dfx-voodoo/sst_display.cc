@@ -4,9 +4,8 @@
 //
 // Both are add-on cards behind the VGA card: a relay passes the VGA output through until the Voodoo drives the
 // monitor. The screen is colour buffer 0 of the mode, read and written through the linear frame buffer in BAR0 with
-// rows of 2048 bytes. gpu-srv drives one display, so the card is taken only with voodoo=1.
+// rows of 2048 bytes. The card is served by a gpu-srv instance of its own (pci=), never as the console.
 
-#include "common/cmdline.h"
 #include "drivers/3dfx-voodoo/voodoo_internal.h"
 
 namespace fb::voodoo {
@@ -66,6 +65,7 @@ bool set_scanout(FbDev* self, uint32_t off, bool) {
 }
 
 void last_client(FbDev* self) { sst_relay_release(dev_of(self)); }
+void cpu_client(FbDev* self) { sst_relay_take(dev_of(self)); }
 
 // gpu-srv ends: the VGA card gets the monitor back
 void stop(FbDev* self) {
@@ -101,7 +101,7 @@ FbDev* sst_open(VoodooDev& d) {
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(d.mmio + kSstLfb);
     d.base.depths = kDepth16;
     d.base.hw_set_mode = set_mode, d.base.hw_get_modes = get_modes, d.base.hw_set_scanout = set_scanout;
-    d.base.hw_stop = stop, d.base.hw_status = status, d.base.hw_last_client = last_client;
+    d.base.hw_stop = stop, d.base.hw_status = status, d.base.hw_last_client = last_client, d.base.hw_cpu_client = cpu_client;
     // batches through the command FIFO, on Voodoo Graphics written as registers at once (sst_direct_put)
     d.base.hw_wait_idle = vd_wait_idle, d.base.hw_flush = vd_flush, d.base.hw_fence = vd_fence, d.base.hw_fence_passed = vd_fence_passed;
     d.base.hw_work = vd_work;
@@ -124,15 +124,15 @@ FbDev* sst_open(VoodooDev& d) {
 FbDev* sst_probe(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const bool cvg = pinfo.device == abi::kPciDev3dfxVoodoo2;
     const char* name = cvg ? "3dfx-voodoo2" : "3dfx-voodoo1";
-    if (!usr::cmdline_has(ring, "voodoo=1")) {
-        usr::KlogLine(ring).s("[3dfx] ").s(name).s(" found, not used (voodoo=1 selects it)");
+    if (g_probe_scope.bdf != abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func)) { // no VGA decode: not the console
+        usr::KlogLine(ring).s("[3dfx] ").s(name).s(" found, left to its own gpu-srv instance");
         return nullptr;
     }
     if (!abi::pci_bar_va(pinfo, 0) || pinfo.bar[0].size < (16u << 20)) return nullptr;
     VoodooDev& d = g_voodoo;
     d = VoodooDev{};
     d.ring = &ring, d.mmio = abi::pci_bar_va(pinfo, 0), d.device = pinfo.device, d.rev = pinfo.rev;
-    d.chip = cvg ? Chip::kCvg : Chip::kSst1, d.base.name = name, d.sst.console = true;
+    d.chip = cvg ? Chip::kCvg : Chip::kSst1, d.base.name = name;
     d.sst.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     return sst_open(d);
 }

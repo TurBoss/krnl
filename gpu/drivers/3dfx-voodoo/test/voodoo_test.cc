@@ -518,11 +518,11 @@ void sst_power_on(const SstBoard& b) {
     g_model = &g_sst;
 }
 
-// As the probe with voodoo=1 makes it: the Voodoo keeps the monitor from the first mode set
+// As the probe of its gpu-srv instance makes it
 V::VoodooDev& sst_dev(const SstBoard& b) {
     V::VoodooDev& d = g_voodoo;
     d = V::VoodooDev{};
-    d.chip = b.chip == emu::Card::kCvg ? V::Chip::kCvg : V::Chip::kSst1, d.base.name = b.name, d.rev = 2, d.sst.console = true;
+    d.chip = b.chip == emu::Card::kCvg ? V::Chip::kCvg : V::Chip::kSst1, d.base.name = b.name, d.rev = 2;
     d.mmio = reinterpret_cast<uintptr_t>(g_sst.view.data()) - fb::kSstLfb; // the LFB is the model's view of the screen
     return d;
 }
@@ -621,6 +621,8 @@ void test_sst_board(const SstBoard& b) {
         return;
     }
     if (!check(dv, "%s: not opened", b.name)) return;
+    check(!d.sst.relay && !g_sst.shown(), "%s: the monitor taken before a client", b.name);
+    dv->hw_cpu_client(dv); // a client writes the framebuffer
     const uint32_t want_dac = b.dac == emu::SstCard::kIcs ? 1 : b.dac == emu::SstCard::kAtt ? 2 : 3;
     check(static_cast<uint32_t>(d.sst.dac) == want_dac && d.sst.fb_size == g_sst.fb_size && d.tmus == b.tmus && d.sst.tmu_size[0] == g_sst.tmu_size[0] &&
               (b.tmus < 2 || d.sst.tmu_size[1] == g_sst.tmu_size[1]),
@@ -690,7 +692,7 @@ std::vector<uint8_t> g_scratch; // the rig's linear memory: the cards have none 
 
 // At 640x480, the rig on it: windows on the buffers of the mode, textures in TMU memory. A Voodoo2 of 4 MiB with TMUs of
 // 4 MiB, a Voodoo Graphics of 2 MiB with TMUs of 2 MiB
-void open_sst3d(bool cvg, uint32_t tmus, bool console = true) {
+void open_sst3d(bool cvg, uint32_t tmus) {
     static const SstBoard kBoards[2][2] = {
         {{"Voodoo Graphics 3D, 1 TMU", emu::Card::kSst1, emu::SstCard::kAtt, 2, 1, {2, 0}, 640},
          {"Voodoo Graphics 3D, 2 TMUs", emu::Card::kSst1, emu::SstCard::kAtt, 2, 2, {2, 2}, 640}},
@@ -698,7 +700,6 @@ void open_sst3d(bool cvg, uint32_t tmus, bool console = true) {
     const SstBoard& b = kBoards[cvg][tmus > 1];
     sst_power_on(b);
     V::VoodooDev& d = sst_dev(b);
-    d.sst.console = console;
     fb::FbDev* dv = V::sst_open(d);
     check(dv && dv->hw_set_mode(dv, 640, 480, 16) && dv->draw_tris, "%s: not opened", b.name);
     d.base.mode_missing = on_missing;
@@ -822,40 +823,44 @@ void test_sst3d_buffers(bool cvg) {
     check(dv->hw_bo_place(dv, q3, extra) && extra == V::sst_slot(1), "%s: the buffer given back", g_where.c_str());
 }
 
-// One gpu-srv per GPU: the monitor goes to the Voodoo at a client's first show or draw and back to the VGA card when
-// it shows the framebuffer again, gives its buffers back or closes its last file; with voodoo=1 the Voodoo keeps it
+// The monitor goes to the Voodoo at a client's first show, draw or framebuffer write and back to the VGA card when it
+// shows the framebuffer again, gives its buffers back or the last client leaves
 void test_sst3d_relay(bool cvg) {
     g_where = std::string(cvg ? "Voodoo2" : "Voodoo Graphics") + " relay";
-    for (bool console : {false, true}) {
-        open_sst3d(cvg, 1, console);
-        fb::FbDev* dv = dev();
-        V::VoodooDev& d = g_voodoo;
-        auto on = [&] { return d.sst.relay && g_sst.shown(); };
-        auto off_vga = [&] { return !d.sst.relay && !g_sst.shown(); };
-        const char* how = console ? "voodoo=1" : "per GPU";
-        check(console ? on() : off_vga(), "%s, %s: the mode set", g_where.c_str(), how);
-        fb::ColorSurf c[2];
-        uint64_t off[2] = {};
-        cvg_screen_bos(c, off);
-        check(console ? on() : off_vga(), "%s, %s: placed and cleared BOs", g_where.c_str(), how);
-        check(cvg_clear(c[1], 1, 0, 0) && on(), "%s, %s: the first draw", g_where.c_str(), how);
-        check(dv->hw_set_mode(dv, 640, 480, 16) && on(), "%s, %s: a mode set while a client draws", g_where.c_str(), how);
-        check(dv->hw_set_scanout(dv, 0, true) && (console ? on() : off_vga()), "%s, %s: the framebuffer shown again", g_where.c_str(), how);
-        check(dv->color_show(dv, c[1], true) && on(), "%s, %s: a show", g_where.c_str(), how);
-        dv->hw_bo_unplace(dv, off[1], c[1].bytes);
-        check(on(), "%s, %s: one buffer given back", g_where.c_str(), how);
-        dv->hw_bo_unplace(dv, off[0], c[0].bytes);
-        check(console ? on() : off_vga(), "%s, %s: the last buffer given back", g_where.c_str(), how);
-        if (cvg) check(dv->hw_fill_rect(dv, 0, 1024, 8, 8, 16, 16, 0xffff) && on(), "%s, %s: 2D of a client", g_where.c_str(), how);
-        else check(cvg_clear(c[0], 0, 0, 1) && on(), "%s, %s: a draw", g_where.c_str(), how);
-        dv->hw_last_client(dv);
-        check(console ? on() : off_vga(), "%s, %s: the last file closed", g_where.c_str(), how);
-        fb::ColorSurf screen;
-        screen.fmt = PipeFmt::kB5G6R5Unorm, screen.width = 640, screen.height = 480, screen.bytes = size_t{fb::kSstLfbStride} * 480;
-        check(cvg_clear(screen, 0, 1, 0) && on(), "%s, %s: a draw into the framebuffer", g_where.c_str(), how);
-        dv->hw_stop(dv);
-        check(off_vga(), "%s, %s: stopped", g_where.c_str(), how);
-    }
+    open_sst3d(cvg, 1);
+    fb::FbDev* dv = dev();
+    V::VoodooDev& d = g_voodoo;
+    auto on = [&] { return d.sst.relay && g_sst.shown(); };
+    auto off_vga = [&] { return !d.sst.relay && !g_sst.shown(); };
+    const char* w = g_where.c_str();
+    check(off_vga(), "%s: the mode set", w);
+    fb::ColorSurf c[2];
+    uint64_t off[2] = {};
+    cvg_screen_bos(c, off);
+    check(off_vga(), "%s: placed and cleared BOs", w);
+    check(cvg_clear(c[1], 1, 0, 0) && on(), "%s: the first draw", w);
+    check(dv->hw_set_mode(dv, 640, 480, 16) && on(), "%s: a mode set while a client draws", w);
+    check(dv->hw_set_scanout(dv, 0, true) && off_vga(), "%s: the framebuffer shown again", w);
+    check(dv->color_show(dv, c[1], true) && on(), "%s: a show", w);
+    dv->hw_bo_unplace(dv, off[1], c[1].bytes);
+    check(on(), "%s: one buffer given back", w);
+    dv->hw_bo_unplace(dv, off[0], c[0].bytes);
+    check(off_vga(), "%s: the last buffer given back", w);
+    if (cvg) check(dv->hw_fill_rect(dv, 0, 1024, 8, 8, 16, 16, 0xffff) && on(), "%s: 2D of a client", w);
+    else check(cvg_clear(c[0], 0, 0, 1) && on(), "%s: a draw", w);
+    dv->hw_last_client(dv);
+    check(off_vga(), "%s: the last file closed", w);
+    dv->hw_cpu_client(dv);
+    check(on(), "%s: a client writes the framebuffer", w);
+    dv->hw_cpu_client(dv);
+    check(dv->hw_set_mode(dv, 640, 480, 16) && on(), "%s: the writer sets a mode", w);
+    dv->hw_last_client(dv);
+    check(off_vga(), "%s: the writer closed", w);
+    fb::ColorSurf screen;
+    screen.fmt = PipeFmt::kB5G6R5Unorm, screen.width = 640, screen.height = 480, screen.bytes = size_t{fb::kSstLfbStride} * 480;
+    check(cvg_clear(screen, 0, 1, 0) && on(), "%s: a draw into the framebuffer", w);
+    dv->hw_stop(dv);
+    check(off_vga(), "%s: stopped", w);
 }
 
 // Texture writes of parts of levels land in every TMU where the spec's level table puts them, on the Voodoo2 at any texel

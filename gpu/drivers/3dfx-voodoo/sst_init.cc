@@ -770,14 +770,14 @@ void sst_direct_put(VoodooDev* d, uint32_t v) {
     }
 }
 
-// A client shows or draws: the monitor to the Voodoo
+// A client shows, draws or writes card memory: the monitor to the Voodoo
 void sst_relay_take(VoodooDev* d) {
     if (!d->sst.relay && d->sst.mode.hdisplay && !d->base.hw_lost) sst_relay(d, true);
 }
 
-// The client gave the screen back, closed or exited: the monitor to the VGA card, unless the Voodoo has the console
+// The client gave the screen back, closed or exited: the monitor to the VGA card
 void sst_relay_release(VoodooDev* d) {
-    if (d->sst.relay && !d->sst.console) sst_relay(d, false);
+    if (d->sst.relay) sst_relay(d, false);
 }
 
 // The lfbMode of CPU access; through the command FIFO when it runs
@@ -892,7 +892,7 @@ bool sst_apply_mode(VoodooDev* d, const modes::ModeTiming* mp) {
     set_bits(d, kSstFbiInit2, kSstI2Refresh);
     (void)idle_fbi(d);
     cfg_wr(d, kSstCfgVclkEnable, 0);
-    if (s.console || held) sst_relay(d, true);
+    if (held) sst_relay(d, true);
 
     // Glide sst1InitGammaRGB: with the video unit running
     for (uint32_t i = 0; i < kSstGammaSize; ++i) W(d, kSstClutData, i << kSstClutIndexShift | s.gamma[i]);

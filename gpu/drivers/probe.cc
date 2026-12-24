@@ -6,7 +6,6 @@
 #include "drivers/fb_drv.h"
 #include "common/pci_client.h"
 #include "common/read_all.h"
-#include "common/cmdline.h"
 
 // The Makefile lists the platform drivers of the arch (FB_PLATFORM_<arch>): displays as FB_PLATFORM_DRIVERS(X), each
 // X(kind, probe), render engines as FB_PLATFORM_RENDER(X), each X(attach, displays). Without them: PCI tables only.
@@ -436,15 +435,6 @@ namespace {
 
 FbDev* probe_display(abi::IoRing& ring) {
 #if FB_BUS_DRIVERS
-    // 0a. voodoo=1: a Voodoo Graphics or Voodoo2 add-on before the VGA card next to it, while gpu-srv drives one display
-    if (usr::cmdline_has(ring, "voodoo=1")) {
-        static constexpr PciFbDriverEntry kVoodooAddOn[] = {
-            {abi::kPciVend3dfx, abi::kPciDev3dfxVoodoo1, probe_3dfx_voodoo_pci},
-            {abi::kPciVend3dfx, abi::kPciDev3dfxVoodoo2, probe_3dfx_voodoo_pci},
-        };
-        if (FbDev* d = probe_pci_table(ring, kVoodooAddOn, sizeof(kVoodooAddOn) / sizeof(kVoodooAddOn[0]))) return d;
-    }
-
     // 0. Prefer native hardware GPU drivers (e.g., Matrox MGA G400 KMS + 2D/3D accel).
     if (FbDev* d = probe_pci_table(ring, kNativeGpuDrivers,
                                    sizeof(kNativeGpuDrivers) / sizeof(kNativeGpuDrivers[0]))) {

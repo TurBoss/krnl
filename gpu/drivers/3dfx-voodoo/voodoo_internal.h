@@ -54,7 +54,6 @@ struct SstState {
     uint32_t lfbmode = ~0u;    // last lfbMode written, ~0 unknown
     uint32_t gamma[kSstGammaSize] = {};
     bool relay = false;     // the Voodoo drives the monitor, not the VGA card passed through
-    bool console = false;   // voodoo=1: the monitor from the first mode set on, else from a client's first show or draw
     uint32_t placed = 0;    // bit b: buffer b is a BO of gpu-srv
     SstDirect direct;
 };
