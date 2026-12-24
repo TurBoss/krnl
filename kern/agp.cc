@@ -16,7 +16,7 @@ namespace kern::agp {
 extern const Family kIntel, kSis, kVia;
 #endif
 #if defined(__i386__)
-extern const Family kAli, kAmdK7, kAti, kEfficeon, kServerWorks;
+extern const Family kAli, kAmdK7, kAti, kEfficeon, kNvidia, kServerWorks;
 #endif
 
 namespace {
@@ -26,7 +26,7 @@ constexpr const Family* kFamilies[] = {
     &kIntel, &kSis, &kVia,
 #endif
 #if defined(__i386__)
-    &kAli, &kAmdK7, &kAti, &kEfficeon, &kServerWorks,
+    &kAli, &kAmdK7, &kAti, &kEfficeon, &kNvidia, &kServerWorks,
 #endif
     nullptr,
 };

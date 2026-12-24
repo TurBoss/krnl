@@ -15,7 +15,7 @@
 #include "hal/common/x86_cache.h"
 
 namespace kern::agp {
-extern const Family kIntel, kAli, kAmdK7, kSis, kVia, kAti, kEfficeon, kServerWorks;
+extern const Family kIntel, kAli, kAmdK7, kSis, kVia, kAti, kEfficeon, kNvidia, kServerWorks;
 }
 
 using namespace kern::agp;
@@ -403,6 +403,27 @@ std::vector<Case> cases() {
         k.pte = 0x7654001u;
         v.push_back(k);
     }
+    // nForce/nForce2: 32 MiB in the upper half of a 64 KiB directory, the bridge windows, the write-back cache
+    auto nforce = [&](const char* name, uint16_t device, uint32_t wbc) {
+        Case k = base(name, find(kNvidia, device), 0xe2000000u, 32);
+        k.setup = [device, wbc](Model& m) {
+            m.at(kHost, 0x00) = uint32_t{device} << 16 | 0x10deu, m.at(kHost, 0x80) = 0x0000000fu;
+            m.at({0, 0, 1}, 0) = 0x01eb10deu, m.at({0, 0, 2}, 0) = 0x01ee10deu, m.at({0, 30, 0}, 0) = 0x01e810deu;
+            m.msr.resize(2);
+            m.on_cfg_write = [&m, wbc](Bdf d, uint16_t reg) {
+                if (d.func == 1 && reg == 0xf0) m.at(d, 0xf0) &= ~wbc; // the cache is written back at once
+            };
+        };
+        k.enable = {{'c', 0xd8, 4, 0xe2000000u}, {'c', 0xdc, 4, 0xe3ffffffu}, {'c', 0x50, 4, 0xe2000000u}, {'c', 0x54, 4, 0xe3ffffffu}};
+        for (uint32_t i = 0; i < 8; ++i) k.enable.push_back({'c', static_cast<uint32_t>(0xe0 + 4 * i), 4, kTable | 1u});
+        k.enable.push_back({'c', 0xd0, 4, 0x11}), k.enable.push_back({'c', 0x80, 4, 0x10f});
+        k.flush = {{'c', 0xf0, 4, wbc}};
+        k.disable = {{'c', 0x80, 4, 0x0f}, {'c', 0xd0, 4, 0}};
+        k.pte = 0x7654001u;
+        v.push_back(k);
+    };
+    nforce("nvidia nForce", 0x01a4, 0x00010000u);
+    nforce("nvidia nForce2", 0x01e0, 0x80000000u);
     // ServerWorks: aperture size from the BAR, registers in the next BAR, AGP on function 1, a relative directory
     {
         Case k = base("serverworks HE", find(kServerWorks, 0x0008), 0xe0000000u, 64);
@@ -428,7 +449,7 @@ std::vector<Case> cases() {
 
 // Every entry of every family has a case of its ops and parameters, and each case fails with all the others
 void entries() {
-    const Family* fams[] = {&kIntel, &kAli, &kAmdK7, &kSis, &kVia, &kAti, &kEfficeon, &kServerWorks};
+    const Family* fams[] = {&kIntel, &kAli, &kAmdK7, &kSis, &kVia, &kAti, &kEfficeon, &kNvidia, &kServerWorks};
     const std::vector<Case> all = cases();
     for (const Case& k : all) check(k.row && run(k, *k.row, true), std::string(k.name) + " on its own entry");
     for (const Family* f : fams)
@@ -575,6 +596,63 @@ void table() {
     check(bl[0] == __builtin_bswap32(kScratch | 0x17u) && b.entry(0) == (kScratch | 0x17u), "table: big-endian entries");
 }
 
+// nForce: each CPU's IORR and SYSCFG saved before the first write, the same aperture IORR on every CPU, all back on
+// unclaim; a CPU that refuses a write puts every CPU back and refuses the enable
+void nforce_iorr() {
+    const Chipset& row = *find(kNvidia, 0x01e0);
+    static constexpr uint32_t kSys = 0xc0010010u, kB1 = 0xc0010018u, kM1 = 0xc0010019u, kB0 = 0xc0010016u, kM0 = 0xc0010017u;
+    auto setup = [](Model& m) {
+        m.at(kHost, 0x00) = 0x01e010deu, m.at(kHost, 0x80) = 0x0000000fu;
+        m.at({0, 0, 1}, 0) = 0x01eb10deu, m.at({0, 0, 2}, 0) = 0x01ee10deu, m.at({0, 30, 0}, 0) = 0x01e810deu;
+        m.msr.resize(2);
+        for (uint32_t k = 0; k < 2; ++k) {
+            m.msr[k][kSys] = 0x00060601u + k, m.msr[k][kB0] = 0xd0000018u, m.msr[k][kM0] = 0xff0000800ull; // IORR 0 in use
+            m.msr[k][kB1] = 0x100u + k, m.msr[k][kM1] = 0x200u + k;
+        }
+    };
+    for (int fail = -1; fail < 3; ++fail) {
+        Model m;
+        g = &m;
+        setup(m);
+        const auto before = m.msr;
+        if (fail >= 0) m.fail_cpu = 1, m.fail_msr = fail == 0 ? kB1 : fail == 1 ? kM1 : kSys;
+        Ctx c;
+        c.hw = &kHw, c.row = &row, c.ops = row.ops, c.dev = kHost, c.agp = kHost, c.cap = 0xa0;
+        bar(c, 0, 0xe2000000u, 32u << 20);
+        const std::string at = fail < 0 ? "nforce iorr" : "nforce iorr, CPU 1 refuses write " + std::to_string(fail);
+        check(c.ops->probe(c) == 0, at + ": probe");
+        const int32_t rc = c.ops->claim(c);
+        if (fail >= 0) {
+            check(rc == abi::kErrIo && m.msr == before, at + ": refused, every CPU as before");
+        } else {
+            bool same = rc == 0;
+            for (uint32_t k = 0; k < 2; ++k)
+                same = same && m.msr[k][kB1] == 0xe2000018u && m.msr[k][kM1] == 0xffe000800ull &&
+                       m.msr[k][kSys] == (before[k].at(kSys) | 0x00100000u) && m.msr[k][kB0] == before[k].at(kB0);
+            check(same, at + ": IORR 1 (the free one) and MtrrVarDramEn on both CPUs, IORR 0 untouched");
+            c.ops->disable(c);
+            c.ops->unclaim(c);
+            check(m.msr == before, at + ": each CPU's own values back");
+        }
+        if (c.saved) m_release(c.saved, c.saved_bytes);
+    }
+    // No free IORR: busy before any write
+    Model m;
+    g = &m;
+    setup(m);
+    for (uint32_t k = 0; k < 2; ++k) m.msr[k][kM1] = 0x800u;
+    Ctx c;
+    c.hw = &kHw, c.row = &row, c.ops = row.ops, c.dev = kHost, c.agp = kHost;
+    bar(c, 0, 0xe2000000u, 32u << 20);
+    check(c.ops->probe(c) == abi::kErrBusy, "nforce iorr: none free");
+    Hw no_msr = kHw;
+    no_msr.msr = nullptr;
+    c = Ctx{};
+    c.hw = &no_msr, c.row = &row, c.ops = row.ops, c.dev = kHost, c.agp = kHost;
+    bar(c, 0, 0xe2000000u, 32u << 20);
+    check(c.ops->probe(c) == abi::kErrNotImpl, "nforce iorr: no kernel MSR access, no GART");
+}
+
 // Revoke on a chipset that keeps translating: before its tables are kept, every entry at the scratch page and flushed,
 // then every reference dropped; the directory still lists only leaves of scratch entries
 void sealed_tables() {
@@ -652,6 +730,7 @@ int main() {
     rmw();
     negotiation();
     table();
+    nforce_iorr();
     sealed_tables();
     aperture();
     cache();

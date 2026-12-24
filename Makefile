@@ -572,7 +572,7 @@ ifneq ($(filter x86 x86_64,$(ARCH)),)
 KERN_OBJS += $(KERN_DIR)/agp/intel.o $(KERN_DIR)/agp/sis.o $(KERN_DIR)/agp/via.o
 endif
 ifeq ($(ARCH),x86)
-KERN_OBJS += $(KERN_DIR)/agp/ali.o $(KERN_DIR)/agp/amd_k7.o $(KERN_DIR)/agp/ati.o $(KERN_DIR)/agp/efficeon.o \
+KERN_OBJS += $(KERN_DIR)/agp/ali.o $(KERN_DIR)/agp/amd_k7.o $(KERN_DIR)/agp/ati.o $(KERN_DIR)/agp/efficeon.o $(KERN_DIR)/agp/nvidia.o \
 	$(KERN_DIR)/agp/sworks.o
 endif
 
