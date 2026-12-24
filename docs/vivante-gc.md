@@ -197,7 +197,8 @@ The GC shader cores are vec4 machines with swizzles, write masks and neg/abs mod
 Per generation (`shader_limits()` from the feature bits):
 
 - HALTI2 and later have integers, booleans 0/~0 (CMP with -1) and inline immediates. Earlier cores keep booleans as
-  1.0/0.0 (SET) that only select, branch and kill; modules that do arithmetic with them are declined.
+  1.0/0.0 (SET) that only select, branch and kill; modules that do arithmetic with them are declined, booleans a
+  loop carries from its end into its start included.
 - Without SIGN_FLOOR_CEIL: floor = x − frc(x), ceil = x + frc(−x), sign from two SETs.
 - Without SQRT_TRIG: sqrt = 1/rsq, sin/cos declined.
 - SIN/COS take x·2/π, or x/π on cores with fast transcendentals. With fast transcendentals LOG/SIN/COS return two

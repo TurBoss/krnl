@@ -1108,7 +1108,32 @@ const char* check_booleans(const sh::Module& m) {
     gpu::Vec<uint8_t> boolean; // components of temps last written by a comparison, 4 per temp
     if (!boolean.resize(size_t{m.temps} * 4)) return "out of memory";
     constexpr const char* kErr = "booleans in arithmetic need HALTI2";
-    for (const sh::Inst& in : m.code) {
+    // Loops are scanned again while their end carries booleans into the start that the last scan did not see
+    gpu::Vec<uint32_t> body;
+    gpu::Vec<uint8_t> seen; // the booleans at the start of each open loop
+    const uint32_t n = static_cast<uint32_t>(boolean.size());
+    for (uint32_t pc = 0; pc < m.code.size(); ++pc) {
+        const sh::Inst& in = m.code[pc];
+        if (in.op == sh::Op::kLoop) {
+            if (!body.push(pc + 1) || !seen.resize(seen.size() + n)) return "out of memory";
+            for (uint32_t i = 0; i < n; ++i) seen[seen.size() - n + i] = boolean[i];
+            continue;
+        }
+        if (in.op == sh::Op::kEndLoop && !body.empty()) {
+            uint8_t* at = &seen[seen.size() - n];
+            bool more = false;
+            for (uint32_t i = 0; i < n; ++i) {
+                more |= boolean[i] && !at[i];
+                boolean[i] = at[i] = boolean[i] | at[i];
+            }
+            if (more) {
+                pc = body.back() - 1;
+                continue;
+            }
+            body.pop();
+            if (!seen.resize(seen.size() - n)) return "out of memory";
+            continue;
+        }
         const bool cmp = in.op >= sh::Op::kSlt && in.op <= sh::Op::kSgt;
         const bool cond = in.op == sh::Op::kIf || in.op == sh::Op::kKill;
         const bool dot = in.op >= sh::Op::kDp2 && in.op <= sh::Op::kDp4;
