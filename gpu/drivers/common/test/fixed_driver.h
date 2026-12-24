@@ -623,9 +623,17 @@ void test_blit(const P::Surface& from) {
     std::vector<uint8_t> want = vram();
     for (uint32_t y = 0; y < h; ++y)
         memcpy(&want[to.mem.vram + (dr.y + y) * to.pitch + dr.x * n], &vram()[from.mem.vram + (sr.y + y) * from.pitch + sr.x * n], w * n);
+    // tiled depth: copied or declined, the words as the driver reads them; dr of the destination from sr of the source
+    std::vector<uint32_t> zwant;
+    if (from.driver_zs) {
+        const std::vector<uint32_t> src = pixels(from, true);
+        zwant = to.mem.vram == from.mem.vram ? src : pixels(to, true);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) zwant[size_t{dr.y + y} * kW + dr.x + x] = src[size_t{sr.y + y} * kW + sr.x + x];
+    }
     const bool ok = dev()->pipe_blit(dev(), to, dr, from, sr, abi::PipeFilter::kNearest, false, false);
     g_rig.finish();
-    if (from.driver_zs) return (void)check(!ok, "%s: blit of tiled depth", g_where.c_str());
+    if (from.driver_zs) return (void)check(!ok || pixels(to, true) == zwant, "%s: blit of tiled depth %ux%u from %u,%u to %u,%u", g_where.c_str(), w, h, sr.x, sr.y, dr.x, dr.y);
     check(ok && same_memory(want), "%s: blit of %ux%u from %u,%u to %u,%u", g_where.c_str(), w, h, sr.x, sr.y, dr.x, dr.y);
 }
 
