@@ -141,7 +141,8 @@ bool gpu_init(R600Dev* d) {
     sq_config |= 1u << 2 | 1u << 0 | 0u << 24 | 1u << 26 | 2u << 28 | 3u << 30; // DX9_CONSTS, VC_ENABLE, priorities
     if (!r7) {
         w32(d, kCpMeqThresholds, 0x40u << 16 | 0x40u << 24);
-        w32(d, kTaCntlAux, 1u << 1 | 1u << 24 | 1u << 25 | 1u << 26);
+        d->ta_cntl_aux = 1u << 1 | 1u << 24 | 1u << 25 | 1u << 26;
+        w32(d, kTaCntlAux, d->ta_cntl_aux | kTaDisableCubeWrap);
         if (f == Family::kRv670) w32(d, kArbGdecRdCntl, 0x21);
         w32(d, kSxDebug1, r32(d, kSxDebug1) | 1u | (f != Family::kR600 ? 1u << 16 : 0));
         w32(d, kDbDebug, f == Family::kR600 || f == Family::kRv630 || small ? 1u << 31 : 0);
@@ -174,7 +175,8 @@ bool gpu_init(R600Dev* d) {
         w32(d, kVgtCacheInvalidation, small ? 1 : 2); // TC_ONLY, VC_AND_TC
     } else {
         w32(d, kCpMeqThresholds, 0x30); // STQ_SPLIT
-        w32(d, kTaCntlAux, r32(d, kTaCntlAux) | 1u << 1);
+        d->ta_cntl_aux = (r32(d, kTaCntlAux) | 1u << 1) & ~kTaDisableCubeWrap;
+        w32(d, kTaCntlAux, d->ta_cntl_aux | kTaDisableCubeWrap);
         w32(d, kSxDebug1, r32(d, kSxDebug1) | 1u << 16);
         w32(d, kSmxDcCtl0, (r32(d, kSmxDcCtl0) & ~(0x1ffu << 1)) | (uint32_t{c.sx_sets} * 64 - 1) << 1);
         if (f != Family::kRv740) w32(d, kSmxEventCtl, 4u | 4u << 3 | 3u << 6 | 1u << 8);

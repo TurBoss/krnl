@@ -109,6 +109,7 @@ struct R600Dev {
     uint64_t vram_mc_base = 0; // GPU address of VRAM offset 0
     Tiling tiling;
     uint32_t qd_pipes = 1; // shader pipes enabled, for the VGT defaults
+    uint32_t ta_cntl_aux = 0; // TA_CNTL_AUX of gpu_init without DISABLE_CUBE_WRAP
     uint32_t area = 0; // VRAM offset of the driver's own memory
     uint64_t (*clock_us)(R600Dev* d) = nullptr;
 

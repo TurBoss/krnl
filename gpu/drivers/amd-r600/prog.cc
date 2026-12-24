@@ -132,7 +132,7 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
     c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl | abi::kPipeFeatVsTexture |
                  abi::kPipeFeatInteger | abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube |
                  abi::kPipeFeatTexArray | abi::kPipeFeatTexCompressed | abi::kPipeFeatInstancing |
-                 abi::kPipeFeatIndepEnable | abi::kPipeFeatTexOffset;
+                 abi::kPipeFeatIndepEnable | abi::kPipeFeatTexOffset | abi::kPipeFeatCubeFaces;
     // CB_BLEND0-7_CONTROL with PER_MRT_BLEND; UNVERIFIED that the R600 itself lacks them (Mesa r600_state.c:331)
     if (d->family != Family::kR600) c.features |= abi::kPipeFeatIndepBlend;
     c.max_tex_size = kMaxDim, c.max_cube_size = kMaxDim, c.max_layers = kMaxDim;
@@ -393,14 +393,19 @@ struct Unit {
     uint32_t border[4];
 };
 
-bool prepare_units(R600Dev* d, const P::State& st, uint32_t stage, uint32_t mask, Unit* u) {
+// cube: bit 0 cube maps filtered per face, bit 1 across faces (linear filters only, TA_CNTL_AUX of the draw)
+bool prepare_units(R600Dev* d, const P::State& st, uint32_t stage, uint32_t mask, Unit* u, uint32_t& cube) {
     for (uint32_t i = 0; i < kProgUnits; ++i) {
         if (!(mask >> i & 1)) continue;
         const P::TexBinding& tb = st.tex[stage][i];
         if (!tb.bound() || !bind_image(d, tb.tex, u[i].img)) return pipe_decline(d->base, "draw: texture", i);
-        if (tb.samp.compare != abi::kPipeNone || tb.samp.unnormalized || tb.samp.cube_faces)
-            return pipe_decline(d->base, "draw: sampler", i);
+        if (tb.samp.compare != abi::kPipeNone || tb.samp.unnormalized) return pipe_decline(d->base, "draw: sampler", i);
         sampler_words(tb.samp, tb.tex.levels, u[i].samp);
+        if (tb.tex.target == abi::PipeTexTarget::kCube) {
+            const bool lin = tb.samp.min == abi::PipeFilter::kLinear || tb.samp.mag == abi::PipeFilter::kLinear;
+            if (tb.samp.cube_faces) cube |= 1u;
+            else if (lin) cube |= 2u, u[i].samp[0] &= ~0x1ffu; // CLAMP_X/Y/Z wrap, as the TA forces (Mesa r600_state.c:1865)
+        }
         if (tb.tex.target == abi::PipeTexTarget::k3D) { // Z_FILTER of the slices
             const bool lin = tb.samp.min == abi::PipeFilter::kLinear || tb.samp.mag == abi::PipeFilter::kLinear;
             u[i].samp[0] |= (lin ? 2u : 1u) << 15;
@@ -766,7 +771,10 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     Program* fs = vs ? fs_program(d, fsh, *st.fs_ir, key, why) : nullptr;
     if (!vs || !fs) return pipe_decline(*self, why ? why : "draw: shader");
     Unit vu[kProgUnits], fu[kProgUnits];
-    if (!prepare_units(d, st, 0, vs->info.samplers, vu) || !prepare_units(d, st, 1, fs->info.samplers, fu)) return false;
+    uint32_t cube = 0;
+    if (!prepare_units(d, st, 0, vs->info.samplers, vu, cube) || !prepare_units(d, st, 1, fs->info.samplers, fu, cube))
+        return false;
+    if (cube == 3) return pipe_decline(*self, "draw: cube maps filtered per face and across faces");
 
     // Vertex buffers in place, moved by the base instance for per-instance data
     struct Vb {
@@ -861,6 +869,8 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
             c.set((s ? kTdPsSamplerBorderRed : kTdVsSamplerBorderRed) + i * 16, u[i].border, 4);
         }
     }
+    // After the samplers, else the change does not take effect (UNVERIFIED; Mesa r600_state.c:3124)
+    if (cube) c.set(kTaCntlAux, d->ta_cntl_aux | (cube == 1 ? kTaDisableCubeWrap : 0u));
     for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i)
         if (vb[i].on) emit_vtx_resource(c, i, vb[i].at, vb[i].bytes, vb[i].stride);
     if (defaults) emit_vtx_resource(c, kResDefaults, defaults_at, P::kMaxAttribs * 16, 0);

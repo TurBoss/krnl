@@ -58,6 +58,9 @@ constexpr uint32_t kSqConfig = 0x8c00, kSqGprResourceMgmt1 = 0x8c04, kSqGprResou
                    kSqMsFifoSizes = 0x8cf0, kSqDynGprSizeSimdAb0 = 0x8db0;
 constexpr uint32_t kSxExportBufferSizes = 0x900c, kSxDebug1 = 0x9054;
 constexpr uint32_t kSpiConfigCntl = 0x9100, kSpiConfigCntl1 = 0x913c;
+// TA_CNTL_AUX DISABLE_CUBE_WRAP: cube maps take the sampler's clamp per face; clear the TA forces wrap, which
+// filters across faces (UNVERIFIED beyond "CubeMap Clamp Policy Override"; Mesa r600_state.c:1865, 1937)
+constexpr uint32_t kTaDisableCubeWrap = 1u << 0;
 constexpr uint32_t kTaCntlAux = 0x9508, kTcCntl = 0x9608, kTcpCntl = 0x9610, kVcEnhance = 0x9714;
 constexpr uint32_t kDbDebug = 0x9830, kDbWatermarks = 0x9838, kDbDebug3 = 0x98b0, kDbDebug4 = 0x9b8c;
 constexpr uint32_t kSmxSarCtl0 = 0xa008, kSmxDcCtl0 = 0xa020, kSmxEventCtl = 0xa02c;

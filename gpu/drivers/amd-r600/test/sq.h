@@ -45,6 +45,7 @@ struct Stage {
     bool dx9_consts = true;     // SQ_CONFIG.DX9_CONSTS
     bool alu_prefer_vector = false; // SQ_CONFIG.ALU_INST_PREFER_VECTOR
     bool dx10_clamp = false;    // SQ_CONFIG.DX10_CLAMP
+    bool cube_wrap = false;     // TA_CNTL_AUX.DISABLE_CUBE_WRAP clear: cube maps filter across faces
     Tiling tiling; // GB_TILING_CONFIG: mip layout and alignment
     const uint32_t* cfile = nullptr;    // DX9: 256 x 4 dwords
     const uint64_t* cbuf = nullptr;     // DX10: 16 constant buffer byte addresses (SQ_ALU_CONST_CACHE_*)
@@ -2477,6 +2478,8 @@ private:
             lod = std::clamp(lod, double(m.min_lod), double(std::max(m.min_lod, m.max_lod)));
             bool mag = lod <= 0;
             bool linear = (mag ? m.mag : m.min) == 1;
+            if (cube && linear && s.cube_wrap)
+                err("linear cube filtering across faces (TA_CNTL_AUX DISABLE_CUBE_WRAP clear) is not modelled");
             uint32_t lv0 = t.base_level, lv1 = t.base_level;
             double mipw = 0;
             if (m.mip == 1 && !mag) {

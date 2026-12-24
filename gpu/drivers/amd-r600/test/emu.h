@@ -53,6 +53,7 @@ constexpr uint32_t kCpPfpUcodeAddr = 0xc150, kCpPfpUcodeData = 0xc154, kCpMeRamR
 constexpr uint32_t kScratchReg0 = 0x8500, kScratchUmsk = 0x8540, kScratchAddr = 0x8544;
 constexpr uint32_t kCcGcShaderPipeConfig = 0x8950, kCcRbBackendDisable = 0x98f4, kGbTilingConfig = 0x98f0;
 constexpr uint32_t kVgtPrimitiveType = 0x8958, kVgtIndexType = 0x895c, kVgtNumInstances = 0x8974;
+constexpr uint32_t kTaCntlAux = 0x9508;
 constexpr uint32_t kSqConfig = 0x8c00, kSqGprResourceMgmt1 = 0x8c04, kSqStackResourceMgmt1 = 0x8c10;
 constexpr uint32_t kTdPsBorder = 0xa400, kTdVsBorder = 0xa600; // 16 bytes per sampler
 
@@ -611,6 +612,7 @@ private:
         s.gprs = res & 0xff, s.stack = res >> 8 & 0xff;
         s.clause_temps = R(kSqGprResourceMgmt1) >> 28;
         s.dx9_consts = sq >> 2 & 1, s.alu_prefer_vector = sq >> 3 & 1;
+        s.cube_wrap = !(R(kTaCntlAux) & 1);
         s.dx10_clamp = chip_ == Chip::kR600 ? sq >> 4 & 1 : res >> 21 & 1; // SQ_CONFIG: R600 only
         s.tiling = tiling();
         s.cfile = &regs_[(kAluConst + (pixel ? 0 : 256 * 16)) / 4];
