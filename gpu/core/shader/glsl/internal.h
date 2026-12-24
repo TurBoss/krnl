@@ -14,6 +14,13 @@ constexpr uint32_t kNone = 0xffffffffu;
 
 void log_str(Vec<char>& log, const char* s);
 
+// Storage of a process-wide cache, never destroyed: what it holds stays reachable until exit
+template <class T> union Forever {
+    T v;
+    constexpr Forever() : v() {}
+    ~Forever() {}
+};
+
 // body(made) fills a Shader or a Program, which goes to out as the last step. Without memory for all of it out is empty but for
 // no_memory. Code in body() does not have to check allocations. Process-wide tables grow in Session::outside().
 template <class T, class Body> bool fill(T& out, Body&& body) {

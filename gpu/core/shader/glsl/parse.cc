@@ -1301,7 +1301,8 @@ struct Prelude {
 
 // More keys than this only come from contexts with many different Options; the one copied longest ago goes
 constexpr uint32_t kMaxPreludes = 32;
-constinit Vec<Prelude*> preludes;
+constinit Forever<Vec<Prelude*>> prelude_cache;
+constinit Vec<Prelude*>& preludes = prelude_cache.v;
 constinit usr::Lock prelude_lock;
 constinit uint32_t prelude_clock = 0, prelude_hits = 0, prelude_misses = 0;
 

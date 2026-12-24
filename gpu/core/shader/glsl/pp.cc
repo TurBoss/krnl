@@ -1444,7 +1444,8 @@ struct PpBase {
 
 // More keys than this only come from contexts with many different Options; the one copied longest ago goes
 constexpr uint32_t kMaxPpBases = 32;
-constinit Vec<PpBase*> pp_bases;
+constinit Forever<Vec<PpBase*>> pp_cache;
+constinit Vec<PpBase*>& pp_bases = pp_cache.v;
 constinit usr::Lock pp_lock;
 constinit uint32_t pp_clock = 0;
 
