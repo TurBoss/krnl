@@ -1152,6 +1152,33 @@ struct BtrfsFs {
                (add_block_group(kBgData) && alloc_logical(len, sectorsize, kBgData, logical));
     }
 
+    // --- New Trees ---
+
+    // The item of a new tree. The inode in it describes nothing.
+    void init_root_item(uint8_t raw[kRootItemSize], uint64_t dirid) const {
+        const uint64_t now = now_sec();
+        wr_le64(raw + kInodeGeneration, 1u);
+        wr_le64(raw + kInodeSize, 3u);
+        wr_le64(raw + kInodeBytes, nodesize);
+        wr_le32(raw + kInodeLinks, 1u);
+        wr_le32(raw + kInodeMode, 0040755u);
+        wr_le64(raw + kInodeFlags, kInodeRootItemInit);
+        wr_le64(raw + kRootDirid, dirid);
+        wr_le64(raw + kRootMadeTransid, generation);
+        wr_le64(raw + kRootMadeTime, now);
+    }
+
+    // A leaf without items as the root of a tree
+    bool start_tree(TreeRoot& tree) {
+        const BtrfsKey key{};
+        usr::Vec<uint8_t> leaf;
+        if (!leaf.resize(nodesize)) return false;
+        __builtin_memset(leaf.data(), 0, nodesize);
+        tree.level = 0;
+        tree.bytes_used = 0;
+        return add_node(tree, key, 0, &tree.bytenr) && write_cow_node(leaf.data(), tree.bytenr, tree.objectid, 0, 0);
+    }
+
     // --- Free Space Tree ---
 
     // The last item that does not come after a key.
@@ -1340,11 +1367,14 @@ struct BtrfsFs {
             full_types |= type;
             return false;
         }
-        const uint64_t flags = like->type;
-        const auto count = static_cast<uint16_t>(places.size());
+        return put_block_group(logical, length, like->type, places);
+    }
 
-        usr::Vec<uint8_t> chunk;
-        if (!chunk.resize(kChunkHeaderSize + count * kStripeSize)) return false;
+    bool encode_chunk(usr::Vec<uint8_t>& chunk, uint64_t length, uint64_t flags, const usr::Vec<uint64_t>& places) const {
+        const uint8_t* const super_dev = sb_raw + kSuperDevItem;
+        chunk.clear();
+        if (!chunk.resize(kChunkHeaderSize + places.size() * kStripeSize)) return false;
+        __builtin_memset(chunk.data(), 0, chunk.size());
         wr_le64(chunk.data() + kChunkLength, length);
         wr_le64(chunk.data() + kChunkOwner, kExtentTreeObjectId);
         wr_le64(chunk.data() + kChunkStripeLen, kStripeLen);
@@ -1352,43 +1382,58 @@ struct BtrfsFs {
         wr_le32(chunk.data() + kChunkIoAlign, kStripeLen);
         wr_le32(chunk.data() + kChunkIoWidth, kStripeLen);
         wr_le32(chunk.data() + kChunkSectorSize, sectorsize);
-        wr_le16(chunk.data() + kChunkStripes, count);
+        wr_le16(chunk.data() + kChunkStripes, static_cast<uint16_t>(places.size()));
         wr_le16(chunk.data() + kChunkSubStripes, 1u);
+        for (size_t i = 0; i < places.size(); ++i) {
+            uint8_t* const stripe = chunk.data() + kChunkHeaderSize + i * kStripeSize;
+            wr_le64(stripe + kStripeDevid, rd_le64(super_dev));
+            wr_le64(stripe + kStripeOffset, places[i]);
+            __builtin_memcpy(stripe + kStripeDevUuid, super_dev + kDevItemUuid, 16);
+        }
+        return true;
+    }
+
+    // An empty block group with everything that describes it
+    bool put_block_group(uint64_t logical, uint64_t length, uint64_t flags, const usr::Vec<uint64_t>& places) {
+        const uint64_t devid = rd_le64(sb_raw + kSuperDevItem);
+        usr::Vec<uint8_t> chunk, dev;
+        if (!encode_chunk(chunk, length, flags, places)) return false;
         uint8_t extent[kDevExtentSize]{};
         wr_le64(extent + kDevExtentChunkTree, kChunkTreeObjectId);
         wr_le64(extent + kDevExtentChunkObject, kChunkObjectId);
         wr_le64(extent + kDevExtentChunk, logical);
         wr_le64(extent + kDevExtentLength, length);
         __builtin_memcpy(extent + kDevExtentChunkUuid, chunk_tree_uuid, 16);
-        for (uint16_t i = 0; i < count; ++i) {
-            uint8_t* const stripe = chunk.data() + kChunkHeaderSize + i * kStripeSize;
-            wr_le64(stripe, devid);
-            wr_le64(stripe + kStripeOffset, places[i]);
-            __builtin_memcpy(stripe + kStripeDevUuid, super_dev + kDevItemUuid, 16);
-            if (!change_item(dev_root, BtrfsKey{devid, kKeyDevExtent, places[i]}, extent, sizeof(extent))) return false;
+        for (const uint64_t place : places) {
+            if (!change_item(dev_root, BtrfsKey{devid, kKeyDevExtent, place}, extent, sizeof(extent))) return false;
         }
 
         const BtrfsKey dev_key{kDevItemsObjectId, kKeyDevItem, devid};
-        usr::Vec<uint8_t> dev;
         if (!read_item(chunk_tree, dev_key, dev) || dev.size() != kDevItemSize) return abort_changes("no item of the device");
-        wr_le64(dev.data() + kDevItemBytesUsed, rd_le64(dev.data() + kDevItemBytesUsed) + length * count);
+        wr_le64(dev.data() + kDevItemBytesUsed, rd_le64(dev.data() + kDevItemBytesUsed) + length * places.size());
         __builtin_memcpy(sb_raw + kSuperDevItem, dev.data(), kDevItemSize);
 
-        uint8_t group[kBlockGroupItemSize]{};
-        wr_le64(group + kBlockGroupChunkObject, kChunkObjectId);
-        wr_le64(group + kBlockGroupFlags, flags);
         if (!change_item(chunk_tree, dev_key, dev.data(), kDevItemSize) ||
             !change_item(chunk_tree, BtrfsKey{kChunkObjectId, kKeyChunkItem, logical}, chunk.data(), static_cast<uint32_t>(chunk.size())) ||
-            !change_item(block_group_tree(), BtrfsKey{logical, kKeyBlockGroupItem, length}, group, sizeof(group))) return false;
+            !put_block_group_item(logical, length, flags, 0)) return false;
+        const bool is_known = find_chunk(logical) != nullptr;
         if (!add_chunk(logical, chunk.data(), chunk.size()) || !reserve_superblocks()) return abort_changes("no memory");
-        ChunkEntry& c = chunks.back();
-        if ((flags & kBgMetadata) != 0) metadata_free += free_length(c);
+        ChunkEntry& c = *find_chunk(logical);
+        if ((flags & kBgMetadata) != 0 && !is_known) metadata_free += free_length(c);
         if (free_space_root.bytenr != 0) {
             c.free_known = true;
             c.free_extents = 1;
             if (!write_free_space_info(c) || !put_free_extent(logical, logical + length)) return false;
         }
         return true;
+    }
+
+    bool put_block_group_item(uint64_t logical, uint64_t length, uint64_t flags, uint64_t used) {
+        uint8_t group[kBlockGroupItemSize]{};
+        wr_le64(group + kBlockGroupUsed, used);
+        wr_le64(group + kBlockGroupChunkObject, kChunkObjectId);
+        wr_le64(group + kBlockGroupFlags, flags);
+        return change_item(block_group_tree(), BtrfsKey{logical, kKeyBlockGroupItem, length}, group, sizeof(group));
     }
 
     uint64_t free_length(const ChunkEntry& c) const {

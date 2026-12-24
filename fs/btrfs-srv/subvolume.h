@@ -53,20 +53,10 @@ inline bool BtrfsFs::create_subvol(const BtrfsInode& dir, const char* name, size
         !io.random || !io.random(io.ctx, raw + kRootItemUuid, kUuidSize)) return false;
     TreeRoot t{};
     t.objectid = next_id(root_tree);
-    __builtin_memset(node_buf.data(), 0, nodesize);
-    if (!add_node(t, BtrfsKey{kFirstFreeObjectId, kKeyInodeItem, 0}, 0, &t.bytenr) || !write_cow_node(node_buf.data(), t.bytenr, t.objectid, 0, 0) ||
+    if (!start_tree(t) ||
         !subvols.push(t)) return abort_changes("cannot make a tree");
 
-    const uint64_t now = now_sec();
-    wr_le64(raw + 0x00, 1u); // the inode in it describes nothing
-    wr_le64(raw + 0x10, 3u);
-    wr_le64(raw + 0x18, nodesize);
-    wr_le32(raw + 0x28, 1u);
-    wr_le32(raw + 0x34, 0040755u);
-    wr_le64(raw + 0x40, kInodeRootItemInit);
-    wr_le64(raw + kRootDirid, kFirstFreeObjectId);
-    wr_le64(raw + kRootMadeTransid, generation);
-    wr_le64(raw + kRootMadeTime, now);
+    init_root_item(raw, kFirstFreeObjectId);
     if (!change_item(root_tree, BtrfsKey{t.objectid, kKeyRootItem, 0}, raw, sizeof(raw)) ||
         !change_uuid(raw + kRootItemUuid, kKeyUuidSubvol, t.objectid, true)) return false;
 
@@ -77,7 +67,7 @@ inline bool BtrfsFs::create_subvol(const BtrfsInode& dir, const char* name, size
     n.uid = uid;
     n.gid = gid;
     n.mode = 0040000u | (mode & 07777u);
-    n.mtime_sec = n.ctime_sec = now;
+    n.mtime_sec = n.ctime_sec = now_sec();
     return write_inode_item(n) && add_inode_ref(tree_of(n), n.ino, n.ino, "..", 2, 0) && link_subvol(dir, name, nlen, t.objectid);
 }
 
