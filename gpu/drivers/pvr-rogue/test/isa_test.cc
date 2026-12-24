@@ -324,7 +324,7 @@ bool run_fragment(Stats& st, uint32_t n) {
     ++st.programs;
     usc::FragProgram p{};
     const bool compiled = usc::compile_fragment(m, p);
-    if (g_verbose) std::printf("fragment %u: %u IR instructions, %u bytes\n", n, static_cast<uint32_t>(m.code.size()), p.bytes);
+    if (g_verbose) std::printf("fragment %u: %u IR instructions, %u bytes\n", n, static_cast<uint32_t>(m.code.size()), p.bytes());
     if (!compiled) {
         ++st.declined;
         if (g_verbose) std::printf("declined fragment %u: %s\n", n, p.why);
@@ -351,7 +351,7 @@ bool run_fragment(Stats& st, uint32_t n) {
     rogue_model::Memory mem;
     rogue_model::Usc u(q, mem);
     g_mod = &m, g_quad = &q;
-    const bool ran = u.run(p.code, p.bytes);
+    const bool ran = u.run(p.code.data(), p.bytes());
     model_stats(st, q);
     if (!ran) {
         ++st.model_errors;
@@ -436,7 +436,7 @@ bool run_vertex(Stats& st, uint32_t n) {
     rogue_model::Memory mem;
     rogue_model::Usc u(q, mem);
     g_mod = &m, g_quad = &q;
-    const bool ran = u.run(p.code, p.bytes);
+    const bool ran = u.run(p.code.data(), p.bytes());
     model_stats(st, q);
     bool ok = true;
     char b[96] = "model: ";
@@ -525,7 +525,7 @@ bool run_compute(Stats& st, uint32_t n) {
                             reinterpret_cast<uint8_t*>(dev.data())};
     rogue_model::Usc u(q, mem);
     g_mod = &m, g_quad = &q;
-    const bool ran = u.run(p.code, p.bytes);
+    const bool ran = u.run(p.code.data(), p.bytes());
     model_stats(st, q);
     if (!ran) {
         ++st.model_errors;

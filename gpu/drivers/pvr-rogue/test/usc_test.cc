@@ -160,12 +160,12 @@ void test_fragment_ir() {
     usc::FragProgram p{};
     assert(usc::compile_fragment(m, p));
     assert(p.uses_varying);
-    assert(p.bytes > 0 && (p.bytes & 15u) == 0);
+    assert(p.bytes() > 0 && (p.bytes() & 15u) == 0);
     assert(p.temps > 0 && p.temps <= 64);
     // Must contain BXE ditr varying fetches and end.frag.
     uint32_t ditr = 0;
     bool end = false, olchk = false;
-    for (uint32_t i = 0; i + 8 <= p.bytes; ++i) {
+    for (uint32_t i = 0; i + 8 <= p.bytes(); ++i) {
         if (p.code[i] == 0x04 && p.code[i + 1] == 0x80 && p.code[i + 2] == 0x78) ++ditr;
         if (p.code[i] == 0x04 && p.code[i + 1] == 0x80 && p.code[i + 2] == 0xee) end = true;
         if (p.code[i] == 0x48 && p.code[i + 1] == 0x4a) olchk = true;
@@ -181,7 +181,7 @@ void test_fragment_ir() {
     usc::FragProgram pc{};
     assert(usc::compile_fragment(mc, pc));
     assert(!pc.uses_varying);
-    assert(pc.bytes > 0 && (pc.bytes & 15u) == 0);
+    assert(pc.bytes() > 0 && (pc.bytes() & 15u) == 0);
 
     // Fragment constant-buffer sources materialize exactly like immediates.
     {
@@ -199,7 +199,7 @@ void test_fragment_ir() {
         fc.bytes[0] = sizeof(words);
         usc::FragProgram pk{};
         assert(usc::compile_fragment(mk, pk, false, {}, &fc));
-        assert(pk.bytes > 0);
+        assert(pk.bytes() > 0);
 
         gpu::shader::Module mi;
         mi.stage = gpu::shader::Stage::kFragment;
@@ -208,8 +208,8 @@ void test_fragment_ir() {
         mi.emit(gpu::shader::Op::kMov, gpu::shader::odst(io), gpu::shader::msrc(im));
         usc::FragProgram pi{};
         assert(usc::compile_fragment(mi, pi, false, {}, &fc));
-        assert(pk.bytes == pi.bytes &&
-               std::memcmp(pk.code, pi.code, pk.bytes) == 0);
+        assert(pk.bytes() == pi.bytes() &&
+               std::memcmp(pk.code.data(), pi.code.data(), pk.bytes()) == 0);
 
         // Absent or short buffers decline without emitting a program.
         usc::FragProgram pm{};
@@ -235,7 +235,7 @@ void test_fragment_ir() {
         mn.emit(gpu::shader::Op::kMov, gpu::shader::odst(o), a);
         usc::FragProgram pn{};
         assert(usc::compile_fragment(mn, pn));
-        assert(pn.bytes > 0);
+        assert(pn.bytes() > 0);
     }
 
     // Texture fragment: sampler + kTex + kMul by immediate + output.
@@ -261,15 +261,15 @@ void test_fragment_ir() {
         assert(usc::compile_fragment(mt, pt, false));
         assert(pt.uses_texture && pt.texture_unit == 0u);
         assert(pt.input_count == 1u);
-        assert(pt.bytes > 0 && (pt.bytes & 15u) == 0u);
+        assert(pt.bytes() > 0 && (pt.bytes() & 15u) == 0u);
         bool smp = false, wdf = false;
-        for (uint32_t i = 0; i + 14u <= pt.bytes; ++i) {
+        for (uint32_t i = 0; i + 14u <= pt.bytes(); ++i) {
             if (pt.code[i] == 0x57 && pt.code[i + 1] == 0x20 &&
                 pt.code[i + 2] == 0xf4 && pt.code[i + 3] == 0x5c &&
                 pt.code[i + 4] == 0x00)
                 smp = true;
         }
-        for (uint32_t i = 0; i + 4u <= pt.bytes; ++i)
+        for (uint32_t i = 0; i + 4u <= pt.bytes(); ++i)
             if ((pt.code[i] == 0x02 || pt.code[i] == 0x03 || pt.code[i] == 0x05) &&
                 pt.code[i + 1] == 0x80 && pt.code[i + 2] == 0x6a &&
                 pt.code[i + 3] == 0xff)
@@ -314,7 +314,7 @@ void test_fragment_ir() {
             assert(!md.failed());
             usc::FragProgram pd{};
             assert(usc::compile_fragment(md, pd, false));
-            assert(pd.bytes > 0 && pd.input_count == 2u);
+            assert(pd.bytes() > 0 && pd.input_count == 2u);
         }
     }
     // Single-source, divide, power, floor/fract and projective texture ops.
@@ -335,7 +335,7 @@ void test_fragment_ir() {
             assert(!mu.failed());
             usc::FragProgram p{};
             assert(usc::compile_fragment(mu, p, false));
-            assert(p.bytes > 0 && (p.bytes & 15u) == 0u);
+            assert(p.bytes() > 0 && (p.bytes() & 15u) == 0u);
         }
         static const gpu::shader::Op kBinary[] = {gpu::shader::Op::kDiv,
                                                    gpu::shader::Op::kPow};
@@ -351,7 +351,7 @@ void test_fragment_ir() {
             assert(!mb.failed());
             usc::FragProgram p{};
             assert(usc::compile_fragment(mb, p, false));
-            assert(p.bytes > 0 && (p.bytes & 15u) == 0u);
+            assert(p.bytes() > 0 && (p.bytes() & 15u) == 0u);
         }
         // Projective 2D texture: Txp divides by coord.w before sampling.
         gpu::shader::Module mp;
@@ -368,7 +368,7 @@ void test_fragment_ir() {
         usc::FragProgram pp{};
         assert(usc::compile_fragment(mp, pp, false));
         assert(pp.uses_texture && pp.texture_mask == 1u && pp.input_count == 1u);
-        assert(pp.bytes > 0 && (pp.bytes & 15u) == 0u);
+        assert(pp.bytes() > 0 && (pp.bytes() & 15u) == 0u);
     }
     // Rectangle sampler: unnormalized coordinates set nncoords in the
     // smp2d group while sharing the 2D sampling path.
@@ -387,7 +387,7 @@ void test_fragment_ir() {
         usc::FragProgram pr{};
         assert(usc::compile_fragment(mr, pr, false));
         bool nn = false;
-        for (uint32_t i = 0; i + 5u <= pr.bytes; ++i)
+        for (uint32_t i = 0; i + 5u <= pr.bytes(); ++i)
             if (pr.code[i] == 0x57 && pr.code[i + 1] == 0x20 &&
                 pr.code[i + 2] == 0xf4 && pr.code[i + 3] == 0x5c &&
                 pr.code[i + 4] == 0x08)
@@ -410,7 +410,7 @@ void test_fragment_ir() {
         usc::FragProgram po{};
         assert(usc::compile_fragment(mo, po, false));
         assert(po.uses_texture && po.input_count == 1u);
-        assert(po.bytes > 0 && (po.bytes & 15u) == 0u);
+        assert(po.bytes() > 0 && (po.bytes() & 15u) == 0u);
     }
     // Constant fragment shader with no varying inputs compiles to the
     // 12-byte immediate moves + pack/output path with input_count 0.
@@ -423,7 +423,7 @@ void test_fragment_ir() {
         assert(!m0.failed());
         usc::FragProgram p0{};
         assert(usc::compile_fragment(m0, p0, false));
-        assert(p0.input_count == 0u && p0.bytes > 0 && (p0.bytes & 15u) == 0u);
+        assert(p0.input_count == 0u && p0.bytes() > 0 && (p0.bytes() & 15u) == 0u);
         assert(!p0.uses_texture && p0.texture_mask == 0u);
     }
     // Two 2D float samplers sample through shared state units 0 and 1.
@@ -446,9 +446,9 @@ void test_fragment_ir() {
         usc::FragProgram p2{};
         assert(usc::compile_fragment(m2, p2, false));
         assert(p2.uses_texture && p2.texture_mask == 0x3u && p2.input_count == 1u);
-        assert(p2.bytes > 0 && (p2.bytes & 15u) == 0u);
+        assert(p2.bytes() > 0 && (p2.bytes() & 15u) == 0u);
         uint32_t smp = 0;
-        for (uint32_t i = 0; i + 14u <= p2.bytes; ++i)
+        for (uint32_t i = 0; i + 14u <= p2.bytes(); ++i)
             if (p2.code[i] == 0x57 && p2.code[i + 1] == 0x20 &&
                 p2.code[i + 2] == 0xf4 && p2.code[i + 3] == 0x5c)
                 ++smp;
@@ -470,7 +470,7 @@ void test_fragment_ir() {
         mb.emit(gpu::shader::Op::kMov, gpu::shader::odst(out), gpu::shader::rsrc(t));
         usc::FragProgram pb{};
         assert(usc::compile_fragment(mb, pb));
-        assert(pb.uses_texture && pb.bytes > 0u);
+        assert(pb.uses_texture && pb.bytes() > 0u);
     }
     // Unsupported integer sampler return type still declines cleanly.
     {
@@ -505,9 +505,9 @@ void test_fragment_ir() {
         fb.color_mask = 0xfu;
         usc::FragProgram pb{};
         assert(usc::compile_fragment(mbl, pb, false, fb));
-        assert(pb.bytes > 32u && (pb.bytes & 15u) == 0u && pb.temps <= 64u);
+        assert(pb.bytes() > 32u && (pb.bytes() & 15u) == 0u && pb.temps <= 64u);
         bool unp = false;
-        for (uint32_t i = 0; i + 4u <= pb.bytes; ++i)
+        for (uint32_t i = 0; i + 4u <= pb.bytes(); ++i)
             if (pb.code[i] == 0x38 && pb.code[i + 1] == 0x8a &&
                 pb.code[i + 2] == 0x06 && pb.code[i + 3] == 0x9c)
                 unp = true;
@@ -523,7 +523,7 @@ void test_fragment_ir() {
             }
             usc::FragProgram p2{};
             assert(usc::compile_fragment(mbl, p2, false, f2));
-            assert(p2.bytes > 0 && (p2.bytes & 15u) == 0u);
+            assert(p2.bytes() > 0 && (p2.bytes() & 15u) == 0u);
         }
         {
             usc::FragBlend f3{};
@@ -531,7 +531,7 @@ void test_fragment_ir() {
             usc::FragProgram p3{};
             assert(usc::compile_fragment(mbl, p3, false, f3));
             bool unp = false;
-            for (uint32_t i = 0; i + 4u <= p3.bytes; ++i)
+            for (uint32_t i = 0; i + 4u <= p3.bytes(); ++i)
                 if (p3.code[i] == 0x38 && p3.code[i + 1] == 0x8a &&
                     p3.code[i + 2] == 0x06 && p3.code[i + 3] == 0x9c)
                     unp = true;
@@ -544,7 +544,7 @@ void test_fragment_ir() {
             f4.color[2] = 0.75f; f4.color[3] = 0.6f;
             usc::FragProgram p4{};
             assert(usc::compile_fragment(mbl, p4, false, f4));
-            assert(p4.bytes > 0 && (p4.bytes & 15u) == 0u);
+            assert(p4.bytes() > 0 && (p4.bytes() & 15u) == 0u);
         }
         {
             usc::FragBlend bad = fb;
@@ -575,15 +575,15 @@ void test_pds() {
         static const uint32_t dw[] = {0x00018000u, 0x00000000u, 0x00000020u, 0x00000000u,
                                       0x00006000u, 0x00000002u, 0x80000008u, 0x00000000u};
         static const uint32_t cw[] = {0xe0080083u, 0xfc000002u, 0xd3000000u};
-        assert(p.data_words == 8u && p.code_words == 3u);
+        assert(p.data_words() == 8u && p.code_words() == 3u);
         for (uint32_t i = 0; i < 8u; ++i) assert(p.data[i] == dw[i]);
         for (uint32_t i = 0; i < 3u; ++i) assert(p.code[i] == cw[i]);
     }
     // Captured triangle pixel kick (A04 +0xa0).
     {
         const auto p = pds::pixel_kick(0x18560u, 8u);
-        assert(p.data[0] == 0x00018560u && p.data[1] == 0x00000010u && p.data_words == 8u);
-        assert(p.code[0] == 0xf4000002u && p.code_words == 1u);
+        assert(p.data[0] == 0x00018560u && p.data[1] == 0x00000010u && p.data_words() == 8u);
+        assert(p.code[0] == 0xf4000002u && p.code_words() == 1u);
         const auto p4 = pds::pixel_kick(0x184d0u, 4u);
         assert(p4.data[1] == 0x00000008u);
     }
@@ -591,7 +591,7 @@ void test_pds() {
     {
         const auto p = pds::pixel_event(0x18480u, 0x200000000ULL);
         static const uint32_t dw[] = {0x00018480u, 0x00000008u, 0x80000000u, 0x00082000u, 0x90000002u};
-        assert(p.data_words == 8u && p.code_words == 2u);
+        assert(p.data_words() == 8u && p.code_words() == 2u);
         for (uint32_t i = 0; i < 5u; ++i) assert(p.data[i] == dw[i]);
         for (uint32_t i = 5u; i < 8u; ++i) assert(p.data[i] == 0u);
         assert(p.code[0] == 0xf0040101u && p.code[1] == 0xf4000002u);
@@ -603,43 +603,43 @@ void test_pds() {
         const auto f = pds::coeff_flat_vec4();
         static const uint32_t fw[] = {0x000c0000u, 0x80000000u, 0u, 0u};
         for (uint32_t i = 0; i < 4u; ++i) assert(f.data[i] == fw[i]);
-        assert(f.code[0] == 0xf4000004u && f.code_words == 1u);
+        assert(f.code[0] == 0xf4000004u && f.code_words() == 1u);
         const auto p = pds::coeff_perspective_vec4();
         static const uint32_t pw[] = {0x03000000u, 0u, 0x030d0202u, 0x80400000u};
         for (uint32_t i = 0; i < 4u; ++i) assert(p.data[i] == pw[i]);
-        assert(p.code[0] == 0xf0000004u && p.code[1] == 0xf4000104u && p.code_words == 2u);
+        assert(p.code[0] == 0xf0000004u && p.code[1] == 0xf4000104u && p.code_words() == 2u);
         const auto n = pds::coeff_noperspective_vec4();
         assert(n.data[0] == 0x030c0000u && n.data[1] == 0x80000000u);
-        assert(n.code[0] == 0xf4000004u && n.code_words == 1u);
+        assert(n.code[0] == 0xf4000004u && n.code_words() == 1u);
     }
     // Texture state PDS data block and UniTex code (1..8 units).
     {
         const auto d = pds::texture_state_data(0x200017200ULL);
-        assert(d.data_words == 4u && d.code_words == 0u);
+        assert(d.data_words() == 4u && d.code_words() == 0u);
         assert(d.data[0] == 0x00017200u && d.data[1] == 0x00000002u);
         assert(d.data[2] == 0x90000010u && d.data[3] == 0u);
         const auto d8 = pds::texture_state_data(0x200017200ULL, 8u);
-        assert(d8.data_words == 4u && (d8.data[2] & 0xfffu) == 64u);
+        assert(d8.data_words() == 4u && (d8.data[2] & 0xfffu) == 64u);
         const auto c = pds::texture_unitex_code();
-        assert(c.data_words == 0u && c.code_words == 2u);
+        assert(c.data_words() == 0u && c.code_words() == 2u);
         assert(c.code[0] == 0xf4020000u && c.code[1] == 0xd3000000u);
     }
     // Multi-RT pixel event PDS and CDM compute kick / shared update PDS.
     {
         const uint64_t vas[3] = {0x200000000ULL, 0x200010000ULL, 0x200020000ULL};
         const auto mrt = pds::pixel_event_mrt(0x18480u, vas, 3u);
-        assert(mrt.data_words == 12u && mrt.code_words == 2u);
+        assert(mrt.data_words() == 12u && mrt.code_words() == 2u);
         assert(mrt.data[0] == 0x00018480u);
         assert(mrt.data[2] == pbe_state_word0(vas[0]));
         assert(mrt.data[4] == pbe_state_word0(vas[1]));
         assert(mrt.data[6] == pbe_state_word0(vas[2]));
 
         const auto ck = pds::compute_kick(0x20000u, 12u, 4u);
-        assert(ck.data_words == 4u && ck.code_words == 1u);
+        assert(ck.data_words() == 4u && ck.code_words() == 1u);
         assert(ck.data[0] == 0x00020000u && ck.code[0] == 0xf4000002u);
 
         const auto su = pds::compute_shared_update(0x200080000ULL, 16u);
-        assert(su.data_words == 4u && su.code_words == 2u);
+        assert(su.data_words() == 4u && su.code_words() == 2u);
         assert(su.data[0] == 0x00080000u && su.data[1] == 0x00000002u);
         assert((su.data[2] & 0x3fu) == 16u);
     }
@@ -666,7 +666,7 @@ void test_modern_usc_and_compute() {
         usc::FragProgram p{};
         assert(usc::compile_fragment(m, p));
         assert(p.num_targets == 3u && p.uses_discard);
-        assert(p.bytes > 0u && (p.bytes & 15u) == 0u);
+        assert(p.bytes() > 0u && (p.bytes() & 15u) == 0u);
     }
     // Register recycling keeps temp count bounded across a long chain of dead temps.
     {
@@ -713,7 +713,7 @@ void test_modern_usc_and_compute() {
         assert(usc::compile_compute(cs, cp));
         assert(cp.local_size[0] == 32u && cp.local_size[1] == 1u && cp.local_size[2] == 1u);
         assert(cp.sbuf_mask == 1u && cp.shared_dwords == 2u);
-        assert(cp.bytes > 0u && (cp.bytes & 15u) == 0u);
+        assert(cp.bytes() > 0u && (cp.bytes() & 15u) == 0u);
     }
     // Extended USC ISA: control flow (if/else/loop/break), int ALU, cmp/sel,
     // derivatives (ddx/ddy), explicit LOD texture (txl), and storage images.
@@ -744,7 +744,7 @@ void test_modern_usc_and_compute() {
         usc::FragProgram px{};
         assert(usc::compile_fragment(mx, px));
         assert(px.uses_control_flow && px.uses_texture);
-        assert(px.bytes > 0u && (px.bytes & 15u) == 0u);
+        assert(px.bytes() > 0u && (px.bytes() & 15u) == 0u);
     }
     // Fragment storage images are declined with a reason
     {
@@ -776,16 +776,23 @@ void test_modern_usc_and_compute() {
         usc::VertProgram vp{};
         assert(usc::compile_vertex(vs, vp));
         assert(vp.input_dwords == 8u && vp.output_dwords == 8u);
-        assert(vp.bytes > 0u && (vp.bytes & 15u) == 0u);
+        assert(vp.bytes() > 0u && (vp.bytes() & 15u) == 0u);
 
         pds::VertexAttr attrs[2]{};
         attrs[0] = {0x4000010000ULL, 32u, 0u, 4u, 0u, 0u};
         attrs[1] = {0x4000010000ULL, 32u, 16u, 4u, 4u, 0u};
         const auto vf = pds::vertex_attrib_fetch(0x18000u, attrs, 2u, vp.temps);
-        assert(vf.data_words >= 10u && vf.code_words == 6u);
+        assert(vf.data_words() >= 10u && vf.code_words() == 6u);
+        // Streams up to the 6-bit data operand of the last DOUTD, none dropped
+        pds::VertexAttr many[17]{};
+        for (uint32_t i = 0; i < 17u; ++i) many[i] = {0x4000010000ULL, 16u, 0u, 4u, 4u * i, 0u};
+        const auto v16 = pds::vertex_attrib_fetch(0x18000u, many, 16u, vp.temps);
+        assert(v16.code_words() == 34u && v16.data_words() == 68u && (v16.code[31] & 0x3fu) == 63u);
+        assert(pds::vertex_attrib_fetch(0x18000u, many, 17u, vp.temps).empty());
+        assert(pds::coeff_program(5u, true).code_words() == 6u && pds::coeff_program(33u, false).empty());
 
         const auto so = pds::stream_out_program(0x4000020000ULL, 4096u, 8u);
-        assert(so.data_words == 4u && so.code_words == 2u);
+        assert(so.data_words() == 4u && so.code_words() == 2u);
         assert(so.data[2] == 4096u && so.data[3] == 8u);
     }
     // Each memory access is waited for at once (Mesa pco_schedule.c), a barrier within one task costs nothing
@@ -804,7 +811,7 @@ void test_modern_usc_and_compute() {
         usc::ComputeProgram cp{};
         assert(usc::compile_compute(cs, cp));
         uint32_t wdf_count = 0u;
-        for (uint32_t i = 0; i + 4u <= cp.bytes; ++i)
+        for (uint32_t i = 0; i + 4u <= cp.bytes(); ++i)
             if (cp.code[i] == 0x02 && cp.code[i + 1] == 0x80 && cp.code[i + 2] == 0x6a && cp.code[i + 3] == 0xff)
                 ++wdf_count;
         assert(wdf_count == 2u);

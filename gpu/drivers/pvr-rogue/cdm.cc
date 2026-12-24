@@ -30,6 +30,7 @@ constexpr uint32_t kOffPdsCode     = 0x1000u; // 4 KiB
 constexpr uint32_t kOffPdsData     = 0x2000u; // 4 KiB
 constexpr uint32_t kOffSharedData  = 0x3000u; // 4 KiB
 constexpr uint32_t kOffCtrlStream  = 0x4000u; // 4 KiB
+static_assert(kOffUscCode + usc::ComputeProgram::kMaxBytes <= kOffPdsCode);
 
 } // namespace
 
@@ -86,11 +87,11 @@ bool ready() { return g_cdm.initialized; }
 
 bool dispatch(const usc::ComputeProgram& prog, const Binding& bind,
               uint32_t gx, uint32_t gy, uint32_t gz, uint64_t indirect_va) {
-    if (!g_cdm.initialized || !prog.bytes || (!indirect_va && (!gx || !gy || !gz))) return false;
-    if (prog.bytes > 4096u) return false;
+    if (!g_cdm.initialized || !prog.bytes() || (!indirect_va && (!gx || !gy || !gz))) return false;
+    if (prog.bytes() > usc::ComputeProgram::kMaxBytes) return false;
 
     // Upload USC compute shader code.
-    __builtin_memcpy(g_cdm.arena_cpu + kOffUscCode, prog.code, prog.bytes);
+    __builtin_memcpy(g_cdm.arena_cpu + kOffUscCode, prog.code.data(), prog.bytes());
 
     // Upload shared-register buffer (64-bit GPU VAs for bound storage buffers 0..7).
     uint32_t* shared_buf = reinterpret_cast<uint32_t*>(g_cdm.arena_cpu + kOffSharedData);
@@ -105,19 +106,21 @@ bool dispatch(const usc::ComputeProgram& prog, const Binding& bind,
     const uint32_t pds_code_off = static_cast<uint32_t>((g_cdm.arena_gva + kOffPdsCode) - fw::kPdsExecHeapBase);
     const uint32_t pds_data_off = static_cast<uint32_t>((g_cdm.arena_gva + kOffPdsData) - fw::kPdsExecHeapBase);
 
-    __builtin_memcpy(g_cdm.arena_cpu + kOffPdsCode, kick.code, kick.code_words * 4u);
-    __builtin_memcpy(g_cdm.arena_cpu + kOffPdsData, kick.data, kick.data_words * 4u);
+    if (kick.empty()) return false;
+    __builtin_memcpy(g_cdm.arena_cpu + kOffPdsCode, kick.code.data(), kick.code_words() * 4u);
+    __builtin_memcpy(g_cdm.arena_cpu + kOffPdsData, kick.data.data(), kick.data_words() * 4u);
 
     uint32_t* cs = reinterpret_cast<uint32_t*>(g_cdm.arena_cpu + kOffCtrlStream);
     uint32_t cs_words = 0u;
     if (prog.shared_dwords > 0u) {
         const pds::Program sh = pds::compute_shared_update(g_cdm.arena_gva + kOffSharedData, prog.shared_dwords);
-        __builtin_memcpy(g_cdm.arena_cpu + kOffPdsCode + 0x100u, sh.code, sh.code_words * 4u);
-        __builtin_memcpy(g_cdm.arena_cpu + kOffPdsData + 0x100u, sh.data, sh.data_words * 4u);
+        if (sh.empty()) return false;
+        __builtin_memcpy(g_cdm.arena_cpu + kOffPdsCode + 0x100u, sh.code.data(), sh.code_words() * 4u);
+        __builtin_memcpy(g_cdm.arena_cpu + kOffPdsData + 0x100u, sh.data.data(), sh.data_words() * 4u);
         DispatchDesc sd{};
         sd.pds_code_addr = pds_code_off + 0x100u;
         sd.pds_data_addr = pds_data_off + 0x100u;
-        sd.pds_data_dwords = sh.data_words;
+        sd.pds_data_dwords = sh.data_words();
         sd.usc_common_dwords = prog.shared_dwords;
         sd.shared_update = true;
         sd.fence = true;
@@ -133,7 +136,7 @@ bool dispatch(const usc::ComputeProgram& prog, const Binding& bind,
     d.local_z = prog.local_size[2];
     d.pds_code_addr = pds_code_off;
     d.pds_data_addr = pds_data_off;
-    d.pds_data_dwords = kick.data_words;
+    d.pds_data_dwords = kick.data_words();
     d.usc_temps = prog.temps;
     d.usc_common_dwords = prog.coeffs;
     d.indirect = indirect_va != 0u;

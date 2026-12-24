@@ -58,7 +58,8 @@ std::vector<Job> g_jobs;
 namespace pvr::rogue::raster {
 bool ready() { return true; }
 bool submit(const Target& t, const usc::FragProgram& f, const gpu::sw::RasterVertex* v, uint32_t n, const float* extra) {
-    Job j{t, f, std::vector<gpu::sw::RasterVertex>(v, v + n), {}};
+    Job j{t, {}, std::vector<gpu::sw::RasterVertex>(v, v + n), {}};
+    if (!j.frag.copy_from(f)) return false;
     const uint32_t nin = f.input_count;
     if (nin > 1u && extra) j.extra.assign(extra, extra + size_t(n) * (nin - 1u) * 4u);
     g_jobs.push_back(std::move(j));
@@ -247,7 +248,7 @@ bool model_draw(uint8_t* target, uint32_t pitch, const char* name) {
                     const rogue_model::Memory mem{reinterpret_cast<uintptr_t>(g_arena) & 0xffffffffffu, g_arena, sizeof(g_arena)};
                     rogue_model::Usc usc(q, mem);
                     ++g_quads;
-                    if (!usc.run(j.frag.code, j.frag.bytes)) {
+                    if (!usc.run(j.frag.code.data(), j.frag.bytes())) {
                         std::printf("FAIL %s: model: %s\n", name, usc.error.c_str());
                         return false;
                     }

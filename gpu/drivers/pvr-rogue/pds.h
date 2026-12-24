@@ -7,17 +7,17 @@
 
 #pragma once
 
+#include "core/vec.h"
 #include <stdint.h>
 
 namespace pvr::rogue::pds {
 
+// Data and code segments; empty when the operands do not fit the instruction fields
 struct Program {
-    static constexpr uint32_t kMaxDataWords = 24u;
-    static constexpr uint32_t kMaxCodeWords = 12u;
-    uint32_t data[kMaxDataWords]{};
-    uint32_t data_words = 0;
-    uint32_t code[kMaxCodeWords]{};
-    uint32_t code_words = 0;
+    gpu::Vec<uint32_t> data, code;
+    uint32_t data_words() const { return static_cast<uint32_t>(data.size()); }
+    uint32_t code_words() const { return static_cast<uint32_t>(code.size()); }
+    bool empty() const { return data.empty() && code.empty(); }
 };
 
 // Vertex pass-through program fetching one stream of `dwords_per_vertex`
@@ -32,7 +32,7 @@ Program pixel_kick(uint32_t usc_offset, uint32_t temps);
 // the target address `target_va`.
 Program pixel_event(uint32_t eot_usc_offset, uint64_t target_va);
 
-// Multi-target (MRT 1..4) pixel event/EOT program carrying one PBE_STATE_WORD0/1
+// Multi-target pixel event/EOT program carrying one PBE_STATE_WORD0/1
 // pair per active color attachment.
 Program pixel_event_mrt(uint32_t eot_usc_offset, const uint64_t* target_vas, uint32_t num_targets);
 
@@ -54,7 +54,7 @@ Program coeff_noperspective_vec4(uint32_t f16_off = 0u);
 Program coeff_program(uint32_t ninputs, bool perspective, uint32_t np_mask = 0);
 
 // Texture-state PDS data block: DOUTD fetch of 8 dwords per sampler unit
-// (image + sampler state) at `state_va` into common store (1..8 units).
+// (image + sampler state) at `state_va` into common store.
 Program texture_state_data(uint64_t state_va, uint32_t num_units = 2u);
 // The same DOUTD for `dwords` consecutive shared dwords
 Program shared_state_data(uint64_t state_va, uint32_t dwords);
@@ -68,7 +68,7 @@ Program compute_kick(uint32_t usc_offset, uint32_t temps, uint32_t coeffs = 0u);
 // Compute shared-register DMA upload program (DOUTD) for uniform/SSBO descriptors.
 Program compute_shared_update(uint64_t shared_va, uint32_t dwords);
 
-// Multi-attribute VDM vertex fetch PDS program (up to 4 streams) and
+// Multi-attribute VDM vertex fetch PDS program (one MAD + DOUTD per stream) and
 // VCE transform-feedback stream-out PDS program.
 struct VertexAttr {
     uint64_t vb_va = 0;

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "core/shader/ir.h"
+#include "core/vec.h"
 #include <stdint.h>
 
 namespace pvr::rogue::usc {
@@ -176,10 +177,8 @@ struct FragConsts {
     uint32_t bytes[kMaxBufs]{};
 };
 
-struct FragProgram {
-    static constexpr uint32_t kMaxBytes = 4096u;
-    uint8_t code[kMaxBytes]{};
-    uint32_t bytes = 0;
+// Program properties besides the code
+struct FragInfo {
     uint32_t temps = 0; // scalar temp registers required (r0..temps-1)
     uint32_t input_index = 0;
     bool uses_varying = false;
@@ -198,6 +197,17 @@ struct FragProgram {
     const char* why = nullptr;
 };
 
+// Move-only; copy_from duplicates the code
+struct FragProgram : FragInfo {
+    static constexpr uint32_t kMaxBytes = 4096u;
+    gpu::Vec<uint8_t> code;
+    uint32_t bytes() const { return static_cast<uint32_t>(code.size()); }
+    bool copy_from(const FragProgram& o) {
+        static_cast<FragInfo&>(*this) = o;
+        return code.copy_from(o.code);
+    }
+};
+
 // Shared dwords a draw loads for p, in whole state blocks
 constexpr uint32_t frag_shared_dwords(const FragProgram& p) {
     uint32_t n = kTexStateDwords * p.shared_units;
@@ -208,8 +218,8 @@ constexpr uint32_t frag_shared_dwords(const FragProgram& p) {
 
 struct ComputeProgram {
     static constexpr uint32_t kMaxBytes = 4096u;
-    uint8_t code[kMaxBytes]{};
-    uint32_t bytes = 0;
+    gpu::Vec<uint8_t> code;
+    uint32_t bytes() const { return static_cast<uint32_t>(code.size()); }
     uint32_t temps = 0;
     uint32_t coeffs = 0;
     uint32_t shared_dwords = 0;
@@ -221,8 +231,8 @@ struct ComputeProgram {
 
 struct VertProgram {
     static constexpr uint32_t kMaxBytes = 4096u;
-    uint8_t code[kMaxBytes]{};
-    uint32_t bytes = 0;
+    gpu::Vec<uint8_t> code;
+    uint32_t bytes() const { return static_cast<uint32_t>(code.size()); }
     uint32_t temps = 0;
     uint32_t input_dwords = 0;
     uint32_t output_dwords = 4;

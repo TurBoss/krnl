@@ -207,7 +207,7 @@ bool run_case(const Case& c, const char* name, bool quiet = false) {
     rogue_model::Memory mem{tx.drv_base & 0xffffffffffu, reinterpret_cast<const uint8_t*>(tx.drv_base), tx.t.mem.size};
     rogue_model::Usc usc(q, mem);
     ++g_runs;
-    if (!usc.run(prog.code, prog.bytes)) {
+    if (!usc.run(prog.code.data(), prog.bytes())) {
         std::printf("FAIL %s: model: %s\n", name, usc.error.c_str());
         return ++g_fail, false;
     }

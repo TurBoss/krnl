@@ -874,20 +874,25 @@ constexpr uint32_t kMaxTempRegs = 240u;
 
 // Code buffer of a program under construction
 struct Sink {
-    uint8_t* code;
+    gpu::Vec<uint8_t>& code;
     uint32_t cap;
-    uint32_t* bytes;
     const char* why = nullptr;
     bool fail(const char* w) {
         if (!why) why = w;
         return false;
     }
+    uint32_t size() const { return static_cast<uint32_t>(code.size()); }
     bool put(const uint8_t* b, uint32_t n) {
         if (!n) return fail("instruction operands out of range");
-        if (*bytes + n > cap) return fail("shader code too large");
-        for (uint32_t i = 0; i < n; ++i) code[*bytes + i] = b[i];
-        *bytes += n;
-        return true;
+        if (size() + n > cap) return fail("shader code too large");
+        return code.append(b, n) || fail("out of memory");
+    }
+    // Pad to a 16-byte boundary with 0xff
+    bool pad16() {
+        static const uint8_t ff[16] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                                       0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+        const uint32_t n = (16u - (size() & 15u)) & 15u;
+        return !n || put(ff, n);
     }
 };
 
@@ -933,7 +938,7 @@ public:
         uint8_t b[16];
         Frame f{true, false, nest_, 0u, 0u};
         if (!s.put(b, enc_cnd(b, CndOp::kSt, emc_, emc_, 2u, Pcnd::kAlways)) || !fwd(s, f.skip)) return false;
-        f.head = *s.bytes;
+        f.head = s.size();
         if (!st_.push(f)) return s.fail("out of memory");
         nest_ = 0u;
         return true;
@@ -956,7 +961,7 @@ public:
             !s.put(b, enc_cnd(b, CndOp::kSt, emc_, emc_, 1u, Pcnd::kAlways)) || !land(s, f.skip) ||
             !s.put(b, enc_cnd(b, CndOp::kLt, emc_, emc_, 2u, Pcnd::kAlways)))
             return false;
-        const int32_t back = static_cast<int32_t>(f.head) - static_cast<int32_t>(*s.bytes);
+        const int32_t back = static_cast<int32_t>(f.head) - static_cast<int32_t>(s.size());
         if (!s.put(b, enc_br(b, back, Bpred::kCc, Cc::kPeP0))) return false;
         nest_ = f.nest;
         st_.pop();
@@ -974,13 +979,13 @@ private:
 
     // Forward branch taken when no instance runs, landed later
     static bool fwd(Sink& s, uint32_t& at) {
-        at = *s.bytes;
+        at = s.size();
         uint8_t b[16];
         return s.put(b, enc_br(b, 0, Bpred::kAllInst));
     }
     static bool land(Sink& s, uint32_t at) {
         uint8_t b[16];
-        const uint32_t n = enc_br(b, static_cast<int32_t>(*s.bytes - at), Bpred::kAllInst);
+        const uint32_t n = enc_br(b, static_cast<int32_t>(s.size() - at), Bpred::kAllInst);
         if (!n) return s.fail("branch out of range");
         for (uint32_t i = 0; i < n; ++i) s.code[at + i] = b[i];
         return true;
@@ -1217,12 +1222,10 @@ struct Compiler {
     }
 
     bool emit(const uint8_t* bytes, uint32_t n) {
-        if (!n || out.bytes + n > FragProgram::kMaxBytes) {
+        if (!n || out.bytes() + n > FragProgram::kMaxBytes || !out.code.append(bytes, n)) {
             fail("fragment code too large");
             return false;
         }
-        for (uint32_t i = 0; i < n; ++i) out.code[out.bytes + i] = bytes[i];
-        out.bytes += n;
         return true;
     }
 
@@ -1754,7 +1757,7 @@ struct Compiler {
         smp.tao = array;
         smp.nncoords = fetch || tt == TT::kRect;
         if (!emit_u(ins, enc_smp(ins, smp), "texture temporary register out of range")) return false;
-        const uint32_t pad = (8u - ((out.bytes + 4u) & 7u)) & 7u;
+        const uint32_t pad = (8u - ((out.bytes() + 4u) & 7u)) & 7u;
         if (!emit(ins, enc_wdf(ins, 0u, pad))) return false;
         return write_tex_result(in, res);
     }
@@ -1825,7 +1828,7 @@ struct Compiler {
         if (!emit(ins, n)) return false;
         // Align the next instruction group to 8 bytes, folding pco-style
         // padding into the WDF group length.
-        const uint32_t pad = (8u - ((out.bytes + 4u) & 7u)) & 7u;
+        const uint32_t pad = (8u - ((out.bytes() + 4u) & 7u)) & 7u;
         const uint32_t wn = enc_wdf(ins, 0u, pad);
         if (!emit(ins, wn)) return false;
         if (!write_tex_result(in, res_base)) return false;
@@ -2392,7 +2395,7 @@ struct Compiler {
             return false;
         }
         out.input_index = 0u;
-        Sink sink{out.code, FragProgram::kMaxBytes, &out.bytes};
+        Sink sink{out.code, FragProgram::kMaxBytes};
         Flow flow;
         auto flow_ok = [&](bool ok) {
             if (!ok) fail(sink.why ? sink.why : "control flow");
@@ -2591,13 +2594,10 @@ struct Compiler {
         }
         uint32_t n = enc_end_frag(ins);
         if (!emit(ins, n)) return false;
-        // Pad to a 16-byte boundary with 0xff.
-        while (out.bytes & 15u) {
-            if (out.bytes >= FragProgram::kMaxBytes) {
-                fail("fragment code too large");
-                return false;
-            }
-            out.code[out.bytes++] = 0xffu;
+        Sink pad{out.code, FragProgram::kMaxBytes};
+        if (!pad.pad16()) {
+            fail("fragment code too large");
+            return false;
         }
         out.temps = next_temp;
         return true;
@@ -2625,12 +2625,10 @@ bool compile_vertex(const gpu::shader::Module& ir, VertProgram& out,
     out.output_dwords = static_cast<uint32_t>(ir.outputs.size()) * 4u;
 
     auto emit = [&](const uint8_t* bytes, uint32_t n) -> bool {
-        if (!n || out.bytes + n > VertProgram::kMaxBytes) {
+        if (!n || out.bytes() + n > VertProgram::kMaxBytes || !out.code.append(bytes, n)) {
             out.why = "vertex code too large";
             return false;
         }
-        for (uint32_t i = 0; i < n; ++i) out.code[out.bytes + i] = bytes[i];
-        out.bytes += n;
         return true;
     };
 
@@ -2749,7 +2747,7 @@ bool compile_vertex(const gpu::shader::Module& ir, VertProgram& out,
         return true;
     };
 
-    Sink sink{out.code, VertProgram::kMaxBytes, &out.bytes};
+    Sink sink{out.code, VertProgram::kMaxBytes};
     Flow flow;
     auto flow_ok = [&](bool ok) {
         if (!ok && !out.why) out.why = sink.why ? sink.why : "control flow";
@@ -2894,10 +2892,7 @@ bool compile_vertex(const gpu::shader::Module& ir, VertProgram& out,
 
     uint8_t end_ins[16]{};
     if (!emit(end_ins, enc_end_vert(end_ins))) return false;
-    while (out.bytes & 15u) {
-        if (out.bytes >= VertProgram::kMaxBytes) { out.why = "vertex code too large"; return false; }
-        out.code[out.bytes++] = 0xffu;
-    }
+    if (!sink.pad16()) { out.why = "vertex code too large"; return false; }
     out.temps = next_temp;
     return true;
 }
@@ -2940,7 +2935,7 @@ bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
         return false;
     }
 
-    Sink sink{out.code, ComputeProgram::kMaxBytes, &out.bytes};
+    Sink sink{out.code, ComputeProgram::kMaxBytes};
     auto put = [&](const uint8_t* b, uint32_t n) {
         if (sink.put(b, n)) return true;
         if (!out.why) out.why = sink.why;
@@ -3226,10 +3221,7 @@ bool compile_compute(const gpu::shader::Module& ir, ComputeProgram& out) {
 
     uint8_t end_ins[16]{};
     if (!put(end_ins, enc_end_frag(end_ins))) return false;
-    while (out.bytes & 15u) {
-        if (out.bytes >= ComputeProgram::kMaxBytes) { out.why = "compute code too large"; return false; }
-        out.code[out.bytes++] = 0xffu;
-    }
+    if (!sink.pad16()) { out.why = "compute code too large"; return false; }
     out.temps = next_temp;
     return true;
 }

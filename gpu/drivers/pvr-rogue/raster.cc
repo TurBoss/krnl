@@ -28,6 +28,10 @@ constexpr uint64_t kPdsCapVa = fw::kPdsExecHeapBase + 0x0000004000ULL;
 constexpr uint64_t kUscCapVa = fw::kUscExecHeapBase + 0x0000018000ULL;
 constexpr uint64_t kPdsCsVa = fw::kPdsExecHeapBase + 0x0000008000ULL;
 constexpr uint64_t kUscCsVa = fw::kUscExecHeapBase + 0x0000020000ULL;
+// USC buffer: vertex and EOT programs in page 0, the fragment program behind it
+constexpr uint32_t kUscPages = 2u;
+constexpr uint32_t kUscFragOff = 0x1000u;
+static_assert(kUscFragOff + usc::FragProgram::kMaxBytes == kUscPages * 0x1000u);
 constexpr uint64_t kGenVdmStateVa = kGeneralVa + 0x34000ULL;
 constexpr uint64_t kGenTaStateVa = kGeneralVa + 0x35000ULL;
 
@@ -235,8 +239,8 @@ bool map_region(const RogueDevice& d, const Dma& gen, const Dma& vb, const Dma& 
     if (mmu::pd_index(kUscCapVa) != 0u || mmu::pd_index(kUscCsVa) != 0u) return false;
     wr64(d.mmu_usc_pt, 0u, mmu::pte_entry(usc_static.pa, mmu::kPteSlcBypass));
     const uint32_t usc_pti = mmu::pt_index(kUscCapVa);
-    wr64(d.mmu_usc_pt, usc_pti * 8u, mmu::pte_entry(usc.pa, mmu::kPteSlcBypass));
-    wr64(d.mmu_usc_pt, (usc_pti + 1u) * 8u, mmu::pte_entry(usc.pa + mmu::kPageSize, mmu::kPteSlcBypass));
+    for (uint32_t i = 0; i < usc.pages; ++i)
+        wr64(d.mmu_usc_pt, (usc_pti + i) * 8u, mmu::pte_entry(usc.pa + uint64_t{i} * mmu::kPageSize, mmu::kPteSlcBypass));
     wr64(d.mmu_usc_pt, mmu::pt_index(kUscCsVa) * 8u, mmu::pte_entry(usccs.pa, mmu::kPteSlcBypass));
     if (!flush_range(d.mmu_usc_pt, mmu::kPtBytes)) return false;
 
@@ -446,7 +450,7 @@ void copy_static_per_draw(const RogueDevice& d, const Dma& gen, const Dma& pds,
                           const Dma& halt, const Dma& usc_static) {
     (void)d;
     copy_blob(pds.cpu, 0u, pds.bytes(), cap::kCapPds, cap::kCapPds_size);
-    copy_blob(usc.cpu, 0u, usc.bytes(), cap::kCapUsc, cap::kCapUsc_size);
+    copy_blob(usc.cpu, 0u, kUscFragOff, cap::kCapUsc, cap::kCapUsc_size); // page 1 of the capture is empty
     const uint32_t page_bytes = pdcs.pages * mmu::kPageSize / 4u;
     for (uint32_t i = 0; i < 4u; ++i) {
         const uint32_t* src = i == 0 ? cs::kSrStorePage : i == 1 ? cs::kSrLoadPage
@@ -465,10 +469,14 @@ void copy_static_per_draw(const RogueDevice& d, const Dma& gen, const Dma& pds,
     wr32(usc_static.cpu, 0x04u, 0xff000000u);
 }
 
-void store_pds_prog(uint8_t* pds, uint32_t off, const pds::Program& p, bool code_after_data = true) {
-    for (uint32_t i = 0; i < p.data_words; ++i) wr32(pds, off + i * 4u, p.data[i]);
+// Program at its slot of the PDS page; false when it is empty or exceeds the slot's room
+bool store_pds_prog(uint8_t* pds, uint32_t off, uint32_t room, const pds::Program& p, bool code_after_data = true) {
+    const uint32_t words = p.data_words() + (code_after_data ? p.code_words() : 0u);
+    if (p.empty() || words * 4u > room) return false;
+    for (uint32_t i = 0; i < p.data_words(); ++i) wr32(pds, off + i * 4u, p.data[i]);
     if (code_after_data)
-        for (uint32_t i = 0; i < p.code_words; ++i) wr32(pds, off + p.data_words * 4u + i * 4u, p.code[i]);
+        for (uint32_t i = 0; i < p.code_words(); ++i) wr32(pds, off + p.data_words() * 4u + i * 4u, p.code[i]);
+    return true;
 }
 
 void program_cs_regs(const RogueDevice& d) {
@@ -714,7 +722,7 @@ uint64_t target_tex_image_word1(const Target& tgt) {
     return tex_image_word1(tgt.pitch / 4u, tgt.gpu_va, true, 1u);
 }
 
-void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
+bool write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
                const Target& tgt, const usc::FragProgram& frag) {
     // Pixel-event / EOT target address(es) in PDS data and USC code.
     const uint32_t num_rt = (tgt.num_targets >= 1u && tgt.num_targets <= usc::kMaxColorTargets)
@@ -724,7 +732,7 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
         vas[0] = tgt.gpu_va;
         for (uint32_t rt_i = 1u; rt_i < num_rt; ++rt_i)
             vas[rt_i] = tgt.extra_targets[rt_i - 1u].gpu_va;
-        store_pds_prog(pds.cpu, 0x00u, pds::pixel_event_mrt(0x18480u, vas, num_rt), true);
+        if (!store_pds_prog(pds.cpu, 0x00u, 0x040u, pds::pixel_event_mrt(0x18480u, vas, num_rt), true)) return false;
         // Generate dynamic multi-emit EOT USC program at usc.cpu + 0x480u:
         // for each target t, load PBE state words 0/1 into r0/r1 and emitpix
         // (setting freep on the final emit).
@@ -755,15 +763,18 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
     wr64(usc.cpu, 0x550u, target_tex_image_word0(tgt));
     wr64(usc.cpu, 0x558u, target_tex_image_word1(tgt));
     // Vertex fetch points at the runtime vertex arena.
-    store_pds_prog(pds.cpu, 0x400u, pds::vertex_passthrough(0x18000u, kGenVbVa, vertex_dwords(frag)));
-    // Triangle pixel kick and non-perspective Gouraud coefficient program.
-    store_pds_prog(pds.cpu, 0x0a0u, pds::pixel_kick(0x19000u, frag.temps));
-    store_pds_prog(pds.cpu, 0x0d0u, pds::coeff_program(input_count(frag), frag.perspective, frag.np_mask));
+    // Triangle pixel kick and the coefficient program
+    if (!store_pds_prog(pds.cpu, 0x400u, 0x200u, pds::vertex_passthrough(0x18000u, kGenVbVa, vertex_dwords(frag))) ||
+        !store_pds_prog(pds.cpu, 0x0a0u, 0x030u,
+                        pds::pixel_kick(static_cast<uint32_t>(kUscCapVa - fw::kUscExecHeapBase) + kUscFragOff, frag.temps)) ||
+        !store_pds_prog(pds.cpu, 0x0d0u, 0x330u, pds::coeff_program(input_count(frag), frag.perspective, frag.np_mask)))
+        return false;
     // Texture-state PDS data block and static UniTex fetch code.
     SharedState shared;
     build_shared_state(frag, tgt.tex, target_tex_image_word0(tgt), target_tex_image_word1(tgt), shared);
-    store_pds_prog(pds.cpu, kPdsTexDataOff, pds::shared_state_data(kGenTexStateVa, shared.dwords), false);
-    store_pds_prog(pds.cpu, kPdsUniTexOff, pds::texture_unitex_code(), true);
+    if (!store_pds_prog(pds.cpu, kPdsTexDataOff, kPdsUniTexOff - kPdsTexDataOff, pds::shared_state_data(kGenTexStateVa, shared.dwords), false) ||
+        !store_pds_prog(pds.cpu, kPdsUniTexOff, 0x10u, pds::texture_unitex_code(), true))
+        return false;
     {
         const uint32_t nin = input_count(frag);
         const uint32_t dwords = vertex_dwords(frag);
@@ -790,8 +801,7 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
         for (uint32_t i = 0; i < at; ++i) usc.cpu[i] = shader[i];
         (void)nin;
     }
-    for (uint32_t i = 0; i < frag.bytes; ++i)
-        usc.cpu[0x1000u + i] = frag.code[i];
+    __builtin_memcpy(usc.cpu + kUscFragOff, frag.code.data(), frag.bytes());
 
     // PPP state (captured baseline patched for the 4-component varying, target,
     // scissor and texture state).  Insert TA_STATE_ISPDBSC right after the ISP
@@ -897,6 +907,7 @@ void write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
          tgt.stream_out_en ? stream_out_size_word(tgt.stream_out_dwords) : 0u);
     wr32(gen.cpu, kGenPppOff + kPppTerminate0Off, term.word0);
     wr32(gen.cpu, kGenPppOff + kPppTerminate1Off, term.word1);
+    return true;
 }
 
 bool flush_draw_resources(const RogueDevice& d, const Dma& gen, const Dma& vb, const Dma& ib,
@@ -904,7 +915,7 @@ bool flush_draw_resources(const RogueDevice& d, const Dma& gen, const Dma& vb, c
                           const Dma& halt, const Dma& usc_static, uint32_t vertex_count, const usc::FragProgram& frag) {
     return flush_range(d.aux + kRenderCtxOff, 0x1B800u - kRenderCtxOff) &&
            flush_range(pds.cpu, pds.bytes()) &&
-           flush_range(usc.cpu, usc.bytes()) &&
+           flush_range(usc.cpu, kUscFragOff + frag.bytes()) &&
            flush_range(pdcs.cpu, pdcs.bytes()) &&
            flush_range(usccs.cpu, usccs.bytes()) &&
            flush_range(halt.cpu, halt.bytes()) &&
@@ -944,7 +955,7 @@ bool init(abi::IoRing& ring) {
               alloc_dma(ring, kGenRgnPages, 0x742eu, g_r.rgn) &&
               alloc_dma(ring, kGenTpcPages, 0x742fu, g_r.tpc) &&
               alloc_dma(ring, 2u, 0x7421u, g_r.pds) &&
-              alloc_dma(ring, 2u, 0x7422u, g_r.usc) &&
+              alloc_dma(ring, kUscPages, 0x7422u, g_r.usc) &&
               alloc_dma(ring, 4u, 0x7429u, g_r.pdcs) &&
               alloc_dma(ring, 1u, 0x742au, g_r.usccs) &&
               alloc_dma(ring, 1u, 0x7423u, g_r.halt) &&
@@ -1065,7 +1076,7 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
     if (tgt.clip_w && (tgt.clip_x > tgt.width || tgt.clip_w > tgt.width - tgt.clip_x)) return false;
     if (tgt.clip_h && (tgt.clip_y > tgt.height || tgt.clip_h > tgt.height - tgt.clip_y)) return false;
     if ((tgt.gpu_va & 3u) != 0u || (tgt.gpu_va >> 40) != 0u) return false;
-    if (frag.bytes == 0 || frag.bytes > usc::FragProgram::kMaxBytes) return false;
+    if (frag.bytes() == 0 || frag.bytes() > usc::FragProgram::kMaxBytes) return false;
     if (tgt.stencil_test && tgt.depth_fmt != DepthFormat::kZ24Unorm) return false;
     if (tgt.depth_fmt != DepthFormat::kNone) {
         if (!tgt.depth_test && !tgt.stencil_test) return false;
@@ -1100,7 +1111,7 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
         copy_static_per_draw(d, g_r.gen, g_r.pds, g_r.usc, g_r.pdcs, g_r.usccs,
                              g_r.halt, g_r.usc_static);
         setup_aux(d, g_r.gen, tgt);
-        write_ppp(g_r.gen, g_r.pds, g_r.usc, tgt, frag);
+        if (!write_ppp(g_r.gen, g_r.pds, g_r.usc, tgt, frag)) return false;
         write_vdm(g_r.gen, vertex_count, frag);
         write_geometry(g_r.vb, g_r.ib, vertices, vertex_count, frag, extra_inputs);
         __builtin_memset(g_r.rgn.cpu, 0, rgn_bytes);
