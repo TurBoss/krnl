@@ -8,6 +8,8 @@
 #include "drivers/common/tnl_jit.h"
 #include "drivers/common/x86_simd.h"
 
+#include <initializer_list>
+
 #include "core/mem.h"
 #include "core/util/sw_fmt.h"
 #include "drivers/fb_drv.h"
@@ -1177,7 +1179,7 @@ void Engine::cut_tri(const float* a, const float* b, const float* c) {
         n = m, cur ^= 1;
     }
     for (uint32_t i = 1; i + 1 < n; ++i)
-        for (uint32_t k : {0u, i, i + 1}) __builtin_memcpy(append(), poly[cur][k], size_t{ostride} * 4u);
+        for (uint32_t k : {uint32_t{0}, i, i + 1}) __builtin_memcpy(append(), poly[cur][k], size_t{ostride} * 4u);
 }
 
 // The point at t between two output vertices: linear on the screen, texture coordinates with perspective

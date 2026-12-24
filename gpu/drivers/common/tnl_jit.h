@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
+#if GPU_HAVE_RIVR_JIT
 #define TNL_RIVR_MVP 1
 #include "codegen/jit.h"
 #include "codegen/target.h"
 #include "comp/compile.h"
 #include "comp/ir.h"
+#endif
 
 namespace fb::tnl::mvp_jit {
 
@@ -17,6 +19,7 @@ using Kernel = void (*)(const float*, const void*, float*);
 // vp16 = {lo[4], hi[4], scale[4], bias[4]}.
 // Returns 4-bit mask: bit i is 1 iff vertex i is inside the frustum (win_out[i] valid).
 using ProjKernel = uint32_t (*)(const float* mvp, const void* verts, const float* vp16, float* clip_out, float* win_out);
+#ifdef TNL_RIVR_MVP
 struct Program {
     JitImage image;
     Obj object;
@@ -203,5 +206,9 @@ inline ProjKernel lookup_proj(unsigned stride) {
     }
     return nullptr;
 }
+#else
+inline Kernel lookup(unsigned) { return nullptr; }
+inline ProjKernel lookup_proj(unsigned) { return nullptr; }
+#endif
 
 } // namespace fb::tnl::mvp_jit
