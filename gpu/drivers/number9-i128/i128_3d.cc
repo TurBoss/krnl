@@ -553,11 +553,30 @@ uint32_t i128_pipe_fmt_caps(FbDev*, PipeFmt f) {
 
 } // namespace
 
+// FbDev::fixed_exact: the notes of build_context, except closest modes of common paths (docs/gpu-3d-interface.md)
+bool i128_fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"GL_CLAMP with a linear filter", "trilinear filter with blending, alpha test, fog or a raster operation", nullptr};
+    return fixed_exact_by_notes(*self, [&] {
+        Ctx3d c;
+        build_context(self, st, c);
+    }, kKept);
+}
+
+// FbDev::cpu_tex_view: levels in rows of the halved pitch; a level of one row has none
+bool i128_cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    Layout l;
+    if (!t.driver_layout || !texel_format(t.fmt) || !l.init(t.fmt, t.width, t.height, t.levels) || level >= t.levels) return false;
+    v.width = fm::max(t.width >> level, 1u), v.height = fm::max(t.height >> level, 1u);
+    v.off = t.mem.vram + l.off[level], v.pitch = fm::max(l.pitch(level), v.width * l.cpp), v.slice = l.off[level + 1] - l.off[level], v.fmt = t.fmt;
+    return v.off + v.slice <= self->vram_bytes;
+}
+
 void init_pipe(FbDev& b) {
     b.tnl_coord_min = 0.5f - kMaxVertexXY + 1.0f, b.tnl_coord_max = kMaxVertexXY - 1.0f; // the setup engine's range, x and y less 0.5
     b.pipe_caps = i128_pipe_caps, b.pipe_fmt_caps = i128_pipe_fmt_caps;
     b.pipe_tex_size = i128_pipe_tex_size, b.pipe_tex_write = i128_pipe_tex_write, b.pipe_tex_read = i128_pipe_tex_read;
     b.pipe_clear = i128_pipe_clear, b.pipe_blit = i128_pipe_blit, b.draw_tris = i128_draw_tris;
+    b.fixed_exact = i128_fixed_exact, b.cpu_tex_view = i128_cpu_tex_view;
 }
 
 } // namespace fb::i128

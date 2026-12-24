@@ -69,14 +69,14 @@ void open_card() {
     d.base.hw_flush = fb::i128_flush, d.base.hw_wait_idle = fb::i128_wait_idle;
     fb::init_2d(d.base), fb::init_pipe(d.base);
     g_rig.name = "Revolution IV", g_rig.dev = &d.base, g_rig.vram = &g_emu.vram, g_rig.units = 1;
-    g_rig.lod_clamps = g_rig.lod_bias = g_rig.mixed_clamps = g_rig.stipple4 = g_rig.persp_mip = false;
+    g_rig.lod_clamps = g_rig.stipple4 = g_rig.persp_mip = false; // the LOD bias and mixed clamps in software
     // the colour and the specular colour are 8 bit each when added (GPLGPU de3d_texel_pipe.v, the model): the sum rounds twice
     g_rig.sum_steps = true;
     // the blender in the memory controller: (Cs Fs + Cd Fd) >> 8, no rounding (GPLGPU mc_dat16.v; mesa-remeber: ONE is 255/256)
     g_rig.blend_shift8 = true;
     // modulated alpha is (At Af + 128) >> 8 of the 8-bit filtered texel and colour (GPLGPU de3d_texel_pipe.v, the model)
     g_rig.modulate_shift8 = true;
-    g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal;
+    g_rig.classics = 1u << kModulateEnv | 1u << kReplaceEnv | 1u << kDecal | 1u << kBlendEnv;
     g_rig.depth_for = [](PipeFmt c) { return P::fmt_info(c).bytes == 4 ? PipeFmt::kZ24UnormS8Uint : PipeFmt::kZ16Unorm; };
     // trilinear filtering takes the blender: not with blending, alpha test or fog
     g_rig.scene = [](P::State& st, P::Fixed& f) {
@@ -187,6 +187,7 @@ void test_notes() {
         s.tex[1][0].samp.wrap[0] = abi::PipeWrap::kClampToEdge, s.tex[1][0].samp.wrap[1] = abi::PipeWrap::kClampToBorder;
     });
     run("depth buffer of another size than the colour pixels", false, [](P::State& s, P::Fixed&) { s.zs = window(PipeFmt::kZ16Unorm, kDepthAt), s.ds.depth_test = true; });
+    printf("notes: %u states drawn in software\n", g_note_software);
 }
 
 // A list that would end in a triangle keeps FLOW PRV set: the driver ends it with a command
