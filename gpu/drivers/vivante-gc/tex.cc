@@ -103,12 +103,24 @@ bool tex_layout(const Ident& id, const P::Texture& t, TexLayout& l) {
     l = TexLayout{};
     using T = abi::PipeTexTarget;
     const uint32_t max = id.has(Feat::kTexture8k) ? 8192 : 2048;
-    if (t.samples != 1 || t.driver_zs || t.stencil || !t.levels || t.levels > te::kLevels) return false;
+    if (t.driver_zs || t.stencil || !t.levels || t.levels > te::kLevels) return false;
     if (t.target != T::k1D && t.target != T::k2D && t.target != T::k3D && t.target != T::kCube && t.target != T::k1DArray &&
         t.target != T::k2DArray && t.target != T::kRect)
         return false;
     if (!t.width || !t.height || !t.depth || t.width > max || t.height > max || t.depth > max || !tex_format(id, t.fmt, l.fmt))
         return false;
+    // Multisampled render targets: the samples of a pixel in a 2x1 or 2x2 block of the target layout, padded so that
+    // the RS resolves whole rows of 16 x 4 pixels (Mesa etnaviv_resource.c:357-358, 417-428)
+    if (t.samples > 1) {
+        if ((t.samples != 2 && t.samples != 4) || t.target != T::k2D || t.levels != 1 || t.depth != 1 || l.fmt.block) return false;
+        const Tiling k = target_tiling(id);
+        const uint32_t xs = ms_x(t.samples), ys = ms_y(t.samples), py = 4 * (multi(k) ? id.pixel_pipes : 1);
+        if (!surf_init(l.lv[0], k, l.fmt.bytes, align_up(t.width, 16) * xs, align_up(t.height, py) * ys, id.pixel_pipes, true))
+            return false;
+        l.lv[0].width = t.width * xs, l.lv[0].height = t.height * ys;
+        l.samples = t.samples, l.levels = 1, l.size = l.lv[0].size;
+        return true;
+    }
     // Supertiles where the TE reads them, for textures that fill one (Mesa etnaviv_resource.c:735-741)
     const bool super = !l.fmt.block && id.has(Feat::kSuperTiled) && id.has(Feat::kSupertiledTexture) && t.width >= 64 &&
                        t.height >= 64;

@@ -50,6 +50,7 @@ bool tex_format(const Ident& id, abi::PipeFmt f, TexFmt& out);
 // other, each a Surf of texels or of 4x4 blocks in rows (compressed formats)
 struct TexLayout {
     TexFmt fmt;
+    uint32_t samples = 1; // above 1: one image of the samples, which the TE does not read
     uint32_t halign = te::kHalignFour;
     uint32_t levels = 0;
     uint32_t layers = 1; // images of each level; 3D: slices of level 0, which minify
@@ -59,6 +60,15 @@ struct TexLayout {
     uint64_t size = 0;
     uint32_t images(uint32_t level) const { return is3d ? (layers >> level ? layers >> level : 1) : layers; }
 };
+// Native layout of render targets: supertiled where the core has it, split between two pixel pipes
+inline Tiling target_tiling(const Ident& id) {
+    const bool super_ok = id.has(Feat::kSuperTiled);
+    if (id.pixel_pipes > 1 && !id.has(Feat::kSingleBuffer)) return super_ok ? Tiling::kMultiSuperTiled : Tiling::kMultiTiled;
+    return super_ok ? Tiling::kSuperTiled : Tiling::kTiled;
+}
+// Samples of a pixel side by side and one above the other: 2x1 and 2x2 (Mesa etnaviv_translate.h translate_samples_to_xyscale)
+constexpr uint32_t ms_x(uint32_t samples) { return samples > 1 ? 2 : 1; }
+constexpr uint32_t ms_y(uint32_t samples) { return samples > 2 ? 2 : 1; }
 // The driver's layout of textures it can sample; false for those it keeps linear. The layout depends on the storage
 // only, so that views of other targets find the same images.
 bool tex_layout(const Ident& id, const gpu::pipe::Texture& t, TexLayout& l);

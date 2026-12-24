@@ -26,7 +26,7 @@ constexpr uint32_t kPaConfig = 0x0a34, kShaderAttrib = 0x0a40;
 constexpr uint32_t kLineWidth = 0x0a18, kPointSize = 0x0a1c, kWideLineWidth = 0x0a38; // two of the last
 constexpr uint32_t kPointSizeEnable = 0x04, kPointSpriteEnable = 0x10, kWideLine = 0x400000; // PA_CONFIG
 constexpr uint32_t kScissor = 0x0c00, kDepthScale = 0x0c10, kDepthBias = 0x0c14, kClipRight = 0x0c20, kClipBottom = 0x0c24;
-constexpr uint32_t kRaControl = 0x0e00;
+constexpr uint32_t kRaControl = 0x0e00, kRaMsUnk04 = 0x0e04, kRaMsPos = 0x0e10, kRaCentroid = 0x0e40, kMultiSample = 0x3818;
 constexpr uint32_t kPsEnd = 0x1000, kPsOutput = 0x1004, kPsInputCount = 0x1008, kPsTemps = 0x100c, kPsControl = 0x1010;
 constexpr uint32_t kPsStart = 0x1018, kPsRange = 0x101c, kPsUniformBase = 0x1024, kPsOutput2 = 0x102c, kPsControlExt = 0x1030;
 // Colour targets past the first, rt - 1: PIPE addresses 0x20 apart and RT_CONFIG on cores of 4 or of 8 targets
@@ -185,6 +185,8 @@ struct Plan {
     uint32_t detours = 0;
     uint32_t ident = 0; // floats the id buffer has to hold, 0: none
     bool instanced_cmd = false, native = false; // DRAW_INSTANCED (HALTI2); with all instances in one
+    uint32_t samples = 1;                       // of every target
+    bool ms_raster = false;                     // samples at their own positions, else all at the pixel centre
 };
 
 bool decline(FbDev* self, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) { return pipe_decline(*self, why, val); }
@@ -470,6 +472,7 @@ bool plan_textures(FbDev* self, const Device& d, const P::State& st, Plan& p) {
     p.ntex = 0;
     auto add = [&](uint32_t hw, const P::TexBinding& b, uint32_t fix) {
         if (p.ntex >= te::kNUnits) return decline(self, "texture unit", hw);
+        if (b.tex.samples > 1) return decline(self, "multisampled texture");
         if (b.tex.stencil) return decline(self, "stencil view");
         TexUse& u = p.tex[p.ntex];
         u = TexUse{};
@@ -612,7 +615,9 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     if (p.smooth) p.point_size += 2.0f;
     if (st.so.nbuf || st.count_prims || st.count_stats || st.count_samples || st.gfx_stores)
         return decline(self, "queries, stream output or stores");
-    if (P::target_samples(st) != 1) return decline(self, "multisampling");
+    if (P::target_samples(st) != 1 && !d.id.has(Feat::kMsaa)) return decline(self, "multisampling");
+    if (st.ms.alpha_to_coverage || st.ms.alpha_to_one || st.ms.per_sample(P::target_samples(st)))
+        return decline(self, "alpha to coverage, alpha to one or sample shading");
     if (st.views > 1) return decline(self, "viewports");
     if (st.ncolor > g_lim.rts) return decline(self, "render targets", st.ncolor);
     constexpr uint32_t kRsOff = abi::kPipeRsDiscard;
@@ -642,8 +647,11 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
             if (!detour(d, p.img[p.ncolor], t)) return decline(self, "texture level the RS cannot copy to the split layout");
         }
         if (p.ncolor && t.s.stride > 0xffffu) return decline(self, "render target stride", t.s.stride);
+        if (p.ncolor && t.samples != p.samples) return decline(self, "targets of other sample counts");
+        p.samples = t.samples;
         p.color_idx[p.ncolor++] = static_cast<uint8_t>(i);
-        p.width = t.s.width < p.width ? t.s.width : p.width, p.height = t.s.height < p.height ? t.s.height : p.height;
+        const uint32_t w = t.s.width / ms_x(t.samples), h = t.s.height / ms_y(t.samples);
+        p.width = w < p.width ? w : p.width, p.height = h < p.height ? h : p.height;
     }
     p.has_color = p.ncolor != 0;
     if (!shared_blend(self, st, p)) return false;
@@ -653,10 +661,17 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
             p.img[P::kMaxTargets] = p.zs, p.detours |= 1u << P::kMaxTargets;
             if (!detour(d, p.img[P::kMaxTargets], p.zs)) return decline(self, "texture level the RS cannot copy to the split layout");
         }
-        p.has_zs = true;
-        p.width = p.zs.s.width < p.width ? p.zs.s.width : p.width, p.height = p.zs.s.height < p.height ? p.zs.s.height : p.height;
+        if (p.ncolor && p.zs.samples != p.samples) return decline(self, "targets of other sample counts");
+        p.has_zs = true, p.samples = p.zs.samples;
+        const uint32_t w = p.zs.s.width / ms_x(p.samples), h = p.zs.s.height / ms_y(p.samples);
+        p.width = w < p.width ? w : p.width, p.height = h < p.height ? h : p.height;
     }
     if (!p.has_color && !p.has_zs) return decline(self, "no render target");
+    // GL rasterizes multisampled lines and points as rectangles and circles over the samples (GL 4.6 sections 14.4.3,
+    // 14.5.4); with multisample rasterization off every sample takes the coverage at the pixel centre (14.3.1)
+    p.ms_raster = p.samples > 1 && (st.rs.flags & abi::kPipeRsMultisample);
+    if (p.samples == 2 && d.id.has(Feat::kSmallMsaa)) return decline(self, "2x multisampling on SMALL_MSAA");
+    if (p.ms_raster && !p.tris) return decline(self, "lines and points on multisampled targets");
     CgOptions vo, fo;
     vo.clip_halfz = !(st.rs.flags & abi::kPipeRsClipHalfZ);
     for (uint32_t k = 0; k < p.ncolor; ++k) fo.swap_rb |= static_cast<uint8_t>(p.color[k].swap_rb ? 1u << p.color_idx[k] : 0u);
@@ -822,7 +837,9 @@ void emit_shaders(Cmds& c, const Device& d, const Plan& p, const gpu::Vec<uint32
     }
     c.state(r3::kVsEnd, vn), c.state(r3::kVsStart, 0), c.state(r3::kPsEnd, pn), c.state(r3::kPsStart, 0);
     c.state(r3::kVsTemps, vs.temps);
-    c.state(r3::kPsTemps, ps.temps > p.nvar + 1 ? ps.temps : p.nvar + 1);
+    // Multisampling adds a PS input and a temp (Mesa etnaviv_shader.c:309-316)
+    const uint32_t ms = p.samples > 1 ? 1 : 0, ntemps = ps.temps + ms > p.nvar + 1 + ms ? ps.temps + ms : p.nvar + 1 + ms;
+    c.state(r3::kPsTemps, ntemps);
     uint32_t in[4] = {}, out[4] = {};
     for (uint32_t i = 0; i < p.nelem; ++i) in[i / 4] |= uint32_t{p.in_reg[i]} << (8 * (i % 4));
     out[0] = p.pos_reg;
@@ -833,7 +850,7 @@ void emit_shaders(Cmds& c, const Device& d, const Plan& p, const gpu::Vec<uint32
     c.states(r3::kVsOutput, out, 4);
     c.state(r3::kVsInputCount, p.nelem | 1u << 8);
     c.state(r3::kVsOutputCount, nout);
-    c.state(r3::kPsInputCount, (p.nvar + 1) | 31u << 8);
+    c.state(r3::kPsInputCount, (p.nvar + 1 + (p.samples > 1 ? 1 : 0)) | 31u << 8);
     // Output registers of the slots, SATURATE_RTn (unorm targets) and RT_COUNT; NORMAL output modes
     uint32_t outr[2] = {}, ctl = 2;
     for (uint32_t k = 0; k < p.ncolor; ++k) {
@@ -912,6 +929,22 @@ void emit_raster(Cmds& c, const P::State& st, const Plan& p) {
     c.state(r3::kDepthScale, fbits(offset ? st.rs.offset_factor : 0.0f));
     c.state(r3::kDepthBias, fbits(offset ? st.rs.offset_units * res : 0.0f));
     c.state(r3::kRaControl, 1);
+    // Sample positions and centroid tables of Mesa etnaviv_state.c:540-566, all at the pixel centre without multisample
+    // rasterization (RA_MULTISAMPLE_UNK00E10 read as x | y << 4 in 1/16 pixel per sample: UNVERIFIED)
+    if (p.samples > 1 && !p.ms_raster) {
+        static constexpr uint32_t kCentre[12] = {0x88888888, 0x88888888, 0x88888888, 0x88888888, 0x88888888, 0x88888888,
+                                                 0x88888888, 0x88888888, 0x88888888, 0x88888888, 0x88888888, 0x88888888};
+        c.state(r3::kRaMsUnk04, 0), c.states(r3::kRaMsPos, kCentre, p.samples == 4 ? 3 : 1);
+        c.states(r3::kRaCentroid, kCentre, p.samples == 4 ? 12 : 4);
+    } else if (p.samples == 2) {
+        static constexpr uint32_t kCentroid2[4] = {0x66aa2288, 0x88558800, 0x88881100, 0x33888800};
+        c.state(r3::kRaMsUnk04, 0), c.state(r3::kRaMsPos, 0x0000aa22u), c.states(r3::kRaCentroid, kCentroid2, 4);
+    } else if (p.samples == 4) {
+        static constexpr uint32_t kPos4[3] = {0xeaa26e26, 0xe6ae622a, 0xaaa22a22};
+        static constexpr uint32_t kCentroid4[12] = {0x4a6e2688, 0x888888a2, 0x888888ea, 0x888888c6, 0x46622a88, 0x888888ae,
+                                                    0x888888e6, 0x888888ca, 0x262a2288, 0x886688a2, 0x888866aa, 0x668888a6};
+        c.state(r3::kRaMsUnk04, 0), c.states(r3::kRaMsPos, kPos4, 3), c.states(r3::kRaCentroid, kCentroid4, 12);
+    }
     // Varyings of four components each
     uint32_t num[2] = {}, use[4] = {};
     for (uint32_t i = 0; i < p.nvar; ++i) num[i / 8] |= 4u << (4 * (i % 8));
@@ -1101,6 +1134,9 @@ bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
         c->state(gl::kFlushCache, gl::kFlushColor | gl::kFlushDepth | (p.ntex ? gl::kFlushTexture : 0u));
         if (p.ntex) c->state(gl::kFlushCache, gl::kFlushTextureVs);
         c->stall(sync::kRa, sync::kPe);
+        // The sample count first: it clobbers PS_INPUT_COUNT and PS_TEMP_REGISTER_CONTROL (Mesa etnaviv_emit.c:356-359)
+        const uint32_t enables = p.samples > 1 ? st.ms.mask & ((1u << p.samples) - 1u) : 0xfu;
+        c->state(r3::kMultiSample, (p.samples == 4 ? 2u : p.samples == 2 ? 1u : 0u) | enables << 4);
         emit_shaders(*c, d, p, vu, pu);
         emit_vertex(*c, d, st, dr, p, base);
         emit_raster(*c, st, p);
@@ -1175,7 +1211,11 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.max_temps = g_lim.temps;
     c.max_point_size = fbits(kMaxPointSize);
     c.max_line_width = fbits(d.id.has(Feat::kWideLine) && !d.id.has(Feat::kWidelineTriangleEmu) ? kMaxPointSize : 1.0f);
-    c.sample_counts = 1;
+    // 2x and 4x on MSAA cores, no 2x on SMALL_MSAA ones (Mesa etnaviv_screen.c gpu_supports_msaa); 2x samples at
+    // (2, 2) and (10, 10), 4x at the standard locations (Mesa etnaviv_state.c:544, 554)
+    const bool msaa = d.id.has(Feat::kMsaa);
+    c.sample_counts = 1u | (msaa && !d.id.has(Feat::kSmallMsaa) ? 2u : 0u) | (msaa ? 4u : 0u);
+    if (c.sample_counts & 2u) c.sample_pos[0][0] = 0x22, c.sample_pos[0][1] = 0xaa;
     c.samples_bits = 0;
 }
 
@@ -1184,8 +1224,9 @@ uint32_t fmt_caps(FbDev*, abi::PipeFmt f) {
     bool swap = false;
     VFmt v;
     if (vertex_format(f, v) && (v.type != 9 || g_pipe.dev->id.has(Feat::kHalfFloat))) c |= abi::kFmtCapVertex;
-    if (color_format(f, pe, cpp, swap)) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
-    if (f == abi::PipeFmt::kZ16Unorm || f == abi::PipeFmt::kZ24UnormS8Uint) c |= abi::kFmtCapRender;
+    const uint32_t ms = g_pipe.dev->id.has(Feat::kMsaa) ? abi::kFmtCapMultisample : 0u;
+    if (color_format(f, pe, cpp, swap)) c |= abi::kFmtCapRender | abi::kFmtCapBlend | ms;
+    if (f == abi::PipeFmt::kZ16Unorm || f == abi::PipeFmt::kZ24UnormS8Uint) c |= abi::kFmtCapRender | ms;
     TexFmt t;
     if (tex_format(g_pipe.dev->id, f, t)) c |= abi::kFmtCapTexture | abi::kFmtCapFilter;
     return c;

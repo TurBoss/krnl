@@ -100,6 +100,13 @@ resolves the cleared tiles in place (an RS copy of the surface onto itself throu
 - Scratch BOs (Pipe::scratch) hold these copies for the draw only: sys BOs reused once no queued work uses them (the
   smallest that holds a copy); idle ones too small for a copy are freed for a new one, so the pool follows the largest
   copies in flight.
+- Multisampled targets (MSAA cores, Mesa etnaviv_screen.c gpu_supports_msaa: 2x and 4x, no 2x on SMALL_MSAA) are
+  textures of 2 or 4 samples in the driver's layout: a supersampled surface of 2 × 1 or 2 × 2 samples per pixel
+  (Mesa translate_samples_to_xyscale), padded to 16·x × 4·y (·pipes), tiled or supertiled like other targets, one
+  level, sampled by no draw (declined: GL samples them with texelFetch per sample). pipe_blit_region resolves one into
+  a single-sampled target of its format and size, whole, colour only: an RS copy with DOWNSAMPLE_X/Y whose window
+  counts source samples within both paddings (Mesa etnaviv_rs.c:836-864), after the destination's tile status is
+  resolved. Other blits return false.
 - color_2d: RS copies of a whole tiled BO to linear rows or to the same layout, through its tile status, and RS fills
   of whole tiled BOs. The window has to be a multiple of 16 × 4. Split sources only at their padded height.
 - Display BOs get the native layout too (FbDev::tile_scanout): the display shows linear rows only, so presenting is
@@ -188,6 +195,15 @@ same plan. A draw:
 - the GL_VARYING_COMPONENT_USE words are at 0x3828, 0x382c, 0x3838 and 0x3854 (Mesa etnaviv_emit.c:234-238);
 - two-sided colour: the varyings of the back colours follow the others (the front colour where the VS writes none),
   and the FS prologue selects by the front face;
+- multisampling: GL_MULTI_SAMPLE_CONFIG (written before the PS states, which it clobbers, Mesa etnaviv_emit.c:356-359)
+  with the sample count and the sample mask as MSAA_ENABLES; RA_MULTISAMPLE_UNK00E04, the sample positions in
+  UNK00E10 and the centroid table of Mesa etnaviv_state.c:540-566. Read as x | y << 4 in 1/16 pixel per sample,
+  UNK00E10 puts 4x at the standard locations and 2x at (2, 2) and (10, 10), which the caps report (sample_pos). Without
+  multisample rasterization (kPipeRsMultisample off) every position and centroid is the pixel centre (0x88), so
+  each sample takes the centre's coverage as GL 4.6 section 14.3.1 has it, lines and points included. The PS runs
+  once per pixel at its centre with one more input and temp (Mesa etnaviv_shader.c:309-316). Declined: lines and
+  points with multisample rasterization (GL draws them as rectangles and circles over the samples), targets of
+  different sample counts, alpha to coverage, alpha to one and sample shading;
 - PE: depth and two-sided stencil (the PE's front is CW, so GL's front state goes to the back slot with
   kPipeRsFrontCcw), blending with separate alpha always, the 8-bit constant colour, logic op (which disables blending),
   component mask, OVERWRITE when the colour is written whole, the targets' tile status while they hold cleared tiles,
@@ -204,7 +220,7 @@ same plan. A draw:
   needs while writing others, are declined. Clear quads use an FS writing outputs 0 to n - 1.
 
 Declined with a reason (no software path): BLT engine and instruction cache cores, other stages, quads and
-polygons, polygon modes, queries, stream output and stores, multisampling, several viewports,
+polygons, polygon modes, queries, stream output and stores, multisampling on cores without MSAA, several viewports,
 rasterizer discard, polygon offset clamp, clip distances, depth bounds,
 dual source blending, separate stencil targets, FragCoord from the bottom, 32-bit indices without the feature, primitive
 restart before HALTI0, linear or foreign targets, shaders the compiler declines, and memory the GPU cannot reach.
@@ -335,6 +351,16 @@ Render target scenes draw triangles into 2 to 8 targets (up to 4 before HALTI2; 
 random formats with holes, a shared blend state and mask, an optional depth buffer, full and scissored clears (the
 quad of one FS per count); some give one target another blend state or mask, blend with a constant colour over R/B
 and B/R ordered targets, or leave an output out, which the driver has to decline. Every target is compared.
+Multisample scenes (MSAA cores) draw triangles, on some cores with a 2x or 4x depth texture, a sample mask, blending
+or a scissor, into a 2x or 4x colour texture, resolve it with pipe_blit_region and compare with the reference's
+per-sample surface resolved by sw_pipe_blit_region. The colour is a linear function of the position, under half a
+step per pixel, because the reference shades each sample at its position and the PS runs once at the centre. 4x and
+scenes without multisample rasterization (lines and points too) match exactly; 2x scenes differ on edges, as the
+reference has the standard positions (up to 177 of 8192 pixels in 300 scenes, allowed: 1/24). Targets are up to
+the viewport's size, some smaller, and some resolve destinations hold cleared tiles. Also checked: the caps (the 2x
+positions against UNK00E10 as drawn), 2x declined on SMALL_MSAA, declined lines and points, sampled multisampled
+textures, targets of other sample counts, partial resolves and CPU writes. GC880 and HALTI2 with SMALL_MSAA are
+model configurations for one-piece tiled targets and the 2x decline.
 Cores: GC2000, GC880, GC3000 (HALTI1, 16 streams), GC600 and a HALTI2 configuration of the model (integers,
 the 0x14600 streams; no claim about a part).
 
@@ -369,6 +395,11 @@ PA and PE states) keep their old value. A draw goes through:
 - PS outputs of PS_CONTROL RT_COUNT + 1 targets (at most the core's 4 or 8) from PS_OUTPUT_REG / PS_OUTPUT_REG2 with
   their SATURATE_RTn bits; PS_CONTROL_EXT output modes other than NORMAL are errors. Targets past the first are
   addressed by PE_RT_ADDR_4/8 and laid out by PE_RT_CONFIG_4/8 and share the first one's mask, blending and logic op.
+- Multisampling: GL_MULTI_SAMPLE_CONFIG MSAA_SAMPLES 2x or 4x; coverage and depth of each sample at its UNK00E10
+  position, those of MSAA_ENABLES only; the PS once per pixel with any covered sample, with one more input; the PE
+  writes sample s at column s % 2, row s / 2 of the pixel's block in the supersampled target. A new sample count
+  clobbers PS_INPUT_COUNT and PS_TEMP_REGISTER_CONTROL until they are written again. RS DOWNSAMPLE_X/Y average 2 × 1
+  or 2 × 2 source pixels of the 16-bit and 32-bit RS colour formats per component, rounded to nearest.
 - PE: D16 or D24S8 (stencil in bits 7:0), depth = z × PE_DEPTH_NORMALIZE rounded (z interpolated in double, so
   the vertex rotation does not change it), stencil one- or two-sided (back
   states for CCW triangles), blending with separate alpha and the constant colour, logic op, component mask, colour
@@ -397,6 +428,12 @@ the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer f
   and RS copies between split and one-piece layouts in both directions (sampled targets, levels drawn in a split copy),
   between tiled and supertiled layouts too.
 - SUPER_TILED_NEW on CACHE128B256BPERLINE cores (GC7000) is not handled.
+- Multisampling: UNK00E10 as sample positions (x | y << 4 per sample byte) and all-centre positions (0x88) with
+  multisample rasterization off; which pixel of the 2 × 1 or 2 × 2 block holds which sample; one PS run per pixel at
+  its centre; the extra PS input's content; how the RS downsample rounds. Cores with MSAA_FRAGMENT_OPERATION (only in
+  Mesa's feature database, not in the feature words the driver reads) take the sample mask in PS_MSAA_CONFIG instead
+  of MSAA_ENABLES (Mesa etnaviv_emit.c:360-364, 486-500): there the mask is not applied.
+  The reserved PS temp: the model takes one of PS_TEMP_REGISTER_CONTROL from the shader, as Mesa adds one.
 - TS status values: only "cleared" (01 / 0001) is used.
 - The RS resolving a surface onto itself through its tile status (Mesa does this for TS flushes).
 - RS clear byte lanes: bit (address & 15) of RS_CLEAR_CONTROL's mask enables that byte (Mesa clears D24S8 depth with 0xeeee).

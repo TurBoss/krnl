@@ -216,6 +216,38 @@ bool clear(FbDev* self, P::State& st, const P::Clear& c) {
     return true;
 }
 
+// Resolves of a whole multisampled colour target into a single-sampled one of its format: an RS copy that averages
+// the samples of each pixel, the window in source samples within both paddings (Mesa etnaviv_rs.c:836-864)
+bool blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
+    Device& d = *g_pipe.dev;
+    if (d.id.has(Feat::kBltEngine) || src.samples < 2 || dst.samples != 1 || b.mask != abi::kPipeBlitColor) return false;
+    const int32_t w = static_cast<int32_t>(src.width), h = static_cast<int32_t>(src.height);
+    if (src.fmt != dst.fmt || dst.width != src.width || dst.height != src.height || b.clip.x || b.clip.y ||
+        b.clip.w < src.width || b.clip.h < src.height)
+        return false;
+    auto whole = [&](const int32_t* r) { return !r[0] && !r[1] && r[2] == w && r[3] == h; };
+    if (!whole(b.src) || !whole(b.dst)) return false;
+    display_sync(self);
+    Target st, dt;
+    if (!target_of(src, false, st) || !target_of(dst, false, dt) || st.samples != src.samples) return false;
+    const uint32_t xs = ms_x(st.samples), ys = ms_y(st.samples);
+    const uint32_t ww = align_up(src.width, rs::kWidthAlign) * xs;
+    uint32_t wh = align_up(src.height, rs::kHeightAlign) * ys;
+    const uint32_t pipe_h = align_up(wh, rs::kHeightAlign * ys * d.id.pixel_pipes);
+    if (!d.id.has(Feat::kSingleBuffer) && pipe_h <= st.s.padded_h && pipe_h / ys <= dt.s.padded_h) wh = pipe_h;
+    if (ww > st.s.padded_w || wh > st.s.padded_h || ww / xs > dt.s.padded_w || wh / ys > dt.s.padded_h) return false;
+    if (!reachable(st.off, st.bytes) || !reachable(dt.off, dt.bytes)) return false;
+    // The destination's tile status gets every pixel first: its cleared tiles would hide what the RS writes
+    if (!ts_flush(dt)) return false;
+    Cmds* c = cmds(kRsWords);
+    if (!c) return false;
+    batch_uses(st.off, st.bytes), batch_uses(dt.off, dt.bytes);
+    RsOp o;
+    o.src = rs_image(st), o.dst = rs_image(dt), o.src.fmt = o.dst.fmt = dt.pe_fmt;
+    o.width = ww, o.height = wh, o.down_x = xs > 1, o.down_y = ys > 1;
+    return rs_emit(*c, d.id, o);
+}
+
 uint64_t zs_size(FbDev*, abi::PipeFmt fmt, uint32_t width, uint32_t height, uint32_t) {
     Target t;
     const Device& d = *g_pipe.dev;
@@ -267,7 +299,8 @@ uint64_t tex_align(FbDev*, const P::Texture&) { return kPage; }
 bool layout_rows(const P::Texture& tex, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                  uint8_t* rows, bool write) {
     TexLayout l;
-    if (!tex_layout(g_pipe.dev->id, tex, l) || level >= l.levels || layer >= l.images(level) || !w || !h) return false;
+    if (!tex_layout(g_pipe.dev->id, tex, l) || l.samples > 1 || level >= l.levels || layer >= l.images(level) || !w || !h)
+        return false;
     const Surf& s = l.lv[level];
     const uint32_t lw = l.fmt.block ? s.width * 4 : s.width, lh = l.fmt.block ? s.height * 4 : s.height;
     if (x > lw || w > lw - x || y > lh || h > lh - y || tex.mem.size < l.size) return false;
@@ -395,11 +428,7 @@ bool color_2d(FbDev* self, const ColorOp& op) {
 
 } // namespace
 
-Tiling target_tiling(const Device& d) {
-    const bool super_ok = d.id.has(Feat::kSuperTiled);
-    if (d.id.pixel_pipes > 1 && !d.id.has(Feat::kSingleBuffer)) return super_ok ? Tiling::kMultiSuperTiled : Tiling::kMultiTiled;
-    return super_ok ? Tiling::kSuperTiled : Tiling::kTiled;
-}
+Tiling target_tiling(const Device& d) { return target_tiling(d.id); }
 
 bool color_format(abi::PipeFmt f, uint32_t& pe, uint32_t& cpp, bool& swap_rb) {
     using F = abi::PipeFmt;
@@ -447,10 +476,10 @@ bool target_place(Target& t, uint64_t off, uint64_t size) {
 // An image of a level of a texture in the driver's layout: tiled or supertiled, no tile status; where the PE writes
 // the split layout, draws go to a split copy (draw.cc)
 bool level_target(const Device& d, const P::Surface& s, bool depth, Target& t) {
-    if (s.samples != 1 || s.layers != 1) return false;
+    if (s.layers != 1) return false;
     P::Texture tex;
     tex.fmt = s.fmt, tex.target = s.target, tex.width = s.tex_width, tex.height = s.tex_height, tex.depth = s.depth;
-    tex.levels = s.levels, tex.use = s.use, tex.driver_layout = true;
+    tex.levels = s.levels, tex.samples = s.samples, tex.use = s.use, tex.driver_layout = true;
     TexLayout l;
     if (!tex_layout(d.id, tex, l) || l.fmt.block || s.level >= l.levels || s.layer >= l.images(s.level) || s.mem.size < l.size)
         return false;
@@ -463,11 +492,12 @@ bool level_target(const Device& d, const P::Surface& s, bool depth, Target& t) {
         return false;
     }
     const uint32_t max = d.id.has(Feat::kRenderTarget8k) ? 8192 : 2048;
-    t.s = l.lv[s.level], t.fmt = s.fmt, t.depth = depth, t.meta = false;
+    t.s = l.lv[s.level], t.fmt = s.fmt, t.depth = depth, t.meta = false, t.samples = l.samples;
     if (t.s.cpp != cpp || t.s.width > max || t.s.height > max) return false;
     const uint64_t off = s.mem.vram + l.off[s.level] + t.s.size * s.layer;
     if (off % 64 || !reachable(off, t.s.size) || !cpu_of(off, t.s.size)) return false;
-    t.off = off, t.bytes = t.s.size, t.gpu = t.gpu1 = gpu_addr(off);
+    t.off = off, t.bytes = t.s.size, t.gpu = gpu_addr(off);
+    t.gpu1 = multi(t.s.tiling) ? t.gpu + static_cast<uint32_t>(t.s.pipe_off) : t.gpu;
     return true;
 }
 
@@ -638,7 +668,7 @@ bool attach_pipe(FbDev& fb, Device& d) {
     fb.hw_fence = fence, fb.hw_fence_passed = fence_passed;
     fb.hw_wait_idle = wait_idle_hook, fb.hw_flush = hw_flush, fb.hw_work = work;
     fb.pipe_write = pipe_write, fb.pipe_copy = pipe_copy;
-    fb.pipe_clear = clear;
+    fb.pipe_clear = clear, fb.pipe_blit_region = blit_region;
     fb.pipe_zs_size = zs_size, fb.pipe_zs_align = zs_align;
     fb.pipe_tex_size = tex_size, fb.pipe_tex_align = tex_align;
     fb.pipe_tex_write = tex_write, fb.pipe_tex_read = tex_read;

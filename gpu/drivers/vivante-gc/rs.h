@@ -31,6 +31,7 @@ struct RsOp {
     uint64_t fill = 0;              // clear: the pixel value, replicated to 32 bits for 16-bit pixels
     uint32_t clear_bits = 0xffff;   // clear: byte lanes written
     const RsTs* ts = nullptr;       // copy: source tile status
+    bool down_x = false, down_y = false; // copy: averages 2x1 or 2x2 source pixels; the window counts source pixels
 };
 
 // Raw RS format of a pixel size (Mesa etnaviv_rs.c etna_compatible_rs_format); ~0u: none
@@ -60,9 +61,11 @@ inline bool rs_emit(Cmds& c, const Ident& id, const RsOp& o) {
     }
     const RsImage& s = o.clear ? o.dst : o.src;
     uint32_t cfg = rs::config(s.fmt, o.dst.fmt) | (tiled(s.tiling) ? rs::kSourceTiled : 0u) |
-                   (tiled(o.dst.tiling) ? rs::kDestTiled : 0u);
+                   (tiled(o.dst.tiling) ? rs::kDestTiled : 0u) | (o.down_x ? rs::kDownsampleX : 0u) |
+                   (o.down_y ? rs::kDownsampleY : 0u);
     const uint32_t pipes = id.pixel_pipes;
-    const bool dual = pipes > 1 && !id.has(Feat::kSingleBuffer) && !(o.height & 7u);
+    // Both pipes take half of the window from 8 rows, from 16 when the rows are averaged (Mesa etnaviv_rs.c:148-154)
+    const bool dual = pipes > 1 && !id.has(Feat::kSingleBuffer) && !(o.height & (o.down_y ? 15u : 7u));
     c.state(rs::kConfig, cfg);
     c.state(rs::kSourceStride, rs_stride(s));
     c.state(rs::kDestStride, rs_stride(o.dst));

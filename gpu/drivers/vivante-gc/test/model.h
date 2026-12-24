@@ -269,14 +269,16 @@ struct Gpu {
         const uint32_t w = win & 0xffffu, h = win >> 16;
         const uint32_t sfmt = cfg & 0x1fu, dfmt = cfg >> 8 & 0x1fu;
         if (w % 16 || h % 4 || !w || !h) error("RS window " + std::to_string(w) + "x" + std::to_string(h));
-        if (cfg & 0x60u) error("RS downsampling is not modelled");
         const bool pipes = pixel_pipes > 1 || new_baseaddr;
         const uint32_t clear = st(0x163c) >> 16 & 3u;
+        // DOWNSAMPLE_X / _Y: each destination pixel the average of 2x1 or 2x2 source pixels (rounding UNVERIFIED)
+        const uint32_t dx = cfg & 0x20u ? 2 : 1, dy = cfg & 0x40u ? 2 : 1;
+        if (dx * dy > 1 && (clear || sfmt != dfmt || w % (16 * dx) || h % (4 * dy))) error("RS downsampling of this copy");
         Layout s = rs_layout(true, pipes ? st(0x16c0) : st(0x1608), st(0x16c4));
         Layout d = rs_layout(false, pipes ? st(0x16e0) : st(0x1610), st(0x16e4));
         s.cpp = rs_cpp(sfmt), d.cpp = rs_cpp(dfmt);
         if (!clear && s.cpp != d.cpp) error("RS formats of other sizes");
-        if (w > d.stride / d.cpp || (!clear && w > s.stride / s.cpp)) error("RS window wider than a row");
+        if (w / dx > d.stride / d.cpp || (!clear && w > s.stride / s.cpp)) error("RS window wider than a row");
         const bool ts_on = !clear && (st(0x1654) & 2u);
         // Byte lanes of a clear: bit (address & 15) of the mask (UNVERIFIED; Mesa clears D24S8 depth with 0xeeee)
         const uint32_t lanes = st(0x163c) & 0xffffu;
@@ -285,6 +287,21 @@ struct Gpu {
         for (uint32_t p = 0; p < npipes; ++p) {
             const uint32_t off = pipes ? st(0x1700 + 4 * p) : 0, ox = off & 0xffffu, oy = off >> 16;
             if (p && !off) continue; // one window for both pipes
+            if (dx * dy > 1) {
+                for (uint32_t y = 0; y < h / dy; ++y)
+                    for (uint32_t x = 0; x < w / dx; ++x) {
+                        uint8_t pix[4][8] = {};
+                        for (uint32_t k = 0; k < dx * dy; ++k) {
+                            const uint32_t px = (x + ox / dx) * dx + k % dx, py = (y + oy / dy) * dy + k / dx;
+                            vrd(s.addr(px, py), pix[k], s.cpp);
+                            if (ts_on) ts_read(s.addr(px, py), pix[k], s.cpp);
+                        }
+                        uint8_t out[8] = {};
+                        rs_average(sfmt, pix, dx * dy, out);
+                        vwr(d.addr(x + ox / dx, y + oy / dy), out, d.cpp);
+                    }
+                continue;
+            }
             for (uint32_t y = 0; y < h; ++y)
                 for (uint32_t x = 0; x < w; ++x) {
                     const uint32_t px = x + ox, py = y + oy;
@@ -301,6 +318,24 @@ struct Gpu {
                         if (!clear || (lanes >> ((at + b) & 15u) & 1u)) vwr(at + b, pix + b, 1);
                 }
         }
+    }
+    // Components of the RS colour formats (state_3d.xml RS_FORMAT), averaged with rounding to nearest
+    void rs_average(uint32_t fmt, const uint8_t (*pix)[8], uint32_t n, uint8_t* out) {
+        static const uint8_t k16[5][4] = {{4, 4, 4, 4}, {4, 4, 4, 4}, {5, 5, 5, 1}, {5, 5, 5, 1}, {5, 6, 5, 0}};
+        const bool wide = fmt == 0x05 || fmt == 0x06;
+        if (!wide && fmt > 0x04) return error("RS downsampling of format " + std::to_string(fmt));
+        const uint8_t* bits = wide ? nullptr : k16[fmt];
+        uint32_t res = 0;
+        for (uint32_t c = 0, sh = 0; c < 4; sh += wide ? 8 : bits[c], ++c) {
+            const uint32_t nb = wide ? 8 : bits[c], mx = (1u << nb) - 1u;
+            uint32_t sum = 0;
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t v = wide ? pix[i][0] | pix[i][1] << 8 | pix[i][2] << 16 | uint32_t{pix[i][3]} << 24 : pix[i][0] | pix[i][1] << 8;
+                sum += v >> sh & mx;
+            }
+            res |= ((sum + n / 2) / n & mx) << sh;
+        }
+        for (uint32_t b = 0; b < (wide ? 4u : 2u); ++b) out[b] = static_cast<uint8_t>(res >> (8 * b));
     }
     bool new_baseaddr = false;
     // Tile status of 64-byte tiles: the cleared state reads the clear value, any other state the memory (UNVERIFIED
@@ -327,7 +362,11 @@ struct Gpu {
         float x_c = 0, y_c = 0, z = 0;
         double zd = 0; // depth for the PE; summed in double, so it does not depend on the vertex rotation
         double bary[3] = {};
+        uint32_t smask = 0;  // multisampling: the covered samples
+        double szd[4] = {};  // and their depth
     };
+    uint32_t ms_samples = 1; // of the primitive being drawn
+    uint32_t ps_clobbered = 0; // PS_INPUT_COUNT and PS_TEMP_REGISTER_CONTROL to write again
     void masked_load(uint32_t reg, uint32_t v);
     bool fetch(uint32_t vertex, float in[16][4]);
     void shader_code(bool ps, std::vector<uint32_t>& code, std::vector<uint32_t>& uni, uint32_t& temps);

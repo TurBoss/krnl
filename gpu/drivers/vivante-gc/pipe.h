@@ -41,6 +41,7 @@ struct Target {
     bool swap_rb = false;         // R/B ordered colour: the shader swaps, the PE stores A8R8G8B8
     bool depth = false, d24 = false;
     bool meta = true;             // TsMeta behind the pixels: target BOs, not levels of textures
+    uint32_t samples = 1;         // above 1: s holds the samples in blocks of ms_x x ms_y (tex.h)
 };
 
 struct Pipe {

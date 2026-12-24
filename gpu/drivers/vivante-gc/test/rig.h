@@ -111,6 +111,7 @@ struct Chip {
     bool npot = true, dxt = false, tex_halign = false, super_tex = false;
     bool wide_line = false, line_loop = false, wideline_emu = false;
     bool seamless = false;
+    bool msaa = false, small_msaa = false;
 };
 
 constexpr uint64_t kDisplayBytes = 1u << 20;
@@ -130,6 +131,8 @@ struct Rig {
         d.id.feat[0] = (c.fast_clear ? 1u : 0u) | 4u;
         d.id.feat[1] = 1u << 10 | (c.super ? 1u << 12 : 0u);
         if (c.single) d.id.feat[5] |= 1u << 6;
+        if (c.msaa) d.id.feat[0] |= 1u << 7;
+        if (c.small_msaa) d.id.feat[5] |= 1u << 18;
         // Shader cores: SIGN_FLOOR_CEIL, SQRT_TRIG, half floats, 32-bit indices, non-power-of-two, the HALTI levels
         d.id.feat[0] |= 1u << 31, d.id.feat[1] |= 1u << 16 | 1u << 20, d.id.feat[2] |= 1u << 11;
         // Textures: NON_POWER_OF_TWO, DXT_TEXTURE_COMPRESSION, TEXTURE_HALIGN, SUPERTILED_TEXTURE

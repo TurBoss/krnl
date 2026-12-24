@@ -75,7 +75,7 @@ void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0,
 struct Stats {
     uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0, smooth = 0, lower_left = 0, zout = 0, zclamp = 0, stipple = 0, instanced = 0, inst_far = 0, vid_far = 0, inst_id = 0, mrt_drawn = 0, mrt_targets = 0;
     uint32_t tex_kinds[8] = {};
-    uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_mirror = 0, level_targets = 0, focused = 0, split_levels = 0, split_sampled = 0;
+    uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_mirror = 0, level_targets = 0, focused = 0, split_levels = 0, split_sampled = 0, msaa[2] = {};
 };
 
 // Textured scenes: both filter in float, the 8-bit rounding of a result differs by 1 at most. Coordinates are
@@ -1383,23 +1383,232 @@ void vid_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     r.errors(chip.name);
 }
 
+// Multisampled targets on MSAA cores: a 2x or 4x colour texture, some with a multisampled depth texture, cleared,
+// triangles drawn, resolved by pipe_blit_region into a colour BO. 4x samples lie at the reference's standard
+// locations; 2x ones at (2, 2) and (10, 10) / 16 against the standard (12, 12) and (4, 4): edge pixels differ there
+// (up to 177 of 8192 in 300 scenes)
+void msaa_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
+    Rig r(chip);
+    check(attach_draw(r.fb, r.d), "attach draw");
+    auto rnd = [&](uint32_t n) { return static_cast<uint32_t>(rng() % n); };
+    auto unit = [&]() { return static_cast<float>(rng() % 1024) / 1023.0f; };
+    abi::PipeCaps caps{};
+    r.fb.pipe_caps(&r.fb, caps);
+    check(caps.sample_counts == (!chip.msaa ? 1u : chip.small_msaa ? 5u : 7u), "sample counts of the core", caps.sample_counts);
+    check(chip.msaa == ((r.fb.pipe_fmt_caps(&r.fb, F::kB8G8R8A8Unorm) & abi::kFmtCapMultisample) != 0), "multisample format caps");
+    if (!chip.msaa) return r.errors(chip.name);
+    ++stats.scenes;
+    const uint32_t n = rnd(2) ? 4 : 2;
+    const F cfmt = rnd(3) ? F::kB8G8R8A8Unorm : F::kB5G6R5Unorm, zfmt = rnd(2) ? F::kNone : rnd(2) ? F::kZ16Unorm : F::kZ24UnormS8Uint;
+    const uint32_t ccpp = cpp_of(cfmt);
+    // Targets up to the viewport's size, so that the draw reaches past the smaller ones
+    const uint32_t tw = rnd(2) ? kW : kW - 4 * (1 + rnd(8)), th = rnd(2) ? kH : kH - 2 * (1 + rnd(8));
+    std::vector<uint8_t> ref(kDisplayBytes, 0);
+    constexpr uint64_t kRefMs = 0x20000, kRefOut = 0x40000, kRefMsZ = 0x60000;
+    P::Texture ctex;
+    auto ms_target = [&](F fmt, P::Surface& s, P::Surface& rsurf, uint64_t at) {
+        P::Texture t;
+        t.fmt = fmt, t.target = abi::PipeTexTarget::k2D, t.width = tw, t.height = th, t.samples = n, t.driver_layout = true;
+        t.use = abi::kTexUseTarget | abi::kTexUseSampled;
+        const uint64_t bytes = r.fb.pipe_tex_size(&r.fb, t);
+        check(bytes != 0, "multisampled texture in the driver's layout", n);
+        uint8_t* cpu = nullptr;
+        t.mem = {r.take(bytes, cpu), bytes};
+        s = {};
+        s.mem = t.mem, s.fmt = fmt, s.width = tw, s.height = th, s.tex_width = tw, s.tex_height = th, s.samples = n;
+        s.use = t.use;
+        rsurf = {};
+        rsurf.mem = {at, uint64_t{tw} * th * cpp_of(fmt) * n}, rsurf.fmt = fmt, rsurf.width = tw, rsurf.height = th;
+        rsurf.pitch = tw * cpp_of(fmt), rsurf.samples = n, rsurf.sample_stride = uint64_t{tw} * th * cpp_of(fmt);
+        return t;
+    };
+    P::State st, rs;
+    ctex = ms_target(cfmt, st.color[0], rs.color[0], kRefMs);
+    st.ncolor = rs.ncolor = 1;
+    // No CPU access to the samples
+    std::vector<uint8_t> rows(size_t{tw} * 4);
+    check(!r.fb.pipe_tex_write(&r.fb, ctex, 0, 0, 0, 0, tw, 1, rows.data()), "multisampled texture not written by the CPU");
+    if (zfmt != F::kNone) {
+        ms_target(zfmt, st.zs, rs.zs, kRefMsZ);
+        st.ds.depth_test = st.ds.depth_write = true, st.ds.depth_func = rnd(2) ? abi::PipeCompare::kLess : abi::PipeCompare::kGreaterEqual;
+    }
+    st.vp = {0, 0, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
+    if (rnd(4) == 0) {
+        st.scissor_en = true;
+        st.scissor.x = rnd(kW / 2), st.scissor.y = rnd(kH / 2), st.scissor.w = 1 + rnd(kW), st.scissor.h = 1 + rnd(kH);
+    }
+    if (rnd(4) == 0) st.ms.mask = rnd(1u << n);
+    // Some without multisample rasterization: every sample covered as the pixel centre, lines and points too
+    const bool ms_raster = rnd(4) != 0;
+    if (ms_raster) st.rs.flags |= abi::kPipeRsMultisample;
+    if (rnd(3) == 0) {
+        P::Blend& b = st.blend[0];
+        b.enable = true, b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha, b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+    }
+    Shaders sh;
+    S::Module &vs = sh.vs, &fs = sh.fs;
+    vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment;
+    const uint32_t a0 = vs.input(S::Sem::kGeneric, 0), a1 = vs.input(S::Sem::kGeneric, 1);
+    vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kPosition)), S::isrc(a0));
+    vs.emit(S::Op::kMov, S::odst(vs.output(S::Sem::kGeneric, 0)), S::isrc(a1));
+    fs.emit(S::Op::kMov, S::odst(fs.output(S::Sem::kColor, 0)), S::isrc(fs.input(S::Sem::kGeneric, 0)));
+    sh.dvs = r.fb.pipe_shader_create(&r.fb, vs), sh.dfs = r.fb.pipe_shader_create(&r.fb, fs);
+    check(sh.dvs && sh.dfs, "shaders compile");
+    st.vs = sh.dvs, st.fs = sh.dfs, st.vs_ir = &vs, st.fs_ir = &fs;
+    // The colour a linear function of the position, under half a step per pixel: the samples, which the reference
+    // shades at their positions, and the pixel centre, where the PS runs once, differ by less than a step
+    const uint32_t nv = 3 * (1 + rnd(4));
+    std::vector<Vtx> v(nv);
+    float c0[4], cx[4], cy[4];
+    for (uint32_t k = 0; k < 4; ++k) c0[k] = unit() * 0.5f + 0.25f, cx[k] = (unit() - 0.5f) * 0.4f, cy[k] = (unit() - 0.5f) * 0.4f;
+    for (Vtx& x : v) {
+        const float wx = static_cast<float>(rnd(kW * 16 + 1)) / 16.0f, wy = static_cast<float>(rnd(kH * 16 + 1)) / 16.0f;
+        x.pos[0] = wx / kW * 2.0f - 1.0f, x.pos[1] = wy / kH * 2.0f - 1.0f, x.pos[2] = unit() * 1.8f - 0.9f, x.pos[3] = 1.0f;
+        for (uint32_t k = 0; k < 4; ++k) x.col[k] = c0[k] + cx[k] * wx / kW + cy[k] * wy / kH;
+    }
+    std::memcpy(r.display.data() + kVb, v.data(), v.size() * sizeof(Vtx));
+    std::memcpy(ref.data() + kVb, v.data(), v.size() * sizeof(Vtx));
+    st.vb[0].mem = {kVb, v.size() * sizeof(Vtx)}, st.vb[0].stride = sizeof(Vtx);
+    st.attrib[0] = {0, 0, F::kR32G32B32A32Float, 0}, st.attrib[1] = {1, 0, F::kR32G32B32A32Float, 16}, st.nattrib = 2;
+    const P::State base = rs;
+    rs = st;
+    rs.vs = rs.fs = nullptr, rs.color[0] = base.color[0], rs.zs = base.zs, rs.rs.subpixel_bits = 4;
+    P::Draw dr;
+    dr.prim = abi::PipePrim::kTriangles, dr.count = nv;
+    auto declined = [&](const P::State& s, const P::Draw& d, const char* why) {
+        r.fb.pipe_reason = nullptr;
+        return !r.fb.pipe_draw_supported(&r.fb, s, d) && r.fb.pipe_reason && std::strstr(r.fb.pipe_reason, why);
+    };
+    // 2x on SMALL_MSAA, sampled multisampled textures and targets of other sample counts are declined
+    if (n == 2 && chip.small_msaa) {
+        check(declined(st, dr, "SMALL_MSAA"), "2x on SMALL_MSAA declined");
+        ++stats.declined;
+        r.fb.pipe_shader_destroy(&r.fb, sh.dvs), r.fb.pipe_shader_destroy(&r.fb, sh.dfs);
+        return r.errors(chip.name);
+    }
+    {
+        S::Module fs2;
+        fs2.stage = S::Stage::kFragment;
+        const uint32_t in = fs2.input(S::Sem::kGeneric, 0);
+        fs2.sampler(0, S::TexTarget::k2D, S::TexRet::kFloat);
+        S::Inst& i = fs2.emit(S::Op::kTex, S::odst(fs2.output(S::Sem::kColor, 0)), S::isrc(in), S::isrc(in, S::swz(0, 0, 0, 0)));
+        i.unit = 0, i.target = S::TexTarget::k2D;
+        P::Shader* dfs2 = r.fb.pipe_shader_create(&r.fb, fs2);
+        check(dfs2 != nullptr, "texturing shader compiles");
+        P::State s2 = st;
+        s2.fs = dfs2, s2.fs_ir = &fs2, s2.tex[P::kStageFs][0] = {ctex, P::Sampler{}};
+        if (dfs2) check(declined(s2, dr, "multisampled texture"), "sampled multisampled texture declined");
+        if (dfs2) r.fb.pipe_shader_destroy(&r.fb, dfs2);
+    }
+    if (chip.halti >= 0) {
+        fb::ColorSurf one;
+        one.fmt = cfmt, one.width = tw, one.height = th, one.use = abi::kTexUseTarget;
+        check(r.fb.color_layout(&r.fb, one), "colour layout");
+        uint8_t* cpu = nullptr;
+        one.vram_off = r.take(one.bytes, cpu);
+        P::State s2 = st;
+        P::Surface& o = s2.color[1];
+        o.mem = {one.vram_off, one.bytes}, o.fmt = cfmt, o.width = tw, o.height = th, o.tiling = one.tiling, o.pitch = one.pitch;
+        s2.ncolor = 2, s2.blend[1] = st.blend[0];
+        check(declined(s2, dr, "other sample counts"), "targets of other sample counts declined");
+    }
+    P::Clear cl;
+    cl.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks;
+    for (float& x : cl.color) x = static_cast<float>(rnd(256)) / 255.0f;
+    cl.depth = unit();
+    P::State cst = st, crs = rs;
+    cst.scissor_en = crs.scissor_en = false;
+    check(r.fb.pipe_clear(&r.fb, cst, cl), "driver clear of multisampled targets");
+    check(gpu::sw::sw_pipe_clear(ref.data(), ref.size(), crs, cl), "reference clear");
+    // Lines and points are declined with multisample rasterization, else drawn as on one sample
+    P::Draw dl = dr;
+    dl.prim = rnd(2) ? abi::PipePrim::kLines : abi::PipePrim::kPoints, dl.count = 2;
+    r.fb.pipe_reason = nullptr;
+    check(r.fb.pipe_draw_supported(&r.fb, st, dl) != ms_raster, "multisampled lines and points declined", ms_raster);
+    if (!ms_raster && rnd(2)) dr.prim = rnd(2) ? abi::PipePrim::kLines : abi::PipePrim::kPoints, dr.count = nv - nv % 2;
+    r.fb.pipe_reason = nullptr;
+    check(r.fb.pipe_draw(&r.fb, st, dr), "multisampled draw", r.fb.pipe_reason ? 1u : 0u);
+    if (r.fb.pipe_reason) std::printf("  %s: %s\n", chip.name, r.fb.pipe_reason);
+    check(gpu::sw::sw_pipe_draw(ref.data(), ref.size(), rs, dr), "reference draw");
+    r.fb.hw_wait_idle(&r.fb);
+    // The caps report the 2x positions the draw programmed
+    if (n == 2 && ms_raster)
+        check((r.g.st(0x0e10) & 0xffffu) == (uint32_t{caps.sample_pos[0][0]} | uint32_t{caps.sample_pos[0][1]} << 8), "2x positions as the caps report them",
+              r.g.st(0x0e10));
+    // The resolve into a colour BO
+    fb::ColorSurf cs;
+    cs.fmt = cfmt, cs.width = tw, cs.height = th, cs.use = abi::kTexUseTarget;
+    check(r.fb.color_layout(&r.fb, cs), "colour layout");
+    cs.vram_off = kColor;
+    P::Surface out;
+    out.mem = {kColor, cs.bytes}, out.fmt = cfmt, out.width = tw, out.height = th, out.tiling = cs.tiling, out.pitch = cs.pitch;
+    P::Surface rout;
+    rout.mem = {kRefOut, uint64_t{tw} * th * ccpp}, rout.fmt = cfmt, rout.width = tw, rout.height = th, rout.pitch = tw * ccpp;
+    P::Blit b;
+    b.src[2] = b.dst[2] = static_cast<int32_t>(tw), b.src[3] = b.dst[3] = static_cast<int32_t>(th), b.clip = {0, 0, tw, th};
+    // Some destinations hold cleared tiles, which the resolve has to replace
+    if (rnd(2)) {
+        P::State ost;
+        ost.color[0] = out, ost.ncolor = 1;
+        P::Clear oc;
+        oc.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+        oc.color[0] = oc.color[3] = 1.0f;
+        check(r.fb.pipe_clear(&r.fb, ost, oc), "clear of the resolve destination");
+    }
+    const uint64_t rs_before = r.g.rs_runs;
+    check(r.fb.pipe_blit_region(&r.fb, out, st.color[0], b), "resolve by the RS");
+    check(gpu::sw::sw_pipe_blit_region(ref.data(), ref.size(), rout, rs.color[0], b), "reference resolve");
+    r.fb.hw_wait_idle(&r.fb);
+    check(r.g.rs_runs > rs_before, "the RS resolved");
+    // Partial resolves are not done here
+    P::Blit part = b;
+    const uint32_t how = rnd(3);
+    (how == 1 ? part.dst : part.src)[2 + rnd(2)] -= 2 + static_cast<int32_t>(rnd(8));
+    if (how == 2) part = b, part.dst[0] = part.src[0] = 2;
+    check(!r.fb.pipe_blit_region(&r.fb, out, st.color[0], part), "partial resolve declined");
+    std::vector<uint8_t> got(size_t{tw} * th * ccpp);
+    check(r.fb.color_read(&r.fb, cs, {0, 0, tw, th}, got.data(), tw * ccpp), "colour read");
+    // Components a step apart at most: the averages round on both sides
+    uint32_t bad = 0, first = ~0u;
+    for (uint32_t i = 0; i < tw * th; ++i) {
+        const uint8_t* g = got.data() + i * ccpp;
+        const uint8_t* e = ref.data() + kRefOut + i * ccpp;
+        bool off = false;
+        if (ccpp == 4) {
+            for (uint32_t c = 0; c < 4; ++c) off |= std::abs(int{g[c]} - int{e[c]}) > 1;
+        } else {
+            const uint32_t gv = g[0] | g[1] << 8, ev = e[0] | e[1] << 8;
+            constexpr uint32_t kSh[3] = {0, 5, 11}, kMask[3] = {31, 63, 31};
+            for (uint32_t c = 0; c < 3; ++c) off |= std::abs(int(gv >> kSh[c] & kMask[c]) - int(ev >> kSh[c] & kMask[c])) > 1;
+        }
+        if (off && !bad++) first = i;
+    }
+    stats.pixels += tw * th, stats.edge += bad;
+    ++stats.msaa[n == 4];
+    check(bad <= (n == 2 && ms_raster ? tw * th / 24 : 0), "resolved multisampled scene matches the reference", bad, first);
+    r.fb.pipe_shader_destroy(&r.fb, sh.dvs), r.fb.pipe_shader_destroy(&r.fb, sh.dfs);
+    r.errors(chip.name);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
     const uint32_t n = argc > 1 ? static_cast<uint32_t>(std::atoi(argv[1])) : 150;
     const Chip chips[] = {
-        {"GC2000", 0x2000, 0x5108, 2, true, true, false, 0, 512, 8, true, true, true, false},
-        {"GC880", 0x880, 0x5106, 1, false, true, false, -1, 256, 1, true, false, false, false},
+        {"GC2000", 0x2000, 0x5108, 2, true, true, false, 0, 512, 8, true, true, true, false, false, false, false, false, true},
+        // MSAA on GC880: a model configuration for one-piece tiled multisampled targets
+        {"GC880", 0x880, 0x5106, 1, false, true, false, -1, 256, 1, true, false, false, false, false, false, false, false, true},
         // Wide lines, line loops and seamless cube maps: model configurations of GC3000 and HALTI2, not features known of the parts
-        {"GC3000", 0x3000, 0x5450, 2, true, true, true, 1, 512, 16, true, true, true, true, true, true, false, true},
+        {"GC3000", 0x3000, 0x5450, 2, true, true, true, 1, 512, 16, true, true, true, true, true, true, false, true, true},
         {"GC600", 0x600, 0x4653, 1, false, false, false, -1, 256, 1, false, false, false, false},
-        // A HALTI2 configuration of the model (integers, the 0x14600 streams), not a part of known features
-        {"HALTI2", 0x3000, 0x5450, 2, true, true, true, 2, 512, 16, true, true, true, true, true, false, true, true},
+        // A HALTI2 configuration of the model (integers, the 0x14600 streams, SMALL_MSAA), not a part of known features
+        {"HALTI2", 0x3000, 0x5450, 2, true, true, true, 2, 512, 16, true, true, true, true, true, false, true, true, true, true},
     };
     std::mt19937 rng(argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 11);
     Stats st;
     for (uint32_t i = 0; i < n; ++i)
-        for (const Chip& c : chips) scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st), mrt_scene(c, rng, st);
+        for (const Chip& c : chips)
+            scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st), mrt_scene(c, rng, st), msaa_scene(c, rng, st);
     using T = abi::PipeTexTarget;
     for (uint32_t i = 0; i < std::max(n / 10, 1u); ++i)
         for (const Chip& c : chips) {
@@ -1408,7 +1617,7 @@ int main(int argc, char** argv) {
                     if (c.halti >= 2) tex_scene(c, rng, st, {static_cast<int>(tgt), static_cast<int>(op), true, false});
             tex_scene(c, rng, st, {static_cast<int>(T::kRect), static_cast<int>(S::Op::kTxd), false, true});
         }
-    std::printf("vivante-gc draws: %u scenes (%u textured (%u directed), %u of them drawn, %u without vertex buffers drawn on %u pixels, %u with several render targets drawn (%u targets), %u depth clipped, %u depth clamped, %u writing the depth, %u stippled, %u instanced (%u of strides past 4 KiB, %u by the instance id, %u of them past 4 KiB), %u into texture levels (%u through split copies), %u split targets sampled through copies, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
-                st.scenes, st.textured, st.focused, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.mrt_drawn, st.mrt_targets, st.clipped, st.zclamp, st.zout, st.stipple, st.instanced, st.inst_far, st.inst_id, st.vid_far, st.level_targets, st.split_levels, st.split_sampled, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
+    std::printf("vivante-gc draws: %u scenes (%u textured (%u directed), %u of them drawn, %u without vertex buffers drawn on %u pixels, %u with several render targets drawn (%u targets), %u depth clipped, %u depth clamped, %u writing the depth, %u stippled, %u instanced (%u of strides past 4 KiB, %u by the instance id, %u of them past 4 KiB), %u into texture levels (%u through split copies), %u split targets sampled through copies, %u multisampled (%u of 4x) resolved, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
+                st.scenes, st.textured, st.focused, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.mrt_drawn, st.mrt_targets, st.clipped, st.zclamp, st.zout, st.stipple, st.instanced, st.inst_far, st.inst_id, st.vid_far, st.level_targets, st.split_levels, st.split_sampled, st.msaa[0] + st.msaa[1], st.msaa[1], st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

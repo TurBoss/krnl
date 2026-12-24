@@ -145,8 +145,12 @@ inline void Gpu::masked_load(uint32_t reg, uint32_t v) {
         {0x1428, 0x0f000000, 0x00080000}, {0x1428, 0x70000000, 0x80000000}, {0x142c, 0x0000000f, 0x00000010},
         {0x142c, 0x00000f00, 0x00001000}, {0x142c, 0x00010000, 0x00020000}, {0x142c, 0x00100000, 0x00200000},
         {0x142c, 0x7f000000, 0x80000000}, {0x14a0, 0x000000ff, 0x00000100}, {0x14a4, 0x0000000f, 0x00000010},
-        {0x14a4, 0x00000060, 0x00000400}, {0x14a4, 0x00000300, 0x00000080},
+        {0x14a4, 0x00000060, 0x00000400}, {0x14a4, 0x00000300, 0x00000080}, {0x3818, 0x00000003, 0x00000008},
+        {0x3818, 0x000000f0, 0x00000100}, {0x3818, 0x00007000, 0x00008000}, {0x3818, 0x00030000, 0x00080000},
     };
+    // A new sample count clobbers PS_INPUT_COUNT and PS_TEMP_REGISTER_CONTROL (Mesa etnaviv_emit.c:356-359)
+    if (reg == 0x3818 && !(v & 8u) && (v & 3u) != (state[reg / 4] & 3u)) ps_clobbered = 3;
+    if (reg == 0x1008 || reg == 0x100c) ps_clobbered &= reg == 0x1008 ? 2u : 1u;
     uint32_t keep = 0, guards = 0;
     bool any = false;
     for (const Field& f : kFields) {
@@ -564,6 +568,10 @@ inline void Gpu::raster(const m3::Vert* const* vin, const int64_t* Xin, const in
     int64_t X[3] = {Xin[0], Xin[1], Xin[2]}, Y[3] = {Yin[0], Yin[1], Yin[2]};
     float wz[3] = {wzin[0], wzin[1], wzin[2]}, iw[3] = {iwin[0], iwin[1], iwin[2]};
     kind = k;
+    // GL_MULTI_SAMPLE_CONFIG MSAA_SAMPLES: none, 2x, 4x
+    const uint32_t msc = st(0x3818) & 3u;
+    if (msc == 3) return error("GL_MULTI_SAMPLE_CONFIG MSAA_SAMPLES 3");
+    ms_samples = msc == 2 ? 4 : msc == 1 ? 2 : 1;
     int64_t area = (X[1] - X[0]) * (Y[2] - Y[0]) - (X[2] - X[0]) * (Y[1] - Y[0]);
     if (!area) return;
     // Positive area is clockwise with y down (UNVERIFIED which orientation the PA calls CW). Whether the PA culls
@@ -597,6 +605,28 @@ inline void Gpu::raster(const m3::Vert* const* vin, const int64_t* Xin, const in
         in = e > 0 || (e == 0 && (dy < 0 || (dy == 0 && dx > 0)));
         return e;
     };
+    // Inside test and barycentrics at a point; lines with the ends 1/256 pixel back (UNVERIFIED for the PA)
+    auto at = [&](int64_t cx, int64_t cy, double* lam) {
+        bool i0, i1, i2;
+        if (sx || sy) {
+            auto ef = [&](uint32_t i, uint32_t j, bool& in) {
+                const double px = cx + sx / 16.0, py = cy + sy / 16.0;
+                const int64_t dx = X[j] - X[i], dy = Y[j] - Y[i];
+                const double e = static_cast<double>(dx) * (py - static_cast<double>(Y[i])) -
+                                 static_cast<double>(dy) * (px - static_cast<double>(X[i]));
+                in = e > 0 || (e == 0 && (dy < 0 || (dy == 0 && dx > 0)));
+                return e / static_cast<double>(area);
+            };
+            lam[0] = ef(1, 2, i0), lam[1] = ef(2, 0, i1), lam[2] = ef(0, 1, i2);
+        } else {
+            const int64_t e0 = edge(1, 2, cx, cy, i0), e1 = edge(2, 0, cx, cy, i1), e2 = edge(0, 1, cx, cy, i2);
+            lam[0] = static_cast<double>(e0) / area, lam[1] = static_cast<double>(e1) / area, lam[2] = static_cast<double>(e2) / area;
+        }
+        return i0 && i1 && i2;
+    };
+    // Multisampling: coverage and depth at the samples of RA_MULTISAMPLE_UNK00E10, x | y << 4 in 1/16 pixel per
+    // sample (UNVERIFIED); a pixel with any covered sample is shaded once, at its centre
+    const uint32_t ms_pos = st(0x0e10), ms_en = st(0x3818) >> 4 & 0xfu;
     for (int64_t qy = y0; qy <= y1; qy += 2)
         for (int64_t qx = x0; qx <= x1; qx += 2) {
             Frag f[4];
@@ -605,25 +635,22 @@ inline void Gpu::raster(const m3::Vert* const* vin, const int64_t* Xin, const in
                 const int64_t px = qx + (l & 1u), py = qy + (l >> 1);
                 f[l].x = static_cast<int32_t>(px), f[l].y = static_cast<int32_t>(py);
                 const int64_t cx = px * m3::kSub + (half ? m3::kSub / 2 : 0), cy = py * m3::kSub + (half ? m3::kSub / 2 : 0);
-                bool i0, i1, i2;
-                const int64_t e0 = edge(1, 2, cx, cy, i0), e1 = edge(2, 0, cx, cy, i1), e2 = edge(0, 1, cx, cy, i2);
-                double l0 = static_cast<double>(e0) / area, l1 = static_cast<double>(e1) / area, l2 = static_cast<double>(e2) / area;
-                if (sx || sy) {
-                    // Lines: coverage and interpolation with the ends 1/256 pixel back (UNVERIFIED for the PA)
-                    auto ef = [&](uint32_t i, uint32_t j, bool& in) {
-                        const double px = cx + sx / 16.0, py = cy + sy / 16.0;
-                        const int64_t dx = X[j] - X[i], dy = Y[j] - Y[i];
-                        const double e = static_cast<double>(dx) * (py - static_cast<double>(Y[i])) -
-                                         static_cast<double>(dy) * (px - static_cast<double>(X[i]));
-                        in = e > 0 || (e == 0 && (dy < 0 || (dy == 0 && dx > 0)));
-                        return e / static_cast<double>(area);
-                    };
-                    l0 = ef(1, 2, i0), l1 = ef(2, 0, i1), l2 = ef(0, 1, i2);
-                }
-                f[l].bary[0] = l0, f[l].bary[1] = l1, f[l].bary[2] = l2;
-                f[l].zd = l0 * wz[0] + l1 * wz[1] + l2 * wz[2] + bias, f[l].z = static_cast<float>(f[l].zd);
+                double* b = f[l].bary;
+                bool in = at(cx, cy, b);
+                f[l].zd = b[0] * wz[0] + b[1] * wz[1] + b[2] * wz[2] + bias, f[l].z = static_cast<float>(f[l].zd);
                 f[l].x_c = static_cast<float>(cx) / m3::kSub, f[l].y_c = static_cast<float>(cy) / m3::kSub;
-                if (i0 && i1 && i2 && px >= sl && py >= stp && px < sr && py < sb) cover |= 1u << l;
+                if (ms_samples > 1) {
+                    f[l].smask = 0;
+                    for (uint32_t s = 0; s < ms_samples; ++s) {
+                        double lam[3];
+                        if (at(px * m3::kSub + (ms_pos >> (8 * s) & 15u), py * m3::kSub + (ms_pos >> (8 * s + 4) & 15u), lam) &&
+                            (ms_en >> s & 1u))
+                            f[l].smask |= 1u << s;
+                        f[l].szd[s] = lam[0] * wz[0] + lam[1] * wz[1] + lam[2] * wz[2] + bias;
+                    }
+                    in = f[l].smask != 0;
+                }
+                if (in && px >= sl && py >= stp && px < sr && py < sb) cover |= 1u << l;
             }
             if (cover) quad(f, cover, v, iw, prov, cw);
         }
@@ -637,8 +664,10 @@ inline void Gpu::quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const f
     }
     const std::vector<uint32_t>& pcode = ps_code;
     const uint32_t ptemps = ps_temps;
-    const uint32_t nvar = st(0x0a30) >> 8 & 0xffu, nps = st(0x1008) & 0x1fu;
-    if (nps != nvar + 1) return error("PS_INPUT_COUNT is not the varyings and the position");
+    const uint32_t nvar = st(0x0a30) >> 8 & 0xffu, nps = st(0x1008) & 0x1fu, ms = ms_samples > 1 ? 1 : 0;
+    // Multisampling adds an input (Mesa etnaviv_shader.c:309-312; what the PS finds there is not known: 0 here)
+    if (ps_clobbered) return error("PS_INPUT_COUNT and PS_TEMP_REGISTER_CONTROL not written after GL_MULTI_SAMPLE_CONFIG");
+    if (nps != nvar + 1 + ms) return error("PS_INPUT_COUNT is not the varyings, the position and the multisample input");
     if (ptemps < nps) return error("PS temps below its inputs");
     // Varying layout: GL_VARYING_NUM_COMPONENTS (4 bits per varying, two words) and the total, padded to even
     uint32_t total = 0, ncomp[16] = {};
@@ -660,7 +689,8 @@ inline void Gpu::quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const f
     if (nvar && ((st(0x0e00) & 2u) != 0) != (ncomp[nvar - 1] <= 2)) return error("RA_CONTROL LAST_VARYING_2X");
     const bool flat_model = (st(0x0a34) >> 16 & 3u) == 0;
     gcsim::Machine ps;
-    ps.cfg = core.sh, ps.cfg.temps = ptemps, ps.uniforms = ps_uni;
+    // Multisampling takes one of the PS temps (Mesa etnaviv_shader.c:313 adds one; which one is not known)
+    ps.cfg = core.sh, ps.cfg.temps = ptemps - ms, ps.uniforms = ps_uni;
     ps.tex = [this](const gcsim::TexReq& q, uint32_t o[4][gcsim::kLanes]) { texture(q, o, true); };
     ps.reset();
     for (uint32_t l = 0; l < 4; ++l) {
@@ -713,8 +743,22 @@ inline void Gpu::quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const f
             }
         // The PE takes the depth from t0.z after the shader (Mesa etnaviv_compiler_nir_ra.c REG_FRAG_DEPTH)
         Frag g = f[l];
-        if (ps.reg(0, 2, l) != m3::u32(f[l].z)) g.zd = m3::f32(ps.reg(0, 2, l));
-        pe(g, col, nrt, sat, cw);
+        const bool zout = ps.reg(0, 2, l) != m3::u32(f[l].z);
+        if (zout) g.zd = m3::f32(ps.reg(0, 2, l));
+        // Sample s of a pixel at column s % 2 and row s / 2 of its block of the target (UNVERIFIED)
+        if (ms_samples > 1) {
+            const uint32_t xs = 2, ys = ms_samples / 2;
+            for (uint32_t s = 0; s < ms_samples; ++s) {
+                if (!(f[l].smask >> s & 1u)) continue;
+                Frag h = g;
+                h.x = f[l].x * static_cast<int32_t>(xs) + static_cast<int32_t>(s % xs);
+                h.y = f[l].y * static_cast<int32_t>(ys) + static_cast<int32_t>(s / xs);
+                if (!zout) h.zd = f[l].szd[s];
+                pe(h, col, nrt, sat, cw);
+            }
+        } else {
+            pe(g, col, nrt, sat, cw);
+        }
         ++fragments;
     }
 }
