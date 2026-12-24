@@ -131,6 +131,7 @@ struct Smp {
     bool nncoords = false; // texel unit coordinates
     bool integer = false;  // integer coordinates
     bool fcnorm = true;    // normalised float results
+    bool soo = false;      // lookup word with texel offsets behind the other data words
 };
 uint32_t enc_smp(uint8_t* out, const Smp& s);
 

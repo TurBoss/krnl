@@ -1534,7 +1534,7 @@ void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
                        abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                        abi::kPipeFeatTexFloat | abi::kPipeFeatTexCompressed |
                        abi::kPipeFeatTexRgtc | abi::kPipeFeatDepthFloat |
-                       abi::kPipeFeatSrgb | abi::kPipeFeatShadow;
+                       abi::kPipeFeatSrgb | abi::kPipeFeatShadow | abi::kPipeFeatTexOffset;
     c.features2      = abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2 | abi::kPipeFeat2SrgbRender;
     c.max_tex_size   = has_8k ? 8192u : 4096u;
     c.max_tex3d_size = 2048u;

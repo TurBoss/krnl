@@ -53,6 +53,7 @@ struct Case {
     float ddx[2]{}, ddy[2]{};       // TXD
     int32_t ilod = 0;               // TXF / TXS
     bool tolerate = false;          // filtering differences of one unit
+    int8_t off[3]{};                // texel offsets (textureOffset, texelFetchOffset)
 };
 
 abi::PipeTexTarget pipe_target(S::TexTarget t) {
@@ -88,6 +89,7 @@ bool build_shader(const Case& c, S::Module& m) {
         const uint32_t l = m.imm_u(static_cast<uint32_t>(c.ilod), static_cast<uint32_t>(c.ilod), static_cast<uint32_t>(c.ilod), static_cast<uint32_t>(c.ilod));
         auto& op = m.emit(S::Op::kTxf, S::rdst(r), S::rsrc(ic), S::msrc(l));
         op.unit = 0, op.target = c.target;
+        for (uint32_t k = 0; k < 3; ++k) op.offset[k] = c.off[k];
     } else if (c.op == S::Op::kTxs) {
         const uint32_t l = m.imm_u(static_cast<uint32_t>(c.ilod), static_cast<uint32_t>(c.ilod), static_cast<uint32_t>(c.ilod), static_cast<uint32_t>(c.ilod));
         auto& op = m.emit(S::Op::kTxs, S::rdst(t), S::msrc(l));
@@ -100,13 +102,16 @@ bool build_shader(const Case& c, S::Module& m) {
         const uint32_t dx = m.imm_f(c.ddx[0], c.ddx[1], 0.0f, 0.0f), dy = m.imm_f(c.ddy[0], c.ddy[1], 0.0f, 0.0f);
         auto& op = m.emit(S::Op::kTxd, S::rdst(r), S::isrc(uv), S::msrc(dx), S::msrc(dy));
         op.unit = 0, op.target = c.target;
+        for (uint32_t k = 0; k < 3; ++k) op.offset[k] = c.off[k];
     } else if (c.op == S::Op::kTxb || c.op == S::Op::kTxl) {
         const uint32_t l = m.imm_f(c.lod, c.lod, c.lod, c.lod);
         auto& op = m.emit(c.op, S::rdst(r), S::isrc(uv), S::msrc(l));
         op.unit = 0, op.target = c.target;
+        for (uint32_t k = 0; k < 3; ++k) op.offset[k] = c.off[k];
     } else {
         auto& op = m.emit(S::Op::kTex, S::rdst(r), S::isrc(uv));
         op.unit = 0, op.target = c.target;
+        for (uint32_t k = 0; k < 3; ++k) op.offset[k] = c.off[k];
     }
     m.emit(S::Op::kMov, S::odst(out), S::rsrc(r));
     return !m.failed();
@@ -229,7 +234,7 @@ bool run_case(const Case& c, const char* name, bool quiet = false) {
         if (c.op == S::Op::kTxs) s0.v[0][l] = static_cast<uint32_t>(c.ilod);
         for (uint32_t k = 0; k < 2u; ++k) s1.v[k][l] = c.op == S::Op::kTxd ? u32(c.ddx[k]) : s1.v[k][l], s2.v[k][l] = u32(c.ddy[k]);
     }
-    const ip::TexReq req{c.op, 0, c.target, S::TexRet::kFloat, ip::kAllLanes, true, {&s0, &s1, &s2}, &out};
+    const ip::TexReq req{c.op, 0, c.target, S::TexRet::kFloat, ip::kAllLanes, true, {&s0, &s1, &s2}, &out, c.off};
     gpu::sw::tex_sample(stage, req);
     std::free(stage);
     bool ok = true;
@@ -353,6 +358,31 @@ void test_random(uint32_t n) {
     }
 }
 
+// Texel offsets of GLSL 1.30 in the lookup word, -8..7 on the axes of the target
+void test_offsets(uint32_t n) {
+    static const S::TexTarget kTargets[4] = {S::TexTarget::k1D, S::TexTarget::k2D, S::TexTarget::k1DArray, S::TexTarget::k2DArray};
+    static const S::Op kOps[5] = {S::Op::kTex, S::Op::kTxb, S::Op::kTxl, S::Op::kTxd, S::Op::kTxf};
+    for (uint32_t i = 0; i < n; ++i) {
+        const S::TexTarget t = kTargets[rnd(4u)];
+        Case c = random_case(t, kOps[rnd(5u)]);
+        for (uint32_t k = 0; k < ncoord(t); ++k) c.off[k] = static_cast<int8_t>(static_cast<int>(rnd(16u)) - 8);
+        if (c.op == S::Op::kTxf) {
+            // fetches outside the level are undefined: offsets keep the quad's texels inside
+            const uint32_t bl = std::min(c.base_level, c.levels - 1u);
+            const int32_t lw[2] = {static_cast<int32_t>(std::max(1u, std::max(1u, c.w >> bl) >> c.ilod)),
+                                   static_cast<int32_t>(std::max(1u, std::max(1u, c.h >> bl) >> c.ilod))};
+            for (uint32_t k = 0; k < ncoord(t); ++k) {
+                const int32_t x0 = static_cast<int32_t>(c.c0[k]), x1 = x0 + ((k ? c.b[1] : c.a[0]) > 0.0f ? 1 : 0);
+                const int32_t lo = std::max(-8, -x0), hi = std::min(7, lw[k] - 1 - x1);
+                c.off[k] = static_cast<int8_t>(lo + static_cast<int32_t>(rnd(static_cast<uint32_t>(hi - lo + 1))));
+            }
+        }
+        char name[48];
+        std::snprintf(name, sizeof name, "offset %u", i);
+        run_case(c, name);
+    }
+}
+
 // Group assembler fields against hardware-verified captures
 void test_encoders() {
     uint8_t b[32];
@@ -386,6 +416,7 @@ int main(int argc, char** argv) {
     test_encoders();
     test_layer_select();
     test_random(n);
+    test_offsets(n / 3u);
     std::printf("rogue tpu test: %d checks, %d model runs, %d failed\n", g_checks, g_runs, g_fail);
     return g_fail ? 1 : 0;
 }

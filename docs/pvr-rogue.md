@@ -609,7 +609,14 @@ Layers and texture views (`FbDev::pipe_tex_views` set):
   `pco_nir_tex.c:230-350`: coordinates, LOD, TAO address, in that order.
   3D and cube maps are drawn like Mesa (`smp` of dimension 3, the image
   state type picks the cube face); not yet run on the board or in the model.
-  Texel offsets and gather are declined and not advertised.
+  Constant texel offsets (`textureOffset`, `texelFetchOffset` and the
+  other offset forms of GLSL 1.30, -8..7 on BXE, Mesa
+  `pvr_physical_device.c:780`) go into the lookup word behind the other
+  data words (u bits 0..5, v 6..11, w 12..15, `pco_nir_tex.c:302-336`,
+  `rogue_hw_defs.h:198-205`) with the `soo` flag of `smp` (byte 2 bit 1,
+  `pco_isa.py:1945`); `kPipeFeatTexOffset` is advertised, so the GLSL
+  and SPIR-V frontends pass the offsets instead of shifting coordinates.
+  Gather is declined and not advertised.
 - **Conversions:** `F2I`/`F2U` use `pck.s32`/`pck.u32` with round toward
   zero, `I2F`/`U2F` `unpck.s32`/`unpck.u32` (`pco_trans_nir.c:3711-3734`).
   The group assembler (`Group` in `usc.cc`) packs the operand variants of
@@ -640,13 +647,18 @@ and runs them on a USC/TPU model (`test/rogue_model.h`: group decoder after
 `texstate.xml`), compared with the software pipe's sampling of a linear copy:
 random 1D/2D textures and arrays (layers, views, base/max level, levels,
 nearest/linear/mipmap filters, wraps, bias), with `texture`, `textureLod`,
-`texture` with bias, `textureGrad`, `texelFetch` and `textureSize`, plus GL
-layer rounding at every half. `test/tex_test.sh` checks layouts and state
+`texture` with bias, `textureGrad`, `texelFetch` and `textureSize`, the
+same lookups with texel offsets (fetches kept inside the level), plus GL
+layer rounding at every half. Mutation check of the offset code in
+`usc.cc` against `tpu_test`: 34 of 40 killed (85.0 %; survivors: the w field of 3D textures, which the model does not sample, a lookup word of zero offsets added to lookups without offsets, the cube decline and an encoder failure no lookup reaches). `test/tex_test.sh` checks layouts and state
 words.
 
 UNVERIFIED on hardware (host model and Mesa sources only):
 - `smp` with `tao` + `pplod`, LOD replace, gradients, `nncoords` for
   `texelFetch`, 1D `smp`, and the TAO address as a full byte address.
+- Texel offsets in the lookup word (`soo`): the model adds them to the
+  texel coordinates of every level before wrapping, as GL; the w offset
+  of 3D textures and offsets with projection are not in the model.
 - TPU level extents of twiddled non-power-of-two textures: the allocation
   uses `pow2(w) >> l` (Mesa `pvr_image.c`), Mesa's usclib twiddle
   `pow2(w >> l)`; they differ for non-power-of-two mipmapped textures. The
@@ -1091,7 +1103,7 @@ pipe notices, never silently. Refused today, with the reason given:
 - Fragment inputs other than generic, colour, texture coordinate, fog,
   fragment and point coordinate and front facing, non-finite varyings or
   positions ("varying or vertex range").
-- Samplers with integer results, texel offsets, gather, `textureSize` of
+- Samplers with integer results, gather, `textureSize` of
   3D textures, projective cube and array lookups, cube `texelFetch` and
   gradients.
 - Fragment storage buffers, images and arrays; relative addressing;
@@ -1183,8 +1195,8 @@ Blending and colour mask stay on hardware for the supported factors and
 equations; logic ops run in the fragment program on single targets;
 dual-source factors and blending with several colour targets are
 refused.  Texture support is limited to float samplers of 1D,
-2D, rectangle, 3D, cube, 1D array and 2D array targets; texel offsets and
-gather are refused and not advertised.
+2D, rectangle, 3D, cube, 1D array and 2D array targets, with texel
+offsets except on cube maps; gather is refused and not advertised.
 The layered twiddled layout, array sampling, cube and layer views and the
 level/layer targets are host tested only (`test/tex_test.sh`,
 `test/tpu_test.sh`), not yet on the board; see the UNVERIFIED list above.

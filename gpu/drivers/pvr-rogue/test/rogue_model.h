@@ -1015,20 +1015,23 @@ private:
         }
     }
 
+    int32_t tex_off_[2]{};
     bool filter(const Image& im, const Sampler& sp, uint64_t base, uint32_t level, const float c[2], bool linear,
                 bool nn, float out[4]) {
         const bool tw = im.type != 4u;
         const int32_t lw = static_cast<int32_t>(ext(im.w, level, false)), lh = im.type == 0u ? 1 : static_cast<int32_t>(ext(im.h, level, false));
         (void)tw;
         const float u = nn ? c[0] : c[0] * static_cast<float>(lw), v = im.type == 0u ? 0.5f : nn ? c[1] : c[1] * static_cast<float>(lh);
+        // texel offsets in texels of the level (GL 4.6 section 8.14.2)
         if (!linear) {
-            const int32_t x = wrap(static_cast<int32_t>(std::floor(u)), lw, sp.wrap[0]);
-            const int32_t y = im.type == 0u ? 0 : wrap(static_cast<int32_t>(std::floor(v)), lh, sp.wrap[1]);
+            const int32_t x = wrap(static_cast<int32_t>(std::floor(u)) + tex_off_[0], lw, sp.wrap[0]);
+            const int32_t y = im.type == 0u ? 0 : wrap(static_cast<int32_t>(std::floor(v)) + tex_off_[1], lh, sp.wrap[1]);
             return texel(im, base, level, x, y, out);
         }
         const float uu = u - 0.5f, vv = v - 0.5f;
-        const int32_t x0 = static_cast<int32_t>(std::floor(uu)), y0 = static_cast<int32_t>(std::floor(vv));
-        const float a = uu - static_cast<float>(x0), b = vv - static_cast<float>(y0);
+        const int32_t fx = static_cast<int32_t>(std::floor(uu)), fy = static_cast<int32_t>(std::floor(vv));
+        const float a = uu - static_cast<float>(fx), b = vv - static_cast<float>(fy);
+        const int32_t x0 = fx + tex_off_[0], y0 = fy + tex_off_[1];
         float t[4][4];
         const int32_t xs[2] = {wrap(x0, lw, sp.wrap[0]), wrap(x0 + 1, lw, sp.wrap[0])};
         const int32_t ys[2] = {im.type == 0u ? 0 : wrap(y0, lh, sp.wrap[1]), im.type == 0u ? 0 : wrap(y0 + 1, lh, sp.wrap[1])};
@@ -1050,7 +1053,7 @@ private:
         const bool extc = extb && (b[3] & 0x80u);
         const bool integer = extc && (b[4] & 2u), array = extc && (b[4] & 1u);
         if (b[0] & 8u) return fail("smp DRC 1");
-        if (!fcnorm || proj || sno || soo || integer || array || (exta && (b[2] & 0x30u)) || (extb && (b[3] & 0x1fu)))
+        if (!fcnorm || proj || sno || integer || array || (exta && (b[2] & 0x30u)) || (extb && (b[3] & 0x1fu)))
             return fail("smp mode");
         if (dmn < 1u || dmn > 2u) return fail("smp dimension");
         if (!lo[0].set || !lo[1].set || !lo[2].set || !up[1].set) return fail("smp operands");
@@ -1069,6 +1072,7 @@ private:
         if (!alpha_layout_ok(im)) return fail("alpha MSB flag of a four channel format");
         // Data words per lane
         float coord[Quad::kLanes][2]{}, lodw[Quad::kLanes]{}, grad[Quad::kLanes][4]{};
+        int32_t off[Quad::kLanes][2]{};
         uint64_t addr[Quad::kLanes];
         for (uint32_t l = 0; l < Quad::kLanes; ++l) {
             uint32_t k = 0, v;
@@ -1098,6 +1102,13 @@ private:
                 addr[l] = a0 | uint64_t{a1} << 32;
                 if (!pplod && lodm != 3u) return fail("address override needs a LOD word");
             }
+            // lookup word: signed u, v offsets in bits 0..5, 6..11 (rogue_hw_defs.h:198-205)
+            off[l][0] = off[l][1] = 0;
+            if (soo) {
+                uint32_t w;
+                if (!next(w)) return false;
+                off[l][0] = static_cast<int32_t>(w << 26) >> 26, off[l][1] = static_cast<int32_t>(w << 20) >> 26;
+            }
         }
         const bool unnorm = nn || sp.unnorm;
         // LOD in texels of the base level (Vulkan image views with a base level)
@@ -1125,6 +1136,7 @@ private:
             }
             lambda += sp.bias;
             lambda = std::fmin(std::fmax(lambda, sp.minlod), sp.maxlod);
+            tex_off_[0] = off[l][0], tex_off_[1] = dmn > 1u ? off[l][1] : 0;
             const bool mag = lambda <= 0.0f;
             const bool linear = (mag ? sp.mag : sp.min) == 1u;
             float res[4];

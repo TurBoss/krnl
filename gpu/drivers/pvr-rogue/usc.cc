@@ -607,7 +607,8 @@ uint32_t enc_smp(uint8_t* out, const Smp& s) {
     be[0] = static_cast<uint8_t>(0xe4u | (s.fcnorm ? 0x10u : 0u)); // dma smp, DRC 0
     be[1] = static_cast<uint8_t>((extc ? 0x80u : 0u) | (s.dim << 5u) | (exta ? 0x10u : 0u) | ((s.chans - 1u) << 2u) |
                                  static_cast<uint32_t>(s.lod));
-    be[2] = static_cast<uint8_t>((s.pplod ? 0x80u : 0u) | (s.nncoords ? 0x08u : 0u) | (s.tao ? 0x01u : 0u));
+    be[2] = static_cast<uint8_t>((s.pplod ? 0x80u : 0u) | (s.nncoords ? 0x08u : 0u) | (s.soo ? 0x02u : 0u) |
+                                 (s.tao ? 0x01u : 0u));
     be[3] = extc ? 0x80u : 0u;
     be[4] = s.integer ? 0x02u : 0u;
     g.len[kPBackend] = static_cast<uint8_t>(extc ? 5u : exta ? 3u : 2u);
@@ -1703,8 +1704,9 @@ struct Compiler {
             fail("unsupported sampler target or return type");
             return false;
         }
-        if (in.offset[0] || in.offset[1] || in.offset[2]) {
-            fail("texture offset unsupported");
+        const bool offset = in.op != O::kTxs && (in.offset[0] || in.offset[1] || in.offset[2]);
+        if (offset && tt == TT::kCube) {
+            fail("texture offset on a cube texture");
             return false;
         }
         const bool array = tt == TT::k1DArray || tt == TT::k2DArray;
@@ -1728,7 +1730,7 @@ struct Compiler {
         if (in.op == O::kTxb || in.op == O::kTxl || (fetch && tt != TT::kRect)) lod_words = 1u;
         else if (in.op == O::kTxd) lod_words = 2u * nc;
         else if (array) lod_words = 1u; // per pixel LOD bias 0 with the address override
-        const uint32_t nwords = nc + lod_words + (array ? 2u : 0u);
+        const uint32_t nwords = nc + lod_words + (array ? 2u : 0u) + (offset ? 1u : 0u);
         const uint8_t data = alloc_temp_contiguous(nwords);
         const uint8_t res = alloc_temp_contiguous(4u);
         if (data == 0xffu || res == 0xffu) return false;
@@ -1794,6 +1796,14 @@ struct Compiler {
             }
             if (!emit_layer_address(in.unit, layer, static_cast<uint8_t>(lw + lod_words))) return false;
         }
+        // Lookup word: signed texel offsets u bits 0..5, v 6..11, w 12..15 (Mesa pco_nir_tex.c:303-322,
+        // rogue_hw_defs.h:198-205)
+        if (offset) {
+            const uint32_t look = (static_cast<uint32_t>(in.offset[0]) & 63u) | (static_cast<uint32_t>(in.offset[1]) & 63u) << 6 |
+                                  (static_cast<uint32_t>(in.offset[2]) & 15u) << 12;
+            if (!emit_u(ins, enc_movi32(ins, temp(static_cast<uint16_t>(data + nwords - 1u)), look), "texture operand register"))
+                return false;
+        }
         Smp smp;
         smp.dst = temp(res), smp.data = temp(data);
         smp.image = shared(static_cast<uint16_t>(in.unit * kTexStateDwords + 4u));
@@ -1801,6 +1811,7 @@ struct Compiler {
         smp.dim = nc, smp.lod = lodm;
         smp.pplod = lodm == SmpLod::kBias || lodm == SmpLod::kReplace;
         smp.tao = array;
+        smp.soo = offset;
         smp.nncoords = fetch || tt == TT::kRect;
         if (!emit_u(ins, enc_smp(ins, smp), "texture temporary register out of range")) return false;
         const uint32_t pad = (8u - ((out.bytes() + 4u) & 7u)) & 7u;
