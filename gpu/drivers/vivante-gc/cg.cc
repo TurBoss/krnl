@@ -52,7 +52,7 @@ int32_t ref_comp(sh::TexTarget t) {
     using TT = sh::TexTarget;
     switch (t) {
     case TT::kShadow1D: return 1;
-    case TT::kShadow2D: case TT::kShadow1DArray: return 2;
+    case TT::kShadow2D: case TT::kShadow1DArray: case TT::kShadowRect: return 2;
     case TT::kShadowCube: case TT::kShadow2DArray: return 3;
     default: return -1;
     }
@@ -130,6 +130,8 @@ private:
     bool int_op(const sh::Inst& in, const Dst& d);
     bool flow(const sh::Inst& in);
     bool tex(const sh::Inst& in);
+    bool txs(const sh::Inst& in, sh::TexTarget bt);
+    Src drv_src(uint8_t kind, uint8_t unit);
     void prologue();
     void epilogue();
 };
@@ -184,7 +186,8 @@ bool Cg::layout() {
     for (const sh::Sampler& s : _m.samplers) {
         using TT = sh::TexTarget;
         const TT b = base_target(s.target);
-        if (b != TT::k2D && b != TT::k1D && b != TT::k3D && b != TT::kCube && b != TT::k1DArray && b != TT::k2DArray)
+        if (b != TT::k2D && b != TT::k1D && b != TT::k3D && b != TT::kCube && b != TT::k1DArray && b != TT::k2DArray &&
+            b != TT::kRect)
             return fail("texture target");
         if ((b == TT::k3D || b == TT::k1DArray || b == TT::k2DArray) && _l.halti < 0)
             return fail("3D and array textures need HALTI0");
@@ -196,6 +199,36 @@ bool Cg::layout() {
     for (uint32_t i = 0; i < _m.cbufs.size(); ++i) _s.cbuf_base[i] = u, u += _m.cbufs[i].vec4s;
     _s.in_uniform_base = u;
     for (uint32_t i = 0; i < _m.inputs.size(); ++i) u += _s.in_reg[i] == Shader::kNoReg;
+    // Driver uniforms and spare TE units the texture instructions need
+    _s.drv_base = u;
+    auto need = [&](uint8_t kind, uint8_t unit) {
+        for (const Shader::Drv& x : _s.drv)
+            if (x.kind == kind && x.unit == unit) return true;
+        return _s.drv.push({kind, unit});
+    };
+    const uint32_t base = fs ? 0 : _l.vs_sampler_base, units = fs ? _l.fs_units : _l.vs_units;
+    for (const sh::Inst& in : _m.code) {
+        if (sh::op_info(in.op).cls != sh::OpClass::kTex || in.unit >= gpu::pipe::kMaxUnits) continue;
+        const uint8_t unit = static_cast<uint8_t>(in.unit);
+        const bool rect = base_target(in.target) == sh::TexTarget::kRect || (_o.tex[unit] & kTexUnnormalized);
+        if ((in.op == sh::Op::kTxs || in.op == sh::Op::kTxf) && !need(Shader::kDrvTexSize, unit)) return fail("out of memory");
+        if (rect && in.op != sh::Op::kTxs && in.op != sh::Op::kTxf && !need(Shader::kDrvTexScale, unit))
+            return fail("out of memory");
+        bool have = in.op != sh::Op::kTxf;
+        for (const Shader::Fetch& f : _s.fetch) have |= f.unit == unit;
+        if (have) continue;
+        // the highest unit of the stage that no sampler of the module takes
+        uint32_t spare = units;
+        for (uint32_t k = units; k-- > 0 && spare == units;) {
+            bool used = false;
+            for (const sh::Sampler& smp : _m.samplers) used |= smp.unit == k;
+            for (const Shader::Fetch& f : _s.fetch) used |= f.tex_id == base + k;
+            if (!used) spare = k;
+        }
+        if (spare == units) return fail("no spare sampler unit for TXF");
+        if (!_s.fetch.push({unit, static_cast<uint8_t>(base + spare)})) return fail("out of memory");
+    }
+    u += static_cast<uint32_t>(_s.drv.size());
     _s.imm_base = u;
     if (!_s.imm.copy_from(_m.imm)) return fail("out of memory");
     return true;
@@ -622,6 +655,10 @@ bool Cg::tex(const sh::Inst& in) {
     for (const sh::Sampler& s : _m.samplers) declared |= s.unit == in.unit && s.target == in.target;
     if (!declared) return fail("texture unit");
     if (sh::has_tex_offset(in)) return fail("texel offsets");
+    using TT = sh::TexTarget;
+    const TT bt = base_target(in.target);
+    if ((in.op == sh::Op::kTxf || in.op == sh::Op::kTxs) && !_l.ints()) return fail("TXF and TXS need integers (HALTI2)");
+    if (in.op == sh::Op::kTxs) return txs(in, bt);
     Opc op = Opc::kTexld;
     switch (in.op) {
     case sh::Op::kTex:
@@ -630,21 +667,25 @@ bool Cg::tex(const sh::Inst& in) {
         if (!fs) return fail("texture bias outside of a fragment shader");
         op = Opc::kTexldb;
         break;
-    case sh::Op::kTxl: op = Opc::kTexldl; break;
+    case sh::Op::kTxl:
+    case sh::Op::kTxf: op = Opc::kTexldl; break;
+    case sh::Op::kTxd: op = Opc::kTexldd; break;
     default: return fail("texture operation");
     }
+    if (in.op == sh::Op::kTxf && (bt == TT::kCube || bt == TT::kCubeArray)) return fail("TXF of a cube map");
     Dst d;
     if (!dst(in.dst, d)) return false;
-    const Src c = opnd(in.src[0]);
-    // TE coordinates: 1D textures are 2D ones of one row, array layers go to .z, the bias or LOD to .w
-    using TT = sh::TexTarget;
-    const TT bt = base_target(in.target);
-    const bool one = bt == TT::k1D || bt == TT::k1DArray, lod_w = op != Opc::kTexld;
-    const uint8_t spatial = one ? 0x1 : bt == TT::k2D || bt == TT::k2DArray ? 0x3 : 0x7;
+    const Src c = opnd(in.src[0], in.op != sh::Op::kTxf);
+    // TE coordinates: 1D textures are 2D ones of one row, array layers go to .z, the bias or LOD to .w; rectangles
+    // and unnormalized coordinates scaled to [0, 1]
+    const bool one = bt == TT::k1D || bt == TT::k1DArray, lod_w = op != Opc::kTexld && op != Opc::kTexldd;
+    const uint8_t spatial = one ? 0x1 : bt == TT::k3D || bt == TT::kCube ? 0x7 : 0x3;
     const int32_t layer = bt == TT::k1DArray ? 1 : bt == TT::k2DArray ? 2 : -1;
     const uint32_t fix = in.unit < gpu::pipe::kMaxUnits ? _o.tex[in.unit] : 0;
     const int32_t ref = ref_comp(in.target);
     const bool hwc = (fix & kTexHwCompare) && ref >= 0, swc = (fix & kTexCompare) && ref >= 0;
+    const bool scaled = in.op != sh::Op::kTxf && (bt == TT::kRect || (fix & kTexUnnormalized));
+    const Src scale = scaled ? drv_src(Shader::kDrvTexScale, in.unit) : Src{};
     Src coord = c;
     uint32_t rr = 0, rq = 0;
     if (in.op == sh::Op::kTxp) {
@@ -659,30 +700,62 @@ bool Cg::tex(const sh::Inst& in) {
             emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(rr, 0x1), rs, isa::temp(rq, isa::swiz_rep(0)), {}, Cond::kTrue, true));
         else emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(rr, 0x1), {}, {}, rs, Cond::kTrue, true));
     }
-    if (in.op == sh::Op::kTxp || one || lod_w || layer >= 0) {
+    const bool gpcf = hwc && op == Opc::kTexldd;
+    if (in.op == sh::Op::kTxp || in.op == sh::Op::kTxf || one || lod_w || layer >= 0 || scaled || gpcf) {
         const uint32_t t = scratch();
-        if (in.op == sh::Op::kTxp) {
-            emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(t, spatial), c, isa::temp(rq, isa::swiz_rep(0)), {}));
+        if (in.op == sh::Op::kTxf) {
+            // TXL at the texel centres of the level (Mesa etnaviv_nir_lower_texture.c lower_txf)
+            const uint32_t z = scratch();
+            const Src lod = opnd(in.src[1], false);
+            const Src lx = with_swz(lod, rep_of(lod.swz, 0));
+            emit(alu(Opc::kRshift, Type::kU32, isa::temp_dst(z, spatial), drv_src(Shader::kDrvTexSize, in.unit), {}, lx));
+            emit(alu(Opc::kSelect, Type::kS32, isa::temp_dst(z, spatial), isa::temp(z), konst(1), isa::temp(z), Cond::kLt));
+            emit(alu(Opc::kI2f, Type::kS32, isa::temp_dst(z, spatial), isa::temp(z), {}, {}));
+            scalar(Opc::kRcp, isa::temp_dst(z, spatial), false, isa::temp(z), false);
+            emit(alu(Opc::kI2f, Type::kS32, isa::temp_dst(t, spatial), c, {}, {}));
+            emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(t, spatial), isa::temp(t), {}, konst(kHalf)));
+            emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(t, spatial), isa::temp(t), isa::temp(z), {}));
+            if (layer >= 0) emit(alu(Opc::kI2f, Type::kS32, isa::temp_dst(t, 0x4), with_swz(c, rep_of(c.swz, static_cast<uint32_t>(layer))), {}, {}));
+            emit(alu(Opc::kI2f, Type::kS32, isa::temp_dst(t, 0x8), lx, {}, {}));
         } else {
-            emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, spatial), {}, {}, c));
+            if (in.op == sh::Op::kTxp) emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(t, spatial), c, isa::temp(rq, isa::swiz_rep(0)), {}));
+            else emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, spatial), {}, {}, c));
+            if (scaled) emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(t, spatial), isa::temp(t), scale, {}));
+            if (layer >= 0) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, 0x4), {}, {}, with_swz(c, rep_of(c.swz, static_cast<uint32_t>(layer)))));
+            if (lod_w) {
+                const Src w = in.op == sh::Op::kTxb || in.op == sh::Op::kTxl ? opnd(in.src[1]) : konst(0);
+                emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, 0x8), {}, {}, with_swz(w, rep_of(w.swz, 0))));
+            }
+            // TEXLDGPCF: the reference in .w (Mesa etnaviv_nir_lower_texture.c legalize_txd_comparator)
+            if (gpcf) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, 0x8), {}, {}, isa::temp(rr, isa::swiz_rep(0))));
         }
         if (one) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, 0x2), {}, {}, konst(kHalf)));
-        if (layer >= 0) emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, 0x4), {}, {}, with_swz(c, rep_of(c.swz, static_cast<uint32_t>(layer)))));
-        if (lod_w) {
-            const Src w = in.op == sh::Op::kTxb || in.op == sh::Op::kTxl ? opnd(in.src[1]) : konst(0);
-            emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(t, 0x8), {}, {}, with_swz(w, rep_of(w.swz, 0))));
-        }
         coord = isa::temp(t);
     }
     Inst ti;
+    if (op == Opc::kTexldd) {
+        // Positions one pixel over instead of derivatives (Mesa etnaviv_nir_lower_texture.c legalize_txd_derivatives)
+        for (uint32_t k = 0; k < 2; ++k) {
+            const uint32_t p = scratch();
+            const Src dv = opnd(in.src[1 + k]);
+            emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(p), {}, {}, coord));
+            if (scaled) emit(alu(Opc::kMad, Type::kF32, isa::temp_dst(p, spatial), dv, scale, coord));
+            else emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(p, spatial), coord, {}, dv));
+            ti.src[1 + k] = isa::temp(p);
+        }
+    }
     const bool fixup = fix & kTexSwizzle;
     const uint32_t s = fixup ? scratch() : 0;
-    ti.op = hwc && op == Opc::kTexldl ? Opc::kTexldlpcf : op, ti.type = Type::kF32, ti.src[0] = coord;
+    ti.op = hwc && op == Opc::kTexldl ? Opc::kTexldlpcf : gpcf ? Opc::kTexldgpcf : op;
+    ti.type = Type::kF32, ti.src[0] = coord;
     ti.dst = fixup ? isa::temp_dst(s) : d;
     // TEXLDLPCF's form has src1 (Mesa etnaviv.xml): the LOD there as well as in .w (UNVERIFIED which one it reads)
-    if (hwc) ti.src[2] = isa::temp(rr, isa::swiz_rep(0));
+    if (hwc && !gpcf) ti.src[2] = isa::temp(rr, isa::swiz_rep(0));
     if (ti.op == Opc::kTexldlpcf) ti.src[1] = with_swz(coord, isa::swiz_rep(3));
     ti.tex_id = static_cast<uint8_t>(in.unit + (fs ? 0 : _l.vs_sampler_base));
+    if (in.op == sh::Op::kTxf)
+        for (const Shader::Fetch& f : _s.fetch)
+            if (f.unit == in.unit) ti.tex_id = f.tex_id;
     emit(ti);
     if (!fixup) {
         if (in.dst.sat) emit(alu(Opc::kMov, Type::kF32, d, {}, {}, isa::temp(d.reg), Cond::kTrue, true));
@@ -711,6 +784,28 @@ bool Cg::tex(const sh::Inst& in) {
     };
     part(from, isa::temp(s, swz)), part(zero, konst(0)), part(one1, konst(kOne));
     return true;
+}
+
+// TXS from the base level's size: the minifying components shifted by the LOD, at least 1 (Mesa lower_txs)
+bool Cg::txs(const sh::Inst& in, sh::TexTarget bt) {
+    using TT = sh::TexTarget;
+    Dst d;
+    if (!dst(in.dst, d)) return false;
+    const uint8_t minify = bt == TT::k1D || bt == TT::k1DArray ? 0x1 : bt == TT::k3D ? 0x7 : 0x3;
+    const Src sz = drv_src(Shader::kDrvTexSize, in.unit), lod = opnd(in.src[0], false);
+    const uint32_t t = scratch();
+    emit(alu(Opc::kMov, Type::kU32, isa::temp_dst(t), {}, {}, sz));
+    emit(alu(Opc::kRshift, Type::kU32, isa::temp_dst(t, minify), sz, {}, with_swz(lod, rep_of(lod.swz, 0))));
+    emit(alu(Opc::kSelect, Type::kS32, isa::temp_dst(t, minify), isa::temp(t), konst(1), isa::temp(t), Cond::kLt));
+    emit(alu(Opc::kMov, Type::kU32, d, {}, {}, isa::temp(t)));
+    return true;
+}
+
+Src Cg::drv_src(uint8_t kind, uint8_t unit) {
+    for (uint32_t i = 0; i < _s.drv.size(); ++i)
+        if (_s.drv[i].kind == kind && _s.drv[i].unit == unit) return isa::uniform(_s.drv_base + i);
+    fail("driver uniform");
+    return {};
 }
 
 bool Cg::inst(const sh::Inst& in) {

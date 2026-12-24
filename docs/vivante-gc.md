@@ -175,7 +175,16 @@ samplers: the reference, divided by q for TXP and clamped to [0, 1], goes to src
 becomes TEXLDLPCF with the LOD in src1 as well as in .w (its form has src1, Mesa etnaviv.xml); else the shader compares
 it with SET against the texel's x and applies the swizzle, as Mesa's nir_lower_tex_shadow.
 Vertex shaders have no derivatives: TEX becomes TEXLDL with LOD 0, TEX_ID is the unit plus the vertex base.
-Declined: TXD, TXF, TXS, gather, LOD queries, texel offsets, integer, rectangle and cube map array targets.
+TXD becomes TEXLDD with the positions one pixel over (coordinates plus the derivatives) in src1 and src2, as Mesa's
+legalize_txd_derivatives, and TEXLDGPCF with the reference in .w for TE comparisons. TXS and TXF need integers
+(HALTI2): TXS shifts the base level's size, a driver uniform per unit, by the LOD (at least 1, layers unshifted);
+TXF becomes TEXLDL at the texel centres of the level, (i + 0.5) / size (Mesa lower_txf), through a spare TE unit of the
+stage (the highest one no sampler takes) that the driver sets to the texture with nearest filters and levels, no bias
+and the whole LOD range, so that the sampler's filters, bias and LOD clamps do not apply. Rectangles and samplers with
+unnormalized coordinates scale the coordinates (and TXD's derivatives) by the base level's 1 / size, another driver
+uniform (CgOptions::tex for unnormalized samplers). Driver uniforms sit between the uniform inputs and the immediates
+(Shader::drv, filled per draw).
+Declined: gather, LOD queries, texel offsets, integer and cube map array targets, TXF of cube maps.
 
 The vertex id input (HALTI2 and later) holds the float the FE fetched; the prologue converts it with F2I.
 The front face comes from internal register 0, 1.0 on the PA's CW faces (Mesa etnaviv_compiler_nir.c,
@@ -220,15 +229,19 @@ colour, component masks, logic ops, flat varyings, a uniform factor, the vertex 
 depth formats (none, D16, D24S8). Scenes without vertex buffers place vertices on a grid by the vertex id
 (indexed with a base vertex, or from a first vertex) or have no input at all. Some scenes clear a second time
 inside a scissor with the write masks, which the driver draws as a quad where the RS cannot. Textured scenes draw a quad whose texture coordinates give a chosen LOD (away from
-the level switches at 0 and ½), sampled with TEX, TXB, TXL or TXP in the fragment shader or TEX/TXL in the vertex
-shader, from a texture in the driver's layout (1D, 2D, 3D, cube map, 1D and 2D array, views of a range of layers or
-of one layer as a 2D texture; every format the chip samples, power-of-two or not, partial mip chains, base and max
-level, swizzles) or from a colour target BO. 3D textures change r along the minor axis below the LOD, cube maps map
+the level switches at 0 and ½), sampled with TEX, TXB, TXL, TXP or TXD (the quad's derivatives by ½, 1 or 2) in the
+fragment shader or TEX/TXL/TXD in the vertex shader, TXF (texels 2^-k a pixel apart, coordinates off the integers
+before F2I) and TXS from HALTI2, from a texture in the driver's layout (1D, 2D, 3D, cube map, 1D and 2D array,
+rectangle, views of a range of layers or of one layer as a 2D texture; every format the chip samples, depth formats
+included, power-of-two or not, partial mip chains, base and max level, swizzles) or from a colour or depth target
+BO. Depth textures sample plain or compare with every function against a reference from -¼ to 1¼ over the quad, the
+texels often 0 or 1; before HALTI2 the reference sampler has the nearest filters the driver uses. Some 1D and 2D
+samplers take unnormalized coordinates (clamped, one filter, no mipmaps, as Vulkan has them). 3D textures change r along the minor axis below the LOD, cube maps map
 the face coordinates of a random face to directions that may reach the neighbouring faces, array layers change by
 1/8 a pixel with centres 3/32 off the rounding points. Samplers vary wraps, filters, mip filters, bias, LOD range and
 seamless or separate cube faces.
 They check the format caps, the uploads read back and the declines of what the TE cannot sample; their colour matches
-within 1 everywhere (both filter in float), so no pixel may differ. Some get a second pass of the same vertices that meets the first in depth ties, and
+within 1 everywhere (both filter in float); at most 2 pixels may differ (TXD's positions lose bits in the difference). Some get a second pass of the same vertices that meets the first in depth ties, and
 some ask for something the driver has to decline. Vertices lie on the 1/16 pixel grid and w is a power of two, so
 coverage matches exactly; the tolerances are 2 (8-bit) or 1 (5/6-bit) for colour, 8 (D24) or 1 (D16) for depth.
 A few pixels per scene may differ where overlapping triangles share an edge (depth ties); scenes beyond the depth
@@ -274,6 +287,8 @@ PA and PE states) keep their old value. A draw goes through:
   trilinear filtering) and cube map (face by the major axis, GL 4.6 table 8.19; SEAMLESS_CUBE_MAP), arrays as the 3D
   type with TEXTURE_ARRAY (r rounded to a layer). Depth comparison of NTE_SAMPLER_BASELOD from HALTI2: the reference
   from src2.x clamped to [0, 1], compared with each texel's x before filtering; TEXLDLPCF takes its LOD from src1.x.
+  TEXLDD and TEXLDGPCF (reference in src0.w): the LOD from the positions in src1 and src2 minus the coordinates, cube
+  maps by the face coordinates of those positions on the lane's face.
   Errors: TEXLD in a vertex shader, TEXLDL on a comparing unit and TEXLDLPCF on one that does not, sampling a
   unit that is off or without a texture cache flush since the last draw, LOG_SIZE that does not match SIZE, features
   the core lacks.
@@ -333,7 +348,9 @@ the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer f
   - depth textures: what D16 and D24X8 return in y, z and w (the driver uses x only), D24X8 reading bits 8-31; the
     compare of BASELOD with the reference in src2.x (Mesa passes the comparator there), clamped, per texel before
     filtering, its result in x; TEXLDLPCF's LOD from src1 (Mesa puts it in .w and leaves src1 out before HALTI5,
-    the driver writes both).
+    the driver writes both);
+  - TEXLDD and TEXLDGPCF taking positions one pixel over rather than derivatives (Mesa's lowering), the LOD of cube
+    maps from the face coordinates of those positions (a secant, as the reference does), TEXLDGPCF's reference in .w.
 - Not implemented:
   - the BLT engine (GC7000 copies and clears; these cores have no RS and are not attached yet);
   - the PPU flop reset of some cores;

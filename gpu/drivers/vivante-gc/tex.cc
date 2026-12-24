@@ -105,7 +105,7 @@ bool tex_layout(const Ident& id, const P::Texture& t, TexLayout& l) {
     const uint32_t max = id.has(Feat::kTexture8k) ? 8192 : 2048;
     if (t.samples != 1 || t.driver_zs || t.stencil || !t.levels || t.levels > te::kLevels) return false;
     if (t.target != T::k1D && t.target != T::k2D && t.target != T::k3D && t.target != T::kCube && t.target != T::k1DArray &&
-        t.target != T::k2DArray)
+        t.target != T::k2DArray && t.target != T::kRect)
         return false;
     if (!t.width || !t.height || !t.depth || t.width > max || t.height > max || t.depth > max || !tex_format(id, t.fmt, l.fmt))
         return false;
@@ -163,9 +163,11 @@ uint32_t tex_fix(const Ident& id, const P::TexBinding& b) {
         identity &= swz[k] == k;
     }
     // HALTI2 compares in the TE (Mesa etnaviv_context.c etna_get_fs)
+    // Unnormalized coordinates scaled in the shader
+    const uint32_t un = b.samp.unnormalized ? kTexUnnormalized : 0;
     if (b.samp.compare <= static_cast<uint32_t>(abi::PipeCompare::kAlways))
-        return id.halti() >= 2 ? kTexHwCompare : kTexCompare | b.samp.compare << 16 | tex_swizzle(swz);
-    return !identity && id.halti() < 0 ? tex_swizzle(swz) : 0;
+        return un | (id.halti() >= 2 ? kTexHwCompare : kTexCompare | b.samp.compare << 16 | tex_swizzle(swz));
+    return un | (!identity && id.halti() < 0 ? tex_swizzle(swz) : 0);
 }
 
 const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& l, uint32_t gpu, uint32_t fix,
@@ -184,7 +186,6 @@ const char* tex_state(const Ident& id, const P::TexBinding& b, const TexLayout& 
     if (vol != l.is3d || !count || first > l.layers || count > l.layers - first || count != (cube ? 6 : arr || vol ? count : 1))
         return "texture view";
     if ((vol || arr) && id.halti() < 0) return "3D and array textures before HALTI0";
-    if (sm.unnormalized) return "unnormalized texture coordinates";
     const uint32_t w = minify(t.width, t.base_level), h = one ? 1 : minify(t.height, t.base_level);
     const uint32_t d = vol ? minify(t.depth, t.base_level) : arr ? count : 1;
     // Composed swizzle: the format's own, then the texture's; the shader applies it where the TE has none (before

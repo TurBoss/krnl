@@ -246,7 +246,9 @@ inline void Gpu::texture(const gcsim::TexReq& q, uint32_t out[4][gcsim::kLanes],
     const uint32_t q_last = static_cast<uint32_t>(std::ceil(lod_max));
     if (mipf && q_last > 13) return fail("LOD maximum beyond the LOD addresses");
     const uint32_t op = q.opcode;
-    if (op != 0x18 && op != 0x19 && op != 0x1b && op != 0x6f) return fail("texture opcode " + std::to_string(op) + " is not modelled");
+    if (op != 0x18 && op != 0x19 && op != 0x1a && op != 0x1b && op != 0x6f && op != 0x70)
+        return fail("texture opcode " + std::to_string(op) + " is not modelled");
+    const bool grad = op == 0x1a || op == 0x70;
     // Depth compare of NTE_SAMPLER_BASELOD from HALTI2 (Mesa etnaviv_context.c etna_get_fs), the reference in src2.x
     // (Mesa etnaviv_compiler_nir.c emit_tex); the result replaces x of each texel before filtering
     if (r.baselod & ~0x00710000u) return fail("BASELOD bits besides the compare are not modelled");
@@ -255,7 +257,9 @@ inline void Gpu::texture(const gcsim::TexReq& q, uint32_t out[4][gcsim::kLanes],
     if (cmp && core.halti < 2) return fail("depth compare before HALTI2");
     if (cmp && f.id != 0x10 && f.id != 0x11) return fail("depth compare of a colour format");
     if (cmp != (op == 0x6f) && (op == 0x6f || op == 0x1b)) return fail("TEXLDL and TEXLDLPCF on a unit that does or does not compare");
-    if (cmp && !q.use[2]) return fail("depth compare without a reference in src2");
+    if (cmp != (op == 0x70) && grad) return fail("TEXLDD and TEXLDGPCF on a unit that does or does not compare");
+    if (grad && (!q.use[1] || !q.use[2])) return fail("TEXLDD without the positions in src1 and src2");
+    if (cmp && !grad && !q.use[2]) return fail("depth compare without a reference in src2");
 
     // Per lane: texel space coordinates of the base level (cube maps: of the face the direction selects), the layer
     auto coord = [&](uint32_t c, uint32_t l) {
@@ -286,16 +290,37 @@ inline void Gpu::texture(const gcsim::TexReq& q, uint32_t out[4][gcsim::kLanes],
         return std::max(dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2], dy[0] * dy[0] + dy[1] * dy[1] + dy[2] * dy[2]);
     };
     if (op != 0x1b && op != 0x6f) {
-        if (!ps) return fail("implicit LOD in a vertex shader");
-        if (q.lanes != 0xfu) return fail("implicit LOD with lanes of the quad missing");
+        if (!ps && !grad) return fail("implicit LOD in a vertex shader");
+        if (q.lanes != 0xfu && !grad) return fail("implicit LOD with lanes of the quad missing");
+        // TEXLDD and TEXLDGPCF: the lane's positions one pixel over in src1 and src2 (Mesa legalize_txd_derivatives)
+        auto pos = [&](uint32_t s, uint32_t c, uint32_t l) {
+            const float v = f32(q.src[s][c][l]);
+            return std::isnan(v) ? 0.0f : std::min(std::max(v, -65536.0f), 65536.0f);
+        };
         for (uint32_t l = 0; l < gcsim::kLanes; ++l) {
             float dx[3] = {}, dy[3] = {};
-            if (cube) {
+            float px[3], py[3]; // the lane's derivatives of s, t, r (cube maps: of the direction)
+            for (uint32_t c = 0; c < 3; ++c) {
+                const float o = cube ? dir[l][c] : coord(c, l);
+                px[c] = grad ? pos(1, c, l) - o : (cube ? dir[1][c] - dir[0][c] : sc[1][c] - sc[0][c]);
+                py[c] = grad ? pos(2, c, l) - o : (cube ? dir[2][c] - dir[0][c] : sc[2][c] - sc[0][c]);
+            }
+            if (cube && grad) {
+                // Face coordinates of the positions one pixel over on the lane's face, differences
+                float a, b, ma;
+                for (uint32_t k = 0; k < 2; ++k) {
+                    float p3[3], (&d2)[3] = k ? dy : dx;
+                    for (uint32_t c = 0; c < 3; ++c) p3[c] = pos(1 + k, c, l);
+                    te_axes(p3, face[l], a, b, ma);
+                    const float inv = ma != 0.0f ? 0.5f / ma : 0.0f;
+                    d2[0] = (a * inv + 0.5f - sc[l][0]) * ext[0], d2[1] = (b * inv + 0.5f - sc[l][1]) * ext[1];
+                }
+            } else if (cube) {
                 // Face coordinate derivatives on the lane's own face (quotient rule)
                 float a, b, ma;
                 te_axes(dir[l], face[l], a, b, ma);
                 float ddx[3], ddy[3];
-                for (uint32_t c = 0; c < 3; ++c) ddx[c] = dir[1][c] - dir[0][c], ddy[c] = dir[2][c] - dir[0][c];
+                for (uint32_t c = 0; c < 3; ++c) ddx[c] = px[c], ddy[c] = py[c];
                 float da, db, dma;
                 const float inv = ma > 0.0f ? 0.5f / (ma * ma) : 0.0f;
                 te_axes(ddx, face[l], da, db, dma);
@@ -305,7 +330,7 @@ inline void Gpu::texture(const gcsim::TexReq& q, uint32_t out[4][gcsim::kLanes],
             } else {
                 for (uint32_t c = 0; c < 3; ++c) {
                     const float e = c == 2 && array ? 0.0f : ext[c];
-                    dx[c] = (sc[1][c] - sc[0][c]) * e, dy[c] = (sc[2][c] - sc[0][c]) * e;
+                    dx[c] = px[c] * e, dy[c] = py[c] * e;
                 }
             }
             const float r2 = rho2(dx, dy);
@@ -333,7 +358,8 @@ inline void Gpu::texture(const gcsim::TexReq& q, uint32_t out[4][gcsim::kLanes],
             lv[0] = std::min(static_cast<uint32_t>(std::floor(c)), q_last), lv[1] = std::min(lv[0] + 1, q_last);
             wl = c - std::floor(c);
         }
-        const float ref = cmp ? std::min(std::max(f32(q.src[2][0][l]), 0.0f), 1.0f) : 0.0f;
+        // TEXLDGPCF: the reference in src0.w (Mesa legalize_txd_comparator)
+        const float ref = cmp ? std::min(std::max(f32(q.src[op == 0x70 ? 0 : 2][op == 0x70 ? 3 : 0][l]), 0.0f), 1.0f) : 0.0f;
         auto compare = [&](float d) {
             switch (cfunc) {
             case 0: return ref <= d;

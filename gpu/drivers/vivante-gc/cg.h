@@ -31,9 +31,23 @@ struct Shader {
     gpu::Vec<uint32_t> code; // 4 words per instruction
     uint32_t temps = 0;
     // Uniforms in vec4s: constant buffers at cbuf_base (in the order of Module::cbufs), the uniform inputs from
-    // in_uniform_base (CgOptions::uniform_inputs in input order), then the immediates
+    // in_uniform_base (CgOptions::uniform_inputs in input order), the driver's from drv_base, then the immediates
     gpu::Vec<uint32_t> cbuf_base;
-    uint32_t in_uniform_base = 0, imm_base = 0;
+    uint32_t in_uniform_base = 0, drv_base = 0, imm_base = 0;
+    // Driver uniforms, a vec4 each, of a sampler unit of the module: kDrvTexSize the base level's width, height
+    // (1D arrays: layers), depth or layers, and the level count as integers (TXS at LOD 0); kDrvTexScale 1 / width,
+    // 1 / height of the base level as floats
+    enum : uint8_t { kDrvTexSize, kDrvTexScale };
+    struct Drv {
+        uint8_t kind, unit;
+    };
+    gpu::Vec<Drv> drv;
+    // TXF samples through a spare TE unit of the stage (TEX_ID) set to the texture of a module unit with nearest
+    // filters and levels, no bias and the whole LOD range
+    struct Fetch {
+        uint8_t unit, tex_id;
+    };
+    gpu::Vec<Fetch> fetch;
     gpu::Vec<uint32_t> imm; // 4 words per vec4
     uint32_t uniforms = 0;
     gpu::Vec<uint8_t> in_reg, out_reg; // temp of each Module input and output; kNoReg for uniform inputs
@@ -56,8 +70,9 @@ struct CgOptions {
 
 // What the shader does for the TE (Mesa etnaviv_nir_lower_texture.c: nir_lower_tex_shadow, swizzle_result): bits 0-11
 // the result components from the texel, 3 bits each (0-3 x-w, 4 zero, 5 one) with kTexSwizzle; the reference to src2
-// and TEXLDLPCF for TEXLDL with kTexHwCompare; the compare in the shader (PipeCompare in bits 16-18) with kTexCompare
-constexpr uint32_t kTexSwizzle = 1u << 12, kTexHwCompare = 1u << 13, kTexCompare = 1u << 14;
+// and TEXLDLPCF for TEXLDL with kTexHwCompare; the compare in the shader (PipeCompare in bits 16-18) with kTexCompare;
+// coordinates in texels scaled with kTexUnnormalized
+constexpr uint32_t kTexSwizzle = 1u << 12, kTexHwCompare = 1u << 13, kTexCompare = 1u << 14, kTexUnnormalized = 1u << 15;
 constexpr uint32_t tex_swizzle(const uint8_t s[4]) {
     return kTexSwizzle | s[0] | uint32_t{s[1]} << 3 | uint32_t{s[2]} << 6 | uint32_t{s[3]} << 9;
 }

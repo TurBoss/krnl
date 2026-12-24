@@ -759,6 +759,37 @@ void texture_cases() {
         check(fb::viv::cg_compile(cores()[0].lim, a, as) != nullptr, "cube map arrays, 3D and arrays declined before HALTI0");
         check((fb::viv::cg_compile(cores()[1].lim, a, as) != nullptr) == arr, "3D and arrays from HALTI0, no cube map arrays");
     }
+    // TXS: the driver uniform's base level size shifted by the LOD, at least 1, layers and the level count unshifted
+    for (const Core& core : cores()) {
+        if (!core.lim.ints()) continue;
+        using TT = sh::TexTarget;
+        for (const TT tt : {TT::k1D, TT::k2D, TT::k3D, TT::kCube, TT::k1DArray, TT::k2DArray, TT::kRect})
+            for (int32_t lod = 0; lod < 7; ++lod) {
+                sh::Module f;
+                f.stage = sh::Stage::kFragment;
+                const uint32_t o = f.output(sh::Sem::kColor, 0), t = f.temp(1);
+                f.sampler(3, tt);
+                sh::Inst& q = f.emit(sh::Op::kTxs, sh::rdst(t), sh::msrc(f.imm_u(static_cast<uint32_t>(lod), 0, 0, 0)));
+                q.unit = 3, q.target = tt;
+                f.emit(sh::Op::kMov, sh::odst(o), sh::rsrc(t));
+                Shader fs;
+                if (!check(!fb::viv::cg_compile(core.lim, f, fs), std::string(core.name) + ": TXS compiles")) continue;
+                check(fs.drv.size() == 1 && fs.drv[0].kind == Shader::kDrvTexSize && fs.drv[0].unit == 3, "TXS driver uniform");
+                gcsim::Machine sim;
+                sim.cfg = sim_config(core.lim);
+                sim.uniforms.assign(size_t{fs.uniforms} * 4, 0);
+                const uint32_t size[4] = {37, 21, 9, 5};
+                for (uint32_t c = 0; c < 4; ++c) sim.uniforms[size_t{fs.drv_base} * 4 + c] = size[c];
+                for (uint32_t i = 0; i < fs.imm.size(); ++i) sim.uniforms[size_t{fs.imm_base} * 4 + i] = fs.imm[i];
+                sim.reset();
+                check(sim.run(fs.code.data(), fs.instructions(), 0xf), std::string(core.name) + ": TXS runs");
+                const uint32_t mm = tt == TT::k1D || tt == TT::k1DArray ? 0x1 : tt == TT::k3D ? 0x7 : 0x3;
+                for (uint32_t c = 0; c < 4; ++c) {
+                    const uint32_t want = mm >> c & 1 ? std::max(size[c] >> lod, 1u) : size[c];
+                    check(sim.reg(fs.out_reg[0], c, 0) == want, std::string(core.name) + ": TXS value " + std::to_string(c) + " lod " + std::to_string(lod));
+                }
+            }
+    }
     // The vertex id: an F2I of the float the FE fetched, from HALTI2 where the cores have integers
     for (const Core& core : cores()) {
         sh::Module v;

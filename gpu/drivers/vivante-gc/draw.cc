@@ -325,6 +325,7 @@ abi::PipeTexTarget tex_target(S::TexTarget t) {
     case S::TexTarget::kCube: case S::TexTarget::kShadowCube: return T::kCube;
     case S::TexTarget::k1DArray: case S::TexTarget::kShadow1DArray: return T::k1DArray;
     case S::TexTarget::k2DArray: case S::TexTarget::kShadow2DArray: return T::k2DArray;
+    case S::TexTarget::kRect: case S::TexTarget::kShadowRect: return T::kRect;
     default: return T::k2D;
     }
 }
@@ -341,46 +342,61 @@ void tex_fixes(const Device& d, const P::State& st, const S::Module& m, uint32_t
         if (smp.unit < P::kMaxUnits && st.tex[stage][smp.unit].bound()) o.tex[smp.unit] = tex_fix(d.id, st.tex[stage][smp.unit]);
 }
 
-// Samplers of both stages: textures in the driver's layout, or colour targets and depth targets in a layout the TE reads
+// Samplers of both stages: textures in the driver's layout, or colour targets and depth targets in a layout the TE reads;
+// the spare units of TXF with the texture of their sampler unit
 bool plan_textures(FbDev* self, const Device& d, const P::State& st, Plan& p) {
     p.ntex = 0;
+    auto add = [&](uint32_t hw, const P::TexBinding& b, uint32_t fix) {
+        if (p.ntex >= te::kNUnits) return decline(self, "texture unit", hw);
+        if (b.tex.stencil) return decline(self, "stencil view");
+        TexUse& u = p.tex[p.ntex];
+        u = TexUse{};
+        TexLayout l;
+        if (b.tex.driver_layout) {
+            if (!tex_layout(d.id, b.tex, l) || b.tex.mem.size < l.size) return decline(self, "texture layout");
+            u.bytes = l.size;
+        } else if ((b.tex.driver_zs || (b.tex.tiling & ~0xffu) == kTilingTag) && b.tex.levels == 1 &&
+                   (b.tex.target == abi::PipeTexTarget::k2D || b.tex.target == abi::PipeTexTarget::kRect)) {
+            P::Surface s;
+            s.mem = b.tex.mem, s.fmt = b.tex.fmt, s.width = b.tex.width, s.height = b.tex.height, s.tiling = b.tex.tiling;
+            s.driver_zs = b.tex.driver_zs;
+            if (!target_of(s, b.tex.driver_zs, u.tgt) || !target_tex_layout(d.id, b.tex.fmt, u.tgt.s, l))
+                return decline(self, "render target in a layout the TE cannot read");
+            u.target = true, u.bytes = u.tgt.bytes;
+        } else {
+            return decline(self, "linear texture");
+        }
+        const uint32_t gpu = u.target ? u.tgt.gpu : gpu_addr(b.tex.mem.vram);
+        if (const char* why = tex_state(d.id, b, l, gpu, fix, u.s)) return decline(self, why);
+        u.hw = hw, u.off = u.target ? u.tgt.off : b.tex.mem.vram;
+        if (!reachable(u.off, u.bytes)) return decline(self, "display memory not mapped");
+        ++p.ntex;
+        return true;
+    };
     for (uint32_t pass = 0; pass < 2; ++pass) {
-        const uint32_t stage = pass ? P::kStageFs : 0u;
+        const uint32_t stage = pass ? P::kStageFs : 0u, base = pass ? 0 : g_lim.vs_sampler_base;
         const S::Module& m = pass ? *st.fs_ir : *st.vs_ir;
+        const Variant& v = *(pass ? p.fs : p.vs);
         for (const S::Sampler& smp : m.samplers) {
-            const uint32_t hw = smp.unit + (pass ? 0 : g_lim.vs_sampler_base);
+            const uint32_t hw = smp.unit + base;
             bool seen = false;
             for (uint32_t i = 0; i < p.ntex; ++i) seen |= p.tex[i].hw == hw;
             if (seen) continue;
-            if (smp.unit >= P::kMaxUnits || p.ntex >= te::kNUnits) return decline(self, "texture unit", smp.unit);
+            if (smp.unit >= P::kMaxUnits) return decline(self, "texture unit", smp.unit);
             const P::TexBinding& b = st.tex[stage][smp.unit];
             if (!b.bound()) return decline(self, "texture unit without a texture", smp.unit);
             if (b.tex.target != tex_target(smp.target)) return decline(self, "texture target", static_cast<uint32_t>(b.tex.target));
             if (b.samp.compare != abi::kPipeNone && !shadow(smp.target)) return decline(self, "comparison without a shadow sampler");
-            if (b.tex.stencil) return decline(self, "stencil view");
-            TexUse& u = p.tex[p.ntex];
-            u = TexUse{};
-            TexLayout l;
-            if (b.tex.driver_layout) {
-                if (!tex_layout(d.id, b.tex, l) || b.tex.mem.size < l.size) return decline(self, "texture layout");
-                u.bytes = l.size;
-            } else if ((b.tex.driver_zs || (b.tex.tiling & ~0xffu) == kTilingTag) && b.tex.levels == 1 &&
-                       b.tex.target == abi::PipeTexTarget::k2D) {
-                P::Surface s;
-                s.mem = b.tex.mem, s.fmt = b.tex.fmt, s.width = b.tex.width, s.height = b.tex.height, s.tiling = b.tex.tiling;
-                s.driver_zs = b.tex.driver_zs;
-                if (!target_of(s, b.tex.driver_zs, u.tgt) || !target_tex_layout(d.id, b.tex.fmt, u.tgt.s, l))
-                    return decline(self, "render target in a layout the TE cannot read");
-                u.target = true, u.bytes = u.tgt.bytes;
-            } else {
-                return decline(self, "linear texture");
-            }
-            const uint32_t gpu = u.target ? u.tgt.gpu : gpu_addr(b.tex.mem.vram);
-            const uint32_t fix = (pass ? p.fs : p.vs)->opt.tex[smp.unit];
-            if (const char* why = tex_state(d.id, b, l, gpu, fix, u.s)) return decline(self, why);
-            u.hw = hw, u.off = u.target ? u.tgt.off : b.tex.mem.vram;
-            if (!reachable(u.off, u.bytes)) return decline(self, "display memory not mapped");
-            ++p.ntex;
+            if (!add(hw, b, v.opt.tex[smp.unit])) return false;
+        }
+        // TXF: nearest texels and levels, no bias, the whole LOD range
+        for (const Shader::Fetch& f : v.sh.fetch) {
+            P::TexBinding b = st.tex[stage][f.unit];
+            b.samp = P::Sampler{};
+            b.samp.min = b.samp.mag = abi::PipeFilter::kNearest, b.samp.mip = abi::PipeMipFilter::kNearest;
+            b.samp.wrap[0] = b.samp.wrap[1] = b.samp.wrap[2] = abi::PipeWrap::kClampToEdge;
+            b.samp.min_lod = 0.0f, b.samp.cube_faces = true;
+            if (!add(f.tex_id, b, 0)) return false;
         }
     }
     return true;
@@ -542,6 +558,24 @@ bool uniforms(const P::State& st, const S::Module& ir, const Shader& sh, uint32_
         ++k;
     }
     for (uint32_t i = 0; i < sh.imm.size() && uint64_t{sh.imm_base} * 4 + i < u.size(); ++i) u[uint64_t{sh.imm_base} * 4 + i] = sh.imm[i];
+    // The texture of each driver uniform's unit: the TXS sizes at the base level, or the scale of unnormalized coordinates
+    for (uint32_t i = 0; i < sh.drv.size(); ++i) {
+        const P::TexBinding& b = st.tex[stage][sh.drv[i].unit];
+        uint32_t* w = &u[(uint64_t{sh.drv_base} + i) * 4];
+        const P::Texture& t = b.tex;
+        using T = abi::PipeTexTarget;
+        const uint32_t base = t.base_level < t.levels ? t.base_level : t.levels - 1;
+        const uint32_t last = t.max_level < t.levels - 1 ? t.max_level : t.levels - 1;
+        const uint32_t tw = t.width >> base ? t.width >> base : 1, th = t.height >> base ? t.height >> base : 1;
+        const uint32_t td = t.depth >> base ? t.depth >> base : 1;
+        if (sh.drv[i].kind == Shader::kDrvTexScale) {
+            w[0] = fbits(1.0f / static_cast<float>(tw)), w[1] = fbits(1.0f / static_cast<float>(th));
+            continue;
+        }
+        w[0] = tw, w[3] = (last > base ? last : base) - base + 1;
+        w[1] = t.target == T::k1DArray ? P::view_layers(t) : t.target == T::k1D ? 0 : th;
+        w[2] = t.target == T::k3D ? td : t.target == T::k2DArray ? P::view_layers(t) : 0;
+    }
     return true;
 }
 
