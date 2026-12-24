@@ -119,6 +119,7 @@ struct PassWords {
     // Visibility counters: 8 bytes per slot at isp_oclqry_base (agx_pipe.c:1393), zeroed before the pass; a
     // query sums the slots pass_query_boundary() reported for it
     uint32_t oq_slots = 0;
+    uint64_t oq_base = 0; // zeroed slots the caller keeps for reading back; 0: the backend allocates them per pass
     // Render command: samples per pixel, tile buffer bytes of a sample, PPP multisample control (agx_pipe.c:1381-1385)
     uint32_t samples = 1, sample_bytes = 0, sample_ctl = 0;
 };

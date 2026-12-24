@@ -1047,6 +1047,32 @@ void test_scratch(Rig& r) {
     serve_stacks(r, carg, 600, code, "compute");
 }
 
+// Visibility slots the pipe hooks keep for query results: the command points at them, no per-pass copy
+void test_query_slots(Rig& r) {
+    FakeFw& f = r.e.fw;
+    const bool g14x = r.c->mg == am::G::k14x;
+    uint64_t off = 0;
+    uint8_t* cpu = nullptr;
+    check(r.fw.sys_take(0x4000, off, cpu), "query memory");
+    const uint64_t va = r.fw.vram_va(off) + 0x100;
+    Inputs in;
+    make_inputs(in, 1, false, 5);
+    in.w.oq_base = va;
+    const size_t c0 = f.cmds.size();
+    uint64_t seq = 0;
+    const char* why = nullptr;
+    check(r.fw.submit_render(in.p, in.w, seq, &why) && r.fw.passed(seq), why ? why : "render with query slots");
+    const FakeFw::Cmd* d3 = find_cmd(f, "WorkCommand3D", c0);
+    if (!d3) return check(false, "3D command");
+    if (!g14x) {
+        EQ(d3->get("struct_2.visibility_result_buffer"), va, "visibility buffer of the hooks");
+        EQ(d3->get("struct_3.visibility_result_buffer"), va, "visibility buffer of the hooks, partial");
+    } else {
+        EQ(regs(*d3, "struct_3.register_count")[0x15311], va, "visibility register of the hooks");
+    }
+    r.fw.sys_give(off);
+}
+
 void test_rejects(Rig& r) {
     Inputs in;
     make_inputs(in, 1, false, 0);
@@ -1069,6 +1095,7 @@ void run_combo(const Combo& c) {
     test_render(r);
     test_compute_order(r);
     test_scratch(r);
+    test_query_slots(r);
     test_stamps(r);
     test_grow_tvb(r);
     test_fault(r);

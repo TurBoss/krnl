@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/apple-agx/encode.h"
+#include "drivers/apple-agx/hooks.h"
 #include "agx_sim.h"
 
 #include <cstdio>
@@ -47,6 +48,7 @@ void check_f(const char* name, float got, float want) {
 }
 
 constexpr uint64_t kUscBase = 0x100000000ull, kVramVa = 0x4000000000ull;
+uint8_t* g_fx_vram = nullptr;
 
 // GPU memory model: allocations at their addresses, gpu-srv memory at kVramVa
 struct Mock {
@@ -1752,7 +1754,165 @@ void t_tex_layout() {
 
 } // namespace
 
+// Occlusion and fence queries through the pipe hooks over a fake backend; the "hardware" adds a known count per slot
+struct FakeBackend {
+    struct Sub {
+        enc::PassWords w;
+        bool done = false;
+    };
+    std::vector<Sub> subs;
+    std::map<uint64_t, std::vector<uint8_t>> chunks; // gpu-srv offset -> memory
+    uint64_t next_off = 0x10000000, lost = 0;
+    int takes = 0, gives = 0;
+    static uint64_t count(size_t sub, uint32_t slot) { return 1000 * (sub + 1) + 3 * slot + 1; }
+    uint8_t* at(uint64_t va) {
+        const uint64_t off = va - kVramVa;
+        auto it = chunks.upper_bound(off);
+        if (it == chunks.begin()) return nullptr;
+        --it;
+        return off + 8 <= it->first + it->second.size() ? it->second.data() + (off - it->first) : nullptr;
+    }
+    // Runs submission i: adds to the slots, which the driver must have zeroed
+    void run(size_t i) {
+        Sub& s = subs[i];
+        if (s.done) return;
+        s.done = true;
+        for (uint32_t k = 0; k < s.w.oq_slots; ++k) {
+            uint8_t* p = at(s.w.oq_base + 8 * k);
+            if (!p) return check("slot memory", false);
+            uint64_t v;
+            std::memcpy(&v, p, 8);
+            v += count(i, k);
+            std::memcpy(p, &v, 8);
+        }
+    }
+};
+FakeBackend* g_be = nullptr;
+
+void t_queries() {
+    Fixture fx;
+    FakeBackend be;
+    g_be = &be;
+    Backend b;
+    b.gpu = fx.g;
+    b.submit = [](void*, const enc::Pass&, const enc::PassWords& w, uint64_t& seq) {
+        g_be->subs.push_back({w, false});
+        seq = g_be->subs.size();
+        return true;
+    };
+    b.passed = [](void*, uint64_t seq) { return !seq || g_be->subs[seq - 1].done; };
+    b.wait = [](void*, uint64_t seq) {
+        for (uint64_t i = 0; i < seq; ++i) g_be->run(i);
+    };
+    b.cpu = [](void*, uint64_t vram) { return g_fx_vram + vram; };
+    b.mem_take = [](void*, uint64_t bytes, uint64_t& off, uint8_t*& cpu) {
+        off = g_be->next_off, g_be->next_off += bytes, ++g_be->takes;
+        cpu = (g_be->chunks[off] = std::vector<uint8_t>(bytes, 0xa5)).data(); // stale data: zeroing is the driver's
+        return true;
+    };
+    b.mem_give = [](void*, uint64_t off) { g_be->gives += g_be->chunks.erase(off) ? 1 : 0; };
+    b.losses = [](void*) { return g_be->lost; };
+    g_fx_vram = fx.mock.vram.data();
+    fb::FbDev dev{};
+    check("hooks attach", attach_pipe(dev, b) && dev.pipe_query_create && dev.pipe_query_result);
+    abi::PipeCaps caps{};
+    dev.pipe_caps(&dev, caps);
+    check_eq("samples bits", caps.samples_bits, 64);
+    pp::State& st = *fx.st;
+    pp::Draw d;
+    d.count = 3;
+    auto draw = [&](pp::Query* q) {
+        st.count_samples = q != nullptr;
+        check("query draw", dev.pipe_draw(&dev, st, d));
+    };
+    auto result = [&](pp::Query* q, bool wait, uint64_t& v) { return dev.pipe_query_result(&dev, q, wait, v); };
+    using QT = abi::PipeQueryType;
+    check("unsupported types declined", !dev.pipe_query_create(&dev, QT::kTimeElapsed, 0) &&
+                                            !dev.pipe_query_create(&dev, QT::kSamplesPassed, 1));
+    pp::Query* q1 = dev.pipe_query_create(&dev, QT::kSamplesPassed, 0);
+    pp::Query* q2 = dev.pipe_query_create(&dev, QT::kSamplesPassed, 0);
+    // Two queries in one pass, a draw between them uncounted: slots 0 and 1
+    check("begin 1", dev.pipe_query_begin(&dev, q1));
+    check("second samples query refused", !dev.pipe_query_begin(&dev, q2));
+    draw(q1), draw(q1);
+    check("end 1", dev.pipe_query_end(&dev, q1));
+    draw(nullptr);
+    check("begin 2", dev.pipe_query_begin(&dev, q2));
+    draw(q2);
+    check("end 2", dev.pipe_query_end(&dev, q2));
+    uint64_t v = 0;
+    check("pending until the pass ran", result(q1, false, v) == fb::QueryState::kPending && be.subs.size() == 1);
+    check_eq("one pass, two slots", be.subs[0].w.oq_slots, 2);
+    be.run(0);
+    check("query 1 ready", result(q1, false, v) == fb::QueryState::kReady);
+    check_eq("query 1 value", v, FakeBackend::count(0, 0));
+    check("query 2 ready", result(q2, false, v) == fb::QueryState::kReady);
+    check_eq("query 2 value", v, FakeBackend::count(0, 1));
+    // Across passes, the begin in an open pass after an uncounted draw and the end before the next pass
+    draw(nullptr);
+    check("begin spanning", dev.pipe_query_begin(&dev, q1));
+    draw(q1);
+    dev.hw_flush(&dev);
+    draw(q1);
+    check("end spanning", dev.pipe_query_end(&dev, q1));
+    check("waited result", result(q1, true, v) == fb::QueryState::kReady);
+    check_eq("spanning value adds", v, FakeBackend::count(0, 0) + FakeBackend::count(1, 0) + FakeBackend::count(2, 0));
+    uint64_t total1 = v;
+    // Begun after another query's slot, open across a pass end: the next pass counts from its first slot
+    pp::Query* q3 = dev.pipe_query_create(&dev, QT::kSamplesPassed, 0);
+    check("q3", dev.pipe_query_begin(&dev, q3));
+    draw(q3);
+    check("q3 end", dev.pipe_query_end(&dev, q3));
+    check("begin after a slot", dev.pipe_query_begin(&dev, q1));
+    draw(q1);
+    const size_t pa = be.subs.size();
+    dev.hw_flush(&dev);
+    draw(q1);
+    check("end after a slot", dev.pipe_query_end(&dev, q1));
+    check("result after a slot", result(q1, true, v) == fb::QueryState::kReady);
+    total1 += FakeBackend::count(pa, 1) + FakeBackend::count(pa + 1, 0);
+    check_eq("open across a pass end", v, total1);
+    check("q3 result", result(q3, false, v) == fb::QueryState::kReady && v == FakeBackend::count(pa, 0));
+    dev.pipe_query_destroy(&dev, q3);
+    // Fence: available once the work before its end passed
+    pp::Query* f = dev.pipe_query_create(&dev, QT::kFence, 0);
+    draw(nullptr);
+    check("fence", dev.pipe_query_begin(&dev, f) && dev.pipe_query_end(&dev, f));
+    check("fence pending", result(f, false, v) == fb::QueryState::kPending);
+    be.run(be.subs.size() - 1);
+    check("fence ready", result(f, false, v) == fb::QueryState::kReady && v == 1);
+    // A reset between begin and the result loses it
+    check("lost begin", dev.pipe_query_begin(&dev, q2));
+    draw(q2);
+    check("lost end", dev.pipe_query_end(&dev, q2));
+    dev.hw_flush(&dev);
+    ++be.lost;
+    check("lost", result(q2, true, v) == fb::QueryState::kLost);
+    // Destroyed while its pass is queued, then many passes: the slot memory is reused
+    check("destroy begin", dev.pipe_query_begin(&dev, q2));
+    draw(q2);
+    check("destroy end", dev.pipe_query_end(&dev, q2));
+    dev.hw_flush(&dev);
+    dev.pipe_query_destroy(&dev, q2);
+    for (int i = 0; i < 40; ++i) {
+        check("loop begin", dev.pipe_query_begin(&dev, q1));
+        for (int k = 0; k <= i % 3; ++k) {
+            draw(q1);
+            dev.hw_flush(&dev);
+            total1 += FakeBackend::count(be.subs.size() - 1, 0);
+        }
+        check("loop end", dev.pipe_query_end(&dev, q1));
+        check("loop result", result(q1, true, v) == fb::QueryState::kReady);
+        check_eq("loop value", v, total1);
+    }
+    check_eq("one chunk of slot memory", be.takes, 1);
+    dev.pipe_query_destroy(&dev, q1);
+    dev.pipe_query_destroy(&dev, f);
+    g_be = nullptr;
+}
+
 int main() {
+    t_queries();
     t_draw_end_to_end(false);
     t_draw_end_to_end(true);
     t_variants_and_errors();

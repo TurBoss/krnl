@@ -20,6 +20,11 @@ struct Backend {
     bool (*passed)(void* ctx, uint64_t seq) = nullptr;
     void (*wait)(void* ctx, uint64_t seq) = nullptr;
     uint8_t* (*cpu)(void* ctx, uint64_t vram) = nullptr; // writable CPU view of gpu-srv memory
+    // Optional, occlusion queries: zeroed gpu-srv memory at offset off (Gpu::va gives its GPU address) until
+    // mem_give, and a count of commands the GPU lost since boot
+    bool (*mem_take)(void* ctx, uint64_t bytes, uint64_t& off, uint8_t*& cpu) = nullptr;
+    void (*mem_give)(void* ctx, uint64_t off) = nullptr;
+    uint64_t (*losses)(void* ctx) = nullptr;
 };
 
 // Installs the pipe hooks; the platform layer calls it once render submission works

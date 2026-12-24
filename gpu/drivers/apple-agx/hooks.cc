@@ -5,6 +5,7 @@
 #include "drivers/apple-agx/hooks.h"
 
 #include "common/mem.h"
+#include "core/util/range_heap.h"
 #include "drivers/apple-agx/format.h"
 
 namespace fb::apple_agx {
@@ -14,12 +15,44 @@ namespace {
 namespace pp = gpu::pipe;
 namespace sh = gpu::shader;
 
+// Occlusion queries: the encoder numbers visibility slots per pass (pass_query_boundary); each submitted pass gets
+// its zeroed slots in query memory, summed into the queries that counted there once the pass passed. Mesa keeps one
+// slot per query that the hardware adds to across passes instead (agx_query.c).
+struct QueryObj {
+    abi::PipeQueryType type;
+    uint64_t total = 0;
+    bool open = false, failed = false, fence_flush = false;
+    uint32_t start = 0;  // first slot of the open pass still to count
+    uint32_t refs = 0;   // slot ranges not summed yet
+    uint64_t losses = 0; // Backend::losses when the oldest unsummed range began
+    uint64_t fence = 0;
+};
+struct Seg {
+    QueryObj* q;
+    uint32_t first, last;
+};
+struct OqChunk {
+    uint64_t off = 0, va = 0, bytes = 0;
+    uint8_t* cpu = nullptr;
+    gpu::RangeHeap free;
+};
+struct PassRec {
+    uint64_t seq = 0, va = 0, bytes = 0;
+    uint8_t* cpu = nullptr;
+    OqChunk* chunk = nullptr;
+    gpu::Vec<Seg> segs;
+};
+
 struct PipeState {
     Backend b;
     enc::Pass pass;
     bool open = false;
     enc::ComputePass cpass; // dispatches since the last render pass
     uint64_t seq = 0; // fence of the last submitted pass
+    QueryObj* active = nullptr; // the open kSamplesPassed query
+    gpu::Vec<Seg> open_segs;    // its ranges in the open pass, from queries ended there
+    gpu::Vec<PassRec*> recs;
+    gpu::Vec<OqChunk*> chunks;
 };
 PipeState* g_pipe = nullptr; // pointer: no global destructor
 
@@ -39,17 +72,110 @@ bool flush_compute() {
     return ok;
 }
 
+uint64_t losses() { return g_pipe->b.losses ? g_pipe->b.losses(g_pipe->b.gpu.ctx) : 0; }
+
+// Slots of one pass: 256-byte granules of chunks taken as needed
+bool oq_take(PassRec& r, uint32_t slots) {
+    PipeState& p = *g_pipe;
+    r.bytes = (uint64_t{slots} * 8 + 255) & ~uint64_t{255};
+    for (OqChunk* c : p.chunks)
+        if ((r.va = c->free.alloc(r.bytes, 256))) {
+            r.chunk = c, r.cpu = c->cpu + (r.va - c->va);
+            return true;
+        }
+    auto* c = usr::make<OqChunk>();
+    if (!c) return false;
+    c->bytes = r.bytes > 0x10000 ? (r.bytes + 0x3fff) & ~uint64_t{0x3fff} : 0x10000;
+    if (!p.b.mem_take(p.b.gpu.ctx, c->bytes, c->off, c->cpu) || !(c->va = p.b.gpu.va(p.b.gpu.ctx, c->off)) ||
+        !c->free.init(c->va, c->bytes) || !p.chunks.push(c)) {
+        if (c->cpu) p.b.mem_give(p.b.gpu.ctx, c->off);
+        c->free.reset();
+        usr::destroy(c);
+        return false;
+    }
+    r.va = c->free.alloc(r.bytes, 256);
+    r.chunk = c, r.cpu = c->cpu + (r.va - c->va);
+    return r.va != 0;
+}
+
+void rec_free(PassRec* r) {
+    if (r->chunk) r->chunk->free.release(r->va, r->bytes);
+    r->segs.reset();
+    usr::destroy(r);
+}
+
+// Sums the slots of passed passes into their queries
+void oq_collect() {
+    PipeState& p = *g_pipe;
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < p.recs.size(); ++i) {
+        PassRec* r = p.recs[i];
+        if (!p.b.passed(p.b.gpu.ctx, r->seq)) {
+            p.recs[keep++] = r;
+            continue;
+        }
+        const volatile uint64_t* slot = reinterpret_cast<const volatile uint64_t*>(r->cpu);
+        for (const Seg& s : r->segs) {
+            if (!s.q) continue;
+            for (uint32_t k = s.first; k < s.last; ++k) s.q->total += slot[k];
+            --s.q->refs;
+        }
+        rec_free(r);
+    }
+    p.recs.resize(keep);
+}
+
+// Ends and submits a pass; the open query's slots and those of queries ended in it get their memory
+bool submit_pass(enc::Pass& pass, bool counted) {
+    PipeState& p = *g_pipe;
+    enc::PassWords w;
+    const char* why = nullptr;
+    uint64_t seq = 0;
+    if (!enc::pass_end(p.b.gpu, pass, w, &why)) return false;
+    QueryObj* a = counted ? p.active : nullptr;
+    if (a && w.oq_slots > a->start) {
+        if (!a->refs) a->losses = losses();
+        if (p.open_segs.push(Seg{a, a->start, w.oq_slots})) ++a->refs;
+        else a->failed = true;
+    }
+    if (a) a->start = 0;
+    PassRec* r = nullptr;
+    if (w.oq_slots && p.b.mem_take) {
+        r = usr::make<PassRec>();
+        if (!r || !oq_take(*r, w.oq_slots)) {
+            if (r) rec_free(r);
+            for (const Seg& s : p.open_segs)
+                if (s.q) --s.q->refs, s.q->failed = true;
+            p.open_segs.clear();
+            return false;
+        }
+        __builtin_memset(r->cpu, 0, w.oq_slots * 8u);
+        w.oq_base = r->va;
+    }
+    const bool ok = p.b.submit(p.b.gpu.ctx, pass, w, seq);
+    if (ok) p.seq = seq;
+    if (r) {
+        r->seq = seq;
+        for (const Seg& s : p.open_segs)
+            if (s.q && !r->segs.push(s)) --s.q->refs, s.q->failed = true;
+        if (!ok || !p.recs.push(r)) {
+            for (const Seg& s : r->segs) --s.q->refs, s.q->failed = true;
+            rec_free(r);
+        }
+    }
+    p.open_segs.clear();
+    return ok;
+}
+
 bool flush_render() {
     PipeState& p = *g_pipe;
     if (!p.open) return true;
     p.open = false;
-    if (!p.pass.draws && !p.pass.clear) return true;
-    enc::PassWords w;
-    const char* why = nullptr;
-    uint64_t seq = 0;
-    if (!enc::pass_end(p.b.gpu, p.pass, w, &why) || !p.b.submit(p.b.gpu.ctx, p.pass, w, seq)) return false;
-    p.seq = seq;
-    return true;
+    if (!p.pass.draws && !p.pass.clear) {
+        if (p.active) p.active->start = 0;
+        return true;
+    }
+    return submit_pass(p.pass, true);
 }
 
 // At most one kind of work is open: draws flush the dispatches before them and dispatches the open render pass
@@ -77,7 +203,7 @@ void caps(FbDev*, abi::PipeCaps& c) {
     c.max_vs_insts = c.max_fs_insts = c.max_temps = 0;
     c.max_point_size = fbits(511.95f), c.max_line_width = fbits(16.0f); // agx_pipe.c, 4:4 line width
     c.sample_counts = 1 | 2 | 4; // agx_pipe.c: 2 and 4 samples at the standard positions (agx_state.c:3258)
-    c.samples_bits = 0;          // no occlusion query hooks yet
+    c.samples_bits = g_pipe->b.mem_take ? 64 : 0; // 64-bit slots (mesa/main/queryobj.c:1333)
     c.max_aniso = 16;
     // Storage buffers and images in both graphics stages through device loads, stores and atomics, texture_load
     // and image_write
@@ -133,12 +259,7 @@ bool blit_region(FbDev*, const pp::Surface& ds, const pp::Surface& ss, const pp:
     const char* why = nullptr;
     bool empty = false;
     if (!flush() || !enc::pass_blit(ds, ss, b, p.pass, empty, &why)) return false;
-    if (empty) return true;
-    enc::PassWords w;
-    uint64_t seq = 0;
-    if (!enc::pass_end(p.b.gpu, p.pass, w, &why) || !p.b.submit(p.b.gpu.ctx, p.pass, w, seq)) return false;
-    p.seq = seq;
-    return true;
+    return empty || submit_pass(p.pass, false);
 }
 
 bool dispatch_supported(FbDev*, const pp::State& st, const pp::Dispatch& d) {
@@ -202,6 +323,103 @@ bool tex_copy(FbDev* self, const pp::Texture& t, uint32_t level, uint32_t layer,
     return true;
 }
 
+QueryObj* qobj(pp::Query* q) { return reinterpret_cast<QueryObj*>(q); }
+
+pp::Query* query_create(FbDev*, abi::PipeQueryType type, uint32_t stream) {
+    if (stream || (type != abi::PipeQueryType::kSamplesPassed && type != abi::PipeQueryType::kFence)) return nullptr;
+    QueryObj* o = usr::make<QueryObj>();
+    if (!o) return nullptr;
+    o->type = type;
+    return reinterpret_cast<pp::Query*>(o);
+}
+
+bool query_begin(FbDev*, pp::Query* q) {
+    PipeState& p = *g_pipe;
+    QueryObj& o = *qobj(q);
+    if (o.open || (o.type == abi::PipeQueryType::kSamplesPassed && p.active)) return false;
+    o.open = true;
+    if (o.type == abi::PipeQueryType::kSamplesPassed) {
+        o.start = p.open ? enc::pass_query_boundary(p.pass) : 0;
+        p.active = &o;
+    }
+    return true;
+}
+
+bool query_end(FbDev*, pp::Query* q) {
+    PipeState& p = *g_pipe;
+    QueryObj& o = *qobj(q);
+    if (!o.open) return false;
+    o.open = false;
+    if (o.type == abi::PipeQueryType::kFence) {
+        o.fence_flush = (p.open && (p.pass.draws || p.pass.clear)) || p.cpass.dispatches;
+        o.fence = p.seq, o.losses = losses();
+        return true;
+    }
+    p.active = nullptr;
+    const uint32_t e = p.open ? enc::pass_query_boundary(p.pass) : 0;
+    if (e > o.start) {
+        if (!o.refs) o.losses = losses();
+        if (!p.open_segs.push(Seg{&o, o.start, e})) return o.failed = true, false;
+        ++o.refs;
+    }
+    return true;
+}
+
+void query_destroy(FbDev* self, pp::Query* q) {
+    PipeState& p = *g_pipe;
+    QueryObj* o = qobj(q);
+    if (!o) return;
+    if (o->open) query_end(self, q);
+    for (Seg& s : p.open_segs)
+        if (s.q == o) s.q = nullptr;
+    for (PassRec* r : p.recs)
+        for (Seg& s : r->segs)
+            if (s.q == o) s.q = nullptr;
+    usr::destroy(o);
+}
+
+// The last pass with slots of o; 0 when none is left
+uint64_t last_seq(const QueryObj& o) {
+    uint64_t seq = 0;
+    for (const PassRec* r : g_pipe->recs)
+        for (const Seg& s : r->segs)
+            if (s.q == &o && r->seq > seq) seq = r->seq;
+    return seq;
+}
+
+QueryState query_result(FbDev*, pp::Query* q, bool wait, uint64_t& value) {
+    PipeState& p = *g_pipe;
+    QueryObj& o = *qobj(q);
+    if (o.type == abi::PipeQueryType::kFence) {
+        if (o.fence_flush) {
+            if (!flush()) return QueryState::kLost;
+            o.fence = p.seq, o.fence_flush = false;
+        }
+        if (o.fence && !p.b.passed(p.b.gpu.ctx, o.fence)) {
+            if (!wait) return QueryState::kPending;
+            p.b.wait(p.b.gpu.ctx, o.fence);
+        }
+        if (losses() != o.losses) return QueryState::kLost;
+        value = 1;
+        return QueryState::kReady;
+    }
+    for (const Seg& s : p.open_segs)
+        if (s.q == &o) {
+            if (!flush_render()) return QueryState::kLost;
+            break;
+        }
+    oq_collect();
+    if (o.refs) {
+        if (!wait) return QueryState::kPending;
+        if (const uint64_t seq = last_seq(o)) p.b.wait(p.b.gpu.ctx, seq);
+        oq_collect();
+        if (o.refs) return QueryState::kLost;
+    }
+    if (o.failed || losses() != o.losses) return QueryState::kLost;
+    value = o.total;
+    return QueryState::kReady;
+}
+
 } // namespace
 
 bool attach_pipe(FbDev& dev, const Backend& b) {
@@ -228,6 +446,10 @@ bool attach_pipe(FbDev& dev, const Backend& b) {
                            uint32_t w, uint32_t h, void* data) {
         return tex_copy(self, t, level, layer, x, y, w, h, nullptr, static_cast<uint8_t*>(data));
     };
+    if (b.mem_take && b.mem_give && b.losses) {
+        dev.pipe_query_create = query_create, dev.pipe_query_destroy = query_destroy;
+        dev.pipe_query_begin = query_begin, dev.pipe_query_end = query_end, dev.pipe_query_result = query_result;
+    }
     dev.pipe_native_only = true; // twiddled textures cannot be drawn in software
     return true;
 }

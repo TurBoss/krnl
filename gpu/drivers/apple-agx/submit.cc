@@ -518,9 +518,9 @@ bool Firmware::submit_render(const enc::Pass& p, const enc::PassWords& w, uint64
         return abort_submit(), fail(why, "out of memory");
     // Visibility counters start at zero (agx_pipe.c:1393)
     Obj oqb;
-    if (w.oq_slots && !sub_alloc(kUser, nullptr, uint64_t{w.oq_slots} * 8, 0x80, oqb))
+    if (w.oq_slots && !w.oq_base && !sub_alloc(kUser, nullptr, uint64_t{w.oq_slots} * 8, 0x80, oqb))
         return abort_submit(), fail(why, "out of memory");
-    const uint64_t oq_va = oqb.gpu;
+    const uint64_t oq_va = w.oq_base ? w.oq_base : oqb.gpu;
     const uint64_t tpc_bytes = align_up(tpc_size, uat::kPage);
     if (tpc_bytes > tpc_bytes_) {
         // Earlier renders may still use the old one (buffer.rs:585-602)

@@ -31,8 +31,8 @@ shader IR (`gpu/core/shader`), encoders of the descriptors and command words, im
 | `layout.h`, `layout.cc` | GPU tiled, twiddled and linear miptrees, compression metadata, CPU tile/detile, tile buffer layout |
 | `encode.h`, `encode.cc` | Draw encoder: program variants per key, uniforms, texture/sampler state, CF bindings, USC words, PPP state, VDM draws; passes with scissor/depth bias arrays, end-of-tile and background (clear, load) programs, ZLS words, depth/stencil layout |
 | `scratch.h`, `scratch.cc` | Spill stacks: per-core scratch buffer layout and block words (agx_scratch.c), the helper program that hands the blocks out (libagx helper.cl) |
-| `hooks.h`, `hooks.cc` | `attach_pipe(FbDev, Backend)`: pipe hooks (caps, formats, shaders, draw, clear, fences, twiddled texture upload/readback) over a render submission backend |
-| `test/encode_test.cc`, `run_encode.sh` | Draws encoded into mock GPU memory, decoded by hand from cmdbuf.xml; the referenced vertex, fragment, end-of-tile and background programs run on the interpreter with the inputs the decoded bindings select |
+| `hooks.h`, `hooks.cc` | `attach_pipe(FbDev, Backend)`: pipe hooks (caps, formats, shaders, draw, clear, fences, occlusion and fence queries, twiddled texture upload/readback) over a render submission backend |
+| `test/encode_test.cc`, `run_encode.sh` | Draws encoded into mock GPU memory, decoded by hand from cmdbuf.xml; the referenced vertex, fragment, end-of-tile and background programs run on the interpreter with the inputs the decoded bindings select; queries through the pipe hooks over a fake backend whose "hardware" adds known counts to stale slot memory (two queries in one pass, across passes, fences, losses, destroy while queued, slot reuse); hand mutations of the query code 12/12 |
 | `test/desc_test.cc`, `run_desc.sh` | Encoders against hand-decoded fields and bytes; layouts against Mesa's tables measured on Metal |
 | `test/agx_sim.h` | Interpreter written from the applegpu pseudocode, own field tables; registers past r0 start as a pattern, not zeros; a probe that skips one instruction's effect |
 | `test/isa_test.cc`, `run_isa.sh` | Hand-assembled encodings, encoder runs on the interpreter |
@@ -214,6 +214,15 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   index of a 64-bit slot (agx_state.c:3565-3700); consecutive counting draws share a slot, a non-counting draw or
   `pass_query_boundary()` (to be called at query begin and end) starts the next one. `PassWords::oq_slots` sizes
   the zeroed visibility buffer of the render command (`isp_oclqry_base`, agx_pipe.c:1393); a query sums its slots.
+- Query objects (`hooks.cc`, kSamplesPassed and kFence; other types stay with gpu-srv): when the `Backend` offers
+  `mem_take`/`mem_give`/`losses`, each submitted pass gets its slots from 64 KiB chunks of gpu-srv memory
+  (`PassWords::oq_base`, zeroed by the CPU before the submit, 256-byte granules), and the query records the slot
+  ranges between its begin and end (`pass_query_boundary()`, the rest of a pass when it ends while the query is
+  open). Once a pass passed its slots are added to the queries and the range is reused. A result flushes the open
+  pass if it holds the query's slots, waits for the last pass with its slots, and is lost when the backend's loss
+  count (failed commands, device lost) moved since the first unsummed range. Mesa uses one slot per query that the
+  hardware adds to across passes (agx_query.c); per-pass slots work whether the hardware adds or stores.
+  `samples_bits` 64 (64-bit slots, mesa/main/queryobj.c:1333).
 - Compute (`pipe_dispatch`, offered when the `Backend` has `submit_compute`): each dispatch appends a CDM launch to
   the open `ComputePass` (the stream starts with barrier 0x168, every launch ends with the full barrier 0xfffff
   and a terminate that the next dispatch rewrites into a stream link, libagx_dgc.h:223-412). Launch word 0 is the
@@ -280,9 +289,6 @@ device memory (src/poly, shared with Honeykrisp); the plan follows its structure
 ## Open before attach_pipe
 
 - Lossless compression of targets and depth (kept off while the CPU copies tile and detile).
-- Occlusion query objects: the render command carries the zeroed visibility buffer of `PassWords::oq_slots`
-  slots; query objects recording their slot ranges from `pass_query_boundary()` and summing them are missing.
-- Multisampling: caps keep `samples_bits` 0 until the occlusion query hooks exist.
 - Primitive and statistics queries, after the occlusion queries and with the geometry stages: Mesa counts them
   into query memory with shader atomics (fragment invocations in the FS prolog), a compute kernel over the draw
   parameters for the input assembly and vertex counts and the geometry emulation for clipping primitives
@@ -356,7 +362,8 @@ system memory resolving to their pages; barriers, stamp steps of 0x100, `passed`
 the helper program in the code heap, and per present core (24 of 4 clusters on G14X with gaps) a stack from the
 helper program run on the interpreter against the buffer in GPU memory, its blocks mapped inside the buffer, given
 back, the counts written to GPU memory; stacks replaced when larger, reused when smaller; a fault with pending stamps; a timeout; the blob checks;
-DestroyContext at teardown. At 2026-12-24 1495 checks, 3670 with spilling; mutation check of `fw.cc`/`submit.cc`/`fwmem.cc` 38/38
+DestroyContext at teardown; the visibility slots of the pipe hooks (`PassWords::oq_base`) in the command. At
+2026-12-24 1495 checks, 3670 with spilling, 3711 with the query slots; mutation check of `fw.cc`/`submit.cc`/`fwmem.cc` 38/38
 killed (first run 32/34: the survivors led to the doorbell routing check and the refusal reasons in the blob test)
 and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 
@@ -434,8 +441,9 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 - Clip distances: the hardware clipping against the clip group slots is not exercised by the interpreter (only
   the slots the vertex shader writes and the output select bits are tested); whether sparse plane bits compact
   the slots (planes up to the highest enabled one are always selected here, as Mesa does).
-- Occlusion: whether the hardware adds to the slot or stores the pass count (the buffer is zeroed first, which is
-  right for both), the slot size of 8 bytes, the counting mode values.
+- Occlusion: whether the hardware adds to the slot or stores the pass count (the slots are zeroed before each
+  pass, which is right for both), the slot size of 8 bytes, the counting mode values, CPU reads of the slots
+  through the write-combined gpu-srv mapping after the pass passed (with `agx.cached=1` they rely on coherency).
 - Texture ops: gradient order (Mesa's collect), query_lod results against GL's textureQueryLod (x for mipmap
   filters none and nearest), gather texel order (GL's (i0,j1), (i1,j1), (i1,j0), (i0,j0) assumed), the offset
   nibbles and their register after the reference, cube gradients done in the shader (Mesa notes that native cube

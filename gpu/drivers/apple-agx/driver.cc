@@ -400,6 +400,14 @@ void be_wait(void* ctx, uint64_t seq) {
     report(d);
 }
 
+bool be_mem_take(void* ctx, uint64_t bytes, uint64_t& off, uint8_t*& cpu) { return dev_of(ctx).fw.sys_take(bytes, off, cpu); }
+void be_mem_give(void* ctx, uint64_t off) { dev_of(ctx).fw.sys_give(off); }
+// Commands the firmware failed or lost
+uint64_t be_losses(void* ctx) {
+    const AgxDevice& d = dev_of(ctx);
+    return d.fw.stats().failed + (d.fw.lost() ? 1u : 0u);
+}
+
 bool sys_take(FbDev*, uint64_t bytes, uint64_t& off, uint8_t*& cpu) { return g_agx->fw.sys_take(bytes, off, cpu); }
 void sys_give(FbDev*, uint64_t off) { g_agx->fw.sys_give(off); }
 bool sys_map(FbDev*, const uint64_t* bus, uint32_t count, uint32_t page, uint8_t* cpu, uint64_t& off) {
@@ -414,6 +422,7 @@ bool attach(AgxDevice& d, const char*& why) {
     b.gpu.ctx = &d, b.gpu.alloc = be_alloc, b.gpu.code_alloc = be_code_alloc, b.gpu.code_free = be_code_free;
     b.gpu.va = be_va, b.gpu.cpu = be_cpu_const, b.gpu.usc_base = uva::kUscBase;
     b.submit = be_submit, b.submit_compute = be_submit_compute, b.passed = be_passed, b.wait = be_wait, b.cpu = be_cpu;
+    b.mem_take = be_mem_take, b.mem_give = be_mem_give, b.losses = be_losses;
     if (!attach_pipe(f, b)) return why = "pipe hooks", false;
     f.hw_sys_take = sys_take, f.hw_sys_give = sys_give, f.hw_sys_map = sys_map, f.hw_sys_unmap = sys_unmap;
     f.hw_sys_cpu = sys_cpu;
