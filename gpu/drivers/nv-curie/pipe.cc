@@ -13,6 +13,9 @@ uint32_t dma_gart(const CurieDev*) { return kHandle + kObjDma3d; } // the pipe's
 uint32_t dma_sem(const CurieDev*) { return kHandle + kObjSem; }
 volatile uint8_t* vram_cpu(CurieDev* d, uint32_t off) { return d->bar1 + off; }
 void fp_arena(const CurieDev* d, uint32_t& off, uint32_t& bytes) { off = d->fp_off, bytes = kFpArenaBytes; }
+bool query_area(const CurieDev* d, uint32_t& dma, uint32_t& off, uint32_t& bytes) {
+    return dma = kHandle + kObjQuery, off = d->query_off, bytes = kQueryBytes, true;
+}
 
 void attach_3d(CurieDev* d) { nv40::PipeHooks<CurieDev>::attach(d->base); }
 

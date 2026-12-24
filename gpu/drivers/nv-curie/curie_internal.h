@@ -22,6 +22,7 @@ struct CurieDev : nv::Gpu {
     uint32_t push_off = 0;   // push buffer, below the instance memory
     uint32_t cursor_off = 0; // 64x64 ARGB, premultiplied
     uint32_t sem_off = 0;    // 3D semaphores
+    uint32_t query_off = 0;  // occlusion query reports
     uint32_t fp_off = 0;     // fragment programs of draws
     uint32_t tile_regions = 0;
     // Push buffer state as the X driver keeps it, in words

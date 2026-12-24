@@ -155,8 +155,13 @@ void init_objects(CurieDev* d) {
     ramht_insert(d, kHandle + kObj3d, (is_nv40(d) ? kCtxGraph40 : kCtxValid | kCtxGraph04) | obj_at(d, kObj3d) >> 4);
     const uint32_t dma3d[4] = {kDmaInMemory | kDmaDw0, d->vram - 1, kDmaRw, kDmaRw};
     const uint32_t sem[4] = {kDmaInMemory | kDmaDw0 | (d->sem_off & 0xfffu) << 20, kSemBytes - 1, (d->sem_off & ~0xfffu) | kDmaRw, (d->sem_off & ~0xfffu) | kDmaRw};
-    for (uint32_t k = 0; k < 4; ++k) wr(d, kPramin + obj_at(d, kObjDma3d) + 4 * k, dma3d[k]), wr(d, kPramin + obj_at(d, kObjSem) + 4 * k, sem[k]);
-    for (uint32_t o = kObjDma3d; o <= kObjSem; ++o) ramht_insert(d, kHandle + o, (is_nv40(d) ? 0 : kCtxValid) | obj_at(d, o) >> 4);
+    const uint32_t query[4] = {kDmaInMemory | kDmaDw0 | (d->query_off & 0xfffu) << 20, kQueryBytes - 1, (d->query_off & ~0xfffu) | kDmaRw,
+                               (d->query_off & ~0xfffu) | kDmaRw};
+    for (uint32_t k = 0; k < 4; ++k) {
+        wr(d, kPramin + obj_at(d, kObjDma3d) + 4 * k, dma3d[k]), wr(d, kPramin + obj_at(d, kObjSem) + 4 * k, sem[k]);
+        wr(d, kPramin + obj_at(d, kObjQuery) + 4 * k, query[k]);
+    }
+    for (uint32_t o = kObjDma3d; o <= kObjQuery; ++o) ramht_insert(d, kHandle + o, (is_nv40(d) ? 0 : kCtxValid) | obj_at(d, o) >> 4);
 }
 
 // Tile regions as nouveau's FB and PGRAPH implementations count and copy them: 8 at 0x100240 on NV3x, NV40 and NV45,
@@ -364,7 +369,8 @@ bool open_card(CurieDev* d) {
     d->push_off = static_cast<uint32_t>(top - kPushBytes) & ~4095u;
     d->cursor_off = (d->push_off - kCursorBytes) & ~2047u;
     d->sem_off = (d->cursor_off - kSemBytes) & ~4095u;
-    d->fp_off = (d->sem_off - kFpArenaBytes) & ~4095u;
+    d->query_off = (d->sem_off - kQueryBytes) & ~4095u;
+    d->fp_off = (d->query_off - kFpArenaBytes) & ~4095u;
     d->usable = d->fp_off;
     d->base.pixels = reinterpret_cast<volatile uint32_t*>(d->bar1);
     if (d->ring) usr::KlogLine(*d->ring).s("[nv-curie] ").u(d->vram >> 20).s(" MB, crystal ").u(d->crystal).s(" kHz");

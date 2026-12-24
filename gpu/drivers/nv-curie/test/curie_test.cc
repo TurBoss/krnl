@@ -254,8 +254,9 @@ void test_board(const Board& bd) {
     check(d.push_off + C::kPushBytes <= g_emu.vram.size() - C::kRaminTop && d.cursor_off + C::kCursorBytes <= d.push_off, "areas %x %x", d.push_off,
           d.cursor_off);
     check(b.vram_bytes == d.usable && b.fb_bytes <= d.usable, "usable %x", d.usable);
-    check(d.sem_off + C::kSemBytes <= d.cursor_off && d.fp_off + C::kFpArenaBytes <= d.sem_off && d.usable == d.fp_off && !(d.fp_off & 63),
-          "3D areas %x %x", d.sem_off, d.fp_off);
+    check(d.sem_off + C::kSemBytes <= d.cursor_off && d.query_off + C::kQueryBytes <= d.sem_off && d.fp_off + C::kFpArenaBytes <= d.query_off &&
+              d.usable == d.fp_off && !(d.fp_off & 63),
+          "3D areas %x %x %x", d.sem_off, d.query_off, d.fp_off);
 
     // PGRAPH context of channel 0: the image with its initial values; NV4x: the program, loaded once and current
     check(d.ctx_3d && g_attach_3d == 1, "3D context %d, attached %u", d.ctx_3d, g_attach_3d);
@@ -287,6 +288,8 @@ void test_board(const Board& bd) {
         check(cls == (bd.chipset == 0x34 ? 0x0697u : bd.chipset < 0x40 ? 0x0397u : C::is_nv44(&d) ? 0x4497u : 0x4097u), "3D class %x", cls);
         const uint32_t sem0 = g_emu.inst(C::obj_at(&d, C::kObjSem)), sem2 = g_emu.inst(C::obj_at(&d, C::kObjSem) + 8);
         check((sem0 & 0xfff) == C::kDmaInMemory && (sem2 & ~0xfffu) + (sem0 >> 20) == d.sem_off, "semaphore DMA %x %x", sem0, sem2);
+        const uint32_t q0 = g_emu.inst(C::obj_at(&d, C::kObjQuery)), q2 = g_emu.inst(C::obj_at(&d, C::kObjQuery) + 8);
+        check((q0 & 0xfff) == C::kDmaInMemory && (q2 & ~0xfffu) + (q0 >> 20) == d.query_off, "query DMA %x %x", q0, q2);
     }
 
     // cursor: premultiplied, the partial alpha one higher; the position less the hotspot

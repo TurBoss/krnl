@@ -67,7 +67,7 @@ constexpr uint32_t kRaminTop = 1u << 20;
 
 // Objects: handle kHandle + index; NV40 objects are 32 bytes, NV30 ones 16 (xf86-video-nv)
 // 3D: the engine object, DMA objects of video memory and of the semaphores; the 2D ones need none
-enum Obj : uint32_t { kObjSurf2d, kObjRop, kObjPattern, kObjClip, kObjBlit, kObjGdi, kObjCount, kObjVram = kObjCount, kObjPush, kObj3d, kObjDma3d, kObjSem, kObjAll };
+enum Obj : uint32_t { kObjSurf2d, kObjRop, kObjPattern, kObjClip, kObjBlit, kObjGdi, kObjCount, kObjVram = kObjCount, kObjPush, kObj3d, kObjDma3d, kObjSem, kObjQuery, kObjAll };
 constexpr uint32_t kHandle = 0x80000010;
 constexpr uint32_t kCtxGraph04 = 0x00010000; // RAMHT context word of NV30: valid, PGRAPH, instance
 constexpr uint32_t kCtxGraph40 = 0x00100000; // NV40: PGRAPH in bits 20-22, channel 0, no valid bit
@@ -82,6 +82,7 @@ constexpr uint32_t kClsBlitSync = 0x9f; // image blit with the vsync wait of NV1
 constexpr uint32_t kPushBytes = 256u << 10;
 constexpr uint32_t kCursorBytes = 64 * 64 * 4;
 constexpr uint32_t kSemBytes = 4096, kFpArenaBytes = 256u << 10; // 3D semaphores, fragment programs of draws
+constexpr uint32_t kQueryBytes = 4096;                            // occlusion query reports, 16 bytes each
 constexpr uint32_t kFetch = 0x000f0078;  // CACHE1 DMA fetch: trigger at 128 bytes, 15 requests (xf86-video-nv)
 constexpr uint32_t kPush1Dma30 = 0x100, kPush1Dma40 = 0x10000;
 
