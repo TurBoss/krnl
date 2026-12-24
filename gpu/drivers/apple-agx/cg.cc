@@ -421,22 +421,31 @@ struct Isel {
             L.code.back().d16 = true;
             return ov16(h);
         };
+        // GL 4.6 eq. 8.6: the sampler bias adds to every LOD but texel fetches
+        const bool sbias = !txf && in.unit < 32 && (key.lod_bias >> in.unit & 1);
+        const Opd bias = sbias ? ou(uni(UniformKind::kLodBias, in.unit, 0, 0)) : Opd{};
+        auto biased = [&](Opd f) { return sbias ? ov(fadd(f, bias)) : f; };
         if (txf) {
             mode = isa::LodMode::kLodReg;
             lod = ov16(isrc(in.src[1], 0, Use::kReg).v);
         } else if (in.op == O::kTxb) {
             mode = isa::LodMode::kBiasReg;
-            lod = half_of(fsrc(in.src[1], 0));
+            lod = half_of(biased(fsrc(in.src[1], 0)));
         } else if (in.op == O::kTxl) {
             mode = isa::LodMode::kLodReg;
-            lod = half_of(fsrc(in.src[1], 0));
+            lod = half_of(biased(fsrc(in.src[1], 0)));
         } else if (!fs) {
             mode = isa::LodMode::kLodReg;
-            const uint32_t h = movi(0);
-            L.code.back().d16 = true;
-            lod = ov16(h);
+            if (sbias) {
+                lod = half_of(bias);
+            } else {
+                const uint32_t h = movi(0);
+                L.code.back().d16 = true;
+                lod = ov16(h);
+            }
         } else {
             out.derivs = true;
+            if (sbias) mode = isa::LodMode::kBiasReg, lod = half_of(bias);
         }
         Opd ref;
         if (tl.ref == kRefS1) {

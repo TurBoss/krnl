@@ -549,6 +549,55 @@ void t_points() {
     for (uint32_t l = 0; l < 3; ++l) check_f("point size", f(vsim.vary[l][16]), 3.5f);
 }
 
+// Sampler LOD bias: a uniform of sampling shaders only, clamped to +-16 (agx_state.c:511)
+void t_lod_bias() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    pp::Draw d;
+    d.count = 3;
+    enc::Pass pass;
+    const char* why = nullptr;
+    st.tex[pp::kStageFs][3].tex.fmt = abi::PipeFmt::kR8G8B8A8Unorm;
+    st.tex[pp::kStageFs][3].tex.mem = {0x20000, 64};
+    st.tex[pp::kStageFs][3].tex.width = st.tex[pp::kStageFs][3].tex.height = 4;
+    st.tex[pp::kStageFs][3].samp.lod_bias = -20.0f;
+    check("lod bias pass", enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why));
+    check_eq("bias of an unsampled unit: no variant", fx.mock.code_allocs, 2);
+    sh::Module m;
+    m.stage = sh::Stage::kFragment;
+    const uint32_t t = m.input(sh::Sem::kTexCoord, 0, sh::Interp::kNoPerspective);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    m.sampler(3, sh::TexTarget::k2D);
+    sh::Inst& tx = m.emit(Op::kTex, O(o), I(t));
+    tx.unit = 3, tx.target = sh::TexTarget::k2D;
+    enc::Shader* fs = enc::shader_create(m);
+    st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+    const bool drew = enc::draw(fx.g, pass, st, d, &why);
+    check("biased lookup drawn", drew);
+    if (!drew) std::printf("  why: %s\n", why ? why : "?");
+    enc::PassWords w;
+    check("lod bias pass end", enc::pass_end(fx.g, pass, w, &why));
+    const uint8_t* stream = fx.mock.at(w.vdm, 8);
+    if (drew && stream) {
+        Vdm v;
+        decode_draw(stream + decode_draw(stream, v), v);
+        const uint8_t* pw = fx.mock.at(v.ppp, v.ppp_words * 4);
+        const Usc fu = pw ? decode_usc(fx.mock, kUscBase + (uint64_t{decode_ppp(pw).fs[1]} >> 6 << 6)) : Usc{};
+        agxsim::Machine sim;
+        sim.lanes = 4;
+        load_uniforms(fx.mock, fu, sim);
+        int calls = 0;
+        sim.tex = [&](const agxsim::TexCall& c, uint32_t out[4]) {
+            ++calls;
+            check("biased implicit LOD", c.lod_mode == 5 && c.lod == -16.0f && c.texture == 3);
+            out[0] = out[1] = out[2] = out[3] = 0;
+        };
+        check("biased lookup runs", sim.run(code_at(fx.mock, kUscBase + fu.code)) && calls);
+    }
+    st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+    enc::shader_destroy(fx.g, fs);
+}
+
 // texture_load as the descriptor decoded by hand (cmdbuf.xml:283) selects: texel (x, y) of its first level
 struct TexModel {
     const Mock& m;
@@ -869,6 +918,7 @@ int main() {
     t_draw_end_to_end(true);
     t_variants_and_errors();
     t_points();
+    t_lod_bias();
     t_vertex_formats();
     t_tex_layout();
     t_load_pass();

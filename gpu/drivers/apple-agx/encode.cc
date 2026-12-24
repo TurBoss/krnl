@@ -19,6 +19,7 @@ struct Variant {
     VertexAttrib attribs[kMaxAttribs];
     RenderTarget rts[kMaxRenderTargets];
     bool clip_z = false, flat_colors = false, points = false;
+    uint32_t lod_bias = 0;
     gpu::Vec<sh::Io> link;
     bool compiled = false; // compile() ran; prog.error set when it failed
     Program prog;
@@ -76,7 +77,7 @@ bool same_rt(const RenderTarget& a, const RenderTarget& b) {
 }
 bool matches(const Variant& v, const Key& k) {
     if (v.clip_z != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.points != k.points ||
-        v.link.size() != k.link.size())
+        v.lod_bias != k.lod_bias || v.link.size() != k.link.size())
         return false;
     for (uint32_t i = 0; i < kMaxAttribs; ++i)
         if (!same_attrib(v.attribs[i], k.attribs[i])) return false;
@@ -97,7 +98,7 @@ Variant* variant(const Gpu& g, Shader& s, const sh::Module& m, const Key& k, con
         if (!v) return fail(why, "out of memory"), nullptr;
         for (uint32_t i = 0; i < kMaxAttribs; ++i) v->attribs[i] = k.attribs[i];
         for (uint32_t i = 0; i < kMaxRenderTargets; ++i) v->rts[i] = k.rts[i];
-        v->clip_z = k.clip_z_minus_one, v->flat_colors = k.flat_colors, v->points = k.points;
+        v->clip_z = k.clip_z_minus_one, v->flat_colors = k.flat_colors, v->points = k.points, v->lod_bias = k.lod_bias;
         bool ok = true;
         for (const sh::Io& io : k.link) ok &= v->link.push(io);
         if (!ok) {
@@ -413,6 +414,12 @@ bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp
             if (u.a >= pp::kMaxUnits) return fail(why, "texture unit");
             v = tex_size(st.tex[stage][u.a].tex, u.b);
             break;
+        case UniformKind::kLodBias: {
+            if (u.a >= pp::kMaxUnits) return fail(why, "texture unit");
+            const float b = st.tex[stage][u.a].samp.lod_bias; // agx_state.c:511 clamps to +-16
+            v = __builtin_bit_cast(uint32_t, b < -16.0f ? -16.0f : b > 16.0f ? 16.0f : b);
+            break;
+        }
         case UniformKind::kBaseInstance: v = d.base_instance; break;
         case UniformKind::kBlendColor:
             if (u.a >= 4) return fail(why, "blend constant");
@@ -655,12 +662,16 @@ bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
     if (st.ms.alpha_to_coverage || st.ms.alpha_to_one || st.ms.per_sample(pp::target_samples(st)) ||
         (st.ms.mask & ((1u << pp::target_samples(st)) - 1u)) != ((1u << pp::target_samples(st)) - 1u))
         return fail(why, "multisample state");
-    for (uint32_t s = 0; s < pp::kGfxStages; ++s)
-        for (uint32_t u = 0; u < pp::kMaxUnits; ++u)
-            if (st.tex[s][u].bound() && st.tex[s][u].samp.lod_bias != 0.0f) return fail(why, "sampler LOD bias");
     if (d.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4)
         return fail(why, "index size");
     return true;
+}
+
+uint32_t lod_bias_units(const pp::State& st, uint32_t stage, uint32_t sampled) {
+    uint32_t m = 0;
+    for (uint32_t u = 0; u < pp::kMaxUnits && u < 32; ++u)
+        if ((sampled >> u & 1) && st.tex[stage][u].bound() && st.tex[stage][u].samp.lod_bias != 0.0f) m |= 1u << u;
+    return m;
 }
 
 bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr, const char** why) {
@@ -679,6 +690,7 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     for (const sh::Io& l : pr.link) ok &= vk.link.push(l);
     Key fk;
     fk.flat_colors = flat_colors;
+    vk.lod_bias = lod_bias_units(st, 0, vs.sampled), fk.lod_bias = lod_bias_units(st, pp::kStageFs, fs.sampled);
     for (const sh::Io& l : pr.link) ok &= fk.link.push(l);
     if (!ok) return fail(why, "out of memory");
     for (uint32_t i = 0; i < st.ncolor && i < kMaxRenderTargets; ++i) {
@@ -953,7 +965,12 @@ bool zs_copy(const ZsLayout& l, PipeFmt fmt, uint8_t* image, uint32_t x, uint32_
 Shader* shader_create(const sh::Module& m) {
     if (m.stage != sh::Stage::kVertex && m.stage != sh::Stage::kFragment) return nullptr;
     Shader* s = usr::make<Shader>();
-    if (s) s->stage = m.stage;
+    if (!s) return nullptr;
+    s->stage = m.stage;
+    for (const sh::Inst& in : m.code)
+        if ((in.op == sh::Op::kTex || in.op == sh::Op::kTxb || in.op == sh::Op::kTxl || in.op == sh::Op::kTxp) &&
+            in.unit < 32)
+            s->sampled |= 1u << in.unit;
     return s;
 }
 

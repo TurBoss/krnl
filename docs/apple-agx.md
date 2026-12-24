@@ -72,6 +72,9 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   masks are the `st_tile` mask; RGB10A2, RG11B10F and RGB9E5 cannot be masked (layout.h) and are written whole
   from the loaded value. Reading or keeping tile contents makes the pass type translucent (agx_linker.c:219-226).
   The blend constant is `UniformKind::kBlendColor`, clamped to the target's kind.
+- Sampler LOD bias (GL 4.6 eq. 8.6): units whose sampler has a bias and that the shader samples are part of the
+  variant key; the bias (`UniformKind::kLodBias`, clamped to +-16 as agx_state.c:511) is added to the `txb` and
+  `txl` LOD and is the register bias (LOD mode 5) of implicit lookups, the explicit LOD of vertex shader lookups.
 - Spilling: when the linear scan runs out of registers, the single registers live there with the farthest interval
   end get 4-byte stack slots; defs store after them (loads and texture results after their wait), uses load into
   new registers before them, and allocation runs again. Groups read as a whole stay in registers. The program starts

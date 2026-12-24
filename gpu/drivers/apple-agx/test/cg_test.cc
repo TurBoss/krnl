@@ -67,6 +67,7 @@ struct Env {
     TexDims tex[16];
     bool vs = false;
     float fixed_point_size = 0.0f; // kPointSize b 0; b 1 reads kPointSizeAlways
+    float lod_bias[16] = {};       // sampler LOD bias per unit, the key's lod_bias has to match
     uint64_t cbuf_addr(uint32_t b) const { return 0x10000000ull + b * 0x100000ull; }
     uint64_t attr_addr(uint32_t a) const { return 0x200000000ull + a * 0x1000000ull; }
 };
@@ -82,6 +83,7 @@ uint32_t resolve(const Uniform& un, const Env& e) {
     case UniformKind::kCbufAddrHi: return static_cast<uint32_t>(e.cbuf_addr(un.a) >> 32);
     case UniformKind::kAttribAddrLo: return static_cast<uint32_t>(e.attr_addr(un.a));
     case UniformKind::kAttribAddrHi: return static_cast<uint32_t>(e.attr_addr(un.a) >> 32);
+    case UniformKind::kLodBias: return u(e.lod_bias[un.a]);
     case UniformKind::kTexSize: {
         const TexDims& d = e.tex[un.a];
         return un.b == 0 ? d.w : un.b == 1 ? d.h : un.b == 2 ? d.d : d.levels;
@@ -175,7 +177,10 @@ void ir_tex(void* user, const ip::TexReq& q) {
             if (L.layer >= 0) t.layer = t.txf ? q.src[0]->v[L.layer][l] & 0xffffu : layer_u16(f(q.src[0]->v[L.layer][l]));
             if (L.ref == -2) t.ref = f(q.src[1]->v[1][l]);
             else if (L.ref >= 0) t.ref = f(q.src[0]->v[L.ref][l]) / (L.ref == 3 ? 1.0f : qd);
-            if (q.op == Op::kTxb || q.op == Op::kTxl) t.lodb = f16(f(q.src[1]->v[0][l]));
+            // GL 4.6 eq. 8.6: the sampler bias adds to implicit, biased and explicit LODs
+            const float sb = t.txf ? 0.0f : e.lod_bias[q.unit];
+            if (q.op == Op::kTxb || q.op == Op::kTxl) t.lodb = f16(f(q.src[1]->v[0][l]) + sb);
+            else if (sb != 0.0f) t.lodb = f16(sb), t.mode = t.mode ? t.mode : 1;
             if (t.txf) t.ilod = q.src[1]->v[0][l] & 0xffffu;
             texel(t, o);
         }
@@ -1176,6 +1181,54 @@ void t_vs_points() {
     }
 }
 
+void t_lod_bias() {
+    // sampler LOD bias on unit 2 with implicit, biased and explicit LODs; unit 0 without bias
+    for (Op op : {Op::kTex, Op::kTxb, Op::kTxl, Op::kTxf}) {
+        sh::Module m = fs_module();
+        const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+        const uint32_t o = m.output(sh::Sem::kColor, 0), o1 = m.output(sh::Sem::kColor, 1);
+        const uint32_t t = m.temp(), q = m.temp();
+        const bool txf = op == Op::kTxf;
+        m.sampler(2, sh::TexTarget::k2D, txf ? sh::TexRet::kInt : sh::TexRet::kFloat);
+        m.sampler(0, sh::TexTarget::k2D);
+        if (txf) m.emit(Op::kF2I, D(t), sh::abs(I(a)));
+        else m.emit(Op::kMov, D(t), I(a));
+        m.emit(Op::kMul, D(q), I(a, sh::swz(2, 3, 0, 1)), sh::msrc(m.imm_f(3, 3, 3, 3)));
+        if (txf) m.emit(Op::kAnd, D(q, 0x1), sh::msrc(m.imm_u(3, 3, 3, 3)), R(t, sh::swz_rep(2)));
+        sh::Inst& i0 = m.emit(op, O(o), R(t), op == Op::kTex ? sh::Src{} : R(q));
+        i0.unit = 2, i0.target = sh::TexTarget::k2D;
+        sh::Inst& i1 = m.emit(Op::kTex, O(o1), R(t));
+        i1.unit = 0, i1.target = sh::TexTarget::k2D;
+        Key k = key_rts(2);
+        k.lod_bias = 1u << 2;
+        Env e;
+        e.lod_bias[2] = -1.75f;
+        Opts op_;
+        op_.tol = 1e-5f;
+        op_.is_float = !txf;
+        op_.mutations = op == Op::kTxl ? 30 : 0;
+        const char* n = op == Op::kTex ? "fs lod bias tex" : op == Op::kTxb ? "fs lod bias txb" : op == Op::kTxl ? "fs lod bias txl" : "fs lod bias txf";
+        run_fs(n, m, k, e, op_);
+    }
+    sh::Module m;
+    m.stage = sh::Stage::kVertex;
+    const uint32_t a0 = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t p = m.output(sh::Sem::kPosition, 0), v0 = m.output(sh::Sem::kGeneric, 0);
+    m.sampler(1, sh::TexTarget::k2D);
+    m.emit(Op::kMov, O(p), I(a0));
+    sh::Inst& tx = m.emit(Op::kTex, O(v0), I(a0));
+    tx.unit = 1, tx.target = sh::TexTarget::k2D;
+    Key k;
+    k.attribs[0].used = true, k.attribs[0].stride = 16;
+    k.lod_bias = 1u << 1;
+    Env e;
+    e.vs = true;
+    e.lod_bias[1] = 2.5f;
+    Opts op;
+    op.tol = 1e-5f;
+    run_vs("vs lod bias", m, k, e, op);
+}
+
 void t_vs_pressure() {
     sh::Module m;
     m.stage = sh::Stage::kVertex;
@@ -1552,6 +1605,7 @@ int main(int argc, char** argv) {
         t_fs_pressure();
         t_vs_basic();
         t_vs_pressure();
+        t_lod_bias();
         t_vs_points();
         t_vs_formats();
         t_vs_tex_cf();

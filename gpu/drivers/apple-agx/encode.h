@@ -48,6 +48,7 @@ struct Variant;
 // gpu::pipe::Shader of the driver: variants compiled per key at draw time from State::vs_ir / fs_ir
 struct Shader {
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
+    uint32_t sampled = 0; // texture units of sampled lookups (not texel fetches or size queries)
     Variant* variants = nullptr;
 };
 Shader* shader_create(const gpu::shader::Module& m);
