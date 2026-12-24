@@ -94,6 +94,7 @@ inline bool is_hda_pci(const abi::PciDevInfo& p) {
 
 size_t   probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards);
 SndDev*  probe_hda_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
+SndDev*  probe_virtio_snd_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 SndDev*  probe_ac97_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo);
 size_t   probe_rad1_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo, SndDev** out, size_t max_cards);
 SndDev*  probe_a64_audio(abi::IoRing& ring);

@@ -2595,6 +2595,7 @@ SND_DRV_OBJS := \
 	$(USER_DIR)/snd_apple_mca.o \
 	$(USER_DIR)/snd_hda.o \
 	$(USER_DIR)/snd_ac97.o \
+	$(USER_DIR)/snd_virtio.o \
 	$(USER_DIR)/snd_rad1.o \
 	$(USER_DIR)/snd_usb_audio.o \
 	$(USER_DIR)/snd_sb16.o \
@@ -2627,6 +2628,10 @@ $(USER_DIR)/snd_hda.o: snd/drivers/hda/driver.cc snd/drivers/hda/cnl.h snd/drive
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 
 $(USER_DIR)/snd_ac97.o: snd/drivers/ac97/driver.cc $(SND_DRV_H) $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
+
+$(USER_DIR)/snd_virtio.o: snd/drivers/virtio-snd/driver.cc user/common/virtio.h include/hw/virtio.h $(SND_DRV_H) $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Isnd -c $< -o $@
 

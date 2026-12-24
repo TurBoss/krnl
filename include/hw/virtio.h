@@ -61,7 +61,7 @@ inline constexpr uint16_t kVirtioNoVector = 0xFFFF;
 
 inline constexpr uint16_t kVirtioPciVendor = 0x1AF4, kVirtioPciNet = 0x1000, kVirtioPciBlk = 0x1001, kVirtioPciBalloon = 0x1002, kVirtioPciRng = 0x1005, kVirtioPci9p = 0x1009; // with legacy registers
 inline constexpr uint16_t kVirtioPciModern = 0x1040; // and the type
-inline constexpr uint16_t kVirtioIdNet = 1, kVirtioIdBlk = 2, kVirtioIdRng = 4, kVirtioIdBalloon = 5, kVirtioId9p = 9, kVirtioIdVsock = 19, kVirtioIdFs = 26;
+inline constexpr uint16_t kVirtioIdNet = 1, kVirtioIdBlk = 2, kVirtioIdRng = 4, kVirtioIdBalloon = 5, kVirtioId9p = 9, kVirtioIdVsock = 19, kVirtioIdSound = 25, kVirtioIdFs = 26;
 
 // Features of all devices
 inline constexpr uint64_t kVirtioFIndirect = 1ull << 28, kVirtioFEventIdx = 1ull << 29, kVirtioFVersion1 = 1ull << 32;
@@ -167,5 +167,49 @@ struct [[gnu::packed]] VirtioNetConfig {
     uint16_t status;
     uint16_t max_pairs;
 };
+
+// Sound: queue 0 has requests, 1 events, 2 samples to play and 3 to record
+inline constexpr uint16_t kVirtioSoundControl = 0, kVirtioSoundEvents = 1, kVirtioSoundTx = 2, kVirtioSoundRx = 3, kVirtioSoundQueues = 4;
+struct VirtioSoundConfig {
+    uint32_t jacks, streams, channel_maps;
+};
+enum VirtioSoundCode : uint32_t {
+    kVirtioSoundPcmInfo = 0x0100,
+    kVirtioSoundPcmSetParams = 0x0101,
+    kVirtioSoundPcmPrepare = 0x0102,
+    kVirtioSoundPcmRelease = 0x0103,
+    kVirtioSoundPcmStart = 0x0104,
+    kVirtioSoundPcmStop = 0x0105,
+    kVirtioSoundOk = 0x8000,
+    kVirtioSoundBadMessage = 0x8001,
+    kVirtioSoundUnsupported = 0x8002,
+    kVirtioSoundIoError = 0x8003,
+};
+struct VirtioSoundQuery { // of information; the answer is a code and `count` structures
+    uint32_t code, first, count, size;
+};
+struct [[gnu::packed]] VirtioSoundPcmInfo {
+    uint32_t function; // of HDA
+    uint32_t features;
+    uint64_t formats, rates; // bits by the numbers below
+    uint8_t direction, min_channels, max_channels, reserved[5];
+};
+static_assert(sizeof(VirtioSoundPcmInfo) == 32);
+inline constexpr uint8_t kVirtioSoundOutput = 0, kVirtioSoundInput = 1;
+struct VirtioSoundPcmRequest { // all but the first two
+    uint32_t code, stream;
+};
+struct VirtioSoundPcmParams {
+    VirtioSoundPcmRequest request;
+    uint32_t buffer_bytes, period_bytes, features;
+    uint8_t channels, format, rate, reserved;
+};
+static_assert(sizeof(VirtioSoundPcmParams) == 24);
+// Samples: the number of the stream in 32 bits, the data and this
+struct VirtioSoundPcmStatus {
+    uint32_t status, latency_bytes;
+};
+inline constexpr uint8_t kVirtioSoundU8 = 4, kVirtioSoundS16 = 5, kVirtioSoundS24Packed = 11, kVirtioSoundS32 = 17;
+inline constexpr uint32_t kVirtioSoundRates[] = {5512, 8000, 11025, 16000, 22050, 32000, 44100, 48000, 64000, 88200, 96000, 176400, 192000, 384000};
 
 } // namespace hw

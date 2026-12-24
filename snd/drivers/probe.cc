@@ -5,6 +5,7 @@
 #include "drivers/snd_drv.h"
 #include "common/pci_client.h"
 #include "common/read_all.h"
+#include "hw/virtio.h"
 
 namespace snd {
 namespace {
@@ -78,7 +79,8 @@ size_t probe_all_snd(abi::IoRing& ring, SndDev** out, size_t max_cards) {
                 if (is_hda_pci(pinfo)) d = probe_hda_pci(ring, pinfo);
                 else if (pinfo.vendor == abi::kPciVendSgi && pinfo.device == abi::kPciDevSgiRad1) {
                     added = probe_rad1_pci(ring, pinfo, out + found, max_cards - found);
-                } else d = probe_ac97_pci(ring, pinfo);
+                } else if (pinfo.vendor == hw::kVirtioPciVendor) d = probe_virtio_snd_pci(ring, pinfo);
+                else d = probe_ac97_pci(ring, pinfo);
             }
             for (size_t i = 0; i < found; ++i) {
                 if (out[i] == d) d = nullptr; // the AC'97 driver has one state
