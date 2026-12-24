@@ -2632,6 +2632,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .boot_report = boot_report,
         .cpu_reg_read = hal::x86::cpu_reg_read_op,
         .cpu_reg_write = hal::x86::cpu_reg_write_op,
+        .cpu_reg_kernel = hal::x86::cpu_reg_kernel_op,
         .sideband_read = hal::x86::sideband_read_op,
         .mtrr_add = [](hal::PhysAddr base, uint64_t size, hal::MemCacheType type) -> int32_t {
             return g_mtrr.add(base, size, static_cast<hal::x86::MtrrType>(type));

@@ -57,8 +57,19 @@ void hw_delay_us(uint32_t us) {
     while (g_hal->timer_now() < end) {}
 }
 
+bool hw_msr_read(uint32_t msr, uint64_t* v) { return cpu_reg_on(current_cpu(), msr, v, false, hal::LlcOp::kNone, true) == 0; }
+// Every online CPU gets the same value
+bool hw_msr_write_all(uint32_t msr, uint64_t v) {
+    bool ok = true;
+    for (const uint32_t cpu : g_online_cpus) {
+        uint64_t w = v;
+        ok &= cpu_reg_on(cpu, msr, &w, true, hal::LlcOp::kNone, true) == 0;
+    }
+    return ok;
+}
+
 constexpr agp::Hw g_hw{hw_cfg_read, hw_cfg_write, hw_cfg_write16, hw_cfg_write8, hw_present, hw_mmio_read, hw_mmio_write, hw_map, hw_unmap,
-                       hw_delay_us, nullptr, nullptr, nullptr};
+                       hw_delay_us, hw_msr_read, hw_msr_write_all, nullptr};
 
 struct Gart {
     uint32_t pid = 0;

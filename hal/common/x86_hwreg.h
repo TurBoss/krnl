@@ -51,6 +51,29 @@ inline int32_t cpu_reg_read_op(uint32_t reg, uint64_t* out) {
     return hal_rdmsr_safe(reg, out) == 0 ? kHwRegOk : kHwRegFault;
 }
 
+// The AMD K7's SYSCFG and IORRs, which an nForce AGP aperture needs (Linux 7.3 drivers/char/agp/nvidia-agp.c
+// nvidia_init_iorr :97-124); for the kernel only, never from a user request. SYSCFG: only MtrrVarDramEn (bit 20) changes.
+constexpr uint32_t kMsrK7Syscfg = 0xC0010010u, kMsrK7IorrFirst = 0xC0010016u, kMsrK7IorrLast = 0xC0010019u;
+constexpr int32_t k7_reg_check(bool amd, uint32_t family, uint32_t reg, bool write, uint64_t cur, uint64_t val) {
+    if (reg != kMsrK7Syscfg && (reg < kMsrK7IorrFirst || reg > kMsrK7IorrLast)) return kHwRegDenied;
+    if (!amd || family != 6u) return kHwRegAbsent;
+    if (write && reg == kMsrK7Syscfg && ((cur ^ val) & ~uint64_t{1u << 20})) return kHwRegDenied;
+    return kHwRegOk;
+}
+
+inline int32_t cpu_reg_kernel_op(uint32_t reg, uint64_t* val, bool write) {
+    if (!cpu_has_msr()) return kHwRegAbsent;
+    const CpuidRegs v = cpuid_native(nullptr, 0, 0);
+    const bool amd = v.b == 0x68747541u && v.d == 0x69746e65u && v.c == 0x444d4163u; // AuthenticAMD
+    const uint32_t family = cpuid_native(nullptr, 1, 0).a >> 8 & 0xfu;
+    if (const int32_t rc = k7_reg_check(amd, family, reg, false, 0, 0); rc != kHwRegOk) return rc;
+    uint64_t cur = 0;
+    if (hal_rdmsr_safe(reg, &cur) != 0) return kHwRegFault;
+    if (!write) return *val = cur, kHwRegOk;
+    if (const int32_t rc = k7_reg_check(amd, family, reg, true, cur, *val); rc != kHwRegOk) return rc;
+    return hal_wrmsr_safe(reg, *val) == 0 ? kHwRegOk : kHwRegFault;
+}
+
 inline int32_t cpu_reg_write_op(uint32_t reg, uint64_t value) {
     if (!msr_writable(reg)) return kHwRegDenied;
     if (!cpu_has_msr()) return kHwRegAbsent;

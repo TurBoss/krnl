@@ -630,6 +630,12 @@ g++ -std=c++20 -g -O1 -Wall -Wextra -Wno-missing-field-initializers -fsanitize=a
 build/test-llc
 rm -f build/test-llc
 
+echo "=== Kernel-only AMD K7 SYSCFG and IORR allow-list (host) ==="
+g++ -std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=undefined -Iinclude -I. \
+    -o build/test-k7-regs scripts/test-k7-regs.cc
+build/test-k7-regs
+rm -f build/test-k7-regs
+
 echo "=== x86 system clock from the cycle counters (host) ==="
 g++ -std=c++20 -g -O2 -Wall -Wextra -fsanitize=undefined -fno-sanitize-recover=undefined -Iinclude -pthread -o build/test-clock scripts/test-clock.cc
 build/test-clock

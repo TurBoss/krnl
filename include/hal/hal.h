@@ -460,6 +460,8 @@ struct HalOps {
     int32_t (*cpu_reg_read)(uint32_t reg, uint64_t* out) = nullptr;
     // Writes one of the few registers that set the speed of the calling CPU.
     int32_t (*cpu_reg_write)(uint32_t reg, uint64_t value) = nullptr;
+    // Kernel-only registers on the calling CPU, never for user requests (i386: the AMD K7 SYSCFG and IORRs).
+    int32_t (*cpu_reg_kernel)(uint32_t reg, uint64_t* val, bool write) = nullptr;
     // Kernel-only last-level cache monitoring on the calling CPU.
     int32_t (*llc)(LlcOp op, LlcCounters& counters) = nullptr;
     // Reads a platform sideband register; space is interpreted by the arch HAL (x86: AMD SMN).

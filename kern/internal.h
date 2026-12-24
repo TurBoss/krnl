@@ -803,7 +803,7 @@ struct alignas(64) PerCpu {
     volatile uint32_t reg_req_seq = 0;
     volatile uint32_t reg_ack_seq = 0;
     uint32_t reg_num = 0;
-    bool reg_write = false;
+    bool reg_write = false, reg_kernel = false;
     hal::LlcOp llc_op = hal::LlcOp::kNone;
     bool llc_active = false;
     hal::LlcCounters llc{};
@@ -1444,7 +1444,9 @@ int32_t dev_map_alloc(Task* t, hal::PhysAddr pa, uint64_t bytes, uint32_t attr, 
                       hal::VirtAddr required_va = 0);
 void pci_map_bar(Task* t, const PciDevice& d, uint32_t n, bool wc, abi::PciBar& out);
 int32_t hw_reg_status(int32_t rc);
-int32_t cpu_reg_on(hal::CpuId cpu, uint32_t reg, uint64_t* val, bool write = false, hal::LlcOp llc = hal::LlcOp::kNone);
+// kernel: the HAL's kernel-only registers (cpu_reg_kernel), never set for user requests
+int32_t cpu_reg_on(hal::CpuId cpu, uint32_t reg, uint64_t* val, bool write = false, hal::LlcOp llc = hal::LlcOp::kNone,
+                   bool kernel = false);
 int32_t handle_affinity(Task* t, Task& target, const abi::Sqe& sqe, bool* should_resched);
 const abi::PciIrqRoute* pci_irq_route(const PciDevice& dev);
 bool pci_has_intx_status(const PciDevice& d);
@@ -1710,6 +1712,7 @@ inline void service_cpu_reg_request(hal::CpuId cpu_id) {
     if (req == __atomic_load_n(&pc.reg_ack_seq, __ATOMIC_RELAXED)) return;
     uint64_t v = pc.reg_val;
     if (pc.llc_op != hal::LlcOp::kNone) pc.reg_rc = llc_local(pc, pc.llc_op);
+    else if (pc.reg_kernel) pc.reg_rc = g_hal->cpu_reg_kernel(pc.reg_num, &v, pc.reg_write);
     else pc.reg_rc = pc.reg_write ? g_hal->cpu_reg_write(pc.reg_num, v) : g_hal->cpu_reg_read(pc.reg_num, &v);
     pc.reg_val = v;
     __atomic_store_n(&pc.reg_ack_seq, req, __ATOMIC_RELEASE);
