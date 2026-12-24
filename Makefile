@@ -3219,6 +3219,7 @@ FB_DRV_OBJS := \
 	$(USER_DIR)/fb_i965_i965_2d.o \
 	$(USER_DIR)/fb_virgl.o \
 	$(USER_DIR)/fb_virgl_hooks.o \
+	$(USER_DIR)/fb_virgl_2d.o \
 	$(USER_DIR)/fb_virgl_tgsi.o \
 	$(USER_DIR)/fb_virgl_pipe.o \
 	$(USER_DIR)/fb_virgl_venus.o \
@@ -3834,8 +3835,12 @@ $(USER_DIR)/fb_i965_%.o: gpu/drivers/intel-i965/%.cc $(I965_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c $< -o $@
 
-VIRGL_HDRS := $(wildcard gpu/drivers/virtio-gpu/*.h) $(FB_DRV_H) gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
+VIRGL_HDRS := $(wildcard gpu/drivers/virtio-gpu/*.h) include/hw/virtio_gpu.h $(FB_DRV_H) gpu/core/ir/ir.h gpu/core/state.h gpu/core/util/format.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h
 $(USER_DIR)/fb_virgl.o: gpu/drivers/virtio-gpu/driver.cc $(VIRGL_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
+
+$(USER_DIR)/fb_virgl_2d.o: gpu/drivers/virtio-gpu/scanout_2d.cc $(VIRGL_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
 

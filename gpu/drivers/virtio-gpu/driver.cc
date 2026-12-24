@@ -417,17 +417,17 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.dma_va = static_cast<uintptr_t>(va);
     d.dma_pa = pa;
 
-    // VirtIO 1.0 modern feature negotiation: require VIRTIO_F_VERSION_1 + VIRTIO_GPU_F_VIRGL.
+    // VirtIO 1.0 modern feature negotiation: VIRTIO_F_VERSION_1, and VIRTIO_GPU_F_VIRGL for 3D.
     w8(d.cfg + 0x14, 0u); // Reset
     mb();
     w8(d.cfg + 0x14, 1u | 2u); // ACK | DRIVER
     w32(d.cfg + 0x00, 0u); // device_feature_select = 0
     const uint32_t dev_f0 = r32(d.cfg + 0x04);
-    if ((dev_f0 & kVgpuFeatVirgl) == 0u) return nullptr; // Require VirGL 3D
+    const bool virgl = (dev_f0 & kVgpuFeatVirgl) != 0u; // else it shows a frame buffer only
     const bool has_edid = (dev_f0 & kVgpuFeatEdid) != 0u;
     d.has_blob     = (dev_f0 & kVgpuFeatResourceBlob) != 0u;
     d.has_ctx_init = (dev_f0 & kVgpuFeatContextInit) != 0u;
-    const uint32_t drv_f0 = kVgpuFeatVirgl |
+    const uint32_t drv_f0 = (virgl ? kVgpuFeatVirgl : 0u) |
                             (has_edid ? kVgpuFeatEdid : 0u) |
                             (d.has_blob ? kVgpuFeatResourceBlob : 0u) |
                             (d.has_ctx_init ? kVgpuFeatContextInit : 0u);
@@ -517,6 +517,8 @@ FbDev* probe_virtio_gpu_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
             }
         }
     }
+
+    if (!virgl) return vgpu_init_2d(&d, ring, w, h) ? &d.base : nullptr;
 
     // Lazy-map a real backing buffer matching vram_bytes so software fallbacks cannot fault.
     const size_t fb_bytes = static_cast<size_t>(w) * 4u * h;

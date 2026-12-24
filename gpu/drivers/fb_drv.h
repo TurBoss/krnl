@@ -193,6 +193,7 @@ struct FbDev {
     // Optional hotplug poll between requests. Refresh connector metadata only;
     // mode changes still go through the normal scanout allocation checks.
     void (*hw_poll_display)(FbDev* self, uint64_t now_us) = nullptr;
+    uint32_t display_poll_us = 50000; // between those polls
     // Optional driver-owned EDID bytes (128 * N), valid until the next poll.
     const uint8_t* edid_data = nullptr;
     size_t         edid_len  = 0;

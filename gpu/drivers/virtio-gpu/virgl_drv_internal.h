@@ -8,6 +8,7 @@
 #include "core/util/wait.h"
 #include "drivers/fb_drv.h"
 #include "drivers/virtio-gpu/virgl_internal.h"
+#include "hw/virtio_gpu.h"
 
 // Native VirtIO-GPU 3D (VirGL) Driver for QEMU virtio-gpu-gl-pci / virtio-vga-gl.
 // Implements VirtIO 1.0 modern PCI transport, VirGL context & 3D resources,
@@ -18,49 +19,11 @@
 
 namespace fb::virgl_drv {
 
+using namespace hw;
+
 
 constexpr uint16_t kVringDescFNext  = 1u;
 constexpr uint16_t kVringDescFWrite = 2u;
-
-// VirtIO-GPU feature bits & commands (linux/virtio_gpu.h)
-constexpr uint32_t kVgpuFeatVirgl        = 1u << 0;
-constexpr uint32_t kVgpuFeatEdid         = 1u << 1;
-constexpr uint32_t kVgpuFeatResourceBlob = 1u << 3;
-constexpr uint32_t kVgpuFeatContextInit  = 1u << 4;
-
-constexpr uint32_t kVgpuCmdGetDisplayInfo       = 0x0100u;
-constexpr uint32_t kVgpuCmdResourceCreate2d     = 0x0101u;
-constexpr uint32_t kVgpuCmdResourceUnref        = 0x0102u;
-constexpr uint32_t kVgpuCmdSetScanout           = 0x0103u;
-constexpr uint32_t kVgpuCmdResourceFlush        = 0x0104u;
-constexpr uint32_t kVgpuCmdTransferToHost2d     = 0x0105u;
-constexpr uint32_t kVgpuCmdResourceAttachBack   = 0x0106u;
-constexpr uint32_t kVgpuCmdGetCapsetInfo        = 0x0108u;
-constexpr uint32_t kVgpuCmdGetCapset            = 0x0109u;
-constexpr uint32_t kVgpuCmdGetEdid              = 0x010Au;
-constexpr uint32_t kVgpuCmdResourceCreateBlob   = 0x010Cu;
-constexpr uint32_t kVgpuCmdCtxCreate            = 0x0200u;
-constexpr uint32_t kVgpuCmdCtxAttachResource    = 0x0202u;
-constexpr uint32_t kVgpuCmdCtxDetachResource    = 0x0203u;
-constexpr uint32_t kVgpuCmdResourceCreate3d     = 0x0204u;
-constexpr uint32_t kVgpuCmdTransferFromHost3d   = 0x0206u;
-constexpr uint32_t kVgpuCmdSubmit3d             = 0x0207u;
-constexpr uint32_t kVgpuCmdUpdateCursor         = 0x0300u;
-constexpr uint32_t kVgpuCmdMoveCursor           = 0x0301u;
-constexpr uint32_t kVgpuFmtB8G8R8A8Unorm2d      = 1u;
-
-constexpr uint32_t kVgpuRespOkNoData      = 0x1100u;
-constexpr uint32_t kVgpuRespOkDisplayInfo = 0x1101u;
-constexpr uint32_t kVgpuRespOkCapsetInfo  = 0x1102u;
-constexpr uint32_t kVgpuRespOkCapset      = 0x1103u;
-constexpr uint32_t kVgpuRespOkEdid        = 0x1104u;
-constexpr uint32_t kVgpuResFlagY0Top      = 1u << 0;
-
-constexpr uint32_t kVgpuCapsetVirgl       = 1u;
-constexpr uint32_t kVgpuCapsetVirgl2      = 2u;
-constexpr uint32_t kVgpuCapsetVenus       = 4u;
-constexpr uint32_t kVgpuBlobMemGuest      = 1u;
-constexpr uint32_t kVgpuBlobFlagMappable  = 1u;
 
 // VirGL object types & commands (virgl_protocol.h / virgl_hw.h)
 constexpr uint32_t kVirglObjBlend          = 1u;
@@ -146,158 +109,6 @@ struct VirtqUsedElem {
     uint32_t len;
 };
 
-struct VgpuCtrlHdr {
-    uint32_t type;
-    uint32_t flags;
-    uint64_t fence_id;
-    uint32_t ctx_id;
-    uint8_t  ring_idx;
-    uint8_t  pad[3];
-};
-
-struct VgpuRect {
-    uint32_t x, y, width, height;
-};
-
-struct VgpuDisplayOne {
-    VgpuRect r;
-    uint32_t enabled, flags;
-};
-
-struct VgpuRespDisplayInfo {
-    VgpuCtrlHdr    hdr;
-    VgpuDisplayOne pmodes[16];
-};
-
-struct VgpuGetEdid {
-    VgpuCtrlHdr hdr;
-    uint32_t    scanout, padding;
-};
-
-struct VgpuRespEdid {
-    VgpuCtrlHdr hdr;
-    uint32_t    size, padding;
-    uint8_t     edid[1024];
-};
-
-struct VgpuGetCapsetInfo {
-    VgpuCtrlHdr hdr;
-    uint32_t    capset_index, padding;
-};
-
-struct VgpuRespCapsetInfo {
-    VgpuCtrlHdr hdr;
-    uint32_t    capset_id, capset_max_version, capset_max_size, padding;
-};
-
-struct VgpuGetCapset {
-    VgpuCtrlHdr hdr;
-    uint32_t    capset_id, capset_version;
-};
-
-struct VgpuRespCapset {
-    VgpuCtrlHdr hdr;
-    uint8_t     data[256];
-};
-
-struct VgpuVenusCaps {
-    uint32_t wire_format_version;
-    uint32_t vk_xml_version;
-    uint32_t vk_ext_command_serialization_spec_version;
-    uint32_t vk_mesa_venus_protocol_spec_version;
-    uint32_t supports_blob_id_0;
-};
-
-struct VgpuSetScanout {
-    VgpuCtrlHdr hdr;
-    VgpuRect    r;
-    uint32_t    scanout_id, resource_id;
-};
-
-struct VgpuResourceFlush {
-    VgpuCtrlHdr hdr;
-    VgpuRect    r;
-    uint32_t    resource_id, pad;
-};
-
-struct VgpuCtxCreate {
-    VgpuCtrlHdr hdr;
-    uint32_t    nlen, context_init;
-    char        debug_name[64];
-};
-
-struct VgpuCtxResource {
-    VgpuCtrlHdr hdr;
-    uint32_t    resource_id, pad;
-};
-
-struct VgpuResourceUnref {
-    VgpuCtrlHdr hdr;
-    uint32_t    resource_id, pad;
-};
-
-struct VgpuResourceCreate3d {
-    VgpuCtrlHdr hdr;
-    uint32_t    resource_id, target, format, bind;
-    uint32_t    width, height, depth, array_size;
-    uint32_t    last_level, nr_samples, flags, pad;
-};
-
-struct VgpuCmdSubmit3d {
-    VgpuCtrlHdr hdr;
-    uint32_t    size, pad;
-};
-
-struct VgpuResourceCreate2d {
-    VgpuCtrlHdr hdr;
-    uint32_t    resource_id, format, width, height;
-};
-
-struct VgpuMemEntry {
-    uint64_t addr;
-    uint32_t length, padding;
-};
-
-struct VgpuResourceAttachBacking {
-    VgpuCtrlHdr  hdr;
-    uint32_t     resource_id, nr_entries;
-    VgpuMemEntry entry;
-};
-
-struct VgpuResourceCreateBlob {
-    VgpuCtrlHdr  hdr;
-    uint32_t     resource_id;
-    uint32_t     blob_mem;
-    uint32_t     blob_flags;
-    uint32_t     nr_entries;
-    uint64_t     blob_id;
-    uint64_t     size;
-    VgpuMemEntry entry;
-};
-
-struct VgpuTransferToHost2d {
-    VgpuCtrlHdr hdr;
-    VgpuRect    r;
-    uint64_t    offset;
-    uint32_t    resource_id, padding;
-};
-
-struct VgpuTransferHost3d {
-    VgpuCtrlHdr hdr;
-    uint32_t x, y, z, width, height, depth;
-    uint64_t offset;
-    uint32_t resource_id, level, stride, layer_stride;
-};
-
-struct VgpuCursorPos {
-    uint32_t scanout_id, x, y, padding;
-};
-
-struct VgpuUpdateCursor {
-    VgpuCtrlHdr   hdr;
-    VgpuCursorPos pos;
-    uint32_t      resource_id, hot_x, hot_y, padding;
-};
 
 struct VirglVertex {
     float x, y, z, w;
@@ -379,6 +190,7 @@ extern VirtioGpuDev g_vgpu;
 
 bool vgpu_wait_used(VirtioGpuDev* d, uintptr_t used_va, uint16_t avail);
 bool vgpu_drain_ctrlq(VirtioGpuDev* d);
+bool vgpu_init_2d(VirtioGpuDev* d, abi::IoRing& ring, uint32_t w, uint32_t h); // scanout_2d.cc
 bool vgpu_send_cmd(VirtioGpuDev* d, const void* req, uint32_t req_len, void* resp, uint32_t resp_len);
 bool vgpu_submit_3d_ctx(VirtioGpuDev* d, uint32_t ctx_id, const uint32_t* words, uint32_t count);
 bool vgpu_init_venus(VirtioGpuDev* d, abi::IoRing& ring, uint32_t num_capsets);

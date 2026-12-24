@@ -92,6 +92,7 @@ Messages carry up to `kDrmShmMaxBytes` (64 KiB; 4 KiB on sparc, mips and 32-bit 
 | nv-fermi | hooks for 32 bpp, else 3D engine | 3D engine | 3D engine |
 | nv-tesla | hooks for 32 bpp, else 3D engine | 3D engine for 8888 targets, else CPU | as composite |
 | virtio-gpu (virgl) | host GPU on the screen, else CPU | host GPU on the screen, else CPU | as composite |
+| virtio-gpu without VirGL | CPU; changed rows of the screen go to the host 60 times a second | CPU | CPU |
 | matrox-mga, ati-radeon, amd-r300, amd-r600, intel-i915, intel-i965 | hooks for 32 bpp, else CPU | CPU; unscaled `kSrc` through the hooks | opaque 1 bpp through the mono hook, else CPU |
 | number9-i128 | BITBLT at 1, 2 and 4 bytes per pixel | CPU; unscaled `kSrc` through the hooks | CPU |
 | boot-fb, bochs-vbe | CPU | CPU | CPU |

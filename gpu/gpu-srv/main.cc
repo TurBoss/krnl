@@ -621,7 +621,6 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         cons_log(ring, "cannot register every device path", nullptr, nullptr, 0, "");
     cons_log(ring, "serving /dev/fb0 /dev/dri/card0 drv=", nullptr, nullptr, 0, dev && dev->name ? dev->name : "none");
 
-    constexpr uint32_t kDisplayPollUs = 50000;
     uint64_t next_display_poll = 0;
     constexpr uint32_t kRestMs = 50; // longer than a frame
     constexpr uint32_t kHeldMs = 1;  // until it looks again whether the GPU finished work of a held client
@@ -636,7 +635,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             const uint64_t now = usr::clock_us(ring);
             if (now >= next_display_poll) {
                 dev->hw_poll_display(dev, now);
-                next_display_poll = now + kDisplayPollUs;
+                next_display_poll = now + dev->display_poll_us;
             }
             display_wait_ms = (static_cast<uint32_t>(next_display_poll - now) + 999u) / 1000u;
         }
