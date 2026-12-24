@@ -1163,8 +1163,7 @@ endif
 	@cp $(USER_DIR)/bochs-vbe-drv.elf $(IMAGE_DIR)/ext2root/drv/bochs-vbe-drv
 	@cp $(USER_DIR)/virtio-gpu-drv.elf $(IMAGE_DIR)/ext2root/drv/virtio-gpu-drv
 	@set -e; for d in $(HWMON_CPU_DRVS) $(ACPI_DRVS) $(ISA_DRVS) $(APPLE_SMC_DRVS); do cp $(USER_DIR)/$$d.elf $(IMAGE_DIR)/ext2root/drv/$$d; done
-	@cp assets/font8x16.psf $(IMAGE_DIR)/ext2root/etc/font8x16.psf
-	@cp assets/font8x8.psf $(IMAGE_DIR)/ext2root/etc/font8x8.psf
+	@cp assets/console8x16.psf $(IMAGE_DIR)/ext2root/etc/console8x16.psf
 	@/sbin/mke2fs -q -t ext2 -b 4096 -O none,filetype -F -d $(IMAGE_DIR)/ext2root $(IMAGE_DIR)/ext2.img $(EXT2_SIZE_MIB)M
 	@dd if=$(IMAGE_DIR)/ext2.img of=$@ bs=512 seek=2048 conv=notrunc status=none
 	@python3 -c 'import struct; f=open("$@","r+b"); f.seek(446); p2=struct.pack("<BBBBBBBBII",0,0,0,0,0x83,0,0,0,2048,2048 * $(EXT2_SIZE_MIB)); f.write(bytes(16)+p2+bytes(32)+b"\x55\xaa"); f.close()'
@@ -1755,8 +1754,7 @@ pxe-stage: all $(EXT2_BIN_ELFS)
 	@cp $(USER_DIR)/ext2_ls.elf build/pxe-ext2/bin/ls
 	@cp $(USER_DIR)/ext2_ps.elf build/pxe-ext2/bin/ps
 	@cp $(USER_DIR)/bochs-vbe-drv.elf build/pxe-ext2/drv/bochs-vbe-drv
-	@cp assets/font8x16.psf build/pxe-ext2/etc/font8x16.psf
-	@cp assets/font8x8.psf build/pxe-ext2/etc/font8x8.psf
+	@cp assets/console8x16.psf build/pxe-ext2/etc/console8x16.psf
 	@/sbin/mke2fs -q -t ext2 -b 1024 -O none,filetype -F -d build/pxe-ext2 build/pxe/ext2-net.img 2048
 
 run-pxe: pxe-stage
@@ -2453,7 +2451,7 @@ $(USER_DIR)/nfs-srv.elf: fs/nfs-srv/main.cc user/common/mount_args.h user/common
 	$(CXX) $(USER_CXXFLAGS) -c fs/nfs-srv/main.cc -o $(USER_DIR)/nfs-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/nfs-srv.o $(USER_LIB)
 
-$(USER_DIR)/wm-srv.elf: gpu/wm-srv/main.cc gpu/wm-srv/region.h user/common/drm2d.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
+$(USER_DIR)/wm-srv.elf: gpu/wm-srv/main.cc user/common/psf_font.h user/common/read_all.h user/common/sort.h gpu/wm-srv/region.h user/common/drm2d.h user/common/vec.h user/common/ring_client.h user/common/shm_map.h $(ABI_HDRS) $(USER_LIB) $(USER_LD)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -c gpu/wm-srv/main.cc -o $(USER_DIR)/wm-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/wm-srv.o $(USER_LIB)
@@ -3868,7 +3866,7 @@ $(USER_DIR)/gpu-srv.elf: gpu/gpu-srv/main.cc $(GPU_SRV_HDRS) $(FB_DRV_OBJS) $(GP
 	$(CXX) $(USER_CXXFLAGS) -Igpu -Ii2c -c gpu/gpu-srv/main.cc -o $(USER_DIR)/gpu-srv.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/gpu-srv.o $(GPU_SRV_OBJS) $(FB_DRV_OBJS) $(GPU_CORE_OBJS) $(I2C_CORE_OBJS) $(RIVR_JIT_LIB) $(LIBCXX_LIB) $(LIBC_LIB) $(USER_LIB)
 
-$(USER_DIR)/term.elf: user/term/main.cc $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/terminal_input.h $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
+$(USER_DIR)/term.elf: user/term/main.cc user/common/psf_font.h user/common/read_all.h user/common/sort.h user/common/vec.h $(ABI_HDRS) user/common/ring_client.h user/common/shm_map.h user/common/terminal_input.h $(USER_LIB) $(USER_LD) $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) $(RIVR_SHELL_FLAGS) -c user/term/main.cc -o $(USER_DIR)/term.o
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/term.o $(USER_LIB)
@@ -4090,7 +4088,7 @@ $(USER_DIR)/boot/%.elf: $(USER_DIR)/%.elf
 	@mkdir -p $(dir $@)
 	@if [ -s $< ]; then $(BOOT_STRIP) -o $@ $<; else cp $< $@; fi
 
-$(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(BOOT_ELFS) assets/font8x16.psf assets/font8x8.psf $(USER_DIR)/.interactive_mode
+$(BUILD_DIR)/hal/boot_mods.o: hal/common/boot_mods.S $(BOOT_ELFS) assets/console8x16.psf assets/font8x8.psf $(USER_DIR)/.interactive_mode
 	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) $(RIVR_SHELL_FLAGS) $(HAL_PLATFORM_FLAGS) -I$(USER_DIR)/boot -I$(USER_DIR) -Iassets -Wa,-I$(USER_DIR)/boot -Wa,-I$(USER_DIR) -Wa,-Iassets -c $< -o $@
 

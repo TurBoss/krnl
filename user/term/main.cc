@@ -1,4 +1,4 @@
-// Framebuffer terminal emulator with PSF font rendering and VT100 escapes
+// Framebuffer terminal emulator for UTF-8 text with PSF font rendering and VT100 escapes
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,6 +6,7 @@
 #include "abi/endian.h"
 #include "abi/input.h"
 #include "abi/tty.h"
+#include "common/psf_font.h"
 #include "common/ring_client.h"
 #include "common/terminal_input.h"
 #include "usr/usr.h"
@@ -41,9 +42,11 @@ struct TermState {
     uint32_t cur_param = 0;
     bool has_param = false;
     bool private_csi = false;
+    utf8::Decoder text;
+    uint32_t last = 0, last_row = 0, last_col = 0; // the character that a combining mark belongs to, 0: none
 };
 
-// DRM/GEM/KMS state + RAM character-cell grid + PSF1 font loaded from filesystem.
+// DRM/GEM/KMS state + RAM character-cell grid + font loaded from the file system.
 int32_t  g_drm_fd = -1;
 uint32_t g_scanout_handle = abi::kDrmHandleScanout;
 uint32_t g_font_atlas = 0; // 1 bpp surface, kAtlasCols glyphs per row
@@ -51,54 +54,15 @@ uint32_t g_grid_cols = 0;
 uint32_t g_grid_rows = 0;
 
 constexpr uint32_t kFontW = 8u;
-constexpr uint32_t kMaxFontH = 16u;
 uint32_t g_font_h = 16u;
-uint8_t  g_font_glyphs[128u * kMaxFontH];
-constexpr uint32_t kAtlasCols = 16u, kAtlasRows = 8u;
-constexpr uint32_t kBlankCell = 0xffffu; // past the atlas: background only
+constinit usr::PsfFont g_font;
+constexpr uint32_t kAtlasCols = 16u;
+constexpr uint16_t kBlankCell = 0xffffu; // past the atlas: background only
 
-bool load_psf1_font(abi::IoRing& ring) {
-    static constexpr const char* kPaths[] = {
-        "/ext2/etc/font8x16.psf",
-        "/boot/font8x16.psf",
-    };
-    static uint8_t fbuf[4100];
-    for (const char* path : kPaths) {
-        int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
-        while (fd == abi::kErrAgain) fd = usr::p9_open(ring, path, abi::kOpenRead);
-        if (fd < 0) continue;
-        size_t total = 0;
-        while (total < sizeof(fbuf)) {
-            abi::Sqe rd = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(fd),
-                                        reinterpret_cast<uintptr_t>(fbuf + total),
-                                        static_cast<uint32_t>(sizeof(fbuf) - total), 0, 38);
-            rd.aux[1] = total;
-            int32_t n = usr::ring_call(ring, rd);
-            while (n == abi::kErrAgain) n = usr::ring_call(ring, rd);
-            if (n <= 0) break;
-            total += static_cast<size_t>(n);
-        }
-        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 39));
-        // PSF1 magic: 0x36, 0x04; byte 3 = charsize (8..16).
-        if (total >= 4u + 128u * 8u && fbuf[0] == 0x36u && fbuf[1] == 0x04u) {
-            const uint32_t ch_h = fbuf[3];
-            if (ch_h >= 8u && ch_h <= kMaxFontH && total >= 4u + 128u * ch_h) {
-                g_font_h = ch_h;
-                for (size_t i = 0; i < 128u * ch_h; ++i) g_font_glyphs[i] = fbuf[4u + i];
-                return true;
-            }
-        }
-    }
-    return false;
-}
-
-uint32_t glyph_cell(char c) {
-    const uint8_t uc = static_cast<uint8_t>(c);
-    return uc == ' ' ? kBlankCell : uc < 128u ? uc : static_cast<uint32_t>('?');
-}
+uint16_t glyph_cell(uint32_t c) { return c == ' ' ? kBlankCell : static_cast<uint16_t>(g_font.glyph(c)); }
 
 struct TermCell {
-    char     ch;
+    uint16_t glyph;
     uint8_t  fg_idx; // 0..7 = kAnsiColors, 8 = kDefaultFg
     uint8_t  bg_idx; // 0..7 = kAnsiColors, 8 = kDefaultBg
 };
@@ -138,7 +102,7 @@ uint32_t idx_to_rgb(uint8_t idx, bool is_fg) {
 void grid_clear_all() {
     for (uint32_t r = 0; r < g_grid_rows; ++r) {
         for (uint32_t c = 0; c < g_grid_cols; ++c) {
-            cell(r, c) = TermCell{' ', 8u, 8u};
+            cell(r, c) = TermCell{kBlankCell, 8u, 8u};
         }
         g_row_drawn[r] = 0;
         g_row_dirty[r] = 0;
@@ -260,23 +224,30 @@ int32_t watch_display_server(abi::IoRing& ring, uint32_t shm_id, const char* tex
 
 // Creates the glyph atlas of the loaded font.
 bool font_upload(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
+    const uint32_t rows = (g_font.count() + kAtlasCols - 1u) / kAtlasCols, row_bytes = kAtlasCols * g_font_h;
     abi::DrmReq gc{};
     gc.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate);
     gc.flags = abi::kGemFlag2d;
     gc.width = kAtlasCols * kFontW;
-    gc.height = kAtlasRows * g_font_h;
+    gc.height = rows * g_font_h;
     gc.fmt = static_cast<uint32_t>(abi::Fmt2d::kA1);
     abi::DrmResp gr{};
-    if (!drm_call(ring, shm_id, shm_buf, gc, &gr) || gr.handle == 0) return false;
+    if (rows == 0 || !drm_call(ring, shm_id, shm_buf, gc, &gr) || gr.handle == 0) return false;
     auto* cs = reinterpret_cast<uint8_t*>(shm_buf) + sizeof(abi::DrmReq);
-    const uint32_t bytes = kAtlasCols * gc.height, words = 8u + bytes / 4u;
-    const uint32_t hdr[8] = {abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexWrite, static_cast<uint16_t>(words)), gr.handle,
-                             0, 0, 0, 0, gc.width, gc.height};
-    for (uint32_t i = 0; i < 8u; ++i) abi::wr_le32(cs + i * 4u, hdr[i]);
-    for (uint32_t y = 0; y < gc.height; ++y)
-        for (uint32_t c = 0; c < kAtlasCols; ++c)
-            cs[32u + y * kAtlasCols + c] = g_font_glyphs[(y / g_font_h * kAtlasCols + c) * g_font_h + y % g_font_h];
-    if (!drm_submit(ring, shm_id, shm_buf, words * 4u)) return false;
+    constexpr uint32_t kHeader = 8u * 4u;
+    const uint32_t most = static_cast<uint32_t>(abi::kDrmShmMaxBytes - sizeof(abi::DrmReq) - kHeader) / row_bytes; // rows in a command
+    for (uint32_t row = 0; row < rows; row += most) {
+        const uint32_t n = rows - row < most ? rows - row : most, words = (kHeader + n * row_bytes) / 4u;
+        const uint32_t hdr[8] = {abi::gpu_cmd_hdr(abi::GpuCmdOp::kTexWrite, static_cast<uint16_t>(words)), gr.handle,
+                                 0, 0, 0, row * g_font_h, gc.width, n * g_font_h};
+        for (uint32_t i = 0; i < 8u; ++i) abi::wr_le32(cs + i * 4u, hdr[i]);
+        for (uint32_t i = 0; i < n * kAtlasCols; ++i) {
+            const uint32_t glyph = row * kAtlasCols + i;
+            for (uint32_t y = 0; y < g_font_h; ++y)
+                cs[kHeader + (i / kAtlasCols * g_font_h + y) * kAtlasCols + i % kAtlasCols] = glyph < g_font.count() ? g_font.rows(glyph)[y] : 0;
+        }
+        if (!drm_submit(ring, shm_id, shm_buf, words * 4u)) return false;
+    }
     g_font_atlas = gr.handle;
     return true;
 }
@@ -353,7 +324,7 @@ void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
         // Find last non-default cell on this row (including active text cursor cell).
         uint32_t last = 0;
         for (uint32_t c = 0; c < g_grid_cols; ++c) {
-            if (cell(r, c).ch != ' ' || cell(r, c).bg_idx != 8u) {
+            if (cell(r, c).glyph != kBlankCell || cell(r, c).bg_idx != 8u) {
                 last = c + 1u;
             }
         }
@@ -363,7 +334,7 @@ void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
             const TermCell& e = cell(r, c);
             const uint32_t fg = idx_to_rgb(e.fg_idx, true), bg = idx_to_rgb(e.bg_idx, false);
             const bool inverse = row_has_cur && c == g_cur_col;
-            text.add(c, r, glyph_cell(e.ch), inverse ? bg : fg, inverse ? fg : bg);
+            text.add(c, r, e.glyph, inverse ? bg : fg, inverse ? fg : bg);
         }
         // Clear any trailing cells left over from a previously longer line (zero VRAM reads).
         for (uint32_t c = last; c < g_row_drawn[r]; ++c) text.add(c, r, kBlankCell, kDefaultFg, kDefaultBg);
@@ -372,12 +343,11 @@ void term_flush(abi::IoRing& ring, uint32_t shm_id, char* shm_buf) {
     text.flush();
 }
 
-void draw_char(abi::IoRing& ring, int32_t /*dfd*/, uint32_t shm_id, char* shm_buf,
-               uint32_t /*pitch*/, uint32_t x, uint32_t y, char c, uint32_t fg, uint32_t bg) {
+void erase_char(abi::IoRing& ring, uint32_t shm_id, char* shm_buf, uint32_t x, uint32_t y, uint32_t fg, uint32_t bg) {
     const uint32_t col = x / kFontW;
     const uint32_t row = y / g_font_h;
     if (row < g_grid_rows && col < g_grid_cols) {
-        cell(row, col) = TermCell{c, rgb_to_idx(fg, true), rgb_to_idx(bg, false)};
+        cell(row, col) = TermCell{kBlankCell, rgb_to_idx(fg, true), rgb_to_idx(bg, false)};
         g_row_dirty[row] = 1;
         term_flush(ring, shm_id, shm_buf);
     }
@@ -407,7 +377,7 @@ void grid_scroll_line() {
         bool changed = (g_row_drawn[r] != g_row_drawn[r + 1u]);
         for (uint32_t c = 0; c < g_grid_cols; ++c) {
             const TermCell& nc = cell(r + 1u, c);
-            if (cell(r, c).ch != nc.ch || cell(r, c).fg_idx != nc.fg_idx ||
+            if (cell(r, c).glyph != nc.glyph || cell(r, c).fg_idx != nc.fg_idx ||
                 cell(r, c).bg_idx != nc.bg_idx) {
                 cell(r, c) = nc;
                 changed = true;
@@ -417,7 +387,7 @@ void grid_scroll_line() {
     }
     const uint32_t bot = g_grid_rows - 1u;
     for (uint32_t c = 0; c < g_grid_cols; ++c) {
-        cell(bot, c) = TermCell{' ', 8u, 8u};
+        cell(bot, c) = TermCell{kBlankCell, 8u, 8u};
     }
     if (g_row_drawn[bot] > 0) g_row_dirty[bot] = 1;
 }
@@ -431,8 +401,32 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
             ts.cy = (height >= g_font_h) ? (height - g_font_h) : 0u;
         }
     };
+    auto put = [&](uint32_t c) {
+        if (utf8::is_control(c)) return;
+        const uint32_t cells = utf8::width(c);
+        if (cells == 0) {
+            const uint32_t glyph = ts.last ? g_font.find(ts.last, c) : usr::PsfFont::kNoGlyph;
+            if (glyph != usr::PsfFont::kNoGlyph) cell(ts.last_row, ts.last_col).glyph = static_cast<uint16_t>(glyph), g_row_dirty[ts.last_row] = 1;
+            return;
+        }
+        if (ts.cx + cells * kFontW > width) {
+            ts.cx = 0;
+            ts.cy += g_font_h;
+            wrap_if_bottom();
+        }
+        const uint32_t col = ts.cx / kFontW, row = ts.cy / g_font_h;
+        ts.cx += cells * kFontW;
+        ts.last = 0;
+        if (row >= g_grid_rows || col + cells > g_grid_cols) return;
+        cell(row, col) = TermCell{glyph_cell(c), rgb_to_idx(ts.fg, true), rgb_to_idx(ts.bg, false)};
+        if (cells == 2) cell(row, col + 1u) = TermCell{kBlankCell, cell(row, col).fg_idx, cell(row, col).bg_idx};
+        g_row_dirty[row] = 1;
+        ts.last = c, ts.last_row = row, ts.last_col = col;
+    };
     for (size_t i = 0; s[i] != '\0'; ++i) {
         const char ch = s[i];
+        if (!utf8::is_tail(ch)) ts.text.flush(put);
+        if (static_cast<uint8_t>(ch) < ' ') ts.last = 0;
         if (ts.esc == TermState::EscState::kEsc) {
             if (ch == '[') {
                 ts.esc = TermState::EscState::kCsi;
@@ -511,7 +505,7 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
                 const uint32_t row = ts.cy / g_font_h;
                 if (row < g_grid_rows) {
                     for (uint32_t col = ts.cx / kFontW; col < g_grid_cols; ++col) {
-                        cell(row, col) = TermCell{' ', 8u, 8u};
+                        cell(row, col) = TermCell{kBlankCell, 8u, 8u};
                     }
                     g_row_dirty[row] = 1;
                 }
@@ -536,20 +530,12 @@ void term_write(abi::IoRing& ring, int32_t cfd, int32_t /*dfd*/, uint32_t shm_id
             wrap_if_bottom();
             continue;
         }
-        if (ts.cx + kFontW > width) {
-            ts.cx = 0;
-            ts.cy += g_font_h;
-            wrap_if_bottom();
+        if (ch == '\t') {
+            ts.cx = (ts.cx / kFontW / 8u + 1u) * 8u * kFontW;
+            if (ts.cx + kFontW > width) ts.cx = (width >= kFontW) ? (width - kFontW) : 0u;
+            continue;
         }
-        {
-            const uint32_t col = ts.cx / kFontW;
-            const uint32_t row = ts.cy / g_font_h;
-            if (row < g_grid_rows && col < g_grid_cols) {
-                cell(row, col) = TermCell{ch, rgb_to_idx(ts.fg, true), rgb_to_idx(ts.bg, false)};
-                g_row_dirty[row] = 1;
-            }
-        }
-        ts.cx += kFontW;
+        ts.text.feed(ch, put);
     }
     g_cur_col = ts.cx / kFontW;
     g_cur_row = ts.cy / g_font_h;
@@ -671,8 +657,9 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         }
     };
     show_surface();
-    const bool font_loaded = load_psf1_font(ring);
     usr::init_heap(&ring);
+    const bool font_loaded = g_font.load(ring);
+    if (font_loaded) g_font_h = g_font.height();
     if (!grid_alloc(width / kFontW, height / g_font_h)) {
         usr::queue_exit(ring, 4);
         abi::sys_ring_enter(&ring, 0);
@@ -692,8 +679,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         size_t old = usr::cstr_len(bar);
         if (old > g_grid_cols) old = g_grid_cols;
         const size_t bp = usr::fmt_buf(bar, " krnl term | %ux%ux%u | ANSI/VT100 ", width, height, depth);
-        for (size_t i = 0; i < bp && i < g_grid_cols; ++i) cell(0, i) = TermCell{bar[i], 0u, 6u};
-        for (size_t i = bp; i < old; ++i) cell(0, i) = TermCell{' ', 8u, 8u};
+        for (size_t i = 0; i < bp && i < g_grid_cols; ++i) cell(0, i) = TermCell{glyph_cell(static_cast<uint8_t>(bar[i])), 0u, 6u};
+        for (size_t i = bp; i < old; ++i) cell(0, i) = TermCell{kBlankCell, 8u, 8u};
         g_row_dirty[0] = 1;
     };
     if (!once_mode) {
@@ -863,7 +850,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             if (ch == '\b' || ch == 127) {
                 if (ts.cx >= kFontW) {
                     ts.cx -= kFontW;
-                    draw_char(ring, dfd, static_cast<uint32_t>(shm_id), shm_buf, pitch, ts.cx, ts.cy, ' ', ts.fg, ts.bg);
+                    erase_char(ring, static_cast<uint32_t>(shm_id), shm_buf, ts.cx, ts.cy, ts.fg, ts.bg);
                 }
             } else {
                 const char text[] = {ch, '\0'};
@@ -1157,7 +1144,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         bool have_bar = g_cur_row < rows;
         for (size_t i = 0; have_bar && i < g_grid_cols && bar[i]; ++i) {
             const auto& c = cell(0, i);
-            have_bar = c.ch == bar[i] && c.fg_idx == 0u && c.bg_idx == 6u;
+            have_bar = c.glyph == glyph_cell(static_cast<uint8_t>(bar[i])) && c.fg_idx == 0u && c.bg_idx == 6u;
         }
         if (!grid_resize(width / kFontW, rows)) {
             running = false;
@@ -1167,6 +1154,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         if (have_bar) update_bar();
         cursor_drawn = false;
         ts.cy = g_cur_row * g_font_h;
+        ts.last = 0;
         if (ts.cx + kFontW > width) ts.cx = 0;
         g_cur_col = ts.cx / kFontW;
         (void)font_upload(ring, static_cast<uint32_t>(shm_id), shm_buf);

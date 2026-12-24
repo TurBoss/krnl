@@ -925,7 +925,7 @@ on the session, `Ctrl-C`, and several sessions at once. Setup on real hardware: 
 - `kSigHup` (1). Tasks holding `kCapConsole` may send it like `SIGINT`, so cons-srv can hang up a session.
 - x86_64 now passes a kernel command line to `/proc/cmdline`: UEFI `LoadedImage` load options
   (UCS-2, read before `ExitBootServices`), Multiboot (`flags` bit 2), and the Linux boot protocol
-  (`cmd_line_ptr` / `ext_cmd_line_ptr`). Only printable ASCII is kept, 255 bytes at most.
+  (`cmd_line_ptr` / `ext_cmd_line_ptr`). It is kept in UTF-8, 255 bytes at most.
 
 ### 31.3 net-srv: passive open from the wire
 - A SYN to a port announced by a listener creates a `kSynRcvd` conn (ISN, MSS/window scale) and is

@@ -6,6 +6,7 @@
 
 #include "hal/fdt.h"
 #include "../../common/boot_mods.h"
+#include "../../common/boot_text.h"
 
 namespace pine {
 
@@ -20,6 +21,7 @@ struct BootScreen {
     uint32_t x = 0;
     uint32_t y = 0;
     enum class Escape { Text, Esc, Csi, Unsupported } escape = Escape::Text;
+    utf8::Decoder text;
     uint32_t parameter = 0;
     bool has_parameter = false;
 
@@ -119,11 +121,14 @@ struct BootScreen {
         if (c == '\r') { x = 0; return; }
         if (c == '\n') { next_line(); return; }
         if (c == '\b') { if (x >= 8) x -= 8; return; }
-        if (c < ' ' || c > '~') return;
+        if (static_cast<uint8_t>(c) >= ' ') hal::text_cells(text, c, [&](uint8_t code) { cell(code); });
+    }
+
+    void cell(uint8_t code) {
         if (x + 8 > width) next_line();
 
         // The embedded 8x8 font is PSF1. Double its height for HDMI text.
-        const uint8_t* glyph = g_mod_font8x8_start + 4 + c * 8;
+        const uint8_t* glyph = g_mod_font8x8_start + 4 + code * 8;
         for (uint32_t row = 0; row < 16; ++row)
             for (uint32_t col = 0; col < 8; ++col)
                 pixels[(y + row) * stride + x + col] = glyph[row / 2] & (0x80u >> col) ? 0x00f0f4ff : 0;

@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 
+#include "boot_text.h"
+
 #include <stdint.h>
 
 namespace hal::x86 {
@@ -16,6 +18,7 @@ struct VgaText {
     uint8_t  esc = 0;  // 0=normal, 1=got ESC, 2=in CSI
     uint32_t csi_n = 0;
     bool     csi_has = false;
+    utf8::Decoder text;
 
     void clear() {
         auto* vga = reinterpret_cast<volatile uint16_t*>(kVgaTextBase);
@@ -59,30 +62,24 @@ struct VgaText {
             return;
         }
         if (c == '\n') {
-            col = 0;
-            ++row;
+            next_row();
         } else if (c == '\b') {
             if (col > 0) --col;
-            return;
-        } else if (c >= 0x20 && c < 0x7F) {
-            vga[row * kVgaCols + col] = static_cast<uint16_t>(0x0700u | static_cast<uint8_t>(c));
-            ++col;
-            if (col >= kVgaCols) {
-                col = 0;
-                ++row;
-            }
+        } else if (static_cast<uint8_t>(c) >= 0x20) {
+            text_cells(text, c, [&](uint8_t code) {
+                vga[row * kVgaCols + col] = static_cast<uint16_t>(0x0700u | code);
+                if (++col >= kVgaCols) next_row();
+            });
         }
-        if (row >= kVgaRows) {
-            for (uint32_t r = 1; r < kVgaRows; ++r) {
-                for (uint32_t col = 0; col < kVgaCols; ++col) {
-                    vga[(r - 1) * kVgaCols + col] = vga[r * kVgaCols + col];
-                }
-            }
-            for (uint32_t col = 0; col < kVgaCols; ++col) {
-                vga[(kVgaRows - 1) * kVgaCols + col] = 0x0720u;
-            }
-            row = kVgaRows - 1;
-        }
+    }
+
+    void next_row() {
+        auto* vga = reinterpret_cast<volatile uint16_t*>(kVgaTextBase);
+        col = 0;
+        if (++row < kVgaRows) return;
+        row = kVgaRows - 1;
+        for (uint32_t i = 0; i < kVgaCols * row; ++i) vga[i] = vga[i + kVgaCols];
+        for (uint32_t i = 0; i < kVgaCols; ++i) vga[kVgaCols * row + i] = 0x0720u;
     }
 
     void update_cursor(void (*outb)(uint16_t, uint8_t)) const {

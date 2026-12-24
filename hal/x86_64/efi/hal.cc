@@ -1893,23 +1893,25 @@ void efi_put_hex(EfiSystemTable* st, uint64_t v) {
     efi_puts(st, out);
 }
 
-// Copies a printable ASCII command line; returns false on binary data (e.g. boot manager OptionalData).
+// Copies a command line of UTF-8, or UTF-16 from UEFI; returns false on binary data (e.g. boot manager OptionalData),
+// which has control characters, or does not begin with ASCII.
 template <class Ch> bool set_cmdline(const Ch* src, size_t max_chars) {
-    size_t n = 0;
-    for (size_t i = 0; i < max_chars && src[i] != 0; ++i) {
-        const uint32_t c = static_cast<uint32_t>(src[i]);
-        if (c == '\t') {
-            if (n + 1 < sizeof(g_cmdline)) g_cmdline[n++] = ' ';
-            continue;
-        }
-        if (c < 0x20u || c > 0x7Eu) {
-            g_cmdline[0] = '\0';
-            return false;
-        }
-        if (n + 1 < sizeof(g_cmdline)) g_cmdline[n++] = static_cast<char>(c);
-    }
-    g_cmdline[n] = '\0';
-    return true;
+    size_t len = 0, n = 0;
+    bool ok = true;
+    while (len < max_chars && src[len] != 0) ++len;
+    const auto put = [&](uint32_t c) {
+        if (c == '\t') c = ' ';
+        ok = ok && c != utf8::kInvalid && !utf8::is_control(c) && (n != 0 || c < 0x80u);
+        char b[utf8::kMostBytes];
+        const size_t bytes = utf8::encode(c, b);
+        if (!ok || n + bytes >= sizeof(g_cmdline)) return;
+        __builtin_memcpy(g_cmdline + n, b, bytes);
+        n += bytes;
+    };
+    if constexpr (sizeof(Ch) == 1) utf8::decode(src, len, put);
+    else utf8::from_utf16(len, [&](size_t i) { return uint32_t{src[i]}; }, put);
+    g_cmdline[ok ? n : 0u] = '\0';
+    return ok;
 }
 
 // UEFI: LoadedImage->LoadOptions holds the UCS-2 options from the shell, boot entry or chainloader.
@@ -2289,6 +2291,7 @@ uint32_t pci_route_irq(uint8_t bus, uint8_t slot, uint8_t /*func*/, uint8_t pin,
 }
 
 uint32_t g_early_fb_x = 0;
+utf8::Decoder g_early_fb_text;
 uint32_t g_early_fb_y = 0;
 bool g_early_fb_cleared = false;
 
@@ -2372,6 +2375,23 @@ bool early_fb_escape(volatile uint8_t* fb, char c) {
     return true;
 }
 
+void early_fb_cell(volatile uint8_t* fb, uint8_t code) {
+    const uint32_t fg = 0x00E0F0FFu, bg = 0x00101820u;
+    const uint8_t* const glyph = g_mod_font8x8_start + 4u + code * 8u; // PSF1 with 256 glyphs
+    for (uint32_t r = 0; r < 8; ++r) {
+        auto* row = reinterpret_cast<volatile uint32_t*>(fb + static_cast<size_t>(g_early_fb_y + r) * g_gop_fb_pitch +
+                                                         static_cast<size_t>(g_early_fb_x) * 4u);
+        for (uint32_t col = 0; col < 8; ++col) row[col] = (glyph[r] & (1u << (7u - col))) ? fg : bg;
+    }
+    g_early_fb_x += 8;
+    if (g_early_fb_x + 8 > g_gop_fb_w) {
+        g_early_fb_x = 0;
+        g_early_fb_y += 8;
+        if (g_early_fb_y + 8 > g_gop_fb_h) g_early_fb_y = 0;
+        early_fb_clear_row(fb, g_early_fb_y);
+    }
+}
+
 void early_fb_putc(char c) {
     if (g_vga_console) {
         g_vga.putc(c);
@@ -2398,28 +2418,7 @@ void early_fb_putc(char c) {
         early_fb_clear_row(fb, g_early_fb_y);
         return;
     }
-    const uint32_t fg = 0x00E0F0FFu, bg = 0x00101820u;
-    const size_t font_len = static_cast<size_t>(g_mod_font8x8_end - g_mod_font8x8_start);
-    const size_t n_glyphs = (font_len > 4u) ? ((font_len - 4u) / 8u) : 0u;
-    const bool has_psf1 = n_glyphs >= 128u &&
-                          g_mod_font8x8_start[0] == 0x36u && g_mod_font8x8_start[1] == 0x04u;
-    const uint8_t ch = static_cast<uint8_t>(c);
-    const uint8_t* glyph = (has_psf1 && ch < n_glyphs) ? (g_mod_font8x8_start + 4u + ch * 8u) : nullptr;
-    for (uint32_t r = 0; r < 8; ++r) {
-        auto* row = reinterpret_cast<volatile uint32_t*>(fb + static_cast<size_t>(g_early_fb_y + r) * g_gop_fb_pitch +
-                                                         static_cast<size_t>(g_early_fb_x) * 4u);
-        const uint8_t bits = glyph ? glyph[r] : ((c > ' ' && r > 0 && r < 7) ? 0x3Cu : 0x00u);
-        for (uint32_t col = 0; col < 8; ++col) {
-            row[col] = (bits & (1u << (7u - col))) ? fg : bg;
-        }
-    }
-    g_early_fb_x += 8;
-    if (g_early_fb_x + 8 > g_gop_fb_w) {
-        g_early_fb_x = 0;
-        g_early_fb_y += 8;
-        if (g_early_fb_y + 8 > g_gop_fb_h) g_early_fb_y = 0;
-        early_fb_clear_row(fb, g_early_fb_y);
-    }
+    if (static_cast<uint8_t>(c) >= ' ') hal::text_cells(g_early_fb_text, c, [&](uint8_t code) { early_fb_cell(fb, code); });
 }
 
 } // namespace

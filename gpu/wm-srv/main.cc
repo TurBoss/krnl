@@ -6,6 +6,7 @@
 #include "abi/input.h"
 #include "abi/wm.h"
 #include "common/drm2d.h"
+#include "common/psf_font.h"
 #include "common/ring_client.h"
 #include "common/vec.h"
 #include "region.h"
@@ -177,33 +178,12 @@ struct Compositor {
     int32_t      resize_start_x = 0, resize_start_y = 0;
     uint32_t     resize_orig_w = 0u, resize_orig_h = 0u;
     uint32_t     input_retry_ticks = 0u;
-    uint32_t     font_h = 0u;
-    uint8_t      font_glyphs[128u * 16u]{};
+    usr::PsfFont font;
     usr::Vec<char> cursor_file;
 
     Window       wins[kMaxWins]{};
     uint32_t     z_order[kMaxWins]{}; // indices into wins[], 0 = topmost
     size_t       z_count = 0;
-
-    void load_font() {
-        if (!ring) return;
-        static constexpr const char* kPaths[2] = {"/ext2/etc/font8x16.psf", "/boot/font8x16.psf"};
-        for (size_t i = 0; i < 2; ++i) {
-            const int32_t fd = usr::p9_open(*ring, kPaths[i], abi::kOpenRead);
-            if (fd < 0) continue;
-            uint8_t fbuf[4u + 128u * 16u]{};
-            const int32_t n = usr::p9_read(*ring, fd, reinterpret_cast<char*>(fbuf), sizeof(fbuf));
-            (void)usr::ring_call(*ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 129));
-            if (n >= 4 && fbuf[0] == 0x36u && fbuf[1] == 0x04u) {
-                const uint32_t ch_h = fbuf[3];
-                if (ch_h >= 8u && ch_h <= 16u && static_cast<size_t>(n) >= 4u + 128u * ch_h) {
-                    font_h = ch_h;
-                    __builtin_memcpy(font_glyphs, fbuf + 4u, 128u * ch_h);
-                    return;
-                }
-            }
-        }
-    }
 
     void update_hw_cursor() {
         if (fb_ctl_fd < 0 || !ring) return;
@@ -448,12 +428,12 @@ struct Compositor {
 
     void emit_text_clipped(uint32_t dst_bo, const wm::Region<64>& vis, wm::Rect clip,
                            int32_t x, int32_t y, const char* text, uint32_t rgb) {
-        if (!font_h || !text) return;
-        for (size_t ci = 0; text[ci] != '\0'; ++ci) {
-            const uint8_t ch = static_cast<uint8_t>(text[ci]);
-            if (ch >= 128u) { x += 8; continue; }
-            const uint8_t* rows = font_glyphs + static_cast<size_t>(ch) * font_h;
-            for (uint32_t row = 0; row < font_h; ++row) {
+        if (!font.count() || !text) return;
+        utf8::decode(text, usr::cstr_len(text), [&](uint32_t c) {
+            const uint32_t cells = utf8::width(c);
+            if (cells == 0) return;
+            const uint8_t* rows = font.rows(font.glyph(c));
+            for (uint32_t row = 0; row < font.height(); ++row) {
                 const uint8_t bits = rows[row];
                 if (!bits) continue;
                 int32_t col = 0;
@@ -467,8 +447,8 @@ struct Compositor {
                     }
                 }
             }
-            x += 8;
-        }
+            x += static_cast<int32_t>(cells * 8u);
+        });
     }
 
     void emit_sw_cursor(uint32_t dst_bo) {
@@ -1013,7 +993,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     wm.drm = &drm;
     wm.io_page = &page;
     wm.init_gpu();
-    wm.load_font();
+    (void)wm.font.load(ring);
     wm.init_input();
     wm.composite();
 

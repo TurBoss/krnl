@@ -410,11 +410,11 @@ g_mod_term_start:
 g_mod_term_end:
 
 .balign 16
-.global g_mod_font8x16_start
-.global g_mod_font8x16_end
-g_mod_font8x16_start:
-    .incbin "font8x16.psf"
-g_mod_font8x16_end:
+.global g_mod_console_font_start
+.global g_mod_console_font_end
+g_mod_console_font_start:
+    .incbin "console8x16.psf"
+g_mod_console_font_end:
 
 .balign 16
 .global g_mod_font8x8_start
