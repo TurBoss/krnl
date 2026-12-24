@@ -755,8 +755,8 @@ void case_misc() {
     compare(sc, "clears, constant attributes, FragCoord", 8);
 }
 
-// Aliased points of several sizes, from POINT_SIZE and from the vertex program, sprites with both origins; lines,
-// strips and loops of widths 1 to 4, some crossing the view volume
+// Aliased points, sprites with both origins, lines, strips and loops of widths 1-4. Allowances: the sw pipe rounds corners
+// to 1/256 pixel, the model not (hw grid unknown), on one grid all match; maxima over 10 seeds x 80 rounds, plus one.
 void case_points_lines() {
     std::vector<float> pos;
     for (uint32_t i = 0; i < 48; ++i) {
@@ -775,18 +775,18 @@ void case_points_lines() {
         sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
         sc.st.rs.point_size = float(1 + rnd() % 6);
         sc.draw(PipePrim::kPoints, 12, 0);
-        compare(sc, "points", 12);
+        compare(sc, "points", 12); // the bound: one flipped edge of size 6
         sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
         sc.st.rs.line_width = 1.0f;
         sc.draw(PipePrim::kLines, 8, 12);
         sc.draw(PipePrim::kLineStrip, 6, 20);
-        compare(sc, "lines", 10);
+        compare(sc, "lines", 5);
         sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
         sc.st.rs.line_width = float(2 + rnd() % 3);
         sc.draw(PipePrim::kLineLoop, 5, 26);
         sc.st.rs.flags |= abi::kPipeRsFlatShade;
         sc.draw(PipePrim::kLines, 6, 31);
-        compare(sc, "wide lines", 16);
+        compare(sc, "wide lines", 5);
     }
     for (uint32_t lower = 0; lower < 2; ++lower) {
         Prog pr;
@@ -803,13 +803,13 @@ void case_points_lines() {
         if (g_cfg->curie) { // NV3x declines the program's point size
             sc.st.rs.flags |= abi::kPipeRsProgPointSize;
             sc.draw(PipePrim::kPoints, 10, 37);
-            compare(sc, lower ? "sprites, lower left" : "sprites", 12);
+            compare(sc, lower ? "sprites, lower left" : "sprites", 8);
         }
         sc.st.rs.flags &= ~abi::kPipeRsProgPointSize; // the program's size is ignored
         sc.st.rs.point_size = 4.0f;
         sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
         sc.draw(PipePrim::kPoints, 10, 37);
-        compare(sc, "sprites, fixed size", 12);
+        compare(sc, "sprites, fixed size", 9);
     }
 }
 
