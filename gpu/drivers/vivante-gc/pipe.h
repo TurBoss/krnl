@@ -40,6 +40,7 @@ struct Target {
     uint32_t pe_fmt = 0;          // PE colour format
     bool swap_rb = false;         // R/B ordered colour: the shader swaps, the PE stores A8R8G8B8
     bool depth = false, d24 = false;
+    bool meta = true;             // TsMeta behind the pixels: target BOs, not levels of textures
 };
 
 struct Pipe {
@@ -69,6 +70,7 @@ bool target_layout(const Device& d, abi::PipeFmt fmt, Tiling tiling, uint32_t w,
 // Places t at off; false when the memory is too small or the GPU cannot reach it
 bool target_place(Target& t, uint64_t off, uint64_t size);
 // The target behind a surface of the pipe state; false for surfaces not in the driver's layout
+// Target BOs, and images of levels of textures in the driver's layout where the PE writes that layout
 bool target_of(const gpu::pipe::Surface& s, bool depth, Target& t);
 TsMeta* ts_meta(const Target& t);
 RsImage rs_image(const Target& t);

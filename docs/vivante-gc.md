@@ -82,6 +82,11 @@ resolves the cleared tiles in place (an RS copy of the surface onto itself throu
   etnaviv_resource.c). Uploads and read-backs tile on the CPU after the GPU work on the BO; other textures stay linear
   and are not sampled. Depth textures (Z16 as D16, Z24S8 as D24X8 with the depth moved to bits 8-31 on upload and
   back on read) take the same layout; depth targets (driver_zs) keep the depth layout and sample in place.
+- Render targets in textures: an image of a level (2D, array layer, cube face, 3D slice) of a texture in the driver's
+  layout is a colour or depth target in place where the PE writes its tiled or supertiled layout, without tile status
+  (Target::meta false), the image starting 64-byte aligned. Clears of images whose padded size is no multiple of
+  16 × 4 are drawn. Two pixel pipes without SINGLE_BUFFER write the split layout only, which the TE does not read
+  (Mesa renders to a split shadow and copies it with the RS): declined.
 - color_2d: RS copies of a whole tiled BO to linear rows or to the same layout, through its tile status, and RS fills
   of whole tiled BOs. The window has to be a multiple of 16 × 4. Split sources only at their padded height.
 - Display BOs get the native layout too (FbDev::tile_scanout): the display shows linear rows only, so presenting is
@@ -235,7 +240,9 @@ front face input, all varyings of the core, points (sizes from the PA or the VS,
 loops (widths with WIDE_LINE), blending, constant
 colour, component masks, logic ops, flat varyings, a uniform factor, the vertex format of the colour (float, half,
 8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and
-depth formats (none, D16, D24S8). Scenes without vertex buffers place vertices on a grid by the vertex id
+depth formats (none, D16, D24S8), the targets target BOs or images of levels of textures in the driver's layout
+(2D, array layers, 3D slices at levels 0 to 2, some wider than compared so that the RS cannot clear them; read back
+with pipe_tex_read; declined on split cores). Scenes without vertex buffers place vertices on a grid by the vertex id
 (indexed with a base vertex, or from a first vertex) or have no input at all. Some scenes clear a second time
 inside a scissor with the write masks, which the driver draws as a quad where the RS cannot. Textured scenes draw a quad whose texture coordinates give a chosen LOD (away from
 the level switches at 0 and ½), sampled with TEX, TXB, TXL, TXP or TXD (the quad's derivatives by ½, 1 or 2) in the

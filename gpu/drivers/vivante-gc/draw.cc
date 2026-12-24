@@ -465,6 +465,8 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
         if (st.ib.restart && !d.id.has(Feat::kHalti0)) return decline(self, "primitive restart");
     }
     p.width = p.height = ~0u;
+    if ((st.color[0].tex_width || st.zs.tex_width) && multi(target_tiling(d)))
+        return decline(self, "texture levels as targets of two pixel pipes (the split layout)");
     if (st.ncolor && st.color[0].valid()) {
         if (!target_of(st.color[0], false, p.color)) return decline(self, "colour target not in the driver's layout");
         p.has_color = true, p.width = p.color.s.width, p.height = p.color.s.height;

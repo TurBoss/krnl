@@ -132,6 +132,9 @@ uint32_t color_lanes(const Target& t, uint32_t mask) {
     return px * 0x1111u;
 }
 
+// The RS fills windows of 16 x 4 multiples
+bool rs_fills(const Target& t) { return t.s.padded_w % rs::kWidthAlign == 0 && t.s.padded_h % rs::kHeightAlign == 0; }
+
 struct ClearJob {
     Target t;
     uint32_t value = 0, lanes = 0;
@@ -180,6 +183,7 @@ bool clear(FbDev* self, P::State& st, const P::Clear& c) {
         ClearJob& j = jobs[n];
         if (!target_of(s, false, j.t)) return pipe_decline(*self, "colour target not in the driver's layout");
         if (!whole(s)) return by_draw("scissored clear");
+        if (!rs_fills(j.t)) return by_draw("clear of an image the RS cannot fill");
         j.value = pack_color(j.t, c.color), j.lanes = color_lanes(j.t, cm);
         if (!j.lanes) return by_draw("masked clear of a 16-bit target");
         ++n;
@@ -201,6 +205,7 @@ bool clear(FbDev* self, P::State& st, const P::Clear& c) {
         }
         if (j.lanes) {
             if (!whole(z)) return by_draw("scissored clear");
+            if (!rs_fills(j.t)) return by_draw("clear of an image the RS cannot fill");
             ++n;
         }
     }
@@ -439,8 +444,36 @@ bool target_place(Target& t, uint64_t off, uint64_t size) {
     return true;
 }
 
+// An image of a level of a texture in the driver's layout: tiled or supertiled, no tile status; two pixel pipes
+// without SINGLE_BUFFER need the split layout, which the TE does not read
+bool level_target(const Device& d, const P::Surface& s, bool depth, Target& t) {
+    if (s.samples != 1 || s.layers != 1 || multi(target_tiling(d))) return false;
+    P::Texture tex;
+    tex.fmt = s.fmt, tex.target = s.target, tex.width = s.tex_width, tex.height = s.tex_height, tex.depth = s.depth;
+    tex.levels = s.levels, tex.use = s.use, tex.driver_layout = true;
+    TexLayout l;
+    if (!tex_layout(d.id, tex, l) || l.fmt.block || s.level >= l.levels || s.layer >= l.images(s.level) || s.mem.size < l.size)
+        return false;
+    t = Target{};
+    uint32_t cpp = 4;
+    if (depth) {
+        if (s.fmt != abi::PipeFmt::kZ16Unorm && s.fmt != abi::PipeFmt::kZ24UnormS8Uint) return false;
+        t.d24 = s.fmt == abi::PipeFmt::kZ24UnormS8Uint, cpp = t.d24 ? 4 : 2;
+    } else if (!color_format(s.fmt, t.pe_fmt, cpp, t.swap_rb)) {
+        return false;
+    }
+    const uint32_t max = d.id.has(Feat::kRenderTarget8k) ? 8192 : 2048;
+    t.s = l.lv[s.level], t.fmt = s.fmt, t.depth = depth, t.meta = false;
+    if (t.s.cpp != cpp || t.s.width > max || t.s.height > max) return false;
+    const uint64_t off = s.mem.vram + l.off[s.level] + t.s.size * s.layer;
+    if (off % 64 || !reachable(off, t.s.size) || !cpu_of(off, t.s.size)) return false;
+    t.off = off, t.bytes = t.s.size, t.gpu = t.gpu1 = gpu_addr(off);
+    return true;
+}
+
 bool target_of(const P::Surface& s, bool depth, Target& t) {
     const Device& d = *g_pipe.dev;
+    if (s.tex_width) return level_target(d, s, depth, t);
     if (depth ? !s.driver_zs : (s.tiling & ~0xffu) != kTilingTag) return false;
     if (s.samples != 1 || s.level || s.layer) return false;
     const uint32_t w = s.tex_width ? s.tex_width : s.width, h = s.tex_height ? s.tex_height : s.height;
@@ -449,14 +482,17 @@ bool target_of(const P::Surface& s, bool depth, Target& t) {
     return target_place(t, s.mem.vram, s.mem.size);
 }
 
-TsMeta* ts_meta(const Target& t) { return reinterpret_cast<TsMeta*>(cpu_of(t.off + t.meta_rel, sizeof(TsMeta))); }
+TsMeta* ts_meta(const Target& t) {
+    return t.meta ? reinterpret_cast<TsMeta*>(cpu_of(t.off + t.meta_rel, sizeof(TsMeta))) : nullptr;
+}
 
 RsImage rs_image(const Target& t) { return {t.gpu, t.gpu1, t.s.tiling, t.s.stride, rs_raw_format(t.s.cpp)}; }
 
 bool ts_flush(const Target& t) {
+    if (!t.ts) return true;
     TsMeta* m = ts_meta(t);
     if (!m) return false;
-    if (!t.ts || !m->dirty) return true;
+    if (!m->dirty) return true;
     Device& d = *g_pipe.dev;
     Cmds* c = cmds(kRsWords);
     if (!c) return false;
