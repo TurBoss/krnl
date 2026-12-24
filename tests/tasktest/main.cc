@@ -574,7 +574,7 @@ int probe_port(uint16_t port) {
 }
 
 // A driver without rights: maps the device once told, then reads each port it is sent; 0 ends it, 1 runs a new program,
-// 2 tries to move the PIIX4 SMBus base and answers the result, 3 asks for an SB800/FCH PM register.
+// 2 tries to move the PIIX4 SMBus base and answers the result, 3 asks for an SB800/FCH PM register, 4 for the IMC flags.
 int io_driver(uint32_t bdf, int cmds, int answers) {
     static abi::IoRing ring;
     usr::ring_init(ring);
@@ -595,10 +595,10 @@ int io_driver(uint32_t bdf, int cmds, int answers) {
             execvp("tasktest", argv);
             return 9;
         }
-        if (cmd == 2 || cmd == 3) {
+        if (cmd >= 2 && cmd <= 4) {
             abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapSmbusPm, 0);
-            q.aux[0] = bdf, q.aux[1] = 0x2c;
-            const int32_t rc = cmd == 3 ? usr::ring_call(ring, q) : usr::pci_cfg_write_masked(ring, bdf, 0x90, 0, 0) ? 0 : -1;
+            q.aux[0] = bdf, q.aux[1] = cmd == 4 ? abi::kSmbusPmQuery : 0x2c;
+            const int32_t rc = cmd != 2 ? usr::ring_call(ring, q) : usr::pci_cfg_write_masked(ring, bdf, 0x90, 0, 0) ? 0 : -1;
             if (write(answers, &rc, sizeof(rc)) != sizeof(rc)) return 8;
             continue;
         }
@@ -723,15 +723,20 @@ bool smbus_ports_follow_binding() {
     const uint32_t base = smbba & 0xfff0u;
     const auto ended = [](int st) { return st != -1 && !(WIFEXITED(st) && WEXITSTATUS(st) <= 9); };
     IoDriver a = start_io_driver(ring, row, bdf, true);
-    const uint32_t move = 2, pm = 3;
-    int32_t moved = 1, pm_rc = 0;
+    const auto ask = [](IoDriver& d, uint32_t cmd, int32_t& rc) {
+        return write(d.cmds, &cmd, sizeof(cmd)) == sizeof(cmd) && read(d.answers, &rc, sizeof(rc)) == sizeof(rc);
+    };
+    int32_t moved = 1, pm_rc = 0, imc = -1, stranger = 0;
     const bool own = a.rc == 0 && a.reads(base) && a.reads(base + 15u);
-    const bool asked = own && write(a.cmds, &move, sizeof(move)) == sizeof(move) && read(a.answers, &moved, sizeof(moved)) == sizeof(moved) &&
-                       write(a.cmds, &pm, sizeof(pm)) == sizeof(pm) && read(a.answers, &pm_rc, sizeof(pm_rc)) == sizeof(pm_rc);
+    const bool asked = own && ask(a, 2, moved) && ask(a, 3, pm_rc) && ask(a, 4, imc);
+    // Another process without rights may not ask about the host of a
+    IoDriver b = start_io_driver(ring, row, bdf, false);
+    const bool refused = b.rc != 0 && ask(b, 4, stranger) && stranger == abi::kErrPerm && b.end() != -1;
     const bool after = own && a.reads(base + 16u);
-    // A PIIX4 has no PM registers behind 0xCD6
-    const bool ok = own && asked && moved != 0 && pm_rc == abi::kErrInval && !after && ended(a.end());
-    printf("[tasktest] smbus ports of a driver are its SMBus base 0x%x+16%s, PM %d %s\n", base, moved ? "" : ", moved it", pm_rc, ok ? "ok" : "FAILED");
+    // A PIIX4 has no PM registers behind 0xCD6 and no IMC
+    const bool ok = own && asked && refused && moved != 0 && pm_rc == abi::kErrInval && imc == 0 && !after && ended(a.end());
+    printf("[tasktest] smbus ports of a driver are its SMBus base 0x%x+16%s, PM %d, IMC %d, stranger %d %s\n", base, moved ? "" : ", moved it", pm_rc,
+           imc, stranger, ok ? "ok" : "FAILED");
     usr::pci_unbind(ring, row);
     return ok;
 }

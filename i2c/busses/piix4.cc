@@ -14,14 +14,14 @@ constexpr uint16_t kImcIdx = hw::fch::kImcIndex, kImcData = hw::fch::kImcData;  
 constexpr uint8_t kSlvCntSemReq = 0x10, kSlvCntSemRel = 0x20;
 constexpr uint8_t kI2cCfgOff = 0x10;
 
-enum class Imc : uint8_t { kAbsent, kActive, kUnknown };
+using hw::fch::ImcUse;
 
 // Per-controller multiplexing state shared by the main-bus port adapters.
 struct Sb800 {
     abi::IoRing*     ring = nullptr;
     uint32_t         bdf = 0;
     hw::fch::SmbusPm pm;
-    Imc              imc = Imc::kAbsent;
+    ImcUse           imc = ImcUse::kNone;
 };
 
 struct Sb800Port {
@@ -33,7 +33,7 @@ struct Sb800Port {
 };
 
 // PM registers through the kernel, which keeps 0xCD6/0xCD7 (kDevMapSmbusPm); mask 0 reads. Returns the previous value.
-int32_t pm_update(abi::IoRing& ring, uint32_t bdf, uint8_t reg, uint8_t value, uint8_t mask) {
+int32_t pm_update(abi::IoRing& ring, uint32_t bdf, uint32_t reg, uint8_t value, uint8_t mask) {
     abi::Sqe q = usr::make_sqe(abi::OpCode::kDevMap, 0, 0, 0, abi::kDevMapSmbusPm, 0);
     q.aux[0] = bdf;
     q.aux[1] = reg;
@@ -73,11 +73,11 @@ int32_t sb800_acquire(SmbusHost& h, SmbusOp op, bool) {
     if (!owned) return abi::kI2cErrBusy;
     p.slvcnt = s;
     p.imc_slept = false;
-    if (op == SmbusOp::kBlockData && p.ctl->imc == Imc::kActive) {
+    if (op == SmbusOp::kBlockData && p.ctl->imc == ImcUse::kNotify) {
         p.imc_slept = imc_mailbox(0xB4);
         if (!p.imc_slept) {
             Line().s("[i2c] ").s(h.ad.name).s(": IMC mailbox timeout, continuing without IMC notification").log();
-            p.ctl->imc = Imc::kAbsent;
+            p.ctl->imc = ImcUse::kNone;
         }
     }
     const Sb800& c = *p.ctl;
@@ -200,14 +200,12 @@ size_t setup_sb800(PciFn& fn, Vec<SmbusHost*>& out) {
     ctl->ring = fn.ring;
     ctl->bdf = fn.bdf;
     ctl->pm = pm;
-    // IMC presence is bit 7 of config 0x40 on device 00:14.3 (coreboot AMD IMC notes).
-    if (amd && p.device == piix4::kDeviceIdAmdKernczSmbus) {
-        uint8_t imc = 0;
-        if (pci_cfg_read8(*fn.ring, abi::pci_encode_bdf(p.bus, 0x14, 3), 0x40, &imc)) {
-            ctl->imc = (imc & 0x80u) ? Imc::kActive : Imc::kAbsent;
-        } else {
-            ctl->imc = Imc::kUnknown;
-        }
+    // The kernel tells whether a KERNCZ IMC runs and whether its mailbox is ours
+    const int32_t q = pm_update(*fn.ring, fn.bdf, abi::kSmbusPmQuery, 0, 0);
+    if (q >= 0) {
+        ctl->imc = hw::fch::imc_use((q & abi::kSmbusPmImcActive) != 0, (q & abi::kSmbusPmImcMailbox) != 0);
+    } else if (amd && p.device == piix4::kDeviceIdAmdKernczSmbus) {
+        ctl->imc = ImcUse::kNoBlock;
     }
     const uint8_t i2ccfg = port_in8(static_cast<uint16_t>(base + kI2cCfgOff));
     const uint32_t ports = pm.ports;
@@ -226,8 +224,8 @@ size_t setup_sb800(PciFn& fn, Vec<SmbusHost*>& out) {
         h->chip = sp;
         h->hooks = &kSb800Hooks;
         h->ad.port = static_cast<uint8_t>(i == 0 ? 0 : i + 1);
-        // Unknown IMC state: no IMC handshake, so refuse the long block transfers it collides with.
-        if (ctl->imc == Imc::kUnknown) {
+        // An IMC without its mailbox: no handshake, so refuse the long block transfers it collides with.
+        if (ctl->imc == ImcUse::kNoBlock) {
             h->feat &= ~kHostBlockFifo;
             smbus_host_init(*h, "piix4");
         }
@@ -240,7 +238,7 @@ size_t setup_sb800(PciFn& fn, Vec<SmbusHost*>& out) {
     Line l;
     l.s("[i2c] ").bdf(p).s(" SB800/FCH SMBus at ").hex(base, 4).s(" revision ").u(i2ccfg >> 4).s(", ").u(added);
     l.s(" ports via PM ").hex(pm.sel_reg, 2).s((i2ccfg & 1u) ? ", IRQ" : ", SMI#");
-    l.s(ctl->imc == Imc::kActive ? ", IMC active" : ctl->imc == Imc::kUnknown ? ", IMC state unknown (block data disabled)" : "");
+    l.s(ctl->imc == ImcUse::kNotify ? ", IMC active" : ctl->imc == ImcUse::kNoBlock ? ", IMC without mailbox (block data disabled)" : "");
     l.log();
     if (!added) usr::free(ctl);
     return added;

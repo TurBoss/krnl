@@ -1,5 +1,5 @@
-// SB800/FCH PM registers an SMBus driver may use through kDevMapSmbusPm (include/hw/amd_fch_pm.h), against the
-// choices of Linux 7.3 drivers/i2c/busses/i2c-piix4.c (388-398 layout, 443-470 port select register)
+// SB800/FCH PM registers an SMBus driver may use through kDevMapSmbusPm and its IMC use (include/hw/amd_fch_pm.h),
+// against the choices of Linux 7.3 drivers/i2c/busses/i2c-piix4.c (388-398 layout, 443-470 port select, 1037-1053 IMC)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 #include <cstdio>
@@ -73,6 +73,35 @@ int main() {
     expect({"KERNCZ rev 0x51", 0x1022, 0x790b, 0x51, 0, true, true, 0x02, 0x18, 2},
            with({{0x00, true, 0}, {0x01, true, 0}, {0x02, true, 0x18}, {0x2c, false, 0}, {0x2f, false, 0}}));
     expect({"Hygon", 0x1d94, 0x790b, 0x00, 0, true, true, 0x02, 0x18, 2}, with({{0x00, true, 0}, {0x01, true, 0}, {0x02, true, 0x18}, {0x2c, false, 0}}));
+    // IMC: only KERNCZ with bit 7 of 00:14.3 config 0x40; block transfers with the mailbox granted, none without it
+    const struct {
+        const char* what;
+        uint16_t    vendor, device;
+        uint8_t     rev;
+        uint32_t    cfg40;
+        bool        active;
+    } imcs[] = {{"KERNCZ, IMC on", 0x1022, 0x790b, 0x51, 0x80, true}, {"KERNCZ, IMC off", 0x1022, 0x790b, 0x51, 0x7f, false},
+                {"Hygon, IMC on", 0x1d94, 0x790b, 0x00, 0x80, true},  {"Bolton, bit 7 set", 0x1022, 0x780b, 0x42, 0x80, false},
+                {"ATI SB800, bit 7 set", 0x1002, 0x4385, 0x42, 0x80, false}, {"PIIX4, bit 7 set", 0x8086, 0x7113, 0, 0x80, false}};
+    for (const auto& c : imcs) {
+        ++g_checks;
+        if (hw::fch::imc_active(hw::fch::smbus_pm(c.vendor, c.device, c.rev, 0), c.device, c.cfg40) != c.active) {
+            ++g_failed;
+            std::printf("FAIL %s: IMC active %d\n", c.what, !c.active);
+        }
+    }
+    using hw::fch::ImcUse;
+    const struct {
+        bool   active, mailbox;
+        ImcUse use;
+    } uses[] = {{false, false, ImcUse::kNone}, {false, true, ImcUse::kNone}, {true, true, ImcUse::kNotify}, {true, false, ImcUse::kNoBlock}};
+    for (const auto& u : uses) {
+        ++g_checks;
+        if (hw::fch::imc_use(u.active, u.mailbox) != u.use) {
+            ++g_failed;
+            std::printf("FAIL IMC active %d mailbox %d: use %d\n", u.active, u.mailbox, static_cast<int>(hw::fch::imc_use(u.active, u.mailbox)));
+        }
+    }
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;
 }
