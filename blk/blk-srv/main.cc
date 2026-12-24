@@ -980,12 +980,15 @@ char g_optical_reply[512]{};
 uint64_t g_trims = 0;
 uint64_t g_trim_sectors = 0;
 
-int32_t discard_ranges(const Disk& d, uint64_t first, uint64_t count, const abi::BlkDiscardRange* ranges, size_t n) {
+// The ranges may lie at any 4-byte offset of a message: copied out, as strict-alignment CPUs trap on 8-byte loads there.
+int32_t discard_ranges(const Disk& d, uint64_t first, uint64_t count, const void* ranges, size_t n) {
     if (!d.dev || !d.dev->discard) return abi::kErrNotImpl;
     const uint32_t ss = d.sector_size();
     for (size_t i = 0; i < n; ++i) {
-        const uint64_t off = ranges[i].offset;
-        const uint64_t len = ranges[i].length;
+        abi::BlkDiscardRange r;
+        __builtin_memcpy(&r, static_cast<const char*>(ranges) + i * sizeof(r), sizeof(r));
+        const uint64_t off = r.offset;
+        const uint64_t len = r.length;
         if (len < ss || off > ~uint64_t{0} - len) continue;
         const uint64_t start_sec = (off + ss - 1u) / ss;
         const uint64_t end_sec   = (off + len) / ss;
@@ -1204,8 +1207,7 @@ int32_t read_write(const Disk& d, uint64_t first, uint64_t count, const abi::Ipc
     if (write && msg.file_offset == abi::kBlkDiscard) {
         const char* payload = msg.shm_id ? client_data(msg) : (msg.len <= sizeof(msg.data) ? msg.data : nullptr);
         if (!payload || !msg.len || (msg.len % sizeof(abi::BlkDiscardRange)) != 0u) return abi::kErrInval;
-        return discard_ranges(d, first, count, reinterpret_cast<const abi::BlkDiscardRange*>(payload),
-                              msg.len / sizeof(abi::BlkDiscardRange));
+        return discard_ranges(d, first, count, payload, msg.len / sizeof(abi::BlkDiscardRange));
     }
     if (!write && !msg.len) return (msg.file_offset == abi::kBlkSyncDrive ? sync_disk(d) : flush_disk(d)) ? 0 : static_cast<int32_t>(abi::kErrIo);
     if (!msg.len || msg.len > kRequestBytes) return abi::kErrInval;
