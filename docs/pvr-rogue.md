@@ -900,6 +900,42 @@ yields the same refusal) or limits no test reaches exactly (code at
 exactly 28 KiB, exactly 240 temps; the sink limit sits behind the
 per-instruction "fragment code too large" check).
 
+**Colour target formats:** the fragment program always ends with one
+packed U8 output per target (`pck.u8888`); the PBE converts it to the
+target format (`target.h` `rt_format`, after Mesa's
+`pvr_pbe_format_table`, accumulation format U8,
+`pvr_arch_formats.c:197-206`, 8-bit source
+`pvr_arch_job_common.c:71-79`): packmode in STATE_WORD1 bits 7..12 with
+the 8-bit normalised source, PBE_WORD0 swizzle per memory channel
+(channel 0 in the low bits, util_format order as Mesa's swizzles,
+`pvr_arch_job_common.c:179-260`), line stride in pixels of the format.
+The background load-op samples the target in its own texture format
+(R5G6B5, A4R4G4B4, A1R5G5B5, U8, U8U8; alpha MSB as
+`vk_format_is_alpha_on_msb`), so blending and the colour mask see the
+stored values. Logic ops work on the packed U8 value and are exact only
+for 8-bit channels; narrower targets decline them. `test/prim_test.sh`
+draws plain, blended, masked and logic op triangles, lines and clears in
+each format through the model's load-op (`Usc::load_texel`, TPU decode
+of the driver's image words) and PBE (`pbe_write`, decode of the
+driver's PBE and state words) against the software pipe's format
+conversion, within one step of the target format (4 to 6 bit
+channels; exact for the 1-bit alpha, 8-bit channels as before). The
+model checks the alpha MSB flag of four channel formats, the levels of
+STRIDE images and the PBE clip rectangle.
+
+Mutation checks against `prim_test` and `target_test`: the format table
+and layout check of `target.h` 87 of 92 killed (94.6 %; survivors: two
+array sizes, the alpha MSB flag of formats without alpha, which the
+model does not interpret), the `raster.h` target words 10 of 10, the
+format and layout paths of `pipe.cc` 57 of 122 (46.7 %, before the
+unsupported format and odd pitch declines were added; survivors: the
+surface size and memory limits no case reaches, the colour target
+checks, the TQ clear fallback).
+
+UNVERIFIED on hardware: the 8 to N bit rounding of the PBE (the model
+rounds to nearest), the load-op of 16-bit and one or two channel
+targets, the packmodes other than U8U8U8U8.
+
 UNVERIFIED on hardware: fragment programs above 4 KiB (USC pages 2..7 of
 the buffer, the instruction cache across them) and compute code at
 `+0x8000` of the arena.
@@ -1037,9 +1073,12 @@ pipe notices, never silently. Refused today, with the reason given:
   with several colour targets, depth bounds, separate stencil surfaces
   (the ISP has two-sided stencil state; only a Z24S8 surface is drawn),
   minimum sample shading (no multisampling).
-- Render targets other than single-sample linear RGBA8/BGRA8 up to
-  4096x4096 ("target layout or format"; `pipe_fmt_caps` offers no other
-  render format), depth targets of another size.
+- Render targets other than single-sample linear RGBA8, BGRA8, B5G6R5,
+  B4G4R4A4, B5G5R5A1, R8 and RG8 up to 4096x4096 ("target layout or
+  format"; float, 10-bit, sRGB and 16-bit channel targets are not
+  offered in `pipe_fmt_caps`), several colour targets in formats other
+  than RGBA8/BGRA8 ("MRT target layout or format"), logic ops on targets
+  with channels narrower than 8 bits, depth targets of another size.
 - Fragment inputs other than generic, colour, texture coordinate, fog,
   fragment and point coordinate and front facing, non-finite varyings or
   positions ("varying or vertex range").
@@ -1121,6 +1160,11 @@ polygon stipple, smooth lines and points, point sprites, logic ops, front
 facing) and compare with the runs above; the decline counters
 `vertex_or_primitive_setup` and `fragment_shader_inputs` should drop to
 the cases of "Refused state".
+
+Render target formats: `glsuite`/piglit draws into B5G6R5, B4G4R4A4,
+B5G5R5A1, R8 and RG8 framebuffers (plain, blended, masked, cleared), read
+back against the software pipe; a 565 framebuffer on the board's
+display would show it at once.
 
 After the code growth: a fragment program above 4 KiB (the `isa_test`
 large programs, or a long shader of `glsuite`) against the software

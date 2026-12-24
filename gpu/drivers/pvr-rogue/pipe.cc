@@ -23,28 +23,41 @@ constexpr uint32_t kSubpixelBits = 4u;
 constexpr bool kEnableGpuPresent = true;
 using Result = fb::FbDev::RasterResult;
 
+// Colour formats the PBE packs from the program's U8 output (target.h rt_format)
+bool rt_fmt_of(abi::PipeFmt f, pvr::rogue::RtFmt& out) {
+    using R = pvr::rogue::RtFmt;
+    switch (f) {
+    case abi::PipeFmt::kR8G8B8A8Unorm: out = R::kRgba8; return true;
+    case abi::PipeFmt::kB8G8R8A8Unorm: out = R::kBgra8; return true;
+    case abi::PipeFmt::kB5G6R5Unorm: out = R::kB5G6R5; return true;
+    case abi::PipeFmt::kB4G4R4A4Unorm: out = R::kB4G4R4A4; return true;
+    case abi::PipeFmt::kB5G5R5A1Unorm: out = R::kB5G5R5A1; return true;
+    case abi::PipeFmt::kR8Unorm: out = R::kR8; return true;
+    case abi::PipeFmt::kR8G8Unorm: out = R::kR8G8; return true;
+    default: return false;
+    }
+}
+
 // Linear surfaces of gpu-srv start at their level and layer (pitch 0: the twiddled driver layout)
 bool clear_surface_supported(const P::State& st, const P::Surface& s) {
-    if (!s.valid() || s.samples != 1 || s.tiling || s.driver_zs || s.layers != 1) return false;
-    if (s.fmt != abi::PipeFmt::kB8G8R8A8Unorm && s.fmt != abi::PipeFmt::kR8G8B8A8Unorm) return false;
+    pvr::rogue::RtFmt fmt{};
+    if (!s.valid() || s.samples != 1 || s.tiling || s.driver_zs || s.layers != 1 || !rt_fmt_of(s.fmt, fmt)) return false;
     if (s.width == 0 || s.height == 0 || s.width > 8192u || s.height > 8192u) return false;
     if (s.width % 16u != 0u || s.height % 16u != 0u) return false;
-    if (s.pitch < s.width * 4u || (s.pitch & 7u) != 0u) return false;
+    if (!pvr::rogue::target_layout_ok(fmt, s.width, s.pitch, 0u)) return false;
     if (st.scissor_en &&
         (st.scissor.x != 0u || st.scissor.y != 0u || st.scissor.w < s.width || st.scissor.h < s.height))
         return false;
     return true;
 }
 
-bool draw_target_va(const P::Surface& s, uint64_t& gva) {
-    if (!s.valid() || s.samples != 1u || s.tiling || s.driver_zs || s.layers != 1u) return false;
-    if (s.fmt != abi::PipeFmt::kB8G8R8A8Unorm && s.fmt != abi::PipeFmt::kR8G8B8A8Unorm) return false;
+bool draw_target_va(const P::Surface& s, uint64_t& gva, pvr::rogue::RtFmt& fmt) {
+    if (!s.valid() || s.samples != 1u || s.tiling || s.driver_zs || s.layers != 1u || !rt_fmt_of(s.fmt, fmt)) return false;
     if (s.width == 0u || s.height == 0u || s.width > 4096u || s.height > 4096u) return false;
-    if (s.width > 4096u || s.pitch < s.width * 4u || (s.pitch & 7u) != 0u) return false;
-    if (s.pitch / 4u > 0x8000u) return false;
+    if (!pvr::rogue::target_layout_ok(fmt, s.width, s.pitch, 0u)) return false;
     const uint64_t bytes = uint64_t{s.pitch} * s.height;
     if (s.mem.vram == 0u || s.mem.size < bytes) return false;
-    return pvr::rogue::rt::host_to_gpu(s.mem.vram, bytes, gva);
+    return pvr::rogue::rt::host_to_gpu(s.mem.vram, bytes, gva) && pvr::rogue::target_layout_ok(fmt, s.width, s.pitch, gva);
 }
 
 bool map_tex_wrap(abi::PipeWrap w, uint32_t& hw) {
@@ -693,7 +706,7 @@ Result hook_present(fb::FbDev* self, uintptr_t start, uint32_t pitch, const P::R
         pvr::rogue::kTexFilterPoint, pvr::rogue::kTexFilterPoint,
         0u, pvr::rogue::kTexWrapClampToEdge, pvr::rogue::kTexWrapClampToEdge);
     pvr::rogue::raster::Target dst{g_screen.gpu_va, g_screen.width, g_screen.height,
-                                   g_screen.pitch, false};
+                                   g_screen.pitch, pvr::rogue::RtFmt::kRgba8};
     dst.tex[0] = ts;
     if (!pvr::rogue::raster::submit(dst, copy_frag, qv, 6u)) return Result::kFailed;
     return Result::kSubmitted;
@@ -962,17 +975,22 @@ Result hook_raster(fb::FbDev* self, const P::State& st_in, const P::Draw& d) {
         return decline("multiple render targets");
     const P::Surface& s = st.color[0];
     uint64_t gva = 0;
-    if (!draw_target_va(s, gva)) return decline("target layout or format");
+    pvr::rogue::RtFmt fmt{};
+    if (!draw_target_va(s, gva, fmt)) return decline("target layout or format");
     uint64_t extra_gvas[pvr::rogue::usc::kMaxColorTargets - 1u]{};
+    pvr::rogue::RtFmt extra_fmts[pvr::rogue::usc::kMaxColorTargets - 1u]{};
     for (uint32_t t = 1u; t < st.ncolor; ++t) {
         const P::Surface& es = st.color[t];
         if (es.width != s.width || es.height != s.height)
             return decline("MRT target size mismatch");
-        if (!draw_target_va(es, extra_gvas[t - 1u]))
+        if (!draw_target_va(es, extra_gvas[t - 1u], extra_fmts[t - 1u]) || pvr::rogue::rt_format(extra_fmts[t - 1u]).bpp != 4u ||
+            pvr::rogue::rt_format(fmt).bpp != 4u)
             return decline("MRT target layout or format");
     }
     const P::Blend& b = st.blend[0];
     if (b.logic && st.ncolor > 1u) return decline("logic op with several colour targets");
+    // the logic op works on the program's U8 output: exact for 8-bit channels only
+    if (b.logic && !pvr::rogue::rt_format(fmt).logic_ok) return decline("logic op on a target with channels other than 8 bits");
     if (st.ncolor > 1u && (b.enable || (b.color_mask & 0xfu) != 0xfu))
         return decline("MRT blending not supported");
     pvr::rogue::usc::FragBlend fb{};
@@ -1002,13 +1020,12 @@ Result hook_raster(fb::FbDev* self, const P::State& st_in, const P::Draw& d) {
     }
     if (st.ds.bounds) return decline("depth bounds");
     if (st.stencil.valid()) return decline("separate stencil target");
-    pvr::rogue::raster::Target tgt{gva, s.width, s.height, s.pitch,
-                                   s.fmt == abi::PipeFmt::kB8G8R8A8Unorm};
+    pvr::rogue::raster::Target tgt{gva, s.width, s.height, s.pitch, fmt};
     tgt.num_targets = st.ncolor;
     for (uint32_t t = 1u; t < st.ncolor; ++t) {
         tgt.extra_targets[t - 1u].gpu_va = extra_gvas[t - 1u];
         tgt.extra_targets[t - 1u].pitch = st.color[t].pitch;
-        tgt.extra_targets[t - 1u].bgra = st.color[t].fmt == abi::PipeFmt::kB8G8R8A8Unorm;
+        tgt.extra_targets[t - 1u].fmt = extra_fmts[t - 1u];
     }
     if ((st.rs.flags & abi::kPipeRsOffsetFill) && !(kinds & (gpu::sw::kBatchLines | gpu::sw::kBatchPoints)) &&
         (st.rs.offset_factor != 0.0f || st.rs.offset_units != 0.0f)) {
@@ -1275,8 +1292,10 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
         const pvr::rogue::usc::FragProgram& frag = want_color ? clear_color_frag : clear_depth_frag;
         if ((want_color && !color_compiled) || (!want_color && !depth_compiled))
             return decline("clear shader");
-        pvr::rogue::raster::Target tgt{cgva, cs.width, cs.height, cs.pitch,
-                                       cs.fmt == abi::PipeFmt::kB8G8R8A8Unorm};
+        pvr::rogue::RtFmt cfmt{};
+        if (!rt_fmt_of(cs.fmt, cfmt) || !pvr::rogue::target_layout_ok(cfmt, cs.width, cs.pitch, cgva))
+            return decline("clear target layout or format");
+        pvr::rogue::raster::Target tgt{cgva, cs.width, cs.height, cs.pitch, cfmt};
         if (want_depth) {
             const P::Surface& z = *zs;
             const float d = close_f(c.depth, c.depth)
@@ -1336,6 +1355,8 @@ Result hook_clear(fb::FbDev* self, const P::State& st, const P::Clear& c) {
 
     if (want_color) {
         uint8_t px[16]{};
+        if (cs.fmt != abi::PipeFmt::kB8G8R8A8Unorm && cs.fmt != abi::PipeFmt::kR8G8B8A8Unorm)
+            return decline("clear target layout or format");
         if (!gpu::sw::sw_pack_clear(cs.fmt, c, px)) return decline("clear format pack");
         uint32_t word = 0;
         __builtin_memcpy(&word, px, sizeof(word));
@@ -1426,7 +1447,8 @@ bool hook_blit(fb::FbDev*, const P::Surface& dst, const P::Rect& dr,
     // Decline potentially overlapping in-place blits (fall back to CPU).
     if (dst.mem.vram == src.mem.vram) return false;
     uint64_t dst_gva = 0u;
-    if (!draw_target_va(dst, dst_gva)) return false;
+    pvr::rogue::RtFmt dfmt{};
+    if (!draw_target_va(dst, dst_gva, dfmt)) return false;
 
     P::TexBinding tb{};
     if (!blit_source(src, filter, tb)) return false;
@@ -1469,8 +1491,7 @@ bool hook_blit(fb::FbDev*, const P::Surface& dst, const P::Rect& dr,
         qv[i].value[3] = 1.0f;
     }
 
-    pvr::rogue::raster::Target tgt{dst_gva, dst.width, dst.height, dst.pitch,
-                                   dst.fmt == abi::PipeFmt::kB8G8R8A8Unorm};
+    pvr::rogue::raster::Target tgt{dst_gva, dst.width, dst.height, dst.pitch, dfmt};
     tgt.clip_x = dr.x;
     tgt.clip_y = dr.y;
     tgt.clip_w = dr.w;
@@ -1539,14 +1560,14 @@ uint32_t hook_fmt_caps(fb::FbDev*, abi::PipeFmt fmt) {
         return abi::kFmtCapFilter | abi::kFmtCapTexture;
     case abi::PipeFmt::kB8G8R8A8Unorm:
     case abi::PipeFmt::kR8G8B8A8Unorm:
-        return abi::kFmtCapRender | abi::kFmtCapBlend | abi::kFmtCapFilter | abi::kFmtCapTexture;
-    case abi::PipeFmt::kB8G8R8A8Srgb:
-    case abi::PipeFmt::kR8G8B8A8Srgb:
-    case abi::PipeFmt::kB5G6R5Unorm:
+    case abi::PipeFmt::kB5G6R5Unorm: // rt_fmt_of: PBE packed from the U8 output
     case abi::PipeFmt::kB4G4R4A4Unorm:
     case abi::PipeFmt::kB5G5R5A1Unorm:
     case abi::PipeFmt::kR8Unorm:
     case abi::PipeFmt::kR8G8Unorm:
+        return abi::kFmtCapRender | abi::kFmtCapBlend | abi::kFmtCapFilter | abi::kFmtCapTexture;
+    case abi::PipeFmt::kB8G8R8A8Srgb:
+    case abi::PipeFmt::kR8G8B8A8Srgb:
     case abi::PipeFmt::kR16Unorm:
     case abi::PipeFmt::kR16Float:
     case abi::PipeFmt::kR16G16Unorm:

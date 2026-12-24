@@ -180,11 +180,12 @@ void test_layers() {
     s.fmt = abi::PipeFmt::kR8G8B8A8Unorm, s.width = s.height = 32, s.pitch = 128, s.level = 1;
     s.mem = {base + 0x4000, 128 * 32};
     uint64_t gva = 0;
-    CHECK(draw_target_va(s, gva) && gva == gbase + 0x4000);
+    pvr::rogue::RtFmt rf{};
+    CHECK(draw_target_va(s, gva, rf) && gva == gbase + 0x4000 && rf == pvr::rogue::RtFmt::kRgba8);
     s.level = 0, s.layer = 2, s.target = abi::PipeTexTarget::k1DArray, s.height = 1, s.mem.size = 128;
-    CHECK(draw_target_va(s, gva) && gva == gbase + 0x4000);
+    CHECK(draw_target_va(s, gva, rf) && gva == gbase + 0x4000);
     s.pitch = 0, s.target = abi::PipeTexTarget::k2DArray, s.height = 32;
-    CHECK(!draw_target_va(s, gva));
+    CHECK(!draw_target_va(s, gva, rf));
 
     // Copied from level 1 of layer 3 of the twiddled 16x16 array
     t.target = abi::PipeTexTarget::k2DArray, t.width = t.height = 16, t.depth = 4, t.levels = 3;

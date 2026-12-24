@@ -287,6 +287,22 @@ int main() {
         for (uint32_t i = 0; i < 15u; ++i) assert(dst_px[i] == src_px[i]);
     }
 
+    // Colour target layouts: whole pixels, pairs of pixels per row, at most 32768, 4-byte aligned 40-bit addresses;
+    // the packmode in STATE_WORD1 bits 7..12
+    {
+        assert(target_layout_ok(RtFmt::kRgba8, 64, 0x8000u * 4u, 0x10000u));
+        assert(!target_layout_ok(RtFmt::kRgba8, 64, 0x8002u * 4u, 0x10000u));
+        assert(target_layout_ok(RtFmt::kB5G6R5, 64, 0x8000u * 2u, 0xfffffffffcull));
+        assert(!target_layout_ok(RtFmt::kB5G6R5, 64, 130u, 0x10000u));
+        assert(!target_layout_ok(RtFmt::kB5G6R5, 64, 129u, 0x10000u));
+        assert(!target_layout_ok(RtFmt::kR8, 64, 62u, 0x10000u));
+        assert(!target_layout_ok(RtFmt::kR8, 64, 0u, 0x10000u));
+        assert(!target_layout_ok(RtFmt::kRgba8, 64, 256u, 0x10002u));
+        assert(!target_layout_ok(RtFmt::kRgba8, 64, 256u, 0x10000000000ull));
+        assert(pbe_state_word1(0x200000000ULL, kPbePackR5G6B5) == (0x00082000u | 0x14u << 7));
+        assert(rt_format(RtFmt::kB5G5R5A1).packmode == kPbePackA1R5G5B5 && rt_format(RtFmt::kR8G8).bpp == 2u);
+    }
+
     std::puts("pvr-rogue target geometry: ok");
     return 0;
 }

@@ -415,13 +415,11 @@ void setup_aux(const RogueDevice& d, const Dma& gen,
     wr64(ccb3d, base + 0x58u, kGenOcqueryVa);
     // PBE_WORD0/1 for MRT 0..num_rt-1 (24 bytes per MRT entry starting at base+0x78).
     const bool downsample = tgt.samples > 1u;
-    const uint64_t pbe1 = pbe_word1(tgt.width, tgt.height);
+    const uint64_t pbe1 = target_pbe_word1(tgt);
     for (uint32_t rt_i = 0; rt_i < num_rt; ++rt_i) {
-        const uint32_t pitch = rt_i == 0u ? tgt.pitch : tgt.extra_targets[rt_i - 1u].pitch;
-        const bool bgra = rt_i == 0u ? tgt.bgra : tgt.extra_targets[rt_i - 1u].bgra;
-        const uint32_t stride_px = pitch / 4u;
-        const uint64_t pbe0 = bgra ? pbe_word0(stride_px, kPbeChan2, kPbeChan1, kPbeChan0, kPbeChan3, 0u, downsample)
-                                   : pbe_word0(stride_px, kPbeChan0, kPbeChan1, kPbeChan2, kPbeChan3, 0u, downsample);
+        const uint64_t pbe0 = rt_i == 0u ? target_pbe_word0(tgt.fmt, tgt.pitch, downsample)
+                                         : target_pbe_word0(tgt.extra_targets[rt_i - 1u].fmt,
+                                                            tgt.extra_targets[rt_i - 1u].pitch, downsample);
         wr64(ccb3d, base + 0x78u + rt_i * 24u, pbe0);
         wr64(ccb3d, base + 0x80u + rt_i * 24u, pbe1);
         wr64(ccb3d, base + 0x88u + rt_i * 24u, 0u);
@@ -713,16 +711,6 @@ void write_vdm(const Dma& gen, uint32_t index_count, const usc::FragProgram& fra
     for (uint32_t i = 0; i < 13u; ++i) wr32(gen.cpu, kGenVdmOff + i * 4u, w[i]);
 }
 
-uint64_t target_tex_image_word0(const Target& tgt) {
-    return tex_image_word0(tgt.width, tgt.height, kTexFmtU8U8U8U8,
-                           tgt.bgra ? kTexSwizSrc2 : kTexSwizSrc0, kTexSwizSrc1,
-                           tgt.bgra ? kTexSwizSrc0 : kTexSwizSrc2, kTexSwizSrc3);
-}
-
-uint64_t target_tex_image_word1(const Target& tgt) {
-    return tex_image_word1(tgt.pitch / 4u, tgt.gpu_va, true, 1u);
-}
-
 bool write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
                const Target& tgt, const usc::FragProgram& frag) {
     // Pixel-event / EOT target address(es) in PDS data and USC code.
@@ -756,9 +744,9 @@ bool write_ppp(const Dma& gen, const Dma& pds, const Dma& usc,
         for (uint32_t k = 0; k < ne; ++k) usc.cpu[eot_at++] = ins[k];
     } else {
         wr32(pds.cpu, 0x08u, pbe_state_word0(tgt.gpu_va));
-        wr32(pds.cpu, 0x0cu, pbe_state_word1(tgt.gpu_va));
+        wr32(pds.cpu, 0x0cu, target_pbe_state_word1(tgt));
         wr32(usc.cpu, 0x486u, pbe_state_word0(tgt.gpu_va));
-        wr32(usc.cpu, 0x498u, pbe_state_word1(tgt.gpu_va));
+        wr32(usc.cpu, 0x498u, target_pbe_state_word1(tgt));
     }
     // Background/load-op texture state samples the target surface itself.
     wr64(usc.cpu, 0x550u, target_tex_image_word0(tgt));
@@ -1073,7 +1061,7 @@ bool submit(const Target& tgt, const usc::FragProgram& frag,
     }
     if (vertex_count == 0 || vertex_count > kMaxVertices || (vertex_count % 3u) != 0u) return false;
     if (tgt.width == 0 || tgt.height == 0 || tgt.width > 4096u || tgt.height > 4096u) return false;
-    if (tgt.pitch == 0 || (tgt.pitch & 7u) != 0u || tgt.pitch < tgt.width * 4u) return false;
+    if (!target_layout_ok(tgt.fmt, tgt.width, tgt.pitch, tgt.gpu_va)) return false;
     if (tgt.clip_w && (tgt.clip_x > tgt.width || tgt.clip_w > tgt.width - tgt.clip_x)) return false;
     if (tgt.clip_h && (tgt.clip_y > tgt.height || tgt.clip_h > tgt.height - tgt.clip_y)) return false;
     if ((tgt.gpu_va & 3u) != 0u || (tgt.gpu_va >> 40) != 0u) return false;
@@ -1247,7 +1235,7 @@ bool selftest(abi::IoRing& ring) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
         (void)rt::flush_gpu_range(gva, c.pitch_px * 4u * c.h);
-        Target tgt{gva, c.w, c.h, c.pitch_px * 4u, c.bgra};
+        Target tgt{gva, c.w, c.h, c.pitch_px * 4u, c.bgra ? RtFmt::kBgra8 : RtFmt::kRgba8};
         const bool sub = submit(tgt, frag, verts, 6u);
         (void)rt::flush_gpu_range(gva, c.pitch_px * 4u * c.h);
         const auto at = [&](uint32_t x, uint32_t y) {
@@ -1288,7 +1276,7 @@ bool selftest(abi::IoRing& ring) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 #endif
             (void)rt::flush_gpu_range(gva2, bytes);
-            Target tgt{gva2, W, H, pitch, true};
+            Target tgt{gva2, W, H, pitch, RtFmt::kBgra8};
             const bool s1 = submit(tgt, frag, verts, 6u);
             (void)rt::flush_gpu_range(gva2, bytes);
             const bool p1ok = s1 && px[8u * W + 8u] == 0xff404080u;
@@ -1344,7 +1332,7 @@ bool selftest(abi::IoRing& ring) {
                     dv[k].z = z; dv[k].inv_w = 1.0f;
                     for (uint32_t j = 0; j < 4u; ++j) dv[k].value[j] = c[j];
                 }
-                Target dt{gvad, W, H, pitch, true};
+                Target dt{gvad, W, H, pitch, RtFmt::kBgra8};
                 dt.depth_va = gvad + half;
                 dt.depth_width = W; dt.depth_height = H; dt.depth_pitch = pitch;
                 dt.depth_fmt = DepthFormat::kZ24Unorm;
@@ -1366,7 +1354,7 @@ bool selftest(abi::IoRing& ring) {
                 nv[k] = dv[k]; nv[k].z = 0.0f;
                 for (uint32_t j = 0; j < 4u; ++j) nv[k].value[j] = white[j];
             }
-            Target nt{gvad, W, H, pitch, true};
+            Target nt{gvad, W, H, pitch, RtFmt::kBgra8};
             nt.depth_va = gvad + half; nt.depth_width = W; nt.depth_height = H; nt.depth_pitch = pitch;
             nt.depth_fmt = DepthFormat::kZ24Unorm; nt.depth_test = true; nt.depth_write = true; nt.depth_func = 0u; // NEVER
             const bool s4 = submit(nt, frag, nv, 3u);
@@ -1435,7 +1423,7 @@ bool selftest(abi::IoRing& ring) {
                     sv[k].inv_w = 1.0f;
                     for (uint32_t j = 0; j < 4u; ++j) sv[k].value[j] = color[j];
                 }
-                Target st{gvas, W, H, pitch, true};
+                Target st{gvas, W, H, pitch, RtFmt::kBgra8};
                 st.depth_va = gvas + half;
                 st.depth_width = W; st.depth_height = H; st.depth_pitch = pitch;
                 st.depth_fmt = DepthFormat::kZ24Unorm;
@@ -1503,7 +1491,7 @@ bool selftest(abi::IoRing& ring) {
                 pv[k].x = pp[k][0]; pv[k].y = pp[k][1]; pv[k].z = 0.5f; pv[k].inv_w = qq[k];
                 for (uint32_t j = 0; j < 4u; ++j) pv[k].value[j] = vc[k][j];
             }
-            Target pt{gvap, W, H, pitch, true};
+            Target pt{gvap, W, H, pitch, RtFmt::kBgra8};
             usc::FragProgram pf{};
             if (!usc::compile_fragment(m, pf, true)) { ok = false; }
             for (uint32_t i = 0; i < W * H; ++i) px[i] = 0xA1B2C3D4u;
@@ -1574,7 +1562,7 @@ bool selftest(abi::IoRing& ring) {
                         extra[k * 4u + c] = v1c[k][c];
                     }
                 }
-                Target pt{gvap, W, H, pitch, true};
+                Target pt{gvap, W, H, pitch, RtFmt::kBgra8};
                 for (uint32_t i = 0; i < W * H; ++i) px[i] = 0xA1B2C3D4u;
                 #if defined(__riscv)
     asm volatile("fence iorw, iorw" ::: "memory");
@@ -1634,7 +1622,7 @@ bool selftest(abi::IoRing& ring) {
                         extra[k * 4u + c] = v1c[k][c];
                     }
                 }
-                Target pt{gvap, W, H, pitch, true};
+                Target pt{gvap, W, H, pitch, RtFmt::kBgra8};
                 for (uint32_t i = 0; i < W * H; ++i) px[i] = 0xA1B2C3D4u;
                 #if defined(__riscv)
     asm volatile("fence iorw, iorw" ::: "memory");
@@ -1739,7 +1727,7 @@ bool selftest(abi::IoRing& ring) {
                                                       0u, kTexWrapClampToEdge,
                                                       kTexWrapClampToEdge);
                 tsx.sampler_word1 = 0u;
-                Target tt{tgva, W, H, pitch, false};
+                Target tt{tgva, W, H, pitch, RtFmt::kRgba8};
                 tt.tex[0] = tsx;
                 const bool sub = submit(tt, tf, qv, 6u);
                 (void)rt::flush_gpu_range(tgva, bytes);
@@ -1798,7 +1786,7 @@ bool selftest(abi::IoRing& ring) {
                 v0[i].x = p0p[i][0]; v0[i].y = p0p[i][1];
                 v0[i].z = 0.5f; v0[i].inv_w = 1.0f;
             }
-            Target tn{gvan, W, H, pitch, false};
+            Target tn{gvan, W, H, pitch, RtFmt::kRgba8};
             const bool sub = comp && submit(tn, p0, v0, 6u);
             (void)rt::flush_gpu_range(gvan, bytes);
             const uint32_t got = pxn[(H / 2u) * W + W / 2u];
@@ -1849,7 +1837,7 @@ bool selftest(abi::IoRing& ring) {
                 vc[i].x = pcp[i][0]; vc[i].y = pcp[i][1];
                 vc[i].z = 0.5f; vc[i].inv_w = 1.0f;
             }
-            Target tc{gvac, W, H, pitch, false};
+            Target tc{gvac, W, H, pitch, RtFmt::kRgba8};
             const bool sub = comp && submit(tc, pcb, vc, 6u);
             (void)rt::flush_gpu_range(gvac, bytes);
             const uint32_t got = pxc[(H / 2u) * W + W / 2u];
@@ -1900,7 +1888,7 @@ bool selftest(abi::IoRing& ring) {
                 vd[i].value[0] = 1.0f; vd[i].value[1] = 0.0f;
                 vd[i].value[2] = 0.0f; vd[i].value[3] = 0.0f;
             }
-            Target td{gvad, W, H, pitch, false};
+            Target td{gvad, W, H, pitch, RtFmt::kRgba8};
             const bool sub = comp && submit(td, pdp, vd, 6u);
             (void)rt::flush_gpu_range(gvad, bytes);
             const uint32_t got = pxd[(H / 2u) * W + W / 2u];
@@ -1963,7 +1951,7 @@ bool selftest(abi::IoRing& ring) {
                 va[i].x = pap[i][0]; va[i].y = pap[i][1];
                 va[i].z = 0.5f; va[i].inv_w = 1.0f;
             }
-            Target ta{gvaa, W, H, pitch, false};
+            Target ta{gvaa, W, H, pitch, RtFmt::kRgba8};
             const bool sub = comp && submit(ta, pa, va, 6u);
             (void)rt::flush_gpu_range(gvaa, bytes);
             const uint32_t got = pxa[(H / 2u) * W + W / 2u];
@@ -2050,7 +2038,7 @@ bool selftest(abi::IoRing& ring) {
                                                       0u, kTexWrapClampToEdge,
                                                       kTexWrapClampToEdge);
                 tsx.sampler_word1 = 0u;
-                Target tt{tgva, W, H, pitch, false};
+                Target tt{tgva, W, H, pitch, RtFmt::kRgba8};
                 tt.tex[0] = tsx;
                 const bool sub = submit(tt, tf, qv, 6u);
                 (void)rt::flush_gpu_range(tgva, tbytes);
@@ -2143,7 +2131,7 @@ bool selftest(abi::IoRing& ring) {
                                                       kTexWrapClampToEdge, 0u, 0u, 0u,
                                                       false, false, true);
                 tsx.sampler_word1 = 0u;
-                Target tt{tgva, W, H, pitch, false};
+                Target tt{tgva, W, H, pitch, RtFmt::kRgba8};
                 tt.tex[0] = tsx;
                 const bool sub = submit(tt, tf, qv, 6u);
                 (void)rt::flush_gpu_range(tgva, tbytes);
@@ -2240,7 +2228,7 @@ bool selftest(abi::IoRing& ring) {
                                                       0u, kTexWrapClampToEdge,
                                                       kTexWrapClampToEdge);
                 tsx.sampler_word1 = 0u;
-                Target tt{tgva, W, H, pitch, false};
+                Target tt{tgva, W, H, pitch, RtFmt::kRgba8};
                 tt.tex[0] = tsx;
                 const bool sub = comp && submit(tt, tf16, qv, 6u);
                 subok = subok && sub;
@@ -2364,7 +2352,7 @@ bool selftest(abi::IoRing& ring) {
                                                   0u, kTexWrapClampToEdge,
                                                   kTexWrapClampToEdge);
             tsx.sampler_word1 = 0u;
-            Target tt{tgva, W, H, pitch, false};
+            Target tt{tgva, W, H, pitch, RtFmt::kRgba8};
             tsx.image_word1 = tex_image_word1(TPITCH / 4u, s0gva, true, 1u);
             tt.tex[0] = tsx;
             tsx.image_word1 = tex_image_word1(TPITCH / 4u, s1gva, true, 1u);
@@ -2472,7 +2460,7 @@ bool selftest(abi::IoRing& ring) {
                                                       0u, kTexWrapClampToEdge,
                                                       kTexWrapClampToEdge);
                 tsx.sampler_word1 = 0u;
-                Target tt{tgva, W, H, pitch, false};
+                Target tt{tgva, W, H, pitch, RtFmt::kRgba8};
                 tt.tex[0] = tsx;
                 const bool sub = comp && submit(tt, tfs, qv, 6u);
                 subok = subok && sub;
@@ -2705,7 +2693,7 @@ bool selftest(abi::IoRing& ring) {
                     if (!badcomp) { badcomp = true; badtag = bc.tag; }
                     continue;
                 }
-                Target bt{gvab, W, H, pitch, false};
+                Target bt{gvab, W, H, pitch, RtFmt::kRgba8};
                 const bool sub = submit(bt, pf, bv, 6u);
                 (void)rt::flush_gpu_range(gvab, bytes);
                 const uint32_t got = pxb[(H / 2u) * W + W / 2u];

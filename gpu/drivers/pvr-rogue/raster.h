@@ -6,6 +6,7 @@
 
 #include "abi/ring.h"
 #include "core/util/sw_pipe.h"
+#include "drivers/pvr-rogue/target.h"
 #include "drivers/pvr-rogue/usc.h"
 #include <stdint.h>
 
@@ -57,14 +58,14 @@ inline void build_shared_state(const usc::FragProgram& frag, const TextureState 
 struct ColorTarget {
     uint64_t gpu_va = 0;
     uint32_t pitch = 0; // bytes
-    bool bgra = true;
+    RtFmt fmt = RtFmt::kBgra8;
 };
 
 struct Target {
     uint64_t gpu_va = 0;
     uint32_t width = 0, height = 0;
     uint32_t pitch = 0; // bytes
-    bool bgra = true;   // B8G8R8A8 vs R8G8B8A8 memory byte order
+    RtFmt fmt = RtFmt::kBgra8;
     // Optional MRT targets 1..kMaxColorTargets-1 (num_targets in 1..4).
     ColorTarget extra_targets[usc::kMaxColorTargets - 1u]{};
     uint32_t num_targets = 1u;
@@ -104,6 +105,22 @@ struct Target {
 
 // Maximum vertices (multiple of 3) accepted by one submit call.
 constexpr uint32_t kMaxVertices = 8192u;
+
+// Background load-op image of the target and the PBE words that store it (raster.cc, test/prim_test.cc)
+inline uint64_t target_tex_image_word0(const Target& tgt) {
+    const RtFormat f = rt_format(tgt.fmt);
+    return tex_image_word0(tgt.width, tgt.height, f.tex_fmt, f.tex_swiz[0], f.tex_swiz[1], f.tex_swiz[2], f.tex_swiz[3]);
+}
+inline uint64_t target_tex_image_word1(const Target& tgt) {
+    const RtFormat f = rt_format(tgt.fmt);
+    return tex_image_word1(tgt.pitch / f.bpp, tgt.gpu_va, f.alpha_msb, 1u);
+}
+inline uint64_t target_pbe_word0(RtFmt fmt, uint32_t pitch, bool downsample) {
+    const RtFormat f = rt_format(fmt);
+    return pbe_word0(pitch / f.bpp, f.pbe_swiz[0], f.pbe_swiz[1], f.pbe_swiz[2], f.pbe_swiz[3], 0u, downsample);
+}
+inline uint64_t target_pbe_word1(const Target& tgt) { return pbe_word1(tgt.width, tgt.height); }
+inline uint32_t target_pbe_state_word1(const Target& tgt) { return pbe_state_word1(tgt.gpu_va, rt_format(tgt.fmt).packmode); }
 
 bool init(abi::IoRing& ring);
 bool ready();

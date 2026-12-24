@@ -75,6 +75,15 @@ enum : uint32_t {
     kPbeZero = 5u,
 };
 
+enum : uint32_t {
+    kPbePackU8U8U8U8 = 0x00u, // PBESTATE_PACKMODE (Mesa csbgen/rogue/pbestate.xml:68-119)
+    kPbePackA1R5G5B5 = 0x04u,
+    kPbePackA4R4G4B4 = 0x06u,
+    kPbePackR5G6B5 = 0x14u,
+    kPbePackU8U8 = 0x23u,
+    kPbePackU8 = 0x2fu,
+};
+
 // PBE_WORD0_MRT0: linear single-sampled or MSAA-downsampled colour target.
 // swiz bytes are the source channels for destination memory bytes 0..3.
 constexpr uint64_t pbe_word0(uint32_t stride_pixels, uint32_t swiz0, uint32_t swiz1,
@@ -180,8 +189,9 @@ constexpr uint64_t pbe_word1(uint32_t width, uint32_t height, uint32_t min_y = 0
 constexpr uint32_t pbe_state_word0(uint64_t va) {
     return static_cast<uint32_t>(va >> 2u);
 }
-constexpr uint32_t pbe_state_word1(uint64_t va) {
-    return 0x00082000u | static_cast<uint32_t>((va >> 34u) & 0x3fu);
+// 8-bit source format (bit 19), norm (bit 13), packmode bits 7..12
+constexpr uint32_t pbe_state_word1(uint64_t va, uint32_t packmode = kPbePackU8U8U8U8) {
+    return 0x00082000u | ((packmode & 0x3fu) << 7u) | static_cast<uint32_t>((va >> 34u) & 0x3fu);
 }
 constexpr uint32_t pbe_state_word1_mrt(uint64_t va, uint32_t mrt_index,
                                        uint32_t source_pos, bool wide_src = false) {
@@ -389,6 +399,37 @@ enum : uint32_t {
     kTexAniso8x = 3u,
     kTexAniso16x = 4u,
 };
+
+// Colour target formats: the fragment program packs U8 per channel and the PBE converts to the packmode (Mesa
+// pvr_arch_formats.c:197-206 pvr_pbe_format_table, accum U8; 8-bit source pvr_arch_job_common.c:71-79)
+enum class RtFmt : uint8_t { kRgba8, kBgra8, kB5G6R5, kB4G4R4A4, kB5G5R5A1, kR8, kR8G8 };
+struct RtFormat {
+    uint32_t packmode, bpp;
+    uint8_t pbe_swiz[4]; // memory field k, counted from the low bits, takes this source channel (kPbeChan0.., one, zero)
+    uint32_t tex_fmt;    // the target sampled by the background load-op
+    uint8_t tex_swiz[4]; // logical R, G, B, A from these texture channels
+    bool alpha_msb;
+    bool logic_ok;       // 8-bit channels: logic ops on the packed U8 output are exact
+};
+constexpr RtFormat rt_format(RtFmt f) {
+    constexpr uint8_t O = kPbeOne, Z = kPbeZero;
+    switch (f) {
+    case RtFmt::kBgra8: return {kPbePackU8U8U8U8, 4u, {2, 1, 0, 3}, kTexFmtU8U8U8U8, {2, 1, 0, 3}, true, true};
+    case RtFmt::kB5G6R5: return {kPbePackR5G6B5, 2u, {2, 1, 0, O}, kTexFmtR5G6B5, {2, 1, 0, O}, false, false};
+    case RtFmt::kB4G4R4A4: return {kPbePackA4R4G4B4, 2u, {2, 1, 0, 3}, kTexFmtA4R4G4B4, {2, 1, 0, 3}, true, false};
+    case RtFmt::kB5G5R5A1: return {kPbePackA1R5G5B5, 2u, {2, 1, 0, 3}, kTexFmtA1R5G5B5, {2, 1, 0, 3}, true, false};
+    case RtFmt::kR8: return {kPbePackU8, 1u, {0, Z, Z, Z}, kTexFmtU8, {0, Z, Z, O}, false, true};
+    case RtFmt::kR8G8: return {kPbePackU8U8, 2u, {0, 1, Z, Z}, kTexFmtU8U8, {0, 1, Z, O}, false, true};
+    default: return {kPbePackU8U8U8U8, 4u, {0, 1, 2, 3}, kTexFmtU8U8U8U8, {0, 1, 2, 3}, true, true};
+    }
+}
+
+// Linear target rows: whole pixels, the PBE line stride counts pairs of pixels, the texture stride of the load-op 15
+// bits; addresses in 32-bit units
+constexpr bool target_layout_ok(RtFmt f, uint32_t width, uint32_t pitch, uint64_t va) {
+    const uint32_t bpp = rt_format(f).bpp, px = pitch / bpp;
+    return pitch % bpp == 0u && px >= width && px % 2u == 0u && px && px <= 0x8000u && (va & 3u) == 0u && (va >> 40) == 0u;
+}
 
 // Typed texture IMAGE_WORD0 (64-bit): supports 1D, 2D, 3D, Cube, and Stride
 // layouts, channel swizzles, width/height minus one, samples, and gamma.

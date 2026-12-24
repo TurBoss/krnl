@@ -97,6 +97,17 @@ public:
         return fail("no end");
     }
 
+    // Background load-op: the texel at x, y of the target image (STRIDE image words), as the TPU decodes it
+    bool load_texel(const uint32_t (&iw)[4], int32_t x, int32_t y, float out[4]) {
+        const uint32_t sw[4]{};
+        Image im;
+        Sampler sp;
+        if (!decode(iw, sw, im, sp)) return false;
+        if (im.type != 4u || !bpp_of(im.fmt) || !alpha_layout_ok(im)) return fail("load-op image");
+        if (x < 0 || y < 0 || uint32_t(x) >= im.w || uint32_t(y) >= im.h) return fail("load-op texel outside the image");
+        return texel(im, im.addr, 0u, x, y, out);
+    }
+
 private:
     struct Op {
         uint32_t bank = 0, num = 0;
@@ -902,6 +913,7 @@ private:
         im.alpha_msb = (w1 >> 59) & 1u;
         if (im.type == 4u) {
             im.stride = static_cast<uint32_t>(w1 & 0x7fffu) + 1u, im.levels = static_cast<uint32_t>(w1 >> 60), im.base = 0u;
+            if (!im.levels) return fail("STRIDE image without levels");
             im.depth = 1u;
         } else {
             im.levels = w1 & 15u, im.depth = ((w1 >> 4) & 0x7ffu) + 1u, im.base = static_cast<uint32_t>(w1 >> 60);
@@ -920,8 +932,21 @@ private:
         return true;
     }
 
-    // U8 0, U8U8U8U8 12, F32 18, F32F32F32F32 61 (Mesa csbgen/rogue/texstate.xml:155, 167, 173, 202)
-    static uint32_t bpp_of(uint32_t fmt) { return fmt == 0u ? 1u : fmt == 12u ? 4u : fmt == 18u ? 4u : fmt == 61u ? 16u : 0u; }
+    // U8 0, A4R4G4B4 2, A1R5G5B5 4, R5G6B5 5, U8U8 7, U8U8U8U8 12, F32 18, F32F32F32F32 61 (Mesa
+    // csbgen/rogue/texstate.xml:155-202)
+    static uint32_t bpp_of(uint32_t fmt) {
+        switch (fmt) {
+        case 0u: return 1u;
+        case 2u: case 4u: case 5u: case 7u: return 2u;
+        case 12u: case 18u: return 4u;
+        case 61u: return 16u;
+        default: return 0u;
+        }
+    }
+
+    // Four channel formats with alpha in channel 3 set alpha MSB (texstate.xml:385, Mesa pvr_arch_tex_state.c:254);
+    // other layouts are not modelled
+    static bool alpha_layout_ok(const Image& im) { return im.alpha_msb || (im.fmt != 2u && im.fmt != 4u && im.fmt != 12u); }
 
     // Level extents of the layout the TPU walks: power of two level 0, minified
     static uint32_t ext(uint32_t v, uint32_t l, bool twiddled) {
@@ -951,8 +976,19 @@ private:
         uint8_t px[16];
         if (!m_.read(base + off, px, bpp)) return fail("texel outside memory");
         float ch[6] = {0, 0, 0, 0, 1.0f, 0.0f};
+        // packed formats: channel 0 in the low bits, the util_format order Mesa's swizzles use
+        const uint32_t v16 = px[0] | uint32_t{px[1]} << 8;
+        auto field = [&](uint32_t c, uint32_t off, uint32_t bits) { ch[c] = float((v16 >> off) & ((1u << bits) - 1u)) / float((1u << bits) - 1u); };
         if (im.fmt == 0u) {
             ch[0] = px[0] / 255.0f;
+        } else if (im.fmt == 2u) {
+            field(0, 0, 4), field(1, 4, 4), field(2, 8, 4), field(3, 12, 4);
+        } else if (im.fmt == 4u) {
+            field(0, 0, 5), field(1, 5, 5), field(2, 10, 5), field(3, 15, 1);
+        } else if (im.fmt == 5u) {
+            field(0, 0, 5), field(1, 5, 6), field(2, 11, 5);
+        } else if (im.fmt == 7u) {
+            ch[0] = px[0] / 255.0f, ch[1] = px[1] / 255.0f;
         } else if (im.fmt == 12u) {
             for (uint32_t c = 0; c < 4u; ++c) ch[c] = px[c] / 255.0f;
         } else if (im.fmt == 18u) {
@@ -1030,6 +1066,7 @@ private:
         if (!decode(iw, sw, im, sp)) return false;
         if ((im.type == 0u) != (dmn == 1u) || (im.type > 1u && im.type != 4u)) return fail("image type for the dimension");
         if (!bpp_of(im.fmt)) return fail("texture format");
+        if (!alpha_layout_ok(im)) return fail("alpha MSB flag of a four channel format");
         // Data words per lane
         float coord[Quad::kLanes][2]{}, lodw[Quad::kLanes]{}, grad[Quad::kLanes][4]{};
         uint64_t addr[Quad::kLanes];
@@ -1117,5 +1154,46 @@ private:
         return true;
     }
 };
+
+// PBE store of one pixel from the packed U8 output register src (byte c = source channel c): PBE_WORD0 swizzle per
+// memory channel (bits 20 + 3 k), the packmode of STATE_WORD1 (bits 7..12, Mesa csbgen/rogue/pbestate.xml); memory
+// channel 0 in the low bits. Returns the bytes per pixel, 0 for an unknown packmode. UNVERIFIED: 8 to N bit rounding
+inline uint32_t pbe_store(uint64_t word0, uint32_t state_word1, uint32_t src, uint8_t* px) {
+    static constexpr struct { uint32_t mode, bytes; uint8_t bits[4]; } kModes[] = {
+        {0x00u, 4u, {8, 8, 8, 8}}, {0x04u, 2u, {5, 5, 5, 1}}, {0x06u, 2u, {4, 4, 4, 4}},
+        {0x14u, 2u, {5, 6, 5, 0}}, {0x23u, 2u, {8, 8, 0, 0}}, {0x2fu, 1u, {8, 0, 0, 0}},
+    };
+    if (!(state_word1 & (1u << 19)) || !(state_word1 & (1u << 13))) return 0u; // 8-bit normalised source only
+    const uint32_t mode = (state_word1 >> 7) & 0x3fu;
+    for (const auto& m : kModes) {
+        if (m.mode != mode) continue;
+        uint32_t v = 0, off = 0;
+        for (uint32_t k = 0; k < 4u && m.bits[k]; ++k) {
+            const uint32_t sel = static_cast<uint32_t>(word0 >> (20u + 3u * k)) & 7u;
+            const uint32_t s8 = sel <= 3u ? (src >> (8u * sel)) & 0xffu : sel == 4u ? 0xffu : 0u;
+            const uint32_t max = (1u << m.bits[k]) - 1u;
+            v |= ((s8 * max + 127u) / 255u) << off;
+            off += m.bits[k];
+        }
+        for (uint32_t b = 0; b < m.bytes; ++b) px[b] = static_cast<uint8_t>(v >> (8u * b));
+        return m.bytes;
+    }
+    return 0u;
+}
+
+// PBE store at pixel x, y inside the clip rectangle: address from STATE_WORD0/1 (bits 2..33 and 34..39), line stride from PBE_WORD0 bits 34..49
+// in pairs of pixels
+inline bool pbe_write(const Memory& m, uint64_t word0, uint64_t word1, uint32_t state_word0, uint32_t state_word1, uint32_t x,
+                      uint32_t y, uint32_t src) {
+    // clip: min x PBE_WORD0 bits 6..19, max y and min y PBE_WORD1 bits 0..13 and 14..27, max x bits 32..45
+    const uint32_t minx = static_cast<uint32_t>(word0 >> 6) & 0x3fffu, maxy = static_cast<uint32_t>(word1) & 0x3fffu;
+    const uint32_t miny = static_cast<uint32_t>(word1 >> 14) & 0x3fffu, maxx = static_cast<uint32_t>(word1 >> 32) & 0x3fffu;
+    if (x < minx || x > maxx || y < miny || y > maxy) return true;
+    uint8_t px[4];
+    const uint32_t n = pbe_store(word0, state_word1, src, px);
+    const uint64_t va = uint64_t{state_word0} << 2 | uint64_t{state_word1 & 0x3fu} << 34;
+    const uint64_t stride = ((word0 >> 34) & 0xffffu) * 2u + 2u;
+    return n && m.write(va + (uint64_t{y} * stride + x) * n, px, n);
+}
 
 } // namespace rogue_model
