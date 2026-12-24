@@ -35,8 +35,10 @@ bool vsa() { return g_voodoo.chip == V::Chip::kVsa100; }
 bool g_linear = false; // colour and depth of windows in linear rows, the fallback
 
 // Turns what the card does not have into what it has, for the pictures to compare: the notes are in test_notes
+// One scene in four keeps the noted modes that are not closest modes for the software draws: the colour sum after
+// texturing and border colours.
 void scene(P::State& st, P::Fixed& f) {
-    f.frag_flags &= ~abi::kPipeFragColorSum; // the card sums at the vertices: exact without clamping only
+    const bool soft = one_in(4);
     for (uint32_t u = 0; u < 2; ++u) {
         if ((f.unit[u].flags & abi::kPipeEnvEnable) && !V::sampled(&g_voodoo, st.tex[1][u].tex)) f.unit[u].flags = 0; // render targets only
         P::Sampler& s = st.tex[1][u].samp;
@@ -44,8 +46,10 @@ void scene(P::State& st, P::Fixed& f) {
         if (s.mip != abi::PipeMipFilter::kNone && s.max_lod > 0 && s.min_lod <= 0) s.mag = s.min;
         const bool linear = s.min == abi::PipeFilter::kLinear || s.mag == abi::PipeFilter::kLinear;
         for (abi::PipeWrap& w : s.wrap)
-            if (w == abi::PipeWrap::kClampToBorder || (w == abi::PipeWrap::kClamp && linear)) w = abi::PipeWrap::kClampToEdge;
+            if ((w == abi::PipeWrap::kClampToBorder && !soft) || (w == abi::PipeWrap::kClamp && linear)) w = abi::PipeWrap::kClampToEdge;
     }
+    // the card sums at the vertices: exact without clamping only
+    if (!soft || !fb::tnl::tex_units(st)) f.frag_flags &= ~abi::kPipeFragColorSum;
 }
 
 void open_card(CardKind k) {
@@ -447,6 +451,7 @@ void test_notes() {
         s.rs.flags |= abi::kPipeRsPolyStipple;
         for (uint32_t y = 0; y < 32; ++y) s.rs.poly_stipple[y] = 0x80000000u >> y;
     });
+    printf("notes: %u states drawn in software\n", g_note_software);
 }
 
 // --- display ---

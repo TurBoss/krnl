@@ -7,6 +7,7 @@
 // hardware tested on a Voodoo Banshee; the vendor specifications decide where they differ.
 
 #include "drivers/3dfx-voodoo/voodoo_internal.h"
+#include "core/util/sw_tex.h"
 
 namespace fb::voodoo {
 
@@ -601,6 +602,38 @@ uint32_t vd_pipe_fmt_caps(FbDev* self, PipeFmt f) {
     return depth_fmt(d, f) ? c | abi::kFmtCapRender : c;
 }
 
+// FbDev::fixed_exact: the notes of prepare, except closest modes of common paths (docs/gpu-3d-interface.md)
+bool vd_fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"trilinear filtering", "mipmaps with other filters for minification and magnification", "clamp with the border",
+                                        nullptr};
+    return fixed_exact_by_notes(*self, [&] {
+        Draw3d p;
+        bool failed;
+        prepare_uncached(dev_of(self), st, true, p, failed);
+    }, kKept);
+}
+
+// A texel of a level stored wider than 8:1: the shorter side is repeated up to an eighth of the longer one
+void stretched_texel(const pipe::TexelView& v, uint32_t x, uint32_t y, uint32_t, float out[4]) {
+    const uint32_t large = (v.width > v.height ? v.width : v.height) >> kMaxAspect, sw = v.width > large ? v.width : large, sh = v.height > large ? v.height : large;
+    const uint32_t cpp = pipe::fmt_info(v.fmt).bytes;
+    const auto* at = reinterpret_cast<const uint8_t*>(v.ctx) + v.off + (uint64_t{y * (sh / v.height)} * sw + x * (sw / v.width)) * cpp;
+    if (!gpu::sw::texel_unpack(v.fmt, at, out)) out[0] = out[1] = out[2] = 0.0f, out[3] = 1.0f;
+}
+
+// FbDev::cpu_tex_view: levels in rows, all levels of a texture of more than 8:1 texel by texel
+bool vd_cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    LevelGeom g;
+    uint32_t cpp;
+    uint64_t size;
+    if (!sampled(dev_of(self), t) || !tex_geom(t, is_vsa(dev_of(self)), level, g, cpp, size) || t.mem.vram + size > self->vram_bytes) return false;
+    const uint32_t lw = fixed::log2_floor(t.width), lh = fixed::log2_floor(t.height);
+    v.off = t.mem.vram + g.off, v.slice = size, v.width = g.width / g.rep_x, v.height = g.height / g.rep_y, v.fmt = t.fmt;
+    if ((lw > lh ? lw - lh : lh - lw) <= kMaxAspect) v.pitch = g.width * cpp;
+    else v.texel = stretched_texel, v.ctx = const_cast<const uint32_t*>(self->pixels);
+    return true;
+}
+
 } // namespace
 
 void init_pipe(VoodooDev* d) {
@@ -608,6 +641,7 @@ void init_pipe(VoodooDev* d) {
     b.pipe_caps = vd_pipe_caps, b.pipe_fmt_caps = vd_pipe_fmt_caps;
     b.pipe_tex_size = vd_pipe_tex_size, b.pipe_tex_write = vd_pipe_tex_write, b.pipe_tex_read = vd_pipe_tex_read;
     b.pipe_clear = vd_pipe_clear, b.pipe_blit = vd_pipe_blit, b.draw_tris = vd_draw_tris;
+    b.fixed_exact = vd_fixed_exact, b.cpu_tex_view = vd_cpu_tex_view;
     init_tiles(d);
     // vertices are 12.4 fixed point: within -2048 and 2048 with a margin for the setup rounding
     b.tnl_coord_min = -2047.0f, b.tnl_coord_max = 2047.0f;
