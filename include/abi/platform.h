@@ -26,6 +26,12 @@ inline constexpr uint32_t kDevMapDtProp = 22;
 // go on with a NUL and the #cells property of the targets ("#gpio-cells"); without, entries are single phandles.
 // addr/len = DtPhandleTarget, then its cells in host order. kErrNoEnt also for absent entries or targets.
 inline constexpr uint32_t kDevMapDtPhandle = 23;
+// Invalidates translations of address space ID aux[1] (0xFFFF: all) for [aux[2], aux[2] + offset) by broadcast TLBI,
+// for coprocessors that snoop it (Apple AGX UAT). aux[0]: a platform device index of such a device the caller may map.
+inline constexpr uint32_t kDevMapGpuTlbi = 24;
+// Maps the region of entry Sqe::offset of the "memory-region" list of platform device aux[0], a /reserved-memory node,
+// like kDevMapPlatform: addr/len = PlatformDevInfo (kind 0, the region's base and size).
+inline constexpr uint32_t kDevMapPlatformRegion = 25;
 inline constexpr uint32_t kDtNamesMax = 256;           // aux[2] stays below it
 inline constexpr uint32_t kDtNotPlatform = 0xFFFFFFFFu; // DtPhandleTarget::dev_index of other nodes
 enum PlatformDeviceKind : uint32_t {
@@ -121,7 +127,8 @@ struct DtPhandleTarget {
     uint32_t kind;       // Its PlatformDeviceKind, 0 for kDtNotPlatform
     uint32_t phandle;
     uint32_t cell_count; // Specifier cells (uint32_t) right after this struct
+    uint64_t mmio_size;  // Size of that reg entry
 };
-static_assert(sizeof(DtPhandleTarget) == 24);
+static_assert(sizeof(DtPhandleTarget) == 32);
 
 } // namespace abi

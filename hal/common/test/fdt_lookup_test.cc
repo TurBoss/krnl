@@ -89,7 +89,7 @@ struct Blob {
 
 struct Tree {
     std::vector<uint8_t> blob;
-    uint32_t root, soc, dc, i2c, gpio, car, a, b, self, nocells, huge;
+    uint32_t root, soc, dc, i2c, gpio, car, a, b, self, nocells, huge, agx, rsv, rgn;
 };
 
 // A display controller with an I2C bus, a GPIO, clocks and the usual malformations of phandle lists
@@ -124,6 +124,12 @@ Tree make_tree() {
     f.cells("reg", {0x2000c700, 0x100});
     f.cells("phandle", {2});
     f.end();
+    t.agx = f.begin("gpu@4000000");
+    f.cells("reg", {0x4000000, 0x40000, 0x5000000, 0x1000000});
+    f.prop("reg-names", {'a', 's', 'c', 0, 's', 'g', 'x', 0});
+    f.cells("memory-region", {10, 11, 4, 99, 12});
+    f.prop("memory-region-names", {'t', 't', 'b', 's', 0, 'o', 'f', 'f', 0, 'c', 'a', 'r', 0});
+    f.end();
     t.gpio = f.begin("gpio@6000d000");
     f.cells("reg", {0x1000d000, 0x1000});
     f.cells("#gpio-cells", {2});
@@ -134,6 +140,28 @@ Tree make_tree() {
     f.cells("reg", {0x60006000, 0x1000});
     f.cells("#clock-cells", {1});
     f.cells("phandle", {4});
+    f.end();
+    t.rsv = f.begin("reserved-memory");
+    f.cells("#address-cells", {1});
+    f.cells("#size-cells", {1});
+    f.prop("ranges", {});
+    t.rgn = f.begin("ttbs@80000000");
+    f.cells("reg", {0x80000000, 0x4000});
+    f.cells("phandle", {10});
+    f.end();
+    f.begin("off@90000000");
+    f.cells("reg", {0x90000000, 0x4000});
+    f.str("status", "disabled");
+    f.cells("phandle", {11});
+    f.end();
+    f.begin("nested");
+    f.cells("#address-cells", {1});
+    f.cells("#size-cells", {1});
+    f.begin("deep@a0000000");
+    f.cells("reg", {0xa0000000, 0x4000});
+    f.cells("phandle", {12});
+    f.end();
+    f.end();
     f.end();
     // Cycles: a and b refer to each other, self to itself
     t.a = f.begin("a");
@@ -237,6 +265,23 @@ void test_phandle(const Tree& t, const hal::fdt::FdtView& fdt) {
     EXPECT(hal::fdt::node_phandle(fdt, t.self, "link", "#link-cells", 0, tg) == Lookup::kOk && tg.node == t.self);
 }
 
+// Further reg entries and /reserved-memory regions of kDevMapPlatform and kDevMapPlatformRegion
+void test_regions(const Tree& t, const hal::fdt::FdtView& fdt) {
+    uint64_t phys = 0, size = 0;
+    EXPECT(hal::fdt::node_reg(fdt, t.agx, 0, phys, size) == Lookup::kOk && phys == 0x54000000u && size == 0x40000);
+    EXPECT(hal::fdt::node_reg(fdt, t.agx, 1, phys, size) == Lookup::kOk && phys == 0x55000000u && size == 0x1000000);
+    EXPECT(hal::fdt::node_reg(fdt, t.agx, 2, phys, size) == Lookup::kNoEntry);
+    EXPECT(hal::fdt::node_reg(fdt, t.agx + 4, 0, phys, size) == Lookup::kNoNode);
+    EXPECT(hal::fdt::memory_region(fdt, t.agx, 0, phys, size) == Lookup::kOk && phys == 0x80000000u && size == 0x4000);
+    // Disabled regions, nodes outside /reserved-memory, deeper nodes and dangling phandles do not map
+    EXPECT(hal::fdt::memory_region(fdt, t.agx, 1, phys, size) == Lookup::kNoTarget);
+    EXPECT(hal::fdt::memory_region(fdt, t.agx, 2, phys, size) == Lookup::kNoTarget);
+    EXPECT(hal::fdt::memory_region(fdt, t.agx, 3, phys, size) == Lookup::kNoTarget);
+    EXPECT(hal::fdt::memory_region(fdt, t.agx, 4, phys, size) == Lookup::kNoTarget);
+    EXPECT(hal::fdt::memory_region(fdt, t.agx, 5, phys, size) == Lookup::kNoEntry);
+    EXPECT(hal::fdt::memory_region(fdt, t.dc, 0, phys, size) == Lookup::kNoProp);
+}
+
 // The kernel op on top: names, size query, short buffers and the output layout
 struct Out {
     std::vector<uint8_t> buf;
@@ -284,7 +329,7 @@ void test_request(const Tree& t, const hal::fdt::FdtView& fdt) {
     o = request(fdt, t.dc, true, "clocks\0#clock-cells"s, 1, need, {{t.car, {3, abi::kPlatformTegra}}});
     abi::DtPhandleTarget info{};
     std::memcpy(&info, o.buf.data(), sizeof(info));
-    EXPECT(o.rc == static_cast<int32_t>(need) && info.mmio_phys == 0x60006000u && info.dev_index == 3 &&
+    EXPECT(o.rc == static_cast<int32_t>(need) && info.mmio_phys == 0x60006000u && info.mmio_size == 0x1000 && info.dev_index == 3 &&
            info.kind == abi::kPlatformTegra && info.phandle == 4 && info.cell_count == 1);
     uint32_t cell = 0;
     std::memcpy(&cell, o.buf.data() + sizeof(info), 4);
@@ -490,6 +535,14 @@ void test_user(const Tree& t, const hal::fdt::FdtView& fdt) {
     std::string long_name(abi::kDtNamesMax, 'x');
     EXPECT(usr::dt_prop(*ring, 0, long_name.c_str(), v) == abi::kErrInval);
     EXPECT(g_size_queries > 0);
+    g_devs.push_back({t.agx + 1, abi::kPlatformAppleAgx});
+    const uint32_t agx = static_cast<uint32_t>(g_devs.size() - 1);
+    EXPECT(usr::dt_name_index(*ring, agx, "reg-names", "sgx") == 1);
+    EXPECT(usr::dt_name_index(*ring, agx, "reg-names", "asc") == 0);
+    EXPECT(usr::dt_name_index(*ring, agx, "reg-names", "as") == -1);
+    EXPECT(usr::dt_name_index(*ring, agx, "memory-region-names", "car") == 2);
+    EXPECT(usr::dt_name_index(*ring, agx, "memory-region-names", "globals") == -1);
+    EXPECT(usr::dt_name_index(*ring, 0, "reg-names", "sgx") == -1);
     fake::handler = nullptr;
 }
 
@@ -503,6 +556,7 @@ int main(int argc, char** argv) {
     test_walk_offsets(t, fdt);
     test_node_prop(t, fdt);
     test_phandle(t, fdt);
+    test_regions(t, fdt);
     test_request(t, fdt);
     test_malformed();
     test_user(t, fdt);

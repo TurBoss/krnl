@@ -739,6 +739,25 @@ void aspace_destroy(hal::AspaceId aspace) {
     asm volatile("dsb ishst; tlbi aside1is, %0; dsb ish; isb" : : "r"(arg) : "memory");
 }
 
+#ifdef KRNL_APPLE_SILICON
+// Outer-shareable TLBI (ARMv8.4), observed by the AGX UAT; 16 KiB steps match its granule, beyond 64 pages per ASID.
+void coproc_tlbi(uint32_t asid, uint64_t va, uint64_t bytes) {
+    constexpr uint64_t kPage = 0x4000;
+    asm volatile("dsb sy" ::: "memory");
+    if (asid == 0xFFFFu) {
+        asm volatile(".arch armv8.4-a\n tlbi vmalle1os" ::: "memory");
+    } else if (bytes == 0 || bytes > 64 * kPage) {
+        asm volatile(".arch armv8.4-a\n tlbi aside1os, %0" : : "r"(static_cast<uint64_t>(asid & 0xFFFFu) << 48) : "memory");
+    } else {
+        for (uint64_t p = va & ~(kPage - 1); p < va + bytes; p += kPage) {
+            const uint64_t arg = (static_cast<uint64_t>(asid & 0xFFFFu) << 48) | ((p >> 12) & 0xFFFFFFFFFFCULL);
+            asm volatile(".arch armv8.4-a\n tlbi vae1os, %0" : : "r"(arg) : "memory");
+        }
+    }
+    asm volatile("dsb sy; isb" ::: "memory");
+}
+#endif
+
 bool aspace_query_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr* out_pa, uint32_t* out_flags) {
     if ((va & 0xFFF) != 0 || va < kUserVirtBase || va >= kDevVirtBase + kDevVirtSize) return false;
     const uint64_t* pte_ptr = walk_or_alloc_l3_pte(aspace, va, false);
@@ -1803,6 +1822,9 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr) {
         .cpu_topology = cpu_topology,
 #if defined(KRNL_PINE_A64_PLUS) || defined(KRNL_RASPI4B) || defined(KRNL_RK3326_R36S) || defined(KRNL_APPLE_SILICON)
         .boot_report = boot_report,
+#endif
+#ifdef KRNL_APPLE_SILICON
+        .coproc_tlbi = coproc_tlbi,
 #endif
     };
 

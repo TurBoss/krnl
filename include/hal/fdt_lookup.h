@@ -55,6 +55,7 @@ struct PhandleTarget {
     uint32_t node = 0;              // structure offset of the referenced node
     uint32_t phandle = 0;
     uint64_t reg_phys = 0;          // its first reg entry through the ranges of its parents, 0 without one
+    uint64_t reg_size = 0;
     const uint8_t* cells = nullptr; // big-endian specifier cells in the list property
     uint32_t cell_count = 0;
 };
@@ -70,8 +71,7 @@ inline bool find_phandle(const FdtView& fdt, uint32_t ph, const char* cells_name
         found = true;
         out.node = n.offset;
         out.phandle = ph;
-        uint64_t size = 0;
-        if (!n.get_reg_phys(0, out.reg_phys, size)) out.reg_phys = 0;
+        if (!n.get_reg_phys(0, out.reg_phys, out.reg_size)) out.reg_phys = out.reg_size = 0;
         cells = -1;
         uint32_t len = 0;
         const uint8_t* p = cells_name ? n.prop(cells_name, &len) : nullptr;
@@ -123,6 +123,30 @@ inline Lookup node_phandle(const FdtView& fdt, uint32_t node_off, const char* pr
     return Lookup::kNoEntry;
 }
 
+// Reg entry idx of the node at node_off through the ranges of its parents
+inline Lookup node_reg(const FdtView& fdt, uint32_t node_off, size_t idx, uint64_t& phys, uint64_t& size) {
+    Lookup rc = Lookup::kNoNode;
+    fdt.walk([&](const Node& n) {
+        if (n.offset != node_off) return;
+        rc = n.get_reg_phys(idx, phys, size) && size ? Lookup::kOk : Lookup::kNoEntry;
+    });
+    return rc;
+}
+
+// Entry index of the "memory-region" list of the node at node_off; only enabled /reserved-memory children qualify
+inline Lookup memory_region(const FdtView& fdt, uint32_t node_off, uint32_t index, uint64_t& base, uint64_t& size) {
+    PhandleTarget t{};
+    const Lookup rc = node_phandle(fdt, node_off, "memory-region", nullptr, index, t);
+    if (rc != Lookup::kOk) return rc;
+    bool ok = false;
+    fdt.walk([&](const Node& n) {
+        if (n.offset != t.node || n.depth != 2 || !detail::str_starts_with(n.path, "/reserved-memory/") || !n.is_okay())
+            return;
+        ok = n.get_reg_phys(0, base, size) && size;
+    });
+    return ok ? Lookup::kOk : Lookup::kNoTarget;
+}
+
 // kDevMapDtProp (phandle false) or kDevMapDtPhandle on the node at structure offset node. names: names_len bytes as
 // the caller gave them plus a NUL; out_len: the caller's buffer, filled by put(offset, data, bytes) -> bool.
 // platform(node, info) sets the platform index and kind of a target. Returns the length or a negative abi::ErrCode.
@@ -161,7 +185,7 @@ int32_t dt_request(const FdtView& fdt, uint32_t node, bool phandle, const char* 
     if (out_len == 0) return static_cast<int32_t>(need);
     if (out_len < need) return abi::kErrTooBig;
     abi::DtPhandleTarget info{.mmio_phys = tg.reg_phys, .dev_index = abi::kDtNotPlatform, .kind = 0,
-                              .phandle = tg.phandle, .cell_count = tg.cell_count};
+                              .phandle = tg.phandle, .cell_count = tg.cell_count, .mmio_size = tg.reg_size};
     platform(tg.node, info);
     if (!put(size_t{0}, &info, sizeof(info))) return abi::kErrPerm;
     uint32_t chunk[16];

@@ -435,6 +435,9 @@ struct HalOps {
     int32_t (*llc)(LlcOp op, LlcCounters& counters) = nullptr;
     // Reads a platform sideband register; space is interpreted by the arch HAL (x86: AMD SMN).
     int32_t (*sideband_read)(uint32_t space, uint32_t node, uint32_t addr, uint32_t* out) = nullptr;
+    // Broadcast TLB invalidation for coprocessors sharing the CPU's ASID space (Apple AGX): asid 0xFFFF drops all,
+    // else [va, va + bytes) of asid, all of it when bytes is 0.
+    void (*coproc_tlbi)(uint32_t asid, uint64_t va, uint64_t bytes) = nullptr;
     // Host bridge address routing; pci_host_window returns false past the last slot.
     bool (*pci_host_info)(PciHostInfo* out) = nullptr;
     bool (*pci_host_window)(uint32_t idx, PciHostWindow* out) = nullptr;

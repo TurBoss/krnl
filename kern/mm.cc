@@ -247,8 +247,42 @@ int32_t dt_prop_op(Task* t, const abi::Sqe& sqe) {
         });
 }
 
+// kDevMapGpuTlbi: only for the AGX, whose UAT shares the CPU's broadcast TLB maintenance.
+static int32_t gpu_tlbi_op(Task* t, const abi::Sqe& sqe) {
+    if (sqe.aux[0] >= g_boot->platform_device_count) return abi::kErrNoEnt;
+    const hal::PlatformDevice& dev = g_boot->platform_devices[sqe.aux[0]];
+    if (dev.kind != abi::kPlatformAppleAgx) return abi::kErrPerm;
+    if (!(t->caps & platform_cap(dev.kind))) return abi::kErrPerm;
+    if (!g_hal->coproc_tlbi) return abi::kErrNotImpl;
+    g_hal->coproc_tlbi(static_cast<uint32_t>(sqe.aux[1]), sqe.aux[2], sqe.offset);
+    return abi::kErrOk;
+}
+
+// Maps a platform device's /reserved-memory region, or a further reg entry, like kDevMapPlatform maps the first.
+static int32_t platform_map(Task* t, const hal::PlatformDevice& dev, uint64_t phys, uint64_t size, const abi::Sqe& sqe) {
+    if (size > 0xFFFFFFFFu) return abi::kErrTooBig;
+    const uint64_t page = g_boot->page_size, offset = phys & (page - 1u);
+    hal::VirtAddr va = 0;
+    const uint64_t bytes = (offset + size + page - 1u) & ~(page - 1u);
+    const int32_t rc = dev_map_alloc(t, phys - offset, bytes, hal::kMapDevice, &va);
+    if (rc != abi::kErrOk) return rc;
+    abi::PlatformDevInfo info{.mmio_va = va + offset, .mmio_size = static_cast<uint32_t>(size), .irq = dev.irq,
+                             .kind = dev.kind, .mac = {}, .reserved = {}, .clock_hz = dev.clock_khz * 1000u,
+                             .compat = {}, .mmio_phys = phys};
+    for (size_t i = 0; i < sizeof(info.mac); ++i) info.mac[i] = dev.mac[i];
+    for (size_t i = 0; i < sizeof(info.compat); ++i) info.compat[i] = dev.compat[i];
+    info.compat[sizeof(info.compat) - 1u] = '\0';
+    return copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info)) ? abi::kErrOk : abi::kErrPerm;
+}
+
+static int32_t lookup_rc(hal::fdt::Lookup rc) {
+    return rc == hal::fdt::Lookup::kNoNode ? abi::kErrNotImpl
+         : rc == hal::fdt::Lookup::kMalformed ? abi::kErrInval : abi::kErrNoEnt;
+}
+
 int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
     if (sqe.op_flags == abi::kDevMapDtProp || sqe.op_flags == abi::kDevMapDtPhandle) return dt_prop_op(t, sqe);
+    if (sqe.op_flags == abi::kDevMapGpuTlbi) return gpu_tlbi_op(t, sqe);
     if (sqe.op_flags == abi::kDevMapPciUsbScan) {
         constexpr uint32_t required = abi::kCapServer | abi::kCapConsole;
         if ((t->caps & required) != required) return abi::kErrPerm;
@@ -265,18 +299,24 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             return dev.media_present ? static_cast<int32_t>(dev.media_present()) : static_cast<int32_t>(abi::kErrNotImpl);
         if (sqe.aux[1] && dev.kind != sqe.aux[1]) return abi::kErrPerm;
         if (sqe.len != sizeof(abi::PlatformDevInfo)) return abi::kErrInval;
-        const uint64_t page = g_boot->page_size, offset = dev.phys & (page - 1u);
-        hal::VirtAddr va = 0;
-        const uint64_t bytes = (offset + dev.size + page - 1u) & ~(page - 1u);
-        const int32_t rc = dev_map_alloc(t, dev.phys - offset, bytes, hal::kMapDevice, &va);
-        if (rc != abi::kErrOk) return rc;
-        abi::PlatformDevInfo info{.mmio_va = va + offset, .mmio_size = dev.size, .irq = dev.irq,
-                                 .kind = dev.kind, .mac = {}, .reserved = {}, .clock_hz = dev.clock_khz * 1000u,
-                                 .compat = {}, .mmio_phys = dev.phys};
-        for (size_t i = 0; i < sizeof(info.mac); ++i) info.mac[i] = dev.mac[i];
-        for (size_t i = 0; i < sizeof(info.compat); ++i) info.compat[i] = dev.compat[i];
-        info.compat[sizeof(info.compat) - 1u] = '\0';
-        return copy_to_user(static_cast<hal::VirtAddr>(sqe.addr), &info, sizeof(info)) ? abi::kErrOk : abi::kErrPerm;
+        if (sqe.aux[2] == 0) return platform_map(t, dev, dev.phys, dev.size, sqe);
+        if (sqe.aux[2] > 0xFFFFu) return abi::kErrNoEnt;
+        hal::fdt::FdtView fdt;
+        if (dev.fdt_node == 0 || !open_boot_fdt(fdt)) return abi::kErrNotImpl;
+        uint64_t phys = 0, size = 0;
+        const auto rc = hal::fdt::node_reg(fdt, dev.fdt_node - 1u, sqe.aux[2], phys, size);
+        return rc == hal::fdt::Lookup::kOk ? platform_map(t, dev, phys, size, sqe) : lookup_rc(rc);
+    }
+    if (sqe.op_flags == abi::kDevMapPlatformRegion) {
+        if (sqe.aux[0] >= g_boot->platform_device_count) return abi::kErrNoEnt;
+        const hal::PlatformDevice& dev = g_boot->platform_devices[sqe.aux[0]];
+        if (!(t->caps & platform_cap(dev.kind))) return abi::kErrPerm;
+        if (sqe.len != sizeof(abi::PlatformDevInfo) || sqe.offset > 0xFFFFFFFFu) return abi::kErrInval;
+        hal::fdt::FdtView fdt;
+        if (dev.fdt_node == 0 || !open_boot_fdt(fdt)) return abi::kErrNotImpl;
+        uint64_t phys = 0, size = 0;
+        const auto rc = hal::fdt::memory_region(fdt, dev.fdt_node - 1u, static_cast<uint32_t>(sqe.offset), phys, size);
+        return rc == hal::fdt::Lookup::kOk ? platform_map(t, dev, phys, size, sqe) : lookup_rc(rc);
     }
     if (sqe.op_flags == abi::kDevMapPciDmaKeep) return set_dma_keep(*t, sqe);
     if (sqe.op_flags == abi::kDevMapPciCfgWrite) {

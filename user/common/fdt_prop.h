@@ -56,4 +56,34 @@ inline int32_t dt_phandle(abi::IoRing& ring, uint32_t dev, const char* prop, con
     return rc;
 }
 
+// Index of `name` in the string list property `list` ("reg-names", "memory-region-names"), or -1
+inline int32_t dt_name_index(abi::IoRing& ring, uint32_t dev, const char* list, const char* name) {
+    Vec<uint8_t> v;
+    if (dt_prop(ring, dev, list, v) <= 0) return -1;
+    const size_t want = cstr_len(name);
+    int32_t idx = 0;
+    for (size_t at = 0; at < v.size(); ++idx) {
+        size_t end = at;
+        while (end < v.size() && v[end] != 0) ++end;
+        if (end - at == want && __builtin_memcmp(v.data() + at, name, want) == 0) return idx;
+        at = end + 1;
+    }
+    return -1;
+}
+
+// Maps reg entry `reg` (kDevMapPlatform) or memory-region entry `region` (kDevMapPlatformRegion) of platform device dev
+inline int32_t dt_map_reg(abi::IoRing& ring, uint32_t dev, uint32_t reg, abi::PlatformDevInfo& out) {
+    abi::Sqe q = make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&out), sizeof(out), abi::kDevMapPlatform, 161);
+    q.aux[0] = dev;
+    q.aux[2] = reg;
+    return ring_call(ring, q);
+}
+inline int32_t dt_map_region(abi::IoRing& ring, uint32_t dev, uint32_t region, abi::PlatformDevInfo& out) {
+    abi::Sqe q =
+        make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&out), sizeof(out), abi::kDevMapPlatformRegion, 162);
+    q.offset = region;
+    q.aux[0] = dev;
+    return ring_call(ring, q);
+}
+
 } // namespace usr
