@@ -97,6 +97,9 @@ constexpr uint32_t kPaClGbVertClipAdj = 0x28c0c, kPaClGbVertDiscAdj = 0x28c10, k
 constexpr uint32_t kPaSuPolyOffsetDbFmtCntl = 0x28df8, kPaSuPolyOffsetClamp = 0x28dfc,
                    kPaSuPolyOffsetFrontScale = 0x28e00; // FRONT_SCALE, FRONT_OFFSET, BACK_SCALE, BACK_OFFSET
 constexpr uint32_t kPaClUcp0X = 0x28e20;               // 6 planes of X, Y, Z, W
+// Stream out (UNVERIFIED: no R6xx document describes these; linux r600d.h:545-566, Mesa r600_streamout.c:13)
+constexpr uint32_t kVgtStrmoutEn = 0x28ab0, kVgtStrmoutBufferSize0 = 0x28ad0, kVgtStrmoutBufferEn = 0x28b20;
+constexpr uint32_t kCpStrmoutCntl = 0x8490; // OFFSET_UPDATE_DONE 0
 
 constexpr uint32_t kAluConst = 0x30000, kResource = 0x38000, kSampler = 0x3c000, kCtlConst = 0x3cff0,
                    kLoopConst = 0x3e200, kBoolConst = 0x3e380, kRegEnd = 0x40000;
@@ -108,7 +111,7 @@ public:
     std::function<void(const std::string&)> error;
     struct Counts {
         uint64_t kicks = 0, packets = 0, draws = 0, triangles = 0, culled = 0, quads = 0, pixels = 0, syncs = 0,
-                 fences = 0, lines = 0, points = 0;
+                 fences = 0, lines = 0, points = 0, so_prims = 0;
     } count;
 
     // ramcfg: MC_ARB_RAMCFG (R700) or RAMCFG (R600) as the memory controller reports it
@@ -136,7 +139,7 @@ public:
 
     // What the CPU reads now is what the GPU wrote: caches flushed, a fence after, the HDP read path flushed
     bool clean(std::string* why = nullptr) const {
-        const char* w = dirty_lines_ ? "CB/DB data not flushed" : unfenced_ ? "flush without a fence after it"
+        const char* w = dirty_lines_ ? "CB/DB/stream-out data not flushed" : unfenced_ ? "flush without a fence after it"
                         : hdp_stale_ ? "HDP not flushed after GPU writes (R6xx/R7xx 3D guide 4.5.1.2)" : nullptr;
         if (w && why) *why = w;
         return !w;
@@ -269,7 +272,8 @@ private:
     static constexpr uint32_t kMeHalt = 1u << 28, kPfpHalt = 1u << 26; // UNVERIFIED: linux r600d.h CP_ME_CNTL
     static constexpr uint32_t kRbNoUpdate = 1u << 27, kRptrWrEna = 1u << 31; // UNVERIFIED: linux r600d.h CP_RB_CNTL
     static constexpr uint64_t kLine = 64;
-    static constexpr uint8_t kCbDirty = 1, kDbDirty = 2; // bits of the dirty_ masks
+    static constexpr uint8_t kCbDirty = 1, kDbDirty = 2, kSoDirty = 4; // bits of the dirty_ masks
+    static constexpr const char* kUnit[3] = {"CB", "DB", "stream out"};
 
     Chip chip_ = Chip::kRv670;
     uint64_t mc_base_ = 0;
@@ -283,8 +287,9 @@ private:
     bool index_type_ = false, instances_ = false;
     uint32_t num_instances_ = 1;
     uint32_t base_pending_ = 0;        // RV6xx: surface bases written since their SURFACE_BASE_UPDATE
-    uint32_t cp_base_[9] = {};         // the CP's copy of DB_DEPTH_BASE and CB_COLOR0-7_BASE (dest base compare)
-    std::vector<uint64_t> dirty_[2];   // CB, DB: per 64 bytes of VRAM a mask of the bytes written, not flushed
+    uint32_t so_base_pending_ = 0;     // RS780-RV740: stream-out bases written since their STRMOUT_BASE_UPDATE
+    uint32_t cp_base_[13] = {};        // the CP's copy of DB_DEPTH_BASE, CB_COLOR0-7_BASE, VGT_STRMOUT_BUFFER_BASE_0-3
+    std::vector<uint64_t> dirty_[3];   // CB, DB, stream out: per 64 bytes of VRAM a mask of the bytes written, not flushed
     uint64_t dirty_lines_ = 0;
     bool unfenced_ = false, landing_ = false, hdp_stale_ = false; // landing: flushed, not yet behind a fence
     using Line = std::array<uint8_t, kLine>;
@@ -387,7 +392,10 @@ private:
             if (need(4, "SURFACE_SYNC")) surface_sync(b[0], b[1], b[2]);
             break;
         case 0x46:
-            if (!b.empty() && need((b[0] & 0x3f) == 21 ? 3 : 1, "EVENT_WRITE")) event(b[0] & 0x3f, false);
+            if (!b.empty() && need((b[0] & 0x3f) == 21 || (b[0] & 0x3f) == 32 ? 3 : 1, "EVENT_WRITE")) {
+                if ((b[0] & 0x3f) == 32) so_stats(b);
+                else event(b[0] & 0x3f, false);
+            }
             break;
         case 0x47:
             if (need(5, "EVENT_WRITE_EOP")) event_eop(b);
@@ -411,6 +419,19 @@ private:
         case 0x73:
             if (need(1, "SURFACE_BASE_UPDATE")) base_update(b[0]);
             break;
+        case 0x34: // UNVERIFIED: linux r600d.h:1607
+            if (need(5, "STRMOUT_BUFFER_UPDATE")) so_buffer_update(b);
+            break;
+        case 0x72: // UNVERIFIED: linux r600d.h:1710, R7xx (Mesa r600_streamout.c:176 also RS780/RS880)
+            if (!need(2, "STRMOUT_BASE_UPDATE")) break;
+            if (!so_base_update()) fail("STRMOUT_BASE_UPDATE before RS780");
+            if (b[0] > 3 || b[1] != R(mm::kVgtStrmoutBufferSize0 + b[0] * 16 + 8))
+                fail("STRMOUT_BASE_UPDATE of another base than VGT_STRMOUT_BUFFER_BASE_" + std::to_string(b[0] & 3));
+            else so_base_pending_ &= ~(1u << b[0]);
+            break;
+        case 0x3c:
+            if (need(6, "WAIT_REG_MEM")) wait_reg_mem(b);
+            break;
         default: fail("PM4 type-3 opcode " + sqi::hex(op) + " is not modelled"); break;
         }
     }
@@ -427,10 +448,12 @@ private:
     void reg_write(uint32_t addr, uint32_t v) {
         using namespace mm;
         regs_[addr / 4] = v;
-        if (addr == kDbDepthBase || (addr >= kCbColor0Base && addr < kCbColor0Base + 32)) {
-            const uint32_t bit = addr == kDbDepthBase ? 0 : 1 + (addr - kCbColor0Base) / 4;
+        const bool so_base = addr >= kVgtStrmoutBufferSize0 && addr < kVgtStrmoutBufferSize0 + 64 && (addr & 15) == 8;
+        if (addr == kDbDepthBase || (addr >= kCbColor0Base && addr < kCbColor0Base + 32) || so_base) {
+            const uint32_t bit = addr == kDbDepthBase ? 0 : so_base ? 9 + (addr - kVgtStrmoutBufferSize0) / 16 : 1 + (addr - kCbColor0Base) / 4;
             if (needs_base_update()) base_pending_ |= 1u << bit;
             else cp_base_[bit] = v;
+            if (so_base && so_base_update()) so_base_pending_ |= 1u << (bit - 9);
         } else if (addr >= kScratchReg0 && addr < kScratchReg0 + 32) {
             // UNVERIFIED: linux r600.c:2716 scratch write-back of CP writes to SCRATCH_ADDR when SCRATCH_UMSK allows
             const uint32_t i = (addr - kScratchReg0) / 4;
@@ -442,22 +465,32 @@ private:
         }
     }
 
-    // SURFACE_BASE_UPDATE bit 0 DB_DEPTH_BASE, bits 1-8 CB_COLOR0-7_BASE (3D guide 5.3.3.9)
+    // Surface base register i: DB_DEPTH_BASE, CB_COLOR0-7_BASE, VGT_STRMOUT_BUFFER_BASE_0-3
+    static uint32_t base_reg(uint32_t i) {
+        return i == 0 ? mm::kDbDepthBase : i < 9 ? mm::kCbColor0Base + (i - 1) * 4 : mm::kVgtStrmoutBufferSize0 + (i - 9) * 16 + 8;
+    }
+    static std::string base_name(uint32_t i) {
+        return i == 0 ? "DB_DEPTH_BASE" : i < 9 ? "CB_COLOR" + std::to_string(i - 1) + "_BASE" : "VGT_STRMOUT_BUFFER_BASE_" + std::to_string(i - 9);
+    }
+
+    // SURFACE_BASE_UPDATE bit 0 DB_DEPTH_BASE, bits 1-8 CB_COLOR0-7_BASE, 9-12 VGT_STRMOUT_BUFFER_BASE_0-3 (3D guide 5.3.3.9)
     void base_update(uint32_t bits) {
         if (!needs_base_update()) return;
-        for (uint32_t i = 0; i < 9; ++i)
-            if (bits >> i & 1) cp_base_[i] = regs_[(i ? mm::kCbColor0Base + (i - 1) * 4 : mm::kDbDepthBase) / 4];
+        if (bits >> 13) fail("SURFACE_BASE_UPDATE COHER_BASE0/1: COHER_DEST_BASE is not modelled");
+        for (uint32_t i = 0; i < 13; ++i)
+            if (bits >> i & 1) cp_base_[i] = regs_[base_reg(i) / 4];
         base_pending_ &= ~bits;
     }
 
     void check_base_updates(const char* at_what) {
-        if (!base_pending_) return;
-        for (uint32_t i = 0; i < 9; ++i)
+        for (uint32_t i = 0; i < 13; ++i)
             if (base_pending_ >> i & 1)
-                fail(std::string(i ? "CB_COLOR" + std::to_string(i - 1) + "_BASE" : "DB_DEPTH_BASE") +
-                     " written without SURFACE_BASE_UPDATE before " + at_what + " (RV6xx, 3D guide 5.3.3.9)");
+                fail(base_name(i) + " written without SURFACE_BASE_UPDATE before " + at_what + " (RV6xx, 3D guide 5.3.3.9)");
         base_pending_ = 0;
     }
+
+    // UNVERIFIED: RS780 to RV740 lock up without STRMOUT_BASE_UPDATE after VGT_STRMOUT_BUFFER_BASE (Mesa r600_streamout.c:176)
+    bool so_base_update() const { return chip_ >= Chip::kRs780; }
 
     // --- coherency ---
 
@@ -468,10 +501,11 @@ private:
         check_base_updates("SURFACE_SYNC");
         const uint64_t lo = uint64_t{base} << 8;
         const uint64_t hi = size == 0xffffffffu ? ~uint64_t{0} : lo + (uint64_t{size} << 8);
-        if (cntl & 0x3f) fail("CP_COHER_CNTL stream-out and COHER_DEST_BASE compares are not modelled");
-        bool dest = !(cntl & 0x7fc0);
-        for (uint32_t i = 0; i < 9; ++i) {
-            const uint32_t bit = i ? 6 + (i - 1) : 14;
+        if (cntl & 3) fail("CP_COHER_CNTL COHER_DEST_BASE compares are not modelled");
+        // SO0-3_DEST_BASE_ENA 2-5, CB0-7 6-13, DB 14
+        bool dest = !(cntl & 0x7ffc);
+        for (uint32_t i = 0; i < 13; ++i) {
+            const uint32_t bit = i == 0 ? 14 : i < 9 ? 6 + (i - 1) : 2 + (i - 9);
             const uint64_t at = uint64_t{cp_base_[i]} << 8;
             if (cntl >> bit & 1 && at >= lo && at < hi) dest = true;
         }
@@ -479,6 +513,8 @@ private:
         // UNVERIFIED: CB_ACTION and DB_ACTION flush and invalidate (3D guide 3.1.1 "flush and invalidate caches")
         if (dest && cntl & 1u << 25) flush(kCbDirty, lo, hi), invalidate(cbc_, lo, hi);
         if (dest && cntl & 1u << 26) flush(kDbDirty, lo, hi), invalidate(dbc_, lo, hi);
+        // UNVERIFIED: SMX_ACTION writes stream-out data back (Mesa r600_hw_context.c:201 with the SO dest bases)
+        if (dest && cntl & 1u << 28) flush(kSoDirty, lo, hi);
         if (cntl & 1u << 23 || (!vc && cntl & 1u << 24)) invalidate(tc_, lo, hi);
         if (vc && cntl & 1u << 24) invalidate(vc_, lo, hi);
         if (cntl & 1u << 27) invalidate(sh_, lo, hi);
@@ -490,10 +526,10 @@ private:
         const uint64_t first = lo <= mc_base_ ? 0 : (lo - mc_base_) / kLine;
         const uint64_t last = hi < mc_base_ || hi - mc_base_ > vram.size() ? lines : (hi - mc_base_ + kLine - 1) / kLine;
         for (uint64_t i = first; i < last && i < lines; ++i) {
-            const bool was = dirty_[0][i] || dirty_[1][i];
-            for (uint32_t k = 0; k < 2; ++k)
+            const bool was = dirty_[0][i] || dirty_[1][i] || dirty_[2][i];
+            for (uint32_t k = 0; k < 3; ++k)
                 if (what >> k & 1 && dirty_[k][i]) dirty_[k][i] = 0, unfenced_ = landing_ = true;
-            if (was && !dirty_[0][i] && !dirty_[1][i]) --dirty_lines_;
+            if (was && !dirty_[0][i] && !dirty_[1][i] && !dirty_[2][i]) --dirty_lines_;
         }
     }
 
@@ -506,10 +542,36 @@ private:
     // Events of VGT_EVENT_INITIATOR: CACHE_FLUSH(_AND_INV) and their TS forms flush the CB and DB
     void event(uint32_t ev, bool eop) {
         const bool flushes = ev == 4 || ev == 20 || (!eop && (ev == 6 || ev == 22));
+        if (!eop && ev == 31) { // SO_VGTSTREAMOUT_FLUSH: the VGT updates the offsets, the CP reads them
+            so_stale_ = false;
+            R(mm::kCpStrmoutCntl) |= 1; // OFFSET_UPDATE_DONE, UNVERIFIED: Mesa r600_streamout.c:151
+            return;
+        }
         if (eop ? !flushes : !(flushes || ev == 15 || ev == 16))
             return fail("event " + std::to_string(ev) + (eop ? " in EVENT_WRITE_EOP" : " in EVENT_WRITE") + " is not modelled");
         if (flushes) flush(kCbDirty | kDbDirty, 0, ~uint64_t{0});
         if (ev == 20 || ev == 22) cbc_.clear(), dbc_.clear(); // CACHE_FLUSH_AND_INV(_TS): 3D guide, EVENT_WRITE_EOP
+    }
+
+    // WAIT_REG_MEM (3D guide 4.3; fields UNVERIFIED: linux r600d.h:1615): only register polls of CP_STRMOUT_CNTL,
+    // which must already hold, since the model runs every unit in order
+    void wait_reg_mem(const std::vector<uint32_t>& b) {
+        const uint32_t fn = b[0] & 7, reg = b[1] << 2, ref = b[3], mask = b[4];
+        if (b[0] & 0x10 || reg != mm::kCpStrmoutCntl || fn != 3)
+            return fail("WAIT_REG_MEM other than a register equal test of CP_STRMOUT_CNTL is not modelled");
+        if ((R(reg) & mask) != ref) fail("WAIT_REG_MEM on CP_STRMOUT_CNTL never ends: no SO_VGTSTREAMOUT_FLUSH since it was cleared");
+    }
+
+    // SAMPLE_STREAMOUTSTATS (R6xx registers VGT_EVENT_INITIATOR 32): the counters of stream 0 to memory. UNVERIFIED
+    // layout: PrimitiveStorageNeeded, then NumPrimitivesWritten, 64 bits each with bit 63 set (Mesa r600_query.c:1190)
+    void so_stats(const std::vector<uint32_t>& b) {
+        if ((b[0] >> 8 & 0xf) != 3) fail("SAMPLE_STREAMOUTSTATS without EVENT_INDEX 3");
+        const uint64_t a = b[1] | uint64_t{b[2] & 0xff} << 32;
+        uint8_t* p = (a & 7) ? nullptr : at(a, 16);
+        if (!p) return fail("SAMPLE_STREAMOUTSTATS address " + sqi::hex(a));
+        const uint64_t v[2] = {so_needed_ | uint64_t{1} << 63, so_written_ | uint64_t{1} << 63};
+        for (int i = 0; i < 2; ++i) abi::wr_le32(p + 8 * i, static_cast<uint32_t>(v[i])), abi::wr_le32(p + 8 * i + 4, static_cast<uint32_t>(v[i] >> 32));
+        unfenced_ = landing_ = true;
     }
 
     void event_eop(const std::vector<uint32_t>& b) {
@@ -556,9 +618,9 @@ private:
         for (uint64_t l = a / kLine; l * kLine < a + bytes; ++l) {
             const uint64_t from = std::max(a, l * kLine) - l * kLine, to = std::min(a + bytes, (l + 1) * kLine) - l * kLine;
             const uint64_t used = (to - from == 64 ? ~uint64_t{0} : ((uint64_t{1} << (to - from)) - 1)) << from;
-            for (int u = 0; u < 2; ++u)
+            for (int u = 0; u < 3; ++u)
                 if (u != self && dirty_[u][l] & used)
-                    fail(std::string(name) + " read of " + sqi::hex(mc_base_ + l * kLine) + " that the " + (u ? "DB" : "CB") +
+                    fail(std::string(name) + " read of " + sqi::hex(mc_base_ + l * kLine) + " that the " + kUnit[u] +
                          " wrote, without a SURFACE_SYNC or cache flush event flushing it");
             const uint8_t* now = vram.data() + l * kLine;
             auto [it, fresh] = cache.try_emplace(l);
@@ -585,11 +647,11 @@ private:
     }
 
     void mark(uint64_t mc, uint32_t bytes, uint8_t what) {
-        const uint32_t k = what == kDbDirty;
+        const uint32_t k = what == kSoDirty ? 2 : what == kDbDirty;
         const uint64_t a = mc - mc_base_;
         for (uint64_t l = a / kLine; l * kLine < a + bytes; ++l) {
             const uint64_t from = std::max(a, l * kLine) - l * kLine, to = std::min(a + bytes, (l + 1) * kLine) - l * kLine;
-            if (!dirty_[0][l] && !dirty_[1][l]) ++dirty_lines_;
+            if (!dirty_[0][l] && !dirty_[1][l] && !dirty_[2][l]) ++dirty_lines_;
             dirty_[k][l] |= (to - from == 64 ? ~uint64_t{0} : ((uint64_t{1} << (to - from)) - 1)) << from;
         }
     }
@@ -613,6 +675,7 @@ private:
         bool has_pos = false;
         float misc[4] = {}, cc[8] = {}; // VS_OUT_MISC_VEC, VS_OUT_CCDIST0/1
         uint8_t pos_got = 0;            // ClipState::slot kinds the VS exported
+        std::vector<std::array<uint32_t, 3>> so; // MEM_STREAM writes: buffer, dword, value
     };
 
     Stage stage(bool pixel) {
@@ -702,6 +765,9 @@ private:
                 } else if (type == 0) {
                     fail("VS pixel export");
                 }
+            };
+            s.stream = [&](uint32_t buffer, uint32_t dword, uint32_t lane, uint32_t value) {
+                v[first + lane].so.push_back({buffer, dword, value});
             };
             run(s, l);
         }
@@ -1615,9 +1681,9 @@ private:
         for (uint64_t l = a / kLine; l * kLine < a + bytes; ++l) {
             const uint64_t from = std::max(a, l * kLine) - l * kLine, to = std::min(a + bytes, (l + 1) * kLine) - l * kLine;
             const uint64_t used = (to - from == 64 ? ~uint64_t{0} : ((uint64_t{1} << (to - from)) - 1)) << from;
-            for (int u = 0; u < 2; ++u)
+            for (int u = 0; u < 3; ++u)
                 if (dirty_[u][l] & used)
-                    fail("VGT index read of " + sqi::hex(mc_base_ + l * kLine) + " that the " + (u ? "DB" : "CB") +
+                    fail("VGT index read of " + sqi::hex(mc_base_ + l * kLine) + " that the " + kUnit[u] +
                          " wrote, without a SURFACE_SYNC or cache flush event flushing it");
         }
     }
@@ -1629,15 +1695,19 @@ private:
         const uint32_t prim = R(kVgtPrimitiveType) & 0x3f;
         if (!prim) return; // DI_PT_NONE: no draw trigger
         if (!prim_modelled(prim)) return;
-        if (R(kSxMisc) & 1) return; // MULTIPASS: kill all primitives
+        const bool so = R(kVgtStrmoutEn) & 1, kill = R(kSxMisc) & 1; // MULTIPASS: kill all primitives
+        if (kill && !so) return;
+        if (so) so_stale_ = true;
         if (R(kPaClClipCntl) >> 22 & 1) { // UNVERIFIED: mesa r600_state.c:515 DX_RASTERIZATION_KILL, R700 only
             if (r700()) return;
             fail("PA_CL_CLIP_CNTL bit 22 is not an R6xx field");
         }
         if (chip_ == Chip::kR600 && R(kCbColorControl) >> 7 & 1)
             fail("CB_COLOR_CONTROL PER_MRT_BLEND: the R600 has no per-target blending (UNVERIFIED: mesa r600_state.c:330, 412)");
-        for (uint32_t t = 0; t < 8; ++t) cb_surface(t, cb_[t]);
-        db_surface();
+        if (!kill) {
+            for (uint32_t t = 0; t < 8; ++t) cb_surface(t, cb_[t]);
+            db_surface();
+        }
         pa_setup();
         // VGT_MULTI_PRIM_IB_RESET_EN RESET_EN 0; the PA_SU_SC_MODE_CNTL MULTI_PRIM_IB_ENA copy is not needed
         // (UNVERIFIED: mesa r600_state_common.c:3031 programs only the VGT registers)
@@ -1660,6 +1730,11 @@ private:
         for (uint32_t inst = 0; inst < num_instances_; ++inst) {
             std::vector<Vtx> v(ids.size());
             run_vs(v, inst, ids);
+            if (so) {
+                size_t first = 0;
+                for (size_t e : ends) stream_out(prim, v, first, e), first = e;
+            }
+            if (kill) continue;
             for (const Vtx& x : v)
                 if ((x.pos_got & cl_.need) != cl_.need) {
                     fail("VS did not export every position vector that PA_CL_VS_OUT_CNTL VS_OUT_*_VEC_ENA enables");
@@ -1667,6 +1742,102 @@ private:
                 }
             size_t first = 0;
             for (size_t e : ends) assemble(prim, v, first, e), first = e;
+        }
+    }
+
+    // --- stream out (UNVERIFIED register semantics: linux r600d.h, Mesa r600_streamout.c) ---
+
+    uint32_t so_off_[4] = {};     // VGT_STRMOUT_BUFFER_OFFSET of each buffer in dwords: where its next vertex goes
+    bool so_stale_ = false;       // drawn since the last SO_VGTSTREAMOUT_FLUSH: the CP's offset copies are old
+    uint64_t so_needed_ = 0, so_written_ = 0; // PrimitiveStorageNeeded, NumPrimitivesWritten of stream 0
+
+    // Vertices [first, end) as primitives to the enabled buffers while each whole primitive fits in all of them.
+    // The grouper turns strips, fans and loops into lists with the provoking vertex in place (R6xx registers
+    // VGT_GROUP_PRIM_TYPE PRIM_ORDER); UNVERIFIED which order: the software pipe's, the provoking vertex leading
+    void stream_out(uint32_t prim, const std::vector<Vtx>& v, size_t first, size_t end) {
+        using namespace mm;
+        const size_t n = end - first;
+        const bool lead = !(R(kPaSuScModeCntl) >> 19 & 1);
+        const uint32_t en = R(kVgtStrmoutBufferEn);
+        if (en >> 4) fail("VGT_STRMOUT_BUFFER_EN bits above the 4 buffers are not modelled");
+        auto put = [&](std::initializer_list<size_t> ix) {
+            ++so_needed_;
+            const uint32_t nv = static_cast<uint32_t>(ix.size());
+            bool fit = (en & 15) != 0;
+            for (uint32_t b = 0; b < 4; ++b) {
+                if (!(en >> b & 1)) continue;
+                const uint32_t r = kVgtStrmoutBufferSize0 + b * 16, stride = R(r + 4);
+                if (!stride) fail("VGT_STRMOUT_VTX_STRIDE_" + std::to_string(b) + " 0 of an enabled buffer");
+                fit = fit && uint64_t{so_off_[b]} + uint64_t{nv} * stride <= R(r);
+            }
+            if (!fit) return;
+            ++so_written_, ++count.so_prims;
+            for (uint32_t b = 0; b < 4; ++b) {
+                if (!(en >> b & 1)) continue;
+                const uint32_t r = kVgtStrmoutBufferSize0 + b * 16, stride = R(r + 4);
+                if (so_base_pending_ >> b & 1)
+                    fail("VGT_STRMOUT_BUFFER_BASE_" + std::to_string(b) + " without STRMOUT_BASE_UPDATE (R7xx lock up, UNVERIFIED)");
+                const uint64_t base = uint64_t{R(r + 8)} << 8;
+                uint32_t k = 0;
+                for (size_t i : ix) {
+                    for (const auto& w : v[first + i].so) {
+                        if (w[0] != b) continue;
+                        if (w[1] >= stride) fail("MEM_STREAM dword " + std::to_string(w[1]) + " beyond VGT_STRMOUT_VTX_STRIDE_" + std::to_string(b));
+                        const uint64_t a = base + (uint64_t{so_off_[b]} + uint64_t{k} * stride + w[1]) * 4;
+                        uint8_t* p = at(a, 4);
+                        if (!p) return fail("stream-out write at " + sqi::hex(a) + " outside VRAM");
+                        abi::wr_le32(p, w[2]);
+                        mark(a, 4, kSoDirty);
+                    }
+                    ++k;
+                }
+                so_off_[b] += nv * stride;
+            }
+        };
+        switch (prim) {
+        case 1: for (size_t i = 0; i < n; ++i) put({i}); break;
+        case 2: for (size_t i = 0; i + 2 <= n; i += 2) put({i, i + 1}); break;
+        case 3: for (size_t i = 0; i + 1 < n; ++i) put({i, i + 1}); break;
+        case 4: for (size_t i = 0; i + 3 <= n; i += 3) put({i, i + 1, i + 2}); break;
+        case 18:
+            for (size_t i = 0; i + 1 < n; ++i) put({i, i + 1});
+            if (n >= 2) put({n - 1, 0});
+            break;
+        case 5:
+            for (size_t i = 1; i + 2 <= n; ++i) lead ? put({i, i + 1, 0}) : put({0, i, i + 1});
+            break;
+        case 6:
+            for (size_t i = 0; i + 3 <= n; ++i) {
+                if (!(i & 1)) put({i, i + 1, i + 2});
+                else lead ? put({i, i + 2, i + 1}) : put({i + 1, i, i + 2});
+            }
+            break;
+        default: fail("stream out of VGT primitive type " + std::to_string(prim) + " is not modelled"); break;
+        }
+    }
+
+    // STRMOUT_BUFFER_UPDATE (UNVERIFIED: linux r600d.h:1607, Mesa r600_streamout.c:190): control STORE_BUFFER_FILLED_SIZE
+    // 0, OFFSET_SOURCE 2:1 (0 packet, 2 memory, 3 none), SELECT_BUFFER 9:8; the filled size in bytes
+    void so_buffer_update(const std::vector<uint32_t>& b) {
+        const uint32_t ctl = b[0], buf = ctl >> 8 & 3, src = ctl >> 1 & 3;
+        if (ctl & ~0x307u) fail("STRMOUT_BUFFER_UPDATE control bits " + sqi::hex(ctl & ~0x307u) + " are not modelled");
+        if (ctl & 1) {
+            if (so_stale_) fail("STRMOUT_BUFFER_UPDATE stores the filled size before SO_VGTSTREAMOUT_FLUSH updated the offsets");
+            const uint64_t a = b[1] | uint64_t{b[2] & 0xff} << 32;
+            uint8_t* p = (a & 3) ? nullptr : at(a, 4);
+            if (!p) return fail("STRMOUT_BUFFER_UPDATE store address " + sqi::hex(a));
+            abi::wr_le32(p, so_off_[buf] * 4);
+        }
+        if (src == 0) {
+            so_off_[buf] = b[3];
+        } else if (src == 2) {
+            const uint64_t a = b[3] | uint64_t{b[4] & 0xff} << 32;
+            const uint8_t* p = (a & 3) ? nullptr : at(a, 4);
+            if (!p) return fail("STRMOUT_BUFFER_UPDATE load address " + sqi::hex(a));
+            vgt_read(a, 4);
+            so_off_[buf] = abi::rd_le32(p) / 4;
+        } else if (src == 1) {
+            fail("STRMOUT_BUFFER_UPDATE OFFSET_FROM_VGT_FILLED_SIZE is not modelled");
         }
     }
 

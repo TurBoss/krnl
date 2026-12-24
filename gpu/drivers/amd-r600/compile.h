@@ -10,6 +10,13 @@
 
 namespace fb::r600 {
 
+// Components [first, first + count) of VS output (sem, index) to dword `dword` of the vertex in stream buffer `buffer`
+struct StreamOut {
+    gpu::shader::Sem sem = gpu::shader::Sem::kGeneric;
+    uint8_t index = 0, first = 0, count = 0, buffer = 0;
+    uint16_t dword = 0;
+};
+
 // A vertex attribute (VS input kGeneric `index`) read by one VTX instruction from a buffer resource
 struct VsAttr {
     bool used = false;
@@ -36,6 +43,8 @@ struct CompileOptions {
     uint32_t max_gprs = 124;       // 128 less NUM_CLAUSE_TEMP_GPRS
     uint8_t cbuf_resource_base = 0; // RESOURCE_ID of the buffer of kcache bank 0, for relative constant reads
     bool frag_rows = false;         // FS: kFragCoord.y = .x * row + .y of constant 0 of the driver bank (coord_rows)
+    const StreamOut* so = nullptr;  // VS: outputs written to stream buffers
+    uint32_t nso = 0;
 };
 
 // SPI_PS_INPUT_CNTL_n and the GPR n of a fragment shader input slot

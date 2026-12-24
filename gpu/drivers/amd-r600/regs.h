@@ -160,13 +160,19 @@ enum Sel : uint32_t { kSelX = 0, kSelY = 1, kSelZ = 2, kSelW = 3, kSel0 = 4, kSe
 constexpr uint32_t kCoherCb0DestBase = 1u << 6, kCoherDbDestBase = 1u << 14, kCoherFullCache = 1u << 20,
                    kCoherTcAction = 1u << 23, kCoherVcAction = 1u << 24, kCoherCbAction = 1u << 25,
                    kCoherDbAction = 1u << 26, kCoherShAction = 1u << 27, kCoherSmxAction = 1u << 28;
+constexpr uint32_t kCoherSo0DestBase = 1u << 2; // SO0-3_DEST_BASE_ENA 2-5, UNVERIFIED: linux r600d.h
 
 // VGT events (VGT_EVENT_INITIATOR, r600d.h:569)
-constexpr uint32_t kEventCacheFlushAndInvTs = 0x14, kEventCacheFlushAndInv = 0x16;
+constexpr uint32_t kEventCacheFlushAndInvTs = 0x14, kEventCacheFlushAndInv = 0x16, kEventSoVgtStreamoutFlush = 0x1f,
+                   kEventSampleStreamoutStats = 0x20;
 
 // Type-3 packets of the R6xx/R7xx 3D programming guide 5.3 not in common/pm4.h
 constexpr uint32_t kPm4ContextControl = 0x28, kPm4MeInitialize = 0x44, kPm4SurfaceBaseUpdate = 0x73,
-                   kPm4StartCmdbuf = 0x24;
+                   kPm4StartCmdbuf = 0x24, kPm4WaitRegMem = 0x3c;
+// Stream out, UNVERIFIED: no R6xx document; linux r600d.h:545-566 and 1607-1710, Mesa r600_streamout.c
+constexpr uint32_t kPm4StrmoutBufferUpdate = 0x34, kPm4StrmoutBaseUpdate = 0x72;
+constexpr uint32_t kVgtStrmoutBufferSize0 = 0x28ad0; // SIZE, VTX_STRIDE, BASE, OFFSET; 16 bytes per buffer
+constexpr uint32_t kCpStrmoutCntl = 0x8490; // OFFSET_UPDATE_DONE 0
 
 // Primitive types (VGT_PRIMITIVE_TYPE)
 constexpr uint32_t kPrimTriList = 4, kPrimRectList = 17;

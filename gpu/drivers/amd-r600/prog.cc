@@ -31,7 +31,8 @@ struct Program {
     uint64_t off = 0, bytes = 0;
     uint8_t gprs = 1, stack = 1;
     ShaderInfo info;
-    VsAttr attrs[P::kMaxAttribs]; // VS key
+    VsAttr attrs[P::kMaxAttribs]; // VS key, with the stream outputs
+    gpu::Vec<StreamOut> so;
     uint32_t key = 0;             // FS key
 };
 
@@ -118,7 +119,7 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatTexArray | abi::kPipeFeatTexCompressed | abi::kPipeFeatInstancing |
                  abi::kPipeFeatIndepEnable | abi::kPipeFeatTexOffset | abi::kPipeFeatCubeFaces |
                  abi::kPipeFeatFmtWide | abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexRgtc |
-                 abi::kPipeFeatSrgb | abi::kPipeFeatShadow | abi::kPipeFeatDepthFloat;
+                 abi::kPipeFeatSrgb | abi::kPipeFeatShadow | abi::kPipeFeatDepthFloat | abi::kPipeFeatStreamOut;
     // CB_BLEND0-7_CONTROL with PER_MRT_BLEND; UNVERIFIED that the R600 itself lacks them (Mesa r600_state.c:331)
     if (d->family != Family::kR600) c.features |= abi::kPipeFeatIndepBlend;
     c.max_tex_size = kMaxDim, c.max_cube_size = kMaxDim, c.max_layers = kMaxDim;
@@ -130,6 +131,7 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
     c.max_point_size = gpu::fmath::bits(4095.0f), c.max_line_width = gpu::fmath::bits(4095.0f); // 12.4 radii
     c.max_aniso = 1;
     c.sample_counts = 1;
+    c.max_xfb_components = 64; // UNVERIFIED limit of VGT_STRMOUT_VTX_STRIDE; GL's least
 }
 
 uint32_t prog_fmt_caps(FbDev* self, PipeFmt f) {
@@ -258,15 +260,26 @@ bool same_layout(const VsAttr* a, const VsAttr* b) {
     return true;
 }
 
-Program* vs_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* layout, const char*& why) {
+bool same_so(const gpu::Vec<StreamOut>& a, const gpu::Vec<StreamOut>& b) {
+    if (a.size() != b.size()) return false;
+    for (uint32_t i = 0; i < a.size(); ++i)
+        if (a[i].sem != b[i].sem || a[i].index != b[i].index || a[i].first != b[i].first || a[i].count != b[i].count ||
+            a[i].buffer != b[i].buffer || a[i].dword != b[i].dword)
+            return false;
+    return true;
+}
+
+Program* vs_program(R600Dev* d, Shader* sh, const S::Module& m, const VsAttr* layout, const gpu::Vec<StreamOut>& so,
+                    const char*& why) {
     for (Program* p : sh->variants)
-        if (same_layout(p->attrs, layout)) return p;
+        if (same_layout(p->attrs, layout) && same_so(p->so, so)) return p;
     CompileOptions o;
     o.attrs = layout, o.nattrs = P::kMaxAttribs, o.tex_resource_base = kVsTexBase, o.sampler_base = 0;
-    o.cbuf_resource_base = kVsCbufBase;
+    o.cbuf_resource_base = kVsCbufBase, o.so = so.data(), o.nso = static_cast<uint32_t>(so.size());
     Program* p = build(d, m, o, why);
     if (!p) return nullptr;
     __builtin_memcpy(p->attrs, layout, sizeof(p->attrs));
+    if (!p->so.copy_from(so)) return why = "out of memory", free_program(d, p), nullptr;
     if (!sh->variants.push(p)) return why = "out of memory", free_program(d, p), nullptr;
     return p;
 }
@@ -321,7 +334,8 @@ bool prepare_frame(R600Dev* d, const P::State& st, Frame& f) {
         w = w < f.z.img.width ? w : f.z.img.width, h = h < f.z.img.height ? h : f.z.img.height;
     }
     if (!any) return pipe_decline(d->base, "draw: no target");
-    return fixed::clip_rect(st, w, h, f.clip) || true;
+    if (!fixed::clip_rect(st, w, h, f.clip)) f.clip.w = f.clip.h = 0; // an empty scissor
+    return true;
 }
 
 uint32_t vgt_prim(abi::PipePrim p) {
@@ -802,6 +816,58 @@ void emit_programs(Commands& c, const R600Dev* d, const Program& vs, const Progr
     c.set(kDbShaderControl, (fs.info.depth ? 1u : 0u) | (late ? 0u : 1u << 4) | (fs.info.kills ? 1u << 6 : 0u));
 }
 
+// VGT stream out of the draw, also without buffers for the primitive count (UNVERIFIED registers and packets: linux
+// r600d.h:545-566, 1607, 1710; Mesa r600_streamout.c:160); the positions continue from or start at their slots
+void emit_so_begin(Commands& c, const P::State& st, const uint64_t* slot) {
+    const R600Dev& d = c.d;
+    if (st.so.nbuf) emit_so_flush(c);
+    c.set(kVgtStrmoutEn, 1u);
+    c.set(kVgtStrmoutBufferEn, (1u << st.so.nbuf) - 1u);
+    uint32_t bases = 0;
+    for (uint32_t b = 0; b < st.so.nbuf; ++b) {
+        const P::StreamBuffer& sb = st.so.buf[b];
+        const uint64_t at = mc(&d, sb.mem.vram), pos = mc(&d, slot[b]);
+        const uint32_t lead = static_cast<uint32_t>(at & 255) / 4; // dwords from the 256-byte aligned base
+        const uint32_t r[3] = {lead + static_cast<uint32_t>(sb.mem.size / 4), sb.stride / 4, static_cast<uint32_t>(at >> 8)};
+        c.set(kVgtStrmoutBufferSize0 + b * 16, r, 3);
+        if (d.family >= Family::kRs780) { // Mesa: RS780 to RV740 lock up without it
+            c.packet(kPm4StrmoutBaseUpdate, 2);
+            c.emit(b);
+            c.emit(r[2]);
+        }
+        bases |= 1u << (9 + b); // SURFACE_BASE_UPDATE STRMOUT_BASE0-3
+        c.packet(kPm4StrmoutBufferUpdate, 5);
+        if (st.so.append) { // OFFSET_FROM_MEM
+            c.emit(b << 8 | 2u << 1);
+            c.emit(0u), c.emit(0u);
+            c.emit(static_cast<uint32_t>(pos)), c.emit(static_cast<uint32_t>(pos >> 32) & 0xff);
+        } else { // OFFSET_FROM_PACKET in dwords
+            c.emit(b << 8);
+            c.emit(0u), c.emit(0u);
+            c.emit(lead), c.emit(0u);
+        }
+    }
+    if (bases) c.base_update(bases);
+}
+
+// The filled sizes to the slots, the written vertices out of the SMX
+void emit_so_end(Commands& c, const P::State& st, const uint64_t* slot) {
+    if (st.so.nbuf) emit_so_flush(c);
+    for (uint32_t b = 0; b < st.so.nbuf; ++b) {
+        const uint64_t pos = mc(&c.d, slot[b]);
+        c.packet(kPm4StrmoutBufferUpdate, 5);
+        c.emit(b << 8 | 3u << 1 | 1u); // OFFSET_NONE, STORE_BUFFER_FILLED_SIZE
+        c.emit(static_cast<uint32_t>(pos)), c.emit(static_cast<uint32_t>(pos >> 32) & 0xff);
+        c.emit(0u), c.emit(0u);
+        c.set(kVgtStrmoutBufferSize0 + b * 16, 0u);
+    }
+    c.set(kVgtStrmoutBufferEn, 0u);
+    c.set(kVgtStrmoutEn, 0u);
+    // UNVERIFIED: SMX_ACTION with the stream-out bases (Mesa r600_hw_context.c:201; R6xx there CACHE_FLUSH_AND_INV)
+    for (uint32_t b = 0; b < st.so.nbuf; ++b)
+        c.sync(kCoherSmxAction | kCoherSo0DestBase << b, st.so.buf[b].mem.vram, st.so.buf[b].mem.size);
+}
+
 // 8-bit indices are not a VGT_INDEX_TYPE: widened into the vertex area
 uint64_t widen_indices(R600Dev* d, const P::State& st, const P::Draw& draw) {
     const uint64_t src = st.ib.mem.vram + draw.first;
@@ -821,11 +887,17 @@ uint64_t widen_indices(R600Dev* d, const P::State& st, const P::Draw& draw) {
 bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw) {
     if (!vgt_prim(draw.prim)) return pipe_decline(*self, "draw: primitive type", static_cast<uint32_t>(draw.prim));
     if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir) return pipe_decline(*self, "draw: shaders");
-    if (st.gs || st.tcs || st.tes || st.so.nbuf) return pipe_decline(*self, "draw: geometry, tessellation or stream output");
+    if (st.gs || st.tcs || st.tes) return pipe_decline(*self, "draw: geometry or tessellation");
+    // which primitives the VGT counts and writes of quads and polygons is undocumented
+    using Pr = abi::PipePrim;
+    if ((st.so.nbuf || st.count_prims) && (draw.prim == Pr::kQuads || draw.prim == Pr::kQuadStrip || draw.prim == Pr::kPolygon))
+        return pipe_decline(*self, "draw: stream output or primitive count of quads or polygons");
+    for (uint32_t i = 0; i < st.so.ndecl; ++i)
+        if (st.so.decl[i].stream || st.so.decl[i].buffer >= st.so.nbuf) return pipe_decline(*self, "draw: vertex stream");
     if (st.views > 1) return pipe_decline(*self, "draw: viewport arrays");
     const uint32_t odd = abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth | abi::kPipeRsLineStipple |
-                         abi::kPipeRsPolyStipple | abi::kPipeRsMultisample | abi::kPipeRsDiscard;
-    if (st.rs.flags & odd) return pipe_decline(*self, "draw: smooth, stippled, multisampled or discarded primitives");
+                         abi::kPipeRsPolyStipple | abi::kPipeRsMultisample;
+    if (st.rs.flags & odd) return pipe_decline(*self, "draw: smooth, stippled or multisampled primitives");
     if (st.ms.alpha_to_coverage || st.ms.alpha_to_one) return pipe_decline(*self, "draw: alpha to coverage");
     if (st.ds.bounds) return pipe_decline(*self, "draw: depth bounds");
     if (st.edge.on) return pipe_decline(*self, "draw: edge flags");
@@ -854,13 +926,31 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     d->vertex_mark = d->vertex_at;
     Frame f;
     if (!prepare_frame(d, st, f)) return false;
-    if (!f.clip.w || !f.clip.h || !draw.count || !draw.instances) return true;
+    const bool so = st.so.nbuf != 0, prims = so || st.count_prims;
+    // primitives are counted and written before the scissor: an empty one kills them in the SX
+    const bool kill = (st.rs.flags & abi::kPipeRsDiscard) || !f.clip.w || !f.clip.h;
+    if ((kill && !prims) || !draw.count || !draw.instances) return true;
     Shader *vsh = reinterpret_cast<Shader*>(st.vs), *fsh = reinterpret_cast<Shader*>(st.fs);
     VsAttr layout[P::kMaxAttribs];
     if (!vertex_layout(d, st, *st.vs_ir, layout)) return false;
+    gpu::Vec<StreamOut> decls;
+    uint64_t so_slot[abi::kPipeMaxStreamBuffers] = {};
+    if (so) {
+        if (!decls.resize(st.so.ndecl)) return false;
+        for (uint32_t i = 0; i < st.so.ndecl; ++i) {
+            const P::StreamDecl& sd = st.so.decl[i];
+            decls[i] = {sd.sem, sd.index, sd.first, sd.count, sd.buffer, static_cast<uint16_t>(sd.offset / 4)};
+        }
+        for (uint32_t b = 0; b < st.so.nbuf; ++b) {
+            const P::StreamBuffer& sb = st.so.buf[b];
+            if (!sb.mem.size || sb.mem.vram + sb.mem.size > d->base.vram_bytes || (sb.mem.vram | sb.mem.size | sb.stride) & 3 ||
+                !sb.stride || sb.stride > 2047 * 4)
+                return pipe_decline(*self, "draw: stream buffer", b);
+        }
+    }
     const char* why = nullptr;
     const uint32_t key = (st.rs.flags & abi::kPipeRsTwoSide) ? kFsTwoSide : 0u;
-    Program* vs = vs_program(d, vsh, *st.vs_ir, layout, why);
+    Program* vs = vs_program(d, vsh, *st.vs_ir, layout, decls, why);
     Program* fs = vs ? fs_program(d, fsh, *st.fs_ir, key, why) : nullptr;
     if (!vs || !fs) return pipe_decline(*self, why ? why : "draw: shader");
     Unit vu[kProgUnits], fu[kProgUnits];
@@ -936,6 +1026,11 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     Cbufs vcb, fcb;
     if (!place_consts(d, st, 0, vs->info, nullptr, vcb) || !place_consts(d, st, 1, fs->info, rows, fcb)) return false;
 
+    // the positions last, when nothing declines the draw any more
+    for (uint32_t b = 0; b < st.so.nbuf; ++b) {
+        const P::Mem& m = st.so.buf[b].mem;
+        if (!so_position(d, m.vram, m.vram + m.size, st.so.append, so_slot[b])) return false;
+    }
     hdp_flush(d);
     Commands c(*d);
     // Kcache reads go through the shader cache, relative ones through the vertex cache (UNVERIFIED in AMD documents;
@@ -991,6 +1086,8 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     if (restart)
         c.set(kVgtMultiPrimIbResetIndx, st.ib.index_bytes == 1 ? 0xffffu : st.ib.index_bytes == 2 ? st.ib.restart_index & 0xffff
                                                                                                    : st.ib.restart_index);
+    if (kill) c.set(kSxMisc, 1u); // MULTIPASS: kill all primitives
+    if (prims) emit_so_begin(c, st, so_slot);
     c.packet(kPm4IndexType, 1);
     c.emit(index_bytes == 4 ? 1u : 0u);
     c.packet(kPm4NumInstances, 1);
@@ -1006,6 +1103,8 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         c.emit(draw.count);
         c.emit(2u); // DI_SRC_SEL_AUTO_INDEX
     }
+    if (prims) emit_so_end(c, st, so_slot);
+    if (kill) c.set(kSxMisc, 0u);
     for (uint32_t i = 0; i < P::kMaxTargets; ++i)
         if (f.color[i].on) {
             const Image& m = f.color[i].img;
@@ -1122,6 +1221,7 @@ void init_prog(R600Dev* d) {
     b.pipe_shader_create = prog_shader_create, b.pipe_shader_destroy = prog_shader_destroy;
     b.pipe_draw = prog_draw, b.pipe_draw_supported = prog_draw_supported, b.pipe_clear = prog_clear;
     b.draw_tris = nullptr;
+    init_query(d);
 }
 
 } // namespace fb::r600

@@ -49,7 +49,7 @@ enum : uint16_t {
 };
 // CF instructions (CF_DWORD1 and CF_ALLOC_EXPORT_DWORD1 CF_INST; CF_ALU_DWORD1 CF_INST)
 enum : uint32_t { kCfNop = 0, kCfTex = 1, kCfVtx = 2, kCfVtxTc = 3, kCfCallFs = 19, kCfReturn = 20, kCfExport = 39,
-                  kCfExportDone = 40 };
+                  kCfExportDone = 40, kCfMemStream0 = 32 };
 enum : uint32_t { kCfLoopStart = 4, kCfLoopEnd = 5, kCfLoopStartDx10 = 6, kCfLoopStartNoAl = 7, kCfLoopContinue = 8,
                   kCfLoopBreak = 9, kCfJump = 10, kCfPush = 11, kCfElse = 13, kCfPop = 14, kCfCall = 18 };
 constexpr uint32_t kCfAlu = 8, kCfAluPushBefore = 9, kCfAluPopAfter = 10, kCfAluPop2After = 11, kCfAluContinue = 13,
@@ -301,6 +301,16 @@ public:
                ((burst - 1u) & 0xfu) << 17 | (done ? kCfExportDone : kCfExport) << 23 | 1u << 31;
         cf_.push(c);
         for (uint32_t i = 0; i < burst; ++i) use(rw_gpr + i);
+    }
+    // MEM_STREAM0-3 (R600 ISA 3.4.2): components `mask` of rw_gpr to dwords array_base + c of the vertex in stream
+    // buffer `buffer`, EXPORT_WRITE, ELEM_SIZE 0, one GPR; ARRAY_SIZE clamps the burst
+    void mem_stream(uint32_t buffer, uint32_t array_base, uint32_t array_size, uint32_t rw_gpr, uint32_t mask) {
+        close();
+        Cf c;
+        c.w0 = (array_base & 0x1fffu) | (rw_gpr & 0x7fu) << 15;
+        c.w1 = (array_size & 0xfffu) | (mask & 0xfu) << 12 | (kCfMemStream0 + buffer) << 23 | 1u << 31;
+        cf_.push(c);
+        use(rw_gpr);
     }
     void call_fs() {
         close();

@@ -1129,6 +1129,22 @@ private:
     const char* exports() {
         static constexpr uint8_t kX[4] = {0, 7, 7, 7}, kMasked[4] = {7, 7, 7, 7}, kZero1[4] = {4, 4, 4, 5};
         if (vs_) {
+            for (uint32_t k = 0; k < o_.nso; ++k) {
+                const StreamOut& so = o_.so[k];
+                int32_t at = -1;
+                for (uint32_t o = 0; o < m_.outputs.size(); ++o)
+                    if (m_.outputs[o].sem == so.sem && m_.outputs[o].index == so.index) at = static_cast<int32_t>(o);
+                if (at < 0 || so.first + so.count > 4 || !so.count || so.buffer > 3)
+                    return "stream output of an output the shader lacks";
+                const uint32_t gpr = out_base_ + static_cast<uint32_t>(at);
+                if (so.dword >= so.first) {
+                    p_.mem_stream(so.buffer, so.dword - so.first, so.first + so.count, gpr, ((1u << so.count) - 1u) << so.first);
+                    continue;
+                }
+                // ARRAY_BASE would be negative: the components move down to x of a scratch register
+                for (uint32_t c = 0; c < so.count; ++c) p_.mov(scratch_base_, c, isa::gpr(gpr, so.first + c));
+                p_.mem_stream(so.buffer, so.dword, so.count, scratch_base_, (1u << so.count) - 1u);
+            }
             int32_t pos = -1;
             for (uint32_t o = 0; o < m_.outputs.size(); ++o)
                 if (m_.outputs[o].sem == Sem::kPosition) pos = static_cast<int32_t>(o);

@@ -13,6 +13,7 @@
 #include "drivers/amd-r600/fixed.cc"
 #include "drivers/amd-r600/pipe.cc"
 #include "drivers/amd-r600/prog.cc"
+#include "drivers/amd-r600/query.cc"
 #include "drivers/amd-r600/r600_2d.cc"
 #include "drivers/amd-r600/r600_display.cc"
 namespace fb { using namespace r600; }
@@ -160,7 +161,8 @@ bool open_card(CardKind k) {
 void finish() {
     fb::r600::wait_idle(dev());
     std::string why;
-    check(g_emu.clean(&why), "%s", why.c_str());
+    const bool clean = g_emu.clean(&why); // before why.c_str(): argument order is unspecified
+    check(clean, "%s", why.c_str());
 }
 
 // Bytes at the same offset in the card's memory and the reference's
@@ -421,7 +423,7 @@ struct Scene {
         check(gpu::sw::sw_pipe_clear(g_ref.data(), g_ref.size(), b, cl), "software clear");
     }
     void draw(PipePrim prim, uint32_t count, uint32_t first = 0, uint32_t instances = 1, bool indexed = false,
-              int32_t base_vertex = 0, uint32_t base_instance = 0) {
+              int32_t base_vertex = 0, uint32_t base_instance = 0, P::PrimCount* prims = nullptr) {
         P::Draw d;
         d.prim = prim, d.count = count, d.first = first, d.instances = instances, d.indexed = indexed;
         d.base_vertex = base_vertex, d.base_instance = base_instance;
@@ -433,7 +435,7 @@ struct Scene {
         d.supported = true;
         check(dev()->pipe_draw(dev(), a, d), "draw failed: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
         d.supported = false;
-        check(gpu::sw::sw_pipe_draw(g_ref.data(), g_ref.size(), b, d), "software draw");
+        check(gpu::sw::sw_pipe_draw(g_ref.data(), g_ref.size(), b, d, nullptr, prims), "software draw");
     }
 };
 
@@ -1301,6 +1303,83 @@ void case_clipping() {
     g_where = base;
 }
 
+// Stream output of every GL primitive type into two buffers, one not 256-byte aligned, components moved down in
+// the second, appended over two draws until the buffers are full; primitives generated and written as queries,
+// a draw with rasterizer discard and one with an empty scissor
+void case_stream_out() {
+    const std::string base = g_where;
+    std::vector<float> pos, col; // float colours: the captured words are the fetched ones
+    for (uint32_t k = 0; k < 64; ++k) {
+        pos.insert(pos.end(), {frand(-1, 1), frand(-1, 1), frand(-0.9f, 0.9f), 1.0f});
+        col.insert(col.end(), {frand(0, 1), frand(0, 1), frand(0, 1), 1.0f});
+    }
+    const PipePrim prims[] = {PipePrim::kPoints, PipePrim::kLines, PipePrim::kLineStrip, PipePrim::kLineLoop,
+                              PipePrim::kTriangles, PipePrim::kTriangleStrip, PipePrim::kTriangleFan};
+    for (PipePrim prim : prims)
+        for (uint32_t variant = 0; variant < 3; ++variant) {
+            char name[80];
+            snprintf(name, sizeof(name), ", stream out of primitive %u variant %u", static_cast<uint32_t>(prim), variant);
+            g_where = base + name;
+            Prog pr;
+            if (!program(pr, kVsColor, kFsColor)) return;
+            Scene sc;
+            sc.prog = &pr;
+            sc.color(0, PipeFmt::kR8G8B8A8Unorm);
+            sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 16);
+            sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR32G32B32A32Float);
+            uint8_t gen = 0;
+            for (const S::Io& io : pr.p.vs.outputs)
+                if (io.sem == S::Sem::kGeneric) gen = io.index;
+            const P::StreamDecl decl[] = {{S::Sem::kPosition, 0, 0, 4, 0, 0, 0}, {S::Sem::kGeneric, gen, 1, 2, 0, 16, 0},
+                                          {S::Sem::kGeneric, gen, 2, 2, 1, 0, 0}, {S::Sem::kGeneric, gen, 0, 1, 1, 8, 0}};
+            // room for 40 and 31 vertices: the second buffer ends the capture
+            const std::vector<uint8_t> fill0(24 * 40 + 64, 0xcd), fill1(12 * 31 + 84, 0xcd);
+            const P::Mem m0 = buf(fill0), m1 = buf(fill1);
+            sc.st.so.buf[0] = {{m0.vram, 24 * 40}, 24, 0};
+            sc.st.so.buf[1] = {{m1.vram + 20, 12 * 31}, 12, 0};
+            sc.st.so.nbuf = 2, sc.st.so.ndecl = 4, sc.st.so.decl = decl;
+            if (variant == 1) sc.st.rs.flags |= abi::kPipeRsFlatFirst | abi::kPipeRsDiscard;
+            if (variant == 2) sc.st.scissor_en = true, sc.st.scissor = {3, 3, 0, 0};
+            P::Query* q[2] = {dev()->pipe_query_create(dev(), abi::PipeQueryType::kPrimsGenerated, 0),
+                              dev()->pipe_query_create(dev(), abi::PipeQueryType::kPrimsWritten, 0)};
+            if (!check(q[0] && q[1], "primitive queries declined")) return;
+            sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+            for (P::Query* x : q) check(dev()->pipe_query_begin(dev(), x), "query begin");
+            sc.st.count_prims = true;
+            P::PrimCount sum;
+            for (uint32_t k = 0; k < 2; ++k) {
+                P::PrimCount pc;
+                sc.st.so.append = k > 0, sc.st.so.vertices[0] = k ? sum.stream[0].vertices : 0;
+                sc.draw(prim, k ? 34 : 17, k ? 21 : 2, 1, false, 0, 0, &pc);
+                sum.stream[0].generated += pc.stream[0].generated, sum.stream[0].written += pc.stream[0].written;
+                sum.stream[0].vertices += pc.stream[0].vertices;
+            }
+            for (P::Query* x : q) check(dev()->pipe_query_end(dev(), x), "query end");
+            uint64_t got[2] = {~0ull, ~0ull};
+            for (uint32_t i = 0; i < 2; ++i)
+                check(dev()->pipe_query_result(dev(), q[i], true, got[i]) == fb::QueryState::kReady, "query result");
+            check(got[0] == sum.stream[0].generated && got[1] == sum.stream[0].written,
+                  "primitives generated %lu, written %lu; software %lu, %lu", static_cast<unsigned long>(got[0]),
+                  static_cast<unsigned long>(got[1]), static_cast<unsigned long>(sum.stream[0].generated),
+                  static_cast<unsigned long>(sum.stream[0].written));
+            check(sum.stream[0].written < sum.stream[0].generated, "the buffers did not fill");
+            for (P::Query* x : q) dev()->pipe_query_destroy(dev(), x);
+            fb::r600::wait_idle(dev());
+            std::string why;
+            const bool clean = g_emu.clean(&why);
+            check(clean, "%s", why.c_str());
+            for (const P::Mem& m : {m0, m1})
+                for (uint64_t i = 0; i < m.size; ++i)
+                    if (g_emu.vram[m.vram + i] != g_ref[m.vram + i]) {
+                        check(false, "stream buffer at %#lx byte %lu: card %02x, software %02x", static_cast<unsigned long>(m.vram),
+                              static_cast<unsigned long>(i), g_emu.vram[m.vram + i], g_ref[m.vram + i]);
+                        break;
+                    }
+            compare(sc, "stream out", 10, 1.0, variant == 0);
+        }
+    g_where = base;
+}
+
 // Loops, conditions and discard of the fragment shader with uniform bounds
 void case_flow() {
     g_where += ", flow control";
@@ -1648,6 +1727,7 @@ int main(int argc, char** argv) {
             run(case_depth_stencil);
             run(case_shadow);
             run(case_clipping);
+            run(case_stream_out);
             run(case_flow);
             run(case_raster);
             run(case_targets);

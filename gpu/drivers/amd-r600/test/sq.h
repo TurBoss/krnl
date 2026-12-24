@@ -69,6 +69,8 @@ struct Stage {
     Mem mem;
     std::function<void(uint32_t type, uint32_t array_base, uint32_t lane, const uint32_t v[4],
         uint32_t comp_mask)> exp;
+    // MEM_STREAM0-3 of a vertex shader: value of lane to dword `dword` of its vertex in stream buffer `buffer`
+    std::function<void(uint32_t buffer, uint32_t dword, uint32_t lane, uint32_t value)> stream;
     // optional: the texels of every TEX instruction, in place of the resources
     std::function<bool(uint32_t res, uint32_t samp, uint32_t lane, float out[4])> tex_override;
     std::function<void(const std::string&)> error;
@@ -1080,6 +1082,8 @@ private:
     void export_inst(uint32_t w0, uint32_t w1, uint32_t inst)
     {
         uint32_t mem_export = r7() ? 58 : 41;
+        if (inst >= 32 && inst <= 35)
+            return mem_stream(w0, w1, inst - 32);
         if (inst != 39 && inst != 40) {
             if ((inst >= 32 && inst <= 38) || inst == mem_export)
                 fatal("memory export CF_INST " + std::to_string(inst) + " is not modeled");
@@ -1128,6 +1132,34 @@ private:
                 if (s.exp)
                     s.exp(type, array_base + b, i, out, mask);
             }
+        }
+    }
+
+    // MEM_STREAM0-3 (R600 ISA 3.4.2, CF_ALLOC_EXPORT_DWORD0/1_BUF): stream buffers only from vertex shaders, ELEM_SIZE
+    // 0 ("intended for stream-out"), nothing written past ARRAY_BASE + ARRAY_SIZE dwords. UNVERIFIED: component c of
+    // the GPR goes to dword ARRAY_BASE + c (Mesa r600_shader.c emit_streamout); burst and indexed writes not modeled
+    void mem_stream(uint32_t w0, uint32_t w1, uint32_t buffer)
+    {
+        const uint32_t array_base = bf(w0, 0, 13), type = bf(w0, 13, 2), gpr = bf(w0, 15, 7), elem = bf(w0, 30, 2);
+        const bool rel = bf(w0, 22, 1);
+        const uint32_t array_size = bf(w1, 0, 12), mask = bf(w1, 12, 4), burst = bf(w1, 17, 4) + 1;
+        const bool vpm = bf(w1, 22, 1), wqm = bf(w1, 30, 1);
+        if (s.pixel)
+            return err("MEM_STREAM in a pixel shader: stream buffers are available only to VS programs");
+        if (type != 0)
+            return err("MEM_STREAM TYPE " + std::to_string(type) + ": only EXPORT_WRITE is modeled");
+        if (elem != 0)
+            return err("MEM_STREAM ELEM_SIZE " + std::to_string(elem) + ": stream out takes doublewords (ELEM_SIZE 0)");
+        if (burst != 1 || rel)
+            return err("MEM_STREAM bursts and RW_REL are not modeled");
+        auto t = cond_test(0, 0, wqm, vpm);
+        for (uint32_t i = 0; i < l.n; ++i) {
+            if (!t[i] || !valid[i])
+                continue;
+            const uint32_t* v = gpr_read(i, gpr, "MEM_STREAM");
+            for (uint32_t c = 0; c < 4; ++c)
+                if (mask >> c & 1 && c < array_size && s.stream)
+                    s.stream(buffer, array_base + c, i, v ? v[c] : 0);
         }
     }
 

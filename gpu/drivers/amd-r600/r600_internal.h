@@ -108,6 +108,17 @@ struct ZsCopy {
     bool dirty = true;               // the DB wrote the texture after the last copy
 };
 
+// 32 bytes of VRAM the CP writes: query samples or the filled size of a stream buffer
+struct QSlot {
+    uint64_t off = 0;
+    uint32_t seq = 0; // the fence after the last write
+};
+// Where the next vertex goes in the stream buffer starting at `start`: the filled size the CP stores at `slot`
+struct SoPos {
+    uint64_t start = 0, end = 0, slot = 0;
+    uint32_t use = 0;
+};
+
 struct R600Dev {
     FbDev base{};
     uintptr_t mmio = 0;
@@ -132,6 +143,11 @@ struct R600Dev {
     const char* state = "off";
     gpu::Vec<ZsCopy> zs_copies;
     bool zs_direct = false; // r600.zs_direct=1: Z24S8 sampled in its DB tiles, a hardware-run experiment
+    gpu::Vec<uint64_t> qpages;  // 4 KiB pages of slots
+    gpu::Vec<uint64_t> qfree;
+    gpu::Vec<QSlot> qorphans;   // free once their fence passed
+    gpu::Vec<SoPos> so_pos;
+    uint32_t so_serial = 0;
 
     // Shaders of the engine in the shader area, after them those of fixed-function state
     uint32_t shader_at = 0, engine_end = 0;
@@ -256,6 +272,17 @@ bool pipe_clear(FbDev* self, gpu::pipe::State& st, const gpu::pipe::Clear& clr);
 uint64_t pipe_tex_size(FbDev* self, const gpu::pipe::Texture& t);
 uint64_t pipe_tex_align(FbDev* self, const gpu::pipe::Texture& t);
 uint32_t pipe_fmt_caps(FbDev*, abi::PipeFmt f);
+
+// query.cc: queries and stream-out positions
+constexpr uint32_t kQSlotBytes = 32;
+void init_query(R600Dev* d);
+uint32_t next_seq(const R600Dev* d);
+bool slot_alloc(R600Dev* d, uint64_t& off);
+void slot_orphan(R600Dev* d, uint64_t off, uint32_t seq);
+// The slot keeping the write position of the stream buffer [start, end): append continues there, else the draw
+// starts over and the slot replaces those of ranges it overlaps
+bool so_position(R600Dev* d, uint64_t start, uint64_t end, bool append, uint64_t& slot);
+void emit_so_flush(Commands& c);
 
 // prog.cc: the programmable pipe (pipe_shader_create, pipe_draw) over the hooks of pipe.cc
 void wait_3d_idle(Commands& c);
