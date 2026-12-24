@@ -102,8 +102,7 @@ def make_volumes(work):
 def test_volume(g, fstype, links):
     at = f"/{fstype}"
     for name, target in links.items():
-        if target.isascii():  # the console takes no other characters
-            g.check(f'test "$(readlink {at}/{name})" = "{target}" && echo same', True, "same")
+        g.check(f'test "$(readlink {at}/{name})" = "{target}" && echo same', True, "same")
         g.check(f"stat {at}/{name}", True, "ymbolic link")
         g.check(f"stat {at}/{name}", True, f"Size: {len(target.encode())}")
     g.check(f"find {at} -type l | wc -l", True, str(len(links)))
@@ -111,8 +110,8 @@ def test_volume(g, fstype, links):
         g.check(f"cat {at}/{path}", True, f"in {fstype}")
     g.check(f"stat -L {at}/rel", True, "egular file")
     g.check(f"stat -L {at}/rel", True, "2023-11-14")
-    if fstype != "hfsplus":  # hfs-srv finds only ASCII names
-        g.check(f"cat {at}/utf8", True, "not ASCII")
+    g.check(f"cat {at}/utf8", True, "not ASCII")
+    g.check(f"cat '{at}/d/grün €'", True, "not ASCII")
     g.check_many(f"{at}/many")
     # Into other mounts and back
     g.check(f"cat {at}/abs", True, "for all")

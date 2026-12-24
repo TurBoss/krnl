@@ -136,7 +136,7 @@ def main(directory):
                 make_and_use(guest, new[1], new[1].device, "mkfs.fat", "-I", "fsck.fat")
                 make_and_use(guest, new[2], new[2].device, "mkfs.btrfs -L krnl", "-f", "fsck.btrfs")
                 make_and_use(guest, new[3], new[3].device, "mkfs.ext2 -L krnl", "-F", None)
-                make_and_use(guest, new[4], new[4].device + "p1", "mkfs.exfat -L krnl", "-I", "fsck.exfat")
+                make_and_use(guest, new[4], new[4].device + "p1", "mkfs.exfat -L Größe", "-I", "fsck.exfat")
                 guest.run(f"fsck.exfat {new[1].device}", "no exFAT", status=1)
                 guest.run(f"mkfs.fat -F 12 {new[2].device}", "a btrfs file system", status=1)
                 guest.run(f"fsck.fat {new[2].device}", "no FAT", status=1)
