@@ -7,6 +7,7 @@
 #pragma once
 
 #include "drivers/common/test/ddc_eeprom.h"
+#include "drivers/nv-common/test/emu_nv04_2d.h"
 #include "drivers/nv-riva/riva_regs.h"
 #include <algorithm>
 #include <cmath>
@@ -19,7 +20,7 @@ namespace emu {
 
 namespace R = fb::riva;
 
-struct Card {
+struct Card : Nv04_2d<Card> {
     std::vector<uint8_t> vram;
     std::vector<uint32_t> reg = std::vector<uint32_t>((16u << 20) / 4);
     uint32_t chipset = 0x05;
@@ -40,16 +41,12 @@ struct Card {
     std::vector<uint8_t> after;
     uint32_t push_lo = 0, push_hi = 0;
     uint32_t sub_inst[8] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, ~0u};
-    // 2D state
-    uint32_t s2_fmt = 0, s2_pitch = 0, s2_src = 0, s2_dst = 0, rop = 0, pat_cfmt = 0, pat_mfmt = 0, pat_shape = 0, pat_sel = 0;
-    uint32_t pat_c[2] = {}, pat_bits[2] = {}, gdi_cfmt = 0, gdi_c1 = 0, gdi_pt = 0, blit_in = 0, blit_out = 0;
-    uint32_t uclip[4] = {0, 0, 0x7fff, 0x7fff}; // x and y minimum, x and y end
     // 3D state
     uint32_t s3_fmt = 0, s3_pitch = 0, s3_color = 0, s3_zeta = 0;
     bool s3_dma[2] = {}, tri_dma[2] = {}, tri_surf = false;
     uint32_t t_off[2] = {}, t_fmt[2] = {}, t_filter[2] = {}, cb_a[2] = {}, cb_c[2] = {}, factor = 0, blend = 0, ctrl[3] = {}, fogc = 0;
     uint32_t slot[R::kTriSlots][R::kTriVertexWords] = {};
-    uint64_t triangles = 0, kicks = 0, words = 0, fills = 0, blits = 0, tiles_on = 0, zcomp_on = 0;
+    uint64_t triangles = 0, kicks = 0, words = 0, tiles_on = 0, zcomp_on = 0;
 
     void fail(const char* f, uint32_t a = 0, uint32_t b = 0) {
         char s[200];
@@ -325,47 +322,8 @@ struct Card {
         // methods of objects and operations that NV04 traps to software
         if (m >= 0x180 && m < 0x200) return dma_method(c, m, v);
         if ((m == 0x2f8 || m == 0x2fc) && !is_kelvin(c)) return fail("software method %x of class %x", m, c);
+        if (is_2d(c)) return method_2d(c, inst(sub_inst[subc]), m, v);
         switch (c) {
-        case R::kClsSurf2d04: case R::kClsSurf2d10:
-            if (m == R::kS2Format) s2_fmt = v;
-            else if (m == R::kS2Pitch) s2_pitch = v;
-            else if (m == R::kS2OffSrc) s2_src = v;
-            else if (m == R::kS2OffDst) s2_dst = v;
-            else return fail("surface method %x", m);
-            if ((m == R::kS2OffSrc || m == R::kS2OffDst) && (v & 63)) fail("2D surface offset %x", v);
-            return;
-        case R::kClsRop:
-            if (m != R::kRopRop) return fail("ROP method %x", m);
-            rop = v & 0xff;
-            return;
-        case R::kClsPattern:
-            if (m == R::kPatColorFmt) pat_cfmt = v;
-            else if (m == R::kPatMonoFmt) pat_mfmt = v;
-            else if (m == R::kPatShape) pat_shape = v;
-            else if (m == R::kPatSelect) pat_sel = v;
-            else if (m == R::kPatColor0 || m == R::kPatColor0 + 4) pat_c[(m - R::kPatColor0) / 4] = v;
-            else if (m == R::kPatColor0 + 8 || m == R::kPatColor0 + 12) pat_bits[(m - R::kPatColor0 - 8) / 4] = v;
-            else fail("pattern method %x", m);
-            return;
-        case R::kClsClip:
-            if (m == R::kClipPoint) uclip[0] = v & 0xffff, uclip[1] = v >> 16;
-            else if (m == R::kClipSize) uclip[2] = uclip[0] + (v & 0xffff), uclip[3] = uclip[1] + (v >> 16);
-            else fail("clip method %x", m);
-            return;
-        case R::kClsBlit04: case R::kClsBlit10:
-            if (m == R::kBlitPointIn) blit_in = v;
-            else if (m == R::kBlitPointOut) blit_out = v;
-            else if (m == R::kBlitSize) blit(subc, v);
-            else fail("blit method %x", m);
-            return;
-        case R::kClsGdi:
-            if (m == R::kGdiColorFmt) gdi_cfmt = v;
-            else if (m == R::kGdiMonoFmt) {}
-            else if (m == R::kGdiColor1) gdi_c1 = v;
-            else if (m >= R::kGdiRect && m < R::kGdiRect + 0x100 && !(m & 4)) gdi_pt = v;
-            else if (m >= R::kGdiRect && m < R::kGdiRect + 0x100) rect(subc, gdi_pt, v);
-            else fail("GDI method %x", m);
-            return;
         case R::kClsSurf3d04: case R::kClsSurf3d10:
             if (m == R::kS3Format) s3_fmt = v;
             else if (m == R::kS3Pitch) s3_pitch = v;
@@ -400,67 +358,9 @@ struct Card {
         }
     }
 
-    // --- 2D ---
-    uint32_t s2_cpp() {
-        switch (s2_fmt) {
-        case R::kS2Y8: return 1;
-        case R::kS2R5G6B5: return 2;
-        case R::kS2Y32: return 4;
-        default: return fail("2D surface format %x", s2_fmt), 0;
-        }
-    }
-    static uint32_t rop3(uint32_t r, uint32_t p, uint32_t s, uint32_t d) {
-        uint32_t o = 0;
-        for (uint32_t b = 0; b < 32; ++b)
-            o |= (r >> ((p >> b & 1) << 2 | (s >> b & 1) << 1 | (d >> b & 1)) & 1) << b;
-        return o;
-    }
-    // Checks of the object: ROP_AND with pattern and raster operation, rendering allowed; the user clip if it has one
-    bool object_2d(uint32_t subc, uint32_t cpp, uint32_t cfmt, const char* what) {
-        const uint32_t dw0 = inst(sub_inst[subc]);
-        if ((dw0 >> 15 & 7) != 1 || !(dw0 & 0x01000000u)) return fail((std::string(what) + ": object context %x").c_str(), dw0), false;
-        if (pat_sel != 1 || pat_mfmt != 2 || pat_shape != 0) return fail((std::string(what) + ": pattern %x %x").c_str(), pat_sel, pat_mfmt), false;
-        const uint32_t want = cpp == 2 ? R::kColorA16R5G6B5 : R::kColorA8R8G8B8;
-        if (pat_cfmt != want || (cfmt && cfmt != want)) return fail((std::string(what) + ": colour formats %x, %x").c_str(), pat_cfmt, cfmt), false;
-        if (!(s2_pitch & 0xffff) || !(s2_pitch >> 16) || (s2_pitch & 0x3f003f)) return fail("2D pitch %x", s2_pitch), false;
-        return true;
-    }
-    bool clip2d(uint32_t subc, uint32_t x, uint32_t y) {
-        return (inst(sub_inst[subc]) & 0x2000) && (x < uclip[0] || y < uclip[1] || x >= uclip[2] || y >= uclip[3]);
-    }
-    uint32_t pattern(uint32_t x, uint32_t y, uint32_t mask) {
-        const uint32_t i = (y & 7) * 8 + (x & 7);
-        return pat_c[pat_bits[i >> 5] >> (i & 31) & 1] & mask;
-    }
-    void rect(uint32_t subc, uint32_t pt, uint32_t size) {
-        const uint32_t cpp = s2_cpp(), x0 = pt >> 16, y0 = pt & 0xffff, w = size >> 16, h = size & 0xffff;
-        if (!cpp || !object_2d(subc, cpp, gdi_cfmt, "rectangle")) return;
-        ++fills;
-        const uint32_t mask = cpp == 4 ? ~0u : (1u << 8 * cpp) - 1, pitch = s2_pitch >> 16;
-        for (uint32_t y = y0; y < y0 + h; ++y)
-            for (uint32_t x = x0; x < x0 + w; ++x) {
-                if (clip2d(subc, x, y)) continue;
-                const uint32_t at = s2_dst + y * pitch + x * cpp;
-                store(at, rop3(rop, pattern(x, y, mask), gdi_c1 & mask, load(at, cpp)) & mask, cpp);
-            }
-    }
-    // Overlapping copies come out as from a copy of the source
-    void blit(uint32_t subc, uint32_t size) {
-        const uint32_t cpp = s2_cpp(), w = size & 0xffff, h = size >> 16;
-        if (!cpp || !object_2d(subc, cpp, 0, "blit")) return;
-        ++blits;
-        const uint32_t sx = blit_in & 0xffff, sy = blit_in >> 16, dx = blit_out & 0xffff, dy = blit_out >> 16;
-        const uint32_t mask = cpp == 4 ? ~0u : (1u << 8 * cpp) - 1, sp = s2_pitch & 0xffff, dp = s2_pitch >> 16;
-        std::vector<uint32_t> src(size_t{w} * h);
-        for (uint32_t y = 0; y < h; ++y)
-            for (uint32_t x = 0; x < w; ++x) src[size_t{y} * w + x] = load(s2_src + (sy + y) * sp + (sx + x) * cpp, cpp);
-        for (uint32_t y = 0; y < h; ++y)
-            for (uint32_t x = 0; x < w; ++x) {
-                if (clip2d(subc, dx + x, dy + y)) continue;
-                const uint32_t at = s2_dst + (dy + y) * dp + (dx + x) * cpp;
-                store(at, rop3(rop, pattern(dx + x, dy + y, mask), src[size_t{y} * w + x], load(at, cpp)) & mask, cpp);
-            }
-    }
+    // --- 2D (emu_nv04_2d.h) ---
+    static bool rop_and(uint32_t dw0) { return (dw0 >> 15 & 7) == 1 && (dw0 & 0x01000000u); }
+    static bool clip_on(uint32_t dw0) { return dw0 & 0x2000; }
 
     // --- 3D ---
     void tri_method(uint32_t m, uint32_t v) {
