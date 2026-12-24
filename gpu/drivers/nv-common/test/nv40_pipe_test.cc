@@ -636,6 +636,9 @@ void case_textures() {
         {PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::k3D, 8, 8, 4, 1, false},
         {PipeFmt::kB8G8R8A8Unorm, abi::PipeTexTarget::kCube, 8, 8, 6, 1, false},
         {PipeFmt::kR16G16B16A16Float, abi::PipeTexTarget::k2D, 8, 8, 1, 1, true},
+        {PipeFmt::kB8G8R8A8Srgb, abi::PipeTexTarget::k2D, 16, 8, 1, 4, false},
+        {PipeFmt::kR8G8B8A8Srgb, abi::PipeTexTarget::k2D, 16, 16, 1, 1, false},
+        {PipeFmt::kB8G8R8A8Srgb, abi::PipeTexTarget::kRect, 20, 12, 1, 1, true},
     };
     for (const T& c : cases) {
         if (c.curie_only && !g_cfg->curie) continue;
@@ -1131,6 +1134,41 @@ void case_zread(PipeFmt zfmt) {
 
 // Occlusion queries: intervals of draws that count (depth and stencil tests, discards), draws that do not and
 // clears between them, two intervals of one query summed, and more ended intervals than the area has reports
+// sRGB textures decoded when sampled, dark texels (the steep part of the curve): NV4x on FP32 targets within half
+// an FP16 ulp (fixed-point texels reach the program as FP16), NV3x amplified 4 times into unorm channels
+void case_srgb(PipeFmt fmt) {
+    const bool c40 = g_cfg->curie;
+    Prog pr;
+    if (!program(pr, "attribute vec4 pos; attribute vec4 tc; varying vec4 v;\nvoid main() { v = tc; gl_Position = pos; }\n",
+                 c40 ? "uniform sampler2D s; varying vec4 v;\nvoid main() { gl_FragColor = texture2D(s, v.xy); }\n"
+                     : "uniform sampler2D s; varying vec4 v;\nvoid main() { vec4 t = texture2D(s, v.xy); gl_FragColor = vec4(t.rgb * 4.0, t.a); }\n"))
+        return;
+    const Tex tx = texture(fmt, abi::PipeTexTarget::k2D, 16, 16, 1, 1, [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) {
+        for (int k = 0; k < 3; ++k) o[k] = uint8_t(c40 ? rnd() >> 24 : rnd() % 131); // NV3x: 4 times the decoded value below 1
+        o[3] = uint8_t(rnd() >> 24);
+    });
+    for (int lin = 0; lin < 2; ++lin) {
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, c40 ? PipeFmt::kR32G32B32A32Float : PipeFmt::kB8G8R8A8Unorm);
+        const std::vector<float> pos = {-1, -1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1, -1, -1, 0, 1, 1, 1, 0, 1, -1, 1, 0, 1};
+        const std::vector<float> tc = {0.0071f, 0.0113f, 0, 1, 0.9913f, 0.0113f, 0, 1, 0.9913f, 0.9877f, 0, 1,
+                                       0.0071f, 0.0113f, 0, 1, 0.9913f, 0.9877f, 0, 1, 0.0071f, 0.9877f, 0, 1};
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(tc), 16);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("tc", 1, PipeFmt::kR32G32B32A32Float);
+        P::Sampler smp;
+        smp.min = smp.mag = lin ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
+        smp.mip = abi::PipeMipFilter::kNone;
+        smp.wrap[0] = smp.wrap[1] = abi::PipeWrap::kClampToEdge;
+        sc.sampler("s", tx, smp);
+        sc.draw(PipePrim::kTriangles, 6);
+        // half an FP16 ulp: 2^12 FP32 ulps; bilinear: of the larger texel, and weights a few ulps apart (see case_zread)
+        g_float_ulps = 4097, g_float_abs = lin ? std::ldexp(1.0, -12) + 1e-5 : 0.0;
+        compare(sc, lin ? "srgb linear" : "srgb", 0);
+        g_float_ulps = 0, g_float_abs = 0;
+    }
+}
+
 void case_query() {
     Prog pr;
     if (!program(pr, kVsColor, "varying vec4 v;\nvoid main() { if (v.g > 0.75) discard; gl_FragColor = v; }\n")) return;
@@ -1295,6 +1333,8 @@ void run_device(const DevCfg& c, uint32_t seed) {
     run("shadow", [] { case_shadow(PipeFmt::kZ24UnormS8Uint); });
     run("shadow Z16", [] { case_shadow(PipeFmt::kZ16Unorm); });
     run("query", case_query);
+    run("srgb", [] { case_srgb(PipeFmt::kB8G8R8A8Srgb); });
+    run("srgb rgba", [] { case_srgb(PipeFmt::kR8G8B8A8Srgb); });
     run("depth read", [] { case_zread(PipeFmt::kZ24UnormS8Uint); });
     run("depth read Z16", [] { case_zread(PipeFmt::kZ16Unorm); });
 }

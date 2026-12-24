@@ -110,6 +110,8 @@ enum : uint32_t {
     kTexDma0 = 0x1, kTexDma1 = 0x2, kTexCubic = 0x4, kTexNoBorder = 0x8, kTex1D = 0x10, kTex2D = 0x20, kTex3D = 0x30,
     kTexLinear = 0x2000, kTexRect = 0x4000, kTexNv40Bit15 = 0x8000, // Mesa sets 0x8000 on NV40 (nv30_texture.c)
 };
+// TEX_WRAP GAMMA_DECREASE_FILTER of red, green and blue: sRGB decoding (rnndb, nv30_format.c SRGB, also on NV3x)
+constexpr uint32_t kTexWrapSrgb = 0x00700000;
 enum : uint32_t {
     kTexL8 = 0x01, kTexA1R5G5B5 = 0x02, kTexA4R4G4B4 = 0x03, kTexR5G6B5 = 0x04, kTexA8R8G8B8 = 0x05, kTexDxt1 = 0x06,
     kTexDxt3 = 0x07, kTexDxt5 = 0x08, kTexA8L8 = 0x0b, kTexZ24 = 0x10, kTexZ16 = 0x12, kTexA16 = 0x14,

@@ -57,6 +57,7 @@ struct TexFmt {
     uint32_t code = 0, bpp = 0, elem = 0;
     uint8_t comp[4] = {};
     bool filter = true;
+    bool srgb = false; // TEX_WRAP kTexWrapSrgb
 };
 inline bool tex_format(PipeFmt f, bool curie, TexFmt& t) {
     auto set = [&](uint32_t code, uint32_t bpp, uint32_t elem, uint8_t r, uint8_t g, uint8_t b, uint8_t a, bool filter = true) {
@@ -66,6 +67,8 @@ inline bool tex_format(PipeFmt f, bool curie, TexFmt& t) {
     switch (f) {
     case PipeFmt::kB8G8R8A8Unorm: return set(kTexA8R8G8B8, 4, 4, 2, 1, 0, 3);
     case PipeFmt::kR8G8B8A8Unorm: return set(kTexA8R8G8B8, 4, 4, 0, 1, 2, 3);
+    case PipeFmt::kB8G8R8A8Srgb: return t.srgb = true, set(kTexA8R8G8B8, 4, 4, 2, 1, 0, 3);
+    case PipeFmt::kR8G8B8A8Srgb: return t.srgb = true, set(kTexA8R8G8B8, 4, 4, 0, 1, 2, 3);
     case PipeFmt::kB5G6R5Unorm: return set(kTexR5G6B5, 2, 2, 2, 1, 0, kComp1);
     case PipeFmt::kB4G4R4A4Unorm: return set(kTexA4R4G4B4, 2, 2, 2, 1, 0, 3);
     case PipeFmt::kB5G5R5A1Unorm: return set(kTexA1R5G5B5, 2, 2, 2, 1, 0, 3);
@@ -81,7 +84,8 @@ inline bool tex_format(PipeFmt f, bool curie, TexFmt& t) {
 // NV3x TEX_FORMAT codes (bits 8-15) of the swizzled and the rectangle (linear) layout (rnndb, nv30_format.c)
 inline uint32_t nv30_tex_code(PipeFmt f, bool rect) {
     switch (f) {
-    case PipeFmt::kB8G8R8A8Unorm: case PipeFmt::kR8G8B8A8Unorm: return rect ? 0x12 : 0x06;
+    case PipeFmt::kB8G8R8A8Unorm: case PipeFmt::kR8G8B8A8Unorm: case PipeFmt::kB8G8R8A8Srgb: case PipeFmt::kR8G8B8A8Srgb:
+        return rect ? 0x12 : 0x06;
     case PipeFmt::kB5G6R5Unorm: return rect ? 0x11 : 0x05;
     case PipeFmt::kB4G4R4A4Unorm: return rect ? 0x1d : 0x04;
     case PipeFmt::kB5G5R5A1Unorm: return rect ? 0x10 : 0x02;
@@ -351,6 +355,9 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, TexU
         if (!(wrap[k] = hw_wrap(s.wrap[k]))) return refuse(why, "draw: wrap mode");
     // the border of a depth texture: what the hardware compares against is unknown (RSX piglit texwrap bordercolor)
     if (t.driver_zs && (wrap[0] == 4 || (t.target != abi::PipeTexTarget::k1D && wrap[1] == 4))) return refuse(why, "draw: border of a depth texture");
+    // the border of an sRGB texture: whether the hardware decodes it is unknown
+    if (f.srgb && (wrap[0] == 4 || (t.target != abi::PipeTexTarget::k1D && wrap[1] == 4) || (t.target == abi::PipeTexTarget::k3D && wrap[2] == 4)))
+        return refuse(why, "draw: border of an sRGB texture");
     if (t.target == abi::PipeTexTarget::k1D) wrap[1] = 1; // nv30_texture.c: t ignored for 1D (piglit tex1d-2dborder)
     const uint32_t dims = t.target == abi::PipeTexTarget::k1D ? kTex1D : t.target == abi::PipeTexTarget::k3D ? kTex3D : kTex2D;
     if (t.mem.vram + l.level_off[base] > 0xffffffffu) return refuse(why, "draw: texture offset");
@@ -370,7 +377,7 @@ template <typename D> bool plan_texture(const D* d, const P::TexBinding& b, TexU
         u.format = kTexDma0 | (cube ? kTexCubic : 0u) | kTexNoBorder | dims | nv30_tex_code(code_fmt, rect) << 8 | 0x10000u |
                    (levels > 1 ? 0x80000u : 0u) | ilog2(w) << 20 | ilog2(h) << 24 | ilog2(dd) << 28;
     }
-    u.wrap = wrap[0] | wrap[1] << 8 | wrap[2] << 16;
+    u.wrap = wrap[0] | wrap[1] << 8 | wrap[2] << 16 | (f.srgb ? kTexWrapSrgb : 0u);
     // TEX_WRAP RCOMP (nv30_texture.c compare_mode); never / always as remap constants: RCOMP 0 is no comparison on
     // the RSX (rsx-3d-features.md)
     const uint32_t cmp = shadow ? gl_compare(static_cast<abi::PipeCompare>(s.compare)) - kGlNever : 0u;
@@ -1125,7 +1132,8 @@ template <typename D> struct PipeHooks {
     static void caps(FbDev* b, abi::PipeCaps& c) {
         const bool c40 = curie(dev3d<D>(b));
         c.level = c.hw_level = static_cast<uint32_t>(c40 ? abi::PipeLevel::kSm3 : abi::PipeLevel::kSm2);
-        c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatTexCube | abi::kPipeFeatTex3d | abi::kPipeFeatCubeFaces;
+        c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatTexCube | abi::kPipeFeatTex3d | abi::kPipeFeatCubeFaces |
+                     abi::kPipeFeatSrgb; // decoded when sampled (TEX_WRAP), no sRGB targets
         if (c40) c.features |= abi::kPipeFeatNpot | abi::kPipeFeatFlowControl | abi::kPipeFeatIndepEnable | abi::kPipeFeatTexFloat |
                               abi::kPipeFeatRtFloat; // FP16 targets blend; fmt_caps leaves FP32 without kFmtCapBlend
         c.max_tex_size = c.max_cube_size = kMaxTexSize, c.max_tex3d_size = kMaxTex3dSize, c.max_layers = 1;

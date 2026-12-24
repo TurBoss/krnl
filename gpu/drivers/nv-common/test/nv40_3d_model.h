@@ -1070,8 +1070,15 @@ private:
     // A8R8G8B8), of float formats the first element in memory (nv30_format.c SWZ_SRC_*)
     // Fixed-point texels reach the program at FP16 precision (g70-validation.md: G70 and RSX, depth read through
     // A8R8G8B8 2 LSB off); float and depth formats as stored
-    bool fetch_texel(uint32_t code, const std::vector<uint8_t>& mem, uint64_t a, float c[4]) const {
+    // gamma: TEX_WRAP GAMMA_DECREASE_FILTER, red / green / blue (1 / 2 / 4) decoded from sRGB per texel before
+    // filtering (UNVERIFIED: as GL recommends and the software pipe does)
+    bool fetch_texel(uint32_t code, const std::vector<uint8_t>& mem, uint64_t a, float c[4], uint32_t gamma = 0) const {
         if (!fetch_texel_raw(code, mem, a, c)) return false;
+        for (uint32_t k = 0; k < 3; ++k) // channels in ARGB order: c[2] red, c[1] green, c[0] blue
+            if (gamma >> k & 1) {
+                float& v = c[2 - k];
+                v = v <= 0.04045f ? v / 12.92f : float(std::pow((double(v) + 0.055) / 1.055, 2.4));
+            }
         if (code != n::kTexRgba16F && code != n::kTexRgba32F && code != n::kTexZ24 && code != n::kTexZ16)
             for (int k = 0; k < 4; ++k) c[k] = fpsim::half_round(c[k]);
         return true;
@@ -1215,7 +1222,11 @@ private:
         }
         if (cube && !linear_layout) layer_size = (layer_size + 127) & ~127ull;
         const uint32_t minf = filt >> 16 & 15, magf = filt >> 24 & 15;
-        const uint32_t wrap_s = wr & 0xff, wrap_t = wr >> 8 & 15, wrap_r = wr >> 16 & 15, rcomp = wr >> 28;
+        const uint32_t wrap_s = wr & 0xff, wrap_t = wr >> 8 & 15, wrap_r = wr >> 16 & 15, rcomp = wr >> 28, gamma = wr >> 20 & 15;
+        // NV3x: the field as on NV4x (UNVERIFIED: nv30_format.c sets it for both, rnndb only lists NV40-NV44)
+        if (gamma & 8) return void(fail("TEX_WRAP gamma of alpha"));
+        if (gamma && (code == n::kTexRgba16F || code == n::kTexRgba32F || code == n::kTexZ24 || code == n::kTexZ16))
+            return void(fail("TEX_WRAP gamma of a float or depth format"));
         const bool depth_fmt = code == n::kTexZ24 || code == n::kTexZ16;
         static const uint32_t kFn[8] = {0x200, 0x204, 0x202, 0x206, 0x201, 0x205, 0x203, 0x207}; // RCOMP to GL functions
         for (int l = 0; l < 4; ++l) {
@@ -1271,6 +1282,7 @@ private:
                 if (dims == 3) wrap(wrap_r, r, dd, &ri0, &ri1, &fr, lin);
                 auto texel = [&](int x, int y, int zz, float* c) {
                     if (depth_fmt && rcomp && (x < 0 || y < 0 || zz < 0)) return void(fail("border of a depth texture compared (UNVERIFIED)"));
+                    if (gamma && (x < 0 || y < 0 || zz < 0)) return void(fail("border of an sRGB texture (UNVERIFIED)"));
                     if (x < 0 || y < 0 || zz < 0) {
                         const uint32_t bc = tw[7];
                         for (int k = 0; k < 4; ++k) c[k] = float(bc >> (8 * k) & 255) / 255.0f; // UNVERIFIED: unswizzled ARGB
@@ -1279,7 +1291,7 @@ private:
                     const uint64_t base = off + layer * layer_size + lvoff[lv];
                     const uint64_t idx = linear_layout ? uint64_t(zz) * pitch * h + uint64_t(y) * pitch + uint64_t(x) * bpp
                                                        : uint64_t(n::swizzle_index(uint32_t(x), uint32_t(y), uint32_t(zz), w, h, dd)) * bpp;
-                    if (!fetch_texel(code, mem, base + idx, c)) fail("texel fetch");
+                    if (!fetch_texel(code, mem, base + idx, c, gamma)) fail("texel fetch");
                     // depth compare of r with each texel before filtering (UNVERIFIED: as GL allows and the software pipe does)
                     if (depth_fmt && rcomp) c[0] = c[1] = c[2] = c[3] = cmp(kFn[rcomp & 7], ref, c[0]) ? 1.0f : 0.0f;
                 };
