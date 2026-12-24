@@ -49,6 +49,7 @@ struct Gb3d {
     // The copy of the device, serialized as in a MOB: per layer every level, rows of whole blocks
     struct Surface {
         uint32_t fmt = 0, flags = 0, w = 0, h = 0, d = 1, levels = 1, layers = 1, cpp = 0, bw = 1, bh = 1, mob = kInvalid;
+        uint32_t samples = 1; // multisampled: one level, layer l's sample s in image l * samples + s
         std::vector<uint8_t> img;
         uint32_t lw(uint32_t l) const { return std::max(w >> l, 1u); }
         uint32_t lh(uint32_t l) const { return std::max(h >> l, 1u); }
@@ -371,6 +372,26 @@ struct Gb3d {
             surfaces[b[0]] = std::move(n);
             return true;
         }
+        case 1239: { // DEFINE_GB_SURFACE_V3 {sid, flags64, format, mips, samples, pattern, quality, filter, w, h, d, array}
+            // C:1189-1200; multisampled 2D surfaces at a devcap's count (V:327-348), the standard pattern (T:1532-1544)
+            if (!want(n, 13, id)) return false;
+            if (ot[1].depth == kInvalid || uint64_t{b[0]} * 64 + 64 > ot[1].bytes) return fail("surface id", b[0]), false;
+            if (surfaces.count(b[0])) return fail("surface defined twice", b[0]), false;
+            if (!(cfg.cap2 & 4)) return fail("DEFINE_GB_SURFACE_V3 without CAP2_DX2", id), false;
+            Surface n;
+            n.cpp = cpp_of(b[3], &n.bw, &n.bh);
+            n.flags = b[1], n.fmt = b[3], n.levels = b[4], n.samples = b[5], n.w = b[9], n.h = b[10], n.d = b[11], n.layers = b[12];
+            const bool ms = b[2] & 1, count = (n.samples == 2 && devcaps[245]) || (n.samples == 4 && devcaps[246]) ||
+                                              (n.samples == 8 && devcaps[259]);
+            const uint32_t dxf = n.fmt <= 144 ? devcaps[n.fmt + 99] : n.fmt >= 147 && n.fmt <= 151 ? devcaps[n.fmt + 105] : 0;
+            if (!n.cpp || n.levels != 1 || !n.w || !n.h || n.d != 1 || !n.layers || n.w > cfg.max_tex || n.h > cfg.max_tex ||
+                (b[2] & ~1u) || ms != (n.samples > 1) || (ms && (!count || !(dxf & (1u << 9)) || b[6] != 1 || b[7] > 1)) ||
+                (b[1] & (1u | 1u << 15)) || b[8])
+                return fail("surface description", b[3]), false;
+            n.img.assign(n.offset(n.layers * n.samples, 0), 0);
+            surfaces[b[0]] = std::move(n);
+            return true;
+        }
         case 1099: { // BIND_GB_SURFACE {sid, mobid}
             if (!want(n, 2, id) || !surfaces.count(b[0])) return fail("surface to bind", b[0]), false;
             Surface& s = surfaces[b[0]];
@@ -384,7 +405,7 @@ struct Gb3d {
         case 1101: { // UPDATE_GB_IMAGE {sid, face, mip, box x y z w h d} C:1253, in whole blocks
             if (!want(n, 9, id) || !surfaces.count(b[0])) return fail("surface to update", b[0]), false;
             Surface& s = surfaces[b[0]];
-            if (s.mob == kInvalid || b[1] >= s.layers || b[2] >= s.levels || b[3] > s.lw(b[2]) || b[4] > s.lh(b[2]) ||
+            if (s.mob == kInvalid || s.samples > 1 || b[1] >= s.layers || b[2] >= s.levels || b[3] > s.lw(b[2]) || b[4] > s.lh(b[2]) ||
                 b[5] >= s.ld(b[2]) || b[6] > s.lw(b[2]) - b[3] || b[7] > s.lh(b[2]) - b[4] || b[8] > s.ld(b[2]) - b[5] ||
                 b[3] % s.bw || b[4] % s.bh)
                 return fail("update box", b[0]), false;
@@ -408,7 +429,7 @@ struct Gb3d {
         case 1103: { // READBACK_GB_IMAGE {sid, face, mip}
             if (!want(n, 3, id) || !surfaces.count(b[0])) return fail("surface to read back", b[0]), false;
             Surface& s = surfaces[b[0]];
-            if (s.mob == kInvalid || b[1] >= s.layers || b[2] >= s.levels) return fail("readback image", b[0]), false;
+            if (s.mob == kInvalid || s.samples > 1 || b[1] >= s.layers || b[2] >= s.levels) return fail("readback image", b[0]), false;
             ++readbacks;
             const size_t at = s.offset(b[1], b[2]);
             return mob_rw(s.mob, static_cast<uint32_t>(at), &s.img[at], s.image(b[2]), true);
@@ -501,7 +522,7 @@ struct Gb3d {
             if (ctx->rt.count(b[0]) || !surfaces.count(b[1])) return fail("view to define", b[0]), false;
             const Surface& vs = surfaces[b[1]];
             const bool vol = b[3] == 4;
-            if (b[2] != vs.fmt || (b[3] != 3 && b[3] != 4) || b[4] >= vs.levels || b[6] != 1 ||
+            if (b[2] != vs.fmt || (b[3] != 3 && b[3] != 4) || (vol && vs.samples > 1) || b[4] >= vs.levels || b[6] != 1 ||
                 (vol ? b[5] >= vs.ld(b[4]) : b[5] >= vs.layers))
                 return fail("view description", b[0]), false;
             ctx->rt[b[0]] = View{b[1], b[2], b[3], b[4], b[5]};

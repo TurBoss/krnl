@@ -74,7 +74,7 @@ struct DxModel {
     std::map<uint32_t, std::vector<uint32_t>> obj[12]; // definitions by table, D:1492-1506 order
     std::map<uint32_t, Shader> shaders;
     State st;
-    uint32_t draws = 0, decoded = 0, gs_draws = 0, so_draws = 0;
+    uint32_t draws = 0, decoded = 0, gs_draws = 0, so_draws = 0, resolves = 0, ms_draws = 0;
     size_t most[12] = {}, most_shaders = 0; // the most objects of each table, and shaders, defined at once
     std::string decode_error;
 
@@ -221,6 +221,7 @@ struct DxModel {
         case 1176: return clear_rtv(b, c);
         case 1209: return buffer_copy(b, n);
         case 1178: return copy_region(b, n);
+        case 1240: return resolve(b, n);
         case 1152: case 1153: case 1154: case 1155: return draw(id, b, n, c);
         default: return g.fail("unknown command", id), false;
         }
@@ -235,6 +236,30 @@ struct DxModel {
         return true;
     }
 
+    // {dst, dst subresource, src, src subresource, format} D:677-683: a multisampled subresource averaged into a
+    // single-sampled one of its size, both of the format (D3D11 ResolveSubresource: not of integer or depth formats)
+    bool resolve(const uint32_t* b, uint32_t n) {
+        if (n != 5 || !g.surfaces.count(b[0]) || !g.surfaces.count(b[2])) return g.fail("resolve", n), false;
+        const Gb3d::Surface& ds = g.surfaces[b[0]];
+        const Gb3d::Surface& ss = g.surfaces[b[2]];
+        const uint32_t dl = b[1] % ds.levels, dlay = b[1] / ds.levels;
+        const PipeFmt f = pipe_fmt(b[4]);
+        if (ss.samples < 2 || ds.samples != 1 || ds.d != 1 || b[3] >= ss.layers || dlay >= ds.layers || ds.fmt != b[4] ||
+            ss.fmt != b[4] || ds.lw(dl) != ss.w || ds.lh(dl) != ss.h || f == PipeFmt::kNone || P::fmt_is_integer(f) ||
+            P::fmt_info(f).kind == P::kDepth)
+            return g.fail("resolve description", b[4]), false;
+        std::vector<uint8_t> vram;
+        Img di, si;
+        if (!image(vram, b[0], b[4], dl, dlay, di) || !image(vram, b[2], b[4], 0, b[3], si)) return false;
+        P::Blit bl;
+        bl.dst[2] = bl.src[2] = static_cast<int32_t>(ss.w), bl.dst[3] = bl.src[3] = static_cast<int32_t>(ss.h);
+        bl.clip = {0, 0, ss.w, ss.h};
+        if (!gpu::sw::sw_pipe_blit_region(vram.data(), vram.size(), di.s, si.s, bl)) return g.fail("resolve", b[4]), false;
+        put_back(vram, di);
+        ++resolves;
+        return true;
+    }
+
     // {dst, dst subresource, src, src subresource, box {x, y, z, w, h, d, srcx, srcy, srcz}} D:581-587, T:78-88
     bool copy_region(const uint32_t* b, uint32_t n) {
         if (n != 13 || !g.surfaces.count(b[0]) || !g.surfaces.count(b[2])) return g.fail("copy region", n), false;
@@ -242,7 +267,7 @@ struct DxModel {
         const Gb3d::Surface& ss = g.surfaces[b[2]];
         const uint32_t dl = b[1] % ds.levels, dlay = b[1] / ds.levels, sl = b[3] % ss.levels, slay = b[3] / ss.levels;
         const uint32_t* x = b + 4;
-        if (ds.cpp != ss.cpp || ds.bw != ss.bw || ds.bh != ss.bh || dlay >= ds.layers || slay >= ss.layers ||
+        if (ds.cpp != ss.cpp || ds.bw != ss.bw || ds.bh != ss.bh || dlay >= ds.layers || slay >= ss.layers || ds.samples > 1 || ss.samples > 1 ||
             uint64_t{x[0]} + x[3] > ds.lw(dl) || uint64_t{x[1]} + x[4] > ds.lh(dl) || uint64_t{x[2]} + x[5] > ds.ld(dl) ||
             uint64_t{x[6]} + x[3] > ss.lw(sl) || uint64_t{x[7]} + x[4] > ss.lh(sl) || uint64_t{x[8]} + x[5] > ss.ld(sl) ||
             x[0] % ds.bw || x[1] % ds.bh || x[6] % ds.bw || x[7] % ds.bh)
@@ -273,17 +298,19 @@ struct DxModel {
         const bool vol = s.d > 1;
         if (level >= s.levels || (vol ? layer >= s.ld(level) : layer >= s.layers)) return g.fail("view beyond its surface", sid), false;
         const size_t rows = (s.lh(level) + s.bh - 1) / s.bh, bytes = size_t{s.pitch(level)} * rows;
-        const size_t at = s.offset(vol ? 0 : layer, level) + (vol ? bytes * layer : 0);
+        // Multisampled: the layer's samples one after another, as the software pipe's sample planes
+        const size_t at = s.offset(vol ? 0 : layer * s.samples, level) + (vol ? bytes * layer : 0);
         out.sid = sid, out.level = level, out.layer = layer;
-        out.off = place(vram, &s.img[at], bytes);
-        out.s.mem = {out.off, bytes}, out.s.width = s.lw(level), out.s.height = s.lh(level), out.s.pitch = s.pitch(level);
+        out.off = place(vram, &s.img[at], bytes * s.samples);
+        out.s.mem = {out.off, bytes * s.samples}, out.s.width = s.lw(level), out.s.height = s.lh(level), out.s.pitch = s.pitch(level);
+        out.s.samples = s.samples, out.s.sample_stride = bytes;
         out.s.fmt = pipe_fmt(fmt);
         return out.s.fmt != PipeFmt::kNone || (g.fail("view format", fmt), false);
     }
     void put_back(const std::vector<uint8_t>& vram, const Img& im) {
         Gb3d::Surface& s = g.surfaces[im.sid];
         const bool vol = s.d > 1;
-        const size_t at = s.offset(vol ? 0 : im.layer, im.level) + (vol ? im.s.mem.size * im.layer : 0);
+        const size_t at = s.offset(vol ? 0 : im.layer * s.samples, im.level) + (vol ? im.s.mem.size * im.layer : 0);
         memcpy(&s.img[at], &vram[im.off], im.s.mem.size);
     }
 
@@ -398,6 +425,8 @@ struct DxModel {
         if (!byte(r4, 0)) s.rs.flags |= abi::kPipeRsDepthClamp;
         s.scissor_en = byte(r4, 1) != 0;
         if (byte(r4, 3)) s.rs.flags |= abi::kPipeRsLineSmooth;
+        if (byte(r4, 2) == 1) s.rs.flags |= abi::kPipeRsMultisample; // D:89-93, as GL's MULTISAMPLE (UNVERIFIED)
+        if (byte(r4, 2) > 1) return g.fail("multisample rasterization", r4), false;
         // Line width and stipple of the VMware rasterizer state, as far as the devcaps offer them (V:159-160)
         float max_w;
         memcpy(&s.rs.line_width, &(*rs)[5], 4), memcpy(&max_w, &g.devcaps[89], 4);
@@ -548,11 +577,15 @@ struct DxModel {
             s.ib.restart_index = st.ib_fmt == 89 ? 0xffffu : 0xffffffffu;
             if ((uint64_t{dr.first} + dr.count) * s.ib.index_bytes > s.ib.mem.size) return g.fail("indices beyond the buffer", dr.count), false;
         }
+        const uint32_t ns = P::target_samples(s); // D3D11: the targets of a draw have one sample count
+        for (uint32_t i = 0; i < s.ncolor; ++i)
+            if (s.color[i].valid() && s.color[i].samples != ns) return g.fail("targets of different sample counts", i), false;
+        if (s.zs.valid() && s.zs.samples != ns) return g.fail("depth target of another sample count", s.zs.samples), false;
         if (!gpu::sw::sw_pipe_draw(vram.data(), vram.size(), s, dr)) return g.fail("draw refused by the pipe", id), false;
         for (const Img& im : outs) put_back(vram, im);
         for (uint32_t k = 0; k < s.so.nbuf; ++k)
             if (s.so.buf[k].stride) memcpy(&g.surfaces[st.sot[k].sid].img[st.sot[k].off], &vram[s.so.buf[k].mem.vram], st.sot[k].size);
-        so_draws += st.so != kInvalid;
+        so_draws += st.so != kInvalid, ms_draws += P::target_samples(s) > 1;
         ++draws;
         return true;
     }
@@ -601,22 +634,23 @@ struct DxModel {
             const uint32_t es = P::fmt_info(tx.fmt).bytes, o = place(vram, &sf.img[uint64_t{d[3]} * es], uint64_t{d[4]} * es);
             tx.mem = {o, uint64_t{d[4]} * es};
         } else {
-            const bool cube = dim == 5, vol = dim == 4;
+            const bool cube = dim == 5, vol = dim == 4, ms = sf.samples > 1;
             tx.target = dim == 2 ? (sf.layers > 1 ? T::k1DArray : T::k1D) : vol ? T::k3D
-                      : cube ? (sf.layers > 6 ? T::kCubeArray : T::kCube) : sf.layers > 1 ? T::k2DArray : T::k2D;
-            tx.depth = vol ? sf.d : sf.layers;
+                      : cube ? (sf.layers > 6 ? T::kCubeArray : T::kCube) : ms ? (sf.layers > 1 ? T::k2DMSArray : T::k2DMS)
+                      : sf.layers > 1 ? T::k2DArray : T::k2D;
+            tx.depth = vol ? sf.d : sf.layers, tx.samples = sf.samples;
             tx.base_level = d[3], tx.max_level = d[3] + d[5] - 1, tx.first_layer = vol ? 0 : d[4], tx.layers = vol ? 0 : d[6];
-            const uint64_t total = P::linear_size(tx.fmt, tx.target, tx.width, tx.height, tx.depth, tx.levels);
+            const uint64_t total = P::linear_size(tx.fmt, tx.target, tx.width, tx.height, tx.depth, tx.levels, tx.samples);
             const uint32_t o = place(vram, nullptr, total);
             for (uint32_t l = 0; l < sf.levels; ++l)
                 for (uint32_t z = 0; z < (vol ? 1u : sf.layers); ++z) {
-                    const uint64_t at = P::linear_offset(tx, l, z);
-                    memcpy(&vram[o + at], &sf.img[sf.offset(z, l)], sf.image(l));
+                    const uint64_t at = P::linear_offset(tx, l, z); // a layer's sample planes in both
+                    memcpy(&vram[o + at], &sf.img[sf.offset(z * sf.samples, l)], size_t{sf.image(l)} * sf.samples);
                 }
             tx.mem = {o, total};
         }
         (void)target;
-        if (dim == 1) return true;
+        if (dim == 1 || sf.samples > 1) return true; // no sampler: fetches only
         const uint32_t sv = st.samp[t][unit];
         if (sv == kInvalid || !obj[7].count(sv)) return g.fail("sampler", unit), false;
         const auto& sp = obj[7][sv];

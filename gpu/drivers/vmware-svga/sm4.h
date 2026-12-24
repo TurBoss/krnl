@@ -45,6 +45,7 @@ struct Sm4Key {
     bool poly_stipple = false, line_stipple = false; // FS: fragments outside the pattern are discarded
     bool prim_words = false; // FS: kPrimitiveId from the triangle words (GL's of translated quads and polygons)
     uint8_t aa = 0;          // FS: 1 antialiased line, 2 point: alpha times the coverage, discarded without
+    bool per_sample = false; // FS: varyings at each sample's position, which runs the FS per sample (SM4.1)
     bool same(const Sm4Key& o) const;
     bool copy(const Sm4Key& o);
 };

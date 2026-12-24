@@ -32,9 +32,10 @@ constexpr uint32_t kDevCap3d = 0, kDevCapMaxRenderTargets = 8, kDevCapMaxTexture
                    kDevCapMaxContextIds = 77, kDevCapMaxSurfaceIds = 78, kDevCapLineStipple = 88, kDevCapMaxLineWidth = 89,
                    kDevCapMaxAaLineWidth = 90, kDevCapDxContext = 95,
                    kDevCapDxFmtR8G8B8A8Unorm = 167, kDevCapDxFmtB8G8R8A8Unorm = 240, kDevCapSm41 = 244, kDevCapSm5 = 258,
+                   kDevCapMultisample2x = 245, kDevCapMultisample4x = 246, kDevCapMultisample8x = 259,
                    kDevCapMax = 262; // V:58-354
 constexpr uint32_t kDxFmtSupported = 1u << 0, kDxFmtSample = 1u << 1, kDxFmtColorTarget = 1u << 2,
-                   kDxFmtDepthTarget = 1u << 3; // V:356-359
+                   kDxFmtDepthTarget = 1u << 3, kDxFmtMultisample = 1u << 9; // V:356-365
 
 // C:43-304 command ids; every SVGA3D command from 1000 on is {id, size in bytes} and its body
 constexpr uint32_t kCmd3dBase = 1000;
@@ -58,6 +59,7 @@ enum Cmd3d : uint32_t {
     kCmdDxDefineSamplerState = 1199, kCmdDxDestroySamplerState = 1200, kCmdDxDefineShader = 1201,
     kCmdDxDestroyShader = 1202, kCmdDxBindShader = 1203, kCmdDxBufferCopy = 1209, kCmdDxSetSoTargets = 1173,
     kCmdDxDefineStreamOutput = 1204, kCmdDxDestroyStreamOutput = 1205, kCmdDxSetStreamOutput = 1206,
+    kCmdDefineGbSurfaceV3 = 1239, kCmdDxResolveCopy = 1240,
 };
 // T:1240-1247 shader types; T:1145-1157 primitives
 constexpr uint32_t kShaderVs = 1, kShaderPs = 2, kShaderGs = 3;
@@ -89,6 +91,8 @@ constexpr uint32_t kSurfCubemap = 1u << 0, kSurfHintTexture = 1u << 5, kSurfHint
                    kSurfBindVertexBuffer = 1u << 20, kSurfBindIndexBuffer = 1u << 21, kSurfBindConstantBuffer = 1u << 22,
                    kSurfBindShaderResource = 1u << 23, kSurfBindRenderTarget = 1u << 24, kSurfBindDepthStencil = 1u << 25,
                    kSurfBindStreamOutput = 1u << 26;
+constexpr uint32_t kSurfMultisampleHi = 1u << 0; // T:374 MULTISAMPLE, bit 32
+constexpr uint32_t kMsPatternStandard = 1, kMsQualityFull = 1; // T:1532-1544
 // T:42-50 resource dimensions
 constexpr uint32_t kResBuffer = 1, kResTexture1d = 2, kResTexture2d = 3, kResTexture3d = 4, kResTextureCube = 5;
 

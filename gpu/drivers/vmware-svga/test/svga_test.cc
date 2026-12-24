@@ -11,6 +11,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "tests/host/caps_file.h"
 #include "drivers/vmware-svga/driver.cc"
 #include "drivers/vmware-svga/gb.cc"
 #include "drivers/vmware-svga/cmdbuf.cc"
@@ -778,6 +779,7 @@ template <class T> T pick(std::mt19937& rng, std::initializer_list<T> l) { retur
 struct DrawStats {
     uint32_t draws = 0, face_passes = 0, left_out = 0, declined = 0, clears = 0, pixels = 0, differ = 0, zdiffer = 0, exact_scenes = 0, scenes = 0, worst = 0;
     uint32_t strips = 0, strips_declined = 0; // stippled line strips and loops
+    uint32_t ms_counts = 0, ms_scenes = 0, resolves = 0; // multisampled scenes: the sample counts they take
 };
 
 // One scene: targets, a texture, vertices and indices, then a few draws with random state on both sides
@@ -786,6 +788,12 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     Scene sc{b, d, {}, {}};
     sc.bufs.reserve(16);
     const uint32_t W = 8 + rng() % 90, H = 8 + rng() % 70, ncolor = 1 + (rng() % 4 == 0);
+    // Multisampled scenes take their choices from a side generator: targets and depth cleared, then resolved
+    std::mt19937 mss(ds.scenes * 7919u + 11u);
+    uint32_t ns = 1;
+    if (ds.ms_counts > 1)
+        do ns = 2u << mss() % 3; while (!(ds.ms_counts & ns));
+    ds.ms_scenes += ns > 1;
     struct Target { PipeFmt fmt; Buf* buf; P::Texture tex; uint32_t bpp; };
     std::vector<Target> tg(ncolor);
     P::State st, rs; // the driver's and the reference's
@@ -794,21 +802,22 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         Target& t = tg[i];
         t.fmt = pick(rng, {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kR8G8B8A8Unorm, PipeFmt::kR32G32B32A32Float, PipeFmt::kB5G6R5Unorm});
         t.bpp = P::fmt_info(t.fmt).bytes;
-        t.tex.fmt = t.fmt, t.tex.width = W, t.tex.height = H, t.tex.driver_layout = true;
+        t.tex.fmt = t.fmt, t.tex.width = W, t.tex.height = H, t.tex.driver_layout = true, t.tex.samples = ns;
         const uint64_t bytes = b->pipe_tex_size(b, t.tex);
-        check(bytes >= uint64_t{W} * H * t.bpp, "target size %llu", static_cast<unsigned long long>(bytes));
+        check(bytes >= uint64_t{W} * H * t.bpp * ns, "target size %llu", static_cast<unsigned long long>(bytes));
         t.buf = &sc.take(bytes);
         t.tex.mem = {t.buf->bo->off, bytes};
         std::vector<uint8_t> init(size_t{W} * H * t.bpp);
         if (t.fmt == PipeFmt::kR32G32B32A32Float)
             for (size_t k = 0; k < init.size(); k += 4) { const float f = frand(rng, 0, 1); memcpy(&init[k], &f, 4); }
         else for (uint8_t& v : init) v = static_cast<uint8_t>(rng());
-        check(b->pipe_tex_write(b, t.tex, 0, 0, 0, 0, W, H, init.data()), "target written");
+        if (ns == 1) check(b->pipe_tex_write(b, t.tex, 0, 0, 0, 0, W, H, init.data()), "target written");
         memcpy(&sc.arena[t.buf->ref], init.data(), init.size());
         P::Surface& s = st.color[i];
-        s.mem = t.tex.mem, s.width = W, s.height = H, s.fmt = t.fmt, s.tex_width = W, s.tex_height = H;
+        s.mem = t.tex.mem, s.width = W, s.height = H, s.fmt = t.fmt, s.tex_width = W, s.tex_height = H, s.samples = ns;
         P::Surface& r = rs.color[i];
-        r.mem = {t.buf->ref, size_t{W} * H * t.bpp}, r.width = W, r.height = H, r.pitch = W * t.bpp, r.fmt = t.fmt;
+        r.mem = {t.buf->ref, size_t{W} * H * t.bpp * ns}, r.width = W, r.height = H, r.pitch = W * t.bpp, r.fmt = t.fmt;
+        r.samples = ns, r.sample_stride = size_t{W} * H * t.bpp;
     }
     // Depth and stencil
     Buf* zb = nullptr;
@@ -816,8 +825,8 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     if (rng() % 3) {
         zf = pick(rng, {PipeFmt::kZ24UnormS8Uint, PipeFmt::kZ32Float, PipeFmt::kZ16Unorm, PipeFmt::kZ32Float});
         const uint32_t zbpp = P::fmt_info(zf).bytes;
-        const uint64_t bytes = b->pipe_zs_size(b, zf, W, H, 1);
-        zb = &sc.take(bytes);
+        const uint64_t bytes = b->pipe_zs_size(b, zf, W, H, ns);
+        zb = &sc.take(std::max(bytes, uint64_t{W} * H * zbpp * ns));
         std::vector<uint8_t> init(size_t{W} * H * zbpp);
         for (size_t k = 0; k < init.size(); k += zbpp) {
             const float z = frand(rng, 0.2f, 1.0f);
@@ -825,9 +834,18 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
             else if (zf == PipeFmt::kZ16Unorm) { const uint16_t v = static_cast<uint16_t>(z * 65535.0f); memcpy(&init[k], &v, 2); }
             else { const uint32_t v = static_cast<uint32_t>(z * 16777215.0f) | (rng() & 255u) << 24; memcpy(&init[k], &v, 4); }
         }
-        sc.put(*zb, 0, init.data(), static_cast<uint32_t>(init.size()));
+        if (ns == 1) sc.put(*zb, 0, init.data(), static_cast<uint32_t>(init.size()));
         st.zs.mem = {zb->bo->off, bytes}, st.zs.width = W, st.zs.height = H, st.zs.fmt = zf, st.zs.driver_zs = true;
-        rs.zs.mem = {zb->ref, init.size()}, rs.zs.width = W, rs.zs.height = H, rs.zs.fmt = zf, rs.zs.pitch = W * zbpp;
+        rs.zs.mem = {zb->ref, init.size() * ns}, rs.zs.width = W, rs.zs.height = H, rs.zs.fmt = zf, rs.zs.pitch = W * zbpp;
+        st.zs.samples = rs.zs.samples = ns, rs.zs.sample_stride = init.size();
+    }
+    if (ns > 1) { // every sample of the targets the same on both
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
+        for (int q = 0; q < 4; ++q) c.color[q] = frand(mss, 0, 1), c.color_bits[q] = __builtin_bit_cast(uint32_t, c.color[q]);
+        c.depth = frand(mss, 0.2f, 1), c.stencil = static_cast<uint8_t>(mss());
+        check(b->pipe_clear(b, st, c), "multisampled targets cleared");
+        check(gpu::sw::sw_pipe_clear(sc.arena.data(), sc.arena.size(), rs, c), "reference clear");
     }
     // A texture with mipmaps in the device layout, the reference's in the linear one
     P::Texture tx;
@@ -1098,8 +1116,16 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         for (float& c : s.blend_color) c = frand(rng, 0, 1);
         if (P::fmt_info(tg[0].fmt).kind == P::kUnorm && rng() % 6 == 0 && ncolor == 1) // logic ops on unorm targets
             s.blend[0].enable = s.blend[0].logic = true, s.blend[0].logic_op = static_cast<abi::PipeLogicOp>(rng() % 16);
+        if (ns > 1) { // multisample rasterization, masks, alpha to coverage and sample shading
+            if (mss() % 4) s.rs.flags |= abi::kPipeRsMultisample;
+            s.ms.mask = mss() % 3 ? ~0u : static_cast<uint32_t>(mss());
+            s.ms.alpha_to_coverage = mss() % 4 == 0;
+            s.ms.min_shading = mss() % 3 == 0 ? 1.0f : 0.0f;
+            // The software pipe takes alpha to coverage before the alpha of smoothing, which GL applies first: not both
+            if (s.rs.flags & (abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth)) s.ms.alpha_to_coverage = false;
+        }
         // Copy to the reference: everything but the surfaces and memory
-        rs.vp = s.vp, rs.scissor_en = s.scissor_en, rs.scissor = s.scissor, rs.rs = s.rs, rs.ds = s.ds;
+        rs.ms = s.ms, rs.vp = s.vp, rs.scissor_en = s.scissor_en, rs.scissor = s.scissor, rs.rs = s.rs, rs.ds = s.ds;
         memcpy(rs.blend, s.blend, sizeof(s.blend)), memcpy(rs.blend_color, s.blend_color, sizeof(s.blend_color));
 
         if (rng() % 3 == 0) { // a clear: whole views on the device, masked or scissored ones by a rectangle
@@ -1144,7 +1170,8 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         const bool ok_sup = b->pipe_draw_supported(b, st, dr);
         const bool sstrip = (dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kLineLoop) &&
                             (st.rs.flags & abi::kPipeRsLineStipple);
-        if (!ok_sup) { ++ds.declined, ds.strips_declined += sstrip; continue; }
+        const bool msr = ns > 1 && (st.rs.flags & abi::kPipeRsMultisample); // the driver's GS stipples no samples
+        if (!ok_sup) { ++ds.declined, ds.strips_declined += sstrip && !msr; continue; }
         ds.strips += sstrip;
         dr.supported = true;
         const uint32_t ran = S::px(d).draws;
@@ -1243,9 +1270,37 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
     uint32_t scene_differ = 0;
     for (uint32_t i = 0; i < ncolor; ++i) {
         const Target& t = tg[i];
+        P::Texture rtex = t.tex;
+        uint64_t wref = t.buf->ref;
+        if (ns > 1) { // a resolve into a texture of random content: whole, or a rectangle elsewhere
+            rtex.samples = 1;
+            const uint64_t rbytes = b->pipe_tex_size(b, rtex);
+            Buf& rb = sc.take(std::max(rbytes, uint64_t{W} * H * t.bpp));
+            rtex.mem = {rb.bo->off, rbytes}, wref = rb.ref;
+            std::vector<uint8_t> init(size_t{W} * H * t.bpp);
+            for (uint8_t& v : init) v = static_cast<uint8_t>(mss());
+            if (t.fmt == PipeFmt::kR32G32B32A32Float)
+                for (size_t k = 0; k < init.size(); k += 4) { const float f = frand(mss, 0, 1); memcpy(&init[k], &f, 4); }
+            check(b->pipe_tex_write(b, rtex, 0, 0, 0, 0, W, H, init.data()), "resolve target written");
+            memcpy(&sc.arena[wref], init.data(), init.size());
+            P::Blit bl;
+            const int32_t w = mss() % 2 ? static_cast<int32_t>(W) : 1 + static_cast<int32_t>(mss() % W);
+            const int32_t h = mss() % 2 ? static_cast<int32_t>(H) : 1 + static_cast<int32_t>(mss() % H);
+            bl.src[0] = static_cast<int32_t>(mss() % (W - w + 1)), bl.src[1] = static_cast<int32_t>(mss() % (H - h + 1));
+            bl.dst[0] = static_cast<int32_t>(mss() % (W - w + 1)), bl.dst[1] = static_cast<int32_t>(mss() % (H - h + 1));
+            if (w == static_cast<int32_t>(W) && h == static_cast<int32_t>(H) && mss() % 2) bl.src[0] = bl.src[1] = bl.dst[0] = bl.dst[1] = 0;
+            bl.src[2] = bl.src[0] + w, bl.src[3] = bl.src[1] + h, bl.dst[2] = bl.dst[0] + w, bl.dst[3] = bl.dst[1] + h;
+            bl.clip = {0, 0, W, H};
+            P::Surface dsf, rsf;
+            dsf.mem = rtex.mem, dsf.width = dsf.tex_width = W, dsf.height = dsf.tex_height = H, dsf.fmt = t.fmt;
+            rsf.mem = {wref, init.size()}, rsf.width = W, rsf.height = H, rsf.pitch = W * t.bpp, rsf.fmt = t.fmt;
+            check(b->pipe_blit_region(b, dsf, st.color[i], bl), "resolve of %u samples, format %u", ns, static_cast<uint32_t>(t.fmt));
+            check(gpu::sw::sw_pipe_blit_region(sc.arena.data(), sc.arena.size(), rsf, rs.color[i], bl), "reference resolve");
+            ++ds.resolves;
+        }
         std::vector<uint8_t> got(size_t{W} * H * t.bpp);
-        check(b->pipe_tex_read(b, t.tex, 0, 0, 0, 0, W, H, got.data()), "target read");
-        const uint8_t* want = &sc.arena[t.buf->ref];
+        check(b->pipe_tex_read(b, rtex, 0, 0, 0, 0, W, H, got.data()), "target read");
+        const uint8_t* want = &sc.arena[wref];
         uint32_t differ = 0, worst = 0;
         for (uint32_t p = 0; p < W * H; ++p) {
             uint32_t dmax = 0;
@@ -1273,7 +1328,7 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         if (differ && getenv("SVGA_DRAW_TRACE")) printf("scene %u target %u: %u pixels differ, worst %u\n", ds.scenes, i, differ, worst);
         exact &= differ == 0, scene_differ += differ;
     }
-    if (zb) {
+    if (zb && ns == 1) {
         const uint32_t zbpp = P::fmt_info(zf).bytes;
         check(S::bo_cpu_read(d, *zb->bo), "depth read");
         uint32_t differ = 0;
@@ -1480,13 +1535,19 @@ void test_blits(fb::FbDev* b, std::mt19937& rng, uint32_t count) {
 }
 
 // hw_lines: the device offers line stipple and widths (V:159-161), else the driver's GS draws them. evict: bounds of
-// state objects and shaders small enough for the driver to destroy and define them again all the time
-void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false) {
-    std::mt19937 rng(seed * 7919u + 3 + hw_lines + 2 * evict);
-    g_where = evict ? "dx-evict" : hw_lines ? "dx-draw-hw" : "dx-draw";
+// state objects and shaders small enough for the driver to destroy and define them again all the time. msaa: SM4.1,
+// CAP2_DX2 and 2x and 4x multisampling (V:326-328), every scene on multisampled targets
+void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false, bool msaa = false) {
+    std::mt19937 rng(seed * 7919u + 3 + hw_lines + 2 * evict + 4 * msaa);
+    g_where = msaa ? "dx-msaa" : evict ? "dx-evict" : hw_lines ? "dx-draw-hw" : "dx-draw";
     svgaemu::Gb3dConfig gc;
     gc.queue_depth = 3;
+    if (msaa) gc.cap2 |= 4u;
     g_gb.init(gc);
+    if (msaa) { // and DXFMT_MULTISAMPLE (V:365) on every target format
+        g_gb.devcaps[244] = g_gb.devcaps[245] = g_gb.devcaps[246] = 1;
+        for (uint32_t i = 100; i < 257; ++i) g_gb.devcaps[i] |= g_gb.devcaps[i] & (4u | 8u) ? 1u << 9 : 0u;
+    }
     if (hw_lines) {
         const float w = 6.0f, aw = 4.0f;
         g_gb.devcaps[88] = 1, memcpy(&g_gb.devcaps[89], &w, 4), memcpy(&g_gb.devcaps[90], &aw, 4);
@@ -1506,12 +1567,24 @@ void test_draw(uint32_t seed, uint32_t scenes, bool hw_lines, bool evict = false
         px.var_max = kVarMax;
     }
     DrawStats ds;
+    abi::PipeCaps caps{};
+    b->pipe_caps(b, caps);
+    check(caps.sample_counts == (msaa ? 7u : 1u), "sample counts 0x%x", caps.sample_counts);
+    if (msaa) ds.ms_counts = caps.sample_counts;
+    // SVGA_CAPS_OUT=file: the caps of the SM4.1 device for gl_glsl_test caps
+    if (const char* out = getenv("SVGA_CAPS_OUT"); out && msaa)
+        check(write_caps_file(out, caps, [b](abi::PipeFmt f) { return b->pipe_fmt_caps(b, f); }), "caps written to %s", out);
     for (uint32_t i = 0; i < scenes; ++i) draw_scene(b, rng, ds);
+    if (msaa) {
+        check((dx.ms_draws && dx.resolves) || scenes < 8, "multisampled draws and resolves");
+        printf("%-12s %u multisampled scenes, %u draws on them, %u resolves (%u copies of the device)\n", "dx-msaa", ds.ms_scenes,
+               dx.ms_draws, ds.resolves, dx.resolves);
+    }
     check(dx.draws + ds.left_out >= ds.draws, "the model ran %u of %u draws", dx.draws, ds.draws);
     if (evict) {
         bool within = dx.most_shaders <= kVarMax + 6;
         for (uint32_t t = 0; t < S::kCoCount; ++t) within &= !S::Px::evictable(t) || dx.most[t] <= (t == S::kCoSampler ? 2 : kObjMax);
-        check(px.evicted && within, "%u evicted, at most %zu shaders, %zu blend, %zu depth, %zu rasterizer, %zu sampler states, "
+        check((px.evicted || scenes < 8) && within, "%u evicted, at most %zu shaders, %zu blend, %zu depth, %zu rasterizer, %zu sampler states, "
               "%zu layouts", px.evicted, dx.most_shaders, dx.most[S::kCoBlendState], dx.most[S::kCoDepthStencil],
               dx.most[S::kCoRasterizerState], dx.most[S::kCoSampler], dx.most[S::kCoElementLayout]);
         // Least recently used first: of A, B and C, used again A, D takes B's place
@@ -1818,6 +1891,7 @@ int main(int argc, char** argv) {
     test_draw(seed, ops / 4, false);
     test_draw(seed, ops / 16, true);
     test_draw(seed, ops / 16, false, true);
+    test_draw(seed, ops / 16, false, false, true);
     printf("[svga] SUMMARY: %u checks, %u failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

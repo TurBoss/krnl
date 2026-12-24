@@ -88,6 +88,7 @@ struct Px {
     uint32_t ring_at = 0;
     uint64_t half_seq[2] = {};
     bool sm41 = false, hw_stipple = false; // SVGA3D_DEVCAP_LINE_STIPPLE
+    uint32_t ms_counts = 1;                // sample counts of multisampled surfaces, bit n for n
     float hw_line_width = 1.0f, hw_aa_line_width = 1.0f; // SVGA3D_DEVCAP_MAX_LINE_WIDTH, _MAX_AA_LINE_WIDTH
     gpu::Vec<Expand*> expands;
     uint32_t words_view = kInvalidId; // the ring's uints, the triangle words of the driver's GS (expand.h)
@@ -103,6 +104,7 @@ struct Px {
     P::Shader *clear_vs = nullptr, *clear_fs = nullptr; // the rectangle of masked and scissored clears
     // Scaled blits: nearest by result type and linear, of 2D and 2D array sources
     P::Shader *blit_vs = nullptr, *blit_fs[4][3] = {}; // by kind, then 2D, 2D array and 3D
+    P::Shader* resolve_fs[3][4] = {};                   // by kind (float, uint, sint), then 2, 4, 8 or 16 samples
     Px() {
         for (auto& t : cb_sid) for (uint32_t& v : t) v = kInvalidId;
         for (uint32_t& v : vb_sid) v = kInvalidId;
@@ -157,7 +159,12 @@ ResDesc tex_desc(SvgaDev& d, const P::Texture& t) {
     default: break;
     }
     if (st == T::k1D || st == T::k1DArray) r.h = 1;
-    if (t.samples > 1) r.fmt = 0; // multisampled surfaces: not yet
+    // Multisampled: one level of a 2D (array) surface at a sample count of the devcaps, a format with DXFMT_MULTISAMPLE
+    if (t.samples > 1) {
+        const bool ok = d.gb.px && (px(d).ms_counts & t.samples) && (dxfmt(d, r.fmt) & kDxFmtMultisample) && r.levels == 1 &&
+                        (st == T::k2D || st == T::k2DArray || st == T::k2DMS || st == T::k2DMSArray);
+        r.samples = t.samples, r.fmt = ok ? r.fmt : 0;
+    }
     return r;
 }
 
@@ -451,7 +458,7 @@ Res* target_res(SvgaDev& d, const P::Surface& s, uint32_t& level, uint32_t& laye
     if (s.pitch && !s.driver_zs) return nullptr; // linear, the frame buffer in BAR 1 among them
     P::Texture t;
     t.mem = s.mem, t.fmt = s.fmt, t.target = s.target, t.width = s.tex_width, t.height = s.tex_height;
-    t.depth = s.depth, t.levels = s.levels, t.driver_layout = !s.driver_zs, t.driver_zs = s.driver_zs;
+    t.depth = s.depth, t.levels = s.levels, t.driver_layout = !s.driver_zs, t.driver_zs = s.driver_zs, t.samples = s.samples;
     if (s.driver_zs) t.width = s.width, t.height = s.height, t.target = abi::PipeTexTarget::k2D, t.depth = 1, t.levels = 1;
     level = s.level, layer = s.layer;
     return tex_res(d, t);
@@ -1007,7 +1014,7 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     for (uint32_t i = 0; i < st.ncolor && i < 8 && !counting; ++i) {
         rt[i] = kInvalidId;
         if (!st.color[i].valid()) continue;
-        if (st.color[i].layers > 1 || st.color[i].samples > 1) return false;
+        if (st.color[i].layers > 1) return false;
         Res* r = target_res(d, st.color[i], level, layer);
         if (!r || !b.add(r) || b.nw >= 9) return false;
         b.wrote[b.nw++] = r;
@@ -1035,6 +1042,8 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     fkey.all_front = pl;
     const bool gl = xk == kExpandLines || xk == kExpandTriLines, gp = xk == kExpandPoints || xk == kExpandTriPoints;
     const bool stipple = gl && (r.flags & abi::kPipeRsLineStipple);
+    const uint32_t ns = P::target_samples(st);
+    fkey.per_sample = ns > 1 && st.ms.per_sample(ns);
     if (gl && (r.flags & abi::kPipeRsLineSmooth)) fkey.aa = stipple ? 5 : 1;
     else if (gp && (r.flags & abi::kPipeRsPointSmooth)) fkey.aa = 2;
     fkey.line_stipple = stipple && !fkey.aa;
@@ -1206,7 +1215,7 @@ bool tri_gs_fits(const P::State& st) {
     return n * 12 <= 1024;
 }
 
-bool supported(const Px&, const P::State& st, const P::Draw& dr) {
+bool supported(const Px& p, const P::State& st, const P::Draw& dr) {
     const P::Raster& r = st.rs;
     if (!st.vs || !st.fs || st.gs || st.tcs || st.ff || st.views > 1 || st.so.nbuf || st.gfx_stores) return false;
     if (!topology(dr.prim).topo) return false;
@@ -1217,6 +1226,21 @@ bool supported(const Px&, const P::State& st, const P::Draw& dr) {
     if (tri && (tri_lines || r.poly_front == M::kPoint || r.poly_back == M::kPoint) && !tri_gs_fits(st)) return false;
     const P::DepthStencil& z = st.ds;
     if (z.bounds) return false;
+    // Multisampling: targets of one sample count (D3D's), none without targets (forcedSampleCount is SM5), no alpha to
+    // one (D3D has none, and the coverage needs the alpha first)
+    const uint32_t n = P::target_samples(st);
+    for (uint32_t i = 0; i < st.ncolor; ++i)
+        if (st.color[i].valid() && st.color[i].samples != n) return false;
+    if ((st.zs.valid() && st.zs.samples != n) || st.ms.alpha_to_one) return false;
+    if (n > 1 && !st.zs.valid() && !st.ncolor) return false;
+    // Multisample rasterization of round points (GL 4.6 section 14.4.3: circles over the samples), of smooth lines
+    // (section 14.5.4: as other lines, which the software pipe does not follow) and of lines the driver's GS stipples
+    // (by pixels, not samples): declined
+    const bool msr = n > 1 && (r.flags & abi::kPipeRsMultisample);
+    const bool points = dr.prim == abi::PipePrim::kPoints || (tri && (r.poly_front == M::kPoint || r.poly_back == M::kPoint));
+    const bool lines = line_prim(dr.prim);
+    if (msr && (((r.flags & abi::kPipeRsPointSmooth) && points) || ((r.flags & abi::kPipeRsLineSmooth) && (lines || tri_lines)) || ((r.flags & abi::kPipeRsLineStipple) && (tri_lines || (lines && !hw_lines(p, r))))))
+        return false;
     if (dr.indexed && st.ib.index_bytes != 1 && st.ib.index_bytes != 2 && st.ib.index_bytes != 4) return false;
     return true;
 }
@@ -1639,7 +1663,7 @@ P::Shader* blit_vs(FbDev* self) {
 bool blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surface& src, const P::Rect& sr, abi::PipeFilter filter,
           bool mirror_x, bool mirror_y) {
     SvgaDev& d = dev(self);
-    if (!d.gb.px) return false;
+    if (!d.gb.px || src.samples > 1 || dst.samples > 1) return false; // resolves: blit_region
     if (!dr.w || !dr.h || !sr.w || !sr.h) return true;
     uint32_t dl, dlay, sl, slay;
     Res* rd = target_res(d, dst, dl, dlay);
@@ -1705,6 +1729,85 @@ bool blit(FbDev* self, const P::Surface& dst, const P::Rect& dr, const P::Surfac
     return ok;
 }
 
+// Resolve: the average of n samples of a 2D (array) layer, sample 0 of integers (GL 4.6 section 18.3.2). FS constants
+// row 0: the source pixel minus the target pixel
+P::Shader* resolve_fs(FbDev* self, uint32_t kind, uint32_t n) {
+    Px& p = px(dev(self));
+    P::Shader*& sh = p.resolve_fs[kind][__builtin_ctz(n) - 1];
+    if (sh) return sh;
+    S::Module fs;
+    fs.stage = S::Stage::kFragment;
+    const uint32_t o = fs.output(S::Sem::kColor, 0);
+    fs.sampler(0, S::TexTarget::k2DMSArray, kind == 1 ? S::TexRet::kUint : kind == 2 ? S::TexRet::kInt : S::TexRet::kFloat);
+    const uint32_t fc = fs.input(S::Sem::kFragCoord, 0, S::Interp::kNoPerspective, 3);
+    fs.cbuf(0, 1);
+    const uint32_t t = fs.temp(), v = fs.temp(), acc = fs.temp();
+    fs.emit(S::Op::kMov, S::rdst(t), S::msrc(fs.imm_u(0, 0, 0, 0)));
+    fs.emit(S::Op::kF2U, S::rdst(t, 3), S::isrc(fc));
+    fs.emit(S::Op::kIAdd, S::rdst(t, 3), S::rsrc(t), S::csrc(0, 0));
+    const uint32_t ns = kind ? 1 : n;
+    for (uint32_t i = 0; i < ns; ++i) {
+        S::Inst& f = fs.emit(S::Op::kTxf, S::rdst(i ? v : acc), S::rsrc(t), S::msrc(fs.imm_u(i, i, i, i)));
+        f.unit = 0, f.target = S::TexTarget::k2DMSArray;
+        if (i) fs.emit(S::Op::kAdd, S::rdst(acc), S::rsrc(acc), S::rsrc(v));
+    }
+    const float k = 1.0f / static_cast<float>(ns);
+    if (kind) fs.emit(S::Op::kMov, S::odst(o), S::rsrc(acc));
+    else fs.emit(S::Op::kMul, S::odst(o), S::rsrc(acc), S::msrc(fs.imm_f(k, k, k, k)));
+    if (fs.failed()) return nullptr;
+    return sh = shader_create(self, fs);
+}
+
+// Resolves of multisampled colour: rectangles of one size, unmirrored (GL 4.6 section 18.3.2). Whole surfaces of one
+// non-integer format with DX_RESOLVE_COPY (D:677-683), others by a draw of the average
+bool blit_region(FbDev* self, const P::Surface& dst, const P::Surface& src, const P::Blit& b) {
+    SvgaDev& d = dev(self);
+    if (!d.gb.px || src.samples <= 1 || dst.samples > 1 || b.mask != abi::kPipeBlitColor) return false;
+    const int32_t w = b.dst[2] - b.dst[0], h = b.dst[3] - b.dst[1];
+    if (w != b.src[2] - b.src[0] || h != b.src[3] - b.src[1] || w <= 0 || h <= 0) return false;
+    const P::FmtInfo& si = P::fmt_info(src.fmt);
+    if (si.kind == P::kDepth || P::fmt_info(dst.fmt).kind == P::kDepth || P::fmt_is_integer(src.fmt) != P::fmt_is_integer(dst.fmt))
+        return false;
+    uint32_t dl, dlay, sl, slay;
+    Res* rd = target_res(d, dst, dl, dlay);
+    Res* rs = rd ? target_res(d, src, sl, slay) : nullptr;
+    if (!rd || !rs) return false;
+    const bool whole = !b.dst[0] && !b.dst[1] && !b.src[0] && !b.src[1] && static_cast<uint32_t>(w) == dst.width &&
+                       static_cast<uint32_t>(h) == dst.height && dst.width == src.width && dst.height == src.height &&
+                       !b.clip.x && !b.clip.y && b.clip.w >= dst.width && b.clip.h >= dst.height;
+    if (whole && rd->desc.fmt == rs->desc.fmt && !P::fmt_is_integer(src.fmt)) {
+        if (!res_use(d, *rs) || !res_use(d, *rd) ||
+            !put3d(d, true, kCmdDxResolveCopy, rd->sid, dlay * rd->desc.levels + dl, rs->sid, slay, rd->desc.fmt))
+            return false;
+        res_wrote(*rd);
+        return true;
+    }
+    using T = abi::PipeTexTarget;
+    const uint32_t kind = si.kind == P::kUint ? 1 : si.kind == P::kSint ? 2 : 0;
+    P::Shader* vs = blit_vs(self);
+    P::Shader* fs = vs ? resolve_fs(self, kind, src.samples) : nullptr;
+    P::State* bs = fs ? usr::make<P::State>() : nullptr;
+    if (!bs) return false;
+    bs->ncolor = 1, bs->color[0] = dst, bs->vs = vs, bs->fs = fs;
+    bs->vp = {static_cast<float>(b.dst[0]), static_cast<float>(b.dst[1]), static_cast<float>(w), static_cast<float>(h), 0, 1};
+    bs->scissor_en = true, bs->scissor = b.clip;
+    bs->rs.flags = abi::kPipeRsClipHalfZ | abi::kPipeRsFrontCcw;
+    P::TexBinding& tb = bs->tex[P::kStageFs][0];
+    tb.tex.mem = src.mem, tb.tex.fmt = src.fmt, tb.tex.target = T::k2DMSArray, tb.tex.width = src.tex_width;
+    tb.tex.height = src.tex_height, tb.tex.depth = src.depth, tb.tex.levels = 1, tb.tex.driver_layout = true;
+    tb.tex.samples = src.samples, tb.tex.first_layer = slay, tb.tex.layers = 1;
+    tb.tex.storage_target = src.target == T::k2DArray || src.target == T::k2DMSArray ? T::k2DArray : T::k2D;
+    const float c[4] = {};
+    bs->cb[0][0].cpu = reinterpret_cast<const uint8_t*>(c), bs->cb[0][0].bytes = 16;
+    const uint32_t f[4] = {static_cast<uint32_t>(b.src[0] - b.dst[0]), static_cast<uint32_t>(b.src[1] - b.dst[1]), 0u, 0u};
+    bs->cb[P::kStageFs][0].cpu = reinterpret_cast<const uint8_t*>(f), bs->cb[P::kStageFs][0].bytes = sizeof(f);
+    P::Draw dw;
+    dw.prim = abi::PipePrim::kTriangleStrip, dw.count = 4;
+    const bool ok = draw(self, *bs, dw);
+    usr::destroy(bs);
+    return ok;
+}
+
 // Writes and copies in order with the device's work: the pages once it is done with them
 bool write(FbDev* self, uint64_t dst, const void* data, uint32_t bytes) {
     SvgaDev& d = dev(self);
@@ -1742,9 +1845,9 @@ uint64_t tex_size(FbDev* self, const P::Texture& t) {
 
 uint64_t tex_align(FbDev*, const P::Texture&) { return 64u << 10; }
 
-uint64_t zs_size(FbDev* self, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t) {
+uint64_t zs_size(FbDev* self, PipeFmt fmt, uint32_t w, uint32_t h, uint32_t samples) {
     P::Texture t;
-    t.fmt = fmt, t.width = w, t.height = h;
+    t.fmt = fmt, t.width = w, t.height = h, t.samples = samples ? samples : 1;
     return tex_size(self, t);
 }
 
@@ -1811,6 +1914,7 @@ uint32_t fmt_caps(FbDev* self, PipeFmt f) {
     if (!(dx & kDxFmtSupported)) return 0;
     if (dx & kDxFmtSample) c |= abi::kFmtCapTexture | abi::kFmtCapFilter;
     if (dx & (kDxFmtColorTarget | kDxFmtDepthTarget)) c |= abi::kFmtCapRender | (dx & kDxFmtColorTarget ? abi::kFmtCapBlend : 0u);
+    if ((c & abi::kFmtCapRender) && (dx & kDxFmtMultisample) && d.gb.px && px(d).ms_counts > 1) c |= abi::kFmtCapMultisample;
     if (vertex_fmt(f) && P::fmt_is_vertex(f)) c |= abi::kFmtCapVertex;
     if (P::fmt_is_texel(f) && (dx & kDxFmtSample)) c |= abi::kFmtCapTexBuffer;
     return c;
@@ -1834,7 +1938,7 @@ void caps(FbDev* self, abi::PipeCaps& c) {
     c.max_fs_units = c.max_vs_units = kSm4Units, c.max_tex_bindings = kSm4Units;
     c.max_targets = 8, c.max_attribs = 16, c.max_varyings = sm41 ? 32u : 16u, c.max_cbuf_vec4s = 4096;
     c.max_point_size = c.max_line_width = fb32(4096.0f); // the driver's GS, as the software pipe
-    c.sample_counts = 1, c.max_aniso = 16;
+    c.sample_counts = d.gb.px ? px(d).ms_counts : 1u, c.max_aniso = 16;
 }
 
 } // namespace
@@ -1847,6 +1951,11 @@ void pipe_hooks(FbDev& b) {
     d.gb.px = p;
     const gpu::Vec<uint32_t>& dc = d.gb.devcaps;
     p->sm41 = dc.size() > kDevCapSm41 && dc[kDevCapSm41];
+    // Multisampled surfaces need DEFINE_GB_SURFACE_V3 (CAP2_DX2) and SM4.1; 8x SM5 as well, as in Mesa's svga_screen.c:909-920
+    if (p->sm41 && (d.gb.cap2 & kCap2Dx2) && dc.size() > kDevCapMultisample8x) {
+        p->ms_counts |= (dc[kDevCapMultisample2x] ? 2u : 0u) | (dc[kDevCapMultisample4x] ? 4u : 0u);
+        if ((d.gb.cap2 & kCap2Dx3) && dc[kDevCapSm5] && dc[kDevCapMultisample8x]) p->ms_counts |= 8u;
+    }
     p->hw_stipple = dc.size() > kDevCapLineStipple && dc[kDevCapLineStipple];
     if (dc.size() > kDevCapMaxAaLineWidth) {
         const float w = __builtin_bit_cast(float, dc[kDevCapMaxLineWidth]), aw = __builtin_bit_cast(float, dc[kDevCapMaxAaLineWidth]);
@@ -1861,7 +1970,7 @@ void pipe_hooks(FbDev& b) {
     b.pipe_caps = caps, b.pipe_fmt_caps = fmt_caps;
     b.pipe_shader_create = shader_create, b.pipe_shader_destroy = shader_destroy;
     b.pipe_draw = draw, b.pipe_draw_supported = draw_supported, b.pipe_clear = clear;
-    b.pipe_write = write, b.pipe_copy = copy, b.pipe_blit = blit;
+    b.pipe_write = write, b.pipe_copy = copy, b.pipe_blit = blit, b.pipe_blit_region = blit_region;
     b.pipe_tex_size = tex_size, b.pipe_tex_align = tex_align, b.pipe_zs_size = zs_size, b.pipe_zs_align = zs_align;
     b.pipe_tex_write = tex_write, b.pipe_tex_read = tex_read;
     b.hw_sync_read = sync_read;
@@ -1902,8 +2011,8 @@ void pipe_drop_sid(SvgaDev& d, uint32_t sid) {
 void pipe_fini(SvgaDev& d) {
     Px* p = d.gb.px;
     if (!p) return;
-    P::Shader* own[15] = {p->clear_vs, p->clear_fs, p->blit_vs};
-    for (uint32_t k = 0; k < 12; ++k) own[3 + k] = p->blit_fs[k / 3][k % 3];
+    P::Shader* own[27] = {p->clear_vs, p->clear_fs, p->blit_vs};
+    for (uint32_t k = 0; k < 12; ++k) own[3 + k] = p->blit_fs[k / 3][k % 3], own[15 + k] = p->resolve_fs[k / 4][k % 4];
     for (P::Shader* sh : own)
         if (sh) {
             Shader* x = reinterpret_cast<Shader*>(sh);

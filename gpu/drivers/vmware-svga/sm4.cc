@@ -374,10 +374,10 @@ struct Emitter {
     bool run(gpu::Vec<Sm4Var>* outputs);
 };
 
-uint32_t varying_interp(const S::Io& io, bool flat_color) {
+uint32_t varying_interp(const S::Io& io, bool flat_color, bool per_sample) {
     if (io.interp == S::Interp::kFlat || (flat_color && io.sem == Sem::kColor)) return kInterpConstant;
     const bool np = io.interp == S::Interp::kNoPerspective;
-    if (io.sample) return np ? kInterpNoPerspSample : kInterpSample;
+    if (io.sample || per_sample) return np ? kInterpNoPerspSample : kInterpSample;
     if (io.centroid) return np ? kInterpNoPerspCentroid : kInterpCentroid;
     return np ? kInterpNoPersp : kInterpLinear;
 }
@@ -509,7 +509,7 @@ bool Emitter::declare() {
                 uint32_t r = io.sem == Sem::kPointCoord ? linked(kSm4SpriteVar.sem, kSm4SpriteVar.index) : linked(io.sem, io.index);
                 if (r == ~0u) r = extra++; // not written by the VS: undefined, as in GL
                 in_reg[i] = r;
-                const uint32_t interp = io.sem == Sem::kPointCoord ? kInterpNoPersp : varying_interp(io, key.flat_color);
+                const uint32_t interp = io.sem == Sem::kPointCoord ? kInterpNoPersp : varying_interp(io, key.flat_color, key.per_sample);
                 dcl_io(kDclInputPs, kOpdInput, r, io.mask, interp << 11, 0);
                 const uint32_t back = io.sem == Sem::kColor && key.two_side && !key.all_front ? linked(Sem::kBackColor, io.index) : ~0u;
                 if (back != ~0u) {
@@ -521,7 +521,8 @@ bool Emitter::declare() {
             case Sem::kFragCoord: {
                 const uint32_t r = linked(Sem::kPosition, 0);
                 in_reg[i] = pos_in = r != ~0u ? r : extra++;
-                dcl_io(kDclInputPsSiv, kOpdInput, in_reg[i], 0xf, kInterpNoPersp << 11, kNamePosition);
+                dcl_io(kDclInputPsSiv, kOpdInput, in_reg[i], 0xf, (key.per_sample ? kInterpNoPerspSample : kInterpNoPersp) << 11,
+                       kNamePosition);
                 in_tmp[i] = scratch();
                 break;
             }
@@ -540,6 +541,11 @@ bool Emitter::declare() {
             default: return fail("fragment input");
             }
         }
+        // Sample shading: SV_SampleIndex runs the FS per sample also without varyings
+        bool sid = false;
+        for (const S::Io& io : m.inputs) sid |= io.sem == Sem::kSampleId;
+        if (key.per_sample && !key.sm41) return fail("sample shading needs SM4.1");
+        if (key.per_sample && !sid) dcl_io(kDclInputPsSgv, kOpdInput, extra++, 1, 0, kNameSampleIndex);
         bool need_face = false;
         for (uint32_t i = 0; i < m.inputs.size(); ++i) need_face |= in_tmp[i] != ~0u && m.inputs[i].sem == Sem::kColor;
         if (need_face && face_reg == ~0u) {
@@ -1202,7 +1208,7 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
 bool Sm4Key::same(const Sm4Key& o) const {
     if (link.size() != o.link.size() || two_side != o.two_side || flat_color != o.flat_color || sm41 != o.sm41 ||
         raw_pos != o.raw_pos || all_front != o.all_front || poly_stipple != o.poly_stipple || line_stipple != o.line_stipple ||
-        prim_words != o.prim_words || aa != o.aa)
+        prim_words != o.prim_words || aa != o.aa || per_sample != o.per_sample)
         return false;
     for (size_t i = 0; i < link.size(); ++i)
         if (link[i].sem != o.link[i].sem || link[i].index != o.link[i].index) return false;
@@ -1215,7 +1221,7 @@ bool Sm4Key::copy(const Sm4Key& o) {
     __builtin_memcpy(swz, o.swz, sizeof swz);
     two_side = o.two_side, flat_color = o.flat_color, sm41 = o.sm41;
     raw_pos = o.raw_pos, all_front = o.all_front, poly_stipple = o.poly_stipple, line_stipple = o.line_stipple;
-    prim_words = o.prim_words, aa = o.aa;
+    prim_words = o.prim_words, aa = o.aa, per_sample = o.per_sample;
     return true;
 }
 
