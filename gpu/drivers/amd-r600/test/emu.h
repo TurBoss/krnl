@@ -1023,7 +1023,8 @@ private:
             st.exp = [&](uint32_t type, uint32_t base, uint32_t lane, const uint32_t c[4], uint32_t mask) {
                 Out& o = out[lane];
                 if (type != 0) return fail("PS position or parameter export");
-                if (mask != 0xf) fail("PS export with a component mask");
+                // Z export: the DB reads red alone without stencil, coverage and mask exports (DB_SHADER_CONTROL)
+                if (base == 61 ? !(mask & 1) : mask != 0xf) fail("PS export with a component mask");
                 if (base < 8) {
                     if (base >= colors) fail("PS exports colour " + std::to_string(base) + " beyond SQ_PGM_EXPORTS_PS");
                     std::copy(c, c + 4, o.c[base]);
@@ -1381,6 +1382,9 @@ private:
         if (sc & (1u << 1 | 1u << 7 | 1u << 8)) fail("DB_SHADER_CONTROL stencil reference, coverage and mask exports are not modelled");
         if (dc & 4 && !(dc & 2)) fail("DB_DEPTH_CONTROL Z_WRITE_ENABLE without Z_ENABLE: the documents leave open whether Z is written");
         if (!format || !(dc & 3)) return; // DEPTH_INVALID: tests disabled (DB_DEPTH_CONTROL)
+        // Z_ORDER is a "preference": undocumented whether the DB falls back to late Z for shader depth or kills
+        if ((sc & 1 || sc >> 6 & 1) && sc >> 4 & 3)
+            fail("DB_SHADER_CONTROL Z_ORDER other than LATE_Z with Z_EXPORT_ENABLE or KILL_ENABLE (early Z of the documents)");
         if (R(kDbRenderControl) & 0xf) fail("DB_RENDER_CONTROL depth/stencil clear and copy are not modelled");
         const uint32_t at = R(kSxAlphaTestControl);
         if (at & 8 && !(at >> 8 & 1) && (sc >> 4 & 3) && dc & 5)

@@ -1127,6 +1127,53 @@ void case_depth_stencil() {
         }
         sc.draw(PipePrim::kTriangles, 3 * 4, 3 * 12);
         compare(sc, "depth and stencil", 12);
+        if (zf != PipeFmt::kZ32Float) { // the words of the depth buffer as the pipe defines them (Z24S8: Z in bits 23:0)
+            finish();
+            P::Texture zt;
+            fb::r600::zs_texture(z.card, zt);
+            const uint32_t bpe = zf == PipeFmt::kZ16Unorm ? 2 : 4, zmax = bpe == 2 ? 0xffffu : 0xffffffu;
+            std::vector<uint8_t> rows(size_t{sc.w} * sc.h * bpe);
+            check(dev()->pipe_tex_read(dev(), zt, 0, 0, 0, 0, sc.w, sc.h, rows.data()), "depth readback");
+            uint32_t bad = 0;
+            for (uint32_t i = 0; i < sc.w * sc.h; ++i) {
+                uint32_t c = 0, r = 0;
+                memcpy(&c, &rows[size_t{i} * bpe], bpe), memcpy(&r, &g_ref[z.ref.mem.vram + uint64_t{i} * bpe], bpe);
+                const int64_t dz = int64_t(c & zmax) - int64_t(r & zmax);
+                if ((c >> 24) != (r >> 24) || dz > int64_t(zmax >> 12) || dz < -int64_t(zmax >> 12)) ++bad;
+            }
+            check(bad <= 12, "depth words: %u differ", bad);
+        }
+    }
+    // Depth from the shader, with and without a conservative depth layout: an early Z test of the interpolated depth
+    // gives other pixels (GL_ARB_conservative_depth lets the driver ignore the layout)
+    const char* const fsz[] = {
+        "#version 130\nin vec4 v;\nvoid main() { gl_FragColor = v; gl_FragDepth = 1.0 - gl_FragCoord.z * 0.8; }\n",
+        "#version 130\n#extension GL_ARB_conservative_depth : require\nlayout(depth_greater) out float gl_FragDepth;\nin vec4 v;\n"
+        "void main() { gl_FragColor = v; gl_FragDepth = min(gl_FragCoord.z + 0.3 * v.x, 1.0); if (v.y > 0.8) discard; }\n",
+    };
+    for (uint32_t k = 0; k < 2; ++k) {
+        g_where = base + ", shader depth " + std::to_string(k);
+        Prog pz, pr;
+        if (!program(pz, kVsColor, fsz[k]) || !program(pr, kVsColor, kFsColor)) return;
+        Scene sc;
+        sc.prog = &pz;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        const Zs z = depth_target(PipeFmt::kZ24UnormS8Uint, sc.w, sc.h);
+        sc.zs = &z;
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        for (uint32_t t = 0; t < 3 * 16; ++t) {
+            pos.insert(pos.end(), {frand(-1.1f, 1.1f), frand(-1.1f, 1.1f), frand(-0.95f, 0.95f), 1});
+            col.push_back(rnd() | 0xff000000u);
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0, 0, 0, 1}, 0.95f, 0);
+        sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kLess;
+        sc.draw(PipePrim::kTriangles, 3 * 12);
+        sc.prog = &pr; // interpolated depth against the shader's
+        sc.draw(PipePrim::kTriangles, 3 * 4, 3 * 12);
+        compare(sc, "shader depth", 12);
     }
     g_where = base;
 }
@@ -1325,6 +1372,101 @@ void case_formats() {
     g_where = base;
 }
 
+// A level and layer of a tiled texture as a surface of the card and of the linear reference, in a view format
+struct LevelSurf {
+    P::Surface card, ref;
+};
+LevelSurf level_surf(const Tex& t, uint32_t level, uint32_t layer, PipeFmt view) {
+    LevelSurf s;
+    const uint32_t w = std::max(1u, t.card.width >> level), h = std::max(1u, t.card.height >> level);
+    s.card.fmt = s.ref.fmt = view, s.card.width = s.ref.width = w, s.card.height = s.ref.height = h;
+    s.card.mem = t.card.mem, s.card.level = level, s.card.layer = layer, s.card.target = t.card.target;
+    s.card.tex_width = t.card.width, s.card.tex_height = t.card.height, s.card.depth = t.card.depth, s.card.levels = t.card.levels;
+    s.ref.pitch = P::linear_pitch(t.ref, level);
+    const uint64_t at = P::linear_offset(t.ref, level, layer);
+    s.ref.mem = {t.ref.mem.vram + at, uint64_t{s.ref.pitch} * h};
+    return s;
+}
+
+// Every level and layer of the card's texture read back against the reference bytes
+void same_texels(const Tex& t, const char* what) {
+    finish();
+    const uint32_t bpe = P::fmt_info(t.card.fmt).bytes;
+    uint32_t bad = 0;
+    for (uint32_t l = 0; l < t.card.levels; ++l)
+        for (uint32_t z = 0; z < t.card.depth; ++z) {
+            const uint32_t w = std::max(1u, t.card.width >> l), h = std::max(1u, t.card.height >> l);
+            std::vector<uint8_t> rows(size_t{w} * h * bpe);
+            check(dev()->pipe_tex_read(dev(), t.card, l, z, 0, 0, w, h, rows.data()), "%s: pipe_tex_read level %u layer %u", what, l, z);
+            const uint64_t at = t.ref.mem.vram + P::linear_offset(t.ref, l, z);
+            for (uint32_t y = 0; y < h; ++y)
+                if (memcmp(&rows[size_t{y} * w * bpe], &g_ref[at + uint64_t{y} * P::linear_pitch(t.ref, l)], size_t{w} * bpe)) {
+                    if (!bad++) printf("  %s: level %u layer %u row %u differs\n", what, l, z, y);
+                }
+        }
+    check(!bad, "%s: %u rows differ", what, bad);
+}
+
+// GL_ARB_copy_image and GL_ARB_clear_texture as libGL does them: raw view formats of the texel size, levels and layers of
+// tiled array textures (gl_image.cc copy_texels, glsl_clear_rect)
+void case_images() {
+    const std::string base = g_where;
+    auto noise = [](uint32_t l, uint32_t z, uint32_t x, uint32_t y, uint8_t* o, uint32_t n) {
+        for (uint32_t i = 0; i < n; ++i) o[i] = static_cast<uint8_t>((x * 37 + y * 101 + z * 53 + l * 71 + i * 29) & 0xff);
+    };
+    Tex a = texture(PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::k2DArray, 24, 20, 3, 3,
+                    [&](uint32_t l, uint32_t z, uint32_t x, uint32_t y, uint8_t* o) { noise(l, z, x, y, o, 4); });
+    Tex b = texture(PipeFmt::kR32Float, abi::PipeTexTarget::k2DArray, 24, 20, 2, 3,
+                    [&](uint32_t l, uint32_t z, uint32_t x, uint32_t y, uint8_t* o) { noise(l, z, y, x, o, 4); });
+    Tex c = texture(PipeFmt::kR16G16B16A16Float, abi::PipeTexTarget::k2D, 16, 16, 1, 2,
+                    [&](uint32_t l, uint32_t z, uint32_t x, uint32_t y, uint8_t* o) { noise(l, z, x, y, o, 8); });
+    struct Copy {
+        Tex *dst, *src;
+        uint32_t dl, dz, sl, sz;
+        PipeFmt view;
+        P::Rect dr, sr;
+    } const copies[] = {
+        {&b, &a, 1, 1, 1, 2, PipeFmt::kR32Uint, {2, 1, 9, 7}, {3, 2, 9, 7}},
+        {&a, &b, 0, 0, 0, 1, PipeFmt::kR32Uint, {0, 0, 24, 20}, {0, 0, 24, 20}},
+        {&a, &a, 2, 1, 1, 0, PipeFmt::kR32Uint, {1, 0, 5, 5}, {6, 4, 5, 5}},
+        {&c, &c, 1, 0, 0, 0, PipeFmt::kR32G32Uint, {0, 0, 8, 8}, {4, 5, 8, 8}},
+    };
+    uint32_t i = 0;
+    for (const Copy& k : copies) {
+        g_where = base + ", image copy " + std::to_string(i++);
+        const LevelSurf d = level_surf(*k.dst, k.dl, k.dz, k.view), s = level_surf(*k.src, k.sl, k.sz, k.view);
+        check(dev()->pipe_blit(dev(), d.card, k.dr, s.card, k.sr, abi::PipeFilter::kNearest, false, false), "blit declined: %s",
+              dev()->pipe_reason ? dev()->pipe_reason : "-");
+        check(gpu::sw::sw_pipe_blit(g_ref.data(), g_ref.size(), d.ref, k.dr, s.ref, k.sr, abi::PipeFilter::kNearest), "software blit");
+        same_texels(*k.dst, "image copy");
+    }
+    struct Fill {
+        Tex* t;
+        uint32_t level, layer;
+        PipeFmt view;
+        uint32_t bits[4];
+    } const fills[] = {
+        {&a, 1, 2, PipeFmt::kR32Uint, {0x80c0a0ffu}}, {&b, 2, 0, PipeFmt::kR32Uint, {0x3f800000u}},
+        {&c, 0, 0, PipeFmt::kR32G32Uint, {0x12345678u, 0x9abcdef0u}}, {&a, 0, 1, PipeFmt::kR32Uint, {7}},
+    };
+    i = 0;
+    for (const Fill& f : fills) {
+        g_where = base + ", texture clear " + std::to_string(i++);
+        const LevelSurf l = level_surf(*f.t, f.level, f.layer, f.view);
+        P::State sa, sb;
+        sa.ncolor = sb.ncolor = 1, sa.color[0] = l.card, sb.color[0] = l.ref;
+        sa.scissor_en = sb.scissor_en = true;
+        sa.scissor = sb.scissor = {1, 1, l.card.width - 2, l.card.height - 1}; // a sub rectangle, as glClearTexSubImage
+        P::Clear cl;
+        cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks;
+        memcpy(cl.color_bits, f.bits, 16);
+        check(dev()->pipe_clear(dev(), sa, cl), "clear declined: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+        check(gpu::sw::sw_pipe_clear(g_ref.data(), g_ref.size(), sb, cl), "software clear");
+        same_texels(*f.t, "texture clear");
+    }
+    g_where = base;
+}
+
 // Integer and wide float targets: their clears and integer fragment outputs
 void case_targets() {
     g_where += ", integer targets";
@@ -1415,6 +1557,7 @@ int main(int argc, char** argv) {
             run(case_mrt);
             run(case_blend);
             run(case_formats);
+            run(case_images);
             run(case_depth_stencil);
             run(case_clipping);
             run(case_flow);
