@@ -146,6 +146,8 @@ enum class OpCode : uint8_t {
     kGroups      = 73, // supplementary groups, op_flags = GroupOp
     kUmask       = 74, // handle = permissions to leave out of the kCreateMode of new files, or 0xFFFFFFFF to query -> old mask.
                        // 022 at first; children inherit it
+    kLink        = 75, // another name for a file (addr/len = file, aux[0]/aux[1] = new name), paths as kRename; a link is not
+                       // followed -> 0, kErrNotImpl from file systems without hard links
 };
 
 enum GroupOp : uint32_t {
@@ -424,7 +426,7 @@ inline constexpr uint32_t kReplyStatMtime = 1u << 4;
 // Reopen sends the original fid and generation in the high half of file_offset.
 inline constexpr uint64_t kReplyTerminal = 5u;
 // With status kErrLink: the path leads through a symbolic link, whose target is at addr/len. aux[1] = length of the path behind
-// the link, aux[2] = 1 for the second path of kRename. The kernel goes on with the new path, maybe at another server.
+// the link, aux[2] = 1 for the second path of kRename and kLink. The kernel goes on with the new path, maybe at another server.
 inline constexpr uint64_t kReplyLink = 6u;
 inline constexpr uint32_t kWaitChildren = 4u; // handle 0: children only, kErrNoEnt without any
 
@@ -571,7 +573,7 @@ enum ErrCode : int32_t {
     kErrNotTty   = -14,
     kErrNoXio    = -15, // no controlling terminal (ENXIO)
     kErrBusy     = -16, // resource held by another client (EBUSY), e.g. exclusive device open
-    kErrXDev     = -17, // both paths of a kRename are not on the same file system (EXDEV)
+    kErrXDev     = -17, // both paths of a kRename or kLink are not on the same file system (EXDEV)
     kErrLink     = -18, // only from a file server to the kernel, with kReplyLink
     kErrNotEmpty = -19, // the directory to remove or to replace has entries (ENOTEMPTY)
     kErrNotDir   = -20, // ENOTDIR, for kUnlinkDir

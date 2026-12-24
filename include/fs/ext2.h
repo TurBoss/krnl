@@ -182,6 +182,7 @@ constexpr uint16_t kSIfmt  = 0xF000u;
 constexpr uint16_t kSIfsock = 0xC000u;
 constexpr uint16_t kSIflnk = 0xA000u;
 constexpr uint16_t kSIfreg = 0x8000u;
+constexpr uint16_t kLinkMax = 32000u; // names of one file, as Linux
 constexpr uint16_t kSIfblk = 0x6000u;
 constexpr uint16_t kSIfdir = 0x4000u;
 constexpr uint16_t kSIfchr = 0x2000u;

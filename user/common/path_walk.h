@@ -22,7 +22,7 @@ template <class Node> struct Walked {
 struct FoundLink {
     Vec<char> target;
     size_t rest = 0; // bytes of the path behind it
-    bool second = false; // it is in the second path of kRename
+    bool second = false; // it is in the second path of kRename or kLink
 };
 inline FoundLink g_found_link;
 
@@ -138,7 +138,7 @@ int32_t may_remove(Tree& tree, const Client& who, int32_t found, const Walked<No
     return (flags & abi::kUnlinkDir) != 0 && !tree.is_dir(at.node) ? abi::kErrNotDir : abi::kErrOk;
 }
 
-// Both paths of kRename: returns the result of the first and sets that of the second.
+// Both paths of kRename or kLink: returns the result of the first and sets that of the second.
 template <class Tree, class Node>
 int32_t walk_rename(Tree& tree, const Client& who, const char* src, size_t src_len, const char* dst, size_t dst_len,
                     Walked<Node>& from, Walked<Node>& to, int32_t& to_found) {
@@ -177,18 +177,19 @@ int32_t open_read_only(Tree& tree, const Client& who, const IpcPathView& path, u
     return path.ok() ? open_read_only(tree, who, path.data(), path.len(), flags, out) : static_cast<int32_t>(abi::kErrInval);
 }
 
-// kMkdir, kUnlink and kRename there: they always fail, but a link in the path may lead to a place where they do not.
+// kMkdir, kUnlink, kRename and kLink there: they always fail, but a link in the path may lead to a place where they do not.
 template <class Node, class Tree>
 int32_t refuse_change(Tree& tree, abi::IoRing& ring, const abi::IpcMsg& msg) {
     const Client who(ring, msg);
     Walked<Node> at, to;
     int32_t status = abi::kErrInval;
-    if (msg.op == static_cast<uint32_t>(abi::OpCode::kRename)) {
+    const bool link = msg.op == static_cast<uint32_t>(abi::OpCode::kLink);
+    if (link || msg.op == static_cast<uint32_t>(abi::OpCode::kRename)) {
         const IpcRenamePaths paths(ring, msg);
         if (!paths.ok()) return status;
         int32_t to_found = 0;
         const int32_t found = walk_rename(tree, who, paths.src(), paths.slen(), paths.dst(), paths.dlen(), at, to, to_found);
-        status = may_rename(tree, who, found, at, to_found, to);
+        status = link ? (found < 0 ? found : may_create(tree, who, to_found, to)) : may_rename(tree, who, found, at, to_found, to);
     } else {
         const IpcPathView path(ring, msg);
         if (!path.ok()) return status;

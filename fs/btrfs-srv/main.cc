@@ -661,6 +661,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
             }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kLink)) { // not made here, but the path may lead to where they are
+            reply_status = usr::refuse_change<btrfs::BtrfsInode>(tree, ring, msg);
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
             if (fs.read_only) {
                 reply_status = usr::refuse_change<btrfs::BtrfsInode>(tree, ring, msg);

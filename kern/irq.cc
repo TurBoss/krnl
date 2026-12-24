@@ -196,6 +196,7 @@ int32_t dispatch_sqe(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         case abi::OpCode::kUnlink:
             return handle_unlink(t, sqe, should_resched);
         case abi::OpCode::kRename:
+        case abi::OpCode::kLink:
             return handle_rename(t, sqe, should_resched);
         case abi::OpCode::kRead:
             return handle_read(t, sqe, should_resched);

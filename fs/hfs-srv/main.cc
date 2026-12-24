@@ -495,7 +495,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kFileControl)) {
             rc = file_control(ring, msg);
         } else if (msg.op == static_cast<uint32_t>(abi::OpCode::kMkdir) || msg.op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
-                   msg.op == static_cast<uint32_t>(abi::OpCode::kRename)) {
+                   msg.op == static_cast<uint32_t>(abi::OpCode::kRename) || msg.op == static_cast<uint32_t>(abi::OpCode::kLink)) {
             Tree tree{ring};
             rc = usr::refuse_change<HfsNode>(tree, ring, msg);
         } else {

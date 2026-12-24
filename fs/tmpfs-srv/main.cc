@@ -259,7 +259,7 @@ int32_t write_file(abi::IoRing& ring, const abi::IpcMsg& msg, const char* client
     __builtin_memcpy(n.data + off, src, len);
     n.mtime = now(ring);
     // Fault-injection hook for watchdog crash-recovery testing on /tmp/note.
-    if (n.is_note && msg.client_uid == 0 && usr::str_eq(reinterpret_cast<const char*>(n.data), n.size, "__CRASH__")) {
+    if (n.is_note && msg.client_uid == 0 && usr::str_eq(src, len, "__CRASH__")) {
         volatile uint32_t* bad = reinterpret_cast<volatile uint32_t*>(0x4);
         *bad = 0xDEADu;
     }
@@ -485,6 +485,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             reply_status = remove_file(ring, msg);
         } else if (op == abi::OpCode::kRename) {
             reply_status = rename_file(ring, msg);
+        } else if (op == abi::OpCode::kLink) { // none here, but a symbolic link in the path may lead to where there are
+            reply_status = usr::refuse_change<Node*>(g_fs, ring, msg);
         } else if (op == abi::OpCode::kFileControl) {
             reply_status = file_control(ring, msg);
         } else if (op == abi::OpCode::kStat) {

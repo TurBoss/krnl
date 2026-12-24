@@ -468,7 +468,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite) ||
                    op == static_cast<uint32_t>(abi::OpCode::kMkdir) ||
                    op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
-                   op == static_cast<uint32_t>(abi::OpCode::kRename)) {
+                   op == static_cast<uint32_t>(abi::OpCode::kRename) || op == static_cast<uint32_t>(abi::OpCode::kLink)) {
             reply_status = abi::kErrPerm;
         } else {
             reply_status = abi::kErrNotImpl;

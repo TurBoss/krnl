@@ -823,7 +823,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             reply_status = file_control(fs, ring, msg);
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMkdir) ||
                    op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
-                   op == static_cast<uint32_t>(abi::OpCode::kRename)) {
+                   op == static_cast<uint32_t>(abi::OpCode::kRename) || op == static_cast<uint32_t>(abi::OpCode::kLink)) {
             reply_status = usr::refuse_change<SqfsInode>(fs, ring, msg);
         } else if (op == static_cast<uint32_t>(abi::OpCode::kWrite)) {
             reply_status = abi::kErrPerm;

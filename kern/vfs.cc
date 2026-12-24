@@ -501,7 +501,7 @@ int32_t call_path(Task* t, uint64_t addr, uint64_t len, kern::String& out, uint3
 
 bool takes_path(uint8_t op) {
     using Op = abi::OpCode;
-    static constexpr Op kWithPath[] = {Op::kOpen, Op::kStat, Op::kChdir, Op::kMkdir, Op::kUnlink, Op::kRename, Op::kFileControl};
+    static constexpr Op kWithPath[] = {Op::kOpen, Op::kStat, Op::kChdir, Op::kMkdir, Op::kUnlink, Op::kRename, Op::kLink, Op::kFileControl};
     for (const Op o : kWithPath)
         if (op == static_cast<uint8_t>(o)) return true;
     return false;
@@ -524,7 +524,7 @@ int32_t follow_link(Task* t, const abi::Sqe& sqe) {
     PathLinks& l = t->links;
     const uint32_t which = l.which;
     if (++l.count > kMaxLinks) return abi::kErrNoEnt;
-    if (l.target.empty() || (which != 0 && sqe.opcode != static_cast<uint8_t>(abi::OpCode::kRename))) return abi::kErrIo;
+    if (l.target.empty() || (which != 0 && sqe.opcode != static_cast<uint8_t>(abi::OpCode::kRename) && sqe.opcode != static_cast<uint8_t>(abi::OpCode::kLink))) return abi::kErrIo;
     const uint64_t addr = which ? sqe.aux[0] : sqe.addr, len = which ? sqe.aux[1] : sqe.len;
     kern::String path;
     const int32_t status = call_path(t, addr, len, path, which);
@@ -1209,8 +1209,9 @@ int32_t handle_unlink(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     return handle_prefix_meta_op(t, sqe, abi::OpCode::kUnlink, should_resched);
 }
 
+// kRename and kLink
 int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
-    if (t->pending_ipc_done && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kRename)) {
+    if (t->pending_ipc_done && t->pending_ipc_op == sqe.opcode) {
         release_pending_path_shm(t);
         t->pending_ipc_done = false;
         t->pending_ipc_op = 0;
@@ -1255,14 +1256,14 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
         const int32_t status = send_meta_op(t, static_cast<uint32_t>(first ? best_svc : dst_svc), abi::OpCode::kStat, abi::kStatNoFollow,
                                             sub, sub_len, 0, should_resched);
         if (status == abi::kErrAgain && t->pending_ipc_op == static_cast<uint8_t>(abi::OpCode::kStat)) {
-            t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kRename);
+            t->pending_ipc_op = sqe.opcode;
             if (t->blocked_space_svc1 == 0) l.asking = true, l.asked |= first ? 1u : 2u;
         }
         return status;
     }
     if (best_len == 1u && (is_kernel_mount_path(src, slen) || is_kernel_mount_path(dst, dlen))) return abi::kErrPerm;
     ServiceEndpoint& svc = g_services[best_svc];
-    if (!svc.room()) return wait_service_space(t, static_cast<uint32_t>(best_svc), abi::OpCode::kRename, should_resched);
+    if (!svc.room()) return wait_service_space(t, static_cast<uint32_t>(best_svc), static_cast<abi::OpCode>(sqe.opcode), should_resched);
     const char* ssub = nullptr;
     const char* dsub = nullptr;
     size_t sslen = 0u, dslen = 0u;
@@ -1275,7 +1276,7 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     msg.client_id = t->pid;
     msg.client_uid = t->uid;
     msg.client_gid = t->gid;
-    msg.op = static_cast<uint32_t>(abi::OpCode::kRename);
+    msg.op = sqe.opcode;
     if (!fill_ipc_rename_paths(t, svc, msg, ssub, sslen, dsub, dslen)) {
         return abi::kErrNoMem;
     }
@@ -1288,7 +1289,7 @@ int32_t handle_rename(Task* t, const abi::Sqe& sqe, bool* should_resched) {
     t->blocked_needs_reply = true;
     await_reply(*t);
     t->pending_ipc_done = false;
-    t->pending_ipc_op = static_cast<uint8_t>(abi::OpCode::kRename);
+    t->pending_ipc_op = sqe.opcode;
     *should_resched = true;
     return abi::kErrAgain;
 }

@@ -1304,13 +1304,24 @@ static int remove_path(const char* path, uint32_t flags) {
 int unlink(const char* path) { return remove_path(path, 0); }
 int rmdir(const char* path) { return remove_path(path, abi::kUnlinkDir); }
 
-int rename(const char* oldpath, const char* newpath) {
-    if (!oldpath || !newpath) { errno = EINVAL; return -1; }
-    abi::Sqe sq = usr::make_sqe(abi::OpCode::kRename, 0, reinterpret_cast<uintptr_t>(oldpath),
+static int32_t two_paths(abi::OpCode op, const char* oldpath, const char* newpath) {
+    abi::Sqe sq = usr::make_sqe(op, 0, reinterpret_cast<uintptr_t>(oldpath),
                                 static_cast<uint32_t>(strlen(oldpath)), 0, 14);
     sq.aux[0] = reinterpret_cast<uintptr_t>(newpath);
     sq.aux[1] = strlen(newpath);
-    return static_cast<int>(io_result(ring_call_retry(libc_ring(), sq)));
+    return ring_call_retry(libc_ring(), sq);
+}
+
+int rename(const char* oldpath, const char* newpath) {
+    if (!oldpath || !newpath) { errno = EINVAL; return -1; }
+    return static_cast<int>(io_result(two_paths(abi::OpCode::kRename, oldpath, newpath)));
+}
+
+int link(const char* oldpath, const char* newpath) {
+    if (!oldpath || !newpath) { errno = EINVAL; return -1; }
+    const int32_t r = two_paths(abi::OpCode::kLink, oldpath, newpath);
+    if (r == abi::kErrNotImpl) { errno = EPERM; return -1; } // a file system without hard links
+    return static_cast<int>(io_result(r));
 }
 
 struct krnl_dir {

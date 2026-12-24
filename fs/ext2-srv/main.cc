@@ -2649,7 +2649,24 @@ void close_file(Ext2Fs& fs, uint32_t fid) {
     }
 }
 
-// "symlink <link> <target>", "link <file> <new name>", "chmod <octal> <file>" and "touch <file>" from .ctl
+int32_t make_hard_link(Ext2Fs& fs, abi::IoRing& ring, const usr::Client& who, const Walked& at, const Walked& to) {
+    if (Ext2Fs::is_dir(at.node)) return abi::kErrPerm;
+    // A link keeps a file and its blocks alive, so it takes more than being able to name it.
+    const usr::Owner f = Ext2Fs::owner(at.node);
+    if (!who.owns(f) && (at.node.type() != ext2::kSIfreg || (f.mode & 06000u) != 0 || !who.may(f, usr::kMayRead | usr::kMayWrite)))
+        return abi::kErrPerm;
+    uint8_t raw[128];
+    __builtin_memcpy(raw, at.node.raw, sizeof(raw));
+    const uint16_t links = rd_le16(raw + ext2::kInoLinksCount);
+    if (links >= ext2::kLinkMax) return abi::kErrPerm;
+    if (!fs.dir_add_entry(to.dir.ino, at.node.ino, to.name, to.len, Ext2Fs::is_link(at.node) ? ext2::kFtSymlink : ext2::kFtRegFile))
+        return abi::kErrNoMem;
+    wr_le16(raw + ext2::kInoLinksCount, static_cast<uint16_t>(links + 1u));
+    wr_le32(raw + ext2::kInoCtime, read_rtc_epoch(ring));
+    return fs.write_inode(at.node.ino, raw) ? abi::kErrOk : abi::kErrIo;
+}
+
+// "symlink <link> <target>", "chmod <octal> <file>" and "touch <file>" from .ctl
 int32_t ctl_change(Ext2Fs& fs, abi::IoRing& ring, const usr::Client& who, const char* cmd, size_t clen) {
     const char* const end = cmd + clen;
     const char* p = cmd;
@@ -2669,23 +2686,6 @@ int32_t ctl_change(Ext2Fs& fs, abi::IoRing& ring, const usr::Client& who, const 
         if (rest == 0) return abi::kErrInval;
         const int32_t status = usr::may_create(fs, who, usr::walk_inside(fs, who, first, first_len, false, at), at);
         return status < 0 ? status : make_node(fs, ring, who, at, ext2::kSIflnk | 0777u, p, static_cast<uint32_t>(rest));
-    }
-    if (usr::str_eq(verb, verb_len, "link")) {
-        Walked to;
-        int32_t status = usr::walk_inside(fs, who, first, first_len, false, at);
-        if (status == abi::kErrOk) status = rest ? usr::may_create(fs, who, usr::walk_inside(fs, who, p, rest, false, to), to) : abi::kErrInval;
-        if (status < 0) return status;
-        if (Ext2Fs::is_dir(at.node)) return abi::kErrInval;
-        // A link keeps a file and its blocks alive, so it takes more than being able to name it.
-        const usr::Owner f = Ext2Fs::owner(at.node);
-        if (!who.owns(f) && (at.node.type() != ext2::kSIfreg || (f.mode & 06000u) != 0 || !who.may(f, usr::kMayRead | usr::kMayWrite)))
-            return abi::kErrPerm;
-        uint8_t* const raw = at.node.raw;
-        if (!fs.dir_add_entry(to.dir.ino, at.node.ino, to.name, to.len, Ext2Fs::is_link(at.node) ? ext2::kFtSymlink : ext2::kFtRegFile))
-            return abi::kErrNoMem;
-        wr_le16(raw + ext2::kInoLinksCount, static_cast<uint16_t>(rd_le16(raw + ext2::kInoLinksCount) + 1u));
-        wr_le32(raw + ext2::kInoCtime, read_rtc_epoch(ring));
-        return fs.write_inode(at.node.ino, raw) ? abi::kErrOk : abi::kErrIo;
     }
     abi::FileAttributes a{};
     auto op = abi::FileControl::kSetTimes;
@@ -2791,7 +2791,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         } else if (!is_path_shm && msg.shm_id && !client_page) {
             reply_status = abi::kErrInval;
         } else if ((op == static_cast<uint32_t>(abi::OpCode::kMkdir) || op == static_cast<uint32_t>(abi::OpCode::kUnlink) ||
-                    op == static_cast<uint32_t>(abi::OpCode::kRename)) && !fs.begin_write()) {
+                    op == static_cast<uint32_t>(abi::OpCode::kRename) || op == static_cast<uint32_t>(abi::OpCode::kLink)) && !fs.begin_write()) {
             reply_status = abi::kErrPerm;
         } else if (op == static_cast<uint32_t>(abi::OpCode::kMap)) {
             map_ids.clear();
@@ -3062,6 +3062,17 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                     }
                 }
                 }
+            }
+        } else if (op == static_cast<uint32_t>(abi::OpCode::kLink)) {
+            const usr::IpcRenamePaths paths(ring, msg);
+            reply_status = abi::kErrInval;
+            if (paths.ok()) {
+                const usr::Client who(ring, msg);
+                Walked from, to;
+                int32_t to_found = 0;
+                reply_status = usr::walk_rename(fs, who, paths.src(), paths.slen(), paths.dst(), paths.dlen(), from, to, to_found);
+                if (reply_status == abi::kErrOk) reply_status = usr::may_create(fs, who, to_found, to);
+                if (reply_status == abi::kErrOk) reply_status = make_hard_link(fs, ring, who, from, to);
             }
         } else if (op == static_cast<uint32_t>(abi::OpCode::kRename)) {
             usr::IpcRenamePaths rp(ring, msg);

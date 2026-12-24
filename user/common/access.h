@@ -82,7 +82,7 @@ inline bool may_request(abi::IoRing& ring, const abi::IpcMsg& msg) {
     const auto op = static_cast<abi::OpCode>(msg.op);
     const bool changes = op == abi::OpCode::kOpen
         ? (msg.file_offset & (abi::kOpenWrite | abi::kOpenCreate | abi::kOpenTrunc | abi::kOpenAppend)) != 0
-        : op == abi::OpCode::kMkdir || op == abi::OpCode::kUnlink || op == abi::OpCode::kRename;
+        : op == abi::OpCode::kMkdir || op == abi::OpCode::kUnlink || op == abi::OpCode::kRename || op == abi::OpCode::kLink;
     return !changes || Client(ring, msg).may(Owner{}, kMayWrite);
 }
 
