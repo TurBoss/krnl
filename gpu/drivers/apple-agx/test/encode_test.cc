@@ -517,6 +517,38 @@ void t_draw_end_to_end(bool blend) {
     check_eq("no spilled registers: no scratch", w.scratch_vs | w.scratch_fs, 0);
 }
 
+// Points with a vertex shader without point size: the rasterizer's size from a uniform (agx_state.c:5075)
+void t_points() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    st.rs.point_size = 3.5f;
+    pp::Draw d;
+    d.count = 3, d.prim = abi::PipePrim::kPoints;
+    enc::Pass pass;
+    const char* why = nullptr;
+    check("points pass", enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why));
+    enc::PassWords w;
+    check("points pass end", enc::pass_end(fx.g, pass, w, &why));
+    const uint8_t* stream = fx.mock.at(w.vdm, 8);
+    if (!stream) return check("points stream", false);
+    Vdm v;
+    decode_draw(stream, v);
+    check_eq("points primitive", v.prim, 0);
+    const uint8_t* pw = fx.mock.at(v.ppp, v.ppp_words * 4);
+    if (!pw) return check("points ppp", false);
+    const Ppp s = decode_ppp(pw);
+    check("output select point size", s.osel >> 18 & 1);
+    check_eq("output size with the point size", s.output_size, 17);
+    const Usc vu = decode_usc(fx.mock, kUscBase + v.vs_pipeline);
+    agxsim::Machine vsim;
+    vsim.lanes = 3;
+    map_memory(fx.mock, vsim);
+    load_uniforms(fx.mock, vu, vsim);
+    for (uint32_t l = 0; l < 3; ++l) vsim.s32(2 * kVsVertexIdReg, l, l), vsim.s32(2 * kVsInstanceIdReg, l, 0);
+    check("points vertex shader runs", vsim.run(code_at(fx.mock, kUscBase + vu.code)));
+    for (uint32_t l = 0; l < 3; ++l) check_f("point size", f(vsim.vary[l][16]), 3.5f);
+}
+
 // texture_load as the descriptor decoded by hand (cmdbuf.xml:283) selects: texel (x, y) of its first level
 struct TexModel {
     const Mock& m;
@@ -772,7 +804,8 @@ void t_variants_and_errors() {
     d.prim = abi::PipePrim::kPatches;
     check("patches declined", !enc::supported(fx.g, st, d, &why));
     d.prim = abi::PipePrim::kPoints;
-    check("points without point size declined", !enc::supported(fx.g, st, d, &why));
+    check("points without point size: the fixed size", enc::draw(fx.g, pass, st, d, &why));
+    check_eq("points vertex variant", fx.mock.code_allocs, 7);
     d.prim = abi::PipePrim::kTriangles;
     st.attrib[1].fmt = abi::PipeFmt::kB5G6R5Unorm;
     check("packed vertex format declined", !enc::supported(fx.g, st, d, &why));
@@ -835,6 +868,7 @@ int main() {
     t_draw_end_to_end(false);
     t_draw_end_to_end(true);
     t_variants_and_errors();
+    t_points();
     t_vertex_formats();
     t_tex_layout();
     t_load_pass();

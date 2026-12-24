@@ -18,7 +18,7 @@ struct Variant {
     Variant* next = nullptr;
     VertexAttrib attribs[kMaxAttribs];
     RenderTarget rts[kMaxRenderTargets];
-    bool clip_z = false, flat_colors = false;
+    bool clip_z = false, flat_colors = false, points = false;
     gpu::Vec<sh::Io> link;
     bool compiled = false; // compile() ran; prog.error set when it failed
     Program prog;
@@ -75,7 +75,9 @@ bool same_rt(const RenderTarget& a, const RenderTarget& b) {
            __builtin_memcmp(a.bits, b.bits, sizeof(a.bits)) == 0 && same_blend(a.blend, b.blend);
 }
 bool matches(const Variant& v, const Key& k) {
-    if (v.clip_z != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.link.size() != k.link.size()) return false;
+    if (v.clip_z != k.clip_z_minus_one || v.flat_colors != k.flat_colors || v.points != k.points ||
+        v.link.size() != k.link.size())
+        return false;
     for (uint32_t i = 0; i < kMaxAttribs; ++i)
         if (!same_attrib(v.attribs[i], k.attribs[i])) return false;
     for (uint32_t i = 0; i < kMaxRenderTargets; ++i)
@@ -95,7 +97,7 @@ Variant* variant(const Gpu& g, Shader& s, const sh::Module& m, const Key& k, con
         if (!v) return fail(why, "out of memory"), nullptr;
         for (uint32_t i = 0; i < kMaxAttribs; ++i) v->attribs[i] = k.attribs[i];
         for (uint32_t i = 0; i < kMaxRenderTargets; ++i) v->rts[i] = k.rts[i];
-        v->clip_z = k.clip_z_minus_one, v->flat_colors = k.flat_colors;
+        v->clip_z = k.clip_z_minus_one, v->flat_colors = k.flat_colors, v->points = k.points;
         bool ok = true;
         for (const sh::Io& io : k.link) ok &= v->link.push(io);
         if (!ok) {
@@ -416,6 +418,13 @@ bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp
             if (u.a >= 4) return fail(why, "blend constant");
             v = blend_color_word(st, u);
             break;
+        case UniformKind::kPointSize: {
+            // agx_state.c:5075; GL clamps to the supported range (caps: 1 to 511.95)
+            float ps = st.rs.point_size < 1.0f ? 1.0f : st.rs.point_size > 511.95f ? 511.95f : st.rs.point_size;
+            if (!u.b && (st.rs.flags & abi::kPipeRsProgPointSize)) ps = 0.0f;
+            v = __builtin_bit_cast(uint32_t, ps);
+            break;
+        }
         }
         wr32(cpu + 4 * k, v);
     }
@@ -663,6 +672,9 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     if (!fs_link(*st.fs_ir, flat_colors, pr.link)) return fail(why, "out of memory");
     Key vk;
     if (!vs_key(st, *st.vs_ir, vk, why)) return false;
+    // Points, also of polygons in point mode
+    vk.points = is_points(d.prim) || (!is_lines(d.prim) && (st.rs.poly_front == abi::PipePolyMode::kPoint ||
+                                                            st.rs.poly_back == abi::PipePolyMode::kPoint));
     bool ok = true;
     for (const sh::Io& l : pr.link) ok &= vk.link.push(l);
     Key fk;
@@ -677,11 +689,6 @@ bool prepare(const Gpu& g, const pp::State& st, const pp::Draw& d, Prepared& pr,
     if (!pr.vs) return false;
     pr.fs = variant(g, fs, *st.fs_ir, fk, why);
     if (!pr.fs) return false;
-    if (is_points(d.prim)) {
-        bool psize = false;
-        for (const Varying& v : pr.vs->prog.varyings) psize |= v.sem == sh::Sem::kPointSize;
-        if (!psize) return fail(why, "points without a vertex shader point size");
-    }
     return true;
 }
 

@@ -56,7 +56,10 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   discard `sample_mask 0xff, 0` and r0l 0x4000.
 - Vertex shaders: vertex index in r5, instance index in r6 (agx_compile.c:155), attributes loaded with
   `device_load` from uniform address pairs (the base reaches uniform words 0-127, address pairs go first).
-  Outputs with `st_var`: position slots 0-3, 4 slots per varying in link order, point size last.
+  Outputs with `st_var`: position slots 0-3, 4 slots per varying in link order, point size last. Vertex shaders
+  of point draws (also polygons in point mode) always write it: the shader's size at least 1, or the rasterizer's
+  size from `UniformKind::kPointSize` when the shader has none or per-vertex size is off
+  (agx_nir_lower_point_size.c:18-60, agx_state.c:5075), clamped to 1-511.95 (agx_pipe.c:2195-2203).
 - Fragment shaders: coefficient register 0 is 1/w, 1 is z, inputs from 2 on, 4 each in link order; smooth inputs
   `iterproj` by cf 0, flat ones `ldcf` (value in the third register). Colour to the tile buffer with `st_tile`
   after `wait_pix` 0x200/3 and 0xc (agx_compile.c writeout 0xC200, 0x000C; 0x0004 for further targets), one

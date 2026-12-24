@@ -34,6 +34,7 @@ enum class UniformKind : uint8_t {
     kTexSize,      // unit a: b = 0 width, 1 height, 2 depth or layers (cube arrays: layers / 6), 3 levels
     kBaseInstance, // first instance of the draw
     kBlendColor,   // component a of the blend constant, clamped as RtKind b
+    kPointSize,    // fixed point size: b 1 always, b 0 only without the per-vertex point size (else 0)
 };
 
 struct Uniform {
@@ -72,6 +73,7 @@ struct Key {
     gpu::Vec<gpu::shader::Io> link;
     bool clip_z_minus_one = false; // vertex shaders: clip z in [-w, w] (GL), written as (z + w) / 2
     bool flat_colors = false;      // fragment shaders: colour inputs take the provoking vertex value (GL flat shading)
+    bool points = false;           // vertex shaders of points: point size written, at least 1 or the fixed size
 };
 
 // Vertex shader output or fragment shader input: 4 coefficient slots from slot

@@ -32,6 +32,7 @@ using sh::Op;
 namespace {
 
 constexpr uint32_t kLanes = 16;
+constexpr float kPointSizeAlways = 2.5f;
 int failures = 0, checks = 0, test_fails = 0;
 std::string cur_test;
 bool verbose = false;
@@ -65,6 +66,7 @@ struct Env {
     std::map<uint16_t, std::vector<uint32_t>> cbuf;
     TexDims tex[16];
     bool vs = false;
+    float fixed_point_size = 0.0f; // kPointSize b 0; b 1 reads kPointSizeAlways
     uint64_t cbuf_addr(uint32_t b) const { return 0x10000000ull + b * 0x100000ull; }
     uint64_t attr_addr(uint32_t a) const { return 0x200000000ull + a * 0x1000000ull; }
 };
@@ -86,6 +88,7 @@ uint32_t resolve(const Uniform& un, const Env& e) {
     }
     case UniformKind::kBaseInstance: return 0;
     case UniformKind::kBlendColor: return 0;
+    case UniformKind::kPointSize: return u(un.b ? kPointSizeAlways : e.fixed_point_size);
     }
     return 0xdeadbeef;
 }
@@ -603,12 +606,26 @@ void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, con
                     uint32_t want = out(o, c, l);
                     if (key.clip_z_minus_one && io.sem == sh::Sem::kPosition && c == 2)
                         want = u((f(out(o, 2, l)) + f(out(o, 3, l))) * 0.5f);
+                    if (key.points && io.sem == sh::Sem::kPointSize)
+                        want = u(env.fixed_point_size > 0.0f ? env.fixed_point_size : std::fmax(f(want), 1.0f));
                     const uint32_t got = it != s.vary[l].end() ? it->second : 0xfeedfaceu;
                     const bool ok = close(got, want, opt.is_float, opt.tol);
                     if (!ok) r.match = false;
                     if (report)
                         EXPECT(ok, "output %u comp %u lane %u: got %08x (%g) want %08x (%g)", o, c, l, got, f(got), want, f(want));
                 }
+            }
+            // points without a point size output: the fixed size
+            bool has_psize = false;
+            for (const sh::Io& io : m.outputs) has_psize |= io.sem == sh::Sem::kPointSize;
+            if (key.points && !has_psize) {
+                uint32_t slot = ~0u;
+                for (const Varying& v : p.varyings)
+                    if (v.sem == sh::Sem::kPointSize) slot = v.slot;
+                auto it = slot != ~0u ? s.vary[l].find(slot) : s.vary[l].end();
+                const bool ok = it != s.vary[l].end() && it->second == u(kPointSizeAlways);
+                if (!ok) r.match = false;
+                if (report) EXPECT(ok, "fixed point size lane %u", l);
             }
             // stores past the outputs count as wrong results
             for (auto& [idx, v] : s.vary[l]) {
@@ -1136,6 +1153,29 @@ void t_fs_pressure() {
     run_fs("fs pressure spilled control flow", m, key_rts(), e, op);
 }
 
+void t_vs_points() {
+    // point size output under 1 and above, with and without a fixed size; no output: the fixed size
+    for (int k = 0; k < 3; ++k) {
+        sh::Module m;
+        m.stage = sh::Stage::kVertex;
+        const uint32_t a0 = m.input(sh::Sem::kGeneric, 0);
+        const uint32_t p = m.output(sh::Sem::kPosition, 0);
+        m.emit(Op::kMov, O(p), I(a0));
+        if (k < 2) {
+            const uint32_t ps = m.output(sh::Sem::kPointSize, 0, 0x1);
+            m.emit(Op::kMul, O(ps), I(a0, sh::swz_rep(1)), sh::msrc(m.imm_f(3, 3, 3, 3)));
+        }
+        Key key;
+        key.attribs[0].used = true, key.attribs[0].stride = 16;
+        key.points = true;
+        Env e;
+        e.fixed_point_size = k == 1 ? 6.0f : 0.0f;
+        Opts op;
+        op.mutations = k == 0 ? 30 : 0;
+        run_vs(k == 0 ? "vs points" : k == 1 ? "vs points fixed size" : "vs points without size", m, key, e, op);
+    }
+}
+
 void t_vs_pressure() {
     sh::Module m;
     m.stage = sh::Stage::kVertex;
@@ -1512,6 +1552,7 @@ int main(int argc, char** argv) {
         t_fs_pressure();
         t_vs_basic();
         t_vs_pressure();
+        t_vs_points();
         t_vs_formats();
         t_vs_tex_cf();
     }

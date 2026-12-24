@@ -830,10 +830,22 @@ struct Isel {
             for (uint32_t o = 0; o < m.outputs.size(); ++o)
                 if (o != pos && o != psz) add(o, m.outputs[o]);
         }
-        if (psz != kNoV) {
+        // agx_nir_lower_point_size.c:18-60: the shader's size at least 1 unless a fixed size overrides it
+        uint32_t psv = psz != kNoV ? outs[psz * 4] : kNoV;
+        if (key.points) {
+            const Opd fixed = ou(uni(UniformKind::kPointSize, 0, psz == kNoV, 0));
+            if (psz == kNoV) {
+                psv = mov(fixed);
+            } else {
+                const Opd one = kint(f2u(1.0f));
+                const uint32_t atl1 = fcsel(FCond::kGt, ov(psv), one, ov(psv), one);
+                psv = fcsel(FCond::kGt, fixed, oimm(0), fixed, ov(atl1));
+            }
+        }
+        if (psv != kNoV) {
             Varying v;
             v.sem = sh::Sem::kPointSize, v.slot = slot, v.comps = 1;
-            ok &= out.varyings.push(v) && st.push({outs[psz * 4], slot});
+            ok &= out.varyings.push(v) && st.push({psv, slot});
             ++slot;
         }
         if (!ok) return fail("out of memory");
