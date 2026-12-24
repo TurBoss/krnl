@@ -14,7 +14,7 @@ namespace {
 uint32_t format_comps(GLenum format) {
     switch (integer_ok() ? plain_format(format) : format) {
     case GL_RED: case GL_GREEN: case GL_BLUE: case GL_ALPHA: case GL_LUMINANCE: case GL_DEPTH_COMPONENT:
-    case GL_INTENSITY: case GL_STENCIL_INDEX:
+    case GL_STENCIL_INDEX: // GL_INTENSITY is no pixel format (GL 2.1 table 3.6)
         return 1;
     case GL_LUMINANCE_ALPHA: case GL_RG: return 2;
     case GL_RGB: case GL_BGR: return 3;

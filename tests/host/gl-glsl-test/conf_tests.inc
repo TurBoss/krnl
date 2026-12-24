@@ -50,6 +50,26 @@ void test_conf_alpha_test_fixed() {
     CHECK(take_err() == GL_NO_ERROR);
 }
 
+// 1x1 RGBA8 texture of the given texel, bound to GL_TEXTURE_2D
+static GLuint conf_texel(const uint8_t (&texel)[4]) {
+    GLuint t = 0;
+    glGenTextures(1, &t), glBindTexture(GL_TEXTURE_2D, t);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    return t;
+}
+
+// GL 2.1 table 3.6: GL_INTENSITY is no pixel format; GetTexImage writes nothing
+void test_conf_intensity_format() {
+    const uint8_t texel[4] = {100, 150, 200, 250};
+    const GLuint t = conf_texel(texel);
+    uint8_t got[16], guard[16];
+    memset(got, 0xa5, sizeof(got)), memset(guard, 0xa5, sizeof(guard));
+    glGetTexImage(GL_TEXTURE_2D, 0, GL_INTENSITY, GL_UNSIGNED_BYTE, got);
+    CHECK(take_err() == GL_INVALID_ENUM && !memcmp(got, guard, sizeof(got)));
+    glBindTexture(GL_TEXTURE_2D, 0), glDeleteTextures(1, &t);
+}
+
 void test_conformance() {
     test_conf_alpha_test_fixed();
+    test_conf_intensity_format();
 }
