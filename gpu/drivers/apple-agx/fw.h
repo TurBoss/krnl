@@ -86,6 +86,9 @@ public:
 
     // Handles firmware messages and channel contents
     void poll();
+    // Between commands: firmware events (GrowTVB, faults) answered without a submit or wait; true when no
+    // command is left
+    bool service();
     bool lost() const { return lost_; }
     const FwStats& stats() const { return st_; }
 

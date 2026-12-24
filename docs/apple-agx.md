@@ -340,7 +340,10 @@ are mapped from their own pages in contiguous 16 KiB groups. CPU views of driver
 Ordering: one work queue per pipe (vertex, fragment, compute) on priority 2; the fragment command waits for its
 vertex stamp (internal barrier), compute waits for the last fragment, vertex for the last compute (queue
 barriers, uuid 0xffffbbbb). At most 127 submissions are outstanding (workqueue.rs:64). Events are drained in
-`submit`, `passed` and `wait`; a GrowTVB request is answered at the next of these calls (+10 blocks).
+`submit`, `passed` and `wait`, and while gpu-srv is idle with commands outstanding through `Firmware::service()`
+from the chained `FbDev::hw_rest` (every 50 ms, kRestMs in gpu-srv), so a GrowTVB request (+10 blocks) of a long
+frame is answered without a further submit. Waking on the firmware's mailbox interrupt instead needs an IRQ wait
+in gpu-srv's loop and the AIC interrupt translation for the ASC mailbox in the kernel (open).
 
 Spilling: the helper program is built once into the code heap; each stage (vertex, fragment, compute) keeps one
 spill stack buffer in gpu-srv's VM, sized for the largest stack seen and replaced when a larger one comes (the old
@@ -362,14 +365,15 @@ window, buffer manager control at both addresses; every `PassWords` field in its
 register lists on G14X), attachments resolving to video memory, the zeroed occlusion slots, microsequences
 (start, wait, finalize with the branch back, end); compute encoder and end address; pass, code, video memory and
 system memory resolving to their pages; barriers, stamp steps of 0x100, `passed`/`wait` and
-`pending_submissions`; GrowTVB ack and the new blocks; spilling renders and compute: helper fields or registers,
+`pending_submissions`; GrowTVB ack and the new blocks, also for a held frame served by `service()` alone; spilling renders and compute: helper fields or registers,
 the helper program in the code heap; 2- and 4-sample renders (utile configuration, tile buffer blocks, sample
 size and PPP control in the structures or registers of both commands, 8 samples refused; hand mutations of these
 fields in `submit.cc` 5/5); and per present core (24 of 4 clusters on G14X with gaps) a stack from the
 helper program run on the interpreter against the buffer in GPU memory, its blocks mapped inside the buffer, given
 back, the counts written to GPU memory; stacks replaced when larger, reused when smaller; a fault with pending stamps; a timeout; the blob checks;
 DestroyContext at teardown; the visibility slots of the pipe hooks (`PassWords::oq_base`) in the command. At
-2026-12-24 1495 checks, 3670 with spilling, 3711 with the query slots, 3864 with multisampling; mutation check of `fw.cc`/`submit.cc`/`fwmem.cc` 38/38
+2026-12-24 1495 checks, 3670 with spilling, 3711 with the query slots, 3864 with multisampling, 3924 with
+`service()` (its mutations 2/2); mutation check of `fw.cc`/`submit.cc`/`fwmem.cc` 38/38
 killed (first run 32/34: the survivors led to the doorbell routing check and the refusal reasons in the blob test)
 and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
 
@@ -402,8 +406,8 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
   addresses the driver never hands out.
 - Fault address `<< 6`, pending-stamp slot field (`>> 4` on 13.5, `>> 3` before), `halted`/`resume` handshake
   with a 100 ms wait; timeouts of 1 s (Initialize, ring full, device control) and 5 s (wait).
-- GrowTVB answered only when gpu-srv next calls `submit`/`passed`/`wait` (gpu-srv waits on its renders, so the
-  firmware's request is seen within the wait).
+- GrowTVB answered at the next `submit`/`passed`/`wait` or within 50 ms by `hw_rest` polling; whether the
+  firmware tolerates that latency mid-frame (drm/asahi answers from the event interrupt).
 - The 127-job limit counted over all queues (Asahi counts per queue; ours is stricter).
 - Spilling: `helper_program` as the offset from `usc_base` (Mesa passes the low 32 bits of the address; equal
   here), `helper_cfg` 0, one buffer per stage shared by the vertex work of one render and the fragment work of the

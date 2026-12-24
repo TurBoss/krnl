@@ -693,6 +693,11 @@ void Firmware::poll() {
     retire();
 }
 
+bool Firmware::service() {
+    poll();
+    return subs_.empty();
+}
+
 void Firmware::retire() {
     size_t n = 0;
     while (n < subs_.size()) {

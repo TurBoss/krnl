@@ -54,6 +54,7 @@ struct AgxDevice {
     Blob blobs[3];
     FbDev* display = nullptr;
     void (*prev_status)(FbDev*, gpu::Vec<char>&) = nullptr;
+    bool (*prev_rest)(FbDev*) = nullptr;
     const char* state = "off";
     const char* why = nullptr;
     bool fw_on = false, pipe_on = false, cached = false, reported_lost = false;
@@ -433,6 +434,17 @@ bool attach(AgxDevice& d, const char*& why) {
     return true;
 }
 
+// gpu-srv is idle: the firmware's requests (GrowTVB) still get answered while commands run, every kRestMs
+bool agx_rest(FbDev* self) {
+    bool idle = true;
+    if (g_agx && g_agx->fw_on) {
+        idle = g_agx->fw.service();
+        report(*g_agx);
+    }
+    const bool prev = !g_agx || !g_agx->prev_rest || g_agx->prev_rest(self);
+    return idle && prev;
+}
+
 void agx_status(FbDev* self, gpu::Vec<char>& out) {
     if (g_agx && g_agx->prev_status) g_agx->prev_status(self, out);
     if (!g_agx || !g_agx->chip) return;
@@ -510,6 +522,10 @@ FbDev* probe_apple_agx(abi::IoRing& ring, const abi::PlatformDevInfo& dev, FbDev
     if (display && display->hw_status != agx_status) {
         d.prev_status = display->hw_status;
         display->hw_status = agx_status;
+    }
+    if (display && d.fw_on && display->hw_rest != agx_rest) {
+        d.prev_rest = display->hw_rest;
+        display->hw_rest = agx_rest;
     }
     usr::KlogLine(ring).s("[apple-agx] ").s(chip->soc_name).s(" gen=").s(gen_name(chip->gen)).s(" fw=").u(d.compat[0])
         .s(".").u(d.compat[1]).s(" clusters=").u(d.boot.num_clusters).s(" state=").s(d.state).s(d.why ? ": " : "")

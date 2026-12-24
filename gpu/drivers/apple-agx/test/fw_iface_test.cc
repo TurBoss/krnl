@@ -870,6 +870,42 @@ void test_grow_tvb(Rig& r) {
     check(page && e.xlate(kUserSlot, uint64_t{page} << 15, pa), "new TVB block mapped", page);
 }
 
+// A frame still running asks for more TVB and gpu-srv submits nothing more: service() answers it (gpu-srv calls it
+// through hw_rest while idle), the frame finishes
+void test_grow_held(Rig& r) {
+    Env& e = r.e;
+    FakeFw& f = e.fw;
+    Inputs in;
+    make_inputs(in, 1, false, 0);
+    uint64_t seq = 0;
+    const char* why = nullptr;
+    f.run = false;
+    check(r.fw.submit_render(in.p, in.w, seq, &why), "held render");
+    const FakeFw::Cmd* ta = nullptr;
+    for (const auto& c : f.cmds)
+        if (c.cls == "WorkCommandTA") ta = &c;
+    if (!ta) return check(false, "a TA command");
+    am::Layout bm = f.lay("BufferManagerInfo"), bc = f.lay("BufferManagerBlockControl");
+    std::vector<uint8_t> b(bm.size);
+    e.rd(0, ta->get("buffer_mgr_addr"), b.data(), b.size());
+    const uint64_t ctl = am::get(bm, b.data(), "block_ctl_addr");
+    const uint32_t before = e.r32(ctl + bc.find("total")->offset);
+    std::vector<uint8_t> m(0x38, 0);
+    m[0] = 7, m[4] = kUserSlot, m[12] = 43;
+    const size_t d0 = f.dc.size();
+    post_event(e, m);
+    check(!r.fw.service(), "frame still running");
+    fw_tick(e);
+    EQ(e.r32(ctl + bc.find("total")->offset), before + 10, "blocks grown mid-frame");
+    check(f.dc.size() == d0 + 1 && am::get(f.lay("DC_GrowTVBAck"), f.dc.back().data(), "counter") == 43,
+          "GrowTVBAck without a submit or wait");
+    check(!r.fw.passed(seq) || r.fw.lost(), "frame held until the firmware runs it");
+    f.run = true;
+    fw_tick(e);
+    check(r.fw.service(), "idle once the frame finished");
+    check(r.fw.passed(seq), "held render passed");
+}
+
 void test_fault(Rig& r) {
     Env& e = r.e;
     FakeFw& f = e.fw;
@@ -918,6 +954,7 @@ void test_lost(Rig& r) {
     check(!r.fw.wait(seq, 50), "wait times out");
     check(r.fw.lost(), "device lost after the timeout");
     check(r.fw.passed(seq), "lost work counts as passed");
+    check(r.fw.service(), "a lost device keeps nobody awake");
     check(!r.fw.submit_render(in.p, in.w, seq, &why), "no submits once lost");
 }
 
@@ -1152,6 +1189,7 @@ void run_combo(const Combo& c) {
     test_msaa(r);
     test_stamps(r);
     test_grow_tvb(r);
+    test_grow_held(r);
     test_fault(r);
     test_rejects(r);
     test_lost(r);
