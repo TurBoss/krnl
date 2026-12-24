@@ -29,7 +29,7 @@ shader IR (`gpu/core/shader`), encoders of the descriptors and command words, im
 | `desc.h`, `desc.cc` | Texture, render target (PBE), sampler, border, scissor, depth bias, varying (CF) bindings, PPP state, VDM stream (state, draws, barrier, link, terminate), USC words |
 | `format.h`, `format.cc` | `abi::PipeFmt` to hardware channels, type, sampling and store swizzles, tile buffer format |
 | `layout.h`, `layout.cc` | GPU tiled, twiddled and linear miptrees, compression metadata, CPU tile/detile, tile buffer layout |
-| `encode.h`, `encode.cc` | Draw encoder: program variants per key, uniforms, texture/sampler state, CF bindings, USC words, PPP state, VDM draws; passes with scissor/depth bias arrays, end-of-tile and clear background programs |
+| `encode.h`, `encode.cc` | Draw encoder: program variants per key, uniforms, texture/sampler state, CF bindings, USC words, PPP state, VDM draws; passes with scissor/depth bias arrays, end-of-tile and background (clear, load) programs, ZLS words, depth/stencil layout |
 | `hooks.h`, `hooks.cc` | `attach_pipe(FbDev, Backend)`: pipe hooks (caps, formats, shaders, draw, clear, fences, twiddled texture upload/readback) over a render submission backend |
 | `test/encode_test.cc`, `run_encode.sh` | Draws encoded into mock GPU memory, decoded by hand from cmdbuf.xml; the referenced vertex, fragment, end-of-tile and background programs run on the interpreter with the inputs the decoded bindings select |
 | `test/desc_test.cc`, `run_desc.sh` | Encoders against hand-decoded fields and bytes; layouts against Mesa's tables measured on Metal |
@@ -86,8 +86,17 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   entries accumulate per pass for the render command. Program variants are cached per key, compile errors too.
 - End-of-tile program: per target the tile buffer offset into r1 and `image_write_block` through the target's PBE
   descriptor (texture state register = target), USC unk 2 = 0 and registers unk 4 = 0 as Mesa's background/EOT
-  programs (agx_state.c:3209-3221). A colour clear at the start of a pass is a background program storing the clear
-  value with `st_tile`; depth and stencil clears are recorded in the pass for the firmware's ZLS setup.
+  programs (agx_state.c:3209-3221).
+- Background program (agx_bg_eot.c:65-130, agx_state.c:3053-3247): cleared colour targets get the clear value, the
+  others their previous contents: `texture_load` at `get_sr` 80/81 (LOD register 0) through a texture descriptor of
+  the target's level and layer (texture state register = target, one clamped pixel-coordinate sampler), then
+  `st_tile` with the target's tile format. Counts set the "Unknown" bits 16-31 as Mesa does for background programs.
+  A second program loads every target for partial renders (`PassWords::partial_bg_usc`); the end of tile is shared.
+- Depth/stencil: BOs in the driver layout only (`pipe_zs_size`): a GPU-tiled Z16 or Z32F plane (Z24 stored as
+  Z32F, z24 / (2^24 - 1), exact both ways), then a page-aligned S8 plane. `PassWords::zls` carries the ZLS control
+  (load unless cleared, store always), plane addresses and strides, ZLS pixels, clear depth (Z16 as unorm with the
+  integer flag) and 0x300 | clear stencil. A pass with a clear processes empty tiles. `zs_copy` converts between
+  packed rows and the planes for `pipe_tex_read/write`.
 - The pipe hooks are installed by `attach_pipe` once a `Backend` submits render commands; until then gpu-srv keeps
   its software pipeline (`driver.cc` leaves `hw_3d_accel` off).
 
@@ -105,13 +114,11 @@ geometry/tessellation/compute stages, and register pressure past 127 registers (
 
 ## Open before attach_pipe
 
-- Firmware render command (TA + 3D) with the pass words: VDM stream, scissor and depth bias arrays, tile size,
-  background/end-of-tile USC (Mesa ORs 4, or 8 for four targets and more, into the background USC address),
-  ZLS (depth/stencil load, store, clear), tiled vertex buffer and buffer manager; the backend memory model
-  (pass memory, shader heap window, gpu-srv buffers in the UAT).
-- Load background program (texture load of the previous contents for passes without a full clear), blending and
-  colour masks in the fragment shader (`ld_tile`), occlusion queries (visibility buffer), sampler LOD bias,
-  custom border colours (extended samplers), depth/stencil textures and targets in the driver layout, compression.
+- Firmware render command (TA + 3D) from the pass words: VDM stream, scissor and depth bias arrays, tile size,
+  background, partial background and end-of-tile USC (Mesa ORs 4, or 8 for four targets and more, into the
+  background USC address, 4 into the others), ZLS words, tiled vertex buffer and buffer manager; the backend memory
+  model (pass memory, shader heap window, gpu-srv buffers in the UAT).
+- Lossless compression of targets and depth (kept off while the CPU copies tile and detile).
 
 ## UNVERIFIED
 
@@ -129,6 +136,10 @@ geometry/tessellation/compute stages, and register pressure past 127 registers (
   `zs_emit` ordering against `st_tile`.
 - CF binding slot space (W 0, Z 1, varyings from 2) and the UVS grouping as Mesa uses them; whether r5/r6 hold
   base vertex / base instance, iter centre vs centroid.
+- Background loads with 32-bit pixel coordinates (Mesa reads 16-bit ones) and texture_load LOD 0 relative to the
+  descriptor's first level; the depth/stencil layer stride field for single layers (pages - 1 clamped at 0, Mesa
+  computes it unclamped); ZLS without compression; the interpreter's tile buffer format conversions (norm formats
+  round to nearest even, integers keep their low bits).
 - `image_write_block` fields Mesa sets without explanation (bit 31, 9 at bit 43, bit 67), the background program's
   `wait_pix` sequence, front face winding with the framebuffer's y down, PPP fragment face 2 as a disable ANDed with
   the face word (agx_helpers.h:180).

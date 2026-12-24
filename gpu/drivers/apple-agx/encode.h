@@ -31,6 +31,19 @@ bool tex_layout(abi::PipeFmt fmt, abi::PipeTexTarget target, uint32_t w, uint32_
                 uint32_t samples, layout::Layout& l);
 bool tex_layout(const gpu::pipe::Texture& t, layout::Layout& l);
 
+// Driver layout of depth/stencil BOs (FbDev::pipe_zs_size): a GPU-tiled depth plane (Z16, or Z32F also for Z24),
+// then a page-aligned S8 plane for formats with stencil
+struct ZsLayout {
+    bool depth = false, stencil = false;
+    bool z16 = false;
+    layout::Layout z, s;
+    uint64_t s_offset = 0, size = 0;
+};
+bool zs_layout(abi::PipeFmt fmt, uint32_t width, uint32_t height, ZsLayout& l);
+// CPU copy between packed rows of fmt (pipe_tex_write data) and the planes of image; src writes, else dst reads
+bool zs_copy(const ZsLayout& l, abi::PipeFmt fmt, uint8_t* image, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+             const uint8_t* src, uint8_t* dst);
+
 struct Variant;
 // gpu::pipe::Shader of the driver: variants compiled per key at draw time from State::vs_ir / fs_ir
 struct Shader {
@@ -59,14 +72,31 @@ struct Pass {
     uint32_t draws = 0;
 };
 
+// Depth/stencil load and store of a pass for the render command (agx_pipe.c:1244-1356)
+struct Zls {
+    uint64_t control = 0;              // desc::zls_control
+    uint64_t z_base = 0, s_base = 0;   // 0: no such plane
+    uint32_t z_stride = 0, s_stride = 0; // ((layer stride in pages - 1) << 14) | 1
+    uint32_t pixels = 0;               // desc::zls_pixels, 0 without a depth/stencil target
+    uint32_t bg_depth = 0;             // isp_bgobjdepth: clear depth as float bits, Z16 as a unorm value
+    uint32_t bg_vals = 0;              // isp_bgobjvals: 0x300 | clear stencil
+    bool depth_int = false;            // DRM_ASAHI_RENDER_DBIAS_IS_INT (Z16)
+};
+
 // Uploaded words of a finished pass
 struct PassWords {
     uint64_t vdm = 0;
     uint64_t scissors = 0, depth_bias = 0;
     uint64_t eot_usc = 0;      // USC words of the end-of-tile program, offset from usc_base
     uint32_t eot_counts = 0;   // its register counts (desc::counts_word)
-    uint64_t bg_usc = 0;       // background program clearing the colour targets, 0: none (no colour clear)
+    // Background program: cleared colour targets get the clear value, the others their previous contents
+    uint64_t bg_usc = 0;
     uint32_t bg_counts = 0;
+    // Partial render (the firmware stores and reloads tiles mid-pass): every target loaded; end of tile as eot_usc
+    uint64_t partial_bg_usc = 0;
+    uint32_t partial_bg_counts = 0;
+    Zls zls;
+    bool process_empty_tiles = false; // a clear is stored: tiles without draws run the programs too
 };
 
 // False with why set for targets the encoder cannot render to

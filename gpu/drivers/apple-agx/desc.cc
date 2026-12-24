@@ -234,6 +234,41 @@ uint32_t counts_word(const Counts& c, Pack* err) {
     k.f(9, 3, static_cast<uint32_t>(c.samplers));
     k.groups(12, 4, c.preshader, 16);
     k.f(16, 7, c.cf_bindings);
+    if (c.background) {
+        if (c.cf_bindings) k.ok = false;
+        k.f(16, 16, 0xffff);
+    }
+    if (err && !k.ok) err->ok = false;
+    return static_cast<uint32_t>(w[0]) | static_cast<uint32_t>(w[1]) << 8 | static_cast<uint32_t>(w[2]) << 16 |
+           static_cast<uint32_t>(w[3]) << 24;
+}
+
+uint64_t zls_control(const ZlsControl& z) {
+    uint8_t w[8] = {};
+    Pack k(w, 8);
+    k.f(1, 1, static_cast<uint32_t>(z.z_tiling));
+    k.b(2, z.z_compress);
+    k.f(3, 1, static_cast<uint32_t>(z.s_tiling));
+    k.b(4, z.s_compress);
+    k.f(5, 1, static_cast<uint32_t>(z.z_tiling));
+    k.b(6, z.z_compress);
+    k.f(7, 1, static_cast<uint32_t>(z.s_tiling));
+    k.b(8, z.s_compress);
+    k.b(14, z.s_load);
+    k.b(15, z.z_load);
+    k.b(18, z.s_store);
+    k.b(19, z.z_store);
+    k.f(25, 2, static_cast<uint32_t>(z.z_format));
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= uint64_t{w[i]} << (8 * i);
+    return v;
+}
+
+uint32_t zls_pixels(uint32_t width, uint32_t height, Pack* err) {
+    uint8_t w[4];
+    Pack k(w, 4);
+    k.minus1(0, 15, width);
+    k.minus1(15, 15, height);
     if (err && !k.ok) err->ok = false;
     return static_cast<uint32_t>(w[0]) | static_cast<uint32_t>(w[1]) << 8 | static_cast<uint32_t>(w[2]) << 16 |
            static_cast<uint32_t>(w[3]) << 24;

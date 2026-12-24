@@ -113,9 +113,27 @@ uint64_t tex_size(FbDev*, const pp::Texture& t) {
 }
 uint64_t tex_align(FbDev*, const pp::Texture&) { return layout::kPage; }
 
+uint64_t zs_size(FbDev*, abi::PipeFmt f, uint32_t w, uint32_t h, uint32_t) {
+    enc::ZsLayout l;
+    return enc::zs_layout(f, w, h, l) ? l.size : 0;
+}
+uint64_t zs_align(FbDev*, abi::PipeFmt, uint32_t, uint32_t, uint32_t) { return layout::kPage; }
+
+// CPU copies between packed rows and the depth/stencil planes, after the queued GPU work
+bool zs_copy(FbDev* self, const pp::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
+             uint32_t h, const uint8_t* src, uint8_t* dst) {
+    enc::ZsLayout l;
+    if (level || layer || !enc::zs_layout(t.fmt, t.width, t.height, l)) return false;
+    uint8_t* image = g_pipe->b.cpu(g_pipe->b.gpu.ctx, t.mem.vram);
+    if (!image) return false;
+    wait_idle(self);
+    return enc::zs_copy(l, t.fmt, image, x, y, w, h, src, dst);
+}
+
 // CPU copies between packed rows and the twiddled layout, after the queued GPU work
 bool tex_copy(FbDev* self, const pp::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w,
               uint32_t h, const uint8_t* src, uint8_t* dst) {
+    if (t.driver_zs) return zs_copy(self, t, level, layer, x, y, w, h, src, dst);
     layout::Layout l;
     fmt::Info fi;
     if (!enc::tex_layout(t, l) || !fmt::info(t.fmt, fi) || level >= l.levels) return false;
@@ -144,6 +162,7 @@ bool attach_pipe(FbDev& dev, const Backend& b) {
     dev.pipe_draw = draw, dev.pipe_draw_supported = draw_supported, dev.pipe_clear = clear;
     dev.hw_fence = fence, dev.hw_fence_passed = fence_passed, dev.hw_wait_idle = wait_idle, dev.hw_flush = hw_flush;
     dev.pipe_tex_size = tex_size, dev.pipe_tex_align = tex_align;
+    dev.pipe_zs_size = zs_size, dev.pipe_zs_align = zs_align;
     dev.pipe_tex_write = [](FbDev* self, const pp::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y,
                             uint32_t w, uint32_t h, const void* data) {
         return tex_copy(self, t, level, layer, x, y, w, h, static_cast<const uint8_t*>(data), nullptr);

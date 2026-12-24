@@ -629,6 +629,7 @@ bool state_ok(const pp::State& st, const pp::Draw& d, const char** why) {
     if (st.rs.clip_mask) return fail(why, "clip distances");
     if (st.ds.bounds) return fail(why, "depth bounds");
     if (st.stencil.valid()) return fail(why, "separate stencil target");
+    if (st.zs.valid() && !st.zs.driver_zs) return fail(why, "depth/stencil target not in the driver layout");
     constexpr uint32_t kUnsupportedRs = abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth | abi::kPipeRsLineStipple |
                                         abi::kPipeRsPolyStipple | abi::kPipeRsTwoSide | abi::kPipeRsClampFragColor;
     if (st.rs.flags & kUnsupportedRs) return fail(why, "rasterizer mode");
@@ -714,41 +715,140 @@ uint64_t align_code(gpu::Vec<uint8_t>& code) {
     return code.resize(align_up(n, kCodeAlign)) ? code.size() : 0;
 }
 
-// Background program of a colour clear: the clear value into every target's tile buffer bytes, written as the
-// fragment shaders write (agx_compile.c agx_emit_fragment_out); UNVERIFIED on hardware
-bool background(const Gpu& g, const Pass& p, PassWords& w, const char** why) {
-    w.bg_usc = w.bg_counts = 0;
-    if (!(p.clear & abi::kPipeClearColor)) return true;
+// Texture descriptor of a render target for the background program's loads: the surface's level and layer
+bool surface_texture(const Gpu& g, const pp::Surface& s, uint8_t out[desc::kTextureBytes], const char** why) {
+    fmt::Info fi;
+    if (!fmt::info(s.fmt, fi) || !fi.renderable) return fail(why, "render target format");
+    desc::Texture d;
+    d.dim = desc::TexDim::k2D;
+    d.channels = fi.channels, d.type = fi.type, d.srgb = fi.srgb;
+    d.srgb_2ch = fi.srgb && pp::fmt_info(s.fmt).comps == 2;
+    static constexpr uint8_t kIdentity[4] = {abi::kPipeSwzR, abi::kPipeSwzG, abi::kPipeSwzB, abi::kPipeSwzA};
+    fmt::compose(fi, kIdentity, d.swz);
+    d.width = s.width, d.height = s.height;
+    const uint64_t base = g.va(g.ctx, s.mem.vram);
+    if (s.tiling) {
+        layout::Layout l;
+        if (!tex_layout(s.fmt, s.target, s.tex_width, s.tex_height, s.depth, s.levels, 1, l) || s.level >= l.levels)
+            return fail(why, "render target layout");
+        d.layout = desc::Layout::kGpu;
+        d.width = s.tex_width, d.height = s.tex_height;
+        d.first_level = d.last_level = s.level;
+        d.mipmapped = l.levels > 1, d.page_aligned_layers = l.page_aligned_layers;
+        d.address = base + uint64_t{s.layer} * l.layer_stride;
+    } else {
+        d.layout = desc::Layout::kLinear;
+        d.linear_stride = s.pitch;
+        d.address = base;
+    }
+    if (!desc::pack_texture(d, out)) return fail(why, "render target texture descriptor");
+    return true;
+}
+
+// Background program (agx_bg_eot.c:65-130): targets in clear get the clear value, those in load their previous
+// contents by texture_load at the pixel position, both written as fragment shaders write (agx_compile.c
+// agx_emit_fragment_out). UNVERIFIED on hardware.
+bool background(const Gpu& g, const Pass& p, uint32_t load, uint32_t clear, uint64_t& usc, uint32_t& counts,
+                const char** why) {
+    usc = counts = 0;
+    if (!load && !clear) return true;
+    if (load && p.samples > 1) return fail(why, "multisampled tile load");
     gpu::Vec<uint8_t> code;
     isa::Emitter e(code);
-    constexpr uint32_t kColour = 2; // r2..r5
-    for (uint32_t k = 0; k < 4; ++k) e.mov_imm(isa::d32(kColour + k), p.clear_bits[k]);
+    constexpr uint32_t kPos = 1, kLod = 6, kTexel = 4, kColour = 8; // r1-r2, r3l, r4-r7, r8-r11
+    if (load) {
+        e.get_sr(isa::d32(kPos), isa::Sr::kThreadPosInGridX);
+        e.get_sr(isa::d32(kPos + 1), isa::Sr::kThreadPosInGridY);
+        e.mov_imm(isa::d16(kLod), 0);
+    }
+    if (clear)
+        for (uint32_t k = 0; k < 4; ++k) e.mov_imm(isa::d32(kColour + k), p.clear_bits[k]);
+    uint32_t ntex = 0;
+    for (uint32_t i = 0; i < p.ncolor; ++i)
+        if (load >> i & 1) ntex = i + 1;
+    uint64_t tex_va = 0, samp_va = 0;
+    uint8_t *tex_cpu = nullptr, *samp_cpu = nullptr;
+    if (ntex && (!g.alloc(g.ctx, uint64_t{ntex} * desc::kTextureBytes, kDescAlign, false, tex_va, tex_cpu) ||
+                 !g.alloc(g.ctx, desc::kSamplerBytes, kDescAlign, false, samp_va, samp_cpu)))
+        return fail(why, "out of pass memory");
     bool first = true;
     for (uint32_t i = 0; i < p.ncolor; ++i) {
-        if (!p.color[i].valid()) continue;
+        if (!(load >> i & 1) && !(clear >> i & 1)) continue;
         fmt::Info fi;
         if (!fmt::info(p.color[i].fmt, fi)) return fail(why, "render target format");
+        const uint32_t comps = pp::fmt_info(p.color[i].fmt).comps, mask = (1u << (comps ? comps : 4u)) - 1u;
+        if (load >> i & 1) {
+            if (!surface_texture(g, p.color[i], tex_cpu + i * desc::kTextureBytes, why)) return false;
+            isa::Emitter::Tex t;
+            t.load = true, t.d = isa::d32(kTexel), t.mask = mask, t.coords = isa::r32(kPos), t.dim = isa::TexDim::k2D;
+            t.lod = isa::LodMode::kLodReg, t.lod_reg = isa::r16(kLod), t.texture = i, t.sampler = 0;
+            e.texture(t);
+            e.wait(0);
+        }
         if (first) e.wait_pix(0x200, 3), e.wait_pix(0xc, 0);
         else e.wait_pix(0x4, 0);
         first = false;
-        e.st_tile(fi.tib, 0xf, isa::r32(kColour), p.tib.offset[i]);
+        e.st_tile(fi.tib, mask, isa::r32(load >> i & 1 ? kTexel : kColour), p.tib.offset[i]);
     }
     e.stop();
+    if (ntex) {
+        // One sampler for all, as Mesa's (agx_state.c:3176-3190); texture_load does not filter
+        desc::Sampler sd;
+        sd.min_lod = 0.0f, sd.max_lod = 14.0f, sd.mag = desc::Filter::kLinear, sd.min = desc::Filter::kNearest;
+        for (desc::Wrap& w : sd.wrap) w = desc::Wrap::kClampToEdge;
+        sd.pixel_coords = true;
+        if (!desc::pack_sampler(sd, samp_cpu)) return fail(why, "sampler descriptor");
+    }
     uint64_t va = 0, off = 0;
     if (code.failed() || !align_code(code)) return fail(why, "out of memory");
     if (!upload(g, code.data(), code.size(), kCodeAlign, true, va) || !usc_offset(g, va, off))
         return fail(why, "out of pass memory");
     gpu::Vec<uint8_t> words;
     desc::Usc u(words);
+    if (ntex) u.texture(0, ntex, tex_va), u.sampler(0, 1, samp_va);
     u.shared(tib_shared(p.tib));
     u.shader(off, false, desc::UscStage::kBackgroundEot);
-    u.registers(2 * (kColour + 4), false, false);
+    u.registers(2 * (clear ? kColour + 4 : kTexel + 4), false, false);
     u.no_preshader();
-    if (!finish_usc(g, u, words, w.bg_usc, why)) return false;
+    if (!finish_usc(g, u, words, usc, why)) return false;
     desc::Counts c;
+    c.textures = ntex, c.samplers = sampler_states(ntex ? 1 : 0), c.background = true;
     desc::Pack err{nullptr, 0};
-    w.bg_counts = desc::counts_word(c, &err);
+    counts = desc::counts_word(c, &err);
     return err.ok ? true : fail(why, "background counts");
+}
+
+// Layer stride field of the depth and stencil buffers (agx_pipe.c:1289); one layer here
+uint32_t zls_stride(const layout::Layout& l) {
+    const uint64_t pages = l.layer_stride / layout::kPage;
+    return static_cast<uint32_t>((pages ? pages - 1 : 0) << 14) | 1u;
+}
+
+bool zls(const Gpu& g, const Pass& p, Zls& z, const char** why) {
+    z = Zls{};
+    z.bg_vals = 0x300; // agx_pipe.c:1256
+    if (!p.zs.valid()) return true;
+    ZsLayout l;
+    if (!p.zs.driver_zs || !zs_layout(p.zs.fmt, p.zs.width, p.zs.height, l)) return fail(why, "depth/stencil layout");
+    const uint64_t base = g.va(g.ctx, p.zs.mem.vram);
+    desc::ZlsControl c;
+    if (l.depth) {
+        c.z_store = true, c.z_load = !(p.clear & abi::kPipeClearDepth);
+        c.z_format = l.z16 ? desc::ZlsFormat::k16 : desc::ZlsFormat::k32F;
+        z.z_base = base, z.z_stride = zls_stride(l.z);
+        const float d = p.clear_depth < 0.0f ? 0.0f : p.clear_depth > 1.0f ? 1.0f : p.clear_depth;
+        if (l.z16) z.bg_depth = static_cast<uint32_t>(d * 65535.0f + 0.5f), z.depth_int = true;
+        else __builtin_memcpy(&z.bg_depth, &p.clear_depth, 4);
+    }
+    if (l.stencil) {
+        c.s_store = true, c.s_load = !(p.clear & abi::kPipeClearStencil);
+        z.s_base = base + l.s_offset, z.s_stride = zls_stride(l.s);
+        z.bg_vals |= p.clear_stencil;
+    }
+    z.control = desc::zls_control(c);
+    desc::Pack err{nullptr, 0};
+    z.pixels = desc::zls_pixels(p.width, p.height, &err);
+    return err.ok ? true : fail(why, "depth/stencil size");
 }
 
 } // namespace
@@ -770,6 +870,74 @@ bool tex_layout(PipeFmt f, abi::PipeTexTarget target, uint32_t w, uint32_t h, ui
 
 bool tex_layout(const pp::Texture& t, layout::Layout& l) {
     return tex_layout(t.fmt, t.target, t.width, t.height, t.depth, t.levels, t.samples, l);
+}
+
+bool zs_layout(PipeFmt f, uint32_t width, uint32_t height, ZsLayout& l) {
+    l = ZsLayout{};
+    fmt::Info fi;
+    if (!fmt::info(f, fi) || (!fi.depth && !fi.stencil)) return false;
+    l.depth = fi.depth, l.stencil = fi.stencil, l.z16 = f == PipeFmt::kZ16Unorm;
+    layout::Desc d;
+    d.tiling = layout::Tiling::kGpu;
+    d.width = width ? width : 1, d.height = height ? height : 1;
+    d.zs = d.renderable = true;
+    if (l.depth) {
+        d.bytes = l.z16 ? 2 : 4;
+        if (!layout::make(d, l.z)) return false;
+        l.size = l.z.size;
+    }
+    if (l.stencil) {
+        d.bytes = 1;
+        if (!layout::make(d, l.s)) return false;
+        l.s_offset = align_up(l.size, layout::kPage);
+        l.size = l.s_offset + l.s.size;
+    }
+    return true;
+}
+
+bool zs_copy(const ZsLayout& l, PipeFmt fmt, uint8_t* image, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+             const uint8_t* src, uint8_t* dst) {
+    const uint32_t bytes = pp::fmt_info(fmt).bytes;
+    const uint32_t zw = l.depth ? layout::el_w(l.z, 0) : layout::el_w(l.s, 0), zh = l.depth ? layout::el_h(l.z, 0) : layout::el_h(l.s, 0);
+    if (!bytes || uint64_t{x} + w > zw || uint64_t{y} + h > zh) return false;
+    for (uint32_t j = 0; j < h; ++j)
+        for (uint32_t i = 0; i < w; ++i) {
+            const size_t at = (size_t{j} * w + i) * bytes;
+            uint8_t* z = l.depth ? image + layout::offset(l.z, 0, 0, x + i, y + j) : nullptr;
+            uint8_t* st = l.stencil ? image + l.s_offset + layout::offset(l.s, 0, 0, x + i, y + j) : nullptr;
+            switch (fmt) {
+            case PipeFmt::kZ16Unorm:
+            case PipeFmt::kZ32Float:
+                if (src) __builtin_memcpy(z, src + at, bytes);
+                else __builtin_memcpy(dst + at, z, bytes);
+                break;
+            case PipeFmt::kZ24UnormS8Uint: { // Z32F plane: z24 / (2^24 - 1)
+                if (src) {
+                    const uint32_t v = rd32(src + at);
+                    const float d = static_cast<float>(v & 0xffffffu) / 16777215.0f;
+                    __builtin_memcpy(z, &d, 4);
+                    *st = static_cast<uint8_t>(v >> 24);
+                } else {
+                    float d;
+                    __builtin_memcpy(&d, z, 4);
+                    d = d > 0.0f ? (d < 1.0f ? d : 1.0f) : 0.0f;
+                    // in double: float rounds the products near 2^24 to even
+                    wr32(dst + at, static_cast<uint32_t>(static_cast<double>(d) * 16777215.0 + 0.5) | static_cast<uint32_t>(*st) << 24);
+                }
+                break;
+            }
+            case PipeFmt::kZ32FloatS8X24Uint:
+                if (src) __builtin_memcpy(z, src + at, 4), *st = src[at + 4];
+                else __builtin_memcpy(dst + at, z, 4), dst[at + 4] = *st, dst[at + 5] = dst[at + 6] = dst[at + 7] = 0;
+                break;
+            case PipeFmt::kS8Uint:
+                if (src) *st = src[at];
+                else dst[at] = *st;
+                break;
+            default: return false;
+            }
+        }
+    return true;
 }
 
 Shader* shader_create(const sh::Module& m) {
@@ -800,6 +968,9 @@ bool pass_begin(const pp::State& st, Pass& p, const char** why) {
         if (!p.height || st.color[i].height < p.height) p.height = st.color[i].height;
     }
     p.zs = st.zs;
+    ZsLayout zl;
+    if (st.zs.valid() && (!st.zs.driver_zs || !zs_layout(st.zs.fmt, st.zs.width, st.zs.height, zl)))
+        return fail(why, "depth/stencil target not in the driver layout");
     if (st.zs.valid()) {
         if (!p.width || st.zs.width < p.width) p.width = st.zs.width;
         if (!p.height || st.zs.height < p.height) p.height = st.zs.height;
@@ -1012,7 +1183,13 @@ bool pass_end(const Gpu& g, Pass& p, PassWords& w, const char** why) {
     desc::Pack err{nullptr, 0};
     w.eot_counts = desc::counts_word(c, &err);
     if (!err.ok) return fail(why, "end-of-tile counts");
-    return background(g, p, w, why);
+    uint32_t targets = 0;
+    for (uint32_t i = 0; i < p.ncolor; ++i)
+        if (p.color[i].valid()) targets |= 1u << i;
+    const uint32_t clear = p.clear & abi::kPipeClearColor ? targets : 0u;
+    w.process_empty_tiles = p.clear != 0; // agx_pipe.c:1404: a clear that is stored, every target is
+    return background(g, p, targets & ~clear, clear, w.bg_usc, w.bg_counts, why) &&
+           background(g, p, targets, 0, w.partial_bg_usc, w.partial_bg_counts, why) && zls(g, p, w.zls, why);
 }
 
 } // namespace fb::apple_agx::enc

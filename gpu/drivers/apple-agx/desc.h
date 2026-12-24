@@ -151,8 +151,21 @@ struct Counts {
     SamplerStates samplers = SamplerStates::kNone;
     uint32_t preshader = 0; // groups of 16
     uint32_t cf_bindings = 0; // fragment shaders
+    bool background = false;  // "Unknown" bits 16-31 all set, as Mesa sets them for background programs (agx_state.c:3245)
 };
 uint32_t counts_word(const Counts& c, Pack* err);
+
+// Depth and stencil load/store of the render command (cmdbuf.xml:1100-1132)
+enum class ZlsFormat : uint8_t { k32F = 0, k16 = 2 };
+enum class ZlsTiling : uint8_t { kGpu = 0, kTwiddled = 1 };
+struct ZlsControl {
+    bool z_load = false, z_store = false, s_load = false, s_store = false;
+    bool z_compress = false, s_compress = false; // load and store alike (agx_helpers.h:123, 137)
+    ZlsTiling z_tiling = ZlsTiling::kGpu, s_tiling = ZlsTiling::kGpu;
+    ZlsFormat z_format = ZlsFormat::k32F;
+};
+uint64_t zls_control(const ZlsControl& z);
+uint32_t zls_pixels(uint32_t width, uint32_t height, Pack* err); // CR ISP ZLS Pixels
 
 // PPP state (cmdbuf.xml:419-641): blocks follow the header in the order of its bits
 struct FragmentFace {

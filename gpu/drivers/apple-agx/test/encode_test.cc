@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -497,7 +498,234 @@ void t_draw_end_to_end() {
             check_eq("pbe buffer", bits(pbe, 64, 36) << 4, kVramVa + kTarget);
         }
     }
-    check("no clear, no background program", !w.bg_usc);
+    check("no clear: background program loads", w.bg_usc && w.partial_bg_usc);
+    check_eq("no depth target: no ZLS", w.zls.control | w.zls.z_base | w.zls.pixels, 0);
+    check_eq("background object values", w.zls.bg_vals, 0x300);
+    check("nothing cleared, empty tiles skipped", !w.process_empty_tiles);
+}
+
+// texture_load as the descriptor decoded by hand (cmdbuf.xml:283) selects: texel (x, y) of its first level
+struct TexModel {
+    const Mock& m;
+    uint64_t descs = 0;
+    int calls = 0, bad = 0;
+    void operator()(const agxsim::TexCall& c, uint32_t out[4]) {
+        ++calls;
+        const uint8_t* d = m.at(descs + 24 * c.texture, 24);
+        if (!d || !c.load || c.dim != 2 || c.lod_mode != 6 || c.lod_raw != 0) {
+            ++bad;
+            return;
+        }
+        const uint32_t lay = uint32_t(bits(d, 4, 2)), ch = uint32_t(bits(d, 6, 7)), type = uint32_t(bits(d, 13, 3));
+        const uint32_t w = uint32_t(bits(d, 28, 14)) + 1, h = uint32_t(bits(d, 42, 14)) + 1, first = uint32_t(bits(d, 56, 4));
+        const uint64_t addr = bits(d, 66, 36) << 4;
+        const uint32_t bytes = ch == 0x28 ? 4 : ch == 0x38 ? 16 : 0, x = c.coord[0], y = c.coord[1];
+        if (!bytes || x >= w || y >= h) {
+            ++bad;
+            return;
+        }
+        uint64_t off = 0;
+        if (lay == 0) {
+            off = uint64_t{y} * ((bits(d, 110, 18) << 4) + 16) + uint64_t{x} * bytes;
+        } else {
+            layout::Desc ld;
+            ld.width = w, ld.height = h, ld.bytes = bytes, ld.renderable = true;
+            ld.levels = first + 1;
+            layout::Layout l;
+            if (lay != 2 || !layout::make(ld, l)) {
+                ++bad;
+                return;
+            }
+            off = layout::offset(l, 0, first, x, y);
+        }
+        const uint8_t* p = m.at(addr + off, bytes);
+        if (!p) {
+            ++bad;
+            return;
+        }
+        uint32_t v[6] = {};
+        for (uint32_t k = 0; k < 4; ++k) v[k] = bytes == 4 ? u(float(p[k]) / 255.0f) : w32(p + 4 * k);
+        v[4] = type == 4 ? u(1.0f) : u(1.0f), v[5] = 0;
+        for (uint32_t k = 0; k < 4; ++k) out[k] = v[bits(d, 16 + 3 * k, 3) < 6 ? bits(d, 16 + 3 * k, 3) : 5];
+    }
+};
+
+uint8_t texel8(uint32_t x, uint32_t y, uint32_t c) { return static_cast<uint8_t>(x * 3 + y * 5 + c * 7 + 1); }
+float texel32(uint32_t x, uint32_t y, uint32_t c) { return 0.25f * float(x) - 0.5f * float(y) + float(c); }
+
+// A pass without a full clear restores both targets: RGBA8 in the GPU layout, RGBA32F linear
+void t_load_pass() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    constexpr uint32_t kTiled = 0x40000;
+    layout::Layout tl;
+    check("tiled target layout", enc::tex_layout(abi::PipeFmt::kR8G8B8A8Unorm, abi::PipeTexTarget::k2D, kW, kH, 1, 1, 1, tl));
+    st.ncolor = 2;
+    st.color[1] = st.color[0];
+    pp::Surface& t0 = st.color[0];
+    t0 = pp::Surface{};
+    t0.mem = {kTiled, tl.size};
+    t0.width = kW, t0.height = kH, t0.fmt = abi::PipeFmt::kR8G8B8A8Unorm, t0.tiling = 1;
+    t0.tex_width = kW, t0.tex_height = kH, t0.levels = 1;
+    for (uint32_t y = 0; y < kH; ++y)
+        for (uint32_t x = 0; x < kW; ++x)
+            for (uint32_t c = 0; c < 4; ++c) {
+                fx.mock.vram[kTiled + layout::offset(tl, 0, 0, x, y) + c] = texel8(x, y, c);
+                const float v = texel32(x, y, c);
+                std::memcpy(fx.mock.vram.data() + kTarget + y * kW * 16 + 16 * x + 4 * c, &v, 4);
+            }
+    enc::Pass pass;
+    const char* why = nullptr;
+    check("load pass begin", enc::pass_begin(st, pass, &why));
+    enc::PassWords w;
+    check("load pass end", enc::pass_end(fx.g, pass, w, &why));
+    if (!w.bg_usc) return;
+    // zero uniforms and preshader registers encode as one group (agx_pack_header.h:66)
+    check_eq("background counts: 2 textures, one sampler, unknown 0xffff", w.bg_counts,
+             1u << 1 | 1u << 4 | 1u << 9 | 1u << 12 | 0xffffu << 16);
+    for (int partial = 0; partial < 2; ++partial) {
+        const Usc bu = decode_usc(fx.mock, kUscBase + (partial ? w.partial_bg_usc : w.bg_usc));
+        check("load usc", bu.ok && bu.has_shader && bu.shared_used && bu.textures.size() == 1 && bu.samplers.size() == 1);
+        check_eq("load usc unk 2", bu.unk2, 0);
+        if (bu.textures.empty() || bu.samplers.empty()) return;
+        check_eq("two target textures", bu.textures[0].count, 2);
+        const uint8_t* smp = fx.mock.at(bu.samplers[0].buffer, 8);
+        check("sampler mapped", smp);
+        if (smp) {
+            check("sampler pixel coordinates", bits(smp, 38, 1));
+            check_eq("sampler clamp to edge", bits(smp, 29, 9), 0);
+        }
+        TexModel tm{fx.mock, bu.textures[0].buffer};
+        agxsim::Machine sim;
+        sim.lanes = 16;
+        sim.garbage(7);
+        for (uint32_t l = 0; l < 16; ++l) sim.sr_pos[0][l] = 13 + 9 * (l % 4), sim.sr_pos[1][l] = 2 + 7 * (l / 4);
+        sim.tex = std::ref(tm);
+        const bool ran = sim.run(code_at(fx.mock, kUscBase + bu.code));
+        check("load program runs", ran);
+        if (!ran) std::printf("  sim: %s\n", sim.err.c_str());
+        check("texture loads as the descriptors select", tm.calls == 32 && !tm.bad);
+        for (uint32_t l = 0; l < 16; ++l) {
+            const uint32_t x = sim.sr_pos[0][l], y = sim.sr_pos[1][l];
+            for (uint32_t c = 0; c < 4; ++c) {
+                auto a = sim.tile[l].find(pass.tib.offset[0] + c), b = sim.tile[l].find(pass.tib.offset[1] + 4 * c);
+                check_eq("rgba8 restored", a != sim.tile[l].end() ? a->second : ~0u, texel8(x, y, c));
+                check_eq("rgba32f restored", b != sim.tile[l].end() ? b->second : ~0u, u(texel32(x, y, c)));
+            }
+        }
+    }
+    // Cleared: the clear value in both, the partial render program still loads both
+    enc::Pass p2;
+    check("clear pass begin", enc::pass_begin(st, p2, &why));
+    pp::Clear c;
+    c.mask = abi::kPipeClearColor;
+    c.color[0] = 0.25f, c.color[3] = 1.0f;
+    check("clear recorded", enc::pass_clear(p2, st, c));
+    enc::PassWords w2;
+    check("clear pass end", enc::pass_end(fx.g, p2, w2, &why));
+    const Usc cu = decode_usc(fx.mock, kUscBase + w2.bg_usc);
+    check("clear: no textures", cu.ok && cu.textures.empty() && cu.samplers.empty());
+    check_eq("clear counts", w2.bg_counts, 1u << 1 | 1u << 4 | 1u << 12 | 0xffffu << 16);
+    check("partial render program loads", decode_usc(fx.mock, kUscBase + w2.partial_bg_usc).textures.size() == 1);
+    check("clear is stored: empty tiles processed", w2.process_empty_tiles);
+    agxsim::Machine cs;
+    cs.lanes = 4;
+    const bool ran = cs.run(code_at(fx.mock, kUscBase + cu.code));
+    check("clear program runs", ran);
+    if (ran) {
+        check_eq("rgba8 cleared red", cs.tile[1][p2.tib.offset[0]], 64);
+        check_eq("rgba8 cleared alpha", cs.tile[1][p2.tib.offset[0] + 3], 255);
+        check_eq("rgba32f cleared red", cs.tile[1][p2.tib.offset[1]], u(0.25f));
+    }
+}
+
+// Depth/stencil load, store and clear values of the render command (agx_pipe.c:1244-1356)
+void t_zls() {
+    Fixture fx;
+    pp::State& st = *fx.st;
+    constexpr uint32_t kZs = 0x80000;
+    enc::ZsLayout zl;
+    check("Z24S8 layout", enc::zs_layout(abi::PipeFmt::kZ24UnormS8Uint, kW, kH, zl) && zl.depth && zl.stencil && !zl.z16);
+    check_eq("stencil plane page aligned", zl.s_offset % layout::kPage, 0);
+    check("planes apart", zl.s_offset >= zl.z.size && zl.size >= zl.s_offset + kW * kH);
+    st.zs.mem = {kZs, zl.size};
+    st.zs.width = kW, st.zs.height = kH, st.zs.fmt = abi::PipeFmt::kZ24UnormS8Uint;
+    enc::Pass pass;
+    const char* why = nullptr;
+    pp::Draw d;
+    d.count = 3;
+    check("linear depth target declined", !enc::pass_begin(st, pass, &why) && !enc::supported(fx.g, st, d, &why));
+    st.zs.driver_zs = true;
+    check("depth pass begin", enc::pass_begin(st, pass, &why));
+    check("depth draw", enc::draw(fx.g, pass, st, d, &why));
+    enc::PassWords w;
+    check("depth pass end", enc::pass_end(fx.g, pass, w, &why));
+    // ZLS control (cmdbuf.xml:1110): S load 14, Z load 15, S store 18, Z store 19, Z format 25 (32F 0)
+    check_eq("load and store depth and stencil", w.zls.control, 1u << 14 | 1u << 15 | 1u << 18 | 1u << 19);
+    check_eq("depth base", w.zls.z_base, kVramVa + kZs);
+    check_eq("stencil base", w.zls.s_base, kVramVa + kZs + zl.s_offset);
+    check_eq("depth stride", w.zls.z_stride, 1);
+    check_eq("zls pixels", w.zls.pixels, (kW - 1) | (kH - 1) << 15);
+    check_eq("no clear depth", w.zls.bg_depth, u(1.0f));
+    check("no clear: empty tiles skipped", !w.process_empty_tiles);
+
+    enc::Pass p2;
+    check("cleared depth pass", enc::pass_begin(st, p2, &why));
+    pp::Clear c;
+    c.mask = abi::kPipeClearDepth | abi::kPipeClearStencil, c.depth = 0.25f, c.stencil = 7;
+    check("depth clear recorded", enc::pass_clear(p2, st, c));
+    enc::PassWords w2;
+    check("cleared pass end", enc::pass_end(fx.g, p2, w2, &why));
+    check_eq("store only", w2.zls.control, 1u << 18 | 1u << 19);
+    check_eq("clear depth", w2.zls.bg_depth, u(0.25f));
+    check_eq("clear stencil", w2.zls.bg_vals, 0x307);
+    check("depth clear stored: empty tiles processed", w2.process_empty_tiles);
+
+    st.zs.fmt = abi::PipeFmt::kZ16Unorm;
+    enc::Pass p3;
+    check("Z16 pass", enc::pass_begin(st, p3, &why) && enc::pass_clear(p3, st, c));
+    enc::PassWords w3;
+    check("Z16 pass end", enc::pass_end(fx.g, p3, w3, &why));
+    check_eq("Z16 store, format 16", w3.zls.control, 1u << 19 | 2u << 25);
+    check_eq("Z16 clear as unorm", w3.zls.bg_depth, 16384);
+    check("Z16 depth is an integer", w3.zls.depth_int && !w3.zls.s_base);
+}
+
+// CPU access to the depth/stencil planes: packed rows in, the same rows out, values in the planes
+void t_zs_copy() {
+    enc::ZsLayout l;
+    constexpr uint32_t kZw = 256, kZh = 64;
+    check("Z24S8 256x64", enc::zs_layout(abi::PipeFmt::kZ24UnormS8Uint, kZw, kZh, l));
+    std::vector<uint8_t> image(l.size), rows(kZw * kZh * 4), back(rows.size());
+    bool same = true;
+    // all depth values in steps of 0x41, with the extremes
+    for (uint32_t base = 0; base <= 0xffffffu; base += kZw * kZh * 0x41u) {
+        for (uint32_t i = 0; i < kZw * kZh; ++i) {
+            uint32_t z = base + i * 0x41u;
+            if (z > 0xffffffu) z = 0xffffffu;
+            if (i == 0) z = 0;
+            const uint32_t v = z | (i * 13u & 0xffu) << 24;
+            std::memcpy(&rows[4 * i], &v, 4);
+        }
+        enc::zs_copy(l, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 0, 0, kZw, kZh, rows.data(), nullptr);
+        enc::zs_copy(l, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 0, 0, kZw, kZh, nullptr, back.data());
+        same &= rows == back;
+    }
+    check("Z24S8 values survive the Z32F plane", same);
+    uint32_t v = 0x00abcdefu | 0x5au << 24;
+    enc::zs_copy(l, abi::PipeFmt::kZ24UnormS8Uint, image.data(), 3, 2, 1, 1, reinterpret_cast<const uint8_t*>(&v), nullptr);
+    float zf;
+    std::memcpy(&zf, image.data() + layout::offset(l.z, 0, 0, 3, 2), 4);
+    check_f("depth plane float", zf, float(0xabcdef) / 16777215.0f);
+    check_eq("stencil plane byte", image[l.s_offset + layout::offset(l.s, 0, 0, 3, 2)], 0x5a);
+    check("outside refused", !enc::zs_copy(l, abi::PipeFmt::kZ24UnormS8Uint, image.data(), kZw - 1, 0, 2, 1, rows.data(), nullptr));
+    enc::ZsLayout f;
+    check("Z32F_S8X24", enc::zs_layout(abi::PipeFmt::kZ32FloatS8X24Uint, 8, 8, f));
+    std::vector<uint8_t> im2(f.size), in(8 * 8 * 8), out(in.size());
+    for (size_t i = 0; i < in.size(); ++i) in[i] = (i % 8) >= 5 ? 0 : static_cast<uint8_t>(i * 7 + 3);
+    enc::zs_copy(f, abi::PipeFmt::kZ32FloatS8X24Uint, im2.data(), 0, 0, 8, 8, in.data(), nullptr);
+    enc::zs_copy(f, abi::PipeFmt::kZ32FloatS8X24Uint, im2.data(), 0, 0, 8, 8, nullptr, out.data());
+    check("Z32F_S8X24 round trip", in == out);
 }
 
 void t_variants_and_errors() {
@@ -547,6 +775,7 @@ void t_variants_and_errors() {
     check("background program", w.bg_usc);
     const Usc bu = decode_usc(fx.mock, kUscBase + w.bg_usc);
     check("background usc", bu.ok && bu.has_shader && bu.shared_used && bu.textures.empty());
+    check_eq("background counts unknown 0xffff", w.bg_counts >> 16, 0xffff);
     agxsim::Machine bsim;
     bsim.lanes = 4;
     const bool bg_ran = bsim.run(code_at(fx.mock, kUscBase + bu.code));
@@ -588,6 +817,9 @@ int main() {
     t_variants_and_errors();
     t_vertex_formats();
     t_tex_layout();
+    t_load_pass();
+    t_zls();
+    t_zs_copy();
     std::printf("encode_test: %d passed, %d failed\n", passed, failed);
     return failed ? 1 : 0;
 }

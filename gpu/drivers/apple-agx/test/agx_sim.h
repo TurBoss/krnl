@@ -91,7 +91,7 @@ struct Machine {
     TexFn tex;
     // Results
     std::map<uint32_t, uint32_t> vary[kMaxLanes];   // st_var index -> value
-    std::map<uint32_t, uint32_t> tile[kMaxLanes];   // tile byte offset -> raw word (i32 stores)
+    std::map<uint32_t, uint32_t> tile[kMaxLanes];   // tile byte offset -> raw channel bits (tile_store)
     uint32_t depth[kMaxLanes] = {};
     bool depth_written[kMaxLanes] = {};
     bool killed[kMaxLanes] = {};
@@ -265,6 +265,68 @@ struct Machine {
         if (addr < it->first || addr + n > it->first + it->second.size()) return nullptr;
         off = addr - it->first;
         return &it->second;
+    }
+
+    // Tile buffer formats (applegpu.py:4482): each channel at offset + channel * its bytes, kept as its raw bits;
+    // 10:10:10:2 packed in one word. Conversions as the names say: norm formats clamp and round to nearest even,
+    // integers keep their low bits, loads zero-extend them (UNVERIFIED).
+    static bool tile_fmt_known(uint32_t fmt) { return fmt <= 8 || fmt == 10; }
+    static uint32_t tile_chan_bytes(uint32_t fmt) {
+        return fmt == 0 || fmt == 4 || fmt == 5 || fmt == 10 ? 1 : fmt == 2 || fmt == 8 ? 4 : 2;
+    }
+    static float srgb_encode(float x) { return x <= 0.0031308f ? x * 12.92f : 1.055f * std::pow(x, 1.0f / 2.4f) - 0.055f; }
+    static float srgb_decode(float x) { return x <= 0.04045f ? x / 12.92f : std::pow((x + 0.055f) / 1.055f, 2.4f); }
+    static uint32_t unorm(float x, uint32_t max) {
+        x = std::isnan(x) || x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x;
+        return static_cast<uint32_t>(std::nearbyint(x * static_cast<float>(max)));
+    }
+    static uint32_t snorm(float x, uint32_t max, uint32_t bits) {
+        x = std::isnan(x) ? 0.0f : x < -1.0f ? -1.0f : x > 1.0f ? 1.0f : x;
+        return static_cast<uint32_t>(static_cast<int32_t>(std::nearbyint(x * static_cast<float>(max)))) & ((1u << bits) - 1u);
+    }
+    static void tile_store(uint32_t fmt, std::map<uint32_t, uint32_t>& t, uint32_t off, uint32_t c, uint32_t v) {
+        const float x = f(v);
+        uint32_t raw = 0;
+        switch (fmt) {
+        case 0: raw = v & 0xffu; break;
+        case 1: raw = v & 0xffffu; break;
+        case 2: raw = v; break;
+        case 3: raw = float_to_half(x); break;
+        case 4: raw = unorm(x, 255); break;
+        case 5: raw = snorm(x, 127, 8); break;
+        case 6: raw = unorm(x, 65535); break;
+        case 7: raw = snorm(x, 32767, 16); break;
+        case 10: raw = unorm(c < 3 ? srgb_encode(std::isnan(x) || x < 0.0f ? 0.0f : x > 1.0f ? 1.0f : x) : x, 255); break;
+        case 8: {
+            const uint32_t sh = c * 10, bits = c < 3 ? 10 : 2, m = ((1u << bits) - 1u) << sh;
+            t[off] = (t[off] & ~m) | unorm(x, (1u << bits) - 1u) << sh;
+            return;
+        }
+        }
+        t[off + c * tile_chan_bytes(fmt)] = raw;
+    }
+    static uint32_t tile_load(uint32_t fmt, const std::map<uint32_t, uint32_t>& t, uint32_t off, uint32_t c) {
+        auto at = [&](uint32_t o) {
+            auto it = t.find(o);
+            return it != t.end() ? it->second : 0u;
+        };
+        if (fmt == 8) {
+            const uint32_t bits = c < 3 ? 10 : 2, m = (1u << bits) - 1u;
+            return u(static_cast<float>(at(off) >> (c * 10) & m) / static_cast<float>(m));
+        }
+        const uint32_t raw = at(off + c * tile_chan_bytes(fmt));
+        switch (fmt) {
+        case 3: return u(half_to_float(static_cast<uint16_t>(raw)));
+        case 4: return u(static_cast<float>(raw & 0xffu) / 255.0f);
+        case 5: return u(std::fmax(static_cast<float>(static_cast<int8_t>(raw)) / 127.0f, -1.0f));
+        case 6: return u(static_cast<float>(raw & 0xffffu) / 65535.0f);
+        case 7: return u(std::fmax(static_cast<float>(static_cast<int16_t>(raw)) / 32767.0f, -1.0f));
+        case 10: {
+            const float x = static_cast<float>(raw & 0xffu) / 255.0f;
+            return u(c < 3 ? srgb_decode(x) : x);
+        }
+        default: return raw;
+        }
     }
 
     // Executes until stop; returns false with err set on a fault
@@ -555,23 +617,23 @@ struct Machine {
                 w.get(0, 8);
                 texture(w, op8 == 0x71);
             } else if (op6 == 0x09) {
-                sized(8, 10); // ld_tile / st_tile (applegpu.py:4517), i32 format modelled
+                sized(8, 10); // ld_tile / st_tile (applegpu.py:4517): channels at the offset, format conversions below
                 w.get(0, 6);
                 const bool load = w.get(6, 1);
                 const uint32_t rv = static_cast<uint32_t>(w.get(9, 6) | w.get(60, 2) << 6);
                 const uint32_t fmt = static_cast<uint32_t>(w.get(24, 4)), mask = static_cast<uint32_t>(w.get(36, 4));
                 const uint32_t off = static_cast<uint32_t>(w.get(28, 7) | w.get(40, 2) << 7);
                 w.get(35, 1), w.get(55, 1);
-                if (fmt != 2 || !w.get(8, 1)) fail("tile format not modelled");
+                if (!w.get(8, 1) || !tile_fmt_known(fmt)) fail("tile format not modelled");
                 if (w.get(42, 6) != 63 || w.get(56, 2) != 3 || w.get(22, 2)) fail("tile sample mask not broadcast");
                 if (w.get(16, 6) || w.get(58, 2)) fail("tile coordinates not modelled");
-                for (uint32_t l = 0; l < lanes; ++l) {
+                for (uint32_t l = 0; l < lanes && err.empty(); ++l) {
                     if (!active(l)) continue;
                     uint32_t k = 0;
                     for (uint32_t c = 0; c < 4; ++c) {
                         if (!(mask >> c & 1)) continue;
-                        if (load) write({rv + 2 * k, 32}, l, tile[l][off + 4 * c]);
-                        else check_pending(rv + 2 * k, 32), tile[l][off + 4 * c] = g32(rv + 2 * k, l);
+                        if (load) write({rv + 2 * k, 32}, l, tile_load(fmt, tile[l], off, c));
+                        else check_pending(rv + 2 * k, 32), tile_store(fmt, tile[l], off, c, g32(rv + 2 * k, l));
                         ++k;
                     }
                 }

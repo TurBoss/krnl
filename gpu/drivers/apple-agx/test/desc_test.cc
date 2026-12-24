@@ -237,6 +237,23 @@ void t_misc_arrays() {
     desc::Counts all;
     all.uniforms = 512, all.textures = 256;
     check_eq("counts all", desc::counts_word(all, nullptr), 1u << 12); // preshader 0 encodes 1 group
+    desc::Counts bg;
+    bg.background = true;
+    check_eq("background counts: unknown 16-31 set", desc::counts_word(bg, nullptr), 1u << 1 | 1u << 4 | 1u << 12 | 0xffffu << 16);
+    desc::Pack err{nullptr, 0};
+    bg.cf_bindings = 1;
+    desc::counts_word(bg, &err);
+    check("background with CF bindings refused", !err.ok);
+
+    // ZLS control (cmdbuf.xml:1110-1127)
+    desc::ZlsControl zc;
+    zc.z_load = zc.s_store = zc.z_compress = true, zc.s_tiling = desc::ZlsTiling::kTwiddled, zc.z_format = desc::ZlsFormat::k16;
+    // Z load compress 2, S load tiling 3, Z store compress 6, S store tiling 7, Z load 15, S store 18, format 2 at 25
+    check_eq("zls control", desc::zls_control(zc), 1u << 2 | 1u << 3 | 1u << 6 | 1u << 7 | 1u << 15 | 1u << 18 | 2u << 25);
+    desc::Pack pe{nullptr, 0};
+    check_eq("zls pixels", desc::zls_pixels(1920, 1080, &pe), 1919u | 1079u << 15);
+    desc::zls_pixels(32769, 1, &pe);
+    check("zls pixels past 15 bits refused", !pe.ok);
 }
 
 // Walks a PPP update with the block sizes of cmdbuf.xml / agx_ppp.h and returns the offsets of the blocks
