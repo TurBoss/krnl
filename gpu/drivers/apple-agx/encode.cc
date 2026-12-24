@@ -332,11 +332,35 @@ bool zs_texture_desc(const Gpu& g, const pp::Texture& t, uint8_t out[desc::kText
     return true;
 }
 
+// Buffer texture: a linear 2D texture kTexBufWidth texels wide at the 16-byte aligned address below the first
+// element; the shader adds the elements in between (kTexBuf) and keeps indices inside (agx_state.c:687-697, 749-750,
+// hk_buffer_view.c:89-123)
+uint32_t tex_buffer_tail(const Gpu& g, const pp::Texture& t) {
+    return static_cast<uint32_t>(g.va(g.ctx, t.mem.vram) & 15) / pp::fmt_info(t.fmt).bytes;
+}
+bool buffer_texture_desc(const Gpu& g, const pp::Texture& t, const fmt::Info& fi, uint8_t out[desc::kTextureBytes], const char** why) {
+    const uint32_t bytes = pp::fmt_info(t.fmt).bytes;
+    const uint64_t va = g.va(g.ctx, t.mem.vram);
+    if (fi.block_w != 1 || !bytes || (va & 15) % bytes || !t.width || t.width > kTexBufMax) return fail(why, "buffer texture");
+    desc::Texture d;
+    d.dim = desc::TexDim::k2D, d.layout = desc::Layout::kLinear;
+    d.channels = fi.channels, d.type = fi.type, d.srgb = fi.srgb;
+    d.srgb_2ch = fi.srgb && pp::fmt_info(t.fmt).comps == 2;
+    fmt::compose(fi, t.swizzle, d.swz);
+    const uint32_t n = tex_buffer_tail(g, t) + t.width;
+    d.width = kTexBufWidth, d.height = (n + kTexBufWidth - 1) / kTexBufWidth;
+    d.linear_stride = kTexBufWidth * bytes;
+    d.address = va & ~uint64_t{15};
+    if (!desc::pack_texture(d, out)) return fail(why, "texture descriptor");
+    return true;
+}
+
 bool texture_desc(const Gpu& g, const pp::Texture& t, uint8_t out[desc::kTextureBytes], const char** why) {
     if (t.driver_zs || zs_driver_texture(t)) return zs_texture_desc(g, t, out, why);
     fmt::Info fi;
     if (t.stencil || !fmt::info(t.fmt, fi) || fi.depth || fi.stencil) return fail(why, "texture format");
     desc::Texture d;
+    if (t.target == abi::PipeTexTarget::kBuffer) return buffer_texture_desc(g, t, fi, out, why);
     if (!tex_dim(t.target, d.dim)) return fail(why, "texture target");
     d.channels = fi.channels, d.type = fi.type, d.srgb = fi.srgb;
     d.srgb_2ch = fi.srgb && pp::fmt_info(t.fmt).comps == 2;
@@ -721,6 +745,18 @@ bool upload_uniforms(const Gpu& g, const pp::State& st, uint32_t stage, const pp
             if (u.a >= pp::kMaxUnits) return fail(why, "texture unit");
             v = tex_size(st.tex[stage][u.a].tex, u.b);
             break;
+        case UniformKind::kTexBuf: {
+            if (u.a >= pp::kMaxUnits) return fail(why, "texture unit");
+            const pp::Texture& t = st.tex[stage][u.a].tex;
+            if (!st.tex[stage][u.a].bound() || t.target != abi::PipeTexTarget::kBuffer) break; // unbound: zeros
+            if (!u.b) {
+                v = tex_buffer_tail(g, t);
+            } else if (u.b <= 4 && t.swizzle[u.b - 1] == abi::kPipeSwz1) {
+                const uint8_t k = pp::fmt_info(t.fmt).kind;
+                v = k == pp::kUint || k == pp::kSint ? 1u : 0x3f800000u;
+            }
+            break;
+        }
         case UniformKind::kLodBias: {
             if (u.a >= pp::kMaxUnits) return fail(why, "texture unit");
             const float b = st.tex[stage][u.a].samp.lod_bias; // agx_state.c:511 clamps to +-16

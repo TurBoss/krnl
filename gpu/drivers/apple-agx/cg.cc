@@ -103,6 +103,7 @@ TexLayout tex_layout(sh::TexTarget t) {
     using D = isa::TexDim;
     switch (t) {
     case T::k1D: return {1, kNo, kNo, D::k1D, true};
+    case T::kBuffer: return {1, kNo, kNo, D::k2D, true}; // size queries; fetches in tex_buffer
     case T::k2D: case T::kRect: return {2, kNo, kNo, D::k2D, true};
     case T::k3D: return {3, kNo, kNo, D::k3D, true};
     case T::kCube: return {3, kNo, kNo, D::kCube, true};
@@ -440,10 +441,32 @@ struct Isel {
         return true;
     }
 
+    // Buffer texel fetch from the linear 2D view: index i + tail at (x % width, x / width), indices outside the
+    // elements read the view's outside values (agx_nir_lower_texture.c:118-122, 137-155; sw_tex.cc tex_fetch)
+    bool tex_buffer(const sh::Inst& in, Res* res) {
+        if (in.op != sh::Op::kTxf) return fail("buffer texture operation");
+        if (!in.dst.mask) return true;
+        const Opd i = isrc(in.src[0], 0, Use::kNoImm), n = ou(uni(UniformKind::kTexSize, in.unit, 0, 0));
+        const uint32_t x = icsel(ICond::kUlt, i, n, ov(iadd(i, ou(uni(UniformKind::kTexBuf, in.unit, 0, 0)))), oimm(0));
+        static_assert(kTexBufWidth == 1u << 14);
+        const uint32_t g = L.new_group(2);
+        bitop(kTtAnd, ov(x), kint(kTexBufWidth - 1), g);
+        A(LOp::kBfeil, oimm(0), ov(x), oimm(14), {}, 0, 0, false, g + 1);
+        const uint32_t h = movi(0);
+        L.code.back().d16 = true;
+        Opd r4[4];
+        emit_tex(tex_layout(sh::TexTarget::k2D), g, ov16(h), {}, isa::LodMode::kLodReg, in.dst.mask & 0xfu, true, in.unit, 0, false,
+                 false, false, r4);
+        for (uint32_t c = 0; c < 4; ++c)
+            if (in.dst.mask >> c & 1) res[c] = R(icsel(ICond::kUlt, i, n, r4[c], ou(uni(UniformKind::kTexBuf, in.unit, 1 + c, 0))));
+        return true;
+    }
+
     bool tex(const sh::Inst& in, Res* res) {
         using O = sh::Op;
         const TexLayout tl = tex_layout(in.target);
         if (in.unit + 1u > out.tex_units) out.tex_units = in.unit + 1u;
+        if (in.target == sh::TexTarget::kBuffer && in.op != O::kTxs) return tex_buffer(in, res);
         if (in.op == O::kTxs) {
             if (!tl.ok) return fail("texture target");
             const Opd lod = isrc(in.src[0], 0, Use::kNoImm);

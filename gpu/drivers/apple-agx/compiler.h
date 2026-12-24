@@ -21,6 +21,8 @@ namespace fb::apple_agx {
 inline constexpr uint32_t kMaxAttribs = 16, kMaxRenderTargets = 8, kMaxTexUnits = 16;
 inline constexpr uint32_t kVsVertexIdReg = 5, kVsInstanceIdReg = 6; // UNVERIFIED beyond Mesa's use
 inline constexpr uint32_t kFsCfW = 0, kFsCfZ = 1, kFsCfFirst = 2;
+// Buffer textures are linear 2D textures of this width and up to as many rows (agx_nir_texture.h:15-18)
+inline constexpr uint32_t kTexBufWidth = 16384, kTexBufMax = kTexBufWidth * 16384;
 
 // One 32-bit uniform register: the driver writes `value` for kConstant and otherwise what the kind names, from a, b.
 // Addresses take two consecutive words, the low one first.
@@ -32,6 +34,10 @@ enum class UniformKind : uint8_t {
     kAttribAddrLo, // GPU address of the first element of vertex attribute a (buffer start + attribute offset)
     kAttribAddrHi,
     kTexSize,      // unit a: b = 0 width, 1 height, 2 depth or layers (cube arrays: layers / 6), 3 levels
+    // Buffer texture unit a: b = 0 elements between the 16-byte aligned descriptor address and the first one,
+    // 1-4 component b - 1 of a fetch outside: 0, or 1 (1.0 for formats other than integer ones) where the view
+    // swizzle selects one
+    kTexBuf,
     kBaseInstance, // first instance of the draw
     kBlendColor,   // component a of the blend constant, clamped as RtKind b
     kLodBias,      // unit a: the sampler's LOD bias as f32

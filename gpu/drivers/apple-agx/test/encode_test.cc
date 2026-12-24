@@ -1578,7 +1578,7 @@ struct TexModel {
         }
         uint32_t v[6] = {};
         for (uint32_t k = 0; k < 4; ++k) v[k] = ch == 0x21 ? (k ? 0u : w32(p)) : bytes == 4 ? u(float(p[k]) / 255.0f) : w32(p + 4 * k);
-        v[4] = type == 4 ? u(1.0f) : u(1.0f), v[5] = 0;
+        v[4] = type == 2 || type == 3 ? 1u : u(1.0f), v[5] = 0; // integer formats read an integer one (UNVERIFIED)
         for (uint32_t k = 0; k < 4; ++k) out[k] = v[bits(d, 16 + 3 * k, 3) < 6 ? bits(d, 16 + 3 * k, 3) : 5];
     }
 };
@@ -1665,6 +1665,95 @@ void t_images() {
     check_eq("outside reads 0", it != sim.tile[3].end() ? it->second : 1u, 0u);
     st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
     enc::shader_destroy(fx.g, fs);
+}
+
+// Buffer texture: a linear 2D descriptor kTexBufWidth wide at the aligned address below the first element, the
+// shader adding the elements in between and reading indices outside as the view's outside values
+void t_tex_buffer() {
+    // RGBA32 uint with constants in z and w, RGBA8 unorm read as float with alpha one and a tail of 2 texels; the
+    // last element starts a row of the view with the tail
+    for (const bool flt : {false, true}) {
+        Fixture fx;
+        pp::State& st = *fx.st;
+        sh::Module m;
+        m.stage = sh::Stage::kFragment;
+        const uint32_t fc = m.input(sh::Sem::kFragCoord, 0);
+        const uint32_t o = m.output(sh::Sem::kColor, 0);
+        const uint32_t a = m.temp();
+        m.sampler(0, sh::TexTarget::kBuffer, flt ? sh::TexRet::kFloat : sh::TexRet::kUint);
+        m.emit(Op::kF2I, D(a, 0x1), I(fc));
+        m.emit(Op::kIMul, D(a, 0x1), R(a), sh::msrc(m.imm_u(5461, 0, 0, 0)));
+        m.emit(Op::kIAdd, D(a, 0x1), R(a), sh::msrc(m.imm_u(~0u, 0, 0, 0)));
+        sh::Inst& tf = m.emit(Op::kTxf, O(o), R(a, sh::swz_rep(0)), sh::msrc(m.imm_u(0, 0, 0, 0)));
+        tf.unit = 0, tf.target = sh::TexTarget::kBuffer;
+        enc::Shader* fs = enc::shader_create(m);
+        st.fs = reinterpret_cast<pp::Shader*>(fs), st.fs_ir = &m;
+        constexpr uint64_t kBuf = 0xa0000;
+        constexpr uint32_t kN = 16383;
+        const uint32_t bytes = flt ? 4 : 16, tail = flt ? 2 : 0;
+        for (uint32_t k = 0; k < kN; ++k) {
+            const uint32_t v = (k & 0xff) | (k >> 8 & 0xff) << 8 | 0x7f0000u, w[4] = {1000000 + k, k, 7, 9};
+            std::memcpy(fx.mock.vram.data() + kBuf + bytes * (tail + k), flt ? &v : w, bytes);
+        }
+        pp::TexBinding& tb = st.tex[pp::kStageFs][0];
+        tb.tex.fmt = flt ? abi::PipeFmt::kR8G8B8A8Unorm : abi::PipeFmt::kR32G32B32A32Uint, tb.tex.target = abi::PipeTexTarget::kBuffer;
+        tb.tex.width = kN, tb.tex.mem = {kBuf + bytes * tail, uint64_t{bytes} * kN};
+        if (flt) tb.tex.swizzle[3] = abi::kPipeSwz1;
+        else tb.tex.swizzle[2] = abi::kPipeSwz0, tb.tex.swizzle[3] = abi::kPipeSwz1;
+        pp::Draw d;
+        d.count = 3;
+        enc::Pass pass;
+        const char* why = nullptr;
+        const bool drew = enc::pass_begin(st, pass, &why) && enc::draw(fx.g, pass, st, d, &why);
+        check("buffer texture draw", drew);
+        if (!drew) std::printf("  why: %s\n", why ? why : "?");
+        enc::PassWords pw_;
+        const uint8_t* stream = drew && enc::pass_end(fx.g, pass, pw_, &why) ? fx.mock.at(pw_.vdm, 8) : nullptr;
+        Vdm vd;
+        if (stream) decode_draw(stream, vd);
+        const uint8_t* pw = stream ? fx.mock.at(vd.ppp, vd.ppp_words * 4) : nullptr;
+        check("buffer texture ppp", pw);
+        if (!pw) return;
+        const Ppp sp = decode_ppp(pw);
+        const Usc fu = decode_usc(fx.mock, kUscBase + (uint64_t{sp.fs[1]} >> 6 << 6));
+        check("buffer texture bindings", fu.textures.size() == 1);
+        if (fu.textures.size() != 1) return;
+        const uint8_t* td = fx.mock.at(fu.textures[0].buffer, 24);
+        check("buffer texture descriptor", td);
+        if (!td) return;
+        check_eq("linear", bits(td, 4, 2), 0);
+        check_eq("dimension 2D", bits(td, 0, 4), 2);
+        check_eq("width", bits(td, 28, 14) + 1, kTexBufWidth);
+        check_eq("rows", bits(td, 42, 14) + 1, (kN + tail + kTexBufWidth - 1) / kTexBufWidth);
+        check_eq("row stride", (bits(td, 110, 18) << 4) + 16, bytes * kTexBufWidth);
+        check_eq("aligned address", bits(td, 66, 36) << 4, kVramVa + kBuf);
+        agxsim::Machine sim;
+        sim.lanes = 4;
+        map_memory(fx.mock, sim);
+        load_uniforms(fx.mock, fu, sim);
+        TexModel tm{fx.mock, fu.textures[0].buffer};
+        sim.tex = std::ref(tm);
+        // indices -1, 16382 (the last), 10921 and 49148
+        const uint32_t xs[4] = {0, 3, 2, 9};
+        for (uint32_t k = 0; k < 4; ++k) sim.sr_pos[0][k] = xs[k], sim.sr_pos[1][k] = k;
+        check("buffer texture fragment runs", sim.run(code_at(fx.mock, kUscBase + fu.code)));
+        check_eq("loads inside the view", tm.bad, 0);
+        for (uint32_t k = 0; k < 4; ++k) {
+            const uint32_t i = xs[k] * 5461 - 1;
+            const bool in = i < kN;
+            uint32_t want[4] = {in ? 1000000 + i : 0u, in ? i : 0u, 0, 1u};
+            if (flt) {
+                want[0] = in ? u(float(i & 0xff) / 255.0f) : 0u, want[1] = in ? u(float(i >> 8 & 0xff) / 255.0f) : 0u;
+                want[2] = in ? u(float(0x7f) / 255.0f) : 0u, want[3] = u(1.0f);
+            }
+            for (uint32_t c = 0; c < 4; ++c) {
+                const auto it = sim.tile[k].find(4 * c);
+                check_eq("buffer texel or outside", it != sim.tile[k].end() ? it->second : 0xdeadu, want[c]);
+            }
+        }
+        st.fs = reinterpret_cast<pp::Shader*>(fx.fs), st.fs_ir = &fx.fsm;
+        enc::shader_destroy(fx.g, fs);
+    }
 }
 
 // Compute: a direct and an indirect dispatch in one CDM stream (barrier, launches, link, terminate); the launches
@@ -2988,6 +3077,7 @@ void t_queries() {
     check_eq("transform feedback and compute", caps.features & (abi::kPipeFeatStreamOut | abi::kPipeFeatCompute),
              abi::kPipeFeatStreamOut | abi::kPipeFeatCompute);
     check_eq("gathers", caps.max_gather_comps, 4);
+    check_eq("buffer textures (agx_nir_texture.h:15-18)", caps.max_texel_buffer, kTexBufMax);
     check_eq("RGB9E5 sampled, not rendered", dev.pipe_fmt_caps(&dev, abi::PipeFmt::kR9G9B9E5Float) & (abi::kFmtCapRender | abi::kFmtCapFilter),
              abi::kFmtCapFilter);
     check_eq("integer targets unfiltered", dev.pipe_fmt_caps(&dev, abi::PipeFmt::kR16G16Sint) & (abi::kFmtCapRender | abi::kFmtCapFilter),
@@ -3134,6 +3224,7 @@ int main() {
     t_srgb();
     t_storage();
     t_images();
+    t_tex_buffer();
     t_dispatch();
     t_zs_texture();
     t_vertex_formats();

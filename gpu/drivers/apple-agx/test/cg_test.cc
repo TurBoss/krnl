@@ -68,6 +68,13 @@ using Sbufs = std::map<uint8_t, std::vector<uint32_t>>;
 struct Env {
     std::map<uint16_t, std::vector<uint32_t>> cbuf;
     TexDims tex[16];
+    // Buffer textures: elements in tex[unit].w, the offset in elements past the 16-byte aligned address, the result
+    // of an index outside
+    struct TexBuf {
+        uint32_t tail = 0;
+        uint32_t outside[4] = {};
+    };
+    std::map<uint8_t, TexBuf> texbuf;
     bool vs = false;
     float fixed_point_size = 0.0f; // kPointSize b 0; b 1 reads kPointSizeAlways
     float lod_bias[16] = {};       // sampler LOD bias per unit, the key's lod_bias has to match
@@ -122,6 +129,11 @@ uint32_t resolve(const Uniform& un, const Env& e) {
     case UniformKind::kTexSize: {
         const TexDims& d = e.tex[un.a];
         return un.b == 0 ? d.w : un.b == 1 ? d.h : un.b == 2 ? d.d : d.levels;
+    }
+    case UniformKind::kTexBuf: {
+        auto it = e.texbuf.find(static_cast<uint8_t>(un.a));
+        if (it == e.texbuf.end()) return 0;
+        return un.b == 0 ? it->second.tail : un.b <= 4 ? it->second.outside[un.b - 1] : 0u;
     }
     case UniformKind::kBaseInstance: return 0;
     case UniformKind::kBlendColor: return 0;
@@ -207,7 +219,7 @@ struct Layout {
 Layout layout(sh::TexTarget t) {
     using T = sh::TexTarget;
     switch (t) {
-    case T::k1D: return {1, -1, -1, false};
+    case T::k1D: case T::kBuffer: return {1, -1, -1, false};
     case T::k2D: case T::kRect: return {2, -1, -1, false};
     case T::k3D: return {3, -1, -1, false};
     case T::kCube: return {3, -1, -1, true};
@@ -261,6 +273,19 @@ void ir_tex(void* user, const ip::TexReq& q) {
                 else if (L.dims >= 2 || L.cube) o[1] = mn(d.h);
                 if (q.target == sh::TexTarget::k3D) o[2] = mn(d.d);
                 else if (L.layer >= 0 && L.dims >= 2) o[2] = d.d;
+            }
+        } else if (q.target == sh::TexTarget::kBuffer) {
+            // A linear 2D texture kTexBufWidth texels wide from the aligned address (agx_nir_lower_texture.c:118-122)
+            const uint32_t i = q.src[0]->v[0][l];
+            auto it = e.texbuf.find(static_cast<uint8_t>(q.unit));
+            const Env::TexBuf tb = it != e.texbuf.end() ? it->second : Env::TexBuf{};
+            if (i < e.tex[q.unit].w) {
+                TexIn t;
+                t.unit = q.unit, t.txf = true;
+                t.ic[0] = static_cast<int32_t>((i + tb.tail) % kTexBufWidth), t.ic[1] = static_cast<int32_t>((i + tb.tail) / kTexBufWidth);
+                texel(t, o);
+            } else {
+                for (int c = 0; c < 4; ++c) o[c] = tb.outside[c];
             }
         } else {
             TexIn t;
@@ -1769,18 +1794,44 @@ void t_fs_tex() {
     Opts om;
     om.mutations = 30;
     run_fs("fs tex masks", m, key_rts(), e, om);
-    // texel buffers are refused
+    // Buffer textures: indices across rows of the 2D view, past the end and negative; the size query
     sh::Module mf = fs_module();
-    const uint32_t af = mf.input(sh::Sem::kGeneric, 0, sh::Interp::kFlat);
-    const uint32_t of = mf.output(sh::Sem::kColor, 0), tf = mf.temp();
-    mf.sampler(0, T::kBuffer, sh::TexRet::kInt);
-    mf.emit(Op::kF2I, D(tf), sh::abs(I(af)));
-    sh::Inst& in = mf.emit(Op::kTxf, O(of), R(tf), sh::msrc(mf.imm_u(0, 0, 0, 0)));
-    in.unit = 0, in.target = T::kBuffer;
-    Opts ef;
-    ef.expect_fail = true;
-    ef.is_float = false;
-    run_fs("fs tex refused", mf, key_rts(), e, ef);
+    const uint32_t fc = mf.input(sh::Sem::kFragCoord, 0);
+    const uint32_t of = mf.output(sh::Sem::kColor, 0), of1 = mf.output(sh::Sem::kColor, 1), tf = mf.temp(), lf = mf.temp();
+    mf.sampler(2, T::kBuffer, sh::TexRet::kUint);
+    mf.emit(Op::kF2I, D(tf, 0x3), I(fc));
+    mf.emit(Op::kIMul, D(tf, 0x1), R(tf), sh::msrc(mf.imm_u(5461, 0, 0, 0)));
+    mf.emit(Op::kIMul, D(tf, 0x2), R(tf), sh::msrc(mf.imm_u(0, 3, 0, 0)));
+    mf.emit(Op::kIAdd, D(tf, 0x1), R(tf), R(tf, sh::swz_rep(1)));
+    mf.emit(Op::kIAdd, D(tf, 0x1), R(tf), sh::msrc(mf.imm_u(~1u, 0, 0, 0)));
+    mf.emit(Op::kAnd, D(lf, 0x1), R(tf, sh::swz_rep(1)), sh::msrc(mf.imm_u(1, 0, 0, 0)));
+    sh::Inst& bf = mf.emit(Op::kTxf, O(of), R(tf, sh::swz_rep(0)), sh::msrc(mf.imm_u(0, 0, 0, 0)));
+    bf.unit = 2, bf.target = T::kBuffer;
+    sh::Inst& bs = mf.emit(Op::kTxs, O(of1), R(lf, sh::swz_rep(0)));
+    bs.unit = 2, bs.target = T::kBuffer;
+    Env eb;
+    eb.tex[2] = {32767, 1, 1, 1, 1}; // the lane at 32767 just outside
+    eb.texbuf[2] = {3, {0, 0, 0, 1}};
+    Opts ob;
+    ob.is_float = false;
+    ob.mutations = 40;
+    run_fs("fs tex buffer", mf, key_rts(2), eb, ob);
+    // a float view: outside reads 1.0 where the swizzle selects one
+    sh::Module mg = fs_module();
+    const uint32_t ag = mg.input(sh::Sem::kGeneric, 0, sh::Interp::kFlat);
+    const uint32_t og = mg.output(sh::Sem::kColor, 0), tg = mg.temp();
+    mg.sampler(0, T::kBuffer);
+    mg.emit(Op::kMul, D(tg, 0x1), sh::abs(I(ag)), sh::msrc(mg.imm_f(40.0f, 0, 0, 0)));
+    mg.emit(Op::kF2I, D(tg, 0x1), R(tg));
+    sh::Inst& gf = mg.emit(Op::kTxf, O(og, 0xb), R(tg, sh::swz_rep(0)), sh::msrc(mg.imm_u(0, 0, 0, 0)));
+    gf.unit = 0, gf.target = T::kBuffer;
+    Env eg;
+    eg.tex[0] = {50, 1, 1, 1, 1};
+    eg.texbuf[0] = {0, {0, u(1.0f), 0, u(1.0f)}};
+    Opts og2;
+    og2.tol = 0.0f;
+    og2.mutations = 20;
+    run_fs("fs tex buffer float", mg, key_rts(), eg, og2);
 }
 
 void t_fs_builtins() {

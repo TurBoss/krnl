@@ -77,10 +77,10 @@ if [ -x $B/gl_glsl_test ] && [ -x $B/nvf_pipe_test ] && { [ -z "$SEL" ] || echo 
     then echo "gl_glsl_test nv-fermi caps: $(head -1 $B/gl_glsl_test.nvf_caps.log | cut -c 12-), $(tail -1 $B/gl_glsl_test.nvf_caps.log)"
     else echo "gl_glsl_test nv-fermi caps: FAILED"; grep -E "missing|below|cannot|short" $B/gl_glsl_test.nvf_caps.log | head -8; rc=1; fi
 fi
-# libGL on apple-agx's caps from its encoder test: GL 3.0 with transform feedback
+# libGL on apple-agx's caps from its encoder test: GL 3.1 with buffer textures
 if [ -x $B/gl_glsl_test ] && { [ -z "$SEL" ] || echo " $SEL " | grep -qE ' (gl_glsl_test|agx_caps) '; }; then
     if AGX_CAPS_OUT=$PWD/$B/agx.caps sh gpu/drivers/apple-agx/test/run_encode.sh > $B/agx_encode.log 2>&1 && \
-        $B/gl_glsl_test caps $B/agx.caps -v30 GL_EXT_transform_feedback GL_EXT_texture_integer GL_ARB_texture_float GL_EXT_packed_float \
+        $B/gl_glsl_test caps $B/agx.caps -v31 GL_ARB_texture_buffer_object GL_EXT_transform_feedback GL_EXT_texture_integer GL_ARB_texture_float GL_EXT_packed_float \
         GL_EXT_texture_shared_exponent GL_ARB_depth_buffer_float GL_ARB_texture_compression_rgtc GL_EXT_framebuffer_multisample \
         GL_ARB_framebuffer_sRGB GL_NV_conditional_render GL_ARB_texture_gather > $B/gl_glsl_test.agx_caps.log 2>&1
     then echo "gl_glsl_test apple-agx caps: $(head -1 $B/gl_glsl_test.agx_caps.log | cut -c 12-), $(tail -1 $B/gl_glsl_test.agx_caps.log)"

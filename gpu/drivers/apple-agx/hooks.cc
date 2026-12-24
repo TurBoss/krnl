@@ -207,6 +207,7 @@ void caps(FbDev*, abi::PipeCaps& c) {
     // BC1-3, BPTC, ETC2 and EAC sampled as Mesa claims them (formats.c:204-275; encode_test t_compressed)
     c.features |= abi::kPipeFeatTexCompressed;
     c.max_gather_comps = 4; // Tg4 on every target with offsets, Lodq (agx_pipe.c:2141)
+    c.max_texel_buffer = kTexBufMax; // linear 2D views (agx_nir_texture.h:15-18; encode_test t_tex_buffer)
     // Mesa agx_pipe.c: 16384 2D and cube, 2048 layers and 3D
     c.max_tex_size = c.max_cube_size = 16384, c.max_tex3d_size = 2048, c.max_layers = 2048;
     c.max_fs_units = c.max_vs_units = kMaxTexUnits, c.max_targets = kMaxRenderTargets, c.max_attribs = kMaxAttribs;

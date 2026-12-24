@@ -50,7 +50,8 @@ equal operands occur, four random). Random programs fold every temp and the arra
 the directed and 80% of the random flips; at 2026-12-24 94% (421/450, with spilled programs) and 88% (2589/2929),
 after multisampling 93% (530/570) and 89% (2578/2912), after texture ops 92% (562/610), after storage buffers
 91% (996/1090; the survivors left are mostly select conditions at bounds no test value hits), after images 90%
-(1250/1390), after compute 88% (1622/1835) and 89% (2578/2912), after cull distances 88% (1703/1925), after the LIR handle fix 88% (1694/1925).
+(1250/1390), after compute 88% (1622/1835) and 89% (2578/2912), after cull distances 88% (1703/1925), after the LIR handle fix 88% (1694/1925),
+after buffer textures 88% (1746/1985).
 Hand mutations of the encoder (`encode_test`): two-sided colour, clamping, polygon stipple, smooth points,
 separate stencil and layered depth textures 24/24 (one equivalent mutant left out, its line removed); blit draws
 (`blit_test`) 20/20 (UDiv/IDiv on non-negative values equivalent; a dead sampler setup removed); blit routing and
@@ -58,7 +59,10 @@ the program cache across backends in the hooks (`encode_test`) 4/4; integer text
 caps 4/4 (`encode_test`); stream output 44/45 (`encode_test` t_so_order, t_stream_out, t_so_hooks: the vertex order,
 store addressing and index fetch in `cg.cc` 20/21, room, launch size, key and uniforms in `encode.cc` 15/15, ordering,
 discard and queries in `hooks.cc` 9/9; the survivor forces the store enable of the padding threads, which repeat the
-last primitive's stores with the same values for a shader without side effects).
+last primitive's stores with the same values for a shader without side effects); buffer textures 12/15 (`cg_test` fs tex
+buffer, `encode_test` t_tex_buffer: the index mapping and outside selects in `cg.cc` 5/6, descriptor, tail and outside
+values in `encode.cc` 7/9; equivalent: the inside select of the coordinate at i = n, whose texel the result select
+drops, a type test of a mutant that does not compile, and the target test of a unit gpu-srv binds as a buffer only).
 At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
@@ -162,6 +166,15 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 - Instruction selection refers to emitted LIR instructions by index (`Isel::At`), never by reference: a later emit
   may grow the code. Operands that emit moves are selected before the instruction that reads them (`t_lir_growth`
   stores immediates at every capacity boundary).
+- Buffer textures (Txf and Txs of `kBuffer`): the texture state is a linear 2D texture `kTexBufWidth` (16384) texels
+  wide at the 16-byte aligned address below the first element, as many rows as the elements need (agx_state.c:687-697,
+  hk_buffer_view.c:89-123). The shader adds the elements between that address and the first one (`kTexBuf` b 0) to
+  index i, fetches (x % 16384, x / 16384) with `texture_load` at LOD 0, and selects for i >= size (`kTexSize` b 0) the
+  outside values `kTexBuf` b 1-4: 0, or 1 (1.0 for non-integer formats) where the view swizzle selects one, as
+  `sw_tex.cc` tex_fetch; the coordinate of such an index is 0, so no fetch leaves the view (agx_nir_lower_texture.c:
+  137-155 maps it to -1 for the hardware's robustness instead). Txs is the size from `kTexSize`. `max_texel_buffer`
+  is 16384 x 16384 elements (agx_nir_texture.h:15-18). Declined: the RGB32 formats (GL 4.0; Mesa reads them with
+  device loads), buffer images (storage texel buffers).
 - Uniforms: `Program::uniforms` names each 32-bit word (constant, constant buffer word, buffer address, texture
   size). Past 256 words the compiler loads constant buffer words, then materialises constants with moves.
 
@@ -311,7 +324,7 @@ accesses outside the shared bytes go to 16 scratch bytes after them), Barrier as
 Integer division by reciprocal with two corrections; min/max with the IR's NaN rule by two `fcmpsel`;
 sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 
-Refused with an error: buffer textures and buffer images, multisampled images, VoteAny, interpolation ops, per-sample inputs and sample shading, clip distances as fragment
+Refused with an error: buffer images, multisampled images, VoteAny, interpolation ops, per-sample inputs and sample shading, clip distances as fragment
 inputs, layer and viewport outputs,
 geometry/tessellation stages, compute input sets (`lower_cs_sets`). Primitive, statistics and timer queries are
 not offered (the hooks count samples and fences only).
@@ -338,14 +351,17 @@ What libGL and Vulkan need beyond the caps, by the level they would open.
 The caps as libGL sees them: `tests/host/run_tests.sh agx_caps` (with `gl_glsl_test` built) writes them with
 `AGX_CAPS_OUT=<file> gpu/drivers/apple-agx/test/run_encode.sh` and checks the GL version and extensions with
 `gl_glsl_test caps`.
-On 2026-12-24, with stream output, it reports GL 3.0 with GLSL 1.30 and GL_EXT_transform_feedback.
+On 2026-12-24, with stream output, it reports GL 3.0 with GLSL 1.30 and GL_EXT_transform_feedback; with buffer
+textures GL 3.1 with GLSL 1.40.
 
 - GL 3.0: reached with transform feedback (Draw encoder, stream output). Conditional rendering
   (NV_conditional_render) is offered with the occlusion queries: libGL waits for the result in the WAIT modes and
   draws while it is unknown in the NO_WAIT modes, as asahi does on the CPU (agx_query.c:609-626); there is no
   documented predication state in the command stream.
-- GL 3.1: buffer textures (refused; `max_texel_buffer` 0); primitive restart with transform feedback or primitive
-  queries (declined, see stream output).
+- GL 3.1: reached with buffer textures (Shader ABI); the caps dump also meets the 3.1 limits (uniform blocks of 64
+  KiB, 12 per stage and 24 combined, rectangle textures of 16384, 2^28 texel buffer elements, 4087 uniform components,
+  64 varying components, 16 texture units per stage), instancing, copy buffer and snorm formats. Primitive restart
+  with transform feedback or primitive queries is declined (see stream output).
 - GL 3.2: geometry shaders (design above), layered targets and layer outputs.
 - GL 3.3: GPU timer queries (gpu-srv reports its CPU clock; no timer query in the hooks). The firmware stamps allow
   them: every vertex, fragment and compute command has `timestamp_pointers` (start and end addresses) that
@@ -524,8 +540,11 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
    discard-bitmap, intervening-read, immediate-reuse, generatemipmap, max-varyings), arb_transform_feedback2
    (pause-counting, draw-auto); a compute command queued before the render command that reads its buffers must
    see the stores.
-9. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
-10. Without the options the firmware is not touched and gpu-srv renders in software.
+9. Buffer textures against the software path: piglit arb_texture_buffer_object (formats float, formats integer,
+   texture-buffer-size-clamp, render-no-bo, max-size with 2^28 elements of 1 byte) and ARB_texture_buffer_range at
+   offsets that are not a multiple of 16 bytes; an index past the size must read 0 (1 where the swizzle selects one).
+10. If renders show stale data, retry with `agx.cached=1` to tell coherency from command errors.
+11. Without the options the firmware is not touched and gpu-srv renders in software.
 
 ### Firmware UNVERIFIED (nothing here has run on hardware)
 
@@ -633,5 +652,8 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
   used), the local memory index register form (Mesa's half index), the SR numbers of the compute positions.
 - Cull distances: that `ldcf` of a linear varying returns three coefficients that are all 0 exactly when the value
   is 0 at every vertex (Mesa's test); packed float borders as halves on the hardware.
+- Buffer textures: a linear 2D view wider than any texture Mesa samples linearly (16384 texels, Mesa's own figure),
+  `texture_load` of linear rows at a stride of 16384 x the texel size, constant one swizzles reading an integer 1 for
+  integer formats (encode_test's texture model assumes it).
 - Depth/stencil textures: sampling the ZS planes with the colour texture descriptor (Mesa samples them through the
   same ail layouts, but the zs flag of the layout is not checked against the descriptor here).
