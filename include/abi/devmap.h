@@ -17,7 +17,7 @@ inline constexpr uint32_t kOps[] = {
     kDevMapCpuReg, kDevMapSideband, kDevMapPciCfgWrite, kDevMapEhciHandoff, kDevMapPciIntx, kDevMapPhys,
     kDevMapCpuRegWrite, kDevMapPciRoutes, kDevMapPciDmaKeep, kDevMapPciDmaOn, kDevMapPlatform, kDevMapMediaPresent,
     kDevMapScanout, kDevMapPciUsbScan, kDevMapDtProp, kDevMapDtPhandle, kDevMapGpuTlbi, kDevMapPlatformRegion,
-    kDevMapSmbusPm, kDevMapPlatformCall, kDevMapAgpGart,
+    kDevMapSmbusPm, kDevMapPlatformCall, kDevMapAgpGart, kDevMapConsolePanel,
 };
 
 constexpr bool unique() {
