@@ -114,6 +114,10 @@ struct Env {
     std::vector<uint8_t> hwa, hwb, glob;
     uint64_t fault_info = 0, fault_addr = 0;
     bool crashed = false;
+    // ASC mailbox to the AP: its "recv-not-empty" interrupt is raised while it holds messages
+    std::vector<std::pair<uint8_t, uint64_t>> mbox;
+    size_t mbox_head = 0;
+    bool line() const { return mbox_head < mbox.size(); }
 
     // Pages of the fake physical arena outside any DmaBuf
     uint64_t region(uint8_t*& cpu) {
@@ -224,6 +228,7 @@ void post_event(Env& e, const std::vector<uint8_t>& m) {
     e.wr(0, c.ring + uint64_t{f.ev_wptr} * c.size, x.data(), x.size());
     f.ev_wptr = (f.ev_wptr + 1) % c.count;
     e.w32(c.state + 0x20, f.ev_wptr);
+    e.mbox.push_back({kEpFirmware, 0}); // rings have news (gpu.rs:363-378)
 }
 
 void post_flag(Env& e) {
@@ -358,7 +363,13 @@ bool l_send(void* ctx, uint8_t ep, uint64_t msg) {
     fw_tick(*e);
     return true;
 }
-bool l_recv(void*, uint8_t&, uint64_t&) { return false; }
+bool l_recv(void* ctx, uint8_t& ep, uint64_t& msg) {
+    auto* e = static_cast<Env*>(ctx);
+    if (!e->line()) return false;
+    ep = e->mbox[e->mbox_head].first, msg = e->mbox[e->mbox_head].second;
+    ++e->mbox_head;
+    return true;
+}
 uint64_t l_sgx(void* ctx, uint32_t off) {
     auto* e = static_cast<Env*>(ctx);
     if (off == kFaultInfo || off == kFaultInfoG14x) return e->fault_info;
@@ -906,6 +917,40 @@ void test_grow_held(Rig& r) {
     check(r.fw.passed(seq), "held render passed");
 }
 
+// gpu-srv waits on the mailbox interrupt (FbDev::wake_irq) and services the firmware from it (hw_irq): a GrowTVB
+// is answered at the first wake and lowers the line; a burst beyond one service keeps it raised for the next
+void test_irq_wake(Rig& r) {
+    Env& e = r.e;
+    FakeFw& f = e.fw;
+    Inputs in;
+    make_inputs(in, 1, false, 0);
+    uint64_t seq = 0;
+    const char* why = nullptr;
+    f.run = false;
+    check(r.fw.submit_render(in.p, in.w, seq, &why), "held render for the interrupt");
+    r.fw.service();
+    check(!e.line(), "line low before the event");
+    std::vector<uint8_t> m(0x38, 0);
+    m[0] = 7, m[4] = kUserSlot, m[12] = 44;
+    const size_t d0 = f.dc.size();
+    post_event(e, m);
+    check(e.line(), "event raises the line");
+    uint32_t wakes = 0;
+    for (; e.line() && wakes < 8; ++wakes) r.fw.service();
+    EQ(wakes, 1, "one wake answers GrowTVB");
+    check(f.dc.size() == d0 + 1 && am::get(f.lay("DC_GrowTVBAck"), f.dc.back().data(), "counter") == 44,
+          "GrowTVBAck from the interrupt");
+    for (uint32_t i = 0; i < 100; ++i) e.mbox.push_back({kEpFirmware, 0});
+    r.fw.service();
+    check(e.line(), "a burst keeps the line raised");
+    for (wakes = 0; e.line() && wakes < 8; ++wakes) r.fw.service();
+    EQ(wakes, 1, "the next wake drains the burst");
+    f.run = true;
+    fw_tick(e);
+    r.fw.service();
+    check(r.fw.passed(seq), "held render passed after the interrupt");
+}
+
 void test_fault(Rig& r) {
     Env& e = r.e;
     FakeFw& f = e.fw;
@@ -1190,6 +1235,7 @@ void run_combo(const Combo& c) {
     test_stamps(r);
     test_grow_tvb(r);
     test_grow_held(r);
+    test_irq_wake(r);
     test_fault(r);
     test_rejects(r);
     test_lost(r);

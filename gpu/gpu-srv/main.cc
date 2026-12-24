@@ -668,7 +668,10 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
         else if (held || awake) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = held ? kHeldMs : kRestMs;
         else if (display_wait_ms) recv.op_flags = abi::kIpcRecvTimeout, recv.aux[1] = display_wait_ms;
         usr::stop_ends_wait(recv);
+        const bool irq_wake = !busy && dev && dev->wake_irq && dev->hw_irq && !dev->hw_lost; // polls skip the line
+        if (irq_wake) recv.op_flags |= abi::kIpcRecvWakeIrq, recv.aux[0] = dev->wake_irq;
         const int32_t r = take_waiting(msg) ? 1 : usr::ipc_recv(ring, recv);
+        if (irq_wake && r <= 0) dev->hw_irq(dev);
         // Display-latched flips (fence == 0) advance non-blockingly at the top
         // of the loop as vblanks arrive; don't stall IPC after the 1 ms poll.
         if (g_flip.client && (usr::stop_requested() || (r <= 0 && (g_flip.fence != 0 || r != abi::kErrAgain)) ||

@@ -387,8 +387,12 @@ vertex stamp (internal barrier), compute waits for the last fragment, vertex for
 barriers, uuid 0xffffbbbb). At most 127 submissions are outstanding (workqueue.rs:64). Events are drained in
 `submit`, `passed` and `wait`, and while gpu-srv is idle with commands outstanding through `Firmware::service()`
 from the chained `FbDev::hw_rest` (every 50 ms, kRestMs in gpu-srv), so a GrowTVB request (+10 blocks) of a long
-frame is answered without a further submit. Waking on the firmware's mailbox interrupt instead needs an IRQ wait
-in gpu-srv's loop and the AIC interrupt translation for the ASC mailbox in the kernel (open).
+frame is answered without a further submit. The HAL gives the GPU device its ASC mailbox's "recv-not-empty" AIC
+line (`resolve_aic_irqs`); the driver claims it and sets `FbDev::wake_irq`/`hw_irq`, so gpu-srv's blocking receive
+also ends on that interrupt (`kIpcRecvWakeIrq`) and `agx_irq` services the firmware at once. Draining the mailbox
+lowers the level-triggered line; more than one service's worth of messages keeps it raised for the next wake.
+`hw_rest` stays as the fallback poll; `/dev/fb0/ctl` shows `irq=` (0 without the line) and `irqs=`.
+fw_iface_test models the mailbox line (raised by events, lowered by the drain).
 
 Spilling: the helper program is built once into the code heap; each stage (vertex, fragment, compute) keeps one
 spill stack buffer in gpu-srv's VM, sized for the largest stack seen and replaced when a larger one comes (the old
@@ -428,7 +432,8 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
    `cores=`; `agx=failed:<reason>` names the step. Check the log for firmware log lines (`fwlog=` counts them).
 2. Then `agx.fw=1 agx.3d=1`: `agx=3d`, `hw_3d_accel` set. Run one clear-only pass, then a triangle, then a
    compute dispatch; `submits=` and `done=` must match, `faults=`, `timeouts=` and `chan_err=` stay 0.
-3. A resolution increase (TPC regrow) and a scene large enough for `tvb_grow=` to count.
+3. A resolution increase (TPC regrow) and a scene large enough for `tvb_grow=` to count; `irq=` must name the
+   mailbox line (578 on t8103) and `irqs=` count during rendering, not stay at 0 (then the 50 ms poll serves).
 4. A program that spills (more live values than registers, in the vertex, fragment and compute stage): the result
    must match the software path; a fault at 0xdead00xx means the helper got an unknown request.
 5. Occlusion queries (piglit occlusion_query, arb_occlusion_query2) with draws in one pass and across passes, and
@@ -457,8 +462,9 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
   addresses the driver never hands out.
 - Fault address `<< 6`, pending-stamp slot field (`>> 4` on 13.5, `>> 3` before), `halted`/`resume` handshake
   with a 100 ms wait; timeouts of 1 s (Initialize, ring full, device control) and 5 s (wait).
-- GrowTVB answered at the next `submit`/`passed`/`wait` or within 50 ms by `hw_rest` polling; whether the
-  firmware tolerates that latency mid-frame (drm/asahi answers from the event interrupt).
+- GrowTVB answered from the mailbox interrupt (as drm/asahi); with the line missing, at the next
+  `submit`/`passed`/`wait` or within 50 ms by `hw_rest` polling. That the firmware sends a mailbox message for every
+  event it posts (gpu.rs:363-378) and that the line drops once the AP drains the mailbox.
 - The 127-job limit counted over all queues (Asahi counts per queue; ours is stricter).
 - Spilling: `helper_program` as the offset from `usc_base` (Mesa passes the low 32 bits of the address; equal
   here), `helper_cfg` 0, one buffer per stage shared by the vertex work of one render and the fragment work of the

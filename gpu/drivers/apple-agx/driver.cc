@@ -59,6 +59,8 @@ struct AgxDevice {
     const char* why = nullptr;
     bool fw_on = false, pipe_on = false, cached = false, reported_lost = false;
     uint32_t reported_failed = 0;
+    uint32_t irq_line = 0;
+    uint64_t irqs = 0;
 };
 
 AgxDevice* g_agx = nullptr; // a pointer: no global destructor
@@ -445,6 +447,15 @@ bool agx_rest(FbDev* self) {
     return idle && prev;
 }
 
+// The mailbox interrupt: firmware events (GrowTVB, faults, completions) are answered at once; draining the mailbox
+// lowers the level-triggered line
+void agx_irq(FbDev*) {
+    if (!g_agx || !g_agx->fw_on) return;
+    ++g_agx->irqs;
+    (void)g_agx->fw.service();
+    report(*g_agx);
+}
+
 void agx_status(FbDev* self, gpu::Vec<char>& out) {
     if (g_agx && g_agx->prev_status) g_agx->prev_status(self, out);
     if (!g_agx || !g_agx->chip) return;
@@ -483,6 +494,10 @@ void agx_status(FbDev* self, gpu::Vec<char>& out) {
     append_u64(out, s.grows);
     append_str(out, " fwlog=");
     append_u64(out, s.fw_log);
+    append_str(out, " irq=");
+    append_u64(out, d.irq_line);
+    append_str(out, " irqs=");
+    append_u64(out, d.irqs);
     if (s.last_fault_info) {
         append_str(out, " fault=");
         append_hex(out, s.last_fault_info);
@@ -527,6 +542,10 @@ FbDev* probe_apple_agx(abi::IoRing& ring, const abi::PlatformDevInfo& dev, FbDev
         d.prev_rest = display->hw_rest;
         display->hw_rest = agx_rest;
     }
+    // The ASC mailbox's "recv-not-empty" line (the HAL gives it to the GPU device); without it the rest poll serves
+    if (display && d.fw_on && dev.irq && !display->wake_irq &&
+        usr::ring_call(ring, usr::make_sqe(abi::OpCode::kIrqClaim, dev.irq, 0, 0, 0, 0x4a7)) == 0)
+        display->wake_irq = d.irq_line = dev.irq, display->hw_irq = agx_irq;
     usr::KlogLine(ring).s("[apple-agx] ").s(chip->soc_name).s(" gen=").s(gen_name(chip->gen)).s(" fw=").u(d.compat[0])
         .s(".").u(d.compat[1]).s(" clusters=").u(d.boot.num_clusters).s(" state=").s(d.state).s(d.why ? ": " : "")
         .s(d.why ? d.why : "");
