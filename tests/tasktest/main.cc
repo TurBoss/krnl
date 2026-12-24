@@ -573,7 +573,8 @@ int probe_port(uint16_t port) {
     return kPortAnswered;
 }
 
-// A driver without rights: maps the device once told, then reads each port it is sent; 0 ends it, 1 runs a new program.
+// A driver without rights: maps the device once told, then reads each port it is sent; 0 ends it, 1 runs a new program,
+// 2 tries to move the PIIX4 SMBus base and answers the result.
 int io_driver(uint32_t bdf, int cmds, int answers) {
     static abi::IoRing ring;
     usr::ring_init(ring);
@@ -593,6 +594,11 @@ int io_driver(uint32_t bdf, int cmds, int answers) {
             char* const argv[] = {const_cast<char*>("tasktest"), const_cast<char*>("ioprobe"), port, nullptr};
             execvp("tasktest", argv);
             return 9;
+        }
+        if (cmd == 2) {
+            const int32_t rc = usr::pci_cfg_write_masked(ring, bdf, 0x90, 0, 0) ? 0 : -1;
+            if (write(answers, &rc, sizeof(rc)) != sizeof(rc)) return 8;
+            continue;
         }
         probe_port(static_cast<uint16_t>(cmd));
         if (write(answers, &cmd, sizeof(cmd)) != sizeof(cmd)) return 8;
@@ -693,8 +699,41 @@ bool io_ports_follow_binding() {
     printf("[tasktest] io ports of a driver are its I/O BARs %s\n", ok ? "ok" : "FAILED");
     return ok;
 }
+
+// An SMBus host gets its ports outside BARs, here the PIIX4 SMBus base at config 0x90, and cannot move them
+bool smbus_ports_follow_binding() {
+    char rows[4096];
+    const int fd = open("/dev/pci", O_RDONLY);
+    size_t len = 0;
+    for (ssize_t n; fd >= 0 && (n = read(fd, rows + len, sizeof(rows) - 1 - len)) > 0;) len += static_cast<size_t>(n);
+    if (fd >= 0) close(fd);
+    rows[len] = 0;
+    const char* const at = strstr(rows, " 8086:7113 cls=06:80 ");
+    if (!at || at - rows < 7 || !strstr(at, "drv=none")) return printf("[tasktest] smbus ports: no free PIIX4, skipped\n"), true;
+    const auto hex = [&](int i) { return strtoul((const char[]){at[i], at[i + 1], 0}, nullptr, 16); };
+    const uint32_t bdf = abi::pci_encode_bdf(static_cast<uint8_t>(hex(-7)), static_cast<uint8_t>(hex(-4)), static_cast<uint8_t>(at[-1] - '0'));
+    char row[8];
+    memcpy(row, at - 7, 7), row[7] = 0;
+    static abi::IoRing ring;
+    usr::ring_init(ring);
+    uint32_t smbba = 0;
+    if (!usr::pci_cfg_read32(ring, bdf, 0x90, &smbba) || !(smbba & 0xfff0u)) return printf("[tasktest] smbus ports: no SMBus base, skipped\n"), true;
+    const uint32_t base = smbba & 0xfff0u;
+    const auto ended = [](int st) { return st != -1 && !(WIFEXITED(st) && WEXITSTATUS(st) <= 9); };
+    IoDriver a = start_io_driver(ring, row, bdf, true);
+    const uint32_t move = 2;
+    int32_t moved = 1;
+    const bool own = a.rc == 0 && a.reads(base) && a.reads(base + 15u);
+    const bool asked = own && write(a.cmds, &move, sizeof(move)) == sizeof(move) && read(a.answers, &moved, sizeof(moved)) == sizeof(moved);
+    const bool after = own && a.reads(base + 16u);
+    const bool ok = own && asked && moved != 0 && !after && ended(a.end());
+    printf("[tasktest] smbus ports of a driver are its SMBus base 0x%x+16%s %s\n", base, moved ? "" : ", moved it", ok ? "ok" : "FAILED");
+    usr::pci_unbind(ring, row);
+    return ok;
+}
 #else
 bool io_ports_follow_binding() { return true; }
+bool smbus_ports_follow_binding() { return true; }
 #endif
 
 // A device that nobody stopped keeps the memory of its driver until the next driver says that it stands still.
@@ -903,7 +942,7 @@ bool replies_in_time() {
 // tasktest [tasks]
 extern "C" int main(int argc, char** argv) {
     if (argc > 1 && !strcmp(argv[1], "super")) {
-        const bool dma = dma_memory_stays(), io = io_ports_follow_binding();
+        const bool dma = dma_memory_stays(), io = io_ports_follow_binding() && smbus_ports_follow_binding();
         return replies_in_time() && dma && io ? 0 : 1;
     }
 #if defined(__x86_64__) || defined(__i386__)
