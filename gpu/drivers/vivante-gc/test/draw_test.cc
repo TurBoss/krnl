@@ -289,10 +289,10 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     const uint32_t nv = 3 + rnd(24);
     const bool zclamp = st.rs.flags & abi::kPipeRsDepthClamp;
     const bool zclip = rnd(zclamp ? 2 : 4) == 0, halfz = st.rs.flags & abi::kPipeRsClipHalfZ;
+    // Depth clamp has no near and far planes to clip at
+    const bool clipping = zclip && !zclamp;
     // The slope of a polygon offset differs on the slivers that clipping leaves (per triangle in the model)
     if (zclip) st.rs.flags &= ~abi::kPipeRsOffsetFill;
-    // depth clamp: no near and far planes to clip at, the tolerances of unclipped scenes
-    const bool clipping = zclip && !zclamp;
     std::vector<Vtx> v(nv);
     for (Vtx& x : v) {
         const float w = static_cast<float>(1u << rnd(3));
@@ -365,9 +365,10 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         dr.indexed = true, dr.count = static_cast<uint32_t>(idx.size()), dr.max_index = nv - 1;
     }
 
-    // The same state with linear targets for the reference
+    // The same state with linear targets for the reference, polygon vertices on the model's 1/16 grid after clipping
     rs = st;
     rs.vs = rs.fs = nullptr;
+    rs.rs.subpixel_bits = 4;
     rs.color[0] = {};
     rs.color[0].mem = {kRefColor, uint64_t{kW} * kH * cpp_of(cfmt)}, rs.color[0].fmt = cfmt;
     rs.color[0].width = kW, rs.color[0].height = kH, rs.color[0].pitch = kW * cpp_of(cfmt);
@@ -493,10 +494,10 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         bad += !ok;
     }
     stats.pixels += kW * kH, stats.edge += bad;
-    // Coverage is exact on the 1/16 grid. Vertices the depth clipping makes leave it: the model snaps them to
-    // 1/16, the reference to 1/256 pixel, which moves edges and tilts the depth planes of slivers. Overlapping
-    // triangles that share an edge meet in depth ties near it, which rounding decides
-    const uint32_t allowed = clipping ? kW * kH / 25 : kW * kH / 256;
+    // Coverage is exact on the 1/16 grid, polygon vertices the depth clipping makes snapped to it in both; their depth
+    // is not (slivers tilt with float rounding of the clipped vertices). The reference keeps clipped line ends at
+    // 1/256 (subpixel_bits snaps polygons only). Triangles that share an edge meet in depth ties near it
+    const uint32_t allowed = clipping && !tri ? kW * kH / 25 : kW * kH / 256;
     stats.clipped += zclip;
     check(bad <= allowed, "scene matches the reference", bad, first);
     if (bad > allowed && first != ~0u) {
