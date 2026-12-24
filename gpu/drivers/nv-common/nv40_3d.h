@@ -22,6 +22,8 @@
 //   bool vp_psize_params(const D*): the vertex program's point size needs POINT_PARAMETERS_ENABLE (RSX)
 //   bool gpu_big_endian(const D*): the GPU reads memory as big-endian words (RSX; nouveau's mode on big-endian
 //   hosts). nv-curie leaves the GPU little-endian on every host (PMC BOOT_1 = 0)
+//   bool query_area(const D*, uint32_t& dma, uint32_t& off, uint32_t& bytes): the DMA object of occlusion query
+//   reports and the video memory it covers; without it no occlusion queries
 
 #pragma once
 
@@ -34,6 +36,7 @@ using nv04::kSc3d;
 // Methods (rnndb nv30-40_3d.xml)
 enum : uint32_t {
     kDmaNotify = 0x0180, // 13 objects up to 0x01b0: notify, texture 0/1, colour 1, -, colour 0, zeta, vertex 0/1, fence, query
+    kDmaQuery = 0x01a8,
     kDmaColor2 = 0x01b4, kDmaColor3 = 0x01b8,
     kRtHoriz = 0x0200, kRtVert = 0x0204, kRtFormat = 0x0208, kColor0Pitch = 0x020c, kColor0Offset = 0x0210,
     kZetaOffset = 0x0214, kColor1Offset = 0x0218, kColor1Pitch = 0x021c, kRtEnable = 0x0220, kZetaPitch = 0x022c,
@@ -162,6 +165,12 @@ template <typename D> bool trait_vp_psize_params(const D* d) {
     else return false;
 }
 
+// Optional: the DMA object of occlusion query reports and the video memory it covers (Mesa nv30_screen.c DMA_QUERY)
+template <typename D> bool trait_query(const D* d, uint32_t& dma, uint32_t& off, uint32_t& bytes) {
+    if constexpr (requires { query_area(d, dma, off, bytes); }) return query_area(d, dma, off, bytes);
+    else return false;
+}
+
 template <typename D> void m1(D* d, uint32_t mthd, uint32_t v) { nv04::push1(d, kSc3d, mthd, v); }
 template <typename D> void mn(D* d, uint32_t mthd, const uint32_t* v, uint32_t n) { nv04::push(d, kSc3d, mthd, v, n); }
 
@@ -169,7 +178,9 @@ template <typename D> void mn(D* d, uint32_t mthd, const uint32_t* v, uint32_t n
 template <typename D> void init_3d(D* d) {
     m1(d, nv04::kMthdObject, obj_3d(d));
     const uint32_t vram = dma_vram(d), gart = dma_gart(d), sem = dma_sem(d);
-    const uint32_t dma[13] = {0, vram, gart, vram, 0, vram, vram, vram, gart, sem, 0, 0, 0};
+    uint32_t qdma = 0, qoff, qbytes;
+    if (!trait_query(d, qdma, qoff, qbytes)) qdma = 0;
+    const uint32_t dma[13] = {0, vram, gart, vram, 0, vram, vram, vram, gart, sem, qdma, 0, 0};
     mn(d, kDmaNotify, dma, 13);
     if (!curie(d)) {
         m1(d, kMipmapRounding, 0x00100000); // 0x03b0 on NV30

@@ -38,6 +38,7 @@ const DevCfg kDevs[] = {
 
 constexpr uint32_t kVram = 16u << 20, kGart = 1u << 20;
 constexpr uint32_t kBufEnd = 12u << 20, kFpArena = 13u << 20, kFpArenaBytes = 64u << 10, kPushOff = 15u << 20;
+constexpr uint32_t kQueryArea = kFpArena + kFpArenaBytes, kQueryBytes = 4096, kDmaQuery = 0x71757279;
 
 } // namespace
 
@@ -85,6 +86,7 @@ bool vertex_fetch_be(const Dev* d) { return d->c->be; }
 bool rt_r8_as_b8(const Dev* d) { return d->c->be; }
 bool no_rt_broadcast(const Dev* d) { return d->c->no_broadcast; }
 bool vp_psize_params(const Dev* d) { return d->c->be; } // the RSX
+bool query_area(const Dev*, uint32_t& dma, uint32_t& off, uint32_t& bytes) { return dma = kDmaQuery, off = kQueryArea, bytes = kQueryBytes, true; }
 
 } // namespace rig
 
@@ -140,6 +142,7 @@ void open_dev(const DevCfg& c) {
     nv40model::Config mc;
     mc.curie = c.curie, mc.gpu_be = c.be, mc.vertex_fetch_be = c.be, mc.psize_params = c.be;
     mc.obj_3d = 0x31337000, mc.dma_vram = 0xfeed0000, mc.dma_gart = 0xfeed0001, mc.dma_sem = 0x66626660;
+    mc.dma_query = kDmaQuery, mc.query_base = kQueryArea, mc.query_bytes = kQueryBytes;
     mc.push_base = c.push_base, mc.push_in_gart = c.push_in_gart, mc.push_off = c.push_in_gart ? 0x8000 : kPushOff;
     g_m = new nv40model::Model(mc);
     g_m->vram.assign(kVram, 0), g_m->gart.assign(kGart, 0), g_m->sem.assign(4096, 0);
@@ -329,6 +332,7 @@ struct Scene {
     };
     std::vector<Bind> tex;
     uint32_t w, h;
+    uint64_t ref_samples = 0; // the software pipe's count of draws with State::count_samples
     explicit Scene(uint32_t width = 64, uint32_t height = 48) : w(width), h(height) {
         st.vp = {0, 0, float(w), float(h), 0, 1};
     }
@@ -399,7 +403,7 @@ struct Scene {
         const bool drawn = dev()->pipe_draw(dev(), a, d); // before the reason: argument order is unspecified
         check(drawn, "draw failed: %s %s", dev()->pipe_reason ? dev()->pipe_reason : "-", g_m->err.c_str());
         d.supported = false;
-        check(gpu::sw::sw_pipe_draw(g_ref.data(), g_ref.size(), b, d, nullptr, nullptr), "software draw");
+        check(gpu::sw::sw_pipe_draw(g_ref.data(), g_ref.size(), b, d, b.count_samples ? &ref_samples : nullptr, nullptr), "software draw");
     }
 };
 
@@ -1058,6 +1062,78 @@ void case_shadow(PipeFmt zfmt) {
     }
 }
 
+// Occlusion queries: intervals of draws that count (depth and stencil tests, discards), draws that do not and
+// clears between them, two intervals of one query summed, and more ended intervals than the area has reports
+void case_query() {
+    Prog pr;
+    if (!program(pr, kVsColor, "varying vec4 v;\nvoid main() { if (v.g > 0.75) discard; gl_FragColor = v; }\n")) return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    Zs z = depth_target(PipeFmt::kZ24UnormS8Uint, sc.w, sc.h);
+    sc.zs = &z;
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 3 * 48; ++i) {
+        pos.insert(pos.end(), {frand(-1, 1), frand(-1, 1), frand(-1, 1), 1.0f});
+        col.push_back(rnd() | 0xff000000u);
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0.2f, 0.2f, 0.2f, 1}, 0.75f);
+    P::DepthStencil& ds = sc.st.ds;
+    ds.depth_test = ds.depth_write = true, ds.depth_func = abi::PipeCompare::kLess;
+    fb::FbDev* b = dev();
+    P::Query* q = b->pipe_query_create(b, abi::PipeQueryType::kSamplesPassed, 0);
+    if (!check(q != nullptr, "query create")) return;
+    uint64_t want = 0;
+    for (uint32_t round = 0; round < 2; ++round) {
+        check(b->pipe_query_begin(b, q), "query begin");
+        sc.st.count_samples = true, sc.ref_samples = 0;
+        sc.draw(PipePrim::kTriangles, 24, 72 * round);
+        sc.st.count_samples = false;
+        sc.draw(PipePrim::kTriangles, 24, 72 * round + 24); // outside the count
+        sc.clear(abi::kPipeClearDepth, {}, 0.9f);
+        sc.st.count_samples = true;
+        sc.draw(PipePrim::kTriangles, 24, 72 * round + 48);
+        want += sc.ref_samples;
+        check(b->pipe_query_end(b, q), "query end");
+    }
+    sc.st.count_samples = false;
+    uint64_t got = ~0ull;
+    check(b->pipe_query_result(b, q, true, got) == fb::QueryState::kReady, "query result");
+    finish();
+    // edge pixels the 1/256 grid of the software pipe moves: measured 2 over 12 seeds
+    check(got <= want + 3 && want <= got + 3, "samples passed: card %llu, software %llu", (unsigned long long)got, (unsigned long long)want);
+    // more intervals than report slots, nothing read in between: slots come back from the ended ones; the sum equals
+    // one interval over the same draws (exact: the same rasterization, unlike the software pipe's grid)
+    P::Query* r = b->pipe_query_create(b, abi::PipeQueryType::kSamplesPassed, 0);
+    P::Query* one = b->pipe_query_create(b, abi::PipeQueryType::kSamplesPassed, 0);
+    if (!check(r && one, "query create")) return;
+    const uint32_t n = kQueryBytes / 16 + 40;
+    ds.depth_test = false;
+    for (uint32_t i = 0; i < n; ++i) {
+        check(b->pipe_query_begin(b, r), "query begin %u", i);
+        sc.st.count_samples = true;
+        sc.draw(PipePrim::kTriangles, 3, 3 * (i % 48));
+        sc.st.count_samples = false;
+        check(b->pipe_query_end(b, r), "query end %u", i);
+    }
+    check(b->pipe_query_begin(b, one), "query begin");
+    sc.st.count_samples = true;
+    for (uint32_t i = 0; i < n; ++i) sc.draw(PipePrim::kTriangles, 3, 3 * (i % 48));
+    sc.st.count_samples = false;
+    check(b->pipe_query_end(b, one), "query end");
+    uint64_t got_r = ~0ull, got_one = ~1ull;
+    check(b->pipe_query_result(b, r, true, got_r) == fb::QueryState::kReady, "query result");
+    check(b->pipe_query_result(b, one, false, got_one) == fb::QueryState::kReady, "query result");
+    check(got_r == got_one && got_r > 0, "samples passed, %u intervals %llu, one interval %llu", n, (unsigned long long)got_r,
+          (unsigned long long)got_one);
+    b->pipe_query_destroy(b, one);
+    b->pipe_query_destroy(b, q), b->pipe_query_destroy(b, r);
+    compare(sc, "query", 8);
+}
+
 void case_indices() {
     Prog pr;
     if (!program(pr, kVsColor, kFsColor)) return;
@@ -1149,6 +1225,7 @@ void run_device(const DevCfg& c, uint32_t seed) {
     run("float exact R32", [] { case_float_exact(PipeFmt::kR32Float); });
     run("shadow", [] { case_shadow(PipeFmt::kZ24UnormS8Uint); });
     run("shadow Z16", [] { case_shadow(PipeFmt::kZ16Unorm); });
+    run("query", case_query);
 }
 
 } // namespace

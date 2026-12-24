@@ -36,6 +36,7 @@ struct Config {
     bool vertex_fetch_be = false; // attributes and indices big-endian
     bool psize_params = false;    // the VP point size only with POINT_PARAMETERS_ENABLE (RSX)
     uint32_t obj_3d = 0, dma_vram = 0, dma_gart = 0, dma_sem = 0;
+    uint32_t dma_query = 0, query_base = 0, query_bytes = 0; // the query DMA object: video memory at query_base
     uint32_t push_base = 0; // push address of ring word 0, which jumps give
     uint32_t push_off = 0;  // ring word 0 in vram or gart
     bool push_in_gart = false;
@@ -106,6 +107,7 @@ private:
     bool pend_ni_ = false;
     std::vector<uint32_t> fp_mem_;
     uint32_t fp_off_ = ~0u;
+    uint64_t samples_ = 0; // passing samples since QUERY_RESET
     uint32_t prim_ = 0;
     enum Kind { kTri, kPoint, kLine } kind_ = kTri; // of the primitive being rastered
     float pt_x_ = 0, pt_y_ = 0, pt_size_ = 1;     // point centre and size, for the sprite coordinates
@@ -194,8 +196,22 @@ private:
             if (m == n::kVbElementU32) batch_.push_back(v);
             else batch_.push_back(v & 0xffff), batch_.push_back(v >> 16);
             return true;
-        case n::kQueryGet: case n::kQueryReset: case n::kQueryEnable:
-            return fail("method the model does not run: " + hex(m));
+        // occlusion queries as Mesa nv30_query.c drives them: report 1 counts the samples passing while enabled, a GET
+        // writes a 16-byte report (timestamp, count, status 0) into the query DMA object
+        case n::kQueryReset:
+            if (v != 1) return fail("QUERY_RESET of a report other than 1");
+            samples_ = 0;
+            return true;
+        case n::kQueryEnable: st_[m / 4] = v; return true;
+        case n::kQueryGet: {
+            const uint32_t off = v & 0xffffff;
+            if (v >> 24 != 1) return fail("QUERY_GET of a report other than 1");
+            if (st_[n::kDmaQuery / 4] != cfg.dma_query || !cfg.dma_query) return fail("QUERY_GET without the query DMA object");
+            if ((off & 15) || off + 16 > cfg.query_bytes) return fail("QUERY_GET offset");
+            const uint32_t rep[4] = {0, 0, uint32_t(samples_), 0};
+            for (uint32_t k = 0; k < 4; ++k) wr32(vram, uint64_t{cfg.query_base} + off + 4 * k, rep[k], cfg.gpu_be);
+            return true;
+        }
         default: break;
         }
         if (m >= n::kVpUploadInst && m < n::kVpUploadInst + 0x80) {
@@ -957,6 +973,7 @@ private:
         }
         put_stencil(sf[7]);
         if (z.on) write_zs(z, uint32_t(x), uint32_t(y), zs);
+        if (st_[n::kQueryEnable / 4]) ++samples_;
         for (uint32_t i = 0; i < 4; ++i) {
             Target t;
             if (!target(i, t)) return false;

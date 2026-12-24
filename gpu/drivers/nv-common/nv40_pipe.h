@@ -196,6 +196,13 @@ inline bool same_key(const fp::Key& a, const fp::Key& b) {
 
 // ---- per-device state ----
 
+// An occlusion query: the reports of its ended intervals not read yet, and the sum of those read
+struct QueryObj {
+    gpu::Vec<uint32_t> slots; // 16-byte report slots of the query area
+    uint64_t sum = 0;
+    bool lost = false;
+};
+
 struct PipeCtx {
     static constexpr uint32_t kParts = 4; // of the fragment program arena: each part's fence guards its reuse
     uint32_t next_id = 0;
@@ -214,6 +221,10 @@ struct PipeCtx {
     gpu::Vec<uint32_t> floats;
     bool busy = false; // GPU work since the last idle wait
     uint64_t wr_lo = ~0ull, wr_hi = 0; // the VRAM range draws and clears wrote since the last idle wait
+    gpu::Vec<QueryObj*> queries;         // live ones, for slots taken back when the area is full
+    gpu::Vec<uint8_t> slot_used;         // per report slot of the query area
+    QueryObj* query_open = nullptr;
+    bool counting = false;               // QUERY_ENABLE as last sent
 };
 
 // ---- the draw plan: everything checked and translated before anything is sent ----
@@ -387,7 +398,8 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     if (!st.vs || !st.fs || !st.fs_ir) return refuse(why, "draw: shaders");
     if (st.gs || st.tcs || st.tes || st.ff) return refuse(why, "draw: geometry or tessellation");
     if (st.so.nbuf || (st.rs.flags & abi::kPipeRsDiscard)) return refuse(why, "draw: stream output");
-    if (st.count_samples || st.count_prims || st.count_stats) return refuse(why, "draw: queries");
+    uint32_t qdma, qoff, qbytes;
+    if (st.count_prims || st.count_stats || (st.count_samples && !trait_query(d, qdma, qoff, qbytes))) return refuse(why, "draw: queries");
     if (st.gfx_stores) return refuse(why, "draw: storage");
     if (st.views > 1 || P::target_samples(st) > 1) return refuse(why, "draw: viewports or samples");
     if (dr.instances != 1 || dr.base_instance) return refuse(why, "draw: instances");
@@ -792,6 +804,14 @@ template <typename D> void send_scissor(D* d, const P::State& st, uint32_t w, ui
     set_scissor(d, x, y, st.scissor.w < w - x ? st.scissor.w : w - x, st.scissor.h < h - y ? st.scissor.h : h - y);
 }
 
+// QUERY_ENABLE: the draws that count (State::count_samples) between QUERY_RESET and QUERY_GET; a pause keeps the
+// count (UNVERIFIED: Mesa only enables at begin and disables at end)
+template <typename D> void count_samples(D* d, bool on) {
+    if (d->p3d.counting == on) return;
+    m1(d, kQueryEnable, on ? 1u : 0u);
+    d->p3d.counting = on;
+}
+
 template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, const char*& why) {
     DrawPlan p;
     if (!plan_draw(d, st, dr, p, why)) return false;
@@ -817,6 +837,7 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
     for (uint32_t i = 0; i < 16; ++i)
         if (p.const_attrs >> i & 1) mn(d, 0x1c00 + 16 * i, st.attrib_value[i], 4);
     if (c40) m1(d, kPrimitiveRestartEnable, dr.indexed && st.ib.restart && !p.idx_cpu ? 1u : 0u);
+    count_samples(d, c.query_open && st.count_samples);
     if (!dr.indexed) draw_arrays(d, p.prim, dr.first, dr.count);
     else if (!p.idx_cpu) {
         if (c40 && st.ib.restart) m1(d, kPrimitiveRestartIndex, st.ib.restart_index);
@@ -851,6 +872,7 @@ template <typename D> bool clear_draw(D* d, const Targets& t, const float* rgba,
     if (!fp_place(d, 4 * n + 64, off)) return false;
     write_fp(d, off, c.fp_words.data(), n);
     c.fp_last_var = nullptr;
+    count_samples(d, false); // clears do not count
     // the four corners in clip space after the program, as the vertex fetch reads them
     const uint32_t voff = off + 4 * n;
     volatile uint32_t* v = reinterpret_cast<volatile uint32_t*>(vram_cpu(d, voff));
@@ -957,6 +979,46 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
     return !d->dead || refuse(why, "clear: engine lost");
 }
 
+// ---- occlusion queries (nv30_query.c): QUERY_RESET at begin, a report per interval at end ----
+
+constexpr uint32_t kQueryPending = 0x01000000; // report status word until the GET lands (nv30_query.c)
+template <typename D> volatile uint32_t* query_report(D* d, uint32_t slot) {
+    uint32_t dma, off, bytes;
+    trait_query(d, dma, off, bytes);
+    return reinterpret_cast<volatile uint32_t*>(vram_cpu(d, off + 16 * slot));
+}
+template <typename D> uint32_t query_word(D* d, uint32_t slot, uint32_t k) {
+    const uint32_t v = query_report(d, slot)[k];
+    return trait_gpu_big_endian(d) ? abi::be32_to_cpu(v) : abi::le32_to_cpu(v);
+}
+// The reports of q that landed go to its sum; true when none is left
+template <typename D> bool query_collect(D* d, QueryObj* q) {
+    PipeCtx& c = d->p3d;
+    uint32_t keep = 0;
+    for (uint32_t i = 0; i < q->slots.size(); ++i) {
+        const uint32_t s = q->slots[i];
+        if (query_word(d, s, 3) & 0xff000000u) {
+            q->slots[keep++] = s;
+            continue;
+        }
+        q->sum += query_word(d, s, 2), c.slot_used[s] = 0;
+    }
+    q->slots.resize(keep);
+    return !keep;
+}
+template <typename D> bool query_slot(D* d, uint32_t& slot) {
+    PipeCtx& c = d->p3d;
+    for (int pass = 0; pass < 2; ++pass) {
+        for (uint32_t s = 0; s < c.slot_used.size(); ++s)
+            if (!c.slot_used[s]) return c.slot_used[s] = 1, slot = s, true;
+        // full: wait for the engine and read every query's reports
+        nv04::push_kick(d);
+        idle(d);
+        for (uint32_t i = 0; i < c.queries.size(); ++i) query_collect(d, c.queries[i]);
+    }
+    return false;
+}
+
 // ---- CPU access to textures and depth buffers ----
 
 // A texel between host order and the GPU's, element by element
@@ -1045,6 +1107,8 @@ template <typename D> struct PipeHooks {
         c.max_temps = c40 ? vp::kNv40.temps : vp::kNv30.temps;
         c.max_point_size = fbits(kMaxPointSize), c.max_line_width = fbits(kMaxLineWidth);
         c.sample_counts = 1;
+        uint32_t qdma, qoff, qbytes;
+        if (trait_query(dev3d<D>(b), qdma, qoff, qbytes)) c.samples_bits = 32; // the report's 32-bit count
     }
     static uint32_t fmt_caps(FbDev* b, PipeFmt f) {
         const D* d = dev3d<D>(b);
@@ -1127,8 +1191,77 @@ template <typename D> struct PipeHooks {
     static uint64_t zs_size(FbDev*, PipeFmt f, uint32_t w, uint32_t h, uint32_t) { return rt_zeta(f) ? uint64_t{zs_pitch(f, w)} * h : 0; }
     static uint64_t zs_align(FbDev*, PipeFmt, uint32_t, uint32_t, uint32_t) { return 64; }
 
+    static P::Query* query_create(FbDev* b, abi::PipeQueryType type, uint32_t stream) {
+        D* d = dev3d<D>(b);
+        PipeCtx& c = d->p3d;
+        uint32_t dma, off, bytes;
+        if (type != abi::PipeQueryType::kSamplesPassed || stream || !trait_query(d, dma, off, bytes)) return nullptr;
+        if (c.slot_used.empty() && !c.slot_used.resize(bytes / 16)) return nullptr;
+        QueryObj* q = usr::make<QueryObj>();
+        if (!q) return nullptr;
+        if (!c.queries.push(q)) return usr::destroy(q), nullptr;
+        return reinterpret_cast<P::Query*>(q);
+    }
+    static bool query_begin(FbDev* b, P::Query* pq) {
+        D* d = dev3d<D>(b);
+        PipeCtx& c = d->p3d;
+        if (c.query_open || d->dead) return false;
+        m1(d, kQueryReset, 1);
+        c.query_open = reinterpret_cast<QueryObj*>(pq);
+        return !d->dead;
+    }
+    static bool query_end(FbDev* b, P::Query* pq) {
+        D* d = dev3d<D>(b);
+        PipeCtx& c = d->p3d;
+        QueryObj* q = reinterpret_cast<QueryObj*>(pq);
+        if (c.query_open != q) return false;
+        c.query_open = nullptr;
+        uint32_t slot = ~0u;
+        if (!query_slot(d, slot) || !q->slots.push(slot)) {
+            if (slot < c.slot_used.size()) c.slot_used[slot] = 0;
+            count_samples(d, false);
+            return q->lost = true, false;
+        }
+        query_report(d, slot)[3] = trait_gpu_big_endian(d) ? abi::cpu_to_be32(kQueryPending) : abi::cpu_to_le32(kQueryPending);
+        m1(d, kQueryGet, 1u << 24 | 16 * slot);
+        count_samples(d, false);
+        c.busy = true;
+        nv04::push_kick(d);
+        return !d->dead;
+    }
+    static QueryState query_result(FbDev* b, P::Query* pq, bool wait, uint64_t& value) {
+        D* d = dev3d<D>(b);
+        QueryObj* q = reinterpret_cast<QueryObj*>(pq);
+        if (!query_collect(d, q)) {
+            if (!wait && !d->dead) return QueryState::kPending;
+            nv04::push_kick(d);
+            idle(d);
+            if (!query_collect(d, q)) q->lost = true;
+        }
+        if (q->lost || d->dead) return QueryState::kLost;
+        value = q->sum;
+        return QueryState::kReady;
+    }
+    static void query_destroy(FbDev* b, P::Query* pq) {
+        D* d = dev3d<D>(b);
+        PipeCtx& c = d->p3d;
+        QueryObj* q = reinterpret_cast<QueryObj*>(pq);
+        if (c.query_open == q) query_end(b, pq);
+        if (!query_collect(d, q)) {
+            nv04::push_kick(d);
+            idle(d);
+            query_collect(d, q);
+        }
+        for (uint32_t i = 0; i < q->slots.size(); ++i) c.slot_used[q->slots[i]] = 0; // engine idle or lost
+        for (uint32_t i = 0; i < c.queries.size(); ++i)
+            if (c.queries[i] == q) c.queries[i] = c.queries[c.queries.size() - 1], c.queries.resize(c.queries.size() - 1);
+        usr::destroy(q);
+    }
+
     static void attach(FbDev& b) {
         b.pipe_caps = caps, b.pipe_fmt_caps = fmt_caps;
+        b.pipe_query_create = query_create, b.pipe_query_destroy = query_destroy, b.pipe_query_begin = query_begin;
+        b.pipe_query_end = query_end, b.pipe_query_result = query_result;
         b.pipe_shader_create = shader_create, b.pipe_shader_destroy = shader_destroy;
         b.pipe_draw_supported = draw_supported, b.pipe_draw = draw_hook, b.pipe_clear = clear_hook;
         b.pipe_tex_size = tex_size, b.pipe_tex_align = tex_align, b.pipe_tex_write = tex_write, b.pipe_tex_read = tex_read;
