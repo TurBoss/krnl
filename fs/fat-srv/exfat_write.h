@@ -10,7 +10,6 @@
 namespace exfat {
 
 struct WritableVolume : Volume {
-    static constexpr uint32_t kEnd = 0xffffffffu;
     uint32_t bitmap = 0, hint = 2;
     bool dirty = false, failed = false;
 
@@ -25,7 +24,7 @@ struct WritableVolume : Volume {
 
         template<class Disk>
         bool step(Disk& disk, const Volume& v) {
-            off += 32;
+            off += kEntrySize;
             if (off < 512) return true;
             off = 0;
             if ((++sec - v.heap) % v.sectors) return true;
@@ -41,25 +40,25 @@ struct WritableVolume : Volume {
     template<class Disk>
     bool prepare(Disk& disk) {
         const uint8_t* b = disk.sec_get(0);
-        if (!b || b[110] != 1 || abi::rd_le16(b + 106)) return false;
+        if (!b || b[kBsFats] != 1 || rd_le16(b + kBsFlags)) return false;
         uint32_t start = 0;
         Cursor pos{sector(root), 0, false};
-        for (uint32_t n = 0; n < (256u << 20) / 32; ++n) {
+        for (uint32_t n = 0; n < kMostDirBytes / kEntrySize; ++n) {
             const uint8_t* p = disk.sec_get(pos.sec);
             if (!p) return false;
             p += pos.off;
             if (!*p) break;
-            if (*p == 0x81) {
-                if (start || p[1] || abi::rd_le64(p + 24) != (clusters + 7u) / 8) return false;
-                start = abi::rd_le32(p + 20);
+            if (*p == kTypeBitmap) {
+                if (start || p[1] || rd_le64(p + kEntryLength) != bitmap_size()) return false;
+                start = rd_le32(p + kEntryCluster);
                 if (!contains(start)) return false;
-            } else if ((*p & 0xe0) == 0x80 && *p != 0x82 && *p != 0x83 && *p != 0x85) return false;
+            } else if ((*p & 0xe0) == kTypeInUse && *p != kTypeUpcase && *p != kTypeLabel && *p != kTypeFile) return false;
             if (!pos.step(disk, *this)) break;
         }
         if (!start) return false;
-        const uint32_t length = count((clusters + 7u) / 8);
+        const uint32_t length = count(bitmap_size());
         for (uint32_t i = 0; i < length; ++i) {
-            if (!contains(start + i) || next(disk, start + i, false) != (i + 1 == length ? kEnd : start + i + 1)) return false;
+            if (!contains(start + i) || next(disk, start + i, false) != (i + 1 == length ? kLastCluster : start + i + 1)) return false;
         }
         bitmap = sector(start);
         for (uint32_t i = 0; i < length; ++i) if (bit(disk, start + i) != 1) return false;
@@ -68,14 +67,14 @@ struct WritableVolume : Volume {
 
     // The entry of an allocation bitmap or of the upper case table in the root directory
     template<class Disk>
-    bool system_entry(Disk& disk, uint8_t type, uint8_t flags, uint8_t out[32]) const {
+    bool system_entry(Disk& disk, uint8_t type, uint8_t flags, uint8_t out[kEntrySize]) const {
         Cursor pos{sector(root), 0, false};
-        for (uint32_t n = 0; n < (256u << 20) / 32; ++n) {
+        for (uint32_t n = 0; n < kMostDirBytes / kEntrySize; ++n) {
             const uint8_t* p = disk.sec_get(pos.sec);
             if (!p || !p[pos.off]) return false;
             p += pos.off;
             if (p[0] == type && p[1] == flags) {
-                __builtin_memcpy(out, p, 32);
+                __builtin_memcpy(out, p, kEntrySize);
                 return true;
             }
             if (!pos.step(disk, *this)) return false;
@@ -83,41 +82,31 @@ struct WritableVolume : Volume {
         return false;
     }
 
-    // Reads the upper case table, in which 0xffff and a count stand for characters that stay.
-    // Its content counts only if this returns true: the checksum comes last.
+    // Reads the upper case table. Its content counts only if this returns true: the checksum comes last.
     template<class Disk, class Emit>
     bool read_folds(Disk& disk, Emit emit) const {
-        uint8_t entry[32];
-        if (!system_entry(disk, 0x82, 0, entry)) return false;
-        uint32_t c = abi::rd_le32(entry + 20);
-        const uint64_t size = abi::rd_le64(entry + 24);
-        if (!size || size > 0x20000 || size % 2) return false;
-        uint32_t sum = 0, at = 0;
-        bool skip = false;
+        uint8_t entry[kEntrySize];
+        if (!system_entry(disk, kTypeUpcase, 0, entry)) return false;
+        uint32_t c = rd_le32(entry + kEntryCluster);
+        const uint64_t size = rd_le64(entry + kEntryLength);
+        if (!size || size > kMostUpcaseBytes || size % 2) return false;
+        FoldReader reader;
         for (uint32_t i = 0; i < size; i += 2) {
             const uint32_t in = i % (sectors * 512);
             if (i && !in) c = next(disk, c, false);
             const uint8_t* p = contains(c) ? disk.sec_get(sector(c) + in / 512) : nullptr;
             if (!p) return false;
-            p += in % 512;
-            for (unsigned k = 0; k < 2; ++k) sum = ((sum >> 1) | (sum << 31)) + p[k];
-            const uint16_t to = abi::rd_le16(p);
-            if (skip) at += to, skip = false;
-            else if (to == 0xffff && at != 0xffff) skip = true;
-            else {
-                if (at > 0xffff || (at != to && at >= 128 && !emit(Fold{static_cast<uint16_t>(at), to}))) return false;
-                ++at;
-            }
+            if (!reader.take(p + in % 512, emit)) return false;
         }
-        return sum == abi::rd_le32(entry + 4);
+        return reader.sum == rd_le32(entry + kUpcaseSum);
     }
 
     template<class Disk>
     bool count_free(Disk& disk, uint32_t& free) const {
         const uint8_t* boot = disk.sec_get(0);
-        uint8_t entry[32];
-        if (!boot || !system_entry(disk, 0x81, boot[106] & 1u, entry) || abi::rd_le64(entry + 24) < (uint64_t{clusters} + 7) / 8) return false;
-        const uint32_t start = abi::rd_le32(entry + 20);
+        uint8_t entry[kEntrySize];
+        if (!boot || !system_entry(disk, kTypeBitmap, boot[kBsFlags] & kFlagSecondFat, entry) || rd_le64(entry + kEntryLength) < bitmap_size()) return false;
+        const uint32_t start = rd_le32(entry + kEntryCluster);
         free = 0;
         uint32_t c = start, remain = clusters;
         while (remain && contains(c)) {
@@ -145,8 +134,8 @@ struct WritableVolume : Volume {
         if (dirty == busy) return true;
         auto* p = disk.sec_get(0);
         if (!p) return false;
-        p[106] = busy ? 2 : 0;
-        p[112] = 0xff; // unknown
+        p[kBsFlags] = busy ? kFlagDirty : 0;
+        p[kBsPercent] = kPercentUnknown;
         if (!disk.sec_write(0, p) || !disk.fsync_all()) {
             failed = true;
             return false;
@@ -177,7 +166,7 @@ struct WritableVolume : Volume {
         const uint32_t sec = fat + c / 128;
         auto* p = disk.sec_get(sec);
         if (!p) return false;
-        abi::wr_le32(p + (c % 128) * 4, to);
+        wr_le32(p + (c % 128) * 4, to);
         return disk.sec_write(sec, p);
     }
 
@@ -200,7 +189,7 @@ struct WritableVolume : Volume {
             if (c == root || bit(disk, c) != 1) return false;
             c = next(disk, c, f.contiguous);
         }
-        if (n && !f.contiguous && c != kEnd) return false;
+        if (n && !f.contiguous && c != kLastCluster) return false;
         f.checked = true;
         return true;
     }
@@ -209,7 +198,7 @@ struct WritableVolume : Volume {
     bool shrink(Disk& disk, File& f, uint32_t keep, uint32_t n) {
         if (keep >= n) return true;
         uint32_t c = at(disk, f, keep);
-        if (keep && !f.contiguous && !link(disk, at(disk, f, keep - 1), kEnd)) return false;
+        if (keep && !f.contiguous && !link(disk, at(disk, f, keep - 1), kLastCluster)) return false;
         uint32_t run_start = 0, run_len = 0;
         for (uint32_t i = keep; i < n; ++i) {
             const uint32_t following = next(disk, c, f.contiguous);
@@ -275,7 +264,7 @@ struct WritableVolume : Volume {
                     }
                     f.contiguous = false;
                 }
-                if (!f.contiguous && (!link(disk, c, kEnd) || !link(disk, tail, c))) {
+                if (!f.contiguous && (!link(disk, c, kLastCluster) || !link(disk, tail, c))) {
                     failed = true;
                     return false;
                 }
@@ -286,14 +275,10 @@ struct WritableVolume : Volume {
         return true;
     }
 
-    static uint16_t add(uint16_t sum, uint8_t byte) {
-        return static_cast<uint16_t>(((sum >> 1) | (sum << 15)) + byte);
-    }
-
     // Keep the primary and its secondaries together while recalculating the
     // checksum. Preserve all fields we do not own on an existing file.
     struct Set {
-        uint8_t data[19][32]{};
+        uint8_t data[kMostSecondaries + 1][kEntrySize]{};
 
         // False if a volume cannot have this name. Beyond ASCII its hash needs the upper case table.
         bool name(const Volume& v, const char* text, size_t len) {
@@ -302,23 +287,20 @@ struct WritableVolume : Volume {
             uint16_t hash = 0;
             unsigned n = 0;
             auto put = [&](uint16_t c) {
-                if (n == 255) return false;
-                auto* part = data[2 + n / 15];
-                part[0] = 0xc1;
-                abi::wr_le16(part + 2 + 2 * (n++ % 15), c);
-                const uint16_t up = v.upper(c);
-                hash = add(add(hash, up & 0xff), up >> 8);
+                if (n == kMostNameChars) return false;
+                auto* part = data[2 + n / kEntryChars];
+                part[0] = kTypeName;
+                wr_le16(part + kNameChars + 2 * (n++ % kEntryChars), c);
+                hash = name_hash(hash, v.upper(c));
                 return true;
             };
             for (const char *p = text, *const end = text + len; p < end;) {
                 uint32_t c;
-                if (!Volume::take(p, end, c) || c < 32 || c == '"' || c == '*' || c == '/' || c == ':' || c == '<' || c == '>' || c == '?' ||
-                    c == '\\' || c == '|' || (c >= 128 && !v.has_folds)) return false;
-                if (c < 0x10000 ? !put(c) : !put(0xd800 + ((c - 0x10000) >> 10)) || !put(0xdc00 + (c & 0x3ff))) return false;
+                if (!take_utf8(p, end, c) || !is_name_char(c) || (c >= 128 && !v.has_folds) || !put_utf16(c, put)) return false;
             }
-            data[0][1] = 1 + (n + 14) / 15;
-            data[1][3] = n;
-            abi::wr_le16(data[1] + 4, hash);
+            data[0][kFileSecondaries] = static_cast<uint8_t>(1 + (n + kEntryChars - 1) / kEntryChars);
+            data[1][kStreamNameLen] = static_cast<uint8_t>(n);
+            wr_le16(data[1] + kStreamNameHash, hash);
             return true;
         }
 
@@ -333,12 +315,12 @@ struct WritableVolume : Volume {
         bool load(Disk& disk, const Volume& v, const File& f, Entry& e) {
             if (!f.entry_sec) return true;
             Cursor pos{f.entry_sec, f.entry_off, f.parent_contiguous};
-            for (unsigned i = 0; i < 19; ++i) {
+            for (unsigned i = 0; i <= kMostSecondaries; ++i) {
                 const auto* p = disk.sec_get(pos.sec);
                 if (!p) return false;
-                __builtin_memcpy(data[i], p + pos.off, 32);
-                if (!i && data[i][0] != 0x85) return false;
-                if (e.accept(data[i])) return i == data[0][1] && i == 1u + (data[1][3] + 14u) / 15;
+                __builtin_memcpy(data[i], p + pos.off, kEntrySize);
+                if (!i && data[i][0] != kTypeFile) return false;
+                if (e.accept(data[i])) return i == data[0][kFileSecondaries] && i == 1u + (data[1][kStreamNameLen] + kEntryChars - 1) / kEntryChars;
                 if (!e.valid || !pos.step(disk, v)) return false;
             }
             return false;
@@ -349,33 +331,33 @@ struct WritableVolume : Volume {
         bool save(Disk& disk, const Volume& v, const File& f, uint32_t stamp, bool remove = false) {
             if (!f.entry_sec) return true;
             auto* stream = data[1];
-            stream[1] = f.contiguous ? 3 : 1;
-            abi::wr_le64(stream + 8, f.valid);
-            abi::wr_le32(stream + 20, f.first_clus);
-            abi::wr_le64(stream + 24, f.size);
+            stream[kEntryFlags] = f.contiguous ? kCanAllocate | kNoFatChain : kCanAllocate;
+            wr_le64(stream + kStreamValid, f.valid);
+            wr_le32(stream + kEntryCluster, f.first_clus);
+            wr_le64(stream + kEntryLength, f.size);
             if (stamp) {
-                if (!(data[0][4] & 16)) data[0][4] |= 32;
-                abi::wr_le32(data[0] + 12, stamp);
-                data[0][21] = 0;
-                data[0][23] = 0;
+                if (!(data[0][kFileAttr] & kAttrDir)) data[0][kFileAttr] |= kAttrArchive;
+                wr_le32(data[0] + kFileWriteTime, stamp);
+                data[0][kFileWriteTenMs] = 0;
+                data[0][kFileWriteZone] = 0;
             }
             uint16_t sum = 0;
             Cursor pos{f.entry_sec, f.entry_off, f.parent_contiguous};
-            for (unsigned i = 0; i <= data[0][1]; ++i) {
-                for (unsigned j = 0; j < 32; ++j) if (i || (j != 2 && j != 3)) sum = add(sum, data[i][j]);
+            for (unsigned i = 0; i <= data[0][kFileSecondaries]; ++i) {
+                sum = entry_sum(sum, data[i], i == 0);
                 if (!i) continue;
                 if (!pos.step(disk, v)) return false;
                 auto* p = disk.sec_get(pos.sec);
                 if (!p) return false;
-                if (remove) data[i][0] &= 0x7f;
-                __builtin_memcpy(p + pos.off, data[i], 32);
+                if (remove) data[i][0] &= static_cast<uint8_t>(~kTypeInUse);
+                __builtin_memcpy(p + pos.off, data[i], kEntrySize);
                 if (!disk.sec_write(pos.sec, p)) return false;
             }
             auto* p = disk.sec_get(f.entry_sec);
             if (!p) return false;
-            abi::wr_le16(data[0] + 2, sum);
-            if (remove) data[0][0] &= 0x7f;
-            __builtin_memcpy(p + f.entry_off, data[0], 32);
+            wr_le16(data[0] + kFileSum, sum);
+            if (remove) data[0][0] &= static_cast<uint8_t>(~kTypeInUse);
+            __builtin_memcpy(p + f.entry_off, data[0], kEntrySize);
             return disk.sec_write(f.entry_sec, p);
         }
     };
@@ -391,10 +373,10 @@ struct WritableVolume : Volume {
         } else {
             f.contiguous = false;
             f.size = 0;
-            for (uint32_t c = f.first_clus; contains(c) && f.size < (256u << 20); c = next(disk, c, false)) f.size += bytes;
+            for (uint32_t c = f.first_clus; contains(c) && f.size < kMostDirBytes; c = next(disk, c, false)) f.size += bytes;
         }
         const uint32_t n = count(f.size);
-        if (f.size > (256u << 20) - bytes || !mark(disk, true) || !grow(disk, f, n + 1)) return false;
+        if (f.size > kMostDirBytes - bytes || !mark(disk, true) || !grow(disk, f, n + 1)) return false;
         f.size = f.valid = f.size + bytes;
         if (!disk.transfer(true, sector(at(disk, f, n)), nullptr, nullptr, bytes) ||
             (dir.entry_sec && !set.save(disk, *this, f, stamp))) failed = true;
@@ -410,11 +392,11 @@ struct WritableVolume : Volume {
         do {
             Cursor pos{sector(dir.first_clus), 0, dir.contiguous};
             unsigned free = 0;
-            const uint32_t slots = (dir.size ? dir.size : 256u << 20) / 32;
+            const uint32_t slots = (dir.size ? dir.size : kMostDirBytes) / kEntrySize;
             for (uint32_t i = 0; i < slots; ++i) {
                 const auto* p = disk.sec_get(pos.sec);
                 if (!p) return false;
-                if (p[pos.off] & 0x80) free = 0;
+                if (p[pos.off] & kTypeInUse) free = 0;
                 else {
                     if (!free) {
                         f.entry_sec = pos.sec;
@@ -434,16 +416,16 @@ struct WritableVolume : Volume {
     int32_t create(Disk& disk, File& dir, const char* name, size_t len, File& f, uint32_t stamp, bool directory = false) {
         Set set;
         if (!set.name(*this, name, len)) return abi::kErrInval;
-        if (dir.attr & 1) return abi::kErrPerm;
+        if (dir.attr & kAttrReadOnly) return abi::kErrPerm;
         auto& data = set.data;
-        data[0][0] = 0x85;
-        data[0][4] = directory ? 16 : 32;
-        abi::wr_le32(data[0] + 8, stamp);
-        abi::wr_le32(data[0] + 16, stamp);
-        data[1][0] = 0xc0;
+        data[0][0] = kTypeFile;
+        data[0][kFileAttr] = directory ? kAttrDir : kAttrArchive;
+        wr_le32(data[0] + kFileCreateTime, stamp);
+        wr_le32(data[0] + kFileAccessTime, stamp);
+        data[1][0] = kTypeStream;
         File made;
-        made.attr = data[0][4];
-        if (!place(disk, dir, data[0][1] + 1u, made, stamp) || !mark(disk, true)) return error();
+        made.attr = data[0][kFileAttr];
+        if (!place(disk, dir, data[0][kFileSecondaries] + 1u, made, stamp) || !mark(disk, true)) return error();
         if (directory) {
             if (!grow(disk, made, 1)) return error();
             made.size = made.valid = sectors * 512;
@@ -458,10 +440,10 @@ struct WritableVolume : Volume {
     template<class Disk>
     bool empty(Disk& disk, const File& dir) const {
         Cursor pos{sector(dir.first_clus), 0, dir.contiguous};
-        const uint32_t slots = dir.size / 32;
+        const uint32_t slots = dir.size / kEntrySize;
         for (uint32_t i = 0; i < slots; ++i) {
             const auto* p = disk.sec_get(pos.sec);
-            if (!p || (p[pos.off] & 0x80)) return false;
+            if (!p || (p[pos.off] & kTypeInUse)) return false;
             if (!p[pos.off]) return true;
             if (!pos.step(disk, *this)) return i + 1 == slots;
         }
@@ -496,13 +478,13 @@ struct WritableVolume : Volume {
         // A name that stays needs no table.
         const bool same = e.used == len && !__builtin_memcmp(e.name, name, len);
         if (!same && !set.name(*this, name, len)) return abi::kErrInval;
-        if (dir.attr & 1) return abi::kErrPerm;
+        if (dir.attr & kAttrReadOnly) return abi::kErrPerm;
         File at, moved = src;
         if (old) {
             Set was;
-            if (!was.load(disk, *this, *old) || was.data[0][1] != set.data[0][1]) return abi::kErrIo;
+            if (!was.load(disk, *this, *old) || was.data[0][kFileSecondaries] != set.data[0][kFileSecondaries]) return abi::kErrIo;
             at = *old;
-        } else if (!place(disk, dir, set.data[0][1] + 1u, at, stamp)) return error();
+        } else if (!place(disk, dir, set.data[0][kFileSecondaries] + 1u, at, stamp)) return error();
         moved.entry_sec = at.entry_sec;
         moved.entry_off = at.entry_off;
         moved.parent_contiguous = at.parent_contiguous;
@@ -515,7 +497,7 @@ struct WritableVolume : Volume {
 
     template<class Disk>
     bool resize(Disk& disk, File& original, uint64_t size, uint32_t stamp) {
-        if (size > uint64_t{clusters} * sectors * 512 || (original.attr & 17) || !check(disk, original)) return false;
+        if (size > uint64_t{clusters} * sectors * 512 || (original.attr & (kAttrReadOnly | kAttrDir)) || !check(disk, original)) return false;
         Set set;
         if (!set.load(disk, *this, original) || !mark(disk, true)) return false;
         File f = original;
@@ -533,7 +515,7 @@ struct WritableVolume : Volume {
         if (!len) return true;
         const uint32_t bytes = sectors * 512;
         const uint64_t end = pos + len;
-        if (end < pos || end > uint64_t{clusters} * bytes || (original.attr & 17) || !check(disk, original)) return false;
+        if (end < pos || end > uint64_t{clusters} * bytes || (original.attr & (kAttrReadOnly | kAttrDir)) || !check(disk, original)) return false;
         Set set;
         if (!set.load(disk, *this, original) || !mark(disk, true)) return false;
         File f = original;

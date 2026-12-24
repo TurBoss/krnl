@@ -4,8 +4,7 @@
 
 #pragma once
 
-#include "abi/endian.h"
-#include <stddef.h>
+#include "fs/exfat.h"
 
 namespace exfat {
 
@@ -18,85 +17,41 @@ struct File {
     bool contiguous = false;
 };
 
-// A character whose upper case is another one, as the volume defines it
-struct Fold { uint16_t from, to; };
-
-struct Volume {
-    uint32_t fat = 0, heap = 0, clusters = 0, sectors = 0, root = 0;
-    const Fold* folds = nullptr; // beyond ASCII, in order, by WritableVolume::read_folds()
+struct Volume : Geometry {
+    uint32_t fat = 0, heap = 0, sectors = 0; // in the sectors of the cache
+    const Fold* folds = nullptr; // by WritableVolume::read_folds()
     uint32_t fold_count = 0;
     bool has_folds = false;
 
-    uint16_t upper(uint16_t c) const {
-        if (c < 128) return c >= 'a' && c <= 'z' ? c - 32 : c;
-        uint32_t lo = 0, hi = fold_count;
-        while (lo < hi) {
-            const uint32_t mid = (lo + hi) / 2;
-            if (folds[mid].from < c) lo = mid + 1;
-            else hi = mid;
-        }
-        return lo < fold_count && folds[lo].from == c ? folds[lo].to : c;
-    }
-
-    // Takes one character off UTF-8 text; false if that is not valid.
-    static bool take(const char*& p, const char* end, uint32_t& c) {
-        c = static_cast<uint8_t>(*p++);
-        if (c < 0x80) return true;
-        const int tail = c >= 0xf0 ? 3 : c >= 0xe0 ? 2 : 1;
-        if (c < 0xc2 || c > 0xf4 || end - p < tail) return false;
-        c &= 0x3fu >> tail;
-        for (int i = 0; i < tail; ++i) {
-            const uint8_t next = static_cast<uint8_t>(*p++);
-            if ((next & 0xc0) != 0x80) return false;
-            c = c << 6 | (next & 0x3fu);
-        }
-        return c >= (tail == 1 ? 0x80u : tail == 2 ? 0x800u : 0x10000u) && c <= 0x10ffff && (c < 0xd800 || c > 0xdfff);
-    }
+    uint16_t upper(uint16_t c) const { return exfat::upper(folds, fold_count, c); }
 
     bool same_name(const char* a, size_t alen, const char* b, size_t blen) const {
         const char *const aend = a + alen, *const bend = b + blen;
         while (a < aend && b < bend) {
             uint32_t x, y;
-            if (!take(a, aend, x) || !take(b, bend, y)) return false;
-            if (x != y && (x > 0xffff || y > 0xffff || upper(x) != upper(y))) return false;
+            if (!take_utf8(a, aend, x) || !take_utf8(b, bend, y)) return false;
+            if (x != y && (x > 0xffff || y > 0xffff || upper(static_cast<uint16_t>(x)) != upper(static_cast<uint16_t>(y)))) return false;
         }
         return a == aend && b == bend;
     }
 
-    bool contains(uint32_t c) const { return c >= 2 && c - 2 < clusters; }
-    uint32_t sector(uint32_t c) const { return heap + (c - 2) * sectors; }
+    uint32_t sector(uint32_t c) const { return heap + (c - kFirstCluster) * sectors; }
 
     template<class Disk>
     bool mount(Disk& disk, const uint8_t* boot) {
-        if (__builtin_memcmp(boot + 3, "EXFAT   ", 8) || abi::rd_le16(boot + 510) != 0xaa55 ||
-            boot[105] != 1 || boot[108] < 9 || boot[108] > 12 || boot[108] + boot[109] > 25) return false;
-        const uint32_t scale = 1u << (boot[108] - 9);
-        const uint64_t length = abi::rd_le64(boot + 72);
-        const uint32_t offset = abi::rd_le32(boot + 80), span = abi::rd_le32(boot + 84), data = abi::rd_le32(boot + 88);
-        clusters = abi::rd_le32(boot + 92);
-        root = abi::rd_le32(boot + 96);
-        const uint32_t copies = boot[110], active = boot[106] & 1u;
-        if (copies < 1 || copies > 2 || active >= copies || length > 0xffffffffu / scale ||
-            offset < 24 || offset + uint64_t{span} * copies > data || !contains(root) ||
-            (uint64_t{clusters} + 2) * 4 > uint64_t{span} * scale * 512 ||
-            data + (uint64_t{clusters} << boot[109]) > length) return false;
-        // VolumeFlags and PercentInUse can change independently of the boot checksum.
+        if (!parse(boot)) return false;
+        const uint32_t scale = 1u << (sector_bits - 9);
+        if (length > 0xffffffffu / scale) return false;
         uint32_t sum = 0;
-        for (uint32_t i = 0; i < 12 * scale; ++i) {
+        for (uint32_t i = 0; i < kBootSectors * scale; ++i) {
             const uint8_t* p = disk.sec_get(i);
             if (!p) return false;
-            if (i >= 11 * scale) {
-                for (unsigned j = 0; j < 512; j += 4) if (abi::rd_le32(p + j) != sum) return false;
-                continue;
-            }
-            for (unsigned j = 0; j < 512; ++j) {
-                if (!i && (j == 106 || j == 107 || j == 112)) continue;
-                sum = ((sum >> 1) | (sum << 31)) + p[j];
-            }
+            if (i < kBootSumSector * scale) sum = boot_sum(sum, p, 512, size_t{i} * 512);
+            else for (unsigned j = 0; j < 512; j += 4) if (rd_le32(p + j) != sum) return false;
         }
-        fat = (offset + active * span) * scale;
-        heap = data * scale;
-        sectors = scale << boot[109];
+        fat = (fat_offset + active_fat * fat_length) * scale;
+        heap = heap_offset * scale;
+        sectors = 1u << (cluster_bits - 9);
         return true;
     }
 
@@ -104,67 +59,45 @@ struct Volume {
     uint32_t next(Disk& disk, uint32_t c, bool contiguous) const {
         if (contiguous) return c + 1;
         const uint8_t* p = disk.sec_get(fat + c / 128);
-        return p ? abi::rd_le32(p + (c % 128) * 4) : 0;
+        return p ? rd_le32(p + (c % 128) * 4) : 0;
     }
 
     // Assemble one checked file entry set. The stream and name entries may
     // straddle sector and cluster boundaries. Unknown benign entries are skipped.
-    struct Entry {
+    struct Entry : NameText {
         File file{};
-        char name[255 * 3];
-        uint32_t used = 0, units = 0, surrogate = 0;
+        uint32_t units = 0;
         uint16_t sum = 0, expected = 0;
         uint8_t left = 0;
         bool stream = false, valid = false;
 
-        bool append(uint32_t c) {
-            if (surrogate) {
-                if (c < 0xdc00 || c > 0xdfff) return false;
-                c = 0x10000 + ((surrogate - 0xd800) << 10) + (c - 0xdc00);
-                surrogate = 0;
-            } else if (c >= 0xd800 && c <= 0xdbff) {
-                surrogate = c;
-                return true;
-            } else if ((c >= 0xdc00 && c <= 0xdfff) || c < 32 || c == '/' || c == '\\') return false;
-            if (c < 128) name[used++] = static_cast<char>(c);
-            else {
-                const unsigned tail = c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
-                name[used++] = static_cast<char>((0xffu << (7 - tail)) | (c >> (6 * tail)));
-                for (unsigned i = tail; i; --i) name[used++] = static_cast<char>(0x80 | ((c >> (6 * (i - 1))) & 63));
-            }
-            return true;
-        }
-
         bool accept(const uint8_t* p) {
-            const bool primary = p[0] == 0x85;
+            const bool primary = p[0] == kTypeFile;
             if (primary) {
-                left = p[1];
-                valid = left >= 2 && left <= 18;
-                expected = abi::rd_le16(p + 2);
+                left = p[kFileSecondaries];
+                valid = left >= 2 && left <= kMostSecondaries;
+                expected = rd_le16(p + kFileSum);
                 stream = true;
                 sum = used = surrogate = 0;
-                file.attr = p[4];
+                file.attr = p[kFileAttr];
             } else if (!left || !valid) return false;
             else {
                 --left;
                 if (stream) {
                     stream = false;
-                    if (p[0] != 0xc0 || !(p[1] & 1) || !p[3]) return valid = false;
-                    units = p[3];
-                    file.contiguous = (p[1] & 2) != 0;
-                    file.valid = abi::rd_le64(p + 8);
-                    file.first_clus = abi::rd_le32(p + 20);
-                    file.size = abi::rd_le64(p + 24);
+                    if (p[0] != kTypeStream || !(p[kEntryFlags] & kCanAllocate) || !p[kStreamNameLen]) return valid = false;
+                    units = p[kStreamNameLen];
+                    file.contiguous = (p[kEntryFlags] & kNoFatChain) != 0;
+                    file.valid = rd_le64(p + kStreamValid);
+                    file.first_clus = rd_le32(p + kEntryCluster);
+                    file.size = rd_le64(p + kEntryLength);
                 } else if (units) {
-                    if (p[0] != 0xc1) return valid = false;
-                    for (unsigned i = 2; i < 32 && units; i += 2, --units)
-                        if (!append(abi::rd_le16(p + i))) return valid = false;
-                } else if ((p[0] & 0xe0) != 0xe0) return valid = false;
+                    if (p[0] != kTypeName) return valid = false;
+                    for (unsigned i = kNameChars; i < kEntrySize && units; i += 2, --units)
+                        if (!append(rd_le16(p + i))) return valid = false;
+                } else if (!is_benign_secondary(p[0])) return valid = false;
             }
-            for (unsigned i = 0; i < 32; ++i) {
-                if (primary && (i == 2 || i == 3)) continue;
-                sum = static_cast<uint16_t>(((sum >> 1) | (sum << 15)) + p[i]);
-            }
+            sum = entry_sum(sum, p, primary);
             return valid && !left && !units && !surrogate && sum == expected && file.valid <= file.size;
         }
     };
@@ -175,21 +108,21 @@ struct Volume {
         uint32_t c = dir.first_clus;
         const uint64_t bytes = uint64_t{sectors} * 512;
         // Only the root has no declared length. exFAT limits directories to 256 MiB.
-        uint64_t left = dir.size ? dir.size : 256u << 20;
+        uint64_t left = dir.size ? dir.size : kMostDirBytes;
         for (uint32_t hop = 0; hop < clusters && contains(c); ++hop) {
             for (uint32_t i = 0; i < sectors; ++i) {
                 const uint8_t* p = disk.sec_get(sector(c) + i);
                 if (!p) return false;
-                for (unsigned j = 0; j < 512; j += 32) {
+                for (unsigned j = 0; j < 512; j += kEntrySize) {
                     if (!p[j]) return true;
-                    if (p[j] == 0x85) {
+                    if (p[j] == kTypeFile) {
                         e.file.entry_sec = sector(c) + i;
                         e.file.entry_off = j;
                         e.file.parent_contiguous = dir.contiguous;
                     }
                     if (!e.accept(p + j)) continue;
                     const File& f = e.file;
-                    if ((f.attr & 16) && (!f.size || f.size > (256u << 20) || f.valid != f.size || f.size % bytes)) continue;
+                    if ((f.attr & kAttrDir) && (!f.size || f.size > kMostDirBytes || f.valid != f.size || f.size % bytes)) continue;
                     if (f.size && (!contains(f.first_clus) || f.size > bytes * clusters ||
                         (f.contiguous && f.size > bytes * (clusters - (f.first_clus - 2))))) continue;
                     if (visit(e)) return true;
@@ -198,7 +131,7 @@ struct Volume {
             if (left <= bytes) return true;
             left -= bytes;
             c = next(disk, c, dir.contiguous);
-            if (c == 0xffffffffu) return !dir.size;
+            if (c == kLastCluster) return !dir.size;
         }
         return false;
     }
