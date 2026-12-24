@@ -1141,8 +1141,11 @@ void case_query() {
     sc.zs = &z;
     std::vector<float> pos;
     std::vector<uint32_t> col;
+    // positions on the software pipe's 1/256 pixel grid of the 64 x 48 window, exact in float through the viewport:
+    // its snap moves nothing, both rasterize the same triangles (64 / 2 * 256 = 8192, 48 / 2 * 256 / 3 = 2048)
     for (uint32_t i = 0; i < 3 * 48; ++i) {
-        pos.insert(pos.end(), {frand(-1, 1), frand(-1, 1), frand(-1, 1), 1.0f});
+        const float x = std::round((frand(-1, 1) + 1) * 8192) / 8192 - 1, y = std::round((frand(-1, 1) + 1) * 2048) / 2048 - 1;
+        pos.insert(pos.end(), {x, y, frand(-1, 1), 1.0f});
         col.push_back(rnd() | 0xff000000u);
     }
     sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
@@ -1170,8 +1173,7 @@ void case_query() {
     uint64_t got = ~0ull;
     check(b->pipe_query_result(b, q, true, got) == fb::QueryState::kReady, "query result");
     finish();
-    // edge pixels the 1/256 grid of the software pipe moves: measured 2 over 12 seeds
-    check(got <= want + 3 && want <= got + 3, "samples passed: card %llu, software %llu", (unsigned long long)got, (unsigned long long)want);
+    check(got == want, "samples passed: card %llu, software %llu", (unsigned long long)got, (unsigned long long)want);
     // more intervals than report slots, nothing read in between: slots come back from the ended ones; the sum equals
     // one interval over the same draws (exact: the same rasterization, unlike the software pipe's grid)
     P::Query* r = b->pipe_query_create(b, abi::PipeQueryType::kSamplesPassed, 0);
@@ -1198,7 +1200,7 @@ void case_query() {
           (unsigned long long)got_one);
     b->pipe_query_destroy(b, one);
     b->pipe_query_destroy(b, q), b->pipe_query_destroy(b, r);
-    compare(sc, "query", 8);
+    compare(sc, "query", 0);
 }
 
 void case_indices() {
