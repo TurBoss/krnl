@@ -198,10 +198,11 @@ struct Tex {
     P::Texture card, ref;
 };
 using TexelFn = std::function<void(uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint8_t* out)>;
-Tex texture(PipeFmt fmt, abi::PipeTexTarget target, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels, const TexelFn& fn) {
+Tex texture(PipeFmt fmt, abi::PipeTexTarget target, uint32_t w, uint32_t h, uint32_t depth, uint32_t levels, const TexelFn& fn,
+            uint32_t use = 0) {
     Tex t;
     P::Texture& c = t.card;
-    c.fmt = fmt, c.target = target, c.width = w, c.height = h, c.depth = depth, c.levels = levels, c.driver_layout = true;
+    c.fmt = fmt, c.target = target, c.width = w, c.height = h, c.depth = depth, c.levels = levels, c.driver_layout = true, c.use = use;
     const uint64_t bytes = dev()->pipe_tex_size(dev(), c);
     check(bytes != 0, "pipe_tex_size of format %u target %u", unsigned(fmt), unsigned(target));
     c.mem = {alloc(bytes, dev()->pipe_tex_align(dev(), c)), bytes};
@@ -332,6 +333,8 @@ struct Scene {
         uint8_t swizzle[4] = {0, 1, 2, 3};
     };
     std::vector<Bind> tex;
+    P::Surface ref_color[P::kMaxTargets]; // the software pipe's target where it differs from the card's (driver layouts)
+    bool ref_set[P::kMaxTargets] = {};
     uint32_t w, h;
     uint64_t ref_samples = 0; // the software pipe's count of draws with State::count_samples
     explicit Scene(uint32_t width = 64, uint32_t height = 48) : w(width), h(height) {
@@ -340,6 +343,20 @@ struct Scene {
     void color(uint32_t i, PipeFmt f) {
         st.color[i] = target(f, w, h);
         st.ncolor = std::max(st.ncolor, i + 1);
+    }
+    // A level and layer of a texture as target: on the card in its driver layout as gpu-srv describes it, linear rows
+    // of the reference for the software pipe
+    void color_tex(uint32_t i, const Tex& t, uint32_t level, uint32_t layer) {
+        P::Surface& c = st.color[i];
+        c = {};
+        c.fmt = t.card.fmt, c.width = std::max(1u, t.card.width >> level), c.height = std::max(1u, t.card.height >> level);
+        c.target = t.card.target, c.level = level, c.layer = layer, c.mem = t.card.mem;
+        c.tex_width = t.card.width, c.tex_height = t.card.height, c.depth = t.card.depth, c.levels = t.card.levels, c.use = t.card.use;
+        P::Surface& r = ref_color[i];
+        r = {};
+        r.fmt = c.fmt, r.width = c.width, r.height = c.height, r.pitch = P::linear_pitch(t.ref, level);
+        r.mem = {t.ref.mem.vram + P::linear_offset(t.ref, level, layer), uint64_t{r.pitch} * r.height};
+        ref_set[i] = true, st.ncolor = std::max(st.ncolor, i + 1);
     }
     void attrib(const char* name, uint32_t slot, PipeFmt f, uint32_t offset = 0) {
         const int32_t loc = attrib_loc(*prog, name);
@@ -375,6 +392,11 @@ struct Scene {
             std::memcpy(b.tex[1][t.unit].tex.swizzle, t.swizzle, 4);
         }
         if (zs) a.zs = zs->card, b.zs = zs->ref;
+        refs(b);
+    }
+    void refs(P::State& b) const {
+        for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+            if (ref_set[i]) b.color[i] = ref_color[i];
     }
     void clear(uint32_t mask, std::initializer_list<float> c = {0, 0, 0, 0}, float depth = 1.0f, uint8_t stencil = 0, bool scissor = false,
                bool masks = false) {
@@ -383,6 +405,7 @@ struct Scene {
         else {
             a = b = st;
             if (zs) a.zs = zs->card, b.zs = zs->ref;
+            refs(b);
         }
         P::Clear cl;
         cl.mask = mask | (masks ? 0u : abi::kPipeClearNoMasks), cl.depth = depth, cl.stencil = stencil;
@@ -1169,6 +1192,84 @@ void case_srgb(PipeFmt fmt) {
     }
 }
 
+// Render targets that are textures in the driver layout: linear rows (NV4x 2D textures made as targets, rectangles,
+// NPOT sizes), swizzled levels and cube faces, read back through pipe_tex_read against the software pipe's rows
+void compare_tex(const Scene& sc, uint32_t i, const Tex& t, uint32_t level, uint32_t layer, const char* what, uint32_t allowed) {
+    finish();
+    const P::Surface& r = sc.ref_color[i];
+    const P::FmtInfo& fi = P::fmt_info(r.fmt);
+    std::vector<uint8_t> card(size_t{r.width} * r.height * fi.bytes);
+    if (!check(dev()->pipe_tex_read(dev(), t.card, level, layer, 0, 0, r.width, r.height, card.data()), "%s: pipe_tex_read", what)) return;
+    uint32_t bad = 0, changed = 0;
+    for (uint32_t y = 0; y < r.height; ++y)
+        for (uint32_t x = 0; x < r.width; ++x) {
+            const uint8_t* c = &card[(size_t{y} * r.width + x) * fi.bytes];
+            const uint8_t* f = &g_ref[r.mem.vram + uint64_t{y} * r.pitch + uint64_t{x} * fi.bytes];
+            bool same = true;
+            for (uint32_t k = 0; k < fi.comps; ++k) {
+                double tol;
+                const double a = component(r.fmt, c, k, tol), b = component(r.fmt, f, k, tol);
+                if (!(a == b || std::fabs(a - b) <= tol + 1e-9)) same = false;
+            }
+            changed += std::memcmp(f, &g_ref[r.mem.vram], fi.bytes) != 0;
+            ++g_pixels;
+            if (!same && ++bad <= allowed + 4 && bad > allowed)
+                std::printf("  %s (%u,%u): card %02x%02x%02x%02x, software %02x%02x%02x%02x\n", what, x, y, c[0], c[1], c[2], c[3], f[0], f[1], f[2], f[3]);
+        }
+    check(bad <= allowed, "%s: %u pixels differ (%u allowed)", what, bad, allowed);
+    check(changed > 0, "%s: nothing drawn", what);
+}
+
+void case_rt_texture() {
+    const bool c40 = g_cfg->curie;
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    struct T {
+        abi::PipeTexTarget target;
+        uint32_t w, h, levels, use, level, layer;
+        bool curie_only, depth;
+        PipeFmt fmt = PipeFmt::kB8G8R8A8Unorm;
+    };
+    const T cases[] = {
+        {abi::PipeTexTarget::k2D, 48, 20, 1, 0, 0, 0, true, false},                    // NPOT: linear (NV4x)
+        {abi::PipeTexTarget::k2D, 32, 32, 3, abi::kTexUseTarget, 1, 0, true, true},    // target hint: linear (NV4x)
+        {abi::PipeTexTarget::kRect, 40, 24, 1, 0, 0, 0, false, true},                  // rectangle: linear
+        {abi::PipeTexTarget::k2D, 32, 16, 3, abi::kTexUseSampled, 1, 0, false, false}, // swizzled level
+        {abi::PipeTexTarget::kCube, 16, 16, 1, abi::kTexUseSampled, 0, 3, false, false}, // swizzled face
+        {abi::PipeTexTarget::k2D, 16, 16, 1, abi::kTexUseSampled, 0, 0, true, true, PipeFmt::kR16G16B16A16Float}, // float: linear
+    };
+    for (const T& c : cases) {
+        if (c.curie_only && !c40) continue;
+        char where[96];
+        std::snprintf(where, sizeof(where), "rt texture target %u %ux%u level %u layer %u", unsigned(c.target), c.w, c.h, c.level, c.layer);
+        const std::string base = g_where;
+        g_where += std::string(", ") + where;
+        const Tex t = texture(c.fmt, c.target, c.w, c.h, c.target == abi::PipeTexTarget::kCube ? 6 : 1, c.levels,
+                              [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) { std::memset(o, 0x30, P::fmt_info(c.fmt).bytes); }, c.use);
+        const uint32_t lw = std::max(1u, c.w >> c.level), lh = std::max(1u, c.h >> c.level);
+        Scene sc(lw, lh);
+        sc.prog = &pr;
+        sc.color_tex(0, t, c.level, c.layer);
+        Zs z;
+        if (c.depth) z = depth_target(PipeFmt::kZ24UnormS8Uint, lw, lh), sc.zs = &z;
+        std::vector<float> pos;
+        std::vector<uint32_t> col;
+        for (uint32_t i = 0; i < 3 * 12; ++i) {
+            // on the software pipe's grid (see case_query): 1/256 pixel of this size
+            const float x = std::round((frand(-1, 1) + 1) * 128 * lw) / (128 * lw) - 1, y = std::round((frand(-1, 1) + 1) * 128 * lh) / (128 * lh) - 1;
+            pos.insert(pos.end(), {x, y, frand(-1, 1), 1.0f});
+            col.push_back(rnd() | 0xff000000u);
+        }
+        sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
+        sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+        sc.clear(abi::kPipeClearColor | (c.depth ? abi::kPipeClearDepth : 0u), {0.25f, 0.5f, 0.75f, 1.0f}, 0.8f);
+        if (c.depth) sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kLess;
+        sc.draw(PipePrim::kTriangles, 36);
+        compare_tex(sc, 0, t, c.level, c.layer, "rt texture", 0);
+        g_where = base;
+    }
+}
+
 void case_query() {
     Prog pr;
     if (!program(pr, kVsColor, "varying vec4 v;\nvoid main() { if (v.g > 0.75) discard; gl_FragColor = v; }\n")) return;
@@ -1333,6 +1434,7 @@ void run_device(const DevCfg& c, uint32_t seed) {
     run("shadow", [] { case_shadow(PipeFmt::kZ24UnormS8Uint); });
     run("shadow Z16", [] { case_shadow(PipeFmt::kZ16Unorm); });
     run("query", case_query);
+    run("rt texture", case_rt_texture);
     run("srgb", [] { case_srgb(PipeFmt::kB8G8R8A8Srgb); });
     run("srgb rgba", [] { case_srgb(PipeFmt::kR8G8B8A8Srgb); });
     run("depth read", [] { case_zread(PipeFmt::kZ24UnormS8Uint); });

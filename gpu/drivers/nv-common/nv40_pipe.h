@@ -149,7 +149,10 @@ inline bool tex_layout(const P::Texture& t, bool curie, TexLayout& l) {
     const uint32_t d = tex_depth(t);
     if (t.width > kMaxTexSize || t.height > kMaxTexSize || d > kMaxTex3dSize) return false;
     l = TexLayout{};
-    l.swizzled = tg != abi::PipeTexTarget::kRect && pot(t.width) && pot(t.height) && pot(d);
+    // NV4x 2D textures made as colour targets: linear, the layout of depth buffers (RT_FORMAT has one type for both);
+    // float ones too: their swizzled layout is not known as target (ps3 Mesa nv30_miptree.c keeps them linear)
+    const bool target_hint = curie && tg == abi::PipeTexTarget::k2D && ((t.use & abi::kTexUseTarget) || f.bpp > 4);
+    l.swizzled = tg != abi::PipeTexTarget::kRect && pot(t.width) && pot(t.height) && pot(d) && !target_hint;
     // linear layouts: NV4x 1D, 2D and rectangles, NV3x rectangles
     if (!l.swizzled && (tg == abi::PipeTexTarget::kCube || tg == abi::PipeTexTarget::k3D || (!curie && tg != abi::PipeTexTarget::kRect)))
         return false;
@@ -292,6 +295,37 @@ inline uint32_t hw_wrap(abi::PipeWrap w) {
 inline uint32_t unorm8(float v) { return v > 0.0f ? v < 1.0f ? static_cast<uint32_t>(v * 255.0f + 0.5f) : 255u : 0u; }
 inline uint32_t lod88(float v, float hi) { return static_cast<uint32_t>((v > 0.0f ? v < hi ? v : hi : 0.0f) * 256.0f); }
 inline bool refuse(const char*& why, const char* w) { return why = w, false; }
+
+// A colour target: linear rows, or a level and layer of a texture in the driver layout (gpu-srv gives the whole BO
+// and the texture's description), swizzled or linear; its size in w, h
+template <typename D> bool colour_target(const D* d, const P::Surface& s, Surf& o, bool& swizzled, uint32_t& w, uint32_t& h, const char*& why) {
+    const bool c40 = curie(d);
+    const uint32_t code = rt_color(s.fmt, trait_rt_r8_as_b8(d), c40);
+    if (!code || s.tiling || s.samples > 1 || s.layers > 1) return refuse(why, "colour target");
+    uint64_t off = s.mem.vram;
+    uint32_t pitch = s.pitch;
+    swizzled = false, w = s.width, h = s.height;
+    if (s.tex_width) {
+        P::Texture t;
+        t.fmt = s.storage_fmt != PipeFmt::kNone ? s.storage_fmt : s.fmt, t.target = s.target, t.width = s.tex_width;
+        t.height = s.tex_height, t.depth = s.depth, t.levels = s.levels, t.use = s.use;
+        TexLayout l;
+        if (!tex_layout(t, c40, l) || s.level >= s.levels || s.layer >= tex_layers(t)) return refuse(why, "colour target in the texture layout");
+        // a slice of a swizzled 3D texture is no 2D surface, and linear 3D textures are no layout here (ps3 Mesa
+        // nv30_miptree.c)
+        if (P::stored_target(t) == abi::PipeTexTarget::k3D) return refuse(why, "colour target in a 3D texture");
+        off += l.layer * s.layer + l.level_off[s.level];
+        w = mip(t.width, s.level), h = mip(t.height, s.level), swizzled = l.swizzled, pitch = l.pitch;
+        // g70-validation.md, ps3 Mesa nv30_miptree.c: swizzled targets 1 pixel wide and taller raise DATA_ERROR (RSX,
+        // G70); swizzled float, B8 and G8B8 targets STATE_INVALID (RSX), float ones kept linear on all NV40 class
+        if (swizzled && w == 1 && h > 1) return refuse(why, "swizzled colour target 1 pixel wide");
+        if (swizzled && rt_float(code)) return refuse(why, "swizzled float colour target");
+        if (swizzled && trait_gpu_big_endian(d) && (code == kRtB8 || code == kRtG8B8)) return refuse(why, "swizzled B8 or G8B8 colour target (RSX)");
+    }
+    if ((pitch & 63) || (off & 63) || off > 0xffffffffu) return refuse(why, "colour target alignment");
+    o = {static_cast<uint32_t>(off), pitch, code};
+    return true;
+}
 
 // NV3x: a depth texture is linear, so a rectangle code, sampled with normalized coordinates the program scales
 inline bool nv30_scaled(bool curie, const P::TexBinding& b) {
@@ -455,18 +489,21 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         const P::Surface& s = st.color[i];
         if (!s.valid()) return refuse(why, "draw: unbound colour target");
-        const uint32_t code = rt_color(s.fmt, r8b8, c40);
-        if (!code || s.tiling || s.samples > 1 || s.layers > 1) return refuse(why, "draw: colour target");
-        if ((s.pitch & 63) || (s.mem.vram & 63) || s.mem.vram > 0xffffffffu) return refuse(why, "draw: colour target alignment");
-        if (i && code != t.color[0].fmt) return refuse(why, "draw: colour targets of different formats");
-        t.color[i] = {static_cast<uint32_t>(s.mem.vram), s.pitch, code};
-        p.rt_w = s.width < p.rt_w ? s.width : p.rt_w, p.rt_h = s.height < p.rt_h ? s.height : p.rt_h;
+        bool swz;
+        uint32_t w, h;
+        if (!colour_target(d, s, t.color[i], swz, w, h, why)) return false;
+        if (i && t.color[i].fmt != t.color[0].fmt) return refuse(why, "draw: colour targets of different formats");
+        // swizzled: one size for all (RT_FORMAT log2 sizes)
+        if (i && (swz != t.swizzled || (swz && (w != p.rt_w || h != p.rt_h)))) return refuse(why, "draw: colour targets of different layouts");
+        t.swizzled = swz;
+        p.rt_w = w < p.rt_w ? w : p.rt_w, p.rt_h = h < p.rt_h ? h : p.rt_h;
     }
     t.colors = st.ncolor;
     if (st.zs.valid()) {
         const P::Surface& z = st.zs;
         const uint32_t code = rt_zeta(z.fmt);
         if (!code || !z.driver_zs || z.samples > 1 || (z.mem.vram & 63) || z.mem.vram > 0xffffffffu) return refuse(why, "draw: depth target");
+        if (t.swizzled) return refuse(why, "draw: swizzled colour target with a depth buffer");
         if (trait_gpu_big_endian(d) && code == kRtZ16 && st.ncolor && t.color[0].fmt != kRtR5G6B5)
             return refuse(why, "draw: Z16 with a colour target of another size"); // RSX: equal bytes per pixel
         t.has_zeta = true, t.zeta = {static_cast<uint32_t>(z.mem.vram), zs_pitch(z.fmt, z.width), code};
@@ -964,15 +1001,17 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
         for (uint32_t i = 0; i < st.ncolor; ++i) {
             const P::Surface& s = st.color[i];
             if (!s.valid()) return refuse(why, "clear: unbound colour target");
-            const uint32_t code = rt_color(s.fmt, trait_rt_r8_as_b8(d), curie(d));
-            if (!code || s.tiling || s.samples > 1 || s.layers > 1 || (s.pitch & 63) || (s.mem.vram & 63) || s.mem.vram > 0xffffffffu)
-                return refuse(why, "clear: colour target");
+            bool swz;
+            uint32_t sw, sh;
+            if (!colour_target(d, s, t.color[i], swz, sw, sh, why)) return false;
+            const uint32_t code = t.color[i].fmt;
             if (i && code != t.color[0].fmt) return refuse(why, "clear: colour targets of different formats");
+            if (i && (swz != t.swizzled || (swz && (sw != w || sh != h)))) return refuse(why, "clear: colour targets of different layouts");
+            t.swizzled = swz;
             const uint8_t bm = nomask ? 0xf : st.blend[i].color_mask & 0xf;
             if (i && bm != m) return refuse(why, "clear: per-target masks");
             m = bm;
-            t.color[i] = {static_cast<uint32_t>(s.mem.vram), s.pitch, code};
-            w = s.width < w ? s.width : w, h = s.height < h ? s.height : h;
+            w = sw < w ? sw : w, h = sh < h ? sh : h;
         }
         t.colors = st.ncolor;
         // the colour as the target's bits (nv30_clear.c); B8 / G8B8 keep red / green where the program writes them
@@ -996,6 +1035,7 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
         const P::Surface& z = st.zs;
         const uint32_t code = z.valid() ? rt_zeta(z.fmt) : 0u;
         if (!code || !z.driver_zs || (z.mem.vram & 63) || z.mem.vram > 0xffffffffu) return refuse(why, "clear: depth target");
+        if (t.swizzled) return refuse(why, "clear: swizzled colour target with a depth buffer");
         const bool cd = cl.mask & abi::kPipeClearDepth, cs = (cl.mask & abi::kPipeClearStencil) && code == kRtZ24S8;
         if (!nomask && cd && !st.ds.depth_write) return refuse(why, "clear: depth write mask");
         if (!nomask && cs && st.ds.front.writemask != 0xff) return refuse(why, "clear: stencil write mask");
