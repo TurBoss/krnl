@@ -175,12 +175,12 @@ void test_board_notes(const Board& bd) {
 }
 
 // The same scenes behind a Delta and with the host's setup: the same pixels and local buffer at every step
-void test_boards_3d(uint32_t rounds) {
+void test_boards_3d(uint32_t rounds, uint64_t seed) {
     for (uint32_t i = 0; i < 2; ++i) {
         const Board &delta = kBoards[i], &alone = kBoards[i + 2];
         std::vector<uint64_t> frames[2];
         for (uint32_t k = 0; k < 2; ++k) {
-            g_seed = 0x3d1ab5 + i, g_frames.clear(), g_record = true;
+            g_seed = 0x3d1ab5 + i + 2 * (seed - 1), g_frames.clear(), g_record = true; // seed 1 as before
             g_rig.open = [&bd = k ? alone : delta] { open_board(bd); };
             test_pictures(rounds);
             g_record = false, frames[k] = g_frames;
@@ -592,6 +592,7 @@ void test_setup_dda(uint32_t rounds) {
 int main(int argc, char** argv) {
     const uint32_t rounds = argc > 1 ? static_cast<uint32_t>(atoi(argv[1])) : 300;
     g_seed = argc > 2 ? strtoull(argv[2], nullptr, 0) : 1;
+    const uint64_t seed0 = g_seed;
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     test_pll(), test_lb_size(), test_setup_dda(rounds);
     for (const uint32_t nmx : {1u, 2u}) {
@@ -609,7 +610,7 @@ int main(int argc, char** argv) {
         test_screen_2d(rounds, std::string(bd.name) + ", 16 bits", [&bd] { open_board(bd); }, 800, 600, 2);
     }
     for (const Board& bd : kBoards) test_board_notes(bd);
-    test_boards_3d(rounds);
+    test_boards_3d(rounds, seed0);
     printf("GLINT TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);
