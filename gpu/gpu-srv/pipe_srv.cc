@@ -351,6 +351,10 @@ bool sw_fallback(const fb::FbDev* dev) {
     return !dev->pipe_native_only && dev->pipe_draw && dev->pixels && g_sw_backend.shader_create && g_sw_backend.draw;
 }
 
+// Software reaches the driver's memory: its layouts are linear rows, or the CPU views of a vintage card (sw_layouts).
+// Software stand-ins the caps promise (fallback shaders, samples queries, compute) need it.
+bool sw_reaches(const fb::FbDev* dev) { return dev->sw_layouts || (!dev->color_layout && !dev->pipe_zs_size && !dev->pipe_tex_size); }
+
 // Surfaces of textures in a driver layout (pitch 0), depth in its depth/stencil layout and tiled colour are only for the driver.
 bool sw_visible(const fb::FbDev* dev, const pipe::Mem& m) {
     return !hw_mode(dev) || (m.vram <= dev->vram_bytes && m.size <= dev->vram_bytes - m.vram);
@@ -809,7 +813,7 @@ int32_t resolve_shaders(fb::FbDev* dev, PipeClient& pc, bool force_sw) {
     if (!vs || (pc.fs_id && !fs) || (pc.gs_id && !gs) || (pc.tes_id && !tes) || (pc.tcs_id && (!tcs || !tes))) return abi::kErrInval;
     if (tes && !tcs && !(tcs = pass_control(dev, pc, *tes))) return abi::kErrNotImpl;
     // Without driver queries, draws of an active samples query are counted in software.
-    const bool sw_query = pc.samples_q() && hw_mode(dev) && !hw_queries(dev) && sw_fallback(dev);
+    const bool sw_query = pc.samples_q() && hw_mode(dev) && !hw_queries(dev) && sw_fallback(dev) && sw_reaches(dev);
     // Driver programs when every bound shader has one, otherwise the software programs.
     pc.sw_draw = force_sw || sw_query || !hw_mode(dev) || !vs->hw || (fs && !fs->hw) || (gs && !gs->hw) ||
                  (tes && (!tes->hw || !tcs->hw));
@@ -1453,6 +1457,8 @@ fb::ColorSurf bo_color(fb::FbDev* dev, FileId file, uint32_t handle) {
 
 // Blits of fixed-function cards the driver declined, by the CPU: format conversion, scaling and mirroring. Parts of
 // surfaces in the driver's layout, dc and sc for tiled colour, are copied from and to it.
+pipe::Texture target_texture(const pipe::Surface& s);
+
 int32_t cpu_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& ss, const pipe::Blit& b, const fb::ColorSurf& dc,
                  const fb::ColorSurf& sc) {
     if (dev->draw_fixed) return refused(dev, kOpBlit, dev->pipe_blit);
@@ -1464,7 +1470,8 @@ int32_t cpu_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& s
     } d, r;
     auto stage = [&](Stage& t, const pipe::Surface& s, const fb::ColorSurf& c, int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
         t.s = s, t.box = {};
-        if (s.pitch && !s.tiling) {
+        if (s.samples > 1) return static_cast<int>(abi::kErrNotImpl);
+        if (s.pitch && !s.tiling && !s.driver_zs) {
             if (!sw_visible(dev, s.mem)) return static_cast<int>(abi::kErrNotImpl);
             t.s.mem.vram += reinterpret_cast<uintptr_t>(dev->pixels);
             return 0;
@@ -1474,9 +1481,8 @@ int32_t cpu_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& s
         x1 = x1 > s.width ? s.width : x1, y1 = y1 > s.height ? s.height : y1;
         if (x0 >= x1 || y0 >= y1) return 1; // nothing to read or write
         t.box = {static_cast<uint32_t>(x0), static_cast<uint32_t>(y0), static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)};
-        t.tex.fmt = s.fmt, t.tex.target = s.target, t.tex.width = s.tex_width, t.tex.height = s.tex_height;
-        t.tex.depth = s.depth, t.tex.levels = s.levels, t.tex.mem = s.mem, t.tex.driver_layout = true, t.tex.use = s.use;
-        t.s.width = t.box.w, t.s.height = t.box.h, t.s.pitch = t.box.w * pipe::fmt_info(s.fmt).bytes, t.s.tiling = 0;
+        t.tex = target_texture(s);
+        t.s.width = t.box.w, t.s.height = t.box.h, t.s.pitch = t.box.w * pipe::fmt_info(s.fmt).bytes, t.s.tiling = 0, t.s.driver_zs = false;
         if (!t.rows.resize(size_t{t.s.pitch} * t.box.h)) return static_cast<int>(abi::kErrNoMem);
         t.s.mem = {reinterpret_cast<uintptr_t>(t.rows.data()), t.rows.size()}, t.s.sample_stride = t.rows.size();
         if (s.tiling) return color_rows(dev, c, t.box, t.rows.data(), t.s.pitch, false) ? 0 : static_cast<int>(abi::kErrIo);
@@ -1489,11 +1495,15 @@ int32_t cpu_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& s
     auto lo = [](int32_t x, int32_t y) { return int64_t{x < y ? x : y}; };
     auto hi = [](int32_t x, int32_t y) { return int64_t{x < y ? y : x}; };
     if (b.dst[0] == b.dst[2] || b.dst[1] == b.dst[3] || b.src[0] == b.src[2] || b.src[1] == b.src[3]) return 0;
-    if (const int32_t e = stage(d, ds, dc, b.clip.x, b.clip.y, int64_t{b.clip.x} + b.clip.w, int64_t{b.clip.y} + b.clip.h)) return e < 0 ? e : 0;
+    auto staged = [&](int32_t e) {
+        if (e == abi::kErrNotImpl) note(dev, true, kOpBlit, "surface out of the CPU's reach", fb::FbDev::kPipeNoReasonVal);
+        return e < 0 ? e : 0;
+    };
+    if (const int32_t e = stage(d, ds, dc, b.clip.x, b.clip.y, int64_t{b.clip.x} + b.clip.w, int64_t{b.clip.y} + b.clip.h)) return staged(e);
     // one texel more than the rectangle: neighbours of linear filters
     if (const int32_t e = stage(r, ss, sc, lo(b.src[0], b.src[2]) - 1, lo(b.src[1], b.src[3]) - 1, hi(b.src[0], b.src[2]) + 1,
                                 hi(b.src[1], b.src[3]) + 1))
-        return e < 0 ? e : 0;
+        return staged(e);
     pipe::Blit m = b;
     m.clip.x -= d.box.x, m.clip.y -= d.box.y;
     for (uint32_t i = 0; i < 4; ++i) {
@@ -1503,7 +1513,7 @@ int32_t cpu_blit(fb::FbDev* dev, const pipe::Surface& ds, const pipe::Surface& s
     if (!g_sw_backend.blit_region(nullptr, ~uint64_t{0}, d.s, r.s, m)) return abi::kErrInval;
     dev->pipe_reason ? sw_used_driver(dev, kOpBlit) : sw_used(dev, kOpBlit, "conversion, scaling or mirroring");
     if (ds.tiling) return color_rows(dev, dc, d.box, d.rows.data(), d.s.pitch, true) ? 0 : abi::kErrIo;
-    return ds.pitch || dev->pipe_tex_write(dev, d.tex, ds.level, ds.layer, d.box.x, d.box.y, d.box.w, d.box.h, d.rows.data())
+    return (ds.pitch && !ds.driver_zs) || dev->pipe_tex_write(dev, d.tex, ds.level, ds.layer, d.box.x, d.box.y, d.box.w, d.box.h, d.rows.data())
                ? 0
                : abi::kErrInval;
 }
@@ -1520,7 +1530,8 @@ int32_t blit(fb::FbDev* dev, FileId file, const uint8_t* cmd) {
     reason_clear(dev);
     if (hw_mode(dev) && dev->pipe_blit && dev->pipe_blit(dev, ds, dr, ss, sr, static_cast<abi::PipeFilter>(filter), false, false))
         return driver_ok(dev, kOpBlit), 0;
-    if (g_fixed) {
+    // fixed-function clients, and vintage cards whose layouts the CPU reaches
+    if (g_fixed || (dev->sw_layouts && hw_mode(dev) && (!sw_linear(dev, ds) || !sw_linear(dev, ss)))) {
         pipe::Blit b;
         b.dst[0] = static_cast<int32_t>(dr.x), b.dst[1] = static_cast<int32_t>(dr.y);
         b.dst[2] = static_cast<int32_t>(dr.x + dr.w), b.dst[3] = static_cast<int32_t>(dr.y + dr.h);
@@ -1623,7 +1634,8 @@ int32_t blit_region(fb::FbDev* dev, FileId file, const uint8_t* cmd) {
     const uint32_t aspects = abi::kPipeBlitDepth | (pipe::fmt_has_stencil(ds.fmt) ? abi::kPipeBlitStencil : 0u);
     const bool texels = ds.samples == 1 && ss.samples == 1 && (!zs || (ds.fmt == ss.fmt && (b.mask & aspects) == aspects));
     if (texels && hw_mode(dev) && dev->pipe_blit && driver_region_blit(dev, ds, ss, b)) return driver_ok(dev, kOpBlit), 0;
-    if (g_fixed) return cpu_blit(dev, ds, ss, b, bo_color(dev, file, arg(1)), bo_color(dev, file, arg(4)));
+    if (g_fixed || (dev->sw_layouts && hw_mode(dev) && (!sw_linear(dev, ds) || !sw_linear(dev, ss))))
+        return cpu_blit(dev, ds, ss, b, bo_color(dev, file, arg(1)), bo_color(dev, file, arg(4)));
     if (dev->pipe_ms_linearize && (ds.samples > 1 || ss.samples > 1) && (!sw_linear(dev, ds) || !sw_linear(dev, ss))) {
         if (!surface(dev, file, arg(1), zs, arg(2), arg(3), ds, ds.fmt, false, true) ||
             !surface(dev, file, arg(4), zs, arg(5), arg(6), ss, ss.fmt, false, true)) return abi::kErrInval;
@@ -1748,12 +1760,9 @@ struct SwLayouts {
     // Staged rows reach from x 0 to the end of box: the software pipe takes no more of a target than its pitch holds
     static uint32_t stage_pitch(const pipe::Surface& t, const pipe::Rect& box) { return (box.x + box.w) * pipe::fmt_info(t.fmt).bytes; }
 
-    // Copies box between rows of pitch bytes, box.x in them, and the CPU view of a tiled colour target
-    static bool color_rows(fb::FbDev* dev, const fb::ColorSurf& c, const pipe::Rect& box, uint8_t* r, uint32_t pitch, bool back) {
-        ColorView v;
-        if (!v.open(dev, c, box, !back)) return false;
-        rows_copy(v.at(), v.pitch(), r + box.x * pipe::fmt_info(c.fmt).bytes, pitch, box.w * pipe::fmt_info(c.fmt).bytes, box.h, back);
-        return v.close(back);
+    // Box of a tiled colour target and rows of pitch bytes, box.x in them
+    static bool tiled_rows(fb::FbDev* dev, const fb::ColorSurf& c, const pipe::Rect& box, uint8_t* r, uint32_t pitch, bool back) {
+        return color_rows(dev, c, box, r + box.x * pipe::fmt_info(c.fmt).bytes, pitch, back);
     }
     static void rows_copy(uint8_t* a, uint32_t ap, uint8_t* b, uint32_t bp, size_t row, uint32_t h, bool to_a) {
         for (uint32_t y = 0; y < h; ++y) to_a ? __builtin_memcpy(a + size_t{y} * ap, b + size_t{y} * bp, row) : __builtin_memcpy(b + size_t{y} * bp, a + size_t{y} * ap, row);
@@ -1771,14 +1780,14 @@ struct SwLayouts {
     // s, a copy of st: its targets and the textures of units (per stage) where the CPU addresses them, nullptr; else why
     // not, and release() follows. colors: the ColorSurf of tiled colour targets.
     const char* open(fb::FbDev* dev, const pipe::State& st, pipe::State& s, const pipe::Rect& box, const fb::ColorSurf* colors,
-                     const uint64_t* units) {
+                     const uint64_t* units, bool targets = true) {
         const uintptr_t vram = reinterpret_cast<uintptr_t>(dev->pixels);
         const bool empty = !box.w || !box.h;
         held = -1;
+        for (Kind& k : kind) k = kNone;
         // staged first: the driver's single view stays free for the held target
-        for (uint32_t i = 0; i < kTargets; ++i) {
+        for (uint32_t i = 0; targets && i < kTargets; ++i) {
             const pipe::Surface& t = target(st, i);
-            kind[i] = kNone;
             if (!t.valid() || (empty && (t.tiling || t.driver_zs || !t.pitch))) continue;
             if (t.tiling && held < 0) {
                 held = static_cast<int32_t>(i), kind[i] = kHeld;
@@ -1806,7 +1815,7 @@ struct SwLayouts {
             kind[i] = kStaged;
         }
         // pixel (0, 0) of a target at its place; outside box only for staged and held targets, which scissor keeps
-        for (uint32_t i = 0; i < kTargets; ++i) {
+        for (uint32_t i = 0; targets && i < kTargets; ++i) {
             const pipe::Surface& t = target(st, i);
             if (!t.valid()) continue;
             pipe::Surface& to = target(s, i);
@@ -1873,7 +1882,7 @@ struct SwLayouts {
         const uint32_t bpp = pipe::fmt_info(t.fmt).bytes, pitch = stage_pitch(t, box);
         if (!rows[i].resize(size_t{pitch} * (box.h + 1) + 2 * bpp)) return "out of memory";
         if (t.tiling) {
-            if (!color_rows(dev, colors[i], box, rows[i].data(), pitch, false)) return "reading tiled colour";
+            if (!tiled_rows(dev, colors[i], box, rows[i].data(), pitch, false)) return "reading tiled colour";
         } else {
             if (!dev->pipe_tex_read(dev, target_texture(t), t.level, t.layer, box.x, box.y, box.w, box.h, rows[i].data()))
                 return "reading a target in the driver's layout";
@@ -1892,17 +1901,16 @@ struct SwLayouts {
     }
 
     // What the draw wrote back into the driver's layouts; false: some of it did not get there
-    bool close(fb::FbDev* dev, const pipe::State& st, const pipe::Rect& box, const fb::ColorSurf* colors) {
+    bool close(fb::FbDev* dev, const pipe::State& st, const pipe::Rect& box, const fb::ColorSurf* colors, bool zs) {
         if (asked) end_views(dev);
         asked = false;
         bool ok = held < 0 || cv.close(true);
         held = -1;
-        const bool zs = zs_writes(st);
         for (uint32_t i = 0; i < kTargets; ++i) {
             const pipe::Surface& t = target(st, i);
             if (!t.valid() || (i >= pipe::kMaxTargets && !zs)) continue;
             if (kind[i] == kStaged && t.tiling) {
-                ok &= color_rows(dev, colors[i], box, rows[i].data(), stage_pitch(t, box), true);
+                ok &= tiled_rows(dev, colors[i], box, rows[i].data(), stage_pitch(t, box), true);
             } else if (kind[i] == kStaged) {
                 rows_spread(rows[i].data(), stage_pitch(t, box), box, pipe::fmt_info(t.fmt).bytes, false);
                 ok &= dev->pipe_tex_write(dev, target_texture(t), t.level, t.layer, box.x, box.y, box.w, box.h, rows[i].data());
@@ -2013,7 +2021,7 @@ bool fixed_sw_tris(fb::FbDev* dev, const pipe::State& st, const fb::tnl::Batch& 
     const gpu::sw::FixedTris tris{b.data, b.stride, b.verts, b.units, b.fill, 0, 0, color.valid() ? color.height : zs.height};
     const bool ok = gpu::sw::sw_pipe_fixed_draw(s, f.units, tris);
     sw_used(dev, kOpDraw, f.why);
-    return f.mem.close(dev, st, box, &f.color) && ok;
+    return f.mem.close(dev, st, box, &f.color, zs_writes(st)) && ok;
 }
 
 // The pixels a draw of st can write within w x h: per viewport the scissor and, unless points may be drawn (wide ones
@@ -2061,6 +2069,43 @@ struct SwLayoutDraw {
 };
 SwLayoutDraw* g_sw_layout = nullptr;
 
+// Targets the CPU reaches for a software draw or clear on a vintage card: why not, else w x h of them all
+const char* sw_layout_targets(fb::FbDev* dev, const pipe::State& st, const fb::ColorSurf* colors, uint32_t& w, uint32_t& h) {
+    w = h = ~0u;
+    const char* why = nullptr;
+    for (uint32_t i = 0; i < SwLayouts::kTargets && !why; ++i) {
+        const pipe::Surface& t = SwLayouts::target(st, i);
+        if (!t.valid()) continue;
+        if (!sw_linear(dev, t)) why = sw_target_why(dev, t, i < pipe::kMaxTargets ? colors[i] : fb::ColorSurf{});
+        w = w < t.width ? w : t.width, h = h < t.height ? h : t.height;
+    }
+    end_views(dev);
+    return why;
+}
+
+// A software clear of targets in the driver's layouts (FbDev::sw_layouts): their scissor box as the CPU reaches it
+int32_t sw_layout_clear(fb::FbDev* dev, const pipe::State& st, const pipe::Clear& c, const fb::ColorSurf* colors, const char*& why) {
+    why = "out of memory";
+    if (!g_sw_layout && !(g_sw_layout = make<SwLayoutDraw>())) return abi::kErrNoMem;
+    SwLayoutDraw& g = *g_sw_layout;
+    uint32_t w, h;
+    if ((why = sw_layout_targets(dev, st, colors, w, h))) return abi::kErrNotImpl;
+    if (w == ~0u) return 0;
+    const pipe::Rect all{0, 0, w, h}, cut = scissor_in(st.scissor_en, st.scissor, all);
+    const pipe::Rect box = quad_box(cut.x, cut.y, int64_t{cut.x} + cut.w, int64_t{cut.y} + cut.h, w, h);
+    if (!box.w) return 0;
+    gpu_wait_idle(dev);
+    if (dev->hw_lost) return why = "device lost", abi::kErrReset;
+    g.st = st;
+    const uint64_t units[pipe::kStages] = {};
+    if ((why = g.mem.open(dev, st, g.st, box, colors, units))) return g.mem.release(dev), abi::kErrNotImpl;
+    g.st.scissor_en = true, g.st.scissor = cut;
+    const bool ok = g_sw_backend.clear(nullptr, ~uint64_t{0}, g.st, c);
+    const bool back = g.mem.close(dev, st, box, colors, c.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil));
+    why = !ok ? "software clear failed" : "writing back to the driver's layouts";
+    return ok && back ? 0 : abi::kErrInval;
+}
+
 // A software draw of programs on a vintage card (FbDev::sw_layouts) with targets or textures in the driver's layouts:
 // the box of the targets and the textures as the CPU reaches them, for this draw only. colors: of tiled targets.
 int32_t sw_layout_draw(fb::FbDev* dev, const pipe::State& st, const pipe::Draw& d, const fb::ColorSurf* colors, uint64_t* samples,
@@ -2068,14 +2113,8 @@ int32_t sw_layout_draw(fb::FbDev* dev, const pipe::State& st, const pipe::Draw& 
     why = "out of memory";
     if (!g_sw_layout && !(g_sw_layout = make<SwLayoutDraw>())) return abi::kErrNoMem;
     SwLayoutDraw& g = *g_sw_layout;
-    uint32_t w = ~0u, h = ~0u;
-    for (uint32_t i = 0; i < SwLayouts::kTargets; ++i) {
-        const pipe::Surface& t = SwLayouts::target(st, i);
-        if (!t.valid()) continue;
-        if (!sw_linear(dev, t) && (why = sw_target_why(dev, t, i < pipe::kMaxTargets ? colors[i] : fb::ColorSurf{}))) return end_views(dev), abi::kErrNotImpl;
-        w = w < t.width ? w : t.width, h = h < t.height ? h : t.height;
-    }
-    end_views(dev);
+    uint32_t w, h;
+    if ((why = sw_layout_targets(dev, st, colors, w, h))) return abi::kErrNotImpl;
     uint64_t units[pipe::kStages] = {};
     for (uint32_t s = 0; s < pipe::kStages; ++s) {
         if (!fb::active_graphics_stage(st, s)) continue;
@@ -2095,7 +2134,7 @@ int32_t sw_layout_draw(fb::FbDev* dev, const pipe::State& st, const pipe::Draw& 
         v.scissor = scissor_in(v.scissor_en, v.scissor, box), v.scissor_en = true;
     }
     const bool ok = g_sw_backend.draw(nullptr, ~uint64_t{0}, g.st, d, samples, prims);
-    const bool back = g.mem.close(dev, st, box, colors);
+    const bool back = g.mem.close(dev, st, box, colors, zs_writes(st));
     why = !ok ? "software draw failed" : "writing back to the driver's layouts";
     if (!ok || !back) return abi::kErrInval;
     return ++g_pipe_sw_draws, 0;
@@ -2107,6 +2146,25 @@ bool fixed_batch_tris(fb::FbDev* dev, const pipe::State& st, const fb::tnl::Batc
     if (dev->fixed_batch_exact(dev, st, b)) return dev->draw_tris(dev, st, b);
     g_fixed_sw->why = driver_why(dev);
     return fixed_sw_tris(dev, st, b);
+}
+
+// A software dispatch on a vintage card (FbDev::sw_layouts) sampling textures in the driver's layouts, in place
+int32_t sw_layout_dispatch(fb::FbDev* dev, const pipe::State& st, pipe::Dispatch& d, const char*& why) {
+    why = "out of memory";
+    if (!g_sw_layout && !(g_sw_layout = make<SwLayoutDraw>())) return abi::kErrNoMem;
+    SwLayoutDraw& g = *g_sw_layout;
+    for (const pipe::Image& im : st.img)
+        if (im.tex.driver_layout) return why = "image in a driver layout", abi::kErrNotImpl;
+    uint64_t units[pipe::kStages] = {};
+    for (uint32_t u = 0; u < pipe::kMaxUnits; ++u) units[pipe::kStageCs] |= uint64_t{st.tex[pipe::kStageCs][u].bound()} << u;
+    if (!fb::HostBindings::resolve_into(*dev, st, g.st, &d)) return why = "memory without CPU mapping", abi::kErrNotImpl;
+    gpu_wait_idle(dev);
+    if (dev->hw_lost) return why = "device lost", abi::kErrReset;
+    if ((why = g.mem.open(dev, st, g.st, {}, nullptr, units, false))) return g.mem.release(dev), abi::kErrNotImpl;
+    const bool ok = g_sw_backend.dispatch(nullptr, ~uint64_t{0}, g.st, d);
+    g.mem.release(dev);
+    why = "software dispatch failed";
+    return ok ? 0 : abi::kErrInval;
 }
 
 // Runs up to budget vertices of pc.draw from pc.at on
@@ -2342,6 +2400,16 @@ int32_t run_clear(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Clear
             if (!linear(st.color[i], pc.color_h[i], false)) return abi::kErrInval;
         if (!linear(st.zs, pc.zs_h, true) || !linear(st.stencil, pc.stencil_h, true)) return abi::kErrInval;
     }
+    // vintage cards: targets in their layouts as the CPU reaches them
+    if (hw_mode(dev) && sw_fallback(dev) && dev->sw_layouts && !sw_targets_linear(dev, st) && g_sw_backend.clear) {
+        dev->pipe_clear ? sw_used_driver(dev, kOpClear) : sw_used(dev, kOpClear, "no driver clears");
+        fb::ColorSurf colors[pipe::kMaxTargets];
+        for (uint32_t i = 0; i < st.ncolor; ++i)
+            if (st.color[i].tiling) colors[i] = bo_color(dev, file, pc.color_h[i]);
+        const char* why = nullptr;
+        if (const int32_t r = sw_layout_clear(dev, st, c, colors, why)) return note(dev, true, kOpClear, why, fb::FbDev::kPipeNoReasonVal), r;
+        return 0;
+    }
     // A clear never reads shader bindings left over from an earlier draw.
     if ((hw_mode(dev) && (!sw_fallback(dev) || !sw_targets_linear(dev, st))) || !g_sw_backend.clear)
         return hw_mode(dev) ? refused(dev, kOpClear, dev->pipe_clear) : abi::kErrNotImpl;
@@ -2421,11 +2489,22 @@ int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Di
         }
         return hw_failed(dev, kOpDispatch), abi::kErrInval;
     }
-    if (!g_sw_backend.dispatch || (hw_mode(dev) && (!sw_fallback(dev) || !sw_linear_compute(dev, pc.st)))) {
-        if (hw_mode(dev)) note(dev, true, kOpDispatch, "compute shader in software", fb::FbDev::kPipeNoReasonVal);
+    // vintage cards sample their layouts in place, modern drivers convert in the driver
+    const bool layouts = hw_mode(dev) && !sw_linear_compute(dev, pc.st);
+    if (!g_sw_backend.dispatch || (hw_mode(dev) && (!sw_fallback(dev) || (layouts && !dev->sw_layouts)))) {
+        if (hw_mode(dev)) note(dev, true, kOpDispatch, layouts ? "software dispatch on driver layouts" : "compute shader in software", fb::FbDev::kPipeNoReasonVal);
         return abi::kErrNotImpl;
     }
     if (hw_mode(dev)) sw_used(dev, kOpDispatch, dev->pipe_dispatch ? "compute shader in software" : "no driver compute");
+    if (layouts) {
+        auto dp = d;
+        QueryObj* q = pc.active(abi::PipeQueryType::kCsInvocations);
+        const uint64_t invocations = q ? cs_invocations(pc.st, d, args) : 0;
+        const char* why = nullptr;
+        if (const int32_t r = sw_layout_dispatch(dev, pc.st, dp, why)) return note(dev, true, kOpDispatch, why, fb::FbDev::kPipeNoReasonVal), r;
+        if (q) q->sw += invocations;
+        return ++g_pipe_sw_dispatches, 0;
+    }
     ++g_pipe_sw_dispatches;
     gpu_wait_idle(dev);
     if (dev->hw_lost) return abi::kErrReset;
@@ -2506,6 +2585,9 @@ int32_t query_begin(fb::FbDev* dev, PipeClient& pc, uint32_t id, uint32_t what, 
         q->id = id;
     }
     if (g_fixed && draw_query(t)) return abi::kErrNotImpl; // nothing counts samples or primitives
+    // samples counted in software (samples_bits of pipe_caps) need the driver's layouts in reach
+    if (t == abi::PipeQueryType::kSamplesPassed && hw_mode(dev) && !hw_queries(dev) && !(sw_fallback(dev) && sw_reaches(dev)))
+        return abi::kErrNotImpl;
     if (stat_query(t)) {
         abi::PipeCaps caps;
         pipe_caps(dev, caps);
@@ -2617,12 +2699,14 @@ void pipe_caps(fb::FbDev* dev, abi::PipeCaps& c, const PipeClient* pc) {
     const FixedScope scope(g_fixed || pipe_is_fixed(pc));
     if (hw_mode(dev) && dev->pipe_caps) {
         dev->pipe_caps(dev, c);
-        c.features |= abi::kPipeFeatHw | (sw_fallback(dev) ? abi::kPipeFeatFallback : 0u);
+        // software stand-ins only where software reaches the driver's layouts
+        const bool sw = sw_fallback(dev) && sw_reaches(dev);
+        c.features |= abi::kPipeFeatHw | (sw ? abi::kPipeFeatFallback : 0u);
         c.hw_level = c.level;
-        if (!hw_queries(dev)) c.samples_bits = sw_fallback(dev) ? 64 : 0;
+        if (!hw_queries(dev)) c.samples_bits = sw ? 64 : 0;
         if (!hw_queries(dev) || !c.timer_bits) c.timer_bits = 64; // the CPU clock without a driver timer
-        if (!sw_fallback(dev) && !(c.features & abi::kPipeFeatCompute)) c.max_cs_threads = 0;
-        if (!(c.features & abi::kPipeFeatCompute) && sw_fallback(dev) && g_sw_backend.caps && g_sw_backend.dispatch) {
+        if (!sw && !(c.features & abi::kPipeFeatCompute)) c.max_cs_threads = 0;
+        if (!(c.features & abi::kPipeFeatCompute) && sw && g_sw_backend.caps && g_sw_backend.dispatch) {
             // compute in software on mapped VRAM
             abi::PipeCaps s{};
             g_sw_backend.caps(s);
@@ -3400,6 +3484,10 @@ bool pipe_fixed_tris(fb::FbDev* dev, const gpu::pipe::State& st, const fb::tnl::
 
 int32_t pipe_sw_layout_draw(fb::FbDev* dev, const gpu::pipe::State& st, const gpu::pipe::Draw& d, const fb::ColorSurf* colors, const char*& why) {
     return sw_layout_draw(dev, st, d, colors, nullptr, nullptr, why);
+}
+
+int32_t pipe_sw_layout_clear(fb::FbDev* dev, const gpu::pipe::State& st, const gpu::pipe::Clear& c, const fb::ColorSurf* colors, const char*& why) {
+    return sw_layout_clear(dev, st, c, colors, why);
 }
 
 } // namespace gpusrv

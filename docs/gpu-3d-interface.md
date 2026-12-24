@@ -476,8 +476,23 @@ and textures in the driver's layouts as the fixed-function draws do. Without it,
 reason, are multisampled or layered targets in a driver layout, images in a driver layout, depth textures in the
 driver's depth layout and memory without a CPU mapping.
 
+**Every software stand-in.** Whatever gpu-srv does in software for a driver that has the feature in its caps reaches the
+driver's native layouts through the same layer, or the feature is not offered:
+
+| Stand-in | On a vintage card (`sw_layouts`) | Otherwise, with driver layouts |
+|---|---|---|
+| programs beyond the hardware, draws the driver declines, texture views without driver support | `sw_layout_draw` | refused with the reason; no `kPipeFeatFallback` |
+| samples queries without driver queries (counted by software draws) | `sw_layout_draw` counts them | no `samples_bits`, `kSamplesPassed` refused |
+| clears the driver declines | `sw_layout_clear`: the scissor box | refused with the driver's reason |
+| blits the driver declines (scaling, conversion, mirroring, depth aspects) | `cpu_blit`: boxes of both surfaces staged, as for fixed-function clients | refused with the driver's reason |
+| compute without driver compute | `sw_layout_dispatch`: textures in place, images in a driver layout refused | no software compute in the caps |
+| time and compute invocation queries | the CPU clock and count, no memory | the same |
+
+`sw_reaches()` is true for vintage cards and for drivers without layouts of their own (no `color_layout`,
+`pipe_zs_size` or `pipe_tex_size`); `pipe_caps` offers the software stand-ins only then.
+
 **Memory, zero copy.** Software works where the hardware has its data, in the hardware's layout. `SwLayouts` in gpu-srv
-is the one access layer of both kinds of draws:
+is the one access layer of the software draws, clears and dispatches:
 
 | Target or texture | Access |
 |---|---|

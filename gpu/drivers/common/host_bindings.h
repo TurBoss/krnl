@@ -32,9 +32,9 @@ struct HostBindings {
     }
 
     // out becomes st in CPU addresses, also without system memory in use
-    static bool resolve_into(const FbDev& dev, const gpu::pipe::State& st, gpu::pipe::State& out) {
+    static bool resolve_into(const FbDev& dev, const gpu::pipe::State& st, gpu::pipe::State& out, gpu::pipe::Dispatch* dispatch = nullptr) {
         out = st;
-        return address_all(dev, st, &out, nullptr, false);
+        return address_all(dev, st, &out, dispatch, false);
     }
 
 private:

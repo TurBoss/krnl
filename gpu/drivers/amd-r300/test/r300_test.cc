@@ -851,6 +851,14 @@ void test_sw_derivatives(CardKind kind) {
         t.tex.driver_layout = false, t.tex.mem.vram = soft::texels_at(t.tex.mem.vram) + base;
         check(gpusrv::g_sw_backend.draw(nullptr, ~uint64_t{0}, *rs, d, nullptr, nullptr), "%s: reference", g_where.c_str());
     }
+    // a scissored clear of depth and colour through the same access
+    st->scissor_en = true, st->scissor = {61, 33, 75, 41};
+    P::Clear sc;
+    sc.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, sc.depth = 0.375f, sc.color[1] = 0.75f, sc.color[3] = 1.0f;
+    const char* why = nullptr;
+    const int32_t cr = gpusrv::pipe_sw_layout_clear(dev(), *st, sc, colors, why);
+    check(cr == 0, "%s: software clear: %d %s", g_where.c_str(), cr, cr ? why : "");
+    on_reference(*st, &sc, nullptr);
     g_rig.finish();
     check(gpusrv::g_pipe_sw_draws == sw_before + 2, "%s: software draws", g_where.c_str());
     check(!g_emu.mapped(0, kVram), "%s: CPU surfaces closed", g_where.c_str());
