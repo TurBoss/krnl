@@ -234,6 +234,35 @@ inputs, layer and viewport outputs,
 geometry/tessellation stages, compute input sets (`lower_cs_sets`). Primitive and statistics queries are not
 offered (no query hooks yet, see below).
 
+## Geometry and tessellation (design, not implemented)
+
+The hardware has vertex, fragment and compute stages only. Mesa emulates the others with compute programs over
+device memory (src/poly, shared with Honeykrisp); the plan follows its structure on the compute path of this driver
+(CDM dispatches, storage buffers, atomics, barriers):
+
+- Vertex shaders before a geometry or control shader compile as compute variants: invoked as (count, instances, 1),
+  the vertex id pulled from the index buffer without the topology, outputs stored to a vertex output buffer
+  (poly_nir_lower_gs.c:1448-1504, geometry.cl:226-245). The IR's per-vertex input arrays (`vertex_arrays()`) of the
+  next stage become loads from that buffer with the topology applied (geometry.cl:65-170).
+- Geometry shaders become up to four programs (poly_nir_lower_gs.c): a count program writing the emitted vertices,
+  primitives and stream-out primitives per input primitive (488-525), skipped when they are static; a prefix sum
+  over those counts; a 1x1x1 pre-GS kernel that writes the indirect draw words and stream-out offsets and counts
+  the primitive queries (969-1005, geometry.cl:295); the geometry program as compute writing an index buffer with
+  restart (`EmitVertex`/`EndPrimitive` as stores, 33-62); and a hardware vertex program that shades each output
+  vertex by running the geometry program for that vertex only (664-888). Static topologies skip the index buffer
+  and often the compute pass (1167-1225); instancing is a loop in the program (1017-1070).
+- Tessellation: control shaders run as compute, one workgroup per patch, outputs and levels in a patch buffer
+  (poly_nir_lower_tess.c:94-215, tessellation.cl:22-70); the tessellator is a compute kernel sized by a count pass
+  (tessellator.h:121-215); evaluation shaders run as the hardware vertex program reading the domain point and patch
+  data (poly_nir_lower_tess.c:221-300, tessellation.cl:91-116), or as compute when a geometry shader follows.
+  `gpu/core/util/sw_tess.cc` (Vulkan chapter 21 rules) is the reference for the tessellator kernel on the
+  interpreter, `sw_pipe_geom.cc` for geometry shader output order.
+- Memory: a per-pass heap with a bump allocator for the variable outputs (geometry.h:111-143), sized from the
+  counts, so no fixed limits on emitted vertices beyond the shader's declared maximum.
+- Missing pieces before this can run: VDM indirect (indexed) draws consuming the pre-GS draw words, the firmware
+  compute commands ordered before the render command of the same pass with a barrier, layered targets and layer
+  outputs, stream-out (kPipeFeatStreamOut) and the query hooks.
+
 ## Open before attach_pipe
 
 - Firmware render command (TA + 3D) from the pass words: VDM stream, scissor and depth bias arrays, tile size,
