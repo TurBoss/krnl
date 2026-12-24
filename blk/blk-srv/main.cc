@@ -192,6 +192,10 @@ struct Slot {
 };
 usr::Vec<Slot> g_slots; // persistent controllers, including empty sockets
 OpenTable g_opens;
+// Opens that found their disk changed: answered kErrAgain once the slot has taken up the disk that is in now,
+// so that the client asks again and opens that one.
+usr::Vec<uint32_t> g_reopen;
+constexpr int32_t kReplyLater = INT32_MIN;
 usr::BlockLruCache g_cache; // of all disks
 uint32_t g_dma_multi = 0;
 uint32_t g_ra_pages = 0;
@@ -1076,7 +1080,10 @@ int32_t handle(const abi::IpcMsg& msg, int32_t ep_ctl) {
             count = d->parts[i].count;
         }
         if (!found) continue;
-        if (!close && d->dev && d->dev->media_changed && d->dev->media_changed(d->dev)) return abi::kErrIo;
+        if (!close && d->dev && d->dev->media_changed && d->dev->media_changed(d->dev)) {
+            if (op != abi::OpCode::kOpen || !d->dev->media_ready || !g_reopen.push(msg.req_id)) return abi::kErrIo;
+            return kReplyLater;
+        }
         if (first >= capacity || count > capacity - first) return abi::kErrInval;
         if (op == abi::OpCode::kOpen && d->dev && !d->dev->write_sector && (msg.file_offset & abi::kOpenWrite)) return abi::kErrPerm;
         if (op == abi::OpCode::kOpen) return g_opens.claim(d->number, first, first + count, (msg.file_offset & abi::kOpenExclusive) != 0);
@@ -1204,9 +1211,17 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
             // Check the deadline under continuous traffic as well as on an
             // idle timeout. Complete the previous IPC before ending its service.
             const uint64_t now = usr::clock_us(g_ring);
-            if (now >= next_poll) {
+            if (now >= next_poll || !g_reopen.empty()) {
                 flush_pending_replies();
                 poll_slots();
+                if (!g_reopen.empty()) poll_slots(); // the first look retires the old disk, the second finds the new one
+                while (!g_reopen.empty()) {
+                    if (nreplies == kMaxIpcBatch) flush_pending_replies();
+                    reply_ids[nreplies] = g_reopen.back();
+                    reply_stats[nreplies++] = static_cast<uint32_t>(abi::kErrAgain);
+                    g_reopen.pop();
+                }
+                flush_pending_replies();
                 next_poll = now + kPollMs * 1000u;
             }
             recv.op_flags |= abi::kIpcRecvTimeout;
@@ -1337,10 +1352,11 @@ bool prepare_direct_batch_req(const abi::IpcMsg& msg, int32_t ep_ctl,
 
             const abi::IpcMsg& m = msgs[idx];
             const int32_t rc = handle(m, ep_ctl);
+            ++idx;
+            if (rc == kReplyLater) continue;
             reply_ids[nreplies] = m.req_id;
             reply_stats[nreplies] = static_cast<uint32_t>(rc);
             ++nreplies;
-            ++idx;
         }
     }
 }

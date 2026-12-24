@@ -153,7 +153,13 @@ Frames leave at once while fewer than two transfers are under way. Behind those 
 `/dev/blk0p2`) reaches `blk-srv` as `kFileControl` with `kSync`, writes the cache of that disk and of the drive, and returns `EIO` too.
 `write()` and `close()` do not report a failed write-back: the write ends in the cache, and a close is a note without a reply. `dd` therefore
 calls `fsync` when its output is a block device, or with `conv=fsync`, and ends with `dd: fsync failed for '/dev/blk1': Input/output error` and
-status 1. No server writes to fixed raw sectors of a disk: file systems are found
+status 1.
+
+A page that the disk refused stays in the cache while that disk is attached, so every later sync of it fails too. It is dropped when the
+disk goes: `blk1: floppy removed, 120 KiB were not written`. A floppy drive shows a change only while it is selected, so the change is
+found at the next access. Reads, writes and syncs through descriptors of the old disk fail with `kErrIo`. An open that finds the disk
+changed is held back: `blk-srv` retires the old disk, takes up the one that is in the drive now and then answers `kErrAgain`, so the
+client asks again and opens the new disk. No server writes to fixed raw sectors of a disk: file systems are found
 through the partition table and mounted only on request ([mounting.md](mounting.md)), so disks of other systems keep their data.
 
 `ext2-srv` mounts an ext2, ext3 or ext4 volume without writing to it. It stays read only, with the reason in the kernel log ("[ext2]
