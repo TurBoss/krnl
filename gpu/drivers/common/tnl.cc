@@ -1123,7 +1123,7 @@ void Engine::polygon(TV* const* v, const uint8_t* fl, uint32_t n, TV* prov) {
     outline_back = !front;
     for (uint32_t i = 0; i < n; ++i) {
         if (mode == abi::PipePolyMode::kPoint) {
-            if (fl[i] == 3) point(v[i], face, offset, flat ? prov : v[i]);
+            if (fl[i] & 1) point(v[i], face, offset, flat ? prov : v[i]);
         } else if (fl[i] & 1) {
             line(v[i], v[(i + 1) % n], face, offset, flat ? prov : nullptr);
         }

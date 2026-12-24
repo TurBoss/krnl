@@ -1261,9 +1261,10 @@ void case_polygon(PipeFmt zfmt) {
     sc.zs = &z;
     std::vector<float> pos;
     float cx = 0, cy = 0, r = 0, pz = 0, px = 0, py = 0;
+    // inside the view volume: the card draws no polygon mode edges where clipping cuts (GL 4.6 compatibility 13.7 asks for them)
     for (uint32_t i = 0; i < 48; ++i) { // groups of 8 on a circle in order, each on its own plane: convex planar quads, polygons
         if (i % 8 == 0)
-            cx = frand(-0.5f, 0.5f), cy = frand(-0.5f, 0.5f), r = frand(0.3f, 0.6f), pz = frand(-0.4f, 0.4f), px = frand(-0.4f, 0.4f),
+            cx = frand(-0.35f, 0.35f), cy = frand(-0.35f, 0.35f), r = frand(0.3f, 0.6f), pz = frand(-0.4f, 0.4f), px = frand(-0.4f, 0.4f),
             py = frand(-0.4f, 0.4f);
         const float a = float(i % 8) * 0.785f + frand(0, 0.5f);
         float x = cx + r * std::cos(a), y = cy + r * std::sin(a);

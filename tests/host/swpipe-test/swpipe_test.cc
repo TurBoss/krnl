@@ -1096,7 +1096,8 @@ static void test_points_lines() {
 }
 
 // Polygon modes line and point of a triangle larger than the viewport: the view volume clips the polygon (GL 4.6
-// section 13.7), so neither its edges nor its vertices are drawn outside the viewport beyond half a line width
+// section 13.7), so neither its edges nor its vertices are drawn outside the viewport beyond half a line width; the
+// vertices clipping adds start boundary edges
 static void test_poly_mode_clip() {
     Scene sc(64, 64, PipeFmt::kR32G32B32A32Float);
     sc.shaders(vs_pass(0), fs_const(1, 1, 1, 1));
@@ -1123,7 +1124,8 @@ static void test_poly_mode_clip() {
     sc.st.rs.point_size = 3;
     sc.draw(abi::PipePrim::kTriangles, 3);
     out = outside(n);
-    CHECKM(out == 0 && n == 9, "point mode: %d of %d pixels outside the viewport", out, n);
+    // vertex 0 and the four clip vertices (48, 24.5), (48, 32.5), (32.5, 48), (24.5, 48), which start boundary edges
+    CHECKM(out == 0 && n == 45, "point mode: %d of %d pixels outside the viewport", out, n);
 }
 
 // A triangle through w = 0 with depth clamping: noperspective values that are an affine function of the window position

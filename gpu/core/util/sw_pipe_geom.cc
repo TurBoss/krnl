@@ -545,6 +545,28 @@ Vtx* Ctx::lerp_vtx(const Vtx* a, const Vtx* b, float t) {
     return n;
 }
 
+// One Sutherland-Hodgman pass of a polygon against plane p of the guard band volume, or of the view volume (view), each
+// edge interpolated from its inside end. Where the polygon leaves, the new vertex starts an edge along the plane, which
+// is a boundary edge; where it enters, the rest of the cut edge keeps its flag (GL 4.6 compatibility section 13.7)
+uint32_t Ctx::clip_poly(Vtx* const* in, const uint8_t* fin, uint32_t n, Vtx** out, uint8_t* fout, uint32_t p, bool view) {
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+        Vtx* a = in[i];
+        Vtx* b = in[(i + 1) % n];
+        const float da = view ? line_dist(a, p) : dist(a, p), db = view ? line_dist(b, p) : dist(b, p);
+        const bool ia = da >= 0.0f, ib_ = db >= 0.0f;
+        if (ia) out[m] = a, fout[m++] = fin[i];
+        if (ia != ib_) {
+            Vtx* x = ia ? lerp_vtx(a, b, gr::clip_t(da, db)) : lerp_vtx(b, a, gr::clip_t(db, da));
+            if (!x) return kNone;
+            if (p == 4) x->clip[2] = half_z ? 0.0f : -x->clip[3]; // near and far put z exactly on their plane
+            else if (p == 5) x->clip[2] = x->clip[3];
+            out[m] = x, fout[m++] = ia ? 1 : (fin[i] & 1);
+        }
+    }
+    return m;
+}
+
 // edges: bit k set if the edge from vertex k to the next is a polygon boundary edge
 // Writes the vertices of a primitive to the stream buffers if it fits in all of them; false without rasterization
 bool Ctx::capture(const int32_t* slots, uint32_t n, uint32_t stream) {
@@ -671,28 +693,12 @@ void Ctx::tri(int32_t i0, int32_t i1, int32_t i2, uint8_t edges, const Vtx* prov
     uint8_t* fin = pflag[0].data();
     uint32_t n = 3;
     for (uint32_t i = 0; i < 3; ++i) in[i] = v[i], fin[i] = fl[i];
-    constexpr uint8_t kOrder[] = {0, 1, 2, 3, 4, 5, 6};
-    for (uint32_t pi = 0; pi < 7 + ncd && n >= 3; ++pi) {
-        const uint32_t p = pi < 7 ? kOrder[pi] : pi + 1;
+    for (uint32_t p = 0; p < kPlaneUser + ncd && n >= 3; ++p) {
         if (!(co >> p & 1)) continue;
         Vtx** out = in == poly[0].data() ? poly[1].data() : poly[0].data();
         uint8_t* fout = fin == pflag[0].data() ? pflag[1].data() : pflag[0].data();
-        uint32_t m = 0;
-        for (uint32_t i = 0; i < n; ++i) {
-            Vtx* a = in[i];
-            Vtx* b = in[(i + 1) % n];
-            const float da = dist(a, p), db = dist(b, p);
-            const bool ia = da >= 0.0f, ib_ = db >= 0.0f;
-            if (ia) out[m] = a, fout[m++] = fin[i];
-            if (ia != ib_) {
-                Vtx* x = ia ? lerp_vtx(a, b, gr::clip_t(da, db)) : lerp_vtx(b, a, gr::clip_t(db, da));
-                if (!x) return;
-                if (p == 4) x->clip[2] = half_z ? 0.0f : -x->clip[3];
-                else if (p == 5) x->clip[2] = x->clip[3];
-                out[m] = x, fout[m++] = ia ? 0 : (fin[i] & 1);
-            }
-        }
-        in = out, fin = fout, n = m;
+        if ((n = clip_poly(in, fin, n, out, fout, p, false)) == kNone) return;
+        in = out, fin = fout;
     }
     if (n < 3) return;
     for (uint32_t i = 0; i < n; ++i)
@@ -838,39 +844,31 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
                 }
             } else raster(t);
         }
-    } else if (mode == PipePolyMode::kLine) {
-        stip = 0;
-        for (uint32_t i = 0; i < n; ++i)
-            if (fl[i] & 1) edge(pv[i], pv[(i + 1) % n], front, offset, flat);
     } else {
-        // Vertices starting a boundary edge (GL 2.1 section 3.5.4) inside the view volume, which clips the polygon
-        for (uint32_t i = 0; i < n; ++i) {
-            const float x = pv[i]->clip[0], y = pv[i]->clip[1], w = pv[i]->clip[3];
-            if ((fl[i] & 3) == 3 && x >= -w && x <= w && y >= -w && y <= w) point(pv[i], front, offset, flat);
+        // Unfilled: the polygon clipped to the view volume rather than the guard band, with the edges along its planes
+        // (GL 4.6 section 13.7, 14.6.4); then the boundary edges, or the vertices starting one
+        Vtx* const* cv = pv;
+        const uint8_t* cf = fl;
+        uint32_t cn = n;
+        uint64_t co = 0;
+        for (uint32_t i = 0; i < n; ++i) co |= line_code(pv[i]) & 0xf;
+        for (uint32_t p = 0; p < 4 && cn >= 3; ++p) {
+            if (!(co >> p & 1)) continue;
+            Vtx** out = cv == vpoly[0].data() ? vpoly[1].data() : vpoly[0].data();
+            uint8_t* fout = cf == vflag[0].data() ? vflag[1].data() : vflag[0].data();
+            if ((cn = clip_poly(cv, cf, cn, out, fout, p, true)) == kNone) return;
+            for (uint32_t i = 0; i < cn; ++i)
+                if (!(fout[i] & 2)) to_window(out[i]);
+            cv = out, cf = fout;
+        }
+        if (cn < 3) return;
+        stip = 0; // at the first edge of the polygon, not at the others
+        for (uint32_t i = 0; i < cn; ++i) {
+            if (!(cf[i] & 1)) continue;
+            if (mode == PipePolyMode::kLine) line(cv[i], cv[(i + 1) % cn], front, offset, flat);
+            else point(cv[i], front, offset, flat);
         }
     }
-}
-
-// A boundary edge in polygon mode line: GL clips the polygon to the view volume (GL 4.6 section 13.7), the guard band
-// of filled polygons would leave the part outside the viewport
-void Ctx::edge(Vtx* a, Vtx* b, bool front, float offset, const float* flat) {
-    float t0 = 0.0f, t1 = 1.0f;
-    for (uint32_t p = 0; p < 4; ++p) {
-        const float da = line_dist(a, p), db = line_dist(b, p);
-        if (da < 0.0f && db < 0.0f) return;
-        if (da < 0.0f) t0 = fm::max(t0, gr::clip_t(da, db));
-        else if (db < 0.0f) t1 = fm::min(t1, gr::clip_t(da, db));
-    }
-    if (!(t0 < t1)) return;
-    const uint32_t mark = scratch_used;
-    Vtx* na = t0 > 0.0f ? lerp_vtx(a, b, t0) : a;
-    Vtx* nb = na && t1 < 1.0f ? lerp_vtx(a, b, t1) : b;
-    if (na && nb) {
-        if (na != a) to_window(na);
-        if (nb != b) to_window(nb);
-        line(na, nb, front, offset, flat);
-    }
-    scratch_used = mark;
 }
 
 // Window parameter of the position (x, y) on a line: (p - pa) . (pb - pa) / |pb - pa|^2 (GL 4.6 equation 14.5), or

@@ -278,8 +278,8 @@ struct Ctx {
     Vec<int32_t> eslot;
     Vec<HashEnt> hash;
     uint32_t gen = 0;
-    Vec<Vtx*> poly[2];
-    Vec<uint8_t> pflag[2];
+    Vec<Vtx*> poly[2], vpoly[2]; // clipped to the guard band, then to the view volume for polygon modes line and point
+    Vec<uint8_t> pflag[2], vflag[2];
     Vec<int32_t> snap;
     Vec<float> lcorner; // inputs at the four corners of a line, n_np each
 
@@ -365,7 +365,7 @@ struct Ctx {
     void emit_geom(PipePrim prim, Vtx* const* v, uint32_t n);
     void line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat);
     void line_corner(const Vtx* a, const Vtx* b, float t, float* out, float& z, float& q) const;
-    void edge(Vtx* a, Vtx* b, bool front, float offset, const float* flat);
+    uint32_t clip_poly(Vtx* const* in, const uint8_t* fin, uint32_t n, Vtx** out, uint8_t* fout, uint32_t p, bool view);
     void point(const Vtx* v, bool front, float offset, const float* flat = nullptr);
 
     // Raster batch of converted primitives: a corner at window (x, y) with the values at window parameter t from a to b

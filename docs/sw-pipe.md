@@ -56,6 +56,9 @@ Corrected on 2026-12-24 (commits name the section):
 - Line inputs and depth are those at t = (pr − pa)·(pb − pa) / ‖pb − pa‖² (GL 4.6 14.5.1, equations 14.5 to 14.7), for
   aliased, wide and smooth lines and in raster batches; before, t was the major axis coordinate, and smooth lines spread
   the values over two more pixels.
+- Clipping flags the edges it introduces as boundary edges, and the cut edges keep their flags (GL 4.6 compatibility
+  13.7). Polygon modes LINE and POINT clip to the view volume and draw these edges and the vertices that start them.
+  Mesa's draw module and NVIDIA draw them for user clip planes only.
 - The depth of a polygon with offset is clamped to [0, 1] before the fragment shader, for float depth buffers too
   (GL 4.6 14.6.5); gl_FragCoord.z had the unclamped value.
 
@@ -87,7 +90,7 @@ Deviations kept:
   the target is not known to the pipe today.
 - POLYGON_SMOOTH has no coverage in the pipe; polygons are drawn aliased.
 - drivers/common tnl (fixed-function T&L) keeps the hardware's line interpolation: corners with their end's values,
-  along the major axis. It shares the facing of zero-area polygons with the pipe.
+  along the major axis. It shares the facing of zero-area polygons and the points of clip vertices with the pipe.
 - core/util/line_vs (smooth lines as instanced quads) gives the corners the values at their t like the pipe. Where a
   corner past an end would leave the near or far plane (quads drawn without depth clamp, `LineVs::zclamped` false) or
   its 1 / w would fall below 1/64 of the end's, the corner stays at that end: pixels whose centre lies past such an end

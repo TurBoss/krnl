@@ -109,6 +109,51 @@ static void test_line_interp() {
     }
 }
 
+// Clipping introduces edges along the planes, which are boundary edges, and the cut edges keep their flags at the new
+// vertices (GL 4.6 compatibility section 13.7); polygon modes LINE and POINT draw them (section 14.6.4)
+static void test_clip_edges() {
+    auto P = [](float x, float y) { return std::vector<float>{(x - 16) / 16 - 1, (y - 16) / 16 - 1, 0, 1}; };
+    // The viewport (16, 16) to (48, 48) cuts the triangle at x = 48 from y = 20.5 to 26.58
+    std::vector<float> v = P(20.5f, 20.5f), b = P(60.0f, 20.5f), c = P(20.5f, 40.5f);
+    v.insert(v.end(), b.begin(), b.end()), v.insert(v.end(), c.begin(), c.end());
+    for (int mode = 0; mode < 2; ++mode) {
+        Scene sc(64, 64, PipeFmt::kR32Float);
+        sc.shaders(vs_pass(0), fs_const(1, 0, 0, 1));
+        sc.st.vp = {16, 16, 32, 32, 0, 1};
+        sc.st.rs.poly_front = sc.st.rs.poly_back = mode ? abi::PipePolyMode::kPoint : abi::PipePolyMode::kLine;
+        sc.verts(v, 1);
+        sc.draw(abi::PipePrim::kTriangles, 3);
+        float o[4];
+        if (!mode) {
+            int col = 0;
+            for (uint32_t y = 21; y < 26; ++y) sc.c(47, y, o), col += o[0] > 0;
+            CHECKM(col == 5, "clip edge along the viewport: %d of 5 pixels", col);
+        } else {
+            sc.c(47, 20, o); // the vertex where the polygon leaves starts the edge along the plane
+            const float a = o[0];
+            sc.c(47, 26, o); // the one where it enters starts the rest of the hypotenuse
+            CHECKM(a > 0 && o[0] > 0 && lit(sc).size() == 4, "clip vertices as points: %g %g, %zu pixels", a, o[0], lit(sc).size());
+        }
+    }
+    // A clip distance cuts the triangle at window x = 32 from y = 8.5 to 32.5: the edge along it is drawn
+    Scene sc(64, 64, PipeFmt::kR32Float);
+    sc.shaders(vs_pass(0, [](Module& m, uint32_t pin) { m.emit(Op::kMov, odst(m.output(Sem::kClipDist, 0)), isrc(pin, swz_rep(0))); }),
+               fs_const(1, 0, 0, 1));
+    sc.st.rs.clip_mask = 1, sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kLine;
+    auto Q = [](float x, float y) { return std::vector<float>{x / 32 - 1, y / 32 - 1, 0, 1}; };
+    v = Q(8.5f, 8.5f), b = Q(56.5f, 8.5f), c = Q(8.5f, 56.5f);
+    v.insert(v.end(), b.begin(), b.end()), v.insert(v.end(), c.begin(), c.end());
+    sc.verts(v, 1);
+    sc.draw(abi::PipePrim::kTriangles, 3);
+    int col = 0;
+    for (uint32_t y = 10; y < 30; ++y) {
+        float o[4], q[4];
+        sc.c(31, y, o), sc.c(32, y, q);
+        col += o[0] > 0 || q[0] > 0;
+    }
+    CHECKM(col == 20, "edge along the clip distance plane: %d of 20 rows", col);
+}
+
 // Raster batches of converted lines (sw::RasterBatch::prims): every corner carries the values of equation 14.6 and 14.7
 // at its own t, so the driver's interpolation across the rectangles gives them at each fragment centre
 static void test_line_batch_interp() {
@@ -164,5 +209,6 @@ static void test_raster_conformance() {
     test_restart_index();
     test_line_interp();
     test_line_batch_interp();
+    test_clip_edges();
     test_offset_depth_clamp();
 }
