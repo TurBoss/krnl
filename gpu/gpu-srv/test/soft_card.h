@@ -167,8 +167,11 @@ inline std::string fragment_glsl(const P::Fixed& f, uint32_t units, const abi::P
             return "clamp((" + r + ") * " + num(1 << shift) + ", 0.0, 1.0)";
         };
         s += " { vec3 rgb = " + combine(e.op_rgb, e.src_rgb, e.operand_rgb, e.shift_rgb, false) + ";\n";
-        s += "   float a = " + (e.op_rgb == static_cast<uint32_t>(abi::PipeEnvOp::kDot3Rgba) ? std::string("rgb.r")
-                                : combine(e.op_a, e.src_a, e.operand_a, e.shift_a, true)) + ";\n   c = vec4(rgb, a); }\n";
+        // GL 2.1 3.8.13: "The RGB and ALPHA results of the texture function are then multiplied by the values of RGB SCALE
+        // and ALPHA SCALE, respectively." The ALPHA result of DOT3_RGBA is the dot product (table 3.23)
+        s += "   float a = " + (e.op_rgb == static_cast<uint32_t>(abi::PipeEnvOp::kDot3Rgba)
+                                    ? combine(e.op_rgb, e.src_rgb, e.operand_rgb, e.shift_a, false) + ".r"
+                                    : combine(e.op_a, e.src_a, e.operand_a, e.shift_a, true)) + ";\n   c = vec4(rgb, a); }\n";
     }
     if (P::color_sum(f)) s += " c.rgb = min(c.rgb + gl_SecondaryColor.rgb, 1.0);\n";
     static const char* const kPass[] = {"false", "<", "==", "<=", ">", "!=", ">=", "true"};
