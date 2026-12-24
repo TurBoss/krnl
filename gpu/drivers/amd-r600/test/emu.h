@@ -1451,17 +1451,22 @@ private:
         }
     }
 
-    static uint32_t float_to_half(float f) {
-        const uint32_t u = sqi::fu(f), sign = u >> 16 & 0x8000;
-        const int32_t e = static_cast<int32_t>(u >> 23 & 0xff) - 127 + 15;
-        if ((u & 0x7fffffff) > 0x7f800000) return sign | 0x7e00;
-        if (e >= 31) return sign | 0x7c00;
-        if (e <= 0) return sign; // UNVERIFIED: denormal halves flush to zero
-        uint32_t m = (u & 0x7fffff) >> 13;
-        const uint32_t rest = u & 0x1fff;
-        uint32_t h = sign | static_cast<uint32_t>(e) << 10 | m;
-        if (rest > 0x1000 || (rest == 0x1000 && (m & 1))) ++h;
-        return h;
+    // ROUND_MODE: ROUND_BY_HALF "add 1/2 lsb and then truncate", ROUND_TRUNCATE "truncate toward zero for float"
+    static uint32_t float_to_half(double v, bool truncate) {
+        const uint32_t sign = std::signbit(v) ? 0x8000u : 0u;
+        if (std::isnan(v)) return sign | 0x7e00;
+        const double a = std::fabs(v);
+        if (std::isinf(a)) return sign | 0x7c00;
+        if (a == 0) return sign;
+        int e;
+        std::frexp(a, &e);
+        int32_t h = e + 14; // biased exponent of a in [2^(e-1), 2^e)
+        if (h <= 0) return sign; // UNVERIFIED: denormal halves flush to zero
+        const double q = std::ldexp(a, 11 - e); // [1024, 2048)
+        uint32_t m = static_cast<uint32_t>(truncate ? std::floor(q) : std::floor(q + 0.5));
+        if (m == 2048) m = 1024, ++h;
+        if (h >= 31) return sign | 0x7c00;
+        return sign | static_cast<uint32_t>(h) << 10 | (m - 1024);
     }
 
     // One component of a shader result in the number format of the target (R6xx registers NUMBER_TYPE, ROUND_MODE)
@@ -1495,7 +1500,7 @@ private:
         }
         default:
             if (w == 32) return sqi::fu(static_cast<float>(v));
-            if (w == 16) return float_to_half(static_cast<float>(v));
+            if (w == 16) return float_to_half(v, truncate);
             if (w == 10 || w == 11) return sqi::ufloat_bits(v, w - 5);
             fail(name() + ": float components of " + std::to_string(w) + " bits are not modelled");
             return 0;

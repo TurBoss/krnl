@@ -1772,16 +1772,23 @@ void case_msaa() {
                 pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), frand(-0.9f, 0.9f), 1.0f});
                 col.push_back(rnd() | (variant == 2 || variant == 4 ? 0u : 0xff000000u));
             }
-            sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
-            sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
-            sc.clear(abi::kPipeClearColor | (sc.zs ? abi::kPipeClearDepth | abi::kPipeClearStencil : 0u), {0.1f, 0.2f, 0.7f, 1}, 1.0f, 0);
+            // 4: sources exact at the 12 mantissa bits the CB blends without BLEND_FLOAT32 (R6xx registers
+            // CB_COLOR*_INFO), sums exact in half floats; the software pipe blends at 32 bits
+            std::vector<float> colf;
+            for (uint32_t c : col)
+                for (int k = 0; k < 4; ++k) colf.push_back(static_cast<float>(c >> (8 * k) & 63) / 64.0f);
+            sc.vbuf(0, buf(pos), 16);
+            if (variant == 4) sc.vbuf(1, buf(colf), 16);
+            else sc.vbuf(1, buf(col), 4);
+            sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float);
+            sc.attrib("col", 1, variant == 4 ? PipeFmt::kR32G32B32A32Float : PipeFmt::kR8G8B8A8Unorm);
+            sc.clear(abi::kPipeClearColor | (sc.zs ? abi::kPipeClearDepth | abi::kPipeClearStencil : 0u), {0.125f, 0.25f, 0.75f, 1}, 1.0f, 0);
             if (variant == 2) sc.st.ms.alpha_to_coverage = true;
             if (variant == 3) sc.st.scissor_en = true, sc.st.scissor = {3, 5, 41, 33}, sc.st.ms.mask = 0x5a;
             if (variant == 4) {
                 sc.st.blend[0].enable = true;
-                // a replace with the alpha of 1 from alpha_to_one, a mix without it; no additive layers that pile up rounding
-                sc.st.blend[0].src_rgb = abi::PipeBlendFactor::kSrcAlpha, sc.st.blend[0].dst_rgb = abi::PipeBlendFactor::kOneMinusSrcAlpha;
-                sc.st.blend[0].src_a = abi::PipeBlendFactor::kOne, sc.st.blend[0].dst_a = abi::PipeBlendFactor::kZero;
+                sc.st.blend[0].src_rgb = sc.st.blend[0].dst_rgb = abi::PipeBlendFactor::kOne; // additive; alpha 1 from alpha_to_one
+                sc.st.blend[0].src_a = abi::PipeBlendFactor::kSrcAlpha, sc.st.blend[0].dst_a = abi::PipeBlendFactor::kZero;
                 sc.st.ms.alpha_to_one = true;
             }
             P::Query* q = nullptr;
