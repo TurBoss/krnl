@@ -479,6 +479,12 @@ struct Totals {
     uint64_t scenes = 0, drawn = 0, differ = 0, skipped = 0, edge = 0, software = 0, closest = 0;
 };
 
+bool kept(const std::string& n) { // closest modes the driver keeps, the reference follows them
+    for (const char* const* k = fb::mga::kMgaKept; *k; ++k)
+        if (n == *k) return true;
+    return false;
+}
+
 void test_pictures(CardKind kind, uint32_t rounds) {
     open_card(kind);
     const bool trap = kind >= kTrapDma, g400 = kind == kG400;
@@ -530,6 +536,7 @@ void test_pictures(CardKind kind, uint32_t rounds) {
                 b.samp.mip = trap ? abi::PipeMipFilter::kNone : static_cast<abi::PipeMipFilter>(rnd(3));
                 if (!trap && one_in(6)) b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kClamp, b.samp.min = b.samp.mag, rand_reg(b.samp.border);
                 if (one_in(5) && b.tex.levels > 3) b.tex.base_level = 1, b.tex.max_level = 2;
+                else if (one_in(8) && b.samp.mip != abi::PipeMipFilter::kNone) b.samp.min_lod = 0.5f + static_cast<float>(rnd(2)); // in software
                 if (!trap && b.samp.wrap[0] != abi::PipeWrap::kClamp && one_in(4)) // always the filter for magnification
                     b.samp.max_lod = 0, b.samp.min = b.samp.mag == abi::PipeFilter::kLinear ? abi::PipeFilter::kNearest : abi::PipeFilter::kLinear;
             }
@@ -602,14 +609,16 @@ void test_pictures(CardKind kind, uint32_t rounds) {
         const bool soft = gpusrv::g_pipe_sw_draws != sw_before;
         t.software += soft;
         check(ok, "%s: draw: %s", g_where.c_str(), g_mga.base.pipe_reason ? g_mga.base.pipe_reason : "");
+        bool closest = false; // notes beyond the kept ones
+        for (const std::string& n : g_notes) closest |= !kept(n);
         if (!gpusrv::g_fixed_exact_sw) { // FIXED_CLOSEST: a closest mode is drawn and logged, not compared
-            check(!g_notes.empty() || fb::mga_fixed_exact(&g_mga.base, *st), "%s: closest mode without a note", g_where.c_str());
-            if (!g_notes.empty()) {
+            check(closest || fb::mga_fixed_exact(&g_mga.base, *st), "%s: closest mode without a note", g_where.c_str());
+            if (closest) {
                 ++t.closest;
                 continue;
             }
         }
-        for (const std::string& n : g_notes) check(false, "%s: %s reported missing", g_where.c_str(), n.c_str());
+        for (const std::string& n : g_notes) check(kept(n), "%s: %s reported missing", g_where.c_str(), n.c_str());
         // the card compares alpha in 8 bits: thresholds between two steps make the software do the same
         if (!soft && f->alpha_func != PipeCompare::kAlways && f->alpha_func != PipeCompare::kNever) {
             if (f->alpha_func == PipeCompare::kEqual) f->alpha_func = ref ? PipeCompare::kGreaterEqual : PipeCompare::kLessEqual;

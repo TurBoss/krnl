@@ -488,7 +488,7 @@ void emit_patch(Draw& g, const Prim& p, Patch& pt) {
     bool ok = chan_write1(d, ctx, kMthdSubdivide, subdivide(pt.hlog, pt.wlog, kEdgeNone)) && chan_write(d, ctx, kMthdControlPoint12d4, words, ncp);
     if (ok && vary) {
         uint32_t bw[5];
-        for (uint32_t k = 0; k < (ncp + 1) / 2; ++k) bw[k] = betas[2 * k] | betas[2 * k + 1] << 16;
+        for (uint32_t k = 0; k < (ncp + 1) / 2; ++k) bw[k] = betas[2 * k] | (2 * k + 1 < ncp ? betas[2 * k + 1] << 16 : 0u);
         ok = chan_write(d, ctx, kMthdControlBeta, bw, (ncp + 1) / 2);
     }
     for (uint32_t i = 0; ok && i < n / 2; i += kStreamWords) ok = chan_write(d, ctx, kMthdTexel, buf + i, n / 2 - i < kStreamWords ? n / 2 - i : kStreamWords);
@@ -620,6 +620,27 @@ uint32_t rop3(abi::PipeLogicOp lop) {
 }
 
 // Context state of a draw; false declines it, none: nothing shows; query: the notes alone, no register is written
+// Whether the alpha after the texture environments of the units in mask comes from texels, through the arguments
+// each mode reads (DOT3_RGBA: those of its colour)
+bool texel_alpha(const pipe::Fixed& f, uint32_t mask) {
+    bool prev = false;
+    for (uint32_t u = 0; u < abi::kPipeFixedUnits; ++u) {
+        if (!(mask >> u & 1u)) continue;
+        const abi::PipeTexEnv& e = f.unit[u].env;
+        const bool dot = e.op_rgb == static_cast<uint32_t>(PipeEnvOp::kDot3Rgba);
+        const uint32_t op = dot ? e.op_rgb : e.op_a, *src = dot ? e.src_rgb : e.src_a;
+        const auto o = static_cast<PipeEnvOp>(op);
+        const uint32_t n = o == PipeEnvOp::kReplace ? 1u : o == PipeEnvOp::kInterpolate ? 3u : 2u;
+        bool dep = false;
+        for (uint32_t i = 0; i < n; ++i) {
+            const auto s = static_cast<PipeEnvSrc>(src[i]);
+            dep |= s == PipeEnvSrc::kPrevious ? prev : s != PipeEnvSrc::kConstant && s != PipeEnvSrc::kPrimary;
+        }
+        prev = dep;
+    }
+    return prev;
+}
+
 bool setup(Nv1Dev* d, const pipe::State& st, Draw& g, bool& none, bool query = false) {
     FbDev* self = &d->base;
     auto set = [&](GrReg r, uint32_t v) {
@@ -678,6 +699,8 @@ bool setup(Nv1Dev* d, const pipe::State& st, Draw& g, bool& none, bool query = f
         if (!init_unit(g, u)) return pipe_decline(*self, "nv1: texture layout", u);
         if (g.ff->unit[u].env.op_rgb == static_cast<uint32_t>(PipeEnvOp::kBump)) return pipe_decline(*self, "nv1: bump environment");
     }
+    // the betas interpolate the shaded alpha of the control points
+    if (g.blend && !g.beta_const && texel_alpha(*g.ff, mask)) note(self, "source alpha of texels");
     g.density = g.units ? kTexPx : kShadePx;
     g.fog = g.ff->fog != abi::PipeFog::kOff;
     for (int c = 0; c < 3; ++c) g.fog_color[c] = fm::clamp(g.ff->fog_color[c], 0.0f, 1.0f);

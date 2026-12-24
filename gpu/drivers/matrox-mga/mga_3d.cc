@@ -1074,9 +1074,11 @@ uint32_t mga_pipe_fmt_caps(FbDev* self, PipeFmt f) {
     return mga_depth_fmt(reinterpret_cast<const MgaDev*>(self), f) ? c | abi::kFmtCapRender : c;
 }
 
-// FbDev::fixed_exact: the notes of the state translation, except closest modes of common paths (docs/gpu-3d-interface.md)
+// Closest modes of common paths, documented deviations (docs/gpu-3d-interface.md)
+const char* const kMgaKept[] = {"fog without WARP microcode", "mipmap levels beyond five", "mipmap levels after one of 32 bytes", nullptr};
+
+// FbDev::fixed_exact: the notes of the state translation, except kMgaKept
 bool mga_fixed_exact(FbDev* self, const pipe::State& st) {
-    static const char* const kKept[] = {"fog without WARP microcode", nullptr};
     auto* m = reinterpret_cast<MgaDev*>(self);
     const bool warp = m->warp_enabled && m->dma_enabled && m->warp_pipe_pa[4] && (mga_is_g200(m) || m->warp_pipe_pa[5]);
     return fixed_exact_by_notes(*self, [&] {
@@ -1084,7 +1086,7 @@ bool mga_fixed_exact(FbDev* self, const pipe::State& st) {
         MgaDraw d;
         bool failed;
         mga_prepare_uncached(m, st, b, warp, d, failed);
-    }, kKept);
+    }, kMgaKept);
 }
 
 // FbDev::cpu_tex_view: levels after each other in rows, cube faces one after the other

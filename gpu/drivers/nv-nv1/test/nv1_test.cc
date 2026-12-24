@@ -75,7 +75,7 @@ void open_rig() {
     // logic ops get exact colours
     g_rig.depth_readable = false, g_rig.edge_neighbours = true, g_rig.stipple4 = false, g_rig.color_start = true;
     g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ16Unorm; };
-    g_rig.scene = [](P::State& st, P::Fixed& f) {
+    g_rig.scene = [](P::State& st, P::Fixed&) {
         using F = abi::PipeBlendFactor;
         st.ds.depth_test = false;
         P::Blend& b = st.blend[0];
@@ -86,12 +86,6 @@ void open_rig() {
         if (!pair && one_in(4)) return;
         const uint32_t k = rnd(4);
         b.src_rgb = b.src_a = kPairs[k][0], b.dst_rgb = b.dst_a = kPairs[k][1];
-        if (k) return;
-        for (uint32_t u = 0; u < N::kUnits; ++u) { // the betas come from the control points: the source alpha is that of the vertices
-            abi::PipeTexEnv& e = f.unit[u].env;
-            e.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace), e.src_a[0] = static_cast<uint32_t>(PipeEnvSrc::kPrevious), e.operand_a[0] = 2, e.shift_a = 0;
-            if (e.op_rgb == static_cast<uint32_t>(PipeEnvOp::kDot3Rgba)) e.op_rgb = static_cast<uint32_t>(PipeEnvOp::kDot3Rgb);
-        }
     };
     g_rig.open = [] { open_rig(); };
     g_rig.finish = [] {
@@ -363,6 +357,43 @@ void test_notes() {
     check(!dev()->draw_tris(dev(), *st, tri.b) && dev()->pipe_reason, "a 32-bit target is declined");
 }
 
+// SrcAlpha blending with the alpha of texels: the betas interpolate the alpha of the control points, not of each
+// texel. The closest mode is noted and differs from GL's per-pixel alpha; with fixed_sw software draws it.
+void test_texel_alpha() {
+    open_rig(), g_where = "NV1, source alpha of texels";
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    *f = {};
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB5G5R5A1Unorm, kColorAt);
+    st->tex[1][0].tex = make_texture(PipeTexTarget::k2D, 16, 16, PipeFmt::kB8G8R8A8Unorm, 1, g_rig.tex_at);
+    st->tex[1][0].samp.mip = abi::PipeMipFilter::kNone, st->tex[1][0].samp.mag = st->tex[1][0].samp.min = abi::PipeFilter::kNearest;
+    f->unit[0].flags = abi::kPipeEnvEnable, plain_env(f->unit[0].env);
+    P::Blend& b = st->blend[0];
+    b.enable = true, b.src_rgb = b.src_a = abi::PipeBlendFactor::kSrcAlpha, b.dst_rgb = b.dst_a = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+    float tc[4][3] = {};
+    corners(st->tex[1][0].tex, 0, 0, tc);
+    std::vector<float> data;
+    quad(data, 1, 0, 128, 128, 0, 0xffffffffu, tc);
+    fb::tnl::Batch tri;
+    tri.data = data.data(), tri.verts = 6, tri.stride = 10, tri.units = 1, tri.fill = true;
+    for (const bool exact : {false, true}) {
+        P::Clear c;
+        c.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks, c.color[0] = 0.2f, c.color[1] = 0.9f, c.color[2] = 0.4f;
+        bool ok = clear_both(*st, c);
+        g_notes.clear(), gpusrv::g_fixed_exact_sw = exact;
+        ok &= gpusrv::pipe_fixed_tris(dev(), *st, tri, color_surf(st->color[0]));
+        gpusrv::g_fixed_exact_sw = true;
+        g_rig.finish();
+        on_reference(*st, nullptr, &tri);
+        const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
+        uint32_t bad = 0;
+        for (uint32_t i = 0; i < hw.size(); ++i) bad += distance(PipeFmt::kB5G5R5A1Unorm, hw[i], sw[i]) > 9;
+        if (exact) check(ok && g_notes.empty() && bad <= 4, "%s, in software: %u pixels differ", g_where.c_str(), bad);
+        else check(ok && g_notes.count("source alpha of texels") && bad > 64, "%s, closest mode: noted, %u pixels differ", g_where.c_str(), bad);
+        printf("%s, %s: %u pixels differ\n", g_where.c_str(), exact ? "software" : "closest mode", bad);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -371,7 +402,7 @@ int main(int argc, char** argv) {
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     test_probe(), test_display(), test_fifo(), test_2d_nv1(rounds), test_notes();
     open_rig(), test_env(std::max(rounds / 30, 2u));
-    test_pictures(rounds);
+    test_pictures(rounds), test_texel_alpha();
     printf("NV1 TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

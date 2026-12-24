@@ -534,7 +534,8 @@ Closest modes a driver keeps on common paths also with `fixed_sw` on, where a so
   linear filters between levels with the nearest level, the only mipmap filter of its games.
 - number9-i128: GL_CLAMP with linear filters; trilinear filters with blending, alpha test, fog or a raster operation,
   where the trilinear pass takes the blender (most mipmapped draws of its games blend or fog).
-- matrox-mga: fog without the WARP microcode (trapezoid path of the Mystique, fog on most draws of its games).
+- matrox-mga: fog without the WARP microcode (trapezoid path of the Mystique, fog on most draws of its games), mipmap
+  levels beyond five on the G200 and after one of 32 bytes on the G400.
 - smi-lynx3d: the units a chip lacks (texture, depth buffer, bilinear filter, mipmaps, blending, depth test without
   writes): without them every draw would go to the CPU. Also level chains that end at 8 texels and GL_CLAMP with
   linear filters.
@@ -553,8 +554,14 @@ draws it in hardware with two stages, the first the dot product at the alpha sca
 sis-315 draws it in software: the alpha word of its DOT3_RGBA is known only as the traced constant of the ICD, whose
 fields, the scale included, are open (docs of the Mesa driver, DRIVER-NOTES.md).
 
-Silent deviations the rigs show (no note, so no software draw): matrox-mga levels beyond five on the G200 and after one
-of 32 bytes on the G400, and fractional `min_lod` as the level selection.
+Former silent deviations are notes now, decided by the same rule:
+
+- matrox-mga: mipmap levels beyond five (the G200's five texture origins) and after one of 32 bytes (the G400 computes no
+  smaller level): kept, every full chain of a mipmapped draw has them. Fractional `min_lod` and `max_lod`, which the level
+  range stands for: software, games of the time leave the clamps at their defaults.
+- nv-nv1: SrcAlpha blending with an alpha that comes from texels (`texel_alpha()`, the arguments each mode reads): the
+  betas interpolate the alpha of the control points of a patch. A 16x16 texture of varying alpha on 128x128 pixels
+  differs in 5471 of them (`test_texel_alpha`). Software: blended textures with alpha are a small share of the draws.
 
 ## Matrox
 

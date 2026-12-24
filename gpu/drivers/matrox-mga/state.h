@@ -389,13 +389,17 @@ inline TexRegs texture_regs(const FbDev* dev, const pipe::TexBinding& b, const C
         const uint32_t end = t.max_level < top ? t.max_level : top;
         if (s.min_lod > 0.0f) first += static_cast<uint32_t>(fm::ifloor(fm::min(s.min_lod, 16.0f)));
         first = first < end ? first : end;
+        // the level range stands for the clamps of the level of detail
+        auto inner = [&](float v) { return v > 0.0f && v < static_cast<float>(end - t.base_level) && v != fm::floor(v); };
+        if (inner(s.min_lod) || inner(s.max_lod)) note(dev, "fractional level of detail clamp");
         last = t.base_level + static_cast<uint32_t>(fm::ifloor(fm::clamp(s.max_lod, 0.0f, 16.0f) + 0.5f));
         last = last < end ? last : end, last = last > first ? last : first;
-        const uint32_t most = first + (g400 ? 10u : 4u);
+        const uint32_t most = first + (g400 ? 10u : 4u), want = last;
         last = last < most ? last : most;
         // the G400 takes no level below 32 bytes but the last
         for (uint32_t l = first; g400 && l < last; ++l)
             if (level_dim(t.width, l) * level_dim(t.height, l) * pipe::fmt_info(t.fmt).bytes <= 32u) last = l;
+        if (last < want) note(dev, g400 ? "mipmap levels after one of 32 bytes" : "mipmap levels beyond five");
         if (s.lod_bias != 0.0f) note(dev, "texture LOD bias");
     }
     if (s.max_aniso > 1) note(dev, "anisotropic filter");
