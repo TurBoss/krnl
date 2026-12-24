@@ -23,7 +23,8 @@ It links into gpu-srv on arm and aarch64 only (`FB_PLATFORM_arm`, `FB_PLATFORM_a
 | selftest.cc | Start-up check: clear, linear→tiled copy, fast clear resolve |
 | isa.h | 128-bit shader instruction encoding (Mesa etnaviv.xml bit positions) |
 | pipe.h/.cc | Pipe hooks: sys BOs, display mapping, fences, render target layouts with tile status, clears, CPU views, RS copies |
-| cg.h/.cc | Shader compiler: shared IR to GC instructions, per-generation limits (`ShaderLimits`), the clip range and R/B swap of the pipe (`CgOptions`) |
+| cg.h/.cc | Shader compiler: shared IR to GC instructions, per-generation limits (`ShaderLimits`), the clip range, R/B swap and uniform inputs of the pipe (`CgOptions`) |
+| draw.h/.cc | Draws: pipe caps, shader variants, vertex streams and elements, PA/SE/RA/PE state, pipe_draw_supported |
 
 ## Submits and fences
 
@@ -73,6 +74,33 @@ resolves the cleared tiles in place (an RS copy of the surface onto itself throu
 - Display BOs get the native layout too (FbDev::tile_scanout): the display shows linear rows only, so presenting is
   a color_2d copy to the screen, or a CPU copy when the RS cannot take the window.
 
+## Draws
+
+pipe_draw works out a plan first and emits nothing until the whole draw is known to work; pipe_draw_supported runs the
+same plan. A draw:
+
+- picks the shader variants by `CgOptions`: GL's clip range unless kPipeRsClipHalfZ, R/B swapped colour for R8G8B8A8
+  targets, and attribute locations without a bound attribute read as uniforms (their `attrib_value`), so constant
+  attributes need neither a stream nor an upload;
+- vertex streams: per vertex buffer one stream for attributes within 255 bytes, else a stream per attribute; each
+  element is a stretch of its own (NONCONSECUTIVE, END = its size). Up to 10 elements (16 with HALTI0), strides up
+  to 255 bytes (4095 with HALTI2), as many streams as the core has;
+- flushes colour and depth caches and stalls RA→PE ahead of each draw, as resolves of the same batch may precede it;
+- PA: viewport in 16.16 and float, provoking vertex, cull of CW/CCW (front faces are CCW with kPipeRsFrontCcw, y
+  down), flat shading when a varying is flat (BYPASS_FLAT on the others); SE: scissor with Mesa's margins, depth offset
+  with the unit of the depth format (2/2^bits, as the shared software pipe);
+- PE: depth and two-sided stencil (the PE's front is CW, so GL's front state goes to the back slot with
+  kPipeRsFrontCcw), blending with separate alpha always, the 8-bit constant colour, logic op (which disables blending),
+  component mask, OVERWRITE when the colour is written whole, the targets' tile status while they hold cleared tiles,
+  and a dummy colour target for depth-only draws.
+
+Declined with a reason (no software path): BLT engine and instruction cache cores, other stages, points and lines,
+polygon modes, instancing, queries, stream output and stores, multisampling, several viewports or render targets,
+depth clamp, two-sided colour, polygon stipple, rasterizer discard, polygon offset clamp, clip distances, depth bounds,
+dual source blending, separate stencil targets, FragCoord from the bottom, 32-bit indices without the feature, primitive
+restart before HALTI0, linear or foreign targets, shaders the compiler declines, and memory the GPU cannot reach.
+The caps report no texture units until textures are implemented.
+
 ## Shader compiler
 
 The GC shader cores are vec4 machines with swizzles, write masks and neg/abs modifiers, close to the shared IR. After
@@ -80,7 +108,8 @@ The GC shader cores are vec4 machines with swizzles, write masks and neg/abs mod
 
 - inputs first: vertex attributes from t0; in fragment shaders t0 is the position and the varyings start at t1;
 - then the outputs, the module's temps and scratch registers;
-- uniforms: the constant buffers, then the immediates and the compiler's constants.
+- uniforms: the constant buffers, the uniform inputs (`CgOptions::uniform_inputs`, vertex shader inputs that are
+  not fetched), then the immediates and the compiler's constants.
 
 Per generation (`shader_limits()` from the feature bits):
 
@@ -120,6 +149,20 @@ sys BOs and offsets, fences, CPU views of all colour formats checked against the
 masked clears, depth and stencil clears with their masks, and RS copies to linear display memory. Cores: GC2000 (two
 pipes, split supertiled), GC880 (tiled), GC3000 (single buffer), GC600 (no fast clear).
 
+`gpu/drivers/vivante-gc/test/run_draw.sh [scenes per core [seed]]` draws random scenes through pipe_clear and
+pipe_draw on the 3D pipe model and through the shared software pipe (`gpu::sw::sw_pipe_draw`) into linear targets, and
+compares colour, depth and stencil. Scenes vary primitives, indices with restart, cull and winding, provoking vertex,
+clip range, depth range, polygon offset, scissor, depth functions and writes, two-sided stencil, blending, constant
+colour, component masks, logic ops, flat varyings, a uniform factor, the vertex format of the colour (float, half,
+8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and
+depth formats (none, D16, D24S8). Some get a second pass of the same vertices that meets the first in depth ties, and
+some ask for something the driver has to decline. Vertices lie on the 1/16 pixel grid and w is a power of two, so
+coverage matches exactly; the tolerances are 2 (8-bit) or 1 (5/6-bit) for colour, 8 (D24) or 1 (D16) for depth.
+A few pixels per scene may differ where overlapping triangles share an edge (depth ties); scenes beyond the depth
+range differ more, as clipped vertices snap to 1/16 pixel in the model and 1/256 in the reference. Triangles drawn
+twice in another vertex rotation are avoided: the reference's depth planes are not invariant to the rotation.
+Cores: GC2000, GC880, GC3000 (HALTI1, 16 streams) and GC600.
+
 `gpu/drivers/vivante-gc/test/run_model3d.sh` runs directed scenes on the 3D pipe model `test/model3d.h`: fill rule
 (meshes, strips with restart, edges through pixel centres), scissor, culling, perspective-correct and flat varyings,
 depth (D16, D24S8), two-sided stencil, all blend equations and factors, tiled and supertiled targets, and a fast-cleared
@@ -145,7 +188,8 @@ PA and PE states) keep their old value. A draw goes through:
   and PA_SHADER_ATTRIBUTES has no BYPASS_FLAT.
 - PS on `gc_sim.h` per 2×2 quad: t0 = (x + ½, y + ½, z, 1/w), varyings from t1; colour from PS_OUTPUT_REG,
   clamped with PS_CONTROL SATURATE_RT0; killed lanes are dropped.
-- PE: D16 or D24S8 (stencil in bits 7:0), depth = z × PE_DEPTH_NORMALIZE rounded, stencil one- or two-sided (back
+- PE: D16 or D24S8 (stencil in bits 7:0), depth = z × PE_DEPTH_NORMALIZE rounded (z interpolated in double, so
+  the vertex rotation does not change it), stencil one- or two-sided (back
   states for CCW triangles), blending with separate alpha and the constant colour, logic op, component mask, colour
   formats X4R4G4B4 to A8R8G8B8, tiled, supertiled and split (two pixel pipes) layouts, colour and depth tile status.
 
@@ -172,7 +216,14 @@ vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, instanced 
   - a tile written through the tile status gets the clear value in its other pixels and status 0;
   - RA_CONTROL LAST_VARYING_2X has to match a last varying of one or two components (Mesa sets it so);
   - PS output without SATURATE_RT0 outside [0, 1] is an error, as is OVERWRITE with blending or a partial mask;
-  - TRIANGLE_FAN and TRIANGLE_STRIP provoking vertices as in GL.
+  - TRIANGLE_FAN and TRIANGLE_STRIP provoking vertices as in GL;
+  - snorm vertices: max(x / 127, −1) (GL's rule) with NORMALIZE on.
+- Draws:
+  - VS_LOAD_BALANCING is not written, nor the single-buffer bits of PE_LOGIC_OP (GC3000), nor any PE state of a
+    second render target;
+  - STENCIL_CONFIG_EXT2 (back masks) is written on cores before HALTI as well;
+  - the cache flush and RA→PE stall ahead of every draw (may be more than needed);
+  - draws without any fetched vertex input are declined (whether the FE takes zero elements is not known).
 - Not implemented:
   - the BLT engine (GC7000 copies and clears; these cores have no RS and are not attached yet);
   - the PPU flop reset of some cores;

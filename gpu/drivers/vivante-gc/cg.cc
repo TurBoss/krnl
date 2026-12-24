@@ -120,7 +120,7 @@ bool Cg::layout() {
             io.sem == sh::Sem::kSamplePos || io.sem == sh::Sem::kSampleMask || io.sem == sh::Sem::kHelper)
             return fail("system value input");
         if (io.sample || io.centroid || io.interp == sh::Interp::kNoPerspective) return fail("input interpolation");
-        _s.in_reg[i] = static_cast<uint8_t>(regs++);
+        _s.in_reg[i] = !fs && i < 32 && (_o.uniform_inputs >> i & 1u) ? Shader::kNoReg : static_cast<uint8_t>(regs++);
     }
     if (fs && regs - 1 > _l.varyings) return fail("too many varyings");
     _out_base = regs;
@@ -139,6 +139,8 @@ bool Cg::layout() {
     if (!_s.cbuf_base.resize(_m.cbufs.size())) return fail("out of memory");
     uint32_t u = 0;
     for (uint32_t i = 0; i < _m.cbufs.size(); ++i) _s.cbuf_base[i] = u, u += _m.cbufs[i].vec4s;
+    _s.in_uniform_base = u;
+    for (uint32_t i = 0; i < _m.inputs.size(); ++i) u += _s.in_reg[i] == Shader::kNoReg;
     _s.imm_base = u;
     if (!_s.imm.copy_from(_m.imm)) return fail("out of memory");
     return true;
@@ -169,7 +171,15 @@ Src Cg::opnd(const sh::Src& s, bool float_mods) {
     }
     switch (s.file) {
     case sh::File::kTemp: r = isa::temp(_tmp_base + s.index); break;
-    case sh::File::kInput: r = isa::temp(_s.in_reg[s.index]); break;
+    case sh::File::kInput:
+        if (s.index < _s.in_reg.size() && _s.in_reg[s.index] == Shader::kNoReg) {
+            uint32_t k = 0;
+            for (uint32_t i = 0; i < s.index; ++i) k += _s.in_reg[i] == Shader::kNoReg;
+            r = isa::uniform(_s.in_uniform_base + k);
+        } else {
+            r = isa::temp(_s.in_reg[s.index]);
+        }
+        break;
     case sh::File::kOutput: r = isa::temp(_out_base + s.index); break;
     case sh::File::kConst: {
         uint32_t k = 0;

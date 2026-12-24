@@ -455,7 +455,7 @@ inline void Gpu::setup(const m3::Vert& a, const m3::Vert& b, const m3::Vert& c, 
                 const int64_t e0 = edge(1, 2, cx, cy, i0), e1 = edge(2, 0, cx, cy, i1), e2 = edge(0, 1, cx, cy, i2);
                 const double l0 = static_cast<double>(e0) / area, l1 = static_cast<double>(e1) / area, l2 = static_cast<double>(e2) / area;
                 f[l].bary[0] = l0, f[l].bary[1] = l1, f[l].bary[2] = l2;
-                f[l].z = static_cast<float>(l0 * wz[0] + l1 * wz[1] + l2 * wz[2]) + bias;
+                f[l].zd = l0 * wz[0] + l1 * wz[1] + l2 * wz[2] + bias, f[l].z = static_cast<float>(f[l].zd);
                 f[l].x_c = static_cast<float>(cx) / m3::kSub, f[l].y_c = static_cast<float>(cy) / m3::kSub;
                 if (i0 && i1 && i2 && px >= sl && py >= stp && px < sr && py < sb) cover |= 1u << l;
             }
@@ -538,8 +538,8 @@ inline void Gpu::pe(const Frag& f, const float* col, bool cw, bool sat) {
         vrd(at, raw, cpp);
         uint32_t word = raw[0] | raw[1] << 8 | raw[2] << 16 | static_cast<uint32_t>(raw[3]) << 24;
         const float norm = m3::f32(st(0x140c));
-        const float zc = std::clamp(f.z, 0.0f, 1.0f);
-        const uint32_t z = static_cast<uint32_t>(std::floor(static_cast<double>(zc) * norm + 0.5));
+        const double zc = std::clamp(f.zd, 0.0, 1.0);
+        const uint32_t z = static_cast<uint32_t>(std::floor(zc * norm + 0.5));
         const uint32_t dold = d24 ? word >> 8 : word & 0xffffu;
         const bool dpass = m3::compare(dcfg >> 8 & 7u, z, dold);
         // Stencil: TWO_SIDED takes the back states for counter-clockwise triangles (Mesa etnaviv_zsa.c)

@@ -307,6 +307,7 @@ struct Gpu {
     struct Frag {
         int32_t x = 0, y = 0;
         float x_c = 0, y_c = 0, z = 0;
+        double zd = 0; // depth for the PE; summed in double, so it does not depend on the vertex rotation
         double bary[3] = {};
     };
     void masked_load(uint32_t reg, uint32_t v);

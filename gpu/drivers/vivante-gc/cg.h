@@ -24,15 +24,17 @@ ShaderLimits shader_limits(const Ident& id);
 // Compiled vertex or fragment shader. Temps: inputs first (vertex attributes from t0, fragment shaders t0 = the
 // position and the varyings from t1), then outputs, the module's temps and scratch registers.
 struct Shader {
+    static constexpr uint8_t kNoReg = 0xff;
     gpu::shader::Stage stage = gpu::shader::Stage::kVertex;
     gpu::Vec<uint32_t> code; // 4 words per instruction
     uint32_t temps = 0;
-    // Uniforms in vec4s: constant buffers at cbuf_base (in the order of Module::cbufs), then the immediates
+    // Uniforms in vec4s: constant buffers at cbuf_base (in the order of Module::cbufs), the uniform inputs from
+    // in_uniform_base (CgOptions::uniform_inputs in input order), then the immediates
     gpu::Vec<uint32_t> cbuf_base;
-    uint32_t imm_base = 0;
+    uint32_t in_uniform_base = 0, imm_base = 0;
     gpu::Vec<uint32_t> imm; // 4 words per vec4
     uint32_t uniforms = 0;
-    gpu::Vec<uint8_t> in_reg, out_reg; // temp of each Module input and output
+    gpu::Vec<uint8_t> in_reg, out_reg; // temp of each Module input and output; kNoReg for uniform inputs
     bool kills = false;
 
     uint32_t instructions() const { return static_cast<uint32_t>(code.size() / 4); }
@@ -43,6 +45,7 @@ struct Shader {
 struct CgOptions {
     bool clip_halfz = false; // vertex shader: GL depth range to the PA's
     bool swap_rb = false;    // fragment shader: colour .zyxw
+    uint32_t uniform_inputs = 0; // vertex shader: inputs (bit per Module input) read from uniforms, not fetched
 };
 
 // nullptr when done, else why the module does not compile for these cores

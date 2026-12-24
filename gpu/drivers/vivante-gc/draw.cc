@@ -1,0 +1,650 @@
+// Vivante GC draws: shaders from the compiler, vertex fetch, PA/SE/RA/PE state
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/vivante-gc/draw.h"
+#include "core/mem.h"
+#include "drivers/fb_drv.h"
+
+namespace fb::viv {
+
+namespace P = gpu::pipe;
+namespace S = gpu::shader;
+
+namespace {
+
+// 3D states, M state.xml / state_3d.xml (rnndb)
+namespace r3 {
+constexpr uint32_t kVertexElement = 0x0600, kIndexBase = 0x0644, kIndexControl = 0x0648, kRestartIndex = 0x0674;
+constexpr uint32_t kStreamBase = 0x064c, kStreamControl = 0x0650, kStreamBases = 0x0680, kStreamControls = 0x06a0;
+constexpr uint32_t kNfeStreamBase = 0x14600, kNfeStreamControl = 0x14640;
+constexpr uint32_t kVsEnd = 0x0800, kVsOutputCount = 0x0804, kVsInputCount = 0x0808, kVsTemps = 0x080c;
+constexpr uint32_t kVsOutput = 0x0810, kVsInput = 0x0820, kVsStart = 0x0838, kVsRange = 0x085c, kVsUniformBase = 0x0864;
+constexpr uint32_t kViewport = 0x0a00, kPaSystemMode = 0x0a28, kWClipLimit = 0x0a2c, kAttribCount = 0x0a30;
+constexpr uint32_t kPaConfig = 0x0a34, kShaderAttrib = 0x0a40;
+constexpr uint32_t kScissor = 0x0c00, kDepthScale = 0x0c10, kDepthBias = 0x0c14, kClipRight = 0x0c20, kClipBottom = 0x0c24;
+constexpr uint32_t kRaControl = 0x0e00;
+constexpr uint32_t kPsEnd = 0x1000, kPsOutput = 0x1004, kPsInputCount = 0x1008, kPsTemps = 0x100c, kPsControl = 0x1010;
+constexpr uint32_t kPsStart = 0x1018, kPsRange = 0x101c, kPsUniformBase = 0x1024;
+constexpr uint32_t kDepthConfig = 0x1400, kDepthNormalize = 0x140c, kDepthAddr = 0x1410, kDepthStride = 0x1414;
+constexpr uint32_t kStencilOp = 0x1418, kStencilConfig = 0x141c, kAlphaOp = 0x1420, kBlendColor = 0x1424;
+constexpr uint32_t kAlphaConfig = 0x1428, kColorFormat = 0x142c, kColorAddr = 0x1430, kColorStride = 0x1434;
+constexpr uint32_t kPipeColorAddr = 0x1460, kPipeDepthAddr = 0x1480, kStencilConfigExt = 0x14a0, kLogicOp = 0x14a4;
+constexpr uint32_t kDither = 0x14a8, kStencilConfigExt2 = 0x14b8;
+constexpr uint32_t kVaryingTotal = 0x381c, kVaryingNum = 0x3820, kVaryingUse = 0x3828, kVaryingNum2 = 0x3834;
+constexpr uint32_t kVsCode = 0x4000, kVsUniforms = 0x5000, kPsCode = 0x6000, kPsUniforms = 0x7000;
+constexpr uint32_t kUnifiedCode = 0xc000, kUnifiedUniforms = 0x30000;
+constexpr uint32_t kPrimTriangles = 4, kPrimStrip = 5, kPrimFan = 6;
+} // namespace r3
+
+constexpr uint32_t kMaxVaryings = 16;
+
+uint32_t fbits(float f) {
+    uint32_t u;
+    __builtin_memcpy(&u, &f, 4);
+    return u;
+}
+uint32_t fixp(float v) { return static_cast<uint32_t>(static_cast<int32_t>(v * 65536.0f)); }
+
+struct Variant {
+    CgOptions opt;
+    Shader sh;
+    const char* why = nullptr;
+};
+
+struct ShaderObj {
+    S::Stage stage = S::Stage::kVertex;
+    gpu::Vec<Variant*> variants;
+};
+ShaderObj* obj(P::Shader* s) { return reinterpret_cast<ShaderObj*>(s); }
+
+ShaderLimits g_lim;
+Bo g_dummy; // the PE's colour target of draws without one
+
+Variant* variant(ShaderObj& o, const S::Module& ir, const CgOptions& opt) {
+    for (Variant* v : o.variants)
+        if (v->opt.clip_halfz == opt.clip_halfz && v->opt.swap_rb == opt.swap_rb && v->opt.uniform_inputs == opt.uniform_inputs)
+            return v;
+    Variant* v = gpu::make<Variant>();
+    if (!v) return nullptr;
+    v->opt = opt, v->why = cg_compile(g_lim, ir, v->sh, opt);
+    if (!o.variants.push(v)) return gpu::destroy(v), nullptr;
+    return v;
+}
+
+// Vertex element of an attribute format: FE data type, components, normalized (Mesa etnaviv_translate.h)
+struct VFmt {
+    uint32_t type = 0, num = 0, size = 0;
+    bool norm = false;
+};
+bool vertex_format(abi::PipeFmt f, VFmt& v) {
+    using F = abi::PipeFmt;
+    constexpr uint32_t kByte = 0, kUbyte = 1, kShort = 2, kUshort = 3, kFloat = 8, kHalf = 9;
+    switch (f) {
+    case F::kR32Float: v = {kFloat, 1, 4, false}; return true;
+    case F::kR32G32Float: v = {kFloat, 2, 4, false}; return true;
+    case F::kR32G32B32Float: v = {kFloat, 3, 4, false}; return true;
+    case F::kR32G32B32A32Float: v = {kFloat, 4, 4, false}; return true;
+    case F::kR16Float: v = {kHalf, 1, 2, false}; return true;
+    case F::kR16G16Float: v = {kHalf, 2, 2, false}; return true;
+    case F::kR16G16B16A16Float: v = {kHalf, 4, 2, false}; return true;
+    case F::kR8Unorm: v = {kUbyte, 1, 1, true}; return true;
+    case F::kR8G8Unorm: v = {kUbyte, 2, 1, true}; return true;
+    case F::kR8G8B8A8Unorm: v = {kUbyte, 4, 1, true}; return true;
+    case F::kR8G8B8A8Uscaled: v = {kUbyte, 4, 1, false}; return true;
+    case F::kR8Snorm: v = {kByte, 1, 1, true}; return true;
+    case F::kR8G8Snorm: v = {kByte, 2, 1, true}; return true;
+    case F::kR8G8B8A8Snorm: v = {kByte, 4, 1, true}; return true;
+    case F::kR16Unorm: v = {kUshort, 1, 2, true}; return true;
+    case F::kR16G16Unorm: v = {kUshort, 2, 2, true}; return true;
+    case F::kR16G16B16A16Unorm: v = {kUshort, 4, 2, true}; return true;
+    case F::kR16Snorm: v = {kShort, 1, 2, true}; return true;
+    case F::kR16G16Snorm: v = {kShort, 2, 2, true}; return true;
+    case F::kR16G16B16A16Snorm: v = {kShort, 4, 2, true}; return true;
+    case F::kR16G16Sscaled: v = {kShort, 2, 2, false}; return true;
+    case F::kR16G16B16A16Sscaled: v = {kShort, 4, 2, false}; return true;
+    default: return false;
+    }
+}
+
+struct Stream {
+    uint64_t off = 0;   // like vram_off
+    uint32_t stride = 0;
+    uint64_t bytes = 0; // reached by the draw
+};
+
+// Everything a draw needs, worked out without emitting anything
+struct Plan {
+    Variant *vs = nullptr, *fs = nullptr;
+    Target color, zs;
+    bool has_color = false, has_zs = false;
+    uint32_t width = 0, height = 0; // of the targets
+    uint32_t nelem = 0, nstream = 0;
+    uint32_t elem[P::kMaxAttribs] = {};
+    uint8_t in_reg[P::kMaxAttribs] = {};
+    Stream streams[P::kMaxAttribs];
+    uint32_t nvar = 0;
+    uint8_t var_out[kMaxVaryings] = {}; // VS output register of each varying
+    bool var_flat[kMaxVaryings] = {};
+    uint8_t pos_reg = 0;
+    int32_t color_out = -1; // FS output register of the colour, -1: none
+    uint32_t prim = 0;
+    bool nothing = false;   // culled or scissored away
+};
+
+bool decline(FbDev* self, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) { return pipe_decline(*self, why, val); }
+
+bool reads_frag_coord(const S::Module& fs) {
+    for (const S::Io& io : fs.inputs)
+        if (io.sem == S::Sem::kFragCoord) return true;
+    return false;
+}
+
+bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw& dr, const S::Module& vs_ir, Plan& p) {
+    const uint32_t max_stride = d.id.has(Feat::kHalti2) ? 0xfffu : 0xffu;
+    const uint32_t max_elem = d.id.has(Feat::kHalti0) ? 16 : 10;
+    const uint32_t nin = static_cast<uint32_t>(vs_ir.inputs.size());
+    if (!nin) return decline(self, "vertex shader without inputs");
+    if (nin > max_elem) return decline(self, "vertex inputs", nin);
+    // Per vertex buffer: the span of its attributes; within 255 bytes they share one stream
+    uint32_t lo[P::kMaxVertexBuffers], hi[P::kMaxVertexBuffers];
+    for (uint32_t i = 0; i < P::kMaxVertexBuffers; ++i) lo[i] = ~0u, hi[i] = 0;
+    const P::Attrib* attr[P::kMaxAttribs] = {};
+    for (uint32_t i = 0; i < nin; ++i) {
+        const S::Io& io = vs_ir.inputs[i];
+        if (io.sem != S::Sem::kGeneric) return decline(self, "vertex shader system value");
+        for (uint32_t a = 0; a < st.nattrib && a < P::kMaxAttribs; ++a)
+            if (st.attrib[a].location == io.index) attr[i] = &st.attrib[a];
+        if (!attr[i]) continue;
+        VFmt f;
+        if (!vertex_format(attr[i]->fmt, f)) return decline(self, "vertex format", static_cast<uint32_t>(attr[i]->fmt));
+        if (f.type == 9 && !d.id.has(Feat::kHalfFloat)) return decline(self, "half float vertices");
+        const uint32_t s = attr[i]->slot;
+        if (s >= P::kMaxVertexBuffers || st.vb[s].divisor) return decline(self, "instanced vertex buffer");
+        if (st.vb[s].stride > max_stride) return decline(self, "vertex stride", st.vb[s].stride);
+        const uint32_t end = attr[i]->offset + f.num * f.size;
+        lo[s] = attr[i]->offset < lo[s] ? attr[i]->offset : lo[s], hi[s] = end > hi[s] ? end : hi[s];
+    }
+    // Vertices the draw reaches, for the ranges the GPU reads
+    const uint32_t last = dr.indexed ? (dr.max_index != 0xffffffffu ? dr.max_index + static_cast<uint32_t>(dr.base_vertex) : 0xffffffffu)
+                                     : dr.first + dr.count - 1;
+    int32_t shared[P::kMaxVertexBuffers];
+    for (int32_t& v : shared) v = -1;
+    p.nstream = 0;
+    for (uint32_t i = 0; i < nin; ++i) {
+        uint32_t stream = 0, start = 0, cfg = 0;
+        if (attr[i]) {
+            VFmt f;
+            vertex_format(attr[i]->fmt, f);
+            const uint32_t s = attr[i]->slot;
+            const bool share = hi[s] - lo[s] <= 255;
+            if (share && shared[s] >= 0) {
+                stream = static_cast<uint32_t>(shared[s]);
+            } else {
+                if (p.nstream >= d.id.stream_count) return decline(self, "vertex streams", p.nstream + 1);
+                stream = p.nstream++;
+                Stream& t = p.streams[stream];
+                const uint32_t rel = share ? lo[s] : attr[i]->offset;
+                const P::VertexBuffer& vb = st.vb[s];
+                t.off = vb.mem.vram + rel, t.stride = vb.stride;
+                t.bytes = vb.mem.size > rel ? vb.mem.size - rel : 0;
+                if (last != 0xffffffffu && vb.stride) {
+                    const uint64_t need = uint64_t{last} * vb.stride + (share ? hi[s] - lo[s] : f.num * f.size);
+                    t.bytes = need < t.bytes ? need : t.bytes;
+                }
+                if (share) shared[s] = static_cast<int32_t>(stream);
+            }
+            start = share ? attr[i]->offset - lo[s] : 0;
+            cfg = f.type | (f.num & 3u) << 12 | (f.norm ? 2u : 0u) << 14;
+            cfg |= (f.num * f.size) << 24;
+        } else {
+            continue; // a location without an attribute is a uniform of the shader variant
+        }
+        // Each element is a stretch of its own (NONCONSECUTIVE, END = its size)
+        p.elem[p.nelem] = cfg | 0x80u | stream << 8 | start << 16;
+        p.in_reg[p.nelem++] = p.vs->sh.in_reg[i];
+    }
+    if (!p.nelem) return decline(self, "vertex shader without vertex buffer inputs");
+    return true;
+}
+
+// The inputs of a vertex shader without a bound attribute, which read their current value from uniforms
+uint32_t constant_inputs(const P::State& st, const S::Module& vs_ir) {
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < vs_ir.inputs.size() && i < 32; ++i) {
+        bool bound = false;
+        for (uint32_t a = 0; a < st.nattrib && a < P::kMaxAttribs; ++a) bound |= st.attrib[a].location == vs_ir.inputs[i].index;
+        m |= bound ? 0u : 1u << i;
+    }
+    return m;
+}
+
+// FS inputs in order are the varyings; each takes the VS output with the same semantic
+bool plan_varyings(FbDev* self, const P::State& st, const S::Module& vs_ir, const S::Module& fs_ir, Plan& p) {
+    int32_t pos = -1;
+    for (uint32_t o = 0; o < vs_ir.outputs.size(); ++o)
+        if (vs_ir.outputs[o].sem == S::Sem::kPosition) pos = static_cast<int32_t>(o);
+    if (pos < 0) return decline(self, "vertex shader without position");
+    p.pos_reg = p.vs->sh.out_reg[static_cast<uint32_t>(pos)];
+    p.nvar = 0;
+    const bool flat_color = st.rs.flags & abi::kPipeRsFlatShade;
+    for (const S::Io& in : fs_ir.inputs) {
+        if (in.sem == S::Sem::kFragCoord) continue;
+        int32_t out = -1;
+        for (uint32_t o = 0; o < vs_ir.outputs.size(); ++o)
+            if (vs_ir.outputs[o].sem == in.sem && vs_ir.outputs[o].index == in.index) out = static_cast<int32_t>(o);
+        if (out < 0) return decline(self, "fragment input the vertex shader does not write");
+        if (p.nvar >= kMaxVaryings || p.nvar >= g_lim.varyings) return decline(self, "varyings", p.nvar + 1);
+        p.var_out[p.nvar] = p.vs->sh.out_reg[static_cast<uint32_t>(out)];
+        p.var_flat[p.nvar] = in.interp == S::Interp::kFlat || (flat_color && in.sem == S::Sem::kColor);
+        ++p.nvar;
+    }
+    for (uint32_t o = 0; o < fs_ir.outputs.size(); ++o)
+        if (fs_ir.outputs[o].sem == S::Sem::kColor && fs_ir.outputs[o].index == 0)
+            p.color_out = p.fs->sh.out_reg[o];
+    return true;
+}
+
+bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
+    const Device& d = *g_pipe.dev;
+    if (d.id.has(Feat::kBltEngine)) return decline(self, "BLT engine cores are not implemented");
+    if (d.id.has(Feat::kInstructionCache)) return decline(self, "instruction cache cores are not implemented");
+    if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir || st.gs || st.tcs || st.tes || st.ff) return decline(self, "shader stages");
+    switch (dr.prim) {
+    case abi::PipePrim::kTriangles: p.prim = r3::kPrimTriangles; break;
+    case abi::PipePrim::kTriangleStrip: p.prim = r3::kPrimStrip; break;
+    case abi::PipePrim::kTriangleFan: p.prim = r3::kPrimFan; break;
+    default: return decline(self, "primitive type", static_cast<uint32_t>(dr.prim));
+    }
+    if (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill)
+        return decline(self, "polygon mode");
+    if (dr.instances != 1 || dr.base_instance) return decline(self, "instancing");
+    if (st.so.nbuf || st.count_prims || st.count_stats || st.count_samples || st.gfx_stores)
+        return decline(self, "queries, stream output or stores");
+    if (P::target_samples(st) != 1) return decline(self, "multisampling");
+    if (st.views > 1) return decline(self, "viewports");
+    if (st.ncolor > 1) return decline(self, "render targets", st.ncolor);
+    constexpr uint32_t kRsOff = abi::kPipeRsDepthClamp | abi::kPipeRsTwoSide | abi::kPipeRsPolyStipple | abi::kPipeRsDiscard;
+    if (st.rs.flags & kRsOff) return decline(self, "raster state", st.rs.flags & kRsOff);
+    if (st.rs.offset_clamp != 0.0f) return decline(self, "polygon offset clamp");
+    if (st.rs.clip_mask) return decline(self, "clip distances");
+    if (st.ds.bounds) return decline(self, "depth bounds");
+    if (st.blend[0].dual_source()) return decline(self, "dual source blending");
+    if (st.stencil.valid()) return decline(self, "separate stencil target");
+    if (reads_frag_coord(*st.fs_ir) && ((st.rs.flags & abi::kPipeRsFragCoordLowerLeft) || st.rs.coord_row != abi::kPipeNone))
+        return decline(self, "FragCoord counted from the bottom");
+    if (dr.indexed) {
+        const uint32_t ib = st.ib.index_bytes;
+        if (ib != 1 && ib != 2 && ib != 4) return decline(self, "index size", ib);
+        if (ib == 4 && !d.id.has(Feat::kIndices32)) return decline(self, "32-bit indices");
+        if (st.ib.restart && !d.id.has(Feat::kHalti0)) return decline(self, "primitive restart");
+    }
+    p.width = p.height = ~0u;
+    if (st.ncolor && st.color[0].valid()) {
+        if (!target_of(st.color[0], false, p.color)) return decline(self, "colour target not in the driver's layout");
+        p.has_color = true, p.width = p.color.s.width, p.height = p.color.s.height;
+    }
+    if (st.zs.valid()) {
+        if (!target_of(st.zs, true, p.zs)) return decline(self, "depth target not in the driver's layout");
+        p.has_zs = true;
+        p.width = p.zs.s.width < p.width ? p.zs.s.width : p.width, p.height = p.zs.s.height < p.height ? p.zs.s.height : p.height;
+    }
+    if (!p.has_color && !p.has_zs) return decline(self, "no render target");
+    CgOptions vo, fo;
+    vo.clip_halfz = !(st.rs.flags & abi::kPipeRsClipHalfZ), fo.swap_rb = p.has_color && p.color.swap_rb;
+    vo.uniform_inputs = constant_inputs(st, *st.vs_ir);
+    p.vs = variant(*obj(st.vs), *st.vs_ir, vo);
+    p.fs = p.vs ? variant(*obj(st.fs), *st.fs_ir, fo) : nullptr;
+    if (!p.vs || !p.fs) return decline(self, "out of memory");
+    if (p.vs->why) return decline(self, p.vs->why);
+    if (p.fs->why) return decline(self, p.fs->why);
+    const uint32_t vn = p.vs->sh.instructions(), pn = p.fs->sh.instructions();
+    if (d.id.instruction_count > 256 ? vn + pn > d.id.instruction_count : vn > 256 || pn > 256)
+        return decline(self, "shader instructions", vn + pn);
+    if (!plan_vertex(self, d, st, dr, *st.vs_ir, p) || !plan_varyings(self, st, *st.vs_ir, *st.fs_ir, p)) return false;
+    // Everything the GPU reads or writes has to be mapped
+    for (uint32_t i = 0; i < p.nstream; ++i)
+        if (!reachable(p.streams[i].off, p.streams[i].bytes)) return decline(self, "display memory not mapped");
+    if (dr.indexed && !reachable(st.ib.mem.vram, st.ib.mem.size)) return decline(self, "display memory not mapped");
+    if ((p.has_color && !reachable(p.color.off, p.color.bytes)) || (p.has_zs && !reachable(p.zs.off, p.zs.bytes)))
+        return decline(self, "display memory not mapped");
+    const abi::PipeCull cull = st.rs.cull;
+    p.nothing = cull == abi::PipeCull::kFrontAndBack ||
+                (st.scissor_en && (!st.scissor.w || !st.scissor.h || st.scissor.x >= p.width || st.scissor.y >= p.height));
+    return true;
+}
+
+uint32_t blend_factor(abi::PipeBlendFactor f) {
+    using B = abi::PipeBlendFactor;
+    switch (f) {
+    case B::kZero: return 0;
+    case B::kOne: return 1;
+    case B::kSrcColor: return 2;
+    case B::kOneMinusSrcColor: return 3;
+    case B::kSrcAlpha: return 4;
+    case B::kOneMinusSrcAlpha: return 5;
+    case B::kDstAlpha: return 6;
+    case B::kOneMinusDstAlpha: return 7;
+    case B::kDstColor: return 8;
+    case B::kOneMinusDstColor: return 9;
+    case B::kSrcAlphaSaturate: return 10;
+    case B::kConstAlpha: return 11;
+    case B::kOneMinusConstAlpha: return 12;
+    case B::kConstColor: return 13;
+    default: return 14; // kOneMinusConstColor
+    }
+}
+
+// GL order to the PE's ROP2 order (M state_3d.xml LOGIC_OP)
+constexpr uint8_t kLogicOps[16] = {0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15};
+
+uint32_t stencil_ops(const P::Stencil& s) {
+    return static_cast<uint32_t>(s.func) | static_cast<uint32_t>(s.zpass) << 4 | static_cast<uint32_t>(s.fail) << 8 |
+           static_cast<uint32_t>(s.zfail) << 12;
+}
+
+// Uniforms of one stage: its constant buffers, then the compiler's immediates
+bool uniforms(const P::State& st, const S::Module& ir, const Shader& sh, uint32_t stage, gpu::Vec<uint32_t>& u) {
+    if (!u.resize(uint64_t{sh.uniforms} * 4)) return false;
+    for (uint32_t& w : u) w = 0;
+    for (uint32_t i = 0; i < ir.cbufs.size() && i < sh.cbuf_base.size(); ++i) {
+        const uint32_t binding = ir.cbufs[i].binding;
+        if (binding >= P::kMaxCbufs) return false;
+        const P::CBuf& cb = st.cb[stage][binding];
+        uint64_t bytes = cb.cpu ? cb.bytes : cb.mem.size;
+        const uint64_t room = (uint64_t{sh.uniforms} - sh.cbuf_base[i]) * 16, decl = uint64_t{ir.cbufs[i].vec4s} * 16;
+        bytes = bytes < decl ? bytes : decl;
+        bytes = bytes < room ? bytes : room;
+        const uint8_t* src = cb.cpu ? cb.cpu : (bytes ? cpu_of(cb.mem.vram, bytes) : nullptr);
+        if (bytes && !src) return false;
+        if (bytes) __builtin_memcpy(&u[uint64_t{sh.cbuf_base[i]} * 4], src, bytes);
+    }
+    uint32_t k = sh.in_uniform_base;
+    for (uint32_t i = 0; i < ir.inputs.size() && i < sh.in_reg.size(); ++i) {
+        if (sh.in_reg[i] != Shader::kNoReg) continue;
+        const uint32_t loc = ir.inputs[i].index;
+        if (loc >= P::kMaxAttribs || uint64_t{k} * 4 + 4 > u.size()) return false;
+        for (uint32_t c = 0; c < 4; ++c) u[uint64_t{k} * 4 + c] = st.attrib_value[loc][c];
+        ++k;
+    }
+    for (uint32_t i = 0; i < sh.imm.size() && uint64_t{sh.imm_base} * 4 + i < u.size(); ++i) u[uint64_t{sh.imm_base} * 4 + i] = sh.imm[i];
+    return true;
+}
+
+void emit_shaders(Cmds& c, const Device& d, const Plan& p, const gpu::Vec<uint32_t>& vu, const gpu::Vec<uint32_t>& pu) {
+    const Shader &vs = p.vs->sh, &ps = p.fs->sh;
+    const uint32_t vn = vs.instructions(), pn = ps.instructions();
+    if (d.id.instruction_count > 256) {
+        // One instruction memory: the VS from 0, the PS behind it; PCs count from the start of each range
+        c.states(r3::kUnifiedCode, vs.code.data(), vn * 4);
+        c.states(r3::kUnifiedCode + vn * 16, ps.code.data(), pn * 4);
+        c.state(r3::kVsRange, (vn - 1) << 16);
+        c.state(r3::kPsRange, (vn + pn - 1) << 16 | vn);
+    } else {
+        c.states(r3::kVsCode, vs.code.data(), vn * 4);
+        c.states(r3::kPsCode, ps.code.data(), pn * 4);
+    }
+    if (d.id.has(Feat::kHalti1)) {
+        c.state(r3::kVsUniformBase, 0), c.state(r3::kPsUniformBase, g_lim.uniforms);
+        if (!vu.empty()) c.states(r3::kUnifiedUniforms, vu.data(), static_cast<uint32_t>(vu.size()));
+        if (!pu.empty()) c.states(r3::kUnifiedUniforms + g_lim.uniforms * 16, pu.data(), static_cast<uint32_t>(pu.size()));
+    } else {
+        if (!vu.empty()) c.states(r3::kVsUniforms, vu.data(), static_cast<uint32_t>(vu.size()));
+        if (!pu.empty()) c.states(r3::kPsUniforms, pu.data(), static_cast<uint32_t>(pu.size()));
+    }
+    c.state(r3::kVsEnd, vn), c.state(r3::kVsStart, 0), c.state(r3::kPsEnd, pn), c.state(r3::kPsStart, 0);
+    c.state(r3::kVsTemps, vs.temps);
+    c.state(r3::kPsTemps, ps.temps > p.nvar + 1 ? ps.temps : p.nvar + 1);
+    uint32_t in[4] = {}, out[4] = {};
+    for (uint32_t i = 0; i < p.nelem; ++i) in[i / 4] |= uint32_t{p.in_reg[i]} << (8 * (i % 4));
+    out[0] = p.pos_reg;
+    for (uint32_t i = 0; i < p.nvar; ++i) out[(i + 1) / 4] |= uint32_t{p.var_out[i]} << (8 * ((i + 1) % 4));
+    c.states(r3::kVsInput, in, 4);
+    c.states(r3::kVsOutput, out, 4);
+    c.state(r3::kVsInputCount, p.nelem | 1u << 8);
+    c.state(r3::kVsOutputCount, p.nvar + 1);
+    c.state(r3::kPsInputCount, (p.nvar + 1) | 31u << 8);
+    c.state(r3::kPsOutput, p.color_out >= 0 ? static_cast<uint32_t>(p.color_out) : 0u);
+    c.state(r3::kPsControl, 2); // SATURATE_RT0: unorm targets
+}
+
+void emit_vertex(Cmds& c, const Device& d, const P::State& st, const P::Draw& dr, const Plan& p, const uint32_t* base) {
+    c.states(r3::kVertexElement, p.elem, p.nelem);
+    for (uint32_t i = 0; i < p.nstream; ++i) {
+        const Stream& s = p.streams[i];
+        if (d.id.has(Feat::kHalti2)) {
+            c.state(r3::kNfeStreamBase + 4 * i, base[i]), c.state(r3::kNfeStreamControl + 4 * i, s.stride);
+        } else if (d.id.stream_count > 1) {
+            c.state(r3::kStreamBases + 4 * i, base[i]), c.state(r3::kStreamControls + 4 * i, s.stride);
+        } else {
+            c.state(r3::kStreamBase, base[i]), c.state(r3::kStreamControl, s.stride);
+        }
+    }
+    if (dr.indexed) {
+        const uint32_t type = st.ib.index_bytes == 1 ? 0u : st.ib.index_bytes == 2 ? 1u : 2u;
+        c.state(r3::kIndexBase, gpu_addr(st.ib.mem.vram));
+        c.state(r3::kIndexControl, type | (st.ib.restart ? 0x100u : 0u));
+        if (st.ib.restart) c.state(r3::kRestartIndex, st.ib.restart_index);
+    }
+}
+
+void emit_raster(Cmds& c, const P::State& st, const Plan& p) {
+    const P::Viewport& vp = st.vp;
+    const uint32_t viewport[6] = {fixp(vp.w * 0.5f), fixp(vp.h * 0.5f), fbits(vp.zfar - vp.znear),
+                                  fixp(vp.x + vp.w * 0.5f), fixp(vp.y + vp.h * 0.5f), fbits(vp.znear)};
+    c.states(r3::kViewport, viewport, 6);
+    c.state(r3::kPaSystemMode, 0x10u | (st.rs.flags & abi::kPipeRsFlatFirst ? 0u : 1u));
+    c.state(r3::kWClipLimit, 0x34000001);
+    // The PA culls CW (1) or CCW (2) triangles, with y down; the pipe's front faces are CCW with kPipeRsFrontCcw
+    const bool ccw_front = st.rs.flags & abi::kPipeRsFrontCcw;
+    uint32_t cull = 0;
+    if (st.rs.cull == abi::PipeCull::kBack) cull = ccw_front ? 1 : 2;
+    else if (st.rs.cull == abi::PipeCull::kFront) cull = ccw_front ? 2 : 1;
+    bool flat = false;
+    for (uint32_t i = 0; i < p.nvar; ++i) flat |= p.var_flat[i];
+    c.state(r3::kPaConfig, cull << 8 | 2u << 12 | (flat ? 0u : 1u) << 16);
+    c.state(r3::kAttribCount, p.nvar << 8);
+    for (uint32_t i = 0; i < p.nvar; ++i) c.state(r3::kShaderAttrib + 4 * i, p.var_flat[i] ? 0x200u : 0x2f1u);
+    // Scissor in 16.16 with Mesa's margins on the exclusive right and bottom edges
+    uint32_t x0 = 0, y0 = 0, x1 = p.width, y1 = p.height;
+    if (st.scissor_en) {
+        const P::Rect& s = st.scissor;
+        x0 = s.x, y0 = s.y;
+        x1 = s.w < p.width - s.x ? s.x + s.w : p.width, y1 = s.h < p.height - s.y ? s.y + s.h : p.height;
+    }
+    const uint32_t sc[4] = {x0 << 16, y0 << 16, x1 << 16 | 0x1119u, y1 << 16 | 0x1111u};
+    c.states(r3::kScissor, sc, 4);
+    c.state(r3::kClipRight, p.width << 16 | 0xffffu), c.state(r3::kClipBottom, p.height << 16 | 0xffffu);
+    const bool offset = st.rs.flags & abi::kPipeRsOffsetFill;
+    const float res = p.has_zs ? (p.zs.d24 ? 2.0f / 16777216.0f : 2.0f / 65536.0f) : 2.0f / 16777216.0f;
+    c.state(r3::kDepthScale, fbits(offset ? st.rs.offset_factor : 0.0f));
+    c.state(r3::kDepthBias, fbits(offset ? st.rs.offset_units * res : 0.0f));
+    c.state(r3::kRaControl, 1);
+    // Varyings of four components each
+    uint32_t num[2] = {}, use[4] = {};
+    for (uint32_t i = 0; i < p.nvar; ++i) num[i / 8] |= 4u << (4 * (i % 8));
+    for (uint32_t i = 0; i < p.nvar * 4; ++i) use[i / 16] |= 1u << (2 * (i % 16));
+    c.state(r3::kVaryingTotal, p.nvar * 4);
+    c.state(r3::kVaryingNum, num[0]), c.state(r3::kVaryingNum2, num[1]);
+    c.states(r3::kVaryingUse, use, 4);
+}
+
+void emit_pe(Cmds& c, const Device& d, const P::State& st, const Plan& p) {
+    const bool pipe_regs = d.id.pixel_pipes > 1;
+    // Depth and stencil; the PE's front stencil state is for CW triangles
+    uint32_t dcfg = 0, scfg = 0, sop = 0, ext = 0, ext2 = 0;
+    if (p.has_zs) {
+        const Target& z = p.zs;
+        const bool stencil = st.ds.stencil && z.d24;
+        if (st.ds.depth_test || stencil) {
+            const uint32_t func = st.ds.depth_test ? static_cast<uint32_t>(st.ds.depth_func) : 7u;
+            dcfg = 1u | (z.d24 ? 0x10u : 0u) | func << 8 | (st.ds.depth_test && st.ds.depth_write ? 0x1000u : 0u) |
+                   (super(z.s.tiling) ? 0x04000000u : 0u);
+        }
+        if (stencil) {
+            const bool ccw_front = st.rs.flags & abi::kPipeRsFrontCcw;
+            const P::Stencil& f = ccw_front ? st.ds.back : st.ds.front;
+            const P::Stencil& b = ccw_front ? st.ds.front : st.ds.back;
+            sop = stencil_ops(f) | stencil_ops(b) << 16;
+            scfg = 2u | uint32_t{f.ref} << 8 | uint32_t{f.mask} << 16 | uint32_t{f.writemask} << 24;
+            ext = b.ref, ext2 = b.mask | uint32_t{b.writemask} << 8;
+        }
+        c.state(r3::kDepthNormalize, fbits(z.d24 ? 16777215.0f : 65535.0f));
+        c.state(r3::kDepthStride, z.s.stride);
+        if (pipe_regs) c.state(r3::kPipeDepthAddr, z.gpu), c.state(r3::kPipeDepthAddr + 4, z.gpu1);
+        else c.state(r3::kDepthAddr, z.gpu);
+    }
+    c.state(r3::kDepthConfig, dcfg);
+    c.state(r3::kStencilOp, sop), c.state(r3::kStencilConfig, scfg);
+    c.state(r3::kStencilConfigExt, ext), c.state(r3::kStencilConfigExt2, ext2);
+    c.state(r3::kAlphaOp, 0);
+    // Colour: blending, logic op, component mask; R/B ordered targets swap red and blue here as the shader does
+    const P::Blend& b = st.blend[0];
+    const bool swap = p.has_color && p.color.swap_rb;
+    uint32_t mask = p.has_color && p.color_out >= 0 ? b.color_mask & 0xfu : 0u;
+    if (swap) mask = (mask & 0xau) | (mask & 1u) << 2 | (mask & 4u) >> 2;
+    const bool logic = b.logic && b.logic_op != abi::PipeLogicOp::kCopy;
+    const bool blend = b.enable && !b.logic;
+    uint32_t acfg = 0;
+    if (blend)
+        acfg = 1u | blend_factor(b.src_rgb) << 4 | blend_factor(b.dst_rgb) << 8 | static_cast<uint32_t>(b.eq_rgb) << 12 |
+               0x10000u | blend_factor(b.src_a) << 20 | blend_factor(b.dst_a) << 24 | static_cast<uint32_t>(b.eq_a) << 28;
+    c.state(r3::kAlphaConfig, acfg);
+    auto u8 = [](float v) { return static_cast<uint32_t>((v < 0.0f ? 0.0f : v > 1.0f ? 1.0f : v) * 255.0f + 0.5f); };
+    const float* k = st.blend_color;
+    const uint32_t kr = u8(swap ? k[2] : k[0]), kb = u8(swap ? k[0] : k[2]);
+    c.state(r3::kBlendColor, u8(k[3]) << 24 | kr << 16 | u8(k[1]) << 8 | kb);
+    const bool overwrite = !blend && !logic && mask == 0xf;
+    const Target* t = p.has_color ? &p.color : nullptr;
+    c.state(r3::kColorFormat, (t ? t->pe_fmt : rs::kFmtA8r8g8b8) | mask << 8 | (overwrite ? 0x10000u : 0u) |
+                                  (t && super(t->s.tiling) ? 0x00100000u : 0u));
+    c.state(r3::kColorStride, t ? t->s.stride : 0u);
+    const uint32_t ca = t ? t->gpu : g_dummy.gpu, ca1 = t ? t->gpu1 : g_dummy.gpu;
+    if (pipe_regs) c.state(r3::kPipeColorAddr, ca), c.state(r3::kPipeColorAddr + 4, ca1);
+    else c.state(r3::kColorAddr, ca);
+    c.state(r3::kLogicOp, logic ? kLogicOps[static_cast<uint32_t>(b.logic_op) & 15u] : 12u);
+    const uint32_t dither[2] = {~0u, ~0u};
+    c.states(r3::kDither, dither, 2);
+    // Tile status of targets with cleared tiles; the PE marks the tiles it writes
+    uint32_t mem = 0;
+    c.state(ts::kFlushCache, ts::kFlush);
+    if (t && t->ts && ts_meta(*t)->dirty) {
+        const TsMeta& m = *ts_meta(*t);
+        mem |= ts::kColorFastClear;
+        c.state(ts::kColorStatusBase, t->ts), c.state(ts::kColorSurfaceBase, t->gpu);
+        c.state(ts::kColorClearValue, m.clear_lo), c.state(ts::kColorClearValueExt, m.clear_hi);
+    }
+    if (p.has_zs && p.zs.ts && ts_meta(p.zs)->dirty) {
+        mem |= ts::kDepthFastClear | (p.zs.d24 ? 0u : ts::kDepth16bpp);
+        c.state(ts::kDepthStatusBase, p.zs.ts), c.state(ts::kDepthSurfaceBase, p.zs.gpu);
+        c.state(ts::kDepthClearValue, ts_meta(p.zs)->clear_lo);
+    }
+    c.state(ts::kMemConfig, mem);
+}
+
+bool draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) {
+    display_sync(self);
+    Plan p;
+    return plan(self, st, dr, p);
+}
+
+bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
+    Device& d = *g_pipe.dev;
+    display_sync(self);
+    Plan p;
+    if (!plan(self, st, dr, p)) return false;
+    if (!dr.count || p.nothing) return true;
+    gpu::Vec<uint32_t> vu, pu;
+    if (!uniforms(st, *st.vs_ir, p.vs->sh, 0, vu) || !uniforms(st, *st.fs_ir, p.fs->sh, P::kStageFs, pu))
+        return decline(self, "constant buffer out of reach");
+    const uint32_t vn = p.vs->sh.instructions(), pn = p.fs->sh.instructions();
+    const uint32_t words = 512 + 4 * (vn + pn) + static_cast<uint32_t>(vu.size() + pu.size());
+    Cmds* c = cmds(words);
+    if (!c) return decline(self, "draw does not fit a command batch", words);
+    uint32_t base[P::kMaxAttribs] = {};
+    for (uint32_t i = 0; i < p.nstream; ++i) {
+        const Stream& s = p.streams[i];
+        base[i] = gpu_addr(s.off);
+        batch_uses(s.off, s.bytes);
+    }
+    if (dr.indexed) batch_uses(st.ib.mem.vram, st.ib.mem.size);
+    if (p.has_color) batch_uses(p.color.off, p.color.bytes);
+    if (p.has_zs) batch_uses(p.zs.off, p.zs.bytes);
+    // After resolves in this batch the PE starts on what the RS wrote
+    c->state(gl::kFlushCache, gl::kFlushColor | gl::kFlushDepth);
+    c->stall(sync::kRa, sync::kPe);
+    emit_shaders(*c, d, p, vu, pu);
+    emit_vertex(*c, d, st, dr, p, base);
+    emit_raster(*c, st, p);
+    emit_pe(*c, d, st, p);
+    if (dr.indexed) c->draw_indexed(p.prim, dr.first, dr.count, static_cast<uint32_t>(dr.base_vertex));
+    else c->draw(p.prim, dr.first, dr.count);
+    return !c->full();
+}
+
+P::Shader* shader_create(FbDev* self, const S::Module& ir) {
+    if (ir.stage != S::Stage::kVertex && ir.stage != S::Stage::kFragment) return decline(self, "shader stage"), nullptr;
+    ShaderObj* o = gpu::make<ShaderObj>();
+    if (!o) return nullptr;
+    o->stage = ir.stage;
+    // The variant GL draws use most: GL's clip range, B/G/R/A targets
+    CgOptions opt;
+    opt.clip_halfz = ir.stage == S::Stage::kVertex;
+    Variant* v = variant(*o, ir, opt);
+    if (!v || v->why) {
+        decline(self, v ? v->why : "out of memory");
+        for (Variant* x : o->variants) gpu::destroy(x);
+        gpu::destroy(o);
+        return nullptr;
+    }
+    return reinterpret_cast<P::Shader*>(o);
+}
+
+void shader_destroy(FbDev*, P::Shader* sh) {
+    ShaderObj* o = obj(sh);
+    if (!o) return;
+    for (Variant* v : o->variants) gpu::destroy(v);
+    gpu::destroy(o);
+}
+
+void caps(FbDev*, abi::PipeCaps& c) {
+    const Device& d = *g_pipe.dev;
+    c.level = c.hw_level = static_cast<uint32_t>(abi::PipeLevel::kSm3);
+    c.features = abi::kPipeFeatHw | abi::kPipeFeatVertexHw | abi::kPipeFeatFlowControl |
+                 (g_lim.ints() ? abi::kPipeFeatInteger : 0u) | (d.id.has(Feat::kNonPowerOfTwo) ? abi::kPipeFeatNpot : 0u);
+    c.max_tex_size = c.max_cube_size = d.id.has(Feat::kTexture8k) ? 8192 : 2048;
+    c.max_tex3d_size = 0, c.max_layers = 1;
+    // No samplers until the compiler and the draws handle textures (then 8 fragment and 4 vertex units before
+    // unified samplers, Mesa etnaviv_screen.c)
+    c.max_fs_units = 0, c.max_vs_units = 0, c.max_targets = 1;
+    c.max_attribs = d.id.has(Feat::kHalti0) ? 16 : 10, c.max_varyings = g_lim.varyings < kMaxVaryings ? g_lim.varyings : kMaxVaryings;
+    c.max_cbuf_vec4s = g_lim.uniforms;
+    c.max_vs_insts = c.max_fs_insts = d.id.instruction_count > 256 ? d.id.instruction_count / 2 : 256;
+    c.max_temps = g_lim.temps;
+    c.max_point_size = c.max_line_width = fbits(1.0f);
+    c.sample_counts = 1;
+    c.samples_bits = 0;
+}
+
+uint32_t fmt_caps(FbDev*, abi::PipeFmt f) {
+    uint32_t pe = 0, cpp = 0, c = 0;
+    bool swap = false;
+    VFmt v;
+    if (vertex_format(f, v) && (v.type != 9 || g_pipe.dev->id.has(Feat::kHalfFloat))) c |= abi::kFmtCapVertex;
+    if (color_format(f, pe, cpp, swap)) c |= abi::kFmtCapRender | abi::kFmtCapBlend;
+    if (f == abi::PipeFmt::kZ16Unorm || f == abi::PipeFmt::kZ24UnormS8Uint) c |= abi::kFmtCapRender;
+    return c;
+}
+
+} // namespace
+
+bool attach_draw(FbDev& fb, Device& d) {
+    g_lim = shader_limits(d.id);
+    if (!bo_alloc(d, kPage, g_dummy)) return false;
+    fb.pipe_caps = caps, fb.pipe_fmt_caps = fmt_caps;
+    fb.pipe_shader_create = shader_create, fb.pipe_shader_destroy = shader_destroy;
+    fb.pipe_draw = draw, fb.pipe_draw_supported = draw_supported;
+    return true;
+}
+
+} // namespace fb::viv

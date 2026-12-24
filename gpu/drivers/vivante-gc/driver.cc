@@ -7,6 +7,7 @@
 #include "common/pci_client.h"
 #include "common/ring_client.h"
 #include "drivers/fb_drv.h"
+#include "drivers/vivante-gc/draw.h"
 #include "drivers/vivante-gc/pipe.h"
 #include "drivers/vivante-gc/selftest.h"
 
@@ -51,6 +52,7 @@ void attach_vivante_gc(abi::IoRing& ring, FbDev& display) {
     if (!usr::find_dt_match(ring, kCompat, gpu)) return;
     if (!bring_up(ring, gpu, g_dev) || !selftest(g_dev, g_batch)) return void(g_dev.ready = false);
     if (!attach_pipe(display, g_dev)) return void(usr::KlogLine(ring).s("vivante-gc: no GPU address space for the display"));
+    if (!attach_draw(display, g_dev)) return void(usr::KlogLine(ring).s("vivante-gc: no memory for the draws"));
     display.hw_info = "vivante-gc";
     usr::KlogLine(ring).s("vivante-gc: ring, MMU and resolve engine work").s(g_dev.irq_claimed ? ", irq" : ", polled");
 }
