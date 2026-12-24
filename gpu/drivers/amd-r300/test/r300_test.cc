@@ -94,6 +94,15 @@ bool fragment(const P::State& st, uint32_t units, const emu::Color& primary, con
 
 bool g_hyperz = true; // `set hyperz`
 
+// Clears that may take the zmask since the card was opened: all of a Z24S8 buffer's depth and stencil (pipe_clear)
+uint32_t g_fast_clears;
+decltype(fb::FbDev::pipe_clear) g_pipe_clear;
+bool counted_clear(fb::FbDev* self, P::State& st, const P::Clear& c) {
+    constexpr uint32_t kAll = abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks;
+    g_fast_clears += st.zs.fmt == PipeFmt::kZ24UnormS8Uint && (c.mask & kAll) == kAll && !st.scissor_en;
+    return g_pipe_clear(self, st, c);
+}
+
 void open_card(CardKind k) {
     g_emu = emu::Card{};
     g_emu.chip = kCard[k].chip;
@@ -125,6 +134,7 @@ void open_card(CardKind k) {
     // the fixed-function hooks, which gpu-srv takes without the programmable ones
     d.base.pipe_shader_create = nullptr, d.base.pipe_shader_destroy = nullptr, d.base.pipe_draw = nullptr, d.base.pipe_draw_supported = nullptr;
     check(d.base.hw_set(&d.base, "hyperz", 6, g_hyperz), "%s: set hyperz", kCard[k].name);
+    g_pipe_clear = d.base.pipe_clear, d.base.pipe_clear = counted_clear, g_fast_clears = 0;
     forget_textures();
     g_rig.name = kCard[k].name, g_rig.dev = &d.base, g_rig.vram = &g_emu.vram;
     g_rig.caps = {};
@@ -1176,7 +1186,11 @@ int main(int argc, char** argv) {
         test_window_depth(k), test_upload(), test_levels();
         test_2d(rounds), test_render_to_texture(rounds), test_pictures(rounds);
         const bool hiz = kCard[k].chip != emu::Card::kRv350 && kCard[k].chip != emu::Card::kRs480;
-        check(g_emu.zmask_clears && g_emu.resolves && !hiz == !g_emu.hiz_clears, "%s: HyperZ in the pictures", kCard[k].name);
+        // scenes of Z16 only (Z24S8 in half of them) have no fast clear
+        const bool fast = g_fast_clears != 0;
+        check(!fast == !g_emu.zmask_clears && (!fast || g_emu.resolves) && (!fast || !hiz) == !g_emu.hiz_clears,
+              "%s: HyperZ in the pictures (%u fast clears; %llu zmask clears, %llu resolves, %llu HiZ clears)", kCard[k].name, g_fast_clears,
+              (unsigned long long)g_emu.zmask_clears, (unsigned long long)g_emu.resolves, (unsigned long long)g_emu.hiz_clears);
         test_max_lod(), test_alpha_tie(), test_hyperz(k), test_queries(k);
     }
     // the debug switch: depth without zmask and HiZ
