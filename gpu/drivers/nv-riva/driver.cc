@@ -12,8 +12,6 @@ namespace fb::riva {
 
 RivaDev g_riva;
 
-constexpr uint32_t kPushWords = kPushBytes / 4 - 1; // the last word stays free for the jump back
-
 void sleep_ms(RivaDev* d, uint32_t ms) {
     if (d->ring) usr::sleep_ms(*d->ring, ms);
 }
@@ -34,18 +32,19 @@ void vram_bytes(RivaDev* d, uint32_t at, uint8_t* data, uint32_t n, bool write) 
     }
 }
 
-static uint32_t get(RivaDev* d) { return rd(d, kUser + kUserGet) >> 2; }
-static void put(RivaDev* d, uint32_t words) {
+uint32_t ring_get(RivaDev* d) { return rd(d, kUser + kUserGet) >> 2; }
+void ring_put(RivaDev* d, uint32_t words) {
     __atomic_thread_fence(__ATOMIC_SEQ_CST); // the push words leave the write-combining buffers first
     wr(d, kUser + kUserPut, words << 2);
     d->put = words, ++d->kicks;
 }
-static void word(RivaDev* d, uint32_t v) {
+void ring_word(RivaDev* d, uint32_t v) {
     d->base.pixels[(d->push_off >> 2) + d->cur++] = abi::cpu_to_le32(v);
     ++d->words;
 }
+uint32_t ring_words(const RivaDev*) { return kPushBytes / 4 - 1; } // the last word stays free for the jump back
 
-bool engine_idle(RivaDev* d) { return get(d) == d->put && !rd(d, kGrStatus); }
+bool engine_idle(RivaDev* d) { return ring_get(d) == d->put && !rd(d, kGrStatus); }
 
 void lockup(RivaDev* d, const char* where) {
     ++d->lockups;
@@ -55,47 +54,8 @@ void lockup(RivaDev* d, const char* where) {
         usr::KlogLine(*d->ring).s("[riva] engine lockup ").s(where).s(": CACHE1 status ").x(rd(d, nv3::kCache1Status)).s(" PGRAPH status ")
             .x(rd(d, nv3::kGrStatus)).s(" intr ").x(rd(d, nv3::kGrIntr)).s(" ").x(rd(d, nv3::kGrIntr1)).s(" PFIFO intr ").x(rd(d, kFifoIntr));
     else
-        usr::KlogLine(*d->ring).s("[riva] engine lockup ").s(where).s(": GET ").x(get(d)).s(" PUT ").x(d->put).s(" PGRAPH status ")
+        usr::KlogLine(*d->ring).s("[riva] engine lockup ").s(where).s(": GET ").x(ring_get(d)).s(" PUT ").x(d->put).s(" PGRAPH status ")
             .x(rd(d, kGrStatus)).s(" intr ").x(rd(d, kGrIntr)).s(" PFIFO intr ").x(rd(d, kFifoIntr));
-}
-
-// Room for words more; wraps to the start with a jump as the X driver does (NVDmaWait)
-void push_wait(RivaDev* d, uint32_t words) {
-    ++words;
-    const uint64_t start = now_us(d);
-    for (uint32_t polls = 0; d->free < words && !d->dead; ++polls) {
-        uint32_t g = get(d);
-        if (g <= d->cur) {
-            d->free = kPushWords - d->cur;
-            if (d->free < words) {
-                word(d, kPushJump);
-                if (g <= kPushSkips) {
-                    if (d->put <= kPushSkips) put(d, kPushSkips + 1); // the engine would idle on the jump target
-                    if (!wait_for(d, [](RivaDev* x) { return get(x) > kPushSkips; }, "wrap")) return;
-                    g = get(d);
-                }
-                put(d, kPushSkips);
-                d->cur = kPushSkips, d->free = g - (kPushSkips + 1);
-            }
-        } else {
-            d->free = g - d->cur - 1;
-        }
-        if (d->free >= words || polls < kSpinPolls) continue;
-        if (!d->ring || now_us(d) - start > kLockupUs) return lockup(d, "push buffer");
-        sleep_ms(d, 1);
-    }
-}
-
-void push(RivaDev* d, uint32_t subc, uint32_t mthd, const uint32_t* data, uint32_t n) {
-    push_wait(d, n + 1);
-    if (d->dead) return;
-    word(d, push_hdr(subc, mthd, n));
-    for (uint32_t i = 0; i < n; ++i) word(d, data[i]);
-    d->free -= n + 1;
-}
-
-void push_kick(RivaDev* d) {
-    if (d->cur != d->put && !d->dead) put(d, d->cur);
 }
 
 void riva_flush(FbDev* self) { push_kick(dev_of(self)); }
@@ -124,18 +84,6 @@ namespace {
 
 void inst_w(RivaDev* d, uint32_t at, uint32_t v) { wr(d, kPramin + at, v); }
 constexpr uint32_t obj_at(uint32_t i) { return kObjBase + 16 * i; }
-
-// nvkm_ramht_hash with linear probing over the 512 entries
-void ramht_insert(RivaDev* d, uint32_t handle, uint32_t ctx) {
-    uint32_t h = 0;
-    for (uint32_t v = handle; v; v >>= kRamhtBits) h ^= v & ((1u << kRamhtBits) - 1);
-    for (uint32_t i = 0; i < 1u << kRamhtBits; ++i) {
-        const uint32_t at = kRamht + ((h + i) & ((1u << kRamhtBits) - 1)) * 8;
-        if (rd(d, kPramin + at + 4)) continue;
-        inst_w(d, at, handle), inst_w(d, at + 4, ctx);
-        return;
-    }
-}
 
 // Objects with the context words the X driver precomputes, so that no method needs a software handler
 void init_objects(RivaDev* d, uint32_t tnt1_bus) {
@@ -188,30 +136,13 @@ void init_pgraph(RivaDev* d) {
     wr(d, kGrClipMinX, 0), wr(d, kGrClipMinY, 0), wr(d, kGrClipMaxX, 0x7fff), wr(d, kGrClipMaxY, 0x7fff);
 }
 
-// Channel 0 in DMA mode, fetching from the push buffer object
-void init_pfifo(RivaDev* d) {
-    wr(d, kFifoCaches, 0), wr(d, kFifoMode, 1);
-    wr(d, kCache1Push0, 0), wr(d, kCache1Pull0, 0);
-    wr(d, kCache1Push1, kPush1Dma);
-    wr(d, kCache1DmaPut, 0), wr(d, kCache1DmaGet, 0);
-    wr(d, kCache1DmaInstance, obj_at(kObjPush) >> 4);
-    wr(d, kCache0Push0, 0), wr(d, kCache0Pull0, 0);
-    wr(d, kFifoRamht, kRamhtReg), wr(d, kFifoRamfc, kRamfcReg), wr(d, kFifoRamro, kRamroReg);
-    wr(d, kFifoSize, 0xffff), wr(d, kCache1Hash, 0xffff);
-    wr(d, kFifoIntrEn, 0), wr(d, kFifoIntr, ~0u);
-    wr(d, kCache0Pull1, 1), wr(d, kCache1DmaCtl, 0), wr(d, kCache1Engine, 0);
-    wr(d, kCache1DmaFetch, kFetch32);
-    wr(d, kCache1DmaPush, 1), wr(d, kCache1Push0, 1), wr(d, kCache1Pull0, 1), wr(d, kCache1Pull0 + 4, 1);
-    wr(d, kFifoCaches, 1);
-}
-
 } // namespace
 
 // Objects bound to their subchannels and the 2D state that stays: plane mask pattern, raster operation
 void init_channel(RivaDev* d) {
     for (uint32_t i = 0; i < kPushSkips; ++i) d->base.pixels[(d->push_off >> 2) + i] = 0;
-    d->put = d->cur = kPushSkips, d->free = kPushWords - d->cur;
-    d->clip = ~0u, d->surf2d_valid = false, d->pat_fmt = d->gdi_fmt = d->pat_color1 = 0;
+    d->put = d->cur = kPushSkips, d->free = ring_words(d) - d->cur;
+    d->s2d = nv04::State2d{};
     static constexpr uint32_t kBind[] = {kObjSurf2d, kObjRop, kObjPattern, kObjClip, kObjSurf3d, kObjBlit, kObjGdi, kObjTri};
     for (uint32_t s = 0; s < 8; ++s) {
         const bool dx6 = kBind[s] == kObjSurf3d || kBind[s] == kObjTri;
@@ -241,7 +172,7 @@ void init_card(RivaDev* d, uint32_t tnt1_bus) {
         for (uint32_t i = 0; i < 8; ++i) wr(d, kPfbTile + 16 * i, 0), wr(d, kPfbTile + 4 + 16 * i, d->vram - 1);
     init_objects(d, tnt1_bus);
     init_pgraph(d);
-    init_pfifo(d);
+    init_pfifo(d, obj_at(kObjPush) >> 4, kPush1Dma, kFetch32);
     init_channel(d);
 
     d->base.vram_bytes = vram_usable(d);

@@ -9,7 +9,6 @@
 #undef main
 #include "drivers/nv-riva/driver.cc"
 #include "drivers/nv-riva/riva_display.cc"
-#include "drivers/nv-riva/riva_2d.cc"
 #include "drivers/nv-riva/riva_3d.cc"
 #include "drivers/nv-riva/riva_kelvin.cc"
 #include "drivers/nv-riva/riva_tile.cc"

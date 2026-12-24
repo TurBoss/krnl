@@ -8,6 +8,7 @@
 #include "drivers/common/edid.h"
 #include "drivers/common/vga_crtc.h"
 #include "drivers/common/vga_io.h"
+#include "drivers/nv-common/nv04_vga.h"
 
 namespace fb::riva {
 
@@ -15,16 +16,8 @@ namespace {
 
 modes::EdidInfo g_edid;
 
-// The VGA registers sit in three windows of BAR0: sequencer, graphics and miscellaneous in PRMVIO, CRTC and attributes
-// in PRMCIO, the DAC in PRMDIO
-uintptr_t vga_addr(uintptr_t off) {
-    const uintptr_t port = 0x3c0 + off;
-    if (off == vga::kAttr || off == vga::kAttrR || off == vga::kCrIdx || off == vga::kCrIdx + 1 || off == vga::kInStat) return kPrmcio + port;
-    if (off >= vga::kPelMask && off <= vga::kDacData) return kPrmdio + port;
-    return kPrmvio + port;
-}
-uint8_t vga_in(void* ctx, uintptr_t off) { return r8(static_cast<RivaDev*>(ctx)->regs, vga_addr(off)); }
-void vga_out(void* ctx, uintptr_t off, uint8_t v) { w8(static_cast<RivaDev*>(ctx)->regs, vga_addr(off), v); }
+uint8_t vga_in(void* ctx, uintptr_t off) { return r8(static_cast<RivaDev*>(ctx)->regs, nv04::vga_window(off)); }
+void vga_out(void* ctx, uintptr_t off, uint8_t v) { w8(static_cast<RivaDev*>(ctx)->regs, nv04::vga_window(off), v); }
 
 } // namespace
 
@@ -34,33 +27,16 @@ vga::Io vga_of(RivaDev* d) {
     return io;
 }
 
-namespace {
-
-// DDC on CR3E (read: SCL bit 2, SDA bit 3) and CR3F (write: SCL bit 5, SDA bit 4, bit 0 enables the outputs)
-void ddc_set(void* ctx, bool sda, bool scl) {
-    const vga::Io io = vga_of(static_cast<RivaDev*>(ctx));
-    io.cr(0x3f, static_cast<uint8_t>((io.cr(0x3f) & 0xc0u) | (scl ? 0x20u : 0u) | (sda ? 0x10u : 0u) | 1u));
-}
-bool ddc_sda(void* ctx) { return vga_of(static_cast<RivaDev*>(ctx)).cr(0x3e) & 0x08u; }
-bool ddc_scl(void* ctx) { return vga_of(static_cast<RivaDev*>(ctx)).cr(0x3e) & 0x04u; }
-constexpr i2c::BitBangOps kDdcOps = {ddc_set, ddc_sda, ddc_scl};
-
-} // namespace
-
 const modes::EdidInfo& riva_edid() { return g_edid; }
 
-// The extended registers: NV03 locks them with SR06, the others with CR1F
-void unlock(const RivaDev* d, const vga::Io& io, bool on) {
-    if (d->chipset == 0x03) io.sr(0x06, on ? 0x57 : 0x99);
-    else io.cr(0x1f, on ? 0x57 : 0x99);
-    if (on) io.unlock_crtc();
-}
+void unlock(const RivaDev* d, const vga::Io& io, bool on) { nv04::unlock(io, d->chipset == 0x03, on); }
 
 void read_edid(RivaDev* d) {
     const vga::Io io = vga_of(d);
     unlock(d, io, true);
+    nv04::DdcPort port{io};
     i2c::BitBang ddc;
-    edid_ddc_init(ddc, &kDdcOps, d, "riva DDC");
+    edid_ddc_init(ddc, &nv04::kDdcOps, &port, "riva DDC");
     if (!edid_read_all(ddc.ad, d->edid) || !modes::edid_parse(d->edid.data(), d->edid.size(), g_edid) || !g_edid.valid) return;
     d->base.edid_data = d->edid.data(), d->base.edid_len = d->edid.size();
 }
@@ -132,15 +108,6 @@ Arb arb_nv10(int64_t pclk, int64_t mclk, int64_t nvclk, int64_t bpp, uint32_t cf
 
 } // namespace
 
-void load_palette(const vga::Io& io, uint32_t depth) {
-    io.wr(vga::kPelMask, 0xff);
-    io.wr(vga::kDacWIdx, 0);
-    for (uint32_t i = 0; i < 256; ++i) {
-        const uint32_t c = depth == 8 ? rgb332_palette(i) : i * 0x010101u;
-        io.wr(vga::kDacData, static_cast<uint8_t>(c >> 16)), io.wr(vga::kDacData, static_cast<uint8_t>(c >> 8)), io.wr(vga::kDacData, static_cast<uint8_t>(c));
-    }
-}
-
 // Closest VPLL as CalcVClock searches it, with N rounded both ways: VCO 128 to 350 MHz, M by crystal, P 0 to 4; returns
 // the clock it gives
 uint32_t vpll_calc(uint32_t khz, uint32_t crystal, uint32_t& pll) {
@@ -179,33 +146,17 @@ bool riva_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t dep
     const bool wide = rd(d, kPextdevBoot0) & 0x10u;
     Arb arb;
     if (mclk && nvclk) arb = d->chipset < 0x10 ? arb_nv4(vclk, mclk, nvclk, bpp, cfg1) : arb_nv10(vclk, mclk, nvclk, bpp, cfg1, wide, rd(d, kPfbCfg0) & 1u);
-    auto b = [](uint32_t v, uint32_t bit, uint32_t to) { return static_cast<uint8_t>((v >> bit & 1u) << to); };
-    const uint8_t screen = b(c.hblank_end, 6, 4) | b(c.vblank_start, 10, 3) | b(c.vsync_start, 10, 2) | b(c.vdisplay, 10, 1) | b(c.vtotal, 10, 0);
-    const uint8_t horiz = b(c.htotal, 8, 0) | b(c.hdisplay, 8, 1) | b(c.hblank_start, 8, 2) | b(c.hsync_start, 8, 3);
-    const uint8_t extra = b(c.vtotal, 11, 0) | b(c.vdisplay, 11, 2) | b(c.vsync_start, 11, 4) | b(c.vblank_start, 11, 6);
+    const nv04::CrtcExt ext = nv04::crtc_ext(c);
 
     const vga::Io io = vga_of(d);
     unlock(d, io, true);
-    io.seq_reset(true);
-    io.misc(c.misc);
-    static constexpr uint8_t kSeq[5] = {0x00, 0x01, 0x0f, 0x00, 0x0e};
-    for (uint8_t i = 1; i < 5; ++i) io.sr(i, kSeq[i]);
-    io.seq_reset(false);
-    static constexpr uint8_t kGr[9] = {0, 0, 0, 0, 0, 0x40, 0x05, 0x0f, 0xff};
-    for (uint8_t i = 0; i < 9; ++i) io.gr(i, kGr[i]);
-    for (uint8_t i = 0; i < 16; ++i) io.attr(i, i);
-    io.attr(0x10, 0x01), io.attr(0x11, 0x00), io.attr(0x12, 0x0f), io.attr(0x13, 0x00), io.attr(0x14, 0x00);
-    io.attr_enable();
-    io.unlock_crtc();
-    for (uint8_t i = 0; i < 25; ++i)
-        if (i != 0x11) io.cr(i, c.r[i]);
-    io.cr(0x11, c.r[0x11]);
-    if (d->chipset >= 0x10) io.cr(0x41, extra);
-    io.cr(0x19, static_cast<uint8_t>((pitch / 8 & 0x700u) >> 3));
+    nv04::load_std(io, c);
+    if (d->chipset >= 0x10) io.cr(0x41, ext.extra);
+    io.cr(0x19, ext.repaint0);
     io.cr(0x1a, width < 1280 ? 0x04 : 0x00);
-    io.cr(0x25, screen);
+    io.cr(0x25, ext.screen);
     io.cr(0x28, static_cast<uint8_t>(cpp == 1 ? 1 : cpp == 2 ? 2 : 3));
-    io.cr(0x2d, horiz);
+    io.cr(0x2d, ext.horiz);
     io.cr(0x1c, static_cast<uint8_t>(io.cr(0x1c) & ~0x20u));
     if (arb.valid) io.cr(0x1b, static_cast<uint8_t>(arb.burst)), io.cr(0x20, static_cast<uint8_t>(arb.lwm));
     // the hardware cursor stays off; NV1x points it at its own area
@@ -227,7 +178,7 @@ bool riva_hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t dep
     wr(d, kPramdacGeneral, (depth == 16 ? 0x00101100u : 0x00100100u) | (depth != 8 ? 0x30u : 0u));
     wr(d, kPcrtcIntrEn, 0), wr(d, kPcrtcIntr, 1);
     wr(d, kPcrtcStart, 0);
-    load_palette(io, depth);
+    nv04::load_palette(io, depth);
     io.screen_off(false);
 
     d->scan_off = 0;

@@ -43,11 +43,7 @@ struct RivaDev {
     uint32_t put = 0, cur = 0, free = 0;
     bool dead = false;     // the engine locked up and did not recover
     uint32_t scan_off = 0;
-    uint32_t clip = ~0u;   // clip rectangle last sent: x | y << 16, w | h << 16 in clip_size
-    uint32_t clip_size = 0;
-    uint32_t surf2d[4] = {}; // format, pitch, source, destination as last sent
-    uint32_t pat_fmt = 0, gdi_fmt = 0, pat_color1 = 0;
-    bool surf2d_valid = false;
+    nv04::State2d s2d;     // what the 2D objects were last sent
     gpu::Vec<uint8_t> edid;
     gpu::Vec<TiledRange> tiled; // buffers used since they were allocated
     uint32_t tile_used = 0;     // regions, a bit each
@@ -67,26 +63,11 @@ void sleep_ms(RivaDev* d, uint32_t ms);
 uint64_t now_us(RivaDev* d);
 void lockup(RivaDev* d, const char* where);
 
-constexpr uint64_t kLockupUs = 2000000;
-constexpr uint32_t kSpinPolls = 2000;
-
-// Waits until cond(d) holds; false after a lockup
-template <typename F> bool wait_for(RivaDev* d, F cond, const char* where) {
-    const uint64_t start = now_us(d);
-    for (uint32_t polls = 0; !cond(d); ++polls) {
-        if (d->dead) return false;
-        if (polls < kSpinPolls) continue;
-        if (!d->ring || now_us(d) - start > kLockupUs) return lockup(d, where), false;
-        sleep_ms(d, 1);
-    }
-    return true;
-}
-
-// Push buffer (driver.cc)
-void push_wait(RivaDev* d, uint32_t words);
-void push(RivaDev* d, uint32_t subc, uint32_t mthd, const uint32_t* data, uint32_t n);
-inline void push1(RivaDev* d, uint32_t subc, uint32_t mthd, uint32_t v) { push(d, subc, mthd, &v, 1); }
-void push_kick(RivaDev* d);
+// Channel 0 of the push buffer for nv04_chan.h (driver.cc)
+uint32_t ring_get(RivaDev* d);
+void ring_put(RivaDev* d, uint32_t words);
+void ring_word(RivaDev* d, uint32_t v);
+uint32_t ring_words(const RivaDev* d);
 void init_channel(RivaDev* d);
 void init_card(RivaDev* d, uint32_t tnt1_bus);
 bool engine_idle(RivaDev* d);
@@ -104,17 +85,10 @@ bool riva_display_init(RivaDev* d);
 vga::Io vga_of(RivaDev* d);
 void unlock(const RivaDev* d, const vga::Io& io, bool on);
 void read_edid(RivaDev* d);
-void load_palette(const vga::Io& io, uint32_t depth);
 const modes::EdidInfo& riva_edid();
 
-// 2D (riva_2d.cc); pitch in bytes
-struct Target2d {
-    uint32_t off, pitch, cpp;
-};
-void set_clip(RivaDev* d, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
-bool fill_2d(RivaDev* d, const Target2d& t, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t value, uint32_t mask);
-bool copy_2d(RivaDev* d, const Target2d& dst, uint32_t dx, uint32_t dy, const Target2d& src, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h);
-void init_2d(FbDev& b);
+// 2D: nv04_chan.h on the objects of init_objects
+inline void init_2d(FbDev& b) { nv04::Hooks2d<RivaDev>::attach(b); }
 
 // Tile regions (riva_tile.cc): row bytes of colour and depth buffers, their size, and the region on first use
 uint32_t tile_pitch(const RivaDev* d, uint32_t row_bytes);

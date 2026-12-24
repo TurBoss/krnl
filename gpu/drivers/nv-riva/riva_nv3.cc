@@ -9,6 +9,7 @@
 #include "drivers/common/edid.h"
 #include "drivers/common/vga_crtc.h"
 #include "drivers/common/vga_io.h"
+#include "drivers/nv-common/nv04_vga.h"
 
 namespace fb::riva::nv3 {
 
@@ -486,7 +487,7 @@ bool nv3_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) 
     wr(d, kPramdacVpll, pll);
     wr(d, kPramdacGeneral, 0x00100100);
     wr(d, kGrIntr, kGrVblank);
-    load_palette(io, depth);
+    nv04::load_palette(io, depth);
     io.screen_off(false);
 
     d->scan_off = 0;
