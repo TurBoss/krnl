@@ -1195,6 +1195,9 @@ private:
             for (uint32_t o = 0; o < m_.outputs.size(); ++o)
                 if (m_.outputs[o].sem == Sem::kDepth) add_export(isa::Export::kPixel, 61, out_base_ + o, kX);
             if (exports_.empty()) add_export(isa::Export::kPixel, 0, 0, kMasked);
+            if (o_.alpha_one)
+                for (Export& x : exports_)
+                    if (x.base < 8 && x.sel[3] == 3) x.sel[3] = 5; // SEL_1
         }
         for (uint32_t i = 0; i < exports_.size(); ++i) {
             bool last = true;

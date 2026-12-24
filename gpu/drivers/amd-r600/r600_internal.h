@@ -73,6 +73,10 @@ struct Image {
     uint32_t depth = 1;
     uint8_t base_level = 0, last_level = 0;
     uint64_t mip_off = 0;
+    // multisampled colour: CMASK and FMASK offsets, CB_COLOR*_MASK
+    uint32_t samples = 1, mask_word = 0, cmask_bytes = 0;
+    uint64_t fmask = 0, cmask = 0;
+    uint64_t bytes() const { return uint64_t{pitch} * rows * bpe * samples; }
 };
 
 // Program-relevant fixed-function state; compared bytewise, so made with its padding zero
@@ -148,6 +152,8 @@ struct R600Dev {
     gpu::Vec<QSlot> qorphans;   // free once their fence passed
     gpu::Vec<SoPos> so_pos;
     uint32_t so_serial = 0;
+    gpu::Vec<uint64_t> ms_ready;      // CMASK offsets of multisampled colour, initialized
+    uint64_t dummy_mask = 0, dummy_mask_bytes = 0; // CMASK and FMASK of R6xx resolve destinations
 
     // Shaders of the engine in the shader area, after them those of fixed-function state
     uint32_t shader_at = 0, engine_end = 0;
@@ -228,9 +234,12 @@ struct RectShader {
     uint32_t rop3 = 0xcc;
     const Image* zs = nullptr;     // DEPTH_COPY and STENCIL_COPY of this DB surface instead of the PS colour
     uint32_t zs_format = 0;
+    const Image* resolve = nullptr; // SPECIAL_RESOLVE_BOX of this multisampled image into dst
 };
 bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32_t* rects, uint32_t n);
+void emit_cb_info(Commands& c, const Image& img, uint32_t slot, uint32_t info);
 uint32_t comp_bits(uint32_t format);
+inline bool integer_number(uint32_t n) { return n == reg::kNumUint || n == reg::kNumSint; }
 bool blend_float32(const Image& img);
 
 // fixed.cc
@@ -283,6 +292,14 @@ void slot_orphan(R600Dev* d, uint64_t off, uint32_t seq);
 // starts over and the slot replaces those of ranges it overlaps
 bool so_position(R600Dev* d, uint64_t start, uint64_t end, bool append, uint64_t& slot);
 void emit_so_flush(Commands& c);
+
+// msaa.cc: sample locations and counts, CMASK and FMASK of multisampled colour, resolves
+// PA_SC_AA_*: samples of the targets, MSAA_ENABLE, the sample mask, alpha to coverage
+void emit_msaa(Commands& c, uint32_t samples, bool enable, uint32_t mask, bool a2c);
+// The CMASK of a multisampled image in its initial state before the first draw (CPU, before hdp_flush)
+bool ms_prepare(R600Dev* d, const Image& img);
+void ms_forget(R600Dev* d, uint64_t off, uint64_t bytes);
+bool prog_blit_region(FbDev* self, const gpu::pipe::Surface& ds, const gpu::pipe::Surface& ss, const gpu::pipe::Blit& b);
 
 // prog.cc: the programmable pipe (pipe_shader_create, pipe_draw) over the hooks of pipe.cc
 void wait_3d_idle(Commands& c);

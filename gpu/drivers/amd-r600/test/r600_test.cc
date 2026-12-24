@@ -13,6 +13,7 @@
 #include "drivers/amd-r600/pipe.cc"
 #include "drivers/amd-r600/prog.cc"
 #include "drivers/amd-r600/query.cc"
+#include "drivers/amd-r600/msaa.cc"
 #include "drivers/amd-r600/r600_2d.cc"
 #include "drivers/amd-r600/r600_display.cc"
 namespace fb { using namespace r600; }

@@ -14,6 +14,7 @@
 #include "drivers/amd-r600/pipe.cc"
 #include "drivers/amd-r600/prog.cc"
 #include "drivers/amd-r600/query.cc"
+#include "drivers/amd-r600/msaa.cc"
 #include "drivers/amd-r600/r600_2d.cc"
 #include "drivers/amd-r600/r600_display.cc"
 namespace fb { using namespace r600; }
@@ -241,6 +242,28 @@ Zs depth_target(PipeFmt fmt, uint32_t w, uint32_t h) {
     return z;
 }
 
+// A multisampled 2D target: in the driver's layout on the card, sample planes in the reference
+struct MsSurf {
+    P::Surface card, ref;
+};
+MsSurf ms_target(PipeFmt fmt, uint32_t w, uint32_t h, uint32_t samples) {
+    MsSurf m;
+    P::Texture t;
+    t.fmt = fmt, t.width = w, t.height = h, t.samples = samples, t.driver_layout = true;
+    const uint64_t bytes = dev()->pipe_tex_size(dev(), t);
+    check(bytes != 0, "pipe_tex_size of format %u, %u samples", static_cast<uint32_t>(fmt), samples);
+    const uint64_t align = dev()->pipe_tex_align ? dev()->pipe_tex_align(dev(), t) : 4096;
+    P::Surface& c = m.card;
+    c.fmt = fmt, c.width = c.tex_width = w, c.height = c.tex_height = h, c.samples = samples;
+    c.mem = {alloc(bytes ? bytes : 4096, align ? align : 4096), bytes};
+    const uint32_t bpe = P::fmt_info(fmt).bytes;
+    P::Surface& r = m.ref;
+    r.fmt = fmt, r.width = w, r.height = h, r.samples = samples, r.pitch = w * bpe;
+    r.sample_stride = uint64_t{r.pitch} * h;
+    r.mem = {alloc(r.sample_stride * samples), r.sample_stride * samples};
+    return m;
+}
+
 // ---------------------------------------------------------------- programs
 
 struct Prog {
@@ -332,6 +355,7 @@ struct Scene {
     P::State st;
     Prog* prog = nullptr;
     const Zs* zs = nullptr;
+    P::Surface ref_color[8]; // the software's colour where it differs from the card's: multisampled targets
     struct Bind {
         uint32_t stage, unit;
         const Tex* tex;
@@ -408,6 +432,8 @@ struct Scene {
             memcpy(b.tex[t.stage][t.unit].tex.swizzle, t.swizzle, 4);
         }
         if (zs) a.zs = zs->card, b.zs = zs->ref;
+        for (uint32_t i = 0; i < 8; ++i)
+            if (ref_color[i].valid()) b.color[i] = ref_color[i];
     }
     void clear(uint32_t mask, std::initializer_list<float> c = {0, 0, 0, 0}, float depth = 1.0f, uint8_t stencil = 0,
                const uint32_t* bits = nullptr) {
@@ -1688,6 +1714,123 @@ void case_images() {
     g_where = base;
 }
 
+// The texels of a single-level 2D card texture against the reference with the tolerance of compare()
+void near_texels(const Tex& t, const char* what, uint32_t allowed) {
+    finish();
+    const P::FmtInfo& fi = P::fmt_info(t.card.fmt);
+    const uint32_t w = t.card.width, h = t.card.height, pitch = P::linear_pitch(t.ref, 0);
+    std::vector<uint8_t> rows(size_t{w} * h * fi.bytes);
+    check(dev()->pipe_tex_read(dev(), t.card, 0, 0, 0, 0, w, h, rows.data()), "%s: pipe_tex_read", what);
+    uint32_t bad = 0;
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint8_t *c = &rows[(size_t{y} * w + x) * fi.bytes], *r = &g_ref[t.ref.mem.vram + uint64_t{y} * pitch + uint64_t{x} * fi.bytes];
+            for (uint32_t k = 0; k < fi.comps; ++k) {
+                double tol;
+                const double a = component(t.card.fmt, c, k, tol), b = component(t.card.fmt, r, k, tol);
+                const double lim = fi.kind == P::kFloat ? tol * std::max(1.0, std::fabs(b)) : tol + 1e-9;
+                if (!(std::fabs(a - b) <= lim)) {
+                    if (bad++ == allowed) printf("  %s (%u,%u) component %u: card %g, software %g\n", what, x, y, k, a, b);
+                    break;
+                }
+            }
+            ++g_pixels;
+        }
+    check(bad <= allowed, "%s: %u texels differ (%u allowed)", what, bad, allowed);
+}
+
+// Multisampled colour and depth: coverage and depth at the sample locations, sample masks, alpha to coverage and
+// to one, clears, resolves into linear and tiled targets, occlusion counts of samples. Flat colours: the software
+// shades each sample at its location, the card once per pixel
+void case_msaa() {
+    const std::string base = g_where;
+    const char* fs_flat = "#version 130\nflat in vec4 v; out vec4 c;\nvoid main() { c = v; }\n";
+    const char* vs_flat = "#version 130\nin vec4 pos; in vec4 col; flat out vec4 v;\nvoid main() { v = col; gl_Position = pos; }\n";
+    for (const uint32_t ns : {2u, 4u, 8u})
+        for (uint32_t variant = 0; variant < 6; ++variant) {
+            char name[64];
+            snprintf(name, sizeof(name), ", msaa %ux variant %u", ns, variant);
+            g_where = base + name;
+            Prog pr;
+            if (!program(pr, vs_flat, fs_flat)) return;
+            Scene sc(variant == 3 ? 150 : 64, variant == 3 ? 37 : 48); // 3: padded beyond its macro tiles
+            sc.prog = &pr;
+            const PipeFmt fmt = variant == 4 ? PipeFmt::kR16G16B16A16Float : PipeFmt::kR8G8B8A8Unorm;
+            const MsSurf ms = ms_target(fmt, sc.w, sc.h, ns);
+            sc.st.color[0] = ms.card, sc.ref_color[0] = ms.ref, sc.st.ncolor = 1;
+            sc.st.rs.flags |= variant == 5 ? 0u : abi::kPipeRsMultisample; // 5: every sample follows the pixel centre
+            Zs z;
+            if (variant == 1 || variant == 3 || variant == 5) {
+                const MsSurf d = ms_target(PipeFmt::kZ24UnormS8Uint, sc.w, sc.h, ns);
+                z.card = d.card, z.ref = d.ref;
+                sc.zs = &z;
+                sc.st.ds.depth_test = sc.st.ds.depth_write = true, sc.st.ds.depth_func = abi::PipeCompare::kLess;
+            }
+            std::vector<float> pos;
+            std::vector<uint32_t> col;
+            for (uint32_t k = 0; k < 3 * 24; ++k) {
+                pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), frand(-0.9f, 0.9f), 1.0f});
+                col.push_back(rnd() | (variant == 2 || variant == 4 ? 0u : 0xff000000u));
+            }
+            sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 4);
+            sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+            sc.clear(abi::kPipeClearColor | (sc.zs ? abi::kPipeClearDepth | abi::kPipeClearStencil : 0u), {0.1f, 0.2f, 0.7f, 1}, 1.0f, 0);
+            if (variant == 2) sc.st.ms.alpha_to_coverage = true;
+            if (variant == 3) sc.st.scissor_en = true, sc.st.scissor = {3, 5, 41, 33}, sc.st.ms.mask = 0x5a;
+            if (variant == 4) {
+                sc.st.blend[0].enable = true;
+                // a replace with the alpha of 1 from alpha_to_one, a mix without it; no additive layers that pile up rounding
+                sc.st.blend[0].src_rgb = abi::PipeBlendFactor::kSrcAlpha, sc.st.blend[0].dst_rgb = abi::PipeBlendFactor::kOneMinusSrcAlpha;
+                sc.st.blend[0].src_a = abi::PipeBlendFactor::kOne, sc.st.blend[0].dst_a = abi::PipeBlendFactor::kZero;
+                sc.st.ms.alpha_to_one = true;
+            }
+            P::Query* q = nullptr;
+            uint64_t want = 0;
+            if (variant == 1) {
+                q = dev()->pipe_query_create(dev(), abi::PipeQueryType::kSamplesPassed, 0);
+                if (!check(q, "occlusion query declined") || !check(dev()->pipe_query_begin(dev(), q), "query begin")) return;
+                sc.st.count_samples = true;
+            }
+            sc.draw(PipePrim::kTriangles, 3 * 12, 0, 1, false, 0, 0, nullptr, q ? &want : nullptr);
+            sc.draw(PipePrim::kTriangleStrip, 3 * 12, 3 * 12, 1, false, 0, 0, nullptr, q ? &want : nullptr);
+            if (q) {
+                sc.st.count_samples = false;
+                check(dev()->pipe_query_end(dev(), q), "query end");
+                uint64_t got = ~0ull;
+                check(dev()->pipe_query_result(dev(), q, true, got) == fb::QueryState::kReady, "query result");
+                check(got == want && want > 0, "samples passed %lu, software %lu", static_cast<unsigned long>(got),
+                      static_cast<unsigned long>(want));
+                dev()->pipe_query_destroy(dev(), q);
+            }
+            // resolves: in place into a linear target, at an offset, into a tiled texture
+            const uint32_t bpe = P::fmt_info(fmt).bytes;
+            Scene out(sc.w, sc.h);
+            out.color(0, fmt);
+            P::Blit b;
+            b.dst[2] = b.src[2] = static_cast<int32_t>(sc.w), b.dst[3] = b.src[3] = static_cast<int32_t>(sc.h);
+            b.clip = {0, 0, sc.w, sc.h};
+            for (uint32_t pass = 0; pass < 2; ++pass) {
+                if (pass) b.dst[0] = 5, b.dst[1] = 3, b.dst[2] = 37, b.dst[3] = 29, b.src[0] = 9, b.src[1] = 1, b.src[2] = 41, b.src[3] = 27;
+                dev()->pipe_reason = nullptr;
+                check(dev()->pipe_blit_region && dev()->pipe_blit_region(dev(), out.st.color[0], ms.card, b), "resolve declined: %s",
+                      dev()->pipe_reason ? dev()->pipe_reason : "-");
+                check(gpu::sw::sw_pipe_blit_region(g_ref.data(), g_ref.size(), out.st.color[0], ms.ref, b), "software resolve");
+            }
+            compare(out, "msaa resolve");
+            Tex t = texture(fmt, abi::PipeTexTarget::k2D, sc.w, sc.h, 1, 1, [&](uint32_t, uint32_t, uint32_t, uint32_t, uint8_t* o) {
+                memset(o, 0, bpe);
+            });
+            const LevelSurf l = level_surf(t, 0, 0, fmt);
+            b.dst[0] = b.src[0] = 0, b.dst[1] = b.src[1] = 0;
+            b.dst[2] = b.src[2] = static_cast<int32_t>(sc.w), b.dst[3] = b.src[3] = static_cast<int32_t>(sc.h);
+            b.clip = {2, 1, sc.w - 4, sc.h - 3};
+            check(dev()->pipe_blit_region(dev(), l.card, ms.card, b), "tiled resolve declined: %s", dev()->pipe_reason ? dev()->pipe_reason : "-");
+            check(gpu::sw::sw_pipe_blit_region(g_ref.data(), g_ref.size(), l.ref, ms.ref, b), "software resolve");
+            near_texels(t, "msaa tiled resolve", 0);
+        }
+    g_where = base;
+}
+
 // Integer and wide float targets: their clears and integer fragment outputs
 void case_targets() {
     g_where += ", integer targets";
@@ -1787,6 +1930,7 @@ int main(int argc, char** argv) {
             run(case_flow);
             run(case_raster);
             run(case_targets);
+            run(case_msaa);
             g_where = card;
             finish();
             const auto& c = g_emu.count;

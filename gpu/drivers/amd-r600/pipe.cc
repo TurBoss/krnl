@@ -126,8 +126,9 @@ bool tex_surf(const R600Dev* d, const P::Texture& t, Surf& s) {
     const bool depth = depth_fmt(t.fmt, db, bpe);
     if (!depth && !fmt_desc(t.fmt, f)) return false;
     s.bpe = depth ? bpe : f.bpe, s.block = depth ? 1 : f.block;
-    s.levels = t.levels, s.layers = t.depth;
-    return surf_layout(s, t.width, t.height, k2dTiledThin1, d->tiling, t.target == abi::PipeTexTarget::k3D);
+    s.levels = t.levels, s.layers = t.depth, s.samples = t.samples ? t.samples : 1;
+    return surf_layout(s, t.width, t.height, k2dTiledThin1, d->tiling, t.target == abi::PipeTexTarget::k3D) &&
+           (depth || ms_meta(s, s.level[0].pitch, s.level[0].height, d->tiling));
 }
 
 // Level (and layer) of a texture as an image in elements, in its format or raw
@@ -137,7 +138,12 @@ bool tex_image(const R600Dev* d, const P::Texture& t, uint32_t level, uint32_t l
     if (!tex_surf(d, t, s) || level >= s.levels || layer >= s.layers) return false;
     const SurfLevel& l = s.level[level];
     img.off = t.mem.vram + l.offset + uint64_t{layer} * l.slice_bytes;
-    img.pitch = l.pitch, img.rows = l.height, img.mode = l.mode, img.bpe = s.bpe;
+    img.pitch = l.pitch, img.rows = l.height, img.mode = l.mode, img.bpe = s.bpe, img.samples = s.samples;
+    if (s.cmask_bytes) {
+        img.fmask = t.mem.vram + s.fmask_off, img.cmask = t.mem.vram + s.cmask_off, img.cmask_bytes = s.cmask_bytes;
+        img.mask_word = s.cmask_block_max | s.fmask_tile_max << 12;
+        if (s.bytes > t.mem.size) return false;
+    }
     img.width = ((t.width >> level ? t.width >> level : 1) + s.block - 1) / s.block;
     img.height = ((t.height >> level ? t.height >> level : 1) + s.block - 1) / s.block;
     uint32_t db, bpe;
@@ -158,7 +164,7 @@ bool tex_image(const R600Dev* d, const P::Texture& t, uint32_t level, uint32_t l
 bool zs_texture(const P::Surface& s, P::Texture& t) {
     t.fmt = s.fmt, t.target = abi::PipeTexTarget::k2D, t.mem = s.mem, t.levels = s.driver_zs ? 1 : s.levels;
     t.width = s.driver_zs ? s.width : s.tex_width, t.height = s.driver_zs ? s.height : s.tex_height;
-    t.depth = s.driver_zs ? 1 : s.depth, t.driver_zs = s.driver_zs, t.driver_layout = !s.driver_zs;
+    t.depth = s.driver_zs ? 1 : s.depth, t.driver_zs = s.driver_zs, t.driver_layout = !s.driver_zs, t.samples = s.samples;
     return true;
 }
 
@@ -176,7 +182,7 @@ bool target_image(const R600Dev* d, const P::Surface& s, Image& img) {
     } else {
         P::Texture t;
         t.fmt = s.fmt, t.target = s.target, t.width = s.tex_width, t.height = s.tex_height, t.depth = s.depth;
-        t.levels = s.levels, t.mem = s.mem, t.driver_layout = true;
+        t.levels = s.levels, t.mem = s.mem, t.driver_layout = true, t.samples = s.samples;
         if (!tex_image(d, t, s.level, s.layer, false, img)) return false;
     }
     img.format = f.format, img.number = f.number, img.swap = f.swap;
@@ -285,6 +291,7 @@ bool prepare_targets(R600Dev* d, const P::State& st, Draw& dr) {
     const P::Surface none{}, &color = st.ncolor ? st.color[0] : none;
     if (!color.valid() && !st.zs.valid()) return pipe_decline(d->base, "draw: no target");
     uint32_t w = kMaxDim, h = kMaxDim;
+    if (color.samples > 1 || st.zs.samples > 1) return pipe_decline(d->base, "draw: multisampled targets");
     if (color.valid()) {
         if (!target_image(d, color, dr.color)) return pipe_decline(d->base, "draw: colour buffer", color.width);
         dr.has_color = true, w = dr.color.width, h = dr.color.height;
@@ -303,7 +310,7 @@ void emit_depth(Commands& c, const Draw& dr) {
         return;
     }
     const Image& z = dr.z.img;
-    zs_written(&c.d, z.off, uint64_t{z.pitch} * z.rows * z.bpe);
+    zs_written(&c.d, z.off, z.bytes());
     c.set(kDbDepthBase, static_cast<uint32_t>(mc(&c.d, z.off) >> 8));
     c.set(kDbDepthSize, (z.pitch / 8 - 1) | (z.pitch * z.rows / 64 - 1) << 10);
     c.set(kDbDepthView, 0u);
@@ -362,9 +369,9 @@ void emit_targets(Commands& c, const Draw& dr) {
 
 void flush_targets(Commands& c, const Draw& dr) {
     if (dr.has_color)
-        c.sync(kCoherCbAction | kCoherCb0DestBase, dr.color.off, uint64_t{dr.color.pitch} * dr.color.rows * dr.color.bpe);
+        c.sync(kCoherCbAction | kCoherCb0DestBase, dr.color.off, dr.color.bytes());
     if (dr.has_z)
-        c.sync(kCoherDbAction | kCoherDbDestBase, dr.z.img.off, uint64_t{dr.z.img.pitch} * dr.z.img.rows * dr.z.img.bpe);
+        c.sync(kCoherDbAction | kCoherDbDestBase, dr.z.img.off, dr.z.img.bytes());
 }
 
 uint64_t copy_vertices(R600Dev* d, const float* data, uint32_t floats) {
@@ -511,6 +518,7 @@ bool pipe_clear(FbDev* self, P::State& st, const P::Clear& clr) {
     const bool depth = (clr.mask & abi::kPipeClearDepth) && st.zs.valid() && (all || st.ds.depth_write);
     bool stencil = (clr.mask & abi::kPipeClearStencil) && st.zs.valid();
     uint32_t w = kMaxDim, h = kMaxDim;
+    if ((color && col.samples > 1) || (st.zs.valid() && st.zs.samples > 1)) return pipe_decline(*self, "clear: multisampled targets");
     if (color) {
         if (!target_image(d, col, dr.color)) return pipe_decline(*self, "clear: colour buffer", col.width);
         dr.has_color = true, w = dr.color.width, h = dr.color.height;
@@ -618,7 +626,7 @@ namespace {
 bool region_copy(R600Dev* d, const P::Texture& t, uint32_t level, uint32_t layer, const P::Rect& r, uint64_t off,
                  uint32_t pitch, bool to_mem) {
     Image tex;
-    if (!tex_image(d, t, level, layer, true, tex)) return false;
+    if (t.samples > 1 || !tex_image(d, t, level, layer, true, tex)) return false; // samples: only resolves read them
     Surf s;
     tex_surf(d, t, s);
     const uint32_t x = r.x / s.block, y = r.y / s.block;
@@ -710,6 +718,7 @@ bool pipe_blit(FbDev* self, const P::Surface& ds, const P::Rect& dr, const P::Su
     if (mirror_x || mirror_y || ds.fmt != ss.fmt || dr.w != sr.w || dr.h != sr.h)
         return pipe_decline(*self, "blit: scaled, mirrored or converting");
     if (ds.driver_zs || ss.driver_zs) return pipe_decline(*self, "blit: depth in tiles");
+    if (ds.samples > 1 || ss.samples > 1) return pipe_decline(*self, "blit: multisampled");
     Image dst, src;
     if (!target_image(d, ds, dst) || !target_image(d, ss, src)) return pipe_decline(*self, "blit: layout");
     make_raw(dst), make_raw(src);
@@ -757,7 +766,10 @@ void init_pipe(R600Dev* d) {
     b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read, b.pipe_tex_copy = pipe_tex_copy;
     b.pipe_zs_size = pipe_zs_size, b.pipe_zs_align = pipe_zs_align;
     b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = pipe_draw_tris;
-    b.hw_vram_free = [](FbDev* self, uint64_t off, uint64_t bytes) { zs_forget(reinterpret_cast<R600Dev*>(self), off, bytes); };
+    b.hw_vram_free = [](FbDev* self, uint64_t off, uint64_t bytes) {
+        zs_forget(reinterpret_cast<R600Dev*>(self), off, bytes);
+        ms_forget(reinterpret_cast<R600Dev*>(self), off, bytes);
+    };
     // PA_SU_VTX_CNTL QUANT_MODE 1/256: positions of 16.8 fixed point (UNVERIFIED range, kept within +-8192)
     b.tnl_coord_min = -8192.0f, b.tnl_coord_max = 8192.0f;
 }

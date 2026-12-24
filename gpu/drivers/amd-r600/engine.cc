@@ -242,6 +242,8 @@ void emit_defaults(Commands& c) {
     c.set(kCbColorControl, 0xccu << 16);
     c.set(kCbTargetMask, 0xfu);
     c.set(kCbShaderMask, 0xfu);
+    c.set(kCbShaderControl, 0xffu); // RT0-7_ENABLE (UNVERIFIED: Mesa r600d.h:3050)
+    c.set(kDbAlphaToMask, 0u);
     c.set(kDbDepthInfo, 0u);
     c.set(kDbDepthControl, 0u);
     c.set(kDbShaderControl, 0u);
@@ -288,10 +290,18 @@ void emit_target(Commands& c, const Image& img, uint32_t slot) {
     c.set(kCbColor0Base + r, static_cast<uint32_t>(at >> 8));
     c.set(kCbColor0Size + r, (img.pitch / 8 - 1) | (tiles - 1) << 10);
     c.set(kCbColor0View + r, 0u);
-    c.set(kCbColor0Info + r, info);
-    c.set(kCbColor0Tile + r, static_cast<uint32_t>(at >> 8)); // no CMASK, FMASK: any valid address
-    c.set(kCbColor0Frag + r, static_cast<uint32_t>(at >> 8));
-    c.set(kCbColor0Mask + r, 0u);
+    emit_cb_info(c, img, slot, info);
+}
+
+// CB_COLOR*_INFO and the per-tile data: CMASK and FMASK of multisampled colour (TILE_FRAG_ENABLE), else any valid
+// address
+void emit_cb_info(Commands& c, const Image& img, uint32_t slot, uint32_t info) {
+    const uint32_t r = slot * 4, base = static_cast<uint32_t>(mc(&c.d, img.off) >> 8);
+    const bool ms = img.cmask_bytes != 0;
+    c.set(kCbColor0Info + r, info | (ms ? kCbTileFragEnable : 0u));
+    c.set(kCbColor0Tile + r, ms ? static_cast<uint32_t>(mc(&c.d, img.cmask) >> 8) : base);
+    c.set(kCbColor0Frag + r, ms ? static_cast<uint32_t>(mc(&c.d, img.fmask) >> 8) : base);
+    c.set(kCbColor0Mask + r, ms ? img.mask_word : 0u);
     c.base_update(2u << slot);
 }
 
@@ -352,10 +362,23 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
     hdp_flush(d);
     Commands c(*d);
     c.sync((ps.tex ? kCoherTcAction | kCoherVcAction : kCoherVcAction) | (cb ? kCoherShAction : 0u));
-    emit_target(c, dst);
-    c.set(kCbColorControl, ps.rop3 << 16);
-    c.set(kCbBlendControl, 1u | 1u << 16);
-    c.set(kCbTargetMask, 0xfu); // undo what pipe draws left: masks, depth/stencil, alpha test, face
+    const bool r6 = !is_r700(c.d.family);
+    if (ps.resolve) {
+        // target 0 averaged into target 1 (R6xx_3D_Registers CB_COLOR_CONTROL SPECIAL_RESOLVE_BOX); UNVERIFIED masks,
+        // blending and CB_SHADER_CONTROL of Mesa r600_state.c:1508, 1541, 2791-2818
+        emit_target(c, *ps.resolve, 0);
+        emit_target(c, dst, 1);
+        c.set(kCbColorControl, 0xccu << 16 | 7u << 4 | (r6 ? 3u << 8 : 0u));
+        c.set(kCbBlendControl, 0u);
+        c.set(kCbTargetMask, r6 ? 0xffu : 0xfu);
+        c.set(kCbShaderMask, r6 ? 0xffu : 0xfu);
+        c.set(kCbShaderControl, 1u);
+    } else {
+        emit_target(c, dst);
+        c.set(kCbColorControl, ps.rop3 << 16);
+        c.set(kCbBlendControl, 1u | 1u << 16);
+        c.set(kCbTargetMask, 0xfu); // undo what pipe draws left: masks, depth/stencil, alpha test, face
+    }
     if (ps.zs) {
         const Image& z = *ps.zs;
         c.set(kDbDepthBase, static_cast<uint32_t>(mc(&c.d, z.off) >> 8));
@@ -380,6 +403,7 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
     c.set(kSxAlphaTestControl, 0u);
     c.set(kPaSuScModeCntl, 0u);
     emit_scissor(c, 0, 0, dst.width, dst.height);
+    emit_msaa(c, ps.resolve ? ps.resolve->samples : 1, false, ~0u, false);
     emit_shaders(c, d->vs_rect, d->vs_rect_gprs, ps.off, ps.gprs, 1);
     if (cb) c.const_buffer(true, 0, cb, ps.nconst);
     if (ps.tex) {
@@ -389,8 +413,16 @@ bool draw_rects(R600Dev* d, const Image& dst, const RectShader& ps, const uint32
     }
     vertex_buffer(c, vb, bytes, kVertexStride);
     draw_list(c, kPrimTriList, n * 6);
-    c.sync(kCoherCbAction | kCoherCb0DestBase, dst.off, uint64_t{dst.pitch} * dst.rows * dst.bpe);
+    c.sync(kCoherCbAction | (kCoherCb0DestBase << (ps.resolve ? 1 : 0)), dst.off, dst.bytes());
     if (ps.zs) c.set(kDbRenderControl, kDbZpassIncrementDisable);
+    if (ps.resolve) {
+        c.set(kCbTargetMask, 0xfu);
+        c.set(kCbShaderMask, 0xfu);
+        c.set(kCbShaderControl, 0xffu);
+        c.set(kCbColor0Info + 4, 0u);
+        c.set(kCbColorControl, 0xccu << 16);
+        emit_msaa(c, 1, false, ~0u, false);
+    }
     return c.post();
 }
 

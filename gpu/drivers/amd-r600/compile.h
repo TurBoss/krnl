@@ -39,6 +39,7 @@ struct CompileOptions {
     uint8_t sampler_base = 0;      // SAMPLER_ID of sampler unit 0
     uint32_t color_targets = 1;    // FS with color0_all: render targets kColor 0 goes to
     bool two_side = false;         // FS: kColor n takes kBackColor n on back faces
+    bool alpha_one = false;        // FS: colour exports with alpha 1 (GL SAMPLE_ALPHA_TO_ONE)
     bool sin_normalized = false;   // SIN/COS take x / 2pi in [-0.5, 0.5] instead of radians in [-pi, pi]
     uint32_t max_gprs = 124;       // 128 less NUM_CLAUSE_TEMP_GPRS
     uint8_t cbuf_resource_base = 0; // RESOURCE_ID of the buffer of kcache bank 0, for relative constant reads

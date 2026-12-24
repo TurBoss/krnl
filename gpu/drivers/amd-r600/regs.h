@@ -108,6 +108,8 @@ constexpr uint32_t kPaSuPointSize = 0x28a00, kPaSuPointMinmax = 0x28a04, kPaSuLi
 constexpr uint32_t kPaScLineCntl = 0x28c00, kPaScAaConfig = 0x28c04, kPaSuVtxCntl = 0x28c08,
                    kPaClGbVertClipAdj = 0x28c0c, kPaScAaSampleLocsMctx = 0x28c1c, kCbClrcmpControl = 0x28c30,
                    kPaScAaMask = 0x28c48, kVgtVertexReuseBlockCntl = 0x28c58, kVgtOutDeallocCntl = 0x28c5c;
+constexpr uint32_t kDbAlphaToMask = 0x28d44; // UNVERIFIED: no R6xx document; Mesa r600d.h S_028D44_*, r600_state.c:368
+constexpr uint32_t kCbShaderControl = 0x287a0;
 constexpr uint32_t kDbRenderControl = 0x28d0c, kDbRenderOverride = 0x28d10, kDbHtileSurface = 0x28d24,
                    kDbSresultsCompareState1 = 0x28d2c, kDbPreloadControl = 0x28d30, kDbPrefetchLimit = 0x28d34;
 // DB_RENDER_CONTROL: Z and stencil expansion to colour target 0, the first lit sample of each pixel
@@ -132,6 +134,7 @@ constexpr uint32_t cb_array_mode(uint32_t m) { return m << 8; }
 constexpr uint32_t cb_number_type(uint32_t t) { return t << 12; }
 constexpr uint32_t cb_comp_swap(uint32_t s) { return s << 16; }
 constexpr uint32_t kCbBlendClamp = 1u << 20, kCbBlendBypass = 1u << 22, kCbSourceFormat = 1u << 27;
+constexpr uint32_t kCbTileFragEnable = 2u << 18; // TILE_MODE: CMASK and FMASK
 // DB_DEPTH_INFO
 constexpr uint32_t db_format(uint32_t f) { return f; }
 constexpr uint32_t db_array_mode(uint32_t m) { return m << 15; }

@@ -62,7 +62,9 @@ constexpr uint32_t kTdPsBorder = 0xa400, kTdVsBorder = 0xa600; // 16 bytes per s
 constexpr uint32_t kDbDepthSize = 0x28000, kDbDepthView = 0x28004, kDbDepthBase = 0x2800c, kDbDepthInfo = 0x28010;
 constexpr uint32_t kScreenScissorTl = 0x28030, kScreenScissorBr = 0x28034;
 constexpr uint32_t kCbColor0Base = 0x28040, kCbColor0Size = 0x28060, kCbColor0View = 0x28080,
-                   kCbColor0Info = 0x280a0;
+                   kCbColor0Info = 0x280a0, kCbColor0Tile = 0x280c0, kCbColor0Frag = 0x280e0, kCbColor0Mask = 0x28100;
+constexpr uint32_t kPaScAaSampleLocs2s = 0x8b40, kPaScAaSampleLocsMctx = 0x28c1c;
+constexpr uint32_t kDbAlphaToMask = 0x28d44, kCbShaderControl = 0x287a0; // UNVERIFIED: Mesa r600d.h
 constexpr uint32_t kWindowOffset = 0x28200, kWindowScissorTl = 0x28204, kWindowScissorBr = 0x28208,
                    kClipRectRule = 0x2820c;
 constexpr uint32_t kCbTargetMask = 0x28238, kCbShaderMask = 0x2823c;
@@ -905,7 +907,6 @@ private:
         using namespace mm;
         ++count.triangles;
         const uint32_t mode = R(kPaSuScModeCntl);
-        if (R(kPaScModeCntl) & 1 || R(kPaScAaConfig) & 3) fail("multisampling is not modelled");
         if ((R(kClipRectRule) & 0xffff) != 0xffff) fail("PA_SC_CLIPRECT_RULE: clip rectangles are not modelled");
         std::list<Vtx> pool;
         std::vector<const Vtx*> poly(in, in + 3);
@@ -965,8 +966,9 @@ private:
         Rect r = scissor();
         const int64_t minx = std::min({s[0].x, s[1].x, s[2].x}), maxx = std::max({s[0].x, s[1].x, s[2].x});
         const int64_t miny = std::min({s[0].y, s[1].y, s[2].y}), maxy = std::max({s[0].y, s[1].y, s[2].y});
-        int32_t x0 = std::max<int64_t>(r.x0, (minx - 128 + 255) >> 8), x1 = std::min<int64_t>(r.x1 - 1, (maxx - 128) >> 8);
-        int32_t y0 = std::max<int64_t>(r.y0, (miny - 128 + 255) >> 8), y1 = std::min<int64_t>(r.y1 - 1, (maxy - 128) >> 8);
+        const int64_t ext = ms_.on ? 128 : 0; // samples up to half a pixel from the centre
+        int32_t x0 = std::max<int64_t>(r.x0, (minx - 128 - ext + 255) >> 8), x1 = std::min<int64_t>(r.x1 - 1, (maxx - 128 + ext) >> 8);
+        int32_t y0 = std::max<int64_t>(r.y0, (miny - 128 - ext + 255) >> 8), y1 = std::min<int64_t>(r.y1 - 1, (maxy - 128 + ext) >> 8);
         if (x0 > x1 || y0 > y1) return;
         struct Edge {
             int64_t ax, ay, dx, dy;
@@ -978,23 +980,34 @@ private:
             e[i] = {a.x, a.y, b.x - a.x, b.y - a.y, false};
             e[i].tl = e[i].dy < 0 || (e[i].dy == 0 && e[i].dx > 0);
         }
-        const uint32_t aa = R(mm::kPaScAaMask);
-        auto covered = [&](int32_t x, int32_t y) {
-            if (x < x0 || x > x1 || y < y0 || y > y1) return false;
-            if (!(aa >> (8 * ((y & 1) * 2 + (x & 1))) & 1)) return false;
-            const int64_t px = int64_t{x} * 256 + 128, py = int64_t{y} * 256 + 128;
+        // PA_SC_AA_MASK: ULC 7:0, URC 15:8, LLC 23:16, LRC 31:24, sample 0 in the LSB
+        const uint32_t aa = R(mm::kPaScAaMask), all = (1u << ms_.n) - 1;
+        auto inside = [&](int64_t px, int64_t py) {
             for (const Edge& g : e) {
                 const int64_t v = g.at(px, py);
                 if (v < 0 || (v == 0 && !g.tl)) return false;
             }
             return true;
         };
+        // the samples covered: at their locations with MSAA_ENABLE, else all from the pixel centre
+        auto covered = [&](int32_t x, int32_t y) -> uint8_t {
+            if (x < x0 || x > x1 || y < y0 || y > y1) return 0;
+            const uint32_t m = aa >> (8 * ((y & 1) * 2 + (x & 1))) & all;
+            const int64_t px = int64_t{x} * 256 + 128, py = int64_t{y} * 256 + 128;
+            if (!m || !ms_.on) return static_cast<uint8_t>(m && inside(px, py) ? m : 0);
+            uint32_t c = 0;
+            for (uint32_t k = 0; k < ms_.n; ++k) c |= uint32_t{inside(px + ms_.loc[k][0] * 16, py + ms_.loc[k][1] * 16)} << k;
+            return static_cast<uint8_t>(c & m);
+        };
         std::vector<Quad> quads;
         for (int32_t qy = y0 & ~1; qy <= y1; qy += 2)
             for (int32_t qx = x0 & ~1; qx <= x1; qx += 2) {
-                uint8_t m = 0;
-                for (int k = 0; k < 4; ++k) m |= covered(qx + (k & 1), qy + (k >> 1)) << k;
-                if (m) quads.push_back({qx, qy, m});
+                Quad q{qx, qy, 0, {}};
+                for (int k = 0; k < 4; ++k) {
+                    q.smask[k] = covered(qx + (k & 1), qy + (k >> 1));
+                    if (q.smask[k]) q.mask |= static_cast<uint8_t>(1u << k);
+                }
+                if (q.mask) quads.push_back(q);
             }
         if (quads.empty()) return;
         count.quads += quads.size();
@@ -1004,6 +1017,7 @@ private:
     struct Quad {
         int32_t x, y;
         uint8_t mask;
+        uint8_t smask[4]; // the samples each pixel covers
     };
 
     struct Out {
@@ -1012,6 +1026,8 @@ private:
         uint32_t colors = 0;
         bool depth = false;
         double zi = 0; // window z interpolated at the pixel centre
+        double zs[8] = {}; // at the sample locations
+        uint8_t smask = 1;
         bool front = true;
     };
 
@@ -1045,6 +1061,7 @@ private:
             in.linear = c >> 12 & 1;
             in.def = c >> 8 & 3;
             // SEL_CENTROID 11 and SEL_SAMPLE 18: one sample at the pixel centre without multisampling
+            if (ms_.on && (c >> 11 & 1 || c >> 18 & 1)) fail("SPI_PS_INPUT_CNTL SEL_CENTROID and SEL_SAMPLE with multisampling are not modelled");
             if (c >> 13 & 0xf) fail("SPI_PS_INPUT_CNTL CYL_WRAP is not modelled");
             if (in.param >= 0)
                 for (int k = 0; k < 3; ++k)
@@ -1082,6 +1099,16 @@ private:
                     // relative to vertex 0, so that a constant attribute stays exact
                     auto lerp = [](const double* w, double a0, double a1, double a2) { return a0 + w[1] * (a1 - a0) + w[2] * (a2 - a0); };
                     out[lane].zi = lerp(b, s[0].z, s[1].z, s[2].z);
+                    out[lane].smask = qd.smask[k];
+                    for (uint32_t m = 0; m < ms_.n; ++m) {
+                        double bs[3];
+                        const int64_t sx = px + (ms_.on ? ms_.loc[m][0] * 16 : 0), sy = py + (ms_.on ? ms_.loc[m][1] * 16 : 0);
+                        for (int i = 0; i < 3; ++i) {
+                            const SVtx &a = s[(i + 1) % 3], &c = s[(i + 2) % 3];
+                            bs[i] = static_cast<double>((c.x - a.x) * (sy - a.y) - (c.y - a.y) * (sx - a.x)) / static_cast<double>(area);
+                        }
+                        out[lane].zs[m] = lerp(bs, s[0].z, s[1].z, s[2].z);
+                    }
                     double bp[3], sum = 0;
                     for (int i = 0; i < 3; ++i) sum += bp[i] = b[i] * s[i].rw;
                     for (int i = 0; i < 3; ++i) bp[i] = sum != 0 ? bp[i] / sum : b[i];
@@ -1171,29 +1198,154 @@ private:
         if (at & 8 && !(at >> 8 & 1) && o.colors & 1 &&
             !compare(at, sqi::uf(o.c[0][3]), sqi::uf(R(kSxAlphaRef))))
             return;
-        if (db_.ok && !db_test(x, y, o)) return;
-        if (db_.copy) return db_copy(x, y);
-        if (!(R(kDbRenderControl) >> 11 & 1)) ++zpass_[backend_of(y)]; // ZPASS_INCREMENT_DISABLE
         const uint32_t cc = R(kCbColorControl);
         const uint32_t special = cc >> 4 & 7;
-        if (special == 1) return;
-        if (special) return fail("CB_COLOR_CONTROL SPECIAL_OP " + std::to_string(special) + " is not modelled");
-        if (cc & 0xd) return fail("CB_COLOR_CONTROL fog, dither and degamma are not modelled");
-        for (uint32_t n = 0; n < 8; ++n) {
-            const uint32_t src = cc & 2 ? 0 : n;
-            if (!(o.colors >> src & 1)) continue;
-            cb_pixel(n, x, y, o.c[src]);
+        if (special == 7) {
+            if (db_.ok || db_.copy) return fail("SPECIAL_RESOLVE_BOX with depth or stencil tests is not modelled");
+            return resolve_pixel(x, y);
         }
+        uint32_t m = o.smask;
+        if (R(kDbAlphaToMask) & 1) m &= alpha_mask(x, y, o);
+        if (db_.copy) {
+            if (ms_.n > 1) return fail("DEPTH_COPY of multisampled depth is not modelled (broken on R6xx: Mesa r600_blit.c:129)");
+            return db_copy(x, y);
+        }
+        for (uint32_t k = 0; k < ms_.n; ++k) {
+            if (!(m >> k & 1)) continue;
+            if (db_.ok && !db_test(x, y, o, k)) continue;
+            if (!(R(kDbRenderControl) >> 11 & 1)) ++zpass_[backend_of(y)]; // ZPASS_INCREMENT_DISABLE
+            if (special == 1) continue;
+            if (special) return fail("CB_COLOR_CONTROL SPECIAL_OP " + std::to_string(special) + " is not modelled");
+            if (cc & 0xd) return fail("CB_COLOR_CONTROL fog, dither and degamma are not modelled");
+            for (uint32_t n = 0; n < 8; ++n) {
+                const uint32_t src = cc & 2 ? 0 : n;
+                if (!(o.colors >> src & 1)) continue;
+                cb_pixel(n, x, y, o.c[src], k);
+            }
+        }
+    }
+
+    // DB_ALPHA_TO_MASK (UNVERIFIED register: Mesa r600d.h, r600_state.c:368): the alpha of colour 0 covers the
+    // samples whose thresholds (i + offset / 4) / n it reaches; UNVERIFIED that offset 2 gives (i + 0.5) / n and that
+    // the lowest samples come first
+    uint32_t alpha_mask(int32_t x, int32_t y, const Out& o) {
+        const uint32_t am = R(mm::kDbAlphaToMask);
+        if (am >> 16 & 1 || (am >> 8 & 0xff) != 0xaa) return fail("DB_ALPHA_TO_MASK offsets other than 2 without OFFSET_ROUND are not modelled"), ~0u;
+        if (ms_.n < 2) return fail("DB_ALPHA_TO_MASK without multisampling"), ~0u;
+        if (!(o.colors & 1)) return fail("DB_ALPHA_TO_MASK without colour export 0"), ~0u;
+        (void)x, (void)y;
+        const float a = sqi::uf(o.c[0][3]);
+        uint32_t m = 0;
+        for (uint32_t i = 0; i < ms_.n; ++i)
+            if (a >= (static_cast<float>(i) + 0.5f) / static_cast<float>(ms_.n)) m |= 1u << i;
+        return m;
+    }
+
+    // SPECIAL_RESOLVE_BOX (R6xx registers CB_COLOR_CONTROL): "read from target 0, sum all covered samples, divide by
+    // the number of samples, and write to target 1, which is one-sample". UNVERIFIED: sRGB averaged as linear values,
+    // the result rounded like a shader export; CB masks and CB_SHADER_CONTROL as Mesa r600_state.c:1508, 1541 has them
+    void resolve_pixel(int32_t x, int32_t y) {
+        using namespace mm;
+        const CbSurf &a = cb_[0], &b = cb_[1];
+        if (!a.ok || !b.ok) return fail("SPECIAL_RESOLVE_BOX without targets 0 and 1");
+        if (ms_.n < 2) return fail("SPECIAL_RESOLVE_BOX without multisampling");
+        const uint32_t want = r700() ? 0xfu : 0xffu;
+        if (R(kCbTargetMask) != want || R(kCbShaderMask) != want || R(kCbShaderControl) != 1)
+            return fail("SPECIAL_RESOLVE_BOX: CB_TARGET_MASK, CB_SHADER_MASK or CB_SHADER_CONTROL other than Mesa's");
+        if ((a.info ^ b.info) & (0x3fu << 2 | 7u << 12 | 3u << 16 | 3u))
+            return fail("SPECIAL_RESOLVE_BOX between formats, number types or swaps is not modelled");
+        const sqi::Fmt& f = a.fmt;
+        const uint32_t number = f.flt ? 7 : a.info >> 12 & 7, swap = a.info >> 16 & 3, endian = a.info & 3;
+        if (number == 4 || number == 5) return fail("SPECIAL_RESOLVE_BOX of integers is not modelled");
+        const Surf &s0 = a.surf, &s1 = b.surf;
+        if (x < 0 || y < 0 || uint32_t(x) >= std::min(s0.pitch, s1.pitch) || uint32_t(y) >= std::min(s0.height, s1.height))
+            return fail("SPECIAL_RESOLVE_BOX: pixels beyond the surfaces");
+        const uint64_t from = surf_offset(s0, uint32_t(x), uint32_t(y), 0), to = surf_offset(s1, uint32_t(x), uint32_t(y), 0);
+        uint8_t *p = at(from, s0.bpe), *q = at(to, b.ebpe);
+        if (!p || !q) return fail("SPECIAL_RESOLVE_BOX: pixels outside VRAM");
+        cache_read(cbc_, "CB", 0, from, s0.bpe);
+        uint32_t off[4] = {}, bit = 0;
+        for (uint32_t k = 0; k < f.nch; ++k) off[k] = bit, bit += f.w[k];
+        double sum[4] = {};
+        for (uint32_t k = 0; k < ms_.n; ++k) {
+            uint8_t px[16];
+            std::memcpy(px, p + k * a.ebpe, a.ebpe);
+            sqi::byte_swap(px, a.ebpe, endian);
+            for (uint32_t i = 0; i < f.nch; ++i)
+                sum[i] += to_float(get_bits(px, off[i], f.w[i]), f.w[i], number, swap_src(f.nch, swap, i) == 3);
+        }
+        uint8_t px[16] = {};
+        const bool truncate = b.info >> 25 & 1;
+        for (uint32_t i = 0; i < f.nch; ++i)
+            put_bits(px, off[i], f.w[i], from_shader(0, sum[i] / ms_.n, f.w[i], number, truncate, 1, swap_src(f.nch, swap, i) == 3));
+        sqi::byte_swap(px, b.ebpe, endian);
+        std::memcpy(q, px, b.ebpe);
+        cache_wrote(0, to, b.ebpe, s1.array_mode >= k1DTiledThin1 ? 1 : 0);
     }
 
     // --- CB ---
 
     struct CbSurf {
-        Surf surf;
+        Surf surf; // elements of all samples of a pixel
         sqi::Fmt fmt;
-        uint32_t info = 0;
+        uint32_t info = 0, ebpe = 0; // bytes of a sample
         bool ok = false;
     };
+
+    // PA_SC_AA_CONFIG, PA_SC_MODE_CNTL MSAA_ENABLE and the sample locations of the draw
+    struct Ms {
+        uint32_t n = 1;
+        bool on = false;
+        int32_t loc[8][2] = {}; // 1/16 pixel from the centre, y down
+    } ms_;
+
+    void ms_setup() {
+        using namespace mm;
+        ms_ = Ms{};
+        const uint32_t cfg = R(kPaScAaConfig), dist = cfg >> 13 & 15;
+        ms_.n = 1u << (cfg & 3), ms_.on = R(kPaScModeCntl) & 1;
+        if (cfg & ~(3u | 15u << 13)) fail("PA_SC_AA_CONFIG AA_MASK_CENTROID_DTMN is not modelled");
+        if (ms_.on && ms_.n == 1) fail("PA_SC_MODE_CNTL MSAA_ENABLE with MSAA_NUM_SAMPLES 0 (R6xx registers: must not)");
+        if (ms_.n == 1) {
+            if (dist) fail("PA_SC_AA_CONFIG MAX_SAMPLE_DIST should be 0 without antialiasing (R6xx registers)");
+            return;
+        }
+        // the R600 reads the config registers, the others the context ones (UNVERIFIED: Mesa r600_state.c:1307)
+        const bool r600 = chip_ == Chip::kR600;
+        uint32_t w[2] = {R(kPaScAaSampleLocsMctx), R(kPaScAaSampleLocsMctx + 4)};
+        if (r600) w[0] = R(ms_.n == 2 ? kPaScAaSampleLocs2s : ms_.n == 4 ? kPaScAaSampleLocs2s + 4 : kPaScAaSampleLocs2s + 8),
+                  w[1] = R(kPaScAaSampleLocs2s + 12);
+        uint32_t far = 0;
+        for (uint32_t k = 0; k < ms_.n; ++k) {
+            const uint32_t v = w[k / 4] >> (k % 4 * 8);
+            ms_.loc[k][0] = sext(v & 15, 4), ms_.loc[k][1] = sext(v >> 4 & 15, 4);
+            far = std::max<uint32_t>({far, uint32_t(std::abs(ms_.loc[k][0])), uint32_t(std::abs(ms_.loc[k][1]))});
+        }
+        if (ms_.on && dist < far) fail("PA_SC_AA_CONFIG MAX_SAMPLE_DIST below the sample locations");
+        if (dist > 8) fail("PA_SC_AA_CONFIG MAX_SAMPLE_DIST above 8 (R6xx registers)");
+    }
+
+    // CB_COLOR*_TILE, _FRAG, _MASK of a TILE_FRAG_ENABLE target of ns samples: CMASK of (CMASK_BLOCK_MAX + 1) * 128
+    // bytes, FMASK of ns * log2(ns) * 8 bytes per 8x8 tile (UNVERIFIED: Linux r600_cs.c:474-505), both covering the
+    // surface. The model keeps every sample in the surface and never reads FMASK; CMASK must hold the state Mesa
+    // starts with, 0xcc (UNVERIFIED: Mesa r600_texture.c:1034)
+    void cb_masks(uint32_t n, const Surf& s, uint32_t ns) {
+        using namespace mm;
+        const std::string name = "CB_COLOR" + std::to_string(n);
+        const uint32_t mask = R(kCbColor0Mask + 4 * n), log2 = ns == 2 ? 1 : ns == 4 ? 2 : 3;
+        const uint64_t cmask = uint64_t{R(kCbColor0Tile + 4 * n)} << 8, fmask = uint64_t{R(kCbColor0Frag + 4 * n)} << 8;
+        const uint64_t cbytes = uint64_t{(mask & 0xfff) + 1} * 128, tiles = uint64_t{(mask >> 12) + 1};
+        const uint64_t fbytes = uint64_t{ns} * log2 * 8 * tiles, pixels = uint64_t{s.pitch} * s.height;
+        if ((mask & 0xfff) + 1 < (pixels + 16383) / 16384) return fail(name + "_MASK CMASK_BLOCK_MAX below the surface");
+        if (tiles < pixels / 64) return fail(name + "_MASK FMASK_TILE_MAX below the surface");
+        const uint64_t lo = s.base, hi = s.base + surf_slice_bytes(s);
+        if ((cmask < hi && lo < cmask + cbytes) || (fmask < hi && lo < fmask + fbytes) || (cmask < fmask + fbytes && fmask < cmask + cbytes))
+            return fail(name + ": CMASK, FMASK and the surface overlap");
+        const uint8_t* c = at(cmask, cbytes);
+        if (!c || !at(fmask, fbytes)) return fail(name + ": CMASK or FMASK outside VRAM");
+        for (uint64_t i = 0; i < cbytes; ++i)
+            if (c[i] != 0xcc) return fail(name + ": CMASK not in the state 0xcc (UNVERIFIED: Mesa r600_texture.c:1034)");
+    }
 
     CbSurf cb_[8];
 
@@ -1201,7 +1353,9 @@ private:
     bool cb_surface(uint32_t n, CbSurf& cs) {
         using namespace mm;
         cs = CbSurf{};
-        if (!(R(kCbColor0Info + 4 * n) >> 2 & 0x3f) || !(R(kCbShaderMask) >> (4 * n) & 15)) return false;
+        // the resolve writes target 1 without its CB_SHADER_MASK bits on R7xx (UNVERIFIED: Mesa r600_state.c:1541)
+        const bool resolve_dst = n == 1 && (R(kCbColorControl) >> 4 & 7) == 7;
+        if (!(R(kCbColor0Info + 4 * n) >> 2 & 0x3f) || (!resolve_dst && !(R(kCbShaderMask) >> (4 * n) & 15))) return false;
         const uint32_t info = R(kCbColor0Info + 4 * n), size = R(kCbColor0Size + 4 * n), view = R(kCbColor0View + 4 * n);
         // NUMBER_TYPE "is ignored if FORMAT specifies a number type": the _FLOAT formats are float
         const uint32_t format = info >> 2 & 0x3f, mode = info >> 8 & 0xf;
@@ -1214,7 +1368,16 @@ private:
         if (number == 6 && format != 26) return fail(name + "_INFO NUMBER_SRGB: only COLOR_8_8_8_8 allows sRGB (R6xx registers)"), false;
         if ((format == 13 || format == 29 || format == 34) && number != 4 && number != 5 && number != 7)
             return fail(name + "_INFO FORMAT " + std::to_string(format) + " is float, UINT or SINT only (R6xx registers)"), false;
-        if (info >> 18 & 3) return fail(name + "_INFO TILE_MODE (CMASK/FMASK) is not modelled"), false;
+        // samples: those of PA_SC_AA_CONFIG, one in target 1 of a resolve
+        const uint32_t tile = info >> 18 & 3, ns = resolve_dst ? 1 : ms_.n;
+        if (tile == 1 || tile == 3) return fail(name + "_INFO TILE_MODE " + std::to_string(tile) + " is not modelled"), false;
+        if (ns > 1 && tile != 2)
+            return fail(name + ": multisampled without CMASK and FMASK (UNVERIFIED lockup: Mesa r600_blit.c:129)"), false;
+        if (ns > 1 && mode != k2DTiledThin1) return fail(name + ": multisampled surfaces are 2D tiled (UNVERIFIED: libdrm radeon_surface.c:411)"), false;
+        if (ns == 1 && tile == 2 && (r700() || n != 1))
+            return fail(name + "_INFO TILE_FRAG_ENABLE of a single sample is modelled for R6xx resolve targets only"), false;
+        if (n == 1 && ns == 1 && ms_.n > 1 && !r700() && tile != 2)
+            return fail(name + ": R6xx resolve target without CMASK and FMASK (UNVERIFIED lockup: Mesa r600_state.c:1001)"), false;
         if (info >> 26 & 1) return fail(name + "_INFO TILE_COMPACT is not modelled"), false;
         const bool integer = number == 4 || number == 5, flt = number == 7;
         const bool bypass = info >> 22 & 1, clamp = info >> 20 & 1, f32 = info >> 23 & 1;
@@ -1231,7 +1394,7 @@ private:
         s.array_mode = mode;
         s.pitch = ((size & 0x3ff) + 1) * 8;
         const uint64_t elems = (uint64_t{size >> 10 & 0xfffff} + 1) * 64;
-        s.bpe = cs.fmt.bytes;
+        s.bpe = cs.fmt.bytes * ns, cs.ebpe = cs.fmt.bytes;
         s.height = static_cast<uint32_t>(elems / s.pitch);
         if (elems % s.pitch) fail(name + "_SIZE SLICE_TILE_MAX does not give whole rows of PITCH_TILE_MAX");
         if (mode != kLinearGeneral && view & 0x7ff) fail(name + "_VIEW slices are not modelled");
@@ -1239,6 +1402,7 @@ private:
         std::string why;
         s.t = tiling();
         if (!surf_check(s, why)) return fail(name + ": " + why), false;
+        if (tile == 2) cb_masks(n, s, ms_.n);
         return cs.ok = true;
     }
 
@@ -1359,7 +1523,7 @@ private:
         }
     }
 
-    void cb_pixel(uint32_t n, int32_t x, int32_t y, const uint32_t* exp) {
+    void cb_pixel(uint32_t n, int32_t x, int32_t y, const uint32_t* exp, uint32_t sample = 0) {
         using namespace mm;
         const CbSurf& cs = cb_[n];
         if (!cs.ok) return; // COLOR_INVALID, no OUTPUTn_ENABLE or an error reported at the draw
@@ -1370,8 +1534,9 @@ private:
         if (x < 0 || y < 0 || static_cast<uint32_t>(x) >= s.pitch || static_cast<uint32_t>(y) >= s.height)
             return fail(name() + ": pixels beyond the surface of " + std::to_string(s.pitch) + "x" + std::to_string(s.height) +
                         " (CB_COLOR*_SIZE PITCH_TILE_MAX, SLICE_TILE_MAX)");
-        const uint64_t addr = surf_offset(s, static_cast<uint32_t>(x), static_cast<uint32_t>(y), 0);
-        uint8_t* p = at(addr, s.bpe);
+        const uint32_t eb = cs.ebpe;
+        const uint64_t addr = surf_offset(s, static_cast<uint32_t>(x), static_cast<uint32_t>(y), 0) + uint64_t{sample} * eb;
+        uint8_t* p = at(addr, eb);
         if (!p) return fail(name() + ": pixels outside VRAM");
         const sqi::Fmt& f = cs.fmt;
         const uint32_t number = f.flt ? 7 : info >> 12 & 7, swap = info >> 16 & 3, endian = info & 3;
@@ -1383,10 +1548,10 @@ private:
         bool reads = (cc >> (8 + n) & 1 && !bypass) || (rop3 & 0x55) != (rop3 >> 1 & 0x55) ||
                      ((ck0 >> 24 & 3) != 1 && (ck0 >> 8 & 7) > 1);
         for (uint32_t i = 0; i < cs.fmt.nch; ++i) reads |= !(tmask >> swap_src(cs.fmt.nch, swap, i) & 1);
-        if (reads) cache_read(cbc_, "CB", 0, addr, s.bpe);
+        if (reads) cache_read(cbc_, "CB", 0, addr, eb);
         uint8_t old[16];
-        std::memcpy(old, p, s.bpe);
-        sqi::byte_swap(old, s.bpe, endian);
+        std::memcpy(old, p, eb);
+        sqi::byte_swap(old, eb, endian);
         // shader channels: masked by CB_SHADER_MASK, at 12 bits of mantissa without BLEND_FLOAT32
         uint32_t raw[4];
         double src[4];
@@ -1423,19 +1588,19 @@ private:
             std::copy(out, out + 4, src);
         }
         uint8_t px[16];
-        std::memcpy(px, old, s.bpe);
+        std::memcpy(px, old, eb);
         for (uint32_t i = 0; i < f.nch; ++i) {
             const uint32_t c = swap_src(f.nch, swap, i);
             put_bits(px, off[i], f.w[i], from_shader(raw[c], src[c], f.w[i], flt ? 7 : number, truncate, n, c == 3));
         }
         const uint32_t rop = cc >> 16 & 0xff;
         uint64_t key_src = 0, key_dst = 0;
-        if (s.bpe <= 4) key_src = get_bits(px, 0, s.bpe * 8), key_dst = get_bits(old, 0, s.bpe * 8);
+        if (eb <= 4) key_src = get_bits(px, 0, eb * 8), key_dst = get_bits(old, 0, eb * 8);
         if (rop != 0xcc) {
             if ((rop >> 4) != (rop & 15) && ((rop >> 2) & 0x33) != (rop & 0x33))
                 return fail("ROP3 " + sqi::hex(rop) + " uses source and brush (emulated in software, R6xx registers)");
             if (f32) fail("ROP3 must be 0xcc with BLEND_FLOAT32");
-            for (uint32_t b = 0; b < s.bpe * 8; ++b) {
+            for (uint32_t b = 0; b < eb * 8; ++b) {
                 const uint32_t sb = px[b / 8] >> (b % 8) & 1, db = old[b / 8] >> (b % 8) & 1;
                 const uint32_t r = rop >> (sb << 2 | sb << 1 | db) & 1;
                 px[b / 8] = static_cast<uint8_t>((px[b / 8] & ~(1u << (b % 8))) | r << (b % 8));
@@ -1454,21 +1619,21 @@ private:
         };
         const uint32_t sel = ck >> 24 & 3;
         if (sel == 3) fail("CB_CLRCMP_CONTROL CLRCMP_FCN_SEL 3 is reserved");
-        if ((sel == 1 || sel == 2) && (ck & 7) > 1 && s.bpe > 4) fail("source color keying with pixels over 32 bits");
+        if ((sel == 1 || sel == 2) && (ck & 7) > 1 && eb > 4) fail("source color keying with pixels over 32 bits");
         const bool ks = keep(ck & 7, key_src, R(kCbClrcmpSrc)), kd = keep(ck >> 8 & 7, key_dst, R(kCbClrcmpDst));
         if (!(sel == 0 ? kd : sel == 1 ? ks : ks && kd)) return;
         for (uint32_t i = 0; i < f.nch; ++i)
             if (!(tmask >> swap_src(f.nch, swap, i) & 1)) put_bits(px, off[i], f.w[i], get_bits(old, off[i], f.w[i]));
-        sqi::byte_swap(px, s.bpe, endian);
-        std::memcpy(p, px, s.bpe);
-        cache_wrote(0, addr, s.bpe, s.array_mode >= k1DTiledThin1 ? 1 : 0);
+        sqi::byte_swap(px, eb, endian);
+        std::memcpy(p, px, eb);
+        cache_wrote(0, addr, eb, s.array_mode >= k1DTiledThin1 ? 1 : 0);
     }
 
     // --- DB ---
 
     struct DbSurf {
-        Surf surf;
-        uint32_t format = 0;
+        Surf surf; // elements of all samples of a pixel
+        uint32_t format = 0, ebpe = 0;
         bool ok = false, stencil = false;
         bool copy = false; // DB_RENDER_CONTROL DEPTH_COPY: the surface's words go to CB_COLOR0
     } db_;
@@ -1515,7 +1680,8 @@ private:
         // SLICE_TILE_MAX may exceed the slice "to be able to rotate the tile pattern" (R6xx registers DB_DEPTH_SIZE)
         s.height = static_cast<uint32_t>((uint64_t{size >> 10 & 0xfffff} + 1) * 64 / s.pitch);
         s.height &= ~(s.array_mode == k2DTiledThin1 ? 8 * tiling().pipes - 1 : 7u);
-        s.bpe = format == 1 ? 2 : format == 7 ? 8 : 4, s.t = tiling();
+        db_.ebpe = format == 1 ? 2 : format == 7 ? 8 : 4, s.bpe = db_.ebpe * ms_.n, s.t = tiling();
+        if (ms_.n > 1 && mode != k2DTiledThin1) return fail("DB: multisampled surfaces are 2D tiled (UNVERIFIED: libdrm radeon_surface.c:411)");
         std::string why;
         if (!surf_check(s, why)) return fail("DB: " + why);
         db_.format = format, db_.stencil = format == 3 || format == 7, db_.ok = (dc & 3) != 0, db_.copy = copy;
@@ -1545,24 +1711,25 @@ private:
     }
 
     // Late Z after the SX alpha test (R6xx registers DB_DEPTH_CONTROL, DB_STENCILREFMASK); false drops the pixel
-    bool db_test(int32_t x, int32_t y, const Out& o) {
+    bool db_test(int32_t x, int32_t y, const Out& o, uint32_t sample = 0) {
         using namespace mm;
         const Surf& s = db_.surf;
         if (x < 0 || y < 0 || static_cast<uint32_t>(x) >= s.pitch || static_cast<uint32_t>(y) >= s.height)
             return fail("DB: pixels beyond the surface of " + std::to_string(s.pitch) + "x" + std::to_string(s.height) +
                         " (DB_DEPTH_SIZE)"), false;
-        const uint64_t addr = surf_offset(s, static_cast<uint32_t>(x), static_cast<uint32_t>(y), 0);
-        uint8_t* p = at(addr, s.bpe);
+        const uint32_t eb = db_.ebpe;
+        const uint64_t addr = surf_offset(s, static_cast<uint32_t>(x), static_cast<uint32_t>(y), 0) + uint64_t{sample} * eb;
+        uint8_t* p = at(addr, eb);
         if (!p) return fail("DB: pixels outside VRAM"), false;
-        cache_read(dbc_, "DB", 1, addr, s.bpe);
+        cache_read(dbc_, "DB", 1, addr, eb);
         const uint32_t dc = R(kDbDepthControl);
         const bool flt = db_.format == 6 || db_.format == 7, wide = db_.format == 7;
-        const uint32_t old = s.bpe == 2 ? abi::rd_le16(p) : abi::rd_le32(p);
+        const uint32_t old = eb == 2 ? abi::rd_le16(p) : abi::rd_le32(p);
         // UNVERIFIED: DEPTH_8_24 holds depth in bits 23:0 and stencil in 31:24, as CB COLOR_8_24 names it;
         // DEPTH_X24_8_32_FLOAT the float in the first word and stencil in bits 7:0 of the second (COLOR_X24_8_32_FLOAT)
         const uint32_t zmax = db_.format == 1 ? 0xffffu : 0xffffffu;
         const uint32_t oz = flt ? old : old & zmax, os = wide ? p[4] : db_.stencil ? old >> 24 : 0;
-        double z = o.depth ? sqi::uf(o.z) : o.zi;
+        double z = o.depth ? sqi::uf(o.z) : o.zs[sample];
         if (!(R(kDbRenderOverride) >> 16 & 1)) // DISABLE_VIEWPORT_CLAMP
             z = std::max<double>(sqi::uf(R(kPaScVportZmin0)), std::min<double>(z, sqi::uf(R(kPaScVportZmax0))));
         uint32_t nz = oz;
@@ -1601,14 +1768,14 @@ private:
         const bool zw = dc & 2 && dc & 4 && zpass && spass, sw = sen && rm >> 16 & 255;
         if (zw || sw) {
             const uint32_t z2 = zw ? nz : oz;
-            if (s.bpe == 2) {
+            if (eb == 2) {
                 abi::wr_le16(p, static_cast<uint16_t>(z2));
             } else if (wide) {
                 abi::wr_le32(p, z2), p[4] = static_cast<uint8_t>(ns);
             } else {
                 abi::wr_le32(p, flt ? z2 : z2 | (db_.stencil ? ns : old >> 24) << 24);
             }
-            cache_wrote(1, addr, s.bpe, 2);
+            cache_wrote(1, addr, eb, 2);
         }
         return zpass && spass;
     }
@@ -1738,6 +1905,7 @@ private:
         if (chip_ == Chip::kR600 && R(kCbColorControl) >> 7 & 1)
             fail("CB_COLOR_CONTROL PER_MRT_BLEND: the R600 has no per-target blending (UNVERIFIED: mesa r600_state.c:330, 412)");
         if (!kill) {
+            ms_setup();
             for (uint32_t t = 0; t < 8; ++t) cb_surface(t, cb_[t]);
             db_surface();
         }
@@ -2146,7 +2314,7 @@ private:
         const uint32_t lc = R(kPaScLineCntl);
         if (R(kPaScModeCntl) >> 2 & 1) fail("PA_SC_MODE_CNTL LINE_STIPPLE_ENABLE is not modelled");
         if (lc >> 8 & 1 || lc >> 10 & 1) fail("PA_SC_LINE_CNTL USE_BRES_CNTL and LAST_PIXEL are not modelled");
-        if (R(kPaScModeCntl) & 1 || R(kPaScAaConfig) & 3) fail("multisampling is not modelled");
+        if (ms_.on) fail("multisampled lines are not modelled");
         if ((R(kClipRectRule) & 0xffff) != 0xffff) fail("PA_SC_CLIPRECT_RULE: clip rectangles are not modelled");
         Vtx ca, cb;
         if (!cl_.off) {
@@ -2201,7 +2369,7 @@ private:
     void point(const Vtx* v, const Vtx* provoking, bool front = true, const double* dz = nullptr) {
         using namespace mm;
         ++count.points;
-        if (R(kPaScModeCntl) & 1 || R(kPaScAaConfig) & 3) fail("multisampling is not modelled");
+        if (ms_.on) fail("multisampled points are not modelled");
         if ((R(kClipRectRule) & 0xffff) != 0xffff) fail("PA_SC_CLIPRECT_RULE: clip rectangles are not modelled");
         if (!cl_.off)
             for (uint8_t p : cl_.point_planes) {

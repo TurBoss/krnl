@@ -24,7 +24,7 @@ constexpr uint32_t kPsCbufBase = kProgUnits, kVsCbufBase = kVsTexBase + kProgUni
 constexpr uint32_t kTdVsSamplerBorderRed = 0xa600;
 constexpr uint32_t kPm4DrawIndex = 0x2b, kFmt32_32_32 = 47;
 constexpr uint32_t kRegPaSuPolyOffsetFrontScale = 0x28e00;
-constexpr uint32_t kFsTwoSide = 1;
+constexpr uint32_t kFsTwoSide = 1, kFsAlphaOne = 2;
 
 // One compiled variant of a shader in VRAM (FbDev::vram_take)
 struct Program {
@@ -107,8 +107,6 @@ bool vtx_fmt(PipeFmt f, VsAttr& a) {
     return true;
 }
 
-bool integer_number(uint32_t n) { return n == kNumUint || n == kNumSint; }
-
 // --- caps ---
 
 void prog_caps(FbDev* self, abi::PipeCaps& c) {
@@ -131,7 +129,7 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
     c.max_cbuf_vec4s = isa::kKcacheConsts; // a kcache buffer: KCACHE_ADDR reaches 256 lines of 16
     c.max_point_size = gpu::fmath::bits(4095.0f), c.max_line_width = gpu::fmath::bits(4095.0f); // 12.4 radii
     c.max_aniso = 1;
-    c.sample_counts = 1;
+    c.sample_counts = 1 | 2 | 4 | 8; // PA_SC_AA_CONFIG MSAA_NUM_SAMPLES
     c.samples_bits = 64;
     c.max_xfb_components = 64; // UNVERIFIED limit of VGT_STRMOUT_VTX_STRIDE; GL's least
 }
@@ -149,14 +147,18 @@ uint32_t prog_fmt_caps(FbDev* self, PipeFmt f) {
         if (!fd.prog) c |= pipe_fmt_caps(self, f) & (abi::kFmtCapFilter | abi::kFmtCapBlend);
     }
     uint32_t db, bpe;
-    if (depth_fmt(f, db, bpe)) c |= abi::kFmtCapRender | abi::kFmtCapTexture | abi::kFmtCapFilter;
+    if (depth_fmt(f, db, bpe)) c |= abi::kFmtCapRender | abi::kFmtCapTexture | abi::kFmtCapFilter | abi::kFmtCapMultisample;
+    // resolves average the samples (CB_COLOR_CONTROL SPECIAL_RESOLVE_BOX): not of integers
+    else if ((c & abi::kFmtCapRender) && !integer_number(fd.number)) c |= abi::kFmtCapMultisample;
     return c;
 }
 
-// Every target but buffers and multisampled textures in tiles; 3D levels halve their slices
+// Every target but buffers in tiles; 3D levels halve their slices; multisampled 2D render targets of one level
 uint64_t prog_tex_size(FbDev* self, const P::Texture& t) {
     using T = abi::PipeTexTarget;
-    if (t.samples > 1 || t.target == T::kBuffer || t.target == T::kCubeArray || t.width > kMaxDim ||
+    if (t.samples > 1 && (t.target != T::k2D || t.levels != 1 || t.depth != 1 || !(prog_fmt_caps(self, t.fmt) & abi::kFmtCapMultisample)))
+        return 0;
+    if (t.target == T::kBuffer || t.target == T::kCubeArray || t.width > kMaxDim ||
         t.height > kMaxDim || t.depth > kMaxDim || (t.target == T::kCube && t.depth != 6))
         return 0;
     Surf s;
@@ -202,6 +204,7 @@ Program* build(R600Dev* d, const S::Module& m, CompileOptions& o, const char*& w
 
 void fs_options(CompileOptions& o, uint32_t key) {
     o.two_side = key & kFsTwoSide;
+    o.alpha_one = key & kFsAlphaOne;
     o.frag_rows = true, o.cbuf_resource_base = kPsCbufBase;
     o.tex_resource_base = 0, o.sampler_base = 0;
 }
@@ -309,6 +312,7 @@ struct Frame {
     Target color[P::kMaxTargets];
     Depth z;
     bool has_z = false;
+    uint32_t samples = 1;
     P::Rect clip;
 };
 
@@ -318,8 +322,8 @@ bool prepare_frame(R600Dev* d, const P::State& st, Frame& f) {
     for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
         const P::Surface& s = st.color[i];
         if (!s.valid()) continue;
-        if (s.samples > 1 || s.layers > 1 || !target_image(d, s, f.color[i].img))
-            return pipe_decline(d->base, "draw: colour target", i);
+        if (s.layers > 1 || !target_image(d, s, f.color[i].img)) return pipe_decline(d->base, "draw: colour target", i);
+        f.samples = s.samples;
         const Image& m = f.color[i].img;
         if (m.number == kNumFloat && (st.rs.flags & abi::kPipeRsClampFragColor))
             return pipe_decline(d->base, "draw: clamped float target", i);
@@ -331,7 +335,8 @@ bool prepare_frame(R600Dev* d, const P::State& st, Frame& f) {
     }
     if (st.stencil.valid()) return pipe_decline(d->base, "draw: separate stencil");
     if (st.zs.valid()) {
-        if (st.zs.samples > 1 || !depth_image(d, st.zs, f.z)) return pipe_decline(d->base, "draw: depth buffer");
+        if (!depth_image(d, st.zs, f.z)) return pipe_decline(d->base, "draw: depth buffer");
+        f.samples = st.zs.samples;
         f.has_z = any = true;
         w = w < f.z.img.width ? w : f.z.img.width, h = h < f.z.img.height ? h : f.z.img.height;
     }
@@ -586,17 +591,13 @@ void emit_target_prog(Commands& c, const Image& img, uint32_t slot) {
     c.set(kCbColor0Base + r, static_cast<uint32_t>(at >> 8));
     c.set(kCbColor0Size + r, (img.pitch / 8 - 1) | (tiles - 1) << 10);
     c.set(kCbColor0View + r, 0u);
-    c.set(kCbColor0Info + r, info);
-    c.set(kCbColor0Tile + r, static_cast<uint32_t>(at >> 8));
-    c.set(kCbColor0Frag + r, static_cast<uint32_t>(at >> 8));
-    c.set(kCbColor0Mask + r, 0u);
-    c.base_update(2u << slot);
+    emit_cb_info(c, img, slot, info);
 }
 
 void emit_depth_prog(Commands& c, const Frame& f) {
     if (!f.has_z) return c.set(kDbDepthInfo, 0u);
     const Image& z = f.z.img;
-    zs_written(&c.d, z.off, uint64_t{z.pitch} * z.rows * z.bpe);
+    zs_written(&c.d, z.off, z.bytes());
     c.set(kDbDepthBase, static_cast<uint32_t>(mc(&c.d, z.off) >> 8));
     c.set(kDbDepthSize, (z.pitch / 8 - 1) | (z.pitch * z.rows / 64 - 1) << 10);
     c.set(kDbDepthView, 0u);
@@ -899,10 +900,11 @@ bool state_supported(const FbDev* self, const P::State& st, const P::Draw& draw)
     for (uint32_t i = 0; i < st.so.ndecl; ++i)
         if (st.so.decl[i].stream || st.so.decl[i].buffer >= st.so.nbuf) return pipe_decline(*self, "draw: vertex stream");
     if (st.views > 1) return pipe_decline(*self, "draw: viewport arrays");
-    const uint32_t odd = abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth | abi::kPipeRsLineStipple |
-                         abi::kPipeRsPolyStipple | abi::kPipeRsMultisample;
-    if (st.rs.flags & odd) return pipe_decline(*self, "draw: smooth, stippled or multisampled primitives");
-    if (st.ms.alpha_to_coverage || st.ms.alpha_to_one) return pipe_decline(*self, "draw: alpha to coverage");
+    const uint32_t odd = abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth | abi::kPipeRsLineStipple | abi::kPipeRsPolyStipple;
+    if (st.rs.flags & odd) return pipe_decline(*self, "draw: smooth or stippled primitives");
+    // the coverage of DB_ALPHA_TO_MASK takes the alpha of the colour export, which alpha to one replaces
+    if (P::target_samples(st) > 1 && st.ms.alpha_to_coverage && st.ms.alpha_to_one)
+        return pipe_decline(*self, "draw: alpha to coverage and alpha to one");
     if (st.ds.bounds) return pipe_decline(*self, "draw: depth bounds");
     if (st.edge.on) return pipe_decline(*self, "draw: edge flags");
     for (uint32_t i = 0; i < P::kMaxTargets; ++i)
@@ -953,7 +955,8 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         }
     }
     const char* why = nullptr;
-    const uint32_t key = (st.rs.flags & abi::kPipeRsTwoSide) ? kFsTwoSide : 0u;
+    const uint32_t ns = P::target_samples(st);
+    const uint32_t key = ((st.rs.flags & abi::kPipeRsTwoSide) ? kFsTwoSide : 0u) | (ns > 1 && st.ms.alpha_to_one ? kFsAlphaOne : 0u);
     Program* vs = vs_program(d, vsh, *st.vs_ir, layout, decls, why);
     Program* fs = vs ? fs_program(d, fsh, *st.fs_ir, key, why) : nullptr;
     if (!vs || !fs) return pipe_decline(*self, why ? why : "draw: shader");
@@ -1035,6 +1038,8 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
         const P::Mem& m = st.so.buf[b].mem;
         if (!so_position(d, m.vram, m.vram + m.size, st.so.append, so_slot[b])) return false;
     }
+    for (uint32_t i = 0; i < P::kMaxTargets; ++i)
+        if (f.color[i].on && !ms_prepare(d, f.color[i].img)) return pipe_decline(*self, "draw: multisample state");
     hdp_flush(d);
     Commands c(*d);
     // Kcache reads go through the shader cache, relative ones through the vertex cache (UNVERIFIED in AMD documents;
@@ -1058,6 +1063,7 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     emit_ds(c, st, f, filled(draw.prim), is_r700(d->family));
     emit_viewport(c, st);
     emit_raster(c, st, draw, f, *vs);
+    emit_msaa(c, f.samples, st.rs.flags & abi::kPipeRsMultisample, st.ms.mask, st.ms.alpha_to_coverage);
     emit_programs(c, d, *vs, *fs, written);
     emit_link(c, st, *vs, *fs);
     c.set(kSxAlphaTestControl, 0u);
@@ -1112,9 +1118,10 @@ bool prog_draw(FbDev* self, P::State& st, const P::Draw& draw) {
     for (uint32_t i = 0; i < P::kMaxTargets; ++i)
         if (f.color[i].on) {
             const Image& m = f.color[i].img;
-            c.sync(kCoherCbAction | (kCoherCb0DestBase << i), m.off, uint64_t{m.pitch} * m.rows * m.bpe);
+            c.sync(kCoherCbAction | (kCoherCb0DestBase << i), m.off, m.bytes());
         }
-    if (f.has_z) c.sync(kCoherDbAction | kCoherDbDestBase, f.z.img.off, uint64_t{f.z.img.pitch} * f.z.img.rows * f.z.img.bpe);
+    if (f.has_z) c.sync(kCoherDbAction | kCoherDbDestBase, f.z.img.off, f.z.img.bytes());
+    emit_msaa(c, 1, false, ~0u, false);
     restore_engine(c);
     return c.post() || pipe_decline(*self, "draw: ring");
 }
@@ -1126,12 +1133,13 @@ bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
     if (!d->ready) return false;
     const bool all = clr.mask & abi::kPipeClearNoMasks;
     Image color[P::kMaxTargets];
-    uint32_t targets = 0, w = kMaxDim, h = kMaxDim;
+    uint32_t targets = 0, w = kMaxDim, h = kMaxDim, samples = 1;
     if (clr.mask & abi::kPipeClearColor)
         for (uint32_t i = 0; i < st.ncolor && i < P::kMaxTargets; ++i) {
             const P::Surface& s = st.color[i];
             if (!s.valid() || (!all && !(st.blend[i].color_mask & 15u))) continue;
-            if (s.samples > 1 || s.layers > 1 || !target_image(d, s, color[i])) return pipe_decline(*self, "clear: colour buffer", i);
+            if (s.layers > 1 || !target_image(d, s, color[i]) || !ms_prepare(d, color[i])) return pipe_decline(*self, "clear: colour buffer", i);
+            samples = s.samples;
             targets |= 1u << i;
             w = w < color[i].width ? w : color[i].width, h = h < color[i].height ? h : color[i].height;
         }
@@ -1141,6 +1149,7 @@ bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
     if (depth || stencil) {
         if (!depth_image(d, st.zs, z)) return pipe_decline(*self, "clear: depth buffer");
         stencil = stencil && z.stencil;
+        samples = st.zs.samples;
         w = w < z.img.width ? w : z.img.width, h = h < z.img.height ? h : z.img.height;
     }
     const uint32_t planes = stencil ? (all ? 255u : st.ds.front.writemask) : 0u;
@@ -1192,6 +1201,7 @@ bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
         c.set(kDbRenderControl, kDbZpassIncrementDisable);
         c.set(kSxAlphaTestControl, 0u);
         c.set(kPaSuScModeCntl, 0u);
+        emit_msaa(c, samples, false, ~0u, false); // every sample from the pixel centre (PA_SC_MODE_CNTL MSAA_ENABLE)
         emit_scissor(c, clip.x, clip.y, clip.x + clip.w, clip.y + clip.h);
         emit_shaders(c, d->vs_clear, d->vs_clear_gprs, d->ps_fill, d->ps_fill_gprs, 1, 0);
         c.const_buffer(true, 0, vb + 256, 1);
@@ -1206,8 +1216,9 @@ bool prog_clear(FbDev* self, P::State& st, const P::Clear& clr) {
         c.packet(kPm4DrawIndexAuto, 2);
         c.emit(6);
         c.emit(2);
-        if (col) c.sync(kCoherCbAction | kCoherCb0DestBase, color[i].off, uint64_t{color[i].pitch} * color[i].rows * color[i].bpe);
-        if (zs) c.sync(kCoherDbAction | kCoherDbDestBase, z.img.off, uint64_t{z.img.pitch} * z.img.rows * z.img.bpe);
+        if (col) c.sync(kCoherCbAction | kCoherCb0DestBase, color[i].off, color[i].bytes());
+        if (zs) c.sync(kCoherDbAction | kCoherDbDestBase, z.img.off, z.img.bytes());
+        emit_msaa(c, 1, false, ~0u, false);
         if (!c.post()) return pipe_decline(*self, "clear: ring");
         zs = false;
         targets &= ~(1u << i);
@@ -1224,6 +1235,7 @@ void init_prog(R600Dev* d) {
     b.pipe_tex_size = prog_tex_size;
     b.pipe_shader_create = prog_shader_create, b.pipe_shader_destroy = prog_shader_destroy;
     b.pipe_draw = prog_draw, b.pipe_draw_supported = prog_draw_supported, b.pipe_clear = prog_clear;
+    b.pipe_blit_region = prog_blit_region;
     b.draw_tris = nullptr;
     init_query(d);
 }
