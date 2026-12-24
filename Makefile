@@ -2949,7 +2949,7 @@ QCOM_ADRENO_SRCS := driver chip hfi rpmh mmu gmu gpu layout cs fmt desc border i
 QCOM_ADRENO_OBJS := $(patsubst %,$(USER_DIR)/fb_qcom_adreno_%.o,$(QCOM_ADRENO_SRCS))
 BCM_V3D_OBJS := $(patsubst %,$(USER_DIR)/fb_bcm_v3d_%.o,driver device mem job selftest arena batch pipe texture state cl_decode qpu tiling \
 	draw clear blit query cg_isel cg_ra cg_sched)
-VIVANTE_GC_OBJS := $(patsubst %,$(USER_DIR)/fb_vivante_gc_%.o,driver hwdb device mem batch selftest)
+VIVANTE_GC_OBJS := $(patsubst %,$(USER_DIR)/fb_vivante_gc_%.o,driver hwdb device mem batch selftest cg)
 NVIDIA_TEGRA_SRCS := driver core_krnl mem_krnl accel2d soc mmu host1x device gr2d dc hdmi ddc disp_clk \
 	gr3d_tex gr3d_job gr3d_prog gr3d_draw gr3d_pipe gr3d_fallback fp/gfp_emit fp/gfp_front fp/gfp_opt fp/gfp_sched vp/compile vp/emit vp/ra
 NVIDIA_TEGRA_OBJS := $(patsubst %,$(USER_DIR)/fb_nvidia_tegra_%.o,$(NVIDIA_TEGRA_SRCS))
@@ -3001,8 +3001,8 @@ FB_OBJS_sgi-impact := $(SGI_IMPACT_OBJS)
 FB_PROBE_sgi-impact := X(kPlatformSgiImpact,probe_sgi_impact)
 FB_OBJS_samsung-magic2-fb := $(USER_DIR)/fb_samsung_magic2_fb.o
 FB_PROBE_samsung-magic2-fb := X(kPlatformMagicst2Fb,probe_samsung_magic2_fb)
-# Not probed yet: gets FB_RENDER_vivante-gc with its platform kind
 FB_OBJS_vivante-gc := $(VIVANTE_GC_OBJS)
+FB_RENDER_vivante-gc := X(attach_vivante_gc,kOnPlatformFb|kOnBootFb)
 
 FB_PLATFORM_OBJS := $(foreach d,$(FB_PLATFORM_$(ARCH)),$(FB_OBJS_$(d)))
 $(USER_DIR)/fb_probe.o: private USER_CXXFLAGS += '-DFB_PLATFORM_DRIVERS(X)=$(foreach d,$(FB_PLATFORM_$(ARCH)),$(FB_PROBE_$(d)))' \
@@ -3276,8 +3276,8 @@ BCM_V3D_HDRS := $(wildcard gpu/drivers/bcm-v3d/*.h) include/hal/bcm_mbox.h gpu/c
 $(USER_DIR)/fb_bcm_v3d_%.o: gpu/drivers/bcm-v3d/%.cc $(BCM_V3D_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@
-VIVANTE_GC_HDRS := $(wildcard gpu/drivers/vivante-gc/*.h) gpu/core/util/range_heap.h $(FB_DRV_H) $(ABI_HDRS) \
-	user/common/hwio.h user/common/klog.h user/common/ring_client.h user/common/vec.h
+VIVANTE_GC_HDRS := $(wildcard gpu/drivers/vivante-gc/*.h) gpu/core/util/range_heap.h gpu/core/shader/ir.h $(FB_DRV_H) $(ABI_HDRS) \
+	user/common/hwio.h user/common/klog.h user/common/ring_client.h user/common/pci_client.h user/common/vec.h
 $(USER_DIR)/fb_vivante_gc_%.o: gpu/drivers/vivante-gc/%.cc $(VIVANTE_GC_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Igpu -c $< -o $@

@@ -1,0 +1,702 @@
+// Host test of the Vivante GC shader compiler: random IR modules compiled for several core generations, run on the
+// instruction simulator and compared with the IR interpreter, then a mutation check of the comparison
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "core/shader/interp.h"
+#include "drivers/vivante-gc/cg.h"
+#include "drivers/vivante-gc/isa.h"
+#include "drivers/vivante-gc/test/gc_sim.h"
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace usr {
+void* malloc(size_t n) { return std::malloc(n); }
+void free(void* p) { std::free(p); }
+} // namespace usr
+
+namespace sh = gpu::shader;
+namespace ip = gpu::shader::interp;
+using fb::viv::Shader;
+using fb::viv::ShaderLimits;
+
+namespace {
+
+std::vector<uint32_t> live_bits(const uint32_t w[4], uint32_t live_lanes);
+
+uint32_t g_checks = 0, g_fails = 0;
+bool g_verbose = false;
+
+bool check(bool ok, const std::string& what) {
+    ++g_checks;
+    if (!ok && ++g_fails < 30) std::printf("FAIL %s\n", what.c_str());
+    return ok;
+}
+
+uint32_t f2u(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+}
+float u2f(uint32_t u) {
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
+// What a component holds, for choosing operands and comparing results
+enum class Ty : uint8_t { kNone, kExact, kApprox, kInt, kBool };
+
+struct Core {
+    const char* name;
+    ShaderLimits lim;
+};
+
+std::vector<Core> cores() {
+    std::vector<Core> v;
+    ShaderLimits l;
+    l.halti = -1, l.temps = 64, l.uniforms = 168, l.instructions = 4096, l.varyings = 8;
+    v.push_back({"pre-HALTI without sign/floor/ceil and sqrt/trig", l});
+    l.halti = 0, l.sign_floor_ceil = l.sqrt_trig = true;
+    v.push_back({"HALTI0 (GC2000)", l});
+    l.halti = 2, l.uniforms = 256;
+    v.push_back({"HALTI2", l});
+    l.halti = 5, l.fast_transcendentals = true, l.one_const_limit = false, l.uniforms = 320, l.varyings = 16;
+    v.push_back({"HALTI5 (GC7000)", l});
+    return v;
+}
+
+// Random module with the types of all values tracked, so that results compare exactly where both sides compute
+// the same IEEE operations and within a tolerance after transcendental ones
+struct Gen {
+    std::mt19937& rng;
+    const ShaderLimits& lim;
+    sh::Module m;
+    bool fs;
+    uint32_t temps = 0, cbuf_vec4s = 0;
+    std::vector<uint32_t> in_idx, out_idx;
+    std::vector<Ty> ty;      // 4 per temp
+    std::vector<Ty> out_ty;  // 4 per output
+    std::vector<bool> reserved; // loop counters and flags of the enclosing loops
+    uint32_t depth = 0, loops = 0;
+    bool killed = false;
+    uint32_t budget = 0;
+
+    Gen(std::mt19937& r, const ShaderLimits& l, bool frag) : rng(r), lim(l), fs(frag) {}
+
+    // only the sources the op takes
+    sh::Inst& emit(sh::Op op, const sh::Dst& d = {}, const sh::Src& x = {}, const sh::Src& y = {}, const sh::Src& z = {}) {
+        sh::Inst& in = m.emit(op, d, x, y, z);
+        for (uint32_t i = sh::op_info(op).srcs; i < 3; ++i) in.src[i] = {};
+        return in;
+    }
+    uint32_t rnd(uint32_t n) { return static_cast<uint32_t>(rng() % n); }
+    bool chance(uint32_t pct) { return rnd(100) < pct; }
+
+    Ty& t(uint32_t r, uint32_t c) { return ty[r * 4 + c]; }
+
+    // A source whose swizzled components all have type `want` (kExact also takes immediates and constants)
+    bool pick(Ty want, sh::Src& s, bool allow_approx = false) {
+        auto ok = [&](Ty have) { return have == want || (allow_approx && want == Ty::kExact && have == Ty::kApprox); };
+        for (int tries = 0; tries < 40; ++tries) {
+            const uint32_t kind = rnd(10);
+            if (want == Ty::kExact && kind < 2) {
+                s = sh::isrc(in_idx[rnd(static_cast<uint32_t>(in_idx.size()))], static_cast<uint8_t>(rng()));
+                return true;
+            }
+            if (want == Ty::kExact && kind == 2) {
+                s = sh::csrc(0, rnd(cbuf_vec4s), static_cast<uint8_t>(rng()));
+                return true;
+            }
+            if ((want == Ty::kExact || want == Ty::kInt) && kind == 3) {
+                const uint32_t i = want == Ty::kInt ? m.imm_u(rng() % 64, rng() % 9, 0xfffffffdu, rng() % 1000)
+                                   : chance(50)      ? m.imm_f(0.5f, -2.0f, 3.0f, 0.25f)
+                                                     : m.imm_f(1.5f, 1.5f, 1.5f, 1.5f);
+                s = sh::msrc(i, static_cast<uint8_t>(rng()));
+                return true;
+            }
+            const uint32_t r = rnd(temps);
+            uint8_t comps[4];
+            uint32_t n = 0;
+            for (uint32_t c = 0; c < 4; ++c)
+                if (ok(t(r, c))) comps[n++] = static_cast<uint8_t>(c);
+            if (!n) continue;
+            s = sh::rsrc(r, sh::swz(comps[rnd(n)], comps[rnd(n)], comps[rnd(n)], comps[rnd(n)]));
+            return true;
+        }
+        return false;
+    }
+    void mods(sh::Src& s) {
+        if (s.file == sh::File::kImm && chance(50)) return;
+        s.neg = chance(25), s.abs = chance(15);
+        if (s.abs) s.neg = chance(30);
+    }
+    uint8_t mask() {
+        const uint8_t mk = static_cast<uint8_t>(1 + rnd(15));
+        return mk;
+    }
+    uint32_t dst_temp() {
+        uint32_t r = rnd(temps);
+        while (reserved[r]) r = (r + 1) % temps;
+        return r;
+    }
+    void set(uint32_t r, uint8_t mk, Ty v) {
+        for (uint32_t c = 0; c < 4; ++c)
+            if (mk >> c & 1) t(r, c) = v;
+    }
+
+    void float_op() {
+        // exact-preserving ones
+        static constexpr sh::Op kExactOps[] = {sh::Op::kMov, sh::Op::kAdd, sh::Op::kMul, sh::Op::kMin, sh::Op::kMax,
+                                               sh::Op::kFloor, sh::Op::kCeil, sh::Op::kFract, sh::Op::kTrunc,
+                                               sh::Op::kRound, sh::Op::kSign};
+        const sh::Op op = kExactOps[rnd(sizeof kExactOps / sizeof kExactOps[0])];
+        const uint32_t n = sh::op_info(op).srcs;
+        sh::Src a, b;
+        if (!pick(Ty::kExact, a) || (n > 1 && !pick(Ty::kExact, b))) return;
+        mods(a), mods(b);
+        const uint32_t r = dst_temp();
+        const uint8_t mk = mask();
+        sh::Inst& in = emit(op, sh::rdst(r, mk), a, n > 1 ? b : sh::Src{});
+        in.dst.sat = chance(15);
+        set(r, mk, Ty::kExact);
+    }
+    // Results that both sides round differently go to outputs only
+    void approx_op() {
+        static constexpr sh::Op kOps[] = {sh::Op::kRcp, sh::Op::kRsq, sh::Op::kSqrt, sh::Op::kExp2, sh::Op::kLog2,
+                                          sh::Op::kSin, sh::Op::kCos, sh::Op::kPow, sh::Op::kDiv, sh::Op::kMad,
+                                          sh::Op::kDp2, sh::Op::kDp3, sh::Op::kDp4};
+        const sh::Op op = kOps[rnd(sizeof kOps / sizeof kOps[0])];
+        if ((op == sh::Op::kSin || op == sh::Op::kCos) && !lim.sqrt_trig) return;
+        sh::Src a, b, c;
+        if (!pick(Ty::kExact, a) || !pick(Ty::kExact, b) || !pick(Ty::kExact, c)) return;
+        mods(a), mods(b), mods(c);
+        if (op == sh::Op::kRsq || op == sh::Op::kSqrt || op == sh::Op::kLog2 || op == sh::Op::kPow) a.abs = true, a.neg = false;
+        if (op == sh::Op::kPow) {
+            // the IR leaves pow(0, y <= 0) undefined: bases from 0.25 on
+            const uint32_t r = dst_temp();
+            emit(sh::Op::kMax, sh::rdst(r), a, sh::msrc(m.imm_f(0.25f, 0.25f, 0.25f, 0.25f)));
+            set(r, 0xf, Ty::kExact);
+            a = sh::rsrc(r, static_cast<uint8_t>(rng()));
+        }
+        if (op == sh::Op::kSin || op == sh::Op::kCos) {
+            // keep the argument small: the cores scale it before the unit
+            const uint32_t r = dst_temp();
+            emit(sh::Op::kFract, sh::rdst(r), a);
+            set(r, 0xf, Ty::kExact);
+            a = sh::rsrc(r, static_cast<uint8_t>(rng()));
+            a.neg = chance(50);
+        }
+        const uint32_t o = out_idx[rnd(static_cast<uint32_t>(out_idx.size()))];
+        const uint8_t mk = static_cast<uint8_t>(m.outputs[o].sem == sh::Sem::kDepth ? 1 : mask());
+        sh::Inst& in = emit(op, sh::odst(o, mk), a, b, c);
+        in.dst.sat = chance(15);
+        for (uint32_t k = 0; k < 4; ++k)
+            if (mk >> k & 1) out_ty[o * 4 + k] = depth ? Ty::kNone : Ty::kApprox;
+    }
+    void compare_op() {
+        static constexpr sh::Op kOps[] = {sh::Op::kSlt, sh::Op::kSle, sh::Op::kSeq, sh::Op::kSne, sh::Op::kSge, sh::Op::kSgt};
+        sh::Src a, b;
+        if (!pick(Ty::kExact, a) || !pick(Ty::kExact, b)) return;
+        mods(a), mods(b);
+        const uint32_t r = dst_temp();
+        const uint8_t mk = mask();
+        emit(kOps[rnd(6)], sh::rdst(r, mk), a, b);
+        set(r, mk, Ty::kBool);
+    }
+    void select_op() {
+        sh::Src s, a, b;
+        const Ty kind = lim.ints() && chance(40) ? Ty::kInt : Ty::kExact;
+        if (!pick(Ty::kBool, s) || !pick(kind, a) || !pick(kind, b)) return;
+        if (kind == Ty::kExact) mods(a), mods(b);
+        const uint32_t r = dst_temp();
+        const uint8_t mk = mask();
+        emit(sh::Op::kSel, sh::rdst(r, mk), s, a, b).dst.sat = kind == Ty::kExact && chance(20);
+        set(r, mk, kind);
+    }
+    void int_op() {
+        static constexpr sh::Op kOps[] = {sh::Op::kIAdd, sh::Op::kISub, sh::Op::kINeg, sh::Op::kIAbs, sh::Op::kIMul,
+                                          sh::Op::kIMin, sh::Op::kIMax, sh::Op::kUMin, sh::Op::kUMax, sh::Op::kShl,
+                                          sh::Op::kIShr, sh::Op::kUShr, sh::Op::kAnd, sh::Op::kOr, sh::Op::kXor,
+                                          sh::Op::kNot, sh::Op::kILt, sh::Op::kIGe, sh::Op::kIEq, sh::Op::kINe,
+                                          sh::Op::kULt, sh::Op::kUGe, sh::Op::kI2F, sh::Op::kU2F, sh::Op::kF2I,
+                                          sh::Op::kF2U};
+        const sh::Op op = kOps[rnd(sizeof kOps / sizeof kOps[0])];
+        const bool from_float = op == sh::Op::kF2I || op == sh::Op::kF2U;
+        sh::Src a, b;
+        if (!pick(from_float ? Ty::kExact : Ty::kInt, a) || !pick(Ty::kInt, b)) return;
+        if (from_float) mods(a);
+        const uint32_t r = dst_temp();
+        const uint8_t mk = mask();
+        emit(op, sh::rdst(r, mk), a, b);
+        const bool cmp = op >= sh::Op::kILt && op <= sh::Op::kUGe;
+        set(r, mk, cmp ? Ty::kBool : op == sh::Op::kI2F || op == sh::Op::kU2F ? Ty::kExact : Ty::kInt);
+    }
+    void bool_logic() {
+        static constexpr sh::Op kOps[] = {sh::Op::kAnd, sh::Op::kOr, sh::Op::kXor, sh::Op::kNot};
+        const sh::Op op = kOps[rnd(4)];
+        sh::Src a, b;
+        if (!pick(Ty::kBool, a) || !pick(Ty::kBool, b)) return;
+        const uint32_t r = dst_temp();
+        const uint8_t mk = mask();
+        emit(op, sh::rdst(r, mk), a, b);
+        set(r, mk, Ty::kBool);
+    }
+    void to_output() {
+        const uint32_t o = out_idx[rnd(static_cast<uint32_t>(out_idx.size()))];
+        const bool depth_out = m.outputs[o].sem == sh::Sem::kDepth;
+        const Ty kind = lim.ints() && !depth_out && chance(30) ? (chance(50) ? Ty::kInt : Ty::kBool) : Ty::kExact;
+        sh::Src a;
+        if (!pick(kind, a)) return;
+        if (kind == Ty::kExact) mods(a);
+        const uint8_t mk = static_cast<uint8_t>(depth_out ? 1 : mask());
+        sh::Inst& in = emit(sh::Op::kMov, sh::odst(o, mk), a);
+        in.dst.sat = kind == Ty::kExact && chance(20);
+        for (uint32_t k = 0; k < 4; ++k)
+            if (mk >> k & 1) out_ty[o * 4 + k] = depth ? Ty::kNone : kind;
+    }
+    void derivative() {
+        if (!fs || depth || killed) return;
+        sh::Src a;
+        if (!pick(Ty::kExact, a)) return;
+        const uint32_t r = dst_temp();
+        const uint8_t mk = mask();
+        emit(chance(50) ? sh::Op::kDdx : sh::Op::kDdy, sh::rdst(r, mk), a);
+        set(r, mk, Ty::kExact);
+    }
+
+    // Types of a block's writes merge with those before it
+    void merge(const std::vector<Ty>& before, const std::vector<Ty>& out_before) {
+        for (size_t i = 0; i < ty.size(); ++i)
+            if (ty[i] != before[i]) ty[i] = Ty::kNone;
+        for (size_t i = 0; i < out_ty.size(); ++i)
+            if (out_ty[i] != out_before[i]) out_ty[i] = Ty::kNone;
+    }
+
+    void block(uint32_t n) {
+        for (uint32_t i = 0; i < n && budget; ++i, --budget) {
+            const uint32_t k = rnd(100);
+            if (k < 30) float_op();
+            else if (k < 42) approx_op();
+            else if (k < 52) compare_op();
+            else if (k < 60) select_op();
+            else if (k < 70 && lim.ints()) int_op();
+            else if (k < 73 && lim.ints()) bool_logic();
+            else if (k < 80) to_output();
+            else if (k < 83) derivative();
+            else if (k < 88 && depth < 3) if_block();
+            else if (k < 91 && depth < 2 && loops < 3) loop_block();
+            else if (k < 93 && fs) kill();
+            else float_op();
+        }
+    }
+    void if_block() {
+        sh::Src c;
+        if (!pick(Ty::kBool, c)) return;
+        const std::vector<Ty> before = ty, out_before = out_ty;
+        emit(sh::Op::kIf, {}, c);
+        ++depth;
+        block(1 + rnd(5));
+        if (chance(50)) {
+            // the else block starts from the types before the if
+            const std::vector<Ty> then_ty = ty, then_out = out_ty;
+            ty = before, out_ty = out_before;
+            emit(sh::Op::kElse);
+            block(1 + rnd(5));
+            merge(then_ty, then_out);
+        }
+        --depth;
+        emit(sh::Op::kEndIf);
+        merge(before, out_before);
+    }
+    // counter c from 0 to n with the exit test on top: at least one round
+    void loop_block() {
+        const uint32_t c = dst_temp(), flag = dst_temp();
+        if (c == flag) return;
+        uint32_t free_temps = 0;
+        for (uint32_t r = 0; r < temps; ++r) free_temps += !reserved[r];
+        if (free_temps < 4) return;
+        const std::vector<Ty> before = ty, out_before = out_ty;
+        const uint32_t zero = m.imm_f(0, 0, 0, 0), one = m.imm_f(1, 1, 1, 1);
+        const uint32_t limit = m.imm_f(static_cast<float>(1 + rnd(4)), 0, 0, 0);
+        emit(sh::Op::kMov, sh::rdst(c, 1), sh::msrc(zero));
+        t(c, 0) = Ty::kNone;
+        emit(sh::Op::kLoop);
+        ++depth, ++loops;
+        emit(sh::Op::kAdd, sh::rdst(c, 1), sh::rsrc(c, sh::swz_rep(0)), sh::msrc(one));
+        emit(sh::Op::kSge, sh::rdst(flag, 1), sh::rsrc(c, sh::swz_rep(0)), sh::msrc(limit, sh::swz_rep(0)));
+        t(flag, 0) = Ty::kNone;
+        emit(sh::Op::kIf, {}, sh::rsrc(flag, sh::swz_rep(0)));
+        emit(sh::Op::kBreak);
+        emit(sh::Op::kEndIf);
+        reserved[c] = reserved[flag] = true;
+        block(1 + rnd(4));
+        reserved[c] = reserved[flag] = false;
+        emit(sh::Op::kEndLoop);
+        --depth, --loops;
+        merge(before, out_before);
+    }
+    void kill() {
+        sh::Src c;
+        if (!pick(Ty::kBool, c)) return;
+        emit(sh::Op::kKill, {}, c);
+        killed = true;
+    }
+
+    bool build(uint32_t len) {
+        m.stage = fs ? sh::Stage::kFragment : sh::Stage::kVertex;
+        const uint32_t ins = 1 + rnd(4);
+        if (fs && chance(50)) in_idx.push_back(m.input(sh::Sem::kFragCoord));
+        for (uint32_t i = 0; i < ins; ++i)
+            in_idx.push_back(m.input(fs ? sh::Sem::kTexCoord : sh::Sem::kGeneric, static_cast<uint8_t>(i)));
+        if (fs) {
+            out_idx.push_back(m.output(sh::Sem::kColor, 0));
+            if (chance(20)) out_idx.push_back(m.output(sh::Sem::kDepth, 0, 1));
+        } else {
+            out_idx.push_back(m.output(sh::Sem::kPosition));
+            for (uint32_t i = 0, n = 1 + rnd(3); i < n; ++i) out_idx.push_back(m.output(sh::Sem::kGeneric, static_cast<uint8_t>(i)));
+        }
+        out_ty.assign(m.outputs.size() * 4, Ty::kNone);
+        cbuf_vec4s = 2 + rnd(6);
+        m.cbuf(0, cbuf_vec4s);
+        temps = 4 + rnd(8);
+        m.temp(temps);
+        ty.assign(size_t{temps} * 4, Ty::kNone);
+        reserved.assign(temps, false);
+        // every temp starts with a value
+        for (uint32_t r = 0; r < temps; ++r) {
+            sh::Src a;
+            pick(Ty::kExact, a);
+            emit(sh::Op::kMov, sh::rdst(r), a);
+            set(r, 0xf, Ty::kExact);
+        }
+        if (lim.ints())
+            for (uint32_t r = 0; r < 2; ++r) {
+                emit(sh::Op::kMov, sh::rdst(r), sh::msrc(m.imm_u(rng() % 100, 7, 0xffffff00u, rng())));
+                set(r, 0xf, Ty::kInt);
+            }
+        budget = len;
+        block(len);
+        for (uint32_t o : out_idx) // outputs get something exact at the end too
+            for (uint32_t k = 0; k < 4; ++k)
+                if (out_ty[o * 4 + k] == Ty::kNone && chance(50)) {
+                    sh::Src a;
+                    if (!pick(Ty::kExact, a)) continue;
+                    emit(sh::Op::kMov, sh::odst(o, static_cast<uint8_t>(1u << k)), a);
+                    out_ty[o * 4 + k] = Ty::kExact;
+                }
+        const char* err = nullptr;
+        if (!sh::validate(m, &err)) {
+            check(false, std::string("generated module invalid: ") + (err ? err : "?"));
+            return false;
+        }
+        return true;
+    }
+};
+
+// Lane values: four lanes of a 2x2 quad
+float lane_val(uint32_t lane, uint32_t i, uint32_t c) {
+    return 0.25f * static_cast<float>(lane) - 1.25f + 0.375f * static_cast<float>(c) + 0.5f * static_cast<float>(i % 3) -
+           0.0625f * static_cast<float>((lane * 7 + c * 3 + i) % 5);
+}
+
+bool close(uint32_t got, uint32_t want, Ty kind) {
+    if (got == want || kind == Ty::kNone) return true;
+    if (kind == Ty::kInt || kind == Ty::kBool) return false;
+    const float g = u2f(got), w = u2f(want);
+    if (std::isnan(g) && std::isnan(w)) return true;
+    if (kind == Ty::kExact) return g == w; // +0 and -0
+    // floor, ceil, trunc and round built from frc keep no sign of zero: its reciprocal may be either infinity
+    if (std::isinf(g) || std::isinf(w)) return std::fabs(g) > 1e30f && std::fabs(w) > 1e30f;
+    return std::fabs(g - w) <= 2e-3f * std::fmax(std::fabs(g), std::fabs(w)) + 2e-3f;
+}
+
+struct Result {
+    uint32_t done = 0;
+    std::vector<uint32_t> out; // (o * 4 + c) * 4 + lane
+};
+
+void interp_run(const sh::Module& m, const std::vector<uint32_t>& cbuf, Result& r) {
+    ip::Program* p = ip::create(m);
+    ip::Machine mach;
+    mach.bind(p);
+    mach.set_cbuf(0, reinterpret_cast<const uint8_t*>(cbuf.data()), cbuf.size() * 4);
+    for (uint32_t i = 0; i < m.inputs.size(); ++i)
+        for (uint32_t c = 0; c < 4; ++c)
+            for (uint32_t l = 0; l < 4; ++l) mach.in(i)->v[c][l] = f2u(lane_val(l, i, c));
+    r.done = mach.run(0xf, m.stage == sh::Stage::kFragment);
+    r.out.assign(m.outputs.size() * 16, 0);
+    for (uint32_t o = 0; o < m.outputs.size(); ++o)
+        for (uint32_t c = 0; c < 4; ++c)
+            for (uint32_t l = 0; l < 4; ++l) r.out[(o * 4 + c) * 4 + l] = mach.out(o)->v[c][l];
+    ip::destroy(p);
+}
+
+gcsim::Config sim_config(const ShaderLimits& l) {
+    gcsim::Config c;
+    c.halti = l.halti, c.fast_transcendentals = l.fast_transcendentals, c.sign_floor_ceil = l.sign_floor_ceil;
+    c.sqrt_trig = l.sqrt_trig, c.one_const_limit = l.one_const_limit, c.temps = l.temps, c.uniforms = l.uniforms;
+    return c;
+}
+
+bool sim_run(const ShaderLimits& l, const sh::Module& m, const Shader& s, const uint32_t* code,
+             const std::vector<uint32_t>& cbuf, Result& r, std::string* err) {
+    gcsim::Machine sim;
+    sim.cfg = sim_config(l);
+    sim.uniforms.assign(size_t{s.uniforms} * 4, 0);
+    for (uint32_t i = 0; i < cbuf.size(); ++i) sim.uniforms[s.cbuf_base[0] * 4 + i] = cbuf[i];
+    for (uint32_t i = 0; i < s.imm.size(); ++i) sim.uniforms[s.imm_base * 4 + i] = s.imm[i];
+    sim.reset();
+    for (uint32_t i = 0; i < m.inputs.size(); ++i)
+        for (uint32_t c = 0; c < 4; ++c)
+            for (uint32_t ln = 0; ln < 4; ++ln) sim.reg(s.in_reg[i], c, ln) = f2u(lane_val(ln, i, c));
+    const bool ok = sim.run(code, s.instructions(), 0xf);
+    if (!ok && err) *err = sim.errors.empty() ? "budget" : sim.errors[0];
+    r.done = 0xf & ~sim.killed;
+    r.out.assign(m.outputs.size() * 16, 0);
+    for (uint32_t o = 0; o < m.outputs.size(); ++o)
+        for (uint32_t c = 0; c < 4; ++c)
+            for (uint32_t ln = 0; ln < 4; ++ln) r.out[(o * 4 + c) * 4 + ln] = sim.reg(s.out_reg[o], c, ln);
+    return ok;
+}
+
+// Lanes and components where the two runs differ
+uint32_t differences(const Gen& g, const Result& a, const Result& b, std::string* first) {
+    uint32_t n = 0;
+    if (a.done != b.done) {
+        if (first && first->empty()) *first = "killed lanes " + std::to_string(a.done) + " vs " + std::to_string(b.done);
+        ++n;
+    }
+    for (uint32_t o = 0; o < g.m.outputs.size(); ++o)
+        for (uint32_t c = 0; c < 4; ++c)
+            for (uint32_t l = 0; l < 4; ++l) {
+                if (!(a.done & b.done & 1u << l)) continue;
+                const uint32_t i = (o * 4 + c) * 4 + l;
+                if (close(a.out[i], b.out[i], g.out_ty[o * 4 + c])) continue;
+                if (first && first->empty()) {
+                    char buf[160];
+                    std::snprintf(buf, sizeof buf, "output %u.%c lane %u: 0x%08x (%g) vs 0x%08x (%g)", o, "xyzw"[c], l,
+                                  a.out[i], u2f(a.out[i]), b.out[i], u2f(b.out[i]));
+                    *first = buf;
+                }
+                ++n;
+            }
+    return n;
+}
+
+void dump(const sh::Module& m, const Shader& s) {
+    std::vector<char> buf(1 << 16);
+    sh::dump(m, buf.data(), buf.size());
+    std::printf("%s", buf.data());
+    for (uint32_t i = 0; i < s.instructions(); ++i) std::printf("  %3u: %s\n", i, gcsim::disasm(s.code.data() + i * 4).c_str());
+}
+
+struct Stats {
+    uint32_t modules = 0, compiled = 0, declined = 0, instructions = 0, mutants = 0, caught = 0;
+};
+
+void random_modules(const Core& core, uint32_t count, uint32_t seed, Stats& st) {
+    std::mt19937 rng(seed);
+    for (uint32_t n = 0; n < count; ++n) {
+        Gen g(rng, core.lim, n & 1);
+        if (!g.build(8 + g.rnd(40))) continue;
+        ++st.modules;
+        Shader s;
+        const char* why = fb::viv::cg_compile(core.lim, g.m, s);
+        if (why) {
+            ++st.declined;
+            if (g_verbose) {
+                std::printf("  declined: %s\n", why);
+                dump(g.m, s);
+            }
+            // only declines the generator cannot avoid
+            check(!core.lim.ints() || std::string(why) == "too many temps", std::string(core.name) + " declined: " + why);
+            continue;
+        }
+        ++st.compiled, st.instructions += s.instructions();
+        std::vector<uint32_t> cbuf(g.cbuf_vec4s * 4);
+        for (uint32_t i = 0; i < cbuf.size(); ++i) cbuf[i] = f2u(static_cast<float>(static_cast<int>(rng() % 33) - 16) * 0.125f);
+        Result want, got;
+        interp_run(g.m, cbuf, want);
+        std::string err, first;
+        const bool ran = sim_run(core.lim, g.m, s, s.code.data(), cbuf, got, &err);
+        const uint32_t diff = ran ? differences(g, want, got, &first) : 1;
+        if (!check(ran && !diff, std::string(core.name) + " module " + std::to_string(n) + ": " + (ran ? first : err))) {
+            if (g_fails < 4 || g_verbose) dump(g.m, s);
+            continue;
+        }
+        // Mutation check: one flipped bit of the code has to show in the results or the simulator's checks. Bits that
+        // only touch dead instructions or dead lanes make equivalent mutants: a probe finds the live ones first.
+        auto alters = [&](const std::vector<uint32_t>& code) {
+            Result r;
+            std::string e;
+            return !sim_run(core.lim, g.m, s, code.data(), cbuf, r, &e) || differences(g, got, r, nullptr) != 0;
+        };
+        for (uint32_t k = 0, tries = 0; k < 3 && tries < 24; ++tries) {
+            std::vector<uint32_t> bad(s.code.begin(), s.code.end());
+            const uint32_t at = g.rnd(s.instructions());
+            std::memset(bad.data() + 4 * at, 0, 16);
+            if (!alters(bad)) continue;
+            uint32_t lanes = 0;
+            for (uint32_t c = 0; c < 4; ++c) {
+                std::copy(s.code.begin() + 4 * at, s.code.begin() + 4 * at + 4, bad.begin() + 4 * at);
+                bad[4 * at] &= ~(1u << (23 + c));
+                if (s.code[4 * at] >> (23 + c) & 1 ? alters(bad) : true) lanes |= 1u << c;
+            }
+            std::copy(s.code.begin() + 4 * at, s.code.begin() + 4 * at + 4, bad.begin() + 4 * at);
+            const std::vector<uint32_t> live = live_bits(s.code.data() + 4 * at, lanes);
+            const uint32_t bit = at * 128 + live[g.rnd(static_cast<uint32_t>(live.size()))];
+            bad[bit / 32] ^= 1u << (bit % 32);
+            ++k;
+            Result mut;
+            std::string e2;
+            const bool ok2 = sim_run(core.lim, g.m, s, bad.data(), cbuf, mut, &e2);
+            ++st.mutants;
+            if (!ok2 || differences(g, got, mut, nullptr)) ++st.caught;
+            else if (std::getenv("CG_SURVIVORS"))
+                std::printf("survivor bit %u of %u/%u: %s\n", bit % 128, at, s.instructions(),
+                            gcsim::disasm(s.code.data() + 4 * at).c_str());
+        }
+    }
+}
+
+// Bits of one instruction the hardware reads: the mutation check flips only these
+std::vector<uint32_t> live_bits(const uint32_t w[4], uint32_t live_lanes) {
+    namespace D = gcsim::detail;
+    const D::u128 v = D::pack(w);
+    const uint32_t op = D::field(v, 0, 5) | D::field(v, 80, 80) << 6;
+    const D::OpInfo& oi = D::op_table()[op];
+    std::vector<uint32_t> b;
+    auto range = [&](unsigned lo, unsigned hi) {
+        for (unsigned i = lo; i <= hi; ++i) b.push_back(i);
+    };
+    // RMODE counts where the compiler sets it (rtz factors); PMODE is outside the model (UNVERIFIED)
+    range(0, 10), b.push_back(80), b.push_back(53), range(94, 95);
+    if (oi.flags & D::F_DST) b.push_back(11);
+    const bool cf = oi.form == D::Form::Branch || oi.form == D::Form::Call;
+    const uint32_t mask = D::field(v, 12, 12) ? D::field(v, 23, 26) & live_lanes : 0;
+    if (mask) {
+        range(12, 12), range(16, 22);
+        for (unsigned c = 0; c < 4; ++c)
+            if (live_lanes >> c & 1) b.push_back(23 + c);
+    }
+    if (oi.form >= D::Form::TexSrc0MaybeSrc2) range(27, 42);
+    else if (!cf && D::field(v, 32, 33)) range(32, 33);
+    if (cf) range(103, 117);
+    const bool all = oi.cls == D::DP2 || oi.cls == D::DP3 || oi.cls == D::DP4 || cf || oi.form == D::Form::Kill;
+    for (unsigned k = 0; k < 3; ++k) {
+        const D::SrcPos& p = D::kSrcPos[k];
+        b.push_back(p.use);
+        if (!D::field(v, p.use, p.use) || (cf && k == 2)) continue;
+        // swizzle lanes the op reads; inline immediates keep their whole payload there. Address modes only add a0,
+        // which no generated module sets.
+        const bool imm = D::field(v, p.rgroup, p.rgroup + 2) == 7;
+        range(p.reg, p.reg + 8), b.push_back(p.neg), b.push_back(p.abs), range(p.rgroup, p.rgroup + 2);
+        if (imm) b.push_back(p.amode), b.push_back(p.amode + 1), b.push_back(p.amode + 2);
+        const uint32_t lanes = imm || all ? 0xf : (oi.flags & D::F_SCALAR) ? 1 : mask;
+        for (unsigned c = 0; c < 4; ++c)
+            if (lanes >> c & 1) range(p.swiz + 2 * c, p.swiz + 2 * c + 1);
+    }
+    return b;
+}
+
+// Encodings against instructions of the blob as Mesa's disassembler test lists them (src/etnaviv/isa/tests/disasm.cpp)
+void encodings() {
+    namespace I = fb::viv::isa;
+    struct Case {
+        I::Inst in;
+        uint32_t want[4];
+        const char* what;
+    };
+    auto mk = [](I::Opc op, I::Dst d, I::Src s0, I::Src s1, I::Src s2) {
+        I::Inst in;
+        in.op = op, in.dst = d, in.src[0] = s0, in.src[1] = s1, in.src[2] = s2;
+        return in;
+    };
+    const uint8_t xxxx = I::swiz_rep(0), yyyy = I::swiz_rep(1);
+    std::vector<Case> cs = {
+        {mk(I::Opc::kAdd, I::temp_dst(0, 1), I::temp(1, xxxx), {}, I::temp(0, xxxx)), {0x00801001, 0x00001804, 0, 8},
+         "disasm.cpp:125 add"},
+        {mk(I::Opc::kMul, I::temp_dst(0, 1), I::temp(1, xxxx), I::temp(0, xxxx), {}), {0x00801003, 0x00001804, 0x40, 0},
+         "disasm.cpp:127 mul"},
+        {mk(I::Opc::kFrc, I::temp_dst(1), {}, {}, I::temp(1, I::swiz(1, 2, 3, 0))), {0x07811013, 0x00000004, 0, 0x000e4018},
+         "disasm.cpp:140 frc"},
+        {mk(I::Opc::kTexld, I::temp_dst(1), I::temp(1, I::swiz(0, 1, 1, 1)), {}, {}), {0x07811018, 0x15001f20, 0, 0},
+         "disasm.cpp:96 texld"},
+        {mk(I::Opc::kLshift, I::temp_dst(0, 1), I::temp(0, yyyy), {}, I::immediate(I::ImmKind::kS20, 2)),
+         {0x00801019, 0x15400804, 0x40010000, 0x74000028}, "disasm.cpp:184 lshift.s32"},
+    };
+    cs[4].in.type = I::Type::kS32;
+    I::Inst br;
+    br.op = I::Opc::kBranch, br.target = 33;
+    cs.push_back({br, {0x00000016, 0, 0, 0x00001080}, "disasm.cpp:143 branch"});
+    br.cond = I::Cond::kGt, br.target = 5, br.src[0] = I::uniform(0, xxxx), br.src[1] = I::temp(1, xxxx);
+    cs.push_back({br, {0x00000056, 0x00000800, 0x000000d0, 0x00000280}, "disasm.cpp:220 branch.gt"});
+    for (const Case& c : cs) {
+        uint32_t got[4];
+        I::encode(c.in, got);
+        char buf[160];
+        std::snprintf(buf, sizeof buf, "%s: %08x %08x %08x %08x", c.what, got[0], got[1], got[2], got[3]);
+        check(!std::memcmp(got, c.want, sizeof got), buf);
+    }
+}
+
+// Fixed cases: the code the compiler picks for the generations
+void fixed_cases() {
+    const std::vector<Core> cs = cores();
+    for (const Core& core : cs) {
+        sh::Module m;
+        m.stage = sh::Stage::kFragment;
+        const uint32_t in = m.input(sh::Sem::kTexCoord, 0), out = m.output(sh::Sem::kColor, 0);
+        m.cbuf(0, 2);
+        m.temp(2);
+        // two different uniforms in one instruction
+        m.emit(sh::Op::kMad, sh::rdst(0), sh::csrc(0, 0), sh::csrc(0, 1), sh::isrc(in));
+        m.emit(sh::Op::kMov, sh::odst(out), sh::rsrc(0));
+        Shader s;
+        const char* why = fb::viv::cg_compile(core.lim, m, s);
+        check(!why, std::string(core.name) + ": two uniforms compile");
+        if (!why) check(s.instructions() == (core.lim.one_const_limit ? 3u : 2u),
+                        std::string(core.name) + ": a MOV for the second uniform where the cores need it");
+    }
+    // integer operations below HALTI2 are declined with a reason
+    sh::Module m;
+    m.stage = sh::Stage::kVertex;
+    const uint32_t out = m.output(sh::Sem::kPosition);
+    m.temp(1);
+    m.emit(sh::Op::kIAdd, sh::rdst(0), sh::msrc(m.imm_u(1, 2, 3, 4)), sh::msrc(m.imm_u(1, 2, 3, 4)));
+    m.emit(sh::Op::kMov, sh::odst(out), sh::rsrc(0));
+    Shader s;
+    const char* why = fb::viv::cg_compile(cs[1].lim, m, s);
+    check(why && std::string(why).find("HALTI2") != std::string::npos, "integers below HALTI2 declined");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    uint32_t count = 400;
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i][0] == '-' && argv[i][1] == 'v') g_verbose = true;
+        else count = static_cast<uint32_t>(std::atoi(argv[i]));
+    }
+    encodings();
+    fixed_cases();
+    uint32_t seed = 1;
+    Stats total;
+    for (const Core& core : cores()) {
+        Stats st;
+        random_modules(core, count, seed++, st);
+        std::printf("%-48s %u modules, %u compiled, %u declined, %u instructions, mutants caught %u/%u\n", core.name,
+                    st.modules, st.compiled, st.declined, st.instructions, st.caught, st.mutants);
+        total.mutants += st.mutants, total.caught += st.caught;
+    }
+    // A mutant that changes nothing (a dead bit, an unread lane) slips through; most must not
+    check(total.caught * 10 >= total.mutants * 8, "mutation check: at least 80% of the flipped bits caught");
+    std::printf("vivante-gc cg: %u checks, %u failed\n", g_checks, g_fails);
+    return g_fails ? 1 : 0;
+}

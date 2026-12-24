@@ -1,0 +1,633 @@
+// Vivante GC shader compiler: shared shader IR to GC instructions
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#include "drivers/vivante-gc/cg.h"
+#include "drivers/vivante-gc/isa.h"
+
+namespace fb::viv {
+
+namespace sh = gpu::shader;
+using isa::Cond;
+using isa::Dst;
+using isa::Inst;
+using isa::Opc;
+using isa::Src;
+using isa::Type;
+
+ShaderLimits shader_limits(const Ident& id) {
+    ShaderLimits l;
+    l.halti = id.halti();
+    l.temps = id.register_max, l.uniforms = id.num_constants, l.instructions = id.instruction_count;
+    l.varyings = id.varyings_count;
+    l.sign_floor_ceil = id.has(Feat::kSignFloorCeil), l.sqrt_trig = id.has(Feat::kSqrtTrig);
+    l.fast_transcendentals = id.has(Feat::kFastTranscendentals);
+    l.one_const_limit = !id.has(Feat::kNoOneConstLimit);
+    return l;
+}
+
+namespace {
+
+constexpr uint32_t kOneOverPi = 0x3ea2f983u, kTwoOverPi = 0x3f22f983u, kHalf = 0x3f000000u;
+constexpr uint32_t kNoTarget = ~0u;
+
+uint8_t comp(uint8_t s, uint32_t c) { return sh::swz_comp(s, static_cast<uint8_t>(c)); }
+
+// Swizzle that reads component c of s in every lane
+uint8_t rep_of(uint8_t s, uint32_t c) { return isa::swiz_rep(comp(s, c)); }
+
+Src with_swz(Src s, uint8_t swz) {
+    if (s.group != isa::Group::kImm) s.swz = swz;
+    return s;
+}
+
+bool same_reg(const Src& a, const Src& b) { return a.use && b.use && a.group == b.group && a.reg == b.reg; }
+
+class Cg {
+public:
+    Cg(const ShaderLimits& l, const sh::Module& m, Shader& s) : _l(l), _m(m), _s(s) {}
+    const char* run();
+
+private:
+    struct Ctl {
+        bool loop;
+        uint32_t at; // loop: first instruction; if: the branch to patch
+    };
+    struct Brk {
+        uint32_t inst, depth;
+    };
+
+    const ShaderLimits& _l;
+    const sh::Module& _m;
+    Shader& _s;
+    gpu::Vec<Inst> _code;
+    gpu::Vec<Ctl> _ctl;
+    gpu::Vec<Brk> _brk;   // breaks of the loops, depth = loop nesting
+    gpu::Vec<uint32_t> _ret; // branches to the end
+    uint32_t _out_base = 0, _tmp_base = 0, _scr_base = 0, _scr = 0, _scr_max = 0, _loops = 0;
+    uint32_t _consts = 0; // scalar constants of the compiler after the module's immediates
+    const char* _err = nullptr;
+
+    bool fail(const char* why) {
+        if (!_err) _err = why;
+        return false;
+    }
+    uint32_t scratch() {
+        const uint32_t r = _scr_base + _scr++;
+        if (_scr > _scr_max) _scr_max = _scr;
+        return r;
+    }
+    Type ftype() const { return _l.ints() ? Type::kU32 : Type::kF32; } // of booleans
+
+    bool layout();
+    Src opnd(const sh::Src& s, bool float_mods = true);
+    Src konst(uint32_t bits);
+    bool dst(const sh::Dst& d, Dst& out);
+    void emit(Inst in);
+    Inst alu(Opc op, Type t, Dst d, Src s0, Src s1, Src s2, Cond c = Cond::kTrue, bool sat = false) {
+        Inst in;
+        in.op = op, in.type = t, in.dst = d, in.src[0] = s0, in.src[1] = s1, in.src[2] = s2, in.cond = c, in.sat = sat;
+        return in;
+    }
+    void branch(Cond c, Type t, Src s0, uint32_t target) {
+        Inst in;
+        in.op = Opc::kBranch, in.cond = c, in.type = t, in.src[0] = s0, in.target = target;
+        emit(in);
+    }
+    void scalar(Opc op, const Dst& d, bool sat, Src a, bool two_factor);
+    void floor_to(uint32_t reg, Src a, bool ceil);
+    bool inst(const sh::Inst& in);
+    bool float_op(const sh::Inst& in, const Dst& d, bool sat);
+    bool int_op(const sh::Inst& in, const Dst& d);
+    bool flow(const sh::Inst& in);
+};
+
+bool Cg::layout() {
+    const bool fs = _m.stage == sh::Stage::kFragment;
+    if (!fs && _m.stage != sh::Stage::kVertex) return fail("only vertex and fragment shaders");
+    if (!_s.in_reg.resize(_m.inputs.size()) || !_s.out_reg.resize(_m.outputs.size())) return fail("out of memory");
+    uint32_t regs = fs ? 1 : 0;
+    for (uint32_t i = 0; i < _m.inputs.size(); ++i) {
+        const sh::Io& io = _m.inputs[i];
+        if (fs && io.sem == sh::Sem::kFragCoord) {
+            _s.in_reg[i] = 0;
+            continue;
+        }
+        if (io.sem == sh::Sem::kVertexId || io.sem == sh::Sem::kInstanceId || io.sem == sh::Sem::kFrontFace ||
+            io.sem == sh::Sem::kPointCoord || io.sem == sh::Sem::kPrimitiveId || io.sem == sh::Sem::kSampleId ||
+            io.sem == sh::Sem::kSamplePos || io.sem == sh::Sem::kSampleMask || io.sem == sh::Sem::kHelper)
+            return fail("system value input");
+        if (io.sample || io.centroid || io.interp == sh::Interp::kNoPerspective) return fail("input interpolation");
+        _s.in_reg[i] = static_cast<uint8_t>(regs++);
+    }
+    if (fs && regs - 1 > _l.varyings) return fail("too many varyings");
+    _out_base = regs;
+    for (uint32_t o = 0; o < _m.outputs.size(); ++o) {
+        const sh::Io& io = _m.outputs[o];
+        if (fs && !(io.sem == sh::Sem::kColor && io.index == 0) && io.sem != sh::Sem::kDepth) return fail("fragment output");
+        if (!fs && io.sem != sh::Sem::kPosition && io.sem != sh::Sem::kGeneric && io.sem != sh::Sem::kColor &&
+            io.sem != sh::Sem::kBackColor && io.sem != sh::Sem::kTexCoord && io.sem != sh::Sem::kFog &&
+            io.sem != sh::Sem::kPointSize)
+            return fail("vertex output");
+        _s.out_reg[o] = static_cast<uint8_t>(regs++);
+    }
+    _tmp_base = regs;
+    _scr_base = _tmp_base + _m.temps;
+    if (!_m.sbufs.empty() || !_m.images.empty() || !_m.samplers.empty()) return fail("textures, storage buffers or images");
+    if (!_s.cbuf_base.resize(_m.cbufs.size())) return fail("out of memory");
+    uint32_t u = 0;
+    for (uint32_t i = 0; i < _m.cbufs.size(); ++i) _s.cbuf_base[i] = u, u += _m.cbufs[i].vec4s;
+    _s.imm_base = u;
+    if (!_s.imm.copy_from(_m.imm)) return fail("out of memory");
+    return true;
+}
+
+// Scalar constant of the compiler: an inline immediate where the cores have them, else a uniform
+Src Cg::konst(uint32_t bits) {
+    if (_l.immediates()) {
+        if (!(bits & 0xfff)) return isa::immediate(isa::ImmKind::kF20, bits >> 12);
+        if (bits < (1u << 20)) return isa::immediate(isa::ImmKind::kU20, bits);
+        if (bits >= 0xfff80000u) return isa::immediate(isa::ImmKind::kS20, bits & 0xfffff);
+    }
+    const uint32_t first = static_cast<uint32_t>(_m.imm.size());
+    for (uint32_t i = first; i < first + _consts; ++i)
+        if (_s.imm[i] == bits) return isa::uniform(_s.imm_base + i / 4, isa::swiz_rep(static_cast<uint8_t>(i % 4)));
+    const uint32_t i = first + _consts++;
+    if (i % 4 == 0 && (!_s.imm.push(0) || !_s.imm.push(0) || !_s.imm.push(0) || !_s.imm.push(0))) fail("out of memory");
+    if (i < _s.imm.size()) _s.imm[i] = bits;
+    return isa::uniform(_s.imm_base + i / 4, isa::swiz_rep(static_cast<uint8_t>(i % 4)));
+}
+
+Src Cg::opnd(const sh::Src& s, bool float_mods) {
+    Src r;
+    if (s.file == sh::File::kNone) return r;
+    if (s.rel != sh::kNoRel) {
+        fail("relative addressing");
+        return r;
+    }
+    switch (s.file) {
+    case sh::File::kTemp: r = isa::temp(_tmp_base + s.index); break;
+    case sh::File::kInput: r = isa::temp(_s.in_reg[s.index]); break;
+    case sh::File::kOutput: r = isa::temp(_out_base + s.index); break;
+    case sh::File::kConst: {
+        uint32_t k = 0;
+        while (k < _m.cbufs.size() && _m.cbufs[k].binding != s.buf) ++k;
+        if (k == _m.cbufs.size()) {
+            fail("constant buffer");
+            return r;
+        }
+        r = isa::uniform(_s.cbuf_base[k] + s.index);
+        break;
+    }
+    case sh::File::kImm: {
+        const uint32_t* v = _m.imm.data() + size_t{s.index} * 4;
+        const uint32_t x = v[comp(s.swizzle, 0)];
+        bool one = true;
+        for (uint32_t c = 1; c < 4; ++c) one &= v[comp(s.swizzle, c)] == x;
+        if (one && _l.immediates()) {
+            uint32_t bits = x;
+            if (float_mods && s.abs) bits &= 0x7fffffffu;
+            if (float_mods && s.neg) bits ^= 0x80000000u;
+            const Src k = konst(bits);
+            if (k.group == isa::Group::kImm) return k;
+        }
+        r = isa::uniform(_s.imm_base + s.index);
+        break;
+    }
+    default: fail("operand file"); return r;
+    }
+    r.swz = s.swizzle;
+    r.neg = float_mods && s.neg, r.abs = float_mods && s.abs;
+    return r;
+}
+
+bool Cg::dst(const sh::Dst& d, Dst& out) {
+    if (d.rel != sh::kNoRel) return fail("relative addressing");
+    if (d.file == sh::File::kTemp) out = isa::temp_dst(_tmp_base + d.index, d.mask);
+    else if (d.file == sh::File::kOutput) out = isa::temp_dst(_out_base + d.index, d.mask);
+    else return fail("destination file");
+    return true;
+}
+
+// Reads of a second uniform go through a scratch register where the cores read one per instruction
+void Cg::emit(Inst in) {
+    if (_l.one_const_limit) {
+        const Src* first = nullptr;
+        for (Src& s : in.src) {
+            if (!s.use || (s.group != isa::Group::kUniform && s.group != isa::Group::kUniformHi)) continue;
+            if (!first) {
+                first = &s;
+                continue;
+            }
+            if (same_reg(*first, s)) continue;
+            const uint32_t t = scratch();
+            Src u = s;
+            u.swz = isa::kSwzId, u.neg = u.abs = false;
+            if (!_code.push(alu(Opc::kMov, Type::kF32, isa::temp_dst(t), {}, {}, u))) fail("out of memory");
+            s.group = isa::Group::kTemp, s.reg = static_cast<uint16_t>(t);
+        }
+    }
+    if (!_code.push(in)) fail("out of memory");
+}
+
+// One instruction per distinct source component: the scalar units read .x of the swizzled source. With two_factor the
+// result is the product of .x and .y the unit writes (Mesa etnaviv_nir.c:113-135).
+void Cg::scalar(Opc op, const Dst& d, bool sat, Src a, bool two_factor) {
+    uint32_t groups = 0;
+    for (uint32_t sc = 0; sc < 4; ++sc)
+        for (uint32_t c = 0; c < 4; ++c)
+            if (d.mask >> c & 1 && comp(a.swz, c) == sc) {
+                ++groups;
+                break;
+            }
+    const bool via = groups > 1 && a.group == isa::Group::kTemp && a.reg == d.reg;
+    const uint32_t target = via ? scratch() : d.reg;
+    const uint32_t pair = two_factor ? scratch() : 0;
+    for (uint32_t sc = 0; sc < 4; ++sc) {
+        uint8_t mask = 0;
+        for (uint32_t c = 0; c < 4; ++c)
+            if (d.mask >> c & 1 && comp(a.swz, c) == sc) mask |= static_cast<uint8_t>(1u << c);
+        if (!mask) continue;
+        const Src s = with_swz(a, isa::swiz_rep(static_cast<uint8_t>(sc)));
+        if (two_factor) {
+            Inst two = alu(op, Type::kF32, isa::temp_dst(pair, 0x3), {}, {}, s);
+            two.rounding = 1; // round toward zero as Mesa runs them (etnaviv_compiler_nir_emit.c:182)
+            emit(two);
+            emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(target, mask), isa::temp(pair, isa::swiz_rep(0)),
+                     isa::temp(pair, isa::swiz_rep(1)), {}, Cond::kTrue, sat && !via));
+        } else {
+            emit(alu(op, Type::kF32, isa::temp_dst(target, mask), {}, {}, s, Cond::kTrue, sat && !via));
+        }
+    }
+    if (via) emit(alu(Opc::kMov, Type::kF32, d, {}, {}, isa::temp(target), Cond::kTrue, sat));
+}
+
+// floor or ceil of a into reg (all components)
+void Cg::floor_to(uint32_t reg, Src a, bool ceil) {
+    if (_l.sign_floor_ceil) {
+        emit(alu(ceil ? Opc::kCeil : Opc::kFloor, Type::kF32, isa::temp_dst(reg), {}, {}, a));
+        return;
+    }
+    // floor = a - frc(a), ceil = a + frc(-a)
+    const uint32_t f = scratch();
+    Src n = a;
+    if (ceil) n.neg = !n.neg;
+    emit(alu(Opc::kFrc, Type::kF32, isa::temp_dst(f), {}, {}, n));
+    emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(reg), a, {}, isa::Src{true, isa::Group::kTemp, static_cast<uint16_t>(f),
+                                                                         isa::kSwzId, !ceil, false, 0}));
+}
+
+bool Cg::float_op(const sh::Inst& in, const Dst& d, bool sat) {
+    const Src a = opnd(in.src[0]), b = opnd(in.src[1]), c = opnd(in.src[2]);
+    const Type f = Type::kF32;
+    auto vec = [&](Opc op, Src s0, Src s1, Src s2, Cond cd = Cond::kTrue) { emit(alu(op, f, d, s0, s1, s2, cd, sat)); };
+    switch (in.op) {
+    case sh::Op::kMov: vec(Opc::kMov, {}, {}, a); break;
+    case sh::Op::kAdd: vec(Opc::kAdd, a, {}, b); break;
+    case sh::Op::kMul: vec(Opc::kMul, a, b, {}); break;
+    case sh::Op::kMad: vec(Opc::kMad, a, b, c); break;
+    case sh::Op::kDp3: vec(Opc::kDp3, a, b, {}); break;
+    case sh::Op::kDp4: vec(Opc::kDp4, a, b, {}); break;
+    case sh::Op::kDp2: {
+        const uint32_t t = scratch();
+        emit(alu(Opc::kMul, f, isa::temp_dst(t, 1), with_swz(a, rep_of(a.swz, 0)), with_swz(b, rep_of(b.swz, 0)), {}));
+        vec(Opc::kMad, with_swz(a, rep_of(a.swz, 1)), with_swz(b, rep_of(b.swz, 1)), isa::temp(t, isa::swiz_rep(0)));
+        break;
+    }
+    case sh::Op::kMin: vec(Opc::kSelect, a, b, a, Cond::kGt); break;
+    case sh::Op::kMax: vec(Opc::kSelect, a, b, a, Cond::kLt); break;
+    case sh::Op::kFract: vec(Opc::kFrc, {}, {}, a); break;
+    case sh::Op::kRcp: scalar(Opc::kRcp, d, sat, a, false); break;
+    case sh::Op::kRsq: scalar(Opc::kRsq, d, sat, a, false); break;
+    case sh::Op::kExp2: scalar(Opc::kExp, d, sat, a, false); break;
+    case sh::Op::kLog2: scalar(Opc::kLog, d, sat, a, _l.fast_transcendentals); break;
+    case sh::Op::kSqrt:
+        if (_l.sqrt_trig) {
+            scalar(Opc::kSqrt, d, sat, a, false);
+        } else {
+            // 1 / rsq: 0 for 0
+            const uint32_t t = scratch();
+            scalar(Opc::kRsq, isa::temp_dst(t, d.mask), false, a, false);
+            scalar(Opc::kRcp, d, sat, isa::temp(t), false);
+        }
+        break;
+    case sh::Op::kSin:
+    case sh::Op::kCos: {
+        if (!_l.sqrt_trig) return fail("sin and cos");
+        // The units take x / pi (fast transcendentals) or x * 2 / pi
+        const uint32_t t = scratch();
+        emit(alu(Opc::kMul, f, isa::temp_dst(t, d.mask), a, konst(_l.fast_transcendentals ? kOneOverPi : kTwoOverPi), {}));
+        scalar(in.op == sh::Op::kSin ? Opc::kSin : Opc::kCos, d, sat, isa::temp(t), _l.fast_transcendentals);
+        break;
+    }
+    case sh::Op::kPow: {
+        // exp2(b * log2(a)) per component
+        const uint32_t t = scratch();
+        scalar(Opc::kLog, isa::temp_dst(t, d.mask), false, a, _l.fast_transcendentals);
+        emit(alu(Opc::kMul, f, isa::temp_dst(t, d.mask), isa::temp(t), b, {}));
+        scalar(Opc::kExp, d, sat, isa::temp(t), false);
+        break;
+    }
+    case sh::Op::kDiv: {
+        const uint32_t t = scratch();
+        scalar(Opc::kRcp, isa::temp_dst(t, d.mask), false, b, false);
+        vec(Opc::kMul, a, isa::temp(t), {});
+        break;
+    }
+    case sh::Op::kFloor:
+    case sh::Op::kCeil: {
+        if (_l.sign_floor_ceil) {
+            vec(in.op == sh::Op::kFloor ? Opc::kFloor : Opc::kCeil, {}, {}, a);
+            break;
+        }
+        const uint32_t t = scratch();
+        floor_to(t, a, in.op == sh::Op::kCeil);
+        vec(Opc::kMov, {}, {}, isa::temp(t));
+        break;
+    }
+    case sh::Op::kSign: {
+        if (_l.sign_floor_ceil) {
+            vec(Opc::kSign, {}, {}, a);
+            break;
+        }
+        const uint32_t p = scratch(), n = scratch();
+        emit(alu(Opc::kSet, f, isa::temp_dst(p), a, a, {}, Cond::kGz));
+        emit(alu(Opc::kSet, f, isa::temp_dst(n), a, a, {}, Cond::kLz));
+        Src neg_n = isa::temp(n);
+        neg_n.neg = true;
+        vec(Opc::kAdd, isa::temp(p), {}, neg_n);
+        break;
+    }
+    case sh::Op::kTrunc: {
+        const uint32_t fl = scratch(), ce = scratch();
+        floor_to(fl, a, false);
+        floor_to(ce, a, true);
+        vec(Opc::kSelect, a, isa::temp(ce), isa::temp(fl), Cond::kLz);
+        break;
+    }
+    case sh::Op::kRound: {
+        // t = floor(a + 0.5), less 1 where a + 0.5 is a whole odd number (half to even)
+        const uint32_t h = scratch(), t = scratch(), tie = scratch(), odd = scratch();
+        emit(alu(Opc::kAdd, f, isa::temp_dst(h), a, {}, konst(kHalf)));
+        floor_to(t, isa::temp(h), false);
+        emit(alu(Opc::kFrc, f, isa::temp_dst(tie), {}, {}, isa::temp(h)));
+        emit(alu(Opc::kSet, f, isa::temp_dst(tie), isa::temp(tie), isa::temp(tie), {}, Cond::kLez));
+        emit(alu(Opc::kMul, f, isa::temp_dst(odd), isa::temp(t), konst(kHalf), {}));
+        emit(alu(Opc::kFrc, f, isa::temp_dst(odd), {}, {}, isa::temp(odd)));
+        emit(alu(Opc::kSet, f, isa::temp_dst(odd), isa::temp(odd), isa::temp(odd), {}, Cond::kGz));
+        emit(alu(Opc::kMul, f, isa::temp_dst(tie), isa::temp(tie), isa::temp(odd), {}));
+        Src neg_tie = isa::temp(tie);
+        neg_tie.neg = true;
+        vec(Opc::kAdd, isa::temp(t), {}, neg_tie);
+        break;
+    }
+    case sh::Op::kDdx: vec(Opc::kDsx, a, {}, a); break;
+    case sh::Op::kDdy: vec(Opc::kDsy, a, {}, a); break;
+    case sh::Op::kSlt:
+    case sh::Op::kSle:
+    case sh::Op::kSeq:
+    case sh::Op::kSne:
+    case sh::Op::kSge:
+    case sh::Op::kSgt: {
+        constexpr Cond kConds[] = {Cond::kLt, Cond::kLe, Cond::kEq, Cond::kNe, Cond::kGe, Cond::kGt};
+        const Cond cd = kConds[static_cast<uint32_t>(in.op) - static_cast<uint32_t>(sh::Op::kSlt)];
+        // Booleans are 0 / ~0 with integers (CMP passes src2 = -1), 0.0 / 1.0 below HALTI2
+        if (_l.ints()) emit(alu(Opc::kCmp, f, d, a, b, konst(0xffffffffu), cd));
+        else emit(alu(Opc::kSet, f, d, a, b, {}, cd));
+        break;
+    }
+    case sh::Op::kSel: {
+        // a u32 SELECT negates integers: float modifiers go through a MOV first
+        Src v[2] = {b, c};
+        for (Src& x : v)
+            if (_l.ints() && (x.neg || x.abs)) {
+                const uint32_t t = scratch();
+                emit(alu(Opc::kMov, f, isa::temp_dst(t), {}, {}, x));
+                x = isa::temp(t);
+            }
+        // SAT works on f32 only: a u32 SELECT saturates with a MOV after it
+        emit(alu(Opc::kSelect, ftype(), d, opnd(in.src[0], false), v[0], v[1], Cond::kNz, sat && !_l.ints()));
+        if (sat && _l.ints()) emit(alu(Opc::kMov, f, d, {}, {}, isa::temp(d.reg), Cond::kTrue, true));
+        break;
+    }
+    default: return fail("operation");
+    }
+    return true;
+}
+
+bool Cg::int_op(const sh::Inst& in, const Dst& d) {
+    if (!_l.ints()) return fail("integer operations need HALTI2");
+    const Src a = opnd(in.src[0], false), b = opnd(in.src[1], false);
+    const Type s = Type::kS32, u = Type::kU32;
+    auto vec = [&](Opc op, Type t, Src s0, Src s1, Src s2, Cond cd = Cond::kTrue) { emit(alu(op, t, d, s0, s1, s2, cd)); };
+    Src nb = b;
+    nb.neg = true;
+    switch (in.op) {
+    case sh::Op::kIAdd: vec(Opc::kAdd, s, a, {}, b); break;
+    case sh::Op::kISub: vec(Opc::kAdd, s, a, {}, nb); break;
+    case sh::Op::kINeg: {
+        Src na = a;
+        na.neg = true;
+        vec(Opc::kAdd, s, konst(0), {}, na);
+        break;
+    }
+    case sh::Op::kIAbs: vec(Opc::kIabs, s, {}, {}, a); break;
+    case sh::Op::kIMul: {
+        // scalar unit: one instruction per distinct pair of source components
+        const bool via = (same_reg(a, isa::temp(d.reg)) || same_reg(b, isa::temp(d.reg)));
+        const uint32_t target = via ? scratch() : d.reg;
+        uint8_t done = 0;
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(d.mask >> c & 1) || done >> c & 1) continue;
+            uint8_t mask = 0;
+            for (uint32_t k = c; k < 4; ++k)
+                if (d.mask >> k & 1 && comp(a.swz, k) == comp(a.swz, c) && comp(b.swz, k) == comp(b.swz, c))
+                    mask |= static_cast<uint8_t>(1u << k);
+            done |= mask;
+            emit(alu(Opc::kImullo0, s, isa::temp_dst(target, mask), with_swz(a, rep_of(a.swz, c)),
+                     with_swz(b, rep_of(b.swz, c)), {}));
+        }
+        if (via) vec(Opc::kMov, u, {}, {}, isa::temp(target));
+        break;
+    }
+    case sh::Op::kIMin: vec(Opc::kSelect, s, a, b, a, Cond::kGt); break;
+    case sh::Op::kIMax: vec(Opc::kSelect, s, a, b, a, Cond::kLt); break;
+    case sh::Op::kUMin: vec(Opc::kSelect, u, a, b, a, Cond::kGt); break;
+    case sh::Op::kUMax: vec(Opc::kSelect, u, a, b, a, Cond::kLt); break;
+    case sh::Op::kShl:
+    case sh::Op::kIShr:
+    case sh::Op::kUShr: {
+        // the IR shifts by the count & 31
+        const uint32_t t = scratch();
+        emit(alu(Opc::kAnd, s, isa::temp_dst(t, d.mask), b, {}, konst(31)));
+        vec(in.op == sh::Op::kShl ? Opc::kLshift : Opc::kRshift, in.op == sh::Op::kUShr ? u : s, a, {}, isa::temp(t));
+        break;
+    }
+    case sh::Op::kAnd: vec(Opc::kAnd, s, a, {}, b); break;
+    case sh::Op::kOr: vec(Opc::kOr, s, a, {}, b); break;
+    case sh::Op::kXor: vec(Opc::kXor, s, a, {}, b); break;
+    case sh::Op::kNot: vec(Opc::kNot, s, {}, {}, a); break;
+    case sh::Op::kILt: vec(Opc::kCmp, s, a, b, konst(0xffffffffu), Cond::kLt); break;
+    case sh::Op::kIGe: vec(Opc::kCmp, s, a, b, konst(0xffffffffu), Cond::kGe); break;
+    case sh::Op::kIEq: vec(Opc::kCmp, s, a, b, konst(0xffffffffu), Cond::kEq); break;
+    case sh::Op::kINe: vec(Opc::kCmp, s, a, b, konst(0xffffffffu), Cond::kNe); break;
+    case sh::Op::kULt: vec(Opc::kCmp, u, a, b, konst(0xffffffffu), Cond::kLt); break;
+    case sh::Op::kUGe: vec(Opc::kCmp, u, a, b, konst(0xffffffffu), Cond::kGe); break;
+    case sh::Op::kI2F: vec(Opc::kI2f, s, a, {}, {}); break;
+    case sh::Op::kU2F: vec(Opc::kI2f, u, a, {}, {}); break;
+    case sh::Op::kF2I: vec(Opc::kF2i, s, a, {}, {}); break;
+    case sh::Op::kF2U: vec(Opc::kF2i, u, a, {}, {}); break;
+    default: return fail("integer division or operation");
+    }
+    return true;
+}
+
+bool Cg::flow(const sh::Inst& in) {
+    const uint32_t pc = static_cast<uint32_t>(_code.size());
+    switch (in.op) {
+    case sh::Op::kNop: return true;
+    case sh::Op::kIf: {
+        // skip the block where s0.x is 0
+        branch(Cond::kNot, ftype(), with_swz(opnd(in.src[0], false), rep_of(in.src[0].swizzle, 0)), kNoTarget);
+        return _ctl.push({false, pc}) || fail("out of memory");
+    }
+    case sh::Op::kElse: {
+        if (_ctl.empty() || _ctl.back().loop) return fail("else");
+        branch(Cond::kTrue, Type::kF32, {}, kNoTarget);
+        _code[_ctl.back().at].target = pc + 1;
+        _ctl.back().at = pc;
+        return true;
+    }
+    case sh::Op::kEndIf:
+        if (_ctl.empty() || _ctl.back().loop) return fail("endif");
+        _code[_ctl.back().at].target = pc;
+        _ctl.pop();
+        return true;
+    case sh::Op::kLoop: ++_loops; return _ctl.push({true, pc}) || fail("out of memory");
+    case sh::Op::kEndLoop: {
+        if (_ctl.empty() || !_ctl.back().loop) return fail("endloop");
+        branch(Cond::kTrue, Type::kF32, {}, _ctl.back().at);
+        for (Brk& b : _brk)
+            if (b.depth == _loops && _code[b.inst].target == kNoTarget) _code[b.inst].target = pc + 1;
+        for (size_t i = _brk.size(); i-- > 0;)
+            if (_brk[i].depth == _loops) _brk[i] = _brk.back(), _brk.pop();
+        --_loops;
+        _ctl.pop();
+        return true;
+    }
+    case sh::Op::kBreak:
+    case sh::Op::kCont: {
+        uint32_t start = kNoTarget;
+        for (size_t i = _ctl.size(); i-- > 0 && start == kNoTarget;)
+            if (_ctl[i].loop) start = _ctl[i].at;
+        if (start == kNoTarget) return fail("break outside of a loop");
+        const bool brk = in.op == sh::Op::kBreak;
+        branch(Cond::kTrue, Type::kF32, {}, brk ? kNoTarget : start);
+        return !brk || _brk.push({pc, _loops}) || fail("out of memory");
+    }
+    case sh::Op::kRet:
+        branch(Cond::kTrue, Type::kF32, {}, kNoTarget);
+        return _ret.push(pc) || fail("out of memory");
+    case sh::Op::kKill: {
+        if (_m.stage != sh::Stage::kFragment) return fail("kill outside of a fragment shader");
+        _s.kills = true;
+        Inst k;
+        k.op = Opc::kTexkill;
+        if (in.src[0].file != sh::File::kNone) {
+            k.cond = Cond::kNz, k.type = ftype();
+            k.src[0] = with_swz(opnd(in.src[0], false), rep_of(in.src[0].swizzle, 0));
+        }
+        emit(k);
+        return true;
+    }
+    default: return fail("operation");
+    }
+}
+
+bool Cg::inst(const sh::Inst& in) {
+    _scr = 0;
+    const sh::OpClass cls = sh::op_info(in.op).cls;
+    if (cls == sh::OpClass::kCtl) return flow(in);
+    if (cls == sh::OpClass::kTex) return fail("textures");
+    if (cls != sh::OpClass::kF && cls != sh::OpClass::kI && cls != sh::OpClass::kAny) return fail("operation class");
+    if (sh::is_interp(in.op) || in.op == sh::Op::kVoteAny) return fail("operation");
+    if (!in.dst.mask) return true;
+    Dst d;
+    if (!dst(in.dst, d)) return false;
+    if (cls == sh::OpClass::kI) return int_op(in, d);
+    return float_op(in, d, in.dst.sat);
+}
+
+const char* Cg::run() {
+    if (!layout()) return _err;
+    for (const sh::Inst& in : _m.code)
+        if (!inst(in)) return _err;
+    if (!_ctl.empty()) return "unbalanced control flow";
+    uint32_t end = static_cast<uint32_t>(_code.size());
+    for (uint32_t r : _ret) _code[r].target = end;
+    bool to_end = _code.empty();
+    for (const Inst& in : _code) to_end |= isa::is_cf(in.op) && in.target == end;
+    // a branch target past the last instruction gets a NOP to land on
+    if (to_end && !_code.push(Inst{})) return "out of memory";
+    if (_err) return _err;
+    _s.stage = _m.stage;
+    _s.temps = _scr_base + _scr_max;
+    _s.uniforms = _s.imm_base + static_cast<uint32_t>((_s.imm.size() + 3) / 4);
+    if (_s.temps > _l.temps || _s.temps > 128) return "too many temps";
+    if (_s.uniforms > _l.uniforms) return "too many uniforms";
+    if (_code.size() > _l.instructions || _code.size() >= (1u << 15)) return "too many instructions";
+    if (!_s.code.resize(_code.size() * 4)) return "out of memory";
+    for (size_t i = 0; i < _code.size(); ++i) isa::encode(_code[i], _s.code.data() + i * 4);
+    return nullptr;
+}
+
+// Below HALTI2 booleans are 0.0 / 1.0: they may only select, branch and kill, and move between temps. Checked on the
+// module before its temps are packed.
+const char* check_booleans(const sh::Module& m) {
+    gpu::Vec<uint8_t> boolean; // components of temps last written by a comparison, 4 per temp
+    if (!boolean.resize(size_t{m.temps} * 4)) return "out of memory";
+    constexpr const char* kErr = "booleans in arithmetic need HALTI2";
+    for (const sh::Inst& in : m.code) {
+        const bool cmp = in.op >= sh::Op::kSlt && in.op <= sh::Op::kSgt;
+        const bool cond = in.op == sh::Op::kIf || in.op == sh::Op::kKill;
+        const bool dot = in.op >= sh::Op::kDp2 && in.op <= sh::Op::kDp4;
+        const uint32_t n = sh::op_info(in.op).srcs;
+        for (uint32_t i = 0; i < n; ++i) {
+            const sh::Src& s = in.src[i];
+            if (s.file != sh::File::kTemp || s.index >= m.temps) continue;
+            bool any = false;
+            for (uint32_t c = 0; c < (cond ? 1u : 4u); ++c)
+                if (cond || dot || in.dst.mask >> c & 1) any |= boolean[size_t{s.index} * 4 + comp(s.swizzle, c)] != 0;
+            if (!any) continue;
+            const bool ok = (i == 0 && (in.op == sh::Op::kSel || cond)) ||
+                            (in.op == sh::Op::kMov && !s.neg && !s.abs && !in.dst.sat);
+            if (!ok) return kErr;
+        }
+        if (in.dst.file == sh::File::kOutput && cmp) return kErr;
+        if (in.dst.file != sh::File::kTemp || in.dst.index >= m.temps) continue;
+        for (uint32_t c = 0; c < 4; ++c) {
+            if (!(in.dst.mask >> c & 1)) continue;
+            bool b = cmp;
+            if (in.op == sh::Op::kMov && in.src[0].file == sh::File::kTemp && in.src[0].index < m.temps)
+                b = boolean[size_t{in.src[0].index} * 4 + comp(in.src[0].swizzle, c)] != 0;
+            boolean[size_t{in.dst.index} * 4 + c] = b;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+const char* cg_compile(const ShaderLimits& lim, const sh::Module& m, Shader& out) {
+    if (!lim.ints())
+        if (const char* err = check_booleans(m)) return err;
+    // Temps packed by live range first: the cores have 64 or fewer per thread
+    sh::Module packed;
+    if (!packed.copy_header(m) || !packed.code.copy_from(m.code)) return "out of memory";
+    const char* err = nullptr;
+    if (!sh::compact_temps(packed, nullptr, &err)) return err ? err : "temps";
+    Cg cg(lim, packed, out);
+    return cg.run();
+}
+
+} // namespace fb::viv
