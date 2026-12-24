@@ -67,7 +67,8 @@ struct Rig {
     float edge_band = 0;   // pixels within this many rows or columns of a triangle's edges may differ
     float texel_slack = 0; // texels (below 1) texture coordinates may be off: a neighbouring texel's colour is accepted
     float lod_error = 0;   // levels the card's level of detail may be off (an approximated log2): that share of a texel step between
-                           // linear levels, a whole step between nearest ones
+                           // linear levels; between nearest ones a pixel may lie between the reference and the reference with
+                           // the level of detail biased by it, either way
     bool color_start = false; // colour starts of whole steps: logic ops (which turn one step into any) on exact colours,
                               // alpha tests undecided within a step of the reference
     uint32_t color_mantissa = 0; // mantissa bits of the colour at the conversion to the target, which may then be a step
@@ -760,6 +761,27 @@ std::vector<bool> undecided_alpha(P::State& st, P::Fixed& f, float half, const s
     return undecided;
 }
 
+// The reference with the level of detail biased by -g_rig.lod_error and +g_rig.lod_error, for units of nearest mipmaps:
+// colours and depths, empty without such units
+struct LodRefs {
+    std::vector<uint32_t> c[2], z[2];
+};
+LodRefs lod_refs(P::State& st, uint32_t units, const std::function<void()>& reference) {
+    LodRefs r;
+    bool any = false;
+    for (uint32_t u = 0; u < g_rig.units; ++u) any |= (units >> u & 1) && st.tex[1][u].samp.mip == abi::PipeMipFilter::kNearest;
+    if (g_rig.lod_error <= 0 || !any) return r;
+    const std::vector<uint8_t> start[2] = {ref_save(st.color[0]), ref_save(st.zs)};
+    for (int k = 0; k < 2; ++k) {
+        for (uint32_t u = 0; u < g_rig.units; ++u) st.tex[1][u].samp.lod_bias += k ? 2 * g_rig.lod_error : -g_rig.lod_error;
+        reference();
+        r.c[k] = pixels(st.color[0], false), r.z[k] = pixels(st.zs, false);
+        ref_load(st.color[0], start[0]), ref_load(st.zs, start[1]);
+    }
+    for (uint32_t u = 0; u < g_rig.units; ++u) st.tex[1][u].samp.lod_bias -= g_rig.lod_error;
+    return r;
+}
+
 void test_pictures(uint32_t rounds) {
     const SceneSel& sel = scene_sel();
     static uint32_t passes;
@@ -1023,14 +1045,14 @@ void test_pictures(uint32_t rounds) {
             const uint32_t step = texel_step(tb.tex, mip ? tb.tex.max_level : tb.tex.base_level);
             const bool nearest = tb.samp.mag == abi::PipeFilter::kNearest || tb.samp.min == abi::PipeFilter::kNearest;
             if (g_rig.texel_slack > 0) slack = std::max(slack, nearest ? step : static_cast<uint32_t>(std::ceil(step * g_rig.texel_slack)));
-            if (g_rig.lod_error > 0 && mip) { // in steps between texels of the base level
-                const uint32_t base = texel_step(tb.tex, tb.tex.base_level);
-                slack = std::max(slack, tb.samp.mip == abi::PipeMipFilter::kNearest ? base : static_cast<uint32_t>(std::ceil(base * g_rig.lod_error)));
-            }
+            if (g_rig.lod_error > 0 && tb.samp.mip == abi::PipeMipFilter::kLinear) // a share of a texel step of the base level
+                slack = std::max(slack, static_cast<uint32_t>(std::ceil(texel_step(tb.tex, tb.tex.base_level) * g_rig.lod_error)));
         }
         float grid;
         const float center = shift8_threshold(*st, units, grid) ? (grid - f->alpha_ref) / 2 : 0.0f;
         const std::vector<bool> undecided = undecided_alpha(*st, *f, alpha_half(*st, units, slack, scale), [&] { reference(); }, center);
+        LodRefs lod = lod_refs(*st, units, [&] { reference(); });
+        uint64_t lod_out = 0;
         // the reference with the truncation of the blender (a pixel a blend leaves unchanged in GL is not seen there) or the target's
         const bool alt = (g_rig.blend_shift8 && b.enable && b.color_mask == 15 &&
                           (b.src_rgb != abi::PipeBlendFactor::kOne || b.dst_rgb != abi::PipeBlendFactor::kZero || b.src_a != b.src_rgb || b.dst_a != b.dst_rgb)) ||
@@ -1066,6 +1088,7 @@ void test_pictures(uint32_t rounds) {
             if (st->rs.poly_stipple[row & 31] >> (31 - (i % kW & 31)) & 1) continue;
             sw[i] = before[0][i], sz[i] = before[1][i];
             if (alt) sw8[i] = before[0][i];
+            for (int k = 0; k < 2 && !lod.c[0].empty(); ++k) lod.c[k][i] = before[0][i], lod.z[k][i] = before[1][i];
         }
         for (uint32_t i = 0; i < kW * kH; ++i) {
             drawn += sw[i] != before[0][i] || (g_rig.depth_readable && sz[i] != before[1][i]);
@@ -1078,11 +1101,22 @@ void test_pictures(uint32_t rounds) {
                 const uint32_t j = static_cast<uint32_t>(ny) * kW + static_cast<uint32_t>(nx);
                 d = std::min(d, distance(col.fmt, hw[i], sw[j], alt ? sw8[j] : sw[j]));
             }
-            if (d > tol || (g_rig.depth_readable && !inexact && distance(st->zs.fmt, hz[i], sz[i]) > (zf == PipeFmt::kZ16Unorm ? 2u : g_rig.z24_tolerance))) ++differ, worst = std::max(worst, d), at = i;
+            const uint32_t ztol = zf == PipeFmt::kZ16Unorm ? 2u : g_rig.z24_tolerance;
+            auto zbad = [&](const std::vector<uint32_t>& z) { return g_rig.depth_readable && !inexact && distance(st->zs.fmt, hz[i], z[i]) > ztol; };
+            bool bad = d > tol || zbad(sz);
+            // a nearest level of a level of detail off by up to g_rig.lod_error: between the reference and one of its biased ones
+            for (int k = 0; bad && k < 2 && !lod.c[0].empty(); ++k)
+                if (distance(col.fmt, hw[i], sw[i], lod.c[k][i]) <= tol && !zbad(lod.z[k])) bad = false, ++lod_out;
+            if (bad) ++differ, worst = std::max(worst, d), at = i;
         }
         ++t.scenes;
         if (inexact && twice) continue; // the first drawing left another stencil value for the second
         t.drawn += drawn, t.differ += differ;
+        // pixels only a level of detail off by g_rig.lod_error explains: those near the levels' borders, not whole levels
+        if (lod_out) {
+            printf("%s: %lu of %lu pixels within the level of detail error\n", g_where.c_str(), static_cast<unsigned long>(lod_out), static_cast<unsigned long>(drawn));
+            check(lod_out <= 12 + drawn / 4, "%s: %lu of %lu pixels only within the level of detail error", g_where.c_str(), static_cast<unsigned long>(lod_out), static_cast<unsigned long>(drawn));
+        }
         if (!check(differ <= 12 + drawn / 200 + static_cast<uint64_t>(band), "%s: %lu of %lu pixels differ, by up to %u (%u, %u), tolerance %u", g_where.c_str(), static_cast<unsigned long>(differ),
                    static_cast<unsigned long>(drawn), worst, at % kW, at / kW, tol) && g_fail < 12) {
             printf("  card %08x software %08x, depth %08x %08x; format %u units %u fog %u sum %u alpha %u blend %d %u %u %u logic %d %u mask %x depth %d %d %u stencil %d stipple %d tris %u%s\n",
