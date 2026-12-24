@@ -1,4 +1,4 @@
-// 3Dlabs GLINT Gamma + MX driver: device state shared by its parts
+// 3Dlabs GLINT driver (Gamma or Delta with MX, 500TX or 300SX, the 500TX and 300SX alone): device state of its parts
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -22,6 +22,7 @@ struct VideoRegs {
     uint32_t v_limit = 0, vs_start = 0, vs_end = 0, vb_end = 0, vg_start = 0, vg_end = 0;
     uint8_t pll_m = 0, pll_n = 0, pll_p = 0, pll_c = 0;
     uint8_t ser[4] = {}, ser_mode = 0, wat = 0;
+    uint32_t polarity = 0, serial_clk = 0, fb_mode_sel = 0, mode_ctl = 0;
     uint32_t clock = 0; // kHz the PLL makes
     uint32_t multi_ap = 0, stride = 0; // two MX: GMultGLINTAperture, CPU bytes of an aperture row
 };
@@ -53,10 +54,19 @@ struct Draw {
     TexUnit t;
 };
 
+// The chip in front of the rasterizers and the rasterizer (xf86-video-glint glint_driver.c:613-643 MultiChip)
+enum class Front : uint8_t { kNone, kDelta, kGamma };
+enum class Raster : uint8_t { kMx, k500tx, k300sx };
+enum class Dac : uint8_t { kNone, kRgb640 };
+
 struct GlDev {
     FbDev base;
     abi::IoRing* io = nullptr;
-    uintptr_t mmio = 0; // Gamma BAR0 with the MX register files
+    Front front = Front::kGamma;
+    Raster raster = Raster::kMx;
+    Dac dac = Dac::kNone;
+    uint32_t sx_cpp = 0; // 300SX: bytes of the pixels FBModeSel sets, the only ones it draws (no PixelSize)
+    uintptr_t mmio = 0; // Gamma or Delta BAR0 with the rasterizer register files, else the rasterizer's
     volatile uint8_t* vram = nullptr;
     uint32_t bdf = 0, irq = 0, nmx = 0;
     uint32_t mx_bar2[kMaxMx] = {}; // bus addresses of the MX frame buffer apertures
@@ -68,7 +78,6 @@ struct GlDev {
     uint64_t sync[kMaxMx] = {}; // batches each MX reported with its Sync
     // two MX: CPU bytes of an aperture row and engine pixels of a row, from the mode
     uint32_t stride = 0, eng_pitch = 0;
-    bool rgb640 = false;
     modes::ModeTiming mode;
     // 3D
     bool engine_dirty = true, engine_3d = false;
@@ -84,6 +93,10 @@ extern GlDev g_gl;
 inline GlDev* dev_of(FbDev* f) { return reinterpret_cast<GlDev*>(f); }
 inline const GlDev* dev_of(const FbDev* f) { return reinterpret_cast<const GlDev*>(f); }
 inline bool dual(const GlDev* d) { return d->nmx == 2; }
+inline bool gamma(const GlDev* d) { return d->front == Front::kGamma; }
+inline bool is_300sx(const GlDev* d) { return d->raster == Raster::k300sx; }
+// Largest rasterizer coordinate: the X driver keeps the 300SX within 2047 rows (sx_accel.c:252)
+inline uint32_t max_coord(const GlDev* d) { return is_300sx(d) ? 2047u : kMxMaxCoord; }
 inline uint32_t mx_rd(const GlDev* d, uint32_t n, uint32_t reg) { return glint::r32(d->mmio, n * kMxStride + reg); }
 inline void mx_wr(GlDev* d, uint32_t n, uint32_t reg, uint32_t v) { glint::w32(d->mmio, n * kMxStride + reg, v); }
 
@@ -106,8 +119,9 @@ void emit_reset(GlDev* d);
 void gl_wait_idle(FbDev* self);
 
 // gl_display.cc
-bool video_regs(uint32_t nmx, const modes::ModeTiming& m, uint32_t depth, uint32_t width_bytes, uint64_t fb_bytes, VideoRegs& out);
-uint32_t rgb640_pll(uint32_t khz, uint8_t& m, uint8_t& n, uint8_t& p, uint8_t& c);
+bool video_regs(const GlDev* d, const modes::ModeTiming& m, uint32_t depth, uint32_t width_bytes, VideoRegs& out);
+uint32_t rgb640_ref(const GlDev* d);
+uint32_t rgb640_pll(uint32_t ref_khz, uint32_t khz, uint8_t& m, uint8_t& n, uint8_t& p, uint8_t& c);
 uint32_t screen_pitch(uint32_t nmx, uint32_t w, uint32_t bpp, uint32_t* engine_px = nullptr);
 bool gl_hw_set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t depth);
 bool rgb640_probe(GlDev* d);

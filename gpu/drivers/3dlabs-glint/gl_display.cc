@@ -1,5 +1,6 @@
-// 3Dlabs GLINT MX video timing and the IBM RGB640 RAMDAC of the Oxygen GMX 2000 (X driver tx_dac.c, IBM.c);
-// with two MX the interleaved frame buffer aperture of the Gamma. Never tried on hardware.
+// 3Dlabs GLINT MX, 500TX and 300SX video timing and the IBM RGB640 RAMDAC (X driver tx_dac.c, IBM.c): the values of
+// the Oxygen GMX 2000 behind a Gamma, else those TXInit has for the other boards; with two MX the interleaved frame
+// buffer aperture of the Gamma. Never tried on hardware.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -48,14 +49,14 @@ void load_palette(GlDev* d, uint32_t depth) {
 
 // IBM RGB640 pixel PLL, rounded up so that the monitor sees at least the clock (IBMramdac640CalculateMNPCForClock in
 // its 100 Hz units: reference after N at least 1 MHz; the X driver passed kHz, which left N at 0 or 1)
-uint32_t rgb640_pll(uint32_t khz, uint8_t& m, uint8_t& n, uint8_t& p, uint8_t& c) {
+uint32_t rgb640_pll(uint32_t ref, uint32_t khz, uint8_t& m, uint8_t& n, uint8_t& p, uint8_t& c) {
     uint32_t best = 0, err = ~0u;
-    for (uint32_t nn = 0; nn <= 63 && kRgb640RefKhz / (nn + 1) >= 1000; ++nn)
+    for (uint32_t nn = 0; nn <= 63 && ref / (nn + 1) >= 1000; ++nn)
         for (uint32_t mm = 2; mm <= 127; ++mm) {
-            const uint32_t vco = kRgb640RefKhz / (nn + 1) * (mm + 1);
+            const uint32_t vco = ref / (nn + 1) * (mm + 1);
             if (vco < kRgb640VcoMin || vco > kRgb640VcoMax) continue;
             for (uint32_t pp = 0; pp <= 4; ++pp) {
-                const uint32_t clock = kRgb640RefKhz * (mm + 1) / ((nn + 1) * (pp ? 2 * pp : 1));
+                const uint32_t clock = ref * (mm + 1) / ((nn + 1) * (pp ? 2 * pp : 1));
                 if (clock < khz || clock - khz >= err) continue;
                 err = clock - khz, best = clock;
                 m = static_cast<uint8_t>(mm), n = static_cast<uint8_t>(nn), p = static_cast<uint8_t>(pp), c = vco <= kRgb640VcoHigh ? 1 : 2;
@@ -79,19 +80,32 @@ uint32_t screen_pitch(uint32_t nmx, uint32_t w, uint32_t bpp, uint32_t* engine_p
     return 0;
 }
 
-bool video_regs(uint32_t nmx, const modes::ModeTiming& m, uint32_t depth, uint32_t width_bytes, uint64_t fb_bytes, VideoRegs& v) {
-    const uint32_t bpp = depth_bpp(depth);
+// The RGB640's reference: 40 MHz behind a Delta, else 28.322 MHz (glint_driver.c:1631-1633, 1690-1693)
+uint32_t rgb640_ref(const GlDev* d) { return d->front == Front::kDelta ? kRgb640RefDeltaKhz : kRgb640RefKhz; }
+
+bool video_regs(const GlDev* d, const modes::ModeTiming& m, uint32_t depth, uint32_t width_bytes, VideoRegs& v) {
+    const uint32_t bpp = depth_bpp(depth), nmx = d->nmx;
     v = VideoRegs{};
     if (!m.clock || m.hdisplay >= m.htotal || m.vdisplay >= m.vtotal || m.hsync_start < m.hdisplay || m.vsync_start < m.vdisplay)
         return false;
-    // MX horizontal values count RAMDAC accesses (Shiftbpp)
+    // horizontal values count RAMDAC accesses (Shiftbpp, glint_driver.c:3643-3664)
     const uint32_t shift = bpp == 8 ? kRgb640Access : bpp == 16 ? kRgb640Access - 1 : kRgb640Access - 2;
     auto sh = [shift](uint32_t x) { return x >> shift; };
     v.h_limit = sh(m.htotal), v.hs_start = sh(m.hsync_start - m.hdisplay), v.hs_end = sh(m.hsync_end - m.hdisplay);
-    v.hb_end = sh(m.htotal - m.hdisplay), v.hg_start = sh(m.htotal - m.hdisplay - 1), v.hg_end = sh(m.htotal) - 1;
+    v.hb_end = sh(m.htotal - m.hdisplay);
     v.v_limit = m.vtotal, v.vs_start = m.vsync_start - m.vdisplay, v.vs_end = m.vsync_end - m.vdisplay;
     v.vb_end = m.vtotal - m.vdisplay, v.vg_start = m.vtotal - m.vdisplay - 1, v.vg_end = m.vtotal - m.vdisplay;
-    v.clock = rgb640_pll(m.clock, v.pll_m, v.pll_n, v.pll_p, v.pll_c);
+    if (gamma(d)) {
+        v.hg_start = sh(m.htotal - m.hdisplay - 1), v.hg_end = sh(m.htotal) - 1;
+        v.polarity = kGmxPolarity, v.serial_clk = kGmxSerialClk, v.fb_mode_sel = kGmxFbModeSel, v.mode_ctl = kGmxModeCtl;
+    } else {
+        if (sh(m.htotal - m.hdisplay) < 2) return false;
+        v.hg_start = sh(m.htotal - m.hdisplay) - 2, v.hg_end = sh(m.htotal) - 2;
+        v.polarity = kTxPolarity | (m.flags & modes::kModePHSync ? 0u : 2u << 2) | (m.flags & modes::kModePVSync ? 0u : 2u);
+        v.serial_clk = kTxSerialClk, v.mode_ctl = kTxModeCtlWide; // the RGB640's value of TXInit
+        v.fb_mode_sel = !is_300sx(d) ? kTxFbModeSel : bpp == 8 ? kSxFbModeSel8 : bpp == 16 ? kSxFbModeSel16 : kSxFbModeSel32;
+    }
+    v.clock = rgb640_pll(rgb640_ref(d), m.clock, v.pll_m, v.pll_n, v.pll_p, v.pll_c);
     if (!v.clock || v.clock > m.clock + m.clock / 50) return false;
     // serializer and window attributes of the depth (IBMramdac640SetBpp)
     switch (bpp) {
@@ -108,6 +122,7 @@ bool video_regs(uint32_t nmx, const modes::ModeTiming& m, uint32_t depth, uint32
         if (!multi_product(width_bytes, product)) return false;
         const uint32_t xspan = stride_code(width_bytes, v.stride);
         if (v.stride < width_bytes) return false;
+        const uint64_t fb_bytes = d->fb_bytes;
         const uint32_t ap = fb_bytes >= (32u << 20) ? 3 : fb_bytes >= (16u << 20) ? 2 : fb_bytes >= (8u << 20) ? 1 : 0;
         v.multi_ap = ap << 10 | product | xspan;
     }
@@ -127,9 +142,9 @@ bool gl_hw_set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) {
     const uint32_t pitch = screen_pitch(d->nmx, w, bpp, &px), rows = dual(d) ? (h + 1) & ~1u : h;
     modes::ModeTiming m;
     VideoRegs v;
-    if (!pitch || h > kMxMaxCoord + 1 || uint64_t{pitch} * rows > self->vram_bytes) return false;
+    if (!pitch || h > max_coord(d) + 1 || uint64_t{pitch} * rows > self->vram_bytes) return false;
     if (!modes::mode_pick(nullptr, w, h, kRgb640VcoMax, m)) return false;
-    if (!video_regs(d->nmx, m, depth, px * cpp, d->fb_bytes, v)) return false;
+    if (!video_regs(d, m, depth, px * cpp, v)) return false;
     gl_wait_idle(self);
 
     if (dual(d)) {
@@ -137,16 +152,20 @@ bool gl_hw_set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) {
         glint::w32(d->mmio, kGMultGlint1, d->mx_bar2[0] & 0xff800000u);
         glint::w32(d->mmio, kGMultGlint2, d->mx_bar2[1] & 0xff800000u);
     }
-    // the same timing on every MX (needs hw test whether the second one takes it alone)
+    // the same timing on every MX (needs hw test whether the second one takes it alone); a 300SX alone has no
+    // FIFODis and VTGModeCtl (TXRestore)
+    const bool sx_alone = is_300sx(d) && d->front == Front::kNone;
     for (uint32_t n = 0; n < d->nmx; ++n) {
         mx_wr(d, n, glint::kAperture0, 0), mx_wr(d, n, glint::kAperture1, 0);
-        mx_wr(d, n, kDFifoDis, mx_rd(d, n, kDFifoDis) & ~1u), mx_wr(d, n, glint::kFifoDiscon, mx_rd(d, n, glint::kFifoDiscon) | 1u);
+        mx_wr(d, n, kDFifoDis, mx_rd(d, n, kDFifoDis) & ~1u);
+        if (!sx_alone) mx_wr(d, n, glint::kFifoDiscon, mx_rd(d, n, glint::kFifoDiscon) | 1u);
         mx_wr(d, n, kVtgHLimit, v.h_limit), mx_wr(d, n, kVtgHSyncEnd, v.hs_end), mx_wr(d, n, kVtgHSyncStart, v.hs_start);
         mx_wr(d, n, kVtgHBlankEnd, v.hb_end), mx_wr(d, n, kVtgVLimit, v.v_limit), mx_wr(d, n, kVtgVSyncEnd, v.vs_end);
-        mx_wr(d, n, kVtgVSyncStart, v.vs_start), mx_wr(d, n, kVtgVBlankEnd, v.vb_end), mx_wr(d, n, kVtgPolarity, kGmxPolarity);
+        mx_wr(d, n, kVtgVSyncStart, v.vs_start), mx_wr(d, n, kVtgVBlankEnd, v.vb_end), mx_wr(d, n, kVtgPolarity, v.polarity);
         mx_wr(d, n, glint::kVClkCtl, 0), mx_wr(d, n, kVtgVGateStart, v.vg_start), mx_wr(d, n, kVtgVGateEnd, v.vg_end);
-        mx_wr(d, n, kVtgSerialClk, kGmxSerialClk), mx_wr(d, n, kVtgHGateStart, v.hg_start), mx_wr(d, n, kVtgHGateEnd, v.hg_end);
-        mx_wr(d, n, kFbModeSel, kGmxFbModeSel), mx_wr(d, n, kVtgFrameRowAddr, 0), mx_wr(d, n, kVtgModeCtl, kGmxModeCtl);
+        mx_wr(d, n, kVtgSerialClk, v.serial_clk), mx_wr(d, n, kVtgHGateStart, v.hg_start), mx_wr(d, n, kVtgHGateEnd, v.hg_end);
+        mx_wr(d, n, kFbModeSel, v.fb_mode_sel), mx_wr(d, n, kVtgFrameRowAddr, 0);
+        if (!sx_alone) mx_wr(d, n, kVtgModeCtl, v.mode_ctl);
     }
     rd_index(d, kRgbPllN, v.pll_n), rd_index(d, kRgbPllM, v.pll_m), rd_index(d, kRgbPllP, static_cast<uint8_t>(v.pll_p << 1));
     rd_index(d, kRgbPllCtl, v.pll_c | kPllEnable), rd_index(d, kRgbAuxPllCtl, 0);
@@ -168,6 +187,7 @@ bool gl_hw_set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) {
     (void)self->set_depth(depth);
     self->vram_heap_start = 0;
     d->stride = dual(d) ? v.stride : 0, d->eng_pitch = dual(d) ? px : 0;
+    if (is_300sx(d)) d->sx_cpp = cpp;
     d->mode = m, d->engine_dirty = true;
     Target t;
     if (fb_target(d, 0, pitch, cpp, w, rows, t)) (void)fill(d, t, pipe::Rect{0, 0, w, rows}, 0, ~0u);

@@ -1,7 +1,8 @@
-// Model of the 3Dlabs GLINT Gamma with one or two GLINT MX for the host test: logical command DMA through the page
-// table, the broadcast to the MX and their Sync tags, the interleaved frame buffer aperture, fills, copies, local
-// buffer downloads and Delta triangles with depth, stencil and textures in the local buffer. What it rejects follows
-// the X driver, Mesa gamma and Linux glint; none of it was measured on a card.
+// Model of the 3Dlabs GLINT Gamma with one or two GLINT MX, the GLINT Delta with one rasterizer and the 500TX or 300SX
+// alone for the host test: logical command DMA through the page table or the input FIFO, the broadcast to the MX and
+// their Sync tags, the interleaved frame buffer aperture, fills, copies, local buffer downloads and Delta triangles
+// with depth, stencil and textures in the local buffer. What it rejects follows the X driver, Mesa gamma and Linux
+// glint; none of it was measured on a card.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -30,6 +31,8 @@ struct Card {
         std::vector<uint64_t> lb; // local buffer pixels
     };
     uint32_t nmx = 1, bmask = 1;
+    R::Front front = R::Front::kGamma;
+    R::Raster raster = R::Raster::kMx;
     Mx mx[2];
     // what the CPU sees: the only MX's memory or the interleaved aperture, fb_bytes of it; the rest takes the shared
     // tests' writes to GPU-only offsets, which nothing reads
@@ -52,8 +55,9 @@ struct Card {
         snprintf(s, sizeof(s), f, a, b);
         if (error) error(s);
     }
-    void open(uint32_t n, size_t fb, size_t lb_bytes) {
-        nmx = n, bmask = (1u << n) - 1;
+    void open(uint32_t n, size_t fb, size_t lb_bytes, R::Front f = R::Front::kGamma, R::Raster r = R::Raster::kMx) {
+        nmx = n, bmask = (1u << n) - 1, front = f, raster = r;
+        if (r == R::Raster::k300sx) mx[0].ctl[R::kFbModeSel / 4] = R::kSxFbModeSel32; // as a BIOS left it
         vram.assign(fb + lb_bytes, 0), fb_bytes = fb;
         for (uint32_t k = 0; k < n; ++k) mx[k].lb.assign(lb_bytes / R::kLbPixelBytes, 0);
         rd[R::kRgbId] = R::kRgb640Id, rd[R::kRgbRev] = R::kRgb640Rev;
@@ -71,9 +75,14 @@ struct Card {
             m.out.pop_front();
             return v;
         }
-        if (!n && o == R::kGCommandStatus) return R::kCommandReady;
         if (!n && o == G::kDmaCount) return 0;
         if (!n && o == R::kRdIndexData) return rd[(m.ctl[R::kRdIndexHigh / 4] << 8 | m.ctl[R::kRdIndexLow / 4]) & 0x3ff];
+        if (front != R::Front::kGamma) {
+            if (o == G::kInFifoSpace) return 15; // FIFOSize of the X driver (glint_driver.c:1611, 1643)
+            if (o >= 0x800 && o < 0x1000 && front == R::Front::kNone && o != R::kDFifoDis) return fail("read of Delta register %x without a Delta", o), 0;
+            return m.ctl[o / 4];
+        }
+        if (!n && o == R::kGCommandStatus) return R::kCommandReady;
         if (!n && o < 0x1000) return gctl[o / 4];
         if (o >= G::kTagBase) return m.tag[(o - G::kTagBase) / 8 & 0x7ff];
         return m.ctl[o / 4];
@@ -82,11 +91,19 @@ struct Card {
         const uint32_t n = off >> 16, o = off & 0xffff;
         if (n >= nmx || (n && !(gctl[R::kGCsrAperture / 4] & R::kCsrSecondary))) return fail("write of MX %u at %x", n, o);
         if (o >= G::kTagBase) return exec((o - G::kTagBase) / 8 & 0x7ff, v);
+        if (front != R::Front::kGamma && o < 0x1000) {
+            if (o == G::kDmaCount || o == G::kDmaAddress) return fail("DMA register %x: commands go through the input FIFO", o);
+            if (o >= 0x800 && front == R::Front::kNone && o != R::kDFifoDis) return fail("write of Delta register %x without a Delta", o);
+            if (raster == R::Raster::k300sx && front == R::Front::kNone && o == G::kFifoDiscon) return fail("FIFODis of a 300SX alone");
+            mx[0].ctl[o / 4] = v;
+            return;
+        }
         if (!n && o < 0x1000) {
             gctl[o / 4] = v;
             if (o == G::kDmaCount && v) run(gctl[G::kDmaAddress / 4], v);
             return;
         }
+        if (raster == R::Raster::k300sx && front == R::Front::kNone && o == R::kVtgModeCtl) return fail("VTGModeCtl of a 300SX alone");
         mx[n].ctl[o / 4] = v;
         if (n && o >= R::kRdWriteAddr && o <= R::kRdIndexData) return fail("RAMDAC access through the second MX at %x", o);
         if (o == R::kRdWriteAddr) pal_index = v & 255, pal_step = 0, pal_rgb = 0;
@@ -122,7 +139,20 @@ struct Card {
     }
 
     // The Gamma takes BroadcastMask, its interrupt and the Delta unit, the rest goes to the MX of the mask
+    // Tags of the MX's texture unit and scanline interleave that the X driver never writes to a 500TX or 300SX, and
+    // the 300SX's missing PixelSize and pattern RAM (sx_accel.c SXInitializeEngine)
+    bool has_tag(uint32_t t) const {
+        if (raster == R::Raster::kMx) return true;
+        if (t == R::kScanlineOwnership || t == R::kChromaTestMode || t == R::kLbWindowOffset || t == G::kTextureDownloadOffset ||
+            (t >= R::kTxBaseAddr0 && t < R::kTxBaseAddr0 + R::kTxBaseAddrs))
+            return false;
+        return raster != R::Raster::k300sx || (t != R::kPixelSize && t != R::kPatternRamMode);
+    }
     void exec(uint32_t t, uint32_t v) {
+        const bool gamma_tag = t == R::kBroadcastMask || t == R::kCommandInterrupt || (t >= R::kPointMode && t <= R::kMaterialMode);
+        if (gamma_tag && front != R::Front::kGamma) return fail("Gamma tag %x without a Gamma", t);
+        if (t >= G::kV0Float && t <= G::kDrawTriangle && front == R::Front::kNone) return fail("Delta tag %x without a Delta", t);
+        if (!has_tag(t)) return fail("tag %x the rasterizer has not", t);
         if (t == R::kBroadcastMask) {
             if (!v || v >> nmx) fail("broadcast mask %x", v);
             bmask = v & ((1u << nmx) - 1);
@@ -135,6 +165,7 @@ struct Card {
         }
         if (t >= G::kV0Float && t <= G::kDrawTriangle) {
             gtag[t] = v;
+            if (t == G::kDrawTriangle && front != R::Front::kGamma) return fail("Delta triangles are not modelled");
             if (t == G::kDrawTriangle)
                 for (uint32_t k = 0; k < nmx; ++k)
                     if (bmask >> k & 1) triangle(k, v);
@@ -179,6 +210,11 @@ struct Card {
     }
     uint32_t local_row(int y) const { return nmx == 2 ? static_cast<uint32_t>(y) >> 1 : static_cast<uint32_t>(y); }
     uint32_t cpp(uint32_t k) {
+        if (raster == R::Raster::k300sx) {
+            const uint32_t sel = mx[k].ctl[R::kFbModeSel / 4] & 0xfff;
+            if (sel != R::kSxFbModeSel8 && sel != R::kSxFbModeSel16 && sel != R::kSxFbModeSel32) fail("300SX FBModeSel %x", sel);
+            return sel == R::kSxFbModeSel8 ? 1 : sel == R::kSxFbModeSel16 ? 2 : 4;
+        }
         const uint32_t s = mx[k].tag[R::kPixelSize];
         if (s > 2) fail("pixel size %u", s);
         return s == 0 ? 4 : s == 1 ? 2 : 1;
@@ -234,6 +270,32 @@ struct Card {
             return fail("trapezoid to %u, %u", static_cast<uint32_t>(x1), static_cast<uint32_t>(std::max(y0, ylast)));
         const bool fast = cmd & G::kRenderFastFill, span = cmd & R::kRenderSpan;
         const uint32_t n4 = cpp(k);
+        if (raster == R::Raster::k300sx && (span || (fast && n4 > 2))) return fail("render %x on a 300SX at %u bytes per pixel", cmd, n4);
+        if (!fast && (t[G::kFbWriteMode] & 1)) {
+            // fragments of a constant colour or of the source, no Delta unit (sx_accel.c fills and copies)
+            const uint32_t mask = t[G::kFbHardwareWriteMask] & t[G::kFbSoftwareWriteMask], cdda = t[G::kColorDdaMode] & 3;
+            const bool src = t[G::kFbReadMode] & R::kFbReadSrc;
+            if (src == (cdda == 1) || (!src && cdda != 1) || (t[G::kLogicalOpMode] & 1 && (t[G::kLogicalOpMode] & 0x1f) != (G::kLogicOpEnable | 3u << 1)) ||
+                (t[G::kLbWriteMode] & 1) || (t[G::kDepthMode] & 1) || (t[G::kAlphaBlendMode] & 1) || (t[G::kDitherMode] & 1) || (t[G::kTextureAddressMode] & 1) || (t[G::kFogMode] & 1))
+                return fail("trapezoid of fragments without the Delta unit: ColorDDAMode %x, FBReadMode %x", t[G::kColorDdaMode], t[G::kFbReadMode]);
+            if (!src && n4 != 4) return fail("constant colour at %u bytes per pixel", n4);
+            const int64_t delta = static_cast<int32_t>(t[G::kFbSourceOffset]);
+            const uint32_t pitch = pp_width(t[G::kFbReadMode]);
+            src ? ++copies : ++fills;
+            for (int j = 0; j < h; ++j) {
+                const int y = y0 + dy * j;
+                if (!owns(k, y)) continue;
+                for (int x = x0; x < x1; ++x) {
+                    const int64_t to = int64_t{t[G::kFbWindowBase]} + int64_t{local_row(y)} * pitch + x, from = to + delta;
+                    if (src && from < 0) return fail("copy from before the memory");
+                    const uint64_t d = aperture(k, static_cast<uint64_t>(to) * n4);
+                    const uint32_t old = load(d, n4), mk = pattern(mask, d);
+                    const uint32_t v = src ? load(aperture(k, static_cast<uint64_t>(from) * n4), n4) : t[G::kConstantColor];
+                    store(d, (old & ~mk) | (v & mk), n4), ++pixels;
+                }
+            }
+            return;
+        }
         if (!fast) {
             if (t[G::kFbWriteMode] & 1) return fail("trapezoid of fragments without the Delta unit");
             if (!(t[G::kLbWriteMode] & 1)) return fail("local buffer fill without local buffer writes");

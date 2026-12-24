@@ -1,4 +1,5 @@
-// 3Dlabs GLINT MX: block fills and copies through trapezoids (X driver tx_accel.c, Linux glint_pkt_blit)
+// 3Dlabs GLINT MX, 500TX and 300SX: block fills and copies through trapezoids (X driver tx_accel.c and sx_accel.c, Linux
+// glint_pkt_blit)
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -10,11 +11,16 @@ namespace {
 
 using namespace glint;
 
-constexpr uint32_t kRows = kMxMaxCoord + 1 - 16; // rows of one fill; taller ones move the window base
+// rows of one fill; taller ones move the window base
+uint32_t fill_rows(const GlDev* d) { return max_coord(d) + 1 - 16; }
 constexpr uint32_t kLogicCopy = kLogicOpEnable | 3u << 1;
 
 uint32_t replicate(uint32_t v, uint32_t cpp) { return cpp == 1 ? (v & 0xff) * 0x01010101u : cpp == 2 ? (v & 0xffff) * 0x10001u : v; }
 uint32_t pixel_size(uint32_t cpp) { return cpp == 4 ? 0 : cpp == 2 ? 1 : 2; }
+// The 300SX has no PixelSize: it draws the pixels of its FBModeSel (fb_target)
+void set_pixel_size(GlDev* d, uint32_t cpp) {
+    if (!is_300sx(d)) reg(d, kPixelSize, pixel_size(cpp));
+}
 
 // 2D after 3D starts from the reset state, the next draw sets its state again
 bool begin(GlDev* d, uint32_t words) {
@@ -35,7 +41,7 @@ void span(GlDev* d, uint32_t x, uint32_t w, uint32_t y, uint32_t h, bool up, uin
 bool copy_targets(GlDev* d, const Target& dst, const Target& src, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w,
                   uint32_t h) {
     uint32_t pp;
-    if (dst.pitch != src.pitch || dst.cpp != src.cpp || (dual(d) && (sy ^ dy) & 1) || dy + h > kMxMaxCoord + 1 ||
+    if (dst.pitch != src.pitch || dst.cpp != src.cpp || (dual(d) && (sy ^ dy) & 1) || dy + h > max_coord(d) + 1 ||
         !mx_pp(dst.pitch, pp))
         return false;
     const int64_t rows = dual(d) ? (int64_t{sy} - dy) / 2 : int64_t{sy} - dy;
@@ -44,12 +50,14 @@ bool copy_targets(GlDev* d, const Target& dst, const Target& src, uint32_t dx, u
     // the copy runs against the move: bottom up when the source lies before the destination, a move to the right
     // within a row in strips no wider than the move
     const bool up = delta < 0, left = up && -delta < w;
-    if (!begin(d, 2 * 9)) return false;
-    reg(d, kPixelSize, pixel_size(dst.cpp)), reg(d, kFbWindowBase, dst.base), reg(d, kScissorMode, 0);
+    if (!begin(d, 2 * 10)) return false;
+    set_pixel_size(d, dst.cpp), reg(d, kFbWindowBase, dst.base), reg(d, kScissorMode, 0);
+    if (is_300sx(d)) reg(d, kColorDdaMode, 0); // after a constant colour fill
     reg(d, kFbReadMode, pp | kFbReadSrc | (dual(d) ? kFbScanline2 : 0u)), reg(d, kFbWriteMode, 1);
     reg(d, kLogicalOpMode, kLogicCopy), reg(d, kFbHardwareWriteMask, ~0u);
     reg(d, kFbSourceOffset, static_cast<uint32_t>(static_cast<int32_t>(delta))), reg(d, kWaitForCompletion, 0);
-    const uint32_t render = kRenderTrapezoid | kRenderFastFill | kRenderSpan, y0 = up ? dy + h - 1 : dy;
+    // the 300SX copies with a plain trapezoid (sx_accel.c:417-430)
+    const uint32_t render = is_300sx(d) ? kRenderTrapezoid : kRenderTrapezoid | kRenderFastFill | kRenderSpan, y0 = up ? dy + h - 1 : dy;
     const uint32_t strip = left ? static_cast<uint32_t>(-delta) : w;
     for (uint32_t x = w; x;) {
         const uint32_t sw = x < strip ? x : strip;
@@ -98,16 +106,20 @@ bool blit_2d(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px, uint32_
 bool fill(GlDev* d, const Target& t, const pipe::Rect& r, uint32_t pixel, uint32_t mask) {
     uint32_t pp;
     if (!mx_pp(t.pitch, pp) || r.x + r.w > t.pitch) return false;
+    // the 300SX block fills below 24 bits per pixel only, else a trapezoid of the constant colour (sx_accel.c:317-359)
+    const bool block = !is_300sx(d) || t.cpp < 3;
+    const uint32_t max_rows = fill_rows(d);
     for (uint32_t done = 0; done < r.h;) {
-        uint32_t rows = r.h - done < kRows ? r.h - done : kRows;
+        uint32_t rows = r.h - done < max_rows ? r.h - done : max_rows;
         if (dual(d) && rows < r.h - done) rows &= ~1u;
         const uint32_t y = r.y + done, y0 = dual(d) ? y & 1u : 0u;
         if (!begin(d, 2 * 17)) return false;
-        reg(d, kPixelSize, pixel_size(t.cpp)), reg(d, kFbWindowBase, rows_base(d, t, y & ~1u) + (dual(d) ? 0 : (y & 1u) * t.pitch));
-        reg(d, kScissorMode, 0), reg(d, kFbReadMode, pp | (dual(d) ? kFbScanline2 : 0u)), reg(d, kFbWriteMode, 1);
-        reg(d, kLogicalOpMode, 0), reg(d, kColorDdaMode, 0), reg(d, kFbHardwareWriteMask, replicate(mask, t.cpp));
-        reg(d, kFbBlockColor, replicate(pixel, t.cpp));
-        span(d, r.x, r.w, y0, rows, false, kRenderTrapezoid | kRenderFastFill);
+        set_pixel_size(d, t.cpp), reg(d, kFbWindowBase, rows_base(d, t, y & ~1u) + (dual(d) ? 0 : (y & 1u) * t.pitch));
+        reg(d, kScissorMode, 0), reg(d, kFbReadMode, pp | (dual(d) ? kFbScanline2 : 0u) | (block ? 0u : kFbReadDst));
+        reg(d, kFbWriteMode, 1), reg(d, kLogicalOpMode, 0), reg(d, kFbHardwareWriteMask, replicate(mask, t.cpp));
+        if (block) reg(d, kColorDdaMode, 0), reg(d, kFbBlockColor, replicate(pixel, t.cpp));
+        else reg(d, kColorDdaMode, kCddaEnable), reg(d, kConstantColor, pixel);
+        span(d, r.x, r.w, y0, rows, false, block ? kRenderTrapezoid | kRenderFastFill : kRenderTrapezoid);
         done += rows;
     }
     return true;

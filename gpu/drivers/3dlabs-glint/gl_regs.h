@@ -24,7 +24,7 @@ constexpr uint32_t kPageShift = 12, kPteFlags = 7, kPageTableEntries = 2048, kPa
 // GLINT MX register file n at BAR0 + n * kMxStride; the second needs kCsrSecondary
 constexpr uint32_t kMxStride = 0x10000, kMaxMx = 2;
 constexpr uint32_t kLbMemoryCtl = 0x1000, kLbMemoryEdo = 0x1008, kFbMemoryCtl = 0x1800, kFbModeSel = 0x1808,
-                   kDFifoDis = 0x0868;
+                   kDFifoDis = 0x0868; // Delta FIFO control, written on every board as the X driver does
 constexpr uint32_t kLbTwoBanks = 1u << 0, kLbEdoEnabled = 1u << 0, kLbEdoBankShift = 1, kLbEdoBankMask = 7u << 1;
 // Video timing generator of each MX (X driver TXInit, GMX 2000 values)
 constexpr uint32_t kVtgHLimit = 0x3000, kVtgHSyncStart = 0x3008, kVtgHSyncEnd = 0x3010, kVtgHBlankEnd = 0x3018,
@@ -33,7 +33,10 @@ constexpr uint32_t kVtgHLimit = 0x3000, kVtgHSyncStart = 0x3008, kVtgHSyncEnd = 
                    kVtgPolarity = 0x3060, kVtgFrameRowAddr = 0x3068, kVtgVLineNumber = 0x3070, kVtgSerialClk = 0x3078,
                    kVtgModeCtl = 0x3080;
 constexpr uint32_t kGmxPolarity = 0xba, kGmxSerialClk = 2, kGmxModeCtl = 4, kGmxFbModeSel = 0x907, kGmxFbMemoryCtl = 0x800;
-constexpr uint32_t kRgb640Access = 4; // log2 of the bytes the RAMDAC takes per MX access
+// Other boards (TXInit): polarity 0xb0 with the sync bits of the mode, FBModeSel of the 300SX by pixel size
+constexpr uint32_t kTxPolarity = 0xb0, kTxSerialClk = 5, kTxFbModeSel = 0x0a07, kTxModeCtl = 0x44, kTxModeCtlWide = 0x04;
+constexpr uint32_t kSxFbModeSel8 = 0x905, kSxFbModeSel16 = 0x903, kSxFbModeSel32 = 0x901;
+constexpr uint32_t kRgb640Access = 4; // log2 of the bytes the RAMDAC takes per access (3 for the RGB526 and TVP3026)
 
 // IBM RGB640 behind the MX (IBMramdac.c), indexed registers (IBM.h)
 constexpr uint32_t kRdWriteAddr = 0x4000, kRdData = 0x4008, kRdPixelMask = 0x4010, kRdReadAddr = 0x4018,
@@ -49,6 +52,7 @@ enum Rgb640 : uint16_t {
 constexpr uint8_t kRgb640Id = 0x12, kRgb640Rev = 0x1c;
 constexpr uint8_t kSer16to1 = 3, kSer8to1 = 2, kSer4to1 = 1, kPclk8 = 0xc0, kRdbk = 4, kPsize8 = 2, kVramPort = 1,
                   kDacEnable = 4, kShunt = 2, kRdai = 4, kWatCtl = 1, kPllEnable = 4;
+constexpr uint32_t kRgb640RefDeltaKhz = 40000; // behind a Delta (glint_driver.c:1690-1693)
 constexpr uint32_t kRgb640RefKhz = 28322, kRgb640VcoMin = 16250, kRgb640VcoMax = 220000, kRgb640VcoHigh = 128000;
 
 // MX graphics core tags beyond 3dlabs-common/glint.h (Mesa gamma_client.h)

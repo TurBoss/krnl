@@ -1,6 +1,7 @@
-// Host test of the GLINT Gamma + MX driver: the logical command DMA it sends to a model of the Gamma with one or two
-// MX gives the picture the software pipe draws from the same state and triangles; mode setting and the RGB640 against
-// the registers, fills and copies in the interleaved aperture of two MX
+// Host test of the GLINT driver: the logical command DMA it sends to a model of the Gamma with one or two MX gives the
+// picture the software pipe draws from the same state and triangles; mode setting and the RGB640 against the
+// registers, fills and copies in the interleaved aperture of two MX; the Delta with a 500TX or 300SX and both alone
+// through the input FIFO: modes and 2D
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -73,6 +74,46 @@ bool model_tex_read(fb::FbDev* self, const P::Texture& t, uint32_t level, uint32
 
 std::string card_name(uint32_t nmx) { return nmx == 2 ? "Gamma + 2 MX" : "Gamma + MX"; }
 
+// Boards without a Gamma: the input FIFO, one rasterizer, an RGB640
+struct Board {
+    GL::Front front;
+    GL::Raster raster;
+    const char* name;
+};
+constexpr Board kBoards[] = {
+    {GL::Front::kDelta, GL::Raster::k500tx, "Delta + 500TX"},
+    {GL::Front::kDelta, GL::Raster::k300sx, "Delta + 300SX"},
+    {GL::Front::kNone, GL::Raster::k500tx, "500TX"},
+    {GL::Front::kNone, GL::Raster::k300sx, "300SX"},
+};
+
+void open_board(const Board& bd) {
+    g_emu = emu::Card{};
+    g_emu.open(1, kVram, kLb, bd.front, bd.raster);
+    g_emu.error = [](const std::string& s) { check(false, "card: %s (%s)", s.c_str(), g_where.c_str()); };
+    GL::GlDev& d = g_gl;
+    d = GL::GlDev{};
+    d.front = bd.front, d.raster = bd.raster, d.dac = GL::Dac::kRgb640;
+    d.nmx = 1, d.mmio = 0x1000, d.vram = g_emu.vram.data(), d.fb_bytes = kVram;
+    if (bd.raster == GL::Raster::k300sx) d.sx_cpp = fb::sx_cpp_of(g_emu.mx[0].ctl[GL::kFbModeSel / 4]);
+    GL::setup_fifo(&d);
+    d.ring.on_reset = [](fb::glint::Ring&, bool, uint64_t hung) { check(false, "%s: engine reset after batch %u", g_where.c_str(), static_cast<uint32_t>(hung)); };
+    fb::FbDev& b = d.base;
+    b.name = "3dlabs-glint", b.hw_present = b.hw_2d_accel = true;
+    b.pixels = reinterpret_cast<volatile uint32_t*>(g_emu.vram.data()), b.vram_bytes = kVram;
+    b.width = kW, b.height = kH, b.pitch = kW * 4;
+    b.depths = fb::kDepth8 | fb::kDepth15 | fb::kDepth16 | fb::kDepth32, b.hw_set_mode = GL::gl_hw_set_mode;
+    (void)b.set_depth(32);
+    b.hw_flush = GL::gl_hw_flush, b.hw_wait_idle = GL::gl_wait_idle;
+    GL::emit_reset(&d), GL::gl_init_2d(b);
+    g_rig.name = bd.name, g_rig.dev = &b, g_rig.vram = &g_emu.vram;
+    g_rig.open = [&bd] { open_board(bd); };
+    g_rig.finish = [] {
+        GL::gl_wait_idle(dev());
+        check(!g_gl.ring.lost && g_emu.mx[0].out.empty(), "%s: engine not idle", g_where.c_str());
+    };
+}
+
 void open_card(uint32_t nmx) {
     g_emu = emu::Card{};
     g_emu.open(nmx, kVram, kLb);
@@ -138,7 +179,7 @@ void test_pll() {
     uint32_t bad = 0, worst = 0;
     for (uint32_t khz = 25000; khz <= 220000; khz += 250) {
         uint8_t m, n, p, c;
-        const uint32_t got = GL::rgb640_pll(khz, m, n, p, c), vco = GL::kRgb640RefKhz / (n + 1) * (m + 1);
+        const uint32_t got = GL::rgb640_pll(GL::kRgb640RefKhz, khz, m, n, p, c), vco = GL::kRgb640RefKhz / (n + 1) * (m + 1);
         worst = std::max(worst, static_cast<uint32_t>((got - khz) * 10000ull / khz));
         bad += got < khz || vco < GL::kRgb640VcoMin || vco > GL::kRgb640VcoMax || GL::kRgb640RefKhz / (n + 1) < 1000 ||
                got != GL::kRgb640RefKhz * (m + 1) / ((n + 1) * (p ? 2 * p : 1)) || c != (vco <= GL::kRgb640VcoHigh ? 1 : 2);
@@ -186,7 +227,7 @@ void test_display(uint32_t nmx) {
                   "%s, depth %u, MX %u: timing %u %u", g_where.c_str(), depth, n, C(GL::kVtgHLimit), C(GL::kVtgVLimit));
         }
         uint8_t m, nn, p, c;
-        GL::rgb640_pll(65000, m, nn, p, c);
+        GL::rgb640_pll(GL::kRgb640RefKhz, 65000, m, nn, p, c);
         const uint8_t wat = cpp == 1 ? 0x03 : depth == 15 ? 0x0e : depth == 16 ? 0x05 : 0x09;
         const uint8_t* rd = g_emu.rd;
         check(rd[GL::kRgbPllM] == m && rd[GL::kRgbPllN] == nn && rd[GL::kRgbPllP] == p << 1 && rd[GL::kRgbFbWat] == wat && rd[GL::kRgbFbWat + 0x3c] == wat &&
@@ -207,28 +248,65 @@ void test_display(uint32_t nmx) {
     check(!GL::gl_hw_set_mode(&b, 8192, 768, 32), "%s: rows wider than the partial products", g_where.c_str());
 }
 
-// Fills and copies on the screen of two MX: rows alternate between them, a copy keeps the row parity
-void test_dual_2d(uint32_t rounds) {
-    open_card(2);
+// TXInit's timing of the other boards: polarity of the mode, gates two accesses earlier, the 300SX's FBModeSel and
+// its missing FIFODis and VTGModeCtl when alone, the RGB640 at 40 MHz behind a Delta
+void test_board_display(const Board& bd) {
+    open_board(bd);
+    g_where = std::string(bd.name) + ", display";
     fb::FbDev& b = g_gl.base;
-    check(GL::gl_hw_set_mode(&b, 800, 600, 16), "two MX: 16 bit mode");
-    const uint32_t pitch = b.pitch, cpp = 2;
-    for (size_t i = 0; i < size_t{pitch} * 600; ++i) g_emu.vram[i] = static_cast<uint8_t>(rnd(256));
-    std::vector<uint8_t> want(g_emu.vram.begin(), g_emu.vram.begin() + size_t{pitch} * 600);
+    const bool sx = bd.raster == GL::Raster::k300sx, alone = bd.front == GL::Front::kNone;
+    for (const uint32_t depth : {8u, 16u, 32u}) {
+        std::fill(g_emu.vram.begin(), g_emu.vram.begin() + (4 << 20), 0xee);
+        g_emu.mx[0].ctl[GL::kVtgModeCtl / 4] = 0x55, g_emu.mx[0].ctl[fb::glint::kFifoDiscon / 4] = 0;
+        check(GL::gl_hw_set_mode(&b, 1024, 768, depth), "%s: mode at depth %u", g_where.c_str(), depth);
+        const uint32_t cpp = depth / 8, shift = cpp == 1 ? 4 : cpp == 2 ? 3 : 2;
+        auto C = [](uint32_t off) { return g_emu.mx[0].ctl[off / 4]; };
+        const uint32_t sel = !sx ? GL::kTxFbModeSel : cpp == 1 ? GL::kSxFbModeSel8 : cpp == 2 ? GL::kSxFbModeSel16 : GL::kSxFbModeSel32;
+        // 1024x768 at 60 Hz: htotal 1344, both syncs negative
+        check(C(GL::kVtgHLimit) == 1344u >> shift && C(GL::kVtgVLimit) == 806 && C(GL::kVtgPolarity) == (GL::kTxPolarity | 0xau) &&
+                  C(GL::kVtgSerialClk) == GL::kTxSerialClk && C(GL::kVtgHGateStart) == (320u >> shift) - 2 &&
+                  C(GL::kVtgHGateEnd) == (1344u >> shift) - 2 && C(GL::kFbModeSel) == sel,
+              "%s, depth %u: timing %u, polarity %x, gate %u, FBModeSel %x", g_where.c_str(), depth, C(GL::kVtgHLimit), C(GL::kVtgPolarity),
+              C(GL::kVtgHGateStart), C(GL::kFbModeSel));
+        check(sx && alone ? C(GL::kVtgModeCtl) == 0x55 && !C(fb::glint::kFifoDiscon) : C(GL::kVtgModeCtl) == GL::kTxModeCtlWide && (C(fb::glint::kFifoDiscon) & 1),
+              "%s, depth %u: VTGModeCtl %x, FIFODis %x", g_where.c_str(), depth, C(GL::kVtgModeCtl), C(fb::glint::kFifoDiscon));
+        uint8_t m, nn, p, c;
+        const uint32_t ref = bd.front == GL::Front::kDelta ? GL::kRgb640RefDeltaKhz : GL::kRgb640RefKhz;
+        GL::rgb640_pll(ref, 65000, m, nn, p, c);
+        check(g_emu.rd[GL::kRgbPllM] == m && g_emu.rd[GL::kRgbPllN] == nn && g_emu.rd[GL::kRgbPllP] == p << 1, "%s, depth %u: RGB640 PLL at %u kHz reference",
+              g_where.c_str(), depth, ref);
+        check(!sx || g_gl.sx_cpp == cpp, "%s, depth %u: 300SX pixel size %u", g_where.c_str(), depth, g_gl.sx_cpp);
+        uint32_t dirty = 0;
+        for (uint32_t y = 0; y < 768; ++y)
+            for (uint32_t x = 0; x < 1024 * cpp; ++x) dirty += g_emu.vram[size_t{y} * b.pitch + x] != 0;
+        check(!dirty, "%s, depth %u: %u bytes of the screen not cleared", g_where.c_str(), depth, dirty);
+    }
+    check(!sx || !GL::gl_hw_set_mode(&b, 1600, 2400, 8), "%s: rows beyond the 300SX's 2048", g_where.c_str());
+}
+
+// Fills and copies on the screen of a mode: two MX, or a board without a Gamma at 16 bits per pixel
+void test_screen_2d(uint32_t rounds, const std::string& name, const std::function<void()>& open, uint32_t w0, uint32_t h0, uint32_t cpp) {
+    open();
+    fb::FbDev& b = g_gl.base;
+    check(GL::gl_hw_set_mode(&b, w0, h0, cpp * 8), "%s: %u bit mode", name.c_str(), cpp * 8);
+    const uint32_t pitch = b.pitch;
+    for (size_t i = 0; i < size_t{pitch} * h0; ++i) g_emu.vram[i] = static_cast<uint8_t>(rnd(256));
+    std::vector<uint8_t> want(g_emu.vram.begin(), g_emu.vram.begin() + size_t{pitch} * h0);
+    const bool two = g_gl.nmx == 2;
     for (uint32_t round = 0; round < rounds; ++round) {
-        g_where = "two MX, 2D " + std::to_string(round);
-        const uint32_t w = 1 + rnd(300), h = 1 + rnd(200), x = rnd(800 - w), y = rnd(600 - h);
+        g_where = name + ", 2D " + std::to_string(round);
+        const uint32_t w = 1 + rnd(300), h = 1 + rnd(200), x = rnd(w0 - w), y = rnd(h0 - h);
         bool ok;
         if (rnd(2)) {
-            const uint32_t px = rnd(0x10000);
+            const uint32_t px = rnd(cpp == 4 ? ~0u : 1u << (8 * cpp));
             ok = b.hw_fill_area(&b, fb::Area{0, pitch, x, y}, w, h, cpp, px);
             for (uint32_t j = 0; j < h; ++j)
                 for (uint32_t i = 0; i < w; ++i) memcpy(&want[size_t{y + j} * pitch + (x + i) * cpp], &px, cpp);
         } else {
-            uint32_t sx = rnd(800 - w), sy = rnd(600 - h);
-            if (rnd(2)) sx = std::min(x + rnd(9), 800 - w), sy = std::min(y + rnd(3), 600 - h);
+            uint32_t sx = rnd(w0 - w), sy = rnd(h0 - h);
+            if (rnd(2)) sx = std::min(x + rnd(9), w0 - w), sy = std::min(y + rnd(3), h0 - h);
             ok = b.hw_copy_area(&b, fb::Area{0, pitch, x, y}, fb::Area{0, pitch, sx, sy}, w, h, cpp);
-            if ((sy ^ y) & 1) {
+            if (two && (sy ^ y) & 1) {
                 check(!ok, "%s: copy between rows of the two MX", g_where.c_str());
                 continue;
             }
@@ -239,6 +317,7 @@ void test_dual_2d(uint32_t rounds) {
         GL::gl_wait_idle(&b);
         check(ok && std::equal(want.begin(), want.end(), g_emu.vram.begin()), "%s: %ux%u at %u,%u", g_where.c_str(), w, h, x, y);
     }
+    if (g_gl.raster == GL::Raster::k300sx) check(!b.hw_fill_area(&b, fb::Area{0, pitch, 0, 0}, 8, 8, cpp == 2 ? 4 : 2, 0), "%s: pixels of another size", name.c_str());
 }
 
 // What the hardware has not is named
@@ -299,7 +378,12 @@ int main(int argc, char** argv) {
         test_upload(), test_levels(), test_pictures(rounds), test_max_lod();
         if (nmx == 1) open_card(1), test_2d(rounds);
     }
-    test_dual_2d(rounds);
+    test_screen_2d(rounds, "two MX", [] { open_card(2); }, 800, 600, 2);
+    for (const Board& bd : kBoards) {
+        test_board_display(bd);
+        test_2d(rounds / 2 + 1); // the rig opens the board
+        test_screen_2d(rounds, std::string(bd.name) + ", 16 bits", [&bd] { open_board(bd); }, 800, 600, 2);
+    }
     printf("GLINT TEST %s (%d checks, %d failed)\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
     fflush(stdout);
     _Exit(g_fail ? 1 : 0);

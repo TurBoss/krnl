@@ -1,5 +1,7 @@
-// 3Dlabs GLINT Gamma with one or two GLINT MX (Oxygen GMX 2000): probe, memory, logical command DMA, Sync fences of
-// each MX, reset. Never tried on hardware: Linux glint_drv.c / glint_dma.c / glint_irq.c, X driver tx_dac.c.
+// 3Dlabs GLINT Gamma with one or two GLINT MX (Oxygen GMX 2000), the GLINT Delta with an MX, 500TX or 300SX, and the
+// 500TX and 300SX alone: probe, memory, logical command DMA of the Gamma or the input FIFO, Sync fences of each
+// rasterizer, reset. Never tried on hardware: Linux glint_drv.c / glint_dma.c / glint_irq.c, X driver glint_driver.c
+// and tx_dac.c.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -16,6 +18,7 @@ constexpr uint32_t kSlotBytes = 65536, kSlots = 8, kPageTableBytes = kPageTableE
 constexpr uint32_t kKickPolls = 100000;
 
 GlDev* ctx_of(glint::Ring& r) { return static_cast<GlDev*>(r.ctx); }
+void on_reset(glint::Ring& r, bool ok, uint64_t hung);
 
 // Logical address setup of the DRI1 driver: command mode, page table (Linux glint_gamma_dma_hw_init)
 void dma_hw_init(GlDev* d) {
@@ -33,10 +36,15 @@ void gamma_start(glint::Ring& r, uint32_t s, uint32_t bytes) {
     glint::w32(r.mmio, glint::kDmaCount, bytes / 4);
 }
 
-// Each MX puts the Sync tag into its output FIFO, then the Gamma interrupts
-void gamma_trailer(glint::Ring& r, uint64_t) {
+// Each rasterizer puts the Sync tag into its output FIFO (the X driver's sync, sx_accel.c:297-314)
+void sync_trailer(glint::Ring& r, uint64_t) {
     glint::ring_reg(r, glint::kFilterMode, kFilterSyncTag);
     glint::ring_reg(r, glint::kSync, 0);
+}
+
+// then the Gamma interrupts
+void gamma_trailer(glint::Ring& r, uint64_t seq) {
+    sync_trailer(r, seq);
     glint::ring_reg(r, kCommandInterrupt, 0);
 }
 
@@ -68,6 +76,23 @@ bool gamma_reset(glint::Ring& r) {
     for (uint32_t n = 0; n < d->nmx; ++n) d->sync[n] = r.queued;
     ++d->resets;
     return !glint::r32(d->mmio, glint::kDmaCount);
+}
+
+// Without DMA nothing is left to abort: the Sync tags of the batches sent so far are taken as seen
+bool fifo_reset(glint::Ring& r) {
+    GlDev* d = ctx_of(r);
+    gamma_read_output(r, false);
+    d->sync[0] = r.queued;
+    ++d->resets;
+    return true;
+}
+
+void setup_fifo(GlDev* d) {
+    glint::Ring& r = d->ring;
+    r.mmio = d->mmio, r.io = d->io, r.ctx = d;
+    r.trailer = sync_trailer, r.read_output = gamma_read_output, r.reset = fifo_reset, r.on_reset = on_reset;
+    (void)glint::ring_init(r, nullptr, 0, 0, 0);
+    gamma_read_output(r, false);
 }
 
 void on_reset(glint::Ring& r, bool ok, uint64_t hung) {
@@ -151,6 +176,7 @@ bool gl_hw_fence_passed(FbDev* self, uint64_t token) { return glint::ring_poll(d
 void gl_stop(FbDev* self) {
     GlDev* d = dev_of(self);
     if (!self->hw_lost) gl_wait_idle(self);
+    if (!gamma(d)) return;
     glint::w32(d->mmio, kGIntEnable, 0);
     glint::w32(d->mmio, kGCommandIntEnable, 0);
     if (!self->hw_lost) (void)dma_keep(d, false);
@@ -163,6 +189,8 @@ void gl_hw_status(FbDev* self, gpu::Vec<char>& out) {
         char b[24];
         (void)out.append(b, usr::append_uint(b, 0, v));
     };
+    s(" front="), s(d->front == Front::kGamma ? "gamma" : d->front == Front::kDelta ? "delta" : "none");
+    s(" raster="), s(d->raster == Raster::kMx ? "mx" : d->raster == Raster::k500tx ? "500tx" : "300sx");
     s(" mx="), u(d->nmx), s(" lb_kib="), u(d->lb_bytes >> 10), s(" dma="), s(d->ring.va ? "slots" : "fifo");
     s(" irq="), s(d->ring.irq_claimed ? "command" : "poll"), s(" depth="), u(self->depth()), s(" batches="), u(d->ring.done);
     s(" draws="), u(d->draws), s(" tris="), u(d->tris), s(" uploads="), u(d->tex_uploads), s(" resets="), u(d->resets);
@@ -188,18 +216,27 @@ void emit_reset(GlDev* d) {
         {kLineStippleMode, 0}, {kLogicalOpMode, 0}, {kStatisticMode, 0}, {gl::kPatternRamMode, 0}, {gl::kChromaTestMode, 0},
         {kFbHardwareWriteMask, ~0u}, {kFbSoftwareWriteMask, ~0u}, {kDeltaMode, kDeltaTargetMx},
     };
+    // the units the X driver sets up on a 500TX or 300SX (tx_accel.c, sx_accel.c SXInitializeEngine)
+    auto has = [d](uint32_t tag) {
+        if (tag == kDeltaMode) return d->front != Front::kNone;
+        if (d->raster == Raster::kMx) return true;
+        if (tag == gl::kChromaTestMode || tag == gl::kLbWindowOffset || tag == kTextureDownloadOffset) return false;
+        return !is_300sx(d) || (tag != gl::kPixelSize && tag != gl::kPatternRamMode);
+    };
     constexpr uint32_t n = sizeof(kState) / sizeof(Pair);
     constexpr uint32_t nm = sizeof(gl::kGammaModes) / sizeof(gl::kGammaModes[0]);
     if (!room(d, 2 * (n + nm + 6 + kTxBaseAddrs))) return;
-    for (uint32_t t : gl::kGammaModes) reg(d, t, 0);
+    if (gamma(d))
+        for (uint32_t t : gl::kGammaModes) reg(d, t, 0);
     if (dual(d)) {
         reg(d, gl::kBroadcastMask, 1), reg(d, gl::kScanlineOwnership, 1);
         reg(d, gl::kBroadcastMask, 2), reg(d, gl::kScanlineOwnership, 5);
         reg(d, gl::kBroadcastMask, 3);
     }
     reg(d, kRasterizerMode, dual(d) ? kRmMultiGlint : 0u);
-    for (uint32_t i = 0; i < n; ++i) reg(d, kState[i].tag, kState[i].v);
-    for (uint32_t i = 0; i < kTxBaseAddrs; ++i) reg(d, kTxBaseAddr0 + i, 0);
+    for (uint32_t i = 0; i < n; ++i)
+        if (has(kState[i].tag)) reg(d, kState[i].tag, kState[i].v);
+    for (uint32_t i = 0; i < kTxBaseAddrs && d->raster == Raster::kMx; ++i) reg(d, kTxBaseAddr0 + i, 0);
     d->engine_dirty = true, d->engine_3d = false;
     d->stores.forget();
 }
@@ -215,6 +252,7 @@ bool fb_target(const GlDev* d, uint64_t off, uint32_t pitch, uint32_t cpp, uint3
     if (!cpp || pitch % cpp || off >> 32 || off + uint64_t{pitch} * h > d->base.vram_bytes) return false;
     t = Target{0, 0, cpp, w, h};
     uint32_t code;
+    if (is_300sx(d) && cpp != d->sx_cpp) return false;
     if (dual(d)) {
         // rows alternate between the MX: even aperture rows, engine rows of the aperture's width
         if (pitch != d->stride || off % (2ull * d->stride) || w > d->eng_pitch) return false;
@@ -231,6 +269,34 @@ bool fb_target(const GlDev* d, uint64_t off, uint32_t pitch, uint32_t cpp, uint3
 namespace fb {
 using namespace gl;
 
+namespace {
+
+// Rasterizers a Gamma or a Delta has in front of them as other functions of the slot
+bool raster_of(uint32_t id, gl::Raster& r) {
+    if ((id & 0xffffu) != abi::kPciVend3dlabs) return false;
+    switch (id >> 16) {
+    case abi::kPciDev3dlabsGlintMx: r = gl::Raster::kMx; return true;
+    case abi::kPciDev3dlabsGlint500tx: r = gl::Raster::k500tx; return true;
+    case abi::kPciDev3dlabsGlint300sx: r = gl::Raster::k300sx; return true;
+    default: return false;
+    }
+}
+
+// Pixel bytes of a 300SX's FBModeSel (TXInit: 0x905, 0x903, 0x901), 0 for other values
+uint32_t sx_cpp_of(uint32_t mode_sel) {
+    switch (mode_sel & 0xfffu) {
+    case kSxFbModeSel8: return 1;
+    case kSxFbModeSel16: return 2;
+    case kSxFbModeSel32: return 4;
+    default: return 0;
+    }
+}
+
+const char* front_name(const GlDev& d) { return d.front == Front::kGamma ? "Gamma" : d.front == Front::kDelta ? "Delta" : nullptr; }
+const char* raster_name(const GlDev& d) { return d.raster == Raster::kMx ? "MX" : d.raster == Raster::k500tx ? "500TX" : "300SX"; }
+
+} // namespace
+
 FbDev* probe_3dlabs_glint_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     const uintptr_t regs = abi::pci_bar_va(pinfo, 0);
     if (!regs || pinfo.bar[0].map_size < kMxStride) return nullptr;
@@ -239,37 +305,50 @@ FbDev* probe_3dlabs_glint_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     d.io = &ring, d.mmio = regs, d.irq = pinfo.irq;
     d.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     d.ring.ctx = &d, d.ring.mmio = regs, d.ring.io = &ring;
+    d.front = pinfo.device == abi::kPciDev3dlabsGamma ? Front::kGamma : pinfo.device == abi::kPciDev3dlabsGlintDelta ? Front::kDelta : Front::kNone;
 
-    // the rasterizers are the other functions of the slot (Linux glint_find_rasterizers)
+    // the rasterizers are the other functions of the slot (Linux glint_find_rasterizers, X glint_driver.c:613-643);
+    // a Gamma takes MX only, a Delta one rasterizer; a 500TX or 300SX behind a Delta or Gamma is driven through it
+    int raster_fn = -1;
     for (uint8_t fn = 0; fn < 8 && d.nmx < kMaxMx; ++fn) {
         uint32_t id = 0, bar2 = 0;
+        Raster r;
         const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, fn);
-        if (fn == pinfo.func || !usr::pci_cfg_read32(ring, bdf, 0, &id) ||
-            id != (uint32_t{abi::kPciDev3dlabsGlintMx} << 16 | abi::kPciVend3dlabs))
+        if (fn == pinfo.func || !usr::pci_cfg_read32(ring, bdf, 0, &id)) continue;
+        if (d.front == Front::kNone) {
+            if ((id & 0xffffu) == abi::kPciVend3dlabs && (id >> 16 == abi::kPciDev3dlabsGlintDelta || id >> 16 == abi::kPciDev3dlabsGamma)) return nullptr;
             continue;
+        }
+        if (!raster_of(id, r) || (d.front == Front::kGamma && r != Raster::kMx) || (d.nmx && d.front == Front::kDelta)) continue;
         (void)usr::pci_cfg_read32(ring, bdf, 0x18, &bar2);
+        if (raster_fn < 0) raster_fn = fn, d.raster = r;
         d.mx_bar2[d.nmx++] = bar2 & ~0xfu;
     }
+    if (d.front == Front::kNone) d.nmx = 1, d.raster = pinfo.device == abi::kPciDev3dlabsGlint300sx ? Raster::k300sx : Raster::k500tx;
     if (!d.nmx || pinfo.bar[0].map_size < uint64_t{d.nmx} * kMxStride) {
-        usr::KlogLine(ring).s("[glint] Gamma without GLINT MX");
+        usr::KlogLine(ring).s("[glint] ").s(front_name(d)).s(" without a rasterizer");
         return nullptr;
+    }
+    // the Delta passes BAR0 cycles to the rasterizer, which decodes them with its own BAR0: bit 17 has to match
+    // (the X driver moves the BARs, glint_driver.c:1323-1381; a driver here does not)
+    if (d.front == Front::kDelta) {
+        uint32_t bar0 = 0, rbar0 = 0;
+        (void)usr::pci_cfg_read32(ring, d.bdf, 0x10, &bar0);
+        (void)usr::pci_cfg_read32(ring, abi::pci_encode_bdf(pinfo.bus, pinfo.slot, static_cast<uint8_t>(raster_fn)), 0x10, &rbar0);
+        if ((bar0 ^ rbar0) & 0x20000u) {
+            usr::KlogLine(ring).s("[glint] Delta BAR0 ").x(bar0).s(" and rasterizer BAR0 ").x(rbar0).s(" differ in bit 17");
+            return nullptr;
+        }
     }
     if (dual(&d)) glint::w32(regs, kGCsrAperture, glint::r32(regs, kGCsrAperture) | kCsrSecondary);
 
-    // the frame buffer aperture of the Gamma, else the one of the only MX (Linux glint_probe_memory)
+    // the frame buffer aperture of the Gamma or Delta, else the one of the only rasterizer (Linux glint_probe_memory)
     uintptr_t mem = abi::pci_bar_va(pinfo, 2);
     uint64_t bar_bytes = pinfo.bar[2].map_size;
     abi::PciDevInfo mx0{};
-    if ((!mem || !bar_bytes) && !dual(&d)) {
-        for (uint8_t fn = 0; fn < 8; ++fn) {
-            uint32_t id = 0;
-            const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, fn);
-            if (usr::pci_cfg_read32(ring, bdf, 0, &id) && id == (uint32_t{abi::kPciDev3dlabsGlintMx} << 16 | abi::kPciVend3dlabs) &&
-                usr::pci_map_retry(ring, bdf, mx0, 1u << 2, 4)) {
-                mem = abi::pci_bar_va(mx0, 2), bar_bytes = mx0.bar[2].map_size;
-                break;
-            }
-        }
+    if ((!mem || !bar_bytes) && raster_fn >= 0 && !dual(&d)) {
+        const uint32_t bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, static_cast<uint8_t>(raster_fn));
+        if (usr::pci_map_retry(ring, bdf, mx0, 1u << 2, 4)) mem = abi::pci_bar_va(mx0, 2), bar_bytes = mx0.bar[2].map_size;
     }
     if (!mem || !bar_bytes) {
         usr::KlogLine(ring).s("[glint] no frame buffer aperture");
@@ -294,8 +373,12 @@ FbDev* probe_3dlabs_glint_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     }
     d.lb_bytes &= ~uint64_t{4095};
     d.vram = reinterpret_cast<volatile uint8_t*>(mem);
-    usr::KlogLine(ring).s("[glint] Gamma, ").u(d.nmx).s(" MX, frame buffer ").u(static_cast<uint32_t>(d.fb_bytes >> 10)).s(" KiB, local buffer ")
-        .u(static_cast<uint32_t>(d.lb_bytes >> 10)).s(" KiB per MX");
+    if (is_300sx(&d)) d.sx_cpp = sx_cpp_of(mx_rd(&d, 0, kFbModeSel));
+    usr::KlogLine log(ring);
+    log.s("[glint] ");
+    if (front_name(d)) log.s(front_name(d)).s(", ");
+    log.u(d.nmx).s(" ").s(raster_name(d)).s(", frame buffer ").u(static_cast<uint32_t>(d.fb_bytes >> 10)).s(" KiB, local buffer ")
+        .u(static_cast<uint32_t>(d.lb_bytes >> 10)).s(" KiB per rasterizer");
 
     FbDev& b = d.base;
     b.name = "3dlabs-glint";
@@ -305,27 +388,32 @@ FbDev* probe_3dlabs_glint_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     b.hw_flush = gl_hw_flush, b.hw_wait_idle = gl_wait_idle, b.hw_fence = gl_hw_fence, b.hw_fence_passed = gl_hw_fence_passed;
     b.hw_stop = gl_stop, b.hw_status = gl_hw_status;
 
-    setup_ring(&d);
-    take_over(&d);
-    claim_irq(&d);
+    if (gamma(&d)) {
+        setup_ring(&d);
+        take_over(&d);
+        claim_irq(&d);
+    } else {
+        setup_fifo(&d);
+    }
     emit_reset(&d);
     gl_init_2d(b);
-    gl_init_pipe(b);
+    if (gamma(&d)) gl_init_pipe(b);
 
-    d.rgb640 = rgb640_probe(&d);
-    if (d.rgb640) b.depths = kDepth8 | kDepth15 | kDepth16 | kDepth32, b.hw_set_mode = gl_hw_set_mode;
+    if (rgb640_probe(&d)) d.dac = Dac::kRgb640;
+    if (d.dac != Dac::kNone) b.depths = kDepth8 | kDepth15 | kDepth16 | kDepth32, b.hw_set_mode = gl_hw_set_mode;
     else usr::KlogLine(ring).s("[glint] RAMDAC is not an IBM RGB640: the boot mode stays");
 
     abi::FbBootInfo binfo{};
     const bool boot = usr::ring_call(ring, usr::make_sqe(abi::OpCode::kDevMap, 0, reinterpret_cast<uintptr_t>(&binfo), sizeof(binfo), 6, 111)) == 0 &&
                       binfo.present && binfo.width && binfo.height && (binfo.bpp == 32 || binfo.bpp == 16);
-    if (d.rgb640) {
+    if (d.dac != Dac::kNone) {
         const uint32_t w = boot ? binfo.width : 1280u, h = boot ? binfo.height : 1024u;
         // the largest depth whose front and back buffer leave a quarter of the frame buffer
         const uint32_t depth = 2 * uint64_t{screen_pitch(d.nmx, w, 32)} * h <= d.fb_bytes * 3 / 4 ? 32 : 16;
         if (gl_hw_set_mode(&b, w, h, depth) || gl_hw_set_mode(&b, 1024, 768, depth) || gl_hw_set_mode(&b, 640, 480, 16)) return &b;
     }
     if (!boot || dual(&d)) return nullptr;
+    if (is_300sx(&d) && d.sx_cpp != binfo.bpp / 8) d.sx_cpp = binfo.bpp / 8;
     b.width = binfo.width, b.height = binfo.height, b.pitch = binfo.pitch;
     (void)b.set_depth(binfo.bpp);
     b.fb_bytes = size_t{binfo.pitch} * binfo.height;
