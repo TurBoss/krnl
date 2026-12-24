@@ -81,11 +81,13 @@ struct Layout {
     bool stride;         // TXPITCH_EN addressing: rows of an even number of macro tiles (Mesa r300_texture_desc.c:137-143)
     uint32_t zs_pitch;   // driver_zs: the pitch of the window
 
+    // the layout of the target the texture was created with, also for views of another target
     Layout(const pipe::Texture& t, bool rv350_mode)
-        : fmt(t.fmt), width(t.width), height(t.height), levels(t.levels ? t.levels : 1u), faces(t.target == PipeTexTarget::kCube ? 6u : 1u),
-          depth(t.target == PipeTexTarget::k3D && t.depth ? t.depth : 1u),
+        : fmt(t.fmt), width(t.width), height(t.height), levels(t.levels ? t.levels : 1u),
+          faces(pipe::stored_target(t) == PipeTexTarget::kCube ? 6u : 1u),
+          depth(pipe::stored_target(t) == PipeTexTarget::k3D && t.depth ? t.depth : 1u),
           cpp(pipe::fmt_info(t.fmt).bytes), block(pipe::fmt_info(t.fmt).compressed ? 4u : 1u), rv350(rv350_mode),
-          stride(t.target == PipeTexTarget::kRect), zs_pitch(t.driver_zs ? zs_row(t.pitch) : 0u) {
+          stride(pipe::stored_target(t) == PipeTexTarget::kRect), zs_pitch(t.driver_zs ? zs_row(t.pitch) : 0u) {
         micro = levels == 1u && block == 1u && depth == 1u && (cpp == 2u || cpp == 4u);
     }
 
