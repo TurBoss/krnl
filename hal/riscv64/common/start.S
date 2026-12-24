@@ -18,6 +18,7 @@ _start:
      *   L2[510] (0xFFFFFFFF80000000) = 1 GiB higher-half kernel gigapage
      *   L2[256] (0xFFFFFFC000000000) = 1 GiB MMIO [0..1 GiB)
      *   L2[256 + (KRNL_GIGA >> 30)]  = 1 GiB RAM direct map (for DTB & kernel)
+     *   L2[256 + (a1 >> 30)]         = the DTB's GiB, where firmware put it higher in RAM
      */
     lla  t0, boot_l2
     lla  t1, _start
@@ -35,6 +36,18 @@ _start:
     slli t4, t4, 3
     add  t5, t0, t4
     sd   t3, 0(t5)                /* L2[256 + giga_idx] = 0xFFFFFFC000000000 + RAM */
+
+    srli t4, a1, 30
+    addi t5, t4, -1
+    li   t6, 253
+    bgeu t5, t6, 1f               /* GiB 0 is MMIO, the direct map ends before L2[510] */
+    slli t5, t4, 28
+    ori  t5, t5, 0xEF             /* as the kernel's GiB */
+    addi t4, t4, 256
+    slli t4, t4, 3
+    add  t4, t0, t4
+    sd   t5, 0(t4)
+1:
 
     li   t3, 0xE7                 /* PA=0, V | R | W | G | A | D (MMIO 0..1 GiB) */
     li   t4, 256 * 8
