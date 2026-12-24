@@ -416,6 +416,17 @@ int32_t respawn_tmpfs(abi::IoRing& ring) {
     return usr::ring_call(ring, sq);
 }
 
+// Opens a file of a server that is starting up; on a loaded host that takes far longer than on an idle one.
+int32_t open_when_served(abi::IoRing& ring, const char* path) {
+    constexpr uint32_t kStepMs = 2, kLimitMs = 10000;
+    int32_t fd = usr::p9_open(ring, path, abi::kOpenRead);
+    for (uint32_t ms = 0; fd < 0 && ms < kLimitMs; ms += kStepMs) {
+        usr::sleep_ms(ring, kStepMs);
+        fd = usr::p9_open(ring, path, abi::kOpenRead);
+    }
+    return fd;
+}
+
 [[gnu::noinline]] void run_cmd_single(abi::IoRing& ring, int32_t cons_fd, int32_t ticks_fd,
                                       uint32_t shm_id, char* shm_buf, const char* cmd, const char* quoted) {
     const char* raw = quoted ? quoted : cmd;
@@ -1371,15 +1382,7 @@ int32_t respawn_tmpfs(abi::IoRing& ring) {
             return;
         }
         tmpfs_pid = -1;  // init now owns the replacement.
-        int32_t rfd = abi::kErrNoEnt;
-        uint64_t t0 = 0, tcur = 0;
-        usr::p9_read(ring, ticks_fd, &t0, sizeof(t0));
-        while (rfd < 0) {
-            rfd = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
-            if (rfd >= 0) break;
-            usr::p9_read(ring, ticks_fd, &tcur, sizeof(tcur));
-            if (tcur >= t0 + 15) break;
-        }
+        const int32_t rfd = open_when_served(ring, "/tmp/note");
         bool ok = false;
         if (rfd >= 0) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd), 0, 0, 0, 93));
@@ -1595,15 +1598,7 @@ int32_t respawn_tmpfs(abi::IoRing& ring) {
         const int32_t dead_fd = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
         const int32_t new_pid = respawn_tmpfs(ring);
         tmpfs_pid = new_pid;
-        int32_t rfd = abi::kErrNoEnt;
-        uint64_t t0 = 0, tcur = 0;
-        usr::p9_read(ring, ticks_fd, &t0, sizeof(t0));
-        while (rfd < 0) {
-            rfd = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
-            if (rfd >= 0) break;
-            usr::p9_read(ring, ticks_fd, &tcur, sizeof(tcur));
-            if (tcur >= t0 + 10) break;
-        }
+        const int32_t rfd = open_when_served(ring, "/tmp/note");
         bool read_ok = false;
         if (rfd >= 0) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd), 0, 0, 0, 93));
@@ -1662,15 +1657,7 @@ int32_t respawn_tmpfs(abi::IoRing& ring) {
         const int32_t dead_fd = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
         const int32_t new_pid = respawn_tmpfs(ring);
         tmpfs_pid = new_pid;
-        int32_t rfd = abi::kErrNoEnt;
-        uint64_t t0 = 0, tcur = 0;
-        usr::p9_read(ring, ticks_fd, &t0, sizeof(t0));
-        while (rfd < 0) {
-            rfd = usr::p9_open(ring, "/tmp/note", abi::kOpenRead);
-            if (rfd >= 0) break;
-            usr::p9_read(ring, ticks_fd, &tcur, sizeof(tcur));
-            if (tcur >= t0 + 10) break;
-        }
+        const int32_t rfd = open_when_served(ring, "/tmp/note");
         bool io_ok = false;
         if (rfd >= 0) {
             usr::ring_call(ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(rfd), 0, 0, 0, 101));
