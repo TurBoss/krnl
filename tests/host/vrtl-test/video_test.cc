@@ -39,8 +39,8 @@ struct Test {
         machine = new Machine(vm, console, pci, &bios);
         bios.install(*machine);
     }
-    abi::VmRegs int10(uint32_t ax, uint32_t bx = 0, uint32_t cx = 0, uint32_t dx = 0, uint32_t di = 0) {
-        abi::VmRegs r{};
+    abi::x86::VmRegs int10(uint32_t ax, uint32_t bx = 0, uint32_t cx = 0, uint32_t dx = 0, uint32_t di = 0) {
+        abi::x86::VmRegs r{};
         r.rax = ax, r.rbx = bx, r.rcx = cx, r.rdx = dx, r.rdi = di;
         r.cs.selector = kRom, r.rip = 0x10 * kStub + 2u, r.es.selector = kBufferSeg, r.es.base = kBuffer, r.ss.selector = 0x3000, r.rsp = 0x100;
         bios.service(*machine, r);
@@ -293,7 +293,7 @@ void Test::vbe_window_and_start() {
     machine->vga().vbe().at(1024 * 480 + 16, 1)[0] = 15;
     draw();
     check(shown(0, 0) == 0xFFFFFF, "scrolled picture: %06X", shown(0, 0));
-    const abi::VmRegs at = int10(0x4F07, 1);
+    const abi::x86::VmRegs at = int10(0x4F07, 1);
     check(static_cast<uint16_t>(at.rcx) == 16 && static_cast<uint16_t>(at.rdx) == 480, "start of the picture read back");
     // The palette with 8 bits, and the code for protected mode
     int10(0x4F08, 0x0800);
@@ -301,9 +301,9 @@ void Test::vbe_window_and_start() {
     int10(0x4F09, 0, 1, 15);
     draw();
     check(shown(0, 0) == 0x123456, "color of 8 bits: %06X", shown(0, 0));
-    const abi::VmRegs code = int10(0x4F0A);
+    const abi::x86::VmRegs code = int10(0x4F0A);
     check(static_cast<uint16_t>(code.rax) == kVbeOk && vm.get<uint8_t>(linear(code.es.selector, code.rdi + vm.get<uint16_t>(linear(code.es.selector, code.rdi)))) == 0x50, "code for protected mode");
-    abi::VmRegs r{};
+    abi::x86::VmRegs r{};
     r.rcx = 256, r.rdx = 0; // in units of 4 bytes
     bios.video_service(*machine, r, 7);
     check(machine->vga().vbe().start() == 1024, "start by the code for protected mode: %u", machine->vga().vbe().start());

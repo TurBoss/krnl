@@ -23,7 +23,7 @@ constexpr uint32_t kRealSeg = 0x1000; // of data and stack in real mode
 
 struct Program {
     std::vector<uint8_t> code{};
-    abi::VmRegs regs{};
+    abi::x86::VmRegs regs{};
     std::vector<uint8_t> data{};
 };
 
@@ -57,14 +57,14 @@ private:
     }
 
     void set_registers(uint32_t kind) {
-        abi::VmRegs& g = _p.regs;
+        abi::x86::VmRegs& g = _p.regs;
         uint64_t* const r[] = {&g.rax, &g.rbx, &g.rdx, &g.rsi, &g.rdi, &g.rbp};
         for (uint64_t* v : r) *v = interesting();
         g.rflags = 0x202;
         const uint32_t limit = kind == 0 ? 0xFFFFFFFFu : kind == 1 ? kRam - kData - 1u : 0xFFFFu;
         const uint32_t base = kind == 0 ? 0 : kind == 1 ? kData : kRealSeg * 16u;
         const uint16_t big = _wide ? hw::kSegDefault32 : 0;
-        const abi::VmSeg data{static_cast<uint16_t>(kRealSeg), static_cast<uint16_t>(0x93u | big), limit, base};
+        const abi::x86::VmSeg data{static_cast<uint16_t>(kRealSeg), static_cast<uint16_t>(0x93u | big), limit, base};
         g.ds = g.es = g.ss = g.fs = g.gs = data;
         g.cs = {0, static_cast<uint16_t>(0x9Bu | big), _wide ? 0xFFFFFFFFu : 0xFFFFu, 0};
         if (kind == 1) g.gs.attrib = static_cast<uint16_t>(0x91u | big); // read only
@@ -176,7 +176,7 @@ private:
 };
 
 struct Result {
-    abi::VmRegs regs{};
+    abi::x86::VmRegs regs{};
     std::vector<uint8_t> ram{};
     bool ended = false;
     Jit::Counts jit{};

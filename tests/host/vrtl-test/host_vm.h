@@ -6,4 +6,4 @@
 
 #include "vrtl/machine.h"
 
-extern abi::VmRegs g_regs; // of its CPU
+extern abi::x86::VmRegs g_regs; // of its CPU
