@@ -307,6 +307,46 @@ void dispatch_views() {
     c.leave(), finish_all();
 }
 
+// A view of another target carries the target the texture was created with: a cube sampled as a 2D array; a texture
+// bound as created has the same storage target as target
+abi::PipeTexTarget g_seen_target, g_seen_storage;
+void view_targets() {
+    Client c(23);
+    const auto hook = g_card.pipe_dispatch;
+    g_card.pipe_tex_views = true;
+    g_card.pipe_dispatch = [](fb::FbDev*, gpu::pipe::State& st, const gpu::pipe::Dispatch&) {
+        const gpu::pipe::Texture& t = st.tex[gpu::pipe::kStageCs][0].tex;
+        g_seen_target = t.target, g_seen_storage = gpu::pipe::stored_target(t);
+        return true;
+    };
+    abi::DrmReq q{};
+    q.op = static_cast<uint32_t>(abi::DrmOp::kGemCreate), q.flags = abi::kGemFlagTexture;
+    q.fmt = static_cast<uint32_t>(abi::PipeFmt::kR8G8B8A8Unorm), q.target = static_cast<uint32_t>(abi::PipeTexTarget::kCube);
+    q.width = q.height = 32, q.depth = 6;
+    const abi::DrmResp tex = c.ask(q);
+    check(!tex.status && tex.handle, "cube texture");
+    using T = abi::PipeTexTarget;
+    for (const T vt : {T::k2DArray, T::kCube}) {
+        gpu::shader::Module m;
+        m.stage = gpu::shader::Stage::kCompute, m.local_size[0] = 1;
+        m.sampler(0, vt == T::kCube ? gpu::shader::TexTarget::kCube : gpu::shader::TexTarget::k2DArray);
+        m.emit(gpu::shader::Op::kNop);
+        gpu::Vec<uint8_t> wire;
+        check(gpu::shader::serialize(m, wire), "compute shader wire");
+        std::vector<uint32_t> cmd(2 + (wire.size() + 3) / 4);
+        cmd[0] = 3, cmd[1] = static_cast<uint32_t>(wire.size());
+        memcpy(&cmd[2], wire.data(), wire.size());
+        check(c.submit(cmd, GpuCmdOp::kPipeShaderCreate) >= 0 && c.submit({3}, GpuCmdOp::kPipeBindCompute) >= 0, "bind compute");
+        const std::vector<uint32_t> view = {2, 0, tex.handle, static_cast<uint32_t>(vt), 0x03020100, 0, 0, 0, 6};
+        g_seen_target = g_seen_storage = T::kBuffer;
+        check(c.submit(view, GpuCmdOp::kPipeSetTexture) >= 0 && c.submit({1, 1, 1}, GpuCmdOp::kPipeDispatch) >= 0, "dispatch with a view");
+        check(g_seen_target == vt && g_seen_storage == T::kCube, vt == T::kCube ? "a cube bound as created: its target" : "a cube viewed as a 2D array: stored as a cube");
+        (void)c.submit({3}, GpuCmdOp::kPipeShaderDestroy);
+    }
+    g_card.pipe_tex_views = false, g_card.pipe_dispatch = hook;
+    c.leave(), finish_all();
+}
+
 void loss_during_copy() {
     Client c(17);
     const auto a = c.make(4096), b = c.make(4096);
@@ -408,6 +448,7 @@ int main() {
     indirect_query(false);
     indirect_query(true);
     dispatch_views();
+    view_targets();
     reset();
     loss_during_write();
     loss_during_read();

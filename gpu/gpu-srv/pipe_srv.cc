@@ -736,6 +736,7 @@ int32_t resolve_stage(fb::FbDev* dev, PipeClient& pc, FileId file, uint32_t s, c
         tb.tex.mem = m;
         if (b.fmt != PipeFmt::kNone && !stencil && b.fmt != v.tex.fmt) tb.tex.storage_fmt = v.tex.fmt, tb.tex.fmt = b.fmt;
         tb.tex.stencil = stencil;
+        if (vt != v.tex.target) tb.tex.storage_target = v.tex.target;
         tb.tex.target = vt, tb.tex.first_layer = first, tb.tex.layers = n;
         for (uint32_t k = 0; k < 4; ++k) tb.tex.swizzle[k] = b.swizzle[k];
         tb.tex.base_level = b.base < v.tex.levels ? b.base : v.tex.levels - 1;

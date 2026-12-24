@@ -107,6 +107,9 @@ inline Surface sample_plane(Surface s, uint32_t i) {
     return s;
 }
 
+// Texture::storage_target of textures sampled as the target they were created with
+constexpr abi::PipeTexTarget kSameTarget = static_cast<abi::PipeTexTarget>(~0u);
+
 // Texture as allocated by gpu-srv: levels laid out by the driver's tex_layout() (or linear tightly packed).
 struct Texture {
     Mem mem;
@@ -127,7 +130,11 @@ struct Texture {
     uint32_t first_layer = 0, layers = 0;
     uint32_t use = 0; // abi::kTexUse* of the storage as the client foresaw it: a layout hint (0: not known)
     PipeFmt storage_fmt = PipeFmt::kNone; // fmt views the texture in another format: the format it was created with
+    abi::PipeTexTarget storage_target = kSameTarget; // a view of another target: the target it was created with
 };
+
+// The target a texture was created with, whose layout its levels have (target is the sampled one of a view)
+inline abi::PipeTexTarget stored_target(const Texture& t) { return t.storage_target == kSameTarget ? t.target : t.storage_target; }
 
 inline uint32_t view_layers(const Texture& t) {
     return t.target == abi::PipeTexTarget::k3D ? t.depth : t.layers ? t.layers : t.depth - t.first_layer;
