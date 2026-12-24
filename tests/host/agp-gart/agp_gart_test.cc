@@ -221,13 +221,46 @@ void k8_nodes(Model& m, uint32_t n, uint32_t ctl, uint32_t base) {
 
 std::vector<Case> cases() {
     std::vector<Case> v;
-    // 440BX: word ERRSTS 0x91 (W1C), the 0x92 write clears its high byte only
+    // 440BX as its datasheet: byte APSIZE bits 5:0, AGPCTRL bits but 7 and ATTBASE bits 11:0 stay, a GTLB left on is
+    // flushed first; word ERRSTS 0x91 (W1C), the 0x92 write clears its high byte only
+    auto bx = [](Model& m) {
+        m.at(kHost, 0x00) = 0x71908086u, m.at(kHost, 0x50) = 0xffff0403u, m.at(kHost, 0x90) = 0x00052011u;
+        m.w1c[key(kHost)][0x90 / 4] = 0x00ffff00u;
+        m.at(kHost, 0x78) = 0x00000038u, m.at(kHost, 0xb0) = 0x0000a080u, m.at(kHost, 0xb4) = 0x0000c0f8u;
+        m.at(kHost, 0xb8) = 0x00000a5au;
+    };
     v.push_back({
-        "intel 440BX", find(kIntel, 0x7190),
+        "intel 440BX", find(kIntel, 0x7190), bx,
+        [](Ctx& c) { bar(c, 0, 0xe0000000u, 32u << 20), c.rev = 2; }, 0, 0xe0000000u, 32u << 20, Dir::kNone, 1ull << 32, 0,
+        {{'c', 0xb0, 4, 0xa000}, {'c', 0xb8, 4, kTable | 0xa5au}, {'c', 0xb0, 4, 0xa080}, {'c', 0x50, 2, 0x0203},
+         {'c', 0x92, 1, 7}},
+        {{'c', 0xb0, 4, 0xa000}, {'c', 0xb0, 4, 0xa080}}, {},
+        {{'c', 0x50, 2, 0x0003}, {'c', 0xb0, 4, 0xa000}, {'c', 0xb8, 4, 0xa5a}},
+        {{0x50, 0xffff0203u}, {0x90, 0x00002011u}, {0xb0, 0xa080u}, {0xb4, 0xc0f8u}, {0xb8, kTable | 0xa5au}},
+        {{0x50, 0xffff0003u}, {0xb0, 0xa000u}, {0xb8, 0xa5au}}, 0x7654017u, {}});
+    // A-0 stepping with selective auto precharge on: refused (erratum 3); off, or a later stepping: bound
+    {
+        Case k = v.back();
+        k.name = "intel 440BX A-0 auto precharge";
+        k.fill = [](Ctx& c) { bar(c, 0, 0xe0000000u, 32u << 20), c.rev = 0; };
+        k.probe_rc = abi::kErrNotImpl;
+        v.push_back(k);
+        k = v[v.size() - 2];
+        k.name = "intel 440BX A-0 auto precharge off";
+        k.setup = [bx](Model& m) { bx(m), m.at(kHost, 0x78) = 0x00000028u; };
+        k.fill = [](Ctx& c) { bar(c, 0, 0xe0000000u, 32u << 20), c.rev = 0; };
+        v.push_back(k);
+        k.name = "intel 440BX C-1", k.setup = bx;
+        k.fill = [](Ctx& c) { bar(c, 0, 0xe0000000u, 32u << 20), c.rev = 3; };
+        v.push_back(k);
+    }
+    // 440LX/GX as Linux: AGPCTRL 0x2280, word APSIZE masked 0xff, ATTBASE written whole
+    v.push_back({
+        "intel 440LX", find(kIntel, 0x7180),
         [](Model& m) {
-            m.at(kHost, 0x00) = 0x71908086u, m.at(kHost, 0x50) = 0xffff0403u, m.at(kHost, 0x90) = 0x00052011u;
+            m.at(kHost, 0x00) = 0x71808086u, m.at(kHost, 0x50) = 0xffff0403u, m.at(kHost, 0x90) = 0x00052011u;
             m.w1c[key(kHost)][0x90 / 4] = 0x00ffff00u;
-            m.at(kHost, 0xb4) = 0x38u;
+            m.at(kHost, 0xb4) = 0x38u, m.at(kHost, 0xb8) = 0x00000a5au;
         },
         [](Ctx& c) { bar(c, 0, 0xe0000000u, 32u << 20); }, 0, 0xe0000000u, 32u << 20, Dir::kNone, 1ull << 32, 0,
         {{'c', 0xb8, 4, kTable}, {'c', 0xb0, 4, 0x2280}, {'c', 0x50, 2, 0x0203}, {'c', 0x92, 1, 7}},
