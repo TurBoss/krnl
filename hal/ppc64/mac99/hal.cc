@@ -14,6 +14,7 @@
 
 extern "C" {
 extern char hal_bootargs[]; // filled by start.S
+extern char _kernel_end[];
 void hal_trap_handler(hal::ppc64::TrapFrame64* frame) { hal::ppc64::trap_dispatch(frame); }
 }
 
@@ -230,10 +231,15 @@ extern "C" [[noreturn]] void hal_main(uint64_t of_entry) {
 
     init_ppc64_mmu();
 
-    // 128 MiB RAM: reserve [0x00000000, 0x02800000) (40 MiB for vectors + kernel), usable = 88 MiB.
+    // Usable from the end of the kernel image to the top of RAM: the Open Firmware memory node, else 128 MiB.
+    const uint64_t kern_end = (reinterpret_cast<uint64_t>(_kernel_end) + 0xFFFFFu) & ~0xFFFFFULL;
+    uint64_t ram_end = 128ULL << 20;
+    hal::fdt::FdtView fdt;
+    if (fdt_size && hal::fdt::FdtView::parse(reinterpret_cast<uintptr_t>(g_ofw_fdt), fdt))
+        (void)hal::fdt::find_memory(fdt, 0, kern_end, ram_end);
     g_mem_regions[0] = hal::MemRegion{
-        .base = 0x02800000ULL,
-        .size = 88ULL * 1024 * 1024,
+        .base = kern_end,
+        .size = ram_end - kern_end,
         .kind = hal::kMemUsable,
         .reserved = 0,
     };

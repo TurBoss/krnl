@@ -51,7 +51,8 @@ SECTIONS
 
     . = ALIGN(4096);
     _kernel_end = .;
-    ASSERT(_kernel_end <= 0x02800000, "Kernel image exceeds 24 MiB region")
+    /* Usable RAM starts at _kernel_end; keep at least half of the 128 MiB mac99 for it */
+    ASSERT(_kernel_end <= 0x04000000, "Kernel image exceeds 48 MiB region")
 
     /DISCARD/ : {
         *(.eh_frame)
