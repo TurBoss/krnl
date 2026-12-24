@@ -46,6 +46,7 @@ struct Rig {
     bool one_env_color = false; // the units share one texture environment colour
     std::function<PipeFmt(PipeFmt color)> depth_for; // the one depth format of a colour format, if the card ties them; kNone: no depth buffer
     std::vector<PipeFmt> color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm}; // of the pictures, the first one most often
+    PipeFmt window_fmt = PipeFmt::kB8G8R8A8Unorm; // the 8888 colour target of the tests of single draws (notes, levels, ...)
     std::function<void(P::State&, P::Fixed&)> scene; // makes a random scene one the card draws without notes
     // makes the three vertices of a random triangle ones the card draws without notes: colours, depth, fog factor (not x, y)
     std::function<void(const P::State&, fb::tnl::Vertex* v)> triangle;
@@ -65,6 +66,8 @@ struct Rig {
     // the card's own precision where its setup is coarser than GL's, each stated by the rig with its reason (0: none)
     float edge_band = 0;   // pixels within this many rows or columns of a triangle's edges may differ
     float texel_slack = 0; // texels (below 1) texture coordinates may be off: a neighbouring texel's colour is accepted
+    float lod_error = 0;   // levels the card's level of detail may be off (an approximated log2): that share of a texel step between
+                           // linear levels, a whole step between nearest ones
     bool color_start = false; // colour starts of whole steps: logic ops (which turn one step into any) on exact colours,
                               // alpha tests undecided within a step of the reference
     uint32_t color_mantissa = 0; // mantissa bits of the colour at the conversion to the target, which may then be a step
@@ -587,7 +590,7 @@ void test_upload() {
     g_where = g_rig.name + ", upload";
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
-    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+    st->ncolor = 1, st->color[0] = window(g_rig.window_fmt, kColorAt);
     f->unit[0].flags = abi::kPipeEnvEnable;
     plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
     P::TexBinding& b = st->tex[1][0];
@@ -930,9 +933,9 @@ void test_pictures(uint32_t rounds) {
         const bool soft = gpusrv::g_pipe_sw_draws != sw_before;
         if (soft) ++t.software, inexact = false;
         if (caps.stencil_ops != 0xff && st->ds.stencil) check(g_notes.count("stencil operation") == inexact, "%s: note of the stencil operation", g_where.c_str());
-        g_notes.erase("stencil operation");
+        const bool op_note = g_notes.erase("stencil operation");
         if (!gpusrv::g_fixed_exact_sw && dev()->fixed_exact) { // FIXED_CLOSEST: a closest mode is drawn and logged, not compared
-            check(!g_notes.empty() || dev()->fixed_exact(dev(), *st), "%s: closest mode without a note", g_where.c_str());
+            check(!g_notes.empty() || op_note || dev()->fixed_exact(dev(), *st), "%s: closest mode without a note", g_where.c_str());
             if (!g_notes.empty()) {
                 ++t.closest;
                 continue;
@@ -1013,13 +1016,17 @@ void test_pictures(uint32_t rounds) {
             if (twice) st->ds.depth_func = PipeCompare::kEqual, ref_draw(alt);
         };
         uint32_t slack = 0; // texture coordinates off by a fraction of a texel: a neighbour, or a share of the step to it
-        for (uint32_t u = 0; u < g_rig.units && g_rig.texel_slack > 0; ++u) {
+        for (uint32_t u = 0; u < g_rig.units && (g_rig.texel_slack > 0 || g_rig.lod_error > 0); ++u) {
             if (!(units >> u & 1)) continue;
             const P::TexBinding& tb = st->tex[1][u];
             const bool mip = tb.samp.mip != abi::PipeMipFilter::kNone;
             const uint32_t step = texel_step(tb.tex, mip ? tb.tex.max_level : tb.tex.base_level);
             const bool nearest = tb.samp.mag == abi::PipeFilter::kNearest || tb.samp.min == abi::PipeFilter::kNearest;
-            slack = std::max(slack, nearest ? step : static_cast<uint32_t>(std::ceil(step * g_rig.texel_slack)));
+            if (g_rig.texel_slack > 0) slack = std::max(slack, nearest ? step : static_cast<uint32_t>(std::ceil(step * g_rig.texel_slack)));
+            if (g_rig.lod_error > 0 && mip) { // in steps between texels of the base level
+                const uint32_t base = texel_step(tb.tex, tb.tex.base_level);
+                slack = std::max(slack, tb.samp.mip == abi::PipeMipFilter::kNearest ? base : static_cast<uint32_t>(std::ceil(base * g_rig.lod_error)));
+            }
         }
         float grid;
         const float center = shift8_threshold(*st, units, grid) ? (grid - f->alpha_ref) / 2 : 0.0f;
@@ -1133,7 +1140,7 @@ void test_alpha_tie() {
     g_rig.open();
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
-    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+    st->ncolor = 1, st->color[0] = window(g_rig.window_fmt, kColorAt);
     f->unit[0].flags = abi::kPipeEnvEnable;
     abi::PipeTexEnv& e = f->unit[0].env; // GL_REPLACE
     e.op_rgb = e.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
@@ -1193,7 +1200,7 @@ uint32_t quad_differs(const P::TexBinding& b, uint32_t level, uint32_t face, flo
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
     *f = {};
-    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->tex[1][0] = b;
+    st->ncolor = 1, st->color[0] = window(g_rig.window_fmt, kColorAt), st->tex[1][0] = b;
     f->unit[0].flags = abi::kPipeEnvEnable;
     plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
     float tc[4][3] = {};
@@ -1209,7 +1216,7 @@ uint32_t quad_differs(const P::TexBinding& b, uint32_t level, uint32_t face, flo
     const std::vector<uint32_t> hw = pixels(st->color[0], true), sw = pixels(st->color[0], false);
     uint32_t bad = 0;
     for (uint32_t y = 0; y < static_cast<uint32_t>(h); ++y)
-        for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x) bad += distance(PipeFmt::kB8G8R8A8Unorm, hw[y * kW + x], sw[y * kW + x]) > tolerance;
+        for (uint32_t x = 0; x < static_cast<uint32_t>(w); ++x) bad += distance(g_rig.window_fmt, hw[y * kW + x], sw[y * kW + x]) > tolerance;
     return bad;
 }
 
@@ -1237,7 +1244,7 @@ void test_dot3_alpha() {
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
     *f = {};
-    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+    st->ncolor = 1, st->color[0] = window(g_rig.window_fmt, kColorAt);
     st->tex[1][0].tex = make_texture(PipeTexTarget::k2D, 16, 16, PipeFmt::kB8G8R8A8Unorm, 1, g_rig.tex_at);
     st->tex[1][0].samp.mip = abi::PipeMipFilter::kNone, st->tex[1][0].samp.mag = st->tex[1][0].samp.min = abi::PipeFilter::kNearest;
     f->unit[0].flags = abi::kPipeEnvEnable;
@@ -1349,7 +1356,7 @@ void test_render_to_texture(uint32_t rounds) {
         b.data = data.data(), b.verts = 12, b.stride = 6;
         bool drawn = dev()->draw_tris(dev(), *st, b);
 
-        st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = {}, st->ds = {};
+        st->color[0] = window(g_rig.window_fmt, kColorAt), st->zs = {}, st->ds = {};
         f->unit[0].flags = abi::kPipeEnvEnable;
         plain_env(f->unit[0].env), f->unit[0].env.op_rgb = f->unit[0].env.op_a = static_cast<uint32_t>(PipeEnvOp::kReplace);
         P::TexBinding& tb = st->tex[1][0];
@@ -1411,7 +1418,7 @@ void note_in_software(const char* name, P::State& state, const Triangles& tri) {
 void expect_note(const char* name, const P::Texture* tex, const std::function<uint64_t()>& triangles, const std::function<void(P::State&, P::Fixed&)>& set) {
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
-    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, g_rig.depth_at);
+    st->ncolor = 1, st->color[0] = window(g_rig.window_fmt, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, g_rig.depth_at);
     plain_env(f->unit[0].env), st->blend[0].enable = true;
     if (tex) {
         f->unit[0].flags = abi::kPipeEnvEnable, st->tex[1][0].tex = *tex;
