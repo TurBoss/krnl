@@ -22,7 +22,7 @@ It links into gpu-srv on arm and aarch64 only (`FB_PLATFORM_arm`, `FB_PLATFORM_a
 | batch.h/.cc | Command chunks reused once their submit has passed |
 | selftest.cc | Start-up check: clear, linear→tiled copy, fast clear resolve |
 | isa.h | 128-bit shader instruction encoding (Mesa etnaviv.xml bit positions) |
-| cg.h/.cc | Shader compiler: shared IR to GC instructions, per-generation limits (`ShaderLimits`) |
+| cg.h/.cc | Shader compiler: shared IR to GC instructions, per-generation limits (`ShaderLimits`), the clip range and R/B swap of the pipe (`CgOptions`) |
 
 ## Submits and fences
 
@@ -85,6 +85,38 @@ code and expects the comparison or the simulator's strict decoding to notice. It
 instructions and lanes that a probe proves live (NOP-ing the instruction or clearing a mask bit changes a result), so
 equivalent mutants are left out. At least 80% must be caught; about 90% are.
 
+`gpu/drivers/vivante-gc/test/run_model3d.sh` runs directed scenes on the 3D pipe model `test/model3d.h`: fill rule
+(meshes, strips with restart, edges through pixel centres), scissor, culling, perspective-correct and flat varyings,
+depth (D16, D24S8), two-sided stencil, all blend equations and factors, tiled and supertiled targets, and a fast-cleared
+target resolved through its tile status.
+
+## 3D pipe model
+
+`test/model3d.h` executes draws on the state array of the model, written from the rnndb (state.xml, state_3d.xml,
+cmdstream.xml) and Mesa's documented use of the states, not from the driver. Masked fields (the `*_MASK` bits of the
+PA and PE states) keep their old value. A draw goes through:
+
+- FE: DRAW_PRIMITIVES and DRAW_INDEXED_PRIMITIVES (start, count, index offset added to each index), 8/16/32-bit
+  indices with primitive restart; vertex elements from FE_VERTEX_ELEMENT_CONFIG (byte, short, int, their unsigned
+  forms, normalized or not, float, half), streams at 0x064c (one stream), 0x0680 (several) or 0x14600 (HALTI2).
+  A stretch of NONCONSECUTIVE-terminated elements must lie within its END bytes.
+- VS on `gc_sim.h`, four vertices a run; code at 0x4000, or 0xc000 with VS_RANGE on cores with more than 256
+  instructions (NEWRANGE on instruction cache cores); uniforms at 0x5000, or 0x30000 from VS_UNIFORM_BASE (HALTI1).
+- PA: clipping against −w ≤ x, y ≤ w, 0 ≤ z ≤ w (the D3D range; GL's is converted in the VS, as Mesa does) and
+  w ≥ PA_W_CLIP_LIMIT; viewport in 16.16 (x, y) and float (z); cull of CW or CCW triangles.
+- SE/RA: 1/16 pixel positions, top-left fill rule at pixel centres (HALF_PIXEL_CENTER), scissor and clip rectangle
+  (16.16, integer part exclusive on the right and bottom), depth offset (SE_DEPTH_SCALE × the larger depth slope +
+  SE_DEPTH_BIAS), perspective-correct varyings, flat varyings from the provoking vertex when the shade model is flat
+  and PA_SHADER_ATTRIBUTES has no BYPASS_FLAT.
+- PS on `gc_sim.h` per 2×2 quad: t0 = (x + ½, y + ½, z, 1/w), varyings from t1; colour from PS_OUTPUT_REG,
+  clamped with PS_CONTROL SATURATE_RT0; killed lanes are dropped.
+- PE: D16 or D24S8 (stencil in bits 7:0), depth = z × PE_DEPTH_NORMALIZE rounded, stencil one- or two-sided (back
+  states for CCW triangles), blending with separate alpha and the constant colour, logic op, component mask, colour
+  formats X4R4G4B4 to A8R8G8B8, tiled, supertiled and split (two pixel pipes) layouts, colour and depth tile status.
+
+Not modelled (the model reports an error): points and lines, fill modes other than solid, W depth, dithering,
+vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, instanced draws, textures.
+
 ## Unverified on hardware
 
 - Split layouts: tile rows alternate between the two pipe halves. Also the RS dual-pipe window (pipe 1 at Y = h/2).
@@ -92,6 +124,18 @@ equivalent mutants are left out. At least 80% must be caught; about 90% are.
 - TS status values: only "cleared" (01 / 0001) is used.
 - Shader PMODE (bit 34, set for ALU ops as the blob does) and RMODE outside the rtz transcendental factors: not modeled.
 - MMUv1 accesses beyond a 1 MiB table. Whether the FE in MMUv1 uses only the linear window.
+- 3D pipe model choices (GL's behaviour where nothing documents the hardware):
+  - 4 subpixel bits; the top-left rule; positive area with y down counts as CW for culling and two-sided stencil
+    (Mesa swaps front and back by the rasterizer's winding, so the hardware has a fixed notion);
+  - the scissor and clip rectangle exclude their integer right and bottom edge (Mesa's margins of 0x1119 / 0xffff
+    keep that integer);
+  - depth is z × PE_DEPTH_NORMALIZE rounded to nearest, z clamped to [0, 1] after the depth offset;
+  - FragCoord in t0 holds (x + ½, y + ½, z, 1/w); components of a varying past GL_VARYING_NUM_COMPONENTS read 0;
+  - blending in float on the stored precision, rounded to nearest; the 8-bit PE_ALPHA_BLEND_COLOR is used;
+  - a tile written through the tile status gets the clear value in its other pixels and status 0;
+  - RA_CONTROL LAST_VARYING_2X has to match a last varying of one or two components (Mesa sets it so);
+  - PS output without SATURATE_RT0 outside [0, 1] is an error, as is OVERWRITE with blending or a partial mask;
+  - TRIANGLE_FAN and TRIANGLE_STRIP provoking vertices as in GL.
 - Not implemented:
   - the BLT engine (GC7000 copies and clears; these cores have no RS and are not attached yet);
   - the PPU flop reset of some cores;

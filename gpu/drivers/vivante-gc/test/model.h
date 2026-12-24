@@ -12,14 +12,38 @@
 #include <string>
 #include <vector>
 
+#include "drivers/vivante-gc/test/gc_sim.h"
+
 namespace gcm {
 
 constexpr uint32_t kPg = 4096;
 
-// Bus memory of the SoC in pages, created on first touch, little-endian words
+// Shader cores and pipe of the modelled chip, set by the test from the identity it gives the driver
+struct Core3d {
+    gcsim::Config sh;              // instruction set of the shader cores
+    int halti = -1;
+    uint32_t streams = 1;          // vertex streams
+    uint32_t instructions = 256;   // above 256: unified instruction states (0xc000) with VS/PS ranges
+    bool icache = false;           // INSTRUCTION_CACHE cores: NEWRANGE states
+    bool pipe_addr = true;         // PE_PIPE_COLOR/DEPTH_ADDR (HALTI0 and later), else PE_COLOR/DEPTH_ADDR
+};
+namespace m3 {
+struct Vert {
+    float pos[4] = {};    // clip position
+    float var[16][4] = {}; // varyings
+};
+} // namespace m3
+
+// Bus memory of the SoC in pages, created on first touch, little-endian words; host buffers can be attached at a bus
+// address, so that the driver's CPU view and the model share them
 struct Memory {
     std::map<uint64_t, std::vector<uint8_t>> pages;
+    std::map<uint64_t, std::pair<uint8_t*, uint64_t>> ext; // bus address -> host bytes, size
+    void attach(uint64_t bus, uint8_t* host, uint64_t n) { ext[bus] = {host, n}; }
+    void detach(uint64_t bus) { ext.erase(bus); }
     uint8_t* at(uint64_t bus) {
+        if (auto it = ext.upper_bound(bus); it != ext.begin() && bus - (--it)->first < it->second.second)
+            return it->second.first + (bus - it->first);
         auto& p = pages[bus / kPg];
         if (p.empty()) p.assign(kPg, 0);
         return p.data() + bus % kPg;
@@ -192,7 +216,7 @@ struct Gpu {
 
     void load(uint32_t idx, uint32_t v) {
         const uint32_t reg = idx * 4;
-        state[idx] = v;
+        masked_load(reg, v);
         switch (reg) {
         case 0x3804: // GL_EVENT from the PE: everything before is done in this model
             if (!(v & 0x60u)) error("event without a source");
@@ -274,9 +298,26 @@ struct Gpu {
         return b;
     }
 
-    // Draws come with the 3D model
-    void draw(uint64_t pc, bool indexed) { (void)pc, (void)indexed, ++draws; }
-    uint32_t draws = 0;
+    // 3D pipe (model3d.h)
+    Core3d core;
+    uint32_t draws = 0, triangles = 0, fragments = 0;
+    struct Frag {
+        int32_t x = 0, y = 0;
+        float x_c = 0, y_c = 0, z = 0;
+        double bary[3] = {};
+    };
+    void masked_load(uint32_t reg, uint32_t v);
+    bool fetch(uint32_t vertex, float in[16][4]);
+    void shader_code(bool ps, std::vector<uint32_t>& code, std::vector<uint32_t>& uni, uint32_t& temps);
+    Layout pe_layout(bool depth, uint32_t cpp) const;
+    void pe_ts_touch(bool depth, uint64_t addr, bool write);
+    void draw(uint64_t pc, bool indexed);
+    void triangle(const m3::Vert& a, const m3::Vert& b, const m3::Vert& c, const m3::Vert& prov);
+    void setup(const m3::Vert& a, const m3::Vert& b, const m3::Vert& c, const m3::Vert& prov);
+    void quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const float* iw, const m3::Vert& prov, bool cw);
+    void pe(const Frag& f, const float* col, bool cw, bool sat);
+    std::vector<uint32_t> ps_code, ps_uni;
+    uint32_t ps_temps = 0, ps_cache_draw = ~0u;
 
     static std::string hex(uint64_t v) {
         char b[24];
@@ -286,3 +327,5 @@ struct Gpu {
 };
 
 } // namespace gcm
+
+#include "drivers/vivante-gc/test/model3d.h"

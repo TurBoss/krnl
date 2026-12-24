@@ -45,7 +45,7 @@ bool same_reg(const Src& a, const Src& b) { return a.use && b.use && a.group == 
 
 class Cg {
 public:
-    Cg(const ShaderLimits& l, const sh::Module& m, Shader& s) : _l(l), _m(m), _s(s) {}
+    Cg(const ShaderLimits& l, const sh::Module& m, Shader& s, const CgOptions& o) : _l(l), _m(m), _s(s), _o(o) {}
     const char* run();
 
 private:
@@ -60,6 +60,7 @@ private:
     const ShaderLimits& _l;
     const sh::Module& _m;
     Shader& _s;
+    const CgOptions& _o;
     gpu::Vec<Inst> _code;
     gpu::Vec<Ctl> _ctl;
     gpu::Vec<Brk> _brk;   // breaks of the loops, depth = loop nesting
@@ -100,6 +101,7 @@ private:
     bool float_op(const sh::Inst& in, const Dst& d, bool sat);
     bool int_op(const sh::Inst& in, const Dst& d);
     bool flow(const sh::Inst& in);
+    void epilogue();
 };
 
 bool Cg::layout() {
@@ -565,6 +567,8 @@ const char* Cg::run() {
     if (!_ctl.empty()) return "unbalanced control flow";
     uint32_t end = static_cast<uint32_t>(_code.size());
     for (uint32_t r : _ret) _code[r].target = end;
+    epilogue();
+    end = static_cast<uint32_t>(_code.size());
     bool to_end = _code.empty();
     for (const Inst& in : _code) to_end |= isa::is_cf(in.op) && in.target == end;
     // a branch target past the last instruction gets a NOP to land on
@@ -579,6 +583,23 @@ const char* Cg::run() {
     if (!_s.code.resize(_code.size() * 4)) return "out of memory";
     for (size_t i = 0; i < _code.size(); ++i) isa::encode(_code[i], _s.code.data() + i * 4);
     return nullptr;
+}
+
+// Output fixups at the end of the code, where returns land
+void Cg::epilogue() {
+    for (uint32_t o = 0; o < _m.outputs.size(); ++o) {
+        const sh::Io& io = _m.outputs[o];
+        const Src out = isa::temp(_out_base + o);
+        if (_o.clip_halfz && _m.stage == sh::Stage::kVertex && io.sem == sh::Sem::kPosition) {
+            const Dst z{true, static_cast<uint8_t>(_out_base + o), 4, 0};
+            emit(alu(Opc::kAdd, Type::kF32, z, out, Src{}, with_swz(out, isa::swiz_rep(3))));
+            emit(alu(Opc::kMul, Type::kF32, z, out, konst(kHalf), Src{}));
+        }
+        if (_o.swap_rb && _m.stage == sh::Stage::kFragment && io.sem == sh::Sem::kColor) {
+            const Dst all{true, static_cast<uint8_t>(_out_base + o), 0xf, 0};
+            emit(alu(Opc::kMov, Type::kF32, all, Src{}, Src{}, with_swz(out, isa::swiz(2, 1, 0, 3))));
+        }
+    }
 }
 
 // Below HALTI2 booleans are 0.0 / 1.0: they may only select, branch and kill, and move between temps. Checked on the
@@ -618,7 +639,7 @@ const char* check_booleans(const sh::Module& m) {
 
 } // namespace
 
-const char* cg_compile(const ShaderLimits& lim, const sh::Module& m, Shader& out) {
+const char* cg_compile(const ShaderLimits& lim, const sh::Module& m, Shader& out, const CgOptions& opt) {
     if (!lim.ints())
         if (const char* err = check_booleans(m)) return err;
     // Temps packed by live range first: the cores have 64 or fewer per thread
@@ -626,7 +647,7 @@ const char* cg_compile(const ShaderLimits& lim, const sh::Module& m, Shader& out
     if (!packed.copy_header(m) || !packed.code.copy_from(m.code)) return "out of memory";
     const char* err = nullptr;
     if (!sh::compact_temps(packed, nullptr, &err)) return err ? err : "temps";
-    Cg cg(lim, packed, out);
+    Cg cg(lim, packed, out, opt);
     return cg.run();
 }
 

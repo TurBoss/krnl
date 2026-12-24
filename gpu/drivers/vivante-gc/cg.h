@@ -38,7 +38,14 @@ struct Shader {
     uint32_t instructions() const { return static_cast<uint32_t>(code.size() / 4); }
 };
 
+// Changes of the pipe that the shader takes over: the PA clips z to [0, w] (D3D), GL's [-w, w] becomes (z + w) / 2;
+// the PE stores A8R8G8B8, targets in R/B order get the colour swapped
+struct CgOptions {
+    bool clip_halfz = false; // vertex shader: GL depth range to the PA's
+    bool swap_rb = false;    // fragment shader: colour .zyxw
+};
+
 // nullptr when done, else why the module does not compile for these cores
-const char* cg_compile(const ShaderLimits& lim, const gpu::shader::Module& m, Shader& out);
+const char* cg_compile(const ShaderLimits& lim, const gpu::shader::Module& m, Shader& out, const CgOptions& opt = {});
 
 } // namespace fb::viv
