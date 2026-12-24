@@ -8,13 +8,6 @@
 
 namespace btrfs {
 
-constexpr size_t   kUuidSize          = 16u;
-constexpr size_t   kRootItemUuid      = 0xF7u;
-constexpr size_t   kRootItemParent    = 0x107u;
-constexpr size_t   kRootItemReceived  = 0x117u;
-constexpr uint8_t  kKeyUuidReceived   = 252u;
-constexpr uint64_t kInodeRootItemInit = 1ULL << 31;
-
 // The directory entry of a subvolume, and in the root tree the references between it and the subvolume of the directory
 inline bool BtrfsFs::link_subvol(const BtrfsInode& dir, const char* name, size_t nlen, uint64_t id) {
     TreeRoot& tree = tree_of(dir);
@@ -71,9 +64,9 @@ inline bool BtrfsFs::create_subvol(const BtrfsInode& dir, const char* name, size
     wr_le32(raw + 0x28, 1u);
     wr_le32(raw + 0x34, 0040755u);
     wr_le64(raw + 0x40, kInodeRootItemInit);
-    wr_le64(raw + 0xA8, kFirstFreeObjectId);
-    wr_le64(raw + 0x12F, generation);
-    wr_le64(raw + 0x153, now);
+    wr_le64(raw + kRootDirid, kFirstFreeObjectId);
+    wr_le64(raw + kRootMadeTransid, generation);
+    wr_le64(raw + kRootMadeTime, now);
     if (!change_item(root_tree, BtrfsKey{t.objectid, kKeyRootItem, 0}, raw, sizeof(raw)) ||
         !change_uuid(raw + kRootItemUuid, kKeyUuidSubvol, t.objectid, true)) return false;
 
@@ -107,25 +100,25 @@ inline bool BtrfsFs::create_snapshot(uint64_t source, const BtrfsInode& dir, con
     usr::Vec<uint8_t> node, raw;
     if (!node.resize(nodesize)) return abort_changes("no memory");
     if (!read_node(from.bytenr, node.data())) return abort_changes("unreadable tree");
-    const BtrfsKey first = rd_le32(node.data() + 0x60) ? read_key(node.data() + kHeaderSize) : BtrfsKey{};
+    const BtrfsKey first = rd_le32(node.data() + kNodeCount) ? read_key(node.data() + kHeaderSize) : BtrfsKey{};
     if (!change_refs_in(node.data(), false, t.objectid, true)) return false;
-    if (!add_node(t, first, t.level, &t.bytenr) || !write_cow_node(node.data(), t.bytenr, t.objectid, rd_le32(node.data() + 0x60), t.level))
+    if (!add_node(t, first, t.level, &t.bytenr) || !write_cow_node(node.data(), t.bytenr, t.objectid, rd_le32(node.data() + kNodeCount), t.level))
         return abort_changes("cannot copy the root of a tree");
 
     if (!btree_scan(root_tree.bytenr, BtrfsKey{source, kKeyRootItem, 0}, BtrfsKey{source, kKeyRootItem, ~0ULL}, [&](const BtrfsKey&, const uint8_t* data, size_t size) {
             (void)raw.append(data, size);
             return false;
         }) || raw.empty() || (raw.size() < kRootItemSize && !raw.resize(kRootItemSize))) return abort_changes("unreadable root item");
-    wr_le64(raw.data() + 0xD0, t.flags);
+    wr_le64(raw.data() + kRootFlags, t.flags);
     __builtin_memcpy(raw.data() + kRootItemParent, raw.data() + kRootItemUuid, kUuidSize);
     __builtin_memcpy(raw.data() + kRootItemUuid, uuid, kUuidSize);
-    wr_le64(raw.data() + 0x12F, generation);
-    __builtin_memset(raw.data() + 0x153, 0, 12);
-    wr_le64(raw.data() + 0x153, now_sec());
+    wr_le64(raw.data() + kRootMadeTransid, generation);
+    __builtin_memset(raw.data() + kRootMadeTime, 0, 12);
+    wr_le64(raw.data() + kRootMadeTime, now_sec());
     if (!is_read_only) { // it is not what was received anymore: received_uuid, stransid, rtransid, stime, rtime
         __builtin_memset(raw.data() + kRootItemReceived, 0, kUuidSize);
-        __builtin_memset(raw.data() + 0x137, 0, 16);
-        __builtin_memset(raw.data() + 0x15F, 0, 24);
+        __builtin_memset(raw.data() + kRootSentTransid, 0, 16);
+        __builtin_memset(raw.data() + kRootSentTime, 0, 24);
     }
     if (!subvols.push(t)) return abort_changes("no memory"); // "from" is not valid from here on
     if (!change_item(root_tree, BtrfsKey{t.objectid, kKeyRootItem, generation}, raw.data(), static_cast<uint32_t>(raw.size())) ||
@@ -215,8 +208,8 @@ inline bool BtrfsFs::delete_subvol(const BtrfsInode& dir, const char* name, size
 inline bool BtrfsFs::convert_nodes(const TreeRoot& tree, uint64_t at, uint8_t level, uint32_t& left) {
     usr::Vec<uint8_t> node;
     if (!node.resize(nodesize)) return abort_changes("no memory");
-    if (!read_node(at, node.data()) || node[0x64] != level) return abort_changes("unreadable tree");
-    if (rd_le64(node.data() + 0x58) != tree.objectid) return true;
+    if (!read_node(at, node.data()) || node[kNodeLevel] != level) return abort_changes("unreadable tree");
+    if (rd_le64(node.data() + kNodeOwner) != tree.objectid) return true;
     uint64_t refs = 0;
     bool full = false;
     if (!read_sharing(node.data(), &refs, &full)) return false;
@@ -224,7 +217,7 @@ inline bool BtrfsFs::convert_nodes(const TreeRoot& tree, uint64_t at, uint8_t le
         if (!change_refs_in(node.data(), true, at, true) || !change_refs_in(node.data(), false, tree.objectid, false) || !set_full_backref(at, level)) return false;
         --left;
     }
-    const uint32_t n = level ? rd_le32(node.data() + 0x60) : 0u;
+    const uint32_t n = level ? rd_le32(node.data() + kNodeCount) : 0u;
     for (uint32_t i = 0; i < n; ++i) {
         const uint8_t* const entry = node.data() + kHeaderSize + size_t{i} * kKeyPtrSize;
         if (i + 1u < n && cmp_key(read_key(entry + kKeyPtrSize), convert_from) <= 0) continue;
@@ -252,7 +245,7 @@ inline bool BtrfsFs::resume_drop(TreeRoot& tree) {
     if (tree.drop_level > tree.level || !node.resize(nodesize) || !parent.resize(nodesize)) return false;
     uint64_t at = tree.bytenr;
     for (uint8_t level = tree.level;; --level) {
-        if (!read_node(at, node.data()) || node[0x64] != level || rd_le32(node.data() + 0x60) == 0) return abort_changes("unreadable tree");
+        if (!read_node(at, node.data()) || node[kNodeLevel] != level || rd_le32(node.data() + kNodeCount) == 0) return abort_changes("unreadable tree");
         uint64_t refs = 0, where = 0;
         bool full = false;
         if (level != tree.level && (!read_sharing(node.data(), &refs, &full) || refs != 1u)) return aborted ? false : abort_changes("removed subvolume shares a node");
@@ -264,7 +257,7 @@ inline bool BtrfsFs::resume_drop(TreeRoot& tree) {
         } else { // the first one there
             wr_le64(parent.data() + kHeaderSize + 17u, where);
             wr_le64(parent.data() + kHeaderSize + 25u, generation);
-            if (!write_cow_node(parent.data(), rd_le64(parent.data() + 0x30), tree.objectid, rd_le32(parent.data() + 0x60), static_cast<uint8_t>(level + 1u)))
+            if (!write_cow_node(parent.data(), rd_le64(parent.data() + kNodeBytenr), tree.objectid, rd_le32(parent.data() + kNodeCount), static_cast<uint8_t>(level + 1u)))
                 return abort_changes("cannot write a node");
         }
         if (level == tree.drop_level) break;
@@ -302,7 +295,7 @@ inline bool BtrfsFs::drop_last(TreeRoot& tree, uint32_t& left) {
 
     uint8_t* node = path.data();
     for (uint8_t level = tree.level;; --level, node += nodesize) {
-        uint8_t* const entry = node + kHeaderSize + size_t{rd_le32(node + 0x60) - 1u} * kKeyPtrSize;
+        uint8_t* const entry = node + kHeaderSize + size_t{rd_le32(node + kNodeCount) - 1u} * kKeyPtrSize;
         const auto below = static_cast<uint8_t>(level - 1u);
         uint64_t at = rd_le64(entry + 17), refs = 1;
         bool full = false;
@@ -320,9 +313,9 @@ inline bool BtrfsFs::drop_last(TreeRoot& tree, uint32_t& left) {
                 if (!copy_node(tree, at, below, &at)) return false;
                 wr_le64(entry + 17, at);
                 wr_le64(entry + 25, generation);
-                if (!write_cow_node(node, rd_le64(node + 0x30), tree.objectid, rd_le32(node + 0x60), level)) return abort_changes("cannot write a node");
+                if (!write_cow_node(node, rd_le64(node + kNodeBytenr), tree.objectid, rd_le32(node + kNodeCount), level)) return abort_changes("cannot write a node");
             }
-            if (!read_node(at, node + nodesize) || rd_le32(node + nodesize + 0x60) == 0) return abort_changes("unreadable tree");
+            if (!read_node(at, node + nodesize) || rd_le32(node + nodesize + kNodeCount) == 0) return abort_changes("unreadable tree");
             continue;
         } else if (!change_refs_in(child.data(), full, full ? at : tree.objectid, false)) {
             return false;
@@ -333,10 +326,10 @@ inline bool BtrfsFs::drop_last(TreeRoot& tree, uint32_t& left) {
     }
 
     for (;; node -= nodesize) {
-        const uint32_t n = rd_le32(node + 0x60) - 1u;
-        const uint64_t at = rd_le64(node + 0x30);
-        if (n != 0) return write_cow_node(node, at, tree.objectid, n, node[0x64]) || abort_changes("cannot write a node");
-        if (!free_node(tree, at, node[0x64])) return abort_changes("no memory");
+        const uint32_t n = rd_le32(node + kNodeCount) - 1u;
+        const uint64_t at = rd_le64(node + kNodeBytenr);
+        if (n != 0) return write_cow_node(node, at, tree.objectid, n, node[kNodeLevel]) || abort_changes("cannot write a node");
+        if (!free_node(tree, at, node[kNodeLevel])) return abort_changes("no memory");
         if (node == path.data()) break;
     }
     __builtin_memset(node_buf.data(), 0, nodesize);

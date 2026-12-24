@@ -222,7 +222,7 @@ struct LogReplay {
 
     bool replay_extent(const BtrfsKey& k, const usr::Vec<uint8_t>& raw) {
         const uint64_t ino = k.objectid, start = k.offset, mask = fs.sectorsize - 1u;
-        const uint8_t type = raw.size() >= kExtentInlineOffset ? raw[0x14] : 255u;
+        const uint8_t type = raw.size() >= kExtentInlineOffset ? raw[kExtentType] : 255u;
         if (type > kExtentPrealloc || (type != kExtentInline && raw.size() < kExtentRegSize)) return fs.abort_changes("invalid log");
         usr::Vec<BtrfsFs::OldExtent> exts;
         fs.collect_extents(tree, ino, exts);
@@ -231,8 +231,8 @@ struct LogReplay {
             return fs.punch_extents(tree, ino, exts, start, (start + rd_le64(raw.data() + 0x08) + mask) & ~mask) &&
                    fs.change_item(tree, k, raw.data(), static_cast<uint32_t>(raw.size())) && touch(ino);
         }
-        const Extent e{rd_le64(raw.data() + 0x15), rd_le64(raw.data() + 0x1D), false, 0};
-        const uint64_t skip = rd_le64(raw.data() + 0x25), len = rd_le64(raw.data() + 0x2D);
+        const Extent e{rd_le64(raw.data() + kExtentDiskBytenr), rd_le64(raw.data() + kExtentDiskBytes), false, 0};
+        const uint64_t skip = rd_le64(raw.data() + kExtentOffset), len = rd_le64(raw.data() + kExtentBytes);
         for (const BtrfsFs::OldExtent& o : exts) {
             if (o.file_off == start && o.type == type && __builtin_memcmp(o.raw, raw.data(), kExtentRegSize) == 0) return true;
         }
@@ -308,8 +308,8 @@ struct LogReplay {
 inline bool BtrfsFs::reserve_log_nodes(uint64_t at, uint8_t level) {
     usr::Vec<uint8_t> node;
     if (level >= kMaxTreeLevel || !node.resize(nodesize) || !read_node(at, node.data()) || !verify_csum(csum_type, node.data(), nodesize) ||
-        node[0x64] != level || rd_le64(node.data() + 0x50) != generation + 1u || !add_used_range(at, nodesize)) return false;
-    const uint32_t n = rd_le32(node.data() + 0x60);
+        node[kNodeLevel] != level || rd_le64(node.data() + kNodeGeneration) != generation + 1u || !add_used_range(at, nodesize)) return false;
+    const uint32_t n = rd_le32(node.data() + kNodeCount);
     if (kHeaderSize + uint64_t{n} * (level ? kKeyPtrSize : kItemSize) > nodesize) return false;
     for (uint32_t i = 0; i < n; ++i) {
         const uint8_t* const p = node.data() + kHeaderSize + size_t{i} * (level ? kKeyPtrSize : kItemSize);
@@ -324,16 +324,16 @@ inline bool BtrfsFs::reserve_log_nodes(uint64_t at, uint8_t level) {
         TreeRoot log{};
         if (k.objectid == kTreeLogObjectId && k.type == kKeyRootItem) {
             if (!decode_root(k.objectid, data, size, &log) || !reserve_log_nodes(log.bytenr, log.level)) return false;
-        } else if (k.type == kKeyExtentData && size >= kExtentRegSize && data[0x14] != kExtentInline && rd_le64(data + 0x15) != 0) {
-            if (!add_used_range(rd_le64(data + 0x15), rd_le64(data + 0x1D))) return false;
+        } else if (k.type == kKeyExtentData && size >= kExtentRegSize && data[kExtentType] != kExtentInline && rd_le64(data + kExtentDiskBytenr) != 0) {
+            if (!add_used_range(rd_le64(data + kExtentDiskBytenr), rd_le64(data + kExtentDiskBytes))) return false;
         }
     }
     return true;
 }
 
 inline bool BtrfsFs::reserve_log() {
-    const uint64_t at = rd_le64(sb_raw + 0x60);
-    return at == 0 || reserve_log_nodes(at, sb_raw[0xC8]);
+    const uint64_t at = rd_le64(sb_raw + kSuperLogRoot);
+    return at == 0 || reserve_log_nodes(at, sb_raw[kSuperLogLevel]);
 }
 
 // All in one transaction, which ends with the log gone from the superblock. Before that the volume is as it was.
@@ -342,7 +342,7 @@ inline bool BtrfsFs::replay_log() {
     replaying = true;
     usr::Vec<TreeRoot> logs;
     usr::Vec<uint64_t> ids;
-    if (!btree_scan(rd_le64(sb_raw + 0x60), BtrfsKey{kTreeLogObjectId, kKeyRootItem, 0}, BtrfsKey{kTreeLogObjectId, kKeyRootItem, ~0ULL},
+    if (!btree_scan(rd_le64(sb_raw + kSuperLogRoot), BtrfsKey{kTreeLogObjectId, kKeyRootItem, 0}, BtrfsKey{kTreeLogObjectId, kKeyRootItem, ~0ULL},
                     [&](const BtrfsKey& k, const uint8_t* data, size_t size) {
                         TreeRoot log{};
                         return decode_root(k.objectid, data, size, &log) && logs.push(log) && ids.push(k.offset);
