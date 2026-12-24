@@ -22,6 +22,8 @@ abi::ClockTime now(abi::IoRing& ring) {
     return ct;
 }
 
+struct Entry;
+
 struct Node {
     abi::ClockTime atime{}, mtime{}, ctime{};
     usr::Owner owner{};
@@ -29,18 +31,25 @@ struct Node {
     bool is_note = false;
     uint32_t ino = 0u;
     uint32_t opens = 0u;
-    Node* parent = nullptr; // none once it is deleted
-    Node* children = nullptr;
-    Node* next = nullptr;
-    Node* prev = nullptr;
-    char* name = nullptr;
-    size_t name_len = 0u;
+    uint32_t links = 0u;       // names
+    Node* parent = nullptr;    // of a directory, none once it is deleted
+    Entry* entries = nullptr;  // in a directory
     uint8_t* data = nullptr;
     size_t size = 0u;
     size_t cap = 0u;
 
     bool is_dir() const { return type == kIfDir; }
     bool is_link() const { return type == kIfLnk; } // to data
+};
+
+// A name in a directory; the text follows the structure
+struct Entry {
+    Node* node;
+    Entry *next, *prev;
+    size_t len;
+
+    char* name() { return reinterpret_cast<char*>(this + 1); }
+    const char* name() const { return reinterpret_cast<const char*>(this + 1); }
 };
 
 struct OpenFid {
@@ -81,55 +90,57 @@ public:
             out = dir->parent ? dir->parent : root_;
             return abi::kErrOk;
         }
-        for (Node n = dir->children; n; n = n->next)
-            if (n->name_len == len && __builtin_memcmp(n->name, name, len) == 0) {
-                out = n;
-                return abi::kErrOk;
-            }
-        return abi::kErrNoEnt;
+        const Entry* const e = find(dir, name, len);
+        if (!e) return abi::kErrNoEnt;
+        out = e->node;
+        return abi::kErrOk;
     }
 
     // nullptr without memory
     Node make(Node dir, const char* name, size_t len, const usr::Owner& owner, uint16_t type, bool is_note = false) {
-        auto* n = static_cast<Node>(usr::malloc(sizeof(::Node)));
-        char* const text = n && used_ + sizeof(::Node) <= limit_ ? static_cast<char*>(usr::malloc(len)) : nullptr;
-        if (!text) {
-            usr::free(n);
-            return nullptr;
-        }
+        auto* n = used_ + sizeof(::Node) <= limit_ ? static_cast<Node>(usr::malloc(sizeof(::Node))) : nullptr;
+        if (!n) return nullptr;
         *n = ::Node{};
-        __builtin_memcpy(text, name, len);
-        n->name = text;
-        n->name_len = len;
         n->owner = owner;
         n->type = type;
         n->is_note = is_note;
         n->ino = ++last_ino_;
         used_ += sizeof(::Node);
         ++nodes_;
-        if (dir) link(n, dir);
+        if (!dir) n->links = 1u; // the root
+        else if (!link(n, dir, name, len)) {
+            release(n);
+            return nullptr;
+        }
         return n;
     }
 
-    void close(Node n) {
-        if (--n->opens == 0u && !n->parent && n != root_) release(n);
+    // Another name for n. False without memory
+    bool link(Node n, Node dir, const char* name, size_t len) {
+        Entry* const e = make_entry(name, len);
+        if (e) insert(e, n, dir);
+        return e;
     }
 
     // An open file stays until its last close.
-    void remove(Node n) {
-        unlink(n);
-        if (n->opens == 0u) release(n);
+    void close(Node n) {
+        if (--n->opens == 0u && n->links == 0u) release(n);
     }
 
-    bool rename(Node n, Node dir, const char* name, size_t len) {
-        char* const text = static_cast<char*>(usr::malloc(len));
-        if (!text) return false;
-        __builtin_memcpy(text, name, len);
-        usr::free(n->name);
-        n->name = text;
-        n->name_len = len;
-        unlink(n);
-        link(n, dir);
+    void remove(Node dir, const char* name, size_t len) {
+        Entry* const e = find(dir, name, len);
+        Node const n = e->node;
+        take_out(e, dir);
+        if (n->links == 0u && n->opens == 0u) release(n);
+    }
+
+    // What had the new name before loses it.
+    bool rename(const usr::Walked<Node>& from, const usr::Walked<Node>& to, bool replace) {
+        Entry* const e = make_entry(to.name, to.len);
+        if (!e) return false;
+        if (replace) remove(to.dir, to.name, to.len);
+        take_out(find(from.dir, from.name, from.len), from.dir);
+        insert(e, from.node, to.dir);
         return true;
     }
 
@@ -161,26 +172,45 @@ public:
     }
 
 private:
-    void link(Node n, Node dir) {
-        n->parent = dir;
-        n->prev = nullptr;
-        n->next = dir->children;
-        if (n->next) n->next->prev = n;
-        dir->children = n;
+    static Entry* find(Node dir, const char* name, size_t len) {
+        for (Entry* e = dir->entries; e; e = e->next)
+            if (e->len == len && __builtin_memcmp(e->name(), name, len) == 0) return e;
+        return nullptr;
     }
 
-    void unlink(Node n) {
-        if (n->next) n->next->prev = n->prev;
-        if (n->prev) n->prev->next = n->next;
-        else n->parent->children = n->next;
-        n->parent = n->next = n->prev = nullptr;
+    Entry* make_entry(const char* name, size_t len) {
+        const size_t bytes = sizeof(Entry) + len;
+        auto* e = used_ + bytes <= limit_ ? static_cast<Entry*>(usr::malloc(bytes)) : nullptr;
+        if (!e) return nullptr;
+        *e = {nullptr, nullptr, nullptr, len};
+        __builtin_memcpy(e->name(), name, len);
+        used_ += bytes;
+        return e;
+    }
+
+    void insert(Entry* e, Node n, Node dir) {
+        e->node = n;
+        e->next = dir->entries;
+        if (e->next) e->next->prev = e;
+        dir->entries = e;
+        ++n->links;
+        if (n->is_dir()) n->parent = dir;
+    }
+
+    void take_out(Entry* e, Node dir) {
+        if (e->next) e->next->prev = e->prev;
+        if (e->prev) e->prev->next = e->next;
+        else dir->entries = e->next;
+        --e->node->links;
+        e->node->parent = nullptr;
+        used_ -= sizeof(Entry) + e->len;
+        usr::free(e);
     }
 
     void release(Node n) {
         used_ -= n->cap + sizeof(::Node);
         --nodes_;
         usr::free(n->data);
-        usr::free(n->name);
         usr::free(n);
     }
 
@@ -292,7 +322,7 @@ int32_t make_link(abi::IoRing& ring, const usr::Client& who, const abi::IpcMsg& 
     if (!n) return abi::kErrNoMem;
     status = g_fs.resize(*n, len);
     if (status < 0) {
-        g_fs.remove(n);
+        g_fs.remove(at.dir, at.name, at.len);
         return status;
     }
     __builtin_memcpy(n->data, target, len);
@@ -307,9 +337,9 @@ int32_t remove_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
     Walked at;
     const int32_t status = usr::may_remove(g_fs, who, usr::walk(g_fs, who, pv.data(), pv.len(), false, at), at, msg.file_offset);
     if (status < 0) return status;
-    if (at.node->children) return abi::kErrNotEmpty;
-    at.dir->mtime = now(ring);
-    g_fs.remove(at.node);
+    if (at.node->entries) return abi::kErrNotEmpty;
+    at.dir->mtime = at.node->ctime = now(ring);
+    g_fs.remove(at.dir, at.name, at.len);
     return abi::kErrOk;
 }
 
@@ -323,12 +353,27 @@ int32_t rename_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
     const int32_t status = usr::may_rename(g_fs, who, found, from, to_found, to);
     if (status < 0) return status;
     Node* const old = to_found == abi::kErrOk ? to.node : nullptr;
-    if (old == from.node) return abi::kErrOk;
+    if (old == from.node) return abi::kErrOk; // also for two names of one file
     if (is_ancestor(from.node, to.dir) || (old && old->is_dir() != from.node->is_dir())) return abi::kErrInval;
-    if (old && old->children) return abi::kErrNotEmpty;
-    if (!g_fs.rename(from.node, to.dir, to.name, to.len)) return abi::kErrNoMem;
-    if (old) g_fs.remove(old);
+    if (old && old->entries) return abi::kErrNotEmpty;
+    if (!g_fs.rename(from, to, old)) return abi::kErrNoMem;
     from.dir->mtime = to.dir->mtime = now(ring);
+    return abi::kErrOk;
+}
+
+// Another name for a file; a symbolic link gets one itself.
+int32_t link_file(abi::IoRing& ring, const abi::IpcMsg& msg) {
+    const usr::IpcRenamePaths rp(ring, msg);
+    if (!rp.ok()) return abi::kErrInval;
+    const usr::Client who(ring, msg);
+    Walked at, to;
+    int32_t to_found = 0;
+    const int32_t found = usr::walk_rename(g_fs, who, rp.src(), rp.slen(), rp.dst(), rp.dlen(), at, to, to_found);
+    const int32_t status = found < 0 ? found : usr::may_create(g_fs, who, to_found, to);
+    if (status < 0) return status;
+    if (at.node->is_dir() || !who.may_link(at.node->owner, at.node->type == kIfReg)) return abi::kErrPerm;
+    if (!g_fs.link(at.node, to.dir, to.name, to.len)) return abi::kErrNoMem;
+    at.node->ctime = to.dir->mtime = now(ring);
     return abi::kErrOk;
 }
 
@@ -368,7 +413,7 @@ int32_t file_control(abi::IoRing& ring, const abi::IpcMsg& msg) {
         a.size = static_cast<uint32_t>(n->size);
         a.blocks = static_cast<uint32_t>((n->cap + 511u) / 512u);
         a.block_size = kBlockSz;
-        a.links = n->parent || n == g_fs.root() ? 1u : 0u;
+        a.links = n->links;
         a.uid = n->owner.uid;
         a.gid = n->owner.gid;
         a.atime = static_cast<uint32_t>(n->atime.sec);
@@ -413,7 +458,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
     const auto mounted = now(ring);
     auto stamp = [&](auto& self, Node* n) -> void {
         n->atime = n->mtime = n->ctime = mounted;
-        for (Node* c = n->children; c; c = c->next) self(self, c);
+        for (const Entry* e = n->entries; e; e = e->next) self(self, e->node);
     };
     stamp(stamp, g_fs.root());
 
@@ -463,7 +508,7 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
                 const Node& n = *g_fids[msg.fid - 1u].node;
                 reply_status = n.is_dir()
                     ? g_fids.read_dir(msg.fid, msg.file_offset, client_page + msg.shm_offset, msg.len, [&](usr::DirText& out) {
-                          for (const Node* c = n.children; c; c = c->next) out.add(c->name, c->name_len, c->is_dir());
+                          for (const Entry* e = n.entries; e; e = e->next) out.add(e->name(), e->len, e->node->is_dir());
                           return abi::kErrOk;
                       })
                     : static_cast<int32_t>(usr::read_slice(reinterpret_cast<const char*>(n.data), n.size, msg.file_offset,
@@ -485,8 +530,8 @@ extern "C" [[gnu::section(".text.user_entry")]] void _start(uintptr_t /*task_id*
             reply_status = remove_file(ring, msg);
         } else if (op == abi::OpCode::kRename) {
             reply_status = rename_file(ring, msg);
-        } else if (op == abi::OpCode::kLink) { // none here, but a symbolic link in the path may lead to where there are
-            reply_status = usr::refuse_change<Node*>(g_fs, ring, msg);
+        } else if (op == abi::OpCode::kLink) {
+            reply_status = link_file(ring, msg);
         } else if (op == abi::OpCode::kFileControl) {
             reply_status = file_control(ring, msg);
         } else if (op == abi::OpCode::kStat) {

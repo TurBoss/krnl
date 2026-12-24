@@ -2651,10 +2651,7 @@ void close_file(Ext2Fs& fs, uint32_t fid) {
 
 int32_t make_hard_link(Ext2Fs& fs, abi::IoRing& ring, const usr::Client& who, const Walked& at, const Walked& to) {
     if (Ext2Fs::is_dir(at.node)) return abi::kErrPerm;
-    // A link keeps a file and its blocks alive, so it takes more than being able to name it.
-    const usr::Owner f = Ext2Fs::owner(at.node);
-    if (!who.owns(f) && (at.node.type() != ext2::kSIfreg || (f.mode & 06000u) != 0 || !who.may(f, usr::kMayRead | usr::kMayWrite)))
-        return abi::kErrPerm;
+    if (!who.may_link(Ext2Fs::owner(at.node), at.node.type() == ext2::kSIfreg)) return abi::kErrPerm;
     uint8_t raw[128];
     __builtin_memcpy(raw, at.node.raw, sizeof(raw));
     const uint16_t links = rd_le16(raw + ext2::kInoLinksCount);

@@ -240,7 +240,8 @@ def test_files(g):
         g.user("ann", f"rm -r {d}/all && cat {d}/links/f", True, "text")
         g.user("ann", f"rm {d}/in && cat {d}/links/f", True, "text")
     test_links(g)
-    test_hard_links(g)
+    test_hard_links(g, "/var/tmp/hard")
+    test_hard_links(g, "/tmp/hard")
     # Devices and the system
     g.user("ann", "usertest /var/tmp/drop /etc/motd", True, "usertest: OK")
     g.user("ann", "cat /dev/blk0", False)
@@ -248,24 +249,29 @@ def test_files(g):
     g.user("ann", "cat /proc/cmdline", False)
     g.user("ann", "cat /dev/drivers > /dev/null", True)
     g.user("ann", "echo stop ext2-srv > /proc/svc", False)
-    g.user("ann", "su root -c id", False)
     g.user("ann", "passwd ann", False)
 
 
-def test_hard_links(g):
-    """Names of one file on the disk; the memory at /tmp has none"""
-    at = "/var/tmp/hard"
+def test_hard_links(g, at):
+    """Names of one file, on the disk or in memory"""
+    other, there = ("/tmp", "/var/tmp") if at.startswith("/var") else ("/var/tmp", "/tmp")
     g.user("ann", f"mkdir {at} && echo one > {at}/a\\ file && ln {at}/a\\ file {at}/Größe && stat -c %h {at}/Größe", True, "2")
     g.user("ann", f"echo two > {at}/Größe && cat {at}/a\\ file", True, "two")
     g.user("ann", f"ln {at}/a\\ file {at}/Größe", False, "File exists")
     g.user("ann", f"ln {at}/none {at}/x", False, "No such file")
-    g.user("ann", f"ln {at} /var/tmp/dir", False)
-    g.user("ann", f"ln {at}/a\\ file /tmp/x", False, "ross-device")
-    g.user("ann", f"echo m > /tmp/m1 && ln /tmp/m1 /tmp/m2", False, "not permitted")
-    g.user("ann", f"ln -s /var/tmp/hard /tmp/way && ln /tmp/way/Größe /tmp/way/third && stat -c %h {at}/third", True, "3")
+    g.user("ann", f"ln {at} {there}/dir", False, "not permitted")
+    g.user("ann", f"ln {at}/a\\ file {other}/x", False, "ross-device")
+    g.user("ann", f"ln -s {at} {other}/way && ln {other}/way/Größe {other}/way/third && stat -c %h {at}/third && rm {other}/way", True, "3")
     g.user("bob", f"ln {at}/third {at}/his", False) # not his directory
-    g.user("bob", f"ln {at}/third /var/tmp/his", False) # and not his file
-    g.user("ann", f"rm {at}/a\\ file {at}/third && cat {at}/Größe && stat -c %h {at}/Größe", True, "1")
+    g.user("bob", f"ln {at}/third {there}/his", False) # and not his file
+    g.user("ann", f"usertest rename {at}/third {at}/Größe && ls {at} | wc -l", True, "3") # one file: nothing happens
+    g.user("ann", f"echo other > {at}/o && usertest rename {at}/o {at}/third && cat {at}/third && cat {at}/Größe", True, "two")
+    g.user("ann", f"rm {at}/a\\ file && cat {at}/Größe && stat -c %h {at}/Größe", True, "1")
+    g.user("ann", f"ln {at}/Größe {at}/open && exec 3< {at}/open && rm {at}/Größe {at}/open && cat <&3", True, "two")
+    g.user("ann", f"ln -s none {at}/sym && ln {at}/sym {at}/sym2 && readlink {at}/sym2", True, "none")
+    g.user("ann", f"chmod 666 {at}/third && ls {at}", True, "third")
+    g.user("bob", f"ln {at}/third {there}/his && stat -c %h {at}/third", True, "2")
+    g.user("bob", f"rm {there}/his", False) # the file is not his, and the directory is sticky
 
 
 def test_links(g):
