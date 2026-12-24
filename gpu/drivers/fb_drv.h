@@ -444,6 +444,24 @@ inline bool pipe_decline(const FbDev& b, const char* why, uint32_t val = FbDev::
 }
 template <typename E> constexpr uint32_t pipe_ev(E e) { return static_cast<uint32_t>(e); }
 
+// FbDev::fixed_exact of a driver: its state translation `translate` run with the notes to mode_missing taken, false
+// with the first as pipe_reason. The translation must not touch the hardware. `kept`, null-terminated: closest modes
+// of common paths the driver keeps for speed, documented as deviations.
+template <typename F> bool fixed_exact_by_notes(FbDev& b, F&& translate, const char* const* kept = nullptr) {
+    static const char* first;
+    static const char* const* keep;
+    first = nullptr, keep = kept;
+    void (*const missing)(const FbDev*, const char*) = b.mode_missing;
+    b.mode_missing = [](const FbDev*, const char* mode) {
+        for (const char* const* k = keep; k && *k; ++k)
+            if (!__builtin_strcmp(*k, mode)) return;
+        first = first ? first : mode;
+    };
+    translate();
+    b.mode_missing = missing;
+    return first ? pipe_decline(b, first) : true;
+}
+
 // Marks an operation the driver completes on the CPU, with the reason gpu-srv reports
 inline void pipe_cpu_done(const FbDev& b, const char* why, uint32_t val = FbDev::kPipeNoReasonVal) {
     b.pipe_reason = why, b.pipe_reason_val = val, b.pipe_reason_sw = true;

@@ -112,6 +112,7 @@ void open_card(CardKind k) {
     r.cp_dma_va = reinterpret_cast<uintptr_t>(g_ring_mem), r.cp_dma_pa = g_emu.ring_pa, r.cp_enabled = has_ring(k);
     // of the probe, which is not part of this test
     r.base.hw_fill_rect = fb::radeon_hw_fill_rect, r.base.hw_blit_2d = fb::radeon_hw_blit_2d, r.base.hw_blit_mono1bpp = fb::radeon_hw_blit_mono1bpp;
+    r.base.hw_wait_idle = fb::radeon_wait_idle; // gpu-srv waits with it before the CPU draws (FbDev::fixed_exact)
     fb::radeon_init_2d(&r);
     const bool r200 = fb::radeon_is_r200(r.chipset);
     r200 ? fb::r200_init_pipe(r.base) : fb::radeon_init_pipe(r.base);
@@ -125,7 +126,7 @@ void open_card(CardKind k) {
         g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kB5G5R5A1Unorm, PipeFmt::kB4G4R4A4Unorm}, g_rig.scene = scene_r200;
     } else {
         g_rig.units = 3, g_rig.bias_below = 127.5f, g_rig.bias_above = 31.875f, g_rig.cube_levels = false, g_rig.fragment = fragment;
-        g_rig.dot3_alpha_scale = false; // SCALE_4X makes GL's 4 dot: the scale needs the next stage free (test_dot_scale)
+        g_rig.dot3_alpha_scale = true; // the scale needs the next stage free, else gpu-srv draws in software (test_dot_scale)
         g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm}, g_rig.scene = nullptr;
     }
     g_rig.finish = [] {
@@ -235,17 +236,54 @@ void test_notes() {
     run("filter across cube map edges", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.cube_faces = false; });
 }
 
-// R100: the scale of a dot product in the next stage when it has no texture, else a note; against the GL formulas
+// Units of a picture: textures of 8x8 texels, unit u at the u-th room
+void dot_scale_units(P::State& st, P::Fixed& f, uint32_t units) {
+    for (uint32_t u = 0; u < 3; ++u) {
+        P::TexBinding& b = st.tex[1][u];
+        f.unit[u].flags = units >> u & 1 ? abi::kPipeEnvEnable : 0u;
+        if (b.bound()) continue;
+        b.tex.fmt = PipeFmt::kB8G8R8A8Unorm, b.tex.target = PipeTexTarget::k2D, b.tex.width = b.tex.height = 8, b.tex.depth = b.tex.levels = 1;
+        b.tex.driver_layout = true, b.samp.mip = abi::PipeMipFilter::kNone;
+        place_texture(b.tex, g_rig.tex_at + u * kTexRoom, dev()->pipe_tex_size(dev(), b.tex));
+    }
+}
+
+// A quad over the target with the primary colour argb and a colour in each texture, through gpu-srv
+uint32_t dot_scale_draw(P::State& st, uint32_t units, uint32_t argb, const emu::Color* tex) {
+    const uint32_t n = fb::fixed::log2_floor(units) + 1, stride = 6 + 4 * n;
+    for (uint32_t u = 0; u < n; ++u) {
+        uint32_t c = 0;
+        for (int k = 0; k < 4; ++k) c |= static_cast<uint32_t>(std::lround(tex[u].c[k] * 255)) << (k == 3 ? 24 : 16 - 8 * k);
+        const std::vector<uint32_t> px(64, c);
+        check(dev()->pipe_tex_write(dev(), st.tex[1][u].tex, 0, 0, 0, 0, 8, 8, px.data()), "dot scale: texture");
+    }
+    std::vector<float> d;
+    for (const int k : {0, 1, 2, 2, 1, 3}) {
+        const fb::tnl::Vertex v = {k & 1 ? float(kW) : 0.0f, k >> 1 ? float(kH) : 0.0f, 0.5f, 1.0f, argb, 0xff000000u};
+        const size_t at = d.size();
+        d.resize(at + stride), memcpy(&d[at], &v, sizeof(v));
+        for (uint32_t u = 0; u < n; ++u) d[at + 6 + 4 * u] = 0.5f, d[at + 7 + 4 * u] = 0.5f, d[at + 9 + 4 * u] = 1.0f;
+    }
+    fb::tnl::Batch b;
+    b.data = d.data(), b.verts = 6, b.stride = stride, b.units = n;
+    check(gpusrv::pipe_fixed_tris(dev(), st, b, color_surf(st.color[0])), "dot scale: draw");
+    g_rig.finish();
+    return pixels(st.color[0], true)[kW * (kH / 2) + kW / 2];
+}
+
+// R100: the scale of a dot product in the next stage when it has no texture, else in software; against the GL formulas
 void test_dot_scale() {
     open_card(kRv100Cp);
     auto f = std::make_unique<P::Fixed>();
     std::unique_ptr<P::State> st(new_state(*f));
-    uint32_t cases = 0;
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt);
+    uint32_t cases = 0, software = 0;
     for (uint32_t u = 0; u < 3; ++u)
         for (const PipeEnvOp op : {PipeEnvOp::kDot3Rgb, PipeEnvOp::kDot3Rgba})
             for (uint32_t i = 0; i < 9 * 2; ++i) {
                 const uint32_t shift_rgb = i % 3, shift_a = i / 3 % 3, units = 1u << u | (i >= 9 && u < 2 ? 2u << u : 0u) | (u ? 1u : 0u);
                 for (uint32_t k = 0; k < 3; ++k) plain_env(f->unit[k].env);
+                dot_scale_units(*st, *f, units);
                 abi::PipeTexEnv& e = f->unit[u].env;
                 e.op_rgb = static_cast<uint32_t>(op), e.shift_rgb = shift_rgb, e.shift_a = shift_a;
                 e.src_rgb[0] = static_cast<uint32_t>(PipeEnvSrc::kTexture), e.src_rgb[1] = static_cast<uint32_t>(rnd(2) ? PipeEnvSrc::kPrimary : PipeEnvSrc::kPrevious);
@@ -258,7 +296,18 @@ void test_dot_scale() {
                     const bool ok = g_rig.fragment(*st, units, src[2], src + 8, got);
                     check(ok && g_notes.count("scale of a dot product") == (scaled && !free), "unit %u op %u shift %u %u units %x: note", u,
                           e.op_rgb, shift_rgb, shift_a, units);
-                    if (scaled && !free) break;
+                    // what the combiners cannot do gpu-srv draws in software, exactly
+                    const bool sw = !dev()->fixed_exact(dev(), *st);
+                    check(sw == (scaled && !free), "unit %u op %u shift %u %u units %x: fixed_exact", u, e.op_rgb, shift_rgb, shift_a, units);
+                    if (sw && round < 4) {
+                        uint32_t argb = 0;
+                        for (int k = 0; k < 4; ++k) argb |= static_cast<uint32_t>(std::lround(src[2].c[k] * 255)) << (k == 3 ? 24 : 16 - 8 * k);
+                        const uint32_t px = dot_scale_draw(*st, units, argb, src + 8);
+                        for (int k = 0; k < 4; ++k) got.c[k] = (px >> (k == 3 ? 24 : 16 - 8 * k) & 255) / 255.0;
+                        ++software;
+                    } else if (sw) {
+                        break;
+                    }
                     for (uint32_t s = 0; s < 3; ++s) {
                         if (!(units >> s & 1)) continue;
                         src[0] = src[8 + s], src[1] = emu::unpack(argb(f->unit[s].env.constant)), src[3] = want;
@@ -268,11 +317,12 @@ void test_dot_scale() {
                     }
                     double err = 0;
                     for (int k = 0; k < 4; ++k) err = std::max(err, std::fabs(got.c[k] - want.c[k]));
-                    if (!check(err <= g_rig.env_error, "unit %u op %u shift %u %u units %x: error %g", u, e.op_rgb, shift_rgb, shift_a, units, err)) break;
+                    const double tol = sw ? 1.5 / 255 : g_rig.env_error; // 8-bit target
+                    if (!check(err <= tol, "unit %u op %u shift %u %u units %x%s: error %g", u, e.op_rgb, shift_rgb, shift_a, units, sw ? " (software)" : "", err)) break;
                 }
                 ++cases;
             }
-    printf("R100 dot products with a scale: %u cases\n", cases);
+    printf("R100 dot products with a scale: %u cases, %u pictures in software\n", cases, software);
 }
 
 void test_notes_r200() {

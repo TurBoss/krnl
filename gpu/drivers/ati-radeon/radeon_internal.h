@@ -409,6 +409,7 @@ bool radeon_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c);
 bool radeon_prepare(RadeonDev* r, const pipe::State& st, const tnl::Batch& b, RadeonDraw& d, uint32_t& units, uint32_t& with_q, bool& failed);
 bool radeon_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b);
 uint64_t radeon_pipe_tex_size(FbDev* self, const pipe::Texture& t);
+bool radeon_cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v);
 uint64_t radeon_pipe_zs_size(FbDev* self, PipeFmt, uint32_t, uint32_t h, uint32_t pitch);
 void radeon_vram_bytes(RadeonDev* r, uint32_t at, uint8_t* data, uint32_t n, bool write);
 bool radeon_tex_rows(RadeonDev* r, const pipe::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,

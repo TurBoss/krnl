@@ -191,6 +191,16 @@ uint32_t r200_pipe_fmt_caps(FbDev*, PipeFmt f) {
     return f == PipeFmt::kZ16Unorm || f == PipeFmt::kZ24UnormS8Uint ? c | abi::kFmtCapRender : c;
 }
 
+// FbDev::fixed_exact: the notes of the translation of st
+bool r200_fixed_exact(FbDev* self, const pipe::State& st) {
+    return fixed_exact_by_notes(*self, [&] {
+        R200Draw d;
+        uint32_t units, coords;
+        bool failed;
+        r200_prepare(reinterpret_cast<RadeonDev*>(self), st, {}, d, units, coords, failed);
+    });
+}
+
 } // namespace
 
 void r200_init_pipe(FbDev& b) {
@@ -198,6 +208,7 @@ void r200_init_pipe(FbDev& b) {
     b.pipe_tex_size = radeon_pipe_tex_size, b.pipe_tex_write = radeon_pipe_tex_write, b.pipe_tex_read = radeon_pipe_tex_read;
     b.pipe_zs_size = radeon_pipe_zs_size;
     b.pipe_clear = r200_pipe_clear, b.pipe_blit = radeon_pipe_blit, b.draw_tris = r200_draw_tris;
+    b.fixed_exact = r200_fixed_exact, b.cpu_tex_view = radeon_cpu_tex_view;
 }
 
 } // namespace fb::radeon

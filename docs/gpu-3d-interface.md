@@ -481,13 +481,16 @@ so software draws them as tnl made them. Batches are in host byte order and the 
 little-endian: big-endian hosts are open. Bump mapping (`kBump`), 3D or cube shadow textures and units the software
 sampler cannot address keep the closest mode.
 
-**Drivers.** A driver needs `fixed_exact`, and `cpu_tex_view` when it samples textures in its own layout. State
-functions with side effects (they write registers) first need a pure part for the query.
+**Drivers.** A driver needs `fixed_exact`, and `cpu_tex_view` when it samples textures in its own layout.
+`fixed_exact_by_notes()` (fb_drv.h) runs the driver's state translation with the `mode_missing` notes taken; state
+functions with side effects (they write registers) first need a pure part for the query. The driver rigs draw their
+random scenes through `gpusrv::pipe_fixed_tris`, as gpu-srv does, and count the scenes drawn in software; a rig sets
+`hw_wait_idle` as the probe does, since gpu-srv waits with it before the CPU draws.
 
 | Driver | Colour | Depth | Textures | Hooks |
 |---|---|---|---|---|
 | gpu-srv test card (`fixed_test`, `FIXED_SW=1`, `FIXED_TEXEL=1`) | linear, tiled | linear, `driver_zs` | rows or texels | both |
-| ati-radeon R100 | linear | `driver_zs` (RV100 linear) | linear rows | planned |
+| ati-radeon R100 to RV280 | linear | `driver_zs` (RV100 linear) | rows (`Layout`) | both; R100 dot products with a scale and the next unit textured |
 | ati-mach64, number9-i128, rendition-verite, sis-300, intel-i915, via-unichrome | linear | linear | linear rows | candidates, pure state functions |
 | matrox-mga, smi-lynx3d | linear | linear | rows; lynx3d tiles of 16 bytes by 8 need `texel` | candidates |
 | 3dlabs-permedia, nv-riva (with NV3), s3-savage, s3-virge, 3dfx-voodoo | linear | linear or own | swizzled: `texel` | candidates; the riva state function writes registers |
@@ -522,6 +525,9 @@ processor runs and through registers otherwise. Three texture units have a combi
 of all units as sources, and cube maps. The hardware lacks 3D textures, mipmaps of textures in other sizes than powers of
 two (`kPipeFixedRect` allows texture rectangles only), levels of cube maps, separate alpha blending and stencil state for
 back faces.
+
+A dot product with RGB_SCALE or ALPHA_SCALE is scaled by the next combiner when that one samples no texture; otherwise,
+and on the last unit, gpu-srv draws it in software (`fixed_exact`, see above).
 
 Depth buffers of the R100 and RV200 are always tiled. The driver says so with `pipe_zs_size`, clears them with a
 rectangle of the 3D engine, and gpu-srv reads them for a client through `pipe_tex_read`.

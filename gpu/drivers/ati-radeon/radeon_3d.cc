@@ -168,6 +168,26 @@ bool radeon_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     return true;
 }
 
+// FbDev::fixed_exact: the notes of the translation of st
+bool radeon_fixed_exact(FbDev* self, const pipe::State& st) {
+    return fixed_exact_by_notes(*self, [&] {
+        RadeonDraw d;
+        uint32_t units, with_q;
+        bool failed;
+        radeon_prepare(reinterpret_cast<RadeonDev*>(self), st, {}, d, units, with_q, failed);
+    });
+}
+
+// FbDev::cpu_tex_view, of both families: levels and faces follow each other in rows (Layout); depth tiles have none
+bool radeon_cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    const auto* r = reinterpret_cast<const RadeonDev*>(self);
+    const Layout layout = radeon_layout(r, t);
+    if (layout.tiled || level >= t.levels) return false;
+    v.off = t.mem.vram + layout.offset(level), v.slice = layout.offset(t.levels), v.pitch = t.pitch ? t.pitch : layout.pitch(level);
+    v.width = Layout::dim(t.width, level), v.height = Layout::dim(t.height, level), v.fmt = t.fmt;
+    return v.off + v.slice * (t.depth - 1u) + layout.size(level) <= self->vram_bytes;
+}
+
 uint64_t radeon_pipe_tex_size(FbDev* self, const pipe::Texture& t) {
     const auto* r = reinterpret_cast<const RadeonDev*>(self);
     const pipe::FmtInfo& fi = pipe::fmt_info(t.fmt);
@@ -278,6 +298,7 @@ void radeon_init_pipe(FbDev& b) {
     b.pipe_tex_size = radeon_pipe_tex_size, b.pipe_tex_write = radeon_pipe_tex_write, b.pipe_tex_read = radeon_pipe_tex_read;
     b.pipe_zs_size = radeon_pipe_zs_size;
     b.pipe_clear = radeon_pipe_clear, b.pipe_blit = radeon_pipe_blit, b.draw_tris = radeon_draw_tris;
+    b.fixed_exact = radeon_fixed_exact, b.cpu_tex_view = radeon_cpu_tex_view;
 }
 
 } // namespace fb::radeon

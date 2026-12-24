@@ -133,6 +133,9 @@ const char* pipe_take_notice();
 // Pipe draws the GPU executed and those run in software (no driver tier, or state it refused); dispatches likewise
 extern uint64_t g_pipe_hw_draws, g_pipe_sw_draws, g_pipe_hw_dispatches, g_pipe_sw_dispatches;
 
+// FbDev::draw_tris of a batch, or the software pipe for state the driver would draw in a closest mode (fixed_exact)
+bool pipe_fixed_tris(fb::FbDev* dev, const gpu::pipe::State& st, const fb::tnl::Batch& b, const fb::ColorSurf& color);
+
 // Appends " pipe_sw[<op>:<reason>[:<value>]]=<count>" per software stand-in reason of a hardware driver and
 // " pipe_fail[...]=<count>" per reason of driver draws that failed
 void pipe_sw_stats(gpu::Vec<char>& out);

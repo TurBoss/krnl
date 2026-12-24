@@ -661,7 +661,7 @@ void test_2d(uint32_t rounds) {
 }
 
 struct Totals {
-    uint64_t scenes = 0, drawn = 0, differ = 0;
+    uint64_t scenes = 0, drawn = 0, differ = 0, software = 0;
 };
 
 void random_sampler(P::Sampler& s, P::Texture& t) {
@@ -899,11 +899,15 @@ void test_pictures(uint32_t rounds) {
         const std::vector<uint32_t> before[2] = {pixels(st->color[0], false), pixels(st->zs, false)};
         g_notes.clear();
         const bool twice = st->ds.depth_func == PipeCompare::kEqual;
+        // as gpu-srv draws: state the card lacks (FbDev::fixed_exact) in software
+        const fb::ColorSurf cs = color_surf(st->color[0]);
+        const uint64_t sw_before = gpusrv::g_pipe_sw_draws;
         if (twice) st->ds.depth_func = PipeCompare::kAlways;
-        ok &= dev()->draw_tris(dev(), *st, tri.b);
+        ok &= gpusrv::pipe_fixed_tris(dev(), *st, tri.b, cs);
         if (twice) st->ds.depth_func = PipeCompare::kEqual;
-        if (twice) ok &= dev()->draw_tris(dev(), *st, tri.b); // equal depth: the same triangles again
+        if (twice) ok &= gpusrv::pipe_fixed_tris(dev(), *st, tri.b, cs); // equal depth: the same triangles again
         check(ok, "%s: draw: %s", g_where.c_str(), dev()->pipe_reason ? dev()->pipe_reason : "");
+        if (gpusrv::g_pipe_sw_draws != sw_before) ++t.software, inexact = false;
         if (caps.stencil_ops != 0xff && st->ds.stencil) check(g_notes.count("stencil operation") == inexact, "%s: note of the stencil operation", g_where.c_str());
         g_notes.erase("stencil operation");
         for (const std::string& n : g_notes) check(false, "%s: %s reported missing", g_where.c_str(), n.c_str());
@@ -1066,8 +1070,8 @@ void test_pictures(uint32_t rounds) {
         fflush(stdout);
         _Exit(g_fail ? 1 : 0);
     }
-    printf("%-18s %lu scenes, %lu pixels drawn, %lu differ; %s\n", g_rig.name.c_str(), static_cast<unsigned long>(t.scenes), static_cast<unsigned long>(t.drawn),
-           static_cast<unsigned long>(t.differ), g_rig.counts().c_str());
+    printf("%-18s %lu scenes (%lu in software), %lu pixels drawn, %lu differ; %s\n", g_rig.name.c_str(), static_cast<unsigned long>(t.scenes),
+           static_cast<unsigned long>(t.software), static_cast<unsigned long>(t.drawn), static_cast<unsigned long>(t.differ), g_rig.counts().c_str());
 }
 
 // Two triangles from (x0, 0) to (x1, h), the corners with the coordinates tc for unit 0

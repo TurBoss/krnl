@@ -1690,7 +1690,8 @@ bool fixed_sw_texture(fb::FbDev* dev, const pipe::Texture& t, Vec<pipe::TexelVie
     if (!dev->cpu_tex_view) return false;
     for (uint32_t l = 0; l < t.levels; ++l) {
         pipe::TexelView v;
-        if (!dev->cpu_tex_view(dev, t, l, v) || (v.texel ? false : !v.pitch || v.fmt == PipeFmt::kNone)) return false;
+        if (!dev->cpu_tex_view(dev, t, l, v)) return false;
+        if (!v.texel && (!v.pitch || !g_sw_backend.fmt_caps || !(g_sw_backend.fmt_caps(v.fmt) & abi::kFmtCapFilter))) return false;
         if (views && !views->push(v)) return false;
     }
     return true;
@@ -1707,28 +1708,36 @@ struct FixedSwDraw {
 };
 FixedSwDraw* g_fixed_sw = nullptr;
 
-// Whether pc's draw goes to the software pipe: the driver draws it in a closest mode and software reaches all memory
-bool fixed_sw(fb::FbDev* dev, PipeClient& pc, FileId file) {
-    pipe::State& st = pc.st;
-    if (!dev->fixed_exact || !dev->pixels || !g_sw_backend.draw) return false;
-    if (pc.exact_gen == st.gen_render && pc.exact_fs == st.fs_ir) return pc.exact_sw;
-    pc.exact_gen = st.gen_render, pc.exact_fs = st.fs_ir, pc.exact_sw = false;
+// Whether a draw of st goes to the software pipe: the driver draws it in a closest mode and software reaches all memory
+bool fixed_sw_check(fb::FbDev* dev, const pipe::State& st, const fb::ColorSurf& color, const char*& why) {
+    // batches are in host order, the software pipe reads little-endian
+    if (__BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__ || !dev->fixed_exact || !dev->pixels || !g_sw_backend.draw) return false;
     reason_clear(dev);
     if (dev->fixed_exact(dev, st)) return false;
-    pc.exact_why = driver_why(dev);
+    why = driver_why(dev);
     const uint32_t units = fb::tnl::tex_units(st);
     // software has the texture environments, not fragment programs of the client
     if (st.fs_ir || st.ncolor > 1 || st.stencil.valid() || !gpu::sw::sw_pipe_fixed_ok(st, units)) return false;
-    if ((st.ncolor && !fixed_sw_target(dev, st.color[0], bo_color(dev, file, pc.color_h[0]))) || !fixed_sw_target(dev, st.zs, {})) return false;
+    if ((st.ncolor && !fixed_sw_target(dev, st.color[0], color)) || !fixed_sw_target(dev, st.zs, {})) return false;
     for (uint32_t u = 0; u < abi::kPipeFixedUnits; ++u)
         if ((units >> u & 1) && !fixed_sw_texture(dev, st.tex[1][u].tex, nullptr)) return false;
-    if (!g_fixed_sw && !(g_fixed_sw = make<FixedSwDraw>())) return false;
-    return pc.exact_sw = true;
+    return g_fixed_sw || (g_fixed_sw = make<FixedSwDraw>());
+}
+
+// fixed_sw_check for pc's draw, kept per render state
+bool fixed_sw(fb::FbDev* dev, PipeClient& pc, FileId file) {
+    pipe::State& st = pc.st;
+    if (!dev->fixed_exact) return false;
+    if (pc.exact_gen == st.gen_render && pc.exact_fs == st.fs_ir) return pc.exact_sw;
+    pc.exact_gen = st.gen_render, pc.exact_fs = st.fs_ir;
+    const fb::ColorSurf color = st.ncolor ? bo_color(dev, file, pc.color_h[0]) : fb::ColorSurf{};
+    return pc.exact_sw = fixed_sw_check(dev, st, color, pc.exact_why);
 }
 
 // draw_tris of the software draws: the batch with the state of the draw, the box it covers staged for the CPU
 bool fixed_sw_tris(fb::FbDev* dev, const pipe::State& st, const fb::tnl::Batch& b) {
     FixedSwDraw& f = *g_fixed_sw;
+    ++g_pipe_sw_draws;
     const pipe::Surface none{}, &color = st.ncolor ? st.color[0] : none, &zs = st.zs;
     uint32_t w = color.valid() ? color.width : ~0u, h = color.valid() ? color.height : ~0u;
     if (zs.valid()) w = w < zs.width ? w : zs.width, h = h < zs.height ? h : zs.height;
@@ -1797,7 +1806,6 @@ bool fixed_sw_tris(fb::FbDev* dev, const pipe::State& st, const fb::tnl::Batch& 
         if ((f.units >> u & 1) && st.tex[1][u].tex.driver_layout) s.tex[1][u].views = f.views.data() + first[u];
     const gpu::sw::FixedTris tris{b.data, b.stride, b.verts, b.units, b.fill, int32_t(box.x), int32_t(box.y), h};
     const bool ok = gpu::sw::sw_pipe_fixed_draw(s, f.units, tris);
-    ++g_pipe_sw_draws;
     sw_used(dev, kOpDraw, f.why);
     bool back = !color.valid() || !color.tiling || cv.close(true);
     const bool zs_writes = st.ds.depth_write || (st.ds.stencil && (st.ds.front.writemask || st.ds.back.writemask));
@@ -3076,6 +3084,14 @@ int32_t pipe_query_result(fb::FbDev* dev, PipeClient& pc, uint32_t id, bool wait
     out.available = lost ? abi::kPipeQueryLost : abi::kPipeQueryReady;
     if (!lost) out.value = hw + q->sw;
     return 0;
+}
+
+// FbDev::draw_tris of a batch, or the software pipe when the driver would draw st in a closest mode (driver tests)
+bool pipe_fixed_tris(fb::FbDev* dev, const gpu::pipe::State& st, const fb::tnl::Batch& b, const fb::ColorSurf& color) {
+    const char* why = nullptr;
+    if (!fixed_sw_check(dev, st, color, why)) return dev->draw_tris(dev, st, b);
+    g_fixed_sw->color = color, g_fixed_sw->units = fb::tnl::tex_units(st), g_fixed_sw->why = why;
+    return fixed_sw_tris(dev, st, b);
 }
 
 } // namespace gpusrv
