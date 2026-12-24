@@ -1760,12 +1760,15 @@ bool fixed_sw_tris(fb::FbDev* dev, const pipe::State& st, const fb::tnl::Batch& 
         y1 = y1 < int64_t{st.scissor.y} + st.scissor.h ? y1 : int64_t{st.scissor.y} + st.scissor.h;
     }
     if (x0 >= x1 || y0 >= y1) return true;
+    // the box starts on the 2x2 quads of the window, for derivatives and LOD as drawn whole; a scissor keeps the rest
+    const pipe::Rect clip{uint32_t(x0 & 1), uint32_t(y0 & 1), uint32_t(x1 - x0), uint32_t(y1 - y0)};
+    x0 &= ~int64_t{1}, y0 &= ~int64_t{1};
     const pipe::Rect box{uint32_t(x0), uint32_t(y0), uint32_t(x1 - x0), uint32_t(y1 - y0)};
     gpu_wait_idle(dev);
     if (dev->hw_lost) return false;
     pipe::State& s = f.st;
     s = st;
-    s.scissor_en = false;
+    s.scissor_en = clip.x || clip.y, s.scissor = clip;
     uint8_t* const vram = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(dev->pixels));
     // targets as the box of them, sharing its origin
     auto view = [&](pipe::Surface& t, uint8_t* at, uint32_t pitch) {
