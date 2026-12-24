@@ -354,6 +354,46 @@ inline uint64_t xxh64(const uint8_t* data, size_t len) {
 // RFC 8878 (Zstandard) internals
 // ---------------------------------------------------------------------------
 
+// Codes of literal lengths, offsets and match lengths: predefined distributions, and base and extra bits
+inline constexpr int16_t kZstdPredefLL[36] = {
+    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1
+};
+inline constexpr int16_t kZstdPredefOF[29] = {
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1
+};
+inline constexpr int16_t kZstdPredefML[53] = {
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1, -1, -1, -1
+};
+
+inline constexpr uint32_t kZstdLlBase[36] = {
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024,
+    2048, 4096, 8192, 16384, 32768, 65536
+};
+inline constexpr uint8_t kZstdLlBits[36] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10,
+    11, 12, 13, 14, 15, 16
+};
+inline constexpr uint32_t kZstdMlBase[53] = {
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+    19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
+    35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515,
+    1027, 2051, 4099, 8195, 16387, 32771, 65539
+};
+inline constexpr uint8_t kZstdMlBits[53] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9,
+    10, 11, 12, 13, 14, 15, 16
+};
+
 struct ZstdRevBitReader {
     const uint8_t* data;
     size_t         bit_pos; // remaining payload bits (below sentinel)
@@ -870,22 +910,6 @@ inline bool zstd_decode_compressed_block(const uint8_t* bsrc, size_t block_size,
     const uint32_t of_mode = (modes >> 4) & 3u;
     const uint32_t ml_mode = (modes >> 2) & 3u;
 
-    static constexpr int16_t kPredefLL[36] = {
-        4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
-        2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
-        -1, -1, -1, -1
-    };
-    static constexpr int16_t kPredefOF[29] = {
-        1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
-        1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1
-    };
-    static constexpr int16_t kPredefML[53] = {
-        1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        -1, -1, -1, -1, -1, -1, -1
-    };
-
     auto load_seq_fse = [&](auto& tbl, bool& valid, uint32_t mode,
                             const int16_t* predef, uint32_t predef_max_sym, uint32_t predef_al,
                             uint32_t max_sym, uint32_t max_al) -> bool {
@@ -916,32 +940,9 @@ inline bool zstd_decode_compressed_block(const uint8_t* bsrc, size_t block_size,
         }
     };
 
-    if (!load_seq_fse(st.ll_fse, st.ll_valid, ll_mode, kPredefLL, 35u, 6u, 35u, 9u)) return false;
-    if (!load_seq_fse(st.of_fse, st.of_valid, of_mode, kPredefOF, 28u, 5u, 31u, 8u)) return false;
-    if (!load_seq_fse(st.ml_fse, st.ml_valid, ml_mode, kPredefML, 52u, 6u, 52u, 9u)) return false;
-
-    static constexpr uint32_t kLlBase[36] = {
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
-        16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024,
-        2048, 4096, 8192, 16384, 32768, 65536
-    };
-    static constexpr uint8_t kLlBits[36] = {
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10,
-        11, 12, 13, 14, 15, 16
-    };
-    static constexpr uint32_t kMlBase[53] = {
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
-        19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34,
-        35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515,
-        1027, 2051, 4099, 8195, 16387, 32771, 65539
-    };
-    static constexpr uint8_t kMlBits[53] = {
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9,
-        10, 11, 12, 13, 14, 15, 16
-    };
+    if (!load_seq_fse(st.ll_fse, st.ll_valid, ll_mode, kZstdPredefLL, 35u, 6u, 35u, 9u)) return false;
+    if (!load_seq_fse(st.of_fse, st.of_valid, of_mode, kZstdPredefOF, 28u, 5u, 31u, 8u)) return false;
+    if (!load_seq_fse(st.ml_fse, st.ml_valid, ml_mode, kZstdPredefML, 52u, 6u, 52u, 9u)) return false;
 
     if (spos >= slen) return false;
     ZstdRevBitReader rbr{};
@@ -963,12 +964,12 @@ inline bool zstd_decode_compressed_block(const uint8_t* bsrc, size_t block_size,
         // Read extra bits in RFC 8878 order: Offset, Match Length, Literal Length.
         uint32_t of_extra = 0u, ml_extra = 0u, ll_extra = 0u;
         if (!rbr.read_bits(oe.symbol, &of_extra)) return false;
-        if (!rbr.read_bits(kMlBits[me.symbol], &ml_extra)) return false;
-        if (!rbr.read_bits(kLlBits[le.symbol], &ll_extra)) return false;
+        if (!rbr.read_bits(kZstdMlBits[me.symbol], &ml_extra)) return false;
+        if (!rbr.read_bits(kZstdLlBits[le.symbol], &ll_extra)) return false;
 
         const uint32_t of_val = (1u << oe.symbol) + of_extra;
-        const size_t match_len = static_cast<size_t>(kMlBase[me.symbol]) + ml_extra;
-        const size_t lit_len = static_cast<size_t>(kLlBase[le.symbol]) + ll_extra;
+        const size_t match_len = static_cast<size_t>(kZstdMlBase[me.symbol]) + ml_extra;
+        const size_t lit_len = static_cast<size_t>(kZstdLlBase[le.symbol]) + ll_extra;
 
         // Update FSE states for all sequences except the last: LL, then ML, then OF.
         if (seq + 1u < num_seq) {

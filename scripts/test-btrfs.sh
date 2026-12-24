@@ -13,8 +13,10 @@ work=$(mktemp -d "$PWD/build/btrfs.XXXXXX")
 flags="-std=c++20 -g -O1 -Wall -Wextra -fsanitize=address,undefined -Ifs/btrfs-srv -Iinclude -Iuser"
 c++ $flags tests/btrfs_test.cc -o "$work/unit" & a=$!
 c++ $flags tests/btrfs_fuzz.cc -o "$work/fuzz" & b=$!
-wait $a; wait $b
+c++ $flags tests/zstd_test.cc -lzstd -o "$work/zstd" & c=$!
+wait $a; wait $b; wait $c
 "$work/unit"
+"$work/zstd" "$seed"
 
 # one <name> <operations> <largest write> <mkfs options...>: with files that mkfs.btrfs puts there
 one() {

@@ -9,9 +9,9 @@
 namespace usr {
 
 // Shell sort: no recursion and no extra memory. `less(a, b)` tells whether a comes first.
-template <class T, class Less> void sort(Vec<T>& v, Less&& less) {
-    for (size_t gap = v.size() / 2u; gap > 0; gap /= 2u) {
-        for (size_t i = gap; i < v.size(); ++i) {
+template <class T, class Less> void sort(T* v, size_t n, Less&& less) {
+    for (size_t gap = n / 2u; gap > 0; gap /= 2u) {
+        for (size_t i = gap; i < n; ++i) {
             const T tmp = v[i];
             size_t j = i;
             for (; j >= gap && less(tmp, v[j - gap]); j -= gap) v[j] = v[j - gap];
@@ -19,5 +19,7 @@ template <class T, class Less> void sort(Vec<T>& v, Less&& less) {
         }
     }
 }
+
+template <class T, class Less> void sort(Vec<T>& v, Less&& less) { sort(v.data(), v.size(), less); }
 
 } // namespace usr
