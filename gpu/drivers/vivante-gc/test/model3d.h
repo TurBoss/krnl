@@ -660,7 +660,10 @@ inline void Gpu::quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const f
             col[c] = m3::f32(ps.reg(out, c, l));
             if (sat) col[c] = std::isnan(col[c]) ? 0.0f : std::clamp(col[c], 0.0f, 1.0f);
         }
-        pe(f[l], col, cw, sat);
+        // The PE takes the depth from t0.z after the shader (Mesa etnaviv_compiler_nir_ra.c REG_FRAG_DEPTH)
+        Frag g = f[l];
+        if (ps.reg(0, 2, l) != m3::u32(f[l].z)) g.zd = m3::f32(ps.reg(0, 2, l));
+        pe(g, col, cw, sat);
         ++fragments;
     }
 }

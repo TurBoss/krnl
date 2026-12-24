@@ -140,6 +140,7 @@ private:
     void prologue();
     void epilogue();
     void smooth_point();
+    void depth_prologue();
 };
 
 bool Cg::layout() {
@@ -173,6 +174,7 @@ bool Cg::layout() {
         for (uint32_t i = 0; i < _m.inputs.size(); ++i)
             if (_m.inputs[i].sem == sh::Sem::kColor) _back[i] = static_cast<uint8_t>(regs++);
     }
+    if (fs && _o.depth_clamp) _s.zw_reg = static_cast<uint8_t>(regs++);
     if (fs && _o.point_smooth) _s.smooth_reg = static_cast<uint8_t>(regs++);
     if (fs && regs - 1 > _l.varyings) return fail("too many varyings");
     for (uint32_t i = 0; fs && i < _m.inputs.size(); ++i)
@@ -187,6 +189,7 @@ bool Cg::layout() {
             return fail("vertex output");
         _s.out_reg[o] = static_cast<uint8_t>(regs++);
     }
+    if (!fs && _o.depth_clamp) _s.zw_reg = static_cast<uint8_t>(regs++);
     _tmp_base = regs;
     _scr_base = _tmp_base + _m.temps;
     if (!_m.sbufs.empty() || !_m.images.empty()) return fail("storage buffers or images");
@@ -213,6 +216,8 @@ bool Cg::layout() {
             if (x.kind == kind && x.unit == unit) return true;
         return _s.drv.push({kind, unit});
     };
+    if (fs && ((_o.depth_clamp && !need(Shader::kDrvDepth, 0)) || (_o.depth_offset && !need(Shader::kDrvDepthOffset, 0))))
+        return fail("out of memory");
     const uint32_t base = fs ? 0 : _l.vs_sampler_base, units = fs ? _l.fs_units : _l.vs_units;
     for (const sh::Inst& in : _m.code) {
         if (sh::op_info(in.op).cls != sh::OpClass::kTex || in.unit >= gpu::pipe::kMaxUnits) continue;
@@ -955,6 +960,7 @@ void Cg::prologue() {
         else if (_l.ints()) emit(alu(Opc::kCmp, Type::kF32, d, face, konst(0), konst(0xffffffffu), front));
         else emit(alu(Opc::kSet, Type::kF32, d, face, konst(0), {}, front));
     }
+    if (_o.depth_clamp) depth_prologue();
     for (uint32_t i = 0; i < _back.size(); ++i)
         if (_m.inputs[i].sem == sh::Sem::kColor) {
             const Src c = isa::temp(_s.in_reg[i]), b = isa::temp(_back[i]);
@@ -966,6 +972,30 @@ void Cg::prologue() {
 // Output fixups at the end of the code, where returns land
 void Cg::epilogue() {
     if (_o.point_smooth && _m.stage == sh::Stage::kFragment) smooth_point();
+    // Depth clamp: the VS passes clip z and w, z = 0 is never clipped
+    for (uint32_t o = 0; _o.depth_clamp && _m.stage == sh::Stage::kVertex && o < _m.outputs.size(); ++o)
+        if (_m.outputs[o].sem == sh::Sem::kPosition) {
+            const Src out = isa::temp(_out_base + o);
+            emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(_s.zw_reg, 0x3), {}, {}, with_swz(out, isa::swiz(2, 3, 3, 3))));
+            emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(_out_base + o, 0x4), {}, {}, konst(0)));
+        }
+    // The PE takes the depth from t0.z after the shader (Mesa etnaviv_compiler_nir_ra.c REG_FRAG_DEPTH)
+    if (_m.stage == sh::Stage::kFragment) {
+        Src z = _o.depth_clamp ? isa::temp(_s.zw_reg, isa::swiz_rep(0)) : Src{};
+        for (uint32_t o = 0; o < _m.outputs.size(); ++o)
+            if (_m.outputs[o].sem == sh::Sem::kDepth) z = isa::temp(_out_base + o, isa::swiz_rep(0));
+        if (z.use) {
+            const Dst t0z = isa::temp_dst(0, 0x4);
+            if (_o.depth_clamp) {
+                const Src r = drv_src(Shader::kDrvDepth, 0);
+                emit(alu(Opc::kSelect, Type::kF32, t0z, z, with_swz(r, isa::swiz_rep(2)), z, Cond::kLt));
+                emit(alu(Opc::kSelect, Type::kF32, t0z, isa::temp(0, isa::swiz_rep(2)), with_swz(r, isa::swiz_rep(3)),
+                         isa::temp(0, isa::swiz_rep(2)), Cond::kGt));
+            } else {
+                emit(alu(Opc::kMov, Type::kF32, t0z, {}, {}, z));
+            }
+        }
+    }
     for (uint32_t o = 0; o < _m.outputs.size(); ++o) {
         const sh::Io& io = _m.outputs[o];
         const Src out = isa::temp(_out_base + o);
@@ -989,6 +1019,28 @@ void Cg::epilogue() {
             emit(alu(Opc::kMov, Type::kF32, all, Src{}, Src{}, with_swz(out, isa::swiz(2, 1, 0, 3))));
         }
     }
+}
+
+// The window depth from clip z and w (perspective-correct, so z / w is exact), plus the polygon offset
+// factor * max(|dz/dx|, |dz/dy|) + units; FragCoord.z sees it unclamped
+void Cg::depth_prologue() {
+    const uint8_t r = _s.zw_reg;
+    const Src v = drv_src(Shader::kDrvDepth, 0);
+    scalar(Opc::kRcp, isa::temp_dst(r, 0x8), false, isa::temp(r, isa::swiz_rep(1)), false);
+    emit(alu(Opc::kMul, Type::kF32, isa::temp_dst(r, 0x1), isa::temp(r), isa::temp(r, isa::swiz_rep(3)), {}));
+    emit(alu(Opc::kMad, Type::kF32, isa::temp_dst(r, 0x1), isa::temp(r), with_swz(v, isa::swiz_rep(0)), with_swz(v, isa::swiz_rep(1))));
+    if (_o.depth_offset) {
+        const Src off = drv_src(Shader::kDrvDepthOffset, 0), z = isa::temp(r, isa::swiz_rep(0));
+        emit(alu(Opc::kDsx, Type::kF32, isa::temp_dst(r, 0x4), z, {}, z));
+        emit(alu(Opc::kDsy, Type::kF32, isa::temp_dst(r, 0x8), z, {}, z));
+        Src a = isa::temp(r);
+        a.abs = true;
+        emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(r, 0xc), {}, {}, a));
+        emit(alu(Opc::kSelect, Type::kF32, isa::temp_dst(r, 0x4), isa::temp(r), isa::temp(r, isa::swiz_rep(3)), isa::temp(r), Cond::kLt));
+        emit(alu(Opc::kMad, Type::kF32, isa::temp_dst(r, 0x1), isa::temp(r, isa::swiz_rep(2)), with_swz(off, isa::swiz_rep(0)), z));
+        emit(alu(Opc::kAdd, Type::kF32, isa::temp_dst(r, 0x1), z, {}, with_swz(off, isa::swiz_rep(1))));
+    }
+    emit(alu(Opc::kMov, Type::kF32, isa::temp_dst(0, 0x4), {}, {}, isa::temp(r, isa::swiz_rep(0))));
 }
 
 // Coverage of a round point of size s from the point coordinate c over the square of size S = s + 2: S = 1 / dx(c.s),

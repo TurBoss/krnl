@@ -30,7 +30,9 @@ struct Shaders {
 // is a front colour, the back colour its .zxyw, for two-sided colour; face 2: halved on back faces (FrontFace).
 // Extra: more varyings, the colour scaled by (k + 1) / (extra + 1), summed into the output with weight 1 / (2 extra).
 // Psize: the VS writes a point size of the position's w times it; sprite: the FS takes .xy from the point coordinate.
-void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0, float psize = 0.0f, bool sprite = false) {
+// Zout: the FS writes the depth, the colour's x.
+void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0, float psize = 0.0f, bool sprite = false,
+           bool zout = false) {
     S::Module &vs = s.vs, &fs = s.fs;
     vs.stage = S::Stage::kVertex, fs.stage = S::Stage::kFragment;
     const uint32_t a0 = vs.input(S::Sem::kGeneric, 0), a1 = vs.input(S::Sem::kGeneric, 1);
@@ -67,10 +69,11 @@ void build(Shaders& s, bool flat, bool scale, uint32_t face, uint32_t extra = 0,
     } else {
         fs.emit(S::Op::kMov, S::odst(o), S::isrc(c));
     }
+    if (zout) fs.emit(S::Op::kMov, S::odst(fs.output(S::Sem::kDepth, 0), 0x1), S::isrc(c, S::swz(0, 0, 0, 0)));
 }
 
 struct Stats {
-    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0, smooth = 0, lower_left = 0;
+    uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0, smooth = 0, lower_left = 0, zout = 0, zclamp = 0;
     uint32_t tex_kinds[8] = {};
     uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_mirror = 0, level_targets = 0;
 };
@@ -209,6 +212,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     if (rnd(4) == 0) st.rs.flags |= abi::kPipeRsOffsetFill, st.rs.offset_factor = unit() * 2.0f, st.rs.offset_units = unit() * 4.0f;
     st.vp = {0, 0, static_cast<float>(kW), static_cast<float>(kH), 0.0f, 1.0f};
     if (rnd(4) == 0) st.vp.znear = unit() * 0.3f, st.vp.zfar = 1.0f - unit() * 0.3f;
+    if (rnd(8) == 0) std::swap(st.vp.znear, st.vp.zfar);
     if (rnd(4) == 0) {
         st.scissor_en = true;
         st.scissor.x = rnd(kW / 2), st.scissor.y = rnd(kH / 2), st.scissor.w = 1 + rnd(kW), st.scissor.h = 1 + rnd(kH);
@@ -258,7 +262,14 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     const bool smooth = prim == abi::PipePrim::kPoints && !sprite && !extra && rnd(3) == 0;
     if (smooth) st.rs.flags |= abi::kPipeRsPointSmooth;
     stats.smooth += smooth, stats.lower_left += sprite && (st.rs.flags & abi::kPipeRsPointSpriteLowerLeft);
-    build(sh, flat, scale, face, extra, psize, sprite);
+    // Some scenes write the depth in the FS; depth clamp (no z clipping, the FS writes the clamped depth)
+    const bool zout = zfmt != F::kNone && rnd(6) == 0;
+    if (!extra && rnd(5) == 0) {
+        st.rs.flags |= abi::kPipeRsDepthClamp;
+        if (rnd(2)) st.vp.znear = 0.1f + unit() * 0.3f, st.vp.zfar = 0.9f - unit() * 0.3f;
+    }
+    stats.zout += zout, stats.zclamp += (st.rs.flags & abi::kPipeRsDepthClamp) != 0;
+    build(sh, flat, scale, face, extra, psize, sprite, zout);
     stats.points += prim == abi::PipePrim::kPoints, stats.lines += !tri && prim != abi::PipePrim::kPoints;
     stats.many_varyings += extra > 7;
     stats.faced += face != 0;
@@ -270,9 +281,12 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
 
     // Vertices on the 1/16 pixel grid inside the target, w a power of two; in some scenes beyond the depth range
     const uint32_t nv = 3 + rnd(24);
-    const bool zclip = rnd(4) == 0, halfz = st.rs.flags & abi::kPipeRsClipHalfZ;
+    const bool zclamp = st.rs.flags & abi::kPipeRsDepthClamp;
+    const bool zclip = rnd(zclamp ? 2 : 4) == 0, halfz = st.rs.flags & abi::kPipeRsClipHalfZ;
     // The slope of a polygon offset differs on the slivers that clipping leaves (per triangle in the model)
     if (zclip) st.rs.flags &= ~abi::kPipeRsOffsetFill;
+    // depth clamp: no near and far planes to clip at, the tolerances of unclipped scenes
+    const bool clipping = zclip && !zclamp;
     std::vector<Vtx> v(nv);
     for (Vtx& x : v) {
         const float w = static_cast<float>(1u << rnd(3));
@@ -392,7 +406,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     const bool emu = unsup == 5 && chip.wideline_emu, sides = unsup == 6 && !tri && prim != abi::PipePrim::kPoints;
     if (emu) udr.prim = abi::PipePrim::kLines, ust.rs.line_width = 3.0f;
     if (sides) ust.rs.flags |= rnd(2) ? abi::kPipeRsLineSmooth : abi::kPipeRsLineStipple, ust.rs.line_pattern = 0xf0f0, ust.rs.line_factor = 1;
-    if (unsup == 2) ust.rs.flags |= abi::kPipeRsDepthClamp;
+    if (unsup == 2) ust.rs.flags |= abi::kPipeRsDiscard;
     if (unsup == 3) ust.rs.flags |= abi::kPipeRsPolyStipple;
     if (unsup == 4) ust.rs.poly_front = abi::PipePolyMode::kLine;
     r.fb.pipe_reason = nullptr;
@@ -453,12 +467,12 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         if (zfmt == F::kZ24UnormS8Uint) {
             uint32_t a, e;
             std::memcpy(&a, &zgot[i * 4], 4), std::memcpy(&e, &ref[kRefDepth + i * 4], 4);
-            const int64_t dz = int64_t{a & 0xffffff} - int64_t{e & 0xffffff}, tol = zclip ? 1 << 15 : 8;
+            const int64_t dz = int64_t{a & 0xffffff} - int64_t{e & 0xffffff}, tol = clipping ? 1 << 15 : 8;
             ok &= dz >= -tol && dz <= tol && (a >> 24) == (e >> 24);
         } else if (zfmt == F::kZ16Unorm) {
             uint16_t a, e;
             std::memcpy(&a, &zgot[i * 2], 2), std::memcpy(&e, &ref[kRefDepth + i * 2], 2);
-            const int tol = zclip ? 1 << 7 : 1;
+            const int tol = clipping ? 1 << 7 : 1;
             ok &= a - e >= -tol && a - e <= tol;
         }
         if (!ok && first == ~0u) first = i;
@@ -468,7 +482,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     // Coverage is exact on the 1/16 grid. Vertices the depth clipping makes leave it: the model snaps them to
     // 1/16, the reference to 1/256 pixel, which moves edges and tilts the depth planes of slivers. Overlapping
     // triangles that share an edge meet in depth ties near it, which rounding decides
-    const uint32_t allowed = zclip ? kW * kH / 25 : kW * kH / 256;
+    const uint32_t allowed = clipping ? kW * kH / 25 : kW * kH / 256;
     stats.clipped += zclip;
     check(bad <= allowed, "scene matches the reference", bad, first);
     if (bad > allowed && first != ~0u) {
@@ -1071,7 +1085,7 @@ int main(int argc, char** argv) {
     Stats st;
     for (uint32_t i = 0; i < n; ++i)
         for (const Chip& c : chips) scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st);
-    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u into texture levels, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
-                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.level_targets, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
+    std::printf("vivante-gc draws: %u scenes (%u textured, %u of them drawn, %u without vertex buffers drawn on %u pixels, %u depth clipped, %u depth clamped, %u writing the depth, %u into texture levels, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u, mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
+                st.scenes, st.textured, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.clipped, st.zclamp, st.zout, st.level_targets, st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

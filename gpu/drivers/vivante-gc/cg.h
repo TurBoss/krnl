@@ -38,7 +38,7 @@ struct Shader {
     // (1D arrays: layers), depth or layers, and the level count as integers (TXS at LOD 0); kDrvTexScale 1 / width,
     // 1 / height of the base level as floats
     // kDrvTexDims the base level's width, height and depth as floats; kDrvBorder the border colour as a texel
-    enum : uint8_t { kDrvTexSize, kDrvTexScale, kDrvTexDims, kDrvBorder };
+    enum : uint8_t { kDrvTexSize, kDrvTexScale, kDrvTexDims, kDrvBorder, kDrvDepth, kDrvDepthOffset };
     struct Drv {
         uint8_t kind, unit;
     };
@@ -54,6 +54,7 @@ struct Shader {
     gpu::Vec<uint8_t> in_reg, out_reg; // temp of each Module input and output; kNoReg for uniform inputs
     bool kills = false;
     uint8_t smooth_reg = kNoReg; // CgOptions::point_smooth
+    uint8_t zw_reg = kNoReg;     // CgOptions::depth_clamp: the VS output, the FS input of clip z and w
 
     uint32_t instructions() const { return static_cast<uint32_t>(code.size() / 4); }
 };
@@ -73,6 +74,10 @@ struct CgOptions {
     // fragment shader: alpha times the coverage of a round point (Mesa nir_lower_point_smooth) by a point coordinate
     // varying behind the others (Shader::smooth_reg), the points one pixel larger on each side; uncovered pixels killed
     bool point_smooth = false;
+    // Depth clamp without z clipping: the VS passes clip z and w as a varying (Shader::zw_reg) and writes z = 0; the FS
+    // takes the window depth from it (kDrvDepth: scale, offset, the range), with the polygon offset by its derivatives
+    // (depth_offset, kDrvDepthOffset: factor, units in depth), and writes it clamped to the range
+    bool depth_clamp = false, depth_offset = false;
     uint32_t tex[gpu::pipe::kMaxUnits] = {}; // per sampler unit of the module: kTex* below
     bool operator==(const CgOptions&) const = default;
 };

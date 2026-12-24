@@ -304,7 +304,11 @@ bool plan_varyings(FbDev* self, const P::State& st, const S::Module& vs_ir, cons
             p.var_flat[p.nvar] = in.interp == S::Interp::kFlat || (flat_color && in.sem == S::Sem::kColor);
             ++p.nvar;
         }
-    // The point coordinate of smooth points follows
+    // Clip z and w of depth clamp follow, then the point coordinate of smooth points
+    if (p.fs->opt.depth_clamp) {
+        if (p.nvar >= kMaxVaryings || p.nvar >= g_lim.varyings) return decline(self, "varyings", p.nvar + 1);
+        p.var_out[p.nvar] = p.vs->sh.zw_reg, p.var_flat[p.nvar] = false, ++p.nvar;
+    }
     if (p.fs->opt.point_smooth) {
         if (p.nvar >= kMaxVaryings || p.nvar >= g_lim.varyings) return decline(self, "varyings", p.nvar + 1);
         p.var_pcoord[p.nvar] = true, p.sprite = true, p.var_out[p.nvar] = p.pos_reg, p.var_flat[p.nvar] = false, ++p.nvar;
@@ -445,7 +449,7 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     if (P::target_samples(st) != 1) return decline(self, "multisampling");
     if (st.views > 1) return decline(self, "viewports");
     if (st.ncolor > 1) return decline(self, "render targets", st.ncolor);
-    constexpr uint32_t kRsOff = abi::kPipeRsDepthClamp | abi::kPipeRsPolyStipple | abi::kPipeRsDiscard;
+    constexpr uint32_t kRsOff = abi::kPipeRsPolyStipple | abi::kPipeRsDiscard;
     if (st.rs.flags & kRsOff) return decline(self, "raster state", st.rs.flags & kRsOff);
     if (st.rs.offset_clamp != 0.0f) return decline(self, "polygon offset clamp");
     if (st.rs.clip_mask) return decline(self, "clip distances");
@@ -479,6 +483,8 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     fo.two_side = p.tris && (st.rs.flags & abi::kPipeRsTwoSide) && reads(*st.fs_ir, S::Sem::kColor);
     if (p.prim == r3::kPrimPoints && (st.rs.flags & abi::kPipeRsProgPointSize)) vo.psize_max = kMaxPointSize;
     if (p.smooth) vo.psize_add = 2.0f, fo.point_smooth = true;
+    vo.depth_clamp = fo.depth_clamp = st.rs.flags & abi::kPipeRsDepthClamp;
+    fo.depth_offset = fo.depth_clamp && p.tris && (st.rs.flags & abi::kPipeRsOffsetFill);
     fo.face_front = !p.tris && reads(*st.fs_ir, S::Sem::kFrontFace);
     fo.pcoord_flip = p.prim == r3::kPrimPoints && (st.rs.flags & abi::kPipeRsPointSpriteLowerLeft) && reads(*st.fs_ir, S::Sem::kPointCoord);
     fo.front_ccw = (fo.two_side || (p.tris && reads(*st.fs_ir, S::Sem::kFrontFace))) && (st.rs.flags & abi::kPipeRsFrontCcw);
@@ -572,6 +578,18 @@ bool uniforms(const P::State& st, const S::Module& ir, const Shader& sh, uint32_
         const uint32_t td = t.depth >> base ? t.depth >> base : 1;
         if (sh.drv[i].kind == Shader::kDrvTexScale) {
             w[0] = fbits(1.0f / static_cast<float>(tw)), w[1] = fbits(1.0f / static_cast<float>(th));
+            continue;
+        }
+        if (sh.drv[i].kind == Shader::kDrvDepth) {
+            // the viewport's depth transform of the clip range and its range
+            const float n = st.vp.znear, f = st.vp.zfar, half = (st.rs.flags & abi::kPipeRsClipHalfZ) ? 1.0f : 0.5f;
+            w[0] = fbits((f - n) * half), w[1] = fbits(half == 1.0f ? n : (n + f) * 0.5f);
+            w[2] = fbits(n < f ? n : f), w[3] = fbits(n < f ? f : n);
+            continue;
+        }
+        if (sh.drv[i].kind == Shader::kDrvDepthOffset) {
+            const bool d16 = st.zs.valid() && st.zs.fmt == abi::PipeFmt::kZ16Unorm;
+            w[0] = fbits(st.rs.offset_factor), w[1] = fbits(st.rs.offset_units * (d16 ? 2.0f / 65536.0f : 2.0f / 16777216.0f));
             continue;
         }
         if (sh.drv[i].kind == Shader::kDrvTexDims) {

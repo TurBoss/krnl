@@ -129,6 +129,13 @@ same plan. A draw:
   samplers compare it to the reference. Colour and depth target BOs sample in place when the TE reads their layout:
   tiled (rows padded to 16 need TEXTURE_HALIGN) or supertiled (SUPERTILED_TEXTURE); their cleared tiles are resolved
   first. Unused units get CONFIG0 0;
+- fragment depth: the PE takes it from t0.z after the shader (Mesa etnaviv_compiler_nir_ra.c REG_FRAG_DEPTH places
+  the depth output there; no early depth test is enabled), so a depth output becomes a MOV to t0.z at the end;
+- depth clamp: the register database has no switch for z clipping (PA_ZFARCLIPPING at 0xa8c is undocumented, Mesa
+  writes 0), so the VS passes clip z and w as one more varying and writes z = 0, which no near or far plane clips;
+  the FS takes the window depth z / w * scale + offset from it (driver uniform: the viewport's transform of the clip
+  range and the depth range), adds the polygon offset factor * max(|dz/dx|, |dz/dy|) + units by its derivatives,
+  gives it to FragCoord.z unclamped and writes it (or the shader's depth output) clamped to the depth range;
 - PA: viewport in 16.16 and float, provoking vertex, cull of CW/CCW (front faces are CCW with kPipeRsFrontCcw, y
   down), flat shading when a varying is flat (BYPASS_FLAT on the others); SE: scissor with Mesa's margins, depth offset
   with the unit of the depth format (2/2^bits, as the shared software pipe);
@@ -155,7 +162,7 @@ same plan. A draw:
 
 Declined with a reason (no software path): BLT engine and instruction cache cores, other stages, quads and
 polygons, polygon modes, instancing, queries, stream output and stores, multisampling, several viewports or render targets,
-depth clamp, polygon stipple, rasterizer discard, polygon offset clamp, clip distances, depth bounds,
+polygon stipple, rasterizer discard, polygon offset clamp, clip distances, depth bounds,
 dual source blending, separate stencil targets, FragCoord from the bottom, 32-bit indices without the feature, primitive
 restart before HALTI0, linear or foreign targets, shaders the compiler declines, and memory the GPU cannot reach.
 Textures: 3D and array textures before HALTI0 (Mesa etnaviv_screen.c:423-428), cube map arrays, seamless cube map
@@ -241,7 +248,8 @@ pipes, split supertiled), GC880 (tiled), GC3000 (single buffer), GC600 (no fast 
 pipe_draw on the 3D pipe model and through the shared software pipe (`gpu::sw::sw_pipe_draw`) into linear targets, and
 compares colour, depth and stencil. Scenes vary primitives, indices with restart, cull and winding, provoking vertex,
 clip range, depth range, polygon offset, scissor, depth functions and writes, two-sided stencil, two-sided colour, a
-front face input (also on points and lines), all varyings of the core, points (sizes from the PA or the VS, sprites
+front face input (also on points and lines), depth written by the FS, depth clamp (with narrow depth ranges and
+vertices beyond the clip range), all varyings of the core, points (sizes from the PA or the VS, sprites
 with t from the top or the bottom, smooth), lines, line strips and loops (widths with WIDE_LINE), blending, constant
 colour, component masks, logic ops, flat varyings, a uniform factor, the vertex format of the colour (float, half,
 8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and
@@ -373,6 +381,9 @@ the 2D type, linear addressing, ROUND_UV, anisotropy, CLAMP_TO_BORDER, integer f
     the driver writes both);
   - TEXLDD and TEXLDGPCF taking positions one pixel over rather than derivatives (Mesa's lowering), the LOD of cube
     maps from the face coordinates of those positions (a secant, as the reference does), TEXLDGPCF's reference in .w.
+  - the PE taking the depth from t0.z after the shader (Mesa's placement of the depth output; the model takes it when
+    the shader changed t0.z); points and lines facing either way (the driver gives both stencil faces the front state);
+  - POINTCOORD over a point grown by 2 for smooth points, its derivative 1 / size.
 - Not implemented:
   - the BLT engine (GC7000 copies and clears; these cores have no RS and are not attached yet);
   - the PPU flop reset of some cores;
