@@ -1547,7 +1547,33 @@ const hal::KernelCallbacks g_callbacks{
     .free_pt_page = pmm_free_pt_page,
     .alloc_pt_block = [](size_t pages) { return g_pmm.alloc_aligned(pages, kern::PageUse::kPageTable); },
     .free_pt_block = [](hal::PhysAddr pa, size_t pages) { g_pmm.free_contiguous(pa, pages); },
+    .tlb_shootdown_all = tlb_shootdown_all,
 };
+
+// A kernel device mapping made after the first address space exists reaches the device from that one too
+void check_runtime_mmio(hal::AspaceId as) {
+    if (!g_hal->unmap_mmio || as == hal::kInvalidAspace) return;
+    for (const PciDevice& d : g_pci_devs) {
+        if (d.cls != abi::kPciClassDisplay) continue;
+        for (const auto& b : d.bars) {
+            if (!(b.flags & abi::kPciBarPrefetch) || (b.flags & abi::kPciBarIo) || !b.addr || b.size < 4096u) continue;
+            auto* p = static_cast<volatile uint32_t*>(g_hal->map_mmio(g_boot->pci_mem_phys + b.addr, 4096u));
+            uint32_t want = 0, seen = ~0u;
+            if (p) {
+                const uint32_t old = p[0];
+                p[0] = want = old ^ 0x5a3c96e1u;
+                g_hal->aspace_switch(as);
+                seen = p[0];
+                g_hal->aspace_switch(0);
+                p[0] = old;
+                g_hal->unmap_mmio(const_cast<uint32_t*>(p), 4096u);
+            }
+            kwrite("[kern] runtime mmio: %02x:%02x.%u framebuffer seen from the first address space %s\n", d.bus, d.slot, d.func,
+                   seen == want ? "ok" : "FAILED");
+            return;
+        }
+    }
+}
 
 const hal::BootModule* find_module(const hal::BootInfo& boot, const char* name) {
     for (uint32_t i = 0; i < boot.module_count; ++i) {
@@ -1789,6 +1815,7 @@ extern "C" [[noreturn]] void kern_main(const hal::HalOps& ops,
     const uint32_t init_caps = kCapConsole | kCapServer | kCapBlk | kCapNet |
                                kCapSpawn | kCapBind | kCapSuper | abi::kCapHwmon;
     spawn_elf_task(boot, 0, "init", init_caps, true);
+    check_runtime_mmio(g_tasks[0].aspace);
 
     g_per_cpu[boot.boot_cpu_id].current_idx = 0;
     g_tasks[0].running_on_cpu = static_cast<int32_t>(boot.boot_cpu_id);

@@ -519,6 +519,11 @@ constexpr size_t kEcamPdeIdx = kEcamWinVa >> 22;
 constexpr size_t kVdsoPdeIdx = 0xFF000000u >> 22; // PDE 1020: [0xFF000000..0xFF000FFF] (1-page read/exec vDSO)
 alignas(4096) uint32_t g_vdso_pt[1024]{};
 alignas(4096) uint8_t  g_vdso_page[4096]{};
+// Kernel device mappings after boot: page tables in every address space from the start, so only PTEs change
+constexpr uintptr_t kMmioWinVa = 0xFF400000u;
+constexpr size_t kMmioPdes = 2, kMmioPdeIdx = kMmioWinVa >> 22, kMmioPages = kMmioPdes * 1024u;
+alignas(4096) uint32_t g_mmio_pt[kMmioPdes * 1024u]{};
+uint32_t g_mmio_lock = 0;
 enum class FastSyscall : uint8_t { kInt80 = 0, kSysenter, kAmdSyscall };
 FastSyscall g_fast_syscall = FastSyscall::kInt80;
 bool g_pat_wc = false;
@@ -559,6 +564,7 @@ void init_paging_pse() {
     g_kern_pd[kVdsoPdeIdx] = virt_to_phys(&g_vdso_pt[0]) | kPdePresent | (1u << 2);
 
     g_kern_pd[kApicPdeIdx] = 0xFEC00000u | kPdePresent | kPdeRw | kPdePcd | kPdePs4M | gbit;
+    for (size_t i = 0; i < kMmioPdes; ++i) g_kern_pd[kMmioPdeIdx + i] = virt_to_phys(&g_mmio_pt[i * 1024u]) | kPdePresent | kPdeRw;
 
     const uint32_t pd_phys = virt_to_phys(&g_kern_pd[0]);
     uint32_t cr4_bits = has_pge ? 0x00000090u : 0x00000010u; // PSE | (PGE)
@@ -1308,6 +1314,44 @@ void init_secondary_cpus() {
         g_lapic.init_deassert(g_cpu[c].hw_id);
     }
     delay_us(10000);
+}
+
+// First fit over the window's PTEs, 0 is free; uncached, not global, so a CR3 load drops them
+void* map_mmio(hal::PhysAddr pa, size_t len) {
+    const hal::PhysAddr first = pa & ~hal::PhysAddr{0xFFFu};
+    const size_t pages = static_cast<size_t>((pa + len - first + 0xFFFu) >> 12);
+    if (!len || pa + len > 0x100000000ULL || pages > kMmioPages) return nullptr;
+    while (__atomic_exchange_n(&g_mmio_lock, 1u, __ATOMIC_ACQUIRE)) asm volatile("pause");
+    size_t at = 0, run = 0;
+    for (size_t i = 0; i < kMmioPages && run < pages; ++i) {
+        run = g_mmio_pt[i] ? 0 : run + 1;
+        if (run == 1) at = i;
+    }
+    if (run == pages)
+        for (size_t i = 0; i < pages; ++i) g_mmio_pt[at + i] = static_cast<uint32_t>(first + i * 4096u) | 0x1Bu; // P | RW | PWT | PCD
+    __atomic_store_n(&g_mmio_lock, 0u, __ATOMIC_RELEASE);
+    return run == pages ? reinterpret_cast<void*>(kMmioWinVa + at * 4096u + static_cast<uintptr_t>(pa - first)) : nullptr;
+}
+
+void unmap_mmio(void* p, size_t len) {
+    const uintptr_t va = reinterpret_cast<uintptr_t>(p);
+    if (va < kMmioWinVa || va >= kMmioWinVa + kMmioPages * 4096u || !len) return;
+    const size_t at = (va - kMmioWinVa) >> 12, pages = ((va & 0xFFFu) + len + 0xFFFu) >> 12;
+    while (__atomic_exchange_n(&g_mmio_lock, 1u, __ATOMIC_ACQUIRE)) asm volatile("pause");
+    for (size_t i = at; i < at + pages && i < kMmioPages; ++i) {
+        g_mmio_pt[i] = 0x2u; // held until every CPU dropped it
+        asm volatile("invlpg (%0)" : : "r"(kMmioWinVa + i * 4096u) : "memory");
+    }
+    __atomic_store_n(&g_mmio_lock, 0u, __ATOMIC_RELEASE);
+    if (g_callbacks && g_callbacks->tlb_shootdown_all) g_callbacks->tlb_shootdown_all();
+    while (__atomic_exchange_n(&g_mmio_lock, 1u, __ATOMIC_ACQUIRE)) asm volatile("pause");
+    for (size_t i = at; i < at + pages && i < kMmioPages; ++i) g_mmio_pt[i] = 0;
+    __atomic_store_n(&g_mmio_lock, 0u, __ATOMIC_RELEASE);
+}
+
+void tlb_flush_cpu() {
+    uint32_t cr3 = 0;
+    asm volatile("mov %%cr3, %0\n\tmov %0, %%cr3" : "+r"(cr3) : : "memory");
 }
 
 bool msi_alloc(hal::CpuId cpu, hal::MsiRoute* out) {
@@ -2499,6 +2543,9 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .irq_set_mode = irq_set_mode,
         .msi_alloc = msi_alloc,
         .msi_free = msi_free,
+        .map_mmio = map_mmio,
+        .unmap_mmio = unmap_mmio,
+        .tlb_flush_cpu = tlb_flush_cpu,
         .wait_for_interrupt = wait_for_interrupt,
         .idle_state = idle_state,
         .idle_enter = idle_enter,

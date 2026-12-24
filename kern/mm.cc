@@ -7,21 +7,19 @@
 namespace kern_int {
 
 
-// Makes the CPUs running aspace drop its stale translations and waits for them (kern lock held). The others
-// need no interrupt: the HAL flushes a changed address space when they load it.
-void tlb_shootdown_broadcast(uint32_t aspace) {
+namespace {
+
+template <class Pick> void tlb_shootdown(Pick pick) {
 #if defined(__aarch64__)
-    (void)aspace;
+    (void)pick;
     return; // ARM64 tlbi *is already broadcasts across all inner-shareable cores in hardware.
 #else
     if (g_online_cpu_count <= 1u || !g_hal || !g_hal->ipi_send) return;
     const hal::CpuId me = current_cpu();
     bool sent = false;
     g_online_cpus.for_each([&](uint32_t c) {
-        if (c == me) return;
+        if (c == me || !pick(g_per_cpu[c])) return;
         PerCpu& pc = g_per_cpu[c];
-        const size_t idx = __atomic_load_n(&pc.current_idx, __ATOMIC_ACQUIRE);
-        if (idx >= kNoTask || __atomic_load_n(&g_tasks[idx].aspace, __ATOMIC_ACQUIRE) != aspace) return;
         __atomic_fetch_add(&pc.tlb_req, 1u, __ATOMIC_ACQ_REL);
         g_hal->ipi_send(c);
         sent = true;
@@ -51,6 +49,22 @@ void tlb_shootdown_broadcast(uint32_t aspace) {
         }
     });
 #endif
+}
+
+} // namespace
+
+// Makes the CPUs running aspace drop its stale translations and waits for them (kern lock held). The others
+// need no interrupt: the HAL flushes a changed address space when they load it.
+void tlb_shootdown_broadcast(uint32_t aspace) {
+    tlb_shootdown([aspace](const PerCpu& pc) {
+        const size_t idx = __atomic_load_n(&pc.current_idx, __ATOMIC_ACQUIRE);
+        return idx < kNoTask && __atomic_load_n(&g_tasks[idx].aspace, __ATOMIC_ACQUIRE) == aspace;
+    });
+}
+
+// Kernel mappings went away: every CPU, whatever it runs
+void tlb_shootdown_all() {
+    tlb_shootdown([](const PerCpu&) { return true; });
 }
 
 // After cache_clean where the HAL reached only this CPU's caches: the others write theirs back before the pages are

@@ -1200,6 +1200,7 @@ void inherit_affinity(Task& t, const Task* parent);
 hal::Word pc_caller(hal::Word fp);
 bool map_filled_page(hal::AspaceId aspace, hal::VirtAddr va, hal::PhysAddr pa, uint32_t flags);
 void tlb_shootdown_broadcast(uint32_t aspace);
+void tlb_shootdown_all();
 void cache_wb_other_cpus();
 ServiceEndpoint* service_of(const FdEntry& fd);
 int32_t controlling_tty(Task& process, uint64_t fd, ControllingTty& out);
@@ -1730,10 +1731,9 @@ inline void service_pending_tlb_shootdown(hal::CpuId cpu_id) {
     __atomic_fetch_add(&pc.tlb_flushes, 1u, __ATOMIC_RELAXED);
     const size_t cur_idx = __atomic_load_n(&pc.current_idx, __ATOMIC_ACQUIRE);
     g_hal->aspace_switch(0);
-    if (cur_idx < kNoTask) {
-        const hal::AspaceId as = __atomic_load_n(&g_tasks[cur_idx].aspace, __ATOMIC_ACQUIRE);
-        if (as != hal::kInvalidAspace) g_hal->aspace_switch(as);
-    }
+    const hal::AspaceId as = cur_idx < kNoTask ? __atomic_load_n(&g_tasks[cur_idx].aspace, __ATOMIC_ACQUIRE) : hal::kInvalidAspace;
+    if (as != hal::kInvalidAspace) g_hal->aspace_switch(as); // loads a page directory either way
+    else if (g_hal->tlb_flush_cpu) g_hal->tlb_flush_cpu();
     __atomic_store_n(&pc.tlb_ack, req, __ATOMIC_RELEASE);
 }
 

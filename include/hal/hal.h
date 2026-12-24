@@ -284,6 +284,8 @@ struct KernelCallbacks {
     void (*free_pt_page)(PhysAddr pa) = nullptr;
     PhysAddr (*alloc_pt_block)(size_t pages) = nullptr; // a power of two, at a multiple of its size, not zeroed
     void (*free_pt_block)(PhysAddr pa, size_t pages) = nullptr;
+    // Every other online CPU has called tlb_flush_cpu when this returns.
+    void (*tlb_shootdown_all)() = nullptr;
 };
 
 // Address range the CPU forwards to the PCI root complex; raw holds the registers for the boot log.
@@ -435,8 +437,12 @@ struct HalOps {
     // Message signalled interrupts of a started CPU; false when it has none left.
     bool (*msi_alloc)(CpuId cpu, MsiRoute* out) = nullptr;
     void (*msi_free)(IrqId irq) = nullptr;
-    // Kernel pointer to device registers, uncached; nullptr when they are out of reach. Before any address space exists.
+    // Kernel pointer to device registers, uncached; nullptr when they are out of reach. Before any address space exists,
+    // or at any time where unmap_mmio is set; unmap_mmio returns once no CPU holds the mapping.
     void* (*map_mmio)(PhysAddr pa, size_t len) = nullptr;
+    void (*unmap_mmio)(void* va, size_t len) = nullptr;
+    // This CPU drops its translations of non-global pages; with unmap_mmio for the other CPUs.
+    void (*tlb_flush_cpu)() = nullptr;
     // Wait once, servicing pending interrupts. Enter and return with IRQs masked.
     void (*wait_for_interrupt)();
     // Idle states, shallow ones first; false past the last one. Without them only wait_for_interrupt is used.
