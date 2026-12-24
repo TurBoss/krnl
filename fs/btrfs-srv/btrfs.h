@@ -413,6 +413,23 @@ struct BtrfsFs {
         return true;
     }
 
+    // How often the volume has what is stored there: each stripe of a mirrored chunk has all of it.
+    uint16_t copies_of(uint64_t logical) const {
+        const ChunkEntry* const c = find_chunk(logical);
+        return !c ? 0u : (c->type & (kBgDup | kBgRaid1)) != 0 ? c->num_stripes : 1u;
+    }
+
+    bool read_copy(uint64_t logical, uint16_t copy, uint8_t* out, size_t len) const {
+        const ChunkEntry* const c = find_chunk(logical);
+        if (copy == 0) return read_logical(logical, out, len);
+        return c && copy < c->num_stripes && len <= c->logical + c->length - logical && read_phys(stripes[c->first_stripe + copy].offset + (logical - c->logical), out, len);
+    }
+
+    // Whether these are the bytes of the node at that place. Volumes with other checksums are only read, without a check.
+    bool is_node(const uint8_t* node, uint64_t logical) const {
+        return rd_le64(node + kNodeBytenr) == logical && (csum_type > kCsumTypeXxh64 || verify_csum(csum_type, node, nodesize));
+    }
+
     // Writes to all mirrored stripes for DUP/RAID1 single-device chunks.
     bool write_logical(uint64_t logical, const uint8_t* in, size_t len) const {
         if (read_only) return false;
@@ -459,7 +476,12 @@ struct BtrfsFs {
         bool there = false;
         uint8_t* const node = cache_slot(logical, &slot, &there);
         if (!node) return false;
-        if (!there && (!read_logical(logical, node, nodesize) || rd_le64(node + kNodeBytenr) != logical)) {
+        bool valid = there;
+        for (uint16_t i = 0, n = there ? 0 : copies_of(logical); i < n && !valid; ++i) {
+            valid = read_copy(logical, i, node, nodesize) && is_node(node, logical);
+            if (!valid) log_msg("btrfs: a node is damaged, see fsck.btrfs");
+        }
+        if (!valid) {
             (void)nodes.invalidate(logical);
             return false;
         }
