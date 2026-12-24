@@ -12,8 +12,8 @@
 
 namespace usr {
 
-// Bytes of /dev/blkN or /dev/blkNpM by the listing /dev/blkN.parts; 0: unknown
-inline uint64_t disk_bytes(const char* dev) {
+// Bytes of /dev/blkN or /dev/blkNpM by the listing /dev/blkN.parts; 0: unknown. "start" gets the first sector of a partition.
+inline uint64_t disk_bytes(const char* dev, uint64_t* start = nullptr) {
     static constexpr char kDisk[] = "/dev/blk";
     if (strncmp(dev, kDisk, sizeof(kDisk) - 1u) != 0) return 0;
     char* end = nullptr;
@@ -41,6 +41,8 @@ inline uint64_t disk_bytes(const char* dev) {
         if ((next = strchr(line, '\n')) != nullptr) *next++ = '\0';
         const char* count = strstr(line, " sectors=");
         const bool found = *end ? strncmp(line, dev, name) == 0 && line[name] == ' ' : line == text.data();
+        const char* first = strstr(line, " lba=");
+        if (found && start) *start = *end && first ? strtoull(first + 5, nullptr, 10) : 0;
         if (found) return count ? strtoull(count + 9, nullptr, 10) * sector : 0;
     }
     return 0;

@@ -2,28 +2,15 @@
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
-#include "common/disk_size.h"
-#include "common/parse_num.h"
-#include "common/ring_client.h"
-#include "libc/fcntl.h"
+#include "common/block_dev.h"
 #include "libc/getopt.h"
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
 #include "libc/string.h"
 #include "libc/time.h"
-#include "libc/unistd.h"
 #include "mkfs_ext2.h"
 
 namespace {
-
-constexpr uint32_t kXferBytes = 65536; // blk-srv request and SHM object limit
-
-struct Dev {
-    abi::IoRing ring;
-    int32_t fd = -1;
-    int32_t shm_id = 0;
-    uint8_t* shm = nullptr;
-};
 
 void usage() {
     fprintf(stderr, "usage: mkfs.ext2 [-b block-size] [-N inodes] [-i bytes-per-inode] [-I inode-size]\n"
@@ -31,64 +18,14 @@ void usage() {
                     "  blocks: count of filesystem blocks, or a size with K, M, G or T suffix\n");
 }
 
-int32_t ring_io(Dev& d, abi::OpCode op, uint64_t off, uint32_t len) {
-    abi::Sqe sq = usr::make_sqe(op, static_cast<uint32_t>(d.fd), 0, len, 0, 1);
-    sq.flags = abi::kSqeFlagShm | abi::kSqeFlagWaitReply;
-    sq.aux[0] = static_cast<uint32_t>(d.shm_id);
-    sq.offset = 0;
-    sq.aux[1] = off;
-    int32_t r = abi::kErrAgain;
-    while ((r = usr::ring_call(d.ring, sq)) == abi::kErrAgain) {
-        usr::ring_call(d.ring, usr::make_sqe(abi::OpCode::kYield, 0, 0, 0, 0, 2));
-    }
-    return r;
-}
-
-bool dev_write(void* ctx, uint64_t off, const void* buf, uint32_t len) {
-    Dev& d = *static_cast<Dev*>(ctx);
-    if (len > kXferBytes || (off & 511u) != 0) return false;
-    memcpy(d.shm, buf, len);
-    return ring_io(d, abi::OpCode::kWrite, off, len) == static_cast<int32_t>(len);
-}
-
-// The kernel picks the VA of a lazy anonymous mapping, which is released again for the SHM window.
-bool map_shm(Dev& d) {
-    d.shm_id = usr::ring_call(d.ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, kXferBytes, 0, 3));
-    if (d.shm_id <= 0) return false;
-    d.shm = reinterpret_cast<uint8_t*>(usr::shm_map(d.ring, static_cast<uint32_t>(d.shm_id), kXferBytes));
-    return d.shm != nullptr;
-}
+bool dev_write(void* ctx, uint64_t off, const void* buf, uint32_t len) { return static_cast<usr::BlockDev*>(ctx)->write(off, buf, len); }
 
 // A plain number counts blocks, a K/M/G/T suffix gives the size in bytes.
 bool parse_blocks(const char* s, uint32_t block_size, uint64_t* out) {
-    char* end = nullptr;
-    const unsigned long long v = strtoull(s, &end, 0);
-    if (!end || end == s || v == 0) return false;
-    if (*end == '\0') {
-        *out = v;
-        return true;
-    }
-    if (end[1] != '\0') return false;
-    unsigned shift = 0;
-    switch (*end) {
-    case 'k': case 'K': shift = 10; break;
-    case 'm': case 'M': shift = 20; break;
-    case 'g': case 'G': shift = 30; break;
-    case 't': case 'T': shift = 40; break;
-    default: return false;
-    }
-    if (v > (~0ull >> shift)) return false;
-    *out = (v << shift) / block_size;
+    bool is_bytes = false;
+    if (!usr::parse_size(s, out, &is_bytes)) return false;
+    if (is_bytes) *out /= block_size;
     return *out != 0;
-}
-
-bool read_entropy(uint8_t* out, size_t len) {
-    const int fd = open("/dev/urandom", O_RDONLY);
-    if (fd < 0) return false;
-    size_t got = 0;
-    for (ssize_t r; got < len && (r = read(fd, out + got, len - got)) > 0;) got += static_cast<size_t>(r);
-    close(fd);
-    return got == len;
 }
 
 void* io_alloc(size_t n) { return malloc(n); }
@@ -147,31 +84,12 @@ extern "C" int main(int argc, char** argv) {
         return 1;
     }
 
-    Dev d;
-    usr::ring_init(d.ring);
-    if (!map_shm(d)) {
-        fprintf(stderr, "mkfs.ext2: cannot map I/O buffer\n");
-        return 1;
-    }
-    // Exclusive: blk-srv refuses while a mounted filesystem holds this or an overlapping disk/partition
-    d.fd = usr::p9_open(d.ring, path, abi::kOpenRead | abi::kOpenWrite | abi::kOpenExclusive);
-    if (d.fd == abi::kErrBusy) {
-        fprintf(stderr, "mkfs.ext2: %s is in use (mounted?), not formatting\n", path);
-        return 1;
-    }
-    if (d.fd < 0) {
-        fprintf(stderr, "mkfs.ext2: cannot open %s\n", path);
-        return 1;
-    }
-    p.dev_bytes = usr::disk_bytes(path);
+    usr::BlockDev d;
+    if (!d.open_or_tell("mkfs.ext2", path, true)) return 1;
+    p.dev_bytes = d.bytes;
 
-    // Refuse to overwrite an existing ext2 superblock unless forced.
-    if (!force && ring_io(d, abi::OpCode::kRead, ext2::kSuperOffset, ext2::kSuperSize) == static_cast<int32_t>(ext2::kSuperSize) &&
-        abi::rd_le16(d.shm + ext2::kSbMagic) == ext2::kMagic) {
-        fprintf(stderr, "mkfs.ext2: %s contains an ext2 filesystem, use -F to overwrite\n", path);
-        return 1;
-    }
-    if (!read_entropy(p.uuid, sizeof(p.uuid))) {
+    if (!force && !d.may_overwrite("mkfs.ext2", path, "-F")) return 1;
+    if (!usr::read_entropy(p.uuid, sizeof(p.uuid))) {
         fprintf(stderr, "mkfs.ext2: cannot read /dev/urandom for the UUID\n");
         return 1;
     }
@@ -194,14 +112,9 @@ extern "C" int main(int argc, char** argv) {
     io.write = dev_write;
     io.alloc = io_alloc;
     io.release = io_release;
-    io.max_xfer = kXferBytes;
+    io.max_xfer = usr::BlockDev::kXferBytes;
     e = mkext2::format(p, l, io);
-    // A zero length read makes blk-srv write back its cache.
-    abi::Sqe sync = usr::make_sqe(abi::OpCode::kRead, static_cast<uint32_t>(d.fd), 0, 0, 0, 8);
-    sync.flags = abi::kSqeFlagShm;
-    sync.aux[0] = static_cast<uint32_t>(d.shm_id);
-    while (usr::ring_call(d.ring, sync) == abi::kErrAgain) {}
-    usr::ring_call(d.ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(d.fd), 0, 0, 0, 7));
+    if (!d.finish() && e == mkext2::Err::kOk) e = mkext2::Err::kIo;
     if (e != mkext2::Err::kOk) {
         fprintf(stderr, "mkfs.ext2: %s: %s\n", path, mkext2::err_str(e));
         return 1;
