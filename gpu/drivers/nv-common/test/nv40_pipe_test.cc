@@ -880,6 +880,55 @@ void case_polygon(PipeFmt zfmt) {
     compare(sc, zfmt == PipeFmt::kZ16Unorm ? "hidden lines Z16" : "hidden lines", 21);
 }
 
+// 8-bit indices (odd and even counts), primitive restart with 8, 16 and 32-bit indices on strips, fans and line strips:
+// NV4x restarts in hardware, NV3x and 8-bit indices split in the driver; identical images on all three devices.
+// Allowances: edge and line grid ties as in case_points_lines, at most 6 over 5 seeds x 8 rounds, plus one.
+void case_indices() {
+    Prog pr;
+    if (!program(pr, kVsColor, kFsColor)) return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+    std::vector<float> pos;
+    std::vector<uint32_t> col;
+    for (uint32_t i = 0; i < 40; ++i) {
+        pos.insert(pos.end(), {frand(-1, 1), frand(-1, 1), frand(-0.9f, 0.9f), 1.0f});
+        col.push_back(rnd() | 0xff000000u);
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col, 1), 4);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR8G8B8A8Unorm);
+    sc.st.rs.cull = abi::PipeCull::kNone;
+    std::vector<uint8_t> i8;
+    for (int i = 0; i < 16; ++i) i8.push_back(uint8_t(rnd() % 38)); // base vertex 2 stays in the buffer
+    sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+    sc.st.ib.mem = buf(i8), sc.st.ib.index_bytes = 1;
+    sc.draw(PipePrim::kTriangles, 9, 1, true);
+    sc.draw(PipePrim::kTriangleStrip, 6, 10, true, 2);
+    compare(sc, "8-bit indices", 7);
+    // a restart index every few entries
+    auto with_restart = [&](uint32_t bytes, uint32_t restart, uint32_t n) {
+        std::vector<uint32_t> v;
+        for (uint32_t i = 0; i < n; ++i) v.push_back(rnd() % 5 == 0 ? restart : rnd() % 40);
+        std::vector<uint8_t> raw(size_t{n} * bytes);
+        for (uint32_t i = 0; i < n; ++i)
+            for (uint32_t k = 0; k < bytes; ++k) raw[size_t{i} * bytes + k] = uint8_t(v[i] >> (8 * k));
+        return buf(raw, bytes);
+    };
+    sc.st.ib.restart = true;
+    const PipePrim prims[3] = {PipePrim::kTriangleStrip, PipePrim::kTriangleFan, PipePrim::kLineStrip};
+    const uint32_t sizes[3] = {1, 2, 4}, restarts[3] = {0xff, 0xffff, 7};
+    for (uint32_t k = 0; k < 3; ++k) {
+        sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
+        sc.st.ib.index_bytes = sizes[k], sc.st.ib.restart_index = restarts[k];
+        for (uint32_t j = 0; j < 3; ++j) {
+            sc.st.ib.mem = with_restart(sizes[k], restarts[k], 24);
+            sc.draw(prims[j], 21 + j, 1, true);
+        }
+        compare(sc, k == 0 ? "restart, 8-bit" : k == 1 ? "restart, 16-bit" : "restart, 32-bit", 7);
+    }
+    sc.st.ib.restart = false;
+}
+
 void run_device(const DevCfg& c, uint32_t seed) {
     g_where = std::string(c.name) + " seed " + std::to_string(seed);
     g_rng = seed;
@@ -903,6 +952,7 @@ void run_device(const DevCfg& c, uint32_t seed) {
     run("mrt", case_mrt);
     run("misc", case_misc);
     run("points and lines", case_points_lines);
+    run("indices", case_indices);
     run("polygon", [] { case_polygon(PipeFmt::kZ24UnormS8Uint); });
     run("polygon Z16", [] { case_polygon(PipeFmt::kZ16Unorm); });
 }

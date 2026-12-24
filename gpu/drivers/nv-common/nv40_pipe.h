@@ -227,6 +227,8 @@ struct DrawPlan {
     VtxArray arrays[16];
     uint32_t array_mask = 0, const_attrs = 0;
     uint32_t idx_fmt = 0, idx_off = 0;
+    uint32_t idx_bytes = 0;
+    bool idx_cpu = false; // the driver reads the indices: 8-bit ones inline, restart on NV3x by splitting
 };
 
 template <typename D> D* dev3d(FbDev* b) { return reinterpret_cast<D*>(b); }
@@ -482,10 +484,14 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     }
     p.const_attrs = vs->vp.attribs & ~p.array_mask & 0xffffu;
     if (dr.indexed) {
-        if (st.ib.index_bytes != 2 && st.ib.index_bytes != 4) return refuse(why, "draw: index size");
-        if (st.ib.restart) return refuse(why, "draw: primitive restart");
-        if (st.ib.mem.vram > 0xffffffffu || (st.ib.mem.vram & (st.ib.index_bytes - 1))) return refuse(why, "draw: index buffer");
-        p.idx_off = static_cast<uint32_t>(st.ib.mem.vram), p.idx_fmt = st.ib.index_bytes == 2 ? kIdxU16 : kIdxU32;
+        const uint32_t ib = st.ib.index_bytes;
+        if (ib != 1 && ib != 2 && ib != 4) return refuse(why, "draw: index size");
+        // NV4x restarts in hardware (nv30_vbo.c); no 8-bit index format: those go inline as VB_ELEMENT_U16
+        p.idx_bytes = ib, p.idx_cpu = ib == 1 || (st.ib.restart && !c40);
+        const uint64_t end = st.ib.mem.vram + (uint64_t{dr.first} + dr.count) * ib;
+        if (end > 0xffffffffu || (st.ib.mem.size && (uint64_t{dr.first} + dr.count) * ib > st.ib.mem.size) || (st.ib.mem.vram & (ib - 1)))
+            return refuse(why, "draw: index buffer");
+        p.idx_off = static_cast<uint32_t>(st.ib.mem.vram), p.idx_fmt = ib == 4 ? kIdxU32 : kIdxU16;
     }
     if (dr.first + uint64_t{dr.count} > 0xffffff) return refuse(why, "draw: vertex range");
     return true;
@@ -523,6 +529,45 @@ template <typename D> bool fp_place(D* d, uint32_t bytes, uint32_t& off) {
     off = base + at;
     c.fp_at = at + bytes;
     return !d->dead;
+}
+
+// One index as the vertex fetch reads it; the buffer is client data like the constant buffers (no engine sync)
+template <typename D> uint32_t index_at(D* d, uint64_t at, uint32_t bytes) {
+    const volatile uint8_t* m = vram_cpu(d, static_cast<uint32_t>(at));
+    const bool be = trait_vertex_fetch_be(d);
+    uint32_t v = 0;
+    for (uint32_t k = 0; k < bytes; ++k) v |= uint32_t{m[be ? bytes - 1 - k : k]} << (8 * k);
+    return v;
+}
+
+// Indices the driver reads: runs between restart indices as primitives of their own, 8-bit ones inline as
+// VB_ELEMENT_U16 pairs after one VB_ELEMENT_U32 for an odd count (nv30_vbo.c), the others from the index buffer
+template <typename D> void draw_split(D* d, const P::State& st, const DrawPlan& p, const P::Draw& dr) {
+    const uint64_t base = st.ib.mem.vram;
+    const uint32_t ib = p.idx_bytes, end = dr.first + dr.count;
+    if (ib != 1) m1(d, kIdxBufOffset, p.idx_off), m1(d, kIdxBufFormat, p.idx_fmt);
+    for (uint32_t s = dr.first; s < end && !d->dead;) {
+        uint32_t e = s;
+        while (e < end && !(st.ib.restart && index_at(d, base + uint64_t{e} * ib, ib) == st.ib.restart_index)) ++e;
+        if (e > s) {
+            m1(d, kBeginEnd, p.prim);
+            if (ib != 1) batches(d, kVbIndexBatch, s, e - s);
+            else {
+                uint32_t i = s;
+                if ((e - s) & 1) m1(d, kVbElementU32, index_at(d, base + i++, 1));
+                while (i < e && !d->dead) {
+                    const uint32_t words = (e - i) / 2 < 2047 ? (e - i) / 2 : 2047;
+                    nv04::push_wait(d, words + 1);
+                    if (d->dead) return;
+                    ring_word(d, kNi | nv04::push_hdr(kSc3d, kVbElementU16, words));
+                    for (uint32_t w = 0; w < words; ++w, i += 2) ring_word(d, index_at(d, base + i + 1, 1) << 16 | index_at(d, base + i, 1));
+                    d->free -= words + 1;
+                }
+            }
+            m1(d, kBeginEnd, kPrimStop);
+        }
+        s = e + 1;
+    }
 }
 
 template <typename D> uint32_t cbuf_word(D* d, const P::CBuf& cb, uint32_t word) {
@@ -679,6 +724,7 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
     if (d->dead) return refuse(why, "draw: engine lost");
     if (p.empty || !dr.count) return true;
     PipeCtx& c = d->p3d;
+    const bool c40 = curie(d);
     const P::Viewport& vp = st.vp;
     set_targets(d, p.t);
     // the transform of the pipe's viewport; the rectangle is the whole target as in nv30_state_validate.c
@@ -696,8 +742,12 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
     set_arrays(d, p.arrays, 16);
     for (uint32_t i = 0; i < 16; ++i)
         if (p.const_attrs >> i & 1) mn(d, 0x1c00 + 16 * i, st.attrib_value[i], 4);
-    if (dr.indexed) draw_indexed(d, p.prim, p.idx_off, p.idx_fmt, dr.first, dr.count);
-    else draw_arrays(d, p.prim, dr.first, dr.count);
+    if (c40) m1(d, kPrimitiveRestartEnable, dr.indexed && st.ib.restart && !p.idx_cpu ? 1u : 0u);
+    if (!dr.indexed) draw_arrays(d, p.prim, dr.first, dr.count);
+    else if (!p.idx_cpu) {
+        if (c40 && st.ib.restart) m1(d, kPrimitiveRestartIndex, st.ib.restart_index);
+        draw_indexed(d, p.prim, p.idx_off, p.idx_fmt, dr.first, dr.count);
+    } else draw_split(d, st, p, dr);
     c.busy = true;
     return !d->dead || refuse(why, "draw: engine lost");
 }

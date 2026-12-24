@@ -171,7 +171,7 @@ private:
         case n::kVbIndexBatch: {
             if (!in_prim_) return fail("vertex batch outside BEGIN_END");
             const int kind = m == n::kVbIndexBatch;
-            if (indexed_ >= 0 && indexed_ != kind) return fail("vertex and index batches in one primitive");
+            if (indexed_ >= 0 && indexed_ != kind) return fail("vertex, index and inline batches in one primitive");
             indexed_ = kind;
             const uint32_t first = v & 0xffffff, k = (v >> 24) + 1;
             for (uint32_t i = 0; i < k; ++i) batch_.push_back(first + i);
@@ -186,7 +186,14 @@ private:
             wr32(sem, off, v, cfg.gpu_be);
             return true;
         }
-        case n::kVbElementU16: case n::kVbElementU32: case n::kQueryGet: case n::kQueryReset: case n::kQueryEnable:
+        case n::kVbElementU16: case n::kVbElementU32: // inline indices: two 16-bit ones per word, low first, or one
+            if (!in_prim_) return fail("inline indices outside BEGIN_END");
+            if (indexed_ >= 0 && indexed_ != 2) return fail("vertex, index and inline batches in one primitive");
+            indexed_ = 2;
+            if (m == n::kVbElementU32) batch_.push_back(v);
+            else batch_.push_back(v & 0xffff), batch_.push_back(v >> 16);
+            return true;
+        case n::kQueryGet: case n::kQueryReset: case n::kQueryEnable:
             return fail("method the model does not run: " + hex(m));
         default: break;
         }
@@ -528,10 +535,26 @@ private:
         if (st_[n::kLineSmoothEnable / 4]) return fail("smooth lines are not modelled");
         for (const uint32_t m : {st_[n::kPolygonModeFront / 4], st_[n::kPolygonModeBack / 4]})
             if (m && (m < n::kGlPoint || m > n::kGlFill)) return fail("polygon mode");
-        std::vector<Vtx> vs(batch_.size());
-        for (size_t i = 0; i < batch_.size(); ++i)
-            if (!fetch(index_of(batch_[i]), vs[i])) return false;
-        const uint32_t nv = uint32_t(vs.size());
+        // primitive restart (NV4x): runs between restart indices are primitives of their own; the index compared as
+        // fetched, inline ones included (UNVERIFIED)
+        const bool restart = st_[n::kPrimitiveRestartEnable / 4] != 0;
+        if (restart && !cfg.curie) return fail("primitive restart on NV3x");
+        if (restart && indexed_ == 0) return fail("primitive restart with a vertex batch");
+        std::vector<uint32_t> ids(batch_.size());
+        for (size_t i = 0; i < batch_.size(); ++i) ids[i] = index_of(batch_[i]);
+        for (size_t s = 0; s <= ids.size();) {
+            size_t e = s;
+            while (e < ids.size() && !(restart && ids[e] == st_[n::kPrimitiveRestartIndex / 4])) ++e;
+            if (e > s && !assemble(p, ids.data() + s, uint32_t(e - s))) return false;
+            s = e + 1;
+        }
+        return true;
+    }
+
+    bool assemble(uint32_t p, const uint32_t* ids, uint32_t nv) {
+        std::vector<Vtx> vs(nv);
+        for (uint32_t i = 0; i < nv; ++i)
+            if (!fetch(ids[i], vs[i])) return false;
         const bool first = st_[n::kFlatshadeFirst / 4];
         // edges: bit k for the boundary edge from vertex k to k + 1, drawn in polygon mode line
         auto tri = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t provoke, uint32_t edges = 7) {
