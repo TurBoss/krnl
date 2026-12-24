@@ -379,9 +379,19 @@ bool indices(FbDev* self, Arena& a, const P::IndexBuffer& ib, const P::Draw& dr,
     return true;
 }
 
+// Vertex attributes the records can fetch, as attr_formats() needs them for the draw
+bool attrs_fetchable(const P::State& st) {
+    for (uint32_t i = 0; i < st.nattrib; ++i) {
+        const P::Attrib& a = st.attrib[i];
+        rec::Attr r;
+        if (a.location >= kMaxVsAttribs || a.slot >= P::kMaxVertexBuffers || !rec::attr_format(a.fmt, r)) return false;
+    }
+    return true;
+}
+
 bool draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) {
     display_sync(self);
-    return supported(st, dr, g_pipe.dev->ver()) && state_reachable(st, dr.indexed);
+    return supported(st, dr, g_pipe.dev->ver()) && state_reachable(st, dr.indexed) && attrs_fetchable(st);
 }
 
 bool draw(FbDev* self, P::State& st, const P::Draw& dr) {

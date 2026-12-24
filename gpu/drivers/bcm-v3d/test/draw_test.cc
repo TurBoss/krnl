@@ -10,6 +10,7 @@
 #include "drivers/bcm-v3d/cl_decode.h"
 #include "drivers/bcm-v3d/draw.h"
 #include "drivers/bcm-v3d/pipe.h"
+#include "drivers/bcm-v3d/records.h"
 #include "drivers/bcm-v3d/texture.h"
 
 namespace usr {
@@ -217,6 +218,12 @@ static void test_draw(uint32_t ver) {
     CHECK(fb.pipe_draw(&fb, st, dr));
     st.ib.restart_index = 7; // converted to all ones in a copy
     CHECK(fb.pipe_draw_supported(&fb, st, dr));
+    // A vertex format the records cannot fetch is declined before the draw
+    const abi::PipeFmt keep = st.attrib[0].fmt;
+    rec::Attr ra;
+    st.attrib[0].fmt = abi::PipeFmt::kB5G6R5Unorm;
+    CHECK(!rec::attr_format(st.attrib[0].fmt, ra) && !fb.pipe_draw_supported(&fb, st, dr));
+    st.attrib[0].fmt = keep;
     st.ib.restart_index = 0xffff;
     // A scissored clear is drawn: one more shader state, a triangle strip
     st.scissor_en = true, st.scissor = {8, 8, 16, 16};
