@@ -567,6 +567,14 @@ ifneq ($(filter x86 ppc arm sparc ia64 hppa m68k riscv32,$(ARCH)),)
 KERN_OBJS += $(KERN_DIR)/div64.o
 endif
 
+# AGP chipsets as Linux builds them: 32-bit only rows only on x86
+ifneq ($(filter x86 x86_64,$(ARCH)),)
+KERN_OBJS += $(KERN_DIR)/agp/intel.o
+endif
+ifeq ($(ARCH),x86)
+KERN_OBJS += $(KERN_DIR)/agp/ali.o $(KERN_DIR)/agp/amd_k7.o
+endif
+
 ifeq ($(ARCH),arm)
 KERN_OBJS += $(KERN_DIR)/arm_aeabi.o
 endif

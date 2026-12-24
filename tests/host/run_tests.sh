@@ -138,6 +138,8 @@ built probe_scope tests/host/probe-scope/build.sh && check probe_scope objs/host
 built init_gpu_plan tests/host/init-gpu-plan/build.sh && check init_gpu_plan objs/host/init-gpu-plan/plan_test
 # SMBus: the SB800/FCH PM registers a driver may use through the kernel
 built fch_pm tests/host/fch-pm/build.sh && check fch_pm objs/host/fch-pm/fch_pm_test
+# AGP: the GART chipset entries of the kernel against register models
+built agp_gart tests/host/agp-gart/build.sh && check agp_gart objs/host/agp-gart/agp_gart_test
 built eu_test tests/host/eu-test/build.sh && check eu_test objs/host/eu-test/eu_test
 if built eu_isa tests/host/eu-isa/build.sh; then
     for t in isa msg elk swsb mtl_cg flow msg_old; do check "eu_isa ${t}_test" objs/host/eu-isa/${t}_test; done
