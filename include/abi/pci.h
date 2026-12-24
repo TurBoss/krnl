@@ -414,6 +414,9 @@ constexpr uint16_t kPciDevS3TwisterP       = 0x8D01u; // S3 Twister (ProSavage P
 constexpr uint16_t kPciDevS3TwisterK       = 0x8D02u; // S3 TwisterK (ProSavage KN133)
 constexpr uint16_t kPciDevS3ProSavageDdr   = 0x8D03u; // S3 ProSavage DDR (P4M266)
 constexpr uint16_t kPciDevS3ProSavageDdrK  = 0x8D04u; // S3 ProSavage DDR-K (KM266)
+constexpr uint16_t kPciDev3dlabsGlint300sx = 0x0001u; // 3Dlabs GLINT 300SX
+constexpr uint16_t kPciDev3dlabsGlint500tx = 0x0002u; // 3Dlabs GLINT 500TX
+constexpr uint16_t kPciDev3dlabsGlintDelta = 0x0003u; // 3Dlabs GLINT Delta
 constexpr uint16_t kPciDev3dlabsGlintMx    = 0x0006u; // 3Dlabs GLINT MX
 constexpr uint16_t kPciDev3dlabsPermedia2  = 0x0007u; // 3Dlabs Permedia 2
 constexpr uint16_t kPciDev3dlabsGamma      = 0x0008u; // 3Dlabs GLINT Gamma
@@ -688,6 +691,9 @@ inline const char* pci_device_name(uint16_t vendor, uint16_t device, uint8_t cls
             case kPciDev3dlabsPermedia3:  return "3dlabs-permedia3";
             case kPciDev3dlabsGamma:      return "3dlabs-gamma";
             case kPciDev3dlabsGlintMx:    return "3dlabs-glint-mx";
+            case kPciDev3dlabsGlint300sx: return "3dlabs-glint-300sx";
+            case kPciDev3dlabsGlint500tx: return "3dlabs-glint-500tx";
+            case kPciDev3dlabsGlintDelta: return "3dlabs-glint-delta";
             default: break;
         }
     }
