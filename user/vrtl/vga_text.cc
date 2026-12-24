@@ -44,9 +44,11 @@ void Vga::render_text(Vm& vm, uint64_t now, Picture& p) const {
     }
 }
 
+void Vga::text_size(uint32_t& columns, uint32_t& rows) const { columns = _crtc[kVgaCrtcColumns] + 1u, rows = lines() / doubled() / scans(); }
+
 void Vga::text(Vm& vm, Text& t) const {
     const uint32_t height = scans(), step = doubled(), cursor = static_cast<uint32_t>(_crtc[kVgaCrtcCursorHigh]) << 8 | _crtc[kVgaCrtcCursorLow];
-    t.columns = _crtc[kVgaCrtcColumns] + 1u, t.rows = lines() / step / height;
+    text_size(t.columns, t.rows);
     t.cells.resize(size_t{t.columns} * t.rows);
     t.blinks = _attr[kVgaAttrMode] & kVgaAttrBlink, t.cursor = false;
     const uint8_t* const mem = vm.at(base(), 0x8000u);

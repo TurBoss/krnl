@@ -139,7 +139,11 @@ on every backend. A service that has to wait goes back into its stub to `HLT`, s
 - **Screen**: `vrtl` draws the picture 60 times a second into a window of the desktop (wm-srv), or without one into the
   middle of the display (gpu-srv). By default that shows only graphics and text goes to the terminal; `--screen window`
   shows both, `--screen none` neither. `--screen term` draws the text modes on the terminal (`term_screen.cc`) with
-  the 16 colors of the terminal and the characters as UTF-8, and has the window for graphics. Keys come from the window or the terminal. The mouse is missing.
+  the 16 colors of the terminal and the characters as UTF-8, and has the window for graphics. Keys come from the window or the terminal.
+- **Mouse** (`mouse.cc`): the driver of INT 33h has the pointer of the window, at the same place: position, buttons, ranges,
+  motion counters and a program's handler, which interrupt 12 calls. Where a program shows the pointer, `vrtl` draws an
+  arrow; the shapes that a program sets are not used. Outside the window, and without one, the mouse does not move, so a
+  game cannot turn further than the window is wide.
   - **VGA** (`vga*.cc`): all modes of INT 10h, 00h to 07h and 0Dh to 13h. The picture follows the registers, so modes that
     programs make themselves work, too: mode X in its sizes, split screens, panning, 200, 350 and 400 lines of text with
     up to 50 rows, two fonts, underlined characters. The retrace bits come at the rate that the registers give (60 or

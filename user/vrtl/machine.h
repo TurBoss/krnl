@@ -28,6 +28,7 @@ namespace vrtl {
 
 // Services of a BIOS in the host: an OUT to this port calls it.
 class Machine;
+class Mouse;
 constexpr uint16_t kFirmwarePort = 0xE5, kVideoPort = 0xE6; // the latter for the code of VBE that programs call in protected mode
 class Firmware {
 public:
@@ -35,6 +36,7 @@ public:
     virtual void video_service(Machine& machine, abi::VmRegs& regs, uint8_t function) = 0;
     virtual void type(Machine& machine, uint8_t c) = 0; // a byte of the terminal, which is the keyboard
     virtual bool room(Machine& machine) const = 0;      // for such a byte
+    virtual Mouse* mouse() { return nullptr; }          // its driver for the pointer of the screen
     // Protected mode in ring 3 (kVmCapUser32), where the CPU leaves all interrupts and exceptions to the firmware
     virtual bool protected_mode() const { return false; }
     virtual bool takes(uint32_t /*vector*/) const { return false; }
@@ -100,6 +102,7 @@ public:
     void message(uint64_t address, uint32_t data) override;
     void lines_changed() override;
     void fpu_error();
+    void mouse_irq(bool on); // of the firmware's mouse driver
     bool tick(uint64_t now, uint64_t& due) { // the timer; true if the 8259A have an interrupt
         const uint64_t next = __atomic_load_n(&_next_tick_ns, __ATOMIC_ACQUIRE);
         if (now < next && !__atomic_load_n(&_tick_pending, __ATOMIC_ACQUIRE)) {
@@ -150,6 +153,7 @@ private:
     Waker _waker; // of the thread of the console
     Vga::View _view = Vga::View::kRam; // at Vga::kWindow
     uint32_t _bank = 0;
+    bool _mouse_irq = false;
     bool _apic = false, _pic_pending = false, _tick_pending = true, _full = false; // _full: input waits for room in the UART
     uint8_t _port92 = 2; // A20 is open
     uint16_t _power_enable = 0;

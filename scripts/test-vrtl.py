@@ -111,7 +111,7 @@ def test_dos(console, _peer):
         raise RuntimeError("The DOS test failed")
     if console.status() != 42:
         raise RuntimeError("Wrong exit code of the DOS test")
-    for name in ("VIDTEST", "EMSTEST", "XMSTEST", "NAMETEST"):
+    for name in ("VIDTEST", "EMSTEST", "XMSTEST", "NAMETEST", "MOUSETST"):
         console.run(f"vrtl {name}.COM")
         if step := console.status():
             raise RuntimeError(f"Step {step} of {name} failed")
@@ -413,6 +413,7 @@ def test(options, directory):
     (root / "dos/DISK.IMG").write_bytes(b"".join(struct.pack("<I", n).ljust(512, b"\0") for n in range(4096)))
     for name in ("vidtest", "emstest", "xmstest", "termtest", "nametest", "disktest"):
         subprocess.run(["nasm", "-f", "bin", "-o", root / f"dos/{name.upper()}.COM", f"tests/vrtl/{name}.asm"], check=True)
+    subprocess.run(["nasm", "-f", "bin", "-o", root / "dos/MOUSETST.COM", "tests/vrtl/mousetest.asm"], check=True)
     kernel = build / ("krnl.bzImage" if arch == "x86_64" else "krnl.elf")
     tests = [test_interface, test_dos]
     if protected:

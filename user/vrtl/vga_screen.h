@@ -22,10 +22,13 @@ public:
 
 private:
     void keys(Machine& machine);
+    bool show(Machine& machine, bool changed);
 
     Window _window;
     bool _text;
-    Picture _picture{};
+    Picture _picture{}, _with_pointer{};
+    int32_t _pointer[2] = {-1, -1}; // where it is drawn
+    uint32_t _buttons = 0;
 };
 
 } // namespace vrtl

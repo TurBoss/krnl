@@ -170,6 +170,7 @@ bool Vga::render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force) const 
     _last_gen = gen, _last_reg_hash = reg_h, _last_hash = h;
     if (same) return false;
     render(vm, now, p);
+    _last_width = p.width, _last_height = p.height;
     return true;
 }
 

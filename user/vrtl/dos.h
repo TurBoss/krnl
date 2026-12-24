@@ -7,6 +7,7 @@
 #include "hw/x86_regs.h"
 #include "dpmi.h"
 #include "ems.h"
+#include "mouse.h"
 #include "xms.h"
 #include "machine.h"
 
@@ -30,6 +31,7 @@ public:
     void video_service(Machine& machine, abi::VmRegs& regs, uint8_t function) final;
     void type(Machine& machine, uint8_t c) override;
     bool room(Machine& machine) const override;
+    Mouse* mouse() override { return &_mouse; }
 
 protected:
     virtual void dos(uint32_t /*vector*/) {}
@@ -110,6 +112,7 @@ private:
     uint64_t _wait_until = 0;
     std::vector<uint8_t> _escape;
     std::vector<Disk> _disks;
+    Mouse _mouse{_vm};
     uint8_t _disk_status = 0;
 };
 

@@ -73,6 +73,8 @@ public:
         uint32_t cursor_row = 0, cursor_column = 0;
     };
     void text(Vm& vm, Text& t) const;
+    void text_size(uint32_t& columns, uint32_t& rows) const;
+    void picture_size(uint32_t& width, uint32_t& height) const { width = _last_width, height = _last_height; } // of the last one
 
     // All registers, one after the other: f(void* data, size_t bytes)
     template <class F> void each_state(F f) {
@@ -117,7 +119,7 @@ private:
     std::vector<uint32_t> _cells; // the byte of each plane at one address, plane 0 lowest; fonts are in plane 2
     uint32_t _latch = 0, _bank = 0, _start_high = 0, _dirty_gen = 1;
     mutable uint64_t _last_hash = 0, _last_reg_hash = 0;
-    mutable uint32_t _last_gen = 0;
+    mutable uint32_t _last_gen = 0, _last_width = 0, _last_height = 0;
     mutable std::vector<uint32_t> _line_buf;
     Vbe _vbe{};
 };

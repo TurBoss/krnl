@@ -58,7 +58,7 @@ void Machine::update_lines() {
     if (!_pics.in_service(kIrqKbd)) _ps2.next_key();
     set_irq(kIrqKbd, _ps2.irq());
     set_irq(kIrqUart, _uart.irq());
-    set_irq(kIrqAux, _ps2.aux_irq());
+    set_irq(kIrqAux, _ps2.aux_irq() || _mouse_irq);
     if (_sound) set_irq(_sound->irq_line(), _sound->irq());
     uint32_t pci = 0;
     for (size_t i = 0; i < _pci.size(); ++i) pci |= static_cast<uint32_t>(_pci[i].irq()) << _pci[i].irq_line();
@@ -80,6 +80,12 @@ uint64_t Machine::update_deadlines() {
 
 void Machine::lines_changed() {
     Guard guard(_mutex);
+    update_lines();
+}
+
+void Machine::mouse_irq(bool on) {
+    Guard guard(_mutex);
+    _mouse_irq = on;
     update_lines();
 }
 
