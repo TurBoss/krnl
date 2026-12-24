@@ -121,9 +121,11 @@ void open_card(CardKind k) {
     g_rig.open = [k] { open_card(k); };
     if (r200) {
         g_rig.units = 6, g_rig.bias_below = g_rig.bias_above = 256, g_rig.cube_levels = true, g_rig.fragment = fragment_r200;
+        g_rig.dot3_alpha_scale = true;
         g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm, PipeFmt::kB5G5R5A1Unorm, PipeFmt::kB4G4R4A4Unorm}, g_rig.scene = scene_r200;
     } else {
         g_rig.units = 3, g_rig.bias_below = 127.5f, g_rig.bias_above = 31.875f, g_rig.cube_levels = false, g_rig.fragment = fragment;
+        g_rig.dot3_alpha_scale = false; // SCALE_4X makes GL's 4 dot: the scale needs the next stage free (test_dot_scale)
         g_rig.color_fmts = {PipeFmt::kB8G8R8A8Unorm, PipeFmt::kB5G6R5Unorm}, g_rig.scene = nullptr;
     }
     g_rig.finish = [] {
@@ -231,7 +233,46 @@ void test_notes() {
     run("two-sided stencil", false, [](P::State& s, P::Fixed&) { s.ds.stencil = true, s.ds.back.ref = 3; });
     run("cube map levels", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.mip = abi::PipeMipFilter::kNearest; });
     run("filter across cube map edges", true, [](P::State& s, P::Fixed&) { s.tex[1][0].samp.cube_faces = false; });
-    run("scale of a dot product", true, [](P::State&, P::Fixed& f) { f.unit[0].env.op_rgb = static_cast<uint32_t>(PipeEnvOp::kDot3Rgb), f.unit[0].env.shift_rgb = 1; });
+}
+
+// R100: the scale of a dot product in the next stage when it has no texture, else a note; against the GL formulas
+void test_dot_scale() {
+    open_card(kRv100Cp);
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    uint32_t cases = 0;
+    for (uint32_t u = 0; u < 3; ++u)
+        for (const PipeEnvOp op : {PipeEnvOp::kDot3Rgb, PipeEnvOp::kDot3Rgba})
+            for (uint32_t i = 0; i < 9 * 2; ++i) {
+                const uint32_t shift_rgb = i % 3, shift_a = i / 3 % 3, units = 1u << u | (i >= 9 && u < 2 ? 2u << u : 0u) | (u ? 1u : 0u);
+                for (uint32_t k = 0; k < 3; ++k) plain_env(f->unit[k].env);
+                abi::PipeTexEnv& e = f->unit[u].env;
+                e.op_rgb = static_cast<uint32_t>(op), e.shift_rgb = shift_rgb, e.shift_a = shift_a;
+                e.src_rgb[0] = static_cast<uint32_t>(PipeEnvSrc::kTexture), e.src_rgb[1] = static_cast<uint32_t>(rnd(2) ? PipeEnvSrc::kPrimary : PipeEnvSrc::kPrevious);
+                const bool scaled = shift_rgb || (op == PipeEnvOp::kDot3Rgba && shift_a), free = u < 2 && !(units >> (u + 1) & 1u);
+                g_where = "dot scale";
+                for (uint32_t round = 0; round < 20; ++round) {
+                    emu::Color src[8 + soft::kUnits] = {{}, {}, random_color()}, want = src[2], got;
+                    for (uint32_t k = 0; k < 3; ++k) src[8 + k] = random_color();
+                    g_notes.clear();
+                    const bool ok = g_rig.fragment(*st, units, src[2], src + 8, got);
+                    check(ok && g_notes.count("scale of a dot product") == (scaled && !free), "unit %u op %u shift %u %u units %x: note", u,
+                          e.op_rgb, shift_rgb, shift_a, units);
+                    if (scaled && !free) break;
+                    for (uint32_t s = 0; s < 3; ++s) {
+                        if (!(units >> s & 1)) continue;
+                        src[0] = src[8 + s], src[1] = emu::unpack(argb(f->unit[s].env.constant)), src[3] = want;
+                        emu::Color o;
+                        for (int k = 0; k < 4; ++k) o.c[k] = env_gl(f->unit[s].env, k, src);
+                        want = o;
+                    }
+                    double err = 0;
+                    for (int k = 0; k < 4; ++k) err = std::max(err, std::fabs(got.c[k] - want.c[k]));
+                    if (!check(err <= g_rig.env_error, "unit %u op %u shift %u %u units %x: error %g", u, e.op_rgb, shift_rgb, shift_a, units, err)) break;
+                }
+                ++cases;
+            }
+    printf("R100 dot products with a scale: %u cases\n", cases);
 }
 
 void test_notes_r200() {
@@ -254,6 +295,7 @@ int main(int argc, char** argv) {
     g_mem = reinterpret_cast<uint8_t*>(g_vram.data()), g_mem_size = g_vram.size() * sizeof(g_vram[0]);
     open_card(kRv100Cp), test_env(20);
     test_notes();
+    test_dot_scale();
     for (int i = 0; i < kCards; ++i) {
         const auto k = static_cast<CardKind>(i);
         if (r200_card(k)) test_probe(k);

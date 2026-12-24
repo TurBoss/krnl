@@ -239,19 +239,27 @@ struct Env {
 
 // The combiners up to the last used unit; those without a texture pass the colour on
 inline void combiner_regs(const FbDev* dev, const pipe::State& st, uint32_t units, Regs& r) {
-    const uint32_t n = units ? log2_floor(units) + 1u : 1u;
+    uint32_t n = units ? log2_floor(units) + 1u : 1u;
+    uint32_t scale_rgb = 0, scale_a = 0; // of a dot product, applied by the next stage
     for (uint32_t u = 0; u < n; ++u) {
         r[kPpCntl] |= kPpBlend0 << u;
         if (!(units >> u & 1u)) {
-            r.unit(u, kTxColorBlend) = kTxClamp | (u ? kTxColorPrevious : kTxColorPrimary);
-            r.unit(u, kTxAlphaBlend) = kTxClamp | (u ? kTxAlphaPrevious : kTxAlphaPrimary);
+            r.unit(u, kTxColorBlend) = kTxClamp | (u ? kTxColorPrevious : kTxColorPrimary) | scale_rgb << 21;
+            r.unit(u, kTxAlphaBlend) = kTxClamp | (u ? kTxAlphaPrevious : kTxAlphaPrimary) | scale_a << 21;
+            scale_rgb = scale_a = 0;
             continue;
         }
         const abi::PipeTexEnv& e = st.ff->unit[u].env;
         const Env env{e, u};
         const auto op = static_cast<PipeEnvOp>(e.op_rgb);
         const bool dot = op == PipeEnvOp::kDot3Rgb || op == PipeEnvOp::kDot3Rgba;
-        if (dot && e.shift_rgb) note(dev, "scale of a dot product");
+        if (dot && (e.shift_rgb || (op == PipeEnvOp::kDot3Rgba && e.shift_a))) {
+            // SCALE_4X makes GL's 4 dot: a following stage without a texture scales the clamped result, sat(2^s sat(x)) = sat(2^s x)
+            if (u + 1u < kUnits && !(units >> (u + 1u) & 1u))
+                scale_rgb = e.shift_rgb, scale_a = op == PipeEnvOp::kDot3Rgba ? e.shift_a : 0u, n = n > u + 2u ? n : u + 2u;
+            else
+                note(dev, "scale of a dot product");
+        }
         r[kPpCntl] |= kPpTex0 << u;
         r.unit(u, kTxFactor) = pack_constant(e.constant);
         r.unit(u, kTxColorBlend) = kTxClamp | env.combine(false);

@@ -230,7 +230,7 @@ inline void combiner_regs(const FbDev* dev, const pipe::State& st, uint32_t unit
         r.unit(u, kTxFactor) = pack_constant(e.constant);
         r.unit(slot, kTxCBlend) = env.combine(false), r.unit(slot, kTxABlend) = env.combine(true);
         r.unit(slot, kTxCBlend2) = u | e.shift_rgb << 8 | kClamp01 | out_reg(out[u]);
-        r.unit(slot, kTxABlend2) = u | (dot_a ? e.shift_rgb : e.shift_a) << 8 | kClamp01 | out_reg(out[u]) | (dot_a ? kDotAlpha : 0u);
+        r.unit(slot, kTxABlend2) = u | e.shift_a << 8 | kClamp01 | out_reg(out[u]) | (dot_a ? kDotAlpha : 0u);
         prev = kArgR0 + 2u * out[u], ++slot;
     }
     if (slot) return;
