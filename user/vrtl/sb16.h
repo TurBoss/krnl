@@ -46,7 +46,7 @@ private:
     void answer(uint8_t v) { (void)_answers.append(&v, 1); }
     void end_block();
     void make(int16_t* to, uint32_t frames);
-    bool frame(int32_t* sides); // the next one by DMA
+    void frame(int32_t* sides); // the next one by DMA
     uint32_t channel(bool wide) const;
     void mixer_write(uint8_t v);
     void mixer_defaults();
@@ -67,7 +67,8 @@ private:
     bool _by_constant = false; // set by a time constant, for all channels together
     uint32_t _block = 1;
     Transfer _transfer;
-    int32_t _direct = 0; // the level that kSbDirectOut has set
+    bool _right = false; // the next sample is of that side, also when a block has ended between the two
+    int32_t _level[2] = {}; // of both sides: the converter holds it between blocks
     uint8_t _interrupts = 0;
     uint32_t _irq_line = 5;
 

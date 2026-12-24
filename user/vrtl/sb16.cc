@@ -72,6 +72,7 @@ void Sb16::mixer_write(uint8_t v) {
     if (reg == kSbMixerReset) return mixer_defaults();
     if (reg == kSbMixerIrqStatus) return;
     _mixer[reg] = v;
+    if (reg == kSbMixerOutput) _right = false;
     // The registers of the Sound Blaster Pro and the new ones set the same levels.
     constexpr uint8_t kPairs[][2] = {{kSbMixerMaster, kSbMixerMasterLeft}, {kSbMixerVoice, kSbMixerVoiceLeft}, {kSbMixerFm, kSbMixerFmLeft}};
     for (const auto& [both, left] : kPairs) {
@@ -106,7 +107,7 @@ uint32_t Sb16::channel(bool wide) const {
 
 void Sb16::reset() {
     _answers.consume(_answers.size());
-    _missing = 0, _transfer = {}, _interrupts = 0, _direct = 0, _speaker = false;
+    _missing = 0, _transfer = {}, _interrupts = 0, _speaker = _right = false;
 }
 
 uint32_t Sb16::arguments(uint8_t c) const {
@@ -162,7 +163,7 @@ void Sb16::carry_out(uint64_t now) {
     }
     switch (_command) {
     case kSbDirectOut:
-        _direct = (_args[0] - 128) * 256;
+        _level[0] = _level[1] = (_args[0] - 128) * 256;
         if (!_active) activate(_rate ? _rate : 22050u);
         _last_sound = now;
         break;
@@ -247,35 +248,42 @@ void Sb16::end_block() {
     else _transfer.on = false;
 }
 
-bool Sb16::frame(int32_t* sides) {
+void Sb16::frame(int32_t* sides) {
     Transfer& t = _transfer;
     const uint32_t dma = channel(t.wide);
-    for (uint32_t i = 0; i < t.samples(); ++i) {
-        if (!t.on) break;
+    for (uint32_t i = t.stereo && _right; i < t.samples(); ++i) {
+        _right = i == 1;
+        if (!t.on) return;
         uint16_t raw = 0;
         if (t.packed) {
             uint8_t bytes[2] = {};
             // 16 bits by an 8-bit channel take two transfers.
             const uint32_t need = t.wide && dma < kDmaPerController ? 2 : 1;
             const uint8_t silence = t.wide || t.is_signed ? 0 : 0x80;
-            if ((t.record ? _dma.fill(dma, silence, need) : _dma.read(dma, bytes, need)) != need) return i != 0;
+            if ((t.record ? _dma.fill(dma, silence, need) : _dma.read(dma, bytes, need)) != need) return;
             raw = static_cast<uint16_t>(bytes[0] | bytes[1] << 8);
         }
         if (--t.left == 0) end_block();
-        if (t.record || t.packed != 1) continue;
+        if (t.record || t.packed != 1) {
+            sides[0] = sides[1] = 0;
+            continue;
+        }
         const int32_t v = t.wide ? static_cast<int16_t>(t.is_signed ? raw : raw ^ 0x8000u) : static_cast<int16_t>((t.is_signed ? raw : raw ^ 0x80u) << 8);
         sides[i] = v;
         if (!t.stereo) sides[1] = v;
     }
-    return true;
+    _right = false;
 }
 
 void Sb16::make(int16_t* to, uint32_t frames) {
     for (uint32_t i = 0; i < frames; ++i) {
-        int32_t sides[2] = {_direct, _direct};
         // A byte of ADPCM has several samples.
-        if (_transfer.on && !_transfer.paused && (_transfer.packed < 2u || i % _transfer.packed == 0)) (void)frame(sides);
-        for (uint32_t side = 0; side < 2; ++side) *to++ = static_cast<int16_t>(static_cast<int64_t>(sides[side]) * _gain[side] >> 16);
+        const bool plays = _transfer.on && !_transfer.paused;
+        if (plays && (_transfer.packed < 2u || i % _transfer.packed == 0)) frame(_level);
+        for (uint32_t side = 0; side < 2; ++side) {
+            if (!plays) _level[side] -= _level[side] / 1024; // to silence, without a click
+            *to++ = static_cast<int16_t>(static_cast<int64_t>(_level[side]) * _gain[side] >> 16);
+        }
     }
 }
 
@@ -295,7 +303,7 @@ void Sb16::run(uint64_t now) {
     }
     _time = now;
     if (_transfer.on && !_transfer.paused) _last_sound = now;
-    if (now - _last_sound > kPause) _active = false, _direct = 0;
+    if (now - _last_sound > kPause) _active = false, _level[0] = _level[1] = 0;
 }
 
 uint64_t Sb16::due() const {
