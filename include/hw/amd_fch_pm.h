@@ -55,4 +55,11 @@ inline bool smbus_pm_access(const SmbusPm& p, uint8_t reg, uint8_t* write_mask) 
     return reg == base || reg == base + 1 || aux || reg == p.sel_reg || (p.ati && reg == kPmSelSel);
 }
 
+// KERNCZ IMC firmware runs: bit 7 of config 0x40 in the LPC bridge 00:14.3 (coreboot AMD IMC notes)
+inline bool imc_active(const SmbusPm& p, uint16_t device, uint32_t lpc_cfg40) { return p.sb800 && device == 0x790b && (lpc_cfg40 & 0x80u) != 0; }
+
+// The driver notifies a running IMC around block transfers through its mailbox; without the mailbox it does none
+enum class ImcUse : uint8_t { kNone, kNotify, kNoBlock };
+inline ImcUse imc_use(bool active, bool mailbox) { return !active ? ImcUse::kNone : mailbox ? ImcUse::kNotify : ImcUse::kNoBlock; }
+
 } // namespace hw::fch

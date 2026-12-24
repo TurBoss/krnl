@@ -858,8 +858,8 @@ void pci_side_spans(const PciDevice& d, kern::Vec<PciDevice::IoSpan>& out) {
         if (!g_hal->io_read8 || !g_hal->io_write8) return;
         add(sb800_smbus_base(p, false), 0x20u);
         if (p.ati) add(sb800_smbus_base(p, true), 0x20u);
-        // KERNCZ with an active IMC (bit 7 of 0x40 in 00:14.3): its mailbox, to keep the IMC off the bus during block transfers
-        if (d.device == 0x790bu && (g_hal->pci_read32(d.bus, 0x14u, 3u, 0x40u) & 0x80u) != 0u) add(hw::fch::kImcIndex, 2u);
+        // KERNCZ with an active IMC: its mailbox, to keep the IMC off the bus during block transfers
+        if (hw::fch::imc_active(p, d.device, g_hal->pci_read32(d.bus, 0x14u, 3u, 0x40u))) add(hw::fch::kImcIndex, 2u);
         return;
     }
     if (has_io_bar(d)) return; // Intel ICH and later: the host is BAR 4
@@ -911,15 +911,24 @@ bool pci_io_side_reg(const PciDevice& d, uint16_t reg) {
 
 // kDevMapSmbusPm: masked write of a PM register of an SB800/FCH SMBus host, mask 0 reads; returns the previous value.
 // Its driver may read the base and enable registers and set the port select bits, kCapSuper any register.
-int32_t pci_smbus_pm(const PciDevice& d, const Task& t, uint8_t reg, uint8_t value, uint8_t mask) {
-    if (!g_hal->io_read8 || !g_hal->io_write8) return abi::kErrNotImpl;
+int32_t pci_smbus_pm(const PciDevice& d, const Task& t, uint32_t reg, uint8_t value, uint8_t mask) {
     const bool super = (t.caps & abi::kCapSuper) != 0u;
     if (!super && d.owner_pid != t.pid) return abi::kErrPerm;
+    if (reg == abi::kSmbusPmQuery) {
+        if (!smbus_class(d)) return abi::kErrInval;
+        const hw::fch::SmbusPm p = hw::fch::smbus_pm(d.vendor, d.device, d.rev, 0);
+        if (!g_hal->pci_read32 || !hw::fch::imc_active(p, d.device, g_hal->pci_read32(d.bus, 0x14u, 3u, 0x40u))) return 0;
+        bool mailbox = full_port_io(&t);
+        for (const PciDevice::IoSpan& s : d.io_side) mailbox |= s.port == hw::fch::kImcIndex;
+        return static_cast<int32_t>(abi::kSmbusPmImcActive | (mailbox ? abi::kSmbusPmImcMailbox : 0u));
+    }
+    if (reg > 0xffu) return abi::kErrInval;
+    if (!g_hal->io_read8 || !g_hal->io_write8) return abi::kErrNotImpl;
     const hw::fch::SmbusPm p = fch_smbus_pm(d);
     if (!p.sb800 || !smbus_class(d)) return abi::kErrInval;
     uint8_t allowed = 0;
-    if (!super && (!hw::fch::smbus_pm_access(p, reg, &allowed) || (mask & ~allowed) != 0u)) return abi::kErrPerm;
-    const uint8_t cur = fch_pm_read(reg);
+    if (!super && (!hw::fch::smbus_pm_access(p, static_cast<uint8_t>(reg), &allowed) || (mask & ~allowed) != 0u)) return abi::kErrPerm;
+    const uint8_t cur = fch_pm_read(static_cast<uint8_t>(reg));
     const uint8_t val = static_cast<uint8_t>((cur & ~mask) | (value & mask));
     if (val != cur) g_hal->io_write8(hw::fch::kPmData, val);
     return cur;

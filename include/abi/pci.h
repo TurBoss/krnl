@@ -94,7 +94,11 @@ inline constexpr uint32_t kDevMapPciDmaOn    = 17;
 inline constexpr uint32_t kDevMapPciUsbScan = 21;
 // aux[0]=bdf of an SB800/FCH SMBus host, aux[1]=PM register, aux[2]=value | mask << 8: masked write, mask 0 reads; returns
 // the previous value. Its driver may read the SMBus base and enable registers and write the port select bits.
+// aux[1]=kSmbusPmQuery, for any SMBus host: returns kSmbusPmImc* flags.
 inline constexpr uint32_t kDevMapSmbusPm = 26;
+inline constexpr uint32_t kSmbusPmQuery = 0x100;
+inline constexpr uint32_t kSmbusPmImcMailbox = 1u << 0; // the caller may use the IMC mailbox 0x3E/0x3F
+inline constexpr uint32_t kSmbusPmImcActive  = 1u << 1; // a KERNCZ IMC runs and uses the SMBus
 
 // Where the INTx pin of a device ends. Bridges without routes for their bus pass the pins of their devices on.
 struct PciIrqRoute {
