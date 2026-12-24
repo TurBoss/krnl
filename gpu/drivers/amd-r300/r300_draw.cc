@@ -27,7 +27,7 @@ struct Variant {
 
 // A PVS program of a vertex shader: with a copy of the position for gl_FragCoord, depth clamp, linear outputs
 struct CardVs {
-    bool wpos = false, depth_clamp = false;
+    bool wpos = false, depth_clamp = false, psize = false; // psize: the point size copied to tcl::kPsizeTex
     gpu::Vec<uint32_t> linear;
     tcl::Vs* vs = nullptr;
 };
@@ -50,19 +50,19 @@ bool linear_outputs(const pipe::State& st, gpu::Vec<uint32_t>& o) {
 }
 
 // The shader's PVS program for the draw, made on first use
-tcl::Vs* card_vs(R300Dev* d, const pipe::State& st, Shader* vs, bool wpos, bool clamp) {
+tcl::Vs* card_vs(R300Dev* d, const pipe::State& st, Shader* vs, bool wpos, bool clamp, bool psize) {
     gpu::Vec<uint32_t>& lin = d->pipe->linear;
     if (!linear_outputs(st, lin)) return nullptr;
     for (CardVs* c : vs->card) {
-        bool same = c->wpos == wpos && c->depth_clamp == clamp && c->linear.size() == lin.size();
+        bool same = c->wpos == wpos && c->depth_clamp == clamp && c->psize == psize && c->linear.size() == lin.size();
         for (uint32_t i = 0; same && i < lin.size(); ++i) same = c->linear[i] == lin[i];
         if (same) return c->vs;
     }
     CardVs* c = usr::make<CardVs>();
     if (!c) return nullptr;
-    c->wpos = wpos, c->depth_clamp = clamp;
+    c->wpos = wpos, c->depth_clamp = clamp, c->psize = psize;
     if (!c->linear.copy_from(lin) || !vs->card.push(c)) return usr::destroy(c), nullptr;
-    return c->vs = tcl::create(*st.vs_ir, d->is_r500, wpos, clamp, lin);
+    return c->vs = tcl::create(*st.vs_ir, d->is_r500, wpos, clamp, psize, lin);
 }
 
 Shader* obj(pipe::Shader* s) { return reinterpret_cast<Shader*>(s); }
@@ -82,7 +82,8 @@ bool polygons(PipePrim p) { return p != PipePrim::kPoints && p != PipePrim::kLin
 
 // Stipples in the fragment program: polygon stipple of filled polygons on both paths, line stipple of independent lines on
 // chips with vertex engines (the GA's stipple coordinate); the pattern on the first unit the shader leaves free
-fs::Key key_of(const R300Dev* d, const pipe::State& st, PipePrim prim) {
+// cpu: the draw takes the CPU's vertex stage, whose points are real squares
+fs::Key key_of(const R300Dev* d, const pipe::State& st, PipePrim prim, bool cpu) {
     fs::Key k;
     k.r500 = d->is_r500;
     k.targets = static_cast<uint8_t>(st.ncolor ? st.ncolor : 1u);
@@ -99,6 +100,15 @@ fs::Key key_of(const R300Dev* d, const pipe::State& st, PipePrim prim) {
     k.depth_clamp = f & abi::kPipeRsDepthClamp;
     // offset the SU cannot do: clamped, or into the program's depth with depth clamp; filled faces only
     k.offset = d->is_r500 && polygons(prim) && fill && (f & abi::kPipeRsOffsetFill) && (st.rs.offset_clamp != 0.0f || k.depth_clamp);
+    // the position copy holds the vertices' x, y across the width of points and lines
+    bool coord = false;
+    for (const S::Io& in : st.fs_ir->inputs) coord |= in.sem == S::Sem::kFragCoord;
+    k.fbuf_xy = coord && d->is_r500 && d->pipe->fbuf_xy && !(polygons(prim) && fill);
+    if (coord && !d->is_r500 && d->chip->vert_fpus && !cpu && prim == PipePrim::kPoints) {
+        bool psize = false;
+        for (const S::Io& o : st.vs_ir->outputs) psize |= o.sem == S::Sem::kPointSize;
+        k.pt_xy = psize && (f & abi::kPipeRsProgPointSize) ? 2 : 1;
+    }
     return k;
 }
 
@@ -173,7 +183,7 @@ uint32_t out_word(const S::Module& vs, const fallback::Output& o, S::Sem sem, ui
 }
 
 // The draw state's checks of what the card takes, the fragment program among them
-bool check(R300Dev* d, const pipe::State& st, PipePrim prim, const char*& why, Variant*& v) {
+bool check(R300Dev* d, const pipe::State& st, PipePrim prim, const char*& why, Variant*& v, bool cpu) {
     if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir) return why = "draw: shaders", false;
     if (st.gs || st.tcs || st.tes) return why = "draw: geometry or tessellation", false;
     if (st.so.nbuf || (st.rs.flags & abi::kPipeRsDiscard)) return why = "draw: stream output", false;
@@ -182,7 +192,7 @@ bool check(R300Dev* d, const pipe::State& st, PipePrim prim, const char*& why, V
         if (!st.color[i].valid() || !cb_format(st.color[i].fmt)) return why = "draw: colour target", false;
     if (st.zs.valid() && !depth_fmt(st.zs.fmt)) return why = "draw: depth format", false;
     if (st.views > 1 || target_samples(st) > 1) return why = "draw: viewports or samples", false;
-    v = variant(*obj(st.fs), *st.fs_ir, key_of(d, st, prim));
+    v = variant(*obj(st.fs), *st.fs_ir, key_of(d, st, prim, cpu));
     if (!v) return why = "draw: out of memory", false;
     if (!v->ok) return why = v->why ? v->why : "draw: fragment program", false;
     if (v->fs.inputs.size() > kRsSlots) return why = "draw: fragment inputs", false;
@@ -214,6 +224,14 @@ void fill_consts(const pipe::State& st, const pipe::Rect& fb, fs::Program& p, co
         }
         case fs::ConstKind::kWposScale: k[0] = pl.sx, k[1] = cr.scale * pl.sy, k[2] = pl.sz; break;
         case fs::ConstKind::kWposOffset: k[0] = pl.tx, k[1] = cr.scale * pl.ty + cr.offset, k[2] = pl.tz; break;
+        case fs::ConstKind::kFbufXy: k[0] = 1.0f, k[1] = cr.scale, k[2] = 0.5f, k[3] = cr.scale * 0.5f + cr.offset; break;
+        case fs::ConstKind::kPointXy: { // as r300_tcl.cc's GA_POINT_SIZE, T down with GA_POINT_T0 1 at the lower left
+            const uint32_t hp = static_cast<uint32_t>(fm::clamp(st.rs.point_size, 1.0f, kMaxPointSize) * (kSubpixels / 2u) + 0.5f);
+            const bool lower = st.rs.flags & abi::kPipeRsPointSpriteLowerLeft;
+            k[0] = static_cast<float>(2u * hp) / static_cast<float>(kSubpixels), k[1] = lower ? -cr.scale : cr.scale;
+            k[2] = static_cast<float>(kSubpixels / 2u), k[3] = kMaxPointSize * static_cast<float>(kSubpixels / 2u);
+            break;
+        }
         case fs::ConstKind::kOffset: {
             const float c = st.rs.offset_clamp, inf = 3.0e38f, r = st.zs.fmt == PipeFmt::kZ16Unorm ? 2.0f / 65536.0f : 2.0f / 16777216.0f;
             k[0] = pl.cpu ? 0.0f : st.rs.offset_factor, k[1] = pl.cpu ? 0.0f : st.rs.offset_units * r;
@@ -249,7 +267,7 @@ void vertex_regs(const R300Dev* d, const fs::Program& p, Plan& pl) {
         const uint32_t temp = p.inputs[i].temp;
         if (d->is_r500) {
             r[kRsIp0 + i] = 4u * i | (4u * i + 1u) << 6 | (4u * i + 2u) << 12 | (4u * i + 3u) << 18;
-            r[kRsInst0 + i] = i | 1u << 4 | temp << 5;
+            r[kRsInst0 + i] = p.inputs[i].io == fs::kFbufXy ? i << 12 | kRsColFbuf | temp << 18 : i | 1u << 4 | temp << 5;
         } else {
             r[kRsIp0 + i] = 4u * i | 0u << 13 | 1u << 16 | 2u << 19 | 3u << 22;
             r[kRsInst0 + i] = i | 1u << 3 | temp << 6;
@@ -260,9 +278,9 @@ void vertex_regs(const R300Dev* d, const fs::Program& p, Plan& pl) {
 }
 
 // The registers of the draw; false with why when the card cannot take it, failed when it took a part
-bool plan(R300Dev* d, const pipe::State& st, PipePrim prim, Plan& pl, const char*& why, bool& skip) {
+bool plan(R300Dev* d, const pipe::State& st, PipePrim prim, Plan& pl, const char*& why, bool& skip, bool cpu = false) {
     skip = false;
-    if (!check(d, st, prim, why, pl.v)) return false;
+    if (!check(d, st, prim, why, pl.v, cpu)) return false;
     fs::Program& p = pl.v->fs;
     const pipe::Surface& zs = st.zs;
     uint32_t w = max_dim(d), h = w;
@@ -326,7 +344,8 @@ void link(const pipe::State& st, const fallback::Output& o, Plan& pl) {
             pl.stipple_on = (static_cast<float>(__builtin_ctz(st.rs.line_pattern | 0x10000u) & 15) + 0.5f) / 16.0f;
             continue;
         }
-        if (in.io == fs::kClip0 || in.io == fs::kClip0 + 1) continue; // zeros: the CPU's vertex stage has clipped
+        // zeros: the CPU's vertex stage has clipped; the RS's pixel position; point inputs of the PVS only
+        if (in.io == fs::kClip0 || in.io == fs::kClip0 + 1 || in.io == fs::kFbufXy || in.io == fs::kPtSt || in.io == fs::kPtSize) continue;
         const S::Io& io = st.fs_ir->inputs[in.io];
         if (io.sem == S::Sem::kPointCoord) {
             s.src = kPointCoord;
@@ -422,7 +441,7 @@ bool line(R300Pipe& g, const pipe::State& st, const Plan& pl, const uint32_t* a,
 bool point(R300Pipe& g, const pipe::State& st, const Plan& pl, const uint32_t* v) {
     const Win c = window(pl, v);
     const bool lower = st.rs.flags & abi::kPipeRsPointSpriteLowerLeft;
-    const float size = fm::clamp(pl.psize != ~0u ? fw(v[pl.psize]) : st.rs.point_size, 1.0f, 64.0f);
+    const float size = fm::clamp(pl.psize != ~0u ? fw(v[pl.psize]) : st.rs.point_size, 1.0f, kMaxPointSize);
     const float x0 = c.x - size * 0.5f, y0 = c.y - size * 0.5f;
     const float ex[2] = {fm::ceil(x0 - 0.5f), fm::ceil(x0 + size - 0.5f)}, ey[2] = {fm::ceil(y0 - 0.5f), fm::ceil(y0 + size - 0.5f)};
     if (!(ex[1] > ex[0] && ey[1] > ey[0])) return true;
@@ -507,7 +526,7 @@ bool draw_supported(FbDev* self, const pipe::State& st, const pipe::Draw& dr) {
     auto* d = reinterpret_cast<R300Dev*>(self);
     const char* why = nullptr;
     Variant* v = nullptr;
-    if (dr.prim == PipePrim::kPatches || !check(d, st, dr.prim, why, v)) return pipe_decline(d->base, why ? why : "draw: primitive");
+    if (dr.prim == PipePrim::kPatches || !check(d, st, dr.prim, why, v, false)) return pipe_decline(d->base, why ? why : "draw: primitive");
     return true;
 }
 
@@ -524,8 +543,9 @@ bool draw(FbDev* self, pipe::State& st, const pipe::Draw& dr) {
     if (skip) return true;
     // the vertex stage on the card's PVS, else on the CPU
     const bool wpos = tcl::wants_wpos(pl.v->fs);
-    tcl::Vs* card = d->chip->vert_fpus ? card_vs(d, st, vs, wpos, pl.v->fs.depth_clamp) : nullptr;
+    tcl::Vs* card = d->chip->vert_fpus ? card_vs(d, st, vs, wpos, pl.v->fs.depth_clamp, pl.v->key.pt_xy == 2) : nullptr;
     if (tcl::usable(d, st, dr, card, pl.v->fs, why) && tcl::draw(d, st, dr, *card, pl.v->fs, pl.regs)) return true;
+    if (pl.v->key.pt_xy && (!plan(d, st, dr.prim, pl, why, skip, true) || skip)) return skip || pipe_decline(d->base, why);
     if (!vs->cpu && !(vs->cpu = ip::create(*st.vs_ir))) return pipe_decline(d->base, "draw: out of memory");
     fallback::Params fp;
     fp.mem = mem_cpu, fp.cbuf = cbuf_cpu;

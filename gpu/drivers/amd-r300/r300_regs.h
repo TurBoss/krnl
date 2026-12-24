@@ -34,6 +34,7 @@ constexpr uintptr_t kRegVapCntl = 0x2080, kRegVapVfCntl = 0x2084, kRegVapOutVtxF
 constexpr uintptr_t kRegVapVteCntl = 0x20b0, kRegVapVtxSize = 0x20b4, kRegVapCntlStatus = 0x2140;
 constexpr uintptr_t kRegVapProgStreamCntl0 = 0x2150, kRegVapVtxStateCntl = 0x2180, kRegVapPscSgnNormCntl = 0x21dc;
 constexpr uintptr_t kRegGaColorControlPs3 = 0x4258; // R5xx
+constexpr uint32_t kRsColFbuf = 2u << 16;            // R5xx RS_INST COL_CN: write fbuffer XY00 -> RGBA
 constexpr uintptr_t kRegVapProgStreamCntlExt0 = 0x21e0, kRegVapClipCntl = 0x221c, kRegVapGbVertClipAdj = 0x2220;
 constexpr uintptr_t kRegVapTexToColorCntl = 0x2218, kRegVapPvsStateFlush = 0x2284, kRegVapPvsVtxTimeout = 0x2288;
 constexpr uintptr_t kRegVapVport0 = 0x2098; // XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET
@@ -88,6 +89,7 @@ constexpr uint32_t kEdgeTopLeft = 5u;
 // non-AA sample positions at the pixel centre, 8/16; MSBD0_X takes 7 for a distance of 8 (r5xx 10.4.6)
 constexpr uint32_t kMsPosCentre0 = 0x78888888u, kMsPosCentre1 = 0x08888888u;
 constexpr uint32_t kSubpixels = 16;
+constexpr float kMaxPointSize = 64.0f; // pipe_caps of points and lines
 // Mesa adds 1440 to scissor and clip rectangle coordinates on the R300 and R400 (r300_emit.c:416-424); UNVERIFIED
 constexpr uint32_t kScOffsetR300 = 1440;
 

@@ -725,6 +725,7 @@ void vram_free(FbDev* self, uint64_t at, uint64_t bytes) {
 
 bool hw_set(FbDev* self, const char* key, size_t len, uint32_t value) {
     auto* d = reinterpret_cast<R300Dev*>(self);
+    if (len == 6 && !__builtin_memcmp(key, "fbufxy", 6)) return d->pipe->fbuf_xy = value != 0, true;
     if (len != 6 || __builtin_memcmp(key, "hyperz", 6)) return false;
     zmask_resolve(d);
     d->pipe->hiz_live = false, d->pipe->hyperz = value != 0;

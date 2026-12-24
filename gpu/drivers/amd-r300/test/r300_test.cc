@@ -283,7 +283,7 @@ struct ProgCase {
     uint32_t draw = 0;  // kDrawIndexed: 16-bit indices with restarts; kDrawConstColor: a_col without an array
     abi::PipePolyMode front = abi::PipePolyMode::kFill, back = abi::PipePolyMode::kFill;
     abi::PipeCull cull = abi::PipeCull::kNone;
-    float line_width = 1.0f;
+    float line_width = 1.0f; // and of points other than 1: their fixed size, without kPipeRsProgPointSize
     bool offset = false; // polygon offset; the depth is compared too
     uint32_t clip = 0;   // enabled clip distances
     bool depth = false;  // the depth is compared
@@ -352,6 +352,20 @@ const ProgCase kProgCases[] = {
     {"flat", kProgVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangleStrip, 0, false, abi::kPipeRsFlatShade},
     {"two-sided", kTwoVs, "void main() { gl_FragColor = gl_Color * 0.75 + gl_SecondaryColor * 0.25; }", PipePrim::kTriangles, 0, false, abi::kPipeRsTwoSide},
     {"two-sided primary", kTwoVs, "void main() { gl_FragColor = gl_Color; }", PipePrim::kTriangleStrip, 0, false, abi::kPipeRsTwoSide},
+    // gl_FragCoord.xy of points: R5xx the RS's pixel position, else the centre and the stuffed (S, T); odd, even and
+    // fractional sizes, where pixel centre and corner differ
+    {"fragcoord points 3", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 8.0), gl_FragCoord.z, 1.0); }",
+     PipePrim::kPoints, 0, false, 0, 0, abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 3.0f},
+    {"fragcoord points 4", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 8.0), gl_FragCoord.z, 1.0); }",
+     PipePrim::kPoints, 0, false, 0, 0, abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 4.0f},
+    {"fragcoord points 5", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 8.0), gl_PointCoord); }",
+     PipePrim::kPoints, 0, false, abi::kPipeRsFragCoordLowerLeft, 0, abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 5.0f},
+    {"fragcoord points 6.5", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 8.0), gl_PointCoord); }",
+     PipePrim::kPoints, 0, false, abi::kPipeRsPointSpriteLowerLeft, 0, abi::PipePolyMode::kFill, abi::PipePolyMode::kFill, abi::PipeCull::kNone, 6.5f},
+    {"fragcoord points ll", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 8.0), gl_FragCoord.z, 1.0); }",
+     PipePrim::kPoints, 0, false, abi::kPipeRsProgPointSize | abi::kPipeRsFragCoordLowerLeft},
+    {"fragcoord lines (fbufxy 0)", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 16.0), gl_FragCoord.z, 1.0); }",
+     PipePrim::kLines, 0},
     {"fragcoord lines", kProgVs, "void main() { gl_FragColor = vec4(fract(gl_FragCoord.xy / 16.0), gl_FragCoord.z, 1.0); }", PipePrim::kLines, 0},
     // strips, loops and polygon edges on the CPU vertex stage: GL counts the fragments of the segments before, the GA
     // their subpixels
@@ -443,9 +457,9 @@ void test_programs(CardKind kind, uint32_t rounds) {
         st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, kDepthAt);
         st->vp = {0, 0, 512, 256, 0, 1}; // larger than the target: normalized coordinates of grid positions are exact
         // no depth test: overlapping triangles in the order of the draw, without ties of their depths
-        st->rs.flags |= abi::kPipeRsProgPointSize | pc.rs;
+        st->rs.flags |= (pc.prim == PipePrim::kPoints && pc.line_width != 1.0f ? 0u : abi::kPipeRsProgPointSize) | pc.rs;
         st->rs.clip_mask = pc.clip;
-        st->rs.poly_front = pc.front, st->rs.poly_back = pc.back, st->rs.cull = pc.cull, st->rs.line_width = pc.line_width;
+        st->rs.poly_front = pc.front, st->rs.poly_back = pc.back, st->rs.cull = pc.cull, st->rs.line_width = st->rs.point_size = pc.line_width;
         st->rs.line_factor = static_cast<uint16_t>(1u + rnd(3)), st->rs.line_pattern = static_cast<uint16_t>(rnd(0x10000) | 1u);
         for (uint32_t& row : st->rs.poly_stipple) row = static_cast<uint32_t>(rnd(0x10000)) << 16 | static_cast<uint32_t>(rnd(0x10000));
         if (pc.offset || pc.depth) { // the last draw's depth at every pixel
@@ -530,7 +544,10 @@ void test_programs(CardKind kind, uint32_t rounds) {
         st->vs = hw[0], st->fs = hw[1], st->vs_ir = &pr->p.vs, st->fs_ir = &pr->p.fs;
         st->vb[0] = {{kVbAt, data.size() * 4}, kF * 4, 0};
         const uint64_t tcl_before = g_emu.tcl_vertices;
+        const bool no_fbuf = strstr(pc.name, "(fbufxy 0)"); // the debug switch
+        if (no_fbuf) check(dev()->hw_set(dev(), "fbufxy", 6, 0), "%s: set fbufxy", g_where.c_str());
         const bool ok = dev()->pipe_draw(dev(), *st, d);
+        if (no_fbuf) dev()->hw_set(dev(), "fbufxy", 6, 1);
         check(ok, "%s: draw", g_where.c_str());
         // the reference
         auto rs = std::make_unique<P::State>(*st);
@@ -553,7 +570,9 @@ void test_programs(CardKind kind, uint32_t rounds) {
         const bool fs_offset = pc.offset && ((pc.rs & abi::kPipeRsDepthClamp) || pc.offset_clamp != 0.0f);
         const bool strip_stipple = (pc.rs & abi::kPipeRsLineStipple) && (pc.prim == PipePrim::kLineStrip || pc.prim == PipePrim::kLineLoop);
         const bool flat_tex = strstr(pc.fs, "flat in") && !r5xx; // R3xx/R4xx shade colours flat only
-        const bool tcl = kind != kRs480 && !(strstr(pc.fs, "gl_FragCoord") && pc.prim == PipePrim::kLines) && !edges_stipple && !flat_tex &&
+        // gl_FragCoord.xy of lines: R5xx from the RS's pixel position, else the CPU (points: the stuffed coordinates)
+        const bool frag_xy = strstr(pc.fs, "gl_FragCoord") && pc.prim == PipePrim::kLines && (!r5xx || no_fbuf);
+        const bool tcl = kind != kRs480 && !frag_xy && !edges_stipple && !flat_tex &&
                          !(fs_offset && !r5xx) && !strip_stipple;
         check((g_emu.tcl_vertices > tcl_before) == tcl, "%s: vertex stage on the %s", g_where.c_str(), tcl ? "PVS" : "CPU");
         const std::vector<uint32_t> got = pixels(st->color[0], true), want = pixels(st->color[0], false);

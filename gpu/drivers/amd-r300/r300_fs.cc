@@ -121,7 +121,8 @@ struct Compiler {
         bool has_parent;
     };
     gpu::Vec<Pred> preds;
-    CRef wpos[4];
+    CRef wpos[4], fbuf[2], pt[2];
+    bool have_fbuf = false, have_pt = false;
     bool have_wpos = false;
 
     Compiler(const S::Module& mod, const Key& k, Program& o) : m(mod), key(k), out(o) {}
@@ -165,6 +166,8 @@ struct Compiler {
     // --- reading IR operands ---
     Loc input(uint32_t i, uint8_t comp) {
         const S::Io& io = m.inputs[i];
+        if (io.sem == S::Sem::kFragCoord && comp < 2 && key.fbuf_xy) return fbuf_input(comp);
+        if (io.sem == S::Sem::kFragCoord && comp < 2 && key.pt_xy) return pt_input(comp);
         if (io.sem == S::Sem::kFragCoord) return out.frag_xy |= comp < 2, wpos_input(comp);
         if (io.sem != S::Sem::kColor && io.sem != S::Sem::kTexCoord && io.sem != S::Sem::kGeneric && io.sem != S::Sem::kFog &&
             io.sem != S::Sem::kPointCoord && io.sem != S::Sem::kClipDist)
@@ -190,6 +193,58 @@ struct Compiler {
             return {l, kFloat};
         }
         return {vref(in_vreg[i], comp), kFloat};
+    }
+    // The RS's pixel position, integer and from the top left (UNVERIFIED, as D3D9 VPOS): centre, origin of gl_FragCoord
+    Loc fbuf_input(uint8_t comp) {
+        if (!have_fbuf) {
+            have_fbuf = true;
+            const uint32_t v = vreg();
+            Input in;
+            in.io = kFbufXy, in.mask = 3;
+            ok &= out.inputs.push(in) && input_vreg.push(v);
+            Vs xy, scale, off;
+            for (uint8_t k = 0; k < 2; ++k)
+                xy.c[k] = vref(v, k), scale.c[k] = special(ConstKind::kFbufXy, 0, k), off.c[k] = special(ConstKind::kFbufXy, 0, k + 2u);
+            const Vs r = res(us::kMad, 3, false, xy, scale, off);
+            fbuf[0] = r.c[0], fbuf[1] = r.c[1];
+        }
+        return {fbuf[comp], kFloat};
+    }
+    // gl_FragCoord.xy of a point: the centre plus (S - 0.5, T - 0.5) times the GA's size, at the pixel centre
+    Loc pt_input(uint8_t comp) {
+        if (!have_pt) {
+            have_pt = true;
+            auto one = [](CRef c, uint8_t mod = us::kNop) {
+                Vs v;
+                v.c[0] = c, v.mod = mod;
+                return v;
+            };
+            auto add_input = [&](uint8_t io, uint8_t mask) {
+                const uint32_t v = vreg();
+                Input in;
+                in.io = io, in.mask = mask;
+                ok &= out.inputs.push(in) && input_vreg.push(v);
+                return v;
+            };
+            auto floor = [&](CRef x) { return res1(us::kMad, one(res1(us::kFrc, one(x)), us::kNeg), one(inl(6)), one(x)); };
+            const uint32_t st = add_input(kPtSt, 3);
+            CRef size = special(ConstKind::kPointXy, 0, 0);
+            if (key.pt_xy == 2) { // the GA's half size: subpixels rounded to nearest, clamped to GA_POINT_MINMAX
+                const uint32_t ps = add_input(kPtSize, 1);
+                CRef h = floor(res1(us::kMad, one(vref(ps, 0)), one(fconst(8.0f)), one(inl(5))));
+                h = res1(us::kMax, one(h), one(special(ConstKind::kPointXy, 0, 2)));
+                h = res1(us::kMin, one(h), one(special(ConstKind::kPointXy, 0, 3)));
+                size = res1(us::kMad, one(h), one(fconst(0.125f)), one(inl(4)));
+            }
+            const CRef sy = res1(us::kMad, one(size), one(special(ConstKind::kPointXy, 0, 1)), one(inl(4)));
+            for (uint8_t k = 0; k < 2; ++k) {
+                const CRef sz = k ? sy : size, c = wpos_input(k).r;
+                const CRef base = res1(us::kMad, one(sz), one(fconst(-0.5f)), one(c)); // centre - size / 2
+                const CRef x = res1(us::kMad, one(vref(st, k)), one(sz), one(base));
+                pt[k] = res1(us::kMad, one(floor(x)), one(inl(6)), one(inl(5)));
+            }
+        }
+        return {pt[comp], kFloat};
     }
     // Window position of the interpolated clip position: (xyz / w) * scale + offset, 1 / w
     Loc wpos_input(uint8_t comp) {

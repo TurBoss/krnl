@@ -26,6 +26,7 @@ struct R300Pipe {
     gpu::Vec<uint32_t> words, upload, loaded; // R500 instruction words; packets of the program, those the card has
     // HyperZ: one zmask RAM and one HiZ RAM, each for one depth buffer
     bool hyperz = true; // `set hyperz 0`: depth buffers without fast clears, compression and HiZ
+    bool fbuf_xy = true; // `set fbufxy 0`: gl_FragCoord.xy of R500 points and lines on the CPU, not the RS (UNVERIFIED)
     pipe::Surface zmask_zs, hiz_zs;
     ZRam zmask, hiz;
     uint32_t zmask_clear = 0; // ZB_DEPTHCLEARVALUE of cleared tiles

@@ -24,20 +24,24 @@ namespace {
 // Depth clamp (GL 4.6 13.7.1): with z 0 the near and far planes clip only what w >= 0 of the side planes does; the
 // position goes to the fragment program, which writes its clamped depth
 // The position through a temporary: with depth clamp its z 0 and the position copied to kDepthTex; outputs of
-// noperspective inputs times its w, which perspective-correct interpolation and the program's 1 / w undo
-bool transformed(const S::Module& m, bool depth_clamp, const gpu::Vec<uint32_t>& linear, S::Module& o, const char*& why) {
+// noperspective inputs times its w, which perspective-correct interpolation and the program's 1 / w undo; the point
+// size copied to kPsizeTex with psize
+bool transformed(const S::Module& m, bool depth_clamp, bool psize, const gpu::Vec<uint32_t>& linear, S::Module& o, const char*& why) {
     o.stage = m.stage, o.temps = m.temps;
     if (!o.inputs.copy_from(m.inputs) || !o.outputs.copy_from(m.outputs) || !o.cbufs.copy_from(m.cbufs) || !o.samplers.copy_from(m.samplers) ||
         !o.arrays.copy_from(m.arrays) || !o.imm.copy_from(m.imm) || !o.sbufs.copy_from(m.sbufs) || !o.images.copy_from(m.images))
         return why = "out of memory", false;
-    uint32_t pos = ~0u;
-    for (uint32_t i = 0; i < m.outputs.size(); ++i)
+    uint32_t pos = ~0u, ps = ~0u;
+    for (uint32_t i = 0; i < m.outputs.size(); ++i) {
         if (m.outputs[i].sem == S::Sem::kPosition) pos = i;
+        if (m.outputs[i].sem == S::Sem::kPointSize && psize) ps = i;
+    }
     if (pos == ~0u) return why = "vertex transform without a position", false;
     gpu::Vec<uint32_t> tmp, mask; // per output: its temporary (~0u: written directly) and the components written
     if (!tmp.resize(m.outputs.size()) || !mask.resize(m.outputs.size())) return why = "out of memory", false;
     for (uint32_t i = 0; i < tmp.size(); ++i) tmp[i] = ~0u, mask[i] = 0;
     tmp[pos] = o.temp();
+    if (ps != ~0u) tmp[ps] = o.temp();
     for (uint32_t l : linear)
         if (l < tmp.size() && l != pos) tmp[l] = o.temp();
     for (const S::Inst& in : m.code) {
@@ -59,7 +63,12 @@ bool transformed(const S::Module& m, bool depth_clamp, const gpu::Vec<uint32_t>&
     };
     const uint32_t t = tmp[pos];
     for (uint32_t i = 0; i < tmp.size(); ++i)
-        if (i != pos && tmp[i] != ~0u && mask[i]) op(S::Op::kMul, S::odst(i, static_cast<uint8_t>(mask[i])), S::rsrc(tmp[i]), S::rsrc(t, S::swz(3, 3, 3, 3)));
+        if (i != pos && i != ps && tmp[i] != ~0u && mask[i]) op(S::Op::kMul, S::odst(i, static_cast<uint8_t>(mask[i])), S::rsrc(tmp[i]), S::rsrc(t, S::swz(3, 3, 3, 3)));
+    if (ps != ~0u) {
+        const uint32_t copy = o.output(S::Sem::kTexCoord, kPsizeTex);
+        op(S::Op::kMov, S::odst(ps, static_cast<uint8_t>(mask[ps])), S::rsrc(tmp[ps]), S::Src{});
+        op(S::Op::kMov, S::odst(copy), S::rsrc(tmp[ps], S::swz(0, 0, 0, 0)), S::Src{});
+    }
     if (depth_clamp) {
         const uint32_t zero = o.imm_f(0.0f, 0.0f, 0.0f, 0.0f), copy = o.output(S::Sem::kTexCoord, kDepthTex);
         op(S::Op::kMov, S::odst(pos, 0xb), S::rsrc(t), S::Src{}), op(S::Op::kMov, S::odst(pos, 0x4), S::msrc(zero), S::Src{});
@@ -72,14 +81,14 @@ bool transformed(const S::Module& m, bool depth_clamp, const gpu::Vec<uint32_t>&
 
 } // namespace
 
-Vs* create(const S::Module& vs, bool r500, bool wpos, bool depth_clamp, const gpu::Vec<uint32_t>& linear) {
+Vs* create(const S::Module& vs, bool r500, bool wpos, bool depth_clamp, bool psize, const gpu::Vec<uint32_t>& linear) {
     Vs* v = usr::make<Vs>();
     if (!v) return v;
     pvs::Options o;
     o.want_wpos = wpos && !depth_clamp; // the copy in kDepthTex serves gl_FragCoord
     S::Module t;
-    const bool tr = depth_clamp || !linear.empty();
-    if (tr && !transformed(vs, depth_clamp, linear, t, v->why)) return v;
+    const bool tr = depth_clamp || psize || !linear.empty();
+    if (tr && !transformed(vs, depth_clamp, psize, linear, t, v->why)) return v;
     v->ok = pvs::compile(tr ? t : vs, r500, v->p, v->why, o);
     return v;
 }
@@ -289,7 +298,6 @@ bool out_of(const pvs::Program& p, bool two_side, Out& o, const char*& why) {
     return true;
 }
 
-constexpr float kMaxPointSize = 64.0f; // pipe_caps
 
 // GA_POLY_MODE polygon type: points, lines, triangles
 uint32_t ptype(abi::PipePolyMode m) { return m == abi::PipePolyMode::kPoint ? 0u : m == abi::PipePolyMode::kLine ? 1u : 2u; }
@@ -328,6 +336,31 @@ bool rs_regs(const R300Dev* d, const pipe::State& st, const pvs::Program& p, con
             uint32_t ip = 0;
             for (uint32_t j = 0; j < 4; ++j) ip |= d->is_r500 ? (b + j) << 6 * j : j << (13 + 3 * j);
             r[kRsIp0 + i] = d->is_r500 ? ip : ip | b, r[kRsInst0 + i] = d->is_r500 ? i | 1u << 4 | t << 5 : i | 1u << 3 | t << 6;
+            continue;
+        }
+        if (in.io == fs::kPtSt || in.io == fs::kPtSize) { // a point's stuffed (S, T), the copy of its size
+            int tex = -1;
+            if (in.io == fs::kPtSt && pr.vf == 1) {
+                if (sprite < 0) {
+                    if (next == 8) return why = "tcl: point coordinate", false;
+                    sprite = static_cast<int>(next), comps[next] = 2, base[next] = total, total += 2;
+                    r[kGbEnable] |= kGbPointStuff | kGbTexSt << (kGbTexSourceShift + 2u * next++);
+                }
+                tex = sprite;
+            }
+            for (uint32_t k = 0; k + o.shift < 8 && in.io == fs::kPtSize; ++k)
+                if (p.tex[k].mask && comps[k + o.shift] && p.tex[k].sem == S::Sem::kTexCoord && p.tex[k].index == kPsizeTex) tex = static_cast<int>(k + o.shift);
+            if (tex < 0) return why = "tcl: fragment coordinate of points", false;
+            uint32_t ip = 0;
+            for (uint32_t j = 0; j < 4; ++j) {
+                if (d->is_r500) ip |= (j < comps[tex] ? base[tex] + j : j == 3 ? 63u : 62u) << 6 * j;
+                else ip |= (j < comps[tex] ? j : j == 3 ? 5u : 4u) << (13 + 3 * j);
+            }
+            r[kRsIp0 + i] = d->is_r500 ? ip : ip | base[tex], r[kRsInst0 + i] = d->is_r500 ? i | 1u << 4 | t << 5 : i | 1u << 3 | t << 6;
+            continue;
+        }
+        if (in.io == fs::kFbufXy) { // R500: the pixel position (UNVERIFIED: integer, from the top left)
+            r[kRsIp0 + i] = 0u, r[kRsInst0 + i] = i << 12 | kRsColFbuf | t << 18;
             continue;
         }
         if (in.io == fs::kStipple) { // the GA's (S, T, 1) of lines, T counting the stipple (r5xx 10.7.3)

@@ -1405,10 +1405,12 @@ struct Card {
             for (uint32_t i = 0; i < insts; ++i) {
                 const uint32_t ip = r500() ? R(0x4074 + 4 * i) : R(0x4310 + 4 * i), in = r500() ? R(0x4320 + 4 * i) : R(0x4330 + 4 * i);
                 const bool tex_cn = r500() ? in >> 4 & 1 : in >> 3 & 1, col_cn = r500() ? (in >> 16 & 3) == 1 : in >> 14 & 1;
-                if (r500() && (in >> 16 & 3) > 1) return fail("RS_INST %x: COL_CN write fbuffer or backface not modelled", in);
+                if (r500() && (in >> 16 & 3) == 3) return fail("RS_INST %x: COL_CN write backface not modelled", in);
+                const bool fbuf = r500() && (in >> 16 & 3) == 2; // the pixel's x, y, 0, 0 (UNVERIFIED: integer, top left)
                 const uint32_t tex_addr = r500() ? in >> 5 & 127 : in >> 6 & 31, col_addr = r500() ? in >> 18 & 127 : in >> 17 & 31;
                 const uint32_t col_ptr = r500() ? ip >> 24 & 7 : ip >> 6 & 7, col_fmt = r500() ? ip >> 27 & 15 : ip >> 9 & 15;
-                if ((tex_cn && tex_addr >= temps) || (col_cn && col_addr >= temps)) return fail("RS writes beyond US_PIXSIZE, %u temporaries", temps);
+                if ((tex_cn && tex_addr >= temps) || ((col_cn || fbuf) && col_addr >= temps)) return fail("RS writes beyond US_PIXSIZE, %u temporaries", temps);
+                if (fbuf) q.t[l][col_addr] = {{double(qx + (l & 1)), double(qy + (l >> 1)), 0, 0}};
                 if (tex_cn) {
                     for (int k = 0; k < 4; ++k) {
                         uint32_t sel, ptr;

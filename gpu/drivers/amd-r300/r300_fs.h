@@ -12,6 +12,9 @@ namespace fb::r300::fs {
 constexpr uint32_t kUnits = 16;
 constexpr uint8_t kWpos = 0xff;    // Input::io of the clip position kFragCoord is computed from
 constexpr uint8_t kStipple = 0xfe; // Input::io of the line stipple coordinate in y
+constexpr uint8_t kPtSt = 0xf9;    // Input::io of the GA's stuffed point (S, T) for Key::pt_xy
+constexpr uint8_t kPtSize = 0xf8;  // Input::io of the copy of the program's point size (tcl::kPsizeTex)
+constexpr uint8_t kFbufXy = 0xfa;  // Input::io of the R500 RS's pixel position (RS_INST COL_CN 2, "fbuffer XY00")
 constexpr uint8_t kClip0 = 0xfc;   // Input::io of clip distances 4n..4n+3 the program reads for Key::clip only: kClip0 + n
 enum : uint8_t { kStippleNone, kStippleLine, kStipplePoly };
 
@@ -24,6 +27,8 @@ struct Key {
     uint8_t clip = 0; // clip distances: the fragment is killed where an interpolated one is negative
     bool depth_clamp = false; // the depth written clamped to the depth range, from the unclipped window z without output
     bool offset = false;      // R500: polygon offset of filled faces in the program, from the derivatives of window z
+    bool fbuf_xy = false;     // R500: gl_FragCoord.xy from the RS's pixel position (points and lines)
+    uint8_t pt_xy = 0;        // points: gl_FragCoord.xy from the centre and the stuffed (S, T); 1 fixed, 2 program size
     bool operator==(const Key&) const = default;
 };
 
@@ -36,6 +41,8 @@ enum class ConstKind : uint8_t {
     kWposOffset, // and the window coordinates of the origin
     kDepthRange, // the smaller and the larger of the near and far depth
     kOffset,     // polygon offset: factor, units in depth, the clamp as lower and upper bound of the offset
+    kFbufXy,     // gl_FragCoord.xy of the RS's pixel position: x, y scale, x, y offset
+    kPointXy,    // Key::pt_xy: fixed size, T direction in gl_FragCoord.y, half size range in subpixels
 };
 struct Const {
     ConstKind kind = ConstKind::kImm;
