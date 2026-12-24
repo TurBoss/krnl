@@ -215,7 +215,7 @@ private:
             vp_const_[slot * 4 + vp_const_word_ % 4] = f, ++vp_const_word_;
             return true;
         }
-        if (!known_state(m)) return fail("method the model does not know: " + hex(m));
+        if (!known_state(m) && !(m == n::kBlendColorFloat && cfg.curie)) return fail("method the model does not know: " + hex(m)); // NV30: NORMALIZE_ENABLE
         if (!cfg.curie && (m == n::kZetaPitch || (m >= 0x0280 && m < 0x0290) || m == n::kVpAttribEn || m == n::kVpResultEn ||
                            (m >= n::kTexSize1 && m < n::kTexSize1 + 0x40) || m == n::kDmaColor2 || m == n::kDmaColor3))
             return fail("NV40 method on the NV30 class: " + hex(m));
@@ -232,6 +232,11 @@ private:
     };
     uint32_t width() const { return st_[n::kRtHoriz / 4] >> 16; }
     uint32_t height() const { return st_[n::kRtVert / 4] >> 16; }
+    static bool float_rt(uint32_t f) { return f == n::kRtA16B16G16R16F || f == n::kRtA32B32G32R32F || f == n::kRtR32F; }
+    bool fp32_target() const {
+        const uint32_t f = st_[n::kRtFormat / 4] & 0x1f;
+        return (st_[n::kRtEnable / 4] & 15) && (f == n::kRtA32B32G32R32F || f == n::kRtR32F);
+    }
     static uint32_t color_bpp(uint32_t f) {
         switch (f) {
         case n::kRtR5G6B5: case n::kRtG8B8: return 2;
@@ -259,6 +264,8 @@ private:
         if (!t.bpp) return fail("RT_FORMAT colour code " + hex(t.fmt));
         if (t.swz && (t.fmt == n::kRtB8 || t.fmt == n::kRtG8B8 || t.fmt == n::kRtR32F) && cfg.gpu_be)
             return fail("swizzled B8 / G8B8 / X32 target (RSX: STATE_INVALID)");
+        if (t.swz && float_rt(t.fmt)) return fail("swizzled float target (rsx-3d-features.md: kept linear)");
+        if (float_rt(t.fmt) && !cfg.curie) return fail("float target on NV3x");
         if (t.off & 63) return fail("colour target offset not 64-byte aligned");
         if (t.swz && (1u << (fmt >> 16 & 0xff)) != width()) return fail("swizzled target log2 width");
         if (t.swz && (1u << (fmt >> 24)) != height()) return fail("swizzled target log2 height");
@@ -428,7 +435,7 @@ private:
             float c[4];
             if (t.bpp == 2 && t.fmt == n::kRtR5G6B5)
                 c[0] = float(cv >> 11 & 31) / 31.0f, c[1] = float(cv >> 5 & 63) / 63.0f, c[2] = float(cv & 31) / 31.0f, c[3] = 1;
-            else if (t.bpp > 4)
+            else if (float_rt(t.fmt))
                 return fail("CLEAR_SURFACE of a float target (no float clear colour)");
             else
                 c[0] = float(cv >> 16 & 255) / 255.0f, c[1] = float(cv >> 8 & 255) / 255.0f, c[2] = float(cv & 255) / 255.0f,
@@ -869,6 +876,7 @@ private:
         const fpsim::TexFn tex = [&](uint32_t unit, uint8_t op, const float (*co)[4], const float (*a1)[4], const float (*a2)[4],
                                      float (*res)[4]) { sample(unit, op, co, a1, a2, res); };
         if (!m.run(mem, st_[n::kFpControl / 4], q, tex)) return fail("fragment program: " + m.err);
+        if (fp32_target() && !(st_[n::kFpControl / 4] & 0x40)) return fail("FP32 target with FP16 exports (g70-validation.md: truncated)");
         if (!err.empty()) return false;
         const bool kil_flag = st_[n::kFpControl / 4] & 0x80;
         for (int l = 0; l < 4; ++l) {
@@ -918,7 +926,10 @@ private:
         const uint32_t dbits = uint32_t(std::lround(std::fmin(std::fmax(depth, 0.0f), 1.0f) * dmax));
         // alpha test on colour 0
         if (st_[n::kAlphaFuncEnable / 4]) {
-            const float ref = float(st_[n::kAlphaFuncRef / 4] & 255) / 255.0f;
+            // FP32 targets have none (G70: stall), FP16 ones compare with a half reference (mesa 7517d0efe46)
+            if (fp32_target()) return fail("alpha test on an FP32 target");
+            const uint32_t rf = st_[n::kRtFormat / 4] & 0x1f, rv = st_[n::kAlphaFuncRef / 4];
+            const float ref = rf == n::kRtA16B16G16R16F ? half_to_float(uint16_t(rv)) : float(rv & 255) / 255.0f;
             if (!cmp(st_[n::kAlphaFuncFunc / 4], fpsim::half_round(m.color[0][l][3]), ref)) return true;
         }
         const uint32_t face = front || !st_[n::kStencil / 4 + 8] ? 0 : 8;
@@ -963,7 +974,7 @@ private:
                 mask = (mm >> 1 & 1) | (mm >> 1 & 2) | (mm >> 1 & 4) | (mm << 3 & 8);
             }
             const bool blend = i == 0 || !cfg.curie ? st_[n::kBlendFuncEnable / 4] & 1 : st_[n::kMrtBlendEnable / 4] >> i & 1;
-            if (blend) blend_px(t, uint32_t(x), uint32_t(y), c);
+            if (blend && !blend_px(t, uint32_t(x), uint32_t(y), c)) return false;
             write_px(t, uint32_t(x), uint32_t(y), c, mask);
         }
         return true;
@@ -990,17 +1001,22 @@ private:
         default: return 0;
         }
     }
-    void blend_px(const Target& t, uint32_t x, uint32_t y, float* c) {
+    bool blend_px(const Target& t, uint32_t x, uint32_t y, float* c) {
         float d[4];
         read_px(t, x, y, d);
         float s[4];
         for (int k = 0; k < 4; ++k) {
             s[k] = c[k];
-            if (t.bpp <= 4) s[k] = std::fmin(std::fmax(s[k], 0.0f), 1.0f);
+            if (!float_rt(t.fmt)) s[k] = std::fmin(std::fmax(s[k], 0.0f), 1.0f);
         }
-        const uint32_t bc = st_[n::kBlendColor / 4];
-        const float kc[4] = {float(bc >> 16 & 255) / 255.0f, float(bc >> 8 & 255) / 255.0f, float(bc & 255) / 255.0f,
-                             float(bc >> 24) / 255.0f};
+        const uint32_t bc = st_[n::kBlendColor / 4], bf = st_[n::kBlendColorFloat / 4];
+        float kc[4] = {float(bc >> 16 & 255) / 255.0f, float(bc >> 8 & 255) / 255.0f, float(bc & 255) / 255.0f,
+                       float(bc >> 24) / 255.0f};
+        if (float_rt(t.fmt)) { // float targets: R, G halves in BLEND_COLOR, B, A in 0x037c (nv30_state_validate.c)
+            if (t.fmt != n::kRtA16B16G16R16F) return fail("blending into an FP32 target");
+            kc[0] = half_to_float(uint16_t(bc)), kc[1] = half_to_float(uint16_t(bc >> 16));
+            kc[2] = half_to_float(uint16_t(bf)), kc[3] = half_to_float(uint16_t(bf >> 16));
+        }
         const uint32_t sfac = st_[n::kBlendFuncSrc / 4], dfac = st_[n::kBlendFuncDst / 4], eq = st_[n::kBlendEquation / 4];
         for (int k = 0; k < 4; ++k) {
             const uint32_t fs = k == 3 ? sfac >> 16 : sfac & 0xffff, fd = k == 3 ? dfac >> 16 : dfac & 0xffff;
@@ -1015,6 +1031,7 @@ private:
             default: c[k] = a + b; break;
             }
         }
+        return true;
     }
 
     // --- textures ---

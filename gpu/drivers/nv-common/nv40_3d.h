@@ -45,7 +45,7 @@ enum : uint32_t {
     kBlendEquation = 0x0320, kColorMask = 0x0324,
     kStencil = 0x0328, // per face, 0x20 apart: enable, mask, func, ref, func mask, op fail, zfail, zpass
     kShadeModel = 0x0368, kMrtBlendEnable = 0x036c, kMrtColorMask = 0x0370, kLogicOpEnable = 0x0374,
-    kLogicOpOp = 0x0378, kDepthRangeNear = 0x0394, kDepthRangeFar = 0x0398, kMipmapRounding = 0x03b0,
+    kLogicOpOp = 0x0378, kBlendColorFloat = 0x037c, kDepthRangeNear = 0x0394, kDepthRangeFar = 0x0398, kMipmapRounding = 0x03b0,
     kLineWidth = 0x03b8, kLineSmoothEnable = 0x03bc,
     kScissorHoriz = 0x08c0, kScissorVert = 0x08c4, kFpActiveProgram = 0x08e4, kRcEnable = 0x08fc,
     kViewportHoriz = 0x0a00, kViewportVert = 0x0a04, kViewportTranslate = 0x0a20, kViewportScale = 0x0a30,

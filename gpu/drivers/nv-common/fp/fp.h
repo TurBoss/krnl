@@ -44,6 +44,7 @@ struct Key {
     uint8_t targets = 1;      // bound colour targets: gl_FragColor goes to each
     bool pcoord_flip = false; // point coordinate origin lower left: t = 1 - t of the hardware's upper left one
     Remap remap[4] = {};
+    bool fp32_out = false;    // NV4x FP32 targets: colours from R0, R2-R4 with FP_CONTROL 0x40 (H exports are FP16)
 };
 
 // Uniform component patched into the program: words[word] takes component comp of vec4 index of buffer buf

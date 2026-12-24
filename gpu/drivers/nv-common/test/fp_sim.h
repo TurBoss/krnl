@@ -74,6 +74,7 @@ public:
         mem_ = &mem, q_ = &q;
         nslots_ = static_cast<uint32_t>(mem.size() / 4);
         temps_ = cfg.nv40 ? control >> 24 : ((control & 15) + 1) * 2;
+        const bool fp32_out = cfg.nv40 && (control & 0x40); // colours from R0, R2-R4 (libgcm 32-bit exports)
         if (temps_ > 64) return fail("FP_CONTROL temp count beyond 64");
         for (auto& r : r_)
             for (auto& l : r)
@@ -178,7 +179,7 @@ public:
         }
         for (int t = 0; t < 4; ++t)
             for (int l = 0; l < 4; ++l)
-                for (int c = 0; c < 4; ++c) color[t][l][c] = h_[fb_color_half(t)][l][c];
+                for (int c = 0; c < 4; ++c) color[t][l][c] = fp32_out ? r_[t ? t + 1 : 0][l][c] : h_[fb_color_half(t)][l][c];
         for (int l = 0; l < 4; ++l) depth[l] = r_[1][l][2];
         return true;
     }

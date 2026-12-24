@@ -1655,7 +1655,7 @@ isa::Src hw_src(const Opnd& o) {
     return s;
 }
 
-bool emit(const Code& code, const Target& t, uint32_t regs, Program& out, const char** why) {
+bool emit(const Code& code, const Target& t, const Key& key, uint32_t regs, Program& out, const char** why) {
     const bool nv40 = t.isa == Isa::kNv40;
     const uint32_t ni = static_cast<uint32_t>(code.insts.size());
     // slot of each LIR instruction; markers without code take the slot after them
@@ -1692,7 +1692,7 @@ bool emit(const Code& code, const Target& t, uint32_t regs, Program& out, const 
             h.op = x.op, h.mask = x.mask, h.sat = x.sat, h.cc_set = x.cc_set, h.cond = x.cond, h.cc_swz = x.cc_swz;
             h.unit = x.unit, h.scale = x.scale;
             if (x.out == kDepthOut) h.dst = 1;
-            else if (x.out != kNoOut) h.dst = x.out, h.half = true;
+            else if (x.out != kNoOut) h.dst = key.fp32_out ? x.out / 2 : x.out, h.half = !key.fp32_out;
             else if (x.dst != kNone) h.dst = static_cast<uint8_t>(x.dst);
             else h.no_dest = true;
             if (x.op == isa::kKil) h.no_dest = true, h.dst = 0, h.mask = 0; // as nouveau: KIL writes nothing
@@ -1752,6 +1752,7 @@ bool emit(const Code& code, const Target& t, uint32_t regs, Program& out, const 
     const uint32_t r = regs < 2 ? 2 : regs;
     out.control = (out.kills ? 0x80u : 0) | (out.depth ? 0xeu : 0);
     out.control |= nv40 ? r << 24 : (r - 1) / 2;
+    if (nv40 && key.fp32_out) out.control |= 0x40; // libgcm CELL_GCM_SHADER_CONTROL_32_BITS_EXPORTS (mesa 6a4762ba93c)
     return true;
 }
 
@@ -1776,7 +1777,7 @@ bool compile(const ir::Module& fs, const Target& t, const Key& k, Program& out, 
     if (!allocate(code, t.temps, reserved, regs, why)) return false;
     for (uint32_t r = 0; r < 32; ++r)
         if ((reserved >> r & 1) && r + 1 > regs) regs = r + 1;
-    return emit(code, t, regs, out, why);
+    return emit(code, t, k, regs, out, why);
 }
 
 } // namespace fb::nv::fp

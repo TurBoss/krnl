@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "core/shader/glsl.h"
+#include "core/util/sw_fmt.h"
 #include "core/util/sw_pipe.h"
 #include "drivers/nv-common/nv40_pipe.h"
 #include "drivers/nv-common/test/nv40_3d_model.h"
@@ -370,7 +371,8 @@ struct Scene {
         }
         if (zs) a.zs = zs->card, b.zs = zs->ref;
     }
-    void clear(uint32_t mask, std::initializer_list<float> c = {0, 0, 0, 0}, float depth = 1.0f, uint8_t stencil = 0, bool scissor = false) {
+    void clear(uint32_t mask, std::initializer_list<float> c = {0, 0, 0, 0}, float depth = 1.0f, uint8_t stencil = 0, bool scissor = false,
+               bool masks = false) {
         P::State a, b;
         if (prog) states(a, b);
         else {
@@ -378,7 +380,7 @@ struct Scene {
             if (zs) a.zs = zs->card, b.zs = zs->ref;
         }
         P::Clear cl;
-        cl.mask = mask | abi::kPipeClearNoMasks, cl.depth = depth, cl.stencil = stencil;
+        cl.mask = mask | (masks ? 0u : abi::kPipeClearNoMasks), cl.depth = depth, cl.stencil = stencil;
         uint32_t i = 0;
         for (float f : c) cl.color[i] = f, cl.color_bits[i] = fbits(f), ++i;
         a.scissor_en = b.scissor_en = scissor;
@@ -412,16 +414,29 @@ double component(PipeFmt f, const uint8_t* p, uint32_t c, double& tol) {
         tol = 1.5 / ((1 << bits) - 1);
         return double(v >> sh & ((1u << bits) - 1)) / ((1 << bits) - 1);
     }
+    // floats: 2.5 / 255 as for unorm, relative beyond 1; the software pipe's 1/256 vertex grid moves thin triangles' gradients
+    if (f == PipeFmt::kR16G16B16A16Float) {
+        const double v = gpu::sw::h2f(uint16_t(p[2 * c] | p[2 * c + 1] << 8));
+        return tol = std::fmax(std::fabs(v), 1.0) * (2.5 / 255), v;
+    }
+    if (f == PipeFmt::kR32G32B32A32Float || f == PipeFmt::kR32Float) {
+        if (f == PipeFmt::kR32Float && c) return tol = 0, c == 3 ? 1.0 : 0.0;
+        uint32_t b = uint32_t(p[4 * c]) | uint32_t(p[4 * c + 1]) << 8 | uint32_t(p[4 * c + 2]) << 16 | uint32_t(p[4 * c + 3]) << 24;
+        float v;
+        std::memcpy(&v, &b, 4);
+        return tol = std::fmax(std::fabs(double(v)), 1.0) * (2.5 / 255), v;
+    }
     const P::FmtInfo& fi = P::fmt_info(f);
     uint32_t at = c;
     if (fi.bgra && c < 3) at = 2 - c;
     tol = 2.5 / 255;
     return double(p[at]) / 255.0;
 }
-// The card's pixel in the reference's byte order
+// The card's pixel in the reference's byte order: float formats element by element, the others as one word
 void card_pixel(PipeFmt f, uint64_t at, uint8_t* out) {
     const uint32_t bpe = P::fmt_info(f).bytes;
-    for (uint32_t i = 0; i < bpe; ++i) out[i] = g_m->vram[at + (g_cfg->be ? bpe - 1 - i : i)];
+    const uint32_t elem = f == PipeFmt::kR16G16B16A16Float ? 2 : f == PipeFmt::kR32G32B32A32Float ? 4 : bpe;
+    for (uint32_t i = 0; i < bpe; ++i) out[i] = g_m->vram[at + (g_cfg->be ? i / elem * elem + elem - 1 - i % elem : i)];
 }
 void compare(const Scene& sc, const char* what, uint32_t allowed = 0, double tol_scale = 1.0) {
     finish();
@@ -440,7 +455,7 @@ void compare(const Scene& sc, const char* what, uint32_t allowed = 0, double tol
                 for (uint32_t k = 0; k < comps; ++k) {
                     double tol;
                     const double a = component(s.fmt, c, k, tol), b = component(s.fmt, r, k, tol);
-                    if (!(std::fabs(a - b) <= tol * tol_scale + 1e-9)) same = false;
+                    if (!(a == b || std::fabs(a - b) <= tol * tol_scale + 1e-9)) same = false;
                 }
                 if (std::memcmp(r, &g_ref[s.mem.vram], fi.bytes)) ++changed;
                 ++g_pixels;
@@ -884,6 +899,52 @@ void case_polygon(PipeFmt zfmt) {
 // 8-bit indices (odd and even counts), primitive restart with 8, 16 and 32-bit indices on strips, fans and line strips:
 // NV4x restarts in hardware, NV3x and 8-bit indices split in the driver; identical images on all three devices.
 // Allowances: edge and line grid ties as in case_points_lines, at most 6 over 5 seeds x 8 rounds, plus one.
+// Float targets (NV4x): values beyond [0, 1] and below 0, drawn colour clears (no CLEAR_SURFACE colour), masked and
+// scissored ones, FP16 blending with the half blend colour, FP32 exports of one and two targets; FP32 blending refused
+const char* kVsFloat = "attribute vec4 pos; attribute vec4 col; varying vec4 v;\nvoid main() { v = col * 4.0 - 1.0; gl_Position = pos; }\n";
+void case_float(PipeFmt fmt, uint32_t targets, float base) {
+    if (!g_cfg->curie) return;
+    Prog pr;
+    if (!program(pr, kVsFloat, kFsColor)) return;
+    Scene sc;
+    sc.prog = &pr;
+    for (uint32_t i = 0; i < targets; ++i) sc.color(i, fmt);
+    std::vector<float> pos, col;
+    for (uint32_t i = 0; i < 3 * 24; ++i) {
+        pos.insert(pos.end(), {frand(-1.2f, 1.2f), frand(-1.2f, 1.2f), 0, 1});
+        for (int k = 0; k < 4; ++k) col.push_back(base + frand(0, 1)); // small gradients: the 1/256 grid moves them
+    }
+    sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(col), 16);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("col", 1, PipeFmt::kR32G32B32A32Float);
+    sc.clear(abi::kPipeClearColor, {-2.5f, 0.375f, 3.25f + 4 * base, 70000.0f});
+    sc.draw(PipePrim::kTriangles, 3 * 8);
+    // a masked, scissored clear over part of it
+    for (uint32_t i = 0; i < targets; ++i) sc.st.blend[i].color_mask = 0x5;
+    sc.st.scissor = {9, 7, 30, 21};
+    sc.clear(abi::kPipeClearColor, {1.5f + 4 * base, -7.0f, 0.0f, -0.5f}, 1.0f, 0, true, true);
+    for (uint32_t i = 0; i < targets; ++i) sc.st.blend[i].color_mask = 0xf;
+    const bool fp32 = fmt != PipeFmt::kR16G16B16A16Float;
+    P::Blend& b = sc.st.blend[0];
+    b.enable = true;
+    b.src_rgb = b.src_a = abi::PipeBlendFactor::kOne, b.dst_rgb = abi::PipeBlendFactor::kConstColor, b.dst_a = abi::PipeBlendFactor::kConstAlpha;
+    const float k[4] = {0.5f, 2.0f, -1.0f, 0.25f};
+    std::memcpy(sc.st.blend_color, k, sizeof(k));
+    P::State a, r;
+    sc.states(a, r);
+    P::Draw d;
+    d.prim = PipePrim::kTriangles, d.count = 3 * 8, d.first = 3 * 8;
+    if (fp32) {
+        check(!dev()->pipe_draw_supported(dev(), a, d), "blending into FP32 accepted");
+        b.enable = false;
+    }
+    sc.draw(PipePrim::kTriangles, 3 * 8, 3 * 8);
+    b.enable = false;
+    sc.draw(PipePrim::kTriangles, 3 * 8, 3 * 16);
+    const uint32_t caps = dev()->pipe_fmt_caps(dev(), fmt);
+    check((caps & abi::kFmtCapRender) && !(caps & abi::kFmtCapBlend) == fp32, "format caps %#x", caps);
+    compare(sc, "float", 6); // coverage ties of the 1/256 grid (measured 5 over 12 seeds), one gradient at the tolerance
+}
+
 void case_indices() {
     Prog pr;
     if (!program(pr, kVsColor, kFsColor)) return;
@@ -966,6 +1027,10 @@ void run_device(const DevCfg& c, uint32_t seed) {
     run("indices", case_indices);
     run("polygon", [] { case_polygon(PipeFmt::kZ24UnormS8Uint); });
     run("polygon Z16", [] { case_polygon(PipeFmt::kZ16Unorm); });
+    run("float FP16", [] { case_float(PipeFmt::kR16G16B16A16Float, 1, 0.0f); });
+    run("float FP32", [] { case_float(PipeFmt::kR32G32B32A32Float, 1, 20000.0f); }); // beyond FP16's 65504
+    run("float FP32 MRT", [] { case_float(PipeFmt::kR32G32B32A32Float, 2, -0.5f); });
+    run("float R32", [] { case_float(PipeFmt::kR32Float, 1, 300.0f); });
 }
 
 } // namespace

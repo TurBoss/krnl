@@ -15,9 +15,12 @@
 
 #include "core/mem.h"
 #include "core/pipe.h"
+#include "core/util/sw_fmt.h"
 #include "drivers/fb_drv.h"
 #include "drivers/nv-common/fp/fp.h"
+#include "drivers/nv-common/fp/isa.h"
 #include "drivers/nv-common/nv40_3d.h"
+#include "drivers/nv-common/vp/isa.h"
 #include "drivers/nv-common/vp/vp.h"
 
 namespace fb::nv40 {
@@ -30,16 +33,21 @@ namespace vp = nv::vp;
 
 // ---- formats ----
 
-// Colour targets of nv30_format.c nv30_format_table (float targets: no clear colour, not offered yet)
-inline uint32_t rt_color(PipeFmt f, bool r8_as_b8) {
+// Colour targets of nv30_format.c nv30_format_table; float ones NV4x only (mesa ce9770d28d1, rsx-3d-features.md)
+inline uint32_t rt_color(PipeFmt f, bool r8_as_b8, bool curie) {
     switch (f) {
     case PipeFmt::kB8G8R8A8Unorm: return kRtA8R8G8B8;
     case PipeFmt::kB5G6R5Unorm: return kRtR5G6B5;
     case PipeFmt::kR8Unorm: return r8_as_b8 ? kRtB8 : 0u;
     case PipeFmt::kR8G8Unorm: return r8_as_b8 ? kRtG8B8 : 0u;
+    case PipeFmt::kR16G16B16A16Float: return curie ? kRtA16B16G16R16F : 0u;
+    case PipeFmt::kR32G32B32A32Float: return curie ? kRtA32B32G32R32F : 0u;
+    case PipeFmt::kR32Float: return curie ? kRtR32F : 0u;
     default: return 0;
     }
 }
+constexpr bool rt_float(uint32_t code) { return code == kRtA16B16G16R16F || code == kRtA32B32G32R32F || code == kRtR32F; }
+constexpr bool rt_fp32(uint32_t code) { return code == kRtA32B32G32R32F || code == kRtR32F; }
 inline uint32_t rt_zeta(PipeFmt f) { return f == PipeFmt::kZ16Unorm ? kRtZ16 : f == PipeFmt::kZ24UnormS8Uint ? kRtZ24S8 : 0u; }
 
 // A texture format: hardware code, bytes per texel and per element of the GPU's byte order, the hardware component
@@ -178,7 +186,7 @@ struct ShaderObj {
 inline ShaderObj* obj(P::Shader* s) { return reinterpret_cast<ShaderObj*>(s); }
 
 inline bool same_key(const fp::Key& a, const fp::Key& b) {
-    if (a.targets != b.targets || a.pcoord_flip != b.pcoord_flip) return false;
+    if (a.targets != b.targets || a.pcoord_flip != b.pcoord_flip || a.fp32_out != b.fp32_out) return false;
     for (int i = 0; i < 4; ++i)
         if (a.remap[i] != b.remap[i]) return false;
     return true;
@@ -376,7 +384,7 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     for (uint32_t i = 0; i < st.ncolor; ++i) {
         const P::Surface& s = st.color[i];
         if (!s.valid()) return refuse(why, "draw: unbound colour target");
-        const uint32_t code = rt_color(s.fmt, r8b8);
+        const uint32_t code = rt_color(s.fmt, r8b8, c40);
         if (!code || s.tiling || s.samples > 1 || s.layers > 1) return refuse(why, "draw: colour target");
         if ((s.pitch & 63) || (s.mem.vram & 63) || s.mem.vram > 0xffffffffu) return refuse(why, "draw: colour target alignment");
         if (i && code != t.color[0].fmt) return refuse(why, "draw: colour targets of different formats");
@@ -410,6 +418,7 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
     bool pcoord = false;
     for (size_t i = 0; i < st.fs_ir->inputs.size(); ++i) pcoord = pcoord || st.fs_ir->inputs[i].sem == S::Sem::kPointCoord;
     key.pcoord_flip = pcoord && (rs.flags & abi::kPipeRsPointSpriteLowerLeft);
+    key.fp32_out = st.ncolor && rt_fp32(t.color[0].fmt); // FP16 exports truncate (g70-validation.md, mesa 6a4762ba93c)
     const bool all = st.fs_ir->color0_all && st.ncolor > 1;
     if (all && trait_no_rt_broadcast(d)) key.targets = static_cast<uint8_t>(st.ncolor);
     for (uint32_t i = 0; i < st.ncolor && r8b8; ++i)
@@ -449,6 +458,7 @@ template <typename D> bool plan_draw(const D* d, const P::State& st, const P::Dr
         else if (m != (st.blend[0].color_mask & 0xf) || b.enable != st.blend[0].enable) return refuse(why, "draw: per-target masks (NV30)");
         if (!b.enable) continue;
         if (b.dual_source()) return refuse(why, "draw: dual-source blending");
+        if (rt_fp32(t.color[0].fmt)) return refuse(why, "draw: blending into FP32"); // nv30_format.c: FP32 targets without B
         if (gl_blend(b.src_rgb) == ~0u || gl_blend(b.dst_rgb) == ~0u || gl_blend(b.src_a) == ~0u || gl_blend(b.dst_a) == ~0u)
             return refuse(why, "draw: blend factor");
         if (!c40 && b.eq_a != b.eq_rgb) return refuse(why, "draw: separate alpha equation (NV30)");
@@ -689,7 +699,12 @@ template <typename D> void send_raster(D* d, const P::State& st, const DrawPlan&
         add(d, kBlendFuncSrc, gl_blend(b->src_a) << 16 | gl_blend(b->src_rgb));
         add(d, kBlendFuncDst, gl_blend(b->dst_a) << 16 | gl_blend(b->dst_rgb));
         const float* k = st.blend_color;
-        add(d, kBlendColor, unorm8(k[3]) << 24 | unorm8(k[0]) << 16 | unorm8(k[1]) << 8 | unorm8(k[2]));
+        if (st.ncolor && rt_float(p.t.color[0].fmt)) { // halves on float targets (nv30_state_validate.c:180-190)
+            add(d, kBlendColor, uint32_t{gpu::sw::f2h(k[1])} << 16 | gpu::sw::f2h(k[0]));
+            add(d, kBlendColorFloat, uint32_t{gpu::sw::f2h(k[3])} << 16 | gpu::sw::f2h(k[2]));
+        } else {
+            add(d, kBlendColor, unorm8(k[3]) << 24 | unorm8(k[0]) << 16 | unorm8(k[1]) << 8 | unorm8(k[2]));
+        }
         add(d, kBlendEquation, c40 ? gl_eq(b->eq_a) << 16 | gl_eq(b->eq_rgb) : gl_eq(b->eq_rgb));
     }
     add(d, kShadeModel, p.shade);
@@ -776,17 +791,81 @@ template <typename D> bool draw(D* d, const P::State& st, const P::Draw& dr, con
 
 // ---- clears: CLEAR_BUFFERS of the bound targets within the scissor ----
 
+// Float colours have no CLEAR_SURFACE value (RSX STATE_INVALID, the G70 writes 0 or garbage: mesa ce9770d28d1,
+// ~/src/ps3/rsx/docs/g70-validation.md): a rectangle over the bound targets (set, scissored) whose program writes the
+// colour, with the channel mask m and nothing else enabled
+template <typename D> bool clear_draw(D* d, const Targets& t, const float* rgba, uint8_t m) {
+    PipeCtx& c = d->p3d;
+    const bool fp32 = rt_fp32(t.color[0].fmt);
+    // one MOV of the colour per target, each followed by its constant
+    const uint32_t n = 8 * t.colors;
+    if (!c.fp_words.resize(n)) return false;
+    for (uint32_t i = 0; i < t.colors; ++i) {
+        fp::isa::Insn mv;
+        mv.op = fp::isa::kMov, mv.mask = 0xf, mv.end = i + 1 == t.colors;
+        mv.dst = static_cast<uint8_t>(i ? i + 1 : 0), mv.half = !fp32; // R0, R2-R4, or H0, H4-H8
+        if (!fp32) mv.dst = static_cast<uint8_t>(mv.dst * 2);
+        mv.s[0].type = fp::isa::kConst;
+        fp::isa::encode(mv, true, &c.fp_words[8 * i]);
+        for (uint32_t k = 0; k < 4; ++k) c.fp_words[8 * i + 4 + k] = fbits(rgba[k]);
+    }
+    uint32_t off;
+    if (!fp_place(d, 4 * n + 64, off)) return false;
+    write_fp(d, off, c.fp_words.data(), n);
+    c.fp_last_var = nullptr;
+    // the four corners in clip space after the program, as the vertex fetch reads them
+    const uint32_t voff = off + 4 * n;
+    volatile uint32_t* v = reinterpret_cast<volatile uint32_t*>(vram_cpu(d, voff));
+    const float pos[16] = {-1, -1, 0, 1, 1, -1, 0, 1, 1, 1, 0, 1, -1, 1, 0, 1};
+    for (uint32_t i = 0; i < 16; ++i) v[i] = trait_vertex_fetch_be(d) ? abi::cpu_to_be32(fbits(pos[i])) : abi::cpu_to_le32(fbits(pos[i]));
+    // MOV o[HPOS], v[0]
+    vp::isa::Insn mv;
+    mv.vop = vp::isa::kVMov, mv.vmask = 0xf, mv.exp = vp::kPositionExport, mv.exp_vec = true, mv.end = true;
+    uint32_t vw[4];
+    vp::isa::encode(mv, 0, vw);
+    load_vp(d, vw, 1, 0);
+    c.vp_id = 0;
+    start_vp(d, 0, 1, 0);
+    const float sc[3] = {t.width * 0.5f, t.height * 0.5f, 0.5f};
+    set_viewport(d, sc, sc, 0.0f, 1.0f, 0, 0, t.width, t.height);
+    c.state.clear();
+    add(d, kColorMask, mask_bits(m));
+    uint32_t mrt = 0;
+    for (uint32_t i = 1; i < t.colors; ++i) mrt |= mrt_bits(m, i);
+    add(d, kMrtColorMask, mrt);
+    add(d, kDitherEnable, 0), add(d, kAlphaFuncEnable, 0), add(d, kBlendFuncEnable, 0), add(d, kMrtBlendEnable, 0);
+    add(d, kStencil, 0), add(d, kStencil + 0x20, 0);
+    add(d, kPolygonOffsetPointEnable, 0), add(d, kPolygonOffsetLineEnable, 0), add(d, kPolygonOffsetFillEnable, 0);
+    add(d, kDepthWriteEnable, 0), add(d, kDepthTestEnable, 0), add(d, kVpClipPlanesEnable, 0);
+    add(d, kPolygonModeFront, kGlFill), add(d, kPolygonModeBack, kGlFill), add(d, kCullFaceEnable, 0);
+    add(d, kDepthControl, 0);
+    nv40::send_state(d, c.state.data(), static_cast<uint32_t>(c.state.size()));
+    bind_fp(d, off, (fp32 ? 0x40u : 0u) | 5u << 24, 0); // 5 registers: R0-R4
+    set_coords(d, 0, 0, 0);
+    for (uint32_t u = 0; u < 16; ++u)
+        if (c.tex_on >> u & 1) disable_texture(d, u);
+    c.tex_on = 0;
+    VtxArray a[16];
+    for (uint32_t i = 0; i < 16; ++i) a[i].fmt = kVtxF32; // size 0: no fetch
+    a[0] = {voff, kVtxF32 | 4u << 4 | 16u << 8};
+    set_arrays(d, a, 16);
+    m1(d, kPrimitiveRestartEnable, 0);
+    draw_arrays(d, kPrimQuads, 0, 4);
+    return !d->dead;
+}
+
 template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, const char*& why) {
     const bool nomask = cl.mask & abi::kPipeClearNoMasks;
     Targets t;
     uint32_t w = kMaxTexSize, h = kMaxTexSize, buffers = 0, color = 0, zs = 0;
+    uint8_t drawn = 0; // float colour channels, drawn
     if (cl.mask & abi::kPipeClearColor) {
         if (st.ncolor > (curie(d) ? 4u : 2u)) return refuse(why, "clear: render targets");
         uint8_t m = 0xf;
         for (uint32_t i = 0; i < st.ncolor; ++i) {
             const P::Surface& s = st.color[i];
             if (!s.valid()) return refuse(why, "clear: unbound colour target");
-            const uint32_t code = rt_color(s.fmt, trait_rt_r8_as_b8(d));
+            const uint32_t code = rt_color(s.fmt, trait_rt_r8_as_b8(d), curie(d));
             if (!code || s.tiling || s.samples > 1 || s.layers > 1 || (s.pitch & 63) || (s.mem.vram & 63) || s.mem.vram > 0xffffffffu)
                 return refuse(why, "clear: colour target");
             if (i && code != t.color[0].fmt) return refuse(why, "clear: colour targets of different formats");
@@ -811,7 +890,8 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
         case kRtG8B8: color = g << 8 | r, chan = (m & 1 ? kClearB : 0u) | (m & 2 ? kClearG : 0u); break;
         default: color = a << 24 | r << 16 | g << 8 | bl; break;
         }
-        if (t.colors) buffers |= chan;
+        if (t.colors && rt_float(t.color[0].fmt)) drawn = m;
+        else if (t.colors) buffers |= chan;
     }
     if (cl.mask & (abi::kPipeClearDepth | abi::kPipeClearStencil)) {
         const P::Surface& z = st.zs;
@@ -826,13 +906,14 @@ template <typename D> bool clear(D* d, const P::State& st, const P::Clear& cl, c
         t.has_zeta = true, t.zeta = {static_cast<uint32_t>(z.mem.vram), zs_pitch(z.fmt, z.width), code};
         w = z.width < w ? z.width : w, h = z.height < h ? z.height : h;
     }
-    if (!buffers) return true;
+    if (!buffers && !drawn) return true;
     if (d->dead) return refuse(why, "clear: engine lost");
     if (st.scissor_en && (!st.scissor.w || !st.scissor.h || st.scissor.x >= w || st.scissor.y >= h)) return true;
     t.width = w, t.height = h;
     set_targets(d, t);
     send_scissor(d, st, w, h);
-    nv40::clear(d, buffers, color, zs);
+    if (buffers) nv40::clear(d, buffers, color, zs);
+    if (drawn && !clear_draw(d, t, cl.color, drawn)) return refuse(why, "clear: program memory");
     d->p3d.busy = true;
     note_writes(d->p3d, st);
     return !d->dead || refuse(why, "clear: engine lost");
@@ -929,7 +1010,7 @@ template <typename D> struct PipeHooks {
     static uint32_t fmt_caps(FbDev* b, PipeFmt f) {
         const D* d = dev3d<D>(b);
         uint32_t caps = 0, type, size, elem;
-        if (rt_color(f, trait_rt_r8_as_b8(d))) caps |= abi::kFmtCapRender | abi::kFmtCapBlend;
+        if (const uint32_t rt = rt_color(f, trait_rt_r8_as_b8(d), curie(d))) caps |= abi::kFmtCapRender | (rt_fp32(rt) ? 0u : abi::kFmtCapBlend);
         if (rt_zeta(f)) caps |= abi::kFmtCapRender;
         TexFmt tf;
         if (tex_format(f, curie(d), tf) && tf.filter) caps |= abi::kFmtCapFilter;
