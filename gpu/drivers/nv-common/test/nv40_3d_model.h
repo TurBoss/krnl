@@ -1,0 +1,1059 @@
+// Method-level model of the NV30 / NV40 3D engine for host tests: it runs the push buffer from memory (jumps to a ring
+// that does not start at address 0 included), keeps the 3D object's state and executes clears and draws into video
+// memory with the vertex program model (vp_sim.h) and the fragment program model (fp_sim.h)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// Modelled: triangles, triangle strips and fans, quads, quad strips and polygons, clipping to the view volume, flat and
+// smooth (perspective correct) varyings, the top-left fill rule (UNVERIFIED for this hardware), facing and culling,
+// scissor, depth (Z16, Z24S8), two-sided stencil, alpha test, blending with separate alpha equations (NV40), colour
+// masks, linear and swizzled targets of the RT_FORMAT colour codes, textures of the NV40 formats in linear and
+// swizzled layouts with their swizzle word, wrap modes, nearest / linear filters and mipmaps, depth compares, the
+// back-end semaphore. Anything else the program asks for (points, lines, polygon offset, unknown methods) is an error,
+// so a test sees what the driver used that the model does not know.
+
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "drivers/nv-common/nv40_3d.h"
+#include "drivers/nv-common/test/fp_sim.h"
+#include "drivers/nv-common/test/vp_sim.h"
+
+namespace nv40model {
+
+namespace n = fb::nv40;
+
+struct Config {
+    bool curie = true;
+    bool gpu_be = false;          // memory read as big-endian words (RSX)
+    bool vertex_fetch_be = false; // attributes and indices big-endian
+    uint32_t obj_3d = 0, dma_vram = 0, dma_gart = 0, dma_sem = 0;
+    uint32_t push_base = 0; // push address of ring word 0, which jumps give
+    uint32_t push_off = 0;  // ring word 0 in vram or gart
+    bool push_in_gart = false;
+};
+
+class Model {
+public:
+    Config cfg;
+    std::vector<uint8_t> vram, gart, sem; // the semaphore DMA object's memory
+    std::string err;
+    uint64_t draws = 0, clears = 0, tris = 0, quads_shaded = 0;
+
+    explicit Model(const Config& c) : cfg(c) {
+        vs_.cfg = c.curie ? vpsim::kNv40 : vpsim::kNv30;
+        vp_code_.assign(size_t(vs_.cfg.insns) * 4, 0);
+        vp_const_.assign(size_t(vs_.cfg.consts) * 4, 0.0f);
+    }
+
+    // Runs ring words get .. put (word indices of the ring); false on an error (err)
+    bool run(uint32_t get, uint32_t put, uint32_t ring_words) {
+        uint32_t at = get;
+        for (uint32_t guard = 0; at != put; ++guard) {
+            if (guard > (1u << 26)) return fail("push buffer does not end at PUT");
+            if (at >= ring_words) return fail("GET beyond the ring");
+            const uint32_t h = ring(at);
+            if ((h & 0xe0000003u) == 0x20000000u) { // old jump
+                const uint32_t to = h & 0x1ffffffcu;
+                if (to < cfg.push_base || (to - cfg.push_base) / 4 >= ring_words) return fail("jump outside of the ring");
+                at = (to - cfg.push_base) / 4;
+                continue;
+            }
+            if (h & 0xa0030003u) return fail("push header kind the model does not know: " + hex(h));
+            const uint32_t count = h >> 18 & 0x7ff, subc = h >> 13 & 7, mthd = h & 0x1ffc;
+            const bool ni = h & n::kNi;
+            if (at + 1 + count > ring_words) return fail("method data beyond the ring end");
+            for (uint32_t i = 0; i < count; ++i)
+                if (!method(subc, ni ? mthd : mthd + 4 * i, ring(at + 1 + i))) return false;
+            at += 1 + count;
+        }
+        return true;
+    }
+
+    uint32_t state(uint32_t mthd) const { return st_[mthd / 4]; }
+    uint32_t rd32(const std::vector<uint8_t>& m, uint64_t off, bool be) const {
+        if (off + 4 > m.size()) return 0;
+        const uint8_t* p = &m[off];
+        return be ? uint32_t(p[0]) << 24 | p[1] << 16 | p[2] << 8 | p[3] : uint32_t(p[3]) << 24 | p[2] << 16 | p[1] << 8 | p[0];
+    }
+    void wr32(std::vector<uint8_t>& m, uint64_t off, uint32_t v, bool be) {
+        if (off + 4 > m.size()) return void(fail("write beyond memory"));
+        uint8_t* p = &m[off];
+        for (int k = 0; k < 4; ++k) p[k] = uint8_t(be ? v >> (24 - 8 * k) : v >> (8 * k));
+    }
+
+private:
+    uint32_t st_[0x2000 / 4] = {};
+    bool bound_ = false;
+    vpsim::Machine vs_;
+    std::vector<uint32_t> vp_code_;
+    std::vector<float> vp_const_;
+    uint32_t vp_upload_ = 0, vp_const_id_ = 0, vp_const_word_ = 0;
+    uint32_t prim_ = 0;
+    bool in_prim_ = false;
+
+    static float fl(uint32_t u) {
+        float v;
+        std::memcpy(&v, &u, 4);
+        return v;
+    }
+    static std::string hex(uint32_t v) {
+        char b[16];
+        std::snprintf(b, sizeof(b), "%08x", v);
+        return b;
+    }
+    bool fail(const std::string& e) {
+        if (err.empty()) err = e;
+        return false;
+    }
+    uint32_t ring(uint32_t i) const {
+        const std::vector<uint8_t>& m = cfg.push_in_gart ? gart : vram;
+        return rd32(m, uint64_t(cfg.push_off) + 4ull * i, cfg.gpu_be);
+    }
+
+    // Methods the model accepts as state without an action of their own
+    static bool known_state(uint32_t m) {
+        static const uint32_t kRanges[][2] = {
+            {0x0180, 0x01bc}, {0x0200, 0x0224}, {0x022c, 0x0230}, {0x023c, 0x0240}, {0x0280, 0x0290}, {0x02b8, 0x02c8},
+            {0x0300, 0x0348}, {0x0348, 0x0368}, {0x0368, 0x037c}, {0x0394, 0x039c}, {0x03b0, 0x03b4}, {0x03b8, 0x03c0},
+            {0x08c0, 0x08c8}, {0x08e4, 0x08e8}, {0x08fc, 0x0900}, {0x0a00, 0x0a08}, {0x0a20, 0x0a40}, {0x0a60, 0x0a80},
+            {0x0b40, 0x0b44}, {0x142c, 0x1430}, {0x1450, 0x1458}, {0x1478, 0x1480}, {0x1680, 0x16c0}, {0x1710, 0x171c},
+            {0x173c, 0x1780}, {0x17e0, 0x17ec}, {0x181c, 0x1824}, {0x1828, 0x1840}, {0x1840, 0x1880}, {0x1a00, 0x1c00},
+            {0x1d60, 0x1d68}, {0x1d64, 0x1d68}, {0x1d6c, 0x1d70}, {0x1d78, 0x1d80}, {0x1d80, 0x1d84}, {0x1d88, 0x1d94},
+            {0x1da4, 0x1da8}, {0x1dac, 0x1db4}, {0x1e98, 0x1e9c}, {0x1e94, 0x1e98}, {0x1ea0, 0x1ea4}, {0x1ea4, 0x1eb0},
+            {0x1ee0, 0x1eec}, {0x1ef8, 0x1efc}, {0x1f80, 0x1fc0}, {0x1fc4, 0x1fd8}, {0x1fd8, 0x1fdc}, {0x1ff0, 0x1ff8},
+        };
+        for (const auto& r : kRanges)
+            if (m >= r[0] && m < r[1]) return true;
+        return false;
+    }
+
+    bool method(uint32_t subc, uint32_t m, uint32_t v) {
+        if (subc != n::kSc3d) return true; // the 2D objects belong to the NV04 model
+        if (m == 0) {
+            if (v != cfg.obj_3d) return fail("3D subchannel bound to " + hex(v));
+            bound_ = true;
+            return true;
+        }
+        if (!bound_) return fail("3D method before the object");
+        switch (m) {
+        case n::kVpUploadFromId: vp_upload_ = v * 4; return true;
+        case n::kVpUploadConstId: vp_const_id_ = v, vp_const_word_ = 0; return true;
+        case n::kBeginEnd:
+            if (v > n::kPrimPolygon) return fail("BEGIN_END primitive");
+            if (v != n::kPrimStop && in_prim_) return fail("BEGIN_END inside a primitive");
+            if (v == n::kPrimStop && !in_prim_) return fail("BEGIN_END STOP without a primitive");
+            in_prim_ = v != n::kPrimStop;
+            if (in_prim_) batch_.clear(), indexed_ = -1, prim_ = v;
+            else return flush_prim();
+            return true;
+        case n::kVbVertexBatch:
+        case n::kVbIndexBatch: {
+            if (!in_prim_) return fail("vertex batch outside BEGIN_END");
+            const int kind = m == n::kVbIndexBatch;
+            if (indexed_ >= 0 && indexed_ != kind) return fail("vertex and index batches in one primitive");
+            indexed_ = kind;
+            const uint32_t first = v & 0xffffff, k = (v >> 24) + 1;
+            for (uint32_t i = 0; i < k; ++i) batch_.push_back(first + i);
+            return true;
+        }
+        case n::kClearBuffers: st_[m / 4] = v; return clear(v);
+        case n::kSemRelease: {
+            st_[m / 4] = v;
+            const uint32_t off = st_[n::kSemOffset / 4];
+            if (st_[0x1a4 / 4] != cfg.dma_sem) return fail("semaphore release without the semaphore DMA object");
+            if (off & 15) return fail("semaphore offset not 16-byte aligned");
+            wr32(sem, off, v, cfg.gpu_be);
+            return true;
+        }
+        case n::kVbElementU16: case n::kVbElementU32: case n::kQueryGet: case n::kQueryReset: case n::kQueryEnable:
+            return fail("method the model does not run: " + hex(m));
+        default: break;
+        }
+        if (m >= n::kVpUploadInst && m < n::kVpUploadInst + 0x80) {
+            if (vp_upload_ >= vp_code_.size()) return fail("vertex program upload beyond the instruction memory");
+            vp_code_[vp_upload_++] = v;
+            return true;
+        }
+        if (m >= 0x1f00 && m < 0x1f80) {
+            const uint32_t slot = vp_const_id_ + vp_const_word_ / 4;
+            if (slot >= vs_.cfg.consts) return fail("vertex program constant beyond the memory");
+            float f;
+            std::memcpy(&f, &v, 4);
+            vp_const_[slot * 4 + vp_const_word_ % 4] = f, ++vp_const_word_;
+            return true;
+        }
+        if (!known_state(m)) return fail("method the model does not know: " + hex(m));
+        if (!cfg.curie && (m == n::kZetaPitch || (m >= 0x0280 && m < 0x0290) || m == n::kVpAttribEn || m == n::kVpResultEn ||
+                           (m >= n::kTexSize1 && m < n::kTexSize1 + 0x40) || m == n::kDmaColor2 || m == n::kDmaColor3))
+            return fail("NV40 method on the NV30 class: " + hex(m));
+        st_[m / 4] = v;
+        return true;
+    }
+
+    // --- surfaces ---
+
+    struct Target {
+        bool on = false;
+        uint32_t fmt = 0, off = 0, pitch = 0, bpp = 0;
+        bool swz = false;
+    };
+    uint32_t width() const { return st_[n::kRtHoriz / 4] >> 16; }
+    uint32_t height() const { return st_[n::kRtVert / 4] >> 16; }
+    static uint32_t color_bpp(uint32_t f) {
+        switch (f) {
+        case n::kRtR5G6B5: case n::kRtG8B8: return 2;
+        case n::kRtB8: return 1;
+        case n::kRtA16B16G16R16F: return 8;
+        case n::kRtA32B32G32R32F: return 16;
+        case n::kRtX8R8G8B8: case n::kRtA8R8G8B8: case n::kRtR32F: case n::kRtX8B8G8R8: case n::kRtA8B8G8R8: return 4;
+        default: return 0;
+        }
+    }
+    bool target(uint32_t i, Target& t) {
+        const uint32_t fmt = st_[n::kRtFormat / 4], en = st_[n::kRtEnable / 4];
+        t = Target{};
+        if (!(en >> i & 1)) return true;
+        if (i && !(en & n::kRtEnableMrt)) {
+            if (cfg.gpu_be) return fail("colour broadcast without the MRT bit (no libgcm mode)");
+        }
+        static const uint32_t kOff[4] = {n::kColor0Offset, n::kColor1Offset, n::kColor2Offset, n::kColor3Offset};
+        t.on = true, t.fmt = fmt & 0x1f, t.off = st_[kOff[i] / 4], t.swz = (fmt >> 8 & 15) == 2;
+        if ((fmt >> 8 & 15) != 1 && !t.swz) return fail("RT_FORMAT type");
+        if (!cfg.curie && i > 1) return fail("NV30 has two colour targets");
+        t.pitch = i == 0 ? st_[n::kColor0Pitch / 4] & (cfg.curie ? ~0u : 0xffffu)
+                         : st_[(i == 1 ? n::kColor1Pitch : i == 2 ? n::kColor2Pitch : n::kColor3Pitch) / 4];
+        t.bpp = color_bpp(t.fmt);
+        if (!t.bpp) return fail("RT_FORMAT colour code " + hex(t.fmt));
+        if (t.swz && (t.fmt == n::kRtB8 || t.fmt == n::kRtG8B8 || t.fmt == n::kRtR32F) && cfg.gpu_be)
+            return fail("swizzled B8 / G8B8 / X32 target (RSX: STATE_INVALID)");
+        if (t.off & 63) return fail("colour target offset not 64-byte aligned");
+        if (t.swz && (1u << (fmt >> 16 & 0xff)) != width()) return fail("swizzled target log2 width");
+        if (t.swz && (1u << (fmt >> 24)) != height()) return fail("swizzled target log2 height");
+        if (!t.swz && (t.pitch < width() * t.bpp || t.pitch & 63)) return fail("colour pitch");
+        return true;
+    }
+    bool zeta(Target& t) {
+        const uint32_t fmt = st_[n::kRtFormat / 4];
+        t = Target{};
+        if (!(st_[n::kDepthTestEnable / 4] || st_[n::kStencil / 4] || st_[n::kStencil / 4 + 8] || zclear_)) return true;
+        t.on = true, t.fmt = fmt & 0xe0, t.off = st_[n::kZetaOffset / 4], t.swz = (fmt >> 8 & 15) == 2;
+        t.pitch = cfg.curie ? st_[n::kZetaPitch / 4] : st_[n::kColor0Pitch / 4] >> 16;
+        t.bpp = t.fmt == n::kRtZ16 ? 2 : t.fmt == n::kRtZ24S8 ? 4 : 0;
+        if (!t.bpp) return fail("RT_FORMAT zeta code");
+        if (t.off & 63) return fail("zeta offset not 64-byte aligned");
+        if (!t.swz && (t.pitch < width() * t.bpp || t.pitch & 63)) return fail("zeta pitch");
+        Target c0;
+        if (!target(0, c0)) return false;
+        if (c0.on && c0.bpp != t.bpp && cfg.gpu_be && t.bpp == 2) return fail("Z16 with a colour target of another size");
+        return true;
+    }
+    uint64_t texel_addr(const Target& t, uint32_t x, uint32_t y) const {
+        if (t.swz) return t.off + uint64_t(n::swizzle_index(x, y, 0, width(), height(), 1)) * t.bpp;
+        return t.off + uint64_t(y) * t.pitch + uint64_t(x) * t.bpp;
+    }
+
+    // Pixel of a colour target as RGBA floats and back
+    static float half_to_float(uint16_t h) {
+        const uint32_t s = h >> 15, e = h >> 10 & 31, m = h & 1023;
+        float f = e == 0 ? std::ldexp(float(m), -24) : e == 31 ? (m ? NAN : INFINITY) : std::ldexp(float(m | 1024), int(e) - 25);
+        return s ? -f : f;
+    }
+    static uint16_t float_to_half(float f) {
+        const float r = fpsim::half_round(f);
+        if (std::isnan(r)) return 0x7e00;
+        uint16_t s = std::signbit(r) ? 0x8000 : 0;
+        const float a = std::fabs(r);
+        if (std::isinf(a)) return s | 0x7c00;
+        if (a < 6.103515625e-05f) return s | uint16_t(std::lround(a * 16777216.0f));
+        int e;
+        const float m = std::frexp(a, &e); // a = m 2^e
+        return s | uint16_t((e + 14) << 10) | uint16_t(std::lround((m * 2.0f - 1.0f) * 1024.0f));
+    }
+    static uint32_t unorm(float v, uint32_t bits) {
+        v = std::fmin(std::fmax(v, 0.0f), 1.0f);
+        return uint32_t(std::lround(v * float((1u << bits) - 1)));
+    }
+    void read_px(const Target& t, uint32_t x, uint32_t y, float c[4]) const {
+        const uint64_t a = texel_addr(t, x, y);
+        const bool be = cfg.gpu_be;
+        auto u8 = [&](uint64_t o) { return o < vram.size() ? vram[o] : uint8_t(0); };
+        auto u16 = [&](uint64_t o) { return be ? uint16_t(u8(o) << 8 | u8(o + 1)) : uint16_t(u8(o) | u8(o + 1) << 8); };
+        const uint32_t w = t.bpp == 4 ? rd32(vram, a, be) : 0;
+        switch (t.fmt) {
+        case n::kRtR5G6B5: {
+            const uint32_t p = u16(a);
+            c[0] = float(p >> 11) / 31.0f, c[1] = float(p >> 5 & 63) / 63.0f, c[2] = float(p & 31) / 31.0f, c[3] = 1.0f;
+            break;
+        }
+        case n::kRtX8R8G8B8: case n::kRtA8R8G8B8:
+            c[0] = float(w >> 16 & 255) / 255.0f, c[1] = float(w >> 8 & 255) / 255.0f, c[2] = float(w & 255) / 255.0f;
+            c[3] = t.fmt == n::kRtA8R8G8B8 ? float(w >> 24) / 255.0f : 1.0f;
+            break;
+        case n::kRtX8B8G8R8: case n::kRtA8B8G8R8:
+            c[0] = float(w & 255) / 255.0f, c[1] = float(w >> 8 & 255) / 255.0f, c[2] = float(w >> 16 & 255) / 255.0f;
+            c[3] = t.fmt == n::kRtA8B8G8R8 ? float(w >> 24) / 255.0f : 1.0f;
+            break;
+        case n::kRtB8: c[0] = c[1] = c[3] = 0, c[2] = float(u8(a)) / 255.0f; break;
+        case n::kRtG8B8: { // RSX: green and blue as a big-endian 16-bit word, green first in memory
+            c[0] = c[3] = 0, c[1] = float(u8(a)) / 255.0f, c[2] = float(u8(a + 1)) / 255.0f;
+            break;
+        }
+        case n::kRtA16B16G16R16F:
+            for (int k = 0; k < 4; ++k) c[k] = half_to_float(u16(a + 2 * k));
+            break;
+        case n::kRtA32B32G32R32F:
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t b = rd32(vram, a + 4 * k, be);
+                std::memcpy(&c[k], &b, 4);
+            }
+            break;
+        case n::kRtR32F: std::memcpy(&c[0], &w, 4), c[1] = c[2] = 0, c[3] = 1; break;
+        default: break;
+        }
+    }
+    void write_px(const Target& t, uint32_t x, uint32_t y, const float c[4], uint32_t mask) {
+        float old[4];
+        read_px(t, x, y, old);
+        float v[4];
+        for (int k = 0; k < 4; ++k) v[k] = mask >> k & 1 ? c[k] : old[k];
+        const uint64_t a = texel_addr(t, x, y);
+        const bool be = cfg.gpu_be;
+        auto w8 = [&](uint64_t o, uint32_t b) { if (o < vram.size()) vram[o] = uint8_t(b); };
+        auto w16 = [&](uint64_t o, uint32_t b) {
+            if (be) w8(o, b >> 8), w8(o + 1, b);
+            else w8(o, b), w8(o + 1, b >> 8);
+        };
+        switch (t.fmt) {
+        case n::kRtR5G6B5: w16(a, unorm(v[0], 5) << 11 | unorm(v[1], 6) << 5 | unorm(v[2], 5)); break;
+        case n::kRtX8R8G8B8: case n::kRtA8R8G8B8:
+            wr32(vram, a, unorm(v[3], 8) << 24 | unorm(v[0], 8) << 16 | unorm(v[1], 8) << 8 | unorm(v[2], 8), be);
+            break;
+        case n::kRtX8B8G8R8: case n::kRtA8B8G8R8:
+            wr32(vram, a, unorm(v[3], 8) << 24 | unorm(v[2], 8) << 16 | unorm(v[1], 8) << 8 | unorm(v[0], 8), be);
+            break;
+        case n::kRtB8: w8(a, unorm(v[2], 8)); break;
+        case n::kRtG8B8: w8(a, unorm(v[1], 8)), w8(a + 1, unorm(v[2], 8)); break;
+        case n::kRtA16B16G16R16F:
+            for (int k = 0; k < 4; ++k) w16(a + 2 * k, float_to_half(v[k]));
+            break;
+        case n::kRtA32B32G32R32F:
+            for (int k = 0; k < 4; ++k) {
+                uint32_t b;
+                std::memcpy(&b, &v[k], 4);
+                wr32(vram, a + 4 * k, b, be);
+            }
+            break;
+        case n::kRtR32F: {
+            uint32_t b;
+            std::memcpy(&b, &v[0], 4);
+            wr32(vram, a, b, be);
+            break;
+        }
+        default: break;
+        }
+    }
+    uint32_t read_zs(const Target& z, uint32_t x, uint32_t y) const {
+        const uint64_t a = texel_addr(z, x, y);
+        if (z.bpp == 4) return rd32(vram, a, cfg.gpu_be);
+        if (a + 2 > vram.size()) return 0;
+        return cfg.gpu_be ? uint32_t(vram[a]) << 8 | vram[a + 1] : uint32_t(vram[a]) | uint32_t(vram[a + 1]) << 8;
+    }
+    void write_zs(const Target& z, uint32_t x, uint32_t y, uint32_t v) {
+        const uint64_t a = texel_addr(z, x, y);
+        if (z.bpp == 4) return wr32(vram, a, v, cfg.gpu_be);
+        if (a + 2 > vram.size()) return;
+        vram[a] = uint8_t(cfg.gpu_be ? v >> 8 : v), vram[a + 1] = uint8_t(cfg.gpu_be ? v : v >> 8);
+    }
+
+    // Scissor and viewport clip rectangle
+    void bounds(uint32_t& x0, uint32_t& y0, uint32_t& x1, uint32_t& y1) const {
+        x0 = 0, y0 = 0, x1 = width(), y1 = height();
+        const uint32_t ch = st_[n::kViewportClipHoriz / 4], cv = st_[n::kViewportClipVert / 4];
+        x0 = std::max(x0, ch & 0xffff), x1 = std::min(x1, (ch >> 16) + 1);
+        y0 = std::max(y0, cv & 0xffff), y1 = std::min(y1, (cv >> 16) + 1);
+        const uint32_t sh = st_[n::kScissorHoriz / 4], sv = st_[n::kScissorVert / 4];
+        if (sh != 0x10000000u || sv != 0x10000000u) {
+            x0 = std::max(x0, sh & 0xffff), x1 = std::min(x1, (sh & 0xffff) + (sh >> 16));
+            y0 = std::max(y0, sv & 0xffff), y1 = std::min(y1, (sv & 0xffff) + (sv >> 16));
+        }
+        if (x1 < x0) x1 = x0;
+        if (y1 < y0) y1 = y0;
+    }
+
+    bool zclear_ = false;
+    bool clear(uint32_t b) {
+        ++clears;
+        zclear_ = b & (n::kClearDepth | n::kClearStencil);
+        uint32_t x0, y0, x1, y1;
+        bounds(x0, y0, x1, y1);
+        for (uint32_t i = 0; i < 4 && (b & n::kClearRgba); ++i) {
+            Target t;
+            if (!target(i, t)) return false;
+            if (!t.on) continue;
+            const uint32_t cv = st_[n::kClearColorValue / 4];
+            // the clear value as the target's bits: ARGB8888 order, R5G6B5 in the low 16 bits (Mesa nv30_clear.c)
+            float c[4];
+            if (t.bpp == 2 && t.fmt == n::kRtR5G6B5)
+                c[0] = float(cv >> 11 & 31) / 31.0f, c[1] = float(cv >> 5 & 63) / 63.0f, c[2] = float(cv & 31) / 31.0f, c[3] = 1;
+            else if (t.bpp > 4)
+                return fail("CLEAR_SURFACE of a float target (no float clear colour)");
+            else
+                c[0] = float(cv >> 16 & 255) / 255.0f, c[1] = float(cv >> 8 & 255) / 255.0f, c[2] = float(cv & 255) / 255.0f,
+                c[3] = float(cv >> 24) / 255.0f;
+            const uint32_t mask = b >> 4 & 15;
+            for (uint32_t y = y0; y < y1; ++y)
+                for (uint32_t x = x0; x < x1; ++x) write_px(t, x, y, c, mask);
+        }
+        if (b & (n::kClearDepth | n::kClearStencil)) {
+            Target z;
+            if (!zeta(z)) return false;
+            const uint32_t v = st_[n::kClearDepthValue / 4];
+            uint32_t keep = 0;
+            if (z.bpp == 4) keep = (b & n::kClearDepth ? 0 : 0xffffff00u) | (b & n::kClearStencil ? 0 : 0xffu);
+            else if (!(b & n::kClearDepth)) keep = 0xffff;
+            for (uint32_t y = y0; y < y1; ++y)
+                for (uint32_t x = x0; x < x1; ++x) write_zs(z, x, y, (read_zs(z, x, y) & keep) | (v & ~keep));
+        }
+        zclear_ = false;
+        return true;
+    }
+
+    // --- draws ---
+
+    std::vector<uint32_t> batch_;
+    int indexed_ = -1;
+
+    struct Vtx {
+        float clip[4];
+        float out[23][4];
+    };
+    struct Win {
+        float x, y, z, w; // window position, 1 / clip w
+        float v[23][4];   // varyings divided by clip w (perspective correct)
+        float flat[23][4];
+    };
+
+    bool fetch(uint32_t index, Vtx& o) {
+        for (auto& a : vs_.attr)
+            for (int k = 0; k < 4; ++k) a[k] = k == 3 ? 1.0f : 0.0f;
+        const bool be = cfg.vertex_fetch_be;
+        for (uint32_t i = 0; i < 16; ++i) {
+            const uint32_t fmt = st_[n::kVtxFmt / 4 + i], buf = st_[n::kVtxBuf / 4 + i];
+            const uint32_t type = fmt & 15, size = fmt >> 4 & 15, stride = fmt >> 8 & 0xff;
+            if (!size) continue;
+            const std::vector<uint8_t>& mem = buf & n::kVtxBufDma1 ? gart : vram;
+            const uint64_t base = uint64_t(buf & 0x0fffffff) + uint64_t(index) * stride;
+            auto u8 = [&](uint64_t o2) { return o2 < mem.size() ? mem[o2] : uint8_t(0); };
+            auto u16 = [&](uint64_t o2) { return be ? uint16_t(u8(o2) << 8 | u8(o2 + 1)) : uint16_t(u8(o2) | u8(o2 + 1) << 8); };
+            for (uint32_t k = 0; k < size && k < 4; ++k) {
+                float f = 0;
+                switch (type) {
+                case n::kVtxF32: {
+                    const uint32_t b = rd32(mem, base + 4 * k, be);
+                    std::memcpy(&f, &b, 4);
+                    break;
+                }
+                case n::kVtxF16: f = half_to_float(u16(base + 2 * k)); break;
+                case n::kVtxU8Norm: f = float(u8(base + k)) / 255.0f; break;
+                case n::kVtxU8: f = float(u8(base + k)); break;
+                case n::kVtxU8x4Bgra: f = float(u8(base + (k < 3 ? 2 - k : 3))) / 255.0f; break;
+                case n::kVtxS16Norm: f = std::fmax(float(int16_t(u16(base + 2 * k))) / 32767.0f, -1.0f); break;
+                case n::kVtxS16: f = float(int16_t(u16(base + 2 * k))); break;
+                default: return fail("VTXFMT type " + std::to_string(type));
+                }
+                vs_.attr[i][k] = f;
+            }
+        }
+        const uint32_t start = st_[n::kVpStartFromId / 4];
+        // the program from VP_START to the first instruction with the end bit (bit 0 of its last word)
+        uint32_t end = start;
+        while (end < vs_.cfg.insns && !(vp_code_[end * 4 + 3] & 1)) ++end;
+        if (end >= vs_.cfg.insns) return fail("vertex program without an end bit");
+        vs_.words.assign(vp_code_.begin() + start * 4, vp_code_.begin() + (end + 1) * 4);
+        vs_.consts = vp_const_;
+        std::memset(vs_.exports, 0, sizeof(vs_.exports));
+        vs_.written = 0, std::memset(vs_.written_comp, 0, sizeof(vs_.written_comp));
+        for (auto& t : vs_.temp)
+            for (float& c : t) c = NAN;
+        std::memset(vs_.cc, 0, sizeof(vs_.cc));
+        std::memset(vs_.a0, 0, sizeof(vs_.a0));
+        vs_.stack.clear(), vs_.steps = 0, vs_.err.clear();
+        if (!vs_.run()) return fail("vertex program: " + vs_.err);
+        std::memcpy(o.out, vs_.exports, sizeof(o.out));
+        std::memcpy(o.clip, vs_.exports[0], sizeof(o.clip));
+        return true;
+    }
+    uint32_t index_of(uint32_t i) {
+        if (indexed_ != 1) return i;
+        const uint32_t off = st_[n::kIdxBufOffset / 4], fmt = st_[n::kIdxBufFormat / 4];
+        const std::vector<uint8_t>& mem = fmt & n::kIdxDma1 ? gart : vram;
+        if ((fmt & 0xf0) == n::kIdxU16) {
+            const uint64_t a = uint64_t(off) + 2ull * i;
+            if (a + 2 > mem.size()) return 0;
+            return cfg.vertex_fetch_be ? uint32_t(mem[a]) << 8 | mem[a + 1] : uint32_t(mem[a]) | uint32_t(mem[a + 1]) << 8;
+        }
+        return rd32(mem, uint64_t(off) + 4ull * i, cfg.vertex_fetch_be);
+    }
+
+    bool flush_prim() {
+        if (batch_.empty()) return true;
+        ++draws;
+        const uint32_t p = prim_;
+        if (p == n::kPrimPoints || p == n::kPrimLines || p == n::kPrimLineLoop || p == n::kPrimLineStrip)
+            return fail("points and lines are not modelled");
+        if (st_[n::kPolygonOffsetFillEnable / 4]) return fail("polygon offset is not modelled");
+        if (st_[n::kPolygonModeFront / 4] && st_[n::kPolygonModeFront / 4] != 0x1b02) return fail("polygon mode");
+        std::vector<Vtx> vs(batch_.size());
+        for (size_t i = 0; i < batch_.size(); ++i)
+            if (!fetch(index_of(batch_[i]), vs[i])) return false;
+        const uint32_t nv = uint32_t(vs.size());
+        const bool first = st_[n::kFlatshadeFirst / 4];
+        auto tri = [&](uint32_t a, uint32_t b, uint32_t c, uint32_t provoke) { return triangle(vs[a], vs[b], vs[c], vs[provoke]); };
+        switch (p) {
+        case n::kPrimTriangles:
+            for (uint32_t i = 0; i + 2 < nv; i += 3)
+                if (!tri(i, i + 1, i + 2, first ? i : i + 2)) return false;
+            break;
+        case n::kPrimTriangleStrip:
+            for (uint32_t i = 0; i + 2 < nv; ++i)
+                if (!(i & 1 ? tri(i + 1, i, i + 2, first ? i : i + 2) : tri(i, i + 1, i + 2, first ? i : i + 2))) return false;
+            break;
+        case n::kPrimTriangleFan: case n::kPrimPolygon:
+            for (uint32_t i = 1; i + 1 < nv; ++i)
+                if (!tri(0, i, i + 1, p == n::kPrimPolygon ? 0 : first ? i : i + 1)) return false;
+            break;
+        case n::kPrimQuads:
+            for (uint32_t i = 0; i + 3 < nv; i += 4)
+                if (!tri(i, i + 1, i + 3, first ? i : i + 3) || !tri(i + 1, i + 2, i + 3, first ? i : i + 3)) return false;
+            break;
+        case n::kPrimQuadStrip:
+            for (uint32_t i = 0; i + 3 < nv; i += 2)
+                if (!tri(i, i + 1, i + 2, first ? i : i + 3) || !tri(i + 1, i + 3, i + 2, first ? i : i + 3)) return false;
+            break;
+        default: break;
+        }
+        return true;
+    }
+
+    // Sutherland-Hodgman against -w <= x, y, z <= w (z from 0 with DEPTH_CONTROL's clamp bits off: D3D range)
+    bool triangle(const Vtx& a, const Vtx& b, const Vtx& c, const Vtx& provoke) {
+        std::vector<Vtx> poly{a, b, c}, next;
+        for (int plane = 0; plane < 6; ++plane) {
+            next.clear();
+            auto dist = [&](const Vtx& v) {
+                const int ax = plane / 2;
+                return plane & 1 ? v.clip[3] - v.clip[ax] : v.clip[3] + v.clip[ax];
+            };
+            for (size_t i = 0; i < poly.size(); ++i) {
+                const Vtx& p = poly[i];
+                const Vtx& q = poly[(i + 1) % poly.size()];
+                const float dp = dist(p), dq = dist(q);
+                if (dp >= 0) next.push_back(p);
+                if ((dp >= 0) != (dq >= 0)) {
+                    const float t = dp / (dp - dq);
+                    Vtx r;
+                    for (int k = 0; k < 4; ++k) r.clip[k] = p.clip[k] + t * (q.clip[k] - p.clip[k]);
+                    for (int e = 0; e < 23; ++e)
+                        for (int k = 0; k < 4; ++k) r.out[e][k] = p.out[e][k] + t * (q.out[e][k] - p.out[e][k]);
+                    next.push_back(r);
+                }
+            }
+            poly.swap(next);
+            if (poly.size() < 3) return true;
+        }
+        std::vector<Win> w(poly.size());
+        float sc[3], tr[3];
+        for (int k = 0; k < 3; ++k) sc[k] = fl(st_[n::kViewportScale / 4 + k]), tr[k] = fl(st_[n::kViewportTranslate / 4 + k]);
+        for (size_t i = 0; i < poly.size(); ++i) {
+            const float iw = 1.0f / poly[i].clip[3];
+            w[i].x = poly[i].clip[0] * iw * sc[0] + tr[0];
+            w[i].y = poly[i].clip[1] * iw * sc[1] + tr[1];
+            w[i].z = poly[i].clip[2] * iw * sc[2] + tr[2];
+            w[i].w = iw;
+            for (int e = 0; e < 23; ++e)
+                for (int k = 0; k < 4; ++k) w[i].v[e][k] = poly[i].out[e][k] * iw, w[i].flat[e][k] = provoke.out[e][k];
+        }
+        for (size_t i = 1; i + 1 < w.size(); ++i)
+            if (!raster(w[0], w[i], w[i + 1])) return false;
+        return true;
+    }
+
+    // Input register of the fragment program from the result registers of the vertex program
+    int result_of_input(uint32_t in, bool back) const {
+        const bool c = cfg.curie;
+        switch (in) {
+        case 1: return c ? (back ? 3 : 1) : (back ? 1 : 3);
+        case 2: return c ? (back ? 4 : 2) : (back ? 2 : 4);
+        case 3: return 5;
+        default: break;
+        }
+        if (in >= 4 && in < 14) {
+            const uint32_t tc = in - 4;
+            return c ? (tc < 8 ? int(7 + tc) : int(15 + tc - 8)) : int(8 + tc);
+        }
+        return -1;
+    }
+
+    bool raster(const Win& a, const Win& b, const Win& c) {
+        ++tris;
+        const float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        if (area == 0.0f) return true;
+        // the surface's rows go down: a counter-clockwise triangle on screen has a negative area here
+        const bool ccw = area < 0;
+        const bool front = (st_[n::kFrontFace / 4] == n::kGlCw) ? !ccw : ccw;
+        if (st_[n::kCullFaceEnable / 4]) {
+            const uint32_t cf = st_[n::kCullFace / 4];
+            if (cf == n::kGlFrontAndBack || (cf == n::kGlFront && front) || (cf == n::kGlBack && !front)) return true;
+        }
+        uint32_t x0, y0, x1, y1;
+        bounds(x0, y0, x1, y1);
+        const float minx = std::floor(std::min({a.x, b.x, c.x})), maxx = std::ceil(std::max({a.x, b.x, c.x}));
+        const float miny = std::floor(std::min({a.y, b.y, c.y})), maxy = std::ceil(std::max({a.y, b.y, c.y}));
+        const int bx0 = std::max(int(x0), int(minx) - 1) & ~1, by0 = std::max(int(y0), int(miny) - 1) & ~1;
+        const int bx1 = std::min(int(x1), int(maxx) + 1), by1 = std::min(int(y1), int(maxy) + 1);
+        // edge functions with the top-left rule
+        auto edge = [](const Win& p, const Win& q, float x, float y) { return (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x); };
+        auto inside = [&](float e, const Win& p, const Win& q) {
+            if (e != 0) return area > 0 ? e > 0 : e < 0;
+            const float dx = q.x - p.x, dy = q.y - p.y;
+            const bool top_left = area > 0 ? (dy < 0 || (dy == 0 && dx > 0)) : (dy > 0 || (dy == 0 && dx < 0));
+            return top_left;
+        };
+        for (int qy = by0; qy < by1; qy += 2)
+            for (int qx = bx0; qx < bx1; qx += 2) {
+                float bary[4][3];
+                bool cover[4];
+                bool any = false;
+                for (int l = 0; l < 4; ++l) {
+                    const float px = float(qx + (l & 1)) + 0.5f, py = float(qy + (l >> 1)) + 0.5f;
+                    const float e0 = edge(b, c, px, py), e1 = edge(c, a, px, py), e2 = edge(a, b, px, py);
+                    bary[l][0] = e0 / area, bary[l][1] = e1 / area, bary[l][2] = e2 / area;
+                    const int x = qx + (l & 1), y = qy + (l >> 1);
+                    cover[l] = inside(e0, b, c) && inside(e1, c, a) && inside(e2, a, b) && x >= int(x0) && x < int(x1) &&
+                               y >= int(y0) && y < int(y1);
+                    any = any || cover[l];
+                }
+                if (any && !shade(a, b, c, bary, cover, front, qx, qy)) return false;
+            }
+        return true;
+    }
+
+    // --- fragments ---
+
+    bool shade(const Win& a, const Win& b, const Win& c, const float (*bary)[3], const bool* cover, bool front, int qx, int qy) {
+        ++quads_shaded;
+        fpsim::Quad q;
+        const bool flat = st_[n::kShadeModel / 4] == n::kGlFlat;
+        const uint32_t conv = st_[n::kCoordConventions / 4];
+        float z[4];
+        for (int l = 0; l < 4; ++l) {
+            const float* br = bary[l];
+            const float iw = br[0] * a.w + br[1] * b.w + br[2] * c.w;
+            z[l] = br[0] * a.z + br[1] * b.z + br[2] * c.z;
+            const float px = float(qx + (l & 1)), py = float(qy + (l >> 1));
+            const bool integer = conv & 0x10000;
+            q.in[0][l][0] = px + (integer ? 0.0f : 0.5f);
+            q.in[0][l][1] = conv & 0x1000 ? float(conv & 0xfff) - py - (integer ? 0.0f : 0.5f) : py + (integer ? 0.0f : 0.5f);
+            q.in[0][l][2] = z[l], q.in[0][l][3] = iw;
+            for (uint32_t in = 1; in < 14; ++in) {
+                const int r = result_of_input(in, cfg.curie && !front && st_[0x142c / 4]);
+                if (r < 0) continue;
+                for (int k = 0; k < 4; ++k) {
+                    float v;
+                    if (flat && (in == 1 || in == 2)) v = a.flat[r][k];
+                    else v = (br[0] * a.v[r][k] + br[1] * b.v[r][k] + br[2] * c.v[r][k]) / iw;
+                    q.in[in][l][k] = v;
+                }
+                if (in == 3) q.in[3][l][1] = q.in[3][l][2] = q.in[3][l][3] = NAN;
+            }
+            q.in[14][l][0] = front ? 1.0f : -1.0f;
+            q.in[14][l][1] = q.in[14][l][2] = q.in[14][l][3] = NAN;
+        }
+        // the program from video memory
+        const uint32_t fpa = st_[n::kFpActiveProgram / 4];
+        if ((fpa & 3) != 1) return fail("FP_ACTIVE_PROGRAM not in video memory (DMA0)");
+        const uint32_t off = fpa & ~3u;
+        if (off & 63) return fail("fragment program not 64-byte aligned");
+        std::vector<uint32_t> mem;
+        for (uint64_t o = off; o + 4 <= vram.size() && mem.size() < 4096u * 4; o += 4) mem.push_back(rd32(vram, o, cfg.gpu_be));
+        fpsim::Machine m;
+        m.cfg.nv40 = cfg.curie, m.cfg.big_endian = cfg.gpu_be;
+        const fpsim::TexFn tex = [&](uint32_t unit, uint8_t op, const float (*co)[4], const float (*a1)[4], const float (*a2)[4],
+                                     float (*res)[4]) { sample(unit, op, co, a1, a2, res); };
+        if (!m.run(mem, st_[n::kFpControl / 4], q, tex)) return fail("fragment program: " + m.err);
+        if (!err.empty()) return false;
+        const bool kil_flag = st_[n::kFpControl / 4] & 0x80;
+        for (int l = 0; l < 4; ++l) {
+            if (!cover[l]) continue;
+            if (m.killed[l] && !kil_flag) return fail("KIL without the FP_CONTROL KIL bit");
+            if (m.killed[l]) continue;
+            float depth = z[l];
+            if ((st_[n::kFpControl / 4] & 0xe) == 0xe) depth = m.depth[l];
+            if (!fragment(qx + (l & 1), qy + (l >> 1), depth, front, m, l)) return false;
+        }
+        return true;
+    }
+
+    static bool cmp(uint32_t func, float a, float b) {
+        switch (func) {
+        case 0x200: return false;
+        case 0x201: return a < b;
+        case 0x202: return a == b;
+        case 0x203: return a <= b;
+        case 0x204: return a > b;
+        case 0x205: return a != b;
+        case 0x206: return a >= b;
+        case 0x207: return true;
+        default: return false;
+        }
+    }
+    static uint32_t stencil_op(uint32_t op, uint32_t s, uint32_t ref) {
+        switch (op) {
+        case 0x0000: return 0;
+        case 0x1e00: return s;
+        case 0x1e01: return ref;
+        case 0x1e02: return s < 255 ? s + 1 : 255;
+        case 0x1e03: return s ? s - 1 : 0;
+        case 0x150a: return ~s & 255;
+        case 0x8507: return (s + 1) & 255;
+        case 0x8508: return (s - 1) & 255;
+        default: return s;
+        }
+    }
+
+    bool fragment(int x, int y, float depth, bool front, const fpsim::Machine& m, int l) {
+        Target z;
+        if (!zeta(z)) return false;
+        uint32_t zs = z.on ? read_zs(z, uint32_t(x), uint32_t(y)) : 0;
+        const bool z24 = z.bpp == 4;
+        const float dmax = z24 ? 16777215.0f : 65535.0f;
+        const uint32_t dbits = uint32_t(std::lround(std::fmin(std::fmax(depth, 0.0f), 1.0f) * dmax));
+        // alpha test on colour 0
+        if (st_[n::kAlphaFuncEnable / 4]) {
+            const float ref = float(st_[n::kAlphaFuncRef / 4] & 255) / 255.0f;
+            if (!cmp(st_[n::kAlphaFuncFunc / 4], fpsim::half_round(m.color[0][l][3]), ref)) return true;
+        }
+        const uint32_t face = front || !st_[n::kStencil / 4 + 8] ? 0 : 8;
+        const bool stencil = z24 && st_[n::kStencil / 4 + face];
+        const uint32_t* sf = &st_[n::kStencil / 4 + face];
+        const uint32_t s = zs & 255, ref = sf[3] & 255, fmask = sf[4] & 255, wmask = sf[1] & 255;
+        auto put_stencil = [&](uint32_t op) {
+            if (!stencil) return;
+            const uint32_t ns = stencil_op(op, s, ref);
+            zs = (zs & ~wmask) | (ns & wmask);
+        };
+        if (stencil && !cmp(sf[2], float(ref & fmask), float(s & fmask))) {
+            put_stencil(sf[5]);
+            write_zs(z, uint32_t(x), uint32_t(y), zs);
+            return true;
+        }
+        if (z.on && st_[n::kDepthTestEnable / 4]) {
+            const uint32_t old = z24 ? zs >> 8 : zs;
+            if (!cmp(st_[n::kDepthFunc / 4], float(dbits), float(old))) {
+                put_stencil(sf[6]);
+                if (stencil) write_zs(z, uint32_t(x), uint32_t(y), zs);
+                return true;
+            }
+            if (st_[n::kDepthWriteEnable / 4]) zs = z24 ? (dbits << 8) | (zs & 255) : dbits;
+        }
+        put_stencil(sf[7]);
+        if (z.on) write_zs(z, uint32_t(x), uint32_t(y), zs);
+        for (uint32_t i = 0; i < 4; ++i) {
+            Target t;
+            if (!target(i, t)) return false;
+            if (!t.on) continue;
+            const uint32_t en = st_[n::kRtEnable / 4];
+            const uint32_t src = en & n::kRtEnableMrt ? i : 0;
+            float c[4];
+            for (int k = 0; k < 4; ++k) c[k] = m.color[src][l][k];
+            uint32_t mask;
+            const uint32_t cm = st_[n::kColorMask / 4];
+            // NV30 has no MRT masks or blend enables (0x036c / 0x0370 are fog there): colour 0's apply (UNVERIFIED)
+            if (i == 0 || !cfg.curie) mask = (cm >> 16 & 1) | (cm >> 7 & 2) | (cm << 2 & 4) | (cm >> 21 & 8);
+            else {
+                const uint32_t mm = st_[n::kMrtColorMask / 4] >> (4 * i);
+                mask = (mm >> 1 & 1) | (mm >> 1 & 2) | (mm >> 1 & 4) | (mm << 3 & 8);
+            }
+            const bool blend = i == 0 || !cfg.curie ? st_[n::kBlendFuncEnable / 4] & 1 : st_[n::kMrtBlendEnable / 4] >> i & 1;
+            if (blend) blend_px(t, uint32_t(x), uint32_t(y), c);
+            write_px(t, uint32_t(x), uint32_t(y), c, mask);
+        }
+        return true;
+    }
+
+    float factor(uint32_t f, const float* s, const float* d, const float* k, int comp) const {
+        const float sa = s[3], da = d[3];
+        switch (f) {
+        case 0x0000: return 0;
+        case 0x0001: return 1;
+        case 0x0300: return s[comp];
+        case 0x0301: return 1 - s[comp];
+        case 0x0302: return sa;
+        case 0x0303: return 1 - sa;
+        case 0x0304: return da;
+        case 0x0305: return 1 - da;
+        case 0x0306: return d[comp];
+        case 0x0307: return 1 - d[comp];
+        case 0x0308: return comp == 3 ? 1 : std::fmin(sa, 1 - da);
+        case 0x8001: return k[comp];
+        case 0x8002: return 1 - k[comp];
+        case 0x8003: return k[3];
+        case 0x8004: return 1 - k[3];
+        default: return 0;
+        }
+    }
+    void blend_px(const Target& t, uint32_t x, uint32_t y, float* c) {
+        float d[4];
+        read_px(t, x, y, d);
+        float s[4];
+        for (int k = 0; k < 4; ++k) {
+            s[k] = c[k];
+            if (t.bpp <= 4) s[k] = std::fmin(std::fmax(s[k], 0.0f), 1.0f);
+        }
+        const uint32_t bc = st_[n::kBlendColor / 4];
+        const float kc[4] = {float(bc >> 16 & 255) / 255.0f, float(bc >> 8 & 255) / 255.0f, float(bc & 255) / 255.0f,
+                             float(bc >> 24) / 255.0f};
+        const uint32_t sfac = st_[n::kBlendFuncSrc / 4], dfac = st_[n::kBlendFuncDst / 4], eq = st_[n::kBlendEquation / 4];
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t fs = k == 3 ? sfac >> 16 : sfac & 0xffff, fd = k == 3 ? dfac >> 16 : dfac & 0xffff;
+            const uint32_t e = cfg.curie && k == 3 ? eq >> 16 : eq & 0xffff;
+            const float a = s[k] * factor(fs, s, d, kc, k), b = d[k] * factor(fd, s, d, kc, k);
+            switch (e) {
+            case 0x8006: c[k] = a + b; break;
+            case 0x8007: c[k] = std::fmin(s[k], d[k]); break;
+            case 0x8008: c[k] = std::fmax(s[k], d[k]); break;
+            case 0x800a: c[k] = a - b; break;
+            case 0x800b: c[k] = b - a; break;
+            default: c[k] = a + b; break;
+            }
+        }
+    }
+
+    // --- textures ---
+
+    static uint32_t tex_bpp(uint32_t code) {
+        switch (code) {
+        case n::kTexL8: return 1;
+        case n::kTexA1R5G5B5: case n::kTexA4R4G4B4: case n::kTexR5G6B5: case n::kTexA8L8: case n::kTexZ16: case n::kTexA16: return 2;
+        case n::kTexA8R8G8B8: case n::kTexZ24: case n::kTexA16L16: return 4;
+        case n::kTexRgba16F: return 8;
+        case n::kTexRgba32F: return 16;
+        default: return 0;
+        }
+    }
+    // Texel components as the swizzle word numbers them (3 - field): component 0 is bits 0.. of the texel (blue of
+    // A8R8G8B8), of float formats the first element in memory (nv30_format.c SWZ_SRC_*)
+    bool fetch_texel(uint32_t code, const std::vector<uint8_t>& mem, uint64_t a, float c[4]) const {
+        const bool be = cfg.gpu_be;
+        auto u8 = [&](uint64_t o) { return o < mem.size() ? mem[o] : uint8_t(0); };
+        auto u16 = [&](uint64_t o) { return be ? uint16_t(u8(o) << 8 | u8(o + 1)) : uint16_t(u8(o) | u8(o + 1) << 8); };
+        switch (code) {
+        case n::kTexL8: c[0] = c[1] = c[2] = c[3] = float(u8(a)) / 255.0f; return true;
+        case n::kTexA8L8: {
+            const uint32_t p = u16(a);
+            c[0] = c[1] = c[2] = float(p & 255) / 255.0f, c[3] = float(p >> 8) / 255.0f;
+            return true;
+        }
+        case n::kTexR5G6B5: {
+            const uint32_t p = u16(a);
+            c[3] = 1, c[2] = float(p >> 11) / 31.0f, c[1] = float(p >> 5 & 63) / 63.0f, c[0] = float(p & 31) / 31.0f;
+            return true;
+        }
+        case n::kTexA1R5G5B5: {
+            const uint32_t p = u16(a);
+            c[3] = float(p >> 15), c[2] = float(p >> 10 & 31) / 31.0f, c[1] = float(p >> 5 & 31) / 31.0f, c[0] = float(p & 31) / 31.0f;
+            return true;
+        }
+        case n::kTexA4R4G4B4: {
+            const uint32_t p = u16(a);
+            for (int k = 0; k < 4; ++k) c[k] = float(p >> (4 * k) & 15) / 15.0f;
+            return true;
+        }
+        case n::kTexA8R8G8B8: {
+            const uint32_t p = rd32(mem, a, be);
+            for (int k = 0; k < 4; ++k) c[k] = float(p >> (8 * k) & 255) / 255.0f;
+            return true;
+        }
+        case n::kTexRgba16F:
+            for (int k = 0; k < 4; ++k) c[k] = half_to_float(u16(a + 2 * k));
+            return true;
+        case n::kTexRgba32F:
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t b = rd32(mem, a + 4 * k, be);
+                std::memcpy(&c[k], &b, 4);
+            }
+            return true;
+        case n::kTexZ24: {
+            const uint32_t p = rd32(mem, a, be);
+            c[0] = c[1] = c[2] = c[3] = float(p >> 8) / 16777215.0f;
+            return true;
+        }
+        case n::kTexZ16: c[0] = c[1] = c[2] = c[3] = float(u16(a)) / 65535.0f; return true;
+        default: return false;
+        }
+    }
+    static float wrap(uint32_t mode, float s, uint32_t size, int* i0, int* i1, float* frac, bool linear) {
+        // returns texel indices for nearest (i0) or the linear pair; modes per rnndb TEX_WRAP: 1 repeat, 2 mirrored
+        // repeat, 3 clamp to edge, 4 clamp to border, 5 clamp
+        const float sz = float(size);
+        float u = s * sz;
+        if (linear) u -= 0.5f;
+        float fl = std::floor(u);
+        *frac = u - fl;
+        int a = int(fl), b = a + 1;
+        if (!linear) a = int(std::floor(s * sz)), b = a;
+        auto fix = [&](int v) {
+            const int n2 = int(size);
+            switch (mode) {
+            case 1: return ((v % n2) + n2) % n2;
+            case 2: {
+                int p = ((v % (2 * n2)) + 2 * n2) % (2 * n2);
+                return p < n2 ? p : 2 * n2 - 1 - p;
+            }
+            case 4: return v < 0 || v >= n2 ? -1 : v;
+            default: return v < 0 ? 0 : v >= n2 ? n2 - 1 : v;
+            }
+        };
+        *i0 = fix(a), *i1 = fix(b);
+        return u;
+    }
+
+    void sample(uint32_t unit, uint8_t op, const float (*co)[4], const float (*a1)[4], const float (*a2)[4], float (*res)[4]) {
+        const uint32_t* tw = &st_[(n::kTexOffset + 0x20 * unit) / 4];
+        const uint32_t off = tw[0], fmt = tw[1], wr = tw[2], en = tw[3], swz = tw[4], filt = tw[5], npot = tw[6];
+        const uint32_t size1 = cfg.curie ? st_[n::kTexSize1 / 4 + unit] : 0;
+        if (!(en & (cfg.curie ? n::kTexEnable40 : n::kTexEnable30))) {
+            for (int l = 0; l < 4; ++l) res[l][0] = res[l][1] = res[l][2] = 0, res[l][3] = 1; // UNVERIFIED
+            return;
+        }
+        if (!cfg.curie) return void(fail("NV30 textures are not modelled"));
+        const uint32_t code = fmt >> 8 & 0x1f, bpp = tex_bpp(code);
+        if (!bpp) return void(fail("texture format " + hex(code)));
+        if ((fmt & 3) == 0 || (fmt & 3) == 3) return void(fail("texture DMA select"));
+        const std::vector<uint8_t>& mem = (fmt & 3) == 2 ? gart : vram;
+        const uint32_t dims = fmt >> 4 & 15;
+        const bool cube = fmt & n::kTexCubic, linear_layout = fmt & n::kTexLinear, rect = fmt & n::kTexRect;
+        const uint32_t levels = fmt >> 16 & 15, w0 = npot >> 16, h0 = npot & 0xffff, d0 = size1 >> 20;
+        const uint32_t pitch = size1 & 0xffff;
+        if (linear_layout && !pitch) return void(fail("linear texture without a pitch"));
+        if (!linear_layout && ((w0 & (w0 - 1)) || (h0 & (h0 - 1)))) return void(fail("swizzled texture of non power of two size"));
+        // level offsets as nv30_miptree.c lays them out
+        auto level_size = [&](uint32_t lv, uint32_t& w, uint32_t& h, uint32_t& dd) {
+            w = std::max(1u, w0 >> lv), h = std::max(1u, h0 >> lv), dd = std::max(1u, (dims == 3 ? d0 : 1) >> lv);
+        };
+        uint64_t layer_size = 0;
+        std::vector<uint64_t> lvoff(levels ? levels : 1);
+        for (uint32_t lv = 0; lv < lvoff.size(); ++lv) {
+            uint32_t w, h, dd;
+            level_size(lv, w, h, dd);
+            lvoff[lv] = layer_size;
+            layer_size += uint64_t(linear_layout ? pitch : w * bpp) * h * dd;
+        }
+        if (cube && !linear_layout) layer_size = (layer_size + 127) & ~127ull;
+        const uint32_t minf = filt >> 16 & 15, magf = filt >> 24 & 15;
+        const uint32_t wrap_s = wr & 0xff, wrap_t = wr >> 8 & 15, wrap_r = wr >> 16 & 15, rcomp = wr >> 28;
+        for (int l = 0; l < 4; ++l) {
+            float s = co[l][0], t = co[l][1], r = co[l][2], q = co[l][3];
+            if (op == fpsim::isa::kTxp) s /= q, t /= q, r /= q;
+            uint32_t layer = 0;
+            float ref = r;
+            if (cube) {
+                const float ax = std::fabs(s), ay = std::fabs(t), az = std::fabs(r);
+                float ma, sc, tc;
+                if (ax >= ay && ax >= az) layer = s >= 0 ? 0 : 1, ma = ax, sc = s >= 0 ? -r : r, tc = -t;
+                else if (ay >= az) layer = t >= 0 ? 2 : 3, ma = ay, sc = s, tc = t >= 0 ? r : -r;
+                else layer = r >= 0 ? 4 : 5, ma = az, sc = r >= 0 ? s : -s, tc = -t;
+                s = (sc / ma + 1) * 0.5f, t = (tc / ma + 1) * 0.5f;
+            }
+            if (rect) s /= float(w0), t /= float(h0);
+            // level of detail from the quad's derivatives
+            float lod = 0;
+            if (op == fpsim::isa::kTxlNv40) lod = a1[l][0];
+            else {
+                auto coord = [&](int ln, int k) {
+                    float v = co[ln][k];
+                    if (op == fpsim::isa::kTxp) v /= co[ln][3];
+                    return v;
+                };
+                float dsx = (coord(l | 1, 0) - coord(l & 2, 0)) * float(rect ? 1 : w0), dtx = (coord(l | 1, 1) - coord(l & 2, 1)) * float(rect ? 1 : h0);
+                float dsy = (coord((l & 1) | 2, 0) - coord(l & 1, 0)) * float(rect ? 1 : w0), dty = (coord((l & 1) | 2, 1) - coord(l & 1, 1)) * float(rect ? 1 : h0);
+                if (op == fpsim::isa::kTxd)
+                    dsx = a1[l][0] * float(w0), dtx = a1[l][1] * float(h0), dsy = a2[l][0] * float(w0), dty = a2[l][1] * float(h0);
+                const float rho = std::max(std::sqrt(dsx * dsx + dtx * dtx), std::sqrt(dsy * dsy + dty * dty));
+                lod = rho > 0 ? std::log2(rho) : -1000.0f;
+                if (op == fpsim::isa::kTxb) lod += a1[l][0];
+            }
+            const int bias = int(int16_t(uint16_t((filt & 0x1fff) << 3))) >> 3;
+            lod += float(bias) / 256.0f;
+            const float min_lod = float(en >> 19 & 0xfff) / 256.0f, max_lod = float(en >> 7 & 0xfff) / 256.0f;
+            lod = std::fmin(std::fmax(lod, min_lod), max_lod);
+            const bool mag = lod <= 0;
+            const uint32_t f = mag ? (magf == 2 ? 2u : 1u) : minf;
+            const bool lin = f == 2 || f == 4 || f == 6;
+            const bool mip = f >= 3 && levels > 1;
+            const bool mip_lin = f == 5 || f == 6;
+            float out[4] = {};
+            auto at_level = [&](uint32_t lv, float* o) {
+                uint32_t w, h, dd;
+                level_size(lv, w, h, dd);
+                int si0, si1, ti0 = 0, ti1 = 0, ri0 = 0, ri1 = 0;
+                float fs, ft = 0, fr = 0;
+                wrap(wrap_s, s, w, &si0, &si1, &fs, lin);
+                if (dims >= 2) wrap(wrap_t, t, h, &ti0, &ti1, &ft, lin);
+                if (dims == 3) wrap(wrap_r, r, dd, &ri0, &ri1, &fr, lin);
+                auto texel = [&](int x, int y, int zz, float* c) {
+                    if (x < 0 || y < 0 || zz < 0) {
+                        const uint32_t bc = tw[7];
+                        for (int k = 0; k < 4; ++k) c[k] = float(bc >> (8 * k) & 255) / 255.0f; // UNVERIFIED: unswizzled ARGB
+                        return;
+                    }
+                    const uint64_t base = off + layer * layer_size + lvoff[lv];
+                    const uint64_t idx = linear_layout ? uint64_t(zz) * pitch * h + uint64_t(y) * pitch + uint64_t(x) * bpp
+                                                       : uint64_t(n::swizzle_index(uint32_t(x), uint32_t(y), uint32_t(zz), w, h, dd)) * bpp;
+                    if (!fetch_texel(code, mem, base + idx, c)) fail("texel fetch");
+                };
+                if (!lin) return texel(si0, ti0, ri0, o);
+                float acc[4] = {};
+                for (int corner = 0; corner < (dims == 3 ? 8 : dims == 2 ? 4 : 2); ++corner) {
+                    const float wgt = (corner & 1 ? fs : 1 - fs) * (dims >= 2 ? (corner & 2 ? ft : 1 - ft) : 1) *
+                                      (dims == 3 ? (corner & 4 ? fr : 1 - fr) : 1);
+                    float c[4];
+                    texel(corner & 1 ? si1 : si0, corner & 2 ? ti1 : ti0, corner & 4 ? ri1 : ri0, c);
+                    for (int k = 0; k < 4; ++k) acc[k] += wgt * c[k];
+                }
+                std::memcpy(o, acc, sizeof(acc));
+            };
+            if (!mip || mag) at_level(0, out);
+            else {
+                const float lv = std::fmin(std::fmax(lod, 0.0f), float(levels - 1));
+                if (!mip_lin) at_level(uint32_t(std::lround(lv)), out); // UNVERIFIED: nearest level rounding
+                else {
+                    const uint32_t l0 = uint32_t(lv), l1 = std::min(l0 + 1, levels - 1);
+                    float c0[4], c1[4];
+                    at_level(l0, c0), at_level(l1, c1);
+                    for (int k = 0; k < 4; ++k) out[k] = c0[k] + (lv - float(l0)) * (c1[k] - c0[k]);
+                }
+            }
+            if ((code == n::kTexZ24 || code == n::kTexZ16) && rcomp) {
+                // depth compare of r with the texel: functions in the order of GL's never..always from 0
+                static const uint32_t kFn[8] = {0x200, 0x204, 0x202, 0x206, 0x201, 0x205, 0x203, 0x207};
+                const float v = cmp(kFn[rcomp & 7], ref, out[0]) ? 1.0f : 0.0f;
+                out[0] = out[1] = out[2] = out[3] = v;
+            }
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t sh = n::kSwzShift[c], src = swz >> (8 + sh) & 3, comp = 3 - (swz >> sh & 3);
+                res[l][c] = src == n::kSwzZero ? 0.0f : src == n::kSwzOne ? 1.0f : out[comp];
+            }
+        }
+    }
+};
+
+} // namespace nv40model
