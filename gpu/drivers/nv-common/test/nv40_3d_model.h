@@ -1142,7 +1142,9 @@ private:
             static const uint8_t kCodes[][3] = {{0x06, n::kTexA8R8G8B8, 0}, {0x12, n::kTexA8R8G8B8, 1}, {0x05, n::kTexR5G6B5, 0},
                                                 {0x11, n::kTexR5G6B5, 1},   {0x04, n::kTexA4R4G4B4, 0}, {0x1d, n::kTexA4R4G4B4, 1},
                                                 {0x02, n::kTexA1R5G5B5, 0}, {0x10, n::kTexA1R5G5B5, 1}, {0x00, n::kTexL8, 0},
-                                                {0x13, n::kTexL8, 1},       {0x1a, n::kTexA8L8, 0},     {0x20, n::kTexA8L8, 1}};
+                                                {0x13, n::kTexL8, 1},       {0x1a, n::kTexA8L8, 0},     {0x20, n::kTexA8L8, 1},
+                                                {0x2a, n::kTexZ24, 0},      {0x2b, n::kTexZ24, 1},      {0x2c, n::kTexZ16, 0},
+                                                {0x2d, n::kTexZ16, 1}};
             const uint32_t c30 = fmt >> 8 & 0xff;
             code = 0;
             for (const auto& k : kCodes)
@@ -1179,6 +1181,8 @@ private:
         if (cube && !linear_layout) layer_size = (layer_size + 127) & ~127ull;
         const uint32_t minf = filt >> 16 & 15, magf = filt >> 24 & 15;
         const uint32_t wrap_s = wr & 0xff, wrap_t = wr >> 8 & 15, wrap_r = wr >> 16 & 15, rcomp = wr >> 28;
+        const bool depth_fmt = code == n::kTexZ24 || code == n::kTexZ16;
+        static const uint32_t kFn[8] = {0x200, 0x204, 0x202, 0x206, 0x201, 0x205, 0x203, 0x207}; // RCOMP to GL functions
         for (int l = 0; l < 4; ++l) {
             float s = co[l][0], t = co[l][1], r = co[l][2], q = co[l][3];
             if (op == fpsim::isa::kTxp) s /= q, t /= q, r /= q;
@@ -1231,6 +1235,7 @@ private:
                 if (dims >= 2) wrap(wrap_t, t, h, &ti0, &ti1, &ft, lin);
                 if (dims == 3) wrap(wrap_r, r, dd, &ri0, &ri1, &fr, lin);
                 auto texel = [&](int x, int y, int zz, float* c) {
+                    if (depth_fmt && rcomp && (x < 0 || y < 0 || zz < 0)) return void(fail("border of a depth texture compared (UNVERIFIED)"));
                     if (x < 0 || y < 0 || zz < 0) {
                         const uint32_t bc = tw[7];
                         for (int k = 0; k < 4; ++k) c[k] = float(bc >> (8 * k) & 255) / 255.0f; // UNVERIFIED: unswizzled ARGB
@@ -1240,6 +1245,8 @@ private:
                     const uint64_t idx = linear_layout ? uint64_t(zz) * pitch * h + uint64_t(y) * pitch + uint64_t(x) * bpp
                                                        : uint64_t(n::swizzle_index(uint32_t(x), uint32_t(y), uint32_t(zz), w, h, dd)) * bpp;
                     if (!fetch_texel(code, mem, base + idx, c)) fail("texel fetch");
+                    // depth compare of r with each texel before filtering (UNVERIFIED: as GL allows and the software pipe does)
+                    if (depth_fmt && rcomp) c[0] = c[1] = c[2] = c[3] = cmp(kFn[rcomp & 7], ref, c[0]) ? 1.0f : 0.0f;
                 };
                 if (!lin) return texel(si0, ti0, ri0, o);
                 float acc[4] = {};
@@ -1263,14 +1270,9 @@ private:
                     for (int k = 0; k < 4; ++k) out[k] = c0[k] + (lv - float(l0)) * (c1[k] - c0[k]);
                 }
             }
-            if ((code == n::kTexZ24 || code == n::kTexZ16) && rcomp) {
-                // depth compare of r with the texel: functions in the order of GL's never..always from 0
-                static const uint32_t kFn[8] = {0x200, 0x204, 0x202, 0x206, 0x201, 0x205, 0x203, 0x207};
-                const float v = cmp(kFn[rcomp & 7], ref, out[0]) ? 1.0f : 0.0f;
-                out[0] = out[1] = out[2] = out[3] = v;
-            }
             for (int c = 0; c < 4; ++c) {
                 const uint32_t sh = n::kSwzShift[c], src = swz >> (8 + sh) & 3, comp = 3 - (swz >> sh & 3);
+                if (depth_fmt && !rcomp && src == n::kSwzTexel) return void(fail("depth texture sampled without comparison (RSX: 0)"));
                 res[l][c] = src == n::kSwzZero ? 0.0f : src == n::kSwzOne ? 1.0f : out[comp];
             }
         }

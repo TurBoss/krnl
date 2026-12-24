@@ -45,10 +45,12 @@ struct Key {
     bool pcoord_flip = false; // point coordinate origin lower left: t = 1 - t of the hardware's upper left one
     Remap remap[4] = {};
     bool fp32_out = false;    // NV4x FP32 targets: colours from R0, R2-R4 with FP_CONTROL 0x40 (H exports are FP16)
+    uint16_t unnorm = 0;      // NV3x units of linear textures (rectangle codes): normalized s, t scaled by the size
 };
 
 // Uniform component patched into the program: words[word] takes component comp of vec4 index of buffer buf
 enum class Conv : uint8_t { kFloat, kInt, kBool }; // as is, i32 to float, non-zero to 1.0
+constexpr uint16_t kTexSizeBuf = 0xfff0; // Patch::buf: the width (comp 0) or height (comp 1) of texture unit index
 struct Patch {
     uint32_t word = 0;
     uint16_t buf = 0;

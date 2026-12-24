@@ -568,6 +568,17 @@ bool Isel::tex(uint32_t i, uint32_t d) {
     } else {
         c.swz = sw;
     }
+    if (key.unnorm >> in.unit & 1) { // rectangle codes address texels: s, t times the size, patched in at draw time
+        if (in.target != ir::TexTarget::k1D && in.target != ir::TexTarget::k2D && in.target != ir::TexTarget::kShadow1D &&
+            in.target != ir::TexTarget::kShadow2D)
+            return fail("texture target of a linear texture (NV30)");
+        Opnd sz = immop(1.0f);
+        for (uint8_t k = 0; k < 2; ++k) sz.c[k].uniform = true, sz.c[k].buf = kTexSizeBuf, sz.c[k].bits = in.unit, sz.c[k].comp = k;
+        const uint32_t sc = reg();
+        put(op(isa::kMov, sc, 0xf, c));
+        put(op(isa::kMul, sc, 3, regop(sc), sz));
+        c = regop(sc);
+    }
     const uint8_t cmask = static_cast<uint8_t>((1u << ncoord) - 1);
     Inst x;
     x.unit = in.unit, x.dst = d, x.mask = 0xf;

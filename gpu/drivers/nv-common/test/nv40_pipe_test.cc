@@ -984,6 +984,80 @@ void case_float_exact(PipeFmt fmt) {
     g_float_exact = false;
 }
 
+// Shadow samplers: a depth buffer written through the CPU, sampled with each comparison, nearest and linear
+// (compare before filtering), projected, swizzled to luminance; never / always as remap constants
+Tex depth_texture(PipeFmt fmt, uint32_t w, uint32_t h, const std::function<double(uint32_t, uint32_t)>& depth) {
+    Tex t;
+    P::Texture& c = t.card;
+    const uint32_t bpe = P::fmt_info(fmt).bytes;
+    c.fmt = fmt, c.target = abi::PipeTexTarget::k2D, c.width = w, c.height = h, c.levels = 1, c.driver_zs = true;
+    const uint64_t bytes = dev()->pipe_zs_size(dev(), fmt, w, h, w * bpe);
+    check(bytes != 0, "pipe_zs_size");
+    c.mem = {alloc(bytes, dev()->pipe_zs_align(dev(), fmt, w, h, w * bpe)), bytes};
+    t.ref = c;
+    t.ref.driver_zs = false, t.ref.pitch = w * bpe, t.ref.mem = {alloc(uint64_t{w} * bpe * h), uint64_t{w} * bpe * h};
+    std::vector<uint8_t> rows(size_t{w} * h * bpe);
+    for (uint32_t y = 0; y < h; ++y)
+        for (uint32_t x = 0; x < w; ++x) {
+            const double v = depth(x, y);
+            uint8_t* p = &rows[(size_t{y} * w + x) * bpe];
+            if (bpe == 2) {
+                const uint16_t b = uint16_t(std::lround(v * 65535.0));
+                std::memcpy(p, &b, 2);
+            } else {
+                const uint32_t b = uint32_t(std::lround(v * 16777215.0)) | uint32_t(rnd() & 255) << 24; // stencil above
+                std::memcpy(p, &b, 4);
+            }
+        }
+    check(dev()->pipe_tex_write(dev(), c, 0, 0, 0, 0, w, h, rows.data()), "pipe_tex_write depth");
+    std::memcpy(&g_ref[t.ref.mem.vram], rows.data(), rows.size());
+    return t;
+}
+void case_shadow(PipeFmt zfmt) {
+    for (int proj = 0; proj < 2; ++proj) {
+        Prog pr;
+        const char* fs = proj ? "uniform sampler2DShadow s; varying vec4 v;\nvoid main() { gl_FragColor = shadow2DProj(s, v); }\n"
+                              : "uniform sampler2DShadow s; varying vec4 v;\nvoid main() { gl_FragColor = shadow2D(s, v.xyz); }\n";
+        if (!program(pr, "attribute vec4 pos; attribute vec4 tc; varying vec4 v;\nvoid main() { v = tc; gl_Position = pos; }\n", fs)) return;
+        const double fx = frand(0.1f, 0.4f), fy = frand(0.1f, 0.4f);
+        // a ramp under a small wave: no flat area where a reference ties with several texels at once
+        const Tex dt = depth_texture(zfmt, 32, 16, [&](uint32_t x, uint32_t y) {
+            return 0.25 + 0.012 * x + 0.015 * y + 0.02 * std::sin(x * fx) * std::cos(y * fy);
+        });
+        Scene sc;
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kB8G8R8A8Unorm);
+        sc.clear(abi::kPipeClearColor, {0.2f, 0.4f, 0.6f, 0.8f});
+        for (uint32_t i = 0; i < 8; ++i) {
+            // a quad per comparison over a band of the target, texcoords beyond [0, 1] for the wraps, the reference a plane
+            const float y0 = -1.0f + 0.25f * float(i), y1 = y0 + 0.25f;
+            std::vector<float> pos = {-1, y0, 0, 1, 1, y0, 0, 1, 1, y1, 0, 1, -1, y0, 0, 1, 1, y1, 0, 1, -1, y1, 0, 1};
+            std::vector<float> tc;
+            const float r0 = frand(0.05f, 0.95f), r1 = frand(0.05f, 0.95f), r2 = frand(0.05f, 0.95f);
+            // corners off the texel grid: pixel centres exactly on a texel edge flip the nearest texel on rounding
+            const float corner[4][3] = {{-0.1537f, -0.0917f, r0}, {1.1291f, -0.0917f, r1}, {1.1291f, 1.1063f, r2}, {-0.1537f, 1.1063f, r0 + r2 - r1}};
+            for (int k : {0, 1, 2, 0, 2, 3}) {
+                const float w = proj ? frand(0.5f, 2.0f) : 1.0f;
+                tc.insert(tc.end(), {corner[k][0] * w, corner[k][1] * w, corner[k][2] * w, w});
+            }
+            sc.vbuf(0, buf(pos), 16), sc.vbuf(1, buf(tc), 16);
+            sc.st.nattrib = 0;
+            sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float), sc.attrib("tc", 1, PipeFmt::kR32G32B32A32Float);
+            P::Sampler smp;
+            smp.compare = i;
+            smp.min = smp.mag = rnd() & 1 ? abi::PipeFilter::kLinear : abi::PipeFilter::kNearest;
+            smp.mip = abi::PipeMipFilter::kNone;
+            const abi::PipeWrap wr = rnd() & 1 && g_cfg->curie ? abi::PipeWrap::kRepeat : abi::PipeWrap::kClampToEdge; // NV3x: edge only
+            smp.wrap[0] = smp.wrap[1] = wr;
+            sc.tex.clear();
+            static const uint8_t kLum[4] = {abi::kPipeSwzR, abi::kPipeSwzR, abi::kPipeSwzR, abi::kPipeSwz1};
+            sc.sampler("s", dt, smp, i & 1 ? kLum : nullptr);
+            sc.draw(PipePrim::kTriangles, 6);
+        }
+        compare(sc, proj ? "shadow projected" : "shadow", 0);
+    }
+}
+
 void case_indices() {
     Prog pr;
     if (!program(pr, kVsColor, kFsColor)) return;
@@ -1073,6 +1147,8 @@ void run_device(const DevCfg& c, uint32_t seed) {
     run("float exact FP16", [] { case_float_exact(PipeFmt::kR16G16B16A16Float); });
     run("float exact FP32", [] { case_float_exact(PipeFmt::kR32G32B32A32Float); });
     run("float exact R32", [] { case_float_exact(PipeFmt::kR32Float); });
+    run("shadow", [] { case_shadow(PipeFmt::kZ24UnormS8Uint); });
+    run("shadow Z16", [] { case_shadow(PipeFmt::kZ16Unorm); });
 }
 
 } // namespace
