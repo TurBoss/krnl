@@ -92,6 +92,8 @@ struct Machine {
     // Results
     std::map<uint32_t, uint32_t> vary[kMaxLanes];   // st_var index -> value
     std::map<uint32_t, uint32_t> tile[kMaxLanes];   // tile byte offset -> raw channel bits (tile_store)
+    std::map<uint32_t, uint32_t> stack[kMaxLanes];  // thread-private stack: byte offset -> word
+    int32_t stack_dwords = 0;                       // reserved by stack_adjust
     uint32_t depth[kMaxLanes] = {};
     bool depth_written[kMaxLanes] = {};
     bool killed[kMaxLanes] = {};
@@ -562,6 +564,46 @@ struct Machine {
                     if (!v) ne |= 1u << l;
                 }
                 exec = ne;
+            } else if ((op8 == 0x35 || op8 == 0xb5) && w.peek(16, 4) == 0) {
+                sized(6, 8, 47); // stack_load / stack_store (applegpu.py:5204), byte offsets (agx_lower_spill.c:41)
+                w.get(0, 8), w.get(16, 4);
+                const bool store = op8 == 0xb5;
+                const uint32_t fmt = static_cast<uint32_t>(w.get(8, 2) | w.get(50, 2) << 2), mask = static_cast<uint32_t>(w.get(52, 4));
+                const uint32_t rv = static_cast<uint32_t>(w.get(10, 6) | w.get(40, 2) << 6);
+                const bool r32 = w.get(49, 1), ot = w.get(24, 1);
+                const int64_t off = sext(w.get(20, 4) | w.get(32, 4) << 4 | w.get(56, 8) << 8, 16);
+                const uint32_t slot = static_cast<uint32_t>(w.get(30, 1));
+                if (w.get(26, 1) != 1 || w.get(36, 3) != 0 || w.get(44, 3) != 4) fail("stack constants");
+                if (!ot) fail("stack offset from a register not modelled");
+                if (fmt != 2 || !r32) fail("stack format not modelled");
+                for (uint32_t l = 0; l < lanes && err.empty(); ++l) {
+                    if (!active(l)) continue;
+                    uint32_t k = 0;
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        if (!(mask >> c & 1)) continue;
+                        const int64_t a = off + 4 * k;
+                        if (a < 0 || a + 4 > int64_t{stack_dwords} * 4) { fail("stack access beyond the adjusted size"); break; }
+                        const uint32_t h = rv + 2 * k;
+                        if (store) {
+                            check_pending(h, 32);
+                            stack[l][static_cast<uint32_t>(a)] = g32(h, l);
+                        } else {
+                            auto it = stack[l].find(static_cast<uint32_t>(a));
+                            write({h, 32}, l, it != stack[l].end() ? it->second : 0xdeadbeefu);
+                        }
+                        ++k;
+                    }
+                }
+                if (!store)
+                    for (uint32_t c = 0, k = 0; c < 4; ++c)
+                        if (mask >> c & 1) pending[slot].push_back(rv + 2 * k), pending[slot].push_back(rv + 2 * k + 1), ++k;
+            } else if (op8 == 0xb5 && w.peek(16, 4) == 1) {
+                sized(6, 8, 47); // stack_adjust (applegpu.py:5273, agx_pack.c:1156)
+                w.get(0, 8), w.get(16, 4);
+                if (w.get(24, 2) != 1 || w.get(8, 2) || w.get(26, 1) != 1 || w.get(36, 3) != 2 || w.get(44, 3) || w.get(50, 6))
+                    fail("stack_adjust constants");
+                stack_dwords += static_cast<int32_t>(sext(w.get(20, 4) | w.get(32, 4) << 4 | w.get(56, 8) << 8, 16));
+                if (stack_dwords < 0) fail("stack_adjust below 0");
             } else if (op7 == 0x05 || op7 == 0x45) {
                 sized(6, 8, 47); // device_load / device_store (applegpu.py:4896)
                 w.get(0, 7);

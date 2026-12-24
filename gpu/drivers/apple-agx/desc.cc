@@ -616,11 +616,17 @@ void Usc::shader(uint64_t code, bool loads_varyings, UscStage stage) {
     good &= k.ok;
 }
 
-void Usc::registers(uint32_t gprs, bool fragment, bool linked) {
+void Usc::registers(uint32_t gprs, bool fragment, bool linked, uint32_t spill_dwords) {
     Pack k = put(4);
     k.f(0, 8, 0x8d);
     k.groups(8, 5, gprs, 8); // 16-bit registers (agx_compile.h:149)
     k.b(13, fragment);
+    // agx_linker.c:195, agx_scratch.c:57-70: 1 + log2 of the 8-dword units rounded up, at most 15
+    if (spill_dwords) {
+        uint32_t units = (spill_dwords + 7) / 8, log = 0;
+        while ((1u << log) < units) ++log;
+        k.f(18, 4, 1 + log < 15 ? 1 + log : 15);
+    }
     k.f(24, 8, linked ? 1u : 0u); // agx_linker.c:196; background and end-of-tile programs 0 (agx_bg_eot.c:278)
     good &= k.ok;
 }

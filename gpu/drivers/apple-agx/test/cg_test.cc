@@ -220,6 +220,7 @@ struct Opts {
     bool expect_fail = false;
     uint32_t back = 0; // back facing lanes
     int mutations = 0; // mutation check: bit flips of executed instructions
+    int scratch = -1;  // 1: registers must spill to the stack, 0: they must not
 };
 
 struct Outcome {
@@ -475,6 +476,7 @@ void run_fs(const char* name, const sh::Module& m, const Key& key, Env& env, con
     }
     EXPECT(ok, "compile failed: %s", p.error ? p.error : "?");
     if (!ok) return;
+    EXPECT(opt.scratch < 0 || (p.scratch_dwords > 0) == (opt.scratch > 0), "scratch %u dwords", p.scratch_dwords);
     FsRun fr(m, key, env, opt, p);
     EXPECT(fr.reference(), "interp create");
     Outcome r;
@@ -521,6 +523,7 @@ void run_vs(const char* name, const sh::Module& m, const Key& key, Env& env, con
     }
     EXPECT(ok, "compile failed: %s", p.error ? p.error : "?");
     if (!ok) return;
+    EXPECT(opt.scratch < 0 || (p.scratch_dwords > 0) == (opt.scratch > 0), "scratch %u dwords", p.scratch_dwords);
     auto vid = [](uint32_t l) { return 3 * l + 1; };
     auto iid = [&](uint32_t l) { return iid_div ? l / iid_div : 2u; };
     // IR side
@@ -1082,8 +1085,8 @@ void t_fs_multi_rt() {
 }
 
 void t_fs_pressure() {
-    // many values live at once: within the register file, and beyond it refused
-    for (uint32_t n : {28u, 40u}) {
+    // many values live at once: within the register file, and beyond it spilled to the stack
+    for (uint32_t n : {28u, 40u, 90u}) {
         sh::Module m = fs_module();
         const uint32_t a = m.input(sh::Sem::kGeneric, 0);
         const uint32_t o = m.output(sh::Sem::kColor, 0);
@@ -1094,10 +1097,66 @@ void t_fs_pressure() {
         m.emit(Op::kMov, O(o), R(s));
         Env e;
         Opts op;
-        op.expect_fail = n == 40;
         op.tol = 1e-6f;
-        run_fs(n == 40 ? "fs pressure refused" : "fs pressure", m, key_rts(), e, op);
+        op.scratch = n > 28;
+        op.mutations = n == 40 ? 60 : 0;
+        run_fs(n == 28 ? "fs pressure" : n == 40 ? "fs pressure spilled" : "fs pressure spilled 90", m, key_rts(), e, op);
     }
+    // spilled values across a loop, an if with discard and texture results
+    sh::Module m = fs_module();
+    const uint32_t a = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t o = m.output(sh::Sem::kColor, 0);
+    constexpr uint32_t n = 36;
+    const uint32_t t = m.temp(n), s = m.temp(), c = m.temp(), x = m.temp();
+    m.sampler(0, sh::TexTarget::k2D);
+    for (uint32_t i = 0; i < n; ++i) m.emit(Op::kMad, D(t + i), I(a), sh::msrc(m.imm_f(float(i), 0.25f, -float(i), 1.5f)), I(a, sh::swz(3, 2, 1, 0)));
+    m.emit(Op::kMov, D(c, 0x1), sh::msrc(m.imm_u(0, 0, 0, 0)));
+    m.emit(Op::kMov, D(s), R(t + n - 1));
+    m.emit(Op::kLoop);
+    m.emit(Op::kIGe, D(x, 0x1), X(c), sh::msrc(m.imm_u(3, 3, 3, 3)));
+    m.emit(Op::kIf, {}, X(x));
+    m.emit(Op::kBreak);
+    m.emit(Op::kEndIf);
+    for (uint32_t i = 0; i < n; i += 5) m.emit(Op::kMad, D(s), R(s), sh::msrc(m.imm_f(0.5f, 0.5f, 0.5f, 0.5f)), R(t + i));
+    m.emit(Op::kIAdd, D(c, 0x1), X(c), sh::msrc(m.imm_u(1, 1, 1, 1)));
+    m.emit(Op::kEndLoop);
+    sh::Inst& tx = m.emit(Op::kTex, D(x), I(a));
+    tx.unit = 0, tx.target = sh::TexTarget::k2D;
+    m.emit(Op::kSlt, D(c, 0x1), R(x, sh::swz_rep(0)), sh::msrc(m.imm_f(-100.0f, 0, 0, 0)));
+    m.emit(Op::kIf, {}, X(c));
+    m.emit(Op::kKill);
+    m.emit(Op::kEndIf);
+    for (uint32_t i = 0; i < n; ++i) m.emit(Op::kAdd, D(s), R(s), R(t + i, sh::swz(2, 3, 0, 1)));
+    m.emit(Op::kAdd, O(o), R(s), R(x));
+    Env e;
+    Opts op;
+    op.tol = 1e-5f;
+    op.scratch = 1;
+    op.mutations = 60;
+    run_fs("fs pressure spilled control flow", m, key_rts(), e, op);
+}
+
+void t_vs_pressure() {
+    sh::Module m;
+    m.stage = sh::Stage::kVertex;
+    const uint32_t a0 = m.input(sh::Sem::kGeneric, 0);
+    const uint32_t vid = m.input(sh::Sem::kVertexId, 0);
+    const uint32_t p = m.output(sh::Sem::kPosition, 0), v0 = m.output(sh::Sem::kGeneric, 0);
+    constexpr uint32_t n = 44;
+    const uint32_t t = m.temp(n), s = m.temp(), f = m.temp();
+    m.emit(Op::kI2F, D(f), sh::isrc(vid, sh::swz_rep(0)));
+    for (uint32_t i = 0; i < n; ++i) m.emit(Op::kMad, D(t + i), I(a0), sh::msrc(m.imm_f(float(i), 0.5f, 1.0f / float(i + 1), -2.0f)), R(f));
+    m.emit(Op::kMov, D(s), R(t + 3));
+    for (uint32_t i = 0; i < n; ++i) m.emit(Op::kAdd, D(s), R(s), R(t + n - 1 - i, sh::swz(3, 1, 0, 2)));
+    m.emit(Op::kMov, O(p), R(s));
+    m.emit(Op::kMul, O(v0), R(t), R(t + n - 1));
+    Key k;
+    k.attribs[0].used = true, k.attribs[0].stride = 16;
+    Env e;
+    Opts op;
+    op.tol = 1e-5f;
+    op.scratch = 1;
+    run_vs("vs pressure spilled", m, k, e, op);
 }
 
 // ---- random programs: typed temps (0-3 float, 4-7 int), control flow, relative access
@@ -1452,6 +1511,7 @@ int main(int argc, char** argv) {
         t_fs_multi_rt();
         t_fs_pressure();
         t_vs_basic();
+        t_vs_pressure();
         t_vs_formats();
         t_vs_tex_cf();
     }

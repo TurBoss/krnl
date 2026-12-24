@@ -1099,7 +1099,7 @@ bool compile(const gpu::shader::Module& m, const Key& key, Program& out) {
         out.varyings.clear();
         out.error = nullptr;
         out.kills = out.writes_depth = out.derivs = out.reads_tib = false;
-        out.tex_units = out.vs_slots = out.gprs = 0;
+        out.tex_units = out.vs_slots = out.gprs = out.scratch_dwords = 0;
         cg::Lir L;
         cg::Isel s(m, key, out, L, mode >= 1, mode >= 2);
         if (!s.run()) {

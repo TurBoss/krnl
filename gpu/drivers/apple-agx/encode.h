@@ -70,6 +70,7 @@ struct Pass {
     gpu::Vec<uint8_t> scissors;   // desc::kScissorBytes each
     gpu::Vec<uint8_t> depth_bias; // desc::kDepthBiasBytes each
     uint32_t draws = 0;
+    uint32_t scratch_vs = 0, scratch_fs = 0; // largest Program::scratch_dwords of the draws
 };
 
 // Depth/stencil load and store of a pass for the render command (agx_pipe.c:1244-1356)
@@ -97,6 +98,9 @@ struct PassWords {
     uint32_t partial_bg_counts = 0;
     Zls zls;
     bool process_empty_tiles = false; // a clear is stored: tiles without draws run the programs too
+    // Stack of spilled registers per thread in dwords: the render command's vertex and fragment helper programs
+    // and scratch buffers have to provide it (agx_scratch.c), 0 when no program spills
+    uint32_t scratch_vs = 0, scratch_fs = 0;
 };
 
 // False with why set for targets the encoder cannot render to

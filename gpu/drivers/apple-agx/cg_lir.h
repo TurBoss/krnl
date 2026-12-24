@@ -37,6 +37,8 @@ enum class LOp : uint8_t {
     kTex,     // d group, s0 coords group, s1 lod (kV16), s2 compare ref
     kStTile,  // s0 group, aux fmt, aux2 mask, aux3 offset
     kLdTile,  // d group, aux fmt, aux2 mask, aux3 offset
+    kSpill,   // stack_store s0 at byte offset aux
+    kFill,    // stack_load d from byte offset aux (wait slot 0)
     kZs,      // s0
     kDiscard, // sample_mask 0xff, 0
     kWaitPix, // aux i, aux2 j
@@ -78,6 +80,7 @@ struct Lir {
     uint32_t fixed_until = 0; // instructions before this index read the preloaded vertex shader registers
     uint32_t end_at = 0;      // first instruction of the output stores, where kExit leads
     bool any_cf = false;      // r0l is used
+    uint32_t spill_bytes = 0; // stack bytes of spilled registers
     uint32_t new_vreg() {
         (void)vregs.push(VReg{});
         return static_cast<uint32_t>(vregs.size() - 1);

@@ -514,6 +514,7 @@ void t_draw_end_to_end(bool blend) {
     check_eq("no depth target: no ZLS", w.zls.control | w.zls.z_base | w.zls.pixels, 0);
     check_eq("background object values", w.zls.bg_vals, 0x300);
     check("nothing cleared, empty tiles skipped", !w.process_empty_tiles);
+    check_eq("no spilled registers: no scratch", w.scratch_vs | w.scratch_fs, 0);
 }
 
 // texture_load as the descriptor decoded by hand (cmdbuf.xml:283) selects: texel (x, y) of its first level

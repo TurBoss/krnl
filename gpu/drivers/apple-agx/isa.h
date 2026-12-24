@@ -140,6 +140,12 @@ public:
     void device_store(MemFmt fmt, uint32_t mask, Src r, Src base, Src offset, bool offset_unsigned, uint32_t shift,
                       uint32_t slot);
 
+    // Thread-private stack of spilled registers (applegpu.py:5204-5286 fields, agx_pack.c:1119-1173 constants):
+    // mask's elements at byte offset off (agx_lower_spill.c:41), after stack_adjust reserved dwords
+    void stack_store(MemFmt fmt, uint32_t mask, Src r, uint32_t off);
+    void stack_load(MemFmt fmt, uint32_t mask, Dst r, uint32_t off, uint32_t slot);
+    void stack_adjust(int32_t dwords);
+
     // Coefficient register interpolation into count (1-4) consecutive registers from d; with persp the result is
     // divided by coefficient register w (applegpu.py:4686)
     void iter(Dst d, uint32_t count, uint32_t cf, bool persp, uint32_t w_cf);

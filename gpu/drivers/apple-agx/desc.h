@@ -292,7 +292,8 @@ public:
     void sampler(uint32_t start, uint32_t count, uint64_t buffer);
     void shared(const Shared& s);
     void shader(uint64_t code, bool loads_varyings, UscStage stage); // code: 32-bit offset from the USC code base
-    void registers(uint32_t gprs, bool fragment, bool linked = true); // gprs: 16-bit registers
+    // gprs: 16-bit registers; spill_dwords: Program::scratch_dwords
+    void registers(uint32_t gprs, bool fragment, bool linked = true, uint32_t spill_dwords = 0);
     void no_preshader();
     void fragment_props(const FragmentProps& p);
     bool ok() const { return good && !o.failed(); }

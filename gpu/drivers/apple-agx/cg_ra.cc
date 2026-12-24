@@ -63,6 +63,7 @@ struct Ra {
     Vec<uint32_t> block_of, bfirst, blast;
     BitRows use, def, live_in, live_out;
     Vec<uint32_t> start, end, phys;
+    uint32_t fail_at = kNoV, fail_n = 0; // allocation ran out of registers at this instruction for fail_n of them
 
     Ra(Lir& l, Program& o) : L(l), out(o) {}
     bool fail(const char* w) {
@@ -239,7 +240,10 @@ struct Ra {
                     ok = busy[j] < static_cast<int64_t>(u.s) && !(fixed && (j == kVsVertexIdReg || j == kVsInstanceIdReg));
                 if (ok) break;
             }
-            if (r + u.n > isa::kGprs) return fail("register pressure beyond 127 registers: spilling is not implemented");
+            if (r + u.n > isa::kGprs) {
+                fail_at = u.s, fail_n = u.n;
+                return fail("register pressure beyond 127 registers");
+            }
             for (uint32_t j = 0; j < u.n; ++j) {
                 busy[r + j] = u.e;
                 phys[u.first + j] = r + j;
@@ -271,6 +275,11 @@ struct Ra {
 
     bool encode() {
         isa::Emitter e(out.code);
+        // agx_compile.c:3415-3418: 40 bytes more than the spill slots, in dwords aligned to 4
+        if (L.spill_bytes) {
+            out.scratch_dwords = ((L.spill_bytes + 3) / 4 + 10 + 3) & ~3u;
+            e.stack_adjust(static_cast<int32_t>(out.scratch_dwords));
+        }
         if (L.any_cf) e.mov_imm(isa::d16(0), 0);
         // registers read before any write on some path start as 0, as the IR's temps
         live_in.each(0, [&](uint32_t v) { e.mov_imm(isa::d32(phys[v]), 0); });
@@ -326,6 +335,8 @@ struct Ra {
             }
             case LOp::kStTile: e.st_tile(static_cast<isa::MemFmt>(i.aux), i.aux2, isa::r32(phys[i.s[0].v]), i.aux3); break;
             case LOp::kLdTile: e.ld_tile(static_cast<isa::MemFmt>(i.aux), i.aux2, isa::d32(phys[i.d]), i.aux3); break;
+            case LOp::kSpill: e.stack_store(isa::MemFmt::kI32, 1, isa::r32(phys[i.s[0].v]), i.aux); break;
+            case LOp::kFill: e.stack_load(isa::MemFmt::kI32, 1, isa::d32(phys[i.d]), i.aux, 0); break;
             case LOp::kZs: e.zs_emit_depth(phys[i.s[0].v]); break;
             case LOp::kDiscard: e.sample_mask(0xff, 0); break;
             case LOp::kWaitPix: e.wait_pix(i.aux, i.aux2); break;
@@ -364,13 +375,131 @@ struct Ra {
     }
 };
 
+// Spilling: when the scan finds no registers, registers live there with the farthest interval end move to stack
+// slots. Each def stores after it (async ones after their wait), each use loads into a new register before it, and
+// allocation runs again. Groups read as a whole (texture coordinates, tile stores) stay in registers.
+struct Spills {
+    Vec<uint32_t> slot; // per register: byte offset + 1 once spilled
+    Vec<uint8_t> keep;  // per register: stays in a register (spilled ones, spill temporaries)
+    bool grow(uint32_t nv) { return slot.resize(nv) && keep.resize(nv); }
+};
+
+bool choose(const Lir& L, const Ra& ra, Spills& sp, Vec<uint32_t>& victims, const char*& why) {
+    Vec<uint8_t> whole;
+    if (!whole.resize(L.groups.size()) || !sp.grow(static_cast<uint32_t>(L.vregs.size()))) return why = "out of memory", false;
+    for (const LInst& i : L.code)
+        if ((i.op == LOp::kTex || i.op == LOp::kStTile) && i.s[0].k == Opd::K::kV && L.vregs[i.s[0].v].group != kNoV)
+            whole[L.vregs[i.s[0].v].group] = 1;
+    const uint32_t s = ra.fail_at;
+    Vec<uint32_t> cand;
+    for (uint32_t v = 0; v < ra.nv; ++v) {
+        if (ra.start[v] == kNoV || ra.start[v] > s || ra.end[v] <= s || ra.end[v] - ra.start[v] < 2 || sp.keep[v]) continue;
+        const uint32_t g = L.vregs[v].group;
+        if (g != kNoV && whole[g]) continue;
+        if (!cand.push(v)) return why = "out of memory", false;
+    }
+    const uint32_t need = ra.fail_n > 4 ? ra.fail_n : 4;
+    for (uint32_t k = 0; k < need && cand.size(); ++k) {
+        size_t best = 0;
+        for (size_t j = 1; j < cand.size(); ++j)
+            if (ra.end[cand[j]] > ra.end[cand[best]]) best = j;
+        if (!victims.push(cand[best])) return why = "out of memory", false;
+        cand[best] = cand.back();
+        cand.pop();
+    }
+    if (!victims.size()) return why = "register pressure beyond 127 registers with nothing left to spill", false;
+    return true;
+}
+
+bool rewrite(Lir& L, const Ra& ra, Spills& sp, const Vec<uint32_t>& victims, const char*& why) {
+    Vec<uint8_t> now;
+    if (!now.resize(L.vregs.size())) return why = "out of memory", false;
+    for (uint32_t v : victims) {
+        if (L.spill_bytes + 4 > 0x8000) return why = "spill slots beyond the 16-bit stack offset", false;
+        sp.slot[v] = L.spill_bytes + 1, sp.keep[v] = 1, now[v] = 1;
+        L.spill_bytes += 4;
+    }
+    Vec<LInst> code;
+    Vec<uint32_t> after_wait;
+    bool ok = true;
+    auto temp = [&]() {
+        const uint32_t t = L.new_vreg();
+        ok &= sp.grow(static_cast<uint32_t>(L.vregs.size()));
+        sp.keep[t] = 1;
+        return t;
+    };
+    auto put = [&](LOp op, uint32_t d, Opd a, uint32_t aux) {
+        LInst i;
+        i.op = op, i.d = d, i.s[0] = a, i.aux = aux;
+        ok &= code.push(i);
+    };
+    auto store = [&](uint32_t v) { put(LOp::kSpill, kNoV, ov(v), sp.slot[v] - 1); };
+    auto flush = [&]() {
+        for (uint32_t v : after_wait) store(v);
+        after_wait.clear();
+    };
+    uint32_t fixed = kNoV, end_at = kNoV;
+    for (uint32_t k = 0; k < L.code.size() && ok; ++k) {
+        if (k == L.fixed_until) {
+            fixed = static_cast<uint32_t>(code.size());
+            // Read before written on some path: the slot starts as 0, as the register would
+            for (uint32_t v : victims)
+                if (ra.live_in.get(0, v)) {
+                    const uint32_t t = temp();
+                    put(LOp::kMovImm, t, {}, 0);
+                    put(LOp::kSpill, kNoV, ov(t), sp.slot[v] - 1);
+                }
+        }
+        if (k == L.end_at) end_at = static_cast<uint32_t>(code.size());
+        LInst in = L.code[k];
+        if (in.op == LOp::kStop && after_wait.size()) put(LOp::kWait, kNoV, {}, 0), flush();
+        uint32_t filled_v[4], filled_t[4], nf = 0;
+        for (uint32_t j = 0; j < 4; ++j) {
+            Opd& o = in.s[j];
+            if ((o.k != Opd::K::kV && o.k != Opd::K::kV16) || o.v >= now.size() || !now[o.v]) continue;
+            uint32_t t = kNoV;
+            for (uint32_t f = 0; f < nf; ++f)
+                if (filled_v[f] == o.v) t = filled_t[f];
+            if (t == kNoV) {
+                t = temp();
+                put(LOp::kFill, t, {}, sp.slot[o.v] - 1);
+                put(LOp::kWait, kNoV, {}, 0);
+                filled_v[nf] = o.v, filled_t[nf++] = t;
+            }
+            o.v = t;
+        }
+        ok &= code.push(in);
+        const bool async = in.op == LOp::kLoad || in.op == LOp::kTex;
+        defs(L, in, [&](uint32_t v) {
+            if (v >= now.size() || !now[v]) return;
+            if (async) ok &= after_wait.push(v);
+            else store(v);
+        });
+        if (in.op == LOp::kWait) flush();
+    }
+    if (!ok) return why = "out of memory", false;
+    L.code.clear();
+    for (const LInst& i : code)
+        if (!L.code.push(i)) return why = "out of memory", false;
+    L.fixed_until = fixed != kNoV ? fixed : static_cast<uint32_t>(code.size());
+    L.end_at = end_at != kNoV ? end_at : static_cast<uint32_t>(code.size());
+    return true;
+}
+
 } // namespace
 
 bool allocate_and_emit(Lir& lir, Program& out) {
-    Ra ra(lir, out);
-    if (ra.run()) return true;
-    out.error = ra.why;
-    return false;
+    Spills sp;
+    for (;;) {
+        Ra ra(lir, out);
+        if (ra.run()) return true;
+        const char* why = ra.why;
+        Vec<uint32_t> victims;
+        if (ra.fail_at == kNoV || !choose(lir, ra, sp, victims, why) || !rewrite(lir, ra, sp, victims, why)) {
+            out.error = why;
+            return false;
+        }
+    }
 }
 
 } // namespace fb::apple_agx::cg

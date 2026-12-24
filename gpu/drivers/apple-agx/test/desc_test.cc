@@ -458,6 +458,13 @@ void t_usc() {
         0x88, 0x00,                                     // no preshader
         0x58, 0xf3, 0x02, 0x00,                         // early z, unk 2 = 1, unk 3 = 0xf, unk 4 = 2
     });
+    // spill size bucket at 18: 1 + log2 of 8-dword units (agx_scratch.c:57-70)
+    for (const auto& [dw, bucket] : {std::pair<uint32_t, uint32_t>{0, 0}, {8, 1}, {9, 2}, {20, 3}, {32, 3}, {36, 4}, {1u << 20, 15}}) {
+        gpu::Vec<uint8_t> r;
+        desc::Usc ur(r);
+        ur.registers(16, false, true, dw);
+        check_eq("usc spill size", (r[2] >> 2 | r[3] << 6) & 0xf, bucket);
+    }
     gpu::Vec<uint8_t> o2;
     desc::Usc bad(o2);
     bad.uniform(500, 64, 0x1000);

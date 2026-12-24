@@ -89,6 +89,7 @@ struct Program {
     gpu::Vec<Varying> varyings; // VS: written slots; FS: read slots (from kFsCfFirst)
     uint32_t vs_slots = 0;      // VS: slots written, position in 0..3
     uint32_t gprs = 0;          // 32-bit registers used, r0 included
+    uint32_t scratch_dwords = 0; // stack reserved for spilled registers (stack_adjust), 0 without
     bool kills = false, writes_depth = false, derivs = false;
     bool reads_tib = false;     // FS: reads or partially writes the tile buffer (translucent pass)
     uint32_t tex_units = 0;     // highest texture unit + 1

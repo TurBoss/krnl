@@ -25,7 +25,7 @@ shader IR (`gpu/core/shader`), encoders of the descriptors and command words, im
 | `isa.h`, `isa.cc` | `fb::apple_agx::isa::Emitter`: byte encoder, short/long forms by the length bit |
 | `compiler.h` | `compile(Module, Key, Program)`: shader ABI, uniforms, varyings, keys |
 | `cg_lir.h`, `cg.cc` | Selection to a scalar LIR of 32-bit virtual registers, constants and uniform layout |
-| `cg_ra.cc` | Per-lane CFG liveness, linear scan over r1-r127 (groups consecutive), encoding |
+| `cg_ra.cc` | Per-lane CFG liveness, linear scan over r1-r127 (groups consecutive), spilling to the stack, encoding |
 | `desc.h`, `desc.cc` | Texture, render target (PBE), sampler, border, scissor, depth bias, varying (CF) bindings, PPP state, VDM stream (state, draws, barrier, link, terminate), USC words |
 | `format.h`, `format.cc` | `abi::PipeFmt` to hardware channels, type, sampling and store swizzles, tile buffer format |
 | `layout.h`, `layout.cc` | GPU tiled, twiddled and linear miptrees, compression metadata, CPU tile/detile, tile buffer layout |
@@ -44,7 +44,8 @@ shader IR (`gpu/core/shader`), encoders of the descriptors and command words, im
 left out: instructions whose skipped effect changes nothing, bits outside the fields the interpreter decodes, and flips
 under which the instruction alone computes the same on eight register files (four from a small value pool, so that
 equal operands occur, four random). Random programs fold every temp and the array into the outputs. Gates: 85% of
-the directed and 80% of the random flips; at 2026-12-24 92% (303/330) and 88% (2587/2929). Before, counting every
+the directed and 80% of the random flips; at 2026-12-24 94% (421/450, with spilled programs) and 88% (2589/2929).
+At the introduction 92% (303/330) and 88% (2587/2929); before, counting every
 bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
 
 ## Shader ABI
@@ -68,6 +69,12 @@ bit of every executed instruction: 72% (236/330) and 46% (1139/2500).
   masks are the `st_tile` mask; RGB10A2, RG11B10F and RGB9E5 cannot be masked (layout.h) and are written whole
   from the loaded value. Reading or keeping tile contents makes the pass type translucent (agx_linker.c:219-226).
   The blend constant is `UniformKind::kBlendColor`, clamped to the target's kind.
+- Spilling: when the linear scan runs out of registers, the single registers live there with the farthest interval
+  end get 4-byte stack slots; defs store after them (loads and texture results after their wait), uses load into
+  new registers before them, and allocation runs again. Groups read as a whole stay in registers. The program starts
+  with `stack_adjust` of the slots plus 40 bytes in dwords aligned to 4 (agx_compile.c:3415-3418), the USC registers
+  word carries the spill size bucket (agx_linker.c:195), passes report the largest stack per stage
+  (`PassWords::scratch_vs/fs`).
 - Uniforms: `Program::uniforms` names each 32-bit word (constant, constant buffer word, buffer address, texture
   size). Past 256 words the compiler loads constant buffer words, then materialises constants with moves.
 
@@ -121,8 +128,7 @@ sin/cos by `sin_pt_1`/`sin_pt_2` after reduction to [0, 4).
 
 Refused with an error: Txd, Tg4, Lodq, offsets of sampled lookups, multisampled and buffer textures, memory,
 images, atomics, VoteAny, interpolation ops, per-sample inputs, clip/cull distance, layer and viewport outputs,
-geometry/tessellation/compute stages, register pressure past 127 registers (no spilling yet), logic ops on sRGB
-targets.
+geometry/tessellation/compute stages, logic ops on sRGB targets.
 
 ## Open before attach_pipe
 
@@ -131,6 +137,8 @@ targets.
   background USC address, 4 into the others), ZLS words, tiled vertex buffer and buffer manager; the backend memory
   model (pass memory, shader heap window, gpu-srv buffers in the UAT).
 - Lossless compression of targets and depth (kept off while the CPU copies tile and detile).
+- Spilled programs: the render command's vertex and fragment helper programs and the per-core scratch buffer that
+  back the stack (Mesa agx_scratch.c with the libagx helper), sized from `PassWords::scratch_vs/fs`.
 
 ## UNVERIFIED
 
@@ -159,3 +167,7 @@ targets.
   (16-bit integers zero-extended for F16 targets), `fadd` with a 16-bit source as the f16 to f32 conversion, the
   translucent pass types, `bitop` truth tables 0x3 and 0xc as undefined; float targets with a logic op stay unblended
   (GL), where `sw_pipe` blends them.
+- Spilling: `stack_store`/`stack_load` offsets in bytes (agx_lower_spill.c:41; applegpu counts memory indices in
+  elements elsewhere), their constants i1 1, i2 0, i5 4, `stack_adjust` in dwords with Mesa's 40 extra bytes and its
+  constants, the spill size bucket of the USC registers word, unwritten stack slots (the interpreter returns a
+  pattern; registers read before written start as 0, so their slots are stored 0 first).

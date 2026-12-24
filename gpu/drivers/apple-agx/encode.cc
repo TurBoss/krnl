@@ -464,7 +464,7 @@ bool vs_usc(const Gpu& g, const Variant& v, const Uniforms& un, const Bindings& 
     desc::Shared none; // agx_usc_shared_none
     u.shared(none);
     u.shader(code, false, desc::UscStage::kVertex);
-    u.registers(2 * v.prog.gprs, false);
+    u.registers(2 * v.prog.gprs, false, true, v.prog.scratch_dwords);
     u.no_preshader();
     return finish_usc(g, u, words, off, why);
 }
@@ -479,7 +479,7 @@ bool fs_usc(const Gpu& g, const Variant& v, const Uniforms& un, const Bindings& 
     bind_uniforms(u, un);
     u.shared(tib_shared(tib));
     u.shader(code, true, desc::UscStage::kFragment);
-    u.registers(2 * v.prog.gprs, true);
+    u.registers(2 * v.prog.gprs, true, true, v.prog.scratch_dwords);
     desc::FragmentProps fp;
     fp.early_z = !v.prog.kills && !v.prog.writes_depth; // agx_linker.c:201
     u.fragment_props(fp);
@@ -979,7 +979,7 @@ bool pass_begin(const pp::State& st, Pass& p, const char** why) {
         if (!p.height || st.zs.height < p.height) p.height = st.zs.height;
     }
     if (!p.width || !p.height) return fail(why, "no render target");
-    p.vdm.clear(), p.scissors.clear(), p.depth_bias.clear(), p.draws = 0;
+    p.vdm.clear(), p.scissors.clear(), p.depth_bias.clear(), p.draws = 0, p.scratch_vs = p.scratch_fs = 0;
     p.clear = 0, p.clear_depth = 1.0f, p.clear_stencil = 0;
     return tib_of(st, p.tib, why);
 }
@@ -1167,6 +1167,8 @@ bool draw(const Gpu& g, Pass& p, const pp::State& st, const pp::Draw& d, const c
         !desc::vdm_draw(dr, p.vdm))
         return fail(why, "VDM words");
     ++p.draws;
+    if (vp.scratch_dwords > p.scratch_vs) p.scratch_vs = vp.scratch_dwords;
+    if (fp.scratch_dwords > p.scratch_fs) p.scratch_fs = fp.scratch_dwords;
     return true;
 }
 
@@ -1219,6 +1221,7 @@ bool pass_end(const Gpu& g, Pass& p, PassWords& w, const char** why) {
     for (uint32_t i = 0; i < p.ncolor; ++i)
         if (p.color[i].valid()) targets |= 1u << i;
     const uint32_t clear = p.clear & abi::kPipeClearColor ? targets : 0u;
+    w.scratch_vs = p.scratch_vs, w.scratch_fs = p.scratch_fs;
     w.process_empty_tiles = p.clear != 0; // agx_pipe.c:1404: a clear that is stored, every target is
     return background(g, p, targets & ~clear, clear, w.bg_usc, w.bg_counts, why) &&
            background(g, p, targets, 0, w.partial_bg_usc, w.partial_bg_counts, why) && zls(g, p, w.zls, why);

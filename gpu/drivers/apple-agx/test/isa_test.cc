@@ -69,6 +69,12 @@ static void test_encodings() {
     // i32 (2), PBE 7, r40 (half 80: 16 and 1 << 6), 2D multisampled
     expect_bytes("block_image_store ms", [](Emitter& e) { e.block_image_store(MemFmt::kI32, 7, 40, TexDim::k2DMs); },
                  {0xb1, 0xa0, 0x00, 0x80, 0x07, 0x4c, 0x00, 0x01, 0x09, 0x00});
+    // agx_pack.c:1140-1150 with R = register half, O = byte offset, F i32, L set
+    expect_bytes("stack_store", [](Emitter& e) { e.stack_store(MemFmt::kI32, 0x1, r32(3), 0x124); },
+                 {0xb5, 0x1a, 0x40, 0x05, 0x02, 0xc0, 0x12, 0x01});
+    expect_bytes("stack_load", [](Emitter& e) { e.stack_load(MemFmt::kI32, 0x3, d32(40), 8, 1); },
+                 {0x35, 0x42, 0x80, 0x45, 0x00, 0xc1, 0x32, 0x00});
+    expect_bytes("stack_adjust", [](Emitter& e) { e.stack_adjust(14); }, {0xb5, 0x00, 0xe1, 0x05, 0x20, 0x80, 0x00, 0x00});
 }
 
 static agxsim::Machine run(const gpu::Vec<uint8_t>& code, agxsim::Machine m) {
@@ -221,6 +227,33 @@ static void test_memory() {
     mb.ureg[0] = 0x0004, mb.ureg[1] = 1;
     mb = run(bad, mb);
     check("missing wait detected", !mb.err.empty());
+
+    // spill and fill through the stack: per-lane values survive, accesses past the reserved size fault
+    gpu::Vec<uint8_t> sc;
+    Emitter es(sc);
+    es.stack_adjust(4);
+    es.get_sr(d32(2), Sr::kThreadPosInGridX);
+    es.iadd(d32(3), r32(2), imm8(7));
+    es.stack_store(MemFmt::kI32, 0x3, r32(2), 4);
+    es.mov_imm(d32(2), 0), es.mov_imm(d32(3), 0);
+    es.stack_load(MemFmt::kI32, 0x3, d32(4), 4, 0);
+    es.wait(0);
+    finish(es);
+    agxsim::Machine ms;
+    ms.lanes = 4;
+    for (uint32_t l = 0; l < 4; ++l) ms.sr_pos[0][l] = 10 * l;
+    ms = run(sc, ms);
+    check("stack runs", ms.err.empty());
+    if (!ms.err.empty()) std::printf("  %s\n", ms.err.c_str());
+    for (uint32_t l = 0; l < 4; ++l) check("stack round trip", ms.g32(8, l) == 10 * l && ms.g32(10, l) == 10 * l + 7);
+    gpu::Vec<uint8_t> so;
+    Emitter eo(so);
+    eo.stack_adjust(2);
+    eo.stack_store(MemFmt::kI32, 0x1, r32(2), 8);
+    finish(eo);
+    agxsim::Machine mo;
+    mo = run(so, mo);
+    check("stack overflow detected", !mo.err.empty());
 }
 
 static void test_float_imm() {

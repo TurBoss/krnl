@@ -420,6 +420,57 @@ void Emitter::device_store(MemFmt fmt, uint32_t mask, Src r, Src base, Src offse
     device_mem(_out, true, fmt, mask, r, base, offset, offset_unsigned, shift, slot);
 }
 
+namespace {
+
+// Long form always, as Mesa: i1 1 at 26, i2 0 at 36, i5 4 at 44
+void stack_mem(gpu::Vec<uint8_t>& out, bool store, MemFmt fmt, uint32_t mask, uint32_t rv, bool r32, uint32_t off,
+               uint32_t slot) {
+    Word w;
+    const uint32_t f = static_cast<uint32_t>(fmt);
+    w.set(0, 8, store ? 0xb5 : 0x35);
+    w.set(8, 2, f & 3u);
+    w.set(50, 2, f >> 2);
+    w.set(10, 6, rv & 63u);
+    w.set(40, 2, rv >> 6);
+    w.set(49, 1, r32);
+    w.set(20, 4, off & 15u);
+    w.set(32, 4, (off >> 4) & 15u);
+    w.set(56, 8, (off >> 8) & 0xffu);
+    w.set(24, 1, 1);
+    w.set(26, 1, 1);
+    w.set(30, 1, slot);
+    w.set(44, 3, 4);
+    w.set(47, 1, 1);
+    w.set(52, 4, mask);
+    put(out, w, 8);
+}
+
+} // namespace
+
+void Emitter::stack_store(MemFmt fmt, uint32_t mask, Src r, uint32_t off) {
+    stack_mem(_out, true, fmt, mask, r.half(), r.size != Size::k16, off, 0);
+}
+
+void Emitter::stack_load(MemFmt fmt, uint32_t mask, Dst r, uint32_t off, uint32_t slot) {
+    stack_mem(_out, false, fmt, mask, r.size == Size::k16 ? r.n : r.n * 2u, r.size != Size::k16, off, slot);
+}
+
+// agx_pack.c:1156-1171: i1 1 at 26, i2 2 at 36, constants 1 at 16 and 24
+void Emitter::stack_adjust(int32_t dwords) {
+    const uint32_t v = static_cast<uint32_t>(dwords) & 0xffffu;
+    Word w;
+    w.set(0, 8, 0xb5);
+    w.set(16, 4, 1);
+    w.set(24, 2, 1);
+    w.set(26, 1, 1);
+    w.set(36, 3, 2);
+    w.set(47, 1, 1);
+    w.set(20, 4, v & 15u);
+    w.set(32, 4, (v >> 4) & 15u);
+    w.set(56, 8, v >> 8);
+    put(_out, w, 8);
+}
+
 // applegpu.py:4686: D at 9 (type at 8, extension at 56, count at 30), I at 16, J at 24
 void Emitter::iter(Dst d, uint32_t count, uint32_t cf, bool persp, uint32_t w_cf) {
     Word w;
