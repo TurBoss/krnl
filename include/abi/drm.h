@@ -458,7 +458,7 @@ enum class PipeLevel : uint32_t {
 };
 
 constexpr uint32_t kPipeFeatHw           = 1u << 0;  // draws execute on the GPU
-constexpr uint32_t kPipeFeatVertexHw     = 1u << 1;  // vertex programs execute on the GPU (else gpu-srv runs them)
+constexpr uint32_t kPipeFeatVertexHw     = 1u << 1;  // vertex programs execute on the GPU (else the CPU runs them: gpu-srv or the driver)
 constexpr uint32_t kPipeFeatFallback     = 1u << 2;  // shaders beyond the hardware limits run in software, not fail
 constexpr uint32_t kPipeFeatFlowControl  = 1u << 3;  // dynamic branches and loops
 constexpr uint32_t kPipeFeatVsTexture    = 1u << 4;
