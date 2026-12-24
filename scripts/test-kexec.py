@@ -84,8 +84,10 @@ def test(build, ovmf, directory, q35, arm, linux, el2=False):
         (root / "other").write_bytes(other)
         failures.append(("other", -6))
     disk = directory / "disk.img"
+    # The image is there twice, good and corrupt.
+    size_mib = max(96 if arm else 64, 2 * image.stat().st_size // (1 << 20) + 32)
     subprocess.run([shutil.which("mke2fs") or "/sbin/mke2fs", "-q", "-t", "ext2",
-                    "-F", "-d", root, disk, "96M" if arm else "64M"], check=True)
+                    "-F", "-d", root, disk, f"{size_mib}M"], check=True)
     machine = "q35" if q35 else "pc"
     cpus = 4 if q35 else 2
     disk_device = "ide-hd,bus=ide.0,drive=hd0" if q35 else "virtio-blk-pci,drive=hd0,disable-modern=on"
