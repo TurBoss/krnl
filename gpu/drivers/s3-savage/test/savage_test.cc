@@ -81,15 +81,22 @@ void open_card(CardKind k) {
     g_rig.depth_for = nullptr;
     if (k == kSavage3D) g_rig.depth_for = [](PipeFmt) { return PipeFmt::kZ16Unorm; };
     // one filter for minification and magnification, linear between levels with linear in them; the Savage3D has one
-    // wrap mode for s and t; the stencil needs the alpha test off
+    // wrap mode for s and t; the stencil needs the alpha test off. One scene in four keeps the noted ones for the
+    // software draws; without levels to filter between the card has one filter and no note.
     g_rig.scene = [k](P::State& st, P::Fixed& f) {
+        const bool soft = one_in(4);
         for (P::TexBinding& b : st.tex[1]) {
             P::Sampler& m = b.samp;
+            if (soft) {
+                const uint32_t top = b.tex.levels ? b.tex.levels - 1u : 0u, first = std::min(b.tex.base_level, top);
+                if (m.mip == abi::PipeMipFilter::kNone || std::min(b.tex.max_level, top) <= first) m.mag = m.min;
+                continue;
+            }
             if (m.mip == abi::PipeMipFilter::kLinear) m.min = abi::PipeFilter::kLinear;
             m.mag = m.min;
             if (k == kSavage3D) m.wrap[1] = m.wrap[0];
         }
-        if (st.ds.stencil) f.alpha_func = PipeCompare::kAlways;
+        if (!soft && st.ds.stencil) f.alpha_func = PipeCompare::kAlways;
     };
     g_rig.open = [k] { open_card(k); };
     g_rig.fragment = [](const P::State&, uint32_t, const emu::Color&, const emu::Color*, emu::Color&) { return false; }; // test_env is not run
@@ -200,6 +207,7 @@ void test_notes() {
     run("different filters for minification and magnification", true, [](P::State& s, P::Fixed&) {
         s.tex[1][0].samp.mip = abi::PipeMipFilter::kNearest, s.tex[1][0].samp.min = abi::PipeFilter::kNearest, s.tex[1][0].samp.mag = abi::PipeFilter::kLinear;
     });
+    printf("notes: %u states drawn in software\n", g_note_software);
 }
 
 } // namespace

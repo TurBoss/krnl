@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "drivers/s3-savage/state.h"
+#include "core/util/sw_tex.h"
 
 namespace fb::savage {
 
@@ -393,12 +394,42 @@ uint32_t pipe_fmt_caps(FbDev* self, PipeFmt f) {
     return depth_fmt(s, f) ? c | abi::kFmtCapRender : c;
 }
 
+// FbDev::fixed_exact: the notes of prepare, except closest modes of common paths (docs/gpu-3d-interface.md)
+bool fixed_exact(FbDev* self, const pipe::State& st) {
+    static const char* const kKept[] = {"GL_CLAMP with a linear filter", nullptr};
+    return fixed_exact_by_notes(*self, [&] {
+        Draw d;
+        bool failed;
+        prepare(dev_of(self), st, d, failed);
+    }, kKept);
+}
+
+// A texel of a level in the tiles of the DRI1 driver, or of a 4x4 block
+void tile_texel(const pipe::TexelView& v, uint32_t x, uint32_t y, uint32_t, float out[4]) {
+    const SavageDev* s = static_cast<const SavageDev*>(v.ctx);
+    TexFmt f;
+    tex_fmt(s, v.fmt, f);
+    const uint32_t bx = f.block ? x / 4u : x, by = f.block ? y / 4u : y;
+    const uint8_t* at = reinterpret_cast<const uint8_t*>(const_cast<const uint32_t*>(s->base.pixels)) + v.off + tex_texel(f, v.width, v.height, bx, by);
+    if (!gpu::sw::texel_unpack(v.fmt, at, out, (y & 3u) * 4u + (x & 3u))) out[0] = out[1] = out[2] = 0.0f, out[3] = 1.0f;
+}
+
+// FbDev::cpu_tex_view: tiled levels, texel by texel
+bool cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
+    TexFmt f;
+    if (!t.driver_layout || !tex_ok(dev_of(self), t, f) || level >= t.levels || t.mem.vram + tex_size(f, t) > self->vram_bytes) return false;
+    v.off = t.mem.vram + tex_level_offset(f, t, level), v.width = dim(t.width, level), v.height = dim(t.height, level), v.fmt = t.fmt;
+    v.slice = tex_size(f, t), v.texel = tile_texel, v.ctx = dev_of(self);
+    return true;
+}
+
 } // namespace
 
 void savage_init_pipe(FbDev& b) {
     b.pipe_caps = pipe_caps, b.pipe_fmt_caps = pipe_fmt_caps;
     b.pipe_tex_size = pipe_tex_size, b.pipe_tex_write = pipe_tex_write, b.pipe_tex_read = pipe_tex_read, b.pipe_zs_size = pipe_zs_size;
     b.pipe_clear = pipe_clear, b.pipe_blit = pipe_blit, b.draw_tris = draw_tris;
+    b.fixed_exact = fixed_exact, b.cpu_tex_view = cpu_tex_view;
     b.color_layout = color_layout, b.color_show = color_show, b.color_cpu_begin = color_cpu_begin, b.color_cpu_end = color_cpu_end;
     b.color_read = color_read;
 }
