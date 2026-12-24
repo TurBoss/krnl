@@ -1353,9 +1353,10 @@ void case_raster() {
     for (const R& r : rs) {
         g_where = base + ", " + r.name;
         Prog pr;
+        // point sizes on the card's grid: radii in 12.4 (PA_SU_POINT_MINMAX), the software pipe draws any size
         const char* vs = "#version 130\nin vec4 pos; in vec4 col; noperspective out vec4 lin; flat out vec4 fl;\n"
                          "void main() { gl_FrontColor = col; gl_BackColor = col.zxyw; lin = col.yzxw; fl = col.wzyx;\n"
-                         "  gl_PointSize = 2.0 + col.x * 6.0; gl_Position = pos; }\n";
+                         "  gl_PointSize = floor(16.0 + col.x * 48.0) / 8.0; gl_Position = pos; }\n";
         const char* fs = r.sprite ? "#version 130\nvoid main() { gl_FragColor = vec4(gl_PointCoord, gl_Color.z, 1.0); }\n"
                          : !strcmp(r.name, "frag coord lower left, scissor")
                              ? "#version 130\nnoperspective in vec4 lin; flat in vec4 fl;\n"
@@ -1383,7 +1384,7 @@ void case_raster() {
         }
         sc.clear(abi::kPipeClearColor, {0, 0, 0, 1});
         sc.draw(r.sprite ? PipePrim::kPoints : PipePrim::kTriangles, n);
-        compare(sc, r.name, r.sprite ? 24 : r.front != abi::PipePolyMode::kFill ? 32 : 10);
+        compare(sc, r.name, r.sprite ? 2 : 10); // polygon modes: the end columns of lines (case_primitives)
     }
     g_where = base;
 }
