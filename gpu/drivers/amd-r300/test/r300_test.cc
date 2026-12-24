@@ -876,6 +876,53 @@ void test_sw_derivatives(CardKind kind) {
     for (void* p : sw) gpusrv::g_sw_backend.shader_destroy(p);
 }
 
+// A software draw into level 0 of a macro tiled texture it samples (GL 4.6 9.3.1): from level 1, no feedback loop, and
+// from the texel each fragment writes, defined after a texture barrier; target and texture share the HDP surface
+void test_sw_feedback(CardKind kind, bool same) {
+    open_card(kind);
+    fb::r300::r300_init_programmable(&g_r300);
+    g_where = std::string(kCard[kind].name) + (same ? ", feedback from the written texel" : ", feedback from level 1");
+    const std::unique_ptr<soft::Prog> pr = soft::build(kProgVs, same ? "#version 130\nuniform sampler2D t0; void main() { gl_FragColor = texelFetch(t0, ivec2(gl_FragCoord.xy), 0).gbra; }"
+                                                                     : "#version 130\nuniform sampler2D t0; void main() { gl_FragColor = texelFetch(t0, ivec2(gl_FragCoord.xy) / 2, 0).bgra; }");
+    void* sw[2] = {gpusrv::g_sw_backend.shader_create(pr->p.vs), gpusrv::g_sw_backend.shader_create(pr->p.fs)};
+    if (!check(sw[0] && sw[1] && pr->unit[0] >= 0, "%s: shaders", g_where.c_str())) return;
+    constexpr uint32_t kVbAt = 10u << 20, kF = 16, kTw = 128, kTh = 64;
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ff = nullptr;
+    P::TexBinding& b = st->tex[1][pr->unit[0]];
+    b.tex = make_texture(PipeTexTarget::k2D, kTw, kTh, PipeFmt::kB8G8R8A8Unorm, 7, kTexAt);
+    b.samp.min = b.samp.mag = abi::PipeFilter::kNearest, b.samp.mip = abi::PipeMipFilter::kNone;
+    b.tex.base_level = b.tex.max_level = same ? 0 : 1;
+    st->ncolor = 1, st->color[0] = level_of(b.tex, 0, 0), st->vp = {0, 0, kTw, kTh, 0, 1};
+    std::vector<float> vk(8, 0.0f), data(3 * kF, 0.0f);
+    st->cb[0][pr->p.vs.cbufs.empty() ? 0 : pr->p.vs.cbufs[0].binding] = {reinterpret_cast<const uint8_t*>(vk.data()), {}, 32};
+    st->nattrib = 4;
+    for (uint32_t a = 0; a < 4; ++a) st->attrib[a] = {static_cast<uint8_t>(a == 0 ? 0 : a == 1 ? 3 : 6 + a), 0, PipeFmt::kR32G32B32A32Float, 16u * a};
+    st->vs = static_cast<P::Shader*>(sw[0]), st->fs = static_cast<P::Shader*>(sw[1]), st->vs_ir = &pr->p.vs, st->fs_ir = &pr->p.fs;
+    for (int i = 0; i < 3; ++i) data[i * kF] = i == 1 ? 3.0f : -1.0f, data[i * kF + 1] = i == 2 ? 3.0f : -1.0f, data[i * kF + 3] = 1.0f;
+    memcpy(g_emu.vram.data() + kVbAt, data.data(), data.size() * 4);
+    st->vb[0] = {{kVbAt, data.size() * 4}, kF * 4, 0};
+    std::vector<uint32_t> src(same ? kTw * kTh : kTw * kTh / 4), got(kTw * kTh);
+    dev()->pipe_tex_read(dev(), b.tex, same ? 0 : 1, 0, 0, 0, same ? kTw : kTw / 2, same ? kTh : kTh / 2, src.data());
+    const fb::ColorSurf colors[P::kMaxTargets] = {};
+    P::Draw d;
+    d.prim = PipePrim::kTriangles, d.count = 3;
+    const char* why = nullptr;
+    const int32_t r = gpusrv::pipe_sw_layout_draw(dev(), *st, d, colors, why);
+    check(r == 0, "%s: software draw: %d %s", g_where.c_str(), r, r ? why : "");
+    g_rig.finish();
+    check(!g_emu.mapped(0, kVram), "%s: CPU surfaces closed", g_where.c_str());
+    dev()->pipe_tex_read(dev(), b.tex, 0, 0, 0, 0, kTw, kTh, got.data());
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < got.size(); ++i) {
+        const uint32_t v = same ? src[i] : src[(i / kTw / 2) * (kTw / 2) + i % kTw / 2], R = v >> 16 & 255, G = v >> 8 & 255, B = v & 255;
+        bad += got[i] != ((v & 0xff000000u) | (same ? G << 16 | B << 8 | R : B << 16 | G << 8 | R)); // .gbra, .bgra
+    }
+    check(bad == 0, "%s: %u of %u pixels differ", g_where.c_str(), bad, kTw * kTh);
+    for (void* p : sw) gpusrv::g_sw_backend.shader_destroy(p);
+}
+
 // The family of each ID (Linux include/drm/drm_pciids.h, lines in the comments)
 void test_probe() {
     using F = R300Family;
@@ -1013,6 +1060,7 @@ int main(int argc, char** argv) {
     test_notes(), test_fixed_units(rounds * 250);
     for (const CardKind k : {kR300, kR420, kRv515, kRs480}) test_programs(k, rounds / 8 + 2); // RS480: the CPU's vertex stage
     for (const CardKind k : {kR300, kR420, kRv515}) test_sw_derivatives(k);
+    for (const CardKind k : {kR300, kRv350, kR420}) test_sw_feedback(k, true), test_sw_feedback(k, false);
     const int only = argc > 4 ? atoi(argv[4]) : -1;
     for (int i = 0; i < kCards; ++i) {
         const auto k = static_cast<CardKind>(i);

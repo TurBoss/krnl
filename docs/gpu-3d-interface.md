@@ -525,6 +525,13 @@ Copies of the box are temporary, made for one draw and dropped after it; nothing
 `FbDev::cpu_views_end` closes them after each series of views. Memory without a CPU mapping (high heaps of the Wildcat,
 Glint, FFB) keeps a fixed-function draw on the hardware in its closest mode and refuses a draw of programs.
 
+**Feedback loops.** A draw may sample a texture one of whose levels is its target. Software reads the texture in place
+while it writes the target in place through the same view (on the R300 the same HDP surface) or into a copy of the box
+that is written back after the draw. A fragment that reads only the texel it writes gets the value from before the draw,
+as GL 4.6 section 9.3.1 defines after a texture barrier, and levels outside the texture's base and maximum level are no
+feedback loop. Other reads of texels the draw writes are undefined in GL (9.3.1) and get either value; nothing is
+refused (`swlay_test` and the R300 rig, "feedback").
+
 **Cost of a software draw.** One `gpu_wait_idle` (the queue drains), the CPU raster of the box, and for tiled colour or
 `driver_zs` depth the transfer of the box both ways. The first draw of a fixed-function state builds two IR programs and
 a software shader; a program builds its software shader at its first software draw. Draws the hardware does exactly cost
