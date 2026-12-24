@@ -731,7 +731,7 @@ control, and have no vertex shaders. What is missing, with rough sizes in lines 
 
 | Driver | Shader compiler | Pipe hooks and state | Note |
 |---|---|---|---|
-| amd-r300 | vertex and fragment programs, two fragment instruction sets (R300, R500): 3000 | 2500 | no integers, flow control on R500 only |
+| amd-r300 | vertex and fragment programs, two fragment instruction sets (R300, R500): 3000 | 2500 | no integers, flow control on R500 only; Z24S8 depth textures sample 16 bits of depth on R3xx/R4xx (no 24-bit integer texture format, fp24 shader), while GL_TEXTURE_DEPTH_SIZE reports the 24 bits stored, which GL defines as the stored resolution and has no cap for the sampled one; R5xx samples 24 bits (TX_FMT_24_8, UNVERIFIED) |
 | amd-r600 | VLIW5 instruction groups, clauses, control flow stack, register allocation: 3500 | 3000 | no code generator of another driver fits; instruction encoding is there |
 | intel-i965 | `intel-xe/eu` encodes Gfx4 and Gfx4.5, but selects no code for them: 1000 for messages, payloads and flow control, and 1000 for the programs that set up, clip and split primitives | 2000 with ring and memory | `intel-common` starts at Gen6; the simulator of the shader tests can be extended |
 
