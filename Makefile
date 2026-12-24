@@ -849,6 +849,16 @@ $(BUILD_DIR)/hal/board.o: $(BOARD_DIR)/board.cc $(wildcard $(HAL_DIR)/*.h includ
 	$(CXX) $(CXXFLAGS) $(I2C_PLATFORM_FLAGS) -c $< -o $@
 endif
 
+ifeq ($(ARCH):$(PLATFORM),ppc:mac99)
+HAL_OBJS += $(BUILD_DIR)/hal/prom_init.o
+
+# Runs under Open Firmware at the load address: position independent, its GOT moved by start.S, no outside calls
+$(BUILD_DIR)/hal/prom_init.o: $(HAL_DIR)/prom_init.cc hal/common/ofw_fdt.h include/hal/fdt.h include/abi/endian.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(filter-out -fno-pic -fno-pie,$(CXXFLAGS)) -fPIC -c $< -o $@
+	@if llvm-nm -u $@ | grep -q .; then echo "$@ calls outside itself:"; llvm-nm -u $@; rm -f $@; exit 1; fi
+endif
+
 ifeq ($(ARCH),ia64)
 HAL_OBJS += $(BUILD_DIR)/hal/efi.o
 

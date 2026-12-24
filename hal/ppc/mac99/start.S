@@ -65,7 +65,7 @@ _start:
     bctrl
     lwz     %r30, 32(%r1)       /* r30 = chosen phandle */
     cmpwi   %r30, -1
-    beq     .Lof_done
+    beq     .Lof_tree
 
     /* getprop(chosen, "bootargs", hal_bootargs + delta, 255) */
     lis     %r4, of_getprop_name@ha
@@ -120,7 +120,7 @@ _start:
     bctrl
     lwz     %r6, 64(%r1)
     cmplwi  %r6, 0
-    beq     .Lof_done
+    beq     .Lof_tree
 
     lis     %r4, of_write_name@ha
     addi    %r4, %r4, of_write_name@l
@@ -142,6 +142,43 @@ _start:
     addi    %r3, %r1, 16
     mtctr   %r31
     bctrl
+
+.Lof_tree:
+    /* hal_prom_init(of, kernel start, kernel end) flattens the device tree; its GOT points at the load address meanwhile */
+    mr      %r3, %r28
+    bl      .Lgot2_move
+    mr      %r3, %r31
+    lis     %r4, _start@ha
+    addi    %r4, %r4, _start@l
+    rlwinm  %r4, %r4, 0, 2, 31
+    lis     %r5, _kernel_end@ha
+    addi    %r5, %r5, _kernel_end@l
+    rlwinm  %r5, %r5, 0, 2, 31
+    lis     %r6, hal_prom_init@ha
+    addi    %r6, %r6, hal_prom_init@l
+    add     %r6, %r6, %r28
+    mtctr   %r6
+    bctrl
+    neg     %r3, %r28
+    bl      .Lgot2_move
+    b       .Lof_done
+
+/* Adds r3 to every .got2 word (only hal_prom_init's) at the load address; uses r6-r8 */
+.Lgot2_move:
+    lis     %r6, _got2_start@ha
+    addi    %r6, %r6, _got2_start@l
+    add     %r6, %r6, %r28
+    lis     %r7, _got2_end@ha
+    addi    %r7, %r7, _got2_end@l
+    add     %r7, %r7, %r28
+1:
+    cmplw   %r6, %r7
+    bgelr
+    lwz     %r8, 0(%r6)
+    add     %r8, %r8, %r3
+    stw     %r8, 0(%r6)
+    addi    %r6, %r6, 4
+    b       1b
 
 .Lof_done:
     addi    %r1, %r1, 96

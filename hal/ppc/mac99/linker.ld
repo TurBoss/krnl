@@ -29,6 +29,13 @@ SECTIONS
         *(.rodata .rodata.* .sdata2 .sdata2.*)
     } :kernel
 
+    /* hal_prom_init's GOT, the only position independent code: start.S moves it while Open Firmware runs */
+    .got2 : ALIGN(4) {
+        _got2_start = .;
+        *(.got2)
+        _got2_end = .;
+    } :kernel
+
     .data : ALIGN(4096) {
         *(.data .data.* .sdata .sdata.*)
     } :kernel

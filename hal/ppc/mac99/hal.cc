@@ -108,6 +108,13 @@ void install_vector(uintptr_t vec_addr, void (*handler)()) {
     asm volatile("isync" ::: "memory");
 }
 
+// One group for two pages of RAM, as the architecture recommends: a power of two of at least 64 KiB.
+constexpr uint32_t htab_bytes() {
+    uint32_t size = 64u * 1024;
+    while (size < kRamSize / 128u) size *= 2u;
+    return size;
+}
+
 void init_ppc_mmu() {
     // Keep IBAT0/DBAT0 (set by start.S for 0xC0000000..0xC8000000) active; configure DBAT1/DBAT2.
     const uint32_t zero = 0;
@@ -138,9 +145,7 @@ void init_ppc_mmu() {
         "isync\n"
         : : "r"(bat0l), "r"(bat0u), "r"(bat1l), "r"(bat1u), "r"(bat2l), "r"(bat2u));
 
-    // One group for two pages of RAM, as the architecture recommends: a power of two of at least 64 KiB.
-    uint32_t size = 64u * 1024;
-    while (size < kRamSize / 128u) size *= 2u;
+    const uint32_t size = htab_bytes();
     const uint32_t htab_pa = kRamSize - size;
     g_htab = reinterpret_cast<uint32_t*>(kPhysMapBase + htab_pa);
     g_pteg_mask = size / (kPtegWords * 4u) - 1u;
@@ -547,6 +552,22 @@ extern "C" void hal_trap_handler(TrapFrame* frame) {
 }
 
 extern "C" char hal_bootargs[]; // filled by start.S
+extern "C" uint32_t hal_prom_fdt_phys, hal_prom_fdt_size, hal_prom_fdt_tried; // prom_init.cc
+
+namespace {
+
+// Bytes after the kernel the device tree of hal_prom_init takes once moved there, 0 without one or when it does not
+// fit below the page table; before init_ppc_mmu clears the page table
+uint32_t place_prom_fdt(uintptr_t kern_end_pa) {
+    const uint32_t bytes = (hal_prom_fdt_size + 4095u) & ~4095u;
+    if (!bytes || kern_end_pa + bytes > kRamSize - htab_bytes()) return 0;
+    if (hal_prom_fdt_phys != kern_end_pa)
+        memmove(reinterpret_cast<void*>(kPhysMapBase + kern_end_pa), reinterpret_cast<const void*>(kPhysMapBase + hal_prom_fdt_phys),
+                hal_prom_fdt_size);
+    return bytes;
+}
+
+} // namespace
 
 extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
     // Store physical kernel trap stack in SPRG2 (used in real mode by hal_trap_common).
@@ -569,14 +590,24 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
     hid0 = (hid0 & ~(3u << 21)) | (1u << 23);
     asm volatile("sync; mtspr 1008, %0; isync" : : "r"(hid0) : "memory");
 
+    // Below are the vectors, the kernel and the device tree, above is the page table.
+    const uintptr_t kern_end_pa = reinterpret_cast<uintptr_t>(_kernel_end) - kPhysMapBase;
+    const uint32_t fdt_bytes = place_prom_fdt(kern_end_pa);
+
     init_ppc_mmu();
 
-    // Below are the vectors and the kernel, above is the page table.
-    const uintptr_t kern_end_pa = reinterpret_cast<uintptr_t>(_kernel_end) - kPhysMapBase;
+    auto say = [](const char* m) {
+        size_t n = 0;
+        while (m[n]) ++n;
+        console_write(m, n);
+    };
+    if (fdt_bytes) say("[hal] Open Firmware device tree after the kernel\n");
+    else if (hal_prom_fdt_size) say("[hal] Open Firmware device tree does not fit below the page table: none\n");
+    else if (hal_prom_fdt_tried) say("[hal] Open Firmware device tree: no memory claimed for it or larger than 8 MiB: none\n");
     const uintptr_t htab_pa = reinterpret_cast<uintptr_t>(g_htab) - kPhysMapBase;
     g_mem_regions[0] = hal::MemRegion{
-        .base = kern_end_pa,
-        .size = htab_pa - kern_end_pa,
+        .base = kern_end_pa + fdt_bytes,
+        .size = htab_pa - kern_end_pa - fdt_bytes,
         .kind = hal::kMemUsable,
         .reserved = 0,
     };
@@ -637,7 +668,7 @@ extern "C" [[noreturn]] void hal_main(uint32_t /*of_entry*/) {
         .word_bits = 32,
         .boot_cpu_id = 0,
         .page_size = 4096,
-        .platform_blob = 0, // of_entry is Open Firmware ROM, not an FDT
+        .platform_blob = fdt_bytes ? kern_end_pa : 0, // the flattened Open Firmware tree
         .timer_freq_hz = kPpcTimebaseHz,
         .user_vbase = kUserVirtBase,
         .user_vsize = kUserVirtSize,

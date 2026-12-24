@@ -80,7 +80,7 @@ inline uint32_t flatten_tree_to_fdt(uint8_t* buf, size_t cap, TreeOps&& ops) {
         int32_t next_child;
         bool    entered;
     };
-    Frame stack[hal::fdt::kMaxDepth]{};
+    Frame stack[hal::fdt::kMaxDepth];
     size_t sp = 0;
     stack[sp++] = Frame{root, 0, false};
 
