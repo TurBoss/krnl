@@ -593,7 +593,8 @@ Closest modes a driver keeps on common paths also with `fixed_sw` on, where a so
 - number9-i128: GL_CLAMP with linear filters; trilinear filters with blending, alpha test, fog or a raster operation,
   where the trilinear pass takes the blender (most mipmapped draws of its games blend or fog).
 - matrox-mga: fog without the WARP microcode (trapezoid path of the Mystique, fog on most draws of its games), mipmap
-  levels beyond five on the G200 and after one of 32 bytes on the G400.
+  levels beyond five on the G200 and after one of 32 bytes on the G400. The Millennium MGA-2064W has no texture unit:
+  textured draws come untextured (note "textures"; with `fixed_sw` they go to the software pipe).
 - smi-lynx3d: the units a chip lacks (texture, depth buffer, bilinear filter, mipmaps, blending, depth test without
   writes): without them every draw would go to the CPU. Also level chains that end at 8 texels and GL_CLAMP with
   linear filters.
@@ -626,7 +627,8 @@ Former silent deviations are notes now, decided by the same rule:
 `state.h` makes register values of the state, `driver.cc` sends them. The G400 has two texture units with a combiner
 each; GL_BLEND and some interpolations take both. The G200 has one unit with fixed modes. Vertices go through the WARP
 where its microcode is loaded, otherwise through the trapezoid registers with corners on whole pixels, without fog, a
-second texture, or stencil. Colour and depth buffer need the same pitch, a multiple of 32 pixels.
+second texture, or stencil. The Storm chips (Millennium MGA-2064W, Mystique MGA-1064SG, Millennium II MGA-2164W) have only the
+trapezoid path; the 2064W has no texture unit and sets modes through a TI TVP3026 DAC, as the 2164W. Colour and depth buffer need the same pitch, a multiple of 32 pixels.
 
 Runs on a PCI G450 in a K6-III (glsuite, glbench, Quake), the other cards only on the model in `test/emu.h`. What this card showed:
 
