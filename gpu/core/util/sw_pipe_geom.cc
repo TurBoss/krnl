@@ -779,16 +779,16 @@ void Ctx::point_prim(int32_t i0) {
 // ---------------------------------------------------------------------------------------------
 // Polygons, lines and points to triangles
 
-// A window coordinate on the card's grid of rs.subpixel_bits, as polygon() snaps its vertices; else unchanged
+// A window coordinate on the card's grid (grid_bits()), as polygon() snaps its vertices; else unchanged
 float Ctx::on_grid(float w) const {
-    const uint32_t bits = st->rs.subpixel_bits;
+    const uint32_t bits = grid_bits();
     return bits && bits < kSubBits ? static_cast<float>(gr::snap(w, bits)) / kSub : w;
 }
 
 void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov) {
     int32_t* X = snap.data();
     int32_t* Y = X + n;
-    if (const uint32_t bits = st->rs.subpixel_bits; bits && bits < kSubBits) { // to the nearest point of the card's grid
+    if (const uint32_t bits = grid_bits(); bits && bits < kSubBits) { // to the nearest point of the card's grid
         for (uint32_t i = 0; i < n; ++i) X[i] = gr::snap(pv[i]->win[0], bits), Y[i] = gr::snap(pv[i]->win[1], bits);
     } else {
         for (uint32_t i = 0; i < n; ++i) X[i] = gr::snap(pv[i]->win[0]), Y[i] = gr::snap(pv[i]->win[1]);
@@ -831,43 +831,10 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
                     batch_failed = true;
                     return;
                 }
-                if (fins.empty()) {
-                    for (int k = 0; k < 3; ++k) {
-                        const auto* v = pv[idx[k]];
-                        if (!batch->vertices.push({v->win[0], v->win[1],
-                                                   v->win[2], v->win[3],
-                                                   {0.0f, 0.0f, 0.0f, 0.0f}}))
-                            batch_failed = true;
-                    }
-                } else {
-                    const auto& in = fins[batch->input];
-                    auto input_value = [&](const FsIn& fi, const Vtx* v, float out[4]) {
-                        if (fi.kind == kFsFragCoord) {
-                            out[0] = v->win[0];
-                            out[1] = fc.scale * v->win[1] + fc.offset;
-                            out[2] = v->win[2];
-                            out[3] = v->win[3];
-                            return;
-                        }
-                        const float* p = (fi.kind == kFsFlat ? flat : attr(v)) +
-                                         (front ? fi.off : fi.off_back);
-                        out[0] = p[0], out[1] = p[1], out[2] = p[2], out[3] = p[3];
-                    };
-                    for (int k = 0; k < 3; ++k) {
-                        const auto* v = pv[idx[k]];
-                        float p4[4];
-                        input_value(in, v, p4);
-                        if (!batch->vertices.push({v->win[0], v->win[1],
-                                                   v->win[2], v->win[3],
-                                                   {p4[0], p4[1], p4[2], p4[3]}}))
-                            batch_failed = true;
-                        for (uint32_t j = 1; j < batch->ninputs; ++j) {
-                            float q4[4];
-                            input_value(fins[j], v, q4);
-                            for (uint32_t c = 0; c < 4u; ++c)
-                                if (!batch->extra.push(q4[c])) batch_failed = true;
-                        }
-                    }
+                for (int k = 0; k < 3; ++k) {
+                    const Vtx* v = pv[idx[k]];
+                    const Corner c{v->win[0], v->win[1], v, v, 0.0f, {}, {}};
+                    batch_vertex(c, batch->prims && batch->offset_baked ? offset : 0.0f, front, flat);
                 }
             } else raster(t);
         }
@@ -909,7 +876,7 @@ void Ctx::edge(Vtx* a, Vtx* b, bool front, float offset, const float* flat) {
 // Lines are parallelograms extended along the minor axis (GL aliased / Vulkan non-strict lines):
 // one pixel per major-axis column for width 1, half-open at the end point.
 void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat) {
-    // ends on the card's grid (rs.subpixel_bits) before the stipple counter's span, as the hardware snaps them
+    // ends on the card's grid (grid_bits()) before the stipple counter's span, as the hardware snaps them
     const float xa = on_grid(a->win[0]), ya = on_grid(a->win[1]), xb = on_grid(b->win[0]), yb = on_grid(b->win[1]);
     const float ex[4] = {xa, xb, xb, xa}, ey[4] = {ya, yb, yb, ya};
     const float dx = xb - xa, dy = yb - ya;
@@ -946,6 +913,17 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
         const gr::LineSpan sp = t.ymajor ? gr::line_span(ya, yb) : gr::line_span(xa, xb);
         t.lfirst = sp.first, t.lstep = sp.step;
         stip += static_cast<float>(sp.count);
+        if (batch) return batch_line(a, b, X, Y, t, sp.count, front, offset, flat);
+    }
+    if (batch) {
+        if (t.lstip != 0.0f && (st->rs.flags & abi::kPipeRsLineStipple)) return void(batch_failed = true);
+        Corner c[4];
+        for (int k = 0; k < 4; ++k) {
+            // on the card's grid, the coverage geometry where the card has the vertex
+            const float x = on_grid(static_cast<float>(X[k]) / kSub), y = on_grid(static_cast<float>(Y[k]) / kSub), px = x - xa, py = y - ya;
+            c[k] = {x, y, a, b, k == 1 || k == 2 ? 1.0f : 0.0f, {}, {py * t.ux - px * t.uy, px * t.ux + py * t.uy, t.len, t.lh}};
+        }
+        return batch_quad(c, offset, front, flat);
     }
     constexpr int kIdx[2][3] = {{0, 1, 2}, {0, 2, 3}};
     for (const auto& tri : kIdx) {
@@ -957,6 +935,120 @@ void Ctx::line(const Vtx* a, const Vtx* b, bool front, float offset, const float
     }
 }
 
+// Whether the triangle of subpixel corners X, Y covers the sample (sx, sy) as raster() decides: top-left rule
+static bool covers(const int32_t* X, const int32_t* Y, int64_t sx, int64_t sy) {
+    const int64_t area = int64_t{X[1] - X[0]} * (Y[2] - Y[0]) - int64_t{X[2] - X[0]} * (Y[1] - Y[0]);
+    if (!area) return false;
+    const int o[3] = {0, area < 0 ? 2 : 1, area < 0 ? 1 : 2};
+    for (int k = 0; k < 3; ++k) {
+        const int i = o[k], j = o[(k + 1) % 3];
+        const int64_t dx = X[j] - X[i], dy = Y[j] - Y[i], thr = (dy < 0 || (dy == 0 && dx > 0)) ? 0 : 1;
+        if (dx * (sy - Y[i]) - dy * (sx - X[i]) < thr) return false;
+    }
+    return true;
+}
+
+// An aliased line of a raster batch: the pixels line() lights, as rectangles on the pixel borders, one per run of
+// major axis pixels with the same minor extent and stipple bits set; no edge passes a pixel centre, so the card's
+// grid and fill rule decide nothing. The inputs are those of line()'s plane, a function of the major coordinate.
+void Ctx::batch_line(const Vtx* a, const Vtx* b, const int32_t* X, const int32_t* Y, const Tri& t, uint32_t count, bool front,
+                     float offset, const float* flat) {
+    const int32_t* M = t.ymajor ? Y : X; // major, minor coordinates of the corners
+    const int32_t* N = t.ymajor ? X : Y;
+    if (M[1] == M[0] || M[2] == M[3]) return;
+    const double span = double(M[1]) - double(M[0]);
+    const bool stipple = st->rs.flags & abi::kPipeRsLineStipple;
+    const uint32_t factor = st->rs.line_factor ? st->rs.line_factor : 1u, pattern = st->rs.line_pattern;
+    const int32_t t0[3] = {0, 1, 2}, t1[3] = {0, 2, 3};
+    int32_t TX[2][3], TY[2][3];
+    for (int k = 0; k < 3; ++k) TX[0][k] = X[t0[k]], TY[0][k] = Y[t0[k]], TX[1][k] = X[t1[k]], TY[1][k] = Y[t1[k]];
+    auto lit = [&](int32_t mj, int32_t mn) {
+        const int64_t sm = int64_t{mj} * kSub + kHalf, sn = int64_t{mn} * kSub + kHalf;
+        const int64_t sx = t.ymajor ? sn : sm, sy = t.ymajor ? sm : sn;
+        return covers(TX[0], TY[0], sx, sy) || covers(TX[1], TY[1], sx, sy);
+    };
+    auto corner = [&](int32_t mj, int32_t mn) {
+        const float fm_ = static_cast<float>(mj), fn = static_cast<float>(mn);
+        return Corner{t.ymajor ? fn : fm_, t.ymajor ? fm_ : fn, a, b, static_cast<float>((double(mj) * kSub - M[0]) / span), {}, {}};
+    };
+    int32_t run_lo = 0, run_hi = 0, r0 = 0, r1 = -1; // open run: major pixels, minor rows
+    auto flush = [&] {
+        if (r1 < r0) return;
+        Corner c[4] = {corner(run_lo, r0), corner(run_hi + 1, r0), corner(run_hi + 1, r1 + 1), corner(run_lo, r1 + 1)};
+        batch_quad(c, offset, front, flat);
+        r1 = r0 - 1;
+    };
+    for (uint32_t i = 0; i < count && !batch_failed; ++i) {
+        const int32_t k = t.lfirst + static_cast<int32_t>(i) * t.lstep;
+        if (stipple && !(pattern >> ((t.lcount + i) / factor & 15u) & 1u)) {
+            flush();
+            continue;
+        }
+        // minor extent at the pixel centre from both sides, then the pixels lit near it
+        const double cm = double(k) * kSub + kHalf;
+        const double na = N[0] + (cm - M[0]) * (N[1] - N[0]) / (double(M[1]) - M[0]);
+        const double nb = N[3] + (cm - M[3]) * (N[2] - N[3]) / (double(M[2]) - M[3]);
+        const int32_t lo = static_cast<int32_t>(fm::floor(static_cast<float>((na < nb ? na : nb) / kSub))) - 1;
+        const int32_t hi = static_cast<int32_t>(fm::ceil(static_cast<float>((na < nb ? nb : na) / kSub))) + 1;
+        int32_t q0 = 0, q1 = -1;
+        for (int32_t r = lo; r <= hi; ++r)
+            if (lit(k, r)) {
+                if (q1 < q0) q0 = r;
+                q1 = r;
+            }
+        const int32_t mk = k < run_lo ? k : run_lo, Mk = k > run_hi ? k : run_hi;
+        if (q1 >= q0 && r1 >= r0 && q0 == r0 && q1 == r1 && (k == run_hi + 1 || k == run_lo - 1)) {
+            run_lo = mk, run_hi = Mk;
+            continue;
+        }
+        flush();
+        if (q1 >= q0) run_lo = run_hi = k, r0 = q0, r1 = q1;
+    }
+    flush();
+}
+
+// The quad of corners c, in order around it, as two triangles wound as a face of its facing
+void Ctx::batch_quad(Corner* c, float offset, bool front, const float* flat) {
+    if (batch_failed || batch->vertices.size() + 6 > batch->limit) return void(batch_failed = true);
+    const float area = (c[1].x - c[0].x) * (c[2].y - c[0].y) - (c[2].x - c[0].x) * (c[1].y - c[0].y);
+    if (area == 0.0f || fm::isnan(area)) return;
+    static constexpr uint8_t kFwd[6] = {0, 1, 2, 0, 2, 3}, kRev[6] = {0, 2, 1, 0, 3, 2};
+    const uint8_t* o = ((area < 0.0f) == front_ccw) == front ? kFwd : kRev;
+    for (uint32_t k = 0; k < 6; ++k) batch_vertex(c[o[k]], offset, front, flat);
+}
+
+// A vertex of a raster batch: inputs perspective-correct from a to b, noperspective ones linear in the window
+void Ctx::batch_vertex(const Corner& c, float offset, bool front, const float* flat) {
+    const float t = c.t, qa = c.a->win[3], qb = c.b->win[3];
+    const float q = t == 0.0f ? qa : t == 1.0f ? qb : gr::lerp(qa, qb, t);
+    const float z = (t == 0.0f ? c.a->win[2] : t == 1.0f ? c.b->win[2] : gr::lerp(c.a->win[2], c.b->win[2], t)) + offset;
+    const float ka = q != 0.0f ? (1.0f - t) * qa / q : 1.0f - t, kb = q != 0.0f ? t * qb / q : t;
+    auto value = [&](const FsIn& fi, float o[4]) {
+        if (fi.kind == kFsFragCoord) {
+            o[0] = c.x, o[1] = fc.scale * c.y + fc.offset, o[2] = z, o[3] = q;
+        } else if (fi.kind == kFsPointCoord) {
+            o[0] = c.pc[0], o[1] = c.pc[1], o[2] = 0.0f, o[3] = 1.0f;
+        } else if (fi.kind == kFsLineAa) {
+            for (int k = 0; k < 4; ++k) o[k] = c.aa[k];
+        } else if (fi.kind == kFsFrontFace) {
+            for (int k = 0; k < 4; ++k) o[k] = front ? 1.0f : 0.0f;
+        } else {
+            const uint32_t off = front ? fi.off : fi.off_back;
+            const float *va = (fi.kind == kFsFlat ? flat : attr(c.a)) + off, *vb = (fi.kind == kFsFlat ? flat : attr(c.b)) + off;
+            for (int k = 0; k < 4; ++k)
+                o[k] = fi.kind == kFsFlat || t == 0.0f ? va[k] : t == 1.0f ? vb[k] : fi.np ? gr::lerp(va[k], vb[k], t) : va[k] * ka + vb[k] * kb;
+        }
+    };
+    float v[4] = {};
+    if (!fins.empty()) value(fins[batch->input], v);
+    if (!batch->vertices.push({c.x, c.y, z, q, {v[0], v[1], v[2], v[3]}})) batch_failed = true;
+    for (uint32_t j = 1; !fins.empty() && j < batch->ninputs; ++j) {
+        value(fins[j], v);
+        for (uint32_t k = 0; k < 4u; ++k)
+            if (!batch->extra.push(v[k])) batch_failed = true;
+    }
+}
+
 // flat: the provoking vertex's attributes for the points of an unfilled polygon (GL 3.2 section 2.19.7)
 void Ctx::point(const Vtx* v, bool front, float offset, const float* flat) {
     const float s = v->psize, h = s * 0.5f + (point_aa ? 1.0f : 0.0f), x = on_grid(v->win[0]), y = on_grid(v->win[1]);
@@ -964,6 +1056,19 @@ void Ctx::point(const Vtx* v, bool front, float offset, const float* flat) {
     Tri t;
     t.flat = flat ? flat : attr(v), t.front = front, t.kind = kPrimPoint, t.offset = offset, t.rect = &views[cur_view].point;
     t.px = x, t.py = y, t.psize = s, t.aa = point_aa;
+    if (batch) {
+        // aliased: edges on the pixel borders around the centres the square covers
+        Corner c[4];
+        for (int k = 0; k < 4; ++k) {
+            float cx = static_cast<float>(fm::iround(fm::clamp(cxs[k], -kCoordClamp, kCoordClamp) * kSub)) / kSub;
+            float cy = static_cast<float>(fm::iround(fm::clamp(cys[k], -kCoordClamp, kCoordClamp) * kSub)) / kSub;
+            if (!point_aa) cx = fm::ceil(cx - 0.5f), cy = fm::ceil(cy - 0.5f);
+            else cx = on_grid(cx), cy = on_grid(cy);
+            const float pt = 0.5f + (cy - y) / s;
+            c[k] = {cx, cy, v, v, 0.0f, {0.5f + (cx - x) / s, pc_lower ? 1.0f - pt : pt}, {}};
+        }
+        return batch_quad(c, offset, front, t.flat);
+    }
     constexpr int kIdx[2][3] = {{0, 1, 2}, {0, 2, 3}};
     for (const auto& tri : kIdx) {
         for (int k = 0; k < 3; ++k) {

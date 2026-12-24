@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "core/util/sw_pipe_priv.h"
+#include "core/util/prim_aa.h"
 #include "core/util/sw_pipe_rast_jit.h"
 
 namespace gpu::sw {
@@ -30,7 +31,7 @@ void Ctx::reset_for_draw() {
     tctx.clear();
     for (TexStage* t : tex) if (t) *t = TexStage{};
     for (StageMem& m : mem) m = StageMem{};
-    batch = nullptr; geom = nullptr; batch_failed = false;
+    batch = nullptr; geom = nullptr; batch_failed = false; bias_hw = false;
     vram = nullptr; vram_size = 0; st = nullptr; draw = pipe::Draw{};
     vsp = fsp = gsp = tcp = tep = lastp = nullptr;
     tins.clear(); pmem.clear(); tlink.clear();
@@ -224,6 +225,8 @@ bool Ctx::setup_link() {
             else if (io.sem == Sem::kViewport) in.kind = kFsView;
             else if (io.sem == Sem::kSamplePos) in.kind = kFsSamplePos;
             else if (io.sem == Sem::kHelper) in.kind = kFsHelper;
+            else if (batch && batch->prims && line_aa && io.sem == Sem::kGeneric && io.index == core::util::kLineVarying)
+                in.kind = kFsLineAa;
             else if (vs_find(io.sem, io.index) != kNone) {
                 const bool flat = io.interp == Interp::kFlat || io.sem == Sem::kPrimitiveId || (io.sem == Sem::kColor && (s.rs.flags & abi::kPipeRsFlatShade));
                 const uint32_t g = flat ? 2 : io.interp == Interp::kNoPerspective ? 1 : 0;
@@ -525,7 +528,41 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
             geom_off[p] = fi < fins.size() && (fins[fi].kind == kFsVary || fins[fi].kind == kFsFlat) ? fins[fi].off : kNone;
         }
     }
-    if (batch) {
+    if (batch && batch->prims) {
+        // Kinds of the converted primitives; one render area for all of them
+        const uint8_t kinds = batch_kinds(s, draw);
+        batch->kinds = kinds;
+        batch->offset_baked = !bias_hw || (kinds & (kBatchLines | kBatchPoints));
+        const Rect32* r = nullptr;
+        for (uint8_t k = 0; k < 3; ++k) {
+            if (!(kinds >> k & 1)) continue;
+            const View& w = views[0];
+            const Rect32* n = k == 0 ? &w.tri : k == 1 ? &w.line : &w.point;
+            if (r && (r->x0 != n->x0 || r->y0 != n->y0 || r->x1 != n->x1 || r->y1 != n->y1)) return false;
+            r = n;
+        }
+        batch->input = 0u;
+        batch->perspective = false;
+        if (fins.empty()) {
+            batch->ninputs = 1u;
+            batch->inputs[0] = RasterInput{};
+        } else {
+            if (fins.size() > kMaxRasterInputs) return false;
+            batch->ninputs = static_cast<uint32_t>(fins.size());
+            for (uint32_t i = 0; i < batch->ninputs; ++i) {
+                const FsIn& fi = fins[i];
+                if (fi.kind != kFsVary && fi.kind != kFsFlat && fi.kind != kFsFragCoord && fi.kind != kFsPointCoord && fi.kind != kFsLineAa &&
+                    fi.kind != kFsFrontFace)
+                    return false;
+                const bool np = fi.kind != kFsVary || fi.np;
+                batch->inputs[i] = {fi.off, fi.off_back, fi.kind == kFsFlat, np};
+                batch->perspective |= !np;
+            }
+        }
+        if (!r) return true;
+        if (r->x1 <= r->x0 || r->y1 <= r->y0) return true;
+        batch->clip = {uint32_t(r->x0), uint32_t(r->y0), uint32_t(r->x1 - r->x0), uint32_t(r->y1 - r->y0)};
+    } else if (batch) {
         if (fins.empty()) {
             // A fragment shader without inputs still occupies one hardware
             // varying slot; feed it a constant zero varying.
@@ -694,7 +731,29 @@ bool prepare_geometry(uint8_t* vram, uint64_t vram_size, const pipe::State& st, 
     return ok;
 }
 
-bool can_prepare_triangles(const pipe::State& st, const pipe::Draw& draw, bool hw_bias) {
+uint8_t batch_kinds(const pipe::State& st, const pipe::Draw& draw) {
+    const PipePrim p = draw.prim;
+    const abi::PipeCull cull = st.rs.cull;
+    auto kind = [](PipePolyMode m) -> uint8_t { return m == PipePolyMode::kFill ? kBatchTris : m == PipePolyMode::kLine ? kBatchLines : kBatchPoints; };
+    uint8_t kinds = p == PipePrim::kPoints ? kBatchPoints : p <= PipePrim::kLineStrip ? kBatchLines : 0;
+    if (p >= PipePrim::kTriangles && p <= PipePrim::kPolygon) {
+        if (cull != abi::PipeCull::kFront && cull != abi::PipeCull::kFrontAndBack) kinds |= kind(st.rs.poly_front);
+        if (cull != abi::PipeCull::kBack && cull != abi::PipeCull::kFrontAndBack) kinds |= kind(st.rs.poly_back);
+    }
+    return kinds;
+}
+
+bool can_prepare_triangles(const pipe::State& st, const pipe::Draw& draw, bool hw_bias, bool prims) {
+    if (prims) {
+        // The smooth line coverage restarts at each segment: no stipple counter across segments
+        const uint32_t f = st.rs.flags;
+        const bool aa_stipple = (f & abi::kPipeRsLineSmooth) && (f & abi::kPipeRsLineStipple) && draw.prim != PipePrim::kLines;
+        return st.vs && st.fs && !st.gs && !st.gs_ir && !st.tcs && !st.tcs_ir && !st.tes && !st.tes_ir && !st.so.nbuf &&
+               st.views == 1 && draw.prim <= PipePrim::kPolygon && !aa_stipple &&
+               !(f & (abi::kPipeRsDiscard | abi::kPipeRsDepthClamp)) && pipe::target_samples(st) == 1 && (st.ms.mask & 1) &&
+               !st.ms.alpha_to_coverage && !st.ms.alpha_to_one && !ip::info(sw_shader_program(st.vs)).stores &&
+               !ip::info(sw_shader_program(st.fs)).stores;
+    }
     // A declined batch can be run by the interpreter. Exclude side effects,
     // queries and all paths that can generate lines or points before shading.
     if (!st.vs || !st.fs || st.gs || st.gs_ir || st.tcs || st.tcs_ir || st.tes || st.tes_ir ||
@@ -709,10 +768,12 @@ bool can_prepare_triangles(const pipe::State& st, const pipe::Draw& draw, bool h
 }
 
 bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch, bool hw_bias) {
-    if (!can_prepare_triangles(st, draw, hw_bias)) return false;
+    if (!can_prepare_triangles(st, draw, hw_bias, batch.prims)) return false;
     Ctx* c = sw_ctx();
     if (!c) return false;
     c->batch = &batch;
+    c->bias_hw = hw_bias;
+    batch.kinds = 0, batch.offset_baked = false;
     batch.vertices.clear();
     batch.extra.clear();
     return c->setup(nullptr, UINT64_MAX, st, draw) && !c->batch_failed && !batch.vertices.failed();

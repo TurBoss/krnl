@@ -86,7 +86,8 @@ struct VsOut {
     uint32_t dst[4]; // attribute offsets per component (kNone = unused)
 };
 
-enum : uint8_t { kFsVary, kFsFlat, kFsFragCoord, kFsFrontFace, kFsPointCoord, kFsPrimId, kFsLayer, kFsView, kFsSamplePos, kFsHelper, kFsConst };
+enum : uint8_t { kFsVary, kFsFlat, kFsFragCoord, kFsFrontFace, kFsPointCoord, kFsPrimId, kFsLayer, kFsView, kFsSamplePos, kFsHelper, kFsConst,
+                 kFsLineAa }; // kFsLineAa: line coverage geometry of a raster batch (prim_aa.h kLineVarying)
 struct FsIn {
     uint32_t reg;
     uint8_t kind;
@@ -197,6 +198,7 @@ struct View {
 struct Ctx {
     RasterBatch* batch = nullptr;
     GeomBatch* geom = nullptr;
+    bool bias_hw = false; // raster batch: the caller's rasterizer applies the fill offset
     void (*progress)() = nullptr;
     uint32_t raster_pixels = 0;
     bool batch_failed = false;
@@ -352,12 +354,25 @@ struct Ctx {
     Vtx* new_vtx();
     Vtx* lerp_vtx(const Vtx* a, const Vtx* b, float t);
     float on_grid(float w) const;
+    // subpixel bits of the card's grid: the raster batch's, else rs.subpixel_bits
+    uint32_t grid_bits() const { return batch && batch->subpixel_bits ? batch->subpixel_bits : st->rs.subpixel_bits; }
     void polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov);
     void emit_geom(PipePrim prim, Vtx* const* v, uint32_t n);
     void line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat);
     void edge(Vtx* a, Vtx* b, bool front, float offset, const float* flat);
     void point(const Vtx* v, bool front, float offset, const float* flat = nullptr);
 
+    // Raster batch of converted primitives: a corner at window (x, y) with the values at window parameter t from a to b
+    struct Corner {
+        float x, y;
+        const Vtx *a, *b;
+        float t;
+        float pc[2], aa[4]; // PointCoord, line coverage geometry
+    };
+    void batch_vertex(const Corner& c, float offset, bool front, const float* flat);
+    void batch_quad(Corner* c, float offset, bool front, const float* flat);
+    void batch_line(const Vtx* a, const Vtx* b, const int32_t* X, const int32_t* Y, const Tri& t, uint32_t count, bool front,
+                    float offset, const float* flat);
     void raster(Tri& t);
     void prim_setup(const Tri& t);
     void interp(shader::Op op, uint32_t input, const ip::Reg* at, ip::Reg* dst) const;
