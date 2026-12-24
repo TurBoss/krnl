@@ -195,9 +195,29 @@ same plan. A draw:
   colours, both stencil faces the front state. Sprite coordinates from the bottom become 1 - t in the shader.
   Smooth points (Mesa nir_lower_point_smooth): the PA or VS size grows by 2, a point coordinate varying follows the
   others, and the shader multiplies alpha by the coverage sat(s / 2 - distance), the distance of the pixel from the
-  centre ((c - ½) S with S = 1 / dx(c.s)), killing uncovered pixels. Declined: smooth lines (coverage across the line
-  and one pixel beyond its ends, which the PA's lines do not give; Mesa's poly line smoothing counts MSAA samples),
-  stippled lines, and a point coordinate in other primitives;
+  centre ((c - ½) S with S = 1 / dx(c.s)), killing uncovered pixels. Declined: a point coordinate in other
+  primitives;
+- smooth and stippled lines (core/util/line_vs, no geometry stage and no CPU pass over the vertices): each segment is
+  an instance. Two per-instance streams read the user's vertex buffers at the segment's start and end (stride two
+  vertices for GL_LINES, one for strips; a loop's closing segment is one more draw), and the corner number is the
+  vertex id from the id buffer. The vertex stage runs the user's code for both ends, clips the segment in clip space
+  as GL clips lines (view volume, near and far unless depth clamp), divides by w and snaps the window ends to the
+  PA's grid (1/16, UNVERIFIED, the model's). Smooth lines are quads, a triangle strip of 4 corners: the rectangle of
+  the width plus one pixel to each side and one beyond each end (GL 2.1 section 3.4.2, the shared software pipe's
+  rectangle), each corner with the clipped end's values and its depth and w; the FS takes the snapped ends from a flat
+  varying and multiplies alpha by the pixel's coverage across and along the segment from FragCoord, killing pixels it
+  does not cover. Stippled aliased lines stay the PA's lines (2 corners); the FS kills by the pattern bit of the
+  counter (one step per pixel along the major axis from the first pixel centre, GL 2.1 section 3.4.2), which restarts
+  at each segment, a float lookup without integers. The quads are lines to everything else: no culling, polygon
+  offset, two-sided colour or polygon stipple, the front face true, the front stencil state. How the PA rasterizes
+  the quads (their edges on its grid, the fill rule at the shared diagonal) against GL's line rules is UNVERIFIED on
+  hardware; the model draws them as its triangles. Deviations from the software pipe: the quads stop at the viewport's
+  edges, where its smooth lines go on by half the width, and their depth is off by up to 2^-7 where the corners snap
+  (the reference interpolates along the unsnapped line), which can decide depth tests between folded segments. Declined: indexed draws (no index pass), instanced draws,
+  per-instance attributes, stippled strips and loops (their counter runs on over the window lengths of the segments
+  before, a prefix sum no stage before HALTI5's stream output gives), more than 8 vertex inputs or 8 vertex buffers
+  (two streams each and the corner's: single-stream cores decline all), and multisample rasterization; wide aliased
+  lines without WIDE_LINE stay declined (max_line_width 1 there, which also clamps smooth widths);
 - the GL_VARYING_COMPONENT_USE words are at 0x3828, 0x382c, 0x3838 and 0x3854 (Mesa etnaviv_emit.c:234-238);
 - two-sided colour: the varyings of the back colours follow the others (the front colour where the VS writes none),
   and the FS prologue selects by the front face;
@@ -315,13 +335,15 @@ sys BOs and offsets, fences, CPU views of all colour formats checked against the
 masked clears, depth and stencil clears with their masks, and RS copies to linear display memory. Cores: GC2000 (two
 pipes, split supertiled), GC880 (tiled), GC3000 (single buffer), GC600 (no fast clear).
 
-`gpu/drivers/vivante-gc/test/run_draw.sh [scenes per core [seed]]` draws random scenes through pipe_clear and
+`gpu/drivers/vivante-gc/test/run_draw.sh [scenes per core [seed [lines]]]` (lines: only scenes of smooth or stippled
+lines) draws random scenes through pipe_clear and
 pipe_draw on the 3D pipe model and through the shared software pipe (`gpu::sw::sw_pipe_draw`) into linear targets, and
 compares colour, depth and stencil. Scenes vary primitives, indices with restart, cull and winding, provoking vertex,
-clip range, depth range, polygon offset, scissor, depth functions and writes, two-sided stencil, two-sided colour, a
+clip range, depth range, polygon offset, scissor, depth functions and writes, two-sided stencil, two-sided colour (some flat shaded), a
 front face input (also on points and lines), depth written by the FS, depth clamp (with narrow depth ranges and
 vertices beyond the clip range), polygon stipple (rows from the top or the bottom), all varyings of the core, points (sizes from the PA or the VS, sprites
-with t from the top or the bottom, smooth), lines, line strips and loops (widths with WIDE_LINE), blending, constant
+with t from the top or the bottom, smooth), lines, line strips and loops (widths with WIDE_LINE; smooth of any width,
+stippled GL_LINES, both; the predicted declines of expanded lines checked), blending, constant
 colour, component masks, logic ops, flat varyings, a uniform factor, the vertex format of the colour (float, half,
 8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and
 depth formats (none, D16, D24S8), the targets target BOs or images of levels of textures in the driver's layout
@@ -366,7 +388,8 @@ or a scissor, into a 2x or 4x colour texture, resolve it with pipe_blit_region a
 per-sample surface resolved by sw_pipe_blit_region. The colour is a linear function of the position, under half a
 step per pixel, because the reference shades each sample at its position and the PS runs once at the centre. 4x and
 scenes without multisample rasterization (lines and points too) match exactly; 2x scenes differ on edges, as the
-reference has the standard positions (up to 177 of 8192 pixels in 300 scenes, allowed: 1/24). Targets are up to
+reference has the standard positions (allowed: the pixels the triangle edges cross; a fixed 1/24 of the target failed
+292 of 6400 pixels with sample mask 0x1 at seed 11). Targets are up to
 the viewport's size, some smaller, and some resolve destinations hold cleared tiles. Also checked: the caps (the 2x
 positions against UNK00E10 as drawn), 2x declined on SMALL_MSAA, declined lines and points, sampled multisampled
 textures, targets of other sample counts, partial resolves and CPU writes. GC880 and HALTI2 with SMALL_MSAA are

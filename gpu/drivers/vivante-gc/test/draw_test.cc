@@ -16,6 +16,7 @@ constexpr uint32_t kW = 128, kH = 64; // powers of two: vertices stay on the 1/1
 // Offsets in display memory; the reference buffer has the same vertices and indices, and linear targets
 constexpr uint64_t kVb = 0x0, kVb2 = 0x8000, kIb = 0x10000, kColor = 0x20000, kDepth = 0x60000;
 constexpr uint64_t kRefColor = 0x20000, kRefDepth = 0x60000;
+bool g_lines = false; // "lines": only scenes of smooth or stippled lines
 
 struct Vtx {
     float pos[4], col[4];
@@ -76,6 +77,7 @@ struct Stats {
     uint32_t scenes = 0, declined = 0, pixels = 0, edge = 0, clipped = 0, textured = 0, tex_drawn = 0, tex_edge = 0, tex_worst = 0, vid_drawn = 0, vid_pixels = 0, masked_clears = 0, quad_clears = 0, faced = 0, many_varyings = 0, points = 0, lines = 0, smooth = 0, lower_left = 0, zout = 0, zclamp = 0, stipple = 0, instanced = 0, inst_far = 0, vid_far = 0, inst_id = 0, mrt_drawn = 0, mrt_targets = 0;
     uint32_t tex_kinds[8] = {};
     uint32_t tex_depth = 0, tex_compare = 0, tex_zs = 0, tex_ops[7] = {}, tex_rect = 0, tex_unnorm = 0, tex_border = 0, tex_border_lod = 0, tex_mirror = 0, level_targets = 0, focused = 0, split_levels = 0, split_sampled = 0, msaa[2] = {};
+    uint32_t smooth_lines = 0, stippled_lines = 0, line_declined = 0, line_reuse = 0;
 };
 
 // Textured scenes: both filter in float, the 8-bit rounding of a result differs by 1 at most. Coordinates are
@@ -203,7 +205,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     P::State rs;
 
     // Some scenes draw points or lines
-    const uint32_t pk = rnd(10);
+    const uint32_t pk = g_lines ? 1 + rnd(3) : rnd(10);
     const abi::PipePrim prim = pk == 0 ? abi::PipePrim::kPoints : pk == 1 ? abi::PipePrim::kLines : pk == 2 ? abi::PipePrim::kLineStrip
                                : pk == 3 ? (chip.line_loop ? abi::PipePrim::kLineLoop : abi::PipePrim::kLineStrip)
                                : static_cast<abi::PipePrim>(static_cast<uint32_t>(abi::PipePrim::kTriangles) + rnd(3));
@@ -258,7 +260,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     Shaders sh;
     const bool flat = rnd(4) == 0, scale = rnd(3) == 0;
     const uint32_t face = rnd(5) == 0 ? 1 + rnd(2) : 0;
-    if (face == 1) st.rs.flags |= abi::kPipeRsTwoSide;
+    if (face == 1) st.rs.flags |= abi::kPipeRsTwoSide | (rnd(2) ? abi::kPipeRsFlatShade : 0u);
     // Some scenes use all varyings of the core
     const uint32_t extra = !face && rnd(6) == 0 ? r.d.id.varyings_count - 1 - rnd(3) : 0;
     // Point and line sizes keep the corners on the 1/16 grid; widths round to whole pixels
@@ -279,6 +281,14 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         if (rnd(2)) st.vp.znear = 0.1f + unit() * 0.3f, st.vp.zfar = 0.9f - unit() * 0.3f;
     }
     stats.zout += zout, stats.zclamp += (st.rs.flags & abi::kPipeRsDepthClamp) != 0;
+    // Smooth lines of any width, stippled lines, or both: segments as instances (GL_LINES restart the counter)
+    const uint32_t lk = !tri && prim != abi::PipePrim::kPoints && !extra ? (g_lines ? 1 + rnd(3) : rnd(4)) : 0;
+    const bool lsmooth = lk & 1, lstipple = lk & 2;
+    if (lsmooth) st.rs.flags |= abi::kPipeRsLineSmooth, st.rs.line_width = static_cast<float>(8 + rnd(56)) / 8.0f;
+    if (lstipple) {
+        st.rs.flags |= abi::kPipeRsLineStipple, st.rs.line_pattern = rnd(3) ? static_cast<uint16_t>(rng()) : 0xf0f0;
+        st.rs.line_factor = static_cast<uint16_t>(1 + (rnd(2) ? rnd(4) : rnd(256)));
+    }
     build(sh, flat, scale, face, extra, psize, sprite, zout);
     stats.points += prim == abi::PipePrim::kPoints, stats.lines += !tri && prim != abi::PipePrim::kPoints;
     stats.many_varyings += extra > 7;
@@ -333,6 +343,11 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     }
     std::memcpy(r.display.data() + kVb, v.data(), v.size() * sizeof(Vtx));
     std::memcpy(ref.data() + kVb, v.data(), v.size() * sizeof(Vtx));
+    // a visible vertex behind the last: segments past the draw's would show it
+    if (lk) {
+        const Vtx past = {{0.0f, 0.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 1.0f, 1.0f}};
+        std::memcpy(r.display.data() + kVb + v.size() * sizeof(Vtx), &past, sizeof(Vtx));
+    }
     st.vb[0].mem = {kVb, v.size() * sizeof(Vtx)}, st.vb[0].stride = sizeof(Vtx);
     st.attrib[0] = {0, 0, F::kR32G32B32A32Float, 0}, st.attrib[1] = {1, 0, colfmt, 16}, st.nattrib = constant ? 1 : 2;
     if (second) {
@@ -361,7 +376,8 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     // Lines of few vertices rarely draw no segment twice: those few tries stay non-indexed
     std::vector<uint16_t> idx(nv + rnd(8));
     const bool restart = chip.halti >= 0 && rnd(2);
-    bool indexed = rnd(2);
+    // expanded lines decline indexed draws: few of them
+    bool indexed = lk ? rnd(4) == 0 : rnd(2);
     for (uint32_t tries = 0; indexed; ++tries) {
         for (uint16_t& i : idx) i = restart && rnd(8) == 0 ? 0xfffe : static_cast<uint16_t>(rnd(nv));
         if (!repeats(idx, dr.prim, 0xfffe)) break;
@@ -423,6 +439,15 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     }
 
     ++stats.scenes;
+    // Expanded lines keep their shaders by the options: a check with other options before must not hand its shaders on
+    if (lk && rnd(2)) {
+        P::State wst = st;
+        for (uint32_t f : {abi::kPipeRsClipHalfZ, abi::kPipeRsDepthClamp, abi::kPipeRsFlatFirst, abi::kPipeRsFlatShade})
+            wst.rs.flags ^= rnd(2) ? f : 0u;
+        if (lk != 3 && rnd(2)) wst.rs.flags ^= abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple;
+        r.fb.pipe_draw_supported(&r.fb, wst, dr);
+        ++stats.line_reuse;
+    }
     // Some scenes ask for what the PA cannot do: the driver declines them with a reason and draws nothing
     const uint32_t unsup = rnd(16), pass2 = rnd(5);
     bool twice = false;
@@ -430,9 +455,13 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     P::Draw udr = dr;
     if (unsup == 1 || (unsup == 4 && !tri)) udr.prim = abi::PipePrim::kQuads;
     // Wide lines where the blob emulates them with triangles; smooth and stippled lines
-    const bool emu = unsup == 5 && chip.wideline_emu, sides = unsup == 6 && !tri && prim != abi::PipePrim::kPoints;
+    const bool emu = unsup == 5 && chip.wideline_emu && !lk;
     if (emu) udr.prim = abi::PipePrim::kLines, ust.rs.line_width = 3.0f;
-    if (sides) ust.rs.flags |= rnd(2) ? abi::kPipeRsLineSmooth : abi::kPipeRsLineStipple, ust.rs.line_pattern = 0xf0f0, ust.rs.line_factor = 1;
+    // Segment instances need no index pass, no instances of their own and no counter over the segments before; two
+    // streams per vertex buffer and the corner's
+    const uint32_t vbufs = second && !constant ? 2 : 1;
+    const bool ldecl = lk && (dr.indexed || dr.instances > 1 || (lstipple && prim != abi::PipePrim::kLines) || chip.streams < 2 * vbufs + 1);
+    stats.smooth_lines += lsmooth && !ldecl, stats.stippled_lines += lstipple && !ldecl, stats.line_declined += ldecl;
     if (unsup == 2) ust.rs.flags |= abi::kPipeRsDiscard;
     if (unsup == 3) ust.rs.flags |= abi::kPipeRsDiscard | abi::kPipeRsPolyStipple;
     if (unsup == 4) ust.rs.poly_front = abi::PipePolyMode::kLine;
@@ -441,7 +470,7 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     // that restarts shift into whole primitives
     const uint32_t per = dr.prim == abi::PipePrim::kLines ? 2 : dr.prim == abi::PipePrim::kTriangles ? 3 : 1;
     const bool partial = dr.indexed && st.ib.restart && dr.count % per && chip.halti < 2;
-    if ((unsup >= 1 && unsup <= 4) || emu || sides || partial) {
+    if ((unsup >= 1 && unsup <= 4) || emu || ldecl || partial) {
         check(!r.fb.pipe_draw_supported(&r.fb, ust, udr) && r.fb.pipe_reason, "unsupported draw declined", unsup);
         check(!r.fb.pipe_draw(&r.fb, ust, udr), "declined draw not drawn", unsup);
         ++stats.declined;
@@ -500,12 +529,12 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
         if (zfmt == F::kZ24UnormS8Uint) {
             uint32_t a, e;
             std::memcpy(&a, &zgot[i * 4], 4), std::memcpy(&e, &ref[kRefDepth + i * 4], 4);
-            const int64_t dz = int64_t{a & 0xffffff} - int64_t{e & 0xffffff}, tol = clipping ? 1 << 15 : 8;
+            const int64_t dz = int64_t{a & 0xffffff} - int64_t{e & 0xffffff}, tol = lsmooth ? 1 << 17 : clipping ? 1 << 15 : 8;
             ok &= dz >= -tol && dz <= tol && (a >> 24) == (e >> 24);
         } else if (zfmt == F::kZ16Unorm) {
             uint16_t a, e;
             std::memcpy(&a, &zgot[i * 2], 2), std::memcpy(&e, &ref[kRefDepth + i * 2], 2);
-            const int tol = clipping ? 1 << 7 : 1;
+            const int tol = lsmooth ? 1 << 9 : clipping ? 1 << 7 : 1;
             ok &= a - e >= -tol && a - e <= tol;
         }
         if (!ok && first == ~0u) first = i;
@@ -514,7 +543,8 @@ void scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     stats.pixels += kW * kH, stats.edge += bad;
     // Coverage is exact on the 1/16 grid, vertices and line ends the depth clipping makes snapped to it in both; their
     // depth is not (slivers tilt with float rounding of the clipped vertices). Triangles that share an edge meet in
-    // depth ties near it
+    // depth ties near it. The quads of smooth lines have their corners on the 1/16 grid, the reference's on 1/256: their
+    // depth planes tilt by up to 2^-7
     const uint32_t allowed = kW * kH / 256;
     stats.clipped += zclip;
     check(bad <= allowed, "scene matches the reference", bad, first);
@@ -1585,7 +1615,14 @@ void msaa_scene(const Chip& chip, std::mt19937& rng, Stats& stats) {
     }
     stats.pixels += tw * th, stats.edge += bad;
     ++stats.msaa[n == 4];
-    check(bad <= (n == 2 && ms_raster ? tw * th / 24 : 0), "resolved multisampled scene matches the reference", bad, first);
+    // 2x differs on the pixels that edges cross (at most |dx| + |dy| + 1 each)
+    uint32_t edges = 0;
+    for (uint32_t t = 0; t + 2 < nv; t += 3)
+        for (uint32_t e = 0; e < 3; ++e) {
+            const Vtx &p0 = v[t + e], &p1 = v[t + (e + 1) % 3];
+            edges += static_cast<uint32_t>(std::fabs(p1.pos[0] - p0.pos[0]) * kW / 2 + std::fabs(p1.pos[1] - p0.pos[1]) * kH / 2) + 2;
+        }
+    check(bad <= (n == 2 && ms_raster ? edges : 0), "resolved multisampled scene matches the reference", bad, first);
     r.fb.pipe_shader_destroy(&r.fb, sh.dvs), r.fb.pipe_shader_destroy(&r.fb, sh.dfs);
     r.errors(chip.name);
 }
@@ -1606,11 +1643,14 @@ int main(int argc, char** argv) {
     };
     std::mt19937 rng(argc > 2 ? static_cast<uint32_t>(std::atoi(argv[2])) : 11);
     Stats st;
-    for (uint32_t i = 0; i < n; ++i)
+    g_lines = argc > 3 && !std::strcmp(argv[3], "lines");
+    for (uint32_t i = 0; i < n && g_lines; ++i)
+        for (const Chip& c : chips) scene(c, rng, st);
+    for (uint32_t i = 0; i < n && !g_lines; ++i)
         for (const Chip& c : chips)
             scene(c, rng, st), tex_scene(c, rng, st), vid_scene(c, rng, st), mrt_scene(c, rng, st), msaa_scene(c, rng, st);
     using T = abi::PipeTexTarget;
-    for (uint32_t i = 0; i < std::max(n / 10, 1u); ++i)
+    for (uint32_t i = 0; i < std::max(n / 10, 1u) && !g_lines; ++i)
         for (const Chip& c : chips) {
             for (const T tgt : {T::k3D, T::k1DArray, T::k2DArray})
                 for (const S::Op op : {S::Op::kTxs, S::Op::kTxf})
@@ -1619,5 +1659,7 @@ int main(int argc, char** argv) {
         }
     std::printf("vivante-gc draws: %u scenes (%u textured (%u directed), %u of them drawn, %u without vertex buffers drawn on %u pixels, %u with several render targets drawn (%u targets), %u depth clipped, %u depth clamped, %u writing the depth, %u stippled, %u instanced (%u of strides past 4 KiB, %u by the instance id, %u of them past 4 KiB), %u into texture levels (%u through split copies), %u split targets sampled through copies, %u multisampled (%u of 4x) resolved, %u declined as asked, %u scissored or masked clears, %u of them drawn, %u two-sided or front face, %u with more than 8 varyings, %u of points (%u smooth, %u sprites from the bottom), %u of lines; textured drawn 1D %u, 2D %u, 3D %u, cube %u, 1D array %u, 2D array %u; depth %u, %u of them compared, %u depth targets; rectangles %u, unnormalized %u, border colour %u (%u with the shader's levels or filters), mirror-clamp %u; TEX %u, TXB %u, TXL %u, TXP %u, TXD %u, TXF %u, TXS %u), %u of %u pixels apart (textured %u, at most %u in a scene); %u checks, %u failed\n",
                 st.scenes, st.textured, st.focused, st.tex_drawn, st.vid_drawn, st.vid_pixels, st.mrt_drawn, st.mrt_targets, st.clipped, st.zclamp, st.zout, st.stipple, st.instanced, st.inst_far, st.inst_id, st.vid_far, st.level_targets, st.split_levels, st.split_sampled, st.msaa[0] + st.msaa[1], st.msaa[1], st.declined, st.masked_clears, st.quad_clears, st.faced, st.many_varyings, st.points, st.smooth, st.lower_left, st.lines, st.tex_kinds[0], st.tex_kinds[1], st.tex_kinds[2], st.tex_kinds[3], st.tex_kinds[4], st.tex_kinds[5], st.tex_depth, st.tex_compare, st.tex_zs, st.tex_rect, st.tex_unnorm, st.tex_border, st.tex_border_lod, st.tex_mirror, st.tex_ops[0], st.tex_ops[1], st.tex_ops[2], st.tex_ops[3], st.tex_ops[4], st.tex_ops[5], st.tex_ops[6], st.edge, st.pixels, st.tex_edge, st.tex_worst, g_checks, g_fails);
+    std::printf("vivante-gc lines: %u smooth, %u stippled drawn, %u declined as predicted, %u after checks with other options\n", st.smooth_lines,
+                st.stippled_lines, st.line_declined, st.line_reuse);
     return g_fails ? 1 : 0;
 }

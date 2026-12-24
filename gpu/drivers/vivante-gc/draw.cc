@@ -5,12 +5,14 @@
 #include "drivers/vivante-gc/draw.h"
 #include "drivers/vivante-gc/tex.h"
 #include "core/mem.h"
+#include "core/util/line_vs.h"
 #include "drivers/fb_drv.h"
 
 namespace fb::viv {
 
 namespace P = gpu::pipe;
 namespace S = gpu::shader;
+namespace U = gpu::core::util;
 
 namespace {
 
@@ -72,11 +74,29 @@ struct Variant {
     const char* why = nullptr;
 };
 
+struct LineShader;
 struct ShaderObj {
     S::Stage stage = S::Stage::kVertex;
     gpu::Vec<Variant*> variants;
+    gpu::Vec<LineShader*> lines; // the modules of expanded lines made from this one
 };
 ShaderObj* obj(P::Shader* s) { return reinterpret_cast<ShaderObj*>(s); }
+
+// A module of expanded lines: U::line_vs() of a vertex module by its options, U::line_fs() of a fragment one
+struct LineShader {
+    U::LineVs vs;
+    bool quad = false, stipple = false;
+    uint16_t binding = 0; // of the fragment constants
+    bool ok = false;
+    S::Module ir;
+    ShaderObj obj;
+};
+
+void free_obj(ShaderObj& o) {
+    for (Variant* v : o.variants) gpu::destroy(v);
+    for (LineShader* l : o.lines) free_obj(l->obj), gpu::destroy(l);
+    o.variants.clear(), o.lines.clear();
+}
 
 ShaderLimits g_lim;
 Bo g_dummy; // the PE's colour target of draws without one, the stream of draws without vertex inputs
@@ -174,6 +194,7 @@ struct Plan {
     bool sprite = false, wide = false;
     float line_width = 1.0f, point_size = 1.0f;
     bool tris = true, smooth = false; // triangles; smooth points
+    bool line = false, quads = false;  // segments of U::line_vs(), drawn as quads (smooth) or lines
     uint8_t pos_reg = 0;
     uint32_t prim = 0;
     bool nothing = false;   // culled or scissored away
@@ -197,6 +218,8 @@ bool reads_frag_coord(const S::Module& fs) {
     return false;
 }
 
+bool corner(const Plan& p, const S::Io& io) { return p.line && io.sem == S::Sem::kGeneric && io.index == U::kLineCornerLoc; }
+
 bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw& dr, const S::Module& vs_ir, Plan& p) {
     const uint32_t max_stride = d.id.has(Feat::kHalti2) ? 0xfffu : 0xffu;
     const uint32_t max_elem = d.id.has(Feat::kHalti0) ? 16 : 10;
@@ -212,7 +235,7 @@ bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw
     const P::Attrib* attr[P::kMaxAttribs] = {};
     for (uint32_t i = 0; i < nin; ++i) {
         const S::Io& io = vs_ir.inputs[i];
-        if (io.sem == S::Sem::kVertexId || io.sem == S::Sem::kInstanceId) continue;
+        if (io.sem == S::Sem::kVertexId || io.sem == S::Sem::kInstanceId || corner(p, io)) continue;
         if (io.sem != S::Sem::kGeneric) return decline(self, "vertex shader system value");
         for (uint32_t a = 0; a < st.nattrib && a < P::kMaxAttribs; ++a)
             if (st.attrib[a].location == io.index) attr[i] = &st.attrib[a];
@@ -235,7 +258,8 @@ bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw
     p.nstream = 0;
     for (uint32_t i = 0; i < nin; ++i) {
         uint32_t stream = 0, start = 0, cfg = 0;
-        if (vs_ir.inputs[i].sem == S::Sem::kVertexId) {
+        // the corner of a segment is its vertex id
+        if (vs_ir.inputs[i].sem == S::Sem::kVertexId || corner(p, vs_ir.inputs[i])) {
             if (last == 0xffffffffu || last >= kMaxIdent) return decline(self, "vertex id beyond the indices of the draw", last);
             if (p.nstream >= d.id.stream_count) return decline(self, "vertex streams", p.nstream + 1);
             p.ident = last + 1 > p.ident ? last + 1 : p.ident;
@@ -304,10 +328,10 @@ bool plan_vertex(FbDev* self, const Device& d, const P::State& st, const P::Draw
 }
 
 // The inputs of a vertex shader without a bound attribute, which read their current value from uniforms
-uint32_t constant_inputs(const P::State& st, const S::Module& vs_ir) {
+uint32_t constant_inputs(const P::State& st, const S::Module& vs_ir, const Plan& p) {
     uint32_t m = 0;
     for (uint32_t i = 0; i < vs_ir.inputs.size() && i < 32; ++i) {
-        bool bound = false;
+        bool bound = corner(p, vs_ir.inputs[i]);
         for (uint32_t a = 0; a < st.nattrib && a < P::kMaxAttribs; ++a) bound |= st.attrib[a].location == vs_ir.inputs[i].index;
         m |= bound ? 0u : 1u << i;
     }
@@ -575,7 +599,7 @@ bool shared_blend(FbDev* self, const P::State& st, const Plan& p) {
     return true;
 }
 
-bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
+bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p, bool line = false) {
     const Device& d = *g_pipe.dev;
     if (d.id.has(Feat::kBltEngine)) return decline(self, "BLT engine cores are not implemented");
     if (d.id.has(Feat::kInstructionCache)) return decline(self, "instruction cache cores are not implemented");
@@ -593,7 +617,9 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     case abi::PipePrim::kTriangleFan: p.prim = r3::kPrimFan; break;
     default: return decline(self, "primitive type", static_cast<uint32_t>(dr.prim));
     }
-    const bool tris = p.prim >= r3::kPrimTriangles && p.prim <= r3::kPrimFan, points = p.prim == r3::kPrimPoints;
+    // the quads of smooth lines are lines to everything but the PA: no culling, offset or back faces
+    p.line = line, p.quads = line && p.prim == r3::kPrimStrip;
+    const bool tris = p.prim >= r3::kPrimTriangles && p.prim <= r3::kPrimFan && !p.quads, points = p.prim == r3::kPrimPoints;
     // The FE takes the indices of whole primitives (UNVERIFIED): restarts may shift the last partial one into a whole;
     // DRAW_INSTANCED (HALTI2) counts the indices
     const uint32_t per = p.prim == r3::kPrimLines ? 2 : p.prim == r3::kPrimTriangles ? 3 : 1;
@@ -602,15 +628,13 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     if (tris && (st.rs.poly_front != abi::PipePolyMode::kFill || st.rs.poly_back != abi::PipePolyMode::kFill))
         return decline(self, "polygon mode");
     // Points and lines are front facing (the shaders' front face, the stencil state); smooth points cover by the
-    // shader. Smooth lines need coverage across the line and one pixel beyond its ends, which the PA does not give
-    if (!tris && !points && (st.rs.flags & abi::kPipeRsLineSmooth)) return decline(self, "smooth lines");
-    if (!tris && !points && (st.rs.flags & abi::kPipeRsLineStipple)) return decline(self, "stippled lines");
+    // shader, smooth and stippled lines are segments of U::line_vs() (draw())
     p.tris = tris, p.smooth = points && (st.rs.flags & abi::kPipeRsPointSmooth);
     // GL rounds aliased line widths; wide lines need WIDE_LINE without the blob's triangle emulation
     p.line_width = __builtin_rintf(st.rs.line_width) > 1.0f ? __builtin_rintf(st.rs.line_width) : 1.0f;
     p.line_width = p.line_width < kMaxPointSize ? p.line_width : kMaxPointSize;
     p.wide = d.id.has(Feat::kWideLine) && !d.id.has(Feat::kWidelineTriangleEmu);
-    if (!tris && !points && p.line_width != 1.0f && !p.wide) return decline(self, "wide lines");
+    if (!tris && !points && !p.quads && p.line_width != 1.0f && !p.wide) return decline(self, "wide lines");
     p.point_size = st.rs.point_size < 1.0f ? 1.0f : st.rs.point_size < kMaxPointSize ? st.rs.point_size : kMaxPointSize;
     if (p.smooth) p.point_size += 2.0f;
     if (st.so.nbuf || st.count_prims || st.count_stats || st.count_samples || st.gfx_stores)
@@ -675,7 +699,7 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     CgOptions vo, fo;
     vo.clip_halfz = !(st.rs.flags & abi::kPipeRsClipHalfZ);
     for (uint32_t k = 0; k < p.ncolor; ++k) fo.swap_rb |= static_cast<uint8_t>(p.color[k].swap_rb ? 1u << p.color_idx[k] : 0u);
-    vo.uniform_inputs = constant_inputs(st, *st.vs_ir);
+    vo.uniform_inputs = constant_inputs(st, *st.vs_ir, p);
     fo.two_side = p.tris && (st.rs.flags & abi::kPipeRsTwoSide) && reads(*st.fs_ir, S::Sem::kColor);
     if (p.prim == r3::kPrimPoints && (st.rs.flags & abi::kPipeRsProgPointSize)) vo.psize_max = kMaxPointSize;
     if (p.smooth) vo.psize_add = 2.0f, fo.point_smooth = true;
@@ -761,7 +785,8 @@ bool uniforms(const P::State& st, const S::Module& ir, const Shader& sh, uint32_
     uint32_t k = sh.in_uniform_base;
     for (uint32_t i = 0; i < ir.inputs.size() && i < sh.in_reg.size(); ++i) {
         if (sh.in_reg[i] != Shader::kNoReg) continue;
-        const uint32_t loc = ir.inputs[i].index;
+        // the inputs of a segment's end read the current values of the start's
+        const uint32_t loc = ir.inputs[i].index & ~uint32_t{U::kLineEndLoc};
         if (loc >= P::kMaxAttribs || uint64_t{k} * 4 + 4 > u.size()) return false;
         for (uint32_t c = 0; c < 4; ++c) u[uint64_t{k} * 4 + c] = st.attrib_value[loc][c];
         ++k;
@@ -910,7 +935,7 @@ void emit_raster(Cmds& c, const P::State& st, const Plan& p) {
     else if (st.rs.cull == abi::PipeCull::kFront) cull = ccw_front ? 2 : 1;
     bool flat = false;
     for (uint32_t i = 0; i < p.nvar; ++i) flat |= p.var_flat[i];
-    const bool tris = p.prim >= r3::kPrimTriangles && p.prim <= r3::kPrimFan;
+    const bool tris = p.tris;
     c.state(r3::kPaConfig, (tris ? cull << 8 : 0u) | 2u << 12 | (flat ? 0u : 1u) << 16 |
                                (p.psize_reg >= 0 ? r3::kPointSizeEnable : 0u) | (p.sprite ? r3::kPointSpriteEnable : 0u) |
                                (p.wide ? r3::kWideLine : 0u));
@@ -1067,17 +1092,156 @@ void emit_textures(Cmds& c, const Device& d, const Plan& p) {
     }
 }
 
+// Smooth and stippled lines: each segment an instance of U::line_vs(), its vertex inputs from two per-instance streams
+// of the user's buffers (start, end) and the corner from the id buffer. Smooth ones are quads covered by the FS (GL 2.1
+// section 3.4.2), stippled aliased ones the PA's lines, the counter in the FS restarting at each segment
+constexpr uint32_t kSubpixelBits = 4; // the PA's grid (UNVERIFIED, the model's)
+struct LineDraw {
+    P::State st;
+    P::Draw dr;
+    uint32_t nseg = 0, seg = 1; // instances; vertices from one segment's start to the next's
+    bool loop = false;          // one more segment from the last vertex to the first
+    uint32_t vp[U::kLineVsVec4s * 4] = {}, fp[U::kLineFsVec4s * 4] = {};
+    uint8_t slots[P::kMaxVertexBuffers] = {}; // user buffer of each start buffer; the end's follows it
+    uint32_t nslot = 0;
+};
+LineDraw* g_line = nullptr;
+
+bool expands(const P::State& st, const P::Draw& dr) {
+    const bool lines = dr.prim == abi::PipePrim::kLines || dr.prim == abi::PipePrim::kLineStrip || dr.prim == abi::PipePrim::kLineLoop;
+    return lines && (st.rs.flags & (abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple));
+}
+
+bool same(const U::LineVs& a, const U::LineVs& b) {
+    return a.quad == b.quad && a.halfz == b.halfz && a.zclip == b.zclip && a.subpixel_bits == b.subpixel_bits &&
+           a.flat == b.flat && a.first == b.first && a.binding == b.binding;
+}
+
+LineShader* line_shader(ShaderObj& o, const S::Module& ir, const U::LineVs* vs, bool quad, bool stipple) {
+    for (LineShader* l : o.lines)
+        if (vs ? same(l->vs, *vs) : l->quad == quad && l->stipple == stipple) return l;
+    LineShader* l = gpu::make<LineShader>();
+    if (!l) return nullptr;
+    if (vs) l->vs = *vs;
+    l->quad = quad, l->stipple = stipple, l->obj.stage = ir.stage;
+    l->ok = vs ? U::line_vs(ir, *vs, l->ir) : U::line_fs(ir, quad, stipple, l->ir, &l->binding);
+    if (!o.lines.push(l)) return free_obj(l->obj), gpu::destroy(l), nullptr;
+    return l;
+}
+
+// The start and end buffers of the segments from vertex a (the first of them) and b (the end of the first)
+void line_bind(LineDraw& L, const P::State& st, uint32_t a, uint32_t b) {
+    for (uint32_t k = 0; k < L.nslot; ++k) {
+        const P::VertexBuffer& vb = st.vb[L.slots[k]];
+        for (uint32_t e = 0; e < 2; ++e) {
+            P::VertexBuffer& x = L.st.vb[2 * k + e];
+            const uint64_t off = uint64_t{e ? b : a} * vb.stride;
+            x = vb;
+            x.mem.vram = vb.mem.vram + off, x.mem.size = vb.mem.size > off ? vb.mem.size - off : 0;
+            x.stride = L.seg * vb.stride, x.divisor = 1;
+        }
+    }
+}
+
+bool line_setup(FbDev* self, const P::State& st, const P::Draw& dr, LineDraw& L) {
+    const bool smooth = st.rs.flags & abi::kPipeRsLineSmooth, stipple = st.rs.flags & abi::kPipeRsLineStipple;
+    if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir || st.gs || st.tcs || st.tes || st.ff) return decline(self, "shader stages");
+    // no CPU pass over the indices; the segments are the instances
+    if (dr.indexed) return decline(self, "indexed smooth or stippled lines");
+    if (dr.instances > 1) return decline(self, "instanced smooth or stippled lines");
+    // the counter of strips and loops runs on over the window lengths of the segments before
+    if (stipple && dr.prim != abi::PipePrim::kLines) return decline(self, "stippled line strips and loops");
+    const S::Module &vs = *st.vs_ir, &fs = *st.fs_ir;
+    U::LineVs o;
+    o.quad = smooth, o.halfz = st.rs.flags & abi::kPipeRsClipHalfZ, o.zclip = !(st.rs.flags & abi::kPipeRsDepthClamp);
+    o.subpixel_bits = kSubpixelBits, o.first = st.rs.flags & abi::kPipeRsFlatFirst;
+    const bool flat_color = st.rs.flags & abi::kPipeRsFlatShade;
+    for (const S::Io& in : fs.inputs) {
+        if (in.interp != S::Interp::kFlat && !(flat_color && in.sem == S::Sem::kColor)) continue;
+        for (uint32_t k = 0; k < vs.outputs.size() && k < 64; ++k)
+            if (vs.outputs[k].sem == in.sem && vs.outputs[k].index == in.index) o.flat |= uint64_t{1} << k;
+    }
+    uint32_t used = 0;
+    for (const S::ConstBuf& cb : vs.cbufs) used |= cb.binding < 32 ? 1u << cb.binding : 0u;
+    while (o.binding < P::kMaxCbufs && (used >> o.binding & 1)) ++o.binding;
+    if (o.binding >= P::kMaxCbufs) return decline(self, "constant buffers of the line vertex shader");
+    LineShader* lv = line_shader(*obj(st.vs), vs, &o, false, false);
+    LineShader* lf = lv ? line_shader(*obj(st.fs), fs, nullptr, smooth, stipple) : nullptr;
+    if (!lv || !lf) return decline(self, "out of memory");
+    if (!lv->ok || !lf->ok) return decline(self, "shaders of smooth or stippled lines");
+    // Start and end buffers of the user's buffers that the vertex inputs read
+    L.nslot = 0;
+    uint32_t nattr = 0;
+    P::Attrib attr[P::kMaxAttribs];
+    for (uint32_t a = 0; a < st.nattrib && a < P::kMaxAttribs; ++a) {
+        bool read = false;
+        for (const S::Io& io : vs.inputs) read |= io.sem == S::Sem::kGeneric && io.index == st.attrib[a].location;
+        if (!read) continue;
+        if (2 * nattr + 2 > P::kMaxAttribs) return decline(self, "vertex inputs of smooth or stippled lines", nattr + 1);
+        const uint8_t s = st.attrib[a].slot;
+        if (s >= P::kMaxVertexBuffers) return decline(self, "vertex buffer", s);
+        if (st.vb[s].divisor) return decline(self, "per-instance attributes of smooth or stippled lines");
+        uint32_t k = 0;
+        while (k < L.nslot && L.slots[k] != s) ++k;
+        if (k == L.nslot) {
+            if (2 * L.nslot + 2 > P::kMaxVertexBuffers) return decline(self, "vertex buffers of smooth or stippled lines");
+            L.slots[L.nslot++] = s;
+        }
+        attr[2 * nattr] = st.attrib[a], attr[2 * nattr].slot = static_cast<uint8_t>(2 * k);
+        attr[2 * nattr + 1] = st.attrib[a], attr[2 * nattr + 1].slot = static_cast<uint8_t>(2 * k + 1);
+        attr[2 * nattr + 1].location = static_cast<uint8_t>(st.attrib[a].location | U::kLineEndLoc);
+        ++nattr;
+    }
+    P::State& x = L.st;
+    x = st;
+    x.vs = reinterpret_cast<P::Shader*>(&lv->obj), x.fs = reinterpret_cast<P::Shader*>(&lf->obj);
+    x.vs_ir = &lv->ir, x.fs_ir = &lf->ir;
+    x.rs.flags &= ~(abi::kPipeRsLineSmooth | abi::kPipeRsLineStipple | abi::kPipeRsTwoSide | abi::kPipeRsPolyStipple | abi::kPipeRsOffsetFill);
+    x.rs.cull = abi::PipeCull::kNone, x.rs.poly_front = x.rs.poly_back = abi::PipePolyMode::kFill;
+    // the FS's own FragCoord counts from the top
+    if (!reads_frag_coord(fs)) x.rs.flags &= ~abi::kPipeRsFragCoordLowerLeft, x.rs.coord_row = abi::kPipeNone;
+    const float width = st.rs.line_width < kMaxPointSize ? st.rs.line_width : kMaxPointSize;
+    U::line_vs_params(st.vp, width, L.vp), U::line_fs_params(st.rs.line_factor, st.rs.line_pattern, width, L.fp);
+    x.cb[0][o.binding] = P::CBuf{}, x.cb[0][o.binding].cpu = reinterpret_cast<const uint8_t*>(L.vp);
+    x.cb[0][o.binding].bytes = sizeof(L.vp);
+    x.cb[P::kStageFs][lf->binding] = P::CBuf{}, x.cb[P::kStageFs][lf->binding].cpu = reinterpret_cast<const uint8_t*>(L.fp);
+    x.cb[P::kStageFs][lf->binding].bytes = sizeof(L.fp);
+    for (uint32_t a = 0; a < 2 * nattr; ++a) x.attrib[a] = attr[a];
+    x.nattrib = 2 * nattr;
+    L.seg = dr.prim == abi::PipePrim::kLines ? 2 : 1, L.loop = dr.prim == abi::PipePrim::kLineLoop && dr.count >= 2;
+    L.nseg = dr.prim == abi::PipePrim::kLines ? dr.count / 2 : dr.count >= 2 ? dr.count - 1 : 0;
+    line_bind(L, st, dr.first, dr.first + 1);
+    L.dr = P::Draw{};
+    L.dr.prim = smooth ? abi::PipePrim::kTriangleStrip : abi::PipePrim::kLines, L.dr.count = smooth ? 4 : 2;
+    L.dr.instances = L.nseg ? L.nseg : 1;
+    return true;
+}
+
+bool draw_one(FbDev* self, P::State& st, const P::Draw& dr, bool line);
+
 bool draw_supported(FbDev* self, const P::State& st, const P::Draw& dr) {
     display_sync(self);
     Plan p;
+    if (expands(st, dr)) return line_setup(self, st, dr, *g_line) && plan(self, g_line->st, g_line->dr, p, true);
     return plan(self, st, dr, p);
 }
 
 bool draw(FbDev* self, P::State& st, const P::Draw& dr) {
+    if (!expands(st, dr)) return draw_one(self, st, dr, false);
+    LineDraw& L = *g_line;
+    if (!line_setup(self, st, dr, L)) return false;
+    if (L.nseg && !draw_one(self, L.st, L.dr, true)) return false;
+    if (!L.loop) return true;
+    line_bind(L, st, dr.first + dr.count - 1, dr.first);
+    L.dr.instances = 1;
+    return draw_one(self, L.st, L.dr, true);
+}
+
+bool draw_one(FbDev* self, P::State& st, const P::Draw& dr, bool line) {
     Device& d = *g_pipe.dev;
     display_sync(self);
     Plan p;
-    if (!plan(self, st, dr, p)) return false;
+    if (!plan(self, st, dr, p, line)) return false;
     if (!dr.count || !dr.instances || p.nothing) return true;
     gpu::Vec<uint32_t> vu, pu;
     if (!uniforms(st, *st.vs_ir, p.vs->sh, 0, vu) || !uniforms(st, *st.fs_ir, p.fs->sh, P::kStageFs, pu))
@@ -1183,7 +1347,7 @@ P::Shader* shader_create(FbDev* self, const S::Module& ir) {
     Variant* v = variant(*o, ir, opt);
     if (!v || v->why) {
         decline(self, v ? v->why : "out of memory");
-        for (Variant* x : o->variants) gpu::destroy(x);
+        free_obj(*o);
         gpu::destroy(o);
         return nullptr;
     }
@@ -1193,7 +1357,7 @@ P::Shader* shader_create(FbDev* self, const S::Module& ir) {
 void shader_destroy(FbDev*, P::Shader* sh) {
     ShaderObj* o = obj(sh);
     if (!o) return;
-    for (Variant* v : o->variants) gpu::destroy(v);
+    free_obj(*o);
     gpu::destroy(o);
 }
 
@@ -1326,6 +1490,7 @@ bool attach_draw(FbDev& fb, Device& d) {
     g_lim = shader_limits(d.id);
     g_ident = {}, g_ident_n = 0;
     g_stipple.clear();
+    if (!g_line && !(g_line = gpu::make<LineDraw>())) return false;
     if (!bo_alloc(d, kPage, g_dummy)) return false;
     fb.pipe_caps = caps, fb.pipe_fmt_caps = fmt_caps;
     fb.pipe_shader_create = shader_create, fb.pipe_shader_destroy = shader_destroy;
