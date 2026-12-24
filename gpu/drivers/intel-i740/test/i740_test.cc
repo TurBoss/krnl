@@ -100,6 +100,9 @@ void test_memory() {
     g_emu.xr[0x56] = 0;
     check(!I::size_memory(&g_i740), "no memory");
     // a BIOS that runs the memory slower, reserved bits of the DRAM extended control set
+    g_where = "2 MiB board";
+    open_card(2, 0, false, false);
+    check(!dev()->hw_set_mode(dev(), 1024, 768, 24) && dev()->hw_set_mode(dev(), 800, 600, 24), "%s: 1024x768x24 does not fit", g_where.c_str());
     g_where = "BIOS memory clock";
     open_card(2, 0, false, false);
     g_emu.xr[0xce] = 0x01, g_emu.xr[0x53] = 0x81;
@@ -165,7 +168,7 @@ void test_display(bool sgram) {
     struct M {
         uint32_t w, h, depth;
     };
-    for (const M m : {M{640, 480, 8}, M{800, 600, 16}, M{1024, 768, 16}, M{1024, 768, 24}, M{1280, 1024, 15}, M{1152, 864, 24}, M{1600, 1200, 8}}) {
+    for (const M m : {M{640, 480, 8}, M{800, 600, 16}, M{1024, 768, 16}, M{1024, 768, 24}, M{1280, 1024, 15}, M{800, 600, 24}, M{1600, 1200, 8}}) {
         g_where = std::string(sgram ? "SGRAM" : "SDRAM") + " mode " + std::to_string(m.w) + "x" + std::to_string(m.h) + "x" + std::to_string(m.depth);
         const uint64_t vclks = g_emu.vclk_writes;
         if (!check(dev()->hw_set_mode(dev(), m.w, m.h, m.depth), "%s", g_where.c_str())) continue;
@@ -173,7 +176,7 @@ void test_display(bool sgram) {
         const double hz = g_emu.vclk_khz() * 1000.0 / (g_emu.htotal() * double(g_emu.vtotal()));
         check(g_emu.hdisp() == m.w && g_emu.vdisp() == m.h && pitch == g_emu.pitch_of_crtc() && pitch >= m.w * cpp && pitch % (8 * cpp) == 0 && hz > 55 && hz < 90,
               "%s: CRTC %ux%u pitch %u/%u, %g Hz", g_where.c_str(), g_emu.hdisp(), g_emu.vdisp(), pitch, g_emu.pitch_of_crtc(), hz);
-        const double limit = m.depth == 8 ? 203000 : m.depth <= 16 ? 163000 : sgram ? 136000 : 128000;
+        const double limit = m.depth == 8 ? 203000 : m.depth <= 16 ? 135000 : 94500; // datasheet Table 4-6
         check(g_emu.vclk_khz() <= limit * 1.005 && g_emu.vco_khz() <= 450000.5 && g_emu.vclk_writes > vclks, "%s: VCLK %g kHz, VCO %g", g_where.c_str(),
               g_emu.vclk_khz(), g_emu.vco_khz());
         const uint8_t mode = m.depth == 8 ? 2 : m.depth == 15 ? 4 : m.depth == 16 ? 5 : 6, colexp = m.depth == 8 ? 0 : m.depth <= 16 ? 0x10 : 0x20;
@@ -197,7 +200,8 @@ void test_display(bool sgram) {
     }
     g_where = "refused modes";
     check(!dev()->hw_set_mode(dev(), 1024, 768, 32), "%s: 32 bpp has no blitter", g_where.c_str());
-    check(!dev()->hw_set_mode(dev(), 1600, 1200, 24), "%s: 1600x1200x24 does not fit below the cursor", g_where.c_str());
+    for (const M m : {M{1600, 1200, 24}, M{1600, 1200, 16}, M{1280, 1024, 24}, M{1152, 864, 24}, M{1600, 1024, 16}})
+        check(!dev()->hw_set_mode(dev(), m.w, m.h, m.depth), "%s: %ux%ux%u is not in the mode table", g_where.c_str(), m.w, m.h, m.depth);
     check(dev()->width == 1600 && dev()->height == 1200 && dev()->bpp == 8, "%s: the old mode stays", g_where.c_str());
 }
 
@@ -234,7 +238,7 @@ void test_edid() {
     for (int i = 0; i < 127; ++i) e[127] = static_cast<uint8_t>(e[127] - e[i]);
     const bool read = I::read_edid(&g_i740);
     fb::modes::ModeTiming m;
-    const bool pref = g_i740.edid_info.valid && fb::modes::mode_preferred(g_i740.edid_info, I::max_khz(&g_i740, 16), m);
+    const bool pref = g_i740.edid_info.valid && fb::modes::mode_preferred(g_i740.edid_info, I::max_khz(16), m);
     check(read && g_i740.edid.size() == 128 && pref && m.hdisplay == 1024 && m.vdisplay == 768, "EDID over DDC: %zu bytes", g_i740.edid.size());
     check(dev()->hw_set_mode(dev(), 1024, 768, 16) && std::abs(static_cast<int>(g_emu.vclk_khz()) - 65000) < 330, "%s: the monitor's timing, %g kHz",
           g_where.c_str(), g_emu.vclk_khz());

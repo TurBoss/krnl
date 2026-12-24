@@ -148,7 +148,7 @@ FbDev* probe_intel_i740_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     if (read_edid(&d)) d.base.edid_data = d.edid.data(), d.base.edid_len = d.edid.size();
     uint32_t w = 1024, h = 768;
     modes::ModeTiming t;
-    if (d.edid_info.valid && modes::mode_preferred(d.edid_info, max_khz(&d, 16), t)) w = t.hdisplay, h = t.vdisplay;
+    if (d.edid_info.valid && modes::mode_preferred(d.edid_info, max_khz(16), t)) w = t.hdisplay, h = t.vdisplay;
     for (;;) {
         if (hw_set_mode(&d.base, w, h, 16)) return &d.base;
         if (w <= 640u) break;

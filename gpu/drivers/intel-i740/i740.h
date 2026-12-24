@@ -107,7 +107,7 @@ void hw_wait_idle(FbDev* self);
 void init_hooks(I740Dev* d);
 
 // i740_display.cc
-uint32_t max_khz(const I740Dev* d, uint32_t depth);
+uint32_t max_khz(uint32_t depth);
 bool calc_vclk(uint32_t khz, uint32_t& m, uint32_t& n, uint32_t& p);
 uint32_t vclk_khz(uint32_t m, uint32_t n, uint32_t p);
 uint32_t watermark(uint32_t bpp, bool sgram, uint32_t khz);

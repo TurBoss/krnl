@@ -133,6 +133,7 @@ struct I740 {
         case 0x3d4: cr_i = v; break;
         case 0x3d5:
             if (cr_i <= 7 && (cr[0x11] & 0x80)) break;
+            if (cr_i == 0x70 && (v & 0x80)) fail("interlace: no interlaced monitors (specification change 4)");
             cr[cr_i] = v;
             break;
         case 0x3d6: xr_i = v; break;

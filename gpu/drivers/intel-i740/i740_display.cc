@@ -8,9 +8,17 @@ namespace fb::i740 {
 
 namespace {
 
-// 66.67 MHz reference, VCO at most 450 MHz (I740CalcVCLK); the DAC limits of I740PreInit at 8 bpp
+// The 66.6667 MHz reference (datasheet Table 2-9), VCO at most 450 MHz (I740CalcVCLK), the 203 MHz pixel pipeline
 constexpr uint32_t kMaxDotKhz = 203000;
 constexpr vx::Pll kPll{200000, 3, 450000, kMaxDotKhz};
+
+// The largest modes of datasheet Table 4-6 and SDM Table 2-8 per depth: 1600x1200 at 75 Hz only at 8 bpp, 1280x1024
+// at 75 Hz at 16 bpp, 1024x768 at 85 Hz at 24 bpp; their VESA dot clocks bound the refresh
+struct Limit {
+    uint32_t width, height, khz;
+};
+constexpr Limit kLimit8{1600, 1200, kMaxDotKhz}, kLimit16{1280, 1024, 135000}, kLimit24{1024, 768, 94500};
+const Limit& limit(uint32_t depth) { return depth == 8 ? kLimit8 : depth <= 16 ? kLimit16 : kLimit24; }
 
 // I740CalcFIFO (xf86-video-i740 i740_driver.c:1108-1176): above mhz the value, the last entry below all
 struct Wm {
@@ -69,10 +77,7 @@ uint64_t screen_room(const I740Dev* d) { return d->base.vram_low_end ? d->base.v
 
 } // namespace
 
-// The DAC limits of I740PreInit and i740fb: 24 bpp is slower with SDRAM
-uint32_t max_khz(const I740Dev* d, uint32_t depth) {
-    return depth == 8 ? 203000u : depth <= 16 ? 163000u : d->sgram ? 136000u : 128000u;
-}
+uint32_t max_khz(uint32_t depth) { return limit(depth).khz; }
 
 uint32_t vclk_khz(uint32_t m, uint32_t n, uint32_t p) { return vx::vclk_khz(kPll, m, n, p); }
 bool calc_vclk(uint32_t khz, uint32_t& m, uint32_t& n, uint32_t& p) { return vx::calc_vclk(kPll, khz, m, n, p); }
@@ -90,10 +95,12 @@ bool hw_set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
     I740Dev* d = dev_of(self);
     if (!(self->depths & depth_bit(depth)) || !width || !height || self->hw_lost) return false;
     const uint32_t bpp = depth_bpp(depth), pitch = screen_pitch(width, bpp);
-    if (pitch > kMaxBlt || uint64_t{pitch} * height > screen_room(d)) return false;
+    const Limit& lim = limit(depth);
+    if (width > lim.width || height > lim.height || pitch > kMaxBlt || uint64_t{pitch} * height > screen_room(d)) return false;
     modes::ModeTiming t;
     const modes::EdidInfo* e = d->edid_info.valid ? &d->edid_info : nullptr;
-    if (!modes::mode_pick(e, width, height, max_khz(d, depth), t) || (t.flags & modes::kModeInterlace)) return false;
+    // no interlaced monitors (specification update 290622-002, specification change 4)
+    if (!modes::mode_pick(e, width, height, max_khz(depth), t) || (t.flags & modes::kModeInterlace)) return false;
     vga::Crtc c;
     Display disp;
     if (!vx::crtc_for(t, pitch, c) || !calc_vclk(t.clock, disp.m, disp.n, disp.p)) return false;
