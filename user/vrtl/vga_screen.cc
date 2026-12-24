@@ -24,12 +24,15 @@ void VgaScreen::keys(Machine& machine) {
 }
 
 void VgaScreen::frame(Machine& machine, uint64_t now) {
-    if (!shows(machine.vga())) {
-        if (_window.shown()) _window.hide();
-        return;
-    }
+    if (!shows(machine.vga())) return hide();
     if (machine.vga().render_if_changed(machine.vm(), now, _picture, !_window.shown()) && !_window.show(_picture)) return;
     keys(machine);
+}
+
+void Screens::frame(Machine& machine, uint64_t now) {
+    if (!_screens[0] || !_screens[0]->shows(machine.vga())) return _screens[1]->frame(machine, now);
+    _screens[1]->hide();
+    _screens[0]->frame(machine, now);
 }
 
 } // namespace vrtl

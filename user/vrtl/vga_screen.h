@@ -16,6 +16,9 @@ public:
 
     bool shows(const Vga& vga) const override { return !_window.failed() && (_text || vga.graphics()); }
     void frame(Machine& machine, uint64_t now) override;
+    void hide() override {
+        if (_window.shown()) _window.hide();
+    }
 
 private:
     void keys(Machine& machine);

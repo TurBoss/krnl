@@ -115,7 +115,49 @@ def test_dos(console, _peer):
         console.run(f"vrtl {name}.COM")
         if step := console.status():
             raise RuntimeError(f"Step {step} of {name} failed")
+    check_terminal(console)
     console.run("cd /")
+
+
+def terminal_cells(output):
+    """What a terminal shows after these bytes: {(row, column): (character, foreground, background)}"""
+    cells, row, column, colors = {}, 0, 0, (None, None)
+    text = output.decode("utf-8", "replace")
+    at = 0
+    while at < len(text):
+        if m := re.compile(r"\x1b\[([?\d;]*)([A-Za-z])").match(text, at):
+            numbers = [int(n) for n in m[1].split(";") if n.isdigit()]
+            if m[2] == "H":
+                row, column = (numbers + [1, 1])[0] - 1, (numbers + [1, 1])[1] - 1
+            elif m[2] == "J":
+                cells.clear()
+            elif m[2] == "m":
+                for n in numbers:
+                    if n == 0:
+                        colors = (None, None)
+                    elif 30 <= n <= 37 or 90 <= n <= 97:
+                        colors = (n, colors[1])
+                    elif 40 <= n <= 47 or 100 <= n <= 107:
+                        colors = (colors[0], n)
+            at = m.end()
+            continue
+        if text[at] >= " ":
+            cells[(row, column)] = (text[at], *colors)
+            column += 1
+        at += 1
+    return cells
+
+
+def check_terminal(console):
+    console.send(b"vrtl --screen term TERMTEST.COM\r")
+    shown = console.receive(15, b"Z")  # the last cell
+    time.sleep(0.3)
+    console.send(b"q")
+    cells = terminal_cells(shown + b"Z" + console.receive())
+    want = {(0, 0): ("\u2554", 93, 40), (2, 5): ("H", 97, 44), (2, 6): ("i", 97, 44), (24, 79): ("Z", 97, 41), (3, 7): ("o", 37, 40), (3, 8): ("k", 37, 40), (10, 10): (" ", 37, 40)}
+    wrong = {at: (cells.get(at), cell) for at, cell in want.items() if cells.get(at) != cell}
+    if wrong:
+        raise RuntimeError(f"The text screen on the terminal is wrong (has, expected): {wrong}")
 
 
 def check_inbound(peer):
@@ -364,7 +406,7 @@ def test(options, directory):
     (root / "dos").mkdir()
     for name, define in (("DOSTEST.EXE", []), ("child.com", ["-DCHILD"])):
         subprocess.run(["nasm", "-f", "bin", *define, "-o", root / "dos" / name, "tests/vrtl/dostest.asm"], check=True)
-    for name in ("vidtest", "emstest", "xmstest"):
+    for name in ("vidtest", "emstest", "xmstest", "termtest"):
         subprocess.run(["nasm", "-f", "bin", "-o", root / f"dos/{name.upper()}.COM", f"tests/vrtl/{name}.asm"], check=True)
     kernel = build / ("krnl.bzImage" if arch == "x86_64" else "krnl.elf")
     tests = [test_interface, test_dos]

@@ -12,6 +12,7 @@
 #include "virtio_gpu.h"
 #include "virtio_snd.h"
 #include "virtio_vsock.h"
+#include "term_screen.h"
 #include "vga_screen.h"
 
 #include "libc/stdio.h"
@@ -47,7 +48,8 @@ int usage(FILE* to) {
           "      --vsock on|[ADDRESS:]PORT:GUEST-PORT\n"
           "      --screen auto|none          auto has a graphics card with keyboard and mouse if the host has a display\n"
           "DOS programs:\n"
-          "      --screen auto|window|none   auto has a window for graphics only\n"
+          "      --screen auto|window|term|none   auto has a window for graphics only, term draws text modes on the\n"
+          "                                  terminal and has a window for graphics\n"
           "      --ems MIB                   expanded memory (8), 0: none\n",
           to);
     return to == stdout ? 0 : 2;
@@ -73,7 +75,7 @@ extern "C" int main(int argc, char** argv) {
     bool vsock = false, vsock_connect = false;
     std::vector<ShareSpec> shares, shares_9p;
     std::vector<const char*> disks;
-    bool window = true, window_text = false, jit = true, sound = true;
+    bool window = true, window_text = false, term = false, jit = true, sound = true;
     unsigned long mib = 128, cpus = 1, ems = 8;
     constexpr unsigned long kMinMib = 2;
     const char *name = nullptr, *value = nullptr;
@@ -92,7 +94,7 @@ extern "C" int main(int argc, char** argv) {
             if (!strcmp(value, "on")) vsock_connect = true;
             else if (p.guest) vsock_ports.push_back(p);
         }
-        else if (is("screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w';
+        else if (is("screen") && (!strcmp(value, "auto") || !strcmp(value, "window") || !strcmp(value, "term") || !strcmp(value, "none"))) window = value[0] != 'n', window_text = value[0] == 'w', term = value[0] == 't';
         else if (is("sound") && (!strcmp(value, "auto") || !strcmp(value, "none"))) sound = value[0] == 'a';
         else if ((is("memory") && parse_number(name, value, kMinMib, kMaxMib, mib)) || (is("smp") && parse_number(name, value, 1, kMaxCpus, cpus)) || (is("ems") && parse_number(name, value, 0, Ems::kMostMib, ems))) continue;
         else return bad_option(name, value), 2;
@@ -108,7 +110,9 @@ extern "C" int main(int argc, char** argv) {
         if (!vm.create(extended ? static_cast<uint64_t>(mib) << 20 : kRealMemory, true)) return 1;
         PciBus none;
         Dos dos(vm, console);
-        VgaScreen screen(vm.ring(), argv[optind], window_text);
+        VgaScreen graphics(vm.ring(), argv[optind], window_text);
+        TermScreen text(console);
+        Screens screen(term ? &text : nullptr, &graphics);
         Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
         machine.translate(jit);
         if (sound && Sb16::available()) machine.add_sound();

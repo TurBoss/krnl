@@ -44,4 +44,20 @@ void Vga::render_text(Vm& vm, uint64_t now, Picture& p) const {
     }
 }
 
+void Vga::text(Vm& vm, Text& t) const {
+    const uint32_t height = scans(), step = doubled(), cursor = static_cast<uint32_t>(_crtc[kVgaCrtcCursorHigh]) << 8 | _crtc[kVgaCrtcCursorLow];
+    t.columns = _crtc[kVgaCrtcColumns] + 1u, t.rows = lines() / step / height;
+    t.cells.resize(size_t{t.columns} * t.rows);
+    t.blinks = _attr[kVgaAttrMode] & kVgaAttrBlink, t.cursor = false;
+    const uint8_t* const mem = vm.at(base(), 0x8000u);
+    for (uint32_t y = 0; y < t.rows; ++y) {
+        const Row r = row(y * height, step, height);
+        for (uint32_t x = 0; x < t.columns; ++x) {
+            const uint32_t at = (r.address + x) & 0x3FFFu;
+            t.cells[size_t{y} * t.columns + x] = mem ? static_cast<uint16_t>(mem[at * 2u] | mem[at * 2u + 1u] << 8) : 0;
+            if (at == cursor && !(_crtc[kVgaCrtcCursorStart] & kVgaCrtcCursorOff)) t.cursor = true, t.cursor_row = y, t.cursor_column = x;
+        }
+    }
+}
+
 } // namespace vrtl

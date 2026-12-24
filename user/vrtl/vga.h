@@ -65,6 +65,14 @@ public:
     bool graphics() const { return _gc[hw::kVgaGcMisc] & hw::kVgaGcGraphics; }
     void render(Vm& vm, uint64_t now, Picture& p) const;
     bool render_if_changed(Vm& vm, uint64_t now, Picture& p, bool force = false) const;
+    // The screen of a text mode: the character of each cell with its attribute above, and the cursor if it is shown
+    struct Text {
+        uint32_t columns = 0, rows = 0;
+        std::vector<uint16_t> cells{};
+        bool cursor = false, blinks = false; // blinks: bit 7 of an attribute is not of the background
+        uint32_t cursor_row = 0, cursor_column = 0;
+    };
+    void text(Vm& vm, Text& t) const;
 
     // All registers, one after the other: f(void* data, size_t bytes)
     template <class F> void each_state(F f) {
