@@ -51,6 +51,7 @@ struct VirtioTransport {
     uintptr_t notify_base = 0;  // modern notify BAR VA + notify_off
     uint32_t  notify_mult = 0;  // modern notify_off_multiplier
     uintptr_t isr_va = 0;       // modern ISR VA
+    uintptr_t dev_va = 0;       // modern device config VA
     uint16_t  io_port = 0;      // legacy I/O BAR0 port
 
     bool init_mmio_v2(uintptr_t mmio_va, uint32_t expected_dev_id) {
@@ -80,6 +81,7 @@ struct VirtioTransport {
         notify_base = bar_va + pinfo.virtio.notify_off;
         notify_mult = pinfo.virtio.notify_mult;
         isr_va = bar_va + pinfo.virtio.isr_off;
+        dev_va = bar_va + pinfo.virtio.dev_off;
         return true;
     }
 
@@ -278,7 +280,7 @@ struct VirtioTransport {
 #else
             return 0;
 #endif
-        case VirtioBus::kPciModern:     return 0;
+        case VirtioBus::kPciModern:     return mmio_r8(dev_va + off);
         }
         return 0;
     }

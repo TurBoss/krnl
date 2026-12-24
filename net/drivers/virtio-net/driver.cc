@@ -37,6 +37,7 @@ struct NetQueue {
     uint32_t used_off = 0x200;
     uint16_t avail_idx = 0;
     uint16_t last_used_idx = 0;
+    uintptr_t notify_va = 0; // PCI modern only
 };
 
 struct VirtioNetDev {
@@ -79,7 +80,7 @@ struct VirtioNetDev {
     uint8_t  tso_free_mask = 0;
     uint16_t tx_in_flight = 0;
 
-    void notify_queue(uint16_t qidx) { io.notify(qidx); }
+    void notify_queue(uint16_t qidx) { io.notify(qidx, (qidx == 0 ? rxq : qidx == 1 ? txq : ctrlq).notify_va); }
 
     void post_rx_buffers() {
         auto* desc = reinterpret_cast<volatile VirtqDesc*>(rxq.va);
@@ -480,7 +481,7 @@ bool init_dev(VirtioNetDev& d, abi::IoRing& ring, const abi::PciDevInfo* pinfo) 
             nq.va = nic_dma_alloc(&d.base, ring, q_bytes, &nq.pa, 1ULL << 44);
         }
         if (!nq.va) return false;
-        d.io.setup_queue(q, nq.qsz, nq.pa, nq.pa + nq.avail_off, nq.pa + nq.used_off);
+        nq.notify_va = d.io.setup_queue(q, nq.qsz, nq.pa, nq.pa + nq.avail_off, nq.pa + nq.used_off);
     }
 
     if (!alloc_pkt_pool(d, ring)) return false;
@@ -510,17 +511,22 @@ NicDev* probe_virtio_net_mmio(abi::IoRing& ring, uintptr_t mmio_va, const abi::P
 NicDev* probe_virtio_net_pci(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     NicProbe<VirtioNetDev> probe(ring);
     if (!probe.dev) return nullptr;
-    // Both know the legacy registers in I/O BAR 0 only, reached by port instructions or a memory window.
-    if (!abi::pci_bar_is_io(pinfo, 0)) return nullptr;
-    const uintptr_t mmio = abi::pci_bar_va(pinfo, 0);
-    if (mmio) {
-        probe.dev->io.init_pci_legacy_mmio(mmio);
+    const uintptr_t cap_va = pinfo.virtio.valid ? abi::pci_bar_va(pinfo, pinfo.virtio.bar_idx) : 0u;
+    if (cap_va) {
+        probe.dev->io.init_pci_modern(pinfo, cap_va);
     } else {
+        // Legacy registers in I/O BAR 0 only, reached by port instructions or a memory window.
+        if (!abi::pci_bar_is_io(pinfo, 0)) return nullptr;
+        const uintptr_t mmio = abi::pci_bar_va(pinfo, 0);
+        if (mmio) {
+            probe.dev->io.init_pci_legacy_mmio(mmio);
+        } else {
 #if defined(__i386__) || defined(__x86_64__)
-        probe.dev->io.init_pci_legacy_io(abi::pci_bar_port(pinfo, 0));
+            probe.dev->io.init_pci_legacy_io(abi::pci_bar_port(pinfo, 0));
 #else
-        return nullptr;
+            return nullptr;
 #endif
+        }
     }
     if (!init_dev(*probe.dev, ring, &pinfo)) return nullptr;
     bind_ops(*probe.dev, ring, pinfo.irq);

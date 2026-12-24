@@ -556,9 +556,12 @@ make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
 nvme_out="$(timeout 45 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
     -device nvme,drive=hd0,serial=krnl-nvme \
-    -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
+    -netdev user,id=net0 -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-legacy=on \
     -kernel build/x86-pc-bios/krnl.elf -append root=/dev/blk0p2 < /dev/null 2>&1 || true)"
+# The NIC is a virtio 1.0 device without legacy registers
 for pat in \
+    'eth0 wired mac 52:54:00:12:34:56 driver virtio-net .*up link' \
+    '\[sh\] 10\.0\.2\.2 icmp_echo_reply seq=1 time=[0-9]+\.[0-9]+ ms ok' \
     '\[sh\] persistent-disk-ok' \
     '\[sh\] ext2_rw OK \(host_read=OK mkdir=OK write_read=OK unlink=OK rename=OK indirect_exec=0 mbr=OK bin_exec=OK\)' \
     '\[sh\] exit 0'
@@ -792,9 +795,10 @@ fi
 echo "=== Testing several Ethernet interfaces, each on its own network (x86) ==="
 rm -f build/test-disk.img
 make -s ARCH=x86 DISK_IMG=build/test-disk.img build/test-disk.img
+# The disk is a virtio 1.0 device without legacy registers
 multi_out="$(timeout 60 qemu-system-i386 -machine pc -nographic -no-reboot -m 128M \
     -drive file=build/test-disk.img,format=raw,if=none,id=hd0 \
-    -device virtio-blk-pci,drive=hd0,disable-modern=on \
+    -device virtio-blk-pci,drive=hd0,disable-legacy=on \
     -netdev user,id=net0,guestfwd=tcp:10.0.2.100:80-cmd:cat -device virtio-net-pci,netdev=net0,mac=52:54:00:12:34:56,disable-modern=on \
     -netdev user,id=net1,net=10.0.3.0/24 -device e1000,netdev=net1,mac=52:54:00:12:34:57 \
     -netdev user,id=net2,net=10.0.4.0/24 -device rtl8139,netdev=net2,mac=52:54:00:12:34:58 \
