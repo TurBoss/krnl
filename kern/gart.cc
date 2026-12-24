@@ -77,8 +77,21 @@ void hw_release(void* p, size_t bytes) {
                           (bytes + kern::Pmm::kPageSize - 1u) / kern::Pmm::kPageSize);
 }
 
+// "device-rev" of the first device tree node called name (unit address aside), ~0u without
+uint32_t hw_platform_rev(const char* name) {
+    hal::fdt::FdtView fdt;
+    uint32_t rev = ~0u;
+    if (!open_boot_fdt(fdt)) return rev;
+    fdt.walk([&](const hal::fdt::Node& n) {
+        size_t i = 0;
+        while (name[i] && n.name[i] == name[i]) ++i;
+        if (rev == ~0u && !name[i] && (!n.name[i] || n.name[i] == '@')) rev = n.prop_u32("device-rev", ~0u);
+    });
+    return rev;
+}
+
 constexpr agp::Hw g_hw{hw_cfg_read,  hw_cfg_write, hw_cfg_write16, hw_cfg_write8, hw_present, hw_mmio_read, hw_mmio_write, hw_map,
-                       hw_unmap,     hw_delay_us,  hw_cpu_count,   hw_msr,        hw_alloc,   hw_release,   nullptr};
+                       hw_unmap,     hw_delay_us,  hw_cpu_count,   hw_msr,        hw_alloc,   hw_release,   hw_platform_rev};
 
 struct Gart {
     uint32_t pid = 0;

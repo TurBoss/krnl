@@ -121,6 +121,7 @@ struct Ops {
     uint64_t (*pa)(uint32_t pte) = nullptr;                                                                     // with page_sync: page of an entry
     uint32_t (*command)(const Ctx& c, uint32_t bridge_status, uint32_t dev_status, uint32_t allowed) = nullptr; // nullptr: negotiate()
     void (*set_command)(const Ctx& c, uint32_t cmd) = nullptr;                                                  // nullptr: AGP command register
+    void (*commanded)(const Ctx& c) = nullptr;                                                                  // after the device's command
     // CPU state the aperture needs, taken after every other check and before enable, given back after disable; claim
     // undoes its own part on failure
     int32_t (*claim)(Ctx& c) = nullptr;
@@ -234,7 +235,7 @@ uint32_t negotiate(uint32_t bridge_status, uint32_t dev_status, uint32_t allowed
 uint32_t command(const Ctx& c, uint32_t bridge_status, uint32_t dev_status, uint32_t allowed);
 
 // Writes cmd (with kEnable) to the bridge (entry op or AGP command register; an AGP 3.0 bridge in 2.0 mode turns its
-// calibration cycle off first) and then to the display device
+// calibration cycle off first) and then to the display device, then the entry's commanded op
 void write_command(const Ctx& c, Bdf dev, uint8_t dev_cap, uint32_t cmd);
 
 // Stores an entry in the byte order the bridge reads

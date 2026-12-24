@@ -133,6 +133,7 @@ void write_command(const Ctx& c, Bdf dev, uint8_t dev_cap, uint32_t cmd) {
     if (c.ops->set_command) c.ops->set_command(c, cmd);
     else c.hw->cfg_write(c.agp, static_cast<uint16_t>(c.cap + kCapCommand), cmd);
     c.hw->cfg_write(dev, static_cast<uint16_t>(dev_cap + kCapCommand), cmd);
+    if (c.ops->commanded) c.ops->commanded(c);
 }
 
 } // namespace kern::agp
