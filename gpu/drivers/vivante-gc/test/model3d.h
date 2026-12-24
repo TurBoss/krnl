@@ -495,6 +495,8 @@ inline void Gpu::quad(Frag* f, uint32_t cover, const m3::Vert* const* v, const f
         const double w = b[0] * iw[0] + b[1] * iw[1] + b[2] * iw[2];
         const float pos[4] = {f[l].x_c, f[l].y_c, f[l].z, static_cast<float>(w)};
         for (uint32_t c = 0; c < 4; ++c) ps.reg(0, c, l) = m3::u32(pos[c]);
+        // The front face in internal register 0: 1.0 for clockwise triangles (as the PA culls them), else 0.0
+        for (uint32_t c = 0; c < 4; ++c) ps.internal[c][l] = m3::u32(cw ? 1.0f : 0.0f);
         for (uint32_t i = 0; i < nvar; ++i) {
             const bool flat = flat_model && !(st(0x0a40 + 4 * i) & 1u);
             for (uint32_t c = 0; c < 4; ++c) {

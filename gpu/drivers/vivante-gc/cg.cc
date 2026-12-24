@@ -68,6 +68,7 @@ private:
     gpu::Vec<Ctl> _ctl;
     gpu::Vec<Brk> _brk;   // breaks of the loops, depth = loop nesting
     gpu::Vec<uint32_t> _ret; // branches to the end
+    gpu::Vec<uint8_t> _back; // two-sided colour: register of the back colour of each colour input
     uint32_t _out_base = 0, _tmp_base = 0, _scr_base = 0, _scr = 0, _scr_max = 0, _loops = 0;
     uint32_t _consts = 0; // scalar constants of the compiler after the module's immediates
     const char* _err = nullptr;
@@ -105,6 +106,7 @@ private:
     bool int_op(const sh::Inst& in, const Dst& d);
     bool flow(const sh::Inst& in);
     bool tex(const sh::Inst& in);
+    void prologue();
     void epilogue();
 };
 
@@ -119,6 +121,7 @@ bool Cg::layout() {
             _s.in_reg[i] = 0;
             continue;
         }
+        if (fs && io.sem == sh::Sem::kFrontFace) continue;
         // The vertex id comes as a float from a stream of the vertex indices (draw.cc), converted in the prologue
         if (!fs && io.sem == sh::Sem::kVertexId) {
             if (!_l.ints()) return fail("vertex id before HALTI2 (integers)");
@@ -132,7 +135,15 @@ bool Cg::layout() {
         if (io.sample || io.centroid || io.interp == sh::Interp::kNoPerspective) return fail("input interpolation");
         _s.in_reg[i] = !fs && i < 32 && (_o.uniform_inputs >> i & 1u) ? Shader::kNoReg : static_cast<uint8_t>(regs++);
     }
+    // The varyings of the back colours follow those of the inputs, then registers of the front face
+    if (fs && _o.two_side) {
+        if (!_back.resize(_m.inputs.size())) return fail("out of memory");
+        for (uint32_t i = 0; i < _m.inputs.size(); ++i)
+            if (_m.inputs[i].sem == sh::Sem::kColor) _back[i] = static_cast<uint8_t>(regs++);
+    }
     if (fs && regs - 1 > _l.varyings) return fail("too many varyings");
+    for (uint32_t i = 0; fs && i < _m.inputs.size(); ++i)
+        if (_m.inputs[i].sem == sh::Sem::kFrontFace) _s.in_reg[i] = static_cast<uint8_t>(regs++);
     _out_base = regs;
     for (uint32_t o = 0; o < _m.outputs.size(); ++o) {
         const sh::Io& io = _m.outputs[o];
@@ -638,9 +649,7 @@ bool Cg::inst(const sh::Inst& in) {
 
 const char* Cg::run() {
     if (!layout()) return _err;
-    for (uint32_t i = 0; i < _m.inputs.size(); ++i)
-        if (_m.stage == sh::Stage::kVertex && _m.inputs[i].sem == sh::Sem::kVertexId)
-            emit(alu(Opc::kF2i, Type::kS32, isa::temp_dst(_s.in_reg[i], 0x1), isa::temp(_s.in_reg[i]), {}, {}));
+    prologue();
     for (const sh::Inst& in : _m.code)
         if (!inst(in)) return _err;
     if (!_ctl.empty()) return "unbalanced control flow";
@@ -662,6 +671,29 @@ const char* Cg::run() {
     if (!_s.code.resize(_code.size() * 4)) return "out of memory";
     for (size_t i = 0; i < _code.size(); ++i) isa::encode(_code[i], _s.code.data() + i * 4);
     return nullptr;
+}
+
+// Input fixups: the vertex id to an integer, the front face to a boolean, two-sided colour
+void Cg::prologue() {
+    for (uint32_t i = 0; i < _m.inputs.size(); ++i)
+        if (_m.stage == sh::Stage::kVertex && _m.inputs[i].sem == sh::Sem::kVertexId)
+            emit(alu(Opc::kF2i, Type::kS32, isa::temp_dst(_s.in_reg[i], 0x1), isa::temp(_s.in_reg[i]), {}, {}));
+    if (_m.stage != sh::Stage::kFragment) return;
+    // Internal register 0 holds 1.0 on clockwise faces, 0.0 on the others
+    Src face{true, isa::Group::kInternal, 0, isa::swiz_rep(0)};
+    const Cond front = _o.front_ccw ? Cond::kEq : Cond::kNe;
+    for (uint32_t i = 0; i < _m.inputs.size(); ++i) {
+        if (_m.inputs[i].sem != sh::Sem::kFrontFace) continue;
+        const Dst d = isa::temp_dst(_s.in_reg[i], 0xf);
+        if (_l.ints()) emit(alu(Opc::kCmp, Type::kF32, d, face, konst(0), konst(0xffffffffu), front));
+        else emit(alu(Opc::kSet, Type::kF32, d, face, konst(0), {}, front));
+    }
+    for (uint32_t i = 0; i < _back.size(); ++i)
+        if (_m.inputs[i].sem == sh::Sem::kColor) {
+            const Src c = isa::temp(_s.in_reg[i]), b = isa::temp(_back[i]);
+            const Dst d = isa::temp_dst(_s.in_reg[i], 0xf);
+            emit(alu(Opc::kSelect, Type::kF32, d, face, _o.front_ccw ? b : c, _o.front_ccw ? c : b, Cond::kNz));
+        }
 }
 
 // Output fixups at the end of the code, where returns land

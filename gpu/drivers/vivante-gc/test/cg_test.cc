@@ -773,6 +773,27 @@ void texture_cases() {
         for (uint32_t ln = 0; ln < 4; ++ln)
             check(u2f(sim.reg(vs.out_reg[0], 1, ln)) == static_cast<float>(ln * 1000 + 7), std::string(core.name) + ": vertex id value");
     }
+    // The front face as a boolean: ~0 with integers, else 1.0; internal register 0 is 1.0 on clockwise faces
+    for (const Core& core : cores())
+        for (uint32_t ccw = 0; ccw < 2; ++ccw) {
+            sh::Module f;
+            f.stage = sh::Stage::kFragment;
+            const uint32_t ff = f.input(sh::Sem::kFrontFace), o = f.output(sh::Sem::kColor, 0);
+            f.emit(sh::Op::kMov, sh::odst(o), sh::isrc(ff, sh::swz(0, 0, 0, 0)));
+            Shader fs;
+            fb::viv::CgOptions opt;
+            opt.front_ccw = ccw;
+            if (!check(!fb::viv::cg_compile(core.lim, f, fs, opt), std::string(core.name) + ": front face compiles")) continue;
+            gcsim::Machine sim;
+            sim.cfg = sim_config(core.lim);
+            sim.uniforms.assign(size_t{fs.uniforms} * 4, 0);
+            sim.reset();
+            for (uint32_t ln = 0; ln < 4; ++ln) sim.internal[0][ln] = f2u(ln & 1 ? 1.0f : 0.0f);
+            check(sim.run(fs.code.data(), fs.instructions(), 0xf), std::string(core.name) + ": front face runs");
+            const uint32_t yes = core.lim.ints() ? 0xffffffffu : f2u(1.0f);
+            for (uint32_t ln = 0; ln < 4; ++ln)
+                check(sim.reg(fs.out_reg[0], 0, ln) == (((ln & 1) != ccw) ? yes : 0u), std::string(core.name) + ": front face value");
+        }
 }
 
 } // namespace

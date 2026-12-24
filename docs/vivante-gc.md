@@ -109,6 +109,8 @@ same plan. A draw:
 - PA: viewport in 16.16 and float, provoking vertex, cull of CW/CCW (front faces are CCW with kPipeRsFrontCcw, y
   down), flat shading when a varying is flat (BYPASS_FLAT on the others); SE: scissor with Mesa's margins, depth offset
   with the unit of the depth format (2/2^bits, as the shared software pipe);
+- two-sided colour: the varyings of the back colours follow the others (the front colour where the VS writes none),
+  and the FS prologue selects by the front face;
 - PE: depth and two-sided stencil (the PE's front is CW, so GL's front state goes to the back slot with
   kPipeRsFrontCcw), blending with separate alpha always, the 8-bit constant colour, logic op (which disables blending),
   component mask, OVERWRITE when the colour is written whole, the targets' tile status while they hold cleared tiles,
@@ -116,7 +118,7 @@ same plan. A draw:
 
 Declined with a reason (no software path): BLT engine and instruction cache cores, other stages, points and lines,
 polygon modes, instancing, queries, stream output and stores, multisampling, several viewports or render targets,
-depth clamp, two-sided colour, polygon stipple, rasterizer discard, polygon offset clamp, clip distances, depth bounds,
+depth clamp, polygon stipple, rasterizer discard, polygon offset clamp, clip distances, depth bounds,
 dual source blending, separate stencil targets, FragCoord from the bottom, 32-bit indices without the feature, primitive
 restart before HALTI0, linear or foreign targets, shaders the compiler declines, and memory the GPU cannot reach.
 Textures: cube maps, 3D and array textures, views, linear textures, split (two-pipe) colour targets, shadow
@@ -152,9 +154,12 @@ Vertex shaders have no derivatives: TEX becomes TEXLDL with LOD 0, TEX_ID is the
 Declined: TXD, TXF, TXS, gather, LOD queries, texel offsets, integer, shadow, cube, 3D and array targets.
 
 The vertex id input (HALTI2 and later) holds the float the FE fetched; the prologue converts it with F2I.
+The front face comes from internal register 0, 1.0 on the PA's CW faces (Mesa etnaviv_compiler_nir.c,
+etnaviv_nir.c); the prologue compares it into a boolean of the variant's winding (CgOptions::front_ccw). With
+CgOptions::two_side it selects each colour input between its varying and that of the back colour.
 
 Not yet compiled (declined with a reason): relative addressing, integer division, system values (instance
-id, front face, point coordinate), more than one render target, doubles, memory, the other stages.
+id, point coordinate), more than one render target, doubles, memory, the other stages.
 
 ## Host tests
 
@@ -183,7 +188,8 @@ pipes, split supertiled), GC880 (tiled), GC3000 (single buffer), GC600 (no fast 
 `gpu/drivers/vivante-gc/test/run_draw.sh [scenes per core [seed]]` draws random scenes through pipe_clear and
 pipe_draw on the 3D pipe model and through the shared software pipe (`gpu::sw::sw_pipe_draw`) into linear targets, and
 compares colour, depth and stencil. Scenes vary primitives, indices with restart, cull and winding, provoking vertex,
-clip range, depth range, polygon offset, scissor, depth functions and writes, two-sided stencil, blending, constant
+clip range, depth range, polygon offset, scissor, depth functions and writes, two-sided stencil, two-sided colour, a
+front face input, blending, constant
 colour, component masks, logic ops, flat varyings, a uniform factor, the vertex format of the colour (float, half,
 8/16-bit unorm, snorm), a second vertex buffer, constant attributes, colour formats (B8G8R8A8, R8G8B8A8, B5G6R5) and
 depth formats (none, D16, D24S8). Scenes without vertex buffers place vertices on a grid by the vertex id
@@ -253,7 +259,8 @@ vertex endian swaps, SIGN_EXTEND normalization, fixed-point vertices, instanced 
 - Shader PMODE (bit 34, set for ALU ops as the blob does) and RMODE outside the rtz transcendental factors: not modeled.
 - MMUv1 accesses beyond a 1 MiB table. Whether the FE in MMUv1 uses only the linear window.
 - 3D pipe model choices (GL's behaviour where nothing documents the hardware):
-  - 4 subpixel bits; the top-left rule; positive area with y down counts as CW for culling and two-sided stencil
+  - 4 subpixel bits; the top-left rule; positive area with y down counts as CW for culling, two-sided stencil and
+    the front face register
     (Mesa swaps front and back by the rasterizer's winding, so the hardware has a fixed notion);
   - the scissor and clip rectangle exclude their integer right and bottom edge (Mesa's margins of 0x1119 / 0xffff
     keep that integer);

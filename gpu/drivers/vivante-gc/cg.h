@@ -47,6 +47,8 @@ struct CgOptions {
     bool clip_halfz = false; // vertex shader: GL depth range to the PA's
     bool swap_rb = false;    // fragment shader: colour .zyxw
     uint32_t uniform_inputs = 0; // vertex shader: inputs (bit per Module input) read from uniforms, not fetched
+    bool front_ccw = false;  // fragment shader: front faces are counter-clockwise
+    bool two_side = false;   // fragment shader: colour inputs take varyings of the back colours on back faces
 };
 
 // nullptr when done, else why the module does not compile for these cores

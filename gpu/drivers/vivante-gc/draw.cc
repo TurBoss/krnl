@@ -68,7 +68,8 @@ constexpr uint32_t kMaxIdent = 1u << 24; // exact in float
 
 Variant* variant(ShaderObj& o, const S::Module& ir, const CgOptions& opt) {
     for (Variant* v : o.variants)
-        if (v->opt.clip_halfz == opt.clip_halfz && v->opt.swap_rb == opt.swap_rb && v->opt.uniform_inputs == opt.uniform_inputs)
+        if (v->opt.clip_halfz == opt.clip_halfz && v->opt.swap_rb == opt.swap_rb && v->opt.uniform_inputs == opt.uniform_inputs &&
+            v->opt.front_ccw == opt.front_ccw && v->opt.two_side == opt.two_side)
             return v;
     Variant* v = gpu::make<Variant>();
     if (!v) return nullptr;
@@ -256,7 +257,14 @@ uint32_t constant_inputs(const P::State& st, const S::Module& vs_ir) {
     return m;
 }
 
-// FS inputs in order are the varyings; each takes the VS output with the same semantic
+bool reads(const S::Module& m, S::Sem sem) {
+    for (const S::Io& in : m.inputs)
+        if (in.sem == sem) return true;
+    return false;
+}
+
+// FS inputs in order are the varyings; each takes the VS output with the same semantic. Two-sided colour appends
+// the back colours of the colour inputs (the front ones where the VS writes none).
 bool plan_varyings(FbDev* self, const P::State& st, const S::Module& vs_ir, const S::Module& fs_ir, Plan& p) {
     int32_t pos = -1;
     for (uint32_t o = 0; o < vs_ir.outputs.size(); ++o)
@@ -265,17 +273,23 @@ bool plan_varyings(FbDev* self, const P::State& st, const S::Module& vs_ir, cons
     p.pos_reg = p.vs->sh.out_reg[static_cast<uint32_t>(pos)];
     p.nvar = 0;
     const bool flat_color = st.rs.flags & abi::kPipeRsFlatShade;
-    for (const S::Io& in : fs_ir.inputs) {
-        if (in.sem == S::Sem::kFragCoord) continue;
+    auto find = [&](S::Sem sem, uint8_t index) {
         int32_t out = -1;
         for (uint32_t o = 0; o < vs_ir.outputs.size(); ++o)
-            if (vs_ir.outputs[o].sem == in.sem && vs_ir.outputs[o].index == in.index) out = static_cast<int32_t>(o);
-        if (out < 0) return decline(self, "fragment input the vertex shader does not write");
-        if (p.nvar >= kMaxVaryings || p.nvar >= g_lim.varyings) return decline(self, "varyings", p.nvar + 1);
-        p.var_out[p.nvar] = p.vs->sh.out_reg[static_cast<uint32_t>(out)];
-        p.var_flat[p.nvar] = in.interp == S::Interp::kFlat || (flat_color && in.sem == S::Sem::kColor);
-        ++p.nvar;
-    }
+            if (vs_ir.outputs[o].sem == sem && vs_ir.outputs[o].index == index) out = static_cast<int32_t>(o);
+        return out;
+    };
+    for (uint32_t pass = 0; pass < (p.fs->opt.two_side ? 2u : 1u); ++pass)
+        for (const S::Io& in : fs_ir.inputs) {
+            if (in.sem == S::Sem::kFragCoord || in.sem == S::Sem::kFrontFace || (pass && in.sem != S::Sem::kColor)) continue;
+            int32_t out = pass ? find(S::Sem::kBackColor, in.index) : -1;
+            if (out < 0) out = find(in.sem, in.index);
+            if (out < 0) return decline(self, "fragment input the vertex shader does not write");
+            if (p.nvar >= kMaxVaryings || p.nvar >= g_lim.varyings) return decline(self, "varyings", p.nvar + 1);
+            p.var_out[p.nvar] = p.vs->sh.out_reg[static_cast<uint32_t>(out)];
+            p.var_flat[p.nvar] = in.interp == S::Interp::kFlat || (flat_color && in.sem == S::Sem::kColor);
+            ++p.nvar;
+        }
     for (uint32_t o = 0; o < fs_ir.outputs.size(); ++o)
         if (fs_ir.outputs[o].sem == S::Sem::kColor && fs_ir.outputs[o].index == 0)
             p.color_out = p.fs->sh.out_reg[o];
@@ -342,7 +356,7 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     if (P::target_samples(st) != 1) return decline(self, "multisampling");
     if (st.views > 1) return decline(self, "viewports");
     if (st.ncolor > 1) return decline(self, "render targets", st.ncolor);
-    constexpr uint32_t kRsOff = abi::kPipeRsDepthClamp | abi::kPipeRsTwoSide | abi::kPipeRsPolyStipple | abi::kPipeRsDiscard;
+    constexpr uint32_t kRsOff = abi::kPipeRsDepthClamp | abi::kPipeRsPolyStipple | abi::kPipeRsDiscard;
     if (st.rs.flags & kRsOff) return decline(self, "raster state", st.rs.flags & kRsOff);
     if (st.rs.offset_clamp != 0.0f) return decline(self, "polygon offset clamp");
     if (st.rs.clip_mask) return decline(self, "clip distances");
@@ -371,6 +385,8 @@ bool plan(FbDev* self, const P::State& st, const P::Draw& dr, Plan& p) {
     CgOptions vo, fo;
     vo.clip_halfz = !(st.rs.flags & abi::kPipeRsClipHalfZ), fo.swap_rb = p.has_color && p.color.swap_rb;
     vo.uniform_inputs = constant_inputs(st, *st.vs_ir);
+    fo.two_side = (st.rs.flags & abi::kPipeRsTwoSide) && reads(*st.fs_ir, S::Sem::kColor);
+    fo.front_ccw = (fo.two_side || reads(*st.fs_ir, S::Sem::kFrontFace)) && (st.rs.flags & abi::kPipeRsFrontCcw);
     p.vs = variant(*obj(st.vs), *st.vs_ir, vo);
     p.fs = p.vs ? variant(*obj(st.fs), *st.fs_ir, fo) : nullptr;
     if (!p.vs || !p.fs) return decline(self, "out of memory");
