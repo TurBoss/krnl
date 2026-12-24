@@ -53,6 +53,36 @@ constexpr uint32_t kRtcSec = 0x04u, kRtcScratchpad = 0x34u, kRtcValid = 0x123456
 constexpr uint32_t kGpioPortC = 2u * 0x100u, kUart4Pins = (1u << 10) | (1u << 20);
 constexpr uint32_t kGpioInt = 0x10u, kGpioMsk = 0x20u, kGpioPat1 = 0x30u, kGpioPat0 = 0x40u;
 constexpr uint32_t kGpioSet = 0x4u, kGpioClear = 0x8u;
+constexpr uint32_t kGpioPin = 0x00u, kGpioFlag = 0x50u, kGpioPen = 0x70u; // pinctrl-ingenic.c:32,57,58
+constexpr uint32_t kPortA = 0u, kPortB = 1u, kPortE = 4u, kPortF = 5u, kGpioPorts = 6u;
+constexpr uint32_t kGpioIntcTop = 17u;                 // INTC source of port n is 17 - n, jz4780.dtsi:181-256
+constexpr uint32_t kGpioIntcIrqs = 0x3Fu << (kGpioIntcTop + 1u - kGpioPorts);
+constexpr uint32_t kGpioIrqBase = kIrqCount;           // pin interrupts follow the INTC sources: base + port * 32 + pin
+
+// Clock tree, drivers/clk/ingenic/jz4780-cgu.c:22-40,270-289,328-333,372-383,441-452,553-557
+constexpr uint32_t kCguClockControl = 0x00u, kCguApll = 0x10u, kCguMpll = 0x14u, kCguClkgr0 = 0x20u, kCguMsc0Cdr = 0x68u;
+constexpr uint32_t kClkgr0Nemc = 1u << 0, kClkgr0Msc0 = 1u << 3;
+constexpr uint32_t kPllEnable = 1u << 0, kPllBypass = 1u << 1;
+constexpr uint32_t kMuxSclkA = 1u, kMuxMpll = 2u, kSclkAApll = 1u, kSclkAExt = 2u;
+constexpr uint32_t kMscCdrCe = 1u << 29, kMscCdrBusy = 1u << 28, kMscCdrStop = 1u << 27, kMscCdrDivMask = 0xFFu;
+constexpr uint32_t kMscMaxHz = 50'000'000u;            // ci20.dts:198
+
+// SD card slot, ci20.dts:193-205,603-607 and pinctrl-ingenic.c:1207,1208
+constexpr uint32_t kMsc0Base = 0x13450000u, kMsc0Size = 0x1000u, kMsc0Irq = 37u; // jz4780.dtsi mmc0
+constexpr uint32_t kMsc0Pins = (1u << 28) | (1u << 29) | (0xFu << 20);         // port E, function 0
+constexpr uint32_t kCardDetectPin = 20u;                                        // port F, low with a card
+
+// DM9000 on chip select 6 of the NEMC, ci20.dts:70-79,477-501 and jz4780.dtsi:489-500
+constexpr uint32_t kNemcBase = 0x13410000u, kNemcCs6 = 0x16000000u, kNemcSmcr6 = 0x14u + 5u * 4u;
+constexpr uint32_t kDm9000Size = 4u;                   // index port at 0, data port at 2
+constexpr uint32_t kNemcPinsA = 0xFFu | (3u << 16) | (1u << 26), kNemcPinsB = 3u; // data, RD and WE, CS6; address 0 and 1
+constexpr uint32_t kEthPowerPin = 25u, kEthResetPin = 12u, kEthIrqPin = 19u;      // ports B, F (active low), E
+constexpr uint32_t kSmcrSmt = 1u << 0, kSmcrBwMask = 3u << 6;                    // drivers/memory/jz4780-nemc.c:27-40
+constexpr uint32_t kNemcTasNs = 15u, kNemcTahNs = 10u, kNemcTbpNs = 20u, kNemcTawNs = 50u, kNemcStrvNs = 100u;
+
+// EFUSE inside the NEMC range holds the MAC address, drivers/nvmem/jz4780-efuse.c:39-60 and jz4780.dtsi:506-517
+constexpr uint32_t kEfuseBase = kNemcBase + 0xD0u, kEfuCtrl = 0x0u, kEfuCfg = 0x4u, kEfuState = 0x8u, kEfuData = 0xCu;
+constexpr uint32_t kEfuMacChunk = 0x20u, kEfuMacOffset = 2u, kEfuReadLen = 31u, kEfuRdEn = 1u << 0, kEfuRdDone = 1u << 0;
 
 // The UART runs only with this bit of the FIFO control register, drivers/tty/serial/8250/8250_ingenic.c:37
 constexpr uint32_t kUartFcrUme = 1u << 4;
@@ -60,6 +90,8 @@ constexpr uint32_t kBaud = 115200u;
 
 hal::MemMap g_mem{kRamLow, kKseg0Base};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
+hal::PlatformDevice g_platform_devs[2];
+uint32_t g_platform_dev_count = 0;
 char g_cmdline[1024];
 
 // The SoC is little endian; its registers are 32 bits wide.
@@ -154,10 +186,33 @@ void intc_init() {
     reg_w(intc_reg(0, kIntcClearMask), kTcuIrqs);
 }
 
+inline uint32_t gpio_reg(uint32_t port, uint32_t reg) { return kGpioBase + port * 0x100u + reg; }
+
 bool irq_enable(hal::IrqId irq) {
-    if (irq >= kIrqCount || (irq < 32u && (kTcuIrqs >> irq & 1u))) return false;
+    if (irq >= kGpioIrqBase) {
+        const uint32_t port = (irq - kGpioIrqBase) >> 5, bit = 1u << (irq & 31u);
+        if (port >= kGpioPorts || !(reg_r(gpio_reg(port, kGpioInt)) & bit)) return false;
+        reg_w(gpio_reg(port, kGpioFlag) + kGpioClear, bit);
+        reg_w(gpio_reg(port, kGpioMsk) + kGpioClear, bit);
+        reg_w(intc_reg(0, kIntcClearMask), 1u << (kGpioIntcTop - port));
+        return true;
+    }
+    if (irq < 32u && ((kTcuIrqs | kGpioIntcIrqs) >> irq & 1u)) return false;
     reg_w(intc_reg(irq >> 5, kIntcClearMask), 1u << (irq & 31u));
     return true;
+}
+
+// A pin stays masked from its interrupt until the kernel enables it again.
+void gpio_irq(uint32_t ports) {
+    for (uint32_t port = 0; port < kGpioPorts; ++port) {
+        if (!(ports >> (kGpioIntcTop - port) & 1u)) continue;
+        uint32_t req = reg_r(gpio_reg(port, kGpioFlag)) & reg_r(gpio_reg(port, kGpioInt)) & ~reg_r(gpio_reg(port, kGpioMsk));
+        if (req) reg_w(gpio_reg(port, kGpioMsk) + kGpioSet, req);
+        for (; req; req &= req - 1u) {
+            const uint32_t irq = kGpioIrqBase + port * 32u + static_cast<uint32_t>(__builtin_ctz(req));
+            if (g_state.callbacks && g_state.callbacks->on_irq) g_state.callbacks->on_irq(irq);
+        }
+    }
 }
 
 void on_irq(uint32_t pending) {
@@ -171,6 +226,10 @@ void on_irq(uint32_t pending) {
                 tcu_w(kTcuTfcr, kChanTick);
                 timer_tick();
             }
+        }
+        if (bank == 0 && (req & kGpioIntcIrqs)) {
+            gpio_irq(req & kGpioIntcIrqs);
+            req &= ~kGpioIntcIrqs;
         }
         // masked until the kernel enables it again, after its owner serviced the device
         if (req) reg_w(intc_reg(bank, kIntcSetMask), req);
@@ -245,6 +304,148 @@ void boot_args(uint32_t a0, uint32_t a1) {
     g_mem.add(first, kRamLow - first);
 }
 
+// =========================================================================
+// Pins and clocks of the on-board devices
+// =========================================================================
+void gpio_function(uint32_t port, uint32_t pins, uint32_t fn) {
+    reg_w(gpio_reg(port, kGpioInt) + kGpioClear, pins);
+    reg_w(gpio_reg(port, kGpioMsk) + kGpioClear, pins);
+    reg_w(gpio_reg(port, kGpioPat1) + (fn & 2u ? kGpioSet : kGpioClear), pins);
+    reg_w(gpio_reg(port, kGpioPat0) + (fn & 1u ? kGpioSet : kGpioClear), pins);
+    reg_w(gpio_reg(port, kGpioPen) + kGpioSet, pins); // no pull
+}
+
+void gpio_output(uint32_t port, uint32_t pin, bool high) {
+    reg_w(gpio_reg(port, kGpioInt) + kGpioClear, 1u << pin);
+    reg_w(gpio_reg(port, kGpioMsk) + kGpioSet, 1u << pin);
+    reg_w(gpio_reg(port, kGpioPat1) + kGpioClear, 1u << pin);
+    reg_w(gpio_reg(port, kGpioPat0) + (high ? kGpioSet : kGpioClear), 1u << pin);
+}
+
+void gpio_input(uint32_t port, uint32_t pin) {
+    reg_w(gpio_reg(port, kGpioInt) + kGpioClear, 1u << pin);
+    reg_w(gpio_reg(port, kGpioMsk) + kGpioSet, 1u << pin);
+    reg_w(gpio_reg(port, kGpioPat1) + kGpioSet, 1u << pin);
+}
+
+// Interrupt while the pin is high, masked until irq_enable.
+void gpio_irq_high(uint32_t port, uint32_t pin) {
+    reg_w(gpio_reg(port, kGpioMsk) + kGpioSet, 1u << pin);
+    reg_w(gpio_reg(port, kGpioPat1) + kGpioClear, 1u << pin);
+    reg_w(gpio_reg(port, kGpioPat0) + kGpioSet, 1u << pin);
+    reg_w(gpio_reg(port, kGpioInt) + kGpioSet, 1u << pin);
+}
+
+void delay_us(uint32_t us) {
+    const uint64_t end = ost_now() + uint64_t{us} * (kTimerHz / 1000u) / 1000u + 1u;
+    while (ost_now() < end) {}
+}
+
+// EXCLK * (m + 1) / ((n + 1) * (od + 1)), drivers/clk/ingenic/cgu.c:80-127
+uint32_t pll_hz(uint32_t reg) {
+    const uint32_t ctl = reg_r(kCguBase + reg);
+    if (ctl & kPllBypass) return kExtHz;
+    if (!(ctl & kPllEnable)) return 0;
+    const uint32_t m = (ctl >> 19 & 0x1FFFu) + 1u, n = (ctl >> 13 & 0x3Fu) + 1u, od = (ctl >> 9 & 0xFu) + 1u;
+    return static_cast<uint32_t>(uint64_t{kExtHz} * m / (n * od));
+}
+
+uint32_t sclk_a_hz() {
+    const uint32_t sel = reg_r(kCguBase + kCguClockControl) >> 30;
+    return sel == kSclkAApll ? pll_hz(kCguApll) : sel == kSclkAExt ? kExtHz : 0;
+}
+
+uint32_t mux_hz(uint32_t sel) { return sel == kMuxSclkA ? sclk_a_hz() : sel == kMuxMpll ? pll_hz(kCguMpll) : 0; }
+
+uint32_t ahb2_hz() {
+    const uint32_t cc = reg_r(kCguBase + kCguClockControl);
+    return mux_hz(cc >> 24 & 3u) / ((cc >> 12 & 0xFu) + 1u);
+}
+
+// Gives MSC0 the fastest clock up to kMscMaxHz from the source the boot loader chose, or the MPLL without one.
+uint32_t msc0_clock() {
+    uint32_t cdr = reg_r(kCguBase + kCguMsc0Cdr);
+    if (!mux_hz(cdr >> 30)) cdr = (cdr & 0x3FFFFFFFu) | (pll_hz(kCguMpll) ? kMuxMpll : kMuxSclkA) << 30;
+    const uint32_t parent = mux_hz(cdr >> 30);
+    if (!parent) return 0;
+    uint32_t div = (parent + 2u * kMscMaxHz - 1u) / (2u * kMscMaxHz); // the field counts steps of two
+    if (div > kMscCdrDivMask + 1u) div = kMscCdrDivMask + 1u;
+    reg_w(kCguBase + kCguClkgr0, reg_r(kCguBase + kCguClkgr0) & ~kClkgr0Msc0);
+    reg_w(kCguBase + kCguMsc0Cdr, (cdr & ~(kMscCdrDivMask | kMscCdrStop)) | kMscCdrCe | (div - 1u));
+    for (uint32_t spin = 0; spin < 1'000'000u && (reg_r(kCguBase + kCguMsc0Cdr) & kMscCdrBusy); ++spin) {}
+    return parent / (2u * div);
+}
+
+bool card_present() { return !(reg_r(gpio_reg(kPortF, kGpioPin)) >> kCardDetectPin & 1u); }
+
+void add_sd_slot() {
+    const uint32_t hz = msc0_clock();
+    if (!hz) return;
+    gpio_function(kPortE, kMsc0Pins, 0);
+    gpio_input(kPortF, kCardDetectPin);
+    hal::PlatformDevice& dev = g_platform_devs[g_platform_dev_count++];
+    dev.phys = kMsc0Base;
+    dev.size = kMsc0Size;
+    dev.irq = kMsc0Irq;
+    dev.kind = abi::kPlatformIngenicMmc;
+    dev.clock_khz = static_cast<uint16_t>(hz / 1000u);
+    dev.media_present = card_present;
+}
+
+// Bus cycles of a time; tBP and tAW take the steps of drivers/memory/jz4780-nemc.c:168-185.
+uint32_t nemc_cycles(uint32_t ns, uint32_t period_ps, uint32_t max, bool stepped) {
+    uint32_t c = (ns * 1000u + period_ps - 1u) / period_ps;
+    if (stepped) c = c <= 10u ? c : c <= 12u ? 11u : c <= 15u ? 12u : c <= 20u ? 13u : c <= 25u ? 14u : 15u;
+    return c < max ? c : max;
+}
+
+// The address is programmed at the factory; the read strobe timing follows jz4780-efuse.c:171-186.
+void efuse_mac(uint32_t bus_hz, uint8_t mac[6]) {
+    const uint32_t adj = bus_hz / 153846154u, strobe_end = bus_hz / 28571429u + 1u;
+    const uint32_t strobe = strobe_end > 5u + adj ? strobe_end - 5u - adj : 0u;
+    if (adj > 15u || strobe > 15u) return;
+    reg_w(kEfuseBase + kEfuCfg, (reg_r(kEfuseBase + kEfuCfg) & ~(0xFFu << 16)) | adj << 20 | strobe << 16);
+    reg_w(kEfuseBase + kEfuCtrl, kEfuMacChunk << 21 | kEfuReadLen << 16 | kEfuRdEn);
+    for (uint32_t waited = 0; !(reg_r(kEfuseBase + kEfuState) & kEfuRdDone); waited += 100u) {
+        if (waited >= 50000u) return;
+        delay_us(100);
+    }
+    for (uint32_t i = 0; i < 6u; ++i) {
+        const uint32_t at = kEfuMacOffset + i;
+        mac[i] = static_cast<uint8_t>(reg_r(kEfuseBase + kEfuData + (at & ~3u)) >> ((at & 3u) * 8u));
+    }
+}
+
+void add_ethernet() {
+    const uint32_t bus_hz = ahb2_hz();
+    if (!bus_hz) return;
+    reg_w(kCguBase + kCguClkgr0, reg_r(kCguBase + kCguClkgr0) & ~kClkgr0Nemc);
+    gpio_function(kPortA, kNemcPinsA, 0);
+    gpio_function(kPortB, kNemcPinsB, 0);
+    const uint32_t ps = static_cast<uint32_t>(1'000'000'000'000ull / bus_hz);
+    uint32_t smcr = reg_r(kNemcBase + kNemcSmcr6) & ~(kSmcrSmt | kSmcrBwMask) & 0xFFu;
+    smcr |= nemc_cycles(kNemcTasNs, ps, 15u, false) << 8 | nemc_cycles(kNemcTahNs, ps, 15u, false) << 12;
+    smcr |= nemc_cycles(kNemcTbpNs, ps, 15u, true) << 16 | nemc_cycles(kNemcTawNs, ps, 15u, true) << 20;
+    smcr |= nemc_cycles(kNemcStrvNs, ps, 63u, false) << 24;
+    reg_w(kNemcBase + kNemcSmcr6, smcr);
+
+    // supply on, then the reset low for over 1 ms and 3 ms for the chip to start (dm9000.c:1455-1459)
+    gpio_output(kPortB, kEthPowerPin, true);
+    gpio_output(kPortF, kEthResetPin, false);
+    delay_us(2000);
+    gpio_output(kPortF, kEthResetPin, true);
+    delay_us(4000);
+    // the chip holds its line high until served: taken as a level, a rising edge could pass while masked
+    gpio_irq_high(kPortE, kEthIrqPin);
+
+    hal::PlatformDevice& dev = g_platform_devs[g_platform_dev_count++];
+    dev.phys = kNemcCs6;
+    dev.size = kDm9000Size;
+    dev.irq = kGpioIrqBase + kPortE * 32u + kEthIrqPin;
+    dev.kind = abi::kPlatformDavicomDm9000;
+    efuse_mac(bus_hz, dev.mac);
+}
+
 // No PCI on this SoC.
 uint32_t pci_read32(uint8_t, uint8_t, uint8_t, uint16_t) { return 0xFFFFFFFFu; }
 void pci_write32(uint8_t, uint8_t, uint8_t, uint16_t, uint32_t) {}
@@ -264,6 +465,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32
     boot_args(a0, a1);
     intc_init();
     timer_init();
+    add_sd_slot();
+    add_ethernet();
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
@@ -326,6 +529,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t a0, uint32_t a1, uint32_t, uint32
     boot.mem_region_count = g_mem.count();
     boot.modules = g_boot_modules;
     boot.module_count = mod_count;
+    boot.platform_devices = g_platform_devs;
+    boot.platform_device_count = g_platform_dev_count;
     boot.cpu_count = 1;
     boot.console_kind = abi::kConsoleIngenicMmio;
     boot.console_irq = kUart4Irq;

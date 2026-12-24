@@ -1558,6 +1558,7 @@ BLK_DRV_OBJS := \
 	$(USER_DIR)/blk_sunxi_mmc.o \
 	$(USER_DIR)/blk_sdhci.o \
 	$(USER_DIR)/blk_dw_mmc.o \
+	$(USER_DIR)/blk_ingenic_mmc.o \
 	$(USER_DIR)/blk_ciss.o \
 	$(USER_DIR)/blk_pata.o \
 	$(USER_DIR)/blk_f108_ata.o \
@@ -1632,6 +1633,10 @@ $(USER_DIR)/blk_sdhci.o: blk/drivers/sdhci/driver.cc $(BLK_DRV_H) user/common/kl
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
 $(USER_DIR)/blk_dw_mmc.o: blk/drivers/dw-mmc/driver.cc $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
+	@mkdir -p $(dir $@)
+	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
+
+$(USER_DIR)/blk_ingenic_mmc.o: blk/drivers/ingenic-mmc/driver.cc blk/drivers/sd_common.h $(BLK_DRV_H) user/common/klog.h $(ABI_HDRS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(USER_CXXFLAGS) -Iblk -c $< -o $@
 
@@ -1748,7 +1753,7 @@ $(USER_DIR)/blk-srv.elf: blk/blk-srv/main.cc user/common/stop.h user/common/mem.
 	$(LD) -T $(USER_LD) -z max-page-size=4096 --gc-sections -nostdlib -o $@ $(USER_DIR)/blk-srv.o $(USER_DIR)/blk_partitions.o $(USER_DIR)/blk_lvm2.o $(USER_DIR)/blk_raid.o $(USER_DIR)/blk_crypt.o $(BLK_DRV_OBJS) $(USER_LIB)
 
 # Network drivers: net/drivers/<name>/driver.cc
-NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune intel-82596 ioc3-eth tg3 bnx2 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
+NET_DRVS := ether-ipc virtio-net e1000 e100 pcnet32 rtl8111 rtl8139 ne2k 3c90x via-rhine sungem sunhme tulip amic-mace next-mb8795 x68k-neptune intel-82596 davicom-dm9000 ioc3-eth tg3 bnx2 sky2 atl1c ath9k orinoco sun8i-emac bcmgenet brcmfmac dwmac-starfive $(USB_NET_DRVS)
 NET_WIFI_HDRS := net/wifi/crypto.h net/wifi/ieee80211.h net/wifi/wifi.h
 NET_WIFI_OBJS := $(USER_DIR)/net_wifi_crypto.o $(USER_DIR)/net_wifi.o
 INTEL_WIFI_SRCS := driver chips fw trans_pcie ipw2x00 legacy_dvm mvm_mld

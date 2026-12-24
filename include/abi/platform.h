@@ -112,6 +112,8 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformAppleDcpExt = 94,  // Apple Silicon external Display Coprocessor (apple,dcpext)
     kPlatformSgiCrime = 95,     // SGI O2 CRIME rendering engine and GBE display (sgi,crime), mmio_va: RE, GBE at +16 MiB
     kPlatformSonyRsx = 96,      // PS3 RSX under LV1: local memory, regions 1-4 driver_info, dma_control, reports, XDR pool
+    kPlatformIngenicMmc = 97,   // Ingenic JZ47xx MSC SD/MMC host; clock_hz: its module clock
+    kPlatformDavicomDm9000 = 98, // Davicom DM9000 Ethernet: index port at the start of the range, data port in its middle
 };
 
 struct PlatformDevInfo {

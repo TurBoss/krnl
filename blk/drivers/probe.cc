@@ -158,6 +158,7 @@ bool probe_blk_all(abi::IoRing& ring, usr::Vec<BlkDev*>* out, size_t max, uint32
             if (dev.kind == abi::kPlatformSunxiMmc) (void)f.add(probe_sunxi_mmc(ring, dev, i), kNoPci);
             else if (dev.kind == abi::kPlatformSdhci) (void)f.add(probe_sdhci_platform(ring, dev), kNoPci);
             else if (dev.kind == abi::kPlatformDwMmc) (void)f.add(probe_dw_mmc(ring, dev), kNoPci);
+            else if (dev.kind == abi::kPlatformIngenicMmc) (void)f.add(probe_ingenic_mmc(ring, dev, i), kNoPci);
             else if (dev.kind == abi::kPlatformEspScsi) (void)f.add(scsi::probe_esp_platform(ring, dev), kNoPci);
             else if (dev.kind == abi::kPlatformPdmEsp) (void)f.add(scsi::probe_pdm_esp(ring, dev), kNoPci);
             else if (dev.kind == abi::kPlatformPerformaEsp) (void)f.add(scsi::probe_performa_esp(ring, dev), kNoPci);

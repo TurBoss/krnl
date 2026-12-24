@@ -774,6 +774,8 @@ void enumerate_device_tree() {
                            : p.kind == abi::kPlatformRkVop       ? "rk-vop"
                            : p.kind == abi::kPlatformMaliBifrost ? "mali-bifrost"
                            : p.kind == abi::kPlatformJh7110I2c ? "jh7110-i2c"
+                           : p.kind == abi::kPlatformIngenicMmc ? "ingenic-mmc"
+                           : p.kind == abi::kPlatformDavicomDm9000 ? "davicom-dm9000"
                                                                  : "platform";
         const char* bname = compat;
         for (const char* q = compat; *q; ++q) {
@@ -1060,11 +1062,12 @@ int32_t set_pci_routes(const abi::Sqe& sqe) {
 
 uint32_t platform_cap(uint32_t kind) {
     if (kind == abi::kPlatformSun8iEmac || kind == abi::kPlatformBcmGenet || kind == abi::kPlatformBcmSdioWifi ||
-        kind == abi::kPlatformStarFiveGmac || kind == abi::kPlatformMagicst2Lan)
+        kind == abi::kPlatformStarFiveGmac || kind == abi::kPlatformMagicst2Lan ||
+        kind == abi::kPlatformDavicomDm9000)
         return kCapNet;
     if (kind == abi::kPlatformSunxiMmc || kind == abi::kPlatformSdhci || kind == abi::kPlatformDwMmc ||
         kind == abi::kPlatformEspScsi || kind == abi::kPlatformMagicst2Scsi || kind == abi::kPlatformMagicst2Dma ||
-        kind == abi::kPlatformMagicst2Fdc)
+        kind == abi::kPlatformMagicst2Fdc || kind == abi::kPlatformIngenicMmc)
         return kCapBlk;
     if (kind == abi::kPlatformBcmI2c || kind == abi::kPlatformSunxiTwi ||
         kind == abi::kPlatformJh7110I2c)

@@ -93,6 +93,8 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
   register is cleared; `cons-srv` knows it as `kConsoleIngenicMmio`.
 - **Interrupts**: the INTC with two banks of 32 level-triggered sources on IP2. A source is masked
   when it is delivered and unmasked by the kernel after its owner serviced the device.
+  GPIO pins follow as interrupt 64 + port * 32 + pin; the HAL serves the six port sources of the
+  INTC itself and masks the pin until the kernel enables it again.
 - **Timers**: the XBurst has no CP0 Count. The 64-bit OST counts at 3 MHz for `timer_now`; TCU
   channel 0 gives the next tick as a one-shot. That channel has 16 bits, so the HAL picks the
   smallest clock divider that holds the delay; beyond 1.4 s the tick comes early and the kernel
@@ -104,8 +106,21 @@ sequences come from the Linux sources named at the constants in `hal/mips/ci20/h
 - **Clock, reset**: seconds of the RTC, if its scratchpad says they were set. Reboot goes through
   the watchdog. There is no power off: `shutdown` halts.
 
-Not there yet: the second core, the SD card (MSC) and Ethernet (DM9000) drivers, USB, HDMI and
-the PowerVR SGX540. Without a storage driver the system comes up from the boot modules only.
+- **SD card**: MSC0 with the `ingenic-mmc` block driver (`blk/drivers/ingenic-mmc`), programmed
+  I/O with the FIFO and completion flags on the interrupt. The HAL opens the clock gate, sets the
+  divider of the source the boot loader selected for at most 50 MHz, selects the pins of port E
+  and reports the card detect pin (port F 20) as `media_present`, so cards can be changed. The
+  driver takes SD and SDHC/SDXC cards to four data lines and, if the card switches, high speed.
+  eMMC is not handled.
+- **Ethernet**: the DM9000 on chip select 6 of the NEMC with the `davicom-dm9000` driver
+  (`net/drivers/davicom-dm9000`). The HAL sets the bus timing of `ci20.dts` from the AHB2 clock,
+  switches the supply on (port B 25), pulses the reset (port F 12) and reads the MAC address
+  from the EFUSE. Its interrupt pin (port E 19) is taken as a high level, not as the rising edge
+  of the device tree: an edge during the time the pin is masked could be lost. The driver
+  sends one frame at a time and lets the chip pad and check frames; the platform device range
+  has the index port at its start and the data port in its middle.
+
+Not there yet: the second core, USB, HDMI and the PowerVR SGX540.
 
 ## Byte order
 

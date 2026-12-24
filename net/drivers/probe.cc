@@ -243,6 +243,12 @@ struct Scan {
             }
             return true;
         }, abi::kPlatformMagicst2Lan);
+        usr::for_each_platform_dev(ring, [&](uint32_t i, const abi::PlatformDevInfo& dev) {
+            if (!known(NicBus::kPlatform, i + 1u)) {
+                if (NicDev* nic = probe_davicom_dm9000(ring, dev)) add(nic, NicBus::kPlatform, i + 1u);
+            }
+            return true;
+        }, abi::kPlatformDavicomDm9000);
     }
 
     // Drivers that run in a process of their own: /dev/ether0, /dev/ether1, ...
