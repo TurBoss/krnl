@@ -42,7 +42,7 @@ void send_frame(Iface* ifc, uint8_t* frame, size_t len, const uint8_t* dst, uint
     __builtin_memcpy(frame + 6, ifc->mac, 6);
     wr_be16(frame + 12, type);
     while (len < kMinFrame) frame[len++] = 0;
-    if (ifc->ports && port_deliver(ifc, frame, len, nullptr)) return;
+    if (ifc->bridges()) return bridge_output(ifc, frame, len);
     iface_output(ifc, frame, len);
 }
 
@@ -157,32 +157,21 @@ void frame_input(Iface* ifc, const uint8_t* f, size_t len, bool csum_ok) {
     ++ifc->rx_frames;
     ifc->rx_bytes += len;
     if (ifc->captures) capture_packet(ifc, f, len, abi::CaptureDirection::kRx);
-    if (ifc->ports && len > kEthHdr && port_deliver(ifc, f, len, nullptr)) return;
-    local_input(ifc, f, len, csum_ok);
+    if (len <= kEthHdr) return;
+    Iface* const sw = ifc->master ? ifc->master : ifc;
+    if (sw->bridges() && !bridge_forward(sw, f, len, nullptr, ifc)) return;
+    if (sw != ifc) {
+        ++sw->rx_frames;
+        sw->rx_bytes += len;
+        if (sw->captures) capture_packet(sw, f, len, abi::CaptureDirection::kRx);
+    }
+    local_input(sw, f, len, csum_ok);
 }
 
 void flush_neighs(const Iface* ifc) {
     for (size_t i = g_neighs.size(); i-- > 0;) if (g_neighs[i]->ifc == ifc) forget(i, false);
 }
 
-void link_changed(Iface* ifc) {
-    flush_neighs(ifc);
-    if (!ifc->online()) {
-        iface_drop(ifc, Origin::kRouter);
-        ifc->mtu6 = ifc->mtu;
-        ifc->slaac = false;
-        ifc->rs_left = 0;
-        return;
-    }
-    Ip ll;
-    ll.b[0] = 0xFE, ll.b[1] = 0x80;
-    (void)iface_add_addr(ifc, ndp_eui64(ll, ifc->mac), 64, Origin::kKernel, kForever);
-    for (const IfAddr& a : ifc->addrs) if (a.ip.v4()) send_arp(ifc, 1, a.ip, nullptr, a.ip);
-    ifc->rs_left = kTries;
-    ifc->rs_at = g_now;
-    if (ifc->use_dhcp) dhcp_start(ifc);
-    wake_at(g_now);
-}
 
 void check_link(Iface* ifc) {
     if (!due(ifc->link_at)) return wake_at(ifc->link_at);
@@ -285,6 +274,25 @@ bool poll_loopback() {
 
 } // namespace
 
+void link_changed(Iface* ifc) {
+    flush_neighs(ifc);
+    if (!ifc->online()) {
+        iface_drop(ifc, Origin::kRouter);
+        ifc->mtu6 = ifc->mtu;
+        ifc->slaac = false;
+        ifc->rs_left = 0;
+        return;
+    }
+    Ip ll;
+    ll.b[0] = 0xFE, ll.b[1] = 0x80;
+    (void)iface_add_addr(ifc, ndp_eui64(ll, ifc->mac), 64, Origin::kKernel, kForever);
+    for (const IfAddr& a : ifc->addrs) if (a.ip.v4()) send_arp(ifc, 1, a.ip, nullptr, a.ip);
+    ifc->rs_left = kTries;
+    ifc->rs_at = g_now;
+    if (ifc->use_dhcp) dhcp_start(ifc);
+    wake_at(g_now);
+}
+
 void iface_input(Iface* ifc, const uint8_t* frame, size_t len) { local_input(ifc, frame, len, false); }
 
 void iface_output(Iface* ifc, uint8_t* frame, size_t len) {
@@ -379,6 +387,7 @@ bool iface_remove(Iface* ifc) {
     udp_detach(ifc);
     capture_detach(ifc);
     port_detach(ifc);
+    bridge_free(ifc);
     ip_detach(ifc);
     flush_neighs(ifc);
     route_drop(ifc, nullptr);
@@ -442,7 +451,7 @@ bool iface_add_addr(Iface* ifc, const Ip& ip, uint8_t prefix, Origin origin, uin
     }
     if (!ifc->addrs.push(IfAddr{ip, prefix, origin, expires, until, g_now + kRetry})) return false;
     if (prefix < 128 && !route_add(mask_ip(ip, prefix), prefix, Ip{}, ifc, ifc->metric(), origin, expires ? valid_s : kForever)) return false;
-    if (!ifc->nic || !ifc->online()) return true;
+    if (!ifc->ether() || !ifc->online()) return true;
     if (ip.v4()) {
         send_arp(ifc, 1, ip, nullptr, ip);
     } else {
@@ -473,7 +482,7 @@ void iface_drop(Iface* ifc, Origin origin) {
 }
 
 void iface_set_up(Iface* ifc, bool up) {
-    if (!ifc->nic || ifc->up == up) return;
+    if (!ifc->ether() || ifc->up == up) return;
     if (!up) dhcp_stop(ifc);
     ifc->up = up;
     link_changed(ifc);
@@ -481,7 +490,7 @@ void iface_set_up(Iface* ifc, bool up) {
 
 bool iface_configuring() {
     for (const Iface* i : g_ifaces) {
-        if (!i->nic || !i->up || !i->use_dhcp || iface_addr4(i)) continue;
+        if (!i->ether() || !i->up || !i->use_dhcp || iface_addr4(i)) continue;
         if (i->link ? dhcp_waiting(i) : g_now - i->created < 3000u) return true;
     }
     return false;
@@ -490,13 +499,13 @@ bool iface_configuring() {
 void ifaces_timers() {
     check_hotplug();
     for (Iface* i : g_ifaces) {
-        if (!i->nic) continue;
-        if (i->nic->wifi && i->nic->wifi->tick) {
+        if (!i->ether()) continue;
+        if (i->nic && i->nic->wifi && i->nic->wifi->tick) {
             const uint32_t next = i->nic->wifi->tick(i->nic, g_ring, g_now);
             if (next) wake_at(g_now + next);
             if (i->nic->link_up && i->nic->link_up(i->nic) != i->link) i->link_at = g_now;
         }
-        check_link(i);
+        if (i->nic) check_link(i);
         addr_timers(i);
         if (!i->online()) continue;
         if (i->rs_left) {
@@ -589,7 +598,7 @@ bool link_broadcast(const Iface* ifc, const Ip& ip) {
 bool link_output(Iface* ifc, const Ip& next, uint8_t* pkt, size_t len) {
     if (ifc->tunnel) return wg_output(ifc, pkt, len);
     const bool v4 = (pkt[0] >> 4) == 4;
-    if (!ifc->nic) {
+    if (!ifc->ether()) {
         Packet* p = keep_packet(pkt, len);
         if (!p) return false;
         ++ifc->tx_frames;

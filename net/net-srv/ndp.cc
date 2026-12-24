@@ -154,7 +154,7 @@ void ndp_report(Iface* ifc, const Ip& ip) {
 
 bool ndp_input(const Rx& rx, const uint8_t* m, size_t len) {
     Iface* ifc = rx.ifc;
-    if (!ifc->nic) return false;
+    if (!ifc->ether()) return false;
     if (m[0] == kListenerQuery) {
         for (const IfAddr& a : ifc->addrs) if (!a.ip.v4()) ndp_report(ifc, a.ip);
         return true;

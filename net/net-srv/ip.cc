@@ -302,7 +302,7 @@ void input4(Iface* ifc, const uint8_t* p, size_t len, bool group, bool csum_ok) 
     const size_t n = total - hl;
     const uint16_t frag = rd_be16(p + 6);
     // Offers of a DHCP server reach the client before the interface has an address.
-    if (ifc->nic && rx.proto == kProtoUdp && !(frag & 0x3FFFu) && n >= 8 && rd_be16(d + 2) == 68 && rd_be16(d) == 67) {
+    if (ifc->ether() && rx.proto == kProtoUdp && !(frag & 0x3FFFu) && n >= 8 && rd_be16(d + 2) == 68 && rd_be16(d) == 67) {
         if (rd_be16(d + 4) >= 8 && rd_be16(d + 4) <= n && (!rd_be16(d + 6) || rx.csum_ok || !csum_end(csum_add(csum_pseudo(rx.src, rx.dst, kProtoUdp, rd_be16(d + 4)), d, rd_be16(d + 4)))))
             dhcp_input(ifc, d + 8, rd_be16(d + 4) - 8u);
         return;

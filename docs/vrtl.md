@@ -251,7 +251,7 @@ The card takes checksums and segmentation (TSO) off the guest and gives it large
 of queues for each CPU, up to 8, and a thread with a NAT of its own for each pair (`VirtioNet::Lane`). The guest's TCP flows
 are spread over these by a hash; UDP and all else belong to the first.
 
-`--net bridge=eth0` makes the guest a station of the network at an Ethernet interface, with an address by the DHCP server
+`--net bridge=eth0` (or a bridge of its own, `bridge=br0`, see [networking](networking.md#ethernet-ports-and-bridges)) makes the guest a station of the network at an Ethernet interface, with an address by the DHCP server
 there. Its card gets a random address unless `--mac` gives one. The frames go through `/dev/net/eth0/port`
 ([networking.md](networking.md)), which reaches the host as well. The card has one pair of queues then and no offloads.
 WiFi cannot do this, as an access point takes only the address that has associated.

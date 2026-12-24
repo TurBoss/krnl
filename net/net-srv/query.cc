@@ -92,7 +92,7 @@ void ping_step(Query* q) {
     Hop hop;
     if (!route_find(q->target, Ip{}, nullptr, &hop)) return ping_result(q, " no_route", 0, 0);
     if (q->tries == kPingTries) {
-        const bool deaf = hop.ifc->nic && !neigh_mac(hop.ifc, hop.next);
+        const bool deaf = hop.ifc->ether() && !neigh_mac(hop.ifc, hop.next);
         return ping_result(q, q->kind == QueryKind::kPing6 ? " timeout" : deaf ? " no_arp" : " icmp_timeout", 0, 0);
     }
     const uint32_t seq = ++q->tries;

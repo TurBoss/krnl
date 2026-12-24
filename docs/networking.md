@@ -87,13 +87,32 @@ ends that.
 - These files have no size. `kStat` reports them as kind 4 (`include/abi/ring.h`), so that a reader does not
   stop at a size of 0.
 
-### Ethernet ports
+### Ethernet ports and bridges
 
-Each open of `/net/<if>/port` is a station of its own on a wired interface, as the network card of a virtual machine. Reads
-return whole records as many as fit and writes take them, each a [NetPortFrame](../include/abi/net_port.h) and the frame.
-`net-srv` carries frames between the ports, the host and the wire. A port has the source address of the last frame
-it sent and gets what goes to that and to groups; 512 KiB wait for a reader, more is dropped. The interface receives in
-promiscuous mode meanwhile, and the stack does not use checksum and segmentation offloads of the card on it.
+Each open of `/net/<if>/port` is a station of its own on a wired interface or a bridge, as the network card of a virtual
+machine (what a tap device is elsewhere). Reads return whole records as many as fit and writes take them, each a
+[NetPortFrame](../include/abi/net_port.h) and the frame; 512 KiB wait for a reader, more is dropped.
+
+`net-srv` is the bridge between the ports, the host's stack and the wire. It learns from the source address of each frame
+where a station is (any number of them behind a port or a wire, as a guest with a bridge of its own has), sends a frame for
+a known address only there and one for a group or an unknown address everywhere else; an address without a frame for 5
+minutes is forgotten (IEEE 802.1D). A wired interface with ports receives in promiscuous mode meanwhile, and the stack
+does not use checksum and segmentation offloads of the card on it.
+
+A bridge is also an interface of its own, with an address of the computer's own choice:
+
+```sh
+echo 'bridge add br0' > /net/ctl           # br0 .. br65535
+echo 'add 10.7.0.1/24' > /net/br0/ctl      # the host's address on it: guests on /net/br0/port reach it and each other
+echo 'master br0' > /net/eth0/ctl          # eth0 becomes a wire of the bridge; "master none" takes it out
+echo dhcp > /net/br0/ctl                   # the host is then a station of that network by the bridge
+echo 'bridge del br0' > /net/ctl
+```
+
+A wire carries frames only: it gives its DHCP address back, and the addresses of the host belong on the bridge. Without a
+wire the bridge is a network of this computer alone, which `forward on` and routes connect to others. `status` of a
+bridge tells its ports, stations and wires. There is no spanning tree: two wires of one bridge must not reach the same
+network. Wireless interfaces cannot be wires, as an access point takes only the address that associated.
 
 ### Packet capture
 

@@ -479,7 +479,7 @@ int32_t udp_file(Request& r, uint32_t id, uint32_t leaf) {
 // --- Texts ---
 
 void status_text(Iface* i, Text& t) {
-    static constexpr const char* kKinds[] = {"loopback", "wired", "wifi", "wireguard"};
+    static constexpr const char* kKinds[] = {"loopback", "wired", "wifi", "wireguard", "bridge"};
     static constexpr const char* kOrigins[] = {"kernel", "static", "dhcp", "router", "peer"};
     t.str(i->name).str(" ").str(kKinds[static_cast<size_t>(i->kind)]);
     if (i->nic) {
@@ -491,7 +491,9 @@ void status_text(Iface* i, Text& t) {
         }
         if (i->nic->bus == NicBus::kUsb) t.str(" usb ").num(i->nic->unit);
     }
+    if (i->kind == IfKind::kBridge) t.str(" mac ").mac(i->mac);
     t.str(" mtu ").num(i->mtu4).str(i->up ? " up" : " down").str(i->link ? " link\n" : " no link\n");
+    bridge_text(i, t);
     if (i->promisc_readers) t.str("  promisc readers ").num(i->promisc_readers).str("\n");
     if (i->restore_filter) t.str("  promisc reset pending\n");
     for (const IfAddr& a : i->addrs) {
@@ -499,7 +501,7 @@ void status_text(Iface* i, Text& t) {
         if (a.expires) t.str(" expires ").num(due(a.until) ? 0 : (a.until - g_now) / 1000u);
         t.str("\n");
     }
-    if (i->nic) {
+    if (i->ether()) {
         t.str("  dhcp ");
         dhcp_text(i, t);
         t.str("\n");
@@ -620,7 +622,7 @@ void listing(const Session* s, Text& t) {
         entry("capture");
         entry("ctl");
         if (i && i->tunnel) entry("peers");
-        if (i && i->kind == IfKind::kWired) entry("port");
+        if (i && (i->kind == IfKind::kWired || i->kind == IfKind::kBridge)) entry("port");
         if (i && i->kind == IfKind::kWifi) entry("scan");
         entry("status");
     } else if (s->file == File::kConvDir) {
@@ -773,6 +775,13 @@ int32_t net_command(Words& w) {
         if (add) return wg_add(p, n);
         Iface* i = iface_named(p, n);
         return !i ? abi::kErrNoEnt : i->tunnel && iface_remove(i) ? abi::kErrOk : abi::kErrInval;
+    }
+    if (w.next_is("bridge")) {
+        const bool add = w.next_is("add");
+        if ((!add && !w.next_is("del")) || !w.next(&p, &n)) return abi::kErrInval;
+        if (add) return bridge_add(p, n);
+        Iface* i = iface_named(p, n);
+        return !i ? abi::kErrNoEnt : i->kind == IfKind::kBridge && iface_remove(i) ? abi::kErrOk : abi::kErrInval;
     }
     if (w.next_is("detach")) {
         Iface* i = w.next(&p, &n) ? iface_named(p, n) : nullptr;
@@ -939,7 +948,12 @@ int32_t iface_command(Iface* i, Words& w) {
     else if (i->tunnel && w.next_is("down")) return wg_set_up(i, false);
     else if (w.next_is("up")) iface_set_up(i, true);
     else if (w.next_is("down")) iface_set_up(i, false);
-    else if (i->nic && w.next_is("dhcp")) {
+    else if (w.next_is("master")) { // the bridge whose wire this interface is, or none
+        if (!w.next(&p, &n)) return abi::kErrInval;
+        if (word_is(p, n, "none")) return bridge_leave(i), abi::kErrOk;
+        Iface* const sw = iface_named(p, n);
+        return sw ? bridge_join(i, sw) : static_cast<int32_t>(abi::kErrNoEnt);
+    } else if (i->ether() && w.next_is("dhcp")) {
         i->use_dhcp = true;
         if (i->online()) dhcp_start(i);
     } else if (w.next_is("static")) {

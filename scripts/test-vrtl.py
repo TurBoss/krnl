@@ -318,6 +318,41 @@ def test_krnl(console, peer):
     console.receive()
 
 
+def test_bridge(console, peer):
+    """A bridge of its own with the network card as its wire: the host and a guest are stations of the same network."""
+    if not peer:
+        return
+    guest = b"vrtl -m 128 --kernel /krnl --disk /guest.img,ro --net bridge=br0 --append 'guest=1 root=/dev/blk0'\r"
+    console.run("echo 'bridge add br0' > /dev/net/ctl; echo 'add 10.7.0.1/24' > /dev/net/br0/ctl")
+    console.send(guest)  # without a wire: a network of the host and its guests
+    console.expect(b"\r$ \x1b[K", 60)
+    console.send(b"/boot/sh -c 'echo static > /dev/net/eth0/ctl; echo add 10.7.0.2/24 > /dev/net/eth0/ctl'; ping 10.7.0.1; echo alone\r")
+    if b"10.7.0.1 icmp_echo_reply" not in console.expect(b"\nalone"):
+        raise RuntimeError("The guest does not reach the host on a bridge without a wire")
+    console.send(b"\x01x")
+    console.expect(b"vrtl: guest ended")
+    console.receive()
+    console.run("echo 'master br0' > /dev/net/eth0/ctl; echo dhcp > /dev/net/br0/ctl")
+    console.send(b"/guest/bin/sleep 3; cat /dev/net/br0/status; /guest/bin/fetch http://10.0.2.2:%d/\r" % peer.port)
+    status = console.expect(DISK_TEXT)
+    host = re.search(rb"inet (10\.0\.2\.\d+)/24 dhcp", status)
+    if b"br0 bridge mac" not in status or b"wires eth0" not in status or not host:
+        raise RuntimeError("The bridge has no address: " + status[-400:].decode(errors="replace"))
+    console.send(guest)
+    console.expect(b"\r$ \x1b[K", 60)
+    console.send(b"cat /dev/net/dhcp; ping " + host.group(1) + b"; ping gateway; fetch http://10.0.2.2:%d/\r" % peer.port)
+    guest = console.expect(DISK_TEXT)
+    address = re.search(rb"ip=(10\.0\.2\.\d+)/24", guest)
+    if not address or address.group(1) == host.group(1) or guest.count(b"icmp_echo_reply") != 2:
+        raise RuntimeError("The guest does not reach the host and the network: " + guest[-400:].decode(errors="replace"))
+    console.send(b"\x01x")
+    console.expect(b"vrtl: guest ended")
+    console.receive()
+    status = console.run("cat /dev/net/br0/status; echo 'master none' > /dev/net/eth0/ctl; echo 'bridge del br0' > /dev/net/ctl; echo dhcp > /dev/net/eth0/ctl; ls /dev/net/br0")
+    if b"bridge ports 0 stations" not in status or b"No such file" not in status:
+        raise RuntimeError("The bridge stays: " + status[-400:].decode(errors="replace"))
+
+
 def test_screen(console, _peer):
     """With a display on the host a krnl guest has a graphics card, which its driver sets a mode on."""
     console.run("/boot/sh -c 'echo start gpu-srv > /proc/svc'; sleep 2")
@@ -433,7 +468,7 @@ def test(options, directory):
                 (root / "bundle/config.json").write_text(json.dumps(BUNDLE))
                 tests.append(test_container)
         shutil.copyfile(kernel, root / "krnl")
-        tests += [test_krnl, test_screen]
+        tests += [test_krnl, test_bridge, test_screen]
         guest = directory / "guest"
         guest.mkdir()
         (guest / "bin").mkdir()
@@ -441,6 +476,7 @@ def test(options, directory):
             shutil.copy(Path("build") / arch / f"user/ext2_{tool}.elf", guest / "bin" / tool)
         (guest / "hello.txt").write_bytes(DISK_TEXT + b"\n")
         make_disk(root / "guest.img", guest, 16 << 20)
+        shutil.copytree(guest / "bin", root / "guest/bin")
     disk = directory / "disk.img"
     make_disk(disk, root, 200 * CYLINDER)
     peer = None if options.bochs else Peer()  # Bochs has no network here
@@ -460,7 +496,7 @@ if __name__ == "__main__":
     parser.add_argument("--linux", help="also start this 32-bit Linux bzImage, built with tests/vrtl/init.c as its /init")
     parser.add_argument("--linux64", help="also start this x86_64 one with several CPUs")
     parser.add_argument("--image", help="also run programs of this container image, a directory with Alpine Linux")
-    parser.add_argument("--only", choices=("interface", "dos", "linux", "smp", "share", "container", "krnl", "screen"), help="run one of the tests")
+    parser.add_argument("--only", choices=("interface", "dos", "linux", "smp", "share", "container", "krnl", "bridge", "screen"), help="run one of the tests")
     parser.add_argument("--accel", default="kvm")
     parser.add_argument("--cpu", default="host")
     parser.add_argument("--bochs", metavar="PROGRAM", help="run this Bochs instead of QEMU")
