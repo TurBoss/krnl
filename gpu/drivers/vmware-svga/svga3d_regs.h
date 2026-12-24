@@ -43,8 +43,10 @@ enum Cmd3d : uint32_t {
     kCmdUpdateGbSurface = 1102, kCmdReadbackGbImage = 1103, kCmdReadbackGbSurface = 1104, kCmdInvalidateGbSurface = 1106, kCmdDxDefineContext = 1143, kCmdDxDestroyContext = 1144,
     kCmdDxBindContext = 1145, kCmdDxReadbackContext = 1146, kCmdDxSetRenderTargets = 1161, kCmdDxSetViewports = 1174,
     kCmdDxClearRenderTargetView = 1176, kCmdDxDefineRenderTargetView = 1187, kCmdDxDestroyRenderTargetView = 1188,
-    kCmdDxSetCotable = 1207, kCmdDxReadbackCotable = 1208,
+    kCmdDxSetCotable = 1207, kCmdDxReadbackCotable = 1208, kCmdDefineGbScreentarget = 1124,
+    kCmdDestroyGbScreentarget = 1125, kCmdBindGbScreentarget = 1126, kCmdUpdateGbScreentarget = 1127,
 };
+constexpr uint32_t kStFlagPrimary = 1u << 0; // C:983
 
 // T:1471-1489 object tables, with their record sizes (C:938-997, D:132-136)
 enum OTable : uint32_t { kOtMob, kOtSurface, kOtContext, kOtShader, kOtScreenTarget, kOtDxContext, kOtCount };
@@ -66,8 +68,11 @@ constexpr uint32_t kDxContextMobBytes = 8192; // SVGADXContextMobFormat, D:1644-
 constexpr uint32_t kFmtX8R8G8B8 = 1, kFmtA8R8G8B8 = 2, kFmtR5G6B5 = 3, kFmtBuffer = 37, kFmtR8G8B8A8Unorm = 68,
                    kFmtD24UnormS8Uint = 80, kFmtR32Float = 131, kFmtB8G8R8A8Unorm = 141, kFmtB8G8R8X8Unorm = 142;
 // T:330-389 surface flags (the low 32 bits)
-constexpr uint32_t kSurfHintTexture = 1u << 5, kSurfHintRenderTarget = 1u << 6, kSurfBindShaderResource = 1u << 23,
-                   kSurfBindRenderTarget = 1u << 24;
+constexpr uint32_t kSurfCubemap = 1u << 0, kSurfHintTexture = 1u << 5, kSurfHintRenderTarget = 1u << 6,
+                   kSurfVolume = 1u << 15, kSurfScreenTarget = 1u << 16, kSurfArray = 1u << 19,
+                   kSurfBindVertexBuffer = 1u << 20, kSurfBindIndexBuffer = 1u << 21, kSurfBindConstantBuffer = 1u << 22,
+                   kSurfBindShaderResource = 1u << 23, kSurfBindRenderTarget = 1u << 24, kSurfBindDepthStencil = 1u << 25,
+                   kSurfBindStreamOutput = 1u << 26;
 // T:42-50 resource dimensions
 constexpr uint32_t kResBuffer = 1, kResTexture2d = 3;
 

@@ -47,6 +47,7 @@ struct Device {
     std::function<bool(uint32_t, uint32_t&)> ext_read;   // registers of an attached SVGA3D model
     std::function<bool(uint32_t, uint32_t)> ext_write;
 
+    bool hide = false; // SVGA_REG_ENABLE_HIDE: a screen target shows instead
     uint32_t index = 0, id = kMagic, enable = 0, config_done = 0, width = 640, height = 480, bpp = 32, pitchlock = 0;
     uint32_t palette[768]{};
     bool busy = false;
@@ -132,7 +133,7 @@ struct Device {
         case 0:
             if ((v & ~0xffu) == kMagic && (v & 0xff) <= cfg.versions) id = v;
             return;
-        case 1: enable = v & 1; return;
+        case 1: enable = v & 1, hide = (v & 2) != 0; return; // S:41-43
         case 2: if (v > cfg.max_w) fail("width", v); else width = v; return;
         case 3: if (v > cfg.max_h) fail("height", v); else height = v; return;
         case 7: // C: writable with 8-bit emulation only (vmwgfx_kms.c:1218); QEMU drops the configuration otherwise

@@ -83,7 +83,8 @@ the alpha cursor, and all of SVGA3D. UNVERIFIED in particular, as only the model
 - that a refused command halts the context until `PREEMPT` and `START_STOP_CONTEXT`, and that `PREEMPTED` buffers can
   be sent again unchanged;
 - FIFO commands (`UPDATE`, cursors) inside command buffers on a host without screen targets;
-- `UPDATE_GB_SURFACE` / `READBACK_GB_SURFACE` as the only transfers, buffers as `SVGA3D_BUFFER` surfaces of one row.
+- `UPDATE_GB_SURFACE` / `READBACK_GB_SURFACE` as the only transfers, buffers as `SVGA3D_BUFFER` surfaces of one row;
+- screen target 0 at the screen's size over a surface of that size, and `SVGA_REG_ENABLE_HIDE` while it shows.
 
 ## SVGA3D
 
@@ -127,6 +128,14 @@ Done, host-tested, not verified on VMware:
   that reads or writes the pages (their fence is kept per BO); a partial write reads the device's copy back first.
   `mem_read_all` writes every newer copy back and waits (for `hw_wait_idle`); at the end of a submission shared pages
   are written back if the device changed them and count as changed by their clients (docs/gpu-shared-memory.md).
+- **Display** (`display.cc`): gpu-srv hands only VRAM offsets to `hw_set_scanout`, so BOs in system memory reach the
+  display as colour BOs in the layout of the device (`color_layout`: tiling 1, linear rows of the surface layout,
+  `shows` for 32-bit formats within `SVGA_REG_SCREENTARGET_MAX_WIDTH/HEIGHT`). `color_show` defines screen target 0
+  at the size of the screen (`SVGA_STFLAG_PRIMARY`), hides the frame buffer with `SVGA_REG_ENABLE_HIDE`
+  (vmwgfx_drv.c:427), binds the BO's surface (flag `SCREENTARGET`) and updates the whole target; the screen shows the
+  device's copy, so what the device drew needs no readback. `hw_set_scanout(0)` and mode sets destroy the target and
+  show BAR 1 again; `hw_flush` updates the frame buffer only then. `color_cpu_begin/end` and `color_read` give the
+  CPU the pages after a readback where needed. Attached with the pipe hooks.
 - **DX context:** defined, bound to an 8 KiB MOB, a render target view table that grows by doubling (read back,
   copied, set again with its valid size, as vmwgfx_cotable.c:270-300), views of 2D surfaces, `DX_CLEAR_RENDERTARGET_VIEW`.
 - **Teardown:** BOs with their surfaces, views, the context, its tables, the object tables; queue 0 when command
@@ -140,10 +149,7 @@ context at a refused command until it is preempted and started again.
 
 Next:
 
-1. Screen targets (`DEFINE_GB_SCREENTARGET`, `BIND_GB_SCREENTARGET`, `UPDATE_GB_SCREENTARGET`) for the display. gpu-srv
-   hands only VRAM offsets to `hw_set_scanout`; BOs in system memory reach the display through `color_layout` /
-   `color_show`.
-2. The remaining view, state object and shader tables; `DX_DEFINE_SHADER` with SM4 tokens (`svga3d_shaderdefs.h`)
+1. The remaining view, state object and shader tables; `DX_DEFINE_SHADER` with SM4 tokens (`svga3d_shaderdefs.h`)
    generated from the shared IR in `gpu/core/shader`; input layouts, vertex and index buffers; `pipe_draw`, then
    `pipe_clear` and `pipe_blit`; fixed function through libGL's generated shaders.
-3. The model grows with each command; then the shared `fixed_driver.h` rig and the programmable pipe tests.
+2. The model grows with each command; then the shared `fixed_driver.h` rig and the programmable pipe tests.

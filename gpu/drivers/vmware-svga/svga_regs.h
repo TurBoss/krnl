@@ -29,7 +29,7 @@ enum Reg : uint32_t {
     kRegScreentargetMaxWidth = 55, kRegScreentargetMaxHeight = 56, kRegMobMaxSize = 57, kRegCap2 = 59,
     kRegPaletteBase = 1024,
 };
-constexpr uint32_t kEnable = 1u;                               // S:42
+constexpr uint32_t kEnable = 1u, kEnableHide = 2u;              // S:41-43
 constexpr uint32_t kCursorHide = 0, kCursorShow = 1;           // S:57-58
 constexpr uint32_t kSyncGeneric = 1, kSyncFifoFull = 2;        // R:46-47
 

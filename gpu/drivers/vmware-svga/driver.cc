@@ -121,6 +121,7 @@ bool set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) {
     if (!m || !(self->depths & depth_bit(depth)) || !w || !h || w > d.max_w || h > d.max_h) return false;
     const uint32_t pitch = (w * m->bpp / 8u + 3u) & ~3u;
     if (uint64_t{pitch} * h > d.vram_size) return false;
+    display_legacy(d);
     if (!d.lost) (void)sync_idle(d);
     if (d.caps & kCapPitchlock) d.wr(kRegPitchlock, pitch); // vmwgfx_kms.c:1212
     else if (d.fifo_caps & kFifoCapPitchlock) d.fifo_wr(kFifoPitchlock, pitch);
@@ -140,7 +141,7 @@ bool set_mode(FbDev* self, uint32_t w, uint32_t h, uint32_t depth) {
 
 void hw_flush(FbDev* self) {
     SvgaDev& d = dev(self);
-    if (!d.lost) (void)update(d, 0, 0, self->width, self->height);
+    if (!d.lost && !d.gb.st_on) (void)update(d, 0, 0, self->width, self->height);
     if (d.gb.cb) (void)cb_flush(d);
 }
 

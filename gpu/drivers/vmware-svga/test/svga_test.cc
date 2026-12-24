@@ -15,6 +15,7 @@
 #include "drivers/vmware-svga/gb.cc"
 #include "drivers/vmware-svga/cmdbuf.cc"
 #include "drivers/vmware-svga/mem.cc"
+#include "drivers/vmware-svga/display.cc"
 #include "drivers/vmware-svga/test/emu.h"
 #include "drivers/vmware-svga/test/emu3d.h"
 
@@ -457,6 +458,46 @@ void test_3d(uint32_t seed) {
             S::bo_give(d, sh);
         }
         S::host_mem_free(pages);
+    }
+
+    // Display: colour BOs in the layout of the device, shown through screen target 0, then the frame buffer again
+    {
+        S::display_hooks(*b);
+        fb::ColorSurf cs;
+        cs.fmt = abi::PipeFmt::kB8G8R8A8Unorm, cs.width = b->width, cs.height = b->height;
+        check(b->color_layout(b, cs) && cs.tiling && cs.shows && cs.pitch == cs.width * 4 && cs.bytes >= cs.pitch * cs.height,
+              "colour layout");
+        uint8_t* cpu = nullptr;
+        check(b->hw_sys_take(b, cs.bytes, cs.vram_off, cpu), "colour BO");
+        fb::CpuRows rows;
+        const gpu::pipe::Rect all{0, 0, cs.width, cs.height};
+        check(b->color_cpu_begin(b, cs, all, false, rows) && rows.at == cpu && rows.pitch == cs.pitch, "CPU view");
+        for (uint32_t k = 0; k < cs.pitch * cs.height; ++k) rows.at[k] = static_cast<uint8_t>(k * 13 + 1);
+        b->color_cpu_end(b, cs, all, true);
+        const std::vector<uint8_t> pattern(cpu, cpu + size_t{cs.pitch} * cs.height);
+        check(b->color_show(b, cs, true) && S::cb_idle(d) && g_dev.hide && g_gb.screen == pattern, "the screen shows the BO");
+        S::Res* r = S::res_get(d, *S::bo_at(d, cs.vram_off), S::color_desc(d, cs.fmt, cs.width, cs.height));
+        const uint32_t v = r ? S::rt_view_create(d, *r) : S::kInvalidId;
+        const float c[4] = {1, 0.5f, 0, 1};
+        check(r && S::res_use(d, *r) && S::rt_view_clear(d, v, c), "draw into the shown BO");
+        if (r) S::res_wrote(*r);
+        const uint32_t rb = g_gb.readbacks;
+        check(b->color_show(b, cs, true) && S::cb_idle(d) && g_gb.readbacks == rb && g_gb.screen[0] == 0 && g_gb.screen[1] == 0x80 &&
+                  g_gb.screen[2] == 0xff, "the screen shows what the device drew, without a readback");
+        uint8_t px[16];
+        check(b->color_read(b, cs, gpu::pipe::Rect{5, 7, 4, 1}, px, 16) && px[0] == 0 && px[1] == 0x80 && px[2] == 0xff &&
+                  g_gb.readbacks == rb + 1, "colour read");
+        fb::ColorSurf small = cs;
+        small.width = 100, small.height = 100;
+        check(b->color_layout(b, small) && !b->color_show(b, small, true), "a BO not of the screen's size is not shown");
+        S::rt_view_destroy(d, v);
+        const size_t updates = g_dev.updates.size();
+        check(!b->hw_set_scanout(b, 4096, true) && b->hw_set_scanout(b, 0, true) && !g_dev.hide && g_gb.targets.empty(),
+              "back to the frame buffer");
+        b->hw_flush(b);
+        S::cb_idle(d);
+        check(g_dev.updates.size() > updates, "the frame buffer is updated again");
+        b->hw_sys_give(b, cs.vram_off);
     }
 
     // More views than one page of the table holds: it grows twice and keeps the older ones

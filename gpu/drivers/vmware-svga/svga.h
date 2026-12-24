@@ -98,6 +98,8 @@ struct Gb {
     IdPool mobs, surfaces, dx_contexts, rt_views;
     gpu::Vec<SysBo*> bos; // by offset
     uint64_t sys_base = 0, sys_end = 0;
+    bool st_on = false;     // screen target 0 shows a surface, the frame buffer in BAR 1 is hidden
+    uint32_t st_sid = kInvalidId, st_w = 0, st_h = 0, st_max_w = 0, st_max_h = 0, st_shows = 0;
     uint32_t cid = kInvalidId;
     Mob ctx_mob, cotable[kCoCount];
 };
@@ -191,6 +193,11 @@ void bo_cpu_wrote(SysBo& bo);
 bool mem_read_all(SvgaDev& d);  // every copy newer than its pages written back, then idle
 void mem_submit_end(SvgaDev& d); // the end of a submission: shared pages may have changed
 uint32_t fmt_block(uint32_t fmt, uint32_t& bw, uint32_t& bh); // bytes of a block of the SVGA3D format
+
+// Display of surfaces through screen target 0 (display.cc)
+ResDesc color_desc(const SvgaDev& d, abi::PipeFmt fmt, uint32_t w, uint32_t h);
+void display_hooks(FbDev& b);
+void display_legacy(SvgaDev& d); // back to the frame buffer in BAR 1
 uint32_t rt_view_create(SvgaDev& d, const Res& s);
 void rt_view_destroy(SvgaDev& d, uint32_t view);
 bool rt_view_clear(SvgaDev& d, uint32_t view, const float rgba[4]);

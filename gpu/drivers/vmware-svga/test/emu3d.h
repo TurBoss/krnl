@@ -23,7 +23,7 @@ namespace svgaemu {
 
 struct Gb3dConfig {
     uint32_t cap2 = 0x20;               // S:434 OTABLE_PTDEPTH_2
-    uint32_t max_surfaces = 4096, max_contexts = 64, max_tex = 8192;
+    uint32_t max_surfaces = 4096, max_contexts = 64, max_tex = 8192, st_max_w = 4096, st_max_h = 4096;
     uint32_t queue_depth = 32;          // buffers context 0 holds; one more comes back QUEUE_FULL at once (S:257)
     bool lazy = true;                   // buffers are read when the guest yields, not when it submits
 };
@@ -63,6 +63,11 @@ struct Gb3d {
     struct View { uint32_t sid, fmt; };
     struct Context { uint32_t mob = kInvalid, cot_mob[12], cot_bytes[12] = {}; std::map<uint32_t, View> rt; };
     std::map<uint32_t, Context> contexts;
+    // Screen targets (C:1416-1446): what target 0 shows after its last update, as 32-bit pixels
+    struct Target { uint32_t w = 0, h = 0, sid = kInvalid; };
+    std::map<uint32_t, Target> targets;
+    std::vector<uint8_t> screen;
+    uint32_t st_updates = 0;
     uint32_t buffers = 0, commands = 0, clears = 0, updates = 0, readbacks = 0, cotables = 0, queue_full = 0,
              cmd_errors = 0, preempted = 0, legacy_cmds = 0, max_queued = 0, depth_seen[3] = {};
     uint32_t fail_id = 0; // a command id the device refuses, for the recovery test
@@ -90,6 +95,7 @@ struct Gb3d {
     bool reg_read(uint32_t r, uint32_t& v) {
         if (r == 52) return v = devcap_index < devcaps.size() ? devcaps[devcap_index] : 0, true;
         if (r == 59) return v = cfg.cap2, true;
+        if (r == 55 || r == 56) return v = r == 55 ? cfg.st_max_w : cfg.st_max_h, true; // S:166-167
         return false;
     }
     bool reg_write(uint32_t r, uint32_t v) {
@@ -394,6 +400,39 @@ struct Gb3d {
             ++readbacks;
             const size_t at = s.offset(b[1], b[2]);
             return mob_rw(s.mob, static_cast<uint32_t>(at), &s.img[at], s.image(b[2]), true);
+        }
+        case 1124: // DEFINE_GB_SCREENTARGET {stid, width, height, xRoot, yRoot, flags, dpi}
+            if (!want(n, 7, id) || ot[4].depth == kInvalid || uint64_t{b[0]} * 64 + 64 > ot[4].bytes || targets.count(b[0]) ||
+                !b[1] || !b[2] || b[1] > cfg.st_max_w || b[2] > cfg.st_max_h)
+                return fail("screen target to define", b[0]), false;
+            targets[b[0]] = Target{b[1], b[2], kInvalid};
+            if (b[0] == 0) screen.assign(size_t{b[1]} * b[2] * 4, 0);
+            return true;
+        case 1125: // DESTROY_GB_SCREENTARGET
+            if (!want(n, 1, id) || !targets.erase(b[0])) return fail("screen target to destroy", b[0]), false;
+            return true;
+        case 1126: { // BIND_GB_SCREENTARGET {stid, image {sid, face, mip}}: a screen target surface of its size
+            if (!want(n, 4, id) || !targets.count(b[0])) return fail("screen target to bind", b[0]), false;
+            Target& t = targets[b[0]];
+            if (b[1] != kInvalid) {
+                auto it = surfaces.find(b[1]);
+                if (it == surfaces.end() || !(it->second.flags & (1u << 16)) || it->second.w != t.w || it->second.h != t.h ||
+                    it->second.cpp != 4 || b[2] || b[3])
+                    return fail("surface of a screen target", b[1]), false;
+            }
+            t.sid = b[1];
+            return true;
+        }
+        case 1127: { // UPDATE_GB_SCREENTARGET {stid, rect}
+            if (!want(n, 5, id) || !targets.count(b[0])) return fail("screen target to update", b[0]), false;
+            Target& t = targets[b[0]];
+            if (t.sid == kInvalid || !surfaces.count(t.sid) || b[1] > t.w || b[2] > t.h || b[3] > t.w - b[1] || b[4] > t.h - b[2])
+                return fail("screen target update", b[0]), false;
+            const Surface& s = surfaces[t.sid];
+            for (uint32_t y = b[2]; b[0] == 0 && y < b[2] + b[4]; ++y)
+                memcpy(&screen[(size_t{y} * t.w + b[1]) * 4], &s.img[(size_t{y} * t.w + b[1]) * 4], size_t{b[3]} * 4);
+            ++st_updates;
+            return true;
         }
         case 1143: // DX_DEFINE_CONTEXT
             if (!want(n, 1, id) || ot[5].depth == kInvalid || uint64_t{b[0]} * 8 + 8 > ot[5].bytes || contexts.count(b[0]))
