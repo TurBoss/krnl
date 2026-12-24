@@ -1,5 +1,5 @@
-// PowerVR Rogue BXE-4-32 gpu-srv hardware pipe backend: TQ_3D clears and
-// host-addressed BOs with software fallback for unsupported state.
+// PowerVR Rogue BXE-4-32 gpu-srv hardware pipe backend: draws, TQ_3D clears and host-addressed BOs; state the
+// hardware path does not take is refused with a reason (pipe_native_only), never drawn in software.
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -980,10 +980,10 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
     if (st.fs_ir->samplers.size() > pvr::rogue::usc::kMaxTextureUnits)
         return decline("multiple fragment samplers");
     for (const auto& smp : st.fs_ir->samplers) {
-        // 3D and cube maps wait for hardware checks of their layouts (docs/pvr-rogue.md)
         if ((smp.target != gpu::shader::TexTarget::k1D && smp.target != gpu::shader::TexTarget::k2D &&
              smp.target != gpu::shader::TexTarget::kRect && smp.target != gpu::shader::TexTarget::k1DArray &&
-             smp.target != gpu::shader::TexTarget::k2DArray) ||
+             smp.target != gpu::shader::TexTarget::k2DArray && smp.target != gpu::shader::TexTarget::k3D &&
+             smp.target != gpu::shader::TexTarget::kCube) ||
             smp.ret != gpu::shader::TexRet::kFloat)
             return decline("fragment sampler target or return type");
         if (smp.unit >= pvr::rogue::usc::kMaxTextureUnits || smp.unit >= P::kMaxUnits)
@@ -996,7 +996,7 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
     batch.input = 0u;
     batch.ninputs = nin;
     batch.limit = pvr::rogue::raster::kMaxVertices;
-    if (!gpu::sw::prepare_triangles(st, d, batch)) return decline("vertex or primitive setup");
+    if (!gpu::sw::prepare_triangles(st, d, batch, true)) return decline("vertex or primitive setup");
     if (batch.vertices.empty()) return Result::kSubmitted;
     if (batch.clip.w == 0u || batch.clip.h == 0u ||
         batch.clip.x > s.width || batch.clip.w > s.width - batch.clip.x ||
@@ -1044,7 +1044,7 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
     tgt.clip_w = static_cast<uint32_t>(bx1 - bx0);
     tgt.clip_h = static_cast<uint32_t>(by1 - by0);
     const uint32_t nverts = static_cast<uint32_t>(batch.vertices.size());
-    if ((nverts % 3u) != 0u || nverts > pvr::rogue::raster::kMaxVertices) return decline("vertex batch size");
+    if ((nverts % 3u) != 0u) return decline("vertex batch size");
     const float* extra = nin > 1u ? batch.extra.data() : nullptr;
     if (nin > 1u && (!extra || batch.extra.size() != size_t(nverts) * (nin - 1u) * 4u))
         return decline("varying or vertex range");
@@ -1064,9 +1064,16 @@ Result hook_raster(fb::FbDev* self, const P::State& st, const P::Draw& d) {
     if (frag->input_count != nin) return decline("fragment shader inputs");
     for (uint32_t i = 0; i < pvr::rogue::usc::kMaxTextureUnits; ++i)
         tgt.tex[i] = tstates[i];
-    if (!pvr::rogue::raster::submit(tgt, *frag, batch.vertices.data(), nverts, extra)) {
-        self->pipe_reason = "raster submit failed";
-        return Result::kFailed;
+    // Batches above the geometry buffer run as consecutive passes of whole triangles
+    constexpr uint32_t kChunk = pvr::rogue::raster::kMaxVertices - pvr::rogue::raster::kMaxVertices % 3u;
+    const size_t stride = nin > 1u ? size_t(nin - 1u) * 4u : 0u;
+    for (uint32_t first = 0; first < nverts; first += kChunk) {
+        const uint32_t n = nverts - first < kChunk ? nverts - first : kChunk;
+        if (!pvr::rogue::raster::submit(tgt, *frag, batch.vertices.data() + first, n,
+                                        extra ? extra + size_t(first) * stride : nullptr)) {
+            self->pipe_reason = "raster submit failed";
+            return Result::kFailed;
+        }
     }
     return Result::kSubmitted;
 }
@@ -1388,16 +1395,15 @@ void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
     const bool has_8k = dev && dev->dev_info && dev->dev_info->has_screen_size8k;
     c.level          = static_cast<uint32_t>(abi::PipeLevel::kSm3);
     c.hw_level       = c.level;
-    c.features       = abi::kPipeFeatHw | abi::kPipeFeatFallback |
+    // no stream output, multisampling or compute until the hardware paths exist (docs/pvr-rogue.md)
+    c.features       = abi::kPipeFeatHw |
                        abi::kPipeFeatFlowControl | abi::kPipeFeatInteger |
                        abi::kPipeFeatNpot | abi::kPipeFeatTex3d |
                        abi::kPipeFeatTexCube | abi::kPipeFeatTexArray |
                        abi::kPipeFeatTexFloat | abi::kPipeFeatTexCompressed |
                        abi::kPipeFeatTexRgtc | abi::kPipeFeatDepthFloat |
-                       abi::kPipeFeatSrgb | abi::kPipeFeatShadow |
-                       abi::kPipeFeatStreamOut;
+                       abi::kPipeFeatSrgb | abi::kPipeFeatShadow;
     c.features2      = abi::kPipeFeat2TexBptc | abi::kPipeFeat2TexEtc2;
-    c.max_xfb_components = 64u;
     c.max_tex_size   = has_8k ? 8192u : 4096u;
     c.max_tex3d_size = 2048u;
     c.max_cube_size  = has_8k ? 8192u : 4096u;
@@ -1413,17 +1419,7 @@ void hook_caps(fb::FbDev*, abi::PipeCaps& c) {
     c.max_point_size = 0x42800000u; // 64.0f
     c.max_line_width = 0x41800000u; // 16.0f
     c.samples_bits   = 32u;
-    c.sample_counts  = (1u << 1u) | (1u << 2u) | (1u << 4u);
-    if (pvr::rogue::cdm::ready()) {
-        c.features            |= abi::kPipeFeatCompute;
-        c.max_cs_threads       = pvr::rogue::cdm::kMaxWorkgroupInvocations;
-        c.max_cs_size_x        = 512u;
-        c.max_cs_size_y        = 512u;
-        c.max_cs_size_z        = 64u;
-        c.max_cs_shared        = 16384u;
-        c.max_cs_storage_bufs  = 8u;
-        c.max_cs_images        = 4u;
-    }
+    c.sample_counts  = 1u;
 }
 
 uint32_t hook_fmt_caps(fb::FbDev*, abi::PipeFmt fmt) {
@@ -1632,6 +1628,7 @@ void pipe_attach(fb::FbDev& display) {
     display.pipe_tex_sys       = true;
     display.pipe_tex_views     = true;
     display.hw_info            = "pvr-rogue-raster";
+    display.pipe_native_only   = true;
 }
 
 } // namespace pvr::rogue

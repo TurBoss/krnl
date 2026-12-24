@@ -823,7 +823,8 @@ int32_t resolve_shaders(fb::FbDev* dev, PipeClient& pc, bool force_sw) {
     // Driver programs when every bound shader has one, otherwise the software programs.
     pc.sw_draw = force_sw || sw_query || !hw_mode(dev) || !vs->hw || (fs && !fs->hw) || (gs && !gs->hw) ||
                  (tes && (!tes->hw || !tcs->hw));
-    if (dev->pipe_native_only && pc.sw_draw) return abi::kErrNotImpl;
+    // raster hooks take the software vertex programs by design
+    if (dev->pipe_native_only && hw_mode(dev) && pc.sw_draw) return abi::kErrNotImpl;
     if (!force_sw)
         pc.sw_why = sw_query ? "samples query without driver queries" : !vs->hw ? "vertex shader in software"
                     : gs && !gs->hw ? "geometry shader in software" : tes && (!tes->hw || !tcs->hw) ? "tessellation in software"
@@ -2350,7 +2351,14 @@ int32_t run_draw(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Draw& 
             pc.st.count_samples = false;
         }
         if (result == fb::FbDev::RasterResult::kFailed) return hw_failed(dev, kOpDraw), abi::kErrInval;
+        if (dev->pipe_native_only) return hw_failed(dev, kOpDraw), abi::kErrNotImpl;
         if (result == fb::FbDev::RasterResult::kDeclined && dev->pipe_reason) sw_used_driver(dev, kOpDraw);
+    }
+    // what the raster hook does not take is refused when there are no software stand-ins
+    if (!hw_mode(dev) && dev->pipe_raster && dev->pipe_native_only) {
+        note(dev, true, kOpDraw, count ? "primitive or statistics queries" : "samples query without driver queries",
+             fb::FbDev::kPipeNoReasonVal);
+        return abi::kErrNotImpl;
     }
     gpu_wait_idle(dev); // surfaces may be written by the GPU
     if (dev->hw_lost) return abi::kErrReset;
@@ -2400,6 +2408,7 @@ int32_t run_clear(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Clear
         const auto result = dev->pipe_raster_clear(dev, st, c);
         if (result == fb::FbDev::RasterResult::kSubmitted) return 0;
         if (result == fb::FbDev::RasterResult::kFailed) return hw_failed(dev, kOpClear), abi::kErrInval;
+        if (dev->pipe_native_only) return hw_failed(dev, kOpClear), abi::kErrNotImpl;
         if (result == fb::FbDev::RasterResult::kDeclined && dev->pipe_reason) sw_used_driver(dev, kOpClear);
     }
     // Let a native full clear replace resident depth tiles without a writeback.
@@ -2515,8 +2524,10 @@ int32_t run_dispatch(fb::FbDev* dev, PipeClient& pc, FileId file, const pipe::Di
     }
     // vintage cards sample their layouts in place, modern drivers convert in the driver
     const bool layouts = hw_mode(dev) && !sw_linear_compute(dev, pc.st);
-    if (!g_sw_backend.dispatch || (hw_mode(dev) && (!sw_fallback(dev) || (layouts && !dev->sw_layouts)))) {
-        if (hw_mode(dev)) note(dev, true, kOpDispatch, layouts ? "software dispatch on driver layouts" : "compute shader in software", fb::FbDev::kPipeNoReasonVal);
+    if (!g_sw_backend.dispatch || dev->pipe_native_only || (hw_mode(dev) && (!sw_fallback(dev) || (layouts && !dev->sw_layouts)))) {
+        const char* why = layouts ? "software dispatch on driver layouts"
+                          : !hw_mode(dev) && dev->pipe_reason ? dev->pipe_reason : "compute shader in software";
+        if (hw_mode(dev) || dev->pipe_native_only) note(dev, true, kOpDispatch, why, fb::FbDev::kPipeNoReasonVal);
         return abi::kErrNotImpl;
     }
     if (hw_mode(dev)) sw_used(dev, kOpDispatch, dev->pipe_dispatch ? "compute shader in software" : "no driver compute");

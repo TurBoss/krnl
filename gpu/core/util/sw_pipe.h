@@ -53,8 +53,9 @@ struct RasterBatch {
     RasterInput inputs[kMaxRasterInputs]{};
     Vec<float> extra;
 };
-bool can_prepare_triangles(const pipe::State& st, const pipe::Draw& draw);
-bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch);
+// hw_bias: the caller's rasterizer applies polygon offset (fill) itself
+bool can_prepare_triangles(const pipe::State& st, const pipe::Draw& draw, bool hw_bias = false);
+bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch, bool hw_bias = false);
 
 // Shared geometry/tessellation frontend for hardware drivers: runs VS -> (TCS -> tess -> TES) -> (GS)
 // and outputs clip-space primitives grouped by (prim, layer, view) for hardware rasterization & FS.

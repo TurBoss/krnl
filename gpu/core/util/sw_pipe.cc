@@ -694,21 +694,22 @@ bool prepare_geometry(uint8_t* vram, uint64_t vram_size, const pipe::State& st, 
     return ok;
 }
 
-bool can_prepare_triangles(const pipe::State& st, const pipe::Draw& draw) {
+bool can_prepare_triangles(const pipe::State& st, const pipe::Draw& draw, bool hw_bias) {
     // A declined batch can be run by the interpreter. Exclude side effects,
     // queries and all paths that can generate lines or points before shading.
     if (!st.vs || !st.fs || st.gs || st.gs_ir || st.tcs || st.tcs_ir || st.tes || st.tes_ir ||
         st.so.nbuf || st.views != 1 ||
         draw.prim < PipePrim::kTriangles || draw.prim > PipePrim::kPolygon ||
         st.rs.poly_front != PipePolyMode::kFill || st.rs.poly_back != PipePolyMode::kFill ||
-        st.rs.flags & (abi::kPipeRsDiscard | abi::kPipeRsPolyStipple | abi::kPipeRsDepthClamp | abi::kPipeRsOffsetFill) ||
+        st.rs.flags & (abi::kPipeRsDiscard | abi::kPipeRsPolyStipple | abi::kPipeRsDepthClamp |
+                       (hw_bias ? 0u : abi::kPipeRsOffsetFill)) ||
         pipe::target_samples(st) != 1 || !(st.ms.mask & 1) || st.ms.alpha_to_coverage || st.ms.alpha_to_one ||
         ip::info(sw_shader_program(st.vs)).stores || ip::info(sw_shader_program(st.fs)).stores) return false;
     return true;
 }
 
-bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch) {
-    if (!can_prepare_triangles(st, draw)) return false;
+bool prepare_triangles(const pipe::State& st, const pipe::Draw& draw, RasterBatch& batch, bool hw_bias) {
+    if (!can_prepare_triangles(st, draw, hw_bias)) return false;
     Ctx* c = sw_ctx();
     if (!c) return false;
     c->batch = &batch;
