@@ -247,6 +247,8 @@ bool mga_prepare_uncached(MgaDev* m, const pipe::State& st, const tnl::Batch& b,
     const bool z24 = zs.fmt == PipeFmt::kZ24UnormS8Uint, stencil = st.ds.stencil && z24;
     const uint32_t stipple = b.fill && (st.rs.flags & abi::kPipeRsPolyStipple) ? stipple_index(dev, st, h) : 0u;
     if (!dwgctl(dev, st, stencil, stipple, d.dwgctl)) return false;
+    if (mga_is_storm(m) && (d.dwgctl >> 16 & 15u) != 0xcu) // ZI and I trapezoids take bop 1100 only (2164W manual 4.5.5.4)
+        note(dev, "logic op with depth or Gouraud on the Storm"), d.dwgctl = (d.dwgctl & ~0xf0000u) | 0xc0000u;
     if (stencil) stencil_regs(dev, st, d.stencil, d.stencilctl);
     if (has_color) d.planes = plane_mask(color.fmt, st.blend[0].color_mask);
     if (!mga_plane_mask(m) && d.planes != ~0u) {

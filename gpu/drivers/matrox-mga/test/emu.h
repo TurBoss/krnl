@@ -248,6 +248,9 @@ struct Card {
         if (!(R(0x1c5c) & 0xffff)) return;
         if (dwg == 0x0f0c3076) return put(0, 0, 0xdeadbeef); // MGA_DWGCTL_FLUSH, with any texture
         check_pitch();
+        // Storm: depth and Gouraud trapezoids take bop 1100 only (2164W manual 4.5.5.4)
+        if (chip == kStorm && (op == 4 || op == 6) && ((dwg & 0x70) == 0x30 || (dwg & 0x70) == 0x70) && (dwg >> 16 & 15) != 0xc)
+            return fail("bop %x of a ZI/I trapezoid on the Storm", dwg >> 16 & 15);
         if (op == 4 || op == 6 || op == 7) return trapezoid();
         const int x0 = static_cast<int16_t>(R(0x1c84)), x1 = static_cast<int16_t>(R(0x1c84) >> 16), y = ydst();
         const int lines = static_cast<int>(R(0x1c5c) & 0xffff), w = x1 - x0 + 1;
