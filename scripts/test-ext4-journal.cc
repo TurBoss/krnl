@@ -520,7 +520,7 @@ struct Client {
         State s = now();
         s.names[b] = s.names[a];
         ++s.inodes[s.names[a]].links;
-        ctl(s, "link " + a + " " + b);
+        step(s, abi::OpCode::kLink, 0, a + '\0' + b, b.size(), 0, static_cast<uint32_t>(a.size()));
     }
     void symlink(const std::string& p, const std::string& target) {
         State s = now();

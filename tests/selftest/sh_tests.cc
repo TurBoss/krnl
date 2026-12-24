@@ -1724,8 +1724,8 @@ uint32_t sh_program_caps(const char* path) { return cmd_eq(path, "/boot/dbg") ? 
                                                       "/bin/top -b -n 1", tp, sizeof(tp));
                     const int32_t frr = exec_file_elf(ring, shm_id, shm_buf, "/bin/free",
                                                       "/bin/free", fr, sizeof(fr));
-                    bool acpi_ok = false;
                     const int32_t afd = usr::p9_open(ring, "/dev/acpi", abi::kOpenRead);
+                    bool acpi_ok = afd == abi::kErrNoEnt; // a machine without ACPI
                     if (afd >= 0) {
                         const int32_t an = usr::p9_read(ring, afd, ac, sizeof(ac) - 1);
                         usr::close(ring, afd);
