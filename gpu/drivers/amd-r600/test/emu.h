@@ -1108,7 +1108,8 @@ private:
         cs.info = info;
         cs.fmt = sqi::fmt_info(format);
         if (!cs.fmt.bytes || cs.fmt.bc || cs.fmt.pf == 2 || format == 17 || format == 19) return fail(name + "_INFO FORMAT " + std::to_string(format) + " is not modelled"), false;
-        if (number == 2 || number == 3 || number == 6) return fail(name + "_INFO NUMBER_TYPE " + std::to_string(number) + " is not modelled"), false;
+        if (number == 2 || number == 3) return fail(name + "_INFO NUMBER_TYPE " + std::to_string(number) + " is not modelled"), false;
+        if (number == 6 && format != 26) return fail(name + "_INFO NUMBER_SRGB: only COLOR_8_8_8_8 allows sRGB (R6xx registers)"), false;
         if ((format == 13 || format == 29 || format == 34) && number != 4 && number != 5 && number != 7)
             return fail(name + "_INFO FORMAT " + std::to_string(format) + " is float, UINT or SINT only (R6xx registers)"), false;
         if (info >> 18 & 3) return fail(name + "_INFO TILE_MODE (CMASK/FMASK) is not modelled"), false;
@@ -1165,9 +1166,14 @@ private:
         }
     }
 
-    static double to_float(uint64_t bits, uint32_t w, uint32_t number) {
+    // NUMBER_SRGB: colour components gamma corrected, alpha linear (UNVERIFIED: blending in linear space as DX10)
+    static double to_float(uint64_t bits, uint32_t w, uint32_t number, bool alpha = false) {
         switch (number) {
         case 0: return static_cast<double>(bits) / static_cast<double>((uint64_t{1} << w) - 1);
+        case 6: {
+            const double u = static_cast<double>(bits) / static_cast<double>((uint64_t{1} << w) - 1);
+            return alpha ? u : sqi::srgb_to_linear(static_cast<float>(u));
+        }
         case 1: {
             const int64_t v = static_cast<int64_t>(bits << (64 - w)) >> (64 - w);
             return std::max(-1.0, static_cast<double>(v) / static_cast<double>((uint64_t{1} << (w - 1)) - 1));
@@ -1193,9 +1199,15 @@ private:
     }
 
     // One component of a shader result in the number format of the target (R6xx registers NUMBER_TYPE, ROUND_MODE)
-    uint64_t from_shader(uint32_t raw, double v, uint32_t w, uint32_t number, bool truncate, uint32_t n) {
+    uint64_t from_shader(uint32_t raw, double v, uint32_t w, uint32_t number, bool truncate, uint32_t n, bool alpha = false) {
         auto name = [n] { return "CB_COLOR" + std::to_string(n); };
         switch (number) {
+        case 6: { // "always rounds color channels"; UNVERIFIED: the sRGB curve exactly, no table
+            v = std::isnan(v) ? 0 : std::clamp(v, 0.0, 1.0);
+            if (!alpha) v = v <= 0.0031308 ? v * 12.92 : 1.055 * std::pow(v, 1.0 / 2.4) - 0.055;
+            v *= static_cast<double>((uint64_t{1} << w) - 1);
+            return static_cast<uint64_t>(alpha && truncate ? std::floor(v) : std::floor(v + 0.5));
+        }
         case 0: {
             v = std::isnan(v) ? 0 : std::clamp(v, 0.0, 1.0) * static_cast<double>((uint64_t{1} << w) - 1);
             return static_cast<uint64_t>(truncate ? std::floor(v) : std::floor(v + 0.5));
@@ -1287,7 +1299,7 @@ private:
         for (uint32_t k = 0; k < f.nch; ++k) off[k] = bit, bit += f.w[k];
         if (cc >> (8 + n) & 1 && !bypass) {
             double dst[4] = {0, 0, 0, 1}, k[4];
-            for (uint32_t i = 0; i < f.nch; ++i) dst[swap_src(f.nch, swap, i)] = to_float(get_bits(old, off[i], f.w[i]), f.w[i], number);
+            for (uint32_t i = 0; i < f.nch; ++i) dst[swap_src(f.nch, swap, i)] = to_float(get_bits(old, off[i], f.w[i]), f.w[i], number, swap_src(f.nch, swap, i) == 3);
             for (int c = 0; c < 4; ++c) k[c] = sqi::uf(R(kCbBlendRed + 4 * c));
             const uint32_t bc = R(cc >> 7 & 1 ? kCbBlend0Control + 4 * n : kCbBlendControl);
             if (bc >> 13 & 1) fail("CB_BLEND_CONTROL OPACITY_WEIGHT is not modelled");
@@ -1312,7 +1324,7 @@ private:
         std::memcpy(px, old, s.bpe);
         for (uint32_t i = 0; i < f.nch; ++i) {
             const uint32_t c = swap_src(f.nch, swap, i);
-            put_bits(px, off[i], f.w[i], from_shader(raw[c], src[c], f.w[i], flt ? 7 : number, truncate, n));
+            put_bits(px, off[i], f.w[i], from_shader(raw[c], src[c], f.w[i], flt ? 7 : number, truncate, n, c == 3));
         }
         const uint32_t rop = cc >> 16 & 0xff;
         uint64_t key_src = 0, key_dst = 0;

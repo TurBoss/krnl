@@ -131,7 +131,8 @@ void prog_caps(FbDev* self, abi::PipeCaps& c) {
                  abi::kPipeFeatInteger | abi::kPipeFeatNpot | abi::kPipeFeatTex3d | abi::kPipeFeatTexCube |
                  abi::kPipeFeatTexArray | abi::kPipeFeatTexCompressed | abi::kPipeFeatInstancing |
                  abi::kPipeFeatIndepEnable | abi::kPipeFeatTexOffset | abi::kPipeFeatCubeFaces |
-                 abi::kPipeFeatFmtWide | abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexRgtc;
+                 abi::kPipeFeatFmtWide | abi::kPipeFeatTexFloat | abi::kPipeFeatRtFloat | abi::kPipeFeatTexRgtc |
+                 abi::kPipeFeatSrgb;
     // CB_BLEND0-7_CONTROL with PER_MRT_BLEND; UNVERIFIED that the R600 itself lacks them (Mesa r600_state.c:331)
     if (d->family != Family::kR600) c.features |= abi::kPipeFeatIndepBlend;
     c.max_tex_size = kMaxDim, c.max_cube_size = kMaxDim, c.max_layers = kMaxDim;

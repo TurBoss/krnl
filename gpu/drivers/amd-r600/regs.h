@@ -134,7 +134,7 @@ constexpr uint32_t db_array_mode(uint32_t m) { return m << 15; }
 // Array modes (CB_COLOR*_INFO, DB_DEPTH_INFO, SQ_TEX_RESOURCE_WORD0 TILE_MODE)
 enum ArrayMode : uint32_t { kLinearGeneral = 0, kLinearAligned = 1, k1dTiledThin1 = 2, k2dTiledThin1 = 4 };
 // NUMBER_TYPE / NUM_FORMAT
-enum NumberType : uint32_t { kNumUnorm = 0, kNumSnorm = 1, kNumUint = 4, kNumSint = 5, kNumFloat = 7 };
+enum NumberType : uint32_t { kNumUnorm = 0, kNumSnorm = 1, kNumUint = 4, kNumSint = 5, kNumSrgb = 6, kNumFloat = 7 };
 // DB formats
 enum DepthFormat : uint32_t { kDepthInvalid = 0, kDepth16 = 1, kDepthX8_24 = 2, kDepth8_24 = 3, kDepth32Float = 6 };
 

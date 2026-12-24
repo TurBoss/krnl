@@ -2194,6 +2194,9 @@ private:
                 std::vector<uint8_t> tmp(p, p + f.bytes);
                 byte_swap(tmp.data(), f.bytes, t.endian);
                 bc_texel(f.bc, tmp.data(), x % 4, y % 4, c, t.conv.comp[0] == 1);
+                // UNVERIFIED: FORCE_DEGAMMA after the decompression (as D3D10 orders it)
+                for (int i = 0; i < 3 && t.conv.degamma && f.bc <= 3; ++i)
+                    c[i] = srgb_to_linear(c[i]);
             }
             for (int i = 0; i < 4; ++i)
                 v[i] = fu(c[i]);

@@ -280,12 +280,13 @@ void emit_texture(Commands& c, uint32_t slot, const Image& img) {
     const uint64_t at = mc(&c.d, img.off), mip = mc(&c.d, img.last_level ? img.mip_off : img.off);
     const uint32_t comp = img.number == kNumSnorm || img.number == kNumSint ? 1u : 0u;
     const uint32_t num = img.number == kNumUint || img.number == kNumSint ? 1u : 0u;
+    const uint32_t degamma = img.number == kNumSrgb ? 1u << 11 : 0u; // SQ_TEX_RESOURCE_WORD4 FORCE_DEGAMMA
     const uint32_t res[7] = {
         img.dim | img.mode << 3 | uint32_t{img.tile_type} << 7 | (img.pitch / 8 - 1) << 8 | (img.width - 1) << 19,
         (img.height - 1) | (img.depth - 1) << 13 | img.format << 26,
         static_cast<uint32_t>(at >> 8),
         static_cast<uint32_t>(mip >> 8),
-        comp * 0x55u | num << 8 | uint32_t{img.sel[0]} << 16 | uint32_t{img.sel[1]} << 19 | uint32_t{img.sel[2]} << 22 |
+        comp * 0x55u | num << 8 | degamma | uint32_t{img.sel[0]} << 16 | uint32_t{img.sel[1]} << 19 | uint32_t{img.sel[2]} << 22 |
             uint32_t{img.sel[3]} << 25 | uint32_t{img.base_level} << 28,
         img.last_level | (img.dim == 3 || img.dim >= 4 ? (img.depth - 1) << 17 : 0u),
         2u << 30,

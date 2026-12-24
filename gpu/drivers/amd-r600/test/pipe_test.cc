@@ -878,6 +878,8 @@ void case_textures() {
         {PipeFmt::kBc5Unorm, kFsTex, PipeFmt::kR32G32B32A32Float}, {PipeFmt::kBc5Snorm, kFsTex, PipeFmt::kR32G32B32A32Float},
         {PipeFmt::kR8Snorm, kFsTex, PipeFmt::kR32G32B32A32Float}, {PipeFmt::kR16Unorm, kFsTex, PipeFmt::kR32G32B32A32Float},
         {PipeFmt::kR10G10B10A2Unorm, kFsTex, PipeFmt::kR32G32B32A32Float},
+        {PipeFmt::kR8G8B8A8Srgb, kFsTex, PipeFmt::kR32G32B32A32Float}, {PipeFmt::kB8G8R8A8Srgb, kFsTex, PipeFmt::kR32G32B32A32Float},
+        {PipeFmt::kBc1Srgb, kFsTex, PipeFmt::kR32G32B32A32Float}, {PipeFmt::kBc3Srgb, kFsTex, PipeFmt::kR32G32B32A32Float},
         {PipeFmt::kR10G10B10A2Uint,
          "#version 130\nin vec2 t; out vec4 c; uniform usampler2D s;\nvoid main() { c = vec4(texelFetch(s, ivec2(t * 8.0) & 7, 0)) / 1023.0; }\n",
          PipeFmt::kR32G32B32A32Float},
@@ -1253,7 +1255,7 @@ void case_raster() {
     g_where = base;
 }
 
-// Linear filtering of a float32 texture, blending into the 1 and 2 component, packed float and float32 targets
+// Linear filtering of a float32 texture, blending into the 1 and 2 component, packed float, float32 and sRGB targets
 void case_formats() {
     const std::string base = g_where;
     {
@@ -1277,8 +1279,29 @@ void case_formats() {
         sc.draw(PipePrim::kTriangles, 6);
         compare(sc, "float32 linear filter", 8, 400.0); // the model's 8-bit weights against the software's exact ones
     }
+    {
+        g_where = base + ", sRGB linear filter";
+        Tex t = texture(PipeFmt::kR8G8B8A8Srgb, abi::PipeTexTarget::k2D, 8, 8, 1, 1, [](uint32_t, uint32_t, uint32_t x, uint32_t y, uint8_t* o) {
+            o[0] = static_cast<uint8_t>(x * 36), o[1] = static_cast<uint8_t>(y * 36), o[2] = static_cast<uint8_t>((x ^ y) * 36), o[3] = 200;
+        });
+        Prog pr;
+        if (!program(pr, "#version 130\nin vec2 pos; in vec2 uv; out vec2 t;\nvoid main() { t = uv; gl_Position = vec4(pos, 0.0, 1.0); }\n",
+                     "#version 130\nin vec2 t; out vec4 c; uniform sampler2D s;\nvoid main() { c = texture(s, t * 0.9 + 0.03); }\n"))
+            return;
+        Scene sc(32, 32);
+        sc.prog = &pr;
+        sc.color(0, PipeFmt::kR32G32B32A32Float);
+        quad(sc, 0.0f, 1.0f);
+        P::Sampler s;
+        s.min = s.mag = abi::PipeFilter::kLinear, s.mip = abi::PipeMipFilter::kNone;
+        sc.sampler("s", t, s);
+        sc.clear(abi::kPipeClearColor);
+        sc.draw(PipePrim::kTriangles, 6);
+        compare(sc, "sRGB linear filter", 8, 200.0);
+    }
     for (const PipeFmt f : {PipeFmt::kR8Unorm, PipeFmt::kR8G8Unorm, PipeFmt::kR8Snorm, PipeFmt::kR8G8Snorm, PipeFmt::kR11G11B10Float,
-                            PipeFmt::kR32G32B32A32Float, PipeFmt::kR16G16Float, PipeFmt::kR10G10B10A2Unorm}) {
+                            PipeFmt::kR32G32B32A32Float, PipeFmt::kR16G16Float, PipeFmt::kR10G10B10A2Unorm,
+                            PipeFmt::kR8G8B8A8Srgb, PipeFmt::kB8G8R8A8Srgb}) {
         g_where = base + ", target format " + std::to_string(static_cast<uint32_t>(f));
         Prog pr;
         if (!program(pr, kVsColor, "#version 130\nin vec4 v; out vec4 c;\nvoid main() { c = v * 2.5 - vec4(0.5, 0.25, 0.0, 0.0); }\n")) return;

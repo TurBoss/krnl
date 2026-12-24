@@ -76,6 +76,12 @@ bool prog_fmt_desc(PipeFmt f, FmtDesc& o) {
     case PipeFmt::kR32G32Sint: o = {kFmt32_32, kNumSint, kStd, {X, Y, O, I}, 8, 1, true}; return true;
     case PipeFmt::kR32Uint: o = {kFmt32, kNumUint, kStd, {X, O, O, I}, 4, 1, true}; return true;
     case PipeFmt::kR32Sint: o = {kFmt32, kNumSint, kStd, {X, O, O, I}, 4, 1, true}; return true;
+    // NUMBER_SRGB "only supported for 8-bit components", COLOR_8_8_8_8 "srgb allowed" (R6xx_3D_Registers CB_COLOR0_INFO)
+    case PipeFmt::kR8G8B8A8Srgb: o = {kFmt8_8_8_8, kNumSrgb, kStd, {X, Y, Z, W}, 4, 1, true}; return true;
+    case PipeFmt::kB8G8R8A8Srgb: o = {kFmt8_8_8_8, kNumSrgb, 1, {Z, Y, X, W}, 4, 1, true}; return true;
+    case PipeFmt::kBc1Srgb: o = {kFmtBc1, kNumSrgb, kNo, {X, Y, Z, W}, 8, 4, true}; return true;
+    case PipeFmt::kBc2Srgb: o = {kFmtBc2, kNumSrgb, kNo, {X, Y, Z, W}, 16, 4, true}; return true;
+    case PipeFmt::kBc3Srgb: o = {kFmtBc3, kNumSrgb, kNo, {X, Y, Z, W}, 16, 4, true}; return true;
     case PipeFmt::kR10G10B10A2Unorm: o = {kFmt2_10_10_10, kNumUnorm, kStd, {X, Y, Z, W}, 4, 1, true}; return true;
     case PipeFmt::kR10G10B10A2Uint: o = {kFmt2_10_10_10, kNumUint, kStd, {X, Y, Z, W}, 4, 1, true}; return true;
     case PipeFmt::kR11G11B10Float: o = {kFmt10_11_11Float, kNumFloat, kStd, {X, Y, Z, I}, 4, 1, true}; return true;
