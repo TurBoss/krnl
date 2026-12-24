@@ -9,6 +9,7 @@
 .global hal_vec_isi
 .global hal_vec_islb
 .global hal_vec_prog
+.global hal_vec_ext
 .global hal_vec_dec
 .global hal_vec_sc
 .global hal_vec_trace
@@ -51,6 +52,11 @@ hal_vec_islb:
 hal_vec_prog:
     mtsprg  3, %r3
     li      %r3, 0x700
+    b       hal_trap_common
+
+hal_vec_ext:
+    mtsprg  3, %r3
+    li      %r3, 0x500
     b       hal_trap_common
 
 hal_vec_dec:

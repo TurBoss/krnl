@@ -16,6 +16,7 @@ void hal_vec_dslb();
 void hal_vec_isi();
 void hal_vec_islb();
 void hal_vec_prog();
+void hal_vec_ext();
 void hal_vec_dec();
 void hal_vec_sc();
 void hal_vec_trace();
@@ -60,6 +61,7 @@ struct PlatformHooks {
     void (*halt)() = nullptr;
     uint64_t dec_clear_msr_mask = kMsrEe;
     size_t cache_line_size = 32u;
+    void (*on_external)() = nullptr; // external interrupts at 0x500 (install hal_vec_ext there)
 };
 
 struct State {
@@ -329,6 +331,13 @@ inline void trap_dispatch(TrapFrame64* frame) {
         if (!from_user) frame->srr1 &= ~g_state.hooks.dec_clear_msr_mask;
         if (g_state.hooks.on_dec_poll) g_state.hooks.on_dec_poll();
         if (g_state.callbacks && g_state.callbacks->on_timer_tick) g_state.callbacks->on_timer_tick();
+        if (from_user && g_state.current_task) *frame = *g_state.current_task;
+        return;
+    }
+
+    if (frame->vector == 0x500 && g_state.hooks.on_external) {
+        if (!from_user) frame->srr1 &= ~kMsrEe;
+        g_state.hooks.on_external();
         if (from_user && g_state.current_task) *frame = *g_state.current_task;
         return;
     }
