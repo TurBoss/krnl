@@ -562,7 +562,7 @@ bool Ctx::setup(uint8_t* vr, uint64_t vsize, const pipe::State& s, const pipe::D
         batch->clip = {uint32_t(r.x0), uint32_t(r.y0), uint32_t(r.x1 - r.x0), uint32_t(r.y1 - r.y0)};
     }
     const uint32_t nplanes = kPlaneUser + ncd, maxpoly = 3 + nplanes;
-    scratch_cap = 2 * nplanes + 7;
+    scratch_cap = 2 * nplanes + 9; // and the ends of a clipped polygon edge
     // A single batch has no carry-out. GS and tessellation use fixed
     // scratch slots beyond the regular vertex range.
     const uint32_t slots = !gsp && !tep && d.count <= kBatch ? kCarry + d.count : kTessBase;

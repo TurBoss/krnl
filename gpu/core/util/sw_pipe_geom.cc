@@ -861,12 +861,36 @@ void Ctx::polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov
     } else if (mode == PipePolyMode::kLine) {
         stip = 0;
         for (uint32_t i = 0; i < n; ++i)
-            if (fl[i] & 1) line(pv[i], pv[(i + 1) % n], front, offset, flat);
+            if (fl[i] & 1) edge(pv[i], pv[(i + 1) % n], front, offset, flat);
     } else {
-        // Vertices starting a boundary edge (GL 2.1 section 3.5.4)
-        for (uint32_t i = 0; i < n; ++i)
-            if ((fl[i] & 3) == 3) point(pv[i], front, offset, flat);
+        // Vertices starting a boundary edge (GL 2.1 section 3.5.4) inside the view volume, which clips the polygon
+        for (uint32_t i = 0; i < n; ++i) {
+            const float x = pv[i]->clip[0], y = pv[i]->clip[1], w = pv[i]->clip[3];
+            if ((fl[i] & 3) == 3 && x >= -w && x <= w && y >= -w && y <= w) point(pv[i], front, offset, flat);
+        }
     }
+}
+
+// A boundary edge in polygon mode line: GL clips the polygon to the view volume (GL 4.6 section 13.7), the guard band
+// of filled polygons would leave the part outside the viewport
+void Ctx::edge(Vtx* a, Vtx* b, bool front, float offset, const float* flat) {
+    float t0 = 0.0f, t1 = 1.0f;
+    for (uint32_t p = 0; p < 4; ++p) {
+        const float da = line_dist(a, p), db = line_dist(b, p);
+        if (da < 0.0f && db < 0.0f) return;
+        if (da < 0.0f) t0 = fm::max(t0, gr::clip_t(da, db));
+        else if (db < 0.0f) t1 = fm::min(t1, gr::clip_t(da, db));
+    }
+    if (!(t0 < t1)) return;
+    const uint32_t mark = scratch_used;
+    Vtx* na = t0 > 0.0f ? lerp_vtx(a, b, t0) : a;
+    Vtx* nb = na && t1 < 1.0f ? lerp_vtx(a, b, t1) : b;
+    if (na && nb) {
+        if (na != a) to_window(na);
+        if (nb != b) to_window(nb);
+        line(na, nb, front, offset, flat);
+    }
+    scratch_used = mark;
 }
 
 // Lines are parallelograms extended along the minor axis (GL aliased / Vulkan non-strict lines):

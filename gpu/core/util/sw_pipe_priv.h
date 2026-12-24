@@ -354,6 +354,7 @@ struct Ctx {
     void polygon(Vtx* const* pv, const uint8_t* fl, uint32_t n, const Vtx* prov);
     void emit_geom(PipePrim prim, Vtx* const* v, uint32_t n);
     void line(const Vtx* a, const Vtx* b, bool front, float offset, const float* flat);
+    void edge(Vtx* a, Vtx* b, bool front, float offset, const float* flat);
     void point(const Vtx* v, bool front, float offset, const float* flat = nullptr);
 
     void raster(Tri& t);

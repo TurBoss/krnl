@@ -1075,6 +1075,37 @@ static void test_points_lines() {
     }
 }
 
+// Polygon modes line and point of a triangle larger than the viewport: the view volume clips the polygon (GL 4.6
+// section 13.7), so neither its edges nor its vertices are drawn outside the viewport beyond half a line width
+static void test_poly_mode_clip() {
+    Scene sc(64, 64, PipeFmt::kR32G32B32A32Float);
+    sc.shaders(vs_pass(0), fs_const(1, 1, 1, 1));
+    sc.st.vp = {16, 16, 32, 32, 0, 1};
+    sc.verts({-0.46875f, -0.46875f, 0, 1, 1.5f, -0.46875f, 0, 1, -0.46875f, 1.5f, 0, 1}, 1); // vertex 0 at (24.5, 24.5)
+    auto outside = [&](int& n) {
+        int out = 0;
+        n = 0;
+        for (uint32_t y = 0; y < 64; ++y)
+            for (uint32_t x = 0; x < 64; ++x) {
+                float o[4];
+                sc.c(x, y, o);
+                n += o[0] > 0, out += o[0] > 0 && (x < 15 || x > 48 || y < 15 || y > 48);
+            }
+        return out;
+    };
+    int n;
+    sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kLine;
+    sc.draw(abi::PipePrim::kTriangles, 3);
+    int out = outside(n);
+    CHECKM(out == 0 && n > 40, "line mode: %d of %d pixels outside the viewport", out, n);
+    sc.clear(0, 0, 0, 0);
+    sc.st.rs.poly_front = sc.st.rs.poly_back = abi::PipePolyMode::kPoint;
+    sc.st.rs.point_size = 3;
+    sc.draw(abi::PipePrim::kTriangles, 3);
+    out = outside(n);
+    CHECKM(out == 0 && n == 9, "point mode: %d of %d pixels outside the viewport", out, n);
+}
+
 static void test_poly_mode_offset() {
     Scene sc(64, 64, PipeFmt::kR32G32B32A32Float, PipeFmt::kZ24UnormS8Uint);
     sc.shaders(vs_pass(0), fs_const(1, 1, 1, 1));
@@ -2716,6 +2747,7 @@ int main(int argc, char** argv) {
     test_formats();
     test_mrt();
     test_points_lines();
+    test_poly_mode_clip();
     test_poly_mode_offset();
     test_offset_paths();
     test_clip_paths();
