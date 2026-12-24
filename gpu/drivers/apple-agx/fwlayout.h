@@ -26,6 +26,9 @@ struct Ver {
 
 // Chip, firmware-compat combinations with firmware structures (drm/asahi driver.rs:181-196)
 // compat: the "apple,firmware-compat" cells m1n1 sets from the macOS firmware version
+// HwDataB behind io_mappings, from chip_id: gpu_region_base (m1n1's name; uat_ttb_base, fw/initdata.rs:643-744)
+constexpr uint32_t hwdatab_ttb_from_chip(V v) { return v >= V::k13_0b4 ? 0x110 : 0x108; }
+
 inline bool select_ver(const ChipInfo& chip, const uint32_t compat[3], Ver& out) {
     if (compat[2] != 0) return false;
     const bool g14x = chip.gen == Gen::kG14 && chip.variant != Variant::kG;

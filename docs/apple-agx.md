@@ -370,7 +370,7 @@ the helper program in the code heap; 2- and 4-sample renders (utile configuratio
 size and PPP control in the structures or registers of both commands, 8 samples refused; hand mutations of these
 fields in `submit.cc` 5/5); and per present core (24 of 4 clusters on G14X with gaps) a stack from the
 helper program run on the interpreter against the buffer in GPU memory, its blocks mapped inside the buffer, given
-back, the counts written to GPU memory; stacks replaced when larger, reused when smaller; a fault with pending stamps; a timeout; the blob checks;
+back, the counts written to GPU memory; stacks replaced when larger, reused when smaller; a fault with pending stamps; a timeout; the blob checks (also another TTB region);
 DestroyContext at teardown; the visibility slots of the pipe hooks (`PassWords::oq_base`) in the command. At
 2026-12-24 1495 checks, 3670 with spilling, 3711 with the query slots, 3864 with multisampling, 3924 with
 `service()` (its mutations 2/2); mutation check of `fw.cc`/`submit.cc`/`fwmem.cc` 38/38
@@ -399,7 +399,9 @@ and of `uat.h`/`fwmem.cc` against `run_uat_mem.sh` 9/9.
   window come from drm/asahi tables.
 - The bootloader handoff: m1n1's page tables adopted as the firmware's upper half, the TTB slot page and the
   handoff region from reserved-memory; the copied hw-cal-a/b and globals blobs are only checked for their size,
-  chip id, `unk_30` and the timestamp area, not `uat_ttb_base`.
+  chip id, `unk_30`, the timestamp area and hw-cal-b's TTB base (m1n1 `gpu_region_base` at chip_id + 0x108, +
+  0x110 from 13.0b4, cross-checked against the m1n1 model) against the uat-ttbs region; a mismatch refuses the
+  boot with "hw-cal-b blob does not match the TTB region".
 - Write-combined CPU views of uncached GPU mappings as the coherency model; cached firmware heaps flushed by
   DestroyContext with `ctx_0 = ctx_1 = 0xff` before freed memory is reused.
 - The display carveout mapped as whole 16 KiB pages: the partial pages around it are reachable by the GPU at

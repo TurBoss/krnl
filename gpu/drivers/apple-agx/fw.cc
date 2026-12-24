@@ -264,6 +264,11 @@ bool Firmware::init_data(const char** why) {
     const uint32_t sram_at = hb->size, chip_at = hb->size + (b_.ver.v >= V::k13_0b4 ? 8 : 0);
     if (b_.hwdata_b.bytes < chip_at + 4 || abi::rd_le32(hwdata_b_.cpu + chip_at) != b_.chip->chip_id)
         return fail(why, "hw-cal-b blob does not match the chip and firmware version");
+    // m1n1 fills it from the ADT's gpu-region-base, the TTB region drm/asahi takes too (kboot_gpu.c:693,
+    // initdata.rs:569, mmu.rs:1535)
+    const uint32_t ttb_at = chip_at + hwdatab_ttb_from_chip(b_.ver.v);
+    if (b_.hwdata_b.bytes < ttb_at + 8 || abi::rd_le64(hwdata_b_.cpu + ttb_at) != b_.ttbs.pa)
+        return fail(why, "hw-cal-b blob does not match the TTB region");
     // G14X: SRAM window (gpu.rs:579-601)
     if (cfw_->sram_size && b_.ver.v >= V::k13_0b4) {
         uint64_t sram = 0;

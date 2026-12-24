@@ -379,7 +379,7 @@ bool make_blobs(Env& e, const ChipInfo& chip) {
         return true;
     };
     return put(e.hwb, hb, "unk_30", 0x7fffff8000ull) && put(e.hwb, hb, "timestamp_region_base", 0xffffffae10000000ull) &&
-           put(e.hwb, hb, "chip_id", chip.chip_id);
+           put(e.hwb, hb, "chip_id", chip.chip_id) && put(e.hwb, hb, "gpu_region_base", e.ttbs_pa);
 }
 
 struct Rig {
@@ -1236,6 +1236,10 @@ void test_bad_blobs() {
     r.e.hwb[cid] ^= 1;
     check(!boot() && why && std::strstr(why, "chip"), "hw-cal-b of another chip refused");
     r.e.hwb[cid] ^= 1;
+    const uint32_t ttb = hb.find("gpu_region_base")->offset;
+    r.e.hwb[ttb + 1] ^= 0x40;
+    check(!boot() && why && std::strstr(why, "TTB region"), "hw-cal-b of another TTB region refused");
+    r.e.hwb[ttb + 1] ^= 0x40;
     r.e.hwb[hb.find("unk_30")->offset] ^= 0x80;
     check(!boot() && why && std::strstr(why, "VM layout"), "hw-cal-b of another VM layout refused");
 }

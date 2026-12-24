@@ -271,6 +271,17 @@ void test_named() {
     }
 }
 
+// The TTB base behind io_mappings, which the driver locates from chip_id
+void test_hwdatab_tail() {
+    for (const Ver ver : kSupported) {
+        agx_model::Layout m;
+        const bool ok = agx_model::layout("AGXHWDataB", model_v(ver.v), static_cast<agx_model::G>(ver.g), m);
+        const agx_model::Field *c = ok ? m.find("chip_id") : nullptr, *t = ok ? m.find("gpu_region_base") : nullptr;
+        check(c && t && t->offset - c->offset == hwdatab_ttb_from_chip(ver.v),
+              std::string("gpu_region_base from chip_id @") + ver_name(ver.v));
+    }
+}
+
 // Firmware selection: only the five combinations with structures
 void test_select() {
     const auto* m1 = fb::apple_agx::lookup_chip("apple,agx-t8103");
@@ -308,6 +319,7 @@ int main(int argc, char** argv) {
     test_select();
     test_pairs();
     test_named();
+    test_hwdatab_tail();
     std::printf("fw_cross: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }
