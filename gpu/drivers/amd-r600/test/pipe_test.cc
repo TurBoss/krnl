@@ -1377,11 +1377,13 @@ void case_shadow() {
     g_where = base;
 }
 
-// Clip distances, primitives crossing every plane of the view volume, the D3D depth range
+// Clip distances, primitives crossing every plane of the view volume, the D3D depth range; depth clamp (no near and
+// far clipping, depths clamped to the depth range)
 void case_clipping() {
     const std::string base = g_where;
-    for (uint32_t half_z = 0; half_z < 2; ++half_z) {
-        g_where = base + (half_z ? ", clipping with half z" : ", clipping");
+    for (uint32_t mode = 0; mode < 3; ++mode) {
+        const bool half_z = mode == 1, clamp = mode == 2;
+        g_where = base + (clamp ? ", depth clamp" : half_z ? ", clipping with half z" : ", clipping");
         Prog pr;
         if (!program(pr, "#version 130\nin vec4 pos; in vec4 col; out vec4 v; uniform vec4 plane[2];\n"
                          "void main() { v = col; gl_Position = pos; gl_ClipDistance[0] = dot(pos, plane[0]);\n"
@@ -1391,7 +1393,8 @@ void case_clipping() {
         Scene sc;
         sc.prog = &pr;
         sc.color(0, PipeFmt::kB8G8R8A8Unorm);
-        const Zs z = depth_target(PipeFmt::kZ24UnormS8Uint, sc.w, sc.h);
+        const PipeFmt zf = clamp ? PipeFmt::kZ32Float : PipeFmt::kZ24UnormS8Uint;
+        const Zs z = depth_target(zf, sc.w, sc.h);
         sc.zs = &z;
         std::vector<float> pos;
         std::vector<uint32_t> col;
@@ -1405,11 +1408,28 @@ void case_clipping() {
         set_f(pr, "plane", {0.6f, 0.3f, 0, 0.5f, -0.2f, 0.7f, 0.1f, 0.6f});
         sc.st.rs.clip_mask = half_z ? 1u : 3u;
         if (half_z) sc.st.rs.flags |= abi::kPipeRsClipHalfZ;
+        if (clamp) sc.st.rs.flags |= abi::kPipeRsDepthClamp;
         sc.st.vp.znear = 0.2f, sc.st.vp.zfar = 0.8f;
         sc.st.ds.depth_test = sc.st.ds.depth_write = true;
         sc.clear(abi::kPipeClearColor | abi::kPipeClearDepth, {0, 0, 0, 1}, 1.0f);
         sc.draw(PipePrim::kTriangles, 3 * 20);
         compare(sc, "clipping", 16);
+        if (clamp) { // the depths written: within the depth range, beyond it where clipping would have cut
+            finish();
+            P::Texture zt;
+            fb::r600::zs_texture(z.card, zt);
+            std::vector<float> d(size_t{sc.w} * sc.h);
+            check(dev()->pipe_tex_read(dev(), zt, 0, 0, 0, 0, sc.w, sc.h, d.data()), "depth readback");
+            uint32_t bad = 0, at_limit = 0;
+            for (uint32_t i = 0; i < sc.w * sc.h; ++i) {
+                float r;
+                memcpy(&r, &g_ref[z.ref.mem.vram + uint64_t{i} * 4], 4);
+                bad += !(std::fabs(d[i] - r) <= 1.0f / 4096); // the depth words' rule of case_depth_stencil
+                at_limit += r == 0.2f || r == 0.8f;
+            }
+            check(bad <= 16, "clamped depths: %u differ", bad);
+            check(at_limit > 0, "clamped depths: none at the depth range");
+        }
     }
     g_where = base;
 }
