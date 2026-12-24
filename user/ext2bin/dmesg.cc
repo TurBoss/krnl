@@ -27,16 +27,20 @@ extern "C" int main(int /*argc*/, char** /*argv*/) {
         close(fd);
         return 1;
     }
+    bool any = false;
     while (left) {
         const ssize_t n = read(fd, buf, left < sizeof(buf) ? left : sizeof(buf));
-        if (n <= 0 || fwrite(buf, 1, static_cast<size_t>(n), stdout) != static_cast<size_t>(n)) {
+        if (n == 0) break;
+        if (n < 0 || fwrite(buf, 1, static_cast<size_t>(n), stdout) != static_cast<size_t>(n)) {
             close(fd);
             return 1;
         }
         left -= static_cast<size_t>(n);
         last = buf[n - 1];
+        any = true;
     }
     close(fd);
+    if (!any) return 1;
     if (last != '\n') printf("\n");
     return 0;
 }

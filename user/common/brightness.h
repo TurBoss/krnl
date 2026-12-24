@@ -22,7 +22,7 @@ inline void step_brightness(abi::IoRing& ring, int direction) {
             level = level * 10 + *q++ - '0';
             if (level > 100) return;
         }
-        if (*q > ' ' || level < 5) return;
+        if (*q > ' ' || level < 1) return;
         const int next = level + direction * 5;
         char cmd[32] = "set brightness ";
         const size_t n = append_uint(cmd, sizeof("set brightness ") - 1, next < 5 ? 5 : next > 100 ? 100 : next);

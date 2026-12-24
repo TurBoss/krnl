@@ -37,6 +37,7 @@ inline int32_t llc_events(LlcOp op, LlcCounters& c, const CpuidSource& src, int 
         if (write(sel, refs) || write(sel + 1, misses) || (c.added && write(global, ctrl | 3)) ||
             !read(sel, a) || !read(sel + 1, b) || a != refs || b != misses || !read(global, ctrl) || (ctrl & 3) != 3) {
             release();
+            c = {};
             return kHwRegFault;
         }
         return kHwRegOk;
