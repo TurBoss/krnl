@@ -60,11 +60,14 @@ bool sst_copy_area(FbDev* self, const Area& a, const Area& b, uint32_t w, uint32
     return on_screen(d, a.off, a.pitch, bytes, dx, dy, w, h) && on_screen(d, b.off, b.pitch, bytes, sx, sy, w, h) && sst_blt_copy(d, 0, dx, dy, 0, sx, sy, w, h);
 }
 
+// A client's 2D: the monitor to the Voodoo
 bool sst_fill(FbDev* self, uint32_t dst, uint32_t pitch_px, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t px) {
+    sst_relay_take(dev_of(self));
     return sst_fill_area(self, {dst, pitch_px * 2u, x, y}, w, h, 2, px);
 }
 
 bool sst_blit(FbDev* self, uint32_t dst, uint32_t src, uint32_t pitch_px, uint32_t dx, uint32_t dy, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    sst_relay_take(dev_of(self));
     return sst_copy_area(self, {dst, pitch_px * 2u, dx, dy}, {src, pitch_px * 2u, sx, sy}, w, h, 2);
 }
 

@@ -518,10 +518,11 @@ void sst_power_on(const SstBoard& b) {
     g_model = &g_sst;
 }
 
+// As the probe with voodoo=1 makes it: the Voodoo keeps the monitor from the first mode set
 V::VoodooDev& sst_dev(const SstBoard& b) {
     V::VoodooDev& d = g_voodoo;
     d = V::VoodooDev{};
-    d.chip = b.chip == emu::Card::kCvg ? V::Chip::kCvg : V::Chip::kSst1, d.base.name = b.name, d.rev = 2;
+    d.chip = b.chip == emu::Card::kCvg ? V::Chip::kCvg : V::Chip::kSst1, d.base.name = b.name, d.rev = 2, d.sst.console = true;
     d.mmio = reinterpret_cast<uintptr_t>(g_sst.view.data()) - fb::kSstLfb; // the LFB is the model's view of the screen
     return d;
 }
@@ -688,12 +689,13 @@ void test_sst_board(const SstBoard& b) {
 std::vector<uint8_t> g_scratch; // the rig's linear memory: the Voodoo2 has none outside its buffers
 
 // A 4 MiB Voodoo2 at 640x480 with TMUs of 4 MiB, the rig on it: windows on the buffers of the mode, textures in TMU memory
-void open_cvg(uint32_t tmus) {
+void open_cvg(uint32_t tmus, bool console = true) {
     static const SstBoard kOne{"Voodoo2 3D, 1 TMU", emu::Card::kCvg, emu::SstCard::kTi, 4, 1, {4, 0}, 640};
     static const SstBoard kTwo{"Voodoo2 3D, 2 TMUs", emu::Card::kCvg, emu::SstCard::kTi, 4, 2, {4, 4}, 640};
     const SstBoard& b = tmus > 1 ? kTwo : kOne;
     sst_power_on(b);
     V::VoodooDev& d = sst_dev(b);
+    d.sst.console = console;
     fb::FbDev* dv = V::sst_open(d);
     check(dv && dv->hw_set_mode(dv, 640, 480, 16) && dv->draw_tris, "%s: not opened", b.name);
     d.base.mode_missing = on_missing;
@@ -755,6 +757,31 @@ void open_cvg(uint32_t tmus) {
     };
 }
 
+// Two BOs of the screen's size as libGL makes them for double buffering, cleared
+void cvg_screen_bos(fb::ColorSurf (&c)[2], uint64_t (&off)[2]) {
+    fb::FbDev* dv = dev();
+    for (uint32_t i = 0; i < 2; ++i) {
+        c[i] = {}, c[i].fmt = PipeFmt::kB5G6R5Unorm, c[i].width = 640, c[i].height = 480, c[i].use = abi::kTexUseTarget | abi::kTexUseScanout;
+        fb::BoPlace q;
+        q.kind = fb::BoKind::kColor, q.color = &c[i], q.width = 640, q.height = 480, q.scanout = true;
+        check(dv->color_layout(dv, c[i]) && c[i].shows && (q.bytes = c[i].bytes, dv->hw_bo_place(dv, q, off[i])), "%s: BO %u", g_where.c_str(), i);
+        c[i].vram_off = off[i];
+        check(dv->hw_vram_clear(dv, off[i], c[i].bytes), "%s: clear of BO %u", g_where.c_str(), i);
+    }
+}
+
+// glClear of a colour surface of the screen's size
+bool cvg_clear(const fb::ColorSurf& c, float r, float g, float b) {
+    fb::FbDev* dv = dev();
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0].fmt = PipeFmt::kB5G6R5Unorm, st->color[0].width = st->color[0].tex_width = 640, st->color[0].height = st->color[0].tex_height = 480;
+    st->color[0].tiling = c.tiling, st->color[0].pitch = c.tiling ? c.pitch : fb::kSstLfbStride, st->color[0].mem = {c.vram_off, c.bytes};
+    P::Clear cl{};
+    cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks, cl.color[0] = r, cl.color[1] = g, cl.color[2] = b, cl.color[3] = 1;
+    return dv->pipe_clear(dv, *st, cl);
+}
+
 // GL's double buffering on the buffers: two BOs of the screen, the second drawn and shown by a swap, the first next;
 // the screen (the LFB at 0) stays buffer 0, the console's view
 void test_cvg_buffers() {
@@ -764,28 +791,13 @@ void test_cvg_buffers() {
     V::VoodooDev& d = g_voodoo;
     fb::ColorSurf c[2];
     uint64_t off[2] = {};
-    for (uint32_t i = 0; i < 2; ++i) {
-        c[i].fmt = PipeFmt::kB5G6R5Unorm, c[i].width = 640, c[i].height = 480, c[i].use = abi::kTexUseTarget | abi::kTexUseScanout;
-        fb::BoPlace q;
-        q.kind = fb::BoKind::kColor, q.color = &c[i], q.width = 640, q.height = 480, q.scanout = true;
-        check(dv->color_layout(dv, c[i]) && c[i].shows && (q.bytes = c[i].bytes, dv->hw_bo_place(dv, q, off[i])), "%s: BO %u", g_where.c_str(), i);
-        c[i].vram_off = off[i];
-        check(dv->hw_vram_clear(dv, off[i], c[i].bytes), "%s: clear of BO %u", g_where.c_str(), i);
-    }
+    cvg_screen_bos(c, off);
     fb::BoPlace q3;
     q3.kind = fb::BoKind::kColor, q3.color = &c[0], q3.width = 640, q3.height = 480, q3.bytes = c[0].bytes;
     uint64_t extra = 0;
     check(off[0] == V::sst_slot(0) && off[1] == V::sst_slot(1) && !dv->hw_bo_place(dv, q3, extra), "%s: placed at %lx %lx", g_where.c_str(),
           static_cast<unsigned long>(off[0]), static_cast<unsigned long>(off[1]));
-    auto fill = [&](uint32_t i, float r, float gr, float bl) {
-        auto f = std::make_unique<P::Fixed>();
-        std::unique_ptr<P::State> st(new_state(*f));
-        st->ncolor = 1, st->color[0].fmt = PipeFmt::kB5G6R5Unorm, st->color[0].width = st->color[0].tex_width = 640, st->color[0].height = st->color[0].tex_height = 480;
-        st->color[0].tiling = c[i].tiling, st->color[0].pitch = c[i].pitch, st->color[0].mem = {off[i], c[i].bytes};
-        P::Clear cl{};
-        cl.mask = abi::kPipeClearColor | abi::kPipeClearNoMasks, cl.color[0] = r, cl.color[1] = gr, cl.color[2] = bl, cl.color[3] = 1;
-        return dv->pipe_clear(dv, *st, cl);
-    };
+    auto fill = [&](uint32_t i, float r, float gr, float bl) { return cvg_clear(c[i], r, gr, bl); };
     const uint16_t console = 0x1234;
     reinterpret_cast<volatile uint16_t*>(dv->pixels)[5 * 1024 + 7] = console;
     bool ok = fill(1, 1, 0, 0) && dv->color_show(dv, c[1], true) && fill(0, 0, 0, 1);
@@ -804,6 +816,41 @@ void test_cvg_buffers() {
     check(dv->hw_set_scanout(dv, 0, true) && g_sst.front == 0 && g_sst.swaps == 2, "%s: back to the screen", g_where.c_str());
     dv->hw_bo_unplace(dv, off[1], c[1].bytes);
     check(dv->hw_bo_place(dv, q3, extra) && extra == V::sst_slot(1), "%s: the buffer given back", g_where.c_str());
+}
+
+// One gpu-srv per GPU: the monitor goes to the Voodoo at a client's first show or draw and back to the VGA card when
+// it shows the framebuffer again, gives its buffers back or closes its last file; with voodoo=1 the Voodoo keeps it
+void test_cvg_relay() {
+    g_where = "Voodoo2 relay";
+    for (bool console : {false, true}) {
+        open_cvg(1, console);
+        fb::FbDev* dv = dev();
+        V::VoodooDev& d = g_voodoo;
+        auto on = [&] { return d.sst.relay && g_sst.shown(); };
+        auto off_vga = [&] { return !d.sst.relay && !g_sst.shown(); };
+        const char* how = console ? "voodoo=1" : "per GPU";
+        check(console ? on() : off_vga(), "%s, %s: the mode set", g_where.c_str(), how);
+        fb::ColorSurf c[2];
+        uint64_t off[2] = {};
+        cvg_screen_bos(c, off);
+        check(console ? on() : off_vga(), "%s, %s: placed and cleared BOs", g_where.c_str(), how);
+        check(cvg_clear(c[1], 1, 0, 0) && on(), "%s, %s: the first draw", g_where.c_str(), how);
+        check(dv->hw_set_mode(dv, 640, 480, 16) && on(), "%s, %s: a mode set while a client draws", g_where.c_str(), how);
+        check(dv->hw_set_scanout(dv, 0, true) && (console ? on() : off_vga()), "%s, %s: the framebuffer shown again", g_where.c_str(), how);
+        check(dv->color_show(dv, c[1], true) && on(), "%s, %s: a show", g_where.c_str(), how);
+        dv->hw_bo_unplace(dv, off[1], c[1].bytes);
+        check(on(), "%s, %s: one buffer given back", g_where.c_str(), how);
+        dv->hw_bo_unplace(dv, off[0], c[0].bytes);
+        check(console ? on() : off_vga(), "%s, %s: the last buffer given back", g_where.c_str(), how);
+        check(dv->hw_fill_rect(dv, 0, 1024, 8, 8, 16, 16, 0xffff) && on(), "%s, %s: 2D of a client", g_where.c_str(), how);
+        dv->hw_last_client(dv);
+        check(console ? on() : off_vga(), "%s, %s: the last file closed", g_where.c_str(), how);
+        fb::ColorSurf screen;
+        screen.fmt = PipeFmt::kB5G6R5Unorm, screen.width = 640, screen.height = 480, screen.bytes = size_t{fb::kSstLfbStride} * 480;
+        check(cvg_clear(screen, 0, 1, 0) && on(), "%s, %s: a draw into the framebuffer", g_where.c_str(), how);
+        dv->hw_stop(dv);
+        check(off_vga(), "%s, %s: stopped", g_where.c_str(), how);
+    }
 }
 
 // Texture writes of parts of levels at any texel (byte disables) land in every TMU where the spec's level table puts
@@ -888,7 +935,7 @@ void test_sst() {
 }
 
 void test_cvg(uint32_t rounds) {
-    test_cvg_buffers(), test_cvg_upload();
+    test_cvg_buffers(), test_cvg_relay(), test_cvg_upload();
     for (uint32_t tmus = 1; tmus <= 2; ++tmus) {
         open_cvg(tmus);
         test_pictures(rounds);

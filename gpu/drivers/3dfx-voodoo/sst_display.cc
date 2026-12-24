@@ -59,7 +59,13 @@ bool set_mode(FbDev* self, uint32_t width, uint32_t height, uint32_t depth) {
     return true;
 }
 
-bool set_scanout(FbDev* self, uint32_t off, bool) { return off == 0 && dev_of(self)->sst.mode.hdisplay; }
+bool set_scanout(FbDev* self, uint32_t off, bool) {
+    if (off || !dev_of(self)->sst.mode.hdisplay) return false;
+    sst_relay_release(dev_of(self));
+    return true;
+}
+
+void last_client(FbDev* self) { sst_relay_release(dev_of(self)); }
 
 void wait_idle(FbDev* self) {
     VoodooDev* d = dev_of(self);
@@ -100,7 +106,7 @@ FbDev* sst_open(VoodooDev& d) {
     d.base.pixels = reinterpret_cast<volatile uint32_t*>(d.mmio + kSstLfb);
     d.base.depths = kDepth16;
     d.base.hw_set_mode = set_mode, d.base.hw_get_modes = get_modes, d.base.hw_set_scanout = set_scanout;
-    d.base.hw_wait_idle = wait_idle, d.base.hw_stop = stop, d.base.hw_status = status;
+    d.base.hw_wait_idle = wait_idle, d.base.hw_stop = stop, d.base.hw_status = status, d.base.hw_last_client = last_client;
     if (is_cvg(&d)) { // the command FIFO and the blitter
         d.base.hw_2d_accel = true;
         d.base.hw_wait_idle = vd_wait_idle, d.base.hw_flush = vd_flush, d.base.hw_fence = vd_fence, d.base.hw_fence_passed = vd_fence_passed;
@@ -130,7 +136,7 @@ FbDev* sst_probe(abi::IoRing& ring, const abi::PciDevInfo& pinfo) {
     VoodooDev& d = g_voodoo;
     d = VoodooDev{};
     d.ring = &ring, d.mmio = abi::pci_bar_va(pinfo, 0), d.device = pinfo.device, d.rev = pinfo.rev;
-    d.chip = cvg ? Chip::kCvg : Chip::kSst1, d.base.name = name;
+    d.chip = cvg ? Chip::kCvg : Chip::kSst1, d.base.name = name, d.sst.console = true;
     d.sst.bdf = abi::pci_encode_bdf(pinfo.bus, pinfo.slot, pinfo.func);
     return sst_open(d);
 }

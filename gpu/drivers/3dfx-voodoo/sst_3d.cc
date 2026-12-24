@@ -86,16 +86,29 @@ bool sst_bo_place(FbDev* self, const BoPlace& q, uint64_t& off) {
     return true;
 }
 
+// The last BO of the buffers given back (also at a client's close or exit): the monitor back to the VGA card
 void sst_bo_unplace(FbDev* self, uint64_t off, uint64_t) {
-    if (const uint32_t b = slot_of(off); b != kNone) dev_of(self)->sst.placed &= ~(1u << b);
+    VoodooDev* d = dev_of(self);
+    const uint32_t b = slot_of(off);
+    if (b == kNone || !(d->sst.placed >> b & 1u)) return;
+    d->sst.placed &= ~(1u << b);
+    if (!d->sst.placed) sst_relay_release(d);
 }
 
 bool sst_color_show(FbDev* self, const ColorSurf& c, bool vsync) {
     const uint32_t b = slot_of(c.vram_off);
-    return c.tiling == kSstTiling && b < 2 && sst_show(dev_of(self), b, vsync);
+    if (c.tiling != kSstTiling || b > 1) return false;
+    sst_relay_take(dev_of(self));
+    return sst_show(dev_of(self), b, vsync);
 }
 
-bool sst_set_scanout(FbDev* self, uint32_t off, bool vsync) { return off == 0 && dev_of(self)->sst.mode.hdisplay && sst_show(dev_of(self), 0, vsync); }
+// The screen back to buffer 0: the client gave it back
+bool sst_set_scanout(FbDev* self, uint32_t off, bool vsync) {
+    VoodooDev* d = dev_of(self);
+    if (off || !d->sst.mode.hdisplay || !sst_show(d, 0, vsync)) return false;
+    sst_relay_release(d);
+    return true;
+}
 
 // Buffer b in the LFB: CPU writes are done before lfbMode changes, the LFB bypasses the command FIFO
 bool sst_color_cpu_begin(FbDev* self, const ColorSurf& c, const pipe::Rect& r, bool, CpuRows& out) {
@@ -279,6 +292,7 @@ bool sst_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     if (const pipe::Surface& cs = st.color[0]; (c.mask & abi::kPipeClearColor) && st.ncolor && cs.valid()) {
         const uint32_t b = color_buf(d, cs);
         if (b == kNone) return pipe_decline(*self, "clear: colour target", cs.width);
+        sst_relay_take(d);
         const uint32_t cm = (all ? 15u : st.blend[0].color_mask) & 7u;
         if (cm && cm != 7u) note(self, "colour mask of single channels");
         auto field = [&c](uint32_t i, uint32_t max) { return static_cast<uint32_t>(gpu::fmath::iround(gpu::fmath::clamp(c.color[i], 0.0f, 1.0f) * static_cast<float>(max))); };
@@ -301,6 +315,7 @@ bool sst_pipe_blit(FbDev* self, const pipe::Surface& ds, const pipe::Rect& dr, c
     const uint32_t db = color_buf(d, ds), sb = color_buf(d, ss);
     if (!is_cvg(d) || db == kNone || sb == kNone || mirror_x || mirror_y || dr.w != sr.w || dr.h != sr.h || !dr.w || !dr.h || self->hw_lost)
         return pipe_decline(*self, "blit: the colour buffers alike");
+    sst_relay_take(d);
     return sst_blt_copy(d, db, dr.x, dr.y, sb, sr.x, sr.y, sr.w, sr.h);
 }
 

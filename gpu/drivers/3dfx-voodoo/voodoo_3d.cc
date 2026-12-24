@@ -361,6 +361,7 @@ bool vd_draw_tris(FbDev* self, const pipe::State& st, const tnl::Batch& b) {
     bool failed;
     if (!prepare(d, st, b.fill, failed)) return !failed;
     const Draw3d& p = d->prep;
+    if (is_sst(d)) sst_relay_take(d);
     if (!emit_draw(d, st, p)) return pipe_decline(*self, "draw: engine reset");
     const uint32_t hdr = kPkt3 | kPkt3Independent | p.setup << 10 | kPkt3PackedColor | kPkt3PingPongOff;
     gpu::Vec<uint32_t>& buf = d->vtx_buf;
