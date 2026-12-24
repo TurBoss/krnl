@@ -187,6 +187,17 @@ The files of `DOS/` (`DOS_DIR=`) at the top of the source tree, which git does n
 
 There are no file control blocks (functions 0Fh to 24h), long names or access to disks by INT 13h. A function that is missing is reported.
 
+## Screen of kernels
+
+With `--screen auto`, the default, and a display on the host, a kernel has a VirtIO GPU without 3D (`virtio_gpu.cc`) and a
+VirtIO input device with a keyboard and a mouse (`virtio_input.cc`). What the guest shows on its one screen of 1024x768 is in
+a window of the desktop (`window.cc`), or without a desktop in the middle of the display. `vrtl` draws what the guest has
+flushed, up to 60 times a second, with the guest's cursor. Keys and the mouse come from the window; the mouse moves by the
+distance that the pointer of the host has moved, so the two pointers are at different places. Closing the window ends the
+guest. `--screen none` leaves the devices out.
+
+krnl as a guest uses the card by `gpu/drivers/virtio-gpu/scanout_2d.cc`. A Linux guest has not been tried.
+
 ## Sound
 
 With `--sound auto`, the default, a guest has a sound card if the host has one ([sound.md](sound.md)); `none` leaves it out.
@@ -271,12 +282,12 @@ the PIT in each tick makes no progress. Give the outer krnl the option `tsc` the
 ## Test
 
 ```
-make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage build/x86_64/user/ext2_{vrtl,cat,cp,mkdir,fetch,ping}.elf
+make ARCH=x86_64 INTERACTIVE=1 build/x86_64-efi/krnl.bzImage build/x86_64/user/ext2_{vrtl,cat,cp,mkdir,fetch,ping,sleep}.elf
 scripts/test-vrtl.py --linux bzImage --linux64 bzImage64 --image alpine   # SVM in QEMU, nested in KVM
 scripts/test-vrtl.py --linux bzImage --accel tcg --cpu max   # SVM emulated by QEMU
 scripts/test-vrtl.py --linux bzImage --bochs .../bin/bochs   # VT-x emulated by Bochs
 scripts/test-vrtl.py --linux bzImage --bochs .../bin/bochs --bochs-cpu corei5_lynnfield_750   # no unrestricted guest
-make ARCH=x86 INTERACTIVE=1 build/x86-pc-bios/krnl.elf build/x86/user/ext2_{vrtl,cat,cp,mkdir}.elf
+make ARCH=x86 INTERACTIVE=1 build/x86-pc-bios/krnl.elf build/x86/user/ext2_{vrtl,cat,cp,mkdir,sleep}.elf
 scripts/test-vrtl.py --arch x86                          # VM86
 scripts/test-vrtl.py --arch x86 --linux bzImage --bochs .../bin/bochs   # a Core Duo: VM86, and VT-x without EPT
 ```

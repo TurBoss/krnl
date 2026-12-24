@@ -272,6 +272,18 @@ def test_krnl(console, peer):
     console.receive()
 
 
+def test_screen(console, _peer):
+    """With a display on the host a krnl guest has a graphics card, which its driver sets a mode on."""
+    console.run("/boot/sh -c 'echo start gpu-srv > /proc/svc'; sleep 2")
+    console.send(b"vrtl -m 128 --kernel /krnl --disk /guest.img,ro --append 'guest=1 root=/dev/blk0'\r")
+    console.expect(b"\r$ \x1b[K", 60)
+    console.send(b"/boot/sh -c 'echo start gpu-srv > /proc/svc; sleep 2; cat /dev/fb0/ctl'\r")
+    console.expect(b"1024x768x32 pitch=4096 fmt=xrgb8888 depth=32 depths=32 drv=virtio-gpu")
+    console.send(b"\x01x")
+    console.expect(b"vrtl: guest ended")
+    console.receive()
+
+
 @contextmanager
 def qemu(kernel, disk, options, forward):
     spare = disk.with_name("spare.img")
@@ -343,7 +355,7 @@ def test(options, directory):
     build = Path("build") / ("x86_64-efi" if arch == "x86_64" else "x86-pc-bios")
     root = directory / "root"
     (root / "bin").mkdir(parents=True)
-    for tool in ("vrtl", "cat", "cp", "mkdir"):
+    for tool in ("vrtl", "cat", "cp", "mkdir", "sleep"):
         shutil.copy(Path("build") / arch / f"user/ext2_{tool}.elf", root / "bin" / tool)
     (root / "guest.txt").write_bytes(DISK_TEXT + b"\n")
     (root / "hello.com").write_bytes(HELLO_COM)
@@ -373,11 +385,11 @@ def test(options, directory):
                 (root / "bundle/config.json").write_text(json.dumps(BUNDLE))
                 tests.append(test_container)
         shutil.copyfile(kernel, root / "krnl")
-        tests.append(test_krnl)
+        tests += [test_krnl, test_screen]
         guest = directory / "guest"
         guest.mkdir()
         (guest / "bin").mkdir()
-        for tool in ("fetch", "ping"):
+        for tool in ("fetch", "ping", "sleep"):
             shutil.copy(Path("build") / arch / f"user/ext2_{tool}.elf", guest / "bin" / tool)
         (guest / "hello.txt").write_bytes(DISK_TEXT + b"\n")
         make_disk(root / "guest.img", guest, 16 << 20)
@@ -400,7 +412,7 @@ if __name__ == "__main__":
     parser.add_argument("--linux", help="also start this 32-bit Linux bzImage, built with tests/vrtl/init.c as its /init")
     parser.add_argument("--linux64", help="also start this x86_64 one with several CPUs")
     parser.add_argument("--image", help="also run programs of this container image, a directory with Alpine Linux")
-    parser.add_argument("--only", choices=("interface", "dos", "linux", "smp", "share", "container", "krnl"), help="run one of the tests")
+    parser.add_argument("--only", choices=("interface", "dos", "linux", "smp", "share", "container", "krnl", "screen"), help="run one of the tests")
     parser.add_argument("--accel", default="kvm")
     parser.add_argument("--cpu", default="host")
     parser.add_argument("--bochs", metavar="PROGRAM", help="run this Bochs instead of QEMU")

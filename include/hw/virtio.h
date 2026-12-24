@@ -61,7 +61,7 @@ inline constexpr uint16_t kVirtioNoVector = 0xFFFF;
 
 inline constexpr uint16_t kVirtioPciVendor = 0x1AF4, kVirtioPciNet = 0x1000, kVirtioPciBlk = 0x1001, kVirtioPciBalloon = 0x1002, kVirtioPciRng = 0x1005, kVirtioPci9p = 0x1009; // with legacy registers
 inline constexpr uint16_t kVirtioPciModern = 0x1040; // and the type
-inline constexpr uint16_t kVirtioIdNet = 1, kVirtioIdBlk = 2, kVirtioIdRng = 4, kVirtioIdBalloon = 5, kVirtioId9p = 9, kVirtioIdVsock = 19, kVirtioIdSound = 25, kVirtioIdFs = 26;
+inline constexpr uint16_t kVirtioIdNet = 1, kVirtioIdBlk = 2, kVirtioIdRng = 4, kVirtioIdBalloon = 5, kVirtioId9p = 9, kVirtioIdGpu = 16, kVirtioIdInput = 18, kVirtioIdVsock = 19, kVirtioIdSound = 25, kVirtioIdFs = 26;
 
 // Features of all devices
 inline constexpr uint64_t kVirtioFIndirect = 1ull << 28, kVirtioFEventIdx = 1ull << 29, kVirtioFVersion1 = 1ull << 32;
@@ -211,5 +211,31 @@ struct VirtioSoundPcmStatus {
 };
 inline constexpr uint8_t kVirtioSoundU8 = 4, kVirtioSoundS16 = 5, kVirtioSoundS24Packed = 11, kVirtioSoundS32 = 17;
 inline constexpr uint32_t kVirtioSoundRates[] = {5512, 8000, 11025, 16000, 22050, 32000, 44100, 48000, 64000, 88200, 96000, 176400, 192000, 384000};
+
+// Input: queue 0 has events for the driver, 1 those of the driver (LEDs)
+inline constexpr uint16_t kVirtioInputEvents = 0, kVirtioInputStatus = 1, kVirtioInputQueues = 2;
+enum VirtioInputSelect : uint8_t { // what the driver asks for by `select`, and `subsel` of some
+    kVirtioInputNone = 0,
+    kVirtioInputName = 1,
+    kVirtioInputSerial = 2,
+    kVirtioInputIds = 3,
+    kVirtioInputProperties = 0x10,
+    kVirtioInputEventBits = 0x11, // of the event type `subsel`: a bit for each code
+    kVirtioInputAbsInfo = 0x12,
+};
+struct VirtioInputIds {
+    uint16_t bus, vendor, product, version;
+};
+struct VirtioInputConfig {
+    uint8_t select, subsel, size, reserved[5]; // size: of the answer
+    uint8_t data[128];
+};
+struct VirtioInputEvent { // as Linux has them
+    uint16_t type, code;
+    uint32_t value;
+};
+inline constexpr uint16_t kInputSyn = 0, kInputKey = 1, kInputRel = 2; // types
+inline constexpr uint16_t kInputRelX = 0, kInputRelY = 1, kInputButtonLeft = 0x110, kInputButtonRight = 0x111, kInputButtonMiddle = 0x112;
+inline constexpr uint16_t kInputBusVirtual = 6;
 
 } // namespace hw

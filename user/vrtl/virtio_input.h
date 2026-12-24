@@ -1,0 +1,32 @@
+// vrtl: the VirtIO input device: a keyboard with a mouse, whose events come from the window of the screen
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "virtio.h"
+
+#include <vector>
+
+namespace vrtl {
+
+class VirtioInput : public VirtioDevice {
+public:
+    explicit VirtioInput(Vm& vm);
+
+    // From any thread: an event and the report that ends it. It is lost if the guest has no buffer.
+    void send(uint16_t type, uint16_t code, uint32_t value);
+
+private:
+    void notify(uint32_t queue) override;
+    void reset() override {}
+    const uint8_t* config(size_t& size) const override { return size = sizeof(_config), reinterpret_cast<const uint8_t*>(&_config); }
+    void config_write(uint32_t at, uint32_t size, uint32_t v) override;
+    void answer();
+    bool put(const hw::VirtioInputEvent& e);
+
+    Mutex _mutex; // for the configuration
+    hw::VirtioInputConfig _config{};
+};
+
+} // namespace vrtl

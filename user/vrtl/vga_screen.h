@@ -1,0 +1,28 @@
+// vrtl: the screen of a VGA in a window
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+#pragma once
+
+#include "screen.h"
+#include "window.h"
+
+namespace vrtl {
+
+class VgaScreen : public Screen {
+public:
+    // With text also the text modes are shown.
+    VgaScreen(abi::IoRing& ring, const char* title, bool text) : _window(ring, title), _text(text) {}
+
+    bool shows(const Vga& vga) const override { return !_window.failed() && (_text || vga.graphics()); }
+    void frame(Machine& machine, uint64_t now) override;
+
+private:
+    void keys(Machine& machine);
+
+    Window _window;
+    bool _text;
+    Picture _picture{};
+};
+
+} // namespace vrtl

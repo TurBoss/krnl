@@ -9,9 +9,10 @@
 #include "options.h"
 #include "virtio_9p.h"
 #include "virtio_fs.h"
+#include "virtio_gpu.h"
 #include "virtio_snd.h"
 #include "virtio_vsock.h"
-#include "window.h"
+#include "vga_screen.h"
 
 #include "libc/stdio.h"
 #include "libc/stdlib.h"
@@ -44,6 +45,7 @@ int usage(FILE* to) {
           "      --mac ADDRESS\n"
           "  -p, --publish [ADDRESS:]PORT:GUEST-PORT[/udp]\n"
           "      --vsock on|[ADDRESS:]PORT:GUEST-PORT\n"
+          "      --screen auto|none          auto has a graphics card with keyboard and mouse if the host has a display\n"
           "DOS programs:\n"
           "      --screen auto|window|none   auto has a window for graphics only\n"
           "      --ems MIB                   expanded memory (8), 0: none\n",
@@ -106,7 +108,7 @@ extern "C" int main(int argc, char** argv) {
         if (!vm.create(extended ? static_cast<uint64_t>(mib) << 20 : kRealMemory, true)) return 1;
         PciBus none;
         Dos dos(vm, console);
-        Window screen(vm.ring(), argv[optind], window_text);
+        VgaScreen screen(vm.ring(), argv[optind], window_text);
         Machine machine(vm, console, none, &dos, window ? &screen : nullptr);
         machine.translate(jit);
         if (sound && Sb16::available()) machine.add_sound();
@@ -123,6 +125,7 @@ extern "C" int main(int argc, char** argv) {
     if (!image.read(kernel) || (initrd && !ramdisk.read(initrd)) || !vm.create(static_cast<uint64_t>(mib) << 20)) return 1;
     if (!can_run_kernel(vm, static_cast<uint32_t>(cpus)) || !load_kernel(vm, image, ramdisk, append)) return 1;
     Devices devices;
+    VirtioInput* input = nullptr;
     for (const char* spec : disks)
         if (!devices.add_disk(vm, spec, static_cast<uint32_t>(cpus))) return 1;
     for (const ShareSpec& s : shares)
@@ -139,7 +142,13 @@ extern "C" int main(int argc, char** argv) {
         for (const PublishedPort& p : vsock_ports)
             if (!device->sockets().publish(p)) return 1;
     }
+    VirtioGpu* gpu = nullptr;
+    if (window && VirtioGpu::possible(vm)) {
+        gpu = new VirtioGpu(vm, kernel), input = new VirtioInput(vm);
+        if (!devices.add(gpu) || !devices.add(input)) return 1;
+    }
     Machine machine(vm, console, devices.pci);
+    if (gpu) gpu->connect(machine, *input);
     if (!machine.set_cpus(static_cast<uint32_t>(cpus))) return 1;
     console.open();
     machine.translate(jit);

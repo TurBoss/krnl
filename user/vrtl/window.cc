@@ -1,4 +1,4 @@
-// vrtl: the guest's screen in a window of the desktop, or without one in the middle of the display
+// vrtl: pictures in a window of the desktop, or without one in the middle of the display
 // Copyright (C) 2026 René Rebe <rene@exactco.de>
 // SPDX-License-Identifier: GPL-2.0-only
 
@@ -6,13 +6,15 @@
 
 #include "libc/stdio.h"
 #include "libc/string.h"
-#include "machine.h"
 
 namespace vrtl {
 
 constexpr abi::Fmt2d kFormat = abi::Fmt2d::kXrgb8888;
 
-Window::~Window() { close(); }
+bool Window::possible(abi::IoRing& ring) {
+    usr::Drm2d drm(ring);
+    return drm.open();
+}
 
 int32_t Window::request(abi::WmOp op, int32_t pass_fd) {
     abi::WmReq q{};
@@ -36,7 +38,7 @@ void Window::connect() {
 
 bool Window::open(uint32_t width, uint32_t height) {
     auto close_fd = [this](int32_t fd) { usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(fd), 0, 0, 0, 1)); };
-    close();
+    hide();
     connect();
     _width = width, _height = height;
     if (!(_surface = _drm.create(kFormat, width, height))) return false;
@@ -54,7 +56,7 @@ bool Window::open(uint32_t width, uint32_t height) {
     return ok;
 }
 
-void Window::close() {
+void Window::hide() {
     if (_window) request(abi::WmOp::kDestroyWindow);
     if (_session >= 0) usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kClose, static_cast<uint32_t>(_session), 0, 0, 0, 1));
     _drm.destroy(_surface);
@@ -62,8 +64,7 @@ void Window::close() {
 }
 
 // A window has the usual size of the mode; without a desktop the picture fills the display as far as whole pixels do.
-void Window::fit() {
-    Picture& p = _picture;
+void Window::fit(Picture& p) const {
     if (!_drm.width || !p.width || !p.height || !p.sx || !p.sy) return;
     while ((p.width * p.sx > _drm.width || p.height * p.sy > _drm.height) && (p.sx > 1 || p.sy > 1)) p.sx = (p.sx + 1u) / 2u, p.sy = (p.sy + 1u) / 2u;
     const uint32_t x = _drm.width / (p.width * p.sx), y = _drm.height / (p.height * p.sy), n = x < y ? x : y;
@@ -71,8 +72,7 @@ void Window::fit() {
 }
 
 // Uploads the rows that differ from the last frame.
-bool Window::draw() {
-    const Picture& p = _picture;
+bool Window::draw(const Picture& p) {
     if (_fresh || _shown.size() != p.pixels.size()) _shown.assign(p.pixels.size(), ~0u);
     _fresh = false;
     bool any = false;
@@ -112,51 +112,20 @@ bool Window::draw() {
     return _drm.submit() == 0;
 }
 
-// Key codes up to 88 are those of scan code set 1; the others have a prefix there.
-void Window::keys(Machine& machine) {
-    constexpr struct { uint8_t code, scan; } kExtended[] = {{96, 0x1C}, {97, 0x1D}, {98, 0x35}, {100, 0x38}, {102, 0x47}, {103, 0x48}, {104, 0x49}, {105, 0x4B},
-                                                            {106, 0x4D}, {107, 0x4F}, {108, 0x50}, {109, 0x51}, {110, 0x52}, {111, 0x53}};
-    constexpr uint8_t kPrefix = 0xE0, kRelease = 0x80, kPlainKeys = 88;
-    if (!_window) return;
-    abi::WmEvent events[8];
-    for (int32_t n = sizeof(events); n == sizeof(events);) {
-        n = _page.read(_session, 0, true, sizeof(events));
-        if (n <= 0) return;
-        memcpy(events, _page.data(), static_cast<size_t>(n));
-        for (size_t i = 0; i < static_cast<size_t>(n) / sizeof(events[0]); ++i) {
-            const abi::WmEvent& e = events[i];
-            if (e.type == static_cast<uint16_t>(abi::WmEvType::kClose)) machine.stop(Machine::Stop::kQuit);
-            if (e.type != static_cast<uint16_t>(abi::WmEvType::kKey)) continue;
-            const uint8_t up = e.b ? 0 : kRelease;
-            if (e.a > 0 && e.a <= kPlainKeys) machine.ps2().key(static_cast<uint8_t>(e.a | up));
-            for (const auto& k : kExtended)
-                if (e.a == k.code) machine.ps2().key(kPrefix), machine.ps2().key(k.scan | up);
-        }
-    }
-}
-
-void Window::frame(Machine& machine, uint64_t now) {
-    if (!shows(machine.vga())) {
-        if (_surface) close();
-        return;
-    }
-    if (!machine.vga().render_if_changed(machine.vm(), now, _picture, !_surface)) {
-        keys(machine);
-        return;
-    }
-    if (!_drm.open()) return fail();
+bool Window::show(Picture& p) {
+    if (_failed || !_drm.open()) return fail();
     if (!_surface) connect();
-    fit();
-    const uint32_t width = _picture.width * _picture.sx, height = _picture.height * _picture.sy;
-    if (!width || !height) return;
-    if (((!_surface || width != _width || height != _height) && !open(width, height)) || !draw()) return fail();
-    keys(machine);
+    fit(p);
+    const uint32_t width = p.width * p.sx, height = p.height * p.sy;
+    if (!width || !height) return true;
+    return (((_surface && width == _width && height == _height) || open(width, height)) && draw(p)) || fail();
 }
 
-void Window::fail() {
-    close();
+bool Window::fail() {
+    hide();
+    if (!_failed) fputs("\r\nvrtl: cannot show the screen: is gpu-srv running?\r\n", stderr);
     _failed = true;
-    fputs("\r\nvrtl: cannot show the screen: is gpu-srv running?\r\n", stderr);
+    return false;
 }
 
 } // namespace vrtl
