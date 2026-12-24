@@ -405,6 +405,8 @@ struct Scene {
 
 // ---------------------------------------------------------------- comparison
 
+bool g_float_exact = false; // float targets: FP32 exact, FP16 one ulp
+
 // Component c of a pixel as a number, with the format's tolerance
 double component(PipeFmt f, const uint8_t* p, uint32_t c, double& tol) {
     if (f == PipeFmt::kB5G6R5Unorm) {
@@ -417,6 +419,7 @@ double component(PipeFmt f, const uint8_t* p, uint32_t c, double& tol) {
     // floats: 2.5 / 255 as for unorm, relative beyond 1; the software pipe's 1/256 vertex grid moves thin triangles' gradients
     if (f == PipeFmt::kR16G16B16A16Float) {
         const double v = gpu::sw::h2f(uint16_t(p[2 * c] | p[2 * c + 1] << 8));
+        if (g_float_exact) return tol = std::ldexp(1.0, std::max(v ? std::ilogb(v) : -14, -14) - 10), v;
         return tol = std::fmax(std::fabs(v), 1.0) * (2.5 / 255), v;
     }
     if (f == PipeFmt::kR32G32B32A32Float || f == PipeFmt::kR32Float) {
@@ -424,7 +427,7 @@ double component(PipeFmt f, const uint8_t* p, uint32_t c, double& tol) {
         uint32_t b = uint32_t(p[4 * c]) | uint32_t(p[4 * c + 1]) << 8 | uint32_t(p[4 * c + 2]) << 16 | uint32_t(p[4 * c + 3]) << 24;
         float v;
         std::memcpy(&v, &b, 4);
-        return tol = std::fmax(std::fabs(double(v)), 1.0) * (2.5 / 255), v;
+        return tol = g_float_exact ? 0.0 : std::fmax(std::fabs(double(v)), 1.0) * (2.5 / 255), v;
     }
     const P::FmtInfo& fi = P::fmt_info(f);
     uint32_t at = c;
@@ -942,7 +945,43 @@ void case_float(PipeFmt fmt, uint32_t targets, float base) {
     sc.draw(PipePrim::kTriangles, 3 * 8, 3 * 16);
     const uint32_t caps = dev()->pipe_fmt_caps(dev(), fmt);
     check((caps & abi::kFmtCapRender) && !(caps & abi::kFmtCapBlend) == fp32, "format caps %#x", caps);
+    abi::PipeCaps pc{};
+    dev()->pipe_caps(dev(), pc);
+    check(pc.features & abi::kPipeFeatRtFloat, "float targets not in the caps");
     compare(sc, "float", 6); // coverage ties of the 1/256 grid (measured 5 over 12 seeds), one gradient at the tolerance
+}
+
+// Float targets where the vertex grid cannot matter: one triangle over the whole target with a uniform colour, then
+// FP16 blending of known values; FP32 exact, FP16 to one ulp (H against R exports, half rounding)
+void case_float_exact(PipeFmt fmt) {
+    if (!g_cfg->curie) return;
+    Prog pr;
+    if (!program(pr, "attribute vec4 pos;\nvoid main() { gl_Position = pos; }\n", "uniform vec4 c;\nvoid main() { gl_FragColor = c; }\n"))
+        return;
+    Scene sc;
+    sc.prog = &pr;
+    sc.color(0, fmt);
+    const std::vector<float> pos = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
+    sc.vbuf(0, buf(pos), 16);
+    sc.attrib("pos", 0, PipeFmt::kR32G32B32A32Float);
+    const bool fp16 = fmt == PipeFmt::kR16G16B16A16Float;
+    sc.clear(abi::kPipeClearColor, {0.0f, 0.0f, 0.0f, 0.0f});
+    sc.st.scissor_en = true, sc.st.scissor = {1, 0, sc.w - 1, sc.h}; // column 0 keeps the clear: something drawn shows
+    if (fp16) set_f(pr, "c", {-2.5f, 0.375f, 1000.0f, 3.0f / 7.0f}); // the last one rounds to a half
+    else set_f(pr, "c", {70000.5f, -3.25f, 1e-7f, 123456.789f});
+    sc.draw(PipePrim::kTriangles, 3);
+    if (fp16) {
+        P::Blend& b = sc.st.blend[0];
+        b.enable = true;
+        b.src_rgb = b.src_a = abi::PipeBlendFactor::kOne, b.dst_rgb = abi::PipeBlendFactor::kConstColor, b.dst_a = abi::PipeBlendFactor::kConstAlpha;
+        const float k[4] = {0.5f, 2.0f, -1.0f, 0.25f};
+        std::memcpy(sc.st.blend_color, k, sizeof(k));
+        set_f(pr, "c", {1.25f, -0.125f, 24.0f, 0.5f});
+        sc.draw(PipePrim::kTriangles, 3);
+    }
+    g_float_exact = true;
+    compare(sc, "float exact", 0);
+    g_float_exact = false;
 }
 
 void case_indices() {
@@ -1031,6 +1070,9 @@ void run_device(const DevCfg& c, uint32_t seed) {
     run("float FP32", [] { case_float(PipeFmt::kR32G32B32A32Float, 1, 20000.0f); }); // beyond FP16's 65504
     run("float FP32 MRT", [] { case_float(PipeFmt::kR32G32B32A32Float, 2, -0.5f); });
     run("float R32", [] { case_float(PipeFmt::kR32Float, 1, 300.0f); });
+    run("float exact FP16", [] { case_float_exact(PipeFmt::kR16G16B16A16Float); });
+    run("float exact FP32", [] { case_float_exact(PipeFmt::kR32G32B32A32Float); });
+    run("float exact R32", [] { case_float_exact(PipeFmt::kR32Float); });
 }
 
 } // namespace
