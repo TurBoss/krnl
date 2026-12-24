@@ -181,7 +181,13 @@ struct Scan {
         } else if (net.mmio_va) {
             n = probe_virtio_net_mmio(ring, static_cast<uintptr_t>(net.mmio_va), usr::pci_info_of(net));
         }
-        if (n) add(n, NicBus::kPlatform, 0);
+        if (!n) return;
+        if (platform_bdf) { // /dev/pci names its driver
+            char row[8];
+            usr::pci_format_bdf(row, platform_bdf - 1u);
+            (void)usr::pci_bind(ring, row, "net-srv", pid);
+        }
+        add(n, NicBus::kPlatform, 0);
     }
 
     void onchip() {
