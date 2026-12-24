@@ -165,7 +165,7 @@ bool tes_prologue(Cg& g, GcnPipeShader& meta, bool primid, uint32_t& hw_vgprs) {
 bool tcs_epilogue(Cg& g, const GcnCgOpts& o) {
     const S::Module& ir = g.ir;
     const uint32_t n_out = static_cast<uint32_t>(ir.outputs.size());
-    auto find = [&](S::Sem sem, uint8_t index) {
+    auto find = [&](S::Sem sem, uint8_t index) -> int32_t {
         for (uint32_t i = 0; i < n_out; ++i)
             if (ir.outputs[i].sem == sem && ir.outputs[i].index == index) return static_cast<int32_t>(i);
         return -1;

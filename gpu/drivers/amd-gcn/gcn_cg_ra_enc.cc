@@ -467,7 +467,7 @@ struct Alloc {
             }
             return !fixed_conflict(r.rc, p, r.size, start[v], end[v], v);
         };
-        auto place = [&](uint32_t v) {
+        auto place = [&](uint32_t v) -> int32_t {
             const VReg& r = g.regs[v];
             const uint32_t limit = r.rc == Rc::kV ? v_limit : s_limit;
             if (hint[v] != kNone) {
@@ -1011,7 +1011,7 @@ struct Enc {
         Vec<uint32_t> pos, lpos;
         if (!lng.resize(n) || !pos.resize(n + 1) || !lpos.resize(g.label_blk.size())) return false;
         for (uint8_t& x : lng) x = 0;
-        auto bsize = [&](uint32_t i) {
+        auto bsize = [&](uint32_t i) -> uint32_t {
             if (g.code[i].k != Mk::kBranch) return wcount[i];
             if (!lng[i]) return 1u;
             return g.code[i].op == kPBranch ? 5u : 6u;
