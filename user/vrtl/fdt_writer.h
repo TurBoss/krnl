@@ -14,6 +14,17 @@ namespace vrtl {
 
 class FdtWriter {
 public:
+    static uint32_t high(uint64_t v) { return static_cast<uint32_t>(v >> 32); }
+    static uint32_t low(uint64_t v) { return static_cast<uint32_t>(v); }
+    // The name of a node with its address: name@at
+    static std::string node(std::string_view name, uint64_t at) {
+        static constexpr char kDigits[] = "0123456789abcdef";
+        std::string digits;
+        do digits.insert(digits.begin(), kDigits[at & 15]);
+        while (at >>= 4);
+        return std::string(name) + '@' + digits;
+    }
+
     void begin(std::string_view name) {
         cell(kBeginNode);
         text(name);

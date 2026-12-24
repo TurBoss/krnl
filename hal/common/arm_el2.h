@@ -29,6 +29,7 @@
 
 #ifndef __ASSEMBLER__
 #include "abi/vm.h"
+#include "arm_guest_id.h"
 #include "hal/hal.h"
 #include "stage2.h"
 
@@ -83,7 +84,7 @@ struct Hyp : hal::Stage2<GuestDesc> {
 
     bool available = false;
     unsigned ipa_bits = 0;
-    uint64_t vtcr = 0;
+    uint64_t vtcr = 0, pa_range = 0; // pa_range: ipa_bits as ID_AA64MMFR0_EL1 tells them
     uint64_t (*now)() = nullptr;                    // the physical count
     void (*sync_code)(PhysAddr, size_t) = nullptr;  // the instruction cache gives up what it has of this memory
     void (*timer_irq)(bool enable) = nullptr;       // PPI 27 of the calling CPU
@@ -96,6 +97,7 @@ struct Hyp : hal::Stage2<GuestDesc> {
         const unsigned gran = (mmfr0 >> kMmfr0TGran4Shift) & 15, gran2 = (mmfr0 >> kMmfr0TGran4_2Shift) & 15;
         const size_t last = sizeof(kPaRangeBits) / sizeof(kPaRangeBits[0]) - 1, range = mmfr0 & 15, ps = range < last ? range : last;
         ipa_bits = kPaRangeBits[ps] < kMaxIpaBits ? kPaRangeBits[ps] : kMaxIpaBits;
+        for (pa_range = ps; kPaRangeBits[pa_range] > ipa_bits;) --pa_range;
         vtcr = kVtcrRes1 | (ps << kVtcrPsShift) | kVtcrWalkCached | kVtcrSl0Level1 | (64 - ipa_bits);
         available = el2 && (gran2 >= 2 || (gran2 == 0 && gran != 15)); // TGran4_2, or TGran4 for it
     }
@@ -220,6 +222,12 @@ struct Hyp : hal::Stage2<GuestDesc> {
             } else if (ec == kEcWfx && !(s.esr & kIssWfe)) {
                 e.reason = abi::kVmExitHlt;
                 s.pc += e.insn_len = len;
+            } else if (ec == kEcSys && (s.esr & kSysIdSpaceMask) == kSysIdSpace && (s.esr & kIssSysRead) && ((s.esr >> kIssSysCrmShift) & 15)) {
+                // An ID register: the guest reads what it may use, and goes on
+                const uint64_t rt = (s.esr >> kIssSysRtShift) & 31;
+                if (rt < 31) s.x[rt] = guest_id(hw::arm::id::reg((s.esr >> kIssSysCrmShift) & 15, (s.esr >> kIssSysOp2Shift) & 7), pa_range);
+                s.pc += len;
+                continue;
             } else if (ec == kEcSys) {
                 e.reason = abi::kVmExitMsr;
                 v.access.size = e.mmio_size = 8, v.access.len = e.insn_len = len, v.access.wide = true;

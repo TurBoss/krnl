@@ -1,30 +1,34 @@
 #!/usr/bin/env bash
-# Builds a Linux guest of scripts/test-vrtl.py: mk_linux.sh LINUX-SOURCE OBJECT-DIR [i386|x86_64|riscv64]
+# Builds a Linux guest of scripts/test-vrtl.py: mk_linux.sh LINUX-SOURCE OBJECT-DIR [i386|x86_64|riscv64|aarch64]
 # i386 is a small one for one CPU with its /init built in; x86_64 has what containers need, and /init in guest-initrd,
-# and container-initrd for "vrtl run"; riscv64 is built by clang (LLVM=1) for several harts, /init in guest-initrd.
+# and container-initrd for "vrtl run"; riscv64 and aarch64 are built by clang (LLVM=1) for several CPUs, /init in guest-initrd.
 # Copyright (C) 2026 René Rebe <rene@exactco.de>
 # SPDX-License-Identifier: GPL-2.0-only
 
 set -euo pipefail
 arch=${3:-i386}
-[[ $# -ge 2 && ( $arch == i386 || $arch == x86_64 || $arch == riscv64 ) ]] || { echo "usage: $0 LINUX-SOURCE OBJECT-DIR [i386|x86_64|riscv64]" >&2; exit 2; }
+[[ $# -ge 2 && ( $arch == i386 || $arch == x86_64 || $arch == riscv64 || $arch == aarch64 ) ]] || { echo "usage: $0 LINUX-SOURCE OBJECT-DIR [i386|x86_64|riscv64|aarch64]" >&2; exit 2; }
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$2"
 src=$(cd "$1" && pwd) obj=$(cd "$2" && pwd)
 nolibc=$src/tools/include/nolibc
 
-karch=$arch image=bzImage headers=$src/usr/include
+karch=$arch image=bzImage headers=$src/usr/include machine=
 make=(make -s -C "$src" O="$obj")
 case $arch in
 i386) cc=("${CC:-gcc}" -m32 -march=i486) libs=(-lgcc) ;;
 x86_64) cc=("${CC:-gcc}" -m64) libs=(-lgcc) ;;
 riscv64)
-    karch=riscv image=Image headers=$obj/usr/include
-    cc=(clang --target=riscv64-linux-gnu -fuse-ld=lld) libs=()
-    make+=(LLVM=1)
-    "${make[@]}" ARCH=riscv headers
+    karch=riscv machine=$'CONFIG_64BIT=y\nCONFIG_FPU=y\nCONFIG_RISCV_ISA_C=y\nCONFIG_RISCV_SBI=y\nCONFIG_SOC_VIRT=y'
     ;;
+aarch64) karch=arm64 ;; # its GIC, timer and PSCI are always there
 esac
+if [[ $karch != "$arch" ]]; then
+    image=Image headers=$obj/usr/include
+    cc=(clang --target=$arch-linux-gnu -fuse-ld=lld) libs=()
+    make+=(LLVM=1)
+    "${make[@]}" ARCH=$karch headers
+fi
 make+=(ARCH="$karch")
 compile() {
     "${cc[@]}" -Os -s -static -nostdlib -ffreestanding -fno-stack-protector -fno-asynchronous-unwind-tables \
@@ -41,15 +45,11 @@ if [[ $arch == x86_64 ]]; then
     compile "$here/../../user/vrtl/guest/init.c" "$obj/container-init"
     sed "s|$obj/guest-init |$obj/container-init |" "$obj/initramfs.list" > "$obj/container.list"
     cp "$here/linux-x86_64.config" "$obj/vrtl.config"
-elif [[ $arch == riscv64 ]]; then
+elif [[ $image == Image ]]; then
     cat > "$obj/vrtl.config" <<EOF
-CONFIG_64BIT=y
+$machine
 CONFIG_MMU=y
 CONFIG_SMP=y
-CONFIG_FPU=y
-CONFIG_RISCV_ISA_C=y
-CONFIG_RISCV_SBI=y
-CONFIG_SOC_VIRT=y
 CONFIG_PRINTK=y
 CONFIG_TTY=y
 CONFIG_SERIAL_8250=y
@@ -128,4 +128,4 @@ fi
 if [[ $arch == x86_64 ]]; then
     "$obj/usr/gen_init_cpio" "$obj/container.list" | gzip -9 > "$obj/container-initrd"
 fi
-ls -l "$obj/arch/$([[ $karch == riscv ]] && echo riscv || echo x86)/boot/$image"
+ls -l "$obj/arch/$([[ $image == Image ]] && echo $karch || echo x86)/boot/$image"

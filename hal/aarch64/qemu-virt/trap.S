@@ -245,7 +245,8 @@ el2_guest_enter:
     msr  cntvoff_el2, x17
     msr  cntv_cval_el0, x15
     msr  cntv_ctl_el0, x14
-    msr  cnthctl_el2, xzr           /* the physical counter and timer are the host's: they trap */
+    mov  x17, #KRNL_CNTHCTL_GUEST   /* the physical timer is the host's: it traps */
+    msr  cnthctl_el2, x17
     ldp  x14, x15, [x16], #16
     msr  hcr_el2, x14
     msr  vttbr_el2, x15

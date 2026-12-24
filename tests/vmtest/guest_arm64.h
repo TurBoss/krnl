@@ -8,7 +8,7 @@ constexpr uint32_t kGuestCap = abi::kVmCapNative;
 constexpr uint64_t kGuestBase = 0x40000000;
 constexpr uint64_t kDevice = 0x10000000; // nothing is mapped there
 constexpr uint64_t kRom = 0x48000000;    // the guest's memory once more, read-only
-constexpr uint64_t kIdAa64Pfr0 = 0x11;   // what the guest reads: EL0 and EL1 in AArch64
+constexpr uint64_t kActlr = 0x5A17;      // what the guest reads from ACTLR_EL1, which traps
 
 // x7 of the guest's calls: 1 = put the character x0, 2 = an interrupt came (x0 = ISR_EL1, x1 = CNTV_CTL_EL0),
 // 3 = done with x0. The image begins with the vectors of the guest.
@@ -54,6 +54,8 @@ vm_guest_start:
     str w9, [x8, #4]
     mrs x6, id_aa64pfr0_el1
     str x6, [x20, #32]
+    mrs x6, actlr_el1
+    str x6, [x20, #48]
     adr x0, vm_guest_start
     msr vbar_el1, x0
     mov x21, #0
@@ -75,7 +77,7 @@ vm_guest_start:
 3:  .asciz "Hi from VM!\n"
     .balign 8
 vm_guest_data:
-    .quad 0, 0, 0, 0, 0, 0
+    .quad 0, 0, 0, 0, 0, 0, 0
 vm_guest_end:
     .popsection
 )");
@@ -89,7 +91,9 @@ inline uint64_t virtual_count() {
 
 inline bool run_guest(abi::IoRing& ring, int32_t vm_fd, uint8_t* guest_mem, uint32_t shm_id) {
     static constexpr char kMsg[] = "Hi from VM!\n";
-    static constexpr uint64_t kEcSmc = 0x17, kIssRegister = 0x3FFC1E, kIssIdAa64Pfr0 = 0x300008; // ESR_EL2 of the exits
+    static constexpr uint64_t kEcSmc = 0x17, kIssRegister = 0x3FFC1E, kIssActlr = 0x320400; // ESR_EL2 of the exits
+    // ID_AA64PFR0_EL1 comes from the kernel: EL0 and EL1 in AArch64, and nothing of EL2, EL3, GIC, RAS, SVE, SEL2, MPAM, AMU and RME
+    static constexpr uint64_t kPfr0El1 = 0xF0, kPfr0El1Aarch64 = 0x10, kPfr0El0 = 0xF, kPfr0Hidden = 0x00F0'FFFF'FF00'FF00;
     const uint64_t data_at = static_cast<uint64_t>(vm_guest_data - vm_guest_start);
     memcpy(guest_mem, vm_guest_start, static_cast<size_t>(vm_guest_end - vm_guest_start));
     abi::VmMapReq rom{};
@@ -119,7 +123,7 @@ inline bool run_guest(abi::IoRing& ring, int32_t vm_fd, uint8_t* guest_mem, uint
         uint32_t size;
     } kStores[] = {{kDevice, 4}, {kDevice + 16, 8}, {kRom + 4, 4}}; // the last one at data_at
     constexpr uint32_t kStoreCount = sizeof(kStores) / sizeof(kStores[0]);
-    uint64_t stored[kStoreCount]{}, isr[2]{}, timer_ctl[2]{}, result = 0, id_iss = 0;
+    uint64_t stored[kStoreCount]{}, isr[2]{}, timer_ctl[2]{}, result = 0, msr_iss = 0;
     uint32_t stores = 0, exits = 0, interrupts = 0, timer_exits = 0;
     bool waited = false, done = false, limited = false, by_smc = false;
     abi::VmRun run{};
@@ -151,8 +155,8 @@ inline bool run_guest(abi::IoRing& ring, int32_t vm_fd, uint8_t* guest_mem, uint
             run.load = ex.mmio_gpa == kDevice + 4 && ex.mmio_size == 1 ? 0x80 : ex.mmio_gpa == kDevice + 8 && ex.mmio_size == 2 ? 0x8765 : 0;
             run.flags = abi::kVmRunMmio;
         } else if (ex.reason == abi::kVmExitMsr && !ex.mmio_write) {
-            id_iss = ex.esr & kIssRegister;
-            run.load = kIdAa64Pfr0;
+            msr_iss = ex.esr & kIssRegister;
+            run.load = kActlr;
             run.flags = abi::kVmRunMmio;
         } else if (ex.reason == abi::kVmExitHlt) {
             waited = true;
@@ -174,15 +178,15 @@ inline bool run_guest(abi::IoRing& ring, int32_t vm_fd, uint8_t* guest_mem, uint
     }
 
     const uint64_t ended = virtual_count();
-    uint64_t data[6];
+    uint64_t data[7];
     memcpy(data, guest_mem + data_at, sizeof(data));
     printf("[vmtest] exits=%u waited=%u limited=%u by_smc=%u timer_exits=%u result=0x%llx isr=0x%llx,0x%llx timer=0x%llx,0x%llx "
-           "magic=0x%llx,0x%llx loads=0x%llx,0x%llx id=0x%llx stores=0x%llx,0x%llx,0x%llx serial=\"%s\"\n", exits, waited, limited, by_smc, timer_exits,
+           "magic=0x%llx,0x%llx loads=0x%llx,0x%llx id=0x%llx actlr=0x%llx stores=0x%llx,0x%llx,0x%llx serial=\"%s\"\n", exits, waited, limited, by_smc, timer_exits,
            static_cast<unsigned long long>(result), static_cast<unsigned long long>(isr[0]), static_cast<unsigned long long>(isr[1]),
            static_cast<unsigned long long>(timer_ctl[0]), static_cast<unsigned long long>(timer_ctl[1]),
            static_cast<unsigned long long>(data[0]), static_cast<unsigned long long>(data[5]),
            static_cast<unsigned long long>(data[1]), static_cast<unsigned long long>(data[2]),
-           static_cast<unsigned long long>(data[4]), static_cast<unsigned long long>(stored[0]),
+           static_cast<unsigned long long>(data[4]), static_cast<unsigned long long>(data[6]), static_cast<unsigned long long>(stored[0]),
            static_cast<unsigned long long>(stored[1]), static_cast<unsigned long long>(stored[2]), serial_out);
     // The guest's count began at 0, and the host's own went on
     const bool counts = data[3] < 10 * second && ended >= began && ended - began < 100 * second;
@@ -191,7 +195,7 @@ inline bool run_guest(abi::IoRing& ring, int32_t vm_fd, uint8_t* guest_mem, uint
                static_cast<unsigned long long>(began), static_cast<unsigned long long>(ended));
     return waited && limited && by_smc && timer_exits && result == 0x1337 && isr[0] == 0x80 && isr[1] == 0x80 && timer_ctl[0] == 0 &&
            timer_ctl[1] == 5 && counts && data[0] == 0xCAFEBABE && data[1] == ~0x7Full && data[2] == 0xFFFF8765 &&
-           data[4] == kIdAa64Pfr0 && id_iss == kIssIdAa64Pfr0 && stored[0] == 0xCAFEBABE && stored[1] == 0xFFFF8765 &&
+           (data[4] & kPfr0El1) == kPfr0El1Aarch64 && (data[4] & kPfr0El0) && !(data[4] & kPfr0Hidden) && data[6] == kActlr && msr_iss == kIssActlr && stored[0] == 0xCAFEBABE && stored[1] == 0xFFFF8765 &&
            data[5] == 0xCAFEBABE && stored[2] == 0xCAFEBABE &&
            strcmp(serial_out, kMsg) == 0;
 }

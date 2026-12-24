@@ -69,7 +69,16 @@ between the host and the guest in a block of the vCPU, which it reads and writes
 cleans that block before the call and drops its cached copy afterwards. FP and SIMD registers are switched by the kernel.
 While a guest runs, `HCR_EL2` routes the host's interrupts to EL2 (they end the run and stay pending for the host)
 and traps WFI, SMC, the ID registers, `ACTLR_EL1`, IMPLEMENTATION DEFINED registers and cache instructions by set and
-way; `MDCR_EL2` traps the debug and PMU registers, `CNTHCTL_EL2` the physical counter and timer, which are the host's.
+way; `MDCR_EL2` traps the debug and PMU registers, `CNTHCTL_EL2` the physical timer, which is the host's. The guest
+reads the physical counter (`CNTPCT_EL0`) without an exit: it is the host's count, and `VmCaps::counter_hz` its rate.
+
+The kernel answers reads of the ID registers itself (op0 3, op1 0, CRn 0, CRm 1 to 7), as a caller cannot read those of
+the host: the guest gets the host's value of the fields in the list of
+[hal/common/arm_guest_id.h](../hal/common/arm_guest_id.h), and zero for all other fields and registers. So it sees
+what the CPU has of instructions, FP and SIMD, of the memory model (granules, ASIDs, PAN, hardware access flags; the
+physical address range is that of the second stage) and the number of breakpoints, but not what the stub does not
+switch or EL1 would need EL2 for: EL2 and EL3, AArch32 at EL1, the system registers of a GIC, RAS, SVE, SME, MPAM, AMU,
+MTE, pointer authentication, LS64, the PMU, SPE, trace, LORegions, WFxT, MOPS and the extended control registers.
 
 The second stage has a granule of 4 KiB with pages of 4 KiB and 2 MiB, three levels from level 1, and as many bits of
 guest physical address as the CPU has of physical address, at most 40. The host's translations are those of VMID 0 and
@@ -82,7 +91,7 @@ executed already needs the caller's own cache maintenance.
 |---|---|---|
 | `kVmExitVmmcall` | HVC and SMC, with `x[]` = x0 .. x7; `esr` tells which | the call (PSCI of the guest); results in `x[]` with `kVmRunGprs` |
 | `kVmExitMmio` | a load or store where nothing is mapped, or a store to read-only memory | `mmio_size`, `mmio_write`, `mmio_data` tell it; `kVmRunMmio` completes it (`load` for a load) and steps over the instruction |
-| `kVmExitMsr` | MRS, MSR or a system instruction that traps (`esr` has the register, `mmio_write` and `mmio_data` an MSR) | emulates it; `kVmRunMmio` completes it (`load` for MRS) |
+| `kVmExitMsr` | MRS, MSR or a system instruction that traps, but no read of an ID register (`esr` has the register, `mmio_write` and `mmio_data` an MSR) | emulates it; `kVmRunMmio` completes it (`load` for MRS). For an undefined instruction it sets the registers of the exception instead (`kVmSetRegs`) |
 | `kVmExitHlt` | WFI | waits for what it would inject |
 | `kVmExitIntr` | a host interrupt, `limit_us`, `kVmKick`, the guest's virtual timer | looks at `timer_fired`, runs again |
 | `kVmExitVendor` | all else (an SError as well) | `esr`, `far`, `hpfar` |
@@ -97,18 +106,22 @@ Interrupts are the two lines of the CPU as levels: `irq_set` and `irq_clear` wit
 has its GIC, so its accesses exit. A guest uses the virtual timer (`cntv_ctl_el0`, `cntv_cval_el0` and `cntvoff` of
 `VmRegs`). Its interrupt, PPI 27 of the host, ends the run, and `timer_fired` of every exit tells whether the timer's
 output is high; as long as it is, the host keeps PPI 27 disabled so that the guest can run and lower it. The host
-itself uses the physical timer and reads the virtual count with an offset of 0, which the stub restores.
+itself uses the physical timer and reads the virtual count with an offset of 0, which the stub restores. While the
+caller does not run the guest (WFI), the virtual timer does not interrupt: the caller takes its registers
+(`kVmGetRegs`) and waits itself. A guest that uses the physical timer has it from the caller: its registers
+(`CNTP_CTL_EL0`, `CNTP_CVAL_EL0`, `CNTP_TVAL_EL0`) exit with `kVmExitMsr`.
+
+[vrtl's AArch64 machine](vrtl.md#the-aarch64-machine) is the user of it: PSCI, a GICv2 and devices in user space.
 
 Test it in QEMU with `make ARCH=aarch64 run QEMU_EXTRA='-machine virt,virtualization=on'` (also with
 `gic-version=3`); without the option the kernel starts in EL1 and `vmtest` prints `SKIP`.
 `scripts/test-kexec.py --arm64 2 --el2` runs the guest again after each `kexec`.
 
 Not there yet: a GIC for guests in the kernel (list registers, the virtual CPU interface), VMIDs per VM, SVE, pointer
-authentication and memory tagging in guests (their ID registers trap, so the caller can hide them, but it has no way
-yet to read the host's ID registers), AArch32 at EL1, more than 40 bits of guest physical address, device memory in a
+authentication and memory tagging in guests (the ID registers hide them), AArch32 at EL1, more than 40 bits of guest physical address, device memory in a
 guest, PCI passthrough, guests on Apple hosts, and a CPU that comes back from a PSCI power-down state (the stub is
-not installed again, and `kVmRun` fails on that CPU from then on). Tested in QEMU (TCG) only, with `-cpu cortex-a57` and `-cpu max`, GICv2 and GICv3, and one
-vCPU. QEMU has no caches and no TLB conflicts, so these parts have not been tested: the cache maintenance around the
+not installed again, and `kVmRun` fails on that CPU from then on). Tested in QEMU (TCG) only, with `-cpu cortex-a57` and `-cpu max`, GICv2 and GICv3 (vrtl's
+machine with up to four vCPUs on GICv2 only). QEMU has no caches and no TLB conflicts, so these parts have not been tested: the cache maintenance around the
 stub and for executed pages, the answer to a TLB conflict abort (flush and run again) after a page of 2 MiB became a
 table, and the start of a secondary CPU in EL2 through the Raspberry Pi 4 spin table. The boot code now also sets up
 `ICC_SRE_EL2`, `MDCR_EL2`, `HSTR_EL2`, `SCTLR_EL2` and `VTTBR_EL2` when it starts in EL2, which QEMU does not need.

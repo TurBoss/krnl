@@ -5,15 +5,13 @@
 #pragma once
 
 #include "fdt_cpus.h"
+#include "hw/arm_psci.h"
 #include "percpu.h"
 
 namespace hal::psci {
 
-inline constexpr uint64_t kVersion = 0x84000000u, kFeatures = 0x8400000Au;
-inline constexpr uint64_t kSystemOff = 0x84000008u, kSystemReset = 0x84000009u;
-inline constexpr uint64_t kCpuSuspend = 0xC4000001u, kCpuOn = 0xC4000003u;
-
-inline constexpr uint64_t kCpuOff = 0x84000002u, kAffinityInfo = 0xC4000004u;
+using hw::psci::kVersion, hw::psci::kFeatures, hw::psci::kSystemOff, hw::psci::kSystemReset, hw::psci::kCpuSuspend, hw::psci::kCpuOn;
+using hw::psci::kCpuOff, hw::psci::kAffinityInfo;
 
 struct State {
     IdleState info;

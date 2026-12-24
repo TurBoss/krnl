@@ -37,7 +37,11 @@ bool Vm::query(abi::VmCaps& caps) {
     return vm.op(abi::kVmQuery, &caps) == 0;
 }
 
+// A shared memory object has a length of 32 bits (abi::Sqe::len)
+constexpr uint64_t kMostShm = 0xFFFFF000u;
+
 bool Vm::create_memory(uint64_t bytes, Memory& m) {
+    if (bytes > kMostShm) return false;
     const bool lazy = _caps.backend != abi::kVmBackendVm86; // which has no exits for missing pages
     const int32_t shm = usr::ring_call(_ring, usr::make_sqe(abi::OpCode::kShmCreate, 0, 0, static_cast<uint32_t>(bytes), lazy ? abi::kShmLazy : 0u, 1));
     if (shm <= 0) return false;
@@ -121,6 +125,7 @@ bool Vm::create(uint64_t bytes, bool user, uint64_t base) {
         fprintf(stderr, "vrtl: %s is limited to %llu KiB of memory\n", abi::vm_backend_name(_caps.backend), static_cast<unsigned long long>(_caps.max_gpa >> 10));
         return false;
     }
+    if (bytes > kMostShm) return fputs("vrtl: the memory of a guest is limited to 4 GiB less a page\n", stderr), false;
     const int32_t fd = op(abi::kVmCreate, reinterpret_cast<void*>(user ? uintptr_t{abi::kVmCreateUser32} : 0));
     if (fd < 0) {
         fprintf(stderr, "vrtl: cannot create a VM: error %d%s\n", fd, fd == abi::kErrPerm ? " (only root may)" : "");

@@ -4,6 +4,7 @@
 
 #include "hal/hal.h"
 #include "hal/fdt.h"
+#include "hw/uart16550.h"
 #include "abi/endian.h"
 #include "abi/vdso.h"
 #include "abi/ring.h"
@@ -211,11 +212,13 @@ constexpr uint32_t kUartIrq = kPine ? 32 : kRaspi4 ? 153 : kRk3326 ? 49 : 33;
 hal::arm::Gic g_gic;
 uintptr_t g_uart_base = kUartBase;
 uint32_t g_uart_irq = kUartIrq;
+uint32_t g_uart_shift = 0, g_uart_width = 1; // of a 16550: the distance of its registers and the bytes of an access
 [[maybe_unused]] uint32_t g_console_kind = kRk3326 ? abi::kConsoleDwApbMmio
                                          : kAppleSilicon ? abi::kConsoleAppleS5lMmio
                                          : abi::kConsolePl011Mmio;
 uint32_t g_ecam_buses = (kPine || kRaspi4 || kRk3326 || kAppleSilicon) ? 0 : 256;
 uintptr_t g_ecam_base = (kPine || kRaspi4 || kRk3326 || kAppleSilicon) ? 0 : 0x4010000000ULL;
+uintptr_t g_pci_io = 0; // where port 0 of PCI I/O space is in memory, 0: nowhere
 uintptr_t g_virtio_mmio_base = (kPine || kRaspi4 || kRk3326 || kAppleSilicon) ? 0 : 0x0a000000ULL;
 hal::PlatformDevice g_fdt_devs[32]{};
 size_t g_fdt_dev_count = 0;
@@ -303,6 +306,16 @@ void uart_putc_raw(char c) {
         return;
     }
 #endif
+    if (g_console_kind == abi::kConsole16550Mmio || g_console_kind == abi::kConsoleDwApbMmio) {
+        const auto reg = [](uint32_t n) { return g_uart_base + (static_cast<uintptr_t>(n) << g_uart_shift); };
+        const auto status = [&reg] {
+            return g_uart_width == 4 ? mmio_read32(reg(hw::kUartLsr)) : *reinterpret_cast<volatile uint8_t*>(reg(hw::kUartLsr));
+        };
+        for (uint32_t i = 0; i < 1000000u && !(status() & hw::kUartLsrThre); ++i) {}
+        if (g_uart_width == 4) mmio_write32(reg(hw::kUartThr), static_cast<uint8_t>(c));
+        else *reinterpret_cast<volatile uint8_t*>(reg(hw::kUartThr)) = static_cast<uint8_t>(c);
+        return;
+    }
     hal::pl011::putc_raw(g_uart_base, c);
 }
 
@@ -390,6 +403,7 @@ void discover_dtb_memory(uintptr_t dtb_addr) {
         if (!kPine && !kRaspi4 && !kRk3326 && !kAppleSilicon && hal::fdt::discover_ecam(fdt, ecam)) {
             g_ecam_base = static_cast<uintptr_t>(ecam.base);
             g_ecam_buses = ecam.buses;
+            if (ecam.io_size) g_pci_io = static_cast<uintptr_t>(ecam.io_cpu - ecam.io_bus);
         }
         hal::fdt::DiscoveredUart uart{};
         if (hal::fdt::discover_stdout_uart(fdt, uart)) {
@@ -604,10 +618,10 @@ void map_ram() {
 
     g_direct_l0[0] = PageFmt{}.table(ptr_phys(&g_direct_l1[0]));
     hal::map_direct(g_mem, g_direct_l0, kIdentityMax >> 30, end, PageFmt{});
-    // Configuration space above the device gigabyte.
+    // Configuration space: the device gigabyte has it, or it is mapped above it.
     const uint64_t ecam_end = g_ecam_base + (static_cast<uint64_t>(g_ecam_buses) << 20);
-    if (g_ecam_base >= kGiB && ecam_end <= kDirectMax) {
-        for (uint64_t pa = g_ecam_base & ~(kGiB - 1u); pa < ecam_end; pa += kGiB) {
+    if (g_ecam_base && ecam_end <= kDirectMax) {
+        for (uint64_t pa = g_ecam_base & ~(kGiB - 1u); pa >= kGiB && pa < ecam_end; pa += kGiB) {
             uint64_t& root = g_direct_l0[pa >> 39];
             if (root == 0) {
                 void* t = g_mem.alloc(4096, end);
@@ -895,6 +909,7 @@ bool discover_acpi(uintptr_t blob_pa, const hal::fdt::FdtView* fdt) {
             g_console_kind = abi::kConsolePl011Mmio;
         } else if (g_acpi.spcr_access_size >= 3u) {
             g_console_kind = abi::kConsoleDwApbMmio;
+            g_uart_shift = 2, g_uart_width = 4;
         } else {
             g_console_kind = abi::kConsole16550Mmio;
         }
@@ -1182,6 +1197,7 @@ bool vm_query_op(abi::VmCaps* out) {
     out->caps = abi::kVmCapNative | abi::kVmCapNestedPaging | abi::kVmCapIrqInject;
     out->max_vcpus = ~0u;
     out->max_gpa = g_hyp.max_gpa();
+    out->counter_hz = timer_freq();
     return true;
 }
 
@@ -1639,6 +1655,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
         if (!kPine && !kRaspi4 && hal::fdt::discover_stdout_uart(fdt, uart)) {
             g_uart_base = kDirectBase + static_cast<uintptr_t>(uart.base);
             if (uart.irq) g_uart_irq = uart.irq;
+            g_uart_shift = uart.reg_shift, g_uart_width = uart.reg_io_width;
             if (uart.kind == hal::fdt::UartKind::kDwApb) g_console_kind = abi::kConsoleDwApbMmio;
             else if (uart.kind == hal::fdt::UartKind::kNs16550) g_console_kind = abi::kConsole16550Mmio;
             else if (uart.kind == hal::fdt::UartKind::kAppleS5l) {
@@ -1982,6 +1999,7 @@ extern "C" [[noreturn]] void hal_main(uintptr_t dtb_addr, uint64_t el2) {
 #endif
         .dev_vbase = kDevVirtBase,
         .dev_vsize = kDevVirtSize,
+        .pci_io_phys = g_pci_io,
 #ifdef KRNL_RASPI4B
         .pci_mem_phys = g_raspi_pcie.link_up ? (raspi4b::kPcieCpuWindow - raspi4b::kPcieBusWindow) : 0,
 #elif defined(KRNL_APPLE_SILICON)

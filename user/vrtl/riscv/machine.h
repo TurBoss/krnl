@@ -4,20 +4,16 @@
 
 #pragma once
 
-#include "console.h"
+#include "board.h"
 #include "hart.h"
-#include "image.h"
-#include "pci.h"
 #include "plic.h"
-#include "stop.h"
-#include "uart.h"
 
 #include <memory>
 #include <vector>
 
 namespace vrtl {
 
-class Machine final : public IrqSink {
+class Machine final : public Board {
 public:
     using Stop = vrtl::Stop;
     static const char* stop_name(Stop s) { return vrtl::stop_name(s); }
@@ -31,34 +27,22 @@ public:
     Machine(Vm& vm, Console& console, PciBus& pci, uint32_t harts);
     // Puts the kernel, the initial RAM disk and the device tree into memory, and hart 0 at the entry; prints why not.
     bool load(const Image& kernel, const Image& initrd, const char* cmdline);
-    Stop run();
-    void stop(Stop why); // from any thread; the first reason counts
-    bool stopped() const { return __atomic_load_n(&_stop, __ATOMIC_RELAXED) != Stop::kNone; }
 
     uint32_t harts() const { return static_cast<uint32_t>(_harts.size()); }
     Hart& hart(uint32_t i) { return *_harts[i]; }
 
-    // For the harts: a load or store of a device, or of nothing; console output of the SBI
+    // For the harts: a load or store of a device, or of nothing
     uint64_t device(uint64_t gpa, bool write, uint32_t bytes, uint64_t v);
-    void console_write(const uint8_t* p, size_t n);
-
-    void message(uint64_t, uint32_t) override {} // there is no controller for message-signaled interrupts
-    void lines_changed() override;
 
 private:
-    std::vector<uint8_t> device_tree(const char* cmdline, uint64_t initrd, uint64_t initrd_bytes) const;
-    void update_lines(); // with the mutex
+    std::vector<uint8_t> device_tree(const char* cmdline, const Image& initrd) const;
+    bool start_cpus() override;
+    void signal_cpus() override;
+    void join_cpus() override;
+    void update_lines() override;
 
-    Vm& _vm;
-    Console& _console;
-    PciBus& _pci;
     std::vector<std::unique_ptr<Hart>> _harts;
-    Mutex _mutex; // for the devices below
     Plic _plic;
-    Uart _uart{_console, false};
-    Waker _waker; // of the thread of the console
-    bool _full = false; // input waits for room in the UART
-    Stop _stop = Stop::kNone;
 };
 
 } // namespace vrtl

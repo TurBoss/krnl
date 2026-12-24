@@ -298,6 +298,14 @@ def test_smp(console, peer):
                (b"--disk /dev/blk1 " if PC else b"") + b"--net user --publish " + ports + b" --publish " + ports + b"/udp", 4, PC)
 
 
+def test_undefined(console, _peer):
+    """AArch64: a kernel that reads a register of the PMU, which guests do not have, gets the exception of an undefined instruction."""
+    console.send(b"vrtl --kernel /bare\r")
+    if b"guest: undefined instruction OK" not in console.expect(b"vrtl: guest powered off"):
+        raise RuntimeError("The guest did not get the exception")
+    console.receive()
+
+
 def test_krnl(console, peer):
     console.send(b"vrtl -m 128 --smp 2 --kernel /krnl --disk /guest.img,ro --9p host=/,ro " + (b"--net user" if peer else b"") + b" --append 'guest=1 root=/dev/blk0'\r")
     console.expect(b"\r$ \x1b[K", 60)
@@ -378,6 +386,11 @@ def qemu(kernel, disk, options, forward):
                 "-serial", "stdio", "-monitor", "none", "-no-reboot", "-bios", "default", "-global", "virtio-mmio.force-legacy=false",
                 "-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", "virtio-blk-device,drive=hd0",
                 "-netdev", net, "-device", "virtio-net-device,netdev=net0", "-kernel", kernel, "-append", "root=/dev/blk0"]
+    elif options.arch == "aarch64":  # emulated, with EL2 and a GICv2
+        args = ["qemu-system-aarch64", "-machine", "virt,virtualization=on", "-cpu", options.cpu, "-smp", "4", "-m", "1G", "-display", "none",
+                "-serial", "stdio", "-monitor", "none", "-no-reboot", "-global", "virtio-mmio.force-legacy=false",
+                "-drive", f"file={disk},format=raw,if=none,id=hd0", "-device", "virtio-blk-device,drive=hd0",
+                "-netdev", net, "-device", "virtio-net-device,netdev=net0", "-kernel", kernel, "-append", "root=/dev/blk0"]
     else:
         args = ["qemu-system-x86_64", "-accel", options.accel, "-cpu", options.cpu, "-smp", "4", "-m", "512M", "-display", "none",
                 "-serial", "stdio", "-monitor", "none", "-no-reboot",
@@ -441,9 +454,9 @@ def make_disk(path, contents, size):
 def test(options, directory):
     arch = options.arch
     global PC
-    pc = PC = arch != "riscv64"
+    pc = PC = arch not in ("riscv64", "aarch64")
     protected = arch != "x86" or options.bochs
-    build = Path("build") / {"x86_64": "x86_64-efi", "x86": "x86-pc-bios", "riscv64": "riscv64-qemu-virt"}[arch]
+    build = Path("build") / {"x86_64": "x86_64-efi", "x86": "x86-pc-bios", "riscv64": "riscv64-qemu-virt", "aarch64": "aarch64-qemu-virt"}[arch]
     root = directory / "root"
     (root / "bin").mkdir(parents=True)
     for tool in ("vrtl", "cat", "cp", "mkdir", "sleep"):
@@ -462,6 +475,10 @@ def test(options, directory):
         subprocess.run(["nasm", "-f", "bin", "-o", root / "dos/MOUSETST.COM", "tests/vrtl/mousetest.asm"], check=True)
     kernel = build / ("krnl.bzImage" if arch == "x86_64" else "krnl.elf")
     tests = [test_interface, test_dos] if pc else [test_interface]
+    if arch == "aarch64":
+        subprocess.run(["clang", "--target=aarch64-none-elf", "-nostdlib", "-static", "-fuse-ld=lld", "-Wl,--image-base=0x40000000", "-Wl,--build-id=none",
+                        "-o", root / "bare", "tests/vrtl/arm64_guest.S"], check=True)
+        tests.append(test_undefined)
     if protected:
         if options.linux:
             shutil.copyfile(options.linux, root / "linux")
@@ -503,18 +520,20 @@ def test(options, directory):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arch", choices=("x86", "x86_64", "riscv64"), default="x86_64", help="x86 tests the VM86 backend, with --bochs also VT-x; riscv64 the H extension as QEMU emulates it")
+    parser.add_argument("--arch", choices=("x86", "x86_64", "riscv64", "aarch64"), default="x86_64",
+                        help="x86 tests the VM86 backend, with --bochs also VT-x; riscv64 the H extension and aarch64 EL2 as QEMU emulates them")
     parser.add_argument("--linux", help="also start this 32-bit Linux bzImage, built with tests/vrtl/init.c as its /init")
-    parser.add_argument("--linux64", help="also start this x86_64 one with several CPUs")
+    parser.add_argument("--linux64", help="also start this 64-bit one of the architecture with several CPUs")
     parser.add_argument("--image", help="also run programs of this container image, a directory with Alpine Linux")
-    parser.add_argument("--only", choices=("interface", "dos", "linux", "smp", "share", "container", "krnl", "bridge", "screen"), help="run one of the tests")
+    parser.add_argument("--only", choices=("interface", "dos", "undefined", "linux", "smp", "share", "container", "krnl", "bridge", "screen"), help="run one of the tests")
     parser.add_argument("--accel", default="kvm")
-    parser.add_argument("--cpu", default="host")
+    parser.add_argument("--cpu", help="QEMU's CPU model: host by default, for aarch64 cortex-a57")
     parser.add_argument("--bochs", metavar="PROGRAM", help="run this Bochs instead of QEMU")
     parser.add_argument("--bochs-cpu", help="its CPU model: one with EPT, for x86 one without")
     parser.add_argument("--bochs-display", default="nogui", help="its display library")
     parser.add_argument("--grub", default="/usr/lib64/grub/i386-pc", help="GRUB's modules for --bochs")
     options = parser.parse_args()
+    options.cpu = options.cpu or ("cortex-a57" if options.arch == "aarch64" else "host")
     options.bochs_cpu = options.bochs_cpu or ("corei7_sandy_bridge_2600k" if options.arch == "x86_64" else "core_duo_t2400_yonah")
     with tempfile.TemporaryDirectory(dir="tmp") as work:
         test(options, Path(work).resolve())
