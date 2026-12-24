@@ -33,6 +33,10 @@ enum : uint16_t {
     kSqrtIeee = 106, kFltToInt = 107, kIntToFlt = 108, kUintToFlt = 109, kSin = 110, kCos = 111, kAshrInt = 112,
     kLshrInt = 113, kLshlInt = 114, kMulloInt = 115, kMulhiInt = 116, kMulloUint = 117, kMulhiUint = 118,
     kRecipInt = 119, kRecipUint = 120, kFltToUint = 121,
+    kMaxDx10 = 5, kMinDx10 = 6, kSetEDx10 = 12, kSetGtDx10 = 13, kSetGeDx10 = 14, kSetNeDx10 = 15,
+    kPredSetGtUint = 30, kPredSetGeUint = 31, kKillGtUint = 64, kKillGeUint = 65, kPredSetEInt = 66,
+    kPredSetGtInt = 67, kPredSetGeInt = 68, kPredSetNeInt = 69, kKillEInt = 70, kKillGtInt = 71, kKillGeInt = 72,
+    kKillNeInt = 73,
 };
 // OP3 instructions (ALU_DWORD1_OP3 ALU_INST)
 enum : uint16_t {
@@ -43,10 +47,16 @@ enum : uint16_t {
 // CF instructions (CF_DWORD1 and CF_ALLOC_EXPORT_DWORD1 CF_INST; CF_ALU_DWORD1 CF_INST)
 enum : uint32_t { kCfNop = 0, kCfTex = 1, kCfVtx = 2, kCfVtxTc = 3, kCfCallFs = 19, kCfReturn = 20, kCfExport = 39,
                   kCfExportDone = 40 };
-constexpr uint32_t kCfAlu = 8;
+enum : uint32_t { kCfLoopStart = 4, kCfLoopEnd = 5, kCfLoopStartDx10 = 6, kCfLoopStartNoAl = 7, kCfLoopContinue = 8,
+                  kCfLoopBreak = 9, kCfJump = 10, kCfPush = 11, kCfElse = 13, kCfPop = 14, kCfCall = 18 };
+constexpr uint32_t kCfAlu = 8, kCfAluPushBefore = 9, kCfAluPopAfter = 10, kCfAluPop2After = 11, kCfAluContinue = 13,
+                   kCfAluBreak = 14, kCfAluElseAfter = 15;
 // TEX instructions (TEX_DWORD0 TEX_INST)
 enum : uint8_t { kTexLd = 3, kTexSample = 16, kTexSampleL = 17, kTexSampleLb = 18, kTexSampleLz = 19,
                  kTexSampleG = 20 };
+enum : uint8_t { kTexGetResinfo = 4, kTexGetCompLod = 6, kTexGetGradH = 7, kTexGetGradV = 8, kTexSetGradH = 11,
+                 kTexSetGradV = 12, kTexSampleC = 24, kTexSampleCL = 25, kTexSampleCLb = 26, kTexSampleCLz = 27,
+                 kTexSampleCG = 28 };
 enum class Export : uint8_t { kPixel = 0, kPos = 1, kParam = 2 };
 
 struct Src {
@@ -54,6 +64,7 @@ struct Src {
     uint8_t chan = 0;
     bool neg = false, abs = false;
     uint32_t value = 0; // of a literal
+    bool rel = false;   // SRC*_REL: GPR plus AR.X, constant plus the AR element of Alu::index_mode
 };
 inline Src gpr(uint32_t r, uint32_t c) { return {static_cast<uint16_t>(r), static_cast<uint8_t>(c), false, false, 0}; }
 inline Src cfile(uint32_t i, uint32_t c) {
@@ -79,6 +90,11 @@ struct Alu {
     uint8_t omod = 0; // OP2: 1 *2, 2 *4, 3 /2
     uint8_t nsrc = 0;
     Src src[3];
+    bool dst_rel = false;
+    uint8_t index_mode = 0; // INDEX_AR_X..W, 4 the loop index
+    uint8_t pred_sel = 0;
+    bool update_exec = false, update_pred = false;
+    uint8_t rel_span = 1; // GPRs from the base on that relative operands may reach
 };
 
 // One texture or vertex fetch (128 bits)
@@ -94,6 +110,10 @@ struct Fetch {
     bool signed_comp = false;                       // VTX FORMAT_COMP_ALL
     uint16_t offset = 0;                            // VTX bytes into the element
     uint8_t mega = 16;                              // VTX MEGA_FETCH_COUNT + 1
+    uint8_t fetch_type = 0;                         // VTX FETCH_TYPE: 0 vertex, 1 instance, 2 no index offset
+    bool srf_mode = false;                          // VTX SRF_MODE_ALL: signed normalized without -1 clamp
+    bool whole_quad = false;                        // TEX FETCH_WHOLE_QUAD
+    int8_t texel_off[3] = {};                       // TEX OFFSET_X/Y/Z, S3.1 half texels
 };
 
 inline bool op_trans_only(const Alu& a) {
@@ -112,8 +132,24 @@ inline bool op_vector_only(const Alu& a) {
     return !a.op3 && (a.inst == kDot4 || a.inst == kDot4Ieee || a.inst == kCube || a.inst == kMax4 ||
                       a.inst == kMova || a.inst == kMovaFloor || a.inst == kMovaInt || a.inst == kMovaGprInt);
 }
-inline bool op_kill(const Alu& a) { return !a.op3 && a.inst >= kKillE && a.inst <= kKillNe; }
-inline bool op_pred(const Alu& a) { return !a.op3 && a.inst >= kPredSetE && a.inst <= 43; }
+inline bool op_kill(const Alu& a) {
+    return !a.op3 && ((a.inst >= kKillE && a.inst <= kKillNe) || a.inst == kKillGtUint || a.inst == kKillGeUint ||
+                      (a.inst >= kKillEInt && a.inst <= kKillNeInt));
+}
+inline bool op_pred(const Alu& a) {
+    return !a.op3 && ((a.inst >= kPredSetGtUint && a.inst <= 43) || (a.inst >= kPredSetEInt && a.inst <= kPredSetNeInt) ||
+                      (a.inst >= 74 && a.inst <= 79));
+}
+inline bool op_mova(const Alu& a) {
+    return !a.op3 && (a.inst == kMova || a.inst == kMovaFloor || a.inst == kMovaInt || a.inst == kMovaGprInt);
+}
+// Uses AR: relative GPR operands always index with AR.X, constants with the INDEX_MODE element
+inline bool uses_ar(const Alu& a) {
+    if (a.index_mode >= 4) return false;
+    for (uint32_t i = 0; i < a.nsrc; ++i)
+        if (a.src[i].rel) return true;
+    return a.dst_rel;
+}
 inline bool is_gpr(uint16_t sel) { return sel < kGprs; }
 inline bool is_const(uint16_t sel) { return sel >= 128 && sel != kSrcPv && sel != kSrcPs; }
 
@@ -122,6 +158,7 @@ struct Ports {
     int16_t gpr[3][4];
     uint16_t cf_sel[4] = {};
     uint8_t cf_chan[4] = {}, ncf = 0;
+    bool pairs = false; // R700 ISA 4.7.5: two pairs Cn.xy / Cn.zw instead of four elements
     Ports() { __builtin_memset(gpr, 0xff, sizeof(gpr)); }
     bool reserve_gpr(uint16_t sel, uint8_t chan, uint32_t cycle) {
         int16_t& r = gpr[cycle][chan];
@@ -129,9 +166,10 @@ struct Ports {
         return r == sel;
     }
     bool reserve_cfile(uint16_t sel, uint8_t chan) {
+        if (pairs) chan = static_cast<uint8_t>(chan >> 1);
         for (uint32_t i = 0; i < ncf; ++i)
             if (cf_sel[i] == sel && cf_chan[i] == chan) return true;
-        if (ncf == 4) return false;
+        if (ncf == (pairs ? 2 : 4)) return false;
         cf_sel[ncf] = sel, cf_chan[ncf++] = chan;
         return true;
     }
@@ -178,9 +216,9 @@ public:
         if (cur_ != kAluClause) close(), cur_ = kAluClause;
         ops_.push(a);
         for (uint32_t i = 0; i < a.nsrc; ++i)
-            if (is_gpr(a.src[i].sel)) use(a.src[i].sel);
+            if (is_gpr(a.src[i].sel)) use(a.src[i].sel + (a.src[i].rel ? a.rel_span - 1u : 0u));
             else if (a.src[i].sel == kSrcPv || a.src[i].sel == kSrcPs) error_ = true; // groups are the assembler's
-        use(a.dst);
+        use(a.dst + (a.dst_rel ? a.rel_span - 1u : 0u));
         if (op_kill(a)) close(); // R600 ISA 4.8.2: a KILL ends its clause
     }
     void op1(uint16_t inst, uint32_t dst, uint32_t chan, Src a, bool clamp = false) {
@@ -218,24 +256,28 @@ public:
     }
     void fetch(const Fetch& f, bool vertex) {
         const uint8_t kind = vertex ? kVtxClause : kTexClause;
-        if (cur_ != kind || fetches_ == (chip_ == Chip::kR700 ? 16u : 8u)) close(), cur_ = kind;
+        // A fetch does not read the result of an earlier one of its clause
+        const bool dep = cur_ == kind && (f.src & 0x7fu) < kGprs && bit(fetch_written_, f.src & 0x7fu, 0);
+        if (cur_ != kind || fetches_ == (chip_ == Chip::kR700 ? 16u : 8u) || dep) close(), cur_ = kind;
+        if (vertex || (f.inst != kTexSetGradH && f.inst != kTexSetGradV)) set_bit(fetch_written_, f.dst & 0x7fu, 0);
         if (!fetches_) fetch_at_ = static_cast<uint32_t>(store_.size());
         ++fetches_;
         uint32_t w[4] = {};
         if (vertex) {
             w[0] = uint32_t{f.resource} << 8 | (f.src & 0x7fu) << 16 | uint32_t{f.src_sel[0] & 3u} << 24 |
-                   uint32_t((f.mega ? f.mega : 1) - 1u) << 26;
+                   uint32_t((f.mega ? f.mega : 1) - 1u) << 26 | uint32_t{f.fetch_type & 3u} << 5;
             w[1] = (f.dst & 0x7fu) | uint32_t{f.dst_sel[0]} << 9 | uint32_t{f.dst_sel[1]} << 12 |
                    uint32_t{f.dst_sel[2]} << 15 | uint32_t{f.dst_sel[3]} << 18 | uint32_t{f.format & 0x3fu} << 22 |
-                   uint32_t{f.num_format & 3u} << 28 | uint32_t{f.signed_comp} << 30;
+                   uint32_t{f.num_format & 3u} << 28 | uint32_t{f.signed_comp} << 30 | uint32_t{f.srf_mode} << 31;
             w[2] = f.offset | 1u << 19; // MEGA_FETCH: each fetch reads its own bytes
         } else {
-            w[0] = f.inst | uint32_t{f.resource} << 8 | (f.src & 0x7fu) << 16;
+            w[0] = f.inst | uint32_t{f.whole_quad} << 7 | uint32_t{f.resource} << 8 | (f.src & 0x7fu) << 16;
             w[1] = (f.dst & 0x7fu) | uint32_t{f.dst_sel[0]} << 9 | uint32_t{f.dst_sel[1]} << 12 |
                    uint32_t{f.dst_sel[2]} << 15 | uint32_t{f.dst_sel[3]} << 18 | uint32_t{f.lod_bias & 0x7fu} << 21;
             for (uint32_t c = 0; c < 4; ++c) w[1] |= uint32_t{f.normalized[c]} << (28 + c);
             w[2] = (f.sampler & 0x1fu) << 15 | uint32_t{f.src_sel[0]} << 20 | uint32_t{f.src_sel[1]} << 23 |
                    uint32_t{f.src_sel[2]} << 26 | uint32_t{f.src_sel[3]} << 29;
+            for (uint32_t c = 0; c < 3; ++c) w[2] |= (static_cast<uint32_t>(f.texel_off[c]) & 31u) << (5 * c);
         }
         store_.append(w, 4);
         use(f.src), use(f.dst);
@@ -261,6 +303,48 @@ public:
         close();
         cf_.push({0, kCfReturn << 23 | 1u << 31, -1});
     }
+    // MOVA_INT of s into AR.X
+    void mova(Src s) {
+        Alu x;
+        x.inst = kMovaInt, x.write = false, x.nsrc = 1, x.src[0] = s;
+        alu(x);
+    }
+    // Reduction (DOT4, DOT4_IEEE, CUBE, MAX4) over the four vector slots: slot c writes dst.c for c in mask
+    void reduce4(uint16_t inst, uint32_t dst, uint32_t mask, const Src a[4], const Src b[4], bool clamp = false) {
+        if (cur_ != kAluClause) close(), cur_ = kAluClause;
+        dot_.push(static_cast<uint32_t>(ops_.size()));
+        for (uint32_t c = 0; c < 4; ++c) {
+            Alu x;
+            x.inst = inst, x.dst = static_cast<uint8_t>(dst), x.chan = static_cast<uint8_t>(c), x.write = mask >> c & 1;
+            x.clamp = clamp, x.nsrc = inst == kMax4 ? 1 : 2, x.src[0] = a[c], x.src[1] = b[c];
+            ops_.push(x);
+            for (uint32_t i = 0; i < x.nsrc; ++i)
+                if (is_gpr(x.src[i].sel)) use(x.src[i].sel);
+        }
+        use(dst);
+    }
+    // The PRED_SET* p updates the active mask and predicate at the end of its clause, which pushes the stack before
+    // (ALU_PUSH_BEFORE) and ends with it
+    void pred_push(Alu p) { pred_clause(p, kCfAluPushBefore); }
+    // The PRED_SET* p at the end of a clause of CF_ALU kind (ALU_BREAK, ALU_CONTINUE: lanes it fails leave the loop)
+    void pred_clause(Alu p, uint32_t kind) {
+        p.update_exec = p.update_pred = true, p.write = false;
+        alu(p);
+        alu_kind_ = kind;
+        close();
+    }
+    // A CF instruction of CF_DWORD[0,1] (COND active, BARRIER); its index for patch()
+    uint32_t cf(uint32_t inst, uint32_t addr = 0, uint32_t pop_count = 0) {
+        close();
+        cf_.push({addr, (pop_count & 7u) | inst << 23 | 1u << 31, -1});
+        return static_cast<uint32_t>(cf_.size() - 1);
+    }
+    // Index of the next CF instruction: the address a jump to the code from here on takes
+    uint32_t here() {
+        close();
+        return static_cast<uint32_t>(cf_.size());
+    }
+    void patch(uint32_t at, uint32_t addr) { cf_[at].w0 = addr; }
 
     // The program: CF instructions, then the clauses (ALU at 8, fetches at 16 bytes). False on an error.
     bool finish(bool end_of_program = true) {
@@ -310,6 +394,8 @@ private:
         uint32_t nlit = 0;
         bool kill = false, pred = false;
         uint32_t written[kGprs * 4 / 32] = {}; // (gpr, chan) bits
+        bool mova = false, ar = false;
+        uint32_t rel_written[kGprs * 4 / 32] = {}, abs_written[kGprs * 4 / 32] = {}; // by GPR_INDEX, absolute
     };
 
     void use(uint32_t r) {
@@ -332,7 +418,9 @@ private:
             if (g.slot[s] >= 0) last = s;
         // The last instruction of a group without ALU.Trans may go to either unit (ISA 4.4): legal for both
         const bool both = last >= 0 && last < 4 && !op_vector_only(ops_[static_cast<uint32_t>(g.slot[last])]);
-        return search(g, 0, Ports{}, both ? last : -1);
+        Ports p;
+        p.pairs = chip_ == Chip::kR700;
+        return search(g, 0, p, both ? last : -1);
     }
     bool search(Group& g, int32_t s, const Ports& p, int32_t both) const {
         while (s < 5 && g.slot[s] < 0) ++s;
@@ -351,12 +439,30 @@ private:
         }
         return false;
     }
-    bool fits(Group& g, uint32_t index) const {
+    static uint32_t span(uint32_t base, bool rel, uint32_t n) {
+        n = rel ? n : 1u;
+        return base + n > kGprs ? (base < kGprs ? kGprs - base : 0u) : n;
+    }
+    bool fits(Group& g, uint32_t index) {
         const Alu& a = ops_[index];
-        for (uint32_t i = 0; i < a.nsrc; ++i)
-            if (is_gpr(a.src[i].sel) && bit(g.written, a.src[i].sel, a.src[i].chan)) return false;
-        if (a.write && bit(g.written, a.dst, a.chan)) return false;
+        adj_ = false;
+        for (uint32_t i = 0; i < a.nsrc; ++i) {
+            const Src& s = a.src[i];
+            if (!is_gpr(s.sel)) continue;
+            const uint32_t n = span(s.sel, s.rel, a.rel_span);
+            for (uint32_t k = 0; k < n; ++k)
+                if (bit(g.written, s.sel + k, s.chan)) return false;
+            // ISA 4.11: no read of what the group before wrote with the other kind of addressing
+            for (uint32_t k = 0; k < n; ++k)
+                if (bit(s.rel ? prev_.abs_written : prev_.rel_written, s.sel + k, s.chan)) return adj_ = true, false;
+        }
+        const uint32_t dn = span(a.dst, a.dst_rel, a.rel_span);
+        if (a.write)
+            for (uint32_t k = 0; k < dn; ++k)
+                if (bit(g.written, a.dst + k, a.chan)) return false;
         if ((op_kill(a) || op_pred(a)) && (g.kill || g.pred)) return false;
+        // ISA 4.6.1: no AR index in a group with a MOVA*; the R700 executes one MOVA* per group
+        if (op_mova(a) ? g.ar || (g.mova && chip_ == Chip::kR700) : uses_ar(a) && g.mova) return false;
         int32_t slot;
         if (op_trans_only(a)) slot = 4;
         else if (op_vector_only(a) || g.slot[a.chan] < 0) slot = a.chan;
@@ -367,8 +473,12 @@ private:
         for (uint32_t i = 0; i < a.nsrc; ++i)
             if (a.src[i].sel == kSrcLiteral && literal(t, a.src[i].value) < 0) return false;
         if (!assign(t)) return false;
-        if (a.write) set_bit(t.written, a.dst, a.chan);
-        t.kill |= op_kill(a), t.pred |= op_pred(a);
+        if (a.write)
+            for (uint32_t k = 0; k < dn; ++k) {
+                set_bit(t.written, a.dst + k, a.chan);
+                set_bit(a.dst_rel ? t.rel_written : t.abs_written, a.dst + k, a.chan);
+            }
+        t.kill |= op_kill(a), t.pred |= op_pred(a), t.mova |= op_mova(a), t.ar |= uses_ar(a);
         g = t;
         return true;
     }
@@ -384,6 +494,24 @@ private:
         for (int32_t s = 0; s <= last; ++s) {
             if (g.slot[s] < 0) continue;
             const Alu& a = ops_[static_cast<uint32_t>(g.slot[s])];
+            chunk_mova_ |= op_mova(a);
+            encode(a, g, g.swz[s], s == last);
+        }
+        for (uint32_t i = 0; i < g.nlit; ++i) store_.push(g.lit[i]);
+        if (g.nlit & 1) store_.push(0);
+        ++groups_;
+    }
+    // A group of one NOP, between groups that may not follow each other
+    void emit_nop(uint32_t& at) {
+        if ((static_cast<uint32_t>(store_.size()) - at) / 2 + 1 > 128) return end_alu(at, kCfAlu), void(prev_ = Group{});
+        Alu nop;
+        nop.write = false;
+        encode(nop, Group{}, 0, true);
+        ++groups_;
+        prev_ = Group{};
+    }
+    void encode(const Alu& a, const Group& g, uint32_t swz, bool last) {
+        {
             uint32_t sel[3], chan[3];
             for (uint32_t i = 0; i < 3; ++i) {
                 const Src& x = a.src[i];
@@ -392,58 +520,88 @@ private:
                     for (uint32_t k = 0; k < g.nlit; ++k)
                         if (g.lit[k] == x.value) chan[i] = k;
             }
-            const uint32_t w0 = (sel[0] & 0x1ffu) | (chan[0] & 3u) << 10 | uint32_t{a.src[0].neg} << 12 |
-                                (sel[1] & 0x1ffu) << 13 | (chan[1] & 3u) << 23 | uint32_t{a.src[1].neg} << 25 |
-                                uint32_t{s == last} << 31;
-            uint32_t w1 = uint32_t{g.swz[s]} << 18 | uint32_t{a.dst & 0x7fu} << 21 | uint32_t{a.chan & 3u} << 29 |
-                          uint32_t{a.clamp} << 31;
+            const bool rel[3] = {i_rel(a, 0), i_rel(a, 1), i_rel(a, 2)};
+            const uint32_t w0 = (sel[0] & 0x1ffu) | uint32_t{rel[0]} << 9 | (chan[0] & 3u) << 10 |
+                                uint32_t{a.src[0].neg} << 12 | (sel[1] & 0x1ffu) << 13 | uint32_t{rel[1]} << 22 |
+                                (chan[1] & 3u) << 23 | uint32_t{a.src[1].neg} << 25 | uint32_t{a.index_mode & 7u} << 26 |
+                                uint32_t{a.pred_sel & 3u} << 29 | uint32_t{last} << 31;
+            uint32_t w1 = swz << 18 | uint32_t{a.dst & 0x7fu} << 21 | uint32_t{a.dst_rel} << 28 |
+                          uint32_t{a.chan & 3u} << 29 | uint32_t{a.clamp} << 31;
             if (a.op3) {
-                w1 |= (sel[2] & 0x1ffu) | (chan[2] & 3u) << 10 | uint32_t{a.src[2].neg} << 12 |
+                w1 |= (sel[2] & 0x1ffu) | uint32_t{rel[2]} << 9 | (chan[2] & 3u) << 10 | uint32_t{a.src[2].neg} << 12 |
                       uint32_t{a.inst & 0x1fu} << 13;
             } else {
-                w1 |= uint32_t{a.src[0].abs} | uint32_t{a.src[1].abs} << 1 | uint32_t{a.write} << 4;
+                w1 |= uint32_t{a.src[0].abs} | uint32_t{a.src[1].abs} << 1 | uint32_t{a.update_exec} << 2 |
+                      uint32_t{a.update_pred} << 3 | uint32_t{a.write} << 4;
                 // ALU_INST: bits 17:8 with OMOD 7:6 on the R600 (ISA 8 ALU_DWORD1_OP2), 17:7 with OMOD 6:5 on the R700
                 if (chip_ == Chip::kR700) w1 |= uint32_t{a.omod & 3u} << 5 | uint32_t{a.inst & 0x7ffu} << 7;
                 else w1 |= uint32_t{a.omod & 3u} << 6 | uint32_t{a.inst & 0x3ffu} << 8;
             }
             store_.push(w0), store_.push(w1);
         }
-        for (uint32_t i = 0; i < g.nlit; ++i) store_.push(g.lit[i]);
-        if (g.nlit & 1) store_.push(0);
-        ++groups_;
     }
+    static bool i_rel(const Alu& a, uint32_t i) { return i < a.nsrc && a.src[i].rel; }
     void close_alu() {
         uint32_t at = static_cast<uint32_t>(store_.size()), dot = 0;
         Group g;
+        prev_ = Group{}, last_mova_ = -1, chunk_mova_ = false;
         auto flush = [&] {
             const uint32_t n = group_slots(g);
             if (!n) return;
-            if ((static_cast<uint32_t>(store_.size()) - at) / 2 + n > 128) end_alu(at); // COUNT has 7 bits
+            const bool mova = g.ar && last_mova_ >= 0;
+            if ((static_cast<uint32_t>(store_.size()) - at) / 2 + n + (mova ? 2u : 0u) > 128) { // COUNT has 7 bits
+                end_alu(at, kCfAlu);
+                if (mova) { // AR is not valid past the end of a clause (ISA 3.3.1)
+                    Group m;
+                    m.slot[ops_[static_cast<uint32_t>(last_mova_)].chan] = last_mova_;
+                    for (uint32_t i = 0; i < ops_[static_cast<uint32_t>(last_mova_)].nsrc; ++i)
+                        if (ops_[static_cast<uint32_t>(last_mova_)].src[i].sel == kSrcLiteral)
+                            literal(m, ops_[static_cast<uint32_t>(last_mova_)].src[i].value);
+                    if (!assign(m)) error_ = true;
+                    emit(m);
+                }
+            }
             emit(g);
+            prev_ = g;
             g = Group{};
         };
-        for (uint32_t i = 0; i < ops_.size(); ++i) {
-            if (dot < dot_.size() && dot_[dot] == i) { // the four parts of a DOT4 share one group
+        const uint32_t nops = static_cast<uint32_t>(ops_.size());
+        for (uint32_t i = 0; i < nops; ++i) {
+            if (dot < dot_.size() && dot_[dot] == i) { // the four parts of a reduction share one group
                 flush();
-                for (uint32_t k = 0; k < 4; ++k)
-                    if (!fits(g, i + k)) error_ = true;
+                for (uint32_t pass = 0; pass < 2; ++pass) {
+                    Group t;
+                    bool ok = true, adj = false;
+                    for (uint32_t k = 0; k < 4 && ok; ++k) ok = fits(t, i + k), adj |= adj_;
+                    if (ok) {
+                        g = t;
+                        break;
+                    }
+                    if (adj && !pass) emit_nop(at);
+                    else error_ = true;
+                }
                 i += 3, ++dot;
                 continue;
             }
             if (!fits(g, i)) {
                 flush();
-                if (!fits(g, i)) error_ = true;
+                if (!fits(g, i) && (!adj_ || (emit_nop(at), !fits(g, i)))) error_ = true;
             }
+            if (op_mova(ops_[i])) last_mova_ = static_cast<int32_t>(i);
         }
         flush();
-        end_alu(at);
+        end_alu(at, alu_kind_);
+        alu_kind_ = kCfAlu;
         ops_.clear(), dot_.clear();
     }
-    void end_alu(uint32_t& at) {
+    void end_alu(uint32_t& at, uint32_t kind) {
         const uint32_t words = static_cast<uint32_t>(store_.size()) - at;
         if (!words) return;
         Cf c;
-        c.w1 = (words / 2 - 1u) << 18 | kCfAlu << 26 | 1u << 31;
+        c.w1 = (words / 2 - 1u) << 18 | kind << 26 | 1u << 31;
+        // USES_WATERFALL with MOVA* on the R600 (ISA 3.3.1); bit 25 is ALT_CONST on the R700
+        if (chunk_mova_ && chip_ == Chip::kR600) c.w1 |= 1u << 25;
+        chunk_mova_ = false;
         c.clause = static_cast<int32_t>(clauses_.size());
         cf_.push(c);
         clauses_.push({kAluClause, at, words});
@@ -462,6 +620,7 @@ private:
             clauses_.push({cur_, fetch_at_, static_cast<uint32_t>(store_.size()) - fetch_at_});
         }
         cur_ = kNone, fetches_ = 0;
+        __builtin_memset(fetch_written_, 0, sizeof(fetch_written_));
     }
 
     Chip chip_;
@@ -475,6 +634,11 @@ private:
     gpu::Vec<Cf> cf_;
     gpu::Vec<Clause> clauses_;
     gpu::Vec<uint32_t> words_;
+    uint32_t alu_kind_ = kCfAlu;
+    Group prev_;
+    bool adj_ = false, chunk_mova_ = false;
+    int32_t last_mova_ = -1;
+    uint32_t fetch_written_[kGprs * 4 / 32] = {};
 };
 
 } // namespace fb::r600::isa
