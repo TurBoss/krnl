@@ -106,6 +106,7 @@ enum PlatformDeviceKind : uint32_t {
     kPlatformApplePmp = 92,     // Apple Silicon Power Management Processor (apple,pmp: M3/M4/M5 telemetry)
     kPlatformAppleAtcPhy = 93,  // Apple Silicon Type-C / USB4 PHY (apple,*-atcphy)
     kPlatformAppleDcpExt = 94,  // Apple Silicon external Display Coprocessor (apple,dcpext)
+    kPlatformSgiCrime = 95,     // SGI O2 CRIME rendering engine and GBE display (sgi,crime), mmio_va: RE, GBE at +16 MiB
 };
 
 struct PlatformDevInfo {

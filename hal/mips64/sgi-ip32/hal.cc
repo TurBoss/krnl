@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include "../common/mips64_hal.h"
+#include "abi/platform.h"
 
 namespace {
 
@@ -14,6 +15,9 @@ constexpr hal::PhysAddr kCrimePhys     = 0x14000000ULL;
 constexpr uintptr_t     kCrimeBase     = static_cast<uintptr_t>(kKseg1Base + kCrimePhys);
 constexpr uint32_t      kCrimeIntStat  = 0x0010u;
 constexpr uint32_t      kCrimeIntMask  = 0x0018u;
+// CRIME rendering engine at 0x15000000, GBE display at 0x16000000: one window for the graphics driver
+constexpr hal::PhysAddr kCrimeRePhys   = 0x15000000ULL;
+constexpr uint64_t      kCrimeGfxSize  = 0x01100000ULL;
 
 constexpr hal::PhysAddr kMacePciPhys   = 0x1F080000ULL;
 constexpr uintptr_t     kMacePciBase   = static_cast<uintptr_t>(kKseg1Base + kMacePciPhys);
@@ -35,6 +39,7 @@ constexpr uint64_t      kMipsTimerHz   = 50'000'000ULL;
 hal::MemMap     g_mem{512ULL << 20, kKseg0Base};
 hal::BootModule g_boot_modules[hal::kMaxBootModules];
 uint64_t        g_crime_imr = 0;
+hal::PlatformDevice g_platform_devs[1];
 
 inline uint8_t  mmio_r8(uintptr_t addr)  { return *reinterpret_cast<const volatile uint8_t*>(addr); }
 inline void     mmio_w8(uintptr_t addr, uint8_t val) { *reinterpret_cast<volatile uint8_t*>(addr) = val; }
@@ -150,6 +155,11 @@ extern "C" [[noreturn]] void hal_main() {
 
     const uint32_t mod_count = hal::fill_boot_modules(g_boot_modules);
 
+    hal::PlatformDevice& gfx = g_platform_devs[0];
+    gfx.phys = kCrimeRePhys, gfx.size = kCrimeGfxSize, gfx.irq = 0, gfx.kind = abi::kPlatformSgiCrime;
+    const char compat[] = "sgi,crime";
+    for (size_t k = 0; k < sizeof(compat); ++k) gfx.compat[k] = compat[k];
+
     static const hal::HalOps ops{
         .console_putc       = console_putc,
         .console_write      = console_write,
@@ -223,7 +233,10 @@ extern "C" [[noreturn]] void hal_main() {
         .platform_name    = "sgi-ip32-arcs",
         .pci_io_phys      = kMacePciIoPhys,
         .pci_mem_phys     = kMacePciMemPhys,
+        .call_frame       = 0,
         .phys_map_base    = kKseg0Base,
+        .platform_devices = g_platform_devs,
+        .platform_device_count = 1,
     };
 
     kern_main(ops, boot);
