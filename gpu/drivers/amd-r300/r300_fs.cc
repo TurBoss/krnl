@@ -166,7 +166,7 @@ struct Compiler {
         const S::Io& io = m.inputs[i];
         if (io.sem == S::Sem::kFragCoord) return wpos_input(comp);
         if (io.sem != S::Sem::kColor && io.sem != S::Sem::kTexCoord && io.sem != S::Sem::kGeneric && io.sem != S::Sem::kFog &&
-            io.sem != S::Sem::kPointCoord)
+            io.sem != S::Sem::kPointCoord && io.sem != S::Sem::kClipDist)
             return fail("fragment shader input"), Loc{};
         if (io.interp == S::Interp::kNoPerspective || io.sample) return fail("interpolation qualifier"), Loc{};
         if (in_vreg[i] == kNone) {
@@ -1108,14 +1108,70 @@ struct Compiler {
 
 } // namespace
 
+namespace {
+
+// The module with the clip distances and the stipple ahead of its code. Distances: kills where an enabled one is negative
+// (GL 4.6 13.7). Stipple (GL 2.1 3.4.2, 3.5.6): the pattern texture on key.stipple_unit read at the stipple coordinate or
+// at the window position / 32, the fragment killed where it is below 1/2. coord: the stipple coordinate's input
+bool prologue(const S::Module& m, const Key& key, S::Module& o, uint32_t& coord) {
+    o.stage = m.stage, o.early_depth = m.early_depth, o.color0_all = m.color0_all, o.temps = m.temps;
+    if (!o.inputs.copy_from(m.inputs) || !o.outputs.copy_from(m.outputs) || !o.cbufs.copy_from(m.cbufs) ||
+        !o.samplers.copy_from(m.samplers) || !o.arrays.copy_from(m.arrays) || !o.imm.copy_from(m.imm))
+        return false;
+    coord = ~0u;
+    auto inst = [&](S::Op op, S::Dst d, S::Src a, S::Src b = {}) {
+        S::Inst in;
+        in.op = op, in.dst = d, in.src[0] = a, in.src[1] = b, in.unit = key.stipple_unit;
+        (void)o.code.push(in);
+    };
+    const uint32_t zero = o.imm_f(0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint32_t n = 0; n < 2; ++n) {
+        if (!(key.clip >> 4 * n & 15u)) continue;
+        uint32_t in = ~0u;
+        for (uint32_t i = 0; i < o.inputs.size(); ++i)
+            if (o.inputs[i].sem == S::Sem::kClipDist && o.inputs[i].index == n) in = i;
+        if (in == ~0u) in = o.input(S::Sem::kClipDist, static_cast<uint8_t>(n));
+        const uint32_t t = o.temp();
+        inst(S::Op::kSlt, S::rdst(t, key.clip >> 4 * n & 15u), S::isrc(in), S::msrc(zero));
+        for (uint32_t c = 0; c < 4; ++c)
+            if (key.clip >> (4 * n + c) & 1u) inst(S::Op::kKill, S::Dst{}, S::rsrc(t, S::swz(c, c, c, c)));
+    }
+    if (key.stipple == kStippleNone) {
+        for (const S::Inst& in : m.code) (void)o.code.push(in);
+        return !o.failed();
+    }
+    if (key.stipple == kStipplePoly)
+        for (uint32_t i = 0; i < o.inputs.size(); ++i)
+            if (o.inputs[i].sem == S::Sem::kFragCoord) coord = i;
+    if (coord == ~0u) coord = key.stipple == kStipplePoly ? o.input(S::Sem::kFragCoord) : o.input(S::Sem::kTexCoord, 0xfe);
+    o.sampler(key.stipple_unit, S::TexTarget::k2D);
+    const uint32_t t = o.temp(2), at = o.imm_f(1.0f / 32.0f, 1.0f / 32.0f, 0.0f, 0.0f), half = o.imm_f(0.5f, 0.5f, 0.5f, 0.5f);
+    if (key.stipple == kStipplePoly) inst(S::Op::kMul, S::rdst(t, 3), S::isrc(coord), S::msrc(at)), inst(S::Op::kTex, S::rdst(t), S::rsrc(t));
+    else inst(S::Op::kTex, S::rdst(t), S::isrc(coord, S::swz(1, 1, 1, 1)));
+    inst(S::Op::kSlt, S::rdst(t + 1, 1), S::rsrc(t, S::swz(0, 0, 0, 0)), S::msrc(half));
+    inst(S::Op::kKill, S::Dst{}, S::rsrc(t + 1, S::swz(0, 0, 0, 0)));
+    for (const S::Inst& in : m.code) (void)o.code.push(in);
+    return !o.failed();
+}
+
+} // namespace
+
 bool compile(const gpu::shader::Module& m, const Key& key, Program& out, const char** why) {
     out = Program{};
     if (m.stage != S::Stage::kFragment) return *why = "stage", false;
     if (!m.sbufs.empty() || !m.images.empty()) return *why = "storage", false;
-    Compiler c(m, key, out);
-    if (c.run()) return true;
-    *why = c.why ? c.why : "out of memory";
-    return false;
+    S::Module st;
+    uint32_t coord = ~0u;
+    const bool pro = key.stipple != kStippleNone || key.clip;
+    if (pro && !prologue(m, key, st, coord)) return *why = "out of memory", false;
+    Compiler c(pro ? st : m, key, out);
+    if (!c.run()) return *why = c.why ? c.why : "out of memory", false;
+    out.stipple = key.stipple, out.clip = key.clip;
+    for (Input& in : out.inputs) {
+        if (key.stipple == kStippleLine && in.io == coord) in.io = kStipple;
+        else if (in.io >= m.inputs.size() && in.io < st.inputs.size() && st.inputs[in.io].sem == S::Sem::kClipDist) in.io = static_cast<uint8_t>(kClip0 + st.inputs[in.io].index);
+    }
+    return true;
 }
 
 } // namespace fb::r300::fs

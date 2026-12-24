@@ -10,12 +10,18 @@
 namespace fb::r300::fs {
 
 constexpr uint32_t kUnits = 16;
-constexpr uint8_t kWpos = 0xff; // Input::io of the clip position kFragCoord is computed from
+constexpr uint8_t kWpos = 0xff;    // Input::io of the clip position kFragCoord is computed from
+constexpr uint8_t kStipple = 0xfe; // Input::io of the line stipple coordinate in y
+constexpr uint8_t kClip0 = 0xfc;   // Input::io of clip distances 4n..4n+3 the program reads for Key::clip only: kClip0 + n
+enum : uint8_t { kStippleNone, kStippleLine, kStipplePoly };
 
 // Draw state the code depends on
 struct Key {
     bool r500 = false;
     uint8_t targets = 1; // colour targets bound: those kColor 0 goes to with Module::color0_all
+    // a pattern on stipple_unit kills the fragment: at the line's stipple coordinate, or at the window position / 32
+    uint8_t stipple = kStippleNone, stipple_unit = 0;
+    uint8_t clip = 0; // clip distances: the fragment is killed where an interpolated one is negative
     bool operator==(const Key&) const = default;
 };
 
@@ -52,6 +58,8 @@ struct Program {
     bool depth = false;  // writes the depth
     bool kills = false;
     uint16_t units = 0; // texture units sampled
+    uint8_t stipple = kStippleNone; // Key::stipple
+    uint8_t clip = 0;               // Key::clip
 };
 
 // false with the reason in why when the hardware cannot run the module

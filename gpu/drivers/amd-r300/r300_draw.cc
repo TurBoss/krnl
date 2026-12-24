@@ -45,11 +45,51 @@ const uint8_t* cbuf_cpu(const pipe::CBuf& c, uint32_t& bytes) {
     return mem_cpu(c.mem);
 }
 
-fs::Key key_of(const R300Dev* d, const pipe::State& st) {
+bool polygons(PipePrim p) { return p != PipePrim::kPoints && p != PipePrim::kLines && p != PipePrim::kLineStrip && p != PipePrim::kLineLoop; }
+
+// Stipples in the fragment program: polygon stipple of filled polygons on both paths, line stipple of line primitives on
+// chips with vertex engines (the GA's stipple coordinate); the pattern on the first unit the shader leaves free
+fs::Key key_of(const R300Dev* d, const pipe::State& st, PipePrim prim) {
     fs::Key k;
     k.r500 = d->is_r500;
     k.targets = static_cast<uint8_t>(st.ncolor ? st.ncolor : 1u);
+    const uint32_t f = st.rs.flags;
+    const bool fill = st.rs.poly_front == abi::PipePolyMode::kFill && st.rs.poly_back == abi::PipePolyMode::kFill;
+    if ((f & abi::kPipeRsPolyStipple) && polygons(prim) && fill) k.stipple = fs::kStipplePoly;
+    else if ((f & abi::kPipeRsLineStipple) && d->chip->vert_fpus && !polygons(prim) && prim != PipePrim::kPoints) k.stipple = fs::kStippleLine;
+    uint32_t used = 0;
+    for (const S::Sampler& s : st.fs_ir->samplers) used |= 1u << s.unit;
+    while (k.stipple_unit < kTexUnits && (used >> k.stipple_unit & 1u)) ++k.stipple_unit;
+    if (k.stipple_unit == kTexUnits) k.stipple = fs::kStippleNone, k.stipple_unit = 0;
+    if (k.stipple == fs::kStippleNone) k.stipple_unit = 0;
+    if (d->chip->vert_fpus) k.clip = static_cast<uint8_t>(st.rs.clip_mask); // the CPU's vertex stage clips itself
     return k;
+}
+
+// The binding of the stipple pattern, written to the reserved VRAM when it changed (after the work reading it)
+pipe::TexBinding stipple_texture(R300Dev* d, const pipe::State& st, bool poly) {
+    R300Pipe& g = *d->pipe;
+    pipe::TexBinding b;
+    pipe::Texture& t = b.tex;
+    t.fmt = PipeFmt::kR8Unorm, t.width = poly ? 32u : 16u, t.height = poly ? 32u : 1u;
+    t.mem.vram = d->ring_vram_off - kRingOffRel + (poly ? kPolyStippleOffRel : kLineStippleOffRel), t.mem.size = 2048;
+    b.samp.min = b.samp.mag = abi::PipeFilter::kNearest, b.samp.mip = abi::PipeMipFilter::kNone;
+    b.samp.wrap[0] = b.samp.wrap[1] = abi::PipeWrap::kRepeat;
+    const bool same = poly ? g.poly_stipple_valid && !__builtin_memcmp(g.poly_stipple, st.rs.poly_stipple, sizeof g.poly_stipple)
+                           : g.line_stipple_valid && g.line_stipple == st.rs.line_pattern;
+    if (same) return b;
+    if (poly ? g.poly_stipple_valid : g.line_stipple_valid) r300_hw_wait_idle(&d->base);
+    const Layout l(t, rv350_mode(d));
+    volatile uint8_t* px = reinterpret_cast<volatile uint8_t*>(d->base.pixels) + t.mem.vram;
+    for (uint32_t y = 0; y < t.height; ++y)
+        for (uint32_t x = 0; x < t.width; ++x) {
+            const uint32_t bit = poly ? st.rs.poly_stipple[y] >> (31u - x) & 1u : uint32_t{st.rs.line_pattern} >> x & 1u;
+            px[y * l.pitch(0) + x] = bit ? 0xffu : 0u;
+        }
+    if (poly) __builtin_memcpy(g.poly_stipple, st.rs.poly_stipple, sizeof g.poly_stipple), g.poly_stipple_valid = true;
+    else g.line_stipple = st.rs.line_pattern, g.line_stipple_valid = true;
+    r300_emit_reg(d, kRegTxInvalTags, 0u);
+    return b;
 }
 
 Variant* variant(Shader& sh, const S::Module& ir, const fs::Key& key) {
@@ -68,7 +108,7 @@ Variant* variant(Shader& sh, const S::Module& ir, const fs::Key& key) {
 
 // --- Inputs of the fragment program: one texture coordinate slot of the rasterizer each ---
 
-enum Src : uint8_t { kOutput, kWpos, kPointCoord, kNone };
+enum Src : uint8_t { kOutput, kWpos, kPointCoord, kStippleOn, kNone }; // kStippleOn: a set bit of the line pattern
 struct Slot {
     Src src = kNone;
     uint32_t out = 0, back = ~0u; // words of the output in a vertex of fallback::Output, of the back colour
@@ -76,6 +116,7 @@ struct Slot {
 
 struct Plan {
     Regs regs;
+    float stipple_on = 0.0f; // the line stipple coordinate of a set pattern bit
     Variant* v = nullptr;
     Slot slot[kRsSlots];
     uint32_t nslots = 0, vsize = 0, psize = ~0u; // words of the point size output
@@ -93,7 +134,7 @@ uint32_t out_word(const S::Module& vs, const fallback::Output& o, S::Sem sem, ui
 }
 
 // The draw state's checks of what the card takes, the fragment program among them
-bool check(R300Dev* d, const pipe::State& st, const char*& why, Variant*& v) {
+bool check(R300Dev* d, const pipe::State& st, PipePrim prim, const char*& why, Variant*& v) {
     if (!st.vs || !st.fs || !st.vs_ir || !st.fs_ir) return why = "draw: shaders", false;
     if (st.gs || st.tcs || st.tes) return why = "draw: geometry or tessellation", false;
     if (st.so.nbuf || (st.rs.flags & abi::kPipeRsDiscard)) return why = "draw: stream output", false;
@@ -102,12 +143,13 @@ bool check(R300Dev* d, const pipe::State& st, const char*& why, Variant*& v) {
         if (!st.color[i].valid() || !cb_format(st.color[i].fmt)) return why = "draw: colour target", false;
     if (st.zs.valid() && !depth_fmt(st.zs.fmt)) return why = "draw: depth format", false;
     if (st.views > 1 || target_samples(st) > 1) return why = "draw: viewports or samples", false;
-    v = variant(*obj(st.fs), *st.fs_ir, key_of(d, st));
+    v = variant(*obj(st.fs), *st.fs_ir, key_of(d, st, prim));
     if (!v) return why = "draw: out of memory", false;
     if (!v->ok) return why = v->why ? v->why : "draw: fragment program", false;
     if (v->fs.inputs.size() > kRsSlots) return why = "draw: fragment inputs", false;
     for (uint32_t u = 0; u < fs::kUnits; ++u)
-        if ((v->fs.units >> u & 1u) && !texture_ok(st.tex[pipe::kStageFs][u].tex, max_dim(d))) return why = "draw: texture", false;
+        if ((v->fs.units >> u & 1u) && !(v->key.stipple && u == v->key.stipple_unit) && !texture_ok(st.tex[pipe::kStageFs][u].tex, max_dim(d)))
+            return why = "draw: texture", false;
     return true;
 }
 
@@ -168,9 +210,9 @@ void vertex_regs(const R300Dev* d, const fs::Program& p, Plan& pl) {
 }
 
 // The registers of the draw; false with why when the card cannot take it, failed when it took a part
-bool plan(R300Dev* d, const pipe::State& st, Plan& pl, const char*& why, bool& skip) {
+bool plan(R300Dev* d, const pipe::State& st, PipePrim prim, Plan& pl, const char*& why, bool& skip) {
     skip = false;
-    if (!check(d, st, why, pl.v)) return false;
+    if (!check(d, st, prim, why, pl.v)) return false;
     fs::Program& p = pl.v->fs;
     const pipe::Surface& zs = st.zs;
     uint32_t w = max_dim(d), h = w;
@@ -190,7 +232,9 @@ bool plan(R300Dev* d, const pipe::State& st, Plan& pl, const char*& why, bool& s
     // textures
     for (uint32_t u = 0; u < fs::kUnits; ++u) {
         if (!(p.units >> u & 1u)) continue;
-        const pipe::TexBinding& tb = st.tex[pipe::kStageFs][u];
+        const bool stipple = pl.v->key.stipple && u == pl.v->key.stipple_unit;
+        const pipe::TexBinding stb = stipple ? stipple_texture(d, st, pl.v->key.stipple == fs::kStipplePoly) : pipe::TexBinding{};
+        const pipe::TexBinding& tb = stipple ? stb : st.tex[pipe::kStageFs][u];
         const TexRegs t = texture_regs(tb, u, d->mc_fb_base, rv350_mode(d), r400_up(d));
         r.unit(u, kTxFilter0) = t.filter0, r.unit(u, kTxFilter1) = t.filter1, r.unit(u, kTxFormat0) = t.format0;
         r.unit(u, kTxFormat1) = t.format1, r.unit(u, kTxFormat2) = t.format2, r.unit(u, kTxOffsetReg) = t.offset;
@@ -213,7 +257,7 @@ bool plan(R300Dev* d, const pipe::State& st, Plan& pl, const char*& why, bool& s
         else if (st.ds.depth_test && st.ds.depth_write) d->pipe->hiz_live = false;
     }
     pl.two_side = st.rs.flags & abi::kPipeRsTwoSide;
-    if (st.rs.flags & abi::kPipeRsPolyStipple) note(&d->base, "polygon stipple");
+    if ((st.rs.flags & abi::kPipeRsPolyStipple) && polygons(prim) && pl.v->key.stipple != fs::kStipplePoly) note(&d->base, "polygon stipple of unfilled faces");
     if (st.rs.flags & (abi::kPipeRsLineSmooth | abi::kPipeRsPointSmooth)) note(&d->base, "smooth points and lines");
     return true;
 }
@@ -226,10 +270,12 @@ void link(const pipe::State& st, const fallback::Output& o, Plan& pl) {
         Slot& s = pl.slot[i];
         s = {};
         const fs::Input& in = p.inputs[i];
-        if (in.io == fs::kWpos) {
-            s.src = kWpos;
+        if (in.io == fs::kWpos || in.io == fs::kStipple) { // the fallback stipples lines itself
+            s.src = in.io == fs::kWpos ? kWpos : kStippleOn;
+            pl.stipple_on = (static_cast<float>(__builtin_ctz(st.rs.line_pattern | 0x10000u) & 15) + 0.5f) / 16.0f;
             continue;
         }
+        if (in.io == fs::kClip0 || in.io == fs::kClip0 + 1) continue; // zeros: the CPU's vertex stage has clipped
         const S::Io& io = st.fs_ir->inputs[in.io];
         if (io.sem == S::Sem::kPointCoord) {
             s.src = kPointCoord;
@@ -273,6 +319,9 @@ bool put(R300Pipe& g, const Plan& pl, const uint32_t* v, const Win& p, const flo
             break;
         case kPointCoord:
             if (pc) c[0] = pc[0], c[1] = pc[1];
+            break;
+        case kStippleOn:
+            c[1] = pl.stipple_on;
             break;
         case kNone: break;
         }
@@ -406,7 +455,7 @@ bool draw_supported(FbDev* self, const pipe::State& st, const pipe::Draw& dr) {
     auto* d = reinterpret_cast<R300Dev*>(self);
     const char* why = nullptr;
     Variant* v = nullptr;
-    if (dr.prim == PipePrim::kPatches || !check(d, st, why, v)) return pipe_decline(d->base, why ? why : "draw: primitive");
+    if (dr.prim == PipePrim::kPatches || !check(d, st, dr.prim, why, v)) return pipe_decline(d->base, why ? why : "draw: primitive");
     return true;
 }
 
@@ -419,7 +468,7 @@ bool draw(FbDev* self, pipe::State& st, const pipe::Draw& dr) {
     const char* why = nullptr;
     bool skip;
     if (st.zs.valid()) hyperz_begin(d, st.zs);
-    if (!plan(d, st, pl, why, skip)) return pipe_decline(d->base, why);
+    if (!plan(d, st, dr.prim, pl, why, skip)) return pipe_decline(d->base, why);
     if (skip) return true;
     // the vertex stage on the card's PVS, else on the CPU
     const bool wpos = tcl::wants_wpos(pl.v->fs);

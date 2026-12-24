@@ -228,8 +228,10 @@ constexpr uint32_t kRingBytes               = 32u * 1024u;
 constexpr uint32_t kRingDwords              = kRingBytes >> 2;
 constexpr uint32_t kRingMaskDw              = kRingDwords - 1u;
 constexpr uint32_t kCursorOffRel            = 0x8000u;
-// [tail + 0xC000 .. +0x10000): 16 KiB of constant vertex attributes for the vertex fetcher
-constexpr uint32_t kAttrOffRel              = 0xC000u, kAttrBytes = 0x4000u;
+// [tail + 0xC000 .. +0xF000): 12 KiB of constant vertex attributes for the vertex fetcher
+// [tail + 0xF000 .. +0x10000): the stipple patterns as R8 textures, polygon 32x32 at +0xF000, line 16x1 at +0xF800
+constexpr uint32_t kAttrOffRel              = 0xC000u, kAttrBytes = 0x3000u;
+constexpr uint32_t kPolyStippleOffRel       = 0xF000u, kLineStippleOffRel = 0xF800u;
 
 struct R300Pipe;
 
