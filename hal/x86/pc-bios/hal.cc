@@ -2457,6 +2457,8 @@ extern "C" [[noreturn]] void hal_main(uint32_t multiboot_magic, uint32_t multibo
         .task_grant_io = task_grant_io,
         .aspace_io_allow = aspace_io_allow,
         .aspace_io_revoke = aspace_io_revoke,
+        .io_read8 = inb,
+        .io_write8 = outb,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
         .pci_read32 = pci_read32,

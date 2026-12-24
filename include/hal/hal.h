@@ -383,6 +383,9 @@ struct HalOps {
     // Single port ranges of an address space, for PCI I/O BARs; null where ports are memory windows.
     bool (*aspace_io_allow)(AspaceId aspace, uint32_t port, uint32_t len) = nullptr;
     void (*aspace_io_revoke)(AspaceId aspace, uint32_t port, uint32_t len) = nullptr;
+    // Kernel accesses to chipset index/data ports; null without port instructions.
+    uint8_t (*io_read8)(uint16_t port) = nullptr;
+    void (*io_write8)(uint16_t port, uint8_t v) = nullptr;
     void (*task_set_current)(TaskContext* ctx, AspaceId aspace);
     void (*task_run_current)();
 

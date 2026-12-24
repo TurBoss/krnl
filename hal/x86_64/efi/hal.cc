@@ -2930,6 +2930,8 @@ extern "C" uint64_t hal_trap_handler(TrapFrame64* frame) {
         .task_grant_io = task_grant_io,
         .aspace_io_allow = aspace_io_allow,
         .aspace_io_revoke = aspace_io_revoke,
+        .io_read8 = inb,
+        .io_write8 = outb,
         .task_set_current = task_set_current,
         .task_run_current = task_run_current,
         .pci_read32 = pci_read32,

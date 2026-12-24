@@ -336,6 +336,7 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
             const PciDevice& d = g_pci_devs[i];
             if (d.bus != ((bdf >> 8) & 0xFFu) || d.slot != ((bdf >> 3) & 0x1Fu) || d.func != (bdf & 0x7u)) continue;
             if ((t->caps & abi::kCapSuper) == 0 && d.owner_pid != t->pid && d.dma_pid != t->pid) return abi::kErrPerm;
+            if ((t->caps & abi::kCapSuper) == 0 && pci_io_side_reg(d, reg)) return abi::kErrPerm;
             const uint32_t cur = g_hal->pci_read32(d.bus, d.slot, d.func, reg);
             g_hal->pci_write32(d.bus, d.slot, d.func, reg, (cur & ~w.mask) | (w.value & w.mask));
             return abi::kErrOk;
@@ -556,13 +557,12 @@ int32_t handle_dev_map(Task* t, const abi::Sqe& sqe) {
                     ((d.cls == abi::kPciClassSerial && d.sub == 0x05u) || (d.cls == abi::kPciClassBridge && d.sub == 0x80u));
                 const bool owned_cardbus = d.owner_pid != 0 && d.owner_pid == t->pid &&
                     d.cls == abi::kPciClassBridge && d.sub == abi::kPciSubCardBus;
-                // Others get the I/O BARs of the devices bound to them, nothing more.
-                if (full_port_io(t) && ((pci_decode_bits(d) & abi::kPciCmdIoSpace) != 0u || is_pata || d.cls == abi::kPciClassDisplay)) {
+                // Others get the ports of the devices bound to them, nothing more.
+                if (full_port_io(t) && ((pci_decode_bits(d) & abi::kPciCmdIoSpace) != 0u || is_pata || d.cls == abi::kPciClassDisplay ||
+                                        owned_smbus || owned_cardbus)) {
                     g_hal->task_grant_io(&t->ctx);
-                } else if (owned_smbus || owned_cardbus) {
-                    g_hal->task_grant_io(&t->ctx); // their ports are not in BARs
                 } else if (d.owner_pid != 0 && d.owner_pid == t->pid) {
-                    pci_io_bars(d, t->pid, true);
+                    pci_io_bars(g_pci_devs[i], t->pid, true);
                 }
                 // Register BARs first so large prefetchable apertures cannot starve them of device VA.
                 const uint32_t wc_req = static_cast<uint32_t>(sqe.aux[1]);

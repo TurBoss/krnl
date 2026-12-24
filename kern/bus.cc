@@ -805,18 +805,97 @@ bool pci_io_bar_grantable(const kern::pci::Bar& b) {
            b.size <= 0x10000u - b.addr && !legacy_display_ports(b.addr, b.size);
 }
 
-// Opens or closes the I/O BARs of d, and nothing else, in the address space of process pid.
-void pci_io_bars(const PciDevice& d, uint32_t pid, bool allow) {
+bool smbus_class(const PciDevice& d) {
+    return (d.cls == abi::kPciClassSerial && d.sub == 0x05u) || (d.cls == abi::kPciClassBridge && d.sub == 0x80u);
+}
+
+bool has_io_bar(const PciDevice& d) {
+    for (const kern::pci::Bar& b : d.bars)
+        if ((b.flags & abi::kPciBarIo) != 0u && b.size != 0) return true;
+    return false;
+}
+
+// SB800 and later FCH SMBus: base and enable in PM registers behind 0xCD6/0xCD7 (Linux piix4_setup_sb800_smba)
+uint16_t sb800_smbus_base(const PciDevice& d, bool aux) {
+    const bool new_layout = (d.vendor == 0x1022u && d.device == 0x780bu && d.rev >= 0x41u) ||
+                            (d.vendor == 0x1022u && d.device == 0x790bu && d.rev >= 0x49u) || d.vendor == 0x1d94u;
+    const uint8_t reg = new_layout ? 0x00u : aux ? 0x28u : 0x2cu;
+    const auto pm = [](uint8_t r) { g_hal->io_write8(0xcd6u, r); return g_hal->io_read8(0xcd7u); };
+    const uint8_t lo = pm(reg), hi = pm(static_cast<uint8_t>(reg + 1u));
+    if (lo == 0xffu && hi == 0xffu) return 0;
+    if (new_layout) return (lo & 0x10u) ? static_cast<uint16_t>(hi << 8 | (aux ? 0x20u : 0u)) : 0;
+    return (lo & 0x01u) ? static_cast<uint16_t>((hi << 8 | lo) & 0xffe0u) : 0;
+}
+
+// The ports outside its BARs that the driver of d needs, as the firmware and the kernel left them
+void pci_side_spans(const PciDevice& d, kern::Vec<PciDevice::IoSpan>& out) {
+    const auto add = [&](uint32_t port, uint32_t len) {
+        if (port != 0 && len != 0 && port + len <= 0x10000u) (void)out.push_back({static_cast<uint16_t>(port), static_cast<uint16_t>(len)});
+    };
+    const auto cfg = [&](uint8_t reg) { return g_hal->pci_read32(d.bus, d.slot, d.func, reg); };
+    if (d.cls == abi::kPciClassBridge && d.sub == abi::kPciSubCardBus) {
+        for (uint8_t w = 0; w < 2; ++w) {
+            const uint32_t base = cfg(static_cast<uint8_t>(0x2cu + 8u * w)) & ~3u, limit = cfg(static_cast<uint8_t>(0x30u + 8u * w)) | 3u;
+            if (base != 0 && limit >= base && limit < 0x10000u) add(base, limit - base + 1u);
+        }
+        return;
+    }
+    if (!smbus_class(d)) return;
+    const bool sbx00 = d.vendor == 0x1002u && d.device == 0x4385u;
+    const bool fch = (d.vendor == 0x1022u || d.vendor == 0x1d94u) && (d.device == 0x780bu || d.device == 0x790bu);
+    if ((sbx00 && d.rev >= 0x40u) || fch) {
+        if (!g_hal->io_read8 || !g_hal->io_write8) return;
+        add(0xcd6u, 2u);
+        add(sb800_smbus_base(d, false), 0x20u);
+        if (sbx00) add(sb800_smbus_base(d, true), 0x20u);
+        if (d.device == 0x790bu) add(0x3eu, 2u); // KERNCZ IMC mailbox
+        return;
+    }
+    if (has_io_bar(d)) return; // Intel ICH and later: the host is BAR 4
+    add(cfg(0x90u) & 0xfff0u, 16u); // PIIX4 SMBBA, also ATI SB600/SB700 and ServerWorks
+    if (sbx00 && (cfg(0x58u) & 1u)) add(cfg(0x58u) & 0xfff0u, 16u); // SB700 auxiliary host
+}
+
+// Side ports: not the legacy display ports, nor the I/O BAR of a function bound to another process, nor ISA ports but the IMC's
+bool side_span_ok(const PciDevice& d, const PciDevice::IoSpan& s, uint32_t pid) {
+    if ((s.port < 0x100u && s.port != 0x3eu) || legacy_display_ports(s.port, s.len)) return false;
+    for (const PciDevice& o : g_pci_devs) {
+        if (&o == &d || o.owner_pid == pid) continue;
+        for (const kern::pci::Bar& b : o.bars)
+            if ((b.flags & abi::kPciBarIo) != 0u && b.size != 0 && b.addr < s.port + s.len && s.port < b.addr + b.size) return false;
+    }
+    return true;
+}
+
+// Opens or closes the ports of d in the address space of process pid: its I/O BARs, and for SMBus hosts and CardBus
+// bridges the ports they decode outside BARs, read once per binding
+void pci_io_bars(PciDevice& d, uint32_t pid, bool allow) {
     if (!g_hal->aspace_io_allow || pid == 0) return;
     const Task* t = find_task_by_id(pid);
-    if (!t || t->aspace == hal::kInvalidAspace) return;
-    for (const kern::pci::Bar& b : d.bars) {
-        if (!pci_io_bar_grantable(b)) continue;
-        if (!allow) g_hal->aspace_io_revoke(t->aspace, static_cast<uint32_t>(b.addr), static_cast<uint32_t>(b.size));
-        else if (!g_hal->aspace_io_allow(t->aspace, static_cast<uint32_t>(b.addr), static_cast<uint32_t>(b.size)))
-            kwrite("[kern] pci %02x:%02x.%u: no ports 0x%llx+%llu for #%u\n", d.bus, d.slot, d.func,
-                   static_cast<unsigned long long>(b.addr), static_cast<unsigned long long>(b.size), pid);
+    if (!t || t->aspace == hal::kInvalidAspace) {
+        if (!allow) d.io_side.release();
+        return;
     }
+    const auto open = [&](uint32_t port, uint32_t len) {
+        if (!allow) return g_hal->aspace_io_revoke(t->aspace, port, len);
+        if (!g_hal->aspace_io_allow(t->aspace, port, len))
+            kwrite("[kern] pci %02x:%02x.%u: no ports 0x%x+%u for #%u\n", d.bus, d.slot, d.func, port, len, pid);
+    };
+    for (const kern::pci::Bar& b : d.bars)
+        if (pci_io_bar_grantable(b)) open(static_cast<uint32_t>(b.addr), static_cast<uint32_t>(b.size));
+    if (allow && d.io_side.empty() && g_hal->pci_read32) {
+        pci_side_spans(d, d.io_side);
+        for (size_t i = d.io_side.size(); i-- > 0;)
+            if (!side_span_ok(d, d.io_side[i], pid)) d.io_side.erase(i);
+        if (d.io_side.empty()) d.io_side.release();
+    }
+    for (const PciDevice::IoSpan& s : d.io_side) open(s.port, s.len);
+    if (!allow) d.io_side.release();
+}
+
+// Config registers that place side ports: the driver must not move them onto ports of others
+bool pci_io_side_reg(const PciDevice& d, uint16_t reg) {
+    return smbus_class(d) && (reg == 0x90u || reg == 0x58u);
 }
 
 // Whether the I/O window pages [port, port + len) hold no ports but those of d and of devices bound to pid.
