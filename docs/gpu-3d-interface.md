@@ -572,7 +572,7 @@ random scenes through `gpusrv::pipe_fixed_tris`, as gpu-srv does, and count the 
 | gpu-srv programmable test card (`swlay_test`) | tiled | Z24S8 words (`pipe_zs_words`) | tiles as `texel` or padded rows | `sw_layouts`: dispatches, declined clears, geometry stage textures, feedback loops, all through the command path |
 | ati-radeon R100 to RV280 | linear | `driver_zs` (RV100 linear) | rows (`Layout`) | both; R100 dot products with a scale and the next unit textured |
 | ati-mach64 | linear | linear | packed levels in rows | both; keeps the closest modes below |
-| amd-r300 R300 to R4xx | tiled (macro and micro tiles) | `driver_zs` (`pipe_tex_read`) | rows, macro tiled levels through HDP surfaces 1 to 7 until `cpu_views_end` | `cpu_tex_view` and `sw_layouts`, no `fixed_exact`: programs with derivatives (`r300_test`, "derivatives in software") |
+| amd-r300 R300 to R4xx | tiled (macro and micro tiles) | `driver_zs`: Z24S8 in place through an HDP surface in the card's words (`kZ24S8Codec`), its zmask resolved first; Z16 through `pipe_tex_read` | rows, macro tiled levels through HDP surfaces 1 to 7 until `cpu_views_end` | `cpu_tex_view` and `sw_layouts`, no `fixed_exact`: programs with derivatives (`r300_test`, "derivatives in software") |
 | number9-i128, sis-300, via-unichrome, matrox-mga | linear | linear | rows | both |
 | rendition-verite | linear | linear | rows at the aperture's pixel size, else the engine's word order as `texel` | both |
 | intel-i915 | linear | linear | linear rows | candidate, pure state function (Intel work paused) |

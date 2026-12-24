@@ -868,16 +868,22 @@ void color_cpu_end(FbDev* self, const ColorSurf&, const pipe::Rect&, bool writte
     if (written) d->pipe->valid = false;
 }
 
-// FbDev::cpu_tex_view: levels in rows, macro tiled ones through HDP surfaces 1 to 7 until cpu_views_end
+// FbDev::cpu_tex_view: levels in rows, macro tiled ones and depth buffers through HDP surfaces 1 to 7 until
+// cpu_views_end; the CPU may write depth there, which leaves zmask and HiZ behind
 struct CpuViews {
     uint32_t lower[kSurfaces] = {}, upper[kSurfaces] = {}; // 0, 0: free
 } g_cpu_views;
 bool cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
     auto* d = reinterpret_cast<R300Dev*>(self);
-    if (!t.driver_layout || t.driver_zs || level >= (t.levels ? t.levels : 1u)) return false;
+    if (!(t.driver_layout || t.driver_zs) || level >= (t.levels ? t.levels : 1u) || (t.driver_zs && level)) return false;
     const Layout l = layout_of(d, t);
-    const uint64_t start = t.mem.vram + l.offset(level), span = uint64_t{l.face_size(level)} * l.faces;
+    const uint64_t start = t.mem.vram + (l.zs_pitch ? 0u : l.offset(level)), span = uint64_t{l.face_size(level)} * l.layers(level);
     if (start + span > self->vram_bytes) return false;
+    if (depth_fmt(t.fmt)) {
+        const bool resolve = d->pipe->zmask_live && zs_overlaps(d->pipe->zmask_zs, start, span);
+        hyperz_cpu(d, start, span, true);
+        if (resolve) r300_hw_wait_idle(self);
+    }
     v.off = start, v.slice = l.face_size(level), v.pitch = l.pitch(level), v.fmt = t.fmt;
     v.width = Layout::dim(t.width, level), v.height = Layout::dim(t.height, level), v.texel = nullptr;
     v.codec = t.fmt == PipeFmt::kZ24UnormS8Uint ? &kZ24S8Codec : nullptr; // the card's words, stencil in the LSBs

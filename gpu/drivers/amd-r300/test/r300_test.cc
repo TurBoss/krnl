@@ -897,8 +897,21 @@ void test_queries(CardKind kind) {
     check(g_emu.zpass_writes - writes == 2 * qs.size() * g_emu.pipes(), "%s: counts of every pipe", g_where.c_str());
 }
 
+// The copies of driver layouts through pipe_tex_read and pipe_tex_write
+uint32_t g_tex_copies;
+decltype(fb::FbDev::pipe_tex_read) g_tex_read;
+decltype(fb::FbDev::pipe_tex_write) g_tex_write;
+bool counted_read(fb::FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h, void* data) {
+    return ++g_tex_copies, g_tex_read(self, t, level, layer, x, y, w, h, data);
+}
+bool counted_write(fb::FbDev* self, const P::Texture& t, uint32_t level, uint32_t layer, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
+                   const void* data) {
+    return ++g_tex_copies, g_tex_write(self, t, level, layer, x, y, w, h, data);
+}
+
 // Derivatives, which the R3xx/R4xx US lacks: gpu-srv draws the program in software into the tiled colour buffer and the
-// depth layout, sampling a texture with macro tiled levels (FbDev::sw_layouts); the RV515 has them in hardware
+// depth layout in place (fast cleared: its zmask resolved first), sampling a texture with macro tiled levels
+// (FbDev::sw_layouts); the RV515 has them in hardware
 void test_sw_derivatives(CardKind kind) {
     open_card(kind);
     fb::r300::r300_init_programmable(&g_r300);
@@ -921,8 +934,31 @@ void test_sw_derivatives(CardKind kind) {
     st->vp = {0, 0, kW, kH, 0, 1};
     st->ds.depth_test = st->ds.depth_write = true, st->ds.depth_func = abi::PipeCompare::kLess;
     P::Clear c;
-    c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = 1.0f, c.color[0] = 0.25f, c.color[3] = 1.0f;
+    c.mask = abi::kPipeClearColor | abi::kPipeClearDepth | abi::kPipeClearStencil | abi::kPipeClearNoMasks, c.depth = 1.0f, c.color[0] = 0.25f;
+    c.color[3] = 1.0f;
     clear_both(*st, c);
+    // the card draws the clear depth again with compression: tiles in the zmask the software draw must have in memory
+    {
+        const std::unique_ptr<soft::Prog> plain = soft::build(kProgVs, "void main() { gl_FragColor = gl_Color; }");
+        P::Shader* phw[2] = {dev()->pipe_shader_create(dev(), plain->p.vs), dev()->pipe_shader_create(dev(), plain->p.fs)};
+        std::unique_ptr<P::State> zs(new_state(*f));
+        zs->ff = nullptr, zs->ncolor = 0, zs->zs = st->zs, zs->vp = st->vp;
+        zs->ds.depth_test = zs->ds.depth_write = true, zs->ds.depth_func = abi::PipeCompare::kAlways;
+        const float q[6][2] = {{-1, -1}, {1, -1}, {-1, 1}, {-1, 1}, {1, -1}, {1, 1}};
+        std::vector<float> v(6 * 16, 0.5f);
+        for (uint32_t i = 0; i < 6; ++i) v[i * 16] = q[i][0], v[i * 16 + 1] = q[i][1], v[i * 16 + 2] = v[i * 16 + 3] = 1.0f;
+        memcpy(g_emu.vram.data() + kVbAt, v.data(), v.size() * 4);
+        zs->nattrib = 4;
+        for (uint32_t a = 0; a < 4; ++a) zs->attrib[a] = {static_cast<uint8_t>(a == 0 ? 0 : a == 1 ? 3 : 6 + a), 0, PipeFmt::kR32G32B32A32Float, 16u * a};
+        zs->vs = phw[0], zs->fs = phw[1], zs->vs_ir = &plain->p.vs, zs->fs_ir = &plain->p.fs;
+        zs->vb[0] = {{kVbAt, v.size() * 4}, 64, 0};
+        P::Draw d;
+        d.prim = PipePrim::kTriangles, d.count = 6;
+        check(phw[0] && phw[1] && dev()->pipe_draw(dev(), *zs, d), "%s: depth on the card", g_where.c_str());
+        fb::r300_hw_wait_idle(dev());
+        check(!g_hyperz || g_emu.zmask_tiles(kW, kH), "%s: depth tiles in the zmask", g_where.c_str());
+        for (P::Shader* h : phw) dev()->pipe_shader_destroy(dev(), h);
+    }
     // 128 x 64: the larger levels in macro tiles, the smaller in rows
     P::TexBinding& b = st->tex[1][pr->unit[0]];
     b.tex = make_texture(PipeTexTarget::k2D, 128, 64, PipeFmt::kB8G8R8A8Unorm, 7, kTexAt);
@@ -943,6 +979,9 @@ void test_sw_derivatives(CardKind kind) {
     st->vs = static_cast<P::Shader*>(sw[0]), st->fs = static_cast<P::Shader*>(sw[1]), st->vs_ir = &pr->p.vs, st->fs_ir = &pr->p.fs;
     const fb::ColorSurf colors[P::kMaxTargets] = {color_surf(st->color[0])};
     const uint64_t sw_before = gpusrv::g_pipe_sw_draws;
+    check(g_r300.pipe->zmask_live || !g_hyperz, "%s: fast clear of the depth", g_where.c_str());
+    g_tex_read = dev()->pipe_tex_read, g_tex_write = dev()->pipe_tex_write, g_tex_copies = 0;
+    dev()->pipe_tex_read = counted_read, dev()->pipe_tex_write = counted_write;
     for (uint32_t pass = 0; pass < 2; ++pass) {
         std::vector<float> data(size_t{kTris} * 3 * kF);
         for (uint32_t i = 0; i < kTris * 3; ++i) {
@@ -977,6 +1016,8 @@ void test_sw_derivatives(CardKind kind) {
     const int32_t cr = gpusrv::pipe_sw_layout_clear(dev(), *st, sc, colors, why);
     check(cr == 0, "%s: software clear: %d %s", g_where.c_str(), cr, cr ? why : "");
     on_reference(*st, &sc, nullptr);
+    dev()->pipe_tex_read = g_tex_read, dev()->pipe_tex_write = g_tex_write;
+    check(g_tex_copies == 0, "%s: %u copies of the depth layout", g_where.c_str(), g_tex_copies);
     g_rig.finish();
     check(gpusrv::g_pipe_sw_draws == sw_before + 2, "%s: software draws", g_where.c_str());
     check(!g_emu.mapped(0, kVram), "%s: CPU surfaces closed", g_where.c_str());

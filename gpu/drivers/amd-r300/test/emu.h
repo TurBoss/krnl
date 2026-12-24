@@ -562,6 +562,7 @@ struct Card {
     };
     std::vector<Pending> zpending;
     uint64_t zowner = ~uint64_t{0}, howner = ~uint64_t{0}; // depth buffers the RAMs were first used with after a clear
+    uint32_t zext_w = 0, zext_h = 0; // pixels of zowner the ZB reached since the clear: its extent, not the padding of the zmask
     uint32_t zgeom_pitch = 0, zgeom_tile = 0;
     std::vector<int16_t> hram;
     bool hstale = false;           // the HiZ owner's depth changed without HiZ
@@ -781,6 +782,10 @@ struct Card {
             return fail("surface %u from %x", n, s.lower), fail("to %x, pitch %u", s.upper, s.pitch);
         for (uint32_t i = 0; i < 8; ++i)
             if (i != n && surf[i].mapped && surf[i].lower <= s.upper && s.lower <= surf[i].upper) return fail("surfaces %u and %u overlap", n, i);
+        // the CPU reaches memory only: depth whose tiles are in the zmask is not there
+        const uint64_t z = zowner - base;
+        if (zowner != ~uint64_t{0} && z >= s.lower && z <= s.upper && zgeom_pitch && zmask_tiles(zext_w, zext_h))
+            fail("surface %u over depth with tiles in the zmask", n);
         remap(s, true), s.mapped = true;
     }
     void remap(const Surface& s, bool to_linear) {
@@ -853,7 +858,7 @@ struct Card {
         if (depth_dirty) return fail("3D_CLEAR_ZMASK with a dirty Z cache");
         zstate.resize(size_t{zmask_ram()} * 16 * 4, 3), zside.resize(zstate.size());
         std::fill(zstate.begin() + start * 16 * p, zstate.begin() + (start + count) * 16 * p, 0);
-        zowner = ~uint64_t{0};
+        zowner = ~uint64_t{0}, zext_w = zext_h = 0;
     }
     void clear_hiz(uint32_t start, uint32_t count, uint32_t value) {
         ++hiz_clears;
@@ -878,6 +883,7 @@ struct Card {
         if (zowner != R(0x4f20) || zgeom_pitch != R(0x4f34) || zgeom_tile != tile) return fail("zmask of another depth buffer at %x", R(0x4f20));
         const uint32_t slot = zslot(x, y, zgeom_pitch, tile);
         const int x0 = x / int(tile) * int(tile), y0 = y / int(tile) * int(tile);
+        zext_w = std::max(zext_w, uint32_t(x) + 1), zext_h = std::max(zext_h, uint32_t(y) + 1);
         uint8_t& st = zstate[slot];
         if (st == 3) return fail("depth tile at %u, %u of no zmask clear", uint32_t(x0), uint32_t(y0));
         if (st == 1 && !(bw & 8)) return fail("compressed depth tile read without RD_COMP");
