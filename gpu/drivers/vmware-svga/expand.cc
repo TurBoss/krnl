@@ -21,7 +21,7 @@ struct Gen {
     const ExpandKey& k;
     S::Module& m;
     gpu::Vec<uint32_t> in, out; // IR input and output of each VS output register, ~0 for none
-    uint32_t pos = ~0u, psize = ~0u, prim_in = ~0u, prim_out = ~0u, sprite = ~0u, stip = ~0u;
+    uint32_t pos = ~0u, psize = ~0u, prim_in = ~0u, prim_out = ~0u, sprite = ~0u, stip = ~0u, aa = ~0u;
     gpu::Vec<uint32_t> clips, culls; // VS output registers of clip and cull distances
     uint32_t word = ~0u, off = ~0u; // triangles: their word, the polygon offset (x)
     uint32_t snx = ~0u, sny = ~0u, snz = ~0u, snv = ~0u; // triangles: snapped window x, y, z / w per vertex, all w > 0
@@ -56,7 +56,8 @@ struct Gen {
         if (k.prim_id || tri()) prim_in = m.input(Sem::kPrimitiveId);
         if (k.prim_id) prim_out = m.output(Sem::kPrimitiveId);
         if (k.sprite) sprite = m.output(kSm4SpriteVar.sem, kSm4SpriteVar.index);
-        if (k.stipple) stip = m.output(kSm4StippleVar.sem, kSm4StippleVar.index, 0x7);
+        if (k.stipple && !k.aa) stip = m.output(kSm4StippleVar.sem, kSm4StippleVar.index, 0x7);
+        if (k.aa) aa = m.output(kSm4AaVar.sem, kSm4AaVar.index), (void)m.output(kSm4AaFlat.sem, kSm4AaFlat.index);
         if (tri()) m.sampler(0, S::TexTarget::kBuffer, S::TexRet::kUint);
         return pos != ~0u && !m.failed();
     }
@@ -151,6 +152,8 @@ struct Gen {
             op(Op::kMov, S::rdst(h, 0x1), c(kSm4RowGs + 1, S::swz_rep(2)));
         }
         op(Op::kMul, S::rdst(h, 0x1), S::rsrc(h, S::swz_rep(0)), f1(0.5f));
+        if (aa != ~0u) // antialiased: the radius in z; the square holds every pixel centre of nonzero coverage
+            op(Op::kMov, S::rdst(h, 0xc), S::rsrc(h, S::swz(0, 0, 0, 3))), op(Op::kMov, S::rdst(h, 0x8), f1(0));
         // x mirrored for an area of the strip's sign flip: its corners right top, left top, right bottom, left bottom
         // have a negative area
         if (flip != ~0u) op(Op::kMul, S::rdst(h, 0x2), S::rsrc(h, S::swz_rep(0)), S::neg(S::rsrc(flip, S::swz_rep(0))));
@@ -171,6 +174,10 @@ struct Gen {
                 op(Op::kSel, S::rdst(q, 0x1), S::rsrc(q, S::swz_rep(2)), f1(1), f1(0));
                 op(Op::kMov, S::rdst(q, 0xe), f(0, k.sprite_lower ? 1.0f - t : t, 0, 1));
                 op(Op::kMov, S::odst(sprite), S::rsrc(q));
+            }
+            if (aa != ~0u) {
+                op(Op::kMov, S::odst(aa), S::rsrc(win, S::swz(0, 1, 3, 3)));
+                op(Op::kMov, S::odst(aa + 1), S::rsrc(h, S::swz(2, 3, 3, 3)));
             }
             m.emit(Op::kEmit);
         }
@@ -275,6 +282,19 @@ struct Gen {
         op(Op::kSge, S::rdst(xm, 0x1), S::abs(S::rsrc(dd, S::swz_rep(0))), S::abs(S::rsrc(dd, S::swz_rep(1))));
         op(Op::kSel, S::rdst(o, 0x1), S::rsrc(xm, S::swz_rep(0)), f1(0), c(kSm4RowGs + 1, S::swz_rep(2)));
         op(Op::kSel, S::rdst(o, 0x2), S::rsrc(xm, S::swz_rep(0)), c(kSm4RowGs + 1, S::swz_rep(2)), f1(0));
+        const uint32_t ln = m.temp();
+        if (aa != ~0u) { // antialiased: the rectangle of the width around the segment, a pixel larger all round
+            op(Op::kMul, S::rdst(ln, 0x3), S::rsrc(dd), S::rsrc(dd));
+            op(Op::kAdd, S::rdst(ln, 0x1), S::rsrc(ln, S::swz_rep(0)), S::rsrc(ln, S::swz_rep(1)));
+            op(Op::kSqrt, S::rdst(ln, 0x1), S::rsrc(ln, S::swz_rep(0)));
+            op(Op::kMov, S::rdst(ln, 0x2), c(kSm4RowGs + 1, S::swz_rep(2)));
+            op(Op::kMov, S::rdst(ln, 0xc), cnt != ~0u ? S::rsrc(cnt, S::swz(0, 0, 0, 3)) : f1(0));
+            op(Op::kMov, S::rdst(ln, 0x8), f1(0));
+            op(Op::kDiv, S::rdst(sh, 0x3), S::rsrc(dd), S::rsrc(ln, S::swz_rep(0)));
+            op(Op::kAdd, S::rdst(q, 0x1), S::rsrc(ln, S::swz_rep(1)), f1(1.0f));
+            op(Op::kMul, S::rdst(o, 0x3), S::rsrc(sh, S::swz(1, 0, 1, 0)), S::rsrc(q, S::swz_rep(0)));
+            op(Op::kMov, S::rdst(o, 0x1), S::neg(S::rsrc(o, S::swz_rep(0))));
+        }
         if (flip != ~0u) { // the strip b - o, a - o, b + o has the area -2 cross(b - a, o): of the sign flip
             op(Op::kMul, S::rdst(q, 0x1), S::rsrc(dd, S::swz_rep(0)), S::rsrc(o, S::swz_rep(1)));
             op(Op::kMul, S::rdst(q, 0x2), S::rsrc(dd, S::swz_rep(1)), S::rsrc(o, S::swz_rep(0)));
@@ -283,10 +303,12 @@ struct Gen {
             op(Op::kSlt, S::rdst(q, 0x1), f1(0), S::rsrc(q, S::swz_rep(0)));
             op(Op::kSel, S::rdst(o, 0x3), S::rsrc(q, S::swz_rep(0)), S::neg(S::rsrc(o)), S::rsrc(o));
         }
-        op(Op::kSlt, S::rdst(sh, 0x3), f1(0), S::rsrc(dd));
-        op(Op::kSel, S::rdst(sh, 0x3), S::rsrc(sh), c(kSm4RowGs + 1, S::swz_rep(3)), S::neg(c(kSm4RowGs + 1, S::swz_rep(3))));
-        op(Op::kSel, S::rdst(sh, 0x1), S::rsrc(xm, S::swz_rep(0)), S::rsrc(sh, S::swz_rep(0)), f1(0));
-        op(Op::kSel, S::rdst(sh, 0x2), S::rsrc(xm, S::swz_rep(0)), f1(0), S::rsrc(sh, S::swz_rep(1)));
+        if (aa == ~0u) {
+            op(Op::kSlt, S::rdst(sh, 0x3), f1(0), S::rsrc(dd));
+            op(Op::kSel, S::rdst(sh, 0x3), S::rsrc(sh), c(kSm4RowGs + 1, S::swz_rep(3)), S::neg(c(kSm4RowGs + 1, S::swz_rep(3))));
+            op(Op::kSel, S::rdst(sh, 0x1), S::rsrc(xm, S::swz_rep(0)), S::rsrc(sh, S::swz_rep(0)), f1(0));
+            op(Op::kSel, S::rdst(sh, 0x2), S::rsrc(xm, S::swz_rep(0)), f1(0), S::rsrc(sh, S::swz_rep(1)));
+        }
         const uint32_t sp = m.temp(), se = m.temp();
         if (stip != ~0u) { // the centre of the first pixel the rasteriser lights along the major axis (geom_rules.h line_span)
             // major coordinates of both ends, snapped to sub-pixels with halves away from zero: sp.z at a, se.z at b
@@ -331,14 +353,26 @@ struct Gen {
         const uint32_t prov = tri() ? (k.first ? 0 : 2) : k.first ? ia : ib;
         for (uint32_t v = 0; v < 4; ++v) {
             const bool at_b = !(v & 1);
-            op(Op::kMul, S::rdst(cw, 0x3), S::rsrc(o), f1(v < 2 ? -1.0f : 1.0f));
-            op(Op::kAdd, S::rdst(cw, 0x3), S::rsrc(at_b ? wb : wa), S::rsrc(cw));
-            op(Op::kAdd, S::rdst(cw, 0x3), S::rsrc(cw), S::neg(S::rsrc(sh)));
+            // antialiased: a pixel beyond both ends, then the side (the software pipe's order), else a sub-pixel back
+            if (aa != ~0u) {
+                op(Op::kAdd, S::rdst(cw, 0x3), S::rsrc(at_b ? wb : wa), at_b ? S::rsrc(sh) : S::neg(S::rsrc(sh)));
+                op(Op::kAdd, S::rdst(cw, 0x3), S::rsrc(cw), v < 2 ? S::neg(S::rsrc(o)) : S::rsrc(o));
+            } else {
+                op(Op::kMul, S::rdst(cw, 0x3), S::rsrc(o), f1(v < 2 ? -1.0f : 1.0f));
+                op(Op::kAdd, S::rdst(cw, 0x3), S::rsrc(at_b ? wb : wa), S::rsrc(cw));
+                op(Op::kAdd, S::rdst(cw, 0x3), S::rsrc(cw), S::neg(S::rsrc(sh)));
+            }
             place(S::rsrc(cw), rep(S::rsrc(at_b ? wb : wa), 2), rep(S::rsrc(at_b ? vb[pos] : va[pos]), 3));
             for (uint32_t r = 0; r < k.vin.size(); ++r)
                 if (out[r] != ~0u && r != pos && va[r] != ~0u) op(Op::kMov, S::odst(out[r]), S::rsrc(at_b ? vb[r] : va[r]));
             constant_outputs(prov);
             if (sprite != ~0u) op(Op::kMov, S::odst(sprite), f(0, 0, 0, 1)); // kPointCoord of lines
+            if (aa != ~0u) {
+                op(Op::kMov, S::rdst(cw, 0x3), S::rsrc(wa));
+                op(Op::kMov, S::rdst(cw, 0xc), S::rsrc(sh, S::swz(0, 0, 0, 1)));
+                op(Op::kMov, S::odst(aa), S::rsrc(cw));
+                op(Op::kMov, S::odst(aa + 1), S::rsrc(ln));
+            }
             if (stip != ~0u) { // the start along the major axis, y major, the counter there
                 op(Op::kMov, S::rdst(cw, 0x1), S::rsrc(sp, S::swz_rep(0)));
                 op(Op::kNot, S::rdst(cw, 0x2), S::rsrc(xm, S::swz_rep(0)));
@@ -349,6 +383,7 @@ struct Gen {
         }
         if (tri()) m.emit(Op::kEndPrim);
         if (stip != ~0u && cnt != ~0u) op(Op::kIAdd, S::rdst(cnt, 0x1), S::rsrc(cnt, S::swz_rep(0)), S::rsrc(se, S::swz_rep(1)));
+        if (aa != ~0u && cnt != ~0u) op(Op::kAdd, S::rdst(cnt, 0x1), S::rsrc(cnt, S::swz_rep(0)), S::rsrc(ln, S::swz_rep(0)));
         m.emit(Op::kEndIf);
         m.emit(Op::kEndIf);
     }
@@ -520,11 +555,21 @@ const char* tris(const ExpandKey& k, S::Module& m) {
         g.op(Op::kIEq, S::rdst(d, 0x2), S::rsrc(d, S::swz_rep(0)), g.u1(0));
         m.emit(Op::kIf, {}, S::rsrc(d, S::swz_rep(1)));
         g.op(Op::kMov, S::rdst(d, 0x4), g.f1(0));
+        // without depth clamping clipped to the window depths of near (cz - sz, or cz for half z) and far (cz + sz)
+        const uint32_t lim = m.temp();
+        g.op(Op::kMul, S::rdst(lim, 0x1), g.c(kSm4RowGs + 2, S::swz_rep(0)), g.c(kSm4RowGs + 2, S::swz_rep(2)));
+        g.op(Op::kAdd, S::rdst(lim, 0x1), g.c(kSm4RowGs + 5, S::swz_rep(2)), S::neg(S::rsrc(lim, S::swz_rep(0))));
+        g.op(Op::kAdd, S::rdst(lim, 0x2), g.c(kSm4RowGs + 5, S::swz_rep(2)), g.c(kSm4RowGs + 2, S::swz_rep(0)));
+        g.op(Op::kMin, S::rdst(lim, 0x4), S::rsrc(lim, S::swz_rep(0)), S::rsrc(lim, S::swz_rep(1)));
+        g.op(Op::kMax, S::rdst(lim, 0x8), S::rsrc(lim, S::swz_rep(0)), S::rsrc(lim, S::swz_rep(1)));
+        g.op(Op::kSel, S::rdst(lim, 0xc), g.c(kSm4RowGs + 2, S::swz_rep(3)), g.f(0, 0, -3e38f, 3e38f), S::rsrc(lim));
         for (uint32_t v = 0; v < 3; ++v) {
             const S::Src p = S::gsrc(v, g.in[g.pos]);
             g.op(Op::kDiv, S::rdst(q, 0x1), Gen::rep(p, 2), Gen::rep(p, 3));
             g.op(Op::kMad, S::rdst(q, 0x1), S::rsrc(q, S::swz_rep(0)), g.c(kSm4RowGs + 2, S::swz_rep(0)),
                  g.c(kSm4RowGs + 5, S::swz_rep(2)));
+            g.op(Op::kMax, S::rdst(q, 0x1), S::rsrc(q, S::swz_rep(0)), S::rsrc(lim, S::swz_rep(2)));
+            g.op(Op::kMin, S::rdst(q, 0x1), S::rsrc(q, S::swz_rep(0)), S::rsrc(lim, S::swz_rep(3)));
             g.op(Op::kSlt, S::rdst(q, 0x2), g.f1(0), Gen::rep(p, 3));
             g.op(Op::kSel, S::rdst(q, 0x1), S::rsrc(q, S::swz_rep(1)), S::abs(S::rsrc(q, S::swz_rep(0))), g.f1(0));
             g.op(Op::kMax, S::rdst(d, 0x4), S::rsrc(d, S::swz_rep(2)), S::rsrc(q, S::swz_rep(0)));
@@ -546,6 +591,7 @@ const char* tris(const ExpandKey& k, S::Module& m) {
         g.op(Op::kSeq, S::rdst(d, 0x1), S::rsrc(o, S::swz_rep(0)), S::rsrc(o, S::swz_rep(0)));
         g.op(Op::kSel, S::rdst(o, 0x1), S::rsrc(d, S::swz_rep(0)), S::rsrc(o, S::swz_rep(0)), g.f1(0));
     }
+    // the stipple counter: of fragments, antialiased of the lengths (a float)
     const uint32_t cnt = k.kind == kExpandTriLines && k.stipple ? m.temp() : ~0u;
     if (cnt != ~0u) g.op(Op::kMov, S::rdst(cnt, 0x1), g.u1(0));
     for (uint32_t e = 0; e < 3; ++e) {
@@ -562,7 +608,7 @@ const char* tris(const ExpandKey& k, S::Module& m) {
 } // namespace
 
 bool ExpandKey::same(const ExpandKey& o) const {
-    if (kind != o.kind || prog_size != o.prog_size || sprite != o.sprite || sprite_lower != o.sprite_lower ||
+    if (kind != o.kind || aa != o.aa || prog_size != o.prog_size || sprite != o.sprite || sprite_lower != o.sprite_lower ||
         prim_id != o.prim_id || first != o.first || stipple != o.stipple || offset != o.offset || flat != o.flat ||
         nopersp != o.nopersp || vin.size() != o.vin.size())
         return false;
@@ -573,7 +619,7 @@ bool ExpandKey::same(const ExpandKey& o) const {
 
 bool ExpandKey::copy(const ExpandKey& o) {
     kind = o.kind, prog_size = o.prog_size, sprite = o.sprite, sprite_lower = o.sprite_lower, prim_id = o.prim_id;
-    first = o.first, stipple = o.stipple, offset = o.offset, flat = o.flat, nopersp = o.nopersp;
+    first = o.first, stipple = o.stipple, offset = o.offset, flat = o.flat, nopersp = o.nopersp, aa = o.aa;
     vin.clear();
     return vin.append(o.vin.data(), o.vin.size());
 }

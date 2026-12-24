@@ -1004,6 +1004,8 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
 
     const uint32_t draws = 1 + rng() % 4;
     bool offset_slope = false; // polygon offset factor of unfilled triangles (the GS's m, see below)
+    double offset_r = 0;       // float depth: units of unfilled triangles times a step of r (the GS's r, see below)
+    double offset_m = 0;       // the largest polygon offset factor of unfilled triangles
     for (uint32_t k = 0; k < draws; ++k) {
         // State of this draw
         P::State& s = st;
@@ -1035,6 +1037,8 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
             s.rs.offset_factor = rng() % 3 ? frand(rng, -2.0f, 4.0f) : 0.0f;
             s.rs.offset_units = static_cast<float>(static_cast<int>(rng() % 13) - 4);
             offset_slope |= unfill && s.rs.offset_factor != 0.0f;
+            if (unfill) offset_r = std::max(offset_r, std::fabs(static_cast<double>(s.rs.offset_units)) * 0x1p-23);
+            if (unfill) offset_m = std::max(offset_m, std::fabs(static_cast<double>(s.rs.offset_factor)));
             if (rng() % 2) s.rs.offset_units *= 256.0f;
             s.rs.offset_clamp = rng() % 2 ? 0.0f : frand(rng, -0.01f, 0.01f);
         }
@@ -1044,6 +1048,8 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         if (rng() % 2) s.rs.flags |= abi::kPipeRsProgPointSize;
         if (rng() % 2) s.rs.flags |= abi::kPipeRsPointSpriteLowerLeft;
         if (rng() % 2) s.rs.line_width = frand(rng, 0.5f, 9.0f);
+        if (rng() % 4 == 0) s.rs.flags |= abi::kPipeRsLineSmooth;
+        if (rng() % 4 == 0) s.rs.flags |= abi::kPipeRsPointSmooth;
         if (rng() % 3 == 0) {
             s.rs.flags |= abi::kPipeRsLineStipple;
             s.rs.line_factor = static_cast<uint16_t>(1 + rng() % 3), s.rs.line_pattern = static_cast<uint16_t>(rng());
@@ -1055,6 +1061,9 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
         s.ds = P::DepthStencil{};
         if (zb) {
             s.ds.depth_test = rng() % 3 != 0, s.ds.depth_write = rng() % 2, s.ds.depth_func = static_cast<abi::PipeCompare>(rng() % 8);
+            // Smooth lines of a draw overlap at shared vertices and crossings by a pixel's fringe, at depths that differ in
+            // the last bits in both pipelines: the depth they write would decide the overlap by those bits
+            if (s.rs.flags & abi::kPipeRsLineSmooth) s.ds.depth_write = false;
             const uint32_t offs = abi::kPipeRsOffsetFill | abi::kPipeRsOffsetLine | abi::kPipeRsOffsetPoint;
             if ((s.rs.flags & offs) && rng() % 2) // the offset depth itself
                 s.ds.depth_test = s.ds.depth_write = true, s.ds.depth_func = abi::PipeCompare::kAlways;
@@ -1175,10 +1184,11 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
                     uint32_t a = 0, r = 0;
                     memcpy(&a, zb->bo->cpu + zfirst * zbpp, zbpp), memcpy(&r, &sc.arena[zb->ref + zfirst * zbpp], zbpp);
                     printf("scene %u draw %u: %u depth pixels differ, first (%u,%u) got %08x want %08x fmt %u ztest %u func %u write %u "
-                           "stencil %u flags 0x%x prim %u poly %u/%u vp z %g %g cull %u\n", ds.scenes, k, zn, zfirst % W, zfirst / W, a, r,
+                           "stencil %u flags 0x%x prim %u poly %u/%u vp z %g %g cull %u offset %g %g %g\n", ds.scenes, k, zn, zfirst % W, zfirst / W, a, r,
                            static_cast<uint32_t>(zf), s.ds.depth_test, static_cast<uint32_t>(s.ds.depth_func), s.ds.depth_write,
                            s.ds.stencil, s.rs.flags, static_cast<uint32_t>(dr.prim), static_cast<uint32_t>(s.rs.poly_front),
-                           static_cast<uint32_t>(s.rs.poly_back), s.vp.znear, s.vp.zfar, static_cast<uint32_t>(s.rs.cull));
+                           static_cast<uint32_t>(s.rs.poly_back), s.vp.znear, s.vp.zfar, static_cast<uint32_t>(s.rs.cull),
+                           s.rs.offset_factor, s.rs.offset_units, s.rs.offset_clamp);
                     memcpy(&sc.arena[zb->ref], zb->bo->cpu, size_t{W} * H * zbpp);
                 }
             }
@@ -1279,7 +1289,9 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
             if (x + 1 < W) mx = std::max(mx, std::fabs(zref(q) - zref(q + 1)));
             if (y > 0) my = std::max(my, std::fabs(zref(q) - zref(q - W)));
             if (y + 1 < H) my = std::max(my, std::fabs(zref(q) - zref(q + W)));
-            return offset_slope ? std::max(mx, my) : std::min(mx, my);
+            // the GS's m of triangles the view volume cuts is that of the snapped triangle, not of the snapped clipped
+            // polygon: a few percent of the slope times the factor
+            return offset_slope ? std::max(mx, my) * (1 + offset_m * 4) : std::min(mx, my);
         };
         for (uint32_t p = 0; p < W * H; ++p) {
             uint32_t a = 0, b2 = 0;
@@ -1288,7 +1300,8 @@ void draw_scene(fb::FbDev* b, std::mt19937& rng, DrawStats& ds) {
             if (zf == PipeFmt::kZ32Float) {
                 float fa, fb;
                 memcpy(&fa, &a, 4), memcpy(&fb, &b2, 4);
-                differ += std::fabs(fa - fb) > 4e-6 + slope(p) / 64;
+                // the GS's r of float depth comes from the vertices, the reference's from the clipped polygon
+                differ += std::fabs(fa - fb) > 4e-6 + slope(p) / 64 + offset_r;
             } else if (zf == PipeFmt::kZ24UnormS8Uint) { // z through another equivalent order of operations: a few steps
                 differ += (a >> 24) != (b2 >> 24) || std::abs(static_cast<int>(a & 0xffffff) - static_cast<int>(b2 & 0xffffff)) > 8 + slope(p) / 64;
             } else differ += std::abs(static_cast<int>(a) - static_cast<int>(b2)) > 1 + slope(p) / 64;

@@ -171,9 +171,9 @@ word in cb15).
   primitive order); points and lines face front.
   Line mode goes to D3D's wireframe only where that is GL's: whole triangles without edge flags (D3D draws every edge)
   and lines the device draws as GL does; point mode and the other line modes go through the driver's GS.
-  `pipe_draw_supported` declines: geometry and tessellation stages, streamout, multiview, smooth points, smooth lines
-  wider than the device draws them and smooth ones of the GS's line modes, stippled line strips and loops the device
-  cannot stipple, polygon modes whose GS would write more than 1024 scalars (85 per vertex), depth bounds.
+  `pipe_draw_supported` declines: geometry and tessellation stages, streamout, multiview, stippled line strips and
+  loops the device cannot stipple (smooth ones too), polygon modes whose GS would write more than 1024 scalars (85 per
+  vertex), depth bounds.
 - **Driver GS** (`expand.cc`): points of any size, point sprites and lines wider than `MAX_LINE_WIDTH` or stippled
   without `LINE_STIPPLE` (devcaps 88-90) become triangle strips of a GS the driver builds as IR and emits through
   `sm4.cc`, following the rules of the shared software pipe (GL 3.2 sections 3.4 and 3.5): the VS before it passes
@@ -189,6 +189,14 @@ word in cb15).
   SV_Position over the 32 rows in cb15 (filled polygons only). SM4's `discard` keeps the pixel running for the
   derivatives of the others (Microsoft's "discard (sm4 - asm)"), as GL's helper pixels of the stipple. Samplers
   without mipmaps clamp the LOD to 0.25, which keeps level 0 and D3D's choice of minification or magnification.
+  Smooth points (D3D has none) and the smooth lines the device does not draw (wider than `MAX_AA_LINE_WIDTH`, stippled
+  without `LINE_STIPPLE`, those of the GS's line modes) get GL's coverage (GL 2.1 sections 3.3.2 and 3.4.2, the
+  software pipe's `line_coverage` and `point_coverage`): the GS grows the rectangle of the unrounded width around the
+  segment by a pixel all round (the square of the point already holds every pixel centre the circle covers) and
+  passes flat the line's start, direction, length, half width and stipple counter (the lengths drawn before it in the
+  triangle), or the point's centre and radius; the FS computes the coverage of the pixel at SV_Position, box filtered
+  for lines with the counter ranges of set pattern bits, discards fragments without any and multiplies the alpha of
+  each colour output by it.
   Triangles in polygon mode point or line (GL 3.2 section 3.6.4) go to a GS of triangle input in the software pipe's
   order (provoking vertex first or last), translated to lists with a word per triangle in the ring (boundary edges
   without the diagonals of split primitives and with the edge flags of triangles, quads and polygons, and the GL
@@ -196,10 +204,11 @@ word in cb15).
   facing from det(x, y, w) of the clip positions (the sign of the area of any visible part), culls by face and cull
   distances, and emits each boundary edge as a line (clipped as above, one stipple counter over the edges from vertex 0)
   or each vertex starting one as a point, as strips whose winding is the triangle's facing: D3D then picks the stencil
-  face and SV_IsFrontFace. The polygon offset of these modes is the GS's: m from the plane through the three positions
-  (|dz/dx| = |sz / sx| |det(y, z, w) / det(x, y, w)|), r 2 steps of fixed-point depth or 2^(e - 23) of the largest
-  depth exponent of the vertices in front of the eye. GS draws set D3D's depth range to GL's clamp range ([0, 1], or the
-  depth range under depth clamping) and give the window depth in it, so the offset is clamped as GL clamps it.
+  face and SV_IsFrontFace. The polygon offset of these modes is the GS's: m from the snapped window positions where all
+  w > 0, else from the plane through the three positions (|dz/dx| = |sz / sx| |det(y, z, w) / det(x, y, w)|), r 2
+  steps of fixed-point depth or 2^(e - 23) of the largest depth exponent of the vertices in front of the eye, clipped
+  to near and far. GS draws set D3D's depth range to GL's clamp range ([0, 1], or the depth range under depth
+  clamping) and give the window depth in it, so the offset is clamped as GL clamps it.
 - **`pipe_clear`:** `DX_CLEAR_RENDERTARGET_VIEW` / `DX_CLEAR_DEPTHSTENCIL_VIEW` per layer when unscissored and
   unmasked, else a rectangle drawn by internal shaders (stencil replace, masks and scissor kept; integer targets get
   their bits).
@@ -222,21 +231,26 @@ restart, instances, clears, point sizes from the state and the VS, PointCoord, w
 stipple, stencil reference and masks and fill modes per face, which the reference draws as the driver's two face
 passes, polygon modes line and point per face on every triangle primitive, edge flags with strides 0, 1 and 4,
 polygon offset with integer units up to 2048 and half of them with depth writes, clip and cull distances, matrices
-whose w goes through 0 or whose z is constant, FS reading the front face and the primitive id) through the driver and the model and the same scenes straight on the software pipe. A fifth of the scenes
+whose w goes through 0 or whose z is constant, FS reading the front face and the primitive id, smooth lines and points)
+through the driver and the model and the same scenes straight on the software pipe. A fifth of the scenes
 place their vertices on, or a sub-pixel beside, pixel centres of a viewport over the target, many of them stippled
 lines. Each scene runs once with a device without line widths and stipple (the driver's GS draws them) and once with
 `LINE_STIPPLE` and `MAX_LINE_WIDTH` 6; random blits and copies the same way; and random vertex programs through
 emitter, decoder and interpreter. A draw the driver leaves out (no whole primitive) must leave the reference unchanged.
+Draws with smooth lines write no depth: their lines overlap by a pixel's fringe at shared vertices and crossings, at
+depths that differ in the last bits in either pipeline.
 `test/run_sm4.sh` tests the decoder alone (1252 checks, 16000 fuzzed streams, a GS run on the interpreter).
-`run_svga.sh 3000 5` (35921 checks): 750 scenes, 1793 draws (791 through the driver's GS, 49 in two face passes), all
-3.2 M pixels the same; 187 scenes with the line devcaps, 486 draws (132 through the GS, 11 in two face passes), all
-0.8 M pixels the same; 937 blits, none differ (other seeds: a depth test of equal depths now and then flips by an ulp
-of a polygon offset);
-3000 programs the same. Depth compares allow a few steps of 24-bit z and 4e-6 of float z (other order of operations)
-plus 1/64 of the step to a neighbour pixel (a vertex of the driver's GS a sub-pixel elsewhere after the way through
-D3D's clip space): the steeper step along the flatter axis, so along a thin line, or the steepest in scenes with a
-polygon offset factor on unfilled triangles (the GS's m of clipped triangles); a scene fails above 16 differing pixels (a wide line's end column), all scenes together
-above 2 in 10000; blits none (the reference takes nearest texels exactly in integers, floor(s0 + q) or floor(s1 - q)).
+`run_svga.sh 3000 5` (36015 checks): 750 scenes, 1764 draws (773 through the driver's GS, 55 in two face passes), 749
+exact, 4 of 3.2 M pixels apart; 187 scenes with the line devcaps, 443 draws (108 through the GS, 14 in two face passes),
+all 0.8 M pixels the same; 937 blits, none differ; 3000 programs the same. Seeds 1 and 11 pass as well; seed 7 fails a
+scene whose fragment shader turns the GS's polygon offset of a line mode (1e-5 from the reference's) into 0.01 of a
+float colour. Other seeds may flip a depth test of equal depths by an ulp of a polygon offset. Depth compares allow a
+few steps of 24-bit z and 4e-6 of float z (other order of operations) plus 1/64 of the step to a neighbour pixel (a
+vertex of the driver's GS a sub-pixel elsewhere after the way through D3D's clip space): the steeper step along the
+flatter axis, so along a thin line, or the steepest in scenes with a polygon offset factor on unfilled triangles (the
+GS's m of clipped triangles, times 1 + 4 factor), plus a step of the float depth's r times the units; a scene fails
+above 16 differing pixels (a wide line's end column), all scenes together above 2 in 10000; blits none (the reference
+takes nearest texels exactly in integers, floor(s0 + q) or floor(s1 - q)).
 
 UNVERIFIED (only the model answers them):
 
@@ -252,7 +266,8 @@ UNVERIFIED (only the model answers them):
   mul and add (the facing of triangles with w <= 0 relies on det(p0, p1 - p0, p2 - p0) being 0 for two equal
   positions);
 - USCALED/SSCALED and three-component vertex formats; integer clears through float values;
-- that the device rasterizes lines like GL, as the model does;
+- that the device rasterizes lines like GL, as the model does, smooth ones within `MAX_AA_LINE_WIDTH` included;
+- the host's sqrt and division in the coverage of the GS's smooth lines and points (the model computes them in float);
 - the LOD clamp for samplers without mipmaps (the model emulates D3D's threshold at 0);
 - the decoder's own list: resinfo past the last level, rcp of 0, the sample_b clamp, integer neg as two's complement,
   movc modifiers, ld on a comparison sampler, separate comparison and default samplers.
@@ -262,13 +277,14 @@ Not supported by the decoder yet (the emitter does not produce them): umul/umad,
 
 Deviations: D3D's depth bias is an integer, so fractional polygon offset units of filled triangles are truncated (the
 GS's modes keep them). The GS takes m of the polygon offset from the snapped triangle where all w > 0, else from the
-plane of the clip positions, and r for float depth from the vertices in front of the eye; the software pipe takes both
-from the snapped clipped polygon, so they differ for triangles that near, far or clip planes cut. The facing of
-triangles with a vertex at w <= 0 comes from det(x, y, w), not from the snapped clipped polygon (slivers only).
+plane of the clip positions, and r for float depth from the vertices in front of the eye, their depth clipped to near
+and far; the software pipe takes both from the snapped clipped polygon, so they differ for triangles that the view
+volume or clip planes cut. The facing of triangles with a vertex at w <= 0 comes from det(x, y, w), not from the
+snapped clipped polygon (slivers only).
 
 Next:
 
-1. Stippled strips and loops without the device's stipple; smooth lines and points wider than the device draws them.
+1. Stippled strips and loops without the device's stipple, smooth ones included: the counter of the strip.
 2. Depth bounds stay off: SVGA3D has no devcap for them (D3D11 has no depth bounds test), and an FS discard by the
    stored depth needs the depth surface as a shader resource beside a read-only depth view
    (`SVGA3D_DXDSVIEW_CREATE_READ_ONLY_DEPTH`), which holds without depth writes only, while a later fragment of the

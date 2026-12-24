@@ -36,6 +36,7 @@ struct ExpandKey {
     bool first = false;        // lines: flat values of the first vertex
     bool stipple = false;      // lines: the stipple start for the FS
     bool offset = false;       // triangles: polygon offset
+    bool aa = false;           // antialiased lines or points: the frame of the FS's coverage (kSm4AaVar)
     uint64_t flat = 0, nopersp = 0; // VS output registers the FS reads flat or without perspective
     gpu::Vec<ExpandIn> vin;         // the VS outputs by register
     bool same(const ExpandKey& o) const;

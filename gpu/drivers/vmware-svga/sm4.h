@@ -29,6 +29,9 @@ struct Sm4Var {
 // Outputs of the driver's geometry shaders: the line stipple start (window x or y, y major, counter), flat, and the
 // point sprite coordinate the FS reads as kPointCoord
 constexpr Sm4Var kSm4StippleVar = {gpu::shader::Sem::kGeneric, 0xff}, kSm4SpriteVar = {gpu::shader::Sem::kTexCoord, 0xfe};
+// Antialiased lines and points: the pixel centre in the line's frame (along, across from its start) or from the point's
+// centre, without perspective; flat the line's length, half width and stipple counter at its start, or the radius
+constexpr Sm4Var kSm4AaVar = {gpu::shader::Sem::kTexCoord, 0xfd}, kSm4AaFlat = {gpu::shader::Sem::kTexCoord, 0xfc};
 
 // What a variant of a shader depends on besides the IR
 struct Sm4Key {
@@ -39,6 +42,7 @@ struct Sm4Key {
     bool all_front = false; // FS: every primitive is front facing (the driver's expanded points and lines)
     bool poly_stipple = false, line_stipple = false; // FS: fragments outside the pattern are discarded
     bool prim_words = false; // FS: kPrimitiveId from the triangle words (GL's of translated quads and polygons)
+    uint8_t aa = 0;          // FS: 1 antialiased line, 2 point: alpha times the coverage, discarded without
     bool same(const Sm4Key& o) const;
     bool copy(const Sm4Key& o);
 };

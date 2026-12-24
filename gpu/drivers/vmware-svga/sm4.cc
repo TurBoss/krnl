@@ -152,6 +152,7 @@ struct Emitter {
     gpu::Vec<uint32_t> clip_outs;          // IR outputs of clip distances
     uint32_t vregs = 0;                    // input registers in use
     uint32_t stipple_in = ~0u, pos_in = ~0u; // FS: registers of the stipple start and of SV_Position
+    uint32_t aa_in = ~0u, aa_tmp = ~0u;      // FS: kSm4AaVar (kSm4AaFlat the next), the coverage in x
 
     Emitter(const S::Module& mod, const Sm4Key& k, gpu::Vec<uint32_t>& o) : m(mod), key(k), out(o) {}
 
@@ -367,6 +368,7 @@ struct Emitter {
     bool emit_tex(const S::Inst& in);
     void put_position();
     void stipple();
+    void coverage();
     void epilogue();
     bool declare();
     bool run(gpu::Vec<Sm4Var>* outputs);
@@ -545,7 +547,7 @@ bool Emitter::declare() {
             dcl_io(kDclInputPsSgv, kOpdInput, face_reg, 1, 0, kNameFrontFace);
         }
         // The stipples read the window position, the line stipple its start from the geometry shader
-        if ((key.poly_stipple || key.line_stipple) && pos_in == ~0u) {
+        if ((key.poly_stipple || key.line_stipple || key.aa) && pos_in == ~0u) {
             const uint32_t r = linked(Sem::kPosition, 0);
             pos_in = r != ~0u ? r : extra++;
             dcl_io(kDclInputPsSiv, kOpdInput, pos_in, 0xf, kInterpNoPersp << 11, kNamePosition);
@@ -554,6 +556,13 @@ bool Emitter::declare() {
             stipple_in = linked(kSm4StippleVar.sem, kSm4StippleVar.index);
             if (stipple_in == ~0u) return fail("line stipple without its geometry shader");
             dcl_io(kDclInputPs, kOpdInput, stipple_in, 0x7, kInterpConstant << 11, 0);
+        }
+        if (key.aa) {
+            aa_in = linked(kSm4AaVar.sem, kSm4AaVar.index);
+            const uint32_t b = linked(kSm4AaFlat.sem, kSm4AaFlat.index);
+            if (aa_in == ~0u || b != aa_in + 1) return fail("antialiasing without its geometry shader");
+            dcl_io(kDclInputPs, kOpdInput, aa_in, 0xf, kInterpConstant << 11, 0);
+            dcl_io(kDclInputPs, kOpdInput, b, 0xf, kInterpConstant << 11, 0);
         }
         vregs = extra;
         if (vregs > 32u) return fail("too many fragment inputs");
@@ -611,6 +620,7 @@ bool Emitter::declare() {
                     color0 = static_cast<int32_t>(i), out_tmp[i] = scratch();
                     for (uint32_t r = 0; r < 8; ++r) dcl_io(kDclOutput, kOpdOutput, r, 0xf, 0, 0);
                 } else dcl_io(kDclOutput, kOpdOutput, io.index, 0xf, 0, 0);
+                if (key.aa && out_tmp[i] == ~0u) out_tmp[i] = scratch();
                 break;
             case Sem::kColor1: out_reg[i] = 1, dcl_io(kDclOutput, kOpdOutput, 1, 0xf, 0, 0); break; // dual source
             case Sem::kDepth: {
@@ -670,12 +680,92 @@ void Emitter::epilogue() {
         next = high;
         return;
     }
+    if (key.aa) // GL multiplies the alpha by the coverage (GL 2.1 section 3.12)
+        for (uint32_t i = 0; i < m.outputs.size(); ++i) {
+            if (m.outputs[i].sem != Sem::kColor) continue;
+            op(kMul, dtmp(out_tmp[i], 0x8), {tmp(out_tmp[i]), comp(tmp(aa_tmp), 0)});
+            if (static_cast<int32_t>(i) == color0) continue;
+            Dsto o;
+            o.type = kOpdOutput, o.reg = out_reg[i];
+            op(kMov, o, {tmp(out_tmp[i])});
+        }
     if (color0 >= 0)
         for (uint32_t r = 0; r < 8; ++r) {
             Dsto o;
             o.type = kOpdOutput, o.reg = r;
             op(kMov, o, {tmp(out_tmp[static_cast<uint32_t>(color0)])});
         }
+}
+
+// FS prologue of antialiased lines and points: the coverage of the pixel (line_coverage and point_coverage of the
+// software pipe) into aa_tmp.x, fragments without any discarded
+void Emitter::coverage() {
+    Opd c;
+    c.type = kOpdCb, c.dim = 2, c.reg = kSm4DriverCb, c.reg2 = 1;
+    Opd pos, a, f;
+    pos.type = a.type = f.type = kOpdInput, pos.reg = pos_in, a.reg = aa_in, f.reg = aa_in + 1;
+    const uint32_t v = aa_tmp = scratch(), t = scratch(), u = scratch();
+    auto neg = [](Opd o) { return o.neg = !o.neg, o; };
+    op(kAdd, dtmp(t, 0x3), {pos, neg(a)}); // the pixel centre from the line's start or the point's centre
+    if (key.aa & 2) {
+        op(kMul, dtmp(t, 0x3), {tmp(t), tmp(t)});
+        op(kAdd, dtmp(t, 0x1), {comp(tmp(t), 0), comp(tmp(t), 1)});
+        op(kSqrt, dtmp(t, 0x1), {comp(tmp(t), 0)});
+        op(kAdd, dtmp(v, 0x1), {comp(f, 0), neg(comp(tmp(t), 0))}, true);
+    } else {
+        // c along (t.z), d across (t.w); f: length, half width, counter at the start
+        op(kMul, dtmp(u, 0x3), {tmp(t), comp(a, 2)});
+        op(kMul, dtmp(u, 0xc), {tmp(t, S::swz(0, 0, 1, 0)), comp(a, 3)});
+        op(kAdd, dtmp(t, 0x4), {comp(tmp(u), 0), comp(tmp(u), 2)});
+        op(kAdd, dtmp(t, 0x8), {comp(tmp(u), 1), neg(comp(tmp(u), 3))});
+        // across: min(d + 0.5, h) - max(d - 0.5, -h), at most 1; lo, hi: max(c - 0.5, 0), min(c + 0.5, length)
+        op(kAdd, dtmp(u, 0xf), {tmp(t, S::swz(3, 3, 2, 2)), imm4(f2u(0.5f), f2u(-0.5f), f2u(-0.5f), f2u(0.5f))});
+        op(kMin, dtmp(u, 0x1), {comp(tmp(u), 0), comp(f, 1)});
+        op(kMax, dtmp(u, 0x2), {comp(tmp(u), 1), neg(comp(f, 1))});
+        op(kAdd, dtmp(v, 0x1), {comp(tmp(u), 0), neg(comp(tmp(u), 1))});
+        op(kMax, dtmp(u, 0x4), {comp(tmp(u), 2), imm1(0)});
+        op(kMin, dtmp(u, 0x8), {comp(tmp(u), 3), comp(f, 0)});
+        if (!(key.aa & 4)) {
+            op(kAdd, dtmp(t, 0x1), {comp(tmp(u), 3), neg(comp(tmp(u), 2))});
+        } else {
+            // the counter range [s + lo, s + hi] in t.xy, its pattern bits floor(k / factor) from k0 on in t.z; pattern
+            // and factor in row 1
+            op(kAdd, dtmp(t, 0x3), {tmp(u, S::swz(2, 3, 2, 3)), comp(f, 2)});
+            op(kUtof, dtmp(u, 0x1), {comp(c, 1)});
+            op(kDiv, dtmp(t, 0x4), {comp(tmp(t), 0), comp(tmp(u), 0)});
+            op(kRoundNi, dtmp(t, 0x4), {comp(tmp(t), 2)});
+            op(kMov, dtmp(u, 0x2), {imm1(0)});
+            // two steps cover a range of at most 1 from the right k0, three where k0 / factor rounds below it
+            for (uint32_t s3 = 0; s3 < 3; ++s3) {
+                const uint32_t w = scratch();
+                op(kMul, dtmp(w, 0x1), {comp(tmp(t), 2), comp(tmp(u), 0)});        // k factor
+                op(kAdd, dtmp(w, 0x2), {comp(tmp(t), 2), imm1(f2u(1.0f))});
+                op(kMul, dtmp(w, 0x2), {comp(tmp(w), 1), comp(tmp(u), 0)});        // (k + 1) factor
+                op(kLt, dtmp(w, 0x4), {comp(tmp(w), 0), comp(tmp(t), 1)});
+                op(kMax, dtmp(w, 0x1), {comp(tmp(w), 0), comp(tmp(t), 0)});
+                op(kMin, dtmp(w, 0x2), {comp(tmp(w), 1), comp(tmp(t), 1)});
+                op(kAdd, dtmp(w, 0x1), {comp(tmp(w), 1), neg(comp(tmp(w), 0))});
+                op(kFtoi, dtmp(w, 0x8), {comp(tmp(t), 2)});
+                op(kAnd, dtmp(w, 0x8), {comp(tmp(w), 3), imm1(15)});
+                op(kUshr, dtmp(w, 0x8), {comp(c, 0), comp(tmp(w), 3)});
+                op(kAnd, dtmp(w, 0x8), {comp(tmp(w), 3), imm1(1)});
+                op(kIne, dtmp(w, 0x8), {comp(tmp(w), 3), imm1(0)});
+                op(kAnd, dtmp(w, 0x4), {comp(tmp(w), 2), comp(tmp(w), 3)});
+                op(kAdd, dtmp(w, 0x1), {comp(tmp(u), 1), comp(tmp(w), 0)});
+                op(kMovc, dtmp(u, 0x2), {comp(tmp(w), 2), comp(tmp(w), 0), comp(tmp(u), 1)});
+                op(kAdd, dtmp(t, 0x4), {comp(tmp(t), 2), imm1(f2u(1.0f))});
+            }
+            op(kMov, dtmp(t, 0x1), {comp(tmp(u), 1)});
+        }
+        // across <= 0 or hi <= lo: none (the products of the software pipe, unclamped beyond 1)
+        op(kLt, dtmp(u, 0x1), {imm1(0), comp(tmp(v), 0)});
+        op(kLt, dtmp(u, 0x2), {comp(tmp(u), 2), comp(tmp(u), 3)});
+        op(kAnd, dtmp(u, 0x1), {comp(tmp(u), 0), comp(tmp(u), 1)});
+        op(kMul, dtmp(v, 0x1), {comp(tmp(v), 0), comp(tmp(t), 0)});
+        op(kAnd, dtmp(v, 0x1), {comp(tmp(v), 0), comp(tmp(u), 0)});
+    }
+    op(kEq, dtmp(t, 0x1), {comp(tmp(v), 0), imm1(0)});
+    ctl1(kDiscard, scal(tmp(t), 0));
 }
 
 // FS prologue: discards fragments outside the polygon stipple (GL 2.1 section 3.5.6) or the line stipple (3.4.2),
@@ -1087,6 +1177,7 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
         }
     }
     if (fs && (key.poly_stipple || key.line_stipple)) stipple();
+    if (fs && key.aa) coverage();
     const uint32_t fixed_high = high;
     for (const S::Inst& in : m.code) {
         next = fixed_high;
@@ -1111,7 +1202,7 @@ bool Emitter::run(gpu::Vec<Sm4Var>* outputs) {
 bool Sm4Key::same(const Sm4Key& o) const {
     if (link.size() != o.link.size() || two_side != o.two_side || flat_color != o.flat_color || sm41 != o.sm41 ||
         raw_pos != o.raw_pos || all_front != o.all_front || poly_stipple != o.poly_stipple || line_stipple != o.line_stipple ||
-        prim_words != o.prim_words)
+        prim_words != o.prim_words || aa != o.aa)
         return false;
     for (size_t i = 0; i < link.size(); ++i)
         if (link[i].sem != o.link[i].sem || link[i].index != o.link[i].index) return false;
@@ -1124,7 +1215,7 @@ bool Sm4Key::copy(const Sm4Key& o) {
     __builtin_memcpy(swz, o.swz, sizeof swz);
     two_side = o.two_side, flat_color = o.flat_color, sm41 = o.sm41;
     raw_pos = o.raw_pos, all_front = o.all_front, poly_stipple = o.poly_stipple, line_stipple = o.line_stipple;
-    prim_words = o.prim_words;
+    prim_words = o.prim_words, aa = o.aa;
     return true;
 }
 

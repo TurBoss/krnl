@@ -468,9 +468,9 @@ bool reads(const S::Module& m, S::Sem s) {
 uint8_t expansion(const Px& p, const P::State& st, abi::PipePrim prim, abi::PipePolyMode mode, const S::Module& vs,
                   const S::Module& fs) {
     const P::Raster& r = st.rs;
-    if (prim == abi::PipePrim::kPoints)
+    if (prim == abi::PipePrim::kPoints) // D3D has no antialiased points
         return r.point_size > 1.0f || ((r.flags & abi::kPipeRsProgPointSize) && writes(vs, S::Sem::kPointSize)) ||
-                       reads(fs, S::Sem::kPointCoord) ? kExpandPoints : kExpandNone;
+                       reads(fs, S::Sem::kPointCoord) || (r.flags & abi::kPipeRsPointSmooth) ? kExpandPoints : kExpandNone;
     if (tri_prim(prim)) {
         if (mode == abi::PipePolyMode::kPoint) return kExpandTriPoints;
         // D3D's wireframe draws every edge: GL's inner edges of split primitives and edge flags stay hidden
@@ -744,12 +744,12 @@ void expand_free(SvgaDev& d, Expand* e) {
 }
 
 // The driver's GS between a VS variant and the FS, made once per key
-Expand* expand_variant(SvgaDev& d, const P::State& st, abi::PipePrim prim, uint8_t kind, bool stipple, const S::Module& vs,
-                        const Variant& vv, const S::Module& fs) {
+Expand* expand_variant(SvgaDev& d, const P::State& st, abi::PipePrim prim, uint8_t kind, bool stipple, bool aa,
+                        const S::Module& vs, const Variant& vv, const S::Module& fs) {
     Px& p = px(d);
     const P::Raster& r = st.rs;
     ExpandKey k;
-    k.kind = kind, k.stipple = stipple, k.first = provoking_first(r, prim);
+    k.kind = kind, k.stipple = stipple, k.aa = aa, k.first = provoking_first(r, prim);
     k.offset = (kind == kExpandTriLines && (r.flags & abi::kPipeRsOffsetLine)) ||
                (kind == kExpandTriPoints && (r.flags & abi::kPipeRsOffsetPoint));
     k.sprite_lower = r.flags & abi::kPipeRsPointSpriteLowerLeft;
@@ -843,13 +843,17 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
     vkey.sm41 = fkey.sm41 = p.sm41, vkey.raw_pos = xk != kExpandNone;
     fkey.two_side = !pl && (r.flags & abi::kPipeRsTwoSide), fkey.flat_color = r.flags & abi::kPipeRsFlatShade;
     fkey.all_front = pl;
-    fkey.line_stipple = (xk == kExpandLines || xk == kExpandTriLines) && (r.flags & abi::kPipeRsLineStipple);
+    const bool gl = xk == kExpandLines || xk == kExpandTriLines, gp = xk == kExpandPoints || xk == kExpandTriPoints;
+    const bool stipple = gl && (r.flags & abi::kPipeRsLineStipple);
+    if (gl && (r.flags & abi::kPipeRsLineSmooth)) fkey.aa = stipple ? 5 : 1;
+    else if (gp && (r.flags & abi::kPipeRsPointSmooth)) fkey.aa = 2;
+    fkey.line_stipple = stipple && !fkey.aa;
     fkey.poly_stipple = tri && (r.flags & abi::kPipeRsPolyStipple) && mode == abi::PipePolyMode::kFill;
     fkey.prim_words = fs_words;
     if (!bind_textures(d, st, 0, vs->ir, kShaderVs, vkey, b) || !bind_textures(d, st, P::kStageFs, fs->ir, kShaderPs, fkey, b))
         return false;
     Variant* vv = variant(d, *vs, vkey);
-    Expand* ge = vv && xk ? expand_variant(d, st, prim, xk, fkey.line_stipple, vs->ir, *vv, fs->ir) : nullptr;
+    Expand* ge = vv && xk ? expand_variant(d, st, prim, xk, stipple, fkey.aa != 0, vs->ir, *vv, fs->ir) : nullptr;
     Variant* gv = ge ? ge->sh.vars[0] : nullptr;
     const Variant* last = gv ? gv : vv;
     if (!vv || (xk && !gv) || !fkey.link.append(last->outputs.data(), last->outputs.size())) return false;
@@ -880,7 +884,9 @@ bool draw_state(SvgaDev& d, P::State& st, abi::PipePrim prim, uint32_t vid_bias,
         const float pw = r.point_size < 1.0f ? 1.0f : r.point_size > 4096.0f ? 4096.0f : r.point_size;
         const float lw = fm::round_even(r.line_width), lw1 = lw < 1.0f ? 1.0f : lw > 4096.0f ? 4096.0f : lw;
         g[4] = 2.0f / static_cast<float>(tw), g[5] = -2.0f / static_cast<float>(th);
-        g[6] = xk == kExpandPoints || xk == kExpandTriPoints ? pw : lw1 * 0.5f, g[7] = 1.0f / 256.0f;
+        const float aw = r.line_width < 1.0f ? 1.0f : r.line_width > 4096.0f ? 4096.0f : r.line_width; // unrounded
+        g[6] = xk == kExpandPoints || xk == kExpandTriPoints ? pw : (r.flags & abi::kPipeRsLineSmooth ? aw : lw1) * 0.5f;
+        g[7] = 1.0f / 256.0f;
         const float sz = half_z ? zf - zn : (zf - zn) * 0.5f, cz = half_z ? zn : zn + sz;
         g[8] = sz, g[9] = cz - zlo, g[10] = half_z ? 0.0f : 1.0f, drv[4 * kSm4RowGs + 11] = zclamp ? ~0u : 0u;
         g[12] = zhi > zlo ? 1.0f / (zhi - zlo) : 0.0f, g[13] = r.offset_factor, g[14] = r.offset_units, g[15] = r.offset_clamp;
@@ -999,7 +1005,7 @@ bool use_all(SvgaDev& d, Bound& b) {
 
 // Scalars of the outputs of the driver's GS for triangles: twelve vertices within SM4's 1024
 bool tri_gs_fits(const P::State& st) {
-    uint32_t n = 4 + 3 + 4 + 1; // position, stipple start, sprite coordinate, primitive id
+    uint32_t n = 4 + 8 + 4 + 1; // position, antialiasing frame or stipple start, sprite coordinate, primitive id
     for (const S::Io& io : reinterpret_cast<Shader*>(st.vs)->ir.outputs)
         if (io.sem != S::Sem::kPosition && io.sem != S::Sem::kPointSize) n += static_cast<uint32_t>(__builtin_popcount(io.mask));
     return n * 12 <= 1024;
@@ -1009,15 +1015,13 @@ bool supported(const Px& p, const P::State& st, const P::Draw& dr) {
     const P::Raster& r = st.rs;
     if (!st.vs || !st.fs || st.gs || st.tcs || st.ff || st.views > 1 || st.so.nbuf || st.gfx_stores) return false;
     if (!topology(dr.prim).topo) return false;
-    if (r.flags & (abi::kPipeRsClampFragColor | abi::kPipeRsPointSmooth)) return false;
-    // Lines the driver's GS draws: aliased ones; strips and loops stippled by the device only
+    if (r.flags & abi::kPipeRsClampFragColor) return false;
+    // Lines the driver's GS draws: strips and loops stippled by the device only
     using M = abi::PipePolyMode;
     const bool tri = tri_prim(dr.prim);
     const bool tri_lines = tri && (r.poly_front == M::kLine || r.poly_back == M::kLine);
-    if (line_prim(dr.prim) && !hw_lines(p, r) &&
-        ((r.flags & abi::kPipeRsLineSmooth) || ((r.flags & abi::kPipeRsLineStipple) && dr.prim != abi::PipePrim::kLines)))
+    if (line_prim(dr.prim) && !hw_lines(p, r) && (r.flags & abi::kPipeRsLineStipple) && dr.prim != abi::PipePrim::kLines)
         return false;
-    if (tri_lines && (r.flags & abi::kPipeRsLineSmooth) && (split_prim(dr.prim) || st.edge.on || !hw_lines(p, r))) return false;
     if (tri && (tri_lines || r.poly_front == M::kPoint || r.poly_back == M::kPoint) && !tri_gs_fits(st)) return false;
     const P::DepthStencil& z = st.ds;
     if (z.bounds) return false;
