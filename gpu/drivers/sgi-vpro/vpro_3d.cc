@@ -909,7 +909,8 @@ void zs_rows(VproDev* d, const pipe::Texture& t, uint32_t x, uint32_t y, uint32_
         }
 }
 
-// EyeZ24 words as the software pipe takes them (FbDev::pipe_zs_words), the stencil of Z24S8 in bits 31:24
+// EyeZ24 words as the software pipe takes them (FbDev::pipe_zs_words), the stencil of Z24S8 in bits 31:24 of the CPU's
+// word only; the board has words 00EEEEEE and a stencil plane (mesa-remeber odyssey_depth.c:38, :325, :329)
 uint32_t eyez24_enc(float z) { return depth_word(z); }
 float eyez24_dec(uint32_t w) { return w & 0xffffff ? static_cast<float>(eyez24_value(w) / kDepthScale) : 0.0f; }
 const pipe::DepthCodec kEyeZ24S8{eyez24_enc, eyez24_dec, 0xffffffu, 24, 8, true}, kEyeZ24{eyez24_enc, eyez24_dec, 0xffffffu, 0, 0, true};

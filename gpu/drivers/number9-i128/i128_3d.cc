@@ -465,7 +465,8 @@ bool i128_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
         const bool z16 = s.fmt == PipeFmt::kZ16Unorm;
         uint32_t off, pitch;
         if ((!z16 && s.fmt != PipeFmt::kZ24UnormS8Uint) || !surface_at(s, off, pitch)) return pipe_decline(*self, "i128: clear depth target");
-        // the engine compares whole words: the byte of the stencil it does not have stays 0
+        // the engine compares whole words: the byte of the stencil it does not have stays 0. Z in 23:0: the manual scales to
+        // 2^24 (SHAPPA.txt:705) without its place in the word; the mesa-remeber driver clears with d * 0xffffff
         const double z = static_cast<double>(fm::clamp(clr.depth, 0.0f, 1.0f));
         const uint32_t v = static_cast<uint32_t>(static_cast<int32_t>(z * (z16 ? 65535.0 : 16777215.0) + 0.5));
         if (fixed::clip_rect(st, s.width, s.height, r) && !fill_2d(d, {off, pitch, z16 ? 2u : 4u}, r.x, r.y, r.w, r.h, v, ~0u))

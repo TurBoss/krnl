@@ -926,7 +926,8 @@ bool kyro_pipe_tex_read(FbDev* self, const pipe::Texture& t, uint32_t level, uin
     return tex_rows(dev_of(self), t, level, layer, x, y, w, h, static_cast<uint8_t*>(data), false);
 }
 
-// D28S4 words as the software pipe takes them (FbDev::pipe_zs_words): depth through binary32, the zero marker above all
+// D28S4 words as the software pipe takes them (FbDev::pipe_zs_words): depth through binary32, the zero marker above all;
+// S 3:0, mantissa 21:4, sign 22, exponent 31:23 (KYRO-Architecture-Notes.md:4131-4143)
 uint32_t d28_enc(float z) { return kyro_depth_pack(fbits(z), 0); }
 float d28_dec(uint32_t w) { return fm::from_bits(kyro_depth_unpack(w)); }
 const pipe::DepthCodec kD28S4{d28_enc, d28_dec, ~15u, 0, 4, false}, kD28{d28_enc, d28_dec, ~15u, 0, 0, false};

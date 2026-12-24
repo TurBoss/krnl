@@ -214,7 +214,7 @@ bool mga_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
         const double d = static_cast<double>(fm::clamp(c.depth, 0.0f, 1.0f));
         const uint32_t sten = !z16 && (c.mask & abi::kPipeClearStencil) ? (all ? 255u : st.ds.front.writemask) : 0u;
         uint32_t px = static_cast<uint32_t>(static_cast<int32_t>(d * (z16 ? 65535.0 : 16777215.0) + 0.5));
-        px = z16 ? px | px << 16 : px << 8 | uint32_t{c.stencil};
+        px = z16 ? px | px << 16 : px << 8 | uint32_t{c.stencil}; // Z 31:8, S 7:0 (Mesa 7.0 mgaspan.c:143, :157)
         if (clip_rect(st, s.width, s.height, r)) mga_fill(m, off, pitch, z16 ? 2 : 4, r, px, (z ? z16 ? ~0u : 0xffffff00u : 0u) | sten);
     }
     return true;

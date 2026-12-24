@@ -208,6 +208,7 @@ bool sis_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
         const uint32_t z = z_value(s.fmt, clr.depth);
         if ((zwrite || smask) && fixed::clip_rect(st, s.width, s.height, r)) {
             bool done = false;
+            // S8Z24: Z 23:0, S 31:24 (Mesa 7.0 sis_clear.c:83, sis_reg.h:448)
             if (z16) done = sis_fill(d, off, pitch, 2, r.x, r.y, r.w, r.h, z);
             else if (zwrite && smask == 0xff) done = sis_fill(d, off, pitch, 4, r.x, r.y, r.w, r.h, uint32_t{clr.stencil} << 24 | z);
             else done = sis_fill_masked(d, off, pitch, 4, r.x, r.y, r.w, r.h, uint32_t{clr.stencil} << 24 | z, (zwrite ? 0x00ffffffu : 0u) | smask << 24);

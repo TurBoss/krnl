@@ -256,6 +256,7 @@ bool pm_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
         const double depth = static_cast<double>(fm::clamp(c.depth, 0.0f, 1.0f));
         const uint32_t v = static_cast<uint32_t>(depth * (z16 ? 65535.0 : 16777215.0) + 0.5);
         const uint32_t sten = !z16 && (c.mask & abi::kPipeClearStencil) ? (all ? 255u : st.ds.front.writemask) : 0u;
+        // PM3 stencil at bit 24 above the depth (mesa-remeber pm2_regs.h:219, GLINT gamma_regs.h:196 LBRF_StencilPos24)
         const uint32_t px = z16 ? v : v | uint32_t{c.stencil} << 24, mask = (z ? (z16 ? 0xffffu : 0xffffffu) : 0u) | sten << 24;
         if (mask && clip_rect(st, s.width, s.height, r) && !fill(d, t.off, t.pitch, t.cpp, r, px, mask))
             return pipe_decline(*self, "clear: depth fill", s.width);

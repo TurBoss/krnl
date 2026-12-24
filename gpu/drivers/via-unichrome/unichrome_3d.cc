@@ -50,7 +50,7 @@ struct Draw {
 constexpr float kCoordMax = static_cast<float>(kMaxSurface);
 
 PipeFmt depth_color(PipeFmt z) { return z == PipeFmt::kZ16Unorm ? PipeFmt::kB5G6R5Unorm : PipeFmt::kB8G8R8A8Unorm; }
-// Z24S8 in the layout of the engine: the depth above the stencil byte (Mesa S8_UINT_Z24_UNORM)
+// Z24S8 in the layout of the engine: the depth above the stencil byte (Mesa 7.0 via_span.c:119, via_ioctl.c:239)
 bool hw_zs(const pipe::Surface& s) { return s.fmt == PipeFmt::kZ24UnormS8Uint && (s.driver_zs || !s.pitch); }
 bool hw_zs(const pipe::Texture& t) { return t.fmt == PipeFmt::kZ24UnormS8Uint && (t.driver_zs || t.driver_layout); }
 uint32_t z24_to_hw(uint32_t v) { return v << 8 | v >> 24; }

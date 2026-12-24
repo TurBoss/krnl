@@ -402,7 +402,7 @@ bool verite_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
     if (const pipe::Surface& s = st.zs; (clr.mask & abi::kPipeClearDepth) && s.valid() && (all || st.ds.depth_write)) {
         uint32_t addr, pitch;
         if (s.fmt != PipeFmt::kZ16Unorm || !surface_at(s, addr, pitch) || (addr & 3u)) return pipe_decline(*self, "verite: clear depth target");
-        const uint32_t z = static_cast<uint32_t>(fm::clamp(clr.depth, 0.0f, 1.0f) * 65535.0f + 0.5f);
+        const uint32_t z = static_cast<uint32_t>(fm::clamp(clr.depth, 0.0f, 1.0f) * 65535.0f + 0.5f); // verite_ioctl.c:558
         if (fixed::clip_rect(st, s.width, s.height, r) &&
             !(linear(s) ? fill_cpu(d, addr, pitch, 2, r.x, r.y, r.w, r.h, z, ~0u) : fill_rect(d, {addr, pitch, kFmt565, 2}, r.x, r.y, r.w, r.h, z, ~0u)))
             return pipe_decline(*self, "verite: clear depth");

@@ -441,8 +441,9 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& clr) {
         s.opv(ge_cmd(kOpClearColor, 16), c, 4).op(ge_cmd(kOpClearColorBuf, 0));
     }
     if (depth) {
-        const float z = gpu::fmath::clamp(clr.depth, 0.0f, 1.0f);
-        s.op(ge_cmd(kOpClearDepth, 4), static_cast<uint32_t>(static_cast<double>(z) * 16777215.0)).op(ge_cmd(kOpClearDepthBuf, 0));
+        // the GE's depth d * 2^24, 1.0 as 0xffffff, not libGLcore's d * 0xffffff (Mesa impact_render.c:2057, traced 0.75)
+        const double z = gpu::fmath::clamp(clr.depth, 0.0f, 1.0f) * 16777216.0;
+        s.op(ge_cmd(kOpClearDepth, 4), z < 16777215.0 ? static_cast<uint32_t>(z) : 0xffffffu).op(ge_cmd(kOpClearDepthBuf, 0));
     }
     if (stencil) s.op(ge_cmd(kOpClearStencil, 4), clr.stencil).op(ge_cmd(kOpClearStencilBuf, 0));
     if (!s.flush()) return false;

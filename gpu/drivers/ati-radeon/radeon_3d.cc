@@ -178,7 +178,8 @@ bool radeon_fixed_exact(FbDev* self, const pipe::State& st) {
     });
 }
 
-// FbDev::cpu_tex_view, of both families: levels and faces follow each other in rows (Layout); depth tiles have none
+// FbDev::cpu_tex_view, of both families: levels and faces follow each other in rows (Layout); depth tiles have none.
+// Z24S8 as the pipe's: Z 23:0, S 31:24 (Mesa 7.0 radeon_span.c:208, r200_span.c:195)
 bool radeon_cpu_tex_view(FbDev* self, const pipe::Texture& t, uint32_t level, pipe::TexelView& v) {
     const auto* r = reinterpret_cast<const RadeonDev*>(self);
     const Layout layout = radeon_layout(r, t);

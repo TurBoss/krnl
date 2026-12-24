@@ -157,6 +157,7 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     }
     if (const pipe::Surface& zs = st.zs; (c.mask & abi::kPipeClearDepth) && zs.valid() && (all || st.ds.depth_write)) {
         if (!target(s, zs, t) || zs.fmt != PipeFmt::kZ16Unorm) return pipe_decline(*self, "clear: depth layout", zs.width);
+        // plain 16-bit depth (Mesa 7.0 s3v_span.c:132, s3v_state.c:250)
         const auto zv = static_cast<uint32_t>(static_cast<double>(fm::clamp(c.depth, 0.0f, 1.0f)) * 65535.0 + 0.5);
         if (clip_rect(st, zs.width, zs.height, r) && !virge_fill(s, t.off, t.pitch, 2, r.x, r.y, r.w, r.h, zv))
             return pipe_decline(*self, "clear: depth", t.pitch);

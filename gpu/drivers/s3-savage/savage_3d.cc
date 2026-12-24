@@ -169,6 +169,7 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
         const double d = static_cast<double>(fm::clamp(c.depth, 0.0f, 1.0f));
         const uint32_t sten = !z16 && (c.mask & abi::kPipeClearStencil) ? (all ? 255u : st.ds.front.writemask) : 0u;
         const auto zv = static_cast<uint32_t>(d * (z16 ? 65535.0 : 16777215.0) + 0.5);
+        // Z 23:0, S 31:24 (Mesa 7.0 savagespan.c:129, :172; Mesa stores 1 - z with reversed compares, not a hardware rule)
         const uint32_t px = z16 ? zv : zv | uint32_t{c.stencil} << 24, mask = (z ? (z16 ? 0xffffu : 0xffffffu) : 0u) | sten << 24;
         if (mask && clip_rect(st, zs.width, zs.height, r) && !savage_fill(s, t.off, t.pitch, t.cpp, t.tiled, r.x, r.y, r.w, r.h, px, mask))
             return pipe_decline(*self, "clear: depth", t.pitch);

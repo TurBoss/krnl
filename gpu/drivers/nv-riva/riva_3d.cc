@@ -41,7 +41,8 @@ uint32_t target_format(PipeFmt f) {
     return f == PipeFmt::kB8G8R8A8Unorm ? kS3A8R8G8B8 : f == PipeFmt::kB5G6R5Unorm ? kS3R5G6B5 : 0;
 }
 
-// Depth and stencil words of the hardware hold the stencil in the low byte, the pipe's in the high one
+// Depth and stencil words of the hardware hold the stencil in the low byte, the pipe's in the high one (Mesa 7.11
+// nouveau_util.h:60, NV04 - NV20 zeta MESA_FORMAT_Z24_S8)
 uint32_t zs_to_hw(uint32_t v) { return v << 8 | v >> 24; }
 uint32_t zs_from_hw(uint32_t v) { return v >> 8 | v << 24; }
 

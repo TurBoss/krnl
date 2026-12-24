@@ -470,6 +470,23 @@ uint32_t tex_quad(const P::TexBinding& b, float w, float h, float s1, float t1, 
 
 // Alpha tested against a reference between two 8-bit steps, of interpolated colours times a texel (seed '50 12345'
 // scene 13): the card's rounded colours decide only within half a colour step of the reference, as in test_pictures
+// The depth clear word of the GE: d * 2^24, 1.0 as 0xffffff (traced: clear 0.75 stores what a quad at 0.75 draws)
+void test_clear_depth() {
+    open_board(0x62, 0x00, true);
+    g_where = "depth clear";
+    auto f = std::make_unique<P::Fixed>();
+    std::unique_ptr<P::State> st(new_state(*f));
+    st->ncolor = 1, st->color[0] = window(PipeFmt::kB8G8R8A8Unorm, kColorAt), st->zs = window(PipeFmt::kZ24UnormS8Uint, g_rig.depth_at);
+    for (const auto& [depth, word] : {std::pair{0.75f, 0xc00000u}, std::pair{1.0f, 0xffffffu}, std::pair{0.0f, 0u}}) {
+        P::Clear c;
+        c.mask = abi::kPipeClearDepth | abi::kPipeClearNoMasks, c.depth = depth;
+        check(dev()->pipe_clear(dev(), *st, c), "%s: clear", g_where.c_str());
+        g_rig.finish();
+        const uint32_t z = g_emu.ge.z[size_t{5} * g_emu.W + 7] & 0xffffff;
+        check(z == word, "%s %g: word %06x, want %06x", g_where.c_str(), double(depth), z, word);
+    }
+}
+
 void test_alpha_steps() {
     open_board(0x62, 0x00, true);
     g_where = "alpha steps";
@@ -853,7 +870,7 @@ int main(int argc, char** argv) {
     test_color(rounds / 4), test_scanout();
     open_board();
     if (g_rig.caps.max_fs_units) {
-        test_tex_caps(), test_tex_transfers(rounds / 4), test_tex_loads(), test_tex_levels(), test_tex_tram(rounds / 4), test_alpha_steps(), test_tex_sys();
+        test_tex_caps(), test_tex_transfers(rounds / 4), test_tex_loads(), test_tex_levels(), test_tex_tram(rounds / 4), test_clear_depth(), test_alpha_steps(), test_tex_sys();
         test_upload(), test_levels(), test_max_lod();
     } else {
         printf("  textures: none with the %s microcode (no pixel path tiles in its .u)\n", g_ucode_from.c_str());

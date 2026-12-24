@@ -548,6 +548,7 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
             value = static_cast<uint32_t>(fm::iround(fm::clamp(c.depth, 0.0f, 1.0f) * 65535.0f));
             if ((c.mask & abi::kPipeClearDepth) && (all || st.ds.depth_write)) mask = 0xffffffffu;
         } else {
+            // Z 23:0, S 31:24 (Mesa 7.0 r128_span.c:223, :323)
             value = static_cast<uint32_t>(fm::clamp(c.depth, 0.0f, 1.0f) * 16777215.0f + 0.5f) | uint32_t{c.stencil} << 24;
             if ((c.mask & abi::kPipeClearDepth) && (all || st.ds.depth_write)) mask |= 0xffffffu;
             if (c.mask & abi::kPipeClearStencil) mask |= (all ? 0xffu : uint32_t{st.ds.front.writemask}) << 24;

@@ -901,7 +901,8 @@ struct Ge {
             if (!cmp(st.afunc, a12, st.aref)) return;
         }
         const double zf = l0 * v[0]->z + l1 * v[1]->z + l2 * v[2]->z;
-        const uint32_t zi = static_cast<uint32_t>(std::lround(std::fmin(std::fmax(zf, 0.0), 1.0) * 16777215.0));
+        // d * 2^24, 1.0 as 0xffffff: a quad at 0.75 stores 0xc00000 (Mesa impact_render.c:2058, traced; rounding inferred)
+        const uint32_t zi = static_cast<uint32_t>(std::min(std::lround(std::fmin(std::fmax(zf, 0.0), 1.0) * 16777216.0), 0xffffffl));
         uint32_t sten = z[i] >> 24;
         if (st.sten && !cmp(st.sfunc, st.sref & st.smask, sten & st.smask)) {
             sten = sop(st.sops[0], sten, st.sref);

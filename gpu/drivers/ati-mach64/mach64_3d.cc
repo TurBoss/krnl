@@ -420,6 +420,7 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     }
     if (const pipe::Surface& s = st.zs; (c.mask & abi::kPipeClearDepth) && s.valid() && (all || st.ds.depth_write)) {
         if (s.fmt != PipeFmt::kZ16Unorm || !surface(self, s, off, pitch)) return pipe_decline(*self, "clear: depth buffer", s.width);
+        // plain 16-bit depth (Mesa 7.0 mach64_span.c:121)
         const uint32_t z = static_cast<uint32_t>(fm::iround(fm::clamp(c.depth, 0.0f, 1.0f) * 65535.0f));
         if (clip_rect(st, s.width, s.height, r)) fill(m, off, pitch, kPix565, r.x, r.y, r.w, r.h, z, 0xffffffffu);
     }

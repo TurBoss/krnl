@@ -197,6 +197,7 @@ bool pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
     }
     if (const pipe::Surface& zs = st.zs; (c.mask & abi::kPipeClearDepth) && zs.valid() && (all || st.ds.depth_write)) {
         if (!depth_target(d, zs, t)) return pipe_decline(*self, "clear: depth layout", static_cast<uint32_t>(zs.fmt));
+        // plain 16-bit depth (mesa-remeber lynx3d_span.c, lynx3d_ioctl.c:438)
         const auto zv = static_cast<uint32_t>(static_cast<double>(fm::clamp(c.depth, 0.0f, 1.0f)) * 65535.0 + 0.5);
         if (clip_rect(st, zs.width, zs.height, r) && !fill_2d(d, {t.off, t.pitch, 2}, r.x, r.y, r.w, r.h, zv))
             return pipe_decline(*self, "clear: depth", t.pitch);

@@ -117,7 +117,8 @@ inline uint32_t tex_pitch_code(uint32_t pitch) {
 
 constexpr uint32_t clip_range(uint32_t lo, uint32_t hi) { return lo << 13 | hi; } // inclusive
 
-// Unsigned float E7M17 of a depth in [0, 1]: what Z24S8 buffers hold in bits 23:0
+// Unsigned float E7M17 of a depth in [0, 1]: what Z24S8 buffers hold in bits 23:0, stencil 31:24 (mesa-remeber
+// docs/sis315/3D-NOTES.md:323)
 inline uint32_t z_e7m17(float z) {
     if (!(z > 0.0f)) return 0;
     if (z >= 1.0f) return 64u << 17;

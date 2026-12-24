@@ -459,7 +459,7 @@ bool vd_pipe_clear(FbDev* self, pipe::State& st, const pipe::Clear& c) {
                     return pipe_decline(*self, "clear: engine reset");
                 return true;
             }
-            const auto v = static_cast<uint32_t>(depth * 16777215.0 + 0.5) | uint32_t{c.stencil} << 24;
+            const auto v = static_cast<uint32_t>(depth * 16777215.0 + 0.5) | uint32_t{c.stencil} << 24; // tdfx_span.c:683, :1151
             const uint32_t masks = (z ? kRmMaskR | kRmMaskG | kRmMaskB : 0u) | (wm ? kRmMaskA : 0u);
             if (masks && clip_rect(st, s.width, s.height, r) && !fastfill(d, s, r, v, masks)) return pipe_decline(*self, "clear: engine reset");
         }
